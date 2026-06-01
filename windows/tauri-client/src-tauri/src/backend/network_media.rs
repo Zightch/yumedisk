@@ -12,9 +12,9 @@ use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
 
 const CACHE_BLOCK_SIZE_BYTES: u32 = 32 * 1024;
-const CACHE_FIFO_CAPACITY_BLOCKS: usize = 32;
-const CACHE_LRU_CAPACITY_BLOCKS: usize = 64;
-const CACHE_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(50);
+const CACHE_FIFO_CAPACITY_BLOCKS: usize = 1024;
+const CACHE_LRU_CAPACITY_BLOCKS: usize = 512;
+const CACHE_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(500);
 const CACHE_TEMP_MAX_FILES: usize = 64;
 const CACHE_QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_TEMP_ROOT_NAME: &str = "yumedisk-network-media";
