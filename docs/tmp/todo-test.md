@@ -306,6 +306,44 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
 - 尾块 flush / drop 时，远端写也只覆盖真实前缀，不会对 EOF 之后发 `WriteAt`
 - 最终原始回读命中，且不出现越界写副作用
 
+### M11 `4096 -> 512` 尾块裁剪
+
+目标：
+
+- 验证 `cache` 右侧仍以 `4096B` 整块请求最后一个逻辑块
+- 但当服务端真实容量只剩最后 `512B` 时，`DiskSessionAtIo` 会把线上真实 `ReadAt / WriteAt.length` 裁成 `512`
+
+操作：
+
+- 单独准备一个真实容量为 `N * 4096 + 512` 的 backend 介质
+- 固定使用：
+
+```text
+cc fifo=1 lru=1 temp=1 block=4096 scan=30000
+```
+
+- 以该 backend 的最后一个逻辑块为目标：
+  - 逻辑块长度仍为 `4096`
+  - 真实可见前缀仅为 `512`
+- 原始盘实际打点应落在：
+  - `offset = 尾块逻辑起点`
+  - `length = 512`
+- 对尾块执行：
+  - 冷读一次
+  - 冷写一次
+  - `rm` / drop 后由新 `ro` 会话原始回读确认
+
+观测：
+
+- `cache` 侧命中的仍是最后一个 `4096B` 逻辑块
+- 线上真实尾块冷读只出现 1 笔 `ReadAt`
+  - `length = 512`
+- 线上真实尾块 flush / drop 也只出现 1 笔 `WriteAt`
+  - `length = 512`
+- 本地读路径会对剩余 `3584B` 做逻辑补零，但这些补零不会变成远端读
+- 写路径超出真实 EOF 的 `3584B` 不会上网，不会对远端形成越界写
+- 新 `ro` 会话原始回读命中最终 `512B` 可见前缀
+
 ## 4. 执行顺序
 
 首轮固定顺序：
@@ -318,9 +356,10 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
 6. `M5`
 7. `M6`
 8. `M10`
-9. `M7`
-10. `M8`
-11. `M9`
+9. `M11`
+10. `M7`
+11. `M8`
+12. `M9`
 
 若中途要切换 `block` 或 `scan`，固定流程为：
 
@@ -336,4 +375,4 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
 - 普通文件读写行为
 - 自动重连 / 自动 reopen
 - UI 层行为
-- `M11` `ro` 长期旁路对照扩展项
+- `M12` `ro` 长期旁路对照扩展项

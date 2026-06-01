@@ -241,7 +241,7 @@ impl Drop for NetworkMedia {
         } = path
         {
             if session.ensure_usable().is_ok() {
-                let _ = cache.wait_for_quiesce(CACHE_QUIESCE_TIMEOUT);
+                let _ = cache.flush_and_wait(CACHE_QUIESCE_TIMEOUT);
             }
             drop(cache);
             let _ = fs::remove_dir_all(temp_dir);
@@ -604,6 +604,7 @@ fn is_terminal_media_error(error: &NetworkClientError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::CACHE_QUIESCE_TIMEOUT;
     use super::DiskSessionAtIo;
     use super::NetworkCacheDefaults;
     use super::NetworkMedia;
@@ -850,6 +851,98 @@ mod tests {
         media
             .write_locked(4, b"WXYZ")
             .expect("write should be accepted into cache");
+        drop(media);
+
+        connection.close().expect("close should succeed");
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn drop_forces_tail_flush_before_long_scan_interval() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local addr should succeed");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+
+            let read_request = read_frame_into(&mut stream, &mut buffer)
+                .expect("tail read request should succeed")
+                .to_vec();
+            let read_header = parse_request_header(&read_request).expect("parse tail read request");
+            assert_eq!(read_header.op_code, ClientOperationCode::ReadAt);
+            assert_eq!(
+                &read_request[HEADER_SIZE..HEADER_SIZE + 8],
+                &96u64.to_be_bytes()
+            );
+            assert_eq!(
+                &read_request[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &4u32.to_be_bytes()
+            );
+            let read_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::ReadAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: read_header.request_id,
+                session_id: read_header.session_id,
+            }
+            .encode(&[0, 9, 8, 7, 6]);
+            write_frame(&mut stream, &read_response).expect("write tail read response");
+
+            let write_request = read_frame_into(&mut stream, &mut buffer)
+                .expect("tail write request should succeed")
+                .to_vec();
+            let write_header =
+                parse_request_header(&write_request).expect("parse tail write request");
+            assert_eq!(write_header.op_code, ClientOperationCode::WriteAt);
+            assert_eq!(
+                &write_request[HEADER_SIZE..HEADER_SIZE + 8],
+                &96u64.to_be_bytes()
+            );
+            assert_eq!(
+                &write_request[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &4u32.to_be_bytes()
+            );
+            assert_eq!(write_request[HEADER_SIZE + 12], 0);
+            assert_eq!(&write_request[HEADER_SIZE + 13..], &[1, 2, 3, 4]);
+            let write_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::WriteAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: write_header.request_id,
+                session_id: write_header.session_id,
+            }
+            .encode(&[]);
+            write_frame(&mut stream, &write_response).expect("write tail write response");
+        });
+
+        let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+        connection.connect().expect("connect should succeed");
+        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let media = NetworkMedia::bind(
+            "A1b2C3d4E5f6G7h8",
+            session,
+            sample_metadata(100, false),
+            NetworkCacheDefaults {
+                fifo_capacity_blocks: 1,
+                lru_capacity_blocks: 1,
+                block_size_bytes: 32,
+                dirty_scan_interval: CACHE_QUIESCE_TIMEOUT + Duration::from_secs(1),
+                temp_max_files: 1,
+            },
+        )
+        .expect("bind should succeed");
+
+        media
+            .write_locked(96, &[1, 2, 3, 4])
+            .expect("tail write should be accepted into cache");
         drop(media);
 
         connection.close().expect("close should succeed");

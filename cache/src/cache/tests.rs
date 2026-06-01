@@ -1372,6 +1372,30 @@ fn worker_flushes_resident_dirty_and_removes_temp() {
 }
 
 #[test]
+fn flush_and_wait_forces_worker_scan_before_interval() {
+    let temp_dir = TestTempDir::new();
+    let right = MockAtIo::with_len(128);
+    let mut config = test_config(32);
+    config.dirty_scan_interval = Duration::from_secs(60);
+    config.temp_dir = temp_dir.path().to_path_buf();
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    cache.write_locked(4, &[200, 201, 202]).unwrap();
+    cache.flush_and_wait(Duration::from_secs(2)).unwrap();
+
+    assert_eq!(right.storage_slice(0, 8), vec![0, 1, 2, 3, 200, 201, 202, 7]);
+    let calls = right.take_calls();
+    assert!(calls.contains(&IoCall::Read {
+        offset: 0,
+        length: 32,
+    }));
+    assert!(calls.contains(&IoCall::Write {
+        offset: 0,
+        length: 32,
+    }));
+}
+
+#[test]
 fn worker_retries_failed_snapshot_flush_and_keeps_temp_until_success() {
     let temp_dir = TestTempDir::new();
     let right = MockAtIo::new(

@@ -80,6 +80,7 @@ impl<R: AtIo + 'static> Cache<R> {
             spilled_dirty: HashMap::new(),
             active_temp_blocks: HashSet::new(),
             foreground_dirty_eviction_waiters: 0,
+            force_flush_requested: false,
             stop_requested: false,
         }));
         let state_changed = Arc::new(Condvar::new());
@@ -140,6 +141,45 @@ impl<R: AtIo + 'static> Cache<R> {
             if wait_result.1.timed_out() && !state.is_quiescent() {
                 return Err(CacheError::TimedOut {
                     operation: "cache quiesce",
+                    timeout,
+                });
+            }
+        }
+    }
+
+    pub fn flush_and_wait(&self, timeout: Duration) -> Result<(), CacheError> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(CacheError::TimedOut {
+                operation: "cache flush",
+                timeout,
+            })?;
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.is_quiescent() {
+                return Ok(());
+            }
+            if state.stop_requested {
+                return Err(CacheError::Stopped);
+            }
+
+            state.force_flush_requested = true;
+            self.state_changed.notify_all();
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(CacheError::TimedOut {
+                    operation: "cache flush",
+                    timeout,
+                });
+            }
+
+            let remaining = deadline.saturating_duration_since(now);
+            let wait_result = self.state_changed.wait_timeout(state, remaining).unwrap();
+            state = wait_result.0;
+            if wait_result.1.timed_out() && !state.is_quiescent() {
+                return Err(CacheError::TimedOut {
+                    operation: "cache flush",
                     timeout,
                 });
             }

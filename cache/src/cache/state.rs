@@ -47,6 +47,7 @@ pub(super) struct CacheState {
     pub(super) spilled_dirty: HashMap<u64, SpilledDirty>,
     pub(super) active_temp_blocks: HashSet<u64>,
     pub(super) foreground_dirty_eviction_waiters: usize,
+    pub(super) force_flush_requested: bool,
     pub(super) stop_requested: bool,
 }
 

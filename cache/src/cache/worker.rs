@@ -57,7 +57,7 @@ impl<R: AtIo + 'static> Cache<R> {
                     if state_guard.stop_requested {
                         return;
                     }
-                    if scan_due {
+                    if scan_due || state_guard.force_flush_requested {
                         if let Some(action) =
                             Self::select_existing_temp_flush(&layout, &mut state_guard)
                                 .expect("cache worker temp flush planning must preserve invariants")
@@ -68,6 +68,10 @@ impl<R: AtIo + 'static> Cache<R> {
                             .expect("cache worker snapshot creation must preserve invariants")
                         {
                             break WorkerAction::SnapshotCreated;
+                        }
+                        if state_guard.force_flush_requested {
+                            state_guard.force_flush_requested = false;
+                            state_changed.notify_all();
                         }
                         scan_due = false;
                     }

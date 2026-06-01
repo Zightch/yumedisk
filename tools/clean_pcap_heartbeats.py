@@ -3,18 +3,17 @@
 Remove heartbeat-only packets from a pcapng capture.
 
 This script is designed for `pktmon etl2pcap` output. It preserves every
-pcapng block verbatim except packet blocks whose TCP payload consists only of
-complete framed transport heartbeat messages.
+pcapng block verbatim except packet blocks whose TCP payload bytes belong
+entirely to framed transport heartbeat messages after TCP stream reassembly.
 
 Current heartbeat detection covers:
 - client <-> gateway `ConnHeartbeat` (`op_code = 0x12`)
 - gateway <-> storer `LinkHeartbeat` (`op_code = 0x21`)
 
 Limitations:
-- It only drops packets whose TCP payload is made entirely of whole heartbeat
-  frames.
-- If a heartbeat frame is coalesced with non-heartbeat frames in the same TCP
-  packet, or fragmented across TCP packets, that packet is kept.
+- If heartbeat bytes are coalesced with non-heartbeat bytes in the same TCP
+  packet, that packet is kept.
+- It does not rewrite mixed packets to surgically strip heartbeat bytes.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ from __future__ import annotations
 import argparse
 import struct
 import sys
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -55,6 +55,14 @@ OP_LINK_HEARTBEAT = 0x21
 class Stats:
     total_packet_blocks: int = 0
     removed_packet_blocks: int = 0
+
+
+@dataclass
+class PacketPayloadSlice:
+    block_index: int
+    stream_key: tuple[object, ...]
+    stream_start: int
+    stream_end: int
 
 
 def parse_args() -> argparse.Namespace:
@@ -145,6 +153,112 @@ def extract_packet_bytes(
         return interface_linktypes[0], packet_storage[:packet_len]
 
     return None, None
+
+
+def extract_tcp_stream_payload(
+    linktype: int, packet: bytes
+) -> tuple[tuple[object, ...] | None, bytes | None]:
+    if linktype == LINKTYPE_ETHERNET:
+        return extract_tcp_stream_payload_from_ethernet(packet)
+    if linktype == LINKTYPE_RAW:
+        return extract_tcp_stream_payload_from_raw_ip(packet)
+    return None, None
+
+
+def extract_tcp_stream_payload_from_ethernet(
+    packet: bytes,
+) -> tuple[tuple[object, ...] | None, bytes | None]:
+    if len(packet) < 14:
+        return None, None
+
+    offset = 12
+    ether_type = struct.unpack_from("!H", packet, offset)[0]
+    offset += 2
+    while ether_type in (ETHERTYPE_VLAN, ETHERTYPE_QINQ):
+        if len(packet) < offset + 4:
+            return None, None
+        ether_type = struct.unpack_from("!H", packet, offset + 2)[0]
+        offset += 4
+
+    if ether_type == ETHERTYPE_IPV4:
+        return extract_tcp_stream_payload_from_ipv4(packet[offset:])
+    if ether_type == ETHERTYPE_IPV6:
+        return extract_tcp_stream_payload_from_ipv6(packet[offset:])
+    return None, None
+
+
+def extract_tcp_stream_payload_from_raw_ip(
+    packet: bytes,
+) -> tuple[tuple[object, ...] | None, bytes | None]:
+    if not packet:
+        return None, None
+    version = packet[0] >> 4
+    if version == 4:
+        return extract_tcp_stream_payload_from_ipv4(packet)
+    if version == 6:
+        return extract_tcp_stream_payload_from_ipv6(packet)
+    return None, None
+
+
+def extract_tcp_stream_payload_from_ipv4(
+    packet: bytes,
+) -> tuple[tuple[object, ...] | None, bytes | None]:
+    if len(packet) < 20:
+        return None, None
+    version = packet[0] >> 4
+    ihl = (packet[0] & 0x0F) * 4
+    if version != 4 or ihl < 20 or len(packet) < ihl:
+        return None, None
+    if packet[9] != IPPROTO_TCP:
+        return None, None
+    total_length = struct.unpack_from("!H", packet, 2)[0]
+    if total_length < ihl:
+        return None, None
+    available = min(total_length, len(packet))
+    return extract_tcp_stream_payload_from_tcp_segment(
+        packet[ihl:available],
+        (
+            4,
+            packet[12:16],
+            packet[16:20],
+        ),
+    )
+
+
+def extract_tcp_stream_payload_from_ipv6(
+    packet: bytes,
+) -> tuple[tuple[object, ...] | None, bytes | None]:
+    if len(packet) < 40:
+        return None, None
+    if packet[0] >> 4 != 6:
+        return None, None
+    next_header = packet[6]
+    payload_length = struct.unpack_from("!H", packet, 4)[0]
+    if next_header != IPPROTO_TCP:
+        return None, None
+    available = min(40 + payload_length, len(packet))
+    return extract_tcp_stream_payload_from_tcp_segment(
+        packet[40:available],
+        (
+            6,
+            packet[8:24],
+            packet[24:40],
+        ),
+    )
+
+
+def extract_tcp_stream_payload_from_tcp_segment(
+    segment: bytes, flow_prefix: tuple[object, ...]
+) -> tuple[tuple[object, ...] | None, bytes | None]:
+    if len(segment) < 20:
+        return None, None
+    data_offset = (segment[12] >> 4) * 4
+    if data_offset < 20 or len(segment) < data_offset:
+        return None, None
+    src_port = struct.unpack_from("!H", segment, 0)[0]
+    dst_port = struct.unpack_from("!H", segment, 2)[0]
+    payload = segment[data_offset:]
+    return (*flow_prefix, src_port, dst_port), payload
 
 
 def tcp_payload_from_packet(linktype: int, packet: bytes) -> bytes | None:
@@ -268,21 +382,69 @@ def transport_frame_is_heartbeat(frame: bytes) -> bool:
     return False
 
 
+def heartbeat_byte_ranges(stream_payload: bytes) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    offset = 0
+    while offset + FRAME_HEADER_BYTES <= len(stream_payload):
+        frame_len = struct.unpack_from("!H", stream_payload, offset)[0] + 1
+        frame_start = offset + FRAME_HEADER_BYTES
+        frame_end = frame_start + frame_len
+        if frame_end > len(stream_payload):
+            break
+        if transport_frame_is_heartbeat(stream_payload[frame_start:frame_end]):
+            ranges.append((offset, frame_end))
+        offset = frame_end
+    return merge_ranges(ranges)
+
+
+def merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not ranges:
+        return []
+
+    merged = [ranges[0]]
+    for start, end in ranges[1:]:
+        current_start, current_end = merged[-1]
+        if start <= current_end:
+            merged[-1] = (current_start, max(current_end, end))
+            continue
+        merged.append((start, end))
+    return merged
+
+
+def range_is_fully_covered(
+    start: int, end: int, covered_ranges: list[tuple[int, int]]
+) -> bool:
+    cursor = start
+    for covered_start, covered_end in covered_ranges:
+        if covered_end <= cursor:
+            continue
+        if covered_start > cursor:
+            return False
+        cursor = min(end, covered_end)
+        if cursor >= end:
+            return True
+    return cursor >= end
+
+
 def clean_capture(input_path: Path, output_path: Path) -> Stats:
     data = input_path.read_bytes()
-    output = bytearray()
+    blocks: list[bytes] = []
     interface_linktypes: list[int] = []
+    section_index = -1
     stats = Stats()
+    packet_slices: list[PacketPayloadSlice] = []
+    streams: dict[tuple[object, ...], bytearray] = defaultdict(bytearray)
 
     for endian, block_type, block in parse_blocks(data):
+        blocks.append(block)
+
         if block_type == PCAPNG_SECTION_HEADER:
+            section_index += 1
             interface_linktypes = []
-            output.extend(block)
             continue
 
         if block_type == PCAPNG_INTERFACE_DESCRIPTION:
             interface_linktypes.append(read_u16(block, 8, endian))
-            output.extend(block)
             continue
 
         if block_type in (PCAPNG_ENHANCED_PACKET, PCAPNG_SIMPLE_PACKET):
@@ -291,11 +453,42 @@ def clean_capture(input_path: Path, output_path: Path) -> Stats:
                 block_type, block, endian, interface_linktypes
             )
             if linktype is not None and packet is not None:
-                tcp_payload = tcp_payload_from_packet(linktype, packet)
-                if tcp_payload is not None and tcp_payload_is_heartbeat_only(tcp_payload):
-                    stats.removed_packet_blocks += 1
-                    continue
+                stream_key, tcp_payload = extract_tcp_stream_payload(linktype, packet)
+                if (
+                    stream_key is not None
+                    and tcp_payload is not None
+                    and len(tcp_payload) > 0
+                ):
+                    stream_key = (section_index, *stream_key)
+                    stream_payload = streams[stream_key]
+                    stream_start = len(stream_payload)
+                    stream_payload.extend(tcp_payload)
+                    packet_slices.append(
+                        PacketPayloadSlice(
+                            block_index=len(blocks) - 1,
+                            stream_key=stream_key,
+                            stream_start=stream_start,
+                            stream_end=len(stream_payload),
+                        )
+                    )
 
+    heartbeat_ranges_by_stream = {
+        stream_key: heartbeat_byte_ranges(stream_payload)
+        for stream_key, stream_payload in streams.items()
+    }
+    dropped_block_indexes: set[int] = set()
+    for packet_slice in packet_slices:
+        covered_ranges = heartbeat_ranges_by_stream.get(packet_slice.stream_key, [])
+        if range_is_fully_covered(
+            packet_slice.stream_start, packet_slice.stream_end, covered_ranges
+        ):
+            dropped_block_indexes.add(packet_slice.block_index)
+            stats.removed_packet_blocks += 1
+
+    output = bytearray()
+    for block_index, block in enumerate(blocks):
+        if block_index in dropped_block_indexes:
+            continue
         output.extend(block)
 
     output_path.write_bytes(output)
