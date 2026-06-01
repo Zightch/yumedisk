@@ -10,7 +10,6 @@ use cache::{AtIo, Cache, CacheConfig, CacheError, RightIoErrorKind};
 use network_core::client::DiskSession;
 use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
-use network_core::protocol::MAX_DATA_PLANE_RAW_BYTES;
 
 const CACHE_BLOCK_SIZE_BYTES: u32 = 32 * 1024;
 const CACHE_FIFO_CAPACITY_BLOCKS: usize = 32;
@@ -431,19 +430,9 @@ fn read_session_bytes(
     offset: u64,
     buffer: &mut [u8],
 ) -> Result<(), BackendError> {
-    let mut remaining = buffer;
-    let mut chunk_offset = offset;
-    while !remaining.is_empty() {
-        let chunk_len = remaining.len().min(MAX_DATA_PLANE_RAW_BYTES as usize);
-        let (chunk, rest) = remaining.split_at_mut(chunk_len);
-        if let Err(error) = session.read_at(chunk_offset, chunk) {
-            invalidation.fire_if_terminal(&error);
-            return Err(map_network_error_to_backend_error(error));
-        }
-        chunk_offset = chunk_offset
-            .checked_add(u64::try_from(chunk_len).map_err(|_| BackendError::InvalidParameter)?)
-            .ok_or(BackendError::InvalidParameter)?;
-        remaining = rest;
+    if let Err(error) = session.read_at(offset, buffer) {
+        invalidation.fire_if_terminal(&error);
+        return Err(map_network_error_to_backend_error(error));
     }
     Ok(())
 }
@@ -454,19 +443,9 @@ fn write_session_bytes(
     offset: u64,
     data: &[u8],
 ) -> Result<(), BackendError> {
-    let mut remaining = data;
-    let mut chunk_offset = offset;
-    while !remaining.is_empty() {
-        let chunk_len = remaining.len().min(MAX_DATA_PLANE_RAW_BYTES as usize);
-        let (chunk, rest) = remaining.split_at(chunk_len);
-        if let Err(error) = session.write_at(chunk_offset, chunk) {
-            invalidation.fire_if_terminal(&error);
-            return Err(map_network_error_to_backend_error(error));
-        }
-        chunk_offset = chunk_offset
-            .checked_add(u64::try_from(chunk_len).map_err(|_| BackendError::InvalidParameter)?)
-            .ok_or(BackendError::InvalidParameter)?;
-        remaining = rest;
+    if let Err(error) = session.write_at(offset, data) {
+        invalidation.fire_if_terminal(&error);
+        return Err(map_network_error_to_backend_error(error));
     }
     Ok(())
 }
@@ -477,22 +456,9 @@ fn read_session_bytes_for_cache(
     offset: u64,
     buffer: &mut [u8],
 ) -> Result<(), CacheError> {
-    let mut remaining = buffer;
-    let mut chunk_offset = offset;
-    while !remaining.is_empty() {
-        let chunk_len = remaining.len().min(MAX_DATA_PLANE_RAW_BYTES as usize);
-        let (chunk, rest) = remaining.split_at_mut(chunk_len);
-        if let Err(error) = session.read_at(chunk_offset, chunk) {
-            invalidation.fire_if_terminal(&error);
-            return Err(map_network_error_to_cache_error("read_at", error));
-        }
-        chunk_offset = chunk_offset
-            .checked_add(
-                u64::try_from(chunk_len)
-                    .map_err(|_| CacheError::ArithmeticOverflow("right read chunk offset"))?,
-            )
-            .ok_or(CacheError::ArithmeticOverflow("right read chunk offset"))?;
-        remaining = rest;
+    if let Err(error) = session.read_at(offset, buffer) {
+        invalidation.fire_if_terminal(&error);
+        return Err(map_network_error_to_cache_error("read_at", error));
     }
     Ok(())
 }
@@ -503,22 +469,9 @@ fn write_session_bytes_for_cache(
     offset: u64,
     data: &[u8],
 ) -> Result<(), CacheError> {
-    let mut remaining = data;
-    let mut chunk_offset = offset;
-    while !remaining.is_empty() {
-        let chunk_len = remaining.len().min(MAX_DATA_PLANE_RAW_BYTES as usize);
-        let (chunk, rest) = remaining.split_at(chunk_len);
-        if let Err(error) = session.write_at(chunk_offset, chunk) {
-            invalidation.fire_if_terminal(&error);
-            return Err(map_network_error_to_cache_error("write_at", error));
-        }
-        chunk_offset = chunk_offset
-            .checked_add(
-                u64::try_from(chunk_len)
-                    .map_err(|_| CacheError::ArithmeticOverflow("right write chunk offset"))?,
-            )
-            .ok_or(CacheError::ArithmeticOverflow("right write chunk offset"))?;
-        remaining = rest;
+    if let Err(error) = session.write_at(offset, data) {
+        invalidation.fire_if_terminal(&error);
+        return Err(map_network_error_to_cache_error("write_at", error));
     }
     Ok(())
 }

@@ -66,8 +66,9 @@ CliHost
 它负责：
 
 - `SessionDescribe`
-- `ReadAt`
-- `WriteAt`
+- 对左侧公开 `ReadAt`
+- 对左侧公开 `WriteAt`
+- 在真正发单次共享数据面请求前统一吸收 `60KiB` 限制并拆片
 - `Close`
 
 它不负责：
@@ -92,6 +93,7 @@ CliHost
 - connection heartbeat
 - 自动重连
 - 自动 reopen
+- 共享数据面单次 `60KiB` 协议拆片
 
 ## claim code 口径
 
@@ -185,18 +187,18 @@ acquire/reuse GatewayConnection
 - `read_only`
 - `backend_id`
 
-大块 I/O 的当前策略为：
+I/O 的固定口径为：
 
-- `NetworkMedia` 在 client 本地按 `60KiB` 主动拆片
-- 每片都走一次独立 `ReadAt / WriteAt`
+- `NetworkMedia` 继续先按真实 `disk_size_bytes` 做越界判断
+- `ro` 旁路和 `rw` cache 右侧都直接调用 `DiskSession::read_at()` / `write_at()`
+- `DiskSession` 左侧吸收任意长度读写请求
+- `DiskSession` 在真正发单次共享数据面请求前统一按 `60KiB` 拆成多个子请求
 - server 不负责替 client 做跨请求重组
 - 共享数据面的单次 `60KiB raw 数据` 语义统一见 [data-plane](../define/data-plane.md)
 
-### 后续接入 `cache` 的固定风险提示
+### 当前 `rw` 缓存路径固定口径
 
-当前 `rust-cli` 主线尚未把 `rw` 路径接入 `cache`。
-
-但后续一旦接入，固定口径应提前收住为：
+当前 `rust-cli` 的 `rw` 路径已经接入 `cache`，固定口径为：
 
 - `mux` 先按 `SessionDescribe.disk_size_bytes` 对外层请求做真实越界判断
 - `cache` 右侧 `DiskSessionAtIo` 会把真实容量按 cache block size 视为一个向上对齐后的逻辑尾块，只用于服务最后一个不足整块的块

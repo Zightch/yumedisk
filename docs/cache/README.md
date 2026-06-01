@@ -19,10 +19,10 @@ BackendRust <-> NetworkMedia <-> DiskSession
 
 这里的边界先收紧为 4 条：
 
-- `mux` 只负责复用和分流，不负责对齐、拼接、裁剪
+- `mux` 只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `60KiB` 协议拆片
 - `cache` 左侧面对 `BackendRust`，接受任意起始字节和任意长度
 - `cache` 右侧面对 `DiskSession`，只产出按当前配置块大小对齐、固定块大小的 `read_at/write_at`
-- `DiskSession` 继续只负责远端块 I/O
+- `DiskSession` 继续作为远端 I/O 通道，并在内部吸收共享数据面的单次 `60KiB` 限制
 
 ## 文档目录
 

@@ -220,8 +220,8 @@ client 进入数据面前必须已经完成：
 - 单个 `ReadAt / WriteAt` 的 raw 数据最大长度为 `60KiB`
 - 这个长度只计算实际数据字节串，不计算通用业务头，也不计算 `ReadAt / WriteAt` 固定 body 头
 - `ReadAt / WriteAt` 之外的消息不承载额外 `60KiB` 语义
-- 需要大块 I/O 时，由 client 在协议外主动拆片
-- 对端只处理单个 request，不承担跨 request 的业务重组
+- 需要大块 I/O 时，由发起端在本地协议实现层于 `ReadAt / WriteAt` 之外主动拆片
+- 对端只处理单个 request，协议本身不承担跨 request 的业务重组
 
 补充口径：
 

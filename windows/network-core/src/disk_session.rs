@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use super::error::NetworkClientError;
 use super::gateway_connection::GatewayConnection;
+use super::protocol_client::MAX_DATA_PLANE_RAW_BYTES;
 use super::protocol_client::ProtocolClientError;
 use super::protocol_client::ProtocolStatusCode;
 use super::protocol_client::ReadAtRequest;
@@ -132,6 +133,26 @@ impl DiskSession {
             return Ok(());
         }
 
+        let mut remaining = buffer;
+        let mut chunk_offset = offset;
+        while !remaining.is_empty() {
+            let chunk_len = remaining.len().min(MAX_DATA_PLANE_RAW_BYTES as usize);
+            let (chunk, rest) = remaining.split_at_mut(chunk_len);
+            self.read_at_once(chunk_offset, chunk)?;
+            chunk_offset = chunk_offset
+                .checked_add(chunk_len as u64)
+                .ok_or(NetworkClientError::InvalidArgument("offset"))?;
+            remaining = rest;
+        }
+        Ok(())
+    }
+
+    fn read_at_once(&self, offset: u64, buffer: &mut [u8]) -> Result<(), NetworkClientError> {
+        self.ensure_usable()?;
+        if buffer.is_empty() {
+            return Ok(());
+        }
+
         let request_id = self.connection.allocate_request_id();
         let payload = ReadAtRequest {
             session_id: self.session_id,
@@ -155,6 +176,26 @@ impl DiskSession {
     }
 
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), NetworkClientError> {
+        self.ensure_usable()?;
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        let mut remaining = data;
+        let mut chunk_offset = offset;
+        while !remaining.is_empty() {
+            let chunk_len = remaining.len().min(MAX_DATA_PLANE_RAW_BYTES as usize);
+            let (chunk, rest) = remaining.split_at(chunk_len);
+            self.write_at_once(chunk_offset, chunk)?;
+            chunk_offset = chunk_offset
+                .checked_add(chunk_len as u64)
+                .ok_or(NetworkClientError::InvalidArgument("offset"))?;
+            remaining = rest;
+        }
+        Ok(())
+    }
+
+    fn write_at_once(&self, offset: u64, data: &[u8]) -> Result<(), NetworkClientError> {
         self.ensure_usable()?;
         if data.is_empty() {
             return Ok(());
@@ -234,6 +275,7 @@ mod tests {
     use crate::network::FLAG_RESPONSE;
     use crate::network::GatewayConnection;
     use crate::network::HEADER_SIZE;
+    use crate::network::MAX_DATA_PLANE_RAW_BYTES;
     use crate::network::NetworkClientError;
     use crate::network::PROTOCOL_VERSION;
     use crate::network::ProtocolClientError;
@@ -248,6 +290,18 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::thread;
+
+    fn incompressible_test_data(length: usize) -> Vec<u8> {
+        let mut state = 0x9E3779B97F4A7C15u64;
+        let mut output = Vec::with_capacity(length);
+        for _ in 0..length {
+            state ^= state << 7;
+            state ^= state >> 9;
+            state = state.wrapping_mul(0xA24BAED4963EE407);
+            output.push((state & 0xFF) as u8);
+        }
+        output
+    }
 
     fn staged_connection(endpoint: TransportEndpoint, session_id: u64) -> Arc<GatewayConnection> {
         let connection = GatewayConnection::new(endpoint);
@@ -379,6 +433,239 @@ mod tests {
         assert_eq!(&read_buffer, b"YUME");
 
         session.write_at(12, b"DISK").expect("write should succeed");
+
+        connection.close().expect("close should succeed");
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn disk_session_splits_large_read_requests_by_raw_limit() {
+        let split_len = MAX_DATA_PLANE_RAW_BYTES as usize;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local addr should succeed");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+
+            let first = read_frame_into(&mut stream, &mut buffer)
+                .expect("read first request should succeed")
+                .to_vec();
+            let first_header = crate::network::parse_request_header(&first).expect("parse first");
+            assert_eq!(first_header.op_code, ClientOperationCode::ReadAt);
+            assert_eq!(&first[HEADER_SIZE..HEADER_SIZE + 8], &0u64.to_be_bytes());
+            assert_eq!(
+                &first[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &MAX_DATA_PLANE_RAW_BYTES.to_be_bytes()
+            );
+
+            let mut first_body = Vec::with_capacity(split_len + 1);
+            first_body.push(0);
+            first_body.extend(vec![b'A'; split_len]);
+            let first_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::ReadAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: first_header.request_id,
+                session_id: first_header.session_id,
+            }
+            .encode(&first_body);
+            write_frame(&mut stream, &first_response).expect("write first response");
+
+            let second = read_frame_into(&mut stream, &mut buffer)
+                .expect("read second request should succeed")
+                .to_vec();
+            let second_header =
+                crate::network::parse_request_header(&second).expect("parse second");
+            assert_eq!(second_header.op_code, ClientOperationCode::ReadAt);
+            assert_eq!(
+                &second[HEADER_SIZE..HEADER_SIZE + 8],
+                &u64::from(MAX_DATA_PLANE_RAW_BYTES).to_be_bytes()
+            );
+            assert_eq!(
+                &second[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &4u32.to_be_bytes()
+            );
+
+            let second_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::ReadAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: second_header.request_id,
+                session_id: second_header.session_id,
+            }
+            .encode(&[0, b'B', b'B', b'B', b'B']);
+            write_frame(&mut stream, &second_response).expect("write second response");
+        });
+
+        let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
+        connection.connect().expect("connect should succeed");
+        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+
+        let mut read_buffer = vec![0u8; split_len + 4];
+        session
+            .read_at(0, &mut read_buffer)
+            .expect("read should succeed");
+        assert_eq!(&read_buffer[..split_len], vec![b'A'; split_len]);
+        assert_eq!(&read_buffer[split_len..], b"BBBB");
+
+        connection.close().expect("close should succeed");
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn disk_session_splits_large_write_requests_by_raw_limit() {
+        let split_len = MAX_DATA_PLANE_RAW_BYTES as usize;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local addr should succeed");
+        let write_data = incompressible_test_data(split_len + 4);
+        let first_chunk = write_data[..split_len].to_vec();
+        let second_chunk = write_data[split_len..].to_vec();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+
+            let first = read_frame_into(&mut stream, &mut buffer)
+                .expect("read first request should succeed")
+                .to_vec();
+            let first_header = crate::network::parse_request_header(&first).expect("parse first");
+            assert_eq!(first_header.op_code, ClientOperationCode::WriteAt);
+            assert_eq!(&first[HEADER_SIZE..HEADER_SIZE + 8], &8u64.to_be_bytes());
+            assert_eq!(
+                &first[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &MAX_DATA_PLANE_RAW_BYTES.to_be_bytes()
+            );
+            assert_eq!(first[HEADER_SIZE + 12], 0);
+            assert_eq!(&first[HEADER_SIZE + 13..], first_chunk.as_slice());
+
+            let first_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::WriteAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: first_header.request_id,
+                session_id: first_header.session_id,
+            }
+            .encode(&[]);
+            write_frame(&mut stream, &first_response).expect("write first response");
+
+            let second = read_frame_into(&mut stream, &mut buffer)
+                .expect("read second request should succeed")
+                .to_vec();
+            let second_header =
+                crate::network::parse_request_header(&second).expect("parse second");
+            assert_eq!(second_header.op_code, ClientOperationCode::WriteAt);
+            assert_eq!(
+                &second[HEADER_SIZE..HEADER_SIZE + 8],
+                &(8u64 + u64::from(MAX_DATA_PLANE_RAW_BYTES)).to_be_bytes()
+            );
+            assert_eq!(
+                &second[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &4u32.to_be_bytes()
+            );
+            assert_eq!(second[HEADER_SIZE + 12], 0);
+            assert_eq!(&second[HEADER_SIZE + 13..], second_chunk.as_slice());
+
+            let second_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::WriteAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: second_header.request_id,
+                session_id: second_header.session_id,
+            }
+            .encode(&[]);
+            write_frame(&mut stream, &second_response).expect("write second response");
+        });
+
+        let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
+        connection.connect().expect("connect should succeed");
+        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+
+        session
+            .write_at(8, &write_data)
+            .expect("write should succeed");
+
+        connection.close().expect("close should succeed");
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn disk_session_returns_second_chunk_error_for_large_read() {
+        let split_len = MAX_DATA_PLANE_RAW_BYTES as usize;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local addr should succeed");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+
+            let first = read_frame_into(&mut stream, &mut buffer)
+                .expect("read first request should succeed")
+                .to_vec();
+            let first_header = crate::network::parse_request_header(&first).expect("parse first");
+            assert_eq!(first_header.op_code, ClientOperationCode::ReadAt);
+
+            let mut first_body = Vec::with_capacity(split_len + 1);
+            first_body.push(0);
+            first_body.extend(vec![b'A'; split_len]);
+            let first_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::ReadAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: first_header.request_id,
+                session_id: first_header.session_id,
+            }
+            .encode(&first_body);
+            write_frame(&mut stream, &first_response).expect("write first response");
+
+            let second = read_frame_into(&mut stream, &mut buffer)
+                .expect("read second request should succeed")
+                .to_vec();
+            let second_header =
+                crate::network::parse_request_header(&second).expect("parse second");
+            assert_eq!(second_header.op_code, ClientOperationCode::ReadAt);
+
+            let second_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::ReadAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::ErrIoFailed,
+                reserved: 0,
+                request_id: second_header.request_id,
+                session_id: second_header.session_id,
+            }
+            .encode(&[]);
+            write_frame(&mut stream, &second_response).expect("write second response");
+        });
+
+        let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
+        connection.connect().expect("connect should succeed");
+        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+
+        let mut read_buffer = vec![0u8; split_len + 4];
+        let error = session
+            .read_at(0, &mut read_buffer)
+            .expect_err("second chunk failure should surface");
+        assert_eq!(error, NetworkClientError::IoFailed);
 
         connection.close().expect("close should succeed");
         server.join().expect("server should join");

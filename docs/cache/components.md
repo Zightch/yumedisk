@@ -15,7 +15,7 @@ BackendRust
 这层的重点不是再造一套新的外部接口，而是在 `Media` 边界内把“字节语义”和“块语义”分开：
 
 - `BackendRust` 继续按字节区间读写
-- `DiskSession` 继续按远端块 I/O 工作
+- `DiskSession` 继续按远端 I/O 工作，并在内部吸收共享数据面的单次 `60KiB` 限制
 - `cache` 负责把两边接起来
 
 ## `NetworkMedia`
@@ -45,6 +45,7 @@ BackendRust
 
 - 按配置块大小的对齐
 - 请求拼接和裁剪
+- `60KiB` 协议拆片
 - dirty 状态管理
 - temp 文件管理
 
