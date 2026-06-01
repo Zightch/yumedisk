@@ -9,51 +9,43 @@
   <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
    <path d="m0,0l10,5l-10,5l0,-10z" fill="#4338ca" id="svg_4"/>
   </marker>
-  <marker id="arrow-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
-   <path d="m0,0l10,5l-10,5l0,-10z" fill="#64748b" id="svg_3"/>
-  </marker>
  </defs>
  <g>
   <title>Layer 1</title>
-  <rect width="1800" height="1080" fill="#fcfcfb" id="svg_5"/>
+  <rect stroke="null" width="1800" height="1080" fill="#fcfcfb" id="svg_5"/>
   <text x="90" y="92" class="title" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f172a" font-size="30px" font-weight="700" id="svg_6">NetworkMedia 缓存结构</text>
   <text x="90" y="128" class="subtitle" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="18px" font-weight="600" id="svg_7">当前正式口径：rw 走 cache，ro 继续由 mux 旁路直通 DiskSession</text>
   <rect x="40.76923" y="405.38461" width="300" height="220" class="backend-box" fill="#ffffff" stroke="#111827" stroke-width="4" rx="16" id="svg_8"/>
-  <text x="70" y="446.15385" class="label" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f172a" font-size="22px" font-weight="700" id="svg_9">Backend</text>
-  <text x="70" y="472.30769" class="label" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f172a" font-size="22px" font-weight="700" id="svg_10">Rust</text>
-  <text x="99.69231" y="551.15385" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_11">按字节语义读写 Media</text>
+  <text style="cursor: move;" x="70" y="446.15385" class="label" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f172a" font-size="22px" font-weight="700" id="svg_9">BackendRust</text>
+  <text x="102.76923" y="534.23077" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_11">按字节语义读写 Media</text>
   <path id="svg_12" d="m520,240c0,-10.86758 9.13242,-20 20,-20l829.23077,0c10.86758,0 20,9.13242 20,20l0,520c0,10.86758 -9.13242,20 -20,20l-829.23077,0c-10.86758,0 -20,-9.13242 -20,-20l0,-520z" opacity="undefined" stroke-width="5" stroke="#111827" fill="#fffdf7"/>
   <text x="545.38462" y="263.84616" class="title" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f172a" font-size="30px" font-weight="700" id="svg_13">NetworkMedia</text>
   <text x="546.92308" y="297.69231" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_14">内部容纳 mux、cache 和 session 复用状态</text>
-  <rect x="572.69231" y="411.15385" width="120" height="235" class="mux-box" fill="#fff1f2" stroke="#e11d48" stroke-width="4" rx="14" id="svg_15"/>
-  <text x="590" y="449.61539" class="label" fill="#0f172a" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" font-size="22px" font-weight="700" id="svg_16">mux</text>
-  <text style="cursor: move;" x="591.23077" y="520" class="small" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="15px" font-weight="600" id="svg_17">负责复用分流</text>
-  <text style="cursor: move;" x="592" y="540.38462" class="small" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="15px" font-weight="600" id="svg_18">越界读写</text>
+  <rect x="549.61539" y="411.15385" width="120" height="235" class="mux-box" fill="#fff1f2" stroke="#e11d48" stroke-width="4" rx="14" id="svg_15"/>
+  <text x="562.30769" y="435.76924" class="label" fill="#0f172a" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" font-size="22px" font-weight="700" id="svg_16">mux</text>
+  <text stroke-dasharray="5,5" x="562" y="510.76923" class="small" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="15px" font-weight="600" id="svg_17">负责复用分流</text>
+  <text stroke="null" x="562" y="537.3077" class="small" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="15px" font-weight="600" id="svg_18">越界读写</text>
   <rect x="794.23077" y="322.69231" width="310" height="255" class="cache-box" fill="#fff7ed" stroke="#f97316" stroke-width="5" rx="28" id="svg_19"/>
   <text x="817.38462" y="360.38461" class="label" fill="#0f172a" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" font-size="22px" font-weight="700" id="svg_20">cache</text>
   <text x="803.76923" y="428" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_21">左侧接任意 offset / len</text>
-  <text x="898.84615" y="507.61539" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_22">右侧只产出按配置对齐块</text>
+  <text x="908.07692" y="521.46154" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_22">右侧只产出按配置对齐块</text>
   <text x="865.92308" y="568.76923" class="small" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="15px" font-weight="600" id="svg_23">2Q / dirty / temp / flush</text>
   <rect x="890" y="41.53847" width="220" height="120" class="temp-box" fill="#eef2ff" stroke="#4f46e5" stroke-width="4" rx="18" id="svg_24"/>
   <text x="905.69231" y="71.84616" class="label" fill="#0f172a" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" font-size="22px" font-weight="700" id="svg_25">temp 文件</text>
   <text x="945.38461" y="119.15385" class="small" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="15px" font-weight="600" id="svg_26">cache 独立管理</text>
   <rect x="1451.53846" y="335" width="280" height="330" class="disk-box" fill="#ffffff" stroke="#111827" stroke-width="4" rx="16" id="svg_27"/>
   <text x="1473.23077" y="375.76924" class="label" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f172a" font-size="22px" font-weight="700" id="svg_28">DiskSession</text>
-  <text x="1508.76923" y="518.76923" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_29">远端 read_at / write_at</text>
-  <path d="m354.61539,500c73.86588,0 110.79882,0 205.76923,0" class="path-cache" marker-end="url(#arrow-green)" stroke-width="6" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_30" stroke="#0f766e"/>
+  <text x="1507.23077" y="517.23077" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_29">远端 read_at / write_at</text>
+  <path stroke="#0f766e" d="m354.61539,500c63.92505,0 95.88758,0 178.07693,0" class="path-cache" marker-end="url(#arrow-green)" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_30"/>
   <text x="374.61539" y="453.07692" class="accent" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f766e" font-size="16px" font-weight="700" id="svg_31">任意字节请求进入</text>
-  <path d="m705,478.84616c32.88462,-32.30769 30,-47.69232 80,-98.46154" class="path-cache" marker-end="url(#arrow-green)" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_32" stroke="#0f766e"/>
+  <path stroke="#0f766e" d="m681.92308,469.61539c34.96222,-2.40385 6.73077,-68.75002 98.46154,-70.76924" class="path-cache" marker-end="url(#arrow-green)" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_32"/>
   <path stroke="#0f766e" d="m1116.53845,495.76924c113.21382,0 183.29857,30.3846 318.07692,30.3846" class="path-cache" marker-end="url(#arrow-green)" stroke-width="6" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_33"/>
-  <path d="m685,660.86698c230,140.39661 537.30768,124.39772 757.30768,-53.94392" class="path-pass" marker-end="url(#arrow-gray)" stroke-width="5" fill="none" stroke-dasharray="14 12" stroke-linecap="round" stroke-linejoin="round" id="svg_40" stroke="#64748b"/>
-  <text x="792.92308" y="638.46154" class="accent" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f766e" font-size="16px" font-weight="700" id="svg_34">rw cache path</text>
-  <text x="792.92308" y="665" class="small" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="15px" font-weight="600" id="svg_35">cache 内部完成对齐、整块读取、patch 和命中处理</text>
   <path stroke="#0369a1" d="m1440.76923,565.76923c-118.60496,0 -188.68971,-33.46154 -318.07694,-33.46154" class="path-cache-return" marker-end="url(#arrow-blue)" stroke-width="6" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_36"/>
-  <path d="m785,439c-45.43268,41.53846 -22.25961,30.76931 -81.53845,75.3847" class="path-cache-return" marker-end="url(#arrow-blue)" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_37" stroke="#0369a1"/>
-  <path d="m565,535.38462c-102.49507,0 -140.25641,0 -210.38462,0" class="path-cache-return" marker-end="url(#arrow-blue)" stroke-width="6" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_38" stroke="#0369a1"/>
-  <text x="793.69231" y="691.53847" class="accent-blue" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0369a1" font-size="16px" font-weight="700" id="svg_39">cache 处理后的字节结果返回 BackendRust</text>
+  <path stroke="#0369a1" d="m786.53846,435.92308c-41.61193,5.43168 5.41455,61.91533 -104.61537,61.53854" class="path-cache-return" marker-end="url(#arrow-blue)" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_37"/>
+  <path stroke="#0369a1" d="m529.61539,535.38462c-85.25641,0 -116.66667,0 -175.00001,0" class="path-cache-return" marker-end="url(#arrow-blue)" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_38"/>
   <text x="930" y="875" class="accent-gray" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#64748b" font-size="16px" font-weight="700" id="svg_41">ro passthrough path</text>
   <text x="894" y="900" class="small" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="15px" font-weight="600" id="svg_42">由 mux 旁路 cache，直接复用 DiskSession</text>
-  <path d="m1003.07692,170.76923l0,135" class="path-manage" marker-start="url(#arrow-indigo)" marker-end="url(#arrow-indigo)" stroke="#4338ca" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_43"/>
+  <path stroke="#4338ca" d="m1003.07692,173.84616l0,131.92307" class="path-manage" marker-start="url(#arrow-indigo)" marker-end="url(#arrow-indigo)" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_43"/>
   <text x="1018.84615" y="258.07693" class="label" fill="#0f172a" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" font-size="22px" font-weight="700" id="svg_44">管理</text>
   <rect x="70" y="865" width="1660" height="150" class="legend-box" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2" rx="12" id="svg_45"/>
   <text x="105" y="915" class="label" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f172a" font-size="22px" font-weight="700" id="svg_46">说明</text>
@@ -61,7 +53,9 @@
   <text x="105" y="988" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_48">2. cache 左侧保持字节语义，右侧统一为按配置块大小对齐固定块。</text>
   <text x="880" y="955" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_49">3. temp 文件只归 cache 管，承载 snapshot 和 spilled dirty。</text>
   <text x="880" y="988" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_50">4. DiskSession 继续只是远端 I/O 通道，不感知上层缓存细节。</text>
-  <rect stroke="#111827" x="1237.69229" y="397.6923" width="70.76924" height="235.38462" class="backend-box" fill="#ffffff" stroke-width="4" rx="16" id="svg_52"/>
-  <text x="1251.53845" y="436.92308" class="label" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f172a" font-size="22px" font-weight="700" id="svg_53">AtIo</text>
+  <rect stroke="#111827" x="1183.84614" y="388.46153" width="70.76924" height="235.38462" class="backend-box" fill="#ffffff" stroke-width="4" rx="16" id="svg_52"/>
+  <text x="1199.23076" y="421.53846" class="label" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f172a" font-size="22px" font-weight="700" id="svg_53">AtIo</text>
+  <path stroke="#0f766e" d="m683.4616,626.39434c541.15249,0.08808 387.74047,208.77858 755.38457,9.37489" class="path-cache" marker-end="url(#arrow-green)" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_55"/>
+  <path stroke="#0369a1" d="m1438.84598,603.61537c-380.05613,190.89095 -205.24238,-10.88949 -752.30761,-6.46628" class="path-cache-return" marker-end="url(#arrow-blue)" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_56"/>
  </g>
 </svg>

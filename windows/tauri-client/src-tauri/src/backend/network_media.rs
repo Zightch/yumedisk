@@ -181,7 +181,7 @@ impl Drop for NetworkMedia {
         } = path
         {
             if session.ensure_usable().is_ok() {
-                let _ = cache.wait_for_quiesce(CACHE_QUIESCE_TIMEOUT);
+                let _ = cache.flush_and_wait(CACHE_QUIESCE_TIMEOUT);
             }
             drop(cache);
             let _ = fs::remove_dir_all(temp_dir);
@@ -544,17 +544,362 @@ fn is_terminal_media_error(error: &NetworkClientError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::CACHE_BLOCK_SIZE_BYTES;
+    use super::CACHE_QUIESCE_TIMEOUT;
+    use super::DiskSessionAtIo;
+    use super::InvalidationDispatch;
+    use super::MediaPath;
     use super::NetworkMedia;
+    use super::map_network_error_to_backend_error;
     use backend_rust::BackendError;
     use backend_rust::Media;
+    use cache::Cache;
+    use cache::CacheConfig;
     use network_core::client::DiskSession;
+    use network_core::client::NetworkClientError;
     use network_core::client::SessionMetadata;
+    use network_core::protocol::ClientOperationCode;
+    use network_core::protocol::FLAG_RESPONSE;
+    use network_core::protocol::HEADER_SIZE;
+    use network_core::protocol::MAX_DATA_PLANE_RAW_BYTES;
+    use network_core::protocol::PROTOCOL_VERSION;
+    use network_core::protocol::ProtocolHeader;
+    use network_core::protocol::ProtocolStatusCode;
+    use network_core::protocol::parse_request_header;
     use network_core::test_support::clear_session;
+    use network_core::test_support::expect_client_hello;
     use network_core::test_support::stage_connection;
+    use network_core::transport::MAX_FRAME_PAYLOAD_BYTES;
     use network_core::transport::TransportEndpoint;
+    use network_core::transport::read_frame_into;
+    use network_core::transport::write_frame;
+    use std::fs;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::thread;
+    use std::time::Duration;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
+
+    fn sample_metadata(disk_size_bytes: u64, read_only: bool) -> SessionMetadata {
+        SessionMetadata {
+            disk_size_bytes,
+            read_only,
+            backend_id: [0u8; 16],
+        }
+    }
+
+    fn incompressible_test_data(length: usize) -> Vec<u8> {
+        let mut state = 0x9E3779B97F4A7C15u64;
+        let mut output = Vec::with_capacity(length);
+        for _ in 0..length {
+            state ^= state << 7;
+            state ^= state >> 9;
+            state = state.wrapping_mul(0xA24BAED4963EE407);
+            output.push((state & 0xFF) as u8);
+        }
+        output
+    }
+
+    fn test_temp_dir(prefix: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be valid")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("{prefix}-{unique}"));
+        fs::create_dir_all(&path).expect("test temp dir should create");
+        path
+    }
+
+    #[test]
+    fn read_locked_splits_large_requests_by_raw_limit_on_bypass_path() {
+        let split_len = MAX_DATA_PLANE_RAW_BYTES as usize;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local addr should succeed");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+
+            let first = read_frame_into(&mut stream, &mut buffer)
+                .expect("read first request should succeed")
+                .to_vec();
+            let first_header = parse_request_header(&first).expect("parse first");
+            assert_eq!(first_header.op_code, ClientOperationCode::ReadAt);
+            assert_eq!(&first[HEADER_SIZE..HEADER_SIZE + 8], &0u64.to_be_bytes());
+            assert_eq!(
+                &first[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &MAX_DATA_PLANE_RAW_BYTES.to_be_bytes()
+            );
+            let mut first_body = Vec::with_capacity(split_len + 1);
+            first_body.push(0);
+            first_body.extend(vec![b'A'; split_len]);
+            let first_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::ReadAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: first_header.request_id,
+                session_id: first_header.session_id,
+            }
+            .encode(&first_body);
+            write_frame(&mut stream, &first_response).expect("write first response");
+
+            let second = read_frame_into(&mut stream, &mut buffer)
+                .expect("read second request should succeed")
+                .to_vec();
+            let second_header = parse_request_header(&second).expect("parse second");
+            assert_eq!(second_header.op_code, ClientOperationCode::ReadAt);
+            assert_eq!(
+                &second[HEADER_SIZE..HEADER_SIZE + 8],
+                &u64::from(MAX_DATA_PLANE_RAW_BYTES).to_be_bytes()
+            );
+            assert_eq!(
+                &second[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &4u32.to_be_bytes()
+            );
+            let second_body = [0, b'B', b'B', b'B', b'B'];
+            let second_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::ReadAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: second_header.request_id,
+                session_id: second_header.session_id,
+            }
+            .encode(&second_body);
+            write_frame(&mut stream, &second_response).expect("write second response");
+        });
+
+        let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+        connection.connect().expect("connect should succeed");
+        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let media = NetworkMedia::bind(
+            "A1b2C3d4E5f6G7h8",
+            session,
+            sample_metadata(u64::from(MAX_DATA_PLANE_RAW_BYTES) + 4, true),
+            false,
+        )
+        .expect("bind should succeed");
+
+        let mut buffer = vec![0u8; split_len + 4];
+        media
+            .read_locked(0, &mut buffer)
+            .expect("read should succeed");
+        assert_eq!(&buffer[..split_len], vec![b'A'; split_len]);
+        assert_eq!(&buffer[split_len..], b"BBBB");
+
+        connection.close().expect("close should succeed");
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn write_locked_flushes_cached_block_before_drop() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local addr should succeed");
+        let block_size = CACHE_BLOCK_SIZE_BYTES as usize;
+        let expected_first_block = incompressible_test_data(block_size);
+        let expected_first_block_for_server = expected_first_block.clone();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+
+            let read_request = read_frame_into(&mut stream, &mut buffer)
+                .expect("read request should succeed")
+                .to_vec();
+            let read_header = parse_request_header(&read_request).expect("parse read request");
+            assert_eq!(read_header.op_code, ClientOperationCode::ReadAt);
+            assert_eq!(
+                &read_request[HEADER_SIZE..HEADER_SIZE + 8],
+                &0u64.to_be_bytes()
+            );
+            assert_eq!(
+                &read_request[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &(block_size as u32).to_be_bytes()
+            );
+            let mut read_body = Vec::with_capacity(block_size + 1);
+            read_body.push(0);
+            read_body.extend_from_slice(&expected_first_block_for_server);
+            let read_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::ReadAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: read_header.request_id,
+                session_id: read_header.session_id,
+            }
+            .encode(&read_body);
+            write_frame(&mut stream, &read_response).expect("write read response");
+
+            let write_request = read_frame_into(&mut stream, &mut buffer)
+                .expect("write request should succeed")
+                .to_vec();
+            let write_header = parse_request_header(&write_request).expect("parse write request");
+            assert_eq!(write_header.op_code, ClientOperationCode::WriteAt);
+            assert_eq!(
+                &write_request[HEADER_SIZE..HEADER_SIZE + 8],
+                &0u64.to_be_bytes()
+            );
+            assert_eq!(
+                &write_request[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &(block_size as u32).to_be_bytes()
+            );
+            assert_eq!(write_request[HEADER_SIZE + 12], 0);
+            let payload = &write_request[HEADER_SIZE + 13..];
+            assert_eq!(payload.len(), block_size);
+            assert_eq!(&payload[..4], &expected_first_block_for_server[..4]);
+            assert_eq!(&payload[4..8], b"WXYZ");
+            let write_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::WriteAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: write_header.request_id,
+                session_id: write_header.session_id,
+            }
+            .encode(&[]);
+            write_frame(&mut stream, &write_response).expect("write write response");
+        });
+
+        let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+        connection.connect().expect("connect should succeed");
+        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let media = NetworkMedia::bind(
+            "A1b2C3d4E5f6G7h8",
+            session,
+            sample_metadata(block_size as u64, false),
+            false,
+        )
+        .expect("bind should succeed");
+
+        media
+            .write_locked(4, b"WXYZ")
+            .expect("write should be accepted into cache");
+        drop(media);
+
+        connection.close().expect("close should succeed");
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn drop_forces_tail_flush_before_long_scan_interval() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local addr should succeed");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+
+            let read_request = read_frame_into(&mut stream, &mut buffer)
+                .expect("tail read request should succeed")
+                .to_vec();
+            let read_header = parse_request_header(&read_request).expect("parse tail read request");
+            assert_eq!(read_header.op_code, ClientOperationCode::ReadAt);
+            assert_eq!(
+                &read_request[HEADER_SIZE..HEADER_SIZE + 8],
+                &96u64.to_be_bytes()
+            );
+            assert_eq!(
+                &read_request[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &4u32.to_be_bytes()
+            );
+            let read_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::ReadAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: read_header.request_id,
+                session_id: read_header.session_id,
+            }
+            .encode(&[0, 9, 8, 7, 6]);
+            write_frame(&mut stream, &read_response).expect("write tail read response");
+
+            let write_request = read_frame_into(&mut stream, &mut buffer)
+                .expect("tail write request should succeed")
+                .to_vec();
+            let write_header =
+                parse_request_header(&write_request).expect("parse tail write request");
+            assert_eq!(write_header.op_code, ClientOperationCode::WriteAt);
+            assert_eq!(
+                &write_request[HEADER_SIZE..HEADER_SIZE + 8],
+                &96u64.to_be_bytes()
+            );
+            assert_eq!(
+                &write_request[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &4u32.to_be_bytes()
+            );
+            assert_eq!(write_request[HEADER_SIZE + 12], 0);
+            assert_eq!(&write_request[HEADER_SIZE + 13..], &[1, 2, 3, 4]);
+            let write_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::WriteAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: write_header.request_id,
+                session_id: write_header.session_id,
+            }
+            .encode(&[]);
+            write_frame(&mut stream, &write_response).expect("write tail write response");
+        });
+
+        let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+        connection.connect().expect("connect should succeed");
+        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let invalidation = Arc::new(InvalidationDispatch::default());
+        let temp_dir = test_temp_dir("tauri-network-media-tail-drop");
+        let right = DiskSessionAtIo::new(session.clone(), 100, 32, Arc::clone(&invalidation))
+            .expect("adapter should build");
+        let cache = Cache::new(
+            CacheConfig {
+                fifo_capacity_blocks: 1,
+                lru_capacity_blocks: 1,
+                block_size_bytes: 32,
+                dirty_scan_interval: CACHE_QUIESCE_TIMEOUT + Duration::from_secs(1),
+                temp_max_files: 1,
+                temp_dir: temp_dir.clone(),
+            },
+            right,
+        )
+        .expect("cache should build");
+        let media = NetworkMedia {
+            remote_disk_id: "A1b2C3d4E5f6G7h8".to_string(),
+            disk_size_bytes: 100,
+            read_only: false,
+            invalidation,
+            path: Some(MediaPath::CachedRw {
+                session,
+                cache,
+                temp_dir,
+            }),
+        };
+
+        media
+            .write_locked(96, &[1, 2, 3, 4])
+            .expect("tail write should be accepted into cache");
+        drop(media);
+
+        connection.close().expect("close should succeed");
+        server.join().expect("server should join");
+    }
 
     #[test]
     fn read_locked_marks_media_invalid_when_session_is_terminal() {
@@ -610,5 +955,27 @@ mod tests {
             .write_locked(0, &[1, 2, 3, 4])
             .expect_err("write should be rejected");
         assert_eq!(error, BackendError::InvalidParameter);
+    }
+
+    #[test]
+    fn network_media_maps_network_failures_to_backend_errors() {
+        assert_eq!(
+            map_network_error_to_backend_error(NetworkClientError::SessionUnavailable),
+            BackendError::SessionNotOpen
+        );
+        assert_eq!(
+            map_network_error_to_backend_error(NetworkClientError::Transport(
+                "disconnect".to_string()
+            )),
+            BackendError::SessionNotOpen
+        );
+        assert_eq!(
+            map_network_error_to_backend_error(NetworkClientError::IoFailed),
+            BackendError::InvalidParameter
+        );
+        assert_eq!(
+            map_network_error_to_backend_error(NetworkClientError::InvalidIo("read_only")),
+            BackendError::InvalidParameter
+        );
     }
 }
