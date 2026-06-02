@@ -76,15 +76,43 @@ CliHost
 - `ConnHeartbeat`
 - connection 保活
 
+### `MountedNetworkDisk`
+
+表示 `NetworkMountRegistry` 中一条已经成功挂到 backend 的网络盘记录，当前承接：
+
+- `addr`
+- `disk_id`
+- `remote_backend_id`
+- `DiskSession`
+- `disk_size_bytes`
+- `read_only`
+- `cache_enabled`
+
+它负责：
+
+- 作为本地已挂载网络盘的注册项
+- 向宿主导出挂载结果和 debug 视图
+- 参与 `(server_addr, remote_disk_id)` / `(server_addr, remote_backend_id)` 重复拒绝
+- 在清理阶段保留足够的 session / addr 信息
+
+它不负责：
+
+- 实际读写
+- 协议认证
+- cache 内部行为
+
 ### `NetworkMedia`
 
 表示真正挂到 backend 的网络盘介质视图，固定显式持有：
 
 - `disk_id`
-- `DiskSession`
 - `disk_size_bytes`
 - `read_only`
-- `remote_backend_id`
+- `cache_enabled`
+- invalidation handler 分发器
+- 一个实际数据路径
+  - 直通 `Direct`
+  - 或 `CachedRw`
 
 `NetworkMedia` 不负责：
 
@@ -94,6 +122,9 @@ CliHost
 - 自动重连
 - 自动 reopen
 - 共享数据面单次 `60KiB` 协议拆片
+- `remote_backend_id` 重复拒绝
+
+当前 `remote_backend_id` 不保存在 `NetworkMedia`，而是保存在 `MountedNetworkDisk`，只用于本地重复拒绝与挂载注册管理。
 
 ## claim code 口径
 
@@ -107,6 +138,26 @@ CliHost
 - `auth_verifier` 和后续 `proof` 在线上传输都使用原始 `64` 字节，不做十六进制编码
 
 这是一条 client 实现规则，不是 `docs/network/define` 强行规定的 UI 输入格式。
+
+## runtime 命令面与缓存开关
+
+当前 `rust-cli shell` 的相关命令面固定为：
+
+- `auth <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]`
+- `cc [fifo=<n>] [lru=<n>] [temp=<n>] [block=<bytes>] [scan=<ms>]`
+
+固定口径：
+
+- `auth` 里的 `cache` 开关只作用于当前这一笔挂载
+- `auth` 省略 `cache` 时，默认按 `true` 处理
+- `cc` 只修改“后续新建 network mount”使用的默认 cache 参数
+- 已经建好的 `NetworkMedia` 不会因为后续执行 `cc` 而重新构建或热切换 cache
+- 若当前挂载最终没有进入 cache 路径，则 `cc` 参数对该挂载不生效
+
+因此当前 `rust-cli` 的 cache 控制分成两层：
+
+- `auth cache=<true|false>` 决定“这一笔挂载要不要尝试接 cache”
+- `cc ...` 决定“当这一笔挂载确实进入 cache 路径时，用什么默认 cache 参数”
 
 ## 连接复用边界
 
@@ -131,7 +182,8 @@ acquire/reuse GatewayConnection
   -> build DiskSession
   -> SessionDescribe(session_id)
   -> duplicate check by (server_addr, remote_disk_id) and (server_addr, remote_backend_id)
-  -> bind NetworkMedia(disk_id, session, metadata)
+  -> resolve actual data path by (metadata.read_only, auth cache toggle)
+  -> bind NetworkMedia(disk_id, session, metadata, cache_enabled, cache_defaults)
   -> create managed disk
 ```
 
@@ -141,6 +193,8 @@ acquire/reuse GatewayConnection
 - rust-cli 不从 `SessionOpen` 推导 metadata
 - `remote_backend_id` 只从 `SessionDescribe` 获取
 - `NetworkMedia` 一定显式记录 `disk_id`
+- `auth cache=false` 不会阻止 `SessionOpen` / `SessionDescribe`，它只影响本地 `NetworkMedia` 选哪条数据路径
+- 当前挂载结果里导出的 `cache_enabled` 是“实际启用状态”，不是单纯的命令输入值
 
 ## 唯一性口径
 
@@ -185,22 +239,36 @@ acquire/reuse GatewayConnection
 
 - `disk_size_bytes`
 - `read_only`
+
+同时当前本地还会在进入 `NetworkMedia` 之前单独使用：
+
 - `backend_id`
 
 I/O 的固定口径为：
 
 - `NetworkMedia` 继续先按真实 `disk_size_bytes` 做越界判断
-- `ro` 旁路和 `rw` cache 右侧都直接调用 `DiskSession::read_at()` / `write_at()`
+- 直通路径和 `cache` 右侧都直接调用 `DiskSession::read_at()` / `write_at()`
 - `DiskSession` 左侧吸收任意长度读写请求
 - `DiskSession` 在真正发单次共享数据面请求前统一按 `60KiB` 拆成多个子请求
 - server 不负责替 client 做跨请求重组
 - 共享数据面的单次 `60KiB raw 数据` 语义统一见 [data-plane](../define/data-plane.md)
 
-### 当前 `rw` 缓存路径固定口径
+### 当前 `NetworkMedia` mux 固定口径
 
-当前 `rust-cli` 的 `rw` 路径已经接入 `cache`，固定口径为：
+当前 `rust-cli` 的 `NetworkMedia` `mux` 固定为：
 
 - `mux` 先按 `SessionDescribe.disk_size_bytes` 对外层请求做真实越界判断
+- 若 `SessionDescribe.read_only == true`，无论 `auth cache=<...>` 怎么传，都固定走直通 `Direct`
+- 若 `SessionDescribe.read_only == false` 且 `auth cache=false`，固定走直通 `Direct`
+- 若 `SessionDescribe.read_only == false` 且 `auth cache=true`，才进入 `CachedRw`
+- `debug_network_mount` / `mounted ...` 输出中的 `cache_enabled` 表示这次挂载最终是否真的进入 `CachedRw`
+
+### 当前 `CachedRw` 路径固定口径
+
+当前 `rust-cli` 的 `CachedRw` 路径固定口径为：
+
+- `cache` 只在 `metadata.read_only == false && auth cache=true` 时接入
+- 接入 `cache` 时使用当次 bind 时刻的 `cc` 默认参数
 - `cache` 右侧 `DiskSessionAtIo` 会把真实容量按 cache block size 视为一个向上对齐后的逻辑尾块，只用于服务最后一个不足整块的块
 - 命中最后一个不足整块的尾块时，读路径只拉取真实前缀并在本地补 `0`；写路径只推送真实前缀，超出真实 EOF 的尾部直接丢弃
 - `rw` 路径的 `write_locked()` 成功，只表示本地 cache 已接受写入，不再等价于远端已经确认写成功
