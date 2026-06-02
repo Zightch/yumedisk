@@ -37,6 +37,10 @@ pub trait TestAtIo: AtIo {
     fn take_log(&self) -> Vec<IoLogEntry>;
 
     fn in_flight_count(&self) -> usize;
+
+    fn peak_in_flight_count(&self) -> usize;
+
+    fn reset_peak_in_flight_count(&self);
 }
 
 #[derive(Debug)]
@@ -44,6 +48,7 @@ struct IoRecorder {
     block_size_bytes: u32,
     next_sequence: AtomicU64,
     in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
     log: Mutex<Vec<IoLogEntry>>,
 }
 
@@ -54,12 +59,25 @@ impl IoRecorder {
             block_size_bytes,
             next_sequence: AtomicU64::new(1),
             in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
             log: Mutex::new(Vec::new()),
         }
     }
 
     fn begin_call(&self) -> u64 {
-        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut peak = self.peak_in_flight.load(Ordering::SeqCst);
+        while in_flight > peak {
+            match self.peak_in_flight.compare_exchange(
+                peak,
+                in_flight,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => peak = observed,
+            }
+        }
         self.next_sequence.fetch_add(1, Ordering::SeqCst)
     }
 
@@ -82,6 +100,15 @@ impl IoRecorder {
 
     fn in_flight_count(&self) -> usize {
         self.in_flight.load(Ordering::SeqCst)
+    }
+
+    fn peak_in_flight_count(&self) -> usize {
+        self.peak_in_flight.load(Ordering::SeqCst)
+    }
+
+    fn reset_peak_in_flight_count(&self) {
+        let current = self.in_flight.load(Ordering::SeqCst);
+        self.peak_in_flight.store(current, Ordering::SeqCst);
     }
 
     fn block_index(&self, offset: u64) -> u64 {
@@ -144,6 +171,14 @@ impl MemoryAtIo {
         self.inner.recorder.in_flight_count()
     }
 
+    pub fn peak_in_flight_count(&self) -> usize {
+        self.inner.recorder.peak_in_flight_count()
+    }
+
+    pub fn reset_peak_in_flight_count(&self) {
+        self.inner.recorder.reset_peak_in_flight_count();
+    }
+
     pub fn storage_slice(&self, offset: usize, length: usize) -> Vec<u8> {
         self.inner.storage.lock().unwrap()[offset..offset + length].to_vec()
     }
@@ -160,6 +195,14 @@ impl TestAtIo for MemoryAtIo {
 
     fn in_flight_count(&self) -> usize {
         self.in_flight_count()
+    }
+
+    fn peak_in_flight_count(&self) -> usize {
+        self.peak_in_flight_count()
+    }
+
+    fn reset_peak_in_flight_count(&self) {
+        self.reset_peak_in_flight_count();
     }
 }
 
@@ -296,6 +339,14 @@ impl FileBackedAtIo {
         self.inner.recorder.in_flight_count()
     }
 
+    pub fn peak_in_flight_count(&self) -> usize {
+        self.inner.recorder.peak_in_flight_count()
+    }
+
+    pub fn reset_peak_in_flight_count(&self) {
+        self.inner.recorder.reset_peak_in_flight_count();
+    }
+
     pub fn storage_slice(&self, offset: u64, length: usize) -> std::io::Result<Vec<u8>> {
         let mut buffer = vec![0u8; length];
         let mut file = File::open(&self.inner.path)?;
@@ -316,6 +367,14 @@ impl TestAtIo for FileBackedAtIo {
 
     fn in_flight_count(&self) -> usize {
         self.in_flight_count()
+    }
+
+    fn peak_in_flight_count(&self) -> usize {
+        self.peak_in_flight_count()
+    }
+
+    fn reset_peak_in_flight_count(&self) {
+        self.reset_peak_in_flight_count();
     }
 }
 

@@ -1,0 +1,277 @@
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::test_support::{
+    IoTimings, MemoryAtIo, PerfScope, TestTempDir, assert_quiesced_invariants, wait_until,
+};
+use crate::{Cache, CacheConfig};
+
+const BLOCK_SIZE: u32 = 4096;
+
+fn perf_config(
+    temp_dir: &TestTempDir,
+    fifo_capacity_blocks: usize,
+    lru_capacity_blocks: usize,
+    dirty_scan_interval: Duration,
+    temp_max_files: usize,
+) -> CacheConfig {
+    CacheConfig {
+        fifo_capacity_blocks,
+        lru_capacity_blocks,
+        block_size_bytes: BLOCK_SIZE,
+        dirty_scan_interval,
+        temp_max_files,
+        temp_dir: temp_dir.path().to_path_buf(),
+    }
+}
+
+fn test_bytes(length: usize) -> Vec<u8> {
+    (0..length).map(|index| (index % 251) as u8).collect()
+}
+
+#[test]
+fn perf_p0_hot_read_second_pass_is_backend_free() {
+    let temp_dir = TestTempDir::with_prefix("cache-perf-p0");
+    let logical_len = BLOCK_SIZE as usize * 4;
+    let storage = test_bytes(BLOCK_SIZE as usize * 8);
+    let right = MemoryAtIo::with_timings(
+        BLOCK_SIZE,
+        storage.clone(),
+        IoTimings {
+            read_delay: Duration::from_millis(25),
+            write_delay: Duration::ZERO,
+        },
+    );
+    let config = perf_config(&temp_dir, 4, 4, Duration::from_secs(1), 2);
+    let cache = Cache::new(config.clone(), right).unwrap();
+
+    let mut cold_buffer = vec![0u8; logical_len];
+    let cold_scope = PerfScope::start(&cache);
+    cache.read_locked(0, &mut cold_buffer).unwrap();
+    let cold = cold_scope.finish(&cache, logical_len, 0);
+
+    let mut hot_buffer = vec![0u8; logical_len];
+    let hot_scope = PerfScope::start(&cache);
+    cache.read_locked(0, &mut hot_buffer).unwrap();
+    let hot = hot_scope.finish(&cache, logical_len, 0);
+
+    assert_eq!(cold_buffer, storage[..logical_len].to_vec());
+    assert_eq!(hot_buffer, cold_buffer);
+    assert_eq!(cold.right_read_ops, 4);
+    assert_eq!(cold.right_read_bytes, logical_len);
+    assert_eq!(cold.temp_read_ops, 0);
+    assert_eq!(cold.temp_write_ops, 0);
+    assert_eq!(hot.right_read_ops, 0);
+    assert_eq!(hot.right_read_bytes, 0);
+    assert_eq!(hot.temp_read_ops, 0);
+    assert_eq!(hot.temp_write_ops, 0);
+    assert!(
+        hot.elapsed.as_nanos() * 5 < cold.elapsed.as_nanos(),
+        "expected hot read to be at least 5x faster: cold={:?}, hot={:?}",
+        cold.elapsed,
+        hot.elapsed
+    );
+
+    assert_quiesced_invariants(&cache, &config, Duration::from_secs(1));
+}
+
+#[test]
+fn perf_p1_cold_read_keeps_backend_parallelism() {
+    let temp_dir = TestTempDir::with_prefix("cache-perf-p1");
+    let thread_count = 8usize;
+    let logical_len = BLOCK_SIZE as usize * thread_count;
+    let read_delay = Duration::from_millis(40);
+    let right = MemoryAtIo::with_timings(
+        BLOCK_SIZE,
+        test_bytes(logical_len),
+        IoTimings {
+            read_delay,
+            write_delay: Duration::ZERO,
+        },
+    );
+    let config = perf_config(&temp_dir, 8, 8, Duration::from_secs(1), 2);
+    let cache = Arc::new(Cache::new(config.clone(), right).unwrap());
+    let start_barrier = Arc::new(Barrier::new(thread_count + 1));
+
+    let scope = PerfScope::start(cache.as_ref());
+    let workers = (0..thread_count)
+        .map(|index| {
+            let cache = Arc::clone(&cache);
+            let start_barrier = Arc::clone(&start_barrier);
+            thread::spawn(move || {
+                let mut buffer = vec![0u8; BLOCK_SIZE as usize];
+                start_barrier.wait();
+                cache
+                    .read_locked(index as u64 * BLOCK_SIZE as u64, &mut buffer)
+                    .unwrap();
+                buffer
+            })
+        })
+        .collect::<Vec<_>>();
+
+    start_barrier.wait();
+    for worker in workers {
+        let buffer = worker.join().unwrap();
+        assert_eq!(buffer.len(), BLOCK_SIZE as usize);
+    }
+    let report = scope.finish(cache.as_ref(), logical_len, 0);
+
+    assert_eq!(report.right_read_ops, thread_count);
+    assert_eq!(report.right_read_bytes, logical_len);
+    assert!(
+        report.peak_right_in_flight >= 4,
+        "expected backend in-flight peak >= 4, got {}",
+        report.peak_right_in_flight
+    );
+    assert!(
+        report.effective_parallelism(read_delay) >= 3.0,
+        "expected effective parallelism >= 3, report={report:?}"
+    );
+
+    assert_quiesced_invariants(cache.as_ref(), &config, Duration::from_secs(1));
+}
+
+#[test]
+fn perf_p2_baseline_full_block_cold_write_still_reads_before_write() {
+    let temp_dir = TestTempDir::with_prefix("cache-perf-p2");
+    let block_count = 4usize;
+    let logical_len = BLOCK_SIZE as usize * block_count;
+    let right = MemoryAtIo::from_bytes(BLOCK_SIZE, test_bytes(logical_len));
+    let config = perf_config(&temp_dir, 2, 2, Duration::from_millis(1), 2);
+    let cache = Cache::new(config.clone(), right.clone()).unwrap();
+    let mut expected = test_bytes(logical_len);
+
+    let scope = PerfScope::start(&cache);
+    for block_index in 0..block_count {
+        let offset = block_index as u64 * BLOCK_SIZE as u64;
+        let data = vec![0xA0 + block_index as u8; BLOCK_SIZE as usize];
+        cache.write_locked(offset, &data).unwrap();
+        let start = block_index * BLOCK_SIZE as usize;
+        let end = start + BLOCK_SIZE as usize;
+        expected[start..end].copy_from_slice(&data);
+    }
+    cache.flush_and_wait(Duration::from_secs(2)).unwrap();
+    let report = scope.finish(&cache, 0, logical_len);
+
+    assert_eq!(right.storage_slice(0, logical_len), expected);
+    assert_eq!(
+        report.right_read_ops, block_count,
+        "baseline should reproduce full-block cold write read-before-write"
+    );
+    assert_eq!(report.right_read_bytes, logical_len);
+    assert_eq!(report.right_write_bytes, logical_len);
+
+    assert_quiesced_invariants(&cache, &config, Duration::from_secs(1));
+}
+
+#[test]
+fn perf_p3_partial_write_reads_once_per_unique_block() {
+    let temp_dir = TestTempDir::with_prefix("cache-perf-p3");
+    let block_count = 6usize;
+    let storage_len = BLOCK_SIZE as usize * block_count;
+    let right = MemoryAtIo::from_bytes(BLOCK_SIZE, test_bytes(storage_len));
+    let config = perf_config(&temp_dir, 4, 4, Duration::from_millis(1), 2);
+    let cache = Cache::new(config.clone(), right.clone()).unwrap();
+    let mut expected = test_bytes(storage_len);
+    let patch_len = 512usize;
+    let touched_blocks = [0usize, 2, 4];
+    let writes_per_block = 4usize;
+
+    let scope = PerfScope::start(&cache);
+    for block_index in touched_blocks {
+        for patch_index in 0..writes_per_block {
+            let offset = block_index * BLOCK_SIZE as usize + patch_index * patch_len;
+            let data = vec![0x30 + block_index as u8 + patch_index as u8; patch_len];
+            cache.write_locked(offset as u64, &data).unwrap();
+            expected[offset..offset + patch_len].copy_from_slice(&data);
+        }
+    }
+    cache.flush_and_wait(Duration::from_secs(2)).unwrap();
+    let report = scope.finish(
+        &cache,
+        0,
+        touched_blocks.len() * writes_per_block * patch_len,
+    );
+
+    assert_eq!(right.storage_slice(0, storage_len), expected);
+    assert_eq!(report.right_read_ops, touched_blocks.len());
+    assert_eq!(
+        report.right_read_bytes,
+        touched_blocks.len() * BLOCK_SIZE as usize
+    );
+
+    assert_quiesced_invariants(&cache, &config, Duration::from_secs(1));
+}
+
+#[test]
+fn perf_p4_temp_slot_wait_does_not_block_resident_hit() {
+    let temp_dir = TestTempDir::with_prefix("cache-perf-p4");
+    let storage_len = BLOCK_SIZE as usize * 8;
+    let initial = test_bytes(storage_len);
+    let right = MemoryAtIo::from_bytes(BLOCK_SIZE, initial.clone());
+    let config = perf_config(&temp_dir, 1, 1, Duration::from_secs(60), 1);
+    let cache = Arc::new(Cache::new(config.clone(), right.clone()).unwrap());
+    let resident_block_base = BLOCK_SIZE as u64 * 3;
+
+    cache
+        .read_locked(resident_block_base, &mut [0u8; 1])
+        .unwrap();
+    cache
+        .read_locked(resident_block_base, &mut [0u8; 1])
+        .unwrap();
+    cache.write_locked(4, &[200, 201, 202]).unwrap();
+    cache
+        .write_locked(BLOCK_SIZE as u64 + 36, &[210, 211])
+        .unwrap();
+    let _ = cache.right().take_log();
+
+    let scope = PerfScope::start(cache.as_ref());
+    let waiting_cache = Arc::clone(&cache);
+    let waiting = thread::spawn(move || {
+        let mut buffer = [0u8; 1];
+        waiting_cache
+            .read_locked(BLOCK_SIZE as u64 * 2, &mut buffer)
+            .unwrap();
+        buffer[0]
+    });
+
+    wait_until(Duration::from_secs(1), || {
+        cache.debug_snapshot().foreground_dirty_eviction_waiters > 0
+    });
+
+    let mut hit_buffer = vec![0u8; 4];
+    let hit_started_at = Instant::now();
+    cache
+        .read_locked(resident_block_base, &mut hit_buffer)
+        .unwrap();
+    cache
+        .write_locked(resident_block_base + 4, &[250, 251])
+        .unwrap();
+    let resident_hit_elapsed = hit_started_at.elapsed();
+
+    cache.release_spilled_temp_for_test(0).unwrap();
+    assert_eq!(waiting.join().unwrap(), initial[BLOCK_SIZE as usize * 2]);
+    let report = scope.finish(cache.as_ref(), 5, 2);
+
+    assert_eq!(
+        hit_buffer,
+        initial[BLOCK_SIZE as usize * 3..BLOCK_SIZE as usize * 3 + 4].to_vec()
+    );
+    assert!(
+        report.wait_temp_slot_count >= 1,
+        "expected temp-slot waits under pressure, report={report:?}"
+    );
+    assert!(
+        !report.wait_temp_slot_time.is_zero(),
+        "expected temp-slot wait time to be observable, report={report:?}"
+    );
+    assert!(
+        resident_hit_elapsed < Duration::from_millis(30),
+        "resident hit should stay fast under temp pressure: {:?}",
+        resident_hit_elapsed
+    );
+
+    cache.flush_and_wait(Duration::from_secs(2)).unwrap();
+    assert_quiesced_invariants(cache.as_ref(), &config, Duration::from_secs(2));
+}

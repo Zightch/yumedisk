@@ -19,7 +19,8 @@ use crate::resident::{LoadState, TwoQueueResident};
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{
-    CacheSnapshot, HookPoint, SpilledDirtySnapshot, TempFailureController, TestHooks,
+    CacheSnapshot, HookPoint, SpilledDirtySnapshot, TempFailureController, TempIoLogEntry,
+    TempIoStats, TestHooks, WaitKind, WaitStatsSnapshot,
 };
 use crate::{AtIo, CacheConfig, CacheError};
 
@@ -245,9 +246,40 @@ impl<R: AtIo + 'static> Cache<R> {
         snapshot
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn take_temp_io_log(&self) -> Vec<TempIoLogEntry> {
+        self.deps.temp().take_io_log()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn temp_io_stats_snapshot(&self) -> TempIoStats {
+        self.deps.temp().io_stats_snapshot()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn wait_stats_snapshot(&self) -> WaitStatsSnapshot {
+        self.deps.waits().snapshot()
+    }
+
     #[cfg(test)]
     fn temp_store(&self) -> &TempStore {
         self.deps.temp()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_spilled_temp_for_test(&self, block_index: u64) -> Result<(), CacheError> {
+        {
+            let mut state = self.state.lock().unwrap();
+            let removed = state.spilled_dirty.remove(&block_index);
+            if removed.is_none() {
+                return Err(CacheError::InvariantViolation(
+                    "spilled dirty block missing during test temp release",
+                ));
+            }
+        }
+        self.deps.temp().remove_block(block_index)?;
+        self.state_changed.notify_all();
+        Ok(())
     }
 
     fn read_touched_block(
@@ -463,7 +495,17 @@ impl<R: AtIo + 'static> Cache<R> {
             }
         }
 
+        #[cfg(any(test, feature = "test-hooks"))]
+        let wait_started_at = Instant::now();
         state = self.state_changed.wait(state).unwrap();
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.deps.waits().record(
+            match reason {
+                WaitReason::Generic => WaitKind::Generic,
+                WaitReason::DirtyEvictionTempSlot => WaitKind::TempSlot,
+            },
+            wait_started_at.elapsed(),
+        );
         if state.stop_requested {
             Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
             return Err(CacheError::Stopped);

@@ -2,6 +2,8 @@ mod block;
 mod cache;
 #[cfg(test)]
 mod cache_p2_tests;
+#[cfg(test)]
+mod cache_perf_tests;
 mod config;
 mod deps;
 mod error;

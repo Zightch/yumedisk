@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use crate::CacheError;
 #[cfg(any(test, feature = "test-hooks"))]
-use crate::test_support::{TempFailureController, TempFaultOperation};
+use crate::test_support::{
+    TempFailureController, TempFaultOperation, TempIoLogEntry, TempIoOperation, TempIoRecorder,
+    TempIoStats,
+};
 #[cfg(not(any(test, feature = "test-hooks")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TempFaultOperation {
@@ -18,6 +21,8 @@ pub(crate) struct TempStore {
     root: PathBuf,
     #[cfg(any(test, feature = "test-hooks"))]
     failures: TempFailureController,
+    #[cfg(any(test, feature = "test-hooks"))]
+    stats: TempIoRecorder,
 }
 
 impl TempStore {
@@ -26,6 +31,8 @@ impl TempStore {
             root,
             #[cfg(any(test, feature = "test-hooks"))]
             failures: TempFailureController::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            stats: TempIoRecorder::default(),
         }
     }
 
@@ -40,78 +47,96 @@ impl TempStore {
     }
 
     pub(crate) fn write_block(&self, block_index: u64, data: &[u8]) -> Result<(), CacheError> {
-        let final_path = self.path_for_block(block_index);
-        let pending_path = self.pending_path_for_block(block_index);
-        let backup_path = self.backup_path_for_block(block_index);
-        self.inject_failure(
-            TempFaultOperation::Write,
-            block_index,
-            &pending_path,
-            "write temp file",
-        )?;
+        let result = (|| {
+            let final_path = self.path_for_block(block_index);
+            let pending_path = self.pending_path_for_block(block_index);
+            let backup_path = self.backup_path_for_block(block_index);
+            self.inject_failure(
+                TempFaultOperation::Write,
+                block_index,
+                &pending_path,
+                "write temp file",
+            )?;
 
-        self.remove_if_exists(&pending_path)?;
-        self.remove_if_exists(&backup_path)?;
-        self.write_pending_file(&pending_path, data)?;
+            self.remove_if_exists(&pending_path)?;
+            self.remove_if_exists(&backup_path)?;
+            self.write_pending_file(&pending_path, data)?;
 
-        let final_exists = final_path.exists();
-        if final_exists {
-            fs::rename(&final_path, &backup_path).map_err(|error| CacheError::TempIo {
-                operation: "rename temp file to backup",
-                path: final_path.clone(),
-                kind: error.kind(),
-            })?;
-        }
-
-        match fs::rename(&pending_path, &final_path) {
-            Ok(()) => {
-                let _ = self.remove_if_exists(&backup_path);
-                Ok(())
-            }
-            Err(error) => {
-                if final_exists {
-                    let _ = fs::rename(&backup_path, &final_path);
-                }
-                let _ = self.remove_if_exists(&pending_path);
-                Err(CacheError::TempIo {
-                    operation: "rename pending temp file into place",
-                    path: pending_path,
+            let final_exists = final_path.exists();
+            if final_exists {
+                fs::rename(&final_path, &backup_path).map_err(|error| CacheError::TempIo {
+                    operation: "rename temp file to backup",
+                    path: final_path.clone(),
                     kind: error.kind(),
-                })
+                })?;
             }
-        }
+
+            match fs::rename(&pending_path, &final_path) {
+                Ok(()) => {
+                    let _ = self.remove_if_exists(&backup_path);
+                    Ok(())
+                }
+                Err(error) => {
+                    if final_exists {
+                        let _ = fs::rename(&backup_path, &final_path);
+                    }
+                    let _ = self.remove_if_exists(&pending_path);
+                    Err(CacheError::TempIo {
+                        operation: "rename pending temp file into place",
+                        path: pending_path,
+                        kind: error.kind(),
+                    })
+                }
+            }
+        })();
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.stats
+            .record(TempIoOperation::Write, block_index, data.len(), &result);
+        result
     }
 
     pub(crate) fn read_block(&self, block_index: u64, buffer: &mut [u8]) -> Result<(), CacheError> {
-        let path = self.path_for_block(block_index);
-        self.inject_failure(
-            TempFaultOperation::Read,
-            block_index,
-            &path,
-            "read temp file",
-        )?;
-        let mut file = File::open(&path).map_err(|error| CacheError::TempIo {
-            operation: "open temp file for read",
-            path: path.clone(),
-            kind: error.kind(),
-        })?;
-        file.read_exact(buffer).map_err(|error| CacheError::TempIo {
-            operation: "read temp file",
-            path,
-            kind: error.kind(),
-        })
+        let result = (|| {
+            let path = self.path_for_block(block_index);
+            self.inject_failure(
+                TempFaultOperation::Read,
+                block_index,
+                &path,
+                "read temp file",
+            )?;
+            let mut file = File::open(&path).map_err(|error| CacheError::TempIo {
+                operation: "open temp file for read",
+                path: path.clone(),
+                kind: error.kind(),
+            })?;
+            file.read_exact(buffer).map_err(|error| CacheError::TempIo {
+                operation: "read temp file",
+                path,
+                kind: error.kind(),
+            })
+        })();
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.stats
+            .record(TempIoOperation::Read, block_index, buffer.len(), &result);
+        result
     }
 
     #[allow(dead_code)]
     pub(crate) fn remove_block(&self, block_index: u64) -> Result<(), CacheError> {
-        let path = self.path_for_block(block_index);
-        self.inject_failure(
-            TempFaultOperation::Delete,
-            block_index,
-            &path,
-            "remove temp file",
-        )?;
-        self.remove_if_exists(&path)
+        let result = (|| {
+            let path = self.path_for_block(block_index);
+            self.inject_failure(
+                TempFaultOperation::Delete,
+                block_index,
+                &path,
+                "remove temp file",
+            )?;
+            self.remove_if_exists(&path)
+        })();
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.stats
+            .record(TempIoOperation::Delete, block_index, 0, &result);
+        result
     }
 
     fn pending_path_for_block(&self, block_index: u64) -> PathBuf {
@@ -187,6 +212,16 @@ impl TempStore {
         _label: &'static str,
     ) -> Result<(), CacheError> {
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn take_io_log(&self) -> Vec<TempIoLogEntry> {
+        self.stats.take_log()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn io_stats_snapshot(&self) -> TempIoStats {
+        self.stats.stats_snapshot()
     }
 }
 

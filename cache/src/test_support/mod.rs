@@ -1,6 +1,7 @@
 mod faults;
 mod hooks;
 mod io;
+mod perf;
 mod quiesce;
 mod snapshot;
 mod stress;
@@ -9,6 +10,11 @@ mod temp_dir;
 pub use faults::{FailureRuleId, IoFailureController, TempFailureController, TempFaultOperation};
 pub use hooks::{GateHook, HookPoint, ManualGateController, StateDumpHook, TestHooks};
 pub use io::{FileBackedAtIo, IoLogEntry, IoOperation, IoTimings, MemoryAtIo, TestAtIo};
+pub use perf::{
+    PerfReport, PerfScope, TempIoLogEntry, TempIoOperation, TempIoStats, WaitKind,
+    WaitStatsSnapshot,
+};
+pub(crate) use perf::{TempIoRecorder, WaitRecorder};
 pub use quiesce::{QuiesceTimeout, wait_for_quiesce, wait_until};
 pub use snapshot::{
     CacheSnapshot, LoadStateSnapshot, QueueKindSnapshot, ResidentBlockSnapshot, ResidentSnapshot,
