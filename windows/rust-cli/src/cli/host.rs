@@ -73,6 +73,7 @@ pub struct NetworkMountResult {
     pub session_id: u64,
     pub disk_size_bytes: u64,
     pub read_only: bool,
+    pub cache_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +90,7 @@ struct MountedNetworkDisk {
     session: DiskSession,
     disk_size_bytes: u64,
     read_only: bool,
+    cache_enabled: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -246,6 +248,7 @@ impl CliHost {
         addr: &str,
         claim_code: &str,
         target_id: Option<u32>,
+        cache_enabled: bool,
     ) -> AppResult<NetworkMountResult> {
         let target_id = target_id.unwrap_or_else(|| self.context.find_first_free_target());
         if target_id > YUMEDISK_MAX_USABLE_TARGET_ID {
@@ -290,6 +293,7 @@ impl CliHost {
             auth.disk_id().to_string(),
             session.clone(),
             metadata,
+            cache_enabled,
             cache_defaults,
         )
         .map_err(|error| {
@@ -308,6 +312,7 @@ impl CliHost {
             session.clone(),
             metadata.disk_size_bytes,
             metadata.read_only,
+            media.cache_enabled(),
         );
 
         let disk_config = DiskConfig {
@@ -578,6 +583,7 @@ impl MountedNetworkDisk {
         session: DiskSession,
         disk_size_bytes: u64,
         read_only: bool,
+        cache_enabled: bool,
     ) -> Self {
         Self {
             addr,
@@ -586,6 +592,7 @@ impl MountedNetworkDisk {
             session,
             disk_size_bytes,
             read_only,
+            cache_enabled,
         }
     }
 
@@ -601,6 +608,7 @@ impl MountedNetworkDisk {
             session_id: self.session.session_id(),
             disk_size_bytes: self.disk_size_bytes,
             read_only: self.read_only,
+            cache_enabled: self.cache_enabled,
         }
     }
 }
@@ -922,6 +930,7 @@ mod tests {
                 session,
                 disk_size_bytes: 4096,
                 read_only: false,
+                cache_enabled: false,
             },
             connection,
             server,
@@ -955,6 +964,7 @@ mod tests {
                 session,
                 disk_size_bytes: 4096,
                 read_only: false,
+                cache_enabled: false,
             },
         )]);
 
@@ -998,6 +1008,7 @@ mod tests {
                 session_id: 99,
                 disk_size_bytes: 4096,
                 read_only: false,
+                cache_enabled: false,
             }]
         );
 

@@ -19,6 +19,8 @@ use crate::NetworkCacheDefaults;
 
 const CACHE_CONFIG_USAGE: &str =
     "cc requires [fifo=<blocks>] [lru=<blocks>] [temp=<files>] [block=<bytes>] [scan=<ms>]";
+const AUTH_USAGE: &str =
+    "auth requires <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]";
 
 enum LoopControl {
     Continue,
@@ -193,16 +195,22 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
             Ok(LoopControl::Continue)
         }
         "auth" => {
-            let (addr, claim_code, target_id) = parse_auth_args(args)?;
-            let result = host.mount_network_disk(addr, claim_code, target_id)?;
+            let auth = parse_auth_args(args)?;
+            let result = host.mount_network_disk(
+                auth.addr,
+                auth.claim_code,
+                auth.target_id,
+                auth.cache_enabled,
+            )?;
             println!(
-                "mounted target={}, addr={}, disk_id={}, session_id={}, disk_bytes={}, read_only={}, raw_limit_bytes={}",
+                "mounted target={}, addr={}, disk_id={}, session_id={}, disk_bytes={}, read_only={}, cache_enabled={}, raw_limit_bytes={}",
                 result.target_id,
                 result.addr,
                 result.disk_id,
                 result.session_id,
                 result.disk_size_bytes,
                 bool_to_text(result.read_only),
+                bool_to_text(result.cache_enabled),
                 network_core::protocol::MAX_DATA_PLANE_RAW_BYTES
             );
             Ok(LoopControl::Continue)
@@ -248,6 +256,14 @@ enum RemoveCommand {
 enum CacheConfigCommand {
     Show,
     Update(NetworkCacheDefaults),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthCommand<'a> {
+    addr: &'a str,
+    claim_code: &'a str,
+    target_id: Option<u32>,
+    cache_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -469,12 +485,13 @@ fn print_debug(host: &CliHost) -> AppResult<()> {
     }
     for mount in host.network_mounts() {
         println!(
-            "debug_network_mount target={}, addr={}, disk_id={}, session_id={}, read_only={}, raw_limit_bytes={}",
+            "debug_network_mount target={}, addr={}, disk_id={}, session_id={}, read_only={}, cache_enabled={}, raw_limit_bytes={}",
             mount.target_id,
             mount.addr,
             mount.disk_id,
             mount.session_id,
             bool_to_text(mount.read_only),
+            bool_to_text(mount.cache_enabled),
             network_core::protocol::MAX_DATA_PLANE_RAW_BYTES
         );
     }
@@ -509,7 +526,8 @@ pub fn print_runtime_help() {
     println!("commands:");
     println!("  help                               show this help");
     println!("  query                              print AppKernel session state");
-    println!("  auth <addr> <claim_code> [target]  authenticate and mount one network disk");
+    println!("  auth <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]");
+    println!("                                     authenticate and mount one network disk");
     println!("  cc [fifo=<n>] [lru=<n>] [temp=<n>] [block=<bytes>] [scan=<ms>]");
     println!(
         "                                     show or update default cache config for future network mounts"
@@ -533,18 +551,53 @@ pub fn print_runtime_help() {
     println!("  exit                               close session and quit");
 }
 
-fn parse_auth_args<'a>(args: &'a [&'a str]) -> AppResult<(&'a str, &'a str, Option<u32>)> {
+fn parse_auth_args<'a>(args: &'a [&'a str]) -> AppResult<AuthCommand<'a>> {
     let Some(addr) = args.first().copied() else {
-        return Err("auth requires <addr> <claim_code> [target]".to_string());
+        return Err(AUTH_USAGE.to_string());
     };
     let Some(claim_code) = args.get(1).copied() else {
-        return Err("auth requires <addr> <claim_code> [target]".to_string());
+        return Err(AUTH_USAGE.to_string());
     };
-    let target_id = match args.get(2) {
-        Some(value) => Some(parse_target_value(value)?),
-        None => None,
-    };
-    Ok((addr, claim_code, target_id))
+
+    let mut target_id = None;
+    let mut cache_enabled = true;
+    let mut target_seen = false;
+    let mut cache_seen = false;
+    for token in args.iter().skip(2).copied() {
+        if let Ok((key, value)) = split_key_value(token) {
+            match key {
+                "target" => {
+                    if target_seen {
+                        return Err("duplicate target".to_string());
+                    }
+                    target_id = Some(parse_target_value(value)?);
+                    target_seen = true;
+                }
+                "cache" => {
+                    if cache_seen {
+                        return Err("duplicate cache".to_string());
+                    }
+                    cache_enabled = parse_bool_value(value)?;
+                    cache_seen = true;
+                }
+                _ => return Err(AUTH_USAGE.to_string()),
+            }
+            continue;
+        }
+
+        if target_seen {
+            return Err(AUTH_USAGE.to_string());
+        }
+        target_id = Some(parse_target_value(token)?);
+        target_seen = true;
+    }
+
+    Ok(AuthCommand {
+        addr,
+        claim_code,
+        target_id,
+        cache_enabled,
+    })
 }
 
 fn parse_create_local_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskRequest> {
@@ -861,14 +914,32 @@ mod tests {
             "3",
         ])
         .expect("parse should succeed");
-        assert_eq!(parsed.0, "127.0.0.1:9736");
-        assert_eq!(parsed.2, Some(3));
+        assert_eq!(parsed.addr, "127.0.0.1:9736");
+        assert_eq!(parsed.target_id, Some(3));
+        assert!(parsed.cache_enabled);
+    }
+
+    #[test]
+    fn parse_auth_args_accepts_cache_toggle_and_keyed_target() {
+        let parsed = parse_auth_args(&[
+            "127.0.0.1:9736",
+            "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab",
+            "cache=false",
+            "target=5",
+        ])
+        .expect("parse should succeed");
+        assert_eq!(parsed.addr, "127.0.0.1:9736");
+        assert_eq!(parsed.target_id, Some(5));
+        assert!(!parsed.cache_enabled);
     }
 
     #[test]
     fn parse_auth_args_requires_addr_and_claim_code() {
         let error = parse_auth_args(&["127.0.0.1:9736"]).expect_err("parse should fail");
-        assert_eq!(error, "auth requires <addr> <claim_code> [target]");
+        assert_eq!(
+            error,
+            "auth requires <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]"
+        );
     }
 
     #[test]

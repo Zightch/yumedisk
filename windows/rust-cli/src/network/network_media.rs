@@ -44,12 +44,13 @@ pub struct NetworkMedia {
     disk_id: String,
     disk_size_bytes: u64,
     read_only: bool,
+    cache_enabled: bool,
     invalidation: Arc<InvalidationDispatch>,
     path: Option<MediaPath>,
 }
 
 enum MediaPath {
-    BypassRo {
+    Direct {
         session: DiskSession,
     },
     CachedRw {
@@ -81,6 +82,7 @@ impl fmt::Debug for NetworkMedia {
             .field("session_id", &self.session().session_id())
             .field("disk_size_bytes", &self.disk_size_bytes)
             .field("read_only", &self.read_only)
+            .field("cache_enabled", &self.cache_enabled)
             .finish()
     }
 }
@@ -90,6 +92,7 @@ impl NetworkMedia {
         disk_id: impl Into<String>,
         session: DiskSession,
         metadata: SessionMetadata,
+        cache_enabled: bool,
         cache_defaults: NetworkCacheDefaults,
     ) -> Result<Self, NetworkClientError> {
         let disk_id = disk_id.into();
@@ -102,8 +105,9 @@ impl NetworkMedia {
 
         let invalidation = Arc::new(InvalidationDispatch::default());
         let read_only = metadata.read_only;
-        let path = if read_only {
-            MediaPath::BypassRo { session }
+        let cache_enabled = !read_only && cache_enabled;
+        let path = if !cache_enabled {
+            MediaPath::Direct { session }
         } else {
             let temp_dir = prepare_cache_temp_dir(&session, &disk_id)
                 .map_err(|_| NetworkClientError::InvalidState("cache_temp_dir"))?;
@@ -127,6 +131,7 @@ impl NetworkMedia {
             disk_id,
             disk_size_bytes: metadata.disk_size_bytes,
             read_only,
+            cache_enabled,
             invalidation,
             path: Some(path),
         })
@@ -143,7 +148,7 @@ impl NetworkMedia {
 
     pub fn session(&self) -> &DiskSession {
         match self.path.as_ref().expect("network media path should exist") {
-            MediaPath::BypassRo { session } => session,
+            MediaPath::Direct { session } => session,
             MediaPath::CachedRw { session, .. } => session,
         }
     }
@@ -152,10 +157,14 @@ impl NetworkMedia {
         self.read_only
     }
 
+    pub fn cache_enabled(&self) -> bool {
+        self.cache_enabled
+    }
+
     #[cfg(test)]
     fn cache_defaults(&self) -> Option<NetworkCacheDefaults> {
         match self.path.as_ref().expect("network media path should exist") {
-            MediaPath::BypassRo { .. } => None,
+            MediaPath::Direct { .. } => None,
             MediaPath::CachedRw { cache, .. } => {
                 let config = cache.config();
                 Some(NetworkCacheDefaults {
@@ -200,7 +209,7 @@ impl Media for NetworkMedia {
         }
 
         match &self.path {
-            Some(MediaPath::BypassRo { session }) => self.read_direct(session, offset, buffer),
+            Some(MediaPath::Direct { session }) => self.read_direct(session, offset, buffer),
             Some(MediaPath::CachedRw { cache, .. }) => cache
                 .read_locked(offset, buffer)
                 .map_err(map_cache_error_to_backend_error),
@@ -218,7 +227,7 @@ impl Media for NetworkMedia {
         }
 
         match &self.path {
-            Some(MediaPath::BypassRo { session }) => self.write_direct(session, offset, data),
+            Some(MediaPath::Direct { session }) => self.write_direct(session, offset, data),
             Some(MediaPath::CachedRw { cache, .. }) => cache
                 .write_locked(offset, data)
                 .map_err(map_cache_error_to_backend_error),
@@ -622,10 +631,33 @@ mod tests {
             "",
             session,
             sample_metadata(2048, false),
+            true,
             default_cache_defaults(),
         )
         .expect_err("bind should fail");
         assert_eq!(error.to_string(), "invalid-argument: disk_id");
+    }
+
+    #[test]
+    fn read_only_metadata_forces_direct_path_even_when_cache_is_requested() {
+        let session = DiskSession::new(
+            stage_connection(TransportEndpoint::new("127.0.0.1:9002"), 9),
+            9,
+        )
+        .expect("session should build");
+
+        let media = NetworkMedia::bind(
+            "A1b2C3d4E5f6G7h8",
+            session,
+            sample_metadata(4096, true),
+            true,
+            default_cache_defaults(),
+        )
+        .expect("bind should succeed");
+
+        assert!(media.read_only());
+        assert!(!media.cache_enabled());
+        assert_eq!(media.cache_defaults(), None);
     }
 
     #[test]
@@ -700,10 +732,12 @@ mod tests {
             "A1b2C3d4E5f6G7h8",
             session,
             sample_metadata(u64::from(MAX_DATA_PLANE_RAW_BYTES) + 4, true),
+            true,
             default_cache_defaults(),
         )
         .expect("bind should succeed");
         assert_eq!(media.disk_id(), "A1b2C3d4E5f6G7h8");
+        assert!(!media.cache_enabled());
 
         let mut buffer = vec![0u8; split_len + 4];
         media
@@ -711,6 +745,69 @@ mod tests {
             .expect("read should succeed");
         assert_eq!(&buffer[..split_len], vec![b'A'; split_len]);
         assert_eq!(&buffer[split_len..], b"BBBB");
+
+        connection.close().expect("close should succeed");
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn write_locked_uses_direct_path_when_cache_is_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local addr should succeed");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+
+            let write_request = read_frame_into(&mut stream, &mut buffer)
+                .expect("write request should succeed")
+                .to_vec();
+            let write_header = parse_request_header(&write_request).expect("parse write request");
+            assert_eq!(write_header.op_code, ClientOperationCode::WriteAt);
+            assert_eq!(
+                &write_request[HEADER_SIZE..HEADER_SIZE + 8],
+                &4u64.to_be_bytes()
+            );
+            assert_eq!(
+                &write_request[HEADER_SIZE + 8..HEADER_SIZE + 12],
+                &4u32.to_be_bytes()
+            );
+            assert_eq!(write_request[HEADER_SIZE + 12], 0);
+            assert_eq!(&write_request[HEADER_SIZE + 13..], b"WXYZ");
+
+            let write_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::WriteAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: write_header.request_id,
+                session_id: write_header.session_id,
+            }
+            .encode(&[]);
+            write_frame(&mut stream, &write_response).expect("write response");
+        });
+
+        let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+        connection.connect().expect("connect should succeed");
+        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let media = NetworkMedia::bind(
+            "A1b2C3d4E5f6G7h8",
+            session,
+            sample_metadata(4096, false),
+            false,
+            default_cache_defaults(),
+        )
+        .expect("bind should succeed");
+        assert!(!media.read_only());
+        assert!(!media.cache_enabled());
+        assert_eq!(media.cache_defaults(), None);
+
+        media
+            .write_locked(4, b"WXYZ")
+            .expect("direct write should succeed");
 
         connection.close().expect("close should succeed");
         server.join().expect("server should join");
@@ -797,6 +894,7 @@ mod tests {
             "A1b2C3d4E5f6G7h8",
             session,
             sample_metadata(block_size as u64, false),
+            true,
             default_cache_defaults(),
         )
         .expect("bind should succeed");
@@ -883,6 +981,7 @@ mod tests {
             "A1b2C3d4E5f6G7h8",
             session,
             sample_metadata(100, false),
+            true,
             NetworkCacheDefaults {
                 fifo_capacity_blocks: 1,
                 lru_capacity_blocks: 1,
@@ -1073,6 +1172,7 @@ mod tests {
             "A1b2C3d4E5f6G7h8",
             session_a,
             sample_metadata(4096, false),
+            true,
             defaults_a,
         )
         .expect("bind should succeed");
@@ -1086,6 +1186,7 @@ mod tests {
             "H8g7F6e5D4c3B2a1",
             session_b,
             sample_metadata(4096, false),
+            true,
             defaults_b,
         )
         .expect("bind should succeed");
@@ -1131,6 +1232,7 @@ mod tests {
             "A1b2C3d4E5f6G7h8",
             session,
             sample_metadata(4096, false),
+            true,
             default_cache_defaults(),
         )
         .expect("bind should succeed")
@@ -1162,6 +1264,7 @@ mod tests {
             "A1b2C3d4E5f6G7h8",
             session,
             sample_metadata(4096, true),
+            true,
             default_cache_defaults(),
         )
         .expect("bind should succeed")
