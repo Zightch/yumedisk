@@ -111,7 +111,11 @@
 4. 正式去掉 `temp -> resident` 的前台 rehydrate 职责
 5. spilled dirty block 再次被前台碰到时，统一改成 `wait-for-flush`
 6. 保持当前 cache 的 block 语义、dirty 语义和右侧一致性语义不变
-7. 为后续性能优化提供可量化的 temp 并发观测口径
+7. 明确固定 `2Q` 淘汰边界：
+   - clean block 直接离开 resident
+   - 不创建 temp
+   - 只有 dirty eviction 才进入 temp
+8. 为后续性能优化提供可量化的 temp 并发观测口径
 
 ## 3. 当前不纳入本轮的内容
 
@@ -131,6 +135,50 @@
 - 去掉前台 rehydrate
 - 对应测试与观测
 
+## 3.1 和开发原则的对应
+
+### 极简核心原则
+
+- 本轮不把 `temp` 扩成第二层缓存
+- 只收成 writeback staging
+- backend 也只固定支持 `memory | file`
+
+### 激进更新原则
+
+- 当前 `temp -> resident rehydrate` 已经把职责带偏
+- 这轮直接切掉，不保留“双轨并存”的长期过渡口径
+
+### 单一真实来源原则
+
+- resident 仍是前台命中的唯一直接服务层
+- `temp` 只负责 dirty snapshot 的暂存与 flush
+- spilled dirty 再次被碰到时，不再把 `temp` 当第二个前台数据源
+
+### 边界闸口原则
+
+- `temp` 的进入条件固定收口在 dirty 路径
+- `2Q` 淘汰 clean block 时直接丢弃，不进 `temp`
+- spilled dirty touched 的处理也统一收口为 `wait-for-flush`
+
+### 结构重构与层次依赖原则
+
+- `temp` backend、状态表达、执行推进应拆成稳定子组件
+- 不再把 backend 细节、前台裁决和 worker 推进长期揉在一处
+
+### 删除优先原则
+
+- 删除前台 `rehydrate from temp`、相关活动状态和隐式幽灵队列语义
+- 不为历史行为保留新的兼容壳
+
+### 测试覆盖原则
+
+- 这轮同时补 backend 等价、多飞、`wait-for-flush` 和 clean eviction 不进 `temp` 的测试
+
+### 文档跟随实现原则
+
+- 正式文档后续要同步把 `temp` 收成 writeback staging
+- 不再继续保留“temp 也是前台回读来源”的旧描述
+
 ## 4. 设计判断
 
 ## 4.1 先把 temp 看成“中间层”而不是“文件实现”
@@ -142,6 +190,13 @@
 - 保存 dirty snapshot
 - 提供 worker flush 前读取
 - 在 flush 成功后删除
+- dirty eviction 的块级暂存
+
+它明确也只服务 dirty 路径：
+
+- `2Q` clean eviction 不创建 `temp`
+- clean block 离开 resident 时直接丢弃
+- `temp` 不承接 clean block 的保留或回读
 
 它明确不再负责：
 
@@ -276,6 +331,22 @@ TempOpKind:
 这里刻意不再保留 `Rehydrate` 这一类 temp 活动状态，因为目标模型里前台不再从 `temp` 回读。
 
 ## 7. 建议执行模型
+
+## 7.0 `2Q` clean eviction 固定边界
+
+`2Q` 淘汰 clean block 时，固定行为就是：
+
+1. 直接从 resident 移除
+2. 不申请 `temp slot`
+3. 不写 `temp`
+4. 不保留“以后也许要回读”的中间副本
+
+只有下面两类 dirty 路径，才允许消耗 `temp` 资源：
+
+- 前台 dirty victim spill
+- 后台 resident dirty snapshot / flush
+
+这条边界必须固定写死，否则 `temp` 会再次从 writeback staging 漂成泛化的第二层缓存。
 
 ## 7.1 前台 dirty spill
 
@@ -478,6 +549,18 @@ cache/src/temp/
 
 这条不过，就说明 `temp` 还没有真正退出幽灵队列角色。
 
+## 10.6 clean eviction 不进 `temp`
+
+建议单独补一组边界测试，明确验证：
+
+- `2Q` 淘汰的是 clean block
+- resident 会直接释放该块
+- 不申请 `temp slot`
+- 不产生 `temp write`
+- 不留下任何可回读的 `temp` 痕迹
+
+这条测试的目的，是把 `temp` 只服务 dirty 路径这条边界固定住。
+
 ## 11. 验收口径
 
 本轮至少应做到：
@@ -485,11 +568,12 @@ cache/src/temp/
 1. 配置层已正式支持 `temp_backend`
 2. 配置层已正式把 `temp` 数量收成统一 `temp slot` 语义
 3. `memory temp` 与 `file temp` 都共享同一套 `temp slot` 语义
-4. 前台已不再从 `temp` rehydrate
-5. spilled dirty touched 已正式收成 `wait-for-flush`
-6. `memory temp` 与 `file temp` 都能通过核心正确性测试
-7. 受控测试下能稳定观测到多个 temp 操作同时 in-flight
-8. `PerfReport` 能量化 temp 并发峰值、temp 存活峰值和主要 temp 操作类型
+4. `2Q` clean eviction 已明确固定为直接丢弃，不进入 `temp`
+5. 前台已不再从 `temp` rehydrate
+6. spilled dirty touched 已正式收成 `wait-for-flush`
+7. `memory temp` 与 `file temp` 都能通过核心正确性测试
+8. 受控测试下能稳定观测到多个 temp 操作同时 in-flight
+9. `PerfReport` 能量化 temp 并发峰值、temp 存活峰值和主要 temp 操作类型
 
 如果做完后仍然只能稳定观测到：
 
