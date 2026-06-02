@@ -7,10 +7,13 @@ use crate::api_error::ApiError;
 use crate::backend::persistence_service;
 use crate::network::runtime_flow;
 use crate::state::client_state::ClientState;
+use crate::workflow::backend_runtime;
+use crate::workflow::network_runtime;
 use crate::workflow::runtime_disk;
 
 pub const RUNTIME_DISKS_CHANGED_EVENT: &str = "network-runtime-changed";
 pub const RUNTIME_RESCAN_STATE_CHANGED_EVENT: &str = "runtime-rescan-state-changed";
+const RUNTIME_RESCAN_SETTLE_MAX_ROUNDS: usize = 3;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,27 +100,40 @@ fn execute_runtime_rescan(app: &AppHandle) -> Result<(), ApiError> {
         ));
     };
 
-    let (plans, local_stage_save_result) = {
+    let (plans, app_session_event) = {
         let mut disk_catalog = state
             .disk_catalog
             .lock()
             .expect("disk catalog mutex should not be poisoned");
+        let mut app_session_event = settle_runtime_side_effects_in_place(
+            &state.backend,
+            disk_catalog.runtime_store_mut(),
+            &state.network_client,
+        )
+        .app_session_event;
         runtime_disk::rescan_local_runtime_disks(
             &state.backend,
             disk_catalog.runtime_store_mut(),
             &state.network_client,
         );
+        let settle_outcome = settle_runtime_side_effects_in_place(
+            &state.backend,
+            disk_catalog.runtime_store_mut(),
+            &state.network_client,
+        );
+        if app_session_event.is_none() {
+            app_session_event = settle_outcome.app_session_event;
+        }
         let plans = runtime_flow::collect_network_rescan_plans(disk_catalog.runtime_store());
-        let save_result =
-            persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store());
-        (plans, save_result)
+        persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())?;
+        (plans, app_session_event)
     };
     emit_runtime_disks_changed(app);
-    local_stage_save_result?;
+    emit_app_session_runtime_event(app, app_session_event);
 
     for plan in plans {
         let resolution = runtime_flow::resolve_network_rescan_plan(&state.network_client, &plan);
-        let batch_save_result = {
+        let app_session_event = {
             let mut disk_catalog = state
                 .disk_catalog
                 .lock()
@@ -128,11 +144,20 @@ fn execute_runtime_rescan(app: &AppHandle) -> Result<(), ApiError> {
                 &state.network_client,
                 resolution,
             );
-            persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())
+            let settle_outcome = settle_runtime_side_effects_in_place(
+                &state.backend,
+                disk_catalog.runtime_store_mut(),
+                &state.network_client,
+            );
+            persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())?;
+            settle_outcome.app_session_event
         };
         emit_runtime_disks_changed(app);
-        batch_save_result?;
+        emit_app_session_runtime_event(app, app_session_event);
     }
+
+    let final_app_session_event = finalize_runtime_rescan_side_effects(app)?;
+    emit_app_session_runtime_event(app, final_app_session_event);
 
     Ok(())
 }
@@ -158,6 +183,15 @@ fn emit_runtime_disks_changed(app: &AppHandle) {
     let _ = app.emit(RUNTIME_DISKS_CHANGED_EVENT, ());
 }
 
+fn emit_app_session_runtime_event(
+    app: &AppHandle,
+    app_session_event: Option<backend_runtime::AppSessionRuntimeEvent>,
+) {
+    if let Some(payload) = app_session_event {
+        let _ = app.emit(backend_runtime::APP_SESSION_RUNTIME_CHANGED_EVENT, payload);
+    }
+}
+
 fn emit_runtime_rescan_state(
     app: &AppHandle,
     phase: RuntimeRescanPhase,
@@ -171,4 +205,74 @@ fn emit_runtime_rescan_state(
 
 fn resolve_api_error_text(error: ApiError) -> String {
     error.detail.unwrap_or(error.message)
+}
+
+#[derive(Debug, Default)]
+struct RuntimeRescanSettleOutcome {
+    app_session_event: Option<backend_runtime::AppSessionRuntimeEvent>,
+    runtime_changed: bool,
+}
+
+fn settle_runtime_side_effects_in_place(
+    backend: &backend_rust::BackendContext,
+    runtime_store: &mut crate::state::disk_runtime::DiskRuntimeStore,
+    network_client_mutex: &std::sync::Mutex<crate::state::network_client::NetworkClientState>,
+) -> RuntimeRescanSettleOutcome {
+    let mut outcome = RuntimeRescanSettleOutcome::default();
+
+    for _ in 0..RUNTIME_RESCAN_SETTLE_MAX_ROUNDS {
+        let backend_result = backend_runtime::sync_runtime_state(backend, runtime_store);
+        if outcome.app_session_event.is_none() {
+            outcome.app_session_event = backend_result.app_session_failed.map(|status_text| {
+                backend_runtime::AppSessionRuntimeEvent {
+                    phase: "failed".to_string(),
+                    status_text,
+                }
+            });
+        }
+
+        let network_changed =
+            network_runtime::sync_runtime_state(backend, runtime_store, network_client_mutex);
+        let round_changed = backend_result.runtime_changed || network_changed;
+        outcome.runtime_changed |= round_changed;
+        if !round_changed {
+            break;
+        }
+    }
+
+    outcome
+}
+
+fn finalize_runtime_rescan_side_effects(
+    app: &AppHandle,
+) -> Result<Option<backend_runtime::AppSessionRuntimeEvent>, ApiError> {
+    let Some(state) = app.try_state::<ClientState>() else {
+        return Err(ApiError::new(
+            "client-state-missing",
+            "客户端状态不可用",
+            None,
+        ));
+    };
+
+    let settle_outcome = {
+        let mut disk_catalog = state
+            .disk_catalog
+            .lock()
+            .expect("disk catalog mutex should not be poisoned");
+        let settle_outcome = settle_runtime_side_effects_in_place(
+            &state.backend,
+            disk_catalog.runtime_store_mut(),
+            &state.network_client,
+        );
+        if settle_outcome.runtime_changed {
+            persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())?;
+        }
+        settle_outcome
+    };
+
+    if settle_outcome.runtime_changed {
+        emit_runtime_disks_changed(app);
+    }
+
+    Ok(settle_outcome.app_session_event)
 }
