@@ -2,7 +2,7 @@
 
 本文档定义当前多机联调环境的机器角色、访问方式、网络入口和操作约束，作为后续跨主机验证、故障路径调试和产物分发的统一参考。
 
-更新时间：2026-05-30
+更新时间：2026-06-02
 
 ## 1. 当前联调拓扑
 
@@ -53,21 +53,85 @@
 - 本机可以直接修改仓库代码、文档、测试脚本和构建产物。
 - 两台虚拟机可以通过 MCP 执行 PowerShell、读写文件、使用交互式终端。
 - 两台虚拟机可以通过本机 HTTP 入口下载驱动、可执行文件、脚本和测试数据。
+- 本机管理员 PowerShell 当前可以稳定使用 `pktmon` 抓取 `VMnet1` 上 `192.168.86.x <-> 192.168.86.1:9736` 的联调流量。
+- 本机仓库内已有 `tools/clean_pcap_heartbeats.py`，可对导出的 `pcapng` 做心跳清洗，去掉纯 `ConnHeartbeat` 包块，必要时也可顺带剔除 `LinkHeartbeat`。
 - 当前环境适合执行以下任务：
   - 本机构建，虚拟机下载并替换产物
   - 跨主机链路联调
   - 网关、storer、client 的故障路径验证
   - Win10 / Win11 行为差异对比
 
-## 4. 交互式终端用法
+## 4. 本机 `pktmon` 抓包口径
 
-### 4.1 适用场景
+### 4.1 适用范围
+
+- 本节只描述当前正式可复用的主机侧抓包方式。
+- 当前主要用于观察 `gateway` 对外客户端端口 `9736` 的联调流量。
+- 当前已验证 `pktmon` 可以稳定抓到 `VMnet1` 上 `192.168.86.x <-> 192.168.86.1:9736` 的 TCP 流量。
+
+### 4.2 使用前提
+
+- 必须在本机管理员 PowerShell 中执行。
+- 当前主机侧抓包默认仍只针对 `VMnet1`。
+- 当前本机 `VMware Network Adapter VMnet1` 的 `pktmon` 组件 ID 是 `15`。
+- 如果后续网卡枚举顺序变化，应先执行一次 `pktmon list`，再更新 `--comp` 的值。
+
+### 4.3 推荐抓包命令
+
+当前推荐命令为：
+
+```powershell
+pktmon filter remove
+pktmon filter add yume9736 -i 192.168.86.0/24 -t TCP -p 9736
+pktmon start --capture --comp 15 --pkt-size 0 --file-name C:\Users\Zightch\Desktop\driver\tmp\pktmon-9736.etl --log-mode circular
+```
+
+说明：
+
+- `filter add` 当前只保留 `192.168.86.0/24` 上访问 `9736/TCP` 的样本，避免抓全机噪音流量。
+- `--comp 15` 当前对应 `VMnet1`。
+- `--pkt-size 0` 表示抓完整包。
+- `--log-mode circular` 是当前已验证可稳定落盘的模式；本轮正式联调中不再默认依赖先前出现过异常的 `memory` 模式。
+
+### 4.4 导出与清洗
+
+抓包结束后，当前推荐导出链路为：
+
+```powershell
+pktmon stop
+pktmon etl2pcap C:\Users\Zightch\Desktop\driver\tmp\pktmon-9736.etl --out C:\Users\Zightch\Desktop\driver\tmp\pktmon-9736.pcapng
+python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:\Users\Zightch\Desktop\driver\tmp\pktmon-9736.pcapng --output C:\Users\Zightch\Desktop\driver\tmp\pktmon-9736.clean.pcapng
+```
+
+导出产物约定为：
+
+- `tmp/pktmon-9736.etl`
+- `tmp/pktmon-9736.pcapng`
+- `tmp/pktmon-9736.clean.pcapng`
+
+### 4.5 当前观测重点
+
+当前通过这条抓包链路，主要观察：
+
+- `rust-cli` 挂载输出中的 `raw_limit_bytes=61440`
+- `9736` 流量中的 `ReadAt / WriteAt` 次数、长度和顺序
+- flush 前后 `ro` 侧看到新字节的时机
+- 是否存在纯心跳包块，以及清洗后的协议重组结果
+
+### 4.6 约束
+
+- 本节只描述当前主机侧 `pktmon` 抓包事实，不替代具体某一轮测试步骤。
+- 如果后续 `gateway` 对外端口、主机网段、`VMnet1` 组件 ID 或清洗脚本路径变化，需要先更新本文档，再继续按本文档执行。
+
+## 5. 交互式终端用法
+
+### 5.1 适用场景
 
 - `execute_pwsh` 适合一次性命令：执行完即返回结果，不保留进程上下文。
 - `terminal_*` 适合需要持续存在的会话：启动长期运行程序、持续看日志、分多步输入命令、等待异步输出。
 - 联调中如果要在虚拟机里持续跑 `gateway`、`storer`、`rust-cli`、测试程序或观察实时日志，优先使用 `terminal_*`。
 
-### 4.2 基本流程
+### 5.2 基本流程
 
 1. `terminal_start`
    - 创建一个 PowerShell 交互终端。
@@ -86,7 +150,7 @@
 6. `terminal_list`
    - 查看当前机器上还存在哪些已创建的终端会话，适合回收遗留进程。
 
-### 4.3 使用建议
+### 5.3 使用建议
 
 - 需要拿一次结果时，用 `execute_pwsh`，不要为了单条命令额外起交互终端。
 - 需要后台持续运行时，用 `terminal_start` 创建独立会话，并记录 `session_id`。
@@ -94,20 +158,20 @@
 - 如果一个验证场景会同时跑多个进程，建议一个进程对应一个终端，避免多个程序输出混在同一终端里。
 - 结束联调后要主动 `terminal_close`，避免虚拟机里遗留后台进程影响下一轮验证。
 
-### 4.4 当前联调中的典型用途
+### 5.4 当前联调中的典型用途
 
 - 在 `vm_win10` 或 `vm_win11` 中长期运行 `gateway`、`storer`、`rust-cli`、原生测试程序。
 - 在故障路径测试中，一边保持服务运行，一边分步注入停止、断链、替换驱动、重新连接等动作。
 - 在程序无窗口或日志只走标准输出时，持续读取运行日志。
 
-## 5. 使用约束
+## 6. 使用约束
 
 - 非必需不要使用 `vm_win10_admin`、`vm_win11_admin`。
 - 虚拟机默认不共享本机仓库工作区，跨机产物分发统一走 `http://192.168.86.1`。
 - 本文档只描述当前联调环境事实，不承接某一轮测试步骤、测试结果和临时排障记录。
 - 如果本机 HTTP 端口、VM 网络或虚拟机名称发生变化，需要先更新本文档，再继续依赖该环境执行联调。
 
-## 6. 推荐使用方式
+## 7. 推荐使用方式
 
 1. 在本机构建目标产物。
 2. 通过 `http://192.168.86.1` 让目标虚拟机下载或覆盖对应文件。
