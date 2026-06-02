@@ -2,6 +2,9 @@ use std::error::Error;
 use std::fmt;
 use std::io::Cursor;
 
+use crate::runtime_config::NetworkRuntimeConfig;
+use crate::runtime_config::process_network_runtime_config;
+
 pub const PROTOCOL_VERSION: u8 = 2;
 pub const HEADER_LEN: u8 = 24;
 pub const HEADER_SIZE: usize = 24;
@@ -577,11 +580,19 @@ impl ReadAtResponse {
 
 impl WriteAtRequest {
     pub fn encode_request(&self, request_id: u64) -> Result<Vec<u8>, ProtocolClientError> {
+        self.encode_request_with_config(request_id, process_network_runtime_config())
+    }
+
+    pub fn encode_request_with_config(
+        &self,
+        request_id: u64,
+        config: NetworkRuntimeConfig,
+    ) -> Result<Vec<u8>, ProtocolClientError> {
         validate_non_zero_session_id(self.session_id)?;
         let length = u32::try_from(self.data.len())
             .map_err(|_| ProtocolClientError::InvalidBody("write_length"))?;
         validate_io_length(length)?;
-        let (compress, payload) = encode_data_plane_payload(&self.data);
+        let (compress, payload) = encode_data_plane_payload_with_config(&self.data, config);
 
         let mut body = vec![0u8; WRITE_AT_REQUEST_HEADER_BYTES + payload.len()];
         body[0..8].copy_from_slice(&self.offset.to_be_bytes());
@@ -924,12 +935,18 @@ fn validate_io_length(length: u32) -> Result<(), ProtocolClientError> {
     Ok(())
 }
 
-fn encode_data_plane_payload(data: &[u8]) -> (u8, Vec<u8>) {
+fn encode_data_plane_payload_with_config(
+    data: &[u8],
+    config: NetworkRuntimeConfig,
+) -> (u8, Vec<u8>) {
     if data.is_empty() {
         return (IO_COMPRESS_RAW, Vec::new());
     }
     if is_solid_byte_payload(data) {
         return (IO_COMPRESS_SOLID_BYTE, vec![data[0]]);
+    }
+    if !config.compression_enabled {
+        return (IO_COMPRESS_RAW, data.to_vec());
     }
 
     let compressed = if data.len() < 1024 {
@@ -1052,6 +1069,7 @@ mod tests {
     use super::SessionOpenResponse;
     use super::WRITE_AT_REQUEST_HEADER_BYTES;
     use super::WriteAtRequest;
+    use crate::config::NetworkRuntimeConfig;
     use std::io::Cursor;
 
     #[test]
@@ -1371,6 +1389,45 @@ mod tests {
 
         assert_eq!(write[HEADER_SIZE + 12], IO_COMPRESS_RAW);
         assert_eq!(&write[HEADER_SIZE + 13..], data.as_slice());
+    }
+
+    #[test]
+    fn write_request_disables_zstd_when_runtime_compression_is_off() {
+        let data = b"ABCDEFGH".repeat(1024);
+        let write = WriteAtRequest {
+            session_id: 5,
+            offset: 8,
+            data: data.clone(),
+        }
+        .encode_request_with_config(
+            32,
+            NetworkRuntimeConfig {
+                compression_enabled: false,
+            },
+        )
+        .expect("write encode should succeed");
+
+        assert_eq!(write[HEADER_SIZE + 12], IO_COMPRESS_RAW);
+        assert_eq!(&write[HEADER_SIZE + 13..], data.as_slice());
+    }
+
+    #[test]
+    fn write_request_keeps_solid_byte_when_runtime_compression_is_off() {
+        let write = WriteAtRequest {
+            session_id: 5,
+            offset: 8,
+            data: vec![0xCC; 2048],
+        }
+        .encode_request_with_config(
+            32,
+            NetworkRuntimeConfig {
+                compression_enabled: false,
+            },
+        )
+        .expect("write encode should succeed");
+
+        assert_eq!(write[HEADER_SIZE + 12], IO_COMPRESS_SOLID_BYTE);
+        assert_eq!(&write[HEADER_SIZE + 13..], &[0xCC]);
     }
 
     #[test]

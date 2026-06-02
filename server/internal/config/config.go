@@ -43,6 +43,11 @@ type StorerRemoteConfig struct {
 	GatewayToken string
 }
 
+type NetworkConfig struct {
+	compressionEnabled  bool
+	compressionExplicit bool
+}
+
 type StorerConfig struct {
 	Role            StorerRole
 	StorageFilePath string
@@ -50,6 +55,7 @@ type StorerConfig struct {
 	ClaimCodeRO     string
 	Whole           StorerWholeConfig
 	Storer          StorerRemoteConfig
+	Network         NetworkConfig
 }
 
 type GatewayClientConfig struct {
@@ -128,6 +134,12 @@ func LoadStorer(path string) (StorerConfig, error) {
 			GatewayAddr:  getString(values, "storer.gateway_addr", DefaultStorerGatewayAddr),
 			GatewayToken: getString(values, "storer.gateway_token", ""),
 		},
+		Network: DefaultNetworkConfig(),
+	}
+	if value, ok, err := getBool(values, "network.compression_enabled"); err != nil {
+		return StorerConfig{}, err
+	} else if ok {
+		cfg.Network = NewNetworkConfig(value)
 	}
 	if err := cfg.Validate(); err != nil {
 		return StorerConfig{}, err
@@ -165,7 +177,7 @@ func SaveStorer(path string, cfg StorerConfig) error {
 	}
 
 	content := fmt.Sprintf(
-		"role = %q\nstorage_file_path = %q\nclaim_code_rw = %q\nclaim_code_ro = %q\n\n[whole]\nlisten_addr = %q\n\n[storer]\ngateway_addr = %q\ngateway_token = %q\n",
+		"role = %q\nstorage_file_path = %q\nclaim_code_rw = %q\nclaim_code_ro = %q\n\n[whole]\nlisten_addr = %q\n\n[storer]\ngateway_addr = %q\ngateway_token = %q\n\n[network]\ncompression_enabled = %t\n",
 		string(cfg.Role),
 		cfg.StorageFilePath,
 		cfg.ClaimCodeRW,
@@ -173,6 +185,7 @@ func SaveStorer(path string, cfg StorerConfig) error {
 		cfg.Whole.ListenAddr,
 		cfg.Storer.GatewayAddr,
 		cfg.Storer.GatewayToken,
+		cfg.Network.CompressionEnabled(),
 	)
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write config file: %w", err)
@@ -284,6 +297,27 @@ func (c GatewayConfig) Validate() error {
 	return nil
 }
 
+func DefaultNetworkConfig() NetworkConfig {
+	return NetworkConfig{}
+}
+
+func NewNetworkConfig(compressionEnabled bool) NetworkConfig {
+	if compressionEnabled {
+		return NetworkConfig{}
+	}
+	return NetworkConfig{
+		compressionEnabled:  false,
+		compressionExplicit: true,
+	}
+}
+
+func (c NetworkConfig) CompressionEnabled() bool {
+	if !c.compressionExplicit {
+		return true
+	}
+	return c.compressionEnabled
+}
+
 func promptAndCreateStorer(path string, stdin io.Reader, stdout io.Writer) (StorerConfig, error) {
 	reader := bufio.NewReader(stdin)
 
@@ -316,6 +350,7 @@ func promptAndCreateStorer(path string, stdin io.Reader, stdout io.Writer) (Stor
 		Storer: StorerRemoteConfig{
 			GatewayAddr: DefaultStorerGatewayAddr,
 		},
+		Network: DefaultNetworkConfig(),
 	}
 
 	switch role {
@@ -551,6 +586,18 @@ func getUint32(values map[string]string, key string, fallback uint32) uint32 {
 		return fallback
 	}
 	return uint32(value)
+}
+
+func getBool(values map[string]string, key string) (bool, bool, error) {
+	raw, ok := values[key]
+	if !ok {
+		return false, false, nil
+	}
+	value, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, false, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	return value, true, nil
 }
 
 func generateRandomSecret(length int) (string, error) {

@@ -5,6 +5,7 @@ mod error;
 mod gateway_connection;
 mod hello_client;
 mod protocol_client;
+mod runtime_config;
 mod session_describer;
 mod session_opener;
 mod transport_client;
@@ -18,6 +19,13 @@ pub mod client {
     pub use crate::protocol_client::SessionDataChangedNotice;
     pub use crate::session_describer::{SessionDescriber, SessionMetadata};
     pub use crate::session_opener::SessionOpener;
+}
+
+pub mod config {
+    pub use crate::runtime_config::{
+        NetworkRuntimeConfig, NetworkRuntimeConfigHandle, process_network_runtime_config,
+        process_network_runtime_config_handle, set_process_network_runtime_config,
+    };
 }
 
 pub mod protocol {

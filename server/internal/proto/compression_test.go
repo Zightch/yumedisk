@@ -99,6 +99,30 @@ func TestBuildWriteRequestBodyAndParseReadWriteBodyRoundTripZstd(t *testing.T) {
 	}
 }
 
+func TestBuildReadResponseBodyWithConfigDisablesZstd(t *testing.T) {
+	data := bytes.Repeat([]byte("ABCDEFGH"), 1024)
+
+	body := BuildReadResponseBodyWithConfig(data, DataPlaneConfig{CompressionEnabled: false})
+	if body[0] != CompressRaw {
+		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], CompressRaw)
+	}
+	if !bytes.Equal(body[1:], data) {
+		t.Fatalf("unexpected raw payload")
+	}
+}
+
+func TestBuildWriteRequestBodyWithConfigKeepsSolidByteWhenCompressionDisabled(t *testing.T) {
+	data := bytes.Repeat([]byte{0xCC}, 2048)
+
+	body := BuildWriteRequestBodyWithConfig(4096, data, DataPlaneConfig{CompressionEnabled: false})
+	if body[12] != CompressSolidByte {
+		t.Fatalf("unexpected compress code: got=%d want=%d", body[12], CompressSolidByte)
+	}
+	if len(body[13:]) != 1 || body[13] != 0xCC {
+		t.Fatalf("unexpected solid-byte payload: %v", body[13:])
+	}
+}
+
 func TestParseReadResponseBodyRejectsUnknownCompressCode(t *testing.T) {
 	if _, err := ParseReadResponseBody([]byte{9, 'D', 'A', 'T', 'A'}, 4); err != ErrSessionBody {
 		t.Fatalf("expected unknown code to fail with ErrSessionBody, got %v", err)

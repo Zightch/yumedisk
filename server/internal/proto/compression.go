@@ -14,12 +14,27 @@ const (
 	CompressSolidByte    byte   = 255
 )
 
+type DataPlaneConfig struct {
+	CompressionEnabled bool
+}
+
+func DefaultDataPlaneConfig() DataPlaneConfig {
+	return DataPlaneConfig{CompressionEnabled: true}
+}
+
 func encodeDataPlanePayload(data []byte) (byte, []byte) {
+	return encodeDataPlanePayloadWithConfig(data, DefaultDataPlaneConfig())
+}
+
+func encodeDataPlanePayloadWithConfig(data []byte, config DataPlaneConfig) (byte, []byte) {
 	if len(data) == 0 {
 		return CompressRaw, nil
 	}
 	if isSolidBytePayload(data) {
 		return CompressSolidByte, []byte{data[0]}
+	}
+	if !config.CompressionEnabled {
+		return CompressRaw, bytes.Clone(data)
 	}
 
 	switch {
@@ -113,7 +128,11 @@ func decodeDataPlanePayload(compress byte, payload []byte, expectedLength uint32
 }
 
 func BuildWriteRequestBody(offset uint64, data []byte) []byte {
-	compress, payload := encodeDataPlanePayload(data)
+	return BuildWriteRequestBodyWithConfig(offset, data, DefaultDataPlaneConfig())
+}
+
+func BuildWriteRequestBodyWithConfig(offset uint64, data []byte, config DataPlaneConfig) []byte {
+	compress, payload := encodeDataPlanePayloadWithConfig(data, config)
 	body := make([]byte, WriteBodyHeaderSize+len(payload))
 	binary.BigEndian.PutUint64(body[0:8], offset)
 	binary.BigEndian.PutUint32(body[8:12], uint32(len(data)))

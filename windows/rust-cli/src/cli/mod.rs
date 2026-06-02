@@ -29,6 +29,7 @@ fn print_usage() {
     println!("  rust-cli help");
     println!("  rust-cli auth <addr> <claim_code>");
     println!("  rust-cli cc [fifo=<n>] [lru=<n>] [temp=<n>] [block=<bytes>] [scan=<ms>]");
+    println!("  rust-cli nc [compress=<true|false>]");
     println!();
     println!("default command: shell");
     println!();

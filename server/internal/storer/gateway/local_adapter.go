@@ -24,11 +24,16 @@ type LocalAdapter struct {
 	routes              *route.Registry
 	roRouteConnectionID uint64
 	dataChangedHandler  RouteSessionDataChangedHandler
+	dataPlaneConfig     proto.DataPlaneConfig
 }
 
-func NewLocalAdapter(exports []LocalExport) (*LocalAdapter, error) {
+func NewLocalAdapter(exports []LocalExport, dataPlaneConfig ...proto.DataPlaneConfig) (*LocalAdapter, error) {
 	if len(exports) == 0 {
 		return nil, fmt.Errorf("local adapter requires at least one export")
+	}
+	config := proto.DefaultDataPlaneConfig()
+	if len(dataPlaneConfig) > 0 {
+		config = dataPlaneConfig[0]
 	}
 
 	routes := route.NewRegistry()
@@ -53,6 +58,7 @@ func NewLocalAdapter(exports []LocalExport) (*LocalAdapter, error) {
 		exportsByRoute:      exportsByRoute,
 		routes:              routes,
 		roRouteConnectionID: roRouteConnectionID,
+		dataPlaneConfig:     config,
 	}, nil
 }
 
@@ -118,7 +124,7 @@ func (b *LocalAdapter) RoundTrip(routeConnectionID uint64, sessionID uint64, opC
 		if err != nil {
 			return mapSessionErrorStatus(err), nil, nil
 		}
-		return proto.StatusOK, proto.BuildReadResponseBody(data), nil
+		return proto.StatusOK, proto.BuildReadResponseBodyWithConfig(data, b.dataPlaneConfig), nil
 	case proto.OpWriteAt:
 		if sessionID == 0 {
 			return proto.StatusBadHeader, nil, nil

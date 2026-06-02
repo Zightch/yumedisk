@@ -43,6 +43,10 @@ where
             name: "cc",
             args: args.collect(),
         })),
+        "nc" => Ok(CliCommand::Runtime(PlannedCommand {
+            name: "nc",
+            args: args.collect(),
+        })),
         _ => Err(format!("unknown command: {}", command)),
     }
 }
@@ -92,6 +96,24 @@ mod tests {
             CliCommand::Runtime(planned) => {
                 assert_eq!(planned.name, "cc");
                 assert_eq!(planned.args, vec!["fifo=16", "block=65536"]);
+            }
+            other => panic!("unexpected command: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_network_config_runtime_command() {
+        let command = parse_args(vec![
+            OsString::from("rust-cli"),
+            OsString::from("nc"),
+            OsString::from("compress=false"),
+        ])
+        .expect("parse should succeed");
+
+        match command {
+            CliCommand::Runtime(planned) => {
+                assert_eq!(planned.name, "nc");
+                assert_eq!(planned.args, vec!["compress=false"]);
             }
             other => panic!("unexpected command: {:?}", other),
         }

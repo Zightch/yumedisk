@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"yumedisk/server/internal/config"
+	"yumedisk/server/internal/proto"
 	storegatewaylink "yumedisk/server/internal/storer/gateway/link"
 )
 
@@ -36,12 +37,14 @@ func NewStorerRuntime(cfg config.StorerConfig, core *Core) (*StorerRuntime, erro
 	if !ok {
 		return nil, fmt.Errorf("storer runtime requires rw export")
 	}
+	dataPlaneConfig := storegatewaylinkProtoConfig(cfg)
 
 	rwLinkRuntime, err := storegatewaylink.NewLinkRuntime(
 		cfg.Storer.GatewayAddr,
 		rwExport.GatewayRegisterInfo(cfg.Storer.GatewayToken),
 		rwExport.SessionService(),
 		storerLinkHeartbeatTimeout,
+		dataPlaneConfig,
 	)
 	if err != nil {
 		return nil, err
@@ -57,6 +60,7 @@ func NewStorerRuntime(cfg config.StorerConfig, core *Core) (*StorerRuntime, erro
 			roExport.GatewayRegisterInfo(cfg.Storer.GatewayToken),
 			roExport.SessionService(),
 			storerLinkHeartbeatTimeout,
+			dataPlaneConfig,
 		)
 		if err != nil {
 			return nil, err
@@ -151,6 +155,12 @@ func newRuntimeForRole(cfg config.StorerConfig, core *Core) (Runtime, error) {
 		return NewStorerRuntime(cfg, core)
 	default:
 		return nil, fmt.Errorf("unsupported role: %q", cfg.Role)
+	}
+}
+
+func storegatewaylinkProtoConfig(cfg config.StorerConfig) proto.DataPlaneConfig {
+	return proto.DataPlaneConfig{
+		CompressionEnabled: cfg.Network.CompressionEnabled(),
 	}
 }
 

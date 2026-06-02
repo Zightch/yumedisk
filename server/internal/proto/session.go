@@ -128,7 +128,11 @@ func BuildReadBody(offset uint64, length uint32) []byte {
 }
 
 func BuildReadResponseBody(data []byte) []byte {
-	compress, payload := encodeDataPlanePayload(data)
+	return BuildReadResponseBodyWithConfig(data, DefaultDataPlaneConfig())
+}
+
+func BuildReadResponseBodyWithConfig(data []byte, config DataPlaneConfig) []byte {
+	compress, payload := encodeDataPlanePayloadWithConfig(data, config)
 	body := make([]byte, ReadResponseHeaderSize+len(payload))
 	body[0] = compress
 	copy(body[ReadResponseHeaderSize:], payload)

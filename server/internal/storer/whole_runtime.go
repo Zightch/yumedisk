@@ -46,7 +46,8 @@ func NewWholeRuntime(cfg config.StorerConfig, core *Core) (*WholeRuntime, error)
 		exports = append(exports, export)
 	}
 
-	backend, err := storegateway.NewLocalAdapter(exports)
+	dataPlaneConfig := proto.DataPlaneConfig{CompressionEnabled: cfg.Network.CompressionEnabled()}
+	backend, err := storegateway.NewLocalAdapter(exports, dataPlaneConfig)
 	if err != nil {
 		return nil, err
 	}

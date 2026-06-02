@@ -13,6 +13,8 @@ use super::protocol_client::ReadAtResponse;
 use super::protocol_client::SESSION_CLOSE_REASON_NORMAL_CLOSE;
 use super::protocol_client::SessionCloseNotice;
 use super::protocol_client::WriteAtRequest;
+use super::runtime_config::NetworkRuntimeConfigHandle;
+use super::runtime_config::process_network_runtime_config_handle;
 
 const STATE_OPEN: u8 = 0;
 const STATE_CLOSED: u8 = 1;
@@ -22,6 +24,7 @@ pub struct DiskSession {
     connection: Arc<GatewayConnection>,
     session_id: u64,
     lifecycle: Arc<DiskSessionLifecycle>,
+    runtime_config: NetworkRuntimeConfigHandle,
 }
 
 #[derive(Debug)]
@@ -34,6 +37,18 @@ impl DiskSession {
     pub fn new(
         connection: Arc<GatewayConnection>,
         session_id: u64,
+    ) -> Result<Self, NetworkClientError> {
+        Self::new_with_config(
+            connection,
+            session_id,
+            process_network_runtime_config_handle(),
+        )
+    }
+
+    pub fn new_with_config(
+        connection: Arc<GatewayConnection>,
+        session_id: u64,
+        runtime_config: NetworkRuntimeConfigHandle,
     ) -> Result<Self, NetworkClientError> {
         if session_id == 0 {
             return Err(NetworkClientError::InvalidArgument("session_id"));
@@ -49,6 +64,7 @@ impl DiskSession {
                 terminal_error: Mutex::new(None),
                 state: AtomicU8::new(STATE_OPEN),
             }),
+            runtime_config,
         })
     }
 
@@ -207,7 +223,7 @@ impl DiskSession {
             offset,
             data: data.to_vec(),
         }
-        .encode_request(request_id)
+        .encode_request_with_config(request_id, self.runtime_config.snapshot())
         .map_err(NetworkClientError::Protocol)?;
 
         let response_payload = self.connection.send_request_and_wait(payload)?;
@@ -271,6 +287,8 @@ fn map_data_plane_error(error: ProtocolClientError) -> NetworkClientError {
 mod tests {
     use super::DiskSession;
     use super::map_data_plane_error;
+    use crate::config::NetworkRuntimeConfig;
+    use crate::config::NetworkRuntimeConfigHandle;
     use crate::network::ClientOperationCode;
     use crate::network::FLAG_RESPONSE;
     use crate::network::GatewayConnection;
@@ -598,6 +616,56 @@ mod tests {
         session
             .write_at(8, &write_data)
             .expect("write should succeed");
+
+        connection.close().expect("close should succeed");
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn disk_session_write_honors_runtime_config_updates() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local addr should succeed");
+        let data = b"ABCDEFGH".repeat(1024);
+        let expected = data.clone();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+
+            let write_request = read_frame_into(&mut stream, &mut buffer)
+                .expect("write request should succeed")
+                .to_vec();
+            let write_header =
+                crate::network::parse_request_header(&write_request).expect("parse write request");
+            assert_eq!(write_header.op_code, ClientOperationCode::WriteAt);
+            assert_eq!(write_request[HEADER_SIZE + 12], 0);
+            assert_eq!(&write_request[HEADER_SIZE + 13..], expected.as_slice());
+
+            let write_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::WriteAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: write_header.request_id,
+                session_id: write_header.session_id,
+            }
+            .encode(&[]);
+            write_frame(&mut stream, &write_response).expect("write write response");
+        });
+
+        let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
+        connection.connect().expect("connect should succeed");
+        let runtime_config = NetworkRuntimeConfigHandle::default();
+        let session = DiskSession::new_with_config(connection.clone(), 77, runtime_config.clone())
+            .expect("session should build");
+
+        runtime_config.set(NetworkRuntimeConfig {
+            compression_enabled: false,
+        });
+        session.write_at(12, &data).expect("write should succeed");
 
         connection.close().expect("close should succeed");
         server.join().expect("server should join");

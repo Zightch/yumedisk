@@ -62,6 +62,12 @@ func TestLoadOrInitStorerCreatesWholeConfigOnFirstRun(t *testing.T) {
 	if !strings.Contains(savedText, `[storer]`) {
 		t.Fatalf("generated config missing [storer] section: %s", savedText)
 	}
+	if !strings.Contains(savedText, `[network]`) {
+		t.Fatalf("generated config missing [network] section: %s", savedText)
+	}
+	if !strings.Contains(savedText, `compression_enabled = true`) {
+		t.Fatalf("generated config missing network.compression_enabled: %s", savedText)
+	}
 	if !strings.Contains(savedText, `storage_file_path = "storage/test-disk.img"`) {
 		t.Fatalf("generated config missing storage_file_path: %s", savedText)
 	}
@@ -153,6 +159,7 @@ func TestLoadOrInitStorerUsesExistingConfigWithoutReprintingClaimCodes(t *testin
 		Storer: StorerRemoteConfig{
 			GatewayAddr: DefaultStorerGatewayAddr,
 		},
+		Network: DefaultNetworkConfig(),
 	}
 	if err := SaveStorer(configPath, cfg); err != nil {
 		t.Fatalf("save config: %v", err)
@@ -201,6 +208,9 @@ func TestLoadStorerParsesSectionedRoleConfigWithInlineComments(t *testing.T) {
 		`gateway_addr = "127.0.0.1:9836"`,
 		`gateway_token = "dev-gateway-token"`,
 		``,
+		`[network]`,
+		`compression_enabled = false`,
+		``,
 	}, "\n")
 	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -226,6 +236,9 @@ func TestLoadStorerParsesSectionedRoleConfigWithInlineComments(t *testing.T) {
 	if cfg.ClaimCodeRO != claimCodeRO {
 		t.Fatalf("unexpected claim_code_ro: %q", cfg.ClaimCodeRO)
 	}
+	if cfg.Network.CompressionEnabled() {
+		t.Fatal("expected network compression to be disabled")
+	}
 }
 
 func TestStorerConfigValidateRejectsDuplicateDiskIDs(t *testing.T) {
@@ -244,6 +257,7 @@ func TestStorerConfigValidateRejectsDuplicateDiskIDs(t *testing.T) {
 		Whole: StorerWholeConfig{
 			ListenAddr: DefaultWholeListenAddr,
 		},
+		Network: DefaultNetworkConfig(),
 	}
 	err = cfg.Validate()
 	if err == nil {
@@ -251,6 +265,38 @@ func TestStorerConfigValidateRejectsDuplicateDiskIDs(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "claim_code_ro must derive a different disk_id") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestSaveStorerPersistsNetworkCompressionFlag(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+	configPath := filepath.Join(tempDir, "config.toml")
+	claimCodeRW, err := auth.GenerateClaimCode(DefaultClaimSecretLen)
+	if err != nil {
+		t.Fatalf("generate claim_code_rw: %v", err)
+	}
+
+	cfg := StorerConfig{
+		Role:            StorerRoleWhole,
+		StorageFilePath: "data/network.img",
+		ClaimCodeRW:     claimCodeRW,
+		Whole: StorerWholeConfig{
+			ListenAddr: DefaultWholeListenAddr,
+		},
+		Network: NewNetworkConfig(false),
+	}
+	if err := SaveStorer(configPath, cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	loaded, err := LoadStorer(configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if loaded.Network.CompressionEnabled() {
+		t.Fatal("expected compression_enabled=false after reload")
 	}
 }
 

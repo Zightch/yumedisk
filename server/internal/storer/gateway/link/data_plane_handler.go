@@ -8,16 +8,27 @@ import (
 )
 
 type dataPlaneHandler struct {
-	connectionID uint64
-	sessions     *session.Service
-	watchdog     *linkHeartbeatWatchdog
+	connectionID    uint64
+	sessions        *session.Service
+	watchdog        *linkHeartbeatWatchdog
+	dataPlaneConfig proto.DataPlaneConfig
 }
 
-func newDataPlaneHandler(connectionID uint64, sessions *session.Service, watchdog *linkHeartbeatWatchdog) *dataPlaneHandler {
+func newDataPlaneHandler(
+	connectionID uint64,
+	sessions *session.Service,
+	watchdog *linkHeartbeatWatchdog,
+	dataPlaneConfig ...proto.DataPlaneConfig,
+) *dataPlaneHandler {
+	config := proto.DefaultDataPlaneConfig()
+	if len(dataPlaneConfig) > 0 {
+		config = dataPlaneConfig[0]
+	}
 	return &dataPlaneHandler{
-		connectionID: connectionID,
-		sessions:     sessions,
-		watchdog:     watchdog,
+		connectionID:    connectionID,
+		sessions:        sessions,
+		watchdog:        watchdog,
+		dataPlaneConfig: config,
 	}
 }
 
@@ -138,7 +149,10 @@ func (h *dataPlaneHandler) handleRead(header proto.Header, body []byte) ([]byte,
 	if err != nil {
 		return h.mapSessionError(header, err), nil
 	}
-	return proto.BuildSuccessResponse(header, proto.BuildReadResponseBody(data)), nil
+	return proto.BuildSuccessResponse(
+		header,
+		proto.BuildReadResponseBodyWithConfig(data, h.dataPlaneConfig),
+	), nil
 }
 
 func (h *dataPlaneHandler) handleWrite(header proto.Header, body []byte) ([]byte, error) {

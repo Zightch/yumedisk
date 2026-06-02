@@ -17,6 +17,7 @@ type LinkRuntime struct {
 	registerClient   *RegisterClient
 	sessions         *session.Service
 	heartbeatTimeout time.Duration
+	dataPlaneConfig  proto.DataPlaneConfig
 
 	activeRuntimeMu sync.RWMutex
 	activeRuntime   *transport.Runtime
@@ -27,6 +28,7 @@ func NewLinkRuntime(
 	registerInfo RegisterInfo,
 	sessions *session.Service,
 	heartbeatTimeout time.Duration,
+	dataPlaneConfig ...proto.DataPlaneConfig,
 ) (*LinkRuntime, error) {
 	if gatewayAddr == "" {
 		return nil, fmt.Errorf("gateway link runtime requires gateway address")
@@ -34,12 +36,17 @@ func NewLinkRuntime(
 	if sessions == nil {
 		return nil, fmt.Errorf("gateway link runtime requires session service")
 	}
+	config := proto.DefaultDataPlaneConfig()
+	if len(dataPlaneConfig) > 0 {
+		config = dataPlaneConfig[0]
+	}
 
 	return &LinkRuntime{
 		gatewayAddr:      gatewayAddr,
 		registerClient:   NewRegisterClient(registerInfo),
 		sessions:         sessions,
 		heartbeatTimeout: heartbeatTimeout,
+		dataPlaneConfig:  config,
 	}, nil
 }
 
@@ -63,7 +70,7 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 	}
 
 	watchdog := newLinkHeartbeatWatchdog(r.heartbeatTimeout)
-	handler := newDataPlaneHandler(connectionID, r.sessions, watchdog)
+	handler := newDataPlaneHandler(connectionID, r.sessions, watchdog, r.dataPlaneConfig)
 	watchdog.Mark()
 	watchdogErr := watchdog.Start(conn)
 	defer watchdog.Stop()

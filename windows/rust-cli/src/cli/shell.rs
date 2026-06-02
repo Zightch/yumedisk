@@ -8,6 +8,9 @@ use std::thread;
 use std::time::Duration;
 
 use backend_rust::YUMEDISK_MAX_USABLE_TARGET_ID;
+use network_core::config::NetworkRuntimeConfig;
+use network_core::config::process_network_runtime_config;
+use network_core::config::set_process_network_runtime_config;
 
 use super::host::AppResult;
 use super::host::CliHost;
@@ -19,6 +22,7 @@ use crate::NetworkCacheDefaults;
 
 const CACHE_CONFIG_USAGE: &str =
     "cc requires [fifo=<blocks>] [lru=<blocks>] [temp=<files>] [block=<bytes>] [scan=<ms>]";
+const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str =
     "auth requires <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]";
 
@@ -228,6 +232,22 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
             }
             Ok(LoopControl::Continue)
         }
+        "nc" => {
+            let command = parse_network_config_args(args)?;
+            match command {
+                NetworkConfigCommand::Show => {
+                    print_network_config("network_config", process_network_runtime_config());
+                }
+                NetworkConfigCommand::Update(config) => {
+                    set_process_network_runtime_config(config);
+                    print_network_config(
+                        "network_config_updated",
+                        process_network_runtime_config(),
+                    );
+                }
+            }
+            Ok(LoopControl::Continue)
+        }
         "rm" => {
             let selector = parse_remove_args(args)?;
             match selector {
@@ -256,6 +276,12 @@ enum RemoveCommand {
 enum CacheConfigCommand {
     Show,
     Update(NetworkCacheDefaults),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NetworkConfigCommand {
+    Show,
+    Update(NetworkRuntimeConfig),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -442,6 +468,31 @@ fn print_cache_config(prefix: &str, defaults: NetworkCacheDefaults) {
     );
 }
 
+fn parse_network_config_args(args: &[&str]) -> AppResult<NetworkConfigCommand> {
+    if args.is_empty() {
+        return Ok(NetworkConfigCommand::Show);
+    }
+    if args.len() != 1 {
+        return Err(NETWORK_CONFIG_USAGE.to_string());
+    }
+
+    let (key, value) = split_key_value(args[0])?;
+    match key {
+        "compress" => Ok(NetworkConfigCommand::Update(NetworkRuntimeConfig {
+            compression_enabled: parse_bool_value(value)?,
+        })),
+        _ => Err(NETWORK_CONFIG_USAGE.to_string()),
+    }
+}
+
+fn print_network_config(prefix: &str, config: NetworkRuntimeConfig) {
+    println!(
+        "{} compression_enabled={}, realtime=true, scope=process",
+        prefix,
+        bool_to_text(config.compression_enabled)
+    );
+}
+
 fn print_stats(host: &CliHost) -> AppResult<()> {
     let stats = host.query_backend_stats()?;
     println!(
@@ -532,6 +583,8 @@ pub fn print_runtime_help() {
     println!(
         "                                     show or update default cache config for future network mounts"
     );
+    println!("  nc [compress=<true|false>]");
+    println!("                                     show or update live network compression config");
     println!("  sm <size-mib>                      create one shared memory area");
     println!("  ct size=<mib> [ro=<true|false>] [target=<id>]");
     println!("                                     create one denseMem disk");
@@ -895,6 +948,7 @@ mod tests {
     use super::CreateLocalDiskSource;
     use super::DebugReadCommand;
     use super::DebugWriteCommand;
+    use super::NetworkConfigCommand;
     use super::RemoveCommand;
     use super::RemoveSharedMemorySelector;
     use super::RemoveTargetSelector;
@@ -903,8 +957,10 @@ mod tests {
     use super::parse_create_local_disk_args;
     use super::parse_debug_read_args;
     use super::parse_debug_write_args;
+    use super::parse_network_config_args;
     use super::parse_remove_args;
     use crate::NetworkCacheDefaults;
+    use network_core::config::NetworkRuntimeConfig;
 
     #[test]
     fn parse_auth_args_accepts_optional_target() {
@@ -1037,6 +1093,29 @@ mod tests {
             error,
             "cc requires [fifo=<blocks>] [lru=<blocks>] [temp=<files>] [block=<bytes>] [scan=<ms>]"
         );
+    }
+
+    #[test]
+    fn parse_network_config_args_shows_current_config_when_empty() {
+        let parsed = parse_network_config_args(&[]).expect("parse should succeed");
+        assert_eq!(parsed, NetworkConfigCommand::Show);
+    }
+
+    #[test]
+    fn parse_network_config_args_updates_compression_flag() {
+        let parsed = parse_network_config_args(&["compress=false"]).expect("parse should succeed");
+        assert_eq!(
+            parsed,
+            NetworkConfigCommand::Update(NetworkRuntimeConfig {
+                compression_enabled: false,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_network_config_args_rejects_unknown_keys() {
+        let error = parse_network_config_args(&["cache=false"]).expect_err("parse should fail");
+        assert_eq!(error, "nc requires [compress=<true|false>]");
     }
 
     #[test]
