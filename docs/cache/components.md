@@ -99,6 +99,20 @@ temp 文件只承担两件事：
 - resident dirty flush 时的 snapshot 载体
 - dirty eviction 后的临时权威副本
 
+这版实现里，resident 不再自己记录 temp 真状态。
+
+- resident 只维护自己的 dirty/load/queue/pending patch
+- `resident_temp` 和 `spilled_dirty` 都收在 cache state 外层
+- temp 成功/失败都不再把状态回写进 resident
+
+spilled dirty 再次被前台碰到时，当前固定语义是：
+
+- 不从 temp 回读到 resident
+- 先等待 worker 把这份 temp flush 到右侧
+- flush 完成后，再按普通 miss 从右侧补块
+
+这意味着 temp 当前已经收成 writeback staging，不再承担前台 rehydrate 角色。
+
 它不是：
 
 - WAL
@@ -118,6 +132,7 @@ worker 只做后台脏数据推进，不做前台命中路径。
 当前实现口径是：
 
 - worker 按 `dirty_scan_interval` 周期起一轮
+- `temp_slots` 个 worker 线程共享同一套 temp 预算
 - 每一轮先发已经存在的 temp
 - 没有现成 temp 可发时，才为 resident dirty 新建 snapshot
 

@@ -33,8 +33,8 @@
 1. `BackendRust` 传入任意 offset 和长度
 2. `cache` 判断触达了哪些当前配置块大小的逻辑块
 3. 对每个块优先查 resident
-4. resident miss 再查 `spilled_dirty`
-5. 两边都没有才向 `DiskSession` 发 aligned read
+4. resident miss 且命中 `spilled_dirty` 时，先等待 worker 把对应 temp flush 到右侧
+5. resident 和 spilled 都没有时，才向 `DiskSession` 发 aligned read
 6. 读到整块后，再把需要的字节区间返回给 `BackendRust`
 
 这里有两条固定规则：

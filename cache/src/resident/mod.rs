@@ -22,12 +22,8 @@ pub(crate) enum QueueRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoadState {
     LoadingRemote,
-    Rehydrating,
     Ready,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ActiveSnapshot;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingPatch {
@@ -40,7 +36,6 @@ pub(crate) struct BlockState {
     pub(crate) queue_ref: QueueRef,
     pub(crate) load_state: LoadState,
     pub(crate) dirty_ranges: Vec<Range<usize>>,
-    pub(crate) active_snapshot: Option<ActiveSnapshot>,
     pub(crate) pending_patches: Vec<PendingPatch>,
     pub(crate) valid_len: usize,
 }
@@ -57,7 +52,6 @@ impl BlockEntry {
         queue_ref: QueueRef,
         load_state: LoadState,
         valid_len: usize,
-        active_snapshot: Option<ActiveSnapshot>,
     ) -> Self {
         Self {
             data: vec![0; block_size].into_boxed_slice(),
@@ -65,7 +59,6 @@ impl BlockEntry {
                 queue_ref,
                 load_state,
                 dirty_ranges: Vec::new(),
-                active_snapshot,
                 pending_patches: Vec::new(),
                 valid_len,
             },
@@ -79,7 +72,6 @@ impl BlockEntry {
                 queue_ref,
                 load_state: LoadState::Ready,
                 dirty_ranges: Vec::new(),
-                active_snapshot: None,
                 pending_patches: Vec::new(),
                 valid_len,
             },
@@ -170,7 +162,6 @@ impl TwoQueueResident {
         self.blocks.values().all(|entry| {
             entry.state.load_state == LoadState::Ready
                 && entry.state.dirty_ranges.is_empty()
-                && entry.state.active_snapshot.is_none()
                 && entry.state.pending_patches.is_empty()
         })
     }
@@ -211,7 +202,7 @@ impl TwoQueueResident {
             let _ = self.evict_fifo_head()?;
         }
 
-        self.insert_loading_placeholder(block_index, valid_len, LoadState::LoadingRemote, None)?;
+        self.insert_loading_placeholder(block_index, valid_len, LoadState::LoadingRemote)?;
         Ok(BeginLoadResult::Started)
     }
 
@@ -220,7 +211,6 @@ impl TwoQueueResident {
         block_index: u64,
         valid_len: usize,
         load_state: LoadState,
-        active_snapshot: Option<ActiveSnapshot>,
     ) -> Result<(), CacheError> {
         self.validate_loading_insert(block_index, valid_len)?;
         if self.fifo.len() == self.fifo_capacity {
@@ -235,7 +225,6 @@ impl TwoQueueResident {
             QueueRef::Fifo(node),
             load_state,
             valid_len,
-            active_snapshot,
         );
         let replaced = self.blocks.insert(block_index, entry);
         debug_assert!(replaced.is_none());
@@ -262,7 +251,7 @@ impl TwoQueueResident {
             ))?;
         if !matches!(
             entry.state.load_state,
-            LoadState::LoadingRemote | LoadState::Rehydrating
+            LoadState::LoadingRemote
         ) {
             return Err(CacheError::InvariantViolation(
                 "resident block load completion requires loading state",
@@ -289,7 +278,7 @@ impl TwoQueueResident {
             ))?;
         if !matches!(
             entry.state.load_state,
-            LoadState::LoadingRemote | LoadState::Rehydrating
+            LoadState::LoadingRemote
         ) {
             return Err(CacheError::InvariantViolation(
                 "pending patch enqueue requires loading state",
@@ -335,7 +324,7 @@ impl TwoQueueResident {
             ))?;
         if !matches!(
             load_state,
-            LoadState::LoadingRemote | LoadState::Rehydrating
+            LoadState::LoadingRemote
         ) {
             return Err(CacheError::InvariantViolation(
                 "resident block load rollback requires loading state",
@@ -350,60 +339,20 @@ impl TwoQueueResident {
         Ok(())
     }
 
-    pub(crate) fn mark_snapshot_written(&mut self, block_index: u64) -> Result<(), CacheError> {
+    pub(crate) fn clear_dirty_ranges(&mut self, block_index: u64) -> Result<(), CacheError> {
         let entry = self
             .blocks
             .get_mut(&block_index)
             .ok_or(CacheError::InvariantViolation(
-                "resident block missing during snapshot activation",
+                "resident block missing during dirty clear",
             ))?;
         if entry.state.load_state != LoadState::Ready {
             return Err(CacheError::InvariantViolation(
-                "snapshot activation requires ready resident block",
+                "dirty clear requires ready resident block",
             ));
         }
 
-        entry.state.active_snapshot = Some(ActiveSnapshot);
         entry.state.dirty_ranges.clear();
-        Ok(())
-    }
-
-    pub(crate) fn clear_active_snapshot(&mut self, block_index: u64) -> Result<(), CacheError> {
-        let entry = self
-            .blocks
-            .get_mut(&block_index)
-            .ok_or(CacheError::InvariantViolation(
-                "resident block missing during snapshot clear",
-            ))?;
-        if entry.state.load_state != LoadState::Ready {
-            return Err(CacheError::InvariantViolation(
-                "snapshot clear requires ready resident block",
-            ));
-        }
-        if entry.state.active_snapshot.is_none() {
-            return Err(CacheError::InvariantViolation(
-                "snapshot clear requires active snapshot",
-            ));
-        }
-
-        entry.state.active_snapshot = None;
-        Ok(())
-    }
-
-    pub(crate) fn attach_active_snapshot(&mut self, block_index: u64) -> Result<(), CacheError> {
-        let entry = self
-            .blocks
-            .get_mut(&block_index)
-            .ok_or(CacheError::InvariantViolation(
-                "resident block missing during active snapshot attach",
-            ))?;
-        if entry.state.load_state != LoadState::Ready {
-            return Err(CacheError::InvariantViolation(
-                "active snapshot attach requires ready resident block",
-            ));
-        }
-
-        entry.state.active_snapshot = Some(ActiveSnapshot);
         Ok(())
     }
 
@@ -490,28 +439,6 @@ impl TwoQueueResident {
         self.lru.front_value()
     }
 
-    pub(crate) fn active_snapshot_count(&self) -> usize {
-        self.blocks
-            .values()
-            .filter(|entry| entry.state.active_snapshot.is_some())
-            .count()
-    }
-
-    pub(crate) fn select_active_snapshot_block<F>(&self, mut can_select: F) -> Option<u64>
-    where
-        F: FnMut(u64) -> bool,
-    {
-        self.blocks
-            .iter()
-            .filter_map(|(&block_index, entry)| {
-                (entry.state.load_state == LoadState::Ready
-                    && entry.state.active_snapshot.is_some()
-                    && can_select(block_index))
-                .then_some(block_index)
-            })
-            .min()
-    }
-
     pub(crate) fn select_snapshot_candidate<F>(&self, mut can_select: F) -> Option<u64>
     where
         F: FnMut(u64) -> bool,
@@ -520,7 +447,6 @@ impl TwoQueueResident {
             .iter()
             .filter_map(|(&block_index, entry)| {
                 (entry.state.load_state == LoadState::Ready
-                    && entry.state.active_snapshot.is_none()
                     && !entry.state.dirty_ranges.is_empty()
                     && entry.state.pending_patches.is_empty()
                     && can_select(block_index))
@@ -583,7 +509,7 @@ impl TwoQueueResident {
                 queue: QueueKindSnapshot::from(entry.state.queue_ref),
                 load_state: LoadStateSnapshot::from(entry.state.load_state),
                 dirty_ranges: entry.state.dirty_ranges.clone(),
-                has_active_snapshot: entry.state.active_snapshot.is_some(),
+                has_resident_temp: false,
                 pending_patch_count: entry.state.pending_patches.len(),
                 valid_len: entry.state.valid_len,
             })
@@ -665,7 +591,6 @@ impl TwoQueueResident {
             ))?;
         Ok(entry.state.load_state == LoadState::Ready
             && entry.state.dirty_ranges.is_empty()
-            && entry.state.active_snapshot.is_none()
             && entry.state.pending_patches.is_empty())
     }
 
@@ -684,7 +609,6 @@ impl TwoQueueResident {
             ))?;
         Ok(entry.state.load_state == LoadState::Ready
             && entry.state.dirty_ranges.is_empty()
-            && entry.state.active_snapshot.is_none()
             && entry.state.pending_patches.is_empty())
     }
 
@@ -783,7 +707,6 @@ mod tests {
         assert_eq!(entry.state.load_state, LoadState::Ready);
         assert_eq!(entry.state.valid_len, 8);
         assert!(entry.state.dirty_ranges.is_empty());
-        assert!(entry.state.active_snapshot.is_none());
         assert!(entry.state.pending_patches.is_empty());
         assert!(matches!(entry.state.queue_ref, QueueRef::Fifo(_)));
     }

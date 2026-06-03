@@ -52,14 +52,17 @@ impl TempIoStats {
 pub enum WaitKind {
     Generic,
     TempSlot,
+    SpilledDirtyFlush,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WaitStatsSnapshot {
     pub generic_count: usize,
     pub temp_slot_count: usize,
+    pub spilled_dirty_flush_count: usize,
     pub generic_time: Duration,
     pub temp_slot_time: Duration,
+    pub spilled_dirty_flush_time: Duration,
 }
 
 impl WaitStatsSnapshot {
@@ -67,8 +70,14 @@ impl WaitStatsSnapshot {
         Self {
             generic_count: self.generic_count.saturating_sub(earlier.generic_count),
             temp_slot_count: self.temp_slot_count.saturating_sub(earlier.temp_slot_count),
+            spilled_dirty_flush_count: self
+                .spilled_dirty_flush_count
+                .saturating_sub(earlier.spilled_dirty_flush_count),
             generic_time: self.generic_time.saturating_sub(earlier.generic_time),
             temp_slot_time: self.temp_slot_time.saturating_sub(earlier.temp_slot_time),
+            spilled_dirty_flush_time: self
+                .spilled_dirty_flush_time
+                .saturating_sub(earlier.spilled_dirty_flush_time),
         }
     }
 }
@@ -146,6 +155,10 @@ impl WaitRecorder {
                 snapshot.temp_slot_count += 1;
                 snapshot.temp_slot_time += duration;
             }
+            WaitKind::SpilledDirtyFlush => {
+                snapshot.spilled_dirty_flush_count += 1;
+                snapshot.spilled_dirty_flush_time += duration;
+            }
         }
     }
 
@@ -171,8 +184,10 @@ pub struct PerfReport {
     pub peak_right_in_flight: usize,
     pub wait_generic_count: usize,
     pub wait_temp_slot_count: usize,
+    pub wait_spilled_dirty_flush_count: usize,
     pub wait_generic_time: Duration,
     pub wait_temp_slot_time: Duration,
+    pub wait_spilled_dirty_flush_time: Duration,
 }
 
 impl PerfReport {
@@ -256,8 +271,10 @@ impl PerfScope {
             peak_right_in_flight: cache.right().peak_in_flight_count(),
             wait_generic_count: wait_delta.generic_count,
             wait_temp_slot_count: wait_delta.temp_slot_count,
+            wait_spilled_dirty_flush_count: wait_delta.spilled_dirty_flush_count,
             wait_generic_time: wait_delta.generic_time,
             wait_temp_slot_time: wait_delta.temp_slot_time,
+            wait_spilled_dirty_flush_time: wait_delta.spilled_dirty_flush_time,
         }
     }
 }

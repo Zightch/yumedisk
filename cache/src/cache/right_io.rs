@@ -61,22 +61,6 @@ impl<R: AtIo + 'static> Cache<R> {
         result
     }
 
-    pub(super) fn read_temp_block(
-        &self,
-        block_index: u64,
-        buffer: &mut [u8],
-    ) -> Result<(), CacheError> {
-        let expected = self.layout.block_size_usize()?;
-        if buffer.len() != expected {
-            return Err(CacheError::InvalidBlockDataLength {
-                expected,
-                actual: buffer.len(),
-            });
-        }
-
-        self.deps.temp().read_block(block_index, buffer)
-    }
-
     #[allow(dead_code)]
     pub(super) fn write_right_block(&self, offset: u64, data: &[u8]) -> Result<(), CacheError> {
         self.layout.validate_right_io(offset, data.len())?;

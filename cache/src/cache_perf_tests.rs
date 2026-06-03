@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::test_support::{
     IoTimings, MemoryAtIo, PerfScope, TestTempDir, assert_quiesced_invariants, wait_until,
 };
-use crate::{Cache, CacheConfig};
+use crate::{Cache, CacheConfig, TempBackendKind};
 
 const BLOCK_SIZE: u32 = 4096;
 
@@ -14,14 +14,15 @@ fn perf_config(
     fifo_capacity_blocks: usize,
     lru_capacity_blocks: usize,
     dirty_scan_interval: Duration,
-    temp_max_files: usize,
+    temp_slots: usize,
 ) -> CacheConfig {
     CacheConfig {
         fifo_capacity_blocks,
         lru_capacity_blocks,
         block_size_bytes: BLOCK_SIZE,
         dirty_scan_interval,
-        temp_max_files,
+        temp_backend: TempBackendKind::File,
+        temp_slots,
         temp_dir: temp_dir.path().to_path_buf(),
     }
 }

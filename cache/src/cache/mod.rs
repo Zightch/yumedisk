@@ -4,17 +4,18 @@ mod state;
 mod tests;
 mod worker;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use self::state::{
-    CacheState, PrepareInsertResult, ReadBlockAction, SpilledDirty, WaitReason, WriteBlockAction,
+    CacheState, PrepareInsertResult, ReadBlockAction, ResidentTemp, SpilledDirty, TempOpKind,
+    TempWriteReservation, WaitReason, WriteBlockAction,
 };
 use crate::block::{BlockLayout, TouchedBlock};
 use crate::deps::CacheDeps;
-use crate::resident::{LoadState, TwoQueueResident};
+use crate::resident::{LoadState, QueueRef, TwoQueueResident};
 #[cfg(test)]
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -32,12 +33,12 @@ pub struct Cache<R> {
     state_changed: Arc<Condvar>,
     deps: CacheDeps,
     right: Arc<R>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl<R: AtIo + 'static> Cache<R> {
     pub fn new(config: CacheConfig, right: R) -> Result<Self, CacheError> {
-        let deps = CacheDeps::new(config.temp_dir.clone());
+        let deps = CacheDeps::new(&config);
         Self::build(config, right, deps)
     }
 
@@ -47,7 +48,7 @@ impl<R: AtIo + 'static> Cache<R> {
         right: R,
         hooks: TestHooks,
     ) -> Result<Self, CacheError> {
-        let deps = CacheDeps::new(config.temp_dir.clone()).with_test_hooks(hooks);
+        let deps = CacheDeps::new(&config).with_test_hooks(hooks);
         Self::build(config, right, deps)
     }
 
@@ -58,16 +59,16 @@ impl<R: AtIo + 'static> Cache<R> {
         hooks: TestHooks,
         temp_failures: TempFailureController,
     ) -> Result<Self, CacheError> {
-        let deps = CacheDeps::new(config.temp_dir.clone())
+        let deps = CacheDeps::new(&config)
             .with_test_hooks(hooks)
             .with_temp_failures(temp_failures);
         Self::build(config, right, deps)
     }
 
     fn build(config: CacheConfig, right: R, deps: CacheDeps) -> Result<Self, CacheError> {
-        if config.temp_max_files == 0 {
+        if config.temp_slots == 0 {
             return Err(CacheError::InvalidConfig(
-                "temp_max_files must be greater than 0",
+                "temp_slots must be greater than 0",
             ));
         }
 
@@ -79,14 +80,15 @@ impl<R: AtIo + 'static> Cache<R> {
                 layout.block_size_usize()?,
             )?,
             spilled_dirty: HashMap::new(),
-            active_temp_blocks: HashSet::new(),
+            resident_temp: HashMap::new(),
+            active_temp_ops: HashMap::new(),
             foreground_dirty_eviction_waiters: 0,
             force_flush_requested: false,
             stop_requested: false,
         }));
         let state_changed = Arc::new(Condvar::new());
         let right = Arc::new(right);
-        let worker = Self::spawn_flush_worker(
+        let workers = Self::spawn_flush_workers(
             config.clone(),
             layout.clone(),
             Arc::clone(&state),
@@ -103,7 +105,7 @@ impl<R: AtIo + 'static> Cache<R> {
             state,
             state_changed,
             right,
-            worker: Mutex::new(Some(worker)),
+            workers: Mutex::new(workers),
         })
     }
 
@@ -218,6 +220,10 @@ impl<R: AtIo + 'static> Cache<R> {
     pub fn debug_snapshot(&self) -> CacheSnapshot {
         let snapshot = {
             let state = self.state.lock().unwrap();
+            let mut resident = state.resident.debug_snapshot();
+            for block in &mut resident.blocks {
+                block.has_resident_temp = state.has_resident_temp(block.block_index);
+            }
             let mut spilled_dirty = state
                 .spilled_dirty
                 .iter()
@@ -229,11 +235,11 @@ impl<R: AtIo + 'static> Cache<R> {
             spilled_dirty.sort_by_key(|block| block.block_index);
 
             let mut active_temp_blocks =
-                state.active_temp_blocks.iter().copied().collect::<Vec<_>>();
+                state.active_temp_ops.keys().copied().collect::<Vec<_>>();
             active_temp_blocks.sort_unstable();
 
             CacheSnapshot {
-                resident: state.resident.debug_snapshot(),
+                resident,
                 spilled_dirty,
                 active_temp_blocks,
                 foreground_dirty_eviction_waiters: state.foreground_dirty_eviction_waiters,
@@ -309,6 +315,18 @@ impl<R: AtIo + 'static> Cache<R> {
                     Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
                     return Ok(());
                 }
+                ReadBlockAction::WriteDirtyVictimSnapshot(reservation) => {
+                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
+                    drop(state);
+                    let write_result = self.write_dirty_victim_snapshot(&reservation);
+
+                    let mut state = self.state.lock().unwrap();
+                    self.finish_dirty_victim_snapshot(&mut state, &reservation, write_result.is_ok())?;
+                    let result = write_result;
+                    drop(state);
+                    self.state_changed.notify_all();
+                    result?;
+                }
                 ReadBlockAction::Wait(reason) => {
                     self.wait_for_state_change(state, &mut waiting_for_temp_slot, reason)?;
                 }
@@ -327,37 +345,6 @@ impl<R: AtIo + 'static> Cache<R> {
                             state
                                 .resident
                                 .finish_remote_load(block_index, loaded_block)?;
-                            self.copy_ready_block(&state, touched, buffer)?;
-                            drop(state);
-                            self.state_changed.notify_all();
-                            return Ok(());
-                        }
-                        Err(read_error) => match state.resident.abort_remote_load(block_index) {
-                            Ok(()) => {
-                                drop(state);
-                                self.state_changed.notify_all();
-                                return Err(read_error);
-                            }
-                            Err(rollback_error) => {
-                                drop(state);
-                                self.state_changed.notify_all();
-                                return Err(rollback_error);
-                            }
-                        },
-                    }
-                }
-                ReadBlockAction::Rehydrate { block_index } => {
-                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
-                    drop(state);
-                    let mut loaded_block = vec![0u8; valid_len];
-                    let read_result = self.read_temp_block(block_index, &mut loaded_block);
-
-                    let mut state = self.state.lock().unwrap();
-                    let removed = state.active_temp_blocks.remove(&block_index);
-                    debug_assert!(removed);
-                    match read_result {
-                        Ok(()) => {
-                            self.finish_rehydrate(&mut state, block_index, loaded_block)?;
                             self.copy_ready_block(&state, touched, buffer)?;
                             drop(state);
                             self.state_changed.notify_all();
@@ -407,6 +394,18 @@ impl<R: AtIo + 'static> Cache<R> {
                     Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
                     return Ok(());
                 }
+                WriteBlockAction::WriteDirtyVictimSnapshot(reservation) => {
+                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
+                    drop(state);
+                    let write_result = self.write_dirty_victim_snapshot(&reservation);
+
+                    let mut state = self.state.lock().unwrap();
+                    self.finish_dirty_victim_snapshot(&mut state, &reservation, write_result.is_ok())?;
+                    let result = write_result;
+                    drop(state);
+                    self.state_changed.notify_all();
+                    result?;
+                }
                 WriteBlockAction::Wait(reason) => {
                     self.wait_for_state_change(state, &mut waiting_for_temp_slot, reason)?;
                 }
@@ -425,36 +424,6 @@ impl<R: AtIo + 'static> Cache<R> {
                             state
                                 .resident
                                 .finish_remote_load(block_index, loaded_block)?;
-                            drop(state);
-                            self.state_changed.notify_all();
-                            return Ok(());
-                        }
-                        Err(read_error) => match state.resident.abort_remote_load(block_index) {
-                            Ok(()) => {
-                                drop(state);
-                                self.state_changed.notify_all();
-                                return Err(read_error);
-                            }
-                            Err(rollback_error) => {
-                                drop(state);
-                                self.state_changed.notify_all();
-                                return Err(rollback_error);
-                            }
-                        },
-                    }
-                }
-                WriteBlockAction::Rehydrate { block_index } => {
-                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
-                    drop(state);
-                    let mut loaded_block = vec![0u8; valid_len];
-                    let read_result = self.read_temp_block(block_index, &mut loaded_block);
-
-                    let mut state = self.state.lock().unwrap();
-                    let removed = state.active_temp_blocks.remove(&block_index);
-                    debug_assert!(removed);
-                    match read_result {
-                        Ok(()) => {
-                            self.finish_rehydrate(&mut state, block_index, loaded_block)?;
                             drop(state);
                             self.state_changed.notify_all();
                             return Ok(());
@@ -493,6 +462,11 @@ impl<R: AtIo + 'static> Cache<R> {
                     *waiting_for_temp_slot = true;
                 }
             }
+            WaitReason::SpilledDirtyFlush => {
+                Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
+                state.force_flush_requested = true;
+                self.state_changed.notify_all();
+            }
         }
 
         #[cfg(any(test, feature = "test-hooks"))]
@@ -503,6 +477,7 @@ impl<R: AtIo + 'static> Cache<R> {
             match reason {
                 WaitReason::Generic => WaitKind::Generic,
                 WaitReason::DirtyEvictionTempSlot => WaitKind::TempSlot,
+                WaitReason::SpilledDirtyFlush => WaitKind::SpilledDirtyFlush,
             },
             wait_started_at.elapsed(),
         );
@@ -539,6 +514,9 @@ impl<R: AtIo + 'static> Cache<R> {
         buffer: &mut [u8],
         valid_len: usize,
     ) -> Result<ReadBlockAction, CacheError> {
+        if self.should_wait_for_resident_temp_op(state, touched.block_index) {
+            return Ok(ReadBlockAction::Wait(WaitReason::Generic));
+        }
         match state
             .resident
             .get(touched.block_index)
@@ -546,12 +524,10 @@ impl<R: AtIo + 'static> Cache<R> {
         {
             Some(LoadState::Ready) => {
                 self.copy_ready_block(state, touched, buffer)?;
-                let _ = state.resident.record_hit(touched.block_index)?;
+                self.record_resident_hit(state, touched.block_index)?;
                 Ok(ReadBlockAction::Copied)
             }
-            Some(LoadState::LoadingRemote | LoadState::Rehydrating) => {
-                Ok(ReadBlockAction::Wait(WaitReason::Generic))
-            }
+            Some(LoadState::LoadingRemote) => Ok(ReadBlockAction::Wait(WaitReason::Generic)),
             None => {
                 self.prepare_read_miss(state, touched.block_index, touched.block_base, valid_len)
             }
@@ -565,6 +541,9 @@ impl<R: AtIo + 'static> Cache<R> {
         data: &[u8],
         valid_len: usize,
     ) -> Result<WriteBlockAction, CacheError> {
+        if self.should_wait_for_resident_temp_op(state, touched.block_index) {
+            return Ok(WriteBlockAction::Wait(WaitReason::Generic));
+        }
         let patch_slice = self.patch_slice(touched, data)?;
         match state
             .resident
@@ -577,12 +556,10 @@ impl<R: AtIo + 'static> Cache<R> {
                     touched.block_range(),
                     patch_slice,
                 )?;
-                let _ = state.resident.record_hit(touched.block_index)?;
+                self.record_resident_hit(state, touched.block_index)?;
                 Ok(WriteBlockAction::Patched)
             }
-            Some(LoadState::LoadingRemote | LoadState::Rehydrating) => {
-                Ok(WriteBlockAction::Wait(WaitReason::Generic))
-            }
+            Some(LoadState::LoadingRemote) => Ok(WriteBlockAction::Wait(WaitReason::Generic)),
             None => self.prepare_write_miss(
                 state,
                 touched.block_index,
@@ -601,40 +578,26 @@ impl<R: AtIo + 'static> Cache<R> {
         block_base: u64,
         valid_len: usize,
     ) -> Result<ReadBlockAction, CacheError> {
-        if let Some(spilled) = state.spilled_dirty.get(&block_index).copied() {
-            if state.active_temp_blocks.contains(&block_index) {
-                return Ok(ReadBlockAction::Wait(WaitReason::Generic));
+        if state.spilled_dirty.contains_key(&block_index) {
+            return Ok(ReadBlockAction::Wait(WaitReason::SpilledDirtyFlush));
+        }
+
+        match self.prepare_resident_slot_for_insert(state)? {
+            PrepareInsertResult::Reserved => {
+                state.resident.insert_loading_placeholder(
+                    block_index,
+                    valid_len,
+                    LoadState::LoadingRemote,
+                )?;
+                Ok(ReadBlockAction::LoadRemote {
+                    block_index,
+                    block_base,
+                })
             }
-            match self.prepare_resident_slot_for_insert(state)? {
-                PrepareInsertResult::Reserved => {
-                    let inserted = state.active_temp_blocks.insert(block_index);
-                    debug_assert!(inserted);
-                    state.resident.insert_loading_placeholder(
-                        block_index,
-                        spilled.valid_len,
-                        LoadState::Rehydrating,
-                        None,
-                    )?;
-                    Ok(ReadBlockAction::Rehydrate { block_index })
-                }
-                PrepareInsertResult::Wait(reason) => Ok(ReadBlockAction::Wait(reason)),
+            PrepareInsertResult::WriteDirtyVictimSnapshot(reservation) => {
+                Ok(ReadBlockAction::WriteDirtyVictimSnapshot(reservation))
             }
-        } else {
-            match self.prepare_resident_slot_for_insert(state)? {
-                PrepareInsertResult::Reserved => {
-                    state.resident.insert_loading_placeholder(
-                        block_index,
-                        valid_len,
-                        LoadState::LoadingRemote,
-                        None,
-                    )?;
-                    Ok(ReadBlockAction::LoadRemote {
-                        block_index,
-                        block_base,
-                    })
-                }
-                PrepareInsertResult::Wait(reason) => Ok(ReadBlockAction::Wait(reason)),
-            }
+            PrepareInsertResult::Wait(reason) => Ok(ReadBlockAction::Wait(reason)),
         }
     }
 
@@ -647,46 +610,29 @@ impl<R: AtIo + 'static> Cache<R> {
         patch_slice: &[u8],
         valid_len: usize,
     ) -> Result<WriteBlockAction, CacheError> {
-        if let Some(spilled) = state.spilled_dirty.get(&block_index).copied() {
-            if state.active_temp_blocks.contains(&block_index) {
-                return Ok(WriteBlockAction::Wait(WaitReason::Generic));
+        if state.spilled_dirty.contains_key(&block_index) {
+            return Ok(WriteBlockAction::Wait(WaitReason::SpilledDirtyFlush));
+        }
+
+        match self.prepare_resident_slot_for_insert(state)? {
+            PrepareInsertResult::Reserved => {
+                state.resident.insert_loading_placeholder(
+                    block_index,
+                    valid_len,
+                    LoadState::LoadingRemote,
+                )?;
+                state
+                    .resident
+                    .enqueue_pending_patch(block_index, patch_range, patch_slice)?;
+                Ok(WriteBlockAction::LoadRemote {
+                    block_index,
+                    block_base,
+                })
             }
-            match self.prepare_resident_slot_for_insert(state)? {
-                PrepareInsertResult::Reserved => {
-                    let inserted = state.active_temp_blocks.insert(block_index);
-                    debug_assert!(inserted);
-                    state.resident.insert_loading_placeholder(
-                        block_index,
-                        spilled.valid_len,
-                        LoadState::Rehydrating,
-                        None,
-                    )?;
-                    state
-                        .resident
-                        .enqueue_pending_patch(block_index, patch_range, patch_slice)?;
-                    Ok(WriteBlockAction::Rehydrate { block_index })
-                }
-                PrepareInsertResult::Wait(reason) => Ok(WriteBlockAction::Wait(reason)),
+            PrepareInsertResult::WriteDirtyVictimSnapshot(reservation) => {
+                Ok(WriteBlockAction::WriteDirtyVictimSnapshot(reservation))
             }
-        } else {
-            match self.prepare_resident_slot_for_insert(state)? {
-                PrepareInsertResult::Reserved => {
-                    state.resident.insert_loading_placeholder(
-                        block_index,
-                        valid_len,
-                        LoadState::LoadingRemote,
-                        None,
-                    )?;
-                    state
-                        .resident
-                        .enqueue_pending_patch(block_index, patch_range, patch_slice)?;
-                    Ok(WriteBlockAction::LoadRemote {
-                        block_index,
-                        block_base,
-                    })
-                }
-                PrepareInsertResult::Wait(reason) => Ok(WriteBlockAction::Wait(reason)),
-            }
+            PrepareInsertResult::Wait(reason) => Ok(WriteBlockAction::Wait(reason)),
         }
     }
 
@@ -698,10 +644,10 @@ impl<R: AtIo + 'static> Cache<R> {
             Some(block_index) => block_index,
             None => return Ok(PrepareInsertResult::Reserved),
         };
-        if state.active_temp_blocks.contains(&victim_block_index) {
+        if state.has_temp_op(victim_block_index) {
             return Ok(PrepareInsertResult::Wait(WaitReason::Generic));
         }
-        let (load_state, has_dirty_ranges, has_active_snapshot, has_pending_patches) =
+        let (load_state, has_dirty_ranges, has_pending_patches) =
             {
                 let entry = state.resident.get(victim_block_index).ok_or(
                     CacheError::InvariantViolation(
@@ -711,16 +657,16 @@ impl<R: AtIo + 'static> Cache<R> {
                 (
                     entry.state.load_state,
                     !entry.state.dirty_ranges.is_empty(),
-                    entry.state.active_snapshot.is_some(),
                     !entry.state.pending_patches.is_empty(),
                 )
             };
+        let has_resident_temp = state.has_resident_temp(victim_block_index);
 
         if load_state != LoadState::Ready || has_pending_patches {
             return Ok(PrepareInsertResult::Wait(WaitReason::Generic));
         }
 
-        if !has_dirty_ranges && !has_active_snapshot {
+        if !has_dirty_ranges && !has_resident_temp {
             let _ = state.resident.evict_block(victim_block_index)?.ok_or(
                 CacheError::InvariantViolation(
                     "resident clean victim missing during insert eviction",
@@ -729,40 +675,38 @@ impl<R: AtIo + 'static> Cache<R> {
             return Ok(PrepareInsertResult::Reserved);
         }
 
-        if !has_active_snapshot && state.temp_file_count() >= self.config.temp_max_files {
-            return Ok(PrepareInsertResult::Wait(WaitReason::DirtyEvictionTempSlot));
-        }
-
         if has_dirty_ranges {
-            {
+            if !has_resident_temp && state.temp_live_count() >= self.config.temp_slots {
+                return Ok(PrepareInsertResult::Wait(WaitReason::DirtyEvictionTempSlot));
+            }
+            if state.temp_in_flight_count() >= self.config.temp_slots {
+                return Ok(PrepareInsertResult::Wait(WaitReason::Generic));
+            }
+            let data = {
                 let entry = state.resident.get(victim_block_index).ok_or(
                     CacheError::InvariantViolation(
-                        "resident dirty victim missing during temp spill",
+                        "resident dirty victim missing during temp spill reservation",
                     ),
                 )?;
-                #[cfg(any(test, feature = "test-hooks"))]
-                self.deps
-                    .hooks()
-                    .reach_gate(HookPoint::BeforeDirtyVictimSpillTempWrite);
-                self.deps
-                    .temp()
-                    .write_block(victim_block_index, &entry.data)?;
-                #[cfg(any(test, feature = "test-hooks"))]
-                self.deps
-                    .hooks()
-                    .reach_gate(HookPoint::AfterDirtyVictimSpillTempWrite);
-            }
-            state.resident.mark_snapshot_written(victim_block_index)?;
+                entry.data.to_vec()
+            };
+            let replaced = state
+                .active_temp_ops
+                .insert(victim_block_index, TempOpKind::SnapshotWrite);
+            debug_assert!(replaced.is_none());
+            return Ok(PrepareInsertResult::WriteDirtyVictimSnapshot(
+                TempWriteReservation {
+                    block_index: victim_block_index,
+                    data,
+                },
+            ));
         }
 
         let evicted = state.resident.evict_block(victim_block_index)?.ok_or(
-            CacheError::InvariantViolation("resident dirty victim missing during spill eviction"),
+            CacheError::InvariantViolation("resident temp-backed victim missing during spill eviction"),
         )?;
-        if evicted.entry.state.active_snapshot.is_none() {
-            return Err(CacheError::InvariantViolation(
-                "dirty spill eviction requires active snapshot",
-            ));
-        }
+        let removed_temp = state.resident_temp.remove(&victim_block_index);
+        debug_assert_eq!(removed_temp, Some(ResidentTemp));
         let replaced = state.spilled_dirty.insert(
             victim_block_index,
             SpilledDirty {
@@ -778,34 +722,86 @@ impl<R: AtIo + 'static> Cache<R> {
         Ok(PrepareInsertResult::Reserved)
     }
 
-    fn finish_rehydrate(
+    fn should_wait_for_resident_temp_op(&self, state: &CacheState, block_index: u64) -> bool {
+        matches!(
+            state.active_temp_ops.get(&block_index),
+            Some(TempOpKind::SnapshotWrite)
+        )
+    }
+
+    fn record_resident_hit(
         &self,
         state: &mut CacheState,
         block_index: u64,
-        data: Vec<u8>,
     ) -> Result<(), CacheError> {
-        state.resident.finish_remote_load(block_index, data)?;
-        let spilled =
-            state
-                .spilled_dirty
-                .remove(&block_index)
-                .ok_or(CacheError::InvariantViolation(
-                    "spilled dirty block missing during rehydrate completion",
-                ))?;
-        let resident_valid_len = state
+        let queue_ref = match state.resident.get(block_index) {
+            Some(entry) => entry.state.queue_ref,
+            None => return Ok(()),
+        };
+        if matches!(queue_ref, QueueRef::Fifo(_)) {
+            if let Some(victim_block_index) = state.resident.select_promotion_victim() {
+                if state.has_resident_temp(victim_block_index) || state.has_temp_op(victim_block_index)
+                {
+                    return Ok(());
+                }
+            }
+        }
+
+        let _ = state.resident.record_hit(block_index)?;
+        Ok(())
+    }
+
+    fn write_dirty_victim_snapshot(
+        &self,
+        reservation: &TempWriteReservation,
+    ) -> Result<(), CacheError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.deps
+            .hooks()
+            .reach_gate(HookPoint::BeforeDirtyVictimSpillTempWrite);
+        let result = self
+            .deps
+            .temp()
+            .write_block(reservation.block_index, &reservation.data);
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.deps
+            .hooks()
+            .reach_gate(HookPoint::AfterDirtyVictimSpillTempWrite);
+        result
+    }
+
+    fn finish_dirty_victim_snapshot(
+        &self,
+        state: &mut CacheState,
+        reservation: &TempWriteReservation,
+        write_succeeded: bool,
+    ) -> Result<(), CacheError> {
+        let removed = state.active_temp_ops.remove(&reservation.block_index);
+        debug_assert_eq!(removed, Some(TempOpKind::SnapshotWrite));
+        if !write_succeeded {
+            return Ok(());
+        }
+
+        let evicted = state
             .resident
-            .get(block_index)
+            .evict_block(reservation.block_index)?
             .ok_or(CacheError::InvariantViolation(
-                "rehydrated resident block missing after load completion",
-            ))?
-            .state
-            .valid_len;
-        if spilled.valid_len != resident_valid_len {
+                "resident dirty victim missing during spill finalize",
+            ))?;
+        let _ = state.resident_temp.remove(&reservation.block_index);
+        let replaced = state.spilled_dirty.insert(
+            reservation.block_index,
+            SpilledDirty {
+                valid_len: evicted.entry.state.valid_len,
+            },
+        );
+        if replaced.is_some() {
             return Err(CacheError::InvariantViolation(
-                "spilled dirty valid_len mismatch during rehydrate completion",
+                "spilled dirty block already exists during spill finalize",
             ));
         }
-        state.resident.attach_active_snapshot(block_index)
+
+        Ok(())
     }
 }
 
@@ -816,7 +812,8 @@ impl<R> Drop for Cache<R> {
             state.stop_requested = true;
         }
         self.state_changed.notify_all();
-        if let Some(worker) = self.worker.lock().unwrap().take() {
+        let workers = std::mem::take(&mut *self.workers.lock().unwrap());
+        for worker in workers {
             let _ = worker.join();
         }
     }

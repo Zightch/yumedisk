@@ -1,13 +1,18 @@
 # 逻辑策略
 
-## temp 文件策略
+## temp backend 策略
 
-temp 文件只服务于缓存内部，不对外暴露协议语义。
+temp 只服务于缓存内部，不对外暴露协议语义。
 
 它只做两件事：
 
 - resident dirty flush 时承载 snapshot
 - dirty eviction 后承载 spilled dirty 的唯一副本
+
+当前正式支持两类 backend：
+
+- `file`
+- `memory`
 
 对 `NetworkMedia` 的正式接线建议里，单盘 temp 根目录固定建议为：
 
@@ -26,7 +31,7 @@ temp 文件只服务于缓存内部，不对外暴露协议语义。
 
 `cache` 组件只使用已经分配到单盘实例的 `temp_dir`，不负责决定更上层目录结构。
 
-当前 `cache/` 独立组件里，temp 文件名固定按块索引生成：
+`file` backend 下，当前 `cache/` 独立组件里，temp 文件名固定按块索引生成：
 
 - `block-<block_index>.temp`
 
@@ -37,7 +42,11 @@ temp 文件只服务于缓存内部，不对外暴露协议语义。
 这意味着：
 
 - 同一块始终复用同一个 temp 文件
-- temp slot 数量和“当前有 temp 支撑的块数量”是一一对应的
+- `temp_slots` 会同时约束：
+  - 当前 live temp 块数量
+  - 当前 in-flight temp 操作数量
+
+`memory` backend 下没有真实 temp 文件，但仍沿用同一套块索引和 slot 语义。
 
 这版明确不做：
 
@@ -47,16 +56,15 @@ temp 文件只服务于缓存内部，不对外暴露协议语义。
 
 因此，启动时可以直接清理旧 temp；清理失败只记日志，不把挂载失败扩散出去。
 
-## temp 上限策略
+## temp slot 策略
 
-temp 上限按单盘文件数量控制，不按总字节数控制。
+temp 上限当前按 slot 控制，不按总字节数控制。
 
 原因是：
 
 - 每个 temp 本来就对应一个整块 snapshot
 - 块大小本身由配置决定，不需要再靠 temp 总字节数做第二层对齐控制
-- temp 初版不引入复杂文件头
-- 按文件数限流，和“每个 temp 对应一个块 snapshot”更一致
+- slot 更能同时表达 live temp 数和 temp 并发度
 
 建议始终把 temp 看成一种离散 slot 资源，而不是连续容量池。
 
@@ -103,29 +111,31 @@ temp 上限按单盘文件数量控制，不按总字节数控制。
 
 - 如果后续已经有前台 miss 在等待 temp slot
   - 周期扫描不再为 resident dirty 新建 snapshot
-- 但 worker 仍然应该继续发送已经存在的 temp、active snapshot 和 retry 项
+- 但 worker 仍然应该继续发送已经存在的 temp、resident-temp snapshot 和 retry 项
 
-## temp 占用串行策略
+## temp 占用策略
 
-同一个 temp 文件在同一时刻只允许一个使用者。
+同一块 temp 在同一时刻只允许一个 temp 操作占用。
 
-当前实现里，temp 可能被两类路径占用：
+当前实现里，temp 主要被两类路径占用：
 
 - worker flush 已有 temp
-- 前台请求从 spilled dirty rehydrate
+- 前台/后台 snapshot write
 
 只要某个块的 temp 正在被其中一条路径使用：
 
-- 另一条路径不能并发读取或发送同一个 temp
+- 另一条路径不能并发推进同一个块的 temp 操作
 - 相关请求先等待当前 temp 操作完成，再重新判定状态
 
-## active snapshot 策略
+当前前台不会再从 temp 读取 spilled dirty。spilled dirty 再次被碰到时，固定语义是 wait-for-flush。
 
-同一块同一时刻只允许一个 active flush snapshot。
+## resident temp snapshot 策略
+
+同一块同一时刻只允许一个 resident-temp flush snapshot。
 
 这版不引入：
 
-- 多 active snapshot
+- 多 resident-temp snapshot
 - 块版本号
 
 原因很直接：
@@ -136,7 +146,8 @@ temp 上限按单盘文件数量控制，不按总字节数控制。
 
 这条规则也意味着：
 
-- snapshot 发送期间，这块后来产生的新写只保留在 resident
+- resident 不自己记录 temp 真状态
+- snapshot 发送期间，这块后来产生的新写仍然只保留在 resident
 - 只有等下一轮 flush，才会生成下一份 snapshot
 
 ## dirty bit 清理策略

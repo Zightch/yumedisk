@@ -20,7 +20,6 @@ impl From<QueueRef> for QueueKindSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadStateSnapshot {
     LoadingRemote,
-    Rehydrating,
     Ready,
 }
 
@@ -28,7 +27,6 @@ impl From<LoadState> for LoadStateSnapshot {
     fn from(value: LoadState) -> Self {
         match value {
             LoadState::LoadingRemote => Self::LoadingRemote,
-            LoadState::Rehydrating => Self::Rehydrating,
             LoadState::Ready => Self::Ready,
         }
     }
@@ -40,7 +38,7 @@ pub struct ResidentBlockSnapshot {
     pub queue: QueueKindSnapshot,
     pub load_state: LoadStateSnapshot,
     pub dirty_ranges: Vec<Range<usize>>,
-    pub has_active_snapshot: bool,
+    pub has_resident_temp: bool,
     pub pending_patch_count: usize,
     pub valid_len: usize,
 }

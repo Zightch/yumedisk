@@ -14,7 +14,7 @@ mod temp;
 pub mod test_support;
 
 pub use cache::Cache;
-pub use config::CacheConfig;
+pub use config::{CacheConfig, TempBackendKind};
 pub use error::CacheError;
 pub use error::RightIoErrorKind;
 pub use io::AtIo;

@@ -36,9 +36,12 @@ BackendRust <-> NetworkMedia <-> DiskSession
 
 - 只缓存 `rw`；`ro` 继续直通
 - 块大小由 `CacheConfig.block_size_bytes` 配置；当前上层建议值可以设为 `32 KiB`
+- `temp` 当前正式支持 `file` 和 `memory` 两种 backend
 - resident 使用 `2Q = FIFO + LRU`
 - dirty 数据离开 resident 前，必须先落 temp
 - 单盘 temp 根目录建议为 `<system temp>/yumedisk-network-media/<server_addr>/<remote_disk_id>/`
-- 同一块同一时刻只允许一个 active flush snapshot
-- temp 按单盘文件数限流，不按总字节数限流
+- 同一块同一时刻只允许一个 resident-temp flush snapshot
+- `temp_slots` 同时约束 temp live 数和 temp in-flight 数
+- clean eviction 直接丢弃，不进入 temp
+- spilled dirty 再次被前台碰到时，固定收成 wait-for-flush，不再从 temp rehydrate
 - miss 需要 dirty eviction 且 temp 已满时，前台请求必须阻塞

@@ -236,7 +236,7 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
                     block.block_index
                 );
             }
-            LoadStateSnapshot::LoadingRemote | LoadStateSnapshot::Rehydrating => {
+            LoadStateSnapshot::LoadingRemote => {
                 assert!(
                     block.dirty_ranges.is_empty(),
                     "loading resident block {} must not expose dirty ranges {:?}",
@@ -244,8 +244,8 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
                     block.dirty_ranges
                 );
                 assert!(
-                    !block.has_active_snapshot,
-                    "loading resident block {} must not have active snapshot",
+                    !block.has_resident_temp,
+                    "loading resident block {} must not have resident temp",
                     block.block_index
                 );
             }
@@ -268,31 +268,29 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
         .collect::<Vec<_>>();
     let spilled_set = unique_set("spilled_dirty", &spilled_set);
 
-    let active_snapshot_count = snapshot
+    let resident_temp_count = snapshot
         .resident
         .blocks
         .iter()
-        .filter(|block| block.has_active_snapshot)
+        .filter(|block| block.has_resident_temp)
         .count();
-    let logical_temp_file_count = spilled_set.len() + active_snapshot_count;
+    let logical_temp_file_count = spilled_set.len() + resident_temp_count;
     assert!(
-        logical_temp_file_count <= config.temp_max_files,
+        logical_temp_file_count <= config.temp_slots,
         "logical temp file count {} exceeds limit {}",
         logical_temp_file_count,
-        config.temp_max_files
+        config.temp_slots
     );
 
     let active_temp_set = unique_set("active_temp_blocks", &snapshot.active_temp_blocks);
     assert!(
-        active_temp_set.len() <= logical_temp_file_count,
-        "active temp users {} exceed logical temp file count {}",
+        active_temp_set.len() <= config.temp_slots,
+        "active temp users {} exceed slot limit {}",
         active_temp_set.len(),
-        logical_temp_file_count
+        config.temp_slots
     );
     for block_index in &snapshot.active_temp_blocks {
-        let resident_uses_temp = resident_map.get(block_index).is_some_and(|block| {
-            block.has_active_snapshot || block.load_state == LoadStateSnapshot::Rehydrating
-        });
+        let resident_uses_temp = resident_map.contains_key(block_index);
         assert!(
             spilled_set.contains(block_index) || resident_uses_temp,
             "active temp block {} is not backed by spilled or resident temp state",
@@ -302,11 +300,11 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
 
     if snapshot.foreground_dirty_eviction_waiters > 0 {
         assert!(
-            logical_temp_file_count >= config.temp_max_files,
+            logical_temp_file_count >= config.temp_slots,
             "foreground waiters require temp pressure: waiters={}, temp_files={}, temp_max={}",
             snapshot.foreground_dirty_eviction_waiters,
             logical_temp_file_count,
-            config.temp_max_files
+            config.temp_slots
         );
     }
 }

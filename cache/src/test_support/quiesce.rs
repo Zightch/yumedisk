@@ -65,7 +65,7 @@ impl CacheSnapshot {
         self.resident.blocks.iter().all(|block| {
             block.load_state == LoadStateSnapshot::Ready
                 && block.dirty_ranges.is_empty()
-                && !block.has_active_snapshot
+                && !block.has_resident_temp
                 && block.pending_patch_count == 0
         })
     }
@@ -77,7 +77,7 @@ mod tests {
 
     use super::wait_for_quiesce;
     use crate::test_support::{MemoryAtIo, TestTempDir};
-    use crate::{Cache, CacheConfig};
+    use crate::{Cache, CacheConfig, TempBackendKind};
 
     fn test_bytes(length: usize) -> Vec<u8> {
         (0..length).map(|index| index as u8).collect()
@@ -92,7 +92,8 @@ mod tests {
             lru_capacity_blocks: 2,
             block_size_bytes: 32,
             dirty_scan_interval: Duration::from_millis(20),
-            temp_max_files: 2,
+            temp_backend: TempBackendKind::File,
+            temp_slots: 2,
             temp_dir: temp_dir.path().to_path_buf(),
         };
         let cache = Cache::new(config, right).unwrap();

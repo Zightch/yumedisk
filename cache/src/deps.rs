@@ -1,5 +1,4 @@
-use std::path::PathBuf;
-
+use crate::CacheConfig;
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{TempFailureController, WaitRecorder};
@@ -14,9 +13,9 @@ pub(crate) struct CacheDeps {
 }
 
 impl CacheDeps {
-    pub(crate) fn new(temp_dir: PathBuf) -> Self {
+    pub(crate) fn new(config: &CacheConfig) -> Self {
         Self {
-            temp: TempStore::new(temp_dir),
+            temp: TempStore::new(config.temp_backend, config.temp_dir.clone()),
             #[cfg(any(test, feature = "test-hooks"))]
             hooks: crate::test_support::TestHooks::default(),
             #[cfg(any(test, feature = "test-hooks"))]

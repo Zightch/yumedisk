@@ -6,7 +6,7 @@ use crate::test_support::{
     TempFailureController, TempFaultOperation, TestHooks, TestTempDir, assert_quiesced_invariants,
     assert_runtime_invariants, assert_temp_artifacts_cleared,
 };
-use crate::{Cache, CacheConfig, CacheError};
+use crate::{Cache, CacheConfig, CacheError, TempBackendKind};
 
 const BLOCK_SIZE_BYTES: u32 = 48;
 const BLOCK_SIZE: usize = BLOCK_SIZE_BYTES as usize;
@@ -20,7 +20,8 @@ fn stage6_config(temp_dir: &TestTempDir) -> CacheConfig {
         lru_capacity_blocks: 1,
         block_size_bytes: BLOCK_SIZE_BYTES,
         dirty_scan_interval: Duration::from_millis(2),
-        temp_max_files: 1,
+        temp_backend: TempBackendKind::File,
+        temp_slots: 1,
         temp_dir: temp_dir.path().to_path_buf(),
     }
 }
@@ -79,16 +80,16 @@ fn inject_fault_for_current_block(
             }
             3 => {
                 temp_failures.fail_once(
-                    TempFaultOperation::Read,
-                    Some(block_index),
-                    ErrorKind::Interrupted,
-                );
-            }
-            _ => {
-                temp_failures.fail_once(
                     TempFaultOperation::Delete,
                     Some(block_index),
                     ErrorKind::PermissionDenied,
+                );
+            }
+            _ => {
+                io_failures.fail_once(
+                    IoOperation::Write,
+                    Some(block_index),
+                    CacheError::NotImplemented,
                 );
             }
         }
@@ -103,23 +104,23 @@ fn inject_fault_for_current_block(
             }
             1 => {
                 temp_failures.fail_once(
-                    TempFaultOperation::Read,
-                    Some(block_index),
-                    ErrorKind::Interrupted,
-                );
-            }
-            2 => {
-                temp_failures.fail_once(
                     TempFaultOperation::Write,
                     Some(block_index),
                     ErrorKind::PermissionDenied,
                 );
             }
-            _ => {
+            2 => {
                 temp_failures.fail_once(
                     TempFaultOperation::Delete,
                     Some(block_index),
                     ErrorKind::PermissionDenied,
+                );
+            }
+            _ => {
+                io_failures.fail_once(
+                    IoOperation::Read,
+                    Some(block_index),
+                    CacheError::NotImplemented,
                 );
             }
         }

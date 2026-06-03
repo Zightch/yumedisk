@@ -47,8 +47,8 @@
 
 | 路径 | 作用 |
 | --- | --- |
-| `cache/src/lib.rs` | crate 根导出，只公开 `Cache`、`CacheConfig`、`CacheError`、`AtIo`，以及 feature-gated 的 `test_support` |
-| `cache/src/cache.rs` | 主运行时，包含前台读写、resident slot 准备、rehydrate、flush worker、Drop 停机逻辑 |
+| `cache/src/lib.rs` | crate 根导出，公开 `Cache`、`CacheConfig`、`TempBackendKind`、`CacheError`、`AtIo`，以及 feature-gated 的 `test_support` |
+| `cache/src/cache/mod.rs` | 主运行时，包含前台读写、resident slot 准备、dirty spill、flush worker、Drop 停机逻辑 |
 | `cache/src/config.rs` | `CacheConfig` 定义 |
 | `cache/src/error.rs` | `CacheError` 定义 |
 | `cache/src/io.rs` | `AtIo` trait 定义 |
@@ -58,9 +58,11 @@
 | 路径 | 作用 |
 | --- | --- |
 | `cache/src/block/mod.rs` | 字节请求到逻辑块请求的映射，负责 touched block 计算和右侧块对齐校验 |
-| `cache/src/resident/mod.rs` | `2Q = FIFO + LRU` resident 管理、块状态、pending patch、active snapshot |
+| `cache/src/resident/mod.rs` | `2Q = FIFO + LRU` resident 管理、块状态、pending patch |
 | `cache/src/resident/list.rs` | resident 队列表基础设施 |
-| `cache/src/temp.rs` | temp 文件读写、原子替换、备份回滚 |
+| `cache/src/temp/mod.rs` | temp 统一入口、故障注入和统计 |
+| `cache/src/temp/file.rs` | `file` backend：temp 文件读写、原子替换、备份回滚 |
+| `cache/src/temp/memory.rs` | `memory` backend：内存 temp 块读写 |
 | `cache/src/deps.rs` | temp store 和 test hooks 依赖注入 |
 
 ### 3.3 测试/调试模块
@@ -81,7 +83,7 @@ crate 根当前只公开以下默认接口：
 
 ```rust
 pub use cache::Cache;
-pub use config::CacheConfig;
+pub use config::{CacheConfig, TempBackendKind};
 pub use error::CacheError;
 pub use io::AtIo;
 ```
@@ -166,7 +168,8 @@ pub struct CacheConfig {
     pub lru_capacity_blocks: usize,
     pub block_size_bytes: u32,
     pub dirty_scan_interval: Duration,
-    pub temp_max_files: usize,
+    pub temp_backend: TempBackendKind,
+    pub temp_slots: usize,
     pub temp_dir: PathBuf,
 }
 ```
@@ -179,8 +182,9 @@ pub struct CacheConfig {
 | `lru_capacity_blocks` | `usize` | `> 0` | LRU resident 容量 | FIFO 再命中后提升到 LRU |
 | `block_size_bytes` | `u32` | `> 0` | 逻辑块大小 | cache 右侧统一按这个块大小读写 |
 | `dirty_scan_interval` | `Duration` | `>= 0` | 后台 worker 周期扫描间隔 | `0` 不会停掉 worker，而是被视为 `1ms` |
-| `temp_max_files` | `usize` | `> 0` | 同时允许存在的 temp 逻辑文件数量上限 | 按文件数，不按总字节数 |
-| `temp_dir` | `PathBuf` | 可写目录路径 | temp 文件根目录 | 当前不会在 `Cache::new()` 里自动创建目录 |
+| `temp_backend` | `TempBackendKind` | `File` / `Memory` | temp backend 类型 | `File` 使用 `temp_dir`，`Memory` 只保留同一套块/slot 语义 |
+| `temp_slots` | `usize` | `> 0` | temp slot 数 | 同时约束 live temp 数和 in-flight temp 操作数 |
+| `temp_dir` | `PathBuf` | 可写目录路径 | `file` backend 的 temp 根目录 | `memory` backend 下不参与真实 I/O |
 
 ### 6.2 建议取值
 
@@ -189,7 +193,7 @@ pub struct CacheConfig {
 | 默认块大小起点 | 可以先从 `32 KiB` 起步，这也是当前 `docs/cache/README.md` 里提到的建议值 |
 | 接网络盘且右侧不想再拆片 | 让 `block_size_bytes <= SessionMetadata.max_io_bytes` |
 | 想要更平稳的热点保留 | `lru_capacity_blocks` 通常不应小于 `fifo_capacity_blocks` |
-| 不想过早触发 temp 背压 | `temp_max_files` 至少预留 `2`，更实际的值通常会更高 |
+| 不想过早触发 temp 背压 | `temp_slots` 至少预留 `2`，更实际的值通常会更高 |
 | 想压低 worker 空转 | `dirty_scan_interval` 不要设成 `0` |
 
 ### 6.3 当前不会帮你兜底的事情
@@ -225,11 +229,11 @@ pub enum CacheError {
 
 | 变体 | 字段 | 含义 | 常见触发 |
 | --- | --- | --- | --- |
-| `InvalidConfig` | `reason` | 配置非法 | 块大小为 0、FIFO/LRU 容量为 0、`temp_max_files` 为 0 |
+| `InvalidConfig` | `reason` | 配置非法 | 块大小为 0、FIFO/LRU 容量为 0、`temp_slots` 为 0 |
 | `InvalidRange` | `offset`、`length` | 请求区间非法 | 区间算术溢出，或右侧测试后端判定越界 |
 | `BufferTooSmall` | `context`、`expected`、`actual` | 缓冲区长度不足 | 内部 block copy/patch 的调用上下文不匹配 |
 | `ArithmeticOverflow` | `context` | 内部范围或大小计算溢出 | 超大 offset/length 组合 |
-| `InvalidBlockDataLength` | `expected`、`actual` | 用来表示“这里必须是整块数据” | 传给整块装载/rehydrate 的缓冲长度不对 |
+| `InvalidBlockDataLength` | `expected`、`actual` | 用来表示“这里必须是整块数据” | 传给整块装载或 temp backend 的缓冲长度不对 |
 | `InvalidValidLength` | `valid_len`、`block_size` | resident 元数据里的有效长度非法 | 当前主要是内部不变量保护 |
 | `MisalignedRightIo` | `offset`、`length`、`block_size` | 发往右侧的 I/O 不是块对齐整块长度 | 一般说明接入适配器绕开了 `Cache` 约束或内部逻辑被破坏 |
 | `TempIo` | `operation`、`path`、`kind` | temp 文件 I/O 失败 | temp 目录不存在、不可写、删除失败、读失败 |
@@ -242,7 +246,7 @@ pub enum CacheError {
 
 | 错误 | 优先排查项 |
 | --- | --- |
-| `InvalidConfig` | `fifo/lru/temp_max_files/block_size_bytes` 是否大于 0 |
+| `InvalidConfig` | `fifo/lru/temp_slots/block_size_bytes` 是否大于 0 |
 | `TempIo` | `temp_dir` 是否预先存在且可写 |
 | `MisalignedRightIo` | 右侧适配器是否被外部直接调用、是否错误地把碎片 I/O 发给 `Cache::read_right_block/write_right_block` 对应路径 |
 | `Stopped` | 是否在 cache Drop、runtime 清理、session 失效收束时仍有阻塞请求 |
@@ -275,7 +279,7 @@ pub fn new(config: CacheConfig, right: R) -> Result<Self, CacheError>
 
 行为：
 
-- 校验 `temp_max_files > 0`
+- 校验 `temp_slots > 0`
 - 通过 `BlockLayout` 校验 `block_size_bytes > 0`
 - 通过 resident 初始化校验 `fifo_capacity_blocks > 0`、`lru_capacity_blocks > 0`
 - 创建内部共享状态
@@ -366,9 +370,9 @@ pub fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), CacheErr
 1. 把 `(offset, buffer.len())` 映射成若干 touched block
 2. 对每个块优先查 resident
 3. resident hit 直接拷贝目标字节范围
-4. resident miss 且该块存在 `spilled_dirty` 时，先从 temp rehydrate
-5. 两边都没有时，向右侧发一个“块起点对齐 + 整块长度”的读
-6. 同一块如果已经在 `LoadingRemote` 或 `Rehydrating`，后续请求不会重复发右侧读，而是等待已有加载完成
+4. resident miss 且该块存在 `spilled_dirty` 时，先等待 worker 把该 temp flush 到右侧
+5. flush 完成后，再向右侧发一个“块起点对齐 + 整块长度”的读
+6. 同一块如果已经在 `LoadingRemote`，后续请求不会重复发右侧读，而是等待已有加载完成
 
 补充说明：
 
@@ -402,7 +406,7 @@ pub fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), CacheError>
 1. 把 `(offset, data.len())` 映射成若干 touched block
 2. resident hit 时，直接在 resident block 上 patch，并标脏
 3. resident miss 时，先得到完整块视图，再应用 patch
-4. 若该块正在 `LoadingRemote/Rehydrating`，新写会作为 pending patch 挂起，等完整块回来后统一应用
+4. 若该块正在 `LoadingRemote`，新写会作为 pending patch 挂起，等完整块回来后统一应用
 5. 前台写不会直接调用右侧 `write_at`
 6. 真正的远端写由后台 worker 在后续 flush 时推进
 
@@ -485,10 +489,9 @@ victim 选择规则：
 | --- | --- |
 | `Missing` | resident 和 spilled 都没有这块 |
 | `LoadingRemote` | 正在从右侧整块拉取 |
-| `Rehydrating` | 正在从 temp 恢复 spilled dirty |
 | `Ready + clean` | resident 有完整块且未脏 |
 | `Ready + dirty` | resident 有完整块且带脏区间 |
-| `Ready + active_snapshot` | resident 上已有一份 temp snapshot 正在或等待 flush |
+| `Ready + resident_temp` | resident 上仍有块，但 cache state 外层已经登记了对应 temp snapshot |
 | `SpilledDirty` | resident 已没有这块，temp 是当前唯一权威副本 |
 
 ### 9.4 temp 文件语义
@@ -513,16 +516,21 @@ block-<block_index>.temp.prev
 - `.temp.prev`
   - 原 temp 替换前的备份文件
 
-`temp_max_files` 统计口径不是“目录中文件个数”，而是：
+`temp_slots` 不是“目录中文件个数”限制，而是一套统一 slot 预算：
 
 - `spilled_dirty.len()`
-- `resident.active_snapshot_count()`
+- `resident_temp.len()`
+- `active_temp_ops.len()`
 
-也就是“当前逻辑上被 temp 支撑的块数量”。
+其中：
+
+- live temp 数由 `spilled_dirty + resident_temp` 表达
+- in-flight temp 操作由 `active_temp_ops` 表达
+- 当前实现要求这两类数量都不能超过 `temp_slots`
 
 ### 9.5 flush worker 语义
 
-worker 线程在 `Cache::new()` 时立即启动，固定名称是：
+worker 线程在 `Cache::new()` 时立即启动，数量固定为 `temp_slots`，线程名前缀是：
 
 ```text
 cache-flush-worker
@@ -532,7 +540,7 @@ cache-flush-worker
 
 1. 先找已经存在的 temp
 2. 优先 flush `spilled_dirty`
-3. 再 flush resident 上已经有 active snapshot 的块
+3. 再 flush cache state 外层已经登记 `resident_temp` 的块
 4. 只有在没有可发 temp 时，才尝试为 resident dirty 新建 snapshot
 
 如果 `dirty_scan_interval == 0`，worker 实际等待时间会被收成 `1ms`，不是停掉扫描。
@@ -544,7 +552,7 @@ cache-flush-worker
 - 需要新 resident slot
 - victim 是 dirty
 - 这个 dirty victim 还没有可复用 temp
-- 且 `temp_max_files` 已满
+- 且 `temp_slots` 已满
 
 此时：
 
@@ -558,7 +566,7 @@ cache-flush-worker
 | 场景 | 当前行为 |
 | --- | --- |
 | 右侧读失败 | 当前次 `read_locked()/write_locked()` 返回错误，placeholder 回滚 |
-| temp rehydrate 读失败 | 当前次请求返回错误，placeholder 回滚，spilled 状态保留 |
+| temp flush 读失败 | 丢弃该块当前 temp；若是 `spilled_dirty` 则直接丢掉该 spilled 项；若是 `resident_temp` 则只解除 cache state 外层 temp 绑定，不回退 resident |
 | worker flush 读/写/temp 删除失败 | worker 本轮放弃该块，temp 保留，等待后续重试 |
 | Drop 触发 stop | 阻塞等待者被唤醒并返回 `Stopped` |
 
@@ -691,7 +699,6 @@ fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError>;
 | 值 | 含义 |
 | --- | --- |
 | `LoadingRemote` | 正在从右侧读取整块 |
-| `Rehydrating` | 正在从 temp 恢复 |
 | `Ready` | 已可用于前台读写 |
 
 #### `IoLogEntry`
@@ -720,7 +727,7 @@ fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError>;
 | `queue` | 当前位于 FIFO 还是 LRU |
 | `load_state` | 当前装载状态 |
 | `dirty_ranges` | 已标脏区间列表 |
-| `has_active_snapshot` | 是否已经有 active temp snapshot |
+| `has_resident_temp` | 是否已经有 cache state 外挂的 resident-temp snapshot |
 | `pending_patch_count` | 挂起 patch 数量 |
 | `valid_len` | 当前记录的有效长度 |
 
@@ -765,7 +772,7 @@ impl CacheSnapshot {
 - 没有 `stop_requested`
 - resident 中所有块都 `Ready`
 - resident 中没有 dirty range
-- resident 中没有 active snapshot
+- resident 中没有 resident-temp snapshot
 - resident 中没有 pending patch
 
 ### 11.3 测试 I/O 接口

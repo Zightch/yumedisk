@@ -9,7 +9,7 @@ use crate::test_support::{
     ManualGateController, MemoryAtIo, QueueKindSnapshot, TempFailureController, TempFaultOperation,
     TestHooks, TestTempDir, wait_until,
 };
-use crate::{AtIo, CacheConfig, CacheError};
+use crate::{AtIo, CacheConfig, CacheError, TempBackendKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IoCall {
@@ -133,7 +133,8 @@ fn test_config(block_size_bytes: u32) -> CacheConfig {
         lru_capacity_blocks: 2,
         block_size_bytes,
         dirty_scan_interval: Duration::from_secs(1),
-        temp_max_files: 1,
+        temp_backend: TempBackendKind::File,
+        temp_slots: 1,
         temp_dir: "tmp/cache-tests".into(),
     }
 }
@@ -196,14 +197,14 @@ fn new_rejects_zero_lru_capacity() {
 }
 
 #[test]
-fn new_rejects_zero_temp_file_limit() {
+fn new_rejects_zero_temp_slot_limit() {
     let mut config = test_config(32);
-    config.temp_max_files = 0;
+    config.temp_slots = 0;
 
     let error = Cache::new(config, MockAtIo::default()).unwrap_err();
     assert_eq!(
         error,
-        CacheError::InvalidConfig("temp_max_files must be greater than 0")
+        CacheError::InvalidConfig("temp_slots must be greater than 0")
     );
 }
 
@@ -291,7 +292,7 @@ fn debug_snapshot_reports_resident_state_for_test_build() {
     assert_eq!(block.queue, QueueKindSnapshot::Fifo);
     assert_eq!(block.load_state, LoadStateSnapshot::Ready);
     assert_eq!(block.dirty_ranges, vec![4..6]);
-    assert!(!block.has_active_snapshot);
+    assert!(!block.has_resident_temp);
     assert_eq!(block.pending_patch_count, 0);
     assert_eq!(block.valid_len, 32);
 }
@@ -401,7 +402,7 @@ fn temp_file_limit_two_allows_second_snapshot_then_stops() {
     let mut config = test_config(32);
     config.fifo_capacity_blocks = 1;
     config.lru_capacity_blocks = 1;
-    config.temp_max_files = 2;
+    config.temp_slots = 2;
     config.dirty_scan_interval = Duration::from_secs(60);
     config.temp_dir = temp_dir.path().to_path_buf();
     let cache = Cache::new(config, right).unwrap();
@@ -420,16 +421,8 @@ fn temp_file_limit_two_allows_second_snapshot_then_stops() {
     assert!(created);
     assert_eq!(state.spilled_dirty.len(), 1);
     assert!(state.spilled_dirty.contains_key(&0));
-    assert_eq!(state.temp_file_count(), 2);
-    assert!(
-        state
-            .resident
-            .get(1)
-            .unwrap()
-            .state
-            .active_snapshot
-            .is_some()
-    );
+    assert_eq!(state.temp_live_count(), 2);
+    assert!(state.resident_temp.contains_key(&1));
 
     let created_again = Cache::<MockAtIo>::create_snapshot_temp_locked(
         cache.config(),
@@ -438,7 +431,7 @@ fn temp_file_limit_two_allows_second_snapshot_then_stops() {
     )
     .unwrap();
     assert!(!created_again);
-    assert_eq!(state.temp_file_count(), 2);
+    assert_eq!(state.temp_live_count(), 2);
 }
 
 #[test]
@@ -906,7 +899,7 @@ fn write_locked_waits_for_read_load_without_second_backend_read_with_gate() {
 }
 
 #[test]
-fn dirty_eviction_writes_temp_then_rehydrates_without_second_remote_read() {
+fn dirty_eviction_writes_temp_then_waits_for_flush_before_second_remote_read() {
     let temp_dir = TestTempDir::new();
     let right = MockAtIo::with_len(128);
     let mut config = test_config(32);
@@ -933,11 +926,11 @@ fn dirty_eviction_writes_temp_then_rehydrates_without_second_remote_read() {
     cache.read_locked(0, &mut buffer).unwrap();
 
     assert_eq!(&buffer[..], &[0, 1, 2, 3, 200, 201, 202, 7]);
-    assert!(temp_path.is_file());
+    assert!(!temp_path.exists());
     {
         let state = cache.state.lock().unwrap();
+        assert!(!state.resident_temp.contains_key(&0));
         let entry = state.resident.get(0).unwrap();
-        assert!(entry.state.active_snapshot.is_some());
         assert!(entry.state.dirty_ranges.is_empty());
         assert!(!state.spilled_dirty.contains_key(&0));
     }
@@ -950,6 +943,14 @@ fn dirty_eviction_writes_temp_then_rehydrates_without_second_remote_read() {
             },
             IoCall::Read {
                 offset: 32,
+                length: 32
+            },
+            IoCall::Write {
+                offset: 0,
+                length: 32
+            },
+            IoCall::Read {
+                offset: 0,
                 length: 32
             }
         ]
@@ -988,63 +989,9 @@ fn dirty_eviction_preserves_dirty_ranges_when_temp_write_fails() {
     let entry = state.resident.get(0).unwrap();
     assert_eq!(&entry.data[..8], &[0, 1, 2, 3, 200, 201, 202, 7]);
     assert_eq!(entry.state.dirty_ranges, vec![4..7]);
-    assert!(entry.state.active_snapshot.is_none());
+    assert!(!state.resident_temp.contains_key(&0));
     assert!(state.spilled_dirty.is_empty());
     assert!(state.resident.get(1).is_none());
-}
-
-#[test]
-fn spilled_rehydrate_keeps_dirty_state_when_temp_read_fails() {
-    let temp_dir = TestTempDir::with_prefix("cache-temp-read-fault");
-    let right = MemoryAtIo::from_bytes(32, test_bytes(128));
-    let temp_failures = TempFailureController::new();
-    let rule_id = temp_failures.fail_persistently(
-        TempFaultOperation::Read,
-        Some(0),
-        std::io::ErrorKind::Interrupted,
-    );
-    let mut config = test_config(32);
-    config.fifo_capacity_blocks = 1;
-    config.dirty_scan_interval = Duration::from_secs(60);
-    config.temp_dir = temp_dir.path().to_path_buf();
-    let cache = Cache::new_for_test_with_temp_failures(
-        config,
-        right,
-        TestHooks::default(),
-        temp_failures.clone(),
-    )
-    .unwrap();
-
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
-    cache.read_locked(32, &mut [0u8; 1]).unwrap();
-
-    let error = cache.read_locked(0, &mut [0u8; 8]).unwrap_err();
-    assert_eq!(
-        error,
-        CacheError::TempIo {
-            operation: "read temp file",
-            path: cache.temp_store().path_for_block(0),
-            kind: std::io::ErrorKind::Interrupted,
-        }
-    );
-    {
-        let state = cache.state.lock().unwrap();
-        assert_eq!(
-            state.spilled_dirty.get(&0),
-            Some(&SpilledDirty { valid_len: 32 })
-        );
-        assert!(state.resident.get(0).is_none());
-        assert!(!state.active_temp_blocks.contains(&0));
-    }
-
-    assert!(temp_failures.clear_rule(rule_id));
-    let mut buffer = [0u8; 8];
-    cache.read_locked(0, &mut buffer).unwrap();
-
-    assert_eq!(&buffer[..], &[0, 1, 2, 3, 200, 201, 202, 7]);
-    let state = cache.state.lock().unwrap();
-    assert!(state.spilled_dirty.get(&0).is_none());
-    assert!(state.resident.get(0).is_some());
 }
 
 #[test]
@@ -1259,30 +1206,14 @@ fn worker_snapshot_creation_yields_to_foreground_temp_waiters() {
         )
         .unwrap();
         assert!(!created);
-        assert!(
-            state
-                .resident
-                .get(3)
-                .unwrap()
-                .state
-                .active_snapshot
-                .is_none()
-        );
+        assert!(!state.resident_temp.contains_key(&3));
     }
     cache.temp_store().remove_block(0).unwrap();
     cache.state_changed.notify_all();
     waiting_thread.join().unwrap();
 
     let state = cache.state.lock().unwrap();
-    assert!(
-        state
-            .resident
-            .get(3)
-            .unwrap()
-            .state
-            .active_snapshot
-            .is_none()
-    );
+    assert!(!state.resident_temp.contains_key(&3));
 }
 
 #[test]
@@ -1354,7 +1285,7 @@ fn worker_flushes_resident_dirty_and_removes_temp() {
             Some(entry) => entry,
             None => return false,
         };
-        entry.state.active_snapshot.is_none()
+        !state.resident_temp.contains_key(&0)
             && entry.state.dirty_ranges.is_empty()
             && !temp_path.exists()
             && right.storage_slice(0, 8) == vec![0, 1, 2, 3, 200, 201, 202, 7]
@@ -1418,7 +1349,7 @@ fn worker_retries_failed_snapshot_flush_and_keeps_temp_until_success() {
             Some(entry) => entry,
             None => return false,
         };
-        entry.state.active_snapshot.is_some()
+        state.resident_temp.contains_key(&0)
             && entry.state.dirty_ranges.is_empty()
             && temp_path.is_file()
             && right.storage_slice(0, 8) == vec![0, 1, 2, 3, 4, 5, 6, 7]
@@ -1430,7 +1361,7 @@ fn worker_retries_failed_snapshot_flush_and_keeps_temp_until_success() {
             Some(entry) => entry,
             None => return false,
         };
-        entry.state.active_snapshot.is_none()
+        !state.resident_temp.contains_key(&0)
             && entry.state.dirty_ranges.is_empty()
             && !temp_path.exists()
             && right.storage_slice(0, 8) == vec![0, 1, 2, 3, 200, 201, 202, 7]
@@ -1482,25 +1413,14 @@ fn worker_retries_after_temp_delete_failure_and_clears_snapshot() {
             Some(entry) => entry,
             None => return false,
         };
-        entry.state.active_snapshot.is_some()
+        state.resident_temp.contains_key(&0)
             && entry.state.dirty_ranges.is_empty()
             && temp_path.is_file()
             && right.storage_slice(0, 8) == vec![0, 1, 2, 3, 200, 201, 202, 7]
     });
 
     assert!(cache.temp_store().path_for_block(0).exists());
-    assert!(
-        cache
-            .state
-            .lock()
-            .unwrap()
-            .resident
-            .get(0)
-            .unwrap()
-            .state
-            .active_snapshot
-            .is_some()
-    );
+    assert!(cache.state.lock().unwrap().resident_temp.contains_key(&0));
     assert!(
         cache
             .state
@@ -1521,7 +1441,7 @@ fn worker_retries_after_temp_delete_failure_and_clears_snapshot() {
             Some(entry) => entry,
             None => return false,
         };
-        entry.state.active_snapshot.is_none()
+        !state.resident_temp.contains_key(&0)
             && entry.state.dirty_ranges.is_empty()
             && !temp_path.exists()
             && right.storage_slice(0, 8) == vec![0, 1, 2, 3, 200, 201, 202, 7]
@@ -1582,7 +1502,7 @@ fn spilled_rehydrate_waits_for_worker_flush_then_reads_remote() {
     cache.read_locked(32, &mut [0u8; 1]).unwrap();
 
     wait_until(Duration::from_secs(2), || {
-        cache.state.lock().unwrap().active_temp_blocks.contains(&0)
+        cache.state.lock().unwrap().active_temp_ops.contains_key(&0)
     });
 
     let (tx, rx) = mpsc::channel();

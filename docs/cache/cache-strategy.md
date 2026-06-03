@@ -32,13 +32,13 @@ resident 只维护两条队列：
 - `Missing`
   - resident 和 spilled 都没有
 - `Loading`
-  - 正在补整块或 rehydrate
+  - 正在补整块
 - `ResidentClean`
   - resident 中有整块，没有脏位
 - `ResidentDirty`
   - resident 中有整块，并且带脏位
-- `ResidentSnapshotOwned`
-  - resident 中仍有块，但已有 active flush snapshot 在发送
+- `ResidentTempBacked`
+  - resident 中仍有块，但 cache state 外层已经有这块的 temp snapshot 在发送或待发送
 - `SpilledDirty`
   - resident 中已经没有，temp 是唯一权威副本
 
@@ -51,7 +51,8 @@ resident 只维护两条队列：
 - resident hit
   - 直接从 resident 取数，并更新 `2Q`
 - resident miss + spilled hit
-  - 先按 spilled 规则 rehydrate 或等待发送结果
+  - 先等待 worker 把 temp flush 到右侧
+  - flush 完成后按普通 miss 从右侧补整块
 - 两边都 miss
   - 发 aligned read，把整块装入 resident
 
@@ -89,6 +90,7 @@ resident 只维护两条队列：
 
 - clean victim
   - 直接淘汰
+  - 不创建 temp
 - dirty victim
   - 必须先生成或复用 temp snapshot
   - temp 成为唯一权威副本后，才能离开 resident
@@ -113,10 +115,11 @@ flush 的目的，是把 dirty 数据逐步推向远端；它本身不负责自�
 
 当前固定规则：
 
-- 同一块同一时刻只允许一个 active flush snapshot
+- 同一块同一时刻只允许一个 resident-temp flush snapshot
 - snapshot 发送期间，这块后续新写仍然只改 resident
 - temp 成功落盘之后，才能清这次 snapshot 覆盖到的脏位
 - flush 成功后删 temp；失败后保留 temp 并进入重试
 - worker 每轮先发送已有 temp，再决定是否为 resident dirty 新建 snapshot
+- temp 只服务 writeback staging；前台不再从 temp rehydrate
 
 这套规则的重点，是把“正在发送的数据”和“resident 上后续新写的数据”分开管理。
