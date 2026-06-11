@@ -315,7 +315,8 @@ fn perf_p5_multi_flight_temp_flush_reaches_concurrency() {
         report.peak_temp_live,
     );
     assert!(
-        report.temp_flush_completions >= block_count - config.fifo_capacity_blocks - config.lru_capacity_blocks,
+        report.temp_flush_completions
+            >= block_count - config.fifo_capacity_blocks - config.lru_capacity_blocks,
         "expected flush completions >= spilled block count, got {}",
         report.temp_flush_completions,
     );

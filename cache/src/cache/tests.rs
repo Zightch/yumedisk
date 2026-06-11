@@ -1314,7 +1314,10 @@ fn flush_and_wait_forces_worker_scan_before_interval() {
     cache.write_locked(4, &[200, 201, 202]).unwrap();
     cache.flush_and_wait(Duration::from_secs(2)).unwrap();
 
-    assert_eq!(right.storage_slice(0, 8), vec![0, 1, 2, 3, 200, 201, 202, 7]);
+    assert_eq!(
+        right.storage_slice(0, 8),
+        vec![0, 1, 2, 3, 200, 201, 202, 7]
+    );
     let calls = right.take_calls();
     assert!(calls.contains(&IoCall::Read {
         offset: 0,

@@ -220,12 +220,8 @@ impl TwoQueueResident {
         }
 
         let node = self.fifo.push_back(block_index);
-        let entry = BlockEntry::new_loading(
-            self.block_size,
-            QueueRef::Fifo(node),
-            load_state,
-            valid_len,
-        );
+        let entry =
+            BlockEntry::new_loading(self.block_size, QueueRef::Fifo(node), load_state, valid_len);
         let replaced = self.blocks.insert(block_index, entry);
         debug_assert!(replaced.is_none());
         Ok(())
@@ -249,10 +245,7 @@ impl TwoQueueResident {
             .ok_or(CacheError::InvariantViolation(
                 "loading resident block missing during load completion",
             ))?;
-        if !matches!(
-            entry.state.load_state,
-            LoadState::LoadingRemote
-        ) {
+        if !matches!(entry.state.load_state, LoadState::LoadingRemote) {
             return Err(CacheError::InvariantViolation(
                 "resident block load completion requires loading state",
             ));
@@ -276,10 +269,7 @@ impl TwoQueueResident {
             .ok_or(CacheError::InvariantViolation(
                 "loading resident block missing during pending patch enqueue",
             ))?;
-        if !matches!(
-            entry.state.load_state,
-            LoadState::LoadingRemote
-        ) {
+        if !matches!(entry.state.load_state, LoadState::LoadingRemote) {
             return Err(CacheError::InvariantViolation(
                 "pending patch enqueue requires loading state",
             ));
@@ -322,10 +312,7 @@ impl TwoQueueResident {
             .ok_or(CacheError::InvariantViolation(
                 "loading resident block missing during load rollback",
             ))?;
-        if !matches!(
-            load_state,
-            LoadState::LoadingRemote
-        ) {
+        if !matches!(load_state, LoadState::LoadingRemote) {
             return Err(CacheError::InvariantViolation(
                 "resident block load rollback requires loading state",
             ));

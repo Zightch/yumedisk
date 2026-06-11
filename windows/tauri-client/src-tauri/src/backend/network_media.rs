@@ -124,6 +124,7 @@ impl NetworkMedia {
         }
     }
 
+    #[cfg(test)]
     pub fn cache_enabled(&self) -> bool {
         matches!(
             self.path.as_ref().expect("network media path should exist"),

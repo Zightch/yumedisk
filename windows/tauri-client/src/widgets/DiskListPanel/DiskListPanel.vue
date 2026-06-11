@@ -39,14 +39,11 @@ const diskCount = computed(() => props.disks.length);
             class="list-panel__rescan"
             text
             aria-label="重扫"
+            :icon="RefreshRight"
             :loading="rescanLoading"
             :disabled="interactionDisabled"
             @click="emit('rescan')"
-          >
-            <el-icon v-if="!rescanLoading">
-              <RefreshRight />
-            </el-icon>
-          </el-button>
+          />
 
           <div class="list-panel__summary">
             <span class="list-panel__summary-label">自动挂载</span>

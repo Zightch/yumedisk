@@ -238,10 +238,9 @@ impl<R: AtIo + 'static> Cache<R> {
             .active_temp_ops
             .insert(block_index, TempOpKind::SnapshotWrite);
         debug_assert!(replaced.is_none());
-        Ok(Some(WorkerAction::SnapshotTempWrite(TempWriteReservation {
-            block_index,
-            data,
-        })))
+        Ok(Some(WorkerAction::SnapshotTempWrite(
+            TempWriteReservation { block_index, data },
+        )))
     }
 
     #[cfg(test)]

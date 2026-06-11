@@ -23,19 +23,20 @@ impl MemoryTempBackend {
     }
 
     pub(super) fn write_block(&self, block_index: u64, data: &[u8]) -> Result<(), CacheError> {
-        self.blocks.lock().unwrap().insert(block_index, data.to_vec());
+        self.blocks
+            .lock()
+            .unwrap()
+            .insert(block_index, data.to_vec());
         Ok(())
     }
 
     pub(super) fn read_block(&self, block_index: u64, buffer: &mut [u8]) -> Result<(), CacheError> {
         let blocks = self.blocks.lock().unwrap();
-        let data = blocks
-            .get(&block_index)
-            .ok_or_else(|| CacheError::TempIo {
-                operation: "read temp block from memory backend",
-                path: self.root.join(format!("block-{block_index}.temp")),
-                kind: std::io::ErrorKind::NotFound,
-            })?;
+        let data = blocks.get(&block_index).ok_or_else(|| CacheError::TempIo {
+            operation: "read temp block from memory backend",
+            path: self.root.join(format!("block-{block_index}.temp")),
+            kind: std::io::ErrorKind::NotFound,
+        })?;
         if data.len() != buffer.len() {
             return Err(CacheError::InvalidBlockDataLength {
                 expected: buffer.len(),

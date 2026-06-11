@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use backend::TempBackend;
 
-use crate::config::TempBackendKind;
 use crate::CacheError;
+use crate::config::TempBackendKind;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{
     TempFailureController, TempFaultOperation, TempIoLogEntry, TempIoOperation, TempIoRecorder,
@@ -149,9 +149,9 @@ mod tests {
     use std::io::ErrorKind;
 
     use super::TempStore;
+    use crate::CacheError;
     use crate::config::TempBackendKind;
     use crate::test_support::{TempFailureController, TempFaultOperation, TestTempDir};
-    use crate::CacheError;
 
     #[test]
     fn file_backend_write_failure_is_injected_once_then_recovers() {
