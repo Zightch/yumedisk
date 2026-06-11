@@ -26,7 +26,7 @@
 
 - 不直接管理 AppKernel 生命周期细节。
 - 不维护磁盘真实运行态的第二份状态。
-- 不在前端复制 BackendRust / BackendCore 的队列、worker、暂存层或 media 管理逻辑。
+- 不在前端复制 BackendRust 的队列、worker、暂存层或 media 管理逻辑。
 - 不展示 tagId、可见盘路径、底层 slot、worker 数量等调试信息。
 - 不为未来网络盘提前构建复杂 UI 和复杂状态机。
 
@@ -380,7 +380,7 @@ CSS 语义等价：
 - 当前阶段只需要一个简单容量阈值。
 - 小于等于阈值选择 `denseMem`。
 - 大于阈值选择 `sparseMem`。
-- 阈值属于上层创建策略配置，不是 BackendCore / BackendRust 的 Media 类型。
+- 阈值属于上层创建策略配置，不是 BackendRust 的 Media 类型。
 - 如果后续需要调整阈值，放到设置页“默认创建行为”或高级设置中，不改变已创建磁盘的最终类型。
 
 内存盘表单校验：

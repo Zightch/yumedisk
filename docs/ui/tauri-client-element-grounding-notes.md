@@ -114,7 +114,7 @@
 对应文件：
 
 - `windows/tauri-client/src/widgets/AppHeader/AppHeader.vue:1`
-- `windows/tauri-client/src/features/sessionStatus/SessionStatusDialog.vue:1`
+- `windows/tauri-client/src/features/appSessionStatus/AppSessionStatusDialog.vue:1`
 
 这些组件负责：
 

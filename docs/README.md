@@ -12,9 +12,8 @@
   - `windows/tauri-client`：当前正式桌面客户端。
   - `windows/BackendRust`：当前正式 Rust 宿主运行时，直接承接 `AppKernel`。
 
-仓内同时保留两条辅助宿主/工具线：
+仓内保留一条辅助宿主/工具线：
 
-- `windows/cpp-cli` + `windows/BackendCore`：并行 C++ 宿主线和调试入口。
 - `windows/rust-cli`：最小 Rust 控制台验证入口。
 
 正式文档只使用当前组件名，不再引用已废弃的 dev 项目名或旧宿主目录。
@@ -55,14 +54,14 @@
 
 ### 临时与历史
 
-- [临时工作区](./tmp/todo.md)
+- [临时工作区](./tmp/)
 - `old_dev/`：早期驱动探索归档，保留不动
 
 ### 组件与 SDK 文档
 
 - [AppKernel设计文档](../windows/AppKernel/AppKernel设计文档.md)
 - [AppKernel SDK文档](../windows/AppKernel/AppKernel-SDK文档.md)
-- [BackendCore SDK文档](../windows/BackendCore/BackendCore-SDK文档.md)
+- [BackendRust SDK文档](../windows/BackendRust/BackendRust-SDK文档.md)
 
 当前正式口径下的核心原则：
 
