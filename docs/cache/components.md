@@ -7,16 +7,19 @@
 ```text
 BackendRust
    <-> NetworkMedia
-        ├─ mux
-        ├─ cache
-        └─ DiskSession
+        ├─ mux -> DiskSession
+        └─ cache
+             ├─ 触达块计算
+             ├─ resident
+             ├─ temp
+             └─ flush worker
 ```
 
 这层的重点不是再造一套新的外部接口，而是在 `Media` 边界内把“字节语义”和“块语义”分开：
 
 - `BackendRust` 继续按字节区间读写
 - `DiskSession` 继续按远端 I/O 工作，并在内部吸收共享数据面的单次 `60KiB` 限制
-- `cache` 负责把两边接起来
+- `cache` 负责把两边接起来，并把内部主线收成“触达块计算 -> resident -> temp”
 
 ## `NetworkMedia`
 
@@ -57,6 +60,19 @@ BackendRust
 
 它左侧面对 `BackendRust`，接受任意 offset 和任意长度；右侧面对 `DiskSession`，只产出按当前配置块大小对齐的固定块。
 
+内部结构按顺序理解为：
+
+1. 触达块计算
+2. resident
+3. temp
+4. flush worker 把 temp 推向右侧
+
+这里需要明确一点：
+
+- `temp` 是 resident 后侧的 staging 层
+- 它只在 snapshot、spill、flush 时参与
+- 普通 resident read hit / write hit 不会经过 temp
+
 它的职责包括：
 
 - 任意字节请求到块请求的转换
@@ -68,6 +84,17 @@ BackendRust
 - miss 阻塞和唤醒
 
 这意味着缓存复杂性被收敛在一个地方，不会把块级规则散到其他层。
+
+## 触达块计算
+
+触达块计算是 `cache` 的最左侧入口。
+
+它只做两件事：
+
+- 把任意 `offset + len` 映射成有序的 touched block 列表
+- 为每个逻辑块给出块内偏移、请求缓冲区偏移和本次有效长度
+
+这一步只负责字节区间到逻辑块区间的翻译，不负责热点、dirty、temp 或 flush 决策。
 
 ## resident 表和 `2Q`
 
@@ -98,6 +125,8 @@ temp 文件只承担两件事：
 
 - resident dirty flush 时的 snapshot 载体
 - dirty eviction 后的临时权威副本
+
+所以在结构上，temp 应该理解成 resident 后侧的 writeback staging，而不是 cache 的前台入口层。
 
 这版实现里，resident 不再自己记录 temp 真状态。
 

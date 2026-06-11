@@ -2,6 +2,14 @@
 
 ## 块模型
 
+当前 `rw` 缓存的结构主线固定理解为：
+
+- 左侧接 `BackendRust`
+- 先做触达块计算
+- 再进入 resident 状态机
+- 只有 dirty snapshot / spill / flush 时才会进入 temp
+- 右侧最终落到 `DiskSession / AtIo`
+
 缓存内部只认固定逻辑块：
 
 - 块大小不写死在组件内部，由配置决定
@@ -43,6 +51,12 @@ resident 只维护两条队列：
   - resident 中已经没有，temp 是唯一权威副本
 
 这些状态的目标是把读 miss、写 miss、dirty flush 和 dirty eviction 收进同一套块模型。
+
+这里隐含的结构关系是：
+
+- resident 是前台读写命中的主承载层
+- temp 是 resident 后侧的 staging 层
+- temp 不承担普通前台命中入口
 
 ## 读策略
 

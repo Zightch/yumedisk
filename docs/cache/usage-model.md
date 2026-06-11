@@ -11,6 +11,13 @@
 
 缓存层不要求 `BackendRust` 改成块语义，也不要求 `DiskSession` 了解上层字节语义。
 
+对 `rw` 路径，内部顺序固定理解为：
+
+- 左侧接 `BackendRust`
+- 先做触达块计算
+- 再进 resident 裁决
+- 只有 dirty snapshot / spill / flush 时才进入 temp
+
 ## `ro` 和 `rw`
 
 当前模型固定分成两条路径：
@@ -31,7 +38,7 @@
 `rw` 读请求的模型是：
 
 1. `BackendRust` 传入任意 offset 和长度
-2. `cache` 判断触达了哪些当前配置块大小的逻辑块
+2. `cache` 先做触达块计算，得出当前配置块大小下的逻辑块列表
 3. 对每个块优先查 resident
 4. resident miss 且命中 `spilled_dirty` 时，先等待 worker 把对应 temp flush 到右侧
 5. resident 和 spilled 都没有时，才向 `DiskSession` 发 aligned read
@@ -41,17 +48,19 @@
 
 - 对内拉块时一律按整块处理，不做远端局部读
 - 对外返回时仍然保留原始字节语义
+- temp 不是普通读命中的必经层，只有 spilled / flush 相关状态才会碰到它
 
 ## 写路径
 
 `rw` 写请求的模型是：
 
 1. `BackendRust` 传入任意 offset 和长度
-2. `cache` 判断触达了哪些当前配置块大小的逻辑块
+2. `cache` 先做触达块计算，得出当前配置块大小下的逻辑块列表
 3. 命中 resident 时，直接在 resident 块上打 patch
 4. miss 时，先拿到完整块视图，再应用 patch
 5. patch 完成后只修改 resident 数据和脏位
-6. 远端发送由后续 flush 推进
+6. 只有后续 snapshot / spill / flush 时，这份 dirty 数据才会进入 temp
+7. 远端发送由后续 flush 推进
 
 这版固定不允许“构造一个不完整块再直接远端写”。
 
