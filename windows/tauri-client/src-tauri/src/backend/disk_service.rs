@@ -31,6 +31,7 @@ pub struct HomeDiskListItemSnapshot {
     pub auto_mount: bool,
     pub configured_read_only: bool,
     pub source_read_only: bool,
+    pub cache_busy: bool,
     pub status: DiskRuntimeStatus,
     pub invalid_reason: Option<String>,
     pub online: bool,
@@ -519,14 +520,20 @@ pub fn update_disk(
         ));
     }
 
-    let next_network_cache_enabled = runtime
-        .network_cache_enabled()
-        .map(|current| request.cache_enabled.unwrap_or(current));
+    let current_network_cache_enabled = runtime.network_cache_enabled();
+    let requested_network_cache_enabled =
+        current_network_cache_enabled.map(|current| request.cache_enabled.unwrap_or(current));
+    let next_network_cache_enabled = requested_network_cache_enabled.map(|cache_enabled| {
+        if request.configured_read_only || runtime.source_read_only() {
+            return false;
+        }
+        cache_enabled
+    });
     let next_network_compression_enabled = runtime
         .network_compression_enabled()
         .map(|current| request.compression_enabled.unwrap_or(current));
 
-    if runtime.source_read_only() && next_network_cache_enabled.is_some_and(|value| value) {
+    if runtime.source_read_only() && request.cache_enabled.is_some_and(|value| value) {
         return Err(ApiError::new(
             "disk-network-cache-locked",
             "源介质当前为只读，缓存选项固定关闭",
@@ -535,6 +542,7 @@ pub fn update_disk(
     }
 
     if matches!(runtime.status(), DiskRuntimeStatus::Mounted { .. })
+        && request.configured_read_only == runtime.configured_read_only()
         && next_network_cache_enabled != runtime.network_cache_enabled()
     {
         return Err(ApiError::new(
@@ -740,6 +748,9 @@ fn map_home_disk_list_item_snapshot(
         auto_mount: runtime.auto_mount,
         configured_read_only: runtime.configured_read_only,
         source_read_only: runtime.source_read_only,
+        cache_busy: runtime_snapshot
+            .map(|snapshot| snapshot.cache_busy)
+            .unwrap_or(false),
         invalid_reason: match &runtime.status {
             DiskRuntimeStatus::Invalid { reason } => Some(reason.clone()),
             DiskRuntimeStatus::Unmounted | DiskRuntimeStatus::Mounted { .. } => None,
@@ -767,12 +778,14 @@ fn build_disk_config(runtime: &DiskRuntime) -> DiskConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
     use std::time::SystemTime;
     use std::time::UNIX_EPOCH;
 
     use backend_rust::BackendContext;
+    use backend_rust::ManagedDiskSnapshot;
 
     use super::CreateFileDiskRequest;
     use super::CreateFileFormat;
@@ -780,9 +793,11 @@ mod tests {
     use super::UpdateDiskRequest;
     use super::create_file_disk;
     use super::create_new_file_disk;
+    use super::map_home_disk_list_item_snapshot;
     use super::rescan_local_runtime_disks;
     use super::update_disk;
     use crate::backend::persistence_service;
+    use crate::state::disk_runtime::DiskMediaConfig;
     use crate::state::disk_runtime::DiskRuntime;
     use crate::state::disk_runtime::DiskRuntimeStatus;
     use crate::state::disk_runtime::DiskRuntimeStore;
@@ -819,6 +834,46 @@ mod tests {
         .expect_err("configured read only change should be rejected");
 
         assert_eq!(error.code, "disk-read-only-locked");
+    }
+
+    #[test]
+    fn home_disk_list_snapshot_uses_managed_cache_busy_for_mounted_network_disk() {
+        let runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            "127.0.0.1:9001".to_string(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "claim-1".to_string(),
+            4096,
+            true,
+            false,
+            false,
+            false,
+        );
+        let mut snapshot = runtime.snapshot();
+        snapshot.status = DiskRuntimeStatus::Mounted { target_id: 7 };
+        let mut runtime_by_target = HashMap::new();
+        runtime_by_target.insert(
+            7,
+            ManagedDiskSnapshot {
+                target_id: 7,
+                disk_size_bytes: 4096,
+                sector_size: 512,
+                read_only: false,
+                cache_busy: true,
+                lifecycle_text: "running".to_string(),
+                online: true,
+            },
+        );
+
+        let item = map_home_disk_list_item_snapshot(snapshot, &runtime_by_target);
+
+        assert!(item.cache_busy);
+        assert_eq!(item.target_id, Some(7));
+        assert!(item.online);
+        assert_eq!(item.lifecycle_text, "running");
+        assert!(matches!(item.media, DiskMediaConfig::Network { .. }));
     }
 
     #[test]
@@ -934,6 +989,86 @@ mod tests {
             .expect("runtime should exist");
         assert_eq!(runtime.network_cache_enabled(), Some(false));
         assert_eq!(runtime.network_compression_enabled(), Some(true));
+    }
+
+    #[test]
+    fn update_disk_forces_cache_off_when_configured_read_only_is_enabled() {
+        let mut runtime_store = DiskRuntimeStore::default();
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            "127.0.0.1:9001".to_string(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "claim-1".to_string(),
+            4096,
+            true,
+            false,
+            false,
+            false,
+        );
+        runtime.set_network_unmounted(4096, false);
+        runtime_store.insert_runtime(runtime);
+
+        update_disk(
+            &mut runtime_store,
+            UpdateDiskRequest {
+                local_disk_id: "disk-1".to_string(),
+                disk_name: "network-disk".to_string(),
+                auto_mount: false,
+                configured_read_only: true,
+                cache_enabled: Some(false),
+                compression_enabled: Some(false),
+            },
+        )
+        .expect("configured read only should force cache off");
+
+        let runtime = runtime_store
+            .find_runtime("disk-1")
+            .expect("runtime should exist");
+        assert!(runtime.configured_read_only());
+        assert_eq!(runtime.network_cache_enabled(), Some(false));
+    }
+
+    #[test]
+    fn update_disk_allows_mounted_read_only_change_to_force_cache_off() {
+        let mut runtime_store = DiskRuntimeStore::default();
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            "127.0.0.1:9001".to_string(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "claim-1".to_string(),
+            4096,
+            true,
+            false,
+            false,
+            false,
+        );
+        runtime.set_network_unmounted(4096, false);
+        runtime.set_mounted(7);
+        runtime_store.insert_runtime(runtime);
+
+        update_disk(
+            &mut runtime_store,
+            UpdateDiskRequest {
+                local_disk_id: "disk-1".to_string(),
+                disk_name: "network-disk".to_string(),
+                auto_mount: false,
+                configured_read_only: true,
+                cache_enabled: Some(false),
+                compression_enabled: Some(false),
+            },
+        )
+        .expect("configured read only change should be allowed while mounted");
+
+        let runtime = runtime_store
+            .find_runtime("disk-1")
+            .expect("runtime should exist");
+        assert!(runtime.configured_read_only());
+        assert_eq!(runtime.network_cache_enabled(), Some(false));
+        assert_eq!(runtime.mounted_target_id(), Some(7));
     }
 
     #[test]

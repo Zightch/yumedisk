@@ -214,6 +214,7 @@ pub struct HomeDiskListItemDto {
     pub auto_mount: bool,
     pub configured_read_only: bool,
     pub source_read_only: bool,
+    pub cache_busy: bool,
     pub status: DiskStatusDto,
     pub invalid_reason: Option<String>,
     pub online: bool,

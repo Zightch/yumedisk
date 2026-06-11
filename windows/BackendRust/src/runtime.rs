@@ -291,6 +291,11 @@ impl BackendContext {
             disk_size_bytes: runtime.metadata.disk_size_bytes,
             sector_size: runtime.metadata.sector_size,
             read_only: runtime.metadata.read_only,
+            cache_busy: runtime
+                .media
+                .instance
+                .as_ref()
+                .is_some_and(|media| media.cache_busy()),
             lifecycle_text: String::from("unknown"),
             online: false,
         };
@@ -1481,6 +1486,7 @@ mod tests {
 
     struct DummyMedia {
         size_bytes: u64,
+        cache_busy: bool,
     }
 
     impl Media for DummyMedia {
@@ -1495,6 +1501,10 @@ mod tests {
 
         fn write_locked(&self, _offset: u64, _data: &[u8]) -> Result<(), BackendError> {
             Ok(())
+        }
+
+        fn cache_busy(&self) -> bool {
+            self.cache_busy
         }
     }
 
@@ -1567,11 +1577,32 @@ mod tests {
         let mut error = String::new();
         let ok = context.create_managed_disk(
             disk_config,
-            Box::new(DummyMedia { size_bytes: 4096 }),
+            Box::new(DummyMedia {
+                size_bytes: 4096,
+                cache_busy: false,
+            }),
             Some(&mut error),
         );
         assert!(!ok);
         assert_eq!(error, "session-not-open");
+    }
+
+    #[test]
+    fn snapshot_managed_disks_reports_media_cache_busy() {
+        let context = BackendContext::new();
+        let runtime = insert_test_runtime(&context, 7, 0);
+        runtime
+            .write()
+            .expect("disk runtime poisoned")
+            .media
+            .instance = Some(Box::new(DummyMedia {
+            size_bytes: 4096,
+            cache_busy: true,
+        }));
+
+        let snapshots = context.snapshot_managed_disks();
+        assert_eq!(snapshots.len(), 1);
+        assert!(snapshots[0].cache_busy);
     }
 
     #[test]

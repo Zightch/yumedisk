@@ -114,6 +114,7 @@ pub struct ManagedDiskSnapshot {
     pub disk_size_bytes: u64,
     pub sector_size: u32,
     pub read_only: bool,
+    pub cache_busy: bool,
     pub lifecycle_text: String,
     pub online: bool,
 }

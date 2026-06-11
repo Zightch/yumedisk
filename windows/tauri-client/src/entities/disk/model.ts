@@ -31,6 +31,7 @@ export interface HomeDiskListItem {
   autoMount: boolean;
   configuredReadOnly: boolean;
   sourceReadOnly: boolean;
+  cacheBusy: boolean;
   status: DiskStatus;
   invalidReason: string | null;
   online: boolean;

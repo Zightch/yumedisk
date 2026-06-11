@@ -39,6 +39,7 @@ use super::DiskSessionAtIo;
 use super::InvalidationDispatch;
 use super::MediaPath;
 use super::NetworkMedia;
+use super::default_cache_config;
 use super::map_network_error_to_backend_error;
 
 fn sample_metadata(disk_size_bytes: u64, read_only: bool) -> SessionMetadata {
@@ -73,6 +74,16 @@ fn test_temp_dir(prefix: &str) -> PathBuf {
 
 fn default_runtime_config_handle() -> network_core::config::NetworkRuntimeConfigHandle {
     network_core::config::NetworkRuntimeConfigHandle::default()
+}
+
+#[test]
+fn default_cache_config_uses_memory_temp_backend() {
+    let temp_dir = test_temp_dir("tauri-network-media-default-config");
+    let config = default_cache_config(temp_dir.clone());
+
+    assert_eq!(config.temp_backend, TempBackendKind::Memory);
+
+    let _ = fs::remove_dir_all(temp_dir);
 }
 
 #[test]
@@ -256,6 +267,7 @@ fn write_locked_flushes_cached_block_before_drop() {
     media
         .write_locked(4, b"WXYZ")
         .expect("write should be accepted into cache");
+    assert!(media.cache_busy());
     drop(media);
 
     connection.close().expect("close should succeed");

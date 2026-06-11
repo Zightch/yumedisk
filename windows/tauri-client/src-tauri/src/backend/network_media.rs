@@ -138,6 +138,13 @@ impl Media for NetworkMedia {
         self.disk_size_bytes
     }
 
+    fn cache_busy(&self) -> bool {
+        match &self.path {
+            Some(MediaPath::CachedRw { cache, .. }) => cache.activity_snapshot().is_busy(),
+            Some(MediaPath::Bypass { .. }) | None => false,
+        }
+    }
+
     fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
         validate_range(self.disk_size_bytes, offset, buffer.len())?;
         if buffer.is_empty() {
@@ -312,7 +319,7 @@ fn default_cache_config(temp_dir: PathBuf) -> CacheConfig {
         lru_capacity_blocks: CACHE_LRU_CAPACITY_BLOCKS,
         block_size_bytes: CACHE_BLOCK_SIZE_BYTES,
         dirty_scan_interval: CACHE_DIRTY_SCAN_INTERVAL,
-        temp_backend: TempBackendKind::File,
+        temp_backend: TempBackendKind::Memory,
         temp_slots: CACHE_TEMP_MAX_FILES,
         temp_dir,
     }

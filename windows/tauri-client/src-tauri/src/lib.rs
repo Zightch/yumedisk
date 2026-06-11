@@ -6,6 +6,7 @@ mod single_instance;
 mod state;
 mod workflow;
 
+use std::collections::BTreeMap;
 use std::thread;
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 const MAIN_WINDOW_LABEL: &str = "main";
 const TRAY_OPEN_ID: &str = "tray-open-main-window";
 const TRAY_EXIT_ID: &str = "tray-exit-app";
-const NETWORK_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const RUNTIME_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
@@ -85,8 +86,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 
 fn spawn_runtime_event_watcher(app: AppHandle) {
     thread::spawn(move || {
+        let mut previous_cache_busy_by_target = BTreeMap::new();
         loop {
-            thread::sleep(NETWORK_EVENT_POLL_INTERVAL);
+            thread::sleep(RUNTIME_EVENT_POLL_INTERVAL);
 
             let Some(state) = app.try_state::<ClientState>() else {
                 continue;
@@ -127,8 +129,16 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
                 });
                 (changed, app_session_event)
             };
+            let current_cache_busy_by_target = state
+                .backend
+                .snapshot_managed_disks()
+                .into_iter()
+                .map(|snapshot| (snapshot.target_id, snapshot.cache_busy))
+                .collect::<BTreeMap<_, _>>();
+            let cache_busy_changed = current_cache_busy_by_target != previous_cache_busy_by_target;
+            previous_cache_busy_by_target = current_cache_busy_by_target;
 
-            if changed {
+            if changed || cache_busy_changed {
                 let _ = app.emit(runtime_rescan::RUNTIME_DISKS_CHANGED_EVENT, ());
             }
             if let Some(app_session_event) = app_session_event {

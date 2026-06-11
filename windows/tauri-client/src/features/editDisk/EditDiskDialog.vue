@@ -41,9 +41,14 @@ const form = reactive<EditDiskFormModel>({
 
 const isNetworkDisk = computed(() => props.disk?.media.kind === "network");
 const isReadOnlyLocked = computed(() => props.disk?.sourceReadOnly ?? false);
+const isEffectiveReadOnly = computed(() => isReadOnlyLocked.value || form.configuredReadOnly);
 const isCacheLockedByMount = computed(() => props.disk?.status === "mounted");
 const isCacheLocked = computed(
-  () => props.interactionLocked || !isNetworkDisk.value || isReadOnlyLocked.value || isCacheLockedByMount.value,
+  () =>
+    props.interactionLocked ||
+    !isNetworkDisk.value ||
+    isEffectiveReadOnly.value ||
+    isCacheLockedByMount.value,
 );
 const displayReadOnly = computed({
   get: () => form.configuredReadOnly || isReadOnlyLocked.value,
@@ -56,13 +61,13 @@ const displayReadOnly = computed({
 });
 const displayCacheEnabled = computed({
   get: () => {
-    if (!isNetworkDisk.value || isReadOnlyLocked.value) {
+    if (!isNetworkDisk.value || isEffectiveReadOnly.value) {
       return false;
     }
     return form.cacheEnabled;
   },
   set: (value: boolean) => {
-    if (!isNetworkDisk.value || isReadOnlyLocked.value) {
+    if (!isNetworkDisk.value || isEffectiveReadOnly.value) {
       return;
     }
     form.cacheEnabled = value;
@@ -80,11 +85,22 @@ watch(
     form.autoMount = disk.autoMount;
     form.configuredReadOnly = disk.configuredReadOnly;
     form.cacheEnabled =
-      disk.media.kind === "network" && !disk.sourceReadOnly ? disk.media.cacheEnabled : false;
+      disk.media.kind === "network" && !disk.sourceReadOnly && !disk.configuredReadOnly
+        ? disk.media.cacheEnabled
+        : false;
     form.compressionEnabled = disk.media.kind === "network" ? disk.media.compressionEnabled : false;
     errorText.value = null;
   },
   { immediate: true },
+);
+
+watch(
+  () => isEffectiveReadOnly.value,
+  (value) => {
+    if (value) {
+      form.cacheEnabled = false;
+    }
+  },
 );
 
 function handleCancel() {
@@ -120,7 +136,7 @@ async function handleSubmit() {
     configuredReadOnly: form.configuredReadOnly,
   };
   if (props.disk.media.kind === "network") {
-    request.cacheEnabled = isReadOnlyLocked.value ? false : form.cacheEnabled;
+    request.cacheEnabled = isEffectiveReadOnly.value ? false : form.cacheEnabled;
     request.compressionEnabled = form.compressionEnabled;
   }
 
@@ -187,6 +203,9 @@ async function handleSubmit() {
         </p>
         <p v-if="isNetworkDisk && isReadOnlyLocked" class="app-dialog__hint">
           源介质当前为只读，缓存选项固定关闭。
+        </p>
+        <p v-else-if="isNetworkDisk && form.configuredReadOnly" class="app-dialog__hint">
+          只读已开启，缓存选项固定关闭。
         </p>
         <p v-else-if="isNetworkDisk && isCacheLockedByMount" class="app-dialog__hint">
           网络盘已挂载，缓存选项需在未挂载或无效时修改。

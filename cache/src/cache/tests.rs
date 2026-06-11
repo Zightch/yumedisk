@@ -3,7 +3,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::Cache;
-use super::state::SpilledDirty;
+use super::state::{ResidentTemp, SpilledDirty, TempOpKind};
 use crate::test_support::{
     HookPoint, IoFailureController, IoOperation, IoTimings, LoadStateSnapshot,
     ManualGateController, MemoryAtIo, QueueKindSnapshot, TempFailureController, TempFaultOperation,
@@ -295,6 +295,59 @@ fn debug_snapshot_reports_resident_state_for_test_build() {
     assert!(!block.has_resident_temp);
     assert_eq!(block.pending_patch_count, 0);
     assert_eq!(block.valid_len, 32);
+}
+
+#[test]
+fn activity_snapshot_reports_dirty_resident_block() {
+    let temp_dir = TestTempDir::with_prefix("cache-activity-dirty");
+    let right = MockAtIo::with_len(128);
+    let mut config = test_config(32);
+    config.temp_dir = temp_dir.path().to_path_buf();
+    let cache = Cache::new(config, right).unwrap();
+
+    cache.write_locked(4, &[200, 201]).unwrap();
+
+    let snapshot = cache.activity_snapshot();
+    assert_eq!(snapshot.dirty_block_count, 1);
+    assert_eq!(snapshot.active_temp_op_count, 0);
+    assert!(snapshot.is_busy());
+}
+
+#[test]
+fn activity_snapshot_counts_temp_backed_dirty_data_and_active_temp_ops() {
+    let temp_dir = TestTempDir::with_prefix("cache-activity-temp");
+    let right = MockAtIo::with_len(128);
+    let mut config = test_config(32);
+    config.temp_dir = temp_dir.path().to_path_buf();
+    let cache = Cache::new(config, right).unwrap();
+
+    {
+        let mut state = cache.state.lock().unwrap();
+        state
+            .spilled_dirty
+            .insert(3, SpilledDirty { valid_len: 32 });
+        state.resident_temp.insert(4, ResidentTemp);
+        state.active_temp_ops.insert(5, TempOpKind::Flush);
+    }
+
+    let snapshot = cache.activity_snapshot();
+    assert_eq!(snapshot.dirty_block_count, 2);
+    assert_eq!(snapshot.active_temp_op_count, 1);
+    assert!(snapshot.is_busy());
+}
+
+#[test]
+fn activity_snapshot_is_idle_when_no_dirty_data_or_temp_ops_exist() {
+    let temp_dir = TestTempDir::with_prefix("cache-activity-idle");
+    let right = MockAtIo::with_len(128);
+    let mut config = test_config(32);
+    config.temp_dir = temp_dir.path().to_path_buf();
+    let cache = Cache::new(config, right).unwrap();
+
+    let snapshot = cache.activity_snapshot();
+    assert_eq!(snapshot.dirty_block_count, 0);
+    assert_eq!(snapshot.active_temp_op_count, 0);
+    assert!(!snapshot.is_busy());
 }
 
 #[test]

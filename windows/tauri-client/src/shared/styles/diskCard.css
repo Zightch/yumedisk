@@ -57,6 +57,12 @@
   background: color-mix(in srgb, var(--accent-soft) 58%, var(--bg-surface));
 }
 
+.disk-card__status--cache-busy {
+  max-width: none;
+  color: color-mix(in srgb, var(--text-primary) 72%, var(--warning) 28%);
+  background: color-mix(in srgb, var(--warning) 16%, var(--bg-surface));
+}
+
 .disk-card__status--mounted {
   color: var(--success);
 }

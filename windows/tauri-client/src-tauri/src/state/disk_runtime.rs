@@ -234,7 +234,11 @@ impl DiskRuntime {
                 remote_disk_id,
                 auth_material,
                 capacity_bytes,
-                cache_enabled: normalize_network_cache_enabled(cache_enabled, source_read_only),
+                cache_enabled: normalize_network_cache_enabled(
+                    cache_enabled,
+                    configured_read_only,
+                    source_read_only,
+                ),
                 compression_enabled,
             },
             media: None,
@@ -262,6 +266,13 @@ impl DiskRuntime {
         self.disk_name = disk_name;
         self.auto_mount = auto_mount;
         self.configured_read_only = configured_read_only;
+        if let DiskMediaConfig::Network { cache_enabled, .. } = &mut self.media_config {
+            *cache_enabled = normalize_network_cache_enabled(
+                *cache_enabled,
+                self.configured_read_only,
+                self.source_read_only,
+            );
+        }
     }
 
     pub fn configured_read_only(&self) -> bool {
@@ -292,8 +303,11 @@ impl DiskRuntime {
             ..
         } = &mut self.media_config
         {
-            *current_cache_enabled =
-                normalize_network_cache_enabled(cache_enabled, self.source_read_only);
+            *current_cache_enabled = normalize_network_cache_enabled(
+                cache_enabled,
+                self.configured_read_only,
+                self.source_read_only,
+            );
             *current_compression_enabled = compression_enabled;
         }
     }
@@ -428,7 +442,11 @@ impl DiskRuntime {
         } = &mut self.media_config
         {
             *current_capacity_bytes = capacity_bytes;
-            *cache_enabled = normalize_network_cache_enabled(*cache_enabled, source_read_only);
+            *cache_enabled = normalize_network_cache_enabled(
+                *cache_enabled,
+                self.configured_read_only,
+                source_read_only,
+            );
         }
         self.source_read_only = source_read_only;
     }
@@ -462,9 +480,59 @@ impl DiskRuntime {
     }
 }
 
-fn normalize_network_cache_enabled(cache_enabled: bool, source_read_only: bool) -> bool {
-    if source_read_only {
+fn normalize_network_cache_enabled(
+    cache_enabled: bool,
+    configured_read_only: bool,
+    source_read_only: bool,
+) -> bool {
+    if configured_read_only || source_read_only {
         return false;
     }
     cache_enabled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DiskRuntime;
+
+    #[test]
+    fn new_network_forces_cache_off_when_configured_read_only_is_enabled() {
+        let runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            "127.0.0.1:9001".to_string(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "claim-1".to_string(),
+            4096,
+            true,
+            false,
+            true,
+            false,
+        );
+
+        assert_eq!(runtime.network_cache_enabled(), Some(false));
+    }
+
+    #[test]
+    fn set_user_config_forces_cache_off_when_configured_read_only_is_enabled() {
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            "127.0.0.1:9001".to_string(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "claim-1".to_string(),
+            4096,
+            true,
+            false,
+            false,
+            false,
+        );
+
+        runtime.set_user_config("network-disk".to_string(), false, true);
+
+        assert!(runtime.configured_read_only());
+        assert_eq!(runtime.network_cache_enabled(), Some(false));
+    }
 }

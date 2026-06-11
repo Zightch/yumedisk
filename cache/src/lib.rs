@@ -1,3 +1,4 @@
+mod activity;
 mod block;
 mod cache;
 #[cfg(test)]
@@ -13,6 +14,7 @@ mod temp;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_support;
 
+pub use activity::CacheActivitySnapshot;
 pub use cache::Cache;
 pub use config::{CacheConfig, TempBackendKind};
 pub use error::CacheError;

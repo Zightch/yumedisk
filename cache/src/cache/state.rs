@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::CacheActivitySnapshot;
 use crate::resident::TwoQueueResident;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +71,15 @@ pub(super) struct CacheState {
 }
 
 impl CacheState {
+    pub(super) fn activity_snapshot(&self) -> CacheActivitySnapshot {
+        CacheActivitySnapshot {
+            dirty_block_count: self.resident.dirty_block_count()
+                + self.spilled_dirty.len()
+                + self.resident_temp.len(),
+            active_temp_op_count: self.active_temp_ops.len(),
+        }
+    }
+
     pub(super) fn temp_live_count(&self) -> usize {
         self.spilled_dirty.len() + self.resident_temp.len()
     }

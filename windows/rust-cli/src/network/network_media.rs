@@ -202,6 +202,13 @@ impl Media for NetworkMedia {
         self.disk_size_bytes
     }
 
+    fn cache_busy(&self) -> bool {
+        match &self.path {
+            Some(MediaPath::CachedRw { cache, .. }) => cache.activity_snapshot().is_busy(),
+            Some(MediaPath::Direct { .. }) | None => false,
+        }
+    }
+
     fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
         validate_range(self.disk_size_bytes, offset, buffer.len())?;
         if buffer.is_empty() {

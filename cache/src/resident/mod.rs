@@ -166,6 +166,15 @@ impl TwoQueueResident {
         })
     }
 
+    pub(crate) fn dirty_block_count(&self) -> usize {
+        self.blocks
+            .values()
+            .filter(|entry| {
+                !entry.state.dirty_ranges.is_empty() || !entry.state.pending_patches.is_empty()
+            })
+            .count()
+    }
+
     pub(crate) fn insert_ready(
         &mut self,
         block_index: u64,

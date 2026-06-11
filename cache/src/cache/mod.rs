@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use self::state::CacheState;
+use crate::CacheActivitySnapshot;
 use crate::block::BlockLayout;
 use crate::deps::CacheDeps;
 use crate::resident::TwoQueueResident;
@@ -142,6 +143,11 @@ impl<R: AtIo + 'static> Cache<R> {
         }
 
         Ok(())
+    }
+
+    pub fn activity_snapshot(&self) -> CacheActivitySnapshot {
+        let state = self.state.lock().unwrap();
+        state.activity_snapshot()
     }
 
     #[allow(dead_code)]
