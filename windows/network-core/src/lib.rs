@@ -22,10 +22,7 @@ pub mod client {
 }
 
 pub mod config {
-    pub use crate::runtime_config::{
-        NetworkRuntimeConfig, NetworkRuntimeConfigHandle, process_network_runtime_config,
-        process_network_runtime_config_handle, set_process_network_runtime_config,
-    };
+    pub use crate::runtime_config::{NetworkRuntimeConfig, NetworkRuntimeConfigHandle};
 }
 
 pub mod protocol {

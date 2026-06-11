@@ -251,6 +251,8 @@ mod tests {
             4096,
             false,
             false,
+            false,
+            false,
         ));
         runtime_store
             .find_runtime_mut("disk-3")

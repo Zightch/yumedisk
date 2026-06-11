@@ -97,6 +97,8 @@ pub struct UpdateDiskRequest {
     pub disk_name: String,
     pub auto_mount: bool,
     pub configured_read_only: bool,
+    pub cache_enabled: Option<bool>,
+    pub compression_enabled: Option<bool>,
 }
 
 const MIB_BYTES: u64 = 1024 * 1024;
@@ -517,12 +519,42 @@ pub fn update_disk(
         ));
     }
 
+    let next_network_cache_enabled = runtime
+        .network_cache_enabled()
+        .map(|current| request.cache_enabled.unwrap_or(current));
+    let next_network_compression_enabled = runtime
+        .network_compression_enabled()
+        .map(|current| request.compression_enabled.unwrap_or(current));
+
+    if runtime.source_read_only() && next_network_cache_enabled.is_some_and(|value| value) {
+        return Err(ApiError::new(
+            "disk-network-cache-locked",
+            "源介质当前为只读，缓存选项固定关闭",
+            Some(request.local_disk_id.clone()),
+        ));
+    }
+
+    if matches!(runtime.status(), DiskRuntimeStatus::Mounted { .. })
+        && next_network_cache_enabled != runtime.network_cache_enabled()
+    {
+        return Err(ApiError::new(
+            "disk-network-cache-mounted",
+            "网络盘已挂载，不能修改缓存选项",
+            Some(request.local_disk_id.clone()),
+        ));
+    }
+
     let previous_snapshot = runtime.snapshot();
     runtime.set_user_config(
         disk_name.to_string(),
         request.auto_mount,
         request.configured_read_only,
     );
+    if let (Some(cache_enabled), Some(compression_enabled)) =
+        (next_network_cache_enabled, next_network_compression_enabled)
+    {
+        runtime.set_network_options(cache_enabled, compression_enabled);
+    }
 
     Ok(UpdatedDiskState { previous_snapshot })
 }
@@ -768,6 +800,8 @@ mod tests {
             "claim-1".to_string(),
             4096,
             false,
+            false,
+            false,
             true,
         ));
 
@@ -778,6 +812,8 @@ mod tests {
                 disk_name: "network-disk".to_string(),
                 auto_mount: false,
                 configured_read_only: true,
+                cache_enabled: Some(false),
+                compression_enabled: Some(false),
             },
         )
         .expect_err("configured read only change should be rejected");
@@ -797,6 +833,8 @@ mod tests {
             "claim-1".to_string(),
             4096,
             false,
+            false,
+            false,
             true,
         ));
 
@@ -807,6 +845,8 @@ mod tests {
                 disk_name: "renamed-disk".to_string(),
                 auto_mount: true,
                 configured_read_only: false,
+                cache_enabled: Some(false),
+                compression_enabled: Some(false),
             },
         )
         .expect("rename should succeed");
@@ -818,6 +858,82 @@ mod tests {
         assert!(runtime.auto_mount());
         assert!(!runtime.configured_read_only());
         assert!(runtime.source_read_only());
+    }
+
+    #[test]
+    fn update_disk_rejects_cache_change_when_network_disk_is_mounted() {
+        let mut runtime_store = DiskRuntimeStore::default();
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            "127.0.0.1:9001".to_string(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "claim-1".to_string(),
+            4096,
+            false,
+            false,
+            false,
+            false,
+        );
+        runtime.set_network_unmounted(4096, false);
+        runtime.set_network_options(false, false);
+        runtime.set_mounted(7);
+        runtime_store.insert_runtime(runtime);
+
+        let error = update_disk(
+            &mut runtime_store,
+            UpdateDiskRequest {
+                local_disk_id: "disk-1".to_string(),
+                disk_name: "network-disk".to_string(),
+                auto_mount: false,
+                configured_read_only: false,
+                cache_enabled: Some(true),
+                compression_enabled: Some(false),
+            },
+        )
+        .expect_err("mounted network disk should reject cache edits");
+
+        assert_eq!(error.code, "disk-network-cache-mounted");
+    }
+
+    #[test]
+    fn update_disk_allows_live_compression_change_without_touching_cache() {
+        let mut runtime_store = DiskRuntimeStore::default();
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            "127.0.0.1:9001".to_string(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "claim-1".to_string(),
+            4096,
+            false,
+            false,
+            false,
+            false,
+        );
+        runtime.set_network_unmounted(4096, false);
+        runtime_store.insert_runtime(runtime);
+
+        update_disk(
+            &mut runtime_store,
+            UpdateDiskRequest {
+                local_disk_id: "disk-1".to_string(),
+                disk_name: "network-disk".to_string(),
+                auto_mount: false,
+                configured_read_only: false,
+                cache_enabled: Some(false),
+                compression_enabled: Some(true),
+            },
+        )
+        .expect("compression edit should succeed");
+
+        let runtime = runtime_store
+            .find_runtime("disk-1")
+            .expect("runtime should exist");
+        assert_eq!(runtime.network_cache_enabled(), Some(false));
+        assert_eq!(runtime.network_compression_enabled(), Some(true));
     }
 
     #[test]

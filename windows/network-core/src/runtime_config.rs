@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -11,7 +10,7 @@ pub struct NetworkRuntimeConfig {
 impl Default for NetworkRuntimeConfig {
     fn default() -> Self {
         Self {
-            compression_enabled: true,
+            compression_enabled: false,
         }
     }
 }
@@ -45,19 +44,3 @@ impl NetworkRuntimeConfigHandle {
             .store(config.compression_enabled, Ordering::Release);
     }
 }
-
-pub fn process_network_runtime_config() -> NetworkRuntimeConfig {
-    process_network_runtime_config_handle().snapshot()
-}
-
-pub fn set_process_network_runtime_config(config: NetworkRuntimeConfig) {
-    process_network_runtime_config_handle().set(config);
-}
-
-pub fn process_network_runtime_config_handle() -> NetworkRuntimeConfigHandle {
-    PROCESS_NETWORK_RUNTIME_CONFIG
-        .get_or_init(NetworkRuntimeConfigHandle::default)
-        .clone()
-}
-
-static PROCESS_NETWORK_RUNTIME_CONFIG: OnceLock<NetworkRuntimeConfigHandle> = OnceLock::new();

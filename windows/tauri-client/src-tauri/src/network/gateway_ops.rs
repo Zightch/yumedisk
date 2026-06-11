@@ -9,6 +9,8 @@ use network_core::client::NetworkClientError;
 use network_core::client::SessionDescriber;
 use network_core::client::SessionMetadata;
 use network_core::client::SessionOpener;
+use network_core::config::NetworkRuntimeConfig;
+use network_core::config::NetworkRuntimeConfigHandle;
 
 use crate::state::network_client::NetworkClientState;
 
@@ -32,9 +34,14 @@ pub fn authenticate(
 pub fn open_session(
     connection: Arc<GatewayConnection>,
     grant: &AuthGrant,
+    runtime_config: NetworkRuntimeConfig,
 ) -> Result<DiskSession, NetworkClientError> {
     let session_id = SessionOpener::new(Arc::clone(&connection)).open(grant)?;
-    DiskSession::new(connection, session_id)
+    DiskSession::new(
+        connection,
+        session_id,
+        NetworkRuntimeConfigHandle::new(runtime_config),
+    )
 }
 
 pub fn describe_session(

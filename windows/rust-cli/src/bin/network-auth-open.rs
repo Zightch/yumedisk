@@ -9,6 +9,7 @@ use network_core::client::GatewayConnection;
 use network_core::client::SessionDescriber;
 use network_core::client::SessionMetadata;
 use network_core::client::SessionOpener;
+use network_core::config::NetworkRuntimeConfigHandle;
 use network_core::transport::TransportEndpoint;
 
 fn main() {
@@ -134,8 +135,12 @@ impl DebugShell {
 
         let opener = SessionOpener::new(self.connection.clone());
         let session_id = opener.open(&auth).map_err(|error| error.to_string())?;
-        let session = DiskSession::new(self.connection.clone(), session_id)
-            .map_err(|error| error.to_string())?;
+        let session = DiskSession::new(
+            self.connection.clone(),
+            session_id,
+            NetworkRuntimeConfigHandle::default(),
+        )
+        .map_err(|error| error.to_string())?;
         let describer = SessionDescriber::new(self.connection.clone());
         let metadata = match describer.describe(session_id) {
             Ok(metadata) => metadata,

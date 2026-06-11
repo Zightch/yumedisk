@@ -21,6 +21,8 @@ export type HomeDiskMedia =
       serverAddr: string;
       remoteDiskId: string;
       capacityBytes: number;
+      cacheEnabled: boolean;
+      compressionEnabled: boolean;
     };
 
 export interface HomeDiskListItem {
@@ -126,6 +128,8 @@ export interface UpdateDiskRequest {
   diskName: string;
   autoMount: boolean;
   configuredReadOnly: boolean;
+  cacheEnabled?: boolean;
+  compressionEnabled?: boolean;
 }
 
 export interface PickRawFilePathResponse {

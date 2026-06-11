@@ -3,7 +3,6 @@ use std::fmt;
 use std::io::Cursor;
 
 use crate::runtime_config::NetworkRuntimeConfig;
-use crate::runtime_config::process_network_runtime_config;
 
 pub const PROTOCOL_VERSION: u8 = 2;
 pub const HEADER_LEN: u8 = 24;
@@ -579,10 +578,6 @@ impl ReadAtResponse {
 }
 
 impl WriteAtRequest {
-    pub fn encode_request(&self, request_id: u64) -> Result<Vec<u8>, ProtocolClientError> {
-        self.encode_request_with_config(request_id, process_network_runtime_config())
-    }
-
     pub fn encode_request_with_config(
         &self,
         request_id: u64,
@@ -1253,7 +1248,12 @@ mod tests {
             offset: 8,
             data: b"ABCD".to_vec(),
         }
-        .encode_request(32)
+        .encode_request_with_config(
+            32,
+            NetworkRuntimeConfig {
+                compression_enabled: true,
+            },
+        )
         .expect("write encode should succeed");
         assert_eq!(&write[HEADER_SIZE..HEADER_SIZE + 8], &8u64.to_be_bytes());
         assert_eq!(
@@ -1280,7 +1280,12 @@ mod tests {
             offset: 8,
             data: incompressible_test_data(MAX_DATA_PLANE_RAW_BYTES as usize),
         }
-        .encode_request(32)
+        .encode_request_with_config(
+            32,
+            NetworkRuntimeConfig {
+                compression_enabled: true,
+            },
+        )
         .expect("write encode should succeed");
         assert_eq!(
             write.len(),
@@ -1301,7 +1306,12 @@ mod tests {
             offset: 8,
             data: vec![0u8; MAX_DATA_PLANE_RAW_BYTES as usize + 1],
         }
-        .encode_request(32)
+        .encode_request_with_config(
+            32,
+            NetworkRuntimeConfig {
+                compression_enabled: true,
+            },
+        )
         .expect_err("write encode should fail");
         assert_eq!(write_error, ProtocolClientError::InvalidBody("io_length"));
     }
@@ -1335,7 +1345,12 @@ mod tests {
             offset: 8,
             data: vec![0xCC; 2048],
         }
-        .encode_request(32)
+        .encode_request_with_config(
+            32,
+            NetworkRuntimeConfig {
+                compression_enabled: true,
+            },
+        )
         .expect("write encode should succeed");
 
         assert_eq!(write[HEADER_SIZE + 12], IO_COMPRESS_SOLID_BYTE);
@@ -1350,7 +1365,12 @@ mod tests {
             offset: 8,
             data: data.clone(),
         }
-        .encode_request(32)
+        .encode_request_with_config(
+            32,
+            NetworkRuntimeConfig {
+                compression_enabled: true,
+            },
+        )
         .expect("write encode should succeed");
 
         assert_eq!(write[HEADER_SIZE + 12], IO_COMPRESS_ZSTD_1);
@@ -1367,7 +1387,12 @@ mod tests {
             offset: 8,
             data: data.clone(),
         }
-        .encode_request(32)
+        .encode_request_with_config(
+            32,
+            NetworkRuntimeConfig {
+                compression_enabled: true,
+            },
+        )
         .expect("write encode should succeed");
 
         assert_eq!(write[HEADER_SIZE + 12], IO_COMPRESS_ZSTD_3);
@@ -1384,7 +1409,12 @@ mod tests {
             offset: 8,
             data: data.clone(),
         }
-        .encode_request(32)
+        .encode_request_with_config(
+            32,
+            NetworkRuntimeConfig {
+                compression_enabled: true,
+            },
+        )
         .expect("write encode should succeed");
 
         assert_eq!(write[HEADER_SIZE + 12], IO_COMPRESS_RAW);

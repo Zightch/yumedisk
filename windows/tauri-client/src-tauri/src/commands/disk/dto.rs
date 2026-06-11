@@ -141,6 +141,10 @@ pub struct UpdateDiskRequestDto {
     pub disk_name: String,
     pub auto_mount: bool,
     pub configured_read_only: bool,
+    #[serde(default)]
+    pub cache_enabled: Option<bool>,
+    #[serde(default)]
+    pub compression_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -195,6 +199,10 @@ pub enum HomeDiskMediaDto {
         remote_disk_id: String,
         #[serde(rename = "capacityBytes")]
         capacity_bytes: u64,
+        #[serde(rename = "cacheEnabled")]
+        cache_enabled: bool,
+        #[serde(rename = "compressionEnabled")]
+        compression_enabled: bool,
     },
 }
 

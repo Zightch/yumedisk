@@ -185,6 +185,10 @@ mod tests {
     use crate::state::network_client::NetworkDraftItem;
     use crate::state::network_client::OpenedNetworkDiskSession;
 
+    fn default_runtime_config_handle() -> network_core::config::NetworkRuntimeConfigHandle {
+        network_core::config::NetworkRuntimeConfigHandle::default()
+    }
+
     #[test]
     fn media_invalidation_marks_unmounted_runtime_invalid() {
         let backend = BackendContext::default();
@@ -201,6 +205,8 @@ mod tests {
             "A1b2C3d4E5f6G7h8".to_string(),
             "claim-1".to_string(),
             4096,
+            false,
+            false,
             false,
             false,
         );
@@ -228,7 +234,9 @@ mod tests {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9004"), 17);
-        let session = DiskSession::new(Arc::clone(&connection), 17).expect("session should build");
+        let session =
+            DiskSession::new(Arc::clone(&connection), 17, default_runtime_config_handle())
+                .expect("session should build");
 
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
@@ -272,7 +280,9 @@ mod tests {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9006"), 19);
-        let session = DiskSession::new(Arc::clone(&connection), 19).expect("session should build");
+        let session =
+            DiskSession::new(Arc::clone(&connection), 19, default_runtime_config_handle())
+                .expect("session should build");
         let key = NetworkDiskKey::new("127.0.0.1:9006", "L1k2J3h4G5f6D7s8");
 
         network_client.insert_opened_session(OpenedNetworkDiskSession {
@@ -299,6 +309,8 @@ mod tests {
             "L1k2J3h4G5f6D7s8".to_string(),
             "claim-3".to_string(),
             4096,
+            false,
+            false,
             false,
             false,
         );
@@ -329,7 +341,9 @@ mod tests {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9005"), 21);
-        let session = DiskSession::new(Arc::clone(&connection), 21).expect("session should build");
+        let session =
+            DiskSession::new(Arc::clone(&connection), 21, default_runtime_config_handle())
+                .expect("session should build");
 
         network_client.insert_opened_session(OpenedNetworkDiskSession {
             key: NetworkDiskKey::new("127.0.0.1:9005", "Z9y8X7w6V5u4T3s2"),
@@ -356,6 +370,8 @@ mod tests {
             4096,
             false,
             false,
+            false,
+            false,
         );
         runtime.set_network_unmounted(4096, false);
         runtime_store.insert_runtime(runtime);
@@ -379,7 +395,9 @@ mod tests {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9007"), 23);
-        let session = DiskSession::new(Arc::clone(&connection), 23).expect("session should build");
+        let session =
+            DiskSession::new(Arc::clone(&connection), 23, default_runtime_config_handle())
+                .expect("session should build");
 
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
@@ -422,7 +440,9 @@ mod tests {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9008"), 29);
-        let session = DiskSession::new(Arc::clone(&connection), 29).expect("session should build");
+        let session =
+            DiskSession::new(Arc::clone(&connection), 29, default_runtime_config_handle())
+                .expect("session should build");
         let key = NetworkDiskKey::new("127.0.0.1:9008", "D1a2T3a4C5h6G7e8");
 
         network_client.insert_opened_session(OpenedNetworkDiskSession {
@@ -453,6 +473,8 @@ mod tests {
             "D1a2T3a4C5h6G7e8".to_string(),
             "claim-5".to_string(),
             4096,
+            false,
+            false,
             false,
             false,
         );
@@ -487,7 +509,9 @@ mod tests {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9009"), 31);
-        let session = DiskSession::new(Arc::clone(&connection), 31).expect("session should build");
+        let session =
+            DiskSession::new(Arc::clone(&connection), 31, default_runtime_config_handle())
+                .expect("session should build");
 
         network_client.insert_opened_session(OpenedNetworkDiskSession {
             key: NetworkDiskKey::new("127.0.0.1:9009", "U1n2M3o4U5n6T7d8"),
@@ -513,6 +537,8 @@ mod tests {
             "U1n2M3o4U5n6T7d8".to_string(),
             "claim-6".to_string(),
             4096,
+            false,
+            false,
             false,
             false,
         );

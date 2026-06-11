@@ -13,8 +13,8 @@ use super::protocol_client::ReadAtResponse;
 use super::protocol_client::SESSION_CLOSE_REASON_NORMAL_CLOSE;
 use super::protocol_client::SessionCloseNotice;
 use super::protocol_client::WriteAtRequest;
+use super::runtime_config::NetworkRuntimeConfig;
 use super::runtime_config::NetworkRuntimeConfigHandle;
-use super::runtime_config::process_network_runtime_config_handle;
 
 const STATE_OPEN: u8 = 0;
 const STATE_CLOSED: u8 = 1;
@@ -35,17 +35,6 @@ struct DiskSessionLifecycle {
 
 impl DiskSession {
     pub fn new(
-        connection: Arc<GatewayConnection>,
-        session_id: u64,
-    ) -> Result<Self, NetworkClientError> {
-        Self::new_with_config(
-            connection,
-            session_id,
-            process_network_runtime_config_handle(),
-        )
-    }
-
-    pub fn new_with_config(
         connection: Arc<GatewayConnection>,
         session_id: u64,
         runtime_config: NetworkRuntimeConfigHandle,
@@ -74,6 +63,14 @@ impl DiskSession {
 
     pub fn session_id(&self) -> u64 {
         self.session_id
+    }
+
+    pub fn runtime_config(&self) -> NetworkRuntimeConfig {
+        self.runtime_config.snapshot()
+    }
+
+    pub fn set_runtime_config(&self, config: NetworkRuntimeConfig) {
+        self.runtime_config.set(config);
     }
 
     pub fn is_closed(&self) -> bool {
@@ -332,10 +329,15 @@ mod tests {
         connection
     }
 
+    fn default_runtime_config_handle() -> NetworkRuntimeConfigHandle {
+        NetworkRuntimeConfigHandle::default()
+    }
+
     #[test]
     fn disk_session_tracks_session_handle_and_lifecycle() {
         let connection = staged_connection(TransportEndpoint::new("127.0.0.1:1"), 77);
-        let session = DiskSession::new(connection, 77).expect("session should build");
+        let session = DiskSession::new(connection, 77, default_runtime_config_handle())
+            .expect("session should build");
 
         assert_eq!(session.session_id(), 77);
         assert!(!session.is_closed());
@@ -344,7 +346,8 @@ mod tests {
     #[test]
     fn disk_session_shares_closed_state_across_clones() {
         let connection = staged_connection(TransportEndpoint::new("127.0.0.1:1"), 77);
-        let session = DiskSession::new(connection, 77).expect("session should build");
+        let session = DiskSession::new(connection, 77, default_runtime_config_handle())
+            .expect("session should build");
         let cloned = session.clone();
 
         cloned.mark_closed();
@@ -363,11 +366,12 @@ mod tests {
     fn disk_session_rejects_invalid_inputs() {
         let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
 
-        let error =
-            DiskSession::new(connection.clone(), 0).expect_err("zero session id should fail");
+        let error = DiskSession::new(connection.clone(), 0, default_runtime_config_handle())
+            .expect_err("zero session id should fail");
         assert_eq!(error.to_string(), "invalid-argument: session_id");
 
-        let error = DiskSession::new(connection, 77).expect_err("inactive session should fail");
+        let error = DiskSession::new(connection, 77, default_runtime_config_handle())
+            .expect_err("inactive session should fail");
         assert_eq!(error.to_string(), "invalid-state: session_id");
     }
 
@@ -442,7 +446,8 @@ mod tests {
 
         let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
 
         let mut read_buffer = [0u8; 4];
         session
@@ -525,7 +530,8 @@ mod tests {
 
         let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
 
         let mut read_buffer = vec![0u8; split_len + 4];
         session
@@ -611,7 +617,8 @@ mod tests {
 
         let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
 
         session
             .write_at(8, &write_data)
@@ -659,7 +666,7 @@ mod tests {
         let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
         let runtime_config = NetworkRuntimeConfigHandle::default();
-        let session = DiskSession::new_with_config(connection.clone(), 77, runtime_config.clone())
+        let session = DiskSession::new(connection.clone(), 77, runtime_config.clone())
             .expect("session should build");
 
         runtime_config.set(NetworkRuntimeConfig {
@@ -727,7 +734,8 @@ mod tests {
 
         let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
 
         let mut read_buffer = vec![0u8; split_len + 4];
         let error = session
@@ -787,7 +795,8 @@ mod tests {
 
         let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
 
         session.close().expect("close should succeed");
         assert!(session.is_closed());
@@ -800,7 +809,8 @@ mod tests {
     #[test]
     fn disk_session_marks_itself_terminal_after_session_is_cleared() {
         let connection = staged_connection(TransportEndpoint::new("127.0.0.1:1"), 77);
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
 
         connection.clear_session(77);
 

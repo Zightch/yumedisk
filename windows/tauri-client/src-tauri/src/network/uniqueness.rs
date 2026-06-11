@@ -118,6 +118,10 @@ mod tests {
     use crate::state::network_client::NetworkDraftItem;
     use crate::state::network_client::OpenedNetworkDiskSession;
 
+    fn default_runtime_config_handle() -> network_core::config::NetworkRuntimeConfigHandle {
+        network_core::config::NetworkRuntimeConfigHandle::default()
+    }
+
     #[test]
     fn duplicate_network_key_is_rejected_when_runtime_exists() {
         let mut runtime_store = DiskRuntimeStore::default();
@@ -129,6 +133,8 @@ mod tests {
             "A1b2C3d4E5f6G7h8".to_string(),
             "claim-1".to_string(),
             4096,
+            false,
+            false,
             false,
             false,
         ));
@@ -149,7 +155,8 @@ mod tests {
     fn duplicate_network_key_is_rejected_when_other_draft_exists() {
         let runtime_store = DiskRuntimeStore::default();
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9001"), 17);
-        let session = DiskSession::new(connection.clone(), 17).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 17, default_runtime_config_handle())
+            .expect("session should build");
 
         let mut network_client = NetworkClientState::default();
         let mut draft = NetworkCreateDraft::new(
@@ -184,7 +191,8 @@ mod tests {
     #[test]
     fn duplicate_network_backend_is_rejected_when_other_draft_exists() {
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9013"), 23);
-        let session = DiskSession::new(connection.clone(), 23).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 23, default_runtime_config_handle())
+            .expect("session should build");
 
         let mut network_client = NetworkClientState::default();
         let mut draft = NetworkCreateDraft::new(
@@ -219,7 +227,8 @@ mod tests {
     #[test]
     fn duplicate_network_backend_is_rejected_when_opened_session_exists() {
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9014"), 29);
-        let session = DiskSession::new(connection.clone(), 29).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 29, default_runtime_config_handle())
+            .expect("session should build");
 
         let mut network_client = NetworkClientState::default();
         network_client.insert_opened_session(OpenedNetworkDiskSession {
@@ -242,7 +251,8 @@ mod tests {
     #[test]
     fn duplicate_network_backend_ignores_excluded_draft() {
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9015"), 31);
-        let session = DiskSession::new(connection.clone(), 31).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 31, default_runtime_config_handle())
+            .expect("session should build");
 
         let mut network_client = NetworkClientState::default();
         let mut draft = NetworkCreateDraft::new(

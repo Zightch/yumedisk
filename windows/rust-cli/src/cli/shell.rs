@@ -9,8 +9,6 @@ use std::time::Duration;
 
 use backend_rust::YUMEDISK_MAX_USABLE_TARGET_ID;
 use network_core::config::NetworkRuntimeConfig;
-use network_core::config::process_network_runtime_config;
-use network_core::config::set_process_network_runtime_config;
 
 use super::host::AppResult;
 use super::host::CliHost;
@@ -236,14 +234,11 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
             let command = parse_network_config_args(args)?;
             match command {
                 NetworkConfigCommand::Show => {
-                    print_network_config("network_config", process_network_runtime_config());
+                    print_network_config("network_config", host.network_runtime_config());
                 }
                 NetworkConfigCommand::Update(config) => {
-                    set_process_network_runtime_config(config);
-                    print_network_config(
-                        "network_config_updated",
-                        process_network_runtime_config(),
-                    );
+                    host.set_network_runtime_config(config);
+                    print_network_config("network_config_updated", host.network_runtime_config());
                 }
             }
             Ok(LoopControl::Continue)
@@ -487,7 +482,7 @@ fn parse_network_config_args(args: &[&str]) -> AppResult<NetworkConfigCommand> {
 
 fn print_network_config(prefix: &str, config: NetworkRuntimeConfig) {
     println!(
-        "{} compression_enabled={}, realtime=true, scope=process",
+        "{} compression_enabled={}, realtime=true, scope=host",
         prefix,
         bool_to_text(config.compression_enabled)
     );

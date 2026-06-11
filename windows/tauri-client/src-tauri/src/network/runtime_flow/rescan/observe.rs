@@ -1,5 +1,7 @@
 use std::sync::Mutex;
 
+use network_core::config::NetworkRuntimeConfig;
+
 use super::types::CandidateSource;
 use super::types::NetworkRescanCandidate;
 use super::types::NetworkRescanFailure;
@@ -83,7 +85,13 @@ fn collect_task_observation(
         });
     }
 
-    let session = match gateway_ops::open_session(connection.clone(), &auth) {
+    let session = match gateway_ops::open_session(
+        connection.clone(),
+        &auth,
+        NetworkRuntimeConfig {
+            compression_enabled: task.compression_enabled,
+        },
+    ) {
         Ok(session) => session,
         Err(_) => {
             return NetworkRescanObservation::Failure(NetworkRescanFailure {

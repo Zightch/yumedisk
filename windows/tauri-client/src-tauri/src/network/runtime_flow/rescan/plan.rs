@@ -29,6 +29,7 @@ fn collect_network_rescan_tasks(runtime_store: &DiskRuntimeStore) -> Vec<Network
                 server_addr: runtime.server_addr()?.to_string(),
                 remote_disk_id: runtime.remote_disk_id()?.to_string(),
                 auth_material: runtime.auth_material()?.to_string(),
+                compression_enabled: runtime.network_compression_enabled()?,
                 was_mounted: runtime.mounted_target_id().is_some(),
             })
         })

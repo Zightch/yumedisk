@@ -24,6 +24,8 @@ use network_core::client::SessionCloseNotice;
 use network_core::client::SessionDataChangedNotice;
 use network_core::client::SessionDescriber;
 use network_core::client::SessionOpener;
+use network_core::config::NetworkRuntimeConfig;
+use network_core::config::NetworkRuntimeConfigHandle;
 use network_core::transport::TransportEndpoint;
 
 use crate::NetworkCacheDefaults;
@@ -111,6 +113,7 @@ pub struct CliHost {
     shared_memory: SharedMemoryRegistry,
     network_mounts: NetworkMountRegistry,
     network_cache_defaults: NetworkCacheDefaults,
+    network_runtime_config: NetworkRuntimeConfig,
 }
 
 impl CliHost {
@@ -130,6 +133,7 @@ impl CliHost {
             shared_memory: SharedMemoryRegistry::default(),
             network_mounts: NetworkMountRegistry::default(),
             network_cache_defaults: NetworkCacheDefaults::default(),
+            network_runtime_config: NetworkRuntimeConfig::default(),
         })
     }
 
@@ -153,6 +157,15 @@ impl CliHost {
 
     pub fn set_network_cache_defaults(&mut self, defaults: NetworkCacheDefaults) {
         self.network_cache_defaults = defaults;
+    }
+
+    pub fn network_runtime_config(&self) -> NetworkRuntimeConfig {
+        self.network_runtime_config
+    }
+
+    pub fn set_network_runtime_config(&mut self, config: NetworkRuntimeConfig) {
+        self.network_runtime_config = config;
+        self.network_mounts.set_runtime_config(config);
     }
 
     pub fn query_backend_stats(&self) -> AppResult<BackendStatsSnapshot> {
@@ -266,10 +279,12 @@ impl CliHost {
 
         let opener = SessionOpener::new(Arc::clone(&connection));
         let session_id = opener.open(&auth).map_err(|error| error.to_string())?;
-        let session = DiskSession::new(Arc::clone(&connection), session_id).map_err(|error| {
-            let _ = connection.close();
-            error.to_string()
-        })?;
+        let runtime_config = NetworkRuntimeConfigHandle::new(self.network_runtime_config);
+        let session = DiskSession::new(Arc::clone(&connection), session_id, runtime_config)
+            .map_err(|error| {
+                let _ = connection.close();
+                error.to_string()
+            })?;
         let describer = SessionDescriber::new(Arc::clone(&connection));
         let metadata = describer.describe(session_id).map_err(|error| {
             if close_session_for_cleanup(&session) {
@@ -840,6 +855,20 @@ impl NetworkMountRegistry {
             .collect()
     }
 
+    fn set_runtime_config(&self, config: NetworkRuntimeConfig) {
+        let sessions = self
+            .state
+            .lock()
+            .expect("network_mount_state poisoned")
+            .mounted
+            .values()
+            .map(|mounted| mounted.session.clone())
+            .collect::<Vec<_>>();
+        for session in sessions {
+            session.set_runtime_config(config);
+        }
+    }
+
     fn clear(&self) {
         let mut state = self.state.lock().expect("network_mount_state poisoned");
         state.connections.clear();
@@ -884,6 +913,8 @@ mod tests {
     use super::collect_cleanup_target_ids;
     use network_core::client::DiskSession;
     use network_core::client::GatewayConnection;
+    use network_core::config::NetworkRuntimeConfig;
+    use network_core::config::NetworkRuntimeConfigHandle;
     use network_core::test_support::clear_session;
     use network_core::test_support::expect_client_hello;
     use network_core::test_support::is_session_active;
@@ -909,6 +940,10 @@ mod tests {
         }
     }
 
+    fn default_runtime_config_handle() -> NetworkRuntimeConfigHandle {
+        NetworkRuntimeConfigHandle::default()
+    }
+
     fn connected_mount(_target_id: u32, disk_id: &str, session_id: u64) -> ConnectedMountHarness {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
         let address = listener.local_addr().expect("local addr should succeed");
@@ -920,8 +955,12 @@ mod tests {
 
         let connection = stage_connection(TransportEndpoint::new(address.to_string()), session_id);
         connection.connect().expect("connect should succeed");
-        let session =
-            DiskSession::new(connection.clone(), session_id).expect("session should build");
+        let session = DiskSession::new(
+            connection.clone(),
+            session_id,
+            default_runtime_config_handle(),
+        )
+        .expect("session should build");
         ConnectedMountHarness {
             mounted: MountedNetworkDisk {
                 addr: address.to_string(),
@@ -954,7 +993,8 @@ mod tests {
     #[test]
     fn collect_cleanup_target_ids_includes_connection_loss() {
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:1"), 77);
-        let session = DiskSession::new(connection, 77).expect("session should build");
+        let session = DiskSession::new(connection, 77, default_runtime_config_handle())
+            .expect("session should build");
         let mounted_network_disks = BTreeMap::from([(
             4,
             MountedNetworkDisk {
@@ -988,6 +1028,26 @@ mod tests {
         assert_eq!(
             collect_cleanup_target_ids(&mounted_network_disks, &BTreeSet::new()),
             vec![5]
+        );
+
+        mount.shutdown();
+    }
+
+    #[test]
+    fn network_mount_registry_updates_runtime_config_for_live_sessions() {
+        let mount = connected_mount(9, "A1b2C3d4E5f6G7h8", 102);
+        let registry = NetworkMountRegistry::default();
+        registry.insert(9, mount.mounted.clone());
+
+        registry.set_runtime_config(NetworkRuntimeConfig {
+            compression_enabled: true,
+        });
+
+        assert_eq!(
+            mount.mounted.session.runtime_config(),
+            NetworkRuntimeConfig {
+                compression_enabled: true,
+            }
         );
 
         mount.shutdown();
@@ -1062,7 +1122,8 @@ mod tests {
     #[test]
     fn close_session_for_cleanup_marks_cleared_session_as_closed() {
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:1"), 123);
-        let session = DiskSession::new(connection.clone(), 123).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 123, default_runtime_config_handle())
+            .expect("session should build");
 
         clear_session(&connection, 123);
 

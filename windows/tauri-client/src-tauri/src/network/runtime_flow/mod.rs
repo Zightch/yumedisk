@@ -31,7 +31,7 @@ pub fn mount_network_disk(
     network_client_mutex: &Mutex<NetworkClientState>,
     local_disk_id: &str,
 ) -> Result<u32, ApiError> {
-    let (key, configured_read_only) = {
+    let (key, configured_read_only, cache_enabled) = {
         let runtime = runtime_store
             .find_runtime(local_disk_id)
             .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
@@ -55,6 +55,7 @@ pub fn mount_network_disk(
         (
             NetworkDiskKey::new(server_addr, remote_disk_id),
             runtime.configured_read_only(),
+            runtime.network_cache_enabled().unwrap_or(false),
         )
     };
 
@@ -94,6 +95,7 @@ pub fn mount_network_disk(
         opened_session.session.clone(),
         opened_session.metadata,
         configured_read_only,
+        cache_enabled,
     )
     .map(|media| {
         media.with_invalidation_handler({
@@ -230,8 +232,12 @@ mod tests {
         session_id: u64,
     ) -> (NetworkDiskKey, OpenedNetworkDiskSession, DiskSession) {
         let connection = stage_connection(TransportEndpoint::new(server_addr), session_id);
-        let session =
-            DiskSession::new(Arc::clone(&connection), session_id).expect("session should build");
+        let session = DiskSession::new(
+            Arc::clone(&connection),
+            session_id,
+            network_core::config::NetworkRuntimeConfigHandle::default(),
+        )
+        .expect("session should build");
         let session_handle = session.clone();
         let key = NetworkDiskKey::new(server_addr, remote_disk_id);
         (
@@ -259,6 +265,8 @@ mod tests {
             "Z9y8X7w6V5u4T3s2".to_string(),
             "claim-2".to_string(),
             4096,
+            false,
+            false,
             false,
             false,
         );
@@ -307,6 +315,8 @@ mod tests {
             "A1b2C3d4E5f6G7h8".to_string(),
             "claim-1".to_string(),
             4096,
+            false,
+            false,
             false,
             false,
         );
@@ -359,6 +369,8 @@ mod tests {
             4096,
             false,
             false,
+            false,
+            false,
         );
         runtime.set_network_unmounted(4096, false);
         runtime_store.insert_runtime(runtime);
@@ -397,6 +409,8 @@ mod tests {
             "M1n2B3v4C5x6Z7a8".to_string(),
             "claim-3".to_string(),
             4096,
+            false,
+            false,
             false,
             false,
         );

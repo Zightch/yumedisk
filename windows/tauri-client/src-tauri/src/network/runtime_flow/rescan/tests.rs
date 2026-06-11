@@ -67,6 +67,10 @@ fn sample_metadata() -> SessionMetadata {
     }
 }
 
+fn default_runtime_config_handle() -> network_core::config::NetworkRuntimeConfigHandle {
+    network_core::config::NetworkRuntimeConfigHandle::default()
+}
+
 impl ConnectedSessionHarness {
     fn new(session_id: u64) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
@@ -96,7 +100,12 @@ impl ConnectedSessionHarness {
     }
 
     fn session(&self, session_id: u64) -> DiskSession {
-        DiskSession::new(Arc::clone(&self.connection), session_id).expect("session should build")
+        DiskSession::new(
+            Arc::clone(&self.connection),
+            session_id,
+            default_runtime_config_handle(),
+        )
+        .expect("session should build")
     }
 
     fn shutdown(self) {
@@ -342,6 +351,8 @@ fn rescan_network_runtimes_reuses_live_opened_session() {
         "claim-4".to_string(),
         1,
         false,
+        false,
+        false,
         true,
     ));
 
@@ -388,6 +399,8 @@ fn rescan_network_runtimes_keeps_mounted_runtime_mounted_when_session_is_live() 
         "claim-5".to_string(),
         1,
         false,
+        false,
+        false,
         true,
     );
     runtime.set_mounted(7);
@@ -429,8 +442,12 @@ fn rescan_network_runtimes_reopens_stale_mounted_runtime_as_unmounted() {
     }]);
 
     let stale_connection = stage_connection(TransportEndpoint::new(server.server_addr.clone()), 41);
-    let stale_session =
-        DiskSession::new(Arc::clone(&stale_connection), 41).expect("session should build");
+    let stale_session = DiskSession::new(
+        Arc::clone(&stale_connection),
+        41,
+        default_runtime_config_handle(),
+    )
+    .expect("session should build");
     stale_session
         .close()
         .expect("stale session close should succeed");
@@ -454,6 +471,8 @@ fn rescan_network_runtimes_reopens_stale_mounted_runtime_as_unmounted() {
         "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
             .to_string(),
         1,
+        false,
+        false,
         false,
         false,
     );
@@ -518,6 +537,8 @@ fn rescan_network_runtimes_keeps_only_ro_when_backend_conflicts_with_rw() {
         1,
         false,
         false,
+        false,
+        false,
     ));
     runtime_store.insert_runtime(DiskRuntime::new_network(
         "disk-1".to_string(),
@@ -528,6 +549,8 @@ fn rescan_network_runtimes_keeps_only_ro_when_backend_conflicts_with_rw() {
         "Z9y8X7w6V5u4T3s2abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
             .to_string(),
         1,
+        false,
+        false,
         false,
         false,
     ));
@@ -613,6 +636,8 @@ fn rescan_network_runtimes_keeps_smallest_ro_local_disk_id_for_backend_conflict(
         1,
         false,
         false,
+        false,
+        false,
     ));
     runtime_store.insert_runtime(DiskRuntime::new_network(
         "disk-2".to_string(),
@@ -623,6 +648,8 @@ fn rescan_network_runtimes_keeps_smallest_ro_local_disk_id_for_backend_conflict(
         "Z9y8X7w6V5u4T3s2abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
             .to_string(),
         1,
+        false,
+        false,
         false,
         false,
     ));

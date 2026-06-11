@@ -52,6 +52,10 @@ pub enum PersistedDiskMediaConfig {
         capacity_bytes: u64,
         #[serde(rename = "sourceReadOnly")]
         source_read_only: bool,
+        #[serde(rename = "cacheEnabled", default)]
+        cache_enabled: bool,
+        #[serde(rename = "compressionEnabled", default)]
+        compression_enabled: bool,
     },
 }
 
@@ -228,4 +232,51 @@ pub fn resolve_client_config_path() -> Result<PathBuf, ClientConfigStoreError> {
         .ok_or(ClientConfigStoreError::HomeDirectoryNotFound)?;
 
     Ok(home_directory.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::PersistedClientConfig;
+    use super::PersistedDiskMediaConfig;
+
+    #[test]
+    fn network_disk_flags_default_to_false_when_missing_from_config() {
+        let config: PersistedClientConfig = serde_json::from_value(json!({
+            "version": 3,
+            "sessionConfig": {
+                "heartbeatIntervalMs": 1000,
+                "initialResponseQueueCapacity": 16,
+                "initialSessionNoticeQueueCapacity": 8
+            },
+            "disks": [{
+                "localDiskId": "disk-1",
+                "diskName": "network-disk",
+                "autoMount": false,
+                "configuredReadOnly": false,
+                "media": {
+                    "kind": "network",
+                    "serverAddr": "127.0.0.1:9001",
+                    "remoteDiskId": "A1b2C3d4E5f6G7h8",
+                    "authMaterial": "claim-1",
+                    "capacityBytes": 4096,
+                    "sourceReadOnly": false
+                }
+            }]
+        }))
+        .expect("config should parse");
+
+        match &config.disks[0].media {
+            PersistedDiskMediaConfig::Network {
+                cache_enabled,
+                compression_enabled,
+                ..
+            } => {
+                assert!(!cache_enabled);
+                assert!(!compression_enabled);
+            }
+            other => panic!("expected network config, got {other:?}"),
+        }
+    }
 }

@@ -9,6 +9,8 @@ interface EditDiskFormModel {
   diskName: string;
   autoMount: boolean;
   configuredReadOnly: boolean;
+  cacheEnabled: boolean;
+  compressionEnabled: boolean;
 }
 
 const props = defineProps<{
@@ -33,9 +35,16 @@ const form = reactive<EditDiskFormModel>({
   diskName: "",
   autoMount: false,
   configuredReadOnly: false,
+  cacheEnabled: false,
+  compressionEnabled: false,
 });
 
+const isNetworkDisk = computed(() => props.disk?.media.kind === "network");
 const isReadOnlyLocked = computed(() => props.disk?.sourceReadOnly ?? false);
+const isCacheLockedByMount = computed(() => props.disk?.status === "mounted");
+const isCacheLocked = computed(
+  () => props.interactionLocked || !isNetworkDisk.value || isReadOnlyLocked.value || isCacheLockedByMount.value,
+);
 const displayReadOnly = computed({
   get: () => form.configuredReadOnly || isReadOnlyLocked.value,
   set: (value: boolean) => {
@@ -43,6 +52,20 @@ const displayReadOnly = computed({
       return;
     }
     form.configuredReadOnly = value;
+  },
+});
+const displayCacheEnabled = computed({
+  get: () => {
+    if (!isNetworkDisk.value || isReadOnlyLocked.value) {
+      return false;
+    }
+    return form.cacheEnabled;
+  },
+  set: (value: boolean) => {
+    if (!isNetworkDisk.value || isReadOnlyLocked.value) {
+      return;
+    }
+    form.cacheEnabled = value;
   },
 });
 
@@ -56,6 +79,9 @@ watch(
     form.diskName = disk.diskName;
     form.autoMount = disk.autoMount;
     form.configuredReadOnly = disk.configuredReadOnly;
+    form.cacheEnabled =
+      disk.media.kind === "network" && !disk.sourceReadOnly ? disk.media.cacheEnabled : false;
+    form.compressionEnabled = disk.media.kind === "network" ? disk.media.compressionEnabled : false;
     errorText.value = null;
   },
   { immediate: true },
@@ -93,6 +119,10 @@ async function handleSubmit() {
     autoMount: form.autoMount,
     configuredReadOnly: form.configuredReadOnly,
   };
+  if (props.disk.media.kind === "network") {
+    request.cacheEnabled = isReadOnlyLocked.value ? false : form.cacheEnabled;
+    request.compressionEnabled = form.compressionEnabled;
+  }
 
   submitting.value = true;
 
@@ -142,8 +172,24 @@ async function handleSubmit() {
           <el-switch v-model="displayReadOnly" :disabled="isReadOnlyLocked || interactionLocked" />
         </el-form-item>
 
+        <template v-if="isNetworkDisk">
+          <el-form-item class="app-dialog-form__switch" label="缓存">
+            <el-switch v-model="displayCacheEnabled" :disabled="isCacheLocked" />
+          </el-form-item>
+
+          <el-form-item class="app-dialog-form__switch" label="压缩">
+            <el-switch v-model="form.compressionEnabled" :disabled="interactionLocked" />
+          </el-form-item>
+        </template>
+
         <p v-if="isReadOnlyLocked" class="app-dialog__hint">
           源介质当前为只读，不能修改只读选项。
+        </p>
+        <p v-if="isNetworkDisk && isReadOnlyLocked" class="app-dialog__hint">
+          源介质当前为只读，缓存选项固定关闭。
+        </p>
+        <p v-else-if="isNetworkDisk && isCacheLockedByMount" class="app-dialog__hint">
+          网络盘已挂载，缓存选项需在未挂载或无效时修改。
         </p>
       </el-form>
 

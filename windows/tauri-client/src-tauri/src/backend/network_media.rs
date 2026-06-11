@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use backend_rust::BackendError;
 use backend_rust::Media;
-use cache::{AtIo, Cache, CacheConfig, CacheError, RightIoErrorKind};
+use cache::{AtIo, Cache, CacheConfig, CacheError, RightIoErrorKind, TempBackendKind};
 use network_core::client::DiskSession;
 use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
@@ -28,7 +28,7 @@ pub struct NetworkMedia {
 }
 
 enum MediaPath {
-    BypassRo {
+    Bypass {
         session: DiskSession,
     },
     CachedRw {
@@ -70,6 +70,7 @@ impl NetworkMedia {
         session: DiskSession,
         metadata: SessionMetadata,
         configured_read_only: bool,
+        cache_enabled: bool,
     ) -> Result<Self, NetworkClientError> {
         let remote_disk_id = remote_disk_id.into();
         if remote_disk_id.is_empty() {
@@ -81,8 +82,8 @@ impl NetworkMedia {
 
         let invalidation = Arc::new(InvalidationDispatch::default());
         let read_only = configured_read_only || metadata.read_only;
-        let path = if read_only {
-            MediaPath::BypassRo { session }
+        let path = if read_only || !cache_enabled {
+            MediaPath::Bypass { session }
         } else {
             let temp_dir = prepare_cache_temp_dir(&session, &remote_disk_id)
                 .map_err(|_| NetworkClientError::InvalidState("cache_temp_dir"))?;
@@ -118,9 +119,16 @@ impl NetworkMedia {
 
     pub fn session(&self) -> &DiskSession {
         match self.path.as_ref().expect("network media path should exist") {
-            MediaPath::BypassRo { session } => session,
+            MediaPath::Bypass { session } => session,
             MediaPath::CachedRw { session, .. } => session,
         }
+    }
+
+    pub fn cache_enabled(&self) -> bool {
+        matches!(
+            self.path.as_ref().expect("network media path should exist"),
+            MediaPath::CachedRw { .. }
+        )
     }
 }
 
@@ -136,7 +144,7 @@ impl Media for NetworkMedia {
         }
 
         match &self.path {
-            Some(MediaPath::BypassRo { session }) => {
+            Some(MediaPath::Bypass { session }) => {
                 read_session_bytes(session, &self.invalidation, offset, buffer)
             }
             Some(MediaPath::CachedRw { cache, .. }) => cache
@@ -156,7 +164,7 @@ impl Media for NetworkMedia {
         }
 
         match &self.path {
-            Some(MediaPath::BypassRo { session }) => {
+            Some(MediaPath::Bypass { session }) => {
                 write_session_bytes(session, &self.invalidation, offset, data)
             }
             Some(MediaPath::CachedRw { cache, .. }) => cache
@@ -303,7 +311,8 @@ fn default_cache_config(temp_dir: PathBuf) -> CacheConfig {
         lru_capacity_blocks: CACHE_LRU_CAPACITY_BLOCKS,
         block_size_bytes: CACHE_BLOCK_SIZE_BYTES,
         dirty_scan_interval: CACHE_DIRTY_SCAN_INTERVAL,
-        temp_max_files: CACHE_TEMP_MAX_FILES,
+        temp_backend: TempBackendKind::File,
+        temp_slots: CACHE_TEMP_MAX_FILES,
         temp_dir,
     }
 }
@@ -508,6 +517,7 @@ mod tests {
     use backend_rust::Media;
     use cache::Cache;
     use cache::CacheConfig;
+    use cache::TempBackendKind;
     use network_core::client::DiskSession;
     use network_core::client::NetworkClientError;
     use network_core::client::SessionMetadata;
@@ -565,6 +575,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("{prefix}-{unique}"));
         fs::create_dir_all(&path).expect("test temp dir should create");
         path
+    }
+
+    fn default_runtime_config_handle() -> network_core::config::NetworkRuntimeConfigHandle {
+        network_core::config::NetworkRuntimeConfigHandle::default()
     }
 
     #[test]
@@ -634,14 +648,17 @@ mod tests {
 
         let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
         let media = NetworkMedia::bind(
             "A1b2C3d4E5f6G7h8",
             session,
             sample_metadata(u64::from(MAX_DATA_PLANE_RAW_BYTES) + 4, true),
             false,
+            true,
         )
         .expect("bind should succeed");
+        assert!(!media.cache_enabled());
 
         let mut buffer = vec![0u8; split_len + 4];
         media
@@ -730,14 +747,17 @@ mod tests {
 
         let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
         let media = NetworkMedia::bind(
             "A1b2C3d4E5f6G7h8",
             session,
             sample_metadata(block_size as u64, false),
             false,
+            true,
         )
         .expect("bind should succeed");
+        assert!(media.cache_enabled());
 
         media
             .write_locked(4, b"WXYZ")
@@ -816,7 +836,8 @@ mod tests {
 
         let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
         let invalidation = Arc::new(InvalidationDispatch::default());
         let temp_dir = test_temp_dir("tauri-network-media-tail-drop");
         let right = DiskSessionAtIo::new(session.clone(), 100, 32, Arc::clone(&invalidation))
@@ -827,7 +848,8 @@ mod tests {
                 lru_capacity_blocks: 1,
                 block_size_bytes: 32,
                 dirty_scan_interval: CACHE_QUIESCE_TIMEOUT + Duration::from_secs(1),
-                temp_max_files: 1,
+                temp_backend: TempBackendKind::File,
+                temp_slots: 1,
                 temp_dir: temp_dir.clone(),
             },
             right,
@@ -857,7 +879,8 @@ mod tests {
     #[test]
     fn read_locked_marks_media_invalid_when_session_is_terminal() {
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:1"), 17);
-        let session = DiskSession::new(connection.clone(), 17).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 17, default_runtime_config_handle())
+            .expect("session should build");
         clear_session(&connection, 17);
 
         let invalidations = Arc::new(AtomicUsize::new(0));
@@ -869,6 +892,7 @@ mod tests {
                 read_only: false,
                 backend_id: [0; 16],
             },
+            false,
             false,
         )
         .expect("bind should succeed")
@@ -890,7 +914,8 @@ mod tests {
     #[test]
     fn configured_read_only_rejects_write_when_metadata_is_writable() {
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:2"), 19);
-        let session = DiskSession::new(connection, 19).expect("session should build");
+        let session = DiskSession::new(connection, 19, default_runtime_config_handle())
+            .expect("session should build");
 
         let media = NetworkMedia::bind(
             "Z9y8X7w6V5u4T3s2",
@@ -901,13 +926,37 @@ mod tests {
                 backend_id: [0; 16],
             },
             true,
+            true,
         )
         .expect("bind should succeed");
+        assert!(!media.cache_enabled());
 
         let error = media
             .write_locked(0, &[1, 2, 3, 4])
             .expect_err("write should be rejected");
         assert_eq!(error, BackendError::InvalidParameter);
+    }
+
+    #[test]
+    fn writable_media_bypasses_cache_when_cache_option_is_off() {
+        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:3"), 23);
+        let session = DiskSession::new(connection, 23, default_runtime_config_handle())
+            .expect("session should build");
+
+        let media = NetworkMedia::bind(
+            "Q1w2E3r4T5y6U7i8",
+            session,
+            SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [0; 16],
+            },
+            false,
+            false,
+        )
+        .expect("bind should succeed");
+
+        assert!(!media.cache_enabled());
     }
 
     #[test]

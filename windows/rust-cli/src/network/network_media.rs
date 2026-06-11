@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use backend_rust::BackendError;
 use backend_rust::Media;
-use cache::{AtIo, Cache, CacheConfig, CacheError, RightIoErrorKind};
+use cache::{AtIo, Cache, CacheConfig, CacheError, RightIoErrorKind, TempBackendKind};
 use network_core::client::DiskSession;
 use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
@@ -172,7 +172,7 @@ impl NetworkMedia {
                     lru_capacity_blocks: config.lru_capacity_blocks,
                     block_size_bytes: config.block_size_bytes,
                     dirty_scan_interval: config.dirty_scan_interval,
-                    temp_max_files: config.temp_max_files,
+                    temp_max_files: config.temp_slots,
                 })
             }
         }
@@ -372,7 +372,8 @@ fn default_cache_config(cache_defaults: NetworkCacheDefaults, temp_dir: PathBuf)
         lru_capacity_blocks: cache_defaults.lru_capacity_blocks,
         block_size_bytes: cache_defaults.block_size_bytes,
         dirty_scan_interval: cache_defaults.dirty_scan_interval,
-        temp_max_files: cache_defaults.temp_max_files,
+        temp_backend: TempBackendKind::File,
+        temp_slots: cache_defaults.temp_max_files,
         temp_dir,
     }
 }
@@ -577,6 +578,7 @@ mod tests {
     use network_core::client::DiskSession;
     use network_core::client::NetworkClientError;
     use network_core::client::SessionMetadata;
+    use network_core::config::NetworkRuntimeConfigHandle;
     use network_core::protocol::ClientOperationCode;
     use network_core::protocol::FLAG_RESPONSE;
     use network_core::protocol::HEADER_SIZE;
@@ -622,10 +624,15 @@ mod tests {
         NetworkCacheDefaults::default()
     }
 
+    fn default_runtime_config_handle() -> NetworkRuntimeConfigHandle {
+        NetworkRuntimeConfigHandle::default()
+    }
+
     #[test]
     fn bind_requires_explicit_disk_id_and_metadata() {
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9000"), 7);
-        let session = DiskSession::new(connection, 7).expect("session should build");
+        let session = DiskSession::new(connection, 7, default_runtime_config_handle())
+            .expect("session should build");
 
         let error = NetworkMedia::bind(
             "",
@@ -643,6 +650,7 @@ mod tests {
         let session = DiskSession::new(
             stage_connection(TransportEndpoint::new("127.0.0.1:9002"), 9),
             9,
+            default_runtime_config_handle(),
         )
         .expect("session should build");
 
@@ -727,7 +735,8 @@ mod tests {
 
         let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
         let media = NetworkMedia::bind(
             "A1b2C3d4E5f6G7h8",
             session,
@@ -792,7 +801,8 @@ mod tests {
 
         let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
         let media = NetworkMedia::bind(
             "A1b2C3d4E5f6G7h8",
             session,
@@ -889,7 +899,8 @@ mod tests {
 
         let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
         let media = NetworkMedia::bind(
             "A1b2C3d4E5f6G7h8",
             session,
@@ -976,7 +987,8 @@ mod tests {
 
         let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
         let media = NetworkMedia::bind(
             "A1b2C3d4E5f6G7h8",
             session,
@@ -1041,7 +1053,8 @@ mod tests {
 
         let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
         let right = DiskSessionAtIo::new(
             session,
             100,
@@ -1103,7 +1116,8 @@ mod tests {
 
         let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
         let right = DiskSessionAtIo::new(
             session,
             100,
@@ -1166,6 +1180,7 @@ mod tests {
         let session_a = DiskSession::new(
             stage_connection(TransportEndpoint::new("127.0.0.1:9000"), 7),
             7,
+            default_runtime_config_handle(),
         )
         .expect("session should build");
         let media_a = NetworkMedia::bind(
@@ -1180,6 +1195,7 @@ mod tests {
         let session_b = DiskSession::new(
             stage_connection(TransportEndpoint::new("127.0.0.1:9001"), 8),
             8,
+            default_runtime_config_handle(),
         )
         .expect("session should build");
         let media_b = NetworkMedia::bind(
@@ -1226,7 +1242,8 @@ mod tests {
 
         let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
         connection.connect().expect("connect should succeed");
-        let session = DiskSession::new(connection.clone(), 77).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+            .expect("session should build");
         let (invalidate_tx, invalidate_rx) = mpsc::channel();
         let media = NetworkMedia::bind(
             "A1b2C3d4E5f6G7h8",
@@ -1256,7 +1273,8 @@ mod tests {
     #[test]
     fn network_media_calls_invalidation_handler_on_session_loss() {
         let connection = stage_connection(TransportEndpoint::new("127.0.0.1:1"), 17);
-        let session = DiskSession::new(connection.clone(), 17).expect("session should build");
+        let session = DiskSession::new(connection.clone(), 17, default_runtime_config_handle())
+            .expect("session should build");
         clear_session(&connection, 17);
 
         let invalidations = Arc::new(std::sync::atomic::AtomicUsize::new(0));

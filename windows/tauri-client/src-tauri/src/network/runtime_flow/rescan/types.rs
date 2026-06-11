@@ -11,6 +11,7 @@ pub(super) struct NetworkRescanTask {
     pub(super) server_addr: String,
     pub(super) remote_disk_id: String,
     pub(super) auth_material: String,
+    pub(super) compression_enabled: bool,
     pub(super) was_mounted: bool,
 }
 

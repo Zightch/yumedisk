@@ -1,7 +1,13 @@
+use network_core::config::NetworkRuntimeConfig;
+
 use crate::api_error::ApiError;
 use crate::backend::disk_service;
 use crate::backend::persistence_service;
 use crate::state::client_state::ClientState;
+use crate::state::disk_runtime::DiskMediaConfig;
+use crate::state::disk_runtime::DiskRuntime;
+use crate::state::disk_runtime::DiskRuntimeSnapshot;
+use crate::state::network_client::NetworkDiskKey;
 use crate::workflow::runtime_rescan;
 
 use super::dto::UpdateDiskRequestDto;
@@ -24,8 +30,20 @@ pub(super) fn update_disk(
             disk_name: request.disk_name,
             auto_mount: request.auto_mount,
             configured_read_only: request.configured_read_only,
+            cache_enabled: request.cache_enabled,
+            compression_enabled: request.compression_enabled,
         },
     )?;
+
+    let live_session_update = disk_catalog
+        .runtime_store()
+        .find_runtime(&updated_state.previous_snapshot.local_disk_id)
+        .and_then(|runtime| {
+            Some((
+                runtime.network_key()?,
+                runtime.network_compression_enabled()?,
+            ))
+        });
 
     if let Err(error) =
         persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())
@@ -40,13 +58,43 @@ pub(super) fn update_disk(
                     Some(updated_state.previous_snapshot.local_disk_id.clone()),
                 )
             })?;
-        runtime.set_user_config(
-            updated_state.previous_snapshot.disk_name,
-            updated_state.previous_snapshot.auto_mount,
-            updated_state.previous_snapshot.configured_read_only,
-        );
+        restore_runtime_from_snapshot(runtime, &updated_state.previous_snapshot);
         return Err(error);
     }
 
+    drop(disk_catalog);
+    if let Some(((server_addr, remote_disk_id), compression_enabled)) = live_session_update {
+        let network_client = state
+            .network_client
+            .lock()
+            .expect("network client mutex should not be poisoned");
+        if let Some(opened_session) =
+            network_client.opened_session(&NetworkDiskKey::new(server_addr, remote_disk_id))
+        {
+            opened_session
+                .session
+                .set_runtime_config(NetworkRuntimeConfig {
+                    compression_enabled,
+                });
+        }
+    }
+
     Ok(())
+}
+
+fn restore_runtime_from_snapshot(runtime: &mut DiskRuntime, snapshot: &DiskRuntimeSnapshot) {
+    runtime.set_user_config(
+        snapshot.disk_name.clone(),
+        snapshot.auto_mount,
+        snapshot.configured_read_only,
+    );
+
+    if let DiskMediaConfig::Network {
+        cache_enabled,
+        compression_enabled,
+        ..
+    } = &snapshot.media
+    {
+        runtime.set_network_options(*cache_enabled, *compression_enabled);
+    }
 }

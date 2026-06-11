@@ -34,6 +34,8 @@ pub enum DiskMediaConfig {
         remote_disk_id: String,
         auth_material: String,
         capacity_bytes: u64,
+        cache_enabled: bool,
+        compression_enabled: bool,
     },
 }
 
@@ -213,6 +215,8 @@ impl DiskRuntime {
         remote_disk_id: String,
         auth_material: String,
         capacity_bytes: u64,
+        cache_enabled: bool,
+        compression_enabled: bool,
         configured_read_only: bool,
         source_read_only: bool,
     ) -> Self {
@@ -230,6 +234,8 @@ impl DiskRuntime {
                 remote_disk_id,
                 auth_material,
                 capacity_bytes,
+                cache_enabled: normalize_network_cache_enabled(cache_enabled, source_read_only),
+                compression_enabled,
             },
             media: None,
         }
@@ -260,6 +266,36 @@ impl DiskRuntime {
 
     pub fn configured_read_only(&self) -> bool {
         self.configured_read_only
+    }
+
+    pub fn network_cache_enabled(&self) -> Option<bool> {
+        match &self.media_config {
+            DiskMediaConfig::Network { cache_enabled, .. } => Some(*cache_enabled),
+            DiskMediaConfig::Memory { .. } | DiskMediaConfig::File { .. } => None,
+        }
+    }
+
+    pub fn network_compression_enabled(&self) -> Option<bool> {
+        match &self.media_config {
+            DiskMediaConfig::Network {
+                compression_enabled,
+                ..
+            } => Some(*compression_enabled),
+            DiskMediaConfig::Memory { .. } | DiskMediaConfig::File { .. } => None,
+        }
+    }
+
+    pub fn set_network_options(&mut self, cache_enabled: bool, compression_enabled: bool) {
+        if let DiskMediaConfig::Network {
+            cache_enabled: current_cache_enabled,
+            compression_enabled: current_compression_enabled,
+            ..
+        } = &mut self.media_config
+        {
+            *current_cache_enabled =
+                normalize_network_cache_enabled(cache_enabled, self.source_read_only);
+            *current_compression_enabled = compression_enabled;
+        }
     }
 
     pub fn source_read_only(&self) -> bool {
@@ -387,10 +423,12 @@ impl DiskRuntime {
     pub fn refresh_network_metadata(&mut self, capacity_bytes: u64, source_read_only: bool) {
         if let DiskMediaConfig::Network {
             capacity_bytes: current_capacity_bytes,
+            cache_enabled,
             ..
         } = &mut self.media_config
         {
             *current_capacity_bytes = capacity_bytes;
+            *cache_enabled = normalize_network_cache_enabled(*cache_enabled, source_read_only);
         }
         self.source_read_only = source_read_only;
     }
@@ -422,4 +460,11 @@ impl DiskRuntime {
             media: self.media_snapshot(),
         }
     }
+}
+
+fn normalize_network_cache_enabled(cache_enabled: bool, source_read_only: bool) -> bool {
+    if source_read_only {
+        return false;
+    }
+    cache_enabled
 }

@@ -5,6 +5,7 @@ use backend_rust::BackendContext;
 use network_core::client::DiskSession;
 use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
+use network_core::config::NetworkRuntimeConfig;
 
 use crate::api_error::ApiError;
 use crate::backend::persistence_service;
@@ -119,8 +120,14 @@ pub fn add_network_draft_item(
         }
     }
 
-    let session =
-        gateway_ops::open_session(Arc::clone(&connection), &auth).map_err(map_open_error)?;
+    let session = gateway_ops::open_session(
+        Arc::clone(&connection),
+        &auth,
+        NetworkRuntimeConfig {
+            compression_enabled: false,
+        },
+    )
+    .map_err(map_open_error)?;
     let metadata =
         match gateway_ops::describe_session(Arc::clone(&connection), session.session_id()) {
             Ok(metadata) => metadata,
@@ -231,6 +238,8 @@ pub fn submit_network_draft(
             item.key.remote_disk_id.clone(),
             item.auth_material.clone(),
             item.metadata.disk_size_bytes,
+            false,
+            false,
             false,
             item.metadata.read_only,
         ));
@@ -447,8 +456,12 @@ mod tests {
         }
 
         fn session(&self, session_id: u64) -> DiskSession {
-            DiskSession::new(Arc::clone(&self.connection), session_id)
-                .expect("session should build")
+            DiskSession::new(
+                Arc::clone(&self.connection),
+                session_id,
+                default_runtime_config_handle(),
+            )
+            .expect("session should build")
         }
 
         fn shutdown(self) {
@@ -502,6 +515,10 @@ mod tests {
         }
     }
 
+    fn default_runtime_config_handle() -> network_core::config::NetworkRuntimeConfigHandle {
+        network_core::config::NetworkRuntimeConfigHandle::default()
+    }
+
     fn build_draft_with_item(
         draft_id: &str,
         server_addr: &str,
@@ -509,8 +526,12 @@ mod tests {
         session_id: u64,
     ) -> (NetworkCreateDraft, DiskSession) {
         let connection = stage_connection(TransportEndpoint::new(server_addr), session_id);
-        let session =
-            DiskSession::new(Arc::clone(&connection), session_id).expect("session should build");
+        let session = DiskSession::new(
+            Arc::clone(&connection),
+            session_id,
+            default_runtime_config_handle(),
+        )
+        .expect("session should build");
         let session_handle = session.clone();
 
         let mut draft =
@@ -604,6 +625,8 @@ mod tests {
                 "claim-mounted".to_string(),
                 1,
                 false,
+                false,
+                false,
                 true,
             );
             existing_runtime.set_mounted(7);
@@ -676,6 +699,8 @@ mod tests {
             "Z9y8X7w6V5u4T3s2".to_string(),
             "claim-existing".to_string(),
             4096,
+            false,
+            false,
             false,
             false,
         ));
@@ -843,7 +868,8 @@ mod tests {
         let mut network_client = NetworkClientState::default();
         let existing_connection = stage_connection(TransportEndpoint::new(&server_addr), 13);
         let existing_session =
-            DiskSession::new(existing_connection, 13).expect("existing session should build");
+            DiskSession::new(existing_connection, 13, default_runtime_config_handle())
+                .expect("existing session should build");
         network_client.insert_opened_session(
             crate::state::network_client::OpenedNetworkDiskSession {
                 key: NetworkDiskKey::new(&server_addr, "existing-ro"),
@@ -895,8 +921,8 @@ mod tests {
         let mut runtime_store = DiskRuntimeStore::default();
         let harness = ConnectedSessionHarness::new(61);
         let live_connection = stage_connection(TransportEndpoint::new(&harness.server_addr), 62);
-        let live_session =
-            DiskSession::new(live_connection, 62).expect("live session should build");
+        let live_session = DiskSession::new(live_connection, 62, default_runtime_config_handle())
+            .expect("live session should build");
 
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
