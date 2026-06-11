@@ -103,11 +103,14 @@ export function useHomeBootstrap() {
     errorText.value = null;
 
     try {
-      const result = await rescanRuntimeDisks();
-      rescanLoading.value = result.running;
+      await rescanRuntimeDisks();
+      const rescanState = await queryRuntimeRescanState();
+      rescanLoading.value = rescanState.running;
 
-      if (options.awaitCompletion !== false && result.running) {
+      if (options.awaitCompletion !== false && rescanState.running) {
         await waitForActiveRescan();
+        const settledState = await queryRuntimeRescanState();
+        rescanLoading.value = settledState.running;
       }
 
       return loadHomeDiskList({
