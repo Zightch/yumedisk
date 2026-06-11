@@ -1,3 +1,4 @@
+mod concurrency;
 mod faults;
 mod hooks;
 mod io;
@@ -7,6 +8,8 @@ mod snapshot;
 mod stress;
 mod temp_dir;
 
+pub use concurrency::TempConcurrencySnapshot;
+pub(crate) use concurrency::TempConcurrencyRecorder;
 pub use faults::{FailureRuleId, IoFailureController, TempFailureController, TempFaultOperation};
 pub use hooks::{GateHook, HookPoint, ManualGateController, StateDumpHook, TestHooks};
 pub use io::{FileBackedAtIo, IoLogEntry, IoOperation, IoTimings, MemoryAtIo, TestAtIo};

@@ -53,7 +53,7 @@ pub(super) enum WorkerAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TempOpKind {
+pub(crate) enum TempOpKind {
     SnapshotWrite,
     Flush,
 }

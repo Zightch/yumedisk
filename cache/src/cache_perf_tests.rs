@@ -276,3 +276,49 @@ fn perf_p4_temp_slot_wait_does_not_block_resident_hit() {
     cache.flush_and_wait(Duration::from_secs(2)).unwrap();
     assert_quiesced_invariants(cache.as_ref(), &config, Duration::from_secs(2));
 }
+
+#[test]
+fn perf_p5_multi_flight_temp_flush_reaches_concurrency() {
+    let temp_dir = TestTempDir::with_prefix("cache-perf-p5");
+    let temp_slots = 4usize;
+    let block_count = 8usize;
+    let storage_len = BLOCK_SIZE as usize * block_count;
+    let write_delay = Duration::from_millis(50);
+    let right = MemoryAtIo::with_timings(
+        BLOCK_SIZE,
+        test_bytes(storage_len),
+        IoTimings {
+            read_delay: Duration::ZERO,
+            write_delay,
+        },
+    );
+    let config = perf_config(&temp_dir, 2, 2, Duration::from_millis(1), temp_slots);
+    let cache = Cache::new(config.clone(), right).unwrap();
+
+    let scope = PerfScope::start(&cache);
+    for block_index in 0..block_count {
+        let offset = block_index as u64 * BLOCK_SIZE as u64;
+        let data = vec![0xB0 + block_index as u8; BLOCK_SIZE as usize];
+        cache.write_locked(offset, &data).unwrap();
+    }
+    cache.flush_and_wait(Duration::from_secs(5)).unwrap();
+    let report = scope.finish(&cache, 0, BLOCK_SIZE as usize * block_count);
+
+    assert!(
+        report.peak_temp_in_flight >= 2,
+        "expected peak_temp_in_flight >= 2, got {}. report={report:?}",
+        report.peak_temp_in_flight,
+    );
+    assert!(
+        report.peak_temp_live >= 2,
+        "expected peak_temp_live >= 2, got {}",
+        report.peak_temp_live,
+    );
+    assert!(
+        report.temp_flush_completions >= block_count - config.fifo_capacity_blocks - config.lru_capacity_blocks,
+        "expected flush completions >= spilled block count, got {}",
+        report.temp_flush_completions,
+    );
+
+    assert_quiesced_invariants(&cache, &config, Duration::from_secs(1));
+}

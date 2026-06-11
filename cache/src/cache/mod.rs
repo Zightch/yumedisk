@@ -4,13 +4,15 @@ mod state;
 mod tests;
 mod worker;
 
+pub(crate) use self::state::TempOpKind;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use self::state::{
-    CacheState, PrepareInsertResult, ReadBlockAction, ResidentTemp, SpilledDirty, TempOpKind,
+    CacheState, PrepareInsertResult, ReadBlockAction, ResidentTemp, SpilledDirty,
     TempWriteReservation, WaitReason, WriteBlockAction,
 };
 use crate::block::{BlockLayout, TouchedBlock};
@@ -20,8 +22,8 @@ use crate::resident::{LoadState, QueueRef, TwoQueueResident};
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{
-    CacheSnapshot, HookPoint, SpilledDirtySnapshot, TempFailureController, TempIoLogEntry,
-    TempIoStats, TestHooks, WaitKind, WaitStatsSnapshot,
+    CacheSnapshot, HookPoint, SpilledDirtySnapshot, TempConcurrencySnapshot,
+    TempFailureController, TempIoLogEntry, TempIoStats, TestHooks, WaitKind, WaitStatsSnapshot,
 };
 use crate::{AtIo, CacheConfig, CacheError};
 
@@ -97,6 +99,8 @@ impl<R: AtIo + 'static> Cache<R> {
             Arc::clone(&right),
             #[cfg(any(test, feature = "test-hooks"))]
             deps.hooks().clone(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            deps.temp_concurrency().clone(),
         );
         Ok(Self {
             deps,
@@ -265,6 +269,16 @@ impl<R: AtIo + 'static> Cache<R> {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn wait_stats_snapshot(&self) -> WaitStatsSnapshot {
         self.deps.waits().snapshot()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn temp_concurrency_snapshot(&self) -> TempConcurrencySnapshot {
+        self.deps.temp_concurrency().snapshot()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn reset_temp_concurrency(&self) {
+        self.deps.temp_concurrency().reset();
     }
 
     #[cfg(test)]
@@ -694,6 +708,15 @@ impl<R: AtIo + 'static> Cache<R> {
                 .active_temp_ops
                 .insert(victim_block_index, TempOpKind::SnapshotWrite);
             debug_assert!(replaced.is_none());
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                self.deps
+                    .temp_concurrency()
+                    .record_in_flight(state.temp_in_flight_count());
+                self.deps
+                    .temp_concurrency()
+                    .record_live(state.temp_live_count());
+            }
             return Ok(PrepareInsertResult::WriteDirtyVictimSnapshot(
                 TempWriteReservation {
                     block_index: victim_block_index,
@@ -779,6 +802,18 @@ impl<R: AtIo + 'static> Cache<R> {
         let removed = state.active_temp_ops.remove(&reservation.block_index);
         debug_assert_eq!(removed, Some(TempOpKind::SnapshotWrite));
         if !write_succeeded {
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                self.deps
+                    .temp_concurrency()
+                    .record_completion(TempOpKind::SnapshotWrite);
+                self.deps
+                    .temp_concurrency()
+                    .record_in_flight(state.temp_in_flight_count());
+                self.deps
+                    .temp_concurrency()
+                    .record_live(state.temp_live_count());
+            }
             return Ok(());
         }
 
@@ -799,6 +834,19 @@ impl<R: AtIo + 'static> Cache<R> {
             return Err(CacheError::InvariantViolation(
                 "spilled dirty block already exists during spill finalize",
             ));
+        }
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.deps
+                .temp_concurrency()
+                .record_completion(TempOpKind::SnapshotWrite);
+            self.deps
+                .temp_concurrency()
+                .record_in_flight(state.temp_in_flight_count());
+            self.deps
+                .temp_concurrency()
+                .record_live(state.temp_live_count());
         }
 
         Ok(())

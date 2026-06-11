@@ -182,6 +182,10 @@ pub struct PerfReport {
     pub temp_read_bytes: usize,
     pub temp_write_bytes: usize,
     pub peak_right_in_flight: usize,
+    pub peak_temp_in_flight: usize,
+    pub peak_temp_live: usize,
+    pub temp_snapshot_write_completions: usize,
+    pub temp_flush_completions: usize,
     pub wait_generic_count: usize,
     pub wait_temp_slot_count: usize,
     pub wait_spilled_dirty_flush_count: usize,
@@ -230,6 +234,7 @@ impl PerfScope {
         let _ = cache.right().take_log();
         cache.right().reset_peak_in_flight_count();
         let _ = cache.take_temp_io_log();
+        cache.reset_temp_concurrency();
         Self {
             started_at: Instant::now(),
             wait_start: cache.wait_stats_snapshot(),
@@ -249,6 +254,7 @@ impl PerfScope {
         let right_log = cache.right().take_log();
         let temp_log = cache.take_temp_io_log();
         let wait_delta = cache.wait_stats_snapshot().delta_since(&self.wait_start);
+        let temp_concurrency = cache.temp_concurrency_snapshot();
 
         let (right_read_ops, right_write_ops, right_read_bytes, right_write_bytes) =
             aggregate_right_io(&right_log);
@@ -269,6 +275,10 @@ impl PerfScope {
             temp_read_bytes,
             temp_write_bytes,
             peak_right_in_flight: cache.right().peak_in_flight_count(),
+            peak_temp_in_flight: temp_concurrency.peak_in_flight,
+            peak_temp_live: temp_concurrency.peak_live,
+            temp_snapshot_write_completions: temp_concurrency.snapshot_write_completions,
+            temp_flush_completions: temp_concurrency.flush_completions,
             wait_generic_count: wait_delta.generic_count,
             wait_temp_slot_count: wait_delta.temp_slot_count,
             wait_spilled_dirty_flush_count: wait_delta.spilled_dirty_flush_count,

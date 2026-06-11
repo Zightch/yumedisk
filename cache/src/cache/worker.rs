@@ -7,7 +7,7 @@ use super::state::{CacheState, ResidentTemp, TempOpKind, TempWriteReservation, W
 use crate::block::BlockLayout;
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
-use crate::test_support::{HookPoint, TestHooks};
+use crate::test_support::{HookPoint, TempConcurrencyRecorder, TestHooks};
 use crate::{AtIo, CacheConfig, CacheError};
 
 impl<R: AtIo + 'static> Cache<R> {
@@ -19,6 +19,7 @@ impl<R: AtIo + 'static> Cache<R> {
         temp: TempStore,
         right: Arc<R>,
         #[cfg(any(test, feature = "test-hooks"))] hooks: TestHooks,
+        #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: TempConcurrencyRecorder,
     ) -> Vec<JoinHandle<()>> {
         (0..config.temp_slots)
             .map(|worker_index| {
@@ -30,6 +31,8 @@ impl<R: AtIo + 'static> Cache<R> {
                 let right = Arc::clone(&right);
                 #[cfg(any(test, feature = "test-hooks"))]
                 let hooks = hooks.clone();
+                #[cfg(any(test, feature = "test-hooks"))]
+                let temp_concurrency = temp_concurrency.clone();
                 thread::Builder::new()
                     .name(format!("cache-flush-worker-{worker_index}"))
                     .spawn(move || {
@@ -42,6 +45,8 @@ impl<R: AtIo + 'static> Cache<R> {
                             right,
                             #[cfg(any(test, feature = "test-hooks"))]
                             hooks,
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            temp_concurrency,
                         );
                     })
                     .expect("cache flush worker thread must start")
@@ -57,6 +62,7 @@ impl<R: AtIo + 'static> Cache<R> {
         temp: TempStore,
         right: Arc<R>,
         #[cfg(any(test, feature = "test-hooks"))] hooks: TestHooks,
+        #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: TempConcurrencyRecorder,
     ) {
         let wait_duration = Self::worker_wait_duration(config.dirty_scan_interval);
         let mut scan_due = false;
@@ -73,6 +79,12 @@ impl<R: AtIo + 'static> Cache<R> {
                             Self::select_worker_action(&config, &layout, &mut state_guard)
                                 .expect("cache worker planning must preserve invariants")
                         {
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            {
+                                temp_concurrency
+                                    .record_in_flight(state_guard.temp_in_flight_count());
+                                temp_concurrency.record_live(state_guard.temp_live_count());
+                            }
                             break action;
                         }
                         if state_guard.force_flush_requested {
@@ -99,6 +111,8 @@ impl<R: AtIo + 'static> Cache<R> {
                         &state_changed,
                         &temp,
                         reservation,
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        &temp_concurrency,
                     )
                     .expect("cache worker snapshot write must preserve invariants");
                 }
@@ -116,6 +130,8 @@ impl<R: AtIo + 'static> Cache<R> {
                         block_base,
                         #[cfg(any(test, feature = "test-hooks"))]
                         &hooks,
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        &temp_concurrency,
                     )
                     .expect("cache worker temp flush must preserve invariants");
                 }
@@ -261,6 +277,7 @@ impl<R: AtIo + 'static> Cache<R> {
         state_changed: &Arc<Condvar>,
         temp: &TempStore,
         reservation: TempWriteReservation,
+        #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
     ) -> Result<(), CacheError> {
         let write_result = temp.write_block(reservation.block_index, &reservation.data);
 
@@ -274,6 +291,13 @@ impl<R: AtIo + 'static> Cache<R> {
             state_guard
                 .resident_temp
                 .insert(reservation.block_index, ResidentTemp);
+        }
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            temp_concurrency.record_completion(TempOpKind::SnapshotWrite);
+            temp_concurrency.record_in_flight(state_guard.temp_in_flight_count());
+            temp_concurrency.record_live(state_guard.temp_live_count());
         }
 
         drop(state_guard);
@@ -290,6 +314,7 @@ impl<R: AtIo + 'static> Cache<R> {
         block_index: u64,
         block_base: u64,
         #[cfg(any(test, feature = "test-hooks"))] hooks: &TestHooks,
+        #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
     ) -> Result<(), CacheError> {
         let mut temp_buffer = vec![0u8; layout.block_size_usize()?];
         let read_result = temp.read_block(block_index, &mut temp_buffer);
@@ -305,6 +330,13 @@ impl<R: AtIo + 'static> Cache<R> {
                 return Err(CacheError::InvariantViolation(
                     "temp read failed for block missing from resident_temp and spilled tables",
                 ));
+            }
+
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                temp_concurrency.record_completion(TempOpKind::Flush);
+                temp_concurrency.record_in_flight(state_guard.temp_in_flight_count());
+                temp_concurrency.record_live(state_guard.temp_live_count());
             }
 
             drop(state_guard);
@@ -328,11 +360,25 @@ impl<R: AtIo + 'static> Cache<R> {
         let removed = state_guard.active_temp_ops.remove(&block_index);
         debug_assert_eq!(removed, Some(TempOpKind::Flush));
         if flush_result.is_err() {
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                temp_concurrency.record_completion(TempOpKind::Flush);
+                temp_concurrency.record_in_flight(state_guard.temp_in_flight_count());
+                temp_concurrency.record_live(state_guard.temp_live_count());
+            }
+
             drop(state_guard);
             state_changed.notify_all();
             return Ok(());
         }
         Self::finish_flush_success(&mut state_guard, block_index)?;
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            temp_concurrency.record_completion(TempOpKind::Flush);
+            temp_concurrency.record_in_flight(state_guard.temp_in_flight_count());
+            temp_concurrency.record_live(state_guard.temp_live_count());
+        }
 
         drop(state_guard);
         state_changed.notify_all();
