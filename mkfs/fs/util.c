@@ -1,35 +1,10 @@
+#include "fs.h"
+
 #include "util.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-const char* mkfs_status_string(mkfs_status status) {
-    switch (status) {
-    case MKFS_STATUS_OK:
-        return "ok";
-    case MKFS_STATUS_USAGE:
-        return "usage";
-    case MKFS_STATUS_INVALID_ARGUMENT:
-        return "invalid-argument";
-    case MKFS_STATUS_NOT_FOUND:
-        return "not-found";
-    case MKFS_STATUS_ALREADY_EXISTS:
-        return "already-exists";
-    case MKFS_STATUS_IO_ERROR:
-        return "io-error";
-    case MKFS_STATUS_UNSUPPORTED:
-        return "unsupported";
-    case MKFS_STATUS_LAYOUT_ERROR:
-        return "layout-error";
-    case MKFS_STATUS_NO_MEMORY:
-        return "no-memory";
-    case MKFS_STATUS_NOT_IMPLEMENTED:
-        return "not-implemented";
-    default:
-        return "unknown";
-    }
-}
 
 const char* mkfs_fs_name(mkfs_fs_kind fs_kind) {
     switch (fs_kind) {
@@ -107,9 +82,11 @@ uint32_t mkfs_crc32(const void* data, size_t length) {
 
     if (!initialized) {
         uint32_t i;
+
         for (i = 0U; i < 256U; ++i) {
             uint32_t value = i;
             uint32_t bit;
+
             for (bit = 0U; bit < 8U; ++bit) {
                 value = (value & 1U) ? (0xEDB88320UL ^ (value >> 1U)) : (value >> 1U);
             }
@@ -143,6 +120,7 @@ void mkfs_fill_random_bytes(void* data, size_t length) {
 
 uint32_t mkfs_make_volume_serial(void) {
     uint32_t serial = 0U;
+
     mkfs_fill_random_bytes(&serial, sizeof(serial));
     return serial;
 }

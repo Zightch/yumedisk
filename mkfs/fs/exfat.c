@@ -1,5 +1,5 @@
-#include "backend.h"
-#include "io.h"
+#include "formatter.h"
+
 #include "util.h"
 
 #include <stdlib.h>
@@ -267,6 +267,7 @@ static void build_extended_boot_sector(const mkfs_options* options, uint8_t* sec
 
 static void write_checksum_sector(const mkfs_options* options, uint8_t* sector, uint32_t checksum) {
     uint32_t offset;
+
     memset(sector, 0, options->sector_size);
     for (offset = 0U; (offset + 4U) <= options->sector_size; offset += 4U) {
         mkfs_store_le32(sector + offset, checksum);
@@ -275,6 +276,7 @@ static void write_checksum_sector(const mkfs_options* options, uint8_t* sector, 
 
 static void mark_cluster_allocated(uint8_t* bitmap, uint32_t cluster_index) {
     uint32_t zero_based = cluster_index - 2U;
+
     bitmap[zero_based / 8U] |= (uint8_t)(1U << (zero_based % 8U));
 }
 
@@ -282,7 +284,7 @@ static void set_fat_chain_entry(uint8_t* fat, uint32_t cluster, uint32_t value) 
     mkfs_store_le32(fat + ((size_t)cluster * 4U), value);
 }
 
-mkfs_status mkfs_format_exfat(mkfs_file* file, const mkfs_options* options, const mkfs_layout* layout) {
+mkfs_status mkfs_format_exfat(mkfs_media* media, const mkfs_options* options, const mkfs_layout* layout) {
     exfat_plan plan;
     uint8_t* upcase_table = NULL;
     uint64_t upcase_length = 0U;
@@ -340,11 +342,13 @@ mkfs_status mkfs_format_exfat(mkfs_file* file, const mkfs_options* options, cons
     for (cluster = 0U; cluster < plan.bitmap_cluster_count; ++cluster) {
         uint32_t cluster_index = plan.bitmap_first_cluster + cluster;
         uint32_t value = (cluster + 1U < plan.bitmap_cluster_count) ? (cluster_index + 1U) : 0xFFFFFFFFUL;
+
         set_fat_chain_entry(fat_prefix, cluster_index, value);
     }
     for (cluster = 0U; cluster < plan.upcase_cluster_count; ++cluster) {
         uint32_t cluster_index = plan.upcase_first_cluster + cluster;
         uint32_t value = (cluster + 1U < plan.upcase_cluster_count) ? (cluster_index + 1U) : 0xFFFFFFFFUL;
+
         set_fat_chain_entry(fat_prefix, cluster_index, value);
     }
     set_fat_chain_entry(fat_prefix, plan.root_first_cluster, 0xFFFFFFFFUL);
@@ -363,13 +367,13 @@ mkfs_status mkfs_format_exfat(mkfs_file* file, const mkfs_options* options, cons
     mkfs_store_le32(root_dir + 52U, plan.upcase_first_cluster);
     mkfs_store_le64(root_dir + 56U, upcase_length);
 
-    status = mkfs_file_write_at(file, layout->partition_offset_bytes, boot_region, 24U * (size_t)options->sector_size);
+    status = mkfs_media_write_at(media, layout->partition_offset_bytes, boot_region, 24U * (size_t)options->sector_size);
     if (status != MKFS_STATUS_OK) {
         goto cleanup;
     }
 
-    status = mkfs_file_zero_range(
-        file,
+    status = mkfs_media_zero_range(
+        media,
         layout->partition_offset_bytes + ((uint64_t)plan.fat_offset * (uint64_t)options->sector_size),
         (uint64_t)plan.fat_length * (uint64_t)options->sector_size
     );
@@ -377,8 +381,8 @@ mkfs_status mkfs_format_exfat(mkfs_file* file, const mkfs_options* options, cons
         goto cleanup;
     }
 
-    status = mkfs_file_write_at(
-        file,
+    status = mkfs_media_write_at(
+        media,
         layout->partition_offset_bytes + ((uint64_t)plan.fat_offset * (uint64_t)options->sector_size),
         fat_prefix,
         (size_t)mkfs_align_up_u64(((uint64_t)plan.root_first_cluster + 1ULL) * 4ULL, (uint64_t)options->sector_size)
@@ -397,29 +401,29 @@ mkfs_status mkfs_format_exfat(mkfs_file* file, const mkfs_options* options, cons
         + ((uint64_t)plan.cluster_heap_offset * (uint64_t)options->sector_size)
         + ((uint64_t)(plan.root_first_cluster - 2U) * cluster_bytes);
 
-    status = mkfs_file_zero_range(file, bitmap_offset, (uint64_t)plan.bitmap_cluster_count * cluster_bytes);
+    status = mkfs_media_zero_range(media, bitmap_offset, (uint64_t)plan.bitmap_cluster_count * cluster_bytes);
     if (status != MKFS_STATUS_OK) {
         goto cleanup;
     }
-    status = mkfs_file_write_at(file, bitmap_offset, bitmap, (size_t)mkfs_align_up_u64(plan.bitmap_length_bytes, cluster_bytes));
-    if (status != MKFS_STATUS_OK) {
-        goto cleanup;
-    }
-
-    status = mkfs_file_zero_range(file, upcase_offset, (uint64_t)plan.upcase_cluster_count * cluster_bytes);
-    if (status != MKFS_STATUS_OK) {
-        goto cleanup;
-    }
-    status = mkfs_file_write_at(file, upcase_offset, upcase_table, (size_t)upcase_length);
+    status = mkfs_media_write_at(media, bitmap_offset, bitmap, (size_t)mkfs_align_up_u64(plan.bitmap_length_bytes, cluster_bytes));
     if (status != MKFS_STATUS_OK) {
         goto cleanup;
     }
 
-    status = mkfs_file_zero_range(file, root_offset, cluster_bytes);
+    status = mkfs_media_zero_range(media, upcase_offset, (uint64_t)plan.upcase_cluster_count * cluster_bytes);
     if (status != MKFS_STATUS_OK) {
         goto cleanup;
     }
-    status = mkfs_file_write_at(file, root_offset, root_dir, (size_t)cluster_bytes);
+    status = mkfs_media_write_at(media, upcase_offset, upcase_table, (size_t)upcase_length);
+    if (status != MKFS_STATUS_OK) {
+        goto cleanup;
+    }
+
+    status = mkfs_media_zero_range(media, root_offset, cluster_bytes);
+    if (status != MKFS_STATUS_OK) {
+        goto cleanup;
+    }
+    status = mkfs_media_write_at(media, root_offset, root_dir, (size_t)cluster_bytes);
 
 cleanup:
     free(upcase_table);

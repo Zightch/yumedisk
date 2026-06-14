@@ -1,5 +1,4 @@
 #include "cli.h"
-#include "util.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -14,6 +13,10 @@ static int strings_equal_ignore_case(const char* lhs, const char* rhs) {
         ++rhs;
     }
     return (*lhs == '\0') && (*rhs == '\0');
+}
+
+static int is_power_of_two_u32(uint32_t value) {
+    return (value != 0U) && ((value & (value - 1U)) == 0U);
 }
 
 static mkfs_status parse_u32(const char* text, uint32_t* value) {
@@ -99,7 +102,7 @@ static mkfs_status validate_options(const mkfs_options* options) {
     if (options->partition_kind == MKFS_PARTITION_INVALID) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
-    if ((!mkfs_is_power_of_two_u32(options->sector_size)) || (options->sector_size < 512U) || (options->sector_size > 4096U)) {
+    if ((!is_power_of_two_u32(options->sector_size)) || (options->sector_size < 512U) || (options->sector_size > 4096U)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
     if (options->align_sectors == 0U) {

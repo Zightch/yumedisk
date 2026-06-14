@@ -17,11 +17,20 @@
 
 - 已落地：
   - CLI 参数解析
-  - 大文件随机访问兼容层
-  - GPT / MBR 分区表写入
-  - FAT16 / FAT32 / exFAT 快速格式化
+  - `backend/` 大文件随机访问兼容层
+  - `fs/` GPT / MBR 分区表写入
+  - `fs/` FAT16 / FAT32 / exFAT 快速格式化
 - 已预留后端：
-  - NTFS
+  - `fs/` NTFS
+
+目录：
+
+```text
+mkfs/
+  backend/  统一字节级 IO 接口与 raw file 兼容层
+  fs/       分区布局、分区表和具体文件系统格式化逻辑
+  cmd/      命令行参数解析与程序入口
+```
 
 构建：
 

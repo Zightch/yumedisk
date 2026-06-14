@@ -1,0 +1,21 @@
+add_library(
+    mkfs-backend
+    STATIC
+    raw_file.c
+)
+
+target_include_directories(
+    mkfs-backend
+    PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+set_target_properties(
+    mkfs-backend
+    PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+
+mkfs_apply_common_settings(mkfs-backend)

@@ -1,7 +1,10 @@
 #ifndef YUMEDISK_MKFS_UTIL_H
 #define YUMEDISK_MKFS_UTIL_H
 
-#include "mkfs.h"
+#include "types.h"
+
+#include <stddef.h>
+#include <stdint.h>
 
 #define MKFS_ARRAY_COUNT(values) (sizeof(values) / sizeof((values)[0]))
 

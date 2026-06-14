@@ -1,5 +1,5 @@
-#include "backend.h"
-#include "io.h"
+#include "formatter.h"
+
 #include "util.h"
 
 #include <string.h>
@@ -19,11 +19,11 @@ typedef struct fat_plan {
 } fat_plan;
 
 static mkfs_status write_sector(
-    mkfs_file* file,
+    mkfs_media* media,
     const mkfs_options* options,
     uint64_t sector_lba,
     const void* data) {
-    return mkfs_file_write_at(file, sector_lba * (uint64_t)options->sector_size, data, options->sector_size);
+    return mkfs_media_write_at(media, sector_lba * (uint64_t)options->sector_size, data, options->sector_size);
 }
 
 static mkfs_status choose_fat_plan(
@@ -126,8 +126,6 @@ static mkfs_status choose_fat_plan(
                     return MKFS_STATUS_OK;
                 }
             }
-
-            break;
         }
     }
 
@@ -138,89 +136,92 @@ static void build_common_boot_sector(
     const mkfs_options* options,
     const mkfs_layout* layout,
     const fat_plan* plan,
+    uint8_t media_type,
     uint8_t* sector) {
     memset(sector, 0, options->sector_size);
     sector[0] = 0xEBU;
     sector[1] = 0x3CU;
     sector[2] = 0x90U;
-    memcpy(sector + 3U, "MSWIN4.1", 8U);
+    memcpy(sector + 3U, "MSDOS5.0", 8U);
     mkfs_store_le16(sector + 11U, (uint16_t)options->sector_size);
     sector[13] = plan->sectors_per_cluster;
     mkfs_store_le16(sector + 14U, plan->reserved_sectors);
     sector[16] = plan->number_of_fats;
     mkfs_store_le16(sector + 17U, plan->root_entry_count);
-    if (plan->total_sectors < 65536U) {
+    if (plan->total_sectors < 0x10000U) {
         mkfs_store_le16(sector + 19U, (uint16_t)plan->total_sectors);
     } else {
         mkfs_store_le16(sector + 19U, 0U);
         mkfs_store_le32(sector + 32U, plan->total_sectors);
     }
-    sector[21] = 0xF8U;
+    sector[21] = media_type;
     mkfs_store_le16(sector + 24U, 63U);
     mkfs_store_le16(sector + 26U, 255U);
     mkfs_store_le32(sector + 28U, plan->hidden_sectors);
+    sector[510] = 0x55U;
+    sector[511] = 0xAAU;
     (void)layout;
 }
 
-static mkfs_status format_fat16(mkfs_file* file, const mkfs_options* options, const mkfs_layout* layout) {
+static mkfs_status format_fat16(mkfs_media* media, const mkfs_options* options, const mkfs_layout* layout) {
     fat_plan plan;
     uint8_t sector[4096];
-    uint64_t partition_lba = layout->partition_first_lba;
-    uint64_t fat_region_lba;
+    uint8_t fat_head[4096];
+    uint64_t fat0_lba;
+    uint64_t fat1_lba;
     uint64_t root_dir_lba;
     uint64_t root_dir_bytes;
     mkfs_status status;
-    uint8_t fat_head[4096];
-    uint8_t zero_sector[4096];
-    uint32_t fat_index;
 
     if (options->sector_size > sizeof(sector)) {
         return MKFS_STATUS_LAYOUT_ERROR;
     }
+
     status = choose_fat_plan(options, layout, 16, &plan);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    build_common_boot_sector(options, layout, &plan, sector);
+    build_common_boot_sector(options, layout, &plan, 0xF8U, sector);
     mkfs_store_le16(sector + 22U, (uint16_t)plan.fat_sectors);
     sector[36] = 0x80U;
     sector[38] = 0x29U;
     mkfs_store_le32(sector + 39U, mkfs_make_volume_serial());
     mkfs_set_ascii_field(sector + 43U, 11U, "NO NAME", ' ');
     memcpy(sector + 54U, "FAT16   ", 8U);
-    sector[510] = 0x55U;
-    sector[511] = 0xAAU;
 
-    memset(zero_sector, 0, sizeof(zero_sector));
     memset(fat_head, 0, sizeof(fat_head));
     mkfs_store_le16(fat_head + 0U, 0xFFF8U);
     mkfs_store_le16(fat_head + 2U, 0xFFFFU);
 
-    status = mkfs_file_zero_range(file, layout->partition_offset_bytes, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size);
-    if (status != MKFS_STATUS_OK) {
-        return status;
-    }
-    status = write_sector(file, options, partition_lba, sector);
+    status = mkfs_media_zero_range(media, layout->partition_offset_bytes, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    fat_region_lba = partition_lba + plan.reserved_sectors;
-    for (fat_index = 0U; fat_index < plan.number_of_fats; ++fat_index) {
-        status = write_sector(file, options, fat_region_lba + ((uint64_t)fat_index * plan.fat_sectors), fat_head);
-        if (status != MKFS_STATUS_OK) {
-            return status;
-        }
+    status = write_sector(media, options, layout->partition_first_lba, sector);
+    if (status != MKFS_STATUS_OK) {
+        return status;
     }
 
-    root_dir_lba = fat_region_lba + ((uint64_t)plan.number_of_fats * plan.fat_sectors);
+    fat0_lba = layout->partition_first_lba + plan.reserved_sectors;
+    fat1_lba = fat0_lba + plan.fat_sectors;
+    status = write_sector(media, options, fat0_lba, fat_head);
+    if (status != MKFS_STATUS_OK) {
+        return status;
+    }
+    status = write_sector(media, options, fat1_lba, fat_head);
+    if (status != MKFS_STATUS_OK) {
+        return status;
+    }
+
+    root_dir_lba = fat1_lba + plan.fat_sectors;
     root_dir_bytes = (uint64_t)plan.root_dir_sectors * (uint64_t)options->sector_size;
-    return mkfs_file_zero_range(file, root_dir_lba * (uint64_t)options->sector_size, root_dir_bytes);
+    return mkfs_media_zero_range(media, root_dir_lba * (uint64_t)options->sector_size, root_dir_bytes);
 }
 
-static void build_fsinfo_sector(uint8_t* sector, uint32_t free_clusters) {
-    memset(sector, 0, 4096U);
+static void write_fsinfo_sector(const mkfs_options* options, uint32_t free_clusters, uint8_t* sector) {
+    memset(sector, 0, options->sector_size);
     mkfs_store_le32(sector + 0U, 0x41615252UL);
     mkfs_store_le32(sector + 484U, 0x61417272UL);
     mkfs_store_le32(sector + 488U, free_clusters);
@@ -229,28 +230,27 @@ static void build_fsinfo_sector(uint8_t* sector, uint32_t free_clusters) {
     sector[511] = 0xAAU;
 }
 
-static mkfs_status format_fat32(mkfs_file* file, const mkfs_options* options, const mkfs_layout* layout) {
+static mkfs_status format_fat32(mkfs_media* media, const mkfs_options* options, const mkfs_layout* layout) {
     fat_plan plan;
     uint8_t boot_sector[4096];
-    uint8_t fsinfo_sector[4096];
+    uint8_t info_sector[4096];
     uint8_t fat_head[4096];
-    mkfs_status status;
-    uint64_t partition_lba = layout->partition_first_lba;
-    uint64_t fat_region_lba;
-    uint32_t fat_index;
+    uint64_t fat0_lba;
+    uint64_t fat1_lba;
     uint64_t root_dir_offset;
     uint64_t root_dir_length;
-    uint32_t free_clusters;
+    mkfs_status status;
 
     if (options->sector_size > sizeof(boot_sector)) {
         return MKFS_STATUS_LAYOUT_ERROR;
     }
+
     status = choose_fat_plan(options, layout, 32, &plan);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    build_common_boot_sector(options, layout, &plan, boot_sector);
+    build_common_boot_sector(options, layout, &plan, 0xF8U, boot_sector);
     mkfs_store_le16(boot_sector + 22U, 0U);
     mkfs_store_le32(boot_sector + 36U, plan.fat_sectors);
     mkfs_store_le16(boot_sector + 40U, 0U);
@@ -263,55 +263,56 @@ static mkfs_status format_fat32(mkfs_file* file, const mkfs_options* options, co
     mkfs_store_le32(boot_sector + 67U, mkfs_make_volume_serial());
     mkfs_set_ascii_field(boot_sector + 71U, 11U, "NO NAME", ' ');
     memcpy(boot_sector + 82U, "FAT32   ", 8U);
-    boot_sector[510] = 0x55U;
-    boot_sector[511] = 0xAAU;
 
-    free_clusters = (plan.cluster_count > 0U) ? (plan.cluster_count - 1U) : 0U;
-    build_fsinfo_sector(fsinfo_sector, free_clusters);
+    write_fsinfo_sector(options, plan.cluster_count - 1U, info_sector);
 
     memset(fat_head, 0, sizeof(fat_head));
     mkfs_store_le32(fat_head + 0U, 0x0FFFFFF8UL);
     mkfs_store_le32(fat_head + 4U, 0x0FFFFFFFUL);
     mkfs_store_le32(fat_head + 8U, 0x0FFFFFFFUL);
 
-    status = mkfs_file_zero_range(file, layout->partition_offset_bytes, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size);
-    if (status != MKFS_STATUS_OK) {
-        return status;
-    }
-    status = write_sector(file, options, partition_lba, boot_sector);
-    if (status != MKFS_STATUS_OK) {
-        return status;
-    }
-    status = write_sector(file, options, partition_lba + 1U, fsinfo_sector);
-    if (status != MKFS_STATUS_OK) {
-        return status;
-    }
-    status = write_sector(file, options, partition_lba + 6U, boot_sector);
-    if (status != MKFS_STATUS_OK) {
-        return status;
-    }
-    status = write_sector(file, options, partition_lba + 7U, fsinfo_sector);
+    status = mkfs_media_zero_range(media, layout->partition_offset_bytes, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    fat_region_lba = partition_lba + plan.reserved_sectors;
-    for (fat_index = 0U; fat_index < plan.number_of_fats; ++fat_index) {
-        status = write_sector(file, options, fat_region_lba + ((uint64_t)fat_index * plan.fat_sectors), fat_head);
-        if (status != MKFS_STATUS_OK) {
-            return status;
-        }
+    status = write_sector(media, options, layout->partition_first_lba, boot_sector);
+    if (status != MKFS_STATUS_OK) {
+        return status;
+    }
+    status = write_sector(media, options, layout->partition_first_lba + 1U, info_sector);
+    if (status != MKFS_STATUS_OK) {
+        return status;
+    }
+    status = write_sector(media, options, layout->partition_first_lba + 6U, boot_sector);
+    if (status != MKFS_STATUS_OK) {
+        return status;
+    }
+    status = write_sector(media, options, layout->partition_first_lba + 7U, info_sector);
+    if (status != MKFS_STATUS_OK) {
+        return status;
+    }
+
+    fat0_lba = layout->partition_first_lba + plan.reserved_sectors;
+    fat1_lba = fat0_lba + plan.fat_sectors;
+    status = write_sector(media, options, fat0_lba, fat_head);
+    if (status != MKFS_STATUS_OK) {
+        return status;
+    }
+    status = write_sector(media, options, fat1_lba, fat_head);
+    if (status != MKFS_STATUS_OK) {
+        return status;
     }
 
     root_dir_offset = layout->partition_offset_bytes + ((uint64_t)plan.data_first_sector * (uint64_t)options->sector_size);
     root_dir_length = (uint64_t)plan.sectors_per_cluster * (uint64_t)options->sector_size;
-    return mkfs_file_zero_range(file, root_dir_offset, root_dir_length);
+    return mkfs_media_zero_range(media, root_dir_offset, root_dir_length);
 }
 
-mkfs_status mkfs_format_fat16(mkfs_file* file, const mkfs_options* options, const mkfs_layout* layout) {
-    return format_fat16(file, options, layout);
+mkfs_status mkfs_format_fat16(mkfs_media* media, const mkfs_options* options, const mkfs_layout* layout) {
+    return format_fat16(media, options, layout);
 }
 
-mkfs_status mkfs_format_fat32(mkfs_file* file, const mkfs_options* options, const mkfs_layout* layout) {
-    return format_fat32(file, options, layout);
+mkfs_status mkfs_format_fat32(mkfs_media* media, const mkfs_options* options, const mkfs_layout* layout) {
+    return format_fat32(media, options, layout);
 }

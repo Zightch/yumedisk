@@ -1,10 +1,17 @@
 #include "layout.h"
+
 #include "util.h"
 
 #include <string.h>
 
 static mkfs_status build_gpt_layout(const mkfs_options* options, uint64_t file_size_bytes, mkfs_layout* layout) {
     uint64_t total_sectors = file_size_bytes / (uint64_t)options->sector_size;
+    uint32_t gpt_entry_count = 128U;
+    uint32_t gpt_entry_size = 128U;
+    uint32_t gpt_entry_sectors = (uint32_t)(mkfs_align_up_u64(
+        (uint64_t)gpt_entry_count * (uint64_t)gpt_entry_size,
+        (uint64_t)options->sector_size
+    ) / (uint64_t)options->sector_size);
     uint64_t primary_entries_lba;
     uint64_t primary_entries_end_lba;
     uint64_t backup_header_lba;
@@ -14,21 +21,14 @@ static mkfs_status build_gpt_layout(const mkfs_options* options, uint64_t file_s
     uint64_t partition_first_lba;
     uint64_t partition_last_exclusive_lba;
 
-    layout->gpt_entry_count = 128U;
-    layout->gpt_entry_size = 128U;
-    layout->gpt_entry_sectors = (uint32_t)mkfs_align_up_u64(
-        (uint64_t)layout->gpt_entry_count * (uint64_t)layout->gpt_entry_size,
-        (uint64_t)options->sector_size
-    ) / options->sector_size;
-
-    if (total_sectors <= (2ULL + (2ULL * layout->gpt_entry_sectors))) {
+    if (total_sectors <= (2ULL + (2ULL * (uint64_t)gpt_entry_sectors))) {
         return MKFS_STATUS_LAYOUT_ERROR;
     }
 
     primary_entries_lba = 2U;
-    primary_entries_end_lba = primary_entries_lba + layout->gpt_entry_sectors - 1U;
+    primary_entries_end_lba = primary_entries_lba + (uint64_t)gpt_entry_sectors - 1U;
     backup_header_lba = total_sectors - 1U;
-    backup_entries_lba = backup_header_lba - layout->gpt_entry_sectors;
+    backup_entries_lba = backup_header_lba - (uint64_t)gpt_entry_sectors;
     first_usable_lba = primary_entries_end_lba + 1U;
     last_usable_lba = backup_entries_lba - 1U;
 
@@ -52,9 +52,9 @@ static mkfs_status build_gpt_layout(const mkfs_options* options, uint64_t file_s
     layout->gpt_primary_entries_lba = primary_entries_lba;
     layout->gpt_backup_entries_lba = backup_entries_lba;
     layout->gpt_backup_header_lba = backup_header_lba;
-    layout->gpt_entry_count = 128U;
-    layout->gpt_entry_size = 128U;
-    layout->gpt_entry_sectors = (uint32_t)((uint64_t)layout->gpt_entry_count * (uint64_t)layout->gpt_entry_size / (uint64_t)options->sector_size);
+    layout->gpt_entry_count = gpt_entry_count;
+    layout->gpt_entry_size = gpt_entry_size;
+    layout->gpt_entry_sectors = gpt_entry_sectors;
     return MKFS_STATUS_OK;
 }
 
