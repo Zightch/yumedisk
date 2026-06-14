@@ -1,0 +1,188 @@
+#include "cli.h"
+#include "util.h"
+
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int strings_equal_ignore_case(const char* lhs, const char* rhs) {
+    while ((*lhs != '\0') && (*rhs != '\0')) {
+        if (tolower((unsigned char)*lhs) != tolower((unsigned char)*rhs)) {
+            return 0;
+        }
+        ++lhs;
+        ++rhs;
+    }
+    return (*lhs == '\0') && (*rhs == '\0');
+}
+
+static mkfs_status parse_u32(const char* text, uint32_t* value) {
+    char* end = NULL;
+    unsigned long parsed;
+
+    if ((text == NULL) || (value == NULL) || (text[0] == '\0')) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+
+    parsed = strtoul(text, &end, 10);
+    if ((end == NULL) || (*end != '\0')) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+    if (parsed > 0xFFFFFFFFUL) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+
+    *value = (uint32_t)parsed;
+    return MKFS_STATUS_OK;
+}
+
+static mkfs_status parse_u64(const char* text, uint64_t* value) {
+    char* end = NULL;
+#if defined(_MSC_VER)
+    unsigned __int64 parsed;
+
+    if ((text == NULL) || (value == NULL) || (text[0] == '\0')) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+
+    parsed = _strtoui64(text, &end, 10);
+#else
+    unsigned long long parsed;
+
+    if ((text == NULL) || (value == NULL) || (text[0] == '\0')) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+
+    parsed = strtoull(text, &end, 10);
+#endif
+    if ((end == NULL) || (*end != '\0')) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+
+    *value = (uint64_t)parsed;
+    return MKFS_STATUS_OK;
+}
+
+static mkfs_fs_kind parse_fs_kind(const char* text) {
+    if (strings_equal_ignore_case(text, "fat16")) {
+        return MKFS_FS_FAT16;
+    }
+    if (strings_equal_ignore_case(text, "fat32")) {
+        return MKFS_FS_FAT32;
+    }
+    if (strings_equal_ignore_case(text, "ntfs")) {
+        return MKFS_FS_NTFS;
+    }
+    if (strings_equal_ignore_case(text, "exfat")) {
+        return MKFS_FS_EXFAT;
+    }
+    return MKFS_FS_INVALID;
+}
+
+static mkfs_partition_kind parse_partition_kind(const char* text) {
+    if (strings_equal_ignore_case(text, "gpt") || strings_equal_ignore_case(text, "guid")) {
+        return MKFS_PARTITION_GPT;
+    }
+    if (strings_equal_ignore_case(text, "mbr")) {
+        return MKFS_PARTITION_MBR;
+    }
+    return MKFS_PARTITION_INVALID;
+}
+
+static mkfs_status validate_options(const mkfs_options* options) {
+    if ((options == NULL) || (options->path == NULL) || (options->path[0] == '\0')) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+    if (options->fs_kind == MKFS_FS_INVALID) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+    if (options->partition_kind == MKFS_PARTITION_INVALID) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+    if ((!mkfs_is_power_of_two_u32(options->sector_size)) || (options->sector_size < 512U) || (options->sector_size > 4096U)) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+    if (options->align_sectors == 0U) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+    if (options->has_new_size && (options->new_size_mib == 0U)) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+    return MKFS_STATUS_OK;
+}
+
+mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
+    int index;
+
+    if (options == NULL) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+
+    memset(options, 0, sizeof(*options));
+    options->sector_size = 512U;
+    options->align_sectors = 8U;
+    options->partition_kind = MKFS_PARTITION_GPT;
+
+    for (index = 1; index < argc; ++index) {
+        const char* argument = argv[index];
+
+        if ((strcmp(argument, "--help") == 0) || (strcmp(argument, "-h") == 0)) {
+            return MKFS_STATUS_USAGE;
+        }
+        if ((strcmp(argument, "--fs") == 0) || (strcmp(argument, "-f") == 0)) {
+            if ((index + 1) >= argc) {
+                return MKFS_STATUS_INVALID_ARGUMENT;
+            }
+            options->fs_kind = parse_fs_kind(argv[++index]);
+            continue;
+        }
+        if ((strcmp(argument, "--path") == 0) || (strcmp(argument, "-p") == 0)) {
+            if ((index + 1) >= argc) {
+                return MKFS_STATUS_INVALID_ARGUMENT;
+            }
+            options->path = argv[++index];
+            continue;
+        }
+        if ((strcmp(argument, "--sector-size") == 0) || (strcmp(argument, "-s") == 0)) {
+            if (((index + 1) >= argc) || (parse_u32(argv[++index], &options->sector_size) != MKFS_STATUS_OK)) {
+                return MKFS_STATUS_INVALID_ARGUMENT;
+            }
+            continue;
+        }
+        if ((strcmp(argument, "--align") == 0) || (strcmp(argument, "-a") == 0)) {
+            if (((index + 1) >= argc) || (parse_u32(argv[++index], &options->align_sectors) != MKFS_STATUS_OK)) {
+                return MKFS_STATUS_INVALID_ARGUMENT;
+            }
+            continue;
+        }
+        if ((strcmp(argument, "--partition") == 0) || (strcmp(argument, "-P") == 0)) {
+            if ((index + 1) >= argc) {
+                return MKFS_STATUS_INVALID_ARGUMENT;
+            }
+            options->partition_kind = parse_partition_kind(argv[++index]);
+            continue;
+        }
+        if ((strcmp(argument, "--new") == 0) || (strcmp(argument, "-n") == 0)) {
+            if (((index + 1) >= argc) || (parse_u64(argv[++index], &options->new_size_mib) != MKFS_STATUS_OK)) {
+                return MKFS_STATUS_INVALID_ARGUMENT;
+            }
+            options->has_new_size = 1;
+            continue;
+        }
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+
+    return validate_options(options);
+}
+
+void mkfs_print_usage(FILE* stream, const char* program_name) {
+    fprintf(
+        stream,
+        "usage: %s --fs <fat16|fat32|ntfs|exfat> --path <file> [options]\n"
+        "  --sector-size, -s <bytes>  sector size, default 512\n"
+        "  --align, -a <sectors>      alignment in sectors, default 8\n"
+        "  --partition, -P <gpt|mbr>  partition table, default gpt\n"
+        "  --new, -n <MiB>            create new image file with the given size\n",
+        (program_name != NULL) ? program_name : "yumedisk-mkfs"
+    );
+}
