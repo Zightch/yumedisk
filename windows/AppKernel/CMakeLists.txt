@@ -48,6 +48,16 @@ target_link_libraries(
     setupapi
 )
 
+if (MINGW)
+    target_link_options(
+        AppKernel
+        PRIVATE
+        -static
+        -static-libstdc++
+        -static-libgcc
+    )
+endif ()
+
 if (MSVC)
     target_compile_options(
         AppKernel

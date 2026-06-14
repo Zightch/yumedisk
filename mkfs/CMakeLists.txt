@@ -39,6 +39,16 @@ set_target_properties(
     C_EXTENSIONS OFF
 )
 
+if (MINGW)
+    target_link_options(
+        yumedisk-mkfs
+        PRIVATE
+        -static
+        -static-libstdc++
+        -static-libgcc
+    )
+endif ()
+
 if (MSVC)
     target_compile_options(
         yumedisk-mkfs

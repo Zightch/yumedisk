@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use backend_rust::BackendContext;
 use backend_rust::BackendStatsSnapshot;
+use backend_rust::DEFAULT_SECTOR_SIZE;
 use backend_rust::DebugSnapshot;
 use backend_rust::DiskConfig;
 use backend_rust::ManagedDiskEvent;
@@ -31,22 +33,25 @@ use network_core::transport::TransportEndpoint;
 use crate::NetworkCacheDefaults;
 use crate::NetworkMedia;
 use crate::cli::local::LocalBindingKind;
+use crate::cli::local::RawFileMedia;
+use crate::cli::local::RawFileMediaError;
 use crate::cli::local::SharedMemoryRegistry;
 use crate::cli::local::SharedMemorySnapshot;
 
 pub type AppResult<T> = Result<T, String>;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CreateLocalDiskRequest {
     pub source: CreateLocalDiskSource,
     pub read_only: bool,
     pub target_id: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateLocalDiskSource {
     SizeMib(u64),
     SharedMemoryId(u64),
+    FilePath(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,53 +210,78 @@ impl CliHost {
     }
 
     pub fn create_local_disk(&mut self, request: CreateLocalDiskRequest) -> AppResult<u32> {
-        let target_id = request
-            .target_id
-            .unwrap_or_else(|| self.context.find_first_free_target());
+        let CreateLocalDiskRequest {
+            source,
+            read_only,
+            target_id,
+        } = request;
+        let target_id = target_id.unwrap_or_else(|| self.context.find_first_free_target());
         if target_id >= YUMEDISK_MAX_TARGETS {
             return Err("no-free-target".to_string());
         }
 
-        let (dense_mem, disk_size_bytes, binding) = match request.source {
+        let (media, disk_size_bytes, source_read_only, binding) = match source {
             CreateLocalDiskSource::SizeMib(size_mib) => {
                 let size_bytes = mib_to_bytes(size_mib)?;
                 let (media, prepared_size, binding) =
                     self.shared_memory.prepare_dedicated_media(size_bytes)?;
-                (media, prepared_size, binding)
+                (
+                    Box::new(media) as Box<dyn Media>,
+                    prepared_size,
+                    false,
+                    Some(binding),
+                )
             }
             CreateLocalDiskSource::SharedMemoryId(smid) => {
                 let (media, size_bytes) = self.shared_memory.prepare_shared_media(smid)?;
-                (media, size_bytes, LocalBindingKind::Shared { smid })
+                (
+                    Box::new(media) as Box<dyn Media>,
+                    size_bytes,
+                    false,
+                    Some(LocalBindingKind::Shared { smid }),
+                )
+            }
+            CreateLocalDiskSource::FilePath(file_path) => {
+                let media = open_raw_file_media(&file_path, read_only)?;
+                let size_bytes = media.size_bytes();
+                let source_read_only = media.read_only();
+                (
+                    Box::new(media) as Box<dyn Media>,
+                    size_bytes,
+                    source_read_only,
+                    None,
+                )
             }
         };
         let disk_config = DiskConfig {
             target_id,
             disk_size_bytes,
-            read_only: request.read_only,
+            read_only: read_only || source_read_only,
             ..DiskConfig::default()
         };
 
         let mut error_text = String::new();
-        if !self.context.create_managed_disk(
-            disk_config,
-            Box::new(dense_mem),
-            Some(&mut error_text),
-        ) {
+        if !self
+            .context
+            .create_managed_disk(disk_config, media, Some(&mut error_text))
+        {
             if error_text.is_empty() {
                 error_text = "create-failed".to_string();
             }
             return Err(error_text);
         }
 
-        if let Err(error) = self
-            .shared_memory
-            .register_target_binding(target_id, binding)
-        {
-            let mut remove_error = String::new();
-            let _ = self
-                .context
-                .remove_managed_disk_with_media(target_id, Some(&mut remove_error));
-            return Err(error);
+        if let Some(binding) = binding {
+            if let Err(error) = self
+                .shared_memory
+                .register_target_binding(target_id, binding)
+            {
+                let mut remove_error = String::new();
+                let _ = self
+                    .context
+                    .remove_managed_disk_with_media(target_id, Some(&mut remove_error));
+                return Err(error);
+            }
         }
         Ok(target_id)
     }
@@ -588,6 +618,41 @@ fn mib_to_bytes(size_mib: u64) -> AppResult<u64> {
     size_mib
         .checked_mul(1024 * 1024)
         .ok_or_else(|| "disk-size-overflow".to_string())
+}
+
+fn open_raw_file_media(file_path: &str, force_read_only: bool) -> AppResult<RawFileMedia> {
+    let path = PathBuf::from(file_path);
+    if !path.is_file() {
+        return Err(format!(
+            "file path must point to an existing file: {}",
+            file_path
+        ));
+    }
+
+    RawFileMedia::open(&path, force_read_only, DEFAULT_SECTOR_SIZE)
+        .map_err(|error| map_raw_file_media_error(error, file_path))
+}
+
+fn map_raw_file_media_error(error: RawFileMediaError, file_path: &str) -> String {
+    match error {
+        RawFileMediaError::OpenFailed {
+            read_write,
+            read_only,
+        } => format!(
+            "open raw file failed: {} | read_write={} | read_only={}",
+            file_path, read_write, read_only
+        ),
+        RawFileMediaError::MetadataFailed(io_error) => {
+            format!(
+                "read raw file metadata failed: {} | {}",
+                file_path, io_error
+            )
+        }
+        RawFileMediaError::NoUsableCapacity { actual_size_bytes } => format!(
+            "raw file must not be empty: {} | actual_bytes={}",
+            file_path, actual_size_bytes
+        ),
+    }
 }
 
 impl MountedNetworkDisk {

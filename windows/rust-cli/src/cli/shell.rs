@@ -23,6 +23,8 @@ const CACHE_CONFIG_USAGE: &str =
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str =
     "auth requires <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]";
+const CREATE_TARGET_USAGE: &str =
+    "ct requires size=<mib>|smid=<id>|file=<path> [ro=<true|false>] [target=<id>]";
 
 enum LoopControl {
     Continue,
@@ -45,43 +47,6 @@ pub fn run_shell() -> AppResult<()> {
     stop_dead_network_reaper(reaper);
     host.lock().expect("host poisoned").shutdown();
     loop_result
-}
-
-pub fn run_shell_with_startup_command(planned: super::command::PlannedCommand) -> AppResult<()> {
-    let host = Arc::new(Mutex::new(CliHost::open()?));
-    let reaper = start_dead_network_reaper(Arc::clone(&host));
-    println!("state=ready(rust-cli)");
-    println!(
-        "{}",
-        host.lock()
-            .expect("host poisoned")
-            .query_session_state_text()
-    );
-
-    let args = planned.args.iter().map(String::as_str).collect::<Vec<_>>();
-    let mut host_guard = host.lock().expect("host poisoned");
-    match execute_command(&mut host_guard, planned.name, args.as_slice()) {
-        Ok(LoopControl::Continue) => {
-            drop(host_guard);
-            print_runtime_help();
-            let loop_result = run_command_loop(&host);
-            stop_dead_network_reaper(reaper);
-            host.lock().expect("host poisoned").shutdown();
-            loop_result
-        }
-        Ok(LoopControl::Exit) => {
-            drop(host_guard);
-            stop_dead_network_reaper(reaper);
-            host.lock().expect("host poisoned").shutdown();
-            Ok(())
-        }
-        Err(error) => {
-            drop(host_guard);
-            stop_dead_network_reaper(reaper);
-            host.lock().expect("host poisoned").shutdown();
-            Err(error)
-        }
-    }
 }
 
 fn run_command_loop(host: &Arc<Mutex<CliHost>>) -> AppResult<()> {
@@ -107,13 +72,20 @@ fn run_command_loop(host: &Arc<Mutex<CliHost>>) -> AppResult<()> {
             return Ok(());
         }
 
-        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let tokens = match tokenize_command_line(&line) {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                eprintln!("error: {}", error);
+                continue;
+            }
+        };
         if tokens.is_empty() {
             continue;
         }
+        let token_refs = tokens.iter().map(String::as_str).collect::<Vec<_>>();
 
         let mut host_guard = host.lock().expect("host poisoned");
-        match execute_command(&mut host_guard, tokens[0], &tokens[1..]) {
+        match execute_command(&mut host_guard, token_refs[0], &token_refs[1..]) {
             Ok(LoopControl::Continue) => {
                 drop(host_guard);
                 reap_host_disk_events(host);
@@ -585,6 +557,8 @@ pub fn print_runtime_help() {
     println!("                                     create one denseMem disk");
     println!("  ct smid=<id> [ro=<true|false>] [target=<id>]");
     println!("                                     create one disk from shared memory");
+    println!("  ct file=<path> [ro=<true|false>] [target=<id>]");
+    println!("                                     create one disk from an existing raw file");
     println!("  rm target=<id>                     remove one disk target");
     println!("  rm target=all                      remove all disk targets");
     println!("  rm smid=<id>                       remove one shared memory area");
@@ -650,18 +624,15 @@ fn parse_auth_args<'a>(args: &'a [&'a str]) -> AppResult<AuthCommand<'a>> {
 
 fn parse_create_local_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskRequest> {
     let Some(first) = args.first().copied() else {
-        return Err("ct requires size=<mib>|smid=<id> [ro=<true|false>] [target=<id>]".to_string());
+        return Err(CREATE_TARGET_USAGE.to_string());
     };
 
     let (key, value) = split_key_value(first)?;
     let source = match key {
         "size" => CreateLocalDiskSource::SizeMib(parse_u64_value(Some(value), "size mib")?),
         "smid" => CreateLocalDiskSource::SharedMemoryId(parse_u64_value(Some(value), "smid")?),
-        _ => {
-            return Err(
-                "ct requires size=<mib>|smid=<id> [ro=<true|false>] [target=<id>]".to_string(),
-            );
-        }
+        "file" => CreateLocalDiskSource::FilePath(value.to_string()),
+        _ => return Err(CREATE_TARGET_USAGE.to_string()),
     };
 
     let mut read_only = false;
@@ -686,11 +657,7 @@ fn parse_create_local_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskReque
                 target_id = Some(parse_target_value(value)?);
                 target_seen = true;
             }
-            _ => {
-                return Err(
-                    "ct requires size=<mib>|smid=<id> [ro=<true|false>] [target=<id>]".to_string(),
-                );
-            }
+            _ => return Err(CREATE_TARGET_USAGE.to_string()),
         }
     }
 
@@ -699,6 +666,38 @@ fn parse_create_local_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskReque
         read_only,
         target_id,
     })
+}
+
+fn tokenize_command_line(line: &str) -> AppResult<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+
+    for ch in line.chars() {
+        match quote {
+            Some(delimiter) if ch == delimiter => {
+                quote = None;
+            }
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+
+    if let Some(delimiter) = quote {
+        return Err(format!("unterminated quote: {}", delimiter));
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    Ok(tokens)
 }
 
 fn parse_target_value(text: &str) -> AppResult<u32> {
@@ -954,6 +953,7 @@ mod tests {
     use super::parse_debug_write_args;
     use super::parse_network_config_args;
     use super::parse_remove_args;
+    use super::tokenize_command_line;
     use crate::NetworkCacheDefaults;
     use network_core::config::NetworkRuntimeConfig;
 
@@ -1014,6 +1014,45 @@ mod tests {
         }
         assert!(!parsed.read_only);
         assert_eq!(parsed.target_id, None);
+    }
+
+    #[test]
+    fn parse_create_local_disk_args_accepts_file_path() {
+        let parsed = parse_create_local_disk_args(&[
+            "file=C:\\temp path\\disk image.img",
+            "ro=true",
+            "target=7",
+        ])
+        .expect("parse should succeed");
+        match parsed.source {
+            CreateLocalDiskSource::FilePath(path) => {
+                assert_eq!(path, "C:\\temp path\\disk image.img")
+            }
+            other => panic!("unexpected source: {:?}", other),
+        }
+        assert!(parsed.read_only);
+        assert_eq!(parsed.target_id, Some(7));
+    }
+
+    #[test]
+    fn tokenize_command_line_preserves_quoted_file_paths() {
+        let tokens = tokenize_command_line("ct file=\"C:\\temp path\\disk image.img\" ro=true")
+            .expect("tokenize should succeed");
+        assert_eq!(
+            tokens,
+            vec![
+                "ct".to_string(),
+                "file=C:\\temp path\\disk image.img".to_string(),
+                "ro=true".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn tokenize_command_line_rejects_unterminated_quotes() {
+        let error = tokenize_command_line("ct file=\"C:\\temp path\\disk.img")
+            .expect_err("tokenize should fail");
+        assert_eq!(error, "unterminated quote: \"");
     }
 
     #[test]
