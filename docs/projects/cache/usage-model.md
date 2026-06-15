@@ -1,11 +1,92 @@
 # 使用模型
 
-上层只把 `cache` 当作一个普通读写子系统。
+## 总规则
 
-当前固定口径：
+`BackendRust` 继续只把 `NetworkMedia` 当作一个普通 `Media`。
 
-- 左侧接受任意起始字节和任意长度
-- 内部先映射成逻辑块
-- 右侧只发固定块 I/O
-- `rw` 走缓存
-- `ro` 继续直通
+前台看到的接口不变：
+
+- `read_locked(offset, buffer)`
+- `write_locked(offset, data)`
+
+缓存层不要求 `BackendRust` 改成块语义，也不要求 `DiskSession` 了解上层字节语义。
+
+对 `rw` 路径，内部顺序固定理解为：
+
+- 左侧接 `BackendRust`
+- 先做触达块计算
+- 再进 resident 裁决
+- 只有 dirty snapshot / spill / flush 时才进入 temp
+
+## `ro` 和 `rw`
+
+当前模型固定分成两条路径：
+
+- `ro`
+  - 继续直通
+  - 不创建缓存状态
+  - 不创建 temp
+  - 不启动 worker
+- `rw`
+  - 进入缓存路径
+  - 使用 resident、temp、worker 和背压规则
+
+这版设计只讨论 `rw` 缓存。
+
+## 读路径
+
+`rw` 读请求的模型是：
+
+1. `BackendRust` 传入任意 offset 和长度
+2. `cache` 先做触达块计算，得出当前配置块大小下的逻辑块列表
+3. 对每个块优先查 resident
+4. resident miss 且命中 `spilled_dirty` 时，先等待 worker 把对应 temp flush 到右侧
+5. resident 和 spilled 都没有时，才向 `DiskSession` 发 aligned read
+6. 读到整块后，再把需要的字节区间返回给 `BackendRust`
+
+这里有两条固定规则：
+
+- 对内拉块时一律按整块处理，不做远端局部读
+- 对外返回时仍然保留原始字节语义
+- temp 不是普通读命中的必经层，只有 spilled / flush 相关状态才会碰到它
+
+## 写路径
+
+`rw` 写请求的模型是：
+
+1. `BackendRust` 传入任意 offset 和长度
+2. `cache` 先做触达块计算，得出当前配置块大小下的逻辑块列表
+3. 命中 resident 时，直接在 resident 块上打 patch
+4. miss 时，先拿到完整块视图，再应用 patch
+5. patch 完成后只修改 resident 数据和脏位
+6. 只有后续 snapshot / spill / flush 时，这份 dirty 数据才会进入 temp
+7. 远端发送由后续 flush 推进
+
+这版固定不允许“构造一个不完整块再直接远端写”。
+
+也就是说：
+
+- partial write 仍然可以对外暴露
+- 但缓存内部必须先得到完整块，再生成规范块状态
+
+## 与 `BackendRust` 的配合
+
+这层仍然遵守当前 `BackendRust` 运行时的边界：
+
+- 读路径里，`BackendRust` 先读 `Media`，再叠加它自己的 staging overlay
+- 写路径里，AppKernel 的写碎片仍然先留在 `BackendRust staging`
+- `cache` 实际看到的是 staging commit 之后的正式 `write_locked()`
+
+所以 `cache` 不需要直接接半包写碎片，只需要处理已经进入 `Media` 边界的正式读写。
+
+## 写成功的语义
+
+引入缓存后，`write_locked()` 成功的含义会收窄为：
+
+- 本地缓存已经接受这次写
+
+它不再等价于：
+
+- 远端已经确认这次写
+
+这也是当前缓存模型和原始直通模型最大的语义区别。

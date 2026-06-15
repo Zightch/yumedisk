@@ -1,38 +1,178 @@
-# 网络协议
+# Network Define
 
 ## 定位
 
-这里收录网络盘相关的正式协议入口。协议和实现严格分层：
+`docs/protocols/network` 只定义网络协议本身：
 
-- 协议定义
-- client 实现口径
-- server 实现口径
+- bootstrap 与 transport 边界
+- wire header / body / 字段语义
+- 消息方向、时序与失效事实
+- `connection / request_id / auth_id / session_id / disk_id` 的协议含义
 
-## 正式入口
+固定分层口径：
 
-- [transport](./transport.md)
-- [client-gateway](./client-gateway.md)
-- [gateway-storer](./gateway-storer.md)
-- [auth-routing](./auth-routing.md)
-- [data-plane](./data-plane.md)
+- `TCP` 提供字节流
+- `transport` 在连接级把字节流切成有边界的小帧
+- `connection` 建立在 bootstrap 完成后的 transport 之上，承载并发 request/response/notice
+- 业务协议只讨论业务 header/body 与状态语义，不再混入 transport 细节
 
-## 协议层固定边界
+这里不定义：
 
-- `transport` 只定义 framed transport 和连接级边界
-- `client-gateway` / `gateway-storer` 只定义 wire 语义与方向
-- `auth-routing` 只定义授权、路由和会话标识的协议含义
-- `data-plane` 只定义共享数据面的消息、状态和失效事实
+- rust-cli 的对象结构和清理策略
+- gateway 程序或 storer 程序的内部表结构
+- `whole` 的部署方式
+- 当前项目的 reject / cleanup / watchdog 具体实现策略
 
-不在这里定义：
+这些内容分别落在：
 
-- `rust-cli` 的对象结构
-- `tauri-client` 的宿主状态
-- `gateway` / `storer` 的内部表结构
-- cache、UI、命令行或宿主清理策略
+- [Client 实现文档](../../projects/rust-cli/network.md)
+- [Server 实现文档](../../projects/server/network.md)
 
-这些内容分别进入：
+## 文档索引
 
-- [network-media](../../public/network-media/README.md)
-- [rust-cli 网络实现](../../projects/rust-cli/network.md)
-- [tauri-client 网络实现](../../projects/tauri-client/network.md)
-- [server 网络实现](../../projects/server/network.md)
+- [transport](transport.md)
+- [client-gateway](client-gateway.md)
+- [gateway-storer](gateway-storer.md)
+- [auth-routing](auth-routing.md)
+- [data-plane](data-plane.md)
+
+## 图示
+
+- [model-topology.svg](./model-topology.svg)
+- [网盘结构模型.jpeg](./网盘结构模型.jpeg)
+
+这两张图保留为正式文档资产，只用于表达当前正式拓扑，不承载历史口径。
+
+## 协议主模型
+
+正式主链固定为：
+
+```text
+client <-> gateway <-> storer
+```
+
+在这条主链上，gateway 的协议角色固定为混合模型：
+
+- 控制面
+  - `AuthStart / AuthFinish / SessionOpen / ConnHeartbeat`
+- 共享数据面代理
+  - `SessionDescribe / ReadAt / WriteAt`
+- 生命周期 notice 桥接
+  - `SessionDataChangedNotice / SessionCloseNotice`
+
+这三个面共存，但边界必须清楚：
+
+- 控制面职责继续留在 gateway
+- `SessionDescribe / ReadAt / WriteAt` 不在 gateway 上再生第二套业务 body 语义
+- `SessionDataChangedNotice / SessionCloseNotice` 允许经中间层桥接，必要时也允许由中间层在故障路径中合成
+
+协议层只承认三类业务对象：
+
+- `connection`
+  - 由一条完成 bootstrap 的 transport 连接隐式表示
+- `auth_id`
+  - `client-gateway` 边界上的显式授权对象
+- `session_id`
+  - 已打开会话的显式标识
+
+`disk_id` 不是 transport 头字段：
+
+- 在 `client-gateway` 上，它出现在 `AuthStart` 请求体中
+- 在 `gateway-storer` 上，它出现在 `StorerRegister` 请求体中
+
+`auth_id` 不是通用头字段：
+
+- 它只出现在 `SessionOpen` 请求体中
+
+`session_id` 是通用头字段：
+
+- 只对已打开 session 的命令生效
+
+## 主链与并发约束
+
+在 `client-gateway` 边界，正式链路为：
+
+```text
+TCP
+  -> Hello
+  -> transport
+  -> AuthStart / AuthFinish
+  -> auth_id
+  -> SessionOpen(auth_id)
+  -> session_id
+  -> SessionDescribe(session_id)
+  -> ReadAt / WriteAt
+  <- SessionDataChangedNotice
+  <-> SessionCloseNotice
+```
+
+固定约束如下：
+
+- 一条 connection 同时最多一个 auth 过程在飞
+- 一条 connection 同时最多一个 `SessionOpen` 过程在飞
+- auth 过程与 `SessionOpen` 过程互斥
+- 同一条 connection 可以同时持有多个已签发 `auth_id`
+- 同一条 connection 可以同时持有多个已打开 session
+- 已打开 session 上的 `SessionDescribe / ReadAt / WriteAt` 允许并发
+- 已打开 session 的并发存在，不阻止该 connection 后续再次串行发起 auth/open
+
+补充口径：
+
+- `SessionDescribe / ReadAt / WriteAt` 的业务 `status_code` 与 body 语义在两条协议边上保持一致
+- 当它们经过 gateway 时，gateway 只负责：
+  - `request_id` 映射
+  - `session_id` 映射
+  - ownership 校验
+- gateway 不重新定义第二套共享数据面 body 形状
+
+## 元数据边界
+
+协议层固定收口如下：
+
+- `SessionOpen` 只负责打开会话
+- `SessionOpen` 不返回 metadata 语义
+- `SessionDescribe(session_id)` 单独返回 session 绑定 metadata
+- 当前最小 metadata 集固定为：
+  - `disk_size_bytes`
+  - `read_only`
+  - `backend_id`
+
+其中 `backend_id` 是 session 可见 backend 身份，只用于等值比较，不承诺跨重启稳定。
+
+`SessionOpen` 成功时的最小协议结果为：
+
+- 状态 `OK`
+- 响应头中的 `session_id`
+
+成功响应体可以携带附加负载，但其业务语义不由 `docs/protocols/network` 定义。
+
+## 心跳与失效事实
+
+当前正式只保留两个心跳方向：
+
+- `client(connection) -> gateway : ConnHeartbeat`
+- `gateway -> storer : LinkHeartbeat`
+
+协议层只定义以下失效事实：
+
+- client-gateway connection 死亡时，该 connection 下 `auth_id` 与 session 一起失效
+- route connection 死亡时，该 route 下 session 一起失效
+- `SessionDataChangedNotice` 是独立于 close 的 data notice
+- `SessionDataChangedNotice` 到达时，目标 session 仍然有效
+- `SessionCloseNotice` 是唯一正式 close 语义
+- `SessionCloseNotice` 可由某条协议边的任意一端主动发出
+- `SessionCloseNotice` 一旦到达，目标 session 已经失效
+
+补充口径：
+
+- `SessionCloseNotice.reason_code` 只说明关闭事实来源
+- 它不区分该 close 是对端直接产生、经中间层桥接，还是由中间层在故障路径中合成
+
+至于：
+
+- client 是否立即卸载盘
+- connection 是否立刻关闭
+- gateway 如何清理内部表
+- storer watchdog 超时后是否退出
+
+都由具体实现文档定义，不在本目录收口。
