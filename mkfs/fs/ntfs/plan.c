@@ -1,6 +1,6 @@
 #include "ntfs.h"
 
-#include "util.h"
+#include "../../util.h"
 
 #include <string.h>
 #include <time.h>
@@ -61,11 +61,11 @@ uint64_t ntfs_make_file_reference(uint32_t record_number, uint16_t sequence_numb
     return ((uint64_t)sequence_number << 48U) | (uint64_t)record_number;
 }
 
-mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layout, ntfs_plan* plan) {
+mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_volume_info* volume, ntfs_plan* plan) {
     uint64_t current_lcn;
     uint64_t mirror_lcn;
 
-    if ((options == NULL) || (layout == NULL) || (plan == NULL)) {
+    if ((options == NULL) || (volume == NULL) || (plan == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
     if ((options->sector_size != 512U) && (options->sector_size != 4096U)) {
@@ -74,7 +74,7 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layo
     if (!mkfs_is_power_of_two_u32(options->sector_size)) {
         return MKFS_STATUS_LAYOUT_ERROR;
     }
-    if (layout->total_bytes < NTFS_MIN_VOLUME_SIZE_BYTES) {
+    if (volume->size_bytes < NTFS_MIN_VOLUME_SIZE_BYTES) {
         return MKFS_STATUS_LAYOUT_ERROR;
     }
     if ((4096U % options->sector_size) != 0U) {
@@ -85,7 +85,7 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layo
     plan->sector_size = options->sector_size;
     plan->sectors_per_cluster = (options->sector_size < 4096U) ? (4096U / options->sector_size) : 1U;
     plan->cluster_size = plan->sectors_per_cluster * plan->sector_size;
-    if (layout->partition_sector_count <= 1U) {
+    if (volume->total_sectors <= 1U) {
         return MKFS_STATUS_LAYOUT_ERROR;
     }
 
@@ -102,7 +102,7 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layo
     if (plan->mft_record_count < plan->used_mft_records) {
         plan->mft_record_count = plan->used_mft_records;
     }
-    plan->total_sectors = layout->partition_sector_count - 1ULL;
+    plan->total_sectors = volume->total_sectors - 1ULL;
     plan->total_clusters = plan->total_sectors / (uint64_t)plan->sectors_per_cluster;
     if (plan->total_clusters < 1024ULL) {
         return MKFS_STATUS_LAYOUT_ERROR;
@@ -129,7 +129,7 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layo
     current_lcn = plan->mft_extent.lcn + (uint64_t)plan->mft_extent.cluster_count;
 
     plan->logfile_extent.lcn = current_lcn;
-    plan->logfile_extent.data_size = ntfs_default_logfile_size(layout->total_bytes, plan->cluster_size);
+    plan->logfile_extent.data_size = ntfs_default_logfile_size(volume->size_bytes, plan->cluster_size);
     plan->logfile_extent.cluster_count = required_clusters(plan->logfile_extent.data_size, plan->cluster_size);
     current_lcn += (uint64_t)plan->logfile_extent.cluster_count;
 

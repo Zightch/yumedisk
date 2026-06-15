@@ -1,7 +1,7 @@
 #ifndef YUMEDISK_MKFS_UTIL_H
 #define YUMEDISK_MKFS_UTIL_H
 
-#include "types.h"
+#include "common.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -24,5 +24,8 @@ void mkfs_fill_random_bytes(void* data, size_t length);
 uint32_t mkfs_make_volume_serial(void);
 void mkfs_set_ascii_field(uint8_t* dst, size_t length, const char* text, char fill);
 void mkfs_ascii_to_utf16le(uint8_t* dst, size_t max_chars, const char* text);
+
+const char* mkfs_fs_name(mkfs_fs_kind fs_kind);
+const char* mkfs_partition_name(mkfs_partition_kind partition_kind);
 
 #endif

@@ -1,6 +1,6 @@
-#include "layout.h"
+#include "partition.h"
 
-#include "util.h"
+#include "../util.h"
 
 #include <string.h>
 
@@ -89,7 +89,7 @@ static mkfs_status build_mbr_layout(const mkfs_options* options, uint64_t file_s
     return MKFS_STATUS_OK;
 }
 
-mkfs_status mkfs_build_layout(const mkfs_options* options, uint64_t file_size_bytes, mkfs_layout* layout) {
+mkfs_status mkfs_partition_build_layout(const mkfs_options* options, uint64_t file_size_bytes, mkfs_layout* layout) {
     if ((options == NULL) || (layout == NULL) || (file_size_bytes == 0U)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }

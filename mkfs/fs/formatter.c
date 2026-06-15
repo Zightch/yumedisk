@@ -1,6 +1,6 @@
 #include "formatter.h"
 
-#include "util.h"
+#include "../util.h"
 
 static const mkfs_formatter MKFS_FORMATTERS[] = {
     { MKFS_FS_FAT16, "fat16", 0x0EU, mkfs_format_fat16 },

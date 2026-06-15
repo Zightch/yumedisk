@@ -1,9 +1,8 @@
 #ifndef YUMEDISK_MKFS_NTFS_H
 #define YUMEDISK_MKFS_NTFS_H
 
-#include "layout.h"
-#include "media.h"
-#include "types.h"
+#include "../../common.h"
+#include "../../io.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -98,7 +97,7 @@ typedef struct ntfs_plan {
 
 uint64_t ntfs_make_file_reference(uint32_t record_number, uint16_t sequence_number);
 
-mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layout, ntfs_plan* plan);
-mkfs_status ntfs_format_volume(mkfs_media* media, const mkfs_options* options, const mkfs_layout* layout);
+mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_volume_info* volume, ntfs_plan* plan);
+mkfs_status ntfs_format_volume(mkfs_io* volume_io, const mkfs_options* options, const mkfs_volume_info* volume);
 
 #endif

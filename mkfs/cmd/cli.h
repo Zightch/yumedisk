@@ -1,7 +1,7 @@
 #ifndef YUMEDISK_MKFS_CLI_H
 #define YUMEDISK_MKFS_CLI_H
 
-#include "fs.h"
+#include "../common.h"
 
 #include <stdio.h>
 

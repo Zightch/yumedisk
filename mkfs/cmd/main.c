@@ -1,6 +1,13 @@
 #include "cli.h"
 
+#include "../backend/backend.h"
+#include "../fs/formatter.h"
+#include "../io.h"
+#include "../partition/partition.h"
+#include "../util.h"
+
 #include <ctype.h>
+#include <string.h>
 #include <stdio.h>
 
 static void print_summary(const mkfs_options* options, const mkfs_layout* layout) {
@@ -15,6 +22,99 @@ static void print_summary(const mkfs_options* options, const mkfs_layout* layout
         (unsigned long long)layout->partition_first_lba,
         (unsigned long long)layout->partition_sector_count
     );
+}
+
+static void fill_raw_file_options(const mkfs_options* options, mkfs_raw_file_options* raw_file_options) {
+    memset(raw_file_options, 0, sizeof(*raw_file_options));
+    raw_file_options->path = options->path;
+    raw_file_options->sector_size = options->sector_size;
+    raw_file_options->has_create_size = options->has_new_size;
+    raw_file_options->create_size_bytes = options->new_size_mib * 1024ULL * 1024ULL;
+}
+
+static void fill_volume_info(const mkfs_layout* layout, mkfs_volume_info* volume) {
+    memset(volume, 0, sizeof(*volume));
+    volume->size_bytes = layout->partition_size_bytes;
+    volume->total_sectors = layout->partition_sector_count;
+    volume->start_lba = layout->partition_first_lba;
+}
+
+static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout) {
+    mkfs_raw_file_options raw_file_options;
+    mkfs_io backend_io;
+    uint64_t size_bytes;
+    mkfs_status status;
+
+    if ((options == NULL) || (layout == NULL)) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+
+    memset(layout, 0, sizeof(*layout));
+    if (options->has_new_size) {
+        size_bytes = options->new_size_mib * 1024ULL * 1024ULL;
+        return mkfs_partition_build_layout(options, size_bytes, layout);
+    }
+
+    fill_raw_file_options(options, &raw_file_options);
+    status = mkfs_raw_file_open(&raw_file_options, &backend_io);
+    if (status != MKFS_STATUS_OK) {
+        return status;
+    }
+
+    status = mkfs_partition_build_layout(options, backend_io.size_bytes, layout);
+    mkfs_io_close(&backend_io);
+    return status;
+}
+
+static mkfs_status run_mkfs(const mkfs_options* options, mkfs_layout* layout) {
+    mkfs_raw_file_options raw_file_options;
+    mkfs_io backend_io;
+    mkfs_io volume_io;
+    mkfs_volume_info volume;
+    mkfs_partition_type partition_type;
+    const mkfs_formatter* formatter;
+    mkfs_status status;
+
+    if ((options == NULL) || (layout == NULL)) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+
+    formatter = mkfs_select_formatter(options->fs_kind);
+    if (formatter == NULL) {
+        return MKFS_STATUS_UNSUPPORTED;
+    }
+
+    fill_raw_file_options(options, &raw_file_options);
+    status = mkfs_raw_file_open(&raw_file_options, &backend_io);
+    if (status != MKFS_STATUS_OK) {
+        return status;
+    }
+
+    status = mkfs_partition_build_layout(options, backend_io.size_bytes, layout);
+    if (status != MKFS_STATUS_OK) {
+        mkfs_io_close(&backend_io);
+        return status;
+    }
+
+    status = mkfs_partition_open_volume(&backend_io, layout, &volume_io);
+    if (status != MKFS_STATUS_OK) {
+        mkfs_io_close(&backend_io);
+        return status;
+    }
+
+    fill_volume_info(layout, &volume);
+    status = formatter->format(&volume_io, options, &volume);
+    if (status == MKFS_STATUS_OK) {
+        partition_type.mbr_partition_type = formatter->mbr_partition_type;
+        status = mkfs_partition_write_table(&backend_io, options, layout, &partition_type);
+    }
+    if (status == MKFS_STATUS_OK) {
+        status = mkfs_io_flush(&backend_io);
+    }
+
+    mkfs_io_close(&volume_io);
+    mkfs_io_close(&backend_io);
+    return status;
 }
 
 static mkfs_status confirm_format(void) {
@@ -66,7 +166,7 @@ int main(int argc, char** argv) {
     }
 
     if (!options.has_new_size) {
-        status = mkfs_probe(&options, &layout);
+        status = probe_layout(&options, &layout);
         if (status != MKFS_STATUS_OK) {
             fprintf(stderr, "mkfs failed: %s\n", mkfs_status_string(status));
             return (int)status;
@@ -81,7 +181,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    status = mkfs_run(&options, &layout);
+    status = run_mkfs(&options, &layout);
     if (status != MKFS_STATUS_OK) {
         fprintf(stderr, "mkfs failed: %s\n", mkfs_status_string(status));
         return (int)status;

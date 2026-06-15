@@ -1,5 +1,3 @@
-#include "fs.h"
-
 #include "util.h"
 
 #include <stdlib.h>

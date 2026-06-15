@@ -1,11 +1,8 @@
 add_library(
     mkfs-fs
     STATIC
-    format.c
+    ../util.c
     formatter.c
-    layout.c
-    partition.c
-    util.c
     fat.c
     exfat.c
     ntfs.c
@@ -19,6 +16,7 @@ target_include_directories(
     mkfs-fs
     PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
 )
 
 target_link_libraries(

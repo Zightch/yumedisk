@@ -29,5 +29,6 @@ function(mkfs_apply_common_settings target)
 endfunction()
 
 add_subdirectory(backend)
+add_subdirectory(partition)
 add_subdirectory(fs)
 add_subdirectory(cmd)

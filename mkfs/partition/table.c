@@ -1,6 +1,6 @@
 #include "partition.h"
 
-#include "util.h"
+#include "../util.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -29,10 +29,10 @@ static void lba_to_chs(uint32_t lba, uint8_t* chs) {
 }
 
 static mkfs_status write_mbr_partition_table(
-    mkfs_media* media,
+    mkfs_io* backend_io,
     const mkfs_options* options,
     const mkfs_layout* layout,
-    const mkfs_formatter* formatter) {
+    const mkfs_partition_type* partition_type) {
     uint8_t sector[4096];
     uint32_t start_lba = (uint32_t)layout->partition_first_lba;
     uint32_t sector_count = (uint32_t)layout->partition_sector_count;
@@ -44,18 +44,18 @@ static mkfs_status write_mbr_partition_table(
     memset(sector, 0, sizeof(sector));
     sector[446] = 0x00U;
     lba_to_chs(start_lba, sector + 447U);
-    sector[450] = formatter->mbr_partition_type;
+    sector[450] = partition_type->mbr_partition_type;
     lba_to_chs(start_lba + sector_count - 1U, sector + 451U);
     mkfs_store_le32(sector + 454U, start_lba);
     mkfs_store_le32(sector + 458U, sector_count);
     sector[510] = 0x55U;
     sector[511] = 0xAAU;
 
-    return mkfs_media_write_at(media, 0U, sector, options->sector_size);
+    return mkfs_io_write_at(backend_io, 0U, sector, options->sector_size);
 }
 
 static mkfs_status write_protective_mbr(
-    mkfs_media* media,
+    mkfs_io* backend_io,
     const mkfs_options* options,
     const mkfs_layout* layout) {
     uint8_t sector[4096];
@@ -75,7 +75,7 @@ static mkfs_status write_protective_mbr(
     mkfs_store_le32(sector + 458U, max_count);
     sector[510] = 0x55U;
     sector[511] = 0xAAU;
-    return mkfs_media_write_at(media, 0U, sector, options->sector_size);
+    return mkfs_io_write_at(backend_io, 0U, sector, options->sector_size);
 }
 
 static void write_gpt_entry(uint8_t* entry, const mkfs_layout* layout, const mkfs_guid* unique_guid) {
@@ -125,7 +125,7 @@ static void write_gpt_header(
 }
 
 static mkfs_status write_gpt_partition_table(
-    mkfs_media* media,
+    mkfs_io* backend_io,
     const mkfs_options* options,
     const mkfs_layout* layout) {
     uint8_t header[4096];
@@ -151,14 +151,14 @@ static mkfs_status write_gpt_partition_table(
     write_gpt_entry(entries, layout, &partition_guid);
     entries_crc32 = mkfs_crc32(entries, entries_size);
 
-    status = write_protective_mbr(media, options, layout);
+    status = write_protective_mbr(backend_io, options, layout);
     if (status != MKFS_STATUS_OK) {
         free(entries);
         return status;
     }
 
-    status = mkfs_media_write_at(
-        media,
+    status = mkfs_io_write_at(
+        backend_io,
         layout->gpt_primary_entries_lba * (uint64_t)options->sector_size,
         entries,
         entries_size
@@ -168,8 +168,8 @@ static mkfs_status write_gpt_partition_table(
         return status;
     }
 
-    status = mkfs_media_write_at(
-        media,
+    status = mkfs_io_write_at(
+        backend_io,
         layout->gpt_backup_entries_lba * (uint64_t)options->sector_size,
         entries,
         entries_size
@@ -189,8 +189,8 @@ static mkfs_status write_gpt_partition_table(
         &disk_guid,
         entries_crc32
     );
-    status = mkfs_media_write_at(
-        media,
+    status = mkfs_io_write_at(
+        backend_io,
         layout->gpt_primary_header_lba * (uint64_t)options->sector_size,
         header,
         options->sector_size
@@ -210,8 +210,8 @@ static mkfs_status write_gpt_partition_table(
         &disk_guid,
         entries_crc32
     );
-    status = mkfs_media_write_at(
-        media,
+    status = mkfs_io_write_at(
+        backend_io,
         layout->gpt_backup_header_lba * (uint64_t)options->sector_size,
         header,
         options->sector_size
@@ -220,19 +220,19 @@ static mkfs_status write_gpt_partition_table(
     return status;
 }
 
-mkfs_status mkfs_write_partition_table(
-    mkfs_media* media,
+mkfs_status mkfs_partition_write_table(
+    mkfs_io* backend_io,
     const mkfs_options* options,
     const mkfs_layout* layout,
-    const mkfs_formatter* formatter) {
-    if ((media == NULL) || (options == NULL) || (layout == NULL) || (formatter == NULL)) {
+    const mkfs_partition_type* partition_type) {
+    if ((backend_io == NULL) || (options == NULL) || (layout == NULL) || (partition_type == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
     if (options->partition_kind == MKFS_PARTITION_MBR) {
-        return write_mbr_partition_table(media, options, layout, formatter);
+        return write_mbr_partition_table(backend_io, options, layout, partition_type);
     }
     if (options->partition_kind == MKFS_PARTITION_GPT) {
-        return write_gpt_partition_table(media, options, layout);
+        return write_gpt_partition_table(backend_io, options, layout);
     }
     return MKFS_STATUS_INVALID_ARGUMENT;
 }

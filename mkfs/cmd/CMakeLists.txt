@@ -8,11 +8,14 @@ target_include_directories(
     yumedisk-mkfs
     PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
 )
 
 target_link_libraries(
     yumedisk-mkfs
     PRIVATE
+    mkfs-backend
+    mkfs-partition
     mkfs-fs
 )
 
