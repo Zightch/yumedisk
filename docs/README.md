@@ -15,6 +15,7 @@
 仓内保留一条辅助宿主/工具线：
 
 - `windows/rust-cli`：最小 Rust 控制台验证入口。
+- `mkfs/`：纯 `C` 跨平台磁盘镜像格式化工具。
 
 正式文档只使用当前组件名，不再引用已废弃的 dev 项目名或旧宿主目录。
 
@@ -37,6 +38,7 @@
 ### 开发规则与流程
 
 - [开发文档](./development/开发文档.md)
+- [mkfs 镜像格式化工具](./development/mkfs.md)
 - [开发原则](./development/development-principles.md)
 - [执行工作流](./development/workflow.md)
 

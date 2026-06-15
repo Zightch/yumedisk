@@ -360,15 +360,29 @@ gateway 返回普通 response，不再派生其他 client 心跳分支。
 
 当前项目策略为：
 
-- gateway 主动发送 heartbeat
+- gateway 按固定 `5s` 周期主动发送 heartbeat
 - storer 必须立即回显 `nonce`
-- storer 本地 watchdog 超时未收到 heartbeat 时，立即关闭当前 route connection 与其名下 session
-- gateway heartbeat 超时未收到回复时，把该 route 视为死亡连接
+- storer 本地 watchdog 超时阈值当前为 `10s`；超时未收到 heartbeat 时，立即关闭当前 route connection 与其名下 session
+- gateway heartbeat response timeout 当前为 `5s`；超时未收到回复时，把该 route 视为死亡连接
+- `role=storer` 在 TCP 已连上后，等待 `StorerRegister` 响应的 bootstrap 窗口当前也有独立 `5s` 超时
+- 注册阶段若出现响应超时、非法响应、错误操作码或 register reject，当前实现把它视为 bootstrap fatal，直接结束 `storer` 进程，不进入重连循环
 - `role=storer` 的 route worker 在连接结束后按固定 `5s` 间隔重连
 - `rw` 与 `ro` 各自维护独立重连状态机，不做混合重连
 - 重连期间只静默失败重连日志，其他日志正常输出
 
 `role=whole` 的本地 fixed route 不走外部 `LinkHeartbeat` 网络链路。
+
+### 进程级退出提示
+
+当前 `role=storer` 在 register bootstrap fatal 时，顶层日志口径固定为：
+
+- 疑似不是正常的 gateway，进程已退出
+
+这里故意使用模糊提示，不把底层技术判断直接暴露成唯一用户语义；具体技术原因仍保留在底层错误链中。
+
+### client-gateway watchdog
+
+当前 gateway 对 client connection 的 `ConnHeartbeat` watchdog 阈值为 `10s`。
 
 ## route / connection / session 清理
 

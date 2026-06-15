@@ -290,6 +290,13 @@ I/O 的固定口径为：
 - 自动 reopen
 - 失效后继续保留挂载对象
 
+补充口径：
+
+- 当前 `GatewayConnection` 仍负责 `ConnHeartbeat`
+- `ConnHeartbeat` 当前按固定 `5s` 周期发送
+- 单次 heartbeat response timeout 当前为 `5s`
+- TCP connect 与 `Hello` 握手当前也各自收为显式 `5s` 超时
+
 ## connection 清理触发点
 
 connection 清理工作当前只发生在 session 关闭路径。
