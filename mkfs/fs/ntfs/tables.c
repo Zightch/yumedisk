@@ -9,42 +9,260 @@ typedef struct ntfs_attrdef_spec {
     const char* name;
     uint32_t type;
     uint32_t collation_rule;
+    uint32_t flags;
     uint64_t minimum_size;
     uint64_t maximum_size;
 } ntfs_attrdef_spec;
 
+typedef struct ntfs_upcase_rule {
+    uint16_t first;
+    uint16_t last;
+    uint16_t step;
+    int32_t delta;
+} ntfs_upcase_rule;
+
 static const ntfs_attrdef_spec NTFS_ATTRDEF_SPECS[] = {
-    { "$STANDARD_INFORMATION", NTFS_ATTR_STANDARD_INFORMATION, NTFS_COLLATION_BINARY, 48U, 72U },
-    { "$ATTRIBUTE_LIST", NTFS_ATTR_ATTRIBUTE_LIST, NTFS_COLLATION_BINARY, 0U, UINT64_MAX },
-    { "$FILE_NAME", NTFS_ATTR_FILE_NAME, NTFS_COLLATION_FILE_NAME, 66U, 578U },
-    { "$OBJECT_ID", NTFS_ATTR_OBJECT_ID, NTFS_COLLATION_BINARY, 0U, UINT64_MAX },
-    { "$SECURITY_DESCRIPTOR", NTFS_ATTR_SECURITY_DESCRIPTOR, NTFS_COLLATION_BINARY, 0U, UINT64_MAX },
-    { "$VOLUME_NAME", NTFS_ATTR_VOLUME_NAME, NTFS_COLLATION_BINARY, 0U, 256U },
-    { "$VOLUME_INFORMATION", NTFS_ATTR_VOLUME_INFORMATION, NTFS_COLLATION_BINARY, 12U, 12U },
-    { "$DATA", NTFS_ATTR_DATA, NTFS_COLLATION_BINARY, 0U, UINT64_MAX },
-    { "$INDEX_ROOT", NTFS_ATTR_INDEX_ROOT, NTFS_COLLATION_BINARY, 0U, UINT64_MAX },
-    { "$INDEX_ALLOCATION", NTFS_ATTR_INDEX_ALLOCATION, NTFS_COLLATION_BINARY, 0U, UINT64_MAX },
-    { "$BITMAP", NTFS_ATTR_BITMAP, NTFS_COLLATION_BINARY, 0U, UINT64_MAX },
-    { "$REPARSE_POINT", NTFS_ATTR_REPARSE_POINT, NTFS_COLLATION_BINARY, 0U, UINT64_MAX },
-    { "$EA_INFORMATION", NTFS_ATTR_EA_INFORMATION, NTFS_COLLATION_BINARY, 8U, UINT64_MAX },
-    { "$EA", NTFS_ATTR_EA, NTFS_COLLATION_BINARY, 0U, UINT64_MAX },
-    { "$LOGGED_UTILITY_STREAM", NTFS_ATTR_LOGGED_UTILITY_STREAM, NTFS_COLLATION_BINARY, 0U, UINT64_MAX }
+    { "$STANDARD_INFORMATION", NTFS_ATTR_STANDARD_INFORMATION, NTFS_COLLATION_BINARY, 0x40U, 48U, 72U },
+    { "$ATTRIBUTE_LIST", NTFS_ATTR_ATTRIBUTE_LIST, NTFS_COLLATION_BINARY, 0x80U, 0U, UINT64_MAX },
+    { "$FILE_NAME", NTFS_ATTR_FILE_NAME, NTFS_COLLATION_BINARY, 0x42U, 68U, 578U },
+    { "$OBJECT_ID", NTFS_ATTR_OBJECT_ID, NTFS_COLLATION_BINARY, 0x40U, 0U, 256U },
+    { "$SECURITY_DESCRIPTOR", NTFS_ATTR_SECURITY_DESCRIPTOR, NTFS_COLLATION_BINARY, 0x80U, 0U, UINT64_MAX },
+    { "$VOLUME_NAME", NTFS_ATTR_VOLUME_NAME, NTFS_COLLATION_BINARY, 0x40U, 2U, 256U },
+    { "$VOLUME_INFORMATION", NTFS_ATTR_VOLUME_INFORMATION, NTFS_COLLATION_BINARY, 0x40U, 12U, 12U },
+    { "$DATA", NTFS_ATTR_DATA, NTFS_COLLATION_BINARY, 0x00U, 0U, UINT64_MAX },
+    { "$INDEX_ROOT", NTFS_ATTR_INDEX_ROOT, NTFS_COLLATION_BINARY, 0x40U, 0U, UINT64_MAX },
+    { "$INDEX_ALLOCATION", NTFS_ATTR_INDEX_ALLOCATION, NTFS_COLLATION_BINARY, 0x80U, 0U, UINT64_MAX },
+    { "$BITMAP", NTFS_ATTR_BITMAP, NTFS_COLLATION_BINARY, 0x80U, 0U, UINT64_MAX },
+    { "$REPARSE_POINT", NTFS_ATTR_REPARSE_POINT, NTFS_COLLATION_BINARY, 0x80U, 0U, 16384U },
+    { "$EA_INFORMATION", NTFS_ATTR_EA_INFORMATION, NTFS_COLLATION_BINARY, 0x40U, 8U, 8U },
+    { "$EA", NTFS_ATTR_EA, NTFS_COLLATION_BINARY, 0x00U, 0U, 65536U },
+    { "$LOGGED_UTILITY_STREAM", NTFS_ATTR_LOGGED_UTILITY_STREAM, NTFS_COLLATION_BINARY, 0x80U, 0U, 65536U }
 };
+
+static const uint8_t NTFS_ROOT_SECURITY_DESCRIPTOR[] = {
+    0x01U, 0x00U, 0x04U, 0x80U, 0xCCU, 0x00U, 0x00U, 0x00U,
+    0xD8U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x14U, 0x00U, 0x00U, 0x00U, 0x02U, 0x00U, 0xB8U, 0x00U,
+    0x08U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x18U, 0x00U,
+    0xFFU, 0x01U, 0x1FU, 0x00U, 0x01U, 0x02U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x05U, 0x20U, 0x00U, 0x00U, 0x00U,
+    0x20U, 0x02U, 0x00U, 0x00U, 0x00U, 0x0BU, 0x18U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x10U, 0x01U, 0x02U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x05U, 0x20U, 0x00U, 0x00U, 0x00U,
+    0x20U, 0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x14U, 0x00U,
+    0xFFU, 0x01U, 0x1FU, 0x00U, 0x01U, 0x01U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x05U, 0x12U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x0BU, 0x14U, 0x00U, 0x00U, 0x00U, 0x00U, 0x10U,
+    0x01U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x05U,
+    0x12U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x14U, 0x00U,
+    0xBFU, 0x01U, 0x13U, 0x00U, 0x01U, 0x01U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x05U, 0x0BU, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x0BU, 0x14U, 0x00U, 0x00U, 0x00U, 0x01U, 0xE0U,
+    0x01U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x05U,
+    0x0BU, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x18U, 0x00U,
+    0xA9U, 0x00U, 0x12U, 0x00U, 0x01U, 0x02U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x05U, 0x20U, 0x00U, 0x00U, 0x00U,
+    0x21U, 0x02U, 0x00U, 0x00U, 0x00U, 0x0BU, 0x18U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0xA0U, 0x01U, 0x02U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x05U, 0x20U, 0x00U, 0x00U, 0x00U,
+    0x21U, 0x02U, 0x00U, 0x00U, 0x01U, 0x01U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x05U, 0x12U, 0x00U, 0x00U, 0x00U,
+    0x01U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x05U,
+    0x12U, 0x00U, 0x00U, 0x00U
+};
+
+static const uint8_t NTFS_METADATA_SECURITY_DESCRIPTOR[] = {
+    0x01U, 0x00U, 0x04U, 0x80U, 0x48U, 0x00U, 0x00U, 0x00U,
+    0x54U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x14U, 0x00U, 0x00U, 0x00U, 0x02U, 0x00U, 0x34U, 0x00U,
+    0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x14U, 0x00U,
+    0x9FU, 0x01U, 0x12U, 0x00U, 0x01U, 0x01U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x05U, 0x12U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x18U, 0x00U, 0x9FU, 0x01U, 0x12U, 0x00U,
+    0x01U, 0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x05U,
+    0x20U, 0x00U, 0x00U, 0x00U, 0x20U, 0x02U, 0x00U, 0x00U,
+    0x01U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x05U,
+    0x12U, 0x00U, 0x00U, 0x00U, 0x01U, 0x02U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x05U, 0x20U, 0x00U, 0x00U, 0x00U,
+    0x20U, 0x02U, 0x00U, 0x00U
+};
+
+static const uint8_t NTFS_ROOT_TXF_DATA[] = {
+    0x05U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x05U, 0x00U,
+    0x01U, 0x00U, 0x00U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U
+};
+
+static const uint8_t NTFS_UPCASE_INFO[] = {
+    0x20U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x0CU, 0x69U, 0x1BU, 0x6BU, 0x77U, 0x7EU, 0xDCU, 0xDAU,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U
+};
+
+/*
+ * Derived from a Windows quick-formatted NTFS 3.1 reference volume.
+ * The final 128 KiB table MD5 is 7ff498a44e45e77374cc7c962b1b92f2.
+ */
+static const ntfs_upcase_rule NTFS_UPCASE_RULES[] = {
+    { 0x0061U, 0x007AU, 1U, -32 },
+    { 0x00E0U, 0x00F6U, 1U, -32 },
+    { 0x00F8U, 0x00FEU, 1U, -32 },
+    { 0x00FFU, 0x00FFU, 1U, 121 },
+    { 0x0101U, 0x012FU, 2U, -1 },
+    { 0x0133U, 0x0137U, 2U, -1 },
+    { 0x013AU, 0x0148U, 2U, -1 },
+    { 0x014BU, 0x0177U, 2U, -1 },
+    { 0x017AU, 0x017EU, 2U, -1 },
+    { 0x0180U, 0x0180U, 1U, 195 },
+    { 0x0183U, 0x0185U, 2U, -1 },
+    { 0x0188U, 0x018CU, 4U, -1 },
+    { 0x0192U, 0x0192U, 1U, -1 },
+    { 0x0195U, 0x0195U, 1U, 97 },
+    { 0x0199U, 0x0199U, 1U, -1 },
+    { 0x019AU, 0x019AU, 1U, 163 },
+    { 0x019EU, 0x019EU, 1U, 130 },
+    { 0x01A1U, 0x01A5U, 2U, -1 },
+    { 0x01A8U, 0x01ADU, 5U, -1 },
+    { 0x01B0U, 0x01B4U, 4U, -1 },
+    { 0x01B6U, 0x01B9U, 3U, -1 },
+    { 0x01BDU, 0x01BDU, 1U, -1 },
+    { 0x01BFU, 0x01BFU, 1U, 56 },
+    { 0x01C6U, 0x01CCU, 3U, -2 },
+    { 0x01CEU, 0x01DCU, 2U, -1 },
+    { 0x01DDU, 0x01DDU, 1U, -79 },
+    { 0x01DFU, 0x01EFU, 2U, -1 },
+    { 0x01F3U, 0x01F3U, 1U, -2 },
+    { 0x01F5U, 0x01F9U, 4U, -1 },
+    { 0x01FBU, 0x021FU, 2U, -1 },
+    { 0x0223U, 0x0233U, 2U, -1 },
+    { 0x023CU, 0x0242U, 6U, -1 },
+    { 0x0247U, 0x024FU, 2U, -1 },
+    { 0x0250U, 0x0250U, 1U, 10783 },
+    { 0x0251U, 0x0251U, 1U, 10780 },
+    { 0x0253U, 0x0253U, 1U, -210 },
+    { 0x0254U, 0x0254U, 1U, -206 },
+    { 0x0256U, 0x0257U, 1U, -205 },
+    { 0x0259U, 0x0259U, 1U, -202 },
+    { 0x025BU, 0x025BU, 1U, -203 },
+    { 0x0260U, 0x0260U, 1U, -205 },
+    { 0x0263U, 0x0263U, 1U, -207 },
+    { 0x0268U, 0x0268U, 1U, -209 },
+    { 0x0269U, 0x0269U, 1U, -211 },
+    { 0x026BU, 0x026BU, 1U, 10743 },
+    { 0x026FU, 0x026FU, 1U, -211 },
+    { 0x0271U, 0x0271U, 1U, 10749 },
+    { 0x0272U, 0x0272U, 1U, -213 },
+    { 0x0275U, 0x0275U, 1U, -214 },
+    { 0x027DU, 0x027DU, 1U, 10727 },
+    { 0x0280U, 0x0283U, 3U, -218 },
+    { 0x0288U, 0x0288U, 1U, -218 },
+    { 0x0289U, 0x0289U, 1U, -69 },
+    { 0x028AU, 0x028BU, 1U, -217 },
+    { 0x028CU, 0x028CU, 1U, -71 },
+    { 0x0292U, 0x0292U, 1U, -219 },
+    { 0x0371U, 0x0373U, 2U, -1 },
+    { 0x0377U, 0x0377U, 1U, -1 },
+    { 0x037BU, 0x037DU, 1U, 130 },
+    { 0x03ACU, 0x03ACU, 1U, -38 },
+    { 0x03ADU, 0x03AFU, 1U, -37 },
+    { 0x03B1U, 0x03C1U, 1U, -32 },
+    { 0x03C3U, 0x03CBU, 1U, -32 },
+    { 0x03CCU, 0x03CCU, 1U, -64 },
+    { 0x03CDU, 0x03CEU, 1U, -63 },
+    { 0x03D7U, 0x03D7U, 1U, -8 },
+    { 0x03D9U, 0x03EFU, 2U, -1 },
+    { 0x03F2U, 0x03F2U, 1U, 7 },
+    { 0x03F8U, 0x03FBU, 3U, -1 },
+    { 0x0430U, 0x044FU, 1U, -32 },
+    { 0x0450U, 0x045FU, 1U, -80 },
+    { 0x0461U, 0x0481U, 2U, -1 },
+    { 0x048BU, 0x04BFU, 2U, -1 },
+    { 0x04C2U, 0x04CEU, 2U, -1 },
+    { 0x04CFU, 0x04CFU, 1U, -15 },
+    { 0x04D1U, 0x0523U, 2U, -1 },
+    { 0x0561U, 0x0586U, 1U, -48 },
+    { 0x1D79U, 0x1D79U, 1U, 35332 },
+    { 0x1D7DU, 0x1D7DU, 1U, 3814 },
+    { 0x1E01U, 0x1E95U, 2U, -1 },
+    { 0x1EA1U, 0x1EFFU, 2U, -1 },
+    { 0x1F00U, 0x1F07U, 1U, 8 },
+    { 0x1F10U, 0x1F15U, 1U, 8 },
+    { 0x1F20U, 0x1F27U, 1U, 8 },
+    { 0x1F30U, 0x1F37U, 1U, 8 },
+    { 0x1F40U, 0x1F45U, 1U, 8 },
+    { 0x1F51U, 0x1F57U, 2U, 8 },
+    { 0x1F60U, 0x1F67U, 1U, 8 },
+    { 0x1F70U, 0x1F71U, 1U, 74 },
+    { 0x1F72U, 0x1F75U, 1U, 86 },
+    { 0x1F76U, 0x1F77U, 1U, 100 },
+    { 0x1F78U, 0x1F79U, 1U, 128 },
+    { 0x1F7AU, 0x1F7BU, 1U, 112 },
+    { 0x1F7CU, 0x1F7DU, 1U, 126 },
+    { 0x1F80U, 0x1F87U, 1U, 8 },
+    { 0x1F90U, 0x1F97U, 1U, 8 },
+    { 0x1FA0U, 0x1FA7U, 1U, 8 },
+    { 0x1FB0U, 0x1FB1U, 1U, 8 },
+    { 0x1FB3U, 0x1FC3U, 16U, 9 },
+    { 0x1FD0U, 0x1FD1U, 1U, 8 },
+    { 0x1FE0U, 0x1FE1U, 1U, 8 },
+    { 0x1FE5U, 0x1FE5U, 1U, 7 },
+    { 0x1FF3U, 0x1FF3U, 1U, 9 },
+    { 0x214EU, 0x214EU, 1U, -28 },
+    { 0x2170U, 0x217FU, 1U, -16 },
+    { 0x2184U, 0x2184U, 1U, -1 },
+    { 0x24D0U, 0x24E9U, 1U, -26 },
+    { 0x2C30U, 0x2C5EU, 1U, -48 },
+    { 0x2C61U, 0x2C61U, 1U, -1 },
+    { 0x2C65U, 0x2C65U, 1U, -10795 },
+    { 0x2C66U, 0x2C66U, 1U, -10792 },
+    { 0x2C68U, 0x2C6CU, 2U, -1 },
+    { 0x2C73U, 0x2C76U, 3U, -1 },
+    { 0x2C81U, 0x2CE3U, 2U, -1 },
+    { 0x2D00U, 0x2D25U, 1U, -7264 },
+    { 0xA641U, 0xA65FU, 2U, -1 },
+    { 0xA663U, 0xA66DU, 2U, -1 },
+    { 0xA681U, 0xA697U, 2U, -1 },
+    { 0xA723U, 0xA72FU, 2U, -1 },
+    { 0xA733U, 0xA76FU, 2U, -1 },
+    { 0xA77AU, 0xA77CU, 2U, -1 },
+    { 0xA77FU, 0xA787U, 2U, -1 },
+    { 0xA78CU, 0xA78CU, 1U, -1 },
+    { 0xFF41U, 0xFF5AU, 1U, -32 }
+};
+
+static void ntfs_apply_upcase_rule(uint8_t* data, const ntfs_upcase_rule* rule) {
+    uint32_t codepoint;
+
+    if ((data == NULL) || (rule == NULL) || (rule->step == 0U)) {
+        return;
+    }
+
+    for (codepoint = rule->first; codepoint <= rule->last; codepoint += rule->step) {
+        mkfs_store_le16(
+            data + ((size_t)codepoint * 2U),
+            (uint16_t)((int32_t)codepoint + rule->delta)
+        );
+    }
+}
 
 size_t ntfs_build_upcase_table(uint8_t* data, size_t data_capacity) {
     uint32_t codepoint;
+    size_t index;
 
     if ((data == NULL) || (data_capacity < NTFS_UPCASE_TABLE_BYTES)) {
         return 0U;
     }
 
     for (codepoint = 0U; codepoint <= 0xFFFFU; ++codepoint) {
-        uint16_t mapped = (uint16_t)codepoint;
-
-        if ((codepoint >= (uint32_t)'a') && (codepoint <= (uint32_t)'z')) {
-            mapped = (uint16_t)(codepoint - ((uint32_t)'a' - (uint32_t)'A'));
-        }
-        mkfs_store_le16(data + ((size_t)codepoint * 2U), mapped);
+        mkfs_store_le16(data + ((size_t)codepoint * 2U), (uint16_t)codepoint);
+    }
+    for (index = 0U; index < (sizeof(NTFS_UPCASE_RULES) / sizeof(NTFS_UPCASE_RULES[0])); ++index) {
+        ntfs_apply_upcase_rule(data, &NTFS_UPCASE_RULES[index]);
     }
     return NTFS_UPCASE_TABLE_BYTES;
 }
@@ -64,9 +282,37 @@ size_t ntfs_build_attrdef_table(uint8_t* data, size_t data_capacity) {
         mkfs_store_le32(entry + 128U, NTFS_ATTRDEF_SPECS[index].type);
         mkfs_store_le32(entry + 132U, 0U);
         mkfs_store_le32(entry + 136U, NTFS_ATTRDEF_SPECS[index].collation_rule);
-        mkfs_store_le32(entry + 140U, 0U);
+        mkfs_store_le32(entry + 140U, NTFS_ATTRDEF_SPECS[index].flags);
         mkfs_store_le64(entry + 144U, NTFS_ATTRDEF_SPECS[index].minimum_size);
         mkfs_store_le64(entry + 152U, NTFS_ATTRDEF_SPECS[index].maximum_size);
     }
     return NTFS_ATTRDEF_TABLE_BYTES;
+}
+
+const uint8_t* ntfs_upcase_info(size_t* size_out) {
+    if (size_out != NULL) {
+        *size_out = sizeof(NTFS_UPCASE_INFO);
+    }
+    return NTFS_UPCASE_INFO;
+}
+
+const uint8_t* ntfs_root_security_descriptor(size_t* size_out) {
+    if (size_out != NULL) {
+        *size_out = sizeof(NTFS_ROOT_SECURITY_DESCRIPTOR);
+    }
+    return NTFS_ROOT_SECURITY_DESCRIPTOR;
+}
+
+const uint8_t* ntfs_metadata_security_descriptor(size_t* size_out) {
+    if (size_out != NULL) {
+        *size_out = sizeof(NTFS_METADATA_SECURITY_DESCRIPTOR);
+    }
+    return NTFS_METADATA_SECURITY_DESCRIPTOR;
+}
+
+const uint8_t* ntfs_root_txf_data(size_t* size_out) {
+    if (size_out != NULL) {
+        *size_out = sizeof(NTFS_ROOT_TXF_DATA);
+    }
+    return NTFS_ROOT_TXF_DATA;
 }

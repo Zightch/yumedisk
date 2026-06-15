@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define NTFS_BOOT_SECTOR_COUNT 16U
-#define NTFS_SYSTEM_RECORD_COUNT 16U
+#define NTFS_SYSTEM_RECORD_COUNT 20U
 #define NTFS_MIN_VOLUME_SIZE_BYTES (64ULL * 1024ULL * 1024ULL)
 #define NTFS_LOGFILE_DEFAULT_BYTES (1024ULL * 1024ULL)
 #define NTFS_UPCASE_TABLE_BYTES 131072U
@@ -39,13 +39,17 @@ typedef enum ntfs_collation_rule {
     NTFS_COLLATION_BINARY = 0x00000000UL,
     NTFS_COLLATION_FILE_NAME = 0x00000001UL,
     NTFS_COLLATION_ULONG = 0x00000010UL,
-    NTFS_COLLATION_SECURITY_HASH = 0x00000012UL
+    NTFS_COLLATION_SID = 0x00000011UL,
+    NTFS_COLLATION_SECURITY_HASH = 0x00000012UL,
+    NTFS_COLLATION_ULONGS = 0x00000013UL
 } ntfs_collation_rule;
 
 typedef enum ntfs_file_attribute {
     NTFS_FILE_ATTRIBUTE_HIDDEN = 0x00000002UL,
     NTFS_FILE_ATTRIBUTE_SYSTEM = 0x00000004UL,
-    NTFS_FILE_ATTRIBUTE_DIRECTORY = 0x00000010UL
+    NTFS_FILE_ATTRIBUTE_DIRECTORY = 0x00000010UL,
+    NTFS_FILE_ATTRIBUTE_ARCHIVE = 0x00000020UL,
+    NTFS_FILE_ATTRIBUTE_VIEW_INDEX = 0x20000000UL
 } ntfs_file_attribute;
 
 typedef enum ntfs_file_name_flag {
@@ -55,6 +59,7 @@ typedef enum ntfs_file_name_flag {
 typedef enum ntfs_record_flag {
     NTFS_RECORD_FLAG_IN_USE = 0x0001U,
     NTFS_RECORD_FLAG_DIRECTORY = 0x0002U,
+    NTFS_RECORD_FLAG_EXTENSION = 0x0004U,
     NTFS_RECORD_FLAG_INDEX_PRESENT = 0x0008U
 } ntfs_record_flag;
 
@@ -82,6 +87,7 @@ typedef struct ntfs_plan {
     uint64_t volume_bitmap_size;
     uint64_t mft_bitmap_size;
     ntfs_extent boot_extent;
+    ntfs_extent mft_bitmap_extent;
     ntfs_extent mft_extent;
     ntfs_extent mftmirr_extent;
     ntfs_extent logfile_extent;

@@ -5,6 +5,24 @@
 #include <string.h>
 #include <time.h>
 
+static uint64_t ntfs_default_logfile_size(uint64_t volume_size_bytes, uint32_t cluster_size) {
+    uint64_t size;
+
+    if (volume_size_bytes < (2ULL * 1024ULL * 1024ULL)) {
+        size = 256ULL * 1024ULL;
+    } else if (volume_size_bytes < 4000000ULL) {
+        size = 512ULL * 1024ULL;
+    } else if (volume_size_bytes <= (200ULL * 1024ULL * 1024ULL)) {
+        size = 2ULL * 1024ULL * 1024ULL;
+    } else if (volume_size_bytes >= (12ULL << 30U)) {
+        size = 64ULL * 1024ULL * 1024ULL;
+    } else {
+        size = volume_size_bytes / 200ULL;
+    }
+
+    return mkfs_align_up_u64(size, (uint64_t)cluster_size);
+}
+
 static uint32_t required_clusters(uint64_t data_size, uint32_t cluster_size) {
     if (data_size == 0U) {
         return 0U;
@@ -81,6 +99,9 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layo
 
     plan->mft_record_count = (plan->record_size == 1024U) ? 64U : 16U;
     plan->used_mft_records = NTFS_SYSTEM_RECORD_COUNT;
+    if (plan->mft_record_count < plan->used_mft_records) {
+        plan->mft_record_count = plan->used_mft_records;
+    }
     plan->total_sectors = layout->partition_sector_count;
     plan->total_clusters = layout->partition_sector_count / (uint64_t)plan->sectors_per_cluster;
     if (plan->total_clusters < 1024ULL) {
@@ -91,14 +112,24 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layo
     plan->boot_extent.data_size = (uint64_t)NTFS_BOOT_SECTOR_COUNT * (uint64_t)plan->sector_size;
     plan->boot_extent.cluster_count = required_clusters(plan->boot_extent.data_size, plan->cluster_size);
 
-    plan->mft_extent.lcn = mkfs_align_up_u64((plan->boot_extent.cluster_count > 4U) ? plan->boot_extent.cluster_count : 4U, 4U);
+    plan->mft_bitmap_size = mkfs_align_up_u64((uint64_t)((plan->mft_record_count + 7U) / 8U), 8U);
+    plan->mft_bitmap_extent.lcn = plan->boot_extent.cluster_count;
+    plan->mft_bitmap_extent.data_size = plan->mft_bitmap_size;
+    plan->mft_bitmap_extent.cluster_count = required_clusters(plan->mft_bitmap_extent.data_size, plan->cluster_size);
+
+    plan->mft_extent.lcn = mkfs_align_up_u64(
+        ((plan->mft_bitmap_extent.lcn + (uint64_t)plan->mft_bitmap_extent.cluster_count) > 4U)
+            ? (plan->mft_bitmap_extent.lcn + (uint64_t)plan->mft_bitmap_extent.cluster_count)
+            : 4U,
+        4U
+    );
     plan->mft_extent.data_size = (uint64_t)plan->mft_record_count * (uint64_t)plan->record_size;
     plan->mft_extent.cluster_count = required_clusters(plan->mft_extent.data_size, plan->cluster_size);
 
     current_lcn = plan->mft_extent.lcn + (uint64_t)plan->mft_extent.cluster_count;
 
     plan->logfile_extent.lcn = current_lcn;
-    plan->logfile_extent.data_size = mkfs_align_up_u64(NTFS_LOGFILE_DEFAULT_BYTES, (uint64_t)plan->cluster_size);
+    plan->logfile_extent.data_size = ntfs_default_logfile_size(layout->total_bytes, plan->cluster_size);
     plan->logfile_extent.cluster_count = required_clusters(plan->logfile_extent.data_size, plan->cluster_size);
     current_lcn += (uint64_t)plan->logfile_extent.cluster_count;
 
@@ -107,7 +138,7 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layo
     plan->attrdef_extent.cluster_count = required_clusters(plan->attrdef_extent.data_size, plan->cluster_size);
     current_lcn += (uint64_t)plan->attrdef_extent.cluster_count;
 
-    plan->volume_bitmap_size = (plan->total_clusters + 7ULL) / 8ULL;
+    plan->volume_bitmap_size = mkfs_align_up_u64((plan->total_clusters + 7ULL) / 8ULL, 8U);
     plan->volume_bitmap_extent.lcn = current_lcn;
     plan->volume_bitmap_extent.data_size = plan->volume_bitmap_size;
     plan->volume_bitmap_extent.cluster_count = required_clusters(plan->volume_bitmap_extent.data_size, plan->cluster_size);
@@ -134,8 +165,6 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layo
         return MKFS_STATUS_LAYOUT_ERROR;
     }
     plan->mftmirr_extent.lcn = mirror_lcn;
-    plan->mft_bitmap_size = (uint64_t)((plan->mft_record_count + 7U) / 8U);
-
     plan->volume_serial = ((uint64_t)mkfs_make_volume_serial() << 32U) | (uint64_t)mkfs_make_volume_serial();
     plan->timestamp_filetime = make_filetime_now();
     return MKFS_STATUS_OK;
