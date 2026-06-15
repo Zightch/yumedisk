@@ -16,9 +16,25 @@ pub(crate) fn commit_network_rescan_resolution(
     network_client_mutex: &Mutex<NetworkClientState>,
     resolution: NetworkRescanServerResolution,
 ) {
+    commit_runtime_rescan_resolution_runtime_only(backend, runtime_store, &resolution);
+    finalize_network_rescan_resolution_sessions(network_client_mutex, resolution);
+}
+
+pub(crate) fn commit_runtime_rescan_resolution_runtime_only(
+    backend: &BackendContext,
+    runtime_store: &mut DiskRuntimeStore,
+    resolution: &NetworkRescanServerResolution,
+) {
+    for action in resolution.actions.iter().cloned() {
+        apply_runtime_action(backend, runtime_store, action);
+    }
+}
+
+pub(crate) fn finalize_network_rescan_resolution_sessions(
+    network_client_mutex: &Mutex<NetworkClientState>,
+    resolution: NetworkRescanServerResolution,
+) {
     commit_server_actions(
-        backend,
-        runtime_store,
         network_client_mutex,
         &resolution.server_addr,
         resolution.actions,
@@ -26,8 +42,6 @@ pub(crate) fn commit_network_rescan_resolution(
 }
 
 fn commit_server_actions(
-    backend: &BackendContext,
-    runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     server_addr: &str,
     actions: Vec<NetworkResolvedAction>,
@@ -74,10 +88,6 @@ fn commit_server_actions(
         if closed_any_session {
             network_client.release_connection_after_session_close(server_addr);
         }
-    }
-
-    for action in actions {
-        apply_runtime_action(backend, runtime_store, action);
     }
 }
 

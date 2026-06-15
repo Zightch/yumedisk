@@ -12,6 +12,7 @@ use network_core::client::SessionOpener;
 use network_core::config::NetworkRuntimeConfig;
 use network_core::config::NetworkRuntimeConfigHandle;
 
+use crate::state::network_client::ConnectionAcquireAction;
 use crate::state::network_client::NetworkClientState;
 
 use super::lock_network_client;
@@ -20,8 +21,22 @@ pub fn acquire_connection(
     network_client_mutex: &Mutex<NetworkClientState>,
     server_addr: &str,
 ) -> Result<Arc<GatewayConnection>, NetworkClientError> {
-    let mut network_client = lock_network_client(network_client_mutex);
-    network_client.acquire_connection(server_addr)
+    loop {
+        let action = {
+            let mut network_client = lock_network_client(network_client_mutex);
+            network_client.begin_acquire_connection(server_addr)
+        };
+
+        match action {
+            ConnectionAcquireAction::Ready(connection) => return Ok(connection),
+            ConnectionAcquireAction::Connect(connect_action) => return connect_action.connect(),
+            ConnectionAcquireAction::Wait(wait_action) => {
+                if let Some(connection) = wait_action.wait() {
+                    return Ok(connection);
+                }
+            }
+        }
+    }
 }
 
 pub fn authenticate(

@@ -29,7 +29,7 @@ pub(super) fn collect_server_observations(
         .collect()
 }
 
-fn collect_task_observation(
+pub(super) fn collect_task_observation(
     network_client_mutex: &Mutex<NetworkClientState>,
     task: NetworkRescanTask,
 ) -> NetworkRescanObservation {

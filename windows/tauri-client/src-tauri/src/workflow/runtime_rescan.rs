@@ -1,3 +1,4 @@
+use std::sync::mpsc;
 use std::thread;
 
 use serde::Serialize;
@@ -10,6 +11,11 @@ use crate::state::client_state::ClientState;
 use crate::workflow::backend_runtime;
 use crate::workflow::network_runtime;
 use crate::workflow::runtime_disk;
+
+#[derive(Debug)]
+struct RuntimeRescanWorkerUpdate {
+    update: runtime_flow::NetworkRescanPlanUpdate,
+}
 
 pub const RUNTIME_DISKS_CHANGED_EVENT: &str = "network-runtime-changed";
 pub const RUNTIME_RESCAN_STATE_CHANGED_EVENT: &str = "runtime-rescan-state-changed";
@@ -131,30 +137,70 @@ fn execute_runtime_rescan(app: &AppHandle) -> Result<(), ApiError> {
     emit_runtime_disks_changed(app);
     emit_app_session_runtime_event(app, app_session_event);
 
-    for plan in plans {
-        let resolution = runtime_flow::resolve_network_rescan_plan(&state.network_client, &plan);
-        let app_session_event = {
-            let mut disk_catalog = state
-                .disk_catalog
-                .lock()
-                .expect("disk catalog mutex should not be poisoned");
-            runtime_flow::commit_network_rescan_resolution(
-                &state.backend,
-                disk_catalog.runtime_store_mut(),
-                &state.network_client,
-                resolution,
-            );
-            let settle_outcome = settle_runtime_side_effects_in_place(
-                &state.backend,
-                disk_catalog.runtime_store_mut(),
-                &state.network_client,
-            );
-            persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())?;
-            settle_outcome.app_session_event
-        };
-        emit_runtime_disks_changed(app);
-        emit_app_session_runtime_event(app, app_session_event);
-    }
+    let (update_sender, update_receiver) = mpsc::channel::<RuntimeRescanWorkerUpdate>();
+    thread::scope(|scope| {
+        for plan in plans {
+            let sender = update_sender.clone();
+            let network_client_mutex = &state.network_client;
+            scope.spawn(move || {
+                for update in
+                    runtime_flow::resolve_network_rescan_plan_updates(network_client_mutex, &plan)
+                {
+                    let _ = sender.send(RuntimeRescanWorkerUpdate { update });
+                }
+            });
+        }
+        drop(update_sender);
+
+        for worker_update in update_receiver {
+            let app_session_event = {
+                let mut disk_catalog = state
+                    .disk_catalog
+                    .lock()
+                    .expect("disk catalog mutex should not be poisoned");
+                let app_session_event = match worker_update.update {
+                    runtime_flow::NetworkRescanPlanUpdate::Progress(ref resolution) => {
+                        runtime_flow::commit_runtime_rescan_resolution_runtime_only(
+                            &state.backend,
+                            disk_catalog.runtime_store_mut(),
+                            resolution,
+                        );
+                        persistence_service::save_client_state(
+                            &state.backend,
+                            disk_catalog.runtime_store(),
+                        )?;
+                        None
+                    }
+                    runtime_flow::NetworkRescanPlanUpdate::Finished(resolution) => {
+                        runtime_flow::commit_runtime_rescan_resolution_runtime_only(
+                            &state.backend,
+                            disk_catalog.runtime_store_mut(),
+                            &resolution,
+                        );
+                        runtime_flow::finalize_network_rescan_resolution_sessions(
+                            &state.network_client,
+                            resolution,
+                        );
+                        let settle_outcome = settle_runtime_side_effects_in_place(
+                            &state.backend,
+                            disk_catalog.runtime_store_mut(),
+                            &state.network_client,
+                        );
+                        persistence_service::save_client_state(
+                            &state.backend,
+                            disk_catalog.runtime_store(),
+                        )?;
+                        settle_outcome.app_session_event
+                    }
+                };
+                app_session_event
+            };
+            emit_runtime_disks_changed(app);
+            emit_app_session_runtime_event(app, app_session_event);
+        }
+
+        Ok::<(), ApiError>(())
+    })?;
 
     let final_app_session_event = finalize_runtime_rescan_side_effects(app)?;
     emit_app_session_runtime_event(app, final_app_session_event);

@@ -55,6 +55,10 @@ export function useHomeBootstrap() {
     resolve: () => void;
     reject: (error: Error) => void;
   }> = [];
+  let homeDiskListRequestSeq = 0;
+  let latestAppliedHomeDiskListSeq = 0;
+  let backgroundRefreshInFlight = false;
+  let backgroundRefreshQueued = false;
 
   function applyHomeDiskListSnapshot(snapshot: HomeDiskListSnapshot): void {
     runtimeDisks.value = snapshot.disks;
@@ -65,6 +69,7 @@ export function useHomeBootstrap() {
     operation: () => Promise<HomeDiskListSnapshot>,
     options: { showLoading?: boolean; preserveSnapshotOnError?: boolean } = {},
   ): Promise<HomeDiskListSnapshot | null> {
+    const requestSeq = ++homeDiskListRequestSeq;
     const showLoading = options.showLoading ?? true;
     const preserveSnapshotOnError = options.preserveSnapshotOnError ?? false;
     if (showLoading) {
@@ -75,14 +80,23 @@ export function useHomeBootstrap() {
 
     try {
       const snapshot = await operation();
-      applyHomeDiskListSnapshot(snapshot);
+      if (requestSeq >= latestAppliedHomeDiskListSeq) {
+        latestAppliedHomeDiskListSeq = requestSeq;
+        applyHomeDiskListSnapshot(snapshot);
+      }
       return snapshot;
     } catch (error) {
+      const isLatestRequest = requestSeq >= latestAppliedHomeDiskListSeq;
       if (!preserveSnapshotOnError) {
-        runtimeDisks.value = [];
-        autoMountCount.value = 0;
+        if (isLatestRequest) {
+          runtimeDisks.value = [];
+          autoMountCount.value = 0;
+        }
       }
-      errorText.value = getErrorMessage(error);
+      if (isLatestRequest) {
+        latestAppliedHomeDiskListSeq = requestSeq;
+        errorText.value = getErrorMessage(error);
+      }
       return null;
     } finally {
       if (showLoading) {
@@ -95,6 +109,26 @@ export function useHomeBootstrap() {
     options: { showLoading?: boolean; preserveSnapshotOnError?: boolean } = {},
   ): Promise<HomeDiskListSnapshot | null> {
     return runHomeDiskListOperation(queryHomeDiskList, options);
+  }
+
+  async function refreshHomeDiskListInBackground(): Promise<void> {
+    if (backgroundRefreshInFlight) {
+      backgroundRefreshQueued = true;
+      return;
+    }
+
+    backgroundRefreshInFlight = true;
+    try {
+      do {
+        backgroundRefreshQueued = false;
+        await loadHomeDiskList({
+          showLoading: false,
+          preserveSnapshotOnError: true,
+        });
+      } while (backgroundRefreshQueued);
+    } finally {
+      backgroundRefreshInFlight = false;
+    }
   }
 
   async function handleRescanRuntimeDisks(
@@ -296,10 +330,7 @@ export function useHomeBootstrap() {
   onMounted(() => {
     void (async () => {
       stopNetworkRuntimeListener = await listen("network-runtime-changed", () => {
-        void loadHomeDiskList({
-          showLoading: false,
-          preserveSnapshotOnError: true,
-        });
+        void refreshHomeDiskListInBackground();
       });
       stopAppSessionRuntimeListener = await listen<AppSessionRuntimeEvent>(
         "app-session-runtime-changed",

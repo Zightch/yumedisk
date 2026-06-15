@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use network_core::client::DiskSession;
 use network_core::client::GatewayConnection;
-use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
 
+pub(crate) use self::connection_pool::ConnectionAcquireAction;
 use self::connection_pool::ConnectionPool;
 use self::drafts::DraftStore;
 use self::opened_sessions::OpenedSessionTable;
@@ -80,12 +80,9 @@ pub struct NetworkClientState {
 }
 
 impl NetworkClientState {
-    pub fn acquire_connection(
-        &mut self,
-        server_addr: &str,
-    ) -> Result<Arc<GatewayConnection>, NetworkClientError> {
+    pub fn begin_acquire_connection(&mut self, server_addr: &str) -> ConnectionAcquireAction {
         self.connection_pool
-            .acquire_connection(server_addr, &self.pending_signals)
+            .begin_acquire_connection(server_addr, &self.pending_signals)
     }
 
     pub fn insert_opened_session(&mut self, session: OpenedNetworkDiskSession) {

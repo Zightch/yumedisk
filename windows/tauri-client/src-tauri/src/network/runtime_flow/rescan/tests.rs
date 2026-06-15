@@ -28,6 +28,9 @@ use network_core::transport::TransportEndpoint;
 use network_core::transport::read_frame_into;
 use network_core::transport::write_frame;
 
+use super::NetworkRescanPlanUpdate;
+use super::collect_network_rescan_plans;
+use super::resolve_network_rescan_plan_updates;
 use super::rescan_network_runtimes;
 use crate::network::NETWORK_BACKEND_CONFLICT_REASON;
 use crate::state::disk_runtime::DiskRuntime;
@@ -693,5 +696,93 @@ fn rescan_network_runtimes_keeps_smallest_ro_local_disk_id_for_backend_conflict(
     );
 
     server.wait_for_closed_sessions(&[211]);
+    server.shutdown();
+}
+
+#[test]
+fn resolve_network_rescan_plan_updates_emits_progress_then_finished() {
+    let server = ScriptedGatewayServer::new(vec![
+        ScriptedDisk {
+            disk_id: "A1b2C3d4E5f6G7h8".to_string(),
+            auth_id: 121,
+            session_id: 221,
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [7; 16],
+            },
+        },
+        ScriptedDisk {
+            disk_id: "Z9y8X7w6V5u4T3s2".to_string(),
+            auth_id: 122,
+            session_id: 222,
+            metadata: SessionMetadata {
+                disk_size_bytes: 8192,
+                read_only: true,
+                backend_id: [8; 16],
+            },
+        },
+    ]);
+    let network_client_mutex = Mutex::new(NetworkClientState::default());
+
+    let mut runtime_store = DiskRuntimeStore::default();
+    runtime_store.insert_runtime(DiskRuntime::new_network(
+        "disk-1".to_string(),
+        "disk-one".to_string(),
+        false,
+        server.server_addr.clone(),
+        "A1b2C3d4E5f6G7h8".to_string(),
+        "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+            .to_string(),
+        1,
+        false,
+        false,
+        false,
+        false,
+    ));
+    runtime_store.insert_runtime(DiskRuntime::new_network(
+        "disk-2".to_string(),
+        "disk-two".to_string(),
+        false,
+        server.server_addr.clone(),
+        "Z9y8X7w6V5u4T3s2".to_string(),
+        "Z9y8X7w6V5u4T3s2abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+            .to_string(),
+        1,
+        false,
+        false,
+        false,
+        false,
+    ));
+
+    let plans = collect_network_rescan_plans(&runtime_store);
+    assert_eq!(plans.len(), 1);
+
+    let updates = resolve_network_rescan_plan_updates(&network_client_mutex, &plans[0]);
+    assert_eq!(updates.len(), 2);
+
+    match &updates[0] {
+        NetworkRescanPlanUpdate::Progress(resolution) => {
+            assert_eq!(resolution.server_addr, server.server_addr);
+            assert_eq!(resolution.actions.len(), 1);
+            assert_eq!(resolution.actions[0].task.local_disk_id, "disk-1");
+        }
+        NetworkRescanPlanUpdate::Finished(_) => {
+            panic!("first update should be progress");
+        }
+    }
+
+    match &updates[1] {
+        NetworkRescanPlanUpdate::Finished(resolution) => {
+            assert_eq!(resolution.server_addr, server.server_addr);
+            assert_eq!(resolution.actions.len(), 2);
+            assert_eq!(resolution.actions[0].task.local_disk_id, "disk-1");
+            assert_eq!(resolution.actions[1].task.local_disk_id, "disk-2");
+        }
+        NetworkRescanPlanUpdate::Progress(_) => {
+            panic!("last update should be finished");
+        }
+    }
+
     server.shutdown();
 }

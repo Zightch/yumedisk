@@ -10,6 +10,7 @@ use super::types::NetworkRescanCandidate;
 use super::types::NetworkRescanCommitResult;
 use super::types::NetworkRescanFailure;
 use super::types::NetworkRescanObservation;
+use super::types::NetworkRescanPlanUpdate;
 use super::types::NetworkRescanServerPlan;
 use super::types::NetworkRescanServerResolution;
 use super::types::NetworkResolvedAction;
@@ -21,21 +22,50 @@ pub(crate) fn resolve_network_rescan_plan(
     plan: &NetworkRescanServerPlan,
 ) -> NetworkRescanServerResolution {
     let observations = collect_server_observations(network_client_mutex, &plan.tasks);
-    let actions = resolve_server_actions(observations);
+    let actions = resolve_server_actions(&observations);
     NetworkRescanServerResolution {
         server_addr: plan.server_addr.clone(),
         actions,
     }
 }
 
-fn resolve_server_actions(
-    observations: Vec<NetworkRescanObservation>,
+pub(crate) fn resolve_network_rescan_plan_updates(
+    network_client_mutex: &Mutex<NetworkClientState>,
+    plan: &NetworkRescanServerPlan,
+) -> Vec<NetworkRescanPlanUpdate> {
+    let mut observations = Vec::with_capacity(plan.tasks.len());
+    let mut updates = Vec::with_capacity(plan.tasks.len());
+
+    for (index, task) in plan.tasks.iter().cloned().enumerate() {
+        observations.push(super::observe::collect_task_observation(
+            network_client_mutex,
+            task,
+        ));
+
+        let actions = resolve_server_actions(&observations);
+        let resolution = NetworkRescanServerResolution {
+            server_addr: plan.server_addr.clone(),
+            actions,
+        };
+
+        if index + 1 == plan.tasks.len() {
+            updates.push(NetworkRescanPlanUpdate::Finished(resolution));
+        } else {
+            updates.push(NetworkRescanPlanUpdate::Progress(resolution));
+        }
+    }
+
+    updates
+}
+
+pub(super) fn resolve_server_actions(
+    observations: &[NetworkRescanObservation],
 ) -> Vec<NetworkResolvedAction> {
     let mut failure_actions = Vec::new();
     let mut candidate_groups = BTreeMap::<[u8; 16], Vec<NetworkRescanCandidate>>::new();
 
     for observation in observations {
-        match observation {
+        match observation.clone() {
             NetworkRescanObservation::Failure(failure) => {
                 failure_actions.push(build_failure_action(failure));
             }

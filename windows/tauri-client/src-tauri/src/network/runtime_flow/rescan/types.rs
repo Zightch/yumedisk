@@ -27,6 +27,12 @@ pub(crate) struct NetworkRescanServerResolution {
     pub(super) actions: Vec<NetworkResolvedAction>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum NetworkRescanPlanUpdate {
+    Progress(NetworkRescanServerResolution),
+    Finished(NetworkRescanServerResolution),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CandidateSource {
     Existing,

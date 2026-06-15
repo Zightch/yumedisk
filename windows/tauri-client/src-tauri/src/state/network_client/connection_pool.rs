@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
 
 use network_core::client::GatewayConnection;
 use network_core::client::NetworkClientError;
@@ -9,66 +11,271 @@ use super::pending_events::PendingNetworkSignals;
 
 #[derive(Debug, Default)]
 pub struct ConnectionPool {
-    entries: HashMap<String, Arc<GatewayConnection>>,
+    entries: HashMap<String, Arc<ConnectionEntry>>,
+}
+
+#[derive(Debug)]
+enum ConnectionEntryState {
+    Empty,
+    Connecting,
+    Ready(Arc<GatewayConnection>),
+}
+
+#[derive(Debug)]
+struct ConnectionEntry {
+    state: Mutex<ConnectionEntryState>,
+    state_changed: Condvar,
+}
+
+#[derive(Debug)]
+pub(crate) enum ConnectionAcquireAction {
+    Ready(Arc<GatewayConnection>),
+    Connect(ConnectionConnectAction),
+    Wait(ConnectionWaitAction),
+}
+
+#[derive(Debug)]
+pub(crate) struct ConnectionConnectAction {
+    connection: Arc<GatewayConnection>,
+    entry: Arc<ConnectionEntry>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ConnectionWaitAction {
+    entry: Arc<ConnectionEntry>,
+}
+
+impl ConnectionConnectAction {
+    pub(crate) fn connect(self) -> Result<Arc<GatewayConnection>, NetworkClientError> {
+        let result = self.connection.connect();
+        self.entry.finish_connect(Arc::clone(&self.connection), result)
+    }
+}
+
+impl ConnectionWaitAction {
+    pub(crate) fn wait(self) -> Option<Arc<GatewayConnection>> {
+        self.entry.wait_until_ready()
+    }
+}
+
+impl ConnectionEntry {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ConnectionEntryState::Empty),
+            state_changed: Condvar::new(),
+        }
+    }
+
+    fn begin_acquire(
+        self: &Arc<Self>,
+        server_addr: &str,
+        signals: &PendingNetworkSignals,
+    ) -> ConnectionAcquireAction {
+        let mut state = self
+            .state
+            .lock()
+            .expect("connection entry state should not be poisoned");
+
+        loop {
+            match &*state {
+                ConnectionEntryState::Ready(connection) if connection.is_connected() => {
+                    return ConnectionAcquireAction::Ready(Arc::clone(connection));
+                }
+                ConnectionEntryState::Ready(_) => {
+                    *state = ConnectionEntryState::Empty;
+                }
+                ConnectionEntryState::Connecting => {
+                    return ConnectionAcquireAction::Wait(ConnectionWaitAction {
+                        entry: Arc::clone(self),
+                    });
+                }
+                ConnectionEntryState::Empty => {
+                    let connection =
+                        GatewayConnection::new(TransportEndpoint::new(server_addr.to_string()));
+                    connection
+                        .set_session_notice_handler(Some(signals.session_notice_handler(server_addr)));
+                    connection.set_session_data_changed_handler(Some(
+                        signals.session_data_changed_handler(server_addr),
+                    ));
+                    connection.set_disconnect_handler(Some(signals.disconnect_handler(server_addr)));
+                    *state = ConnectionEntryState::Connecting;
+                    return ConnectionAcquireAction::Connect(ConnectionConnectAction {
+                        connection,
+                        entry: Arc::clone(self),
+                    });
+                }
+            }
+        }
+    }
+
+    fn finish_connect(
+        &self,
+        connection: Arc<GatewayConnection>,
+        result: Result<(), NetworkClientError>,
+    ) -> Result<Arc<GatewayConnection>, NetworkClientError> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("connection entry state should not be poisoned");
+
+        match result {
+            Ok(()) => {
+                *state = ConnectionEntryState::Ready(Arc::clone(&connection));
+                self.state_changed.notify_all();
+                Ok(connection)
+            }
+            Err(error) => {
+                *state = ConnectionEntryState::Empty;
+                self.state_changed.notify_all();
+                Err(error)
+            }
+        }
+    }
+
+    fn wait_until_ready(&self) -> Option<Arc<GatewayConnection>> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("connection entry state should not be poisoned");
+
+        loop {
+            match &*state {
+                ConnectionEntryState::Ready(connection) if connection.is_connected() => {
+                    return Some(Arc::clone(connection));
+                }
+                ConnectionEntryState::Ready(_) => {
+                    *state = ConnectionEntryState::Empty;
+                    return None;
+                }
+                ConnectionEntryState::Empty => {
+                    return None;
+                }
+                ConnectionEntryState::Connecting => {
+                    state = self
+                        .state_changed
+                        .wait(state)
+                        .expect("connection entry state should not be poisoned");
+                }
+            }
+        }
+    }
+
+    fn release_after_session_close(&self) -> bool {
+        let connection = {
+            let state = self
+                .state
+                .lock()
+                .expect("connection entry state should not be poisoned");
+            match &*state {
+                ConnectionEntryState::Ready(connection) => Arc::clone(connection),
+                ConnectionEntryState::Empty => return true,
+                ConnectionEntryState::Connecting => return false,
+            }
+        };
+
+        if connection.should_close_after_session_close() {
+            let _ = connection.close();
+        }
+
+        self.clear_if_disconnected(&connection)
+    }
+
+    fn cleanup_if_idle(&self) -> bool {
+        let connection = {
+            let state = self
+                .state
+                .lock()
+                .expect("connection entry state should not be poisoned");
+            match &*state {
+                ConnectionEntryState::Ready(connection) => Arc::clone(connection),
+                ConnectionEntryState::Empty => return true,
+                ConnectionEntryState::Connecting => return false,
+            }
+        };
+
+        if connection.should_close_after_session_close() {
+            let _ = connection.close();
+        }
+
+        self.clear_if_disconnected(&connection)
+    }
+
+    fn clear_if_disconnected(&self, expected_connection: &Arc<GatewayConnection>) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .expect("connection entry state should not be poisoned");
+
+        match &*state {
+            ConnectionEntryState::Ready(connection)
+                if Arc::ptr_eq(connection, expected_connection) && !connection.is_connected() =>
+            {
+                *state = ConnectionEntryState::Empty;
+                true
+            }
+            ConnectionEntryState::Empty => true,
+            _ => false,
+        }
+    }
 }
 
 impl ConnectionPool {
-    pub fn connection(&self, server_addr: &str) -> Option<Arc<GatewayConnection>> {
-        self.entries.get(server_addr).and_then(|connection| {
-            if connection.is_connected() {
-                Some(Arc::clone(connection))
-            } else {
-                None
-            }
-        })
-    }
-
-    pub fn acquire_connection(
+    pub fn begin_acquire_connection(
         &mut self,
         server_addr: &str,
         signals: &PendingNetworkSignals,
-    ) -> Result<Arc<GatewayConnection>, NetworkClientError> {
-        if let Some(connection) = self.connection(server_addr) {
-            return Ok(connection);
-        }
+    ) -> ConnectionAcquireAction {
+        let entry = self
+            .entries
+            .entry(server_addr.to_string())
+            .or_insert_with(|| Arc::new(ConnectionEntry::new()))
+            .clone();
 
-        let connection = GatewayConnection::new(TransportEndpoint::new(server_addr.to_string()));
-        connection.set_session_notice_handler(Some(signals.session_notice_handler(server_addr)));
-        connection.set_session_data_changed_handler(Some(
-            signals.session_data_changed_handler(server_addr),
-        ));
-        connection.set_disconnect_handler(Some(signals.disconnect_handler(server_addr)));
-        connection.connect()?;
-        self.entries
-            .insert(server_addr.to_string(), Arc::clone(&connection));
-        Ok(connection)
+        entry.begin_acquire(server_addr, signals)
     }
 
     pub fn release_connection_after_session_close(&mut self, server_addr: &str) {
-        let should_close = self
+        let should_remove = self
             .entries
             .get(server_addr)
-            .map(|connection| connection.should_close_after_session_close())
+            .map(|entry| entry.release_after_session_close())
             .unwrap_or(false);
 
-        if let Some(connection) = self.entries.get(server_addr).cloned() {
-            if should_close {
-                let _ = connection.close();
-            }
-            if !connection.is_connected() {
-                self.entries.remove(server_addr);
-            }
+        if should_remove {
+            self.entries.remove(server_addr);
         }
     }
 
     pub fn cleanup_connection_if_idle(&mut self, server_addr: &str) {
-        if let Some(connection) = self.entries.get(server_addr).cloned() {
-            if connection.should_close_after_session_close() {
-                let _ = connection.close();
-            }
-            if !connection.is_connected() {
-                self.entries.remove(server_addr);
-            }
+        let should_remove = self
+            .entries
+            .get(server_addr)
+            .map(|entry| entry.cleanup_if_idle())
+            .unwrap_or(false);
+
+        if should_remove {
+            self.entries.remove(server_addr);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectionAcquireAction;
+    use super::ConnectionPool;
+    use crate::state::network_client::pending_events::PendingNetworkSignals;
+
+    #[test]
+    fn begin_acquire_gates_same_server_and_allows_other_servers() {
+        let mut pool = ConnectionPool::default();
+        let signals = PendingNetworkSignals::default();
+
+        let first = pool.begin_acquire_connection("127.0.0.1:9736", &signals);
+        let second = pool.begin_acquire_connection("127.0.0.1:9736", &signals);
+        let third = pool.begin_acquire_connection("192.168.1.10:9736", &signals);
+
+        assert!(matches!(first, ConnectionAcquireAction::Connect(_)));
+        assert!(matches!(second, ConnectionAcquireAction::Wait(_)));
+        assert!(matches!(third, ConnectionAcquireAction::Connect(_)));
     }
 }

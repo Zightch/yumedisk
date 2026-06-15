@@ -21,9 +21,11 @@ use super::lock_network_client;
 use super::validation;
 
 pub(crate) use rescan::collect_network_rescan_plans;
-pub(crate) use rescan::commit_network_rescan_resolution;
+pub(crate) use rescan::commit_runtime_rescan_resolution_runtime_only;
+pub(crate) use rescan::finalize_network_rescan_resolution_sessions;
+pub(crate) use rescan::NetworkRescanPlanUpdate;
 pub use rescan::rescan_network_runtimes;
-pub(crate) use rescan::resolve_network_rescan_plan;
+pub(crate) use rescan::resolve_network_rescan_plan_updates;
 
 pub fn mount_network_disk(
     backend: &BackendContext,
