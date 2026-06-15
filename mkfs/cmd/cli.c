@@ -133,6 +133,7 @@ mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
             return MKFS_STATUS_USAGE;
         }
         if ((strcmp(argument, "--yes") == 0) || (strcmp(argument, "-y") == 0)) {
+            options->assume_yes = 1;
             continue;
         }
         if ((strcmp(argument, "--fs") == 0) || (strcmp(argument, "-f") == 0)) {
@@ -189,7 +190,7 @@ void mkfs_print_usage(FILE* stream, const char* program_name) {
         "  --align, -a <sectors>      alignment in sectors, default 8\n"
         "  --partition, -P <gpt|mbr>  partition table, default gpt\n"
         "  --new, -n <MiB>            create new image file with the given size\n"
-        "  --yes, -y                  accepted for compatibility and ignored\n",
+        "  --yes, -y                  skip confirmation when formatting an existing file\n",
         (program_name != NULL) ? program_name : "yumedisk-mkfs"
     );
 }

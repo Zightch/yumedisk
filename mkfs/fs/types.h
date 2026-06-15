@@ -23,6 +23,7 @@ typedef struct mkfs_options {
     mkfs_partition_kind partition_kind;
     uint32_t sector_size;
     uint32_t align_sectors;
+    int assume_yes;
     int has_new_size;
     uint64_t new_size_mib;
 } mkfs_options;

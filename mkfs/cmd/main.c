@@ -72,10 +72,12 @@ int main(int argc, char** argv) {
             return (int)status;
         }
 
-        status = confirm_format();
-        if (status != MKFS_STATUS_OK) {
-            fprintf(stderr, "mkfs cancelled: %s\n", mkfs_status_string(status));
-            return (int)status;
+        if (!options.assume_yes) {
+            status = confirm_format();
+            if (status != MKFS_STATUS_OK) {
+                fprintf(stderr, "mkfs cancelled: %s\n", mkfs_status_string(status));
+                return (int)status;
+            }
         }
     }
 
