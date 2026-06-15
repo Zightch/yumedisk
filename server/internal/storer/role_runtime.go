@@ -2,6 +2,7 @@ package storer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -17,8 +18,10 @@ type Runtime interface {
 	Run(ctx context.Context) error
 }
 
-const storerLinkHeartbeatTimeout = 15 * time.Second
+const storerLinkHeartbeatTimeout = 10 * time.Second
 const storerLinkReconnectInterval = 5 * time.Second
+
+var ErrStorerBootstrapFatal = errors.New("storer bootstrap fatal")
 
 type StorerRuntime struct {
 	links    []*storerLinkWorker
@@ -76,17 +79,30 @@ func NewStorerRuntime(cfg config.StorerConfig, core *Core) (*StorerRuntime, erro
 
 func (r *StorerRuntime) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
+	errCh := make(chan error, len(r.links))
 	for _, link := range r.links {
 		wg.Add(1)
 		go func(link *storerLinkWorker) {
 			defer wg.Done()
-			link.Run(ctx, &r.nextConn)
+			if err := link.Run(ctx, &r.nextConn); err != nil {
+				errCh <- err
+			}
 		}(link)
 	}
 
-	<-ctx.Done()
-	wg.Wait()
-	return nil
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-ctx.Done():
+		<-done
+		return nil
+	case err := <-errCh:
+		return err
+	}
 }
 
 type RoleRuntime struct {
@@ -181,25 +197,28 @@ func newStorerLinkWorker(label string, linkRuntime *storegatewaylink.LinkRuntime
 	}
 }
 
-func (w *storerLinkWorker) Run(ctx context.Context, nextConn *atomic.Uint64) {
+func (w *storerLinkWorker) Run(ctx context.Context, nextConn *atomic.Uint64) error {
 	if w == nil || w.linkRuntime == nil {
-		return
+		return nil
 	}
 
 	for {
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 
 		connectionID := nextConn.Add(1)
-		_ = w.linkRuntime.Run(ctx, connectionID, func() {
+		err := w.linkRuntime.Run(ctx, connectionID, func() {
 			if w.reconnectingLog {
 				w.logf("%s重连成功", w.label)
 				w.reconnectingLog = false
 			}
 		})
+		if err != nil && storegatewaylink.IsRegisterBootstrapFatal(err) {
+			return fmt.Errorf("%w: %s bootstrap failed: %v", ErrStorerBootstrapFatal, w.label, err)
+		}
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 
 		if !w.reconnectingLog {
@@ -213,7 +232,7 @@ func (w *storerLinkWorker) Run(ctx context.Context, nextConn *atomic.Uint64) {
 			if !timer.Stop() {
 				<-timer.C
 			}
-			return
+			return nil
 		case <-timer.C:
 		}
 	}

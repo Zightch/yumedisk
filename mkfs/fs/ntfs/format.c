@@ -16,10 +16,11 @@ static uint64_t extent_allocated_size(const ntfs_plan* plan, const ntfs_extent* 
 }
 
 static mkfs_status zero_extent(mkfs_io* volume_io, const ntfs_plan* plan, const ntfs_extent* extent) {
-    return mkfs_io_zero_range(
+    return mkfs_io_byte_range(
         volume_io,
         extent_offset_bytes(plan, extent),
-        (uint64_t)extent->cluster_count * (uint64_t)plan->cluster_size
+        (uint64_t)extent->cluster_count * (uint64_t)plan->cluster_size,
+        0U
     );
 }
 
@@ -96,7 +97,7 @@ static mkfs_status write_boot_regions(
 
     build_boot_sector(options, volume, plan, sector);
 
-    status = mkfs_io_zero_range(volume_io, 0U, plan->boot_extent.data_size);
+    status = mkfs_io_byte_range(volume_io, 0U, plan->boot_extent.data_size, 0U);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
@@ -105,10 +106,11 @@ static mkfs_status write_boot_regions(
         return status;
     }
 
-    status = mkfs_io_zero_range(
+    status = mkfs_io_byte_range(
         volume_io,
         ((volume->total_sectors - 1ULL) * (uint64_t)options->sector_size),
-        (uint64_t)options->sector_size
+        (uint64_t)options->sector_size,
+        0U
     );
     if (status != MKFS_STATUS_OK) {
         return status;

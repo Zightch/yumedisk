@@ -521,22 +521,26 @@ func TestStorerRuntimeServesDataPlaneWithoutClientAuth(t *testing.T) {
 	}
 	defer conn.Close()
 
-	registerReq := proto.BuildStorerRegisterRequestBody(proto.StorerRegisterRequest{
-		GatewayToken: "gateway-token",
-		DiskID:       material.DiskID,
-		AuthVerifier: material.AuthVerifier,
-	})
-	registerPayload := make([]byte, proto.HeaderSize+len(registerReq))
-	proto.EncodeHeader(proto.Header{
-		ProtocolVersion: proto.ProtocolVersion,
-		HeaderLen:       proto.HeaderSize,
-		OpCode:          proto.OpStorerRegister,
-		RequestID:       1,
-	}, registerPayload)
-	copy(registerPayload[proto.HeaderSize:], registerReq)
-	registerResp := mustRoundTrip(t, conn, registerPayload)
-	if header := mustParseHeader(t, registerResp); header.StatusCode != proto.StatusOK {
-		t.Fatalf("register status: %d", header.StatusCode)
+	registerReq := mustReadFrame(t, conn)
+	registerHeader := mustParseHeader(t, registerReq)
+	if registerHeader.OpCode != proto.OpStorerRegister {
+		t.Fatalf("unexpected register opcode: %d", registerHeader.OpCode)
+	}
+	registerBody, err := proto.ParseStorerRegisterRequestBody(registerReq[proto.HeaderSize:])
+	if err != nil {
+		t.Fatalf("parse register body: %v", err)
+	}
+	if registerBody.GatewayToken != "gateway-token" {
+		t.Fatalf("unexpected gateway token: %q", registerBody.GatewayToken)
+	}
+	if registerBody.DiskID != material.DiskID {
+		t.Fatalf("unexpected register disk id: got=%q want=%q", registerBody.DiskID, material.DiskID)
+	}
+	if registerBody.AuthVerifier != material.AuthVerifier {
+		t.Fatal("unexpected register auth verifier")
+	}
+	if err := transport.WriteFrame(conn, proto.BuildSuccessResponse(registerHeader, nil)); err != nil {
+		t.Fatalf("write register response: %v", err)
 	}
 
 	authResp := mustRoundTrip(t, conn, buildRequest(proto.OpAuthStart, 2, 0, []byte(material.DiskID)))

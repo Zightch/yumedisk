@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-const clientHeartbeatTimeout = 15 * time.Second
+const clientHeartbeatTimeout = 10 * time.Second
 
 var errConnHeartbeatTimeout = errors.New("client heartbeat timeout")
 

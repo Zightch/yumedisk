@@ -127,11 +127,11 @@ static mkfs_status raw_file_read_at(mkfs_io* io, uint64_t offset, void* data, si
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status raw_file_zero_range(mkfs_io* io, uint64_t offset, uint64_t length) {
+static mkfs_status raw_file_byte_range(mkfs_io* io, uint64_t offset, uint64_t length, uint8_t num) {
     uint8_t buffer[65536];
     mkfs_status status;
 
-    memset(buffer, 0, sizeof(buffer));
+    memset(buffer, (int)num, sizeof(buffer));
     while (length > 0U) {
         size_t chunk = (length > (uint64_t)sizeof(buffer)) ? sizeof(buffer) : (size_t)length;
         status = raw_file_write_at(io, offset, buffer, chunk);
@@ -214,11 +214,11 @@ mkfs_status mkfs_io_write_at(mkfs_io* io, uint64_t offset, const void* data, siz
     return io->write_at(io, offset, data, length);
 }
 
-mkfs_status mkfs_io_zero_range(mkfs_io* io, uint64_t offset, uint64_t length) {
-    if ((io == NULL) || (io->zero_range == NULL)) {
+mkfs_status mkfs_io_byte_range(mkfs_io* io, uint64_t offset, uint64_t length, uint8_t num) {
+    if ((io == NULL) || (io->byte_range == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
-    return io->zero_range(io, offset, length);
+    return io->byte_range(io, offset, length, num);
 }
 
 mkfs_status mkfs_io_flush(mkfs_io* io) {
@@ -310,7 +310,7 @@ mkfs_status mkfs_raw_file_open(const mkfs_raw_file_options* options, mkfs_io* io
     io->context = context;
     io->read_at = raw_file_read_at;
     io->write_at = raw_file_write_at;
-    io->zero_range = raw_file_zero_range;
+    io->byte_range = raw_file_byte_range;
     io->flush = raw_file_flush;
     io->close = raw_file_close;
     return MKFS_STATUS_OK;

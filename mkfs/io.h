@@ -15,7 +15,7 @@ struct mkfs_io {
     uint64_t size_bytes;
     mkfs_status (*read_at)(mkfs_io* io, uint64_t offset, void* data, size_t length);
     mkfs_status (*write_at)(mkfs_io* io, uint64_t offset, const void* data, size_t length);
-    mkfs_status (*zero_range)(mkfs_io* io, uint64_t offset, uint64_t length);
+    mkfs_status (*byte_range)(mkfs_io* io, uint64_t offset, uint64_t length, uint8_t num);
     mkfs_status (*flush)(mkfs_io* io);
     void (*close)(mkfs_io* io);
 };
@@ -24,7 +24,7 @@ const char* mkfs_status_string(mkfs_status status);
 
 mkfs_status mkfs_io_read_at(mkfs_io* io, uint64_t offset, void* data, size_t length);
 mkfs_status mkfs_io_write_at(mkfs_io* io, uint64_t offset, const void* data, size_t length);
-mkfs_status mkfs_io_zero_range(mkfs_io* io, uint64_t offset, uint64_t length);
+mkfs_status mkfs_io_byte_range(mkfs_io* io, uint64_t offset, uint64_t length, uint8_t num);
 mkfs_status mkfs_io_flush(mkfs_io* io);
 void mkfs_io_close(mkfs_io* io);
 

@@ -36,7 +36,7 @@ static mkfs_status partition_view_write_at(mkfs_io* io, uint64_t offset, const v
     return mkfs_io_write_at(context->backend_io, context->base_offset + offset, data, length);
 }
 
-static mkfs_status partition_view_zero_range(mkfs_io* io, uint64_t offset, uint64_t length) {
+static mkfs_status partition_view_byte_range(mkfs_io* io, uint64_t offset, uint64_t length, uint8_t num) {
     mkfs_partition_view_context* context;
 
     if ((io == NULL) || (io->context == NULL)) {
@@ -47,7 +47,7 @@ static mkfs_status partition_view_zero_range(mkfs_io* io, uint64_t offset, uint6
     }
 
     context = (mkfs_partition_view_context*)io->context;
-    return mkfs_io_zero_range(context->backend_io, context->base_offset + offset, length);
+    return mkfs_io_byte_range(context->backend_io, context->base_offset + offset, length, num);
 }
 
 static mkfs_status partition_view_flush(mkfs_io* io) {
@@ -91,7 +91,7 @@ mkfs_status mkfs_partition_open_volume(mkfs_io* backend_io, const mkfs_layout* l
     volume_io->size_bytes = layout->partition_size_bytes;
     volume_io->read_at = partition_view_read_at;
     volume_io->write_at = partition_view_write_at;
-    volume_io->zero_range = partition_view_zero_range;
+    volume_io->byte_range = partition_view_byte_range;
     volume_io->flush = partition_view_flush;
     volume_io->close = partition_view_close;
     return MKFS_STATUS_OK;

@@ -194,7 +194,7 @@ static mkfs_status format_fat16(mkfs_io* volume_io, const mkfs_options* options,
     mkfs_store_le16(fat_head + 0U, 0xFFF8U);
     mkfs_store_le16(fat_head + 2U, 0xFFFFU);
 
-    status = mkfs_io_zero_range(volume_io, 0U, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size);
+    status = mkfs_io_byte_range(volume_io, 0U, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size, 0U);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
@@ -217,7 +217,7 @@ static mkfs_status format_fat16(mkfs_io* volume_io, const mkfs_options* options,
 
     root_dir_lba = fat1_lba + plan.fat_sectors;
     root_dir_bytes = (uint64_t)plan.root_dir_sectors * (uint64_t)options->sector_size;
-    return mkfs_io_zero_range(volume_io, root_dir_lba * (uint64_t)options->sector_size, root_dir_bytes);
+    return mkfs_io_byte_range(volume_io, root_dir_lba * (uint64_t)options->sector_size, root_dir_bytes, 0U);
 }
 
 static void write_fsinfo_sector(const mkfs_options* options, uint32_t free_clusters, uint8_t* sector) {
@@ -271,7 +271,7 @@ static mkfs_status format_fat32(mkfs_io* volume_io, const mkfs_options* options,
     mkfs_store_le32(fat_head + 4U, 0x0FFFFFFFUL);
     mkfs_store_le32(fat_head + 8U, 0x0FFFFFFFUL);
 
-    status = mkfs_io_zero_range(volume_io, 0U, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size);
+    status = mkfs_io_byte_range(volume_io, 0U, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size, 0U);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
@@ -306,7 +306,7 @@ static mkfs_status format_fat32(mkfs_io* volume_io, const mkfs_options* options,
 
     root_dir_offset = (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size;
     root_dir_length = (uint64_t)plan.sectors_per_cluster * (uint64_t)options->sector_size;
-    return mkfs_io_zero_range(volume_io, root_dir_offset, root_dir_length);
+    return mkfs_io_byte_range(volume_io, root_dir_offset, root_dir_length, 0U);
 }
 
 mkfs_status mkfs_format_fat16(mkfs_io* volume_io, const mkfs_options* options, const mkfs_volume_info* volume) {

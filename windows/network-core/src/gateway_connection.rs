@@ -12,6 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::error::NetworkClientError;
+use super::hello_client::HelloError;
 use super::hello_client::perform_client_hello;
 use super::protocol_client::ClientOperationCode;
 use super::protocol_client::ConnHeartbeatRequest;
@@ -31,7 +32,7 @@ const CONN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const CONN_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(50);
 
 #[cfg(not(test))]
-const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(150);
 
@@ -123,8 +124,10 @@ impl GatewayConnection {
 
     pub fn connect(self: &Arc<Self>) -> Result<(), NetworkClientError> {
         let mut stream = self.transport.open_stream().map_err(map_transport_error)?;
-        perform_client_hello(&mut stream)
-            .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
+        if let Err(error) = perform_client_hello(&mut stream) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Err(map_hello_error(error));
+        }
         self.transport
             .connect_with_stream(stream)
             .map_err(map_transport_error)?;
@@ -579,6 +582,13 @@ fn map_transport_error(error: TransportError) -> NetworkClientError {
         TransportError::ConnectionClosed | TransportError::NotConnected => {
             NetworkClientError::SessionUnavailable
         }
+        other => NetworkClientError::Transport(other.to_string()),
+    }
+}
+
+fn map_hello_error(error: HelloError) -> NetworkClientError {
+    match error {
+        HelloError::Timeout => NetworkClientError::SessionUnavailable,
         other => NetworkClientError::Transport(other.to_string()),
     }
 }

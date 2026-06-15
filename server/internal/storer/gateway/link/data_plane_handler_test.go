@@ -5,12 +5,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	filestorage "yumedisk/server/internal/storage/file"
+	"yumedisk/server/internal/transport"
 )
 
 func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
@@ -186,6 +188,50 @@ func TestDataPlaneHandlerMarksWatchdogOnLinkHeartbeat(t *testing.T) {
 	}
 	if watchdog.deadlineUnixNano.Load() == 0 {
 		t.Fatal("expected watchdog mark to be updated")
+	}
+}
+
+func TestRegisterClientTimesOutWaitingForRegisterResponse(t *testing.T) {
+	t.Parallel()
+
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	client := NewRegisterClient(RegisterInfo{
+		GatewayToken: "gateway-token",
+		DiskID:       "DISK000000000001",
+		AuthVerifier: [64]byte{1},
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- client.Register(clientConn)
+	}()
+
+	buffer := make([]byte, transport.MaxPayloadSize)
+	payload, err := transport.ReadFrameInto(serverConn, buffer)
+	if err != nil {
+		t.Fatalf("read register request: %v", err)
+	}
+	header := mustParseGatewayHeader(t, payload)
+	if header.OpCode != proto.OpStorerRegister {
+		t.Fatalf("unexpected register opcode: %d", header.OpCode)
+	}
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected register timeout error")
+		}
+		if !IsRegisterBootstrapFatal(err) {
+			t.Fatalf("expected bootstrap fatal error, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "register response timeout") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	case <-time.After(7 * time.Second):
+		t.Fatal("register did not time out")
 	}
 }
 

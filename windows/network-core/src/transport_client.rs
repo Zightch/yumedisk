@@ -5,18 +5,21 @@ use std::io::Read;
 use std::io::Write;
 use std::net::Shutdown;
 use std::net::TcpStream;
+use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::SyncSender;
 use std::thread;
+use std::time::Duration;
 
 pub const FRAME_HEADER_BYTES: usize = 2;
 pub const MIN_FRAME_PAYLOAD_BYTES: usize = 1;
 // The actual payload bytes carried by one framed transport packet.
 pub const MAX_FRAME_PAYLOAD_BYTES: usize = 65_536;
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportEndpoint {
@@ -132,7 +135,7 @@ impl TransportClient {
         }
         drop(state);
 
-        let stream = TcpStream::connect(self.endpoint.address()).map_err(TransportError::Io)?;
+        let stream = connect_with_timeout(self.endpoint.address(), TCP_CONNECT_TIMEOUT)?;
         stream.set_nodelay(true).map_err(TransportError::Io)?;
         Ok(stream)
     }
@@ -319,6 +322,31 @@ fn validate_payload_size(size: usize) -> Result<(), TransportError> {
         return Err(TransportError::PayloadOutOfRange { size });
     }
     Ok(())
+}
+
+fn connect_with_timeout(address: &str, timeout: Duration) -> Result<TcpStream, TransportError> {
+    let resolved = address.to_socket_addrs().map_err(TransportError::Io)?;
+    let mut candidates = resolved.peekable();
+    if candidates.peek().is_none() {
+        return Err(TransportError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "address resolution returned no endpoints",
+        )));
+    }
+
+    let mut last_error = None;
+    for endpoint in candidates {
+        match TcpStream::connect_timeout(&endpoint, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some((endpoint, error)),
+        }
+    }
+
+    let (endpoint, error) = last_error.expect("resolved endpoint list should not be empty");
+    Err(TransportError::Io(io::Error::new(
+        error.kind(),
+        format!("connect timeout/failed for {}: {}", endpoint, error),
+    )))
 }
 
 fn map_io_error_for_read(error: io::Error) -> TransportError {

@@ -32,7 +32,7 @@ type clientConnection struct {
 
 const (
 	storerHeartbeatInterval = 5 * time.Second
-	storerHeartbeatTimeout  = 15 * time.Second
+	storerHeartbeatTimeout  = 5 * time.Second
 )
 
 func NewRuntime(cfg config.GatewayConfig) (*Runtime, error) {

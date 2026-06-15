@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"os/signal"
@@ -70,6 +71,9 @@ func main() {
 	defer stop()
 
 	if err := runtime.Run(ctx); err != nil {
+		if errors.Is(err, storer.ErrStorerBootstrapFatal) {
+			log.Fatalf("疑似不是正常的 gateway，进程已退出: %v", err)
+		}
 		log.Fatalf("run runtime: %v", err)
 	}
 }
