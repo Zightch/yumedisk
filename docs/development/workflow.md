@@ -6,7 +6,7 @@
 
 ## 1. 文档分工
 
-- `docs/network/define/`、`docs/network/client/`、`docs/network/server/` 负责当前网络盘正式主线。
+- `docs/overview/`、`docs/rules/`、`docs/protocols/`、`docs/projects/`、`docs/validation/` 负责当前正式文档主线。
 - `docs/development/workflow.md` 负责定义统一执行流程、`todo` 轮换规则、归档时机、`.gitignore` 检查和提交约定。
 - `docs/development/development-principles.md` 负责定义仓库级统一开发原则，不承接当前轮临时推进过程。
 - `docs/progress/README.md` 和 `docs/progress/*.md` 只负责进度归档，不进入正式文档同步范围。
@@ -28,7 +28,7 @@
 - 同一天完成的多个子步骤，继续追加到同一天文件，不额外新建“当前进度”总表。
 - 历史修改如果没有明确完成时间，可以参考 `git log` 选择最接近的日期近似补档，并在归档文件中注明“近似归档”。
 - 进度归档只记录已完成事实、验收结果和已收束边界，不保留当前待办。
-- 进度归档不作为正式事实源；正式事实以 `docs/network/define/`、`docs/network/client/`、`docs/network/server/` 和其他正式文档为准。
+- 进度归档不作为正式事实源；正式事实以 `docs/overview/`、`docs/rules/`、`docs/protocols/`、`docs/projects/`、`docs/validation/` 和其他正式文档为准。
 
 ## 4. 固定执行步骤
 
