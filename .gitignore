@@ -10,6 +10,7 @@
 # Native build outputs
 **/x64/
 **/build/
+**/build-*/
 **/cmake-build-*/
 **/out/
 
@@ -55,8 +56,10 @@ symbol.txt
 jsoncpp/
 
 # Temporary docs / scratch
-**/tmp*/
-**/.tmp*/
+**/tmp/
+**/.tmp/
+**/tmp-*/
+**/.tmp-*/
 !docs/tmp/
 
 # Local environment
