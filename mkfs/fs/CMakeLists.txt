@@ -9,6 +9,10 @@ add_library(
     fat.c
     exfat.c
     ntfs.c
+    ntfs/format.c
+    ntfs/plan.c
+    ntfs/record.c
+    ntfs/tables.c
 )
 
 target_include_directories(
