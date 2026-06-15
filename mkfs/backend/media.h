@@ -16,7 +16,8 @@ typedef enum mkfs_status {
     MKFS_STATUS_UNSUPPORTED = 6,
     MKFS_STATUS_LAYOUT_ERROR = 7,
     MKFS_STATUS_NO_MEMORY = 8,
-    MKFS_STATUS_NOT_IMPLEMENTED = 9
+    MKFS_STATUS_NOT_IMPLEMENTED = 9,
+    MKFS_STATUS_ABORTED = 10
 } mkfs_status;
 
 typedef struct mkfs_media mkfs_media;

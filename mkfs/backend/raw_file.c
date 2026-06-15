@@ -193,6 +193,8 @@ const char* mkfs_status_string(mkfs_status status) {
         return "no-memory";
     case MKFS_STATUS_NOT_IMPLEMENTED:
         return "not-implemented";
+    case MKFS_STATUS_ABORTED:
+        return "aborted";
     default:
         return "unknown";
     }

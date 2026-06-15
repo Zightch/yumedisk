@@ -4,6 +4,7 @@
 #include "media.h"
 #include "types.h"
 
+mkfs_status mkfs_probe(const mkfs_options* options, mkfs_layout* layout);
 mkfs_status mkfs_run(const mkfs_options* options, mkfs_layout* layout);
 
 const char* mkfs_fs_name(mkfs_fs_kind fs_kind);

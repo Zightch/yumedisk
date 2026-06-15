@@ -1,5 +1,6 @@
 #include "cli.h"
 
+#include <ctype.h>
 #include <stdio.h>
 
 static void print_summary(const mkfs_options* options, const mkfs_layout* layout) {
@@ -16,6 +17,38 @@ static void print_summary(const mkfs_options* options, const mkfs_layout* layout
     );
 }
 
+static mkfs_status confirm_format(void) {
+    char line[64];
+
+    for (;;) {
+        size_t index;
+
+        fprintf(stdout, "是否继续？此操作可能会造成文件原数据损坏或丢失 [y/n]: ");
+        fflush(stdout);
+
+        if (fgets(line, sizeof(line), stdin) == NULL) {
+            return MKFS_STATUS_ABORTED;
+        }
+
+        for (index = 0U; line[index] != '\0'; ++index) {
+            unsigned char ch = (unsigned char)line[index];
+
+            if (isspace(ch)) {
+                continue;
+            }
+            if ((ch == 'y') || (ch == 'Y')) {
+                return MKFS_STATUS_OK;
+            }
+            if ((ch == 'n') || (ch == 'N')) {
+                return MKFS_STATUS_ABORTED;
+            }
+            break;
+        }
+
+        fprintf(stderr, "invalid input: please enter y or n\n");
+    }
+}
+
 int main(int argc, char** argv) {
     mkfs_options options;
     mkfs_layout layout;
@@ -30,6 +63,20 @@ int main(int argc, char** argv) {
             mkfs_print_usage(stderr, (argc > 0) ? argv[0] : "yumedisk-mkfs");
         }
         return (int)status;
+    }
+
+    if (!options.has_new_size) {
+        status = mkfs_probe(&options, &layout);
+        if (status != MKFS_STATUS_OK) {
+            fprintf(stderr, "mkfs failed: %s\n", mkfs_status_string(status));
+            return (int)status;
+        }
+
+        status = confirm_format();
+        if (status != MKFS_STATUS_OK) {
+            fprintf(stderr, "mkfs cancelled: %s\n", mkfs_status_string(status));
+            return (int)status;
+        }
     }
 
     status = mkfs_run(&options, &layout);
