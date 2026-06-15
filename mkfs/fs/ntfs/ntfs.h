@@ -83,7 +83,6 @@ typedef struct ntfs_plan {
     uint64_t total_clusters;
     uint64_t volume_serial;
     uint64_t timestamp_filetime;
-    uint64_t backup_boot_lcn;
     uint64_t volume_bitmap_size;
     uint64_t mft_bitmap_size;
     ntfs_extent boot_extent;

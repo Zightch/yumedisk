@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(yumedisk_mkfs LANGUAGES C)
+project(mkfs LANGUAGES C)
 
 function(mkfs_apply_common_settings target)
     target_compile_features(${target} PUBLIC c_std_11)

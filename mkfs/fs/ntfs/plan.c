@@ -85,7 +85,7 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layo
     plan->sector_size = options->sector_size;
     plan->sectors_per_cluster = (options->sector_size < 4096U) ? (4096U / options->sector_size) : 1U;
     plan->cluster_size = plan->sectors_per_cluster * plan->sector_size;
-    if ((layout->partition_sector_count % (uint64_t)plan->sectors_per_cluster) != 0U) {
+    if (layout->partition_sector_count <= 1U) {
         return MKFS_STATUS_LAYOUT_ERROR;
     }
 
@@ -102,8 +102,8 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layo
     if (plan->mft_record_count < plan->used_mft_records) {
         plan->mft_record_count = plan->used_mft_records;
     }
-    plan->total_sectors = layout->partition_sector_count;
-    plan->total_clusters = layout->partition_sector_count / (uint64_t)plan->sectors_per_cluster;
+    plan->total_sectors = layout->partition_sector_count - 1ULL;
+    plan->total_clusters = plan->total_sectors / (uint64_t)plan->sectors_per_cluster;
     if (plan->total_clusters < 1024ULL) {
         return MKFS_STATUS_LAYOUT_ERROR;
     }
@@ -154,14 +154,13 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_layout* layo
     plan->root_index_extent.cluster_count = required_clusters(plan->root_index_extent.data_size, plan->cluster_size);
     current_lcn += (uint64_t)plan->root_index_extent.cluster_count;
 
-    plan->backup_boot_lcn = plan->total_clusters - 1ULL;
     plan->mftmirr_extent.data_size = 4ULL * (uint64_t)plan->record_size;
     plan->mftmirr_extent.cluster_count = required_clusters(plan->mftmirr_extent.data_size, plan->cluster_size);
     mirror_lcn = mkfs_align_up_u64(plan->total_clusters / 2ULL, 4U);
     if (mirror_lcn < current_lcn) {
         mirror_lcn = current_lcn;
     }
-    if ((mirror_lcn + (uint64_t)plan->mftmirr_extent.cluster_count) >= plan->backup_boot_lcn) {
+    if ((mirror_lcn + (uint64_t)plan->mftmirr_extent.cluster_count) > plan->total_clusters) {
         return MKFS_STATUS_LAYOUT_ERROR;
     }
     plan->mftmirr_extent.lcn = mirror_lcn;

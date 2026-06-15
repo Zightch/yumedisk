@@ -72,7 +72,7 @@ static void build_boot_sector(
     mkfs_store_le32(sector + 28U, (uint32_t)layout->partition_first_lba);
     sector[36] = 0x80U;
     sector[38] = 0x80U;
-    mkfs_store_le64(sector + 40U, layout->partition_sector_count);
+    mkfs_store_le64(sector + 40U, plan->total_sectors);
     mkfs_store_le64(sector + 48U, plan->mft_extent.lcn);
     mkfs_store_le64(sector + 56U, plan->mftmirr_extent.lcn);
     sector[64] = (uint8_t)plan->record_size_code;
@@ -89,7 +89,6 @@ static mkfs_status write_boot_regions(
     const mkfs_layout* layout,
     const ntfs_plan* plan) {
     uint8_t sector[4096];
-    ntfs_extent backup_extent;
     mkfs_status status;
 
     if (options->sector_size > sizeof(sector)) {
@@ -107,10 +106,11 @@ static mkfs_status write_boot_regions(
         return status;
     }
 
-    backup_extent.lcn = plan->backup_boot_lcn;
-    backup_extent.cluster_count = 1U;
-    backup_extent.data_size = (uint64_t)plan->cluster_size;
-    status = zero_extent(media, layout, plan, &backup_extent);
+    status = mkfs_media_zero_range(
+        media,
+        layout->partition_offset_bytes + ((layout->partition_sector_count - 1ULL) * (uint64_t)options->sector_size),
+        (uint64_t)options->sector_size
+    );
     if (status != MKFS_STATUS_OK) {
         return status;
     }
@@ -742,7 +742,6 @@ static mkfs_status build_volume_bitmap(const ntfs_plan* plan, uint8_t* bitmap) {
     set_bitmap_range(bitmap, plan->volume_bitmap_extent.lcn, plan->volume_bitmap_extent.cluster_count);
     set_bitmap_range(bitmap, plan->upcase_extent.lcn, plan->upcase_extent.cluster_count);
     set_bitmap_range(bitmap, plan->root_index_extent.lcn, plan->root_index_extent.cluster_count);
-    set_bitmap_bit(bitmap, plan->backup_boot_lcn);
     bitmap_bits = plan->volume_bitmap_size * 8ULL;
     if (bitmap_bits > plan->total_clusters) {
         set_bitmap_range(bitmap, plan->total_clusters, (uint32_t)(bitmap_bits - plan->total_clusters));
