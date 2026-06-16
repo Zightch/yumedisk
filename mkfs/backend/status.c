@@ -1,4 +1,4 @@
-#include "../common.h"
+#include "status.h"
 
 const char* mkfs_status_string(mkfs_status status) {
     switch (status) {

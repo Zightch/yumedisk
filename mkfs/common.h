@@ -67,6 +67,4 @@ typedef struct mkfs_layout {
     uint32_t gpt_entry_sectors;
 } mkfs_layout;
 
-const char* mkfs_status_string(mkfs_status status);
-
 #endif

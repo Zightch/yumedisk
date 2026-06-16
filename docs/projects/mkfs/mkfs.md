@@ -89,26 +89,39 @@ mkfs/
   fs/         FAT16/FAT32/exFAT/NTFS 具体格式化逻辑
   partition/  GPT/MBR 分区布局、分区表维护、分区视图
   backend/
-    io        宿主文件随机 I/O、大小查询、快速扩容
-    file/raw  raw 文件语义层
+    io/
+      io       宿主文件 I/O 接口与范围语义
+      stdio    基于 `FILE*` 的宿主文件实现
+    file/
+      file     统一文件级对象与范围语义
+      raw      raw 文件语义层
 ```
 
 层间边界固定为：
 
-- `backend/io` 只处理宿主文件对象、平台 I/O 差异、文件大小与范围内随机访问。
+- `backend/io` 对外暴露 `mkfs_backend_io`，只处理宿主文件对象、平台 I/O 差异、文件大小与范围内随机访问。
+- `backend/file` 对外暴露 `mkfs_file`，只处理统一文件级随机读写语义。
 - `backend/file/raw` 只处理 raw 语义，把逻辑偏移直接映射到宿主文件偏移。
-- `partition` 一方面维护自己的 `GPT/MBR` 元数据，另一方面也实现同样的字节级视图接口，把文件系统可操作区间映射成从 `0` 开始的子区间。
-- `fs` 只感知统一的 `mkfs_io` 接口，不直接感知宿主平台或分区表细节。
+- `partition` 一方面维护自己的 `GPT/MBR` 元数据，另一方面也实现同样的文件级视图接口，把文件系统可操作区间映射成从 `0` 开始的子区间。
+- `fs` 只感知统一的 `mkfs_file` 接口，不直接感知宿主平台或分区表细节。
 - `cmd` 负责把参数解析、交互确认、host io 打开、raw file 打开、分区布局、文件系统格式化和分区表写回编排成完整流程。
 
 当前统一 I/O 语义为：
 
-- `read_at(offset, length)`
-- `write_at(offset, length)`
-- `byte_range(offset, length, num)`
-- `flush()`
+- `mkfs_backend_io`
+  - `read_at(offset, length)`
+  - `write_at(offset, length)`
+  - `fill_range(offset, length, value)`
+  - `grow(size_bytes)`
+  - `shrink(size_bytes)`
+  - `flush()`
+- `mkfs_file`
+  - `read_at(offset, length)`
+  - `write_at(offset, length)`
+  - `fill_range(offset, length, value)`
+  - `flush()`
 
-其中 `byte_range` 表示把指定范围全部写成同一个字节值，不再限定为只做清零。
+其中 `fill_range` 表示把指定范围全部写成同一个字节值，不再限定为只做清零。
 
 ## 7. 当前格式化策略
 
@@ -129,6 +142,7 @@ mkfs/
 
 - 命令行参数解析与交互确认
 - `backend/io` 宿主文件能力
+- `backend/file` 统一文件级对象
 - `backend/file/raw` raw 文件语义
 - `GPT/MBR` 分区布局、分区表写回和分区视图
 - `FAT16` / `FAT32` / `exFAT` 快速格式化

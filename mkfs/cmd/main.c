@@ -3,6 +3,7 @@
 #include "../backend/file/file.h"
 #include "../backend/file/raw/raw.h"
 #include "../backend/io/io.h"
+#include "../backend/status.h"
 #include "../fs/formatter.h"
 #include "../partition/partition.h"
 #include "../util.h"
