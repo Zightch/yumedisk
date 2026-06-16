@@ -10,8 +10,10 @@ mod worker;
 
 #[allow(unused_imports)]
 pub(crate) use self::state::TempOpKind;
+#[allow(unused_imports)]
+pub(crate) use self::state::TempLifecycle;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -86,6 +88,7 @@ impl<R: AtIo + 'static> Cache<R> {
             spilled_dirty: HashMap::new(),
             resident_temp: HashMap::new(),
             active_temp_ops: HashMap::new(),
+            temp_installing_to_resident: HashSet::new(),
             foreground_dirty_eviction_waiters: 0,
             force_flush_requested: false,
             stop_requested: false,
@@ -161,7 +164,11 @@ impl<R: AtIo + 'static> Cache<R> {
             let state = self.state.lock().unwrap();
             let mut resident = state.resident.debug_snapshot();
             for block in &mut resident.blocks {
-                block.has_resident_temp = state.has_resident_temp(block.block_index);
+                block.has_resident_temp = state.resident_temp.contains_key(&block.block_index);
+                block.resident_temp_lifecycle = state
+                    .resident_temp
+                    .get(&block.block_index)
+                    .map(|temp| temp.lifecycle);
             }
             let mut spilled_dirty = state
                 .spilled_dirty
@@ -169,17 +176,26 @@ impl<R: AtIo + 'static> Cache<R> {
                 .map(|(&block_index, spilled)| SpilledDirtySnapshot {
                     block_index,
                     valid_len: spilled.valid_len,
+                    lifecycle: spilled.lifecycle,
+                    reader_count: spilled.reader_count,
                 })
                 .collect::<Vec<_>>();
             spilled_dirty.sort_by_key(|block| block.block_index);
 
             let mut active_temp_blocks = state.active_temp_ops.keys().copied().collect::<Vec<_>>();
             active_temp_blocks.sort_unstable();
+            let mut temp_installing_blocks = state
+                .temp_installing_to_resident
+                .iter()
+                .copied()
+                .collect::<Vec<_>>();
+            temp_installing_blocks.sort_unstable();
 
             CacheSnapshot {
                 resident,
                 spilled_dirty,
                 active_temp_blocks,
+                temp_installing_blocks,
                 foreground_dirty_eviction_waiters: state.foreground_dirty_eviction_waiters,
                 stop_requested: state.stop_requested,
             }

@@ -51,6 +51,7 @@ impl TempConcurrencyRecorder {
         match kind {
             TempOpKind::SnapshotWrite => state.snapshot_write_completions += 1,
             TempOpKind::Flush => state.flush_completions += 1,
+            TempOpKind::Delete => {}
         }
     }
 

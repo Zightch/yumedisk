@@ -3,8 +3,11 @@ use std::sync::MutexGuard;
 use std::time::Instant;
 
 use super::Cache;
-use super::state::{CacheState, ReadBlockAction, WaitReason, WriteBlockAction};
+use super::state::{
+    CacheState, PrepareInsertResult, ReadBlockAction, WaitReason, WriteBlockAction,
+};
 use crate::block::TouchedBlock;
+use crate::resident::LoadState;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::WaitKind;
 use crate::{AtIo, CacheError};
@@ -23,8 +26,7 @@ impl<R: AtIo + 'static> Cache<R> {
                 Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
                 return Err(CacheError::Stopped);
             }
-            let action = match self.plan_read_touched_block(&mut state, touched, buffer, valid_len)
-            {
+            let action = match self.plan_read_touched_block(&mut state, touched, buffer, valid_len) {
                 Ok(action) => action,
                 Err(error) => {
                     Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
@@ -88,6 +90,30 @@ impl<R: AtIo + 'static> Cache<R> {
                                 return Err(rollback_error);
                             }
                         },
+                    }
+                }
+                ReadBlockAction::LoadTemp { block_index } => {
+                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
+                    drop(state);
+                    let mut loaded_block = vec![0u8; valid_len];
+                    let read_result = self.deps.temp().read_block(block_index, &mut loaded_block);
+
+                    let mut state = self.state.lock().unwrap();
+                    let release_result = state.finish_spilled_dirty_reader(block_index);
+                    match read_result {
+                        Ok(()) => {
+                            release_result?;
+                            touched.copy_from_block(&loaded_block, buffer)?;
+                            drop(state);
+                            self.state_changed.notify_all();
+                            return Ok(());
+                        }
+                        Err(read_error) => {
+                            let _ = release_result;
+                            drop(state);
+                            self.state_changed.notify_all();
+                            return Err(read_error);
+                        }
                     }
                 }
             }
@@ -172,7 +198,139 @@ impl<R: AtIo + 'static> Cache<R> {
                         },
                     }
                 }
+                WriteBlockAction::LoadTempForInstall { block_index } => {
+                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
+                    drop(state);
+                    let mut loaded_block = vec![0u8; valid_len];
+                    let read_result = self.deps.temp().read_block(block_index, &mut loaded_block);
+
+                    let mut state = self.state.lock().unwrap();
+                    let release_result = state.finish_spilled_dirty_reader(block_index);
+                    match read_result {
+                        Ok(()) => {
+                            release_result?;
+                            drop(state);
+                            let install_result = self.install_temp_block_and_patch(
+                                touched,
+                                data,
+                                block_index,
+                                loaded_block,
+                                valid_len,
+                            );
+                            let mut state = self.state.lock().unwrap();
+                            state.finish_temp_install(block_index);
+                            let result = install_result;
+                            drop(state);
+                            self.state_changed.notify_all();
+                            result?;
+                            return Ok(());
+                        }
+                        Err(read_error) => {
+                            let _ = release_result;
+                            state.finish_temp_install(block_index);
+                            drop(state);
+                            self.state_changed.notify_all();
+                            return Err(read_error);
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    fn install_temp_block_and_patch(
+        &self,
+        touched: &TouchedBlock,
+        data: &[u8],
+        block_index: u64,
+        loaded_block: Vec<u8>,
+        valid_len: usize,
+    ) -> Result<(), CacheError> {
+        let mut waiting_for_temp_slot = false;
+        let mut loaded_block = Some(loaded_block);
+        loop {
+            let mut state = self.state.lock().unwrap();
+            if state.stop_requested {
+                Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
+                return Err(CacheError::Stopped);
+            }
+
+            match state
+                .resident
+                .get(block_index)
+                .map(|entry| entry.state.load_state)
+            {
+                Some(LoadState::Ready) => {
+                    let patch_slice = self.patch_slice(touched, data)?;
+                    state
+                        .resident
+                        .patch_ready_block(block_index, touched.block_range(), patch_slice)?;
+                    self.record_resident_hit(&mut state, block_index)?;
+                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
+                    drop(state);
+                    self.state_changed.notify_all();
+                    return Ok(());
+                }
+                Some(LoadState::LoadingRemote) => {
+                    self.wait_for_state_change(
+                        state,
+                        &mut waiting_for_temp_slot,
+                        WaitReason::Generic,
+                    )?;
+                    continue;
+                }
+                None => {}
+            }
+
+            match self.prepare_resident_slot_for_insert(&mut state)? {
+                PrepareInsertResult::Reserved => {
+                    let inserted = state.resident.insert_ready(
+                        block_index,
+                        loaded_block
+                            .take()
+                            .ok_or(CacheError::InvariantViolation(
+                                "temp install buffer missing before resident insert",
+                            ))?,
+                        valid_len,
+                    )?;
+                    if inserted.evicted.is_some() {
+                        return Err(CacheError::InvariantViolation(
+                            "temp install unexpectedly evicted resident block after reservation",
+                        ));
+                    }
+                }
+                PrepareInsertResult::WriteDirtyVictimSnapshot(reservation) => {
+                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
+                    drop(state);
+                    let write_result = self.write_dirty_victim_snapshot(&reservation);
+
+                    let mut state = self.state.lock().unwrap();
+                    self.finish_dirty_victim_snapshot(
+                        &mut state,
+                        &reservation,
+                        write_result.is_ok(),
+                    )?;
+                    let result = write_result;
+                    drop(state);
+                    self.state_changed.notify_all();
+                    result?;
+                    continue;
+                }
+                PrepareInsertResult::Wait(reason) => {
+                    self.wait_for_state_change(state, &mut waiting_for_temp_slot, reason)?;
+                    continue;
+                }
+            }
+
+            let patch_slice = self.patch_slice(touched, data)?;
+            state
+                .resident
+                .patch_ready_block(block_index, touched.block_range(), patch_slice)?;
+            self.record_resident_hit(&mut state, block_index)?;
+            Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
+            drop(state);
+            self.state_changed.notify_all();
+            return Ok(());
         }
     }
 
@@ -192,11 +350,6 @@ impl<R: AtIo + 'static> Cache<R> {
                     *waiting_for_temp_slot = true;
                 }
             }
-            WaitReason::SpilledDirtyFlush => {
-                Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
-                state.force_flush_requested = true;
-                self.state_changed.notify_all();
-            }
         }
 
         #[cfg(any(test, feature = "test-hooks"))]
@@ -207,7 +360,6 @@ impl<R: AtIo + 'static> Cache<R> {
             match reason {
                 WaitReason::Generic => WaitKind::Generic,
                 WaitReason::DirtyEvictionTempSlot => WaitKind::TempSlot,
-                WaitReason::SpilledDirtyFlush => WaitKind::SpilledDirtyFlush,
             },
             wait_started_at.elapsed(),
         );

@@ -506,6 +506,7 @@ impl TwoQueueResident {
                 load_state: LoadStateSnapshot::from(entry.state.load_state),
                 dirty_ranges: entry.state.dirty_ranges.clone(),
                 has_resident_temp: false,
+                resident_temp_lifecycle: None,
                 pending_patch_count: entry.state.pending_patches.len(),
                 valid_len: entry.state.valid_len,
             })

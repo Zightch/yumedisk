@@ -1,5 +1,5 @@
 use super::Cache;
-use super::state::{CacheState, SpilledDirty, TempOpKind, TempWriteReservation};
+use super::state::{CacheState, SpilledDirty, TempLifecycle, TempOpKind, TempWriteReservation};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::HookPoint;
 use crate::{AtIo, CacheError};
@@ -56,6 +56,8 @@ impl<R: AtIo + 'static> Cache<R> {
             reservation.block_index,
             SpilledDirty {
                 valid_len: evicted.entry.state.valid_len,
+                lifecycle: TempLifecycle::Alive,
+                reader_count: 0,
             },
         );
         if replaced.is_some() {

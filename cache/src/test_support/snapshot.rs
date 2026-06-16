@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use crate::cache::TempLifecycle;
 use crate::resident::{LoadState, QueueRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,7 @@ pub struct ResidentBlockSnapshot {
     pub load_state: LoadStateSnapshot,
     pub dirty_ranges: Vec<Range<usize>>,
     pub has_resident_temp: bool,
+    pub resident_temp_lifecycle: Option<TempLifecycle>,
     pub pending_patch_count: usize,
     pub valid_len: usize,
 }
@@ -54,6 +56,8 @@ pub struct ResidentSnapshot {
 pub struct SpilledDirtySnapshot {
     pub block_index: u64,
     pub valid_len: usize,
+    pub lifecycle: TempLifecycle,
+    pub reader_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -61,6 +65,7 @@ pub struct CacheSnapshot {
     pub resident: ResidentSnapshot,
     pub spilled_dirty: Vec<SpilledDirtySnapshot>,
     pub active_temp_blocks: Vec<u64>,
+    pub temp_installing_blocks: Vec<u64>,
     pub foreground_dirty_eviction_waiters: usize,
     pub stop_requested: bool,
 }
