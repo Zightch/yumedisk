@@ -1386,6 +1386,7 @@ fn spilled_dirty_read_waits_for_flush_while_temp_is_alive() {
     assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(2)));
     assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
     assert!(right.calls_snapshot().is_empty());
+    assert_eq!(right.storage_slice(0, 8), vec![0, 1, 2, 3, 4, 5, 6, 7]);
     {
         let state = cache.state.lock().unwrap();
         assert!(state.spilled_dirty.contains_key(&0));
@@ -1634,6 +1635,11 @@ fn spilled_rehydrate_waits_for_worker_flush_then_reads_remote() {
     });
 
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    assert_eq!(right.storage_slice(0, 8), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert!(right.calls_snapshot().contains(&IoCall::Write {
+        offset: 0,
+        length: 32,
+    }));
     let buffer = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     read_thread.join().unwrap();
 
