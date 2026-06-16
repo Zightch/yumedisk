@@ -84,21 +84,26 @@ body 最大 `65536` 字节。
 
 ## Gateway-Storer Bootstrap
 
-`gateway -> storer` 的顺序固定为：
+`storer -> gateway` 的顺序固定为：
 
 ```text
 TCP
+  -> HelloRequest
+  -> HelloResponse
+  -> optional next layer
   -> framed transport
   -> gateway-storer business protocol
 ```
 
-当前协议族在这条边上不定义 `Hello`。
-也不定义独立 TLS 握手步骤。
+这条边与 `client-gateway` 复用同一套 `Hello/bootstrap` 协议格式。
 
-这意味着：
+固定口径：
 
-- 一旦 TCP 建立，第一条上层消息就进入 framed transport
-- transport 之后的第一条业务消息通常是 `StorerRegister`
+- `Hello` 仍然不属于 transport 帧
+- `Hello` 只负责连接级 bootstrap，不承载 route 注册语义
+- bootstrap 成功后才进入 framed transport
+- transport 上的第一笔业务消息固定是 `StorerRegister`
+- 若未来要切换 TLS，位置固定在 `Hello` 之后、transport 之前
 
 ## Framed Transport
 

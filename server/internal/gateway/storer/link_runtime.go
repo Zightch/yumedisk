@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"time"
 
+	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/transport"
 )
+
+const inboundHelloBootstrapTimeout = 5 * time.Second
 
 type linkRuntime struct {
 	registry          *Registry
@@ -87,9 +91,19 @@ func (r *linkRuntime) Serve(ctx context.Context) error {
 	defer r.registry.DisconnectConnection(r.connection.id)
 	defer r.connection.conn.Close()
 
-	log.Printf("gateway storer connection %d accepted from %s", r.connection.id, r.connection.conn.RemoteAddr())
+	if err := acceptHelloBootstrap(r.connection.conn); err != nil {
+		if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+			log.Printf(
+				"gateway storer connection %d bootstrap rejected from %s: %v",
+				r.connection.id,
+				r.connection.conn.RemoteAddr(),
+				err,
+			)
+		}
+		return nil
+	}
 
-	r.connection.startHeartbeat(r.heartbeatInterval, r.heartbeatTimeout)
+	log.Printf("gateway storer connection %d accepted from %s", r.connection.id, r.connection.conn.RemoteAddr())
 	done := make(chan error, 1)
 	go func() {
 		done <- r.serveFrames()
@@ -167,6 +181,7 @@ func (r *linkRuntime) serveFrames() error {
 			if accepted {
 				registered = true
 				r.connection.markRegistered()
+				r.connection.startHeartbeat(r.heartbeatInterval, r.heartbeatTimeout)
 			}
 			continue
 		}
@@ -176,4 +191,16 @@ func (r *linkRuntime) serveFrames() error {
 		}
 		r.connection.handleResponse(header, payload)
 	}
+}
+
+func acceptHelloBootstrap(conn net.Conn) error {
+	if err := conn.SetDeadline(time.Now().Add(inboundHelloBootstrapTimeout)); err != nil {
+		return fmt.Errorf("set hello bootstrap deadline: %w", err)
+	}
+	defer conn.SetDeadline(time.Time{})
+
+	if err := bootstrap.AcceptClient(conn); err != nil {
+		return fmt.Errorf("hello bootstrap failed: %w", err)
+	}
+	return nil
 }

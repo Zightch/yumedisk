@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"net"
 	"os"
 	"path/filepath"
@@ -224,7 +225,7 @@ func TestRegisterClientTimesOutWaitingForRegisterResponse(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected register timeout error")
 		}
-		if !IsRegisterBootstrapFatal(err) {
+		if !IsBootstrapFatal(err) {
 			t.Fatalf("expected bootstrap fatal error, got: %v", err)
 		}
 		if !strings.Contains(err.Error(), "register response timeout") {
@@ -232,6 +233,57 @@ func TestRegisterClientTimesOutWaitingForRegisterResponse(t *testing.T) {
 		}
 	case <-time.After(7 * time.Second):
 		t.Fatal("register did not time out")
+	}
+}
+
+func TestLinkRuntimeFailsBootstrapOnInvalidHelloResponse(t *testing.T) {
+	t.Parallel()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen invalid hello server: %v", err)
+	}
+	defer listener.Close()
+
+	acceptDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			acceptDone <- err
+			return
+		}
+		defer conn.Close()
+
+		_, err = conn.Write([]byte("BADHELLO"))
+		acceptDone <- err
+	}()
+
+	runtime, err := NewLinkRuntime(
+		listener.Addr().String(),
+		RegisterInfo{
+			GatewayToken: "gateway-token",
+			DiskID:       "DISK000000000001",
+			AuthVerifier: [64]byte{1},
+		},
+		newLinkTestCore(t).SessionService(),
+		time.Second,
+	)
+	if err != nil {
+		t.Fatalf("new link runtime: %v", err)
+	}
+
+	err = runtime.Run(context.Background(), 7, nil)
+	if err == nil {
+		t.Fatal("expected bootstrap fatal error for invalid hello")
+	}
+	if !IsBootstrapFatal(err) {
+		t.Fatalf("expected bootstrap fatal error, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "hello bootstrap failed") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if acceptErr := <-acceptDone; acceptErr != nil {
+		t.Fatalf("accept invalid hello server: %v", acceptErr)
 	}
 }
 

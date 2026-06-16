@@ -16,9 +16,23 @@ storer ----主动连接----> gateway
 
 在这条边上：
 
-- 不定义 `Hello`
 - 不定义 client-facing `auth_id`
 - 不定义 `disk_id` 级多路选择后的二次路由
+
+固定主链为：
+
+```text
+TCP
+  -> Hello/bootstrap
+  -> transport
+  -> StorerRegister
+  -> SessionOpen / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice
+```
+
+其中：
+
+- `Hello/bootstrap` 负责连接级协议识别、版本协商和 future layer switch 插槽
+- `StorerRegister` 只负责 route 身份绑定，不再承担“是不是正常 gateway”的第一道识别职责
 
 一次成功注册后，该 route connection 绑定一次声明的 `disk_id`。
 
@@ -34,6 +48,11 @@ storer ----主动连接----> gateway
 ## 通用业务头
 
 `gateway-storer` 与 `client-gateway` 共用同一套 `24` 字节业务头与大端整数规则，见 [client-gateway](client-gateway.md)。
+
+注意：
+
+- `Hello/bootstrap` 不属于这套业务头
+- 从 `StorerRegister` 开始，后续所有业务消息都运行在 transport 之上
 
 本边额外使用的操作码只有：
 
@@ -57,6 +76,12 @@ storer ----主动连接----> gateway
 1. 让 gateway 认证这条 route connection 是否可信
 2. 让 gateway 知道这条 route 对应哪个 `disk_id`
 3. 让 gateway 获得该 route 的认证材料
+
+它不再承担：
+
+- 连接级协议识别
+- hello/version 协商
+- future TLS 切层决策
 
 ### 请求 body
 
@@ -144,6 +169,12 @@ metadata 真源固定在 `storer`，gateway 只负责按 session 映射转发。
   - `session_id` 映射
   - route 发送与接收
 - gateway 不在这条边上重新解释这些 op 的业务 body 或 `status_code`
+
+固定边界：
+
+- hello 失败时，不进入 register 和 data plane
+- register 失败时，不建立 route connection
+- heartbeat 只服务已经完成 register 的连接
 
 ## SessionCloseNotice
 

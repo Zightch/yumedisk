@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"yumedisk/server/internal/auth"
+	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/transport"
@@ -342,6 +343,10 @@ func acceptRegisteredConnection(t *testing.T, listener net.Listener) registerEve
 	conn, err := listener.Accept()
 	if err != nil {
 		t.Fatalf("accept link connection: %v", err)
+	}
+	if err := bootstrap.AcceptClient(conn); err != nil {
+		conn.Close()
+		t.Fatalf("accept hello bootstrap: %v", err)
 	}
 
 	buffer := make([]byte, transport.MaxPayloadSize)

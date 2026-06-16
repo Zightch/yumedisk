@@ -520,6 +520,9 @@ func TestStorerRuntimeServesDataPlaneWithoutClientAuth(t *testing.T) {
 		t.Fatalf("accept storer runtime: %v", err)
 	}
 	defer conn.Close()
+	if err := bootstrap.AcceptClient(conn); err != nil {
+		t.Fatalf("accept storer hello bootstrap: %v", err)
+	}
 
 	registerReq := mustReadFrame(t, conn)
 	registerHeader := mustParseHeader(t, registerReq)

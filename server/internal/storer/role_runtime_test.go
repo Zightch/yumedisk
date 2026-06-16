@@ -108,11 +108,8 @@ func TestNewRoleRuntimeBuildsStorerRuntimeOnTopOfCore(t *testing.T) {
 		done <- runtime.Run(ctx)
 	}()
 
-	conn, err := listener.Accept()
-	if err != nil {
-		t.Fatalf("accept storer runtime connection: %v", err)
-	}
-	_ = conn.Close()
+	event := acceptRegisteredConnection(t, listener)
+	_ = event.conn.Close()
 
 	cancel()
 	select {

@@ -10,7 +10,7 @@ import (
 	"yumedisk/server/internal/transport"
 )
 
-const registerResponseTimeout = 5 * time.Second
+const defaultRegisterResponseTimeout = 5 * time.Second
 
 type RegisterInfo struct {
 	GatewayToken string
@@ -19,24 +19,29 @@ type RegisterInfo struct {
 }
 
 type RegisterClient struct {
-	request proto.StorerRegisterRequest
+	request         proto.StorerRegisterRequest
+	responseTimeout time.Duration
 }
 
-type registerBootstrapFatalError struct {
+type bootstrapFatalError struct {
 	cause error
 }
 
-func (e *registerBootstrapFatalError) Error() string {
+func (e *bootstrapFatalError) Error() string {
 	return e.cause.Error()
 }
 
-func (e *registerBootstrapFatalError) Unwrap() error {
+func (e *bootstrapFatalError) Unwrap() error {
 	return e.cause
 }
 
-func IsRegisterBootstrapFatal(err error) bool {
-	var target *registerBootstrapFatalError
+func IsBootstrapFatal(err error) bool {
+	var target *bootstrapFatalError
 	return errors.As(err, &target)
+}
+
+func newBootstrapFatalError(cause error) error {
+	return &bootstrapFatalError{cause: cause}
 }
 
 func NewRegisterClient(info RegisterInfo) *RegisterClient {
@@ -46,6 +51,7 @@ func NewRegisterClient(info RegisterInfo) *RegisterClient {
 			DiskID:       info.DiskID,
 			AuthVerifier: info.AuthVerifier,
 		},
+		responseTimeout: defaultRegisterResponseTimeout,
 	}
 }
 
@@ -63,7 +69,7 @@ func (c *RegisterClient) Register(conn net.Conn) error {
 		return fmt.Errorf("write register request: %w", err)
 	}
 
-	if err := conn.SetReadDeadline(time.Now().Add(registerResponseTimeout)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(c.responseTimeout)); err != nil {
 		return fmt.Errorf("set register response deadline: %w", err)
 	}
 	defer conn.SetReadDeadline(time.Time{})
@@ -71,35 +77,30 @@ func (c *RegisterClient) Register(conn net.Conn) error {
 	buffer := make([]byte, transport.MaxPayloadSize)
 	registerResp, err := transport.ReadFrameInto(conn, buffer)
 	if err != nil {
-		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-			return &registerBootstrapFatalError{
-				cause: fmt.Errorf("register response timeout after %s", registerResponseTimeout),
-			}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return newBootstrapFatalError(
+				fmt.Errorf("register response timeout after %s", c.responseTimeout),
+			)
 		}
-		return &registerBootstrapFatalError{
-			cause: fmt.Errorf("read register response: %w", err),
-		}
+		return newBootstrapFatalError(fmt.Errorf("read register response: %w", err))
 	}
 	registerHeader, err := proto.ParseHeader(registerResp)
 	if err != nil {
-		return &registerBootstrapFatalError{
-			cause: fmt.Errorf("parse register response: %w", err),
-		}
+		return newBootstrapFatalError(fmt.Errorf("parse register response: %w", err))
 	}
 	if err := proto.ValidateResponseHeader(registerHeader); err != nil {
-		return &registerBootstrapFatalError{
-			cause: fmt.Errorf("validate register response: %w", err),
-		}
+		return newBootstrapFatalError(fmt.Errorf("validate register response: %w", err))
 	}
 	if registerHeader.OpCode != proto.OpStorerRegister {
-		return &registerBootstrapFatalError{
-			cause: fmt.Errorf("register response opcode mismatch: %d", registerHeader.OpCode),
-		}
+		return newBootstrapFatalError(
+			fmt.Errorf("register response opcode mismatch: %d", registerHeader.OpCode),
+		)
 	}
 	if registerHeader.StatusCode != proto.StatusOK {
-		return &registerBootstrapFatalError{
-			cause: fmt.Errorf("register rejected: status=%d", registerHeader.StatusCode),
-		}
+		return newBootstrapFatalError(
+			fmt.Errorf("register rejected: status=%d", registerHeader.StatusCode),
+		)
 	}
 	return nil
 }

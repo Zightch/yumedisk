@@ -214,7 +214,7 @@ func (w *storerLinkWorker) Run(ctx context.Context, nextConn *atomic.Uint64) err
 				w.reconnectingLog = false
 			}
 		})
-		if err != nil && storegatewaylink.IsRegisterBootstrapFatal(err) {
+		if err != nil && storegatewaylink.IsBootstrapFatal(err) {
 			return fmt.Errorf("%w: %s bootstrap failed: %v", ErrStorerBootstrapFatal, w.label, err)
 		}
 		if ctx.Err() != nil {

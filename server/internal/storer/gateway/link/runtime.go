@@ -7,9 +7,15 @@ import (
 	"sync"
 	"time"
 
+	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	"yumedisk/server/internal/transport"
+)
+
+const (
+	gatewayDialTimeout    = 5 * time.Second
+	helloBootstrapTimeout = 5 * time.Second
 )
 
 type LinkRuntime struct {
@@ -51,8 +57,11 @@ func NewLinkRuntime(
 }
 
 func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func()) error {
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "tcp", r.gatewayAddr)
+	dialCtx, dialCancel := context.WithTimeout(ctx, gatewayDialTimeout)
+	defer dialCancel()
+
+	dialer := net.Dialer{Timeout: gatewayDialTimeout}
+	conn, err := dialer.DialContext(dialCtx, "tcp", r.gatewayAddr)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
@@ -62,7 +71,26 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 	defer r.sessions.CloseConnection(connectionID)
 	defer conn.Close()
 
+	connStop := make(chan struct{})
+	defer close(connStop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-connStop:
+		}
+	}()
+
+	if err := runHelloBootstrap(conn); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
 	if err := r.registerClient.Register(conn); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return err
 	}
 	if onReady != nil {
@@ -125,4 +153,16 @@ func (r *LinkRuntime) setActiveRuntime(runtime *transport.Runtime) {
 	r.activeRuntimeMu.Lock()
 	r.activeRuntime = runtime
 	r.activeRuntimeMu.Unlock()
+}
+
+func runHelloBootstrap(conn net.Conn) error {
+	if err := conn.SetDeadline(time.Now().Add(helloBootstrapTimeout)); err != nil {
+		return fmt.Errorf("set hello bootstrap deadline: %w", err)
+	}
+	defer conn.SetDeadline(time.Time{})
+
+	if _, err := bootstrap.ConnectClient(conn); err != nil {
+		return newBootstrapFatalError(fmt.Errorf("hello bootstrap failed: %w", err))
+	}
+	return nil
 }

@@ -38,7 +38,7 @@
 职责固定为：
 
 - 对 client 提供 `Hello -> transport -> auth -> session -> data plane`
-- 接收外部 storer 的 `StorerRegister`
+- 接收外部 storer 的 `Hello -> transport -> StorerRegister`
 - 持有 route / auth grant / session 三张真源表
 - 负责 route 选择、认证、会话建立、共享数据面代理、notice bridge 与故障传播
 
@@ -48,7 +48,7 @@
 
 - 打开本地介质
 - 主动连接 gateway
-- 发送 `StorerRegister`
+- 发送 `Hello -> transport -> StorerRegister`
 - 在 route connection 上承接 `SessionOpen / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice`
 - 在 `rw` 写入 committed 后，向受影响 `ro session` 发 `SessionDataChangedNotice`
 - 维护 gateway 主动喂狗的 `LinkHeartbeat` watchdog
@@ -277,10 +277,21 @@ gateway 当前实现策略为：
 当前 gateway 程序对外 route 逻辑固定为：
 
 - 外部 storer 主动连接 gateway
+- 先完成连接级 `Hello/bootstrap`
 - gateway 验证 `gateway_token`
 - 注册成功后，把这条连接视为 route connection
 - `gateway -> storer` 的 `SessionOpen` 不再带 `disk_id` 或 `auth_id`
 - `gateway -> storer` 的 `SessionDescribe / ReadAt / WriteAt` 只按 `storer_session_id` 与 `request_id` 做 route proxy
+
+固定主链为：
+
+```text
+TCP
+  -> Hello/bootstrap
+  -> transport
+  -> StorerRegister
+  -> SessionOpen / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice
+```
 
 当前 `role=whole` 的固定路由口径为：
 
@@ -364,8 +375,10 @@ gateway 返回普通 response，不再派生其他 client 心跳分支。
 - storer 必须立即回显 `nonce`
 - storer 本地 watchdog 超时阈值当前为 `10s`；超时未收到 heartbeat 时，立即关闭当前 route connection 与其名下 session
 - gateway heartbeat response timeout 当前为 `5s`；超时未收到回复时，把该 route 视为死亡连接
+- `role=storer` 在 TCP 已连上后，等待 hello 响应的 bootstrap 窗口当前有独立 `5s` 超时
 - `role=storer` 在 TCP 已连上后，等待 `StorerRegister` 响应的 bootstrap 窗口当前也有独立 `5s` 超时
-- 注册阶段若出现响应超时、非法响应、错误操作码或 register reject，当前实现把它视为 bootstrap fatal，直接结束 `storer` 进程，不进入重连循环
+- hello 阶段若出现超时、非法 hello、版本不匹配或明显异常响应，当前实现把它视为 bootstrap fatal，直接结束 `storer` 进程，不进入重连循环
+- 注册阶段若出现响应超时、非法响应、错误操作码或 register reject，当前实现也把它视为 bootstrap fatal，直接结束 `storer` 进程，不进入重连循环
 - `role=storer` 的 route worker 在连接结束后按固定 `5s` 间隔重连
 - `rw` 与 `ro` 各自维护独立重连状态机，不做混合重连
 - 重连期间只静默失败重连日志，其他日志正常输出
@@ -374,7 +387,7 @@ gateway 返回普通 response，不再派生其他 client 心跳分支。
 
 ### 进程级退出提示
 
-当前 `role=storer` 在 register bootstrap fatal 时，顶层日志口径固定为：
+当前 `role=storer` 在 hello / register bootstrap fatal 时，顶层日志口径固定为：
 
 - 疑似不是正常的 gateway，进程已退出
 
