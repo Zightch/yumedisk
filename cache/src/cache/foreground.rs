@@ -298,6 +298,7 @@ impl<R: AtIo + 'static> Cache<R> {
                             "temp install unexpectedly evicted resident block after reservation",
                         ));
                     }
+                    state.move_spilled_dirty_to_resident_temp(block_index)?;
                 }
                 PrepareInsertResult::WriteDirtyVictimSnapshot(reservation) => {
                     Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;

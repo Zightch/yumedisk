@@ -254,7 +254,7 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     fn try_begin_temp_read(&self, state: &mut CacheState, block_index: u64) -> Option<usize> {
-        if state.has_non_delete_temp_op(block_index) {
+        if state.has_snapshot_temp_write(block_index) {
             return None;
         }
 
@@ -262,11 +262,7 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     fn try_begin_temp_install(&self, state: &mut CacheState, block_index: u64) -> Option<usize> {
-        if matches!(
-            state.active_temp_ops.get(&block_index),
-            Some(TempOpKind::SnapshotWrite)
-        ) || state.is_temp_installing(block_index)
-        {
+        if state.is_temp_installing(block_index) {
             return None;
         }
 

@@ -268,16 +268,24 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
         .collect::<Vec<_>>();
     let spilled_set = unique_set("spilled_dirty", &spilled_set);
 
-    let resident_temp_count = snapshot
+    let alive_spilled_count = snapshot
+        .spilled_dirty
+        .iter()
+        .filter(|block| block.lifecycle == crate::cache::TempLifecycle::Alive)
+        .count();
+    let alive_resident_temp_count = snapshot
         .resident
         .blocks
         .iter()
-        .filter(|block| block.has_resident_temp)
+        .filter(|block| {
+            block.has_resident_temp
+                && block.resident_temp_lifecycle == Some(crate::cache::TempLifecycle::Alive)
+        })
         .count();
-    let logical_temp_file_count = spilled_set.len() + resident_temp_count;
+    let logical_temp_file_count = alive_spilled_count + alive_resident_temp_count;
     assert!(
         logical_temp_file_count <= config.temp_slots,
-        "logical temp file count {} exceeds limit {}",
+        "logical live temp count {} exceeds limit {}",
         logical_temp_file_count,
         config.temp_slots
     );

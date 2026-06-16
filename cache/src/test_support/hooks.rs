@@ -12,6 +12,7 @@ pub enum HookPoint {
     AfterRightRead,
     BeforeRightWrite,
     AfterRightWrite,
+    AfterTempRightWriteAckBeforeRetire,
     BeforeDirtyVictimSpillTempWrite,
     AfterDirtyVictimSpillTempWrite,
 }

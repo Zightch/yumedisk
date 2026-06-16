@@ -121,10 +121,10 @@ impl CacheState {
         self.active_temp_ops.contains_key(&block_index)
     }
 
-    pub(super) fn has_non_delete_temp_op(&self, block_index: u64) -> bool {
+    pub(super) fn has_snapshot_temp_write(&self, block_index: u64) -> bool {
         self.active_temp_ops
             .get(&block_index)
-            .is_some_and(|kind| kind.counts_against_slots())
+            .is_some_and(|kind| matches!(kind, TempOpKind::SnapshotWrite))
     }
 
     pub(super) fn has_resident_temp(&self, block_index: u64) -> bool {
@@ -184,6 +184,42 @@ impl CacheState {
 
     pub(super) fn finish_temp_install(&mut self, block_index: u64) {
         let _ = self.temp_installing_to_resident.remove(&block_index);
+    }
+
+    pub(super) fn move_spilled_dirty_to_resident_temp(
+        &mut self,
+        block_index: u64,
+    ) -> Result<(), CacheError> {
+        let Some(spilled) = self.spilled_dirty.remove(&block_index) else {
+            return Ok(());
+        };
+        if spilled.reader_count != 0 {
+            return Err(CacheError::InvariantViolation(
+                "spilled dirty moved to resident temp while readers are still active",
+            ));
+        }
+
+        let replaced = self.resident_temp.insert(
+            block_index,
+            ResidentTemp {
+                lifecycle: spilled.lifecycle,
+            },
+        );
+        if replaced.is_some() {
+            return Err(CacheError::InvariantViolation(
+                "resident temp already exists while promoting spilled dirty back to resident",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn can_reuse_retired_spilled_dirty(&self, block_index: u64) -> bool {
+        match self.spilled_dirty.get(&block_index) {
+            Some(spilled) => {
+                spilled.lifecycle == TempLifecycle::DeadPendingDelete && spilled.reader_count == 0
+            }
+            None => true,
+        }
     }
 
     pub(super) fn can_delete_temp(&self, block_index: u64) -> bool {

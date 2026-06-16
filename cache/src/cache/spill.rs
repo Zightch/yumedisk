@@ -52,6 +52,11 @@ impl<R: AtIo + 'static> Cache<R> {
             CacheError::InvariantViolation("resident dirty victim missing during spill finalize"),
         )?;
         let _ = state.resident_temp.remove(&reservation.block_index);
+        if !state.can_reuse_retired_spilled_dirty(reservation.block_index) {
+            return Err(CacheError::InvariantViolation(
+                "spilled dirty block already exists during spill finalize",
+            ));
+        }
         let replaced = state.spilled_dirty.insert(
             reservation.block_index,
             SpilledDirty {
@@ -60,7 +65,7 @@ impl<R: AtIo + 'static> Cache<R> {
                 reader_count: 0,
             },
         );
-        if replaced.is_some() {
+        if replaced.is_some_and(|previous| previous.lifecycle == TempLifecycle::Alive) {
             return Err(CacheError::InvariantViolation(
                 "spilled dirty block already exists during spill finalize",
             ));

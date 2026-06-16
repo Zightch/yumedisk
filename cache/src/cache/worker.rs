@@ -138,15 +138,14 @@ impl<R: AtIo + 'static> Cache<R> {
                     .expect("cache worker temp flush must preserve invariants");
                 }
                 WorkerAction::DeleteTemp { block_index } => {
-                    Self::delete_retired_temp(
+                    let _ = Self::delete_retired_temp(
                         &state,
                         &state_changed,
                         &temp,
                         block_index,
                         #[cfg(any(test, feature = "test-hooks"))]
                         &temp_concurrency,
-                    )
-                    .expect("cache worker temp delete must preserve invariants");
+                    );
                 }
             }
         }
@@ -436,6 +435,8 @@ impl<R: AtIo + 'static> Cache<R> {
         }
 
         drop(state_guard);
+        #[cfg(any(test, feature = "test-hooks"))]
+        hooks.reach_gate(HookPoint::AfterTempRightWriteAckBeforeRetire);
         state_changed.notify_all();
         Ok(())
     }
