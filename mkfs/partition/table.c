@@ -29,7 +29,7 @@ static void lba_to_chs(uint32_t lba, uint8_t* chs) {
 }
 
 static mkfs_status write_mbr_partition_table(
-    mkfs_file* backend_file,
+    img_file* backend_file,
     const mkfs_options* options,
     const mkfs_layout* layout,
     const mkfs_partition_type* partition_type) {
@@ -51,11 +51,11 @@ static mkfs_status write_mbr_partition_table(
     sector[510] = 0x55U;
     sector[511] = 0xAAU;
 
-    return mkfs_file_write_at(backend_file, 0U, sector, options->sector_size);
+    return img_file_write_at(backend_file, 0U, sector, options->sector_size);
 }
 
 static mkfs_status write_protective_mbr(
-    mkfs_file* backend_file,
+    img_file* backend_file,
     const mkfs_options* options,
     const mkfs_layout* layout) {
     uint8_t sector[4096];
@@ -75,7 +75,7 @@ static mkfs_status write_protective_mbr(
     mkfs_store_le32(sector + 458U, max_count);
     sector[510] = 0x55U;
     sector[511] = 0xAAU;
-    return mkfs_file_write_at(backend_file, 0U, sector, options->sector_size);
+    return img_file_write_at(backend_file, 0U, sector, options->sector_size);
 }
 
 static void write_gpt_entry(uint8_t* entry, const mkfs_layout* layout, const mkfs_guid* unique_guid) {
@@ -125,7 +125,7 @@ static void write_gpt_header(
 }
 
 static mkfs_status write_gpt_partition_table(
-    mkfs_file* backend_file,
+    img_file* backend_file,
     const mkfs_options* options,
     const mkfs_layout* layout) {
     uint8_t header[4096];
@@ -157,7 +157,7 @@ static mkfs_status write_gpt_partition_table(
         return status;
     }
 
-    status = mkfs_file_write_at(
+    status = img_file_write_at(
         backend_file,
         layout->gpt_primary_entries_lba * (uint64_t)options->sector_size,
         entries,
@@ -168,7 +168,7 @@ static mkfs_status write_gpt_partition_table(
         return status;
     }
 
-    status = mkfs_file_write_at(
+    status = img_file_write_at(
         backend_file,
         layout->gpt_backup_entries_lba * (uint64_t)options->sector_size,
         entries,
@@ -189,7 +189,7 @@ static mkfs_status write_gpt_partition_table(
         &disk_guid,
         entries_crc32
     );
-    status = mkfs_file_write_at(
+    status = img_file_write_at(
         backend_file,
         layout->gpt_primary_header_lba * (uint64_t)options->sector_size,
         header,
@@ -210,7 +210,7 @@ static mkfs_status write_gpt_partition_table(
         &disk_guid,
         entries_crc32
     );
-    status = mkfs_file_write_at(
+    status = img_file_write_at(
         backend_file,
         layout->gpt_backup_header_lba * (uint64_t)options->sector_size,
         header,
@@ -221,7 +221,7 @@ static mkfs_status write_gpt_partition_table(
 }
 
 mkfs_status mkfs_partition_write_table(
-    mkfs_file* backend_file,
+    img_file* backend_file,
     const mkfs_options* options,
     const mkfs_layout* layout,
     const mkfs_partition_type* partition_type) {

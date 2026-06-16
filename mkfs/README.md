@@ -17,9 +17,9 @@
 
 - 已落地：
   - CLI 参数解析
-  - `backend/io` 宿主文件随机 I/O 与大小管理
-  - `backend/file` 统一文件级对象
-  - `backend/file/raw` raw 文件语义层
+  - `img_io` 宿主文件随机 I/O 与大小管理
+  - `img_file` 统一文件级对象
+  - `img_raw_file_open` raw 文件语义层
   - `partition/` GPT / MBR 分区表与分区视图
   - `fs/` FAT16 / FAT32 / exFAT 快速格式化
   - `fs/` NTFS 最小可挂载实现

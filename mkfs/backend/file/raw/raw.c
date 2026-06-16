@@ -4,10 +4,10 @@
 #include <string.h>
 
 typedef struct mkfs_raw_file_context {
-    mkfs_backend_io* host_io;
+    img_io* host_io;
 } mkfs_raw_file_context;
 
-static mkfs_status raw_file_read_at(mkfs_file* file, uint64_t offset, void* data, size_t length) {
+static mkfs_status raw_file_read_at(img_file* file, uint64_t offset, void* data, size_t length) {
     mkfs_raw_file_context* context;
 
     if ((file == NULL) || (file->context == NULL) || (data == NULL)) {
@@ -15,10 +15,10 @@ static mkfs_status raw_file_read_at(mkfs_file* file, uint64_t offset, void* data
     }
 
     context = (mkfs_raw_file_context*)file->context;
-    return mkfs_backend_io_read_at(context->host_io, offset, data, length);
+    return img_io_read_at(context->host_io, offset, data, length);
 }
 
-static mkfs_status raw_file_write_at(mkfs_file* file, uint64_t offset, const void* data, size_t length) {
+static mkfs_status raw_file_write_at(img_file* file, uint64_t offset, const void* data, size_t length) {
     mkfs_raw_file_context* context;
 
     if ((file == NULL) || (file->context == NULL) || (data == NULL)) {
@@ -26,10 +26,10 @@ static mkfs_status raw_file_write_at(mkfs_file* file, uint64_t offset, const voi
     }
 
     context = (mkfs_raw_file_context*)file->context;
-    return mkfs_backend_io_write_at(context->host_io, offset, data, length);
+    return img_io_write_at(context->host_io, offset, data, length);
 }
 
-static mkfs_status raw_file_fill_range(mkfs_file* file, uint64_t offset, uint64_t length, uint8_t value) {
+static mkfs_status raw_file_fill_range(img_file* file, uint64_t offset, uint64_t length, uint8_t value) {
     mkfs_raw_file_context* context;
 
     if ((file == NULL) || (file->context == NULL)) {
@@ -37,10 +37,10 @@ static mkfs_status raw_file_fill_range(mkfs_file* file, uint64_t offset, uint64_
     }
 
     context = (mkfs_raw_file_context*)file->context;
-    return mkfs_backend_io_fill_range(context->host_io, offset, length, value);
+    return img_io_fill_range(context->host_io, offset, length, value);
 }
 
-static mkfs_status raw_file_flush(mkfs_file* file) {
+static mkfs_status raw_file_flush(img_file* file) {
     mkfs_raw_file_context* context;
 
     if ((file == NULL) || (file->context == NULL)) {
@@ -48,10 +48,10 @@ static mkfs_status raw_file_flush(mkfs_file* file) {
     }
 
     context = (mkfs_raw_file_context*)file->context;
-    return mkfs_backend_io_flush(context->host_io);
+    return img_io_flush(context->host_io);
 }
 
-static void raw_file_close(mkfs_file* file) {
+static void raw_file_close(img_file* file) {
     mkfs_raw_file_context* context;
 
     if (file == NULL) {
@@ -65,7 +65,7 @@ static void raw_file_close(mkfs_file* file) {
     memset(file, 0, sizeof(*file));
 }
 
-mkfs_status mkfs_raw_file_open(mkfs_backend_io* host_io, mkfs_file* raw_file) {
+mkfs_status img_raw_file_open(img_io* host_io, img_file* raw_file) {
     mkfs_raw_file_context* context;
 
     if ((host_io == NULL) || (raw_file == NULL)) {

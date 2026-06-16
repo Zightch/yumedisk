@@ -13,9 +13,9 @@
 intptr_t _get_osfhandle(int fd);
 #endif
 
-typedef struct mkfs_backend_stdio_file_context {
+typedef struct img_stdio_file_context {
     FILE* stream;
-} mkfs_backend_stdio_file_context;
+} img_stdio_file_context;
 
 static int seek_file(FILE* stream, uint64_t offset) {
 #if defined(_WIN32)
@@ -91,14 +91,14 @@ static mkfs_status grow_file_quick(FILE* stream, uint64_t size_bytes) {
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status stdio_file_read_at(mkfs_backend_io* io, uint64_t offset, void* data, size_t length) {
-    mkfs_backend_stdio_file_context* context;
+static mkfs_status stdio_file_read_at(img_io* io, uint64_t offset, void* data, size_t length) {
+    img_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
 
-    context = (mkfs_backend_stdio_file_context*)io->context;
+    context = (img_stdio_file_context*)io->context;
     if (seek_file(context->stream, offset) != 0) {
         return MKFS_STATUS_IO_ERROR;
     }
@@ -108,14 +108,14 @@ static mkfs_status stdio_file_read_at(mkfs_backend_io* io, uint64_t offset, void
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status stdio_file_write_at(mkfs_backend_io* io, uint64_t offset, const void* data, size_t length) {
-    mkfs_backend_stdio_file_context* context;
+static mkfs_status stdio_file_write_at(img_io* io, uint64_t offset, const void* data, size_t length) {
+    img_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
 
-    context = (mkfs_backend_stdio_file_context*)io->context;
+    context = (img_stdio_file_context*)io->context;
     if (seek_file(context->stream, offset) != 0) {
         return MKFS_STATUS_IO_ERROR;
     }
@@ -125,7 +125,7 @@ static mkfs_status stdio_file_write_at(mkfs_backend_io* io, uint64_t offset, con
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status stdio_file_fill_range(mkfs_backend_io* io, uint64_t offset, uint64_t length, uint8_t value) {
+static mkfs_status stdio_file_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8_t value) {
     uint8_t buffer[65536];
     mkfs_status status;
 
@@ -142,8 +142,8 @@ static mkfs_status stdio_file_fill_range(mkfs_backend_io* io, uint64_t offset, u
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status stdio_file_grow(mkfs_backend_io* io, uint64_t size_bytes) {
-    mkfs_backend_stdio_file_context* context;
+static mkfs_status stdio_file_grow(img_io* io, uint64_t size_bytes) {
+    img_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL) || (size_bytes == 0U) || (size_bytes < io->size_bytes)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
@@ -152,7 +152,7 @@ static mkfs_status stdio_file_grow(mkfs_backend_io* io, uint64_t size_bytes) {
         return MKFS_STATUS_OK;
     }
 
-    context = (mkfs_backend_stdio_file_context*)io->context;
+    context = (img_stdio_file_context*)io->context;
     if (grow_file_quick(context->stream, size_bytes) != MKFS_STATUS_OK) {
         return MKFS_STATUS_IO_ERROR;
     }
@@ -160,8 +160,8 @@ static mkfs_status stdio_file_grow(mkfs_backend_io* io, uint64_t size_bytes) {
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status stdio_file_shrink(mkfs_backend_io* io, uint64_t size_bytes) {
-    mkfs_backend_stdio_file_context* context;
+static mkfs_status stdio_file_shrink(img_io* io, uint64_t size_bytes) {
+    img_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL) || (size_bytes == 0U) || (size_bytes > io->size_bytes)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
@@ -170,7 +170,7 @@ static mkfs_status stdio_file_shrink(mkfs_backend_io* io, uint64_t size_bytes) {
         return MKFS_STATUS_OK;
     }
 
-    context = (mkfs_backend_stdio_file_context*)io->context;
+    context = (img_stdio_file_context*)io->context;
 #if defined(_WIN32)
     {
         HANDLE handle = (HANDLE)_get_osfhandle(_fileno(context->stream));
@@ -196,19 +196,19 @@ static mkfs_status stdio_file_shrink(mkfs_backend_io* io, uint64_t size_bytes) {
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status stdio_file_flush(mkfs_backend_io* io) {
-    mkfs_backend_stdio_file_context* context;
+static mkfs_status stdio_file_flush(img_io* io) {
+    img_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
 
-    context = (mkfs_backend_stdio_file_context*)io->context;
+    context = (img_stdio_file_context*)io->context;
     return (fflush(context->stream) == 0) ? MKFS_STATUS_OK : MKFS_STATUS_IO_ERROR;
 }
 
-static void stdio_file_close(mkfs_backend_io* io) {
-    mkfs_backend_stdio_file_context* context;
+static void stdio_file_close(img_io* io) {
+    img_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL)) {
         if (io != NULL) {
@@ -217,14 +217,14 @@ static void stdio_file_close(mkfs_backend_io* io) {
         return;
     }
 
-    context = (mkfs_backend_stdio_file_context*)io->context;
+    context = (img_stdio_file_context*)io->context;
     fclose(context->stream);
     free(context);
     memset(io, 0, sizeof(*io));
 }
 
-mkfs_status mkfs_backend_stdio_file_open(const mkfs_backend_io_options* options, mkfs_backend_io* io) {
-    mkfs_backend_stdio_file_context* context;
+mkfs_status img_stdio_file_open(const img_io_options* options, img_io* io) {
+    img_stdio_file_context* context;
     mkfs_status status;
     int exists;
 
@@ -235,7 +235,7 @@ mkfs_status mkfs_backend_stdio_file_open(const mkfs_backend_io_options* options,
     memset(io, 0, sizeof(*io));
     exists = file_exists(options->path);
 
-    context = (mkfs_backend_stdio_file_context*)calloc(1U, sizeof(*context));
+    context = (img_stdio_file_context*)calloc(1U, sizeof(*context));
     if (context == NULL) {
         return MKFS_STATUS_NO_MEMORY;
     }

@@ -4,12 +4,12 @@
 #include <string.h>
 
 typedef struct mkfs_partition_view_context {
-    mkfs_file* backend_file;
+    img_file* backend_file;
     uint64_t base_offset;
     uint64_t size_bytes;
 } mkfs_partition_view_context;
 
-static mkfs_status partition_view_read_at(mkfs_file* file, uint64_t offset, void* data, size_t length) {
+static mkfs_status partition_view_read_at(img_file* file, uint64_t offset, void* data, size_t length) {
     mkfs_partition_view_context* context;
 
     if ((file == NULL) || (file->context == NULL) || (data == NULL)) {
@@ -17,10 +17,10 @@ static mkfs_status partition_view_read_at(mkfs_file* file, uint64_t offset, void
     }
 
     context = (mkfs_partition_view_context*)file->context;
-    return mkfs_file_read_at(context->backend_file, context->base_offset + offset, data, length);
+    return img_file_read_at(context->backend_file, context->base_offset + offset, data, length);
 }
 
-static mkfs_status partition_view_write_at(mkfs_file* file, uint64_t offset, const void* data, size_t length) {
+static mkfs_status partition_view_write_at(img_file* file, uint64_t offset, const void* data, size_t length) {
     mkfs_partition_view_context* context;
 
     if ((file == NULL) || (file->context == NULL) || (data == NULL)) {
@@ -28,10 +28,10 @@ static mkfs_status partition_view_write_at(mkfs_file* file, uint64_t offset, con
     }
 
     context = (mkfs_partition_view_context*)file->context;
-    return mkfs_file_write_at(context->backend_file, context->base_offset + offset, data, length);
+    return img_file_write_at(context->backend_file, context->base_offset + offset, data, length);
 }
 
-static mkfs_status partition_view_fill_range(mkfs_file* file, uint64_t offset, uint64_t length, uint8_t value) {
+static mkfs_status partition_view_fill_range(img_file* file, uint64_t offset, uint64_t length, uint8_t value) {
     mkfs_partition_view_context* context;
 
     if ((file == NULL) || (file->context == NULL)) {
@@ -39,10 +39,10 @@ static mkfs_status partition_view_fill_range(mkfs_file* file, uint64_t offset, u
     }
 
     context = (mkfs_partition_view_context*)file->context;
-    return mkfs_file_fill_range(context->backend_file, context->base_offset + offset, length, value);
+    return img_file_fill_range(context->backend_file, context->base_offset + offset, length, value);
 }
 
-static mkfs_status partition_view_flush(mkfs_file* file) {
+static mkfs_status partition_view_flush(img_file* file) {
     mkfs_partition_view_context* context;
 
     if ((file == NULL) || (file->context == NULL)) {
@@ -50,10 +50,10 @@ static mkfs_status partition_view_flush(mkfs_file* file) {
     }
 
     context = (mkfs_partition_view_context*)file->context;
-    return mkfs_file_flush(context->backend_file);
+    return img_file_flush(context->backend_file);
 }
 
-static void partition_view_close(mkfs_file* file) {
+static void partition_view_close(img_file* file) {
     mkfs_partition_view_context* context;
 
     if (file == NULL) {
@@ -67,7 +67,7 @@ static void partition_view_close(mkfs_file* file) {
     memset(file, 0, sizeof(*file));
 }
 
-mkfs_status mkfs_partition_open_volume(mkfs_file* backend_file, const mkfs_layout* layout, mkfs_file* volume_file) {
+mkfs_status mkfs_partition_open_volume(img_file* backend_file, const mkfs_layout* layout, img_file* volume_file) {
     mkfs_partition_view_context* context;
 
     if ((backend_file == NULL) || (layout == NULL) || (volume_file == NULL)) {

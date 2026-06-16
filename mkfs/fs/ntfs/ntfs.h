@@ -94,6 +94,6 @@ typedef struct ntfs_plan {
 uint64_t ntfs_make_file_reference(uint32_t record_number, uint16_t sequence_number);
 
 mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_volume_info* volume, ntfs_plan* plan);
-mkfs_status ntfs_format_volume(mkfs_file* volume_file, const mkfs_options* options, const mkfs_volume_info* volume);
+mkfs_status ntfs_format_volume(img_file* volume_file, const mkfs_options* options, const mkfs_volume_info* volume);
 
 #endif

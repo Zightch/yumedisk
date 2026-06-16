@@ -15,8 +15,8 @@ static uint64_t extent_allocated_size(const ntfs_plan* plan, const ntfs_extent* 
     return (uint64_t)extent->cluster_count * (uint64_t)plan->cluster_size;
 }
 
-static mkfs_status zero_extent(mkfs_file* volume_file, const ntfs_plan* plan, const ntfs_extent* extent) {
-    return mkfs_file_fill_range(
+static mkfs_status zero_extent(img_file* volume_file, const ntfs_plan* plan, const ntfs_extent* extent) {
+    return img_file_fill_range(
         volume_file,
         extent_offset_bytes(plan, extent),
         (uint64_t)extent->cluster_count * (uint64_t)plan->cluster_size,
@@ -25,7 +25,7 @@ static mkfs_status zero_extent(mkfs_file* volume_file, const ntfs_plan* plan, co
 }
 
 static mkfs_status write_extent_contents(
-    mkfs_file* volume_file,
+    img_file* volume_file,
     const ntfs_plan* plan,
     const ntfs_extent* extent,
     const void* data,
@@ -38,7 +38,7 @@ static mkfs_status write_extent_contents(
     if ((data == NULL) || (data_size == 0U)) {
         return MKFS_STATUS_OK;
     }
-    return mkfs_file_write_at(volume_file, extent_offset_bytes(plan, extent), data, data_size);
+    return img_file_write_at(volume_file, extent_offset_bytes(plan, extent), data, data_size);
 }
 
 static void set_bitmap_bit(uint8_t* bitmap, uint64_t bit_index) {
@@ -84,7 +84,7 @@ static void build_boot_sector(
 }
 
 static mkfs_status write_boot_regions(
-    mkfs_file* volume_file,
+    img_file* volume_file,
     const mkfs_options* options,
     const mkfs_volume_info* volume,
     const ntfs_plan* plan) {
@@ -97,16 +97,16 @@ static mkfs_status write_boot_regions(
 
     build_boot_sector(options, volume, plan, sector);
 
-    status = mkfs_file_fill_range(volume_file, 0U, plan->boot_extent.data_size, 0U);
+    status = img_file_fill_range(volume_file, 0U, plan->boot_extent.data_size, 0U);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
-    status = mkfs_file_write_at(volume_file, 0U, sector, options->sector_size);
+    status = img_file_write_at(volume_file, 0U, sector, options->sector_size);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    status = mkfs_file_fill_range(
+    status = img_file_fill_range(
         volume_file,
         ((volume->total_sectors - 1ULL) * (uint64_t)options->sector_size),
         (uint64_t)options->sector_size,
@@ -116,7 +116,7 @@ static mkfs_status write_boot_regions(
         return status;
     }
 
-    return mkfs_file_write_at(
+    return img_file_write_at(
         volume_file,
         ((volume->total_sectors - 1ULL) * (uint64_t)options->sector_size),
         sector,
@@ -189,7 +189,7 @@ static void build_logfile_restart_page(
 }
 
 static mkfs_status write_logfile(
-    mkfs_file* volume_file,
+    img_file* volume_file,
     const mkfs_options* options,
     const ntfs_plan* plan) {
     uint32_t page_size = 4096U;
@@ -206,13 +206,13 @@ static mkfs_status write_logfile(
     }
 
     build_logfile_restart_page(options, plan, page, page_size, 0xB001U);
-    status = mkfs_file_write_at(volume_file, logfile_offset, page, page_size);
+    status = img_file_write_at(volume_file, logfile_offset, page, page_size);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
     build_logfile_restart_page(options, plan, page, page_size, 0xB002U);
-    return mkfs_file_write_at(volume_file, logfile_offset + (uint64_t)page_size, page, page_size);
+    return img_file_write_at(volume_file, logfile_offset + (uint64_t)page_size, page, page_size);
 }
 
 static uint16_t sequence_number_for_record(uint32_t record_number) {
@@ -1043,7 +1043,7 @@ static mkfs_status build_mft_records(
 }
 
 static mkfs_status write_mft(
-    mkfs_file* volume_file,
+    img_file* volume_file,
     const ntfs_plan* plan) {
     uint8_t* records = NULL;
     size_t records_size = 0U;
@@ -1063,7 +1063,7 @@ static mkfs_status write_mft(
 }
 
 static mkfs_status write_root_index(
-    mkfs_file* volume_file,
+    img_file* volume_file,
     const ntfs_plan* plan) {
     uint8_t buffer[4096];
     mkfs_status status;
@@ -1079,7 +1079,7 @@ static mkfs_status write_root_index(
     return write_extent_contents(volume_file, plan, &plan->root_index_extent, buffer, plan->index_size);
 }
 
-mkfs_status ntfs_format_volume(mkfs_file* volume_file, const mkfs_options* options, const mkfs_volume_info* volume) {
+mkfs_status ntfs_format_volume(img_file* volume_file, const mkfs_options* options, const mkfs_volume_info* volume) {
     ntfs_plan plan;
     uint8_t* attrdef_bytes = NULL;
     uint8_t* mft_bitmap_bytes = NULL;

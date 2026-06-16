@@ -10,7 +10,7 @@
 - 目标输入是普通文件路径，按 raw block device 镜像处理。
 - 目标输出是带 `GPT` 或 `MBR` 分区表的文件系统镜像。
 - 要求跨平台；文件系统层不直接使用操作系统 API。
-- 当前实现只内嵌 `raw file` 这一种文件格式；后端内部再拆为宿主 `io` 和 `file/raw` 两层。
+- 当前实现只内嵌 `raw file` 这一种文件格式；后端接口已经收为宿主自带 `io` 与 `img_file/raw` 两层。
 
 因此，承载 `SCSI/KMDF` 介质面的“宿主必须常驻”约束不适用于 `yumedisk-mkfs`。
 
@@ -99,23 +99,23 @@ mkfs/
 
 层间边界固定为：
 
-- `backend/io` 对外暴露 `mkfs_backend_io`，只处理宿主文件对象、平台 I/O 差异、文件大小与范围内随机访问。
-- `backend/file` 对外暴露 `mkfs_file`，只处理统一文件级随机读写语义。
+- `backend/io` 对外暴露 `img_io`，只处理宿主文件对象、平台 I/O 差异、文件大小与范围内随机访问。
+- `backend/file` 对外暴露 `img_file`，只处理统一文件级随机读写语义。
 - `backend/file/raw` 只处理 raw 语义，把逻辑偏移直接映射到宿主文件偏移。
 - `partition` 一方面维护自己的 `GPT/MBR` 元数据，另一方面也实现同样的文件级视图接口，把文件系统可操作区间映射成从 `0` 开始的子区间。
-- `fs` 只感知统一的 `mkfs_file` 接口，不直接感知宿主平台或分区表细节。
+- `fs` 只感知统一的 `img_file` 接口，不直接感知宿主平台或分区表细节。
 - `cmd` 负责把参数解析、交互确认、host io 打开、raw file 打开、分区布局、文件系统格式化和分区表写回编排成完整流程。
 
 当前统一 I/O 语义为：
 
-- `mkfs_backend_io`
+- `img_io`
   - `read_at(offset, length)`
   - `write_at(offset, length)`
   - `fill_range(offset, length, value)`
   - `grow(size_bytes)`
   - `shrink(size_bytes)`
   - `flush()`
-- `mkfs_file`
+- `img_file`
   - `read_at(offset, length)`
   - `write_at(offset, length)`
   - `fill_range(offset, length, value)`

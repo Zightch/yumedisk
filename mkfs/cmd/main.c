@@ -26,7 +26,7 @@ static void print_summary(const mkfs_options* options, const mkfs_layout* layout
     );
 }
 
-static void fill_io_options(const mkfs_options* options, mkfs_backend_io_options* io_options) {
+static void fill_io_options(const mkfs_options* options, img_io_options* io_options) {
     memset(io_options, 0, sizeof(*io_options));
     io_options->path = options->path;
     io_options->sector_size = options->sector_size;
@@ -42,9 +42,9 @@ static void fill_volume_info(const mkfs_layout* layout, mkfs_volume_info* volume
 }
 
 static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout) {
-    mkfs_backend_io_options io_options;
-    mkfs_backend_io host_io;
-    mkfs_file backend_file;
+    img_io_options io_options;
+    img_io host_io;
+    img_file backend_file;
     uint64_t size_bytes;
     mkfs_status status;
 
@@ -59,28 +59,28 @@ static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout
     }
 
     fill_io_options(options, &io_options);
-    status = mkfs_backend_stdio_file_open(&io_options, &host_io);
+    status = img_stdio_file_open(&io_options, &host_io);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    status = mkfs_raw_file_open(&host_io, &backend_file);
+    status = img_raw_file_open(&host_io, &backend_file);
     if (status != MKFS_STATUS_OK) {
-        mkfs_backend_io_close(&host_io);
+        img_io_close(&host_io);
         return status;
     }
 
     status = mkfs_partition_build_layout(options, backend_file.size_bytes, layout);
-    mkfs_file_close(&backend_file);
-    mkfs_backend_io_close(&host_io);
+    img_file_close(&backend_file);
+    img_io_close(&host_io);
     return status;
 }
 
 static mkfs_status run_mkfs(const mkfs_options* options, mkfs_layout* layout) {
-    mkfs_backend_io_options io_options;
-    mkfs_backend_io host_io;
-    mkfs_file backend_file;
-    mkfs_file volume_file;
+    img_io_options io_options;
+    img_io host_io;
+    img_file backend_file;
+    img_file volume_file;
     mkfs_volume_info volume;
     mkfs_partition_type partition_type;
     const mkfs_formatter* formatter;
@@ -96,28 +96,28 @@ static mkfs_status run_mkfs(const mkfs_options* options, mkfs_layout* layout) {
     }
 
     fill_io_options(options, &io_options);
-    status = mkfs_backend_stdio_file_open(&io_options, &host_io);
+    status = img_stdio_file_open(&io_options, &host_io);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    status = mkfs_raw_file_open(&host_io, &backend_file);
+    status = img_raw_file_open(&host_io, &backend_file);
     if (status != MKFS_STATUS_OK) {
-        mkfs_backend_io_close(&host_io);
+        img_io_close(&host_io);
         return status;
     }
 
     status = mkfs_partition_build_layout(options, backend_file.size_bytes, layout);
     if (status != MKFS_STATUS_OK) {
-        mkfs_file_close(&backend_file);
-        mkfs_backend_io_close(&host_io);
+        img_file_close(&backend_file);
+        img_io_close(&host_io);
         return status;
     }
 
     status = mkfs_partition_open_volume(&backend_file, layout, &volume_file);
     if (status != MKFS_STATUS_OK) {
-        mkfs_file_close(&backend_file);
-        mkfs_backend_io_close(&host_io);
+        img_file_close(&backend_file);
+        img_io_close(&host_io);
         return status;
     }
 
@@ -128,12 +128,12 @@ static mkfs_status run_mkfs(const mkfs_options* options, mkfs_layout* layout) {
         status = mkfs_partition_write_table(&backend_file, options, layout, &partition_type);
     }
     if (status == MKFS_STATUS_OK) {
-        status = mkfs_file_flush(&backend_file);
+        status = img_file_flush(&backend_file);
     }
 
-    mkfs_file_close(&volume_file);
-    mkfs_file_close(&backend_file);
-    mkfs_backend_io_close(&host_io);
+    img_file_close(&volume_file);
+    img_file_close(&backend_file);
+    img_io_close(&host_io);
     return status;
 }
 
