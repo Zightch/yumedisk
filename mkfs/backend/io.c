@@ -1,4 +1,4 @@
-#include "backend.h"
+#include "io.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -9,9 +9,9 @@
 #include <sys/types.h>
 #endif
 
-typedef struct mkfs_raw_file_context {
+typedef struct mkfs_io_context {
     FILE* stream;
-} mkfs_raw_file_context;
+} mkfs_io_context;
 
 static int seek_file(FILE* stream, uint64_t offset) {
 #if defined(_WIN32)
@@ -87,8 +87,8 @@ static mkfs_status grow_file_quick(FILE* stream, uint64_t size_bytes) {
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status raw_file_write_at(mkfs_io* io, uint64_t offset, const void* data, size_t length) {
-    mkfs_raw_file_context* context;
+static mkfs_status io_write_at(mkfs_io* io, uint64_t offset, const void* data, size_t length) {
+    mkfs_io_context* context;
 
     if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
@@ -97,7 +97,7 @@ static mkfs_status raw_file_write_at(mkfs_io* io, uint64_t offset, const void* d
         return MKFS_STATUS_LAYOUT_ERROR;
     }
 
-    context = (mkfs_raw_file_context*)io->context;
+    context = (mkfs_io_context*)io->context;
     if (seek_file(context->stream, offset) != 0) {
         return MKFS_STATUS_IO_ERROR;
     }
@@ -107,8 +107,8 @@ static mkfs_status raw_file_write_at(mkfs_io* io, uint64_t offset, const void* d
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status raw_file_read_at(mkfs_io* io, uint64_t offset, void* data, size_t length) {
-    mkfs_raw_file_context* context;
+static mkfs_status io_read_at(mkfs_io* io, uint64_t offset, void* data, size_t length) {
+    mkfs_io_context* context;
 
     if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
@@ -117,7 +117,7 @@ static mkfs_status raw_file_read_at(mkfs_io* io, uint64_t offset, void* data, si
         return MKFS_STATUS_LAYOUT_ERROR;
     }
 
-    context = (mkfs_raw_file_context*)io->context;
+    context = (mkfs_io_context*)io->context;
     if (seek_file(context->stream, offset) != 0) {
         return MKFS_STATUS_IO_ERROR;
     }
@@ -127,14 +127,14 @@ static mkfs_status raw_file_read_at(mkfs_io* io, uint64_t offset, void* data, si
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status raw_file_byte_range(mkfs_io* io, uint64_t offset, uint64_t length, uint8_t num) {
+static mkfs_status io_byte_range(mkfs_io* io, uint64_t offset, uint64_t length, uint8_t num) {
     uint8_t buffer[65536];
     mkfs_status status;
 
     memset(buffer, (int)num, sizeof(buffer));
     while (length > 0U) {
         size_t chunk = (length > (uint64_t)sizeof(buffer)) ? sizeof(buffer) : (size_t)length;
-        status = raw_file_write_at(io, offset, buffer, chunk);
+        status = io_write_at(io, offset, buffer, chunk);
         if (status != MKFS_STATUS_OK) {
             return status;
         }
@@ -144,19 +144,19 @@ static mkfs_status raw_file_byte_range(mkfs_io* io, uint64_t offset, uint64_t le
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status raw_file_flush(mkfs_io* io) {
-    mkfs_raw_file_context* context;
+static mkfs_status io_flush(mkfs_io* io) {
+    mkfs_io_context* context;
 
     if ((io == NULL) || (io->context == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
 
-    context = (mkfs_raw_file_context*)io->context;
+    context = (mkfs_io_context*)io->context;
     return (fflush(context->stream) == 0) ? MKFS_STATUS_OK : MKFS_STATUS_IO_ERROR;
 }
 
-static void raw_file_close(mkfs_io* io) {
-    mkfs_raw_file_context* context;
+static void io_close(mkfs_io* io) {
+    mkfs_io_context* context;
 
     if ((io == NULL) || (io->context == NULL)) {
         if (io != NULL) {
@@ -165,82 +165,14 @@ static void raw_file_close(mkfs_io* io) {
         return;
     }
 
-    context = (mkfs_raw_file_context*)io->context;
+    context = (mkfs_io_context*)io->context;
     fclose(context->stream);
     free(context);
     memset(io, 0, sizeof(*io));
 }
 
-const char* mkfs_status_string(mkfs_status status) {
-    switch (status) {
-    case MKFS_STATUS_OK:
-        return "ok";
-    case MKFS_STATUS_USAGE:
-        return "usage";
-    case MKFS_STATUS_INVALID_ARGUMENT:
-        return "invalid-argument";
-    case MKFS_STATUS_NOT_FOUND:
-        return "not-found";
-    case MKFS_STATUS_ALREADY_EXISTS:
-        return "already-exists";
-    case MKFS_STATUS_IO_ERROR:
-        return "io-error";
-    case MKFS_STATUS_UNSUPPORTED:
-        return "unsupported";
-    case MKFS_STATUS_LAYOUT_ERROR:
-        return "layout-error";
-    case MKFS_STATUS_NO_MEMORY:
-        return "no-memory";
-    case MKFS_STATUS_NOT_IMPLEMENTED:
-        return "not-implemented";
-    case MKFS_STATUS_ABORTED:
-        return "aborted";
-    default:
-        return "unknown";
-    }
-}
-
-mkfs_status mkfs_io_read_at(mkfs_io* io, uint64_t offset, void* data, size_t length) {
-    if ((io == NULL) || (io->read_at == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
-    }
-    return io->read_at(io, offset, data, length);
-}
-
-mkfs_status mkfs_io_write_at(mkfs_io* io, uint64_t offset, const void* data, size_t length) {
-    if ((io == NULL) || (io->write_at == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
-    }
-    return io->write_at(io, offset, data, length);
-}
-
-mkfs_status mkfs_io_byte_range(mkfs_io* io, uint64_t offset, uint64_t length, uint8_t num) {
-    if ((io == NULL) || (io->byte_range == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
-    }
-    return io->byte_range(io, offset, length, num);
-}
-
-mkfs_status mkfs_io_flush(mkfs_io* io) {
-    if ((io == NULL) || (io->flush == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
-    }
-    return io->flush(io);
-}
-
-void mkfs_io_close(mkfs_io* io) {
-    if (io == NULL) {
-        return;
-    }
-    if (io->close != NULL) {
-        io->close(io);
-        return;
-    }
-    memset(io, 0, sizeof(*io));
-}
-
-mkfs_status mkfs_raw_file_open(const mkfs_raw_file_options* options, mkfs_io* io) {
-    mkfs_raw_file_context* context;
+mkfs_status mkfs_io_open(const mkfs_io_options* options, mkfs_io* io) {
+    mkfs_io_context* context;
     mkfs_status status;
     int exists;
 
@@ -251,7 +183,7 @@ mkfs_status mkfs_raw_file_open(const mkfs_raw_file_options* options, mkfs_io* io
     memset(io, 0, sizeof(*io));
     exists = file_exists(options->path);
 
-    context = (mkfs_raw_file_context*)calloc(1U, sizeof(*context));
+    context = (mkfs_io_context*)calloc(1U, sizeof(*context));
     if (context == NULL) {
         return MKFS_STATUS_NO_MEMORY;
     }
@@ -308,10 +240,10 @@ mkfs_status mkfs_raw_file_open(const mkfs_raw_file_options* options, mkfs_io* io
     }
 
     io->context = context;
-    io->read_at = raw_file_read_at;
-    io->write_at = raw_file_write_at;
-    io->byte_range = raw_file_byte_range;
-    io->flush = raw_file_flush;
-    io->close = raw_file_close;
+    io->read_at = io_read_at;
+    io->write_at = io_write_at;
+    io->byte_range = io_byte_range;
+    io->flush = io_flush;
+    io->close = io_close;
     return MKFS_STATUS_OK;
 }

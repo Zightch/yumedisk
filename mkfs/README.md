@@ -17,7 +17,8 @@
 
 - 已落地：
   - CLI 参数解析
-  - `backend/` 大文件随机访问兼容层
+  - `backend/io` 宿主文件随机 I/O 与大小管理
+  - `backend/file/raw` raw 文件语义层
   - `partition/` GPT / MBR 分区表与分区视图
   - `fs/` FAT16 / FAT32 / exFAT 快速格式化
   - `fs/` NTFS 最小可挂载实现
@@ -29,7 +30,7 @@ mkfs/
   cmd/        命令行解析与业务编排
   fs/         FAT16/FAT32/exFAT/NTFS 卷内格式化逻辑
   partition/  GPT/MBR 分区布局、分区表、分区视图
-  backend/    raw file 后端
+  backend/    host io 与 file/raw
 ```
 
 构建：
