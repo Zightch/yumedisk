@@ -2,25 +2,19 @@
 
 ## 0. 背景
 
-当前 `cache` 的 `temp` 路径已经不只是一个“落盘细节”，而是整个 dirty spill / rehydrate / flush 流程中的中间层。
+当前 `cache` 的 `temp` 路径已经不只是一个“落盘细节”，而是整个 dirty spill / flush 流程中的中间层。
 
-它的实际角色已经接近半个“幽灵队列”：
+它的实际角色已经是 resident 后侧的 writeback staging：
 
 - resident 装不下的 dirty block 会先转成 `temp` 上的快照
-- 后续可能从 `temp` rehydrate 回 resident
 - 或者由 worker 再从 `temp` flush 到右侧
 
-这说明当前实现已经漂到了：
+这说明当前讨论重点已经从“要不要把 temp 收回去”变成“在现有 writeback staging 语义下，剩余哪些执行细节还要继续收紧”。
 
-- `temp` 不只是 writeback staging
-- 而是在承担一部分“再次命中时的数据来源”
+但当前实现里，`temp` 的配置和执行模型还有两类值得继续收的点：
 
-本草案这一版的目标，就是把这个漂移收回去。
-
-但当前实现里，`temp` 的配置和执行模型没有把这个角色真正收清，主要问题有两类：
-
-- 配置上虽然有 `temp_max_files`，但当前实现只把它用成了“能保留多少份 temp”
-- 执行上虽然允许逻辑上存在多个 `temp` block，但真正的主路径推进基本仍是单路
+- 前台 spill 仍在主流程里同步执行 temp IO
+- 文档和认知上还残留旧的 `rehydrate` / 单路推进描述
 
 因此，这一轮建议把 `cache temp` 再收一个版本，正式把下面两件事拆清：
 
@@ -34,53 +28,45 @@
 
 ## 1. 当前现状
 
-## 1.1 配置语义仍然是 file-only
+## 1.1 配置语义已经收成 backend + slots
 
-当前 `CacheConfig` 只有：
+当前 `CacheConfig` 已经是：
 
-- `temp_max_files`
+- `temp_backend`
+- `temp_slots`
 - `temp_dir`
 
-这说明当前配置语义仍然默认：
+这说明当前配置语义已经明确成：
 
-- `temp` 一定是文件
-- 容量单位是“文件数”
+- `temp` 可以是 `file` 或 `memory`
+- 容量单位是统一的 `temp_slots`
 
-这在 `temp` 只是一层 file spill 细节时还能勉强成立，但一旦要支持 `memory temp`，`temp_max_files` 这个名字本身就不再准确。
-
-## 1.2 当前只有一个数量语义，但执行上没有兑现
+## 1.2 当前数量语义已经落到代码
 
 当前代码里：
 
-- `temp_file_count()` 只表示当前逻辑上存在多少个 temp block
-- `active_temp_blocks` 只用于块级排他
-- 没有把 `temp_max_files` 真正落实成 temp 多飞上限
+- `spilled_dirty.len() + resident_temp.len()` 表示 live temp 数
+- `active_temp_ops.len()` 表示 in-flight temp 数
+- 两者都受 `temp_slots` 约束
 
-直接结果：
+直接结果是：
 
-- 当前配置里的 `temp` 数量，更像 backlog 深度
-- 而不是一个已经被执行模型兑现的 temp slot 数
+- `temp_slots` 已经不是纯 backlog 深度
+- 它同时约束 live temp 和 in-flight temp
+- 并发推进能力已经是代码语义的一部分
 
-也就是说：
-
-- 配了 `temp=8`
-- 现在更接近“最多保留 8 份 temp”
-- 不是“最多 8 份 temp 可以同时在体系里活跃推进”
-
-## 1.3 主路径推进仍然偏单路
+## 1.3 主路径已经支持多飞，但前台 spill 仍是同步 temp IO
 
 当前最关键的几处行为是：
 
 - 前台 dirty victim spill 仍在主流程里同步执行 `temp.write_block(...)`
-- worker 每轮只挑一个 `WorkerAction`
-- worker 的 `flush_active_temp(...)` 也是单块执行完成后再回下一轮
+- worker 线程数量固定为 `temp_slots`
+- worker 会在 slot 预算内并发推进多个 temp 操作
 
 因此当前现状更接近：
 
-- `temp` 允许堆多份
-- 但 `snapshot write / flush / delete` 的推进能力仍然像单路
-
-这正是当前 `temp` 上限看起来“像摆设”的根源。
+- `temp` 既允许堆多份，也允许多飞推进
+- 但前台 spill 仍会把部分 temp 成本同步压在 miss 主路径上
 
 ## 1.4 `file temp` 和调度瓶颈还没被拆开
 
@@ -89,13 +75,13 @@
 - 文件系统 temp IO 本身
 - 还是 cache 左侧 / temp 调度模型
 
-因为当前没有：
+因为虽然现在已经有：
 
 - `memory temp`
 - temp 并发配置
 - temp 并发峰值观测
 
-所以 “temp 慢” 和 “temp 调度串行” 现在是混在一起的。
+但前台 spill、自身锁竞争、backend 成本这几类因素仍然可能混在一起。
 
 ## 2. 本轮目标
 
@@ -108,8 +94,8 @@
 3. 让配置里的单个 `temp` 数量，同时落成：
    - temp block 存在上限
    - temp 操作并发上限
-4. 正式去掉 `temp -> resident` 的前台 rehydrate 职责
-5. spilled dirty block 再次被前台碰到时，统一改成 `wait-for-flush`
+4. 保持前台不从 `temp` 直接 rehydrate
+5. 保持 spilled dirty block 再次被前台碰到时统一按 `wait-for-flush`
 6. 保持当前 cache 的 block 语义、dirty 语义和右侧一致性语义不变
 7. 明确固定 `2Q` 淘汰边界：
    - clean block 直接离开 resident
@@ -368,23 +354,13 @@ TempOpKind:
 
 ## 7.2 worker flush
 
-当前 worker 是单路 loop。
+当前 worker 已经是 `temp_slots` 个线程并发推进。
 
-建议最小改法是：
+这里更需要强调的是：
 
-- worker 不再一次只推进一个 temp block
-- 而是允许在 `temp_slots` 预算内，同时推进多个 flush job
-
-实现上可以是：
-
-- 一个调度 loop + 多个 worker 线程
-- 或一个 loop 负责发起 job，再由 job 线程执行
-
-本轮不要求引入复杂 runtime，只要求：
-
-- temp flush 不再天然单路
-- 并发度有硬上限
-- 状态可回收
+- 并发上限是 `temp_slots`
+- flush / snapshot / delete 都受同一套 slot 预算控制
+- 状态必须可回收
 
 ## 7.3 worker snapshot
 
@@ -398,22 +374,16 @@ TempOpKind:
 
 这些 temp 操作不应各自偷偷开并发，而应统一受控。
 
-## 7.4 spilled dirty touched 的新语义
+## 7.4 spilled dirty touched 的当前语义
 
-当前代码里，spilled dirty block 再次被读/写碰到时，会走 `rehydrate from temp`。
-
-这一版建议正式改掉，固定语义为：
+当前代码里，spilled dirty block 再次被读/写碰到时，固定语义为：
 
 1. spilled dirty block 被前台读/写再次碰到
 2. 不再从 `temp` 把整块读回 resident
 3. 该请求改为等待这个 spilled dirty block flush 到右侧完成
 4. flush 完成后，再按普通 miss 语义从右侧加载
 
-也就是说，计划层应从：
-
-- `Rehydrate`
-
-收成更简单的：
+也就是说，计划层已经收成：
 
 - `WaitForFlush`
 
@@ -421,12 +391,12 @@ TempOpKind:
 
 - `temp` 不再承担第二层脏块缓存职责
 - `resident` 仍是唯一直接服务前台命中的层
-- `temp` 收成真正的 writeback staging queue
+- `temp` 保持 writeback staging queue 定位
 
 代价也很明确：
 
-- 某个刚 spill 的 dirty block 如果立刻又被碰到，会比当前实现更慢
-- 因为它不再从 `temp` 快速回读，而是要等 flush 完成
+- 某个刚 spill 的 dirty block 如果立刻又被碰到，会比普通 hit 更慢
+- 因为它要等 flush 完成后再按普通 miss 重建
 
 但这是这版设计主动接受的取舍，用来换取：
 
@@ -507,7 +477,7 @@ cache/src/temp/
 - `peak_temp_in_flight >= 2`
 - 最好达到 `>= 4`
 
-否则说明虽然配置加了，执行上仍是单路。
+否则说明虽然配置加了，执行并发仍然不够。
 
 ## 10.3 前台 spill 不再把共享裁决完全绑死
 
@@ -537,7 +507,7 @@ cache/src/temp/
 
 如果 `memory` 明显快、`file` 明显慢，问题主要在 backend 成本。
 
-## 10.5 spilled dirty touched 不再 rehydrate
+## 10.5 spilled dirty touched 保持 wait-for-flush
 
 建议补一组语义测试，明确验证：
 
@@ -547,7 +517,7 @@ cache/src/temp/
 - 而是等待 flush 完成
 - flush 完成后再从右侧按普通 miss 加载
 
-这条不过，就说明 `temp` 还没有真正退出幽灵队列角色。
+这条不过，就说明 `temp` 还没有真正保持住 writeback staging 角色。
 
 ## 10.6 clean eviction 不进 `temp`
 
@@ -587,9 +557,9 @@ cache/src/temp/
 
 1. 先改配置语义
 2. 再抽 `temp backend`
-3. 再把 `temp_max_files` 正式收成统一 `temp slot` 语义
-4. 再删掉前台 `rehydrate from temp` 路径
-5. 把 spilled dirty touched 收成 `wait-for-flush`
+3. 再继续收紧 `temp slot` 语义周边表述
+4. 再删掉前台 `rehydrate from temp` 的历史描述
+5. 保持 spilled dirty touched 为 `wait-for-flush`
 6. 再改前台 spill 的 reservation / unlock / finalize 路径
 7. 再改 worker 的多飞推进
 8. 最后补 temp 并发观测和性能回归测试
@@ -602,11 +572,11 @@ cache/src/temp/
 - `temp` 是否还在偷偷承担第二层脏块缓存职责
 - 是否把 temp backend 成本和 cache 左侧裁决解耦
 
-因此这次最该收的，不是单独把 `temp` 从 file 换成 memory，也不是单独把 `temp_max_files` 调大，而是同时收住三件事：
+因此这次最该收的，不是再把配置名或并发模型重做一遍，而是同时收住三件事：
 
 - backend 类型
 - 统一的 `temp slot` 语义
-- 去掉前台 rehydrate，让 `temp` 回到 writeback staging
+- 去掉前台 rehydrate 的旧描述，让 `temp` 稳定在 writeback staging
 - 让这个 slot 语义真正落到执行模型上
 
-只有这三件事一起收住，`temp` 才不会继续停留在“数量看起来很多、执行上却像单路”的半成品状态。
+只有这三件事一起收住，`temp` 才不会继续停留在“语义已经收住、但文档和认知还没跟上”的状态。

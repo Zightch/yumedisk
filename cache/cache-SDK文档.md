@@ -5,7 +5,8 @@
 本文档基于当前仓库代码状态整理，源代码入口见：
 
 - `cache/src/lib.rs`
-- `cache/src/cache.rs`
+- `cache/src/cache/mod.rs`
+- `cache/src/cache/*`
 - `cache/src/config.rs`
 - `cache/src/error.rs`
 - `cache/src/io.rs`
@@ -85,6 +86,7 @@ crate 根当前只公开以下默认接口：
 pub use cache::Cache;
 pub use config::{CacheConfig, TempBackendKind};
 pub use error::CacheError;
+pub use error::RightIoErrorKind;
 pub use io::AtIo;
 ```
 
@@ -95,11 +97,12 @@ pub use io::AtIo;
 pub mod test_support;
 ```
 
-这意味着正式接入方默认只需要理解 4 个类型：
+这意味着正式接入方默认只需要理解 5 个类型：
 
 - `Cache<R>`
 - `CacheConfig`
 - `CacheError`
+- `RightIoErrorKind`
 - `AtIo`
 
 ## 5. `AtIo` trait
@@ -218,6 +221,8 @@ pub enum CacheError {
     InvalidValidLength { valid_len: usize, block_size: usize },
     MisalignedRightIo { offset: u64, length: usize, block_size: usize },
     TempIo { operation: &'static str, path: PathBuf, kind: ErrorKind },
+    RightIo { operation: &'static str, kind: RightIoErrorKind, detail: String },
+    TimedOut { operation: &'static str, timeout: Duration },
     ResidentBlockAlreadyExists { block_index: u64 },
     InvariantViolation(&'static str),
     Stopped,
@@ -236,7 +241,9 @@ pub enum CacheError {
 | `InvalidBlockDataLength` | `expected`、`actual` | 用来表示“这里必须是整块数据” | 传给整块装载或 temp backend 的缓冲长度不对 |
 | `InvalidValidLength` | `valid_len`、`block_size` | resident 元数据里的有效长度非法 | 当前主要是内部不变量保护 |
 | `MisalignedRightIo` | `offset`、`length`、`block_size` | 发往右侧的 I/O 不是块对齐整块长度 | 一般说明接入适配器绕开了 `Cache` 约束或内部逻辑被破坏 |
-| `TempIo` | `operation`、`path`、`kind` | temp 文件 I/O 失败 | temp 目录不存在、不可写、删除失败、读失败 |
+| `TempIo` | `operation`、`path`、`kind` | temp backend I/O 失败 | `file` backend 下的目录/文件错误，或 `memory` backend 下的统一 temp 访问错误 |
+| `RightIo` | `operation`、`kind`、`detail` | 右侧 I/O 失败 | 右侧适配器做真实范围校验、只读拒写或可用性校验时返回 |
+| `TimedOut` | `operation`、`timeout` | 显式等待超时 | `flush_and_wait()` 或 `wait_for_quiesce()` 超时 |
 | `ResidentBlockAlreadyExists` | `block_index` | resident 插入重复块 | 主要是内部状态机保护 |
 | `InvariantViolation` | `reason` | 缓存内部不变量被破坏 | 状态迁移或并发逻辑异常 |
 | `Stopped` | 无 | cache 正在停止 | Drop 期间唤醒等待者 |
@@ -247,7 +254,9 @@ pub enum CacheError {
 | 错误 | 优先排查项 |
 | --- | --- |
 | `InvalidConfig` | `fifo/lru/temp_slots/block_size_bytes` 是否大于 0 |
-| `TempIo` | `temp_dir` 是否预先存在且可写 |
+| `TempIo` | `temp_dir` 是否预先存在且可写，或 temp backend 是否按预期提供该块 |
+| `RightIo` | 右侧适配器是否做了真实越界、只读和可用性收束 |
+| `TimedOut` | 外层等待策略是否过紧，或后台 flush 是否长期无法静稳 |
 | `MisalignedRightIo` | 右侧适配器是否被外部直接调用、是否错误地把碎片 I/O 发给 `Cache::read_right_block/write_right_block` 对应路径 |
 | `Stopped` | 是否在 cache Drop、runtime 清理、session 失效收束时仍有阻塞请求 |
 | `InvalidRange` | 外层是否忘了用 `disk_size_bytes` 做真实越界保护 |
@@ -437,11 +446,30 @@ pub fn debug_snapshot(&self) -> CacheSnapshot
 
 ### 8.6 生命周期与 `Drop`
 
+显式 lifecycle 等待接口：
+
+```rust
+pub fn flush_and_wait(&self, timeout: Duration) -> Result<(), CacheError>
+pub fn wait_for_quiesce(&self, timeout: Duration) -> Result<(), CacheError>
+```
+
+语义：
+
+- `flush_and_wait(timeout)`
+  - 主动触发后台推进并等待 cache 静稳
+- `wait_for_quiesce(timeout)`
+  - 不额外强推 flush，只等待当前运行态自然静稳
+- 两者超时时都返回 `CacheError::TimedOut`
+
 `Cache` 当前没有显式的：
 
-- `flush()`
 - `close()`
 - `shutdown()`
+
+但已经有两条显式等待接口：
+
+- `flush_and_wait(timeout)`
+- `wait_for_quiesce(timeout)`
 
 实例析构时只会做两件事：
 
@@ -454,7 +482,7 @@ pub fn debug_snapshot(&self) -> CacheSnapshot
 - Drop 不会保证 temp 被清空
 - Drop 不会做“写返回即落远端”的补偿
 
-如果上层需要严格的卸载前 flush 语义，当前 crate 本身还没有提供正式 API，必须由外层另加收束策略。
+如果上层需要严格的卸载前 flush 语义，当前 crate 已经可以通过 `flush_and_wait(timeout)` 做显式等待；若还需要更完整的关闭协议，仍要由外层继续收束。
 
 ## 9. 运行时语义
 
@@ -752,7 +780,7 @@ fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError>;
 | --- | --- |
 | `resident` | resident 总快照 |
 | `spilled_dirty` | 当前所有 spilled dirty |
-| `active_temp_blocks` | 当前正占用 temp 的块 |
+| `active_temp_blocks` | 当前正占用 temp 的块索引列表；快照名字仍沿用 blocks，但底层状态来自 `active_temp_ops` |
 | `foreground_dirty_eviction_waiters` | 因 temp 压力阻塞的前台 miss 数 |
 | `stop_requested` | 是否正在停止 |
 
@@ -945,6 +973,31 @@ where
 - 等待缓存进入“快照静稳 + 右侧无在飞 I/O”状态
 - 成功返回静稳快照
 - 失败返回超时信息
+
+#### `PerfReport` / `PerfScope`
+
+当前 `test_support` 已公开：
+
+- `PerfReport`
+- `PerfScope`
+- `TempIoLogEntry`
+- `TempIoStats`
+- `WaitKind`
+- `WaitStatsSnapshot`
+
+其中 `PerfReport` 当前已覆盖：
+
+- 逻辑读写量
+- 右侧读写量
+- temp read/write/delete 量
+- `peak_right_in_flight`
+- `peak_temp_in_flight`
+- `peak_temp_live`
+- `temp_snapshot_write_completions`
+- `temp_flush_completions`
+- `wait_generic_*`
+- `wait_temp_slot_*`
+- `wait_spilled_dirty_flush_*`
 
 ### 11.7 压测与不变量
 

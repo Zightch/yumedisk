@@ -10,7 +10,7 @@
 - 大请求按 touched block 逐块处理，缺少更强的前台并发推进能力
 - `write miss` 当前仍走 `read-before-write`
 - temp 压力会让前台等待
-- worker 当前一次只推进一个 temp 相关动作
+- worker 当前已经可以并发推进多个 temp 相关动作
 
 因此，这一轮不应先做“单个吞吐数字”的普通 benchmark，而应优先补一组能回答结构性瓶颈问题的性能评测。
 
@@ -52,7 +52,7 @@
 
 ## 3. 建议新增的评测输出
 
-建议在测试座子里增加一个仅用于测试/评测的 `PerfReport`，至少收以下字段：
+当前测试座子里已经有一个仅用于测试/评测的 `PerfReport`，至少覆盖以下字段：
 
 - `elapsed`
 - `logical_read_bytes`
@@ -75,7 +75,7 @@
 其中：
 
 - `right_*` 主要看后端放大和并发度
-- `temp_*` 主要看 spill / rehydrate 成本
+- `temp_*` 主要看 spill / flush 成本
 - `wait_*` 主要看前台是否因为共享状态和 temp 压力被拖住
 
 ## 4. 判断 cache 不再成为瓶颈的核心指标
@@ -248,15 +248,15 @@
 
 ### 6.2 temp 统计
 
-当前 `TempStore` 还没有像右侧那样的日志和计数。
+当前 `TempStore` 已经有像右侧那样的日志和计数。
 
-建议增加 test-only 统计：
+当前已覆盖的 test-only 统计包括：
 
 - `temp write/read/delete` 次数
 - `temp write/read` 字节数
-- 视需要记录 `sequence`
+- `sequence`
 
-这样才能看清楚 spill / rehydrate 到底占了多少成本。
+这样可以直接看清楚 spill / flush 到底占了多少成本。
 
 ### 6.3 wait 统计
 
@@ -264,17 +264,16 @@
 
 - `Generic`
 - `DirtyEvictionTempSlot`
+- `SpilledDirtyFlush`
 
-建议增加 test-only 统计：
+当前已增加 test-only 统计：
 
 - 每类 wait 次数
 - 每类 wait 总时长
 
-否则只能凭现象猜测“是不是在等”，无法把等待量化。
-
 ### 6.4 统一 `PerfReport`
 
-建议提供一个测试辅助入口，把以下内容统一产出：
+当前已经提供一个测试辅助入口，把以下内容统一产出：
 
 - 逻辑 IO 量
 - 右侧 IO 量
