@@ -59,7 +59,7 @@ gateway_token = "..."           # 存储端认证令牌（自动生成）
 
 ```toml
 role = "storer"                    # 运行模式: whole 或 storer
-storage_file_path = "disk.img"     # 存储文件路径
+storage_file_path = "disk.img"     # 存储文件路径（需为已初始化的非零大小文件）
 claim_code_rw = "..."              # 读写权限领取码（自动生成）
 claim_code_ro = "..."              # 只读权限领取码（可选）
 
@@ -79,7 +79,7 @@ compression_enabled = true         # 是否启用压缩
 | 字段 | 类型 | 必填 | 默认值 | 说明 |
 |------|------|------|--------|------|
 | `role` | string | 是 | `whole` | 运行模式：`whole` 或 `storer` |
-| `storage_file_path` | string | 是 | - | 存储文件路径，不存在则自动创建 |
+| `storage_file_path` | string | 是 | - | 存储文件路径；当前要求指向已初始化的非零大小文件 |
 | `claim_code_rw` | string | 是 | 自动生成 | 读写权限领取码，用于客户端认证 |
 | `claim_code_ro` | string | 否 | - | 只读权限领取码，启用只读导出 |
 | `whole.listen_addr` | string | whole 模式必填 | `127.0.0.1:9736` | 客户端监听地址 |
@@ -112,6 +112,11 @@ compression_enabled = true         # 是否启用压缩
 # whole.listen_addr [127.0.0.1:9736]: (回车或输入地址)
 # enable_read_only_export [n]: (y/n 选择是否启用只读)
 ```
+
+注意：
+
+- 当前 `storer` 启动时会校验 backend 文件大小必须大于 `0`
+- 如果路径对应的是新建空文件，运行时会直接报错退出；应先准备好实际镜像文件
 
 ### Gateway + Storer 模式（分布式部署）
 

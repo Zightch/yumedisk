@@ -2,6 +2,7 @@ package storer
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -12,6 +13,8 @@ import (
 type DataChangedNotifier interface {
 	NotifySessionDataChanged(sessionID uint64)
 }
+
+var ErrEmptyStorageBackend = errors.New("storage backend size must be non-zero")
 
 type Core struct {
 	backendID [16]byte
@@ -26,6 +29,10 @@ func NewCore(cfg config.StorerConfig) (*Core, error) {
 	storage, err := openSharedStorage(cfg.StorageFilePath)
 	if err != nil {
 		return nil, err
+	}
+	if storage.Size() == 0 {
+		_ = storage.Close()
+		return nil, fmt.Errorf("%w: %s", ErrEmptyStorageBackend, cfg.StorageFilePath)
 	}
 
 	rwMaterial, err := cfg.ClaimMaterialRW()

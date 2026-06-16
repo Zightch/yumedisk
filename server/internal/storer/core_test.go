@@ -1,6 +1,7 @@
 package storer
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -144,5 +145,35 @@ func TestNewCoreBuildsRWAndROExportsOnSharedStorage(t *testing.T) {
 	}
 	if rwExport.SessionService() == nil || roExport.SessionService() == nil {
 		t.Fatal("expected both session services")
+	}
+}
+
+func TestNewCoreRejectsZeroSizedStorageBackend(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+	rawPath := filepath.Join(tempDir, "disk.raw")
+	if err := os.WriteFile(rawPath, nil, 0o644); err != nil {
+		t.Fatalf("write raw file: %v", err)
+	}
+
+	claimCodeRW, err := auth.GenerateClaimCode(64)
+	if err != nil {
+		t.Fatalf("generate claim_code_rw: %v", err)
+	}
+
+	_, err = NewCore(config.StorerConfig{
+		Role:            config.StorerRoleWhole,
+		StorageFilePath: rawPath,
+		ClaimCodeRW:     claimCodeRW,
+		Whole: config.StorerWholeConfig{
+			ListenAddr: "127.0.0.1:9736",
+		},
+		Storer: config.StorerRemoteConfig{
+			GatewayAddr: config.DefaultStorerGatewayAddr,
+		},
+	})
+	if !errors.Is(err, ErrEmptyStorageBackend) {
+		t.Fatalf("expected ErrEmptyStorageBackend, got %v", err)
 	}
 }
