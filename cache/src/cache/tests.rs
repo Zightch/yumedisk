@@ -1356,6 +1356,70 @@ fn worker_flushes_resident_dirty_and_removes_temp() {
 }
 
 #[test]
+fn spilled_dirty_read_waits_for_flush_while_temp_is_alive() {
+    let temp_dir = TestTempDir::with_prefix("cache-spilled-dirty-window");
+    let gate = Arc::new(ManualGateController::new());
+    open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
+    let right = MockAtIo::with_len(128);
+    let mut config = test_config(32);
+    config.fifo_capacity_blocks = 1;
+    config.dirty_scan_interval = Duration::from_millis(20);
+    config.temp_dir = temp_dir.path().to_path_buf();
+    let cache = Arc::new(
+        Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
+    );
+    let temp_path = cache.temp_store().path_for_block(0);
+
+    cache.write_locked(4, &[200, 201, 202]).unwrap();
+    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    right.take_calls();
+
+    let waits_before = cache.wait_stats_snapshot();
+    let (tx, rx) = mpsc::channel();
+    let read_cache = Arc::clone(&cache);
+    let read_thread = thread::spawn(move || {
+        let mut buffer = [0u8; 8];
+        let result = read_cache.read_locked(0, &mut buffer).map(|_| buffer);
+        tx.send(result).unwrap();
+    });
+
+    assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(2)));
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    assert!(right.calls_snapshot().is_empty());
+    {
+        let state = cache.state.lock().unwrap();
+        assert!(state.spilled_dirty.contains_key(&0));
+        assert!(temp_path.is_file());
+    }
+
+    gate.release_one(HookPoint::BeforeRightWrite);
+
+    let buffer = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    read_thread.join().unwrap();
+
+    assert_eq!(&buffer[..], &[0, 1, 2, 3, 200, 201, 202, 7]);
+    assert!(!temp_path.exists());
+    assert!(cache.state.lock().unwrap().spilled_dirty.is_empty());
+
+    let waits_after = cache.wait_stats_snapshot();
+    let waits_delta = waits_after.delta_since(&waits_before);
+    assert_eq!(waits_delta.spilled_dirty_flush_count, 1);
+    assert_eq!(
+        right.take_calls(),
+        vec![
+            IoCall::Write {
+                offset: 0,
+                length: 32,
+            },
+            IoCall::Read {
+                offset: 0,
+                length: 32,
+            }
+        ]
+    );
+}
+
+#[test]
 fn flush_and_wait_forces_worker_scan_before_interval() {
     let temp_dir = TestTempDir::new();
     let right = MockAtIo::with_len(128);
@@ -1645,4 +1709,76 @@ fn spilled_rehydrate_waits_for_worker_flush_then_reads_remote_with_gate() {
         offset: 0,
         length: 32,
     }));
+}
+
+#[test]
+fn spilled_dirty_read_still_waits_after_right_write_ack_before_temp_retire() {
+    let temp_dir = TestTempDir::with_prefix("cache-spilled-dirty-ack-window");
+    let gate = Arc::new(ManualGateController::new());
+    open_all_hooks_except(&gate, HookPoint::AfterRightWrite);
+    let right = MockAtIo::with_len(128);
+    let mut config = test_config(32);
+    config.fifo_capacity_blocks = 1;
+    config.dirty_scan_interval = Duration::from_millis(20);
+    config.temp_dir = temp_dir.path().to_path_buf();
+    let cache = Arc::new(
+        Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
+    );
+    let temp_path = cache.temp_store().path_for_block(0);
+
+    cache.write_locked(4, &[200, 201, 202]).unwrap();
+    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    right.take_calls();
+
+    assert!(gate.wait_until_reached(HookPoint::AfterRightWrite, 1, Duration::from_secs(2)));
+    assert!(temp_path.exists());
+    {
+        let state = cache.state.lock().unwrap();
+        assert!(state.spilled_dirty.contains_key(&0));
+        assert!(state.active_temp_ops.contains_key(&0));
+    }
+
+    let waits_before = cache.wait_stats_snapshot();
+    let (tx, rx) = mpsc::channel();
+    let read_cache = Arc::clone(&cache);
+    let read_thread = thread::spawn(move || {
+        let mut buffer = [0u8; 8];
+        let result = read_cache.read_locked(0, &mut buffer).map(|_| buffer);
+        tx.send(result).unwrap();
+    });
+
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    {
+        let state = cache.state.lock().unwrap();
+        assert!(state.spilled_dirty.contains_key(&0));
+        assert!(state.active_temp_ops.contains_key(&0));
+    }
+
+    gate.release_one(HookPoint::AfterRightWrite);
+
+    let buffer = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    read_thread.join().unwrap();
+
+    assert_eq!(&buffer[..], &[0, 1, 2, 3, 200, 201, 202, 7]);
+    assert!(!temp_path.exists());
+    assert!(cache.state.lock().unwrap().spilled_dirty.is_empty());
+
+    let waits_after = cache.wait_stats_snapshot();
+    let waits_delta = waits_after.delta_since(&waits_before);
+    assert_eq!(waits_delta.spilled_dirty_flush_count, 1);
+
+    let calls = right.take_calls();
+    assert_eq!(
+        calls,
+        vec![
+            IoCall::Write {
+                offset: 0,
+                length: 32,
+            },
+            IoCall::Read {
+                offset: 0,
+                length: 32,
+            }
+        ]
+    );
 }
