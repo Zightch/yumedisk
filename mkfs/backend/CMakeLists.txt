@@ -1,16 +1,20 @@
 add_library(
     mkfs-backend
     STATIC
-    io.c
+    io/io.c
+    io/stdio_file.c
     status.c
-    file/raw.c
+    file/file.c
+    file/raw/raw.c
 )
 
 target_include_directories(
     mkfs-backend
     PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/io
     ${CMAKE_CURRENT_SOURCE_DIR}/file
+    ${CMAKE_CURRENT_SOURCE_DIR}/file/raw
 )
 
 set_target_properties(

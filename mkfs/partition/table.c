@@ -29,7 +29,7 @@ static void lba_to_chs(uint32_t lba, uint8_t* chs) {
 }
 
 static mkfs_status write_mbr_partition_table(
-    mkfs_io* backend_io,
+    mkfs_file* backend_file,
     const mkfs_options* options,
     const mkfs_layout* layout,
     const mkfs_partition_type* partition_type) {
@@ -51,11 +51,11 @@ static mkfs_status write_mbr_partition_table(
     sector[510] = 0x55U;
     sector[511] = 0xAAU;
 
-    return mkfs_io_write_at(backend_io, 0U, sector, options->sector_size);
+    return mkfs_file_write_at(backend_file, 0U, sector, options->sector_size);
 }
 
 static mkfs_status write_protective_mbr(
-    mkfs_io* backend_io,
+    mkfs_file* backend_file,
     const mkfs_options* options,
     const mkfs_layout* layout) {
     uint8_t sector[4096];
@@ -75,7 +75,7 @@ static mkfs_status write_protective_mbr(
     mkfs_store_le32(sector + 458U, max_count);
     sector[510] = 0x55U;
     sector[511] = 0xAAU;
-    return mkfs_io_write_at(backend_io, 0U, sector, options->sector_size);
+    return mkfs_file_write_at(backend_file, 0U, sector, options->sector_size);
 }
 
 static void write_gpt_entry(uint8_t* entry, const mkfs_layout* layout, const mkfs_guid* unique_guid) {
@@ -125,7 +125,7 @@ static void write_gpt_header(
 }
 
 static mkfs_status write_gpt_partition_table(
-    mkfs_io* backend_io,
+    mkfs_file* backend_file,
     const mkfs_options* options,
     const mkfs_layout* layout) {
     uint8_t header[4096];
@@ -151,14 +151,14 @@ static mkfs_status write_gpt_partition_table(
     write_gpt_entry(entries, layout, &partition_guid);
     entries_crc32 = mkfs_crc32(entries, entries_size);
 
-    status = write_protective_mbr(backend_io, options, layout);
+    status = write_protective_mbr(backend_file, options, layout);
     if (status != MKFS_STATUS_OK) {
         free(entries);
         return status;
     }
 
-    status = mkfs_io_write_at(
-        backend_io,
+    status = mkfs_file_write_at(
+        backend_file,
         layout->gpt_primary_entries_lba * (uint64_t)options->sector_size,
         entries,
         entries_size
@@ -168,8 +168,8 @@ static mkfs_status write_gpt_partition_table(
         return status;
     }
 
-    status = mkfs_io_write_at(
-        backend_io,
+    status = mkfs_file_write_at(
+        backend_file,
         layout->gpt_backup_entries_lba * (uint64_t)options->sector_size,
         entries,
         entries_size
@@ -189,8 +189,8 @@ static mkfs_status write_gpt_partition_table(
         &disk_guid,
         entries_crc32
     );
-    status = mkfs_io_write_at(
-        backend_io,
+    status = mkfs_file_write_at(
+        backend_file,
         layout->gpt_primary_header_lba * (uint64_t)options->sector_size,
         header,
         options->sector_size
@@ -210,8 +210,8 @@ static mkfs_status write_gpt_partition_table(
         &disk_guid,
         entries_crc32
     );
-    status = mkfs_io_write_at(
-        backend_io,
+    status = mkfs_file_write_at(
+        backend_file,
         layout->gpt_backup_header_lba * (uint64_t)options->sector_size,
         header,
         options->sector_size
@@ -221,18 +221,18 @@ static mkfs_status write_gpt_partition_table(
 }
 
 mkfs_status mkfs_partition_write_table(
-    mkfs_io* backend_io,
+    mkfs_file* backend_file,
     const mkfs_options* options,
     const mkfs_layout* layout,
     const mkfs_partition_type* partition_type) {
-    if ((backend_io == NULL) || (options == NULL) || (layout == NULL) || (partition_type == NULL)) {
+    if ((backend_file == NULL) || (options == NULL) || (layout == NULL) || (partition_type == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
     if (options->partition_kind == MKFS_PARTITION_MBR) {
-        return write_mbr_partition_table(backend_io, options, layout, partition_type);
+        return write_mbr_partition_table(backend_file, options, layout, partition_type);
     }
     if (options->partition_kind == MKFS_PARTITION_GPT) {
-        return write_gpt_partition_table(backend_io, options, layout);
+        return write_gpt_partition_table(backend_file, options, layout);
     }
     return MKFS_STATUS_INVALID_ARGUMENT;
 }

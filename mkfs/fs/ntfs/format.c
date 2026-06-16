@@ -15,9 +15,9 @@ static uint64_t extent_allocated_size(const ntfs_plan* plan, const ntfs_extent* 
     return (uint64_t)extent->cluster_count * (uint64_t)plan->cluster_size;
 }
 
-static mkfs_status zero_extent(mkfs_io* volume_io, const ntfs_plan* plan, const ntfs_extent* extent) {
-    return mkfs_io_byte_range(
-        volume_io,
+static mkfs_status zero_extent(mkfs_file* volume_file, const ntfs_plan* plan, const ntfs_extent* extent) {
+    return mkfs_file_fill_range(
+        volume_file,
         extent_offset_bytes(plan, extent),
         (uint64_t)extent->cluster_count * (uint64_t)plan->cluster_size,
         0U
@@ -25,12 +25,12 @@ static mkfs_status zero_extent(mkfs_io* volume_io, const ntfs_plan* plan, const 
 }
 
 static mkfs_status write_extent_contents(
-    mkfs_io* volume_io,
+    mkfs_file* volume_file,
     const ntfs_plan* plan,
     const ntfs_extent* extent,
     const void* data,
     size_t data_size) {
-    mkfs_status status = zero_extent(volume_io, plan, extent);
+    mkfs_status status = zero_extent(volume_file, plan, extent);
 
     if (status != MKFS_STATUS_OK) {
         return status;
@@ -38,7 +38,7 @@ static mkfs_status write_extent_contents(
     if ((data == NULL) || (data_size == 0U)) {
         return MKFS_STATUS_OK;
     }
-    return mkfs_io_write_at(volume_io, extent_offset_bytes(plan, extent), data, data_size);
+    return mkfs_file_write_at(volume_file, extent_offset_bytes(plan, extent), data, data_size);
 }
 
 static void set_bitmap_bit(uint8_t* bitmap, uint64_t bit_index) {
@@ -84,7 +84,7 @@ static void build_boot_sector(
 }
 
 static mkfs_status write_boot_regions(
-    mkfs_io* volume_io,
+    mkfs_file* volume_file,
     const mkfs_options* options,
     const mkfs_volume_info* volume,
     const ntfs_plan* plan) {
@@ -97,17 +97,17 @@ static mkfs_status write_boot_regions(
 
     build_boot_sector(options, volume, plan, sector);
 
-    status = mkfs_io_byte_range(volume_io, 0U, plan->boot_extent.data_size, 0U);
+    status = mkfs_file_fill_range(volume_file, 0U, plan->boot_extent.data_size, 0U);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
-    status = mkfs_io_write_at(volume_io, 0U, sector, options->sector_size);
+    status = mkfs_file_write_at(volume_file, 0U, sector, options->sector_size);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    status = mkfs_io_byte_range(
-        volume_io,
+    status = mkfs_file_fill_range(
+        volume_file,
         ((volume->total_sectors - 1ULL) * (uint64_t)options->sector_size),
         (uint64_t)options->sector_size,
         0U
@@ -116,8 +116,8 @@ static mkfs_status write_boot_regions(
         return status;
     }
 
-    return mkfs_io_write_at(
-        volume_io,
+    return mkfs_file_write_at(
+        volume_file,
         ((volume->total_sectors - 1ULL) * (uint64_t)options->sector_size),
         sector,
         options->sector_size
@@ -189,7 +189,7 @@ static void build_logfile_restart_page(
 }
 
 static mkfs_status write_logfile(
-    mkfs_io* volume_io,
+    mkfs_file* volume_file,
     const mkfs_options* options,
     const ntfs_plan* plan) {
     uint32_t page_size = 4096U;
@@ -197,7 +197,7 @@ static mkfs_status write_logfile(
     uint64_t logfile_offset = extent_offset_bytes(plan, &plan->logfile_extent);
     mkfs_status status;
 
-    status = zero_extent(volume_io, plan, &plan->logfile_extent);
+    status = zero_extent(volume_file, plan, &plan->logfile_extent);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
@@ -206,13 +206,13 @@ static mkfs_status write_logfile(
     }
 
     build_logfile_restart_page(options, plan, page, page_size, 0xB001U);
-    status = mkfs_io_write_at(volume_io, logfile_offset, page, page_size);
+    status = mkfs_file_write_at(volume_file, logfile_offset, page, page_size);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
     build_logfile_restart_page(options, plan, page, page_size, 0xB002U);
-    return mkfs_io_write_at(volume_io, logfile_offset + (uint64_t)page_size, page, page_size);
+    return mkfs_file_write_at(volume_file, logfile_offset + (uint64_t)page_size, page, page_size);
 }
 
 static uint16_t sequence_number_for_record(uint32_t record_number) {
@@ -1043,7 +1043,7 @@ static mkfs_status build_mft_records(
 }
 
 static mkfs_status write_mft(
-    mkfs_io* volume_io,
+    mkfs_file* volume_file,
     const ntfs_plan* plan) {
     uint8_t* records = NULL;
     size_t records_size = 0U;
@@ -1053,9 +1053,9 @@ static mkfs_status write_mft(
         return status;
     }
 
-    status = write_extent_contents(volume_io, plan, &plan->mft_extent, records, records_size);
+    status = write_extent_contents(volume_file, plan, &plan->mft_extent, records, records_size);
     if (status == MKFS_STATUS_OK) {
-        status = write_extent_contents(volume_io, plan, &plan->mftmirr_extent, records, (size_t)(4U * plan->record_size));
+        status = write_extent_contents(volume_file, plan, &plan->mftmirr_extent, records, (size_t)(4U * plan->record_size));
     }
 
     free(records);
@@ -1063,7 +1063,7 @@ static mkfs_status write_mft(
 }
 
 static mkfs_status write_root_index(
-    mkfs_io* volume_io,
+    mkfs_file* volume_file,
     const ntfs_plan* plan) {
     uint8_t buffer[4096];
     mkfs_status status;
@@ -1076,10 +1076,10 @@ static mkfs_status write_root_index(
     if (status != MKFS_STATUS_OK) {
         return status;
     }
-    return write_extent_contents(volume_io, plan, &plan->root_index_extent, buffer, plan->index_size);
+    return write_extent_contents(volume_file, plan, &plan->root_index_extent, buffer, plan->index_size);
 }
 
-mkfs_status ntfs_format_volume(mkfs_io* volume_io, const mkfs_options* options, const mkfs_volume_info* volume) {
+mkfs_status ntfs_format_volume(mkfs_file* volume_file, const mkfs_options* options, const mkfs_volume_info* volume) {
     ntfs_plan plan;
     uint8_t* attrdef_bytes = NULL;
     uint8_t* mft_bitmap_bytes = NULL;
@@ -1089,7 +1089,7 @@ mkfs_status ntfs_format_volume(mkfs_io* volume_io, const mkfs_options* options, 
     size_t attrdef_size;
     size_t upcase_size;
 
-    if ((volume_io == NULL) || (options == NULL) || (volume == NULL)) {
+    if ((volume_file == NULL) || (options == NULL) || (volume == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
 
@@ -1139,27 +1139,27 @@ mkfs_status ntfs_format_volume(mkfs_io* volume_io, const mkfs_options* options, 
         return status;
     }
 
-    status = write_boot_regions(volume_io, options, volume, &plan);
+    status = write_boot_regions(volume_file, options, volume, &plan);
     if (status == MKFS_STATUS_OK) {
-        status = write_mft(volume_io, &plan);
+        status = write_mft(volume_file, &plan);
     }
     if (status == MKFS_STATUS_OK) {
-        status = write_root_index(volume_io, &plan);
+        status = write_root_index(volume_file, &plan);
     }
     if (status == MKFS_STATUS_OK) {
-        status = write_extent_contents(volume_io, &plan, &plan.mft_bitmap_extent, mft_bitmap_bytes, (size_t)plan.mft_bitmap_size);
+        status = write_extent_contents(volume_file, &plan, &plan.mft_bitmap_extent, mft_bitmap_bytes, (size_t)plan.mft_bitmap_size);
     }
     if (status == MKFS_STATUS_OK) {
-        status = write_extent_contents(volume_io, &plan, &plan.volume_bitmap_extent, volume_bitmap, (size_t)plan.volume_bitmap_size);
+        status = write_extent_contents(volume_file, &plan, &plan.volume_bitmap_extent, volume_bitmap, (size_t)plan.volume_bitmap_size);
     }
     if (status == MKFS_STATUS_OK) {
-        status = write_logfile(volume_io, options, &plan);
+        status = write_logfile(volume_file, options, &plan);
     }
     if (status == MKFS_STATUS_OK) {
-        status = write_extent_contents(volume_io, &plan, &plan.attrdef_extent, attrdef_bytes, attrdef_size);
+        status = write_extent_contents(volume_file, &plan, &plan.attrdef_extent, attrdef_bytes, attrdef_size);
     }
     if (status == MKFS_STATUS_OK) {
-        status = write_extent_contents(volume_io, &plan, &plan.upcase_extent, upcase_bytes, upcase_size);
+        status = write_extent_contents(volume_file, &plan, &plan.upcase_extent, upcase_bytes, upcase_size);
     }
 
     free(attrdef_bytes);

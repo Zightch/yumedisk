@@ -19,11 +19,11 @@ typedef struct fat_plan {
 } fat_plan;
 
 static mkfs_status write_sector(
-    mkfs_io* volume_io,
+    mkfs_file* volume_file,
     const mkfs_options* options,
     uint64_t sector_lba,
     const void* data) {
-    return mkfs_io_write_at(volume_io, sector_lba * (uint64_t)options->sector_size, data, options->sector_size);
+    return mkfs_file_write_at(volume_file, sector_lba * (uint64_t)options->sector_size, data, options->sector_size);
 }
 
 static mkfs_status choose_fat_plan(
@@ -163,7 +163,7 @@ static void build_common_boot_sector(
     (void)volume;
 }
 
-static mkfs_status format_fat16(mkfs_io* volume_io, const mkfs_options* options, const mkfs_volume_info* volume) {
+static mkfs_status format_fat16(mkfs_file* volume_file, const mkfs_options* options, const mkfs_volume_info* volume) {
     fat_plan plan;
     uint8_t sector[4096];
     uint8_t fat_head[4096];
@@ -194,30 +194,30 @@ static mkfs_status format_fat16(mkfs_io* volume_io, const mkfs_options* options,
     mkfs_store_le16(fat_head + 0U, 0xFFF8U);
     mkfs_store_le16(fat_head + 2U, 0xFFFFU);
 
-    status = mkfs_io_byte_range(volume_io, 0U, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size, 0U);
+    status = mkfs_file_fill_range(volume_file, 0U, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size, 0U);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    status = write_sector(volume_io, options, 0U, sector);
+    status = write_sector(volume_file, options, 0U, sector);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
     fat0_lba = plan.reserved_sectors;
     fat1_lba = fat0_lba + plan.fat_sectors;
-    status = write_sector(volume_io, options, fat0_lba, fat_head);
+    status = write_sector(volume_file, options, fat0_lba, fat_head);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
-    status = write_sector(volume_io, options, fat1_lba, fat_head);
+    status = write_sector(volume_file, options, fat1_lba, fat_head);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
     root_dir_lba = fat1_lba + plan.fat_sectors;
     root_dir_bytes = (uint64_t)plan.root_dir_sectors * (uint64_t)options->sector_size;
-    return mkfs_io_byte_range(volume_io, root_dir_lba * (uint64_t)options->sector_size, root_dir_bytes, 0U);
+    return mkfs_file_fill_range(volume_file, root_dir_lba * (uint64_t)options->sector_size, root_dir_bytes, 0U);
 }
 
 static void write_fsinfo_sector(const mkfs_options* options, uint32_t free_clusters, uint8_t* sector) {
@@ -230,7 +230,7 @@ static void write_fsinfo_sector(const mkfs_options* options, uint32_t free_clust
     sector[511] = 0xAAU;
 }
 
-static mkfs_status format_fat32(mkfs_io* volume_io, const mkfs_options* options, const mkfs_volume_info* volume) {
+static mkfs_status format_fat32(mkfs_file* volume_file, const mkfs_options* options, const mkfs_volume_info* volume) {
     fat_plan plan;
     uint8_t boot_sector[4096];
     uint8_t info_sector[4096];
@@ -271,48 +271,48 @@ static mkfs_status format_fat32(mkfs_io* volume_io, const mkfs_options* options,
     mkfs_store_le32(fat_head + 4U, 0x0FFFFFFFUL);
     mkfs_store_le32(fat_head + 8U, 0x0FFFFFFFUL);
 
-    status = mkfs_io_byte_range(volume_io, 0U, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size, 0U);
+    status = mkfs_file_fill_range(volume_file, 0U, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size, 0U);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    status = write_sector(volume_io, options, 0U, boot_sector);
+    status = write_sector(volume_file, options, 0U, boot_sector);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
-    status = write_sector(volume_io, options, 1U, info_sector);
+    status = write_sector(volume_file, options, 1U, info_sector);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
-    status = write_sector(volume_io, options, 6U, boot_sector);
+    status = write_sector(volume_file, options, 6U, boot_sector);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
-    status = write_sector(volume_io, options, 7U, info_sector);
+    status = write_sector(volume_file, options, 7U, info_sector);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
     fat0_lba = plan.reserved_sectors;
     fat1_lba = fat0_lba + plan.fat_sectors;
-    status = write_sector(volume_io, options, fat0_lba, fat_head);
+    status = write_sector(volume_file, options, fat0_lba, fat_head);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
-    status = write_sector(volume_io, options, fat1_lba, fat_head);
+    status = write_sector(volume_file, options, fat1_lba, fat_head);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
     root_dir_offset = (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size;
     root_dir_length = (uint64_t)plan.sectors_per_cluster * (uint64_t)options->sector_size;
-    return mkfs_io_byte_range(volume_io, root_dir_offset, root_dir_length, 0U);
+    return mkfs_file_fill_range(volume_file, root_dir_offset, root_dir_length, 0U);
 }
 
-mkfs_status mkfs_format_fat16(mkfs_io* volume_io, const mkfs_options* options, const mkfs_volume_info* volume) {
-    return format_fat16(volume_io, options, volume);
+mkfs_status mkfs_format_fat16(mkfs_file* volume_file, const mkfs_options* options, const mkfs_volume_info* volume) {
+    return format_fat16(volume_file, options, volume);
 }
 
-mkfs_status mkfs_format_fat32(mkfs_io* volume_io, const mkfs_options* options, const mkfs_volume_info* volume) {
-    return format_fat32(volume_io, options, volume);
+mkfs_status mkfs_format_fat32(mkfs_file* volume_file, const mkfs_options* options, const mkfs_volume_info* volume) {
+    return format_fat32(volume_file, options, volume);
 }

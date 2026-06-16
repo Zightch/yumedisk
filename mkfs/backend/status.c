@@ -1,6 +1,4 @@
-#include "../io.h"
-
-#include <string.h>
+#include "../common.h"
 
 const char* mkfs_status_string(mkfs_status status) {
     switch (status) {
@@ -29,43 +27,4 @@ const char* mkfs_status_string(mkfs_status status) {
     default:
         return "unknown";
     }
-}
-
-mkfs_status mkfs_io_read_at(mkfs_io* io, uint64_t offset, void* data, size_t length) {
-    if ((io == NULL) || (io->read_at == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
-    }
-    return io->read_at(io, offset, data, length);
-}
-
-mkfs_status mkfs_io_write_at(mkfs_io* io, uint64_t offset, const void* data, size_t length) {
-    if ((io == NULL) || (io->write_at == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
-    }
-    return io->write_at(io, offset, data, length);
-}
-
-mkfs_status mkfs_io_byte_range(mkfs_io* io, uint64_t offset, uint64_t length, uint8_t num) {
-    if ((io == NULL) || (io->byte_range == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
-    }
-    return io->byte_range(io, offset, length, num);
-}
-
-mkfs_status mkfs_io_flush(mkfs_io* io) {
-    if ((io == NULL) || (io->flush == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
-    }
-    return io->flush(io);
-}
-
-void mkfs_io_close(mkfs_io* io) {
-    if (io == NULL) {
-        return;
-    }
-    if (io->close != NULL) {
-        io->close(io);
-        return;
-    }
-    memset(io, 0, sizeof(*io));
 }

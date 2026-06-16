@@ -1,17 +1,21 @@
 #include "io.h"
 
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #if !defined(_WIN32)
 #include <sys/types.h>
+#include <unistd.h>
+#else
+#include <Windows.h>
+#include <io.h>
+intptr_t _get_osfhandle(int fd);
 #endif
 
-typedef struct mkfs_io_context {
+typedef struct mkfs_backend_stdio_file_context {
     FILE* stream;
-} mkfs_io_context;
+} mkfs_backend_stdio_file_context;
 
 static int seek_file(FILE* stream, uint64_t offset) {
 #if defined(_WIN32)
@@ -87,37 +91,14 @@ static mkfs_status grow_file_quick(FILE* stream, uint64_t size_bytes) {
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status io_write_at(mkfs_io* io, uint64_t offset, const void* data, size_t length) {
-    mkfs_io_context* context;
+static mkfs_status stdio_file_read_at(mkfs_backend_io* io, uint64_t offset, void* data, size_t length) {
+    mkfs_backend_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
-    if ((offset + (uint64_t)length) > io->size_bytes) {
-        return MKFS_STATUS_LAYOUT_ERROR;
-    }
 
-    context = (mkfs_io_context*)io->context;
-    if (seek_file(context->stream, offset) != 0) {
-        return MKFS_STATUS_IO_ERROR;
-    }
-    if (fwrite(data, 1U, length, context->stream) != length) {
-        return MKFS_STATUS_IO_ERROR;
-    }
-    return MKFS_STATUS_OK;
-}
-
-static mkfs_status io_read_at(mkfs_io* io, uint64_t offset, void* data, size_t length) {
-    mkfs_io_context* context;
-
-    if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
-    }
-    if ((offset + (uint64_t)length) > io->size_bytes) {
-        return MKFS_STATUS_LAYOUT_ERROR;
-    }
-
-    context = (mkfs_io_context*)io->context;
+    context = (mkfs_backend_stdio_file_context*)io->context;
     if (seek_file(context->stream, offset) != 0) {
         return MKFS_STATUS_IO_ERROR;
     }
@@ -127,14 +108,31 @@ static mkfs_status io_read_at(mkfs_io* io, uint64_t offset, void* data, size_t l
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status io_byte_range(mkfs_io* io, uint64_t offset, uint64_t length, uint8_t num) {
+static mkfs_status stdio_file_write_at(mkfs_backend_io* io, uint64_t offset, const void* data, size_t length) {
+    mkfs_backend_stdio_file_context* context;
+
+    if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+
+    context = (mkfs_backend_stdio_file_context*)io->context;
+    if (seek_file(context->stream, offset) != 0) {
+        return MKFS_STATUS_IO_ERROR;
+    }
+    if (fwrite(data, 1U, length, context->stream) != length) {
+        return MKFS_STATUS_IO_ERROR;
+    }
+    return MKFS_STATUS_OK;
+}
+
+static mkfs_status stdio_file_fill_range(mkfs_backend_io* io, uint64_t offset, uint64_t length, uint8_t value) {
     uint8_t buffer[65536];
     mkfs_status status;
 
-    memset(buffer, (int)num, sizeof(buffer));
+    memset(buffer, (int)value, sizeof(buffer));
     while (length > 0U) {
         size_t chunk = (length > (uint64_t)sizeof(buffer)) ? sizeof(buffer) : (size_t)length;
-        status = io_write_at(io, offset, buffer, chunk);
+        status = stdio_file_write_at(io, offset, buffer, chunk);
         if (status != MKFS_STATUS_OK) {
             return status;
         }
@@ -144,19 +142,73 @@ static mkfs_status io_byte_range(mkfs_io* io, uint64_t offset, uint64_t length, 
     return MKFS_STATUS_OK;
 }
 
-static mkfs_status io_flush(mkfs_io* io) {
-    mkfs_io_context* context;
+static mkfs_status stdio_file_grow(mkfs_backend_io* io, uint64_t size_bytes) {
+    mkfs_backend_stdio_file_context* context;
+
+    if ((io == NULL) || (io->context == NULL) || (size_bytes == 0U) || (size_bytes < io->size_bytes)) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+    if (size_bytes == io->size_bytes) {
+        return MKFS_STATUS_OK;
+    }
+
+    context = (mkfs_backend_stdio_file_context*)io->context;
+    if (grow_file_quick(context->stream, size_bytes) != MKFS_STATUS_OK) {
+        return MKFS_STATUS_IO_ERROR;
+    }
+    io->size_bytes = size_bytes;
+    return MKFS_STATUS_OK;
+}
+
+static mkfs_status stdio_file_shrink(mkfs_backend_io* io, uint64_t size_bytes) {
+    mkfs_backend_stdio_file_context* context;
+
+    if ((io == NULL) || (io->context == NULL) || (size_bytes == 0U) || (size_bytes > io->size_bytes)) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+    if (size_bytes == io->size_bytes) {
+        return MKFS_STATUS_OK;
+    }
+
+    context = (mkfs_backend_stdio_file_context*)io->context;
+#if defined(_WIN32)
+    {
+        HANDLE handle = (HANDLE)_get_osfhandle(_fileno(context->stream));
+        LARGE_INTEGER position;
+
+        if (handle == INVALID_HANDLE_VALUE) {
+            return MKFS_STATUS_IO_ERROR;
+        }
+        position.QuadPart = (__int64)size_bytes;
+        if (!SetFilePointerEx(handle, position, NULL, FILE_BEGIN)) {
+            return MKFS_STATUS_IO_ERROR;
+        }
+        if (!SetEndOfFile(handle)) {
+            return MKFS_STATUS_IO_ERROR;
+        }
+    }
+#else
+    if (ftruncate(fileno(context->stream), (off_t)size_bytes) != 0) {
+        return MKFS_STATUS_IO_ERROR;
+    }
+#endif
+    io->size_bytes = size_bytes;
+    return MKFS_STATUS_OK;
+}
+
+static mkfs_status stdio_file_flush(mkfs_backend_io* io) {
+    mkfs_backend_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
 
-    context = (mkfs_io_context*)io->context;
+    context = (mkfs_backend_stdio_file_context*)io->context;
     return (fflush(context->stream) == 0) ? MKFS_STATUS_OK : MKFS_STATUS_IO_ERROR;
 }
 
-static void io_close(mkfs_io* io) {
-    mkfs_io_context* context;
+static void stdio_file_close(mkfs_backend_io* io) {
+    mkfs_backend_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL)) {
         if (io != NULL) {
@@ -165,14 +217,14 @@ static void io_close(mkfs_io* io) {
         return;
     }
 
-    context = (mkfs_io_context*)io->context;
+    context = (mkfs_backend_stdio_file_context*)io->context;
     fclose(context->stream);
     free(context);
     memset(io, 0, sizeof(*io));
 }
 
-mkfs_status mkfs_io_open(const mkfs_io_options* options, mkfs_io* io) {
-    mkfs_io_context* context;
+mkfs_status mkfs_backend_stdio_file_open(const mkfs_backend_io_options* options, mkfs_backend_io* io) {
+    mkfs_backend_stdio_file_context* context;
     mkfs_status status;
     int exists;
 
@@ -183,7 +235,7 @@ mkfs_status mkfs_io_open(const mkfs_io_options* options, mkfs_io* io) {
     memset(io, 0, sizeof(*io));
     exists = file_exists(options->path);
 
-    context = (mkfs_io_context*)calloc(1U, sizeof(*context));
+    context = (mkfs_backend_stdio_file_context*)calloc(1U, sizeof(*context));
     if (context == NULL) {
         return MKFS_STATUS_NO_MEMORY;
     }
@@ -240,10 +292,12 @@ mkfs_status mkfs_io_open(const mkfs_io_options* options, mkfs_io* io) {
     }
 
     io->context = context;
-    io->read_at = io_read_at;
-    io->write_at = io_write_at;
-    io->byte_range = io_byte_range;
-    io->flush = io_flush;
-    io->close = io_close;
+    io->read_at = stdio_file_read_at;
+    io->write_at = stdio_file_write_at;
+    io->fill_range = stdio_file_fill_range;
+    io->grow = stdio_file_grow;
+    io->shrink = stdio_file_shrink;
+    io->flush = stdio_file_flush;
+    io->close = stdio_file_close;
     return MKFS_STATUS_OK;
 }
