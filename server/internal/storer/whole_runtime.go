@@ -25,8 +25,7 @@ type WholeRuntime struct {
 }
 
 type wholeClientConnection struct {
-	conn  net.Conn
-	write sync.Mutex
+	runtime *transport.Runtime
 }
 
 func NewWholeRuntime(cfg config.StorerConfig, core *Core) (*WholeRuntime, error) {
@@ -91,9 +90,9 @@ func (r *WholeRuntime) Run(ctx context.Context) error {
 func (r *WholeRuntime) serveAcceptedConnection(ctx context.Context, connectionID uint64, conn net.Conn) {
 	gatewayclient.ServeAcceptedClientConnection(ctx, conn, r.gateway, connectionID, gatewayclient.ClientConnectionHooks{
 		LogPrefix: "whole client",
-		OnConnected: func(conn net.Conn, state *gatewayclient.ConnectionState) {
+		OnRuntimeReady: func(runtime *transport.Runtime, state *gatewayclient.ConnectionState) {
 			r.clientConnMu.Lock()
-			r.clientConns[state.ID] = &wholeClientConnection{conn: conn}
+			r.clientConns[state.ID] = &wholeClientConnection{runtime: runtime}
 			r.clientConnMu.Unlock()
 		},
 		OnClosed: func(state *gatewayclient.ConnectionState) {
@@ -113,12 +112,9 @@ func (r *WholeRuntime) NotifySessionDataChanged(sessionID uint64, clientConnecti
 	}
 
 	payload := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
-
-	client.write.Lock()
-	err := transport.WriteFrame(client.conn, payload)
-	client.write.Unlock()
+	err := client.runtime.WritePayload(payload)
 	if err != nil {
-		_ = client.conn.Close()
+		_ = client.runtime.Close()
 	}
 }
 
@@ -131,11 +127,8 @@ func (r *WholeRuntime) NotifySessionClosed(sessionID uint64, clientConnectionID 
 	}
 
 	payload := proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body)
-
-	client.write.Lock()
-	err := transport.WriteFrame(client.conn, payload)
-	client.write.Unlock()
+	err := client.runtime.WriteUrgentControl(payload)
 	if err != nil {
-		_ = client.conn.Close()
+		_ = client.runtime.Close()
 	}
 }

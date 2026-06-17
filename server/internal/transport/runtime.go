@@ -30,18 +30,21 @@ type Runtime struct {
 	conn    net.Conn
 	handler Handler
 
-	mu      sync.RWMutex
-	writeMu sync.Mutex
+	mu     sync.RWMutex
+	writer *PriorityWriter
 }
 
 func NewRuntime(conn net.Conn, handler Handler) *Runtime {
 	return &Runtime{
 		conn:    conn,
 		handler: handler,
+		writer:  NewPriorityWriter(conn),
 	}
 }
 
 func (r *Runtime) Run() error {
+	defer r.writer.Close()
+
 	buffer := make([]byte, MaxPayloadSize)
 
 	for {
@@ -65,7 +68,7 @@ func (r *Runtime) Run() error {
 			continue
 		}
 
-		if err := r.WritePayload(response); err != nil {
+		if err := r.writer.WriteResponsePayload(response); err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
@@ -79,6 +82,7 @@ func (r *Runtime) Close() error {
 	conn := r.conn
 	r.conn = nil
 	r.mu.Unlock()
+	r.writer.Close()
 	if conn == nil {
 		return nil
 	}
@@ -86,14 +90,17 @@ func (r *Runtime) Close() error {
 }
 
 func (r *Runtime) WritePayload(payload []byte) error {
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
-
-	conn := r.currentConn()
-	if conn == nil {
+	if r.currentConn() == nil {
 		return ErrConnectionClosed
 	}
-	return WriteFrame(conn, payload)
+	return r.writer.WritePayload(payload)
+}
+
+func (r *Runtime) WriteUrgentControl(payload []byte) error {
+	if r.currentConn() == nil {
+		return ErrConnectionClosed
+	}
+	return r.writer.WriteUrgentControl(payload)
 }
 
 func (r *Runtime) currentConn() net.Conn {

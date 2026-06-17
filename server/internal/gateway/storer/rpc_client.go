@@ -2,7 +2,6 @@ package storer
 
 import (
 	"errors"
-	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -16,7 +15,7 @@ type connection struct {
 	id   uint64
 	conn net.Conn
 
-	writeMu sync.Mutex
+	writer *transport.PriorityWriter
 
 	nextRequestID atomic.Uint64
 	registered    atomic.Bool
@@ -32,6 +31,7 @@ func newConnection(id uint64, conn net.Conn) *connection {
 	return &connection{
 		id:            id,
 		conn:          conn,
+		writer:        transport.NewPriorityWriter(conn),
 		pending:       make(map[uint64]chan []byte),
 		heartbeatStop: make(chan struct{}),
 	}
@@ -42,25 +42,15 @@ func (c *connection) roundTrip(payload []byte) ([]byte, error) {
 }
 
 func (c *connection) notify(payload []byte) error {
-	return c.writePayload(payload)
+	return c.writer.WritePayload(payload)
 }
 
 func (c *connection) sendUrgentControl(payload []byte) error {
-	if err := validateUrgentControlPayload(payload); err != nil {
-		return err
-	}
-	return c.writePayload(payload)
+	return c.writer.WriteUrgentControl(payload)
 }
 
 func (c *connection) roundTripUrgentControl(payload []byte) ([]byte, error) {
 	return c.roundTripUrgentControlWithTimeout(payload, 0)
-}
-
-func (c *connection) writePayload(payload []byte) error {
-	c.writeMu.Lock()
-	err := transport.WriteFrame(c.conn, payload)
-	c.writeMu.Unlock()
-	return err
 }
 
 func (c *connection) roundTripWithTimeout(payload []byte, timeout time.Duration) ([]byte, error) {
@@ -77,7 +67,7 @@ func (c *connection) roundTripWithPriority(payload []byte, timeout time.Duration
 		return nil, err
 	}
 	if urgent {
-		if err := validateUrgentControlPayload(payload); err != nil {
+		if err := transport.ValidateUrgentControlPayload(payload); err != nil {
 			return nil, err
 		}
 	}
@@ -89,7 +79,11 @@ func (c *connection) roundTripWithPriority(payload []byte, timeout time.Duration
 	c.pending[header.RequestID] = respCh
 	c.pendingMu.Unlock()
 
-	err = c.writePayload(payload)
+	if urgent {
+		err = c.writer.WriteUrgentControl(payload)
+	} else {
+		err = c.writer.WritePayload(payload)
+	}
 	if err != nil {
 		c.pendingMu.Lock()
 		delete(c.pending, header.RequestID)
@@ -142,6 +136,7 @@ func (c *connection) markRegistered() {
 
 func (c *connection) closePending() {
 	c.stopHeartbeat()
+	c.writer.Close()
 	c.pendingMu.Lock()
 	for id, ch := range c.pending {
 		delete(c.pending, id)
@@ -196,35 +191,4 @@ func (c *connection) stopHeartbeat() {
 	c.heartbeatOnce.Do(func() {
 		close(c.heartbeatStop)
 	})
-}
-
-func validateUrgentControlPayload(payload []byte) error {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return err
-	}
-	if isUrgentControlHeader(header) {
-		return nil
-	}
-	return fmt.Errorf(
-		"urgent control payload rejected: op=%d flags=%d",
-		header.OpCode,
-		header.Flags,
-	)
-}
-
-func isUrgentControlHeader(header proto.Header) bool {
-	switch header.OpCode {
-	case proto.OpAuthStart,
-		proto.OpAuthFinish,
-		proto.OpSessionOpen,
-		proto.OpSessionDescribe,
-		proto.OpConnHeartbeat,
-		proto.OpLinkHeartbeat:
-		return header.Flags == 0 || header.Flags == proto.FlagResponse
-	case proto.OpSessionCloseNotice:
-		return header.Flags == proto.FlagNotice
-	default:
-		return false
-	}
 }

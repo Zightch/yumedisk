@@ -5,8 +5,11 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"yumedisk/server/internal/proto"
 )
 
 type stubHandler struct {
@@ -133,3 +136,321 @@ func TestRuntimeRunsAcceptedConnectionLoop(t *testing.T) {
 		t.Fatalf("handler payload count mismatch: %d", len(handler.payloads))
 	}
 }
+
+func TestValidateUrgentControlPayloadAcceptsConfiguredControlFrames(t *testing.T) {
+	t.Parallel()
+
+	allowed := [][]byte{
+		buildPayload(proto.OpAuthStart, 0, 0, nil),
+		buildPayload(proto.OpAuthStart, proto.FlagResponse, 0, nil),
+		buildPayload(proto.OpSessionOpen, 0, 0, nil),
+		buildPayload(proto.OpSessionDescribe, proto.FlagResponse, 7, nil),
+		buildPayload(proto.OpConnHeartbeat, proto.FlagResponse, 0, nil),
+		buildPayload(proto.OpLinkHeartbeat, proto.FlagResponse, 0, proto.BuildLinkHeartbeatBody(9)),
+		buildPayload(proto.OpSessionCloseNotice, proto.FlagNotice, 7, proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose)),
+		buildPayload(proto.OpStorerRegister, proto.FlagResponse, 0, nil),
+	}
+	for _, payload := range allowed {
+		if err := ValidateUrgentControlPayload(payload); err != nil {
+			t.Fatalf("expected control payload to pass gate: %v", err)
+		}
+	}
+
+	disallowed := [][]byte{
+		buildPayload(proto.OpReadAt, 0, 7, []byte{1, 2, 3}),
+		buildPayload(proto.OpWriteAt, 0, 7, []byte{1, 2, 3}),
+		buildPayload(proto.OpSessionDataChangedNotice, proto.FlagNotice, 7, nil),
+	}
+	for _, payload := range disallowed {
+		if err := ValidateUrgentControlPayload(payload); err == nil {
+			t.Fatal("expected business payload to fail urgent gate")
+		}
+	}
+}
+
+func TestPriorityWriterPrioritizesUrgentAfterCurrentFrame(t *testing.T) {
+	t.Parallel()
+
+	conn := newScriptedConn(true)
+	defer conn.Close()
+
+	writer := NewPriorityWriter(conn)
+	defer writer.Close()
+
+	doneCh := make(chan error, 3)
+	go func() { doneCh <- writer.WritePayload([]byte("normal-one")) }()
+	conn.waitFirstFrameStarted(t)
+	go func() { doneCh <- writer.WritePayload([]byte("normal-two")) }()
+	go func() {
+		doneCh <- writer.WriteUrgentControl(buildPayload(proto.OpConnHeartbeat, proto.FlagResponse, 0, nil))
+	}()
+	time.Sleep(10 * time.Millisecond)
+	conn.releaseFirstFrame()
+
+	first := conn.readWrittenPayload(t)
+	if string(first) != "normal-one" {
+		t.Fatalf("unexpected first frame: %q", string(first))
+	}
+
+	second := conn.readWrittenPayload(t)
+	secondHeader, err := proto.ParseHeader(second)
+	if err != nil {
+		t.Fatalf("parse urgent frame: %v", err)
+	}
+	if secondHeader.OpCode != proto.OpConnHeartbeat || secondHeader.Flags != proto.FlagResponse {
+		t.Fatalf("unexpected urgent frame header: %+v", secondHeader)
+	}
+
+	third := conn.readWrittenPayload(t)
+	if string(third) != "normal-two" {
+		t.Fatalf("unexpected third frame: %q", string(third))
+	}
+
+	for i := 0; i < 3; i++ {
+		if err := <-doneCh; err != nil {
+			t.Fatalf("write %d failed: %v", i, err)
+		}
+	}
+}
+
+func TestRuntimePrioritizesControlResponsesOverQueuedNormalWrites(t *testing.T) {
+	t.Parallel()
+
+	conn := newScriptedConn(true)
+	defer conn.Close()
+
+	handler := &stubHandler{
+		responses: [][]byte{
+			buildPayload(proto.OpConnHeartbeat, proto.FlagResponse, 0, nil),
+		},
+	}
+	runtime := NewRuntime(conn, handler)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runtime.Run()
+	}()
+
+	writeDone := make(chan error, 2)
+	go func() { writeDone <- runtime.WritePayload([]byte("normal-one")) }()
+	conn.waitFirstFrameStarted(t)
+	go func() { writeDone <- runtime.WritePayload([]byte("normal-two")) }()
+	conn.enqueueReadPayload(buildPayload(proto.OpConnHeartbeat, 0, 0, nil))
+	time.Sleep(10 * time.Millisecond)
+	conn.releaseFirstFrame()
+
+	first := conn.readWrittenPayload(t)
+	if string(first) != "normal-one" {
+		t.Fatalf("unexpected first frame: %q", string(first))
+	}
+
+	second := conn.readWrittenPayload(t)
+	secondHeader, err := proto.ParseHeader(second)
+	if err != nil {
+		t.Fatalf("parse response frame: %v", err)
+	}
+	if secondHeader.OpCode != proto.OpConnHeartbeat || secondHeader.Flags != proto.FlagResponse {
+		t.Fatalf("unexpected response header: %+v", secondHeader)
+	}
+
+	third := conn.readWrittenPayload(t)
+	if string(third) != "normal-two" {
+		t.Fatalf("unexpected third frame: %q", string(third))
+	}
+
+	for i := 0; i < 2; i++ {
+		if err := <-writeDone; err != nil {
+			t.Fatalf("normal write %d failed: %v", i, err)
+		}
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("close conn: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, ErrConnectionClosed) {
+			t.Fatalf("runtime returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runtime did not stop after connection close")
+	}
+}
+
+func buildPayload(opCode uint8, flags uint8, sessionID uint64, body []byte) []byte {
+	payload := make([]byte, proto.HeaderSize+len(body))
+	requestID := uint64(1)
+	if flags == proto.FlagNotice {
+		requestID = 0
+	}
+	proto.EncodeHeader(proto.Header{
+		ProtocolVersion: proto.ProtocolVersion,
+		HeaderLen:       proto.HeaderSize,
+		OpCode:          opCode,
+		Flags:           flags,
+		RequestID:       requestID,
+		SessionID:       sessionID,
+	}, payload)
+	copy(payload[proto.HeaderSize:], body)
+	return payload
+}
+
+type scriptedConn struct {
+	readMu   sync.Mutex
+	readCond *sync.Cond
+	readBuf  bytes.Buffer
+
+	writeMu           sync.Mutex
+	pendingFrame      []byte
+	writtenFrames     chan []byte
+	firstFrameStarted chan struct{}
+	firstFrameRelease chan struct{}
+	blockFirstFrame   bool
+	firstFrameSeen    bool
+
+	closed atomic.Bool
+}
+
+func newScriptedConn(blockFirstFrame bool) *scriptedConn {
+	conn := &scriptedConn{
+		writtenFrames:     make(chan []byte, 8),
+		firstFrameStarted: make(chan struct{}),
+		firstFrameRelease: make(chan struct{}),
+		blockFirstFrame:   blockFirstFrame,
+	}
+	conn.readCond = sync.NewCond(&conn.readMu)
+	return conn
+}
+
+func (c *scriptedConn) Read(p []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+
+	for {
+		if c.readBuf.Len() > 0 {
+			return c.readBuf.Read(p)
+		}
+		if c.closed.Load() {
+			return 0, ErrConnectionClosed
+		}
+		c.readCond.Wait()
+	}
+}
+
+func (c *scriptedConn) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
+	if c.closed.Load() {
+		c.writeMu.Unlock()
+		return 0, net.ErrClosed
+	}
+
+	chunk := append([]byte(nil), p...)
+	c.pendingFrame = append(c.pendingFrame, chunk...)
+	isFramePayload := len(c.pendingFrame) > 2
+	blockCurrent := c.blockFirstFrame && !c.firstFrameSeen && isFramePayload
+	if blockCurrent {
+		c.firstFrameSeen = true
+		close(c.firstFrameStarted)
+		release := c.firstFrameRelease
+		c.writeMu.Unlock()
+		<-release
+		c.writeMu.Lock()
+		if c.closed.Load() {
+			c.writeMu.Unlock()
+			return 0, net.ErrClosed
+		}
+	}
+
+	if isFramePayload {
+		frame := append([]byte(nil), c.pendingFrame...)
+		c.pendingFrame = nil
+		c.writeMu.Unlock()
+		c.writtenFrames <- frame
+		return len(p), nil
+	}
+
+	c.writeMu.Unlock()
+	return len(p), nil
+}
+
+func (c *scriptedConn) Close() error {
+	if c.closed.Swap(true) {
+		return nil
+	}
+	c.readMu.Lock()
+	c.readCond.Broadcast()
+	c.readMu.Unlock()
+	c.writeMu.Lock()
+	select {
+	case <-c.firstFrameStarted:
+	default:
+		close(c.firstFrameStarted)
+	}
+	select {
+	case <-c.firstFrameRelease:
+	default:
+		close(c.firstFrameRelease)
+	}
+	c.writeMu.Unlock()
+	return nil
+}
+
+func (c *scriptedConn) LocalAddr() net.Addr               { return scriptedAddr("local") }
+func (c *scriptedConn) RemoteAddr() net.Addr              { return scriptedAddr("remote") }
+func (c *scriptedConn) SetDeadline(time.Time) error       { return nil }
+func (c *scriptedConn) SetReadDeadline(time.Time) error   { return nil }
+func (c *scriptedConn) SetWriteDeadline(time.Time) error  { return nil }
+func (c *scriptedConn) enqueueReadPayload(payload []byte) { c.enqueueReadFrame(takeFrame(payload)) }
+func (c *scriptedConn) enqueueReadFrame(frame []byte) {
+	c.readMu.Lock()
+	_, _ = c.readBuf.Write(frame)
+	c.readCond.Broadcast()
+	c.readMu.Unlock()
+}
+
+func (c *scriptedConn) waitFirstFrameStarted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.firstFrameStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first frame did not start in time")
+	}
+}
+
+func (c *scriptedConn) releaseFirstFrame() {
+	select {
+	case <-c.firstFrameRelease:
+	default:
+		close(c.firstFrameRelease)
+	}
+}
+
+func (c *scriptedConn) readWrittenPayload(t *testing.T) []byte {
+	t.Helper()
+	select {
+	case frame := <-c.writtenFrames:
+		payload, err := ReadFrameInto(bytes.NewReader(frame), make([]byte, MaxPayloadSize))
+		if err != nil {
+			t.Fatalf("decode written frame: %v", err)
+		}
+		return append([]byte(nil), payload...)
+	case <-time.After(time.Second):
+		t.Fatal("written frame not observed in time")
+		return nil
+	}
+}
+
+func takeFrame(payload []byte) []byte {
+	var frame bytes.Buffer
+	if err := WriteFrame(&frame, payload); err != nil {
+		panic(err)
+	}
+	return frame.Bytes()
+}
+
+type scriptedAddr string
+
+func (a scriptedAddr) Network() string { return "scripted" }
+func (a scriptedAddr) String() string  { return string(a) }
+
+var _ net.Conn = (*scriptedConn)(nil)

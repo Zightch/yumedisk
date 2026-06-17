@@ -33,6 +33,7 @@ type Handler struct {
 type Hooks struct {
 	LogPrefix       string
 	OnConnected     func(conn net.Conn, state *State)
+	OnRuntimeReady  func(runtime *transport.Runtime, state *State)
 	OnClosed        func(state *State)
 	WatchdogFactory func() Watchdog
 }
@@ -96,6 +97,9 @@ func ServeAcceptedConnection(
 	// The transport runtime owns packet framing for this TCP connection; the
 	// higher-level connection state and business protocol run on top of it.
 	runtime := transport.NewRuntime(conn, NewHandler(handler, state))
+	if hooks.OnRuntimeReady != nil {
+		hooks.OnRuntimeReady(runtime, state)
+	}
 	done := make(chan error, 1)
 	go func() {
 		done <- runtime.Run()

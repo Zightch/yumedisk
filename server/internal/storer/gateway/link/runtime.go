@@ -144,7 +144,7 @@ func (r *LinkRuntime) NotifySessionClosed(sessionID uint64, body []byte) {
 	if runtime == nil {
 		return
 	}
-	if err := runtime.WritePayload(proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body)); err != nil {
+	if err := runtime.WriteUrgentControl(proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body)); err != nil {
 		_ = runtime.Close()
 	}
 }

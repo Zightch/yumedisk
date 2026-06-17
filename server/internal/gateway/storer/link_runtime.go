@@ -163,7 +163,9 @@ func (r *linkRuntime) serveFrames() error {
 				}
 			}
 			if registered {
-				if err := transport.WriteFrame(r.connection.conn, proto.BuildErrorResponse(header, proto.StatusInvalidRequest)); err != nil {
+				if err := r.connection.writer.WriteResponsePayload(
+					proto.BuildErrorResponse(header, proto.StatusInvalidRequest),
+				); err != nil {
 					return err
 				}
 				continue
@@ -175,7 +177,7 @@ func (r *linkRuntime) serveFrames() error {
 				header,
 				payload[proto.HeaderSize:],
 			)
-			if err := transport.WriteFrame(r.connection.conn, resp); err != nil {
+			if err := r.connection.writer.WriteResponsePayload(resp); err != nil {
 				return err
 			}
 			if accepted {
