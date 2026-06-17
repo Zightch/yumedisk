@@ -1,15 +1,15 @@
-# img-format 草案
+# imgfmt 草案
 
 ## 1. 定位
 
-`img-format` 是后续共享的镜像格式 `file` 层，目标是给 `mkfs`、`rust-cli`、`tauri-client`、`storer` 复用同一套盘语义。
+`imgfmt` 是后续共享的镜像格式 `file` 层，目标是给 `mkfs`、`rust-cli`、`tauri-client`、`storer` 复用同一套盘语义。
 
-各程序各自提供自己的 `io` 层，`img-format` 只吃这些 `io` 接口。
+各程序各自提供自己的 `io` 层，`imgfmt` 只吃这些 `io` 接口。
 
 命名上：
 
 - 对公泛化接口继续使用 `img_*`
-- `img-format` 子项目内部实现统一使用 `imgfmt_*`
+- `imgfmt` 子项目内部实现统一使用 `imgfmt_*`
 
 ## 2. 分层
 
@@ -33,7 +33,7 @@
 
 ## 4. 右侧 io
 
-`io` 由各个程序自己提供，向 `img-format` 传入：
+`io` 由各个程序自己提供，向 `imgfmt` 传入：
 
 - 任意偏移读
 - 任意偏移写
@@ -56,14 +56,16 @@
 ## 6. 当前目标
 
 - `mkfs` 先继续保留 raw 最小闭环。
-- 后续格式能力统一进 `img-format` 的 `file` 层。
+- 后续格式能力统一进 `imgfmt` 的 `file` 层。
 - `mkfs`、`rust-cli`、`tauri-client`、`storer` 都只复用这层 `file`，并各自提供自己的 `io`。
-- `raw` 不进入 `img-format`，由各程序自己内嵌或直接透传。
+- 当前为了尽快验证左右接口和静态链接，`raw` 也先进入 `imgfmt`。
+- 后续是否继续保留 `raw` 在 `imgfmt`，等其他格式逐步落地后再决定。
 
 ## 7. 实现目标格式
 
-`img-format` 后续目标统一承载以下镜像格式的 `file` 层实现：
+`imgfmt` 后续目标统一承载以下镜像格式的 `file` 层实现：
 
+- `raw`
 - `vmdk`
 - `vhd`
 - `vhdx`
@@ -72,7 +74,7 @@
 
 其中：
 
-- `vmdk`、`vhd`、`vhdx`、`vdi`、`qcow2` 负责各自的格式元数据、地址映射、必要扩缩容编排和 flush
-- `raw` 不在这里实现；它没有额外格式语义，直接由各程序自己的 `file/raw` 或等价直通层处理
+- `raw` 当前作为最小验证格式，负责把逻辑偏移直接映射到底层 `img_io`
+- `vmdk`、`vhd`、`vhdx`、`vdi`、`qcow2` 后续负责各自的格式元数据、地址映射、必要扩缩容编排和 flush
 
 当前这份草案只先明确目标格式集合和层次边界，不展开各格式内部实现细节。

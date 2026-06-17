@@ -5,6 +5,7 @@
 ## 索引
 
 - [mkfs](./mkfs/README.md)
+- [imgfmt](./imgfmt/README.md)
 - [rust-cli](./rust-cli/README.md)
 - [tauri-client](./tauri-client/README.md)
 - [cache](./cache/README.md)

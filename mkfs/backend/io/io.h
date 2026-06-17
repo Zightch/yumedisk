@@ -3,7 +3,7 @@
 
 #include "../../common.h"
 
-#include <img-format/img_io.h>
+#include <imgfmt/img_io.h>
 
 mkfs_status img_stdio_file_open(const img_io_options* options, img_io* io);
 

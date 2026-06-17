@@ -28,7 +28,7 @@
 - `tauri-client`
 - `storer`
 
-这些程序都可以各自提供自己的 `img_io` 实现，再交给自己的 `file` 层或后续 `img-format` 使用。
+这些程序都可以各自提供自己的 `img_io` 实现，再交给自己的 `file` 层或后续 `imgfmt` 使用。
 
 ## 2. 结构
 
@@ -249,7 +249,7 @@
 如果只看右侧：
 
 ```text
-程序自己的 file / img-format
+程序自己的 file / imgfmt
   -> 调用 img_io_read_at / write_at / grow / shrink / flush
   -> 程序自己的 img_io 实现
   -> 程序自己的宿主文件 API

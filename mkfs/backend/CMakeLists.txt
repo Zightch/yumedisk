@@ -28,5 +28,5 @@ mkfs_apply_common_settings(mkfs-backend)
 target_link_libraries(
     mkfs-backend
     PUBLIC
-    img-format-static
+    imgfmt-static
 )

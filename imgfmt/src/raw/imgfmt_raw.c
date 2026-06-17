@@ -1,4 +1,4 @@
-#include "img-format/imgfmt_raw.h"
+#include "imgfmt/imgfmt_raw.h"
 
 #include <stdlib.h>
 #include <string.h>

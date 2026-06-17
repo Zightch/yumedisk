@@ -28,9 +28,9 @@ function(mkfs_apply_common_settings target)
     endif ()
 endfunction()
 
-set(IMG_FORMAT_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-set(IMG_FORMAT_BUILD_STATIC ON CACHE BOOL "" FORCE)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../img-format ${CMAKE_CURRENT_BINARY_DIR}/img-format)
+set(IMGFMT_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(IMGFMT_BUILD_STATIC ON CACHE BOOL "" FORCE)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../imgfmt ${CMAKE_CURRENT_BINARY_DIR}/imgfmt)
 
 add_subdirectory(backend)
 add_subdirectory(partition)

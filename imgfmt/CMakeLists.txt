@@ -1,0 +1,95 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(imgfmt LANGUAGES C)
+
+option(IMGFMT_BUILD_SHARED "Build the shared imgfmt library." ON)
+option(IMGFMT_BUILD_STATIC "Build the static imgfmt library." ON)
+
+if (NOT IMGFMT_BUILD_SHARED AND NOT IMGFMT_BUILD_STATIC)
+    message(FATAL_ERROR "At least one imgfmt library target must be enabled.")
+endif ()
+
+function(imgfmt_apply_common_settings target)
+    target_compile_features(${target} PUBLIC c_std_11)
+    target_compile_definitions(
+        ${target}
+        PRIVATE
+        _CRT_SECURE_NO_WARNINGS
+        _FILE_OFFSET_BITS=64
+    )
+
+    if (MSVC)
+        target_compile_options(
+            ${target}
+            PRIVATE
+            /W4
+        )
+    else ()
+        target_compile_options(
+            ${target}
+            PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+        )
+    endif ()
+endfunction()
+
+set(
+    IMGFMT_PUBLIC_HEADERS
+    include/imgfmt/img_api.h
+    include/imgfmt/img_status.h
+    include/imgfmt/img_io.h
+    include/imgfmt/img_file.h
+    include/imgfmt/imgfmt_raw.h
+)
+
+set(
+    IMGFMT_SOURCES
+    src/img_io.c
+    src/img_file.c
+    src/raw/imgfmt_raw.c
+)
+
+function(imgfmt_configure_target target)
+    target_include_directories(
+        ${target}
+        PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
+    set_target_properties(
+        ${target}
+        PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+
+    imgfmt_apply_common_settings(${target})
+endfunction()
+
+if (IMGFMT_BUILD_STATIC)
+    add_library(imgfmt-static STATIC ${IMGFMT_SOURCES} ${IMGFMT_PUBLIC_HEADERS})
+    set_target_properties(
+        imgfmt-static
+        PROPERTIES
+        OUTPUT_NAME imgfmt-static
+    )
+    imgfmt_configure_target(imgfmt-static)
+endif ()
+
+if (IMGFMT_BUILD_SHARED)
+    add_library(imgfmt-shared SHARED ${IMGFMT_SOURCES} ${IMGFMT_PUBLIC_HEADERS})
+    target_compile_definitions(
+        imgfmt-shared
+        PRIVATE
+        IMGFMT_SHARED_BUILD
+    )
+    set_target_properties(
+        imgfmt-shared
+        PROPERTIES
+        OUTPUT_NAME imgfmt
+    )
+    imgfmt_configure_target(imgfmt-shared)
+endif ()

@@ -1,7 +1,7 @@
 #ifndef YUMEDISK_MKFS_COMMON_H
 #define YUMEDISK_MKFS_COMMON_H
 
-#include <img-format/img_status.h>
+#include <imgfmt/img_status.h>
 
 #include <stdint.h>
 

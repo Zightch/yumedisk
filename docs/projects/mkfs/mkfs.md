@@ -10,7 +10,7 @@
 - 目标输入是普通文件路径，按 raw block device 镜像处理。
 - 目标输出是带 `GPT` 或 `MBR` 分区表的文件系统镜像。
 - 要求跨平台；文件系统层不直接使用操作系统 API。
-- 当前实现只内嵌 `raw file` 这一种文件格式；后端接口已经收为宿主自带 `io` 与 `img_file/raw` 两层。
+- 当前先通过 `imgfmt` 内的 `raw file` 打通最小闭环；后端接口已经收为宿主自带 `io` 与 `img_file/raw` 两层。
 
 因此，承载 `SCSI/KMDF` 介质面的“宿主必须常驻”约束不适用于 `yumedisk-mkfs`。
 
@@ -57,7 +57,7 @@
 1. 解析并校验命令行参数。
 2. 打开或创建宿主文件 `io`。
 3. 先规划 `GPT` / `MBR` 分区布局。
-4. 由 `file/raw` 把宿主文件包装成 raw 文件对象。
+4. 由 `file/raw` 薄转调到 `imgfmt/raw`，把宿主文件包装成 raw 文件对象。
 5. 由 `partition` 层向 `fs` 层暴露一个从 `0` 开始的分区视图。
 6. 在该分区视图中写入目标文件系统。
 7. 回写或更新分区表。
@@ -93,15 +93,15 @@ mkfs/
       io       宿主文件 I/O 接口与范围语义
       stdio    基于 `FILE*` 的宿主文件实现
     file/
-      file     统一文件级对象与范围语义
-      raw      raw 文件语义层
+      file     统一文件级对象头
+      raw      指向 `imgfmt` raw 的薄转调层
 ```
 
 层间边界固定为：
 
 - `backend/io` 对外暴露 `img_io`，只处理宿主文件对象、平台 I/O 差异、文件大小与范围内随机访问。
-- `backend/file` 对外暴露 `img_file`，只处理统一文件级随机读写语义。
-- `backend/file/raw` 只处理 raw 语义，把逻辑偏移直接映射到宿主文件偏移。
+- `backend/file` 当前只保留 `img_file` 统一头定义接入点。
+- `backend/file/raw` 当前只做薄转调，真实 `raw` 语义暂时收在 `imgfmt` 里用于快速验证共享 file 层闭环。
 - `partition` 一方面维护自己的 `GPT/MBR` 元数据，另一方面也实现同样的文件级视图接口，把文件系统可操作区间映射成从 `0` 开始的子区间。
 - `fs` 只感知统一的 `img_file` 接口，不直接感知宿主平台或分区表细节。
 - `cmd` 负责把参数解析、交互确认、host io 打开、raw file 打开、分区布局、文件系统格式化和分区表写回编排成完整流程。
@@ -142,8 +142,8 @@ mkfs/
 
 - 命令行参数解析与交互确认
 - `backend/io` 宿主文件能力
-- `backend/file` 统一文件级对象
-- `backend/file/raw` raw 文件语义
+- `imgfmt` 最小 `file/raw` 共享实现
+- `backend/file/raw` 对 `imgfmt` 的薄转调
 - `GPT/MBR` 分区布局、分区表写回和分区视图
 - `FAT16` / `FAT32` / `exFAT` 快速格式化
 - 最小可挂载 `NTFS 3.1` 快速格式化
