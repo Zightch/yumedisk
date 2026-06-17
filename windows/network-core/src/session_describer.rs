@@ -51,7 +51,9 @@ impl SessionDescriber {
         let payload = SessionDescribeRequest { session_id }
             .encode_request(request_id)
             .map_err(NetworkClientError::Protocol)?;
-        let response_payload = self.connection.send_request_and_wait(payload)?;
+        let response_payload = self
+            .connection
+            .send_urgent_control_request_and_wait(payload)?;
         let response =
             SessionDescribeResponse::decode_response(&response_payload, request_id, session_id)
                 .map_err(map_session_describe_error)?;

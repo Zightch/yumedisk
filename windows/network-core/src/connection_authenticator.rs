@@ -60,7 +60,10 @@ impl ConnectionAuthenticator {
         }
         .encode_request(start_request_id)
         .map_err(NetworkClientError::Protocol)?;
-        let start_response_payload = match self.connection.send_request_and_wait(start_payload) {
+        let start_response_payload = match self
+            .connection
+            .send_urgent_control_request_and_wait(start_payload)
+        {
             Ok(payload) => payload,
             Err(error) => {
                 self.connection.fail_auth();
@@ -93,7 +96,10 @@ impl ConnectionAuthenticator {
             self.connection.fail_auth();
             NetworkClientError::Protocol(error)
         })?;
-        let finish_response_payload = match self.connection.send_request_and_wait(finish_payload) {
+        let finish_response_payload = match self
+            .connection
+            .send_urgent_control_request_and_wait(finish_payload)
+        {
             Ok(payload) => payload,
             Err(error) => {
                 self.connection.fail_auth();

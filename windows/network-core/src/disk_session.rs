@@ -17,7 +17,8 @@ use super::runtime_config::NetworkRuntimeConfig;
 use super::runtime_config::NetworkRuntimeConfigHandle;
 
 const STATE_OPEN: u8 = 0;
-const STATE_CLOSED: u8 = 1;
+const STATE_CLOSING: u8 = 1;
+const STATE_CLOSED: u8 = 2;
 
 #[derive(Debug, Clone)]
 pub struct DiskSession {
@@ -74,7 +75,7 @@ impl DiskSession {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.lifecycle.state.load(Ordering::Acquire) == STATE_CLOSED
+        self.lifecycle.state.load(Ordering::Acquire) != STATE_OPEN
     }
 
     pub fn is_connection_alive(&self) -> bool {
@@ -95,10 +96,6 @@ impl DiskSession {
     }
 
     pub fn ensure_usable(&self) -> Result<(), NetworkClientError> {
-        if self.is_closed() {
-            return Err(NetworkClientError::SessionUnavailable);
-        }
-
         if let Some(error) = self
             .lifecycle
             .terminal_error
@@ -109,6 +106,10 @@ impl DiskSession {
             return Err(error);
         }
 
+        if self.is_closed() {
+            return Err(NetworkClientError::SessionUnavailable);
+        }
+
         if !self.is_connection_alive() || !self.connection.is_session_active(self.session_id) {
             self.mark_terminal(NetworkClientError::SessionUnavailable);
             return Err(NetworkClientError::SessionUnavailable);
@@ -117,17 +118,21 @@ impl DiskSession {
     }
 
     pub fn close(&self) -> Result<(), NetworkClientError> {
-        if self.is_closed() {
+        if self
+            .lifecycle
+            .state
+            .compare_exchange(
+                STATE_OPEN,
+                STATE_CLOSING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
             return Ok(());
         }
 
-        let should_send_notice = match self.ensure_usable() {
-            Ok(()) => true,
-            Err(error) if matches!(error, NetworkClientError::SessionUnavailable) => false,
-            Err(_) => false,
-        };
-
-        if should_send_notice {
+        if self.can_send_close_notice() {
             let _ = self
                 .connection
                 .send_session_close_notice(SessionCloseNotice {
@@ -240,6 +245,16 @@ impl DiskSession {
             *terminal_error = Some(error);
         }
         self.connection.clear_session(self.session_id);
+    }
+
+    fn can_send_close_notice(&self) -> bool {
+        self.lifecycle
+            .terminal_error
+            .lock()
+            .expect("disk session terminal_error poisoned")
+            .is_none()
+            && self.is_connection_alive()
+            && self.connection.is_session_active(self.session_id)
     }
 }
 
@@ -800,6 +815,21 @@ mod tests {
 
         session.close().expect("close should succeed");
         assert!(session.is_closed());
+        let mut read_buffer = [0u8; 1];
+        assert_eq!(
+            session
+                .read_at(0, &mut read_buffer)
+                .expect_err("closed session read should fail")
+                .to_string(),
+            "session-unavailable"
+        );
+        assert_eq!(
+            session
+                .write_at(0, b"x")
+                .expect_err("closed session write should fail")
+                .to_string(),
+            "session-unavailable"
+        );
         assert_eq!(connection.pending_request_count(), 0);
 
         server.join().expect("server should join");

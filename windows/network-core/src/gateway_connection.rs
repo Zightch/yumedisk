@@ -186,6 +186,21 @@ impl GatewayConnection {
         &self,
         payload: Vec<u8>,
     ) -> Result<GatewayResponseFuture, NetworkClientError> {
+        self.send_request_with_priority(payload, false)
+    }
+
+    pub(crate) fn send_urgent_control_request(
+        &self,
+        payload: Vec<u8>,
+    ) -> Result<GatewayResponseFuture, NetworkClientError> {
+        self.send_request_with_priority(payload, true)
+    }
+
+    fn send_request_with_priority(
+        &self,
+        payload: Vec<u8>,
+        urgent: bool,
+    ) -> Result<GatewayResponseFuture, NetworkClientError> {
         let header = parse_request_header(&payload).map_err(NetworkClientError::Protocol)?;
         let (response_tx, response_rx) = mpsc::sync_channel(1);
 
@@ -208,7 +223,12 @@ impl GatewayConnection {
             );
         }
 
-        if let Err(error) = self.transport.send_payload(payload) {
+        let send_result = if urgent {
+            self.transport.send_urgent_control(payload)
+        } else {
+            self.transport.send_payload(payload)
+        };
+        if let Err(error) = send_result {
             let error = map_transport_error(error);
             let _ = self.take_pending_request(header.request_id);
             return Err(error);
@@ -222,6 +242,13 @@ impl GatewayConnection {
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, NetworkClientError> {
         self.send_request(payload)?.recv()
+    }
+
+    pub(crate) fn send_urgent_control_request_and_wait(
+        &self,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, NetworkClientError> {
+        self.send_urgent_control_request(payload)?.recv()
     }
 
     pub(crate) fn send_session_close_notice(
@@ -241,7 +268,7 @@ impl GatewayConnection {
             ));
         }
         self.transport
-            .send_payload(payload)
+            .send_urgent_control(payload)
             .map_err(map_transport_error)
     }
 
@@ -473,7 +500,7 @@ impl GatewayConnection {
                         return;
                     }
                 };
-                let future = match connection.send_request(payload) {
+                let future = match connection.send_urgent_control_request(payload) {
                     Ok(future) => future,
                     Err(error) => {
                         connection.handle_disconnect(error);

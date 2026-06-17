@@ -29,7 +29,7 @@ func (p *dataPlane) Open(_ uint64, entry route.Entry) (uint64, error) {
 		RequestID:       1,
 	}, req)
 
-	resp, err := conn.roundTrip(req)
+	resp, err := conn.roundTripUrgentControl(req)
 	if err != nil {
 		return 0, session.ErrSessionUnavailable
 	}
@@ -82,11 +82,11 @@ func (p *dataPlane) SendNotice(routeConnectionID uint64, sessionID uint64, opCod
 	if !ok {
 		return nil
 	}
-	return conn.notify(proto.BuildNotice(
-		opCode,
-		sessionID,
-		body,
-	))
+	payload := proto.BuildNotice(opCode, sessionID, body)
+	if opCode == proto.OpSessionCloseNotice {
+		return conn.sendUrgentControl(payload)
+	}
+	return conn.notify(payload)
 }
 
 func (p *dataPlane) CloseConnection(uint64) {}
@@ -101,6 +101,9 @@ func (p *dataPlane) roundTripData(conn *connection, opCode uint8, sessionID uint
 		SessionID:       sessionID,
 	}, req)
 	copy(req[proto.HeaderSize:], body)
+	if opCode == proto.OpSessionDescribe {
+		return conn.roundTripUrgentControl(req)
+	}
 	return conn.roundTrip(req)
 }
 

@@ -9,6 +9,24 @@ import (
 	"yumedisk/server/internal/transport"
 )
 
+func buildPayload(opCode uint8, flags uint8, sessionID uint64, body []byte) []byte {
+	payload := make([]byte, proto.HeaderSize+len(body))
+	requestID := uint64(1)
+	if flags == proto.FlagNotice {
+		requestID = 0
+	}
+	proto.EncodeHeader(proto.Header{
+		ProtocolVersion: proto.ProtocolVersion,
+		HeaderLen:       proto.HeaderSize,
+		OpCode:          opCode,
+		Flags:           flags,
+		RequestID:       requestID,
+		SessionID:       sessionID,
+	}, payload)
+	copy(payload[proto.HeaderSize:], body)
+	return payload
+}
+
 func TestConnectionRoundTripTimesOutWithoutResponse(t *testing.T) {
 	t.Parallel()
 
@@ -28,7 +46,7 @@ func TestConnectionRoundTripTimesOutWithoutResponse(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := conn.roundTripWithTimeout(payload, 20*time.Millisecond)
+		_, err := conn.roundTripUrgentControlWithTimeout(payload, 20*time.Millisecond)
 		done <- err
 	}()
 
@@ -52,5 +70,48 @@ func TestConnectionRoundTripTimesOutWithoutResponse(t *testing.T) {
 		}
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("round trip did not time out")
+	}
+}
+
+func TestValidateUrgentControlPayloadAcceptsConfiguredControlFrames(t *testing.T) {
+	t.Parallel()
+
+	allowed := [][]byte{
+		buildPayload(proto.OpSessionOpen, 0, 0, nil),
+		buildPayload(proto.OpSessionOpen, proto.FlagResponse, 77, nil),
+		buildPayload(proto.OpSessionDescribe, 0, 77, nil),
+		buildPayload(proto.OpSessionDescribe, proto.FlagResponse, 77, nil),
+		buildPayload(proto.OpLinkHeartbeat, 0, 0, proto.BuildLinkHeartbeatBody(1)),
+		buildPayload(proto.OpLinkHeartbeat, proto.FlagResponse, 0, proto.BuildLinkHeartbeatBody(1)),
+		buildPayload(proto.OpSessionCloseNotice, proto.FlagNotice, 77, proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose)),
+	}
+	for _, payload := range allowed {
+		if err := validateUrgentControlPayload(payload); err != nil {
+			t.Fatalf("expected control payload to pass gate: %v", err)
+		}
+	}
+
+	disallowed := [][]byte{
+		buildPayload(proto.OpWriteAt, 0, 77, []byte{1, 2, 3}),
+		buildPayload(proto.OpReadAt, 0, 77, []byte{1, 2, 3}),
+		buildPayload(proto.OpSessionDataChangedNotice, proto.FlagNotice, 77, nil),
+	}
+	for _, payload := range disallowed {
+		if err := validateUrgentControlPayload(payload); err == nil {
+			t.Fatal("expected business payload to fail urgent gate")
+		}
+	}
+}
+
+func TestConnectionSendUrgentControlRejectsBusinessFrames(t *testing.T) {
+	t.Parallel()
+
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	conn := newConnection(9, serverConn)
+	if err := conn.sendUrgentControl(buildPayload(proto.OpWriteAt, 0, 77, []byte{1, 2, 3})); err == nil {
+		t.Fatal("expected sendUrgentControl to reject write payload")
 	}
 }

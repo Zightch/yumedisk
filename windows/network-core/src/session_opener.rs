@@ -27,7 +27,10 @@ impl SessionOpener {
         }
         .encode_request(request_id)
         .map_err(NetworkClientError::Protocol)?;
-        let response_payload = match self.connection.send_request_and_wait(payload) {
+        let response_payload = match self
+            .connection
+            .send_urgent_control_request_and_wait(payload)
+        {
             Ok(payload) => payload,
             Err(error) => {
                 self.connection.fail_session_open();

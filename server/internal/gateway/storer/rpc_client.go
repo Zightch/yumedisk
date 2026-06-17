@@ -2,6 +2,7 @@ package storer
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,21 @@ func (c *connection) roundTrip(payload []byte) ([]byte, error) {
 }
 
 func (c *connection) notify(payload []byte) error {
+	return c.writePayload(payload)
+}
+
+func (c *connection) sendUrgentControl(payload []byte) error {
+	if err := validateUrgentControlPayload(payload); err != nil {
+		return err
+	}
+	return c.writePayload(payload)
+}
+
+func (c *connection) roundTripUrgentControl(payload []byte) ([]byte, error) {
+	return c.roundTripUrgentControlWithTimeout(payload, 0)
+}
+
+func (c *connection) writePayload(payload []byte) error {
 	c.writeMu.Lock()
 	err := transport.WriteFrame(c.conn, payload)
 	c.writeMu.Unlock()
@@ -48,9 +64,22 @@ func (c *connection) notify(payload []byte) error {
 }
 
 func (c *connection) roundTripWithTimeout(payload []byte, timeout time.Duration) ([]byte, error) {
+	return c.roundTripWithPriority(payload, timeout, false)
+}
+
+func (c *connection) roundTripUrgentControlWithTimeout(payload []byte, timeout time.Duration) ([]byte, error) {
+	return c.roundTripWithPriority(payload, timeout, true)
+}
+
+func (c *connection) roundTripWithPriority(payload []byte, timeout time.Duration, urgent bool) ([]byte, error) {
 	header, err := proto.ParseHeader(payload)
 	if err != nil {
 		return nil, err
+	}
+	if urgent {
+		if err := validateUrgentControlPayload(payload); err != nil {
+			return nil, err
+		}
 	}
 	header.RequestID = c.nextNonZeroRequestID()
 	proto.EncodeHeader(header, payload)
@@ -60,9 +89,7 @@ func (c *connection) roundTripWithTimeout(payload []byte, timeout time.Duration)
 	c.pending[header.RequestID] = respCh
 	c.pendingMu.Unlock()
 
-	c.writeMu.Lock()
-	err = transport.WriteFrame(c.conn, payload)
-	c.writeMu.Unlock()
+	err = c.writePayload(payload)
 	if err != nil {
 		c.pendingMu.Lock()
 		delete(c.pending, header.RequestID)
@@ -154,7 +181,7 @@ func (c *connection) startHeartbeat(interval time.Duration, timeout time.Duratio
 					RequestID:       1,
 				}, payload)
 				copy(payload[proto.HeaderSize:], proto.BuildLinkHeartbeatBody(nonce))
-				if _, err := c.roundTripWithTimeout(payload, timeout); err != nil {
+				if _, err := c.roundTripUrgentControlWithTimeout(payload, timeout); err != nil {
 					_ = c.conn.Close()
 					return
 				}
@@ -169,4 +196,35 @@ func (c *connection) stopHeartbeat() {
 	c.heartbeatOnce.Do(func() {
 		close(c.heartbeatStop)
 	})
+}
+
+func validateUrgentControlPayload(payload []byte) error {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return err
+	}
+	if isUrgentControlHeader(header) {
+		return nil
+	}
+	return fmt.Errorf(
+		"urgent control payload rejected: op=%d flags=%d",
+		header.OpCode,
+		header.Flags,
+	)
+}
+
+func isUrgentControlHeader(header proto.Header) bool {
+	switch header.OpCode {
+	case proto.OpAuthStart,
+		proto.OpAuthFinish,
+		proto.OpSessionOpen,
+		proto.OpSessionDescribe,
+		proto.OpConnHeartbeat,
+		proto.OpLinkHeartbeat:
+		return header.Flags == 0 || header.Flags == proto.FlagResponse
+	case proto.OpSessionCloseNotice:
+		return header.Flags == proto.FlagNotice
+	default:
+		return false
+	}
 }

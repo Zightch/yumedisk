@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -7,18 +8,24 @@ use std::net::Shutdown;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
-use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::Duration;
+
+use super::protocol_client::ClientOperationCode;
+use super::protocol_client::FLAG_NOTICE;
+use super::protocol_client::FLAG_RESPONSE;
+use super::protocol_client::parse_header;
 
 pub const FRAME_HEADER_BYTES: usize = 2;
 pub const MIN_FRAME_PAYLOAD_BYTES: usize = 1;
 // The actual payload bytes carried by one framed transport packet.
 pub const MAX_FRAME_PAYLOAD_BYTES: usize = 65_536;
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+const URGENT_QUEUE_CAPACITY: usize = 16;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,16 +67,29 @@ enum TransportState {
 #[derive(Debug)]
 struct ConnectedTransport {
     stream: Arc<TcpStream>,
-    outgoing_tx: SyncSender<WriterCommand>,
+    outgoing: Arc<WriterQueues>,
     incoming_rx: Mutex<Receiver<InboundEvent>>,
 }
 
 type InboundEvent = Result<Vec<u8>, TransportError>;
 
 #[derive(Debug)]
-enum WriterCommand {
-    Payload(Vec<u8>),
-    Close,
+struct WriterQueues {
+    state: Mutex<WriterQueueState>,
+    ready: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct WriterQueueState {
+    urgent: VecDeque<Vec<u8>>,
+    normal: VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuePriority {
+    Urgent,
+    Normal,
 }
 
 #[derive(Debug)]
@@ -80,6 +100,7 @@ pub enum TransportError {
     ConnectionClosed,
     BufferTooSmall { provided: usize, required: usize },
     PayloadOutOfRange { size: usize },
+    InvalidUrgentPayload { reason: String },
     Io(io::Error),
 }
 
@@ -98,6 +119,9 @@ impl fmt::Display for TransportError {
                 )
             }
             Self::PayloadOutOfRange { size } => write!(formatter, "payload-out-of-range: {}", size),
+            Self::InvalidUrgentPayload { reason } => {
+                write!(formatter, "invalid-urgent-payload: {}", reason)
+            }
             Self::Io(error) => write!(formatter, "transport-io: {}", error),
         }
     }
@@ -147,16 +171,19 @@ impl TransportClient {
             return Err(TransportError::AlreadyConnected);
         }
         let stream = Arc::new(stream);
-
-        let (outgoing_tx, outgoing_rx) = mpsc::sync_channel(OUTBOUND_QUEUE_CAPACITY);
+        let outgoing = Arc::new(WriterQueues::new());
         let (incoming_tx, incoming_rx) = mpsc::channel();
 
-        spawn_reader_loop(Arc::clone(&stream), incoming_tx.clone());
-        spawn_writer_loop(Arc::clone(&stream), outgoing_rx, incoming_tx);
+        spawn_reader_loop(
+            Arc::clone(&stream),
+            Arc::clone(&outgoing),
+            incoming_tx.clone(),
+        );
+        spawn_writer_loop(Arc::clone(&stream), Arc::clone(&outgoing), incoming_tx);
 
         *state = TransportState::Connected(Arc::new(ConnectedTransport {
             stream,
-            outgoing_tx,
+            outgoing,
             incoming_rx: Mutex::new(incoming_rx),
         }));
         Ok(())
@@ -171,15 +198,13 @@ impl TransportClient {
 
     pub fn send_payload(&self, payload: Vec<u8>) -> Result<(), TransportError> {
         validate_payload_size(payload.len())?;
+        self.enqueue_payload(QueuePriority::Normal, payload)
+    }
 
-        let connected = self.connected_state()?;
-        connected
-            .outgoing_tx
-            .send(WriterCommand::Payload(payload))
-            .map_err(|_| {
-                self.mark_disconnected();
-                TransportError::ConnectionClosed
-            })
+    pub fn send_urgent_control(&self, payload: Vec<u8>) -> Result<(), TransportError> {
+        validate_payload_size(payload.len())?;
+        validate_urgent_control_payload(&payload)?;
+        self.enqueue_payload(QueuePriority::Urgent, payload)
     }
 
     pub fn recv_payload(&self) -> Result<Vec<u8>, TransportError> {
@@ -211,7 +236,7 @@ impl TransportClient {
             }
         };
 
-        let _ = connected.outgoing_tx.send(WriterCommand::Close);
+        connected.outgoing.close();
         connected
             .stream
             .shutdown(Shutdown::Both)
@@ -229,6 +254,23 @@ impl TransportClient {
     fn mark_disconnected(&self) {
         let mut state = self.state.lock().expect("transport state poisoned");
         *state = TransportState::Disconnected;
+    }
+
+    fn enqueue_payload(
+        &self,
+        priority: QueuePriority,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        let connected = self.connected_state()?;
+        connected
+            .outgoing
+            .enqueue(priority, payload)
+            .map_err(|error| {
+                if matches!(error, TransportError::ConnectionClosed) {
+                    self.mark_disconnected();
+                }
+                error
+            })
     }
 }
 
@@ -274,7 +316,11 @@ pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), Trans
     writer.flush().map_err(map_io_error_for_write)
 }
 
-fn spawn_reader_loop(stream: Arc<TcpStream>, incoming_tx: mpsc::Sender<InboundEvent>) {
+fn spawn_reader_loop(
+    stream: Arc<TcpStream>,
+    outgoing: Arc<WriterQueues>,
+    incoming_tx: mpsc::Sender<InboundEvent>,
+) {
     thread::spawn(move || {
         let mut reader = &*stream;
         let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
@@ -287,6 +333,7 @@ fn spawn_reader_loop(stream: Arc<TcpStream>, incoming_tx: mpsc::Sender<InboundEv
                     }
                 }
                 Err(error) => {
+                    outgoing.close();
                     let _ = incoming_tx.send(Err(error));
                     return;
                 }
@@ -297,24 +344,116 @@ fn spawn_reader_loop(stream: Arc<TcpStream>, incoming_tx: mpsc::Sender<InboundEv
 
 fn spawn_writer_loop(
     stream: Arc<TcpStream>,
-    outgoing_rx: mpsc::Receiver<WriterCommand>,
+    outgoing: Arc<WriterQueues>,
     incoming_tx: mpsc::Sender<InboundEvent>,
 ) {
     thread::spawn(move || {
         let mut writer = &*stream;
 
-        while let Ok(command) = outgoing_rx.recv() {
-            match command {
-                WriterCommand::Payload(payload) => {
-                    if let Err(error) = write_frame(&mut writer, &payload) {
-                        let _ = incoming_tx.send(Err(error));
-                        return;
-                    }
-                }
-                WriterCommand::Close => return,
+        while let Some(payload) = outgoing.recv_next() {
+            if let Err(error) = write_frame(&mut writer, &payload) {
+                outgoing.close();
+                let _ = incoming_tx.send(Err(error));
+                return;
             }
         }
     });
+}
+
+impl WriterQueues {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WriterQueueState::default()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn enqueue(&self, priority: QueuePriority, payload: Vec<u8>) -> Result<(), TransportError> {
+        let mut state = self.state.lock().expect("writer queue poisoned");
+        loop {
+            if state.closed {
+                return Err(TransportError::ConnectionClosed);
+            }
+
+            let queue_len = match priority {
+                QueuePriority::Urgent => state.urgent.len(),
+                QueuePriority::Normal => state.normal.len(),
+            };
+            let capacity = match priority {
+                QueuePriority::Urgent => URGENT_QUEUE_CAPACITY,
+                QueuePriority::Normal => OUTBOUND_QUEUE_CAPACITY,
+            };
+            if queue_len < capacity {
+                match priority {
+                    QueuePriority::Urgent => state.urgent.push_back(payload),
+                    QueuePriority::Normal => state.normal.push_back(payload),
+                }
+                self.ready.notify_all();
+                return Ok(());
+            }
+
+            state = self.ready.wait(state).expect("writer queue poisoned");
+        }
+    }
+
+    fn recv_next(&self) -> Option<Vec<u8>> {
+        let mut state = self.state.lock().expect("writer queue poisoned");
+        loop {
+            if let Some(payload) = state.urgent.pop_front() {
+                self.ready.notify_all();
+                return Some(payload);
+            }
+            if let Some(payload) = state.normal.pop_front() {
+                self.ready.notify_all();
+                return Some(payload);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.ready.wait(state).expect("writer queue poisoned");
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().expect("writer queue poisoned");
+        if state.closed {
+            return;
+        }
+        state.closed = true;
+        state.urgent.clear();
+        state.normal.clear();
+        self.ready.notify_all();
+    }
+}
+
+fn validate_urgent_control_payload(payload: &[u8]) -> Result<(), TransportError> {
+    let header = parse_header(payload).map_err(|error| TransportError::InvalidUrgentPayload {
+        reason: error.to_string(),
+    })?;
+    if is_urgent_control_header(header.op_code, header.flags) {
+        return Ok(());
+    }
+
+    Err(TransportError::InvalidUrgentPayload {
+        reason: format!(
+            "op_code={:?} flags={} is not an urgent control frame",
+            header.op_code, header.flags
+        ),
+    })
+}
+
+fn is_urgent_control_header(op_code: ClientOperationCode, flags: u8) -> bool {
+    match op_code {
+        ClientOperationCode::AuthStart
+        | ClientOperationCode::AuthFinish
+        | ClientOperationCode::SessionOpen
+        | ClientOperationCode::SessionDescribe
+        | ClientOperationCode::ConnHeartbeat => flags == 0 || flags == FLAG_RESPONSE,
+        ClientOperationCode::SessionCloseNotice => flags == FLAG_NOTICE,
+        ClientOperationCode::SessionDataChangedNotice
+        | ClientOperationCode::ReadAt
+        | ClientOperationCode::WriteAt => false,
+    }
 }
 
 fn validate_payload_size(size: usize) -> Result<(), TransportError> {
@@ -379,14 +518,42 @@ fn map_io_error_for_write(error: io::Error) -> TransportError {
 #[cfg(test)]
 mod tests {
     use super::MAX_FRAME_PAYLOAD_BYTES;
+    use super::QueuePriority;
     use super::TransportClient;
     use super::TransportEndpoint;
     use super::TransportError;
+    use super::WriterQueues;
     use super::read_frame_into;
+    use super::validate_urgent_control_payload;
     use super::write_frame;
+    use crate::network::ClientOperationCode;
+    use crate::network::FLAG_NOTICE;
+    use crate::network::FLAG_RESPONSE;
+    use crate::network::HEADER_SIZE;
+    use crate::network::PROTOCOL_VERSION;
+    use crate::network::ProtocolHeader;
+    use crate::network::ProtocolStatusCode;
     use std::io::Cursor;
     use std::net::TcpListener;
     use std::thread;
+
+    fn build_payload(op_code: ClientOperationCode, flags: u8) -> Vec<u8> {
+        ProtocolHeader {
+            protocol_version: PROTOCOL_VERSION,
+            header_len: HEADER_SIZE as u8,
+            op_code,
+            flags,
+            status_code: ProtocolStatusCode::Ok,
+            reserved: 0,
+            request_id: if flags == FLAG_NOTICE { 0 } else { 1 },
+            session_id: if op_code == ClientOperationCode::SessionCloseNotice {
+                77
+            } else {
+                0
+            },
+        }
+        .encode(&[])
+    }
 
     #[test]
     fn write_frame_encodes_payload_size_minus_one() {
@@ -416,6 +583,79 @@ mod tests {
                 assert_eq!(required, 3);
             }
             other => panic!("unexpected error: {}", other),
+        }
+    }
+
+    #[test]
+    fn writer_queues_keep_normal_payloads_fifo() {
+        let queues = WriterQueues::new();
+        queues
+            .enqueue(QueuePriority::Normal, b"first".to_vec())
+            .expect("enqueue first");
+        queues
+            .enqueue(QueuePriority::Normal, b"second".to_vec())
+            .expect("enqueue second");
+
+        assert_eq!(queues.recv_next().expect("first payload"), b"first");
+        assert_eq!(queues.recv_next().expect("second payload"), b"second");
+    }
+
+    #[test]
+    fn writer_queues_prioritize_urgent_after_current_frame() {
+        let queues = WriterQueues::new();
+        queues
+            .enqueue(QueuePriority::Normal, b"normal-one".to_vec())
+            .expect("enqueue first normal");
+
+        assert_eq!(queues.recv_next().expect("current frame"), b"normal-one");
+
+        queues
+            .enqueue(QueuePriority::Normal, b"normal-two".to_vec())
+            .expect("enqueue second normal");
+        queues
+            .enqueue(
+                QueuePriority::Urgent,
+                build_payload(ClientOperationCode::ConnHeartbeat, 0),
+            )
+            .expect("enqueue urgent control");
+
+        let urgent = queues.recv_next().expect("urgent payload");
+        let urgent_header =
+            crate::network::parse_request_header(&urgent).expect("parse urgent control");
+        assert_eq!(urgent_header.op_code, ClientOperationCode::ConnHeartbeat);
+        assert_eq!(queues.recv_next().expect("remaining normal"), b"normal-two");
+    }
+
+    #[test]
+    fn validate_urgent_control_payload_accepts_only_configured_control_frames() {
+        let allowed = [
+            build_payload(ClientOperationCode::AuthStart, 0),
+            build_payload(ClientOperationCode::AuthStart, FLAG_RESPONSE),
+            build_payload(ClientOperationCode::AuthFinish, 0),
+            build_payload(ClientOperationCode::AuthFinish, FLAG_RESPONSE),
+            build_payload(ClientOperationCode::SessionOpen, 0),
+            build_payload(ClientOperationCode::SessionOpen, FLAG_RESPONSE),
+            build_payload(ClientOperationCode::SessionDescribe, 0),
+            build_payload(ClientOperationCode::SessionDescribe, FLAG_RESPONSE),
+            build_payload(ClientOperationCode::ConnHeartbeat, 0),
+            build_payload(ClientOperationCode::ConnHeartbeat, FLAG_RESPONSE),
+            build_payload(ClientOperationCode::SessionCloseNotice, FLAG_NOTICE),
+        ];
+        for payload in allowed {
+            validate_urgent_control_payload(&payload).expect("control payload should pass gate");
+        }
+
+        let disallowed = [
+            build_payload(ClientOperationCode::ReadAt, 0),
+            build_payload(ClientOperationCode::WriteAt, 0),
+            build_payload(ClientOperationCode::SessionDataChangedNotice, FLAG_NOTICE),
+            build_payload(ClientOperationCode::SessionCloseNotice, FLAG_RESPONSE),
+        ];
+        for payload in disallowed {
+            match validate_urgent_control_payload(&payload) {
+                Err(TransportError::InvalidUrgentPayload { .. }) => {}
+                other => panic!("unexpected urgent gate result: {:?}", other),
+            }
         }
     }
 
