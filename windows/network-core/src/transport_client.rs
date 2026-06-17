@@ -8,8 +8,6 @@ use std::net::Shutdown;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -21,7 +19,6 @@ use super::protocol_client::ClientOperationCode;
 use super::protocol_client::FLAG_NOTICE;
 use super::protocol_client::FLAG_RESPONSE;
 use super::protocol_client::parse_header;
-use super::trace;
 
 pub const FRAME_HEADER_BYTES: usize = 2;
 pub const MIN_FRAME_PAYLOAD_BYTES: usize = 1;
@@ -30,7 +27,6 @@ pub const MAX_FRAME_PAYLOAD_BYTES: usize = 65_536;
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
 const URGENT_QUEUE_CAPACITY: usize = 16;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-static NEXT_TRACE_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportEndpoint {
@@ -60,7 +56,6 @@ impl TransportEndpoint {
 pub struct TransportClient {
     endpoint: TransportEndpoint,
     state: Arc<Mutex<TransportState>>,
-    trace_connection_id: u64,
 }
 
 #[derive(Debug)]
@@ -146,7 +141,6 @@ impl TransportClient {
         Self {
             endpoint,
             state: Arc::new(Mutex::new(TransportState::Disconnected)),
-            trace_connection_id: next_trace_connection_id(),
         }
     }
 
@@ -184,14 +178,8 @@ impl TransportClient {
             Arc::clone(&stream),
             Arc::clone(&outgoing),
             incoming_tx.clone(),
-            self.trace_connection_id,
         );
-        spawn_writer_loop(
-            Arc::clone(&stream),
-            Arc::clone(&outgoing),
-            incoming_tx,
-            self.trace_connection_id,
-        );
+        spawn_writer_loop(Arc::clone(&stream), Arc::clone(&outgoing), incoming_tx);
 
         *state = TransportState::Connected(Arc::new(ConnectedTransport {
             stream,
@@ -206,10 +194,6 @@ impl TransportClient {
             &*self.state.lock().expect("transport state poisoned"),
             TransportState::Connected(_)
         )
-    }
-
-    pub(crate) fn trace_connection_id(&self) -> u64 {
-        self.trace_connection_id
     }
 
     pub fn send_payload(&self, payload: Vec<u8>) -> Result<(), TransportError> {
@@ -280,7 +264,7 @@ impl TransportClient {
         let connected = self.connected_state()?;
         connected
             .outgoing
-            .enqueue(priority, payload, self.trace_connection_id)
+            .enqueue(priority, payload)
             .map_err(|error| {
                 if matches!(error, TransportError::ConnectionClosed) {
                     self.mark_disconnected();
@@ -336,7 +320,6 @@ fn spawn_reader_loop(
     stream: Arc<TcpStream>,
     outgoing: Arc<WriterQueues>,
     incoming_tx: mpsc::Sender<InboundEvent>,
-    trace_connection_id: u64,
 ) {
     thread::spawn(move || {
         let mut reader = &*stream;
@@ -345,14 +328,6 @@ fn spawn_reader_loop(
         loop {
             match read_frame_into(&mut reader, &mut buffer) {
                 Ok(payload) => {
-                    trace::observe_payload(
-                        "transport_reader",
-                        "frame_received",
-                        trace_connection_id,
-                        "",
-                        "inbound",
-                        payload,
-                    );
                     if incoming_tx.send(Ok(payload.to_vec())).is_err() {
                         return;
                     }
@@ -371,33 +346,16 @@ fn spawn_writer_loop(
     stream: Arc<TcpStream>,
     outgoing: Arc<WriterQueues>,
     incoming_tx: mpsc::Sender<InboundEvent>,
-    trace_connection_id: u64,
 ) {
     thread::spawn(move || {
         let mut writer = &*stream;
 
-        while let Some((payload, queue_name)) = outgoing.recv_next(trace_connection_id) {
-            trace::observe_payload(
-                "transport_writer",
-                "send_started",
-                trace_connection_id,
-                queue_name,
-                "outbound",
-                &payload,
-            );
+        while let Some(payload) = outgoing.recv_next() {
             if let Err(error) = write_frame(&mut writer, &payload) {
                 outgoing.close();
                 let _ = incoming_tx.send(Err(error));
                 return;
             }
-            trace::observe_payload(
-                "transport_writer",
-                "send_finished",
-                trace_connection_id,
-                queue_name,
-                "outbound",
-                &payload,
-            );
         }
     });
 }
@@ -410,12 +368,7 @@ impl WriterQueues {
         }
     }
 
-    fn enqueue(
-        &self,
-        priority: QueuePriority,
-        payload: Vec<u8>,
-        trace_connection_id: u64,
-    ) -> Result<(), TransportError> {
+    fn enqueue(&self, priority: QueuePriority, payload: Vec<u8>) -> Result<(), TransportError> {
         let mut state = self.state.lock().expect("writer queue poisoned");
         loop {
             if state.closed {
@@ -431,33 +384,11 @@ impl WriterQueues {
                 QueuePriority::Normal => OUTBOUND_QUEUE_CAPACITY,
             };
             if queue_len < capacity {
-                let queue_name = match priority {
-                    QueuePriority::Urgent => "urgent",
-                    QueuePriority::Normal => "normal",
-                };
                 match priority {
                     QueuePriority::Urgent => state.urgent.push_back(payload),
                     QueuePriority::Normal => state.normal.push_back(payload),
                 }
                 self.ready.notify_all();
-                let payload_ref = match priority {
-                    QueuePriority::Urgent => {
-                        state.urgent.back().expect("urgent queue entry should exist")
-                    }
-                    QueuePriority::Normal => {
-                        state.normal.back().expect("normal queue entry should exist")
-                    }
-                }
-                .clone();
-                drop(state);
-                trace::observe_payload(
-                    "transport_writer",
-                    "queue_entered",
-                    trace_connection_id,
-                    queue_name,
-                    "outbound",
-                    &payload_ref,
-                );
                 return Ok(());
             }
 
@@ -465,34 +396,16 @@ impl WriterQueues {
         }
     }
 
-    fn recv_next(&self, trace_connection_id: u64) -> Option<(Vec<u8>, &'static str)> {
+    fn recv_next(&self) -> Option<Vec<u8>> {
         let mut state = self.state.lock().expect("writer queue poisoned");
         loop {
             if let Some(payload) = state.urgent.pop_front() {
                 self.ready.notify_all();
-                drop(state);
-                trace::observe_payload(
-                    "transport_writer",
-                    "frame_selected",
-                    trace_connection_id,
-                    "urgent",
-                    "outbound",
-                    &payload,
-                );
-                return Some((payload, "urgent"));
+                return Some(payload);
             }
             if let Some(payload) = state.normal.pop_front() {
                 self.ready.notify_all();
-                drop(state);
-                trace::observe_payload(
-                    "transport_writer",
-                    "frame_selected",
-                    trace_connection_id,
-                    "normal",
-                    "outbound",
-                    &payload,
-                );
-                return Some((payload, "normal"));
+                return Some(payload);
             }
             if state.closed {
                 return None;
@@ -602,15 +515,6 @@ fn map_io_error_for_write(error: io::Error) -> TransportError {
     TransportError::Io(error)
 }
 
-fn next_trace_connection_id() -> u64 {
-    loop {
-        let id = NEXT_TRACE_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-        if id != 0 {
-            return id;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::MAX_FRAME_PAYLOAD_BYTES;
@@ -686,41 +590,40 @@ mod tests {
     fn writer_queues_keep_normal_payloads_fifo() {
         let queues = WriterQueues::new();
         queues
-            .enqueue(QueuePriority::Normal, b"first".to_vec(), 1)
+            .enqueue(QueuePriority::Normal, b"first".to_vec())
             .expect("enqueue first");
         queues
-            .enqueue(QueuePriority::Normal, b"second".to_vec(), 1)
+            .enqueue(QueuePriority::Normal, b"second".to_vec())
             .expect("enqueue second");
 
-        assert_eq!(queues.recv_next(1).expect("first payload").0, b"first");
-        assert_eq!(queues.recv_next(1).expect("second payload").0, b"second");
+        assert_eq!(queues.recv_next().expect("first payload"), b"first");
+        assert_eq!(queues.recv_next().expect("second payload"), b"second");
     }
 
     #[test]
     fn writer_queues_prioritize_urgent_after_current_frame() {
         let queues = WriterQueues::new();
         queues
-            .enqueue(QueuePriority::Normal, b"normal-one".to_vec(), 1)
+            .enqueue(QueuePriority::Normal, b"normal-one".to_vec())
             .expect("enqueue first normal");
 
-        assert_eq!(queues.recv_next(1).expect("current frame").0, b"normal-one");
+        assert_eq!(queues.recv_next().expect("current frame"), b"normal-one");
 
         queues
-            .enqueue(QueuePriority::Normal, b"normal-two".to_vec(), 1)
+            .enqueue(QueuePriority::Normal, b"normal-two".to_vec())
             .expect("enqueue second normal");
         queues
             .enqueue(
                 QueuePriority::Urgent,
                 build_payload(ClientOperationCode::ConnHeartbeat, 0),
-                1,
             )
             .expect("enqueue urgent control");
 
-        let urgent = queues.recv_next(1).expect("urgent payload").0;
+        let urgent = queues.recv_next().expect("urgent payload");
         let urgent_header =
             crate::network::parse_request_header(&urgent).expect("parse urgent control");
         assert_eq!(urgent_header.op_code, ClientOperationCode::ConnHeartbeat);
-        assert_eq!(queues.recv_next(1).expect("remaining normal").0, b"normal-two");
+        assert_eq!(queues.recv_next().expect("remaining normal"), b"normal-two");
     }
 
     #[test]

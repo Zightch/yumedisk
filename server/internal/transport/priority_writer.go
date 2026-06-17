@@ -4,8 +4,6 @@ import (
 	"errors"
 	"net"
 	"sync"
-
-	"yumedisk/server/internal/nettrace"
 )
 
 const (
@@ -28,13 +26,11 @@ type writeRequest struct {
 type PriorityWriter struct {
 	conn net.Conn
 
-	mu          sync.Mutex
-	ready       *sync.Cond
-	urgent      []*writeRequest
-	normal      []*writeRequest
-	closed      bool
-	traceSource string
-	traceConnID uint64
+	mu     sync.Mutex
+	ready  *sync.Cond
+	urgent []*writeRequest
+	normal []*writeRequest
+	closed bool
 }
 
 func NewPriorityWriter(conn net.Conn) *PriorityWriter {
@@ -62,13 +58,6 @@ func (w *PriorityWriter) WriteResponsePayload(payload []byte) error {
 	return w.enqueue(payload, priorityNormal)
 }
 
-func (w *PriorityWriter) SetTraceContext(source string, connID uint64) {
-	w.mu.Lock()
-	w.traceSource = source
-	w.traceConnID = connID
-	w.mu.Unlock()
-}
-
 func (w *PriorityWriter) Close() {
 	w.failPending(ErrConnectionClosed)
 }
@@ -93,18 +82,8 @@ func (w *PriorityWriter) enqueue(payload []byte, priority writePriority) error {
 			default:
 				w.normal = append(w.normal, request)
 			}
-			traceSource, traceConnID := w.traceContextLocked()
-			queueName := queueNameForPriority(priority)
 			w.ready.Broadcast()
 			w.mu.Unlock()
-			nettrace.ObservePayload(
-				traceSource,
-				"queue_entered",
-				traceConnID,
-				queueName,
-				"outbound",
-				payload,
-			)
 			err := <-request.done
 			if errors.Is(err, net.ErrClosed) {
 				return ErrConnectionClosed
@@ -126,29 +105,11 @@ func (w *PriorityWriter) queueState(priority writePriority) (int, int) {
 
 func (w *PriorityWriter) run() {
 	for {
-		request, queueName, traceSource, traceConnID := w.nextRequest()
+		request := w.nextRequest()
 		if request == nil {
 			return
 		}
-		nettrace.ObservePayload(
-			traceSource,
-			"send_started",
-			traceConnID,
-			queueName,
-			"outbound",
-			request.payload,
-		)
 		err := WriteFrame(w.conn, request.payload)
-		if err == nil {
-			nettrace.ObservePayload(
-				traceSource,
-				"send_finished",
-				traceConnID,
-				queueName,
-				"outbound",
-				request.payload,
-			)
-		}
 		request.done <- err
 		if err != nil {
 			w.failPending(err)
@@ -157,44 +118,25 @@ func (w *PriorityWriter) run() {
 	}
 }
 
-func (w *PriorityWriter) nextRequest() (*writeRequest, string, string, uint64) {
+func (w *PriorityWriter) nextRequest() *writeRequest {
 	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	for {
 		if len(w.urgent) > 0 {
 			request := w.urgent[0]
 			w.urgent = w.urgent[1:]
-			traceSource, traceConnID := w.traceContextLocked()
 			w.ready.Broadcast()
-			w.mu.Unlock()
-			nettrace.ObservePayload(
-				traceSource,
-				"frame_selected",
-				traceConnID,
-				"urgent",
-				"outbound",
-				request.payload,
-			)
-			return request, "urgent", traceSource, traceConnID
+			return request
 		}
 		if len(w.normal) > 0 {
 			request := w.normal[0]
 			w.normal = w.normal[1:]
-			traceSource, traceConnID := w.traceContextLocked()
 			w.ready.Broadcast()
-			w.mu.Unlock()
-			nettrace.ObservePayload(
-				traceSource,
-				"frame_selected",
-				traceConnID,
-				"normal",
-				"outbound",
-				request.payload,
-			)
-			return request, "normal", traceSource, traceConnID
+			return request
 		}
 		if w.closed {
-			w.mu.Unlock()
-			return nil, "", "", 0
+			return nil
 		}
 		w.ready.Wait()
 	}
@@ -221,22 +163,5 @@ func (w *PriorityWriter) failPending(err error) {
 
 	for _, request := range pending {
 		request.done <- err
-	}
-}
-
-func (w *PriorityWriter) traceContextLocked() (string, uint64) {
-	source := w.traceSource
-	if source == "" {
-		source = "transport_writer"
-	}
-	return source, w.traceConnID
-}
-
-func queueNameForPriority(priority writePriority) string {
-	switch priority {
-	case priorityUrgent:
-		return "urgent"
-	default:
-		return "normal"
 	}
 }

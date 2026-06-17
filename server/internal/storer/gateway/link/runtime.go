@@ -104,7 +104,6 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 	defer watchdog.Stop()
 
 	runtime := transport.NewRuntime(conn, handler)
-	runtime.SetTraceContext("storer gateway link", connectionID)
 	r.setActiveRuntime(runtime)
 	defer r.setActiveRuntime(nil)
 	done := make(chan error, 1)

@@ -97,7 +97,6 @@ func ServeAcceptedConnection(
 	// The transport runtime owns packet framing for this TCP connection; the
 	// higher-level connection state and business protocol run on top of it.
 	runtime := transport.NewRuntime(conn, NewHandler(handler, state))
-	runtime.SetTraceContext(logPrefix, state.ID)
 	if hooks.OnRuntimeReady != nil {
 		hooks.OnRuntimeReady(runtime, state)
 	}

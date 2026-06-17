@@ -7,8 +7,6 @@ import (
 	"io"
 	"net"
 	"sync"
-
-	"yumedisk/server/internal/nettrace"
 )
 
 const (
@@ -32,10 +30,8 @@ type Runtime struct {
 	conn    net.Conn
 	handler Handler
 
-	mu          sync.RWMutex
-	writer      *PriorityWriter
-	traceSource string
-	traceConnID uint64
+	mu     sync.RWMutex
+	writer *PriorityWriter
 }
 
 func NewRuntime(conn net.Conn, handler Handler) *Runtime {
@@ -44,14 +40,6 @@ func NewRuntime(conn net.Conn, handler Handler) *Runtime {
 		handler: handler,
 		writer:  NewPriorityWriter(conn),
 	}
-}
-
-func (r *Runtime) SetTraceContext(source string, connID uint64) {
-	r.mu.Lock()
-	r.traceSource = source
-	r.traceConnID = connID
-	r.mu.Unlock()
-	r.writer.SetTraceContext(source, connID)
 }
 
 func (r *Runtime) Run() error {
@@ -71,19 +59,14 @@ func (r *Runtime) Run() error {
 			}
 			return err
 		}
-		traceSource, traceConnID := r.traceContext()
-		nettrace.ObservePayload(traceSource, "frame_received", traceConnID, "", "inbound", payload)
-		nettrace.ObservePayload(traceSource, "handle_started", traceConnID, "", "inbound", payload)
 
 		response, err := r.handler.HandlePayload(payload)
-		nettrace.ObservePayload(traceSource, "handle_finished", traceConnID, "", "inbound", payload)
 		if err != nil {
 			return err
 		}
 		if response == nil {
 			continue
 		}
-		nettrace.ObservePayload(traceSource, "response_generated", traceConnID, "", "outbound", response)
 
 		if err := r.writer.WriteResponsePayload(response); err != nil {
 			if errors.Is(err, net.ErrClosed) {
@@ -110,8 +93,6 @@ func (r *Runtime) WritePayload(payload []byte) error {
 	if r.currentConn() == nil {
 		return ErrConnectionClosed
 	}
-	traceSource, traceConnID := r.traceContext()
-	nettrace.ObservePayload(traceSource, "frame_generated", traceConnID, "", "outbound", payload)
 	return r.writer.WritePayload(payload)
 }
 
@@ -119,8 +100,6 @@ func (r *Runtime) WriteUrgentControl(payload []byte) error {
 	if r.currentConn() == nil {
 		return ErrConnectionClosed
 	}
-	traceSource, traceConnID := r.traceContext()
-	nettrace.ObservePayload(traceSource, "frame_generated", traceConnID, "", "outbound", payload)
 	return r.writer.WriteUrgentControl(payload)
 }
 
@@ -129,17 +108,6 @@ func (r *Runtime) currentConn() net.Conn {
 	conn := r.conn
 	r.mu.RUnlock()
 	return conn
-}
-
-func (r *Runtime) traceContext() (string, uint64) {
-	r.mu.RLock()
-	source := r.traceSource
-	connID := r.traceConnID
-	r.mu.RUnlock()
-	if source == "" {
-		source = "transport_runtime"
-	}
-	return source, connID
 }
 
 func ReadFrameInto(r io.Reader, buffer []byte) ([]byte, error) {

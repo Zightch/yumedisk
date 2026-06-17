@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,9 +29,9 @@ type clientConnection struct {
 	runtime *transport.Runtime
 }
 
-var (
-	storerHeartbeatInterval = durationFromEnv("YUMEDISK_LINK_HEARTBEAT_INTERVAL_MS", 5*time.Second)
-	storerHeartbeatTimeout  = durationFromEnv("YUMEDISK_LINK_HEARTBEAT_TIMEOUT_MS", 5*time.Second)
+const (
+	storerHeartbeatInterval = 5 * time.Second
+	storerHeartbeatTimeout  = 5 * time.Second
 )
 
 func NewRuntime(cfg config.GatewayConfig) (*Runtime, error) {
@@ -170,16 +168,4 @@ func (r *Runtime) NotifySessionDataChanged(sessionID uint64, clientConnectionID 
 	if err != nil {
 		_ = client.runtime.Close()
 	}
-}
-
-func durationFromEnv(name string, fallback time.Duration) time.Duration {
-	raw := os.Getenv(name)
-	if raw == "" {
-		return fallback
-	}
-	value, err := strconv.ParseUint(raw, 10, 64)
-	if err != nil || value == 0 {
-		return fallback
-	}
-	return time.Duration(value) * time.Millisecond
 }

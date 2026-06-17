@@ -10,7 +10,6 @@ use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::Duration;
-use std::sync::OnceLock;
 
 use super::error::NetworkClientError;
 use super::hello_client::HelloError;
@@ -23,17 +22,19 @@ use super::protocol_client::SessionCloseNotice;
 use super::protocol_client::SessionDataChangedNotice;
 use super::protocol_client::parse_header;
 use super::protocol_client::parse_request_header;
-use super::trace;
 use super::transport_client::TransportClient;
 use super::transport_client::TransportEndpoint;
 use super::transport_client::TransportError;
 
-const DEFAULT_CONN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-const DEFAULT_CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
-const CONN_HEARTBEAT_INTERVAL_ENV: &str = "YUMEDISK_CONN_HEARTBEAT_INTERVAL_MS";
-const CONN_HEARTBEAT_TIMEOUT_ENV: &str = "YUMEDISK_CONN_HEARTBEAT_TIMEOUT_MS";
-static CONN_HEARTBEAT_INTERVAL_OVERRIDE: OnceLock<Duration> = OnceLock::new();
-static CONN_HEARTBEAT_TIMEOUT_OVERRIDE: OnceLock<Duration> = OnceLock::new();
+#[cfg(not(test))]
+const CONN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CONN_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(50);
+
+#[cfg(not(test))]
+const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(150);
 
 // GatewayConnection is the business-level connection that multiplexes requests,
 // responses, and notices on top of one framed transport session.
@@ -201,14 +202,6 @@ impl GatewayConnection {
         urgent: bool,
     ) -> Result<GatewayResponseFuture, NetworkClientError> {
         let header = parse_request_header(&payload).map_err(NetworkClientError::Protocol)?;
-        trace::observe_payload(
-            "gateway_connection",
-            "frame_generated",
-            self.transport.trace_connection_id(),
-            "",
-            "outbound",
-            &payload,
-        );
         let (response_tx, response_rx) = mpsc::sync_channel(1);
 
         {
@@ -274,14 +267,6 @@ impl GatewayConnection {
                 },
             ));
         }
-        trace::observe_payload(
-            "gateway_connection",
-            "frame_generated",
-            self.transport.trace_connection_id(),
-            "",
-            "outbound",
-            &payload,
-        );
         self.transport
             .send_urgent_control(payload)
             .map_err(map_transport_error)
@@ -501,10 +486,8 @@ impl GatewayConnection {
 
         let connection = Arc::clone(self);
         thread::spawn(move || {
-            let heartbeat_interval = conn_heartbeat_interval();
-            let heartbeat_timeout = conn_heartbeat_timeout();
             loop {
-                thread::sleep(heartbeat_interval);
+                thread::sleep(CONN_HEARTBEAT_INTERVAL);
                 if !connection.is_connected() {
                     return;
                 }
@@ -524,7 +507,7 @@ impl GatewayConnection {
                         return;
                     }
                 };
-                let response = match future.recv_timeout(heartbeat_timeout) {
+                let response = match future.recv_timeout(CONN_HEARTBEAT_TIMEOUT) {
                     Ok(response) => response,
                     Err(error) => {
                         connection.handle_disconnect(error);
@@ -542,14 +525,6 @@ impl GatewayConnection {
     fn dispatch_response(&self, payload: Vec<u8>) -> Result<(), NetworkClientError> {
         let header = parse_header(&payload).map_err(NetworkClientError::Protocol)?;
         if header.op_code == ClientOperationCode::SessionCloseNotice {
-            trace::observe_payload(
-                "gateway_connection",
-                "notice_received_by_client",
-                self.transport.trace_connection_id(),
-                "",
-                "inbound",
-                &payload,
-            );
             let notice = SessionCloseNotice::decode_notice(&payload)
                 .map_err(NetworkClientError::Protocol)?;
             self.clear_session(notice.session_id);
@@ -564,14 +539,6 @@ impl GatewayConnection {
             return Ok(());
         }
         if header.op_code == ClientOperationCode::SessionDataChangedNotice {
-            trace::observe_payload(
-                "gateway_connection",
-                "notice_received_by_client",
-                self.transport.trace_connection_id(),
-                "",
-                "inbound",
-                &payload,
-            );
             let notice = SessionDataChangedNotice::decode_notice(&payload)
                 .map_err(NetworkClientError::Protocol)?;
             if let Some(handler) = self
@@ -598,14 +565,6 @@ impl GatewayConnection {
                 request_id: header.request_id,
             },
         )?;
-        trace::observe_payload(
-            "gateway_connection",
-            "response_received_by_client",
-            self.transport.trace_connection_id(),
-            "",
-            "inbound",
-            &payload,
-        );
 
         if header.op_code != pending.op_code {
             let error = NetworkClientError::Protocol(
@@ -659,29 +618,6 @@ fn map_hello_error(error: HelloError) -> NetworkClientError {
         HelloError::Timeout => NetworkClientError::SessionUnavailable,
         other => NetworkClientError::Transport(other.to_string()),
     }
-}
-
-fn conn_heartbeat_interval() -> Duration {
-    *CONN_HEARTBEAT_INTERVAL_OVERRIDE
-        .get_or_init(|| parse_duration_env(CONN_HEARTBEAT_INTERVAL_ENV, DEFAULT_CONN_HEARTBEAT_INTERVAL))
-}
-
-fn conn_heartbeat_timeout() -> Duration {
-    *CONN_HEARTBEAT_TIMEOUT_OVERRIDE
-        .get_or_init(|| parse_duration_env(CONN_HEARTBEAT_TIMEOUT_ENV, DEFAULT_CONN_HEARTBEAT_TIMEOUT))
-}
-
-fn parse_duration_env(name: &str, fallback: Duration) -> Duration {
-    let Ok(value) = std::env::var(name) else {
-        return fallback;
-    };
-    let Ok(milliseconds) = value.trim().parse::<u64>() else {
-        return fallback;
-    };
-    if milliseconds == 0 {
-        return fallback;
-    }
-    Duration::from_millis(milliseconds)
 }
 
 #[cfg(test)]

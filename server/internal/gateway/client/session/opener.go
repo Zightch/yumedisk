@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
-	"yumedisk/server/internal/nettrace"
 	"yumedisk/server/internal/proto"
 	serversession "yumedisk/server/internal/session"
 )
@@ -75,18 +74,6 @@ func (o *Opener) HandleSessionOpen(state ConnectionState, header proto.Header, b
 		o.closeUpstreamSession(routeEntry.ConnectionID, upstreamSessionID, proto.SessionCloseReasonNormalClose)
 		return proto.BuildErrorResponse(header, proto.StatusInvalidRequest), nil
 	}
-	nettrace.Record(nettrace.Event{
-		Source:            "gateway session",
-		Event:             "forward_mapped",
-		ConnID:            state.ConnectionID(),
-		PayloadBytes:      proto.HeaderSize + len(body),
-		OpCode:            header.OpCode,
-		Flags:             header.Flags,
-		RequestID:         header.RequestID,
-		RouteConnectionID: routeEntry.ConnectionID,
-		UpstreamSessionID: upstreamSessionID,
-		GatewaySessionID:  gatewaySessionID,
-	})
 
 	success = true
 	return proto.BuildResponseWithSessionID(header, proto.StatusOK, gatewaySessionID, nil), nil
@@ -127,19 +114,6 @@ func (o *Opener) HandleSessionCloseNotice(state ConnectionState, header proto.He
 	if !ok {
 		return nil, nil
 	}
-	nettrace.Record(nettrace.Event{
-		Source:            "gateway session",
-		Event:             "forward_mapped",
-		ConnID:            state.ConnectionID(),
-		PayloadBytes:      proto.HeaderSize + len(body),
-		OpCode:            header.OpCode,
-		Flags:             header.Flags,
-		RequestID:         header.RequestID,
-		SessionID:         header.SessionID,
-		RouteConnectionID: record.RouteConnectionID,
-		UpstreamSessionID: record.UpstreamSessionID,
-		GatewaySessionID:  header.SessionID,
-	})
 
 	o.registry.Close(header.SessionID)
 	if err := o.sessions.SendNotice(record.RouteConnectionID, record.UpstreamSessionID, header.OpCode, body); err != nil {
@@ -196,19 +170,6 @@ func (o *Opener) CloseRouteSession(routeConnectionID uint64, upstreamSessionID u
 }
 
 func (o *Opener) handleProxyRoundTrip(header proto.Header, body []byte, record Record) []byte {
-	nettrace.Record(nettrace.Event{
-		Source:            "gateway session",
-		Event:             "forward_mapped",
-		ConnID:            record.ClientConnectionID,
-		PayloadBytes:      proto.HeaderSize + len(body),
-		OpCode:            header.OpCode,
-		Flags:             header.Flags,
-		RequestID:         header.RequestID,
-		SessionID:         header.SessionID,
-		RouteConnectionID: record.RouteConnectionID,
-		UpstreamSessionID: record.UpstreamSessionID,
-		GatewaySessionID:  header.SessionID,
-	})
 	status, responseBody, err := o.sessions.RoundTrip(
 		record.RouteConnectionID,
 		record.UpstreamSessionID,
