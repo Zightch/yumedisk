@@ -70,7 +70,8 @@ BackendRust
 这里需要明确一点：
 
 - `temp` 是 resident 后侧的 staging 层
-- 它只在 snapshot、spill、flush 时参与
+- 它主要在 snapshot、spill、flush 时参与
+- resident miss 命中活着的 `spilled_dirty` 时，也可以临时作为权威数据源
 - 普通 resident read hit / write hit 不会经过 temp
 
 它的职责包括：
@@ -134,13 +135,21 @@ temp 文件只承担两件事：
 - `resident_temp` 和 `spilled_dirty` 都收在 cache state 外层
 - temp 成功/失败都不再把状态回写进 resident
 
-spilled dirty 再次被前台碰到时，当前固定语义是：
+spilled dirty 再次被前台碰到时，当前正式语义是：
 
-- 不从 temp 回读到 resident
-- 先等待 worker 把这份 temp flush 到右侧
-- flush 完成后，再按普通 miss 从右侧补块
+- `read miss + temp hit`
+  - 直接从 temp 读
+  - 只服务当前请求
+  - 不安装 resident
+- `write miss + temp hit`
+  - 直接从 temp 取完整块
+  - 安装到 resident
+  - 再应用 patch
+- 远端 ACK 后，对应 temp 会进入 `DeadPendingDelete`
+  - 新请求不再命中它
+  - 旧 reader 允许继续完成
 
-这意味着 temp 当前已经收成 writeback staging，不再承担前台 rehydrate 角色。
+这意味着 temp 当前仍是 writeback staging，但已经补成 resident miss 的特殊数据源分支。
 
 它不是：
 
@@ -156,6 +165,7 @@ worker 只做后台脏数据推进，不做前台命中路径。
 
 - resident dirty 的周期扫描、snapshot 生成和发送
 - `spilled_dirty` 的重试发送
+- retired temp 的 delete 收尾
 - temp 释放后的等待唤醒
 
 当前实现口径是：
@@ -163,6 +173,7 @@ worker 只做后台脏数据推进，不做前台命中路径。
 - worker 按 `dirty_scan_interval` 周期起一轮
 - `temp_slots` 个 worker 线程共享同一套 temp 预算
 - 每一轮先发已经存在的 temp
+- 可删的 retired temp 由独立 delete 收尾
 - 没有现成 temp 可发时，才为 resident dirty 新建 snapshot
 
 它不负责：
@@ -171,3 +182,12 @@ worker 只做后台脏数据推进，不做前台命中路径。
 - 普通读命中
 - 普通写命中
 - 主动淘汰 clean 块
+
+## 当前剩余主问题
+
+`temp v3` 之后，这层当前剩余的主问题已经不是 temp 一致性，而是 `cold-chain`：
+
+- 顺序 cold read / cold write miss 仍主要走 resident 主链
+- 其中最需要优先处理的是写：
+  - cold write miss 仍存在 `read-before-write`
+  - 顺序写还缺少按块累计覆盖的收敛链

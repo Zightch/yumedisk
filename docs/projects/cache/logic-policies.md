@@ -42,9 +42,10 @@ temp 只服务于缓存内部，不对外暴露协议语义。
 这意味着：
 
 - 同一块始终复用同一个 temp 文件
-- `temp_slots` 会同时约束：
-  - 当前 live temp 块数量
-  - 当前 in-flight temp 操作数量
+- `temp_slots` 当前分别约束：
+  - authoritative `Alive temp` 数
+  - 计入 slot 的 in-flight temp 操作数
+- `DeadPendingDelete` 和 `temp.delete` 收尾不再占 slot
 
 `memory` backend 下没有真实 temp 文件，但仍沿用同一套块索引和 slot 语义。
 
@@ -64,7 +65,7 @@ temp 上限当前按 slot 控制，不按总字节数控制。
 
 - 每个 temp 本来就对应一个整块 snapshot
 - 块大小本身由配置决定，不需要再靠 temp 总字节数做第二层对齐控制
-- slot 更能同时表达 live temp 数和 temp 并发度
+- slot 更能同时表达 authoritative temp 数和 temp 推进并发度
 
 建议始终把 temp 看成一种离散 slot 资源，而不是连续容量池。
 
@@ -127,7 +128,18 @@ temp 上限当前按 slot 控制，不按总字节数控制。
 - 另一条路径不能并发推进同一个块的 temp 操作
 - 相关请求先等待当前 temp 操作完成，再重新判定状态
 
-当前前台不会再从 temp 读取 spilled dirty。spilled dirty 再次被碰到时，固定语义是 wait-for-flush。
+当前前台会在 `spilled_dirty(Alive)` 分支里直接从 temp 读取：
+
+- `read miss + temp hit`
+  - 只服务本次读
+  - 不安装 resident
+- `write miss + temp hit`
+  - 从 temp 取完整块
+  - 安装 resident
+  - 再 patch
+- 一旦远端 ACK，对应 temp 进入 `DeadPendingDelete`
+  - 新请求不再命中它
+  - 已经在死亡前进入读路径的请求允许继续完成
 
 ## resident temp snapshot 策略
 
@@ -187,3 +199,14 @@ dirty bit 不能在“准备 flush”时就清掉。
 - 只要块还停留在 resident dirty、尚未形成 temp snapshot，这批写就不是 crash-safe
 
 所以这版缓存的目标是“尽快同步”，不是“写返回即远端持久化”。
+
+## 当前剩余性能焦点
+
+当前 temp 语义已经不是主问题。
+
+剩余最值得继续收的是 `cold-chain`：
+
+- 顺序 cold read / cold write miss 目前还没有单独旁路
+- 其中优先级最高的是写：
+  - full-block cold write 仍可能走 `read-before-write`
+  - partial sequential write 仍缺少按整块累计覆盖的收敛链

@@ -1,5 +1,11 @@
 # temp v3 执行计划
 
+> 状态：已完成归档。
+>
+> `temp v3` 的窗口、一致性、slot、reader、retire/delete 已经落地并回归通过。
+>
+> 后续主问题不再是 temp，本稿不再继续扩展；后续应转到 `cold-chain`，重点是 `cold write`。
+
 ## 0. 文档目的
 
 本稿不是设计草图，而是 `temp v3` 的落地执行单。
@@ -27,9 +33,9 @@
 9. `temp.read` / `temp.write` / `temp.delete` / `right.read` / `right.write` 必须全部锁外执行
 10. 新语义补完后，顺序读写性能不能因为本轮重构明显倒退
 
-## 2. 当前现状
+## 2. 当时现状
 
-以下内容以当前代码为准，不按旧文档假设：
+以下内容是启动本轮工作时的代码现状，不按后续实现结果回写：
 
 1. `temp` 当前是 writeback staging，不是常规前台命中层
 2. `spilled_dirty` 当前再次被前台读写碰到时，语义是 `WaitForFlush`，然后再按普通 remote miss 处理
@@ -435,3 +441,13 @@
 3. 最后用同一套窗口与性能测试证明这轮改动既修了问题，也没有打坏现有并发和性能
 
 只有这样，这轮 `temp` 重构才不是“感觉上更合理”，而是“行为、状态、性能都被正式钉住”。
+
+## 12. 归档备注
+
+本稿对应目标当前已经完成。
+
+后续未完成项不在 temp 层，而在 `cold-chain`：
+
+- 顺序 cold read / cold write miss 分流
+- full-block cold write bypass
+- partial sequential write 的按块累计覆盖

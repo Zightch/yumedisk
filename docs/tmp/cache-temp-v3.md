@@ -1,5 +1,9 @@
 # cache temp v3 草案
 
+> 状态：已按当前代码落地，本文现作为 temp v3 设计归档保留。
+>
+> 后续主问题不再是 temp，而是 `cold-chain` 读写，重点是 `cold write miss`。
+
 ## 0. 目标
 
 本稿只收 `temp`，不顺手展开整条冷链。
@@ -15,9 +19,9 @@
 
 - `DeadPendingDelete` 一旦成立，这个 `temp` 元素就应立即释放一个 `temp slot`
 
-## 1. 当前问题
+## 1. 当时要解决的问题
 
-当前实现里，`resident miss` 命中 `spilled_dirty` 时，固定语义是：
+当时实现里，`resident miss` 命中 `spilled_dirty` 时，固定语义是：
 
 1. 等 worker 把对应 `temp` flush 到右侧
 2. flush 完成后
@@ -28,7 +32,7 @@
 - 某块刚 spill 到 `temp`，如果立刻又被前台读/写碰到，当前 miss 会被迫等 flush
 - 对写 miss 来说，即使 `temp` 已经持有最新权威整块，当前实现仍会回到远端读
 
-因此这版要收的不是“让 `temp` 回到前台命中层”，而是：
+因此这版当时要收的不是“让 `temp` 回到前台命中层”，而是：
 
 - 在 `resident miss` 的特殊分支里
 - 把 `temp` 作为临时权威数据源
@@ -421,3 +425,13 @@ token 的正确用法应是：
 - ACK 前后的短窗口一致性
 - spilled dirty 再次被前台命中时的无谓远端补读
 - 以及写 miss 在 `temp` 仍然活着时错误回远端读旧块的问题
+
+## 15. 当前备注
+
+本稿对应的问题当前已经按实现收口。
+
+当前后续讨论应转到：
+
+- `cold-chain` 顺序 miss 分流
+- `cold write miss` 的 `read-before-write`
+- partial sequential write 的整块累计覆盖

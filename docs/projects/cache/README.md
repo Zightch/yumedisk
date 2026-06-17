@@ -34,7 +34,7 @@ BackendRust
 - `cache` 左侧直接接 `BackendRust`，接受任意起始字节和任意长度
 - `cache` 第一层先做触达块计算，把字节请求映射成当前配置块大小下的逻辑块列表
 - `cache` 第二层由 resident 负责 `2Q`、dirty、pending patch 和 miss 裁决
-- `temp` 位于 resident 后侧，只承接 snapshot / spill / flush，不是所有前台请求的必经层
+- `temp` 位于 resident 后侧，主要承接 snapshot / spill / flush；resident miss 命中活着的 `spilled_dirty` 时，也可以临时从 `temp` 取数
 - `cache` 右侧面对 `DiskSession`，只产出按当前配置块大小对齐、固定块大小的 `read_at/write_at`
 - `DiskSession` 继续作为远端 I/O 通道，并在内部吸收共享数据面的单次 `60KiB` 限制
 
@@ -54,7 +54,8 @@ BackendRust
 - dirty 数据离开 resident 前，必须先落 temp
 - 单盘 temp 根目录建议为 `<system temp>/yumedisk-network-media/<server_addr>/<remote_disk_id>/`
 - 同一块同一时刻只允许一个 resident-temp flush snapshot
-- `temp_slots` 同时约束 temp live 数和 temp in-flight 数
+- `temp_slots` 当前约束 `Alive temp` 数和计入 slot 的 temp in-flight 数；`DeadPendingDelete` 和 delete 收尾不占 slot
 - clean eviction 直接丢弃，不进入 temp
-- spilled dirty 再次被前台碰到时，固定收成 wait-for-flush，不再从 temp rehydrate
+- `spilled_dirty(Alive)` 再次被前台碰到时，允许直接从 `temp` 取数；`read miss` 不安装 resident，`write miss` 会从 `temp` 取完整块后安装 resident 再 patch
 - miss 需要 dirty eviction 且 temp 已满时，前台请求必须阻塞
+- `temp` 问题已收口，当前剩余主问题是 `cold-chain` 读写，重点是顺序 `cold write`
