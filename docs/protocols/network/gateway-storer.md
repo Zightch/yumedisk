@@ -67,6 +67,23 @@ TCP
 | `0x10` | `ReadAt` | req/resp |
 | `0x11` | `WriteAt` | req/resp |
 
+## 连接层控制调度
+
+在这条边上，以下消息视为控制帧：
+
+- `StorerRegister` request/response
+- `SessionOpen` request/response
+- `SessionDescribe` request/response
+- `LinkHeartbeat` request/response
+- `SessionCloseNotice`
+
+要求如下：
+
+- 若连接层实现提供 `urgent control` 发送能力，这些帧必须在当前 frame 发送完成后优先于普通业务帧发送
+- 主动发起的控制请求与接受侧生成的控制响应，都适用同一条优先发送规则
+- `ReadAt`、`WriteAt`、`SessionDataChangedNotice` 继续走普通发送序列
+- `SessionCloseNotice` 是终止型控制帧，不用于表达 graceful drain
+
 ## StorerRegister
 
 ### 作用
@@ -193,6 +210,7 @@ notice body 与 `reason_code` 定义见 [data-plane](data-plane.md)。
   - client close 的桥接
   - gateway 本地故障收束时的合成 close
 - `storer -> gateway` 的 close 可以表示上游 session 主动关闭事实
+- 若连接层实现提供 `urgent control` 调度，notice 应按终止型控制帧优先发送
 - `reason_code` 只说明关闭事实来源，不区分该 close 是直接产生、经中间层桥接，还是由中间层合成
 
 ## SessionDataChangedNotice
@@ -239,6 +257,8 @@ notice body 与 `reason_code` 定义见 [data-plane](data-plane.md)。
 | `0` | 8 | `nonce` | `u64` |
 
 成功响应必须回显同一个 `nonce`。
+
+若连接层实现提供 `urgent control` 调度，`LinkHeartbeat` 的 request 与 response 都应走该路径。
 
 ## Route 失效事实
 

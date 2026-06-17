@@ -329,6 +329,36 @@ TCP
 - 缓存 metadata snapshot
 - 按 backend 做 fanout 决策
 
+## 当前连接层发送优先级口径
+
+当前 server 侧的连接层发送调度已经统一收成“双队列 + 控制闸口”模型：
+
+- `transport.Runtime` 与 `gateway -> storer` RPC writer 当前统一使用 `PriorityWriter`
+- 当前正在发送的 frame 不打断；writer 只在下一帧选择时先取 `urgent`，再取 `normal`
+- 这条规则只改变本地排队顺序，不改变 transport frame 颗粒或业务 payload 语义
+
+当前 server 侧控制帧发送口径固定为：
+
+- handler 产生的控制 response 统一经 `transport.Runtime.WriteResponsePayload(...)` 写回，由 transport 层自动判定是否进入 `urgent`
+- `client-gateway` 边上的 `AuthStart`、`AuthFinish`、`SessionOpen`、`SessionDescribe`、`ConnHeartbeat` response，以及 `SessionCloseNotice`，当前都按 `urgent control` 发送
+- `gateway-storer` 边上的 `StorerRegister`、`SessionOpen`、`SessionDescribe`、`LinkHeartbeat` response，以及 `SessionCloseNotice`，当前都按 `urgent control` 发送
+- `gateway -> storer` 主动发起的 `StorerRegister`、`SessionOpen`、`SessionDescribe`、`LinkHeartbeat` request，当前也走 `urgent control`
+- `ReadAt`、`WriteAt`、`SessionDataChangedNotice` 继续走普通发送序列
+
+当前异步 notice / 转发链的口径固定为：
+
+- `gateway -> client` 的 `SessionCloseNotice` 走 `urgent control`，`SessionDataChangedNotice` 走普通发送
+- `whole -> client` 的 `SessionCloseNotice` 走 `urgent control`，`SessionDataChangedNotice` 走普通发送
+- `storer -> gateway` 的 `SessionCloseNotice` 走 `urgent control`，`SessionDataChangedNotice` 走普通发送
+- `storer -> gateway -> client` 转发链上，控制 response 会在两跳都保持 `urgent control`；`ReadAt / WriteAt` response 仍保持普通发送
+
+这一轮明确不做：
+
+- heartbeat 合并、覆盖发送或单槽位去重
+- 为极差网络保活
+
+若链路已经慢到单个 `64 KiB` frame 的发送都能逼近 watchdog 窗口，则当前项目直接视为这条链路不适合继续承载网盘服务。
+
 ## `data changed` 当前口径
 
 当前共享盘的 `data changed` 路径固定为：
@@ -360,7 +390,7 @@ rw client WriteAt
 
 - `client -> gateway : ConnHeartbeat`
 
-gateway 返回普通 response，不再派生其他 client 心跳分支。
+gateway 对 `ConnHeartbeat` 返回控制 response，并按 `urgent control` 发送；除此之外不再派生其他 client 心跳分支。
 当前实现还会在 `ConnHeartbeat` 超时后主动断开 client 连接，并按 connection 级清理其名下已打开 session，向各自所属 storer 发 `SessionCloseNotice`。这类 close 属于 gateway 在本地故障路径中的合成 close。
 
 ### gateway-storer
@@ -372,7 +402,7 @@ gateway 返回普通 response，不再派生其他 client 心跳分支。
 当前项目策略为：
 
 - gateway 按固定 `5s` 周期主动发送 heartbeat
-- storer 必须立即回显 `nonce`
+- storer 必须立即回显 `nonce`，并按 `urgent control` 发送 response
 - storer 本地 watchdog 超时阈值当前为 `10s`；超时未收到 heartbeat 时，立即关闭当前 route connection 与其名下 session
 - gateway heartbeat response timeout 当前为 `5s`；超时未收到回复时，把该 route 视为死亡连接
 - `role=storer` 在 TCP 已连上后，等待 hello 响应的 bootstrap 窗口当前有独立 `5s` 超时

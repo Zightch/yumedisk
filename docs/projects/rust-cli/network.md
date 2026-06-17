@@ -47,6 +47,29 @@ CliHost
 - 自动重试认证
 - 自动重新打开 session
 
+### `GatewayConnection` 当前发送优先级口径
+
+当前 `rust-cli` 通过共享 `network_core` 的 `GatewayConnection` 持有 connection 级双队列 writer：
+
+- 一条 `urgent queue`
+- 一条 `normal queue`
+- 当前 frame 一旦开始发送就不打断；下一帧优先取 `urgent`
+
+当前进入 `urgent` 的 client-gateway 控制帧固定为：
+
+- `AuthStart` request/response
+- `AuthFinish` request/response
+- `SessionOpen` request/response
+- `SessionDescribe` request/response
+- `ConnHeartbeat` request/response
+- `SessionCloseNotice`
+
+当前明确不进入 `urgent`：
+
+- `ReadAt`
+- `WriteAt`
+- `SessionDataChangedNotice`
+
 ### `AuthGrant`
 
 表示一次成功认证后的显式授权：
@@ -75,6 +98,12 @@ CliHost
 
 - `ConnHeartbeat`
 - connection 保活
+
+补充口径：
+
+- `DiskSession::close()` 会先把本地状态切到 `closing`，再发送 `SessionCloseNotice`
+- 一旦 session 进入 `closing`，新的同 session `ReadAt / WriteAt` 会直接本地失败
+- 这一版还不会按 session 主动清扫已经进入 connection 普通队列的旧业务帧
 
 ### `MountedNetworkDisk`
 

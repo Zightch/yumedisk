@@ -207,6 +207,7 @@ client 进入数据面前必须已经完成：
 - 若目标 session 已不存在，接收方按幂等忽略
 - 若 client 需要等待本地在途 I/O 完成，再决定是否关闭，责任在 client 自己
 - 协议层不承诺 graceful close
+- 若连接层实现提供 `urgent control` 调度，`SessionCloseNotice` 应按终止型控制帧优先发送
 - 当前最小闭环实现允许：
   - 已经进入同步处理链路的请求自然执行完成
   - 若 session 已关闭，后续回复可以直接丢弃

@@ -207,6 +207,17 @@ DiskRuntime
 - `ConnHeartbeat`
 - connection 保活
 
+### 共享 `network_core` 的连接层发送口径
+
+`tauri-client` 后端当前直接复用共享 `network_core` 的 `GatewayConnection` 与 `DiskSession`，因此所有 draft、重扫、挂载和运行态 I/O 都继承同一条连接层发送语义：
+
+- connection writer 固定为 `urgent queue + normal queue`
+- 当前 frame 一旦开始发送就不打断；下一帧优先取 `urgent`
+- `AuthStart`、`AuthFinish`、`SessionOpen`、`SessionDescribe`、`ConnHeartbeat` 的 request/response，以及 `SessionCloseNotice`，固定走 `urgent control`
+- `ReadAt`、`WriteAt`、`SessionDataChangedNotice` 固定走普通发送序列
+- `DiskSession::close()` 会先进入本地 `closing`，随后新的同 session `ReadAt / WriteAt` 会直接本地失败
+- 这一版还不会按 session 主动清扫已经进入 connection 普通队列的旧业务帧
+
 `NetworkMedia` 不负责：
 
 - 建连

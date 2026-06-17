@@ -147,3 +147,19 @@ transport 必须支持一条连接上的全双工并发收发：
 - notice 可以与 response 交错到达
 
 乱序与配对由业务层 header 处理，不由 transport 决定。
+
+## 发送调度要求
+
+虽然 transport 不解释业务 body 语义，但 connection 级 transport runtime 必须给上层提供一条“不改 wire format 的控制帧优先发送”能力。
+
+- 当前 frame 一旦开始写出，长度头和 payload 必须完整发完
+- 优先级裁决只发生在下一帧选择阶段
+- 实现至少区分 `urgent control` 与 `normal` 两类本地出站序列
+- 若 `urgent control` 非空，则下一帧先发 `urgent control`，否则发 `normal`
+- 这条规则只改变本地发送顺序，不改变 frame 颗粒、长度编码或业务 header/body
+- 当前项目允许进入 `urgent control` 的业务帧固定为：
+  - `client-gateway`：`AuthStart`、`AuthFinish`、`SessionOpen`、`SessionDescribe`、`ConnHeartbeat` 的 request/response，以及 `SessionCloseNotice`
+  - `gateway-storer`：`StorerRegister`、`SessionOpen`、`SessionDescribe`、`LinkHeartbeat` 的 request/response，以及 `SessionCloseNotice`
+- `ReadAt`、`WriteAt`、`SessionDataChangedNotice` 不属于 `urgent control`
+- 这条要求同时适用于主动发起的控制请求和接受侧生成的控制响应
+- 若网络已经慢到单个 `64 KiB` frame 会长时间占住发送窗口，`urgent control` 也不负责拯救该链路；实现可以直接判定这条 connection 不适合继续服务
