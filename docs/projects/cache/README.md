@@ -28,7 +28,7 @@ BackendRust
    -> DiskSession / AtIo
 ```
 
-这里的边界先收紧为 5 条：
+这里的边界先收紧为 7 条：
 
 - `mux` 只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `60KiB` 协议拆片
 - `cache` 左侧直接接 `BackendRust`，接受任意起始字节和任意长度
@@ -42,8 +42,8 @@ BackendRust
 
 - [主要组件](./components.md)
 - [使用模型](./usage-model.md)
-- [缓存策略](./cache-strategy.md)
-- [逻辑策略](./logic-policies.md)
+- [行为模型](./behavior-model.md)：描述前台读写、miss、淘汰和 flush 的对外可见行为
+- [运行约束](./runtime-constraints.md)：描述 temp、slot、worker、reader token 等内部实现约束
 - [性能指标](./perf.md)
 
 ## 当前固定口径

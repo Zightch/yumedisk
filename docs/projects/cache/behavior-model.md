@@ -1,4 +1,10 @@
-# 缓存策略
+# 行为模型
+
+## 定位
+
+本文描述 cache 对前台读写请求呈现出来的行为模型，包括块映射、resident 命中、temp 命中、miss、淘汰和 flush 对外可见语义。
+
+本文不展开 worker 调度、`temp_slots` 计数、reader token、delete 前置条件等实现约束；这些内容统一放在 [运行约束](./runtime-constraints.md)。
 
 ## 块模型
 
@@ -18,7 +24,7 @@
 
 一个字节请求进入缓存后，先映射成若干逻辑块，再在块级状态机里推进。
 
-## `2Q` 策略
+## `2Q` 行为
 
 resident 只维护两条队列：
 
@@ -58,7 +64,7 @@ resident 只维护两条队列：
 - temp 是 resident 后侧的 staging 层
 - temp 不承担普通前台命中入口，但会承担 `spilled_dirty(Alive)` 的特殊 miss 数据源
 
-## 读策略
+## 读行为
 
 读策略很直接：
 
@@ -77,7 +83,7 @@ resident 只维护两条队列：
 
 同一块在 `Loading` 期间不重复发远端读，后续同块请求只等待已有加载完成。
 
-## 写策略
+## 写行为
 
 写策略的核心只有一句话：
 
@@ -108,7 +114,7 @@ resident 只维护两条队列：
 - `temp hit` 语义已经收口
 - 非 temp 命中的写 miss 仍按普通完整块视图处理
 
-## 淘汰策略
+## 淘汰行为
 
 当前版先把淘汰口径收紧：
 
@@ -136,7 +142,7 @@ resident 只维护两条队列：
 - `write hit`
   - 不被阻塞
 
-## flush 策略
+## flush 行为
 
 flush 和淘汰是两件事。
 

@@ -1,6 +1,12 @@
-# 逻辑策略
+# 运行约束
 
-## temp backend 策略
+## 定位
+
+本文描述 cache 实现时必须遵守的内部运行约束，包括 temp 生命周期、slot 计数、worker 推进顺序、reader token、锁和 I/O 边界。
+
+本文不重复定义前台读写命中、miss、淘汰和 flush 的整体行为；这些内容统一放在 [行为模型](./behavior-model.md)。
+
+## temp backend 约束
 
 temp 只服务于缓存内部，不对外暴露协议语义。
 
@@ -59,7 +65,7 @@ temp 只服务于缓存内部，不对外暴露协议语义。
 
 因此，启动时可以直接清理旧 temp；清理失败只记日志，不把挂载失败扩散出去。
 
-## temp slot 策略
+## temp slot 约束
 
 temp 上限当前按 slot 控制，不按总字节数控制。
 
@@ -77,7 +83,7 @@ temp 上限当前按 slot 控制，不按总字节数控制。
 - `Delete` 不计入 slot
 - `DeadPendingDelete` 仍可能等待旧 reader 或 delete 收尾，但不再占用新的写回推进预算
 
-## 背压和排队策略
+## 背压和排队约束
 
 这版不做全局冻结，只对“需要新资源才能继续”的请求施加背压。
 
@@ -102,7 +108,7 @@ temp 上限当前按 slot 控制，不按总字节数控制。
 - 物理 delete 完成不是释放 slot 的前置条件
 - 如果缓存正在停止，等待中的 miss 会直接退出
 
-## worker 调度优先级
+## worker 调度约束
 
 worker 只在周期 tick 或强制 flush 请求后做一轮后台推进。
 
@@ -122,7 +128,7 @@ worker 只在周期 tick 或强制 flush 请求后做一轮后台推进。
 
 如果已经有前台 miss 在等待 dirty eviction temp slot，worker 不再为 resident dirty 新建 snapshot；但仍会继续 flush 已经存在的 temp，并清理由 `DeadPendingDelete` 进入的 retired temp。
 
-## temp 占用策略
+## temp 占用约束
 
 同一块 temp 的后台操作由 `active_temp_ops` 串行化。
 
@@ -159,7 +165,7 @@ reader token 只保护正在进行的前台 temp read：
   - 已经在死亡前进入读路径的请求允许继续完成
   - 物理删除由 worker 在 reader 清空后收尾
 
-## resident temp snapshot 策略
+## resident temp snapshot 约束
 
 同一块同一时刻只允许一个 resident-temp flush snapshot。
 
@@ -180,7 +186,7 @@ reader token 只保护正在进行的前台 temp read：
 - snapshot 发送期间，这块后来产生的新写仍然只保留在 resident
 - 只有等下一轮 flush，才会生成下一份 snapshot
 
-## dirty bit 清理策略
+## dirty bit 清理约束
 
 dirty bit 不能在“准备 flush”时就清掉。
 
@@ -194,7 +200,7 @@ dirty bit 不能在“准备 flush”时就清掉。
 - 脏位保持不变
 - 这块继续视为 resident dirty
 
-## 失效和生命周期策略
+## 失效和生命周期约束
 
 如果 `DiskSession` 出现 terminal error，缓存层沿用 `NetworkMedia` 的 invalidation 逻辑：
 
