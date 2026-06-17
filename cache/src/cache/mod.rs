@@ -16,6 +16,7 @@ pub(crate) use self::state::TempLifecycle;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use self::state::CacheState;
 use crate::CacheActivitySnapshot;
@@ -30,6 +31,8 @@ use crate::test_support::{
     TempIoLogEntry, TempIoStats, TestHooks, WaitStatsSnapshot,
 };
 use crate::{AtIo, CacheConfig, CacheError};
+
+pub(crate) const MIN_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub struct Cache<R> {
@@ -72,6 +75,7 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     fn build(config: CacheConfig, right: R, deps: CacheDeps) -> Result<Self, CacheError> {
+        let config = Self::normalize_config(config);
         if config.temp_slots == 0 {
             return Err(CacheError::InvalidConfig(
                 "temp_slots must be greater than 0",
@@ -116,6 +120,13 @@ impl<R: AtIo + 'static> Cache<R> {
             right,
             workers: Mutex::new(workers),
         })
+    }
+
+    fn normalize_config(mut config: CacheConfig) -> CacheConfig {
+        if config.dirty_scan_interval < MIN_DIRTY_SCAN_INTERVAL {
+            config.dirty_scan_interval = MIN_DIRTY_SCAN_INTERVAL;
+        }
+        config
     }
 
     pub fn config(&self) -> &CacheConfig {

@@ -210,6 +210,19 @@ fn new_rejects_zero_temp_slot_limit() {
 }
 
 #[test]
+fn new_clamps_dirty_scan_interval_to_minimum_100ms() {
+    let mut config = test_config(32);
+    config.dirty_scan_interval = Duration::from_millis(20);
+
+    let cache = Cache::new(config, MockAtIo::default()).unwrap();
+
+    assert_eq!(
+        cache.config().dirty_scan_interval,
+        Duration::from_millis(100)
+    );
+}
+
+#[test]
 fn read_right_block_rejects_misaligned_offset() {
     let cache = Cache::new(test_config(32), MockAtIo::default()).unwrap();
     let mut buffer = [0u8; 32];

@@ -170,7 +170,7 @@ worker 只做后台脏数据推进，不做前台命中路径。
 
 当前实现口径是：
 
-- worker 按 `dirty_scan_interval` 周期起一轮
+- worker 按 `dirty_scan_interval` 周期起一轮，且最小归一化到 `100ms`
 - `temp_slots` 个 worker 线程共享同一套 temp 预算
 - 每一轮先发已经存在的 temp
 - 可删的 retired temp 由独立 delete 收尾

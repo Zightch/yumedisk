@@ -44,6 +44,7 @@ BackendRust
 - [使用模型](./usage-model.md)
 - [缓存策略](./cache-strategy.md)
 - [逻辑策略](./logic-policies.md)
+- [性能指标](./perf.md)
 
 ## 当前固定口径
 

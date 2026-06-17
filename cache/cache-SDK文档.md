@@ -11,6 +11,18 @@
 
 不再展开内部模块细节、状态机实现细枝末节和历史方案过程。
 
+## 目录
+
+- `1. 定位`
+- `2. crate 根公开面`
+- `3. 公开接口表`
+- `4. 参数表`
+- `5. 取值表`
+- `6. 核心逻辑`
+- `7. 常见踩坑`
+- `8. 测试座子说明`
+- `9. 一句话结论`
+
 ## 1. 定位
 
 `cache` 是一个独立 Rust crate，目标是在左侧“任意字节范围 I/O”和右侧“固定块 I/O”之间插入一层块缓存。
@@ -132,7 +144,7 @@ pub struct CacheConfig {
 | `fifo_capacity_blocks` | `usize` | FIFO resident 容量 |
 | `lru_capacity_blocks` | `usize` | LRU resident 容量 |
 | `block_size_bytes` | `u32` | 逻辑块大小 |
-| `dirty_scan_interval` | `Duration` | 后台扫描间隔 |
+| `dirty_scan_interval` | `Duration` | 后台扫描间隔，最小按 `100ms` 归一化 |
 | `temp_backend` | `TempBackendKind` | temp backend 类型 |
 | `temp_slots` | `usize` | temp slot 上限 |
 | `temp_dir` | `PathBuf` | `File` backend 下的 temp 根目录 |
@@ -173,7 +185,7 @@ pub struct CacheConfig {
 | `fifo_capacity_blocks` | `> 0` |
 | `lru_capacity_blocks` | `> 0` |
 | `block_size_bytes` | `> 0`，当前建议起点可先用 `32 KiB` |
-| `dirty_scan_interval` | 可为 `0`，但实现里会按 `1ms` 处理，不会停 worker |
+| `dirty_scan_interval` | 小于 `100ms` 会统一按 `100ms` 归一化，不再接受更小的实际值 |
 | `temp_slots` | `> 0`，实际接入建议至少 `2` |
 | `temp_dir` | `File` backend 下要求目录可写；`Memory` backend 下不参与真实 I/O |
 

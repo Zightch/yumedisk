@@ -1,6 +1,5 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use super::Cache;
 use super::state::{
@@ -66,7 +65,7 @@ impl<R: AtIo + 'static> Cache<R> {
         #[cfg(any(test, feature = "test-hooks"))] hooks: TestHooks,
         #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: TempConcurrencyRecorder,
     ) {
-        let wait_duration = Self::worker_wait_duration(config.dirty_scan_interval);
+        let wait_duration = config.dirty_scan_interval;
         let mut scan_due = false;
 
         loop {
@@ -150,15 +149,6 @@ impl<R: AtIo + 'static> Cache<R> {
             }
         }
     }
-
-    fn worker_wait_duration(interval: Duration) -> Duration {
-        if interval.is_zero() {
-            Duration::from_millis(1)
-        } else {
-            interval
-        }
-    }
-
     fn select_worker_action(
         config: &CacheConfig,
         layout: &BlockLayout,
