@@ -59,4 +59,4 @@ BackendRust
 - clean eviction 直接丢弃，不进入 temp
 - `spilled_dirty(Alive)` 再次被前台碰到时，允许直接从 `temp` 取数；`read miss` 不安装 resident，`write miss` 会从 `temp` 取完整块后安装 resident 再 patch
 - miss 需要 dirty eviction 且 temp 已满时，前台请求必须阻塞
-- `temp` 问题已收口，当前剩余主问题是 `cold-chain` 读写，重点是顺序 `cold write`
+- 后续性能回归见 [性能指标](./perf.md)

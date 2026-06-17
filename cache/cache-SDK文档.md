@@ -39,7 +39,7 @@
 
 当前 `temp` 问题已经按 `temp v3` 收口。
 
-当前剩余主问题不是 temp，而是 `cold-chain` 读写，重点在 `cold write miss`。
+更细的性能回归口径见 [性能指标](../docs/projects/cache/perf.md)。
 
 ## 2. crate 根公开面
 
@@ -261,18 +261,20 @@ pub struct CacheConfig {
   - 可作为 `spilled_dirty` 的权威数据源
 - `DeadPendingDelete`：
   - 远端 ACK 之后进入
+  - 立即释放 `Alive temp` slot
   - 新请求不再命中它
   - 已经在死亡前进入读路径的请求允许继续完成
 - delete：
-  - 由 worker 独立收尾
+  - 不占 `temp_slots`
+  - 由 worker 在旧 reader 清空后收尾
 
 ### 6.5 worker 逻辑
 
 worker 当前做三类事：
 
 1. flush 已有 temp
-2. 为 resident dirty 建 snapshot temp
-3. 删除 retired temp
+2. 删除 retired temp
+3. 为 resident dirty 建 snapshot temp
 
 调度优先级固定为：
 
@@ -280,16 +282,9 @@ worker 当前做三类事：
 2. 再 delete 可删 retired temp
 3. 最后才为 resident dirty 新建 snapshot
 
-### 6.6 当前剩余问题
+### 6.6 后续性能回归
 
-temp 相关问题当前已经不是主问题。
-
-当前剩余最重要的问题是 `cold-chain`：
-
-- 顺序 cold read / cold write miss 还没有单独旁路
-- 其中重点在写：
-  - cold write miss 仍可能走 `read-before-write`
-  - partial sequential write 还没有按整块累计覆盖的收敛链
+更细的回归口径见 [docs/projects/cache/perf.md](../docs/projects/cache/perf.md)。
 
 ## 7. 常见踩坑
 
@@ -315,9 +310,8 @@ temp 相关问题当前已经不是主问题。
 
 ### 7.4 当前性能相关坑
 
-- 当前 hot path 已经基本健康，不建议为了解 cold write 去重写 resident 主链。
-- 当前最容易打坏性能的不是 temp，而是 cold write miss 的 `read-before-write`。
-- 只看单次请求是不是整块，不足以解决顺序写问题；真正要看的是整块累计覆盖。
+- 当前 hot path 已经基本健康。
+- 更细的性能回归口径见 [docs/projects/cache/perf.md](../docs/projects/cache/perf.md)。
 
 ## 8. 测试座子说明
 
@@ -379,11 +373,7 @@ temp 相关问题当前已经不是主问题。
 - 多飞 temp flush
 - 性能基线回归
 
-当前后续最值得补强的测试方向是：
-
-- cold-chain write miss
-- full-block cold write bypass
-- partial sequential write 累计覆盖
+当前后续最值得补强的是连续读写性能回归。
 
 ## 9. 一句话结论
 
@@ -391,4 +381,4 @@ temp 相关问题当前已经不是主问题。
 
 - hot path 和 temp miss 重入语义已收口
 - temp v3 已经解决短窗口一致性问题
-- 后续主优化方向不再是 temp，而是 `cold-chain`，重点是 `cold write`
+- 后续性能回归见 [docs/projects/cache/perf.md](../docs/projects/cache/perf.md)

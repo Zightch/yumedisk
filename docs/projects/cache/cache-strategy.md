@@ -106,8 +106,7 @@ resident 只维护两条队列：
 当前还要明确一条边界：
 
 - `temp hit` 语义已经收口
-- 但非 temp 命中的 cold write miss 还没有单独的 `cold-chain`
-- 因此顺序 cold write 当前仍可能表现为 `read-before-write`
+- 非 temp 命中的写 miss 仍按普通完整块视图处理
 
 ## 淘汰策略
 
@@ -148,20 +147,13 @@ flush 的目的，是把 dirty 数据逐步推向远端；它本身不负责自�
 - 同一块同一时刻只允许一个 resident-temp flush snapshot
 - snapshot 发送期间，这块后续新写仍然只改 resident
 - temp 成功落盘之后，才能清这次 snapshot 覆盖到的脏位
-- flush 成功后删 temp；失败后保留 temp 并进入重试
-- worker 每轮先发送已有 temp，再决定是否为 resident dirty 新建 snapshot
+- flush 成功后 temp 进入 `DeadPendingDelete`，立即释放 slot，但物理删除要等旧 reader 清空
+- flush 失败后保留 `Alive` temp 并进入重试
+- worker 每轮按“flush 已有 `Alive` temp -> delete 可删 retired temp -> 为 resident dirty 新建 snapshot”的顺序推进
 - temp 主要服务 writeback staging；但对 `spilled_dirty(Alive)` 的 resident miss，前台允许临时从 temp 取数
 
 这套规则的重点，是把“正在发送的数据”和“resident 上后续新写的数据”分开管理。
 
-## 当前剩余问题：cold-chain
+## 后续性能回归
 
-当前 temp 问题已经解决，后续策略重点转到 `cold-chain`。
-
-现状是：
-
-- hot path 和 temp miss 重入路径已经有明确语义
-- 顺序 cold read / cold write miss 还没有单独分流
-- 其中优先级最高的是写：
-  - full-block cold write 仍应继续收成不经 remote read 的路径
-  - partial sequential write 仍需要按整块累计覆盖，而不是只看单次请求是不是整块
+更细的性能回归口径见 [性能指标](./perf.md)。

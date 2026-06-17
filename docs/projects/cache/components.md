@@ -173,7 +173,7 @@ worker 只做后台脏数据推进，不做前台命中路径。
 - worker 按 `dirty_scan_interval` 周期起一轮，且最小归一化到 `100ms`
 - `temp_slots` 个 worker 线程共享同一套 temp 预算
 - 每一轮先发已经存在的 temp
-- 可删的 retired temp 由独立 delete 收尾
+- 可删的 retired temp 在已有 temp flush 之后由 delete 收尾，delete 不占 `temp_slots`
 - 没有现成 temp 可发时，才为 resident dirty 新建 snapshot
 
 它不负责：
@@ -183,11 +183,6 @@ worker 只做后台脏数据推进，不做前台命中路径。
 - 普通写命中
 - 主动淘汰 clean 块
 
-## 当前剩余主问题
+## 后续性能回归
 
-`temp v3` 之后，这层当前剩余的主问题已经不是 temp 一致性，而是 `cold-chain`：
-
-- 顺序 cold read / cold write miss 仍主要走 resident 主链
-- 其中最需要优先处理的是写：
-  - cold write miss 仍存在 `read-before-write`
-  - 顺序写还缺少按块累计覆盖的收敛链
+更细的性能回归口径见 [性能指标](./perf.md)。

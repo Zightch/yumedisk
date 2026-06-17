@@ -42,10 +42,12 @@ temp 只服务于缓存内部，不对外暴露协议语义。
 这意味着：
 
 - 同一块始终复用同一个 temp 文件
-- `temp_slots` 当前分别约束：
-  - authoritative `Alive temp` 数
-  - 计入 slot 的 in-flight temp 操作数
-- `DeadPendingDelete` 和 `temp.delete` 收尾不再占 slot
+- `temp_slots` 当前约束两类预算：
+  - `Alive` temp 数，包括 `spilled_dirty` 和 `resident_temp`
+  - 计入 slot 的 in-flight temp 操作，即 snapshot write 和 flush
+- `DeadPendingDelete` 一成立就从 `Alive` 预算移出
+- `temp.delete` 只做物理收尾，不参与 `temp_slots` 准入
+- 前台 `spilled_dirty` reader token 不参与 `temp_slots` 准入
 
 `memory` backend 下没有真实 temp 文件，但仍沿用同一套块索引和 slot 语义。
 
@@ -69,6 +71,12 @@ temp 上限当前按 slot 控制，不按总字节数控制。
 
 建议始终把 temp 看成一种离散 slot 资源，而不是连续容量池。
 
+当前 `active_temp_ops` 不等于 slot 占用数：
+
+- `SnapshotWrite` 和 `Flush` 计入 slot
+- `Delete` 不计入 slot
+- `DeadPendingDelete` 仍可能等待旧 reader 或 delete 收尾，但不再占用新的写回推进预算
+
 ## 背压和排队策略
 
 这版不做全局冻结，只对“需要新资源才能继续”的请求施加背压。
@@ -84,49 +92,57 @@ temp 上限当前按 slot 控制，不按总字节数控制。
 - miss 需要 dirty eviction，且 temp 已满
   - 在远端拉块前阻塞
 
-如果 cache 和 temp 都已经顶满，后续凡是还需要新 resident 或新 temp 的请求，都必须排队等待。
+这里的“temp 已满”按 `Alive temp` 预算判断。若 slot 计数内的 snapshot write / flush 已经满载，请求也会等待状态变化后重新判定。
 
 当前独立 `cache/` crate 的实现口径是：
 
 - 只有真正卡在 `dirty victim + temp 满` 的 miss 会进入等待
 - `read hit` / `write hit` 不会因为别的 miss 在排队而被连带阻塞
-- temp slot 释放后，等待中的 miss 会被唤醒并重新判定状态
+- `DeadPendingDelete` 释放 slot 后，等待中的 miss 可以被唤醒并重新判定状态
+- 物理 delete 完成不是释放 slot 的前置条件
 - 如果缓存正在停止，等待中的 miss 会直接退出
 
-## 周期扫描优先级
+## worker 调度优先级
 
-周期扫描和前台 dirty eviction 冲突时，优先级固定为：
+worker 只在周期 tick 或强制 flush 请求后做一轮后台推进。
 
-1. 先推进已经存在的 temp
-2. 最后才轮到 resident dirty 的新一轮周期扫描
+当前动作选择顺序固定为：
 
-当前独立 `cache/` crate 的实现口径进一步收为：
+1. 先 flush 已经存在的 `Alive` temp
+2. 再 delete 已经退休且可删除的 temp
+3. 最后才为 resident dirty 新建 snapshot temp
 
-- worker 只在周期 tick 时起一轮后台处理
-- 一轮处理里，先 flush 已经存在的 temp
-- 只有当前没有可发送 temp 时，才会为 resident dirty 新建 snapshot
+其中：
+
+- flush 只选择 `Alive` 的 `spilled_dirty` 或 `resident_temp`
+- delete 只选择 `DeadPendingDelete` 且没有旧 reader / active op 的 temp
+- resident dirty snapshot 会同时受 `Alive temp` 预算和 slot 计数内 in-flight 操作限制
 
 这条规则的目的，是避免周期扫描长期抢占 temp slot，导致前台 miss 无法推进。
 
-进一步说：
-
-- 如果后续已经有前台 miss 在等待 temp slot
-  - 周期扫描不再为 resident dirty 新建 snapshot
-- 但 worker 仍然应该继续发送已经存在的 temp、resident-temp snapshot 和 retry 项
+如果已经有前台 miss 在等待 dirty eviction temp slot，worker 不再为 resident dirty 新建 snapshot；但仍会继续 flush 已经存在的 temp，并清理由 `DeadPendingDelete` 进入的 retired temp。
 
 ## temp 占用策略
 
-同一块 temp 在同一时刻只允许一个 temp 操作占用。
+同一块 temp 的后台操作由 `active_temp_ops` 串行化。
 
-当前实现里，temp 主要被两类路径占用：
+当前实现里，`active_temp_ops` 主要覆盖三类 worker / snapshot 动作：
 
-- worker flush 已有 temp
-- 前台/后台 snapshot write
+- snapshot write
+- worker flush
+- retired temp delete
 
-只要某个块的 temp 正在被其中一条路径使用：
+其中需要区分两条前台语义：
 
-- 另一条路径不能并发推进同一个块的 temp 操作
-- 相关请求先等待当前 temp 操作完成，再重新判定状态
+- snapshot write 期间，temp 内容尚未形成权威副本，同块前台请求等待状态变化后重新判定
+- worker flush 期间，`spilled_dirty(Alive)` 仍然允许前台 read miss / write miss 通过 reader token 从 temp 取数
+- delete 只在 `DeadPendingDelete` 且 reader token 清空后执行
+
+reader token 只保护正在进行的前台 temp read：
+
+- token 在锁内登记，temp read 在锁外执行
+- 读完到前台私有 buffer 后释放 token
+- delete 必须等 `DeadPendingDelete` 且 reader token 清空后才能执行
 
 当前前台会在 `spilled_dirty(Alive)` 分支里直接从 temp 读取：
 
@@ -138,8 +154,10 @@ temp 上限当前按 slot 控制，不按总字节数控制。
   - 安装 resident
   - 再 patch
 - 一旦远端 ACK，对应 temp 进入 `DeadPendingDelete`
+  - 立即释放 `Alive temp` slot
   - 新请求不再命中它
   - 已经在死亡前进入读路径的请求允许继续完成
+  - 物理删除由 worker 在 reader 清空后收尾
 
 ## resident temp snapshot 策略
 
@@ -200,13 +218,6 @@ dirty bit 不能在“准备 flush”时就清掉。
 
 所以这版缓存的目标是“尽快同步”，不是“写返回即远端持久化”。
 
-## 当前剩余性能焦点
+## 后续性能回归
 
-当前 temp 语义已经不是主问题。
-
-剩余最值得继续收的是 `cold-chain`：
-
-- 顺序 cold read / cold write miss 目前还没有单独旁路
-- 其中优先级最高的是写：
-  - full-block cold write 仍可能走 `read-before-write`
-  - partial sequential write 仍缺少按整块累计覆盖的收敛链
+更细的性能回归口径见 [性能指标](./perf.md)。

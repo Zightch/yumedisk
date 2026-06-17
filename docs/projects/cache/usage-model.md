@@ -70,16 +70,9 @@
 - partial write 仍然可以对外暴露
 - 但缓存内部必须先得到完整块，再生成规范块状态
 
-## 当前剩余问题
+## 后续性能回归
 
-temp 相关的一致性与 miss 重入问题当前已经按 `temp v3` 收口。
-
-当前尚未单独实现的是 `cold-chain` 旁路：
-
-- 顺序 cold read / cold write miss 仍主要走 resident 主链
-- 其中重点在写：
-  - 非 temp 命中的 cold write miss 当前仍然会先 remote read 整块，再 patch
-  - 顺序 full-block / 累积覆盖写还没有独立的绕行链
+更细的性能回归口径见 [性能指标](./perf.md)。
 
 ## 与 `BackendRust` 的配合
 
