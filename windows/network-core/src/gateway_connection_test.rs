@@ -1,0 +1,466 @@
+use super::GatewayConnection;
+use crate::network::ClientOperationCode;
+use crate::network::FLAG_NOTICE;
+use crate::network::FLAG_RESPONSE;
+use crate::network::PROTOCOL_VERSION;
+use crate::network::ProtocolHeader;
+use crate::network::ProtocolStatusCode;
+use crate::network::SessionCloseNotice;
+use crate::network::TransportEndpoint;
+use crate::network::expect_client_hello;
+use crate::network::transport_client::MAX_FRAME_PAYLOAD_BYTES;
+use crate::network::transport_client::read_frame_into;
+use crate::network::transport_client::write_frame;
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+#[test]
+fn gateway_connection_allows_multiple_sessions_without_persisting_authorized_phase() {
+    let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+
+    connection.begin_auth().expect("first auth should begin");
+    connection.finish_auth().expect("first auth should finish");
+    assert_eq!(connection.phase_name(), "idle");
+
+    connection
+        .begin_session_open()
+        .expect("first open should begin");
+    connection
+        .finish_session_open(101)
+        .expect("first open should finish");
+
+    connection
+        .begin_auth()
+        .expect("second auth should begin even with an active session");
+    connection.finish_auth().expect("second auth should finish");
+    connection
+        .begin_session_open()
+        .expect("second open should begin");
+    connection
+        .finish_session_open(202)
+        .expect("second open should finish");
+
+    assert_eq!(connection.phase_name(), "idle");
+    assert!(connection.is_session_active(101));
+    assert!(connection.is_session_active(202));
+
+    connection.clear_session(101);
+
+    assert!(!connection.is_session_active(101));
+    assert!(connection.is_session_active(202));
+}
+
+#[test]
+fn gateway_connection_only_becomes_idle_closeable_after_sessions_and_grants_clear() {
+    let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+
+    assert!(connection.should_close_after_session_close());
+
+    connection.begin_auth().expect("auth should begin");
+    assert!(!connection.should_close_after_session_close());
+    connection.fail_auth();
+    assert!(connection.should_close_after_session_close());
+
+    connection
+        .register_auth_grant(31, "A1b2C3d4E5f6G7h8".to_string())
+        .expect("grant should register");
+    assert_eq!(connection.auth_grant_count(), 1);
+    assert!(!connection.should_close_after_session_close());
+    assert!(connection.consume_auth_grant(31));
+    assert!(connection.should_close_after_session_close());
+
+    connection
+        .begin_session_open()
+        .expect("session open should begin");
+    assert!(!connection.should_close_after_session_close());
+    connection.fail_session_open();
+    assert!(connection.should_close_after_session_close());
+
+    connection
+        .begin_session_open()
+        .expect("second session open should begin");
+    connection
+        .finish_session_open(501)
+        .expect("second session open should finish");
+    assert!(!connection.should_close_after_session_close());
+    connection.clear_session(501);
+    assert!(connection.should_close_after_session_close());
+}
+
+#[test]
+fn gateway_connection_pairs_responses_by_request_id_under_concurrency() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local_addr should succeed");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+
+        let first = read_frame_into(&mut stream, &mut buffer)
+            .expect("read first request should succeed")
+            .to_vec();
+        let second = read_frame_into(&mut stream, &mut buffer)
+            .expect("read second request should succeed")
+            .to_vec();
+
+        let first_header =
+            crate::network::parse_request_header(&first).expect("parse first header");
+        let second_header =
+            crate::network::parse_request_header(&second).expect("parse second header");
+
+        let second_response = ProtocolHeader {
+            protocol_version: PROTOCOL_VERSION,
+            header_len: crate::network::HEADER_SIZE as u8,
+            op_code: second_header.op_code,
+            flags: FLAG_RESPONSE,
+            status_code: ProtocolStatusCode::Ok,
+            reserved: 0,
+            request_id: second_header.request_id,
+            session_id: second_header.session_id,
+        }
+        .encode(b"second");
+        write_frame(&mut stream, &second_response).expect("write second response should succeed");
+
+        let first_response = ProtocolHeader {
+            protocol_version: PROTOCOL_VERSION,
+            header_len: crate::network::HEADER_SIZE as u8,
+            op_code: first_header.op_code,
+            flags: FLAG_RESPONSE,
+            status_code: ProtocolStatusCode::Ok,
+            reserved: 0,
+            request_id: first_header.request_id,
+            session_id: first_header.session_id,
+        }
+        .encode(b"first");
+        write_frame(&mut stream, &first_response).expect("write first response should succeed");
+    });
+
+    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    connection.connect().expect("connect should succeed");
+
+    let request_one = ProtocolHeader::new_request(ClientOperationCode::ConnHeartbeat, 1, 0)
+        .expect("request one header")
+        .encode(&[]);
+    let request_two = ProtocolHeader::new_request(ClientOperationCode::SessionDescribe, 2, 7)
+        .expect("request two header")
+        .encode(&[]);
+
+    let future_one = connection
+        .send_request(request_one)
+        .expect("request one send should succeed");
+    let future_two = connection
+        .send_request(request_two)
+        .expect("request two send should succeed");
+
+    let response_two = future_two.recv().expect("response two should succeed");
+    let response_one = future_one.recv().expect("response one should succeed");
+
+    assert_eq!(&response_two[crate::network::HEADER_SIZE..], b"second");
+    assert_eq!(&response_one[crate::network::HEADER_SIZE..], b"first");
+    assert_eq!(connection.pending_request_count(), 0);
+
+    connection.close().expect("close should succeed");
+    server.join().expect("server thread should join");
+}
+
+#[test]
+fn gateway_connection_fails_all_pending_when_transport_breaks() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local_addr should succeed");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        drop(stream);
+    });
+
+    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    connection.connect().expect("connect should succeed");
+
+    let request = ProtocolHeader::new_request(ClientOperationCode::ConnHeartbeat, 1, 0)
+        .expect("request header")
+        .encode(&[]);
+    let future = connection
+        .send_request(request)
+        .expect("send should succeed");
+
+    let error = future.recv().expect_err("pending request should fail");
+    assert_eq!(error.to_string(), "session-unavailable");
+    assert_eq!(connection.pending_request_count(), 0);
+    assert_eq!(connection.phase_name(), "idle");
+
+    server.join().expect("server thread should join");
+}
+
+#[test]
+fn gateway_connection_allocates_non_zero_request_ids() {
+    let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+    assert_eq!(connection.allocate_request_id(), 1);
+    assert_eq!(connection.allocate_request_id(), 2);
+    assert_eq!(connection.allocate_request_id(), 3);
+}
+
+#[test]
+fn gateway_connection_rejects_duplicate_in_flight_request_id() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local_addr should succeed");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        thread::sleep(std::time::Duration::from_millis(200));
+    });
+
+    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    connection.connect().expect("connect should succeed");
+
+    let request = ProtocolHeader::new_request(ClientOperationCode::ConnHeartbeat, 9, 0)
+        .expect("request header")
+        .encode(&[]);
+
+    let _first = connection
+        .send_request(request.clone())
+        .expect("first send should succeed");
+    let error = connection
+        .send_request(request)
+        .expect_err("duplicate request should fail");
+    assert_eq!(error.to_string(), "pending-request-conflict: 9");
+
+    let _ = connection.close();
+    server.join().expect("server thread should join");
+}
+
+#[test]
+fn gateway_connection_calls_disconnect_handler_when_transport_breaks() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local_addr should succeed");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        drop(stream);
+    });
+
+    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    let (disconnect_tx, disconnect_rx) = mpsc::channel();
+    connection.set_disconnect_handler(Some(Arc::new(move || {
+        let _ = disconnect_tx.send(());
+    })));
+    connection.connect().expect("connect should succeed");
+
+    disconnect_rx
+        .recv_timeout(Duration::from_millis(200))
+        .expect("disconnect handler should be called");
+
+    server.join().expect("server should join");
+}
+
+#[test]
+fn gateway_connection_sends_periodic_conn_heartbeat() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local_addr should succeed");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+        let request = read_frame_into(&mut stream, &mut buffer)
+            .expect("read heartbeat should succeed")
+            .to_vec();
+        let header =
+            crate::network::parse_request_header(&request).expect("parse heartbeat header");
+        assert_eq!(header.op_code, ClientOperationCode::ConnHeartbeat);
+        assert!(request[crate::network::HEADER_SIZE..].is_empty());
+
+        let response = ProtocolHeader {
+            protocol_version: PROTOCOL_VERSION,
+            header_len: crate::network::HEADER_SIZE as u8,
+            op_code: ClientOperationCode::ConnHeartbeat,
+            flags: FLAG_RESPONSE,
+            status_code: ProtocolStatusCode::Ok,
+            reserved: 0,
+            request_id: header.request_id,
+            session_id: 0,
+        }
+        .encode(&[]);
+        write_frame(&mut stream, &response).expect("write heartbeat response should succeed");
+    });
+
+    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    connection.connect().expect("connect should succeed");
+    thread::sleep(Duration::from_millis(120));
+    let _ = connection.close();
+
+    server.join().expect("server should join");
+}
+
+#[test]
+fn gateway_connection_disconnects_when_conn_heartbeat_times_out() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local_addr should succeed");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+        let request = read_frame_into(&mut stream, &mut buffer)
+            .expect("read heartbeat should succeed")
+            .to_vec();
+        let header =
+            crate::network::parse_request_header(&request).expect("parse heartbeat header");
+        assert_eq!(header.op_code, ClientOperationCode::ConnHeartbeat);
+        thread::sleep(Duration::from_millis(300));
+    });
+
+    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    let (disconnect_tx, disconnect_rx) = mpsc::channel();
+    connection.set_disconnect_handler(Some(Arc::new(move || {
+        let _ = disconnect_tx.send(());
+    })));
+    connection.connect().expect("connect should succeed");
+
+    disconnect_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("disconnect handler should fire after heartbeat timeout");
+    assert!(!connection.is_connected());
+
+    server.join().expect("server should join");
+}
+
+#[test]
+fn gateway_connection_emits_session_close_notice_and_clears_session() {
+    let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+    connection
+        .begin_session_open()
+        .expect("begin session open should succeed");
+    connection
+        .finish_session_open(77)
+        .expect("finish session open should succeed");
+    let (notice_tx, notice_rx) = mpsc::channel();
+    connection.set_session_notice_handler(Some(Arc::new(move |notice| {
+        let _ = notice_tx.send((notice.session_id, notice.reason_code));
+    })));
+
+    let payload = ProtocolHeader {
+        protocol_version: PROTOCOL_VERSION,
+        header_len: crate::network::HEADER_SIZE as u8,
+        op_code: ClientOperationCode::SessionCloseNotice,
+        flags: FLAG_NOTICE,
+        status_code: ProtocolStatusCode::Ok,
+        reserved: 0,
+        request_id: 0,
+        session_id: 77,
+    }
+    .encode(&1u16.to_be_bytes());
+    connection
+        .dispatch_response(payload)
+        .expect("notice dispatch should succeed");
+
+    assert_eq!(
+        notice_rx
+            .recv_timeout(Duration::from_millis(50))
+            .expect("notice handler should fire"),
+        (77, 1)
+    );
+    assert!(!connection.is_session_active(77));
+}
+
+#[test]
+fn gateway_connection_emits_session_data_changed_notice_without_clearing_session() {
+    let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+    connection
+        .begin_session_open()
+        .expect("begin session open should succeed");
+    connection
+        .finish_session_open(77)
+        .expect("finish session open should succeed");
+    let (notice_tx, notice_rx) = mpsc::channel();
+    connection.set_session_data_changed_handler(Some(Arc::new(move |notice| {
+        let _ = notice_tx.send(notice.session_id);
+    })));
+
+    let payload = ProtocolHeader {
+        protocol_version: PROTOCOL_VERSION,
+        header_len: crate::network::HEADER_SIZE as u8,
+        op_code: ClientOperationCode::SessionDataChangedNotice,
+        flags: FLAG_NOTICE,
+        status_code: ProtocolStatusCode::Ok,
+        reserved: 0,
+        request_id: 0,
+        session_id: 77,
+    }
+    .encode(&[]);
+    connection
+        .dispatch_response(payload)
+        .expect("notice dispatch should succeed");
+
+    assert_eq!(
+        notice_rx
+            .recv_timeout(Duration::from_millis(50))
+            .expect("data changed handler should fire"),
+        77
+    );
+    assert!(connection.is_session_active(77));
+}
+
+#[test]
+fn gateway_connection_sends_session_close_notice_without_pending_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local_addr should succeed");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+
+        loop {
+            let payload = read_frame_into(&mut stream, &mut buffer)
+                .expect("read frame should succeed")
+                .to_vec();
+            let header = crate::network::parse_header(&payload).expect("parse frame header");
+            match header.op_code {
+                ClientOperationCode::ConnHeartbeat => {
+                    let response = ProtocolHeader {
+                        protocol_version: PROTOCOL_VERSION,
+                        header_len: crate::network::HEADER_SIZE as u8,
+                        op_code: ClientOperationCode::ConnHeartbeat,
+                        flags: FLAG_RESPONSE,
+                        status_code: ProtocolStatusCode::Ok,
+                        reserved: 0,
+                        request_id: header.request_id,
+                        session_id: 0,
+                    }
+                    .encode(&[]);
+                    write_frame(&mut stream, &response)
+                        .expect("write heartbeat response should succeed");
+                }
+                ClientOperationCode::SessionCloseNotice => {
+                    assert_eq!(header.flags, FLAG_NOTICE);
+                    assert_eq!(header.request_id, 0);
+                    assert_eq!(header.session_id, 41);
+                    assert_eq!(&payload[crate::network::HEADER_SIZE..], &5u16.to_be_bytes());
+                    return;
+                }
+                other => panic!("unexpected op code: {other:?}"),
+            }
+        }
+    });
+
+    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    connection.connect().expect("connect should succeed");
+    connection
+        .send_session_close_notice(SessionCloseNotice {
+            session_id: 41,
+            reason_code: 5,
+        })
+        .expect("notice send should succeed");
+
+    assert_eq!(connection.pending_request_count(), 0);
+
+    server.join().expect("server should join");
+    let _ = connection.close();
+}
