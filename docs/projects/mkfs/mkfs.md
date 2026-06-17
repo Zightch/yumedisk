@@ -112,8 +112,7 @@ mkfs/
   - `read_at(offset, length)`
   - `write_at(offset, length)`
   - `fill_range(offset, length, value)`
-  - `grow(size_bytes)`
-  - `shrink(size_bytes)`
+  - `resize(size_bytes)`
   - `flush()`
 - `img_file`
   - `read_at(offset, length)`

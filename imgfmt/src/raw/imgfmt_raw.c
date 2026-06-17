@@ -77,8 +77,7 @@ img_status imgfmt_raw_file_open(img_io* host_io, img_file* raw_file)
     if ((host_io == NULL) || (raw_file == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    if ((host_io->size_bytes == 0U) ||
-        (host_io->read_at == NULL) ||
+    if ((host_io->read_at == NULL) ||
         (host_io->write_at == NULL) ||
         (host_io->fill_range == NULL) ||
         (host_io->flush == NULL)) {

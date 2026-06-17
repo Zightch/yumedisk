@@ -79,8 +79,7 @@
 - `read_at`
 - `write_at`
 - `fill_range`
-- `grow`
-- `shrink`
+- `resize`
 - `flush`
 - `close`
 
@@ -95,13 +94,17 @@
 - `has_create_size`
 - `create_size_bytes`
 
+其中：
+
+- `create_size_bytes` 是新建文件时的目标绝对大小
+- `create_size_bytes = 0` 合法，会创建 `0` 字节文件
+
 ### 3.4 函数
 
 - `img_io_read_at(io, offset, data, length)`
 - `img_io_write_at(io, offset, data, length)`
 - `img_io_fill_range(io, offset, length, value)`
-- `img_io_grow(io, size_bytes)`
-- `img_io_shrink(io, size_bytes)`
+- `img_io_resize(io, size_bytes)`
 - `img_io_flush(io)`
 - `img_io_close(io)`
 
@@ -143,6 +146,7 @@
 - 类型：`uint64_t`
 - 含义：当前宿主文件逻辑大小
 - 约束：当前合法访问区间固定为 `[0, size_bytes)`
+- 特例：`size_bytes == 0` 时，读写必须直接拒绝
 
 #### `value`
 
@@ -193,28 +197,18 @@
 
 任何越界访问都必须直接失败，不能偷偷扩容。
 
-### 6.3 扩容逻辑
+### 6.3 变更逻辑
 
-`grow(target_size)` 只做尾部扩容。
+`resize(target_size)` 只做尾部变更，目标值就是最终绝对大小。
 
 固定语义：
 
-- 不能缩到更小
 - 不能做中间插入
-- 不能替上层搬数据
-- 成功后 `size_bytes` 立即更新
-
-### 6.4 减容逻辑
-
-`shrink(target_size)` 只做尾部裁剪。
-
-固定语义：
-
-- 不能扩到更大
 - 不能做中间删除
-- 不询问上层是否允许丢弃
-- 成功后被裁掉的数据视为直接丢失
+- 不能替上层搬数据
+- 变大还是变小由 `img_io` 自己根据旧 `size_bytes` 判断
 - 成功后 `size_bytes` 立即更新
+- `target_size == 0` 合法，表示进入空文件状态
 
 ### 6.5 填充逻辑
 
@@ -231,10 +225,11 @@
 - 不要把 `img_io` 当成镜像格式层。
 - 不要让上层直接依赖右侧宿主文件细节。
 - 不要在 `write_at` 越界时自动扩容。
-- 不要把减容做成“帮上层保数据”的智能层。
-- 不要假设 `grow` 后新增区间一定已经被完整慢速填充。
-- 不要让 `size_bytes` 在 `grow/shrink` 成功后保持旧值。
+- 不要把变更做成“帮上层保数据”的智能层。
+- 不要假设 `resize` 后新增区间一定已经被完整慢速填充。
+- 不要让 `size_bytes` 在 `resize` 成功后保持旧值。
 - 不要把 `fill_range` 错收成“只能清零”。
+- 不要把 `size_bytes == 0` 当成可直接读写的正常文件。
 
 ## 8. 用法示意
 
@@ -250,7 +245,7 @@
 
 ```text
 程序自己的 file / imgfmt
-  -> 调用 img_io_read_at / write_at / grow / shrink / flush
+  -> 调用 img_io_read_at / write_at / resize / flush
   -> 程序自己的 img_io 实现
   -> 程序自己的宿主文件 API
 ```

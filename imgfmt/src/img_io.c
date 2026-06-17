@@ -4,6 +4,9 @@
 
 static img_status validate_access_range(uint64_t size_bytes, uint64_t offset, uint64_t length)
 {
+    if (size_bytes == 0U) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
     if (offset > size_bytes) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
@@ -55,20 +58,12 @@ img_status img_io_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8
     return io->fill_range(io, offset, length, value);
 }
 
-img_status img_io_grow(img_io* io, uint64_t size_bytes)
+img_status img_io_resize(img_io* io, uint64_t size_bytes)
 {
-    if ((io == NULL) || (io->grow == NULL)) {
+    if ((io == NULL) || (io->resize == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    return io->grow(io, size_bytes);
-}
-
-img_status img_io_shrink(img_io* io, uint64_t size_bytes)
-{
-    if ((io == NULL) || (io->shrink == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    return io->shrink(io, size_bytes);
+    return io->resize(io, size_bytes);
 }
 
 img_status img_io_flush(img_io* io)

@@ -4,6 +4,9 @@
 
 static img_status validate_access_range(uint64_t size_bytes, uint64_t offset, uint64_t length)
 {
+    if (size_bytes == 0U) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
     if (offset > size_bytes) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
