@@ -37,12 +37,18 @@ endfunction()
 
 set(
     IMG_FORMAT_PUBLIC_HEADERS
-    include/img-format/imgfmt_stub.h
+    include/img-format/img_api.h
+    include/img-format/img_status.h
+    include/img-format/img_io.h
+    include/img-format/img_file.h
+    include/img-format/imgfmt_raw.h
 )
 
 set(
     IMG_FORMAT_SOURCES
-    src/imgfmt_stub.c
+    src/img_io.c
+    src/img_file.c
+    src/raw/imgfmt_raw.c
 )
 
 function(img_format_configure_target target)

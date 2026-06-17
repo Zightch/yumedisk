@@ -1,10 +1,8 @@
 add_library(
     mkfs-backend
     STATIC
-    io/io.c
     io/stdio_file.c
     status.c
-    file/file.c
     file/raw/raw.c
 )
 
@@ -26,3 +24,9 @@ set_target_properties(
 )
 
 mkfs_apply_common_settings(mkfs-backend)
+
+target_link_libraries(
+    mkfs-backend
+    PUBLIC
+    img-format-static
+)
