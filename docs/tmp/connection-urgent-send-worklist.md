@@ -52,7 +52,7 @@
 - 不做 heartbeat 合并、覆盖发送或单槽位去重
 - 不重写服务端 `read -> handle -> write` 串行 runtime
 - 不顺手引入多级优先级调度器
-- 不在这轮同时把 `client->gateway` 和 `gateway->storer` 两跳都重构完
+- 不在这轮重写 `gateway->storer` 整条链路的全部控制面调度
 
 ## 4. 接口口径
 
@@ -124,6 +124,8 @@
 - `SessionDescribe` request
 - `SessionDescribe` response
 - `SessionCloseNotice`
+- `LinkHeartbeat` request
+- `LinkHeartbeat` response
 
 本轮明确不进入 urgent 的帧：
 
@@ -154,6 +156,7 @@
 
 - 心跳请求可能因为普通队列积压而迟迟没有发送机会
 - 接受侧就算及时读到控制请求，控制响应也可能因为发送侧繁忙而迟迟发不出去
+- gateway-storer 侧的 `LinkHeartbeat` 也存在同类风险
 - `SessionCloseNotice` 如果跟在大量普通读写后排队，会把“session 已失效”的事实传播拖得很晚
 - 这会形成“本地已关闭、对端未感知、旧请求还在队列里拖尾”的不干净状态
 
@@ -403,6 +406,7 @@ urgent 的合法性必须在发送边界集中校验。
 目标文件优先看：
 
 - `windows/network-core/src/gateway_connection.rs`
+- `server/internal/gateway/storer/rpc_client.go`
 
 工作内容：
 
@@ -410,6 +414,8 @@ urgent 的合法性必须在发送边界集中校验。
 - 如有连接层内部生成的控制响应路径，也切到 `send_urgent_control(payload)`
 - 认证、会话建立这组控制请求统一改走 urgent
 - `SessionCloseNotice` 改走 urgent
+- gateway-storer 侧的 `LinkHeartbeat` request 改走 `send_urgent_control(payload)`
+- gateway-storer 侧收到 `LinkHeartbeat` 后生成的 response 也改走 `send_urgent_control(payload)`
 
 这里要避免出现：
 
@@ -451,7 +457,7 @@ urgent 的合法性必须在发送边界集中校验。
 - 当前 frame 正在发送时，urgent 不会破坏半帧语义
 - `send_urgent_control(payload)` 允许合法控制帧进入 urgent
 - `send_urgent_control(payload)` 拒绝普通 `ReadAt/WriteAt`
-- `AuthStart/AuthFinish/SessionOpen/SessionDescribe/ConnHeartbeat/SessionCloseNotice` 均命中 urgent 闸口
+- `AuthStart/AuthFinish/SessionOpen/SessionDescribe/ConnHeartbeat/SessionCloseNotice/LinkHeartbeat` 均命中 urgent 闸口
 - 连接关闭时，urgent 和 normal 都能正确停止
 - `SessionCloseNotice` 发出后，新同 session `ReadAt/WriteAt` 被本地拒绝
 - 如果首版实现支持清理未发出旧帧，则验证这些旧帧被本地失败返回
@@ -459,7 +465,7 @@ urgent 的合法性必须在发送边界集中校验。
 如果时间允许，再补一类更贴近真实退化的测试：
 
 - normal 队列先堆积大量普通业务帧
-- 再发 `ConnHeartbeat` 或 `SessionCloseNotice`
+- 再发 `ConnHeartbeat`、`LinkHeartbeat` 或 `SessionCloseNotice`
 - 验证控制帧先于后续普通帧发出
 
 ## 12. 验收标准
@@ -472,6 +478,7 @@ urgent 的合法性必须在发送边界集中校验。
 - 新增 `send_urgent_control(payload)`
 - 控制帧可以稳定绕过普通排队饥饿
 - `SessionCloseNotice` 不再被前面的大量普通读写长期拖住
+- `LinkHeartbeat` 不再被 gateway-storer 普通业务排队长期拖住
 - 同 session 在 close 后不会继续接收新的普通读写入队
 - heartbeat 在这一版保持原样逐帧处理，不引入新的合并/覆盖语义
 
@@ -494,8 +501,9 @@ urgent 的合法性必须在发送边界集中校验。
 1. 先改 `transport_client` 的双队列和 writer 选择逻辑
 2. 再补 `send_urgent_control(payload)` 和其内部闸口
 3. 再切 `gateway_connection` 的控制帧调用点
-4. 再补 `SessionCloseNotice` 后的本地 session 约束
-5. 最后补回归测试
+4. 再切 `gateway-storer` 侧 `LinkHeartbeat` 的控制帧调用点
+5. 再补 `SessionCloseNotice` 后的本地 session 约束
+6. 最后补回归测试
 
 不要反过来从高层调用点先改一堆开关，再回头补发送层能力。
 
@@ -503,7 +511,6 @@ urgent 的合法性必须在发送边界集中校验。
 
 这轮做完后，下一阶段才考虑：
 
-- 是否把同样的 urgent 控制发送复用到 `gateway -> storer`
 - 是否给 `SessionCloseNotice` 补更彻底的“同 session 未发出旧帧清除”
 - 是否处理服务端接收侧/处理侧对控制帧的 fast-path
 

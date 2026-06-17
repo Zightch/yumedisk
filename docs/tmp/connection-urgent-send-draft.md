@@ -31,14 +31,16 @@
 
 - `windows/network-core/src/transport_client.rs`
 - `windows/network-core/src/gateway_connection.rs`
+- `server/internal/gateway/storer/rpc_client.go`
 
 也就是：
 
-- 客户端到 gateway 这一跳
+- `client -> gateway` 这一跳
 - `ConnHeartbeat`、认证、会话建立这一类控制帧的发送优先级
 - 接受侧对控制帧响应时的发送优先级
-
-`gateway -> storer` 这一跳可以复用同样思路，但不作为这一版的直接落地范围。
+- `gateway -> storer` 这一跳
+- `LinkHeartbeat` 与 `SessionCloseNotice` 这类控制帧的发送优先级
+- 接受侧对 `LinkHeartbeat` 响应时的发送优先级
 
 ## 2. 目标
 
@@ -136,8 +138,8 @@ writer loop 的发送顺序固定为：
 - `SessionDescribe` request
 - `SessionDescribe` response
 - `SessionCloseNotice`
-- 后续若复用到 gateway-storer，则包含 `LinkHeartbeat` request
-- 后续若复用到 gateway-storer，则包含 `LinkHeartbeat` response
+- `LinkHeartbeat` request
+- `LinkHeartbeat` response
 
 首版不建议把以下内容放进 `urgent queue`：
 
@@ -344,13 +346,15 @@ transport 帧颗粒语义不能变，因此需要明确：
 
 建议把这一版压成一个很窄的 P0：
 
-### P0. 客户端连接层控制帧优先发送
+### P0. 连接层控制帧优先发送
 
 - `TransportClient` 从单普通队列改成 `urgent + normal`
 - writer loop 固定先取 `urgent`
 - `GatewayConnection` 的 `ConnHeartbeat`、认证、会话建立 request 改走 urgent 发送
 - 接受侧生成的 `ConnHeartbeat`、认证、会话建立 response 也必须走 urgent 发送
 - `SessionCloseNotice` 改走 urgent 发送
+- gateway-storer 侧 `LinkHeartbeat` request 改走 urgent 发送
+- 接受侧生成的 `LinkHeartbeat` response 也必须走 urgent 发送
 - session 进入 `closing` 后，不再接受新的同 session `ReadAt` / `WriteAt`
 - 其他现有请求路径保持不变
 
@@ -363,19 +367,18 @@ transport 帧颗粒语义不能变，因此需要明确：
 - 有业务排队时，控制响应也能在当前 frame 后优先发出
 - 当前正在发送 frame 时，控制帧不会破坏半帧语义
 - `AuthStart/AuthFinish/SessionOpen/SessionDescribe` 均命中 urgent 分类
+- `LinkHeartbeat` request/response 命中 urgent 分类
 - `SessionCloseNotice` 命中 urgent 分类
 - `SessionCloseNotice` 入队后，同 session 新读写被本地拒绝
 - 如实现支持按 session 清队，则验证同 session 未发出业务帧被本地失败返回
 - 连接关闭时，两类队列都能正确退出
 - `pending_request` 行为不受影响
 
-### P2. 再评估是否向 gateway->storer 复用
+### P2. 再评估是否把 gateway-storer 的普通控制面也一并收进 urgent
 
-如果客户端这一跳验证稳定，再考虑把同样的控制优先发送模型移到：
+这一版先明确把 `LinkHeartbeat` 收进 urgent。
 
-- gateway 到 storer 的 link heartbeat
-
-但这应作为后续工作，而不是首版一口气同时改两跳。
+后续再单独评估是否需要把 gateway-storer 这条边上的其他控制面继续扩大，而不是在这一版里顺手扩张全部范围。
 
 ## 11. 当前建议结论
 
