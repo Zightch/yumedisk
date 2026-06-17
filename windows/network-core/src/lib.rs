@@ -8,6 +8,7 @@ mod protocol_client;
 mod runtime_config;
 mod session_describer;
 mod session_opener;
+mod trace;
 mod transport_client;
 
 pub mod client {

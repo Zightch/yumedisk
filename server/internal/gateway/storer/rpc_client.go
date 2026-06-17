@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"yumedisk/server/internal/nettrace"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/transport"
 )
@@ -28,10 +29,12 @@ type connection struct {
 }
 
 func newConnection(id uint64, conn net.Conn) *connection {
+	writer := transport.NewPriorityWriter(conn)
+	writer.SetTraceContext("gateway storer link", id)
 	return &connection{
 		id:            id,
 		conn:          conn,
-		writer:        transport.NewPriorityWriter(conn),
+		writer:        writer,
 		pending:       make(map[uint64]chan []byte),
 		heartbeatStop: make(chan struct{}),
 	}
@@ -42,10 +45,12 @@ func (c *connection) roundTrip(payload []byte) ([]byte, error) {
 }
 
 func (c *connection) notify(payload []byte) error {
+	nettrace.ObservePayload("gateway storer link", "frame_generated", c.id, "", "outbound", payload)
 	return c.writer.WritePayload(payload)
 }
 
 func (c *connection) sendUrgentControl(payload []byte) error {
+	nettrace.ObservePayload("gateway storer link", "frame_generated", c.id, "", "outbound", payload)
 	return c.writer.WriteUrgentControl(payload)
 }
 
@@ -73,6 +78,7 @@ func (c *connection) roundTripWithPriority(payload []byte, timeout time.Duration
 	}
 	header.RequestID = c.nextNonZeroRequestID()
 	proto.EncodeHeader(header, payload)
+	nettrace.ObservePayload("gateway storer link", "frame_generated", c.id, "", "outbound", payload)
 
 	respCh := make(chan []byte, 1)
 	c.pendingMu.Lock()

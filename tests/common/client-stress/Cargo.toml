@@ -1,0 +1,7 @@
+[package]
+name = "client-stress"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+network_core = { path = "../../../windows/network-core" }

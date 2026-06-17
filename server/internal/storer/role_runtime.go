@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,7 +20,8 @@ type Runtime interface {
 	Run(ctx context.Context) error
 }
 
-const storerLinkHeartbeatTimeout = 10 * time.Second
+var storerLinkHeartbeatTimeout = durationFromEnv("YUMEDISK_STORER_LINK_HEARTBEAT_TIMEOUT_MS", 10*time.Second)
+
 const storerLinkReconnectInterval = 5 * time.Second
 
 var ErrStorerBootstrapFatal = errors.New("storer bootstrap fatal")
@@ -178,6 +181,18 @@ func storegatewaylinkProtoConfig(cfg config.StorerConfig) proto.DataPlaneConfig 
 	return proto.DataPlaneConfig{
 		CompressionEnabled: cfg.Network.CompressionEnabled(),
 	}
+}
+
+func durationFromEnv(name string, fallback time.Duration) time.Duration {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || value == 0 {
+		return fallback
+	}
+	return time.Duration(value) * time.Millisecond
 }
 
 type storerLinkWorker struct {
