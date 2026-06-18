@@ -74,12 +74,26 @@ bool imgfmt_test_parse_format(const std::string& text, TestFormatKind* format)
 
 img_status imgfmt_test_close(TestSession* session)
 {
+    img_status status = IMG_STATUS_OK;
+
     if (session == nullptr) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (session->image_file_opened) {
+        status = img_file_flush(&session->image_file);
         img_file_close(&session->image_file);
         session->image_file_opened = false;
+        if (status != IMG_STATUS_OK) {
+            if (session->host_io_opened) {
+                img_io_close(&session->host_io);
+                session->host_io_opened = false;
+            }
+            session->format = TestFormatKind::None;
+            session->path.clear();
+            std::memset(&session->image_file, 0, sizeof(session->image_file));
+            std::memset(&session->host_io, 0, sizeof(session->host_io));
+            return status;
+        }
     }
     if (session->host_io_opened) {
         img_io_close(&session->host_io);
