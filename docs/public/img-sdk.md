@@ -57,6 +57,11 @@
 
 普通业务层默认只直接依赖 `include/img`。
 
+`imgfmt` 的格式专项正式文档入口固定收在：
+
+- [imgfmt 总览](../projects/imgfmt/imgfmt.md)
+- [VDI](../projects/imgfmt/vdi.md)
+
 ## 3. 接口表
 
 ### 3.1 左侧 `img_file`
