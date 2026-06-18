@@ -23,8 +23,10 @@ const CACHE_CONFIG_USAGE: &str =
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str =
     "auth requires <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]";
-const CREATE_TARGET_USAGE: &str =
-    "ct requires size=<mib>|smid=<id>|file=<path> [ro=<true|false>] [read_split=<bytes>] [target=<id>]";
+const CREATE_MEMORY_TARGET_USAGE: &str =
+    "mem requires size=<mib>|smid=<id> [ro=<true|false>] [read_split=<bytes>] [target=<id>]";
+const CREATE_FILE_TARGET_USAGE: &str =
+    "file requires <path> [ro=<true|false>] [read_split=<bytes>] [target=<id>]";
 
 enum LoopControl {
     Continue,
@@ -162,8 +164,14 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
             );
             Ok(LoopControl::Continue)
         }
-        "ct" => {
-            let request = parse_create_local_disk_args(args)?;
+        "mem" => {
+            let request = parse_create_memory_disk_args(args)?;
+            let target_id = host.create_local_disk(request)?;
+            println!("created target={}", target_id);
+            Ok(LoopControl::Continue)
+        }
+        "file" => {
+            let request = parse_create_file_disk_args(args)?;
             let target_id = host.create_local_disk(request)?;
             println!("created target={}", target_id);
             Ok(LoopControl::Continue)
@@ -257,6 +265,13 @@ struct AuthCommand<'a> {
     claim_code: &'a str,
     target_id: Option<u32>,
     cache_enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CreateDiskOptions {
+    read_only: bool,
+    read_split_bytes: u32,
+    target_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -553,11 +568,11 @@ pub fn print_runtime_help() {
     println!("  nc [compress=<true|false>]");
     println!("                                     show or update live network compression config");
     println!("  sm <size-mib>                      create one shared memory area");
-    println!("  ct size=<mib> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
+    println!("  mem size=<mib> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
     println!("                                     create one denseMem disk");
-    println!("  ct smid=<id> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
+    println!("  mem smid=<id> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
     println!("                                     create one disk from shared memory");
-    println!("  ct file=<path> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
+    println!("  file <path> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
     println!("                                     create one disk from an existing raw file");
     println!("  rm target=<id>                     remove one disk target");
     println!("  rm target=all                      remove all disk targets");
@@ -622,19 +637,42 @@ fn parse_auth_args<'a>(args: &'a [&'a str]) -> AppResult<AuthCommand<'a>> {
     })
 }
 
-fn parse_create_local_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskRequest> {
+fn parse_create_memory_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskRequest> {
     let Some(first) = args.first().copied() else {
-        return Err(CREATE_TARGET_USAGE.to_string());
+        return Err(CREATE_MEMORY_TARGET_USAGE.to_string());
     };
 
     let (key, value) = split_key_value(first)?;
     let source = match key {
         "size" => CreateLocalDiskSource::SizeMib(parse_u64_value(Some(value), "size mib")?),
         "smid" => CreateLocalDiskSource::SharedMemoryId(parse_u64_value(Some(value), "smid")?),
-        "file" => CreateLocalDiskSource::FilePath(value.to_string()),
-        _ => return Err(CREATE_TARGET_USAGE.to_string()),
+        _ => return Err(CREATE_MEMORY_TARGET_USAGE.to_string()),
     };
+    let options = parse_create_disk_options(&args[1..], CREATE_MEMORY_TARGET_USAGE)?;
 
+    Ok(CreateLocalDiskRequest {
+        source,
+        read_only: options.read_only,
+        read_split_bytes: options.read_split_bytes,
+        target_id: options.target_id,
+    })
+}
+
+fn parse_create_file_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskRequest> {
+    let Some(path) = args.first().copied() else {
+        return Err(CREATE_FILE_TARGET_USAGE.to_string());
+    };
+    let options = parse_create_disk_options(&args[1..], CREATE_FILE_TARGET_USAGE)?;
+
+    Ok(CreateLocalDiskRequest {
+        source: CreateLocalDiskSource::FilePath(path.to_string()),
+        read_only: options.read_only,
+        read_split_bytes: options.read_split_bytes,
+        target_id: options.target_id,
+    })
+}
+
+fn parse_create_disk_options(args: &[&str], usage: &str) -> AppResult<CreateDiskOptions> {
     let mut read_only = false;
     let mut read_split_bytes = 0u32;
     let mut target_id = None;
@@ -642,7 +680,7 @@ fn parse_create_local_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskReque
     let mut read_split_seen = false;
     let mut target_seen = false;
 
-    for token in args.iter().skip(1) {
+    for token in args {
         let (key, value) = split_key_value(token)?;
         match key {
             "ro" => {
@@ -666,12 +704,11 @@ fn parse_create_local_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskReque
                 target_id = Some(parse_target_value(value)?);
                 target_seen = true;
             }
-            _ => return Err(CREATE_TARGET_USAGE.to_string()),
+            _ => return Err(usage.to_string()),
         }
     }
 
-    Ok(CreateLocalDiskRequest {
-        source,
+    Ok(CreateDiskOptions {
         read_only,
         read_split_bytes,
         target_id,
@@ -958,7 +995,8 @@ mod tests {
     use super::RemoveTargetSelector;
     use super::parse_auth_args;
     use super::parse_cache_config_args;
-    use super::parse_create_local_disk_args;
+    use super::parse_create_file_disk_args;
+    use super::parse_create_memory_disk_args;
     use super::parse_debug_read_args;
     use super::parse_debug_write_args;
     use super::parse_network_config_args;
@@ -1004,8 +1042,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_create_local_disk_args_accepts_size_and_target() {
-        let parsed = parse_create_local_disk_args(&[
+    fn parse_create_memory_disk_args_accepts_size_and_target() {
+        let parsed = parse_create_memory_disk_args(&[
             "size=64",
             "ro=true",
             "read_split=65536",
@@ -1022,8 +1060,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_create_local_disk_args_accepts_smid() {
-        let parsed = parse_create_local_disk_args(&["smid=7"]).expect("parse should succeed");
+    fn parse_create_memory_disk_args_accepts_smid() {
+        let parsed = parse_create_memory_disk_args(&["smid=7"]).expect("parse should succeed");
         match parsed.source {
             CreateLocalDiskSource::SharedMemoryId(smid) => assert_eq!(smid, 7),
             other => panic!("unexpected source: {:?}", other),
@@ -1034,9 +1072,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_create_local_disk_args_accepts_file_path() {
-        let parsed = parse_create_local_disk_args(&[
-            "file=C:\\temp path\\disk image.img",
+    fn parse_create_file_disk_args_accepts_file_path() {
+        let parsed = parse_create_file_disk_args(&[
+            "C:\\temp path\\disk image.img",
             "ro=true",
             "target=7",
         ])
@@ -1054,13 +1092,13 @@ mod tests {
 
     #[test]
     fn tokenize_command_line_preserves_quoted_file_paths() {
-        let tokens = tokenize_command_line("ct file=\"C:\\temp path\\disk image.img\" ro=true")
+        let tokens = tokenize_command_line("file \"C:\\temp path\\disk image.img\" ro=true")
             .expect("tokenize should succeed");
         assert_eq!(
             tokens,
             vec![
-                "ct".to_string(),
-                "file=C:\\temp path\\disk image.img".to_string(),
+                "file".to_string(),
+                "C:\\temp path\\disk image.img".to_string(),
                 "ro=true".to_string(),
             ]
         );
@@ -1068,7 +1106,7 @@ mod tests {
 
     #[test]
     fn tokenize_command_line_rejects_unterminated_quotes() {
-        let error = tokenize_command_line("ct file=\"C:\\temp path\\disk.img")
+        let error = tokenize_command_line("file \"C:\\temp path\\disk.img")
             .expect_err("tokenize should fail");
         assert_eq!(error, "unterminated quote: \"");
     }
