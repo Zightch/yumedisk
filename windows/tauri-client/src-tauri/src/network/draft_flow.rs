@@ -241,6 +241,7 @@ pub fn submit_network_draft(
             false,
             false,
             false,
+            0,
             item.metadata.read_only,
         ));
         inserted_local_disk_ids.push(local_disk_id);

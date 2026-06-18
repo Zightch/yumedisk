@@ -257,6 +257,7 @@ impl CliHost {
             target_id,
             disk_size_bytes,
             read_only: read_only || source_read_only,
+            read_split_bytes: 0,
             ..DiskConfig::default()
         };
 
@@ -364,6 +365,7 @@ impl CliHost {
             target_id,
             disk_size_bytes: metadata.disk_size_bytes,
             read_only: metadata.read_only,
+            read_split_bytes: 0,
             ..DiskConfig::default()
         };
 

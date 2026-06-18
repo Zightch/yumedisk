@@ -78,6 +78,7 @@ pub struct AkDiskParams {
     pub disk_size_bytes: u64,
     pub queue_depth: u32,
     pub write_slot_bytes: u32,
+    pub read_split_bytes: u32,
     pub read_worker_count: u16,
     pub write_worker_count: u16,
     pub ack_batch_max_ranges: u32,

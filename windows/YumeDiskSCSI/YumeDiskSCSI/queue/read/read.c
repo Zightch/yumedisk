@@ -5,13 +5,35 @@
 #include "..\..\core\memory.h"
 
 static
+PYUME_READ_PARENT_REQUEST
+DiskAllocReadParentRequest(
+    _In_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ ULONG TotalDataLength
+)
+{
+    PYUME_READ_PARENT_REQUEST parent;
+
+    parent = (PYUME_READ_PARENT_REQUEST)DiskAlloc(sizeof(*parent));
+    if (parent == NULL) {
+        return NULL;
+    }
+
+    RtlZeroMemory(parent, sizeof(*parent));
+    parent->Srb = Srb;
+    parent->TotalDataLength = TotalDataLength;
+    parent->FinalStatus = STATUS_SUCCESS;
+    return parent;
+}
+
+static
 PYUME_READ_REQUEST
 DiskAllocReadRequest(
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ PYUME_READ_PARENT_REQUEST Parent,
     _In_ UINT64 EventId,
     _In_ UINT64 Lba,
     _In_ ULONG BlockCount,
-    _In_ ULONG DataLength
+    _In_ ULONG DataLength,
+    _In_ ULONG ByteOffset
 )
 {
     PYUME_READ_REQUEST request;
@@ -22,11 +44,12 @@ DiskAllocReadRequest(
     }
 
     RtlZeroMemory(request, sizeof(*request));
-    request->Srb = Srb;
+    request->Parent = Parent;
     request->EventId = EventId;
     request->Lba = Lba;
     request->BlockCount = BlockCount;
     request->DataLength = DataLength;
+    request->ByteOffset = ByteOffset;
     return request;
 }
 
@@ -50,6 +73,42 @@ DiskFindNextPendingReadLocked(
     }
 
     return NULL;
+}
+
+static
+NTSTATUS
+DiskQueryReadParentFinalStatus(
+    _In_ PYUME_READ_PARENT_REQUEST Parent
+)
+{
+    return (NTSTATUS)InterlockedCompareExchange(&Parent->FinalStatus, STATUS_SUCCESS, STATUS_SUCCESS);
+}
+
+static
+VOID
+DiskDetachPendingReadSiblingsLocked(
+    _Inout_ PYUME_DISK_QUEUE_STATE Queue,
+    _In_ PYUME_READ_PARENT_REQUEST Parent,
+    _Inout_ PLIST_ENTRY DetachedRequests
+)
+{
+    PLIST_ENTRY entry;
+
+    entry = Queue->PendingReads.Flink;
+    while (entry != &Queue->PendingReads) {
+        PLIST_ENTRY nextEntry;
+        PYUME_READ_REQUEST request;
+
+        nextEntry = entry->Flink;
+        request = CONTAINING_RECORD(entry, YUME_READ_REQUEST, Link);
+        if (request->Parent == Parent && !request->SlotIssued) {
+            RemoveEntryList(&request->Link);
+            Queue->PendingReadCount--;
+            InsertTailList(DetachedRequests, &request->Link);
+        }
+
+        entry = nextEntry;
+    }
 }
 
 static
@@ -82,15 +141,37 @@ DiskCompleteReadRequest(
     _In_ NTSTATUS Status
 )
 {
-    if (NT_SUCCESS(Status)) {
-        InterlockedIncrement64(&((PDEVICE_CONTEXT)DeviceExtension)->DebugReadRequestsCompleted);
-        DiskCompleteScsiSrb(DeviceExtension, Request->Srb, STATUS_SUCCESS, Request->DataLength);
-    } else {
-        InterlockedIncrement64(&((PDEVICE_CONTEXT)DeviceExtension)->DebugReadRequestsFailed);
-        DiskCompleteScsiSrb(DeviceExtension, Request->Srb, Status, 0);
+    PDEVICE_CONTEXT extension;
+    PYUME_READ_PARENT_REQUEST parent;
+    LONG remainingFragments;
+    NTSTATUS finalStatus;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    parent = Request->Parent;
+
+    if (!NT_SUCCESS(Status)) {
+        (VOID)InterlockedCompareExchange(&parent->FinalStatus, Status, STATUS_SUCCESS);
     }
 
-    DiskTickProgress((PDEVICE_CONTEXT)DeviceExtension);
+    remainingFragments = InterlockedDecrement(&parent->OutstandingFragmentCount);
+    if (remainingFragments == 0) {
+        finalStatus = DiskQueryReadParentFinalStatus(parent);
+        if (NT_SUCCESS(finalStatus)) {
+            InterlockedIncrement64(&extension->DebugReadRequestsCompleted);
+            DiskCompleteScsiSrb(
+                DeviceExtension,
+                parent->Srb,
+                STATUS_SUCCESS,
+                parent->TotalDataLength);
+        } else {
+            InterlockedIncrement64(&extension->DebugReadRequestsFailed);
+            DiskCompleteScsiSrb(DeviceExtension, parent->Srb, finalStatus, 0);
+        }
+
+        DiskTickProgress(extension);
+        DiskFree(parent);
+    }
+
     DiskFree(Request);
 }
 
@@ -155,7 +236,14 @@ DiskQueueReadSrb(
 {
     PDEVICE_CONTEXT extension;
     PYUME_DISK disk;
+    PYUME_READ_PARENT_REQUEST parent;
+    LIST_ENTRY stagedRequests;
     PYUME_READ_REQUEST request;
+    ULONG splitBytes;
+    ULONG fragmentCount;
+    ULONG fragmentIndex;
+    ULONG blockOffset;
+    ULONG byteOffset;
     KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
@@ -168,14 +256,84 @@ DiskQueueReadSrb(
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
-    request = DiskAllocReadRequest(Srb, DiskNextEventId(extension), Lba, BlockCount, DataLength);
-    if (request == NULL) {
+    parent = DiskAllocReadParentRequest(Srb, DataLength);
+    if (parent == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    splitBytes = disk->ReadSplitBytes;
+    if (DataLength == 0u) {
+        fragmentCount = 1u;
+        splitBytes = 0u;
+    } else {
+        if (splitBytes == 0u || splitBytes > DataLength) {
+            splitBytes = DataLength;
+        }
+
+        fragmentCount = (ULONG)((((UINT64)DataLength) + splitBytes - 1u) / splitBytes);
+    }
+
+    InitializeListHead(&stagedRequests);
+    blockOffset = 0u;
+    byteOffset = 0u;
+    for (fragmentIndex = 0; fragmentIndex < fragmentCount; ++fragmentIndex) {
+        UINT64 fragmentLba;
+        ULONG fragmentBytes;
+        ULONG fragmentBlockCount;
+
+        if (DataLength == 0u) {
+            fragmentLba = Lba;
+            fragmentBytes = 0u;
+            fragmentBlockCount = 0u;
+        } else {
+            ULONG remainingBytes;
+
+            remainingBytes = DataLength - byteOffset;
+            fragmentBytes = (remainingBytes < splitBytes) ? remainingBytes : splitBytes;
+            fragmentBlockCount = fragmentBytes / disk->SectorSize;
+            fragmentLba = Lba + blockOffset;
+        }
+
+        request = DiskAllocReadRequest(
+            parent,
+            DiskNextEventId(extension),
+            fragmentLba,
+            fragmentBlockCount,
+            fragmentBytes,
+            byteOffset);
+        if (request == NULL) {
+            while (!IsListEmpty(&stagedRequests)) {
+                request = CONTAINING_RECORD(RemoveHeadList(&stagedRequests), YUME_READ_REQUEST, Link);
+                DiskFree(request);
+            }
+
+            DiskFree(parent);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        InsertTailList(&stagedRequests, &request->Link);
+        blockOffset += fragmentBlockCount;
+        byteOffset += fragmentBytes;
+    }
+
+    if (blockOffset != BlockCount) {
+        while (!IsListEmpty(&stagedRequests)) {
+            request = CONTAINING_RECORD(RemoveHeadList(&stagedRequests), YUME_READ_REQUEST, Link);
+            DiskFree(request);
+        }
+
+        DiskFree(parent);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    parent->OutstandingFragmentCount = (LONG)fragmentCount;
+
     KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
-    InsertTailList(&disk->Queue.PendingReads, &request->Link);
-    disk->Queue.PendingReadCount++;
+    while (!IsListEmpty(&stagedRequests)) {
+        request = CONTAINING_RECORD(RemoveHeadList(&stagedRequests), YUME_READ_REQUEST, Link);
+        InsertTailList(&disk->Queue.PendingReads, &request->Link);
+    }
+    disk->Queue.PendingReadCount += fragmentCount;
     KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
 
     InterlockedIncrement64(&extension->DebugReadRequestsQueued);
@@ -194,7 +352,10 @@ DiskHandleReadAckIoctl(
     PYUMEDISK_READ_ACK readAck;
     PYUME_DISK disk;
     PYUME_READ_REQUEST request;
+    PYUME_READ_PARENT_REQUEST parent;
+    LIST_ENTRY detachedRequests;
     KIRQL oldIrql;
+    NTSTATUS commandStatus;
     NTSTATUS completionStatus;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
@@ -206,6 +367,8 @@ DiskHandleReadAckIoctl(
 
     disk = &extension->Disk[Message->Header.TargetId];
     readAck = (PYUMEDISK_READ_ACK)Message->Payload;
+    InitializeListHead(&detachedRequests);
+    commandStatus = STATUS_SUCCESS;
 
     KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
     request = DiskFindReadRequestByEventIdLocked(&disk->Queue, readAck->EventId);
@@ -214,30 +377,48 @@ DiskHandleReadAckIoctl(
         return STATUS_NOT_FOUND;
     }
 
+    parent = request->Parent;
     RemoveEntryList(&request->Link);
     disk->Queue.PendingReadCount--;
     if (request->SlotIssued && disk->Queue.PendingReadIssuedCount != 0) {
         disk->Queue.PendingReadIssuedCount--;
     }
-    KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
 
     completionStatus = readAck->IoStatus;
+    if (NT_SUCCESS(completionStatus) &&
+        (readAck->DataLength != request->DataLength ||
+         (readAck->DataLength != 0u && readAck->KernelVa == 0ull))) {
+        completionStatus = STATUS_INVALID_PARAMETER;
+        commandStatus = STATUS_INVALID_PARAMETER;
+    }
+
+    if (!NT_SUCCESS(completionStatus)) {
+        (VOID)InterlockedCompareExchange(&parent->FinalStatus, completionStatus, STATUS_SUCCESS);
+        DiskDetachPendingReadSiblingsLocked(&disk->Queue, parent, &detachedRequests);
+    }
+    KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
+
     if (NT_SUCCESS(completionStatus)) {
-        if (readAck->DataLength != request->DataLength || readAck->KernelVa == 0) {
-            DiskCompleteReadRequest(DeviceExtension, request, STATUS_INVALID_PARAMETER);
-            return STATUS_INVALID_PARAMETER;
+        if (NT_SUCCESS(DiskQueryReadParentFinalStatus(parent)) &&
+            readAck->DataLength != 0u) {
+            RtlCopyMemory(
+                (PUCHAR)parent->Srb->DataBuffer + request->ByteOffset,
+                (PVOID)(ULONG_PTR)readAck->KernelVa,
+                readAck->DataLength);
         }
 
-        RtlCopyMemory(
-            request->Srb->DataBuffer,
-            (PVOID)(ULONG_PTR)readAck->KernelVa,
-            readAck->DataLength);
         InterlockedIncrement64(&extension->DebugReadAcksApplied);
-        DiskCompleteReadRequest(DeviceExtension, request, STATUS_SUCCESS);
-    } else {
-        DiskCompleteReadRequest(DeviceExtension, request, completionStatus);
+    }
+
+    DiskCompleteReadRequest(DeviceExtension, request, completionStatus);
+    while (!IsListEmpty(&detachedRequests)) {
+        PYUME_READ_REQUEST detachedRequest;
+
+        detachedRequest =
+            CONTAINING_RECORD(RemoveHeadList(&detachedRequests), YUME_READ_REQUEST, Link);
+        DiskCompleteReadRequest(DeviceExtension, detachedRequest, completionStatus);
     }
 
     DiskInitMessageStatus(Message, YumeDiskCommandReadAck, STATUS_SUCCESS, 0);
-    return STATUS_SUCCESS;
+    return commandStatus;
 }

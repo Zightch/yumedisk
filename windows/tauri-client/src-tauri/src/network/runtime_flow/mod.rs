@@ -33,7 +33,7 @@ pub fn mount_network_disk(
     network_client_mutex: &Mutex<NetworkClientState>,
     local_disk_id: &str,
 ) -> Result<u32, ApiError> {
-    let (key, configured_read_only, cache_enabled) = {
+    let (key, configured_read_only, cache_enabled, read_split_bytes) = {
         let runtime = runtime_store
             .find_runtime(local_disk_id)
             .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
@@ -58,6 +58,7 @@ pub fn mount_network_disk(
             NetworkDiskKey::new(server_addr, remote_disk_id),
             runtime.configured_read_only(),
             runtime.network_cache_enabled().unwrap_or(false),
+            runtime.read_split_bytes(),
         )
     };
 
@@ -110,6 +111,7 @@ pub fn mount_network_disk(
         sector_size: config_service::query_disk_sector_size_bytes(),
         disk_size_bytes: opened_session.metadata.disk_size_bytes,
         read_only: configured_read_only || opened_session.metadata.read_only,
+        read_split_bytes,
         ..DiskConfig::default()
     };
     let boxed_media: Box<dyn Media> = Box::new(media);
@@ -270,6 +272,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             false,
         );
         runtime.set_network_unmounted(4096, false);
@@ -320,6 +323,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             false,
         );
         runtime.set_network_unmounted(4096, false);
@@ -372,6 +376,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             false,
         );
         runtime.set_network_unmounted(4096, false);
@@ -414,6 +419,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             false,
         );
         runtime.set_mounted(7);

@@ -78,6 +78,7 @@ typedef struct AK_DISK_PARAMS {
     UINT64 DiskSizeBytes;
     UINT32 QueueDepth;
     UINT32 WriteSlotBytes;
+    UINT32 ReadSplitBytes;
     UINT16 ReadWorkerCount;
     UINT16 WriteWorkerCount;
     UINT32 AckBatchMaxRanges;

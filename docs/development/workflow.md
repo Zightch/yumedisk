@@ -2,13 +2,15 @@
 
 本文档定义当前仓库在实现阶段的统一执行工作流，约束 `docs/tmp/`、`docs/progress/`、正式文档和 Git 提交之间的配合方式。
 
-更新时间：2026-04-20
+更新时间：2026-06-18
 
 ## 1. 文档分工
 
+- `docs/development/README.md` 负责聚合开发文档入口。
 - `docs/overview/`、`docs/rules/`、`docs/protocols/`、`docs/projects/`、`docs/validation/` 负责当前正式文档主线。
 - `docs/development/workflow.md` 负责定义统一执行流程、`todo` 轮换规则、归档时机、`.gitignore` 检查和提交约定。
 - `docs/development/development-principles.md` 负责定义仓库级统一开发原则，不承接当前轮临时推进过程。
+- `docs/development/runtime-structure.md` 负责定义异步循环、定时循环、后台 worker、队列消费和收束清理的统一结构约定，不承接具体业务策略。
 - `docs/progress/README.md` 和 `docs/progress/*.md` 只负责进度归档，不进入正式文档同步范围。
 - `docs/tmp/` 负责当前轮未完成执行项和临时草稿；当前活跃待办文档必须明确当前总目标、实现该目标的子步骤、当前轮边界，以及当前唯一下一步，不记录已完成内容。
 - `docs/tmp/` 可以作为临时文档草稿箱使用；除当前活跃待办文档外，其余草稿默认不纳入正式文档口径。

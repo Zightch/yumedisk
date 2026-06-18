@@ -356,6 +356,7 @@ fn rescan_network_runtimes_reuses_live_opened_session() {
         false,
         false,
         false,
+        0,
         true,
     ));
 
@@ -404,6 +405,7 @@ fn rescan_network_runtimes_keeps_mounted_runtime_mounted_when_session_is_live() 
         false,
         false,
         false,
+        0,
         true,
     );
     runtime.set_mounted(7);
@@ -477,6 +479,7 @@ fn rescan_network_runtimes_reopens_stale_mounted_runtime_as_unmounted() {
         false,
         false,
         false,
+        0,
         false,
     );
     runtime.set_mounted(9);
@@ -541,6 +544,7 @@ fn rescan_network_runtimes_keeps_only_ro_when_backend_conflicts_with_rw() {
         false,
         false,
         false,
+        0,
         false,
     ));
     runtime_store.insert_runtime(DiskRuntime::new_network(
@@ -555,6 +559,7 @@ fn rescan_network_runtimes_keeps_only_ro_when_backend_conflicts_with_rw() {
         false,
         false,
         false,
+        0,
         false,
     ));
 
@@ -640,6 +645,7 @@ fn rescan_network_runtimes_keeps_smallest_ro_local_disk_id_for_backend_conflict(
         false,
         false,
         false,
+        0,
         false,
     ));
     runtime_store.insert_runtime(DiskRuntime::new_network(
@@ -654,6 +660,7 @@ fn rescan_network_runtimes_keeps_smallest_ro_local_disk_id_for_backend_conflict(
         false,
         false,
         false,
+        0,
         false,
     ));
 
@@ -738,6 +745,7 @@ fn resolve_network_rescan_plan_updates_emits_progress_then_finished() {
         false,
         false,
         false,
+        0,
         false,
     ));
     runtime_store.insert_runtime(DiskRuntime::new_network(
@@ -752,6 +760,7 @@ fn resolve_network_rescan_plan_updates_emits_progress_then_finished() {
         false,
         false,
         false,
+        0,
         false,
     ));
 

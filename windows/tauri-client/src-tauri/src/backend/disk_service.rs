@@ -63,6 +63,7 @@ pub struct CreateMemoryDiskRequest {
     pub capacity_mib: u64,
     pub requested_memory_kind: RequestedMemoryMediaKind,
     pub auto_mount: bool,
+    pub read_split_bytes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +72,7 @@ pub struct CreateFileDiskRequest {
     pub file_path: String,
     pub auto_mount: bool,
     pub configured_read_only: bool,
+    pub read_split_bytes: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +92,7 @@ pub struct CreateNewFileDiskRequest {
     pub capacity_mib: u64,
     pub file_format: CreateFileFormat,
     pub auto_mount: bool,
+    pub read_split_bytes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +101,7 @@ pub struct UpdateDiskRequest {
     pub disk_name: String,
     pub auto_mount: bool,
     pub configured_read_only: bool,
+    pub read_split_bytes: Option<u32>,
     pub cache_enabled: Option<bool>,
     pub compression_enabled: Option<bool>,
 }
@@ -163,6 +167,7 @@ pub fn create_memory_disk(
         disk_name.to_string(),
         request.auto_mount,
         false,
+        request.read_split_bytes,
         memory_kind,
         capacity_bytes,
         media,
@@ -209,6 +214,7 @@ pub fn create_file_disk(
             disk_name.to_string(),
             request.auto_mount,
             request.configured_read_only,
+            request.read_split_bytes,
             FileMediaKind::RawFile,
             file_path.to_string(),
             probe.capacity_bytes,
@@ -221,6 +227,7 @@ pub fn create_file_disk(
             disk_name.to_string(),
             request.auto_mount,
             request.configured_read_only,
+            request.read_split_bytes,
             FileMediaKind::RawFile,
             file_path.to_string(),
             0,
@@ -310,6 +317,7 @@ pub fn create_new_file_disk(
             file_path: request.file_path,
             auto_mount: request.auto_mount,
             configured_read_only: false,
+            read_split_bytes: request.read_split_bytes,
         },
     ) {
         Ok(local_disk_id) => Ok(local_disk_id),
@@ -520,6 +528,9 @@ pub fn update_disk(
         ));
     }
 
+    let read_split_bytes = request
+        .read_split_bytes
+        .unwrap_or(runtime.read_split_bytes());
     let current_network_cache_enabled = runtime.network_cache_enabled();
     let requested_network_cache_enabled =
         current_network_cache_enabled.map(|current| request.cache_enabled.unwrap_or(current));
@@ -557,6 +568,7 @@ pub fn update_disk(
         disk_name.to_string(),
         request.auto_mount,
         request.configured_read_only,
+        read_split_bytes,
     );
     if let (Some(cache_enabled), Some(compression_enabled)) =
         (next_network_cache_enabled, next_network_compression_enabled)
@@ -772,6 +784,7 @@ fn build_disk_config(runtime: &DiskRuntime) -> DiskConfig {
         sector_size: config_service::query_disk_sector_size_bytes(),
         disk_size_bytes: runtime.capacity_bytes(),
         read_only: runtime.configured_read_only() || runtime.source_read_only(),
+        read_split_bytes: runtime.read_split_bytes(),
         ..DiskConfig::default()
     }
 }
@@ -817,6 +830,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             true,
         ));
 
@@ -827,6 +841,7 @@ mod tests {
                 disk_name: "network-disk".to_string(),
                 auto_mount: false,
                 configured_read_only: true,
+                read_split_bytes: None,
                 cache_enabled: Some(false),
                 compression_enabled: Some(false),
             },
@@ -849,6 +864,7 @@ mod tests {
             true,
             false,
             false,
+            0,
             false,
         );
         let mut snapshot = runtime.snapshot();
@@ -890,6 +906,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             true,
         ));
 
@@ -900,6 +917,7 @@ mod tests {
                 disk_name: "renamed-disk".to_string(),
                 auto_mount: true,
                 configured_read_only: false,
+                read_split_bytes: None,
                 cache_enabled: Some(false),
                 compression_enabled: Some(false),
             },
@@ -929,6 +947,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             false,
         );
         runtime.set_network_unmounted(4096, false);
@@ -943,6 +962,7 @@ mod tests {
                 disk_name: "network-disk".to_string(),
                 auto_mount: false,
                 configured_read_only: false,
+                read_split_bytes: None,
                 cache_enabled: Some(true),
                 compression_enabled: Some(false),
             },
@@ -966,6 +986,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             false,
         );
         runtime.set_network_unmounted(4096, false);
@@ -978,6 +999,7 @@ mod tests {
                 disk_name: "network-disk".to_string(),
                 auto_mount: false,
                 configured_read_only: false,
+                read_split_bytes: None,
                 cache_enabled: Some(false),
                 compression_enabled: Some(true),
             },
@@ -1005,6 +1027,7 @@ mod tests {
             true,
             false,
             false,
+            0,
             false,
         );
         runtime.set_network_unmounted(4096, false);
@@ -1017,6 +1040,7 @@ mod tests {
                 disk_name: "network-disk".to_string(),
                 auto_mount: false,
                 configured_read_only: true,
+                read_split_bytes: None,
                 cache_enabled: Some(false),
                 compression_enabled: Some(false),
             },
@@ -1044,6 +1068,7 @@ mod tests {
             true,
             false,
             false,
+            0,
             false,
         );
         runtime.set_network_unmounted(4096, false);
@@ -1057,6 +1082,7 @@ mod tests {
                 disk_name: "network-disk".to_string(),
                 auto_mount: false,
                 configured_read_only: true,
+                read_split_bytes: None,
                 cache_enabled: Some(false),
                 compression_enabled: Some(false),
             },
@@ -1084,6 +1110,7 @@ mod tests {
                 file_path: file_path.display().to_string(),
                 auto_mount: false,
                 configured_read_only: false,
+                read_split_bytes: 0,
             },
         )
         .expect("first file disk should be created");
@@ -1100,6 +1127,7 @@ mod tests {
                 file_path: duplicate_path.display().to_string(),
                 auto_mount: false,
                 configured_read_only: false,
+                read_split_bytes: 0,
             },
         )
         .expect_err("duplicate file path should be rejected");
@@ -1119,6 +1147,7 @@ mod tests {
             "existing".to_string(),
             false,
             false,
+            0,
             FileMediaKind::RawFile,
             duplicate_path.display().to_string(),
             0,
@@ -1137,6 +1166,7 @@ mod tests {
                 capacity_mib: 1,
                 file_format: CreateFileFormat::Raw,
                 auto_mount: false,
+                read_split_bytes: 0,
             },
         )
         .expect_err("duplicate runtime path should reject new file disk creation");
@@ -1161,6 +1191,7 @@ mod tests {
             "primary".to_string(),
             false,
             false,
+            0,
             FileMediaKind::RawFile,
             file_path.display().to_string(),
             0,
@@ -1175,6 +1206,7 @@ mod tests {
             "duplicate".to_string(),
             false,
             false,
+            0,
             FileMediaKind::RawFile,
             duplicate_path.display().to_string(),
             0,

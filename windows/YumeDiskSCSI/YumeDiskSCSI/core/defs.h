@@ -47,6 +47,7 @@ typedef struct _YUME_DISK {
     YUME_DISK_EVENT_SLOT_STATE EventSlot;
     UINT64 SectorCount;
     UINT32 SectorSize;
+    UINT32 ReadSplitBytes;
     ULONG Generation;
     BOOLEAN Configured;
     BOOLEAN Present;

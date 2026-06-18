@@ -115,6 +115,9 @@ DiskHandleCreateDisk(
         !DiskIsUsableTargetId(request->TargetId) ||
         request->SectorSize == 0 ||
         request->SectorCount == 0 ||
+        ((request->ReadSplitBytes != 0u) &&
+         ((request->ReadSplitBytes < request->SectorSize) ||
+          ((request->ReadSplitBytes % request->SectorSize) != 0u))) ||
         request->SectorCount > (MAXULONGLONG / request->SectorSize)) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -127,6 +130,7 @@ DiskHandleCreateDisk(
     DiskResetDiskStorage(disk);
     diskSize = request->SectorCount * request->SectorSize;
     disk->SectorSize = request->SectorSize;
+    disk->ReadSplitBytes = request->ReadSplitBytes;
     disk->SectorCount = request->SectorCount;
     disk->Size = diskSize;
     disk->ReadOnly = request->ReadOnly != 0u ? TRUE : FALSE;

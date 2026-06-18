@@ -40,6 +40,12 @@ pub fn validate_disk_config(disk_config: &DiskConfig) -> Result<(), BackendError
     if disk_config.write_slot_bytes == 0 {
         return Err(BackendError::InvalidWriteSlotBytes);
     }
+    if disk_config.read_split_bytes != 0
+        && (disk_config.read_split_bytes < disk_config.sector_size
+            || disk_config.read_split_bytes % disk_config.sector_size != 0)
+    {
+        return Err(BackendError::InvalidReadSplitBytes);
+    }
     if disk_config.read_worker_count == 0 {
         return Err(BackendError::InvalidReadWorkerCount);
     }
@@ -85,6 +91,7 @@ pub(crate) fn build_ak_disk_params(disk_config: &DiskConfig) -> appkernel::AkDis
         disk_size_bytes: disk_config.disk_size_bytes,
         queue_depth: disk_config.queue_depth,
         write_slot_bytes: disk_config.write_slot_bytes,
+        read_split_bytes: disk_config.read_split_bytes,
         read_worker_count: disk_config.read_worker_count,
         write_worker_count: disk_config.write_worker_count,
         ack_batch_max_ranges: disk_config.ack_batch_max_ranges,
@@ -107,10 +114,22 @@ mod tests {
         assert_eq!(config.sector_size, 512);
         assert_eq!(config.queue_depth, 96);
         assert_eq!(config.write_slot_bytes, 1024 * 1024);
+        assert_eq!(config.read_split_bytes, 0);
         assert_eq!(config.read_worker_count, 12);
         assert_eq!(config.write_worker_count, 12);
         assert_eq!(config.ack_batch_max_ranges, 96);
         assert!(validate_disk_config(&config).is_ok());
+    }
+
+    #[test]
+    fn disk_config_rejects_misaligned_read_split_bytes() {
+        let config = DiskConfig {
+            disk_size_bytes: 1024 * 1024,
+            read_split_bytes: 513,
+            ..DiskConfig::default()
+        };
+
+        assert!(validate_disk_config(&config).is_err());
     }
 
     #[test]

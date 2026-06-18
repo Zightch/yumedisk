@@ -169,6 +169,7 @@ impl DiskRuntime {
             queue_config: types::DiskQueueConfig {
                 queue_depth: disk_config.queue_depth,
                 write_slot_bytes: disk_config.write_slot_bytes,
+                read_split_bytes: disk_config.read_split_bytes,
                 read_worker_count: disk_config.read_worker_count,
                 write_worker_count: disk_config.write_worker_count,
                 ack_batch_max_ranges: disk_config.ack_batch_max_ranges,
@@ -1007,12 +1008,13 @@ impl BackendContext {
 
         let runtime_guard = runtime.read().expect("disk runtime poisoned");
         self.append_log(format!(
-            "[backend] created target={}, diskBytes={}, readOnly={}, queueDepth={}, writeSlotBytes={}, readWorkerCount={}, writeWorkerCount={}, ackBatchMaxRanges={}",
+            "[backend] created target={}, diskBytes={}, readOnly={}, queueDepth={}, writeSlotBytes={}, readSplitBytes={}, readWorkerCount={}, writeWorkerCount={}, ackBatchMaxRanges={}",
             disk_config.target_id,
             runtime_guard.metadata.disk_size_bytes,
             read_only_to_text(runtime_guard.metadata.read_only),
             runtime_guard.queue_config.queue_depth,
             runtime_guard.queue_config.write_slot_bytes,
+            runtime_guard.queue_config.read_split_bytes,
             runtime_guard.queue_config.read_worker_count,
             runtime_guard.queue_config.write_worker_count,
             runtime_guard.queue_config.ack_batch_max_ranges

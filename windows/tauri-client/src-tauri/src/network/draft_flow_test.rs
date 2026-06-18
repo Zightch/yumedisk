@@ -282,6 +282,7 @@ fn submit_network_draft_keeps_existing_mounted_runtime_mounted() {
             false,
             false,
             false,
+            0,
             true,
         );
         existing_runtime.set_mounted(7);
@@ -357,6 +358,7 @@ fn submit_network_draft_rejects_duplicate_runtime_and_keeps_draft() {
         false,
         false,
         false,
+        0,
         false,
     ));
 

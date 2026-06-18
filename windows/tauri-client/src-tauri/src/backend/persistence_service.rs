@@ -113,6 +113,7 @@ fn restore_disk_runtime(
                 persisted_disk.disk_name,
                 persisted_disk.auto_mount,
                 persisted_disk.configured_read_only,
+                persisted_disk.read_split_bytes,
                 memory_kind,
                 capacity_bytes,
                 media,
@@ -133,6 +134,7 @@ fn restore_disk_runtime(
                         persisted_disk.disk_name,
                         persisted_disk.auto_mount,
                         persisted_disk.configured_read_only,
+                        persisted_disk.read_split_bytes,
                         file_kind,
                         file_path,
                         0,
@@ -151,6 +153,7 @@ fn restore_disk_runtime(
                     persisted_disk.disk_name,
                     persisted_disk.auto_mount,
                     persisted_disk.configured_read_only,
+                    persisted_disk.read_split_bytes,
                     file_kind,
                     file_path,
                     0,
@@ -168,6 +171,7 @@ fn restore_disk_runtime(
                     persisted_disk.disk_name,
                     persisted_disk.auto_mount,
                     persisted_disk.configured_read_only,
+                    persisted_disk.read_split_bytes,
                     file_kind,
                     file_path,
                     probe.capacity_bytes,
@@ -180,6 +184,7 @@ fn restore_disk_runtime(
                     persisted_disk.disk_name,
                     persisted_disk.auto_mount,
                     persisted_disk.configured_read_only,
+                    persisted_disk.read_split_bytes,
                     file_kind,
                     file_path,
                     0,
@@ -214,6 +219,7 @@ fn restore_disk_runtime(
             cache_enabled,
             compression_enabled,
             persisted_disk.configured_read_only,
+            persisted_disk.read_split_bytes,
             source_read_only,
         )),
     }
@@ -235,6 +241,7 @@ fn map_persisted_disk_record(
         disk_name: snapshot.disk_name,
         auto_mount: snapshot.auto_mount,
         configured_read_only: snapshot.configured_read_only,
+        read_split_bytes: snapshot.read_split_bytes,
         media: match snapshot.media {
             crate::state::disk_runtime::DiskMediaConfig::Memory {
                 memory_kind,
@@ -531,6 +538,7 @@ mod tests {
                     disk_name: "primary".to_string(),
                     auto_mount: false,
                     configured_read_only: false,
+                    read_split_bytes: 0,
                     media: PersistedDiskMediaConfig::File {
                         file_kind: PersistedFileMediaKind::RawFile,
                         file_path: file_path.display().to_string(),
@@ -541,6 +549,7 @@ mod tests {
                     disk_name: "duplicate".to_string(),
                     auto_mount: false,
                     configured_read_only: false,
+                    read_split_bytes: 0,
                     media: PersistedDiskMediaConfig::File {
                         file_kind: PersistedFileMediaKind::RawFile,
                         file_path: duplicate_path,

@@ -66,6 +66,8 @@ pub struct PersistedDiskRecord {
     pub disk_name: String,
     pub auto_mount: bool,
     pub configured_read_only: bool,
+    #[serde(default)]
+    pub read_split_bytes: u32,
     pub media: PersistedDiskMediaConfig,
 }
 

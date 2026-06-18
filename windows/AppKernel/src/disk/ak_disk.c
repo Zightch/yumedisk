@@ -996,6 +996,12 @@ static AK_STATUS AkDiskValidateParams(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
+    if ((params->ReadSplitBytes != 0u) &&
+        ((params->ReadSplitBytes < params->SectorSize) ||
+         ((params->ReadSplitBytes % params->SectorSize) != 0u))) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
     if ((params->ReadWorkerCount == 0u) || (params->WriteWorkerCount == 0u)) {
         return AK_STATUS_INVALID_PARAMETER;
     }
@@ -2495,8 +2501,10 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
             return 0u;
         }
 
-        slot_contexts[index].ReadDataCapacity = disk->Params.WriteSlotBytes;
-        slot_contexts[index].ReadDataBuffer = (BYTE*)AkAllocZero(disk->Params.WriteSlotBytes);
+        slot_contexts[index].ReadDataCapacity =
+            disk->Params.ReadSplitBytes != 0u ? disk->Params.ReadSplitBytes : disk->Params.SectorSize;
+        slot_contexts[index].ReadDataBuffer =
+            (BYTE*)AkAllocZero(slot_contexts[index].ReadDataCapacity);
         if (slot_contexts[index].ReadDataBuffer == NULL) {
             status = AK_STATUS_INSUFFICIENT_RESOURCES;
             AkDiskRecordCommandFailure(disk, status);

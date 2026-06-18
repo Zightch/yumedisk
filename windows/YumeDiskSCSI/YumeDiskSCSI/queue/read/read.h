@@ -2,13 +2,21 @@
 
 #include "..\..\core\protocol.h"
 
+typedef struct _YUME_READ_PARENT_REQUEST {
+    PSTORAGE_REQUEST_BLOCK Srb;
+    ULONG TotalDataLength;
+    volatile LONG FinalStatus;
+    volatile LONG OutstandingFragmentCount;
+} YUME_READ_PARENT_REQUEST, *PYUME_READ_PARENT_REQUEST;
+
 typedef struct _YUME_READ_REQUEST {
     LIST_ENTRY Link;
-    PSTORAGE_REQUEST_BLOCK Srb;
+    PYUME_READ_PARENT_REQUEST Parent;
     UINT64 EventId;
     UINT64 Lba;
     ULONG BlockCount;
     ULONG DataLength;
+    ULONG ByteOffset;
     BOOLEAN SlotIssued;
 } YUME_READ_REQUEST, *PYUME_READ_REQUEST;
 
