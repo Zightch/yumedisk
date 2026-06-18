@@ -366,37 +366,107 @@ tauri-client
 
 ## 9.3 回调方式
 
-首版建议走本地 `localhost` 回调，而不是先做自定义协议。
+当前口径改为走系统自定义协议 `yumedisk://`，不再走本地 `localhost` 回调。
 
 建议形态：
 
 ```text
 panel/web
   -> browser open
-  -> http://127.0.0.1:39071/panel/import-network-disk?token=...
-  -> tauri-client local listener
+  -> yumedisk://import-network-disk?entry=https%3A%2F%2Fpanel.example.com%2Fapi%2Fbrowser-import%2Fentry%3Ftoken%3D...
+  -> Windows protocol dispatch
+  -> tauri-client
 ```
 
 这样选的原因：
 
-- 当前 `tauri-client` 单实例逻辑只负责唤醒主窗口，不负责跨进程传导入 payload
-- `localhost` 回调更容易把 token 直接交给已经运行的实例
-- 浏览器兼容性更直接
+- 不占用本地网络端口，没有端口冲突和防火墙语义
+- 冷启动时可以直接由系统拉起 `tauri-client`
+- 浏览器导入入口更接近正式产品形态
+- 协议层只承接一个自包含入口链接，客户端不需要预先知道 panel API 路由规则
+- 入口链接里仍然不暴露 `claim_code`
 
 约束：
 
-- 本地监听只绑定 `127.0.0.1`
-- 回调只接受短期一次性 `import token`
-- 回调本身不能直接完成“导入成功”，只能进入待确认状态
+- 协议里只承接一个自包含的 `entry` 链接
+- 协议触发只进入待确认导入态，不能直接完成“导入成功”
+- `panel` 不负责协议注册；协议注册与回收属于客户端安装层职责
+
+这里建议把 `entry` 参数定义为一次性导入入口链接，例如：
+
+- `https://panel.example.com/api/browser-import/entry?token=...`
+- `https://panel.example.com:8443/api/browser-import/entry?token=...`
+
+客户端收到后先对该链接执行预览请求，再根据响应里的消费信息继续确认链路。
+
+建议 `entry` 的预览响应至少包含：
+
+- `display_name`
+- `server_addr`
+- `claim_code`
+- `consume_url`
+
+这样协议层不必再拆出 `panel` 地址和 token 两个参数，也不必把固定 API 规则硬编码到客户端里。
+
+### 9.3.1 协议注册与回收
+
+`yumedisk://` 协议采用常驻注册表方案，而不是运行时临时注册。
+
+职责边界建议固定为：
+
+- 安装器负责写入协议注册表项
+- 卸载器负责回收协议注册表项
+- `tauri-client` 运行时只负责消费传入的 URI，不负责动态注册/反注册
+
+建议首版以当前用户级注册为主，例如 `HKCU\\Software\\Classes\\yumedisk`，避免把协议注册强绑定到管理员权限。
+
+协议命令建议固定指向：
+
+```text
+tauri-client.exe "%1"
+```
+
+这样可以让系统在浏览器打开 `yumedisk://...` 时，把完整 URI 作为启动参数传给客户端。
+
+### 9.3.2 冷启动与热启动
+
+协议常驻注册后，浏览器导入会出现两条启动路径：
+
+- 冷启动
+  - `tauri-client` 未运行
+  - 系统根据协议注册直接拉起 `tauri-client`
+  - 客户端从启动参数读取 `yumedisk://...`
+- 热启动
+  - `tauri-client` 已运行
+  - 系统仍会先拉起第二个进程
+  - 第二个进程负责把 URI 转交给已运行实例，然后退出
+  - 已运行实例继续沿用当前唤醒主窗口逻辑，并消费 URI
+
+这里要明确一点：
+
+- 协议常驻注册并不意味着已运行实例会原地收到浏览器调用
+- 热启动场景仍然需要一条“第二进程 -> 第一进程”的 payload handoff 通道
+
+### 9.3.3 失败路线
+
+如果协议没有注册、客户端未安装，或者协议命令已损坏，浏览器打开 `yumedisk://...` 时会直接走系统失败路线。
+
+这类失败不由 `tauri-client` 在本机兜底，因为应用本身并未被成功拉起。
+
+因此控制面口径建议收成：
+
+- `panel/web` 发起导入时默认走协议
+- 如果浏览器侧发现协议打开失败，应提示用户检查客户端是否已安装
+- 不再为导入入口额外维护本地 `localhost` 回调兜底链
 
 ## 9.4 token 设计
 
 导入链接里不要直接出现原始 `claim_code`。
 
-建议 `panel` 生成一次性 `import token`，要求：
+建议 `panel` 生成一次性 `import token`，并通过 `entry` 链接承接，要求：
 
 - 只对应一块盘
-- 短 TTL，例如 `1min ~ 5min`
+- 短 TTL，当前先固定按 `30s` 收
 - 单次确认消费
 - 可撤销
 
@@ -405,6 +475,15 @@ panel/web
 - 浏览器历史记录直接泄漏 `claim_code`
 - 代理日志记录原始领盘码
 - 用户把长期有效的原始导入材料暴露在 URL 中
+
+补充约束：
+
+- `entry` 必须是一次性导入入口链接，且内部自带 token
+- 客户端必须先做 `entry` 格式校验和规范化
+- 正式环境建议只接受 `https` 入口链接；本地测试可临时接受 `http://127.0.0.1:...`
+- `30s` 内未完成导入，或过期后再次导入，请求必须失败并要求用户重新发起
+- token 一旦被消费，系统中就不再保留其映射
+- 过期与已消费在接口语义上统一视为“当前系统中不存在该 token 映射”，统一返回 `404`
 
 ## 9.5 客户端导入状态机
 
@@ -443,23 +522,24 @@ idle
 
 1. user 在 `panel/web` 点击“导入到客户端”
 2. `panel/api` 生成一次性 `import token`
-3. 浏览器请求本机 `tauri-client` 的本地回调地址
-4. `tauri-client` 收到 token 后，调用 `panel/api preview`
-5. `tauri-client` 依据 preview 返回的 `server_addr + claim_code + display_name`，真实执行：
+3. 浏览器打开 `yumedisk://import-network-disk?entry=https%3A%2F%2Fpanel.example.com%2Fapi%2Fbrowser-import%2Fentry%3Ftoken%3D...`
+4. `tauri-client` 在冷启动或热启动 handoff 后收到 `entry`
+5. `tauri-client` 对 `entry` 发起预览请求，拿到 `server_addr + claim_code + display_name + consume_url`
+6. `tauri-client` 依据预览结果，真实执行：
    - connect
    - auth
    - session open
    - `SessionDescribe`
-6. `tauri-client` 做唯一性检查：
+7. `tauri-client` 做唯一性检查：
    - `(server_addr, remote_disk_id)`
    - `(server_addr, remote_backend_id)`
-7. `tauri-client` 弹出独立确认对话框
-8. 对话框展示单盘信息
-9. 用户确认后：
-   - `tauri-client` 调用 `consume`
+8. `tauri-client` 弹出独立确认对话框
+9. 对话框展示单盘信息
+10. 用户确认后：
+   - `tauri-client` 调用 `consume_url`
    - 直接写入 `DiskRuntime` 和客户端配置
    - 触发一次网络盘重扫
-10. 导入完成
+11. 导入完成
 
 如果用户取消：
 
@@ -478,10 +558,11 @@ idle
 
 其中字段来源建议分成两类：
 
-- 来自 `panel/api preview`
+- 来自 `entry preview`
   - `display_name`
   - `server_addr`
   - `claim_code`
+  - `consume_url`
 - 来自真实 `SessionDescribe`
   - `capacity_bytes`
   - `read_only`
@@ -515,7 +596,9 @@ idle
 - `src-tauri/src/state/browser_import/`
   - 持有当前待确认导入态
 - `src-tauri/src/browser_import/`
-  - 本地回调监听
+  - `yumedisk://` URI 解析
+  - 第二进程到主实例的 URI handoff
+  - `entry` 链接校验与规范化
   - preview / confirm / cancel 流程
 - `src-tauri/src/commands/browser_import.rs`
   - 前端确认对话框的 command 薄桥接
@@ -534,9 +617,10 @@ idle
 
 - `claim_code` 不出现在浏览器 URL
 - `claim_code` 不写入 access log 和审计日志正文
-- 本地回调只绑定 `127.0.0.1`
-- 本地回调只进入“待确认”，不能直接把盘加进本地列表
+- 协议 URI 里只出现 `entry` 链接，不出现原始 `claim_code`
+- 协议触发只进入“待确认”，不能直接把盘加进本地列表
 - token 必须短期有效、可撤销、可消费
+- `entry` 链接必须经过客户端校验与规范化，避免把任意畸形地址直接带入 HTTP 请求
 - 确认前必须走真实 `gateway auth + SessionDescribe`
 - 确认时必须再次做唯一性检查
 
@@ -547,7 +631,7 @@ idle
 1. `panel/api` 登录、用户、runner、磁盘、任务、导入 token
 2. `panel/web` 登录页、磁盘列表页、磁盘创建页、导入按钮
 3. `panel/runner` 注册、心跳、配置 `storer`、启动 `storer`、监控 `storer`
-4. `tauri-client` 本地回调监听
+4. `tauri-client` `yumedisk://` 协议接入与冷热启动 handoff
 5. `tauri-client` 独立导入确认对话框
 6. 用户确认后直接把网络盘加入本地列表
 
@@ -572,7 +656,7 @@ idle
 
 - 单盘
 - 单独流程
-- 本地回调
+- `yumedisk://` 协议入口
 - 独立确认对话框
 - 用户确认后直接入列表
 - 不进入 draft
