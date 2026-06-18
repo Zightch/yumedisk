@@ -2,6 +2,8 @@
 
 #include "session.h"
 
+#include <imgfmt/imgfmt_vdi.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -124,6 +126,34 @@ bool parse_size_text(const std::string& text, std::size_t* value)
     return true;
 }
 
+bool split_key_value(const std::string& text, std::string* key, std::string* value)
+{
+    const std::size_t pos = text.find('=');
+
+    if ((key == nullptr) || (value == nullptr) || (pos == std::string::npos) || (pos == 0U)) {
+        return false;
+    }
+    *key = text.substr(0, pos);
+    *value = text.substr(pos + 1U);
+    return !value->empty();
+}
+
+bool parse_vdi_image_type(const std::string& text, std::uint32_t* image_type)
+{
+    if (image_type == nullptr) {
+        return false;
+    }
+    if (text == "dynamic") {
+        *image_type = IMGFMT_VDI_IMAGE_TYPE_DYNAMIC;
+        return true;
+    }
+    if (text == "fixed") {
+        *image_type = IMGFMT_VDI_IMAGE_TYPE_FIXED;
+        return true;
+    }
+    return false;
+}
+
 bool parse_hex_bytes(const std::string& text, std::vector<std::uint8_t>* bytes, std::string* error)
 {
     std::string filtered;
@@ -221,7 +251,7 @@ void print_help()
 {
     std::cout
         << "commands:\n"
-        << "  open <raw|vdi> <path> [size=<bytes>]\n"
+        << "  open <raw|vdi> <path> [size=<bytes>] [type=<dynamic|fixed>] [block=<bytes>] [block_extra=<bytes>]\n"
         << "  close\n"
         << "  text-read <offset> <length>\n"
         << "  text-write <offset> \"<text>\"\n"
@@ -262,34 +292,82 @@ int execute_command(TestSession* session, const std::vector<std::string>& tokens
         TestFormatKind format = TestFormatKind::None;
         bool has_create_size = false;
         std::uint64_t create_size_bytes = 0;
+        bool has_create_image_type = false;
+        std::uint32_t create_image_type = 0;
+        bool has_create_block_size = false;
+        std::uint32_t create_block_size_bytes = 0;
+        bool has_create_block_extra = false;
+        std::uint32_t create_block_extra_bytes = 0;
         img_status status;
 
-        if ((tokens.size() != 3U) && (tokens.size() != 4U)) {
-            print_error(IMG_STATUS_USAGE, "usage: open <raw|vdi> <path> [size=<bytes>]");
+        if (tokens.size() < 3U) {
+            print_error(
+                IMG_STATUS_USAGE,
+                "usage: open <raw|vdi> <path> [size=<bytes>] [type=<dynamic|fixed>] [block=<bytes>] [block_extra=<bytes>]");
             return 0;
         }
         if (!imgfmt_test_parse_format(tokens[1], &format)) {
             print_error(IMG_STATUS_USAGE, "unsupported format");
             return 0;
         }
-        if (tokens.size() == 4U) {
-            const std::string prefix = "size=";
-            if (tokens[3].rfind(prefix, 0U) != 0U) {
-                print_error(IMG_STATUS_USAGE, "optional open parameter must be size=<bytes>");
+        for (std::size_t index = 3U; index < tokens.size(); ++index) {
+            std::string key;
+            std::string value;
+            std::uint64_t parsed_u64 = 0;
+
+            if (!split_key_value(tokens[index], &key, &value)) {
+                print_error(IMG_STATUS_USAGE, "optional open parameters must be key=value");
                 return 0;
             }
-            if (!parse_u64_text(tokens[3].substr(prefix.size()), &create_size_bytes)) {
-                print_error(IMG_STATUS_INVALID_ARGUMENT, "invalid create size");
-                return 0;
+            if (key == "size") {
+                if (!parse_u64_text(value, &create_size_bytes)) {
+                    print_error(IMG_STATUS_INVALID_ARGUMENT, "invalid create size");
+                    return 0;
+                }
+                has_create_size = true;
+                continue;
             }
-            has_create_size = true;
+            if (key == "type") {
+                if (!parse_vdi_image_type(value, &create_image_type)) {
+                    print_error(IMG_STATUS_INVALID_ARGUMENT, "invalid vdi image type");
+                    return 0;
+                }
+                has_create_image_type = true;
+                continue;
+            }
+            if (key == "block") {
+                if (!parse_u64_text(value, &parsed_u64) || (parsed_u64 > 0xFFFFFFFFULL)) {
+                    print_error(IMG_STATUS_INVALID_ARGUMENT, "invalid block size");
+                    return 0;
+                }
+                create_block_size_bytes = static_cast<std::uint32_t>(parsed_u64);
+                has_create_block_size = true;
+                continue;
+            }
+            if (key == "block_extra") {
+                if (!parse_u64_text(value, &parsed_u64) || (parsed_u64 > 0xFFFFFFFFULL)) {
+                    print_error(IMG_STATUS_INVALID_ARGUMENT, "invalid block extra size");
+                    return 0;
+                }
+                create_block_extra_bytes = static_cast<std::uint32_t>(parsed_u64);
+                has_create_block_extra = true;
+                continue;
+            }
+            print_error(IMG_STATUS_USAGE, "unsupported open option");
+            return 0;
         }
         status = imgfmt_test_open_with_create_size(
             session,
             format,
             tokens[2],
             has_create_size,
-            create_size_bytes);
+            create_size_bytes,
+            has_create_image_type,
+            create_image_type,
+            has_create_block_size,
+            create_block_size_bytes,
+            has_create_block_extra,
+            create_block_extra_bytes);
         if (status != IMG_STATUS_OK) {
             print_error(status, "open failed");
             return 0;

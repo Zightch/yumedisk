@@ -34,7 +34,13 @@ img_status imgfmt_test_open_with_create_size(
     TestFormatKind format,
     const std::string& path,
     bool has_create_size,
-    std::uint64_t create_size_bytes);
+    std::uint64_t create_size_bytes,
+    bool has_create_image_type,
+    std::uint32_t create_image_type,
+    bool has_create_block_size,
+    std::uint32_t create_block_size_bytes,
+    bool has_create_block_extra,
+    std::uint32_t create_block_extra_bytes);
 img_status imgfmt_test_close(TestSession* session);
 img_status imgfmt_test_read(TestSession* session, std::uint64_t offset, std::size_t length, std::vector<std::uint8_t>* data);
 img_status imgfmt_test_write(TestSession* session, std::uint64_t offset, const std::vector<std::uint8_t>& data);

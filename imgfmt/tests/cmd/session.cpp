@@ -108,7 +108,18 @@ img_status imgfmt_test_close(TestSession* session)
 
 img_status imgfmt_test_open(TestSession* session, TestFormatKind format, const std::string& path)
 {
-    return imgfmt_test_open_with_create_size(session, format, path, false, 0U);
+    return imgfmt_test_open_with_create_size(
+        session,
+        format,
+        path,
+        false,
+        0U,
+        false,
+        0U,
+        false,
+        0U,
+        false,
+        0U);
 }
 
 img_status imgfmt_test_open_with_create_size(
@@ -116,7 +127,13 @@ img_status imgfmt_test_open_with_create_size(
     TestFormatKind format,
     const std::string& path,
     bool has_create_size,
-    std::uint64_t create_size_bytes)
+    std::uint64_t create_size_bytes,
+    bool has_create_image_type,
+    std::uint32_t create_image_type,
+    bool has_create_block_size,
+    std::uint32_t create_block_size_bytes,
+    bool has_create_block_extra,
+    std::uint32_t create_block_extra_bytes)
 {
     img_status status;
 
@@ -146,6 +163,12 @@ img_status imgfmt_test_open_with_create_size(
 
             options.has_create_disk_size = has_create_size ? 1 : 0;
             options.create_disk_size_bytes = create_size_bytes;
+            options.has_create_image_type = has_create_image_type ? 1 : 0;
+            options.create_image_type = create_image_type;
+            options.has_create_block_size = has_create_block_size ? 1 : 0;
+            options.create_block_size_bytes = create_block_size_bytes;
+            options.has_create_block_extra = has_create_block_extra ? 1 : 0;
+            options.create_block_extra_bytes = create_block_extra_bytes;
             status = imgfmt_vdi_file_open_with_options(&session->host_io, &options, &session->image_file);
             break;
         }

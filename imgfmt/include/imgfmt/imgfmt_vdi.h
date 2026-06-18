@@ -8,10 +8,20 @@
 #include <stdint.h>
 
 typedef struct imgfmt_vdi_file_options imgfmt_vdi_file_options;
+typedef enum imgfmt_vdi_image_type {
+    IMGFMT_VDI_IMAGE_TYPE_DYNAMIC = 1,
+    IMGFMT_VDI_IMAGE_TYPE_FIXED = 2
+} imgfmt_vdi_image_type;
 
 struct imgfmt_vdi_file_options {
     int has_create_disk_size;
     uint64_t create_disk_size_bytes;
+    int has_create_image_type;
+    uint32_t create_image_type;
+    int has_create_block_size;
+    uint32_t create_block_size_bytes;
+    int has_create_block_extra;
+    uint32_t create_block_extra_bytes;
 };
 
 #ifdef __cplusplus

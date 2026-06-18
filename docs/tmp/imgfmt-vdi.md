@@ -4,12 +4,19 @@
 
 `VDI` 是 `imgfmt` 第一批正式格式里优先落地的对象之一。
 
-首版目标只做：
+当前阶段已落地：
 
 - 单文件
 - base disk
-- 动态分配
-- 可直接给 VirtualBox 使用
+- dynamic
+- fixed
+- 按头部真实 `block size` 读写
+- `block_extra == 0` 与 `block_extra != 0`
+- 新文件自动创建
+- `pre-header + VDIHEADER1PLUS + block map + data` 布局
+
+仍明确不做：
+
 - 不做父盘链
 - 不做快照链
 - 不做多文件 extent
@@ -88,8 +95,12 @@ pre-header -> header -> block map -> data area
 ### 4.1 做什么
 
 - 解析 `VDI` 头部
+- 解析 `VDI` pre-header
 - 解析块映射表
 - 支持动态盘读写
+- 支持固定盘读写
+- 支持按头部真实 block size 读写
+- 支持 `block_extra` 数据偏移
 - 支持按块分配
 - 支持 flush
 - 支持创建后直接给 VirtualBox 识别

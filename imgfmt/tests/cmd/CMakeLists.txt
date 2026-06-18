@@ -20,6 +20,12 @@ target_link_libraries(
 )
 
 target_compile_features(imgfmt-testcmd PRIVATE cxx_std_20)
+target_compile_definitions(
+    imgfmt-testcmd
+    PRIVATE
+    _CRT_SECURE_NO_WARNINGS
+    _FILE_OFFSET_BITS=64
+)
 
 if (MSVC)
     target_compile_options(
