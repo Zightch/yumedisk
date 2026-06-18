@@ -14,6 +14,10 @@
 - `block_extra == 0` 与 `block_extra != 0`
 - 新文件自动创建
 - `pre-header + VDIHEADER1PLUS + block map + data` 布局
+- UUID 读取 / 设置 / 重生
+- 严格检查与安全修复
+- dynamic 盘 `discard`
+- dynamic 盘 `compact/shrink`
 
 仍明确不做：
 
@@ -104,6 +108,9 @@ pre-header -> header -> block map -> data area
 - 支持按块分配
 - 支持 flush
 - 支持创建后直接给 VirtualBox 识别
+- 支持 UUID 管理
+- 支持 safe repair
+- 支持 compact / shrink / discard
 
 ### 4.2 不做什么
 
@@ -112,8 +119,8 @@ pre-header -> header -> block map -> data area
 - 多 extent
 - split disk
 - stream optimized
-- 压缩/compact 逻辑
-- 自动修复 UUID 冲突
+- 自动修复“跨文件 UUID 冲突”
+- 高风险损坏自动修复
 
 ## 5. 数据模型
 
@@ -159,6 +166,7 @@ pre-header -> header -> block map -> data area
 - 动态盘的块表状态要和“零块/未分配”区分清楚
 - 只做单文件后，快照链类 VDI 必须明确拒绝
 - shrink / compact 不能偷做成“帮上层搬数据”
+- repair 只能做安全可解释修复，不能擅自猜测高风险坏图的真实数据意图
 
 ## 8. 结论
 

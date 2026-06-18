@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -247,6 +248,147 @@ std::string to_hex_string(const std::vector<std::uint8_t>& data)
     return stream.str();
 }
 
+std::string uuid_to_text(const std::uint8_t* uuid)
+{
+    std::ostringstream stream;
+    static constexpr int groups[] = {4, 2, 2, 2, 6};
+    int group_index = 0;
+    int bytes_in_group = 0;
+
+    for (int index = 0; index < 16; ++index) {
+        if ((group_index < 5) && (bytes_in_group == groups[group_index])) {
+            stream << '-';
+            group_index += 1;
+            bytes_in_group = 0;
+        }
+        stream << std::hex
+               << std::nouppercase
+               << std::setw(2)
+               << std::setfill('0')
+               << static_cast<unsigned int>(uuid[index]);
+        bytes_in_group += 1;
+    }
+    return stream.str();
+}
+
+bool ensure_open_vdi(const TestSession* session, std::string* error)
+{
+    if (session == nullptr) {
+        if (error != nullptr) {
+            *error = "invalid session";
+        }
+        return false;
+    }
+    if (!session->image_file_opened) {
+        if (error != nullptr) {
+            *error = "no image is open";
+        }
+        return false;
+    }
+    if (session->format != TestFormatKind::Vdi) {
+        if (error != nullptr) {
+            *error = "current image is not vdi";
+        }
+        return false;
+    }
+    return true;
+}
+
+bool parse_uuid_flag_token(const std::string& text, std::uint32_t* flags)
+{
+    if (flags == nullptr) {
+        return false;
+    }
+    if (text == "image") {
+        *flags = IMGFMT_VDI_UUID_REGENERATE_IMAGE;
+        return true;
+    }
+    if (text == "modify") {
+        *flags = IMGFMT_VDI_UUID_REGENERATE_MODIFY;
+        return true;
+    }
+    if (text == "link") {
+        *flags = IMGFMT_VDI_UUID_REGENERATE_LINK;
+        return true;
+    }
+    if (text == "parent") {
+        *flags = IMGFMT_VDI_UUID_REGENERATE_PARENT;
+        return true;
+    }
+    if (text == "all") {
+        *flags = IMGFMT_VDI_UUID_REGENERATE_ALL;
+        return true;
+    }
+    return false;
+}
+
+bool parse_repair_flag_token(const std::string& text, std::uint32_t* flags)
+{
+    if (flags == nullptr) {
+        return false;
+    }
+    if (text == "image-uuid") {
+        *flags = IMGFMT_VDI_REPAIR_IMAGE_UUID_IF_ZERO;
+        return true;
+    }
+    if (text == "modify-uuid") {
+        *flags = IMGFMT_VDI_REPAIR_MODIFY_UUID_IF_ZERO;
+        return true;
+    }
+    if (text == "clear-linkage") {
+        *flags = IMGFMT_VDI_REPAIR_CLEAR_BASE_LINKAGE;
+        return true;
+    }
+    if (text == "blocks-allocated") {
+        *flags = IMGFMT_VDI_REPAIR_BLOCKS_ALLOCATED;
+        return true;
+    }
+    if (text == "fixed-block-map") {
+        *flags = IMGFMT_VDI_REPAIR_FIXED_BLOCK_MAP;
+        return true;
+    }
+    if (text == "all-safe") {
+        *flags = IMGFMT_VDI_REPAIR_ALL_SAFE;
+        return true;
+    }
+    return false;
+}
+
+void print_vdi_info(const imgfmt_vdi_file_info& info)
+{
+    std::cout
+        << "ok"
+        << " image_type=" << info.image_type
+        << " disk_size=" << info.disk_size_bytes
+        << " block_size=" << info.block_size_bytes
+        << " block_extra=" << info.block_extra_bytes
+        << " blocks=" << info.blocks_in_image
+        << " allocated=" << info.blocks_allocated
+        << " host_size=" << info.host_size_bytes
+        << "\n";
+}
+
+void print_vdi_uuids(const imgfmt_vdi_uuid_set& uuids)
+{
+    std::cout
+        << "ok"
+        << " image=\"" << uuid_to_text(uuids.image_uuid) << "\""
+        << " modify=\"" << uuid_to_text(uuids.modify_uuid) << "\""
+        << " link=\"" << uuid_to_text(uuids.link_uuid) << "\""
+        << " parent=\"" << uuid_to_text(uuids.parent_uuid) << "\""
+        << "\n";
+}
+
+void print_vdi_repair_result(const imgfmt_vdi_repair_result& result)
+{
+    std::cout
+        << "ok"
+        << " applied_flags=" << result.applied_flags
+        << " allocated=" << result.blocks_allocated
+        << " host_size=" << result.host_size_bytes
+        << "\n";
+}
+
 void print_help()
 {
     std::cout
@@ -257,6 +399,14 @@ void print_help()
         << "  text-write <offset> \"<text>\"\n"
         << "  hex-read <offset> <length>\n"
         << "  hex-write <offset> \"<hex bytes>\"\n"
+        << "  vdi-info\n"
+        << "  vdi-uuid-show\n"
+        << "  vdi-uuid-zero <image|modify|link|parent|all>...\n"
+        << "  vdi-uuid-regen <image|modify|link|parent|all>...\n"
+        << "  vdi-check\n"
+        << "  vdi-repair <image-uuid|modify-uuid|clear-linkage|blocks-allocated|fixed-block-map|all-safe>...\n"
+        << "  vdi-discard <offset> <length>\n"
+        << "  vdi-compact\n"
         << "  help\n"
         << "  exit\n";
 }
@@ -440,6 +590,201 @@ int execute_command(TestSession* session, const std::vector<std::string>& tokens
             return 0;
         }
         std::cout << "ok bytes=" << data.size() << "\n";
+        return 0;
+    }
+    if (command == "vdi-info") {
+        imgfmt_vdi_file_info info{};
+        std::string error;
+        img_status status;
+
+        if (tokens.size() != 1U) {
+            print_error(IMG_STATUS_USAGE, "usage: vdi-info");
+            return 0;
+        }
+        if (!ensure_open_vdi(session, &error)) {
+            print_error(IMG_STATUS_USAGE, error);
+            return 0;
+        }
+        status = imgfmt_vdi_file_get_info(&session->image_file, &info);
+        if (status != IMG_STATUS_OK) {
+            print_error(status, "vdi-info failed");
+            return 0;
+        }
+        print_vdi_info(info);
+        return 0;
+    }
+    if (command == "vdi-uuid-show") {
+        imgfmt_vdi_uuid_set uuids{};
+        std::string error;
+        img_status status;
+
+        if (tokens.size() != 1U) {
+            print_error(IMG_STATUS_USAGE, "usage: vdi-uuid-show");
+            return 0;
+        }
+        if (!ensure_open_vdi(session, &error)) {
+            print_error(IMG_STATUS_USAGE, error);
+            return 0;
+        }
+        status = imgfmt_vdi_file_get_uuids(&session->image_file, &uuids);
+        if (status != IMG_STATUS_OK) {
+            print_error(status, "vdi-uuid-show failed");
+            return 0;
+        }
+        print_vdi_uuids(uuids);
+        return 0;
+    }
+    if (command == "vdi-uuid-zero" || command == "vdi-uuid-regen") {
+        imgfmt_vdi_uuid_set uuids{};
+        std::uint32_t flags = 0;
+        std::string error;
+        img_status status;
+
+        if (tokens.size() < 2U) {
+            print_error(
+                IMG_STATUS_USAGE,
+                command == "vdi-uuid-zero"
+                    ? "usage: vdi-uuid-zero <image|modify|link|parent|all>..."
+                    : "usage: vdi-uuid-regen <image|modify|link|parent|all>...");
+            return 0;
+        }
+        if (!ensure_open_vdi(session, &error)) {
+            print_error(IMG_STATUS_USAGE, error);
+            return 0;
+        }
+
+        for (std::size_t index = 1U; index < tokens.size(); ++index) {
+            std::uint32_t token_flags = 0;
+            if (!parse_uuid_flag_token(tokens[index], &token_flags)) {
+                print_error(IMG_STATUS_INVALID_ARGUMENT, "invalid uuid field");
+                return 0;
+            }
+            flags |= token_flags;
+        }
+
+        if (command == "vdi-uuid-regen") {
+            status = imgfmt_vdi_file_regenerate_uuids(&session->image_file, flags);
+            if (status != IMG_STATUS_OK) {
+                print_error(status, "vdi-uuid-regen failed");
+                return 0;
+            }
+        } else {
+            status = imgfmt_vdi_file_get_uuids(&session->image_file, &uuids);
+            if (status != IMG_STATUS_OK) {
+                print_error(status, "vdi-uuid-zero failed");
+                return 0;
+            }
+            if ((flags & IMGFMT_VDI_UUID_REGENERATE_IMAGE) != 0U) {
+                std::memset(uuids.image_uuid, 0, sizeof(uuids.image_uuid));
+            }
+            if ((flags & IMGFMT_VDI_UUID_REGENERATE_MODIFY) != 0U) {
+                std::memset(uuids.modify_uuid, 0, sizeof(uuids.modify_uuid));
+            }
+            if ((flags & IMGFMT_VDI_UUID_REGENERATE_LINK) != 0U) {
+                std::memset(uuids.link_uuid, 0, sizeof(uuids.link_uuid));
+            }
+            if ((flags & IMGFMT_VDI_UUID_REGENERATE_PARENT) != 0U) {
+                std::memset(uuids.parent_uuid, 0, sizeof(uuids.parent_uuid));
+            }
+            status = imgfmt_vdi_file_set_uuids(&session->image_file, &uuids);
+            if (status != IMG_STATUS_OK) {
+                print_error(status, "vdi-uuid-zero failed");
+                return 0;
+            }
+        }
+
+        status = imgfmt_vdi_file_get_uuids(&session->image_file, &uuids);
+        if (status != IMG_STATUS_OK) {
+            print_error(status, "uuid fetch failed");
+            return 0;
+        }
+        print_vdi_uuids(uuids);
+        return 0;
+    }
+    if (command == "vdi-check" || command == "vdi-repair") {
+        imgfmt_vdi_repair_result result{};
+        std::uint32_t flags = 0;
+        std::string error;
+        img_status status;
+
+        if (!ensure_open_vdi(session, &error)) {
+            print_error(IMG_STATUS_USAGE, error);
+            return 0;
+        }
+        if (command == "vdi-check") {
+            if (tokens.size() != 1U) {
+                print_error(IMG_STATUS_USAGE, "usage: vdi-check");
+                return 0;
+            }
+        } else {
+            if (tokens.size() < 2U) {
+                print_error(
+                    IMG_STATUS_USAGE,
+                    "usage: vdi-repair <image-uuid|modify-uuid|clear-linkage|blocks-allocated|fixed-block-map|all-safe>...");
+                return 0;
+            }
+            for (std::size_t index = 1U; index < tokens.size(); ++index) {
+                std::uint32_t token_flags = 0;
+                if (!parse_repair_flag_token(tokens[index], &token_flags)) {
+                    print_error(IMG_STATUS_INVALID_ARGUMENT, "invalid repair flag");
+                    return 0;
+                }
+                flags |= token_flags;
+            }
+        }
+
+        status = imgfmt_vdi_file_check_and_repair(&session->image_file, flags, &result);
+        if (status != IMG_STATUS_OK) {
+            print_error(status, command == "vdi-check" ? "vdi-check failed" : "vdi-repair failed");
+            return 0;
+        }
+        print_vdi_repair_result(result);
+        return 0;
+    }
+    if (command == "vdi-discard") {
+        std::uint64_t offset = 0;
+        std::uint64_t length = 0;
+        std::string error;
+        img_status status;
+
+        if (tokens.size() != 3U) {
+            print_error(IMG_STATUS_USAGE, "usage: vdi-discard <offset> <length>");
+            return 0;
+        }
+        if (!ensure_open_vdi(session, &error)) {
+            print_error(IMG_STATUS_USAGE, error);
+            return 0;
+        }
+        if (!parse_u64_text(tokens[1], &offset) || !parse_u64_text(tokens[2], &length)) {
+            print_error(IMG_STATUS_INVALID_ARGUMENT, "invalid discard offset or length");
+            return 0;
+        }
+        status = imgfmt_vdi_file_discard_range(&session->image_file, offset, length);
+        if (status != IMG_STATUS_OK) {
+            print_error(status, "vdi-discard failed");
+            return 0;
+        }
+        std::cout << "ok bytes=" << length << "\n";
+        return 0;
+    }
+    if (command == "vdi-compact") {
+        std::string error;
+        img_status status;
+
+        if (tokens.size() != 1U) {
+            print_error(IMG_STATUS_USAGE, "usage: vdi-compact");
+            return 0;
+        }
+        if (!ensure_open_vdi(session, &error)) {
+            print_error(IMG_STATUS_USAGE, error);
+            return 0;
+        }
+        status = imgfmt_vdi_file_compact(&session->image_file);
+        if (status != IMG_STATUS_OK) {
+            print_error(status, "vdi-compact failed");
+            return 0;
+        }
+        std::cout << "ok\n";
         return 0;
     }
 
