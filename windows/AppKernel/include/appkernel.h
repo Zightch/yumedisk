@@ -183,6 +183,12 @@ typedef struct AK_SESSION_STATS {
     UINT64 SessionNoticesDropped;
 } AK_SESSION_STATS;
 
+typedef struct AK_COMPONENT_VERSIONS {
+    UINT32 AppKernelVersionBe;
+    UINT32 KmdfVersionBe;
+    UINT32 ScsiVersionBe;
+} AK_COMPONENT_VERSIONS;
+
 typedef struct AK_DISK_STATS {
     UINT64 ReadSlotPosts;
     UINT64 ReadSlotCompletions;
@@ -213,6 +219,9 @@ AK_API AK_STATUS AK_CALL AkQuerySessionState(
 AK_API AK_STATUS AK_CALL AkQuerySessionStats(
     AK_SESSION* session,
     AK_SESSION_STATS* out_stats);
+
+AK_API AK_STATUS AK_CALL AkQueryComponentVersions(
+    AK_COMPONENT_VERSIONS* out_versions);
 
 AK_API AK_STATUS AK_CALL AkWaitResponse(
     AK_SESSION* session,

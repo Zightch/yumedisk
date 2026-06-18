@@ -24,7 +24,7 @@ const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str =
     "auth requires <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]";
 const CREATE_TARGET_USAGE: &str =
-    "ct requires size=<mib>|smid=<id>|file=<path> [ro=<true|false>] [target=<id>]";
+    "ct requires size=<mib>|smid=<id>|file=<path> [ro=<true|false>] [read_split=<bytes>] [target=<id>]";
 
 enum LoopControl {
     Continue,
@@ -553,11 +553,11 @@ pub fn print_runtime_help() {
     println!("  nc [compress=<true|false>]");
     println!("                                     show or update live network compression config");
     println!("  sm <size-mib>                      create one shared memory area");
-    println!("  ct size=<mib> [ro=<true|false>] [target=<id>]");
+    println!("  ct size=<mib> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
     println!("                                     create one denseMem disk");
-    println!("  ct smid=<id> [ro=<true|false>] [target=<id>]");
+    println!("  ct smid=<id> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
     println!("                                     create one disk from shared memory");
-    println!("  ct file=<path> [ro=<true|false>] [target=<id>]");
+    println!("  ct file=<path> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
     println!("                                     create one disk from an existing raw file");
     println!("  rm target=<id>                     remove one disk target");
     println!("  rm target=all                      remove all disk targets");
@@ -636,8 +636,10 @@ fn parse_create_local_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskReque
     };
 
     let mut read_only = false;
+    let mut read_split_bytes = 0u32;
     let mut target_id = None;
     let mut read_only_seen = false;
+    let mut read_split_seen = false;
     let mut target_seen = false;
 
     for token in args.iter().skip(1) {
@@ -649,6 +651,13 @@ fn parse_create_local_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskReque
                 }
                 read_only = parse_bool_value(value)?;
                 read_only_seen = true;
+            }
+            "read_split" => {
+                if read_split_seen {
+                    return Err("duplicate read_split".to_string());
+                }
+                read_split_bytes = parse_u32_value(value, "read_split")?;
+                read_split_seen = true;
             }
             "target" => {
                 if target_seen {
@@ -664,6 +673,7 @@ fn parse_create_local_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskReque
     Ok(CreateLocalDiskRequest {
         source,
         read_only,
+        read_split_bytes,
         target_id,
     })
 }
@@ -995,13 +1005,19 @@ mod tests {
 
     #[test]
     fn parse_create_local_disk_args_accepts_size_and_target() {
-        let parsed = parse_create_local_disk_args(&["size=64", "ro=true", "target=5"])
+        let parsed = parse_create_local_disk_args(&[
+            "size=64",
+            "ro=true",
+            "read_split=65536",
+            "target=5",
+        ])
             .expect("parse should succeed");
         match parsed.source {
             CreateLocalDiskSource::SizeMib(size_mib) => assert_eq!(size_mib, 64),
             other => panic!("unexpected source: {:?}", other),
         }
         assert!(parsed.read_only);
+        assert_eq!(parsed.read_split_bytes, 65536);
         assert_eq!(parsed.target_id, Some(5));
     }
 
@@ -1013,6 +1029,7 @@ mod tests {
             other => panic!("unexpected source: {:?}", other),
         }
         assert!(!parsed.read_only);
+        assert_eq!(parsed.read_split_bytes, 0);
         assert_eq!(parsed.target_id, None);
     }
 
@@ -1031,6 +1048,7 @@ mod tests {
             other => panic!("unexpected source: {:?}", other),
         }
         assert!(parsed.read_only);
+        assert_eq!(parsed.read_split_bytes, 0);
         assert_eq!(parsed.target_id, Some(7));
     }
 

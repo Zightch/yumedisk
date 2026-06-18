@@ -38,6 +38,48 @@ AK_STATUS AK_CALL AkQuerySessionStats(
     return AkSessionQueryStats(session, out_stats);
 }
 
+AK_STATUS AK_CALL AkQueryComponentVersions(
+    AK_COMPONENT_VERSIONS* out_versions)
+{
+    HANDLE control_file;
+    YUMEDISK_KMDF_INFO kmdf_info;
+    YUMEDISK_SCSI_INFO scsi_info;
+    AK_STATUS status;
+    AK_STATUS result;
+
+    if (out_versions == NULL) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    out_versions->AppKernelVersionBe = AK_VERSION_BE;
+    out_versions->KmdfVersionBe = 0u;
+    out_versions->ScsiVersionBe = 0u;
+
+    status = AkProtocolOpenControlDevice(&control_file);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    result = AK_STATUS_SUCCESS;
+
+    status = AkProtocolQueryKmdfInfo(control_file, &kmdf_info, NULL);
+    if (status == AK_STATUS_SUCCESS) {
+        out_versions->KmdfVersionBe = kmdf_info.VersionBe;
+    } else {
+        result = status;
+    }
+
+    status = AkProtocolQueryScsiInfo(control_file, &scsi_info);
+    if (status == AK_STATUS_SUCCESS) {
+        out_versions->ScsiVersionBe = scsi_info.VersionBe;
+    } else if (result == AK_STATUS_SUCCESS) {
+        result = status;
+    }
+
+    (void)CloseHandle(control_file);
+    return result;
+}
+
 AK_STATUS AK_CALL AkWaitResponse(
     AK_SESSION* session,
     DWORD timeout_ms,

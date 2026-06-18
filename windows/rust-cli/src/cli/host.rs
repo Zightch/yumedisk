@@ -44,6 +44,7 @@ pub type AppResult<T> = Result<T, String>;
 pub struct CreateLocalDiskRequest {
     pub source: CreateLocalDiskSource,
     pub read_only: bool,
+    pub read_split_bytes: u32,
     pub target_id: Option<u32>,
 }
 
@@ -213,6 +214,7 @@ impl CliHost {
         let CreateLocalDiskRequest {
             source,
             read_only,
+            read_split_bytes,
             target_id,
         } = request;
         let target_id = target_id.unwrap_or_else(|| self.context.find_first_free_target());
@@ -257,7 +259,7 @@ impl CliHost {
             target_id,
             disk_size_bytes,
             read_only: read_only || source_read_only,
-            read_split_bytes: 0,
+            read_split_bytes,
             ..DiskConfig::default()
         };
 

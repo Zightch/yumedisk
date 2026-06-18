@@ -206,9 +206,18 @@ pub struct AkSessionStats {
     pub session_notices_dropped: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AkComponentVersions {
+    pub appkernel_version_be: u32,
+    pub kmdf_version_be: u32,
+    pub scsi_version_be: u32,
+}
+
 unsafe extern "C" {
     pub fn AkOpen(params: *const AkOpenParams, out_session: *mut *mut AkSession) -> AkStatus;
     pub fn AkClose(session: *mut AkSession);
+    pub fn AkQueryComponentVersions(out_versions: *mut AkComponentVersions) -> AkStatus;
     pub fn AkQuerySessionState(session: *mut AkSession, out_state: *mut AkSessionState)
     -> AkStatus;
     pub fn AkQuerySessionStats(session: *mut AkSession, out_stats: *mut AkSessionStats)

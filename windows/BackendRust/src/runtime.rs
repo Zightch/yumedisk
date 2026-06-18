@@ -31,6 +31,26 @@ fn format_version_be(version_be: u32) -> String {
     )
 }
 
+fn format_version_be_if_known(version_be: u32) -> String {
+    if version_be == 0 {
+        return String::new();
+    }
+
+    format_version_be(version_be)
+}
+
+fn make_component_version_snapshot(
+    appkernel_version_be: u32,
+    kmdf_version_be: u32,
+    scsi_version_be: u32,
+) -> types::ComponentVersionSnapshot {
+    types::ComponentVersionSnapshot {
+        appkernel_version_text: format_version_be_if_known(appkernel_version_be),
+        kmdf_version_text: format_version_be_if_known(kmdf_version_be),
+        scsi_version_text: format_version_be_if_known(scsi_version_be),
+    }
+}
+
 fn lifecycle_to_text(lifecycle: appkernel::AkLifecycleState) -> &'static str {
     match lifecycle {
         appkernel::AkLifecycleState::Init => "init",
@@ -811,15 +831,26 @@ impl BackendContext {
     }
 
     pub fn query_component_version_snapshot(&self) -> types::ComponentVersionSnapshot {
-        let Ok(session_state) = self.query_open_session_state() else {
-            return types::ComponentVersionSnapshot::default();
-        };
-
-        types::ComponentVersionSnapshot {
-            appkernel_version_text: format_version_be(session_state.appkernel_version_be),
-            kmdf_version_text: format_version_be(session_state.kmdf_version_be),
-            scsi_version_text: format_version_be(session_state.scsi_version_be),
+        if let Ok(session_state) = self.query_open_session_state() {
+            return make_component_version_snapshot(
+                session_state.appkernel_version_be,
+                session_state.kmdf_version_be,
+                session_state.scsi_version_be,
+            );
         }
+
+        let mut versions = appkernel::AkComponentVersions {
+            appkernel_version_be: 0,
+            kmdf_version_be: 0,
+            scsi_version_be: 0,
+        };
+        // SAFETY: output struct points to valid writable memory.
+        let _ = unsafe { appkernel::AkQueryComponentVersions(&mut versions) };
+        make_component_version_snapshot(
+            versions.appkernel_version_be,
+            versions.kmdf_version_be,
+            versions.scsi_version_be,
+        )
     }
 
     pub fn snapshot_log_lines(&self) -> Vec<String> {
