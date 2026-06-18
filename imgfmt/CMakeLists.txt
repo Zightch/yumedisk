@@ -42,6 +42,7 @@ set(
     include/imgfmt/img_io.h
     include/imgfmt/img_file.h
     include/imgfmt/imgfmt_raw.h
+    include/imgfmt/imgfmt_vdi.h
 )
 
 set(
@@ -49,6 +50,7 @@ set(
     src/img_io.c
     src/img_file.c
     src/raw/imgfmt_raw.c
+    src/vdi/imgfmt_vdi.c
 )
 
 function(imgfmt_configure_target target)
