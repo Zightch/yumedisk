@@ -4,13 +4,13 @@ project(imgfmt LANGUAGES C CXX)
 
 option(IMGFMT_BUILD_SHARED "Build the shared imgfmt library." ON)
 option(IMGFMT_BUILD_STATIC "Build the static imgfmt library." ON)
-option(IMGFMT_BUILD_TESTCMD "Build the imgfmt interactive test command." ON)
+option(IMGFMT_BUILD_TESTS "Build the imgfmt interactive test shell." ON)
 
 if (NOT IMGFMT_BUILD_SHARED AND NOT IMGFMT_BUILD_STATIC)
     message(FATAL_ERROR "At least one imgfmt library target must be enabled.")
 endif ()
-if (IMGFMT_BUILD_TESTCMD AND NOT IMGFMT_BUILD_STATIC)
-    message(FATAL_ERROR "imgfmt-testcmd currently requires IMGFMT_BUILD_STATIC=ON.")
+if (IMGFMT_BUILD_TESTS AND NOT IMGFMT_BUILD_STATIC)
+    message(FATAL_ERROR "imgfmt-tests currently requires IMGFMT_BUILD_STATIC=ON.")
 endif ()
 
 function(imgfmt_apply_common_settings target)
@@ -47,11 +47,6 @@ set(
     include/img/img_file.h
     include/img/img_format.h
     include/img/img_open.h
-    include/imgfmt/img_api.h
-    include/imgfmt/img_status.h
-    include/imgfmt/img_io.h
-    include/imgfmt/img_file.h
-    include/imgfmt/imgfmt_raw.h
     include/imgfmt/imgfmt_vdi.h
 )
 
@@ -107,6 +102,6 @@ if (IMGFMT_BUILD_SHARED)
     imgfmt_configure_target(imgfmt-shared)
 endif ()
 
-if (IMGFMT_BUILD_TESTCMD)
+if (IMGFMT_BUILD_TESTS)
     add_subdirectory(tests/cmd)
 endif ()

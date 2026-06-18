@@ -1,5 +1,5 @@
-#ifndef IMGFMT_TESTCMD_SESSION_H
-#define IMGFMT_TESTCMD_SESSION_H
+#ifndef IMGFMT_TESTS_SESSION_H
+#define IMGFMT_TESTS_SESSION_H
 
 #include <img/img_file.h>
 #include <img/img_io.h>

@@ -3,7 +3,6 @@
 
 #include <img/img_api.h>
 #include <img/img_file.h>
-#include <img/img_io.h>
 
 #include <stdint.h>
 
@@ -78,12 +77,6 @@ struct imgfmt_vdi_repair_result {
 extern "C" {
 #endif
 
-IMG_API img_status imgfmt_vdi_file_open_with_options(
-    img_io* host_io,
-    const imgfmt_vdi_file_options* options,
-    img_file* vdi_file);
-
-IMG_API img_status imgfmt_vdi_file_open(img_io* host_io, img_file* vdi_file);
 IMG_API img_status imgfmt_vdi_file_get_info(img_file* file, imgfmt_vdi_file_info* info);
 IMG_API img_status imgfmt_vdi_file_get_uuids(img_file* file, imgfmt_vdi_uuid_set* uuids);
 IMG_API img_status imgfmt_vdi_file_set_uuids(img_file* file, const imgfmt_vdi_uuid_set* uuids);

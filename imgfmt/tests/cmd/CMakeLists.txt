@@ -1,5 +1,5 @@
 add_executable(
-    imgfmt-testcmd
+    imgfmt-tests
     main.cpp
     shell.cpp
     session.cpp
@@ -7,21 +7,21 @@ add_executable(
 )
 
 target_include_directories(
-    imgfmt-testcmd
+    imgfmt-tests
     PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../..
 )
 
 target_link_libraries(
-    imgfmt-testcmd
+    imgfmt-tests
     PRIVATE
     imgfmt-static
 )
 
-target_compile_features(imgfmt-testcmd PRIVATE cxx_std_20)
+target_compile_features(imgfmt-tests PRIVATE cxx_std_20)
 target_compile_definitions(
-    imgfmt-testcmd
+    imgfmt-tests
     PRIVATE
     _CRT_SECURE_NO_WARNINGS
     _FILE_OFFSET_BITS=64
@@ -29,13 +29,13 @@ target_compile_definitions(
 
 if (MSVC)
     target_compile_options(
-        imgfmt-testcmd
+        imgfmt-tests
         PRIVATE
         /W4
     )
 else ()
     target_compile_options(
-        imgfmt-testcmd
+        imgfmt-tests
         PRIVATE
         -Wall
         -Wextra
@@ -43,7 +43,7 @@ else ()
     )
     if (MINGW)
         target_link_options(
-            imgfmt-testcmd
+            imgfmt-tests
             PRIVATE
             -static
             -static-libstdc++
@@ -53,7 +53,7 @@ else ()
 endif ()
 
 set_target_properties(
-    imgfmt-testcmd
+    imgfmt-tests
     PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON

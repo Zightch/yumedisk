@@ -36,39 +36,53 @@
 
 - `imgfmt` 只负责 `file`
 - `img_io` 由各程序自己实现
-- 当前阶段 `raw` 也进入 `imgfmt`
+- `imgfmt` 自己决定格式识别、格式加载、格式修复和盘语义映射
+
+公开接口分两层：
+
+- `include/img`
+  - 通用、稳定、格式无关的公开 SDK
+  - 上层程序默认只依赖这一层
+- `include/imgfmt`
+  - 格式专项公开扩展
+  - 当前主要是 `VDI` 的参数和管理接口
+
+内部实现头不进入公开目录，统一下沉在 `src/*/*.h`。
 
 ## 3. 命名策略
 
 命名分两层：
 
-- 对公泛化接口继续使用 `img_*`
-- `imgfmt` 子项目内部实现签名统一使用 `imgfmt_*`
+- 对公泛化接口使用 `img_*`
+- `imgfmt` 子项目内部实现签名使用 `imgfmt_*`
 
 例如：
 
 - 对公 `img_io`
 - 对公 `img_file`
-- 内部 `imgfmt_open`
-- 内部 `imgfmt_vmdk_open`
+- 对公 `img_file_open`
+- 内部 `imgfmt_raw_open`
+- 内部 `imgfmt_vdi_open_with_options`
 
-这样可以把共享子项目内部符号和各程序自己的公共 `img_*` 接口区分开。
+## 4. 当前格式范围
 
-## 4. 实现目标
+当前已接入：
 
-`imgfmt` 后续目标统一实现以下格式：
+- `RAW`
+- `VDI`
 
-- `raw`
-- `vmdk`
-- `vhd`
-- `vhdx`
-- `vdi`
-- `qcow2`
+后续目标：
 
-其中：
+- `VMDK`
+- `VHD`
+- `VHDX`
+- `QCOW2`
 
-- `raw` 当前已经进入 `imgfmt`，主要用于尽快验证左右接口、静态链接和最小格式闭环
-- 后续 `raw` 是否继续长期保留在 `imgfmt`，可以等 `vmdk/vhd/vhdx/vdi/qcow2` 逐步进入后再定
+当前 `RAW` 的角色固定为：
+
+- 作为统一 `img_file_open(...)` 的基础格式之一
+- 不再单独公开 `raw` 专项打开接口
+- 不再保留 `raw` 专项公开头
 
 ## 5. 对上接口
 
@@ -78,12 +92,30 @@
 - 任意偏移写
 - 任意范围填充
 - flush
-- 打开
-- 创建
 - 关闭
 - 查询逻辑大小
 
-这些接口对上保持 `img_*` 风格的泛化语义。
+打开路径固定为：
+
+- 上层统一调用 `img_file_open(host_io, options, out_file, out_result)`
+
+当前口径固定为：
+
+- `img_file_open(...)` 是唯一公开打开入口
+- 上层不再自己分发 `raw/vdi/...`
+- `RAW` 和 `VDI` 都通过统一打开入口获得 `img_file`
+- `format_options` 用来承载格式专项创建参数
+  - 例如 `IMG_FORMAT_VDI` 时使用 `imgfmt_vdi_file_options`
+
+`VDI` 的专项公开接口只处理已经打开后的管理能力，例如：
+
+- `imgfmt_vdi_file_get_info`
+- `imgfmt_vdi_file_get_uuids`
+- `imgfmt_vdi_file_set_uuids`
+- `imgfmt_vdi_file_regenerate_uuids`
+- `imgfmt_vdi_file_check_and_repair`
+- `imgfmt_vdi_file_discard_range`
+- `imgfmt_vdi_file_compact`
 
 ## 6. 对右侧 io 契约
 
@@ -94,13 +126,44 @@
 - 任意偏移读
 - 任意偏移写
 - 任意范围填充
-- 尾部扩容
-- 尾部减容
+- 尾部 `resize`
 - flush
 
-`imgfmt` 不负责这些能力的默认实现。
+固定约束：
 
-## 7. 产物
+- 越界读写直接失败
+- `imgfmt` 不替上层偷偷扩容
+- `imgfmt` 不负责默认宿主 `io` 实现
+
+## 7. 当前打开与修复口径
+
+当前统一打开入口已支持：
+
+- 显式 `RAW`
+- 显式 `VDI`
+- `AUTO` 对现有文件做最小格式识别
+- `create if empty`
+- `safe repair`
+
+当前 `AUTO` 的边界固定为：
+
+- 只适合已有文件
+- 空文件创建必须显式指定格式
+
+当前 `VDI` safe repair 的行为口径固定为：
+
+- 打开阶段先完成格式校验
+- 仅在允许范围内应用安全修复
+- 修复完成后再返回可用 `img_file`
+
+这一轮只固定行为口径，不继续为了形式再拆一层公开结构。
+
+也就是说：
+
+- 当前 `VDI` safe repair 仍收在 `vdi` 模块内部实现
+- 只要“先校验、再修复、再写回、失败则报错”的行为口径成立，就不额外引入新的公开抽象
+
+## 8. 产物
 
 子项目固定产出：
 
@@ -111,27 +174,33 @@
 
 - 命令行工具
 - 后台程序
-- 测试之外的独立可执行程序
+- 非测试用途的独立可执行程序
 
-## 8. 约束
+## 9. 当前实现状态
+
+当前已落地：
+
+- `include/img` 通用 SDK
+- `img_file_open(...)` 统一打开入口
+- `RAW` 打开
+- `VDI` 打开
+- `VDI` 创建
+- `VDI` UUID 管理
+- `VDI` safe repair
+- `VDI` discard
+- `VDI` compact
+
+当前已验证的闭环包括：
+
+- `mkfs` 新建并格式化 `RAW`
+- `mkfs` 新建并格式化 `VDI`
+- `VirtualBox` 挂载并写入 `VDI`
+- `imgfmt-tests` 重新打开并读取 `VDI`
+
+## 10. 约束
 
 - 代码必须保持纯 `C`
 - 代码必须保持纯计算层
 - 不把 `FILE*`、句柄、socket 之类平台对象暴露到公共 `file` 层
 - 不让 `imgfmt` 偷偷接管宿主 `io`
-- 不在第一版引入不必要的运行时框架
-
-## 9. 当前阶段
-
-当前阶段先落：
-
-- 左右接口最小闭环
-- `raw` 快速验证实现
-- 静态库与动态库构建骨架
-- 正式文档
-
-当前阶段先不落：
-
-- 完整格式实现
-- 完整 ABI 稳定承诺
-- 各格式真实读写逻辑
+- 不重新引入“旧公开 open 接口 + 新统一入口”双轨结构

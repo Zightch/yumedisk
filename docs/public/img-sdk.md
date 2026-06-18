@@ -47,6 +47,16 @@
 - 各程序可以有自己的实现文件和自己的上下文对象
 - 但左右两侧暴露和消费的能力语义应保持一致
 
+公开头分层固定为：
+
+- `include/img`
+  - 通用、格式无关、稳定的公开 SDK
+- `include/imgfmt`
+  - 格式专项公开扩展
+  - 当前主要承载 `VDI` 的专项参数和管理接口
+
+普通业务层默认只直接依赖 `include/img`。
+
 ## 3. 接口表
 
 ### 3.1 左侧 `img_file`
@@ -112,6 +122,16 @@
 
 - `create if empty`
 - `safe repair`
+
+`format_options` 用来承载格式专项参数，例如：
+
+- `IMG_FORMAT_VDI` 时可传 `imgfmt_vdi_file_options`
+
+当前口径固定为：
+
+- `raw` 没有单独的公开打开函数
+- `raw` 也没有单独的格式专项公开头
+- `RAW` 和 `VDI` 都统一走 `img_file_open(...)`
 
 宿主文件路径、如何新建本地文件、是否允许“存在即报错”等行为，不属于核心公开 SDK，而属于各程序自己的 `img_io` 打开层。
 

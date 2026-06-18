@@ -16,6 +16,8 @@
 #define IMGFMT_VDI_BLOCK_FREE UINT32_C(0xffffffff)
 #define IMGFMT_VDI_BLOCK_ZERO UINT32_C(0xfffffffe)
 
+#include "imgfmt_vdi_open.h"
+
 typedef struct imgfmt_vdi_pre_header {
     char text[64];
     uint32_t signature;
@@ -1878,7 +1880,7 @@ img_status imgfmt_vdi_file_compact(img_file* file)
     return imgfmt_vdi_sync(context);
 }
 
-img_status imgfmt_vdi_file_open_with_options(
+img_status imgfmt_vdi_open_with_options(
     img_io* host_io,
     const imgfmt_vdi_file_options* options,
     img_file* vdi_file)
@@ -1939,9 +1941,4 @@ img_status imgfmt_vdi_file_open_with_options(
     vdi_file->flush = vdi_file_flush;
     vdi_file->close = vdi_file_close;
     return IMG_STATUS_OK;
-}
-
-img_status imgfmt_vdi_file_open(img_io* host_io, img_file* vdi_file)
-{
-    return imgfmt_vdi_file_open_with_options(host_io, NULL, vdi_file);
 }

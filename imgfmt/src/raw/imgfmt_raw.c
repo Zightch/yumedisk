@@ -1,4 +1,4 @@
-#include "imgfmt/imgfmt_raw.h"
+#include "imgfmt_raw_open.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -70,7 +70,7 @@ static void raw_file_close(img_file* file)
     memset(file, 0, sizeof(*file));
 }
 
-img_status imgfmt_raw_file_open(img_io* host_io, img_file* raw_file)
+img_status imgfmt_raw_open(img_io* host_io, img_file* raw_file)
 {
     imgfmt_raw_file_context* context;
 

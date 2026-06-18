@@ -12,3 +12,5 @@
 - 它不自带 `io` 实现
 - 它不提供 `exe`
 - 它只产出库
+- 通用公开 SDK 固定在 `include/img`
+- 格式专项公开扩展固定在 `include/imgfmt`

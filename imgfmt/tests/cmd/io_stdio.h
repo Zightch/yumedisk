@@ -1,5 +1,5 @@
-#ifndef IMGFMT_TESTCMD_IO_STDIO_H
-#define IMGFMT_TESTCMD_IO_STDIO_H
+#ifndef IMGFMT_TESTS_IO_STDIO_H
+#define IMGFMT_TESTS_IO_STDIO_H
 
 #include <img/img_io.h>
 

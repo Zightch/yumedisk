@@ -1,7 +1,9 @@
 #include <img/img_open.h>
 
-#include <imgfmt/imgfmt_raw.h>
 #include <imgfmt/imgfmt_vdi.h>
+
+#include "raw/imgfmt_raw_open.h"
+#include "vdi/imgfmt_vdi_open.h"
 
 #include <string.h>
 
@@ -76,7 +78,7 @@ static img_status img_file_open_raw(
         }
     }
 
-    return imgfmt_raw_file_open(host_io, out_file);
+    return imgfmt_raw_open(host_io, out_file);
 }
 
 static img_status img_file_open_build_vdi_options(
@@ -134,7 +136,7 @@ static img_status img_file_open_vdi(
         return status;
     }
 
-    status = imgfmt_vdi_file_open_with_options(host_io, &vdi_options, out_file);
+    status = imgfmt_vdi_open_with_options(host_io, &vdi_options, out_file);
     if (status != IMG_STATUS_OK) {
         return status;
     }
