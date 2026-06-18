@@ -4,7 +4,9 @@
 
 当前目标：
 
-- 输入普通文件路径，按 raw block device 处理
+- 输入普通文件路径，按容器后端处理
+- `.vdi` 后缀走 VDI 容器
+- 其他路径默认按 raw block device 处理
 - 先按 `GPT` / `MBR` 规划分区窗口
 - 在非分区表区域执行快速格式化
 - 再回写分区表项
@@ -21,6 +23,7 @@
   - `imgfmt` 静态库链接
   - `img_file` 统一文件级对象
   - `imgfmt_raw_file_open` / `img_raw_file_open` raw 文件语义层
+  - `imgfmt_vdi_file_open_with_options` / `img_vdi_file_open` VDI 文件语义层
   - `partition/` GPT / MBR 分区表与分区视图
   - `fs/` FAT16 / FAT32 / exFAT 快速格式化
   - `fs/` NTFS 最小可挂载实现
@@ -36,6 +39,7 @@ mkfs/
     io        宿主文件 I/O 实现
     file      统一文件级对象头
     file/raw  指向 `imgfmt` raw 的薄转调层
+    file/vdi  指向 `imgfmt` VDI 的薄转调层
 ```
 
 构建：
@@ -49,5 +53,6 @@ cmake --build build/mkfs
 
 ```bash
 build/mkfs/yumedisk-mkfs --fs fat32 --path disk.img --new 64
+build/mkfs/yumedisk-mkfs --fs fat16 --path disk.vdi --new 64
 build/mkfs/yumedisk-mkfs -f fat16 -p disk.img -P mbr
 ```

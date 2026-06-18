@@ -4,6 +4,7 @@ add_library(
     io/stdio_file.c
     status.c
     file/raw/raw.c
+    file/vdi/vdi.c
 )
 
 target_include_directories(
@@ -13,6 +14,7 @@ target_include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/io
     ${CMAKE_CURRENT_SOURCE_DIR}/file
     ${CMAKE_CURRENT_SOURCE_DIR}/file/raw
+    ${CMAKE_CURRENT_SOURCE_DIR}/file/vdi
 )
 
 set_target_properties(

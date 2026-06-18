@@ -2,6 +2,7 @@
 
 #include "../backend/file/file.h"
 #include "../backend/file/raw/raw.h"
+#include "../backend/file/vdi/vdi.h"
 #include "../backend/io/io.h"
 #include "../backend/status.h"
 #include "../fs/formatter.h"
@@ -11,6 +12,44 @@
 #include <ctype.h>
 #include <string.h>
 #include <stdio.h>
+
+typedef enum mkfs_backend_file_kind {
+    MKFS_BACKEND_FILE_KIND_RAW = 1,
+    MKFS_BACKEND_FILE_KIND_VDI = 2
+} mkfs_backend_file_kind;
+
+static int path_has_extension(const char* path, const char* extension) {
+    size_t path_length;
+    size_t extension_length;
+    size_t index;
+
+    if ((path == NULL) || (extension == NULL)) {
+        return 0;
+    }
+
+    path_length = strlen(path);
+    extension_length = strlen(extension);
+    if (path_length < extension_length) {
+        return 0;
+    }
+
+    for (index = 0U; index < extension_length; ++index) {
+        unsigned char lhs = (unsigned char)path[(path_length - extension_length) + index];
+        unsigned char rhs = (unsigned char)extension[index];
+
+        if (tolower(lhs) != tolower(rhs)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static mkfs_backend_file_kind select_backend_file_kind(const mkfs_options* options) {
+    if ((options != NULL) && path_has_extension(options->path, ".vdi")) {
+        return MKFS_BACKEND_FILE_KIND_VDI;
+    }
+    return MKFS_BACKEND_FILE_KIND_RAW;
+}
 
 static void print_summary(const mkfs_options* options, const mkfs_layout* layout) {
     fprintf(
@@ -26,12 +65,19 @@ static void print_summary(const mkfs_options* options, const mkfs_layout* layout
     );
 }
 
-static void fill_io_options(const mkfs_options* options, img_io_options* io_options) {
+static void fill_io_options(
+    const mkfs_options* options,
+    mkfs_backend_file_kind backend_kind,
+    img_io_options* io_options) {
     memset(io_options, 0, sizeof(*io_options));
     io_options->path = options->path;
     io_options->sector_size = options->sector_size;
     io_options->has_create_size = options->has_new_size;
-    io_options->create_size_bytes = options->new_size_mib * 1024ULL * 1024ULL;
+    if (backend_kind == MKFS_BACKEND_FILE_KIND_VDI) {
+        io_options->create_size_bytes = 0U;
+    } else {
+        io_options->create_size_bytes = options->new_size_mib * 1024ULL * 1024ULL;
+    }
 }
 
 static void fill_volume_info(const mkfs_layout* layout, mkfs_volume_info* volume) {
@@ -41,10 +87,22 @@ static void fill_volume_info(const mkfs_layout* layout, mkfs_volume_info* volume
     volume->start_lba = layout->partition_first_lba;
 }
 
+static mkfs_status open_backend_file(
+    img_io* host_io,
+    const mkfs_options* options,
+    mkfs_backend_file_kind backend_kind,
+    img_file* backend_file) {
+    if (backend_kind == MKFS_BACKEND_FILE_KIND_VDI) {
+        return img_vdi_file_open(host_io, options, backend_file);
+    }
+    return img_raw_file_open(host_io, backend_file);
+}
+
 static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout) {
     img_io_options io_options;
     img_io host_io;
     img_file backend_file;
+    mkfs_backend_file_kind backend_kind;
     uint64_t size_bytes;
     mkfs_status status;
 
@@ -58,13 +116,14 @@ static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout
         return mkfs_partition_build_layout(options, size_bytes, layout);
     }
 
-    fill_io_options(options, &io_options);
+    backend_kind = select_backend_file_kind(options);
+    fill_io_options(options, backend_kind, &io_options);
     status = img_stdio_file_open(&io_options, &host_io);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    status = img_raw_file_open(&host_io, &backend_file);
+    status = open_backend_file(&host_io, options, backend_kind, &backend_file);
     if (status != MKFS_STATUS_OK) {
         img_io_close(&host_io);
         return status;
@@ -82,6 +141,7 @@ static mkfs_status run_mkfs(const mkfs_options* options, mkfs_layout* layout) {
     img_file backend_file;
     img_file volume_file;
     mkfs_volume_info volume;
+    mkfs_backend_file_kind backend_kind;
     mkfs_partition_type partition_type;
     const mkfs_formatter* formatter;
     mkfs_status status;
@@ -95,13 +155,14 @@ static mkfs_status run_mkfs(const mkfs_options* options, mkfs_layout* layout) {
         return MKFS_STATUS_UNSUPPORTED;
     }
 
-    fill_io_options(options, &io_options);
+    backend_kind = select_backend_file_kind(options);
+    fill_io_options(options, backend_kind, &io_options);
     status = img_stdio_file_open(&io_options, &host_io);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    status = img_raw_file_open(&host_io, &backend_file);
+    status = open_backend_file(&host_io, options, backend_kind, &backend_file);
     if (status != MKFS_STATUS_OK) {
         img_io_close(&host_io);
         return status;
