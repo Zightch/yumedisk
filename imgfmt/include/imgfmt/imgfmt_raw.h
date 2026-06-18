@@ -1,9 +1,9 @@
 #ifndef IMGFMT_RAW_H
 #define IMGFMT_RAW_H
 
-#include "img_api.h"
-#include "img_file.h"
-#include "img_io.h"
+#include <img/img_api.h>
+#include <img/img_file.h>
+#include <img/img_io.h>
 
 #ifdef __cplusplus
 extern "C" {

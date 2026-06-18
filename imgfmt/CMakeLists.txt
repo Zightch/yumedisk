@@ -41,6 +41,12 @@ endfunction()
 
 set(
     IMGFMT_PUBLIC_HEADERS
+    include/img/img_api.h
+    include/img/img_status.h
+    include/img/img_io.h
+    include/img/img_file.h
+    include/img/img_format.h
+    include/img/img_open.h
     include/imgfmt/img_api.h
     include/imgfmt/img_status.h
     include/imgfmt/img_io.h
@@ -53,6 +59,7 @@ set(
     IMGFMT_SOURCES
     src/img_io.c
     src/img_file.c
+    src/img_open.c
     src/raw/imgfmt_raw.c
     src/vdi/imgfmt_vdi.c
 )

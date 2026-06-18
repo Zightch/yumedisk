@@ -3,8 +3,15 @@
 
 #include "../../common.h"
 
-#include <imgfmt/img_io.h>
+#include <img/img_io.h>
 
-mkfs_status img_stdio_file_open(const img_io_options* options, img_io* io);
+typedef struct img_stdio_file_open_options {
+    const char* path;
+    uint32_t sector_size;
+    int create_if_missing;
+    int fail_if_exists;
+} img_stdio_file_open_options;
+
+mkfs_status img_stdio_file_open(const img_stdio_file_open_options* options, img_io* io);
 
 #endif

@@ -1,9 +1,9 @@
 #ifndef IMGFMT_VDI_H
 #define IMGFMT_VDI_H
 
-#include "img_api.h"
-#include "img_file.h"
-#include "img_io.h"
+#include <img/img_api.h>
+#include <img/img_file.h>
+#include <img/img_io.h>
 
 #include <stdint.h>
 

@@ -1,8 +1,8 @@
 #ifndef IMGFMT_TESTCMD_SESSION_H
 #define IMGFMT_TESTCMD_SESSION_H
 
-#include <imgfmt/img_file.h>
-#include <imgfmt/img_io.h>
+#include <img/img_file.h>
+#include <img/img_io.h>
 
 #include <cstddef>
 #include <cstdint>

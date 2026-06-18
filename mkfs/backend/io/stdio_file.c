@@ -233,7 +233,7 @@ static void stdio_file_close(img_io* io) {
     memset(io, 0, sizeof(*io));
 }
 
-mkfs_status img_stdio_file_open(const img_io_options* options, img_io* io) {
+mkfs_status img_stdio_file_open(const img_stdio_file_open_options* options, img_io* io) {
     img_stdio_file_context* context;
     mkfs_status status;
     int exists;
@@ -250,34 +250,10 @@ mkfs_status img_stdio_file_open(const img_io_options* options, img_io* io) {
         return MKFS_STATUS_NO_MEMORY;
     }
 
-    if (options->has_create_size) {
-        if (exists) {
+    if (exists) {
+        if (options->fail_if_exists) {
             free(context);
             return MKFS_STATUS_ALREADY_EXISTS;
-        }
-        context->stream = fopen(options->path, "wb+");
-        if (context->stream == NULL) {
-            free(context);
-            return MKFS_STATUS_IO_ERROR;
-        }
-        if (options->create_size_bytes > 0U) {
-            status = resize_file_quick(context->stream, options->create_size_bytes, 0U);
-            if (status != MKFS_STATUS_OK) {
-                fclose(context->stream);
-                free(context);
-                return status;
-            }
-            if (fflush(context->stream) != 0) {
-                fclose(context->stream);
-                free(context);
-                return MKFS_STATUS_IO_ERROR;
-            }
-        }
-        io->size_bytes = options->create_size_bytes;
-    } else {
-        if (!exists) {
-            free(context);
-            return MKFS_STATUS_NOT_FOUND;
         }
         context->stream = fopen(options->path, "rb+");
         if (context->stream == NULL) {
@@ -290,6 +266,17 @@ mkfs_status img_stdio_file_open(const img_io_options* options, img_io* io) {
             free(context);
             return status;
         }
+    } else {
+        if (!options->create_if_missing) {
+            free(context);
+            return MKFS_STATUS_NOT_FOUND;
+        }
+        context->stream = fopen(options->path, "wb+");
+        if (context->stream == NULL) {
+            free(context);
+            return MKFS_STATUS_IO_ERROR;
+        }
+        io->size_bytes = 0U;
     }
 
     if ((io->size_bytes % (uint64_t)options->sector_size) != 0U) {

@@ -19,11 +19,11 @@
 
 - 已落地：
   - CLI 参数解析
-  - `img_io` 宿主文件随机 I/O 与大小管理
+  - `img_io` 宿主文件随机 I/O 与空文件创建管理
   - `imgfmt` 静态库链接
   - `img_file` 统一文件级对象
-  - `imgfmt_raw_file_open` / `img_raw_file_open` raw 文件语义层
-  - `imgfmt_vdi_file_open_with_options` / `img_vdi_file_open` VDI 文件语义层
+  - `img_file_open` 统一文件级打开入口
+  - `raw` / `VDI` 由 `imgfmt` 自己分发和加载
   - `partition/` GPT / MBR 分区表与分区视图
   - `fs/` FAT16 / FAT32 / exFAT 快速格式化
   - `fs/` NTFS 最小可挂载实现
@@ -38,8 +38,6 @@ mkfs/
   backend/
     io        宿主文件 I/O 实现
     file      统一文件级对象头
-    file/raw  指向 `imgfmt` raw 的薄转调层
-    file/vdi  指向 `imgfmt` VDI 的薄转调层
 ```
 
 构建：

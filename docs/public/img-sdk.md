@@ -83,23 +83,39 @@
 - `flush`
 - `close`
 
-### 3.3 打开参数
+### 3.3 格式枚举
 
-`img_io_options`
+核心公开层应有统一格式枚举，例如：
 
-字段：
+- `IMG_FORMAT_AUTO`
+- `IMG_FORMAT_RAW`
+- `IMG_FORMAT_VDI`
+- 以及后续扩展格式
 
-- `path`
-- `sector_size`
-- `has_create_size`
-- `create_size_bytes`
+它的职责是表达“要打开哪一种 `file` 语义”，而不是表达宿主文件如何被程序打开。
 
-其中：
+### 3.4 统一打开入口
 
-- `create_size_bytes` 是新建文件时的目标绝对大小
-- `create_size_bytes = 0` 合法，会创建 `0` 字节文件
+核心公开层应有统一 `file` 打开入口，例如：
 
-### 3.4 函数
+- `img_file_open(host_io, options, out_file, out_result)`
+
+其中 `options` 至少应包含：
+
+- `format`
+- `open_flags`
+- `create_disk_size_bytes`
+- `format_options`
+- `format_options_size`
+
+`open_flags` 这一层只表达通用语义，例如：
+
+- `create if empty`
+- `safe repair`
+
+宿主文件路径、如何新建本地文件、是否允许“存在即报错”等行为，不属于核心公开 SDK，而属于各程序自己的 `img_io` 打开层。
+
+### 3.5 函数
 
 - `img_io_read_at(io, offset, data, length)`
 - `img_io_write_at(io, offset, data, length)`
@@ -179,6 +195,12 @@
 - 上层不直接面对宿主平台 API
 - `img_file` 自己负责把逻辑空间映射到右侧 `img_io`
 
+如果上层使用的是统一打开入口，则还应满足：
+
+- 上层只表达目标格式和打开策略
+- 具体 `raw/vdi/...` 的加载逻辑由 `imgfmt` 自己决定
+- 格式自检和允许范围内的安全修复也由 `imgfmt` 负责
+
 ### 6.2 右侧 `img_io` 范围逻辑
 
 `img_io` 的合法访问区间始终是：
@@ -224,6 +246,8 @@
 - 不要把左侧 `img_file` 和右侧 `img_io` 混成一个层。
 - 不要把 `img_io` 当成镜像格式层。
 - 不要让上层直接依赖右侧宿主文件细节。
+- 不要把宿主文件路径、创建策略、平台文件行为塞进核心 `img_io` SDK 头里。
+- 不要让每个上层程序都自己再分发一次 `raw/vdi/vmdk/...`。
 - 不要在 `write_at` 越界时自动扩容。
 - 不要把变更做成“帮上层保数据”的智能层。
 - 不要假设 `resize` 后新增区间一定已经被完整慢速填充。
@@ -254,6 +278,7 @@
 
 1. 程序创建自己的 `img_io` 实现对象
 2. 上层拿到 `img_io*`
-3. 上层按范围语义发起读写 / 填充 / 扩缩容
-4. 完成后调用 `flush`
-5. 最后调用 `close`
+3. 上层通过统一 `img_file_open(...)` 拿到 `img_file`
+4. 上层按范围语义发起读写 / 填充 / 扩缩容
+5. 完成后调用 `flush`
+6. 最后调用 `close`

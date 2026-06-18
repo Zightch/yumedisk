@@ -2,7 +2,8 @@
 
 #include "io_stdio.h"
 
-#include <imgfmt/imgfmt_raw.h>
+#include <img/img_open.h>
+#include <img/img_format.h>
 #include <imgfmt/imgfmt_vdi.h>
 
 #include <algorithm>
@@ -135,7 +136,10 @@ img_status imgfmt_test_open_with_create_size(
     bool has_create_block_extra,
     std::uint32_t create_block_extra_bytes)
 {
-    img_status status;
+    img_file_open_options open_options{};
+    imgfmt_vdi_file_options vdi_options{};
+    img_format_kind format_kind = IMG_FORMAT_AUTO;
+    img_status status = IMG_STATUS_OK;
 
     if (session == nullptr) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -144,7 +148,7 @@ img_status imgfmt_test_open_with_create_size(
         return IMG_STATUS_ALREADY_EXISTS;
     }
 
-    if ((format == TestFormatKind::Vdi) && has_create_size) {
+    if (has_create_size) {
         status = imgfmt_test_stdio_open_or_create_empty(path.c_str(), &session->host_io);
     } else {
         status = imgfmt_test_stdio_open(path.c_str(), &session->host_io);
@@ -154,28 +158,35 @@ img_status imgfmt_test_open_with_create_size(
     }
     session->host_io_opened = true;
 
+    open_options.open_flags = IMG_OPEN_FLAG_SAFE_REPAIR;
+    if (has_create_size) {
+        open_options.open_flags |= IMG_OPEN_FLAG_CREATE_IF_EMPTY;
+        open_options.create_disk_size_bytes = create_size_bytes;
+    }
     switch (format) {
         case TestFormatKind::Raw:
-            status = imgfmt_raw_file_open(&session->host_io, &session->image_file);
+            format_kind = IMG_FORMAT_RAW;
             break;
-        case TestFormatKind::Vdi: {
-            imgfmt_vdi_file_options options{};
+        case TestFormatKind::Vdi:
+            vdi_options.has_create_image_type = has_create_image_type ? 1 : 0;
+            vdi_options.create_image_type = create_image_type;
+            vdi_options.has_create_block_size = has_create_block_size ? 1 : 0;
+            vdi_options.create_block_size_bytes = create_block_size_bytes;
+            vdi_options.has_create_block_extra = has_create_block_extra ? 1 : 0;
+            vdi_options.create_block_extra_bytes = create_block_extra_bytes;
 
-            options.has_create_disk_size = has_create_size ? 1 : 0;
-            options.create_disk_size_bytes = create_size_bytes;
-            options.has_create_image_type = has_create_image_type ? 1 : 0;
-            options.create_image_type = create_image_type;
-            options.has_create_block_size = has_create_block_size ? 1 : 0;
-            options.create_block_size_bytes = create_block_size_bytes;
-            options.has_create_block_extra = has_create_block_extra ? 1 : 0;
-            options.create_block_extra_bytes = create_block_extra_bytes;
-            status = imgfmt_vdi_file_open_with_options(&session->host_io, &options, &session->image_file);
+            format_kind = IMG_FORMAT_VDI;
+            open_options.format_options = &vdi_options;
+            open_options.format_options_size = sizeof(vdi_options);
             break;
-        }
         case TestFormatKind::None:
         default:
             status = IMG_STATUS_INVALID_ARGUMENT;
             break;
+    }
+    if (status != IMG_STATUS_INVALID_ARGUMENT) {
+        open_options.format = format_kind;
+        status = img_file_open(&session->host_io, &open_options, &session->image_file, NULL);
     }
     if (status != IMG_STATUS_OK) {
         img_io_close(&session->host_io);

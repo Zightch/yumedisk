@@ -67,12 +67,14 @@
 
 当前仍不干净的点：
 
-- `imgfmt/include` 只有一层 `include/imgfmt`
-- 通用对公头和格式专项头混在同一目录
-- `img_io.h` 当前还夹带了偏宿主程序侧的 `img_io_options`
-- `mkfs` 仍然自己按后缀分发 `raw/vdi`
-- `mkfs/backend/file/raw` 和 `mkfs/backend/file/vdi` 仍然只是转调 `imgfmt` 的薄层
-- `testcmd` 的 `vdi-*` 指令已经直打 `imgfmt_vdi_*`，但这些格式专项接口和通用主接口还没有被明确分层
+- `include/img` 已经落地，`img_file_open(...)` 已经接进 `RAW + VDI`
+- `mkfs` 已经删除 `raw/vdi` 薄层，改为直接走统一打开入口
+- `imgfmt-testcmd` 的 `open raw/vdi` 已经改走统一打开入口
+- 当前剩余问题主要变成：
+  - `imgfmt_raw_file_open` / `imgfmt_vdi_file_open*` 这组旧接口还作为兼容面存在
+  - `VDI` 的 safe repair 当前已经接入统一打开入口，但内部还是“repair 逻辑 + sync”收在同一实现里，后续是否继续下拆要再判断
+  - 正式文档还没有把 `img_format` / `img_open` 新口径完整同步到项目级文档
+  - 自动化覆盖目前仍以编译和最小联通验证为主，还没形成更系统的回归测试集
 
 如果继续沿着当前结构扩展 `vmdk/vhd/vhdx/qcow2`，会出现下面这些长期问题：
 
@@ -162,57 +164,27 @@ safe repair 的目标口径是：
   - 不再自己做格式选择后的二次桥接
   - 不再关心 `UUID`、`VDI block map`、专项 repair 规则
 
-这一轮工作内容按下面顺序推进：
+剩余工作内容按下面顺序推进：
 
-1. 接口与目录重构
-- 新建 `include/img`
-- 拆分当前 `img_api/img_status/img_io/img_file` 到 `include/img`
-- 新增 `img_format.h`
-- 新增统一打开入口头，如 `img_open.h`
-- 调整源码内部引用，避免继续把通用头放在 `imgfmt/` 目录下
-- 给 `src/` 补内部头布局，明确内部实现不再借对公头充当内部共享头
+1. 兼容层清理
+- 评估 `imgfmt_raw.h`
+- 评估 `imgfmt_vdi_file_open*` 是否保留为短期兼容层
+- 判断旧接口是继续保留为显式兼容面，还是直接收紧到统一打开入口 + 格式专项管理接口两层
 
-2. 统一打开入口
-- 定义统一格式枚举：
-  - `AUTO`
-  - `RAW`
-  - `VDI`
-  - 预留后续 `VMDK/VHD/VHDX/QCOW2`
-- 定义统一打开参数：
-  - 目标格式
-  - 是否允许创建
-  - 盘大小
-  - 打开策略
-  - 可选格式专项参数
-- 落地 `img_file_open(...)`
-- 首批接入：
-  - `RAW`
-  - `VDI`
-
-3. safe repair 收口
-- 把 `VDI` 打开路径整理为：
-  - parse
-  - validate
+2. safe repair 内部结构再收口
+- 评估是否要把 `VDI` 当前“repair + sync”实现继续下拆为更明确的：
   - in-memory repair plan
   - repair self-check
   - commit
-- 把显式 `vdi-check/vdi-repair` 与默认打开路径的 safe repair 口径对齐
-- 明确默认 safe repair 允许什么，不允许什么
+- 如果当前实现已经足够清晰，则明确固定口径，不再继续过度拆分
 
-4. 调用方切换
-- 先改 `imgfmt-testcmd`
-  - `open raw/vdi` 改走统一 `img_file_open(...)`
-  - `vdi-*` 指令继续保留为格式专项扩展接口
-- 再改 `mkfs`
-  - 去掉 `backend/file/raw`
-  - 去掉 `backend/file/vdi`
-  - 去掉 `main.c` 中按后缀做的过渡分发逻辑
-  - 改为直接通过统一 `imgfmt` 接口拿到 `img_file`
+3. 正式文档同步
+- 继续补 `img-sdk`、`mkfs` 和后续 `docs/projects/imgfmt/` 的正式口径
+- 把 `img_format`、`img_open`、统一打开入口和 safe repair 边界写进正式文档
 
-5. 兼容层清理
-- 评估 `imgfmt_raw.h`
-- 评估 `imgfmt_vdi_file_open*` 是否保留为短期兼容层
-- 删掉已经没有必要存在的旧桥接、旧包装和旧 include 路径
+4. 测试补强
+- 补统一打开入口的专项测试或更稳定的命令验证
+- 继续保留 `mkfs -> VirtualBox -> testcmd` 闭环作为高价值联测
 
 当前轮范围只收：
 
@@ -232,8 +204,8 @@ safe repair 的目标口径是：
 
 当前优先动作固定为：
 
-1. 先补 `imgfmt` 新的对公头分层骨架与统一打开入口设计骨架
-2. 保持 `RAW + VDI` 为首批唯一接入格式
+1. 先决定旧 `imgfmt_raw_file_open` / `imgfmt_vdi_file_open*` 的兼容策略
+2. 再根据兼容策略继续清理对公接口面
 
 风险与注意事项：
 

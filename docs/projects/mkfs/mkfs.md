@@ -94,17 +94,15 @@ mkfs/
       stdio    基于 `FILE*` 的宿主文件实现
     file/
       file     统一文件级对象头
-      raw      指向 `imgfmt` raw 的薄转调层
 ```
 
 层间边界固定为：
 
 - `backend/io` 对外暴露 `img_io`，只处理宿主文件对象、平台 I/O 差异、文件大小与范围内随机访问。
 - `backend/file` 当前只保留 `img_file` 统一头定义接入点。
-- `backend/file/raw` 当前只做薄转调，真实 `raw` 语义暂时收在 `imgfmt` 里用于快速验证共享 file 层闭环。
 - `partition` 一方面维护自己的 `GPT/MBR` 元数据，另一方面也实现同样的文件级视图接口，把文件系统可操作区间映射成从 `0` 开始的子区间。
 - `fs` 只感知统一的 `img_file` 接口，不直接感知宿主平台或分区表细节。
-- `cmd` 负责把参数解析、交互确认、host io 打开、raw file 打开、分区布局、文件系统格式化和分区表写回编排成完整流程。
+- `cmd` 负责把参数解析、交互确认、host io 打开、统一 `imgfmt` 文件打开、分区布局、文件系统格式化和分区表写回编排成完整流程。
 
 当前统一 I/O 语义为：
 
@@ -141,8 +139,8 @@ mkfs/
 
 - 命令行参数解析与交互确认
 - `backend/io` 宿主文件能力
-- `imgfmt` 最小 `file/raw` 共享实现
-- `backend/file/raw` 对 `imgfmt` 的薄转调
+- `imgfmt` 统一文件级打开入口
+- `imgfmt` `raw` / `VDI` 文件语义接入
 - `GPT/MBR` 分区布局、分区表写回和分区视图
 - `FAT16` / `FAT32` / `exFAT` 快速格式化
 - 最小可挂载 `NTFS 3.1` 快速格式化
