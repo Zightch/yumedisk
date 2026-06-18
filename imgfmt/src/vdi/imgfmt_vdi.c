@@ -11,6 +11,9 @@
 #define IMGFMT_VDI_BLOCK_ZERO UINT32_C(0xfffffffe)
 
 #define IMGFMT_VDI_IMAGE_TYPE_DYNAMIC UINT32_C(1)
+#define IMGFMT_VDI_VERSION_UINT32 UINT32_C(0x00010001)
+#define IMGFMT_VDI_HEADER_SIZE_UINT32 UINT32_C(512)
+#define IMGFMT_VDI_MIN_FILE_INFO "<<< Oracle VM VirtualBox Disk Image >>>"
 
 typedef struct imgfmt_vdi_header {
     char text[64];
@@ -46,6 +49,9 @@ typedef struct imgfmt_vdi_file_context {
     uint32_t block_map_bytes;
     uint32_t block_map_padded_bytes;
 } imgfmt_vdi_file_context;
+
+static img_status imgfmt_vdi_store_header(imgfmt_vdi_file_context* context);
+static img_status imgfmt_vdi_store_block_map(imgfmt_vdi_file_context* context);
 
 static void imgfmt_vdi_write_le32(unsigned char* data, uint32_t value)
 {
@@ -200,6 +206,90 @@ static uint32_t imgfmt_vdi_round_up_u32(uint32_t value, uint32_t alignment)
         return value;
     }
     return value + (alignment - remainder);
+}
+
+static img_status imgfmt_vdi_initialize_dynamic_layout(
+    imgfmt_vdi_file_context* context,
+    uint64_t disk_size_bytes)
+{
+    uint64_t blocks64;
+    uint64_t required_size;
+    uint32_t block_map_bytes;
+    uint32_t block_map_padded_bytes;
+    img_status status;
+
+    if (context == NULL) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (disk_size_bytes == 0U) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if ((disk_size_bytes % IMGFMT_VDI_SECTOR_SIZE) != 0U) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+
+    blocks64 = disk_size_bytes / IMGFMT_VDI_DEFAULT_BLOCK_SIZE;
+    if ((disk_size_bytes % IMGFMT_VDI_DEFAULT_BLOCK_SIZE) != 0U) {
+        blocks64 += 1U;
+    }
+    if ((blocks64 == 0U) || (blocks64 > UINT32_MAX)) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+
+    block_map_bytes = (uint32_t)blocks64 * (uint32_t)sizeof(uint32_t);
+    block_map_padded_bytes = imgfmt_vdi_round_up_u32(block_map_bytes, IMGFMT_VDI_SECTOR_SIZE);
+    required_size = (uint64_t)IMGFMT_VDI_HEADER_SIZE_UINT32 +
+                    (uint64_t)block_map_padded_bytes;
+
+    memset(&context->header, 0, sizeof(context->header));
+    memcpy(context->header.text, IMGFMT_VDI_MIN_FILE_INFO, sizeof(IMGFMT_VDI_MIN_FILE_INFO) - 1U);
+    context->header.signature = IMGFMT_VDI_SIGNATURE;
+    context->header.version = IMGFMT_VDI_VERSION_UINT32;
+    context->header.header_size = IMGFMT_VDI_HEADER_SIZE_UINT32;
+    context->header.image_type = IMGFMT_VDI_IMAGE_TYPE_DYNAMIC;
+    context->header.image_flags = 0U;
+    context->header.offset_bmap = IMGFMT_VDI_HEADER_SIZE_UINT32;
+    context->header.offset_data = IMGFMT_VDI_HEADER_SIZE_UINT32 + block_map_padded_bytes;
+    context->header.cylinders = 0U;
+    context->header.heads = 0U;
+    context->header.sectors = 0U;
+    context->header.sector_size = IMGFMT_VDI_SECTOR_SIZE;
+    context->header.unused1 = 0U;
+    context->header.disk_size = disk_size_bytes;
+    context->header.block_size = IMGFMT_VDI_DEFAULT_BLOCK_SIZE;
+    context->header.block_extra = 0U;
+    context->header.blocks_in_image = (uint32_t)blocks64;
+    context->header.blocks_allocated = 0U;
+
+    context->block_map_bytes = block_map_bytes;
+    context->block_map_padded_bytes = block_map_padded_bytes;
+    context->block_map = (uint32_t*)calloc((size_t)context->header.blocks_in_image, sizeof(uint32_t));
+    if (context->block_map == NULL) {
+        return IMG_STATUS_NO_MEMORY;
+    }
+    {
+        uint32_t index;
+
+        for (index = 0U; index < context->header.blocks_in_image; ++index) {
+            context->block_map[index] = IMGFMT_VDI_BLOCK_FREE;
+        }
+    }
+
+    if (required_size > context->host_io->size_bytes) {
+        status = img_io_resize(context->host_io, required_size);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+    }
+    status = imgfmt_vdi_store_header(context);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    status = imgfmt_vdi_store_block_map(context);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    return img_io_flush(context->host_io);
 }
 
 static img_status imgfmt_vdi_decode_header(const unsigned char* raw_header, imgfmt_vdi_header* header)
@@ -640,7 +730,10 @@ static void vdi_file_close(img_file* file)
     memset(file, 0, sizeof(*file));
 }
 
-img_status imgfmt_vdi_file_open(img_io* host_io, img_file* vdi_file)
+img_status imgfmt_vdi_file_open_with_options(
+    img_io* host_io,
+    const imgfmt_vdi_file_options* options,
+    img_file* vdi_file)
 {
     imgfmt_vdi_file_context* context;
     img_status status;
@@ -662,15 +755,28 @@ img_status imgfmt_vdi_file_open(img_io* host_io, img_file* vdi_file)
     }
     context->host_io = host_io;
 
-    status = imgfmt_vdi_load_header(host_io, context);
-    if (status != IMG_STATUS_OK) {
-        free(context);
-        return status;
-    }
-    status = imgfmt_vdi_load_block_map(host_io, context);
-    if (status != IMG_STATUS_OK) {
-        free(context);
-        return status;
+    if (host_io->size_bytes == 0U) {
+        if ((options == NULL) || !options->has_create_disk_size) {
+            free(context);
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        status = imgfmt_vdi_initialize_dynamic_layout(context, options->create_disk_size_bytes);
+        if (status != IMG_STATUS_OK) {
+            free(context->block_map);
+            free(context);
+            return status;
+        }
+    } else {
+        status = imgfmt_vdi_load_header(host_io, context);
+        if (status != IMG_STATUS_OK) {
+            free(context);
+            return status;
+        }
+        status = imgfmt_vdi_load_block_map(host_io, context);
+        if (status != IMG_STATUS_OK) {
+            free(context);
+            return status;
+        }
     }
 
     memset(vdi_file, 0, sizeof(*vdi_file));
@@ -682,4 +788,9 @@ img_status imgfmt_vdi_file_open(img_io* host_io, img_file* vdi_file)
     vdi_file->flush = vdi_file_flush;
     vdi_file->close = vdi_file_close;
     return IMG_STATUS_OK;
+}
+
+img_status imgfmt_vdi_file_open(img_io* host_io, img_file* vdi_file)
+{
+    return imgfmt_vdi_file_open_with_options(host_io, NULL, vdi_file);
 }

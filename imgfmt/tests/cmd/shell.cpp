@@ -221,7 +221,7 @@ void print_help()
 {
     std::cout
         << "commands:\n"
-        << "  open <raw|vdi> <path>\n"
+        << "  open <raw|vdi> <path> [size=<bytes>]\n"
         << "  close\n"
         << "  text-read <offset> <length>\n"
         << "  text-write <offset> \"<text>\"\n"
@@ -260,17 +260,36 @@ int execute_command(TestSession* session, const std::vector<std::string>& tokens
     }
     if (command == "open") {
         TestFormatKind format = TestFormatKind::None;
+        bool has_create_size = false;
+        std::uint64_t create_size_bytes = 0;
         img_status status;
 
-        if (tokens.size() != 3U) {
-            print_error(IMG_STATUS_USAGE, "usage: open <raw|vdi> <path>");
+        if ((tokens.size() != 3U) && (tokens.size() != 4U)) {
+            print_error(IMG_STATUS_USAGE, "usage: open <raw|vdi> <path> [size=<bytes>]");
             return 0;
         }
         if (!imgfmt_test_parse_format(tokens[1], &format)) {
             print_error(IMG_STATUS_USAGE, "unsupported format");
             return 0;
         }
-        status = imgfmt_test_open(session, format, tokens[2]);
+        if (tokens.size() == 4U) {
+            const std::string prefix = "size=";
+            if (tokens[3].rfind(prefix, 0U) != 0U) {
+                print_error(IMG_STATUS_USAGE, "optional open parameter must be size=<bytes>");
+                return 0;
+            }
+            if (!parse_u64_text(tokens[3].substr(prefix.size()), &create_size_bytes)) {
+                print_error(IMG_STATUS_INVALID_ARGUMENT, "invalid create size");
+                return 0;
+            }
+            has_create_size = true;
+        }
+        status = imgfmt_test_open_with_create_size(
+            session,
+            format,
+            tokens[2],
+            has_create_size,
+            create_size_bytes);
         if (status != IMG_STATUS_OK) {
             print_error(status, "open failed");
             return 0;

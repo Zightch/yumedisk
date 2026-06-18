@@ -239,3 +239,42 @@ img_status imgfmt_test_stdio_open(const char* path, img_io* io)
     io->close = stdio_close;
     return IMG_STATUS_OK;
 }
+
+img_status imgfmt_test_stdio_open_or_create_empty(const char* path, img_io* io)
+{
+    img_status status;
+
+    status = imgfmt_test_stdio_open(path, io);
+    if (status == IMG_STATUS_OK) {
+        return IMG_STATUS_OK;
+    }
+    if (status != IMG_STATUS_NOT_FOUND) {
+        return status;
+    }
+
+    {
+        std::FILE* file = std::fopen(path, "wb+");
+        StdioIoContext* context;
+
+        if (file == nullptr) {
+            return IMG_STATUS_IO_ERROR;
+        }
+        context = static_cast<StdioIoContext*>(std::calloc(1U, sizeof(*context)));
+        if (context == nullptr) {
+            std::fclose(file);
+            return IMG_STATUS_NO_MEMORY;
+        }
+        context->file = file;
+
+        std::memset(io, 0, sizeof(*io));
+        io->context = context;
+        io->size_bytes = 0U;
+        io->read_at = stdio_read_at;
+        io->write_at = stdio_write_at;
+        io->fill_range = stdio_fill_range;
+        io->resize = stdio_resize;
+        io->flush = stdio_flush;
+        io->close = stdio_close;
+        return IMG_STATUS_OK;
+    }
+}

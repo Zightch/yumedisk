@@ -108,6 +108,16 @@ img_status imgfmt_test_close(TestSession* session)
 
 img_status imgfmt_test_open(TestSession* session, TestFormatKind format, const std::string& path)
 {
+    return imgfmt_test_open_with_create_size(session, format, path, false, 0U);
+}
+
+img_status imgfmt_test_open_with_create_size(
+    TestSession* session,
+    TestFormatKind format,
+    const std::string& path,
+    bool has_create_size,
+    std::uint64_t create_size_bytes)
+{
     img_status status;
 
     if (session == nullptr) {
@@ -117,7 +127,11 @@ img_status imgfmt_test_open(TestSession* session, TestFormatKind format, const s
         return IMG_STATUS_ALREADY_EXISTS;
     }
 
-    status = imgfmt_test_stdio_open(path.c_str(), &session->host_io);
+    if ((format == TestFormatKind::Vdi) && has_create_size) {
+        status = imgfmt_test_stdio_open_or_create_empty(path.c_str(), &session->host_io);
+    } else {
+        status = imgfmt_test_stdio_open(path.c_str(), &session->host_io);
+    }
     if (status != IMG_STATUS_OK) {
         return status;
     }
@@ -127,9 +141,14 @@ img_status imgfmt_test_open(TestSession* session, TestFormatKind format, const s
         case TestFormatKind::Raw:
             status = imgfmt_raw_file_open(&session->host_io, &session->image_file);
             break;
-        case TestFormatKind::Vdi:
-            status = imgfmt_vdi_file_open(&session->host_io, &session->image_file);
+        case TestFormatKind::Vdi: {
+            imgfmt_vdi_file_options options{};
+
+            options.has_create_disk_size = has_create_size ? 1 : 0;
+            options.create_disk_size_bytes = create_size_bytes;
+            status = imgfmt_vdi_file_open_with_options(&session->host_io, &options, &session->image_file);
             break;
+        }
         case TestFormatKind::None:
         default:
             status = IMG_STATUS_INVALID_ARGUMENT;

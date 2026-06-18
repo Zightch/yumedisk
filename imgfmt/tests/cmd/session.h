@@ -29,6 +29,12 @@ std::string imgfmt_test_format_string(TestFormatKind format);
 bool imgfmt_test_parse_format(const std::string& text, TestFormatKind* format);
 
 img_status imgfmt_test_open(TestSession* session, TestFormatKind format, const std::string& path);
+img_status imgfmt_test_open_with_create_size(
+    TestSession* session,
+    TestFormatKind format,
+    const std::string& path,
+    bool has_create_size,
+    std::uint64_t create_size_bytes);
 img_status imgfmt_test_close(TestSession* session);
 img_status imgfmt_test_read(TestSession* session, std::uint64_t offset, std::size_t length, std::vector<std::uint8_t>* data);
 img_status imgfmt_test_write(TestSession* session, std::uint64_t offset, const std::vector<std::uint8_t>& data);
