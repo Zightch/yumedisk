@@ -1,0 +1,36 @@
+#ifndef IMGFMT_TESTCMD_SESSION_H
+#define IMGFMT_TESTCMD_SESSION_H
+
+#include <imgfmt/img_file.h>
+#include <imgfmt/img_io.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+enum class TestFormatKind {
+    None = 0,
+    Raw,
+    Vdi,
+};
+
+struct TestSession {
+    img_io host_io{};
+    img_file image_file{};
+    bool host_io_opened{false};
+    bool image_file_opened{false};
+    TestFormatKind format{TestFormatKind::None};
+    std::string path;
+};
+
+std::string imgfmt_test_status_string(img_status status);
+std::string imgfmt_test_format_string(TestFormatKind format);
+bool imgfmt_test_parse_format(const std::string& text, TestFormatKind* format);
+
+img_status imgfmt_test_open(TestSession* session, TestFormatKind format, const std::string& path);
+img_status imgfmt_test_close(TestSession* session);
+img_status imgfmt_test_read(TestSession* session, std::uint64_t offset, std::size_t length, std::vector<std::uint8_t>* data);
+img_status imgfmt_test_write(TestSession* session, std::uint64_t offset, const std::vector<std::uint8_t>& data);
+
+#endif

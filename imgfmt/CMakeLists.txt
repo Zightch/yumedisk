@@ -1,12 +1,16 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(imgfmt LANGUAGES C)
+project(imgfmt LANGUAGES C CXX)
 
 option(IMGFMT_BUILD_SHARED "Build the shared imgfmt library." ON)
 option(IMGFMT_BUILD_STATIC "Build the static imgfmt library." ON)
+option(IMGFMT_BUILD_TESTCMD "Build the imgfmt interactive test command." ON)
 
 if (NOT IMGFMT_BUILD_SHARED AND NOT IMGFMT_BUILD_STATIC)
     message(FATAL_ERROR "At least one imgfmt library target must be enabled.")
+endif ()
+if (IMGFMT_BUILD_TESTCMD AND NOT IMGFMT_BUILD_STATIC)
+    message(FATAL_ERROR "imgfmt-testcmd currently requires IMGFMT_BUILD_STATIC=ON.")
 endif ()
 
 function(imgfmt_apply_common_settings target)
@@ -94,4 +98,8 @@ if (IMGFMT_BUILD_SHARED)
         OUTPUT_NAME imgfmt
     )
     imgfmt_configure_target(imgfmt-shared)
+endif ()
+
+if (IMGFMT_BUILD_TESTCMD)
+    add_subdirectory(tests/cmd)
 endif ()
