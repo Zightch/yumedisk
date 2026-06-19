@@ -379,12 +379,21 @@ impl BrowserImportPreviewState {
             return None;
         }
 
-        if !self.top_visible_is_pending() {
-            if let Some(index) = self.find_hidden_index_to_reveal() {
-                self.entries[index].visible = true;
-            }
+        self.reveal_next_hidden_if_needed();
+        self.begin_visible_top_prepare_if_pending()
+    }
+
+    fn reveal_next_hidden_if_needed(&mut self) {
+        if self.top_visible_index().is_some() {
+            return;
         }
 
+        if let Some(index) = self.find_hidden_index_to_reveal() {
+            self.entries[index].visible = true;
+        }
+    }
+
+    fn begin_visible_top_prepare_if_pending(&mut self) -> Option<BrowserImportPreviewPrepareTask> {
         let top_index = self.top_visible_index()?;
         let top_entry = &mut self.entries[top_index];
         if top_entry.phase != BrowserImportPreviewEntryPhase::Pending {
@@ -399,12 +408,6 @@ impl BrowserImportPreviewState {
             server_addr: top_entry.server_addr.clone(),
             claim_code: top_entry.claim_code.clone(),
         })
-    }
-
-    fn top_visible_is_pending(&self) -> bool {
-        self.top_visible_index()
-            .map(|index| self.entries[index].phase == BrowserImportPreviewEntryPhase::Pending)
-            .unwrap_or(false)
     }
 
     fn top_visible_index(&self) -> Option<usize> {
@@ -591,33 +594,14 @@ mod tests {
         state.insert_resolved(seq_b, build_preview("b"));
 
         let first = state.sync_presentation();
-        let first_task = first
+        let top_id = first
             .next_prepare_task
-            .expect("first preview should begin preparing");
-        let success = state.complete_prepare_success(
-            first_task.preview_id,
-            "remote-a".to_string(),
-            build_session(&first_task.server_addr, 17),
-            sample_metadata(),
-        );
-
-        let top_id = success
-            .update
-            .snapshot
-            .entries
-            .last()
-            .expect("top preview should exist")
+            .expect("first preview should begin preparing")
             .preview_id;
-        let bottom_id = success
-            .update
-            .snapshot
-            .entries
-            .first()
-            .expect("bottom preview should exist")
-            .preview_id;
+        let bottom_id = top_id + 1;
         let error = state
             .dismiss_top(bottom_id)
-            .expect_err("bottom preview should not be dismissible");
+            .expect_err("hidden preview should not be dismissible");
         assert_eq!(
             error,
             DismissBrowserImportPreviewError::PreviewNotTop {
@@ -628,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_success_reveals_next_hidden_preview() {
+    fn prepare_success_keeps_next_hidden_until_top_closed() {
         let mut state = BrowserImportPreviewState::default();
         let seq_a = state.reserve_activation_sequence();
         let seq_b = state.reserve_activation_sequence();
@@ -656,16 +640,12 @@ mod tests {
             success.store_result,
             BrowserImportPreviewPrepareStoreResult::Stored
         );
-        assert_eq!(success.update.snapshot.entries.len(), 2);
+        assert_eq!(success.update.snapshot.entries.len(), 1);
         assert_eq!(
             success.update.snapshot.entries[0].prepare_phase,
             BrowserImportPreviewPreparePhase::Ready
         );
-        assert_eq!(
-            success.update.snapshot.entries[1].prepare_phase,
-            BrowserImportPreviewPreparePhase::Preparing
-        );
-        assert!(success.update.next_prepare_task.is_some());
+        assert!(success.update.next_prepare_task.is_none());
     }
 
     #[test]
@@ -693,6 +673,42 @@ mod tests {
         assert_eq!(
             dismissed.update.snapshot.entries[0].display_name,
             "b".to_string()
+        );
+        assert_eq!(next_task.claim_code, "claim-b".to_string());
+    }
+
+    #[test]
+    fn confirming_ready_preview_reveals_next_hidden_preview() {
+        let mut state = BrowserImportPreviewState::default();
+        let seq_a = state.reserve_activation_sequence();
+        let seq_b = state.reserve_activation_sequence();
+        state.insert_resolved(seq_a, build_preview("a"));
+        state.insert_resolved(seq_b, build_preview("b"));
+
+        let first = state.sync_presentation();
+        let first_task = first
+            .next_prepare_task
+            .expect("first preview should begin preparing");
+        let success = state.complete_prepare_success(
+            first_task.preview_id,
+            "remote-a".to_string(),
+            build_session(&first_task.server_addr, 31),
+            sample_metadata(),
+        );
+        assert!(success.update.next_prepare_task.is_none());
+
+        let confirmed = state
+            .finish_confirm_success(first_task.preview_id)
+            .expect("ready preview should confirm successfully");
+        let next_task = confirmed
+            .next_prepare_task
+            .expect("next hidden preview should begin preparing after confirm");
+
+        assert_eq!(confirmed.snapshot.entries.len(), 1);
+        assert_eq!(confirmed.snapshot.entries[0].display_name, "b".to_string());
+        assert_eq!(
+            confirmed.snapshot.entries[0].prepare_phase,
+            BrowserImportPreviewPreparePhase::Preparing
         );
         assert_eq!(next_task.claim_code, "claim-b".to_string());
     }

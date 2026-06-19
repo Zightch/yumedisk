@@ -50,8 +50,9 @@ export function useBrowserImportPreviewFlow() {
     actionLoadingPreviewId.value = preview.previewId;
     actionLoadingKind.value = "cancel";
     try {
-      const snapshot = await dismissBrowserImportPreview(preview.previewId);
-      applyPreviewSnapshot(snapshot);
+      // Event payloads are the authoritative stack stream. Applying the command
+      // response here can overwrite a newer event from the next prepare step.
+      await dismissBrowserImportPreview(preview.previewId);
     } finally {
       actionLoadingPreviewId.value = null;
       actionLoadingKind.value = null;
@@ -67,8 +68,9 @@ export function useBrowserImportPreviewFlow() {
     actionLoadingPreviewId.value = preview.previewId;
     actionLoadingKind.value = "confirm";
     try {
-      const snapshot = await confirmBrowserImportPreview(preview.previewId);
-      applyPreviewSnapshot(snapshot);
+      // The backend emits the authoritative snapshot before starting the next
+      // prepare task, so the command return should not overwrite newer events.
+      await confirmBrowserImportPreview(preview.previewId);
     } finally {
       actionLoadingPreviewId.value = null;
       actionLoadingKind.value = null;

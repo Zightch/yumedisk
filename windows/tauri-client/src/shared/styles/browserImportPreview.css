@@ -120,11 +120,6 @@
   text-align: left;
 }
 
-.browser-import-preview__claim-code {
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-
 .browser-import-preview__error {
   margin: 14px 0 0;
   color: var(--danger);

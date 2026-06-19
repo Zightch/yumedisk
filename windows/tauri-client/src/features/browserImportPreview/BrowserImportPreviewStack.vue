@@ -115,7 +115,7 @@ function formatReadOnlyText(entry: BrowserImportPreviewStackEntry): string {
             </div>
             <div class="browser-import-preview__field">
               <dt>领盘码</dt>
-              <dd class="browser-import-preview__claim-code">{{ entry.claimCode }}</dd>
+              <dd>{{ entry.claimCode }}</dd>
             </div>
             <div class="browser-import-preview__field">
               <dt>容量</dt>
@@ -147,10 +147,7 @@ function formatReadOnlyText(entry: BrowserImportPreviewStackEntry): string {
               isCommandLoading(entry) ||
               entry.preparePhase !== 'ready'
             "
-            :loading="
-              isTopLayer(index) &&
-              (entry.preparePhase === 'preparing' || isCommandLoading(entry, 'confirm'))
-            "
+            :loading="isTopLayer(index) && entry.preparePhase === 'preparing'"
             @click="emit('confirm')"
           >
             确认

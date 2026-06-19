@@ -218,7 +218,6 @@ async function handleDismissBrowserImportPreview() {
 async function handleConfirmBrowserImportPreview() {
   try {
     await confirmTopPreview();
-    await loadHomeDiskList({ showLoading: false });
   } catch (error) {
     ElMessage.error(getErrorMessage(error));
   }

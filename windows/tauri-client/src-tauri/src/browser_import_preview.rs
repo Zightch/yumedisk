@@ -16,7 +16,6 @@ use crate::commands::window;
 use crate::network::cleanup;
 use crate::network::gateway_ops;
 use crate::network::lock_network_client;
-use crate::network::runtime_flow;
 use crate::network::uniqueness;
 use crate::state::browser_import_preview::{
     BrowserImportPreviewCleanupPlan, BrowserImportPreviewDismissOutcome,
@@ -154,9 +153,7 @@ pub fn dismiss_preview(
 
     cleanup_dismissed_preview(&state, cleanup);
     let snapshot = update.snapshot.clone();
-    if let Some(task) = update.next_prepare_task {
-        spawn_prepare_task(app.clone(), task);
-    }
+    publish_preview_update(app, update);
 
     Ok(snapshot)
 }
@@ -204,10 +201,7 @@ pub fn confirm_preview(
     };
 
     let snapshot = update.snapshot.clone();
-    if let Some(task) = update.next_prepare_task {
-        spawn_prepare_task(app.clone(), task);
-    }
-
+    publish_preview_update(app, update);
     let _ = app.emit(runtime_rescan::RUNTIME_DISKS_CHANGED_EVENT, ());
     Ok(snapshot)
 }
@@ -393,7 +387,7 @@ fn submit_confirmed_preview(
         selection.server_addr.clone(),
         selection.remote_disk_id.clone(),
     );
-    let local_disk_id = {
+    {
         let mut disk_catalog = state
             .disk_catalog
             .lock()
@@ -412,28 +406,16 @@ fn submit_confirmed_preview(
         }
 
         let local_disk_id = runtime_store.allocate_local_disk_id();
-        runtime_store.insert_runtime(DiskRuntime::new_network(
-            local_disk_id.clone(),
-            selection.display_name.clone(),
-            false,
-            selection.server_addr.clone(),
-            selection.remote_disk_id.clone(),
-            selection.claim_code.clone(),
-            selection.metadata.disk_size_bytes,
-            false,
-            false,
-            false,
-            0,
-            selection.metadata.read_only,
+        runtime_store.insert_runtime(build_confirmed_preview_runtime(
+            &local_disk_id,
+            selection,
         ));
 
         if let Err(error) = persistence_service::save_client_state(&state.backend, runtime_store) {
             let _ = runtime_store.remove_runtime(&local_disk_id);
             return Err(error);
         }
-
-        local_disk_id
-    };
+    }
 
     {
         let mut network_client = lock_network_client(&state.network_client);
@@ -444,20 +426,32 @@ fn submit_confirmed_preview(
         });
     }
 
-    {
-        let mut disk_catalog = state
-            .disk_catalog
-            .lock()
-            .expect("disk catalog mutex should not be poisoned");
-        runtime_flow::rescan_network_runtimes(
-            &state.backend,
-            disk_catalog.runtime_store_mut(),
-            &state.network_client,
-        );
-        let _ = local_disk_id;
-    }
-
     Ok(())
+}
+
+fn build_confirmed_preview_runtime(
+    local_disk_id: &str,
+    selection: &BrowserImportPreviewPreparedSelection,
+) -> DiskRuntime {
+    let mut runtime = DiskRuntime::new_network(
+        local_disk_id.to_string(),
+        selection.display_name.clone(),
+        false,
+        selection.server_addr.clone(),
+        selection.remote_disk_id.clone(),
+        selection.claim_code.clone(),
+        selection.metadata.disk_size_bytes,
+        false,
+        false,
+        false,
+        0,
+        selection.metadata.read_only,
+    );
+    runtime.set_network_unmounted(
+        selection.metadata.disk_size_bytes,
+        selection.metadata.read_only,
+    );
+    runtime
 }
 
 fn parse_protocol_uri(protocol_uri: &str) -> Result<ProtocolRoute, ProtocolError> {
