@@ -12,3 +12,11 @@ export async function dismissBrowserImportPreview(
     request: { previewId },
   });
 }
+
+export async function confirmBrowserImportPreview(
+  previewId: number,
+): Promise<BrowserImportPreviewStackSnapshot> {
+  return invoke<BrowserImportPreviewStackSnapshot>("confirm_browser_import_preview", {
+    request: { previewId },
+  });
+}

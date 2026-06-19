@@ -5,6 +5,7 @@ import type {
   BrowserImportPreviewStackSnapshot,
 } from "../../entities/browserImportPreview/model";
 import {
+  confirmBrowserImportPreview,
   dismissBrowserImportPreview,
   queryBrowserImportPreviewStack,
 } from "../../shared/api/browserImportPreviewClient";
@@ -14,6 +15,7 @@ const BROWSER_IMPORT_PREVIEW_STACK_CHANGED_EVENT = "browser-import-preview-stack
 export function useBrowserImportPreviewFlow() {
   const previewEntries = ref<BrowserImportPreviewStackEntry[]>([]);
   const actionLoadingPreviewId = ref<number | null>(null);
+  const actionLoadingKind = ref<"cancel" | "confirm" | null>(null);
   let stopPreviewListener: (() => void) | null = null;
 
   const topPreview = computed<BrowserImportPreviewStackEntry | null>(() => {
@@ -30,6 +32,7 @@ export function useBrowserImportPreviewFlow() {
       !snapshot.entries.some((entry) => entry.previewId === actionLoadingPreviewId.value)
     ) {
       actionLoadingPreviewId.value = null;
+      actionLoadingKind.value = null;
     }
   }
 
@@ -45,11 +48,30 @@ export function useBrowserImportPreviewFlow() {
     }
 
     actionLoadingPreviewId.value = preview.previewId;
+    actionLoadingKind.value = "cancel";
     try {
       const snapshot = await dismissBrowserImportPreview(preview.previewId);
       applyPreviewSnapshot(snapshot);
     } finally {
       actionLoadingPreviewId.value = null;
+      actionLoadingKind.value = null;
+    }
+  }
+
+  async function confirmTopPreview(): Promise<void> {
+    const preview = topPreview.value;
+    if (preview === null || actionLoadingPreviewId.value !== null) {
+      return;
+    }
+
+    actionLoadingPreviewId.value = preview.previewId;
+    actionLoadingKind.value = "confirm";
+    try {
+      const snapshot = await confirmBrowserImportPreview(preview.previewId);
+      applyPreviewSnapshot(snapshot);
+    } finally {
+      actionLoadingPreviewId.value = null;
+      actionLoadingKind.value = null;
     }
   }
 
@@ -72,6 +94,8 @@ export function useBrowserImportPreviewFlow() {
 
   return {
     actionLoadingPreviewId,
+    actionLoadingKind,
+    confirmTopPreview,
     dismissTopPreview,
     previewEntries,
     refreshPreviewStack,

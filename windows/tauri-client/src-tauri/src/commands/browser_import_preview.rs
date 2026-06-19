@@ -1,15 +1,20 @@
 use serde::Deserialize;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::api_error::ApiError;
-use crate::state::browser_import_preview::{
-    BrowserImportPreviewStackSnapshot, DismissBrowserImportPreviewError,
-};
+use crate::browser_import_preview;
+use crate::state::browser_import_preview::BrowserImportPreviewStackSnapshot;
 use crate::state::client_state::ClientState;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DismissBrowserImportPreviewRequest {
+    pub preview_id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmBrowserImportPreviewRequest {
     pub preview_id: u64,
 }
 
@@ -23,35 +28,15 @@ pub fn query_browser_import_preview_stack(
 #[tauri::command]
 pub fn dismiss_browser_import_preview(
     request: DismissBrowserImportPreviewRequest,
-    state: State<'_, ClientState>,
+    app: AppHandle,
 ) -> Result<BrowserImportPreviewStackSnapshot, ApiError> {
-    state
-        .dismiss_browser_import_preview(request.preview_id)
-        .map_err(map_dismiss_error)
+    browser_import_preview::dismiss_preview(&app, request.preview_id)
 }
 
-fn map_dismiss_error(error: DismissBrowserImportPreviewError) -> ApiError {
-    match error {
-        DismissBrowserImportPreviewError::EmptyStack => ApiError::new(
-            "browser-import-preview-empty",
-            "预览栈为空",
-            Some("当前没有可关闭的浏览器导入预览".to_string()),
-        ),
-        DismissBrowserImportPreviewError::PreviewNotFound { preview_id } => ApiError::new(
-            "browser-import-preview-not-found",
-            "预览不存在",
-            Some(format!("preview_id={}", preview_id)),
-        ),
-        DismissBrowserImportPreviewError::PreviewNotTop {
-            preview_id,
-            top_preview_id,
-        } => ApiError::new(
-            "browser-import-preview-not-top",
-            "只能关闭当前栈顶预览",
-            Some(format!(
-                "preview_id={} top_preview_id={}",
-                preview_id, top_preview_id
-            )),
-        ),
-    }
+#[tauri::command]
+pub fn confirm_browser_import_preview(
+    request: ConfirmBrowserImportPreviewRequest,
+    app: AppHandle,
+) -> Result<BrowserImportPreviewStackSnapshot, ApiError> {
+    browser_import_preview::confirm_preview(&app, request.preview_id)
 }

@@ -125,6 +125,13 @@
   letter-spacing: 0.02em;
 }
 
+.browser-import-preview__error {
+  margin: 14px 0 0;
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
 .browser-import-preview__footer {
   display: flex;
   justify-content: flex-end;

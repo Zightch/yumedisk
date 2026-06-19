@@ -227,6 +227,7 @@ pub fn run() {
             commands::app_session::notify_app_session_ready,
             commands::browser_import_preview::query_browser_import_preview_stack,
             commands::browser_import_preview::dismiss_browser_import_preview,
+            commands::browser_import_preview::confirm_browser_import_preview,
             commands::window::notify_main_window_ready,
             commands::config::query_backend_defaults,
             commands::config::query_app_session_config,

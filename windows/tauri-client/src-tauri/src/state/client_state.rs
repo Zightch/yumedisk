@@ -4,8 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use backend_rust::BackendContext;
 
 use crate::state::browser_import_preview::{
-    BrowserImportPreviewResolvedItemData, BrowserImportPreviewStackSnapshot,
-    BrowserImportPreviewState, DismissBrowserImportPreviewError,
+    BrowserImportPreviewStackSnapshot, BrowserImportPreviewState,
 };
 use crate::state::disk_catalog::DiskCatalogState;
 use crate::state::network_client::NetworkClientState;
@@ -14,7 +13,7 @@ pub struct ClientState {
     pub backend: BackendContext,
     pub disk_catalog: Mutex<DiskCatalogState>,
     pub network_client: Mutex<NetworkClientState>,
-    browser_import_preview: Mutex<BrowserImportPreviewState>,
+    pub(crate) browser_import_preview: Mutex<BrowserImportPreviewState>,
     runtime_rescan_running: Mutex<bool>,
     main_window_ready: AtomicBool,
     main_window_show_requested: AtomicBool,
@@ -108,22 +107,6 @@ impl ClientState {
             .reserve_activation_sequence()
     }
 
-    pub fn insert_resolved_browser_import_preview(
-        &self,
-        activation_sequence: u64,
-        preview: BrowserImportPreviewResolvedItemData,
-    ) -> Option<BrowserImportPreviewStackSnapshot> {
-        let mut state = self
-            .browser_import_preview
-            .lock()
-            .expect("browser import preview mutex should not be poisoned");
-        state.insert_resolved(activation_sequence, preview);
-        if self.should_present_browser_import_previews() {
-            return Some(state.snapshot());
-        }
-        None
-    }
-
     pub fn visible_browser_import_preview_stack(&self) -> BrowserImportPreviewStackSnapshot {
         if !self.should_present_browser_import_previews() {
             return BrowserImportPreviewStackSnapshot::empty();
@@ -133,21 +116,6 @@ impl ClientState {
             .lock()
             .expect("browser import preview mutex should not be poisoned")
             .snapshot()
-    }
-
-    pub fn dismiss_browser_import_preview(
-        &self,
-        preview_id: u64,
-    ) -> Result<BrowserImportPreviewStackSnapshot, DismissBrowserImportPreviewError> {
-        let mut state = self
-            .browser_import_preview
-            .lock()
-            .expect("browser import preview mutex should not be poisoned");
-        state.dismiss_top(preview_id)?;
-        if self.should_present_browser_import_previews() {
-            return Ok(state.snapshot());
-        }
-        Ok(BrowserImportPreviewStackSnapshot::empty())
     }
 
     fn should_present_browser_import_previews(&self) -> bool {

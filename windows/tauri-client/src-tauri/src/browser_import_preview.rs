@@ -1,16 +1,35 @@
+use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use network_core::client::DiskSession;
+use network_core::client::SessionMetadata;
+use network_core::config::NetworkRuntimeConfig;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager};
 use url::Url;
 
+use crate::api_error::ApiError;
+use crate::backend::persistence_service;
 use crate::commands::window;
+use crate::network::cleanup;
+use crate::network::gateway_ops;
+use crate::network::lock_network_client;
+use crate::network::runtime_flow;
+use crate::network::uniqueness;
 use crate::state::browser_import_preview::{
+    BrowserImportPreviewCleanupPlan, BrowserImportPreviewDismissOutcome,
+    BrowserImportPreviewPrepareStoreResult, BrowserImportPreviewPrepareTask,
+    BrowserImportPreviewPreparedSelection, BrowserImportPreviewPresentationUpdate,
     BrowserImportPreviewResolvedItemData, BrowserImportPreviewStackSnapshot,
+    ConfirmBrowserImportPreviewError, DismissBrowserImportPreviewError,
 };
 use crate::state::client_state::ClientState;
+use crate::state::disk_runtime::DiskRuntime;
+use crate::state::network_client::{NetworkDiskKey, OpenedNetworkDiskSession};
+use crate::workflow::network_runtime;
+use crate::workflow::runtime_rescan;
 
 pub const BROWSER_IMPORT_PREVIEW_STACK_CHANGED_EVENT: &str = "browser-import-preview-stack-changed";
 
@@ -67,19 +86,23 @@ pub fn handle_protocol_activation(app: AppHandle, protocol_uri: String) {
 
     thread::spawn(move || match resolve_entry_preview(&protocol_uri) {
         Ok(preview) => {
-            let snapshot = {
-                let Some(state) = app_for_worker.try_state::<ClientState>() else {
-                    return;
-                };
-                state.insert_resolved_browser_import_preview(activation_sequence, preview)
+            let Some(state) = app_for_worker.try_state::<ClientState>() else {
+                return;
             };
+            {
+                let mut preview_state = state
+                    .browser_import_preview
+                    .lock()
+                    .expect("browser import preview mutex should not be poisoned");
+                preview_state.insert_resolved(activation_sequence, preview);
+            }
 
             let app_for_main = app_for_worker.clone();
             let app_for_main_closure = app_for_main.clone();
             let _ = app_for_main.run_on_main_thread(move || {
                 let _ = window::request_or_show_main_window(&app_for_main_closure);
-                if let Some(snapshot) = snapshot {
-                    emit_browser_import_preview_stack_changed(&app_for_main_closure, &snapshot);
+                if let Some(update) = sync_preview_presentation_if_ready(&app_for_main_closure) {
+                    publish_preview_update(&app_for_main_closure, update);
                 }
             });
         }
@@ -88,11 +111,21 @@ pub fn handle_protocol_activation(app: AppHandle, protocol_uri: String) {
 }
 
 pub fn emit_visible_preview_stack_if_needed(app: &AppHandle, state: &ClientState) {
-    let snapshot = state.visible_browser_import_preview_stack();
-    if snapshot.entries.is_empty() {
+    if !state.is_main_window_ready() || !state.is_app_session_ready() {
         return;
     }
-    emit_browser_import_preview_stack_changed(app, &snapshot);
+
+    let update = {
+        let mut preview_state = state
+            .browser_import_preview
+            .lock()
+            .expect("browser import preview mutex should not be poisoned");
+        preview_state.sync_presentation()
+    };
+    if update.snapshot.entries.is_empty() {
+        return;
+    }
+    publish_preview_update(app, update);
 }
 
 pub fn emit_browser_import_preview_stack_changed(
@@ -100,6 +133,83 @@ pub fn emit_browser_import_preview_stack_changed(
     snapshot: &BrowserImportPreviewStackSnapshot,
 ) {
     let _ = app.emit(BROWSER_IMPORT_PREVIEW_STACK_CHANGED_EVENT, snapshot.clone());
+}
+
+pub fn dismiss_preview(
+    app: &AppHandle,
+    preview_id: u64,
+) -> Result<BrowserImportPreviewStackSnapshot, ApiError> {
+    let state = app
+        .try_state::<ClientState>()
+        .ok_or_else(client_state_missing_error)?;
+    let BrowserImportPreviewDismissOutcome { update, cleanup } = {
+        let mut preview_state = state
+            .browser_import_preview
+            .lock()
+            .expect("browser import preview mutex should not be poisoned");
+        preview_state
+            .dismiss_top(preview_id)
+            .map_err(map_dismiss_error)?
+    };
+
+    cleanup_dismissed_preview(&state, cleanup);
+    let snapshot = update.snapshot.clone();
+    if let Some(task) = update.next_prepare_task {
+        spawn_prepare_task(app.clone(), task);
+    }
+
+    Ok(snapshot)
+}
+
+pub fn confirm_preview(
+    app: &AppHandle,
+    preview_id: u64,
+) -> Result<BrowserImportPreviewStackSnapshot, ApiError> {
+    let state = app
+        .try_state::<ClientState>()
+        .ok_or_else(client_state_missing_error)?;
+    runtime_rescan::ensure_runtime_rescan_idle(&state)?;
+
+    let selection = {
+        let preview_state = state
+            .browser_import_preview
+            .lock()
+            .expect("browser import preview mutex should not be poisoned");
+        preview_state
+            .select_top_for_confirm(preview_id)
+            .map_err(map_confirm_selection_error)?
+    };
+
+    if let Err(error) = submit_confirmed_preview(&state, &selection) {
+        let snapshot = {
+            let mut preview_state = state
+                .browser_import_preview
+                .lock()
+                .expect("browser import preview mutex should not be poisoned");
+            let _ = preview_state.set_error_text(preview_id, Some(error.message.clone()));
+            preview_state.snapshot()
+        };
+        emit_browser_import_preview_stack_changed(app, &snapshot);
+        return Err(error);
+    }
+
+    let update = {
+        let mut preview_state = state
+            .browser_import_preview
+            .lock()
+            .expect("browser import preview mutex should not be poisoned");
+        preview_state
+            .finish_confirm_success(preview_id)
+            .map_err(map_confirm_selection_error)?
+    };
+
+    let snapshot = update.snapshot.clone();
+    if let Some(task) = update.next_prepare_task {
+        spawn_prepare_task(app.clone(), task);
+    }
+
+    let _ = app.emit(runtime_rescan::RUNTIME_DISKS_CHANGED_EVENT, ());
+    Ok(snapshot)
 }
 
 pub fn resolve_entry_preview(
@@ -113,6 +223,241 @@ pub fn resolve_entry_preview(
         claim_code: entry_preview.claim_code,
         received_at_ms: current_time_millis(),
     })
+}
+
+fn sync_preview_presentation_if_ready(
+    app: &AppHandle,
+) -> Option<BrowserImportPreviewPresentationUpdate> {
+    let state = app.try_state::<ClientState>()?;
+    if !state.is_main_window_ready() || !state.is_app_session_ready() {
+        return None;
+    }
+
+    let mut preview_state = state
+        .browser_import_preview
+        .lock()
+        .expect("browser import preview mutex should not be poisoned");
+    Some(preview_state.sync_presentation())
+}
+
+fn publish_preview_update(app: &AppHandle, update: BrowserImportPreviewPresentationUpdate) {
+    emit_browser_import_preview_stack_changed(app, &update.snapshot);
+    if let Some(task) = update.next_prepare_task {
+        spawn_prepare_task(app.clone(), task);
+    }
+}
+
+fn spawn_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepareTask) {
+    thread::spawn(move || run_prepare_task(app, task));
+}
+
+fn run_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepareTask) {
+    match prepare_preview_session(&app, &task) {
+        Ok((remote_disk_id, session, metadata)) => {
+            let Some(state) = app.try_state::<ClientState>() else {
+                let _ = session.close();
+                return;
+            };
+            let outcome = {
+                let mut preview_state = state
+                    .browser_import_preview
+                    .lock()
+                    .expect("browser import preview mutex should not be poisoned");
+                preview_state.complete_prepare_success(
+                    task.preview_id,
+                    remote_disk_id,
+                    session,
+                    metadata,
+                )
+            };
+
+            if outcome.store_result == BrowserImportPreviewPrepareStoreResult::Discarded {
+                if let Some(discarded_session) = outcome.discarded_session {
+                    cleanup_prepared_preview_session(&state, &task.server_addr, &discarded_session);
+                }
+            }
+
+            if !outcome.update.snapshot.entries.is_empty()
+                || outcome.update.next_prepare_task.is_some()
+            {
+                publish_preview_update(&app, outcome.update);
+            }
+        }
+        Err(error_text) => {
+            let Some(state) = app.try_state::<ClientState>() else {
+                return;
+            };
+            let update = {
+                let mut preview_state = state
+                    .browser_import_preview
+                    .lock()
+                    .expect("browser import preview mutex should not be poisoned");
+                preview_state.complete_prepare_failure(task.preview_id, error_text)
+            };
+            if !update.snapshot.entries.is_empty() || update.next_prepare_task.is_some() {
+                publish_preview_update(&app, update);
+            }
+        }
+    }
+}
+
+fn prepare_preview_session(
+    app: &AppHandle,
+    task: &BrowserImportPreviewPrepareTask,
+) -> Result<(String, DiskSession, SessionMetadata), String> {
+    let Some(state) = app.try_state::<ClientState>() else {
+        return Err("客户端状态不可用".to_string());
+    };
+
+    {
+        let mut disk_catalog = state
+            .disk_catalog
+            .lock()
+            .expect("disk catalog mutex should not be poisoned");
+        network_runtime::sync_runtime_state(
+            &state.backend,
+            disk_catalog.runtime_store_mut(),
+            &state.network_client,
+        );
+    }
+
+    let connection = gateway_ops::acquire_connection(&state.network_client, &task.server_addr)
+        .map_err(|_| "连接失败".to_string())?;
+    let auth = match gateway_ops::authenticate(Arc::clone(&connection), &task.claim_code) {
+        Ok(auth) => auth,
+        Err(_) => {
+            cleanup_connection_if_idle(&state, &task.server_addr);
+            return Err("认证失败".to_string());
+        }
+    };
+    let remote_disk_id = auth.disk_id().to_string();
+    let session = match gateway_ops::open_session(
+        Arc::clone(&connection),
+        &auth,
+        NetworkRuntimeConfig {
+            compression_enabled: false,
+        },
+    ) {
+        Ok(session) => session,
+        Err(_) => {
+            cleanup_connection_if_idle(&state, &task.server_addr);
+            return Err("会话打开失败".to_string());
+        }
+    };
+    let metadata =
+        match gateway_ops::describe_session(Arc::clone(&connection), session.session_id()) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                cleanup_prepared_preview_session(&state, &task.server_addr, &session);
+                return Err("元数据获取失败".to_string());
+            }
+        };
+
+    Ok((remote_disk_id, session, metadata))
+}
+
+fn cleanup_dismissed_preview(state: &ClientState, cleanup: BrowserImportPreviewCleanupPlan) {
+    match cleanup {
+        BrowserImportPreviewCleanupPlan::None => {}
+        BrowserImportPreviewCleanupPlan::ConnectionOnly { server_addr } => {
+            cleanup_connection_if_idle(state, &server_addr);
+        }
+        BrowserImportPreviewCleanupPlan::Session {
+            server_addr,
+            session,
+        } => {
+            cleanup_prepared_preview_session(state, &server_addr, &session);
+        }
+    }
+}
+
+fn cleanup_prepared_preview_session(state: &ClientState, server_addr: &str, session: &DiskSession) {
+    let _ = cleanup::close_session_for_cleanup(session);
+    {
+        let mut network_client = lock_network_client(&state.network_client);
+        network_client.release_connection_after_session_close(server_addr);
+        network_client.cleanup_connection_if_idle(server_addr);
+    }
+}
+
+fn cleanup_connection_if_idle(state: &ClientState, server_addr: &str) {
+    let mut network_client = lock_network_client(&state.network_client);
+    network_client.cleanup_connection_if_idle(server_addr);
+}
+
+fn submit_confirmed_preview(
+    state: &ClientState,
+    selection: &BrowserImportPreviewPreparedSelection,
+) -> Result<(), ApiError> {
+    let key = NetworkDiskKey::new(
+        selection.server_addr.clone(),
+        selection.remote_disk_id.clone(),
+    );
+    let local_disk_id = {
+        let mut disk_catalog = state
+            .disk_catalog
+            .lock()
+            .expect("disk catalog mutex should not be poisoned");
+        let runtime_store = disk_catalog.runtime_store_mut();
+        network_runtime::sync_runtime_state(&state.backend, runtime_store, &state.network_client);
+        {
+            let network_client = lock_network_client(&state.network_client);
+            uniqueness::ensure_unique_network_key(runtime_store, &network_client, &key, None)?;
+            uniqueness::ensure_unique_network_backend(
+                &network_client,
+                &selection.server_addr,
+                &selection.metadata.backend_id,
+                None,
+            )?;
+        }
+
+        let local_disk_id = runtime_store.allocate_local_disk_id();
+        runtime_store.insert_runtime(DiskRuntime::new_network(
+            local_disk_id.clone(),
+            selection.display_name.clone(),
+            false,
+            selection.server_addr.clone(),
+            selection.remote_disk_id.clone(),
+            selection.claim_code.clone(),
+            selection.metadata.disk_size_bytes,
+            false,
+            false,
+            false,
+            0,
+            selection.metadata.read_only,
+        ));
+
+        if let Err(error) = persistence_service::save_client_state(&state.backend, runtime_store) {
+            let _ = runtime_store.remove_runtime(&local_disk_id);
+            return Err(error);
+        }
+
+        local_disk_id
+    };
+
+    {
+        let mut network_client = lock_network_client(&state.network_client);
+        network_client.insert_opened_session(OpenedNetworkDiskSession {
+            key,
+            session: selection.session.clone(),
+            metadata: selection.metadata,
+        });
+    }
+
+    {
+        let mut disk_catalog = state
+            .disk_catalog
+            .lock()
+            .expect("disk catalog mutex should not be poisoned");
+        runtime_flow::rescan_network_runtimes(
+            &state.backend,
+            disk_catalog.runtime_store_mut(),
+            &state.network_client,
+        );
+        let _ = local_disk_id;
+    }
+
+    Ok(())
 }
 
 fn parse_protocol_uri(protocol_uri: &str) -> Result<ProtocolRoute, ProtocolError> {
@@ -187,6 +532,72 @@ fn current_time_millis() -> u64 {
     duration.as_millis().min(u64::MAX as u128) as u64
 }
 
+fn client_state_missing_error() -> ApiError {
+    ApiError::new("client-state-missing", "客户端状态不可用", None)
+}
+
+fn map_dismiss_error(error: DismissBrowserImportPreviewError) -> ApiError {
+    match error {
+        DismissBrowserImportPreviewError::EmptyStack => ApiError::new(
+            "browser-import-preview-empty",
+            "预览栈为空",
+            Some("当前没有可关闭的浏览器导入预览".to_string()),
+        ),
+        DismissBrowserImportPreviewError::PreviewNotFound { preview_id } => ApiError::new(
+            "browser-import-preview-not-found",
+            "预览不存在",
+            Some(format!("preview_id={}", preview_id)),
+        ),
+        DismissBrowserImportPreviewError::PreviewNotTop {
+            preview_id,
+            top_preview_id,
+        } => ApiError::new(
+            "browser-import-preview-not-top",
+            "只能关闭当前栈顶预览",
+            Some(format!(
+                "preview_id={} top_preview_id={}",
+                preview_id, top_preview_id
+            )),
+        ),
+    }
+}
+
+fn map_confirm_selection_error(error: ConfirmBrowserImportPreviewError) -> ApiError {
+    match error {
+        ConfirmBrowserImportPreviewError::EmptyStack => ApiError::new(
+            "browser-import-preview-empty",
+            "预览栈为空",
+            Some("当前没有可确认的浏览器导入预览".to_string()),
+        ),
+        ConfirmBrowserImportPreviewError::PreviewNotFound { preview_id } => ApiError::new(
+            "browser-import-preview-not-found",
+            "预览不存在",
+            Some(format!("preview_id={}", preview_id)),
+        ),
+        ConfirmBrowserImportPreviewError::PreviewNotTop {
+            preview_id,
+            top_preview_id,
+        } => ApiError::new(
+            "browser-import-preview-not-top",
+            "只能确认当前栈顶预览",
+            Some(format!(
+                "preview_id={} top_preview_id={}",
+                preview_id, top_preview_id
+            )),
+        ),
+        ConfirmBrowserImportPreviewError::PreviewPreparing { preview_id } => ApiError::new(
+            "browser-import-preview-preparing",
+            "当前预览仍在加载",
+            Some(format!("preview_id={}", preview_id)),
+        ),
+        ConfirmBrowserImportPreviewError::PreviewFailed { preview_id } => ApiError::new(
+            "browser-import-preview-failed",
+            "当前预览加载失败",
+            Some(format!("preview_id={}", preview_id)),
+        ),
+    }
+}
+
 fn log_protocol_error(error: &ProtocolError) {
     eprintln!(
         "browser_import_preview_error reason=\"{}\" status={} entry=\"{}\"",
@@ -231,7 +642,7 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("accept should succeed");
             let mut request = [0_u8; 2048];
             let _ = stream.read(&mut request);
-            let body = r#"{"display_name":"disk-a","server_addr":"127.0.0.1:9736","claim_code":"claim-1","consume_url":"http://127.0.0.1:39081/api/browser-import/consume?token=abc"}"#;
+            let body = r#"{"display_name":"disk-a","server_addr":"127.0.0.1:9736","claim_code":"claim-1"}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),

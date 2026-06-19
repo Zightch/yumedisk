@@ -31,6 +31,8 @@ const currentTheme = ref<AppTheme>({ ...DEFAULT_THEME });
 
 const {
   actionLoadingPreviewId,
+  actionLoadingKind,
+  confirmTopPreview,
   dismissTopPreview,
   previewEntries,
 } = useBrowserImportPreviewFlow();
@@ -212,6 +214,15 @@ async function handleDismissBrowserImportPreview() {
     ElMessage.error(getErrorMessage(error));
   }
 }
+
+async function handleConfirmBrowserImportPreview() {
+  try {
+    await confirmTopPreview();
+    await loadHomeDiskList({ showLoading: false });
+  } catch (error) {
+    ElMessage.error(getErrorMessage(error));
+  }
+}
 </script>
 
 <template>
@@ -281,7 +292,8 @@ async function handleDismissBrowserImportPreview() {
   <BrowserImportPreviewStack
     :entries="previewEntries"
     :action-loading-preview-id="actionLoadingPreviewId"
+    :action-loading-kind="actionLoadingKind"
     @cancel="handleDismissBrowserImportPreview"
-    @confirm="handleDismissBrowserImportPreview"
+    @confirm="handleConfirmBrowserImportPreview"
   />
 </template>
