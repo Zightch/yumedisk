@@ -11,10 +11,10 @@
 #include <img/img_open.h>
 
 #include <ctype.h>
-#include <string.h>
 #include <stdio.h>
+#include <string.h>
 
-static int path_has_extension(const char* path, const char* extension) {
+static int mkfs_path_has_extension(const char* path, const char* extension) {
     size_t path_length;
     size_t extension_length;
     size_t index;
@@ -40,8 +40,8 @@ static int path_has_extension(const char* path, const char* extension) {
     return 1;
 }
 
-static img_format_kind select_backend_file_format(const mkfs_options* options) {
-    if ((options != NULL) && path_has_extension(options->path, ".vdi")) {
+static img_format_kind select_create_file_format(const mkfs_options* options) {
+    if ((options != NULL) && mkfs_path_has_extension(options->path, ".vdi")) {
         return IMG_FORMAT_VDI;
     }
     return IMG_FORMAT_RAW;
@@ -79,16 +79,20 @@ static void fill_volume_info(const mkfs_layout* layout, mkfs_volume_info* volume
 static mkfs_status open_backend_file(
     img_io* host_io,
     const mkfs_options* options,
-    img_format_kind backend_format,
     img_file* backend_file) {
     img_file_open_options open_options;
+    img_format_kind open_format;
 
     if ((host_io == NULL) || (options == NULL) || (backend_file == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
 
     memset(&open_options, 0, sizeof(open_options));
-    open_options.format = backend_format;
+    open_format = options->image_format;
+    if (options->has_new_size && (open_format == IMG_FORMAT_AUTO)) {
+        open_format = select_create_file_format(options);
+    }
+    open_options.format = open_format;
     open_options.open_flags = IMG_OPEN_FLAG_SAFE_REPAIR;
     if (options->has_new_size) {
         open_options.open_flags |= IMG_OPEN_FLAG_CREATE_IF_EMPTY;
@@ -101,7 +105,6 @@ static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout
     img_stdio_file_open_options io_options;
     img_io host_io;
     img_file backend_file;
-    img_format_kind backend_format;
     uint64_t size_bytes;
     mkfs_status status;
 
@@ -115,14 +118,13 @@ static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout
         return mkfs_partition_build_layout(options, size_bytes, layout);
     }
 
-    backend_format = select_backend_file_format(options);
     fill_io_options(options, &io_options);
     status = img_stdio_file_open(&io_options, &host_io);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    status = open_backend_file(&host_io, options, backend_format, &backend_file);
+    status = open_backend_file(&host_io, options, &backend_file);
     if (status != MKFS_STATUS_OK) {
         img_io_close(&host_io);
         return status;
@@ -140,7 +142,6 @@ static mkfs_status run_mkfs(const mkfs_options* options, mkfs_layout* layout) {
     img_file backend_file;
     img_file volume_file;
     mkfs_volume_info volume;
-    img_format_kind backend_format;
     mkfs_partition_type partition_type;
     const mkfs_formatter* formatter;
     mkfs_status status;
@@ -154,14 +155,13 @@ static mkfs_status run_mkfs(const mkfs_options* options, mkfs_layout* layout) {
         return MKFS_STATUS_UNSUPPORTED;
     }
 
-    backend_format = select_backend_file_format(options);
     fill_io_options(options, &io_options);
     status = img_stdio_file_open(&io_options, &host_io);
     if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    status = open_backend_file(&host_io, options, backend_format, &backend_file);
+    status = open_backend_file(&host_io, options, &backend_file);
     if (status != MKFS_STATUS_OK) {
         img_io_close(&host_io);
         return status;

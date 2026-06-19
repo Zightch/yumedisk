@@ -1,5 +1,7 @@
 #include "cli.h"
 
+#include <img/img_format.h>
+
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,6 +94,19 @@ static mkfs_partition_kind parse_partition_kind(const char* text) {
     return MKFS_PARTITION_INVALID;
 }
 
+static img_format_kind parse_image_format(const char* text) {
+    if (strings_equal_ignore_case(text, "auto")) {
+        return IMG_FORMAT_AUTO;
+    }
+    if (strings_equal_ignore_case(text, "raw")) {
+        return IMG_FORMAT_RAW;
+    }
+    if (strings_equal_ignore_case(text, "vdi")) {
+        return IMG_FORMAT_VDI;
+    }
+    return (img_format_kind)-1;
+}
+
 static mkfs_status validate_options(const mkfs_options* options) {
     if ((options == NULL) || (options->path == NULL) || (options->path[0] == '\0')) {
         return MKFS_STATUS_INVALID_ARGUMENT;
@@ -100,6 +115,11 @@ static mkfs_status validate_options(const mkfs_options* options) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
     if (options->partition_kind == MKFS_PARTITION_INVALID) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+    if ((options->image_format != IMG_FORMAT_AUTO) &&
+        (options->image_format != IMG_FORMAT_RAW) &&
+        (options->image_format != IMG_FORMAT_VDI)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
     if ((!is_power_of_two_u32(options->sector_size)) || (options->sector_size < 512U) || (options->sector_size > 4096U)) {
@@ -125,6 +145,7 @@ mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
     options->sector_size = 512U;
     options->align_sectors = 8U;
     options->partition_kind = MKFS_PARTITION_GPT;
+    options->image_format = IMG_FORMAT_AUTO;
 
     for (index = 1; index < argc; ++index) {
         const char* argument = argv[index];
@@ -148,6 +169,13 @@ mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
                 return MKFS_STATUS_INVALID_ARGUMENT;
             }
             options->path = argv[++index];
+            continue;
+        }
+        if ((strcmp(argument, "--format") == 0) || (strcmp(argument, "-F") == 0)) {
+            if ((index + 1) >= argc) {
+                return MKFS_STATUS_INVALID_ARGUMENT;
+            }
+            options->image_format = parse_image_format(argv[++index]);
             continue;
         }
         if ((strcmp(argument, "--sector-size") == 0) || (strcmp(argument, "-s") == 0)) {
@@ -186,11 +214,11 @@ void mkfs_print_usage(FILE* stream, const char* program_name) {
     fprintf(
         stream,
         "usage: %s --fs <fat16|fat32|ntfs|exfat> --path <file> [options]\n"
+        "  --format, -F <auto|raw|vdi> image format, default auto\n"
         "  --sector-size, -s <bytes>  sector size, default 512\n"
         "  --align, -a <sectors>      alignment in sectors, default 8\n"
         "  --partition, -P <gpt|mbr>  partition table, default gpt\n"
         "  --new, -n <MiB>            create new image file with the given size\n"
-        "  path suffix .vdi           use VDI container, otherwise treat as raw image\n"
         "  --yes, -y                  skip confirmation when formatting an existing file\n",
         (program_name != NULL) ? program_name : "yumedisk-mkfs"
     );

@@ -1,6 +1,7 @@
 #ifndef YUMEDISK_MKFS_COMMON_H
 #define YUMEDISK_MKFS_COMMON_H
 
+#include <img/img_format.h>
 #include <img/img_status.h>
 
 #include <stdint.h>
@@ -37,6 +38,7 @@ typedef struct mkfs_options {
     const char* path;
     mkfs_fs_kind fs_kind;
     mkfs_partition_kind partition_kind;
+    img_format_kind image_format;
     uint32_t sector_size;
     uint32_t align_sectors;
     int assume_yes;
