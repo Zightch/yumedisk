@@ -27,7 +27,6 @@ struct EntryPreviewResponse {
     display_name: String,
     server_addr: String,
     claim_code: String,
-    consume_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,12 +108,9 @@ pub fn resolve_entry_preview(
     let route = parse_protocol_uri(protocol_uri)?;
     let entry_preview = fetch_entry_preview(&route.entry_url)?;
     Ok(BrowserImportPreviewResolvedItemData {
-        source_uri: protocol_uri.to_string(),
-        entry_url: route.entry_url,
         display_name: entry_preview.display_name,
         server_addr: entry_preview.server_addr,
         claim_code: entry_preview.claim_code,
-        consume_url: entry_preview.consume_url,
         received_at_ms: current_time_millis(),
     })
 }
@@ -257,14 +253,6 @@ mod tests {
         assert_eq!(preview.display_name, "disk-a");
         assert_eq!(preview.server_addr, "127.0.0.1:9736");
         assert_eq!(preview.claim_code, "claim-1");
-        assert_eq!(
-            preview.consume_url,
-            "http://127.0.0.1:39081/api/browser-import/consume?token=abc"
-        );
-        assert_eq!(
-            preview.entry_url,
-            format!("http://{}/api/browser-import/entry?token=abc", address)
-        );
-        assert_eq!(preview.source_uri, protocol_uri);
+        assert!(preview.received_at_ms > 0);
     }
 }

@@ -2,12 +2,9 @@ use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserImportPreviewResolvedItemData {
-    pub source_uri: String,
-    pub entry_url: String,
     pub display_name: String,
     pub server_addr: String,
     pub claim_code: String,
-    pub consume_url: String,
     pub received_at_ms: u64,
 }
 
@@ -15,12 +12,9 @@ pub struct BrowserImportPreviewResolvedItemData {
 #[serde(rename_all = "camelCase")]
 pub struct BrowserImportPreviewStackItem {
     pub preview_id: u64,
-    pub source_uri: String,
-    pub entry_url: String,
     pub display_name: String,
     pub server_addr: String,
     pub claim_code: String,
-    pub consume_url: String,
     pub received_at_ms: u64,
 }
 
@@ -79,12 +73,9 @@ impl BrowserImportPreviewState {
         self.next_preview_id = self.next_preview_id.saturating_add(1);
         let item = BrowserImportPreviewStackItem {
             preview_id,
-            source_uri: preview.source_uri,
-            entry_url: preview.entry_url,
             display_name: preview.display_name,
             server_addr: preview.server_addr,
             claim_code: preview.claim_code,
-            consume_url: preview.consume_url,
             received_at_ms: preview.received_at_ms,
         };
         let insert_at = self
@@ -142,12 +133,9 @@ mod tests {
 
     fn build_preview(label: &str) -> BrowserImportPreviewResolvedItemData {
         BrowserImportPreviewResolvedItemData {
-            source_uri: format!("yumedisk://{}", label),
-            entry_url: format!("http://127.0.0.1/entry?token={}", label),
             display_name: label.to_string(),
             server_addr: "127.0.0.1:9736".to_string(),
             claim_code: format!("claim-{}", label),
-            consume_url: format!("http://127.0.0.1/consume?token={}", label),
             received_at_ms: 1,
         }
     }
