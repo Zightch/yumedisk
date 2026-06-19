@@ -7,6 +7,7 @@
 它承接 `docs/protocols/network` 没有定义的 client 侧内容，包括：
 
 - `tauri-client` 的网络真状态边界
+- browser import preview 的宿主真状态与确认链
 - `DiskRuntime`、`disksession`、`NetworkMedia` 的职责划分
 - 创建网络盘对话框的 draft 生命周期
 - `remote_backend_id` 的唯一性口径
@@ -22,6 +23,8 @@
 
 ```text
 ClientState
+  -> BrowserImportPreviewState
+    -> preview entries[*]
   -> NetworkClientState
     -> connection_pool[server_addr]
     -> opened_sessions[(server_addr, remote_disk_id)]
@@ -43,6 +46,7 @@ DiskRuntime
 
 关键边界如下：
 
+- `BrowserImportPreviewState` 只持有浏览器导入预览队列、准备阶段状态和确认前临时 session
 - `NetworkClientState` 持有 live connection、live `disksession` 和 draft
 - `DiskRuntime` 只描述本地盘卡片与持久化配置
 - `NetworkMedia` 只在真正挂载到 `BackendRust` 时构造
@@ -123,6 +127,8 @@ DiskRuntime
 
 当前实现已经按职责拆成以下几层：
 
+- `src-tauri/src/state/browser_import_preview.rs`
+  - browser import preview 栈、隐藏队列、prepare phase 与确认前临时 session
 - `src-tauri/src/state/network_client/`
   - `mod.rs`
     - `NetworkClientState` 对外唯一真状态对象
@@ -147,11 +153,13 @@ DiskRuntime
     - drain 事件并把 `NetworkClientState`、`DiskRuntimeStore`、`BackendRust` 收束一致
   - `draft_flow.rs`
     - draft 真状态写入、提交接管、dispose cleanup
-  - `runtime_flow/`
-    - `mod.rs`
-      - network runtime 的挂载、拔出、删除最小编排
-    - `rescan.rs`
-      - 网络盘重扫四段执行流水与统一裁决
+- `src-tauri/src/browser_import_preview.rs`
+  - browser import 协议解析、preview prepare、确认提交和 cleanup 编排
+- `src-tauri/src/network/runtime_flow/`
+  - `mod.rs`
+    - network runtime 的挂载、拔出、删除最小编排
+  - `rescan.rs`
+    - 网络盘重扫四段执行流水与统一裁决
 - `src-tauri/src/workflow/`
   - `network_runtime.rs`
     - network event 收束唯一闸口
@@ -160,6 +168,8 @@ DiskRuntime
   - `runtime_disk.rs`
     - local/network runtime 的统一分派入口
 - `src-tauri/src/commands/`
+  - `browser_import_preview.rs`
+    - browser import preview command 薄桥接
   - `network_disk.rs`
     - 网络盘 draft command 薄桥接
   - `disk.rs`
@@ -264,6 +274,128 @@ DiskRuntime
 - 后端 draft 才是真状态
 - 前端只持有当前对话框交互态
 - 前端不复制一套独立网络运行态
+
+## 浏览器导入确认主链
+
+### 展示闸口
+
+browser import preview 当前固定只在以下条件同时满足后才允许对前端可见：
+
+- 主窗口 ready
+- `app session` ready
+
+固定结果：
+
+- 冷启动期间即使已经收到 URI 并完成 `entry` 拉取，也只会先进入宿主 preview 队列
+- 只有前端页面稳定、主窗口显示且 `app session` 已打开后，才会正式把当前顶层 preview 放出来
+
+### `entry` 入队
+
+当前 `tauri-client` 只从 `entry` 解析：
+
+- `display_name`
+- `server_addr`
+- `claim_code`
+
+这些字段先写入 `BrowserImportPreviewState`，初始 phase 固定为 `pending`。
+
+当前明确不做：
+
+- 不保存 `consume_url`
+- 不保存 `entry_url`
+- 不保存 `source_uri`
+- 不直接创建 draft
+- 不直接创建正式 `DiskRuntime`
+
+### 顶层放出与准备
+
+当前 preview 队列固定语义为：
+
+- 新 URI 到达时先按激活顺序入队
+- 若当前已经有可见顶层 preview，则新项只隐藏排队
+- 只有当没有可见顶层时，下一项才允许露出
+- 露出后的顶层若仍是 `pending`，才启动自己的 prepare 链
+
+prepare 固定流程：
+
+```text
+acquire/reuse GatewayConnection by server_addr
+  -> authenticate(claim_code)
+  -> SessionOpen(auth_id)
+  -> build DiskSession
+  -> SessionDescribe(session_id)
+  -> store prepared(remote_disk_id, session, metadata)
+```
+
+固定结果：
+
+- prepare 成功后，顶层 preview 进入 `ready`
+- prepare 失败后，顶层 preview 进入 `failed`
+- `capacity_bytes` 和 `read_only` 只在 `ready` 后对前端可见
+- 顶层未关闭前，后续隐藏项不允许抢先开始第二条 prepare
+
+### 前端展示口径
+
+当前顶层 preview 对话框固定展示：
+
+- 显示名称
+- 服务器地址
+- 领盘码
+- 容量
+- 是否只读
+
+固定交互语义：
+
+- `X` 与 `取消` 语义相同，只关闭当前顶层
+- `确认` 只在 `ready` 时可点
+- `preparing` 时，容量和是否只读显示 `获取中...`
+- `failed` 时保留对话框并显示简短错误
+
+当前前端事件口径固定为：
+
+- `browser-import-preview-stack-changed` 是 preview 栈的权威真源
+- 命令返回值不再反向覆盖更新后的事件快照
+
+### 确认
+
+当前 browser import 的确认链固定独立于 draft：
+
+```text
+select current top prepared preview
+  -> duplicate check by (server_addr, remote_disk_id) and (server_addr, remote_backend_id)
+  -> write formal DiskRuntime
+  -> persist client state
+  -> insert opened_session
+  -> remove current top preview
+  -> reveal next hidden preview if any
+```
+
+固定要求：
+
+- browser import 不复用创建网络盘对话框的 draft UI
+- 确认成功后直接生成正式网络盘卡片
+- 新卡片直接收为 `unmounted`
+- 不在确认链里同步执行全局 `rescan_network_runtimes(...)`
+- 后续首页刷新通过 `network-runtime-changed` 事件驱动
+
+### 关闭与 cleanup
+
+当前顶层关闭后固定按 phase 执行 cleanup：
+
+- `preparing`
+  - 不立即关闭 session
+  - 等异步 prepare 线程自己收尾
+- `ready`
+  - 关闭该 preview 持有的临时 `disksession`
+  - 再按 `server_addr` 做 `cleanup_connection_if_idle`
+- `pending` / `failed`
+  - 不存在可接管 session
+  - 直接按 `server_addr` 做 `cleanup_connection_if_idle`
+
+固定结果：
+
+- 取消或关闭不会写入正式配置
+- 已确认成功的 preview 不再走这条 cleanup，而是由正式 `opened_sessions` 接管后续生命周期
 
 ## 创建网络盘对话框主链
 

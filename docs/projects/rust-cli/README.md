@@ -29,6 +29,19 @@ yumedisk://import-network-disk?entry=<urlencoded entry url>
 - `entry` 当前由外部面板或本地模拟器提供
 - `rust-cli` 收到协议后只拉取 `entry` 并打印结果，不自动执行 `auth`、`consume` 或挂载
 
+当前 `entry` 响应字段固定为：
+
+- `display_name`
+- `server_addr`
+- `claim_code`
+- `consume_url`
+
+固定口径：
+
+- 前 3 项用于后续人工执行 `auth`
+- `consume_url` 当前只做标准输出打印
+- `rust-cli` 不缓存这 4 个字段，也不把它们写入本地配置
+
 当前启动路径固定为：
 
 1. 进程启动后先解析启动参数
@@ -66,3 +79,9 @@ protocol_entry_error reason="..." status=... entry="..."
 ```text
 auth <server_addr> <claim_code>
 ```
+
+固定不做：
+
+- 不自动调用 `consume_url`
+- 不自动创建网络盘卡片
+- 不自动进入挂载或确认对话框
