@@ -44,5 +44,6 @@ img_status imgfmt_test_open_with_create_size(
 img_status imgfmt_test_close(TestSession* session);
 img_status imgfmt_test_read(TestSession* session, std::uint64_t offset, std::size_t length, std::vector<std::uint8_t>* data);
 img_status imgfmt_test_write(TestSession* session, std::uint64_t offset, const std::vector<std::uint8_t>& data);
+img_status imgfmt_test_fill(TestSession* session, std::uint64_t offset, std::uint64_t length, std::uint8_t value);
 
 #endif

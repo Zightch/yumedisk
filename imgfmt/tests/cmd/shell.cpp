@@ -399,6 +399,7 @@ void print_help()
         << "  text-write <offset> \"<text>\"\n"
         << "  hex-read <offset> <length>\n"
         << "  hex-write <offset> \"<hex bytes>\"\n"
+        << "  fill-write <offset> <length> <byte>\n"
         << "  vdi-info\n"
         << "  vdi-uuid-show\n"
         << "  vdi-uuid-zero <image|modify|link|parent|all>...\n"
@@ -590,6 +591,32 @@ int execute_command(TestSession* session, const std::vector<std::string>& tokens
             return 0;
         }
         std::cout << "ok bytes=" << data.size() << "\n";
+        return 0;
+    }
+    if (command == "fill-write") {
+        std::uint64_t offset = 0;
+        std::uint64_t length = 0;
+        std::uint64_t value = 0;
+        img_status status;
+
+        if (tokens.size() != 4U) {
+            print_error(IMG_STATUS_USAGE, "usage: fill-write <offset> <length> <byte>");
+            return 0;
+        }
+        if (!parse_u64_text(tokens[1], &offset) ||
+            !parse_u64_text(tokens[2], &length) ||
+            !parse_u64_text(tokens[3], &value) ||
+            (value > 0xFFU)) {
+            print_error(IMG_STATUS_INVALID_ARGUMENT, "invalid fill offset, length, or byte");
+            return 0;
+        }
+
+        status = imgfmt_test_fill(session, offset, length, static_cast<std::uint8_t>(value));
+        if (status != IMG_STATUS_OK) {
+            print_error(status, "fill failed");
+            return 0;
+        }
+        std::cout << "ok bytes=" << length << " value=" << value << "\n";
         return 0;
     }
     if (command == "vdi-info") {

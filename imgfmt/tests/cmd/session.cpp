@@ -237,3 +237,17 @@ img_status imgfmt_test_write(TestSession* session, std::uint64_t offset, const s
     }
     return img_file_write_at(&session->image_file, offset, data.data(), data.size());
 }
+
+img_status imgfmt_test_fill(TestSession* session, std::uint64_t offset, std::uint64_t length, std::uint8_t value)
+{
+    if (session == nullptr) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (!session->image_file_opened) {
+        return IMG_STATUS_USAGE;
+    }
+    if (length == 0U) {
+        return IMG_STATUS_OK;
+    }
+    return img_file_fill_range(&session->image_file, offset, length, value);
+}
