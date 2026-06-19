@@ -98,7 +98,61 @@ pre-header -> header -> block map -> data area
 - `IMG_FORMAT_VDI` 的专项创建参数走 `imgfmt_vdi_file_options`
 - `VDI` 的专项管理能力走 `include/imgfmt` 下的 `VDI` 扩展接口
 
-## 5. Safe Repair
+## 5. 创建默认值
+
+当前 `VDI` 创建时，真正有默认值意义的参数固定为：
+
+| 参数 | 当前默认值 |
+| --- | --- |
+| `image_type` | `dynamic` |
+| `block_size` | `1048576` 字节，也就是 `1 MiB` |
+| `block_extra` | `0` |
+| `sector_size` | `512` |
+| `data_alignment` | `1048576` 字节，也就是 `1 MiB` |
+| `header_size` | `400` |
+| `pre-header size` | `72` |
+| `version` | `0x00010001` |
+| `signature` | `0xBEDA107F` |
+| `image_flags` | `0` |
+
+当前 UUID 默认初始化规则固定为：
+
+- `image_uuid`：自动生成
+- `modify_uuid`：自动生成
+- `link_uuid`：全 0
+- `parent_uuid`：全 0
+
+当前几个关键派生值不是写死默认，而是按布局公式自动计算：
+
+- `blocks_in_image = ceil(disk_size / block_size)`
+- `blocks_allocated`
+  - `dynamic` 初始为 `0`
+  - `fixed` 初始为 `blocks_in_image`
+- `offset_bmap`
+  - 当前按 `1 MiB` 对齐计算
+  - 实际上通常会从 `72 + 400` 向上对齐到 `1 MiB`
+- `offset_data`
+  - 在 `offset_bmap + block_map_bytes` 基础上，再按 `1 MiB` 对齐
+- 初始宿主文件大小
+  - `dynamic` 初始只扩到 `offset_data`
+  - `fixed` 初始直接扩到完整数据区末尾
+
+当前创建约束也要一起明确：
+
+- `disk_size` 必须显式给出，没有默认值
+- `disk_size` 必须按 `512` 字节对齐
+- `block_size` 必须是 2 的幂
+- `block_extra` 如果非 0，也必须是 2 的幂
+
+因此，如果上层现在不传任何 `VDI` 专项创建参数，只给出目标大小，那么当前实际得到的是：
+
+- 一个 `dynamic VDI`
+- `block_size = 1 MiB`
+- `block_extra = 0`
+- `sector_size = 512`
+- `offset_bmap` / `offset_data` 按 `1 MiB` 对齐自动计算
+
+## 6. Safe Repair
 
 当前 `VDI` safe repair 已接入统一打开路径：
 
@@ -119,7 +173,7 @@ pre-header -> header -> block map -> data area
 - 无法安全推断时直接拒绝
 - 不为了“尽量打开”而做高风险猜修
 
-### 5.1 当前已验证可自动修复
+### 6.1 当前已验证可自动修复
 
 | 项目 | 当前打开行为 |
 | --- | --- |
@@ -128,7 +182,7 @@ pre-header -> header -> block map -> data area
 | base 盘 `link/parent uuid` 非零 | `open` 可成功，自动清空 base linkage |
 | fixed `VDI` 块表非恒等映射 | `open` 可成功，自动重写为恒等块表 |
 
-### 5.2 当前已确认的打开闸口缺口
+### 6.2 当前已确认的打开闸口缺口
 
 `IMGFMT_VDI_REPAIR_BLOCKS_ALLOCATED` 这个 repair API 已存在，但当前统一打开路径还有一个前置闸口缺口：
 
@@ -148,7 +202,7 @@ pre-header -> header -> block map -> data area
 - 已声明 repair 方向
 - 但统一打开闸口尚未放行到 repair 阶段
 
-### 5.3 当前明确拒绝的高风险坏图
+### 6.3 当前明确拒绝的高风险坏图
 
 下面这些情形当前应直接拒绝，而不是自动修：
 
@@ -162,7 +216,7 @@ pre-header -> header -> block map -> data area
 - 当前无法安全推断真实数据意图
 - 一旦猜修，风险高于直接拒绝
 
-## 6. 当前验证结论
+## 7. 当前验证结论
 
 当前 `VDI` 已完成的验证结论包括：
 
@@ -199,7 +253,7 @@ pre-header -> header -> block map -> data area
 - `DiskGenius`
   - 只作为容错读取观察参考
 
-## 7. 当前状态
+## 8. 当前状态
 
 当前 `VDI` 可以按“基本闭环已达成”理解，但边界也要明确：
 

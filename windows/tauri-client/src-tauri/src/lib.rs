@@ -11,6 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::backend::persistence_service;
+use crate::commands::window;
 use crate::state::client_state::ClientState;
 use crate::workflow::backend_runtime;
 use crate::workflow::network_runtime;
@@ -26,11 +27,7 @@ const TRAY_EXIT_ID: &str = "tray-exit-app";
 const RUNTIME_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 fn show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+    let _ = window::request_or_show_main_window(app);
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -198,6 +195,7 @@ pub fn run() {
             commands::app_info::query_component_versions,
             commands::app_session::restore_client_state,
             commands::app_session::open_app_session,
+            commands::window::notify_main_window_ready,
             commands::config::query_backend_defaults,
             commands::config::query_app_session_config,
             commands::disk::query_managed_disks,

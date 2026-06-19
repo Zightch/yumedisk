@@ -9,6 +9,10 @@ export async function openAppSession(): Promise<AppSessionSnapshot> {
   return invoke<AppSessionSnapshot>("open_app_session");
 }
 
+export async function notifyMainWindowReady(): Promise<void> {
+  return invoke<void>("notify_main_window_ready");
+}
+
 export function getErrorDetail(error: unknown): string | null {
   if (error && typeof error === "object") {
     const detail = Reflect.get(error, "detail");
