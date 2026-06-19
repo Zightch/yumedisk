@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ElMessage } from "element-plus";
 import { computed, ref } from "vue";
+import BrowserImportPreviewStack from "../../features/browserImportPreview/BrowserImportPreviewStack.vue";
+import { useBrowserImportPreviewFlow } from "../../features/browserImportPreview/useBrowserImportPreviewFlow";
 import type { HomeDiskListItem } from "../../entities/disk/model";
 import CreateFileDiskDialog from "../../features/createFileDisk/CreateFileDiskDialog.vue";
 import CreateMemoryDiskDialog from "../../features/createMemoryDisk/CreateMemoryDiskDialog.vue";
@@ -26,6 +28,12 @@ const settingsVisible = ref(false);
 const appSessionStatusVisible = ref(false);
 const editingDisk = ref<HomeDiskListItem | null>(null);
 const currentTheme = ref<AppTheme>({ ...DEFAULT_THEME });
+
+const {
+  actionLoadingPreviewId,
+  dismissTopPreview,
+  previewEntries,
+} = useBrowserImportPreviewFlow();
 
 const {
   actionLoadingDiskId,
@@ -196,6 +204,14 @@ function handleThemeChanged(theme: AppTheme) {
   currentTheme.value = theme;
   applyTheme(theme);
 }
+
+async function handleDismissBrowserImportPreview() {
+  try {
+    await dismissTopPreview();
+  } catch (error) {
+    ElMessage.error(getErrorMessage(error));
+  }
+}
 </script>
 
 <template>
@@ -261,5 +277,11 @@ function handleThemeChanged(theme: AppTheme) {
     :disk="editingDisk"
     :interaction-locked="interactionDisabled"
     @updated="handleDiskUpdated"
+  />
+  <BrowserImportPreviewStack
+    :entries="previewEntries"
+    :action-loading-preview-id="actionLoadingPreviewId"
+    @cancel="handleDismissBrowserImportPreview"
+    @confirm="handleDismissBrowserImportPreview"
   />
 </template>

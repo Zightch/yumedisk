@@ -1,0 +1,214 @@
+.browser-import-preview {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  pointer-events: auto;
+}
+
+.browser-import-preview__backdrop {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle at top, color-mix(in srgb, var(--accent) 16%, transparent), transparent 48%),
+    color-mix(in srgb, var(--bg-overlay) 92%, transparent);
+  backdrop-filter: blur(16px);
+}
+
+.browser-import-preview__layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  transform:
+    translateY(calc(var(--browser-import-preview-depth) * 14px))
+    scale(calc(1 - (var(--browser-import-preview-depth) * 0.028)));
+  transition:
+    transform var(--transition-slow),
+    opacity var(--transition-fast),
+    filter var(--transition-fast);
+}
+
+.browser-import-preview__layer.is-top {
+  pointer-events: auto;
+}
+
+.browser-import-preview__layer.is-buried {
+  pointer-events: none;
+  opacity: 0.82;
+  filter: saturate(0.82);
+}
+
+.browser-import-preview__card {
+  width: min(760px, calc(100vw - 32px));
+  max-height: min(760px, calc(100vh - 32px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--accent-border) 42%, var(--border-soft));
+  border-radius: 24px;
+  background:
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--bg-surface-elevated) 96%, transparent),
+      color-mix(in srgb, var(--bg-window) 98%, transparent)
+    );
+  box-shadow:
+    0 36px 80px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.browser-import-preview__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 22px 24px 18px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.browser-import-preview__heading {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.browser-import-preview__eyebrow {
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.browser-import-preview__title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.05;
+}
+
+.browser-import-preview__header-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 0 auto;
+}
+
+.browser-import-preview__stack-badge {
+  min-width: 58px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-soft) 72%, transparent);
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.browser-import-preview__close.el-button {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  color: var(--text-secondary);
+}
+
+.browser-import-preview__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 22px 24px 18px;
+}
+
+.browser-import-preview__summary {
+  margin: 0 0 18px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.browser-import-preview__fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin: 0;
+}
+
+.browser-import-preview__field {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border-soft);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+}
+
+.browser-import-preview__field--wide {
+  grid-column: 1 / -1;
+}
+
+.browser-import-preview__field dt {
+  margin: 0 0 8px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.browser-import-preview__field dd {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.browser-import-preview__claim-code {
+  color: var(--accent-text);
+  font-size: 20px !important;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.browser-import-preview__mono {
+  font-family: ui-monospace, "SFMono-Regular", "Cascadia Mono", "Cascadia Code", Consolas, monospace;
+  font-size: 12px !important;
+}
+
+.browser-import-preview__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 16px 24px 22px;
+  border-top: 1px solid var(--border-soft);
+}
+
+@media (max-width: 720px) {
+  .browser-import-preview__layer {
+    padding: 16px;
+  }
+
+  .browser-import-preview__card {
+    width: calc(100vw - 20px);
+    max-height: calc(100vh - 20px);
+    border-radius: 20px;
+  }
+
+  .browser-import-preview__header,
+  .browser-import-preview__body,
+  .browser-import-preview__footer {
+    padding-left: 18px;
+    padding-right: 18px;
+  }
+
+  .browser-import-preview__fields {
+    grid-template-columns: 1fr;
+  }
+
+  .browser-import-preview__title {
+    font-size: 21px;
+  }
+}

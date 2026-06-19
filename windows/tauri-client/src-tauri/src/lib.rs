@@ -1,8 +1,10 @@
 mod api_error;
 mod backend;
+mod browser_import_preview;
 mod commands;
 mod network;
 mod single_instance;
+mod startup_args;
 mod state;
 mod workflow;
 
@@ -150,16 +152,29 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let single_instance_guard = match single_instance::initialize() {
-        single_instance::StartupAction::Continue(guard) => guard,
-        single_instance::StartupAction::Exit => return,
+    let startup_args = match startup_args::parse_from_env(std::env::args_os()) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("{}", error);
+            return;
+        }
+    };
+    let startup_protocol_uri = startup_args.protocol_uri().map(ToOwned::to_owned);
+
+    let single_instance_guard = match single_instance::initialize(startup_args.protocol_uri()) {
+        Ok(single_instance::StartupAction::Continue(guard)) => guard,
+        Ok(single_instance::StartupAction::Exit) => return,
+        Err(error) => {
+            eprintln!("{}", error);
+            return;
+        }
     };
 
     tauri::Builder::default()
         .manage(single_instance_guard)
         .manage(state::client_state::ClientState::default())
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
             build_tray(app.handle())?;
             let single_instance_guard = app.state::<single_instance::SingleInstanceGuard>();
             single_instance::spawn_wake_listener(
@@ -167,6 +182,20 @@ pub fn run() {
                 &single_instance_guard,
                 show_main_window,
             );
+            let protocol_app = app.handle().clone();
+            single_instance::spawn_protocol_listener(move |protocol_uri| {
+                browser_import_preview::handle_protocol_activation(
+                    protocol_app.clone(),
+                    protocol_uri,
+                );
+            })
+            .map_err(std::io::Error::other)?;
+            if let Some(protocol_uri) = startup_protocol_uri.clone() {
+                browser_import_preview::handle_protocol_activation(
+                    app.handle().clone(),
+                    protocol_uri,
+                );
+            }
             spawn_runtime_event_watcher(app.handle().clone());
             Ok(())
         })
@@ -195,6 +224,9 @@ pub fn run() {
             commands::app_info::query_component_versions,
             commands::app_session::restore_client_state,
             commands::app_session::open_app_session,
+            commands::app_session::notify_app_session_ready,
+            commands::browser_import_preview::query_browser_import_preview_stack,
+            commands::browser_import_preview::dismiss_browser_import_preview,
             commands::window::notify_main_window_ready,
             commands::config::query_backend_defaults,
             commands::config::query_app_session_config,

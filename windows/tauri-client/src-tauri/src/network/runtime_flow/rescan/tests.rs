@@ -30,8 +30,8 @@ use network_core::transport::write_frame;
 
 use super::NetworkRescanPlanUpdate;
 use super::collect_network_rescan_plans;
-use super::resolve_network_rescan_plan_updates;
 use super::rescan_network_runtimes;
+use super::resolve_network_rescan_plan_updates;
 use crate::network::NETWORK_BACKEND_CONFLICT_REASON;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStatus;

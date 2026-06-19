@@ -1,6 +1,7 @@
 use tauri::{AppHandle, Manager, State};
 
 use crate::api_error::ApiError;
+use crate::browser_import_preview;
 use crate::state::client_state::ClientState;
 
 const MAIN_WINDOW_LABEL: &str = "main";
@@ -14,9 +15,13 @@ fn reveal_main_window(app: &AppHandle) -> Result<(), ApiError> {
         )
     })?;
 
-    window
-        .show()
-        .map_err(|error| ApiError::new("show-main-window-failed", "显示主窗口失败", Some(error.to_string())))?;
+    window.show().map_err(|error| {
+        ApiError::new(
+            "show-main-window-failed",
+            "显示主窗口失败",
+            Some(error.to_string()),
+        )
+    })?;
     let _ = window.unminimize();
     let _ = window.set_focus();
     Ok(())
@@ -31,6 +36,7 @@ pub fn notify_main_window_ready(
     if state.take_main_window_show_request() {
         reveal_main_window(&app)?;
     }
+    browser_import_preview::emit_visible_preview_stack_if_needed(&app, &state);
     Ok(())
 }
 

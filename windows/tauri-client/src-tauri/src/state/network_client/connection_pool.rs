@@ -48,7 +48,8 @@ pub(crate) struct ConnectionWaitAction {
 impl ConnectionConnectAction {
     pub(crate) fn connect(self) -> Result<Arc<GatewayConnection>, NetworkClientError> {
         let result = self.connection.connect();
-        self.entry.finish_connect(Arc::clone(&self.connection), result)
+        self.entry
+            .finish_connect(Arc::clone(&self.connection), result)
     }
 }
 
@@ -92,12 +93,14 @@ impl ConnectionEntry {
                 ConnectionEntryState::Empty => {
                     let connection =
                         GatewayConnection::new(TransportEndpoint::new(server_addr.to_string()));
-                    connection
-                        .set_session_notice_handler(Some(signals.session_notice_handler(server_addr)));
+                    connection.set_session_notice_handler(Some(
+                        signals.session_notice_handler(server_addr),
+                    ));
                     connection.set_session_data_changed_handler(Some(
                         signals.session_data_changed_handler(server_addr),
                     ));
-                    connection.set_disconnect_handler(Some(signals.disconnect_handler(server_addr)));
+                    connection
+                        .set_disconnect_handler(Some(signals.disconnect_handler(server_addr)));
                     *state = ConnectionEntryState::Connecting;
                     return ConnectionAcquireAction::Connect(ConnectionConnectAction {
                         connection,

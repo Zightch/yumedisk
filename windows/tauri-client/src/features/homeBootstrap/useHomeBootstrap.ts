@@ -19,6 +19,7 @@ import {
 import {
   getErrorDetail,
   getErrorMessage,
+  notifyAppSessionReady,
   notifyMainWindowReady,
   openAppSession,
   restoreClientState,
@@ -53,6 +54,7 @@ export function useHomeBootstrap() {
   let stopAppSessionRuntimeListener: (() => void) | null = null;
   let stopRuntimeRescanListener: (() => void) | null = null;
   let mainWindowReadyNotified = false;
+  let appSessionReadyNotified = false;
   let rescanWaiters: Array<{
     resolve: () => void;
     reject: (error: Error) => void;
@@ -299,6 +301,15 @@ export function useHomeBootstrap() {
     }
   }
 
+  async function ensureAppSessionReady(): Promise<void> {
+    if (appSessionReadyNotified) {
+      return;
+    }
+
+    await notifyAppSessionReady();
+    appSessionReadyNotified = true;
+  }
+
   async function bootstrapHomePage() {
     loading.value = true;
     errorText.value = null;
@@ -308,6 +319,7 @@ export function useHomeBootstrap() {
     appSessionStatusText.value = "正在恢复配置";
     diskDisplayPhase.value = "startup";
     initialAutoMountCompleted.value = false;
+    appSessionReadyNotified = false;
 
     try {
       await restoreClientState();
@@ -318,6 +330,7 @@ export function useHomeBootstrap() {
         setAppSessionFailureState(errorText.value ?? "加载磁盘配置失败");
         loading.value = false;
         await ensureMainWindowReady();
+        await ensureAppSessionReady();
         return;
       }
 
@@ -325,11 +338,13 @@ export function useHomeBootstrap() {
       await ensureMainWindowReady();
 
       await runOpenAppSessionFlow();
+      await ensureAppSessionReady();
     } catch (error) {
       appSessionSnapshot.value = null;
       setAppSessionFailureState(resolveAppSessionFailureText(error));
       errorText.value = getErrorMessage(error);
       await ensureMainWindowReady();
+      await ensureAppSessionReady();
     } finally {
       loading.value = false;
     }

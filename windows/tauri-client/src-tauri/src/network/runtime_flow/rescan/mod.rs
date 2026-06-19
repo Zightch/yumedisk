@@ -17,8 +17,8 @@ pub(crate) use commit::commit_network_rescan_resolution;
 pub(crate) use commit::commit_runtime_rescan_resolution_runtime_only;
 pub(crate) use commit::finalize_network_rescan_resolution_sessions;
 pub(crate) use plan::collect_network_rescan_plans;
-pub(crate) use resolve::resolve_network_rescan_plan_updates;
 pub(crate) use resolve::resolve_network_rescan_plan;
+pub(crate) use resolve::resolve_network_rescan_plan_updates;
 pub(crate) use types::NetworkRescanPlanUpdate;
 
 pub fn rescan_network_runtimes(

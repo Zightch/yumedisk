@@ -13,6 +13,10 @@ export async function notifyMainWindowReady(): Promise<void> {
   return invoke<void>("notify_main_window_ready");
 }
 
+export async function notifyAppSessionReady(): Promise<void> {
+  return invoke<void>("notify_app_session_ready");
+}
+
 export function getErrorDetail(error: unknown): string | null {
   if (error && typeof error === "object") {
     const detail = Reflect.get(error, "detail");
