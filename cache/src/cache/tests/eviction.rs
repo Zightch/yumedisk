@@ -19,7 +19,7 @@ fn dirty_eviction_reads_temp_without_second_remote_read() {
         let state = cache.state.lock().unwrap();
         assert!(state.resident.get(0).is_none());
         assert_eq!(
-            state.spilled_dirty.get(&0),
+            state.temp_catalog.spilled_dirty.get(&0),
             Some(&SpilledDirty {
                 valid_len: 32,
                 lifecycle: TempLifecycle::Alive,
@@ -36,7 +36,7 @@ fn dirty_eviction_reads_temp_without_second_remote_read() {
         let state = cache.state.lock().unwrap();
         assert!(state.resident.get(0).is_none());
         assert_eq!(
-            state.spilled_dirty.get(&0),
+            state.temp_catalog.spilled_dirty.get(&0),
             Some(&SpilledDirty {
                 valid_len: 32,
                 lifecycle: TempLifecycle::Alive,
@@ -91,8 +91,8 @@ fn dirty_eviction_preserves_dirty_ranges_when_temp_write_fails() {
     let entry = state.resident.get(0).unwrap();
     assert_eq!(&entry.data[..8], &[0, 1, 2, 3, 200, 201, 202, 7]);
     assert_eq!(entry.state.dirty_ranges, vec![4..7]);
-    assert!(!state.resident_temp.contains_key(&0));
-    assert!(state.spilled_dirty.is_empty());
+    assert!(!state.temp_catalog.resident_temp.contains_key(&0));
+    assert!(state.temp_catalog.spilled_dirty.is_empty());
     assert!(state.resident.get(1).is_none());
 }
 
@@ -129,8 +129,8 @@ fn clean_victim_miss_bypasses_full_temp() {
         }]
     );
     let state = cache.state.lock().unwrap();
-    assert_eq!(state.foreground_dirty_eviction_waiters, 0);
-    assert!(state.spilled_dirty.contains_key(&0));
+    assert_eq!(state.waiters.foreground_dirty_eviction_waiters, 0);
+    assert!(state.temp_catalog.spilled_dirty.contains_key(&0));
     assert!(state.resident.get(1).is_none());
     assert!(state.resident.get(2).is_some());
 }
@@ -162,6 +162,7 @@ fn dirty_victim_miss_waits_for_temp_release_then_loads_remote() {
             .state
             .lock()
             .unwrap()
+            .waiters
             .foreground_dirty_eviction_waiters
             == 1
     });
@@ -178,7 +179,7 @@ fn dirty_victim_miss_waits_for_temp_release_then_loads_remote() {
 
     {
         let mut state = cache.state.lock().unwrap();
-        let removed = state.spilled_dirty.remove(&0);
+        let removed = state.temp_catalog.spilled_dirty.remove(&0);
         assert!(removed.is_some());
     }
     cache.temp_store().remove_block(0).unwrap();
@@ -195,9 +196,9 @@ fn dirty_victim_miss_waits_for_temp_release_then_loads_remote() {
         }]
     );
     let state = cache.state.lock().unwrap();
-    assert_eq!(state.foreground_dirty_eviction_waiters, 0);
+    assert_eq!(state.waiters.foreground_dirty_eviction_waiters, 0);
     assert_eq!(
-        state.spilled_dirty.get(&1),
+        state.temp_catalog.spilled_dirty.get(&1),
         Some(&SpilledDirty {
             valid_len: 32,
             lifecycle: TempLifecycle::Alive,
@@ -235,6 +236,7 @@ fn resident_hits_continue_while_dirty_eviction_waits() {
             .state
             .lock()
             .unwrap()
+            .waiters
             .foreground_dirty_eviction_waiters
             == 1
     });
@@ -256,7 +258,7 @@ fn resident_hits_continue_while_dirty_eviction_waits() {
 
     {
         let mut state = cache.state.lock().unwrap();
-        let removed = state.spilled_dirty.remove(&0);
+        let removed = state.temp_catalog.spilled_dirty.remove(&0);
         assert!(removed.is_some());
     }
     cache.temp_store().remove_block(0).unwrap();
@@ -297,13 +299,14 @@ fn worker_snapshot_creation_yields_to_foreground_temp_waiters() {
             .state
             .lock()
             .unwrap()
+            .waiters
             .foreground_dirty_eviction_waiters
             == 1
     });
 
     {
         let mut state = cache.state.lock().unwrap();
-        let removed = state.spilled_dirty.remove(&0);
+        let removed = state.temp_catalog.spilled_dirty.remove(&0);
         assert!(removed.is_some());
         let created = Cache::<MockAtIo>::create_snapshot_temp_locked(
             cache.config(),
@@ -312,14 +315,14 @@ fn worker_snapshot_creation_yields_to_foreground_temp_waiters() {
         )
         .unwrap();
         assert!(!created);
-        assert!(!state.resident_temp.contains_key(&3));
+        assert!(!state.temp_catalog.resident_temp.contains_key(&3));
     }
     cache.temp_store().remove_block(0).unwrap();
     cache.state_changed.notify_all();
     waiting_thread.join().unwrap();
 
     let state = cache.state.lock().unwrap();
-    assert!(!state.resident_temp.contains_key(&3));
+    assert!(!state.temp_catalog.resident_temp.contains_key(&3));
 }
 
 #[test]
@@ -348,6 +351,7 @@ fn stop_requested_wakes_dirty_eviction_waiters() {
             .state
             .lock()
             .unwrap()
+            .waiters
             .foreground_dirty_eviction_waiters
             == 1
     });
@@ -368,6 +372,7 @@ fn stop_requested_wakes_dirty_eviction_waiters() {
             .state
             .lock()
             .unwrap()
+            .waiters
             .foreground_dirty_eviction_waiters,
         0
     );

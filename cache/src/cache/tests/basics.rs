@@ -173,7 +173,7 @@ fn activity_snapshot_counts_temp_backed_dirty_data_and_active_temp_ops() {
 
     {
         let mut state = cache.state.lock().unwrap();
-        state.spilled_dirty.insert(
+        state.temp_catalog.spilled_dirty.insert(
             3,
             SpilledDirty {
                 valid_len: 32,
@@ -181,13 +181,16 @@ fn activity_snapshot_counts_temp_backed_dirty_data_and_active_temp_ops() {
                 reader_count: 0,
             },
         );
-        state.resident_temp.insert(
+        state.temp_catalog.resident_temp.insert(
             4,
             ResidentTemp {
                 lifecycle: TempLifecycle::Alive,
             },
         );
-        state.active_temp_ops.insert(5, TempOpKind::Flush);
+        state
+            .temp_catalog
+            .active_temp_ops
+            .insert(5, TempOpKind::Flush);
     }
 
     let snapshot = cache.activity_snapshot();

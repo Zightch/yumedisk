@@ -1,19 +1,15 @@
-mod foreground;
 mod lifecycle;
-mod planner;
+mod orchestration;
 mod right_io;
-mod spill;
 mod state;
 #[cfg(test)]
 mod tests;
-mod worker;
 
-#[allow(unused_imports)]
-pub(crate) use self::state::TempOpKind;
 #[allow(unused_imports)]
 pub(crate) use self::state::TempLifecycle;
+#[allow(unused_imports)]
+pub(crate) use self::state::TempOpKind;
 
-use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -83,20 +79,11 @@ impl<R: AtIo + 'static> Cache<R> {
         }
 
         let layout = BlockLayout::new(config.block_size_bytes)?;
-        let state = Arc::new(Mutex::new(CacheState {
-            resident: TwoQueueResident::new(
-                config.fifo_capacity_blocks,
-                config.lru_capacity_blocks,
-                layout.block_size_usize()?,
-            )?,
-            spilled_dirty: HashMap::new(),
-            resident_temp: HashMap::new(),
-            active_temp_ops: HashMap::new(),
-            temp_installing_to_resident: HashSet::new(),
-            foreground_dirty_eviction_waiters: 0,
-            force_flush_requested: false,
-            stop_requested: false,
-        }));
+        let state = Arc::new(Mutex::new(CacheState::new(TwoQueueResident::new(
+            config.fifo_capacity_blocks,
+            config.lru_capacity_blocks,
+            layout.block_size_usize()?,
+        )?)));
         let state_changed = Arc::new(Condvar::new());
         let right = Arc::new(right);
         let workers = Self::spawn_flush_workers(
@@ -175,13 +162,18 @@ impl<R: AtIo + 'static> Cache<R> {
             let state = self.state.lock().unwrap();
             let mut resident = state.resident.debug_snapshot();
             for block in &mut resident.blocks {
-                block.has_resident_temp = state.resident_temp.contains_key(&block.block_index);
+                block.has_resident_temp = state
+                    .temp_catalog
+                    .resident_temp
+                    .contains_key(&block.block_index);
                 block.resident_temp_lifecycle = state
+                    .temp_catalog
                     .resident_temp
                     .get(&block.block_index)
                     .map(|temp| temp.lifecycle);
             }
             let mut spilled_dirty = state
+                .temp_catalog
                 .spilled_dirty
                 .iter()
                 .map(|(&block_index, spilled)| SpilledDirtySnapshot {
@@ -193,9 +185,15 @@ impl<R: AtIo + 'static> Cache<R> {
                 .collect::<Vec<_>>();
             spilled_dirty.sort_by_key(|block| block.block_index);
 
-            let mut active_temp_blocks = state.active_temp_ops.keys().copied().collect::<Vec<_>>();
+            let mut active_temp_blocks = state
+                .temp_catalog
+                .active_temp_ops
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
             active_temp_blocks.sort_unstable();
             let mut temp_installing_blocks = state
+                .temp_catalog
                 .temp_installing_to_resident
                 .iter()
                 .copied()
@@ -207,7 +205,7 @@ impl<R: AtIo + 'static> Cache<R> {
                 spilled_dirty,
                 active_temp_blocks,
                 temp_installing_blocks,
-                foreground_dirty_eviction_waiters: state.foreground_dirty_eviction_waiters,
+                foreground_dirty_eviction_waiters: state.waiters.foreground_dirty_eviction_waiters,
                 stop_requested: state.stop_requested,
             }
         };
@@ -251,7 +249,7 @@ impl<R: AtIo + 'static> Cache<R> {
     pub(crate) fn release_spilled_temp_for_test(&self, block_index: u64) -> Result<(), CacheError> {
         {
             let mut state = self.state.lock().unwrap();
-            let removed = state.spilled_dirty.remove(&block_index);
+            let removed = state.temp_catalog.spilled_dirty.remove(&block_index);
             if removed.is_none() {
                 return Err(CacheError::InvariantViolation(
                     "spilled dirty block missing during test temp release",

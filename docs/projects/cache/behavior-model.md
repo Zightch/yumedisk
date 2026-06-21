@@ -12,7 +12,8 @@
 
 - 左侧接 `BackendRust`
 - 先做触达块计算
-- 再进入 resident 状态机
+- 再由 `cache/orchestration` 做动作选择和状态迁移提交
+- `cache/state` 承载 resident、temp lifecycle catalog、waiter 和 action 类型
 - temp 主要在 dirty snapshot / spill / flush 时参与；resident miss 命中活着的 `spilled_dirty` 时，也会临时参与 miss 裁决
 - 右侧最终落到 `DiskSession / AtIo`
 
@@ -157,6 +158,7 @@ flush 的目的，是把 dirty 数据逐步推向远端；它本身不负责自�
 - flush 失败后保留 `Alive` temp 并进入重试
 - worker 每轮按“flush 已有 `Alive` temp -> delete 可删 retired temp -> 为 resident dirty 新建 snapshot”的顺序推进
 - temp 主要服务 writeback staging；但对 `spilled_dirty(Alive)` 的 resident miss，前台允许临时从 temp 取数
+- worker 完成 I/O 后不在自身路径散装改多层状态；completion 统一回到 orchestration transition 口提交
 
 这套规则的重点，是把“正在发送的数据”和“resident 上后续新写的数据”分开管理。
 

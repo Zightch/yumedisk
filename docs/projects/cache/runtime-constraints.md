@@ -20,6 +20,12 @@ temp 只服务于缓存内部，不对外暴露协议语义。
 - `file`
 - `memory`
 
+temp backend 和 temp lifecycle catalog 是两件事：
+
+- `temp/` backend 只负责 `write_block / read_block / remove_block`
+- `cache/state/temp_catalog` 才负责 `spilled_dirty / resident_temp / active_temp_ops / temp_installing_to_resident`
+- 跨 resident 和 temp catalog 的迁移由 `cache/orchestration/transitions` 提交
+
 对 `NetworkMedia` 的正式接线建议里，单盘 temp 根目录固定建议为：
 
 - `<system temp>/yumedisk-network-media/<server_addr>/<remote_disk_id>/`
@@ -137,6 +143,8 @@ worker 只在周期 tick 或强制 flush 请求后做一轮后台推进。
 - snapshot write
 - worker flush
 - retired temp delete
+
+这些生命周期状态不属于 temp backend。backend 只执行 I/O，worker 和前台路径执行完 I/O 后必须回到 transition 口提交完成态。
 
 其中需要区分两条前台语义：
 

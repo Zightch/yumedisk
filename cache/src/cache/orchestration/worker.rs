@@ -1,10 +1,11 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use super::Cache;
-use super::state::{
+use super::super::Cache;
+use super::super::state::{
     CacheState, ResidentTemp, TempLifecycle, TempOpKind, TempWriteReservation, WorkerAction,
 };
+use super::transitions;
 use crate::block::BlockLayout;
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -12,7 +13,7 @@ use crate::test_support::{HookPoint, TempConcurrencyRecorder, TestHooks};
 use crate::{AtIo, CacheConfig, CacheError};
 
 impl<R: AtIo + 'static> Cache<R> {
-    pub(super) fn spawn_flush_workers(
+    pub(in crate::cache) fn spawn_flush_workers(
         config: CacheConfig,
         layout: BlockLayout,
         state: Arc<Mutex<CacheState>>,
@@ -179,19 +180,24 @@ impl<R: AtIo + 'static> Cache<R> {
         }
 
         let spilled_block_index = state
+            .temp_catalog
             .spilled_dirty
             .keys()
             .copied()
             .filter(|block_index| !state.has_any_temp_op(*block_index))
             .filter(|block_index| {
                 state
+                    .temp_catalog
                     .spilled_dirty
                     .get(block_index)
                     .is_some_and(|spilled| spilled.lifecycle == TempLifecycle::Alive)
             })
             .min();
         if let Some(block_index) = spilled_block_index {
-            let replaced = state.active_temp_ops.insert(block_index, TempOpKind::Flush);
+            let replaced = state
+                .temp_catalog
+                .active_temp_ops
+                .insert(block_index, TempOpKind::Flush);
             debug_assert!(replaced.is_none());
             return Ok(Some(WorkerAction::FlushTemp {
                 block_index,
@@ -200,19 +206,24 @@ impl<R: AtIo + 'static> Cache<R> {
         }
 
         let resident_block_index = state
+            .temp_catalog
             .resident_temp
             .keys()
             .copied()
             .filter(|block_index| !state.has_any_temp_op(*block_index))
             .filter(|block_index| {
                 state
+                    .temp_catalog
                     .resident_temp
                     .get(block_index)
                     .is_some_and(|temp| temp.lifecycle == TempLifecycle::Alive)
             })
             .min();
         if let Some(block_index) = resident_block_index {
-            let replaced = state.active_temp_ops.insert(block_index, TempOpKind::Flush);
+            let replaced = state
+                .temp_catalog
+                .active_temp_ops
+                .insert(block_index, TempOpKind::Flush);
             debug_assert!(replaced.is_none());
             return Ok(Some(WorkerAction::FlushTemp {
                 block_index,
@@ -225,13 +236,17 @@ impl<R: AtIo + 'static> Cache<R> {
 
     fn select_retired_temp_delete(state: &mut CacheState) -> Option<WorkerAction> {
         let block_index = state
+            .temp_catalog
             .spilled_dirty
             .keys()
-            .chain(state.resident_temp.keys())
+            .chain(state.temp_catalog.resident_temp.keys())
             .copied()
             .filter(|block_index| state.can_delete_temp(*block_index))
             .min()?;
-        let replaced = state.active_temp_ops.insert(block_index, TempOpKind::Delete);
+        let replaced = state
+            .temp_catalog
+            .active_temp_ops
+            .insert(block_index, TempOpKind::Delete);
         debug_assert!(replaced.is_none());
         Some(WorkerAction::DeleteTemp { block_index })
     }
@@ -240,7 +255,7 @@ impl<R: AtIo + 'static> Cache<R> {
         config: &CacheConfig,
         state: &mut CacheState,
     ) -> Result<Option<WorkerAction>, CacheError> {
-        if state.foreground_dirty_eviction_waiters > 0 {
+        if state.has_foreground_dirty_eviction_waiters() {
             return Ok(None);
         }
         if state.temp_live_count() >= config.temp_slots
@@ -266,6 +281,7 @@ impl<R: AtIo + 'static> Cache<R> {
             entry.data.to_vec()
         };
         let replaced = state
+            .temp_catalog
             .active_temp_ops
             .insert(block_index, TempOpKind::SnapshotWrite);
         debug_assert!(replaced.is_none());
@@ -275,7 +291,7 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     #[cfg(test)]
-    pub(super) fn create_snapshot_temp_locked(
+    pub(in crate::cache) fn create_snapshot_temp_locked(
         config: &CacheConfig,
         state: &mut CacheState,
         temp: &TempStore,
@@ -295,20 +311,21 @@ impl<R: AtIo + 'static> Cache<R> {
             None => return Ok(false),
         };
         let write_result = temp.write_block(reservation.block_index, &reservation.data);
-        let removed = state.active_temp_ops.remove(&reservation.block_index);
+        let removed = state
+            .temp_catalog
+            .active_temp_ops
+            .remove(&reservation.block_index);
         debug_assert_eq!(removed, Some(TempOpKind::SnapshotWrite));
         if write_result.is_err() {
             return Ok(false);
         }
         state.resident.clear_dirty_ranges(reservation.block_index)?;
-        state
-            .resident_temp
-            .insert(
-                reservation.block_index,
-                ResidentTemp {
-                    lifecycle: TempLifecycle::Alive,
-                },
-            );
+        state.temp_catalog.resident_temp.insert(
+            reservation.block_index,
+            ResidentTemp {
+                lifecycle: TempLifecycle::Alive,
+            },
+        );
         Ok(true)
     }
 
@@ -322,28 +339,13 @@ impl<R: AtIo + 'static> Cache<R> {
         let write_result = temp.write_block(reservation.block_index, &reservation.data);
 
         let mut state_guard = state.lock().unwrap();
-        let removed = state_guard.active_temp_ops.remove(&reservation.block_index);
-        debug_assert_eq!(removed, Some(TempOpKind::SnapshotWrite));
-        if write_result.is_ok() {
-            state_guard
-                .resident
-                .clear_dirty_ranges(reservation.block_index)?;
-            state_guard
-                .resident_temp
-                .insert(
-                    reservation.block_index,
-                    ResidentTemp {
-                        lifecycle: TempLifecycle::Alive,
-                    },
-                );
-        }
-
-        #[cfg(any(test, feature = "test-hooks"))]
-        {
-            temp_concurrency.record_completion(TempOpKind::SnapshotWrite);
-            temp_concurrency.record_in_flight(state_guard.temp_in_flight_count());
-            temp_concurrency.record_live(state_guard.temp_live_count());
-        }
+        transitions::finish_worker_snapshot_temp_write(
+            &mut state_guard,
+            &reservation,
+            write_result.is_ok(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            temp_concurrency,
+        )?;
 
         drop(state_guard);
         state_changed.notify_all();
@@ -367,22 +369,12 @@ impl<R: AtIo + 'static> Cache<R> {
             let _ = temp.remove_block(block_index);
 
             let mut state_guard = state.lock().unwrap();
-            let removed = state_guard.active_temp_ops.remove(&block_index);
-            debug_assert_eq!(removed, Some(TempOpKind::Flush));
-            let removed_spilled = state_guard.spilled_dirty.remove(&block_index).is_some();
-            let removed_resident = state_guard.resident_temp.remove(&block_index).is_some();
-            if !removed_spilled && !removed_resident {
-                return Err(CacheError::InvariantViolation(
-                    "temp read failed for block missing from resident_temp and spilled tables",
-                ));
-            }
-
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                temp_concurrency.record_completion(TempOpKind::Flush);
-                temp_concurrency.record_in_flight(state_guard.temp_in_flight_count());
-                temp_concurrency.record_live(state_guard.temp_live_count());
-            }
+            transitions::finish_temp_flush_read_failure(
+                &mut state_guard,
+                block_index,
+                #[cfg(any(test, feature = "test-hooks"))]
+                temp_concurrency,
+            )?;
 
             drop(state_guard);
             state_changed.notify_all();
@@ -401,38 +393,19 @@ impl<R: AtIo + 'static> Cache<R> {
             });
 
         let mut state_guard = state.lock().unwrap();
-        let removed = state_guard.active_temp_ops.remove(&block_index);
-        debug_assert_eq!(removed, Some(TempOpKind::Flush));
-        if flush_result.is_err() {
+        transitions::finish_temp_flush_write(
+            &mut state_guard,
+            block_index,
+            flush_result.is_ok(),
             #[cfg(any(test, feature = "test-hooks"))]
-            {
-                temp_concurrency.record_completion(TempOpKind::Flush);
-                temp_concurrency.record_in_flight(state_guard.temp_in_flight_count());
-                temp_concurrency.record_live(state_guard.temp_live_count());
-            }
-
-            drop(state_guard);
-            state_changed.notify_all();
-            return Ok(());
-        }
-        Self::finish_flush_success(&mut state_guard, block_index)?;
-
-        #[cfg(any(test, feature = "test-hooks"))]
-        {
-            temp_concurrency.record_completion(TempOpKind::Flush);
-            temp_concurrency.record_in_flight(state_guard.temp_in_flight_count());
-            temp_concurrency.record_live(state_guard.temp_live_count());
-        }
+            temp_concurrency,
+        )?;
 
         drop(state_guard);
         #[cfg(any(test, feature = "test-hooks"))]
         hooks.reach_gate(HookPoint::AfterTempRightWriteAckBeforeRetire);
         state_changed.notify_all();
         Ok(())
-    }
-
-    fn finish_flush_success(state: &mut CacheState, block_index: u64) -> Result<(), CacheError> {
-        state.retire_temp_after_flush_success(block_index)
     }
 
     fn delete_retired_temp(
@@ -445,18 +418,13 @@ impl<R: AtIo + 'static> Cache<R> {
         let delete_result = temp.remove_block(block_index);
 
         let mut state_guard = state.lock().unwrap();
-        let removed = state_guard.active_temp_ops.remove(&block_index);
-        debug_assert_eq!(removed, Some(TempOpKind::Delete));
-        if delete_result.is_ok() {
-            state_guard.remove_retired_temp(block_index)?;
-        }
-
-        #[cfg(any(test, feature = "test-hooks"))]
-        {
-            temp_concurrency.record_completion(TempOpKind::Delete);
-            temp_concurrency.record_in_flight(state_guard.temp_in_flight_count());
-            temp_concurrency.record_live(state_guard.temp_live_count());
-        }
+        transitions::finish_temp_delete(
+            &mut state_guard,
+            block_index,
+            delete_result.is_ok(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            temp_concurrency,
+        )?;
 
         drop(state_guard);
         state_changed.notify_all();

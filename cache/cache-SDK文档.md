@@ -33,6 +33,8 @@
 - 右侧只依赖一个 `AtIo` 抽象
 - 内部主线是：
   - touched block 计算
+  - orchestration
+  - cache state
   - resident
   - temp
   - flush worker
@@ -222,8 +224,21 @@ pub struct CacheConfig {
 
 1. 上层传入任意字节范围
 2. cache 计算 touched blocks
-3. 逐块走 resident / temp / remote 裁决
-4. dirty 数据通过 temp 和 worker 异步推向右侧
+3. orchestration 逐块做 resident / temp / remote 裁决
+4. cache state 承载 resident、temp catalog、waiter 和 action
+5. dirty 数据通过 temp 和 worker 异步推向右侧
+
+当前内部结构已经收为：
+
+- `cache/state/actions.rs`
+- `cache/state/temp_catalog.rs`
+- `cache/state/waiters.rs`
+- `cache/orchestration/planning.rs`
+- `cache/orchestration/foreground.rs`
+- `cache/orchestration/worker.rs`
+- `cache/orchestration/transitions.rs`
+
+其中 `transitions` 是跨 resident / temp catalog / waiter 状态迁移的统一提交口。
 
 ### 6.2 读逻辑
 

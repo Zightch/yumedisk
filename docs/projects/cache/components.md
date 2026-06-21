@@ -10,6 +10,8 @@ BackendRust
         ├─ mux -> DiskSession
         └─ cache
              ├─ 触达块计算
+             ├─ orchestration
+             ├─ cache state
              ├─ resident
              ├─ temp
              └─ flush worker
@@ -19,7 +21,7 @@ BackendRust
 
 - `BackendRust` 继续按字节区间读写
 - `DiskSession` 继续按远端 I/O 工作，并在内部吸收共享数据面的单次 `60KiB` 限制
-- `cache` 负责把两边接起来，并把内部主线收成“触达块计算 -> resident -> temp”
+- `cache` 负责把两边接起来，并把内部主线收成“触达块计算 -> orchestration -> state -> resident/temp”
 
 ## `NetworkMedia`
 
@@ -63,9 +65,10 @@ BackendRust
 内部结构按顺序理解为：
 
 1. 触达块计算
-2. resident
-3. temp
-4. flush worker 把 temp 推向右侧
+2. orchestration
+3. cache state
+4. resident / temp
+5. flush worker 把 temp 推向右侧
 
 这里需要明确一点：
 
@@ -77,6 +80,9 @@ BackendRust
 它的职责包括：
 
 - 任意字节请求到块请求的转换
+- planning、前台读写推进、worker 推进
+- remote/temp I/O completion 的状态迁移提交
+- temp lifecycle catalog、waiter 和 action 类型管理
 - resident block 管理
 - `2Q` 队列维护
 - dirty 标记和 snapshot 管理
@@ -96,6 +102,23 @@ BackendRust
 - 为每个逻辑块给出块内偏移、请求缓冲区偏移和本次有效长度
 
 这一步只负责字节区间到逻辑块区间的翻译，不负责热点、dirty、temp 或 flush 决策。
+
+## orchestration 与 state
+
+`cache/src/cache/` 当前按两层收口：
+
+- `state/`
+  - 承载 `CacheState`
+  - 拆出 `actions`
+  - 拆出 `temp_catalog`
+  - 拆出 `waiters`
+- `orchestration/`
+  - `planning` 只负责锁内动作选择和必要 reservation
+  - `foreground` 只负责前台循环、锁外 I/O 和 completion 回交
+  - `worker` 只负责后台动作选择、锁外 I/O 和 completion 回交
+  - `transitions` 负责跨 resident / temp catalog / waiter 的状态迁移提交
+
+这层的边界是当前实现的结构闸口：底层 `resident`、`temp backend` 和触达块计算不反向持有 cache 业务状态；跨层迁移统一回到 orchestration 的 transition 口。
 
 ## resident 表和 `2Q`
 
@@ -132,7 +155,7 @@ temp 文件只承担两件事：
 这版实现里，resident 不再自己记录 temp 真状态。
 
 - resident 只维护自己的 dirty/load/queue/pending patch
-- `resident_temp` 和 `spilled_dirty` 都收在 cache state 外层
+- `resident_temp` 和 `spilled_dirty` 都收在 `cache/state/temp_catalog`
 - temp 成功/失败都不再把状态回写进 resident
 
 spilled dirty 再次被前台碰到时，当前正式语义是：

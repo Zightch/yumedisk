@@ -23,6 +23,8 @@ BackendRust <-> NetworkMedia <-> DiskSession
 BackendRust
    -> cache
       -> 触达块计算
+      -> orchestration
+      -> cache state
       -> resident
       -> temp
    -> DiskSession / AtIo
@@ -33,7 +35,9 @@ BackendRust
 - `mux` 只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `60KiB` 协议拆片
 - `cache` 左侧直接接 `BackendRust`，接受任意起始字节和任意长度
 - `cache` 第一层先做触达块计算，把字节请求映射成当前配置块大小下的逻辑块列表
-- `cache` 第二层由 resident 负责 `2Q`、dirty、pending patch 和 miss 裁决
+- `cache/orchestration` 负责 planning、前台推进、worker 推进和 completion 状态迁移提交
+- `cache/state` 负责组合 resident、temp lifecycle catalog、waiter 和 action 类型
+- resident 只负责 `2Q`、dirty、pending patch、loading/ready 等本层状态
 - `temp` 位于 resident 后侧，主要承接 snapshot / spill / flush；resident miss 命中活着的 `spilled_dirty` 时，也可以临时从 `temp` 取数
 - `cache` 右侧面对 `DiskSession`，只产出按当前配置块大小对齐、固定块大小的 `read_at/write_at`
 - `DiskSession` 继续作为远端 I/O 通道，并在内部吸收共享数据面的单次 `60KiB` 限制

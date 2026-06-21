@@ -97,10 +97,10 @@ fn temp_file_limit_two_allows_second_snapshot_then_stops() {
     )
     .unwrap();
     assert!(created);
-    assert_eq!(state.spilled_dirty.len(), 1);
-    assert!(state.spilled_dirty.contains_key(&0));
+    assert_eq!(state.temp_catalog.spilled_dirty.len(), 1);
+    assert!(state.temp_catalog.spilled_dirty.contains_key(&0));
     assert_eq!(state.temp_live_count(), 2);
-    assert!(state.resident_temp.contains_key(&1));
+    assert!(state.temp_catalog.resident_temp.contains_key(&1));
 
     let created_again = Cache::<MockAtIo>::create_snapshot_temp_locked(
         cache.config(),

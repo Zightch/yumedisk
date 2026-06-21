@@ -1,31 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::{CacheActivitySnapshot, CacheError};
-use crate::resident::TwoQueueResident;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ReadBlockAction {
-    Copied,
-    LoadRemote { block_index: u64, block_base: u64 },
-    LoadTemp { block_index: u64 },
-    WriteDirtyVictimSnapshot(TempWriteReservation),
-    Wait(WaitReason),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum WriteBlockAction {
-    Patched,
-    LoadRemote { block_index: u64, block_base: u64 },
-    LoadTempForInstall { block_index: u64 },
-    WriteDirtyVictimSnapshot(TempWriteReservation),
-    Wait(WaitReason),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WaitReason {
-    Generic,
-    DirtyEvictionTempSlot,
-}
+use crate::CacheError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TempLifecycle {
@@ -34,35 +9,15 @@ pub enum TempLifecycle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct SpilledDirty {
-    pub(super) valid_len: usize,
-    pub(super) lifecycle: TempLifecycle,
-    pub(super) reader_count: usize,
+pub(crate) struct SpilledDirty {
+    pub(crate) valid_len: usize,
+    pub(crate) lifecycle: TempLifecycle,
+    pub(crate) reader_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ResidentTemp {
-    pub(super) lifecycle: TempLifecycle,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct TempWriteReservation {
-    pub(super) block_index: u64,
-    pub(super) data: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum PrepareInsertResult {
-    Reserved,
-    WriteDirtyVictimSnapshot(TempWriteReservation),
-    Wait(WaitReason),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum WorkerAction {
-    SnapshotTempWrite(TempWriteReservation),
-    FlushTemp { block_index: u64, block_base: u64 },
-    DeleteTemp { block_index: u64 },
+pub(crate) struct ResidentTemp {
+    pub(crate) lifecycle: TempLifecycle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,15 +28,11 @@ pub(crate) enum TempOpKind {
 }
 
 #[derive(Debug)]
-pub(super) struct CacheState {
-    pub(super) resident: TwoQueueResident,
-    pub(super) spilled_dirty: HashMap<u64, SpilledDirty>,
-    pub(super) resident_temp: HashMap<u64, ResidentTemp>,
-    pub(super) active_temp_ops: HashMap<u64, TempOpKind>,
-    pub(super) temp_installing_to_resident: HashSet<u64>,
-    pub(super) foreground_dirty_eviction_waiters: usize,
-    pub(super) force_flush_requested: bool,
-    pub(super) stop_requested: bool,
+pub(crate) struct TempCatalog {
+    pub(crate) spilled_dirty: HashMap<u64, SpilledDirty>,
+    pub(crate) resident_temp: HashMap<u64, ResidentTemp>,
+    pub(crate) active_temp_ops: HashMap<u64, TempOpKind>,
+    pub(crate) temp_installing_to_resident: HashSet<u64>,
 }
 
 impl TempOpKind {
@@ -90,15 +41,17 @@ impl TempOpKind {
     }
 }
 
-impl CacheState {
-    pub(super) fn activity_snapshot(&self) -> CacheActivitySnapshot {
-        CacheActivitySnapshot {
-            dirty_block_count: self.resident.dirty_block_count() + self.temp_live_count(),
-            active_temp_op_count: self.active_temp_ops.len(),
+impl TempCatalog {
+    pub(super) fn new() -> Self {
+        Self {
+            spilled_dirty: HashMap::new(),
+            resident_temp: HashMap::new(),
+            active_temp_ops: HashMap::new(),
+            temp_installing_to_resident: HashSet::new(),
         }
     }
 
-    pub(super) fn temp_live_count(&self) -> usize {
+    pub(super) fn live_count(&self) -> usize {
         self.spilled_dirty
             .values()
             .filter(|spilled| spilled.lifecycle == TempLifecycle::Alive)
@@ -110,18 +63,18 @@ impl CacheState {
                 .count()
     }
 
-    pub(super) fn temp_in_flight_count(&self) -> usize {
+    pub(super) fn in_flight_count(&self) -> usize {
         self.active_temp_ops
             .values()
             .filter(|kind| kind.counts_against_slots())
             .count()
     }
 
-    pub(super) fn has_any_temp_op(&self, block_index: u64) -> bool {
+    pub(super) fn has_any_op(&self, block_index: u64) -> bool {
         self.active_temp_ops.contains_key(&block_index)
     }
 
-    pub(super) fn has_snapshot_temp_write(&self, block_index: u64) -> bool {
+    pub(super) fn has_snapshot_write(&self, block_index: u64) -> bool {
         self.active_temp_ops
             .get(&block_index)
             .is_some_and(|kind| matches!(kind, TempOpKind::SnapshotWrite))
@@ -133,7 +86,7 @@ impl CacheState {
             .is_some_and(|temp| temp.lifecycle == TempLifecycle::Alive)
     }
 
-    pub(super) fn is_temp_installing(&self, block_index: u64) -> bool {
+    pub(super) fn is_installing_to_resident(&self, block_index: u64) -> bool {
         self.temp_installing_to_resident.contains(&block_index)
     }
 
@@ -223,7 +176,7 @@ impl CacheState {
     }
 
     pub(super) fn can_delete_temp(&self, block_index: u64) -> bool {
-        if self.has_any_temp_op(block_index) {
+        if self.has_any_op(block_index) {
             return false;
         }
 
@@ -237,7 +190,7 @@ impl CacheState {
             .is_some_and(|temp| temp.lifecycle == TempLifecycle::DeadPendingDelete)
     }
 
-    pub(super) fn retire_temp_after_flush_success(
+    pub(super) fn retire_after_flush_success(
         &mut self,
         block_index: u64,
     ) -> Result<(), CacheError> {
@@ -295,16 +248,9 @@ impl CacheState {
     }
 
     pub(super) fn is_quiescent(&self) -> bool {
-        if self.stop_requested
-            || !self.spilled_dirty.is_empty()
-            || !self.resident_temp.is_empty()
-            || !self.active_temp_ops.is_empty()
-            || !self.temp_installing_to_resident.is_empty()
-            || self.foreground_dirty_eviction_waiters != 0
-        {
-            return false;
-        }
-
-        self.resident.is_quiescent()
+        self.spilled_dirty.is_empty()
+            && self.resident_temp.is_empty()
+            && self.active_temp_ops.is_empty()
+            && self.temp_installing_to_resident.is_empty()
     }
 }

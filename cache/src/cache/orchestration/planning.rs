@@ -1,5 +1,5 @@
-use super::Cache;
-use super::state::{
+use super::super::Cache;
+use super::super::state::{
     CacheState, PrepareInsertResult, ReadBlockAction, ResidentTemp, SpilledDirty, TempLifecycle,
     TempOpKind, TempWriteReservation, WaitReason, WriteBlockAction,
 };
@@ -30,7 +30,10 @@ impl<R: AtIo + 'static> Cache<R> {
             }
             Some(LoadState::LoadingRemote) => Ok(ReadBlockAction::Wait(WaitReason::Generic)),
             None => {
-                if self.try_begin_temp_read(state, touched.block_index).is_some() {
+                if self
+                    .try_begin_temp_read(state, touched.block_index)
+                    .is_some()
+                {
                     return Ok(ReadBlockAction::LoadTemp {
                         block_index: touched.block_index,
                     });
@@ -202,6 +205,7 @@ impl<R: AtIo + 'static> Cache<R> {
                 entry.data.to_vec()
             };
             let replaced = state
+                .temp_catalog
                 .active_temp_ops
                 .insert(victim_block_index, TempOpKind::SnapshotWrite);
             debug_assert!(replaced.is_none());
@@ -227,9 +231,14 @@ impl<R: AtIo + 'static> Cache<R> {
                 "resident temp-backed victim missing during spill eviction",
             ),
         )?;
-        let removed_temp = state.resident_temp.remove(&victim_block_index);
-        debug_assert_eq!(removed_temp, Some(ResidentTemp { lifecycle: TempLifecycle::Alive }));
-        let replaced = state.spilled_dirty.insert(
+        let removed_temp = state.temp_catalog.resident_temp.remove(&victim_block_index);
+        debug_assert_eq!(
+            removed_temp,
+            Some(ResidentTemp {
+                lifecycle: TempLifecycle::Alive
+            })
+        );
+        let replaced = state.temp_catalog.spilled_dirty.insert(
             victim_block_index,
             SpilledDirty {
                 valid_len: evicted.entry.state.valid_len,
@@ -248,7 +257,7 @@ impl<R: AtIo + 'static> Cache<R> {
 
     fn should_wait_for_resident_temp_op(&self, state: &CacheState, block_index: u64) -> bool {
         matches!(
-            state.active_temp_ops.get(&block_index),
+            state.temp_catalog.active_temp_ops.get(&block_index),
             Some(TempOpKind::SnapshotWrite)
         )
     }

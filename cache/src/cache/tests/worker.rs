@@ -18,7 +18,7 @@ fn worker_flushes_resident_dirty_and_removes_temp() {
             Some(entry) => entry,
             None => return false,
         };
-        !state.resident_temp.contains_key(&0)
+        !state.temp_catalog.resident_temp.contains_key(&0)
             && entry.state.dirty_ranges.is_empty()
             && !temp_path.exists()
             && right.storage_slice(0, 8) == vec![0, 1, 2, 3, 200, 201, 202, 7]
@@ -70,7 +70,7 @@ fn spilled_dirty_read_hits_temp_while_flush_is_in_progress() {
     {
         let state = cache.state.lock().unwrap();
         assert_eq!(
-            state.spilled_dirty.get(&0),
+            state.temp_catalog.spilled_dirty.get(&0),
             Some(&SpilledDirty {
                 valid_len: 32,
                 lifecycle: TempLifecycle::Alive,
@@ -134,7 +134,7 @@ fn worker_retries_failed_snapshot_flush_and_keeps_temp_until_success() {
             Some(entry) => entry,
             None => return false,
         };
-        state.resident_temp.contains_key(&0)
+        state.temp_catalog.resident_temp.contains_key(&0)
             && entry.state.dirty_ranges.is_empty()
             && temp_path.is_file()
             && right.storage_slice(0, 8) == vec![0, 1, 2, 3, 4, 5, 6, 7]
@@ -146,7 +146,7 @@ fn worker_retries_failed_snapshot_flush_and_keeps_temp_until_success() {
             Some(entry) => entry,
             None => return false,
         };
-        !state.resident_temp.contains_key(&0)
+        !state.temp_catalog.resident_temp.contains_key(&0)
             && entry.state.dirty_ranges.is_empty()
             && !temp_path.exists()
             && right.storage_slice(0, 8) == vec![0, 1, 2, 3, 200, 201, 202, 7]
@@ -198,14 +198,22 @@ fn worker_retries_after_temp_delete_failure_and_clears_snapshot() {
             Some(entry) => entry,
             None => return false,
         };
-        state.resident_temp.contains_key(&0)
+        state.temp_catalog.resident_temp.contains_key(&0)
             && entry.state.dirty_ranges.is_empty()
             && temp_path.is_file()
             && right.storage_slice(0, 8) == vec![0, 1, 2, 3, 200, 201, 202, 7]
     });
 
     assert!(cache.temp_store().path_for_block(0).exists());
-    assert!(cache.state.lock().unwrap().resident_temp.contains_key(&0));
+    assert!(
+        cache
+            .state
+            .lock()
+            .unwrap()
+            .temp_catalog
+            .resident_temp
+            .contains_key(&0)
+    );
     assert!(
         cache
             .state
@@ -226,7 +234,7 @@ fn worker_retries_after_temp_delete_failure_and_clears_snapshot() {
             Some(entry) => entry,
             None => return false,
         };
-        !state.resident_temp.contains_key(&0)
+        !state.temp_catalog.resident_temp.contains_key(&0)
             && entry.state.dirty_ranges.is_empty()
             && !temp_path.exists()
             && right.storage_slice(0, 8) == vec![0, 1, 2, 3, 200, 201, 202, 7]
@@ -258,7 +266,7 @@ fn worker_flushes_spilled_dirty_and_clears_spilled_entry() {
 
     wait_until(Duration::from_secs(2), || {
         let state = cache.state.lock().unwrap();
-        state.spilled_dirty.is_empty()
+        state.temp_catalog.spilled_dirty.is_empty()
             && !temp_path.exists()
             && right.storage_slice(0, 8) == vec![0, 1, 2, 3, 200, 201, 202, 7]
     });
@@ -287,7 +295,13 @@ fn spilled_rehydrate_reads_temp_while_worker_flushes() {
     cache.read_locked(32, &mut [0u8; 1]).unwrap();
 
     wait_until(Duration::from_secs(2), || {
-        cache.state.lock().unwrap().active_temp_ops.contains_key(&0)
+        cache
+            .state
+            .lock()
+            .unwrap()
+            .temp_catalog
+            .active_temp_ops
+            .contains_key(&0)
     });
 
     let (tx, rx) = mpsc::channel();
@@ -391,10 +405,10 @@ fn spilled_dirty_read_misses_temp_after_ack_before_retire() {
     ));
     {
         let state = cache.state.lock().unwrap();
-        assert!(state.spilled_dirty.contains_key(&0));
-        assert!(!state.active_temp_ops.contains_key(&0));
+        assert!(state.temp_catalog.spilled_dirty.contains_key(&0));
+        assert!(!state.temp_catalog.active_temp_ops.contains_key(&0));
         assert_eq!(
-            state.spilled_dirty.get(&0),
+            state.temp_catalog.spilled_dirty.get(&0),
             Some(&SpilledDirty {
                 valid_len: 32,
                 lifecycle: TempLifecycle::DeadPendingDelete,
@@ -416,7 +430,13 @@ fn spilled_dirty_read_misses_temp_after_ack_before_retire() {
 
     assert_eq!(&buffer[..], &[0, 1, 2, 3, 200, 201, 202, 7]);
     assert_eq!(
-        cache.state.lock().unwrap().spilled_dirty.get(&0),
+        cache
+            .state
+            .lock()
+            .unwrap()
+            .temp_catalog
+            .spilled_dirty
+            .get(&0),
         Some(&SpilledDirty {
             valid_len: 32,
             lifecycle: TempLifecycle::DeadPendingDelete,

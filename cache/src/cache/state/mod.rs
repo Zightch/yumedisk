@@ -1,0 +1,136 @@
+mod actions;
+mod temp_catalog;
+mod waiters;
+
+pub(super) use actions::{
+    PrepareInsertResult, ReadBlockAction, TempWriteReservation, WaitReason, WorkerAction,
+    WriteBlockAction,
+};
+pub(super) use temp_catalog::{ResidentTemp, SpilledDirty, TempCatalog};
+pub(crate) use temp_catalog::{TempLifecycle, TempOpKind};
+pub(super) use waiters::Waiters;
+
+use crate::resident::TwoQueueResident;
+use crate::{CacheActivitySnapshot, CacheError};
+
+#[derive(Debug)]
+pub(super) struct CacheState {
+    pub(super) resident: TwoQueueResident,
+    pub(super) temp_catalog: TempCatalog,
+    pub(super) waiters: Waiters,
+    pub(super) force_flush_requested: bool,
+    pub(super) stop_requested: bool,
+}
+
+impl CacheState {
+    pub(super) fn new(resident: TwoQueueResident) -> Self {
+        Self {
+            resident,
+            temp_catalog: TempCatalog::new(),
+            waiters: Waiters::default(),
+            force_flush_requested: false,
+            stop_requested: false,
+        }
+    }
+
+    pub(super) fn activity_snapshot(&self) -> CacheActivitySnapshot {
+        CacheActivitySnapshot {
+            dirty_block_count: self.resident.dirty_block_count() + self.temp_live_count(),
+            active_temp_op_count: self.temp_catalog.active_temp_ops.len(),
+        }
+    }
+
+    pub(super) fn temp_live_count(&self) -> usize {
+        self.temp_catalog.live_count()
+    }
+
+    pub(super) fn temp_in_flight_count(&self) -> usize {
+        self.temp_catalog.in_flight_count()
+    }
+
+    pub(super) fn has_any_temp_op(&self, block_index: u64) -> bool {
+        self.temp_catalog.has_any_op(block_index)
+    }
+
+    pub(super) fn has_snapshot_temp_write(&self, block_index: u64) -> bool {
+        self.temp_catalog.has_snapshot_write(block_index)
+    }
+
+    pub(super) fn has_resident_temp(&self, block_index: u64) -> bool {
+        self.temp_catalog.has_resident_temp(block_index)
+    }
+
+    pub(super) fn is_temp_installing(&self, block_index: u64) -> bool {
+        self.temp_catalog.is_installing_to_resident(block_index)
+    }
+
+    pub(super) fn try_begin_spilled_dirty_reader(&mut self, block_index: u64) -> Option<usize> {
+        self.temp_catalog
+            .try_begin_spilled_dirty_reader(block_index)
+    }
+
+    pub(super) fn try_begin_spilled_dirty_install(&mut self, block_index: u64) -> Option<usize> {
+        self.temp_catalog
+            .try_begin_spilled_dirty_install(block_index)
+    }
+
+    pub(super) fn finish_spilled_dirty_reader(
+        &mut self,
+        block_index: u64,
+    ) -> Result<(), CacheError> {
+        self.temp_catalog.finish_spilled_dirty_reader(block_index)
+    }
+
+    pub(super) fn finish_temp_install(&mut self, block_index: u64) {
+        self.temp_catalog.finish_temp_install(block_index);
+    }
+
+    pub(super) fn move_spilled_dirty_to_resident_temp(
+        &mut self,
+        block_index: u64,
+    ) -> Result<(), CacheError> {
+        self.temp_catalog
+            .move_spilled_dirty_to_resident_temp(block_index)
+    }
+
+    pub(super) fn can_reuse_retired_spilled_dirty(&self, block_index: u64) -> bool {
+        self.temp_catalog
+            .can_reuse_retired_spilled_dirty(block_index)
+    }
+
+    pub(super) fn can_delete_temp(&self, block_index: u64) -> bool {
+        self.temp_catalog.can_delete_temp(block_index)
+    }
+
+    pub(super) fn retire_temp_after_flush_success(
+        &mut self,
+        block_index: u64,
+    ) -> Result<(), CacheError> {
+        self.temp_catalog.retire_after_flush_success(block_index)
+    }
+
+    pub(super) fn remove_retired_temp(&mut self, block_index: u64) -> Result<(), CacheError> {
+        self.temp_catalog.remove_retired_temp(block_index)
+    }
+
+    pub(super) fn begin_foreground_dirty_eviction_waiter(&mut self) {
+        self.waiters.begin_foreground_dirty_eviction_waiter();
+    }
+
+    pub(super) fn release_foreground_dirty_eviction_waiter(&mut self) -> Result<(), CacheError> {
+        self.waiters.release_foreground_dirty_eviction_waiter()
+    }
+
+    pub(super) fn has_foreground_dirty_eviction_waiters(&self) -> bool {
+        self.waiters.has_foreground_dirty_eviction_waiters()
+    }
+
+    pub(super) fn is_quiescent(&self) -> bool {
+        if self.stop_requested || !self.temp_catalog.is_quiescent() || !self.waiters.is_quiescent()
+        {
+            return false;
+        }
+
+        self.resident.is_quiescent()
+    }
+}

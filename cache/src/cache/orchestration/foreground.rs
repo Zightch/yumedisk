@@ -2,8 +2,8 @@ use std::sync::MutexGuard;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::time::Instant;
 
-use super::Cache;
-use super::state::{
+use super::super::Cache;
+use super::super::state::{
     CacheState, PrepareInsertResult, ReadBlockAction, WaitReason, WriteBlockAction,
 };
 use crate::block::TouchedBlock;
@@ -13,7 +13,7 @@ use crate::test_support::WaitKind;
 use crate::{AtIo, CacheError};
 
 impl<R: AtIo + 'static> Cache<R> {
-    pub(super) fn read_touched_block(
+    pub(in crate::cache) fn read_touched_block(
         &self,
         touched: &TouchedBlock,
         buffer: &mut [u8],
@@ -26,7 +26,8 @@ impl<R: AtIo + 'static> Cache<R> {
                 Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
                 return Err(CacheError::Stopped);
             }
-            let action = match self.plan_read_touched_block(&mut state, touched, buffer, valid_len) {
+            let action = match self.plan_read_touched_block(&mut state, touched, buffer, valid_len)
+            {
                 Ok(action) => action,
                 Err(error) => {
                     Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
@@ -120,7 +121,7 @@ impl<R: AtIo + 'static> Cache<R> {
         }
     }
 
-    pub(super) fn write_touched_block(
+    pub(in crate::cache) fn write_touched_block(
         &self,
         touched: &TouchedBlock,
         data: &[u8],
@@ -262,9 +263,11 @@ impl<R: AtIo + 'static> Cache<R> {
             {
                 Some(LoadState::Ready) => {
                     let patch_slice = self.patch_slice(touched, data)?;
-                    state
-                        .resident
-                        .patch_ready_block(block_index, touched.block_range(), patch_slice)?;
+                    state.resident.patch_ready_block(
+                        block_index,
+                        touched.block_range(),
+                        patch_slice,
+                    )?;
                     self.record_resident_hit(&mut state, block_index)?;
                     Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
                     drop(state);
@@ -286,11 +289,9 @@ impl<R: AtIo + 'static> Cache<R> {
                 PrepareInsertResult::Reserved => {
                     let inserted = state.resident.insert_ready(
                         block_index,
-                        loaded_block
-                            .take()
-                            .ok_or(CacheError::InvariantViolation(
-                                "temp install buffer missing before resident insert",
-                            ))?,
+                        loaded_block.take().ok_or(CacheError::InvariantViolation(
+                            "temp install buffer missing before resident insert",
+                        ))?,
                         valid_len,
                     )?;
                     if inserted.evicted.is_some() {
@@ -347,7 +348,7 @@ impl<R: AtIo + 'static> Cache<R> {
             }
             WaitReason::DirtyEvictionTempSlot => {
                 if !*waiting_for_temp_slot {
-                    state.foreground_dirty_eviction_waiters += 1;
+                    state.begin_foreground_dirty_eviction_waiter();
                     *waiting_for_temp_slot = true;
                 }
             }
@@ -379,13 +380,7 @@ impl<R: AtIo + 'static> Cache<R> {
         if !*waiting_for_temp_slot {
             return Ok(());
         }
-        if state.foreground_dirty_eviction_waiters == 0 {
-            return Err(CacheError::InvariantViolation(
-                "foreground dirty eviction waiter count underflow",
-            ));
-        }
-
-        state.foreground_dirty_eviction_waiters -= 1;
+        state.release_foreground_dirty_eviction_waiter()?;
         *waiting_for_temp_slot = false;
         Ok(())
     }
