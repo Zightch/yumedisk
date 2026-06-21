@@ -110,12 +110,20 @@ write request
 - 已覆盖区间集合
 - `first_write_at`
 - `last_update_at`
+- 当前是否已经完整覆盖整块
 - 当前是否正在：
   - 被前台读物化
   - 被周期清空
   - 被提升到 `temp`
 
 这层的元素计数口径按“块个数”算，不按原始写请求条数算。
+
+这里再额外定死一条：
+
+- `first_write_at`
+  - 只在元素首次创建时写入
+  - 后续同块合并写不重置
+  - `ttl` 和“最老元素”判定都只看它，不看 `last_update_at`
 
 ## 7. 前台写路径
 
@@ -143,18 +151,47 @@ write request
 
 - 直接写入 `pre_write`
 - 不立刻 remote read
+- 若命中已有 `pre_write` 元素
+  - 直接合并覆盖
+  - 不因为 `pre_write` 容量限制而阻塞
 
 如果写入后该 `pre_write` 元素覆盖范围已满整块：
 
-- 触发 `pre_write -> authoritative temp` 提升
-- 进入当前 `temp v3` 权威语义
-- 后续前台 miss 可按现有 `temp hit` 规则处理
+- 立刻尝试 `pre_write -> authoritative temp` 提升
+- 这条路径不做 remote read
+- 若 `temp` 当前不可准入
+  - 本次前台写不等待
+  - 该块继续由 `pre_write` 持有权威
+  - 标记为“完整待提升”
+  - 交给后续 worker 或前台强制排空路径继续推进
 
 这里的关键约束是：
 
 - 在 `temp` 真正接过权威之前
 - 该块仍然由 `pre_write` 持有权威
 - 不能出现“`pre_write` 已删，但 `temp` 还没建立”的空窗
+
+### 7.4 `pre_write` 满
+
+`pre_write` 容量按元素个数计算。
+
+当新的 `resident miss + temp miss` 准备创建元素，但 `pre_write` 已满时：
+
+- 选择 `first_write_at` 最老的元素强制排空
+- 若该元素已经完整覆盖整块
+  - 直接 `pre_write -> temp`
+- 若该元素仍是不完整块
+  - 执行 `read-before-write`
+  - 再 `pre_write -> temp`
+- 这条“为新元素腾槽位”的前台路径允许阻塞
+- 只有旧元素正式交接给 `temp` 后，才能释放这个槽位
+
+这里要刻意区分两类写：
+
+- 命中已有 `pre_write` 元素的合并写
+  - 不受 `pre_write` 满限制
+- 需要新建 `pre_write` 元素的冷写
+  - 会受 `pre_write` 满背压
 
 ## 8. 前台读路径
 
@@ -164,12 +201,17 @@ write request
 
 1. 先查 `resident`
 2. 再查 `authoritative temp`
-3. 还没有时，再走 remote read
-4. 如果该块命中 `pre_write`
-   - 用 `pre_write` 里的覆盖区间修改本次整块视图
+3. 再查 `pre_write`
+4. 若命中 `pre_write`
+   - 若该块已经完整覆盖整块
+     - 直接从 `pre_write` 形成完整块视图
+   - 若该块仍不完整
+     - 先 remote read 整块
+     - 再应用 `pre_write` 覆盖
    - 然后把整块放入 `resident`
    - 从 `pre_write` 删除该块
-5. 再从最终整块视图裁切本次请求字节返回给主机
+5. 三层都 miss 时，再走普通 remote read 装入 `resident`
+6. 再从最终整块视图裁切本次请求字节返回给主机
 
 这里的重点是：
 
@@ -195,9 +237,18 @@ write request
 因此正式建议是：
 
 - worker 每 `100ms` 起一轮
-- 只处理“到龄”的 `pre_write` 元素
+- 每轮尽量处理全部“到龄”的 `pre_write` 元素
 - 不要求全局空闲
 - 若同块当前正被前台读写或正处于提升中，则跳过本轮
+
+这里的“处理全部”要按下面口径理解：
+
+- worker 不在某一个元素上原地等待
+- 命中同块交接中、同块前台物化中这类局部阻塞
+  - 跳过这个元素，继续看别的到龄元素
+- 若推进过程中发现 `temp` 全局预算不可得
+  - 直接结束本轮
+  - 等下一个 tick 再继续
 
 对单个到龄元素，处理规则如下。
 
@@ -224,6 +275,18 @@ write request
 这里故意不进 `resident`，目的是：
 
 - 继续避免顺序冷链把 `resident` 污染成一次性块仓库
+
+### 9.3 到龄 drain 的优先次序
+
+worker 处理到龄 `pre_write` 时，应先处理两类块：
+
+1. 已经完整覆盖整块、但之前因为 `temp` 不可准入而留下的“完整待提升”块
+2. 其它超 `ttl` 的不完整块
+
+这样可以保证：
+
+- 已经不需要 `read-before-write` 的块先尽快离开 `pre_write`
+- 顺序写形成的完整块不会反过来被不完整块的 `read-before-write` 拖慢
 
 ## 10. 与 `resident` 的关系
 
@@ -314,6 +377,30 @@ write request
 
 避免把 `pre_write` 又做成新一层大锁。
 
+### 13.4 收尾路径
+
+当前 `cache` 已经有两条相关收尾入口：
+
+- `flush_and_wait()`
+  - 通过 `force_flush_requested` 触发强制推进
+- `Drop / stop_requested`
+  - 触发退出
+
+`pre_write v1` 需要把“显式 flush / eject / 关闭前收尾”一起接入这条链，口径应是：
+
+- 收尾时强制 drain 全部 `pre_write`
+- 不再等 `ttl`
+- 完整块直接 `pre_write -> temp`
+- 不完整块仍要先形成完整块，再进 `temp`
+- 这条路径不把结果装入 `resident`
+
+这里要明确一条边界：
+
+- 只因为用户准备退出，不代表不完整块可以直接绕过 `read-before-write`
+- 在当前右侧仍然只接受整块写的前提下
+- 若不先形成完整块，就会破坏未覆盖字节
+- 所以“收尾路径可跳过前台可见性等待”，但不能跳过整块物化本身
+
 ## 14. v1 推荐实现顺序
 
 建议按下面顺序推进，而不是零散打补丁：
@@ -322,20 +409,21 @@ write request
 2. 再接前台 `write miss -> pre_write`
 3. 再接前台 `read + pre_write overlay -> resident`
 4. 再接 `pre_write -> temp` 的满块提升
-5. 最后接 `100ms` 周期清空不完整块
+5. 再接 `pre_write` 满时的最老元素强制排空
+6. 最后接 `100ms` 周期 drain 全部超 `ttl` 元素
 
 ## 15. 当前仍待讨论的点
 
 这版草案先把主模型收住，但还有几个点需要后续定案：
 
 - `pre_write` 的配置名是否单独暴露
-- 满整块后的 `pre_write -> temp` 是前台同步完成，还是交给专门 worker 完成
-- `pre_write` 上限满时，新的冷写块是阻塞、旁路、还是强制提前清空旧元素
 - 是否需要单独的 `pre_write` 观测指标：
   - 元素数峰值
   - 满块合并命中次数
   - 到龄清空次数
   - 触发 remote base materialize 的次数
+  - `pre_write` 满触发的前台强制排空次数
+  - 收尾路径 drain 全量 `pre_write` 的耗时
 
 ## 16. 一句话结论
 
