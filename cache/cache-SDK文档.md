@@ -149,6 +149,7 @@ pub struct CacheConfig {
     pub lru_capacity_blocks: usize,
     pub block_size_bytes: u32,
     pub dirty_scan_interval: Duration,
+    pub temp_io_parallelism: usize,
     pub pre_write_slots: usize,
     pub pre_write_ttl: Duration,
     pub temp_backend: TempBackendKind,
@@ -163,10 +164,11 @@ pub struct CacheConfig {
 | `lru_capacity_blocks` | `usize` | LRU resident 容量 |
 | `block_size_bytes` | `u32` | 逻辑块大小 |
 | `dirty_scan_interval` | `Duration` | 后台扫描间隔，最小按 `100ms` 归一化 |
+| `temp_io_parallelism` | `usize` | slot 计数内 temp I/O 并发上限，只约束 `SnapshotWrite` / `Flush` |
 | `pre_write_slots` | `usize` | `pre_write` 元素上限，按块元素个数计 |
 | `pre_write_ttl` | `Duration` | `pre_write` partial 元素到龄门槛，最小按 `100ms` 归一化 |
 | `temp_backend` | `TempBackendKind` | temp backend 类型 |
-| `temp_slots` | `usize` | temp slot 上限 |
+| `temp_slots` | `usize` | authoritative temp slot 上限 |
 | `temp_dir` | `PathBuf` | `File` backend 下的 temp 根目录 |
 
 ### 4.2 `read_locked`
@@ -206,6 +208,7 @@ pub struct CacheConfig {
 | `lru_capacity_blocks` | `> 0` |
 | `block_size_bytes` | `> 0`，当前建议起点可先用 `32 KiB` |
 | `dirty_scan_interval` | 小于 `100ms` 会统一按 `100ms` 归一化，不再接受更小的实际值 |
+| `temp_io_parallelism` | `> 0`，当前建议默认 `4` |
 | `pre_write_slots` | `> 0`，当前建议默认 `64` |
 | `pre_write_ttl` | 当前建议默认 `200ms`；小于 `100ms` 会统一按 `100ms` 归一化 |
 | `temp_slots` | `> 0`，实际接入建议至少 `2` |
@@ -216,14 +219,26 @@ pub struct CacheConfig {
 当前代码里，`temp_slots` 不是“目录中文件个数限制”，而是 slot 预算：
 
 - 约束 `Alive temp` 数
-- 约束计入 slot 的 temp in-flight 操作数
+- 约束会新建 `Alive temp` 的 pending slot claim 数
 
 不再占 slot 的对象：
 
 - `DeadPendingDelete`
 - `temp.delete` 收尾
 
-### 5.4 `CacheError` 常见项
+### 5.4 `temp_io_parallelism` 当前真实口径
+
+当前代码里，`temp_io_parallelism` 是 temp I/O 并发预算：
+
+- 约束 `SnapshotWrite`
+- 约束 `Flush`
+
+不参与这条预算的对象：
+
+- `Delete`
+- 前台 `spilled_dirty` reader token
+
+### 5.5 `CacheError` 常见项
 
 | 错误 | 说明 |
 | --- | --- |
@@ -347,6 +362,8 @@ worker 当前做四类事：
 3. 再 drain 到龄 `pre_write`
 4. 最后才为 resident dirty 新建 snapshot
 
+worker 数当前直接取 `temp_io_parallelism`。
+
 `flush_and_wait()` 会把 `pre_write` 的到龄门槛压到 `0`，强制推进剩余元素。
 
 ### 6.7 后续性能回归
@@ -364,7 +381,7 @@ worker 当前做四类事：
 
 ### 7.2 配置常见坑
 
-- `fifo_capacity_blocks == 0`、`lru_capacity_blocks == 0`、`pre_write_slots == 0`、`temp_slots == 0` 都会直接报 `InvalidConfig`。
+- `fifo_capacity_blocks == 0`、`lru_capacity_blocks == 0`、`temp_io_parallelism == 0`、`pre_write_slots == 0`、`temp_slots == 0` 都会直接报 `InvalidConfig`。
 - `block_size_bytes == 0` 非法。
 - `temp_dir` 在 `File` backend 下需要可写，且接入方应负责准备目录。
 

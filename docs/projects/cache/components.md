@@ -226,9 +226,9 @@ worker 只做后台脏数据推进，不做前台命中路径。
 当前实现口径是：
 
 - worker 按 `dirty_scan_interval` 周期起一轮，且最小归一化到 `100ms`
-- `temp_slots` 个 worker 线程共享同一套 temp 预算
+- `temp_io_parallelism` 个 worker 线程共享同一套 temp I/O 并发预算
 - 每一轮先发已经存在的 temp
-- 可删的 retired temp 在已有 temp flush 之后由 delete 收尾，delete 不占 `temp_slots`
+- 可删的 retired temp 在已有 temp flush 之后由 delete 收尾，delete 不占 `temp_slots`，也不占 `temp_io_parallelism`
 - 没有现成 temp 可发时，先 drain 到龄 `pre_write`
 - `pre_write` 没有可推进项时，才为 resident dirty 新建 snapshot
 

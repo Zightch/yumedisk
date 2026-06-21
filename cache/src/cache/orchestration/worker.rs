@@ -24,7 +24,7 @@ impl<R: AtIo + 'static> Cache<R> {
         #[cfg(any(test, feature = "test-hooks"))] hooks: TestHooks,
         #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: TempConcurrencyRecorder,
     ) -> Vec<JoinHandle<()>> {
-        (0..config.temp_slots)
+        (0..config.temp_io_parallelism)
             .map(|worker_index| {
                 let config = config.clone();
                 let layout = layout.clone();
@@ -176,10 +176,6 @@ impl<R: AtIo + 'static> Cache<R> {
         layout: &TouchedLayout,
         state: &mut CacheRuntimeState,
     ) -> Result<Option<WorkerAction>, CacheError> {
-        if state.temp_in_flight_count() >= config.temp_slots {
-            return Ok(None);
-        }
-
         if let Some(action) = Self::select_existing_temp_flush(config, layout, state)? {
             return Ok(Some(action));
         }
@@ -200,7 +196,7 @@ impl<R: AtIo + 'static> Cache<R> {
         layout: &TouchedLayout,
         state: &mut CacheRuntimeState,
     ) -> Result<Option<WorkerAction>, CacheError> {
-        if state.temp_in_flight_count() >= config.temp_slots {
+        if state.temp_in_flight_count() >= config.temp_io_parallelism {
             return Ok(None);
         }
 
@@ -225,8 +221,8 @@ impl<R: AtIo + 'static> Cache<R> {
         config: &CacheConfig,
         state: &mut CacheRuntimeState,
     ) -> Result<Option<WorkerAction>, CacheError> {
-        if state.temp_live_count() >= config.temp_slots
-            || state.temp_in_flight_count() >= config.temp_slots
+        if !state.can_reserve_new_temp_slot(config.temp_slots)
+            || state.temp_in_flight_count() >= config.temp_io_parallelism
         {
             return Ok(None);
         }
@@ -246,7 +242,7 @@ impl<R: AtIo + 'static> Cache<R> {
             Some(block_index) => block_index,
             None => return Ok(None),
         };
-        state.reserve_snapshot_temp_write(block_index);
+        state.reserve_snapshot_temp_write(block_index, true);
         let (reservation, snapshot) = state
             .pre_write
             .reserve_temp_drain(block_index, PreWriteDrainCause::WorkerExpired)?
@@ -267,9 +263,7 @@ impl<R: AtIo + 'static> Cache<R> {
         if state.has_foreground_dirty_eviction_waiters() {
             return Ok(None);
         }
-        if state.temp_live_count() >= config.temp_slots
-            || state.temp_in_flight_count() >= config.temp_slots
-        {
+        if state.temp_in_flight_count() >= config.temp_io_parallelism {
             return Ok(None);
         }
 
@@ -280,6 +274,10 @@ impl<R: AtIo + 'static> Cache<R> {
             Some(block_index) => block_index,
             None => return Ok(None),
         };
+        let claims_new_live_slot = !state.has_resident_temp(block_index);
+        if claims_new_live_slot && !state.can_reserve_new_temp_slot(config.temp_slots) {
+            return Ok(None);
+        }
         let data = {
             let entry = state
                 .resident
@@ -289,7 +287,7 @@ impl<R: AtIo + 'static> Cache<R> {
                 ))?;
             entry.data.to_vec()
         };
-        state.reserve_snapshot_temp_write(block_index);
+        state.reserve_snapshot_temp_write(block_index, claims_new_live_slot);
         Ok(Some(WorkerAction::SnapshotTempWrite(
             TempWriteReservation { block_index, data },
         )))

@@ -63,7 +63,9 @@ BackendRust
 - dirty 数据离开 resident 前，必须先落 temp
 - 单盘 temp 根目录建议为 `<system temp>/yumedisk-network-media/<server_addr>/<remote_disk_id>/`
 - 同一块同一时刻只允许一个 resident-temp flush snapshot
-- `temp_slots` 当前约束 `Alive temp` 数和计入 slot 的 temp in-flight 数；`DeadPendingDelete` 和 delete 收尾不占 slot
+- `temp_slots` 当前只约束 `Alive temp` 数，以及会新建 `Alive temp` 的 pending slot claim 数
+- `temp_io_parallelism` 当前约束 slot 计数内的 temp I/O 并发，即 `SnapshotWrite` 和 `Flush`
+- `DeadPendingDelete` 和 delete 收尾不占 `temp_slots`，delete 也不占 `temp_io_parallelism`
 - `pre_write_slots` 当前按元素个数控上限；`pre_write_ttl` 小于 `100ms` 会统一按 `100ms` 归一化
 - clean eviction 直接丢弃，不进入 temp
 - `spilled_dirty(Alive)` 再次被前台碰到时，允许直接从 `temp` 取数；`read miss` 不安装 resident，`write miss` 会从 `temp` 取完整块后安装 resident 再 patch

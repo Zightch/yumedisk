@@ -79,7 +79,7 @@
 - `DirtyEvictionSlotsFull`
   - `Alive temp` 数已达到 `temp_slots`
 - `TempIoSlotsFull`
-  - 计入 slot 的 temp in-flight 已达到 `temp_slots`
+  - slot 计数内的 temp I/O 并发已达到 `temp_io_parallelism`
 
 其中要特别区分：
 

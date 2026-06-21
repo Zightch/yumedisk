@@ -19,7 +19,7 @@ use super::host::RemoveTargetSelector;
 use crate::NetworkCacheDefaults;
 
 const CACHE_CONFIG_USAGE: &str =
-    "cc requires [fifo=<blocks>] [lru=<blocks>] [temp=<slots>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]";
+    "cc requires [fifo=<blocks>] [lru=<blocks>] [temps=<slots>] [tempio=<n>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]";
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str =
     "auth requires <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]";
@@ -389,7 +389,8 @@ fn parse_cache_config_args(
     let mut next = current;
     let mut fifo_seen = false;
     let mut lru_seen = false;
-    let mut temp_seen = false;
+    let mut temps_seen = false;
+    let mut tempio_seen = false;
     let mut pre_seen = false;
     let mut block_seen = false;
     let mut scan_seen = false;
@@ -412,12 +413,19 @@ fn parse_cache_config_args(
                 next.lru_capacity_blocks = parse_nonzero_usize_value(value, "lru")?;
                 lru_seen = true;
             }
-            "temp" => {
-                if temp_seen {
-                    return Err("duplicate temp".to_string());
+            "temps" => {
+                if temps_seen {
+                    return Err("duplicate temps".to_string());
                 }
-                next.temp_slots = parse_nonzero_usize_value(value, "temp")?;
-                temp_seen = true;
+                next.temp_slots = parse_nonzero_usize_value(value, "temps")?;
+                temps_seen = true;
+            }
+            "tempio" => {
+                if tempio_seen {
+                    return Err("duplicate tempio".to_string());
+                }
+                next.temp_io_parallelism = parse_nonzero_usize_value(value, "tempio")?;
+                tempio_seen = true;
             }
             "pre" => {
                 if pre_seen {
@@ -456,11 +464,12 @@ fn parse_cache_config_args(
 
 fn print_cache_config(prefix: &str, defaults: NetworkCacheDefaults) {
     println!(
-        "{} fifo_blocks={}, lru_blocks={}, temp_slots={}, pre_write_slots={}, block_size_bytes={}, dirty_scan_ms={}, pre_write_ttl_ms={}, temp_backend=memory, future_mounts_only=true",
+        "{} fifo_blocks={}, lru_blocks={}, temps={}, tempio={}, pre_write_slots={}, block_size_bytes={}, dirty_scan_ms={}, pre_write_ttl_ms={}, temp_backend=memory, future_mounts_only=true",
         prefix,
         defaults.fifo_capacity_blocks,
         defaults.lru_capacity_blocks,
         defaults.temp_slots,
+        defaults.temp_io_parallelism,
         defaults.pre_write_slots,
         defaults.block_size_bytes,
         defaults.dirty_scan_interval.as_millis(),
@@ -579,7 +588,7 @@ pub fn print_runtime_help() {
     println!("  query                              print AppKernel session state");
     println!("  auth <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]");
     println!("                                     authenticate and mount one network disk");
-    println!("  cc [fifo=<n>] [lru=<n>] [temp=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]");
+    println!("  cc [fifo=<n>] [lru=<n>] [temps=<n>] [tempio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]");
     println!(
         "                                     show or update default cache config for future network mounts"
     );
@@ -1165,6 +1174,7 @@ mod tests {
                 assert_eq!(defaults.fifo_capacity_blocks, 16);
                 assert_eq!(defaults.lru_capacity_blocks, 768);
                 assert_eq!(defaults.temp_slots, 384);
+                assert_eq!(defaults.temp_io_parallelism, 64);
                 assert_eq!(defaults.pre_write_slots, 96);
                 assert_eq!(defaults.block_size_bytes, 65536);
                 assert_eq!(defaults.dirty_scan_interval, Duration::from_millis(50));
@@ -1182,6 +1192,7 @@ mod tests {
         match parsed {
             CacheConfigCommand::Update(defaults) => {
                 assert_eq!(defaults.dirty_scan_interval, Duration::from_millis(2000));
+                assert_eq!(defaults.temp_io_parallelism, 64);
                 assert_eq!(defaults.pre_write_ttl, Duration::from_secs(3));
             }
             other => panic!("unexpected cache config command: {:?}", other),
@@ -1189,10 +1200,31 @@ mod tests {
     }
 
     #[test]
+    fn parse_cache_config_args_updates_temp_budgets() {
+        let parsed = parse_cache_config_args(
+            &["temps=96", "tempio=12"],
+            NetworkCacheDefaults::default(),
+        )
+        .expect("parse should succeed");
+
+        match parsed {
+            CacheConfigCommand::Update(defaults) => {
+                assert_eq!(defaults.temp_slots, 96);
+                assert_eq!(defaults.temp_io_parallelism, 12);
+            }
+            other => panic!("unexpected cache config command: {:?}", other),
+        }
+    }
+
+    #[test]
     fn parse_cache_config_args_rejects_invalid_values() {
-        let error = parse_cache_config_args(&["temp=0"], NetworkCacheDefaults::default())
+        let error = parse_cache_config_args(&["temps=0"], NetworkCacheDefaults::default())
             .expect_err("parse should fail");
-        assert_eq!(error, "temp must be greater than 0");
+        assert_eq!(error, "temps must be greater than 0");
+
+        let error = parse_cache_config_args(&["tempio=0"], NetworkCacheDefaults::default())
+            .expect_err("parse should fail");
+        assert_eq!(error, "tempio must be greater than 0");
 
         let error = parse_cache_config_args(&["pre=0"], NetworkCacheDefaults::default())
             .expect_err("parse should fail");
@@ -1213,7 +1245,7 @@ mod tests {
             .expect_err("parse should fail");
         assert_eq!(
             error,
-            "cc requires [fifo=<blocks>] [lru=<blocks>] [temp=<slots>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]"
+            "cc requires [fifo=<blocks>] [lru=<blocks>] [temps=<slots>] [tempio=<n>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]"
         );
     }
 

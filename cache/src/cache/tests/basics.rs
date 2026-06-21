@@ -59,6 +59,18 @@ fn new_clamps_dirty_scan_interval_to_minimum_100ms() {
 }
 
 #[test]
+fn new_rejects_zero_temp_io_parallelism() {
+    let mut config = test_config(32);
+    config.temp_io_parallelism = 0;
+
+    let error = Cache::new(config, MockAtIo::default()).unwrap_err();
+    assert_eq!(
+        error,
+        CacheError::InvalidConfig("temp_io_parallelism must be greater than 0")
+    );
+}
+
+#[test]
 fn read_right_block_rejects_misaligned_offset() {
     let cache = Cache::new(test_config(32), MockAtIo::default()).unwrap();
     let mut buffer = [0u8; 32];
@@ -185,10 +197,13 @@ fn activity_snapshot_counts_temp_backed_dirty_data_and_active_temp_ops() {
                 lifecycle: TempLifecycle::Alive,
             },
         );
-        state
-            .temp_catalog
-            .active_temp_ops
-            .insert(5, TempOpKind::Flush);
+        state.temp_catalog.active_temp_ops.insert(
+            5,
+            ActiveTempOp {
+                kind: TempOpKind::Flush,
+                claims_new_live_slot: false,
+            },
+        );
     }
 
     let snapshot = cache.activity_snapshot();

@@ -56,11 +56,11 @@ temp backend 和 temp lifecycle catalog 是两件事：
 这意味着：
 
 - 同一块始终复用同一个 temp 文件
-- `temp_slots` 当前约束两类预算：
-  - `Alive` temp 数，包括 `spilled_dirty` 和 `resident_temp`
-  - 计入 slot 的 in-flight temp 操作，即 snapshot write 和 flush
+- `temp_slots` 当前只约束 `Alive` temp 数，包括 `spilled_dirty` 和 `resident_temp`
+- `temp_io_parallelism` 当前约束 slot 计数内的 temp I/O 并发，即 snapshot write 和 flush
+- 需要新建 `Alive temp` 的路径，会按 `live_count + pending slot claim < temp_slots` 判定能否继续
 - `DeadPendingDelete` 一成立就从 `Alive` 预算移出
-- `temp.delete` 只做物理收尾，不参与 `temp_slots` 准入
+- `temp.delete` 只做物理收尾，不参与 `temp_slots` 准入，也不参与 `temp_io_parallelism` 准入
 - 前台 `spilled_dirty` reader token 不参与 `temp_slots` 准入
 
 `memory` backend 下没有真实 temp 文件，但仍沿用同一套块索引和 slot 语义。
@@ -133,13 +133,14 @@ temp 上限当前按 slot 控制，不按总字节数控制。
 
 - 每个 temp 本来就对应一个整块 snapshot
 - 块大小本身由配置决定，不需要再靠 temp 总字节数做第二层对齐控制
-- slot 更能同时表达 authoritative temp 数和 temp 推进并发度
+- slot 更适合表达 authoritative temp 数
 
 建议始终把 temp 看成一种离散 slot 资源，而不是连续容量池。
 
 当前 `active_temp_ops` 不等于 slot 占用数：
 
-- `SnapshotWrite` 和 `Flush` 计入 slot
+- `SnapshotWrite` 里只有会新建 `Alive temp` 的 pending slot claim 才计入 `temp_slots`
+- `Flush` 不额外占 `temp_slots`，它只占 `temp_io_parallelism`
 - `Delete` 不计入 slot
 - `DeadPendingDelete` 仍可能等待旧 reader 或 delete 收尾，但不再占用新的写回推进预算
 
@@ -196,7 +197,7 @@ worker 只在周期 tick 或强制 flush 请求后做一轮后台推进。
 - `pre_write` drain 会优先处理：
   - 已满整块的元素
   - 然后才是超过 `pre_write_ttl` 的 partial 元素
-- resident dirty snapshot 会同时受 `Alive temp` 预算和 slot 计数内 in-flight 操作限制
+- resident dirty snapshot 会同时受 `Alive temp` 预算和 `temp_io_parallelism` 限制
 
 这条规则的目的，是避免周期扫描长期抢占 temp slot，导致前台 miss 无法推进。
 
@@ -249,7 +250,7 @@ reader token 只保护正在进行的前台 temp read：
 
 `pre_write` 与 temp 的交界口径固定为：
 
-- `pre_write -> temp` 使用 `SnapshotWrite` 计入 temp in-flight 预算
+- `pre_write -> temp` 使用 `SnapshotWrite` 计入 `temp_io_parallelism` 预算
 - promote 成功后，authoritative ownership 从 `pre_write` 切到 `spilled_dirty(Alive)`
 - promote 失败后，reservation 会被取消，块继续回到 `pre_write`
 - `pre_write` 可以安全复用同块已经退休且无 reader 的 `DeadPendingDelete` temp 文件位

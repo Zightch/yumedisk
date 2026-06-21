@@ -15,12 +15,14 @@ fn perf_config(
     lru_capacity_blocks: usize,
     dirty_scan_interval: Duration,
     temp_slots: usize,
+    temp_io_parallelism: usize,
 ) -> CacheConfig {
     CacheConfig {
         fifo_capacity_blocks,
         lru_capacity_blocks,
         block_size_bytes: BLOCK_SIZE,
         dirty_scan_interval,
+        temp_io_parallelism,
         pre_write_slots: 64,
         pre_write_ttl: Duration::from_millis(200),
         temp_backend: TempBackendKind::File,
@@ -46,7 +48,7 @@ fn perf_p0_hot_read_second_pass_is_backend_free() {
             write_delay: Duration::ZERO,
         },
     );
-    let config = perf_config(&temp_dir, 4, 4, Duration::from_secs(1), 2);
+    let config = perf_config(&temp_dir, 4, 4, Duration::from_secs(1), 2, 2);
     let cache = Cache::new(config.clone(), right).unwrap();
 
     let mut cold_buffer = vec![0u8; logical_len];
@@ -93,7 +95,7 @@ fn perf_p1_cold_read_keeps_backend_parallelism() {
             write_delay: Duration::ZERO,
         },
     );
-    let config = perf_config(&temp_dir, 8, 8, Duration::from_secs(1), 2);
+    let config = perf_config(&temp_dir, 8, 8, Duration::from_secs(1), 2, 2);
     let cache = Arc::new(Cache::new(config.clone(), right).unwrap());
     let start_barrier = Arc::new(Barrier::new(thread_count + 1));
 
@@ -141,7 +143,7 @@ fn perf_p2_full_block_cold_write_avoids_read_before_write() {
     let block_count = 4usize;
     let logical_len = BLOCK_SIZE as usize * block_count;
     let right = MemoryAtIo::from_bytes(BLOCK_SIZE, test_bytes(logical_len));
-    let config = perf_config(&temp_dir, 2, 2, Duration::from_millis(1), 2);
+    let config = perf_config(&temp_dir, 2, 2, Duration::from_millis(1), 2, 2);
     let cache = Cache::new(config.clone(), right.clone()).unwrap();
     let mut expected = test_bytes(logical_len);
 
@@ -174,7 +176,7 @@ fn perf_p3_partial_write_reads_once_per_unique_block() {
     let block_count = 6usize;
     let storage_len = BLOCK_SIZE as usize * block_count;
     let right = MemoryAtIo::from_bytes(BLOCK_SIZE, test_bytes(storage_len));
-    let config = perf_config(&temp_dir, 4, 4, Duration::from_millis(1), 2);
+    let config = perf_config(&temp_dir, 4, 4, Duration::from_millis(1), 2, 2);
     let cache = Cache::new(config.clone(), right.clone()).unwrap();
     let mut expected = test_bytes(storage_len);
     let patch_len = 512usize;
@@ -213,7 +215,7 @@ fn perf_p4_temp_slot_wait_does_not_block_resident_hit() {
     let storage_len = BLOCK_SIZE as usize * 8;
     let initial = test_bytes(storage_len);
     let right = MemoryAtIo::from_bytes(BLOCK_SIZE, initial.clone());
-    let config = perf_config(&temp_dir, 1, 1, Duration::from_secs(60), 1);
+    let config = perf_config(&temp_dir, 1, 1, Duration::from_secs(60), 1, 1);
     let cache = Arc::new(Cache::new(config.clone(), right.clone()).unwrap());
     let resident_block_base = BLOCK_SIZE as u64 * 3;
 
@@ -223,7 +225,9 @@ fn perf_p4_temp_slot_wait_does_not_block_resident_hit() {
     cache
         .read_locked(resident_block_base, &mut [0u8; 1])
         .unwrap();
-    cache.write_locked(0, &vec![0xA1; BLOCK_SIZE as usize]).unwrap();
+    cache
+        .write_locked(0, &vec![0xA1; BLOCK_SIZE as usize])
+        .unwrap();
     wait_until(Duration::from_secs(1), || {
         cache
             .debug_snapshot()
@@ -232,8 +236,12 @@ fn perf_p4_temp_slot_wait_does_not_block_resident_hit() {
             .any(|block| block.block_index == 0)
     });
     cache.read_locked(BLOCK_SIZE as u64, &mut [0u8; 1]).unwrap();
-    cache.read_locked(BLOCK_SIZE as u64 * 2, &mut [0u8; 1]).unwrap();
-    cache.patch_resident_for_test(2, 36..38, &[210, 211]).unwrap();
+    cache
+        .read_locked(BLOCK_SIZE as u64 * 2, &mut [0u8; 1])
+        .unwrap();
+    cache
+        .patch_resident_for_test(2, 36..38, &[210, 211])
+        .unwrap();
     let _ = cache.right().take_log();
 
     let scope = PerfScope::start(cache.as_ref());
@@ -289,7 +297,8 @@ fn perf_p4_temp_slot_wait_does_not_block_resident_hit() {
 #[test]
 fn perf_p5_multi_flight_temp_flush_reaches_concurrency() {
     let temp_dir = TestTempDir::with_prefix("cache-perf-p5");
-    let temp_slots = 4usize;
+    let temp_slots = 16usize;
+    let temp_io_parallelism = 4usize;
     let block_count = 8usize;
     let storage_len = BLOCK_SIZE as usize * block_count;
     let write_delay = Duration::from_millis(50);
@@ -301,7 +310,14 @@ fn perf_p5_multi_flight_temp_flush_reaches_concurrency() {
             write_delay,
         },
     );
-    let config = perf_config(&temp_dir, 2, 2, Duration::from_millis(1), temp_slots);
+    let config = perf_config(
+        &temp_dir,
+        2,
+        2,
+        Duration::from_millis(1),
+        temp_slots,
+        temp_io_parallelism,
+    );
     let cache = Cache::new(config.clone(), right).unwrap();
 
     let scope = PerfScope::start(&cache);
@@ -316,6 +332,12 @@ fn perf_p5_multi_flight_temp_flush_reaches_concurrency() {
     assert!(
         report.peak_temp_in_flight >= 2,
         "expected peak_temp_in_flight >= 2, got {}. report={report:?}",
+        report.peak_temp_in_flight,
+    );
+    assert!(
+        report.peak_temp_in_flight <= temp_io_parallelism,
+        "temp in-flight peak must respect temp_io_parallelism={}, got {}. report={report:?}",
+        temp_io_parallelism,
         report.peak_temp_in_flight,
     );
     assert!(

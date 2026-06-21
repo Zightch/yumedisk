@@ -16,6 +16,7 @@ const CACHE_FIFO_CAPACITY_BLOCKS: usize = 1536;
 const CACHE_LRU_CAPACITY_BLOCKS: usize = 768;
 const CACHE_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(500);
 const CACHE_TEMP_SLOTS: usize = 384;
+const CACHE_TEMP_IO_PARALLELISM: usize = 4;
 const CACHE_PRE_WRITE_SLOTS: usize = 768;
 const CACHE_PRE_WRITE_TTL: Duration = Duration::from_secs(3);
 const CACHE_QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -326,6 +327,7 @@ fn default_cache_config(temp_dir: PathBuf) -> CacheConfig {
         lru_capacity_blocks: CACHE_LRU_CAPACITY_BLOCKS,
         block_size_bytes: CACHE_BLOCK_SIZE_BYTES,
         dirty_scan_interval: CACHE_DIRTY_SCAN_INTERVAL,
+        temp_io_parallelism: CACHE_TEMP_IO_PARALLELISM,
         pre_write_slots: CACHE_PRE_WRITE_SLOTS,
         pre_write_ttl: CACHE_PRE_WRITE_TTL,
         temp_backend: TempBackendKind::Memory,

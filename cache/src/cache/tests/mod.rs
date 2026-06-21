@@ -10,7 +10,9 @@ pub(super) use std::thread;
 pub(super) use std::time::Duration;
 
 pub(super) use super::Cache;
-pub(super) use super::state::{ResidentTemp, SpilledDirty, TempLifecycle, TempOpKind};
+pub(super) use super::state::{
+    ActiveTempOp, ResidentTemp, SpilledDirty, TempLifecycle, TempOpKind,
+};
 pub(super) use crate::test_support::{
     HookPoint, IoFailureController, IoOperation, IoTimings, ManualGateController, MemoryAtIo,
     QueueKindSnapshot, TempFailureController, TempFaultOperation, TestHooks, TestTempDir,
@@ -140,6 +142,7 @@ fn test_config(block_size_bytes: u32) -> CacheConfig {
         lru_capacity_blocks: 2,
         block_size_bytes,
         dirty_scan_interval: Duration::from_secs(1),
+        temp_io_parallelism: 1,
         pre_write_slots: 64,
         pre_write_ttl: Duration::from_millis(200),
         temp_backend: TempBackendKind::File,

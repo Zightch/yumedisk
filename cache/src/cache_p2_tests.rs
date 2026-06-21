@@ -20,6 +20,7 @@ fn stage6_config(temp_dir: &TestTempDir) -> CacheConfig {
         lru_capacity_blocks: 1,
         block_size_bytes: BLOCK_SIZE_BYTES,
         dirty_scan_interval: Duration::from_millis(2),
+        temp_io_parallelism: 1,
         pre_write_slots: 64,
         pre_write_ttl: Duration::from_millis(200),
         temp_backend: TempBackendKind::File,

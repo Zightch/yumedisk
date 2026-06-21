@@ -10,7 +10,7 @@ pub(super) use actions::{
 };
 pub(super) use temp_catalog::TempCatalog;
 #[cfg(test)]
-pub(super) use temp_catalog::{ResidentTemp, SpilledDirty};
+pub(super) use temp_catalog::{ActiveTempOp, ResidentTemp, SpilledDirty};
 pub(crate) use temp_catalog::{TempLifecycle, TempOpKind};
 pub(super) use waiters::Waiters;
 
@@ -73,8 +73,13 @@ impl CacheRuntimeState {
         self.has_resident_temp(block_index) || self.has_active_temp_op(block_index)
     }
 
-    pub(super) fn reserve_snapshot_temp_write(&mut self, block_index: u64) {
-        self.temp_catalog.reserve_snapshot_write(block_index);
+    pub(super) fn reserve_snapshot_temp_write(
+        &mut self,
+        block_index: u64,
+        claims_new_live_slot: bool,
+    ) {
+        self.temp_catalog
+            .reserve_snapshot_write(block_index, claims_new_live_slot);
     }
 
     pub(super) fn reserve_temp_flush(&mut self, block_index: u64) {
@@ -132,7 +137,8 @@ impl CacheRuntimeState {
         block_index: u64,
         valid_len: usize,
     ) -> Result<(), CacheError> {
-        self.temp_catalog.install_pre_write_temp(block_index, valid_len)
+        self.temp_catalog
+            .install_pre_write_temp(block_index, valid_len)
     }
 
     pub(super) fn has_resident_temp(&self, block_index: u64) -> bool {
@@ -193,6 +199,10 @@ impl CacheRuntimeState {
 
     pub(super) fn has_foreground_dirty_eviction_waiters(&self) -> bool {
         self.waiters.has_foreground_dirty_eviction_waiters()
+    }
+
+    pub(super) fn can_reserve_new_temp_slot(&self, slot_limit: usize) -> bool {
+        self.temp_live_count() + self.temp_catalog.slot_claim_in_flight_count() < slot_limit
     }
 
     pub(super) fn is_quiescent(&self) -> bool {

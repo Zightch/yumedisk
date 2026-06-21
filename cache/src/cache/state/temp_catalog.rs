@@ -27,16 +27,22 @@ pub(crate) enum TempOpKind {
     Delete,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActiveTempOp {
+    pub(crate) kind: TempOpKind,
+    pub(crate) claims_new_live_slot: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct TempCatalog {
     pub(crate) spilled_dirty: HashMap<u64, SpilledDirty>,
     pub(crate) resident_temp: HashMap<u64, ResidentTemp>,
-    pub(crate) active_temp_ops: HashMap<u64, TempOpKind>,
+    pub(crate) active_temp_ops: HashMap<u64, ActiveTempOp>,
     pub(crate) temp_installing_to_resident: HashSet<u64>,
 }
 
 impl TempOpKind {
-    pub(super) fn counts_against_slots(self) -> bool {
+    pub(super) fn counts_against_io_parallelism(self) -> bool {
         matches!(self, Self::SnapshotWrite | Self::Flush)
     }
 }
@@ -66,7 +72,14 @@ impl TempCatalog {
     pub(super) fn in_flight_count(&self) -> usize {
         self.active_temp_ops
             .values()
-            .filter(|kind| kind.counts_against_slots())
+            .filter(|op| op.kind.counts_against_io_parallelism())
+            .count()
+    }
+
+    pub(super) fn slot_claim_in_flight_count(&self) -> usize {
+        self.active_temp_ops
+            .values()
+            .filter(|op| op.claims_new_live_slot)
             .count()
     }
 
@@ -77,33 +90,49 @@ impl TempCatalog {
     pub(super) fn has_snapshot_write(&self, block_index: u64) -> bool {
         self.active_temp_ops
             .get(&block_index)
-            .is_some_and(|kind| matches!(kind, TempOpKind::SnapshotWrite))
+            .is_some_and(|op| matches!(op.kind, TempOpKind::SnapshotWrite))
     }
 
     pub(super) fn active_op_count(&self) -> usize {
         self.active_temp_ops.len()
     }
 
-    pub(super) fn reserve_snapshot_write(&mut self, block_index: u64) {
-        let replaced = self
-            .active_temp_ops
-            .insert(block_index, TempOpKind::SnapshotWrite);
+    pub(super) fn reserve_snapshot_write(&mut self, block_index: u64, claims_new_live_slot: bool) {
+        let replaced = self.active_temp_ops.insert(
+            block_index,
+            ActiveTempOp {
+                kind: TempOpKind::SnapshotWrite,
+                claims_new_live_slot,
+            },
+        );
         debug_assert!(replaced.is_none());
     }
 
     pub(super) fn reserve_flush(&mut self, block_index: u64) {
-        let replaced = self.active_temp_ops.insert(block_index, TempOpKind::Flush);
+        let replaced = self.active_temp_ops.insert(
+            block_index,
+            ActiveTempOp {
+                kind: TempOpKind::Flush,
+                claims_new_live_slot: false,
+            },
+        );
         debug_assert!(replaced.is_none());
     }
 
     pub(super) fn reserve_delete(&mut self, block_index: u64) {
-        let replaced = self.active_temp_ops.insert(block_index, TempOpKind::Delete);
+        let replaced = self.active_temp_ops.insert(
+            block_index,
+            ActiveTempOp {
+                kind: TempOpKind::Delete,
+                claims_new_live_slot: false,
+            },
+        );
         debug_assert!(replaced.is_none());
     }
 
     pub(super) fn finish_op(&mut self, block_index: u64, expected: TempOpKind) {
         let removed = self.active_temp_ops.remove(&block_index);
-        debug_assert_eq!(removed, Some(expected));
+        debug_assert_eq!(removed.map(|op| op.kind), Some(expected));
     }
 
     pub(super) fn select_alive_temp_for_flush(&self) -> Option<u64> {

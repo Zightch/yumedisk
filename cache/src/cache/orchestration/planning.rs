@@ -44,9 +44,7 @@ impl<R: AtIo + 'static> Cache<R> {
                         block_index: touched.block_index,
                     });
                 }
-                if let Some(action) =
-                    self.try_begin_pre_write_read(state, touched.block_index)?
-                {
+                if let Some(action) = self.try_begin_pre_write_read(state, touched.block_index)? {
                     return Ok(action);
                 }
 
@@ -224,12 +222,12 @@ impl<R: AtIo + 'static> Cache<R> {
         }
 
         if has_dirty_ranges {
-            if !has_resident_temp && state.temp_live_count() >= self.config.temp_slots {
+            if !has_resident_temp && !state.can_reserve_new_temp_slot(self.config.temp_slots) {
                 return Ok(PrepareInsertResult::Wait(WaitReason::TempBudget(
                     TempBudgetWaitReason::DirtyEvictionSlotsFull,
                 )));
             }
-            if state.temp_in_flight_count() >= self.config.temp_slots {
+            if state.temp_in_flight_count() >= self.config.temp_io_parallelism {
                 return Ok(PrepareInsertResult::Wait(WaitReason::TempBudget(
                     TempBudgetWaitReason::TempIoSlotsFull,
                 )));
@@ -242,7 +240,7 @@ impl<R: AtIo + 'static> Cache<R> {
                 )?;
                 entry.data.to_vec()
             };
-            state.reserve_snapshot_temp_write(victim_block_index);
+            state.reserve_snapshot_temp_write(victim_block_index, !has_resident_temp);
             #[cfg(any(test, feature = "test-hooks"))]
             {
                 self.deps
@@ -323,7 +321,7 @@ impl<R: AtIo + 'static> Cache<R> {
                 if self.pre_write_temp_budget_wait_reason(state).is_some() {
                     return Ok(Some(WriteBlockAction::PreWritePatched));
                 }
-                state.reserve_snapshot_temp_write(block_index);
+                state.reserve_snapshot_temp_write(block_index, true);
                 let (reservation, snapshot) = state
                     .pre_write
                     .reserve_temp_drain(block_index, PreWriteDrainCause::FullPromote)?
@@ -352,7 +350,7 @@ impl<R: AtIo + 'static> Cache<R> {
                         .ok_or(CacheError::InvariantViolation(
                             "pre_write full without reclaim candidate",
                         ))?;
-                    state.reserve_snapshot_temp_write(oldest_block_index);
+                    state.reserve_snapshot_temp_write(oldest_block_index, true);
                     let (reservation, snapshot) = state
                         .pre_write
                         .reserve_temp_drain(
@@ -387,10 +385,10 @@ impl<R: AtIo + 'static> Cache<R> {
         &self,
         state: &CacheRuntimeState,
     ) -> Option<TempBudgetWaitReason> {
-        if state.temp_live_count() >= self.config.temp_slots {
+        if !state.can_reserve_new_temp_slot(self.config.temp_slots) {
             return Some(TempBudgetWaitReason::DirtyEvictionSlotsFull);
         }
-        if state.temp_in_flight_count() >= self.config.temp_slots {
+        if state.temp_in_flight_count() >= self.config.temp_io_parallelism {
             return Some(TempBudgetWaitReason::TempIoSlotsFull);
         }
         None

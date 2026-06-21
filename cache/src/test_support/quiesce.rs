@@ -93,6 +93,7 @@ mod tests {
             lru_capacity_blocks: 2,
             block_size_bytes: 32,
             dirty_scan_interval: Duration::from_millis(20),
+            temp_io_parallelism: 2,
             pre_write_slots: 64,
             pre_write_ttl: Duration::from_millis(200),
             temp_backend: TempBackendKind::File,

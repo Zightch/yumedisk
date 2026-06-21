@@ -16,6 +16,7 @@ const CACHE_FIFO_CAPACITY_BLOCKS: usize = 1536;
 const CACHE_LRU_CAPACITY_BLOCKS: usize = 768;
 const CACHE_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(50);
 const CACHE_TEMP_SLOTS: usize = 384;
+const CACHE_TEMP_IO_PARALLELISM: usize = 64;
 const CACHE_PRE_WRITE_SLOTS: usize = 768;
 const CACHE_PRE_WRITE_TTL: Duration = Duration::from_secs(3);
 const CACHE_QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -27,6 +28,7 @@ pub struct NetworkCacheDefaults {
     pub lru_capacity_blocks: usize,
     pub block_size_bytes: u32,
     pub dirty_scan_interval: Duration,
+    pub temp_io_parallelism: usize,
     pub temp_slots: usize,
     pub pre_write_slots: usize,
     pub pre_write_ttl: Duration,
@@ -39,6 +41,7 @@ impl Default for NetworkCacheDefaults {
             lru_capacity_blocks: CACHE_LRU_CAPACITY_BLOCKS,
             block_size_bytes: CACHE_BLOCK_SIZE_BYTES,
             dirty_scan_interval: CACHE_DIRTY_SCAN_INTERVAL,
+            temp_io_parallelism: CACHE_TEMP_IO_PARALLELISM,
             temp_slots: CACHE_TEMP_SLOTS,
             pre_write_slots: CACHE_PRE_WRITE_SLOTS,
             pre_write_ttl: CACHE_PRE_WRITE_TTL,
@@ -178,6 +181,7 @@ impl NetworkMedia {
                     lru_capacity_blocks: config.lru_capacity_blocks,
                     block_size_bytes: config.block_size_bytes,
                     dirty_scan_interval: config.dirty_scan_interval,
+                    temp_io_parallelism: config.temp_io_parallelism,
                     temp_slots: config.temp_slots,
                     pre_write_slots: config.pre_write_slots,
                     pre_write_ttl: config.pre_write_ttl,
@@ -387,6 +391,7 @@ fn default_cache_config(cache_defaults: NetworkCacheDefaults, temp_dir: PathBuf)
         lru_capacity_blocks: cache_defaults.lru_capacity_blocks,
         block_size_bytes: cache_defaults.block_size_bytes,
         dirty_scan_interval: cache_defaults.dirty_scan_interval,
+        temp_io_parallelism: cache_defaults.temp_io_parallelism,
         pre_write_slots: cache_defaults.pre_write_slots,
         pre_write_ttl: cache_defaults.pre_write_ttl,
         temp_backend: TempBackendKind::Memory,
@@ -1016,6 +1021,7 @@ mod tests {
                 lru_capacity_blocks: 1,
                 block_size_bytes: 32,
                 dirty_scan_interval: CACHE_QUIESCE_TIMEOUT + Duration::from_secs(1),
+                temp_io_parallelism: 1,
                 temp_slots: 1,
                 pre_write_slots: 1,
                 pre_write_ttl: Duration::from_secs(3),
@@ -1186,6 +1192,7 @@ mod tests {
             lru_capacity_blocks: 32,
             block_size_bytes: 48 * 1024,
             dirty_scan_interval: Duration::from_millis(1500),
+            temp_io_parallelism: 5,
             temp_slots: 8,
             pre_write_slots: 24,
             pre_write_ttl: Duration::from_secs(4),
@@ -1195,6 +1202,7 @@ mod tests {
             lru_capacity_blocks: 12,
             block_size_bytes: 96 * 1024,
             dirty_scan_interval: Duration::from_secs(7),
+            temp_io_parallelism: 2,
             temp_slots: 3,
             pre_write_slots: 11,
             pre_write_ttl: Duration::from_secs(9),

@@ -85,6 +85,7 @@ fn default_cache_config_uses_memory_temp_backend() {
     assert_eq!(config.lru_capacity_blocks, 768);
     assert_eq!(config.temp_backend, TempBackendKind::Memory);
     assert_eq!(config.temp_slots, 384);
+    assert_eq!(config.temp_io_parallelism, 4);
     assert_eq!(config.pre_write_slots, 768);
     assert_eq!(config.pre_write_ttl, Duration::from_secs(3));
 
@@ -358,6 +359,7 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
             lru_capacity_blocks: 1,
             block_size_bytes: 32,
             dirty_scan_interval: CACHE_QUIESCE_TIMEOUT + Duration::from_secs(1),
+            temp_io_parallelism: 1,
             pre_write_slots: 1,
             pre_write_ttl: Duration::from_secs(3),
             temp_backend: TempBackendKind::File,

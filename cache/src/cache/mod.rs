@@ -77,6 +77,11 @@ impl<R: AtIo + 'static> Cache<R> {
                 "temp_slots must be greater than 0",
             ));
         }
+        if config.temp_io_parallelism == 0 {
+            return Err(CacheError::InvalidConfig(
+                "temp_io_parallelism must be greater than 0",
+            ));
+        }
         if config.pre_write_slots == 0 {
             return Err(CacheError::InvalidConfig(
                 "pre_write_slots must be greater than 0",
@@ -203,9 +208,9 @@ impl<R: AtIo + 'static> Cache<R> {
                 .temp_catalog
                 .active_temp_ops
                 .iter()
-                .map(|(&block_index, &kind)| ActiveTempOpSnapshot {
+                .map(|(&block_index, op)| ActiveTempOpSnapshot {
                     block_index,
-                    kind: kind.into(),
+                    kind: op.kind.into(),
                 })
                 .collect::<Vec<_>>();
             active_temp_ops.sort_by_key(|op| (op.block_index, op.kind as u8));
