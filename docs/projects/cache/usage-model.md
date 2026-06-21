@@ -15,7 +15,8 @@
 
 - 左侧接 `BackendRust`
 - 先做触达块计算
-- 再进 resident 裁决
+- 再进 orchestration 做 resident / pre_write / temp / remote 裁决
+- `pre_write` 只承接 `resident miss + authoritative temp miss` 的冷写块
 - temp 主要服务 dirty snapshot / spill / flush；但 resident miss 命中活着的 `spilled_dirty` 时，也会临时参与 miss 裁决
 
 ## `ro` 和 `rw`
@@ -41,8 +42,9 @@
 2. `cache` 先做触达块计算，得出当前配置块大小下的逻辑块列表
 3. 对每个块优先查 resident
 4. resident miss 且命中活着的 `spilled_dirty` 时，直接从 temp 取整块视图，本次读不安装 resident
-5. resident 和可读 temp 都没有时，才向 `DiskSession` 发 aligned read
-6. 读到整块后，再把需要的字节区间返回给 `BackendRust`
+5. resident miss 且 temp miss，但命中 `pre_write` 时，先形成完整块视图并安装 resident
+6. resident、可读 temp 和 `pre_write` 都没有时，才向 `DiskSession` 发 aligned read
+7. 读到或物化出整块后，再把需要的字节区间返回给 `BackendRust`
 
 这里有两条固定规则：
 
@@ -58,17 +60,19 @@
 2. `cache` 先做触达块计算，得出当前配置块大小下的逻辑块列表
 3. 命中 resident 时，直接在 resident 块上打 patch
 4. resident miss 且命中活着的 `spilled_dirty` 时，先从 temp 取完整块，再安装 resident 并应用 patch
-5. 其他 miss 仍然先拿到完整块视图，再应用 patch
-6. patch 完成后只修改 resident 数据和脏位
-7. 只有后续 snapshot / spill / flush 时，这份 dirty 数据才会进入 temp
-8. 远端发送由后续 flush 推进
+5. resident miss 且 authoritative temp miss 时，先把局部写合并进 `pre_write`
+6. 若 `pre_write` 已经补满整块，优先直接提升到 authoritative temp；不足整块则继续停留在 `pre_write`
+7. 只有 `pre_write` 读物化、到龄 drain、容量回收或 temp hit 安装 resident 时，才需要形成完整块视图
+8. patch 完成后，数据要么停留在 resident dirty，要么停留在 `pre_write`，要么已进入 authoritative temp
+9. 远端发送由后续 flush 推进
 
 这版固定不允许“构造一个不完整块再直接远端写”。
 
 也就是说：
 
 - partial write 仍然可以对外暴露
-- 但缓存内部必须先得到完整块，再生成规范块状态
+- 但缓存右侧仍然只处理规范整块
+- 是否立刻形成完整块，当前由 resident / temp / `pre_write` 三层裁决
 
 ## 后续性能回归
 

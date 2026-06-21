@@ -19,7 +19,7 @@ use super::host::RemoveTargetSelector;
 use crate::NetworkCacheDefaults;
 
 const CACHE_CONFIG_USAGE: &str =
-    "cc requires [fifo=<blocks>] [lru=<blocks>] [temp=<files>] [block=<bytes>] [scan=<ms>]";
+    "cc requires [fifo=<blocks>] [lru=<blocks>] [temp=<slots>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]";
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str =
     "auth requires <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]";
@@ -390,8 +390,10 @@ fn parse_cache_config_args(
     let mut fifo_seen = false;
     let mut lru_seen = false;
     let mut temp_seen = false;
+    let mut pre_seen = false;
     let mut block_seen = false;
     let mut scan_seen = false;
+    let mut ttl_seen = false;
 
     for token in args {
         let (key, value) = split_key_value(token)?;
@@ -414,8 +416,15 @@ fn parse_cache_config_args(
                 if temp_seen {
                     return Err("duplicate temp".to_string());
                 }
-                next.temp_max_files = parse_nonzero_usize_value(value, "temp")?;
+                next.temp_slots = parse_nonzero_usize_value(value, "temp")?;
                 temp_seen = true;
+            }
+            "pre" => {
+                if pre_seen {
+                    return Err("duplicate pre".to_string());
+                }
+                next.pre_write_slots = parse_nonzero_usize_value(value, "pre")?;
+                pre_seen = true;
             }
             "block" => {
                 if block_seen {
@@ -431,6 +440,13 @@ fn parse_cache_config_args(
                 next.dirty_scan_interval = parse_nonzero_duration_millis(value, "scan")?;
                 scan_seen = true;
             }
+            "ttl" => {
+                if ttl_seen {
+                    return Err("duplicate ttl".to_string());
+                }
+                next.pre_write_ttl = parse_nonzero_duration_millis(value, "ttl")?;
+                ttl_seen = true;
+            }
             _ => return Err(CACHE_CONFIG_USAGE.to_string()),
         }
     }
@@ -440,13 +456,15 @@ fn parse_cache_config_args(
 
 fn print_cache_config(prefix: &str, defaults: NetworkCacheDefaults) {
     println!(
-        "{} fifo_blocks={}, lru_blocks={}, temp_max_files={}, block_size_bytes={}, dirty_scan_ms={}, future_mounts_only=true",
+        "{} fifo_blocks={}, lru_blocks={}, temp_slots={}, pre_write_slots={}, block_size_bytes={}, dirty_scan_ms={}, pre_write_ttl_ms={}, temp_backend=memory, future_mounts_only=true",
         prefix,
         defaults.fifo_capacity_blocks,
         defaults.lru_capacity_blocks,
-        defaults.temp_max_files,
+        defaults.temp_slots,
+        defaults.pre_write_slots,
         defaults.block_size_bytes,
-        defaults.dirty_scan_interval.as_millis()
+        defaults.dirty_scan_interval.as_millis(),
+        defaults.pre_write_ttl.as_millis()
     );
 }
 
@@ -561,7 +579,7 @@ pub fn print_runtime_help() {
     println!("  query                              print AppKernel session state");
     println!("  auth <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]");
     println!("                                     authenticate and mount one network disk");
-    println!("  cc [fifo=<n>] [lru=<n>] [temp=<n>] [block=<bytes>] [scan=<ms>]");
+    println!("  cc [fifo=<n>] [lru=<n>] [temp=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]");
     println!(
         "                                     show or update default cache config for future network mounts"
     );
@@ -1136,16 +1154,21 @@ mod tests {
     #[test]
     fn parse_cache_config_args_updates_partial_fields() {
         let parsed =
-            parse_cache_config_args(&["fifo=16", "block=65536"], NetworkCacheDefaults::default())
+            parse_cache_config_args(
+                &["fifo=16", "block=65536", "pre=96", "ttl=3000"],
+                NetworkCacheDefaults::default(),
+            )
                 .expect("parse should succeed");
 
         match parsed {
             CacheConfigCommand::Update(defaults) => {
                 assert_eq!(defaults.fifo_capacity_blocks, 16);
-                assert_eq!(defaults.lru_capacity_blocks, 64);
-                assert_eq!(defaults.temp_max_files, 64);
+                assert_eq!(defaults.lru_capacity_blocks, 768);
+                assert_eq!(defaults.temp_slots, 384);
+                assert_eq!(defaults.pre_write_slots, 96);
                 assert_eq!(defaults.block_size_bytes, 65536);
                 assert_eq!(defaults.dirty_scan_interval, Duration::from_millis(50));
+                assert_eq!(defaults.pre_write_ttl, Duration::from_millis(3000));
             }
             other => panic!("unexpected cache config command: {:?}", other),
         }
@@ -1159,6 +1182,7 @@ mod tests {
         match parsed {
             CacheConfigCommand::Update(defaults) => {
                 assert_eq!(defaults.dirty_scan_interval, Duration::from_millis(2000));
+                assert_eq!(defaults.pre_write_ttl, Duration::from_secs(3));
             }
             other => panic!("unexpected cache config command: {:?}", other),
         }
@@ -1170,9 +1194,17 @@ mod tests {
             .expect_err("parse should fail");
         assert_eq!(error, "temp must be greater than 0");
 
+        let error = parse_cache_config_args(&["pre=0"], NetworkCacheDefaults::default())
+            .expect_err("parse should fail");
+        assert_eq!(error, "pre must be greater than 0");
+
         let error = parse_cache_config_args(&["scan=0"], NetworkCacheDefaults::default())
             .expect_err("parse should fail");
         assert_eq!(error, "scan must be greater than 0");
+
+        let error = parse_cache_config_args(&["ttl=0"], NetworkCacheDefaults::default())
+            .expect_err("parse should fail");
+        assert_eq!(error, "ttl must be greater than 0");
     }
 
     #[test]
@@ -1181,7 +1213,7 @@ mod tests {
             .expect_err("parse should fail");
         assert_eq!(
             error,
-            "cc requires [fifo=<blocks>] [lru=<blocks>] [temp=<files>] [block=<bytes>] [scan=<ms>]"
+            "cc requires [fifo=<blocks>] [lru=<blocks>] [temp=<slots>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]"
         );
     }
 

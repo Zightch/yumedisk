@@ -36,10 +36,14 @@
   - orchestration
   - cache state
   - resident
+  - pre_write
   - temp
   - flush worker
 
-当前 `temp` 问题已经按 `temp v3` 收口。
+当前正式实现里：
+
+- `temp v3` 已经收住 temp 命中和短窗口一致性问题
+- `pre_write v1` 已经进入代码，承接 `resident miss + authoritative temp miss` 的冷写块
 
 更细的性能回归口径见 [性能指标](../docs/projects/cache/perf.md)。
 
@@ -118,12 +122,22 @@ pub trait AtIo: Send + Sync {
 pub struct CacheActivitySnapshot {
     pub dirty_block_count: usize,
     pub active_temp_op_count: usize,
+    pub pre_write_count: usize,
 }
 ```
 
 | 方法 | 说明 |
 | --- | --- |
-| `is_busy()` | 只要还有 dirty block 或 temp op 就返回 `true` |
+| `is_busy()` | 只要还有 dirty block、temp op 或 `pre_write` 元素就返回 `true` |
+
+字段语义补充：
+
+- `dirty_block_count`
+  - 当前聚合 resident dirty、`Alive temp` 和 `pre_write` 元素数
+- `active_temp_op_count`
+  - 当前 active temp 操作数，包括 `SnapshotWrite / Flush / Delete`
+- `pre_write_count`
+  - 当前 `pre_write` 元素数
 
 ## 4. 参数表
 
@@ -135,6 +149,8 @@ pub struct CacheConfig {
     pub lru_capacity_blocks: usize,
     pub block_size_bytes: u32,
     pub dirty_scan_interval: Duration,
+    pub pre_write_slots: usize,
+    pub pre_write_ttl: Duration,
     pub temp_backend: TempBackendKind,
     pub temp_slots: usize,
     pub temp_dir: PathBuf,
@@ -147,6 +163,8 @@ pub struct CacheConfig {
 | `lru_capacity_blocks` | `usize` | LRU resident 容量 |
 | `block_size_bytes` | `u32` | 逻辑块大小 |
 | `dirty_scan_interval` | `Duration` | 后台扫描间隔，最小按 `100ms` 归一化 |
+| `pre_write_slots` | `usize` | `pre_write` 元素上限，按块元素个数计 |
+| `pre_write_ttl` | `Duration` | `pre_write` partial 元素到龄门槛，最小按 `100ms` 归一化 |
 | `temp_backend` | `TempBackendKind` | temp backend 类型 |
 | `temp_slots` | `usize` | temp slot 上限 |
 | `temp_dir` | `PathBuf` | `File` backend 下的 temp 根目录 |
@@ -188,6 +206,8 @@ pub struct CacheConfig {
 | `lru_capacity_blocks` | `> 0` |
 | `block_size_bytes` | `> 0`，当前建议起点可先用 `32 KiB` |
 | `dirty_scan_interval` | 小于 `100ms` 会统一按 `100ms` 归一化，不再接受更小的实际值 |
+| `pre_write_slots` | `> 0`，当前建议默认 `64` |
+| `pre_write_ttl` | 当前建议默认 `200ms`；小于 `100ms` 会统一按 `100ms` 归一化 |
 | `temp_slots` | `> 0`，实际接入建议至少 `2` |
 | `temp_dir` | `File` backend 下要求目录可写；`Memory` backend 下不参与真实 I/O |
 
@@ -224,21 +244,25 @@ pub struct CacheConfig {
 
 1. 上层传入任意字节范围
 2. cache 计算 touched blocks
-3. orchestration 逐块做 resident / temp / remote 裁决
-4. cache state 承载 resident、temp catalog、waiter 和 action
-5. dirty 数据通过 temp 和 worker 异步推向右侧
+3. orchestration 逐块做 resident / pre_write / temp / remote 裁决
+4. cache state 承载 resident、pre_write、temp catalog、waiter 和 action
+5. 冷写 miss 先通过 `pre_write` 聚合局部覆盖
+6. dirty 数据通过 temp 和 worker 异步推向右侧
 
 当前内部结构已经收为：
 
 - `cache/state/actions.rs`
 - `cache/state/temp_catalog.rs`
 - `cache/state/waiters.rs`
+- `pre_write/entry.rs`
+- `pre_write/catalog.rs`
+- `pre_write/ranges.rs`
 - `cache/orchestration/planning.rs`
 - `cache/orchestration/foreground.rs`
 - `cache/orchestration/worker.rs`
 - `cache/orchestration/transitions.rs`
 
-其中 `transitions` 是跨 resident / temp catalog / waiter 状态迁移的统一提交口。
+其中 `transitions` 是跨 resident / pre_write / temp catalog / waiter 状态迁移的统一提交口。
 
 ### 6.2 读逻辑
 
@@ -250,7 +274,11 @@ pub struct CacheConfig {
    - 直接从 temp 取数
    - 只服务当前请求
    - 不安装 resident
-3. resident miss 且 temp 不可用：
+3. resident miss 且 temp miss，但命中 `pre_write`：
+   - 若已是完整块，直接物化
+   - 若仍是不完整块，先 remote read 整块再叠加覆盖
+   - 物化后安装 resident
+4. resident miss 且 temp / `pre_write` 都不可用：
    - 从右侧按整块读取
    - 安装到 resident
 
@@ -264,11 +292,31 @@ pub struct CacheConfig {
    - 从 temp 取完整块
    - 安装到 resident
    - 再 patch
-3. 其他 miss：
-   - 先从右侧拿完整块
-   - 再 patch
+3. resident miss 且 authoritative temp miss：
+   - 先把局部写合并进 `pre_write`
+   - 满整块时优先直接 `pre_write -> temp`
+   - 不足整块时继续停留在 `pre_write`
+4. `pre_write` 已满且当前写需要新建元素：
+   - 先 drain 最老元素
+   - 成功腾槽位后重试当前写
+   - 若 temp 预算也不足，则等待状态变化
 
-### 6.4 temp 逻辑
+### 6.4 `pre_write` 逻辑
+
+当前 `pre_write` 的真实职责只有三件事：
+
+- 合并同一逻辑块的局部冷写覆盖
+- 在前台读命中时提供物化 snapshot
+- 在满整块、到龄或容量回收时提供 drain snapshot
+
+固定生命周期：
+
+- `OpenPartial`
+- `FullPendingPromote`
+- `ReservedForReadMaterialize`
+- `ReservedForTempDrain`
+
+### 6.5 temp 逻辑
 
 当前 temp 已经按 `temp v3` 收口：
 
@@ -283,21 +331,25 @@ pub struct CacheConfig {
   - 不占 `temp_slots`
   - 由 worker 在旧 reader 清空后收尾
 
-### 6.5 worker 逻辑
+### 6.6 worker 逻辑
 
-worker 当前做三类事：
+worker 当前做四类事：
 
 1. flush 已有 temp
 2. 删除 retired temp
-3. 为 resident dirty 建 snapshot temp
+3. drain 到龄 `pre_write`
+4. 为 resident dirty 建 snapshot temp
 
 调度优先级固定为：
 
 1. 先 flush 已有 temp
 2. 再 delete 可删 retired temp
-3. 最后才为 resident dirty 新建 snapshot
+3. 再 drain 到龄 `pre_write`
+4. 最后才为 resident dirty 新建 snapshot
 
-### 6.6 后续性能回归
+`flush_and_wait()` 会把 `pre_write` 的到龄门槛压到 `0`，强制推进剩余元素。
+
+### 6.7 后续性能回归
 
 更细的回归口径见 [docs/projects/cache/perf.md](../docs/projects/cache/perf.md)。
 
@@ -312,16 +364,17 @@ worker 当前做三类事：
 
 ### 7.2 配置常见坑
 
-- `fifo_capacity_blocks == 0`、`lru_capacity_blocks == 0`、`temp_slots == 0` 都会直接报 `InvalidConfig`。
+- `fifo_capacity_blocks == 0`、`lru_capacity_blocks == 0`、`pre_write_slots == 0`、`temp_slots == 0` 都会直接报 `InvalidConfig`。
 - `block_size_bytes == 0` 非法。
 - `temp_dir` 在 `File` backend 下需要可写，且接入方应负责准备目录。
 
 ### 7.3 运行时语义常见坑
 
-- `Drop` 不会保证所有 dirty 数据都 flush 完。
+- `Drop` 当前不会保证 resident dirty、temp 和 `pre_write` 都刷空。
 - `wait_for_quiesce()` 只是等自然静稳，不会主动强推 flush。
-- `flush_and_wait()` 会主动触发推进，但超时仍可能返回 `TimedOut`。
+- `flush_and_wait()` 会主动触发 temp flush 和 `pre_write` drain，但超时仍可能返回 `TimedOut`。
 - resident hit 不会因为别的 miss 在等 temp slot 而被整体冻结。
+- 命中已有 `pre_write` 元素的合并写，不会因为 `pre_write` 已满而被连带阻塞。
 
 ### 7.4 当前性能相关坑
 
@@ -343,7 +396,7 @@ worker 当前做三类事：
 | 测试 I/O | `MemoryAtIo`、`FileBackedAtIo`、`IoLogEntry`、`IoOperation`、`IoTimings` |
 | 故障注入 | `IoFailureController`、`TempFailureController`、`TempFaultOperation` |
 | Hook | `HookPoint`、`ManualGateController`、`TestHooks` |
-| 快照 | `CacheSnapshot`、`ResidentSnapshot`、`SpilledDirtySnapshot` |
+| 快照 | `CacheSnapshot`、`ResidentSnapshot`、`PreWriteSnapshot`、`SpilledDirtySnapshot` |
 | 等待辅助 | `wait_until()`、`wait_for_quiesce()`、`QuiesceTimeout` |
 | 性能统计 | `PerfScope`、`PerfReport`、`WaitKind`、`WaitStatsSnapshot` |
 | 不变量/压测 | `assert_runtime_invariants()`、`assert_quiesced_invariants()`、`ReferenceModel`、`DeterministicRng` |
@@ -384,6 +437,7 @@ worker 当前做三类事：
 
 - temp v3 窗口回归
 - spilled/temp 命中语义
+- `pre_write` 冷写聚合、读物化和 worker drain
 - temp slot 背压
 - 多飞 temp flush
 - 性能基线回归
@@ -394,6 +448,6 @@ worker 当前做三类事：
 
 当前 `cache` 的正式接入口径已经足够稳定：
 
-- hot path 和 temp miss 重入语义已收口
+- hot path、temp 命中和 `pre_write` 冷写 miss 语义都已进入正式代码
 - temp v3 已经解决短窗口一致性问题
 - 后续性能回归见 [docs/projects/cache/perf.md](../docs/projects/cache/perf.md)

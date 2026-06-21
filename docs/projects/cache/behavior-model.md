@@ -15,7 +15,8 @@
 - 左侧接 `BackendRust`
 - 先做触达块计算
 - 再由 `cache/orchestration` 做动作选择和状态迁移提交
-- `cache/state` 承载 resident、temp lifecycle catalog、waiter 和 action 类型
+- `cache/state` 承载 resident、pre_write、temp lifecycle catalog、waiter 和 action 类型
+- `pre_write` 承接 `resident miss + authoritative temp miss` 的冷写块
 - temp 主要在 dirty snapshot / spill / flush 时参与；resident miss 命中活着的 `spilled_dirty` 时，也会临时参与 miss 裁决
 - 右侧最终落到 `DiskSession / AtIo`
 
@@ -50,6 +51,10 @@ resident 只维护两条队列：
   - resident 和 spilled 都没有
 - `Loading`
   - 正在补整块
+- `PreWritePartial`
+  - 本地已接受局部冷写，但还没形成完整块
+- `PreWriteFullPendingPromote`
+  - 本地已凑满整块，等待进入 authoritative temp
 - `ResidentClean`
   - resident 中有整块，没有脏位
 - `ResidentDirty`
@@ -64,6 +69,7 @@ resident 只维护两条队列：
 这里隐含的结构关系是：
 
 - resident 是前台读写命中的主承载层
+- `pre_write` 是冷写 miss 的局部覆盖承载层
 - temp 是 resident 后侧的 staging 层
 - temp 不承担普通前台命中入口，但会承担 `spilled_dirty(Alive)` 的特殊 miss 数据源
 
@@ -80,17 +86,26 @@ resident 只维护两条队列：
     - 不安装 resident
   - 若已经进入 `DeadPendingDelete`
     - 不再命中 temp
-    - 直接按普通 miss 从右侧补整块
-- 两边都 miss
+    - 继续按后续 miss 分支重判
+- resident miss + temp miss + `pre_write` hit
+  - 若 `pre_write` 已有完整块视图
+    - 直接物化整块
+  - 若 `pre_write` 仍是不完整块
+    - 先 remote read 整块
+    - 再应用 `pre_write` 覆盖
+  - 物化后安装 resident
+  - 本次读从 resident 返回
+- resident / temp / pre_write 都 miss
   - 发 aligned read，把整块装入 resident
 
 同一块在 `Loading` 期间不重复发远端读，后续同块请求只等待已有加载完成。
 
 ## 写行为
 
-写策略的核心只有一句话：
+写策略现在分成两条：
 
-- 写 miss 先补整块，再打 patch
+- hot write 直接 patch resident
+- cold write 先进入 `pre_write`，只在需要完整块视图时再 remote read
 
 具体落地为：
 
@@ -106,11 +121,22 @@ resident 只维护两条队列：
     - 安装到 resident
     - 再按顺序应用 patch
   - 否则
-    - 先拿完整块
-    - 再按顺序应用 patch
-  - 最终把块放入 resident dirty
+    - 先把局部写并入 `pre_write`
+    - 若该块在 `pre_write` 里仍未满整块
+      - 本次写直接完成
+      - 不立刻 remote read
+    - 若该块在 `pre_write` 里刚好满整块
+      - 若 temp 预算可用
+        - 立刻尝试 `pre_write -> temp`
+      - 若 temp 预算暂时不可用
+        - 继续由 `pre_write` 持有完整块视图
+    - 若 `pre_write` 已满且当前写需要新建元素
+      - 前台会先强制 drain 最老元素，再重试当前写
 
-这样可以保证 cache 右侧始终只处理规范整块。
+这样一来：
+
+- 顺序冷写逐步补满整块时，不需要第一笔就 `read-before-write`
+- cache 右侧仍然只处理规范整块
 
 当前还要明确一条边界：
 
@@ -122,6 +148,7 @@ resident 只维护两条队列：
 当前版先把淘汰口径收紧：
 
 - 淘汰只发生在 `read miss / write miss` 需要装入新块时
+- `pre_write` 自身不参与 `2Q` 淘汰，它只在 handoff 时转交给 resident 或 temp
 - 周期扫描不会主动淘汰 resident 块
 
 两类 victim 的处理不同：
@@ -135,6 +162,8 @@ resident 只维护两条队列：
 - dirty victim 需要新 temp 但 temp 已满
   - miss 在远端拉块前等待 temp slot
   - temp slot 释放后再继续 spill 和补块
+
+前台读命中 `pre_write` 并准备安装 resident 时，也要遵守同一套 resident victim 规则。
 
 如果 dirty 块还没有满足可淘汰条件，就不能把它当作可用 victim。
 
@@ -158,8 +187,9 @@ flush 的目的，是把 dirty 数据逐步推向远端；它本身不负责自�
 - temp 成功落盘之后，才能清这次 snapshot 覆盖到的脏位
 - flush 成功后 temp 进入 `DeadPendingDelete`，立即释放 slot，但物理删除要等旧 reader 清空
 - flush 失败后保留 `Alive` temp 并进入重试
-- worker 每轮按“flush 已有 `Alive` temp -> delete 可删 retired temp -> 为 resident dirty 新建 snapshot”的顺序推进
+- worker 每轮按“flush 已有 `Alive` temp -> delete 可删 retired temp -> drain 到龄 `pre_write` -> 为 resident dirty 新建 snapshot”的顺序推进
 - temp 主要服务 writeback staging；但对 `spilled_dirty(Alive)` 的 resident miss，前台允许临时从 temp 取数
+- `flush_and_wait()` 会把 `pre_write` 的到龄门槛压到 `0`，强制推进剩余元素
 - worker 完成 I/O 后不在自身路径散装改多层状态；completion 统一回到 orchestration transition 口提交
 
 这套规则的重点，是把“正在发送的数据”和“resident 上后续新写的数据”分开管理。

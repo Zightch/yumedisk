@@ -173,7 +173,7 @@ CliHost
 当前 `rust-cli shell` 的相关命令面固定为：
 
 - `auth <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]`
-- `cc [fifo=<n>] [lru=<n>] [temp=<n>] [block=<bytes>] [scan=<ms>]`
+- `cc [fifo=<n>] [lru=<n>] [temp=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]`
 
 固定口径：
 
@@ -182,6 +182,14 @@ CliHost
 - `cc` 只修改“后续新建 network mount”使用的默认 cache 参数
 - 已经建好的 `NetworkMedia` 不会因为后续执行 `cc` 而重新构建或热切换 cache
 - 若当前挂载最终没有进入 cache 路径，则 `cc` 参数对该挂载不生效
+- 当前默认 cache 参数固定为：
+  - `fifo=1536`
+  - `lru=768`
+  - `temp=384`
+  - `pre=768`
+  - `ttl=3000`
+  - `block=32768`
+  - `temp_backend=memory`
 
 因此当前 `rust-cli` 的 cache 控制分成两层：
 

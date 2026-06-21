@@ -2,7 +2,7 @@
 
 ## 定位
 
-本文描述 cache 实现时必须遵守的内部运行约束，包括 temp 生命周期、slot 计数、worker 推进顺序、reader token、锁和 I/O 边界。
+本文描述 cache 实现时必须遵守的内部运行约束，包括 `pre_write` / temp 生命周期、slot 计数、worker 推进顺序、reader token、锁和 I/O 边界。
 
 本文不重复定义前台读写命中、miss、淘汰和 flush 的整体行为；这些内容统一放在 [行为模型](./behavior-model.md)。
 
@@ -73,6 +73,58 @@ temp backend 和 temp lifecycle catalog 是两件事：
 
 因此，启动时可以直接清理旧 temp；清理失败只记日志，不把挂载失败扩散出去。
 
+## pre_write 约束
+
+`pre_write` 是当前冷写 miss 的第一承接层，不是 resident 的附属字段，也不是 temp 的前置真假态。
+
+它只承接下面这一类写：
+
+- `resident miss + authoritative temp miss`
+
+这里的 authoritative temp，当前只指：
+
+- `spilled_dirty(Alive)`
+
+`DeadPendingDelete` 不再视为可命中的 authoritative temp；如果同块仍有 `pre_write`，后续请求应转由 `pre_write` 路径处理。
+
+当前 `pre_write` 必须遵守下面这些边界：
+
+- `pre_write` 只维护：
+  - staging buffer
+  - covered ranges
+  - `first_write_at`
+  - lifecycle
+  - reservation
+- `pre_write` 不直接改 resident 内部状态
+- `pre_write` 不直接改 temp lifecycle catalog
+- `pre_write -> resident` / `pre_write -> temp` 的真正 handoff 一律回到 `cache/orchestration/transitions`
+
+当前生命周期固定为：
+
+- `OpenPartial`
+- `FullPendingPromote`
+- `ReservedForReadMaterialize`
+- `ReservedForTempDrain`
+
+配置约束固定为：
+
+- `pre_write_slots`
+  - 按元素个数控上限
+  - 小于等于 `0` 直接视为非法配置
+- `pre_write_ttl`
+  - 小于 `100ms` 统一归一化到 `100ms`
+
+时间语义固定为：
+
+- `pre_write` 的老化基准使用 `first_write_at`
+- 后续同块合并写不会重置老化起点
+
+容量语义固定为：
+
+- 命中已有 `pre_write` 元素的合并写，不受 `pre_write_slots` 满限制
+- 只有需要新建 `pre_write` 元素的冷写，才会受 `pre_write_slots` 背压
+- 若元素已满整块但 temp 预算不足，当前实现允许它继续留在 `pre_write`
+
 ## temp slot 约束
 
 temp 上限当前按 slot 控制，不按总字节数控制。
@@ -105,6 +157,9 @@ temp 上限当前按 slot 控制，不按总字节数控制。
   - 直接淘汰并继续
 - miss 需要 dirty eviction，且 temp 已满
   - 在远端拉块前阻塞
+- `pre_write` 已满，且当前冷写需要新建元素
+  - 先尝试前台 drain 最老元素
+  - 若 drain 也拿不到 temp 预算，再等待
 
 这里的“temp 已满”按 `Alive temp` 预算判断。若 slot 计数内的 snapshot write / flush 已经满载，请求也会等待状态变化后重新判定。
 
@@ -116,6 +171,13 @@ temp 上限当前按 slot 控制，不按总字节数控制。
 - 物理 delete 完成不是释放 slot 的前置条件
 - 如果缓存正在停止，等待中的 miss 会直接退出
 
+这里需要特别补一条 `pre_write` 当前真实口径：
+
+- 满整块 `pre_write` 立即 promote 失败时
+  - 前台写不会因此回报失败
+  - 该块继续保留在 `pre_write`
+  - 后续仍可被同块写继续合并，或被读/worker 物化推进
+
 ## worker 调度约束
 
 worker 只在周期 tick 或强制 flush 请求后做一轮后台推进。
@@ -124,17 +186,27 @@ worker 只在周期 tick 或强制 flush 请求后做一轮后台推进。
 
 1. 先 flush 已经存在的 `Alive` temp
 2. 再 delete 已经退休且可删除的 temp
-3. 最后才为 resident dirty 新建 snapshot temp
+3. 再 drain 到龄 `pre_write`
+4. 最后才为 resident dirty 新建 snapshot temp
 
 其中：
 
 - flush 只选择 `Alive` 的 `spilled_dirty` 或 `resident_temp`
 - delete 只选择 `DeadPendingDelete` 且没有旧 reader / active op 的 temp
+- `pre_write` drain 会优先处理：
+  - 已满整块的元素
+  - 然后才是超过 `pre_write_ttl` 的 partial 元素
 - resident dirty snapshot 会同时受 `Alive temp` 预算和 slot 计数内 in-flight 操作限制
 
 这条规则的目的，是避免周期扫描长期抢占 temp slot，导致前台 miss 无法推进。
 
 如果已经有前台 miss 在等待 dirty eviction temp slot，worker 不再为 resident dirty 新建 snapshot；但仍会继续 flush 已经存在的 temp，并清理由 `DeadPendingDelete` 进入的 retired temp。
+
+worker 在一次 tick 或一次强制 flush 请求里，不是“只做一个动作就睡回去”，而是：
+
+- 只要当前仍处于本轮 scan 窗口
+- 且还能选出可执行动作
+- 就持续推进，直到本轮没有可做项为止
 
 ## temp 占用约束
 
@@ -174,6 +246,13 @@ reader token 只保护正在进行的前台 temp read：
   - 新请求不再命中它
   - 已经在死亡前进入读路径的请求允许继续完成
   - 物理删除由 worker 在 reader 清空后收尾
+
+`pre_write` 与 temp 的交界口径固定为：
+
+- `pre_write -> temp` 使用 `SnapshotWrite` 计入 temp in-flight 预算
+- promote 成功后，authoritative ownership 从 `pre_write` 切到 `spilled_dirty(Alive)`
+- promote 失败后，reservation 会被取消，块继续回到 `pre_write`
+- `pre_write` 可以安全复用同块已经退休且无 reader 的 `DeadPendingDelete` temp 文件位
 
 ## resident temp snapshot 约束
 
@@ -219,7 +298,23 @@ dirty bit 不能在“准备 flush”时就清掉。
 - 唤醒并结束等待中的阻塞请求
 - 剩余 temp 留到 `Drop` 阶段 best-effort 清理
 
-`Drop / eject` 时，这层需要自己兜住退出过程，因为当前 `Media` trait 没有单独的 `flush/close` 边界。
+`flush_and_wait()` 当前会：
+
+- 设置强制 flush 标志
+- 让 worker 把 `pre_write` 的到龄门槛压成 `0`
+- 等待 resident、pre_write、temp 和 waiters 一起进入静稳
+
+`Drop / stop` 当前不会保证：
+
+- resident dirty 全部刷空
+- temp 全部 flush 完
+- `pre_write` 全部 drain 完
+
+它现在的真实语义只是：
+
+- 置 `stop_requested`
+- 唤醒等待者
+- 等正在运行中的 worker 当前动作结束后退出
 
 ## 一致性语义
 
@@ -230,7 +325,7 @@ dirty bit 不能在“准备 flush”时就清掉。
 在这个前提下，可以接受下面两条语义：
 
 - `write_locked()` 成功，只表示本地缓存已接受写入
-- 只要块还停留在 resident dirty、尚未形成 temp snapshot，这批写就不是 crash-safe
+- 只要块还停留在 resident dirty、`pre_write`，或者尚未形成可落远端的 temp snapshot，这批写就不是 crash-safe
 
 所以这版缓存的目标是“尽快同步”，不是“写返回即远端持久化”。
 

@@ -12,10 +12,12 @@ use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
 
 const CACHE_BLOCK_SIZE_BYTES: u32 = 32 * 1024;
-const CACHE_FIFO_CAPACITY_BLOCKS: usize = 1024;
-const CACHE_LRU_CAPACITY_BLOCKS: usize = 512;
+const CACHE_FIFO_CAPACITY_BLOCKS: usize = 1536;
+const CACHE_LRU_CAPACITY_BLOCKS: usize = 768;
 const CACHE_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(500);
-const CACHE_TEMP_MAX_FILES: usize = 64;
+const CACHE_TEMP_SLOTS: usize = 384;
+const CACHE_PRE_WRITE_SLOTS: usize = 768;
+const CACHE_PRE_WRITE_TTL: Duration = Duration::from_secs(3);
 const CACHE_QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_TEMP_ROOT_NAME: &str = "yumedisk-network-media";
 
@@ -140,7 +142,12 @@ impl Media for NetworkMedia {
 
     fn cache_busy(&self) -> bool {
         match &self.path {
-            Some(MediaPath::CachedRw { cache, .. }) => cache.activity_snapshot().is_busy(),
+            Some(MediaPath::CachedRw { cache, .. }) => {
+                let activity = cache.activity_snapshot();
+                activity.dirty_block_count > 0
+                    || activity.active_temp_op_count > 0
+                    || activity.pre_write_count > 0
+            }
             Some(MediaPath::Bypass { .. }) | None => false,
         }
     }
@@ -319,8 +326,10 @@ fn default_cache_config(temp_dir: PathBuf) -> CacheConfig {
         lru_capacity_blocks: CACHE_LRU_CAPACITY_BLOCKS,
         block_size_bytes: CACHE_BLOCK_SIZE_BYTES,
         dirty_scan_interval: CACHE_DIRTY_SCAN_INTERVAL,
+        pre_write_slots: CACHE_PRE_WRITE_SLOTS,
+        pre_write_ttl: CACHE_PRE_WRITE_TTL,
         temp_backend: TempBackendKind::Memory,
-        temp_slots: CACHE_TEMP_MAX_FILES,
+        temp_slots: CACHE_TEMP_SLOTS,
         temp_dir,
     }
 }

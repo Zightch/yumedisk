@@ -13,6 +13,7 @@ BackendRust
              ├─ orchestration
              ├─ cache state
              ├─ resident
+             ├─ pre_write
              ├─ temp
              └─ flush worker
 ```
@@ -21,7 +22,7 @@ BackendRust
 
 - `BackendRust` 继续按字节区间读写
 - `DiskSession` 继续按远端 I/O 工作，并在内部吸收共享数据面的单次 `60KiB` 限制
-- `cache` 负责把两边接起来，并把内部主线收成“触达块计算 -> orchestration -> state -> resident/temp”
+- `cache` 负责把两边接起来，并把内部主线收成“触达块计算 -> orchestration -> state -> resident/pre_write/temp”
 
 ## `NetworkMedia`
 
@@ -67,13 +68,15 @@ BackendRust
 1. 触达块计算
 2. orchestration
 3. cache state
-4. resident / temp
+4. resident / pre_write / temp
 5. flush worker 把 temp 推向右侧
 
 这里需要明确一点：
 
 - `temp` 是 resident 后侧的 staging 层
+- `pre_write` 是 resident 前侧的冷写 staging 层
 - 它主要在 snapshot、spill、flush 时参与
+- `pre_write` 只承接 `resident miss + authoritative temp miss` 的冷写块
 - resident miss 命中活着的 `spilled_dirty` 时，也可以临时作为权威数据源
 - 普通 resident read hit / write hit 不会经过 temp
 
@@ -82,10 +85,11 @@ BackendRust
 - 任意字节请求到块请求的转换
 - planning、前台读写推进、worker 推进
 - remote/temp I/O completion 的状态迁移提交
-- temp lifecycle catalog、waiter 和 action 类型管理
+- temp lifecycle catalog、pre_write catalog、waiter 和 action 类型管理
 - resident block 管理
 - `2Q` 队列维护
 - dirty 标记和 snapshot 管理
+- 冷写块覆盖合并、物化和到龄 drain
 - temp 文件申请、复用和删除
 - flush worker 协同
 - miss 阻塞和唤醒
@@ -105,20 +109,24 @@ BackendRust
 
 ## orchestration 与 state
 
-`cache/src/cache/` 当前按两层收口：
+当前 cache 相关实现按三处收口：
 
 - `state/`
   - 承载 `CacheRuntimeState`
   - 拆出 `actions`
   - 拆出 `temp_catalog`
   - 拆出 `waiters`
+- `pre_write/`
+  - 承载 `PreWriteCatalog`
+  - 拆出 `entry`
+  - 拆出 `ranges`
 - `orchestration/`
   - `planning` 只负责锁内动作选择和必要 reservation
   - `foreground` 只负责前台循环、锁外 I/O 和 completion 回交
   - `worker` 只负责后台动作选择、锁外 I/O 和 completion 回交
-  - `transitions` 负责跨 resident / temp catalog / waiter 的状态迁移提交
+  - `transitions` 负责跨 resident / pre_write / temp catalog / waiter 的状态迁移提交
 
-这层的边界是当前实现的结构闸口：底层 `resident`、`temp backend` 和触达块计算不反向持有 cache 业务状态；跨层迁移统一回到 orchestration 的 transition 口。
+这层的边界是当前实现的结构闸口：底层 `resident`、`pre_write`、`temp backend` 和触达块计算都不反向持有 cache 业务状态；跨层迁移统一回到 orchestration 的 transition 口。
 
 ## resident 表和 `2Q`
 
@@ -136,7 +144,28 @@ resident 上面只保留两条队列：
 - 用 FIFO 吸收一次性块
 - 用 LRU 保留重复命中的热点块
 
-## dirty / spilled / temp
+## dirty / pre_write / spilled / temp
+
+`pre_write` 是当前冷写 miss 的第一落点。
+
+它只负责三件事：
+
+- 保存同一逻辑块的局部写覆盖
+- 在满整块时优先提升到 authoritative temp
+- 在前台读或 worker drain 时提供 snapshot / reservation
+
+它不负责：
+
+- 直接改 resident 内部状态
+- 直接写 temp lifecycle catalog
+- 自己决定远端 flush 完成态
+
+当前 `pre_write` 生命周期固定为：
+
+- `OpenPartial`
+- `FullPendingPromote`
+- `ReservedForReadMaterialize`
+- `ReservedForTempDrain`
 
 dirty 块分两类：
 
@@ -152,11 +181,13 @@ temp 文件只承担两件事：
 
 所以在结构上，temp 应该理解成 resident 后侧的 writeback staging，而不是 cache 的前台入口层。
 
-这版实现里，resident 不再自己记录 temp 真状态。
+这版实现里，resident 不再自己记录 temp 真状态，也不持有 `pre_write` 的局部覆盖状态。
 
 - resident 只维护自己的 dirty/load/queue/pending patch
+- `pre_write` 只维护自己的覆盖范围、staging buffer 和 reservation
 - `resident_temp` 和 `spilled_dirty` 都收在 `cache/state/temp_catalog`
 - temp 成功/失败都不再把状态回写进 resident
+- `pre_write -> resident` / `pre_write -> temp` 的 handoff 统一由 `transitions` 提交
 
 spilled dirty 再次被前台碰到时，当前正式语义是：
 
@@ -189,6 +220,7 @@ worker 只做后台脏数据推进，不做前台命中路径。
 - resident dirty 的周期扫描、snapshot 生成和发送
 - `spilled_dirty` 的重试发送
 - retired temp 的 delete 收尾
+- 到龄 `pre_write` 的 drain
 - temp 释放后的等待唤醒
 
 当前实现口径是：
@@ -197,7 +229,8 @@ worker 只做后台脏数据推进，不做前台命中路径。
 - `temp_slots` 个 worker 线程共享同一套 temp 预算
 - 每一轮先发已经存在的 temp
 - 可删的 retired temp 在已有 temp flush 之后由 delete 收尾，delete 不占 `temp_slots`
-- 没有现成 temp 可发时，才为 resident dirty 新建 snapshot
+- 没有现成 temp 可发时，先 drain 到龄 `pre_write`
+- `pre_write` 没有可推进项时，才为 resident dirty 新建 snapshot
 
 它不负责：
 
