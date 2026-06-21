@@ -12,6 +12,21 @@ pub enum TempIoOperation {
     Delete,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeavyIoStage {
+    Foreground,
+    Worker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeavyIoKind {
+    TempRead,
+    TempWrite,
+    TempDelete,
+    RightRead,
+    RightWrite,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TempIoLogEntry {
     pub sequence: u64,
@@ -28,6 +43,100 @@ pub struct TempIoStats {
     pub delete_ops: usize,
     pub read_bytes: usize,
     pub write_bytes: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeavyIoBreakdown {
+    pub temp_read_ops: usize,
+    pub temp_write_ops: usize,
+    pub temp_delete_ops: usize,
+    pub right_read_ops: usize,
+    pub right_write_ops: usize,
+    pub temp_read_bytes: usize,
+    pub temp_write_bytes: usize,
+    pub right_read_bytes: usize,
+    pub right_write_bytes: usize,
+    pub temp_read_time: Duration,
+    pub temp_write_time: Duration,
+    pub temp_delete_time: Duration,
+    pub right_read_time: Duration,
+    pub right_write_time: Duration,
+    pub total_time: Duration,
+}
+
+impl HeavyIoBreakdown {
+    fn record(&mut self, kind: HeavyIoKind, length: usize, duration: Duration) {
+        self.total_time += duration;
+        match kind {
+            HeavyIoKind::TempRead => {
+                self.temp_read_ops += 1;
+                self.temp_read_bytes += length;
+                self.temp_read_time += duration;
+            }
+            HeavyIoKind::TempWrite => {
+                self.temp_write_ops += 1;
+                self.temp_write_bytes += length;
+                self.temp_write_time += duration;
+            }
+            HeavyIoKind::TempDelete => {
+                self.temp_delete_ops += 1;
+                self.temp_delete_time += duration;
+            }
+            HeavyIoKind::RightRead => {
+                self.right_read_ops += 1;
+                self.right_read_bytes += length;
+                self.right_read_time += duration;
+            }
+            HeavyIoKind::RightWrite => {
+                self.right_write_ops += 1;
+                self.right_write_bytes += length;
+                self.right_write_time += duration;
+            }
+        }
+    }
+
+    fn delta_since(&self, earlier: &Self) -> Self {
+        Self {
+            temp_read_ops: self.temp_read_ops.saturating_sub(earlier.temp_read_ops),
+            temp_write_ops: self.temp_write_ops.saturating_sub(earlier.temp_write_ops),
+            temp_delete_ops: self.temp_delete_ops.saturating_sub(earlier.temp_delete_ops),
+            right_read_ops: self.right_read_ops.saturating_sub(earlier.right_read_ops),
+            right_write_ops: self.right_write_ops.saturating_sub(earlier.right_write_ops),
+            temp_read_bytes: self.temp_read_bytes.saturating_sub(earlier.temp_read_bytes),
+            temp_write_bytes: self.temp_write_bytes.saturating_sub(earlier.temp_write_bytes),
+            right_read_bytes: self.right_read_bytes.saturating_sub(earlier.right_read_bytes),
+            right_write_bytes: self
+                .right_write_bytes
+                .saturating_sub(earlier.right_write_bytes),
+            temp_read_time: self.temp_read_time.saturating_sub(earlier.temp_read_time),
+            temp_write_time: self
+                .temp_write_time
+                .saturating_sub(earlier.temp_write_time),
+            temp_delete_time: self
+                .temp_delete_time
+                .saturating_sub(earlier.temp_delete_time),
+            right_read_time: self.right_read_time.saturating_sub(earlier.right_read_time),
+            right_write_time: self
+                .right_write_time
+                .saturating_sub(earlier.right_write_time),
+            total_time: self.total_time.saturating_sub(earlier.total_time),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeavyIoStatsSnapshot {
+    pub foreground: HeavyIoBreakdown,
+    pub worker: HeavyIoBreakdown,
+}
+
+impl HeavyIoStatsSnapshot {
+    pub fn delta_since(&self, earlier: &Self) -> Self {
+        Self {
+            foreground: self.foreground.delta_since(&earlier.foreground),
+            worker: self.worker.delta_since(&earlier.worker),
+        }
+    }
 }
 
 impl TempIoStats {
@@ -87,6 +196,11 @@ pub(crate) struct TempIoRecorder {
     inner: Arc<Mutex<TempIoState>>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct HeavyIoRecorder {
+    inner: Arc<Mutex<HeavyIoStatsSnapshot>>,
+}
+
 #[derive(Debug, Default)]
 struct TempIoState {
     next_sequence: u64,
@@ -138,6 +252,34 @@ impl TempIoRecorder {
     }
 }
 
+impl Default for HeavyIoRecorder {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HeavyIoStatsSnapshot::default())),
+        }
+    }
+}
+
+impl HeavyIoRecorder {
+    pub(crate) fn record(
+        &self,
+        stage: HeavyIoStage,
+        kind: HeavyIoKind,
+        length: usize,
+        duration: Duration,
+    ) {
+        let mut snapshot = self.inner.lock().unwrap();
+        match stage {
+            HeavyIoStage::Foreground => snapshot.foreground.record(kind, length, duration),
+            HeavyIoStage::Worker => snapshot.worker.record(kind, length, duration),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> HeavyIoStatsSnapshot {
+        self.inner.lock().unwrap().clone()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WaitRecorder {
     inner: Arc<Mutex<WaitStatsSnapshot>>,
@@ -186,6 +328,8 @@ pub struct PerfReport {
     pub peak_temp_live: usize,
     pub temp_snapshot_write_completions: usize,
     pub temp_flush_completions: usize,
+    pub foreground_heavy_io: HeavyIoBreakdown,
+    pub worker_heavy_io: HeavyIoBreakdown,
     pub wait_generic_count: usize,
     pub wait_temp_slot_count: usize,
     pub wait_spilled_dirty_flush_count: usize,
@@ -224,6 +368,7 @@ impl PerfReport {
 pub struct PerfScope {
     started_at: Instant,
     wait_start: WaitStatsSnapshot,
+    heavy_io_start: HeavyIoStatsSnapshot,
 }
 
 impl PerfScope {
@@ -238,6 +383,7 @@ impl PerfScope {
         Self {
             started_at: Instant::now(),
             wait_start: cache.wait_stats_snapshot(),
+            heavy_io_start: cache.heavy_io_stats_snapshot(),
         }
     }
 
@@ -254,6 +400,9 @@ impl PerfScope {
         let right_log = cache.right().take_log();
         let temp_log = cache.take_temp_io_log();
         let wait_delta = cache.wait_stats_snapshot().delta_since(&self.wait_start);
+        let heavy_io_delta = cache
+            .heavy_io_stats_snapshot()
+            .delta_since(&self.heavy_io_start);
         let temp_concurrency = cache.temp_concurrency_snapshot();
 
         let (right_read_ops, right_write_ops, right_read_bytes, right_write_bytes) =
@@ -279,6 +428,8 @@ impl PerfScope {
             peak_temp_live: temp_concurrency.peak_live,
             temp_snapshot_write_completions: temp_concurrency.snapshot_write_completions,
             temp_flush_completions: temp_concurrency.flush_completions,
+            foreground_heavy_io: heavy_io_delta.foreground,
+            worker_heavy_io: heavy_io_delta.worker,
             wait_generic_count: wait_delta.generic_count,
             wait_temp_slot_count: wait_delta.temp_slot_count,
             wait_spilled_dirty_flush_count: wait_delta.spilled_dirty_flush_count,

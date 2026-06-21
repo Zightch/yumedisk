@@ -35,6 +35,10 @@ fn test_bytes(length: usize) -> Vec<u8> {
     (0..length).map(|index| (index % 251) as u8).collect()
 }
 
+fn print_perf_report(name: &str, report: &crate::test_support::PerfReport) {
+    eprintln!("{name}: {report:?}");
+}
+
 #[test]
 fn perf_p0_hot_read_second_pass_is_backend_free() {
     let temp_dir = TestTempDir::with_prefix("cache-perf-p0");
@@ -60,6 +64,8 @@ fn perf_p0_hot_read_second_pass_is_backend_free() {
     let hot_scope = PerfScope::start(&cache);
     cache.read_locked(0, &mut hot_buffer).unwrap();
     let hot = hot_scope.finish(&cache, logical_len, 0);
+    print_perf_report("perf_p0_cold", &cold);
+    print_perf_report("perf_p0_hot", &hot);
 
     assert_eq!(cold_buffer, storage[..logical_len].to_vec());
     assert_eq!(hot_buffer, cold_buffer);
@@ -121,6 +127,7 @@ fn perf_p1_cold_read_keeps_backend_parallelism() {
         assert_eq!(buffer.len(), BLOCK_SIZE as usize);
     }
     let report = scope.finish(cache.as_ref(), logical_len, 0);
+    print_perf_report("perf_p1", &report);
 
     assert_eq!(report.right_read_ops, thread_count);
     assert_eq!(report.right_read_bytes, logical_len);
@@ -158,6 +165,7 @@ fn perf_p2_full_block_cold_write_avoids_read_before_write() {
     }
     cache.flush_and_wait(Duration::from_secs(2)).unwrap();
     let report = scope.finish(&cache, 0, logical_len);
+    print_perf_report("perf_p2", &report);
 
     assert_eq!(right.storage_slice(0, logical_len), expected);
     assert_eq!(
@@ -198,6 +206,7 @@ fn perf_p3_partial_write_reads_once_per_unique_block() {
         0,
         touched_blocks.len() * writes_per_block * patch_len,
     );
+    print_perf_report("perf_p3", &report);
 
     assert_eq!(right.storage_slice(0, storage_len), expected);
     assert_eq!(report.right_read_ops, touched_blocks.len());
@@ -271,6 +280,7 @@ fn perf_p4_temp_slot_wait_does_not_block_resident_hit() {
     cache.release_spilled_temp_for_test(0).unwrap();
     assert_eq!(waiting.join().unwrap(), initial[BLOCK_SIZE as usize * 4]);
     let report = scope.finish(cache.as_ref(), 5, 2);
+    print_perf_report("perf_p4", &report);
 
     assert_eq!(
         hit_buffer,
@@ -328,6 +338,7 @@ fn perf_p5_multi_flight_temp_flush_reaches_concurrency() {
     }
     cache.flush_and_wait(Duration::from_secs(5)).unwrap();
     let report = scope.finish(&cache, 0, BLOCK_SIZE as usize * block_count);
+    print_perf_report("perf_p5", &report);
 
     assert!(
         report.peak_temp_in_flight >= 2,
@@ -353,4 +364,97 @@ fn perf_p5_multi_flight_temp_flush_reaches_concurrency() {
     );
 
     assert_quiesced_invariants(&cache, &config, Duration::from_secs(1));
+}
+
+#[test]
+fn perf_p6_tempio64_pressure_baseline() {
+    let temp_dir = TestTempDir::with_prefix("cache-perf-p6");
+    let temp_slots = 64usize;
+    let temp_io_parallelism = 64usize;
+    let writer_count = 64usize;
+    let block_count = 160usize;
+    let storage_len = BLOCK_SIZE as usize * (block_count + 8);
+    let right = MemoryAtIo::with_timings(
+        BLOCK_SIZE,
+        test_bytes(storage_len),
+        IoTimings {
+            read_delay: Duration::from_millis(8),
+            write_delay: Duration::from_millis(25),
+        },
+    );
+    let config = perf_config(
+        &temp_dir,
+        8,
+        8,
+        Duration::from_millis(1),
+        temp_slots,
+        temp_io_parallelism,
+    );
+    let cache = Arc::new(Cache::new(config.clone(), right).unwrap());
+    let hot_block_index = block_count as u64 + 1;
+    let hot_block_base = hot_block_index * BLOCK_SIZE as u64;
+
+    cache.read_locked(hot_block_base, &mut [0u8; 64]).unwrap();
+    cache.read_locked(hot_block_base, &mut [0u8; 64]).unwrap();
+
+    let start_barrier = Arc::new(Barrier::new(writer_count + 1));
+    let pressure_scope = PerfScope::start(cache.as_ref());
+    let workers = (0..writer_count)
+        .map(|index| {
+            let cache = Arc::clone(&cache);
+            let start_barrier = Arc::clone(&start_barrier);
+            thread::spawn(move || {
+                let offset = index as u64 * BLOCK_SIZE as u64;
+                let data = vec![0x80 + (index % 31) as u8; BLOCK_SIZE as usize];
+                start_barrier.wait();
+                cache.write_locked(offset, &data).unwrap();
+            })
+        })
+        .collect::<Vec<_>>();
+
+    start_barrier.wait();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let pressure_report =
+        pressure_scope.finish(cache.as_ref(), 0, writer_count * BLOCK_SIZE as usize);
+    print_perf_report("perf_p6_pressure", &pressure_report);
+
+    wait_until(Duration::from_secs(1), || {
+        let snapshot = cache.debug_snapshot();
+        !snapshot.spilled_dirty.is_empty() || !snapshot.active_temp_blocks.is_empty()
+    });
+
+    let cold_write_scope = PerfScope::start(cache.as_ref());
+    let cold_write_offset = (block_count as u64 + 2) * BLOCK_SIZE as u64;
+    let cold_write_data = vec![0xCC; BLOCK_SIZE as usize];
+    cache.write_locked(cold_write_offset, &cold_write_data).unwrap();
+    let cold_write_report =
+        cold_write_scope.finish(cache.as_ref(), 0, BLOCK_SIZE as usize);
+    print_perf_report("perf_p6_cold_write_under_pressure", &cold_write_report);
+
+    let hot_hit_scope = PerfScope::start(cache.as_ref());
+    for _ in 0..128usize {
+        let mut buffer = [0u8; 64];
+        cache.read_locked(hot_block_base, &mut buffer).unwrap();
+    }
+    let hot_hit_report = hot_hit_scope.finish(cache.as_ref(), 128 * 64, 0);
+    print_perf_report("perf_p6_hot_hit_under_pressure", &hot_hit_report);
+
+    assert!(
+        pressure_report.peak_temp_in_flight >= 8,
+        "expected heavy temp pressure to form, report={pressure_report:?}"
+    );
+    assert!(
+        pressure_report.temp_write_ops >= writer_count,
+        "expected pressure phase to write many temp blocks, report={pressure_report:?}"
+    );
+    assert_eq!(hot_hit_report.right_read_ops, 0);
+    assert_eq!(hot_hit_report.temp_read_ops, 0);
+    assert_eq!(hot_hit_report.foreground_heavy_io.right_read_ops, 0);
+    assert_eq!(hot_hit_report.foreground_heavy_io.temp_read_ops, 0);
+    assert_eq!(hot_hit_report.foreground_heavy_io.temp_write_ops, 0);
+
+    cache.flush_and_wait(Duration::from_secs(10)).unwrap();
+    assert_quiesced_invariants(cache.as_ref(), &config, Duration::from_secs(2));
 }

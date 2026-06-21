@@ -104,7 +104,7 @@ impl<R: AtIo + 'static> Cache<R> {
                     Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
                     drop(state);
                     let mut loaded_block = vec![0u8; valid_len];
-                    let read_result = self.deps.temp().read_block(block_index, &mut loaded_block);
+                    let read_result = self.read_temp_block_foreground(block_index, &mut loaded_block);
 
                     let mut state = self.state.lock().unwrap();
                     let release_result = state.finish_spilled_dirty_reader(block_index);
@@ -281,7 +281,7 @@ impl<R: AtIo + 'static> Cache<R> {
                     Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
                     drop(state);
                     let mut loaded_block = vec![0u8; valid_len];
-                    let read_result = self.deps.temp().read_block(block_index, &mut loaded_block);
+                    let read_result = self.read_temp_block_foreground(block_index, &mut loaded_block);
 
                     let mut state = self.state.lock().unwrap();
                     let release_result = state.finish_spilled_dirty_reader(block_index);
@@ -528,10 +528,8 @@ impl<R: AtIo + 'static> Cache<R> {
         let materialized_block = self.materialize_pre_write_snapshot(block_base, snapshot);
         match materialized_block {
             Ok(materialized_block) => {
-                let write_result = self
-                    .deps
-                    .temp()
-                    .write_block(reservation.block_index, &materialized_block);
+                let write_result =
+                    self.write_temp_block_foreground(reservation.block_index, &materialized_block);
                 let mut state = self.state.lock().unwrap();
                 transitions::finish_pre_write_temp_write(
                     &mut state,

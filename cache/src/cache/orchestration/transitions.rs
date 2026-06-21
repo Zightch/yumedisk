@@ -214,10 +214,7 @@ impl<R: AtIo + 'static> Cache<R> {
         self.deps
             .hooks()
             .reach_gate(HookPoint::BeforeDirtyVictimSpillTempWrite);
-        let result = self
-            .deps
-            .temp()
-            .write_block(reservation.block_index, &reservation.data);
+        let result = self.write_temp_block_foreground(reservation.block_index, &reservation.data);
         #[cfg(any(test, feature = "test-hooks"))]
         self.deps
             .hooks()

@@ -1,7 +1,9 @@
 use crate::CacheConfig;
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
-use crate::test_support::{TempConcurrencyRecorder, TempFailureController, WaitRecorder};
+use crate::test_support::{
+    HeavyIoRecorder, TempConcurrencyRecorder, TempFailureController, WaitRecorder,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct CacheDeps {
@@ -12,6 +14,8 @@ pub(crate) struct CacheDeps {
     waits: WaitRecorder,
     #[cfg(any(test, feature = "test-hooks"))]
     temp_concurrency: TempConcurrencyRecorder,
+    #[cfg(any(test, feature = "test-hooks"))]
+    heavy_io: HeavyIoRecorder,
 }
 
 impl CacheDeps {
@@ -24,6 +28,8 @@ impl CacheDeps {
             waits: WaitRecorder::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             temp_concurrency: TempConcurrencyRecorder::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            heavy_io: HeavyIoRecorder::default(),
         }
     }
 
@@ -60,5 +66,10 @@ impl CacheDeps {
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn temp_concurrency(&self) -> &TempConcurrencyRecorder {
         &self.temp_concurrency
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn heavy_io(&self) -> &HeavyIoRecorder {
+        &self.heavy_io
     }
 }

@@ -24,7 +24,7 @@ use crate::temp::TempStore;
 use crate::test_support::{
     ActiveTempOpSnapshot, CacheSnapshot, HookPoint, PreWriteSnapshot as DebugPreWriteSnapshot,
     SpilledDirtySnapshot, TempConcurrencySnapshot, TempFailureController, TempIoLogEntry,
-    TempIoStats, TestHooks, WaitStatsSnapshot,
+    TempIoStats, TestHooks, WaitStatsSnapshot, HeavyIoStatsSnapshot,
 };
 use crate::touched::TouchedLayout;
 use crate::{AtIo, CacheConfig, CacheError};
@@ -113,6 +113,8 @@ impl<R: AtIo + 'static> Cache<R> {
             deps.hooks().clone(),
             #[cfg(any(test, feature = "test-hooks"))]
             deps.temp_concurrency().clone(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            deps.heavy_io().clone(),
         );
         Ok(Self {
             deps,
@@ -275,6 +277,11 @@ impl<R: AtIo + 'static> Cache<R> {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn temp_concurrency_snapshot(&self) -> TempConcurrencySnapshot {
         self.deps.temp_concurrency().snapshot()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn heavy_io_stats_snapshot(&self) -> HeavyIoStatsSnapshot {
+        self.deps.heavy_io().snapshot()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
