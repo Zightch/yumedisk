@@ -30,15 +30,15 @@
 
 ```text
 cache/src/
-  block/
+  touched/
   resident/
   temp/
   cache/
 ```
 
-其中 `block / resident / temp` 三个底层能力相对清晰：
+其中 `touched / resident / temp` 三个底层能力相对清晰：
 
-- `block` 负责 touched block 计算、块布局、块内裁切和 patch 辅助。
+- `touched` 负责 touched block 计算、块布局、块内裁切和 patch 辅助。
 - `resident` 负责 resident block、`2Q`、dirty ranges、pending patches、loading/ready。
 - `temp` 负责 `file / memory` backend 的 `write/read/remove`。
 
@@ -77,9 +77,11 @@ cache/src/
 
 ### 1. 底层能力内部拆分与边界 API
 
-#### 1.1 `touched block`
+#### 1.1 `touched`
 
-当前 `block/` 继续作为底层最小能力，不上升为运行时状态层。
+当前 touched block 计算应收成 `touched/` 底层最小能力，不上升为运行时状态层。
+
+这里使用 `touched/` 而不是 `block/`，是为了避免把它误解成“缓存块定义”或“resident block 定义”。这层实际负责的是一次请求触达哪些逻辑块，以及每个触达块内的偏移映射。
 
 需要明确的边界：
 
@@ -89,12 +91,12 @@ cache/src/
 
 允许 API：
 
-- `BlockLayout::touched_blocks(...)`
-- `BlockLayout::block_base(...)`
-- `TouchedBlock::block_range(...)`
-- `TouchedBlock::buffer_range(...)`
-- `TouchedBlock::copy_from_block(...)`
-- `TouchedBlock::patch_into_block(...)`
+- 当前代码中的 `BlockLayout::touched_blocks(...)`
+- 当前代码中的 `BlockLayout::block_base(...)`
+- 当前代码中的 `TouchedBlock::block_range(...)`
+- 当前代码中的 `TouchedBlock::buffer_range(...)`
+- 当前代码中的 `TouchedBlock::copy_from_block(...)`
+- 当前代码中的 `TouchedBlock::patch_into_block(...)`
 
 禁止职责：
 
@@ -510,7 +512,7 @@ temp backend 保持内部能力，不对 crate 外公开业务状态。
 
 必须拆清三层：
 
-- 底层最小能力：`block / resident / temp`
+- 底层最小能力：`touched / resident / temp`
 - 中间状态、协作与适配：`cache/state`
 - 上层编排管理：`cache/orchestration`
 
@@ -530,7 +532,7 @@ cache/src/cache/
 依赖方向固定：
 
 ```text
-block/resident/temp
+touched/resident/temp
   <- cache/state
   <- cache/orchestration
   <- cache/mod.rs

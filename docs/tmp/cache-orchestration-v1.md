@@ -51,7 +51,7 @@
 
 ### 1. 当前已有的相对干净边界
 
-- `block/`
+- `touched/`
   - 只负责 touched block 计算、块布局、裁切和覆盖辅助
 - `resident/`
   - 只负责 resident block 存储、`2Q`、dirty ranges、pending patches
@@ -59,6 +59,8 @@
   - 只负责 backend 级 `write/read/remove`
 
 这三层本身并没有直接彼此互调很多跨层语义。
+
+这里使用 `touched/`，是为了明确它只表达一次请求触达哪些逻辑块，不表达缓存块自身的生命周期定义。
 
 ### 2. 当前真正混杂的位置
 
@@ -170,14 +172,14 @@
 
 ```text
 cache/src/
-  block/
+  touched/
   resident/
   temp/
 ```
 
 职责固定为：
 
-- `block/`
+- `touched/`
   - touched block
   - block layout
   - block 内 copy / patch 辅助
@@ -515,7 +517,7 @@ cache/src/cache/
 
 1. 底层最小能力
 
-- `block/`
+- `touched/`
 - `resident/`
 - `temp/`
 
@@ -533,7 +535,7 @@ cache/src/cache/
 依赖方向固定为：
 
 ```text
-block/resident/temp
+touched/resident/temp
   <- state
   <- orchestration
   <- cache mod
@@ -547,7 +549,7 @@ block/resident/temp
 
 ```text
 cache/src/
-  block/
+  touched/
   resident/
   temp/
   cache/
