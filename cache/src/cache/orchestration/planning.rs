@@ -1,7 +1,7 @@
 use super::super::Cache;
 use super::super::state::{
-    CacheRuntimeState, PrepareInsertResult, ReadBlockAction, TempOpKind, TempWriteReservation,
-    WaitReason, WriteBlockAction,
+    CacheRuntimeState, PrepareInsertResult, ReadBlockAction, TempWriteReservation, WaitReason,
+    WriteBlockAction,
 };
 use super::transitions;
 use crate::resident::{LoadState, QueueRef};
@@ -205,11 +205,7 @@ impl<R: AtIo + 'static> Cache<R> {
                 )?;
                 entry.data.to_vec()
             };
-            let replaced = state
-                .temp_catalog
-                .active_temp_ops
-                .insert(victim_block_index, TempOpKind::SnapshotWrite);
-            debug_assert!(replaced.is_none());
+            state.reserve_snapshot_temp_write(victim_block_index);
             #[cfg(any(test, feature = "test-hooks"))]
             {
                 self.deps
@@ -237,10 +233,7 @@ impl<R: AtIo + 'static> Cache<R> {
         state: &CacheRuntimeState,
         block_index: u64,
     ) -> bool {
-        matches!(
-            state.temp_catalog.active_temp_ops.get(&block_index),
-            Some(TempOpKind::SnapshotWrite)
-        )
+        state.has_snapshot_temp_write(block_index)
     }
 
     fn try_begin_temp_read(

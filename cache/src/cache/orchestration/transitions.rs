@@ -1,7 +1,5 @@
 use super::super::Cache;
-use super::super::state::{
-    CacheRuntimeState, ResidentTemp, SpilledDirty, TempLifecycle, TempOpKind, TempWriteReservation,
-};
+use super::super::state::{CacheRuntimeState, TempOpKind, TempWriteReservation};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{HookPoint, TempConcurrencyRecorder};
 use crate::{AtIo, CacheError};
@@ -49,26 +47,7 @@ pub(super) fn spill_resident_temp_victim(
             .ok_or(CacheError::InvariantViolation(
                 "resident temp-backed victim missing during spill eviction",
             ))?;
-    let removed_temp = state.temp_catalog.resident_temp.remove(&block_index);
-    debug_assert_eq!(
-        removed_temp,
-        Some(ResidentTemp {
-            lifecycle: TempLifecycle::Alive
-        })
-    );
-    let replaced = state.temp_catalog.spilled_dirty.insert(
-        block_index,
-        SpilledDirty {
-            valid_len: evicted.entry.state.valid_len,
-            lifecycle: TempLifecycle::Alive,
-            reader_count: 0,
-        },
-    );
-    if replaced.is_some() {
-        return Err(CacheError::InvariantViolation(
-            "spilled dirty block already exists during spill eviction",
-        ));
-    }
+    state.spill_resident_temp(block_index, evicted.entry.state.valid_len)?;
 
     Ok(())
 }
@@ -90,19 +69,10 @@ pub(super) fn finish_worker_snapshot_temp_write(
     write_succeeded: bool,
     #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
 ) -> Result<(), CacheError> {
-    let removed = state
-        .temp_catalog
-        .active_temp_ops
-        .remove(&reservation.block_index);
-    debug_assert_eq!(removed, Some(TempOpKind::SnapshotWrite));
+    state.finish_temp_op(reservation.block_index, TempOpKind::SnapshotWrite);
     if write_succeeded {
         state.resident.clear_dirty_ranges(reservation.block_index)?;
-        state.temp_catalog.resident_temp.insert(
-            reservation.block_index,
-            super::super::state::ResidentTemp {
-                lifecycle: TempLifecycle::Alive,
-            },
-        );
+        state.install_resident_temp(reservation.block_index);
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -116,23 +86,8 @@ pub(super) fn finish_temp_flush_read_failure(
     block_index: u64,
     #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
 ) -> Result<(), CacheError> {
-    let removed = state.temp_catalog.active_temp_ops.remove(&block_index);
-    debug_assert_eq!(removed, Some(TempOpKind::Flush));
-    let removed_spilled = state
-        .temp_catalog
-        .spilled_dirty
-        .remove(&block_index)
-        .is_some();
-    let removed_resident = state
-        .temp_catalog
-        .resident_temp
-        .remove(&block_index)
-        .is_some();
-    if !removed_spilled && !removed_resident {
-        return Err(CacheError::InvariantViolation(
-            "temp read failed for block missing from resident_temp and spilled tables",
-        ));
-    }
+    state.finish_temp_op(block_index, TempOpKind::Flush);
+    state.remove_temp_after_read_failure(block_index)?;
 
     #[cfg(any(test, feature = "test-hooks"))]
     record_temp_completion(state, temp_concurrency, TempOpKind::Flush);
@@ -146,8 +101,7 @@ pub(super) fn finish_temp_flush_write(
     write_succeeded: bool,
     #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
 ) -> Result<(), CacheError> {
-    let removed = state.temp_catalog.active_temp_ops.remove(&block_index);
-    debug_assert_eq!(removed, Some(TempOpKind::Flush));
+    state.finish_temp_op(block_index, TempOpKind::Flush);
     if write_succeeded {
         state.retire_temp_after_flush_success(block_index)?;
     }
@@ -164,8 +118,7 @@ pub(super) fn finish_temp_delete(
     delete_succeeded: bool,
     #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
 ) -> Result<(), CacheError> {
-    let removed = state.temp_catalog.active_temp_ops.remove(&block_index);
-    debug_assert_eq!(removed, Some(TempOpKind::Delete));
+    state.finish_temp_op(block_index, TempOpKind::Delete);
     if delete_succeeded {
         state.remove_retired_temp(block_index)?;
     }
@@ -202,11 +155,7 @@ impl<R: AtIo + 'static> Cache<R> {
         reservation: &TempWriteReservation,
         write_succeeded: bool,
     ) -> Result<(), CacheError> {
-        let removed = state
-            .temp_catalog
-            .active_temp_ops
-            .remove(&reservation.block_index);
-        debug_assert_eq!(removed, Some(TempOpKind::SnapshotWrite));
+        state.finish_temp_op(reservation.block_index, TempOpKind::SnapshotWrite);
         if !write_succeeded {
             #[cfg(any(test, feature = "test-hooks"))]
             {
@@ -226,28 +175,8 @@ impl<R: AtIo + 'static> Cache<R> {
         let evicted = state.resident.evict_block(reservation.block_index)?.ok_or(
             CacheError::InvariantViolation("resident dirty victim missing during spill finalize"),
         )?;
-        let _ = state
-            .temp_catalog
-            .resident_temp
-            .remove(&reservation.block_index);
-        if !state.can_reuse_retired_spilled_dirty(reservation.block_index) {
-            return Err(CacheError::InvariantViolation(
-                "spilled dirty block already exists during spill finalize",
-            ));
-        }
-        let replaced = state.temp_catalog.spilled_dirty.insert(
-            reservation.block_index,
-            SpilledDirty {
-                valid_len: evicted.entry.state.valid_len,
-                lifecycle: TempLifecycle::Alive,
-                reader_count: 0,
-            },
-        );
-        if replaced.is_some_and(|previous| previous.lifecycle == TempLifecycle::Alive) {
-            return Err(CacheError::InvariantViolation(
-                "spilled dirty block already exists during spill finalize",
-            ));
-        }
+        state
+            .finish_dirty_victim_snapshot(reservation.block_index, evicted.entry.state.valid_len)?;
 
         #[cfg(any(test, feature = "test-hooks"))]
         {

@@ -36,7 +36,7 @@ impl CacheRuntimeState {
     pub(super) fn activity_snapshot(&self) -> CacheActivitySnapshot {
         CacheActivitySnapshot {
             dirty_block_count: self.resident.dirty_block_count() + self.temp_live_count(),
-            active_temp_op_count: self.temp_catalog.active_temp_ops.len(),
+            active_temp_op_count: self.temp_catalog.active_op_count(),
         }
     }
 
@@ -54,6 +54,60 @@ impl CacheRuntimeState {
 
     pub(super) fn has_snapshot_temp_write(&self, block_index: u64) -> bool {
         self.temp_catalog.has_snapshot_write(block_index)
+    }
+
+    pub(super) fn reserve_snapshot_temp_write(&mut self, block_index: u64) {
+        self.temp_catalog.reserve_snapshot_write(block_index);
+    }
+
+    pub(super) fn reserve_temp_flush(&mut self, block_index: u64) {
+        self.temp_catalog.reserve_flush(block_index);
+    }
+
+    pub(super) fn reserve_temp_delete(&mut self, block_index: u64) {
+        self.temp_catalog.reserve_delete(block_index);
+    }
+
+    pub(super) fn finish_temp_op(&mut self, block_index: u64, expected: TempOpKind) {
+        self.temp_catalog.finish_op(block_index, expected);
+    }
+
+    pub(super) fn select_alive_temp_for_flush(&self) -> Option<u64> {
+        self.temp_catalog.select_alive_temp_for_flush()
+    }
+
+    pub(super) fn select_retired_temp_for_delete(&self) -> Option<u64> {
+        self.temp_catalog.select_retired_temp_for_delete()
+    }
+
+    pub(super) fn install_resident_temp(&mut self, block_index: u64) {
+        self.temp_catalog.install_resident_temp(block_index);
+    }
+
+    pub(super) fn spill_resident_temp(
+        &mut self,
+        block_index: u64,
+        valid_len: usize,
+    ) -> Result<(), CacheError> {
+        self.temp_catalog
+            .spill_resident_temp(block_index, valid_len)
+    }
+
+    pub(super) fn remove_temp_after_read_failure(
+        &mut self,
+        block_index: u64,
+    ) -> Result<(), CacheError> {
+        self.temp_catalog
+            .remove_temp_after_read_failure(block_index)
+    }
+
+    pub(super) fn finish_dirty_victim_snapshot(
+        &mut self,
+        block_index: u64,
+        valid_len: usize,
+    ) -> Result<(), CacheError> {
+        self.temp_catalog
+            .finish_dirty_victim_snapshot(block_index, valid_len)
     }
 
     pub(super) fn has_resident_temp(&self, block_index: u64) -> bool {

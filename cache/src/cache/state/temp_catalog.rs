@@ -80,6 +80,144 @@ impl TempCatalog {
             .is_some_and(|kind| matches!(kind, TempOpKind::SnapshotWrite))
     }
 
+    pub(super) fn active_op_count(&self) -> usize {
+        self.active_temp_ops.len()
+    }
+
+    pub(super) fn reserve_snapshot_write(&mut self, block_index: u64) {
+        let replaced = self
+            .active_temp_ops
+            .insert(block_index, TempOpKind::SnapshotWrite);
+        debug_assert!(replaced.is_none());
+    }
+
+    pub(super) fn reserve_flush(&mut self, block_index: u64) {
+        let replaced = self.active_temp_ops.insert(block_index, TempOpKind::Flush);
+        debug_assert!(replaced.is_none());
+    }
+
+    pub(super) fn reserve_delete(&mut self, block_index: u64) {
+        let replaced = self.active_temp_ops.insert(block_index, TempOpKind::Delete);
+        debug_assert!(replaced.is_none());
+    }
+
+    pub(super) fn finish_op(&mut self, block_index: u64, expected: TempOpKind) {
+        let removed = self.active_temp_ops.remove(&block_index);
+        debug_assert_eq!(removed, Some(expected));
+    }
+
+    pub(super) fn select_alive_temp_for_flush(&self) -> Option<u64> {
+        let spilled_block_index = self
+            .spilled_dirty
+            .iter()
+            .filter(|(block_index, spilled)| {
+                spilled.lifecycle == TempLifecycle::Alive && !self.has_any_op(**block_index)
+            })
+            .map(|(block_index, _)| *block_index)
+            .min();
+        if spilled_block_index.is_some() {
+            return spilled_block_index;
+        }
+
+        self.resident_temp
+            .iter()
+            .filter(|(block_index, temp)| {
+                temp.lifecycle == TempLifecycle::Alive && !self.has_any_op(**block_index)
+            })
+            .map(|(block_index, _)| *block_index)
+            .min()
+    }
+
+    pub(super) fn select_retired_temp_for_delete(&self) -> Option<u64> {
+        self.spilled_dirty
+            .keys()
+            .chain(self.resident_temp.keys())
+            .copied()
+            .filter(|block_index| self.can_delete_temp(*block_index))
+            .min()
+    }
+
+    pub(super) fn install_resident_temp(&mut self, block_index: u64) {
+        self.resident_temp.insert(
+            block_index,
+            ResidentTemp {
+                lifecycle: TempLifecycle::Alive,
+            },
+        );
+    }
+
+    pub(super) fn spill_resident_temp(
+        &mut self,
+        block_index: u64,
+        valid_len: usize,
+    ) -> Result<(), CacheError> {
+        let removed_temp = self.resident_temp.remove(&block_index);
+        debug_assert_eq!(
+            removed_temp,
+            Some(ResidentTemp {
+                lifecycle: TempLifecycle::Alive
+            })
+        );
+        let replaced = self.spilled_dirty.insert(
+            block_index,
+            SpilledDirty {
+                valid_len,
+                lifecycle: TempLifecycle::Alive,
+                reader_count: 0,
+            },
+        );
+        if replaced.is_some() {
+            return Err(CacheError::InvariantViolation(
+                "spilled dirty block already exists during spill eviction",
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn remove_temp_after_read_failure(
+        &mut self,
+        block_index: u64,
+    ) -> Result<(), CacheError> {
+        let removed_spilled = self.spilled_dirty.remove(&block_index).is_some();
+        let removed_resident = self.resident_temp.remove(&block_index).is_some();
+        if !removed_spilled && !removed_resident {
+            return Err(CacheError::InvariantViolation(
+                "temp read failed for block missing from resident_temp and spilled tables",
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn finish_dirty_victim_snapshot(
+        &mut self,
+        block_index: u64,
+        valid_len: usize,
+    ) -> Result<(), CacheError> {
+        let _ = self.resident_temp.remove(&block_index);
+        if !self.can_reuse_retired_spilled_dirty(block_index) {
+            return Err(CacheError::InvariantViolation(
+                "spilled dirty block already exists during spill finalize",
+            ));
+        }
+        let replaced = self.spilled_dirty.insert(
+            block_index,
+            SpilledDirty {
+                valid_len,
+                lifecycle: TempLifecycle::Alive,
+                reader_count: 0,
+            },
+        );
+        if replaced.is_some_and(|previous| previous.lifecycle == TempLifecycle::Alive) {
+            return Err(CacheError::InvariantViolation(
+                "spilled dirty block already exists during spill finalize",
+            ));
+        }
+
+        Ok(())
+    }
+
     pub(super) fn has_resident_temp(&self, block_index: u64) -> bool {
         self.resident_temp
             .get(&block_index)

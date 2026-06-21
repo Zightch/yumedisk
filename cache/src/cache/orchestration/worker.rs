@@ -2,9 +2,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use super::super::Cache;
-use super::super::state::{
-    CacheRuntimeState, ResidentTemp, TempLifecycle, TempOpKind, TempWriteReservation, WorkerAction,
-};
+use super::super::state::{CacheRuntimeState, TempOpKind, TempWriteReservation, WorkerAction};
 use super::transitions;
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -179,52 +177,8 @@ impl<R: AtIo + 'static> Cache<R> {
             return Ok(None);
         }
 
-        let spilled_block_index = state
-            .temp_catalog
-            .spilled_dirty
-            .keys()
-            .copied()
-            .filter(|block_index| !state.has_any_temp_op(*block_index))
-            .filter(|block_index| {
-                state
-                    .temp_catalog
-                    .spilled_dirty
-                    .get(block_index)
-                    .is_some_and(|spilled| spilled.lifecycle == TempLifecycle::Alive)
-            })
-            .min();
-        if let Some(block_index) = spilled_block_index {
-            let replaced = state
-                .temp_catalog
-                .active_temp_ops
-                .insert(block_index, TempOpKind::Flush);
-            debug_assert!(replaced.is_none());
-            return Ok(Some(WorkerAction::FlushTemp {
-                block_index,
-                block_base: layout.block_base(block_index)?,
-            }));
-        }
-
-        let resident_block_index = state
-            .temp_catalog
-            .resident_temp
-            .keys()
-            .copied()
-            .filter(|block_index| !state.has_any_temp_op(*block_index))
-            .filter(|block_index| {
-                state
-                    .temp_catalog
-                    .resident_temp
-                    .get(block_index)
-                    .is_some_and(|temp| temp.lifecycle == TempLifecycle::Alive)
-            })
-            .min();
-        if let Some(block_index) = resident_block_index {
-            let replaced = state
-                .temp_catalog
-                .active_temp_ops
-                .insert(block_index, TempOpKind::Flush);
-            debug_assert!(replaced.is_none());
+        if let Some(block_index) = state.select_alive_temp_for_flush() {
+            state.reserve_temp_flush(block_index);
             return Ok(Some(WorkerAction::FlushTemp {
                 block_index,
                 block_base: layout.block_base(block_index)?,
@@ -235,19 +189,8 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     fn select_retired_temp_delete(state: &mut CacheRuntimeState) -> Option<WorkerAction> {
-        let block_index = state
-            .temp_catalog
-            .spilled_dirty
-            .keys()
-            .chain(state.temp_catalog.resident_temp.keys())
-            .copied()
-            .filter(|block_index| state.can_delete_temp(*block_index))
-            .min()?;
-        let replaced = state
-            .temp_catalog
-            .active_temp_ops
-            .insert(block_index, TempOpKind::Delete);
-        debug_assert!(replaced.is_none());
+        let block_index = state.select_retired_temp_for_delete()?;
+        state.reserve_temp_delete(block_index);
         Some(WorkerAction::DeleteTemp { block_index })
     }
 
@@ -280,11 +223,7 @@ impl<R: AtIo + 'static> Cache<R> {
                 ))?;
             entry.data.to_vec()
         };
-        let replaced = state
-            .temp_catalog
-            .active_temp_ops
-            .insert(block_index, TempOpKind::SnapshotWrite);
-        debug_assert!(replaced.is_none());
+        state.reserve_snapshot_temp_write(block_index);
         Ok(Some(WorkerAction::SnapshotTempWrite(
             TempWriteReservation { block_index, data },
         )))
@@ -311,21 +250,12 @@ impl<R: AtIo + 'static> Cache<R> {
             None => return Ok(false),
         };
         let write_result = temp.write_block(reservation.block_index, &reservation.data);
-        let removed = state
-            .temp_catalog
-            .active_temp_ops
-            .remove(&reservation.block_index);
-        debug_assert_eq!(removed, Some(TempOpKind::SnapshotWrite));
+        state.finish_temp_op(reservation.block_index, TempOpKind::SnapshotWrite);
         if write_result.is_err() {
             return Ok(false);
         }
         state.resident.clear_dirty_ranges(reservation.block_index)?;
-        state.temp_catalog.resident_temp.insert(
-            reservation.block_index,
-            ResidentTemp {
-                lifecycle: TempLifecycle::Alive,
-            },
-        );
+        state.install_resident_temp(reservation.block_index);
         Ok(true)
     }
 
