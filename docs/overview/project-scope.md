@@ -25,7 +25,7 @@ YumeDisk 要实现一个由用户态宿主主导的数据盘型虚拟磁盘系�
 
 其中 `mkfs/` 是独立的离线镜像格式化工具，不参与运行期 `YumeDiskKMDF -> YumeDiskSCSI -> AppKernel` 会话链路。
 
-正式文档只使用当前组件名，不再引用已废弃的 dev 项目名或旧宿主目录。
+正式文档只使用当前组件名和当前目录结构。
 
 最终目标不是传统内核自包含 ramdisk，而是 App-owned media 架构：
 
