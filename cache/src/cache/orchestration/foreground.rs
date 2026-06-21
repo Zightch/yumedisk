@@ -4,12 +4,13 @@ use std::time::Instant;
 
 use super::super::Cache;
 use super::super::state::{
-    CacheState, PrepareInsertResult, ReadBlockAction, WaitReason, WriteBlockAction,
+    CacheRuntimeState, PrepareInsertResult, ReadBlockAction, WaitReason, WriteBlockAction,
 };
-use crate::block::TouchedBlock;
+use super::transitions;
 use crate::resident::LoadState;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::WaitKind;
+use crate::touched::TouchedBlock;
 use crate::{AtIo, CacheError};
 
 impl<R: AtIo + 'static> Cache<R> {
@@ -71,26 +72,30 @@ impl<R: AtIo + 'static> Cache<R> {
                     let mut state = self.state.lock().unwrap();
                     match read_result {
                         Ok(()) => {
-                            state
-                                .resident
-                                .finish_remote_load(block_index, loaded_block)?;
+                            transitions::finish_remote_load_success(
+                                &mut state,
+                                block_index,
+                                loaded_block,
+                            )?;
                             self.copy_ready_block(&state, touched, buffer)?;
                             drop(state);
                             self.state_changed.notify_all();
                             return Ok(());
                         }
-                        Err(read_error) => match state.resident.abort_remote_load(block_index) {
-                            Ok(()) => {
-                                drop(state);
-                                self.state_changed.notify_all();
-                                return Err(read_error);
+                        Err(read_error) => {
+                            match transitions::finish_remote_load_failure(&mut state, block_index) {
+                                Ok(()) => {
+                                    drop(state);
+                                    self.state_changed.notify_all();
+                                    return Err(read_error);
+                                }
+                                Err(rollback_error) => {
+                                    drop(state);
+                                    self.state_changed.notify_all();
+                                    return Err(rollback_error);
+                                }
                             }
-                            Err(rollback_error) => {
-                                drop(state);
-                                self.state_changed.notify_all();
-                                return Err(rollback_error);
-                            }
-                        },
+                        }
                     }
                 }
                 ReadBlockAction::LoadTemp { block_index } => {
@@ -178,25 +183,29 @@ impl<R: AtIo + 'static> Cache<R> {
                     let mut state = self.state.lock().unwrap();
                     match read_result {
                         Ok(()) => {
-                            state
-                                .resident
-                                .finish_remote_load(block_index, loaded_block)?;
+                            transitions::finish_remote_load_success(
+                                &mut state,
+                                block_index,
+                                loaded_block,
+                            )?;
                             drop(state);
                             self.state_changed.notify_all();
                             return Ok(());
                         }
-                        Err(read_error) => match state.resident.abort_remote_load(block_index) {
-                            Ok(()) => {
-                                drop(state);
-                                self.state_changed.notify_all();
-                                return Err(read_error);
+                        Err(read_error) => {
+                            match transitions::finish_remote_load_failure(&mut state, block_index) {
+                                Ok(()) => {
+                                    drop(state);
+                                    self.state_changed.notify_all();
+                                    return Err(read_error);
+                                }
+                                Err(rollback_error) => {
+                                    drop(state);
+                                    self.state_changed.notify_all();
+                                    return Err(rollback_error);
+                                }
                             }
-                            Err(rollback_error) => {
-                                drop(state);
-                                self.state_changed.notify_all();
-                                return Err(rollback_error);
-                            }
-                        },
+                        }
                     }
                 }
                 WriteBlockAction::LoadTempForInstall { block_index } => {
@@ -287,19 +296,14 @@ impl<R: AtIo + 'static> Cache<R> {
 
             match self.prepare_resident_slot_for_insert(&mut state)? {
                 PrepareInsertResult::Reserved => {
-                    let inserted = state.resident.insert_ready(
+                    transitions::install_temp_block_to_resident(
+                        &mut state,
                         block_index,
                         loaded_block.take().ok_or(CacheError::InvariantViolation(
                             "temp install buffer missing before resident insert",
                         ))?,
                         valid_len,
                     )?;
-                    if inserted.evicted.is_some() {
-                        return Err(CacheError::InvariantViolation(
-                            "temp install unexpectedly evicted resident block after reservation",
-                        ));
-                    }
-                    state.move_spilled_dirty_to_resident_temp(block_index)?;
                 }
                 PrepareInsertResult::WriteDirtyVictimSnapshot(reservation) => {
                     Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
@@ -338,7 +342,7 @@ impl<R: AtIo + 'static> Cache<R> {
 
     fn wait_for_state_change(
         &self,
-        mut state: MutexGuard<'_, CacheState>,
+        mut state: MutexGuard<'_, CacheRuntimeState>,
         waiting_for_temp_slot: &mut bool,
         reason: WaitReason,
     ) -> Result<(), CacheError> {
@@ -374,7 +378,7 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     fn release_foreground_dirty_waiter(
-        state: &mut CacheState,
+        state: &mut CacheRuntimeState,
         waiting_for_temp_slot: &mut bool,
     ) -> Result<(), CacheError> {
         if !*waiting_for_temp_slot {

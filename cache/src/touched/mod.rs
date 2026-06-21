@@ -3,7 +3,7 @@ use std::ops::Range;
 use crate::CacheError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BlockLayout {
+pub(crate) struct TouchedLayout {
     block_size_bytes: u32,
 }
 
@@ -17,7 +17,7 @@ pub(crate) struct TouchedBlock {
     pub(crate) valid_len: usize,
 }
 
-impl BlockLayout {
+impl TouchedLayout {
     pub(crate) fn new(block_size_bytes: u32) -> Result<Self, CacheError> {
         if block_size_bytes == 0 {
             return Err(CacheError::InvalidConfig(
@@ -189,18 +189,18 @@ impl TouchedBlock {
 
 #[cfg(test)]
 mod tests {
-    use super::BlockLayout;
+    use super::TouchedLayout;
     use crate::CacheError;
 
     #[test]
     fn touched_blocks_returns_empty_for_zero_length_request() {
-        let layout = BlockLayout::new(32).unwrap();
+        let layout = TouchedLayout::new(32).unwrap();
         assert_eq!(layout.touched_blocks(7, 0).unwrap(), Vec::new());
     }
 
     #[test]
     fn touched_blocks_maps_single_block_request() {
-        let layout = BlockLayout::new(32).unwrap();
+        let layout = TouchedLayout::new(32).unwrap();
         let blocks = layout.touched_blocks(5, 7).unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].block_index, 0);
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn touched_blocks_maps_cross_block_request_in_order() {
-        let layout = BlockLayout::new(32).unwrap();
+        let layout = TouchedLayout::new(32).unwrap();
         let blocks = layout.touched_blocks(28, 40).unwrap();
         assert_eq!(blocks.len(), 3);
 
@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn touched_blocks_rejects_overflowing_request_end() {
-        let layout = BlockLayout::new(32).unwrap();
+        let layout = TouchedLayout::new(32).unwrap();
         let error = layout.touched_blocks(u64::MAX - 3, 8).unwrap_err();
         assert_eq!(
             error,
@@ -250,7 +250,7 @@ mod tests {
 
     #[test]
     fn touched_block_copy_from_block_uses_mapped_ranges() {
-        let layout = BlockLayout::new(16).unwrap();
+        let layout = TouchedLayout::new(16).unwrap();
         let block = (0u8..16).collect::<Vec<_>>();
         let mut buffer = [0u8; 10];
         let touched = layout.touched_blocks(3, 10).unwrap();
@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn touched_block_patch_into_block_uses_mapped_ranges() {
-        let layout = BlockLayout::new(16).unwrap();
+        let layout = TouchedLayout::new(16).unwrap();
         let mut block = [0u8; 16];
         let data = [9u8, 8, 7, 6, 5];
         let touched = layout.touched_blocks(6, data.len()).unwrap();

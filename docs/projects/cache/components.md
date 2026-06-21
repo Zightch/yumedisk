@@ -108,7 +108,7 @@ BackendRust
 `cache/src/cache/` 当前按两层收口：
 
 - `state/`
-  - 承载 `CacheState`
+  - 承载 `CacheRuntimeState`
   - 拆出 `actions`
   - 拆出 `temp_catalog`
   - 拆出 `waiters`

@@ -3,20 +3,20 @@ use std::thread::{self, JoinHandle};
 
 use super::super::Cache;
 use super::super::state::{
-    CacheState, ResidentTemp, TempLifecycle, TempOpKind, TempWriteReservation, WorkerAction,
+    CacheRuntimeState, ResidentTemp, TempLifecycle, TempOpKind, TempWriteReservation, WorkerAction,
 };
 use super::transitions;
-use crate::block::BlockLayout;
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{HookPoint, TempConcurrencyRecorder, TestHooks};
+use crate::touched::TouchedLayout;
 use crate::{AtIo, CacheConfig, CacheError};
 
 impl<R: AtIo + 'static> Cache<R> {
     pub(in crate::cache) fn spawn_flush_workers(
         config: CacheConfig,
-        layout: BlockLayout,
-        state: Arc<Mutex<CacheState>>,
+        layout: TouchedLayout,
+        state: Arc<Mutex<CacheRuntimeState>>,
         state_changed: Arc<Condvar>,
         temp: TempStore,
         right: Arc<R>,
@@ -58,8 +58,8 @@ impl<R: AtIo + 'static> Cache<R> {
 
     fn run_flush_worker(
         config: CacheConfig,
-        layout: BlockLayout,
-        state: Arc<Mutex<CacheState>>,
+        layout: TouchedLayout,
+        state: Arc<Mutex<CacheRuntimeState>>,
         state_changed: Arc<Condvar>,
         temp: TempStore,
         right: Arc<R>,
@@ -152,8 +152,8 @@ impl<R: AtIo + 'static> Cache<R> {
     }
     fn select_worker_action(
         config: &CacheConfig,
-        layout: &BlockLayout,
-        state: &mut CacheState,
+        layout: &TouchedLayout,
+        state: &mut CacheRuntimeState,
     ) -> Result<Option<WorkerAction>, CacheError> {
         if state.temp_in_flight_count() >= config.temp_slots {
             return Ok(None);
@@ -172,8 +172,8 @@ impl<R: AtIo + 'static> Cache<R> {
 
     fn select_existing_temp_flush(
         config: &CacheConfig,
-        layout: &BlockLayout,
-        state: &mut CacheState,
+        layout: &TouchedLayout,
+        state: &mut CacheRuntimeState,
     ) -> Result<Option<WorkerAction>, CacheError> {
         if state.temp_in_flight_count() >= config.temp_slots {
             return Ok(None);
@@ -234,7 +234,7 @@ impl<R: AtIo + 'static> Cache<R> {
         Ok(None)
     }
 
-    fn select_retired_temp_delete(state: &mut CacheState) -> Option<WorkerAction> {
+    fn select_retired_temp_delete(state: &mut CacheRuntimeState) -> Option<WorkerAction> {
         let block_index = state
             .temp_catalog
             .spilled_dirty
@@ -253,7 +253,7 @@ impl<R: AtIo + 'static> Cache<R> {
 
     fn reserve_snapshot_temp_write(
         config: &CacheConfig,
-        state: &mut CacheState,
+        state: &mut CacheRuntimeState,
     ) -> Result<Option<WorkerAction>, CacheError> {
         if state.has_foreground_dirty_eviction_waiters() {
             return Ok(None);
@@ -293,7 +293,7 @@ impl<R: AtIo + 'static> Cache<R> {
     #[cfg(test)]
     pub(in crate::cache) fn create_snapshot_temp_locked(
         config: &CacheConfig,
-        state: &mut CacheState,
+        state: &mut CacheRuntimeState,
         temp: &TempStore,
     ) -> Result<bool, CacheError> {
         let reservation = match Self::reserve_snapshot_temp_write(config, state)? {
@@ -330,7 +330,7 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     fn write_snapshot_temp(
-        state: &Arc<Mutex<CacheState>>,
+        state: &Arc<Mutex<CacheRuntimeState>>,
         state_changed: &Arc<Condvar>,
         temp: &TempStore,
         reservation: TempWriteReservation,
@@ -353,8 +353,8 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     fn flush_active_temp(
-        layout: &BlockLayout,
-        state: &Arc<Mutex<CacheState>>,
+        layout: &TouchedLayout,
+        state: &Arc<Mutex<CacheRuntimeState>>,
         state_changed: &Arc<Condvar>,
         temp: &TempStore,
         right: &R,
@@ -409,7 +409,7 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     fn delete_retired_temp(
-        state: &Arc<Mutex<CacheState>>,
+        state: &Arc<Mutex<CacheRuntimeState>>,
         state_changed: &Arc<Condvar>,
         temp: &TempStore,
         block_index: u64,

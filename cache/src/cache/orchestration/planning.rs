@@ -1,16 +1,17 @@
 use super::super::Cache;
 use super::super::state::{
-    CacheState, PrepareInsertResult, ReadBlockAction, ResidentTemp, SpilledDirty, TempLifecycle,
-    TempOpKind, TempWriteReservation, WaitReason, WriteBlockAction,
+    CacheRuntimeState, PrepareInsertResult, ReadBlockAction, TempOpKind, TempWriteReservation,
+    WaitReason, WriteBlockAction,
 };
-use crate::block::TouchedBlock;
+use super::transitions;
 use crate::resident::{LoadState, QueueRef};
+use crate::touched::TouchedBlock;
 use crate::{AtIo, CacheError};
 
 impl<R: AtIo + 'static> Cache<R> {
     pub(super) fn plan_read_touched_block(
         &self,
-        state: &mut CacheState,
+        state: &mut CacheRuntimeState,
         touched: &TouchedBlock,
         buffer: &mut [u8],
         valid_len: usize,
@@ -46,7 +47,7 @@ impl<R: AtIo + 'static> Cache<R> {
 
     pub(super) fn plan_write_touched_block(
         &self,
-        state: &mut CacheState,
+        state: &mut CacheRuntimeState,
         touched: &TouchedBlock,
         data: &[u8],
         valid_len: usize,
@@ -83,7 +84,7 @@ impl<R: AtIo + 'static> Cache<R> {
 
     fn prepare_read_miss(
         &self,
-        state: &mut CacheState,
+        state: &mut CacheRuntimeState,
         block_index: u64,
         block_base: u64,
         valid_len: usize,
@@ -113,7 +114,7 @@ impl<R: AtIo + 'static> Cache<R> {
 
     fn prepare_write_miss(
         &self,
-        state: &mut CacheState,
+        state: &mut CacheRuntimeState,
         block_index: u64,
         block_base: u64,
         patch_range: std::ops::Range<usize>,
@@ -152,7 +153,7 @@ impl<R: AtIo + 'static> Cache<R> {
 
     pub(super) fn prepare_resident_slot_for_insert(
         &self,
-        state: &mut CacheState,
+        state: &mut CacheRuntimeState,
     ) -> Result<PrepareInsertResult, CacheError> {
         let victim_block_index = match state.resident.select_insert_victim() {
             Some(block_index) => block_index,
@@ -226,43 +227,27 @@ impl<R: AtIo + 'static> Cache<R> {
             ));
         }
 
-        let evicted = state.resident.evict_block(victim_block_index)?.ok_or(
-            CacheError::InvariantViolation(
-                "resident temp-backed victim missing during spill eviction",
-            ),
-        )?;
-        let removed_temp = state.temp_catalog.resident_temp.remove(&victim_block_index);
-        debug_assert_eq!(
-            removed_temp,
-            Some(ResidentTemp {
-                lifecycle: TempLifecycle::Alive
-            })
-        );
-        let replaced = state.temp_catalog.spilled_dirty.insert(
-            victim_block_index,
-            SpilledDirty {
-                valid_len: evicted.entry.state.valid_len,
-                lifecycle: TempLifecycle::Alive,
-                reader_count: 0,
-            },
-        );
-        if replaced.is_some() {
-            return Err(CacheError::InvariantViolation(
-                "spilled dirty block already exists during spill eviction",
-            ));
-        }
+        transitions::spill_resident_temp_victim(state, victim_block_index)?;
 
         Ok(PrepareInsertResult::Reserved)
     }
 
-    fn should_wait_for_resident_temp_op(&self, state: &CacheState, block_index: u64) -> bool {
+    fn should_wait_for_resident_temp_op(
+        &self,
+        state: &CacheRuntimeState,
+        block_index: u64,
+    ) -> bool {
         matches!(
             state.temp_catalog.active_temp_ops.get(&block_index),
             Some(TempOpKind::SnapshotWrite)
         )
     }
 
-    fn try_begin_temp_read(&self, state: &mut CacheState, block_index: u64) -> Option<usize> {
+    fn try_begin_temp_read(
+        &self,
+        state: &mut CacheRuntimeState,
+        block_index: u64,
+    ) -> Option<usize> {
         if state.has_snapshot_temp_write(block_index) {
             return None;
         }
@@ -270,7 +255,11 @@ impl<R: AtIo + 'static> Cache<R> {
         state.try_begin_spilled_dirty_reader(block_index)
     }
 
-    fn try_begin_temp_install(&self, state: &mut CacheState, block_index: u64) -> Option<usize> {
+    fn try_begin_temp_install(
+        &self,
+        state: &mut CacheRuntimeState,
+        block_index: u64,
+    ) -> Option<usize> {
         if state.is_temp_installing(block_index) {
             return None;
         }
@@ -280,7 +269,7 @@ impl<R: AtIo + 'static> Cache<R> {
 
     pub(super) fn record_resident_hit(
         &self,
-        state: &mut CacheState,
+        state: &mut CacheRuntimeState,
         block_index: u64,
     ) -> Result<(), CacheError> {
         let queue_ref = match state.resident.get(block_index) {

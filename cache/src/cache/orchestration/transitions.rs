@@ -1,14 +1,81 @@
 use super::super::Cache;
 use super::super::state::{
-    CacheState, SpilledDirty, TempLifecycle, TempOpKind, TempWriteReservation,
+    CacheRuntimeState, ResidentTemp, SpilledDirty, TempLifecycle, TempOpKind, TempWriteReservation,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{HookPoint, TempConcurrencyRecorder};
 use crate::{AtIo, CacheError};
 
+pub(super) fn finish_remote_load_success(
+    state: &mut CacheRuntimeState,
+    block_index: u64,
+    loaded_block: Vec<u8>,
+) -> Result<(), CacheError> {
+    state.resident.finish_remote_load(block_index, loaded_block)
+}
+
+pub(super) fn finish_remote_load_failure(
+    state: &mut CacheRuntimeState,
+    block_index: u64,
+) -> Result<(), CacheError> {
+    state.resident.abort_remote_load(block_index)
+}
+
+pub(super) fn install_temp_block_to_resident(
+    state: &mut CacheRuntimeState,
+    block_index: u64,
+    loaded_block: Vec<u8>,
+    valid_len: usize,
+) -> Result<(), CacheError> {
+    let inserted = state
+        .resident
+        .insert_ready(block_index, loaded_block, valid_len)?;
+    if inserted.evicted.is_some() {
+        return Err(CacheError::InvariantViolation(
+            "temp install unexpectedly evicted resident block after reservation",
+        ));
+    }
+    state.move_spilled_dirty_to_resident_temp(block_index)
+}
+
+pub(super) fn spill_resident_temp_victim(
+    state: &mut CacheRuntimeState,
+    block_index: u64,
+) -> Result<(), CacheError> {
+    let evicted =
+        state
+            .resident
+            .evict_block(block_index)?
+            .ok_or(CacheError::InvariantViolation(
+                "resident temp-backed victim missing during spill eviction",
+            ))?;
+    let removed_temp = state.temp_catalog.resident_temp.remove(&block_index);
+    debug_assert_eq!(
+        removed_temp,
+        Some(ResidentTemp {
+            lifecycle: TempLifecycle::Alive
+        })
+    );
+    let replaced = state.temp_catalog.spilled_dirty.insert(
+        block_index,
+        SpilledDirty {
+            valid_len: evicted.entry.state.valid_len,
+            lifecycle: TempLifecycle::Alive,
+            reader_count: 0,
+        },
+    );
+    if replaced.is_some() {
+        return Err(CacheError::InvariantViolation(
+            "spilled dirty block already exists during spill eviction",
+        ));
+    }
+
+    Ok(())
+}
+
 #[cfg(any(test, feature = "test-hooks"))]
 fn record_temp_completion(
-    state: &CacheState,
+    state: &CacheRuntimeState,
     temp_concurrency: &TempConcurrencyRecorder,
     kind: TempOpKind,
 ) {
@@ -18,7 +85,7 @@ fn record_temp_completion(
 }
 
 pub(super) fn finish_worker_snapshot_temp_write(
-    state: &mut CacheState,
+    state: &mut CacheRuntimeState,
     reservation: &TempWriteReservation,
     write_succeeded: bool,
     #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
@@ -45,7 +112,7 @@ pub(super) fn finish_worker_snapshot_temp_write(
 }
 
 pub(super) fn finish_temp_flush_read_failure(
-    state: &mut CacheState,
+    state: &mut CacheRuntimeState,
     block_index: u64,
     #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
 ) -> Result<(), CacheError> {
@@ -74,7 +141,7 @@ pub(super) fn finish_temp_flush_read_failure(
 }
 
 pub(super) fn finish_temp_flush_write(
-    state: &mut CacheState,
+    state: &mut CacheRuntimeState,
     block_index: u64,
     write_succeeded: bool,
     #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
@@ -92,7 +159,7 @@ pub(super) fn finish_temp_flush_write(
 }
 
 pub(super) fn finish_temp_delete(
-    state: &mut CacheState,
+    state: &mut CacheRuntimeState,
     block_index: u64,
     delete_succeeded: bool,
     #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
@@ -131,7 +198,7 @@ impl<R: AtIo + 'static> Cache<R> {
 
     pub(super) fn finish_dirty_victim_snapshot(
         &self,
-        state: &mut CacheState,
+        state: &mut CacheRuntimeState,
         reservation: &TempWriteReservation,
         write_succeeded: bool,
     ) -> Result<(), CacheError> {

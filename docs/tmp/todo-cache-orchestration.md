@@ -91,8 +91,8 @@ cache/src/
 
 允许 API：
 
-- 当前代码中的 `BlockLayout::touched_blocks(...)`
-- 当前代码中的 `BlockLayout::block_base(...)`
+- 当前代码中的 `TouchedLayout::touched_blocks(...)`
+- 当前代码中的 `TouchedLayout::block_base(...)`
 - 当前代码中的 `TouchedBlock::block_range(...)`
 - 当前代码中的 `TouchedBlock::buffer_range(...)`
 - 当前代码中的 `TouchedBlock::copy_from_block(...)`

@@ -1,5 +1,4 @@
 mod activity;
-mod block;
 mod cache;
 #[cfg(test)]
 mod cache_p2_tests;
@@ -13,6 +12,7 @@ mod resident;
 mod temp;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_support;
+mod touched;
 
 pub use activity::CacheActivitySnapshot;
 pub use cache::Cache;

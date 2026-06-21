@@ -14,9 +14,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use self::state::CacheState;
+use self::state::CacheRuntimeState;
 use crate::CacheActivitySnapshot;
-use crate::block::BlockLayout;
 use crate::deps::CacheDeps;
 use crate::resident::TwoQueueResident;
 #[cfg(test)]
@@ -26,6 +25,7 @@ use crate::test_support::{
     CacheSnapshot, HookPoint, SpilledDirtySnapshot, TempConcurrencySnapshot, TempFailureController,
     TempIoLogEntry, TempIoStats, TestHooks, WaitStatsSnapshot,
 };
+use crate::touched::TouchedLayout;
 use crate::{AtIo, CacheConfig, CacheError};
 
 pub(crate) const MIN_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(100);
@@ -33,8 +33,8 @@ pub(crate) const MIN_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Debug)]
 pub struct Cache<R> {
     config: CacheConfig,
-    layout: BlockLayout,
-    state: Arc<Mutex<CacheState>>,
+    layout: TouchedLayout,
+    state: Arc<Mutex<CacheRuntimeState>>,
     state_changed: Arc<Condvar>,
     deps: CacheDeps,
     right: Arc<R>,
@@ -78,8 +78,8 @@ impl<R: AtIo + 'static> Cache<R> {
             ));
         }
 
-        let layout = BlockLayout::new(config.block_size_bytes)?;
-        let state = Arc::new(Mutex::new(CacheState::new(TwoQueueResident::new(
+        let layout = TouchedLayout::new(config.block_size_bytes)?;
+        let state = Arc::new(Mutex::new(CacheRuntimeState::new(TwoQueueResident::new(
             config.fifo_capacity_blocks,
             config.lru_capacity_blocks,
             layout.block_size_usize()?,
@@ -152,7 +152,7 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn layout(&self) -> &BlockLayout {
+    pub(crate) fn layout(&self) -> &TouchedLayout {
         &self.layout
     }
 

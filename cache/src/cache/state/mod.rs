@@ -14,7 +14,7 @@ use crate::resident::TwoQueueResident;
 use crate::{CacheActivitySnapshot, CacheError};
 
 #[derive(Debug)]
-pub(super) struct CacheState {
+pub(super) struct CacheRuntimeState {
     pub(super) resident: TwoQueueResident,
     pub(super) temp_catalog: TempCatalog,
     pub(super) waiters: Waiters,
@@ -22,7 +22,7 @@ pub(super) struct CacheState {
     pub(super) stop_requested: bool,
 }
 
-impl CacheState {
+impl CacheRuntimeState {
     pub(super) fn new(resident: TwoQueueResident) -> Self {
         Self {
             resident,

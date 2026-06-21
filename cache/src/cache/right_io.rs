@@ -1,15 +1,15 @@
 use super::Cache;
-use super::state::CacheState;
-use crate::block::TouchedBlock;
+use super::state::CacheRuntimeState;
 use crate::resident::LoadState;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::HookPoint;
+use crate::touched::TouchedBlock;
 use crate::{AtIo, CacheError};
 
 impl<R: AtIo + 'static> Cache<R> {
     pub(super) fn copy_ready_block(
         &self,
-        state: &CacheState,
+        state: &CacheRuntimeState,
         touched: &TouchedBlock,
         buffer: &mut [u8],
     ) -> Result<(), CacheError> {
