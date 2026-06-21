@@ -126,26 +126,22 @@ fn debug_snapshot_reports_resident_state_for_test_build() {
     cache.write_locked(4, &[200, 201]).unwrap();
 
     let snapshot = cache.debug_snapshot();
-    assert_eq!(snapshot.resident.fifo_order, vec![0]);
+    assert!(snapshot.resident.fifo_order.is_empty());
     assert!(snapshot.resident.lru_order.is_empty());
+    assert_eq!(snapshot.pre_write.len(), 1);
     assert!(snapshot.spilled_dirty.is_empty());
     assert!(snapshot.active_temp_ops.is_empty());
     assert!(snapshot.active_temp_blocks.is_empty());
     assert_eq!(snapshot.foreground_dirty_eviction_waiters, 0);
     assert!(!snapshot.stop_requested);
-
-    let block = snapshot
-        .resident
-        .blocks
+    let pre_write = snapshot
+        .pre_write
         .iter()
         .find(|block| block.block_index == 0)
         .unwrap();
-    assert_eq!(block.queue, QueueKindSnapshot::Fifo);
-    assert_eq!(block.load_state, LoadStateSnapshot::Ready);
-    assert_eq!(block.dirty_ranges, vec![4..6]);
-    assert!(!block.has_resident_temp);
-    assert_eq!(block.pending_patch_count, 0);
-    assert_eq!(block.valid_len, 32);
+    assert_eq!(pre_write.valid_len, 32);
+    assert!(!pre_write.is_full_block);
+    assert!(!pre_write.has_reservation);
 }
 
 #[test]
@@ -161,6 +157,7 @@ fn activity_snapshot_reports_dirty_resident_block() {
     let snapshot = cache.activity_snapshot();
     assert_eq!(snapshot.dirty_block_count, 1);
     assert_eq!(snapshot.active_temp_op_count, 0);
+    assert_eq!(snapshot.pre_write_count, 1);
     assert!(snapshot.is_busy());
 }
 
@@ -197,6 +194,7 @@ fn activity_snapshot_counts_temp_backed_dirty_data_and_active_temp_ops() {
     let snapshot = cache.activity_snapshot();
     assert_eq!(snapshot.dirty_block_count, 2);
     assert_eq!(snapshot.active_temp_op_count, 1);
+    assert_eq!(snapshot.pre_write_count, 0);
     assert!(snapshot.is_busy());
 }
 
@@ -211,6 +209,7 @@ fn activity_snapshot_is_idle_when_no_dirty_data_or_temp_ops_exist() {
     let snapshot = cache.activity_snapshot();
     assert_eq!(snapshot.dirty_block_count, 0);
     assert_eq!(snapshot.active_temp_op_count, 0);
+    assert_eq!(snapshot.pre_write_count, 0);
     assert!(!snapshot.is_busy());
 }
 

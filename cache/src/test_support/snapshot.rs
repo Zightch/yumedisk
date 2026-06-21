@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use crate::cache::{TempLifecycle, TempOpKind};
+use crate::pre_write::PreWriteLifecycle;
 use crate::resident::{LoadState, QueueRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,14 +79,43 @@ impl From<TempOpKind> for ActiveTempOpKindSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreWriteLifecycleSnapshot {
+    OpenPartial,
+    FullPendingPromote,
+    ReservedForReadMaterialize,
+    ReservedForTempDrain,
+}
+
+impl From<PreWriteLifecycle> for PreWriteLifecycleSnapshot {
+    fn from(value: PreWriteLifecycle) -> Self {
+        match value {
+            PreWriteLifecycle::OpenPartial => Self::OpenPartial,
+            PreWriteLifecycle::FullPendingPromote => Self::FullPendingPromote,
+            PreWriteLifecycle::ReservedForReadMaterialize => Self::ReservedForReadMaterialize,
+            PreWriteLifecycle::ReservedForTempDrain => Self::ReservedForTempDrain,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveTempOpSnapshot {
     pub block_index: u64,
     pub kind: ActiveTempOpKindSnapshot,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreWriteSnapshot {
+    pub block_index: u64,
+    pub valid_len: usize,
+    pub lifecycle: PreWriteLifecycleSnapshot,
+    pub is_full_block: bool,
+    pub has_reservation: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CacheSnapshot {
     pub resident: ResidentSnapshot,
+    pub pre_write: Vec<PreWriteSnapshot>,
     pub spilled_dirty: Vec<SpilledDirtySnapshot>,
     pub active_temp_ops: Vec<ActiveTempOpSnapshot>,
     pub active_temp_blocks: Vec<u64>,

@@ -136,10 +136,50 @@ fn write_locked_miss_reads_full_block_once_and_patches_resident() {
 }
 
 #[test]
+fn sequential_half_block_writes_fill_pre_write_without_first_remote_read() {
+    let temp_dir = TestTempDir::with_prefix("cache-prewrite-seq-half");
+    let right = MockAtIo::with_len(128);
+    let mut config = test_config(32);
+    config.temp_dir = temp_dir.path().to_path_buf();
+    let cache = Cache::new(config, right.clone()).unwrap();
+    let first = vec![0xA1; 16];
+    let second = vec![0xB2; 16];
+
+    cache.write_locked(0, &first).unwrap();
+    assert!(right.calls_snapshot().is_empty());
+    {
+        let state = cache.state.lock().unwrap();
+        let lookup = state.pre_write.lookup(0).unwrap();
+        assert!(!lookup.is_full_block);
+    }
+
+    cache.write_locked(16, &second).unwrap();
+    wait_until(Duration::from_secs(1), || {
+        cache.state.lock().unwrap().temp_catalog.spilled_dirty.contains_key(&0)
+    });
+
+    assert!(right.calls_snapshot().is_empty());
+    {
+        let state = cache.state.lock().unwrap();
+        assert!(state.pre_write.lookup(0).is_none());
+        assert_eq!(
+            state.temp_catalog.spilled_dirty.get(&0),
+            Some(&SpilledDirty {
+                valid_len: 32,
+                lifecycle: TempLifecycle::Alive,
+                reader_count: 0,
+            })
+        );
+    }
+}
+
+#[test]
 fn write_locked_spans_multiple_blocks_without_backend_write() {
+    let temp_dir = TestTempDir::with_prefix("cache-write-span-prewrite");
     let right = MockAtIo::with_len(160);
     let mut config = test_config(32);
     config.fifo_capacity_blocks = 4;
+    config.temp_dir = temp_dir.path().to_path_buf();
     let cache = Cache::new(config, right.clone()).unwrap();
     let patch = vec![0xAB; 40];
     let mut buffer = [0u8; 40];
@@ -153,10 +193,6 @@ fn write_locked_spans_multiple_blocks_without_backend_write() {
         vec![
             IoCall::Read {
                 offset: 0,
-                length: 32
-            },
-            IoCall::Read {
-                offset: 32,
                 length: 32
             },
             IoCall::Read {

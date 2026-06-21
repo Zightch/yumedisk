@@ -12,9 +12,9 @@ pub(super) use std::time::Duration;
 pub(super) use super::Cache;
 pub(super) use super::state::{ResidentTemp, SpilledDirty, TempLifecycle, TempOpKind};
 pub(super) use crate::test_support::{
-    HookPoint, IoFailureController, IoOperation, IoTimings, LoadStateSnapshot,
-    ManualGateController, MemoryAtIo, QueueKindSnapshot, TempFailureController, TempFaultOperation,
-    TestHooks, TestTempDir, wait_until,
+    HookPoint, IoFailureController, IoOperation, IoTimings, ManualGateController, MemoryAtIo,
+    QueueKindSnapshot, TempFailureController, TempFaultOperation, TestHooks, TestTempDir,
+    wait_until,
 };
 pub(super) use crate::{AtIo, CacheConfig, CacheError, TempBackendKind};
 
@@ -140,6 +140,8 @@ fn test_config(block_size_bytes: u32) -> CacheConfig {
         lru_capacity_blocks: 2,
         block_size_bytes,
         dirty_scan_interval: Duration::from_secs(1),
+        pre_write_slots: 64,
+        pre_write_ttl: Duration::from_millis(200),
         temp_backend: TempBackendKind::File,
         temp_slots: 1,
         temp_dir: "tmp/cache-tests".into(),
@@ -152,6 +154,12 @@ fn test_bytes(length: usize) -> Vec<u8> {
 
 fn expected_bytes(offset: usize, length: usize) -> Vec<u8> {
     (offset..offset + length).map(|index| index as u8).collect()
+}
+
+fn patterned_bytes(length: usize, start: u8) -> Vec<u8> {
+    (0..length)
+        .map(|index| start.wrapping_add(index as u8))
+        .collect()
 }
 
 fn open_all_hooks_except(gate: &ManualGateController, blocked: HookPoint) {

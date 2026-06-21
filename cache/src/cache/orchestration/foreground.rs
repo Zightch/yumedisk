@@ -8,6 +8,7 @@ use super::super::state::{
     TempBudgetWaitReason, WaitReason, WriteBlockAction,
 };
 use super::transitions;
+use crate::pre_write::ranges;
 use crate::resident::LoadState;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::WaitKind;
@@ -120,6 +121,73 @@ impl<R: AtIo + 'static> Cache<R> {
                             drop(state);
                             self.state_changed.notify_all();
                             return Err(read_error);
+                        }
+                    }
+                }
+                ReadBlockAction::MaterializePreWrite {
+                    reservation,
+                    snapshot,
+                } => {
+                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
+                    drop(state);
+                    let block_base = self.layout.block_base(reservation.block_index)?;
+                    let materialize_result =
+                        self.materialize_pre_write_snapshot(block_base, &snapshot);
+                    let mut state = self.state.lock().unwrap();
+                    match materialize_result {
+                        Ok(materialized_block) => {
+                            match self.prepare_resident_slot_for_insert(&mut state)? {
+                                PrepareInsertResult::Reserved => {
+                                    transitions::install_pre_write_block_to_resident(
+                                        &mut state,
+                                        &reservation,
+                                        snapshot.valid_len,
+                                        materialized_block,
+                                        &snapshot.covered_ranges,
+                                    )?;
+                                    self.copy_ready_block(&state, touched, buffer)?;
+                                    drop(state);
+                                    self.state_changed.notify_all();
+                                    return Ok(());
+                                }
+                                PrepareInsertResult::WriteDirtyVictimSnapshot(victim) => {
+                                    transitions::cancel_pre_write_reservation(
+                                        &mut state,
+                                        &reservation,
+                                    )?;
+                                    drop(state);
+                                    self.state_changed.notify_all();
+                                    let write_result = self.write_dirty_victim_snapshot(&victim);
+                                    let mut state = self.state.lock().unwrap();
+                                    self.finish_dirty_victim_snapshot(
+                                        &mut state,
+                                        &victim,
+                                        write_result.is_ok(),
+                                    )?;
+                                    drop(state);
+                                    self.state_changed.notify_all();
+                                    write_result?;
+                                }
+                                PrepareInsertResult::Wait(reason) => {
+                                    transitions::cancel_pre_write_reservation(
+                                        &mut state,
+                                        &reservation,
+                                    )?;
+                                    self.wait_for_state_change(
+                                        state,
+                                        &mut waiting_for_temp_slot,
+                                        reason,
+                                    )?;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let cancel_result =
+                                transitions::cancel_pre_write_reservation(&mut state, &reservation);
+                            drop(state);
+                            self.state_changed.notify_all();
+                            cancel_result?;
+                            return Err(error);
                         }
                     }
                 }
@@ -244,6 +312,38 @@ impl<R: AtIo + 'static> Cache<R> {
                             return Err(read_error);
                         }
                     }
+                }
+                WriteBlockAction::PreWritePatched => {
+                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
+                    drop(state);
+                    self.state_changed.notify_all();
+                    return Ok(());
+                }
+                WriteBlockAction::PromotePreWriteToTemp {
+                    reservation,
+                    snapshot,
+                } => {
+                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
+                    drop(state);
+                    self.promote_pre_write_snapshot_to_temp(
+                        &reservation,
+                        &snapshot,
+                        true,
+                    )?;
+                    return Ok(());
+                }
+                WriteBlockAction::DrainOldestPreWriteAndRetry {
+                    reservation,
+                    snapshot,
+                } => {
+                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
+                    drop(state);
+                    self.promote_pre_write_snapshot_to_temp(
+                        &reservation,
+                        &snapshot,
+                        false,
+                    )?;
+                    continue;
                 }
             }
         }
@@ -396,5 +496,70 @@ impl<R: AtIo + 'static> Cache<R> {
         state.release_foreground_dirty_eviction_waiter()?;
         *waiting_for_temp_slot = false;
         Ok(())
+    }
+
+    fn materialize_pre_write_snapshot(
+        &self,
+        block_base: u64,
+        snapshot: &crate::pre_write::PreWriteSnapshot,
+    ) -> Result<Vec<u8>, CacheError> {
+        let mut block = if snapshot.covered_ranges.len() == 1
+            && snapshot.covered_ranges[0].start == 0
+            && snapshot.covered_ranges[0].end == snapshot.data.len()
+        {
+            snapshot.data.clone()
+        } else {
+            let mut block = vec![0u8; snapshot.data.len()];
+            self.read_right_block(block_base, &mut block)?;
+            ranges::overlay_ranges(&snapshot.data, &snapshot.covered_ranges, &mut block)?;
+            block
+        };
+        block.truncate(snapshot.valid_len);
+        Ok(block)
+    }
+
+    fn promote_pre_write_snapshot_to_temp(
+        &self,
+        reservation: &crate::pre_write::PreWriteReservation,
+        snapshot: &crate::pre_write::PreWriteSnapshot,
+        allow_deferred_failure: bool,
+    ) -> Result<(), CacheError> {
+        let block_base = self.layout.block_base(reservation.block_index)?;
+        let materialized_block = self.materialize_pre_write_snapshot(block_base, snapshot);
+        match materialized_block {
+            Ok(materialized_block) => {
+                let write_result = self
+                    .deps
+                    .temp()
+                    .write_block(reservation.block_index, &materialized_block);
+                let mut state = self.state.lock().unwrap();
+                transitions::finish_pre_write_temp_write(
+                    &mut state,
+                    reservation,
+                    snapshot.valid_len,
+                    write_result.is_ok(),
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    self.deps.temp_concurrency(),
+                )?;
+                drop(state);
+                self.state_changed.notify_all();
+                match write_result {
+                    Ok(()) => Ok(()),
+                    Err(_error) if allow_deferred_failure => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => {
+                let mut state = self.state.lock().unwrap();
+                transitions::cancel_pre_write_reservation(&mut state, reservation)?;
+                state.finish_temp_op(
+                    reservation.block_index,
+                    crate::cache::TempOpKind::SnapshotWrite,
+                );
+                drop(state);
+                self.state_changed.notify_all();
+                Err(error)
+            }
+        }
     }
 }

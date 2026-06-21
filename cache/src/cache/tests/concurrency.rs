@@ -133,7 +133,7 @@ fn concurrent_same_block_write_miss_loads_backend_once() {
 }
 
 #[test]
-fn concurrent_same_block_write_miss_loads_backend_once_with_gate() {
+fn concurrent_same_block_write_miss_materializes_once_after_pre_write_merge_with_gate() {
     let temp_dir = TestTempDir::with_prefix("cache-same-block-write-gate");
     let gate = Arc::new(ManualGateController::new());
     open_all_hooks_except(&gate, HookPoint::BeforeRightRead);
@@ -152,8 +152,6 @@ fn concurrent_same_block_write_miss_loads_backend_once_with_gate() {
             .unwrap();
     });
 
-    assert!(gate.wait_until_reached(HookPoint::BeforeRightRead, 1, Duration::from_secs(1)));
-
     let second_cache = Arc::clone(&cache);
     let (second_tx, second_rx) = mpsc::channel();
     let second = thread::spawn(move || {
@@ -161,13 +159,6 @@ fn concurrent_same_block_write_miss_loads_backend_once_with_gate() {
             .send(second_cache.write_locked(10, &[150, 151, 152]))
             .unwrap();
     });
-
-    assert!(first_rx.recv_timeout(Duration::from_millis(50)).is_err());
-    assert!(second_rx.recv_timeout(Duration::from_millis(50)).is_err());
-    assert!(right.calls_snapshot().is_empty());
-    assert_eq!(gate.arrival_count(HookPoint::BeforeRightRead), 1);
-
-    gate.release_one(HookPoint::BeforeRightRead);
 
     assert_eq!(
         first_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -179,16 +170,53 @@ fn concurrent_same_block_write_miss_loads_backend_once_with_gate() {
     );
     first.join().unwrap();
     second.join().unwrap();
+    assert!(right.calls_snapshot().is_empty());
 
-    let mut buffer = [0u8; 16];
-    cache.read_locked(0, &mut buffer).unwrap();
+    let first_read_cache = Arc::clone(&cache);
+    let (first_read_tx, first_read_rx) = mpsc::channel();
+    let first_read = thread::spawn(move || {
+        let mut buffer = [0u8; 16];
+        let result = first_read_cache.read_locked(0, &mut buffer).map(|_| buffer);
+        first_read_tx.send(result).unwrap();
+    });
+
+    assert!(gate.wait_until_reached(HookPoint::BeforeRightRead, 1, Duration::from_secs(1)));
+
+    let second_read_cache = Arc::clone(&cache);
+    let (second_read_tx, second_read_rx) = mpsc::channel();
+    let second_read = thread::spawn(move || {
+        let mut buffer = [0u8; 16];
+        let result = second_read_cache.read_locked(0, &mut buffer).map(|_| buffer);
+        second_read_tx.send(result).unwrap();
+    });
+
+    assert!(first_read_rx.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(second_read_rx.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(right.calls_snapshot().is_empty());
+    assert_eq!(gate.arrival_count(HookPoint::BeforeRightRead), 1);
+
+    gate.release_one(HookPoint::BeforeRightRead);
 
     assert_eq!(
-        &buffer[..],
-        &[
+        first_read_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap(),
+        [
             0, 1, 2, 200, 201, 202, 203, 7, 8, 9, 150, 151, 152, 13, 14, 15
         ]
     );
+    assert_eq!(
+        second_read_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap(),
+        [
+            0, 1, 2, 200, 201, 202, 203, 7, 8, 9, 150, 151, 152, 13, 14, 15
+        ]
+    );
+    first_read.join().unwrap();
+    second_read.join().unwrap();
     assert_eq!(
         right.take_calls(),
         vec![IoCall::Read {

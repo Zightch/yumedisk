@@ -79,14 +79,31 @@ impl<R: AtIo + 'static> Cache<R> {
 
 impl<R> Drop for Cache<R> {
     fn drop(&mut self) {
-        {
-            let mut state = self.state.lock().unwrap();
-            state.stop_requested = true;
+        match self.state.lock() {
+            Ok(mut state) => {
+                state.stop_requested = true;
+                self.state_changed.notify_all();
+            }
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                state.stop_requested = true;
+                self.state_changed.notify_all();
+            }
         }
-        self.state_changed.notify_all();
-        let workers = std::mem::take(&mut *self.workers.lock().unwrap());
-        for worker in workers {
-            let _ = worker.join();
+        match self.workers.lock() {
+            Ok(mut workers) => {
+                let workers = std::mem::take(&mut *workers);
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            }
+            Err(poisoned) => {
+                let mut workers = poisoned.into_inner();
+                let workers = std::mem::take(&mut *workers);
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            }
         }
     }
 }

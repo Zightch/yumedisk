@@ -157,6 +157,12 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
         snapshot.resident.fifo_order.len() + snapshot.resident.lru_order.len(),
         "resident block list and queue orders diverged"
     );
+    assert!(
+        snapshot.pre_write.len() <= config.pre_write_slots,
+        "pre_write entry count {} exceeds limit {}",
+        snapshot.pre_write.len(),
+        config.pre_write_slots
+    );
 
     let fifo_set = unique_set("fifo_order", &snapshot.resident.fifo_order);
     let lru_set = unique_set("lru_order", &snapshot.resident.lru_order);
@@ -267,6 +273,35 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
         })
         .collect::<Vec<_>>();
     let spilled_set = unique_set("spilled_dirty", &spilled_set);
+    let alive_spilled_set = unique_set(
+        "alive_spilled_dirty",
+        &snapshot
+            .spilled_dirty
+            .iter()
+            .filter(|block| block.lifecycle == crate::cache::TempLifecycle::Alive)
+            .map(|block| block.block_index)
+            .collect::<Vec<_>>(),
+    );
+    let pre_write_set = unique_set(
+        "pre_write",
+        &snapshot
+            .pre_write
+            .iter()
+            .map(|entry| entry.block_index)
+            .collect::<Vec<_>>(),
+    );
+    assert!(
+        pre_write_set.is_disjoint(&fifo_set),
+        "pre_write and fifo must not overlap"
+    );
+    assert!(
+        pre_write_set.is_disjoint(&lru_set),
+        "pre_write and lru must not overlap"
+    );
+    assert!(
+        pre_write_set.is_disjoint(&alive_spilled_set),
+        "pre_write and alive spilled dirty must not overlap"
+    );
 
     let alive_spilled_count = snapshot
         .spilled_dirty

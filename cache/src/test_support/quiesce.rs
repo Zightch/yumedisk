@@ -55,6 +55,7 @@ where
 impl CacheSnapshot {
     pub fn is_quiescent(&self) -> bool {
         if self.stop_requested
+            || !self.pre_write.is_empty()
             || !self.spilled_dirty.is_empty()
             || !self.active_temp_blocks.is_empty()
             || self.foreground_dirty_eviction_waiters != 0
@@ -92,6 +93,8 @@ mod tests {
             lru_capacity_blocks: 2,
             block_size_bytes: 32,
             dirty_scan_interval: Duration::from_millis(20),
+            pre_write_slots: 64,
+            pre_write_ttl: Duration::from_millis(200),
             temp_backend: TempBackendKind::File,
             temp_slots: 2,
             temp_dir: temp_dir.path().to_path_buf(),

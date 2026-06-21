@@ -352,6 +352,29 @@ impl TwoQueueResident {
         Ok(())
     }
 
+    pub(crate) fn mark_dirty_ranges(
+        &mut self,
+        block_index: u64,
+        ranges: &[Range<usize>],
+    ) -> Result<(), CacheError> {
+        let entry = self
+            .blocks
+            .get_mut(&block_index)
+            .ok_or(CacheError::InvariantViolation(
+                "resident block missing during dirty range mark",
+            ))?;
+        if entry.state.load_state != LoadState::Ready {
+            return Err(CacheError::InvariantViolation(
+                "dirty range mark requires ready resident block",
+            ));
+        }
+        for range in ranges {
+            Self::validate_patch(range, range.end - range.start, entry.data.len())?;
+            entry.state.dirty_ranges.push(range.clone());
+        }
+        Ok(())
+    }
+
     pub(crate) fn record_hit(
         &mut self,
         block_index: u64,

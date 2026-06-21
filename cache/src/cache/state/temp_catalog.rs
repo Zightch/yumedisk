@@ -218,6 +218,32 @@ impl TempCatalog {
         Ok(())
     }
 
+    pub(super) fn install_pre_write_temp(
+        &mut self,
+        block_index: u64,
+        valid_len: usize,
+    ) -> Result<(), CacheError> {
+        if !self.can_reuse_retired_spilled_dirty(block_index) {
+            return Err(CacheError::InvariantViolation(
+                "spilled dirty block already exists during pre_write temp install",
+            ));
+        }
+        let replaced = self.spilled_dirty.insert(
+            block_index,
+            SpilledDirty {
+                valid_len,
+                lifecycle: TempLifecycle::Alive,
+                reader_count: 0,
+            },
+        );
+        if replaced.is_some_and(|previous| previous.lifecycle == TempLifecycle::Alive) {
+            return Err(CacheError::InvariantViolation(
+                "spilled dirty block already exists during pre_write temp install",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn has_resident_temp(&self, block_index: u64) -> bool {
         self.resident_temp
             .get(&block_index)
@@ -305,6 +331,9 @@ impl TempCatalog {
     }
 
     pub(super) fn can_reuse_retired_spilled_dirty(&self, block_index: u64) -> bool {
+        if self.has_active_op(block_index) {
+            return false;
+        }
         match self.spilled_dirty.get(&block_index) {
             Some(spilled) => {
                 spilled.lifecycle == TempLifecycle::DeadPendingDelete && spilled.reader_count == 0

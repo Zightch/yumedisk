@@ -1,5 +1,8 @@
+use std::ops::Range;
+
 use super::super::Cache;
 use super::super::state::{CacheRuntimeState, TempOpKind, TempWriteReservation};
+use crate::pre_write::{PreWriteReservation, PreWriteReservationKind};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{HookPoint, TempConcurrencyRecorder};
 use crate::{AtIo, CacheError};
@@ -17,6 +20,79 @@ pub(super) fn finish_remote_load_failure(
     block_index: u64,
 ) -> Result<(), CacheError> {
     state.resident.abort_remote_load(block_index)
+}
+
+pub(super) fn install_pre_write_block_to_resident(
+    state: &mut CacheRuntimeState,
+    reservation: &PreWriteReservation,
+    valid_len: usize,
+    loaded_block: Vec<u8>,
+    dirty_ranges: &[Range<usize>],
+) -> Result<(), CacheError> {
+    let inserted = state
+        .resident
+        .insert_ready(reservation.block_index, loaded_block, valid_len)?;
+    if inserted.evicted.is_some() {
+        return Err(CacheError::InvariantViolation(
+            "pre_write install unexpectedly evicted resident block after reservation",
+        ));
+    }
+    state
+        .resident
+        .mark_dirty_ranges(reservation.block_index, dirty_ranges)?;
+    match reservation.kind {
+        PreWriteReservationKind::ReadMaterialize => {
+            state
+                .pre_write
+                .finish_read_materialize(reservation.block_index, reservation.reservation_id)
+        }
+        PreWriteReservationKind::TempDrain { .. } => Err(CacheError::InvariantViolation(
+            "pre_write temp drain reservation used for resident install",
+        )),
+    }
+}
+
+pub(super) fn cancel_pre_write_reservation(
+    state: &mut CacheRuntimeState,
+    reservation: &PreWriteReservation,
+) -> Result<(), CacheError> {
+    state
+        .pre_write
+        .cancel_reservation(reservation.block_index, reservation.reservation_id)
+}
+
+pub(super) fn finish_pre_write_temp_write(
+    state: &mut CacheRuntimeState,
+    reservation: &PreWriteReservation,
+    valid_len: usize,
+    write_succeeded: bool,
+    #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
+) -> Result<(), CacheError> {
+    state.finish_temp_op(reservation.block_index, TempOpKind::SnapshotWrite);
+    if write_succeeded {
+        state.install_pre_write_temp(reservation.block_index, valid_len)?;
+        match reservation.kind {
+            PreWriteReservationKind::TempDrain { .. } => {
+                state
+                    .pre_write
+                    .finish_temp_drain(reservation.block_index, reservation.reservation_id)?;
+            }
+            PreWriteReservationKind::ReadMaterialize => {
+                return Err(CacheError::InvariantViolation(
+                    "pre_write read reservation used for temp drain finalize",
+                ));
+            }
+        }
+    } else {
+        state
+            .pre_write
+            .cancel_reservation(reservation.block_index, reservation.reservation_id)?;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    record_temp_completion(state, temp_concurrency, TempOpKind::SnapshotWrite);
+
+    Ok(())
 }
 
 pub(super) fn install_temp_block_to_resident(

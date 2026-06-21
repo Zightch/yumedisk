@@ -2,6 +2,8 @@ mod actions;
 mod temp_catalog;
 mod waiters;
 
+use crate::pre_write::PreWriteCatalog;
+
 pub(super) use actions::{
     BlockLocalWaitReason, PrepareInsertResult, ReadBlockAction, ResidentAdmissionWaitReason,
     TempBudgetWaitReason, TempWriteReservation, WaitReason, WorkerAction, WriteBlockAction,
@@ -18,6 +20,7 @@ use crate::{CacheActivitySnapshot, CacheError};
 #[derive(Debug)]
 pub(super) struct CacheRuntimeState {
     pub(super) resident: TwoQueueResident,
+    pub(super) pre_write: PreWriteCatalog,
     pub(super) temp_catalog: TempCatalog,
     pub(super) waiters: Waiters,
     pub(super) force_flush_requested: bool,
@@ -25,9 +28,10 @@ pub(super) struct CacheRuntimeState {
 }
 
 impl CacheRuntimeState {
-    pub(super) fn new(resident: TwoQueueResident) -> Self {
+    pub(super) fn new(resident: TwoQueueResident, pre_write: PreWriteCatalog) -> Self {
         Self {
             resident,
+            pre_write,
             temp_catalog: TempCatalog::new(),
             waiters: Waiters::default(),
             force_flush_requested: false,
@@ -37,8 +41,11 @@ impl CacheRuntimeState {
 
     pub(super) fn activity_snapshot(&self) -> CacheActivitySnapshot {
         CacheActivitySnapshot {
-            dirty_block_count: self.resident.dirty_block_count() + self.temp_live_count(),
+            dirty_block_count: self.resident.dirty_block_count()
+                + self.temp_live_count()
+                + self.pre_write.len(),
             active_temp_op_count: self.temp_catalog.active_op_count(),
+            pre_write_count: self.pre_write.len(),
         }
     }
 
@@ -120,6 +127,14 @@ impl CacheRuntimeState {
             .finish_dirty_victim_snapshot(block_index, valid_len)
     }
 
+    pub(super) fn install_pre_write_temp(
+        &mut self,
+        block_index: u64,
+        valid_len: usize,
+    ) -> Result<(), CacheError> {
+        self.temp_catalog.install_pre_write_temp(block_index, valid_len)
+    }
+
     pub(super) fn has_resident_temp(&self, block_index: u64) -> bool {
         self.temp_catalog.has_resident_temp(block_index)
     }
@@ -181,7 +196,10 @@ impl CacheRuntimeState {
     }
 
     pub(super) fn is_quiescent(&self) -> bool {
-        if self.stop_requested || !self.temp_catalog.is_quiescent() || !self.waiters.is_quiescent()
+        if self.stop_requested
+            || !self.pre_write.is_quiescent()
+            || !self.temp_catalog.is_quiescent()
+            || !self.waiters.is_quiescent()
         {
             return false;
         }

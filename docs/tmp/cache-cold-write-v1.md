@@ -68,6 +68,47 @@ write request
   -> worker flush
 ```
 
+### 4.1 目录与边界落点
+
+`pre_write` 不继续塞进 `state/` 或 `orchestration/` 里零散长大，而是单独收成：
+
+```text
+cache/src/
+  cache/
+    orchestration/
+    state/
+  pre_write/
+    mod.rs
+    entry.rs
+    catalog.rs
+    ranges.rs
+```
+
+这里的边界直接定死：
+
+- `pre_write/entry.rs`
+  - 只定义单元素结构、生命周期、drain cause 和 reservation token
+- `pre_write/catalog.rs`
+  - 只持有 `HashMap<block_index, PreWriteEntry>`、元素计数、最老元素选择、到龄选择、reservation 提交
+- `pre_write/ranges.rs`
+  - 只负责覆盖区间 merge、整块判定、overlay 和 staging buffer 局部写辅助
+- `pre_write/mod.rs`
+  - 只暴露 `PreWriteCatalog`、`PreWriteEntrySnapshot`、`PreWriteLifecycle`、`PreWriteDrainCause`
+
+它不直接做下面这些事：
+
+- 不直接插入或淘汰 `resident`
+- 不直接创建或退休 `temp`
+- 不自己发起 remote read / temp write / remote write
+- 不自己唤醒 waiter，也不自己决定 worker 调度
+
+这些跨层动作统一由 `cache/orchestration` 编排，再通过 `transitions` 分别提交到：
+
+- `resident`
+- `pre_write`
+- `temp catalog`
+- `waiters`
+
 ## 5. 三层状态边界
 
 本方案把本地权威块严格收成三层：
@@ -124,6 +165,57 @@ write request
   - 只在元素首次创建时写入
   - 后续同块合并写不重置
   - `ttl` 和“最老元素”判定都只看它，不看 `last_update_at`
+
+### 6.1 `pre_write` 生命周期
+
+`pre_write` 元素只允许下面 4 个正式生命周期：
+
+- `OpenPartial`
+  - 还未覆盖满整块
+  - 允许继续合并同块写
+- `FullPendingPromote`
+  - 已覆盖满整块
+  - 优先等待直接提升到 `authoritative temp`
+  - 仍允许继续合并同块写，但不再需要 remote base
+- `ReservedForReadMaterialize`
+  - 前台读已经拿到这块，准备形成完整块并装入 `resident`
+  - 同块其它前台请求等待这一轮 handoff 完成后重判
+- `ReservedForTempDrain`
+  - worker、前台强制腾槽位或收尾路径已经拿到这块
+  - 准备形成完整块并交给 `authoritative temp`
+
+这里不再额外拆“正在 remote read”“正在写 temp”之类跨层生命周期；那些属于 orchestration 的锁外动作，不属于 `pre_write` 自己的真状态。
+
+### 6.2 `pre_write` 安全 API
+
+`pre_write` 对 orchestration 只暴露本层 API，不暴露跨层捷径。执行级口径先收成下面这组：
+
+- `lookup(block_index)`
+  - 查询是否存在元素，以及当前生命周期 / 是否满整块 / `first_write_at`
+- `merge_or_create(block_index, valid_len, patch_range, patch_slice, now)`
+  - 命中已有元素则直接合并
+  - miss 时尝试新建
+  - 只改 `pre_write` 自己
+- `reserve_read_materialize(block_index)`
+  - 为前台读拿到一份只读 snapshot，并把元素切到 `ReservedForReadMaterialize`
+- `reserve_temp_drain(block_index, cause)`
+  - 为满块提升、到龄 drain、前台腾槽位或收尾 drain 拿到 snapshot，并把元素切到 `ReservedForTempDrain`
+- `select_oldest_reclaim_candidate()`
+  - 只返回当前最老、且未被 reservation 占住的元素
+- `select_expired_candidates(now)`
+  - 只返回本轮到龄、且未被 reservation 占住的元素列表
+- `finish_read_materialize(block_index, reservation_id)`
+  - 只在 orchestration 已经把完整块装入 `resident` 后删除对应元素
+- `finish_temp_drain(block_index, reservation_id)`
+  - 只在 orchestration 已经把完整块交给 `authoritative temp` 后删除对应元素
+- `cancel_reservation(block_index, reservation_id)`
+  - 锁外 I/O 失败或 handoff 中止时把元素恢复到可继续参与裁决的状态
+
+固定边界：
+
+- `pre_write` 只返回 snapshot / reservation，不返回对 `resident` 或 `temp` 的可写引用
+- `resident`、`pre_write`、`temp catalog` 各自只改自己的内部状态
+- 跨层 handoff 统一由 `cache/orchestration/transitions` 串起来提交
 
 ## 7. 前台写路径
 
@@ -193,6 +285,28 @@ write request
 - 需要新建 `pre_write` 元素的冷写
   - 会受 `pre_write` 满背压
 
+### 7.5 `pre_write` 满时的前台强制腾槽位
+
+这里再把前台阻塞口径收死：
+
+- 只有“当前写需要新建 `pre_write` 元素，且 `pre_write` 已满”这一类请求会被 `pre_write` 背压
+- 命中已有 `pre_write` 元素的合并写绝不因为 `pre_write` 满而阻塞
+- 这条强制腾槽位路径由前台自己触发，但真正的跨层 handoff 仍然回到 orchestration
+
+执行顺序固定为：
+
+1. `pre_write.select_oldest_reclaim_candidate()`
+2. `pre_write.reserve_temp_drain(..., cause=ForegroundCapacityPressure)`
+3. 锁外形成完整块：
+   - 满整块直接使用 snapshot
+   - 不完整块先 remote read，再 overlay
+4. 锁内通过 `transitions`：
+   - 在 `temp catalog` 安装新 authoritative temp
+   - 在 `pre_write` 完成 `finish_temp_drain`
+5. 释放出一个 `pre_write` 槽位后，再创建当前新元素
+
+这条路径允许阻塞当前冷写，但不允许在 `pre_write` 内部直接删元素或直接写 `temp` backend。
+
 ## 8. 前台读路径
 
 读路径保持“先拿基底、再做覆盖”的口径。
@@ -224,6 +338,25 @@ write request
 - 读一旦触发了 `pre_write` 覆盖
 - 对应块必须转入 `resident`
 - 对应 `pre_write` 元素必须删除
+
+### 8.1 `pre_write` 命中后的 handoff 口径
+
+这里的执行级边界也一起定死：
+
+- 前台读命中 `pre_write` 时，不允许直接借 `pre_write` buffer 长期作为返回视图
+- orchestration 必须先拿到 `pre_write.reserve_read_materialize(...)` 的 snapshot
+- 锁外形成完整块：
+  - 满整块：直接用 snapshot
+  - 不完整块：remote read + overlay
+- 锁内通过 `transitions`：
+  - 把完整块装入 `resident`
+  - 完成 `pre_write.finish_read_materialize(...)`
+- 然后再从 `resident` 裁切本次返回字节
+
+也就是说：
+
+- `pre_write` 只负责把“本地已接收写但尚未物化成完整块”的事实保住
+- 一旦读要求完整块视图，就必须把权威迁回 `resident`
 
 ## 9. 周期清空
 
@@ -288,6 +421,35 @@ worker 处理到龄 `pre_write` 时，应先处理两类块：
 - 已经不需要 `read-before-write` 的块先尽快离开 `pre_write`
 - 顺序写形成的完整块不会反过来被不完整块的 `read-before-write` 拖慢
 
+### 9.4 worker 与 orchestration 的协作边界
+
+worker 这边也不允许直接操作 `pre_write` + `temp` + `resident` 三层内部细节，固定口径为：
+
+- `planning`
+  - 只在锁内选出：
+    - 哪个 `Alive temp` 要 flush
+    - 哪个 retired temp 要 delete
+    - 哪些 `pre_write` 元素本轮要 drain
+    - 哪个 resident dirty 要建 snapshot
+- `worker`
+  - 只执行锁外 I/O
+  - 不在锁外持有共享状态引用
+- `transitions`
+  - 统一提交：
+    - `pre_write -> temp`
+    - `pre_write -> resident`
+    - temp flush retire
+    - delete 完成
+    - resident dirty snapshot 完成
+
+worker 处理 `pre_write` 时仍保持当前项目统一结构：
+
+- 每次 tick 是一轮批量收束
+- 本轮里尽量处理全部超 `ttl` 元素
+- 但遇到局部 reservation 冲突就跳过该块
+- 遇到 `temp` 全局预算不可得就结束本轮
+- 不在某一个块上原地等待
+
 ## 10. 与 `resident` 的关系
 
 理想不变量是：
@@ -350,12 +512,24 @@ worker 处理到龄 `pre_write` 时，应先处理两类块：
 
 ### 13.1 `pre_write` 上限
 
-必须有独立预算，至少要限制其一：
+这版直接收成“按元素个数限制”，不再再加一套总字节池。
 
-- 元素个数
-- 总字节数
+原因是：
 
-否则大范围冷写会把内存直接顶爆。
+- `pre_write` 元素天然按整块 staging buffer 持有
+- 块大小已经由 `block_size` 唯一决定
+- 再叠一层总字节池会让前台背压条件变得含混
+
+因此配置只新增：
+
+- `pre_write_slots`
+  - 表示最多允许多少个 `pre_write` 元素
+  - `0` 非法
+  - 建议默认值先收为 `64`
+- `pre_write_ttl`
+  - 表示元素从 `first_write_at` 起算的老化门槛
+  - 小于 `100ms` 统一按 `100ms` 归一化
+  - 建议默认值先收为 `200ms`
 
 ### 13.2 调度优先级
 
@@ -401,29 +575,86 @@ worker 处理到龄 `pre_write` 时，应先处理两类块：
 - 若不先形成完整块，就会破坏未覆盖字节
 - 所以“收尾路径可跳过前台可见性等待”，但不能跳过整块物化本身
 
+这里还要再定一条和代码结构直接相关的规则：
+
+- `flush_and_wait()`、`stop_requested`、`Drop` 不直接跨层扫 `pre_write` map
+- 它们只通过 orchestration 发出“强制 drain 全部 pre_write”的控制信号
+- 真正的元素遍历、reservation、I/O 和完成提交仍走 worker + transitions
+- 这样收尾路径和正常周期路径共用同一条状态机，不再平行长出第二套特例代码
+
 ## 14. v1 推荐实现顺序
 
 建议按下面顺序推进，而不是零散打补丁：
 
-1. 先补 `pre_write` 状态表与不变量
-2. 再接前台 `write miss -> pre_write`
-3. 再接前台 `read + pre_write overlay -> resident`
-4. 再接 `pre_write -> temp` 的满块提升
-5. 再接 `pre_write` 满时的最老元素强制排空
-6. 最后接 `100ms` 周期 drain 全部超 `ttl` 元素
+1. 先新建 `cache/src/pre_write/` 目录，落 `entry / catalog / ranges / mod`
+2. 再把 `CacheRuntimeState` 扩成：
+   - `resident`
+   - `pre_write`
+   - `temp catalog`
+   - `waiters`
+3. 再接前台 `write miss -> pre_write`
+4. 再接前台 `read + pre_write overlay -> resident`
+5. 再接 `pre_write -> temp` 的满块提升
+6. 再接 `pre_write` 满时的最老元素强制排空
+7. 再接 `100ms` 周期 drain 全部超 `ttl` 元素
+8. 最后补 `flush_and_wait()` / `stop` / `Drop` 的 `pre_write` drain 统一收尾
 
-## 15. 当前仍待讨论的点
+## 15. 配置、观测与测试口径
 
-这版草案先把主模型收住，但还有几个点需要后续定案：
+### 15.1 配置新增
 
-- `pre_write` 的配置名是否单独暴露
-- 是否需要单独的 `pre_write` 观测指标：
-  - 元素数峰值
-  - 满块合并命中次数
-  - 到龄清空次数
-  - 触发 remote base materialize 的次数
-  - `pre_write` 满触发的前台强制排空次数
-  - 收尾路径 drain 全量 `pre_write` 的耗时
+`CacheConfig` 这版新增两项：
+
+- `pre_write_slots: usize`
+  - 默认 `64`
+  - 最小 `1`
+  - `0` 直接视为非法配置
+- `pre_write_ttl: Duration`
+  - 默认 `200ms`
+  - 最小归一化到 `100ms`
+
+和现有配置的关系固定为：
+
+- `block_size`
+  - 决定每个 `pre_write` 元素 staging buffer 的大小
+- `temp_slots`
+  - 决定 `pre_write -> temp` 能否继续 handoff
+- `dirty_scan_interval`
+  - 继续决定 worker tick
+  - 小于 `100ms` 同样统一按 `100ms` 归一化
+
+### 15.2 最少观测项
+
+这版要求最少补齐下面这些指标：
+
+- `pre_write_live_peak`
+- `pre_write_full_promote_hits`
+- `pre_write_expired_drain_count`
+- `pre_write_materialize_remote_reads`
+- `pre_write_capacity_forced_drains`
+- `pre_write_shutdown_drains`
+- `pre_write_drain_failures`
+
+`debug snapshot` 至少要能看见：
+
+- 当前元素数
+- 每个元素的 `block_index`
+- lifecycle
+- 是否满整块
+- `first_write_at`
+- 是否有 active reservation
+
+### 15.3 最少测试座子
+
+至少补下面这些确定性测试：
+
+- 顺序两笔半块写补满整块，不发生第一次 `read-before-write`
+- `pre_write` 不完整块命中前台读，发生一次 remote read + overlay，并转入 `resident`
+- `pre_write` 满时，新元素冷写触发最老元素强制排空
+- worker 一轮 drain 全部超 `ttl` 元素，而不是只做一个
+- `temp` 满时，完整待提升块保持在 `pre_write`，前台后续同块写仍可继续合并
+- `flush_and_wait()` / `Drop` 路径能够把全部 `pre_write` 排空
+- 同块读/写/worker drain 冲突时，只阻塞同块，不全局冻结
 
 ## 16. 一句话结论
 

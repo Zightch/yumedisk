@@ -8,6 +8,7 @@ mod config;
 mod deps;
 mod error;
 mod io;
+mod pre_write;
 mod resident;
 mod temp;
 #[cfg(any(test, feature = "test-hooks"))]

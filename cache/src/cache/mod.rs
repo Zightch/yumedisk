@@ -22,14 +22,14 @@ use crate::resident::TwoQueueResident;
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{
-    ActiveTempOpSnapshot, CacheSnapshot, HookPoint, SpilledDirtySnapshot, TempConcurrencySnapshot,
-    TempFailureController, TempIoLogEntry, TempIoStats, TestHooks, WaitStatsSnapshot,
+    ActiveTempOpSnapshot, CacheSnapshot, HookPoint, PreWriteSnapshot as DebugPreWriteSnapshot,
+    SpilledDirtySnapshot, TempConcurrencySnapshot, TempFailureController, TempIoLogEntry,
+    TempIoStats, TestHooks, WaitStatsSnapshot,
 };
 use crate::touched::TouchedLayout;
 use crate::{AtIo, CacheConfig, CacheError};
 
 pub(crate) const MIN_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(100);
-
 #[derive(Debug)]
 pub struct Cache<R> {
     config: CacheConfig,
@@ -77,13 +77,24 @@ impl<R: AtIo + 'static> Cache<R> {
                 "temp_slots must be greater than 0",
             ));
         }
+        if config.pre_write_slots == 0 {
+            return Err(CacheError::InvalidConfig(
+                "pre_write_slots must be greater than 0",
+            ));
+        }
 
         let layout = TouchedLayout::new(config.block_size_bytes)?;
-        let state = Arc::new(Mutex::new(CacheRuntimeState::new(TwoQueueResident::new(
-            config.fifo_capacity_blocks,
-            config.lru_capacity_blocks,
-            layout.block_size_usize()?,
-        )?)));
+        let state = Arc::new(Mutex::new(CacheRuntimeState::new(
+            TwoQueueResident::new(
+                config.fifo_capacity_blocks,
+                config.lru_capacity_blocks,
+                layout.block_size_usize()?,
+            )?,
+            crate::pre_write::PreWriteCatalog::new(
+                layout.block_size_usize()?,
+                config.pre_write_slots,
+            )?,
+        )));
         let state_changed = Arc::new(Condvar::new());
         let right = Arc::new(right);
         let workers = Self::spawn_flush_workers(
@@ -112,6 +123,9 @@ impl<R: AtIo + 'static> Cache<R> {
     fn normalize_config(mut config: CacheConfig) -> CacheConfig {
         if config.dirty_scan_interval < MIN_DIRTY_SCAN_INTERVAL {
             config.dirty_scan_interval = MIN_DIRTY_SCAN_INTERVAL;
+        }
+        if config.pre_write_ttl < MIN_DIRTY_SCAN_INTERVAL {
+            config.pre_write_ttl = MIN_DIRTY_SCAN_INTERVAL;
         }
         config
     }
@@ -208,9 +222,22 @@ impl<R: AtIo + 'static> Cache<R> {
                 .copied()
                 .collect::<Vec<_>>();
             temp_installing_blocks.sort_unstable();
+            let pre_write = state
+                .pre_write
+                .debug_snapshot()
+                .into_iter()
+                .map(|entry| DebugPreWriteSnapshot {
+                    block_index: entry.block_index,
+                    valid_len: entry.valid_len,
+                    lifecycle: entry.lifecycle.into(),
+                    is_full_block: entry.is_full_block,
+                    has_reservation: entry.has_reservation,
+                })
+                .collect::<Vec<_>>();
 
             CacheSnapshot {
                 resident,
+                pre_write,
                 spilled_dirty,
                 active_temp_ops,
                 active_temp_blocks,
@@ -267,6 +294,20 @@ impl<R: AtIo + 'static> Cache<R> {
             }
         }
         self.deps.temp().remove_block(block_index)?;
+        self.state_changed.notify_all();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn patch_resident_for_test(
+        &self,
+        block_index: u64,
+        range: std::ops::Range<usize>,
+        data: &[u8],
+    ) -> Result<(), CacheError> {
+        let mut state = self.state.lock().unwrap();
+        state.resident.patch_ready_block(block_index, range, data)?;
+        drop(state);
         self.state_changed.notify_all();
         Ok(())
     }

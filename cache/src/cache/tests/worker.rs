@@ -10,6 +10,7 @@ fn worker_flushes_resident_dirty_and_removes_temp() {
     let cache = Cache::new(config, right.clone()).unwrap();
     let temp_path = cache.temp_store().path_for_block(0);
 
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
     cache.write_locked(4, &[200, 201, 202]).unwrap();
 
     wait_until(Duration::from_secs(2), || {
@@ -48,9 +49,11 @@ fn spilled_dirty_read_hits_temp_while_flush_is_in_progress() {
     let cache = Arc::new(
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
     );
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
-    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    let block = patterned_bytes(32, 0xA0);
+    cache.write_locked(0, &block).unwrap();
     right.take_calls();
+
+    assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(2)));
 
     let (tx, rx) = mpsc::channel();
     let read_cache = Arc::clone(&cache);
@@ -60,11 +63,10 @@ fn spilled_dirty_read_hits_temp_while_flush_is_in_progress() {
         tx.send(result).unwrap();
     });
 
-    assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(2)));
     let buffer = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
     read_thread.join().unwrap();
 
-    assert_eq!(&buffer[..], &[0, 1, 2, 3, 200, 201, 202, 7]);
+    assert_eq!(&buffer[..], &block[..8]);
     assert!(right.calls_snapshot().is_empty());
     assert_eq!(right.storage_slice(0, 8), vec![0, 1, 2, 3, 4, 5, 6, 7]);
     {
@@ -112,6 +114,35 @@ fn flush_and_wait_forces_worker_scan_before_interval() {
 }
 
 #[test]
+fn flush_and_wait_drains_partial_pre_write() {
+    let temp_dir = TestTempDir::with_prefix("cache-prewrite-flush");
+    let right = MockAtIo::with_len(128);
+    let mut config = test_config(32);
+    config.dirty_scan_interval = Duration::from_secs(60);
+    config.temp_dir = temp_dir.path().to_path_buf();
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    cache.write_locked(4, &[200, 201, 202]).unwrap();
+    {
+        let state = cache.state.lock().unwrap();
+        assert!(state.pre_write.lookup(0).is_some());
+        assert!(state.temp_catalog.spilled_dirty.is_empty());
+    }
+
+    cache.flush_and_wait(Duration::from_secs(2)).unwrap();
+
+    let state = cache.state.lock().unwrap();
+    assert!(state.pre_write.lookup(0).is_none());
+    assert!(state.temp_catalog.spilled_dirty.is_empty());
+    assert!(state.resident.get(0).is_none());
+    drop(state);
+    assert!(right.take_calls().contains(&IoCall::Write {
+        offset: 0,
+        length: 32,
+    }));
+}
+
+#[test]
 fn worker_retries_failed_snapshot_flush_and_keeps_temp_until_success() {
     let temp_dir = TestTempDir::new();
     let right = MockAtIo::new(
@@ -126,6 +157,7 @@ fn worker_retries_failed_snapshot_flush_and_keeps_temp_until_success() {
     let cache = Cache::new(config, right.clone()).unwrap();
     let temp_path = cache.temp_store().path_for_block(0);
 
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
     cache.write_locked(4, &[200, 201, 202]).unwrap();
 
     wait_until(Duration::from_secs(2), || {
@@ -190,6 +222,7 @@ fn worker_retries_after_temp_delete_failure_and_clears_snapshot() {
     .unwrap();
     let temp_path = cache.temp_store().path_for_block(0);
 
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
     cache.write_locked(4, &[200, 201, 202]).unwrap();
 
     wait_until(Duration::from_secs(2), || {
@@ -261,20 +294,20 @@ fn worker_flushes_spilled_dirty_and_clears_spilled_entry() {
     let cache = Cache::new(config, right.clone()).unwrap();
     let temp_path = cache.temp_store().path_for_block(0);
 
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
-    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    let block = patterned_bytes(32, 0xA0);
+    cache.write_locked(0, &block).unwrap();
 
     wait_until(Duration::from_secs(2), || {
         let state = cache.state.lock().unwrap();
         state.temp_catalog.spilled_dirty.is_empty()
             && !temp_path.exists()
-            && right.storage_slice(0, 8) == vec![0, 1, 2, 3, 200, 201, 202, 7]
+            && right.storage_slice(0, 8) == block[..8]
     });
 
     let mut buffer = [0u8; 8];
     cache.read_locked(0, &mut buffer).unwrap();
 
-    assert_eq!(&buffer[..], &[0, 1, 2, 3, 200, 201, 202, 7]);
+    assert_eq!(&buffer[..], &block[..8]);
     assert!(right.take_calls().contains(&IoCall::Write {
         offset: 0,
         length: 32,
@@ -291,8 +324,8 @@ fn spilled_rehydrate_reads_temp_while_worker_flushes() {
     config.temp_dir = temp_dir.path().to_path_buf();
     let cache = Arc::new(Cache::new(config, right.clone()).unwrap());
 
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
-    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    let block = patterned_bytes(32, 0xA0);
+    cache.write_locked(0, &block).unwrap();
 
     wait_until(Duration::from_secs(2), || {
         cache
@@ -316,7 +349,7 @@ fn spilled_rehydrate_reads_temp_while_worker_flushes() {
     read_thread.join().unwrap();
 
     assert_eq!(right.storage_slice(0, 8), vec![0, 1, 2, 3, 4, 5, 6, 7]);
-    assert_eq!(&buffer[..], &[0, 1, 2, 3, 200, 201, 202, 7]);
+    assert_eq!(&buffer[..], &block[..8]);
 
     let calls = right.take_calls();
     assert!(calls.contains(&IoCall::Write {
@@ -336,7 +369,7 @@ fn spilled_rehydrate_reads_temp_while_worker_flushes() {
                 )
             })
             .count(),
-        1
+        0
     );
 }
 
@@ -354,8 +387,8 @@ fn spilled_rehydrate_reads_temp_with_gate_while_worker_flushes() {
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
     );
 
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
-    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    let block = patterned_bytes(32, 0xA0);
+    cache.write_locked(0, &block).unwrap();
     right.take_calls();
 
     assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(2)));
@@ -374,7 +407,7 @@ fn spilled_rehydrate_reads_temp_with_gate_while_worker_flushes() {
     assert!(right.calls_snapshot().is_empty());
     assert_eq!(gate.arrival_count(HookPoint::BeforeRightWrite), 1);
 
-    assert_eq!(&buffer[..], &[0, 1, 2, 3, 200, 201, 202, 7]);
+    assert_eq!(&buffer[..], &block[..8]);
     assert!(right.take_calls().is_empty());
 
     gate.open(HookPoint::BeforeRightWrite);
@@ -394,8 +427,8 @@ fn spilled_dirty_read_misses_temp_after_ack_before_retire() {
     let cache = Arc::new(
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
     );
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
-    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    let block = patterned_bytes(32, 0xA0);
+    cache.write_locked(0, &block).unwrap();
     right.take_calls();
 
     assert!(gate.wait_until_reached(
@@ -428,7 +461,7 @@ fn spilled_dirty_read_misses_temp_after_ack_before_retire() {
     let buffer = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
     read_thread.join().unwrap();
 
-    assert_eq!(&buffer[..], &[0, 1, 2, 3, 200, 201, 202, 7]);
+    assert_eq!(&buffer[..], &block[..8]);
     assert_eq!(
         cache
             .state
@@ -477,8 +510,8 @@ fn spilled_dirty_write_miss_installs_from_temp_without_remote_read() {
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
     );
 
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
-    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    let block = patterned_bytes(32, 0xA0);
+    cache.write_locked(0, &block).unwrap();
     right.take_calls();
 
     assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(2)));
@@ -487,7 +520,10 @@ fn spilled_dirty_write_miss_installs_from_temp_without_remote_read() {
 
     let mut buffer = [0u8; 8];
     cache.read_locked(0, &mut buffer).unwrap();
-    assert_eq!(&buffer[..], &[0, 1, 2, 3, 200, 150, 151, 7]);
+    let mut expected = block[..8].to_vec();
+    expected[5] = 150;
+    expected[6] = 151;
+    assert_eq!(&buffer[..], expected.as_slice());
 
     assert!(right.calls_snapshot().is_empty());
 

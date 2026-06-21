@@ -13,6 +13,8 @@ pub struct CacheConfig {
     pub lru_capacity_blocks: usize,
     pub block_size_bytes: u32,
     pub dirty_scan_interval: Duration,
+    pub pre_write_slots: usize,
+    pub pre_write_ttl: Duration,
     pub temp_backend: TempBackendKind,
     pub temp_slots: usize,
     pub temp_dir: PathBuf,

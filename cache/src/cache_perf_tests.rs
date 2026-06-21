@@ -21,6 +21,8 @@ fn perf_config(
         lru_capacity_blocks,
         block_size_bytes: BLOCK_SIZE,
         dirty_scan_interval,
+        pre_write_slots: 64,
+        pre_write_ttl: Duration::from_millis(200),
         temp_backend: TempBackendKind::File,
         temp_slots,
         temp_dir: temp_dir.path().to_path_buf(),
@@ -134,7 +136,7 @@ fn perf_p1_cold_read_keeps_backend_parallelism() {
 }
 
 #[test]
-fn perf_p2_baseline_full_block_cold_write_still_reads_before_write() {
+fn perf_p2_full_block_cold_write_avoids_read_before_write() {
     let temp_dir = TestTempDir::with_prefix("cache-perf-p2");
     let block_count = 4usize;
     let logical_len = BLOCK_SIZE as usize * block_count;
@@ -157,10 +159,10 @@ fn perf_p2_baseline_full_block_cold_write_still_reads_before_write() {
 
     assert_eq!(right.storage_slice(0, logical_len), expected);
     assert_eq!(
-        report.right_read_ops, block_count,
-        "baseline should reproduce full-block cold write read-before-write"
+        report.right_read_ops, 0,
+        "full-block cold write should avoid read-before-write under pre_write v1"
     );
-    assert_eq!(report.right_read_bytes, logical_len);
+    assert_eq!(report.right_read_bytes, 0);
     assert_eq!(report.right_write_bytes, logical_len);
 
     assert_quiesced_invariants(&cache, &config, Duration::from_secs(1));
@@ -221,10 +223,17 @@ fn perf_p4_temp_slot_wait_does_not_block_resident_hit() {
     cache
         .read_locked(resident_block_base, &mut [0u8; 1])
         .unwrap();
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
-    cache
-        .write_locked(BLOCK_SIZE as u64 + 36, &[210, 211])
-        .unwrap();
+    cache.write_locked(0, &vec![0xA1; BLOCK_SIZE as usize]).unwrap();
+    wait_until(Duration::from_secs(1), || {
+        cache
+            .debug_snapshot()
+            .spilled_dirty
+            .iter()
+            .any(|block| block.block_index == 0)
+    });
+    cache.read_locked(BLOCK_SIZE as u64, &mut [0u8; 1]).unwrap();
+    cache.read_locked(BLOCK_SIZE as u64 * 2, &mut [0u8; 1]).unwrap();
+    cache.patch_resident_for_test(2, 36..38, &[210, 211]).unwrap();
     let _ = cache.right().take_log();
 
     let scope = PerfScope::start(cache.as_ref());
@@ -232,7 +241,7 @@ fn perf_p4_temp_slot_wait_does_not_block_resident_hit() {
     let waiting = thread::spawn(move || {
         let mut buffer = [0u8; 1];
         waiting_cache
-            .read_locked(BLOCK_SIZE as u64 * 2, &mut buffer)
+            .read_locked(BLOCK_SIZE as u64 * 4, &mut buffer)
             .unwrap();
         buffer[0]
     });
@@ -252,7 +261,7 @@ fn perf_p4_temp_slot_wait_does_not_block_resident_hit() {
     let resident_hit_elapsed = hit_started_at.elapsed();
 
     cache.release_spilled_temp_for_test(0).unwrap();
-    assert_eq!(waiting.join().unwrap(), initial[BLOCK_SIZE as usize * 2]);
+    assert_eq!(waiting.join().unwrap(), initial[BLOCK_SIZE as usize * 4]);
     let report = scope.finish(cache.as_ref(), 5, 2);
 
     assert_eq!(

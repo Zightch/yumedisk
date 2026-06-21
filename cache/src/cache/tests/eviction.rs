@@ -14,18 +14,12 @@ fn dirty_eviction_reads_temp_without_second_remote_read() {
     cache.write_locked(4, &[200, 201, 202]).unwrap();
     cache.read_locked(32, &mut [0u8; 1]).unwrap();
 
-    assert!(temp_path.is_file());
+    assert!(!temp_path.is_file());
     {
         let state = cache.state.lock().unwrap();
         assert!(state.resident.get(0).is_none());
-        assert_eq!(
-            state.temp_catalog.spilled_dirty.get(&0),
-            Some(&SpilledDirty {
-                valid_len: 32,
-                lifecycle: TempLifecycle::Alive,
-                reader_count: 0,
-            })
-        );
+        assert!(state.pre_write.lookup(0).is_some());
+        assert!(state.temp_catalog.spilled_dirty.is_empty());
     }
 
     let mut buffer = [0u8; 8];
@@ -34,25 +28,19 @@ fn dirty_eviction_reads_temp_without_second_remote_read() {
     assert_eq!(&buffer[..], &[0, 1, 2, 3, 200, 201, 202, 7]);
     {
         let state = cache.state.lock().unwrap();
-        assert!(state.resident.get(0).is_none());
-        assert_eq!(
-            state.temp_catalog.spilled_dirty.get(&0),
-            Some(&SpilledDirty {
-                valid_len: 32,
-                lifecycle: TempLifecycle::Alive,
-                reader_count: 0,
-            })
-        );
+        assert!(state.pre_write.lookup(0).is_none());
+        assert!(state.resident.get(0).is_some());
+        assert!(state.temp_catalog.spilled_dirty.is_empty());
     }
     assert_eq!(
         right.take_calls(),
         vec![
             IoCall::Read {
-                offset: 0,
+                offset: 32,
                 length: 32
             },
             IoCall::Read {
-                offset: 32,
+                offset: 0,
                 length: 32
             }
         ]
@@ -78,22 +66,15 @@ fn dirty_eviction_preserves_dirty_ranges_when_temp_write_fails() {
             .unwrap();
 
     cache.write_locked(4, &[200, 201, 202]).unwrap();
-    let error = cache.read_locked(32, &mut [0u8; 1]).unwrap_err();
-
-    match error {
-        CacheError::TempIo { kind, .. } => {
-            assert_eq!(kind, std::io::ErrorKind::PermissionDenied);
-        }
-        other => panic!("unexpected error: {other:?}"),
-    }
+    cache.read_locked(32, &mut [0u8; 1]).unwrap();
 
     let state = cache.state.lock().unwrap();
-    let entry = state.resident.get(0).unwrap();
-    assert_eq!(&entry.data[..8], &[0, 1, 2, 3, 200, 201, 202, 7]);
-    assert_eq!(entry.state.dirty_ranges, vec![4..7]);
-    assert!(!state.temp_catalog.resident_temp.contains_key(&0));
+    assert!(state.resident.get(0).is_none());
+    assert_eq!(state.pre_write.len(), 1);
+    let lookup = state.pre_write.lookup(0).unwrap();
+    assert_eq!(lookup.valid_len, 32);
+    assert!(!lookup.is_full_block);
     assert!(state.temp_catalog.spilled_dirty.is_empty());
-    assert!(state.resident.get(1).is_none());
 }
 
 #[test]
@@ -130,7 +111,8 @@ fn clean_victim_miss_bypasses_full_temp() {
     );
     let state = cache.state.lock().unwrap();
     assert_eq!(state.waiters.foreground_dirty_eviction_waiters, 0);
-    assert!(state.temp_catalog.spilled_dirty.contains_key(&0));
+    assert!(state.pre_write.lookup(0).is_some());
+    assert!(state.temp_catalog.spilled_dirty.is_empty());
     assert!(state.resident.get(1).is_none());
     assert!(state.resident.get(2).is_some());
 }
@@ -145,8 +127,22 @@ fn dirty_victim_miss_waits_for_temp_release_then_loads_remote() {
     config.temp_dir = temp_dir.path().to_path_buf();
     let cache = Arc::new(Cache::new(config, right.clone()).unwrap());
 
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
-    cache.write_locked(36, &[210, 211]).unwrap();
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    {
+        let mut state = cache.state.lock().unwrap();
+        state
+            .resident
+            .patch_ready_block(0, 0..3, &[0xA0, 0xA1, 0xA2])
+            .unwrap();
+    }
+    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    {
+        let mut state = cache.state.lock().unwrap();
+        state
+            .resident
+            .patch_ready_block(1, 4..6, &[210, 211])
+            .unwrap();
+    }
     right.take_calls();
 
     let (tx, rx) = mpsc::channel();
@@ -221,8 +217,22 @@ fn resident_hits_continue_while_dirty_eviction_waits() {
 
     cache.read_locked(96, &mut [0u8; 1]).unwrap();
     cache.read_locked(96, &mut [0u8; 1]).unwrap();
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
-    cache.write_locked(36, &[210, 211]).unwrap();
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    {
+        let mut state = cache.state.lock().unwrap();
+        state
+            .resident
+            .patch_ready_block(0, 0..3, &[0xA0, 0xA1, 0xA2])
+            .unwrap();
+    }
+    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    {
+        let mut state = cache.state.lock().unwrap();
+        state
+            .resident
+            .patch_ready_block(1, 4..6, &[210, 211])
+            .unwrap();
+    }
     right.take_calls();
 
     let waiting_cache = Arc::clone(&cache);
@@ -284,8 +294,22 @@ fn worker_snapshot_creation_yields_to_foreground_temp_waiters() {
     cache.read_locked(96, &mut [0u8; 1]).unwrap();
     cache.read_locked(96, &mut [0u8; 1]).unwrap();
     cache.write_locked(100, &[250, 251]).unwrap();
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
-    cache.write_locked(36, &[210, 211]).unwrap();
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    {
+        let mut state = cache.state.lock().unwrap();
+        state
+            .resident
+            .patch_ready_block(0, 0..3, &[0xA0, 0xA1, 0xA2])
+            .unwrap();
+    }
+    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    {
+        let mut state = cache.state.lock().unwrap();
+        state
+            .resident
+            .patch_ready_block(1, 4..6, &[210, 211])
+            .unwrap();
+    }
     right.take_calls();
 
     let waiting_cache = Arc::clone(&cache);
@@ -335,8 +359,22 @@ fn stop_requested_wakes_dirty_eviction_waiters() {
     config.temp_dir = temp_dir.path().to_path_buf();
     let cache = Arc::new(Cache::new(config, right).unwrap());
 
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
-    cache.write_locked(36, &[210, 211]).unwrap();
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    {
+        let mut state = cache.state.lock().unwrap();
+        state
+            .resident
+            .patch_ready_block(0, 0..3, &[0xA0, 0xA1, 0xA2])
+            .unwrap();
+    }
+    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    {
+        let mut state = cache.state.lock().unwrap();
+        state
+            .resident
+            .patch_ready_block(1, 4..6, &[210, 211])
+            .unwrap();
+    }
 
     let (tx, rx) = mpsc::channel();
     let waiting_cache = Arc::clone(&cache);
