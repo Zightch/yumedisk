@@ -2,7 +2,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use super::super::Cache;
-use super::super::state::{CacheRuntimeState, TempOpKind, TempWriteReservation, WorkerAction};
+use super::super::state::{CacheRuntimeState, TempWriteReservation, WorkerAction};
+#[cfg(test)]
+use super::super::state::TempOpKind;
 use super::transitions;
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]

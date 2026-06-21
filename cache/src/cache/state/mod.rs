@@ -6,7 +6,9 @@ pub(super) use actions::{
     PrepareInsertResult, ReadBlockAction, TempWriteReservation, WaitReason, WorkerAction,
     WriteBlockAction,
 };
-pub(super) use temp_catalog::{ResidentTemp, SpilledDirty, TempCatalog};
+pub(super) use temp_catalog::TempCatalog;
+#[cfg(test)]
+pub(super) use temp_catalog::{ResidentTemp, SpilledDirty};
 pub(crate) use temp_catalog::{TempLifecycle, TempOpKind};
 pub(super) use waiters::Waiters;
 
@@ -145,15 +147,6 @@ impl CacheRuntimeState {
     ) -> Result<(), CacheError> {
         self.temp_catalog
             .move_spilled_dirty_to_resident_temp(block_index)
-    }
-
-    pub(super) fn can_reuse_retired_spilled_dirty(&self, block_index: u64) -> bool {
-        self.temp_catalog
-            .can_reuse_retired_spilled_dirty(block_index)
-    }
-
-    pub(super) fn can_delete_temp(&self, block_index: u64) -> bool {
-        self.temp_catalog.can_delete_temp(block_index)
     }
 
     pub(super) fn retire_temp_after_flush_success(
