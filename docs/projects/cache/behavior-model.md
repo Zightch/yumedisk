@@ -6,6 +6,8 @@
 
 本文不展开 worker 调度、`temp_slots` 计数、reader token、delete 前置条件等实现约束；这些内容统一放在 [运行约束](./runtime-constraints.md)。
 
+本文也不单独展开“谁会阻塞谁、哪些只是 best-effort 退让”的阻塞链口径；这些内容统一放在 [阻塞模型](./blocking-model.md)。
+
 ## 块模型
 
 当前 `rw` 缓存的结构主线固定理解为：

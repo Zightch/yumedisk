@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use super::super::Cache;
 use super::super::state::{
-    CacheRuntimeState, PrepareInsertResult, ReadBlockAction, WaitReason, WriteBlockAction,
+    BlockLocalWaitReason, CacheRuntimeState, PrepareInsertResult, ReadBlockAction,
+    TempBudgetWaitReason, WaitReason, WriteBlockAction,
 };
 use super::transitions;
 use crate::resident::LoadState;
@@ -287,7 +288,7 @@ impl<R: AtIo + 'static> Cache<R> {
                     self.wait_for_state_change(
                         state,
                         &mut waiting_for_temp_slot,
-                        WaitReason::Generic,
+                        WaitReason::BlockLocal(BlockLocalWaitReason::RemoteLoadInProgress),
                     )?;
                     continue;
                 }
@@ -347,14 +348,16 @@ impl<R: AtIo + 'static> Cache<R> {
         reason: WaitReason,
     ) -> Result<(), CacheError> {
         match reason {
-            WaitReason::Generic => {
-                Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
-            }
-            WaitReason::DirtyEvictionTempSlot => {
+            WaitReason::TempBudget(TempBudgetWaitReason::DirtyEvictionSlotsFull) => {
                 if !*waiting_for_temp_slot {
                     state.begin_foreground_dirty_eviction_waiter();
                     *waiting_for_temp_slot = true;
                 }
+            }
+            WaitReason::BlockLocal(_)
+            | WaitReason::ResidentAdmission(_)
+            | WaitReason::TempBudget(TempBudgetWaitReason::TempIoSlotsFull) => {
+                Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
             }
         }
 
@@ -364,8 +367,14 @@ impl<R: AtIo + 'static> Cache<R> {
         #[cfg(any(test, feature = "test-hooks"))]
         self.deps.waits().record(
             match reason {
-                WaitReason::Generic => WaitKind::Generic,
-                WaitReason::DirtyEvictionTempSlot => WaitKind::TempSlot,
+                WaitReason::TempBudget(TempBudgetWaitReason::DirtyEvictionSlotsFull) => {
+                    WaitKind::TempSlot
+                }
+                WaitReason::BlockLocal(_)
+                | WaitReason::ResidentAdmission(_)
+                | WaitReason::TempBudget(TempBudgetWaitReason::TempIoSlotsFull) => {
+                    WaitKind::Generic
+                }
             },
             wait_started_at.elapsed(),
         );

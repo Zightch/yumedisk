@@ -22,8 +22,8 @@ use crate::resident::TwoQueueResident;
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{
-    CacheSnapshot, HookPoint, SpilledDirtySnapshot, TempConcurrencySnapshot, TempFailureController,
-    TempIoLogEntry, TempIoStats, TestHooks, WaitStatsSnapshot,
+    ActiveTempOpSnapshot, CacheSnapshot, HookPoint, SpilledDirtySnapshot, TempConcurrencySnapshot,
+    TempFailureController, TempIoLogEntry, TempIoStats, TestHooks, WaitStatsSnapshot,
 };
 use crate::touched::TouchedLayout;
 use crate::{AtIo, CacheConfig, CacheError};
@@ -185,13 +185,22 @@ impl<R: AtIo + 'static> Cache<R> {
                 .collect::<Vec<_>>();
             spilled_dirty.sort_by_key(|block| block.block_index);
 
-            let mut active_temp_blocks = state
+            let mut active_temp_ops = state
                 .temp_catalog
                 .active_temp_ops
-                .keys()
-                .copied()
+                .iter()
+                .map(|(&block_index, &kind)| ActiveTempOpSnapshot {
+                    block_index,
+                    kind: kind.into(),
+                })
+                .collect::<Vec<_>>();
+            active_temp_ops.sort_by_key(|op| (op.block_index, op.kind as u8));
+            let mut active_temp_blocks = active_temp_ops
+                .iter()
+                .map(|op| op.block_index)
                 .collect::<Vec<_>>();
             active_temp_blocks.sort_unstable();
+            active_temp_blocks.dedup();
             let mut temp_installing_blocks = state
                 .temp_catalog
                 .temp_installing_to_resident
@@ -203,6 +212,7 @@ impl<R: AtIo + 'static> Cache<R> {
             CacheSnapshot {
                 resident,
                 spilled_dirty,
+                active_temp_ops,
                 active_temp_blocks,
                 temp_installing_blocks,
                 foreground_dirty_eviction_waiters: state.waiters.foreground_dirty_eviction_waiters,

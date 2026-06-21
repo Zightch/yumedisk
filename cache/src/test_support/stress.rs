@@ -297,6 +297,16 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
         active_temp_set.len(),
         config.temp_slots
     );
+    let active_temp_op_blocks = snapshot
+        .active_temp_ops
+        .iter()
+        .map(|op| op.block_index)
+        .collect::<Vec<_>>();
+    let active_temp_op_set = unique_set("active_temp_ops", &active_temp_op_blocks);
+    assert_eq!(
+        active_temp_set, active_temp_op_set,
+        "active temp op blocks must match active temp block summary"
+    );
     for block_index in &snapshot.active_temp_blocks {
         let resident_uses_temp = resident_map.contains_key(block_index);
         assert!(

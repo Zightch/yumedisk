@@ -47,6 +47,7 @@ BackendRust
 - [主要组件](./components.md)
 - [使用模型](./usage-model.md)
 - [行为模型](./behavior-model.md)：描述前台读写、miss、淘汰和 flush 的对外可见行为
+- [阻塞模型](./blocking-model.md)：描述当前阻塞链、放行边界和 worker 跳过口径
 - [运行约束](./runtime-constraints.md)：描述 temp、slot、worker、reader token 等内部实现约束
 - [性能指标](./perf.md)
 

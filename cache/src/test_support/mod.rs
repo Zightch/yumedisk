@@ -20,8 +20,8 @@ pub use perf::{
 pub(crate) use perf::{TempIoRecorder, WaitRecorder};
 pub use quiesce::{QuiesceTimeout, wait_for_quiesce, wait_until};
 pub use snapshot::{
-    CacheSnapshot, LoadStateSnapshot, QueueKindSnapshot, ResidentBlockSnapshot, ResidentSnapshot,
-    SpilledDirtySnapshot,
+    ActiveTempOpKindSnapshot, ActiveTempOpSnapshot, CacheSnapshot, LoadStateSnapshot,
+    QueueKindSnapshot, ResidentBlockSnapshot, ResidentSnapshot, SpilledDirtySnapshot,
 };
 pub use stress::{
     DeterministicRng, ReferenceModel, assert_quiesced_invariants, assert_runtime_invariants,

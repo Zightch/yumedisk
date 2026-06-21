@@ -68,6 +68,16 @@
 - `temp_*` 用于判断 spill、flush 和临时副本路径成本
 - `wait_*` 用于判断前台是否被共享状态或 `temp` 压力拖慢
 
+当前要明确一条边界：
+
+- `wait_temp_slot_*`
+  - 主要对应 `DirtyEvictionSlotsFull`
+- `wait_generic_*`
+  - 当前仍是聚合项
+  - 会同时吸收块级阻塞、resident admission 阻塞和 `TempIoSlotsFull`
+
+更细的阻塞源定义见 [阻塞模型](./blocking-model.md)。
+
 ## 核心指标
 
 ### 热读收益

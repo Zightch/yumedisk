@@ -2,9 +2,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use super::super::Cache;
-use super::super::state::{CacheRuntimeState, TempWriteReservation, WorkerAction};
 #[cfg(test)]
 use super::super::state::TempOpKind;
+use super::super::state::{CacheRuntimeState, TempWriteReservation, WorkerAction};
 use super::transitions;
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -211,7 +211,7 @@ impl<R: AtIo + 'static> Cache<R> {
 
         let block_index = match state
             .resident
-            .select_snapshot_candidate(|block_index| !state.has_any_temp_op(block_index))
+            .select_snapshot_candidate(|block_index| !state.has_active_temp_op(block_index))
         {
             Some(block_index) => block_index,
             None => return Ok(None),

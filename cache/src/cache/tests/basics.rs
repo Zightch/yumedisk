@@ -129,6 +129,7 @@ fn debug_snapshot_reports_resident_state_for_test_build() {
     assert_eq!(snapshot.resident.fifo_order, vec![0]);
     assert!(snapshot.resident.lru_order.is_empty());
     assert!(snapshot.spilled_dirty.is_empty());
+    assert!(snapshot.active_temp_ops.is_empty());
     assert!(snapshot.active_temp_blocks.is_empty());
     assert_eq!(snapshot.foreground_dirty_eviction_waiters, 0);
     assert!(!snapshot.stop_requested);

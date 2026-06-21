@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::cache::TempLifecycle;
+use crate::cache::{TempLifecycle, TempOpKind};
 use crate::resident::{LoadState, QueueRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,10 +60,34 @@ pub struct SpilledDirtySnapshot {
     pub reader_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTempOpKindSnapshot {
+    SnapshotWrite,
+    Flush,
+    Delete,
+}
+
+impl From<TempOpKind> for ActiveTempOpKindSnapshot {
+    fn from(value: TempOpKind) -> Self {
+        match value {
+            TempOpKind::SnapshotWrite => Self::SnapshotWrite,
+            TempOpKind::Flush => Self::Flush,
+            TempOpKind::Delete => Self::Delete,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveTempOpSnapshot {
+    pub block_index: u64,
+    pub kind: ActiveTempOpKindSnapshot,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CacheSnapshot {
     pub resident: ResidentSnapshot,
     pub spilled_dirty: Vec<SpilledDirtySnapshot>,
+    pub active_temp_ops: Vec<ActiveTempOpSnapshot>,
     pub active_temp_blocks: Vec<u64>,
     pub temp_installing_blocks: Vec<u64>,
     pub foreground_dirty_eviction_waiters: usize,

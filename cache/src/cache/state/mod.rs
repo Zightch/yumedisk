@@ -3,8 +3,8 @@ mod temp_catalog;
 mod waiters;
 
 pub(super) use actions::{
-    PrepareInsertResult, ReadBlockAction, TempWriteReservation, WaitReason, WorkerAction,
-    WriteBlockAction,
+    BlockLocalWaitReason, PrepareInsertResult, ReadBlockAction, ResidentAdmissionWaitReason,
+    TempBudgetWaitReason, TempWriteReservation, WaitReason, WorkerAction, WriteBlockAction,
 };
 pub(super) use temp_catalog::TempCatalog;
 #[cfg(test)]
@@ -50,12 +50,20 @@ impl CacheRuntimeState {
         self.temp_catalog.in_flight_count()
     }
 
-    pub(super) fn has_any_temp_op(&self, block_index: u64) -> bool {
-        self.temp_catalog.has_any_op(block_index)
+    pub(super) fn has_active_temp_op(&self, block_index: u64) -> bool {
+        self.temp_catalog.has_active_op(block_index)
     }
 
     pub(super) fn has_snapshot_temp_write(&self, block_index: u64) -> bool {
         self.temp_catalog.has_snapshot_write(block_index)
+    }
+
+    pub(super) fn resident_admission_blocked_by_temp_op(&self, block_index: u64) -> bool {
+        self.has_active_temp_op(block_index)
+    }
+
+    pub(super) fn resident_promotion_blocked_by_temp_state(&self, block_index: u64) -> bool {
+        self.has_resident_temp(block_index) || self.has_active_temp_op(block_index)
     }
 
     pub(super) fn reserve_snapshot_temp_write(&mut self, block_index: u64) {

@@ -17,9 +17,30 @@ pub(crate) enum WriteBlockAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockLocalWaitReason {
+    SnapshotWriteInProgress,
+    RemoteLoadInProgress,
+    TempInstallInProgress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResidentAdmissionWaitReason {
+    VictimTempOpInProgress,
+    VictimNotReady,
+    VictimHasPendingPatches,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TempBudgetWaitReason {
+    DirtyEvictionSlotsFull,
+    TempIoSlotsFull,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WaitReason {
-    Generic,
-    DirtyEvictionTempSlot,
+    BlockLocal(BlockLocalWaitReason),
+    ResidentAdmission(ResidentAdmissionWaitReason),
+    TempBudget(TempBudgetWaitReason),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,6 +1,7 @@
 use super::super::Cache;
 use super::super::state::{
-    CacheRuntimeState, PrepareInsertResult, ReadBlockAction, TempWriteReservation, WaitReason,
+    BlockLocalWaitReason, CacheRuntimeState, PrepareInsertResult, ReadBlockAction,
+    ResidentAdmissionWaitReason, TempBudgetWaitReason, TempWriteReservation, WaitReason,
     WriteBlockAction,
 };
 use super::transitions;
@@ -16,8 +17,8 @@ impl<R: AtIo + 'static> Cache<R> {
         buffer: &mut [u8],
         valid_len: usize,
     ) -> Result<ReadBlockAction, CacheError> {
-        if self.should_wait_for_resident_temp_op(state, touched.block_index) {
-            return Ok(ReadBlockAction::Wait(WaitReason::Generic));
+        if let Some(reason) = self.block_local_wait_reason(state, touched.block_index) {
+            return Ok(ReadBlockAction::Wait(WaitReason::BlockLocal(reason)));
         }
         match state
             .resident
@@ -29,7 +30,9 @@ impl<R: AtIo + 'static> Cache<R> {
                 self.record_resident_hit(state, touched.block_index)?;
                 Ok(ReadBlockAction::Copied)
             }
-            Some(LoadState::LoadingRemote) => Ok(ReadBlockAction::Wait(WaitReason::Generic)),
+            Some(LoadState::LoadingRemote) => Ok(ReadBlockAction::Wait(WaitReason::BlockLocal(
+                BlockLocalWaitReason::RemoteLoadInProgress,
+            ))),
             None => {
                 if self
                     .try_begin_temp_read(state, touched.block_index)
@@ -52,8 +55,8 @@ impl<R: AtIo + 'static> Cache<R> {
         data: &[u8],
         valid_len: usize,
     ) -> Result<WriteBlockAction, CacheError> {
-        if self.should_wait_for_resident_temp_op(state, touched.block_index) {
-            return Ok(WriteBlockAction::Wait(WaitReason::Generic));
+        if let Some(reason) = self.block_local_wait_reason(state, touched.block_index) {
+            return Ok(WriteBlockAction::Wait(WaitReason::BlockLocal(reason)));
         }
         let patch_slice = self.patch_slice(touched, data)?;
         match state
@@ -70,7 +73,9 @@ impl<R: AtIo + 'static> Cache<R> {
                 self.record_resident_hit(state, touched.block_index)?;
                 Ok(WriteBlockAction::Patched)
             }
-            Some(LoadState::LoadingRemote) => Ok(WriteBlockAction::Wait(WaitReason::Generic)),
+            Some(LoadState::LoadingRemote) => Ok(WriteBlockAction::Wait(WaitReason::BlockLocal(
+                BlockLocalWaitReason::RemoteLoadInProgress,
+            ))),
             None => self.prepare_write_miss(
                 state,
                 touched.block_index,
@@ -122,7 +127,9 @@ impl<R: AtIo + 'static> Cache<R> {
         valid_len: usize,
     ) -> Result<WriteBlockAction, CacheError> {
         if state.is_temp_installing(block_index) {
-            return Ok(WriteBlockAction::Wait(WaitReason::Generic));
+            return Ok(WriteBlockAction::Wait(WaitReason::BlockLocal(
+                BlockLocalWaitReason::TempInstallInProgress,
+            )));
         }
 
         if self.try_begin_temp_install(state, block_index).is_some() {
@@ -159,8 +166,10 @@ impl<R: AtIo + 'static> Cache<R> {
             Some(block_index) => block_index,
             None => return Ok(PrepareInsertResult::Reserved),
         };
-        if state.has_any_temp_op(victim_block_index) {
-            return Ok(PrepareInsertResult::Wait(WaitReason::Generic));
+        if state.resident_admission_blocked_by_temp_op(victim_block_index) {
+            return Ok(PrepareInsertResult::Wait(WaitReason::ResidentAdmission(
+                ResidentAdmissionWaitReason::VictimTempOpInProgress,
+            )));
         }
         let (load_state, has_dirty_ranges, has_pending_patches) =
             {
@@ -177,8 +186,15 @@ impl<R: AtIo + 'static> Cache<R> {
             };
         let has_resident_temp = state.has_resident_temp(victim_block_index);
 
-        if load_state != LoadState::Ready || has_pending_patches {
-            return Ok(PrepareInsertResult::Wait(WaitReason::Generic));
+        if load_state != LoadState::Ready {
+            return Ok(PrepareInsertResult::Wait(WaitReason::ResidentAdmission(
+                ResidentAdmissionWaitReason::VictimNotReady,
+            )));
+        }
+        if has_pending_patches {
+            return Ok(PrepareInsertResult::Wait(WaitReason::ResidentAdmission(
+                ResidentAdmissionWaitReason::VictimHasPendingPatches,
+            )));
         }
 
         if !has_dirty_ranges && !has_resident_temp {
@@ -192,10 +208,14 @@ impl<R: AtIo + 'static> Cache<R> {
 
         if has_dirty_ranges {
             if !has_resident_temp && state.temp_live_count() >= self.config.temp_slots {
-                return Ok(PrepareInsertResult::Wait(WaitReason::DirtyEvictionTempSlot));
+                return Ok(PrepareInsertResult::Wait(WaitReason::TempBudget(
+                    TempBudgetWaitReason::DirtyEvictionSlotsFull,
+                )));
             }
             if state.temp_in_flight_count() >= self.config.temp_slots {
-                return Ok(PrepareInsertResult::Wait(WaitReason::Generic));
+                return Ok(PrepareInsertResult::Wait(WaitReason::TempBudget(
+                    TempBudgetWaitReason::TempIoSlotsFull,
+                )));
             }
             let data = {
                 let entry = state.resident.get(victim_block_index).ok_or(
@@ -228,12 +248,16 @@ impl<R: AtIo + 'static> Cache<R> {
         Ok(PrepareInsertResult::Reserved)
     }
 
-    fn should_wait_for_resident_temp_op(
+    fn block_local_wait_reason(
         &self,
         state: &CacheRuntimeState,
         block_index: u64,
-    ) -> bool {
-        state.has_snapshot_temp_write(block_index)
+    ) -> Option<BlockLocalWaitReason> {
+        if state.has_snapshot_temp_write(block_index) {
+            return Some(BlockLocalWaitReason::SnapshotWriteInProgress);
+        }
+
+        None
     }
 
     fn try_begin_temp_read(
@@ -271,9 +295,7 @@ impl<R: AtIo + 'static> Cache<R> {
         };
         if matches!(queue_ref, QueueRef::Fifo(_)) {
             if let Some(victim_block_index) = state.resident.select_promotion_victim() {
-                if state.has_resident_temp(victim_block_index)
-                    || state.has_any_temp_op(victim_block_index)
-                {
+                if state.resident_promotion_blocked_by_temp_state(victim_block_index) {
                     return Ok(());
                 }
             }

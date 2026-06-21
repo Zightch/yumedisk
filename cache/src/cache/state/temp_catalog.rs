@@ -70,7 +70,7 @@ impl TempCatalog {
             .count()
     }
 
-    pub(super) fn has_any_op(&self, block_index: u64) -> bool {
+    pub(super) fn has_active_op(&self, block_index: u64) -> bool {
         self.active_temp_ops.contains_key(&block_index)
     }
 
@@ -111,7 +111,7 @@ impl TempCatalog {
             .spilled_dirty
             .iter()
             .filter(|(block_index, spilled)| {
-                spilled.lifecycle == TempLifecycle::Alive && !self.has_any_op(**block_index)
+                spilled.lifecycle == TempLifecycle::Alive && !self.has_active_op(**block_index)
             })
             .map(|(block_index, _)| *block_index)
             .min();
@@ -122,7 +122,7 @@ impl TempCatalog {
         self.resident_temp
             .iter()
             .filter(|(block_index, temp)| {
-                temp.lifecycle == TempLifecycle::Alive && !self.has_any_op(**block_index)
+                temp.lifecycle == TempLifecycle::Alive && !self.has_active_op(**block_index)
             })
             .map(|(block_index, _)| *block_index)
             .min()
@@ -314,7 +314,7 @@ impl TempCatalog {
     }
 
     pub(super) fn can_delete_temp(&self, block_index: u64) -> bool {
-        if self.has_any_op(block_index) {
+        if self.has_active_op(block_index) {
             return false;
         }
 
