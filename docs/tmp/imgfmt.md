@@ -141,6 +141,8 @@
 
 - 单文件
 - `VMware` 可直接使用
+- `Workstation / Fusion`
+- hosted 日常单机 VM
 - hosted base disk
 - `monolithicSparse`
 - 自包含单盘内容
@@ -149,18 +151,30 @@
 - 不做 multi-extent
 - 不做 split sparse / split flat
 - 不做 stream optimized
+- 不做 `vmfsFlat / vmfsSparse / vmfsThin`
+
+当前阶段运行时语义固定为：
+
+- `img_file` 构造完成后，资源冻结
+- 不允许 `img_file` 运行期新增 extent 文件
+- 不允许 `img_file` 运行期新增 parent chain
+- 打开阶段所有资源补全都只能在 `img_res_checker` 内完成
 
 明确拒绝：
 
 - 任何需要找父盘的 `vmdk`
 - 任何多文件布局
 - 任何只保存增量变化而不是完整盘内容的链式盘
+- 任何 `twoGbMaxExtentSparse`
+- 任何 `ESXi` 主路径盘型
 
 主要原因：
 
 - `vmdk` 类型分支非常多
 - 如果不强收口，第一版会直接掉进 descriptor / extent / parent / snapshot 复杂度
 - 当前 `img_io` 右侧只有单文件宿主对象，天然更适合单文件自包含 `vmdk`
+- `Workstation / Fusion` 的 hosted 日常主路径里，`monolithicSparse` 足以作为第一阶段收口
+- `twoGbMaxExtentSparse` 虽然是正式能力，但它会引入运行期新增 extent 文件的问题，不适合作为第一阶段
 
 ### 9.4 `qcow2`
 
@@ -209,5 +223,6 @@
 如果以“尽快对接 `VMware` 生态”为优先级，则：
 
 - 可以直接切 `vmdk`
-- 但必须把第一阶段范围锁死在 `monolithicSparse`
+- 但必须把第一阶段范围锁死在 `Workstation / Fusion + monolithicSparse`
 - 不能一开始就尝试覆盖 `vmdk` 全类型
+- 同时把 `img_file` 构造后的资源冻结写成当前阶段硬边界

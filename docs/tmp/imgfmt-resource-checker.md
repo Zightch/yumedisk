@@ -12,12 +12,17 @@
 - `imgfmt` 右侧资源模型采用“节点内多 item，节点间单父链”的树结构。
 - `imgfmt` 把“资源补全 / 资源校验 / 安全修复”与“最终 `img_file` 运行时”明确拆层。
 - `imgfmt` 在发现资源不足时，只向上层抛出“需要什么资源”的请求；由上层自行解析路径、打开文件、构造 `img_io`、更新资源树，再通知检查器继续推进。
-- 该模型必须同时适用于：
+- 长期该模型必须同时适用于：
   - 单文件 raw
   - 单文件 VDI
   - VDI 差分子盘 + 只读父盘
   - 后续 VMDK 多 extent
   - 后续 QCOW2 / VHD / VHDX backing chain
+- 当前 `VMDK` 第一阶段范围先强收口为：
+  - `Workstation / Fusion`
+  - hosted 日常单机 VM
+  - `monolithicSparse`
+  - `img_file` 构造后资源冻结
 
 ## 2. 当前现状
 
@@ -147,6 +152,8 @@ typedef struct img_res {
 - `img_res` 是资源树本体，不是状态机
 - 上层负责创建、更新、销毁 `img_res`
 - `img_file` 最终持有已经完整且冻结的 `img_res`
+- 当前阶段一旦 `img_file` 构造完成，`img_res` 立即冻结
+- 当前阶段不允许 `img_file` 运行期继续请求新增 `item` 或新增 `parent`
 
 ### 3.5 `img_res_checker`
 
@@ -197,6 +204,13 @@ typedef struct img_res_checker {
 - 它消费的是完整、冻结后的 `img_res`
 - `img_file` close 只释放 `imgfmt` 自己的 runtime context
 - `img_io` 生命周期默认仍由上层管理，除非后续单独引入拥有权策略
+
+当前阶段再补一条硬边界：
+
+- `img_res_checker` 只存在于打开阶段
+- 一旦 `img_file` 构造完成，检查器职责结束
+- 当前阶段不为 `img_file` 设计运行期 request 接口
+- 如果后续接入 `twoGbMaxExtentSparse` 这类运行期可能新增本地 extent 的格式，再单独放开“节点内 local item 扩展请求”
 
 ## 4. 检查器流程
 
@@ -353,6 +367,11 @@ typedef struct img_res_request {
 
 但这些都只是包装层，核心真实结构仍是“显式检查器 + 显式资源树更新”。
 
+当前阶段这里再固定一条：
+
+- request 只存在于 `img_res_checker` 打开阶段
+- 当前阶段不存在 `img_file` 运行期继续向上层要资源的公开接口
+
 ## 5. 单文件快捷入口
 
 现有：
@@ -377,6 +396,12 @@ img_status img_file_open(
 - 继续服务单文件简单格式
 - 继续服务历史调用方
 - 不再作为多文件 / 父子盘能力的唯一真实结构继续扩展
+
+如果当前打开目标属于第一阶段 `VMDK` 范围，则该快捷入口的冻结语义同样成立：
+
+- 打开完成后资源冻结
+- 不支持运行期新增 extent
+- 不支持运行期新增父盘链
 
 ## 6. VDI 快照链的最小收口
 
@@ -416,7 +441,8 @@ base 盘要求：
 5. 为 `VDI` 新增 `DIFF` 类型与元数据校验逻辑。
 6. 实现 `VDI` 子盘未分配块回退父盘读路径。
 7. 调整 `VDI` repair 规则，按 base / diff 分流。
-8. 再考虑单独的 `imgsnap` 或其他上层快照工具。
+8. 为后续 `VMDK` 正式文档补清“当前只收 `Workstation / Fusion + monolithicSparse + 资源冻结`”。
+9. 再考虑单独的 `imgsnap` 或其他上层快照工具。
 
 ## 8. 开发原则约束
 
