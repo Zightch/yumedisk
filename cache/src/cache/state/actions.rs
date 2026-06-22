@@ -3,8 +3,13 @@ use crate::pre_write::{PreWriteReservation, PreWriteSnapshot};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReadBlockAction {
     Copied,
-    LoadRemote { block_index: u64, block_base: u64 },
-    LoadTemp { block_index: u64 },
+    LoadRemote {
+        block_index: u64,
+        block_base: u64,
+    },
+    LoadTemp {
+        block_index: u64,
+    },
     MaterializePreWrite {
         reservation: PreWriteReservation,
         snapshot: PreWriteSnapshot,
@@ -16,8 +21,13 @@ pub(crate) enum ReadBlockAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WriteBlockAction {
     Patched,
-    LoadRemote { block_index: u64, block_base: u64 },
-    LoadTempForInstall { block_index: u64 },
+    LoadRemote {
+        block_index: u64,
+        block_base: u64,
+    },
+    LoadTempForInstall {
+        block_index: u64,
+    },
     PreWritePatched,
     PromotePreWriteToTemp {
         reservation: PreWriteReservation,

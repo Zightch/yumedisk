@@ -148,11 +148,7 @@ fn dirty_victim_miss_waits_for_temp_release_then_loads_remote() {
             .unwrap();
     }
     right.take_calls();
-    assert!(gate.wait_until_reached(
-        HookPoint::BeforeRightWrite,
-        1,
-        Duration::from_secs(2)
-    ));
+    assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(2)));
 
     let (tx, rx) = mpsc::channel();
     let read_cache = Arc::clone(&cache);
@@ -197,8 +193,15 @@ fn dirty_victim_miss_waits_for_temp_release_then_loads_remote() {
         length: 32
     }));
     assert_eq!(
-        calls.iter()
-            .filter(|call| matches!(call, IoCall::Read { offset: 64, length: 32 }))
+        calls
+            .iter()
+            .filter(|call| matches!(
+                call,
+                IoCall::Read {
+                    offset: 64,
+                    length: 32
+                }
+            ))
             .count(),
         1
     );
@@ -252,11 +255,7 @@ fn resident_hits_continue_while_dirty_eviction_waits() {
             .unwrap();
     }
     right.take_calls();
-    assert!(gate.wait_until_reached(
-        HookPoint::BeforeRightWrite,
-        1,
-        Duration::from_secs(2)
-    ));
+    assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(2)));
 
     let waiting_cache = Arc::clone(&cache);
     let waiting_thread = thread::spawn(move || {
@@ -333,11 +332,7 @@ fn worker_snapshot_creation_yields_to_foreground_temp_waiters() {
             .unwrap();
     }
     right.take_calls();
-    assert!(gate.wait_until_reached(
-        HookPoint::BeforeRightWrite,
-        1,
-        Duration::from_secs(2)
-    ));
+    assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(2)));
 
     let waiting_cache = Arc::clone(&cache);
     let waiting_thread = thread::spawn(move || {
@@ -385,9 +380,8 @@ fn stop_requested_wakes_dirty_eviction_waiters() {
     config.fifo_capacity_blocks = 1;
     config.dirty_scan_interval = Duration::from_secs(60);
     config.temp_dir = temp_dir.path().to_path_buf();
-    let cache = Arc::new(
-        Cache::new_for_test(config, right, TestHooks::with_gate(gate.clone())).unwrap(),
-    );
+    let cache =
+        Arc::new(Cache::new_for_test(config, right, TestHooks::with_gate(gate.clone())).unwrap());
 
     cache.read_locked(0, &mut [0u8; 1]).unwrap();
     {
@@ -405,11 +399,7 @@ fn stop_requested_wakes_dirty_eviction_waiters() {
             .patch_ready_block(1, 4..6, &[210, 211])
             .unwrap();
     }
-    assert!(gate.wait_until_reached(
-        HookPoint::BeforeRightWrite,
-        1,
-        Duration::from_secs(2)
-    ));
+    assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(2)));
 
     let (tx, rx) = mpsc::channel();
     let waiting_cache = Arc::clone(&cache);

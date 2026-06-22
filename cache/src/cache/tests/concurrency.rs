@@ -186,12 +186,22 @@ fn concurrent_same_block_write_miss_materializes_once_after_pre_write_merge_with
     let (second_read_tx, second_read_rx) = mpsc::channel();
     let second_read = thread::spawn(move || {
         let mut buffer = [0u8; 16];
-        let result = second_read_cache.read_locked(0, &mut buffer).map(|_| buffer);
+        let result = second_read_cache
+            .read_locked(0, &mut buffer)
+            .map(|_| buffer);
         second_read_tx.send(result).unwrap();
     });
 
-    assert!(first_read_rx.recv_timeout(Duration::from_millis(50)).is_err());
-    assert!(second_read_rx.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(
+        first_read_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err()
+    );
+    assert!(
+        second_read_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err()
+    );
     assert!(right.calls_snapshot().is_empty());
     assert_eq!(gate.arrival_count(HookPoint::BeforeRightRead), 1);
 

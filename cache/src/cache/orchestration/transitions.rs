@@ -1,12 +1,10 @@
 use std::ops::Range;
 
-use super::super::state::{
-    CacheRuntimeState, QueuedTempWrite, SnapshotTempWriteMode, TempOpKind,
-};
+use super::super::state::{CacheRuntimeState, QueuedTempWrite, SnapshotTempWriteMode, TempOpKind};
+use crate::CacheError;
 use crate::pre_write::{PreWriteReservation, PreWriteReservationKind};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::TempConcurrencyRecorder;
-use crate::CacheError;
 
 pub(super) fn finish_remote_load_success(
     state: &mut CacheRuntimeState,
@@ -42,11 +40,9 @@ pub(super) fn install_pre_write_block_to_resident(
         .resident
         .mark_dirty_ranges(reservation.block_index, dirty_ranges)?;
     match reservation.kind {
-        PreWriteReservationKind::ReadMaterialize => {
-            state
-                .pre_write
-                .finish_read_materialize(reservation.block_index, reservation.reservation_id)
-        }
+        PreWriteReservationKind::ReadMaterialize => state
+            .pre_write
+            .finish_read_materialize(reservation.block_index, reservation.reservation_id),
         PreWriteReservationKind::TempDrain { .. } => Err(CacheError::InvariantViolation(
             "pre_write temp drain reservation used for resident install",
         )),
@@ -154,8 +150,7 @@ fn record_temp_completion(
     temp_concurrency.record_completion(kind);
     temp_concurrency.record_in_flight(state.temp_in_flight_count());
     temp_concurrency.record_flush_in_flight(state.temp_flush_in_flight_count());
-    temp_concurrency
-        .record_snapshot_write_in_flight(state.temp_snapshot_write_in_flight_count());
+    temp_concurrency.record_snapshot_write_in_flight(state.temp_snapshot_write_in_flight_count());
     temp_concurrency.record_live(state.temp_live_count());
 }
 

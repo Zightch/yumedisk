@@ -155,7 +155,13 @@ fn sequential_half_block_writes_fill_pre_write_without_first_remote_read() {
 
     cache.write_locked(16, &second).unwrap();
     wait_until(Duration::from_secs(1), || {
-        cache.state.lock().unwrap().temp_catalog.spilled_dirty.contains_key(&0)
+        cache
+            .state
+            .lock()
+            .unwrap()
+            .temp_catalog
+            .spilled_dirty
+            .contains_key(&0)
     });
 
     assert!(right.calls_snapshot().is_empty());
@@ -198,7 +204,8 @@ fn write_locked_spans_multiple_blocks_without_backend_write() {
         length: 32
     }));
     assert_eq!(
-        calls.iter()
+        calls
+            .iter()
             .filter(|call| matches!(call, IoCall::Read { .. }))
             .count(),
         2

@@ -14,8 +14,9 @@ pub use faults::{FailureRuleId, IoFailureController, TempFailureController, Temp
 pub use hooks::{GateHook, HookPoint, ManualGateController, StateDumpHook, TestHooks};
 pub use io::{FileBackedAtIo, IoLogEntry, IoOperation, IoTimings, MemoryAtIo, TestAtIo};
 pub use perf::{
-    HeavyIoBreakdown, HeavyIoKind, HeavyIoStage, HeavyIoStatsSnapshot, PerfReport, PerfScope,
-    TempIoLogEntry, TempIoOperation, TempIoStats, WaitKind, WaitStatsSnapshot,
+    HeavyIoBreakdown, HeavyIoGateStatsSnapshot, HeavyIoGateWaitBreakdown, HeavyIoKind,
+    HeavyIoStage, HeavyIoStatsSnapshot, PerfReport, PerfScope, TempIoLogEntry, TempIoOperation,
+    TempIoStats, WaitKind, WaitStatsSnapshot,
 };
 pub(crate) use perf::{HeavyIoRecorder, TempIoRecorder, WaitRecorder};
 pub use quiesce::{QuiesceTimeout, wait_for_quiesce, wait_until};

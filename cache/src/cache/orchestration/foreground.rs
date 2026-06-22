@@ -4,15 +4,15 @@ use std::time::Instant;
 
 use super::super::Cache;
 use super::super::state::{
-    BlockLocalWaitReason, CacheRuntimeState, PrepareInsertResult, QueuedTempWrite,
-    ReadBlockAction, SnapshotTempWriteMode, TempBudgetWaitReason, TempWriteReservation,
-    WaitReason, WriteBlockAction,
+    BlockLocalWaitReason, CacheRuntimeState, PrepareInsertResult, QueuedTempWrite, ReadBlockAction,
+    SnapshotTempWriteMode, TempBudgetWaitReason, TempWriteReservation, WaitReason,
+    WriteBlockAction,
 };
 use super::transitions;
 use crate::pre_write::ranges;
 use crate::resident::LoadState;
 #[cfg(any(test, feature = "test-hooks"))]
-use crate::test_support::{HeavyIoKind, HeavyIoStage, HookPoint, WaitKind};
+use crate::test_support::{HeavyIoStage, HookPoint, WaitKind};
 use crate::touched::TouchedBlock;
 use crate::{AtIo, CacheError};
 
@@ -96,7 +96,8 @@ impl<R: AtIo + 'static> Cache<R> {
                     Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
                     drop(state);
                     let mut loaded_block = vec![0u8; valid_len];
-                    let read_result = self.read_temp_block_foreground(block_index, &mut loaded_block);
+                    let read_result =
+                        self.read_temp_block_foreground(block_index, &mut loaded_block);
 
                     let mut state = self.state.lock().unwrap();
                     let release_result = state.finish_spilled_dirty_reader(block_index);
@@ -259,7 +260,8 @@ impl<R: AtIo + 'static> Cache<R> {
                     Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
                     drop(state);
                     let mut loaded_block = vec![0u8; valid_len];
-                    let read_result = self.read_temp_block_foreground(block_index, &mut loaded_block);
+                    let read_result =
+                        self.read_temp_block_foreground(block_index, &mut loaded_block);
 
                     let mut state = self.state.lock().unwrap();
                     let release_result = state.finish_spilled_dirty_reader(block_index);
@@ -505,27 +507,22 @@ impl<R: AtIo + 'static> Cache<R> {
         Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
         drop(state);
 
-        #[cfg(any(test, feature = "test-hooks"))]
-        let started_at = Instant::now();
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.deps
-            .hooks()
-            .reach_gate(HookPoint::BeforeDirtyVictimSpillTempWrite);
-        let write_result = self
-            .deps
-            .temp()
-            .write_block(queued.reservation.block_index, &queued.reservation.data);
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.deps.heavy_io().record(
+        let write_result = Self::execute_temp_write(
+            &self.heavy_io_gate,
+            self.deps.temp(),
+            queued.reservation.block_index,
+            &queued.reservation.data,
+            #[cfg(any(test, feature = "test-hooks"))]
+            Some((
+                self.deps.hooks(),
+                HookPoint::BeforeDirtyVictimSpillTempWrite,
+                HookPoint::AfterDirtyVictimSpillTempWrite,
+            )),
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.deps.heavy_io(),
+            #[cfg(any(test, feature = "test-hooks"))]
             HeavyIoStage::Foreground,
-            HeavyIoKind::TempWrite,
-            queued.reservation.data.len(),
-            started_at.elapsed(),
         );
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.deps
-            .hooks()
-            .reach_gate(HookPoint::AfterDirtyVictimSpillTempWrite);
 
         let write_succeeded = write_result.is_ok();
         let mut state = self.state.lock().unwrap();
@@ -583,18 +580,17 @@ impl<R: AtIo + 'static> Cache<R> {
             }
         };
 
-        #[cfg(any(test, feature = "test-hooks"))]
-        let started_at = Instant::now();
-        let write_result = self
-            .deps
-            .temp()
-            .write_block(reservation.block_index, &materialized_block);
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.deps.heavy_io().record(
+        let write_result = Self::execute_temp_write(
+            &self.heavy_io_gate,
+            self.deps.temp(),
+            reservation.block_index,
+            &materialized_block,
+            #[cfg(any(test, feature = "test-hooks"))]
+            None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.deps.heavy_io(),
+            #[cfg(any(test, feature = "test-hooks"))]
             HeavyIoStage::Foreground,
-            HeavyIoKind::TempWrite,
-            materialized_block.len(),
-            started_at.elapsed(),
         );
 
         let write_succeeded = write_result.is_ok();

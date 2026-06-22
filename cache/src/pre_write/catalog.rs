@@ -205,9 +205,11 @@ impl PreWriteCatalog {
             .ok_or(CacheError::InvariantViolation(
                 "pre_write entry missing during reservation cancel",
             ))?;
-        let reservation = entry.active_reservation.ok_or(CacheError::InvariantViolation(
-            "pre_write reservation missing during cancel",
-        ))?;
+        let reservation = entry
+            .active_reservation
+            .ok_or(CacheError::InvariantViolation(
+                "pre_write reservation missing during cancel",
+            ))?;
         if reservation.reservation_id != reservation_id {
             return Err(CacheError::InvariantViolation(
                 "pre_write reservation id mismatch during cancel",

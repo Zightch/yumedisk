@@ -2,6 +2,9 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::cache::heavy_io_gate::{
+    DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM, DEFAULT_RIGHT_HEAVY_IO_PARALLELISM,
+};
 use crate::test_support::{
     HookPoint, IoTimings, ManualGateController, MemoryAtIo, PerfScope, TestHooks, TestTempDir,
     assert_quiesced_invariants, wait_until,
@@ -242,8 +245,12 @@ fn perf_p4_temp_slot_wait_does_not_block_resident_hit() {
     let right = MemoryAtIo::from_bytes(BLOCK_SIZE, initial.clone());
     let config = perf_config(&temp_dir, 1, 1, Duration::from_secs(60), 1, 1);
     let cache = Arc::new(
-        Cache::new_for_test(config.clone(), right.clone(), TestHooks::with_gate(gate.clone()))
-            .unwrap(),
+        Cache::new_for_test(
+            config.clone(),
+            right.clone(),
+            TestHooks::with_gate(gate.clone()),
+        )
+        .unwrap(),
     );
     let resident_block_base = BLOCK_SIZE as u64 * 3;
 
@@ -256,11 +263,7 @@ fn perf_p4_temp_slot_wait_does_not_block_resident_hit() {
     cache
         .write_locked(0, &vec![0xA1; BLOCK_SIZE as usize])
         .unwrap();
-    assert!(gate.wait_until_reached(
-        HookPoint::BeforeRightWrite,
-        1,
-        Duration::from_secs(2)
-    ));
+    assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(2)));
     cache.read_locked(BLOCK_SIZE as u64, &mut [0u8; 1]).unwrap();
     cache
         .read_locked(BLOCK_SIZE as u64 * 2, &mut [0u8; 1])
@@ -387,7 +390,11 @@ fn perf_p5_multi_flight_temp_flush_reaches_concurrency() {
 fn run_perf_p6_pressure_case(
     label: &str,
     temp_io_parallelism: usize,
-) -> (crate::test_support::PerfReport, crate::test_support::PerfReport, crate::test_support::PerfReport) {
+) -> (
+    crate::test_support::PerfReport,
+    crate::test_support::PerfReport,
+    crate::test_support::PerfReport,
+) {
     let temp_dir = TestTempDir::with_prefix(&format!("cache-perf-p6-{label}"));
     let temp_slots = 64usize;
     let writer_count = 64usize;
@@ -449,9 +456,10 @@ fn run_perf_p6_pressure_case(
     let cold_write_scope = PerfScope::start(cache.as_ref());
     let cold_write_offset = (block_count as u64 + 2) * BLOCK_SIZE as u64;
     let cold_write_data = vec![0xCC; BLOCK_SIZE as usize];
-    cache.write_locked(cold_write_offset, &cold_write_data).unwrap();
-    let cold_write_report =
-        cold_write_scope.finish(cache.as_ref(), 0, BLOCK_SIZE as usize);
+    cache
+        .write_locked(cold_write_offset, &cold_write_data)
+        .unwrap();
+    let cold_write_report = cold_write_scope.finish(cache.as_ref(), 0, BLOCK_SIZE as usize);
     print_perf_report(
         &format!("perf_p6_{label}_cold_write_under_pressure"),
         &cold_write_report,
@@ -515,4 +523,28 @@ fn perf_p6_pressure_compares_tempio64_and_4() {
     assert_eq!(hot4.foreground_heavy_io.temp_read_ops, 0);
     assert!(cold64.foreground_heavy_io.temp_write_ops > 0);
     assert!(cold4.foreground_heavy_io.temp_write_ops > 0);
+    assert!(
+        pressure64.heavy_io_gate.peak_global_in_flight <= DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM,
+        "tempio64 global heavy-io peak must stay within gate, report={pressure64:?}"
+    );
+    assert!(
+        pressure4.heavy_io_gate.peak_global_in_flight <= DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM,
+        "tempio4 global heavy-io peak must stay within gate, report={pressure4:?}"
+    );
+    assert!(
+        pressure64.heavy_io_gate.peak_right_in_flight <= DEFAULT_RIGHT_HEAVY_IO_PARALLELISM,
+        "tempio64 right heavy-io peak must stay within gate, report={pressure64:?}"
+    );
+    assert!(
+        pressure4.heavy_io_gate.peak_right_in_flight <= DEFAULT_RIGHT_HEAVY_IO_PARALLELISM,
+        "tempio4 right heavy-io peak must stay within gate, report={pressure4:?}"
+    );
+    assert!(
+        pressure64.heavy_io_gate.peak_right_in_flight >= 2,
+        "tempio64 pressure must still form multi-flight right io under gate, report={pressure64:?}"
+    );
+    assert!(
+        pressure4.heavy_io_gate.peak_right_in_flight >= 2,
+        "tempio4 pressure must still form multi-flight right io under gate, report={pressure4:?}"
+    );
 }

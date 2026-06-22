@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use crate::{AtIo, Cache, CacheError};
 
 use super::{IoLogEntry, IoOperation, TestAtIo};
+use crate::cache::heavy_io_gate::HeavyIoBudgetClass;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TempIoOperation {
@@ -103,15 +104,17 @@ impl HeavyIoBreakdown {
             right_read_ops: self.right_read_ops.saturating_sub(earlier.right_read_ops),
             right_write_ops: self.right_write_ops.saturating_sub(earlier.right_write_ops),
             temp_read_bytes: self.temp_read_bytes.saturating_sub(earlier.temp_read_bytes),
-            temp_write_bytes: self.temp_write_bytes.saturating_sub(earlier.temp_write_bytes),
-            right_read_bytes: self.right_read_bytes.saturating_sub(earlier.right_read_bytes),
+            temp_write_bytes: self
+                .temp_write_bytes
+                .saturating_sub(earlier.temp_write_bytes),
+            right_read_bytes: self
+                .right_read_bytes
+                .saturating_sub(earlier.right_read_bytes),
             right_write_bytes: self
                 .right_write_bytes
                 .saturating_sub(earlier.right_write_bytes),
             temp_read_time: self.temp_read_time.saturating_sub(earlier.temp_read_time),
-            temp_write_time: self
-                .temp_write_time
-                .saturating_sub(earlier.temp_write_time),
+            temp_write_time: self.temp_write_time.saturating_sub(earlier.temp_write_time),
             temp_delete_time: self
                 .temp_delete_time
                 .saturating_sub(earlier.temp_delete_time),
@@ -128,6 +131,26 @@ impl HeavyIoBreakdown {
 pub struct HeavyIoStatsSnapshot {
     pub foreground: HeavyIoBreakdown,
     pub worker: HeavyIoBreakdown,
+    pub gate: HeavyIoGateStatsSnapshot,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeavyIoGateStatsSnapshot {
+    pub peak_global_in_flight: usize,
+    pub peak_temp_local_in_flight: usize,
+    pub peak_right_in_flight: usize,
+    pub foreground_wait: HeavyIoGateWaitBreakdown,
+    pub worker_wait: HeavyIoGateWaitBreakdown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeavyIoGateWaitBreakdown {
+    pub global_count: usize,
+    pub temp_local_count: usize,
+    pub right_count: usize,
+    pub global_time: Duration,
+    pub temp_local_time: Duration,
+    pub right_time: Duration,
 }
 
 impl HeavyIoStatsSnapshot {
@@ -135,6 +158,40 @@ impl HeavyIoStatsSnapshot {
         Self {
             foreground: self.foreground.delta_since(&earlier.foreground),
             worker: self.worker.delta_since(&earlier.worker),
+            gate: self.gate.delta_since(&earlier.gate),
+        }
+    }
+}
+
+impl HeavyIoGateStatsSnapshot {
+    fn delta_since(&self, earlier: &Self) -> Self {
+        Self {
+            peak_global_in_flight: self
+                .peak_global_in_flight
+                .saturating_sub(earlier.peak_global_in_flight),
+            peak_temp_local_in_flight: self
+                .peak_temp_local_in_flight
+                .saturating_sub(earlier.peak_temp_local_in_flight),
+            peak_right_in_flight: self
+                .peak_right_in_flight
+                .saturating_sub(earlier.peak_right_in_flight),
+            foreground_wait: self.foreground_wait.delta_since(&earlier.foreground_wait),
+            worker_wait: self.worker_wait.delta_since(&earlier.worker_wait),
+        }
+    }
+}
+
+impl HeavyIoGateWaitBreakdown {
+    fn delta_since(&self, earlier: &Self) -> Self {
+        Self {
+            global_count: self.global_count.saturating_sub(earlier.global_count),
+            temp_local_count: self
+                .temp_local_count
+                .saturating_sub(earlier.temp_local_count),
+            right_count: self.right_count.saturating_sub(earlier.right_count),
+            global_time: self.global_time.saturating_sub(earlier.global_time),
+            temp_local_time: self.temp_local_time.saturating_sub(earlier.temp_local_time),
+            right_time: self.right_time.saturating_sub(earlier.right_time),
         }
     }
 }
@@ -279,8 +336,53 @@ impl HeavyIoRecorder {
         }
     }
 
+    pub(crate) fn record_gate_in_flight(&self, global: usize, temp_local: usize, right: usize) {
+        let mut snapshot = self.inner.lock().unwrap();
+        snapshot.gate.peak_global_in_flight = snapshot.gate.peak_global_in_flight.max(global);
+        snapshot.gate.peak_temp_local_in_flight =
+            snapshot.gate.peak_temp_local_in_flight.max(temp_local);
+        snapshot.gate.peak_right_in_flight = snapshot.gate.peak_right_in_flight.max(right);
+    }
+
+    pub(crate) fn record_gate_global_wait(&self, stage: HeavyIoStage, duration: Duration) {
+        let mut snapshot = self.inner.lock().unwrap();
+        let breakdown = match stage {
+            HeavyIoStage::Foreground => &mut snapshot.gate.foreground_wait,
+            HeavyIoStage::Worker => &mut snapshot.gate.worker_wait,
+        };
+        breakdown.global_count += 1;
+        breakdown.global_time += duration;
+    }
+
+    pub(crate) fn record_gate_class_wait(
+        &self,
+        stage: HeavyIoStage,
+        class: HeavyIoBudgetClass,
+        duration: Duration,
+    ) {
+        let mut snapshot = self.inner.lock().unwrap();
+        let breakdown = match stage {
+            HeavyIoStage::Foreground => &mut snapshot.gate.foreground_wait,
+            HeavyIoStage::Worker => &mut snapshot.gate.worker_wait,
+        };
+        match class {
+            HeavyIoBudgetClass::TempLocal => {
+                breakdown.temp_local_count += 1;
+                breakdown.temp_local_time += duration;
+            }
+            HeavyIoBudgetClass::Right => {
+                breakdown.right_count += 1;
+                breakdown.right_time += duration;
+            }
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> HeavyIoStatsSnapshot {
         self.inner.lock().unwrap().clone()
+    }
+
+    pub(crate) fn reset(&self) {
+        *self.inner.lock().unwrap() = HeavyIoStatsSnapshot::default();
     }
 }
 
@@ -334,6 +436,7 @@ pub struct PerfReport {
     pub peak_temp_live: usize,
     pub temp_snapshot_write_completions: usize,
     pub temp_flush_completions: usize,
+    pub heavy_io_gate: HeavyIoGateStatsSnapshot,
     pub foreground_heavy_io: HeavyIoBreakdown,
     pub worker_heavy_io: HeavyIoBreakdown,
     pub wait_block_local_count: usize,
@@ -386,6 +489,7 @@ impl PerfScope {
         cache.right().reset_peak_in_flight_count();
         let _ = cache.take_temp_io_log();
         cache.reset_temp_concurrency();
+        cache.reset_heavy_io_stats();
         Self {
             started_at: Instant::now(),
             wait_start: cache.wait_stats_snapshot(),
@@ -436,6 +540,7 @@ impl PerfScope {
             peak_temp_live: temp_concurrency.peak_live,
             temp_snapshot_write_completions: temp_concurrency.snapshot_write_completions,
             temp_flush_completions: temp_concurrency.flush_completions,
+            heavy_io_gate: heavy_io_delta.gate,
             foreground_heavy_io: heavy_io_delta.foreground,
             worker_heavy_io: heavy_io_delta.worker,
             wait_block_local_count: wait_delta.block_local_count,

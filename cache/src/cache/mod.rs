@@ -1,3 +1,4 @@
+pub(crate) mod heavy_io_gate;
 mod lifecycle;
 mod orchestration;
 mod right_io;
@@ -14,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use self::heavy_io_gate::HeavyIoGate;
 use self::state::CacheRuntimeState;
 use crate::CacheActivitySnapshot;
 use crate::deps::CacheDeps;
@@ -22,9 +24,9 @@ use crate::resident::TwoQueueResident;
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{
-    ActiveTempOpSnapshot, CacheSnapshot, HookPoint, PreWriteSnapshot as DebugPreWriteSnapshot,
-    SpilledDirtySnapshot, TempConcurrencySnapshot, TempFailureController, TempIoLogEntry,
-    TempIoStats, TestHooks, WaitStatsSnapshot, HeavyIoStatsSnapshot,
+    ActiveTempOpSnapshot, CacheSnapshot, HeavyIoStatsSnapshot, HookPoint,
+    PreWriteSnapshot as DebugPreWriteSnapshot, SpilledDirtySnapshot, TempConcurrencySnapshot,
+    TempFailureController, TempIoLogEntry, TempIoStats, TestHooks, WaitStatsSnapshot,
 };
 use crate::touched::TouchedLayout;
 use crate::{AtIo, CacheConfig, CacheError};
@@ -41,6 +43,7 @@ pub struct Cache<R> {
     temp_budget_changed: Arc<Condvar>,
     producer_changed: Arc<Condvar>,
     send_changed: Arc<Condvar>,
+    heavy_io_gate: Arc<HeavyIoGate>,
     deps: CacheDeps,
     right: Arc<R>,
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -111,6 +114,7 @@ impl<R: AtIo + 'static> Cache<R> {
         let temp_budget_changed = Arc::new(Condvar::new());
         let producer_changed = Arc::new(Condvar::new());
         let send_changed = Arc::new(Condvar::new());
+        let heavy_io_gate = Arc::new(HeavyIoGate::new());
         let right = Arc::new(right);
         let workers = Self::spawn_workers(
             config.clone(),
@@ -122,6 +126,7 @@ impl<R: AtIo + 'static> Cache<R> {
             Arc::clone(&temp_budget_changed),
             Arc::clone(&producer_changed),
             Arc::clone(&send_changed),
+            Arc::clone(&heavy_io_gate),
             deps.temp_clone(),
             Arc::clone(&right),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -142,6 +147,7 @@ impl<R: AtIo + 'static> Cache<R> {
             temp_budget_changed,
             producer_changed,
             send_changed,
+            heavy_io_gate,
             right,
             workers: Mutex::new(workers),
         })
@@ -318,6 +324,11 @@ impl<R: AtIo + 'static> Cache<R> {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn heavy_io_stats_snapshot(&self) -> HeavyIoStatsSnapshot {
         self.deps.heavy_io().snapshot()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn reset_heavy_io_stats(&self) {
+        self.deps.heavy_io().reset();
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

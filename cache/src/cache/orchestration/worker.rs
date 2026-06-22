@@ -3,6 +3,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use super::super::Cache;
+use super::super::heavy_io_gate::HeavyIoGate;
 use super::super::state::{
     CacheRuntimeState, QueuedPreWriteDrain, QueuedTempWrite, SnapshotTempWriteMode, TempOpKind,
     WorkerAction,
@@ -12,7 +13,7 @@ use crate::pre_write::PreWriteDrainCause;
 use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{
-    HeavyIoKind, HeavyIoRecorder, HeavyIoStage, HookPoint, TempConcurrencyRecorder, TestHooks,
+    HeavyIoRecorder, HeavyIoStage, HookPoint, TempConcurrencyRecorder, TestHooks,
 };
 use crate::touched::TouchedLayout;
 use crate::{AtIo, CacheConfig, CacheError};
@@ -28,6 +29,7 @@ impl<R: AtIo + 'static> Cache<R> {
         temp_budget_changed: Arc<Condvar>,
         producer_changed: Arc<Condvar>,
         send_changed: Arc<Condvar>,
+        heavy_io_gate: Arc<HeavyIoGate>,
         temp: TempStore,
         right: Arc<R>,
         #[cfg(any(test, feature = "test-hooks"))] hooks: TestHooks,
@@ -46,6 +48,7 @@ impl<R: AtIo + 'static> Cache<R> {
             let temp_budget_changed = Arc::clone(&temp_budget_changed);
             let producer_changed = Arc::clone(&producer_changed);
             let send_changed = Arc::clone(&send_changed);
+            let heavy_io_gate = Arc::clone(&heavy_io_gate);
             let temp = temp.clone();
             let right = Arc::clone(&right);
             #[cfg(any(test, feature = "test-hooks"))]
@@ -68,6 +71,7 @@ impl<R: AtIo + 'static> Cache<R> {
                             temp_budget_changed,
                             producer_changed,
                             send_changed,
+                            heavy_io_gate,
                             temp,
                             right,
                             #[cfg(any(test, feature = "test-hooks"))]
@@ -92,6 +96,7 @@ impl<R: AtIo + 'static> Cache<R> {
             let temp_budget_changed = Arc::clone(&temp_budget_changed);
             let producer_changed = Arc::clone(&producer_changed);
             let send_changed = Arc::clone(&send_changed);
+            let heavy_io_gate = Arc::clone(&heavy_io_gate);
             let temp = temp.clone();
             let right = Arc::clone(&right);
             #[cfg(any(test, feature = "test-hooks"))]
@@ -114,6 +119,7 @@ impl<R: AtIo + 'static> Cache<R> {
                             temp_budget_changed,
                             producer_changed,
                             send_changed,
+                            heavy_io_gate,
                             temp,
                             right,
                             #[cfg(any(test, feature = "test-hooks"))]
@@ -141,6 +147,7 @@ impl<R: AtIo + 'static> Cache<R> {
         temp_budget_changed: Arc<Condvar>,
         producer_changed: Arc<Condvar>,
         send_changed: Arc<Condvar>,
+        heavy_io_gate: Arc<HeavyIoGate>,
         temp: TempStore,
         right: Arc<R>,
         #[cfg(any(test, feature = "test-hooks"))] hooks: TestHooks,
@@ -163,11 +170,9 @@ impl<R: AtIo + 'static> Cache<R> {
                         break action;
                     }
                     if scan_due || state_guard.force_flush_requested {
-                        if let Some(action) = Self::select_scan_producer_action(
-                            &config,
-                            &mut state_guard,
-                        )
-                        .expect("cache producer planning must preserve invariants")
+                        if let Some(action) =
+                            Self::select_scan_producer_action(&config, &mut state_guard)
+                                .expect("cache producer planning must preserve invariants")
                         {
                             #[cfg(any(test, feature = "test-hooks"))]
                             Self::record_temp_counts(&temp_concurrency, &state_guard);
@@ -203,6 +208,7 @@ impl<R: AtIo + 'static> Cache<R> {
                         &resident_admission_changed,
                         &temp_budget_changed,
                         &send_changed,
+                        &heavy_io_gate,
                         &temp,
                         reservation,
                         #[cfg(any(test, feature = "test-hooks"))]
@@ -220,6 +226,7 @@ impl<R: AtIo + 'static> Cache<R> {
                         &state_changed,
                         &block_local_changed,
                         &resident_admission_changed,
+                        &heavy_io_gate,
                         &temp,
                         block_index,
                         #[cfg(any(test, feature = "test-hooks"))]
@@ -237,6 +244,7 @@ impl<R: AtIo + 'static> Cache<R> {
                         &resident_admission_changed,
                         &temp_budget_changed,
                         &send_changed,
+                        &heavy_io_gate,
                         &temp,
                         right.as_ref(),
                         drain,
@@ -266,6 +274,7 @@ impl<R: AtIo + 'static> Cache<R> {
         temp_budget_changed: Arc<Condvar>,
         producer_changed: Arc<Condvar>,
         send_changed: Arc<Condvar>,
+        heavy_io_gate: Arc<HeavyIoGate>,
         temp: TempStore,
         right: Arc<R>,
         #[cfg(any(test, feature = "test-hooks"))] hooks: TestHooks,
@@ -305,6 +314,7 @@ impl<R: AtIo + 'static> Cache<R> {
                         &temp_budget_changed,
                         &producer_changed,
                         &send_changed,
+                        &heavy_io_gate,
                         &temp,
                         right.as_ref(),
                         block_index,
@@ -318,7 +328,8 @@ impl<R: AtIo + 'static> Cache<R> {
                     )
                     .expect("cache send worker temp flush must preserve invariants");
                 }
-                WorkerAction::SnapshotTempWrite(_) | WorkerAction::DeleteTemp { .. }
+                WorkerAction::SnapshotTempWrite(_)
+                | WorkerAction::DeleteTemp { .. }
                 | WorkerAction::DrainPreWrite(_) => {
                     panic!("send worker must only receive flush action");
                 }
@@ -484,33 +495,36 @@ impl<R: AtIo + 'static> Cache<R> {
         resident_admission_changed: &Arc<Condvar>,
         temp_budget_changed: &Arc<Condvar>,
         send_changed: &Arc<Condvar>,
+        heavy_io_gate: &Arc<HeavyIoGate>,
         temp: &TempStore,
         reservation: QueuedTempWrite,
         #[cfg(any(test, feature = "test-hooks"))] hooks: &TestHooks,
         #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
         #[cfg(any(test, feature = "test-hooks"))] heavy_io: &HeavyIoRecorder,
     ) -> Result<(), CacheError> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        let started_at = Instant::now();
-        #[cfg(any(test, feature = "test-hooks"))]
-        if matches!(reservation.mode, SnapshotTempWriteMode::ForegroundDirtyVictimEvict) {
-            hooks.reach_gate(HookPoint::BeforeDirtyVictimSpillTempWrite);
-        }
-        let write_result = temp.write_block(
+        let write_result = Self::execute_temp_write(
+            heavy_io_gate.as_ref(),
+            temp,
             reservation.reservation.block_index,
             &reservation.reservation.data,
-        );
-        #[cfg(any(test, feature = "test-hooks"))]
-        heavy_io.record(
+            #[cfg(any(test, feature = "test-hooks"))]
+            if matches!(
+                reservation.mode,
+                SnapshotTempWriteMode::ForegroundDirtyVictimEvict
+            ) {
+                Some((
+                    hooks,
+                    HookPoint::BeforeDirtyVictimSpillTempWrite,
+                    HookPoint::AfterDirtyVictimSpillTempWrite,
+                ))
+            } else {
+                None
+            },
+            #[cfg(any(test, feature = "test-hooks"))]
+            heavy_io,
+            #[cfg(any(test, feature = "test-hooks"))]
             HeavyIoStage::Worker,
-            HeavyIoKind::TempWrite,
-            reservation.reservation.data.len(),
-            started_at.elapsed(),
         );
-        #[cfg(any(test, feature = "test-hooks"))]
-        if matches!(reservation.mode, SnapshotTempWriteMode::ForegroundDirtyVictimEvict) {
-            hooks.reach_gate(HookPoint::AfterDirtyVictimSpillTempWrite);
-        }
 
         let write_succeeded = write_result.is_ok();
         let mut state_guard = state.lock().unwrap();
@@ -544,6 +558,7 @@ impl<R: AtIo + 'static> Cache<R> {
         temp_budget_changed: &Arc<Condvar>,
         producer_changed: &Arc<Condvar>,
         send_changed: &Arc<Condvar>,
+        heavy_io_gate: &Arc<HeavyIoGate>,
         temp: &TempStore,
         right: &R,
         block_index: u64,
@@ -553,26 +568,25 @@ impl<R: AtIo + 'static> Cache<R> {
         #[cfg(any(test, feature = "test-hooks"))] heavy_io: &HeavyIoRecorder,
     ) -> Result<(), CacheError> {
         let mut temp_buffer = vec![0u8; layout.block_size_usize()?];
-        #[cfg(any(test, feature = "test-hooks"))]
-        let temp_read_started_at = Instant::now();
-        let read_result = temp.read_block(block_index, &mut temp_buffer);
-        #[cfg(any(test, feature = "test-hooks"))]
-        heavy_io.record(
+        let read_result = Self::execute_temp_read(
+            heavy_io_gate.as_ref(),
+            temp,
+            block_index,
+            &mut temp_buffer,
+            #[cfg(any(test, feature = "test-hooks"))]
+            heavy_io,
+            #[cfg(any(test, feature = "test-hooks"))]
             HeavyIoStage::Worker,
-            HeavyIoKind::TempRead,
-            temp_buffer.len(),
-            temp_read_started_at.elapsed(),
         );
         if read_result.is_err() {
-            #[cfg(any(test, feature = "test-hooks"))]
-            let temp_delete_started_at = Instant::now();
-            let _ = temp.remove_block(block_index);
-            #[cfg(any(test, feature = "test-hooks"))]
-            heavy_io.record(
+            let _ = Self::execute_temp_delete(
+                heavy_io_gate.as_ref(),
+                temp,
+                block_index,
+                #[cfg(any(test, feature = "test-hooks"))]
+                heavy_io,
+                #[cfg(any(test, feature = "test-hooks"))]
                 HeavyIoStage::Worker,
-                HeavyIoKind::TempDelete,
-                0,
-                temp_delete_started_at.elapsed(),
             );
 
             let mut state_guard = state.lock().unwrap();
@@ -598,21 +612,18 @@ impl<R: AtIo + 'static> Cache<R> {
         let flush_result = layout
             .validate_right_io(block_base, temp_buffer.len())
             .and_then(|_| {
-                #[cfg(any(test, feature = "test-hooks"))]
-                let right_write_started_at = Instant::now();
-                #[cfg(any(test, feature = "test-hooks"))]
-                hooks.reach_gate(HookPoint::BeforeRightWrite);
-                let result = right.write_at(block_base, &temp_buffer);
-                #[cfg(any(test, feature = "test-hooks"))]
-                hooks.reach_gate(HookPoint::AfterRightWrite);
-                #[cfg(any(test, feature = "test-hooks"))]
-                heavy_io.record(
+                Self::execute_right_write(
+                    heavy_io_gate.as_ref(),
+                    right,
+                    block_base,
+                    &temp_buffer,
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    hooks,
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    heavy_io,
+                    #[cfg(any(test, feature = "test-hooks"))]
                     HeavyIoStage::Worker,
-                    HeavyIoKind::RightWrite,
-                    temp_buffer.len(),
-                    right_write_started_at.elapsed(),
-                );
-                result
+                )
             });
 
         let mut state_guard = state.lock().unwrap();
@@ -645,20 +656,20 @@ impl<R: AtIo + 'static> Cache<R> {
         state_changed: &Arc<Condvar>,
         block_local_changed: &Arc<Condvar>,
         resident_admission_changed: &Arc<Condvar>,
+        heavy_io_gate: &Arc<HeavyIoGate>,
         temp: &TempStore,
         block_index: u64,
         #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
         #[cfg(any(test, feature = "test-hooks"))] heavy_io: &HeavyIoRecorder,
     ) -> Result<(), CacheError> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        let started_at = Instant::now();
-        let delete_result = temp.remove_block(block_index);
-        #[cfg(any(test, feature = "test-hooks"))]
-        heavy_io.record(
+        let delete_result = Self::execute_temp_delete(
+            heavy_io_gate.as_ref(),
+            temp,
+            block_index,
+            #[cfg(any(test, feature = "test-hooks"))]
+            heavy_io,
+            #[cfg(any(test, feature = "test-hooks"))]
             HeavyIoStage::Worker,
-            HeavyIoKind::TempDelete,
-            0,
-            started_at.elapsed(),
         );
 
         let mut state_guard = state.lock().unwrap();
@@ -687,6 +698,7 @@ impl<R: AtIo + 'static> Cache<R> {
         resident_admission_changed: &Arc<Condvar>,
         temp_budget_changed: &Arc<Condvar>,
         send_changed: &Arc<Condvar>,
+        heavy_io_gate: &Arc<HeavyIoGate>,
         temp: &TempStore,
         right: &R,
         drain: QueuedPreWriteDrain,
@@ -703,24 +715,23 @@ impl<R: AtIo + 'static> Cache<R> {
         } else {
             let mut block = vec![0u8; layout.block_size_usize()?];
             layout.validate_right_io(block_base, block.len())?;
-            #[cfg(any(test, feature = "test-hooks"))]
-            let right_read_started_at = Instant::now();
-            #[cfg(any(test, feature = "test-hooks"))]
-            hooks.reach_gate(HookPoint::BeforeRightRead);
-            let read_result = right.read_at(block_base, &mut block);
-            #[cfg(any(test, feature = "test-hooks"))]
-            hooks.reach_gate(HookPoint::AfterRightRead);
-            #[cfg(any(test, feature = "test-hooks"))]
-            heavy_io.record(
+            let read_result = Self::execute_right_read(
+                heavy_io_gate.as_ref(),
+                right,
+                block_base,
+                &mut block,
+                #[cfg(any(test, feature = "test-hooks"))]
+                hooks,
+                #[cfg(any(test, feature = "test-hooks"))]
+                heavy_io,
+                #[cfg(any(test, feature = "test-hooks"))]
                 HeavyIoStage::Worker,
-                HeavyIoKind::RightRead,
-                block.len(),
-                right_read_started_at.elapsed(),
             );
             if read_result.is_err() {
                 let mut state_guard = state.lock().unwrap();
                 transitions::cancel_pre_write_reservation(&mut state_guard, &drain.reservation)?;
-                state_guard.finish_temp_op(drain.reservation.block_index, TempOpKind::SnapshotWrite);
+                state_guard
+                    .finish_temp_op(drain.reservation.block_index, TempOpKind::SnapshotWrite);
                 #[cfg(any(test, feature = "test-hooks"))]
                 {
                     temp_concurrency.record_completion(TempOpKind::SnapshotWrite);
@@ -744,15 +755,17 @@ impl<R: AtIo + 'static> Cache<R> {
         };
         materialized_block.truncate(drain.snapshot.valid_len);
 
-        #[cfg(any(test, feature = "test-hooks"))]
-        let temp_write_started_at = Instant::now();
-        let write_result = temp.write_block(drain.reservation.block_index, &materialized_block);
-        #[cfg(any(test, feature = "test-hooks"))]
-        heavy_io.record(
+        let write_result = Self::execute_temp_write(
+            heavy_io_gate.as_ref(),
+            temp,
+            drain.reservation.block_index,
+            &materialized_block,
+            #[cfg(any(test, feature = "test-hooks"))]
+            None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            heavy_io,
+            #[cfg(any(test, feature = "test-hooks"))]
             HeavyIoStage::Worker,
-            HeavyIoKind::TempWrite,
-            materialized_block.len(),
-            temp_write_started_at.elapsed(),
         );
         let write_succeeded = write_result.is_ok();
         let mut state_guard = state.lock().unwrap();
@@ -778,10 +791,7 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    fn record_temp_counts(
-        temp_concurrency: &TempConcurrencyRecorder,
-        state: &CacheRuntimeState,
-    ) {
+    fn record_temp_counts(temp_concurrency: &TempConcurrencyRecorder, state: &CacheRuntimeState) {
         temp_concurrency.record_in_flight(state.temp_in_flight_count());
         temp_concurrency.record_flush_in_flight(state.temp_flush_in_flight_count());
         temp_concurrency
