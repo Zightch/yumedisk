@@ -33,6 +33,7 @@ impl CacheDeps {
         }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn temp(&self) -> &TempStore {
         &self.temp
     }

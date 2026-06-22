@@ -46,6 +46,7 @@ pub struct Cache<R> {
     send_changed: Arc<Condvar>,
     jobs: Arc<JobRuntime>,
     heavy_io_gate: Arc<HeavyIoGate>,
+    #[cfg(any(test, feature = "test-hooks"))]
     deps: CacheDeps,
     right: Arc<R>,
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -141,6 +142,7 @@ impl<R: AtIo + 'static> Cache<R> {
             deps.heavy_io().clone(),
         );
         Ok(Self {
+            #[cfg(any(test, feature = "test-hooks"))]
             deps,
             config,
             layout,

@@ -173,7 +173,7 @@ CliHost
 当前 `rust-cli shell` 的相关命令面固定为：
 
 - `auth <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]`
-- `cc [fifo=<n>] [lru=<n>] [temp=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]`
+- `cc [fifo=<n>] [lru=<n>] [temps=<n>] [tempio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]`
 
 固定口径：
 
@@ -185,7 +185,8 @@ CliHost
 - 当前默认 cache 参数固定为：
   - `fifo=1536`
   - `lru=768`
-  - `temp=384`
+  - `temps=384`
+  - `tempio=64`
   - `pre=768`
   - `ttl=3000`
   - `block=32768`

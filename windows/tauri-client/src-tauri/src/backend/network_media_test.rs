@@ -85,7 +85,7 @@ fn default_cache_config_uses_memory_temp_backend() {
     assert_eq!(config.lru_capacity_blocks, 768);
     assert_eq!(config.temp_backend, TempBackendKind::Memory);
     assert_eq!(config.temp_slots, 384);
-    assert_eq!(config.temp_io_parallelism, 4);
+    assert_eq!(config.temp_io_parallelism, 64);
     assert_eq!(config.pre_write_slots, 768);
     assert_eq!(config.pre_write_ttl, Duration::from_secs(3));
 
