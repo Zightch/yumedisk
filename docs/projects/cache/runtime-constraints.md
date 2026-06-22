@@ -57,7 +57,7 @@ temp backend 和 temp lifecycle catalog 是两件事：
 
 - 同一块始终复用同一个 temp 文件
 - `temp_slots` 当前只约束 `Alive` temp 数，包括 `spilled_dirty` 和 `resident_temp`
-- `temp_io_parallelism` 当前约束 slot 计数内的 temp I/O 并发，即 snapshot write 和 flush
+- `temp_io_parallelism` 当前只约束 send worker 数，也就是 `Alive temp -> right.write_at` 的并发
 - 需要新建 `Alive temp` 的路径，会按 `live_count + pending slot claim < temp_slots` 判定能否继续
 - `DeadPendingDelete` 一成立就从 `Alive` 预算移出
 - `temp.delete` 只做物理收尾，不参与 `temp_slots` 准入，也不参与 `temp_io_parallelism` 准入
@@ -140,7 +140,7 @@ temp 上限当前按 slot 控制，不按总字节数控制。
 当前 `active_temp_ops` 不等于 slot 占用数：
 
 - `SnapshotWrite` 里只有会新建 `Alive temp` 的 pending slot claim 才计入 `temp_slots`
-- `Flush` 不额外占 `temp_slots`，它只占 `temp_io_parallelism`
+- `Flush` 不额外占 `temp_slots`，它只表示该块已有 send job 在运行
 - `Delete` 不计入 slot
 - `DeadPendingDelete` 仍可能等待旧 reader 或 delete 收尾，但不再占用新的写回推进预算
 
@@ -159,10 +159,10 @@ temp 上限当前按 slot 控制，不按总字节数控制。
 - miss 需要 dirty eviction，且 temp 已满
   - 在远端拉块前阻塞
 - `pre_write` 已满，且当前冷写需要新建元素
-  - 先尝试前台 drain 最老元素
+  - 先触发最老元素 drain job
   - 若 drain 也拿不到 temp 预算，再等待
 
-这里的“temp 已满”按 `Alive temp` 预算判断。若 slot 计数内的 snapshot write / flush 已经满载，请求也会等待状态变化后重新判定。
+这里的“temp 已满”只按 `Alive temp` slot 预算判断，不再把 send 并发混成前台背压条件。
 
 当前独立 `cache/` crate 的实现口径是：
 
@@ -181,33 +181,41 @@ temp 上限当前按 slot 控制，不按总字节数控制。
 
 ## worker 调度约束
 
-worker 只在周期 tick 或强制 flush 请求后做一轮后台推进。
+当前后台运行时固定拆成三类角色：
+
+- `scheduler worker`
+  - 只做动作选择和 job 派发
+- `executor workers`
+  - 只做 snapshot、drain、materialize、temp install、remote load、delete
+- `send workers`
+  - 只做 `Alive temp -> right.write_at`
+  - 数量直接取 `temp_io_parallelism`
 
 当前动作选择顺序固定为：
 
-1. 先 flush 已经存在的 `Alive` temp
-2. 再 delete 已经退休且可删除的 temp
-3. 再 drain 到龄 `pre_write`
-4. 最后才为 resident dirty 新建 snapshot temp
+1. 先 delete 已退休且可删除的 temp
+2. 再 send 已经存在的 `Alive` temp
+3. 在 scan tick 或强制 flush 时，再 drain `pre_write`
+4. 在 scan tick 或强制 flush 时，最后才为 resident dirty 新建 snapshot temp
 
 其中：
 
-- flush 只选择 `Alive` 的 `spilled_dirty` 或 `resident_temp`
+- send 只选择 `Alive` 的 `spilled_dirty` 或 `resident_temp`
 - delete 只选择 `DeadPendingDelete` 且没有旧 reader / active op 的 temp
 - `pre_write` drain 会优先处理：
   - 已满整块的元素
   - 然后才是超过 `pre_write_ttl` 的 partial 元素
-- resident dirty snapshot 会同时受 `Alive temp` 预算和 `temp_io_parallelism` 限制
+- resident dirty snapshot 受 `Alive temp` slot 预算约束，但不再复用 `temp_io_parallelism`
 
-这条规则的目的，是避免周期扫描长期抢占 temp slot，导致前台 miss 无法推进。
+这条规则的目的，是把 send、producer 和 delete 拆开，避免后台扫描长期挤占已有 temp 的发送推进。
 
-如果已经有前台 miss 在等待 dirty eviction temp slot，worker 不再为 resident dirty 新建 snapshot；但仍会继续 flush 已经存在的 temp，并清理由 `DeadPendingDelete` 进入的 retired temp。
+如果已经有前台 miss 在等待 dirty eviction temp slot，scheduler 不再为 resident dirty 新建 snapshot；但仍会继续 send 已有 temp，并清理由 `DeadPendingDelete` 进入的 retired temp。
 
-worker 在一次 tick 或一次强制 flush 请求里，不是“只做一个动作就睡回去”，而是：
+scan 路径不是“只做一个动作就睡回去”，而是：
 
-- 只要当前仍处于本轮 scan 窗口
-- 且还能选出可执行动作
-- 就持续推进，直到本轮没有可做项为止
+- 只要当前 scan 窗口仍有效
+- 且还能选出可执行 producer 动作
+- 就持续派发，直到本轮没有可做项为止
 
 ## temp 占用约束
 
@@ -219,21 +227,36 @@ worker 在一次 tick 或一次强制 flush 请求里，不是“只做一个动
 - worker flush
 - retired temp delete
 
-这些生命周期状态不属于 temp backend。backend 只执行 I/O，worker 和前台路径执行完 I/O 后必须回到 transition 口提交完成态。
+这些生命周期状态不属于 temp backend。backend 只执行 I/O，worker 执行完 I/O 后必须回到 transition 口提交完成态。
+
+当前执行边界固定为：
+
+- 前台读写只允许：
+  - touched 计算
+  - resident 命中 copy / patch
+  - `pre_write` 纯内存 merge
+  - reservation / waiter / enqueue / retry
+- 前台不直接执行：
+  - `temp.write_block`
+  - `temp.read_block`
+  - `temp.remove_block`
+  - `right.read_at`
+  - `right.write_at`
+- 上述同步重 I/O 一律经过 `cache/execution`，并统一受 `HeavyIoGate(global / temp_local / right)` 预算控制
 
 其中需要区分两条前台语义：
 
 - snapshot write 期间，temp 内容尚未形成权威副本，同块前台请求等待状态变化后重新判定
-- worker flush 期间，`spilled_dirty(Alive)` 仍然允许前台 read miss / write miss 通过 reader token 从 temp 取数
+- worker flush 期间，`spilled_dirty(Alive)` 仍然允许前台 read miss / write miss 通过 temp 路径取数
 - delete 只在 `DeadPendingDelete` 且 reader token 清空后执行
 
-reader token 只保护正在进行的前台 temp read：
+reader token 只保护正在进行的 temp 读 job：
 
-- token 在锁内登记，temp read 在锁外执行
-- 读完到前台私有 buffer 后释放 token
+- token 在锁内登记，temp read 在 worker 执行层落地
+- 读完到请求私有 buffer 后释放 token
 - delete 必须等 `DeadPendingDelete` 且 reader token 清空后才能执行
 
-当前前台会在 `spilled_dirty(Alive)` 分支里直接从 temp 读取：
+当前对 `spilled_dirty(Alive)` 的前台可见语义是：
 
 - `read miss + temp hit`
   - 只服务本次读
@@ -250,7 +273,7 @@ reader token 只保护正在进行的前台 temp read：
 
 `pre_write` 与 temp 的交界口径固定为：
 
-- `pre_write -> temp` 使用 `SnapshotWrite` 计入 `temp_io_parallelism` 预算
+- `pre_write -> temp` 使用 `SnapshotWrite` 占用 `Alive temp` slot claim，但不复用 `temp_io_parallelism`
 - promote 成功后，authoritative ownership 从 `pre_write` 切到 `spilled_dirty(Alive)`
 - promote 失败后，reservation 会被取消，块继续回到 `pre_write`
 - `pre_write` 可以安全复用同块已经退休且无 reader 的 `DeadPendingDelete` temp 文件位

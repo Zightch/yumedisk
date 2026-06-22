@@ -160,6 +160,10 @@ impl CacheRuntimeState {
         self.temp_catalog.is_installing_to_resident(block_index)
     }
 
+    pub(super) fn has_alive_spilled_dirty(&self, block_index: u64) -> bool {
+        self.temp_catalog.has_alive_spilled_dirty(block_index)
+    }
+
     pub(super) fn try_begin_spilled_dirty_reader(&mut self, block_index: u64) -> Option<usize> {
         self.temp_catalog
             .try_begin_spilled_dirty_reader(block_index)

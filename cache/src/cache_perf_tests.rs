@@ -476,9 +476,13 @@ fn run_perf_p6_pressure_case(
         &hot_hit_report,
     );
 
+    assert_eq!(pressure_report.foreground_heavy_io.temp_write_ops, 0);
+    assert_eq!(pressure_report.foreground_heavy_io.temp_read_ops, 0);
+    assert_eq!(pressure_report.foreground_heavy_io.right_read_ops, 0);
+    assert_eq!(pressure_report.foreground_heavy_io.right_write_ops, 0);
     assert!(
-        pressure_report.foreground_heavy_io.temp_write_ops > 0,
-        "expected foreground temp writes under current orchestration, report={pressure_report:?}"
+        pressure_report.worker_heavy_io.temp_write_ops > 0,
+        "expected worker temp writes after orchestration rewrite, report={pressure_report:?}"
     );
     assert_eq!(hot_hit_report.right_read_ops, 0);
     assert_eq!(hot_hit_report.foreground_heavy_io.right_read_ops, 0);
@@ -521,8 +525,10 @@ fn perf_p6_pressure_compares_tempio64_and_4() {
     assert_eq!(hot4.foreground_heavy_io.right_read_ops, 0);
     assert_eq!(hot64.foreground_heavy_io.temp_read_ops, 0);
     assert_eq!(hot4.foreground_heavy_io.temp_read_ops, 0);
-    assert!(cold64.foreground_heavy_io.temp_write_ops > 0);
-    assert!(cold4.foreground_heavy_io.temp_write_ops > 0);
+    assert_eq!(cold64.foreground_heavy_io.temp_write_ops, 0);
+    assert_eq!(cold4.foreground_heavy_io.temp_write_ops, 0);
+    assert!(cold64.worker_heavy_io.temp_write_ops > 0);
+    assert!(cold4.worker_heavy_io.temp_write_ops > 0);
     assert!(
         pressure64.heavy_io_gate.peak_global_in_flight <= DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM,
         "tempio64 global heavy-io peak must stay within gate, report={pressure64:?}"

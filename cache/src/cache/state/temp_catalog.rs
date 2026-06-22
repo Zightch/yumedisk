@@ -122,7 +122,12 @@ impl TempCatalog {
                 claims_new_live_slot,
             },
         );
-        debug_assert!(replaced.is_none());
+        debug_assert!(
+            replaced.is_none(),
+            "duplicate snapshot reservation for block {} previous={:?}",
+            block_index,
+            replaced
+        );
     }
 
     pub(super) fn reserve_flush(&mut self, block_index: u64) {
@@ -298,6 +303,12 @@ impl TempCatalog {
 
     pub(super) fn is_installing_to_resident(&self, block_index: u64) -> bool {
         self.temp_installing_to_resident.contains(&block_index)
+    }
+
+    pub(super) fn has_alive_spilled_dirty(&self, block_index: u64) -> bool {
+        self.spilled_dirty
+            .get(&block_index)
+            .is_some_and(|spilled| spilled.lifecycle == TempLifecycle::Alive)
     }
 
     pub(super) fn try_begin_spilled_dirty_reader(&mut self, block_index: u64) -> Option<usize> {

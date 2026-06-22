@@ -6,7 +6,7 @@ use super::super::state::{
 };
 use super::transitions;
 use crate::pre_write::{MergeOrCreateResult, PreWriteDrainCause};
-use crate::resident::{LoadState, QueueRef};
+use crate::resident::LoadState;
 use crate::touched::TouchedBlock;
 use crate::{AtIo, CacheError};
 use std::time::Instant;
@@ -28,8 +28,8 @@ impl<R: AtIo + 'static> Cache<R> {
             .map(|entry| entry.state.load_state)
         {
             Some(LoadState::Ready) => {
-                self.copy_ready_block(state, touched, buffer)?;
-                self.record_resident_hit(state, touched.block_index)?;
+                Self::copy_ready_block(state, touched, buffer)?;
+                Self::record_resident_hit_locked(state, touched.block_index)?;
                 Ok(ReadBlockAction::Copied)
             }
             Some(LoadState::LoadingRemote) => Ok(ReadBlockAction::Wait(WaitReason::BlockLocal(
@@ -44,7 +44,9 @@ impl<R: AtIo + 'static> Cache<R> {
                         block_index: touched.block_index,
                     });
                 }
-                if let Some(action) = self.try_begin_pre_write_read(state, touched.block_index)? {
+                if let Some(action) =
+                    self.try_begin_pre_write_read(state, touched.block_index, valid_len)?
+                {
                     return Ok(action);
                 }
 
@@ -63,7 +65,7 @@ impl<R: AtIo + 'static> Cache<R> {
         if let Some(reason) = self.block_local_wait_reason(state, touched.block_index) {
             return Ok(WriteBlockAction::Wait(WaitReason::BlockLocal(reason)));
         }
-        let patch_slice = self.patch_slice(touched, data)?;
+        let patch_slice = Self::patch_slice(touched, data)?;
         match state
             .resident
             .get(touched.block_index)
@@ -75,7 +77,7 @@ impl<R: AtIo + 'static> Cache<R> {
                     touched.block_range(),
                     patch_slice,
                 )?;
-                self.record_resident_hit(state, touched.block_index)?;
+                Self::record_resident_hit_locked(state, touched.block_index)?;
                 Ok(WriteBlockAction::Patched)
             }
             Some(LoadState::LoadingRemote) => Ok(WriteBlockAction::Wait(WaitReason::BlockLocal(
@@ -137,8 +139,35 @@ impl<R: AtIo + 'static> Cache<R> {
             )));
         }
 
-        if self.try_begin_temp_install(state, block_index).is_some() {
-            return Ok(WriteBlockAction::LoadTempForInstall { block_index });
+        if state.has_alive_spilled_dirty(block_index) {
+            match self.prepare_resident_slot_for_insert(state)? {
+                PrepareInsertResult::Reserved => {
+                    state.resident.insert_loading_placeholder(
+                        block_index,
+                        valid_len,
+                        LoadState::LoadingRemote,
+                    )?;
+                    state.resident.enqueue_pending_patch(
+                        block_index,
+                        patch_range.clone(),
+                        patch_slice,
+                    )?;
+                    let started = self.try_begin_temp_install(state, block_index);
+                    if started.is_none() {
+                        transitions::finish_remote_load_failure(state, block_index)?;
+                        return Ok(WriteBlockAction::Wait(WaitReason::BlockLocal(
+                            BlockLocalWaitReason::TempInstallInProgress,
+                        )));
+                    }
+                    return Ok(WriteBlockAction::LoadTempForInstall { block_index });
+                }
+                PrepareInsertResult::WriteDirtyVictimSnapshot(reservation) => {
+                    return Ok(WriteBlockAction::WriteDirtyVictimSnapshot(reservation));
+                }
+                PrepareInsertResult::Wait(reason) => {
+                    return Ok(WriteBlockAction::Wait(reason));
+                }
+            }
         }
 
         if let Some(action) = self.try_handle_pre_write_write(
@@ -268,6 +297,7 @@ impl<R: AtIo + 'static> Cache<R> {
         &self,
         state: &mut CacheRuntimeState,
         block_index: u64,
+        valid_len: usize,
     ) -> Result<Option<ReadBlockAction>, CacheError> {
         let Some(lookup) = state.pre_write.lookup(block_index) else {
             return Ok(None);
@@ -277,8 +307,24 @@ impl<R: AtIo + 'static> Cache<R> {
                 BlockLocalWaitReason::PreWriteReservationInProgress,
             ))));
         }
+        match self.prepare_resident_slot_for_insert(state)? {
+            PrepareInsertResult::Reserved => {
+                state.resident.insert_loading_placeholder(
+                    block_index,
+                    valid_len,
+                    LoadState::LoadingRemote,
+                )?;
+            }
+            PrepareInsertResult::WriteDirtyVictimSnapshot(reservation) => {
+                return Ok(Some(ReadBlockAction::WriteDirtyVictimSnapshot(reservation)));
+            }
+            PrepareInsertResult::Wait(reason) => {
+                return Ok(Some(ReadBlockAction::Wait(reason)));
+            }
+        }
         let reserved = state.pre_write.reserve_read_materialize(block_index)?;
         let Some((reservation, snapshot)) = reserved else {
+            transitions::finish_remote_load_failure(state, block_index)?;
             return Ok(Some(ReadBlockAction::Wait(WaitReason::BlockLocal(
                 BlockLocalWaitReason::PreWriteReservationInProgress,
             ))));
@@ -319,7 +365,9 @@ impl<R: AtIo + 'static> Cache<R> {
                 if !became_full_block {
                     return Ok(Some(WriteBlockAction::PreWritePatched));
                 }
-                if self.pre_write_temp_budget_wait_reason(state).is_some() {
+                if state.has_active_temp_op(block_index)
+                    || self.pre_write_temp_budget_wait_reason(state).is_some()
+                {
                     return Ok(Some(WriteBlockAction::PreWritePatched));
                 }
                 state.reserve_snapshot_temp_write(block_index, true);
@@ -353,12 +401,16 @@ impl<R: AtIo + 'static> Cache<R> {
             }
             MergeOrCreateResult::Full => {
                 let Some(wait_reason) = self.pre_write_temp_budget_wait_reason(state) else {
-                    let oldest_block_index = state
+                    let Some(oldest_block_index) = state
                         .pre_write
-                        .select_oldest_reclaim_candidate()
-                        .ok_or(CacheError::InvariantViolation(
-                            "pre_write full without reclaim candidate",
-                        ))?;
+                        .select_reclaim_candidates()
+                        .into_iter()
+                        .find(|candidate| !state.has_active_temp_op(*candidate))
+                    else {
+                        return Ok(Some(WriteBlockAction::Wait(WaitReason::TempBudget(
+                            TempBudgetWaitReason::DirtyEvictionSlotsFull,
+                        ))));
+                    };
                     state.reserve_snapshot_temp_write(oldest_block_index, true);
                     let (reservation, snapshot) = state
                         .pre_write
@@ -449,26 +501,5 @@ impl<R: AtIo + 'static> Cache<R> {
         }
 
         state.try_begin_spilled_dirty_install(block_index)
-    }
-
-    pub(super) fn record_resident_hit(
-        &self,
-        state: &mut CacheRuntimeState,
-        block_index: u64,
-    ) -> Result<(), CacheError> {
-        let queue_ref = match state.resident.get(block_index) {
-            Some(entry) => entry.state.queue_ref,
-            None => return Ok(()),
-        };
-        if matches!(queue_ref, QueueRef::Fifo(_)) {
-            if let Some(victim_block_index) = state.resident.select_promotion_victim() {
-                if state.resident_promotion_blocked_by_temp_state(victim_block_index) {
-                    return Ok(());
-                }
-            }
-        }
-
-        let _ = state.resident.record_hit(block_index)?;
-        Ok(())
     }
 }

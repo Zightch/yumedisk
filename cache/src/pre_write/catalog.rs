@@ -224,12 +224,18 @@ impl PreWriteCatalog {
         Ok(())
     }
 
-    pub(crate) fn select_oldest_reclaim_candidate(&self) -> Option<u64> {
-        self.entries
+    pub(crate) fn select_reclaim_candidates(&self) -> Vec<u64> {
+        let mut candidates = self
+            .entries
             .iter()
             .filter(|(_, entry)| entry.active_reservation.is_none())
-            .min_by_key(|(_, entry)| entry.first_write_at)
-            .map(|(&block_index, _)| block_index)
+            .map(|(&block_index, entry)| (block_index, entry.first_write_at))
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(_, first_write_at)| *first_write_at);
+        candidates
+            .into_iter()
+            .map(|(block_index, _)| block_index)
+            .collect()
     }
 
     pub(crate) fn select_expired_candidates(&self, now: Instant, ttl: Duration) -> Vec<u64> {

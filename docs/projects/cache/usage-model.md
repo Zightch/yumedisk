@@ -101,8 +101,8 @@
 3. authoritative temp miss 后，才进入 `pre_write`
 4. 若命中已有 `pre_write` 元素且没有 reservation，直接合并 patch
 5. 若命中已有 `pre_write` reservation，当前同块读写等待 reservation 完成
-6. 若新写把元素补满整块，前台会先尝试把它排入 `pre_write -> temp`
-7. 若 `pre_write` 已满且当前写需要新建元素，前台会先选择最老元素做 drain，再重试当前写
+6. 若新写把元素补满整块，前台会先把它排入 `pre_write -> temp` job
+7. 若 `pre_write` 已满且当前写需要新建元素，前台会先选择最老元素排入 drain job，再重试当前写
 8. worker 侧只通过 orchestration 的 queue / reservation 接手 `pre_write` drain，不直接越层改 resident 或 temp catalog
 
 这条控制链的重点是：
@@ -117,7 +117,7 @@
 1. 同块 `pre_write` 一旦进入 reservation，后续同块读写都会等待，不允许并发重复物化或并发重复 drain
 2. 命中已有 `pre_write` 元素的合并写，不因为 `pre_write_slots` 已满而阻塞
 3. 只有“当前写需要新建 `pre_write` 元素”时，才会受 `pre_write_slots` 背压
-4. `pre_write` 已满时，前台会先尝试 drain 最老元素；若这个 drain 也拿不到 temp 预算，当前写才真正等待
+4. `pre_write` 已满时，前台会先触发最老元素 drain job；若这个 drain 也拿不到 temp 预算，当前写才真正等待
 5. 读命中 `pre_write` 时，若当前块正被 reservation 占用，则本次读等待状态变化；若可以物化，还要继续遵守 resident admission 规则
 6. `pre_write` 满整块但暂时拿不到 temp 预算时，不构成新的全局阻塞；该块继续保留在 `pre_write`
 

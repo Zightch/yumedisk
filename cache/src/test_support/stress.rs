@@ -290,10 +290,34 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
             .map(|entry| entry.block_index)
             .collect::<Vec<_>>(),
     );
-    assert!(
-        pre_write_set.is_disjoint(&fifo_set),
-        "pre_write and fifo must not overlap"
-    );
+    let pre_write_fifo_overlap = pre_write_set
+        .intersection(&fifo_set)
+        .copied()
+        .collect::<HashSet<_>>();
+    for block_index in &pre_write_fifo_overlap {
+        let pre_write_entry = snapshot
+            .pre_write
+            .iter()
+            .find(|entry| entry.block_index == *block_index)
+            .expect("overlapping pre_write entry must exist");
+        assert!(
+            pre_write_entry.has_reservation,
+            "pre_write/fifo overlap requires active reservation for block {}",
+            block_index
+        );
+        let resident_block = snapshot
+            .resident
+            .blocks
+            .iter()
+            .find(|block| block.block_index == *block_index)
+            .expect("overlapping resident block must exist");
+        assert_eq!(
+            resident_block.load_state,
+            LoadStateSnapshot::LoadingRemote,
+            "pre_write/fifo overlap requires loading resident placeholder for block {}",
+            block_index
+        );
+    }
     assert!(
         pre_write_set.is_disjoint(&lru_set),
         "pre_write and lru must not overlap"

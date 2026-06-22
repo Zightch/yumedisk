@@ -10,7 +10,7 @@
 
 ## 总原则
 
-当前正式口径先收紧为 6 条：
+当前正式口径先收紧为一组固定原则：
 
 - 阻塞只用于两类情况：
   - 同块权威交接尚未完成
@@ -74,22 +74,16 @@
 
 这类阻塞只影响“需要新 temp 预算才能继续”的路径。
 
-当前固定有两种预算来源：
+当前固定的 temp 预算阻塞来源只有一种：
 
 - `DirtyEvictionSlotsFull`
   - `Alive temp` 数已达到 `temp_slots`
-- `TempIoSlotsFull`
-  - slot 计数内的 temp I/O 并发已达到 `temp_io_parallelism`
 
-其中要特别区分：
+当前实现里，前台正式可见的 temp 预算阻塞只保留这一类：
 
 - `DirtyEvictionSlotsFull`
   - 是正式前台背压
   - 会登记 foreground waiter
-- `TempIoSlotsFull`
-  - 只是瞬时并发预算已满
-  - 前台会等待状态变化后重判
-  - 但不登记 foreground dirty-eviction waiter
 
 当前会落入这组预算阻塞的典型路径有两类：
 
@@ -166,21 +160,21 @@
 
 当前 worker 的正式口径应理解为：
 
-- worker 是周期推进器，不是前台请求方
-- worker 只在周期 tick 或强制 flush 请求后选一轮可执行动作
-- 选不到动作时直接结束本轮，不等待新条件
+- 前台请求方可以随时 enqueue job，但不会自己执行 `temp/right` I/O
+- worker 负责取 job、执行同步重 I/O、再把 completion 回交 transition
+- scheduler 只负责派发，不自己执行 `temp/right` I/O
 
 动作优先级固定为：
 
-1. flush 已存在的 `Alive temp`
-2. delete 已退休且可删的 temp
-3. drain 到龄 `pre_write`
-4. 为 resident dirty 新建 snapshot temp
+1. delete 已退休且可删的 temp
+2. send 已存在的 `Alive temp`
+3. 在 scan tick 或强制 flush 时，drain 到龄 `pre_write`
+4. 在 scan tick 或强制 flush 时，为 resident dirty 新建 snapshot temp
 
 如果已经存在前台 `DirtyEvictionSlotsFull` waiter：
 
 - worker 不再新增 resident dirty snapshot
-- 但仍继续 flush 已有 temp
+- 但仍继续 send 已有 temp
 - 也仍继续 delete retired temp
 
 这样做的目的，是优先把 temp 资源让回给前台 miss，而不是继续扩张后台压力。
@@ -199,6 +193,6 @@
 - `wait_temp_slot_*`
   - 主要反映 `DirtyEvictionSlotsFull`
 - `wait_generic_*`
-  - 聚合记录块级阻塞、resident admission 阻塞和 `TempIoSlotsFull`
+  - 聚合记录块级阻塞和 resident admission 阻塞
 
 更细的性能评测口径见 [性能指标](./perf.md)。

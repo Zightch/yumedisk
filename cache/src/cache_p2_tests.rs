@@ -211,7 +211,6 @@ fn randomized_fault_regression_recovers_to_reference_model() {
     for step in 0..160 {
         let is_write = !rng.one_in(3);
         let (offset, length, block_index) = random_single_block_range(&mut rng);
-
         if step % 3 == 1 {
             inject_fault_for_current_block(
                 step,

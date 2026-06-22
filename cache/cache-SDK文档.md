@@ -34,11 +34,12 @@
 - 内部主线是：
   - touched block 计算
   - orchestration
+  - job runtime / execution
   - cache state
   - resident
   - pre_write
   - temp
-  - flush worker
+  - scheduler / executor / send workers
 
 当前正式实现里：
 
@@ -164,7 +165,7 @@ pub struct CacheConfig {
 | `lru_capacity_blocks` | `usize` | LRU resident 容量 |
 | `block_size_bytes` | `u32` | 逻辑块大小 |
 | `dirty_scan_interval` | `Duration` | 后台扫描间隔，最小按 `100ms` 归一化 |
-| `temp_io_parallelism` | `usize` | slot 计数内 temp I/O 并发上限，只约束 `SnapshotWrite` / `Flush` |
+| `temp_io_parallelism` | `usize` | send worker 数，只约束 `Alive temp -> right.write_at` 并发 |
 | `pre_write_slots` | `usize` | `pre_write` 元素上限，按块元素个数计 |
 | `pre_write_ttl` | `Duration` | `pre_write` partial 元素到龄门槛，最小按 `100ms` 归一化 |
 | `temp_backend` | `TempBackendKind` | temp backend 类型 |
@@ -208,9 +209,9 @@ pub struct CacheConfig {
 | `lru_capacity_blocks` | `> 0` |
 | `block_size_bytes` | `> 0`，当前建议起点可先用 `32 KiB` |
 | `dirty_scan_interval` | 小于 `100ms` 会统一按 `100ms` 归一化，不再接受更小的实际值 |
-| `temp_io_parallelism` | `> 0`，当前建议默认 `4` |
-| `pre_write_slots` | `> 0`，当前建议默认 `64` |
-| `pre_write_ttl` | 当前建议默认 `200ms`；小于 `100ms` 会统一按 `100ms` 归一化 |
+| `temp_io_parallelism` | `> 0`；组件本身不内建默认值，由宿主按 send 压力决定 |
+| `pre_write_slots` | `> 0`；组件本身不内建默认值，由宿主按冷写并发决定 |
+| `pre_write_ttl` | `>= 100ms`；小于 `100ms` 会统一按 `100ms` 归一化 |
 | `temp_slots` | `> 0`，实际接入建议至少 `2` |
 | `temp_dir` | `File` backend 下要求目录可写；`Memory` backend 下不参与真实 I/O |
 
@@ -228,15 +229,16 @@ pub struct CacheConfig {
 
 ### 5.4 `temp_io_parallelism` 当前真实口径
 
-当前代码里，`temp_io_parallelism` 是 temp I/O 并发预算：
+当前代码里，`temp_io_parallelism` 是 send 并发预算：
 
-- 约束 `SnapshotWrite`
 - 约束 `Flush`
 
 不参与这条预算的对象：
 
+- `SnapshotWrite`
+- `pre_write` drain
 - `Delete`
-- 前台 `spilled_dirty` reader token
+- 读 miss / 写 miss 触发的 foreground job
 
 ### 5.5 `CacheError` 常见项
 
@@ -260,12 +262,14 @@ pub struct CacheConfig {
 1. 上层传入任意字节范围
 2. cache 计算 touched blocks
 3. orchestration 逐块做 resident / pre_write / temp / remote 裁决
-4. cache state 承载 resident、pre_write、temp catalog、waiter 和 action
-5. 冷写 miss 先通过 `pre_write` 聚合局部覆盖
-6. dirty 数据通过 temp 和 worker 异步推向右侧
+4. foreground 只做 enqueue / wait / retry，不直接执行 `temp/right` 同步 I/O
+5. job runtime 把 exec job 和 send job 分开排队
+6. execution 作为唯一同步重 I/O 边界，统一经过 `HeavyIoGate`
+7. transitions 回交 resident、pre_write、temp catalog 和 waiter 完成态
 
 当前内部结构已经收为：
 
+- `cache/execution.rs`
 - `cache/state/actions.rs`
 - `cache/state/temp_catalog.rs`
 - `cache/state/waiters.rs`
@@ -274,10 +278,16 @@ pub struct CacheConfig {
 - `pre_write/ranges.rs`
 - `cache/orchestration/planning.rs`
 - `cache/orchestration/foreground.rs`
+- `cache/orchestration/jobs.rs`
 - `cache/orchestration/worker.rs`
 - `cache/orchestration/transitions.rs`
 
-其中 `transitions` 是跨 resident / pre_write / temp catalog / waiter 状态迁移的统一提交口。
+其中：
+
+- `foreground` 只负责前台循环、排队、等待和重判
+- `jobs` 只负责 exec/send 队列
+- `execution` 是唯一同步重 I/O 落点
+- `transitions` 是跨 resident / pre_write / temp catalog / waiter 状态迁移的统一提交口
 
 ### 6.2 读逻辑
 
@@ -286,7 +296,7 @@ pub struct CacheConfig {
 1. resident hit：
    - 直接返回
 2. resident miss 且命中 `spilled_dirty(Alive)`：
-   - 直接从 temp 取数
+   - 由 foreground job 从 temp 取数
    - 只服务当前请求
    - 不安装 resident
 3. resident miss 且 temp miss，但命中 `pre_write`：
@@ -304,15 +314,15 @@ pub struct CacheConfig {
 1. resident hit：
    - 直接 patch resident
 2. resident miss 且命中 `spilled_dirty(Alive)`：
-   - 从 temp 取完整块
+   - 由 foreground job 从 temp 取完整块
    - 安装到 resident
    - 再 patch
 3. resident miss 且 authoritative temp miss：
    - 先把局部写合并进 `pre_write`
-   - 满整块时优先直接 `pre_write -> temp`
+   - 满整块时优先 enqueue `pre_write -> temp`
    - 不足整块时继续停留在 `pre_write`
 4. `pre_write` 已满且当前写需要新建元素：
-   - 先 drain 最老元素
+   - 先 enqueue 最老元素 drain
    - 成功腾槽位后重试当前写
    - 若 temp 预算也不足，则等待状态变化
 
@@ -348,21 +358,22 @@ pub struct CacheConfig {
 
 ### 6.6 worker 逻辑
 
-worker 当前做四类事：
+当前后台运行时固定拆成三类角色：
 
-1. flush 已有 temp
-2. 删除 retired temp
-3. drain 到龄 `pre_write`
-4. 为 resident dirty 建 snapshot temp
+1. `scheduler worker`
+   - 只做动作选择和派发
+2. `executor workers`
+   - 处理 snapshot temp write、`pre_write` drain / 物化、temp install、remote load、retired temp delete
+3. `send workers`
+   - 只处理 `Alive temp -> right.write_at`
+   - 数量直接取 `temp_io_parallelism`
 
 调度优先级固定为：
 
-1. 先 flush 已有 temp
-2. 再 delete 可删 retired temp
-3. 再 drain 到龄 `pre_write`
-4. 最后才为 resident dirty 新建 snapshot
-
-worker 数当前直接取 `temp_io_parallelism`。
+1. 先 delete 可删 retired temp
+2. 再 send 已有 temp
+3. 在 scan tick 或强制 flush 时，再 drain 到龄 `pre_write`
+4. 在 scan tick 或强制 flush 时，最后才为 resident dirty 新建 snapshot
 
 `flush_and_wait()` 会把 `pre_write` 的到龄门槛压到 `0`，强制推进剩余元素。
 
@@ -392,6 +403,7 @@ worker 数当前直接取 `temp_io_parallelism`。
 - `flush_and_wait()` 会主动触发 temp flush 和 `pre_write` drain，但超时仍可能返回 `TimedOut`。
 - resident hit 不会因为别的 miss 在等 temp slot 而被整体冻结。
 - 命中已有 `pre_write` 元素的合并写，不会因为 `pre_write` 已满而被连带阻塞。
+- 前台请求虽然不再直接执行 `temp/right` I/O，但仍可能同步等待对应 job 完成。
 
 ### 7.4 当前性能相关坑
 
@@ -441,10 +453,11 @@ worker 数当前直接取 `temp_io_parallelism`。
 | `right_read_bytes/right_write_bytes` | 远端真实 I/O 字节数 |
 | `temp_read_ops/temp_write_ops/temp_delete_ops` | temp 真实 I/O 次数 |
 | `peak_right_in_flight` | 远端并发峰值 |
-| `peak_temp_in_flight` | temp 并发峰值 |
+| `peak_temp_flush_in_flight` | send worker flush 并发峰值 |
 | `peak_temp_live` | authoritative temp 存活峰值 |
-| `temp_snapshot_write_completions` | snapshot 写 temp 成功次数 |
 | `temp_flush_completions` | temp flush 成功次数 |
+| `foreground_heavy_io` / `worker_heavy_io` | 同步重 I/O 落在前台还是 worker |
+| `heavy_io_gate` | `global / temp_local / right` 预算峰值与等待 |
 | `wait_generic_*` | 通用等待 |
 | `wait_temp_slot_*` | temp slot 等待 |
 
@@ -467,4 +480,5 @@ worker 数当前直接取 `temp_io_parallelism`。
 
 - hot path、temp 命中和 `pre_write` 冷写 miss 语义都已进入正式代码
 - temp v3 已经解决短窗口一致性问题
+- 前台已经收成“只裁决、排队、等待、重判”，同步重 I/O 全量下沉到 worker 执行层
 - 后续性能回归见 [docs/projects/cache/perf.md](../docs/projects/cache/perf.md)

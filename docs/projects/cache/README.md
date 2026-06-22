@@ -24,17 +24,19 @@ BackendRust
    -> cache
       -> 触达块计算
       -> orchestration
+      -> job runtime / execution
       -> cache state
-      -> resident / pre_write / temp
+      -> touched / resident / pre_write / temp
    -> DiskSession / AtIo
 ```
 
-这里的边界先收紧为 9 条：
+这里的边界先收紧为一组固定边界：
 
 - `mux` 只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `60KiB` 协议拆片
 - `cache` 左侧直接接 `BackendRust`，接受任意起始字节和任意长度
 - `cache` 第一层先做触达块计算，把字节请求映射成当前配置块大小下的逻辑块列表
-- `cache/orchestration` 负责 planning、前台推进、worker 推进和 completion 状态迁移提交
+- `cache/orchestration` 负责 planning、前台重判、job 排队和 completion 状态迁移提交
+- `cache/execution` 是唯一同步重 I/O 边界；`temp/right` I/O 一律从这里经过 `HeavyIoGate`
 - `cache/state` 负责组合 resident、pre_write、temp lifecycle catalog、waiter 和 action 类型
 - resident 只负责 `2Q`、dirty、pending patch、loading/ready 等本层状态
 - `pre_write` 只承接 `resident miss + authoritative temp miss` 的冷写块，负责局部写覆盖合并和后续 handoff reservation
@@ -64,8 +66,10 @@ BackendRust
 - 单盘 temp 根目录建议为 `<system temp>/yumedisk-network-media/<server_addr>/<remote_disk_id>/`
 - 同一块同一时刻只允许一个 resident-temp flush snapshot
 - `temp_slots` 当前只约束 `Alive temp` 数，以及会新建 `Alive temp` 的 pending slot claim 数
-- `temp_io_parallelism` 当前约束 slot 计数内的 temp I/O 并发，即 `SnapshotWrite` 和 `Flush`
-- `DeadPendingDelete` 和 delete 收尾不占 `temp_slots`，delete 也不占 `temp_io_parallelism`
+- `temp_io_parallelism` 当前只表达 send 并发，也就是 `Alive temp -> right.write_at` 的 worker 数
+- `DeadPendingDelete` 和 delete 收尾不占 `temp_slots`；delete 也不占 `temp_io_parallelism`
+- 前台现在只做裁决、排队、等待和重判，不再直接执行 `temp/right` 同步 I/O
+- 执行层的同步重 I/O 统一受 `HeavyIoGate(global / temp_local / right)` 预算约束
 - `pre_write_slots` 当前按元素个数控上限；`pre_write_ttl` 小于 `100ms` 会统一按 `100ms` 归一化
 - clean eviction 直接丢弃，不进入 temp
 - `spilled_dirty(Alive)` 再次被前台碰到时，允许直接从 `temp` 取数；`read miss` 不安装 resident，`write miss` 会从 `temp` 取完整块后安装 resident 再 patch

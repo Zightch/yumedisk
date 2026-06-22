@@ -1,7 +1,7 @@
+mod execution;
 pub(crate) mod heavy_io_gate;
 mod lifecycle;
 mod orchestration;
-mod right_io;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -16,6 +16,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use self::heavy_io_gate::HeavyIoGate;
+use self::orchestration::JobRuntime;
 use self::state::CacheRuntimeState;
 use crate::CacheActivitySnapshot;
 use crate::deps::CacheDeps;
@@ -43,6 +44,7 @@ pub struct Cache<R> {
     temp_budget_changed: Arc<Condvar>,
     producer_changed: Arc<Condvar>,
     send_changed: Arc<Condvar>,
+    jobs: Arc<JobRuntime>,
     heavy_io_gate: Arc<HeavyIoGate>,
     deps: CacheDeps,
     right: Arc<R>,
@@ -114,6 +116,7 @@ impl<R: AtIo + 'static> Cache<R> {
         let temp_budget_changed = Arc::new(Condvar::new());
         let producer_changed = Arc::new(Condvar::new());
         let send_changed = Arc::new(Condvar::new());
+        let jobs = Arc::new(JobRuntime::default());
         let heavy_io_gate = Arc::new(HeavyIoGate::new());
         let right = Arc::new(right);
         let workers = Self::spawn_workers(
@@ -126,6 +129,7 @@ impl<R: AtIo + 'static> Cache<R> {
             Arc::clone(&temp_budget_changed),
             Arc::clone(&producer_changed),
             Arc::clone(&send_changed),
+            Arc::clone(&jobs),
             Arc::clone(&heavy_io_gate),
             deps.temp_clone(),
             Arc::clone(&right),
@@ -147,6 +151,7 @@ impl<R: AtIo + 'static> Cache<R> {
             temp_budget_changed,
             producer_changed,
             send_changed,
+            jobs,
             heavy_io_gate,
             right,
             workers: Mutex::new(workers),
@@ -211,6 +216,7 @@ impl<R: AtIo + 'static> Cache<R> {
         self.temp_budget_changed.notify_one();
         self.producer_changed.notify_one();
         self.send_changed.notify_all();
+        self.jobs.notify_all();
     }
 
     #[allow(dead_code)]

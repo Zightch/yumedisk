@@ -11,18 +11,19 @@ BackendRust
         └─ cache
              ├─ 触达块计算
              ├─ orchestration
+             ├─ execution
              ├─ cache state
              ├─ resident
              ├─ pre_write
              ├─ temp
-             └─ flush worker
+             └─ runtime workers
 ```
 
 这层的重点不是再造一套新的外部接口，而是在 `Media` 边界内把“字节语义”和“块语义”分开：
 
 - `BackendRust` 继续按字节区间读写
 - `DiskSession` 继续按远端 I/O 工作，并在内部吸收共享数据面的单次 `60KiB` 限制
-- `cache` 负责把两边接起来，并把内部主线收成“触达块计算 -> orchestration -> state -> resident/pre_write/temp”
+- `cache` 负责把两边接起来，并把内部主线收成“触达块计算 -> orchestration -> execution -> state -> resident/pre_write/temp”
 
 ## `NetworkMedia`
 
@@ -67,9 +68,10 @@ BackendRust
 
 1. 触达块计算
 2. orchestration
-3. cache state
-4. resident / pre_write / temp
-5. flush worker 把 temp 推向右侧
+3. job runtime / execution
+4. cache state
+5. resident / pre_write / temp
+6. scheduler / executor / send workers
 
 这里需要明确一点：
 
@@ -83,7 +85,7 @@ BackendRust
 它的职责包括：
 
 - 任意字节请求到块请求的转换
-- planning、前台读写推进、worker 推进
+- planning、前台重判、job 排队和 completion 提交
 - remote/temp I/O completion 的状态迁移提交
 - temp lifecycle catalog、pre_write catalog、waiter 和 action 类型管理
 - resident block 管理
@@ -91,7 +93,7 @@ BackendRust
 - dirty 标记和 snapshot 管理
 - 冷写块覆盖合并、物化和到龄 drain
 - temp 文件申请、复用和删除
-- flush worker 协同
+- execution 预算控制和 worker 协同
 - miss 阻塞和唤醒
 
 这意味着缓存复杂性被收敛在一个地方，不会把块级规则散到其他层。
@@ -122,9 +124,13 @@ BackendRust
   - 拆出 `ranges`
 - `orchestration/`
   - `planning` 只负责锁内动作选择和必要 reservation
-  - `foreground` 只负责前台循环、锁外 I/O 和 completion 回交
-  - `worker` 只负责后台动作选择、锁外 I/O 和 completion 回交
+  - `foreground` 只负责前台循环、排队、等待和重判
+  - `jobs` 只负责 exec/send 队列
+  - `worker` 只负责后台调度、job 执行和 completion 回交
   - `transitions` 负责跨 resident / pre_write / temp catalog / waiter 的状态迁移提交
+- `execution.rs`
+  - 是 `temp/right` 同步重 I/O 的唯一落点
+  - 统一经过 `HeavyIoGate`
 
 这层的边界是当前实现的结构闸口：底层 `resident`、`pre_write`、`temp backend` 和触达块计算都不反向持有 cache 业务状态；跨层迁移统一回到 orchestration 的 transition 口。
 
@@ -211,33 +217,35 @@ spilled dirty 再次被前台碰到时，当前正式语义是：
 - 崩溃恢复日志
 - 长期持久化层
 
-## flush worker
+## runtime workers
 
-worker 只做后台脏数据推进，不做前台命中路径。
+当前后台运行时已经拆成三类固定角色：
 
-它主要处理：
-
-- resident dirty 的周期扫描、snapshot 生成和发送
-- `spilled_dirty` 的重试发送
-- retired temp 的 delete 收尾
-- 到龄 `pre_write` 的 drain
-- temp 释放后的等待唤醒
+- `scheduler worker`
+  - 只做调度，不做 `temp/right` I/O
+  - 优先选择 retired temp delete
+  - 其次持续派发 `Alive temp -> right` send job
+  - 最后在 scan tick 或强制 flush 时派发 `pre_write drain` / resident snapshot job
+- `executor workers`
+  - 只执行非 send job
+  - 包括 snapshot temp write、`pre_write` 物化/排空、temp install、remote load、retired temp delete
+- `send workers`
+  - 只执行 `Alive temp -> right.write_at`
+  - 数量直接取 `temp_io_parallelism`
 
 当前实现口径是：
 
-- worker 按 `dirty_scan_interval` 周期起一轮，且最小归一化到 `100ms`
-- `temp_io_parallelism` 个 worker 线程共享同一套 temp I/O 并发预算
-- 每一轮先发已经存在的 temp
-- 可删的 retired temp 在已有 temp flush 之后由 delete 收尾，delete 不占 `temp_slots`，也不占 `temp_io_parallelism`
-- 没有现成 temp 可发时，先 drain 到龄 `pre_write`
-- `pre_write` 没有可推进项时，才为 resident dirty 新建 snapshot
+- 前台命中路径和 miss 裁决不会直接打 `temp/right` I/O
+- 所有同步重 I/O 都统一经过 `execution` + `HeavyIoGate`
+- `temp_io_parallelism` 只约束 send worker 并发，不再混入 snapshot / drain / delete
+- `dirty_scan_interval` 只约束 scheduler 的扫描节拍，最小归一化到 `100ms`
 
-它不负责：
+它们不负责：
 
 - 2Q 提升/降级
 - 普通读命中
 - 普通写命中
-- 主动淘汰 clean 块
+- 跨层直接改 resident / pre_write / temp catalog 真状态
 
 ## 后续性能回归
 

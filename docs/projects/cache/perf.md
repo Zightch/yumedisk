@@ -57,6 +57,12 @@
 - `temp_read_bytes`
 - `temp_write_bytes`
 - `peak_right_in_flight`
+- `peak_temp_flush_in_flight`
+- `peak_temp_live`
+- `temp_flush_completions`
+- `heavy_io_gate`
+- `foreground_heavy_io`
+- `worker_heavy_io`
 - `wait_generic_count`
 - `wait_temp_slot_count`
 - `wait_generic_time`
@@ -66,6 +72,8 @@
 
 - `right_*` 用于判断后端放大和后端并发度
 - `temp_*` 用于判断 spill、flush 和临时副本路径成本
+- `foreground_heavy_io` / `worker_heavy_io` 用于判断同步重 I/O 到底落在前台还是 worker
+- `heavy_io_gate` 用于判断 `global / temp_local / right` 预算是否被打穿
 - `wait_*` 用于判断前台是否被共享状态或 `temp` 压力拖慢
 
 当前要明确一条边界：
@@ -74,7 +82,7 @@
   - 主要对应 `DirtyEvictionSlotsFull`
 - `wait_generic_*`
   - 当前仍是聚合项
-  - 会同时吸收块级阻塞、resident admission 阻塞和 `TempIoSlotsFull`
+  - 会同时吸收块级阻塞和 resident admission 阻塞
 
 更细的阻塞源定义见 [阻塞模型](./blocking-model.md)。
 
@@ -181,7 +189,7 @@
 
 ## 正式回归场景
 
-当前正式维护以下 5 组性能回归场景：
+当前正式维护以下 7 组性能回归场景：
 
 ### P0. 热读收益
 
@@ -244,13 +252,42 @@
 - resident hit 请求耗时
 - `temp_read_*` / `temp_write_*`
 
+### P5. 多飞 temp flush 并发
+
+目的：
+
+- 验证 send worker 能否把已有 `Alive temp` 并发发往右侧
+
+重点观测：
+
+- `peak_temp_flush_in_flight`
+- `peak_temp_live`
+- `temp_flush_completions`
+
+### P6. `tempio=64 / 4` 压力对比
+
+目的：
+
+- 验证 `temp_io_parallelism` 已经收成 send-only 语义
+- 验证前台重 I/O 已经下沉到 worker
+- 验证 `HeavyIoGate` 仍能把同步重 I/O 峰值压在预算内
+
+重点观测：
+
+- `foreground_heavy_io.*`
+- `worker_heavy_io.*`
+- `heavy_io_gate.peak_global_in_flight`
+- `heavy_io_gate.peak_right_in_flight`
+- `peak_temp_flush_in_flight`
+
 ## 验收原则
 
-当前首轮性能验收至少要求满足以下三点：
+当前首轮性能验收至少要求满足以下四点：
 
 1. 能稳定复现并量化当前性能瓶颈。
 2. 能区分问题来自前台串行、右侧补读还是 `temp` 压力。
-3. 能为后续优化提供明确、可重复的回归门槛。
+3. 能证明前台路径不再直接执行 `temp/right` 同步重 I/O。
+4. 能为后续优化提供明确、可重复的回归门槛。
 
 当前阶段的重点不是一次性解决全部性能问题，而是先把“性能感觉”收成“可重复、可定位、可回归”的测试资产。
 
@@ -268,10 +305,11 @@
 
 ## 当前结论
 
-当前这轮性能治理应持续盯住以下三类结构性指标：
+当前这轮性能治理应持续盯住以下四类结构性指标：
 
 - 并发度：冷 miss 是否还能把后端并发跑起来
 - 放大率：特别是整块写是否仍存在后端补读
 - 等待占比：`temp slot` 和通用等待是否在吞前台时间
+- 执行边界：同步重 I/O 是否已经稳定留在 worker 执行层
 
-在这三项收住之前，`cache` 仍可能成为连续读写路径上的主要瓶颈。
+在这几项收住之前，`cache` 仍可能成为连续读写路径上的主要瓶颈。

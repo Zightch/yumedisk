@@ -21,41 +21,60 @@ pub(super) fn finish_remote_load_failure(
     state.resident.abort_remote_load(block_index)
 }
 
-pub(super) fn install_pre_write_block_to_resident(
+pub(super) fn finish_temp_install_success(
+    state: &mut CacheRuntimeState,
+    block_index: u64,
+    loaded_block: Vec<u8>,
+) -> Result<(), CacheError> {
+    let reader_result = state.finish_spilled_dirty_reader(block_index);
+    let load_result = finish_remote_load_success(state, block_index, loaded_block);
+    let move_result = if load_result.is_ok() {
+        state.move_spilled_dirty_to_resident_temp(block_index)
+    } else {
+        Ok(())
+    };
+    state.finish_temp_install(block_index);
+    reader_result?;
+    load_result?;
+    move_result
+}
+
+pub(super) fn finish_temp_install_failure(
+    state: &mut CacheRuntimeState,
+    block_index: u64,
+) -> Result<(), CacheError> {
+    let reader_result = state.finish_spilled_dirty_reader(block_index);
+    let abort_result = finish_remote_load_failure(state, block_index);
+    state.finish_temp_install(block_index);
+    reader_result?;
+    abort_result
+}
+
+pub(super) fn finish_pre_write_materialize_success(
     state: &mut CacheRuntimeState,
     reservation: &PreWriteReservation,
-    valid_len: usize,
     loaded_block: Vec<u8>,
     dirty_ranges: &[Range<usize>],
 ) -> Result<(), CacheError> {
-    let inserted = state
-        .resident
-        .insert_ready(reservation.block_index, loaded_block, valid_len)?;
-    if inserted.evicted.is_some() {
-        return Err(CacheError::InvariantViolation(
-            "pre_write install unexpectedly evicted resident block after reservation",
-        ));
-    }
+    finish_remote_load_success(state, reservation.block_index, loaded_block)?;
     state
         .resident
         .mark_dirty_ranges(reservation.block_index, dirty_ranges)?;
-    match reservation.kind {
-        PreWriteReservationKind::ReadMaterialize => state
-            .pre_write
-            .finish_read_materialize(reservation.block_index, reservation.reservation_id),
-        PreWriteReservationKind::TempDrain { .. } => Err(CacheError::InvariantViolation(
-            "pre_write temp drain reservation used for resident install",
-        )),
-    }
+    state
+        .pre_write
+        .finish_read_materialize(reservation.block_index, reservation.reservation_id)
 }
 
-pub(super) fn cancel_pre_write_reservation(
+pub(super) fn finish_pre_write_materialize_failure(
     state: &mut CacheRuntimeState,
     reservation: &PreWriteReservation,
 ) -> Result<(), CacheError> {
-    state
+    let abort_result = finish_remote_load_failure(state, reservation.block_index);
+    let cancel_result = state
         .pre_write
-        .cancel_reservation(reservation.block_index, reservation.reservation_id)
+        .cancel_reservation(reservation.block_index, reservation.reservation_id);
+    abort_result?;
+    cancel_result
 }
 
 pub(super) fn finish_pre_write_temp_write(
@@ -106,23 +125,6 @@ pub(super) fn cancel_pre_write_temp_write(
     record_temp_completion(state, temp_concurrency, TempOpKind::SnapshotWrite);
 
     Ok(())
-}
-
-pub(super) fn install_temp_block_to_resident(
-    state: &mut CacheRuntimeState,
-    block_index: u64,
-    loaded_block: Vec<u8>,
-    valid_len: usize,
-) -> Result<(), CacheError> {
-    let inserted = state
-        .resident
-        .insert_ready(block_index, loaded_block, valid_len)?;
-    if inserted.evicted.is_some() {
-        return Err(CacheError::InvariantViolation(
-            "temp install unexpectedly evicted resident block after reservation",
-        ));
-    }
-    state.move_spilled_dirty_to_resident_temp(block_index)
 }
 
 pub(super) fn spill_resident_temp_victim(

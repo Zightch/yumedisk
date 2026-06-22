@@ -14,7 +14,8 @@
 
 - 左侧接 `BackendRust`
 - 先做触达块计算
-- 再由 `cache/orchestration` 做动作选择和状态迁移提交
+- 再由 `cache/orchestration` 做动作选择、排队、等待和状态迁移提交
+- `cache/execution` 统一承接 `temp/right` 同步重 I/O
 - `cache/state` 承载 resident、pre_write、temp lifecycle catalog、waiter 和 action 类型
 - `pre_write` 承接 `resident miss + authoritative temp miss` 的冷写块
 - temp 主要在 dirty snapshot / spill / flush 时参与；resident miss 命中活着的 `spilled_dirty` 时，也会临时参与 miss 裁决
@@ -100,6 +101,11 @@ resident 只维护两条队列：
 
 同一块在 `Loading` 期间不重复发远端读，后续同块请求只等待已有加载完成。
 
+这里再固定一条执行边界：
+
+- 前台读即使需要 temp / remote / `pre_write` 物化，也只会排 job 并等待完成
+- 真正的同步重 I/O 统一下沉到 worker 执行层
+
 ## 写行为
 
 写策略现在分成两条：
@@ -127,11 +133,11 @@ resident 只维护两条队列：
       - 不立刻 remote read
     - 若该块在 `pre_write` 里刚好满整块
       - 若 temp 预算可用
-        - 立刻尝试 `pre_write -> temp`
+        - 立刻排入 `pre_write -> temp` job
       - 若 temp 预算暂时不可用
         - 继续由 `pre_write` 持有完整块视图
     - 若 `pre_write` 已满且当前写需要新建元素
-      - 前台会先强制 drain 最老元素，再重试当前写
+      - 前台会先触发最老元素 drain job，再重试当前写
 
 这样一来：
 
@@ -142,6 +148,7 @@ resident 只维护两条队列：
 
 - `temp hit` 语义已经收口
 - 非 temp 命中的写 miss 仍按普通完整块视图处理
+- 前台写即使触发 dirty victim snapshot 或 `pre_write -> temp`，也只排 job 并等待完成态，不直接执行 `temp/right` I/O
 
 ## 淘汰行为
 
@@ -187,7 +194,8 @@ flush 的目的，是把 dirty 数据逐步推向远端；它本身不负责自�
 - temp 成功落盘之后，才能清这次 snapshot 覆盖到的脏位
 - flush 成功后 temp 进入 `DeadPendingDelete`，立即释放 slot，但物理删除要等旧 reader 清空
 - flush 失败后保留 `Alive` temp 并进入重试
-- worker 每轮按“flush 已有 `Alive` temp -> delete 可删 retired temp -> drain 到龄 `pre_write` -> 为 resident dirty 新建 snapshot”的顺序推进
+- 后台运行时优先收尾 retired temp，再持续发送已有 `Alive temp`
+- scan tick 或强制 flush 到来后，才补派 `pre_write drain` 和 resident snapshot job
 - temp 主要服务 writeback staging；但对 `spilled_dirty(Alive)` 的 resident miss，前台允许临时从 temp 取数
 - `flush_and_wait()` 会把 `pre_write` 的到龄门槛压到 `0`，强制推进剩余元素
 - worker 完成 I/O 后不在自身路径散装改多层状态；completion 统一回到 orchestration transition 口提交
