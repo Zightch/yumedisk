@@ -328,13 +328,11 @@ fn spilled_rehydrate_reads_temp_while_worker_flushes() {
     cache.write_locked(0, &block).unwrap();
 
     wait_until(Duration::from_secs(2), || {
-        cache
-            .state
-            .lock()
-            .unwrap()
-            .temp_catalog
-            .active_temp_ops
-            .contains_key(&0)
+        cache.state.lock().unwrap().temp_catalog.active_temp_ops.get(&0)
+            == Some(&ActiveTempOp {
+                kind: TempOpKind::Flush,
+                claims_new_live_slot: false,
+            })
     });
 
     let (tx, rx) = mpsc::channel();

@@ -1,11 +1,12 @@
 use std::ops::Range;
 
-use super::super::Cache;
-use super::super::state::{CacheRuntimeState, TempOpKind, TempWriteReservation};
+use super::super::state::{
+    CacheRuntimeState, QueuedTempWrite, SnapshotTempWriteMode, TempOpKind,
+};
 use crate::pre_write::{PreWriteReservation, PreWriteReservationKind};
 #[cfg(any(test, feature = "test-hooks"))]
-use crate::test_support::{HookPoint, TempConcurrencyRecorder};
-use crate::{AtIo, CacheError};
+use crate::test_support::TempConcurrencyRecorder;
+use crate::CacheError;
 
 pub(super) fn finish_remote_load_success(
     state: &mut CacheRuntimeState,
@@ -139,16 +140,34 @@ fn record_temp_completion(
     temp_concurrency.record_live(state.temp_live_count());
 }
 
-pub(super) fn finish_worker_snapshot_temp_write(
+pub(super) fn finish_snapshot_temp_write(
     state: &mut CacheRuntimeState,
-    reservation: &TempWriteReservation,
+    queued: &QueuedTempWrite,
     write_succeeded: bool,
     #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
 ) -> Result<(), CacheError> {
-    state.finish_temp_op(reservation.block_index, TempOpKind::SnapshotWrite);
+    state.finish_temp_op(queued.reservation.block_index, TempOpKind::SnapshotWrite);
     if write_succeeded {
-        state.resident.clear_dirty_ranges(reservation.block_index)?;
-        state.install_resident_temp(reservation.block_index);
+        match queued.mode {
+            SnapshotTempWriteMode::BackgroundResidentSnapshot => {
+                state
+                    .resident
+                    .clear_dirty_ranges(queued.reservation.block_index)?;
+                state.install_resident_temp(queued.reservation.block_index);
+            }
+            SnapshotTempWriteMode::ForegroundDirtyVictimEvict => {
+                let evicted = state
+                    .resident
+                    .evict_block(queued.reservation.block_index)?
+                    .ok_or(CacheError::InvariantViolation(
+                        "resident dirty victim missing during spill finalize",
+                    ))?;
+                state.finish_dirty_victim_snapshot(
+                    queued.reservation.block_index,
+                    evicted.entry.state.valid_len,
+                )?;
+            }
+        }
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -203,67 +222,4 @@ pub(super) fn finish_temp_delete(
     record_temp_completion(state, temp_concurrency, TempOpKind::Delete);
 
     Ok(())
-}
-
-impl<R: AtIo + 'static> Cache<R> {
-    pub(super) fn write_dirty_victim_snapshot(
-        &self,
-        reservation: &TempWriteReservation,
-    ) -> Result<(), CacheError> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.deps
-            .hooks()
-            .reach_gate(HookPoint::BeforeDirtyVictimSpillTempWrite);
-        let result = self.write_temp_block_foreground(reservation.block_index, &reservation.data);
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.deps
-            .hooks()
-            .reach_gate(HookPoint::AfterDirtyVictimSpillTempWrite);
-        result
-    }
-
-    pub(super) fn finish_dirty_victim_snapshot(
-        &self,
-        state: &mut CacheRuntimeState,
-        reservation: &TempWriteReservation,
-        write_succeeded: bool,
-    ) -> Result<(), CacheError> {
-        state.finish_temp_op(reservation.block_index, TempOpKind::SnapshotWrite);
-        if !write_succeeded {
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                self.deps
-                    .temp_concurrency()
-                    .record_completion(TempOpKind::SnapshotWrite);
-                self.deps
-                    .temp_concurrency()
-                    .record_in_flight(state.temp_in_flight_count());
-                self.deps
-                    .temp_concurrency()
-                    .record_live(state.temp_live_count());
-            }
-            return Ok(());
-        }
-
-        let evicted = state.resident.evict_block(reservation.block_index)?.ok_or(
-            CacheError::InvariantViolation("resident dirty victim missing during spill finalize"),
-        )?;
-        state
-            .finish_dirty_victim_snapshot(reservation.block_index, evicted.entry.state.valid_len)?;
-
-        #[cfg(any(test, feature = "test-hooks"))]
-        {
-            self.deps
-                .temp_concurrency()
-                .record_completion(TempOpKind::SnapshotWrite);
-            self.deps
-                .temp_concurrency()
-                .record_in_flight(state.temp_in_flight_count());
-            self.deps
-                .temp_concurrency()
-                .record_live(state.temp_live_count());
-        }
-
-        Ok(())
-    }
 }

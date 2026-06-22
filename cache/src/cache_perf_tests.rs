@@ -416,14 +416,12 @@ fn perf_p6_tempio64_pressure_baseline() {
     for worker in workers {
         worker.join().unwrap();
     }
+    wait_until(Duration::from_secs(1), || {
+        cache.heavy_io_stats_snapshot().worker.temp_write_ops > 0
+    });
     let pressure_report =
         pressure_scope.finish(cache.as_ref(), 0, writer_count * BLOCK_SIZE as usize);
     print_perf_report("perf_p6_pressure", &pressure_report);
-
-    wait_until(Duration::from_secs(1), || {
-        let snapshot = cache.debug_snapshot();
-        !snapshot.spilled_dirty.is_empty() || !snapshot.active_temp_blocks.is_empty()
-    });
 
     let cold_write_scope = PerfScope::start(cache.as_ref());
     let cold_write_offset = (block_count as u64 + 2) * BLOCK_SIZE as u64;
@@ -445,9 +443,10 @@ fn perf_p6_tempio64_pressure_baseline() {
         pressure_report.peak_temp_in_flight >= 8,
         "expected heavy temp pressure to form, report={pressure_report:?}"
     );
+    assert_eq!(pressure_report.foreground_heavy_io.temp_write_ops, 0);
     assert!(
-        pressure_report.temp_write_ops >= writer_count,
-        "expected pressure phase to write many temp blocks, report={pressure_report:?}"
+        pressure_report.worker_heavy_io.temp_write_ops > 0,
+        "expected worker to take over temp writes during pressure, report={pressure_report:?}"
     );
     assert_eq!(hot_hit_report.right_read_ops, 0);
     assert_eq!(hot_hit_report.temp_read_ops, 0);

@@ -65,6 +65,27 @@ pub(crate) struct TempWriteReservation {
     pub(crate) data: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotTempWriteMode {
+    BackgroundResidentSnapshot,
+    ForegroundDirtyVictimEvict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueuedTempWrite {
+    pub(crate) reservation: TempWriteReservation,
+    pub(crate) mode: SnapshotTempWriteMode,
+    pub(crate) report_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueuedPreWriteDrain {
+    pub(crate) reservation: PreWriteReservation,
+    pub(crate) snapshot: PreWriteSnapshot,
+    pub(crate) cause: PreWriteDrainCause,
+    pub(crate) report_error: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PrepareInsertResult {
     Reserved,
@@ -74,12 +95,8 @@ pub(crate) enum PrepareInsertResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WorkerAction {
-    SnapshotTempWrite(TempWriteReservation),
+    SnapshotTempWrite(QueuedTempWrite),
     FlushTemp { block_index: u64, block_base: u64 },
     DeleteTemp { block_index: u64 },
-    DrainPreWrite {
-        reservation: PreWriteReservation,
-        snapshot: PreWriteSnapshot,
-        cause: PreWriteDrainCause,
-    },
+    DrainPreWrite(QueuedPreWriteDrain),
 }

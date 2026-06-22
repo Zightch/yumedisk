@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use super::super::Cache;
 use super::super::state::{
-    BlockLocalWaitReason, CacheRuntimeState, PrepareInsertResult, ReadBlockAction,
-    TempBudgetWaitReason, WaitReason, WriteBlockAction,
+    BlockLocalWaitReason, CacheRuntimeState, PrepareInsertResult, QueuedPreWriteDrain,
+    QueuedTempWrite, ReadBlockAction, ResidentAdmissionWaitReason, SnapshotTempWriteMode,
+    TempBudgetWaitReason, TempWriteReservation, WaitReason, WriteBlockAction,
 };
 use super::transitions;
 use crate::pre_write::ranges;
@@ -44,20 +45,11 @@ impl<R: AtIo + 'static> Cache<R> {
                     return Ok(());
                 }
                 ReadBlockAction::WriteDirtyVictimSnapshot(reservation) => {
-                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
-                    drop(state);
-                    let write_result = self.write_dirty_victim_snapshot(&reservation);
-
-                    let mut state = self.state.lock().unwrap();
-                    self.finish_dirty_victim_snapshot(
-                        &mut state,
-                        &reservation,
-                        write_result.is_ok(),
+                    self.enqueue_foreground_snapshot_write_and_wait(
+                        state,
+                        &mut waiting_for_temp_slot,
+                        reservation,
                     )?;
-                    let result = write_result;
-                    drop(state);
-                    self.state_changed.notify_all();
-                    result?;
                 }
                 ReadBlockAction::Wait(reason) => {
                     self.wait_for_state_change(state, &mut waiting_for_temp_slot, reason)?;
@@ -155,18 +147,11 @@ impl<R: AtIo + 'static> Cache<R> {
                                         &mut state,
                                         &reservation,
                                     )?;
-                                    drop(state);
-                                    self.state_changed.notify_all();
-                                    let write_result = self.write_dirty_victim_snapshot(&victim);
-                                    let mut state = self.state.lock().unwrap();
-                                    self.finish_dirty_victim_snapshot(
-                                        &mut state,
-                                        &victim,
-                                        write_result.is_ok(),
+                                    self.enqueue_foreground_snapshot_write_and_wait(
+                                        state,
+                                        &mut waiting_for_temp_slot,
+                                        victim,
                                     )?;
-                                    drop(state);
-                                    self.state_changed.notify_all();
-                                    write_result?;
                                 }
                                 PrepareInsertResult::Wait(reason) => {
                                     transitions::cancel_pre_write_reservation(
@@ -222,20 +207,11 @@ impl<R: AtIo + 'static> Cache<R> {
                     return Ok(());
                 }
                 WriteBlockAction::WriteDirtyVictimSnapshot(reservation) => {
-                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
-                    drop(state);
-                    let write_result = self.write_dirty_victim_snapshot(&reservation);
-
-                    let mut state = self.state.lock().unwrap();
-                    self.finish_dirty_victim_snapshot(
-                        &mut state,
-                        &reservation,
-                        write_result.is_ok(),
+                    self.enqueue_foreground_snapshot_write_and_wait(
+                        state,
+                        &mut waiting_for_temp_slot,
+                        reservation,
                     )?;
-                    let result = write_result;
-                    drop(state);
-                    self.state_changed.notify_all();
-                    result?;
                 }
                 WriteBlockAction::Wait(reason) => {
                     self.wait_for_state_change(state, &mut waiting_for_temp_slot, reason)?;
@@ -323,9 +299,9 @@ impl<R: AtIo + 'static> Cache<R> {
                     reservation,
                     snapshot,
                 } => {
-                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
-                    drop(state);
-                    self.promote_pre_write_snapshot_to_temp(
+                    self.enqueue_foreground_pre_write_drain(
+                        state,
+                        &mut waiting_for_temp_slot,
                         &reservation,
                         &snapshot,
                         true,
@@ -336,9 +312,9 @@ impl<R: AtIo + 'static> Cache<R> {
                     reservation,
                     snapshot,
                 } => {
-                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
-                    drop(state);
-                    self.promote_pre_write_snapshot_to_temp(
+                    self.enqueue_foreground_pre_write_drain(
+                        state,
+                        &mut waiting_for_temp_slot,
                         &reservation,
                         &snapshot,
                         false,
@@ -407,20 +383,11 @@ impl<R: AtIo + 'static> Cache<R> {
                     )?;
                 }
                 PrepareInsertResult::WriteDirtyVictimSnapshot(reservation) => {
-                    Self::release_foreground_dirty_waiter(&mut state, &mut waiting_for_temp_slot)?;
-                    drop(state);
-                    let write_result = self.write_dirty_victim_snapshot(&reservation);
-
-                    let mut state = self.state.lock().unwrap();
-                    self.finish_dirty_victim_snapshot(
-                        &mut state,
-                        &reservation,
-                        write_result.is_ok(),
+                    self.enqueue_foreground_snapshot_write_and_wait(
+                        state,
+                        &mut waiting_for_temp_slot,
+                        reservation,
                     )?;
-                    let result = write_result;
-                    drop(state);
-                    self.state_changed.notify_all();
-                    result?;
                     continue;
                 }
                 PrepareInsertResult::Wait(reason) => {
@@ -518,46 +485,98 @@ impl<R: AtIo + 'static> Cache<R> {
         Ok(block)
     }
 
-    fn promote_pre_write_snapshot_to_temp(
+    fn enqueue_foreground_snapshot_write_and_wait(
         &self,
+        mut state: MutexGuard<'_, CacheRuntimeState>,
+        waiting_for_temp_slot: &mut bool,
+        reservation: TempWriteReservation,
+    ) -> Result<(), CacheError> {
+        let block_index = reservation.block_index;
+        state.enqueue_foreground_snapshot_write(QueuedTempWrite {
+            reservation,
+            mode: SnapshotTempWriteMode::ForegroundDirtyVictimEvict,
+            report_error: true,
+        });
+        Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
+        drop(state);
+        self.state_changed.notify_all();
+        self.wait_for_foreground_snapshot_write(block_index, waiting_for_temp_slot)
+    }
+
+    fn wait_for_foreground_snapshot_write(
+        &self,
+        block_index: u64,
+        waiting_for_temp_slot: &mut bool,
+    ) -> Result<(), CacheError> {
+        loop {
+            let mut state = self.state.lock().unwrap();
+            if let Some(error) = state.take_foreground_job_error(block_index) {
+                Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
+                return Err(error);
+            }
+            if !state.has_active_temp_op(block_index) {
+                Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
+                return Ok(());
+            }
+            self.wait_for_state_change(
+                state,
+                waiting_for_temp_slot,
+                WaitReason::ResidentAdmission(ResidentAdmissionWaitReason::VictimTempOpInProgress),
+            )?;
+        }
+    }
+
+    fn enqueue_foreground_pre_write_drain(
+        &self,
+        mut state: MutexGuard<'_, CacheRuntimeState>,
+        waiting_for_temp_slot: &mut bool,
         reservation: &crate::pre_write::PreWriteReservation,
         snapshot: &crate::pre_write::PreWriteSnapshot,
         allow_deferred_failure: bool,
     ) -> Result<(), CacheError> {
-        let block_base = self.layout.block_base(reservation.block_index)?;
-        let materialized_block = self.materialize_pre_write_snapshot(block_base, snapshot);
-        match materialized_block {
-            Ok(materialized_block) => {
-                let write_result =
-                    self.write_temp_block_foreground(reservation.block_index, &materialized_block);
-                let mut state = self.state.lock().unwrap();
-                transitions::finish_pre_write_temp_write(
-                    &mut state,
-                    reservation,
-                    snapshot.valid_len,
-                    write_result.is_ok(),
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    self.deps.temp_concurrency(),
-                )?;
-                drop(state);
-                self.state_changed.notify_all();
-                match write_result {
-                    Ok(()) => Ok(()),
-                    Err(_error) if allow_deferred_failure => Ok(()),
-                    Err(error) => Err(error),
+        state.enqueue_foreground_pre_write_drain(QueuedPreWriteDrain {
+            reservation: *reservation,
+            snapshot: snapshot.clone(),
+            cause: match reservation.kind {
+                crate::pre_write::PreWriteReservationKind::TempDrain { cause } => cause,
+                crate::pre_write::PreWriteReservationKind::ReadMaterialize => {
+                    return Err(CacheError::InvariantViolation(
+                        "read materialize reservation used for pre_write temp drain queue",
+                    ));
                 }
+            },
+            report_error: !allow_deferred_failure,
+        });
+        Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
+        let block_index = reservation.block_index;
+        drop(state);
+        self.state_changed.notify_all();
+        if allow_deferred_failure {
+            return Ok(());
+        }
+        self.wait_for_foreground_pre_write_drain(block_index, waiting_for_temp_slot)
+    }
+
+    fn wait_for_foreground_pre_write_drain(
+        &self,
+        block_index: u64,
+        waiting_for_temp_slot: &mut bool,
+    ) -> Result<(), CacheError> {
+        loop {
+            let mut state = self.state.lock().unwrap();
+            if let Some(error) = state.take_foreground_job_error(block_index) {
+                Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
+                return Err(error);
             }
-            Err(error) => {
-                let mut state = self.state.lock().unwrap();
-                transitions::cancel_pre_write_reservation(&mut state, reservation)?;
-                state.finish_temp_op(
-                    reservation.block_index,
-                    crate::cache::TempOpKind::SnapshotWrite,
-                );
-                drop(state);
-                self.state_changed.notify_all();
-                Err(error)
+            if !state.has_active_temp_op(block_index) {
+                Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
+                return Ok(());
             }
+            self.wait_for_state_change(
+                state,
+                waiting_for_temp_slot,
+                WaitReason::BlockLocal(BlockLocalWaitReason::PreWriteReservationInProgress),
+            )?;
         }
     }
 }

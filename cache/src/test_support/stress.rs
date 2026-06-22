@@ -342,10 +342,14 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
         active_temp_set, active_temp_op_set,
         "active temp op blocks must match active temp block summary"
     );
-    for block_index in &snapshot.active_temp_blocks {
-        let resident_uses_temp = resident_map.contains_key(block_index);
+    for op in &snapshot.active_temp_ops {
+        if op.claims_new_live_slot {
+            continue;
+        }
+        let block_index = op.block_index;
+        let resident_uses_temp = resident_map.contains_key(&block_index);
         assert!(
-            spilled_set.contains(block_index) || resident_uses_temp,
+            spilled_set.contains(&block_index) || resident_uses_temp,
             "active temp block {} is not backed by spilled or resident temp state",
             block_index
         );

@@ -110,24 +110,6 @@ impl<R: AtIo + 'static> Cache<R> {
         result
     }
 
-    pub(super) fn write_temp_block_foreground(
-        &self,
-        block_index: u64,
-        data: &[u8],
-    ) -> Result<(), CacheError> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        let started_at = Instant::now();
-        let result = self.deps.temp().write_block(block_index, data);
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.deps.heavy_io().record(
-            HeavyIoStage::Foreground,
-            HeavyIoKind::TempWrite,
-            data.len(),
-            started_at.elapsed(),
-        );
-        result
-    }
-
     #[allow(dead_code)]
     pub(super) fn remove_temp_block_foreground(&self, block_index: u64) -> Result<(), CacheError> {
         #[cfg(any(test, feature = "test-hooks"))]

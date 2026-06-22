@@ -213,6 +213,7 @@ impl<R: AtIo + 'static> Cache<R> {
                 .map(|(&block_index, op)| ActiveTempOpSnapshot {
                     block_index,
                     kind: op.kind.into(),
+                    claims_new_live_slot: op.claims_new_live_slot,
                 })
                 .collect::<Vec<_>>();
             active_temp_ops.sort_by_key(|op| (op.block_index, op.kind as u8));

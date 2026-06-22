@@ -101,6 +101,7 @@ impl From<PreWriteLifecycle> for PreWriteLifecycleSnapshot {
 pub struct ActiveTempOpSnapshot {
     pub block_index: u64,
     pub kind: ActiveTempOpKindSnapshot,
+    pub claims_new_live_slot: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
