@@ -1,6 +1,5 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-#[cfg(any(test, feature = "test-hooks"))]
 use std::time::Instant;
 
 use super::super::Cache;
