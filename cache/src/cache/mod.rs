@@ -36,6 +36,8 @@ pub struct Cache<R> {
     layout: TouchedLayout,
     state: Arc<Mutex<CacheRuntimeState>>,
     state_changed: Arc<Condvar>,
+    block_local_changed: Arc<Condvar>,
+    resident_admission_changed: Arc<Condvar>,
     temp_budget_changed: Arc<Condvar>,
     producer_changed: Arc<Condvar>,
     send_changed: Arc<Condvar>,
@@ -104,6 +106,8 @@ impl<R: AtIo + 'static> Cache<R> {
             )?,
         )));
         let state_changed = Arc::new(Condvar::new());
+        let block_local_changed = Arc::new(Condvar::new());
+        let resident_admission_changed = Arc::new(Condvar::new());
         let temp_budget_changed = Arc::new(Condvar::new());
         let producer_changed = Arc::new(Condvar::new());
         let send_changed = Arc::new(Condvar::new());
@@ -113,6 +117,8 @@ impl<R: AtIo + 'static> Cache<R> {
             layout.clone(),
             Arc::clone(&state),
             Arc::clone(&state_changed),
+            Arc::clone(&block_local_changed),
+            Arc::clone(&resident_admission_changed),
             Arc::clone(&temp_budget_changed),
             Arc::clone(&producer_changed),
             Arc::clone(&send_changed),
@@ -131,6 +137,8 @@ impl<R: AtIo + 'static> Cache<R> {
             layout,
             state,
             state_changed,
+            block_local_changed,
+            resident_admission_changed,
             temp_budget_changed,
             producer_changed,
             send_changed,
@@ -182,6 +190,21 @@ impl<R: AtIo + 'static> Cache<R> {
     pub fn activity_snapshot(&self) -> CacheActivitySnapshot {
         let state = self.state.lock().unwrap();
         state.activity_snapshot()
+    }
+
+    fn notify_runtime_waiters(&self) {
+        self.state_changed.notify_all();
+        self.block_local_changed.notify_all();
+        self.resident_admission_changed.notify_all();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn notify_runtime_waiters_and_workers(&self) {
+        self.notify_runtime_waiters();
+        self.temp_budget_changed.notify_one();
+        self.producer_changed.notify_one();
+        self.send_changed.notify_all();
     }
 
     #[allow(dead_code)]
@@ -308,25 +331,6 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     #[cfg(test)]
-    pub(crate) fn release_spilled_temp_for_test(&self, block_index: u64) -> Result<(), CacheError> {
-        {
-            let mut state = self.state.lock().unwrap();
-            let removed = state.temp_catalog.spilled_dirty.remove(&block_index);
-            if removed.is_none() {
-                return Err(CacheError::InvariantViolation(
-                    "spilled dirty block missing during test temp release",
-                ));
-            }
-        }
-        self.deps.temp().remove_block(block_index)?;
-        self.state_changed.notify_all();
-        self.temp_budget_changed.notify_one();
-        self.producer_changed.notify_one();
-        self.send_changed.notify_all();
-        Ok(())
-    }
-
-    #[cfg(test)]
     pub(crate) fn patch_resident_for_test(
         &self,
         block_index: u64,
@@ -336,7 +340,7 @@ impl<R: AtIo + 'static> Cache<R> {
         let mut state = self.state.lock().unwrap();
         state.resident.patch_ready_block(block_index, range, data)?;
         drop(state);
-        self.state_changed.notify_all();
+        self.notify_runtime_waiters();
         self.producer_changed.notify_one();
         self.send_changed.notify_all();
         Ok(())

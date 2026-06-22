@@ -96,6 +96,22 @@ pub(super) fn finish_pre_write_temp_write(
     Ok(())
 }
 
+pub(super) fn cancel_pre_write_temp_write(
+    state: &mut CacheRuntimeState,
+    reservation: &PreWriteReservation,
+    #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
+) -> Result<(), CacheError> {
+    state
+        .pre_write
+        .cancel_reservation(reservation.block_index, reservation.reservation_id)?;
+    state.finish_temp_op(reservation.block_index, TempOpKind::SnapshotWrite);
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    record_temp_completion(state, temp_concurrency, TempOpKind::SnapshotWrite);
+
+    Ok(())
+}
+
 pub(super) fn install_temp_block_to_resident(
     state: &mut CacheRuntimeState,
     block_index: u64,

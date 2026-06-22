@@ -119,13 +119,17 @@ fn clean_victim_miss_bypasses_full_temp() {
 
 #[test]
 fn dirty_victim_miss_waits_for_temp_release_then_loads_remote() {
+    let gate = Arc::new(ManualGateController::new());
+    open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
     let temp_dir = TestTempDir::new();
     let right = MockAtIo::with_len(160);
     let mut config = test_config(32);
     config.fifo_capacity_blocks = 1;
     config.dirty_scan_interval = Duration::from_secs(60);
     config.temp_dir = temp_dir.path().to_path_buf();
-    let cache = Arc::new(Cache::new(config, right.clone()).unwrap());
+    let cache = Arc::new(
+        Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
+    );
 
     cache.read_locked(0, &mut [0u8; 1]).unwrap();
     {
@@ -144,6 +148,11 @@ fn dirty_victim_miss_waits_for_temp_release_then_loads_remote() {
             .unwrap();
     }
     right.take_calls();
+    assert!(gate.wait_until_reached(
+        HookPoint::BeforeRightWrite,
+        1,
+        Duration::from_secs(2)
+    ));
 
     let (tx, rx) = mpsc::channel();
     let read_cache = Arc::clone(&cache);
@@ -173,25 +182,25 @@ fn dirty_victim_miss_waits_for_temp_release_then_loads_remote() {
         )
     }));
 
-    {
-        let mut state = cache.state.lock().unwrap();
-        let removed = state.temp_catalog.spilled_dirty.remove(&0);
-        assert!(removed.is_some());
-    }
-    cache.temp_store().remove_block(0).unwrap();
-    cache.state_changed.notify_all();
-    cache.temp_budget_changed.notify_one();
-    cache.producer_changed.notify_one();
+    gate.release_one(HookPoint::BeforeRightWrite);
 
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 64);
     read_thread.join().unwrap();
 
+    let calls = right.take_calls();
+    assert!(calls.contains(&IoCall::Write {
+        offset: 0,
+        length: 32
+    }));
+    assert!(calls.contains(&IoCall::Read {
+        offset: 64,
+        length: 32
+    }));
     assert_eq!(
-        right.take_calls(),
-        vec![IoCall::Read {
-            offset: 64,
-            length: 32
-        }]
+        calls.iter()
+            .filter(|call| matches!(call, IoCall::Read { offset: 64, length: 32 }))
+            .count(),
+        1
     );
     let state = cache.state.lock().unwrap();
     assert_eq!(state.waiters.foreground_dirty_eviction_waiters, 0);
@@ -204,10 +213,15 @@ fn dirty_victim_miss_waits_for_temp_release_then_loads_remote() {
         })
     );
     assert!(state.resident.get(2).is_some());
+    drop(state);
+    gate.open(HookPoint::BeforeRightWrite);
+    cache.wait_for_quiesce(Duration::from_secs(2)).unwrap();
 }
 
 #[test]
 fn resident_hits_continue_while_dirty_eviction_waits() {
+    let gate = Arc::new(ManualGateController::new());
+    open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
     let temp_dir = TestTempDir::new();
     let right = MockAtIo::with_len(192);
     let mut config = test_config(32);
@@ -215,7 +229,9 @@ fn resident_hits_continue_while_dirty_eviction_waits() {
     config.lru_capacity_blocks = 1;
     config.dirty_scan_interval = Duration::from_secs(60);
     config.temp_dir = temp_dir.path().to_path_buf();
-    let cache = Arc::new(Cache::new(config, right.clone()).unwrap());
+    let cache = Arc::new(
+        Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
+    );
 
     cache.read_locked(96, &mut [0u8; 1]).unwrap();
     cache.read_locked(96, &mut [0u8; 1]).unwrap();
@@ -236,6 +252,11 @@ fn resident_hits_continue_while_dirty_eviction_waits() {
             .unwrap();
     }
     right.take_calls();
+    assert!(gate.wait_until_reached(
+        HookPoint::BeforeRightWrite,
+        1,
+        Duration::from_secs(2)
+    ));
 
     let waiting_cache = Arc::clone(&cache);
     let waiting_thread = thread::spawn(move || {
@@ -268,24 +289,19 @@ fn resident_hits_continue_while_dirty_eviction_waits() {
     );
     hit_thread.join().unwrap();
 
-    {
-        let mut state = cache.state.lock().unwrap();
-        let removed = state.temp_catalog.spilled_dirty.remove(&0);
-        assert!(removed.is_some());
-    }
-    cache.temp_store().remove_block(0).unwrap();
-    cache.state_changed.notify_all();
-    cache.temp_budget_changed.notify_one();
-    cache.producer_changed.notify_one();
+    gate.release_one(HookPoint::BeforeRightWrite);
     waiting_thread.join().unwrap();
 
     let mut verify = [0u8; 8];
     cache.read_locked(96, &mut verify).unwrap();
     assert_eq!(&verify[..], &[96, 97, 98, 99, 250, 251, 102, 103]);
+    gate.open(HookPoint::BeforeRightWrite);
 }
 
 #[test]
 fn worker_snapshot_creation_yields_to_foreground_temp_waiters() {
+    let gate = Arc::new(ManualGateController::new());
+    open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
     let temp_dir = TestTempDir::new();
     let right = MockAtIo::with_len(192);
     let mut config = test_config(32);
@@ -293,7 +309,9 @@ fn worker_snapshot_creation_yields_to_foreground_temp_waiters() {
     config.lru_capacity_blocks = 1;
     config.dirty_scan_interval = Duration::from_secs(60);
     config.temp_dir = temp_dir.path().to_path_buf();
-    let cache = Arc::new(Cache::new(config, right.clone()).unwrap());
+    let cache = Arc::new(
+        Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
+    );
 
     cache.read_locked(96, &mut [0u8; 1]).unwrap();
     cache.read_locked(96, &mut [0u8; 1]).unwrap();
@@ -315,6 +333,11 @@ fn worker_snapshot_creation_yields_to_foreground_temp_waiters() {
             .unwrap();
     }
     right.take_calls();
+    assert!(gate.wait_until_reached(
+        HookPoint::BeforeRightWrite,
+        1,
+        Duration::from_secs(2)
+    ));
 
     let waiting_cache = Arc::clone(&cache);
     let waiting_thread = thread::spawn(move || {
@@ -334,8 +357,6 @@ fn worker_snapshot_creation_yields_to_foreground_temp_waiters() {
 
     {
         let mut state = cache.state.lock().unwrap();
-        let removed = state.temp_catalog.spilled_dirty.remove(&0);
-        assert!(removed.is_some());
         let created = Cache::<MockAtIo>::create_snapshot_temp_locked(
             cache.config(),
             &mut state,
@@ -345,25 +366,28 @@ fn worker_snapshot_creation_yields_to_foreground_temp_waiters() {
         assert!(!created);
         assert!(!state.temp_catalog.resident_temp.contains_key(&3));
     }
-    cache.temp_store().remove_block(0).unwrap();
-    cache.state_changed.notify_all();
-    cache.temp_budget_changed.notify_one();
-    cache.producer_changed.notify_one();
+    gate.release_one(HookPoint::BeforeRightWrite);
     waiting_thread.join().unwrap();
 
     let state = cache.state.lock().unwrap();
     assert!(!state.temp_catalog.resident_temp.contains_key(&3));
+    drop(state);
+    gate.open(HookPoint::BeforeRightWrite);
 }
 
 #[test]
 fn stop_requested_wakes_dirty_eviction_waiters() {
+    let gate = Arc::new(ManualGateController::new());
+    open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
     let temp_dir = TestTempDir::new();
     let right = MockAtIo::with_len(160);
     let mut config = test_config(32);
     config.fifo_capacity_blocks = 1;
     config.dirty_scan_interval = Duration::from_secs(60);
     config.temp_dir = temp_dir.path().to_path_buf();
-    let cache = Arc::new(Cache::new(config, right).unwrap());
+    let cache = Arc::new(
+        Cache::new_for_test(config, right, TestHooks::with_gate(gate.clone())).unwrap(),
+    );
 
     cache.read_locked(0, &mut [0u8; 1]).unwrap();
     {
@@ -381,6 +405,11 @@ fn stop_requested_wakes_dirty_eviction_waiters() {
             .patch_ready_block(1, 4..6, &[210, 211])
             .unwrap();
     }
+    assert!(gate.wait_until_reached(
+        HookPoint::BeforeRightWrite,
+        1,
+        Duration::from_secs(2)
+    ));
 
     let (tx, rx) = mpsc::channel();
     let waiting_cache = Arc::clone(&cache);
@@ -404,10 +433,7 @@ fn stop_requested_wakes_dirty_eviction_waiters() {
         let mut state = cache.state.lock().unwrap();
         state.stop_requested = true;
     }
-    cache.state_changed.notify_all();
-    cache.temp_budget_changed.notify_all();
-    cache.producer_changed.notify_all();
-    cache.send_changed.notify_all();
+    cache.notify_runtime_waiters_and_workers();
 
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -423,4 +449,5 @@ fn stop_requested_wakes_dirty_eviction_waiters() {
             .foreground_dirty_eviction_waiters,
         0
     );
+    gate.open(HookPoint::BeforeRightWrite);
 }

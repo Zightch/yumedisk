@@ -54,7 +54,7 @@ impl<R: AtIo + 'static> Cache<R> {
             }
 
             state.force_flush_requested = true;
-            self.state_changed.notify_all();
+            self.notify_runtime_waiters();
             self.producer_changed.notify_one();
             self.send_changed.notify_all();
 
@@ -85,6 +85,8 @@ impl<R> Drop for Cache<R> {
             Ok(mut state) => {
                 state.stop_requested = true;
                 self.state_changed.notify_all();
+                self.block_local_changed.notify_all();
+                self.resident_admission_changed.notify_all();
                 self.temp_budget_changed.notify_all();
                 self.producer_changed.notify_all();
                 self.send_changed.notify_all();
@@ -93,6 +95,8 @@ impl<R> Drop for Cache<R> {
                 let mut state = poisoned.into_inner();
                 state.stop_requested = true;
                 self.state_changed.notify_all();
+                self.block_local_changed.notify_all();
+                self.resident_admission_changed.notify_all();
                 self.temp_budget_changed.notify_all();
                 self.producer_changed.notify_all();
                 self.send_changed.notify_all();

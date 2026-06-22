@@ -1,4 +1,4 @@
-use crate::pre_write::{PreWriteDrainCause, PreWriteReservation, PreWriteSnapshot};
+use crate::pre_write::{PreWriteReservation, PreWriteSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReadBlockAction {
@@ -74,15 +74,12 @@ pub(crate) enum SnapshotTempWriteMode {
 pub(crate) struct QueuedTempWrite {
     pub(crate) reservation: TempWriteReservation,
     pub(crate) mode: SnapshotTempWriteMode,
-    pub(crate) report_error: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QueuedPreWriteDrain {
     pub(crate) reservation: PreWriteReservation,
     pub(crate) snapshot: PreWriteSnapshot,
-    pub(crate) cause: PreWriteDrainCause,
-    pub(crate) report_error: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

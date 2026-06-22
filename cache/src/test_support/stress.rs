@@ -326,12 +326,6 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
     );
 
     let active_temp_set = unique_set("active_temp_blocks", &snapshot.active_temp_blocks);
-    assert!(
-        active_temp_set.len() <= config.temp_slots,
-        "active temp users {} exceed slot limit {}",
-        active_temp_set.len(),
-        config.temp_slots
-    );
     let active_temp_op_blocks = snapshot
         .active_temp_ops
         .iter()
@@ -341,6 +335,18 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
     assert_eq!(
         active_temp_set, active_temp_op_set,
         "active temp op blocks must match active temp block summary"
+    );
+    let active_slot_claim_count = snapshot
+        .active_temp_ops
+        .iter()
+        .filter(|op| op.claims_new_live_slot)
+        .count();
+    assert!(
+        logical_temp_file_count + active_slot_claim_count <= config.temp_slots,
+        "logical temp users {} + slot claims {} exceed slot limit {}",
+        logical_temp_file_count,
+        active_slot_claim_count,
+        config.temp_slots
     );
     for op in &snapshot.active_temp_ops {
         if op.claims_new_live_slot {

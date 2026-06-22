@@ -23,6 +23,8 @@ impl<R: AtIo + 'static> Cache<R> {
         layout: TouchedLayout,
         state: Arc<Mutex<CacheRuntimeState>>,
         state_changed: Arc<Condvar>,
+        block_local_changed: Arc<Condvar>,
+        resident_admission_changed: Arc<Condvar>,
         temp_budget_changed: Arc<Condvar>,
         producer_changed: Arc<Condvar>,
         send_changed: Arc<Condvar>,
@@ -39,6 +41,8 @@ impl<R: AtIo + 'static> Cache<R> {
             let layout = layout.clone();
             let state = Arc::clone(&state);
             let state_changed = Arc::clone(&state_changed);
+            let block_local_changed = Arc::clone(&block_local_changed);
+            let resident_admission_changed = Arc::clone(&resident_admission_changed);
             let temp_budget_changed = Arc::clone(&temp_budget_changed);
             let producer_changed = Arc::clone(&producer_changed);
             let send_changed = Arc::clone(&send_changed);
@@ -59,6 +63,8 @@ impl<R: AtIo + 'static> Cache<R> {
                             layout,
                             state,
                             state_changed,
+                            block_local_changed,
+                            resident_admission_changed,
                             temp_budget_changed,
                             producer_changed,
                             send_changed,
@@ -81,6 +87,8 @@ impl<R: AtIo + 'static> Cache<R> {
             let layout = layout.clone();
             let state = Arc::clone(&state);
             let state_changed = Arc::clone(&state_changed);
+            let block_local_changed = Arc::clone(&block_local_changed);
+            let resident_admission_changed = Arc::clone(&resident_admission_changed);
             let temp_budget_changed = Arc::clone(&temp_budget_changed);
             let producer_changed = Arc::clone(&producer_changed);
             let send_changed = Arc::clone(&send_changed);
@@ -101,6 +109,8 @@ impl<R: AtIo + 'static> Cache<R> {
                             layout,
                             state,
                             state_changed,
+                            block_local_changed,
+                            resident_admission_changed,
                             temp_budget_changed,
                             producer_changed,
                             send_changed,
@@ -126,6 +136,8 @@ impl<R: AtIo + 'static> Cache<R> {
         layout: TouchedLayout,
         state: Arc<Mutex<CacheRuntimeState>>,
         state_changed: Arc<Condvar>,
+        block_local_changed: Arc<Condvar>,
+        resident_admission_changed: Arc<Condvar>,
         temp_budget_changed: Arc<Condvar>,
         producer_changed: Arc<Condvar>,
         send_changed: Arc<Condvar>,
@@ -145,16 +157,17 @@ impl<R: AtIo + 'static> Cache<R> {
                     if state_guard.stop_requested {
                         return;
                     }
-                    if let Some(action) = Self::select_immediate_producer_action(&mut state_guard)
-                    {
+                    if let Some(action) = Self::select_retired_temp_delete(&mut state_guard) {
                         #[cfg(any(test, feature = "test-hooks"))]
                         Self::record_temp_counts(&temp_concurrency, &state_guard);
                         break action;
                     }
                     if scan_due || state_guard.force_flush_requested {
-                        if let Some(action) =
-                            Self::select_scan_producer_action(&config, &mut state_guard)
-                                .expect("cache producer planning must preserve invariants")
+                        if let Some(action) = Self::select_scan_producer_action(
+                            &config,
+                            &mut state_guard,
+                        )
+                        .expect("cache producer planning must preserve invariants")
                         {
                             #[cfg(any(test, feature = "test-hooks"))]
                             Self::record_temp_counts(&temp_concurrency, &state_guard);
@@ -162,7 +175,11 @@ impl<R: AtIo + 'static> Cache<R> {
                         }
                         if state_guard.force_flush_requested {
                             state_guard.force_flush_requested = false;
-                            state_changed.notify_all();
+                            Self::notify_runtime_condvars(
+                                &state_changed,
+                                &block_local_changed,
+                                &resident_admission_changed,
+                            );
                         }
                         scan_due = false;
                     }
@@ -182,6 +199,8 @@ impl<R: AtIo + 'static> Cache<R> {
                     Self::write_snapshot_temp(
                         &state,
                         &state_changed,
+                        &block_local_changed,
+                        &resident_admission_changed,
                         &temp_budget_changed,
                         &send_changed,
                         &temp,
@@ -199,6 +218,8 @@ impl<R: AtIo + 'static> Cache<R> {
                     let _ = Self::delete_retired_temp(
                         &state,
                         &state_changed,
+                        &block_local_changed,
+                        &resident_admission_changed,
                         &temp,
                         block_index,
                         #[cfg(any(test, feature = "test-hooks"))]
@@ -212,6 +233,8 @@ impl<R: AtIo + 'static> Cache<R> {
                         &layout,
                         &state,
                         &state_changed,
+                        &block_local_changed,
+                        &resident_admission_changed,
                         &temp_budget_changed,
                         &send_changed,
                         &temp,
@@ -238,6 +261,8 @@ impl<R: AtIo + 'static> Cache<R> {
         layout: TouchedLayout,
         state: Arc<Mutex<CacheRuntimeState>>,
         state_changed: Arc<Condvar>,
+        block_local_changed: Arc<Condvar>,
+        resident_admission_changed: Arc<Condvar>,
         temp_budget_changed: Arc<Condvar>,
         producer_changed: Arc<Condvar>,
         send_changed: Arc<Condvar>,
@@ -275,6 +300,8 @@ impl<R: AtIo + 'static> Cache<R> {
                         &layout,
                         &state,
                         &state_changed,
+                        &block_local_changed,
+                        &resident_admission_changed,
                         &temp_budget_changed,
                         &producer_changed,
                         &send_changed,
@@ -299,22 +326,10 @@ impl<R: AtIo + 'static> Cache<R> {
         }
     }
 
-    fn select_immediate_producer_action(state: &mut CacheRuntimeState) -> Option<WorkerAction> {
-        if let Some(action) = Self::select_foreground_snapshot_write(state) {
-            return Some(action);
-        }
-
-        Self::select_foreground_pre_write_drain(state)
-    }
-
     fn select_scan_producer_action(
         config: &CacheConfig,
         state: &mut CacheRuntimeState,
     ) -> Result<Option<WorkerAction>, CacheError> {
-        if let Some(action) = Self::select_retired_temp_delete(state) {
-            return Ok(Some(action));
-        }
-
         if let Some(action) = Self::select_expired_pre_write_drain(config, state)? {
             return Ok(Some(action));
         }
@@ -340,18 +355,6 @@ impl<R: AtIo + 'static> Cache<R> {
         }
 
         Ok(None)
-    }
-
-    fn select_foreground_snapshot_write(state: &mut CacheRuntimeState) -> Option<WorkerAction> {
-        state
-            .take_next_foreground_snapshot_write()
-            .map(WorkerAction::SnapshotTempWrite)
-    }
-
-    fn select_foreground_pre_write_drain(state: &mut CacheRuntimeState) -> Option<WorkerAction> {
-        state
-            .take_next_foreground_pre_write_drain()
-            .map(WorkerAction::DrainPreWrite)
     }
 
     fn select_retired_temp_delete(state: &mut CacheRuntimeState) -> Option<WorkerAction> {
@@ -393,8 +396,6 @@ impl<R: AtIo + 'static> Cache<R> {
         Ok(Some(WorkerAction::DrainPreWrite(QueuedPreWriteDrain {
             reservation,
             snapshot,
-            cause: PreWriteDrainCause::WorkerExpired,
-            report_error: false,
         })))
     }
 
@@ -430,7 +431,6 @@ impl<R: AtIo + 'static> Cache<R> {
         Ok(Some(WorkerAction::SnapshotTempWrite(QueuedTempWrite {
             reservation: super::super::state::TempWriteReservation { block_index, data },
             mode: SnapshotTempWriteMode::BackgroundResidentSnapshot,
-            report_error: false,
         })))
     }
 
@@ -480,6 +480,8 @@ impl<R: AtIo + 'static> Cache<R> {
     fn write_snapshot_temp(
         state: &Arc<Mutex<CacheRuntimeState>>,
         state_changed: &Arc<Condvar>,
+        block_local_changed: &Arc<Condvar>,
+        resident_admission_changed: &Arc<Condvar>,
         temp_budget_changed: &Arc<Condvar>,
         send_changed: &Arc<Condvar>,
         temp: &TempStore,
@@ -489,11 +491,11 @@ impl<R: AtIo + 'static> Cache<R> {
         #[cfg(any(test, feature = "test-hooks"))] heavy_io: &HeavyIoRecorder,
     ) -> Result<(), CacheError> {
         #[cfg(any(test, feature = "test-hooks"))]
+        let started_at = Instant::now();
+        #[cfg(any(test, feature = "test-hooks"))]
         if matches!(reservation.mode, SnapshotTempWriteMode::ForegroundDirtyVictimEvict) {
             hooks.reach_gate(HookPoint::BeforeDirtyVictimSpillTempWrite);
         }
-        #[cfg(any(test, feature = "test-hooks"))]
-        let started_at = Instant::now();
         let write_result = temp.write_block(
             reservation.reservation.block_index,
             &reservation.reservation.data,
@@ -519,15 +521,13 @@ impl<R: AtIo + 'static> Cache<R> {
             #[cfg(any(test, feature = "test-hooks"))]
             temp_concurrency,
         )?;
-        if let Err(error) = write_result {
-            if reservation.report_error {
-                state_guard
-                    .record_foreground_job_error(reservation.reservation.block_index, error);
-            }
-        }
 
         drop(state_guard);
-        state_changed.notify_all();
+        Self::notify_runtime_condvars(
+            state_changed,
+            block_local_changed,
+            resident_admission_changed,
+        );
         temp_budget_changed.notify_one();
         if write_succeeded {
             send_changed.notify_one();
@@ -539,6 +539,8 @@ impl<R: AtIo + 'static> Cache<R> {
         layout: &TouchedLayout,
         state: &Arc<Mutex<CacheRuntimeState>>,
         state_changed: &Arc<Condvar>,
+        block_local_changed: &Arc<Condvar>,
+        resident_admission_changed: &Arc<Condvar>,
         temp_budget_changed: &Arc<Condvar>,
         producer_changed: &Arc<Condvar>,
         send_changed: &Arc<Condvar>,
@@ -582,7 +584,11 @@ impl<R: AtIo + 'static> Cache<R> {
             )?;
 
             drop(state_guard);
-            state_changed.notify_all();
+            Self::notify_runtime_condvars(
+                state_changed,
+                block_local_changed,
+                resident_admission_changed,
+            );
             temp_budget_changed.notify_one();
             producer_changed.notify_one();
             send_changed.notify_one();
@@ -621,7 +627,11 @@ impl<R: AtIo + 'static> Cache<R> {
         drop(state_guard);
         #[cfg(any(test, feature = "test-hooks"))]
         hooks.reach_gate(HookPoint::AfterTempRightWriteAckBeforeRetire);
-        state_changed.notify_all();
+        Self::notify_runtime_condvars(
+            state_changed,
+            block_local_changed,
+            resident_admission_changed,
+        );
         temp_budget_changed.notify_one();
         if flush_result.is_ok() {
             producer_changed.notify_one();
@@ -633,6 +643,8 @@ impl<R: AtIo + 'static> Cache<R> {
     fn delete_retired_temp(
         state: &Arc<Mutex<CacheRuntimeState>>,
         state_changed: &Arc<Condvar>,
+        block_local_changed: &Arc<Condvar>,
+        resident_admission_changed: &Arc<Condvar>,
         temp: &TempStore,
         block_index: u64,
         #[cfg(any(test, feature = "test-hooks"))] temp_concurrency: &TempConcurrencyRecorder,
@@ -659,7 +671,11 @@ impl<R: AtIo + 'static> Cache<R> {
         )?;
 
         drop(state_guard);
-        state_changed.notify_all();
+        Self::notify_runtime_condvars(
+            state_changed,
+            block_local_changed,
+            resident_admission_changed,
+        );
         delete_result
     }
 
@@ -667,6 +683,8 @@ impl<R: AtIo + 'static> Cache<R> {
         layout: &TouchedLayout,
         state: &Arc<Mutex<CacheRuntimeState>>,
         state_changed: &Arc<Condvar>,
+        block_local_changed: &Arc<Condvar>,
+        resident_admission_changed: &Arc<Condvar>,
         temp_budget_changed: &Arc<Condvar>,
         send_changed: &Arc<Condvar>,
         temp: &TempStore,
@@ -699,7 +717,7 @@ impl<R: AtIo + 'static> Cache<R> {
                 block.len(),
                 right_read_started_at.elapsed(),
             );
-            if let Err(error) = read_result {
+            if read_result.is_err() {
                 let mut state_guard = state.lock().unwrap();
                 transitions::cancel_pre_write_reservation(&mut state_guard, &drain.reservation)?;
                 state_guard.finish_temp_op(drain.reservation.block_index, TempOpKind::SnapshotWrite);
@@ -708,11 +726,12 @@ impl<R: AtIo + 'static> Cache<R> {
                     temp_concurrency.record_completion(TempOpKind::SnapshotWrite);
                     Self::record_temp_counts(temp_concurrency, &state_guard);
                 }
-                if drain.report_error {
-                    state_guard.record_foreground_job_error(drain.reservation.block_index, error);
-                }
                 drop(state_guard);
-                state_changed.notify_all();
+                Self::notify_runtime_condvars(
+                    state_changed,
+                    block_local_changed,
+                    resident_admission_changed,
+                );
                 temp_budget_changed.notify_one();
                 return Ok(());
             }
@@ -745,13 +764,12 @@ impl<R: AtIo + 'static> Cache<R> {
             #[cfg(any(test, feature = "test-hooks"))]
             temp_concurrency,
         )?;
-        if let Err(error) = write_result {
-            if drain.report_error {
-                state_guard.record_foreground_job_error(drain.reservation.block_index, error);
-            }
-        }
         drop(state_guard);
-        state_changed.notify_all();
+        Self::notify_runtime_condvars(
+            state_changed,
+            block_local_changed,
+            resident_admission_changed,
+        );
         temp_budget_changed.notify_one();
         if write_succeeded {
             send_changed.notify_one();
@@ -769,5 +787,15 @@ impl<R: AtIo + 'static> Cache<R> {
         temp_concurrency
             .record_snapshot_write_in_flight(state.temp_snapshot_write_in_flight_count());
         temp_concurrency.record_live(state.temp_live_count());
+    }
+
+    fn notify_runtime_condvars(
+        state_changed: &Arc<Condvar>,
+        block_local_changed: &Arc<Condvar>,
+        resident_admission_changed: &Arc<Condvar>,
+    ) {
+        state_changed.notify_all();
+        block_local_changed.notify_all();
+        resident_admission_changed.notify_all();
     }
 }

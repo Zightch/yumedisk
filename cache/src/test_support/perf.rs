@@ -159,34 +159,38 @@ impl TempIoStats {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaitKind {
-    Generic,
+    BlockLocal,
+    ResidentAdmission,
     TempSlot,
-    SpilledDirtyFlush,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WaitStatsSnapshot {
-    pub generic_count: usize,
+    pub block_local_count: usize,
+    pub resident_admission_count: usize,
     pub temp_slot_count: usize,
-    pub spilled_dirty_flush_count: usize,
-    pub generic_time: Duration,
+    pub block_local_time: Duration,
+    pub resident_admission_time: Duration,
     pub temp_slot_time: Duration,
-    pub spilled_dirty_flush_time: Duration,
 }
 
 impl WaitStatsSnapshot {
     pub fn delta_since(&self, earlier: &Self) -> Self {
         Self {
-            generic_count: self.generic_count.saturating_sub(earlier.generic_count),
+            block_local_count: self
+                .block_local_count
+                .saturating_sub(earlier.block_local_count),
+            resident_admission_count: self
+                .resident_admission_count
+                .saturating_sub(earlier.resident_admission_count),
             temp_slot_count: self.temp_slot_count.saturating_sub(earlier.temp_slot_count),
-            spilled_dirty_flush_count: self
-                .spilled_dirty_flush_count
-                .saturating_sub(earlier.spilled_dirty_flush_count),
-            generic_time: self.generic_time.saturating_sub(earlier.generic_time),
+            block_local_time: self
+                .block_local_time
+                .saturating_sub(earlier.block_local_time),
+            resident_admission_time: self
+                .resident_admission_time
+                .saturating_sub(earlier.resident_admission_time),
             temp_slot_time: self.temp_slot_time.saturating_sub(earlier.temp_slot_time),
-            spilled_dirty_flush_time: self
-                .spilled_dirty_flush_time
-                .saturating_sub(earlier.spilled_dirty_flush_time),
         }
     }
 }
@@ -289,17 +293,17 @@ impl WaitRecorder {
     pub(crate) fn record(&self, kind: WaitKind, duration: Duration) {
         let mut snapshot = self.inner.lock().unwrap();
         match kind {
-            WaitKind::Generic => {
-                snapshot.generic_count += 1;
-                snapshot.generic_time += duration;
+            WaitKind::BlockLocal => {
+                snapshot.block_local_count += 1;
+                snapshot.block_local_time += duration;
+            }
+            WaitKind::ResidentAdmission => {
+                snapshot.resident_admission_count += 1;
+                snapshot.resident_admission_time += duration;
             }
             WaitKind::TempSlot => {
                 snapshot.temp_slot_count += 1;
                 snapshot.temp_slot_time += duration;
-            }
-            WaitKind::SpilledDirtyFlush => {
-                snapshot.spilled_dirty_flush_count += 1;
-                snapshot.spilled_dirty_flush_time += duration;
             }
         }
     }
@@ -332,12 +336,12 @@ pub struct PerfReport {
     pub temp_flush_completions: usize,
     pub foreground_heavy_io: HeavyIoBreakdown,
     pub worker_heavy_io: HeavyIoBreakdown,
-    pub wait_generic_count: usize,
+    pub wait_block_local_count: usize,
+    pub wait_resident_admission_count: usize,
     pub wait_temp_slot_count: usize,
-    pub wait_spilled_dirty_flush_count: usize,
-    pub wait_generic_time: Duration,
+    pub wait_block_local_time: Duration,
+    pub wait_resident_admission_time: Duration,
     pub wait_temp_slot_time: Duration,
-    pub wait_spilled_dirty_flush_time: Duration,
 }
 
 impl PerfReport {
@@ -434,12 +438,12 @@ impl PerfScope {
             temp_flush_completions: temp_concurrency.flush_completions,
             foreground_heavy_io: heavy_io_delta.foreground,
             worker_heavy_io: heavy_io_delta.worker,
-            wait_generic_count: wait_delta.generic_count,
+            wait_block_local_count: wait_delta.block_local_count,
+            wait_resident_admission_count: wait_delta.resident_admission_count,
             wait_temp_slot_count: wait_delta.temp_slot_count,
-            wait_spilled_dirty_flush_count: wait_delta.spilled_dirty_flush_count,
-            wait_generic_time: wait_delta.generic_time,
+            wait_block_local_time: wait_delta.block_local_time,
+            wait_resident_admission_time: wait_delta.resident_admission_time,
             wait_temp_slot_time: wait_delta.temp_slot_time,
-            wait_spilled_dirty_flush_time: wait_delta.spilled_dirty_flush_time,
         }
     }
 }

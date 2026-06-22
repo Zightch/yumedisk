@@ -42,6 +42,7 @@ pub(crate) struct TempCatalog {
 }
 
 impl TempOpKind {
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn counts_against_io_parallelism(self) -> bool {
         matches!(self, Self::SnapshotWrite | Self::Flush)
     }
@@ -69,6 +70,7 @@ impl TempCatalog {
                 .count()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn in_flight_count(&self) -> usize {
         self.active_temp_ops
             .values()
@@ -83,6 +85,7 @@ impl TempCatalog {
             .count()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn snapshot_write_in_flight_count(&self) -> usize {
         self.active_temp_ops
             .values()

@@ -2,8 +2,6 @@ mod actions;
 mod temp_catalog;
 mod waiters;
 
-use std::collections::HashMap;
-
 use crate::pre_write::PreWriteCatalog;
 
 pub(super) use actions::{
@@ -26,9 +24,6 @@ pub(super) struct CacheRuntimeState {
     pub(super) pre_write: PreWriteCatalog,
     pub(super) temp_catalog: TempCatalog,
     pub(super) waiters: Waiters,
-    pub(super) pending_foreground_snapshot_writes: HashMap<u64, QueuedTempWrite>,
-    pub(super) pending_foreground_pre_write_drains: HashMap<u64, QueuedPreWriteDrain>,
-    pub(super) foreground_job_errors: HashMap<u64, CacheError>,
     pub(super) force_flush_requested: bool,
     pub(super) stop_requested: bool,
 }
@@ -40,9 +35,6 @@ impl CacheRuntimeState {
             pre_write,
             temp_catalog: TempCatalog::new(),
             waiters: Waiters::default(),
-            pending_foreground_snapshot_writes: HashMap::new(),
-            pending_foreground_pre_write_drains: HashMap::new(),
-            foreground_job_errors: HashMap::new(),
             force_flush_requested: false,
             stop_requested: false,
         }
@@ -62,6 +54,7 @@ impl CacheRuntimeState {
         self.temp_catalog.live_count()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn temp_in_flight_count(&self) -> usize {
         self.temp_catalog.in_flight_count()
     }
@@ -70,6 +63,7 @@ impl CacheRuntimeState {
         self.temp_catalog.flush_in_flight_count()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn temp_snapshot_write_in_flight_count(&self) -> usize {
         self.temp_catalog.snapshot_write_in_flight_count()
     }
@@ -222,49 +216,11 @@ impl CacheRuntimeState {
         self.temp_live_count() + self.temp_catalog.slot_claim_in_flight_count() < slot_limit
     }
 
-    pub(super) fn enqueue_foreground_snapshot_write(&mut self, job: QueuedTempWrite) {
-        let replaced = self
-            .pending_foreground_snapshot_writes
-            .insert(job.reservation.block_index, job);
-        debug_assert!(replaced.is_none());
-    }
-
-    pub(super) fn take_next_foreground_snapshot_write(&mut self) -> Option<QueuedTempWrite> {
-        let block_index = self
-            .pending_foreground_snapshot_writes
-            .keys()
-            .copied()
-            .min()?;
-        self.pending_foreground_snapshot_writes.remove(&block_index)
-    }
-
-    pub(super) fn enqueue_foreground_pre_write_drain(&mut self, job: QueuedPreWriteDrain) {
-        let replaced = self
-            .pending_foreground_pre_write_drains
-            .insert(job.reservation.block_index, job);
-        debug_assert!(replaced.is_none());
-    }
-
-    pub(super) fn take_next_foreground_pre_write_drain(&mut self) -> Option<QueuedPreWriteDrain> {
-        let block_index = self.pending_foreground_pre_write_drains.keys().copied().min()?;
-        self.pending_foreground_pre_write_drains.remove(&block_index)
-    }
-
-    pub(super) fn record_foreground_job_error(&mut self, block_index: u64, error: CacheError) {
-        self.foreground_job_errors.insert(block_index, error);
-    }
-
-    pub(super) fn take_foreground_job_error(&mut self, block_index: u64) -> Option<CacheError> {
-        self.foreground_job_errors.remove(&block_index)
-    }
-
     pub(super) fn is_quiescent(&self) -> bool {
         if self.stop_requested
             || !self.pre_write.is_quiescent()
             || !self.temp_catalog.is_quiescent()
             || !self.waiters.is_quiescent()
-            || !self.pending_foreground_snapshot_writes.is_empty()
-            || !self.pending_foreground_pre_write_drains.is_empty()
         {
             return false;
         }
