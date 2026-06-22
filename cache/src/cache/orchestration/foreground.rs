@@ -106,12 +106,14 @@ impl<R: AtIo + 'static> Cache<R> {
                             touched.copy_from_block(&loaded_block, buffer)?;
                             drop(state);
                             self.state_changed.notify_all();
+                            self.producer_changed.notify_one();
                             return Ok(());
                         }
                         Err(read_error) => {
                             let _ = release_result;
                             drop(state);
                             self.state_changed.notify_all();
+                            self.producer_changed.notify_one();
                             return Err(read_error);
                         }
                     }
@@ -277,6 +279,7 @@ impl<R: AtIo + 'static> Cache<R> {
                             let result = install_result;
                             drop(state);
                             self.state_changed.notify_all();
+                            self.producer_changed.notify_one();
                             result?;
                             return Ok(());
                         }
@@ -285,6 +288,7 @@ impl<R: AtIo + 'static> Cache<R> {
                             state.finish_temp_install(block_index);
                             drop(state);
                             self.state_changed.notify_all();
+                            self.producer_changed.notify_one();
                             return Err(read_error);
                         }
                     }
@@ -421,25 +425,28 @@ impl<R: AtIo + 'static> Cache<R> {
                     *waiting_for_temp_slot = true;
                 }
             }
-            WaitReason::BlockLocal(_)
-            | WaitReason::ResidentAdmission(_)
-            | WaitReason::TempBudget(TempBudgetWaitReason::TempIoSlotsFull) => {
+            WaitReason::BlockLocal(_) | WaitReason::ResidentAdmission(_) => {
                 Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
             }
         }
 
         #[cfg(any(test, feature = "test-hooks"))]
         let wait_started_at = Instant::now();
-        state = self.state_changed.wait(state).unwrap();
+        state = match reason {
+            WaitReason::TempBudget(TempBudgetWaitReason::DirtyEvictionSlotsFull) => {
+                self.temp_budget_changed.wait(state).unwrap()
+            }
+            WaitReason::BlockLocal(_) | WaitReason::ResidentAdmission(_) => {
+                self.state_changed.wait(state).unwrap()
+            }
+        };
         #[cfg(any(test, feature = "test-hooks"))]
         self.deps.waits().record(
             match reason {
                 WaitReason::TempBudget(TempBudgetWaitReason::DirtyEvictionSlotsFull) => {
                     WaitKind::TempSlot
                 }
-                WaitReason::BlockLocal(_)
-                | WaitReason::ResidentAdmission(_)
-                | WaitReason::TempBudget(TempBudgetWaitReason::TempIoSlotsFull) => {
+                WaitReason::BlockLocal(_) | WaitReason::ResidentAdmission(_) => {
                     WaitKind::Generic
                 }
             },
@@ -500,6 +507,7 @@ impl<R: AtIo + 'static> Cache<R> {
         Self::release_foreground_dirty_waiter(&mut state, waiting_for_temp_slot)?;
         drop(state);
         self.state_changed.notify_all();
+        self.producer_changed.notify_one();
         self.wait_for_foreground_snapshot_write(block_index, waiting_for_temp_slot)
     }
 
@@ -551,6 +559,7 @@ impl<R: AtIo + 'static> Cache<R> {
         let block_index = reservation.block_index;
         drop(state);
         self.state_changed.notify_all();
+        self.producer_changed.notify_one();
         if allow_deferred_failure {
             return Ok(());
         }

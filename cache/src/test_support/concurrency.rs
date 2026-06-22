@@ -5,6 +5,8 @@ use crate::cache::TempOpKind;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TempConcurrencySnapshot {
     pub peak_in_flight: usize,
+    pub peak_flush_in_flight: usize,
+    pub peak_snapshot_write_in_flight: usize,
     pub peak_live: usize,
     pub snapshot_write_completions: usize,
     pub flush_completions: usize,
@@ -13,6 +15,8 @@ pub struct TempConcurrencySnapshot {
 #[derive(Debug, Default)]
 struct TempConcurrencyState {
     peak_in_flight: usize,
+    peak_flush_in_flight: usize,
+    peak_snapshot_write_in_flight: usize,
     peak_live: usize,
     snapshot_write_completions: usize,
     flush_completions: usize,
@@ -39,6 +43,20 @@ impl TempConcurrencyRecorder {
         }
     }
 
+    pub(crate) fn record_flush_in_flight(&self, count: usize) {
+        let mut state = self.inner.lock().unwrap();
+        if count > state.peak_flush_in_flight {
+            state.peak_flush_in_flight = count;
+        }
+    }
+
+    pub(crate) fn record_snapshot_write_in_flight(&self, count: usize) {
+        let mut state = self.inner.lock().unwrap();
+        if count > state.peak_snapshot_write_in_flight {
+            state.peak_snapshot_write_in_flight = count;
+        }
+    }
+
     pub(crate) fn record_live(&self, count: usize) {
         let mut state = self.inner.lock().unwrap();
         if count > state.peak_live {
@@ -59,6 +77,8 @@ impl TempConcurrencyRecorder {
         let state = self.inner.lock().unwrap();
         TempConcurrencySnapshot {
             peak_in_flight: state.peak_in_flight,
+            peak_flush_in_flight: state.peak_flush_in_flight,
+            peak_snapshot_write_in_flight: state.peak_snapshot_write_in_flight,
             peak_live: state.peak_live,
             snapshot_write_completions: state.snapshot_write_completions,
             flush_completions: state.flush_completions,

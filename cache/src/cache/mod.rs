@@ -36,6 +36,9 @@ pub struct Cache<R> {
     layout: TouchedLayout,
     state: Arc<Mutex<CacheRuntimeState>>,
     state_changed: Arc<Condvar>,
+    temp_budget_changed: Arc<Condvar>,
+    producer_changed: Arc<Condvar>,
+    send_changed: Arc<Condvar>,
     deps: CacheDeps,
     right: Arc<R>,
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -101,12 +104,18 @@ impl<R: AtIo + 'static> Cache<R> {
             )?,
         )));
         let state_changed = Arc::new(Condvar::new());
+        let temp_budget_changed = Arc::new(Condvar::new());
+        let producer_changed = Arc::new(Condvar::new());
+        let send_changed = Arc::new(Condvar::new());
         let right = Arc::new(right);
-        let workers = Self::spawn_flush_workers(
+        let workers = Self::spawn_workers(
             config.clone(),
             layout.clone(),
             Arc::clone(&state),
             Arc::clone(&state_changed),
+            Arc::clone(&temp_budget_changed),
+            Arc::clone(&producer_changed),
+            Arc::clone(&send_changed),
             deps.temp_clone(),
             Arc::clone(&right),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -122,6 +131,9 @@ impl<R: AtIo + 'static> Cache<R> {
             layout,
             state,
             state_changed,
+            temp_budget_changed,
+            producer_changed,
+            send_changed,
             right,
             workers: Mutex::new(workers),
         })
@@ -308,6 +320,9 @@ impl<R: AtIo + 'static> Cache<R> {
         }
         self.deps.temp().remove_block(block_index)?;
         self.state_changed.notify_all();
+        self.temp_budget_changed.notify_one();
+        self.producer_changed.notify_one();
+        self.send_changed.notify_all();
         Ok(())
     }
 
@@ -322,6 +337,8 @@ impl<R: AtIo + 'static> Cache<R> {
         state.resident.patch_ready_block(block_index, range, data)?;
         drop(state);
         self.state_changed.notify_all();
+        self.producer_changed.notify_one();
+        self.send_changed.notify_all();
         Ok(())
     }
 }

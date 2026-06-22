@@ -55,6 +55,8 @@ impl<R: AtIo + 'static> Cache<R> {
 
             state.force_flush_requested = true;
             self.state_changed.notify_all();
+            self.producer_changed.notify_one();
+            self.send_changed.notify_all();
 
             let now = Instant::now();
             if now >= deadline {
@@ -83,11 +85,17 @@ impl<R> Drop for Cache<R> {
             Ok(mut state) => {
                 state.stop_requested = true;
                 self.state_changed.notify_all();
+                self.temp_budget_changed.notify_all();
+                self.producer_changed.notify_all();
+                self.send_changed.notify_all();
             }
             Err(poisoned) => {
                 let mut state = poisoned.into_inner();
                 state.stop_requested = true;
                 self.state_changed.notify_all();
+                self.temp_budget_changed.notify_all();
+                self.producer_changed.notify_all();
+                self.send_changed.notify_all();
             }
         }
         match self.workers.lock() {

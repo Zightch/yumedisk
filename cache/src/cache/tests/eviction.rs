@@ -180,6 +180,8 @@ fn dirty_victim_miss_waits_for_temp_release_then_loads_remote() {
     }
     cache.temp_store().remove_block(0).unwrap();
     cache.state_changed.notify_all();
+    cache.temp_budget_changed.notify_one();
+    cache.producer_changed.notify_one();
 
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 64);
     read_thread.join().unwrap();
@@ -273,6 +275,8 @@ fn resident_hits_continue_while_dirty_eviction_waits() {
     }
     cache.temp_store().remove_block(0).unwrap();
     cache.state_changed.notify_all();
+    cache.temp_budget_changed.notify_one();
+    cache.producer_changed.notify_one();
     waiting_thread.join().unwrap();
 
     let mut verify = [0u8; 8];
@@ -343,6 +347,8 @@ fn worker_snapshot_creation_yields_to_foreground_temp_waiters() {
     }
     cache.temp_store().remove_block(0).unwrap();
     cache.state_changed.notify_all();
+    cache.temp_budget_changed.notify_one();
+    cache.producer_changed.notify_one();
     waiting_thread.join().unwrap();
 
     let state = cache.state.lock().unwrap();
@@ -399,6 +405,9 @@ fn stop_requested_wakes_dirty_eviction_waiters() {
         state.stop_requested = true;
     }
     cache.state_changed.notify_all();
+    cache.temp_budget_changed.notify_all();
+    cache.producer_changed.notify_all();
+    cache.send_changed.notify_all();
 
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(2)).unwrap(),

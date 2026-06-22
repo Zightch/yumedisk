@@ -49,7 +49,6 @@ pub(crate) enum ResidentAdmissionWaitReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TempBudgetWaitReason {
     DirtyEvictionSlotsFull,
-    TempIoSlotsFull,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -76,6 +76,20 @@ impl TempCatalog {
             .count()
     }
 
+    pub(super) fn flush_in_flight_count(&self) -> usize {
+        self.active_temp_ops
+            .values()
+            .filter(|op| matches!(op.kind, TempOpKind::Flush))
+            .count()
+    }
+
+    pub(super) fn snapshot_write_in_flight_count(&self) -> usize {
+        self.active_temp_ops
+            .values()
+            .filter(|op| matches!(op.kind, TempOpKind::SnapshotWrite))
+            .count()
+    }
+
     pub(super) fn slot_claim_in_flight_count(&self) -> usize {
         self.active_temp_ops
             .values()

@@ -137,6 +137,9 @@ fn record_temp_completion(
 ) {
     temp_concurrency.record_completion(kind);
     temp_concurrency.record_in_flight(state.temp_in_flight_count());
+    temp_concurrency.record_flush_in_flight(state.temp_flush_in_flight_count());
+    temp_concurrency
+        .record_snapshot_write_in_flight(state.temp_snapshot_write_in_flight_count());
     temp_concurrency.record_live(state.temp_live_count());
 }
 

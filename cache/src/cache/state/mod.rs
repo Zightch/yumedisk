@@ -66,6 +66,14 @@ impl CacheRuntimeState {
         self.temp_catalog.in_flight_count()
     }
 
+    pub(super) fn temp_flush_in_flight_count(&self) -> usize {
+        self.temp_catalog.flush_in_flight_count()
+    }
+
+    pub(super) fn temp_snapshot_write_in_flight_count(&self) -> usize {
+        self.temp_catalog.snapshot_write_in_flight_count()
+    }
+
     pub(super) fn has_active_temp_op(&self, block_index: u64) -> bool {
         self.temp_catalog.has_active_op(block_index)
     }

@@ -227,11 +227,6 @@ impl<R: AtIo + 'static> Cache<R> {
                     TempBudgetWaitReason::DirtyEvictionSlotsFull,
                 )));
             }
-            if state.temp_in_flight_count() >= self.config.temp_io_parallelism {
-                return Ok(PrepareInsertResult::Wait(WaitReason::TempBudget(
-                    TempBudgetWaitReason::TempIoSlotsFull,
-                )));
-            }
             let data = {
                 let entry = state.resident.get(victim_block_index).ok_or(
                     CacheError::InvariantViolation(
@@ -246,6 +241,12 @@ impl<R: AtIo + 'static> Cache<R> {
                 self.deps
                     .temp_concurrency()
                     .record_in_flight(state.temp_in_flight_count());
+                self.deps
+                    .temp_concurrency()
+                    .record_snapshot_write_in_flight(state.temp_snapshot_write_in_flight_count());
+                self.deps
+                    .temp_concurrency()
+                    .record_flush_in_flight(state.temp_flush_in_flight_count());
                 self.deps
                     .temp_concurrency()
                     .record_live(state.temp_live_count());
@@ -335,6 +336,14 @@ impl<R: AtIo + 'static> Cache<R> {
                         .record_in_flight(state.temp_in_flight_count());
                     self.deps
                         .temp_concurrency()
+                        .record_snapshot_write_in_flight(
+                            state.temp_snapshot_write_in_flight_count(),
+                        );
+                    self.deps
+                        .temp_concurrency()
+                        .record_flush_in_flight(state.temp_flush_in_flight_count());
+                    self.deps
+                        .temp_concurrency()
                         .record_live(state.temp_live_count());
                 }
                 Ok(Some(WriteBlockAction::PromotePreWriteToTemp {
@@ -367,6 +376,14 @@ impl<R: AtIo + 'static> Cache<R> {
                             .record_in_flight(state.temp_in_flight_count());
                         self.deps
                             .temp_concurrency()
+                            .record_snapshot_write_in_flight(
+                                state.temp_snapshot_write_in_flight_count(),
+                            );
+                        self.deps
+                            .temp_concurrency()
+                            .record_flush_in_flight(state.temp_flush_in_flight_count());
+                        self.deps
+                            .temp_concurrency()
                             .record_live(state.temp_live_count());
                     }
                     return Ok(Some(WriteBlockAction::DrainOldestPreWriteAndRetry {
@@ -387,9 +404,6 @@ impl<R: AtIo + 'static> Cache<R> {
     ) -> Option<TempBudgetWaitReason> {
         if !state.can_reserve_new_temp_slot(self.config.temp_slots) {
             return Some(TempBudgetWaitReason::DirtyEvictionSlotsFull);
-        }
-        if state.temp_in_flight_count() >= self.config.temp_io_parallelism {
-            return Some(TempBudgetWaitReason::TempIoSlotsFull);
         }
         None
     }

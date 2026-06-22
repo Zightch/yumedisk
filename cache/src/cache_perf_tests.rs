@@ -341,15 +341,15 @@ fn perf_p5_multi_flight_temp_flush_reaches_concurrency() {
     print_perf_report("perf_p5", &report);
 
     assert!(
-        report.peak_temp_in_flight >= 2,
-        "expected peak_temp_in_flight >= 2, got {}. report={report:?}",
-        report.peak_temp_in_flight,
+        report.peak_temp_flush_in_flight >= 2,
+        "expected peak_temp_flush_in_flight >= 2, got {}. report={report:?}",
+        report.peak_temp_flush_in_flight,
     );
     assert!(
-        report.peak_temp_in_flight <= temp_io_parallelism,
-        "temp in-flight peak must respect temp_io_parallelism={}, got {}. report={report:?}",
+        report.peak_temp_flush_in_flight <= temp_io_parallelism,
+        "flush in-flight peak must respect temp_io_parallelism={}, got {}. report={report:?}",
         temp_io_parallelism,
-        report.peak_temp_in_flight,
+        report.peak_temp_flush_in_flight,
     );
     assert!(
         report.peak_temp_live >= 2,
@@ -366,11 +366,12 @@ fn perf_p5_multi_flight_temp_flush_reaches_concurrency() {
     assert_quiesced_invariants(&cache, &config, Duration::from_secs(1));
 }
 
-#[test]
-fn perf_p6_tempio64_pressure_baseline() {
-    let temp_dir = TestTempDir::with_prefix("cache-perf-p6");
+fn run_perf_p6_pressure_case(
+    label: &str,
+    temp_io_parallelism: usize,
+) -> (crate::test_support::PerfReport, crate::test_support::PerfReport, crate::test_support::PerfReport) {
+    let temp_dir = TestTempDir::with_prefix(&format!("cache-perf-p6-{label}"));
     let temp_slots = 64usize;
-    let temp_io_parallelism = 64usize;
     let writer_count = 64usize;
     let block_count = 160usize;
     let storage_len = BLOCK_SIZE as usize * (block_count + 8);
@@ -416,12 +417,16 @@ fn perf_p6_tempio64_pressure_baseline() {
     for worker in workers {
         worker.join().unwrap();
     }
+    let target_snapshot_writes = writer_count.min(16);
+    let target_flush_completions = temp_io_parallelism.min(2);
     wait_until(Duration::from_secs(1), || {
-        cache.heavy_io_stats_snapshot().worker.temp_write_ops > 0
+        let concurrency = cache.temp_concurrency_snapshot();
+        concurrency.snapshot_write_completions >= target_snapshot_writes
+            && concurrency.flush_completions >= target_flush_completions
     });
     let pressure_report =
         pressure_scope.finish(cache.as_ref(), 0, writer_count * BLOCK_SIZE as usize);
-    print_perf_report("perf_p6_pressure", &pressure_report);
+    print_perf_report(&format!("perf_p6_{label}_pressure"), &pressure_report);
 
     let cold_write_scope = PerfScope::start(cache.as_ref());
     let cold_write_offset = (block_count as u64 + 2) * BLOCK_SIZE as u64;
@@ -429,7 +434,10 @@ fn perf_p6_tempio64_pressure_baseline() {
     cache.write_locked(cold_write_offset, &cold_write_data).unwrap();
     let cold_write_report =
         cold_write_scope.finish(cache.as_ref(), 0, BLOCK_SIZE as usize);
-    print_perf_report("perf_p6_cold_write_under_pressure", &cold_write_report);
+    print_perf_report(
+        &format!("perf_p6_{label}_cold_write_under_pressure"),
+        &cold_write_report,
+    );
 
     let hot_hit_scope = PerfScope::start(cache.as_ref());
     for _ in 0..128usize {
@@ -437,12 +445,11 @@ fn perf_p6_tempio64_pressure_baseline() {
         cache.read_locked(hot_block_base, &mut buffer).unwrap();
     }
     let hot_hit_report = hot_hit_scope.finish(cache.as_ref(), 128 * 64, 0);
-    print_perf_report("perf_p6_hot_hit_under_pressure", &hot_hit_report);
-
-    assert!(
-        pressure_report.peak_temp_in_flight >= 8,
-        "expected heavy temp pressure to form, report={pressure_report:?}"
+    print_perf_report(
+        &format!("perf_p6_{label}_hot_hit_under_pressure"),
+        &hot_hit_report,
     );
+
     assert_eq!(pressure_report.foreground_heavy_io.temp_write_ops, 0);
     assert!(
         pressure_report.worker_heavy_io.temp_write_ops > 0,
@@ -456,4 +463,43 @@ fn perf_p6_tempio64_pressure_baseline() {
 
     cache.flush_and_wait(Duration::from_secs(10)).unwrap();
     assert_quiesced_invariants(cache.as_ref(), &config, Duration::from_secs(2));
+
+    (pressure_report, cold_write_report, hot_hit_report)
+}
+
+#[test]
+fn perf_p6_pressure_compares_tempio64_and_4() {
+    let (pressure64, cold64, hot64) = run_perf_p6_pressure_case("tempio64", 64);
+    let (pressure4, cold4, hot4) = run_perf_p6_pressure_case("tempio4", 4);
+
+    assert!(
+        pressure64.peak_temp_flush_in_flight >= 8,
+        "expected tempio64 pressure to form multi-flight flush, report={pressure64:?}"
+    );
+    assert!(
+        pressure64.peak_temp_flush_in_flight <= 64,
+        "tempio64 flush peak must stay within budget, report={pressure64:?}"
+    );
+    assert!(
+        pressure4.peak_temp_flush_in_flight >= 2,
+        "expected tempio4 pressure to form multi-flight flush, report={pressure4:?}"
+    );
+    assert!(
+        pressure4.peak_temp_flush_in_flight <= 4,
+        "tempio4 flush peak must stay within budget, report={pressure4:?}"
+    );
+    assert!(
+        pressure64.peak_temp_flush_in_flight >= pressure4.peak_temp_flush_in_flight,
+        "tempio64 should not flush less concurrently than tempio4: 64={pressure64:?}, 4={pressure4:?}"
+    );
+    assert_eq!(hot64.right_read_ops, 0);
+    assert_eq!(hot4.right_read_ops, 0);
+    assert_eq!(hot64.foreground_heavy_io.temp_write_ops, 0);
+    assert_eq!(hot4.foreground_heavy_io.temp_write_ops, 0);
+    assert_eq!(hot64.foreground_heavy_io.right_read_ops, 0);
+    assert_eq!(hot4.foreground_heavy_io.right_read_ops, 0);
+    assert_eq!(hot64.foreground_heavy_io.temp_read_ops, 0);
+    assert_eq!(hot4.foreground_heavy_io.temp_read_ops, 0);
+    assert_eq!(cold64.foreground_heavy_io.temp_write_ops, 0);
+    assert_eq!(cold4.foreground_heavy_io.temp_write_ops, 0);
 }
