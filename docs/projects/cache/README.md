@@ -17,20 +17,25 @@ BackendRust <-> NetworkMedia <-> DiskSession
                     +-> cache
 ```
 
-其中 `rw` 路径里，`cache` 自身的内部主结构再收成一条固定主线：
+其中 `rw` 路径里，`cache` 自身的内部主结构当前固定收成：
 
 ```text
 BackendRust
    -> cache
-      -> 触达块计算
+      -> touched
       -> orchestration
-      -> job runtime / execution
       -> cache state
-      -> touched / resident / pre_write / temp
+      -> resident / pre_write / temp
+      -> execution / heavy_io_gate
+      -> worker runtime
    -> DiskSession / AtIo
 ```
 
-这里的边界先收紧为一组固定边界：
+这版正式文档不再单独保留“行为模型”和“阻塞模型”两张总述页。
+
+数据链、控制链、逻辑链、阻塞链，统一拆回各组件文档归属，避免总述页和真实代码边界继续分叉。
+
+这里的总边界先收紧为一组固定口径：
 
 - `mux` 只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `60KiB` 协议拆片
 - `cache` 左侧直接接 `BackendRust`，接受任意起始字节和任意长度
@@ -46,11 +51,17 @@ BackendRust
 
 ## 文档目录
 
-- [主要组件](./components.md)
+- [组件地图](./components.md)
 - [使用模型](./usage-model.md)
-- [行为模型](./behavior-model.md)：描述前台读写、miss、淘汰和 flush 的对外可见行为
-- [阻塞模型](./blocking-model.md)：描述当前阻塞链、放行边界和 worker 跳过口径
-- [运行约束](./runtime-constraints.md)：描述 temp、slot、worker、reader token 等内部实现约束
+- [触达层](./touched.md)
+- [resident](./resident.md)
+- [pre_write](./pre_write.md)
+- [temp](./temp.md)
+- [cache state](./state.md)
+- [orchestration](./orchestration.md)
+- [execution](./execution.md)
+- [worker runtime](./worker.md)
+- [运行约束](./runtime-constraints.md)
 - [性能指标](./perf.md)
 
 ## 当前固定口径

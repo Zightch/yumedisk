@@ -34,12 +34,12 @@
 - 内部主线是：
   - touched block 计算
   - orchestration
-  - job runtime / execution
   - cache state
   - resident
   - pre_write
   - temp
-  - scheduler / executor / send workers
+  - execution / heavy_io_gate
+  - worker runtime
 
 当前正式实现里：
 
@@ -47,6 +47,11 @@
 - `pre_write v1` 已经进入代码，承接 `resident miss + authoritative temp miss` 的冷写块
 
 更细的性能回归口径见 [性能指标](../docs/projects/cache/perf.md)。
+
+如果需要看正式组件边界，当前入口在：
+
+- [docs/projects/cache/README.md](../docs/projects/cache/README.md)
+- [docs/projects/cache/components.md](../docs/projects/cache/components.md)
 
 ## 2. crate 根公开面
 
@@ -269,10 +274,13 @@ pub struct CacheConfig {
 
 当前内部结构已经收为：
 
+- `touched/mod.rs`
 - `cache/execution.rs`
+- `cache/heavy_io_gate.rs`
 - `cache/state/actions.rs`
 - `cache/state/temp_catalog.rs`
 - `cache/state/waiters.rs`
+- `resident/mod.rs`
 - `pre_write/entry.rs`
 - `pre_write/catalog.rs`
 - `pre_write/ranges.rs`
@@ -288,6 +296,17 @@ pub struct CacheConfig {
 - `jobs` 只负责 exec/send 队列
 - `execution` 是唯一同步重 I/O 落点
 - `transitions` 是跨 resident / pre_write / temp catalog / waiter 状态迁移的统一提交口
+
+对应正式组件文档：
+
+- [touched](../docs/projects/cache/touched.md)
+- [resident](../docs/projects/cache/resident.md)
+- [pre_write](../docs/projects/cache/pre_write.md)
+- [temp](../docs/projects/cache/temp.md)
+- [cache state](../docs/projects/cache/state.md)
+- [orchestration](../docs/projects/cache/orchestration.md)
+- [execution](../docs/projects/cache/execution.md)
+- [worker runtime](../docs/projects/cache/worker.md)
 
 ### 6.2 读逻辑
 

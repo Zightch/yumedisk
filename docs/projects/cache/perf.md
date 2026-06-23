@@ -90,7 +90,14 @@
   - 当前仍是聚合项
   - 会同时吸收块级阻塞和 resident admission 阻塞
 
-更细的阻塞源定义见 [阻塞模型](./blocking-model.md)。
+更细的等待源和阻塞链归属，当前拆在：
+
+- [resident.md](./resident.md)
+- [pre_write.md](./pre_write.md)
+- [temp.md](./temp.md)
+- [orchestration.md](./orchestration.md)
+
+本文不再单独维护一张跨组件阻塞总述页。
 
 ## 核心指标
 
