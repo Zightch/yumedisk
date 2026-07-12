@@ -2,16 +2,22 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/gateway"
 )
 
 func main() {
+	tlsCert := flag.String("tls-cert", "", "TLS server certificate PEM file")
+	tlsKey := flag.String("tls-key", "", "TLS server private key PEM file")
+	flag.Parse()
+
 	configPath, err := config.ExecutableConfigPath()
 	if err != nil {
 		log.Fatalf("resolve config path: %v", err)
@@ -25,7 +31,11 @@ func main() {
 		log.Printf("initialized gateway config at %s", configPath)
 	}
 
-	runtime, err := gateway.NewRuntime(cfg)
+	tlsRuntime, err := bootstrap.LoadServerTLSRuntime(*tlsCert, *tlsKey)
+	if err != nil {
+		log.Fatalf("load client TLS runtime: %v", err)
+	}
+	runtime, err := gateway.NewRuntimeWithClientTLS(cfg, tlsRuntime)
 	if err != nil {
 		log.Fatalf("create gateway runtime: %v", err)
 	}

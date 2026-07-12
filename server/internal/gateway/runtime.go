@@ -2,12 +2,14 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	gatewayclient "yumedisk/server/internal/gateway/client"
 	storerruntime "yumedisk/server/internal/gateway/storer"
@@ -23,6 +25,7 @@ type Runtime struct {
 
 	clientConnMu sync.RWMutex
 	clientConns  map[uint64]*clientConnection
+	clientTLS    *bootstrap.ServerTLSRuntime
 }
 
 type clientConnection struct {
@@ -35,6 +38,21 @@ const (
 )
 
 func NewRuntime(cfg config.GatewayConfig) (*Runtime, error) {
+	return nil, errors.New("gateway client tls runtime is required")
+}
+
+func NewRuntimeWithClientTLS(cfg config.GatewayConfig, clientTLS *bootstrap.ServerTLSRuntime) (*Runtime, error) {
+	if clientTLS == nil {
+		return nil, errors.New("gateway client tls runtime is required")
+	}
+	return newRuntime(cfg, clientTLS)
+}
+
+func NewRuntimeWithoutClientTLSForTest(cfg config.GatewayConfig) (*Runtime, error) {
+	return newRuntime(cfg, nil)
+}
+
+func newRuntime(cfg config.GatewayConfig, clientTLS *bootstrap.ServerTLSRuntime) (*Runtime, error) {
 	storerRoutes := storerruntime.NewRegistry()
 	clientHandler, err := gatewayclient.NewHandler(storerRoutes, storerRoutes.DataPlane())
 	if err != nil {
@@ -45,6 +63,7 @@ func NewRuntime(cfg config.GatewayConfig) (*Runtime, error) {
 		clientHandler: clientHandler,
 		storerRoutes:  storerRoutes,
 		clientConns:   make(map[uint64]*clientConnection),
+		clientTLS:     clientTLS,
 	}
 	clientHandler.SetSessionCloseNotifier(runtime)
 	clientHandler.SetSessionDataChangedNotifier(runtime)
@@ -123,7 +142,8 @@ func (r *Runtime) StorerListenAddr() string {
 
 func (r *Runtime) serveClientConnection(ctx context.Context, connectionID uint64, conn net.Conn) {
 	gatewayclient.ServeAcceptedClientConnection(ctx, conn, r.clientHandler, connectionID, gatewayclient.ClientConnectionHooks{
-		LogPrefix: "gateway client",
+		LogPrefix:  "gateway client",
+		TLSRuntime: r.clientTLS,
 		OnRuntimeReady: func(runtime *transport.Runtime, state *gatewayclient.ConnectionState) {
 			r.clientConnMu.Lock()
 			r.clientConns[state.ID] = &clientConnection{

@@ -135,7 +135,8 @@ mod tests {
             write_frame(&mut stream, &response).expect("write describe response");
         });
 
-        let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+        let connection =
+            GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
         connection
             .begin_session_open()
             .expect("begin open should succeed");
@@ -161,7 +162,8 @@ mod tests {
 
     #[test]
     fn session_describe_rejects_inactive_session_before_network_round_trip() {
-        let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+        let connection =
+            GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
         let describer = SessionDescriber::new(connection);
 
         let error = describer.describe(77).expect_err("describe should fail");

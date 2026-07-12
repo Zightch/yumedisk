@@ -334,7 +334,7 @@ mod tests {
     }
 
     fn staged_connection(endpoint: TransportEndpoint, session_id: u64) -> Arc<GatewayConnection> {
-        let connection = GatewayConnection::new(endpoint);
+        let connection = GatewayConnection::new_test_plaintext(endpoint);
         connection
             .begin_session_open()
             .expect("begin session open should succeed");
@@ -379,7 +379,8 @@ mod tests {
 
     #[test]
     fn disk_session_rejects_invalid_inputs() {
-        let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+        let connection =
+            GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
 
         let error = DiskSession::new(connection.clone(), 0, default_runtime_config_handle())
             .expect_err("zero session id should fail");

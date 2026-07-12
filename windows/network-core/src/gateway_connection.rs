@@ -11,6 +11,12 @@ use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::Duration;
 
+use rustls::ClientConfig;
+use rustls::ClientConnection;
+use rustls::RootCertStore;
+use rustls::StreamOwned;
+use rustls::pki_types::ServerName;
+
 use super::error::NetworkClientError;
 use super::hello_client::HelloError;
 use super::hello_client::perform_client_hello;
@@ -22,9 +28,11 @@ use super::protocol_client::SessionCloseNotice;
 use super::protocol_client::SessionDataChangedNotice;
 use super::protocol_client::parse_header;
 use super::protocol_client::parse_request_header;
+use super::runtime_config::NetworkConnectionConfig;
 use super::transport_client::TransportClient;
 use super::transport_client::TransportEndpoint;
 use super::transport_client::TransportError;
+use super::transport_client::configure_stream_for_transport;
 
 #[cfg(not(test))]
 const CONN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -40,6 +48,7 @@ const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(150);
 // responses, and notices on top of one framed transport session.
 pub struct GatewayConnection {
     endpoint: TransportEndpoint,
+    connection_config: NetworkConnectionConfig,
     transport: TransportClient,
     next_request_id: AtomicU64,
     pending_requests: Mutex<HashMap<u64, PendingRequest>>,
@@ -103,9 +112,17 @@ impl GatewayResponseFuture {
 
 impl GatewayConnection {
     pub fn new(endpoint: TransportEndpoint) -> Arc<Self> {
+        Self::new_with_config(endpoint, NetworkConnectionConfig::default())
+    }
+
+    pub fn new_with_config(
+        endpoint: TransportEndpoint,
+        connection_config: NetworkConnectionConfig,
+    ) -> Arc<Self> {
         Arc::new(Self {
             transport: TransportClient::new(endpoint.clone()),
             endpoint,
+            connection_config,
             next_request_id: AtomicU64::new(1),
             pending_requests: Mutex::new(HashMap::new()),
             disconnect_handler: Mutex::new(None),
@@ -118,19 +135,68 @@ impl GatewayConnection {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_test_plaintext(endpoint: TransportEndpoint) -> Arc<Self> {
+        Self::new_with_config(endpoint, NetworkConnectionConfig { require_tls: false })
+    }
+
     pub fn endpoint(&self) -> &TransportEndpoint {
         &self.endpoint
     }
 
+    pub fn connection_config(&self) -> NetworkConnectionConfig {
+        self.connection_config
+    }
+
     pub fn connect(self: &Arc<Self>) -> Result<(), NetworkClientError> {
         let mut stream = self.transport.open_stream().map_err(map_transport_error)?;
-        if let Err(error) = perform_client_hello(&mut stream) {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            return Err(map_hello_error(error));
+        let response = match perform_client_hello(&mut stream) {
+            Ok(response) => response,
+            Err(error) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return Err(map_hello_error(error));
+            }
+        };
+        if response.server_capabilities.tls {
+            let server_name = self.endpoint.server_name().map_err(map_transport_error)?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
+            let tls_config = build_tls_client_config()?;
+            let server_name = ServerName::try_from(server_name.to_owned()).map_err(|error| {
+                NetworkClientError::Transport(format!("tls-server-name: {error}"))
+            })?;
+            let mut tls_connection = ClientConnection::new(Arc::new(tls_config), server_name)
+                .map_err(|error| NetworkClientError::Transport(format!("tls-config: {error}")))?;
+            while tls_connection.is_handshaking() {
+                tls_connection.complete_io(&mut stream).map_err(|error| {
+                    NetworkClientError::Transport(format!("tls-handshake: {error}"))
+                })?;
+            }
+            stream
+                .set_read_timeout(None)
+                .and_then(|_| stream.set_write_timeout(None))
+                .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
+            let shutdown_stream = stream
+                .try_clone()
+                .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
+            configure_stream_for_transport(&stream).map_err(map_transport_error)?;
+            let tls_stream = StreamOwned::new(tls_connection, stream);
+            self.transport
+                .connect_with_upgraded_stream(tls_stream, shutdown_stream)
+                .map_err(map_transport_error)?;
+        } else {
+            if self.connection_config.require_tls {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return Err(NetworkClientError::TlsRequired);
+            }
+            self.transport
+                .connect_with_stream(stream)
+                .map_err(map_transport_error)?;
         }
-        self.transport
-            .connect_with_stream(stream)
-            .map_err(map_transport_error)?;
         self.start_receive_loop();
         self.start_heartbeat_loop();
         Ok(())
@@ -601,6 +667,29 @@ impl GatewayConnection {
             let _ = request.response_tx.send(Err(error.clone()));
         }
     }
+}
+
+fn build_tls_client_config() -> Result<ClientConfig, NetworkClientError> {
+    let native = rustls_native_certs::load_native_certs();
+    let mut roots = RootCertStore::empty();
+    let (added, ignored) = roots.add_parsable_certificates(native.certs);
+    if added == 0 {
+        let details = native
+            .errors
+            .into_iter()
+            .map(|error| error.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(NetworkClientError::Transport(format!(
+            "tls-system-ca-empty: ignored={ignored}, errors={details}"
+        )));
+    }
+    Ok(ClientConfig::builder_with_protocol_versions(&[
+        &rustls::version::TLS13,
+        &rustls::version::TLS12,
+    ])
+    .with_root_certificates(roots)
+    .with_no_client_auth())
 }
 
 fn map_transport_error(error: TransportError) -> NetworkClientError {

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	gatewayclient "yumedisk/server/internal/gateway/client"
 	"yumedisk/server/internal/proto"
@@ -22,6 +23,7 @@ type WholeRuntime struct {
 
 	clientConnMu sync.RWMutex
 	clientConns  map[uint64]*wholeClientConnection
+	clientTLS    *bootstrap.ServerTLSRuntime
 }
 
 type wholeClientConnection struct {
@@ -29,6 +31,21 @@ type wholeClientConnection struct {
 }
 
 func NewWholeRuntime(cfg config.StorerConfig, core *Core) (*WholeRuntime, error) {
+	return nil, errors.New("whole client tls runtime is required")
+}
+
+func NewWholeRuntimeWithClientTLS(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.ServerTLSRuntime) (*WholeRuntime, error) {
+	if clientTLS == nil {
+		return nil, errors.New("whole client tls runtime is required")
+	}
+	return newWholeRuntime(cfg, core, clientTLS)
+}
+
+func NewWholeRuntimeWithoutClientTLSForTest(cfg config.StorerConfig, core *Core) (*WholeRuntime, error) {
+	return newWholeRuntime(cfg, core, nil)
+}
+
+func newWholeRuntime(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.ServerTLSRuntime) (*WholeRuntime, error) {
 	if cfg.Role != config.StorerRoleWhole {
 		return nil, fmt.Errorf("whole runtime requires role=%q", config.StorerRoleWhole)
 	}
@@ -61,6 +78,7 @@ func NewWholeRuntime(cfg config.StorerConfig, core *Core) (*WholeRuntime, error)
 		cfg:         cfg,
 		gateway:     gatewayHandler,
 		clientConns: make(map[uint64]*wholeClientConnection),
+		clientTLS:   clientTLS,
 	}
 	gatewayHandler.SetSessionDataChangedNotifier(runtime)
 	gatewayHandler.SetSessionCloseNotifier(runtime)
@@ -89,7 +107,8 @@ func (r *WholeRuntime) Run(ctx context.Context) error {
 
 func (r *WholeRuntime) serveAcceptedConnection(ctx context.Context, connectionID uint64, conn net.Conn) {
 	gatewayclient.ServeAcceptedClientConnection(ctx, conn, r.gateway, connectionID, gatewayclient.ClientConnectionHooks{
-		LogPrefix: "whole client",
+		LogPrefix:  "whole client",
+		TLSRuntime: r.clientTLS,
 		OnRuntimeReady: func(runtime *transport.Runtime, state *gatewayclient.ConnectionState) {
 			r.clientConnMu.Lock()
 			r.clientConns[state.ID] = &wholeClientConnection{runtime: runtime}

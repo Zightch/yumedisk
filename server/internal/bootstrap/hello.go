@@ -80,6 +80,10 @@ func ReadHelloResponse(r io.Reader) (Response, error) {
 }
 
 func AcceptClient(rw io.ReadWriter) error {
+	return AcceptClientWithCapabilities(rw, nil)
+}
+
+func AcceptClientWithCapabilities(rw io.ReadWriter, capabilities map[string]string) error {
 	version, err := ReadHelloRequest(rw)
 	if err != nil {
 		return err
@@ -93,10 +97,14 @@ func AcceptClient(rw io.ReadWriter) error {
 		}
 		return ErrProtocolVersion
 	}
+	payload, err := EncodeCapabilities(capabilities)
+	if err != nil {
+		return err
+	}
 	if err := WriteHelloResponse(rw, Response{
 		Version:            HelloVersion,
 		Status:             StatusOK,
-		ServerCapabilities: nil,
+		ServerCapabilities: payload,
 	}); err != nil {
 		return fmt.Errorf("write hello response: %w", err)
 	}

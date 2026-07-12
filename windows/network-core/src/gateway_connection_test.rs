@@ -1,4 +1,6 @@
 use super::GatewayConnection;
+use crate::error::NetworkClientError;
+use crate::hello_client::expect_client_hello_with_capabilities;
 use crate::network::ClientOperationCode;
 use crate::network::FLAG_NOTICE;
 use crate::network::FLAG_RESPONSE;
@@ -18,8 +20,38 @@ use std::thread;
 use std::time::Duration;
 
 #[test]
+fn gateway_connection_requires_tls_by_default() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local addr should succeed");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+    });
+
+    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    assert_eq!(connection.connect(), Err(NetworkClientError::TlsRequired));
+    server.join().expect("server should join");
+}
+
+#[test]
+fn gateway_connection_never_downgrades_when_tls_is_advertised() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local addr should succeed");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello_with_capabilities(&mut stream, b"tls: true\r\n");
+    });
+
+    let connection =
+        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+    let error = connection.connect().expect_err("TLS handshake should fail");
+    assert!(error.to_string().contains("tls-handshake"));
+    server.join().expect("server should join");
+}
+
+#[test]
 fn gateway_connection_allows_multiple_sessions_without_persisting_authorized_phase() {
-    let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+    let connection = GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
 
     connection.begin_auth().expect("first auth should begin");
     connection.finish_auth().expect("first auth should finish");
@@ -55,7 +87,7 @@ fn gateway_connection_allows_multiple_sessions_without_persisting_authorized_pha
 
 #[test]
 fn gateway_connection_only_becomes_idle_closeable_after_sessions_and_grants_clear() {
-    let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+    let connection = GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
 
     assert!(connection.should_close_after_session_close());
 
@@ -139,7 +171,8 @@ fn gateway_connection_pairs_responses_by_request_id_under_concurrency() {
         write_frame(&mut stream, &first_response).expect("write first response should succeed");
     });
 
-    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    let connection =
+        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
     connection.connect().expect("connect should succeed");
 
     let request_one = ProtocolHeader::new_request(ClientOperationCode::ConnHeartbeat, 1, 0)
@@ -178,7 +211,8 @@ fn gateway_connection_fails_all_pending_when_transport_breaks() {
         drop(stream);
     });
 
-    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    let connection =
+        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
     connection.connect().expect("connect should succeed");
 
     let request = ProtocolHeader::new_request(ClientOperationCode::ConnHeartbeat, 1, 0)
@@ -198,7 +232,7 @@ fn gateway_connection_fails_all_pending_when_transport_breaks() {
 
 #[test]
 fn gateway_connection_allocates_non_zero_request_ids() {
-    let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+    let connection = GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
     assert_eq!(connection.allocate_request_id(), 1);
     assert_eq!(connection.allocate_request_id(), 2);
     assert_eq!(connection.allocate_request_id(), 3);
@@ -215,7 +249,8 @@ fn gateway_connection_rejects_duplicate_in_flight_request_id() {
         thread::sleep(std::time::Duration::from_millis(200));
     });
 
-    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    let connection =
+        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
     connection.connect().expect("connect should succeed");
 
     let request = ProtocolHeader::new_request(ClientOperationCode::ConnHeartbeat, 9, 0)
@@ -245,7 +280,8 @@ fn gateway_connection_calls_disconnect_handler_when_transport_breaks() {
         drop(stream);
     });
 
-    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    let connection =
+        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
     let (disconnect_tx, disconnect_rx) = mpsc::channel();
     connection.set_disconnect_handler(Some(Arc::new(move || {
         let _ = disconnect_tx.send(());
@@ -290,7 +326,8 @@ fn gateway_connection_sends_periodic_conn_heartbeat() {
         write_frame(&mut stream, &response).expect("write heartbeat response should succeed");
     });
 
-    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    let connection =
+        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
     connection.connect().expect("connect should succeed");
     thread::sleep(Duration::from_millis(120));
     let _ = connection.close();
@@ -316,7 +353,8 @@ fn gateway_connection_disconnects_when_conn_heartbeat_times_out() {
         thread::sleep(Duration::from_millis(300));
     });
 
-    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    let connection =
+        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
     let (disconnect_tx, disconnect_rx) = mpsc::channel();
     connection.set_disconnect_handler(Some(Arc::new(move || {
         let _ = disconnect_tx.send(());
@@ -333,7 +371,7 @@ fn gateway_connection_disconnects_when_conn_heartbeat_times_out() {
 
 #[test]
 fn gateway_connection_emits_session_close_notice_and_clears_session() {
-    let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+    let connection = GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
     connection
         .begin_session_open()
         .expect("begin session open should succeed");
@@ -371,7 +409,7 @@ fn gateway_connection_emits_session_close_notice_and_clears_session() {
 
 #[test]
 fn gateway_connection_emits_session_data_changed_notice_without_clearing_session() {
-    let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+    let connection = GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
     connection
         .begin_session_open()
         .expect("begin session open should succeed");
@@ -450,7 +488,8 @@ fn gateway_connection_sends_session_close_notice_without_pending_request() {
         }
     });
 
-    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+    let connection =
+        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
     connection.connect().expect("connect should succeed");
     connection
         .send_session_close_notice(SessionCloseNotice {

@@ -29,7 +29,7 @@ func TestWholeRuntimeMinimalClosure(t *testing.T) {
 		Storer:          config.StorerRemoteConfig{GatewayAddr: config.DefaultStorerGatewayAddr},
 	}
 
-	runtime, err := NewRoleRuntime(cfg)
+	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(cfg)
 	if err != nil {
 		t.Fatalf("new runtime: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestWholeRuntimeCloseNoticeAcceptsNonNormalReason(t *testing.T) {
 		Storer:          config.StorerRemoteConfig{GatewayAddr: config.DefaultStorerGatewayAddr},
 	}
 
-	runtime, err := NewRoleRuntime(cfg)
+	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(cfg)
 	if err != nil {
 		t.Fatalf("new runtime: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestWholeRuntimeSecondClientOpenIsRejectedButAuthIDStaysValid(t *testing.T)
 		Storer:          config.StorerRemoteConfig{GatewayAddr: config.DefaultStorerGatewayAddr},
 	}
 
-	runtime, err := NewRoleRuntime(cfg)
+	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(cfg)
 	if err != nil {
 		t.Fatalf("new runtime: %v", err)
 	}
@@ -322,7 +322,7 @@ func TestWholeRuntimeSupportsRWAndROSessionsTogether(t *testing.T) {
 		Storer:          config.StorerRemoteConfig{GatewayAddr: config.DefaultStorerGatewayAddr},
 	}
 
-	runtime, err := NewRoleRuntime(cfg)
+	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(cfg)
 	if err != nil {
 		t.Fatalf("new runtime: %v", err)
 	}
@@ -501,7 +501,7 @@ func TestStorerRuntimeServesDataPlaneWithoutClientAuth(t *testing.T) {
 	}
 	defer listener.Close()
 
-	runtime, err := NewRoleRuntime(cfg)
+	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(cfg)
 	if err != nil {
 		t.Fatalf("new runtime: %v", err)
 	}

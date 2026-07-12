@@ -28,12 +28,11 @@
 TCP
   -> HelloRequest
   -> HelloResponse
-  -> optional next layer
   -> framed transport
   -> client-gateway business protocol
 ```
 
-这里的 `optional next layer` 为 bootstrap 完成后决定是否切换的下一层能力，例如 TLS。是否启用、如何启用，由 server 侧 bootstrap profile 决定。
+当前 client-facing profile 在 `HelloResponse` 中声明 TLS，并在响应完整写出后、第一帧 transport 之前完成 TLS 握手。TLS 握手失败时直接关闭连接，不允许回退明文。
 
 ### Hello 帧头
 
@@ -61,7 +60,7 @@ body 最大 `65536` 字节。
 - response body 是 server bootstrap payload
 - response body 也可以被视为 `server_capabilities`
 
-`docs/network` 只定义它们是 bootstrap 负载，不解释当前项目具体填什么内容。
+response body 使用严格 UTF-8 文本：每行是 `key: value\r\n`，key 限制为小写 ASCII `[a-z][a-z0-9-]*`。重复 key、非法 UTF-8、控制字符或不完整 CRLF 都属于 bootstrap 失败。当前已知 capability 为 `tls: true`；语法合法的未知 key 可以忽略。
 
 当前项目实际采用的 payload 内容见 [Server 实现文档](../../projects/server/network.md)。
 
@@ -90,7 +89,7 @@ body 最大 `65536` 字节。
 TCP
   -> HelloRequest
   -> HelloResponse
-  -> optional next layer
+  -> TLS（server capability 声明时）
   -> framed transport
   -> gateway-storer business protocol
 ```
@@ -103,7 +102,7 @@ TCP
 - `Hello` 只负责连接级 bootstrap，不承载 route 注册语义
 - bootstrap 成功后才进入 framed transport
 - transport 上的第一笔业务消息固定是 `StorerRegister`
-- 若未来要切换 TLS，位置固定在 `Hello` 之后、transport 之前
+- 当前 gateway-storer profile 不声明 TLS，仍在 Hello 后直接进入 transport
 
 ## Framed Transport
 

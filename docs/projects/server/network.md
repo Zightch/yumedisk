@@ -37,7 +37,7 @@
 
 职责固定为：
 
-- 对 client 提供 `Hello -> transport -> auth -> session -> data plane`
+- 对 client 提供 `Hello -> TLS -> transport -> auth -> session -> data plane`
 - 接收外部 storer 的 `Hello -> transport -> StorerRegister`
 - 持有 route / auth grant / session 三张真源表
 - 负责 route 选择、认证、会话建立、共享数据面代理、notice bridge 与故障传播
@@ -77,7 +77,7 @@
 
 约束固定为：
 
-- `whole` 对 client 仍完整走 `Hello -> transport -> auth -> session -> SessionDescribe -> data plane`
+- `whole` 对 client 仍完整走 `Hello -> TLS -> transport -> auth -> session -> SessionDescribe -> data plane`
 - `whole` 的 metadata 真源和 `data changed` 决策真源仍在自己的 storer/backend 侧
 - `whole` 不对其他 storer 暴露 storer listener
 - `whole` 不走外部 `StorerRegister` 网络注册
@@ -217,8 +217,12 @@ client SessionDescribe(gateway_session_id)
 `docs/protocols/network` 只定义 `Hello` 的 payload 是 bootstrap 负载。当前 server 实现口径固定为：
 
 - `HelloRequest` body 为空
-- `HelloResponse.server_capabilities` 当前为空 payload
-- 当前不在 `Hello` 后切 TLS，bootstrap 成功后直接进入 transport
+- client-facing `HelloResponse.server_capabilities` 固定包含 `tls: true\r\n`
+- capability payload 必须是严格 UTF-8 的 `key: value\r\n` 文本
+- `gateway` 和 `whole` 在 Hello 后、transport 前完成单向 TLS；最低 TLS 1.2，同时允许 TLS 1.3
+- server 通过进程运行参数 `--tls-cert` 与 `--tls-key` 接收 PEM 证书和私钥，启动时加载失败则直接退出
+- server 不请求客户端证书，当前不做 mTLS
+- gateway-storer profile 仍返回空 capability 并直接进入明文 transport，本阶段不改变该链路
 
 这只是当前项目 payload 选择，不是 `docs/protocols/network` 的硬编码约束。
 

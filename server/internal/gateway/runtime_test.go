@@ -24,7 +24,7 @@ func TestGatewayRuntimeListensOnClientAndStorerPorts(t *testing.T) {
 		},
 	}
 
-	runtime, err := NewRuntime(cfg)
+	runtime, err := NewRuntimeWithoutClientTLSForTest(cfg)
 	if err != nil {
 		t.Fatalf("new gateway runtime: %v", err)
 	}

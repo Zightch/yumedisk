@@ -519,6 +519,7 @@ fn map_network_error_to_cache_error(
         | NetworkClientError::InvalidIo(_)
         | NetworkClientError::IoFailed => RightIoErrorKind::InvalidInput,
         NetworkClientError::SessionUnavailable
+        | NetworkClientError::TlsRequired
         | NetworkClientError::UnauthorizedDisk { .. }
         | NetworkClientError::AlreadyConnected
         | NetworkClientError::PendingRequestConflict { .. }
@@ -567,6 +568,7 @@ fn map_network_error_to_backend_error(error: NetworkClientError) -> BackendError
         | NetworkClientError::InvalidIo(_)
         | NetworkClientError::IoFailed => BackendError::InvalidParameter,
         NetworkClientError::SessionUnavailable
+        | NetworkClientError::TlsRequired
         | NetworkClientError::UnauthorizedDisk { .. }
         | NetworkClientError::AlreadyConnected
         | NetworkClientError::PendingRequestConflict { .. }
@@ -582,6 +584,7 @@ fn is_terminal_media_error(error: &NetworkClientError) -> bool {
     matches!(
         error,
         NetworkClientError::SessionUnavailable
+            | NetworkClientError::TlsRequired
             | NetworkClientError::Transport(_)
             | NetworkClientError::Protocol(_)
     )

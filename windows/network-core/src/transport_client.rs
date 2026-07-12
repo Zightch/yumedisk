@@ -27,6 +27,7 @@ pub const MAX_FRAME_PAYLOAD_BYTES: usize = 65_536;
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
 const URGENT_QUEUE_CAPACITY: usize = 16;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const IO_POLL_TIMEOUT: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportEndpoint {
@@ -50,6 +51,21 @@ impl TransportEndpoint {
         }
         Ok(())
     }
+
+    pub fn server_name(&self) -> Result<&str, TransportError> {
+        self.validate()?;
+        if let Some(rest) = self.address.strip_prefix('[') {
+            return rest
+                .split_once("]:")
+                .map(|(host, _)| host)
+                .ok_or(TransportError::InvalidEndpoint);
+        }
+        self.address
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .filter(|host| !host.is_empty())
+            .ok_or(TransportError::InvalidEndpoint)
+    }
 }
 
 #[derive(Debug)]
@@ -66,7 +82,7 @@ enum TransportState {
 
 #[derive(Debug)]
 struct ConnectedTransport {
-    stream: Arc<TcpStream>,
+    shutdown_stream: Arc<TcpStream>,
     outgoing: Arc<WriterQueues>,
     incoming_rx: Mutex<Receiver<InboundEvent>>,
 }
@@ -166,23 +182,44 @@ impl TransportClient {
 
     pub fn connect_with_stream(&self, stream: TcpStream) -> Result<(), TransportError> {
         stream.set_nodelay(true).map_err(TransportError::Io)?;
+        configure_stream_for_transport(&stream)?;
+        let shutdown_stream = stream.try_clone().map_err(TransportError::Io)?;
+        self.connect_with_io(Box::new(stream), shutdown_stream)
+    }
+
+    pub(crate) fn connect_with_upgraded_stream<S>(
+        &self,
+        stream: S,
+        shutdown_stream: TcpStream,
+    ) -> Result<(), TransportError>
+    where
+        S: Read + Write + Send + 'static,
+    {
+        shutdown_stream
+            .set_read_timeout(Some(IO_POLL_TIMEOUT))
+            .map_err(TransportError::Io)?;
+        shutdown_stream
+            .set_write_timeout(Some(TCP_CONNECT_TIMEOUT))
+            .map_err(TransportError::Io)?;
+        self.connect_with_io(Box::new(stream), shutdown_stream)
+    }
+
+    fn connect_with_io(
+        &self,
+        stream: Box<dyn TransportIo>,
+        shutdown_stream: TcpStream,
+    ) -> Result<(), TransportError> {
         let mut state = self.state.lock().expect("transport state poisoned");
         if matches!(&*state, TransportState::Connected(_)) {
             return Err(TransportError::AlreadyConnected);
         }
-        let stream = Arc::new(stream);
         let outgoing = Arc::new(WriterQueues::new());
         let (incoming_tx, incoming_rx) = mpsc::channel();
 
-        spawn_reader_loop(
-            Arc::clone(&stream),
-            Arc::clone(&outgoing),
-            incoming_tx.clone(),
-        );
-        spawn_writer_loop(Arc::clone(&stream), Arc::clone(&outgoing), incoming_tx);
+        spawn_io_loop(stream, Arc::clone(&outgoing), incoming_tx);
 
         *state = TransportState::Connected(Arc::new(ConnectedTransport {
-            stream,
+            shutdown_stream: Arc::new(shutdown_stream),
             outgoing,
             incoming_rx: Mutex::new(incoming_rx),
         }));
@@ -238,7 +275,7 @@ impl TransportClient {
 
         connected.outgoing.close();
         connected
-            .stream
+            .shutdown_stream
             .shutdown(Shutdown::Both)
             .map_err(TransportError::Io)
     }
@@ -272,6 +309,15 @@ impl TransportClient {
                 error
             })
     }
+}
+
+pub(crate) fn configure_stream_for_transport(stream: &TcpStream) -> Result<(), TransportError> {
+    stream
+        .set_read_timeout(Some(IO_POLL_TIMEOUT))
+        .map_err(TransportError::Io)?;
+    stream
+        .set_write_timeout(Some(TCP_CONNECT_TIMEOUT))
+        .map_err(TransportError::Io)
 }
 
 impl Drop for TransportClient {
@@ -316,48 +362,92 @@ pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), Trans
     writer.flush().map_err(map_io_error_for_write)
 }
 
-fn spawn_reader_loop(
-    stream: Arc<TcpStream>,
+trait TransportIo: Read + Write + Send {}
+impl<T: Read + Write + Send> TransportIo for T {}
+
+fn spawn_io_loop(
+    mut stream: Box<dyn TransportIo>,
     outgoing: Arc<WriterQueues>,
     incoming_tx: mpsc::Sender<InboundEvent>,
 ) {
     thread::spawn(move || {
-        let mut reader = &*stream;
-        let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
-
+        let mut decoder = FrameDecoder::default();
+        let mut read_buffer = [0u8; 8192];
         loop {
-            match read_frame_into(&mut reader, &mut buffer) {
-                Ok(payload) => {
-                    if incoming_tx.send(Ok(payload.to_vec())).is_err() {
-                        return;
-                    }
-                }
-                Err(error) => {
+            while let Some(payload) = outgoing.try_recv_next() {
+                if let Err(error) = write_frame(&mut stream, &payload) {
                     outgoing.close();
                     let _ = incoming_tx.send(Err(error));
                     return;
                 }
             }
-        }
-    });
-}
 
-fn spawn_writer_loop(
-    stream: Arc<TcpStream>,
-    outgoing: Arc<WriterQueues>,
-    incoming_tx: mpsc::Sender<InboundEvent>,
-) {
-    thread::spawn(move || {
-        let mut writer = &*stream;
+            match stream.read(&mut read_buffer) {
+                Ok(0) => {
+                    outgoing.close();
+                    let _ = incoming_tx.send(Err(TransportError::ConnectionClosed));
+                    return;
+                }
+                Ok(read) => match decoder.push(&read_buffer[..read]) {
+                    Ok(frames) => {
+                        for frame in frames {
+                            if incoming_tx.send(Ok(frame)).is_err() {
+                                outgoing.close();
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        outgoing.close();
+                        let _ = incoming_tx.send(Err(error));
+                        return;
+                    }
+                },
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => {
+                    let error = map_io_error_for_read(error);
+                    outgoing.close();
+                    let _ = incoming_tx.send(Err(error));
+                    return;
+                }
+            }
 
-        while let Some(payload) = outgoing.recv_next() {
-            if let Err(error) = write_frame(&mut writer, &payload) {
-                outgoing.close();
-                let _ = incoming_tx.send(Err(error));
+            if outgoing.is_closed() {
                 return;
             }
         }
     });
+}
+
+#[derive(Default)]
+struct FrameDecoder {
+    buffered: Vec<u8>,
+}
+
+impl FrameDecoder {
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, TransportError> {
+        self.buffered.extend_from_slice(bytes);
+        let mut frames = Vec::new();
+        loop {
+            if self.buffered.len() < FRAME_HEADER_BYTES {
+                break;
+            }
+            let payload_size =
+                usize::from(u16::from_be_bytes([self.buffered[0], self.buffered[1]])) + 1;
+            validate_payload_size(payload_size)?;
+            let frame_size = FRAME_HEADER_BYTES + payload_size;
+            if self.buffered.len() < frame_size {
+                break;
+            }
+            frames.push(self.buffered[FRAME_HEADER_BYTES..frame_size].to_vec());
+            self.buffered.drain(..frame_size);
+        }
+        Ok(frames)
+    }
 }
 
 impl WriterQueues {
@@ -396,6 +486,7 @@ impl WriterQueues {
         }
     }
 
+    #[cfg(test)]
     fn recv_next(&self) -> Option<Vec<u8>> {
         let mut state = self.state.lock().expect("writer queue poisoned");
         loop {
@@ -412,6 +503,22 @@ impl WriterQueues {
             }
             state = self.ready.wait(state).expect("writer queue poisoned");
         }
+    }
+
+    fn try_recv_next(&self) -> Option<Vec<u8>> {
+        let mut state = self.state.lock().expect("writer queue poisoned");
+        let payload = state
+            .urgent
+            .pop_front()
+            .or_else(|| state.normal.pop_front());
+        if payload.is_some() {
+            self.ready.notify_all();
+        }
+        payload
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().expect("writer queue poisoned").closed
     }
 
     fn close(&self) {

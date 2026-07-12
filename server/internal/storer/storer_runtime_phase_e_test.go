@@ -24,7 +24,7 @@ func TestStorerRuntimeRegistersRWOnlyWhenRODisabled(t *testing.T) {
 	listener := mustListenTCP(t, gatewayAddr)
 	defer listener.Close()
 
-	runtime, err := NewRoleRuntime(config.StorerConfig{
+	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(config.StorerConfig{
 		Role:            config.StorerRoleStorer,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     rwMaterial.ClaimCode,
@@ -82,7 +82,7 @@ func TestStorerRuntimeRegistersRWAndROWithIndependentMetadata(t *testing.T) {
 	listener := mustListenTCP(t, gatewayAddr)
 	defer listener.Close()
 
-	runtime, err := NewRoleRuntime(config.StorerConfig{
+	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(config.StorerConfig{
 		Role:            config.StorerRoleStorer,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     rwMaterial.ClaimCode,
@@ -142,7 +142,7 @@ func TestStorerRuntimeReconnectsOnlyDroppedLinkAndKeepsPeerAlive(t *testing.T) {
 	listener := mustListenTCP(t, gatewayAddr)
 	defer listener.Close()
 
-	runtime, err := NewRoleRuntime(config.StorerConfig{
+	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(config.StorerConfig{
 		Role:            config.StorerRoleStorer,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     rwMaterial.ClaimCode,
@@ -228,7 +228,7 @@ func TestStorerRuntimeReconnectLogsStayQuietAcrossRepeatedFailures(t *testing.T)
 	rawPath, rwMaterial := newRuntimeDisk(t)
 	gatewayAddr := reserveLocalAddr(t)
 
-	runtime, err := NewRoleRuntime(config.StorerConfig{
+	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(config.StorerConfig{
 		Role:            config.StorerRoleStorer,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     rwMaterial.ClaimCode,

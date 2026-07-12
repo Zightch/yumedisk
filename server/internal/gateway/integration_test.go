@@ -41,7 +41,7 @@ func TestGatewayAndStorerMinimalClosure(t *testing.T) {
 	storerListenAddr := reserveGatewayAddr(t)
 	gatewayToken := "dev-gateway-token"
 
-	gatewayRuntime, err := gateway.NewRuntime(config.GatewayConfig{
+	gatewayRuntime, err := gateway.NewRuntimeWithoutClientTLSForTest(config.GatewayConfig{
 		Client: config.GatewayClientConfig{ListenAddr: clientAddr},
 		Storer: config.GatewayStorerConfig{
 			ListenAddr:   storerListenAddr,
@@ -208,7 +208,7 @@ func TestGatewayAndStorerSupportsReadOnlyExportDataPlane(t *testing.T) {
 	storerListenAddr := reserveGatewayAddr(t)
 	gatewayToken := "dev-gateway-token"
 
-	gatewayRuntime, err := gateway.NewRuntime(config.GatewayConfig{
+	gatewayRuntime, err := gateway.NewRuntimeWithoutClientTLSForTest(config.GatewayConfig{
 		Client: config.GatewayClientConfig{ListenAddr: clientAddr},
 		Storer: config.GatewayStorerConfig{
 			ListenAddr:   storerListenAddr,

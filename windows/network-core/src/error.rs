@@ -13,6 +13,7 @@ pub enum NetworkClientError {
     IoFailed,
     SessionUnavailable,
     AlreadyConnected,
+    TlsRequired,
     PendingRequestConflict { request_id: u64 },
     UnknownPendingRequest { request_id: u64 },
     Protocol(ProtocolClientError),
@@ -34,6 +35,7 @@ impl fmt::Display for NetworkClientError {
             Self::IoFailed => formatter.write_str("io-failed"),
             Self::SessionUnavailable => formatter.write_str("session-unavailable"),
             Self::AlreadyConnected => formatter.write_str("already-connected"),
+            Self::TlsRequired => formatter.write_str("tls-required"),
             Self::PendingRequestConflict { request_id } => {
                 write!(formatter, "pending-request-conflict: {}", request_id)
             }

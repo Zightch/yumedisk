@@ -140,7 +140,8 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         });
 
-        let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+        let connection =
+            GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
         connection.connect().expect("connect should succeed");
         let opener = SessionOpener::new(connection.clone());
         let grant = AuthGrant::new(disk_id, 88).expect("grant should build");
@@ -159,7 +160,8 @@ mod tests {
 
     #[test]
     fn session_open_requires_a_live_connection_or_server_response() {
-        let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+        let connection =
+            GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
         let opener = SessionOpener::new(connection);
         let grant = AuthGrant::new("A1b2C3d4E5f6G7h8", 88).expect("grant should build");
 
@@ -200,7 +202,8 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         });
 
-        let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+        let connection =
+            GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
         connection.connect().expect("connect should succeed");
         let opener = SessionOpener::new(connection.clone());
         let grant = AuthGrant::new(disk_id, 88).expect("grant should build");

@@ -26,6 +26,7 @@ use network_core::client::SessionCloseNotice;
 use network_core::client::SessionDataChangedNotice;
 use network_core::client::SessionDescriber;
 use network_core::client::SessionOpener;
+use network_core::config::NetworkConnectionConfig;
 use network_core::config::NetworkRuntimeConfig;
 use network_core::config::NetworkRuntimeConfigHandle;
 use network_core::transport::TransportEndpoint;
@@ -108,7 +109,7 @@ struct NetworkMountRegistry {
 
 #[derive(Debug, Default)]
 struct NetworkMountState {
-    connections: BTreeMap<String, Arc<GatewayConnection>>,
+    connections: BTreeMap<(String, bool), Arc<GatewayConnection>>,
     mounted: BTreeMap<u32, MountedNetworkDisk>,
     pending_cleanup_targets: BTreeSet<u32>,
     pending_data_changed_targets: BTreeSet<u32>,
@@ -120,6 +121,7 @@ pub struct CliHost {
     network_mounts: NetworkMountRegistry,
     network_cache_defaults: NetworkCacheDefaults,
     network_runtime_config: NetworkRuntimeConfig,
+    network_connection_config: NetworkConnectionConfig,
 }
 
 impl CliHost {
@@ -140,6 +142,7 @@ impl CliHost {
             network_mounts: NetworkMountRegistry::default(),
             network_cache_defaults: NetworkCacheDefaults::default(),
             network_runtime_config: NetworkRuntimeConfig::default(),
+            network_connection_config: NetworkConnectionConfig::default(),
         })
     }
 
@@ -172,6 +175,14 @@ impl CliHost {
     pub fn set_network_runtime_config(&mut self, config: NetworkRuntimeConfig) {
         self.network_runtime_config = config;
         self.network_mounts.set_runtime_config(config);
+    }
+
+    pub fn network_connection_config(&self) -> NetworkConnectionConfig {
+        self.network_connection_config
+    }
+
+    pub fn set_network_connection_config(&mut self, config: NetworkConnectionConfig) {
+        self.network_connection_config = config;
     }
 
     pub fn query_backend_stats(&self) -> AppResult<BackendStatsSnapshot> {
@@ -303,7 +314,7 @@ impl CliHost {
 
         let connection = self
             .network_mounts
-            .acquire_connection(addr)
+            .acquire_connection(addr, self.network_connection_config)
             .map_err(|error| error.to_string())?;
         let authenticator = ConnectionAuthenticator::new(Arc::clone(&connection));
         let auth = authenticator
@@ -786,12 +797,17 @@ impl NetworkMountRegistry {
         }
     }
 
-    fn acquire_connection(&self, addr: &str) -> Result<Arc<GatewayConnection>, NetworkClientError> {
-        if let Some(connection) = self.connection(addr) {
+    fn acquire_connection(
+        &self,
+        addr: &str,
+        config: NetworkConnectionConfig,
+    ) -> Result<Arc<GatewayConnection>, NetworkClientError> {
+        if let Some(connection) = self.connection(addr, config) {
             return Ok(connection);
         }
 
-        let connection = GatewayConnection::new(TransportEndpoint::new(addr.to_string()));
+        let connection =
+            GatewayConnection::new_with_config(TransportEndpoint::new(addr.to_string()), config);
         let notice_registry = self.clone();
         let notice_addr = addr.to_string();
         connection.set_session_notice_handler(Some(Arc::new(move |notice: SessionCloseNotice| {
@@ -812,50 +828,67 @@ impl NetworkMountRegistry {
         })));
         connection.connect()?;
 
-        self.insert_connection(addr.to_string(), Arc::clone(&connection));
+        self.insert_connection(addr.to_string(), config, Arc::clone(&connection));
         Ok(connection)
     }
 
-    fn connection(&self, addr: &str) -> Option<Arc<GatewayConnection>> {
+    fn connection(
+        &self,
+        addr: &str,
+        config: NetworkConnectionConfig,
+    ) -> Option<Arc<GatewayConnection>> {
+        let key = (addr.to_string(), config.require_tls);
         let mut state = self.state.lock().expect("network_mount_state poisoned");
-        if let Some(connection) = state.connections.get(addr) {
+        if let Some(connection) = state.connections.get(&key) {
             if connection.is_connected() {
                 return Some(Arc::clone(connection));
             }
         }
-        state.connections.remove(addr);
+        state.connections.remove(&key);
         None
     }
 
-    fn insert_connection(&self, addr: String, connection: Arc<GatewayConnection>) {
+    fn insert_connection(
+        &self,
+        addr: String,
+        config: NetworkConnectionConfig,
+        connection: Arc<GatewayConnection>,
+    ) {
         self.state
             .lock()
             .expect("network_mount_state poisoned")
             .connections
-            .insert(addr, connection);
+            .insert((addr, config.require_tls), connection);
     }
 
     fn release_connection_after_session_close(&self, connection: &Arc<GatewayConnection>) {
         let addr = connection.endpoint().address().to_string();
+        let require_tls = connection.connection_config().require_tls;
         if connection.should_close_after_session_close() {
             let _ = connection.close();
-            self.remove_connection_if_matches(&addr, connection);
+            self.remove_connection_if_matches(&addr, require_tls, connection);
             return;
         }
         if !connection.is_connected() {
-            self.remove_connection_if_matches(&addr, connection);
+            self.remove_connection_if_matches(&addr, require_tls, connection);
         }
     }
 
-    fn remove_connection_if_matches(&self, addr: &str, connection: &Arc<GatewayConnection>) {
+    fn remove_connection_if_matches(
+        &self,
+        addr: &str,
+        require_tls: bool,
+        connection: &Arc<GatewayConnection>,
+    ) {
+        let key = (addr.to_string(), require_tls);
         let mut state = self.state.lock().expect("network_mount_state poisoned");
         let should_remove = state
             .connections
-            .get(addr)
+            .get(&key)
             .map(|current| Arc::ptr_eq(current, connection))
             .unwrap_or(false);
         if should_remove {
-            state.connections.remove(addr);
+            state.connections.remove(&key);
         }
     }
 

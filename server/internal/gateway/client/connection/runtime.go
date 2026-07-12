@@ -36,6 +36,7 @@ type Hooks struct {
 	OnRuntimeReady  func(runtime *transport.Runtime, state *State)
 	OnClosed        func(state *State)
 	WatchdogFactory func() Watchdog
+	TLSRuntime      *bootstrap.ServerTLSRuntime
 }
 
 func NewHandler(parent Parent, state *State) *Handler {
@@ -62,12 +63,20 @@ func ServeAcceptedConnection(
 	}
 
 	defer conn.Close()
-	if err := bootstrap.AcceptClient(conn); err != nil {
-		if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-			log.Printf("%s bootstrap rejected from %s: %v", logPrefix, conn.RemoteAddr(), err)
+	activeConn := net.Conn(conn)
+	var bootstrapErr error
+	if hooks.TLSRuntime != nil {
+		activeConn, bootstrapErr = hooks.TLSRuntime.Accept(ctx, conn)
+	} else {
+		bootstrapErr = bootstrap.AcceptClient(conn)
+	}
+	if bootstrapErr != nil {
+		if !errors.Is(bootstrapErr, io.EOF) && !errors.Is(bootstrapErr, net.ErrClosed) {
+			log.Printf("%s bootstrap rejected from %s: %v", logPrefix, conn.RemoteAddr(), bootstrapErr)
 		}
 		return
 	}
+	conn = activeConn
 
 	state := &State{ID: connectionID}
 	if hooks.OnConnected != nil {

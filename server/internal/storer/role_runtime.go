@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/proto"
 	storegatewaylink "yumedisk/server/internal/storer/gateway/link"
@@ -112,12 +113,30 @@ type RoleRuntime struct {
 }
 
 func NewRoleRuntime(cfg config.StorerConfig) (*RoleRuntime, error) {
+	if cfg.Role == config.StorerRoleWhole {
+		return nil, errors.New("whole client tls runtime is required")
+	}
+	return newRoleRuntime(cfg, nil)
+}
+
+func NewRoleRuntimeWithClientTLS(cfg config.StorerConfig, clientTLS *bootstrap.ServerTLSRuntime) (*RoleRuntime, error) {
+	if cfg.Role == config.StorerRoleWhole && clientTLS == nil {
+		return nil, errors.New("whole client tls runtime is required")
+	}
+	return newRoleRuntime(cfg, clientTLS)
+}
+
+func NewRoleRuntimeWithoutClientTLSForTest(cfg config.StorerConfig) (*RoleRuntime, error) {
+	return newRoleRuntime(cfg, nil)
+}
+
+func newRoleRuntime(cfg config.StorerConfig, clientTLS *bootstrap.ServerTLSRuntime) (*RoleRuntime, error) {
 	core, err := NewCore(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	runtime, err := newRuntimeForRole(cfg, core)
+	runtime, err := newRuntimeForRole(cfg, core, clientTLS)
 	if err != nil {
 		_ = core.Close()
 		return nil, err
@@ -163,10 +182,10 @@ func (r *RoleRuntime) GatewayAddr() string {
 	return r.cfg.Storer.GatewayAddr
 }
 
-func newRuntimeForRole(cfg config.StorerConfig, core *Core) (Runtime, error) {
+func newRuntimeForRole(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.ServerTLSRuntime) (Runtime, error) {
 	switch cfg.Role {
 	case config.StorerRoleWhole:
-		return NewWholeRuntime(cfg, core)
+		return newWholeRuntime(cfg, core, clientTLS)
 	case config.StorerRoleStorer:
 		return NewStorerRuntime(cfg, core)
 	default:

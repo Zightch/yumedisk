@@ -22,7 +22,9 @@ pub mod client {
 }
 
 pub mod config {
-    pub use crate::runtime_config::{NetworkRuntimeConfig, NetworkRuntimeConfigHandle};
+    pub use crate::runtime_config::{
+        NetworkConnectionConfig, NetworkRuntimeConfig, NetworkRuntimeConfigHandle,
+    };
 }
 
 pub mod protocol {
@@ -58,7 +60,7 @@ pub mod test_support {
         endpoint: TransportEndpoint,
         session_id: u64,
     ) -> Arc<GatewayConnection> {
-        let connection = GatewayConnection::new(endpoint);
+        let connection = GatewayConnection::new_test_plaintext(endpoint);
         connection
             .begin_session_open()
             .expect("begin session open should succeed");

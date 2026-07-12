@@ -273,7 +273,8 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         });
 
-        let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+        let connection =
+            GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
         connection.connect().expect("connect should succeed");
         let authenticator = ConnectionAuthenticator::new(connection.clone());
 
@@ -346,7 +347,8 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         });
 
-        let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
+        let connection =
+            GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
         connection.connect().expect("connect should succeed");
         let authenticator = ConnectionAuthenticator::new(connection.clone());
 
@@ -362,7 +364,8 @@ mod tests {
 
     #[test]
     fn authenticate_rejects_second_attempt_in_non_idle_phase() {
-        let connection = GatewayConnection::new(TransportEndpoint::new("127.0.0.1:1"));
+        let connection =
+            GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
         connection
             .finish_auth()
             .expect_err("finish auth without pending should fail");

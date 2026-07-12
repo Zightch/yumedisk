@@ -475,3 +475,28 @@ TLS 成功但 transport、心跳或数据面不能稳定运行，不算本阶段
 - 双向 TLS。
 - TLS 配置持久化和 UI。
 - 跨主机 TLS 抓包与密钥日志分析。
+
+## 14. 2026-07-12 实施与联调记录
+
+本轮已经完成：
+
+- Go/Rust Hello capabilities 严格 UTF-8 编解码与测试。
+- gateway/whole client-facing 单向 TLS，证书与私钥只通过进程参数注入。
+- network-core `rustls + rustls-native-certs` 系统 CA、名称校验、默认 `require_tls=true` 与禁止降级。
+- TLS/明文共用单一 I/O owner 的 framed transport。
+- rust-cli `nc require_tls=<true|false>` 和按安全策略隔离的连接池。
+- server、network-core、rust-cli 全量测试以及 tauri-client 编译回归。
+
+`vm_win11` 纯远程验证结果：
+
+- `test.staticplant.top` 解析为 `127.0.0.1`，证书 SAN 匹配、系统链受信任且在有效期内。
+- 默认 `require_tls=true` 完成 TLS、auth、session open/describe 和挂载。
+- `require_tls=false` 连接同一 TLS server 时仍完成 TLS 与挂载。
+- 使用 `127.0.0.1` 连接域名证书时按预期失败，没有降级明文。
+- 挂载持续在线，heartbeat 与宿主状态无协议失败。
+
+`pktmon` 记录：
+
+- `vm_win11-admin` 对 VM 内 `127.0.0.1` 和本机网卡地址自连均无法捕获 payload，两个自连 ETL 的格式化数据包数为 `0`。
+- 从开发机跨 VMnet1 访问时能够捕获 SYN，但 VM 防火墙在 `INET: accept inspection` 丢弃入站连接；遵守“管理员入口只用于 pktmon”的约束，没有为抓包额外修改防火墙。
+- 因此本轮的功能顺序由真实 TLS 挂载、名称校验失败和 server 握手日志证明；跨主机 payload 级 pcap 留待具备既有入站放行规则的环境补验。
