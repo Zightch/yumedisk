@@ -184,6 +184,114 @@ storer 收到 HelloResponse 后：
 - 端口不参与名称校验。
 - 不通过反向 DNS、监听地址或证书内容猜测替代名称。
 
+### 5.4 Go `tls.Config` 字段归属
+
+Go 使用同一个 `tls.Config` 类型配置客户端和服务端，但字段按握手角色生效：
+
+| 字段 | 生效角色 | 本项目用途 |
+| --- | --- | --- |
+| `Certificates` | 客户端和服务端 | 服务端提供 server cert；storer 在 gateway 请求客户端证书时提供 client cert |
+| `RootCAs` | 客户端 | storer 验证 gateway 服务端证书 |
+| `ServerName` | 客户端 | storer 校验 gateway DNS/IP identity，并在域名场景发送 SNI |
+| `ClientAuth` | 服务端 | gateway storer-facing listener 决定是否要求并验证 storer 客户端证书 |
+| `ClientCAs` | 服务端 | gateway 验证 storer 客户端证书的 CA 池 |
+
+固定约束：
+
+- `ClientAuth` 是服务端策略，不写入 storer outbound 的 `tls.Client` 配置。
+- `ClientCAs` 只属于 gateway storer-facing server config，不写入任何客户端配置。
+- `RootCAs` 只属于 storer outbound client config，不写入 gateway 或 whole 的 server config。
+- `Certificates` 在两侧含义不同：server config 中是服务端身份，client config 中是可选客户端身份。
+- client config 的 `RootCAs=nil` 虽然会让 Go 隐式使用系统根证书，但本项目需要追加配置 CA，因此显式调用 `x509.SystemCertPool()`、追加配置 CA，再赋给 `RootCAs`。
+- server config 不加载系统 CA。gateway 启用 mTLS 时，`ClientCAs` 只包含 `[storer].tls_ca_file_paths` 明确配置的 CA。
+
+### 5.5 四类 TLS config
+
+gateway client-facing server config：
+
+```go
+&tls.Config{
+	MinVersion:   tls.VersionTLS12,
+	Certificates: []tls.Certificate{clientFacingServerCertificate},
+	ClientAuth:   tls.NoClientCert,
+}
+```
+
+该配置不设置 `RootCAs` 或 `ClientCAs`。
+
+gateway storer-facing server config 默认是：
+
+```go
+config := &tls.Config{
+	MinVersion:   tls.VersionTLS12,
+	Certificates: []tls.Certificate{storerFacingServerCertificate},
+	ClientAuth:   tls.NoClientCert,
+}
+```
+
+只有 `[storer].tls_ca_file_paths` 非空时才增加：
+
+```go
+config.ClientAuth = tls.RequireAndVerifyClientCert
+config.ClientCAs = configuredClientCAPool
+```
+
+其中 `configuredClientCAPool` 从 `x509.NewCertPool()` 开始，只加载配置文件列出的 CA，不调用 `x509.SystemCertPool()`。
+
+storer `role=whole` client-facing server config：
+
+```go
+&tls.Config{
+	MinVersion:   tls.VersionTLS12,
+	Certificates: []tls.Certificate{wholeServerCertificate},
+	ClientAuth:   tls.NoClientCert,
+}
+```
+
+该配置同样不设置 `RootCAs` 或 `ClientCAs`。
+
+storer `role=storer` outbound client config：
+
+```go
+config := &tls.Config{
+	MinVersion: tls.VersionTLS12,
+	ServerName: gatewayHost,
+	RootCAs:    systemAndConfiguredCAPool,
+}
+if clientCertificateConfigured {
+	config.Certificates = []tls.Certificate{storerClientCertificate}
+}
+```
+
+其中 `systemAndConfiguredCAPool` 固定按以下顺序产生：
+
+```text
+x509.SystemCertPool()
+  -> 严格追加 [storer].tls_ca_file_paths
+  -> 赋给 tls.Config.RootCAs
+```
+
+客户端证书放在 `Certificates` 后，只有 gateway 请求客户端证书时才会被用于握手。storer outbound config 不设置 `ClientAuth` 或 `ClientCAs`。
+
+### 5.6 CA 文件加载
+
+- gateway server client-CA pool 从空池开始，只加载显式配置 CA。
+- storer client root-CA pool 从系统池开始，再加载显式配置 CA。
+- `x509.SystemCertPool()` 失败时 storer 启动失败，不能退化成只有自定义 CA 或空 CA 池。
+- `tls_ca_file_paths` 中每个文件必须存在、可读，并至少包含一张合法 CA certificate。
+- 任一 PEM block 损坏、不是 certificate、certificate 解析失败或不满足 CA 用途时，整个配置加载失败，不能因为同一文件里还有一张合法证书就静默接受。
+- 所有 CA 与 cert/key 都在 runtime 启动、监听或拨号 worker 启动前完成加载；握手路径不重复读配置文件。
+- 构造完成并交给 `tls.Server` 或 `tls.Client` 后不再修改该 `tls.Config` 及其证书池。
+
+### 5.7 frp 参考实现
+
+实现时参考桌面 frp 项目中的字段分工，但不照搬其可选策略：
+
+- `frps/internal/control/runtime/listener/tls/tls.go`：server config 使用 `Certificates`，mTLS 时使用 `RequireAndVerifyClientCert + ClientCAs`。
+- `frpc/internal/client/backend_tls.go`：client config 使用 `RootCAs + ServerName`，mTLS 时把客户端身份放入 `Certificates`。
+- frp 允许监听侧选择是否加载系统 CA；YumeDisk gateway 不提供该开关，服务端 client-CA pool 固定只加载配置 CA。
+- frp 允许客户端选择是否加载系统 CA；YumeDisk storer 不提供该开关，客户端 root-CA pool 固定为系统 CA 加配置 CA。
+
 ## 6. 配置文件收口
 
 ### 6.1 字段命名
@@ -333,7 +441,7 @@ load config
 - 增加 `tls_ca_file_paths` 数组的严格解析、保存与角色/分组校验。
 - 增加角色条件校验和 TLS 相对路径解析。
 - 更新配置初始化、加载、保存和测试。
-- 从配置构造唯一 server TLS runtime。
+- 分别从各语义分组构造 client-facing server、storer-facing server、whole server 或 storer outbound TLS runtime。
 
 ### 阶段 B：删除旧配置与构造入口
 
