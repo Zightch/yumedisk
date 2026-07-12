@@ -10,9 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	filestorage "yumedisk/server/internal/storage/file"
+	"yumedisk/server/internal/testtls"
 	"yumedisk/server/internal/transport"
 )
 
@@ -267,6 +269,7 @@ func TestLinkRuntimeFailsBootstrapOnInvalidHelloResponse(t *testing.T) {
 		},
 		newLinkTestCore(t).SessionService(),
 		time.Second,
+		newLinkTestTLSRuntime(t),
 	)
 	if err != nil {
 		t.Fatalf("new link runtime: %v", err)
@@ -285,6 +288,19 @@ func TestLinkRuntimeFailsBootstrapOnInvalidHelloResponse(t *testing.T) {
 	if acceptErr := <-acceptDone; acceptErr != nil {
 		t.Fatalf("accept invalid hello server: %v", acceptErr)
 	}
+}
+
+func newLinkTestTLSRuntime(t testing.TB) *bootstrap.ClientTLSRuntime {
+	t.Helper()
+	bundle, err := testtls.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := bootstrap.NewClientTLSRuntimeForTest(bundle.ClientConfig(false), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runtime
 }
 
 func buildGatewayRequest(opCode uint8, requestID uint64, sessionID uint64, body []byte) []byte {

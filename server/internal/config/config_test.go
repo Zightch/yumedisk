@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -19,7 +20,7 @@ func TestLoadOrInitStorerCreatesWholeConfigOnFirstRun(t *testing.T) {
 	var output bytes.Buffer
 	cfg, initialized, err := LoadOrInitStorer(
 		configPath,
-		strings.NewReader("\nstorage/test-disk.img\n127.0.0.1:9810\n\n"),
+		strings.NewReader("\nstorage/test-disk.img\n127.0.0.1:9810\nserver.crt\nserver.key\n\n"),
 		&output,
 	)
 	if err != nil {
@@ -37,6 +38,9 @@ func TestLoadOrInitStorerCreatesWholeConfigOnFirstRun(t *testing.T) {
 	}
 	if cfg.StorageFilePath != "storage/test-disk.img" {
 		t.Fatalf("unexpected storage file path: %q", cfg.StorageFilePath)
+	}
+	if got, want := cfg.ResolveTLSPath(cfg.Whole.TLSCertFilePath), filepath.Join(tempDir, "server.crt"); got != want {
+		t.Fatalf("initialized TLS path: got %q want %q", got, want)
 	}
 	if _, err := auth.ParseClaimCode(cfg.ClaimCodeRW); err != nil {
 		t.Fatalf("generated claim_code_rw is invalid: %v", err)
@@ -154,7 +158,9 @@ func TestLoadOrInitStorerUsesExistingConfigWithoutReprintingClaimCodes(t *testin
 		ClaimCodeRW:     claimCodeRW,
 		ClaimCodeRO:     claimCodeRO,
 		Whole: StorerWholeConfig{
-			ListenAddr: "127.0.0.1:9736",
+			ListenAddr:      "127.0.0.1:9736",
+			TLSCertFilePath: "server.crt",
+			TLSKeyFilePath:  "server.key",
 		},
 		Storer: StorerRemoteConfig{
 			GatewayAddr: DefaultStorerGatewayAddr,
@@ -164,6 +170,8 @@ func TestLoadOrInitStorerUsesExistingConfigWithoutReprintingClaimCodes(t *testin
 	if err := SaveStorer(configPath, cfg); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
+	cfg.configDir = tempDir
+	cfg.Storer.TLSCAFilePaths = []string{}
 
 	var output bytes.Buffer
 	loaded, initialized, err := LoadOrInitStorer(configPath, strings.NewReader(""), &output)
@@ -173,7 +181,7 @@ func TestLoadOrInitStorerUsesExistingConfigWithoutReprintingClaimCodes(t *testin
 	if initialized {
 		t.Fatal("expected existing config to skip initialization")
 	}
-	if loaded != cfg {
+	if !reflect.DeepEqual(loaded, cfg) {
 		t.Fatalf("loaded config mismatch: got %+v want %+v", loaded, cfg)
 	}
 	if output.Len() != 0 {
@@ -255,7 +263,9 @@ func TestStorerConfigValidateRejectsDuplicateDiskIDs(t *testing.T) {
 		ClaimCodeRW:     claimCodeRW,
 		ClaimCodeRO:     claimCodeRW,
 		Whole: StorerWholeConfig{
-			ListenAddr: DefaultWholeListenAddr,
+			ListenAddr:      DefaultWholeListenAddr,
+			TLSCertFilePath: "server.crt",
+			TLSKeyFilePath:  "server.key",
 		},
 		Network: DefaultNetworkConfig(),
 	}
@@ -283,7 +293,9 @@ func TestSaveStorerPersistsNetworkCompressionFlag(t *testing.T) {
 		StorageFilePath: "data/network.img",
 		ClaimCodeRW:     claimCodeRW,
 		Whole: StorerWholeConfig{
-			ListenAddr: DefaultWholeListenAddr,
+			ListenAddr:      DefaultWholeListenAddr,
+			TLSCertFilePath: "server.crt",
+			TLSKeyFilePath:  "server.key",
 		},
 		Network: NewNetworkConfig(false),
 	}
@@ -309,7 +321,7 @@ func TestLoadOrInitGatewayCreatesConfigOnFirstRun(t *testing.T) {
 	var output bytes.Buffer
 	cfg, initialized, err := LoadOrInitGateway(
 		configPath,
-		strings.NewReader("127.0.0.1:9737\n127.0.0.1:9837\n"),
+		strings.NewReader("127.0.0.1:9737\n127.0.0.1:9837\nclient.crt\nclient.key\nstorer.crt\nstorer.key\n"),
 		&output,
 	)
 	if err != nil {
@@ -327,6 +339,9 @@ func TestLoadOrInitGatewayCreatesConfigOnFirstRun(t *testing.T) {
 	}
 	if strings.TrimSpace(cfg.Storer.GatewayToken) == "" {
 		t.Fatal("expected generated gateway token")
+	}
+	if got, want := cfg.ResolveTLSPath(cfg.Client.TLSCertFilePath), filepath.Join(tempDir, "client.crt"); got != want {
+		t.Fatalf("initialized gateway TLS path: got %q want %q", got, want)
 	}
 
 	saved, err := os.ReadFile(configPath)
@@ -349,5 +364,107 @@ func TestConfigPathForExecutable(t *testing.T) {
 	want := `C:\runtime\bin\config.toml`
 	if got != want {
 		t.Fatalf("config path mismatch: got %q want %q", got, want)
+	}
+}
+
+func TestGatewayTLSConfigArrayRoundTripAndRelativeResolution(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	cfg := GatewayConfig{
+		Client: GatewayClientConfig{
+			ListenAddr:      DefaultGatewayClientListenAddr,
+			TLSCertFilePath: "certs/client.crt",
+			TLSKeyFilePath:  "certs/client.key",
+		},
+		Storer: GatewayStorerConfig{
+			ListenAddr:      DefaultGatewayStorerListenAddr,
+			GatewayToken:    "gateway-token",
+			TLSCertFilePath: "certs/storer.crt",
+			TLSKeyFilePath:  "certs/storer.key",
+			TLSCAFilePaths:  []string{"ca/one.pem", "ca/two.pem"},
+		},
+	}
+	if err := SaveGateway(path, cfg); err != nil {
+		t.Fatalf("save gateway: %v", err)
+	}
+	loaded, err := LoadGateway(path)
+	if err != nil {
+		t.Fatalf("load gateway: %v", err)
+	}
+	if !reflect.DeepEqual(loaded.Storer.TLSCAFilePaths, cfg.Storer.TLSCAFilePaths) {
+		t.Fatalf("CA paths mismatch: got %v want %v", loaded.Storer.TLSCAFilePaths, cfg.Storer.TLSCAFilePaths)
+	}
+	want := filepath.Join(dir, "ca", "one.pem")
+	if got := loaded.ResolveTLSPath(loaded.Storer.TLSCAFilePaths[0]); got != want {
+		t.Fatalf("resolved CA path: got %q want %q", got, want)
+	}
+	if loaded.Storer.TLSCAFilePaths[0] != "ca/one.pem" {
+		t.Fatalf("raw CA path was mutated: %q", loaded.Storer.TLSCAFilePaths[0])
+	}
+}
+
+func TestLoadGatewayParsesMultilineTLSCAArray(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := `[client]
+listen_addr = "127.0.0.1:9736"
+tls_cert_file_path = "client.crt"
+tls_key_file_path = "client.key"
+
+[storer]
+listen_addr = "127.0.0.1:9836"
+gateway_token = "token"
+tls_cert_file_path = "storer.crt"
+tls_key_file_path = "storer.key"
+tls_ca_file_paths = [
+  "one.pem",
+  "two.pem", # accepted TOML comment
+]
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadGateway(path)
+	if err != nil {
+		t.Fatalf("load gateway: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.Storer.TLSCAFilePaths, []string{"one.pem", "two.pem"}) {
+		t.Fatalf("unexpected CA paths: %v", cfg.Storer.TLSCAFilePaths)
+	}
+}
+
+func TestRejectsCAConfigurationOnClientFacingSections(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	gatewayPath := filepath.Join(dir, "gateway.toml")
+	gatewayContent := `[client]
+tls_ca_file_paths = []
+[storer]
+gateway_token = "token"
+`
+	if err := os.WriteFile(gatewayPath, []byte(gatewayContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadGateway(gatewayPath); err == nil || !strings.Contains(err.Error(), "client.tls_ca_file_paths") {
+		t.Fatalf("expected gateway client CA rejection, got %v", err)
+	}
+
+	storerPath := filepath.Join(dir, "storer.toml")
+	claimCode, err := auth.GenerateClaimCode(DefaultClaimSecretLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storerContent := `role = "whole"
+storage_file_path = "disk.img"
+claim_code_rw = "` + claimCode + `"
+[whole]
+tls_ca_file_paths = []
+`
+	if err := os.WriteFile(storerPath, []byte(storerContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadStorer(storerPath); err == nil || !strings.Contains(err.Error(), "whole.tls_ca_file_paths") {
+		t.Fatalf("expected whole CA rejection, got %v", err)
 	}
 }

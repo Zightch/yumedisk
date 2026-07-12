@@ -14,8 +14,7 @@ import (
 )
 
 const (
-	gatewayDialTimeout    = 5 * time.Second
-	helloBootstrapTimeout = 5 * time.Second
+	gatewayDialTimeout = 5 * time.Second
 )
 
 type LinkRuntime struct {
@@ -24,6 +23,7 @@ type LinkRuntime struct {
 	sessions         *session.Service
 	heartbeatTimeout time.Duration
 	dataPlaneConfig  proto.DataPlaneConfig
+	tlsRuntime       *bootstrap.ClientTLSRuntime
 
 	activeRuntimeMu sync.RWMutex
 	activeRuntime   *transport.Runtime
@@ -34,6 +34,7 @@ func NewLinkRuntime(
 	registerInfo RegisterInfo,
 	sessions *session.Service,
 	heartbeatTimeout time.Duration,
+	tlsRuntime *bootstrap.ClientTLSRuntime,
 	dataPlaneConfig ...proto.DataPlaneConfig,
 ) (*LinkRuntime, error) {
 	if gatewayAddr == "" {
@@ -41,6 +42,9 @@ func NewLinkRuntime(
 	}
 	if sessions == nil {
 		return nil, fmt.Errorf("gateway link runtime requires session service")
+	}
+	if tlsRuntime == nil {
+		return nil, fmt.Errorf("gateway link runtime requires tls runtime")
 	}
 	config := proto.DefaultDataPlaneConfig()
 	if len(dataPlaneConfig) > 0 {
@@ -53,6 +57,7 @@ func NewLinkRuntime(
 		sessions:         sessions,
 		heartbeatTimeout: heartbeatTimeout,
 		dataPlaneConfig:  config,
+		tlsRuntime:       tlsRuntime,
 	}, nil
 }
 
@@ -81,12 +86,14 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 		}
 	}()
 
-	if err := runHelloBootstrap(conn); err != nil {
+	secureConn, err := r.tlsRuntime.Connect(ctx, conn)
+	if err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
-		return err
+		return newBootstrapFatalError(err)
 	}
+	conn = secureConn
 	if err := r.registerClient.Register(conn); err != nil {
 		if ctx.Err() != nil {
 			return nil
@@ -153,16 +160,4 @@ func (r *LinkRuntime) setActiveRuntime(runtime *transport.Runtime) {
 	r.activeRuntimeMu.Lock()
 	r.activeRuntime = runtime
 	r.activeRuntimeMu.Unlock()
-}
-
-func runHelloBootstrap(conn net.Conn) error {
-	if err := conn.SetDeadline(time.Now().Add(helloBootstrapTimeout)); err != nil {
-		return fmt.Errorf("set hello bootstrap deadline: %w", err)
-	}
-	defer conn.SetDeadline(time.Time{})
-
-	if _, err := bootstrap.ConnectClient(conn); err != nil {
-		return newBootstrapFatalError(fmt.Errorf("hello bootstrap failed: %w", err))
-	}
-	return nil
 }

@@ -30,19 +30,11 @@ type wholeClientConnection struct {
 	runtime *transport.Runtime
 }
 
-func NewWholeRuntime(cfg config.StorerConfig, core *Core) (*WholeRuntime, error) {
-	return nil, errors.New("whole client tls runtime is required")
-}
-
-func NewWholeRuntimeWithClientTLS(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.ServerTLSRuntime) (*WholeRuntime, error) {
+func NewWholeRuntime(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.ServerTLSRuntime) (*WholeRuntime, error) {
 	if clientTLS == nil {
 		return nil, errors.New("whole client tls runtime is required")
 	}
 	return newWholeRuntime(cfg, core, clientTLS)
-}
-
-func NewWholeRuntimeWithoutClientTLSForTest(cfg config.StorerConfig, core *Core) (*WholeRuntime, error) {
-	return newWholeRuntime(cfg, core, nil)
 }
 
 func newWholeRuntime(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.ServerTLSRuntime) (*WholeRuntime, error) {

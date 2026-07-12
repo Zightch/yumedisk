@@ -3,22 +3,16 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"log"
 	"os"
 	"os/signal"
 	"syscall"
 
-	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/storer"
 )
 
 func main() {
-	tlsCert := flag.String("tls-cert", "", "TLS server certificate PEM file (whole role)")
-	tlsKey := flag.String("tls-key", "", "TLS server private key PEM file (whole role)")
-	flag.Parse()
-
 	configPath, err := config.ExecutableConfigPath()
 	if err != nil {
 		log.Fatalf("resolve config path: %v", err)
@@ -42,14 +36,7 @@ func main() {
 		diskIDRO = value
 	}
 
-	var tlsRuntime *bootstrap.ServerTLSRuntime
-	if cfg.Role == config.StorerRoleWhole {
-		tlsRuntime, err = bootstrap.LoadServerTLSRuntime(*tlsCert, *tlsKey)
-		if err != nil {
-			log.Fatalf("load client TLS runtime: %v", err)
-		}
-	}
-	runtime, err := storer.NewRoleRuntimeWithClientTLS(cfg, tlsRuntime)
+	runtime, err := storer.NewRoleRuntime(cfg)
 	if err != nil {
 		log.Fatalf("create runtime: %v", err)
 	}

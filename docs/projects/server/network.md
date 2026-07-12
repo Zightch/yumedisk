@@ -217,12 +217,13 @@ client SessionDescribe(gateway_session_id)
 `docs/protocols/network` 只定义 `Hello` 的 payload 是 bootstrap 负载。当前 server 实现口径固定为：
 
 - `HelloRequest` body 为空
-- client-facing `HelloResponse.server_capabilities` 固定包含 `tls: true\r\n`
+- client-facing 与 gateway-storer 的 `HelloResponse.server_capabilities` 都固定包含 `tls: true\r\n`
 - capability payload 必须是严格 UTF-8 的 `key: value\r\n` 文本
 - `gateway` 和 `whole` 在 Hello 后、transport 前完成单向 TLS；最低 TLS 1.2，同时允许 TLS 1.3
-- server 通过进程运行参数 `--tls-cert` 与 `--tls-key` 接收 PEM 证书和私钥，启动时加载失败则直接退出
-- server 不请求客户端证书，当前不做 mTLS
-- gateway-storer profile 仍返回空 capability 并直接进入明文 transport，本阶段不改变该链路
+- TLS 文件路径只来自可执行文件同目录的 `config.toml`；相对路径按该配置文件目录解析，启动时加载失败则直接退出
+- gateway `[client]` 与 storer `[whole]` 固定不请求客户端证书
+- gateway `[storer].tls_ca_file_paths` 为空时使用单向 TLS；非空时只用这些配置 CA 验证 storer 客户端证书并启用 mTLS
+- storer `[storer]` 固定从系统 CA 池开始，再追加 `tls_ca_file_paths`；可选 cert/key 作为 mTLS 客户端身份
 
 这只是当前项目 payload 选择，不是 `docs/protocols/network` 的硬编码约束。
 
@@ -292,6 +293,7 @@ gateway 当前实现策略为：
 ```text
 TCP
   -> Hello/bootstrap
+  -> TLS
   -> transport
   -> StorerRegister
   -> SessionOpen / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice

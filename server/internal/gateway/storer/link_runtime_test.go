@@ -3,13 +3,10 @@ package storer
 import (
 	"bytes"
 	"context"
-	"errors"
-	"io"
 	"net"
 	"testing"
 	"time"
 
-	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/transport"
 )
@@ -27,7 +24,6 @@ func TestLinkRuntimeRejectsWrongGatewayToken(t *testing.T) {
 		done <- runtime.Serve(context.Background())
 	}()
 
-	mustHelloBootstrap(t, clientConn)
 	registerAndExpectStatus(t, clientConn, "wrong-token", "DISK000000000001", proto.StatusAuthFailed)
 	_ = clientConn.Close()
 	_ = serverConn.Close()
@@ -50,7 +46,6 @@ func TestLinkRuntimeRejectsDuplicateDiskOnDifferentConnection(t *testing.T) {
 		doneOne <- runtimeOne.Serve(context.Background())
 	}()
 
-	mustHelloBootstrap(t, clientConnOne)
 	registerAndExpectStatus(t, clientConnOne, gatewayToken, diskID, proto.StatusOK)
 
 	serverConnTwo, clientConnTwo := net.Pipe()
@@ -62,7 +57,6 @@ func TestLinkRuntimeRejectsDuplicateDiskOnDifferentConnection(t *testing.T) {
 		doneTwo <- runtimeTwo.Serve(context.Background())
 	}()
 
-	mustHelloBootstrap(t, clientConnTwo)
 	registerAndExpectStatus(t, clientConnTwo, gatewayToken, diskID, proto.StatusInvalidRequest)
 
 	_ = clientConnTwo.Close()
@@ -87,7 +81,6 @@ func TestLinkRuntimeRejectsWrongPhaseRequests(t *testing.T) {
 		done <- runtime.Serve(context.Background())
 	}()
 
-	mustHelloBootstrap(t, clientConn)
 	heartbeatReq := make([]byte, proto.HeaderSize+proto.LinkHeartbeatBodySize)
 	proto.EncodeHeader(proto.Header{
 		ProtocolVersion: proto.ProtocolVersion,
@@ -134,7 +127,6 @@ func TestLinkRuntimeForwardsSessionCloseNotice(t *testing.T) {
 		done <- runtime.Serve(context.Background())
 	}()
 
-	mustHelloBootstrap(t, clientConn)
 	registerAndExpectStatus(t, clientConn, "expected-token", "DISK000000000001", proto.StatusOK)
 
 	closeBody := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonGatewayShutdown)
@@ -155,40 +147,6 @@ func TestLinkRuntimeForwardsSessionCloseNotice(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for close notice forwarding")
-	}
-
-	_ = clientConn.Close()
-	_ = serverConn.Close()
-	<-done
-}
-
-func TestLinkRuntimeRejectsInvalidHello(t *testing.T) {
-	t.Parallel()
-
-	serverConn, clientConn := net.Pipe()
-	defer clientConn.Close()
-	defer serverConn.Close()
-
-	runtime := newLinkRuntime(13, serverConn, NewRegistry(), "expected-token", time.Hour, time.Hour)
-	done := make(chan error, 1)
-	go func() {
-		done <- runtime.Serve(context.Background())
-	}()
-
-	invalidHello := make([]byte, 12)
-	copy(invalidHello, []byte("BADHELLO!!!!"))
-	if _, err := clientConn.Write(invalidHello); err != nil {
-		t.Fatalf("write invalid hello: %v", err)
-	}
-
-	buffer := make([]byte, 1)
-	_, err := clientConn.Read(buffer)
-	if err == nil {
-		t.Fatal("expected invalid hello to fail")
-	}
-	var netErr net.Error
-	if !errors.As(err, &netErr) && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) {
-		t.Fatalf("unexpected invalid hello failure: %v", err)
 	}
 
 	_ = clientConn.Close()
@@ -234,14 +192,6 @@ func mustParseStorerHeader(t *testing.T, payload []byte) proto.Header {
 		t.Fatalf("parse header: %v", err)
 	}
 	return header
-}
-
-func mustHelloBootstrap(t *testing.T, conn net.Conn) {
-	t.Helper()
-
-	if _, err := bootstrap.ConnectClient(conn); err != nil {
-		t.Fatalf("hello bootstrap: %v", err)
-	}
 }
 
 type routeCloseRecorder struct {

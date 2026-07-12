@@ -23,7 +23,7 @@ storer ----主动连接----> gateway
 
 gateway 是 TLS server，`role=storer` 的 storer 是 TLS client。`role=whole` 不经过外部 gateway-storer 网络链路。
 
-## 2. 当前事实
+## 2. 实现前基线
 
 当前 gateway-storer 顺序为：
 
@@ -573,6 +573,27 @@ plaintext HelloRequest
 
 ## 11. 远程验收用例
 
+VM 大联调使用三个独立端口并抓取完整 loopback 流量：
+
+| 链路 | 端口 | 服务端身份 | 客户端信任/身份 | 预期 |
+| --- | --- | --- | --- | --- |
+| client -> gateway | `9736` | 系统信任的 `test.staticplant.top` | rustls 系统 CA | Hello、单向 TLS、业务读写成功 |
+| gateway -> storer | `9836` | 私有 CA 签发的 `test.staticplant.top` | storer 系统 CA + 私有 CA；按用例提供 client cert | 单向 TLS 与 mTLS 均成功 |
+| client -> whole | `9936` | 系统信任的 `test.staticplant.top` | rustls 系统 CA | Hello、单向 TLS、业务读写成功 |
+
+一次完整抓包覆盖 `tcp port 9736 or tcp port 9836 or tcp port 9936`，并分别保存过滤后的三条链路证据。自签材料由本机 OpenSSL 产生在仓库忽略的 `tmp` 目录，通过 `http://192.168.86.1/` 上传 VM，不进入 Git。
+
+故障矩阵：
+
+| 用例 | 变更 | 预期边界 |
+| --- | --- | --- |
+| client-facing 不可信服务端 | gateway/whole 改用未加入 Windows 系统池的自签证书 | rust client 在 TLS 校验失败，无业务帧 |
+| gateway-storer 名称不匹配 | storer 用 `127.0.0.1:9836` 连接仅含 DNS SAN 的证书 | storer bootstrap fatal，不发送明文 register |
+| gateway-storer 不可信服务端 | 不向 storer 的 `tls_ca_file_paths` 添加私有 CA | storer bootstrap fatal |
+| mTLS 缺客户端身份 | gateway 配置 client CA，storer 不配置 cert/key | gateway 在 TLS 阶段拒绝 |
+| mTLS 客户端身份不受信任 | storer 使用另一私有 CA 签发的 client cert | gateway 在 TLS 阶段拒绝 |
+| mTLS 正确身份 | gateway 配置 client CA，storer 使用对应 ClientAuth cert/key | TLS、register、数据面成功 |
+
 ### 用例 1：完整双段 TLS
 
 rust-cli 通过 client-facing TLS 连接 gateway，gateway 通过 gateway-storer TLS 转发到 storer，完成 auth、open、describe、read、write/readback、heartbeat 和 close。
@@ -598,6 +619,46 @@ TLS register 成功后断开 route，确认 route/session 收束；gateway 恢�
 gateway `[storer]` 配置 client CA，storer `[storer]` 配置由该 CA 签发且具备 ClientAuth 用途的 cert/key，确认 mTLS、register 和数据面成功；随后分别验证无客户端证书和不受信任客户端证书均在 TLS 阶段失败。
 
 ## 12. 完成标准
+
+### 2026-07-12 验收记录
+
+本轮已在 `vm_win11` 完成实现验收：
+
+- rust-cli 使用 Windows 系统 CA 成功挂载 `test.staticplant.top:9736` 的 gateway 路由盘和 `test.staticplant.top:9936` 的 whole 盘，两者均完成 Auth、Open、Describe，状态为 `online=true`。
+- gateway-storer 使用本机 OpenSSL 生成的 DNS-only 服务端证书和私有 CA：mTLS 正确客户端身份注册成功；gateway 清空 client CA、storer 清空 client cert/key 后，单向 TLS 注册同样成功。
+- mTLS 缺客户端证书时 gateway 报 `client didn't provide a certificate`；使用 rogue CA 签发身份时，客户端证书选择因 issuer 不匹配而不发送，gateway 同样在 TLS 阶段拒绝。
+- storer 改用 `127.0.0.1:9836` 连接 DNS-only 证书时报 `doesn't contain any IP SANs`。
+- storer 去掉追加私有 CA 后报 `certificate signed by unknown authority`。
+- gateway client-facing 改用未加入 Windows 系统池的私有证书后，rustls 报 `UnknownIssuer`；显式设置 `require_tls=false` 仍然报同一 TLS 校验错误，确认 server 声明 TLS 时不会降级。
+- Go 全量测试 `go test ./... -count=1 -timeout=120s` 通过，包含 TLS 下 register、heartbeat、session 和数据面读写集成测试。
+
+Npcap loopback 完整抓包：
+
+```text
+C:\Users\0\Desktop\storer-tls-joint\captures\all-three-links.pcapng
+SHA256 8ed34e848ec61b7cab872b4c830d8b1d38a2bae0ec52eef5366405e0d93a0ce3
+2611 packets, 288992 bytes
+```
+
+分链路文件：
+
+```text
+client-gateway.pcapng   82888 bytes
+gateway-storer.pcapng  117448 bytes
+client-whole.pcapng    89416 bytes
+```
+
+包级统计：
+
+| 端口 | Hello magic | `tls: true` | ClientHello | ServerHello |
+| --- | ---: | ---: | ---: | ---: |
+| `9736` | 6 | 3 | 3 | 3 |
+| `9836` | 14 | 7 | 7 | 7 |
+| `9936` | 2 | 1 | 1 | 1 |
+
+gateway-storer 首条成功 stream 的顺序为：12-byte HelloRequest、12-byte HelloResponse header、11-byte `tls: true\r\n`、TLS ClientHello（SNI `test.staticplant.top`）、TLS 1.3 ServerHello、加密 Application Data。全包搜索 `joint-gateway-token` 的明文帧数为 `0`。
+
+### 完成项
 
 - gateway-storer 只有 `Hello -> TLS -> transport -> StorerRegister` 一条正式路径。
 - storer 使用系统 CA、配置追加 CA 和 endpoint identity 验证 gateway。

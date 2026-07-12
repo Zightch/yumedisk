@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"yumedisk/server/internal/auth"
-	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/transport"
@@ -24,7 +23,7 @@ func TestStorerRuntimeRegistersRWOnlyWhenRODisabled(t *testing.T) {
 	listener := mustListenTCP(t, gatewayAddr)
 	defer listener.Close()
 
-	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(config.StorerConfig{
+	runtime, err := newRoleRuntimeForTest(t, config.StorerConfig{
 		Role:            config.StorerRoleStorer,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     rwMaterial.ClaimCode,
@@ -82,7 +81,7 @@ func TestStorerRuntimeRegistersRWAndROWithIndependentMetadata(t *testing.T) {
 	listener := mustListenTCP(t, gatewayAddr)
 	defer listener.Close()
 
-	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(config.StorerConfig{
+	runtime, err := newRoleRuntimeForTest(t, config.StorerConfig{
 		Role:            config.StorerRoleStorer,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     rwMaterial.ClaimCode,
@@ -142,7 +141,7 @@ func TestStorerRuntimeReconnectsOnlyDroppedLinkAndKeepsPeerAlive(t *testing.T) {
 	listener := mustListenTCP(t, gatewayAddr)
 	defer listener.Close()
 
-	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(config.StorerConfig{
+	runtime, err := newRoleRuntimeForTest(t, config.StorerConfig{
 		Role:            config.StorerRoleStorer,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     rwMaterial.ClaimCode,
@@ -228,7 +227,7 @@ func TestStorerRuntimeReconnectLogsStayQuietAcrossRepeatedFailures(t *testing.T)
 	rawPath, rwMaterial := newRuntimeDisk(t)
 	gatewayAddr := reserveLocalAddr(t)
 
-	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(config.StorerConfig{
+	runtime, err := newRoleRuntimeForTest(t, config.StorerConfig{
 		Role:            config.StorerRoleStorer,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     rwMaterial.ClaimCode,
@@ -344,10 +343,7 @@ func acceptRegisteredConnection(t *testing.T, listener net.Listener) registerEve
 	if err != nil {
 		t.Fatalf("accept link connection: %v", err)
 	}
-	if err := bootstrap.AcceptClient(conn); err != nil {
-		conn.Close()
-		t.Fatalf("accept hello bootstrap: %v", err)
-	}
+	conn = acceptTestGatewayTLS(t, conn)
 
 	buffer := make([]byte, transport.MaxPayloadSize)
 	payload, err := transport.ReadFrameInto(conn, buffer)

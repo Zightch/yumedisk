@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"yumedisk/server/internal/auth"
-	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/transport"
@@ -29,7 +28,7 @@ func TestWholeRuntimeMinimalClosure(t *testing.T) {
 		Storer:          config.StorerRemoteConfig{GatewayAddr: config.DefaultStorerGatewayAddr},
 	}
 
-	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(cfg)
+	runtime, err := newRoleRuntimeForTest(t, cfg)
 	if err != nil {
 		t.Fatalf("new runtime: %v", err)
 	}
@@ -49,7 +48,7 @@ func TestWholeRuntimeMinimalClosure(t *testing.T) {
 		t.Fatalf("dial server: %v", err)
 	}
 	defer conn.Close()
-	mustHello(t, conn)
+	conn = mustHello(t, conn)
 
 	requestID := uint64(1)
 	authID := authenticateConnection(t, conn, material, &requestID)
@@ -133,7 +132,7 @@ func TestWholeRuntimeCloseNoticeAcceptsNonNormalReason(t *testing.T) {
 		Storer:          config.StorerRemoteConfig{GatewayAddr: config.DefaultStorerGatewayAddr},
 	}
 
-	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(cfg)
+	runtime, err := newRoleRuntimeForTest(t, cfg)
 	if err != nil {
 		t.Fatalf("new runtime: %v", err)
 	}
@@ -153,7 +152,7 @@ func TestWholeRuntimeCloseNoticeAcceptsNonNormalReason(t *testing.T) {
 		t.Fatalf("dial server: %v", err)
 	}
 	defer conn.Close()
-	mustHello(t, conn)
+	conn = mustHello(t, conn)
 
 	requestID := uint64(1)
 	authID := authenticateConnection(t, conn, material, &requestID)
@@ -206,7 +205,7 @@ func TestWholeRuntimeSecondClientOpenIsRejectedButAuthIDStaysValid(t *testing.T)
 		Storer:          config.StorerRemoteConfig{GatewayAddr: config.DefaultStorerGatewayAddr},
 	}
 
-	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(cfg)
+	runtime, err := newRoleRuntimeForTest(t, cfg)
 	if err != nil {
 		t.Fatalf("new runtime: %v", err)
 	}
@@ -226,7 +225,7 @@ func TestWholeRuntimeSecondClientOpenIsRejectedButAuthIDStaysValid(t *testing.T)
 		t.Fatalf("dial first client: %v", err)
 	}
 	defer connOne.Close()
-	mustHello(t, connOne)
+	connOne = mustHello(t, connOne)
 
 	requestIDOne := uint64(1)
 	authIDOne := authenticateConnection(t, connOne, material, &requestIDOne)
@@ -241,7 +240,7 @@ func TestWholeRuntimeSecondClientOpenIsRejectedButAuthIDStaysValid(t *testing.T)
 		t.Fatalf("dial second client: %v", err)
 	}
 	defer connTwo.Close()
-	mustHello(t, connTwo)
+	connTwo = mustHello(t, connTwo)
 
 	requestIDTwo := uint64(1)
 	authIDTwo := authenticateConnection(t, connTwo, material, &requestIDTwo)
@@ -322,7 +321,7 @@ func TestWholeRuntimeSupportsRWAndROSessionsTogether(t *testing.T) {
 		Storer:          config.StorerRemoteConfig{GatewayAddr: config.DefaultStorerGatewayAddr},
 	}
 
-	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(cfg)
+	runtime, err := newRoleRuntimeForTest(t, cfg)
 	if err != nil {
 		t.Fatalf("new runtime: %v", err)
 	}
@@ -342,7 +341,7 @@ func TestWholeRuntimeSupportsRWAndROSessionsTogether(t *testing.T) {
 		t.Fatalf("dial rw client: %v", err)
 	}
 	defer rwConn.Close()
-	mustHello(t, rwConn)
+	rwConn = mustHello(t, rwConn)
 	rwRequestID := uint64(1)
 	rwAuthID := authenticateConnection(t, rwConn, rwMaterial, &rwRequestID)
 	rwOpenResp := mustRoundTrip(t, rwConn, buildRequest(proto.OpSessionOpen, rwRequestID, 0, proto.BuildSessionOpenRequestBody(rwAuthID)))
@@ -358,7 +357,7 @@ func TestWholeRuntimeSupportsRWAndROSessionsTogether(t *testing.T) {
 		t.Fatalf("dial ro client one: %v", err)
 	}
 	defer roConnOne.Close()
-	mustHello(t, roConnOne)
+	roConnOne = mustHello(t, roConnOne)
 	roRequestIDOne := uint64(1)
 	roAuthIDOne := authenticateConnection(t, roConnOne, roMaterial, &roRequestIDOne)
 	roOpenRespOne := mustRoundTrip(t, roConnOne, buildRequest(proto.OpSessionOpen, roRequestIDOne, 0, proto.BuildSessionOpenRequestBody(roAuthIDOne)))
@@ -374,7 +373,7 @@ func TestWholeRuntimeSupportsRWAndROSessionsTogether(t *testing.T) {
 		t.Fatalf("dial ro client two: %v", err)
 	}
 	defer roConnTwo.Close()
-	mustHello(t, roConnTwo)
+	roConnTwo = mustHello(t, roConnTwo)
 	roRequestIDTwo := uint64(1)
 	roAuthIDTwo := authenticateConnection(t, roConnTwo, roMaterial, &roRequestIDTwo)
 	roOpenRespTwo := mustRoundTrip(t, roConnTwo, buildRequest(proto.OpSessionOpen, roRequestIDTwo, 0, proto.BuildSessionOpenRequestBody(roAuthIDTwo)))
@@ -459,7 +458,7 @@ func TestWholeRuntimeSupportsRWAndROSessionsTogether(t *testing.T) {
 		t.Fatalf("dial second rw client: %v", err)
 	}
 	defer rwConnTwo.Close()
-	mustHello(t, rwConnTwo)
+	rwConnTwo = mustHello(t, rwConnTwo)
 	rwRequestIDTwo := uint64(1)
 	rwAuthIDTwo := authenticateConnection(t, rwConnTwo, rwMaterial, &rwRequestIDTwo)
 	rwOpenRespTwo := mustRoundTrip(t, rwConnTwo, buildRequest(proto.OpSessionOpen, rwRequestIDTwo, 0, proto.BuildSessionOpenRequestBody(rwAuthIDTwo)))
@@ -501,7 +500,7 @@ func TestStorerRuntimeServesDataPlaneWithoutClientAuth(t *testing.T) {
 	}
 	defer listener.Close()
 
-	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(cfg)
+	runtime, err := newRoleRuntimeForTest(t, cfg)
 	if err != nil {
 		t.Fatalf("new runtime: %v", err)
 	}
@@ -520,9 +519,7 @@ func TestStorerRuntimeServesDataPlaneWithoutClientAuth(t *testing.T) {
 		t.Fatalf("accept storer runtime: %v", err)
 	}
 	defer conn.Close()
-	if err := bootstrap.AcceptClient(conn); err != nil {
-		t.Fatalf("accept storer hello bootstrap: %v", err)
-	}
+	conn = acceptTestGatewayTLS(t, conn)
 
 	registerReq := mustReadFrame(t, conn)
 	registerHeader := mustParseHeader(t, registerReq)
@@ -717,14 +714,7 @@ func buildNotice(opCode uint8, sessionID uint64, body []byte) []byte {
 	return proto.BuildNotice(opCode, sessionID, body)
 }
 
-func mustHello(t *testing.T, conn net.Conn) {
+func mustHello(t *testing.T, conn net.Conn) net.Conn {
 	t.Helper()
-
-	response, err := bootstrap.ConnectClient(conn)
-	if err != nil {
-		t.Fatalf("hello bootstrap: %v", err)
-	}
-	if len(response.ServerCapabilities) != 0 {
-		t.Fatalf("expected empty server capabilities, got %d bytes", len(response.ServerCapabilities))
-	}
+	return connectTestClientTLS(t, conn)
 }

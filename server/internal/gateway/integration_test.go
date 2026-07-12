@@ -11,9 +11,7 @@ import (
 	"time"
 
 	"yumedisk/server/internal/auth"
-	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
-	"yumedisk/server/internal/gateway"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/storer"
 	"yumedisk/server/internal/transport"
@@ -41,7 +39,7 @@ func TestGatewayAndStorerMinimalClosure(t *testing.T) {
 	storerListenAddr := reserveGatewayAddr(t)
 	gatewayToken := "dev-gateway-token"
 
-	gatewayRuntime, err := gateway.NewRuntimeWithoutClientTLSForTest(config.GatewayConfig{
+	gatewayRuntime, storerTLS, err := newGatewayRuntimeForIntegration(t, config.GatewayConfig{
 		Client: config.GatewayClientConfig{ListenAddr: clientAddr},
 		Storer: config.GatewayStorerConfig{
 			ListenAddr:   storerListenAddr,
@@ -52,7 +50,7 @@ func TestGatewayAndStorerMinimalClosure(t *testing.T) {
 		t.Fatalf("new gateway runtime: %v", err)
 	}
 
-	storerRuntime, err := storer.NewRoleRuntime(config.StorerConfig{
+	storerRuntime, err := storer.NewRoleRuntimeForTest(config.StorerConfig{
 		Role:            config.StorerRoleStorer,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     claimCode,
@@ -61,7 +59,7 @@ func TestGatewayAndStorerMinimalClosure(t *testing.T) {
 			GatewayAddr:  storerListenAddr,
 			GatewayToken: gatewayToken,
 		},
-	})
+	}, nil, storerTLS)
 	if err != nil {
 		t.Fatalf("new storer runtime: %v", err)
 	}
@@ -87,7 +85,7 @@ func TestGatewayAndStorerMinimalClosure(t *testing.T) {
 		t.Fatalf("dial gateway: %v", err)
 	}
 	defer conn.Close()
-	mustGatewayHello(t, conn)
+	conn = mustGatewayHello(t, conn)
 
 	requestID := uint64(1)
 	authID := authenticateGatewayConnection(t, conn, material, &requestID)
@@ -208,7 +206,7 @@ func TestGatewayAndStorerSupportsReadOnlyExportDataPlane(t *testing.T) {
 	storerListenAddr := reserveGatewayAddr(t)
 	gatewayToken := "dev-gateway-token"
 
-	gatewayRuntime, err := gateway.NewRuntimeWithoutClientTLSForTest(config.GatewayConfig{
+	gatewayRuntime, storerTLS, err := newGatewayRuntimeForIntegration(t, config.GatewayConfig{
 		Client: config.GatewayClientConfig{ListenAddr: clientAddr},
 		Storer: config.GatewayStorerConfig{
 			ListenAddr:   storerListenAddr,
@@ -219,7 +217,7 @@ func TestGatewayAndStorerSupportsReadOnlyExportDataPlane(t *testing.T) {
 		t.Fatalf("new gateway runtime: %v", err)
 	}
 
-	storerRuntime, err := storer.NewRoleRuntime(config.StorerConfig{
+	storerRuntime, err := storer.NewRoleRuntimeForTest(config.StorerConfig{
 		Role:            config.StorerRoleStorer,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     rwClaimCode,
@@ -229,7 +227,7 @@ func TestGatewayAndStorerSupportsReadOnlyExportDataPlane(t *testing.T) {
 			GatewayAddr:  storerListenAddr,
 			GatewayToken: gatewayToken,
 		},
-	})
+	}, nil, storerTLS)
 	if err != nil {
 		t.Fatalf("new storer runtime: %v", err)
 	}
@@ -255,7 +253,7 @@ func TestGatewayAndStorerSupportsReadOnlyExportDataPlane(t *testing.T) {
 		t.Fatalf("dial gateway rw: %v", err)
 	}
 	defer rwConn.Close()
-	mustGatewayHello(t, rwConn)
+	rwConn = mustGatewayHello(t, rwConn)
 
 	rwRequestID := uint64(1)
 	rwAuthID := authenticateGatewayConnection(t, rwConn, rwMaterial, &rwRequestID)
@@ -291,7 +289,7 @@ func TestGatewayAndStorerSupportsReadOnlyExportDataPlane(t *testing.T) {
 		t.Fatalf("dial gateway ro: %v", err)
 	}
 	defer roConn.Close()
-	mustGatewayHello(t, roConn)
+	roConn = mustGatewayHello(t, roConn)
 
 	roRequestID := uint64(1)
 	roAuthID := authenticateGatewayConnection(t, roConn, roMaterial, &roRequestID)
@@ -506,14 +504,7 @@ func buildGatewayNotice(opCode uint8, sessionID uint64, body []byte) []byte {
 	return proto.BuildNotice(opCode, sessionID, body)
 }
 
-func mustGatewayHello(t *testing.T, conn net.Conn) {
+func mustGatewayHello(t *testing.T, conn net.Conn) net.Conn {
 	t.Helper()
-
-	response, err := bootstrap.ConnectClient(conn)
-	if err != nil {
-		t.Fatalf("hello bootstrap: %v", err)
-	}
-	if len(response.ServerCapabilities) != 0 {
-		t.Fatalf("expected empty server capabilities, got %d bytes", len(response.ServerCapabilities))
-	}
+	return connectGatewayIntegrationTLS(t, conn)
 }

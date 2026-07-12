@@ -102,7 +102,9 @@ TCP
 - `Hello` 只负责连接级 bootstrap，不承载 route 注册语义
 - bootstrap 成功后才进入 framed transport
 - transport 上的第一笔业务消息固定是 `StorerRegister`
-- 当前 gateway-storer profile 不声明 TLS，仍在 Hello 后直接进入 transport
+- gateway 固定声明 `tls: true`，storer 未收到该 capability 时连接失败
+- storer 使用系统 CA 加部署配置的 CA 验证 gateway，并使用 `gateway_addr` 的 host 做 endpoint identity 校验
+- gateway 是否要求客户端证书由 storer-facing listener 的 CA 配置决定；TLS 失败不允许降级为明文注册
 
 ## Framed Transport
 

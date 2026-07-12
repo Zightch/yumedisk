@@ -26,7 +26,7 @@ func TestNewRoleRuntimeBuildsWholeRuntimeOnTopOfCore(t *testing.T) {
 		t.Fatalf("generate claim code: %v", err)
 	}
 
-	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(config.StorerConfig{
+	runtime, err := newRoleRuntimeForTest(t, config.StorerConfig{
 		Role:            config.StorerRoleWhole,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     claimCode,
@@ -67,7 +67,7 @@ func TestNewRoleRuntimeBuildsStorerRuntimeOnTopOfCore(t *testing.T) {
 		t.Fatalf("generate claim code: %v", err)
 	}
 
-	runtime, err := NewRoleRuntimeWithoutClientTLSForTest(config.StorerConfig{
+	runtime, err := newRoleRuntimeForTest(t, config.StorerConfig{
 		Role:            config.StorerRoleStorer,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     claimCode,

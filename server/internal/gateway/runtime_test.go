@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 )
 
@@ -24,10 +23,7 @@ func TestGatewayRuntimeListensOnClientAndStorerPorts(t *testing.T) {
 		},
 	}
 
-	runtime, err := NewRuntimeWithoutClientTLSForTest(cfg)
-	if err != nil {
-		t.Fatalf("new gateway runtime: %v", err)
-	}
+	runtime, clientTLS := newGatewayRuntimeForTest(t, cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -44,9 +40,7 @@ func TestGatewayRuntimeListensOnClientAndStorerPorts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial client listener: %v", err)
 	}
-	if _, err := bootstrap.ConnectClient(clientConn); err != nil {
-		t.Fatalf("client hello: %v", err)
-	}
+	clientConn = connectGatewayTestTLS(t, clientTLS, clientConn)
 	_ = clientConn.Close()
 
 	storerConn, err := net.Dial("tcp", cfg.Storer.ListenAddr)

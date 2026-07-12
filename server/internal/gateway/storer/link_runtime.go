@@ -49,12 +49,16 @@ func ServeListener(
 	gatewayToken string,
 	heartbeatInterval time.Duration,
 	heartbeatTimeout time.Duration,
+	tlsRuntime *bootstrap.ServerTLSRuntime,
 ) error {
 	if nextConnectionID == nil {
 		return fmt.Errorf("storer listener requires connection id allocator")
 	}
 	if registry == nil {
 		return fmt.Errorf("storer listener requires route registry")
+	}
+	if tlsRuntime == nil {
+		return fmt.Errorf("storer listener requires tls runtime")
 	}
 
 	for {
@@ -71,37 +75,31 @@ func ServeListener(
 			return fmt.Errorf("accept storer connection: %w", err)
 		}
 
-		runtime := newLinkRuntime(
-			nextConnectionID(),
-			conn,
-			registry,
-			gatewayToken,
-			heartbeatInterval,
-			heartbeatTimeout,
-		)
-		go func() {
+		go func(rawConn net.Conn) {
+			defer rawConn.Close()
+			bootstrapCtx, cancel := context.WithTimeout(ctx, inboundHelloBootstrapTimeout)
+			defer cancel()
+			conn, err := tlsRuntime.Accept(bootstrapCtx, rawConn)
+			if err != nil {
+				if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+					log.Printf("gateway storer bootstrap rejected from %s: %v", rawConn.RemoteAddr(), err)
+				}
+				return
+			}
+			runtime := newLinkRuntime(
+				nextConnectionID(), conn, registry, gatewayToken,
+				heartbeatInterval, heartbeatTimeout,
+			)
 			if err := runtime.Serve(ctx); err != nil && !errors.Is(err, net.ErrClosed) {
 				log.Printf("gateway storer connection %d runtime: %v", runtime.connection.id, err)
 			}
-		}()
+		}(conn)
 	}
 }
 
 func (r *linkRuntime) Serve(ctx context.Context) error {
 	defer r.registry.DisconnectConnection(r.connection.id)
 	defer r.connection.conn.Close()
-
-	if err := acceptHelloBootstrap(r.connection.conn); err != nil {
-		if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-			log.Printf(
-				"gateway storer connection %d bootstrap rejected from %s: %v",
-				r.connection.id,
-				r.connection.conn.RemoteAddr(),
-				err,
-			)
-		}
-		return nil
-	}
 
 	log.Printf("gateway storer connection %d accepted from %s", r.connection.id, r.connection.conn.RemoteAddr())
 	done := make(chan error, 1)
@@ -193,16 +191,4 @@ func (r *linkRuntime) serveFrames() error {
 		}
 		r.connection.handleResponse(header, payload)
 	}
-}
-
-func acceptHelloBootstrap(conn net.Conn) error {
-	if err := conn.SetDeadline(time.Now().Add(inboundHelloBootstrapTimeout)); err != nil {
-		return fmt.Errorf("set hello bootstrap deadline: %w", err)
-	}
-	defer conn.SetDeadline(time.Time{})
-
-	if err := bootstrap.AcceptClient(conn); err != nil {
-		return fmt.Errorf("hello bootstrap failed: %w", err)
-	}
-	return nil
 }

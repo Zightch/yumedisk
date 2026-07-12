@@ -26,6 +26,7 @@ type Runtime struct {
 	clientConnMu sync.RWMutex
 	clientConns  map[uint64]*clientConnection
 	clientTLS    *bootstrap.ServerTLSRuntime
+	storerTLS    *bootstrap.ServerTLSRuntime
 }
 
 type clientConnection struct {
@@ -38,21 +39,44 @@ const (
 )
 
 func NewRuntime(cfg config.GatewayConfig) (*Runtime, error) {
-	return nil, errors.New("gateway client tls runtime is required")
-}
-
-func NewRuntimeWithClientTLS(cfg config.GatewayConfig, clientTLS *bootstrap.ServerTLSRuntime) (*Runtime, error) {
-	if clientTLS == nil {
-		return nil, errors.New("gateway client tls runtime is required")
+	if err := cfg.Validate(); err != nil {
+		return nil, err
 	}
-	return newRuntime(cfg, clientTLS)
+	clientTLS, err := bootstrap.LoadServerTLSRuntime(
+		cfg.ResolveTLSPath(cfg.Client.TLSCertFilePath),
+		cfg.ResolveTLSPath(cfg.Client.TLSKeyFilePath),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("load client tls runtime: %w", err)
+	}
+	var storerTLS *bootstrap.ServerTLSRuntime
+	caPaths := resolveTLSPaths(cfg, cfg.Storer.TLSCAFilePaths)
+	if len(caPaths) == 0 {
+		storerTLS, err = bootstrap.LoadServerTLSRuntime(
+			cfg.ResolveTLSPath(cfg.Storer.TLSCertFilePath),
+			cfg.ResolveTLSPath(cfg.Storer.TLSKeyFilePath),
+		)
+	} else {
+		storerTLS, err = bootstrap.LoadMTLSServerTLSRuntime(
+			cfg.ResolveTLSPath(cfg.Storer.TLSCertFilePath),
+			cfg.ResolveTLSPath(cfg.Storer.TLSKeyFilePath),
+			caPaths,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load storer tls runtime: %w", err)
+	}
+	return newRuntime(cfg, clientTLS, storerTLS)
 }
 
-func NewRuntimeWithoutClientTLSForTest(cfg config.GatewayConfig) (*Runtime, error) {
-	return newRuntime(cfg, nil)
+func NewRuntimeForTest(cfg config.GatewayConfig, clientTLS, storerTLS *bootstrap.ServerTLSRuntime) (*Runtime, error) {
+	if clientTLS == nil || storerTLS == nil {
+		return nil, errors.New("gateway test runtime requires client and storer tls runtimes")
+	}
+	return newRuntime(cfg, clientTLS, storerTLS)
 }
 
-func newRuntime(cfg config.GatewayConfig, clientTLS *bootstrap.ServerTLSRuntime) (*Runtime, error) {
+func newRuntime(cfg config.GatewayConfig, clientTLS, storerTLS *bootstrap.ServerTLSRuntime) (*Runtime, error) {
 	storerRoutes := storerruntime.NewRegistry()
 	clientHandler, err := gatewayclient.NewHandler(storerRoutes, storerRoutes.DataPlane())
 	if err != nil {
@@ -64,6 +88,7 @@ func newRuntime(cfg config.GatewayConfig, clientTLS *bootstrap.ServerTLSRuntime)
 		storerRoutes:  storerRoutes,
 		clientConns:   make(map[uint64]*clientConnection),
 		clientTLS:     clientTLS,
+		storerTLS:     storerTLS,
 	}
 	clientHandler.SetSessionCloseNotifier(runtime)
 	clientHandler.SetSessionDataChangedNotifier(runtime)
@@ -121,6 +146,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 			r.cfg.Storer.GatewayToken,
 			storerHeartbeatInterval,
 			storerHeartbeatTimeout,
+			r.storerTLS,
 		))
 	}()
 
@@ -130,6 +156,14 @@ func (r *Runtime) Run(ctx context.Context) error {
 	case err := <-errCh:
 		return err
 	}
+}
+
+func resolveTLSPaths(cfg config.GatewayConfig, paths []string) []string {
+	resolved := make([]string, len(paths))
+	for index, path := range paths {
+		resolved[index] = cfg.ResolveTLSPath(path)
+	}
+	return resolved
 }
 
 func (r *Runtime) ClientListenAddr() string {

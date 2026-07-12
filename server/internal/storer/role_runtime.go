@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,12 +30,15 @@ type StorerRuntime struct {
 	nextConn atomic.Uint64
 }
 
-func NewStorerRuntime(cfg config.StorerConfig, core *Core) (*StorerRuntime, error) {
+func NewStorerRuntime(cfg config.StorerConfig, core *Core, tlsRuntime *bootstrap.ClientTLSRuntime) (*StorerRuntime, error) {
 	if cfg.Role != config.StorerRoleStorer {
 		return nil, fmt.Errorf("storer runtime requires role=%q", config.StorerRoleStorer)
 	}
 	if core == nil {
 		return nil, fmt.Errorf("storer runtime requires non-nil core")
+	}
+	if tlsRuntime == nil {
+		return nil, fmt.Errorf("storer runtime requires tls runtime")
 	}
 
 	rwExport, ok := core.Export(ExportIDRW)
@@ -48,6 +52,7 @@ func NewStorerRuntime(cfg config.StorerConfig, core *Core) (*StorerRuntime, erro
 		rwExport.GatewayRegisterInfo(cfg.Storer.GatewayToken),
 		rwExport.SessionService(),
 		storerLinkHeartbeatTimeout,
+		tlsRuntime,
 		dataPlaneConfig,
 	)
 	if err != nil {
@@ -64,6 +69,7 @@ func NewStorerRuntime(cfg config.StorerConfig, core *Core) (*StorerRuntime, erro
 			roExport.GatewayRegisterInfo(cfg.Storer.GatewayToken),
 			roExport.SessionService(),
 			storerLinkHeartbeatTimeout,
+			tlsRuntime,
 			dataPlaneConfig,
 		)
 		if err != nil {
@@ -113,30 +119,46 @@ type RoleRuntime struct {
 }
 
 func NewRoleRuntime(cfg config.StorerConfig) (*RoleRuntime, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	var serverTLS *bootstrap.ServerTLSRuntime
+	var clientTLS *bootstrap.ClientTLSRuntime
+	var err error
 	if cfg.Role == config.StorerRoleWhole {
-		return nil, errors.New("whole client tls runtime is required")
+		serverTLS, err = bootstrap.LoadServerTLSRuntime(
+			cfg.ResolveTLSPath(cfg.Whole.TLSCertFilePath),
+			cfg.ResolveTLSPath(cfg.Whole.TLSKeyFilePath),
+		)
+	} else {
+		serverName, splitErr := gatewayServerName(cfg.Storer.GatewayAddr)
+		if splitErr != nil {
+			return nil, splitErr
+		}
+		clientTLS, err = bootstrap.LoadClientTLSRuntime(
+			serverName,
+			resolveStorerTLSPaths(cfg, cfg.Storer.TLSCAFilePaths),
+			cfg.ResolveTLSPath(cfg.Storer.TLSCertFilePath),
+			cfg.ResolveTLSPath(cfg.Storer.TLSKeyFilePath),
+		)
 	}
-	return newRoleRuntime(cfg, nil)
-}
-
-func NewRoleRuntimeWithClientTLS(cfg config.StorerConfig, clientTLS *bootstrap.ServerTLSRuntime) (*RoleRuntime, error) {
-	if cfg.Role == config.StorerRoleWhole && clientTLS == nil {
-		return nil, errors.New("whole client tls runtime is required")
+	if err != nil {
+		return nil, fmt.Errorf("load tls runtime: %w", err)
 	}
-	return newRoleRuntime(cfg, clientTLS)
+	return newRoleRuntime(cfg, serverTLS, clientTLS)
 }
 
-func NewRoleRuntimeWithoutClientTLSForTest(cfg config.StorerConfig) (*RoleRuntime, error) {
-	return newRoleRuntime(cfg, nil)
+func NewRoleRuntimeForTest(cfg config.StorerConfig, serverTLS *bootstrap.ServerTLSRuntime, clientTLS *bootstrap.ClientTLSRuntime) (*RoleRuntime, error) {
+	return newRoleRuntime(cfg, serverTLS, clientTLS)
 }
 
-func newRoleRuntime(cfg config.StorerConfig, clientTLS *bootstrap.ServerTLSRuntime) (*RoleRuntime, error) {
+func newRoleRuntime(cfg config.StorerConfig, serverTLS *bootstrap.ServerTLSRuntime, clientTLS *bootstrap.ClientTLSRuntime) (*RoleRuntime, error) {
 	core, err := NewCore(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	runtime, err := newRuntimeForRole(cfg, core, clientTLS)
+	runtime, err := newRuntimeForRole(cfg, core, serverTLS, clientTLS)
 	if err != nil {
 		_ = core.Close()
 		return nil, err
@@ -182,15 +204,34 @@ func (r *RoleRuntime) GatewayAddr() string {
 	return r.cfg.Storer.GatewayAddr
 }
 
-func newRuntimeForRole(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.ServerTLSRuntime) (Runtime, error) {
+func newRuntimeForRole(cfg config.StorerConfig, core *Core, serverTLS *bootstrap.ServerTLSRuntime, clientTLS *bootstrap.ClientTLSRuntime) (Runtime, error) {
 	switch cfg.Role {
 	case config.StorerRoleWhole:
-		return newWholeRuntime(cfg, core, clientTLS)
+		return NewWholeRuntime(cfg, core, serverTLS)
 	case config.StorerRoleStorer:
-		return NewStorerRuntime(cfg, core)
+		return NewStorerRuntime(cfg, core, clientTLS)
 	default:
 		return nil, fmt.Errorf("unsupported role: %q", cfg.Role)
 	}
+}
+
+func gatewayServerName(address string) (string, error) {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return "", fmt.Errorf("invalid storer.gateway_addr %q: %w", address, err)
+	}
+	if host == "" {
+		return "", errors.New("storer.gateway_addr host must not be empty")
+	}
+	return host, nil
+}
+
+func resolveStorerTLSPaths(cfg config.StorerConfig, paths []string) []string {
+	resolved := make([]string, len(paths))
+	for index, path := range paths {
+		resolved[index] = cfg.ResolveTLSPath(path)
+	}
+	return resolved
 }
 
 func storegatewaylinkProtoConfig(cfg config.StorerConfig) proto.DataPlaneConfig {
