@@ -40,7 +40,7 @@ network-core 当前直接把完成 Hello 的 `TcpStream` 交给 transport。tran
 
 ## 3. 开发原则
 
-本阶段遵守以下原则：
+本阶段以 [开发原则](../development/development-principles.md) 为正式约束，并遵守以下具体口径：
 
 - 不修改 `~/.yumedisk` 下的内容、格式、读取逻辑或初始化流程。
 - TLS 配置只存在于 network runtime，连接建立时读取一次。
@@ -52,6 +52,8 @@ network-core 当前直接把完成 Hello 的 `TcpStream` 交给 transport。tran
 - 当前只做单向 TLS，不请求客户端证书，不做双向认证。
 - 优先收清最小闭环，不为 gateway-storer TLS 提前增加抽象和配置。
 - 保持现有同步运行时风格，不为 TLS 单独引入 async runtime。
+
+其中 `require_tls=false` 是当前明确需要的 network runtime 行为，不是为假设中的未来版本预留扩展点。正式 server 仍只有 TLS 主路径；该开关只改变客户端在对端没有声明 TLS 时是否允许继续。
 
 ## 4. 明确范围
 
@@ -495,8 +497,27 @@ TLS 成功但 transport、心跳或数据面不能稳定运行，不算本阶段
 - 使用 `127.0.0.1` 连接域名证书时按预期失败，没有降级明文。
 - 挂载持续在线，heartbeat 与宿主状态无协议失败。
 
-`pktmon` 记录：
+最终抓包记录：
 
-- `vm_win11-admin` 对 VM 内 `127.0.0.1` 和本机网卡地址自连均无法捕获 payload，两个自连 ETL 的格式化数据包数为 `0`。
-- 从开发机跨 VMnet1 访问时能够捕获 SYN，但 VM 防火墙在 `INET: accept inspection` 丢弃入站连接；遵守“管理员入口只用于 pktmon”的约束，没有为抓包额外修改防火墙。
-- 因此本轮的功能顺序由真实 TLS 挂载、名称校验失败和 server 握手日志证明；跨主机 payload 级 pcap 留待具备既有入站放行规则的环境补验。
+- 安装 Npcap 后，使用 `vm_win11-admin` 在 `\Device\NPF_Loopback` 上运行 dumpcap，并按 `tcp port 9736` 过滤。
+- 抓包文件位于 `C:\Users\0\Desktop\client-tls-test\client-tls-loopback-final.pcapng`，共记录 `1023` 个数据包。
+- 抓包依次确认明文 HelloRequest、携带 `tls: true\r\n` 的 HelloResponse、TLS ClientHello、TLS ServerHello 和后续 encrypted application data。
+- 线序最终确认是 `TCP -> plaintext Hello -> tls: true -> TLS handshake -> encrypted transport`。
+- gateway/whole server 与 rust-cli 仍使用普通 `vm_win11` 入口运行，只有 dumpcap 使用 `vm_win11-admin`。
+
+## 15. 开发原则复核
+
+2026-07-12 按 [开发原则](../development/development-principles.md) 复核后的结论：
+
+- `require_tls=false` 来自明确的运行时需求，且不改变 server 声明 TLS 后必须握手的唯一决策，不属于为未来假设增加的兼容平台。
+- capabilities 的严格 UTF-8 和语法检查集中在 Hello/bootstrap 边界，符合边界闸口原则。
+- TLS/明文 transport 共用一个 I/O owner，没有复制连接状态或建立两套数据面，符合单一真实来源原则。
+- 连接池按 `(endpoint, require_tls)` 持有连接，安全策略不同的调用不会共享一个含义分叉的连接事实。
+- 正式 gateway/whole runtime 强制要求 TLS，测试 plaintext 入口均有明确测试命名，没有产品配置可以把正式 server 切回明文。
+- Go、network-core 和 rust-cli 测试覆盖了非法 capability、默认强制、失败不降级、名称验证、资源关闭和 frame boundary 调度，符合风险跟随测试原则。
+
+本次复核发现一项需要随 server 配置收口删除的结构欠账：
+
+- `gateway.NewRuntime` 和 `storer.NewWholeRuntime` 当前仅返回“TLS runtime is required”错误，实际正式入口另命名为 `WithClientTLS`。这种旧入口错误壳违反激进更新与删除优先原则；配置收口时应删除错误壳，并把唯一正式构造入口恢复为直接、无后缀的名称。
+
+除此之外，未发现 client TLS 当前行为存在违反极简核心、单一真实来源、边界闸口或测试覆盖原则的项目。此前抓包失败记录已经由最终 Npcap loopback 成功结果替换，避免违反文档跟随实现原则。
