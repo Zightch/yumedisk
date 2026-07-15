@@ -30,7 +30,10 @@ ClientState
     -> opened_sessions[(server_addr, remote_disk_id)]
     -> drafts[draft_id]
   -> DiskCatalog
-    -> DiskRuntime[*]
+    -> DiskRuntimeStore
+      -> network_server_require_tls[server_addr]
+      -> undecided_network_servers[*]
+      -> DiskRuntime[*]
   -> BackendRust
     -> managed disk
 ```
@@ -48,7 +51,8 @@ DiskRuntime
 
 - `BrowserImportPreviewState` 只持有浏览器导入预览队列、准备阶段状态和确认前临时 session
 - `NetworkClientState` 持有 live connection、live `disksession` 和 draft
-- `DiskRuntime` 只描述本地盘卡片与持久化配置
+- `DiskRuntimeStore` 额外持有 `server_addr -> require_tls` 真状态和“TLS 未决 server”集合
+- `DiskRuntime` 只描述本地盘卡片与单盘持久化配置，不再单独保存 `require_tls`
 - `NetworkMedia` 只在真正挂载到 `BackendRust` 时构造
 
 ## 命名与唯一键
@@ -76,6 +80,24 @@ DiskRuntime
 
 - `(server_addr, remote_disk_id)` 相同
 - `(server_addr, remote_backend_id)` 相同
+
+### `require_tls` 的当前真状态边界
+
+`require_tls` 当前固定按 `server_addr` 收口，不进入单个网络盘记录。
+
+正式真状态固定为：
+
+- `network_server_require_tls[server_addr] = bool`
+- `undecided_network_servers[*]`
+
+固定规则：
+
+- 同一个 `server_addr` 只能有一个 TLS 决策
+- draft、browser import、restore、rescan、reconnect 都读取同一份 host-level TLS 决策
+- 对新 `server_addr`，draft 和 browser import 默认 `require_tls=true`
+- 若某个已存在网络盘引用的 `server_addr` 缺少 TLS 决策，则该 server 进入 `undecided`
+- `undecided` server 当前不允许静默回退成默认值，相关连接链会明确阻断
+- 若某个 `server_addr` 已无任何正式网络盘引用，则保存配置时自动 prune 对应 TLS 项
 
 直接结果：
 
@@ -296,6 +318,7 @@ browser import preview 当前固定只在以下条件同时满足后才允许对
 - `display_name`
 - `server_addr`
 - `claim_code`
+- `require_tls`
 
 这些字段先写入 `BrowserImportPreviewState`，初始 phase 固定为 `pending`。
 
@@ -319,7 +342,8 @@ browser import preview 当前固定只在以下条件同时满足后才允许对
 prepare 固定流程：
 
 ```text
-acquire/reuse GatewayConnection by server_addr
+resolve require_tls by server_addr policy
+  -> acquire/reuse GatewayConnection by server_addr
   -> authenticate(claim_code)
   -> SessionOpen(auth_id)
   -> build DiskSession
@@ -375,6 +399,8 @@ select current top prepared preview
 - browser import 不复用创建网络盘对话框的 draft UI
 - 确认成功后直接生成正式网络盘卡片
 - 新卡片直接收为 `unmounted`
+- 新 `server_addr` 在确认成功时，同时写入 `network_server_require_tls[server_addr]`
+- 若同地址已有正式 TLS 决策，则 preview 中携带的 `require_tls` 失效，跟随现有决策
 - 不在确认链里同步执行全局 `rescan_network_runtimes(...)`
 - 后续首页刷新通过 `network-runtime-changed` 事件驱动
 
@@ -404,12 +430,18 @@ select current top prepared preview
 固定流程：
 
 ```text
-find connection by server_addr
+resolve require_tls by server_addr policy
+  -> find connection by server_addr
   -> reuse if exists
   -> else Hello -> transport
 ```
 
-失败只提示“测试连接失败”，不展开详细错误。
+当前 UI 规则：
+
+- 服务器地址输入框下方固定展示“强制 TLS”开关
+- 新 `server_addr` 默认开关为开
+- 若当前 `server_addr` 已有正式 TLS 决策，则开关跟随该值并禁用
+- 若当前 draft 已经建立，则开关跟随该 draft 使用的连接配置并禁用
 
 ### 添加临时网盘
 
@@ -448,10 +480,11 @@ draft 产生的 connection cleanup 统一延后到对话框消失时处理。
 固定流程：
 
 1. 把保留的 draft 项写成正式 `DiskRuntime`
-2. 先持久化 `DiskRuntime`
-3. 再把 draft 持有的 live `disksession` 接管进 `opened_sessions`
-4. 不自动创建 `NetworkMedia`
-5. 最后立即执行一次网络盘重扫
+2. 对新 `server_addr` 同步写入 `network_server_require_tls[server_addr]`
+3. 先持久化 `DiskRuntime`
+4. 再把 draft 持有的 live `disksession` 接管进 `opened_sessions`
+5. 不自动创建 `NetworkMedia`
+6. 最后立即执行一次网络盘重扫
 
 当前实现结果是：
 
@@ -493,6 +526,7 @@ draft 产生的 connection cleanup 统一延后到对话框消失时处理。
 第三段固定流程是：
 
 - 优先复用当前 live `opened_session`
+- 若该 `server_addr` 的 TLS 决策未决，则直接标记失败，不静默默认
 - live `opened_session` 不可用时，再做 `connect -> auth -> open -> describe`
 - 当前轮次只暂存 candidate，不立即写回 `runtime_store`
 

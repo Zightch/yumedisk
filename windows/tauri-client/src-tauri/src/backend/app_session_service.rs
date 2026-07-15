@@ -8,7 +8,12 @@ pub struct AppSessionSnapshot {
     pub state_text: String,
 }
 
-pub fn restore_client_state(state: &ClientState) -> Result<(), ApiError> {
+#[derive(Debug, Clone)]
+pub struct RestoreClientStateSnapshot {
+    pub undecided_network_server_addrs: Vec<String>,
+}
+
+pub fn restore_client_state(state: &ClientState) -> Result<RestoreClientStateSnapshot, ApiError> {
     state.backend.close();
 
     let restored_state = persistence_service::load_client_state()?;
@@ -32,7 +37,9 @@ pub fn restore_client_state(state: &ClientState) -> Result<(), ApiError> {
         disk_catalog.replace_runtime_store(restored_state.disk_runtime_store);
     }
 
-    Ok(())
+    Ok(RestoreClientStateSnapshot {
+        undecided_network_server_addrs: restored_state.undecided_network_server_addrs,
+    })
 }
 
 pub fn open_app_session(state: &ClientState) -> Result<AppSessionSnapshot, ApiError> {

@@ -190,8 +190,12 @@ fn build_draft_with_item(
     .expect("session should build");
     let session_handle = session.clone();
 
-    let mut draft =
-        NetworkCreateDraft::new(draft_id.to_string(), server_addr.to_string(), connection);
+    let mut draft = NetworkCreateDraft::new(
+        draft_id.to_string(),
+        server_addr.to_string(),
+        true,
+        connection,
+    );
     draft.insert_item(NetworkDraftItem {
         key: NetworkDiskKey::new(server_addr, remote_disk_id),
         disk_name: "network-disk".to_string(),
@@ -212,6 +216,7 @@ fn submit_network_draft_moves_items_to_opened_sessions_and_persists_runtime() {
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
             harness.server_addr.clone(),
+            true,
             Arc::clone(&harness.connection),
         );
         draft.insert_item(NetworkDraftItem {
@@ -291,6 +296,7 @@ fn submit_network_draft_keeps_existing_mounted_runtime_mounted() {
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
             draft_harness.server_addr.clone(),
+            true,
             Arc::clone(&draft_harness.connection),
         );
         draft.insert_item(NetworkDraftItem {
@@ -521,7 +527,7 @@ fn add_network_draft_item_rejects_known_backend_conflict_and_closes_session() {
         assert_eq!(close_notice.reason_code, SESSION_CLOSE_REASON_NORMAL_CLOSE);
     });
 
-    let runtime_store = DiskRuntimeStore::default();
+    let mut runtime_store = DiskRuntimeStore::default();
     let mut network_client = NetworkClientState::default();
     let existing_connection = stage_connection(TransportEndpoint::new(&server_addr), 13);
     let existing_session =
@@ -535,9 +541,11 @@ fn add_network_draft_item_rejects_known_backend_conflict_and_closes_session() {
     let network_client_mutex = Mutex::new(network_client);
 
     let draft = create_network_draft(
+        &mut runtime_store,
         &network_client_mutex,
         CreateNetworkDraftRequest {
             server_addr: server_addr.clone(),
+            require_tls: false,
         },
     )
     .expect("draft creation should succeed");
@@ -584,6 +592,7 @@ fn submit_network_draft_rejects_backend_conflict_and_keeps_draft() {
     let mut draft = NetworkCreateDraft::new(
         "draft-1".to_string(),
         harness.server_addr.clone(),
+        true,
         Arc::clone(&harness.connection),
     );
     draft.insert_item(NetworkDraftItem {

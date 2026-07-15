@@ -38,7 +38,7 @@ pub(super) fn create_memory_disk(
             },
         )?;
         if let Err(error) =
-            persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())
+            persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store_mut())
         {
             let _ = disk_catalog.remove_runtime(&local_disk_id);
             return Err(error);
@@ -84,7 +84,7 @@ pub(super) fn create_file_disk(
             },
         )?;
         if let Err(error) =
-            persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())
+            persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store_mut())
         {
             let _ = disk_catalog.remove_runtime(&local_disk_id);
             return Err(error);
@@ -119,7 +119,7 @@ pub(super) fn create_new_file_disk(
             },
         )?;
         if let Err(error) =
-            persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())
+            persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store_mut())
         {
             let _ = disk_catalog.remove_runtime(&local_disk_id);
             return Err(error);

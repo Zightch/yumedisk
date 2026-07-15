@@ -3,11 +3,21 @@ import type {
   AddNetworkDraftItemRequest,
   CreateNetworkDraftRequest,
   DisposeNetworkDraftRequest,
+  NetworkServerTlsPolicy,
   NetworkDraftSnapshot,
+  QueryNetworkServerTlsPolicyRequest,
   RemoveNetworkDraftItemRequest,
   SubmitNetworkDraftRequest,
   TestNetworkConnectionRequest,
 } from "../../entities/disk/model";
+
+export async function queryNetworkServerTlsPolicy(
+  request: QueryNetworkServerTlsPolicyRequest,
+): Promise<NetworkServerTlsPolicy> {
+  return invoke<NetworkServerTlsPolicy>("query_network_server_tls_policy", {
+    request,
+  });
+}
 
 export async function testNetworkConnection(
   request: TestNetworkConnectionRequest,

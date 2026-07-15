@@ -13,9 +13,20 @@ pub struct AppSessionSnapshotDto {
     pub state_text: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreClientStateSnapshotDto {
+    pub undecided_network_server_addrs: Vec<String>,
+}
+
 #[tauri::command]
-pub fn restore_client_state(state: State<'_, ClientState>) -> Result<(), ApiError> {
-    app_session_service::restore_client_state(&state)
+pub fn restore_client_state(
+    state: State<'_, ClientState>,
+) -> Result<RestoreClientStateSnapshotDto, ApiError> {
+    let snapshot = app_session_service::restore_client_state(&state)?;
+    Ok(RestoreClientStateSnapshotDto {
+        undecided_network_server_addrs: snapshot.undecided_network_server_addrs,
+    })
 }
 
 #[tauri::command]

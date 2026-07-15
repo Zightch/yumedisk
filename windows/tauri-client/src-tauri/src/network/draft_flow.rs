@@ -11,6 +11,7 @@ use crate::api_error::ApiError;
 use crate::backend::persistence_service;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
+use crate::state::disk_runtime::NetworkServerTlsPolicyStatus;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkCreateDraft;
 use crate::state::network_client::NetworkDiskKey;
@@ -20,6 +21,7 @@ use crate::state::network_client::OpenedNetworkDiskSession;
 use super::cleanup;
 use super::gateway_ops;
 use super::lock_network_client;
+use super::server_tls_policy::resolve_network_server_require_tls;
 use super::uniqueness;
 use super::validation;
 
@@ -36,12 +38,14 @@ pub struct NetworkDraftItemSnapshot {
 pub struct NetworkCreateDraftSnapshot {
     pub draft_id: String,
     pub server_addr: String,
+    pub require_tls: bool,
     pub items: Vec<NetworkDraftItemSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateNetworkDraftRequest {
     pub server_addr: String,
+    pub require_tls: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,25 +72,32 @@ pub struct DisposeNetworkDraftRequest {
 }
 
 pub fn test_connection(
+    runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     server_addr: &str,
+    requested_require_tls: bool,
 ) -> Result<(), ApiError> {
     let server_addr = validation::validate_server_addr(server_addr)?;
-    gateway_ops::acquire_connection(network_client_mutex, server_addr)
+    let require_tls =
+        resolve_network_server_require_tls(runtime_store, server_addr, requested_require_tls)?;
+    gateway_ops::acquire_connection(network_client_mutex, server_addr, require_tls)
         .map(|_| ())
         .map_err(map_connect_error)
 }
 
 pub fn create_network_draft(
+    runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     request: CreateNetworkDraftRequest,
 ) -> Result<NetworkCreateDraftSnapshot, ApiError> {
     let server_addr = validation::validate_server_addr(&request.server_addr)?.to_string();
-    let connection = gateway_ops::acquire_connection(network_client_mutex, &server_addr)
+    let require_tls =
+        resolve_network_server_require_tls(runtime_store, &server_addr, request.require_tls)?;
+    let connection = gateway_ops::acquire_connection(network_client_mutex, &server_addr, require_tls)
         .map_err(map_connect_error)?;
     let mut network_client = lock_network_client(network_client_mutex);
     let draft_id = network_client.allocate_draft_id();
-    let draft = NetworkCreateDraft::new(draft_id.clone(), server_addr, connection);
+    let draft = NetworkCreateDraft::new(draft_id.clone(), server_addr, require_tls, connection);
     let snapshot = map_draft_snapshot(&draft);
     network_client.insert_draft(draft);
     Ok(snapshot)
@@ -247,9 +258,38 @@ pub fn submit_network_draft(
         inserted_local_disk_ids.push(local_disk_id);
     }
 
+    let effective_require_tls =
+        resolve_network_server_require_tls(runtime_store, &draft.server_addr, draft.require_tls)?;
+    if effective_require_tls != draft.require_tls {
+        for local_disk_id in inserted_local_disk_ids.iter().rev() {
+            let _ = runtime_store.remove_runtime(local_disk_id);
+        }
+        return Err(ApiError::new(
+            "network-server-tls-policy-conflict",
+            "网络盘 TLS 策略冲突",
+            Some(draft.server_addr.clone()),
+        ));
+    }
+
+    let policy_status = runtime_store.network_server_tls_policy_status(&draft.server_addr);
+    runtime_store.set_network_server_require_tls(draft.server_addr.clone(), draft.require_tls);
+
     if let Err(error) = persistence_service::save_client_state(backend, runtime_store) {
         for local_disk_id in inserted_local_disk_ids.iter().rev() {
             let _ = runtime_store.remove_runtime(local_disk_id);
+        }
+        match policy_status {
+            NetworkServerTlsPolicyStatus::Decided { require_tls } => {
+                runtime_store.set_network_server_require_tls(draft.server_addr.clone(), require_tls);
+            }
+            NetworkServerTlsPolicyStatus::Undecided | NetworkServerTlsPolicyStatus::Absent => {
+                runtime_store.clear_unreferenced_network_server_policies();
+                if matches!(policy_status, NetworkServerTlsPolicyStatus::Undecided) {
+                    runtime_store.mark_network_server_tls_policy_undecided(
+                        draft.server_addr.clone(),
+                    );
+                }
+            }
         }
         return Err(error);
     }
@@ -295,6 +335,7 @@ fn map_draft_snapshot(draft: &NetworkCreateDraft) -> NetworkCreateDraftSnapshot 
     NetworkCreateDraftSnapshot {
         draft_id: draft.draft_id.clone(),
         server_addr: draft.server_addr.clone(),
+        require_tls: draft.require_tls,
         items: draft
             .items
             .values()

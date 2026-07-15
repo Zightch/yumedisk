@@ -32,6 +32,7 @@ pub(crate) const DUPLICATE_FILE_REASON: &str = "文件路径重复";
 pub struct RestoredClientState {
     pub session_config: SessionConfig,
     pub disk_runtime_store: DiskRuntimeStore,
+    pub undecided_network_server_addrs: Vec<String>,
 }
 
 pub fn load_client_state() -> Result<RestoredClientState, ApiError> {
@@ -45,21 +46,25 @@ pub fn load_client_state() -> Result<RestoredClientState, ApiError> {
             .session_config
             .initial_session_notice_queue_capacity,
     };
-    let disk_runtime_store = build_restored_runtime_store(persisted_config)?;
+    let restored_runtime = build_restored_runtime_store(persisted_config)?;
 
     Ok(RestoredClientState {
         session_config,
-        disk_runtime_store,
+        disk_runtime_store: restored_runtime.disk_runtime_store,
+        undecided_network_server_addrs: restored_runtime.undecided_network_server_addrs,
     })
 }
 
 pub fn save_client_state(
     backend: &BackendContext,
-    runtime_store: &DiskRuntimeStore,
+    runtime_store: &mut DiskRuntimeStore,
 ) -> Result<(), ApiError> {
+    runtime_store.clear_unreferenced_network_server_policies();
+
     let persisted_config = PersistedClientConfig {
         version: client_config::CONFIG_VERSION,
         session_config: map_session_config(backend.session_config()),
+        network_server_require_tls: runtime_store.persisted_network_server_require_tls(),
         disks: runtime_store
             .snapshots()
             .into_iter()
@@ -72,10 +77,14 @@ pub fn save_client_state(
 
 fn build_restored_runtime_store(
     persisted_config: PersistedClientConfig,
-) -> Result<DiskRuntimeStore, ApiError> {
+) -> Result<RestoredRuntimeStore, ApiError> {
     let mut runtime_store = DiskRuntimeStore::default();
     let mut local_disk_ids = BTreeSet::new();
     let mut restored_file_paths = BTreeSet::new();
+
+    for (server_addr, require_tls) in persisted_config.network_server_require_tls {
+        runtime_store.set_network_server_require_tls(server_addr, require_tls);
+    }
 
     for persisted_disk in persisted_config.disks {
         if !local_disk_ids.insert(persisted_disk.local_disk_id.clone()) {
@@ -90,7 +99,19 @@ fn build_restored_runtime_store(
         runtime_store.insert_runtime(runtime);
     }
 
-    Ok(runtime_store)
+    runtime_store.clear_unreferenced_network_server_policies();
+    runtime_store.mark_missing_network_server_policies_undecided();
+    let undecided_network_server_addrs = runtime_store.undecided_network_server_addrs();
+
+    Ok(RestoredRuntimeStore {
+        disk_runtime_store: runtime_store,
+        undecided_network_server_addrs,
+    })
+}
+
+struct RestoredRuntimeStore {
+    disk_runtime_store: DiskRuntimeStore,
+    undecided_network_server_addrs: Vec<String>,
 }
 
 fn restore_disk_runtime(
@@ -532,6 +553,7 @@ mod tests {
                 initial_response_queue_capacity: 16,
                 initial_session_notice_queue_capacity: 8,
             },
+            network_server_require_tls: Default::default(),
             disks: vec![
                 PersistedDiskRecord {
                     local_disk_id: "disk-1".to_string(),
@@ -560,7 +582,7 @@ mod tests {
 
         let runtime_store = build_restored_runtime_store(config)
             .expect("restore should succeed with invalid loser");
-        let snapshots = runtime_store.snapshots();
+        let snapshots = runtime_store.disk_runtime_store.snapshots();
 
         assert_eq!(snapshots.len(), 2);
         assert_eq!(snapshots[0].status, DiskRuntimeStatus::Unmounted);
@@ -572,6 +594,43 @@ mod tests {
         );
 
         let _ = fs::remove_file(file_path);
+    }
+
+    #[test]
+    fn restore_marks_missing_network_server_policy_as_undecided() {
+        let config = PersistedClientConfig {
+            version: crate::state::client_config::CONFIG_VERSION,
+            session_config: PersistedAppSessionConfig {
+                heartbeat_interval_ms: 1000,
+                initial_response_queue_capacity: 16,
+                initial_session_notice_queue_capacity: 8,
+            },
+            network_server_require_tls: Default::default(),
+            disks: vec![PersistedDiskRecord {
+                local_disk_id: "disk-1".to_string(),
+                disk_name: "network-disk".to_string(),
+                auto_mount: false,
+                configured_read_only: false,
+                read_split_bytes: 0,
+                media: PersistedDiskMediaConfig::Network {
+                    server_addr: "127.0.0.1:9001".to_string(),
+                    remote_disk_id: "remote-a".to_string(),
+                    auth_material: "claim-a".to_string(),
+                    capacity_bytes: 4096,
+                    source_read_only: false,
+                    cache_enabled: false,
+                    compression_enabled: false,
+                },
+            }],
+        };
+
+        let restored =
+            build_restored_runtime_store(config).expect("restore should succeed for network disk");
+
+        assert_eq!(
+            restored.undecided_network_server_addrs,
+            vec!["127.0.0.1:9001".to_string()]
+        );
     }
 
     fn unique_test_file_path(file_name: &str) -> PathBuf {

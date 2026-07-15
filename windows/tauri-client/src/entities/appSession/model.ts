@@ -5,6 +5,10 @@ export interface AppSessionSnapshot {
   stateText: string;
 }
 
+export interface RestoreClientStateSnapshot {
+  undecidedNetworkServerAddrs: string[];
+}
+
 export interface AppSessionRuntimeEvent {
   phase: AppSessionPhase;
   statusText: string;

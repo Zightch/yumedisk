@@ -12,6 +12,7 @@ use crate::network::NETWORK_AUTH_MISMATCH_REASON;
 use crate::network::NETWORK_CONNECTION_UNAVAILABLE_REASON;
 use crate::network::NETWORK_METADATA_FAILED_REASON;
 use crate::network::NETWORK_OPEN_FAILED_REASON;
+use crate::network::NETWORK_TLS_POLICY_UNDECIDED_REASON;
 use crate::network::cleanup;
 use crate::network::gateway_ops;
 use crate::network::lock_network_client;
@@ -53,8 +54,19 @@ pub(super) fn collect_task_observation(
     let stale_opened_session =
         existing_opened_session.filter(|session| session.session.ensure_usable().is_err());
 
-    let connection = match gateway_ops::acquire_connection(network_client_mutex, &task.server_addr)
-    {
+    let Some(require_tls) = task.require_tls else {
+        return NetworkRescanObservation::Failure(NetworkRescanFailure {
+            task,
+            reason: NETWORK_TLS_POLICY_UNDECIDED_REASON,
+            stale_opened_session,
+        });
+    };
+
+    let connection = match gateway_ops::acquire_connection(
+        network_client_mutex,
+        &task.server_addr,
+        require_tls,
+    ) {
         Ok(connection) => connection,
         Err(_) => {
             return NetworkRescanObservation::Failure(NetworkRescanFailure {

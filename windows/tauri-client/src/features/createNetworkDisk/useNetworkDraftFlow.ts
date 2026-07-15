@@ -5,6 +5,7 @@ import {
   addNetworkDraftItem,
   createNetworkDraft,
   disposeNetworkDraft,
+  queryNetworkServerTlsPolicy,
   removeNetworkDraftItem,
   submitNetworkDraft,
 } from "../../shared/api/networkDiskClient";
@@ -20,6 +21,7 @@ interface UseNetworkDraftFlowOptions {
 export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
   const form = reactive({
     serverAddr: "",
+    requireTls: true,
     diskName: "",
     claimCode: "",
   });
@@ -32,7 +34,11 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
   const errorText = ref<string | null>(null);
   const draftId = ref<string | null>(null);
   const draftServerAddr = ref("");
+  const draftRequireTls = ref(true);
   const draftItems = ref<NetworkDraftItem[]>([]);
+  const requireTlsLocked = ref(false);
+  const requireTlsUndecided = ref(false);
+  let tlsPolicyRequestSeq = 0;
 
   const normalizedServerAddr = computed(() => form.serverAddr.trim());
   const canEditDraft = computed(
@@ -95,6 +101,8 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
   });
 
   watch(normalizedServerAddr, (nextServerAddr) => {
+    void syncRequireTlsPolicy(nextServerAddr);
+
     if (!draftId.value || disposingDraft.value) {
       return;
     }
@@ -108,6 +116,7 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
 
   function resetAllState() {
     form.serverAddr = "";
+    form.requireTls = true;
     form.diskName = "";
     form.claimCode = "";
     errorText.value = null;
@@ -116,6 +125,8 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
     submitting.value = false;
     disposingDraft.value = false;
     removingRemoteDiskId.value = null;
+    requireTlsLocked.value = false;
+    requireTlsUndecided.value = false;
     clearDraftState();
   }
 
@@ -131,7 +142,57 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
   function clearDraftState() {
     draftId.value = null;
     draftServerAddr.value = "";
+    draftRequireTls.value = true;
     draftItems.value = [];
+  }
+
+  async function syncRequireTlsPolicy(serverAddr = normalizedServerAddr.value): Promise<void> {
+    const requestSeq = ++tlsPolicyRequestSeq;
+
+    if (draftId.value && draftServerAddr.value === serverAddr) {
+      form.requireTls = draftRequireTls.value;
+      requireTlsLocked.value = true;
+      requireTlsUndecided.value = false;
+      return;
+    }
+
+    if (serverAddr.length === 0) {
+      form.requireTls = true;
+      requireTlsLocked.value = false;
+      requireTlsUndecided.value = false;
+      return;
+    }
+
+    form.requireTls = true;
+    requireTlsLocked.value = false;
+    requireTlsUndecided.value = false;
+
+    try {
+      const policy = await queryNetworkServerTlsPolicy({ serverAddr });
+      if (
+        requestSeq !== tlsPolicyRequestSeq ||
+        serverAddr !== normalizedServerAddr.value
+      ) {
+        return;
+      }
+
+      if (policy.existingPolicy || policy.undecided) {
+        form.requireTls = policy.requireTls;
+        requireTlsLocked.value = true;
+        requireTlsUndecided.value = policy.undecided;
+      }
+    } catch {
+      if (
+        requestSeq !== tlsPolicyRequestSeq ||
+        serverAddr !== normalizedServerAddr.value
+      ) {
+        return;
+      }
+
+      form.requireTls = true;
+      requireTlsLocked.value = false;
+      requireTlsUndecided.value = false;
+    }
   }
 
   function validateServerAddr(): string | null {
@@ -234,7 +295,10 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
         }
       }
 
-      const snapshot = await createNetworkDraft({ serverAddr });
+      const snapshot = await createNetworkDraft({
+        serverAddr,
+        requireTls: form.requireTls,
+      });
       if (!options.visible.value) {
         await disposeNetworkDraft({ draftId: snapshot.draftId }).catch(() => {});
         return;
@@ -242,12 +306,17 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
 
       draftId.value = snapshot.draftId;
       draftServerAddr.value = snapshot.serverAddr;
+      draftRequireTls.value = snapshot.requireTls;
+      form.requireTls = snapshot.requireTls;
+      requireTlsLocked.value = true;
+      requireTlsUndecided.value = false;
       draftItems.value = snapshot.items;
       errorText.value = null;
       ElMessage.success("测试连接成功");
-    } catch {
-      errorText.value = "测试连接失败";
-      ElMessage.error("测试连接失败");
+    } catch (error) {
+      const message = mapNetworkDraftError(error, "测试连接失败");
+      errorText.value = message;
+      ElMessage.error(message);
     } finally {
       testing.value = false;
     }
@@ -375,6 +444,8 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
     handleRemoveDraftItem,
     handleSubmit,
     handleTestConnection,
+    requireTlsLocked,
+    requireTlsUndecided,
     removingRemoteDiskId,
     submitting,
     testing,

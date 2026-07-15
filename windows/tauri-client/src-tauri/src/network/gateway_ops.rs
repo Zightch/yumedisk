@@ -20,11 +20,12 @@ use super::lock_network_client;
 pub fn acquire_connection(
     network_client_mutex: &Mutex<NetworkClientState>,
     server_addr: &str,
+    require_tls: bool,
 ) -> Result<Arc<GatewayConnection>, NetworkClientError> {
     loop {
         let action = {
             let mut network_client = lock_network_client(network_client_mutex);
-            network_client.begin_acquire_connection(server_addr)
+            network_client.begin_acquire_connection(server_addr, require_tls)?
         };
 
         match action {

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use network_core::client::DiskSession;
 use network_core::client::GatewayConnection;
+use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
 
 pub(crate) use self::connection_pool::ConnectionAcquireAction;
@@ -67,6 +68,7 @@ pub struct NetworkDraftItem {
 pub struct NetworkCreateDraft {
     pub draft_id: String,
     pub server_addr: String,
+    pub require_tls: bool,
     pub connection: Arc<GatewayConnection>,
     pub items: BTreeMap<String, NetworkDraftItem>,
 }
@@ -80,9 +82,13 @@ pub struct NetworkClientState {
 }
 
 impl NetworkClientState {
-    pub fn begin_acquire_connection(&mut self, server_addr: &str) -> ConnectionAcquireAction {
+    pub fn begin_acquire_connection(
+        &mut self,
+        server_addr: &str,
+        require_tls: bool,
+    ) -> Result<ConnectionAcquireAction, NetworkClientError> {
         self.connection_pool
-            .begin_acquire_connection(server_addr, &self.pending_signals)
+            .begin_acquire_connection(server_addr, require_tls, &self.pending_signals)
     }
 
     pub fn insert_opened_session(&mut self, session: OpenedNetworkDiskSession) {
@@ -169,10 +175,16 @@ impl NetworkClientState {
 }
 
 impl NetworkCreateDraft {
-    pub fn new(draft_id: String, server_addr: String, connection: Arc<GatewayConnection>) -> Self {
+    pub fn new(
+        draft_id: String,
+        server_addr: String,
+        require_tls: bool,
+        connection: Arc<GatewayConnection>,
+    ) -> Self {
         Self {
             draft_id,
             server_addr,
+            require_tls,
             connection,
             items: BTreeMap::new(),
         }

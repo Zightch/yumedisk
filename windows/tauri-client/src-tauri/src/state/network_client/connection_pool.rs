@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use network_core::client::GatewayConnection;
 use network_core::client::NetworkClientError;
+use network_core::config::NetworkConnectionConfig;
 use network_core::transport::TransportEndpoint;
 
 use super::pending_events::PendingNetworkSignals;
@@ -23,6 +24,7 @@ enum ConnectionEntryState {
 
 #[derive(Debug)]
 struct ConnectionEntry {
+    require_tls: bool,
     state: Mutex<ConnectionEntryState>,
     state_changed: Condvar,
 }
@@ -60,8 +62,9 @@ impl ConnectionWaitAction {
 }
 
 impl ConnectionEntry {
-    fn new() -> Self {
+    fn new(require_tls: bool) -> Self {
         Self {
+            require_tls,
             state: Mutex::new(ConnectionEntryState::Empty),
             state_changed: Condvar::new(),
         }
@@ -91,8 +94,12 @@ impl ConnectionEntry {
                     });
                 }
                 ConnectionEntryState::Empty => {
-                    let connection =
-                        GatewayConnection::new(TransportEndpoint::new(server_addr.to_string()));
+                    let connection = GatewayConnection::new_with_config(
+                        TransportEndpoint::new(server_addr.to_string()),
+                        NetworkConnectionConfig {
+                            require_tls: self.require_tls,
+                        },
+                    );
                     connection.set_session_notice_handler(Some(
                         signals.session_notice_handler(server_addr),
                     ));
@@ -226,15 +233,28 @@ impl ConnectionPool {
     pub fn begin_acquire_connection(
         &mut self,
         server_addr: &str,
+        require_tls: bool,
         signals: &PendingNetworkSignals,
-    ) -> ConnectionAcquireAction {
-        let entry = self
-            .entries
-            .entry(server_addr.to_string())
-            .or_insert_with(|| Arc::new(ConnectionEntry::new()))
-            .clone();
+    ) -> Result<ConnectionAcquireAction, NetworkClientError> {
+        let entry = match self.entries.get(server_addr) {
+            Some(entry) => {
+                if entry.require_tls != require_tls {
+                    return Err(NetworkClientError::Transport(format!(
+                        "server-tls-policy-conflict: server_addr={server_addr} existing_require_tls={} requested_require_tls={require_tls}",
+                        entry.require_tls
+                    )));
+                }
+                Arc::clone(entry)
+            }
+            None => {
+                let entry = Arc::new(ConnectionEntry::new(require_tls));
+                self.entries
+                    .insert(server_addr.to_string(), Arc::clone(&entry));
+                entry
+            }
+        };
 
-        entry.begin_acquire(server_addr, signals)
+        Ok(entry.begin_acquire(server_addr, signals))
     }
 
     pub fn release_connection_after_session_close(&mut self, server_addr: &str) {
@@ -264,6 +284,8 @@ impl ConnectionPool {
 
 #[cfg(test)]
 mod tests {
+    use network_core::client::NetworkClientError;
+
     use super::ConnectionAcquireAction;
     use super::ConnectionPool;
     use crate::state::network_client::pending_events::PendingNetworkSignals;
@@ -273,12 +295,24 @@ mod tests {
         let mut pool = ConnectionPool::default();
         let signals = PendingNetworkSignals::default();
 
-        let first = pool.begin_acquire_connection("127.0.0.1:9736", &signals);
-        let second = pool.begin_acquire_connection("127.0.0.1:9736", &signals);
-        let third = pool.begin_acquire_connection("192.168.1.10:9736", &signals);
+        let first = pool.begin_acquire_connection("127.0.0.1:9736", true, &signals);
+        let second = pool.begin_acquire_connection("127.0.0.1:9736", true, &signals);
+        let third = pool.begin_acquire_connection("192.168.1.10:9736", true, &signals);
 
-        assert!(matches!(first, ConnectionAcquireAction::Connect(_)));
-        assert!(matches!(second, ConnectionAcquireAction::Wait(_)));
-        assert!(matches!(third, ConnectionAcquireAction::Connect(_)));
+        assert!(matches!(first, Ok(ConnectionAcquireAction::Connect(_))));
+        assert!(matches!(second, Ok(ConnectionAcquireAction::Wait(_))));
+        assert!(matches!(third, Ok(ConnectionAcquireAction::Connect(_))));
+    }
+
+    #[test]
+    fn begin_acquire_rejects_mixed_require_tls_for_same_server() {
+        let mut pool = ConnectionPool::default();
+        let signals = PendingNetworkSignals::default();
+
+        let first = pool.begin_acquire_connection("127.0.0.1:9736", true, &signals);
+        let second = pool.begin_acquire_connection("127.0.0.1:9736", false, &signals);
+
+        assert!(matches!(first, Ok(ConnectionAcquireAction::Connect(_))));
+        assert!(matches!(second, Err(NetworkClientError::Transport(message)) if message.contains("server-tls-policy-conflict")));
     }
 }

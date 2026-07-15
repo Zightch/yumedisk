@@ -139,10 +139,22 @@ export interface PickRawFilePathResponse {
 
 export interface TestNetworkConnectionRequest {
   serverAddr: string;
+  requireTls: boolean;
 }
 
 export interface CreateNetworkDraftRequest {
   serverAddr: string;
+  requireTls: boolean;
+}
+
+export interface QueryNetworkServerTlsPolicyRequest {
+  serverAddr: string;
+}
+
+export interface NetworkServerTlsPolicy {
+  requireTls: boolean;
+  existingPolicy: boolean;
+  undecided: boolean;
 }
 
 export interface NetworkDraftItem {
@@ -156,6 +168,7 @@ export interface NetworkDraftItem {
 export interface NetworkDraftSnapshot {
   draftId: string;
   serverAddr: string;
+  requireTls: boolean;
   items: NetworkDraftItem[];
 }
 

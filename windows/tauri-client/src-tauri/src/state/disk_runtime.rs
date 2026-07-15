@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
 use backend_rust::Media;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +54,22 @@ pub struct DiskRuntimeSnapshot {
     pub media: DiskMediaConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkServerTlsPolicyStatus {
+    Decided { require_tls: bool },
+    Undecided,
+    Absent,
+}
+
+impl NetworkServerTlsPolicyStatus {
+    pub fn decided_require_tls(self) -> Option<bool> {
+        match self {
+            Self::Decided { require_tls } => Some(require_tls),
+            Self::Undecided | Self::Absent => None,
+        }
+    }
+}
+
 pub struct RemovedDiskRuntime {
     pub(crate) index: usize,
     pub(crate) runtime: DiskRuntime,
@@ -59,6 +78,8 @@ pub struct RemovedDiskRuntime {
 pub struct DiskRuntimeStore {
     next_disk_number: u64,
     runtimes: Vec<DiskRuntime>,
+    network_server_require_tls: BTreeMap<String, bool>,
+    undecided_network_servers: BTreeSet<String>,
 }
 
 pub struct DiskRuntime {
@@ -78,6 +99,8 @@ impl Default for DiskRuntimeStore {
         Self {
             next_disk_number: 1,
             runtimes: Vec::new(),
+            network_server_require_tls: BTreeMap::new(),
+            undecided_network_servers: BTreeSet::new(),
         }
     }
 }
@@ -141,6 +164,66 @@ impl DiskRuntimeStore {
         })
     }
 
+    pub fn network_server_tls_policy_status(
+        &self,
+        server_addr: &str,
+    ) -> NetworkServerTlsPolicyStatus {
+        if let Some(require_tls) = self.network_server_require_tls.get(server_addr) {
+            return NetworkServerTlsPolicyStatus::Decided {
+                require_tls: *require_tls,
+            };
+        }
+
+        if self.undecided_network_servers.contains(server_addr) {
+            return NetworkServerTlsPolicyStatus::Undecided;
+        }
+
+        NetworkServerTlsPolicyStatus::Absent
+    }
+
+    pub fn set_network_server_require_tls(
+        &mut self,
+        server_addr: impl Into<String>,
+        require_tls: bool,
+    ) {
+        let server_addr = server_addr.into();
+        self.undecided_network_servers.remove(&server_addr);
+        self.network_server_require_tls
+            .insert(server_addr, require_tls);
+    }
+
+    pub fn mark_network_server_tls_policy_undecided(&mut self, server_addr: impl Into<String>) {
+        let server_addr = server_addr.into();
+        if self.network_server_require_tls.contains_key(&server_addr) {
+            return;
+        }
+        self.undecided_network_servers.insert(server_addr);
+    }
+
+    pub fn clear_unreferenced_network_server_policies(&mut self) {
+        let referenced_servers = self.referenced_network_server_addrs();
+        self.network_server_require_tls
+            .retain(|server_addr, _| referenced_servers.contains(server_addr));
+        self.undecided_network_servers
+            .retain(|server_addr| referenced_servers.contains(server_addr));
+    }
+
+    pub fn mark_missing_network_server_policies_undecided(&mut self) {
+        for server_addr in self.referenced_network_server_addrs() {
+            if !self.network_server_require_tls.contains_key(&server_addr) {
+                self.undecided_network_servers.insert(server_addr);
+            }
+        }
+    }
+
+    pub fn persisted_network_server_require_tls(&self) -> BTreeMap<String, bool> {
+        self.network_server_require_tls.clone()
+    }
+
+    pub fn undecided_network_server_addrs(&self) -> Vec<String> {
+        self.undecided_network_servers.iter().cloned().collect()
+    }
+
     fn bump_next_disk_number_from_local_disk_id(&mut self, local_disk_id: &str) {
         let Some(number_text) = local_disk_id.strip_prefix("disk-") else {
             return;
@@ -153,6 +236,13 @@ impl DiskRuntimeStore {
         if number >= self.next_disk_number {
             self.next_disk_number = number + 1;
         }
+    }
+
+    fn referenced_network_server_addrs(&self) -> BTreeSet<String> {
+        self.runtimes
+            .iter()
+            .filter_map(|runtime| runtime.server_addr().map(|value| value.to_string()))
+            .collect()
     }
 }
 
@@ -509,6 +599,8 @@ fn normalize_network_cache_enabled(
 #[cfg(test)]
 mod tests {
     use super::DiskRuntime;
+    use super::DiskRuntimeStore;
+    use super::NetworkServerTlsPolicyStatus;
 
     #[test]
     fn new_network_forces_cache_off_when_configured_read_only_is_enabled() {
@@ -551,5 +643,76 @@ mod tests {
 
         assert!(runtime.configured_read_only());
         assert_eq!(runtime.network_cache_enabled(), Some(false));
+    }
+
+    #[test]
+    fn clear_unreferenced_network_server_policies_prunes_decided_and_undecided_servers() {
+        let mut store = DiskRuntimeStore::default();
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            "127.0.0.1:9001".to_string(),
+            "remote-a".to_string(),
+            "claim-a".to_string(),
+            4096,
+            false,
+            false,
+            false,
+            0,
+            false,
+        );
+        runtime.set_network_unmounted(4096, false);
+        store.insert_runtime(runtime);
+        store.set_network_server_require_tls("127.0.0.1:9001", true);
+        store.set_network_server_require_tls("127.0.0.1:9002", false);
+        store.mark_network_server_tls_policy_undecided("127.0.0.1:9003");
+
+        store.clear_unreferenced_network_server_policies();
+
+        assert_eq!(
+            store.network_server_tls_policy_status("127.0.0.1:9001"),
+            NetworkServerTlsPolicyStatus::Decided { require_tls: true }
+        );
+        assert_eq!(
+            store.network_server_tls_policy_status("127.0.0.1:9002"),
+            NetworkServerTlsPolicyStatus::Absent
+        );
+        assert_eq!(
+            store.network_server_tls_policy_status("127.0.0.1:9003"),
+            NetworkServerTlsPolicyStatus::Absent
+        );
+    }
+
+    #[test]
+    fn mark_missing_network_server_policies_undecided_marks_referenced_server_without_policy() {
+        let mut store = DiskRuntimeStore::default();
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            "127.0.0.1:9001".to_string(),
+            "remote-a".to_string(),
+            "claim-a".to_string(),
+            4096,
+            false,
+            false,
+            false,
+            0,
+            false,
+        );
+        runtime.set_network_unmounted(4096, false);
+        store.insert_runtime(runtime);
+
+        store.mark_missing_network_server_policies_undecided();
+
+        assert_eq!(
+            store.network_server_tls_policy_status("127.0.0.1:9001"),
+            NetworkServerTlsPolicyStatus::Undecided
+        );
+        assert_eq!(
+            store.undecided_network_server_addrs(),
+            vec!["127.0.0.1:9001".to_string()]
+        );
     }
 }

@@ -9,6 +9,7 @@ use crate::state::network_client::OpenedNetworkDiskSession;
 pub(super) struct NetworkRescanTask {
     pub(super) local_disk_id: String,
     pub(super) server_addr: String,
+    pub(super) require_tls: Option<bool>,
     pub(super) remote_disk_id: String,
     pub(super) auth_material: String,
     pub(super) compression_enabled: bool,

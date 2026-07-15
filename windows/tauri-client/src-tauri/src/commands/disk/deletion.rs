@@ -45,7 +45,7 @@ pub(super) fn delete_disk(
     }
 
     if let Err(error) =
-        persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())
+        persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store_mut())
     {
         disk_catalog.restore_removed_runtime(removed_runtime);
         return Err(error);
@@ -88,7 +88,7 @@ pub(super) fn undo_delete_disk(
     disk_catalog.restore_removed_runtime(pending_deletion.removed_runtime);
 
     if let Err(error) =
-        persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())
+        persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store_mut())
     {
         let removed_runtime = disk_catalog.remove_runtime(&local_disk_id).ok_or_else(|| {
             ApiError::new("disk-not-found", "磁盘不存在", Some(local_disk_id.clone()))

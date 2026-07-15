@@ -3,6 +3,9 @@ import { computed } from "vue";
 
 const props = defineProps<{
   serverAddr: string;
+  requireTls: boolean;
+  requireTlsLocked: boolean;
+  requireTlsUndecided: boolean;
   diskName: string;
   claimCode: string;
   canEditDraft: boolean;
@@ -18,6 +21,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   "update:serverAddr": [value: string];
+  "update:requireTls": [value: boolean];
   "update:diskName": [value: string];
   "update:claimCode": [value: string];
   testConnection: [];
@@ -27,6 +31,11 @@ const emit = defineEmits<{
 const serverAddrModel = computed({
   get: () => props.serverAddr,
   set: (value: string) => emit("update:serverAddr", value),
+});
+
+const requireTlsModel = computed({
+  get: () => props.requireTls,
+  set: (value: boolean) => emit("update:requireTls", value),
 });
 
 const diskNameModel = computed({
@@ -61,6 +70,28 @@ const claimCodeModel = computed({
             placeholder="输入服务器 IP 或地址"
             :disabled="interactionLocked || testing || submitting || adding || removingRemoteDiskId !== null"
           />
+        </div>
+
+        <div class="network-dialog__tls-row">
+          <span class="network-dialog__tls-label">强制 TLS</span>
+          <el-switch
+            v-model="requireTlsModel"
+            :disabled="
+              interactionLocked ||
+              testing ||
+              submitting ||
+              adding ||
+              removingRemoteDiskId !== null ||
+              requireTlsLocked
+            "
+          />
+        </div>
+
+        <p v-if="requireTlsUndecided" class="network-dialog__tls-note">
+          该服务器的 TLS 策略未决，当前版本暂不支持在这里直接决定。
+        </p>
+
+        <div class="network-dialog__test-row">
           <el-button
             class="network-dialog__test-button network-dialog__utility-button"
             type="primary"
@@ -129,15 +160,40 @@ const claimCodeModel = computed({
 }
 
 .network-dialog__server-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 12px;
-  align-items: center;
+  display: flex;
   width: 100%;
 }
 
 .network-dialog__server-row .el-input {
   min-width: 0;
+  width: 100%;
+}
+
+.network-dialog__tls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  margin-top: 12px;
+}
+
+.network-dialog__tls-label {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.network-dialog__tls-note {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.network-dialog__test-row {
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+  margin-top: 12px;
 }
 
 .network-dialog__status-badge {
@@ -199,7 +255,7 @@ const claimCodeModel = computed({
 }
 
 .network-dialog__test-button {
-  justify-self: end;
+  min-width: 84px;
 }
 
 .network-dialog__divider {

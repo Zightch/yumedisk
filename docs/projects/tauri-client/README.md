@@ -43,6 +43,13 @@ yumedisk://import-network-disk?entry=<urlencoded entry url>
 - `display_name`
 - `server_addr`
 - `claim_code`
+- `require_tls`
+
+其中：
+
+- `require_tls` 固定从 `entry` URL 返回 JSON 解析
+- 不从外层 `yumedisk://...` URL 参数直接解析 `require_tls`
+- `require_tls` 缺失时按 `true` 处理
 
 固定不做：
 

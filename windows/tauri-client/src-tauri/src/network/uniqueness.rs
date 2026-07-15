@@ -163,6 +163,7 @@ mod tests {
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
             "127.0.0.1:9001".to_string(),
+            true,
             connection,
         );
         draft.insert_item(NetworkDraftItem {
@@ -199,6 +200,7 @@ mod tests {
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
             "127.0.0.1:9013".to_string(),
+            true,
             connection,
         );
         draft.insert_item(NetworkDraftItem {
@@ -259,6 +261,7 @@ mod tests {
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
             "127.0.0.1:9015".to_string(),
+            true,
             connection,
         );
         draft.insert_item(NetworkDraftItem {

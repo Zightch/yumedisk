@@ -1,8 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AppSessionSnapshot } from "../../entities/appSession/model";
+import type {
+  AppSessionSnapshot,
+  RestoreClientStateSnapshot,
+} from "../../entities/appSession/model";
 
-export async function restoreClientState(): Promise<void> {
-  return invoke<void>("restore_client_state");
+export async function restoreClientState(): Promise<RestoreClientStateSnapshot> {
+  return invoke<RestoreClientStateSnapshot>("restore_client_state");
 }
 
 export async function openAppSession(): Promise<AppSessionSnapshot> {

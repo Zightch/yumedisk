@@ -131,7 +131,7 @@ fn execute_runtime_rescan(app: &AppHandle) -> Result<(), ApiError> {
             app_session_event = settle_outcome.app_session_event;
         }
         let plans = runtime_flow::collect_network_rescan_plans(disk_catalog.runtime_store());
-        persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())?;
+        persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store_mut())?;
         (plans, app_session_event)
     };
     emit_runtime_disks_changed(app);
@@ -167,7 +167,7 @@ fn execute_runtime_rescan(app: &AppHandle) -> Result<(), ApiError> {
                         );
                         persistence_service::save_client_state(
                             &state.backend,
-                            disk_catalog.runtime_store(),
+                            disk_catalog.runtime_store_mut(),
                         )?;
                         None
                     }
@@ -188,7 +188,7 @@ fn execute_runtime_rescan(app: &AppHandle) -> Result<(), ApiError> {
                         );
                         persistence_service::save_client_state(
                             &state.backend,
-                            disk_catalog.runtime_store(),
+                            disk_catalog.runtime_store_mut(),
                         )?;
                         settle_outcome.app_session_event
                     }
@@ -311,7 +311,10 @@ fn finalize_runtime_rescan_side_effects(
             &state.network_client,
         );
         if settle_outcome.runtime_changed {
-            persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())?;
+            persistence_service::save_client_state(
+                &state.backend,
+                disk_catalog.runtime_store_mut(),
+            )?;
         }
         settle_outcome
     };

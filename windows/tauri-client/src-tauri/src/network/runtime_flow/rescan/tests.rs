@@ -74,6 +74,15 @@ fn default_runtime_config_handle() -> network_core::config::NetworkRuntimeConfig
     network_core::config::NetworkRuntimeConfigHandle::default()
 }
 
+fn insert_plaintext_network_runtime(runtime_store: &mut DiskRuntimeStore, runtime: DiskRuntime) {
+    let server_addr = runtime
+        .server_addr()
+        .expect("network runtime should expose server addr")
+        .to_string();
+    runtime_store.insert_runtime(runtime);
+    runtime_store.set_network_server_require_tls(server_addr, false);
+}
+
 impl ConnectedSessionHarness {
     fn new(session_id: u64) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
@@ -345,7 +354,7 @@ fn rescan_network_runtimes_reuses_live_opened_session() {
     let network_client_mutex = Mutex::new(network_client);
 
     let mut runtime_store = DiskRuntimeStore::default();
-    runtime_store.insert_runtime(DiskRuntime::new_network(
+    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
         "disk-1".to_string(),
         "network-disk".to_string(),
         false,
@@ -409,7 +418,7 @@ fn rescan_network_runtimes_keeps_mounted_runtime_mounted_when_session_is_live() 
         true,
     );
     runtime.set_mounted(7);
-    runtime_store.insert_runtime(runtime);
+    insert_plaintext_network_runtime(&mut runtime_store, runtime);
 
     rescan_network_runtimes(&backend, &mut runtime_store, &network_client_mutex);
 
@@ -483,7 +492,7 @@ fn rescan_network_runtimes_reopens_stale_mounted_runtime_as_unmounted() {
         false,
     );
     runtime.set_mounted(9);
-    runtime_store.insert_runtime(runtime);
+    insert_plaintext_network_runtime(&mut runtime_store, runtime);
 
     rescan_network_runtimes(&backend, &mut runtime_store, &network_client_mutex);
 
@@ -532,7 +541,7 @@ fn rescan_network_runtimes_keeps_only_ro_when_backend_conflicts_with_rw() {
     let network_client_mutex = Mutex::new(NetworkClientState::default());
 
     let mut runtime_store = DiskRuntimeStore::default();
-    runtime_store.insert_runtime(DiskRuntime::new_network(
+    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
         "disk-2".to_string(),
         "rw-disk".to_string(),
         false,
@@ -547,7 +556,7 @@ fn rescan_network_runtimes_keeps_only_ro_when_backend_conflicts_with_rw() {
         0,
         false,
     ));
-    runtime_store.insert_runtime(DiskRuntime::new_network(
+    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
         "disk-1".to_string(),
         "ro-disk".to_string(),
         false,
@@ -633,7 +642,7 @@ fn rescan_network_runtimes_keeps_smallest_ro_local_disk_id_for_backend_conflict(
     let network_client_mutex = Mutex::new(NetworkClientState::default());
 
     let mut runtime_store = DiskRuntimeStore::default();
-    runtime_store.insert_runtime(DiskRuntime::new_network(
+    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
         "disk-10".to_string(),
         "ro-10".to_string(),
         false,
@@ -648,7 +657,7 @@ fn rescan_network_runtimes_keeps_smallest_ro_local_disk_id_for_backend_conflict(
         0,
         false,
     ));
-    runtime_store.insert_runtime(DiskRuntime::new_network(
+    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
         "disk-2".to_string(),
         "ro-2".to_string(),
         false,
@@ -733,7 +742,7 @@ fn resolve_network_rescan_plan_updates_emits_progress_then_finished() {
     let network_client_mutex = Mutex::new(NetworkClientState::default());
 
     let mut runtime_store = DiskRuntimeStore::default();
-    runtime_store.insert_runtime(DiskRuntime::new_network(
+    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
         "disk-1".to_string(),
         "disk-one".to_string(),
         false,
@@ -748,7 +757,7 @@ fn resolve_network_rescan_plan_updates_emits_progress_then_finished() {
         0,
         false,
     ));
-    runtime_store.insert_runtime(DiskRuntime::new_network(
+    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
         "disk-2".to_string(),
         "disk-two".to_string(),
         false,

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::convert::TryFrom;
 use std::env;
 use std::fmt;
@@ -9,7 +10,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
-pub const CONFIG_VERSION: u32 = 3;
+pub const CONFIG_VERSION: u32 = 4;
 const CONFIG_DIR_NAME: &str = ".yumedisk";
 const CONFIG_FILE_NAME: &str = "client.json";
 
@@ -84,6 +85,16 @@ pub struct PersistedAppSessionConfig {
 pub struct PersistedClientConfig {
     pub version: u32,
     pub session_config: PersistedAppSessionConfig,
+    #[serde(default)]
+    pub network_server_require_tls: BTreeMap<String, bool>,
+    pub disks: Vec<PersistedDiskRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedClientConfigV3 {
+    pub version: u32,
+    pub session_config: PersistedAppSessionConfig,
     pub disks: Vec<PersistedDiskRecord>,
 }
 
@@ -98,6 +109,7 @@ impl Default for PersistedClientConfig {
                 initial_session_notice_queue_capacity: backend_rust::SessionConfig::default()
                     .initial_session_notice_queue_capacity,
             },
+            network_server_require_tls: BTreeMap::new(),
             disks: Vec::new(),
         }
     }
@@ -193,18 +205,34 @@ pub fn load_client_config() -> Result<PersistedClientConfig, ClientConfigStoreEr
         .and_then(|value| u32::try_from(value).ok())
         .unwrap_or(0);
 
-    if version != CONFIG_VERSION {
-        return Err(ClientConfigStoreError::UnsupportedVersion(version));
-    }
-
-    let config: PersistedClientConfig = serde_json::from_value(config_value).map_err(|source| {
-        ClientConfigStoreError::ParseFailed {
-            path: path.clone(),
-            source,
+    match version {
+        3 => {
+            let config_v3: PersistedClientConfigV3 =
+                serde_json::from_value(config_value).map_err(|source| {
+                    ClientConfigStoreError::ParseFailed {
+                        path: path.clone(),
+                        source,
+                    }
+                })?;
+            Ok(PersistedClientConfig {
+                version: CONFIG_VERSION,
+                session_config: config_v3.session_config,
+                network_server_require_tls: BTreeMap::new(),
+                disks: config_v3.disks,
+            })
         }
-    })?;
-
-    Ok(config)
+        CONFIG_VERSION => {
+            let config: PersistedClientConfig =
+                serde_json::from_value(config_value).map_err(|source| {
+                    ClientConfigStoreError::ParseFailed {
+                        path: path.clone(),
+                        source,
+                    }
+                })?;
+            Ok(config)
+        }
+        other => Err(ClientConfigStoreError::UnsupportedVersion(other)),
+    }
 }
 
 pub fn save_client_config(config: &PersistedClientConfig) -> Result<(), ClientConfigStoreError> {
@@ -246,12 +274,13 @@ mod tests {
     #[test]
     fn network_disk_flags_default_to_false_when_missing_from_config() {
         let config: PersistedClientConfig = serde_json::from_value(json!({
-            "version": 3,
+            "version": 4,
             "sessionConfig": {
                 "heartbeatIntervalMs": 1000,
                 "initialResponseQueueCapacity": 16,
                 "initialSessionNoticeQueueCapacity": 8
             },
+            "networkServerRequireTls": {},
             "disks": [{
                 "localDiskId": "disk-1",
                 "diskName": "network-disk",
@@ -280,5 +309,21 @@ mod tests {
             }
             other => panic!("expected network config, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn missing_network_server_require_tls_field_defaults_to_empty_map() {
+        let config: PersistedClientConfig = serde_json::from_value(json!({
+            "version": 3,
+            "sessionConfig": {
+                "heartbeatIntervalMs": 1000,
+                "initialResponseQueueCapacity": 16,
+                "initialSessionNoticeQueueCapacity": 8
+            },
+            "disks": []
+        }))
+        .expect("config should parse");
+
+        assert!(config.network_server_require_tls.is_empty());
     }
 }

@@ -16,6 +16,7 @@ use crate::commands::window;
 use crate::network::cleanup;
 use crate::network::gateway_ops;
 use crate::network::lock_network_client;
+use crate::network::server_tls_policy::resolve_network_server_require_tls;
 use crate::network::uniqueness;
 use crate::state::browser_import_preview::{
     BrowserImportPreviewCleanupPlan, BrowserImportPreviewDismissOutcome,
@@ -45,6 +46,8 @@ struct EntryPreviewResponse {
     display_name: String,
     server_addr: String,
     claim_code: String,
+    #[serde(default = "default_require_tls")]
+    require_tls: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +218,7 @@ pub fn resolve_entry_preview(
         display_name: entry_preview.display_name,
         server_addr: entry_preview.server_addr,
         claim_code: entry_preview.claim_code,
+        require_tls: entry_preview.require_tls,
         received_at_ms: current_time_millis(),
     })
 }
@@ -247,7 +251,7 @@ fn spawn_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepareTask) {
 
 fn run_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepareTask) {
     match prepare_preview_session(&app, &task) {
-        Ok((remote_disk_id, session, metadata)) => {
+        Ok((require_tls, remote_disk_id, session, metadata)) => {
             let Some(state) = app.try_state::<ClientState>() else {
                 let _ = session.close();
                 return;
@@ -259,6 +263,7 @@ fn run_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepareTask) {
                     .expect("browser import preview mutex should not be poisoned");
                 preview_state.complete_prepare_success(
                     task.preview_id,
+                    require_tls,
                     remote_disk_id,
                     session,
                     metadata,
@@ -298,12 +303,12 @@ fn run_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepareTask) {
 fn prepare_preview_session(
     app: &AppHandle,
     task: &BrowserImportPreviewPrepareTask,
-) -> Result<(String, DiskSession, SessionMetadata), String> {
+) -> Result<(bool, String, DiskSession, SessionMetadata), String> {
     let Some(state) = app.try_state::<ClientState>() else {
         return Err("客户端状态不可用".to_string());
     };
 
-    {
+    let require_tls = {
         let mut disk_catalog = state
             .disk_catalog
             .lock()
@@ -313,10 +318,20 @@ fn prepare_preview_session(
             disk_catalog.runtime_store_mut(),
             &state.network_client,
         );
-    }
+        resolve_network_server_require_tls(
+            disk_catalog.runtime_store(),
+            &task.server_addr,
+            task.require_tls,
+        )
+        .map_err(|error| error.message)?
+    };
 
-    let connection = gateway_ops::acquire_connection(&state.network_client, &task.server_addr)
-        .map_err(|_| "连接失败".to_string())?;
+    let connection = gateway_ops::acquire_connection(
+        &state.network_client,
+        &task.server_addr,
+        require_tls,
+    )
+    .map_err(|_| "连接失败".to_string())?;
     let auth = match gateway_ops::authenticate(Arc::clone(&connection), &task.claim_code) {
         Ok(auth) => auth,
         Err(_) => {
@@ -347,7 +362,7 @@ fn prepare_preview_session(
             }
         };
 
-    Ok((remote_disk_id, session, metadata))
+    Ok((require_tls, remote_disk_id, session, metadata))
 }
 
 fn cleanup_dismissed_preview(state: &ClientState, cleanup: BrowserImportPreviewCleanupPlan) {
@@ -394,6 +409,18 @@ fn submit_confirmed_preview(
             .expect("disk catalog mutex should not be poisoned");
         let runtime_store = disk_catalog.runtime_store_mut();
         network_runtime::sync_runtime_state(&state.backend, runtime_store, &state.network_client);
+        let effective_require_tls = resolve_network_server_require_tls(
+            runtime_store,
+            &selection.server_addr,
+            selection.require_tls,
+        )?;
+        if effective_require_tls != selection.require_tls {
+            return Err(ApiError::new(
+                "network-server-tls-policy-conflict",
+                "网络盘 TLS 策略冲突",
+                Some(selection.server_addr.clone()),
+            ));
+        }
         {
             let network_client = lock_network_client(&state.network_client);
             uniqueness::ensure_unique_network_key(runtime_store, &network_client, &key, None)?;
@@ -410,9 +437,14 @@ fn submit_confirmed_preview(
             &local_disk_id,
             selection,
         ));
+        runtime_store.set_network_server_require_tls(
+            selection.server_addr.clone(),
+            selection.require_tls,
+        );
 
         if let Err(error) = persistence_service::save_client_state(&state.backend, runtime_store) {
             let _ = runtime_store.remove_runtime(&local_disk_id);
+            runtime_store.clear_unreferenced_network_server_policies();
             return Err(error);
         }
     }
@@ -517,6 +549,10 @@ fn fetch_entry_preview(entry_url: &str) -> Result<EntryPreviewResponse, Protocol
             Some(entry_url.to_string()),
         )
     })
+}
+
+fn default_require_tls() -> bool {
+    true
 }
 
 fn current_time_millis() -> u64 {
@@ -636,7 +672,7 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("accept should succeed");
             let mut request = [0_u8; 2048];
             let _ = stream.read(&mut request);
-            let body = r#"{"display_name":"disk-a","server_addr":"127.0.0.1:9736","claim_code":"claim-1"}"#;
+            let body = r#"{"display_name":"disk-a","server_addr":"127.0.0.1:9736","claim_code":"claim-1","require_tls":false}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -658,6 +694,38 @@ mod tests {
         assert_eq!(preview.display_name, "disk-a");
         assert_eq!(preview.server_addr, "127.0.0.1:9736");
         assert_eq!(preview.claim_code, "claim-1");
+        assert!(!preview.require_tls);
         assert!(preview.received_at_ms > 0);
+    }
+
+    #[test]
+    fn entry_preview_require_tls_defaults_to_true_when_missing() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener.local_addr().expect("address should exist");
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request);
+            let body =
+                r#"{"display_name":"disk-b","server_addr":"127.0.0.1:9737","claim_code":"claim-2"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("response should write");
+        });
+        let protocol_uri = format!(
+            "yumedisk://import-network-disk?entry={}",
+            url::form_urlencoded::byte_serialize(
+                format!("http://{}/api/browser-import/entry?token=def", address).as_bytes()
+            )
+            .collect::<String>()
+        );
+
+        let preview = resolve_entry_preview(&protocol_uri).expect("preview should resolve");
+        assert!(preview.require_tls);
     }
 }

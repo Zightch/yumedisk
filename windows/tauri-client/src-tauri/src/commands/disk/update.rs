@@ -47,7 +47,7 @@ pub(super) fn update_disk(
         });
 
     if let Err(error) =
-        persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store())
+        persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store_mut())
     {
         let runtime = disk_catalog
             .runtime_store_mut()

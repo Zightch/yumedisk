@@ -117,7 +117,7 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
                 if changed {
                     let _ = persistence_service::save_client_state(
                         &state.backend,
-                        disk_catalog.runtime_store(),
+                        disk_catalog.runtime_store_mut(),
                     );
                 }
                 let app_session_event = backend_result.app_session_failed.map(|status_text| {
@@ -246,6 +246,7 @@ pub fn run() {
             commands::disk::undo_delete_disk,
             commands::disk::commit_deleted_disk,
             commands::disk::update_disk,
+            commands::network_disk::query_network_server_tls_policy,
             commands::network_disk::test_network_connection,
             commands::network_disk::create_network_draft,
             commands::network_disk::add_network_draft_item,
