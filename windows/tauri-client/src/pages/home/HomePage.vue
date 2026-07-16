@@ -9,6 +9,7 @@ import CreateMemoryDiskDialog from "../../features/createMemoryDisk/CreateMemory
 import EditDiskDialog from "../../features/editDisk/EditDiskDialog.vue";
 import { mapHomeDiskDisplayItems } from "../../features/homeBootstrap/homeDisplayMapper";
 import { useHomeBootstrap } from "../../features/homeBootstrap/useHomeBootstrap";
+import UndecidedTlsDecisionDialog from "../../features/undecidedTlsDecision/UndecidedTlsDecisionDialog.vue";
 import { useRemoveDiskFlow } from "../../features/removeDisk/useRemoveDiskFlow";
 import AppSessionStatusDialog from "../../features/appSessionStatus/AppSessionStatusDialog.vue";
 import CreateNetworkDiskDialog from "../../features/createNetworkDisk/CreateNetworkDiskDialog.vue";
@@ -49,6 +50,13 @@ const {
   rescanLoading,
   retryOpenAppSessionFlow,
   runtimeDisks,
+  undecidedTlsVisible,
+  undecidedTlsServerAddrs,
+  undecidedTlsSelections,
+  undecidedTlsSubmitting,
+  undecidedTlsErrorText,
+  updateUndecidedTlsSelection,
+  confirmUndecidedTlsDecisions,
   appSessionPhase,
   appSessionStatusText,
 } = useHomeBootstrap();
@@ -266,6 +274,15 @@ async function handleConfirmBrowserImportPreview() {
     :app-session-phase="appSessionPhase"
     :app-session-status-text="appSessionStatusText"
     @retry="handleRetryAppSession"
+  />
+  <UndecidedTlsDecisionDialog
+    :visible="undecidedTlsVisible"
+    :server-addrs="undecidedTlsServerAddrs"
+    :decisions="undecidedTlsSelections"
+    :submitting="undecidedTlsSubmitting"
+    :error-text="undecidedTlsErrorText"
+    @update-decision="updateUndecidedTlsSelection"
+    @confirm="confirmUndecidedTlsDecisions"
   />
   <CreateMemoryDiskDialog
     v-model="memoryCreateVisible"

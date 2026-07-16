@@ -71,39 +71,38 @@ const claimCodeModel = computed({
             :disabled="interactionLocked || testing || submitting || adding || removingRemoteDiskId !== null"
           />
         </div>
+      </el-form-item>
 
-        <div class="network-dialog__tls-row">
-          <span class="network-dialog__tls-label">强制 TLS</span>
-          <el-switch
-            v-model="requireTlsModel"
-            :disabled="
-              interactionLocked ||
-              testing ||
-              submitting ||
-              adding ||
-              removingRemoteDiskId !== null ||
-              requireTlsLocked
-            "
-          />
-        </div>
-
-        <p v-if="requireTlsUndecided" class="network-dialog__tls-note">
-          该服务器的 TLS 策略未决，当前版本暂不支持在这里直接决定。
-        </p>
-
-        <div class="network-dialog__test-row">
-          <el-button
-            class="network-dialog__test-button network-dialog__utility-button"
-            type="primary"
-            :loading="testing"
-            :disabled="interactionLocked || submitting || adding || removingRemoteDiskId !== null"
-            @click="emit('testConnection')"
-          >
-            测试连接
-          </el-button>
-        </div>
+      <el-form-item class="app-dialog-form__switch" label="强制 TLS">
+        <el-switch
+          v-model="requireTlsModel"
+          :disabled="
+            interactionLocked ||
+            testing ||
+            submitting ||
+            adding ||
+            removingRemoteDiskId !== null ||
+            requireTlsLocked
+          "
+        />
       </el-form-item>
     </el-form>
+
+    <p v-if="requireTlsUndecided" class="network-dialog__tls-note">
+      该服务器的 TLS 策略未决，当前版本暂不支持在这里直接决定。
+    </p>
+
+    <div class="network-dialog__test-row">
+      <el-button
+        class="network-dialog__test-button network-dialog__utility-button"
+        type="primary"
+        :loading="testing"
+        :disabled="interactionLocked || submitting || adding || removingRemoteDiskId !== null"
+        @click="emit('testConnection')"
+      >
+        测试连接
+      </el-button>
+    </div>
   </section>
 
   <el-divider class="network-dialog__divider" />
@@ -169,22 +168,8 @@ const claimCodeModel = computed({
   width: 100%;
 }
 
-.network-dialog__tls-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
-  margin-top: 12px;
-}
-
-.network-dialog__tls-label {
-  font-size: 13px;
-  color: var(--text-primary);
-}
-
 .network-dialog__tls-note {
-  margin: 8px 0 0;
+  margin: -4px 0 0;
   font-size: 12px;
   color: var(--text-muted);
 }

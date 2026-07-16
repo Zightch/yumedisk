@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
@@ -19,6 +22,12 @@ pub struct RestoreClientStateSnapshotDto {
     pub undecided_network_server_addrs: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistNetworkServerTlsDecisionsRequestDto {
+    pub decisions: BTreeMap<String, bool>,
+}
+
 #[tauri::command]
 pub fn restore_client_state(
     state: State<'_, ClientState>,
@@ -37,6 +46,14 @@ pub fn open_app_session(state: State<'_, ClientState>) -> Result<AppSessionSnaps
         ready: session.ready,
         state_text: session.state_text,
     })
+}
+
+#[tauri::command]
+pub fn persist_network_server_tls_decisions(
+    state: State<'_, ClientState>,
+    request: PersistNetworkServerTlsDecisionsRequestDto,
+) -> Result<(), ApiError> {
+    app_session_service::persist_network_server_tls_decisions(&state, request.decisions)
 }
 
 #[tauri::command]

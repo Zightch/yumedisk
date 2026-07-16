@@ -224,6 +224,7 @@ pub fn run() {
             commands::app_info::query_component_versions,
             commands::app_session::restore_client_state,
             commands::app_session::open_app_session,
+            commands::app_session::persist_network_server_tls_decisions,
             commands::app_session::notify_app_session_ready,
             commands::browser_import_preview::query_browser_import_preview_stack,
             commands::browser_import_preview::dismiss_browser_import_preview,

@@ -12,6 +12,16 @@ export async function openAppSession(): Promise<AppSessionSnapshot> {
   return invoke<AppSessionSnapshot>("open_app_session");
 }
 
+export async function persistNetworkServerTlsDecisions(
+  decisions: Record<string, boolean>,
+): Promise<void> {
+  return invoke<void>("persist_network_server_tls_decisions", {
+    request: {
+      decisions,
+    },
+  });
+}
+
 export async function notifyMainWindowReady(): Promise<void> {
   return invoke<void>("notify_main_window_ready");
 }
