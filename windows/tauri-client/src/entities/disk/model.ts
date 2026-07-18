@@ -18,7 +18,7 @@ export type HomeDiskMedia =
     }
   | {
       kind: "network";
-      serverAddr: string;
+      serverUrl: string;
       remoteDiskId: string;
       capacityBytes: number;
       cacheEnabled: boolean;
@@ -138,28 +138,16 @@ export interface PickRawFilePathResponse {
 }
 
 export interface TestNetworkConnectionRequest {
-  serverAddr: string;
-  requireTls: boolean;
+  serverUrl: string;
 }
 
 export interface CreateNetworkDraftRequest {
-  serverAddr: string;
-  requireTls: boolean;
-}
-
-export interface QueryNetworkServerTlsPolicyRequest {
-  serverAddr: string;
-}
-
-export interface NetworkServerTlsPolicy {
-  requireTls: boolean;
-  existingPolicy: boolean;
-  undecided: boolean;
+  serverUrl: string;
 }
 
 export interface NetworkDraftItem {
   diskName: string;
-  serverAddr: string;
+  serverUrl: string;
   remoteDiskId: string;
   capacityBytes: number;
   readOnly: boolean;
@@ -167,8 +155,7 @@ export interface NetworkDraftItem {
 
 export interface NetworkDraftSnapshot {
   draftId: string;
-  serverAddr: string;
-  requireTls: boolean;
+  serverUrl: string;
   items: NetworkDraftItem[];
 }
 

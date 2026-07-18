@@ -208,6 +208,8 @@ fn gateway_connection_fails_all_pending_when_transport_breaks() {
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept should succeed");
         expect_client_hello(&mut stream);
+        let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+        read_frame_into(&mut stream, &mut buffer).expect("request should arrive before disconnect");
         drop(stream);
     });
 

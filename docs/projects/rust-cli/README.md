@@ -32,7 +32,7 @@ yumedisk://import-network-disk?entry=<urlencoded entry url>
 当前 `entry` 响应字段固定为：
 
 - `display_name`
-- `server_addr`
+- `server_url`
 - `claim_code`
 - `consume_url`
 
@@ -65,7 +65,7 @@ yumedisk://import-network-disk?entry=<urlencoded entry url>
 当前 `entry` 成功返回后，`rust-cli` 固定打印：
 
 ```text
-protocol_entry_ok display_name="..." server_addr="..." claim_code="..." consume_url="..."
+protocol_entry_ok display_name="..." server_url="..." claim_code="..." consume_url="..."
 ```
 
 失败时固定打印：

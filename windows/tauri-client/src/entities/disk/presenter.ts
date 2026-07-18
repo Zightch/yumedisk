@@ -32,7 +32,7 @@ export function formatDiskDetailText(disk: HomeDiskListItem): string | null {
   }
 
   if (disk.media.kind === "network") {
-    return `${disk.media.serverAddr} · ${disk.media.remoteDiskId}`;
+    return `${disk.media.serverUrl} · ${disk.media.remoteDiskId}`;
   }
 
   return null;

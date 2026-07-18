@@ -11,7 +11,6 @@ use crate::api_error::ApiError;
 use crate::backend::persistence_service;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
-use crate::state::disk_runtime::NetworkServerTlsPolicyStatus;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkCreateDraft;
 use crate::state::network_client::NetworkDiskKey;
@@ -21,14 +20,13 @@ use crate::state::network_client::OpenedNetworkDiskSession;
 use super::cleanup;
 use super::gateway_ops;
 use super::lock_network_client;
-use super::server_tls_policy::resolve_network_server_require_tls;
 use super::uniqueness;
 use super::validation;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkDraftItemSnapshot {
     pub disk_name: String,
-    pub server_addr: String,
+    pub server_url: String,
     pub remote_disk_id: String,
     pub capacity_bytes: u64,
     pub read_only: bool,
@@ -37,15 +35,13 @@ pub struct NetworkDraftItemSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkCreateDraftSnapshot {
     pub draft_id: String,
-    pub server_addr: String,
-    pub require_tls: bool,
+    pub server_url: String,
     pub items: Vec<NetworkDraftItemSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateNetworkDraftRequest {
-    pub server_addr: String,
-    pub require_tls: bool,
+    pub server_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,32 +68,25 @@ pub struct DisposeNetworkDraftRequest {
 }
 
 pub fn test_connection(
-    runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
-    server_addr: &str,
-    requested_require_tls: bool,
+    server_url: &str,
 ) -> Result<(), ApiError> {
-    let server_addr = validation::validate_server_addr(server_addr)?;
-    let require_tls =
-        resolve_network_server_require_tls(runtime_store, server_addr, requested_require_tls)?;
-    gateway_ops::acquire_connection(network_client_mutex, server_addr, require_tls)
+    let server_url = validation::validate_server_url(server_url)?;
+    gateway_ops::acquire_connection(network_client_mutex, &server_url)
         .map(|_| ())
         .map_err(map_connect_error)
 }
 
 pub fn create_network_draft(
-    runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     request: CreateNetworkDraftRequest,
 ) -> Result<NetworkCreateDraftSnapshot, ApiError> {
-    let server_addr = validation::validate_server_addr(&request.server_addr)?.to_string();
-    let require_tls =
-        resolve_network_server_require_tls(runtime_store, &server_addr, request.require_tls)?;
-    let connection = gateway_ops::acquire_connection(network_client_mutex, &server_addr, require_tls)
+    let server_url = validation::validate_server_url(&request.server_url)?;
+    let connection = gateway_ops::acquire_connection(network_client_mutex, &server_url)
         .map_err(map_connect_error)?;
     let mut network_client = lock_network_client(network_client_mutex);
     let draft_id = network_client.allocate_draft_id();
-    let draft = NetworkCreateDraft::new(draft_id.clone(), server_addr, require_tls, connection);
+    let draft = NetworkCreateDraft::new(draft_id.clone(), server_url.to_string(), connection);
     let snapshot = map_draft_snapshot(&draft);
     network_client.insert_draft(draft);
     Ok(snapshot)
@@ -109,17 +98,17 @@ pub fn add_network_draft_item(
     request: AddNetworkDraftItemRequest,
 ) -> Result<NetworkCreateDraftSnapshot, ApiError> {
     let disk_name = validation::validate_disk_name(&request.disk_name)?.to_string();
-    let (server_addr, connection) = {
+    let (server_url, connection) = {
         let network_client = lock_network_client(network_client_mutex);
         let draft = network_client
             .draft(&request.draft_id)
             .ok_or_else(|| validation::draft_not_found_error(&request.draft_id))?;
-        (draft.server_addr.clone(), Arc::clone(&draft.connection))
+        (draft.server_url.clone(), Arc::clone(&draft.connection))
     };
 
     let auth = gateway_ops::authenticate(Arc::clone(&connection), &request.claim_code)
         .map_err(map_auth_error)?;
-    let key = NetworkDiskKey::new(server_addr.clone(), auth.disk_id().to_string());
+    let key = NetworkDiskKey::new(server_url.clone(), auth.disk_id().to_string());
 
     {
         let network_client = lock_network_client(network_client_mutex);
@@ -145,7 +134,7 @@ pub fn add_network_draft_item(
             Err(error) => {
                 let _ = cleanup::close_session_for_cleanup(&session);
                 let mut network_client = lock_network_client(network_client_mutex);
-                network_client.release_connection_after_session_close(&server_addr);
+                network_client.release_connection_after_session_close(&server_url);
                 return Err(map_metadata_error(error));
             }
         };
@@ -153,7 +142,7 @@ pub fn add_network_draft_item(
         let network_client = lock_network_client(network_client_mutex);
         if let Err(error) = uniqueness::ensure_unique_network_backend(
             &network_client,
-            &server_addr,
+            &server_url,
             &metadata.backend_id,
             None,
         ) {
@@ -230,7 +219,7 @@ pub fn submit_network_draft(
             )?;
             uniqueness::ensure_unique_network_backend(
                 &network_client,
-                &draft.server_addr,
+                &draft.server_url,
                 &item.metadata.backend_id,
                 Some(request.draft_id.as_str()),
             )?;
@@ -245,7 +234,7 @@ pub fn submit_network_draft(
             local_disk_id.clone(),
             item.disk_name.clone(),
             false,
-            draft.server_addr.clone(),
+            draft.server_url.clone(),
             item.key.remote_disk_id.clone(),
             item.auth_material.clone(),
             item.metadata.disk_size_bytes,
@@ -258,38 +247,9 @@ pub fn submit_network_draft(
         inserted_local_disk_ids.push(local_disk_id);
     }
 
-    let effective_require_tls =
-        resolve_network_server_require_tls(runtime_store, &draft.server_addr, draft.require_tls)?;
-    if effective_require_tls != draft.require_tls {
-        for local_disk_id in inserted_local_disk_ids.iter().rev() {
-            let _ = runtime_store.remove_runtime(local_disk_id);
-        }
-        return Err(ApiError::new(
-            "network-server-tls-policy-conflict",
-            "网络盘 TLS 策略冲突",
-            Some(draft.server_addr.clone()),
-        ));
-    }
-
-    let policy_status = runtime_store.network_server_tls_policy_status(&draft.server_addr);
-    runtime_store.set_network_server_require_tls(draft.server_addr.clone(), draft.require_tls);
-
     if let Err(error) = persistence_service::save_client_state(backend, runtime_store) {
         for local_disk_id in inserted_local_disk_ids.iter().rev() {
             let _ = runtime_store.remove_runtime(local_disk_id);
-        }
-        match policy_status {
-            NetworkServerTlsPolicyStatus::Decided { require_tls } => {
-                runtime_store.set_network_server_require_tls(draft.server_addr.clone(), require_tls);
-            }
-            NetworkServerTlsPolicyStatus::Undecided | NetworkServerTlsPolicyStatus::Absent => {
-                runtime_store.clear_unreferenced_network_server_policies();
-                if matches!(policy_status, NetworkServerTlsPolicyStatus::Undecided) {
-                    runtime_store.mark_network_server_tls_policy_undecided(
-                        draft.server_addr.clone(),
-                    );
-                }
-            }
         }
         return Err(error);
     }
@@ -327,21 +287,20 @@ pub fn dispose_network_draft(
     }
 
     let mut network_client = lock_network_client(network_client_mutex);
-    network_client.cleanup_connection_if_idle(&draft.server_addr);
+    network_client.cleanup_connection_if_idle(&draft.server_url);
     Ok(())
 }
 
 fn map_draft_snapshot(draft: &NetworkCreateDraft) -> NetworkCreateDraftSnapshot {
     NetworkCreateDraftSnapshot {
         draft_id: draft.draft_id.clone(),
-        server_addr: draft.server_addr.clone(),
-        require_tls: draft.require_tls,
+        server_url: draft.server_url.clone(),
         items: draft
             .items
             .values()
             .map(|item| NetworkDraftItemSnapshot {
                 disk_name: item.disk_name.clone(),
-                server_addr: item.key.server_addr.clone(),
+                server_url: item.key.server_url.clone(),
                 remote_disk_id: item.key.remote_disk_id.clone(),
                 capacity_bytes: item.metadata.disk_size_bytes,
                 read_only: item.metadata.read_only,

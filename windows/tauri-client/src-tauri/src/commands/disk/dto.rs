@@ -201,8 +201,8 @@ pub enum HomeDiskMediaDto {
         capacity_bytes: u64,
     },
     Network {
-        #[serde(rename = "serverAddr")]
-        server_addr: String,
+        #[serde(rename = "serverUrl")]
+        server_url: String,
         #[serde(rename = "remoteDiskId")]
         remote_disk_id: String,
         #[serde(rename = "capacityBytes")]

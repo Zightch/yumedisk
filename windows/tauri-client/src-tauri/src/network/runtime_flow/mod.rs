@@ -51,11 +51,11 @@ pub fn mount_network_disk(
                 Some(reason.to_string()),
             ));
         }
-        let (server_addr, remote_disk_id) = runtime
+        let (server_url, remote_disk_id) = runtime
             .network_key()
             .ok_or_else(|| ApiError::new("disk-not-network", "磁盘不是网络盘", None))?;
         (
-            NetworkDiskKey::new(server_addr, remote_disk_id),
+            NetworkDiskKey::new(server_url, remote_disk_id),
             runtime.configured_read_only(),
             runtime.network_cache_enabled().unwrap_or(false),
             runtime.read_split_bytes(),
@@ -81,7 +81,7 @@ pub fn mount_network_disk(
         {
             let mut network_client = lock_network_client(network_client_mutex);
             let _ = network_client.remove_opened_session(&key);
-            network_client.release_connection_after_session_close(&key.server_addr);
+            network_client.release_connection_after_session_close(&key.server_url);
         }
         if let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) {
             runtime.set_network_invalid(NETWORK_SESSION_MISSING_REASON.to_string());
@@ -178,12 +178,12 @@ pub fn prepare_deleted_network_runtime(
         );
     }
 
-    if let Some((server_addr, remote_disk_id)) = removed_runtime.runtime.network_key() {
-        let key = NetworkDiskKey::new(server_addr.clone(), remote_disk_id);
+    if let Some((server_url, remote_disk_id)) = removed_runtime.runtime.network_key() {
+        let key = NetworkDiskKey::new(server_url.clone(), remote_disk_id);
         let opened_session = {
             let mut network_client = lock_network_client(network_client_mutex);
             let opened_session = network_client.remove_opened_session(&key);
-            network_client.release_connection_after_session_close(&server_addr);
+            network_client.release_connection_after_session_close(&server_url);
             opened_session
         };
         if let Some(opened_session) = opened_session {
@@ -231,11 +231,11 @@ mod tests {
     }
 
     fn build_opened_session(
-        server_addr: &str,
+        server_url: &str,
         remote_disk_id: &str,
         session_id: u64,
     ) -> (NetworkDiskKey, OpenedNetworkDiskSession, DiskSession) {
-        let connection = stage_connection(TransportEndpoint::new(server_addr), session_id);
+        let connection = stage_connection(TransportEndpoint::new(server_url), session_id);
         let session = DiskSession::new(
             Arc::clone(&connection),
             session_id,
@@ -243,7 +243,7 @@ mod tests {
         )
         .expect("session should build");
         let session_handle = session.clone();
-        let key = NetworkDiskKey::new(server_addr, remote_disk_id);
+        let key = NetworkDiskKey::new(server_url, remote_disk_id);
         (
             key.clone(),
             OpenedNetworkDiskSession {

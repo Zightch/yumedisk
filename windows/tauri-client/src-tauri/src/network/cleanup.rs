@@ -14,10 +14,10 @@ use super::lock_network_client;
 
 pub fn remove_draft_sessions_by_session_id(
     network_client: &mut NetworkClientState,
-    server_addr: &str,
+    server_url: &str,
     session_id: u64,
 ) -> Vec<DiskSession> {
-    let draft_ids = network_client.draft_ids_for_server(server_addr);
+    let draft_ids = network_client.draft_ids_for_server(server_url);
     let mut removed = Vec::new();
 
     for draft_id in draft_ids {
@@ -46,9 +46,9 @@ pub fn remove_draft_sessions_by_session_id(
 
 pub fn remove_all_draft_sessions_for_server(
     network_client: &mut NetworkClientState,
-    server_addr: &str,
+    server_url: &str,
 ) -> Vec<DiskSession> {
-    let draft_ids = network_client.draft_ids_for_server(server_addr);
+    let draft_ids = network_client.draft_ids_for_server(server_url);
     let mut removed = Vec::new();
 
     for draft_id in draft_ids {
@@ -78,7 +78,7 @@ pub fn invalidate_runtime_by_key(
     };
 
     for runtime in runtime_store.runtimes_mut() {
-        let matches_key = runtime.server_addr() == Some(key.server_addr.as_str())
+        let matches_key = runtime.server_url() == Some(key.server_url.as_str())
             && runtime.remote_disk_id() == Some(key.remote_disk_id.as_str());
         if !matches_key {
             continue;
@@ -107,19 +107,19 @@ pub fn invalidate_runtime_by_local_disk_id(
     local_disk_id: &str,
     reason: &str,
 ) -> bool {
-    let Some((server_addr, remote_disk_id)) = runtime_store
+    let Some((server_url, remote_disk_id)) = runtime_store
         .find_runtime(local_disk_id)
         .and_then(|runtime| runtime.network_key())
     else {
         return false;
     };
 
-    let key = NetworkDiskKey::new(server_addr, remote_disk_id);
+    let key = NetworkDiskKey::new(server_url, remote_disk_id);
     invalidate_runtime_by_key(backend, runtime_store, network_client_mutex, &key, reason);
 
     {
         let mut network_client = lock_network_client(network_client_mutex);
-        network_client.release_connection_after_session_close(&key.server_addr);
+        network_client.release_connection_after_session_close(&key.server_url);
     }
 
     true

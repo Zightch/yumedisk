@@ -23,11 +23,11 @@ impl OpenedSessionTable {
 
     pub fn find_key_by_session_id(
         &self,
-        server_addr: &str,
+        server_url: &str,
         session_id: u64,
     ) -> Option<NetworkDiskKey> {
         self.entries.iter().find_map(|(key, session)| {
-            if key.server_addr == server_addr && session.session.session_id() == session_id {
+            if key.server_url == server_url && session.session.session_id() == session_id {
                 Some(key.clone())
             } else {
                 None
@@ -35,10 +35,10 @@ impl OpenedSessionTable {
         })
     }
 
-    pub fn keys_for_server(&self, server_addr: &str) -> Vec<NetworkDiskKey> {
+    pub fn keys_for_server(&self, server_url: &str) -> Vec<NetworkDiskKey> {
         self.entries
             .keys()
-            .filter(|key| key.server_addr == server_addr)
+            .filter(|key| key.server_url == server_url)
             .cloned()
             .collect()
     }

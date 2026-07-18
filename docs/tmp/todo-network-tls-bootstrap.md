@@ -17,24 +17,22 @@
 ## 2. 当前现状
 
 - 设计草案已落在 [network-tls-bootstrap-draft.md](./network-tls-bootstrap-draft.md)。
-- 客户端现状仍是 `server_addr + require_tls`、Hello capability 协商和 Hello 之后再决定 TLS。
-- `import` 还没有正式切到 `server_url` 作为唯一输入与连接复用键来源。
+- 客户端配置、draft、import、restore、rescan 和连接池已经统一使用严格解析并规范化的 `server_url`。
+- 客户端独立 `require_tls`、undecided TLS 状态和 UI 开关已经删除，但 `network-core` 内部仍保留旧 Hello capability 与 Hello 后 TLS 切层实现。
 - `gateway -> storer` 拨号端还没有收束到 `tls_enabled` 作为唯一 TLS 开关。
 - 正式协议文档、项目文档和 README 还没有按新口径同步。
 
 ## 3. 工作内容
 
-1. 客户端 URL 边界与连接键收束。
-   把 `server_addr` 替换为严格的 `server_url` 解析结果；统一 `import`、`draft`、`restore`、`rescan` 和持久化结构；connection pool 改为按规范化 `scheme://authority` 复用。
-2. 客户端 bootstrap 顺序与 Hello 收束。
+1. 客户端 bootstrap 顺序与 Hello 收束。
    把 `zydns` 改为 `TCP -> TLS -> Hello`；把 Hello 请求和成功响应 body 收回空值；删除 `require_tls`、Hello TLS capability 和相关错误分支。
-3. gateway-storer 拨号端 TLS 收束。
+2. gateway-storer 拨号端 TLS 收束。
    引入 `tls_enabled` 唯一开关；把 TLS 移到 Hello 之前；保持 cert/key 和 CA 为可预配置但仅在 `tls_enabled=true` 时实际加载；保留 cert/key 成对约束。
-4. listener 侧 TLS 启动与错误边界收束。
+3. listener 侧 TLS 启动与错误边界收束。
    统一 gateway/whole/storer listener 的 cert/key 成对规则、启动期加载错误、stdout 报错和非零退出行为；删除探测、协商和降级路径。
-5. 测试收束。
-   补齐 URL 解析、连接复用、bootstrap 顺序、模式不匹配、Hello 空 body、`tls_enabled=false` 保留路径但不访问文件等测试；清理失效旧测试。
-6. 文档、归档与提交收束。
+4. 测试收束。
+   补齐 bootstrap 顺序、模式不匹配、Hello 空 body、`tls_enabled=false` 保留路径但不访问文件等测试；清理失效旧测试。
+5. 文档、归档与提交收束。
    每个子步骤完成后，按工作流更新 `docs/progress/YYYY-MM-DD.md`、同步正式文档、检查 `.gitignore`、提交当前稳定结果，并停下等待确认。
 
 ## 4. 开发原则约束

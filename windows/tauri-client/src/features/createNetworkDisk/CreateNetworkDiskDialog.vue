@@ -34,8 +34,6 @@ const {
   handleRemoveDraftItem,
   handleSubmit,
   handleTestConnection,
-  requireTlsLocked,
-  requireTlsUndecided,
   removingRemoteDiskId,
   submitting,
   testing,
@@ -72,10 +70,7 @@ const {
       <div class="app-dialog__viewport network-dialog__viewport">
         <div class="app-dialog__content network-dialog__content">
           <NetworkDraftForm
-            :server-addr="form.serverAddr"
-            :require-tls="form.requireTls"
-            :require-tls-locked="requireTlsLocked"
-            :require-tls-undecided="requireTlsUndecided"
+            :server-url="form.serverUrl"
             :disk-name="form.diskName"
             :claim-code="form.claimCode"
             :can-edit-draft="canEditDraft"
@@ -87,8 +82,7 @@ const {
             :interaction-locked="interactionLocked"
             :connection-status-text="connectionStatusText"
             :connection-status-class="connectionStatusClass"
-            @update:server-addr="form.serverAddr = $event"
-            @update:require-tls="form.requireTls = $event"
+            @update:server-url="form.serverUrl = $event"
             @update:disk-name="form.diskName = $event"
             @update:claim-code="form.claimCode = $event"
             @test-connection="handleTestConnection"

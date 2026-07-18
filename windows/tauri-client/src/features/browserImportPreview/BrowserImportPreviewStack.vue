@@ -111,7 +111,7 @@ function formatReadOnlyText(entry: BrowserImportPreviewStackEntry): string {
             </div>
             <div class="browser-import-preview__field">
               <dt>服务器地址</dt>
-              <dd>{{ entry.serverAddr }}</dd>
+              <dd>{{ entry.serverUrl }}</dd>
             </div>
             <div class="browser-import-preview__field">
               <dt>领盘码</dt>

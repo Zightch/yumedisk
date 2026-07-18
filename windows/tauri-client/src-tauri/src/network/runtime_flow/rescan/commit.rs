@@ -36,14 +36,14 @@ pub(crate) fn finalize_network_rescan_resolution_sessions(
 ) {
     commit_server_actions(
         network_client_mutex,
-        &resolution.server_addr,
+        &resolution.server_url,
         resolution.actions,
     );
 }
 
 fn commit_server_actions(
     network_client_mutex: &Mutex<NetworkClientState>,
-    server_addr: &str,
+    server_url: &str,
     actions: Vec<NetworkResolvedAction>,
 ) {
     let (sessions_to_close, sessions_to_insert) = {
@@ -86,7 +86,7 @@ fn commit_server_actions(
             network_client.insert_opened_session(opened_session);
         }
         if closed_any_session {
-            network_client.release_connection_after_session_close(server_addr);
+            network_client.release_connection_after_session_close(server_url);
         }
     }
 }

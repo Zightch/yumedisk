@@ -8,8 +8,7 @@ use crate::state::network_client::OpenedNetworkDiskSession;
 #[derive(Debug, Clone)]
 pub(super) struct NetworkRescanTask {
     pub(super) local_disk_id: String,
-    pub(super) server_addr: String,
-    pub(super) require_tls: Option<bool>,
+    pub(super) server_url: String,
     pub(super) remote_disk_id: String,
     pub(super) auth_material: String,
     pub(super) compression_enabled: bool,
@@ -18,13 +17,13 @@ pub(super) struct NetworkRescanTask {
 
 #[derive(Debug, Clone)]
 pub(crate) struct NetworkRescanServerPlan {
-    pub(super) server_addr: String,
+    pub(super) server_url: String,
     pub(super) tasks: Vec<NetworkRescanTask>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct NetworkRescanServerResolution {
-    pub(super) server_addr: String,
+    pub(super) server_url: String,
     pub(super) actions: Vec<NetworkResolvedAction>,
 }
 
@@ -90,7 +89,7 @@ pub(super) struct NetworkResolvedAction {
 
 impl NetworkRescanTask {
     pub(super) fn key(&self) -> NetworkDiskKey {
-        NetworkDiskKey::new(self.server_addr.clone(), self.remote_disk_id.clone())
+        NetworkDiskKey::new(self.server_url.clone(), self.remote_disk_id.clone())
     }
 }
 

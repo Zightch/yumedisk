@@ -5,9 +5,8 @@ use serde::Serialize;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserImportPreviewResolvedItemData {
     pub display_name: String,
-    pub server_addr: String,
+    pub server_url: String,
     pub claim_code: String,
-    pub require_tls: bool,
     pub received_at_ms: u64,
 }
 
@@ -24,7 +23,7 @@ pub enum BrowserImportPreviewPreparePhase {
 pub struct BrowserImportPreviewStackItem {
     pub preview_id: u64,
     pub display_name: String,
-    pub server_addr: String,
+    pub server_url: String,
     pub claim_code: String,
     pub received_at_ms: u64,
     pub prepare_phase: BrowserImportPreviewPreparePhase,
@@ -50,9 +49,8 @@ impl BrowserImportPreviewStackSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserImportPreviewPrepareTask {
     pub preview_id: u64,
-    pub server_addr: String,
+    pub server_url: String,
     pub claim_code: String,
-    pub require_tls: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,10 +93,10 @@ pub struct BrowserImportPreviewPresentationUpdate {
 pub enum BrowserImportPreviewCleanupPlan {
     None,
     ConnectionOnly {
-        server_addr: String,
+        server_url: String,
     },
     Session {
-        server_addr: String,
+        server_url: String,
         session: DiskSession,
     },
 }
@@ -125,9 +123,8 @@ pub struct BrowserImportPreviewPrepareSuccessOutcome {
 #[derive(Debug, Clone)]
 pub struct BrowserImportPreviewPreparedSelection {
     pub display_name: String,
-    pub server_addr: String,
+    pub server_url: String,
     pub claim_code: String,
-    pub require_tls: bool,
     pub remote_disk_id: String,
     pub session: DiskSession,
     pub metadata: SessionMetadata,
@@ -146,9 +143,8 @@ struct BrowserImportPreviewEntry {
     activation_sequence: u64,
     preview_id: u64,
     display_name: String,
-    server_addr: String,
+    server_url: String,
     claim_code: String,
-    require_tls: bool,
     received_at_ms: u64,
     visible: bool,
     phase: BrowserImportPreviewEntryPhase,
@@ -189,9 +185,8 @@ impl BrowserImportPreviewState {
             activation_sequence,
             preview_id,
             display_name: preview.display_name,
-            server_addr: preview.server_addr,
+            server_url: preview.server_url,
             claim_code: preview.claim_code,
-            require_tls: preview.require_tls,
             received_at_ms: preview.received_at_ms,
             visible: false,
             phase: BrowserImportPreviewEntryPhase::Pending,
@@ -233,13 +228,13 @@ impl BrowserImportPreviewState {
                     .prepared
                     .expect("prepared preview should contain a session");
                 BrowserImportPreviewCleanupPlan::Session {
-                    server_addr: entry.server_addr,
+                    server_url: entry.server_url,
                     session: prepared.session,
                 }
             }
             BrowserImportPreviewEntryPhase::Pending | BrowserImportPreviewEntryPhase::Failed => {
                 BrowserImportPreviewCleanupPlan::ConnectionOnly {
-                    server_addr: entry.server_addr,
+                    server_url: entry.server_url,
                 }
             }
         };
@@ -253,7 +248,6 @@ impl BrowserImportPreviewState {
     pub fn complete_prepare_success(
         &mut self,
         preview_id: u64,
-        require_tls: bool,
         remote_disk_id: String,
         session: DiskSession,
         metadata: SessionMetadata,
@@ -264,7 +258,6 @@ impl BrowserImportPreviewState {
 
         let (store_result, discarded_session) = if let Some(entry) = self.entry_mut(preview_id) {
             entry.phase = BrowserImportPreviewEntryPhase::Ready;
-            entry.require_tls = require_tls;
             entry.prepared = Some(PreparedBrowserImportPreviewEntry {
                 remote_disk_id,
                 session,
@@ -327,9 +320,8 @@ impl BrowserImportPreviewState {
                     .expect("prepared preview should contain a session");
                 Ok(BrowserImportPreviewPreparedSelection {
                     display_name: entry.display_name.clone(),
-                    server_addr: entry.server_addr.clone(),
+                    server_url: entry.server_url.clone(),
                     claim_code: entry.claim_code.clone(),
-                    require_tls: entry.require_tls,
                     remote_disk_id: prepared.remote_disk_id.clone(),
                     session: prepared.session.clone(),
                     metadata: prepared.metadata,
@@ -413,9 +405,8 @@ impl BrowserImportPreviewState {
         self.inflight_prepare_preview_id = Some(top_entry.preview_id);
         Some(BrowserImportPreviewPrepareTask {
             preview_id: top_entry.preview_id,
-            server_addr: top_entry.server_addr.clone(),
+            server_url: top_entry.server_url.clone(),
             claim_code: top_entry.claim_code.clone(),
-            require_tls: top_entry.require_tls,
         })
     }
 
@@ -495,7 +486,7 @@ impl BrowserImportPreviewEntry {
         BrowserImportPreviewStackItem {
             preview_id: self.preview_id,
             display_name: self.display_name.clone(),
-            server_addr: self.server_addr.clone(),
+            server_url: self.server_url.clone(),
             claim_code: self.claim_code.clone(),
             received_at_ms: self.received_at_ms,
             prepare_phase,
@@ -570,15 +561,14 @@ mod tests {
     fn build_preview(label: &str) -> BrowserImportPreviewResolvedItemData {
         BrowserImportPreviewResolvedItemData {
             display_name: label.to_string(),
-            server_addr: format!("127.0.0.1:9{}", label),
+            server_url: format!("zydn://127.0.0.1:9{}", label),
             claim_code: format!("claim-{}", label),
-            require_tls: true,
             received_at_ms: 1,
         }
     }
 
-    fn build_session(server_addr: &str, session_id: u64) -> DiskSession {
-        let connection = stage_connection(TransportEndpoint::new(server_addr), session_id);
+    fn build_session(server_url: &str, session_id: u64) -> DiskSession {
+        let connection = stage_connection(TransportEndpoint::new(server_url), session_id);
         DiskSession::new(
             connection,
             session_id,
@@ -641,9 +631,8 @@ mod tests {
 
         let success = state.complete_prepare_success(
             first_task.preview_id,
-            true,
             "remote-a".to_string(),
-            build_session(&first_task.server_addr, 11),
+            build_session(&first_task.server_url, 11),
             sample_metadata(),
         );
 
@@ -702,9 +691,8 @@ mod tests {
             .expect("first preview should begin preparing");
         let success = state.complete_prepare_success(
             first_task.preview_id,
-            true,
             "remote-a".to_string(),
-            build_session(&first_task.server_addr, 31),
+            build_session(&first_task.server_url, 31),
             sample_metadata(),
         );
         assert!(success.update.next_prepare_task.is_none());

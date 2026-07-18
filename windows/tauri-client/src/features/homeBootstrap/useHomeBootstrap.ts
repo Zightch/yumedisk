@@ -22,7 +22,6 @@ import {
   notifyAppSessionReady,
   notifyMainWindowReady,
   openAppSession,
-  persistNetworkServerTlsDecisions,
   restoreClientState,
 } from "../../shared/api/appSessionClient";
 import type { HomeDiskDisplayPhase } from "./homeDisplayMapper";
@@ -37,11 +36,6 @@ export interface HomeBootstrapState {
   appSessionStatusText: string | null;
   diskDisplayPhase: HomeDiskDisplayPhase;
   appSessionSnapshot: AppSessionSnapshot | null;
-  undecidedTlsVisible: boolean;
-  undecidedTlsServerAddrs: string[];
-  undecidedTlsSelections: Record<string, boolean>;
-  undecidedTlsSubmitting: boolean;
-  undecidedTlsErrorText: string | null;
 }
 
 export function useHomeBootstrap() {
@@ -56,11 +50,6 @@ export function useHomeBootstrap() {
   const appSessionSnapshot = ref<AppSessionSnapshot | null>(null);
   const initialAutoMountCompleted = ref(false);
   const actionLoadingDiskId = ref<string | null>(null);
-  const undecidedTlsVisible = ref(false);
-  const undecidedTlsServerAddrs = ref<string[]>([]);
-  const undecidedTlsSelections = ref<Record<string, boolean>>({});
-  const undecidedTlsSubmitting = ref(false);
-  const undecidedTlsErrorText = ref<string | null>(null);
   let stopNetworkRuntimeListener: (() => void) | null = null;
   let stopAppSessionRuntimeListener: (() => void) | null = null;
   let stopRuntimeRescanListener: (() => void) | null = null;
@@ -321,62 +310,9 @@ export function useHomeBootstrap() {
     appSessionReadyNotified = true;
   }
 
-  function openUndecidedTlsDecision(serverAddrs: string[]): void {
-    const normalizedServerAddrs = Array.from(
-      new Set(serverAddrs.map((value) => value.trim()).filter((value) => value.length > 0)),
-    ).sort((left, right) => left.localeCompare(right));
-
-    undecidedTlsServerAddrs.value = normalizedServerAddrs;
-    undecidedTlsSelections.value = Object.fromEntries(
-      normalizedServerAddrs.map((serverAddr) => [serverAddr, true]),
-    );
-    undecidedTlsSubmitting.value = false;
-    undecidedTlsErrorText.value = null;
-    undecidedTlsVisible.value = normalizedServerAddrs.length > 0;
-    appSessionStatusText.value = "等待强制 TLS 决策";
-  }
-
-  function clearUndecidedTlsDecision(): void {
-    undecidedTlsVisible.value = false;
-    undecidedTlsServerAddrs.value = [];
-    undecidedTlsSelections.value = {};
-    undecidedTlsSubmitting.value = false;
-    undecidedTlsErrorText.value = null;
-  }
-
-  function updateUndecidedTlsSelection(serverAddr: string, requireTls: boolean): void {
-    if (!undecidedTlsServerAddrs.value.includes(serverAddr)) {
-      return;
-    }
-
-    undecidedTlsSelections.value = {
-      ...undecidedTlsSelections.value,
-      [serverAddr]: requireTls,
-    };
-  }
-
   async function continueOpenAppSessionFlow(): Promise<void> {
     await runOpenAppSessionFlow();
     await ensureAppSessionReady();
-  }
-
-  async function confirmUndecidedTlsDecisions(): Promise<void> {
-    if (!undecidedTlsVisible.value || undecidedTlsSubmitting.value) {
-      return;
-    }
-
-    undecidedTlsSubmitting.value = true;
-    undecidedTlsErrorText.value = null;
-
-    try {
-      await persistNetworkServerTlsDecisions(undecidedTlsSelections.value);
-      clearUndecidedTlsDecision();
-      await continueOpenAppSessionFlow();
-    } catch (error) {
-      undecidedTlsErrorText.value = getErrorMessage(error);
-    } finally {
-      undecidedTlsSubmitting.value = false;
-    }
   }
 
   async function bootstrapHomePage() {
@@ -389,10 +325,9 @@ export function useHomeBootstrap() {
     diskDisplayPhase.value = "startup";
     initialAutoMountCompleted.value = false;
     appSessionReadyNotified = false;
-    clearUndecidedTlsDecision();
 
     try {
-      const restoreSnapshot = await restoreClientState();
+      await restoreClientState();
 
       appSessionStatusText.value = "正在加载磁盘配置";
       const snapshot = await loadHomeDiskList({ showLoading: false });
@@ -406,11 +341,6 @@ export function useHomeBootstrap() {
 
       loading.value = false;
       await ensureMainWindowReady();
-
-      if (restoreSnapshot.undecidedNetworkServerAddrs.length > 0) {
-        openUndecidedTlsDecision(restoreSnapshot.undecidedNetworkServerAddrs);
-        return;
-      }
 
       await continueOpenAppSessionFlow();
     } catch (error) {
@@ -475,13 +405,6 @@ export function useHomeBootstrap() {
     rescanLoading,
     retryOpenAppSessionFlow,
     runtimeDisks,
-    undecidedTlsVisible,
-    undecidedTlsServerAddrs,
-    undecidedTlsSelections,
-    undecidedTlsSubmitting,
-    undecidedTlsErrorText,
-    updateUndecidedTlsSelection,
-    confirmUndecidedTlsDecisions,
     appSessionPhase,
     appSessionSnapshot,
     appSessionStatusText,

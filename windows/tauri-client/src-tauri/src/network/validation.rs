@@ -1,16 +1,14 @@
 use crate::api_error::ApiError;
+use network_core::config::ServerUrl;
 
-pub fn validate_server_addr(server_addr: &str) -> Result<&str, ApiError> {
-    let server_addr = server_addr.trim();
-    if server_addr.is_empty() {
-        return Err(ApiError::new(
-            "network-server-addr-empty",
-            "服务器地址不能为空",
-            None,
-        ));
-    }
-
-    Ok(server_addr)
+pub fn validate_server_url(server_url: &str) -> Result<ServerUrl, ApiError> {
+    ServerUrl::parse(server_url).map_err(|error| {
+        ApiError::new(
+            "network-server-url-invalid",
+            "服务器 URL 无效",
+            Some(error.to_string()),
+        )
+    })
 }
 
 pub fn validate_disk_name(disk_name: &str) -> Result<&str, ApiError> {
@@ -49,12 +47,19 @@ pub fn disk_not_found_error(local_disk_id: &str) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::validate_disk_name;
-    use super::validate_server_addr;
+    use super::validate_server_url;
 
     #[test]
-    fn validate_server_addr_rejects_blank_input() {
-        let error = validate_server_addr("   ").expect_err("blank server addr should fail");
-        assert_eq!(error.code, "network-server-addr-empty");
+    fn validate_server_url_rejects_blank_input() {
+        let error = validate_server_url("   ").expect_err("blank server addr should fail");
+        assert_eq!(error.code, "network-server-url-invalid");
+
+        let error =
+            validate_server_url("zydn://127.0.0.1:9736/path").expect_err("URL path should fail");
+        assert_eq!(
+            error.detail.as_deref(),
+            Some("server-url-extension-not-allowed")
+        );
     }
 
     #[test]

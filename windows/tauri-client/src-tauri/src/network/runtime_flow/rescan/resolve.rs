@@ -24,7 +24,7 @@ pub(crate) fn resolve_network_rescan_plan(
     let observations = collect_server_observations(network_client_mutex, &plan.tasks);
     let actions = resolve_server_actions(&observations);
     NetworkRescanServerResolution {
-        server_addr: plan.server_addr.clone(),
+        server_url: plan.server_url.clone(),
         actions,
     }
 }
@@ -44,7 +44,7 @@ pub(crate) fn resolve_network_rescan_plan_updates(
 
         let actions = resolve_server_actions(&observations);
         let resolution = NetworkRescanServerResolution {
-            server_addr: plan.server_addr.clone(),
+            server_url: plan.server_url.clone(),
             actions,
         };
 

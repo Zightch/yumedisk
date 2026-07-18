@@ -9,4 +9,5 @@ test-support = []
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-native-certs = "0.8"
+url = "2"
 zstd = "0.13"

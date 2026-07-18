@@ -15,7 +15,9 @@ where
     let startup_args = args::parse_from_env(args)?;
     match single_instance::acquire_or_forward(startup_args.protocol_uri())? {
         InstanceAction::Exit => Ok(()),
-        InstanceAction::Primary(primary_instance) => run_primary_instance(primary_instance, startup_args),
+        InstanceAction::Primary(primary_instance) => {
+            run_primary_instance(primary_instance, startup_args)
+        }
     }
 }
 
@@ -36,9 +38,9 @@ fn handle_protocol_activation(protocol_uri: String) {
     match protocol::resolve_entry_preview(&protocol_uri) {
         Ok(preview) => {
             println!(
-                "protocol_entry_ok display_name=\"{}\" server_addr=\"{}\" claim_code=\"{}\" consume_url=\"{}\"",
+                "protocol_entry_ok display_name=\"{}\" server_url=\"{}\" claim_code=\"{}\" consume_url=\"{}\"",
                 escape_log_value(&preview.display_name),
-                escape_log_value(&preview.server_addr),
+                escape_log_value(&preview.server_url),
                 escape_log_value(&preview.claim_code),
                 escape_log_value(&preview.consume_url)
             );

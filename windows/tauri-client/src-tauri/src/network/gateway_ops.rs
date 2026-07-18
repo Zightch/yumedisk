@@ -11,6 +11,7 @@ use network_core::client::SessionMetadata;
 use network_core::client::SessionOpener;
 use network_core::config::NetworkRuntimeConfig;
 use network_core::config::NetworkRuntimeConfigHandle;
+use network_core::config::ServerUrl;
 
 use crate::state::network_client::ConnectionAcquireAction;
 use crate::state::network_client::NetworkClientState;
@@ -19,13 +20,12 @@ use super::lock_network_client;
 
 pub fn acquire_connection(
     network_client_mutex: &Mutex<NetworkClientState>,
-    server_addr: &str,
-    require_tls: bool,
+    server_url: &ServerUrl,
 ) -> Result<Arc<GatewayConnection>, NetworkClientError> {
     loop {
         let action = {
             let mut network_client = lock_network_client(network_client_mutex);
-            network_client.begin_acquire_connection(server_addr, require_tls)?
+            network_client.begin_acquire_connection(server_url)?
         };
 
         match action {

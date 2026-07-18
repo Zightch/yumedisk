@@ -41,15 +41,14 @@ yumedisk://import-network-disk?entry=<urlencoded entry url>
 当前 `entry` 只解析并进入 `tauri-client` 真状态的字段固定为：
 
 - `display_name`
-- `server_addr`
+- `server_url`
 - `claim_code`
-- `require_tls`
 
 其中：
 
-- `require_tls` 固定从 `entry` URL 返回 JSON 解析
-- 不从外层 `yumedisk://...` URL 参数直接解析 `require_tls`
-- `require_tls` 缺失时按 `true` 处理
+- `server_url` 只接受 `zydn://host:port` 或 `zydns://host:port`
+- path、query、fragment 和 userinfo 不进入当前导入协议
+- `server_url` 在宿主入口解析并规范化，后续 connection 复用与普通创建盘流程一致
 
 固定不做：
 

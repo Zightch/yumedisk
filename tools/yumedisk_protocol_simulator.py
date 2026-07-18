@@ -19,9 +19,8 @@ DEFAULT_BASE_URL = "http://127.0.0.1:39081"
 class DiskRecord:
     disk_id: int
     display_name: str
-    server_addr: str
+    server_url: str
     claim_code: str
-    require_tls: bool
 
 
 @dataclass
@@ -50,17 +49,15 @@ class SimulatorState:
     def add_disk(
         self,
         display_name: str,
-        server_addr: str,
+        server_url: str,
         claim_code: str,
-        require_tls: bool,
     ) -> DiskRecord:
         with self._lock:
             disk = DiskRecord(
                 disk_id=self._next_disk_id,
                 display_name=display_name,
-                server_addr=server_addr,
+                server_url=server_url,
                 claim_code=claim_code,
-                require_tls=require_tls,
             )
             self._next_disk_id += 1
             self.disks[disk.disk_id] = disk
@@ -130,9 +127,8 @@ class SimulatorState:
             base_url = self.base_url
             return {
                 "display_name": disk.display_name,
-                "server_addr": disk.server_addr,
+                "server_url": disk.server_url,
                 "claim_code": disk.claim_code,
-                "require_tls": disk.require_tls,
                 "consume_url": f"{base_url}/api/browser-import/consume?token={urllib.parse.quote(token)}",
             }
 
@@ -216,10 +212,10 @@ class SimulatorHandler(BaseHTTPRequestHandler):
 
 
 def print_disk_rows(rows: list[DiskRecord]) -> None:
-    print("disk_id\tdisplay_name\tserver_addr\tclaim_code\trequire_tls")
+    print("disk_id\tdisplay_name\tserver_url\tclaim_code")
     for row in rows:
         print(
-            f"{row.disk_id}\t{row.display_name}\t{row.server_addr}\t{row.claim_code}\t{str(row.require_tls).lower()}"
+            f"{row.disk_id}\t{row.display_name}\t{row.server_url}\t{row.claim_code}"
         )
 
 
@@ -234,15 +230,6 @@ def open_protocol_url(url: str) -> None:
         os.startfile(url)  # type: ignore[attr-defined]
         return
     webbrowser.open(url)
-
-
-def parse_bool_arg(raw: str, field_name: str) -> bool:
-    lowered = raw.strip().lower()
-    if lowered == "true":
-        return True
-    if lowered == "false":
-        return False
-    raise ValueError(f"{field_name} must be true or false")
 
 
 def run_shell(state: SimulatorState) -> int:
@@ -264,16 +251,9 @@ def run_shell(state: SimulatorState) -> int:
         command = tokens[0].lower()
         try:
             if command == "ad":
-                if len(tokens) not in {4, 5}:
-                    raise ValueError(
-                        "usage: ad <display_name> <server_addr> <claim_code> [require_tls=true|false]"
-                    )
-                require_tls = (
-                    parse_bool_arg(tokens[4], "require_tls")
-                    if len(tokens) == 5
-                    else True
-                )
-                disk = state.add_disk(tokens[1], tokens[2], tokens[3], require_tls)
+                if len(tokens) != 4:
+                    raise ValueError("usage: ad <display_name> <server_url> <claim_code>")
+                disk = state.add_disk(tokens[1], tokens[2], tokens[3])
                 print(f"added disk_id={disk.disk_id}")
             elif command == "rd":
                 if len(tokens) != 2:

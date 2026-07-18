@@ -26,13 +26,11 @@ ClientState
   -> BrowserImportPreviewState
     -> preview entries[*]
   -> NetworkClientState
-    -> connection_pool[server_addr]
-    -> opened_sessions[(server_addr, remote_disk_id)]
+    -> connection_pool[server_url]
+    -> opened_sessions[(server_url, remote_disk_id)]
     -> drafts[draft_id]
   -> DiskCatalog
     -> DiskRuntimeStore
-      -> network_server_require_tls[server_addr]
-      -> undecided_network_servers[*]
       -> DiskRuntime[*]
   -> BackendRust
     -> managed disk
@@ -51,8 +49,8 @@ DiskRuntime
 
 - `BrowserImportPreviewState` 只持有浏览器导入预览队列、准备阶段状态和确认前临时 session
 - `NetworkClientState` 持有 live connection、live `disksession` 和 draft
-- `DiskRuntimeStore` 额外持有 `server_addr -> require_tls` 真状态和“TLS 未决 server”集合
-- `DiskRuntime` 只描述本地盘卡片与单盘持久化配置，不再单独保存 `require_tls`
+- `DiskRuntimeStore` 持有本地盘运行态，网络盘配置直接保存规范化 `server_url`
+- `DiskRuntime` 只描述本地盘卡片与单盘持久化配置
 - `NetworkMedia` 只在真正挂载到 `BackendRust` 时构造
 
 ## 命名与唯一键
@@ -67,8 +65,8 @@ DiskRuntime
   - 一条已打开的网络盘会话
 - `local_disk_id`
   - 本地盘卡片与 `DiskRuntime` 标识
-- `server_addr`
-  - 服务器地址领域名
+- `server_url`
+  - `zydn://host:port` 或 `zydns://host:port` 形式的服务器 URL
 - `remote_disk_id`
   - 远端网盘标识
 - `remote_backend_id`
@@ -78,26 +76,21 @@ DiskRuntime
 
 当前重复拒绝固定为两个条件：
 
-- `(server_addr, remote_disk_id)` 相同
-- `(server_addr, remote_backend_id)` 相同
+- `(server_url, remote_disk_id)` 相同
+- `(server_url, remote_backend_id)` 相同
 
-### `require_tls` 的当前真状态边界
+### `server_url` 的当前真状态边界
 
-`require_tls` 当前固定按 `server_addr` 收口，不进入单个网络盘记录。
+客户端只接受以下形式：
 
-正式真状态固定为：
+- `zydn://domain:port`
+- `zydn://ipv4:port`
+- `zydn://[ipv6]:port`
+- 对应的 `zydns://...` 形式
 
-- `network_server_require_tls[server_addr] = bool`
-- `undecided_network_servers[*]`
+`zydn` 表示客户端选择明文，`zydns` 表示客户端要求 TLS。path、query、fragment、userinfo、缺失 host 或缺失 port 都在输入边界直接拒绝。当前底层仍沿用 Hello capability 后切层，server 声明 TLS 时仍会升级；该旧行为将在 TLS-before-Hello 子步骤中删除。
 
-固定规则：
-
-- 同一个 `server_addr` 只能有一个 TLS 决策
-- draft、browser import、restore、rescan、reconnect 都读取同一份 host-level TLS 决策
-- 对新 `server_addr`，draft 和 browser import 默认 `require_tls=true`
-- 若某个已存在网络盘引用的 `server_addr` 缺少 TLS 决策，则该 server 进入 `undecided`
-- `undecided` server 当前不允许静默回退成默认值，相关连接链会明确阻断
-- 若某个 `server_addr` 已无任何正式网络盘引用，则保存配置时自动 prune 对应 TLS 项
+draft、browser import、restore 和 rescan 都先通过共享 `ServerUrl` 解析器，后续只传递规范化 `scheme://authority`。connection pool 以该规范化字符串为键，因此同 host/port 的 `zydn` 与 `zydns` 一定进入不同 connection；域名大小写差异不会制造第二条 connection。
 
 直接结果：
 
@@ -139,9 +132,9 @@ DiskRuntime
 
 并发边界固定为：
 
-- 每个 `server_addr` 拥有独立执行 lane
-- 不同 `server_addr` 的建连、auth、open、读写、重扫、故障收束可并发推进
-- 同一 `server_addr` 内仍遵守单 connection 的 auth/open lane 互斥
+- 每个 `server_url` 拥有独立执行 lane
+- 不同 `server_url` 的建连、auth、open、读写、重扫、故障收束可并发推进
+- 同一 `server_url` 内仍遵守单 connection 的 auth/open lane 互斥
 
 这里固定的是“多 connection + 每 connection 独立 lane”的模型，不写死线程实现方式。
 
@@ -166,7 +159,7 @@ DiskRuntime
   - `validation.rs`
     - 边界输入校验
   - `uniqueness.rs`
-    - `(server_addr, remote_disk_id)` 与 `(server_addr, remote_backend_id)` 唯一键检查
+    - `(server_url, remote_disk_id)` 与 `(server_url, remote_backend_id)` 唯一键检查
   - `gateway_ops.rs`
     - connect / auth / open / describe 最小网络操作
   - `cleanup.rs`
@@ -205,7 +198,7 @@ DiskRuntime
 
 - `local_disk_id`
 - `disk_name`
-- `server_addr`
+- `server_url`
 - `remote_disk_id`
 - `auth_material`
 - `capacity_bytes`
@@ -316,9 +309,8 @@ browser import preview 当前固定只在以下条件同时满足后才允许对
 当前 `tauri-client` 只从 `entry` 解析：
 
 - `display_name`
-- `server_addr`
+- `server_url`
 - `claim_code`
-- `require_tls`
 
 这些字段先写入 `BrowserImportPreviewState`，初始 phase 固定为 `pending`。
 
@@ -342,8 +334,8 @@ browser import preview 当前固定只在以下条件同时满足后才允许对
 prepare 固定流程：
 
 ```text
-resolve require_tls by server_addr policy
-  -> acquire/reuse GatewayConnection by server_addr
+parse and normalize server_url
+  -> acquire/reuse GatewayConnection by normalized server_url
   -> authenticate(claim_code)
   -> SessionOpen(auth_id)
   -> build DiskSession
@@ -386,7 +378,7 @@ resolve require_tls by server_addr policy
 
 ```text
 select current top prepared preview
-  -> duplicate check by (server_addr, remote_disk_id) and (server_addr, remote_backend_id)
+  -> duplicate check by (server_url, remote_disk_id) and (server_url, remote_backend_id)
   -> write formal DiskRuntime
   -> persist client state
   -> insert opened_session
@@ -399,8 +391,6 @@ select current top prepared preview
 - browser import 不复用创建网络盘对话框的 draft UI
 - 确认成功后直接生成正式网络盘卡片
 - 新卡片直接收为 `unmounted`
-- 新 `server_addr` 在确认成功时，同时写入 `network_server_require_tls[server_addr]`
-- 若同地址已有正式 TLS 决策，则 preview 中携带的 `require_tls` 失效，跟随现有决策
 - 不在确认链里同步执行全局 `rescan_network_runtimes(...)`
 - 后续首页刷新通过 `network-runtime-changed` 事件驱动
 
@@ -413,10 +403,10 @@ select current top prepared preview
   - 等异步 prepare 线程自己收尾
 - `ready`
   - 关闭该 preview 持有的临时 `disksession`
-  - 再按 `server_addr` 做 `cleanup_connection_if_idle`
+  - 再按 `server_url` 做 `cleanup_connection_if_idle`
 - `pending` / `failed`
   - 不存在可接管 session
-  - 直接按 `server_addr` 做 `cleanup_connection_if_idle`
+  - 直接按 `server_url` 做 `cleanup_connection_if_idle`
 
 固定结果：
 
@@ -430,18 +420,17 @@ select current top prepared preview
 固定流程：
 
 ```text
-resolve require_tls by server_addr policy
-  -> find connection by server_addr
+parse and normalize server_url
+  -> find connection by normalized server_url
   -> reuse if exists
   -> else Hello -> transport
 ```
 
 当前 UI 规则：
 
-- 服务器地址输入框下方固定展示“强制 TLS”开关
-- 新 `server_addr` 默认开关为开
-- 若当前 `server_addr` 已有正式 TLS 决策，则开关跟随该值并禁用
-- 若当前 draft 已经建立，则开关跟随该 draft 使用的连接配置并禁用
+- 服务器地址输入框只接收 `zydn://host:port` 或 `zydns://host:port`
+- TLS 由 scheme 唯一决定，不再展示独立 TLS 开关
+- 当前 draft 建立后若修改 URL，旧 draft 会先完成 cleanup，再按新 URL 建连
 
 ### 添加临时网盘
 
@@ -451,7 +440,7 @@ resolve require_tls by server_addr policy
 authenticate(claim_code)
   -> SessionOpen(auth_id)
   -> SessionDescribe(session_id)
-  -> duplicate check by (server_addr, remote_disk_id) and (server_addr, remote_backend_id)
+  -> duplicate check by (server_url, remote_disk_id) and (server_url, remote_backend_id)
   -> write draft item
 ```
 
@@ -480,9 +469,8 @@ draft 产生的 connection cleanup 统一延后到对话框消失时处理。
 固定流程：
 
 1. 把保留的 draft 项写成正式 `DiskRuntime`
-2. 对新 `server_addr` 同步写入 `network_server_require_tls[server_addr]`
-3. 先持久化 `DiskRuntime`
-4. 再把 draft 持有的 live `disksession` 接管进 `opened_sessions`
+2. 先持久化 `DiskRuntime`
+3. 再把 draft 持有的 live `disksession` 接管进 `opened_sessions`
 5. 不自动创建 `NetworkMedia`
 6. 最后立即执行一次网络盘重扫
 
@@ -519,27 +507,26 @@ draft 产生的 connection cleanup 统一延后到对话框消失时处理。
 网络盘重扫当前已经收成四段执行流水：
 
 1. 收集全部网络盘任务
-2. 按 `server_addr` 汇总分组
+2. 按 `server_url` 汇总分组
 3. 为每个盘获取 fresh candidate
 4. 统一裁决并统一提交
 
 第三段固定流程是：
 
 - 优先复用当前 live `opened_session`
-- 若该 `server_addr` 的 TLS 决策未决，则直接标记失败，不静默默认
-- live `opened_session` 不可用时，再做 `connect -> auth -> open -> describe`
+- live `opened_session` 不可用时，解析已持久化的 `server_url`，再做 `connect -> auth -> open -> describe`
 - 当前轮次只暂存 candidate，不立即写回 `runtime_store`
 
 第四段固定流程是：
 
 - 以本轮 fresh `SessionDescribe.metadata.backend_id` 为唯一 backend 真源
-- 按 `(server_addr, remote_backend_id)` 做 authoritative 冲突裁决
+- 按 `(server_url, remote_backend_id)` 做 authoritative 冲突裁决
 - 统一清理 stale session / loser session
 - 最后一次性更新 `DiskRuntime`、`opened_sessions` 和 connection cleanup
 
 当前冲突矩阵固定为：
 
-- 同 `(server_addr, remote_backend_id)` 若只有一个 candidate，则直接保留
+- 同 `(server_url, remote_backend_id)` 若只有一个 candidate，则直接保留
 - 若有多个 candidate 且存在一个或多个 `ro`，只保留一个 `ro`
 - 保留者固定为 `local_disk_id` 数值最小的那个 `ro`
 - 其余 `rw/ro` 一律置为 `invalid(网络盘后端冲突)`
@@ -557,7 +544,7 @@ mounted runtime 在重扫中的当前实现还有一条额外约束：
 
 ```text
 find DiskRuntime by local_disk_id
-  -> find live disksession by (server_addr, remote_disk_id)
+  -> find live disksession by (server_url, remote_disk_id)
   -> build NetworkMedia(disksession + metadata)
   -> create managed disk
 ```
@@ -596,7 +583,7 @@ find DiskRuntime by local_disk_id
 
 当前不允许通过编辑修改：
 
-- `server_addr`
+- `server_url`
 - `remote_disk_id`
 - `auth_material`
 
@@ -675,13 +662,13 @@ find DiskRuntime by local_disk_id
 
 当前 `tauri-client` 网络盘目标模型固定为：
 
-- 一个 `NetworkClientState` 管多个 `server_addr` connection
+- 一个 `NetworkClientState` 管多个 `server_url` connection
 - 一个 connection 可以并存多个已打开 `disksession`
 - 已打开 `disksession` 可以被重扫复用
 - `remote_backend_id` 只属于当前 live/staged `SessionDescribe` 真状态，不持久化
 - 挂载时才创建 `NetworkMedia`
 - 网络重扫已经固定为四段执行流水
-- 同 `(server_addr, remote_backend_id)` 冲突时只保留一个 `ro`
+- 同 `(server_url, remote_backend_id)` 冲突时只保留一个 `ro`
 - 拔出后保留 live `disksession`
 - 删除后关闭 live `disksession`
 - `SessionDataChangedNotice` 只驱动本地 data-changed 通知，不驱动 invalidation

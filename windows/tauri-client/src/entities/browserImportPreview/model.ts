@@ -3,7 +3,7 @@ export type BrowserImportPreviewPreparePhase = "preparing" | "ready" | "failed";
 export interface BrowserImportPreviewStackEntry {
   previewId: number;
   displayName: string;
-  serverAddr: string;
+  serverUrl: string;
   claimCode: string;
   receivedAtMs: number;
   preparePhase: BrowserImportPreviewPreparePhase;

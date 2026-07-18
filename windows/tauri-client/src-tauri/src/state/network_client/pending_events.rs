@@ -15,27 +15,27 @@ pub struct PendingNetworkSignals {
 impl PendingNetworkSignals {
     pub fn session_notice_handler(
         &self,
-        server_addr: &str,
+        server_url: &str,
     ) -> Arc<dyn Fn(SessionCloseNotice) + Send + Sync> {
         let pending_events = Arc::clone(&self.pending_events);
-        let notice_server_addr = server_addr.to_string();
+        let notice_server_url = server_url.to_string();
         Arc::new(move |notice| {
             if let Ok(mut events) = pending_events.lock() {
                 events.push(NetworkClientEvent::SessionClosed {
-                    server_addr: notice_server_addr.clone(),
+                    server_url: notice_server_url.clone(),
                     session_id: notice.session_id,
                 });
             }
         })
     }
 
-    pub fn disconnect_handler(&self, server_addr: &str) -> Arc<dyn Fn() + Send + Sync> {
+    pub fn disconnect_handler(&self, server_url: &str) -> Arc<dyn Fn() + Send + Sync> {
         let pending_events = Arc::clone(&self.pending_events);
-        let disconnect_server_addr = server_addr.to_string();
+        let disconnect_server_url = server_url.to_string();
         Arc::new(move || {
             if let Ok(mut events) = pending_events.lock() {
                 events.push(NetworkClientEvent::ConnectionLost {
-                    server_addr: disconnect_server_addr.clone(),
+                    server_url: disconnect_server_url.clone(),
                 });
             }
         })
@@ -43,14 +43,14 @@ impl PendingNetworkSignals {
 
     pub fn session_data_changed_handler(
         &self,
-        server_addr: &str,
+        server_url: &str,
     ) -> Arc<dyn Fn(SessionDataChangedNotice) + Send + Sync> {
         let pending_events = Arc::clone(&self.pending_events);
-        let notice_server_addr = server_addr.to_string();
+        let notice_server_url = server_url.to_string();
         Arc::new(move |notice| {
             if let Ok(mut events) = pending_events.lock() {
                 events.push(NetworkClientEvent::SessionDataChanged {
-                    server_addr: notice_server_addr.clone(),
+                    server_url: notice_server_url.clone(),
                     session_id: notice.session_id,
                 });
             }

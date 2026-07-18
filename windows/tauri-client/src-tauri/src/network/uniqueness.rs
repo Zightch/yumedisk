@@ -10,17 +10,17 @@ pub fn ensure_unique_network_key(
     excluded_draft_id: Option<&str>,
 ) -> Result<(), ApiError> {
     if runtime_store.runtimes().any(|runtime| {
-        runtime.server_addr() == Some(key.server_addr.as_str())
+        runtime.server_url() == Some(key.server_url.as_str())
             && runtime.remote_disk_id() == Some(key.remote_disk_id.as_str())
     }) {
         return Err(ApiError::new(
             "network-disk-duplicate",
             "网络盘已存在",
-            Some(format!("{} | {}", key.server_addr, key.remote_disk_id)),
+            Some(format!("{} | {}", key.server_url, key.remote_disk_id)),
         ));
     }
 
-    for draft_id in network_client.draft_ids_for_server(&key.server_addr) {
+    for draft_id in network_client.draft_ids_for_server(&key.server_url) {
         if excluded_draft_id.is_some_and(|excluded| excluded == draft_id) {
             continue;
         }
@@ -33,7 +33,7 @@ pub fn ensure_unique_network_key(
             return Err(ApiError::new(
                 "network-disk-duplicate",
                 "网络盘已存在",
-                Some(format!("{} | {}", key.server_addr, key.remote_disk_id)),
+                Some(format!("{} | {}", key.server_url, key.remote_disk_id)),
             ));
         }
     }
@@ -43,11 +43,11 @@ pub fn ensure_unique_network_key(
 
 pub fn ensure_unique_network_backend(
     network_client: &NetworkClientState,
-    server_addr: &str,
+    server_url: &str,
     backend_id: &[u8; 16],
     excluded_draft_id: Option<&str>,
 ) -> Result<(), ApiError> {
-    for draft_id in network_client.draft_ids_for_server(server_addr) {
+    for draft_id in network_client.draft_ids_for_server(server_url) {
         if excluded_draft_id.is_some_and(|excluded| excluded == draft_id) {
             continue;
         }
@@ -62,30 +62,30 @@ pub fn ensure_unique_network_backend(
             })
             .unwrap_or(false);
         if is_conflict {
-            return Err(network_backend_conflict_error(server_addr, backend_id));
+            return Err(network_backend_conflict_error(server_url, backend_id));
         }
     }
 
-    for key in network_client.opened_session_keys_for_server(server_addr) {
+    for key in network_client.opened_session_keys_for_server(server_url) {
         let is_conflict = network_client
             .opened_session(&key)
             .map(|session| session.metadata.backend_id == *backend_id)
             .unwrap_or(false);
         if is_conflict {
-            return Err(network_backend_conflict_error(server_addr, backend_id));
+            return Err(network_backend_conflict_error(server_url, backend_id));
         }
     }
 
     Ok(())
 }
 
-fn network_backend_conflict_error(server_addr: &str, backend_id: &[u8; 16]) -> ApiError {
+fn network_backend_conflict_error(server_url: &str, backend_id: &[u8; 16]) -> ApiError {
     ApiError::new(
         "network-backend-conflict",
         "网络盘后端冲突",
         Some(format!(
             "{} | {}",
-            server_addr,
+            server_url,
             format_backend_id_hex(backend_id)
         )),
     )
@@ -163,7 +163,6 @@ mod tests {
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
             "127.0.0.1:9001".to_string(),
-            true,
             connection,
         );
         draft.insert_item(NetworkDraftItem {
@@ -200,7 +199,6 @@ mod tests {
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
             "127.0.0.1:9013".to_string(),
-            true,
             connection,
         );
         draft.insert_item(NetworkDraftItem {
@@ -261,7 +259,6 @@ mod tests {
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
             "127.0.0.1:9015".to_string(),
-            true,
             connection,
         );
         draft.insert_item(NetworkDraftItem {

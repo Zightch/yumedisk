@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use backend_rust::BackendContext;
 use backend_rust::Media;
 use backend_rust::SessionConfig;
+use network_core::config::ServerUrl;
 
 use crate::api_error::ApiError;
 use crate::backend::config_service;
@@ -32,7 +33,6 @@ pub(crate) const DUPLICATE_FILE_REASON: &str = "文件路径重复";
 pub struct RestoredClientState {
     pub session_config: SessionConfig,
     pub disk_runtime_store: DiskRuntimeStore,
-    pub undecided_network_server_addrs: Vec<String>,
 }
 
 pub fn load_client_state() -> Result<RestoredClientState, ApiError> {
@@ -51,7 +51,6 @@ pub fn load_client_state() -> Result<RestoredClientState, ApiError> {
     Ok(RestoredClientState {
         session_config,
         disk_runtime_store: restored_runtime.disk_runtime_store,
-        undecided_network_server_addrs: restored_runtime.undecided_network_server_addrs,
     })
 }
 
@@ -59,12 +58,9 @@ pub fn save_client_state(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
 ) -> Result<(), ApiError> {
-    runtime_store.clear_unreferenced_network_server_policies();
-
     let persisted_config = PersistedClientConfig {
         version: client_config::CONFIG_VERSION,
         session_config: map_session_config(backend.session_config()),
-        network_server_require_tls: runtime_store.persisted_network_server_require_tls(),
         disks: runtime_store
             .snapshots()
             .into_iter()
@@ -82,10 +78,6 @@ fn build_restored_runtime_store(
     let mut local_disk_ids = BTreeSet::new();
     let mut restored_file_paths = BTreeSet::new();
 
-    for (server_addr, require_tls) in persisted_config.network_server_require_tls {
-        runtime_store.set_network_server_require_tls(server_addr, require_tls);
-    }
-
     for persisted_disk in persisted_config.disks {
         if !local_disk_ids.insert(persisted_disk.local_disk_id.clone()) {
             return Err(ApiError::new(
@@ -99,19 +91,13 @@ fn build_restored_runtime_store(
         runtime_store.insert_runtime(runtime);
     }
 
-    runtime_store.clear_unreferenced_network_server_policies();
-    runtime_store.mark_missing_network_server_policies_undecided();
-    let undecided_network_server_addrs = runtime_store.undecided_network_server_addrs();
-
     Ok(RestoredRuntimeStore {
         disk_runtime_store: runtime_store,
-        undecided_network_server_addrs,
     })
 }
 
 struct RestoredRuntimeStore {
     disk_runtime_store: DiskRuntimeStore,
-    undecided_network_server_addrs: Vec<String>,
 }
 
 fn restore_disk_runtime(
@@ -222,27 +208,36 @@ fn restore_disk_runtime(
             }
         }
         PersistedDiskMediaConfig::Network {
-            server_addr,
+            server_url,
             remote_disk_id,
             auth_material,
             capacity_bytes,
             source_read_only,
             cache_enabled,
             compression_enabled,
-        } => Ok(DiskRuntime::new_network(
-            persisted_disk.local_disk_id,
-            persisted_disk.disk_name,
-            persisted_disk.auto_mount,
-            server_addr,
-            remote_disk_id,
-            auth_material,
-            capacity_bytes,
-            cache_enabled,
-            compression_enabled,
-            persisted_disk.configured_read_only,
-            persisted_disk.read_split_bytes,
-            source_read_only,
-        )),
+        } => {
+            let server_url = ServerUrl::parse(&server_url).map_err(|error| {
+                ApiError::new(
+                    "client-config-invalid-server-url",
+                    "配置文件中的服务器 URL 无效",
+                    Some(format!("server_url={server_url} error={error}")),
+                )
+            })?;
+            Ok(DiskRuntime::new_network(
+                persisted_disk.local_disk_id,
+                persisted_disk.disk_name,
+                persisted_disk.auto_mount,
+                server_url.to_string(),
+                remote_disk_id,
+                auth_material,
+                capacity_bytes,
+                cache_enabled,
+                compression_enabled,
+                persisted_disk.configured_read_only,
+                persisted_disk.read_split_bytes,
+                source_read_only,
+            ))
+        }
     }
 }
 
@@ -285,14 +280,14 @@ fn map_persisted_disk_record(
                 file_path,
             },
             crate::state::disk_runtime::DiskMediaConfig::Network {
-                server_addr,
+                server_url,
                 remote_disk_id,
                 auth_material,
                 capacity_bytes,
                 cache_enabled,
                 compression_enabled,
             } => PersistedDiskMediaConfig::Network {
-                server_addr,
+                server_url,
                 remote_disk_id,
                 auth_material,
                 capacity_bytes,
@@ -553,7 +548,6 @@ mod tests {
                 initial_response_queue_capacity: 16,
                 initial_session_notice_queue_capacity: 8,
             },
-            network_server_require_tls: Default::default(),
             disks: vec![
                 PersistedDiskRecord {
                     local_disk_id: "disk-1".to_string(),
@@ -597,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_marks_missing_network_server_policy_as_undecided() {
+    fn restore_accepts_valid_network_server_url() {
         let config = PersistedClientConfig {
             version: crate::state::client_config::CONFIG_VERSION,
             session_config: PersistedAppSessionConfig {
@@ -605,7 +599,6 @@ mod tests {
                 initial_response_queue_capacity: 16,
                 initial_session_notice_queue_capacity: 8,
             },
-            network_server_require_tls: Default::default(),
             disks: vec![PersistedDiskRecord {
                 local_disk_id: "disk-1".to_string(),
                 disk_name: "network-disk".to_string(),
@@ -613,7 +606,7 @@ mod tests {
                 configured_read_only: false,
                 read_split_bytes: 0,
                 media: PersistedDiskMediaConfig::Network {
-                    server_addr: "127.0.0.1:9001".to_string(),
+                    server_url: "zydn://127.0.0.1:9001".to_string(),
                     remote_disk_id: "remote-a".to_string(),
                     auth_material: "claim-a".to_string(),
                     capacity_bytes: 4096,
@@ -627,10 +620,7 @@ mod tests {
         let restored =
             build_restored_runtime_store(config).expect("restore should succeed for network disk");
 
-        assert_eq!(
-            restored.undecided_network_server_addrs,
-            vec!["127.0.0.1:9001".to_string()]
-        );
+        assert_eq!(restored.disk_runtime_store.snapshots().len(), 1);
     }
 
     fn unique_test_file_path(file_name: &str) -> PathBuf {

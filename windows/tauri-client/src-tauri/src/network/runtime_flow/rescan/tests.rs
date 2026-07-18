@@ -49,14 +49,15 @@ struct ScriptedDisk {
 }
 
 struct ConnectedSessionHarness {
-    server_addr: String,
+    server_url: String,
     connection: Arc<GatewayConnection>,
     stop: Arc<AtomicBool>,
     server: thread::JoinHandle<()>,
 }
 
 struct ScriptedGatewayServer {
-    server_addr: String,
+    server_url: String,
+    address: String,
     closed_sessions: Arc<Mutex<Vec<u64>>>,
     stop: Arc<AtomicBool>,
     server: thread::JoinHandle<()>,
@@ -75,21 +76,17 @@ fn default_runtime_config_handle() -> network_core::config::NetworkRuntimeConfig
 }
 
 fn insert_plaintext_network_runtime(runtime_store: &mut DiskRuntimeStore, runtime: DiskRuntime) {
-    let server_addr = runtime
-        .server_addr()
-        .expect("network runtime should expose server addr")
-        .to_string();
     runtime_store.insert_runtime(runtime);
-    runtime_store.set_network_server_require_tls(server_addr, false);
 }
 
 impl ConnectedSessionHarness {
     fn new(session_id: u64) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
-        let server_addr = listener
+        let address = listener
             .local_addr()
             .expect("local addr should exist")
             .to_string();
+        let server_url = format!("zydn://{address}");
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_server = Arc::clone(&stop);
         let server = thread::spawn(move || {
@@ -100,11 +97,11 @@ impl ConnectedSessionHarness {
             }
         });
 
-        let connection = stage_connection(TransportEndpoint::new(server_addr.clone()), session_id);
+        let connection = stage_connection(TransportEndpoint::new(address), session_id);
         connection.connect().expect("connect should succeed");
 
         Self {
-            server_addr,
+            server_url,
             connection,
             stop,
             server,
@@ -130,10 +127,11 @@ impl ConnectedSessionHarness {
 impl ScriptedGatewayServer {
     fn new(disks: Vec<ScriptedDisk>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
-        let server_addr = listener
+        let address = listener
             .local_addr()
             .expect("server addr should exist")
             .to_string();
+        let server_url = format!("zydn://{address}");
         let closed_sessions = Arc::new(Mutex::new(Vec::new()));
         let closed_sessions_for_server = Arc::clone(&closed_sessions);
         let stop = Arc::new(AtomicBool::new(false));
@@ -307,7 +305,8 @@ impl ScriptedGatewayServer {
         });
 
         Self {
-            server_addr,
+            server_url,
+            address,
             closed_sessions,
             stop,
             server,
@@ -333,7 +332,7 @@ impl ScriptedGatewayServer {
 
     fn shutdown(self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = std::net::TcpStream::connect(&self.server_addr);
+        let _ = std::net::TcpStream::connect(&self.address);
         let _ = self.server.join();
     }
 }
@@ -342,7 +341,7 @@ impl ScriptedGatewayServer {
 fn rescan_network_runtimes_reuses_live_opened_session() {
     let backend = BackendContext::default();
     let harness = ConnectedSessionHarness::new(31);
-    let key = NetworkDiskKey::new(&harness.server_addr, "Q1w2E3r4T5y6U7i8");
+    let key = NetworkDiskKey::new(&harness.server_url, "Q1w2E3r4T5y6U7i8");
     let opened_session = OpenedNetworkDiskSession {
         key: key.clone(),
         session: harness.session(31),
@@ -354,20 +353,23 @@ fn rescan_network_runtimes_reuses_live_opened_session() {
     let network_client_mutex = Mutex::new(network_client);
 
     let mut runtime_store = DiskRuntimeStore::default();
-    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
-        "disk-1".to_string(),
-        "network-disk".to_string(),
-        false,
-        harness.server_addr.clone(),
-        "Q1w2E3r4T5y6U7i8".to_string(),
-        "claim-4".to_string(),
-        1,
-        false,
-        false,
-        false,
-        0,
-        true,
-    ));
+    insert_plaintext_network_runtime(
+        &mut runtime_store,
+        DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            harness.server_url.clone(),
+            "Q1w2E3r4T5y6U7i8".to_string(),
+            "claim-4".to_string(),
+            1,
+            false,
+            false,
+            false,
+            0,
+            true,
+        ),
+    );
 
     rescan_network_runtimes(&backend, &mut runtime_store, &network_client_mutex);
 
@@ -391,7 +393,7 @@ fn rescan_network_runtimes_reuses_live_opened_session() {
 fn rescan_network_runtimes_keeps_mounted_runtime_mounted_when_session_is_live() {
     let backend = BackendContext::default();
     let harness = ConnectedSessionHarness::new(32);
-    let key = NetworkDiskKey::new(&harness.server_addr, "Q1w2E3r4T5y6U7i8");
+    let key = NetworkDiskKey::new(&harness.server_url, "Q1w2E3r4T5y6U7i8");
     let opened_session = OpenedNetworkDiskSession {
         key: key.clone(),
         session: harness.session(32),
@@ -407,7 +409,7 @@ fn rescan_network_runtimes_keeps_mounted_runtime_mounted_when_session_is_live() 
         "disk-1".to_string(),
         "network-disk".to_string(),
         false,
-        harness.server_addr.clone(),
+        harness.server_url.clone(),
         "Q1w2E3r4T5y6U7i8".to_string(),
         "claim-5".to_string(),
         1,
@@ -455,7 +457,7 @@ fn rescan_network_runtimes_reopens_stale_mounted_runtime_as_unmounted() {
         },
     }]);
 
-    let stale_connection = stage_connection(TransportEndpoint::new(server.server_addr.clone()), 41);
+    let stale_connection = stage_connection(TransportEndpoint::new(server.address.clone()), 41);
     let stale_session = DiskSession::new(
         Arc::clone(&stale_connection),
         41,
@@ -466,7 +468,7 @@ fn rescan_network_runtimes_reopens_stale_mounted_runtime_as_unmounted() {
         .close()
         .expect("stale session close should succeed");
 
-    let key = NetworkDiskKey::new(&server.server_addr, "A1b2C3d4E5f6G7h8");
+    let key = NetworkDiskKey::new(&server.server_url, "A1b2C3d4E5f6G7h8");
     let mut network_client = NetworkClientState::default();
     network_client.insert_opened_session(OpenedNetworkDiskSession {
         key: key.clone(),
@@ -480,7 +482,7 @@ fn rescan_network_runtimes_reopens_stale_mounted_runtime_as_unmounted() {
         "disk-1".to_string(),
         "network-disk".to_string(),
         false,
-        server.server_addr.clone(),
+        server.server_url.clone(),
         "A1b2C3d4E5f6G7h8".to_string(),
         "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
             .to_string(),
@@ -541,36 +543,42 @@ fn rescan_network_runtimes_keeps_only_ro_when_backend_conflicts_with_rw() {
     let network_client_mutex = Mutex::new(NetworkClientState::default());
 
     let mut runtime_store = DiskRuntimeStore::default();
-    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
-        "disk-2".to_string(),
-        "rw-disk".to_string(),
-        false,
-        server.server_addr.clone(),
-        "A1b2C3d4E5f6G7h8".to_string(),
-        "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
-            .to_string(),
-        1,
-        false,
-        false,
-        false,
-        0,
-        false,
-    ));
-    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
-        "disk-1".to_string(),
-        "ro-disk".to_string(),
-        false,
-        server.server_addr.clone(),
-        "Z9y8X7w6V5u4T3s2".to_string(),
-        "Z9y8X7w6V5u4T3s2abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
-            .to_string(),
-        1,
-        false,
-        false,
-        false,
-        0,
-        false,
-    ));
+    insert_plaintext_network_runtime(
+        &mut runtime_store,
+        DiskRuntime::new_network(
+            "disk-2".to_string(),
+            "rw-disk".to_string(),
+            false,
+            server.server_url.clone(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+                .to_string(),
+            1,
+            false,
+            false,
+            false,
+            0,
+            false,
+        ),
+    );
+    insert_plaintext_network_runtime(
+        &mut runtime_store,
+        DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "ro-disk".to_string(),
+            false,
+            server.server_url.clone(),
+            "Z9y8X7w6V5u4T3s2".to_string(),
+            "Z9y8X7w6V5u4T3s2abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+                .to_string(),
+            1,
+            false,
+            false,
+            false,
+            0,
+            false,
+        ),
+    );
 
     rescan_network_runtimes(&backend, &mut runtime_store, &network_client_mutex);
 
@@ -595,18 +603,12 @@ fn rescan_network_runtimes_keeps_only_ro_when_backend_conflicts_with_rw() {
         .expect("network client mutex should not be poisoned");
     assert!(
         network_client
-            .opened_session(&NetworkDiskKey::new(
-                &server.server_addr,
-                "A1b2C3d4E5f6G7h8"
-            ))
+            .opened_session(&NetworkDiskKey::new(&server.server_url, "A1b2C3d4E5f6G7h8"))
             .is_none()
     );
     assert!(
         network_client
-            .opened_session(&NetworkDiskKey::new(
-                &server.server_addr,
-                "Z9y8X7w6V5u4T3s2"
-            ))
+            .opened_session(&NetworkDiskKey::new(&server.server_url, "Z9y8X7w6V5u4T3s2"))
             .is_some()
     );
 
@@ -642,36 +644,42 @@ fn rescan_network_runtimes_keeps_smallest_ro_local_disk_id_for_backend_conflict(
     let network_client_mutex = Mutex::new(NetworkClientState::default());
 
     let mut runtime_store = DiskRuntimeStore::default();
-    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
-        "disk-10".to_string(),
-        "ro-10".to_string(),
-        false,
-        server.server_addr.clone(),
-        "A1b2C3d4E5f6G7h8".to_string(),
-        "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
-            .to_string(),
-        1,
-        false,
-        false,
-        false,
-        0,
-        false,
-    ));
-    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
-        "disk-2".to_string(),
-        "ro-2".to_string(),
-        false,
-        server.server_addr.clone(),
-        "Z9y8X7w6V5u4T3s2".to_string(),
-        "Z9y8X7w6V5u4T3s2abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
-            .to_string(),
-        1,
-        false,
-        false,
-        false,
-        0,
-        false,
-    ));
+    insert_plaintext_network_runtime(
+        &mut runtime_store,
+        DiskRuntime::new_network(
+            "disk-10".to_string(),
+            "ro-10".to_string(),
+            false,
+            server.server_url.clone(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+                .to_string(),
+            1,
+            false,
+            false,
+            false,
+            0,
+            false,
+        ),
+    );
+    insert_plaintext_network_runtime(
+        &mut runtime_store,
+        DiskRuntime::new_network(
+            "disk-2".to_string(),
+            "ro-2".to_string(),
+            false,
+            server.server_url.clone(),
+            "Z9y8X7w6V5u4T3s2".to_string(),
+            "Z9y8X7w6V5u4T3s2abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+                .to_string(),
+            1,
+            false,
+            false,
+            false,
+            0,
+            false,
+        ),
+    );
 
     rescan_network_runtimes(&backend, &mut runtime_store, &network_client_mutex);
 
@@ -696,18 +704,12 @@ fn rescan_network_runtimes_keeps_smallest_ro_local_disk_id_for_backend_conflict(
         .expect("network client mutex should not be poisoned");
     assert!(
         network_client
-            .opened_session(&NetworkDiskKey::new(
-                &server.server_addr,
-                "A1b2C3d4E5f6G7h8"
-            ))
+            .opened_session(&NetworkDiskKey::new(&server.server_url, "A1b2C3d4E5f6G7h8"))
             .is_none()
     );
     assert!(
         network_client
-            .opened_session(&NetworkDiskKey::new(
-                &server.server_addr,
-                "Z9y8X7w6V5u4T3s2"
-            ))
+            .opened_session(&NetworkDiskKey::new(&server.server_url, "Z9y8X7w6V5u4T3s2"))
             .is_some()
     );
 
@@ -742,36 +744,42 @@ fn resolve_network_rescan_plan_updates_emits_progress_then_finished() {
     let network_client_mutex = Mutex::new(NetworkClientState::default());
 
     let mut runtime_store = DiskRuntimeStore::default();
-    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
-        "disk-1".to_string(),
-        "disk-one".to_string(),
-        false,
-        server.server_addr.clone(),
-        "A1b2C3d4E5f6G7h8".to_string(),
-        "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
-            .to_string(),
-        1,
-        false,
-        false,
-        false,
-        0,
-        false,
-    ));
-    insert_plaintext_network_runtime(&mut runtime_store, DiskRuntime::new_network(
-        "disk-2".to_string(),
-        "disk-two".to_string(),
-        false,
-        server.server_addr.clone(),
-        "Z9y8X7w6V5u4T3s2".to_string(),
-        "Z9y8X7w6V5u4T3s2abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
-            .to_string(),
-        1,
-        false,
-        false,
-        false,
-        0,
-        false,
-    ));
+    insert_plaintext_network_runtime(
+        &mut runtime_store,
+        DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "disk-one".to_string(),
+            false,
+            server.server_url.clone(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+                .to_string(),
+            1,
+            false,
+            false,
+            false,
+            0,
+            false,
+        ),
+    );
+    insert_plaintext_network_runtime(
+        &mut runtime_store,
+        DiskRuntime::new_network(
+            "disk-2".to_string(),
+            "disk-two".to_string(),
+            false,
+            server.server_url.clone(),
+            "Z9y8X7w6V5u4T3s2".to_string(),
+            "Z9y8X7w6V5u4T3s2abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+                .to_string(),
+            1,
+            false,
+            false,
+            false,
+            0,
+            false,
+        ),
+    );
 
     let plans = collect_network_rescan_plans(&runtime_store);
     assert_eq!(plans.len(), 1);
@@ -781,7 +789,7 @@ fn resolve_network_rescan_plan_updates_emits_progress_then_finished() {
 
     match &updates[0] {
         NetworkRescanPlanUpdate::Progress(resolution) => {
-            assert_eq!(resolution.server_addr, server.server_addr);
+            assert_eq!(resolution.server_url, server.server_url);
             assert_eq!(resolution.actions.len(), 1);
             assert_eq!(resolution.actions[0].task.local_disk_id, "disk-1");
         }
@@ -792,7 +800,7 @@ fn resolve_network_rescan_plan_updates_emits_progress_then_finished() {
 
     match &updates[1] {
         NetworkRescanPlanUpdate::Finished(resolution) => {
-            assert_eq!(resolution.server_addr, server.server_addr);
+            assert_eq!(resolution.server_url, server.server_url);
             assert_eq!(resolution.actions.len(), 2);
             assert_eq!(resolution.actions[0].task.local_disk_id, "disk-1");
             assert_eq!(resolution.actions[1].task.local_disk_id, "disk-2");

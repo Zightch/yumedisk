@@ -30,11 +30,11 @@ impl DraftStore {
         self.entries.get_mut(draft_id)
     }
 
-    pub fn ids_for_server(&self, server_addr: &str) -> Vec<String> {
+    pub fn ids_for_server(&self, server_url: &str) -> Vec<String> {
         self.entries
             .iter()
             .filter_map(|(draft_id, draft)| {
-                if draft.server_addr == server_addr {
+                if draft.server_url == server_url {
                     Some(draft_id.clone())
                 } else {
                     None

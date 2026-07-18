@@ -13,7 +13,7 @@ struct ProtocolRoute {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct EntryPreview {
     pub display_name: String,
-    pub server_addr: String,
+    pub server_url: String,
     pub claim_code: String,
     pub consume_url: String,
 }
@@ -49,7 +49,17 @@ impl ProtocolError {
 
 pub fn resolve_entry_preview(protocol_uri: &str) -> Result<EntryPreview, ProtocolError> {
     let route = parse_protocol_uri(protocol_uri)?;
-    fetch_entry_preview(&route.entry_url)
+    let mut preview = fetch_entry_preview(&route.entry_url)?;
+    preview.server_url = ServerUrl::parse(&preview.server_url)
+        .map_err(|_| {
+            ProtocolError::new(
+                "entry_server_url_invalid",
+                None,
+                Some(route.entry_url.clone()),
+            )
+        })?
+        .to_string();
+    Ok(preview)
 }
 
 fn parse_protocol_uri(protocol_uri: &str) -> Result<ProtocolRoute, ProtocolError> {
@@ -89,9 +99,9 @@ fn parse_protocol_uri(protocol_uri: &str) -> Result<ProtocolRoute, ProtocolError
 }
 
 fn fetch_entry_preview(entry_url: &str) -> Result<EntryPreview, ProtocolError> {
-    let client = reqwest::blocking::Client::builder()
-        .build()
-        .map_err(|_| ProtocolError::new("entry_request_failed", None, Some(entry_url.to_string())))?;
+    let client = reqwest::blocking::Client::builder().build().map_err(|_| {
+        ProtocolError::new("entry_request_failed", None, Some(entry_url.to_string()))
+    })?;
     let response = client.get(entry_url).send().map_err(|error| {
         ProtocolError::new(
             "entry_request_failed",
@@ -153,7 +163,7 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("accept should succeed");
             let mut request = [0_u8; 2048];
             let _ = stream.read(&mut request);
-            let body = r#"{"display_name":"disk-a","server_addr":"127.0.0.1:9736","claim_code":"claim-1","consume_url":"http://127.0.0.1:39081/api/browser-import/consume?token=abc"}"#;
+            let body = r#"{"display_name":"disk-a","server_url":"zydn://127.0.0.1:9736","claim_code":"claim-1","consume_url":"http://127.0.0.1:39081/api/browser-import/consume?token=abc"}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -176,11 +186,12 @@ mod tests {
             preview,
             EntryPreview {
                 display_name: "disk-a".to_string(),
-                server_addr: "127.0.0.1:9736".to_string(),
+                server_url: "zydn://127.0.0.1:9736".to_string(),
                 claim_code: "claim-1".to_string(),
-                consume_url:
-                    "http://127.0.0.1:39081/api/browser-import/consume?token=abc".to_string(),
+                consume_url: "http://127.0.0.1:39081/api/browser-import/consume?token=abc"
+                    .to_string(),
             }
         );
     }
 }
+use network_core::config::ServerUrl;

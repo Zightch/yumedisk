@@ -6,6 +6,7 @@ mod gateway_connection;
 mod hello_client;
 mod protocol_client;
 mod runtime_config;
+mod server_url;
 mod session_describer;
 mod session_opener;
 mod transport_client;
@@ -25,6 +26,7 @@ pub mod config {
     pub use crate::runtime_config::{
         NetworkConnectionConfig, NetworkRuntimeConfig, NetworkRuntimeConfigHandle,
     };
+    pub use crate::server_url::{ServerUrl, ServerUrlError};
 }
 
 pub mod protocol {

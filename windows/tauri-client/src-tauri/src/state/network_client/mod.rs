@@ -11,6 +11,7 @@ use network_core::client::DiskSession;
 use network_core::client::GatewayConnection;
 use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
+use network_core::config::ServerUrl;
 
 pub(crate) use self::connection_pool::ConnectionAcquireAction;
 use self::connection_pool::ConnectionPool;
@@ -20,14 +21,14 @@ use self::pending_events::PendingNetworkSignals;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NetworkDiskKey {
-    pub server_addr: String,
+    pub server_url: String,
     pub remote_disk_id: String,
 }
 
 impl NetworkDiskKey {
-    pub fn new(server_addr: impl Into<String>, remote_disk_id: impl Into<String>) -> Self {
+    pub fn new(server_url: impl Into<String>, remote_disk_id: impl Into<String>) -> Self {
         Self {
-            server_addr: server_addr.into(),
+            server_url: server_url.into(),
             remote_disk_id: remote_disk_id.into(),
         }
     }
@@ -35,17 +36,9 @@ impl NetworkDiskKey {
 
 #[derive(Debug, Clone)]
 pub enum NetworkClientEvent {
-    SessionClosed {
-        server_addr: String,
-        session_id: u64,
-    },
-    SessionDataChanged {
-        server_addr: String,
-        session_id: u64,
-    },
-    ConnectionLost {
-        server_addr: String,
-    },
+    SessionClosed { server_url: String, session_id: u64 },
+    SessionDataChanged { server_url: String, session_id: u64 },
+    ConnectionLost { server_url: String },
 }
 
 #[derive(Debug, Clone)]
@@ -67,8 +60,7 @@ pub struct NetworkDraftItem {
 #[derive(Debug, Clone)]
 pub struct NetworkCreateDraft {
     pub draft_id: String,
-    pub server_addr: String,
-    pub require_tls: bool,
+    pub server_url: String,
     pub connection: Arc<GatewayConnection>,
     pub items: BTreeMap<String, NetworkDraftItem>,
 }
@@ -84,11 +76,10 @@ pub struct NetworkClientState {
 impl NetworkClientState {
     pub fn begin_acquire_connection(
         &mut self,
-        server_addr: &str,
-        require_tls: bool,
+        server_url: &ServerUrl,
     ) -> Result<ConnectionAcquireAction, NetworkClientError> {
         self.connection_pool
-            .begin_acquire_connection(server_addr, require_tls, &self.pending_signals)
+            .begin_acquire_connection(server_url, &self.pending_signals)
     }
 
     pub fn insert_opened_session(&mut self, session: OpenedNetworkDiskSession) {
@@ -108,15 +99,15 @@ impl NetworkClientState {
 
     pub fn find_opened_session_by_session_id(
         &self,
-        server_addr: &str,
+        server_url: &str,
         session_id: u64,
     ) -> Option<NetworkDiskKey> {
         self.opened_sessions
-            .find_key_by_session_id(server_addr, session_id)
+            .find_key_by_session_id(server_url, session_id)
     }
 
-    pub fn opened_session_keys_for_server(&self, server_addr: &str) -> Vec<NetworkDiskKey> {
-        self.opened_sessions.keys_for_server(server_addr)
+    pub fn opened_session_keys_for_server(&self, server_url: &str) -> Vec<NetworkDiskKey> {
+        self.opened_sessions.keys_for_server(server_url)
     }
 
     pub fn insert_draft(&mut self, draft: NetworkCreateDraft) {
@@ -131,8 +122,8 @@ impl NetworkClientState {
         self.drafts.get_mut(draft_id)
     }
 
-    pub fn draft_ids_for_server(&self, server_addr: &str) -> Vec<String> {
-        self.drafts.ids_for_server(server_addr)
+    pub fn draft_ids_for_server(&self, server_url: &str) -> Vec<String> {
+        self.drafts.ids_for_server(server_url)
     }
 
     pub fn remove_draft(&mut self, draft_id: &str) -> Option<NetworkCreateDraft> {
@@ -159,13 +150,13 @@ impl NetworkClientState {
         self.pending_signals.drain_media_invalidations()
     }
 
-    pub fn release_connection_after_session_close(&mut self, server_addr: &str) {
+    pub fn release_connection_after_session_close(&mut self, server_url: &str) {
         self.connection_pool
-            .release_connection_after_session_close(server_addr);
+            .release_connection_after_session_close(server_url);
     }
 
-    pub fn cleanup_connection_if_idle(&mut self, server_addr: &str) {
-        self.connection_pool.cleanup_connection_if_idle(server_addr);
+    pub fn cleanup_connection_if_idle(&mut self, server_url: &str) {
+        self.connection_pool.cleanup_connection_if_idle(server_url);
     }
 
     #[cfg(test)]
@@ -175,16 +166,10 @@ impl NetworkClientState {
 }
 
 impl NetworkCreateDraft {
-    pub fn new(
-        draft_id: String,
-        server_addr: String,
-        require_tls: bool,
-        connection: Arc<GatewayConnection>,
-    ) -> Self {
+    pub fn new(draft_id: String, server_url: String, connection: Arc<GatewayConnection>) -> Self {
         Self {
             draft_id,
-            server_addr,
-            require_tls,
+            server_url,
             connection,
             items: BTreeMap::new(),
         }

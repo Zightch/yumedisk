@@ -12,7 +12,7 @@ pub(crate) fn collect_network_rescan_plans(
     let tasks = collect_network_rescan_tasks(runtime_store);
     group_rescan_tasks_by_server(tasks)
         .into_iter()
-        .map(|(server_addr, tasks)| NetworkRescanServerPlan { server_addr, tasks })
+        .map(|(server_url, tasks)| NetworkRescanServerPlan { server_url, tasks })
         .collect()
 }
 
@@ -26,10 +26,7 @@ fn collect_network_rescan_tasks(runtime_store: &DiskRuntimeStore) -> Vec<Network
 
             Some(NetworkRescanTask {
                 local_disk_id: runtime.local_disk_id().to_string(),
-                server_addr: runtime.server_addr()?.to_string(),
-                require_tls: runtime_store
-                    .network_server_tls_policy_status(runtime.server_addr()?)
-                    .decided_require_tls(),
+                server_url: runtime.server_url()?.to_string(),
                 remote_disk_id: runtime.remote_disk_id()?.to_string(),
                 auth_material: runtime.auth_material()?.to_string(),
                 compression_enabled: runtime.network_compression_enabled()?,
@@ -47,7 +44,7 @@ fn group_rescan_tasks_by_server(
     let mut tasks_by_server = BTreeMap::<String, Vec<NetworkRescanTask>>::new();
     for task in tasks {
         tasks_by_server
-            .entry(task.server_addr.clone())
+            .entry(task.server_url.clone())
             .or_default()
             .push(task);
     }

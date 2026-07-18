@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use network_core::client::GatewayConnection;
 use network_core::client::NetworkClientError;
 use network_core::config::NetworkConnectionConfig;
+use network_core::config::ServerUrl;
 use network_core::transport::TransportEndpoint;
 
 use super::pending_events::PendingNetworkSignals;
@@ -24,7 +25,6 @@ enum ConnectionEntryState {
 
 #[derive(Debug)]
 struct ConnectionEntry {
-    require_tls: bool,
     state: Mutex<ConnectionEntryState>,
     state_changed: Condvar,
 }
@@ -62,9 +62,8 @@ impl ConnectionWaitAction {
 }
 
 impl ConnectionEntry {
-    fn new(require_tls: bool) -> Self {
+    fn new() -> Self {
         Self {
-            require_tls,
             state: Mutex::new(ConnectionEntryState::Empty),
             state_changed: Condvar::new(),
         }
@@ -72,7 +71,7 @@ impl ConnectionEntry {
 
     fn begin_acquire(
         self: &Arc<Self>,
-        server_addr: &str,
+        server_url: &ServerUrl,
         signals: &PendingNetworkSignals,
     ) -> ConnectionAcquireAction {
         let mut state = self
@@ -95,19 +94,20 @@ impl ConnectionEntry {
                 }
                 ConnectionEntryState::Empty => {
                     let connection = GatewayConnection::new_with_config(
-                        TransportEndpoint::new(server_addr.to_string()),
+                        TransportEndpoint::new(server_url.address().to_string()),
                         NetworkConnectionConfig {
-                            require_tls: self.require_tls,
+                            require_tls: server_url.tls_enabled(),
                         },
                     );
                     connection.set_session_notice_handler(Some(
-                        signals.session_notice_handler(server_addr),
+                        signals.session_notice_handler(server_url.as_str()),
                     ));
                     connection.set_session_data_changed_handler(Some(
-                        signals.session_data_changed_handler(server_addr),
+                        signals.session_data_changed_handler(server_url.as_str()),
                     ));
-                    connection
-                        .set_disconnect_handler(Some(signals.disconnect_handler(server_addr)));
+                    connection.set_disconnect_handler(Some(
+                        signals.disconnect_handler(server_url.as_str()),
+                    ));
                     *state = ConnectionEntryState::Connecting;
                     return ConnectionAcquireAction::Connect(ConnectionConnectAction {
                         connection,
@@ -232,59 +232,50 @@ impl ConnectionEntry {
 impl ConnectionPool {
     pub fn begin_acquire_connection(
         &mut self,
-        server_addr: &str,
-        require_tls: bool,
+        server_url: &ServerUrl,
         signals: &PendingNetworkSignals,
     ) -> Result<ConnectionAcquireAction, NetworkClientError> {
-        let entry = match self.entries.get(server_addr) {
-            Some(entry) => {
-                if entry.require_tls != require_tls {
-                    return Err(NetworkClientError::Transport(format!(
-                        "server-tls-policy-conflict: server_addr={server_addr} existing_require_tls={} requested_require_tls={require_tls}",
-                        entry.require_tls
-                    )));
-                }
-                Arc::clone(entry)
-            }
+        let entry = match self.entries.get(server_url.as_str()) {
+            Some(entry) => Arc::clone(entry),
             None => {
-                let entry = Arc::new(ConnectionEntry::new(require_tls));
+                let entry = Arc::new(ConnectionEntry::new());
                 self.entries
-                    .insert(server_addr.to_string(), Arc::clone(&entry));
+                    .insert(server_url.to_string(), Arc::clone(&entry));
                 entry
             }
         };
 
-        Ok(entry.begin_acquire(server_addr, signals))
+        Ok(entry.begin_acquire(server_url, signals))
     }
 
-    pub fn release_connection_after_session_close(&mut self, server_addr: &str) {
+    pub fn release_connection_after_session_close(&mut self, server_url: &str) {
         let should_remove = self
             .entries
-            .get(server_addr)
+            .get(server_url)
             .map(|entry| entry.release_after_session_close())
             .unwrap_or(false);
 
         if should_remove {
-            self.entries.remove(server_addr);
+            self.entries.remove(server_url);
         }
     }
 
-    pub fn cleanup_connection_if_idle(&mut self, server_addr: &str) {
+    pub fn cleanup_connection_if_idle(&mut self, server_url: &str) {
         let should_remove = self
             .entries
-            .get(server_addr)
+            .get(server_url)
             .map(|entry| entry.cleanup_if_idle())
             .unwrap_or(false);
 
         if should_remove {
-            self.entries.remove(server_addr);
+            self.entries.remove(server_url);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use network_core::client::NetworkClientError;
+    use network_core::config::ServerUrl;
 
     use super::ConnectionAcquireAction;
     use super::ConnectionPool;
@@ -295,9 +286,11 @@ mod tests {
         let mut pool = ConnectionPool::default();
         let signals = PendingNetworkSignals::default();
 
-        let first = pool.begin_acquire_connection("127.0.0.1:9736", true, &signals);
-        let second = pool.begin_acquire_connection("127.0.0.1:9736", true, &signals);
-        let third = pool.begin_acquire_connection("192.168.1.10:9736", true, &signals);
+        let first_url = ServerUrl::parse("zydn://127.0.0.1:9736").unwrap();
+        let third_url = ServerUrl::parse("zydn://192.168.1.10:9736").unwrap();
+        let first = pool.begin_acquire_connection(&first_url, &signals);
+        let second = pool.begin_acquire_connection(&first_url, &signals);
+        let third = pool.begin_acquire_connection(&third_url, &signals);
 
         assert!(matches!(first, Ok(ConnectionAcquireAction::Connect(_))));
         assert!(matches!(second, Ok(ConnectionAcquireAction::Wait(_))));
@@ -305,14 +298,16 @@ mod tests {
     }
 
     #[test]
-    fn begin_acquire_rejects_mixed_require_tls_for_same_server() {
+    fn begin_acquire_uses_scheme_as_part_of_connection_key() {
         let mut pool = ConnectionPool::default();
         let signals = PendingNetworkSignals::default();
 
-        let first = pool.begin_acquire_connection("127.0.0.1:9736", true, &signals);
-        let second = pool.begin_acquire_connection("127.0.0.1:9736", false, &signals);
+        let plain = ServerUrl::parse("zydn://127.0.0.1:9736").unwrap();
+        let tls = ServerUrl::parse("zydns://127.0.0.1:9736").unwrap();
+        let first = pool.begin_acquire_connection(&plain, &signals);
+        let second = pool.begin_acquire_connection(&tls, &signals);
 
         assert!(matches!(first, Ok(ConnectionAcquireAction::Connect(_))));
-        assert!(matches!(second, Err(NetworkClientError::Transport(message)) if message.contains("server-tls-policy-conflict")));
+        assert!(matches!(second, Ok(ConnectionAcquireAction::Connect(_))));
     }
 }

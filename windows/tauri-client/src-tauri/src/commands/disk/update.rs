@@ -64,13 +64,13 @@ pub(super) fn update_disk(
     }
 
     drop(disk_catalog);
-    if let Some(((server_addr, remote_disk_id), compression_enabled)) = live_session_update {
+    if let Some(((server_url, remote_disk_id), compression_enabled)) = live_session_update {
         let network_client = state
             .network_client
             .lock()
             .expect("network client mutex should not be poisoned");
         if let Some(opened_session) =
-            network_client.opened_session(&NetworkDiskKey::new(server_addr, remote_disk_id))
+            network_client.opened_session(&NetworkDiskKey::new(server_url, remote_disk_id))
         {
             opened_session
                 .session

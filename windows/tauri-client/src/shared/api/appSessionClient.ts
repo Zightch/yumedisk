@@ -1,25 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
-import type {
-  AppSessionSnapshot,
-  RestoreClientStateSnapshot,
-} from "../../entities/appSession/model";
+import type { AppSessionSnapshot } from "../../entities/appSession/model";
 
-export async function restoreClientState(): Promise<RestoreClientStateSnapshot> {
-  return invoke<RestoreClientStateSnapshot>("restore_client_state");
+export async function restoreClientState(): Promise<void> {
+  return invoke<void>("restore_client_state");
 }
 
 export async function openAppSession(): Promise<AppSessionSnapshot> {
   return invoke<AppSessionSnapshot>("open_app_session");
-}
-
-export async function persistNetworkServerTlsDecisions(
-  decisions: Record<string, boolean>,
-): Promise<void> {
-  return invoke<void>("persist_network_server_tls_decisions", {
-    request: {
-      decisions,
-    },
-  });
 }
 
 export async function notifyMainWindowReady(): Promise<void> {

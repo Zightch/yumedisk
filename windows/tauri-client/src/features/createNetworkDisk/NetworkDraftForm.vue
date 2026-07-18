@@ -2,10 +2,7 @@
 import { computed } from "vue";
 
 const props = defineProps<{
-  serverAddr: string;
-  requireTls: boolean;
-  requireTlsLocked: boolean;
-  requireTlsUndecided: boolean;
+  serverUrl: string;
   diskName: string;
   claimCode: string;
   canEditDraft: boolean;
@@ -20,22 +17,16 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  "update:serverAddr": [value: string];
-  "update:requireTls": [value: boolean];
+  "update:serverUrl": [value: string];
   "update:diskName": [value: string];
   "update:claimCode": [value: string];
   testConnection: [];
   addItem: [];
 }>();
 
-const serverAddrModel = computed({
-  get: () => props.serverAddr,
-  set: (value: string) => emit("update:serverAddr", value),
-});
-
-const requireTlsModel = computed({
-  get: () => props.requireTls,
-  set: (value: boolean) => emit("update:requireTls", value),
+const serverUrlModel = computed({
+  get: () => props.serverUrl,
+  set: (value: string) => emit("update:serverUrl", value),
 });
 
 const diskNameModel = computed({
@@ -66,31 +57,13 @@ const claimCodeModel = computed({
         </template>
         <div class="network-dialog__server-row">
           <el-input
-            v-model="serverAddrModel"
-            placeholder="输入服务器 IP 或地址"
+            v-model="serverUrlModel"
+            placeholder="zydn://host:port 或 zydns://host:port"
             :disabled="interactionLocked || testing || submitting || adding || removingRemoteDiskId !== null"
           />
         </div>
       </el-form-item>
-
-      <el-form-item class="app-dialog-form__switch" label="强制 TLS">
-        <el-switch
-          v-model="requireTlsModel"
-          :disabled="
-            interactionLocked ||
-            testing ||
-            submitting ||
-            adding ||
-            removingRemoteDiskId !== null ||
-            requireTlsLocked
-          "
-        />
-      </el-form-item>
     </el-form>
-
-    <p v-if="requireTlsUndecided" class="network-dialog__tls-note">
-      该服务器的 TLS 策略未决，当前版本暂不支持在这里直接决定。
-    </p>
 
     <div class="network-dialog__test-row">
       <el-button
@@ -166,12 +139,6 @@ const claimCodeModel = computed({
 .network-dialog__server-row .el-input {
   min-width: 0;
   width: 100%;
-}
-
-.network-dialog__tls-note {
-  margin: -4px 0 0;
-  font-size: 12px;
-  color: var(--text-muted);
 }
 
 .network-dialog__test-row {

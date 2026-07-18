@@ -19,12 +19,8 @@ export function mapNetworkDraftError(error: unknown, fallback: string): string {
       return "网络盘草稿不存在";
     case "network-draft-item-not-found":
       return "网络盘草稿项不存在";
-    case "network-server-addr-empty":
-      return "服务器地址不能为空";
-    case "network-server-tls-policy-undecided":
-      return "该服务器的 TLS 策略未决";
-    case "network-server-tls-policy-conflict":
-      return "该服务器的 TLS 策略冲突";
+    case "network-server-url-invalid":
+      return "服务器 URL 无效";
     default:
       return fallback;
   }

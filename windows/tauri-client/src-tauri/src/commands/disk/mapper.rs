@@ -51,14 +51,14 @@ fn map_home_disk_media_dto(media: DiskMediaConfig) -> HomeDiskMediaDto {
             capacity_bytes,
         },
         DiskMediaConfig::Network {
-            server_addr,
+            server_url,
             remote_disk_id,
             capacity_bytes,
             cache_enabled,
             compression_enabled,
             ..
         } => HomeDiskMediaDto::Network {
-            server_addr,
+            server_url,
             remote_disk_id,
             capacity_bytes,
             cache_enabled,

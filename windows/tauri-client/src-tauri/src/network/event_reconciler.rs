@@ -45,12 +45,12 @@ where
     for event in events {
         changed |= match event {
             NetworkClientEvent::SessionClosed {
-                server_addr,
+                server_url,
                 session_id,
             } => {
                 let opened_session_key = {
                     let network_client = lock_network_client(network_client_mutex);
-                    network_client.find_opened_session_by_session_id(&server_addr, session_id)
+                    network_client.find_opened_session_by_session_id(&server_url, session_id)
                 };
                 if let Some(key) = opened_session_key.as_ref() {
                     cleanup::invalidate_runtime_by_key(
@@ -66,7 +66,7 @@ where
                     let mut network_client = lock_network_client(network_client_mutex);
                     cleanup::remove_draft_sessions_by_session_id(
                         &mut network_client,
-                        &server_addr,
+                        &server_url,
                         session_id,
                     )
                 };
@@ -75,27 +75,27 @@ where
                 }
                 {
                     let mut network_client = lock_network_client(network_client_mutex);
-                    network_client.release_connection_after_session_close(&server_addr);
+                    network_client.release_connection_after_session_close(&server_url);
                 }
                 true
             }
             NetworkClientEvent::SessionDataChanged {
-                server_addr,
+                server_url,
                 session_id,
             } => {
                 let opened_session_key = {
                     let network_client = lock_network_client(network_client_mutex);
-                    network_client.find_opened_session_by_session_id(&server_addr, session_id)
+                    network_client.find_opened_session_by_session_id(&server_url, session_id)
                 };
                 if let Some(key) = opened_session_key {
-                    data_changed_keys.insert((key.server_addr, key.remote_disk_id));
+                    data_changed_keys.insert((key.server_url, key.remote_disk_id));
                 }
                 false
             }
-            NetworkClientEvent::ConnectionLost { server_addr } => {
+            NetworkClientEvent::ConnectionLost { server_url } => {
                 let opened_session_keys = {
                     let network_client = lock_network_client(network_client_mutex);
-                    network_client.opened_session_keys_for_server(&server_addr)
+                    network_client.opened_session_keys_for_server(&server_url)
                 };
 
                 for key in opened_session_keys {
@@ -110,14 +110,14 @@ where
 
                 let draft_sessions = {
                     let mut network_client = lock_network_client(network_client_mutex);
-                    cleanup::remove_all_draft_sessions_for_server(&mut network_client, &server_addr)
+                    cleanup::remove_all_draft_sessions_for_server(&mut network_client, &server_url)
                 };
                 for session in draft_sessions {
                     let _ = cleanup::close_session_for_cleanup(&session);
                 }
                 {
                     let mut network_client = lock_network_client(network_client_mutex);
-                    network_client.cleanup_connection_if_idle(&server_addr);
+                    network_client.cleanup_connection_if_idle(&server_url);
                 }
                 true
             }
@@ -134,9 +134,9 @@ where
         );
     }
 
-    for (server_addr, remote_disk_id) in data_changed_keys {
+    for (server_url, remote_disk_id) in data_changed_keys {
         if let Some(target_id) =
-            find_mounted_network_target_id(runtime_store, &server_addr, &remote_disk_id)
+            find_mounted_network_target_id(runtime_store, &server_url, &remote_disk_id)
         {
             notify_data_changed(target_id);
         }
@@ -147,14 +147,14 @@ where
 
 fn find_mounted_network_target_id(
     runtime_store: &DiskRuntimeStore,
-    server_addr: &str,
+    server_url: &str,
     remote_disk_id: &str,
 ) -> Option<u32> {
     runtime_store.runtimes().find_map(|runtime| {
-        let Some((runtime_server_addr, runtime_remote_disk_id)) = runtime.network_key() else {
+        let Some((runtime_server_url, runtime_remote_disk_id)) = runtime.network_key() else {
             return None;
         };
-        if runtime_server_addr == server_addr && runtime_remote_disk_id == remote_disk_id {
+        if runtime_server_url == server_url && runtime_remote_disk_id == remote_disk_id {
             return runtime.mounted_target_id();
         }
         None
@@ -242,7 +242,6 @@ mod tests {
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
             "127.0.0.1:9004".to_string(),
-            true,
             connection,
         );
         draft.insert_item(NetworkDraftItem {
@@ -258,7 +257,7 @@ mod tests {
         });
         network_client.insert_draft(draft);
         network_client.push_test_event(NetworkClientEvent::SessionClosed {
-            server_addr: "127.0.0.1:9004".to_string(),
+            server_url: "127.0.0.1:9004".to_string(),
             session_id: 17,
         });
 
@@ -297,7 +296,7 @@ mod tests {
             },
         });
         network_client.push_test_event(NetworkClientEvent::SessionClosed {
-            server_addr: "127.0.0.1:9006".to_string(),
+            server_url: "127.0.0.1:9006".to_string(),
             session_id: 19,
         });
 
@@ -358,7 +357,7 @@ mod tests {
             },
         });
         network_client.push_test_event(NetworkClientEvent::ConnectionLost {
-            server_addr: "127.0.0.1:9005".to_string(),
+            server_url: "127.0.0.1:9005".to_string(),
         });
 
         let network_client_mutex = Mutex::new(network_client);
@@ -406,7 +405,6 @@ mod tests {
         let mut draft = NetworkCreateDraft::new(
             "draft-1".to_string(),
             "127.0.0.1:9007".to_string(),
-            true,
             connection,
         );
         draft.insert_item(NetworkDraftItem {
@@ -422,7 +420,7 @@ mod tests {
         });
         network_client.insert_draft(draft);
         network_client.push_test_event(NetworkClientEvent::ConnectionLost {
-            server_addr: "127.0.0.1:9007".to_string(),
+            server_url: "127.0.0.1:9007".to_string(),
         });
 
         let network_client_mutex = Mutex::new(network_client);
@@ -460,11 +458,11 @@ mod tests {
             },
         });
         network_client.push_test_event(NetworkClientEvent::SessionDataChanged {
-            server_addr: "127.0.0.1:9008".to_string(),
+            server_url: "127.0.0.1:9008".to_string(),
             session_id: 29,
         });
         network_client.push_test_event(NetworkClientEvent::SessionDataChanged {
-            server_addr: "127.0.0.1:9008".to_string(),
+            server_url: "127.0.0.1:9008".to_string(),
             session_id: 29,
         });
 
@@ -529,7 +527,7 @@ mod tests {
             },
         });
         network_client.push_test_event(NetworkClientEvent::SessionDataChanged {
-            server_addr: "127.0.0.1:9009".to_string(),
+            server_url: "127.0.0.1:9009".to_string(),
             session_id: 31,
         });
 
