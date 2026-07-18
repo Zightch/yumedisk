@@ -94,6 +94,7 @@ client <-> gateway <-> storer
 
 ```text
 TCP
+  -> optional TLS (client-selected)
   -> Hello
   -> transport
   -> AuthStart / AuthFinish
@@ -105,6 +106,12 @@ TCP
   <- SessionDataChangedNotice
   <-> SessionCloseNotice
 ```
+
+Bootstrap rules:
+
+- `zydn://host:port` uses plaintext TCP and then Hello.
+- `zydns://host:port` performs TLS immediately after TCP and sends Hello inside the TLS stream.
+- Hello request and successful response bodies are empty; TLS is never negotiated through Hello capabilities.
 
 固定约束如下：
 

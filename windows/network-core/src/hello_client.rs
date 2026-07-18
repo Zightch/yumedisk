@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fmt;
 use std::io::Read;
 use std::io::Write;
@@ -18,15 +17,8 @@ const STATUS_PROTOCOL_VERSION: u16 = 1;
 
 const HEADER_MAGIC: [u8; 4] = [b'Y', b'D', b'H', b'L'];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HelloResponse {
-    pub server_capabilities: ServerCapabilities,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ServerCapabilities {
-    pub tls: bool,
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelloResponse;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelloError {
@@ -34,7 +26,6 @@ pub enum HelloError {
     UnsupportedVersion(u8),
     UnexpectedStatus(u16),
     PayloadTooLarge(usize),
-    InvalidCapabilities,
     Timeout,
     Io(String),
 }
@@ -50,7 +41,6 @@ impl fmt::Display for HelloError {
                 write!(formatter, "hello-unexpected-status: {}", status)
             }
             Self::PayloadTooLarge(size) => write!(formatter, "hello-payload-too-large: {}", size),
-            Self::InvalidCapabilities => formatter.write_str("hello-invalid-capabilities"),
             Self::Timeout => formatter.write_str("hello-timeout"),
             Self::Io(message) => write!(formatter, "hello-io: {}", message),
         }
@@ -59,6 +49,13 @@ impl fmt::Display for HelloError {
 
 pub fn perform_client_hello(stream: &mut TcpStream) -> Result<HelloResponse, HelloError> {
     perform_client_hello_with_timeout(stream, HELLO_IO_TIMEOUT)
+}
+
+pub fn perform_client_hello_over_stream<S>(stream: &mut S) -> Result<HelloResponse, HelloError>
+where
+    S: Read + Write,
+{
+    perform_client_hello_inner(stream)
 }
 
 fn perform_client_hello_with_timeout(
@@ -90,7 +87,10 @@ fn perform_client_hello_with_timeout(
     }
 }
 
-fn perform_client_hello_inner(stream: &mut TcpStream) -> Result<HelloResponse, HelloError> {
+fn perform_client_hello_inner<S>(stream: &mut S) -> Result<HelloResponse, HelloError>
+where
+    S: Read + Write,
+{
     write_message(stream, HELLO_VERSION, MESSAGE_TYPE_REQUEST, 0, &[])?;
     let (version, message_type, status, body) = read_message(stream)?;
     if message_type != MESSAGE_TYPE_RESPONSE {
@@ -100,58 +100,15 @@ fn perform_client_hello_inner(stream: &mut TcpStream) -> Result<HelloResponse, H
         return Err(HelloError::UnsupportedVersion(version));
     }
     match status {
-        STATUS_OK => Ok(HelloResponse {
-            server_capabilities: parse_server_capabilities(&body)?,
-        }),
+        STATUS_OK if body.is_empty() => Ok(HelloResponse),
+        STATUS_OK => Err(HelloError::InvalidHello),
         STATUS_PROTOCOL_VERSION => Err(HelloError::UnsupportedVersion(version)),
         other => Err(HelloError::UnexpectedStatus(other)),
     }
 }
 
-fn parse_server_capabilities(payload: &[u8]) -> Result<ServerCapabilities, HelloError> {
-    let text = std::str::from_utf8(payload).map_err(|_| HelloError::InvalidCapabilities)?;
-    if text.is_empty() {
-        return Ok(ServerCapabilities::default());
-    }
-    if !text.ends_with("\r\n") {
-        return Err(HelloError::InvalidCapabilities);
-    }
-
-    let mut seen = HashSet::new();
-    let mut capabilities = ServerCapabilities::default();
-    for line in text[..text.len() - 2].split("\r\n") {
-        let (key, value) = line
-            .split_once(": ")
-            .ok_or(HelloError::InvalidCapabilities)?;
-        if !valid_capability_key(key)
-            || value.chars().any(|character| character.is_control())
-            || !seen.insert(key)
-        {
-            return Err(HelloError::InvalidCapabilities);
-        }
-        if key == "tls" {
-            if value != "true" {
-                return Err(HelloError::InvalidCapabilities);
-            }
-            capabilities.tls = true;
-        }
-    }
-    Ok(capabilities)
-}
-
-fn valid_capability_key(key: &str) -> bool {
-    let mut bytes = key.bytes();
-    matches!(bytes.next(), Some(b'a'..=b'z'))
-        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-}
-
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn expect_client_hello(stream: &mut TcpStream) {
-    expect_client_hello_with_capabilities(stream, &[]);
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn expect_client_hello_with_capabilities(stream: &mut TcpStream, capabilities: &[u8]) {
     let (version, message_type, status, body) =
         read_message(stream).expect("read client hello should succeed");
     assert_eq!(version, HELLO_VERSION);
@@ -163,18 +120,21 @@ pub(crate) fn expect_client_hello_with_capabilities(stream: &mut TcpStream, capa
         HELLO_VERSION,
         MESSAGE_TYPE_RESPONSE,
         STATUS_OK,
-        capabilities,
+        &[],
     )
     .expect("write hello response should succeed");
 }
 
-fn write_message(
-    stream: &mut TcpStream,
+fn write_message<S>(
+    stream: &mut S,
     version: u8,
     message_type: u8,
     status: u16,
     body: &[u8],
-) -> Result<(), HelloError> {
+) -> Result<(), HelloError>
+where
+    S: Write,
+{
     if body.len() > MAX_BODY_BYTES {
         return Err(HelloError::PayloadTooLarge(body.len()));
     }
@@ -193,7 +153,10 @@ fn write_message(
     stream.write_all(body).map_err(map_io_error)
 }
 
-fn read_message(stream: &mut TcpStream) -> Result<(u8, u8, u16, Vec<u8>), HelloError> {
+fn read_message<S>(stream: &mut S) -> Result<(u8, u8, u16, Vec<u8>), HelloError>
+where
+    S: Read,
+{
     let mut header = [0u8; HEADER_SIZE];
     stream.read_exact(&mut header).map_err(map_io_error)?;
     if header[0..4] != HEADER_MAGIC {
@@ -269,10 +232,7 @@ mod tests {
 
         let mut stream = std::net::TcpStream::connect(address).expect("connect should succeed");
         let response = perform_client_hello(&mut stream).expect("hello should succeed");
-        assert_eq!(
-            response.server_capabilities,
-            super::ServerCapabilities::default()
-        );
+        assert_eq!(response, super::HelloResponse);
 
         server.join().expect("server should join");
     }
@@ -299,28 +259,4 @@ mod tests {
         server.join().expect("server should join");
     }
 
-    #[test]
-    fn parses_tls_and_ignores_valid_unknown_capabilities() {
-        let parsed = super::parse_server_capabilities(b"tls: true\r\nfuture-key: value\r\n")
-            .expect("capabilities should parse");
-        assert!(parsed.tls);
-    }
-
-    #[test]
-    fn rejects_invalid_capabilities() {
-        for payload in [
-            &b"\xff"[..],
-            &b"tls: true"[..],
-            &b"TLS: true\r\n"[..],
-            &b"tls:true\r\n"[..],
-            &b"tls: false\r\n"[..],
-            &b"tls: true\r\ntls: true\r\n"[..],
-            &b"tls: tr\0ue\r\n"[..],
-        ] {
-            assert_eq!(
-                super::parse_server_capabilities(payload),
-                Err(HelloError::InvalidCapabilities)
-            );
-        }
-    }
 }

@@ -20,6 +20,7 @@ use rustls::pki_types::ServerName;
 use super::error::NetworkClientError;
 use super::hello_client::HelloError;
 use super::hello_client::perform_client_hello;
+use super::hello_client::perform_client_hello_over_stream;
 use super::protocol_client::ClientOperationCode;
 use super::protocol_client::ConnHeartbeatRequest;
 use super::protocol_client::ConnHeartbeatResponse;
@@ -48,6 +49,7 @@ const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(150);
 // responses, and notices on top of one framed transport session.
 pub struct GatewayConnection {
     endpoint: TransportEndpoint,
+    tls_enabled: bool,
     connection_config: NetworkConnectionConfig,
     transport: TransportClient,
     next_request_id: AtomicU64,
@@ -122,6 +124,7 @@ impl GatewayConnection {
         Arc::new(Self {
             transport: TransportClient::new(endpoint.clone()),
             endpoint,
+            tls_enabled: false,
             connection_config,
             next_request_id: AtomicU64::new(1),
             pending_requests: Mutex::new(HashMap::new()),
@@ -135,9 +138,17 @@ impl GatewayConnection {
         })
     }
 
+    pub fn new_with_tls(endpoint: TransportEndpoint, tls_enabled: bool) -> Arc<Self> {
+        let mut connection = Self::new(endpoint);
+        Arc::get_mut(&mut connection)
+            .expect("new connection should be uniquely owned")
+            .tls_enabled = tls_enabled;
+        connection
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn new_test_plaintext(endpoint: TransportEndpoint) -> Arc<Self> {
-        Self::new_with_config(endpoint, NetworkConnectionConfig { require_tls: false })
+        Self::new(endpoint)
     }
 
     pub fn endpoint(&self) -> &TransportEndpoint {
@@ -150,14 +161,7 @@ impl GatewayConnection {
 
     pub fn connect(self: &Arc<Self>) -> Result<(), NetworkClientError> {
         let mut stream = self.transport.open_stream().map_err(map_transport_error)?;
-        let response = match perform_client_hello(&mut stream) {
-            Ok(response) => response,
-            Err(error) => {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-                return Err(map_hello_error(error));
-            }
-        };
-        if response.server_capabilities.tls {
+        if self.tls_enabled {
             let server_name = self.endpoint.server_name().map_err(map_transport_error)?;
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -185,13 +189,17 @@ impl GatewayConnection {
                 .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
             configure_stream_for_transport(&stream).map_err(map_transport_error)?;
             let tls_stream = StreamOwned::new(tls_connection, stream);
+            let mut tls_stream = tls_stream;
+            if let Err(error) = perform_client_hello_over_stream(&mut tls_stream) {
+                return Err(map_hello_error(error));
+            }
             self.transport
                 .connect_with_upgraded_stream(tls_stream, shutdown_stream)
                 .map_err(map_transport_error)?;
         } else {
-            if self.connection_config.require_tls {
+            if let Err(error) = perform_client_hello(&mut stream) {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
-                return Err(NetworkClientError::TlsRequired);
+                return Err(map_hello_error(error));
             }
             self.transport
                 .connect_with_stream(stream)

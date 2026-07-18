@@ -88,7 +88,7 @@ DiskRuntime
 - `zydn://[ipv6]:port`
 - 对应的 `zydns://...` 形式
 
-`zydn` 表示客户端选择明文，`zydns` 表示客户端要求 TLS。path、query、fragment、userinfo、缺失 host 或缺失 port 都在输入边界直接拒绝。当前底层仍沿用 Hello capability 后切层，server 声明 TLS 时仍会升级；该旧行为将在 TLS-before-Hello 子步骤中删除。
+`zydn` 表示客户端选择明文，`zydns` 表示客户端要求 TLS。path、query、fragment、userinfo、缺失 host 或缺失 port 都在输入边界直接拒绝。客户端在 TCP 建连后按 scheme 选择 bootstrap：`zydn` 直接发送 Hello，`zydns` 先完成 TLS 握手再发送 Hello。Hello 请求和成功响应 body 固定为空，不再解析或协商 TLS capability。
 
 draft、browser import、restore 和 rescan 都先通过共享 `ServerUrl` 解析器，后续只传递规范化 `scheme://authority`。connection pool 以该规范化字符串为键，因此同 host/port 的 `zydn` 与 `zydns` 一定进入不同 connection；域名大小写差异不会制造第二条 connection。
 
@@ -423,7 +423,7 @@ select current top prepared preview
 parse and normalize server_url
   -> find connection by normalized server_url
   -> reuse if exists
-  -> else Hello -> transport
+  -> else (optional TLS) -> Hello -> transport
 ```
 
 当前 UI 规则：

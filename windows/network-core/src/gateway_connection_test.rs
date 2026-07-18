@@ -1,6 +1,4 @@
 use super::GatewayConnection;
-use crate::error::NetworkClientError;
-use crate::hello_client::expect_client_hello_with_capabilities;
 use crate::network::ClientOperationCode;
 use crate::network::FLAG_NOTICE;
 use crate::network::FLAG_RESPONSE;
@@ -20,7 +18,7 @@ use std::thread;
 use std::time::Duration;
 
 #[test]
-fn gateway_connection_requires_tls_by_default() {
+fn gateway_connection_uses_plaintext_by_default() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
     let address = listener.local_addr().expect("local addr should succeed");
     let server = thread::spawn(move || {
@@ -29,23 +27,37 @@ fn gateway_connection_requires_tls_by_default() {
     });
 
     let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
-    assert_eq!(connection.connect(), Err(NetworkClientError::TlsRequired));
+    connection.connect().expect("plaintext hello should succeed");
     server.join().expect("server should join");
 }
 
 #[test]
-fn gateway_connection_never_downgrades_when_tls_is_advertised() {
+fn gateway_connection_plaintext_rejects_non_empty_hello_response() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
     let address = listener.local_addr().expect("local addr should succeed");
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept should succeed");
-        expect_client_hello_with_capabilities(&mut stream, b"tls: true\r\n");
+        let (version, message_type, status, body) = {
+            let mut header = [0u8; 12];
+            std::io::Read::read_exact(&mut stream, &mut header).expect("read hello");
+            let body_len = u32::from_be_bytes(header[8..12].try_into().unwrap()) as usize;
+            let mut body = vec![0; body_len];
+            std::io::Read::read_exact(&mut stream, &mut body).expect("read body");
+            (header[4], header[5], u16::from_be_bytes([header[6], header[7]]), body)
+        };
+        assert_eq!((version, message_type, status), (1, 1, 0));
+        assert!(body.is_empty());
+        std::io::Write::write_all(
+            &mut stream,
+            &[b'Y', b'D', b'H', b'L', 1, 2, 0, 0, 0, 0, 0, 11, b't', b'l', b's', b':', b' ', b't', b'r', b'u', b'e', b'\r', b'\n'],
+        )
+        .expect("write hello response");
     });
 
     let connection =
         GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
     let error = connection.connect().expect_err("TLS handshake should fail");
-    assert!(error.to_string().contains("tls-handshake"));
+    assert!(error.to_string().contains("invalid-hello"));
     server.join().expect("server should join");
 }
 

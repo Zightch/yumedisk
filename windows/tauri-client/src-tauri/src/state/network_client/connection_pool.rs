@@ -5,7 +5,6 @@ use std::sync::Mutex;
 
 use network_core::client::GatewayConnection;
 use network_core::client::NetworkClientError;
-use network_core::config::NetworkConnectionConfig;
 use network_core::config::ServerUrl;
 use network_core::transport::TransportEndpoint;
 
@@ -93,11 +92,9 @@ impl ConnectionEntry {
                     });
                 }
                 ConnectionEntryState::Empty => {
-                    let connection = GatewayConnection::new_with_config(
+                    let connection = GatewayConnection::new_with_tls(
                         TransportEndpoint::new(server_url.address().to_string()),
-                        NetworkConnectionConfig {
-                            require_tls: server_url.tls_enabled(),
-                        },
+                        server_url.tls_enabled(),
                     );
                     connection.set_session_notice_handler(Some(
                         signals.session_notice_handler(server_url.as_str()),

@@ -24,7 +24,7 @@
 
 ## 3. 工作内容
 
-1. 客户端 bootstrap 顺序与 Hello 收束。
+1. [已完成] 客户端 bootstrap 顺序与 Hello 收束。
    把 `zydns` 改为 `TCP -> TLS -> Hello`；把 Hello 请求和成功响应 body 收回空值；删除 `require_tls`、Hello TLS capability 和相关错误分支。
 2. gateway-storer 拨号端 TLS 收束。
    引入 `tls_enabled` 唯一开关；把 TLS 移到 Hello 之前；保持 cert/key 和 CA 为可预配置但仅在 `tls_enabled=true` 时实际加载；保留 cert/key 成对约束。
