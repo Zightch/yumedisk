@@ -64,23 +64,14 @@ func (r *ClientTLSRuntime) Connect(ctx context.Context, conn net.Conn) (net.Conn
 		return nil, fmt.Errorf("set tls bootstrap deadline: %w", err)
 	}
 	defer conn.SetDeadline(time.Time{})
-	response, err := ConnectClient(conn)
-	if err != nil {
-		return nil, fmt.Errorf("hello bootstrap failed: %w", err)
-	}
-	capabilities, err := ParseCapabilities(response.ServerCapabilities)
-	if err != nil {
-		return nil, fmt.Errorf("parse hello capabilities: %w", err)
-	}
-	if capabilities["tls"] != "true" {
-		return nil, errors.New("gateway does not require tls")
-	}
-
 	tlsConn := tls.Client(conn, r.config)
 	handshakeCtx, cancel := context.WithTimeout(ctx, r.handshakeTimeout)
 	defer cancel()
 	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
 		return nil, fmt.Errorf("tls handshake: %w", err)
+	}
+	if _, err := ConnectClient(tlsConn); err != nil {
+		return nil, fmt.Errorf("hello bootstrap failed: %w", err)
 	}
 	return tlsConn, nil
 }

@@ -269,7 +269,8 @@ func TestLinkRuntimeFailsBootstrapOnInvalidHelloResponse(t *testing.T) {
 		},
 		newLinkTestCore(t).SessionService(),
 		time.Second,
-		newLinkTestTLSRuntime(t),
+		false,
+		nil,
 	)
 	if err != nil {
 		t.Fatalf("new link runtime: %v", err)

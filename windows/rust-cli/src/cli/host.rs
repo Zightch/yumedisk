@@ -26,7 +26,7 @@ use network_core::client::SessionCloseNotice;
 use network_core::client::SessionDataChangedNotice;
 use network_core::client::SessionDescriber;
 use network_core::client::SessionOpener;
-use network_core::config::NetworkConnectionConfig;
+use network_core::config::ServerUrl;
 use network_core::config::NetworkRuntimeConfig;
 use network_core::config::NetworkRuntimeConfigHandle;
 use network_core::transport::TransportEndpoint;
@@ -121,7 +121,6 @@ pub struct CliHost {
     network_mounts: NetworkMountRegistry,
     network_cache_defaults: NetworkCacheDefaults,
     network_runtime_config: NetworkRuntimeConfig,
-    network_connection_config: NetworkConnectionConfig,
 }
 
 impl CliHost {
@@ -142,7 +141,6 @@ impl CliHost {
             network_mounts: NetworkMountRegistry::default(),
             network_cache_defaults: NetworkCacheDefaults::default(),
             network_runtime_config: NetworkRuntimeConfig::default(),
-            network_connection_config: NetworkConnectionConfig::default(),
         })
     }
 
@@ -177,13 +175,6 @@ impl CliHost {
         self.network_mounts.set_runtime_config(config);
     }
 
-    pub fn network_connection_config(&self) -> NetworkConnectionConfig {
-        self.network_connection_config
-    }
-
-    pub fn set_network_connection_config(&mut self, config: NetworkConnectionConfig) {
-        self.network_connection_config = config;
-    }
 
     pub fn query_backend_stats(&self) -> AppResult<BackendStatsSnapshot> {
         let mut stats = BackendStatsSnapshot::default();
@@ -314,7 +305,7 @@ impl CliHost {
 
         let connection = self
             .network_mounts
-            .acquire_connection(addr, self.network_connection_config)
+            .acquire_connection(addr)
             .map_err(|error| error.to_string())?;
         let authenticator = ConnectionAuthenticator::new(Arc::clone(&connection));
         let auth = authenticator
@@ -800,14 +791,19 @@ impl NetworkMountRegistry {
     fn acquire_connection(
         &self,
         addr: &str,
-        config: NetworkConnectionConfig,
     ) -> Result<Arc<GatewayConnection>, NetworkClientError> {
-        if let Some(connection) = self.connection(addr, config) {
+        if let Some(connection) = self.connection(addr) {
             return Ok(connection);
         }
 
-        let connection =
-            GatewayConnection::new_with_config(TransportEndpoint::new(addr.to_string()), config);
+        let tls_enabled = ServerUrl::parse(addr).map(|url| url.tls_enabled()).unwrap_or(false);
+        let endpoint = ServerUrl::parse(addr)
+            .map(|url| url.address().to_string())
+            .unwrap_or_else(|_| addr.to_string());
+        let connection = GatewayConnection::new_with_tls(
+            TransportEndpoint::new(endpoint),
+            tls_enabled,
+        );
         let notice_registry = self.clone();
         let notice_addr = addr.to_string();
         connection.set_session_notice_handler(Some(Arc::new(move |notice: SessionCloseNotice| {
@@ -828,16 +824,15 @@ impl NetworkMountRegistry {
         })));
         connection.connect()?;
 
-        self.insert_connection(addr.to_string(), config, Arc::clone(&connection));
+        self.insert_connection(addr.to_string(), Arc::clone(&connection));
         Ok(connection)
     }
 
     fn connection(
         &self,
         addr: &str,
-        config: NetworkConnectionConfig,
     ) -> Option<Arc<GatewayConnection>> {
-        let key = (addr.to_string(), config.require_tls);
+        let key = (addr.to_string(), ServerUrl::parse(addr).map(|url| url.tls_enabled()).unwrap_or(false));
         let mut state = self.state.lock().expect("network_mount_state poisoned");
         if let Some(connection) = state.connections.get(&key) {
             if connection.is_connected() {
@@ -851,36 +846,35 @@ impl NetworkMountRegistry {
     fn insert_connection(
         &self,
         addr: String,
-        config: NetworkConnectionConfig,
         connection: Arc<GatewayConnection>,
     ) {
         self.state
             .lock()
             .expect("network_mount_state poisoned")
             .connections
-            .insert((addr, config.require_tls), connection);
+            .insert((addr.clone(), ServerUrl::parse(&addr).map(|url| url.tls_enabled()).unwrap_or(false)), connection);
     }
 
     fn release_connection_after_session_close(&self, connection: &Arc<GatewayConnection>) {
         let addr = connection.endpoint().address().to_string();
-        let require_tls = connection.connection_config().require_tls;
+        let tls_enabled = ServerUrl::parse(&addr).map(|url| url.tls_enabled()).unwrap_or(false);
         if connection.should_close_after_session_close() {
             let _ = connection.close();
-            self.remove_connection_if_matches(&addr, require_tls, connection);
+            self.remove_connection_if_matches(&addr, tls_enabled, connection);
             return;
         }
         if !connection.is_connected() {
-            self.remove_connection_if_matches(&addr, require_tls, connection);
+            self.remove_connection_if_matches(&addr, tls_enabled, connection);
         }
     }
 
     fn remove_connection_if_matches(
         &self,
         addr: &str,
-        require_tls: bool,
+        tls_enabled: bool,
         connection: &Arc<GatewayConnection>,
     ) {
-        let key = (addr.to_string(), require_tls);
+        let key = (addr.to_string(), tls_enabled);
         let mut state = self.state.lock().expect("network_mount_state poisoned");
         let should_remove = state
             .connections

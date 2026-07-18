@@ -37,7 +37,7 @@
 
 职责固定为：
 
-- 对 client 提供 `Hello -> TLS -> transport -> auth -> session -> data plane`
+- 对 client 提供 `optional TLS -> Hello -> transport -> auth -> session -> data plane`
 - 接收外部 storer 的 `Hello -> transport -> StorerRegister`
 - 持有 route / auth grant / session 三张真源表
 - 负责 route 选择、认证、会话建立、共享数据面代理、notice bridge 与故障传播
@@ -77,7 +77,7 @@
 
 约束固定为：
 
-- `whole` 对 client 仍完整走 `Hello -> TLS -> transport -> auth -> session -> SessionDescribe -> data plane`
+- `whole` 对 client 仍完整走 `optional TLS -> Hello -> transport -> auth -> session -> SessionDescribe -> data plane`
 - `whole` 的 metadata 真源和 `data changed` 决策真源仍在自己的 storer/backend 侧
 - `whole` 不对其他 storer 暴露 storer listener
 - `whole` 不走外部 `StorerRegister` 网络注册
@@ -214,18 +214,17 @@ client SessionDescribe(gateway_session_id)
 
 ## 当前 bootstrap 口径
 
-`docs/protocols/network` 只定义 `Hello` 的 payload 是 bootstrap 负载。当前 server 实现口径固定为：
+当前 server bootstrap 口径固定为：
 
-- `HelloRequest` body 为空
-- client-facing 与 gateway-storer 的 `HelloResponse.server_capabilities` 都固定包含 `tls: true\r\n`
-- capability payload 必须是严格 UTF-8 的 `key: value\r\n` 文本
-- `gateway` 和 `whole` 在 Hello 后、transport 前完成单向 TLS；最低 TLS 1.2，同时允许 TLS 1.3
+- `HelloRequest` 与成功 `HelloResponse` body 均为空，不再携带 capability
+- listener 同时配置 cert/key 时，在 TCP 后先完成 TLS，再在 TLS 流内处理 Hello；两者都不配置时直接在 TCP 流内处理 Hello
+- 最低 TLS 1.2，同时允许 TLS 1.3
 - TLS 文件路径只来自可执行文件同目录的 `config.toml`；相对路径按该配置文件目录解析，启动时加载失败则直接退出
 - gateway `[client]` 与 storer `[whole]` 固定不请求客户端证书
 - gateway `[storer].tls_ca_file_paths` 为空时使用单向 TLS；非空时只用这些配置 CA 验证 storer 客户端证书并启用 mTLS
-- storer `[storer]` 固定从系统 CA 池开始，再追加 `tls_ca_file_paths`；可选 cert/key 作为 mTLS 客户端身份
+- storer `[storer].tls_enabled` 是拨号端唯一 TLS 开关；仅开启时才从系统 CA 池开始、追加 `tls_ca_file_paths` 并加载可选 cert/key
 
-这只是当前项目 payload 选择，不是 `docs/protocols/network` 的硬编码约束。
+cert/key 单独配置或启动期 PEM 加载失败都会在程序进入监听/拨号循环前失败；顶层日志输出到 stdout，并以非零状态退出。
 
 ## 当前认证口径
 
@@ -292,8 +291,8 @@ gateway 当前实现策略为：
 
 ```text
 TCP
+  -> optional TLS
   -> Hello/bootstrap
-  -> TLS
   -> transport
   -> StorerRegister
   -> SessionOpen / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice

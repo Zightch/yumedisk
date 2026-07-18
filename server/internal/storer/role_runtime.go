@@ -37,10 +37,6 @@ func NewStorerRuntime(cfg config.StorerConfig, core *Core, tlsRuntime *bootstrap
 	if core == nil {
 		return nil, fmt.Errorf("storer runtime requires non-nil core")
 	}
-	if tlsRuntime == nil {
-		return nil, fmt.Errorf("storer runtime requires tls runtime")
-	}
-
 	rwExport, ok := core.Export(ExportIDRW)
 	if !ok {
 		return nil, fmt.Errorf("storer runtime requires rw export")
@@ -52,6 +48,7 @@ func NewStorerRuntime(cfg config.StorerConfig, core *Core, tlsRuntime *bootstrap
 		rwExport.GatewayRegisterInfo(cfg.Storer.GatewayToken),
 		rwExport.SessionService(),
 		storerLinkHeartbeatTimeout,
+		cfg.Storer.TLSEnabled,
 		tlsRuntime,
 		dataPlaneConfig,
 	)
@@ -69,6 +66,7 @@ func NewStorerRuntime(cfg config.StorerConfig, core *Core, tlsRuntime *bootstrap
 			roExport.GatewayRegisterInfo(cfg.Storer.GatewayToken),
 			roExport.SessionService(),
 			storerLinkHeartbeatTimeout,
+			cfg.Storer.TLSEnabled,
 			tlsRuntime,
 			dataPlaneConfig,
 		)
@@ -130,7 +128,7 @@ func NewRoleRuntime(cfg config.StorerConfig) (*RoleRuntime, error) {
 			cfg.ResolveTLSPath(cfg.Whole.TLSCertFilePath),
 			cfg.ResolveTLSPath(cfg.Whole.TLSKeyFilePath),
 		)
-	} else {
+	} else if cfg.Storer.TLSEnabled {
 		serverName, splitErr := gatewayServerName(cfg.Storer.GatewayAddr)
 		if splitErr != nil {
 			return nil, splitErr

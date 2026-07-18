@@ -174,17 +174,15 @@ CliHost
 
 - `auth <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]`
 - `cc [fifo=<n>] [lru=<n>] [temps=<n>] [tempio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]`
-- `nc [compress=<true|false>] [require_tls=<true|false>]`
+- `nc [compress=<true|false>]`
 
 固定口径：
 
 - `auth` 里的 `cache` 开关只作用于当前这一笔挂载
 - `auth` 省略 `cache` 时，默认按 `true` 处理
-- `require_tls` 属于 connection/bootstrap runtime，默认 `true`，只影响未来新连接且不写入磁盘
-- server 声明 `tls: true` 时，无论 `require_tls` 为何都必须执行 TLS；握手或证书验证失败不得回退明文
-- server 未声明 TLS 时，`require_tls=true` 返回 `tls-required`，只有显式设为 `false` 才允许明文兼容
+- TLS 只由目标 `server_url` 的 scheme 决定：`zydn` 为明文，`zydns` 为 TLS before Hello
 - network-core 使用 `rustls-native-certs` 加载系统 CA 池，并按 endpoint 主机名或 IP SAN 校验证书
-- 连接池按 `(endpoint, require_tls)` 隔离，策略不同的调用不会静默复用同一连接
+- 连接池按规范化 `server_url` 隔离，`zydn` 与 `zydns` 不会静默复用同一连接
 - `cc` 只修改“后续新建 network mount”使用的默认 cache 参数
 - 已经建好的 `NetworkMedia` 不会因为后续执行 `cc` 而重新构建或热切换 cache
 - 若当前挂载最终没有进入 cache 路径，则 `cc` 参数对该挂载不生效

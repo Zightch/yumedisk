@@ -55,10 +55,10 @@ tls_ca_file_paths = []            # 非空时启用 storer mTLS
 | 字段 | 类型 | 必填 | 默认值 | 说明 |
 |------|------|------|--------|------|
 | `client.listen_addr` | string | 否 | `127.0.0.1:9736` | 客户端连接监听地址 |
-| `client.tls_cert_file_path` / `client.tls_key_file_path` | string | 是 | - | client-facing 服务端身份 |
+| `client.tls_cert_file_path` / `client.tls_key_file_path` | string | 否 | - | 成对配置时启用 client-facing TLS |
 | `storer.listen_addr` | string | 否 | `127.0.0.1:9836` | 存储端连接监听地址 |
 | `storer.gateway_token` | string | 是 | 自动生成 | Storer 注册认证令牌 |
-| `storer.tls_cert_file_path` / `storer.tls_key_file_path` | string | 是 | - | storer-facing 服务端身份 |
+| `storer.tls_cert_file_path` / `storer.tls_key_file_path` | string | 否 | - | 成对配置时启用 storer-facing TLS |
 | `storer.tls_ca_file_paths` | string[] | 否 | `[]` | 验证 storer 客户端证书；非空时启用 mTLS |
 
 ### Storer 配置
@@ -79,6 +79,7 @@ tls_key_file_path = "certs/whole.key"
 [storer]
 gateway_addr = "127.0.0.1:9836"    # storer 模式下的 Gateway 地址
 gateway_token = "..."              # Gateway 认证令牌
+tls_enabled = false                 # gateway-storer TLS 的唯一开关
 tls_cert_file_path = "certs/storer-client.crt" # 可选 mTLS 身份
 tls_key_file_path = "certs/storer-client.key"
 tls_ca_file_paths = []               # 追加到系统 CA 池
@@ -96,9 +97,10 @@ compression_enabled = true         # 是否启用压缩
 | `claim_code_rw` | string | 是 | 自动生成 | 读写权限领取码，用于客户端认证 |
 | `claim_code_ro` | string | 否 | - | 只读权限领取码，启用只读导出 |
 | `whole.listen_addr` | string | whole 模式必填 | `127.0.0.1:9736` | 客户端监听地址 |
-| `whole.tls_cert_file_path` / `whole.tls_key_file_path` | string | whole 模式必填 | - | whole 服务端身份 |
+| `whole.tls_cert_file_path` / `whole.tls_key_file_path` | string | 否 | - | 成对配置时启用 whole listener TLS |
 | `storer.gateway_addr` | string | storer 模式必填 | `127.0.0.1:9836` | Gateway 地址 |
 | `storer.gateway_token` | string | storer 模式必填 | - | Gateway 认证令牌 |
+| `storer.tls_enabled` | bool | 否 | `false` | 是否在 TCP 后先建立 TLS，再发送 Hello |
 | `storer.tls_cert_file_path` / `storer.tls_key_file_path` | string | 否 | - | 可选 mTLS 客户端身份，必须成对配置 |
 | `storer.tls_ca_file_paths` | string[] | 否 | `[]` | 追加到系统 CA 池的 gateway 根证书 |
 | `network.compression_enabled` | bool | 否 | `true` | 是否启用数据压缩 |

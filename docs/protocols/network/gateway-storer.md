@@ -23,8 +23,8 @@ storer ----主动连接----> gateway
 
 ```text
 TCP
+  -> optional TLS (storer tls_enabled)
   -> Hello/bootstrap
-  -> TLS
   -> transport
   -> StorerRegister
   -> SessionOpen / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice
@@ -32,8 +32,9 @@ TCP
 
 其中：
 
-- `Hello/bootstrap` 负责连接级协议识别、版本协商和 TLS layer switch
-- gateway 固定声明 `tls: true`；storer 必须完成服务端证书和 endpoint identity 校验，不允许明文降级
+- `storer.tls_enabled` 是拨号端唯一 TLS 开关；关闭时证书与 CA 路径不会被加载
+- TLS 开启时先完成握手，再在 TLS 流内进行 Hello；关闭时在原始 TCP 流内直接 Hello
+- Hello 请求和成功响应 body 固定为空，不承担 TLS capability 探测或切层
 - gateway 未配置客户端 CA 时使用单向 TLS；配置客户端 CA 后要求并验证 storer 客户端证书
 - `StorerRegister` 只负责 route 身份绑定，不再承担“是不是正常 gateway”的第一道识别职责
 
@@ -55,7 +56,7 @@ TCP
 注意：
 
 - `Hello/bootstrap` 不属于这套业务头
-- 从 `StorerRegister` 开始，后续所有业务消息都运行在 TLS 内的 transport 之上
+- 从 `StorerRegister` 开始，后续所有业务消息都运行在完成 bootstrap 的 transport 之上
 
 本边额外使用的操作码只有：
 

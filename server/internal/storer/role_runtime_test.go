@@ -121,3 +121,33 @@ func TestNewRoleRuntimeBuildsStorerRuntimeOnTopOfCore(t *testing.T) {
 		t.Fatal("storer runtime did not stop in time")
 	}
 }
+
+func TestNewRoleRuntimeDoesNotLoadTLSFilesWhenDisabled(t *testing.T) {
+	tempDir := t.TempDir()
+	rawPath := filepath.Join(tempDir, "disk.raw")
+	if err := os.WriteFile(rawPath, make([]byte, 4096), 0o644); err != nil {
+		t.Fatalf("write raw file: %v", err)
+	}
+	claimCode, err := auth.GenerateClaimCode(64)
+	if err != nil {
+		t.Fatalf("generate claim code: %v", err)
+	}
+
+	runtime, err := NewRoleRuntime(config.StorerConfig{
+		Role:            config.StorerRoleStorer,
+		StorageFilePath: rawPath,
+		ClaimCodeRW:     claimCode,
+		Storer: config.StorerRemoteConfig{
+			GatewayAddr:     "127.0.0.1:9836",
+			GatewayToken:    "gateway-token",
+			TLSEnabled:      false,
+			TLSCertFilePath: "missing-client.crt",
+			TLSKeyFilePath:  "missing-client.key",
+			TLSCAFilePaths:  []string{"missing-ca.crt"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("disabled TLS should not load configured files: %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+}

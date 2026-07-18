@@ -31,9 +31,6 @@ type wholeClientConnection struct {
 }
 
 func NewWholeRuntime(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.ServerTLSRuntime) (*WholeRuntime, error) {
-	if clientTLS == nil {
-		return nil, errors.New("whole client tls runtime is required")
-	}
 	return newWholeRuntime(cfg, core, clientTLS)
 }
 

@@ -58,6 +58,7 @@ func TestGatewayAndStorerMinimalClosure(t *testing.T) {
 		Storer: config.StorerRemoteConfig{
 			GatewayAddr:  storerListenAddr,
 			GatewayToken: gatewayToken,
+			TLSEnabled:   true,
 		},
 	}, nil, storerTLS)
 	if err != nil {
@@ -226,6 +227,7 @@ func TestGatewayAndStorerSupportsReadOnlyExportDataPlane(t *testing.T) {
 		Storer: config.StorerRemoteConfig{
 			GatewayAddr:  storerListenAddr,
 			GatewayToken: gatewayToken,
+			TLSEnabled:   true,
 		},
 	}, nil, storerTLS)
 	if err != nil {

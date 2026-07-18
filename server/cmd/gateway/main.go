@@ -12,6 +12,7 @@ import (
 )
 
 func main() {
+	log.SetOutput(os.Stdout)
 	configPath, err := config.ExecutableConfigPath()
 	if err != nil {
 		log.Fatalf("resolve config path: %v", err)

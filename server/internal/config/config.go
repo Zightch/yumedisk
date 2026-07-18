@@ -43,6 +43,7 @@ type StorerWholeConfig struct {
 type StorerRemoteConfig struct {
 	GatewayAddr     string
 	GatewayToken    string
+	TLSEnabled      bool
 	TLSCertFilePath string
 	TLSKeyFilePath  string
 	TLSCAFilePaths  []string
@@ -157,6 +158,11 @@ func LoadStorer(path string) (StorerConfig, error) {
 	} else if ok {
 		cfg.Network = NewNetworkConfig(value)
 	}
+	if value, ok, err := getBool(values, "storer.tls_enabled"); err != nil {
+		return StorerConfig{}, err
+	} else if ok {
+		cfg.Storer.TLSEnabled = value
+	}
 	if _, exists := values["whole.tls_ca_file_paths"]; exists {
 		return StorerConfig{}, errors.New("whole.tls_ca_file_paths is not supported")
 	}
@@ -215,7 +221,7 @@ func SaveStorer(path string, cfg StorerConfig) error {
 	}
 
 	content := fmt.Sprintf(
-		"role = %q\nstorage_file_path = %q\nclaim_code_rw = %q\nclaim_code_ro = %q\n\n[whole]\nlisten_addr = %q\ntls_cert_file_path = %q\ntls_key_file_path = %q\n\n[storer]\ngateway_addr = %q\ngateway_token = %q\ntls_cert_file_path = %q\ntls_key_file_path = %q\ntls_ca_file_paths = %s\n\n[network]\ncompression_enabled = %t\n",
+		"role = %q\nstorage_file_path = %q\nclaim_code_rw = %q\nclaim_code_ro = %q\n\n[whole]\nlisten_addr = %q\ntls_cert_file_path = %q\ntls_key_file_path = %q\n\n[storer]\ngateway_addr = %q\ngateway_token = %q\ntls_enabled = %t\ntls_cert_file_path = %q\ntls_key_file_path = %q\ntls_ca_file_paths = %s\n\n[network]\ncompression_enabled = %t\n",
 		string(cfg.Role),
 		cfg.StorageFilePath,
 		cfg.ClaimCodeRW,
@@ -225,6 +231,7 @@ func SaveStorer(path string, cfg StorerConfig) error {
 		cfg.Whole.TLSKeyFilePath,
 		cfg.Storer.GatewayAddr,
 		cfg.Storer.GatewayToken,
+		cfg.Storer.TLSEnabled,
 		cfg.Storer.TLSCertFilePath,
 		cfg.Storer.TLSKeyFilePath,
 		formatStringArray(cfg.Storer.TLSCAFilePaths),
@@ -290,7 +297,7 @@ func (c StorerConfig) Validate() error {
 		if strings.TrimSpace(c.Whole.ListenAddr) == "" {
 			return errors.New("whole.listen_addr must not be empty")
 		}
-		if err := requireTLSKeyPair("whole", c.Whole.TLSCertFilePath, c.Whole.TLSKeyFilePath, true); err != nil {
+		if err := requireTLSKeyPair("whole", c.Whole.TLSCertFilePath, c.Whole.TLSKeyFilePath, false); err != nil {
 			return err
 		}
 	case StorerRoleStorer:
@@ -353,7 +360,7 @@ func (c GatewayConfig) Validate() error {
 	if strings.TrimSpace(c.Client.ListenAddr) == "" {
 		return errors.New("client.listen_addr must not be empty")
 	}
-	if err := requireTLSKeyPair("client", c.Client.TLSCertFilePath, c.Client.TLSKeyFilePath, true); err != nil {
+	if err := requireTLSKeyPair("client", c.Client.TLSCertFilePath, c.Client.TLSKeyFilePath, false); err != nil {
 		return err
 	}
 	if strings.TrimSpace(c.Storer.ListenAddr) == "" {
@@ -362,7 +369,7 @@ func (c GatewayConfig) Validate() error {
 	if strings.TrimSpace(c.Storer.GatewayToken) == "" {
 		return errors.New("storer.gateway_token must not be empty")
 	}
-	if err := requireTLSKeyPair("storer", c.Storer.TLSCertFilePath, c.Storer.TLSKeyFilePath, true); err != nil {
+	if err := requireTLSKeyPair("storer", c.Storer.TLSCertFilePath, c.Storer.TLSKeyFilePath, false); err != nil {
 		return err
 	}
 	if err := validatePaths("storer.tls_ca_file_paths", c.Storer.TLSCAFilePaths); err != nil {

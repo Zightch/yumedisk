@@ -23,6 +23,7 @@ type LinkRuntime struct {
 	sessions         *session.Service
 	heartbeatTimeout time.Duration
 	dataPlaneConfig  proto.DataPlaneConfig
+	tlsEnabled       bool
 	tlsRuntime       *bootstrap.ClientTLSRuntime
 
 	activeRuntimeMu sync.RWMutex
@@ -34,6 +35,7 @@ func NewLinkRuntime(
 	registerInfo RegisterInfo,
 	sessions *session.Service,
 	heartbeatTimeout time.Duration,
+	tlsEnabled bool,
 	tlsRuntime *bootstrap.ClientTLSRuntime,
 	dataPlaneConfig ...proto.DataPlaneConfig,
 ) (*LinkRuntime, error) {
@@ -43,7 +45,7 @@ func NewLinkRuntime(
 	if sessions == nil {
 		return nil, fmt.Errorf("gateway link runtime requires session service")
 	}
-	if tlsRuntime == nil {
+	if tlsEnabled && tlsRuntime == nil {
 		return nil, fmt.Errorf("gateway link runtime requires tls runtime")
 	}
 	config := proto.DefaultDataPlaneConfig()
@@ -57,6 +59,7 @@ func NewLinkRuntime(
 		sessions:         sessions,
 		heartbeatTimeout: heartbeatTimeout,
 		dataPlaneConfig:  config,
+		tlsEnabled:       tlsEnabled,
 		tlsRuntime:       tlsRuntime,
 	}, nil
 }
@@ -86,14 +89,21 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 		}
 	}()
 
-	secureConn, err := r.tlsRuntime.Connect(ctx, conn)
-	if err != nil {
+	if r.tlsEnabled {
+		secureConn, err := r.tlsRuntime.Connect(ctx, conn)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return newBootstrapFatalError(err)
+		}
+		conn = secureConn
+	} else if _, err := bootstrap.ConnectClient(conn); err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
-		return newBootstrapFatalError(err)
+		return newBootstrapFatalError(fmt.Errorf("hello bootstrap failed: %w", err))
 	}
-	conn = secureConn
 	if err := r.registerClient.Register(conn); err != nil {
 		if ctx.Err() != nil {
 			return nil

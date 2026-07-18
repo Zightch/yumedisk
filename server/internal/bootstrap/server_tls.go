@@ -21,6 +21,9 @@ type ServerTLSRuntime struct {
 }
 
 func LoadServerTLSRuntime(certFile, keyFile string) (*ServerTLSRuntime, error) {
+	if certFile == "" && keyFile == "" {
+		return nil, nil
+	}
 	return loadServerTLSRuntime(certFile, keyFile, nil)
 }
 
@@ -78,15 +81,14 @@ func (r *ServerTLSRuntime) Accept(ctx context.Context, conn net.Conn) (net.Conn,
 		return nil, fmt.Errorf("set tls bootstrap deadline: %w", err)
 	}
 	defer conn.SetDeadline(time.Time{})
-	if err := AcceptClientWithCapabilities(conn, map[string]string{"tls": "true"}); err != nil {
-		return nil, err
-	}
-
 	tlsConn := tls.Server(conn, r.config)
 	handshakeCtx, cancel := context.WithTimeout(ctx, r.handshakeTimeout)
 	defer cancel()
 	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
 		return nil, fmt.Errorf("tls handshake: %w", err)
+	}
+	if err := AcceptClient(tlsConn); err != nil {
+		return nil, err
 	}
 	return tlsConn, nil
 }

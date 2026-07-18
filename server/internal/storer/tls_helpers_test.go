@@ -36,6 +36,7 @@ func newRoleRuntimeForTest(t testing.TB, cfg config.StorerConfig) (*RoleRuntime,
 	if err != nil {
 		return nil, err
 	}
+	cfg.Storer.TLSEnabled = true
 	return NewRoleRuntimeForTest(cfg, nil, clientTLS)
 }
 

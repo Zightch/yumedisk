@@ -26,9 +26,9 @@
 
 1. [已完成] 客户端 bootstrap 顺序与 Hello 收束。
    把 `zydns` 改为 `TCP -> TLS -> Hello`；把 Hello 请求和成功响应 body 收回空值；删除 `require_tls`、Hello TLS capability 和相关错误分支。
-2. gateway-storer 拨号端 TLS 收束。
+2. [已完成] gateway-storer 拨号端 TLS 收束。
    引入 `tls_enabled` 唯一开关；把 TLS 移到 Hello 之前；保持 cert/key 和 CA 为可预配置但仅在 `tls_enabled=true` 时实际加载；保留 cert/key 成对约束。
-3. listener 侧 TLS 启动与错误边界收束。
+3. [已完成] listener 侧 TLS 启动与错误边界收束。
    统一 gateway/whole/storer listener 的 cert/key 成对规则、启动期加载错误、stdout 报错和非零退出行为；删除探测、协商和降级路径。
 4. 测试收束。
    补齐 bootstrap 顺序、模式不匹配、Hello 空 body、`tls_enabled=false` 保留路径但不访问文件等测试；清理失效旧测试。

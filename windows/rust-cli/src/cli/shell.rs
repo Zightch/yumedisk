@@ -8,7 +8,6 @@ use std::thread;
 use std::time::Duration;
 
 use backend_rust::YUMEDISK_MAX_USABLE_TARGET_ID;
-use network_core::config::NetworkConnectionConfig;
 use network_core::config::NetworkRuntimeConfig;
 
 use super::host::AppResult;
@@ -20,7 +19,7 @@ use super::host::RemoveTargetSelector;
 use crate::NetworkCacheDefaults;
 
 const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [temps=<slots>] [tempio=<n>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]";
-const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>] [require_tls=<true|false>]";
+const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str =
     "auth requires <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]";
 const CREATE_MEMORY_TARGET_USAGE: &str =
@@ -217,7 +216,6 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
                     print_network_config(
                         "network_config",
                         host.network_runtime_config(),
-                        host.network_connection_config(),
                     );
                 }
                 NetworkConfigCommand::Update(update) => {
@@ -226,13 +224,9 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
                             compression_enabled,
                         });
                     }
-                    if let Some(require_tls) = update.require_tls {
-                        host.set_network_connection_config(NetworkConnectionConfig { require_tls });
-                    }
                     print_network_config(
                         "network_config_updated",
                         host.network_runtime_config(),
-                        host.network_connection_config(),
                     );
                 }
             }
@@ -277,7 +271,6 @@ enum NetworkConfigCommand {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct NetworkConfigUpdate {
     compression_enabled: Option<bool>,
-    require_tls: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -513,9 +506,6 @@ fn parse_network_config_args(args: &[&str]) -> AppResult<NetworkConfigCommand> {
             "compress" if update.compression_enabled.is_none() => {
                 update.compression_enabled = Some(parse_bool_value(value)?);
             }
-            "require_tls" if update.require_tls.is_none() => {
-                update.require_tls = Some(parse_bool_value(value)?);
-            }
             _ => return Err(NETWORK_CONFIG_USAGE.to_string()),
         }
     }
@@ -525,13 +515,11 @@ fn parse_network_config_args(args: &[&str]) -> AppResult<NetworkConfigCommand> {
 fn print_network_config(
     prefix: &str,
     runtime: NetworkRuntimeConfig,
-    connection: NetworkConnectionConfig,
 ) {
     println!(
-        "{} compression_enabled={}, require_tls={}, realtime=true, scope=host",
+        "{} compression_enabled={}, realtime=true, scope=host",
         prefix,
         bool_to_text(runtime.compression_enabled),
-        bool_to_text(connection.require_tls),
     );
 }
 
@@ -627,7 +615,7 @@ pub fn print_runtime_help() {
     println!(
         "                                     show or update default cache config for future network mounts"
     );
-    println!("  nc [compress=<true|false>] [require_tls=<true|false>]");
+    println!("  nc [compress=<true|false>]");
     println!("                                     show or update network runtime config");
     println!("  sm <size-mib>                      create one shared memory area");
     println!("  mem size=<mib> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
@@ -1287,31 +1275,29 @@ mod tests {
             parsed,
             NetworkConfigCommand::Update(NetworkConfigUpdate {
                 compression_enabled: Some(false),
-                require_tls: None,
             })
         );
     }
 
     #[test]
-    fn parse_network_config_args_updates_tls_and_compression() {
-        let parsed = parse_network_config_args(&["require_tls=false", "compress=true"])
+    fn parse_network_config_args_updates_compression() {
+        let parsed = parse_network_config_args(&["compress=true"])
             .expect("parse should succeed");
         assert_eq!(
             parsed,
             NetworkConfigCommand::Update(NetworkConfigUpdate {
                 compression_enabled: Some(true),
-                require_tls: Some(false),
             })
         );
     }
 
     #[test]
     fn parse_network_config_args_rejects_duplicate_keys() {
-        let error = parse_network_config_args(&["require_tls=true", "require_tls=false"])
+        let error = parse_network_config_args(&["compress=true", "compress=false"])
             .expect_err("parse should fail");
         assert_eq!(
             error,
-            "nc requires [compress=<true|false>] [require_tls=<true|false>]"
+            "nc requires [compress=<true|false>]"
         );
     }
 
@@ -1320,7 +1306,7 @@ mod tests {
         let error = parse_network_config_args(&["cache=false"]).expect_err("parse should fail");
         assert_eq!(
             error,
-            "nc requires [compress=<true|false>] [require_tls=<true|false>]"
+            "nc requires [compress=<true|false>]"
         );
     }
 

@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-func TestServerTLSRuntimeUpgradesAfterHello(t *testing.T) {
+func TestServerTLSRuntimeBootstrapsBeforeHello(t *testing.T) {
 	certificate, roots := testServerCertificate(t)
 	runtime, err := NewServerTLSRuntimeForTest(&tls.Config{
 		Certificates: []tls.Certificate{certificate},
@@ -35,18 +35,6 @@ func TestServerTLSRuntimeUpgradesAfterHello(t *testing.T) {
 		done <- err
 	}()
 
-	response, err := ConnectClient(clientConn)
-	if err != nil {
-		t.Fatalf("hello: %v", err)
-	}
-	capabilities, err := ParseCapabilities(response.ServerCapabilities)
-	if err != nil {
-		t.Fatalf("parse capabilities: %v", err)
-	}
-	if capabilities["tls"] != "true" {
-		t.Fatalf("expected tls capability, got %#v", capabilities)
-	}
-
 	tlsClient := tls.Client(clientConn, &tls.Config{
 		RootCAs:    roots,
 		ServerName: "test.staticplant.top",
@@ -54,6 +42,13 @@ func TestServerTLSRuntimeUpgradesAfterHello(t *testing.T) {
 	})
 	if err := tlsClient.Handshake(); err != nil {
 		t.Fatalf("tls handshake: %v", err)
+	}
+	response, err := ConnectClient(tlsClient)
+	if err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	if response.Status != StatusOK {
+		t.Fatalf("unexpected hello status: %d", response.Status)
 	}
 	buffer := make([]byte, len("framed-next"))
 	if _, err := tlsClient.Read(buffer); err != nil {

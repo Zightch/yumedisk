@@ -22,8 +22,8 @@ func TestHelloExchangeSucceedsWithEmptyCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect client hello: %v", err)
 	}
-	if len(response.ServerCapabilities) != 0 {
-		t.Fatalf("expected empty server capabilities, got %d bytes", len(response.ServerCapabilities))
+	if response.Version != HelloVersion {
+		t.Fatalf("unexpected response version: %d", response.Version)
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("accept client hello: %v", err)

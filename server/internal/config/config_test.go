@@ -297,6 +297,7 @@ func TestSaveStorerPersistsNetworkCompressionFlag(t *testing.T) {
 			TLSCertFilePath: "server.crt",
 			TLSKeyFilePath:  "server.key",
 		},
+		Storer:  StorerRemoteConfig{TLSEnabled: true},
 		Network: NewNetworkConfig(false),
 	}
 	if err := SaveStorer(configPath, cfg); err != nil {
@@ -309,6 +310,9 @@ func TestSaveStorerPersistsNetworkCompressionFlag(t *testing.T) {
 	}
 	if loaded.Network.CompressionEnabled() {
 		t.Fatal("expected compression_enabled=false after reload")
+	}
+	if !loaded.Storer.TLSEnabled {
+		t.Fatal("expected tls_enabled=true after reload")
 	}
 }
 

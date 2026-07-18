@@ -57,9 +57,6 @@ func ServeListener(
 	if registry == nil {
 		return fmt.Errorf("storer listener requires route registry")
 	}
-	if tlsRuntime == nil {
-		return fmt.Errorf("storer listener requires tls runtime")
-	}
 
 	for {
 		conn, err := listener.Accept()
@@ -79,7 +76,13 @@ func ServeListener(
 			defer rawConn.Close()
 			bootstrapCtx, cancel := context.WithTimeout(ctx, inboundHelloBootstrapTimeout)
 			defer cancel()
-			conn, err := tlsRuntime.Accept(bootstrapCtx, rawConn)
+			conn := rawConn
+			var err error
+			if tlsRuntime != nil {
+				conn, err = tlsRuntime.Accept(bootstrapCtx, rawConn)
+			} else {
+				err = bootstrap.AcceptClient(rawConn)
+			}
 			if err != nil {
 				if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 					log.Printf("gateway storer bootstrap rejected from %s: %v", rawConn.RemoteAddr(), err)

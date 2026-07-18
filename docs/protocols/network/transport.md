@@ -54,15 +54,7 @@ body 最大 `65536` 字节。
 
 ### Hello 消息体边界
 
-`Hello` 的消息体在协议层保持为 bootstrap payload：
-
-- request body 是 client bootstrap payload
-- response body 是 server bootstrap payload
-- response body 也可以被视为 `server_capabilities`
-
-response body 使用严格 UTF-8 文本：每行是 `key: value\r\n`，key 限制为小写 ASCII `[a-z][a-z0-9-]*`。重复 key、非法 UTF-8、控制字符或不完整 CRLF 都属于 bootstrap 失败。当前已知 capability 为 `tls: true`；语法合法的未知 key 可以忽略。
-
-当前项目实际采用的 payload 内容见 [Server 实现文档](../../projects/server/network.md)。
+`Hello` request body 和成功 response body 当前固定为空。非空 body 属于 bootstrap 失败；TLS 模式由连接入口在 Hello 之前决定，不通过 capability 协商。
 
 ### Hello 状态码
 
@@ -87,9 +79,9 @@ response body 使用严格 UTF-8 文本：每行是 `key: value\r\n`，key 限�
 
 ```text
 TCP
+  -> optional TLS（由 storer tls_enabled 决定）
   -> HelloRequest
   -> HelloResponse
-  -> TLS（server capability 声明时）
   -> framed transport
   -> gateway-storer business protocol
 ```
@@ -102,9 +94,9 @@ TCP
 - `Hello` 只负责连接级 bootstrap，不承载 route 注册语义
 - bootstrap 成功后才进入 framed transport
 - transport 上的第一笔业务消息固定是 `StorerRegister`
-- gateway 固定声明 `tls: true`，storer 未收到该 capability 时连接失败
+- `storer.tls_enabled` 是拨号端唯一 TLS 开关；关闭时不加载 cert/key/CA
 - storer 使用系统 CA 加部署配置的 CA 验证 gateway，并使用 `gateway_addr` 的 host 做 endpoint identity 校验
-- gateway 是否要求客户端证书由 storer-facing listener 的 CA 配置决定；TLS 失败不允许降级为明文注册
+- gateway 是否要求客户端证书由 storer-facing listener 的 CA 配置决定；启用 TLS 后握手失败不允许降级为明文注册
 
 ## Framed Transport
 

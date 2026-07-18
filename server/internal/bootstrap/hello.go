@@ -34,9 +34,8 @@ var (
 )
 
 type Response struct {
-	Version            uint8
-	Status             uint16
-	ServerCapabilities []byte
+	Version uint8
+	Status  uint16
 }
 
 func WriteHelloRequest(w io.Writer) error {
@@ -60,7 +59,7 @@ func WriteHelloResponse(w io.Writer, response Response) error {
 		response.Version,
 		messageTypeResponse,
 		response.Status,
-		response.ServerCapabilities,
+		nil,
 	)
 }
 
@@ -72,18 +71,13 @@ func ReadHelloResponse(r io.Reader) (Response, error) {
 	if messageType != messageTypeResponse {
 		return Response{}, ErrInvalidHello
 	}
-	return Response{
-		Version:            version,
-		Status:             status,
-		ServerCapabilities: body,
-	}, nil
+	if len(body) != 0 {
+		return Response{}, ErrInvalidHello
+	}
+	return Response{Version: version, Status: status}, nil
 }
 
 func AcceptClient(rw io.ReadWriter) error {
-	return AcceptClientWithCapabilities(rw, nil)
-}
-
-func AcceptClientWithCapabilities(rw io.ReadWriter, capabilities map[string]string) error {
 	version, err := ReadHelloRequest(rw)
 	if err != nil {
 		return err
@@ -97,14 +91,9 @@ func AcceptClientWithCapabilities(rw io.ReadWriter, capabilities map[string]stri
 		}
 		return ErrProtocolVersion
 	}
-	payload, err := EncodeCapabilities(capabilities)
-	if err != nil {
-		return err
-	}
 	if err := WriteHelloResponse(rw, Response{
-		Version:            HelloVersion,
-		Status:             StatusOK,
-		ServerCapabilities: payload,
+		Version: HelloVersion,
+		Status:  StatusOK,
 	}); err != nil {
 		return fmt.Errorf("write hello response: %w", err)
 	}
