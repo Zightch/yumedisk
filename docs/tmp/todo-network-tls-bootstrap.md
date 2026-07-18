@@ -18,9 +18,10 @@
 
 - 设计草案已落在 [network-tls-bootstrap-draft.md](./network-tls-bootstrap-draft.md)。
 - 客户端配置、draft、import、restore、rescan 和连接池已经统一使用严格解析并规范化的 `server_url`。
-- 客户端独立 `require_tls`、undecided TLS 状态和 UI 开关已经删除，但 `network-core` 内部仍保留旧 Hello capability 与 Hello 后 TLS 切层实现。
-- `gateway -> storer` 拨号端还没有收束到 `tls_enabled` 作为唯一 TLS 开关。
-- 正式协议文档、项目文档和 README 还没有按新口径同步。
+- 客户端独立 `require_tls`、undecided TLS、Hello capability 和 Hello 后切层实现均已删除；`zydn/zydns` 已分别固定为明文/TLS-before-Hello。
+- `gateway -> storer` 拨号端已收束为 `tls_enabled` 唯一开关，关闭时不加载预配置 cert/key/CA。
+- gateway、whole、storer listener 已按 cert/key 是否成对配置决定明文或 TLS，TLS listener 在 Hello 前握手；对应正式协议和项目文档已同步。
+- 剩余工作集中在第 4 项测试矩阵补齐与第 5 项最终归档。
 
 ## 3. 工作内容
 
