@@ -170,7 +170,6 @@ mod tests {
     use network_core::client::DiskSession;
     use network_core::client::SessionMetadata;
     use network_core::test_support::stage_connection;
-    use network_core::transport::TransportEndpoint;
 
     use super::sync_pending_events;
     use super::sync_pending_events_with_notify;
@@ -234,7 +233,7 @@ mod tests {
     fn session_closed_event_removes_matching_draft_item() {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9004"), 17);
+        let connection = stage_connection("zydn://127.0.0.1:9004", 17);
         let session =
             DiskSession::new(Arc::clone(&connection), 17, default_runtime_config_handle())
                 .expect("session should build");
@@ -280,7 +279,7 @@ mod tests {
     fn session_closed_event_invalidates_matching_runtime() {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9006"), 19);
+        let connection = stage_connection("zydn://127.0.0.1:9006", 19);
         let session =
             DiskSession::new(Arc::clone(&connection), 19, default_runtime_config_handle())
                 .expect("session should build");
@@ -342,7 +341,7 @@ mod tests {
     fn connection_lost_event_invalidates_matching_runtime() {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9005"), 21);
+        let connection = stage_connection("zydn://127.0.0.1:9005", 21);
         let session =
             DiskSession::new(Arc::clone(&connection), 21, default_runtime_config_handle())
                 .expect("session should build");
@@ -397,7 +396,7 @@ mod tests {
     fn connection_lost_event_clears_draft_items_for_server() {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9007"), 23);
+        let connection = stage_connection("zydn://127.0.0.1:9007", 23);
         let session =
             DiskSession::new(Arc::clone(&connection), 23, default_runtime_config_handle())
                 .expect("session should build");
@@ -442,7 +441,7 @@ mod tests {
     fn data_changed_event_notifies_mounted_runtime_once_per_round() {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9008"), 29);
+        let connection = stage_connection("zydn://127.0.0.1:9008", 29);
         let session =
             DiskSession::new(Arc::clone(&connection), 29, default_runtime_config_handle())
                 .expect("session should build");
@@ -512,7 +511,7 @@ mod tests {
     fn data_changed_event_ignores_unmounted_runtime() {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9009"), 31);
+        let connection = stage_connection("zydn://127.0.0.1:9009", 31);
         let session =
             DiskSession::new(Arc::clone(&connection), 31, default_runtime_config_handle())
                 .expect("session should build");

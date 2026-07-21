@@ -550,7 +550,6 @@ mod tests {
     use network_core::client::DiskSession;
     use network_core::client::SessionMetadata;
     use network_core::test_support::stage_connection;
-    use network_core::transport::TransportEndpoint;
 
     use super::BrowserImportPreviewPreparePhase;
     use super::BrowserImportPreviewPrepareStoreResult;
@@ -561,14 +560,14 @@ mod tests {
     fn build_preview(label: &str) -> BrowserImportPreviewResolvedItemData {
         BrowserImportPreviewResolvedItemData {
             display_name: label.to_string(),
-            server_url: format!("zydn://127.0.0.1:9{}", label),
+            server_url: format!("zydn://{label}.example:9000"),
             claim_code: format!("claim-{}", label),
             received_at_ms: 1,
         }
     }
 
     fn build_session(server_url: &str, session_id: u64) -> DiskSession {
-        let connection = stage_connection(TransportEndpoint::new(server_url), session_id);
+        let connection = stage_connection(server_url, session_id);
         DiskSession::new(
             connection,
             session_id,

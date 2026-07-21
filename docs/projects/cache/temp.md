@@ -154,7 +154,7 @@ catalog / state 层接口由 `CacheRuntimeState` 暴露，主要包括：
 temp backend 的目录口径固定为：
 
 - `file` backend 文件名是 `block-<block_index>.temp`
-- 建议根目录是 `<system temp>/yumedisk-network-media/<server_addr>/<remote_disk_id>/`
+- 建议根目录是 `<system temp>/yumedisk-network-media/<server_address>/<remote_disk_id>/`
 
 当前 temp slot 语义固定如下：
 

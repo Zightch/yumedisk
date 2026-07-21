@@ -1,4 +1,7 @@
 use super::GatewayConnection;
+use super::TLS_HANDSHAKE_TIMEOUT;
+use super::complete_tls_handshake;
+use crate::config::ServerUrl;
 use crate::network::ClientOperationCode;
 use crate::network::FLAG_NOTICE;
 use crate::network::FLAG_RESPONSE;
@@ -6,19 +9,25 @@ use crate::network::PROTOCOL_VERSION;
 use crate::network::ProtocolHeader;
 use crate::network::ProtocolStatusCode;
 use crate::network::SessionCloseNotice;
-use crate::network::TransportEndpoint;
 use crate::network::expect_client_hello;
 use crate::network::transport_client::MAX_FRAME_PAYLOAD_BYTES;
 use crate::network::transport_client::read_frame_into;
 use crate::network::transport_client::write_frame;
 use std::net::TcpListener;
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
+
+use rustls::ClientConfig;
+use rustls::ClientConnection;
+use rustls::RootCertStore;
+use rustls::pki_types::ServerName;
 
 #[test]
-fn gateway_connection_uses_plaintext_by_default() {
+fn gateway_connection_uses_plaintext_server_url() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
     let address = listener.local_addr().expect("local addr should succeed");
     let server = thread::spawn(move || {
@@ -26,8 +35,44 @@ fn gateway_connection_uses_plaintext_by_default() {
         expect_client_hello(&mut stream);
     });
 
-    let connection = GatewayConnection::new(TransportEndpoint::new(address.to_string()));
-    connection.connect().expect("plaintext hello should succeed");
+    let server_url =
+        ServerUrl::parse(&format!("zydn://{address}")).expect("server URL should parse");
+    let connection = GatewayConnection::new(server_url);
+    connection
+        .connect()
+        .expect("plaintext hello should succeed");
+    server.join().expect("server should join");
+}
+
+#[test]
+fn tls_handshake_uses_five_second_default_and_honors_timeout() {
+    assert_eq!(TLS_HANDSHAKE_TIMEOUT, Duration::from_secs(5));
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local addr should succeed");
+    let server = thread::spawn(move || {
+        let (_stream, _) = listener.accept().expect("accept should succeed");
+        thread::sleep(Duration::from_millis(100));
+    });
+
+    let config = ClientConfig::builder_with_protocol_versions(&[
+        &rustls::version::TLS13,
+        &rustls::version::TLS12,
+    ])
+    .with_root_certificates(RootCertStore::empty())
+    .with_no_client_auth();
+    let server_name =
+        ServerName::try_from("localhost".to_string()).expect("server name should be valid");
+    let mut tls_connection =
+        ClientConnection::new(Arc::new(config), server_name).expect("TLS client should build");
+    let mut stream = TcpStream::connect(address).expect("connect should succeed");
+
+    let started = Instant::now();
+    let error = complete_tls_handshake(&mut tls_connection, &mut stream, Duration::from_millis(20))
+        .expect_err("stalled TLS handshake should time out");
+    assert!(error.to_string().contains("tls-handshake-timeout"));
+    assert!(started.elapsed() < Duration::from_millis(500));
+
     server.join().expect("server should join");
 }
 
@@ -43,27 +88,36 @@ fn gateway_connection_plaintext_rejects_non_empty_hello_response() {
             let body_len = u32::from_be_bytes(header[8..12].try_into().unwrap()) as usize;
             let mut body = vec![0; body_len];
             std::io::Read::read_exact(&mut stream, &mut body).expect("read body");
-            (header[4], header[5], u16::from_be_bytes([header[6], header[7]]), body)
+            (
+                header[4],
+                header[5],
+                u16::from_be_bytes([header[6], header[7]]),
+                body,
+            )
         };
         assert_eq!((version, message_type, status), (1, 1, 0));
         assert!(body.is_empty());
         std::io::Write::write_all(
             &mut stream,
-            &[b'Y', b'D', b'H', b'L', 1, 2, 0, 0, 0, 0, 0, 11, b't', b'l', b's', b':', b' ', b't', b'r', b'u', b'e', b'\r', b'\n'],
+            &[
+                b'Y', b'D', b'H', b'L', 1, 2, 0, 0, 0, 0, 0, 7, b'i', b'n', b'v', b'a', b'l', b'i',
+                b'd',
+            ],
         )
         .expect("write hello response");
     });
 
-    let connection =
-        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
-    let error = connection.connect().expect_err("TLS handshake should fail");
+    let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
+    let error = connection
+        .connect()
+        .expect_err("non-empty Hello response should fail");
     assert!(error.to_string().contains("invalid-hello"));
     server.join().expect("server should join");
 }
 
 #[test]
 fn gateway_connection_allows_multiple_sessions_without_persisting_authorized_phase() {
-    let connection = GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
+    let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
 
     connection.begin_auth().expect("first auth should begin");
     connection.finish_auth().expect("first auth should finish");
@@ -99,7 +153,7 @@ fn gateway_connection_allows_multiple_sessions_without_persisting_authorized_pha
 
 #[test]
 fn gateway_connection_only_becomes_idle_closeable_after_sessions_and_grants_clear() {
-    let connection = GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
+    let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
 
     assert!(connection.should_close_after_session_close());
 
@@ -183,8 +237,7 @@ fn gateway_connection_pairs_responses_by_request_id_under_concurrency() {
         write_frame(&mut stream, &first_response).expect("write first response should succeed");
     });
 
-    let connection =
-        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+    let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
     connection.connect().expect("connect should succeed");
 
     let request_one = ProtocolHeader::new_request(ClientOperationCode::ConnHeartbeat, 1, 0)
@@ -225,8 +278,7 @@ fn gateway_connection_fails_all_pending_when_transport_breaks() {
         drop(stream);
     });
 
-    let connection =
-        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+    let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
     connection.connect().expect("connect should succeed");
 
     let request = ProtocolHeader::new_request(ClientOperationCode::ConnHeartbeat, 1, 0)
@@ -246,7 +298,7 @@ fn gateway_connection_fails_all_pending_when_transport_breaks() {
 
 #[test]
 fn gateway_connection_allocates_non_zero_request_ids() {
-    let connection = GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
+    let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
     assert_eq!(connection.allocate_request_id(), 1);
     assert_eq!(connection.allocate_request_id(), 2);
     assert_eq!(connection.allocate_request_id(), 3);
@@ -263,8 +315,7 @@ fn gateway_connection_rejects_duplicate_in_flight_request_id() {
         thread::sleep(std::time::Duration::from_millis(200));
     });
 
-    let connection =
-        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+    let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
     connection.connect().expect("connect should succeed");
 
     let request = ProtocolHeader::new_request(ClientOperationCode::ConnHeartbeat, 9, 0)
@@ -294,8 +345,7 @@ fn gateway_connection_calls_disconnect_handler_when_transport_breaks() {
         drop(stream);
     });
 
-    let connection =
-        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+    let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
     let (disconnect_tx, disconnect_rx) = mpsc::channel();
     connection.set_disconnect_handler(Some(Arc::new(move || {
         let _ = disconnect_tx.send(());
@@ -340,8 +390,7 @@ fn gateway_connection_sends_periodic_conn_heartbeat() {
         write_frame(&mut stream, &response).expect("write heartbeat response should succeed");
     });
 
-    let connection =
-        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+    let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
     connection.connect().expect("connect should succeed");
     thread::sleep(Duration::from_millis(120));
     let _ = connection.close();
@@ -367,8 +416,7 @@ fn gateway_connection_disconnects_when_conn_heartbeat_times_out() {
         thread::sleep(Duration::from_millis(300));
     });
 
-    let connection =
-        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+    let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
     let (disconnect_tx, disconnect_rx) = mpsc::channel();
     connection.set_disconnect_handler(Some(Arc::new(move || {
         let _ = disconnect_tx.send(());
@@ -385,7 +433,7 @@ fn gateway_connection_disconnects_when_conn_heartbeat_times_out() {
 
 #[test]
 fn gateway_connection_emits_session_close_notice_and_clears_session() {
-    let connection = GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
+    let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
     connection
         .begin_session_open()
         .expect("begin session open should succeed");
@@ -423,7 +471,7 @@ fn gateway_connection_emits_session_close_notice_and_clears_session() {
 
 #[test]
 fn gateway_connection_emits_session_data_changed_notice_without_clearing_session() {
-    let connection = GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
+    let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
     connection
         .begin_session_open()
         .expect("begin session open should succeed");
@@ -502,8 +550,7 @@ fn gateway_connection_sends_session_close_notice_without_pending_request() {
         }
     });
 
-    let connection =
-        GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+    let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
     connection.connect().expect("connect should succeed");
     connection
         .send_session_close_notice(SessionCloseNotice {

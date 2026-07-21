@@ -97,7 +97,6 @@ mod tests {
     use crate::network::PROTOCOL_VERSION;
     use crate::network::ProtocolHeader;
     use crate::network::ProtocolStatusCode;
-    use crate::network::TransportEndpoint;
     use crate::network::expect_client_hello;
     use crate::network::transport_client::MAX_FRAME_PAYLOAD_BYTES;
     use crate::network::transport_client::read_frame_into;
@@ -140,8 +139,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         });
 
-        let connection =
-            GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+        let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
         connection.connect().expect("connect should succeed");
         let opener = SessionOpener::new(connection.clone());
         let grant = AuthGrant::new(disk_id, 88).expect("grant should build");
@@ -160,8 +158,7 @@ mod tests {
 
     #[test]
     fn session_open_requires_a_live_connection_or_server_response() {
-        let connection =
-            GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
+        let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
         let opener = SessionOpener::new(connection);
         let grant = AuthGrant::new("A1b2C3d4E5f6G7h8", 88).expect("grant should build");
 
@@ -202,8 +199,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         });
 
-        let connection =
-            GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+        let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
         connection.connect().expect("connect should succeed");
         let opener = SessionOpener::new(connection.clone());
         let grant = AuthGrant::new(disk_id, 88).expect("grant should build");

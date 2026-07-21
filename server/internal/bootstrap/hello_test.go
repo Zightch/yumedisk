@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestHelloExchangeSucceedsWithEmptyCapabilities(t *testing.T) {
+func TestHelloExchangeSucceedsWithEmptyBody(t *testing.T) {
 	t.Parallel()
 
 	serverConn, clientConn := net.Pipe()

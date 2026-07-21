@@ -89,7 +89,6 @@ mod tests {
     use crate::network::PROTOCOL_VERSION;
     use crate::network::ProtocolHeader;
     use crate::network::ProtocolStatusCode;
-    use crate::network::TransportEndpoint;
     use crate::network::expect_client_hello;
     use crate::network::transport_client::MAX_FRAME_PAYLOAD_BYTES;
     use crate::network::transport_client::read_frame_into;
@@ -135,8 +134,7 @@ mod tests {
             write_frame(&mut stream, &response).expect("write describe response");
         });
 
-        let connection =
-            GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+        let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
         connection
             .begin_session_open()
             .expect("begin open should succeed");
@@ -162,8 +160,7 @@ mod tests {
 
     #[test]
     fn session_describe_rejects_inactive_session_before_network_round_trip() {
-        let connection =
-            GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
+        let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
         let describer = SessionDescriber::new(connection);
 
         let error = describer.describe(77).expect_err("describe should fail");

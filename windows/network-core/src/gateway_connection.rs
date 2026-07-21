@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -10,6 +11,7 @@ use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use rustls::ClientConfig;
 use rustls::ClientConnection;
@@ -18,6 +20,7 @@ use rustls::StreamOwned;
 use rustls::pki_types::ServerName;
 
 use super::error::NetworkClientError;
+use super::hello_client::HELLO_IO_TIMEOUT;
 use super::hello_client::HelloError;
 use super::hello_client::perform_client_hello;
 use super::hello_client::perform_client_hello_over_stream;
@@ -29,7 +32,7 @@ use super::protocol_client::SessionCloseNotice;
 use super::protocol_client::SessionDataChangedNotice;
 use super::protocol_client::parse_header;
 use super::protocol_client::parse_request_header;
-use super::runtime_config::NetworkConnectionConfig;
+use super::server_url::ServerUrl;
 use super::transport_client::TransportClient;
 use super::transport_client::TransportEndpoint;
 use super::transport_client::TransportError;
@@ -45,12 +48,12 @@ const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(150);
 
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
 // GatewayConnection is the business-level connection that multiplexes requests,
 // responses, and notices on top of one framed transport session.
 pub struct GatewayConnection {
-    endpoint: TransportEndpoint,
-    tls_enabled: bool,
-    connection_config: NetworkConnectionConfig,
+    server_url: ServerUrl,
     transport: TransportClient,
     next_request_id: AtomicU64,
     pending_requests: Mutex<HashMap<u64, PendingRequest>>,
@@ -68,7 +71,7 @@ impl fmt::Debug for GatewayConnection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("GatewayConnection")
-            .field("endpoint", &self.endpoint)
+            .field("server_url", &self.server_url)
             .field("pending_request_count", &self.pending_request_count())
             .field("phase", &self.phase_name())
             .field("auth_grant_count", &self.auth_grant_count())
@@ -113,19 +116,11 @@ impl GatewayResponseFuture {
 }
 
 impl GatewayConnection {
-    pub fn new(endpoint: TransportEndpoint) -> Arc<Self> {
-        Self::new_with_config(endpoint, NetworkConnectionConfig::default())
-    }
-
-    pub fn new_with_config(
-        endpoint: TransportEndpoint,
-        connection_config: NetworkConnectionConfig,
-    ) -> Arc<Self> {
+    pub fn new(server_url: ServerUrl) -> Arc<Self> {
+        let endpoint = TransportEndpoint::new(server_url.address().to_string());
         Arc::new(Self {
-            transport: TransportClient::new(endpoint.clone()),
-            endpoint,
-            tls_enabled: false,
-            connection_config,
+            transport: TransportClient::new(endpoint),
+            server_url,
             next_request_id: AtomicU64::new(1),
             pending_requests: Mutex::new(HashMap::new()),
             disconnect_handler: Mutex::new(None),
@@ -138,63 +133,52 @@ impl GatewayConnection {
         })
     }
 
-    pub fn new_with_tls(endpoint: TransportEndpoint, tls_enabled: bool) -> Arc<Self> {
-        let mut connection = Self::new(endpoint);
-        Arc::get_mut(&mut connection)
-            .expect("new connection should be uniquely owned")
-            .tls_enabled = tls_enabled;
-        connection
-    }
-
     #[cfg(any(test, feature = "test-support"))]
-    pub fn new_test_plaintext(endpoint: TransportEndpoint) -> Arc<Self> {
-        Self::new(endpoint)
+    pub fn new_test_plaintext(server_url: &str) -> Arc<Self> {
+        let server_url = ServerUrl::parse(server_url)
+            .expect("test server URL should be a valid plaintext server URL");
+        assert!(
+            !server_url.tls_enabled(),
+            "plaintext test connection requires zydn scheme"
+        );
+        Self::new(server_url)
     }
 
-    pub fn endpoint(&self) -> &TransportEndpoint {
-        &self.endpoint
-    }
-
-    pub fn connection_config(&self) -> NetworkConnectionConfig {
-        self.connection_config
+    pub fn server_url(&self) -> &ServerUrl {
+        &self.server_url
     }
 
     pub fn connect(self: &Arc<Self>) -> Result<(), NetworkClientError> {
         let mut stream = self.transport.open_stream().map_err(map_transport_error)?;
-        if self.tls_enabled {
-            let server_name = self.endpoint.server_name().map_err(map_transport_error)?;
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
-            stream
-                .set_write_timeout(Some(Duration::from_secs(5)))
-                .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
+        if self.server_url.tls_enabled() {
+            let server_name = self.server_url.server_name();
             let tls_config = build_tls_client_config()?;
             let server_name = ServerName::try_from(server_name.to_owned()).map_err(|error| {
                 NetworkClientError::Transport(format!("tls-server-name: {error}"))
             })?;
             let mut tls_connection = ClientConnection::new(Arc::new(tls_config), server_name)
                 .map_err(|error| NetworkClientError::Transport(format!("tls-config: {error}")))?;
-            while tls_connection.is_handshaking() {
-                tls_connection.complete_io(&mut stream).map_err(|error| {
-                    NetworkClientError::Transport(format!("tls-handshake: {error}"))
-                })?;
-            }
-            stream
-                .set_read_timeout(None)
-                .and_then(|_| stream.set_write_timeout(None))
-                .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
+            complete_tls_handshake(&mut tls_connection, &mut stream, TLS_HANDSHAKE_TIMEOUT)?;
             let shutdown_stream = stream
                 .try_clone()
                 .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
             configure_stream_for_transport(&stream).map_err(map_transport_error)?;
-            let tls_stream = StreamOwned::new(tls_connection, stream);
-            let mut tls_stream = tls_stream;
+            let mut tls_stream = StreamOwned::new(tls_connection, stream);
+            tls_stream
+                .sock
+                .set_read_timeout(Some(HELLO_IO_TIMEOUT))
+                .and_then(|_| tls_stream.sock.set_write_timeout(Some(HELLO_IO_TIMEOUT)))
+                .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
             if let Err(error) = perform_client_hello_over_stream(&mut tls_stream) {
                 return Err(map_hello_error(error));
             }
+            tls_stream
+                .sock
+                .set_read_timeout(None)
+                .and_then(|_| tls_stream.sock.set_write_timeout(None))
+                .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
             self.transport
-                .connect_with_upgraded_stream(tls_stream, shutdown_stream)
+                .connect_with_wrapped_stream(tls_stream, shutdown_stream)
                 .map_err(map_transport_error)?;
         } else {
             if let Err(error) = perform_client_hello(&mut stream) {
@@ -698,6 +682,40 @@ fn build_tls_client_config() -> Result<ClientConfig, NetworkClientError> {
     ])
     .with_root_certificates(roots)
     .with_no_client_auth())
+}
+
+fn complete_tls_handshake(
+    tls_connection: &mut ClientConnection,
+    stream: &mut TcpStream,
+    timeout: Duration,
+) -> Result<(), NetworkClientError> {
+    let started = Instant::now();
+    while tls_connection.is_handshaking() {
+        let remaining = timeout
+            .checked_sub(started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(tls_handshake_timeout_error)?;
+        stream
+            .set_read_timeout(Some(remaining))
+            .and_then(|_| stream.set_write_timeout(Some(remaining)))
+            .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
+        if let Err(error) = tls_connection.complete_io(stream) {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                return Err(tls_handshake_timeout_error());
+            }
+            return Err(NetworkClientError::Transport(format!(
+                "tls-handshake: {error}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn tls_handshake_timeout_error() -> NetworkClientError {
+    NetworkClientError::Transport("tls-handshake-timeout".to_string())
 }
 
 fn map_transport_error(error: TransportError) -> NetworkClientError {

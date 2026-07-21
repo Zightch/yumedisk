@@ -23,9 +23,7 @@ pub mod client {
 }
 
 pub mod config {
-    pub use crate::runtime_config::{
-        NetworkConnectionConfig, NetworkRuntimeConfig, NetworkRuntimeConfigHandle,
-    };
+    pub use crate::runtime_config::{NetworkRuntimeConfig, NetworkRuntimeConfigHandle};
     pub use crate::server_url::{ServerUrl, ServerUrlError};
 }
 
@@ -56,13 +54,9 @@ pub mod test_support {
     use std::sync::Arc;
 
     use crate::client::GatewayConnection;
-    use crate::transport::TransportEndpoint;
 
-    pub fn stage_connection(
-        endpoint: TransportEndpoint,
-        session_id: u64,
-    ) -> Arc<GatewayConnection> {
-        let connection = GatewayConnection::new_test_plaintext(endpoint);
+    pub fn stage_connection(server_url: &str, session_id: u64) -> Arc<GatewayConnection> {
+        let connection = GatewayConnection::new_test_plaintext(server_url);
         connection
             .begin_session_open()
             .expect("begin session open should succeed");

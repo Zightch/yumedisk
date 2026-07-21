@@ -312,7 +312,6 @@ mod tests {
     use crate::network::ProtocolHeader;
     use crate::network::ProtocolStatusCode;
     use crate::network::SESSION_CLOSE_REASON_NORMAL_CLOSE;
-    use crate::network::TransportEndpoint;
     use crate::network::expect_client_hello;
     use crate::network::transport_client::MAX_FRAME_PAYLOAD_BYTES;
     use crate::network::transport_client::read_frame_into;
@@ -333,8 +332,8 @@ mod tests {
         output
     }
 
-    fn staged_connection(endpoint: TransportEndpoint, session_id: u64) -> Arc<GatewayConnection> {
-        let connection = GatewayConnection::new_test_plaintext(endpoint);
+    fn staged_connection(server_url: &str, session_id: u64) -> Arc<GatewayConnection> {
+        let connection = GatewayConnection::new_test_plaintext(server_url);
         connection
             .begin_session_open()
             .expect("begin session open should succeed");
@@ -350,7 +349,7 @@ mod tests {
 
     #[test]
     fn disk_session_tracks_session_handle_and_lifecycle() {
-        let connection = staged_connection(TransportEndpoint::new("127.0.0.1:1"), 77);
+        let connection = staged_connection("zydn://127.0.0.1:1", 77);
         let session = DiskSession::new(connection, 77, default_runtime_config_handle())
             .expect("session should build");
 
@@ -360,7 +359,7 @@ mod tests {
 
     #[test]
     fn disk_session_shares_closed_state_across_clones() {
-        let connection = staged_connection(TransportEndpoint::new("127.0.0.1:1"), 77);
+        let connection = staged_connection("zydn://127.0.0.1:1", 77);
         let session = DiskSession::new(connection, 77, default_runtime_config_handle())
             .expect("session should build");
         let cloned = session.clone();
@@ -379,8 +378,7 @@ mod tests {
 
     #[test]
     fn disk_session_rejects_invalid_inputs() {
-        let connection =
-            GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
+        let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
 
         let error = DiskSession::new(connection.clone(), 0, default_runtime_config_handle())
             .expect_err("zero session id should fail");
@@ -460,7 +458,7 @@ mod tests {
             write_frame(&mut stream, &write_response).expect("write write response");
         });
 
-        let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = staged_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
@@ -544,7 +542,7 @@ mod tests {
             write_frame(&mut stream, &second_response).expect("write second response");
         });
 
-        let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = staged_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
@@ -631,7 +629,7 @@ mod tests {
             write_frame(&mut stream, &second_response).expect("write second response");
         });
 
-        let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = staged_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
@@ -679,7 +677,7 @@ mod tests {
             write_frame(&mut stream, &write_response).expect("write write response");
         });
 
-        let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = staged_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let runtime_config = NetworkRuntimeConfigHandle::default();
         let session = DiskSession::new(connection.clone(), 77, runtime_config.clone())
@@ -748,7 +746,7 @@ mod tests {
             write_frame(&mut stream, &second_response).expect("write second response");
         });
 
-        let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = staged_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
@@ -809,7 +807,7 @@ mod tests {
             }
         });
 
-        let connection = staged_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = staged_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
@@ -839,7 +837,7 @@ mod tests {
 
     #[test]
     fn disk_session_marks_itself_terminal_after_session_is_cleared() {
-        let connection = staged_connection(TransportEndpoint::new("127.0.0.1:1"), 77);
+        let connection = staged_connection("zydn://127.0.0.1:1", 77);
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
 

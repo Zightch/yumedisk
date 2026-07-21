@@ -59,7 +59,7 @@
 
 建议单盘 temp 根目录固定为：
 
-- `<system temp>/yumedisk-network-media/<server_addr>/<remote_disk_id>/`
+- `<system temp>/yumedisk-network-media/<server_address>/<remote_disk_id>/`
 
 `file` backend 下，单块文件名固定为：
 
@@ -67,7 +67,7 @@
 
 因此单块 temp 的建议落点形如：
 
-- `<system temp>/yumedisk-network-media/<server_addr>/<remote_disk_id>/block-<block_index>.temp`
+- `<system temp>/yumedisk-network-media/<server_address>/<remote_disk_id>/block-<block_index>.temp`
 
 当前正式不做：
 

@@ -198,7 +198,6 @@ mod tests {
     use crate::network::PROTOCOL_VERSION;
     use crate::network::ProtocolHeader;
     use crate::network::ProtocolStatusCode;
-    use crate::network::TransportEndpoint;
     use crate::network::expect_client_hello;
     use crate::network::transport_client::MAX_FRAME_PAYLOAD_BYTES;
     use crate::network::transport_client::read_frame_into;
@@ -273,8 +272,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         });
 
-        let connection =
-            GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+        let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
         connection.connect().expect("connect should succeed");
         let authenticator = ConnectionAuthenticator::new(connection.clone());
 
@@ -347,8 +345,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         });
 
-        let connection =
-            GatewayConnection::new_test_plaintext(TransportEndpoint::new(address.to_string()));
+        let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
         connection.connect().expect("connect should succeed");
         let authenticator = ConnectionAuthenticator::new(connection.clone());
 
@@ -364,8 +361,7 @@ mod tests {
 
     #[test]
     fn authenticate_rejects_second_attempt_in_non_idle_phase() {
-        let connection =
-            GatewayConnection::new_test_plaintext(TransportEndpoint::new("127.0.0.1:1"));
+        let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
         connection
             .finish_auth()
             .expect_err("finish auth without pending should fail");

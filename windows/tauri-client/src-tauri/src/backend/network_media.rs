@@ -337,7 +337,7 @@ fn default_cache_config(temp_dir: PathBuf) -> CacheConfig {
 }
 
 fn prepare_cache_temp_dir(session: &DiskSession, remote_disk_id: &str) -> std::io::Result<PathBuf> {
-    let server_address = sanitize_path_component(session.connection().endpoint().address());
+    let server_address = sanitize_path_component(session.connection().server_url().address());
     let remote_disk_id = sanitize_path_component(remote_disk_id);
     let path = std::env::temp_dir()
         .join(CACHE_TEMP_ROOT_NAME)

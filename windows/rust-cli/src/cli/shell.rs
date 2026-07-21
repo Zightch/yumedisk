@@ -21,7 +21,7 @@ use crate::NetworkCacheDefaults;
 const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [temps=<slots>] [tempio=<n>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]";
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str =
-    "auth requires <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]";
+    "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>]";
 const CREATE_MEMORY_TARGET_USAGE: &str =
     "mem requires size=<mib>|smid=<id> [ro=<true|false>] [read_split=<bytes>] [target=<id>]";
 const CREATE_FILE_TARGET_USAGE: &str =
@@ -178,15 +178,15 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
         "auth" => {
             let auth = parse_auth_args(args)?;
             let result = host.mount_network_disk(
-                auth.addr,
+                auth.server_url,
                 auth.claim_code,
                 auth.target_id,
                 auth.cache_enabled,
             )?;
             println!(
-                "mounted target={}, addr={}, disk_id={}, session_id={}, disk_bytes={}, read_only={}, cache_enabled={}, raw_limit_bytes={}",
+                "mounted target={}, server_url={}, disk_id={}, session_id={}, disk_bytes={}, read_only={}, cache_enabled={}, raw_limit_bytes={}",
                 result.target_id,
-                result.addr,
+                result.server_url,
                 result.disk_id,
                 result.session_id,
                 result.disk_size_bytes,
@@ -213,10 +213,7 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
             let command = parse_network_config_args(args)?;
             match command {
                 NetworkConfigCommand::Show => {
-                    print_network_config(
-                        "network_config",
-                        host.network_runtime_config(),
-                    );
+                    print_network_config("network_config", host.network_runtime_config());
                 }
                 NetworkConfigCommand::Update(update) => {
                     if let Some(compression_enabled) = update.compression_enabled {
@@ -224,10 +221,7 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
                             compression_enabled,
                         });
                     }
-                    print_network_config(
-                        "network_config_updated",
-                        host.network_runtime_config(),
-                    );
+                    print_network_config("network_config_updated", host.network_runtime_config());
                 }
             }
             Ok(LoopControl::Continue)
@@ -275,7 +269,7 @@ struct NetworkConfigUpdate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AuthCommand<'a> {
-    addr: &'a str,
+    server_url: &'a str,
     claim_code: &'a str,
     target_id: Option<u32>,
     cache_enabled: bool,
@@ -512,10 +506,7 @@ fn parse_network_config_args(args: &[&str]) -> AppResult<NetworkConfigCommand> {
     Ok(NetworkConfigCommand::Update(update))
 }
 
-fn print_network_config(
-    prefix: &str,
-    runtime: NetworkRuntimeConfig,
-) {
+fn print_network_config(prefix: &str, runtime: NetworkRuntimeConfig) {
     println!(
         "{} compression_enabled={}, realtime=true, scope=host",
         prefix,
@@ -566,9 +557,9 @@ fn print_debug(host: &CliHost) -> AppResult<()> {
     }
     for mount in host.network_mounts() {
         println!(
-            "debug_network_mount target={}, addr={}, disk_id={}, session_id={}, read_only={}, cache_enabled={}, raw_limit_bytes={}",
+            "debug_network_mount target={}, server_url={}, disk_id={}, session_id={}, read_only={}, cache_enabled={}, raw_limit_bytes={}",
             mount.target_id,
-            mount.addr,
+            mount.server_url,
             mount.disk_id,
             mount.session_id,
             bool_to_text(mount.read_only),
@@ -607,7 +598,7 @@ pub fn print_runtime_help() {
     println!("commands:");
     println!("  help                               show this help");
     println!("  query                              print AppKernel session state");
-    println!("  auth <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]");
+    println!("  auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>]");
     println!("                                     authenticate and mount one network disk");
     println!(
         "  cc [fifo=<n>] [lru=<n>] [temps=<n>] [tempio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]"
@@ -639,7 +630,7 @@ pub fn print_runtime_help() {
 }
 
 fn parse_auth_args<'a>(args: &'a [&'a str]) -> AppResult<AuthCommand<'a>> {
-    let Some(addr) = args.first().copied() else {
+    let Some(server_url) = args.first().copied() else {
         return Err(AUTH_USAGE.to_string());
     };
     let Some(claim_code) = args.get(1).copied() else {
@@ -680,7 +671,7 @@ fn parse_auth_args<'a>(args: &'a [&'a str]) -> AppResult<AuthCommand<'a>> {
     }
 
     Ok(AuthCommand {
-        addr,
+        server_url,
         claim_code,
         target_id,
         cache_enabled,
@@ -1058,12 +1049,12 @@ mod tests {
     #[test]
     fn parse_auth_args_accepts_optional_target() {
         let parsed = parse_auth_args(&[
-            "127.0.0.1:9736",
+            "zydn://127.0.0.1:9736",
             "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab",
             "3",
         ])
         .expect("parse should succeed");
-        assert_eq!(parsed.addr, "127.0.0.1:9736");
+        assert_eq!(parsed.server_url, "zydn://127.0.0.1:9736");
         assert_eq!(parsed.target_id, Some(3));
         assert!(parsed.cache_enabled);
     }
@@ -1071,23 +1062,23 @@ mod tests {
     #[test]
     fn parse_auth_args_accepts_cache_toggle_and_keyed_target() {
         let parsed = parse_auth_args(&[
-            "127.0.0.1:9736",
+            "zydn://127.0.0.1:9736",
             "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab",
             "cache=false",
             "target=5",
         ])
         .expect("parse should succeed");
-        assert_eq!(parsed.addr, "127.0.0.1:9736");
+        assert_eq!(parsed.server_url, "zydn://127.0.0.1:9736");
         assert_eq!(parsed.target_id, Some(5));
         assert!(!parsed.cache_enabled);
     }
 
     #[test]
-    fn parse_auth_args_requires_addr_and_claim_code() {
-        let error = parse_auth_args(&["127.0.0.1:9736"]).expect_err("parse should fail");
+    fn parse_auth_args_requires_server_url_and_claim_code() {
+        let error = parse_auth_args(&["zydn://127.0.0.1:9736"]).expect_err("parse should fail");
         assert_eq!(
             error,
-            "auth requires <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]"
+            "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>]"
         );
     }
 
@@ -1281,8 +1272,7 @@ mod tests {
 
     #[test]
     fn parse_network_config_args_updates_compression() {
-        let parsed = parse_network_config_args(&["compress=true"])
-            .expect("parse should succeed");
+        let parsed = parse_network_config_args(&["compress=true"]).expect("parse should succeed");
         assert_eq!(
             parsed,
             NetworkConfigCommand::Update(NetworkConfigUpdate {
@@ -1295,19 +1285,13 @@ mod tests {
     fn parse_network_config_args_rejects_duplicate_keys() {
         let error = parse_network_config_args(&["compress=true", "compress=false"])
             .expect_err("parse should fail");
-        assert_eq!(
-            error,
-            "nc requires [compress=<true|false>]"
-        );
+        assert_eq!(error, "nc requires [compress=<true|false>]");
     }
 
     #[test]
     fn parse_network_config_args_rejects_unknown_keys() {
         let error = parse_network_config_args(&["cache=false"]).expect_err("parse should fail");
-        assert_eq!(
-            error,
-            "nc requires [compress=<true|false>]"
-        );
+        assert_eq!(error, "nc requires [compress=<true|false>]");
     }
 
     #[test]

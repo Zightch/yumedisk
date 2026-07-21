@@ -7,7 +7,7 @@ use std::time::Duration;
 pub const HELLO_VERSION: u8 = 1;
 const HEADER_SIZE: usize = 12;
 const MAX_BODY_BYTES: usize = 64 * 1024;
-const HELLO_IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HELLO_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MESSAGE_TYPE_REQUEST: u8 = 1;
 const MESSAGE_TYPE_RESPONSE: u8 = 2;
@@ -115,14 +115,8 @@ pub(crate) fn expect_client_hello(stream: &mut TcpStream) {
     assert_eq!(message_type, MESSAGE_TYPE_REQUEST);
     assert_eq!(status, 0);
     assert!(body.is_empty());
-    write_message(
-        stream,
-        HELLO_VERSION,
-        MESSAGE_TYPE_RESPONSE,
-        STATUS_OK,
-        &[],
-    )
-    .expect("write hello response should succeed");
+    write_message(stream, HELLO_VERSION, MESSAGE_TYPE_RESPONSE, STATUS_OK, &[])
+        .expect("write hello response should succeed");
 }
 
 fn write_message<S>(
@@ -211,7 +205,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn perform_client_hello_exchanges_empty_capabilities() {
+    fn perform_client_hello_exchanges_empty_body() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
         let address = listener.local_addr().expect("local addr should succeed");
 
@@ -258,5 +252,4 @@ mod tests {
 
         server.join().expect("server should join");
     }
-
 }

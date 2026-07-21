@@ -401,11 +401,11 @@ fn default_cache_config(cache_defaults: NetworkCacheDefaults, temp_dir: PathBuf)
 }
 
 fn prepare_cache_temp_dir(session: &DiskSession, disk_id: &str) -> std::io::Result<PathBuf> {
-    let server_addr = sanitize_path_component(session.connection().endpoint().address());
+    let server_address = sanitize_path_component(session.connection().server_url().address());
     let disk_id = sanitize_path_component(disk_id);
     let path = std::env::temp_dir()
         .join(CACHE_TEMP_ROOT_NAME)
-        .join(server_addr)
+        .join(server_address)
         .join(disk_id);
     let _ = fs::remove_dir_all(&path);
     fs::create_dir_all(&path)?;
@@ -613,7 +613,6 @@ mod tests {
     use network_core::test_support::expect_client_hello;
     use network_core::test_support::stage_connection;
     use network_core::transport::MAX_FRAME_PAYLOAD_BYTES;
-    use network_core::transport::TransportEndpoint;
     use network_core::transport::read_frame_into;
     use network_core::transport::write_frame;
     use std::net::TcpListener;
@@ -652,7 +651,7 @@ mod tests {
 
     #[test]
     fn bind_requires_explicit_disk_id_and_metadata() {
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9000"), 7);
+        let connection = stage_connection("zydn://127.0.0.1:9000", 7);
         let session = DiskSession::new(connection, 7, default_runtime_config_handle())
             .expect("session should build");
 
@@ -670,7 +669,7 @@ mod tests {
     #[test]
     fn read_only_metadata_forces_direct_path_even_when_cache_is_requested() {
         let session = DiskSession::new(
-            stage_connection(TransportEndpoint::new("127.0.0.1:9002"), 9),
+            stage_connection("zydn://127.0.0.1:9002", 9),
             9,
             default_runtime_config_handle(),
         )
@@ -755,7 +754,7 @@ mod tests {
             write_frame(&mut stream, &second_response).expect("write second response");
         });
 
-        let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = stage_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
@@ -821,7 +820,7 @@ mod tests {
             write_frame(&mut stream, &write_response).expect("write response");
         });
 
-        let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = stage_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
@@ -919,7 +918,7 @@ mod tests {
             write_frame(&mut stream, &write_response).expect("write write response");
         });
 
-        let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = stage_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
@@ -1007,7 +1006,7 @@ mod tests {
             write_frame(&mut stream, &write_response).expect("write tail write response");
         });
 
-        let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = stage_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
@@ -1076,7 +1075,7 @@ mod tests {
             write_frame(&mut stream, &response).expect("write response");
         });
 
-        let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = stage_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
@@ -1139,7 +1138,7 @@ mod tests {
             write_frame(&mut stream, &response).expect("write response");
         });
 
-        let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = stage_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
@@ -1209,7 +1208,7 @@ mod tests {
         };
 
         let session_a = DiskSession::new(
-            stage_connection(TransportEndpoint::new("127.0.0.1:9000"), 7),
+            stage_connection("zydn://127.0.0.1:9000", 7),
             7,
             default_runtime_config_handle(),
         )
@@ -1224,7 +1223,7 @@ mod tests {
         .expect("bind should succeed");
 
         let session_b = DiskSession::new(
-            stage_connection(TransportEndpoint::new("127.0.0.1:9001"), 8),
+            stage_connection("zydn://127.0.0.1:9001", 8),
             8,
             default_runtime_config_handle(),
         )
@@ -1271,7 +1270,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         });
 
-        let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+        let connection = stage_connection(&format!("zydn://{address}"), 77);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
             .expect("session should build");
@@ -1303,7 +1302,7 @@ mod tests {
 
     #[test]
     fn network_media_calls_invalidation_handler_on_session_loss() {
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:1"), 17);
+        let connection = stage_connection("zydn://127.0.0.1:1", 17);
         let session = DiskSession::new(connection.clone(), 17, default_runtime_config_handle())
             .expect("session should build");
         clear_session(&connection, 17);

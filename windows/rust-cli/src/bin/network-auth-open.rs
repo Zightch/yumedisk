@@ -10,7 +10,7 @@ use network_core::client::SessionDescriber;
 use network_core::client::SessionMetadata;
 use network_core::client::SessionOpener;
 use network_core::config::NetworkRuntimeConfigHandle;
-use network_core::transport::TransportEndpoint;
+use network_core::config::ServerUrl;
 
 fn main() {
     if let Err(error) = run() {
@@ -22,13 +22,13 @@ fn main() {
 fn run() -> Result<(), String> {
     let args = env::args().collect::<Vec<_>>();
     if args.len() != 3 {
-        return Err("usage: network-auth-open <addr> <claim_code>".to_string());
+        return Err("usage: network-auth-open <server_url> <claim_code>".to_string());
     }
 
-    let addr = args[1].clone();
+    let server_url = ServerUrl::parse(&args[1]).map_err(|error| error.to_string())?;
     let claim_code = args[2].clone();
 
-    let connection = GatewayConnection::new(TransportEndpoint::new(addr.clone()));
+    let connection = GatewayConnection::new(server_url);
     connection.connect().map_err(|error| error.to_string())?;
 
     let mut shell = DebugShell::new(connection, claim_code);

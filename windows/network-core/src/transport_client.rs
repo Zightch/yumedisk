@@ -51,21 +51,6 @@ impl TransportEndpoint {
         }
         Ok(())
     }
-
-    pub fn server_name(&self) -> Result<&str, TransportError> {
-        self.validate()?;
-        if let Some(rest) = self.address.strip_prefix('[') {
-            return rest
-                .split_once("]:")
-                .map(|(host, _)| host)
-                .ok_or(TransportError::InvalidEndpoint);
-        }
-        self.address
-            .rsplit_once(':')
-            .map(|(host, _)| host)
-            .filter(|host| !host.is_empty())
-            .ok_or(TransportError::InvalidEndpoint)
-    }
 }
 
 #[derive(Debug)]
@@ -187,7 +172,7 @@ impl TransportClient {
         self.connect_with_io(Box::new(stream), shutdown_stream)
     }
 
-    pub(crate) fn connect_with_upgraded_stream<S>(
+    pub(crate) fn connect_with_wrapped_stream<S>(
         &self,
         stream: S,
         shutdown_stream: TcpStream,

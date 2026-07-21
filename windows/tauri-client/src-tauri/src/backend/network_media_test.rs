@@ -29,7 +29,6 @@ use network_core::test_support::clear_session;
 use network_core::test_support::expect_client_hello;
 use network_core::test_support::stage_connection;
 use network_core::transport::MAX_FRAME_PAYLOAD_BYTES;
-use network_core::transport::TransportEndpoint;
 use network_core::transport::read_frame_into;
 use network_core::transport::write_frame;
 
@@ -157,7 +156,7 @@ fn read_locked_splits_large_requests_by_raw_limit_on_bypass_path() {
         write_frame(&mut stream, &second_response).expect("write second response");
     });
 
-    let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+    let connection = stage_connection(&format!("zydn://{address}"), 77);
     connection.connect().expect("connect should succeed");
     let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
         .expect("session should build");
@@ -256,7 +255,7 @@ fn write_locked_flushes_cached_block_before_drop() {
         write_frame(&mut stream, &write_response).expect("write write response");
     });
 
-    let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+    let connection = stage_connection(&format!("zydn://{address}"), 77);
     connection.connect().expect("connect should succeed");
     let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
         .expect("session should build");
@@ -345,7 +344,7 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
         write_frame(&mut stream, &write_response).expect("write tail write response");
     });
 
-    let connection = stage_connection(TransportEndpoint::new(address.to_string()), 77);
+    let connection = stage_connection(&format!("zydn://{address}"), 77);
     connection.connect().expect("connect should succeed");
     let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
         .expect("session should build");
@@ -392,7 +391,7 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
 
 #[test]
 fn read_locked_marks_media_invalid_when_session_is_terminal() {
-    let connection = stage_connection(TransportEndpoint::new("127.0.0.1:1"), 17);
+    let connection = stage_connection("zydn://127.0.0.1:1", 17);
     let session = DiskSession::new(connection.clone(), 17, default_runtime_config_handle())
         .expect("session should build");
     clear_session(&connection, 17);
@@ -427,7 +426,7 @@ fn read_locked_marks_media_invalid_when_session_is_terminal() {
 
 #[test]
 fn configured_read_only_rejects_write_when_metadata_is_writable() {
-    let connection = stage_connection(TransportEndpoint::new("127.0.0.1:2"), 19);
+    let connection = stage_connection("zydn://127.0.0.1:2", 19);
     let session = DiskSession::new(connection, 19, default_runtime_config_handle())
         .expect("session should build");
 
@@ -453,7 +452,7 @@ fn configured_read_only_rejects_write_when_metadata_is_writable() {
 
 #[test]
 fn writable_media_bypasses_cache_when_cache_option_is_off() {
-    let connection = stage_connection(TransportEndpoint::new("127.0.0.1:3"), 23);
+    let connection = stage_connection("zydn://127.0.0.1:3", 23);
     let session = DiskSession::new(connection, 23, default_runtime_config_handle())
         .expect("session should build");
 

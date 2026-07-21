@@ -77,7 +77,7 @@ protocol_entry_error reason="..." status=... entry="..."
 当前这条协议链只用于导入材料预览和联调验证；真实网络认证仍由用户后续手工执行：
 
 ```text
-auth <server_addr> <claim_code>
+auth <server_url> <claim_code>
 ```
 
 固定不做：

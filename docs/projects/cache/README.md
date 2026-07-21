@@ -74,7 +74,7 @@ BackendRust
 - `pre_write` 满整块后优先尝试 `pre_write -> temp`；temp 预算不足时继续由 `pre_write` 持有
 - `read miss` 命中 `pre_write` 时，会先物化整块并安装 resident，再服务当前读
 - dirty 数据离开 resident 前，必须先落 temp
-- 单盘 temp 根目录建议为 `<system temp>/yumedisk-network-media/<server_addr>/<remote_disk_id>/`
+- 单盘 temp 根目录建议为 `<system temp>/yumedisk-network-media/<server_address>/<remote_disk_id>/`
 - 同一块同一时刻只允许一个 resident-temp flush snapshot
 - `temp_slots` 当前只约束 `Alive temp` 数，以及会新建 `Alive temp` 的 pending slot claim 数
 - `temp_io_parallelism` 当前只表达 send 并发，也就是 `Alive temp -> right.write_at` 的 worker 数

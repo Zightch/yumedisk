@@ -6,7 +6,6 @@ use std::sync::Mutex;
 use network_core::client::GatewayConnection;
 use network_core::client::NetworkClientError;
 use network_core::config::ServerUrl;
-use network_core::transport::TransportEndpoint;
 
 use super::pending_events::PendingNetworkSignals;
 
@@ -92,10 +91,7 @@ impl ConnectionEntry {
                     });
                 }
                 ConnectionEntryState::Empty => {
-                    let connection = GatewayConnection::new_with_tls(
-                        TransportEndpoint::new(server_url.address().to_string()),
-                        server_url.tls_enabled(),
-                    );
+                    let connection = GatewayConnection::new(server_url.clone());
                     connection.set_session_notice_handler(Some(
                         signals.session_notice_handler(server_url.as_str()),
                     ));

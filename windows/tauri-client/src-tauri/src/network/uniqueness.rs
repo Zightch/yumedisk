@@ -106,7 +106,6 @@ mod tests {
     use network_core::client::DiskSession;
     use network_core::client::SessionMetadata;
     use network_core::test_support::stage_connection;
-    use network_core::transport::TransportEndpoint;
 
     use super::ensure_unique_network_backend;
     use super::ensure_unique_network_key;
@@ -155,7 +154,7 @@ mod tests {
     #[test]
     fn duplicate_network_key_is_rejected_when_other_draft_exists() {
         let runtime_store = DiskRuntimeStore::default();
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9001"), 17);
+        let connection = stage_connection("zydn://127.0.0.1:9001", 17);
         let session = DiskSession::new(connection.clone(), 17, default_runtime_config_handle())
             .expect("session should build");
 
@@ -191,7 +190,7 @@ mod tests {
 
     #[test]
     fn duplicate_network_backend_is_rejected_when_other_draft_exists() {
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9013"), 23);
+        let connection = stage_connection("zydn://127.0.0.1:9013", 23);
         let session = DiskSession::new(connection.clone(), 23, default_runtime_config_handle())
             .expect("session should build");
 
@@ -227,7 +226,7 @@ mod tests {
 
     #[test]
     fn duplicate_network_backend_is_rejected_when_opened_session_exists() {
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9014"), 29);
+        let connection = stage_connection("zydn://127.0.0.1:9014", 29);
         let session = DiskSession::new(connection.clone(), 29, default_runtime_config_handle())
             .expect("session should build");
 
@@ -251,7 +250,7 @@ mod tests {
 
     #[test]
     fn duplicate_network_backend_ignores_excluded_draft() {
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:9015"), 31);
+        let connection = stage_connection("zydn://127.0.0.1:9015", 31);
         let session = DiskSession::new(connection.clone(), 31, default_runtime_config_handle())
             .expect("session should build");
 

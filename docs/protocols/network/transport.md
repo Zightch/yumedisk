@@ -22,7 +22,7 @@
 
 ## Client-Gateway Bootstrap
 
-`client -> gateway` 的顺序固定为：
+`client -> gateway` 的明文顺序固定为：
 
 ```text
 TCP
@@ -32,7 +32,18 @@ TCP
   -> client-gateway business protocol
 ```
 
-当前 client-facing profile 在 `HelloResponse` 中声明 TLS，并在响应完整写出后、第一帧 transport 之前完成 TLS 握手。TLS 握手失败时直接关闭连接，不允许回退明文。
+TLS 顺序固定为：
+
+```text
+TCP
+  -> TLS
+  -> HelloRequest
+  -> HelloResponse
+  -> framed transport
+  -> client-gateway business protocol
+```
+
+客户端入口只接受规范化 `server_url`：`zydn` 固定走明文顺序，`zydns` 固定走 TLS 顺序。TLS 模式不通过 Hello 协商；TLS 握手和 Hello 各自使用 `5s` 超时，任一步失败都直接关闭连接，不允许降级或回退明文。
 
 ### Hello 帧头
 
@@ -71,7 +82,7 @@ body 最大 `65536` 字节。
 - `Hello` 头非法
 - `Hello` 版本不匹配
 - 在完成 bootstrap 前就发送业务帧
-- 在 bootstrap 要求切下一层时直接发送 transport 帧
+- TLS 模式与 `server_url` scheme 不匹配
 
 ## Gateway-Storer Bootstrap
 
@@ -97,6 +108,7 @@ TCP
 - `storer.tls_enabled` 是拨号端唯一 TLS 开关；关闭时不加载 cert/key/CA
 - storer 使用系统 CA 加部署配置的 CA 验证 gateway，并使用 `gateway_addr` 的 host 做 endpoint identity 校验
 - gateway 是否要求客户端证书由 storer-facing listener 的 CA 配置决定；启用 TLS 后握手失败不允许降级为明文注册
+- TLS 握手默认超时为 `5s`
 
 ## Framed Transport
 

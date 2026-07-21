@@ -30,7 +30,6 @@ use network_core::protocol::parse_request_header;
 use network_core::test_support::expect_client_hello;
 use network_core::test_support::stage_connection;
 use network_core::transport::MAX_FRAME_PAYLOAD_BYTES;
-use network_core::transport::TransportEndpoint;
 use network_core::transport::read_frame_into;
 use network_core::transport::write_frame;
 
@@ -61,7 +60,6 @@ struct TestHomeGuard {
 
 struct ConnectedSessionHarness {
     server_url: String,
-    address: String,
     connection: Arc<GatewayConnection>,
     stop: Arc<AtomicBool>,
     server: thread::JoinHandle<()>,
@@ -102,12 +100,11 @@ impl ConnectedSessionHarness {
             }
         });
 
-        let connection = stage_connection(TransportEndpoint::new(address.clone()), session_id);
+        let connection = stage_connection(&server_url, session_id);
         connection.connect().expect("connect should succeed");
 
         Self {
             server_url,
-            address,
             connection,
             stop,
             server,
@@ -184,7 +181,7 @@ fn build_draft_with_item(
     remote_disk_id: &str,
     session_id: u64,
 ) -> (NetworkCreateDraft, DiskSession) {
-    let connection = stage_connection(TransportEndpoint::new(server_url), session_id);
+    let connection = stage_connection(server_url, session_id);
     let session = DiskSession::new(
         Arc::clone(&connection),
         session_id,
@@ -354,7 +351,7 @@ fn submit_network_draft_rejects_duplicate_runtime_and_keeps_draft() {
         "disk-1".to_string(),
         "existing-disk".to_string(),
         false,
-        "127.0.0.1:9011".to_string(),
+        "zydn://127.0.0.1:9011".to_string(),
         "Z9y8X7w6V5u4T3s2".to_string(),
         "claim-existing".to_string(),
         4096,
@@ -365,7 +362,8 @@ fn submit_network_draft_rejects_duplicate_runtime_and_keeps_draft() {
         false,
     ));
 
-    let (draft, _) = build_draft_with_item("draft-1", "127.0.0.1:9011", "Z9y8X7w6V5u4T3s2", 41);
+    let (draft, _) =
+        build_draft_with_item("draft-1", "zydn://127.0.0.1:9011", "Z9y8X7w6V5u4T3s2", 41);
     let mut network_client = NetworkClientState::default();
     network_client.insert_draft(draft);
     let network_client_mutex = Mutex::new(network_client);
@@ -389,7 +387,10 @@ fn submit_network_draft_rejects_duplicate_runtime_and_keeps_draft() {
     assert!(network_client.draft("draft-1").is_some());
     assert!(
         network_client
-            .opened_session(&NetworkDiskKey::new("127.0.0.1:9011", "Z9y8X7w6V5u4T3s2"))
+            .opened_session(&NetworkDiskKey::new(
+                "zydn://127.0.0.1:9011",
+                "Z9y8X7w6V5u4T3s2",
+            ))
             .is_none()
     );
 }
@@ -527,7 +528,7 @@ fn add_network_draft_item_rejects_known_backend_conflict_and_closes_session() {
 
     let runtime_store = DiskRuntimeStore::default();
     let mut network_client = NetworkClientState::default();
-    let existing_connection = stage_connection(TransportEndpoint::new(address), 13);
+    let existing_connection = stage_connection(&server_url, 13);
     let existing_session =
         DiskSession::new(existing_connection, 13, default_runtime_config_handle())
             .expect("existing session should build");
@@ -581,7 +582,7 @@ fn submit_network_draft_rejects_backend_conflict_and_keeps_draft() {
     let backend = BackendContext::default();
     let mut runtime_store = DiskRuntimeStore::default();
     let harness = ConnectedSessionHarness::new(61);
-    let live_connection = stage_connection(TransportEndpoint::new(&harness.address), 62);
+    let live_connection = stage_connection(&harness.server_url, 62);
     let live_session = DiskSession::new(live_connection, 62, default_runtime_config_handle())
         .expect("live session should build");
 
@@ -636,7 +637,7 @@ fn submit_network_draft_rejects_backend_conflict_and_keeps_draft() {
 #[test]
 fn dispose_network_draft_removes_draft_and_closes_item_sessions() {
     let (draft, session_handle) =
-        build_draft_with_item("draft-1", "127.0.0.1:9012", "Q1w2E3r4T5y6U7i8", 51);
+        build_draft_with_item("draft-1", "zydn://127.0.0.1:9012", "Q1w2E3r4T5y6U7i8", 51);
     let mut network_client = NetworkClientState::default();
     network_client.insert_draft(draft);
     let network_client_mutex = Mutex::new(network_client);

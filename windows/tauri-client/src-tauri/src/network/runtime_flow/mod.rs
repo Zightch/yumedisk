@@ -210,7 +210,6 @@ mod tests {
     use network_core::client::DiskSession;
     use network_core::client::SessionMetadata;
     use network_core::test_support::stage_connection;
-    use network_core::transport::TransportEndpoint;
 
     use super::mount_network_disk;
     use super::prepare_deleted_network_runtime;
@@ -235,7 +234,7 @@ mod tests {
         remote_disk_id: &str,
         session_id: u64,
     ) -> (NetworkDiskKey, OpenedNetworkDiskSession, DiskSession) {
-        let connection = stage_connection(TransportEndpoint::new(server_url), session_id);
+        let connection = stage_connection(server_url, session_id);
         let session = DiskSession::new(
             Arc::clone(&connection),
             session_id,
@@ -302,7 +301,7 @@ mod tests {
     fn mount_network_disk_removes_unusable_opened_session_and_marks_runtime_invalid() {
         let backend = BackendContext::default();
         let (key, opened_session, session_handle) =
-            build_opened_session("127.0.0.1:9006", "A1b2C3d4E5f6G7h8", 17);
+            build_opened_session("zydn://127.0.0.1:9006", "A1b2C3d4E5f6G7h8", 17);
 
         let mut network_client = NetworkClientState::default();
         network_client.insert_opened_session(opened_session);
@@ -316,7 +315,7 @@ mod tests {
             "disk-1".to_string(),
             "network-disk".to_string(),
             false,
-            "127.0.0.1:9006".to_string(),
+            "zydn://127.0.0.1:9006".to_string(),
             "A1b2C3d4E5f6G7h8".to_string(),
             "claim-1".to_string(),
             4096,
@@ -358,7 +357,7 @@ mod tests {
     fn prepare_deleted_network_runtime_closes_unmounted_opened_session() {
         let backend = BackendContext::default();
         let (key, opened_session, session_handle) =
-            build_opened_session("127.0.0.1:9007", "Z9y8X7w6V5u4T3s2", 21);
+            build_opened_session("zydn://127.0.0.1:9007", "Z9y8X7w6V5u4T3s2", 21);
 
         let mut network_client = NetworkClientState::default();
         network_client.insert_opened_session(opened_session);
@@ -369,7 +368,7 @@ mod tests {
             "disk-1".to_string(),
             "network-disk".to_string(),
             false,
-            "127.0.0.1:9007".to_string(),
+            "zydn://127.0.0.1:9007".to_string(),
             "Z9y8X7w6V5u4T3s2".to_string(),
             "claim-2".to_string(),
             4096,

@@ -2,9 +2,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NetworkConnectionConfig;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetworkRuntimeConfig {
     pub compression_enabled: bool,
@@ -46,8 +43,4 @@ impl NetworkRuntimeConfigHandle {
         self.compression_enabled
             .store(config.compression_enabled, Ordering::Release);
     }
-}
-
-#[cfg(test)]
-mod tests {
 }

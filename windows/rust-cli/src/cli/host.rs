@@ -26,10 +26,9 @@ use network_core::client::SessionCloseNotice;
 use network_core::client::SessionDataChangedNotice;
 use network_core::client::SessionDescriber;
 use network_core::client::SessionOpener;
-use network_core::config::ServerUrl;
 use network_core::config::NetworkRuntimeConfig;
 use network_core::config::NetworkRuntimeConfigHandle;
-use network_core::transport::TransportEndpoint;
+use network_core::config::ServerUrl;
 
 use crate::NetworkCacheDefaults;
 use crate::NetworkMedia;
@@ -77,7 +76,7 @@ pub struct CreateSharedMemoryResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkMountResult {
     pub target_id: u32,
-    pub addr: String,
+    pub server_url: String,
     pub disk_id: String,
     pub session_id: u64,
     pub disk_size_bytes: u64,
@@ -93,7 +92,7 @@ pub struct HostManagedDiskEvent {
 
 #[derive(Debug, Clone)]
 struct MountedNetworkDisk {
-    addr: String,
+    server_url: String,
     disk_id: String,
     remote_backend_id: [u8; 16],
     session: DiskSession,
@@ -109,7 +108,7 @@ struct NetworkMountRegistry {
 
 #[derive(Debug, Default)]
 struct NetworkMountState {
-    connections: BTreeMap<(String, bool), Arc<GatewayConnection>>,
+    connections: BTreeMap<String, Arc<GatewayConnection>>,
     mounted: BTreeMap<u32, MountedNetworkDisk>,
     pending_cleanup_targets: BTreeSet<u32>,
     pending_data_changed_targets: BTreeSet<u32>,
@@ -174,7 +173,6 @@ impl CliHost {
         self.network_runtime_config = config;
         self.network_mounts.set_runtime_config(config);
     }
-
 
     pub fn query_backend_stats(&self) -> AppResult<BackendStatsSnapshot> {
         let mut stats = BackendStatsSnapshot::default();
@@ -293,11 +291,12 @@ impl CliHost {
 
     pub fn mount_network_disk(
         &mut self,
-        addr: &str,
+        server_url: &str,
         claim_code: &str,
         target_id: Option<u32>,
         cache_enabled: bool,
     ) -> AppResult<NetworkMountResult> {
+        let server_url = ServerUrl::parse(server_url).map_err(|error| error.to_string())?;
         let target_id = target_id.unwrap_or_else(|| self.context.find_first_free_target());
         if target_id > YUMEDISK_MAX_USABLE_TARGET_ID {
             return Err("no-free-target".to_string());
@@ -305,7 +304,7 @@ impl CliHost {
 
         let connection = self
             .network_mounts
-            .acquire_connection(addr)
+            .acquire_connection(&server_url)
             .map_err(|error| error.to_string())?;
         let authenticator = ConnectionAuthenticator::new(Arc::clone(&connection));
         let auth = authenticator
@@ -329,7 +328,7 @@ impl CliHost {
             error.to_string()
         })?;
         self.network_mounts
-            .ensure_unique_mount(addr, auth.disk_id(), metadata.backend_id)
+            .ensure_unique_mount(server_url.as_str(), auth.disk_id(), metadata.backend_id)
             .map_err(|error| {
                 if close_session_for_cleanup(&session) {
                     self.network_mounts
@@ -356,7 +355,7 @@ impl CliHost {
         .with_invalidation_handler(self.network_mounts.cleanup_marker(target_id));
 
         let mounted = MountedNetworkDisk::new(
-            addr.to_string(),
+            server_url.to_string(),
             auth.disk_id().to_string(),
             metadata.backend_id,
             session.clone(),
@@ -663,7 +662,7 @@ fn map_raw_file_media_error(error: RawFileMediaError, file_path: &str) -> String
 
 impl MountedNetworkDisk {
     fn new(
-        addr: String,
+        server_url: String,
         disk_id: String,
         remote_backend_id: [u8; 16],
         session: DiskSession,
@@ -672,7 +671,7 @@ impl MountedNetworkDisk {
         cache_enabled: bool,
     ) -> Self {
         Self {
-            addr,
+            server_url,
             disk_id,
             remote_backend_id,
             session,
@@ -689,7 +688,7 @@ impl MountedNetworkDisk {
     fn mount_result(&self, target_id: u32) -> NetworkMountResult {
         NetworkMountResult {
             target_id,
-            addr: self.addr.clone(),
+            server_url: self.server_url.clone(),
             disk_id: self.disk_id.clone(),
             session_id: self.session.session_id(),
             disk_size_bytes: self.disk_size_bytes,
@@ -722,14 +721,16 @@ impl NetworkMountRegistry {
             .insert(target_id);
     }
 
-    fn mark_session_for_cleanup(&self, addr: &str, session_id: u64) {
+    fn mark_session_for_cleanup(&self, server_url: &str, session_id: u64) {
         let target_ids = {
             let state = self.state.lock().expect("network_mount_state poisoned");
             state
                 .mounted
                 .iter()
                 .filter_map(|(target_id, mounted)| {
-                    if mounted.addr == addr && mounted.session.session_id() == session_id {
+                    if mounted.server_url == server_url
+                        && mounted.session.session_id() == session_id
+                    {
                         Some(*target_id)
                     } else {
                         None
@@ -744,14 +745,14 @@ impl NetworkMountRegistry {
         }
     }
 
-    fn mark_connection_for_cleanup(&self, addr: &str) {
+    fn mark_connection_for_cleanup(&self, server_url: &str) {
         let target_ids = {
             let state = self.state.lock().expect("network_mount_state poisoned");
             state
                 .mounted
                 .iter()
                 .filter_map(|(target_id, mounted)| {
-                    if mounted.addr == addr {
+                    if mounted.server_url == server_url {
                         Some(*target_id)
                     } else {
                         None
@@ -766,14 +767,16 @@ impl NetworkMountRegistry {
         }
     }
 
-    fn mark_session_data_changed(&self, addr: &str, session_id: u64) {
+    fn mark_session_data_changed(&self, server_url: &str, session_id: u64) {
         let target_ids = {
             let state = self.state.lock().expect("network_mount_state poisoned");
             state
                 .mounted
                 .iter()
                 .filter_map(|(target_id, mounted)| {
-                    if mounted.addr == addr && mounted.session.session_id() == session_id {
+                    if mounted.server_url == server_url
+                        && mounted.session.session_id() == session_id
+                    {
                         Some(*target_id)
                     } else {
                         None
@@ -790,99 +793,77 @@ impl NetworkMountRegistry {
 
     fn acquire_connection(
         &self,
-        addr: &str,
+        server_url: &ServerUrl,
     ) -> Result<Arc<GatewayConnection>, NetworkClientError> {
-        if let Some(connection) = self.connection(addr) {
+        if let Some(connection) = self.connection(server_url.as_str()) {
             return Ok(connection);
         }
 
-        let tls_enabled = ServerUrl::parse(addr).map(|url| url.tls_enabled()).unwrap_or(false);
-        let endpoint = ServerUrl::parse(addr)
-            .map(|url| url.address().to_string())
-            .unwrap_or_else(|_| addr.to_string());
-        let connection = GatewayConnection::new_with_tls(
-            TransportEndpoint::new(endpoint),
-            tls_enabled,
-        );
+        let connection = GatewayConnection::new(server_url.clone());
         let notice_registry = self.clone();
-        let notice_addr = addr.to_string();
+        let notice_server_url = server_url.to_string();
         connection.set_session_notice_handler(Some(Arc::new(move |notice: SessionCloseNotice| {
-            notice_registry.mark_session_for_cleanup(&notice_addr, notice.session_id);
+            notice_registry.mark_session_for_cleanup(&notice_server_url, notice.session_id);
         })));
         let data_changed_registry = self.clone();
-        let data_changed_addr = addr.to_string();
+        let data_changed_server_url = server_url.to_string();
         connection.set_session_data_changed_handler(Some(Arc::new(
             move |notice: SessionDataChangedNotice| {
                 data_changed_registry
-                    .mark_session_data_changed(&data_changed_addr, notice.session_id);
+                    .mark_session_data_changed(&data_changed_server_url, notice.session_id);
             },
         )));
         let disconnect_registry = self.clone();
-        let disconnect_addr = addr.to_string();
+        let disconnect_server_url = server_url.to_string();
         connection.set_disconnect_handler(Some(Arc::new(move || {
-            disconnect_registry.mark_connection_for_cleanup(&disconnect_addr);
+            disconnect_registry.mark_connection_for_cleanup(&disconnect_server_url);
         })));
         connection.connect()?;
 
-        self.insert_connection(addr.to_string(), Arc::clone(&connection));
+        self.insert_connection(server_url.to_string(), Arc::clone(&connection));
         Ok(connection)
     }
 
-    fn connection(
-        &self,
-        addr: &str,
-    ) -> Option<Arc<GatewayConnection>> {
-        let key = (addr.to_string(), ServerUrl::parse(addr).map(|url| url.tls_enabled()).unwrap_or(false));
+    fn connection(&self, server_url: &str) -> Option<Arc<GatewayConnection>> {
         let mut state = self.state.lock().expect("network_mount_state poisoned");
-        if let Some(connection) = state.connections.get(&key) {
+        if let Some(connection) = state.connections.get(server_url) {
             if connection.is_connected() {
                 return Some(Arc::clone(connection));
             }
         }
-        state.connections.remove(&key);
+        state.connections.remove(server_url);
         None
     }
 
-    fn insert_connection(
-        &self,
-        addr: String,
-        connection: Arc<GatewayConnection>,
-    ) {
+    fn insert_connection(&self, server_url: String, connection: Arc<GatewayConnection>) {
         self.state
             .lock()
             .expect("network_mount_state poisoned")
             .connections
-            .insert((addr.clone(), ServerUrl::parse(&addr).map(|url| url.tls_enabled()).unwrap_or(false)), connection);
+            .insert(server_url, connection);
     }
 
     fn release_connection_after_session_close(&self, connection: &Arc<GatewayConnection>) {
-        let addr = connection.endpoint().address().to_string();
-        let tls_enabled = ServerUrl::parse(&addr).map(|url| url.tls_enabled()).unwrap_or(false);
+        let server_url = connection.server_url().as_str();
         if connection.should_close_after_session_close() {
             let _ = connection.close();
-            self.remove_connection_if_matches(&addr, tls_enabled, connection);
+            self.remove_connection_if_matches(server_url, connection);
             return;
         }
         if !connection.is_connected() {
-            self.remove_connection_if_matches(&addr, tls_enabled, connection);
+            self.remove_connection_if_matches(server_url, connection);
         }
     }
 
-    fn remove_connection_if_matches(
-        &self,
-        addr: &str,
-        tls_enabled: bool,
-        connection: &Arc<GatewayConnection>,
-    ) {
-        let key = (addr.to_string(), tls_enabled);
+    fn remove_connection_if_matches(&self, server_url: &str, connection: &Arc<GatewayConnection>) {
         let mut state = self.state.lock().expect("network_mount_state poisoned");
         let should_remove = state
             .connections
-            .get(&key)
+            .get(server_url)
             .map(|current| Arc::ptr_eq(current, connection))
             .unwrap_or(false);
         if should_remove {
-            state.connections.remove(&key);
+            state.connections.remove(server_url);
         }
     }
 
@@ -910,13 +891,13 @@ impl NetworkMountRegistry {
 
     fn ensure_unique_mount(
         &self,
-        addr: &str,
+        server_url: &str,
         disk_id: &str,
         remote_backend_id: [u8; 16],
     ) -> AppResult<()> {
         let state = self.state.lock().expect("network_mount_state poisoned");
         for mounted in state.mounted.values() {
-            if mounted.addr != addr {
+            if mounted.server_url != server_url {
                 continue;
             }
             if mounted.disk_id == disk_id {
@@ -1015,7 +996,6 @@ mod tests {
     use network_core::test_support::expect_client_hello;
     use network_core::test_support::is_session_active;
     use network_core::test_support::stage_connection;
-    use network_core::transport::TransportEndpoint;
     use std::collections::BTreeMap;
     use std::collections::BTreeSet;
     use std::net::TcpListener;
@@ -1049,7 +1029,7 @@ mod tests {
             thread::sleep(Duration::from_millis(200));
         });
 
-        let connection = stage_connection(TransportEndpoint::new(address.to_string()), session_id);
+        let connection = stage_connection(&format!("zydn://{address}"), session_id);
         connection.connect().expect("connect should succeed");
         let session = DiskSession::new(
             connection.clone(),
@@ -1059,7 +1039,7 @@ mod tests {
         .expect("session should build");
         ConnectedMountHarness {
             mounted: MountedNetworkDisk {
-                addr: address.to_string(),
+                server_url: connection.server_url().to_string(),
                 disk_id: disk_id.to_string(),
                 remote_backend_id: [0u8; 16],
                 session,
@@ -1088,13 +1068,13 @@ mod tests {
 
     #[test]
     fn collect_cleanup_target_ids_includes_connection_loss() {
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:1"), 77);
+        let connection = stage_connection("zydn://127.0.0.1:1", 77);
         let session = DiskSession::new(connection, 77, default_runtime_config_handle())
             .expect("session should build");
         let mounted_network_disks = BTreeMap::from([(
             4,
             MountedNetworkDisk {
-                addr: "127.0.0.1:1".to_string(),
+                server_url: "zydn://127.0.0.1:1".to_string(),
                 disk_id: "A1b2C3d4E5f6G7h8".to_string(),
                 remote_backend_id: [0u8; 16],
                 session,
@@ -1159,7 +1139,7 @@ mod tests {
             registry.network_mounts(),
             vec![NetworkMountResult {
                 target_id: 6,
-                addr: mount.mounted.addr.clone(),
+                server_url: mount.mounted.server_url.clone(),
                 disk_id: mount.mounted.disk_id.clone(),
                 session_id: 99,
                 disk_size_bytes: 4096,
@@ -1186,18 +1166,18 @@ mod tests {
         registry.insert(7, mount.mounted.clone());
 
         let duplicate_disk = registry
-            .ensure_unique_mount(&mount.mounted.addr, &mount.mounted.disk_id, [1u8; 16])
+            .ensure_unique_mount(&mount.mounted.server_url, &mount.mounted.disk_id, [1u8; 16])
             .expect_err("duplicate disk should fail");
         assert_eq!(duplicate_disk, "duplicate remote disk");
 
         let duplicate_backend = registry
-            .ensure_unique_mount(&mount.mounted.addr, "B1b2C3d4E5f6G7h8", [0u8; 16])
+            .ensure_unique_mount(&mount.mounted.server_url, "B1b2C3d4E5f6G7h8", [0u8; 16])
             .expect_err("duplicate backend should fail");
         assert_eq!(duplicate_backend, "duplicate remote backend");
 
-        let other_addr =
-            registry.ensure_unique_mount("127.0.0.1:2", &mount.mounted.disk_id, [0u8; 16]);
-        assert!(other_addr.is_ok());
+        let other_server =
+            registry.ensure_unique_mount("zydn://127.0.0.1:2", &mount.mounted.disk_id, [0u8; 16]);
+        assert!(other_server.is_ok());
 
         mount.shutdown();
     }
@@ -1208,7 +1188,7 @@ mod tests {
         let registry = NetworkMountRegistry::default();
         registry.insert(8, mount.mounted.clone());
 
-        registry.mark_session_data_changed(&mount.mounted.addr, 101);
+        registry.mark_session_data_changed(&mount.mounted.server_url, 101);
         assert_eq!(registry.take_data_changed_target_ids(), vec![8]);
         assert!(registry.take_data_changed_target_ids().is_empty());
 
@@ -1216,8 +1196,39 @@ mod tests {
     }
 
     #[test]
+    fn network_mount_registry_releases_connection_by_canonical_server_url() {
+        let mount = connected_mount(10, "A1b2C3d4E5f6G7h8", 122);
+        let registry = NetworkMountRegistry::default();
+        let server_url = mount.connection.server_url().to_string();
+        registry.insert_connection(server_url.clone(), Arc::clone(&mount.connection));
+
+        assert!(
+            registry
+                .state
+                .lock()
+                .expect("network mount state should not be poisoned")
+                .connections
+                .contains_key(&server_url)
+        );
+
+        clear_session(&mount.connection, 122);
+        registry.release_connection_after_session_close(&mount.connection);
+
+        assert!(
+            registry
+                .state
+                .lock()
+                .expect("network mount state should not be poisoned")
+                .connections
+                .is_empty()
+        );
+
+        mount.shutdown();
+    }
+
+    #[test]
     fn close_session_for_cleanup_marks_cleared_session_as_closed() {
-        let connection = stage_connection(TransportEndpoint::new("127.0.0.1:1"), 123);
+        let connection = stage_connection("zydn://127.0.0.1:1", 123);
         let session = DiskSession::new(connection.clone(), 123, default_runtime_config_handle())
             .expect("session should build");
 

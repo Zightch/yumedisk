@@ -33,6 +33,7 @@ CliHost
 
 表示一条可复用的 `client-gateway` 业务连接，负责：
 
+- 持有规范化 `ServerUrl`，并从中唯一派生 TCP endpoint、TLS 模式和 endpoint identity
 - client `Hello`
 - framed transport 收发
 - `request_id` 分配与请求配对
@@ -109,7 +110,7 @@ CliHost
 
 表示 `NetworkMountRegistry` 中一条已经成功挂到 backend 的网络盘记录，当前承接：
 
-- `addr`
+- `server_url`
 - `disk_id`
 - `remote_backend_id`
 - `DiskSession`
@@ -121,8 +122,8 @@ CliHost
 
 - 作为本地已挂载网络盘的注册项
 - 向宿主导出挂载结果和 debug 视图
-- 参与 `(server_addr, remote_disk_id)` / `(server_addr, remote_backend_id)` 重复拒绝
-- 在清理阶段保留足够的 session / addr 信息
+- 参与 `(server_url, remote_disk_id)` / `(server_url, remote_backend_id)` 重复拒绝
+- 在清理阶段保留足够的 session / server URL 信息
 
 它不负责：
 
@@ -172,7 +173,7 @@ CliHost
 
 当前 `rust-cli shell` 的相关命令面固定为：
 
-- `auth <addr> <claim_code> [target=<id>|<id>] [cache=<true|false>]`
+- `auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>]`
 - `cc [fifo=<n>] [lru=<n>] [temps=<n>] [tempio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]`
 - `nc [compress=<true|false>]`
 
@@ -223,7 +224,7 @@ acquire/reuse GatewayConnection
   -> SessionOpen(auth_id)
   -> build DiskSession
   -> SessionDescribe(session_id)
-  -> duplicate check by (server_addr, remote_disk_id) and (server_addr, remote_backend_id)
+  -> duplicate check by (server_url, remote_disk_id) and (server_url, remote_backend_id)
   -> resolve actual data path by (metadata.read_only, auth cache toggle)
   -> bind NetworkMedia(disk_id, session, metadata, cache_enabled, cache_defaults)
   -> create managed disk
@@ -242,8 +243,8 @@ acquire/reuse GatewayConnection
 
 当前 `rust-cli` 对同一 gateway 地址上的网络盘冲突收口为：
 
-- `(server_addr, remote_disk_id)` 相同则拒绝
-- `(server_addr, remote_backend_id)` 相同则拒绝
+- `(server_url, remote_disk_id)` 相同则拒绝
+- `(server_url, remote_backend_id)` 相同则拒绝
 
 直接结果：
 
@@ -337,7 +338,7 @@ I/O 的固定口径为：
 - 当前 `GatewayConnection` 仍负责 `ConnHeartbeat`
 - `ConnHeartbeat` 当前按固定 `5s` 周期发送
 - 单次 heartbeat response timeout 当前为 `5s`
-- TCP connect 与 `Hello` 握手当前也各自收为显式 `5s` 超时
+- TCP connect、TLS 握手与 `Hello` 当前各自收为显式 `5s` 超时
 
 ## connection 清理触发点
 
@@ -382,11 +383,11 @@ connection 清理工作当前只发生在 session 关闭路径。
 
 当前 `NetworkMountRegistry` 的事件传播固定为：
 
-- `SessionDataChangedNotice(session_id)` 只作用于匹配 `(addr, session_id)` 的挂载
+- `SessionDataChangedNotice(session_id)` 只作用于匹配 `(server_url, session_id)` 的挂载
 - 若目标 session 当前已挂载到本地 managed disk，则调用本地 data-changed 通知入口
 - 若目标 session 当前仅处于已打开未挂载状态，则当前最小闭环直接忽略
-- `SessionCloseNotice(session_id)` 只标记匹配 `(addr, session_id)` 的挂载
-- disconnect 只标记匹配 `addr` 的全部挂载
+- `SessionCloseNotice(session_id)` 只标记匹配 `(server_url, session_id)` 的挂载
+- disconnect 只标记匹配 `server_url` 的全部挂载
 - 真实卸载动作在 `reap_dead_network_disks` / remove 流程中完成
 
 这保证了：

@@ -24,7 +24,6 @@ use network_core::protocol::parse_request_header;
 use network_core::test_support::expect_client_hello;
 use network_core::test_support::stage_connection;
 use network_core::transport::MAX_FRAME_PAYLOAD_BYTES;
-use network_core::transport::TransportEndpoint;
 use network_core::transport::read_frame_into;
 use network_core::transport::write_frame;
 
@@ -97,7 +96,7 @@ impl ConnectedSessionHarness {
             }
         });
 
-        let connection = stage_connection(TransportEndpoint::new(address), session_id);
+        let connection = stage_connection(&server_url, session_id);
         connection.connect().expect("connect should succeed");
 
         Self {
@@ -457,7 +456,7 @@ fn rescan_network_runtimes_reopens_stale_mounted_runtime_as_unmounted() {
         },
     }]);
 
-    let stale_connection = stage_connection(TransportEndpoint::new(server.address.clone()), 41);
+    let stale_connection = stage_connection(&server.server_url, 41);
     let stale_session = DiskSession::new(
         Arc::clone(&stale_connection),
         41,
