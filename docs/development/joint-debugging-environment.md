@@ -2,7 +2,7 @@
 
 本文档整理当前多机联调环境的机器信息、机器角色、MCP 工具、文件传输方式、抓包口径和操作约束，作为跨主机验证与故障调试的统一参考。
 
-更新时间：2026-06-17
+更新时间：2026-07-21
 
 ## 1. 机器信息
 
@@ -57,7 +57,7 @@
 | 目标 | 权限级别 | 说明 |
 | --- | --- | --- |
 | `localhost` | 普通权限 | 本机日常读写文件、执行 PowerShell |
-| `localhost_admin` | 管理员权限 | 本机管理员动作，例如 `pktmon` |
+| `localhost_admin` | 管理员权限 | 需要管理员权限的本机动作 |
 | `vm_win10` | 普通权限 | Win10 虚拟机联调入口 |
 | `vm_win10_admin` | 管理员权限 | Win10 虚拟机管理员动作 |
 | `vm_win11` | 普通权限 | Win11 虚拟机联调入口 |
@@ -187,57 +187,59 @@
 - `vm_win11` 当前地址：`192.168.86.128`
 - 当前虚拟机访问本机产物和目录列表时，统一走 `http://192.168.86.1/`
 
-### 5.2 本机 `pktmon` 抓包口径
+### 5.2 `Npcap` 抓包口径
 
-- 本节只描述当前正式可复用的主机侧抓包方式。
-- 当前主要用于观察 `gateway` 对外客户端端口 `9736` 的联调流量。
-- 必须在本机管理员 PowerShell 中执行。
-- 2026-06-17 已再次确认：`VMware Virtual Ethernet Adapter for VMnet1` 的 `pktmon` 适配器 ID 为 `17`。
+- 正式抓包方案统一使用 `Npcap`，命令行入口使用 Wireshark 自带的 `dumpcap.exe`。
+- 抓包应在目标流量实际经过的机器上进行；当前主要用于观察 `gateway` 对外客户端端口 `9736` 的联调流量。
+- 2026-07-21 已在 `vm_win11` 确认：
+  - `Npcap 1.88` 已安装且服务正在运行。
+  - `Wireshark 4.6.7` 已安装，`dumpcap.exe` 位于 `C:\Program Files\Wireshark\dumpcap.exe`。
+  - `\Device\NPF_Loopback` 可用于抓取本机回环流量。
 
-推荐命令：
+在 `vm_win11` 抓取本机 `9736/TCP` 回环流量的推荐命令：
 
 ```powershell
-pktmon filter remove
-pktmon filter add yume9736 -i 192.168.86.0/24 -t TCP -p 9736
-pktmon start --capture --comp 17 --pkt-size 0 --file-name C:\Users\Zightch\Desktop\driver\tmp\pktmon-9736.etl --log-mode circular
+$captureDir = Join-Path ([Environment]::GetFolderPath('Desktop')) 'captures'
+New-Item -ItemType Directory -Path $captureDir -Force | Out-Null
+
+$dumpcap = 'C:\Program Files\Wireshark\dumpcap.exe'
+& $dumpcap -D
+& $dumpcap -i '\Device\NPF_Loopback' -f 'tcp port 9736' -s 0 -w (Join-Path $captureDir 'yume-9736.pcapng')
 ```
 
 说明：
 
-- `filter add` 当前只保留 `192.168.86.0/24` 上访问 `9736/TCP` 的样本，避免抓全机噪音流量。
-- `--comp 17` 当前对应 `VMnet1`。
-- `--pkt-size 0` 表示抓完整包。
-- `--log-mode circular` 是当前已验证可稳定落盘的模式。
+- `-D` 用于在每轮联调前确认当前接口列表。
+- `-i '\Device\NPF_Loopback'` 明确选择 Npcap 回环接口，不依赖可能变化的数字序号。
+- `-f 'tcp port 9736'` 只保留 `9736/TCP` 样本，避免抓取无关流量。
+- `-s 0` 表示抓取完整包。
+- 抓包应在交互终端中运行，验证结束后用 `Ctrl+C` 停止并等待文件正常收束。
 
 ### 5.3 当前抓包边界
 
-- 当前 `pktmon` 口径适合观察跨 `VMnet1` 的链路。
-- 如果本机 `gateway` 与本机 `storer` 通过 `127.0.0.1:9836` 或本机自连方式通信，当前不能把这条链路视为 `pktmon` 可稳定观测对象。
-- 截至 2026-06-16 的实测结论仍然成立：
-  - 即使把 `gateway` 和 `storer` 都改绑到 `192.168.86.1:9836`
-  - 即使对 `9836/TCP` 单独做过滤
-  - `pktmon --comp 17` 仍未稳定观测到 `Hello / StorerRegister / Session...` 样本
-- 如果后续必须抓这条边，优先考虑：
-  - 把 `storer` 放到另一台 VM 或另一台主机
-  - 或者另建具备 loopback 能力的抓包方案，例如 `Npcap`
+- 同一台 Windows 机器上的本机自连链路统一使用 `\Device\NPF_Loopback` 抓取，包括域名解析到 `127.0.0.1` 的场景。
+- 跨机器链路应先用 `dumpcap -D` 找到流量实际经过的实体网卡，再通过 `-i` 指定该接口。
+- 如果一轮验证同时包含回环和跨机流量，应分别启动抓包会话并分别落盘，避免遗漏链路或混淆接口边界。
+- `zydn` 明文链路可直接观察 `Hello` 及后续协议消息；`zydns` 链路只能直接观察 TCP、TLS 握手、密文记录、时序和断连行为，不能把加密后的 `Hello` 当作可直接解析的明文样本。
 
 ### 5.4 导出与清洗
 
+`dumpcap` 直接生成 `pcapng`，不再需要先生成 `etl` 再转换。将抓包文件传回本机仓库后，可继续使用现有脚本清洗心跳包块：
+
 ```powershell
-pktmon stop
-pktmon etl2pcap C:\Users\Zightch\Desktop\driver\tmp\pktmon-joint.etl --out C:\Users\Zightch\Desktop\driver\tmp\pktmon-joint.pcapng
-python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:\Users\Zightch\Desktop\driver\tmp\pktmon-joint.pcapng --output C:\Users\Zightch\Desktop\driver\tmp\pktmon-joint.clean.pcapng
+python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:\Users\Zightch\Desktop\driver\tmp\npcap-joint.pcapng --output C:\Users\Zightch\Desktop\driver\tmp\npcap-joint.clean.pcapng
 ```
 
 导出产物约定：
 
-- `tmp/pktmon-joint.etl`
-- `tmp/pktmon-joint.pcapng`
-- `tmp/pktmon-joint.clean.pcapng`
+- 抓包机：`Desktop\captures\yume-9736.pcapng`
+- 传回本机后：`tmp/npcap-joint.pcapng`
+- 清洗后：`tmp/npcap-joint.clean.pcapng`
 
 ### 5.5 当前观测重点
 
-- `client -> gateway` 是否呈现 `TCP -> Hello -> AuthStart / AuthFinish / SessionOpen / SessionDescribe`
+- `zydn` 的 `client -> gateway` 是否呈现 `TCP -> Hello -> AuthStart / AuthFinish / SessionOpen / SessionDescribe`
+- `zydns` 的 `client -> gateway` 是否呈现 `TCP -> TLS`，握手完成后是否持续产生 TLS 应用数据记录
 - 若 `storer` 部署在另一台机器上，再观察 `storer -> gateway` 是否呈现 `TCP -> Hello -> StorerRegister -> SessionOpen / SessionDescribe`
 - `rust-cli` 挂载输出中的 `raw_limit_bytes=61440`
 - `9736` 流量中的 `ReadAt / WriteAt` 次数、长度和顺序
@@ -250,7 +252,7 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
 2. 优先通过 `http://192.168.86.1/` 向目标 VM 分发文件。
 3. 如果要使用共享盘，先确认使用的是文档中约定的可写目录，而不是挂载盘根目录。
 4. `gateway`、`storer`、`rust-cli` 等常驻或交互式程序用 `terminal_*` 运行；`mkfs` 这类一次性工具直接用 `execute_pwsh`。
-5. 如果要抓跨机流量，在本机管理员 PowerShell 中使用 `pktmon` 抓 `VMnet1`。
+5. 如果要抓包，在目标流量经过的机器上使用 `Npcap + dumpcap`；同机自连选择回环接口，跨机流量选择对应实体网卡。
 6. 验证结束后关闭遗留终端，并回收临时抓包文件与调试产物。
 
 ## 7. 使用约束
@@ -260,6 +262,6 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
 - 如果以下任一事实发生变化，应先更新本文档，再继续依赖本文档执行联调：
   - 主机 HTTP 地址、端口或绑定方式变化
   - VM 名称、IP、盘符映射变化
-  - `pktmon` 组件 ID 变化
+  - `Npcap` 或 Wireshark 安装状态、抓包接口名称发生变化
   - 共享盘可写目录发生变化
   - 共享盘同步延迟或写入限制的行为发生变化
