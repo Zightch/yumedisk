@@ -162,7 +162,6 @@ impl GatewayConnection {
             let shutdown_stream = stream
                 .try_clone()
                 .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
-            configure_stream_for_transport(&stream).map_err(map_transport_error)?;
             let mut tls_stream = StreamOwned::new(tls_connection, stream);
             tls_stream
                 .sock
@@ -172,11 +171,7 @@ impl GatewayConnection {
             if let Err(error) = perform_client_hello_over_stream(&mut tls_stream) {
                 return Err(map_hello_error(error));
             }
-            tls_stream
-                .sock
-                .set_read_timeout(None)
-                .and_then(|_| tls_stream.sock.set_write_timeout(None))
-                .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
+            configure_stream_for_transport(&tls_stream.sock).map_err(map_transport_error)?;
             self.transport
                 .connect_with_wrapped_stream(tls_stream, shutdown_stream)
                 .map_err(map_transport_error)?;

@@ -181,9 +181,6 @@ impl TransportClient {
         S: Read + Write + Send + 'static,
     {
         shutdown_stream
-            .set_read_timeout(Some(IO_POLL_TIMEOUT))
-            .map_err(TransportError::Io)?;
-        shutdown_stream
             .set_write_timeout(Some(TCP_CONNECT_TIMEOUT))
             .map_err(TransportError::Io)?;
         self.connect_with_io(Box::new(stream), shutdown_stream)
