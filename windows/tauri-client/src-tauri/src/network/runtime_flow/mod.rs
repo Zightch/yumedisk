@@ -33,7 +33,7 @@ pub fn mount_network_disk(
     network_client_mutex: &Mutex<NetworkClientState>,
     local_disk_id: &str,
 ) -> Result<u32, ApiError> {
-    let (key, configured_read_only, cache_enabled, read_split_bytes) = {
+    let (key, disk_name, configured_read_only, cache_enabled, read_split_bytes) = {
         let runtime = runtime_store
             .find_runtime(local_disk_id)
             .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
@@ -56,6 +56,7 @@ pub fn mount_network_disk(
             .ok_or_else(|| ApiError::new("disk-not-network", "磁盘不是网络盘", None))?;
         (
             NetworkDiskKey::new(server_url, remote_disk_id),
+            runtime.disk_name().to_string(),
             runtime.configured_read_only(),
             runtime.network_cache_enabled().unwrap_or(false),
             runtime.read_split_bytes(),
@@ -112,6 +113,7 @@ pub fn mount_network_disk(
         disk_size_bytes: opened_session.metadata.disk_size_bytes,
         read_only: configured_read_only || opened_session.metadata.read_only,
         read_split_bytes,
+        friendly_name: disk_name,
         ..DiskConfig::default()
     };
     let boxed_media: Box<dyn Media> = Box::new(media);

@@ -129,6 +129,7 @@ pub struct DiskConfig {
     pub write_worker_count: u16,
     pub ack_batch_max_ranges: u32,
     pub read_only: bool,
+    pub friendly_name: String,
 }
 ```
 
@@ -143,6 +144,7 @@ pub struct DiskConfig {
 | `write_worker_count` | `12` | `> 0` | 写 worker 数 |
 | `ack_batch_max_ranges` | `96` | `> 0` | 单次 ack 最多 range 数 |
 | `read_only` | `false` | `true/false` | 是否系统级只读 |
+| `friendly_name` | `"Zightch YumeDisk"` | UTF-16 编码后最多 127 个 code unit | Windows 设备管理器/任务管理器使用的友好名称 |
 
 `disk_size_bytes` 必须和 `Media::size_bytes()` 完全相等。
 

@@ -83,6 +83,7 @@ typedef struct AK_DISK_PARAMS {
     UINT16 WriteWorkerCount;
     UINT32 AckBatchMaxRanges;
     UINT32 ReadOnly;
+    WCHAR FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
 } AK_DISK_PARAMS;
 
 typedef struct AK_READ_OP {

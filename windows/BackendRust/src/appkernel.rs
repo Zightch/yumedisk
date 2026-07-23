@@ -4,6 +4,7 @@ use core::ffi::c_void;
 pub const YUMEDISK_MAX_TARGETS: u32 = 255;
 pub const YUMEDISK_MIN_TARGET_ID: u32 = 0;
 pub const YUMEDISK_MAX_USABLE_TARGET_ID: u32 = 254;
+pub const YUMEDISK_FRIENDLY_NAME_MAX_CHARS: usize = 128;
 
 pub type AkStatus = i32;
 pub const AK_STATUS_SUCCESS: AkStatus = 0x0000_0000;
@@ -83,6 +84,7 @@ pub struct AkDiskParams {
     pub write_worker_count: u16,
     pub ack_batch_max_ranges: u32,
     pub read_only: u32,
+    pub friendly_name: [u16; YUMEDISK_FRIENDLY_NAME_MAX_CHARS],
 }
 
 #[repr(C)]

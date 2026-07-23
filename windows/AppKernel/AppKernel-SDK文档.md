@@ -473,6 +473,7 @@ typedef struct AK_DISK_PARAMS {
     UINT16 WriteWorkerCount;
     UINT32 AckBatchMaxRanges;
     UINT32 ReadOnly;
+    WCHAR FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
 } AK_DISK_PARAMS;
 ```
 
@@ -488,6 +489,7 @@ typedef struct AK_DISK_PARAMS {
 - `WriteWorkerCount > 0`
 - `AckBatchMaxRanges > 0`
 - `ReadOnly == 0` 表示读写盘，`ReadOnly != 0` 表示只读盘
+- `FriendlyName` 最多使用 `YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1` 个 UTF-16 code unit，末尾必须保留 `NUL`
 - `disk_ops->read_bytes` 不能为空
 - `disk_ops->stage_write` 不能为空
 - `disk_ops->on_event` 不能为空
@@ -505,6 +507,7 @@ typedef struct AK_DISK_PARAMS {
 | `WriteWorkerCount` | 写 worker 数量 | 只用于分摊该盘 `QueueDepth`，不是拿来硬堆 QD |
 | `AckBatchMaxRanges` | 单次 `WRITE_ACK_BATCH` 最多携带的 ACK range 数 | 影响 ACK flush 粒度 |
 | `ReadOnly` | 是否对系统暴露为只读盘 | `0 = 读写盘`，非 `0 = 只读盘` |
+| `FriendlyName` | Windows 设备管理器/任务管理器使用的友好名称 | 展示元数据，最多 127 个 UTF-16 code unit；设置失败不影响建盘 |
 
 当前建盘顺序固定为：
 

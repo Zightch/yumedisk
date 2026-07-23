@@ -785,6 +785,7 @@ fn build_disk_config(runtime: &DiskRuntime) -> DiskConfig {
         disk_size_bytes: runtime.capacity_bytes(),
         read_only: runtime.configured_read_only() || runtime.source_read_only(),
         read_split_bytes: runtime.read_split_bytes(),
+        friendly_name: runtime.disk_name().to_string(),
         ..DiskConfig::default()
     }
 }

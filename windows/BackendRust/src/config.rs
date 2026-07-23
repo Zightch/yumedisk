@@ -1,4 +1,5 @@
 use crate::appkernel;
+use crate::appkernel::YUMEDISK_FRIENDLY_NAME_MAX_CHARS;
 use crate::error::BackendError;
 use crate::media::Media;
 use crate::types::DiskConfig;
@@ -85,6 +86,19 @@ pub(crate) fn build_ak_open_params(
 }
 
 pub(crate) fn build_ak_disk_params(disk_config: &DiskConfig) -> appkernel::AkDiskParams {
+    let mut friendly_name = [0u16; YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
+    let mut name_length = 0usize;
+    for character in disk_config.friendly_name.chars() {
+        let mut encoded_character = [0u16; 2];
+        let encoded_character = character.encode_utf16(&mut encoded_character);
+        if name_length + encoded_character.len() >= YUMEDISK_FRIENDLY_NAME_MAX_CHARS {
+            break;
+        }
+        friendly_name[name_length..name_length + encoded_character.len()]
+            .copy_from_slice(encoded_character);
+        name_length += encoded_character.len();
+    }
+
     appkernel::AkDiskParams {
         target_id: disk_config.target_id,
         sector_size: disk_config.sector_size,
@@ -96,12 +110,15 @@ pub(crate) fn build_ak_disk_params(disk_config: &DiskConfig) -> appkernel::AkDis
         write_worker_count: disk_config.write_worker_count,
         ack_batch_max_ranges: disk_config.ack_batch_max_ranges,
         read_only: u32::from(disk_config.read_only),
+        friendly_name,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::build_ak_disk_params;
     use super::validate_disk_config;
+    use crate::appkernel::YUMEDISK_FRIENDLY_NAME_MAX_CHARS;
     use crate::types::DiskConfig;
 
     #[test]
@@ -118,6 +135,7 @@ mod tests {
         assert_eq!(config.read_worker_count, 12);
         assert_eq!(config.write_worker_count, 12);
         assert_eq!(config.ack_batch_max_ranges, 96);
+        assert_eq!(config.friendly_name, "Zightch YumeDisk");
         assert!(validate_disk_config(&config).is_ok());
     }
 
@@ -141,5 +159,30 @@ mod tests {
         };
 
         assert!(validate_disk_config(&config).is_err());
+    }
+
+    #[test]
+    fn friendly_name_is_limited_to_the_protocol_buffer_without_splitting_utf16() {
+        let config = DiskConfig {
+            friendly_name: format!(
+                "{}{}",
+                "a".repeat(YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 2),
+                char::from_u32(0x10400).expect("test character should be valid")
+            ),
+            ..DiskConfig::default()
+        };
+
+        let params = build_ak_disk_params(&config);
+        assert_eq!(
+            params.friendly_name[YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1],
+            0
+        );
+        assert_eq!(
+            params.friendly_name[..YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1]
+                .iter()
+                .filter(|&&unit| unit != 0)
+                .count(),
+            YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 2
+        );
     }
 }

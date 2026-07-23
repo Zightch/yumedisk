@@ -7,6 +7,7 @@ pub const DEFAULT_WRITE_SLOT_BYTES: u32 = 1024 * 1024;
 pub const DEFAULT_READ_SPLIT_BYTES: u32 = 0;
 pub const DEFAULT_READ_WORKER_COUNT: u16 = 12;
 pub const DEFAULT_WRITE_WORKER_COUNT: u16 = 12;
+pub const DEFAULT_FRIENDLY_NAME: &str = "Zightch YumeDisk";
 pub const DEFAULT_ACK_BATCH_MAX_RANGES: u32 = DEFAULT_QUEUE_DEPTH;
 pub const EVENT_WAIT_POLL_MS: u32 = 100;
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u32 = 1000;
@@ -92,6 +93,7 @@ pub struct DiskConfig {
     pub write_worker_count: u16,
     pub ack_batch_max_ranges: u32,
     pub read_only: bool,
+    pub friendly_name: String,
 }
 
 impl Default for DiskConfig {
@@ -107,6 +109,7 @@ impl Default for DiskConfig {
             write_worker_count: DEFAULT_WRITE_WORKER_COUNT,
             ack_batch_max_ranges: DEFAULT_ACK_BATCH_MAX_RANGES,
             read_only: false,
+            friendly_name: DEFAULT_FRIENDLY_NAME.to_string(),
         }
     }
 }
