@@ -1,5 +1,6 @@
 #include "session.h"
 
+#include "..\device\friendly_name.h"
 #include "..\transport\runtime.h"
 #include "..\transport\transport.h"
 
@@ -344,6 +345,9 @@ ControlSessionCleanup(
     PCTRL_FILE_CONTEXT fileContext;
 
     fileContext = ControlGetFileContext(FileObject);
+
+    ControlFriendlyNameCancelAll(
+        ControlGetContext(WdfFileObjectGetDevice(FileObject)));
 
     if (fileContext->WatchdogTimer != NULL) {
         WdfTimerStop(fileContext->WatchdogTimer, TRUE);

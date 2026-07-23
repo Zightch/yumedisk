@@ -124,6 +124,7 @@
     <ClCompile Include="control\ioctl.c" />
     <ClCompile Include="core\memory.c" />
     <ClCompile Include="device\device.c" />
+    <ClCompile Include="device\friendly_name.c" />
     <ClCompile Include="driver\main.c" />
     <ClCompile Include="session\session.c" />
     <ClCompile Include="transport\runtime.c" />
@@ -135,6 +136,7 @@
     <ClInclude Include="core\defs.h" />
     <ClInclude Include="core\memory.h" />
     <ClInclude Include="device\device.h" />
+    <ClInclude Include="device\friendly_name.h" />
     <ClInclude Include="session\session.h" />
     <ClInclude Include="transport\runtime.h" />
     <ClInclude Include="transport\transport.h" />

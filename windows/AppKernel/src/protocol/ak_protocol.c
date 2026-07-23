@@ -870,6 +870,7 @@ AK_STATUS AkProtocolCreateDisk(
     payload->ReadSplitBytes = params->ReadSplitBytes;
     payload->SectorCount = params->DiskSizeBytes / params->SectorSize;
     payload->DiskSizeBytes = params->DiskSizeBytes;
+    (void)memset(payload->FriendlyName, 0, sizeof(payload->FriendlyName));
 
     status = AkProtocolSendShortCommand(file, &buffer);
     AkProtocolMessageRelease(&buffer);

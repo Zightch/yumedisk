@@ -2,6 +2,7 @@
 
 #include "..\session\session.h"
 #include "..\transport\transport.h"
+#include "..\device\friendly_name.h"
 
 typedef struct _CTRL_INPUT_MESSAGE {
     PUCHAR Buffer;
@@ -159,7 +160,8 @@ ControlProxyMessage(
     _In_ WDFREQUEST Request,
     _In_ PCTRL_INPUT_MESSAGE InputMessage,
     _In_ size_t OutputBufferLength,
-    _In_ UINT64 SessionId
+    _In_ UINT64 SessionId,
+    _Out_opt_ NTSTATUS* CommandStatus
 )
 {
     NTSTATUS status;
@@ -171,6 +173,10 @@ ControlProxyMessage(
     outputSize = 0;
     bytesReturned = 0;
 
+    if (CommandStatus != NULL) {
+        *CommandStatus = STATUS_UNSUCCESSFUL;
+    }
+
     status = ControlGetOutputBuffer(
         Request,
         OutputBufferLength,
@@ -178,6 +184,9 @@ ControlProxyMessage(
         &outputBuffer,
         &outputSize);
     if (!NT_SUCCESS(status)) {
+        if (CommandStatus != NULL) {
+            *CommandStatus = status;
+        }
         return status;
     }
 
@@ -191,6 +200,9 @@ ControlProxyMessage(
         InputMessage->RequestLength,
         InputMessage->Message->Header.Size,
         &bytesReturned);
+    if (CommandStatus != NULL) {
+        *CommandStatus = status;
+    }
     if (bytesReturned == 0) {
         bytesReturned = YUMEDISK_MESSAGE_BASE_SIZE;
     }
@@ -248,6 +260,27 @@ ControlValidateNotifyDataChangedRequest(
 {
     if (InputMessage->Message->Header.PayloadLength != 0 ||
         InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+ControlValidateCreateDiskRequest(
+    _In_ const CTRL_INPUT_MESSAGE* InputMessage
+)
+{
+    PYUMEDISK_CREATE_DISK request;
+
+    if (InputMessage->Message->Header.PayloadLength != sizeof(YUMEDISK_CREATE_DISK)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    request = (PYUMEDISK_CREATE_DISK)InputMessage->Message->Payload;
+    if (request->TargetId > YUMEDISK_MAX_USABLE_TARGET_ID ||
+        request->FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1u] != L'\0') {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -637,7 +670,24 @@ ControlEvtIoDeviceControl(
     case YumeDiskCommandNotifyDataChanged:
     case YumeDiskCommandRemoveDisk:
     case YumeDiskCommandRemoveAllDisks:
-        if (command == YumeDiskCommandNotifyDataChanged) {
+    {
+        PCTRL_DEVICE_CONTEXT deviceContext;
+        NTSTATUS commandStatus;
+
+        deviceContext = ControlGetContext(WdfFileObjectGetDevice(fileObject));
+        commandStatus = STATUS_UNSUCCESSFUL;
+        if (command == YumeDiskCommandCreateDisk) {
+            status = ControlValidateCreateDiskRequest(&inputMessage);
+            if (!NT_SUCCESS(status)) {
+                ControlSessionRelease(sessionContext);
+                WdfRequestComplete(Request, status);
+                return;
+            }
+
+            ControlFriendlyNamePrepare(
+                deviceContext,
+                (PYUMEDISK_CREATE_DISK)inputMessage.Message->Payload);
+        } else if (command == YumeDiskCommandNotifyDataChanged) {
             status = ControlValidateNotifyDataChangedRequest(&inputMessage);
             if (!NT_SUCCESS(status)) {
                 ControlSessionRelease(sessionContext);
@@ -646,12 +696,33 @@ ControlEvtIoDeviceControl(
             }
         }
 
-        status = ControlProxyMessage(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
+        if (command == YumeDiskCommandRemoveDisk) {
+            ControlFriendlyNameCancelTarget(
+                deviceContext,
+                inputMessage.Message->Header.TargetId);
+        } else if (command == YumeDiskCommandRemoveAllDisks) {
+            ControlFriendlyNameCancelAll(
+                deviceContext);
+        }
+
+        status = ControlProxyMessage(
+            sessionContext,
+            Request,
+            &inputMessage,
+            OutputBufferLength,
+            sessionId,
+            &commandStatus);
+        if (command == YumeDiskCommandCreateDisk && !NT_SUCCESS(commandStatus)) {
+            ControlFriendlyNameCancelTarget(
+                deviceContext,
+                inputMessage.Message->Header.TargetId);
+        }
         if (!NT_SUCCESS(status)) {
             WdfRequestComplete(Request, status);
         }
         ControlSessionRelease(sessionContext);
         return;
+    }
     case YumeDiskCommandWriteAckBatch:
         status = ControlValidateWriteAckBatchPayload(
             inputMessage.Message->Payload,
@@ -662,7 +733,7 @@ ControlEvtIoDeviceControl(
             return;
         }
 
-        status = ControlProxyMessage(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
+        status = ControlProxyMessage(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId, NULL);
         if (!NT_SUCCESS(status)) {
             WdfRequestComplete(Request, status);
         }
@@ -678,7 +749,7 @@ ControlEvtIoDeviceControl(
             return;
         }
 
-        status = ControlProxyMessage(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
+        status = ControlProxyMessage(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId, NULL);
         if (!NT_SUCCESS(status)) {
             WdfRequestComplete(Request, status);
         }

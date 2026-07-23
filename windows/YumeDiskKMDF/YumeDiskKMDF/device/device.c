@@ -1,8 +1,27 @@
 #include "device.h"
 
+#include "friendly_name.h"
+
 #include "..\control\file.h"
 #include "..\control\ioctl.h"
 #include "..\session\session.h"
+
+static
+EVT_WDF_OBJECT_CONTEXT_CLEANUP
+ControlEvtDeviceCleanup;
+
+static
+VOID
+ControlEvtDeviceCleanup(
+    _In_ WDFOBJECT Object
+)
+{
+    PCTRL_DEVICE_CONTEXT context;
+
+    context = ControlGetContext((WDFDEVICE)Object);
+    ControlFriendlyNameUnregister(context);
+    ControlFriendlyNameCancelAll(context);
+}
 
 NTSTATUS
 ControlAddDevice(
@@ -33,6 +52,8 @@ ControlAddDevice(
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, CTRL_DEVICE_CONTEXT);
     attributes.SynchronizationScope = WdfSynchronizationScopeNone;
+    attributes.EvtCleanupCallback = ControlEvtDeviceCleanup;
+    attributes.ExecutionLevel = WdfExecutionLevelPassive;
 
     status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
     if (!NT_SUCCESS(status)) {
@@ -47,6 +68,16 @@ ControlAddDevice(
     status = WdfSpinLockCreate(&attributes, &context->OpenLock);
     if (!NT_SUCCESS(status)) {
         return status;
+    }
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfSpinLockCreate(&attributes, &context->FriendlyNameLock);
+    if (NT_SUCCESS(status)) {
+        ControlFriendlyNameInitialize(context);
+        (void)ControlFriendlyNameRegister(context, WdfDriverWdmGetDriverObject(Driver));
+    } else {
+        context->FriendlyNameLock = NULL;
     }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchParallel);

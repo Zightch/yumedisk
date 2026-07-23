@@ -74,6 +74,9 @@
     <ClCompile Include="device\device.c">
       <Filter>Source Files\Device</Filter>
     </ClCompile>
+    <ClCompile Include="device\friendly_name.c">
+      <Filter>Source Files\Device</Filter>
+    </ClCompile>
     <ClCompile Include="driver\main.c">
       <Filter>Source Files\Driver</Filter>
     </ClCompile>
@@ -101,6 +104,9 @@
       <Filter>Header Files\Control</Filter>
     </ClInclude>
     <ClInclude Include="device\device.h">
+      <Filter>Header Files\Device</Filter>
+    </ClInclude>
+    <ClInclude Include="device\friendly_name.h">
       <Filter>Header Files\Device</Filter>
     </ClInclude>
   </ItemGroup>
