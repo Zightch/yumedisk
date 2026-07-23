@@ -42,5 +42,6 @@ pub(super) fn query_runtime_rescan_state(state: &ClientState) -> RuntimeRescanSt
     let snapshot = runtime_rescan::query_runtime_rescan_state(state);
     RuntimeRescanStateResponse {
         running: snapshot.running,
+        last_completed_run_id: snapshot.last_completed_run_id,
     }
 }

@@ -47,6 +47,7 @@ export interface HomeDiskListSnapshot {
 
 export interface RuntimeRescanState {
   running: boolean;
+  lastCompletedRunId: number;
 }
 
 export interface RuntimeRescanStartResponse {
@@ -57,6 +58,7 @@ export interface RuntimeRescanStartResponse {
 export type RuntimeRescanPhase = "started" | "finished" | "failed";
 
 export interface RuntimeRescanLifecycleEvent {
+  runId: number;
   phase: RuntimeRescanPhase;
   errorText: string | null;
 }

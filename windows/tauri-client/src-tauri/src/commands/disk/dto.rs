@@ -22,6 +22,7 @@ pub struct QueryManagedDisksResponse {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeRescanStateResponse {
     pub running: bool,
+    pub last_completed_run_id: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]

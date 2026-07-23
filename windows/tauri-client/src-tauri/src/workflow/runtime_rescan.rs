@@ -25,6 +25,7 @@ const RUNTIME_RESCAN_SETTLE_MAX_ROUNDS: usize = 3;
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeRescanStateSnapshot {
     pub running: bool,
+    pub last_completed_run_id: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,6 +46,7 @@ pub enum RuntimeRescanPhase {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeRescanLifecycleEvent {
+    pub run_id: u64,
     pub phase: RuntimeRescanPhase,
     pub error_text: Option<String>,
 }
@@ -52,6 +54,7 @@ pub struct RuntimeRescanLifecycleEvent {
 pub fn query_runtime_rescan_state(state: &ClientState) -> RuntimeRescanStateSnapshot {
     RuntimeRescanStateSnapshot {
         running: state.is_runtime_rescan_running(),
+        last_completed_run_id: state.last_completed_runtime_rescan_run_id(),
     }
 }
 
@@ -76,24 +79,24 @@ pub fn start_runtime_rescan(app: AppHandle) -> Result<RuntimeRescanStartResult, 
         ));
     };
 
-    if !state.try_begin_runtime_rescan() {
-        return Ok(RuntimeRescanStartResult {
-            started: false,
-            running: true,
+    let (started, handle) = state.begin_or_join_runtime_rescan();
+
+    if started {
+        emit_runtime_rescan_state(&app, handle.run_id(), RuntimeRescanPhase::Started, None);
+
+        let worker_app = app.clone();
+        let worker_handle = handle.clone();
+        thread::spawn(move || {
+            let result = execute_runtime_rescan(&worker_app);
+            finish_runtime_rescan(&worker_app, &worker_handle, result);
         });
     }
 
-    emit_runtime_rescan_state(&app, RuntimeRescanPhase::Started, None);
-
-    let worker_app = app.clone();
-    thread::spawn(move || {
-        let result = execute_runtime_rescan(&worker_app);
-        finish_runtime_rescan(&worker_app, result);
-    });
+    state.wait_for_runtime_rescan(&handle)?;
 
     Ok(RuntimeRescanStartResult {
-        started: true,
-        running: true,
+        started,
+        running: false,
     })
 }
 
@@ -208,21 +211,26 @@ fn execute_runtime_rescan(app: &AppHandle) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn finish_runtime_rescan(app: &AppHandle, result: Result<(), ApiError>) {
+fn finish_runtime_rescan(
+    app: &AppHandle,
+    handle: &crate::state::client_state::RuntimeRescanJoinHandle,
+    result: Result<(), ApiError>,
+) {
     let Some(state) = app.try_state::<ClientState>() else {
         return;
     };
 
-    state.finish_runtime_rescan();
+    let phase = match &result {
+        Ok(()) => RuntimeRescanPhase::Finished,
+        Err(_) => RuntimeRescanPhase::Failed,
+    };
+    let error_text = result
+        .as_ref()
+        .err()
+        .map(|error| resolve_api_error_text(error.clone()));
+    state.finish_runtime_rescan(handle, result);
 
-    match result {
-        Ok(()) => emit_runtime_rescan_state(app, RuntimeRescanPhase::Finished, None),
-        Err(error) => emit_runtime_rescan_state(
-            app,
-            RuntimeRescanPhase::Failed,
-            Some(resolve_api_error_text(error)),
-        ),
-    }
+    emit_runtime_rescan_state(app, handle.run_id(), phase, error_text);
 }
 
 fn emit_runtime_disks_changed(app: &AppHandle) {
@@ -240,12 +248,17 @@ fn emit_app_session_runtime_event(
 
 fn emit_runtime_rescan_state(
     app: &AppHandle,
+    run_id: u64,
     phase: RuntimeRescanPhase,
     error_text: Option<String>,
 ) {
     let _ = app.emit(
         RUNTIME_RESCAN_STATE_CHANGED_EVENT,
-        RuntimeRescanLifecycleEvent { phase, error_text },
+        RuntimeRescanLifecycleEvent {
+            run_id,
+            phase,
+            error_text,
+        },
     );
 }
 

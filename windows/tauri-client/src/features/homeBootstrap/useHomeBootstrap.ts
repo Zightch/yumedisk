@@ -55,10 +55,7 @@ export function useHomeBootstrap() {
   let stopRuntimeRescanListener: (() => void) | null = null;
   let mainWindowReadyNotified = false;
   let appSessionReadyNotified = false;
-  let rescanWaiters: Array<{
-    resolve: () => void;
-    reject: (error: Error) => void;
-  }> = [];
+  let lastCompletedRescanRunId = 0;
   let homeDiskListRequestSeq = 0;
   let latestAppliedHomeDiskListSeq = 0;
   let backgroundRefreshInFlight = false;
@@ -135,21 +132,21 @@ export function useHomeBootstrap() {
     }
   }
 
-  async function handleRescanRuntimeDisks(
-    options: { awaitCompletion?: boolean } = {},
-  ): Promise<HomeDiskListSnapshot | null> {
+  async function syncRuntimeRescanState(): Promise<void> {
+    const snapshot = await queryRuntimeRescanState();
+    lastCompletedRescanRunId = Math.max(
+      lastCompletedRescanRunId,
+      snapshot.lastCompletedRunId,
+    );
+    rescanLoading.value = snapshot.running;
+  }
+
+  async function handleRescanRuntimeDisks(): Promise<HomeDiskListSnapshot | null> {
     errorText.value = null;
 
     try {
       await rescanRuntimeDisks();
-      const rescanState = await queryRuntimeRescanState();
-      rescanLoading.value = rescanState.running;
-
-      if (options.awaitCompletion !== false && rescanState.running) {
-        await waitForActiveRescan();
-        const settledState = await queryRuntimeRescanState();
-        rescanLoading.value = settledState.running;
-      }
+      await syncRuntimeRescanState();
 
       return loadHomeDiskList({
         showLoading: false,
@@ -157,6 +154,11 @@ export function useHomeBootstrap() {
       });
     } catch (error) {
       errorText.value = getErrorMessage(error);
+      try {
+        await syncRuntimeRescanState();
+      } catch {
+        rescanLoading.value = false;
+      }
       return null;
     }
   }
@@ -213,33 +215,24 @@ export function useHomeBootstrap() {
     return errorTextValue ?? "重扫磁盘运行态失败";
   }
 
-  function settleRescanWaiters(errorTextValue: string | null = null) {
-    const waiters = rescanWaiters;
-    rescanWaiters = [];
-
-    if (errorTextValue === null) {
-      waiters.forEach((waiter) => waiter.resolve());
-      return;
-    }
-
-    waiters.forEach((waiter) => waiter.reject(new Error(errorTextValue)));
-  }
-
   function handleRuntimeRescanLifecycleEvent(payload: RuntimeRescanLifecycleEvent) {
     if (payload.phase === "started") {
+      if (payload.runId <= lastCompletedRescanRunId) {
+        return;
+      }
       rescanLoading.value = true;
       return;
     }
 
+    lastCompletedRescanRunId = Math.max(
+      lastCompletedRescanRunId,
+      payload.runId,
+    );
     rescanLoading.value = false;
 
     if (payload.phase === "failed") {
       errorText.value = resolveRescanFailureText(payload.errorText);
-      settleRescanWaiters(errorText.value);
-      return;
     }
-
-    settleRescanWaiters();
   }
 
   function handleAppSessionRuntimeEvent(payload: AppSessionRuntimeEvent) {
@@ -247,16 +240,6 @@ export function useHomeBootstrap() {
     appSessionPhase.value = payload.phase;
     appSessionStatusText.value = payload.statusText;
     diskDisplayPhase.value = "startup";
-  }
-
-  function waitForActiveRescan(): Promise<void> {
-    if (!rescanLoading.value) {
-      return Promise.resolve();
-    }
-
-    return new Promise<void>((resolve, reject) => {
-      rescanWaiters.push({ resolve, reject });
-    });
   }
 
   async function ensureMainWindowReady(): Promise<void> {
@@ -377,8 +360,7 @@ export function useHomeBootstrap() {
           handleRuntimeRescanLifecycleEvent(event.payload);
         },
       );
-      const snapshot = await queryRuntimeRescanState();
-      rescanLoading.value = snapshot.running;
+      await syncRuntimeRescanState();
       await bootstrapHomePage();
     })();
   });
@@ -390,7 +372,6 @@ export function useHomeBootstrap() {
     stopAppSessionRuntimeListener = null;
     stopRuntimeRescanListener?.();
     stopRuntimeRescanListener = null;
-    settleRescanWaiters("页面已关闭");
   });
 
   return {
