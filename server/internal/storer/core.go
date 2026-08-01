@@ -23,6 +23,10 @@ type Core struct {
 
 	dataChangedMu       sync.RWMutex
 	dataChangedNotifier DataChangedNotifier
+	dataChangedWake     chan struct{}
+	dataChangedStop     chan struct{}
+	dataChangedOnce     sync.Once
+	dataChangedWG       sync.WaitGroup
 }
 
 func NewCore(cfg config.StorerConfig) (*Core, error) {
@@ -59,10 +63,14 @@ func NewCore(cfg config.StorerConfig) (*Core, error) {
 	}
 
 	core := &Core{
-		backendID: backendID,
-		storage:   storage,
-		exports:   exports,
+		backendID:       backendID,
+		storage:         storage,
+		exports:         exports,
+		dataChangedWake: make(chan struct{}, 1),
+		dataChangedStop: make(chan struct{}),
 	}
+	core.dataChangedWG.Add(1)
+	go core.runDataChangedWorker()
 	if _, ok := exports[ExportIDRO]; ok {
 		exports[ExportIDRW].SessionService().SetWriteCommittedHook(func(session.Record) {
 			core.handleRWWriteCommitted()
@@ -75,6 +83,8 @@ func (c *Core) Close() error {
 	if c == nil || c.storage == nil {
 		return nil
 	}
+	c.dataChangedOnce.Do(func() { close(c.dataChangedStop) })
+	c.dataChangedWG.Wait()
 	return c.storage.Close()
 }
 
@@ -106,6 +116,25 @@ func (c *Core) Export(id ExportID) (*Export, bool) {
 }
 
 func (c *Core) handleRWWriteCommitted() {
+	select {
+	case c.dataChangedWake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Core) runDataChangedWorker() {
+	defer c.dataChangedWG.Done()
+	for {
+		select {
+		case <-c.dataChangedWake:
+			c.emitDataChanged()
+		case <-c.dataChangedStop:
+			return
+		}
+	}
+}
+
+func (c *Core) emitDataChanged() {
 	roExport, ok := c.exports[ExportIDRO]
 	if !ok {
 		return

@@ -48,6 +48,26 @@ type blockingHandler struct {
 	heartbeatOnce   sync.Once
 }
 
+type pipelineHandler struct {
+	dataSeen       chan struct{}
+	dataCount      atomic.Int32
+	secondSeenOnce sync.Once
+}
+
+func (h *pipelineHandler) HandlePayload(payload []byte) ([]byte, error) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return nil, err
+	}
+	if header.OpCode != proto.OpReadAt {
+		return nil, errors.New("unexpected test payload")
+	}
+	if h.dataCount.Add(1) == 2 {
+		h.secondSeenOnce.Do(func() { close(h.dataSeen) })
+	}
+	return buildPayload(proto.OpReadAt, proto.FlagResponse, header.SessionID, nil), nil
+}
+
 func (h *blockingHandler) HandlePayload(payload []byte) ([]byte, error) {
 	header, err := proto.ParseHeader(payload)
 	if err != nil {
@@ -245,6 +265,54 @@ func TestPriorityWriterPrioritizesUrgentAfterCurrentFrame(t *testing.T) {
 	}
 }
 
+func TestPriorityWriterKeepsHeartbeatSlotWhenUrgentQueueIsFull(t *testing.T) {
+	t.Parallel()
+
+	conn := newScriptedConn(true)
+	defer conn.Close()
+
+	writer := NewPriorityWriter(conn)
+	defer writer.Close()
+
+	if err := writer.WritePayload([]byte("normal-one")); err != nil {
+		t.Fatalf("enqueue first normal frame: %v", err)
+	}
+	conn.waitFirstFrameStarted(t)
+
+	for index := 0; index < urgentQueueCapacity; index++ {
+		if err := writer.WriteUrgentControl(buildPayload(proto.OpAuthStart, 0, 0, nil)); err != nil {
+			t.Fatalf("enqueue urgent frame %d: %v", index, err)
+		}
+	}
+
+	heartbeatDone := make(chan error, 1)
+	go func() {
+		heartbeatDone <- writer.WriteUrgentControl(buildPayload(proto.OpConnHeartbeat, 0, 0, nil))
+	}()
+	select {
+	case err := <-heartbeatDone:
+		if err != nil {
+			t.Fatalf("enqueue heartbeat: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		conn.Close()
+		t.Fatal("heartbeat enqueue was blocked by a full urgent queue")
+	}
+
+	conn.releaseFirstFrame()
+	if first := conn.readWrittenPayload(t); string(first) != "normal-one" {
+		t.Fatalf("unexpected first frame: %q", string(first))
+	}
+	second := conn.readWrittenPayload(t)
+	secondHeader, err := proto.ParseHeader(second)
+	if err != nil {
+		t.Fatalf("parse heartbeat frame: %v", err)
+	}
+	if secondHeader.OpCode != proto.OpConnHeartbeat {
+		t.Fatalf("heartbeat did not precede queued urgent controls: %+v", secondHeader)
+	}
+}
+
 func TestRuntimePrioritizesControlResponsesOverQueuedNormalWrites(t *testing.T) {
 	t.Parallel()
 
@@ -349,6 +417,52 @@ func TestRuntimeDoesNotStarveHeartbeatBehindBlockedDataHandler(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("runtime did not stop after test completion")
+	}
+}
+
+func TestRuntimeAcceptsNextDataFrameWhilePreviousResponseIsBlocked(t *testing.T) {
+	conn := newScriptedConn(true)
+	defer conn.Close()
+
+	handler := &pipelineHandler{dataSeen: make(chan struct{})}
+	runtime := NewRuntime(conn, handler)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{1}))
+	conn.waitFirstFrameStarted(t)
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{2}))
+
+	select {
+	case <-handler.dataSeen:
+	case <-time.After(200 * time.Millisecond):
+		conn.releaseFirstFrame()
+		conn.Close()
+		<-done
+		t.Fatal("second data frame was blocked behind the first physical response")
+	}
+
+	conn.releaseFirstFrame()
+	first := conn.readWrittenPayload(t)
+	second := conn.readWrittenPayload(t)
+	for _, payload := range [][]byte{first, second} {
+		header, err := proto.ParseHeader(payload)
+		if err != nil {
+			t.Fatalf("parse response: %v", err)
+		}
+		if header.OpCode != proto.OpReadAt || header.Flags != proto.FlagResponse {
+			t.Fatalf("unexpected response header: %+v", header)
+		}
+	}
+
+	conn.Close()
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, ErrConnectionClosed) {
+			t.Fatalf("runtime returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not stop after pipeline test")
 	}
 }
 

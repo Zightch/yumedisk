@@ -154,6 +154,81 @@ func TestLinkRuntimeForwardsSessionCloseNotice(t *testing.T) {
 	<-done
 }
 
+func TestLinkRuntimeReadsResponsesWhileNoticeHandlerIsBlocked(t *testing.T) {
+	t.Parallel()
+
+	registry := NewRegistry()
+	closeHandler := &blockingRouteCloseHandler{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	registry.SetCloseHandler(closeHandler)
+
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	runtime := newLinkRuntime(13, serverConn, registry, "expected-token", time.Hour, time.Hour)
+	done := make(chan error, 1)
+	go func() {
+		done <- runtime.Serve(context.Background())
+	}()
+
+	registerAndExpectStatus(t, clientConn, "expected-token", "DISK000000000001", proto.StatusOK)
+
+	heartbeat := make([]byte, proto.HeaderSize+proto.LinkHeartbeatBodySize)
+	proto.EncodeHeader(proto.Header{
+		ProtocolVersion: proto.ProtocolVersion,
+		HeaderLen:       proto.HeaderSize,
+		OpCode:          proto.OpLinkHeartbeat,
+		RequestID:       1,
+	}, heartbeat)
+	copy(heartbeat[proto.HeaderSize:], proto.BuildLinkHeartbeatBody(1))
+	roundTripDone := make(chan error, 1)
+	go func() {
+		_, err := runtime.connection.roundTripUrgentControlWithTimeout(heartbeat, time.Second)
+		roundTripDone <- err
+	}()
+
+	buffer := make([]byte, transport.MaxPayloadSize)
+	request, err := transport.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read heartbeat request: %v", err)
+	}
+	requestHeader, err := proto.ParseHeader(request)
+	if err != nil {
+		t.Fatalf("parse heartbeat request: %v", err)
+	}
+
+	closeBody := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonGatewayShutdown)
+	if err := transport.WriteFrame(clientConn, proto.BuildNotice(proto.OpSessionCloseNotice, 99, closeBody)); err != nil {
+		t.Fatalf("write close notice: %v", err)
+	}
+	select {
+	case <-closeHandler.entered:
+	case <-time.After(time.Second):
+		t.Fatal("notice handler did not start")
+	}
+
+	if err := transport.WriteFrame(clientConn, proto.BuildSuccessResponse(requestHeader, proto.BuildLinkHeartbeatBody(1))); err != nil {
+		t.Fatalf("write heartbeat response: %v", err)
+	}
+	select {
+	case err := <-roundTripDone:
+		if err != nil {
+			t.Fatalf("heartbeat round trip failed while notice was blocked: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		close(closeHandler.release)
+		t.Fatal("storer response was starved behind a blocked notice handler")
+	}
+
+	close(closeHandler.release)
+	_ = clientConn.Close()
+	_ = serverConn.Close()
+	<-done
+}
+
 func registerAndExpectStatus(t *testing.T, conn net.Conn, gatewayToken string, diskID string, want uint16) {
 	t.Helper()
 
@@ -196,6 +271,20 @@ func mustParseStorerHeader(t *testing.T, payload []byte) proto.Header {
 
 type routeCloseRecorder struct {
 	events chan routeCloseEvent
+}
+
+type blockingRouteCloseHandler struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *blockingRouteCloseHandler) NotifyRouteSessionClosed(uint64, uint64, []byte) {
+	select {
+	case <-h.entered:
+	default:
+		close(h.entered)
+	}
+	<-h.release
 }
 
 type routeCloseEvent struct {

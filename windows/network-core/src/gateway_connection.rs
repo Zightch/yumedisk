@@ -49,6 +49,7 @@ const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(150);
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const NOTICE_QUEUE_CAPACITY: usize = 32;
 
 // GatewayConnection is the business-level connection that multiplexes requests,
 // responses, and notices on top of one framed transport session.
@@ -510,11 +511,28 @@ impl GatewayConnection {
         }
 
         let connection = Arc::clone(self);
+        let (notice_tx, notice_rx) = mpsc::sync_channel(NOTICE_QUEUE_CAPACITY);
+        let notice_connection = Arc::clone(self);
+        thread::spawn(move || {
+            while let Ok(payload) = notice_rx.recv() {
+                if let Err(error) = notice_connection.dispatch_response(payload) {
+                    notice_connection.handle_disconnect(error);
+                    return;
+                }
+            }
+        });
+
         thread::spawn(move || {
             loop {
                 match connection.transport.recv_payload() {
                     Ok(payload) => {
-                        if let Err(error) = connection.dispatch_response(payload) {
+                        if is_notice_payload(&payload) {
+                            if notice_tx.try_send(payload).is_err() {
+                                connection
+                                    .handle_disconnect(NetworkClientError::SessionUnavailable);
+                                return;
+                            }
+                        } else if let Err(error) = connection.dispatch_response(payload) {
                             connection.handle_disconnect(error);
                             return;
                         }
@@ -581,12 +599,12 @@ impl GatewayConnection {
             let notice = SessionCloseNotice::decode_notice(&payload)
                 .map_err(NetworkClientError::Protocol)?;
             self.clear_session(notice.session_id);
-            if let Some(handler) = self
+            let handler = self
                 .session_notice_handler
                 .lock()
                 .expect("session_notice_handler poisoned")
-                .as_ref()
-            {
+                .clone();
+            if let Some(handler) = handler {
                 handler(notice);
             }
             return Ok(());
@@ -594,12 +612,12 @@ impl GatewayConnection {
         if header.op_code == ClientOperationCode::SessionDataChangedNotice {
             let notice = SessionDataChangedNotice::decode_notice(&payload)
                 .map_err(NetworkClientError::Protocol)?;
-            if let Some(handler) = self
+            let handler = self
                 .session_data_changed_handler
                 .lock()
                 .expect("session_data_changed_handler poisoned")
-                .as_ref()
-            {
+                .clone();
+            if let Some(handler) = handler {
                 handler(notice);
             }
             return Ok(());
@@ -711,6 +729,12 @@ fn complete_tls_handshake(
 
 fn tls_handshake_timeout_error() -> NetworkClientError {
     NetworkClientError::Transport("tls-handshake-timeout".to_string())
+}
+
+fn is_notice_payload(payload: &[u8]) -> bool {
+    parse_header(payload)
+        .map(|header| header.is_notice())
+        .unwrap_or(false)
 }
 
 fn map_transport_error(error: TransportError) -> NetworkClientError {

@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"sync"
+
+	"yumedisk/server/internal/proto"
 )
 
 const (
@@ -14,6 +16,10 @@ const (
 	// transport packet.
 	MaxPayloadSize = 65536
 	MinPayloadSize = 1
+
+	heartbeatLaneCapacity = 8
+	lifecycleLaneCapacity = 16
+	dataPipelineCapacity  = 1
 )
 
 var (
@@ -30,20 +36,35 @@ type Runtime struct {
 	conn    net.Conn
 	handler Handler
 
-	mu     sync.RWMutex
-	writer *PriorityWriter
+	mu       sync.RWMutex
+	writer   *PriorityWriter
+	done     chan struct{}
+	stopOnce sync.Once
+	errMu    sync.Mutex
+	err      error
+
+	barrierMu     sync.Mutex
+	closeBarriers map[uint64]chan struct{}
 }
 
 func NewRuntime(conn net.Conn, handler Handler) *Runtime {
 	return &Runtime{
-		conn:    conn,
-		handler: handler,
-		writer:  NewPriorityWriter(conn),
+		conn:          conn,
+		handler:       handler,
+		writer:        NewPriorityWriter(conn),
+		done:          make(chan struct{}),
+		closeBarriers: make(map[uint64]chan struct{}),
 	}
 }
 
 func (r *Runtime) Run() error {
-	defer r.writer.Close()
+	heartbeats := make(chan []byte, heartbeatLaneCapacity)
+	lifecycle := make(chan []byte, lifecycleLaneCapacity)
+	data := make(chan []byte, dataPipelineCapacity)
+
+	go r.runLane(heartbeats)
+	go r.runLifecycleLane(lifecycle)
+	go r.runDataLane(data)
 
 	buffer := make([]byte, MaxPayloadSize)
 
@@ -54,39 +75,43 @@ func (r *Runtime) Run() error {
 		}
 		payload, err := ReadFrameInto(conn, buffer)
 		if err != nil {
+			if r.isStopped() {
+				return r.terminalError()
+			}
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
-				return nil
+				r.stop(nil)
+				return r.terminalError()
 			}
+			r.stop(err)
 			return err
 		}
 
-		response, err := r.handler.HandlePayload(payload)
-		if err != nil {
-			return err
+		frame := append([]byte(nil), payload...)
+		if sessionID, ok := sessionCloseID(frame); ok {
+			r.beginSessionClose(sessionID)
 		}
-		if response == nil {
-			continue
+		lane := classifyFrame(frame)
+		var target chan []byte
+		switch lane {
+		case frameLaneHeartbeat:
+			target = heartbeats
+		case frameLaneData:
+			target = data
+		default:
+			target = lifecycle
 		}
 
-		if err := r.writer.WriteResponsePayload(response); err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-			return err
+		select {
+		case target <- frame:
+		case <-r.done:
+			return r.terminalError()
 		}
 	}
 }
 
 func (r *Runtime) Close() error {
-	r.mu.Lock()
-	conn := r.conn
-	r.conn = nil
-	r.mu.Unlock()
-	r.writer.Close()
-	if conn == nil {
-		return nil
-	}
-	return conn.Close()
+	r.stop(nil)
+	return nil
 }
 
 func (r *Runtime) WritePayload(payload []byte) error {
@@ -108,6 +133,189 @@ func (r *Runtime) currentConn() net.Conn {
 	conn := r.conn
 	r.mu.RUnlock()
 	return conn
+}
+
+type frameLane uint8
+
+const (
+	frameLaneLifecycle frameLane = iota
+	frameLaneHeartbeat
+	frameLaneData
+)
+
+func classifyFrame(payload []byte) frameLane {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return frameLaneLifecycle
+	}
+
+	switch header.OpCode {
+	case proto.OpConnHeartbeat, proto.OpLinkHeartbeat:
+		return frameLaneHeartbeat
+	case proto.OpReadAt, proto.OpWriteAt:
+		return frameLaneData
+	default:
+		return frameLaneLifecycle
+	}
+}
+
+func (r *Runtime) runLane(payloads <-chan []byte) {
+	for {
+		select {
+		case <-r.done:
+			return
+		case payload := <-payloads:
+			response, err := r.handler.HandlePayload(payload)
+			if err != nil {
+				r.stop(err)
+				return
+			}
+			if response == nil {
+				continue
+			}
+			if err := r.writer.WriteResponsePayload(response); err != nil {
+				r.stop(err)
+				return
+			}
+		}
+	}
+}
+
+func (r *Runtime) runLifecycleLane(payloads <-chan []byte) {
+	for {
+		select {
+		case <-r.done:
+			return
+		case payload := <-payloads:
+			sessionID, isClose := sessionCloseID(payload)
+			response, err := r.handler.HandlePayload(payload)
+			if err != nil {
+				r.stop(err)
+				return
+			}
+			if response != nil {
+				if err := r.writer.WriteResponsePayload(response); err != nil {
+					r.stop(err)
+					return
+				}
+			}
+			if isClose {
+				r.finishSessionClose(sessionID)
+			}
+		}
+	}
+}
+
+func (r *Runtime) runDataLane(payloads <-chan []byte) {
+	for {
+		select {
+		case <-r.done:
+			return
+		case payload := <-payloads:
+			if sessionID, ok := dataSessionID(payload); ok {
+				if barrier := r.sessionCloseBarrier(sessionID); barrier != nil {
+					select {
+					case <-barrier:
+					case <-r.done:
+						return
+					}
+				}
+			}
+			response, err := r.handler.HandlePayload(payload)
+			if err != nil {
+				r.stop(err)
+				return
+			}
+			if response == nil {
+				continue
+			}
+			if err := r.writer.WriteResponsePayload(response); err != nil {
+				r.stop(err)
+				return
+			}
+		}
+	}
+}
+
+func sessionCloseID(payload []byte) (uint64, bool) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil || header.OpCode != proto.OpSessionCloseNotice || header.Flags != proto.FlagNotice {
+		return 0, false
+	}
+	return header.SessionID, header.SessionID != 0
+}
+
+func dataSessionID(payload []byte) (uint64, bool) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil || (header.OpCode != proto.OpReadAt && header.OpCode != proto.OpWriteAt) {
+		return 0, false
+	}
+	return header.SessionID, header.SessionID != 0
+}
+
+func (r *Runtime) beginSessionClose(sessionID uint64) {
+	r.barrierMu.Lock()
+	if _, ok := r.closeBarriers[sessionID]; !ok {
+		r.closeBarriers[sessionID] = make(chan struct{})
+	}
+	r.barrierMu.Unlock()
+}
+
+func (r *Runtime) sessionCloseBarrier(sessionID uint64) <-chan struct{} {
+	r.barrierMu.Lock()
+	barrier := r.closeBarriers[sessionID]
+	r.barrierMu.Unlock()
+	return barrier
+}
+
+func (r *Runtime) finishSessionClose(sessionID uint64) {
+	r.barrierMu.Lock()
+	barrier, ok := r.closeBarriers[sessionID]
+	if ok {
+		delete(r.closeBarriers, sessionID)
+	}
+	r.barrierMu.Unlock()
+	if ok {
+		close(barrier)
+	}
+}
+
+func (r *Runtime) isStopped() bool {
+	select {
+	case <-r.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *Runtime) stop(err error) {
+	if err != nil {
+		r.errMu.Lock()
+		if r.err == nil {
+			r.err = err
+		}
+		r.errMu.Unlock()
+	}
+
+	r.stopOnce.Do(func() {
+		close(r.done)
+		r.mu.Lock()
+		conn := r.conn
+		r.conn = nil
+		r.mu.Unlock()
+		r.writer.Close()
+		if conn != nil {
+			_ = conn.Close()
+		}
+	})
+}
+
+func (r *Runtime) terminalError() error {
+	r.errMu.Lock()
+	err := r.err
+	r.errMu.Unlock()
+	return err
 }
 
 func ReadFrameInto(r io.Reader, buffer []byte) ([]byte, error) {

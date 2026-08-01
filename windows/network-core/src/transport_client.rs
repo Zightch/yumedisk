@@ -26,6 +26,7 @@ pub const MIN_FRAME_PAYLOAD_BYTES: usize = 1;
 pub const MAX_FRAME_PAYLOAD_BYTES: usize = 65_536;
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
 const URGENT_QUEUE_CAPACITY: usize = 16;
+const HEARTBEAT_QUEUE_CAPACITY: usize = 4;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_POLL_TIMEOUT: Duration = Duration::from_millis(10);
 
@@ -82,6 +83,7 @@ struct WriterQueues {
 
 #[derive(Debug, Default)]
 struct WriterQueueState {
+    heartbeat: VecDeque<Vec<u8>>,
     urgent: VecDeque<Vec<u8>>,
     normal: VecDeque<Vec<u8>>,
     closed: bool,
@@ -91,6 +93,7 @@ struct WriterQueueState {
 enum QueuePriority {
     Urgent,
     Normal,
+    Heartbeat,
 }
 
 #[derive(Debug)]
@@ -223,7 +226,12 @@ impl TransportClient {
     pub fn send_urgent_control(&self, payload: Vec<u8>) -> Result<(), TransportError> {
         validate_payload_size(payload.len())?;
         validate_urgent_control_payload(&payload)?;
-        self.enqueue_payload(QueuePriority::Urgent, payload)
+        let priority = if is_heartbeat_control_payload(&payload) {
+            QueuePriority::Heartbeat
+        } else {
+            QueuePriority::Urgent
+        };
+        self.enqueue_payload(priority, payload)
     }
 
     pub fn recv_payload(&self) -> Result<Vec<u8>, TransportError> {
@@ -356,7 +364,7 @@ fn spawn_io_loop(
         let mut decoder = FrameDecoder::default();
         let mut read_buffer = [0u8; 8192];
         loop {
-            while let Some(payload) = outgoing.try_recv_next() {
+            if let Some(payload) = outgoing.try_recv_next() {
                 if let Err(error) = write_frame(&mut stream, &payload) {
                     outgoing.close();
                     let _ = incoming_tx.send(Err(error));
@@ -448,15 +456,18 @@ impl WriterQueues {
             }
 
             let queue_len = match priority {
+                QueuePriority::Heartbeat => state.heartbeat.len(),
                 QueuePriority::Urgent => state.urgent.len(),
                 QueuePriority::Normal => state.normal.len(),
             };
             let capacity = match priority {
+                QueuePriority::Heartbeat => HEARTBEAT_QUEUE_CAPACITY,
                 QueuePriority::Urgent => URGENT_QUEUE_CAPACITY,
                 QueuePriority::Normal => OUTBOUND_QUEUE_CAPACITY,
             };
             if queue_len < capacity {
                 match priority {
+                    QueuePriority::Heartbeat => state.heartbeat.push_back(payload),
                     QueuePriority::Urgent => state.urgent.push_back(payload),
                     QueuePriority::Normal => state.normal.push_back(payload),
                 }
@@ -472,6 +483,10 @@ impl WriterQueues {
     fn recv_next(&self) -> Option<Vec<u8>> {
         let mut state = self.state.lock().expect("writer queue poisoned");
         loop {
+            if let Some(payload) = state.heartbeat.pop_front() {
+                self.ready.notify_all();
+                return Some(payload);
+            }
             if let Some(payload) = state.urgent.pop_front() {
                 self.ready.notify_all();
                 return Some(payload);
@@ -490,8 +505,9 @@ impl WriterQueues {
     fn try_recv_next(&self) -> Option<Vec<u8>> {
         let mut state = self.state.lock().expect("writer queue poisoned");
         let payload = state
-            .urgent
+            .heartbeat
             .pop_front()
+            .or_else(|| state.urgent.pop_front())
             .or_else(|| state.normal.pop_front());
         if payload.is_some() {
             self.ready.notify_all();
@@ -509,6 +525,7 @@ impl WriterQueues {
             return;
         }
         state.closed = true;
+        state.heartbeat.clear();
         state.urgent.clear();
         state.normal.clear();
         self.ready.notify_all();
@@ -529,6 +546,14 @@ fn validate_urgent_control_payload(payload: &[u8]) -> Result<(), TransportError>
             header.op_code, header.flags
         ),
     })
+}
+
+fn is_heartbeat_control_payload(payload: &[u8]) -> bool {
+    let Ok(header) = parse_header(payload) else {
+        return false;
+    };
+    matches!(header.op_code, ClientOperationCode::ConnHeartbeat)
+        && (header.flags == 0 || header.flags == FLAG_RESPONSE)
 }
 
 fn is_urgent_control_header(op_code: ClientOperationCode, flags: u8) -> bool {

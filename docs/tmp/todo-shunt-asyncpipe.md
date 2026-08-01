@@ -305,12 +305,19 @@ SessionService.Write
 
 ### 2.8 当前改动和测试状态
 
-当前工作区中已有两个用于暴露饥饿问题的测试改动：
+初始基线中的两个饥饿复现测试已与设计文档一起提交。第一阶段实现已经在此基础上落地，当前状态如下：
 
-- `windows/network-core/src/transport_client.rs`
-- `server/internal/transport/runtime_test.go`
+- Rust `TransportClient` 每轮最多发送一个完整 frame，然后重新获得 socket read 机会；heartbeat 另有保留发送槽。
+- Go `transport.Runtime` 已拆出 heartbeat、lifecycle 和 bounded data lane；data lane 当前固定为一个执行中加一个排队中。
+- Go `PriorityWriter` 已将队列准入与物理写完成解耦，并为 heartbeat 保留独立槽位；当前 frame 仍由唯一 writer 完整发送。
+- Go runtime 已加入 session close barrier，阻止 close 之后的数据请求越过生命周期边界。
+- gateway-storer reader 的 notice callback 已移入独立有界 worker；队列满时连接收束，避免 reader 无限等待。
+- storer RW 写完成后的 RO data-changed fanout 已改为单槽合并唤醒的异步 worker。
+- Rust GatewayConnection 的 notice callback 已移出 receive loop，response 配对不再等待 notice handler。
 
-生产代码尚未因为本 todo 文档发生修改。新增复现测试当前预期失败，用于证明旧串行结构确实存在问题。
+新增的确定性测试覆盖：阻塞数据 handler 时 heartbeat 仍被处理、前一个 response 物理写阻塞时第二个数据帧仍能进入流水线、满 urgent 队列时 heartbeat 仍可入队，以及 gateway-storer notice handler 阻塞时 heartbeat response 仍能完成。
+
+这一阶段仍未完成 whole parity、同一 session 的更细粒度读写顺序闸口、带宽验收和所有同步业务回调的取消语义，后续工作项继续按第 3 节推进。
 
 ### 2.9 Server 复用审计
 

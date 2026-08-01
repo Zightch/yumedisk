@@ -1,14 +1,14 @@
 package transport
 
 import (
-	"errors"
 	"net"
 	"sync"
 )
 
 const (
-	normalQueueCapacity = 64
-	urgentQueueCapacity = 16
+	normalQueueCapacity    = 64
+	urgentQueueCapacity    = 16
+	heartbeatQueueCapacity = 4
 )
 
 type writePriority uint8
@@ -16,21 +16,22 @@ type writePriority uint8
 const (
 	priorityNormal writePriority = iota
 	priorityUrgent
+	priorityHeartbeat
 )
 
 type writeRequest struct {
 	payload []byte
-	done    chan error
 }
 
 type PriorityWriter struct {
 	conn net.Conn
 
-	mu     sync.Mutex
-	ready  *sync.Cond
-	urgent []*writeRequest
-	normal []*writeRequest
-	closed bool
+	mu        sync.Mutex
+	ready     *sync.Cond
+	heartbeat []*writeRequest
+	urgent    []*writeRequest
+	normal    []*writeRequest
+	closed    bool
 }
 
 func NewPriorityWriter(conn net.Conn) *PriorityWriter {
@@ -48,24 +49,31 @@ func (w *PriorityWriter) WriteUrgentControl(payload []byte) error {
 	if err := ValidateUrgentControlPayload(payload); err != nil {
 		return err
 	}
-	return w.enqueue(payload, priorityUrgent)
+	priority := priorityUrgent
+	if IsHeartbeatControlPayload(payload) {
+		priority = priorityHeartbeat
+	}
+	return w.enqueue(payload, priority)
 }
 
 func (w *PriorityWriter) WriteResponsePayload(payload []byte) error {
 	if IsUrgentControlPayload(payload) {
-		return w.enqueue(payload, priorityUrgent)
+		priority := priorityUrgent
+		if IsHeartbeatControlPayload(payload) {
+			priority = priorityHeartbeat
+		}
+		return w.enqueue(payload, priority)
 	}
 	return w.enqueue(payload, priorityNormal)
 }
 
 func (w *PriorityWriter) Close() {
-	w.failPending(ErrConnectionClosed)
+	w.failPending()
 }
 
 func (w *PriorityWriter) enqueue(payload []byte, priority writePriority) error {
 	request := &writeRequest{
-		payload: payload,
-		done:    make(chan error, 1),
+		payload: append([]byte(nil), payload...),
 	}
 
 	w.mu.Lock()
@@ -77,6 +85,8 @@ func (w *PriorityWriter) enqueue(payload []byte, priority writePriority) error {
 		queueLen, capacity := w.queueState(priority)
 		if queueLen < capacity {
 			switch priority {
+			case priorityHeartbeat:
+				w.heartbeat = append(w.heartbeat, request)
 			case priorityUrgent:
 				w.urgent = append(w.urgent, request)
 			default:
@@ -84,11 +94,7 @@ func (w *PriorityWriter) enqueue(payload []byte, priority writePriority) error {
 			}
 			w.ready.Broadcast()
 			w.mu.Unlock()
-			err := <-request.done
-			if errors.Is(err, net.ErrClosed) {
-				return ErrConnectionClosed
-			}
-			return err
+			return nil
 		}
 		w.ready.Wait()
 	}
@@ -96,6 +102,8 @@ func (w *PriorityWriter) enqueue(payload []byte, priority writePriority) error {
 
 func (w *PriorityWriter) queueState(priority writePriority) (int, int) {
 	switch priority {
+	case priorityHeartbeat:
+		return len(w.heartbeat), heartbeatQueueCapacity
 	case priorityUrgent:
 		return len(w.urgent), urgentQueueCapacity
 	default:
@@ -110,9 +118,9 @@ func (w *PriorityWriter) run() {
 			return
 		}
 		err := WriteFrame(w.conn, request.payload)
-		request.done <- err
 		if err != nil {
-			w.failPending(err)
+			w.failPending()
+			_ = w.conn.Close()
 			return
 		}
 	}
@@ -123,6 +131,12 @@ func (w *PriorityWriter) nextRequest() *writeRequest {
 	defer w.mu.Unlock()
 
 	for {
+		if len(w.heartbeat) > 0 {
+			request := w.heartbeat[0]
+			w.heartbeat = w.heartbeat[1:]
+			w.ready.Broadcast()
+			return request
+		}
 		if len(w.urgent) > 0 {
 			request := w.urgent[0]
 			w.urgent = w.urgent[1:]
@@ -142,26 +156,16 @@ func (w *PriorityWriter) nextRequest() *writeRequest {
 	}
 }
 
-func (w *PriorityWriter) failPending(err error) {
-	if err == nil {
-		err = ErrConnectionClosed
-	}
-
+func (w *PriorityWriter) failPending() {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
 		return
 	}
 	w.closed = true
-	pending := make([]*writeRequest, 0, len(w.urgent)+len(w.normal))
-	pending = append(pending, w.urgent...)
-	pending = append(pending, w.normal...)
+	w.heartbeat = nil
 	w.urgent = nil
 	w.normal = nil
 	w.ready.Broadcast()
 	w.mu.Unlock()
-
-	for _, request := range pending {
-		request.done <- err
-	}
 }

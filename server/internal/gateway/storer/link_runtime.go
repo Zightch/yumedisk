@@ -1,6 +1,7 @@
 package storer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,9 @@ import (
 )
 
 const inboundHelloBootstrapTimeout = 5 * time.Second
+const routeNoticeQueueCapacity = 32
+
+var errRouteNoticeQueueFull = errors.New("gateway storer notice queue full")
 
 type linkRuntime struct {
 	registry          *Registry
@@ -105,22 +109,44 @@ func (r *linkRuntime) Serve(ctx context.Context) error {
 	defer r.connection.conn.Close()
 
 	log.Printf("gateway storer connection %d accepted from %s", r.connection.id, r.connection.conn.RemoteAddr())
+	notices := make(chan routeNotice, routeNoticeQueueCapacity)
+	go r.runNoticeWorker(notices)
+
 	done := make(chan error, 1)
 	go func() {
-		done <- r.serveFrames()
+		done <- r.serveFrames(notices)
 	}()
 
 	select {
 	case <-ctx.Done():
 		_ = r.connection.conn.Close()
 		<-done
+		close(notices)
 		return nil
 	case err := <-done:
+		close(notices)
 		return err
 	}
 }
 
-func (r *linkRuntime) serveFrames() error {
+type routeNotice struct {
+	opCode     uint8
+	upstreamID uint64
+	body       []byte
+}
+
+func (r *linkRuntime) runNoticeWorker(notices <-chan routeNotice) {
+	for notice := range notices {
+		switch notice.opCode {
+		case proto.OpSessionCloseNotice:
+			r.registry.NotifyRouteSessionClosed(r.connection.id, notice.upstreamID, notice.body)
+		case proto.OpSessionDataChangedNotice:
+			r.registry.NotifyRouteSessionDataChanged(r.connection.id, notice.upstreamID)
+		}
+	}
+}
+
+func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
 	buffer := make([]byte, transport.MaxPayloadSize)
 	registered := false
 
@@ -151,13 +177,24 @@ func (r *linkRuntime) serveFrames() error {
 					if _, err := proto.ParseSessionCloseNoticeBody(payload[proto.HeaderSize:]); err != nil {
 						return err
 					}
-					r.registry.NotifyRouteSessionClosed(r.connection.id, header.SessionID, payload[proto.HeaderSize:])
+					if err := enqueueRouteNotice(notices, routeNotice{
+						opCode:     proto.OpSessionCloseNotice,
+						upstreamID: header.SessionID,
+						body:       bytes.Clone(payload[proto.HeaderSize:]),
+					}); err != nil {
+						return err
+					}
 					continue
 				case proto.OpSessionDataChangedNotice:
 					if len(payload[proto.HeaderSize:]) != 0 {
 						return fmt.Errorf("session data changed notice body must be empty")
 					}
-					r.registry.NotifyRouteSessionDataChanged(r.connection.id, header.SessionID)
+					if err := enqueueRouteNotice(notices, routeNotice{
+						opCode:     proto.OpSessionDataChangedNotice,
+						upstreamID: header.SessionID,
+					}); err != nil {
+						return err
+					}
 					continue
 				default:
 					return fmt.Errorf("unsupported storer notice op: %d", header.OpCode)
@@ -193,5 +230,14 @@ func (r *linkRuntime) serveFrames() error {
 			return fmt.Errorf("unexpected storer response before register")
 		}
 		r.connection.handleResponse(header, payload)
+	}
+}
+
+func enqueueRouteNotice(notices chan<- routeNotice, notice routeNotice) error {
+	select {
+	case notices <- notice:
+		return nil
+	default:
+		return errRouteNoticeQueueFull
 	}
 }
