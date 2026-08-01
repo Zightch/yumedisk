@@ -324,7 +324,7 @@ SessionService.Write
 
 新增的确定性测试覆盖：阻塞数据 handler 时 heartbeat 仍被处理、前一个 response 物理写阻塞时第二个数据帧仍能进入流水线、满 urgent 队列时 heartbeat 仍可入队、gateway-storer notice handler 阻塞时 heartbeat response 仍能完成，以及 Rust 断线后丢弃未派发 notice。
 
-底层 file backend 已有并行 read、互斥 write、close 等待在途 I/O 的确定性测试，端到端 whole/Gateway parity 也已完成；仍未完成的是 admission backlog 完全耗尽时的链路级验收、所有同步业务回调的取消语义，以及 close/data-changed notice 的跨 worker 顺序。
+底层 file backend 已有并行 read、互斥 write、close 等待在途 I/O 的确定性测试，端到端 whole/Gateway parity 和 admission backlog 完全耗尽时的 loopback TCP 验收也已完成；仍未完成的是所有同步业务回调的取消语义，以及跨连接 close 顺序和 worker 退出的更完整测试。
 
 ### 2.9 Server 复用审计
 
