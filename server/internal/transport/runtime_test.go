@@ -497,6 +497,46 @@ func TestRuntimeDoesNotStarveHeartbeatBehindBlockedDataHandler(t *testing.T) {
 	}
 }
 
+func TestRuntimeReadsHeartbeatWithBoundedDataAdmissionBacklog(t *testing.T) {
+	conn := newScriptedConn(false)
+	defer conn.Close()
+
+	handler := &blockingHandler{
+		dataStarted:   make(chan struct{}),
+		releaseData:   make(chan struct{}),
+		heartbeatSeen: make(chan struct{}),
+	}
+	runtime := NewRuntime(conn, handler)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+
+	for index := byte(0); index < 3; index++ {
+		conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{index}))
+	}
+	select {
+	case <-handler.dataStarted:
+	case <-time.After(time.Second):
+		t.Fatal("data handler did not start")
+	}
+	conn.enqueueReadPayload(buildPayload(proto.OpConnHeartbeat, 0, 0, nil))
+	select {
+	case <-handler.heartbeatSeen:
+	case <-time.After(time.Second):
+		handler.release()
+		conn.Close()
+		<-done
+		t.Fatal("heartbeat was blocked by a full execution window and data backlog")
+	}
+
+	handler.release()
+	conn.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not stop after data admission test")
+	}
+}
+
 func TestRuntimeAcceptsNextDataFrameWhilePreviousResponseIsBlocked(t *testing.T) {
 	conn := newScriptedConn(true)
 	defer conn.Close()

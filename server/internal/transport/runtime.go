@@ -19,8 +19,8 @@ const (
 
 	heartbeatLaneCapacity = 8
 	lifecycleLaneCapacity = 16
-	dataPipelineCapacity  = 1
-	dataInFlightCapacity  = 2
+	dataPipelineCapacity  = 8
+	dataWorkerCapacity    = 2
 )
 
 var (
@@ -62,8 +62,8 @@ func (r *Runtime) Run() error {
 	heartbeats := make(chan []byte, heartbeatLaneCapacity)
 	lifecycle := make(chan []byte, lifecycleLaneCapacity)
 	data := make(chan []byte, dataPipelineCapacity)
-	dataSlots := make(chan struct{}, dataInFlightCapacity)
-	dataCompletions := make(chan *dataTask, dataInFlightCapacity)
+	dataSlots := make(chan struct{}, dataPipelineCapacity)
+	dataCompletions := make(chan *dataTask, dataWorkerCapacity)
 	dataWorkerOne := make(chan *dataTask, 1)
 	dataWorkerTwo := make(chan *dataTask, 1)
 
