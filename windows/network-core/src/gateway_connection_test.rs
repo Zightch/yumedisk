@@ -643,6 +643,7 @@ fn gateway_connection_drops_queued_notices_after_disconnect() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
     let address = listener.local_addr().expect("local addr should succeed");
     let (callback_entered_tx, callback_entered_rx) = mpsc::channel();
+    let (callback_finished_tx, callback_finished_rx) = mpsc::channel();
 
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept should succeed");
@@ -685,6 +686,7 @@ fn gateway_connection_drops_queued_notices_after_disconnect() {
     let callback_count = Arc::new(AtomicUsize::new(0));
     let callback_count_for_handler = Arc::clone(&callback_count);
     let release_rx_for_handler = Arc::clone(&release_rx);
+    let callback_connection = Arc::clone(&connection);
     connection.set_session_data_changed_handler(Some(Arc::new(move |_| {
         callback_count_for_handler.fetch_add(1, Ordering::SeqCst);
         let _ = callback_entered_tx.send(());
@@ -692,6 +694,14 @@ fn gateway_connection_drops_queued_notices_after_disconnect() {
             .lock()
             .expect("release receiver should not be poisoned")
             .recv();
+        let write_rejected = callback_connection
+            .send_session_close_notice(SessionCloseNotice {
+                session_id: 11,
+                reason_code: 1,
+            })
+            .is_err();
+        let lifecycle_rejected = callback_connection.begin_auth().is_err();
+        let _ = callback_finished_tx.send((write_rejected, lifecycle_rejected));
     })));
 
     connection
@@ -712,7 +722,14 @@ fn gateway_connection_drops_queued_notices_after_disconnect() {
     );
 
     release_tx.send(()).expect("release first callback");
-    thread::sleep(Duration::from_millis(50));
+    let (write_rejected, lifecycle_rejected) = callback_finished_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("callback should finish after release");
+    assert!(write_rejected, "callback wrote to the closed transport");
+    assert!(
+        lifecycle_rejected,
+        "callback changed lifecycle after disconnect"
+    );
     assert_eq!(callback_count.load(Ordering::SeqCst), 1);
 
     server.join().expect("server should join");

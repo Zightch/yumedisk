@@ -109,7 +109,7 @@
 - client connection、storer link 和 gateway-storer reader 共用 `ReadFrameInto`、`ClassifyFrame`、`PriorityWriter` 和统一协议错误收束；client/whole 通过现有 Gateway client runtime 装配，gateway-storer 保留 pending response 与 notice queue 的业务边界。
 - `server/internal/transport.PriorityWriter` 是常驻单步 physical writer；每轮只取一个完整 frame，按 heartbeat、urgent、normal 顺序选择，当前 frame 不可中断。
 - server 的 data admission 是有界队列语义：当前实现固定两个 data execution worker 和八个 admission 槽位；队列满时施加背压，不隐式 drain，也不允许无限扩容 payload 内存。
-- 异步 notice worker 只在锁外执行跨连接通知；notice 的非阻塞输出准入在预算耗尽时收束目标 connection，不能把外部 physical write 等待带回 reader。
+- 异步 notice worker 只在锁外执行跨连接通知；notice 的非阻塞输出准入在预算耗尽时收束目标 connection，不能把外部 physical write 等待带回 reader。close 决策进入 urgent 队列前，唯一 writer owner 会淘汰尚未开始发送的同 session stale data-changed；当前 frame 仍不可中断。
 
 后续如果新增与这些不同的新结构形态，必须先更新本文档，再落实现。
 

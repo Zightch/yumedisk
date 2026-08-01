@@ -434,6 +434,19 @@ gateway 对 `ConnHeartbeat` 返回控制 response，并按 `urgent control` 发�
 
 当前 gateway 对 client connection 的 `ConnHeartbeat` watchdog 阈值为 `10s`。
 
+## storage I/O 取消边界
+
+server 的数据流水线通过 `context.Context` 取消未完成请求，但取消能力取决于
+storage backend 是否提供可中断的 I/O 能力：
+
+- `server/internal/storage/file.Backend` 在进入 I/O 前检查 context，并在读写锁等待阶段响应取消。
+- backend 若实现 `ReadAtContext` 或 `WriteAtContext`，则对应操作可以在底层能力允许时响应 context。
+- 普通 `os.File` 只实现 `ReadAt` / `WriteAt`。一旦进入这两个系统调用，Go 没有可移植的强制中断接口；连接关闭或 context 取消不能保证它们立即返回。
+- 普通文件 I/O 返回后，上层仍会检查 context 并丢弃已取消请求的 response。对 write 来说，如果写入已经完整提交，`writeCommittedHook` 仍然执行，不能把“response 被取消”解释成“磁盘写入未发生”。
+- 不通过额外 goroutine 包裹普通 `os.File` 来伪造取消能力。这样只能把阻塞 syscall 泄漏到后台，并且无法可靠判断写入是否已经提交。
+
+因此，transport 的取消语义固定为：停止排队、停止生成可回传的 response，并收束连接状态；storage 的提交语义由 backend 返回的实际 I/O 结果决定。
+
 ## route / connection / session 清理
 
 当前 gateway 在 route 失效后的清理口径为：

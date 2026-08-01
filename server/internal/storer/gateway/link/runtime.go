@@ -170,6 +170,7 @@ func (r *LinkRuntime) NotifySessionDataChanged(sessionID uint64) {
 
 func (r *LinkRuntime) NotifySessionClosed(sessionID uint64, body []byte) {
 	var runtime *transport.Runtime
+	dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
 	err := r.noticeGate.SendClosed(transport.NoticeKey{SessionID: sessionID}, func() error {
 		r.activeRuntimeMu.RLock()
 		runtime = r.activeRuntime
@@ -177,6 +178,7 @@ func (r *LinkRuntime) NotifySessionClosed(sessionID uint64, body []byte) {
 		if runtime == nil {
 			return nil
 		}
+		runtime.DropQueuedNormalPayload(dataChanged)
 		return runtime.TryWriteUrgentControl(proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body))
 	})
 	if err != nil && runtime != nil {

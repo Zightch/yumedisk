@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"sync"
@@ -52,6 +53,46 @@ func TestPriorityWriterTryWritePayloadDoesNotWaitForFullNormalQueue(t *testing.T
 
 	if err := writer.TryWritePayload([]byte("notice")); !errors.Is(err, ErrOutputQueueFull) {
 		t.Fatalf("expected full normal queue, got %v", err)
+	}
+}
+
+func TestPriorityWriterDropsOnlyQueuedMatchingNormalPayloads(t *testing.T) {
+	t.Parallel()
+
+	conn := newScriptedConn(true)
+	defer conn.Close()
+
+	writer := NewPriorityWriter(conn)
+	defer writer.Close()
+
+	dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, 7, nil)
+	kept := []byte("normal-kept")
+	if err := writer.WritePayload(dataChanged); err != nil {
+		t.Fatalf("enqueue current data-changed notice: %v", err)
+	}
+	conn.waitFirstFrameStarted(t)
+	if err := writer.WritePayload(dataChanged); err != nil {
+		t.Fatalf("enqueue queued data-changed notice: %v", err)
+	}
+	if err := writer.WritePayload(kept); err != nil {
+		t.Fatalf("enqueue kept normal payload: %v", err)
+	}
+
+	if dropped := writer.DropQueuedNormalPayload(dataChanged); dropped != 1 {
+		t.Fatalf("unexpected dropped frame count: %d", dropped)
+	}
+
+	conn.releaseFirstFrame()
+	if got := conn.readWrittenPayload(t); !bytes.Equal(got, dataChanged) {
+		t.Fatalf("current frame was interrupted or changed: got=%v want=%v", got, dataChanged)
+	}
+	if got := conn.readWrittenPayload(t); !bytes.Equal(got, kept) {
+		t.Fatalf("kept normal frame was not sent: got=%v want=%v", got, kept)
+	}
+	select {
+	case frame := <-conn.writtenFrames:
+		t.Fatalf("dropped data-changed frame was sent: %v", frame)
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 

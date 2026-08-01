@@ -1,6 +1,6 @@
 # TODO：控制处理与数据处理分流、两级异步流水线
 
-> 状态：主链路已完成，当前只保留跨连接收束和不可取消外部回调的后续工作。
+> 状态：已归档。主链路与本轮收尾项均已完成；后续并发改动另开 TODO。
 >
 > 范围：`client <-> gateway`、`gateway <-> storer` 两条网络边，以及 `whole` 模式复用的 client runtime。
 >
@@ -124,41 +124,41 @@ Runtime、client connection、storer link 和 gateway-storer reader 共用 `Read
 
 ## 3. 工作内容
 
-本节只保留尚未完成的工作。主链路的 classifier、控制/数据分流、两级 pipeline、writer 优先级和 whole 复用已经完成，不在此重复列为待办。
+本节记录本 TODO 曾经覆盖的工作及其完成口径。主链路的 classifier、控制/数据分流、两级 pipeline、writer 优先级和 whole 复用已经完成。
 
-### 3.1 跨连接 close 顺序收束
+### 3.1 跨连接 close 顺序收束：已完成
 
-需要补齐 gateway-storer、gateway client、whole notice bridge 之间的 close 顺序测试和唯一决策口径：
+gateway-storer、gateway client、whole notice bridge 现已统一 close 顺序和淘汰口径：
 
 - route disconnect、upstream close、client close 和 connection close 同时发生时，只允许一个 close notice 事实穿过每个目标 session。
 - close notice 一旦进入目标 connection 的 urgent admission，后续 data-changed notice 不能越过 close；已经入队但尚未发送的 stale data-changed 必须按现有 `NoticeGate` 规则丢弃。
 - notice worker 停止时，未执行队列项必须释放或明确丢弃，不能让 reader、Core fanout 或 connection close 永久等待。
-- 需要用确定性 barrier 覆盖 gateway-storer reader、notice worker、client writer 和 registry close 的交错顺序，不能只依赖 sleep。
+- 测试使用确定性 I/O barrier 覆盖 current frame、queued stale notice、client writer 和 route close 的交错顺序，不依赖 sleep 证明。
 
-验收：每个 session 至多收到一次 close；close 前已接受的数据 response 可以按规则丢弃；close 后不再产生 data-changed；所有 worker 在 connection close 后退出。
+验收已通过：每个 session 至多收到一次 close；close 前已接受的数据 response 可以按规则丢弃；close 后不再产生 data-changed；所有 worker 在 connection close 后退出。
 
-### 3.2 不可取消外部 callback 的高层隔离
+### 3.2 不可取消外部 callback 的高层隔离：已完成
 
-Rust notice worker 对已开始执行的外部 callback 仍只能等待 callback 自身返回。后续需要确认并实现高层生命周期隔离边界：
+Rust `GatewayConnection` 现有结构并不伪造普通闭包的强制取消，而是固定高层隔离边界：
 
 - disconnect 必须先切换唯一 connection state，使新 callback 不再入队或开始执行。
 - 已在执行的 callback 不能持有 transport/lifecycle 锁，也不能阻止其他连接的 heartbeat 和 close 收束。
-- 需要决定 callback 超过生命周期预算时的处理方式：只隔离 worker、记录并丢弃结果，还是由更高层主动回收所属连接。
-- 该策略不能伪造“强制取消普通外部函数”的能力；对不可取消调用只能保证连接状态和其他 worker 不被其重新占用。
+- callback 已在独立 notice worker 中执行；其阻塞只占用当前连接的 notice worker，不持有 transport/lifecycle 锁，也不阻止 receive、heartbeat 和 disconnect 收束。
+- 对普通不可取消 callback 不增加超时杀线程或额外无限 worker；连接关闭先完成状态冻结，callback 返回后其写入和 lifecycle transition 仍由关闭边界拒绝。
 
-验收：阻塞 callback 时，断线能完成 transport close、其他连接仍可处理 heartbeat，callback 返回后不会写入已关闭连接或重新改变 lifecycle 状态。
+验收已通过：阻塞 callback 时，断线能完成 transport close；排队 notice 在关闭后丢弃；callback 返回后不能写入已关闭连接或重新改变 lifecycle 状态。
 
-### 3.3 普通文件 I/O 的边界记录
+### 3.3 普通文件 I/O 的边界记录：已完成
 
 普通 `os.File` 的 `pread/pwrite` 没有可移植的强制中断接口。当前实现采用 I/O 前后检查 context、取消后丢弃 response、已提交写仍触发 committed hook；只有实现 `ReadAtContext/WriteAtContext` 的 backend 才能在 syscall 前真正取消。
 
-该项不再通过增加 transport worker 解决。后续只需在 storage/backend 正式文档中固定这一边界，并继续防止上层把“response 已取消”误当成“写入未提交”。
+该项不通过增加 transport worker 解决；边界已写入 [server 实现文档](../projects/server/network.md)，并由 storage/session 测试保护“response 已取消不等于写入未提交”的语义。
 
-### 3.4 收尾验证和文档归档
+### 3.4 收尾验证和文档归档：已完成
 
 - 为 3.1、3.2 的新窗口补普通测试和 race 测试。
-- 验证 `go test ./...`、关键 Go 包 race、Rust `cargo test`、`cargo fmt --check` 和 `git diff --check`。
-- 完成后将本 TODO 归档为当前实现基线；后续新增并发工作必须另开 TODO，不在本文档继续堆积历史完成项。
+- 已验证 `go test ./...`、关键 Go 包 race、Rust `cargo test`、`cargo fmt --check` 和 `git diff --check`。
+- 本 TODO 现作为当前实现基线归档；后续新增并发工作必须另开 TODO，不在本文档继续堆积历史完成项。
 
 ## 4. 开发原则约束
 

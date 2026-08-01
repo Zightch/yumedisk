@@ -227,6 +227,10 @@ func (r *Runtime) TryWritePayload(payload []byte) error {
 	return r.writer.TryWritePayload(payload)
 }
 
+func (r *Runtime) DropQueuedNormalPayload(payload []byte) int {
+	return r.writer.DropQueuedNormalPayload(payload)
+}
+
 func (r *Runtime) WriteUrgentControl(payload []byte) error {
 	if r.currentConn() == nil {
 		return ErrConnectionClosed

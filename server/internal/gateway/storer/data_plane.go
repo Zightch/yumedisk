@@ -92,11 +92,7 @@ func (p *dataPlane) SendNotice(routeConnectionID uint64, sessionID uint64, opCod
 	if !ok {
 		return nil
 	}
-	payload := proto.BuildNotice(opCode, sessionID, body)
-	if opCode == proto.OpSessionCloseNotice {
-		return conn.trySendUrgentControl(payload)
-	}
-	return conn.notify(payload)
+	return conn.sendNotice(sessionID, opCode, body)
 }
 
 func (p *dataPlane) CloseConnection(uint64) {}

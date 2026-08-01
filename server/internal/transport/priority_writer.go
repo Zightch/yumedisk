@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -84,6 +85,32 @@ func (w *PriorityWriter) WritePayloadContext(ctx context.Context, payload []byte
 // of the connection's physical write backpressure path.
 func (w *PriorityWriter) TryWritePayload(payload []byte) error {
 	return w.tryEnqueue(payload, priorityNormal)
+}
+
+// DropQueuedNormalPayload removes matching normal frames that have not yet
+// been selected for physical writing. The current frame is already detached
+// from the queue and is therefore never interrupted or removed here.
+func (w *PriorityWriter) DropQueuedNormalPayload(payload []byte) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	kept := w.normal[:0]
+	dropped := 0
+	for _, request := range w.normal {
+		if bytes.Equal(request.payload, payload) {
+			dropped++
+			continue
+		}
+		kept = append(kept, request)
+	}
+	for index := len(kept); index < len(w.normal); index++ {
+		w.normal[index] = nil
+	}
+	w.normal = kept
+	if dropped > 0 {
+		w.ready.Broadcast()
+	}
+	return dropped
 }
 
 func (w *PriorityWriter) WriteUrgentControl(payload []byte) error {

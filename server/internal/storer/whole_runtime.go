@@ -141,6 +141,7 @@ func (r *WholeRuntime) NotifySessionDataChanged(sessionID uint64, clientConnecti
 
 func (r *WholeRuntime) NotifySessionClosed(sessionID uint64, clientConnectionID uint64, body []byte) {
 	var client *wholeClientConnection
+	dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
 	err := r.noticeGate.SendClosed(transport.NoticeKey{
 		ConnectionID: clientConnectionID,
 		SessionID:    sessionID,
@@ -151,6 +152,7 @@ func (r *WholeRuntime) NotifySessionClosed(sessionID uint64, clientConnectionID 
 		if client == nil {
 			return nil
 		}
+		client.runtime.DropQueuedNormalPayload(dataChanged)
 		return client.runtime.TryWriteUrgentControl(proto.BuildNotice(
 			proto.OpSessionCloseNotice,
 			sessionID,

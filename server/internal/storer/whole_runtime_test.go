@@ -99,6 +99,46 @@ func TestWholeNoticeQueueDoesNotStarveHeartbeat(t *testing.T) {
 	}
 }
 
+func TestWholeNoticeGateDoesNotSendDataChangedAfterClose(t *testing.T) {
+	t.Parallel()
+
+	serverConn, clientConn := net.Pipe()
+	runtime := transport.NewRuntime(serverConn, &wholeNoticeTestHandler{})
+	whole := &WholeRuntime{
+		clientConns: make(map[uint64]*wholeClientConnection),
+		noticeGate:  transport.NewNoticeGate(),
+	}
+	whole.clientConns[41] = &wholeClientConnection{runtime: runtime}
+	defer func() {
+		_ = runtime.Close()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	}()
+
+	whole.NotifySessionDataChanged(7, 41)
+	whole.NotifySessionClosed(
+		7,
+		41,
+		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonGatewayShutdown),
+	)
+	whole.NotifySessionDataChanged(7, 41)
+
+	buffer := make([]byte, transport.MaxPayloadSize)
+	first, err := transport.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read close notice: %v", err)
+	}
+	firstHeader, err := proto.ParseHeader(first)
+	if err != nil || firstHeader.OpCode != proto.OpSessionCloseNotice || firstHeader.Flags != proto.FlagNotice {
+		t.Fatalf("unexpected first notice: header=%+v err=%v", firstHeader, err)
+	}
+
+	_ = clientConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, err := transport.ReadFrameInto(clientConn, buffer); err == nil {
+		t.Fatal("stale data-changed notice was sent after close")
+	}
+}
+
 type wholeNoticeTestHandler struct {
 	dataStarted   chan struct{}
 	heartbeatSeen chan struct{}

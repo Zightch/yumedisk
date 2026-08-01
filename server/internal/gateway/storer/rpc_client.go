@@ -16,7 +16,8 @@ type connection struct {
 	id   uint64
 	conn net.Conn
 
-	writer *transport.PriorityWriter
+	writer     *transport.PriorityWriter
+	noticeGate *transport.NoticeGate
 
 	nextRequestID atomic.Uint64
 	registered    atomic.Bool
@@ -38,6 +39,7 @@ func newConnectionWithWriteTimeout(id uint64, conn net.Conn, writeTimeout time.D
 		id:            id,
 		conn:          conn,
 		writer:        transport.NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
+		noticeGate:    transport.NewNoticeGate(),
 		pending:       make(map[uint64]chan []byte),
 		heartbeatStop: make(chan struct{}),
 	}
@@ -62,8 +64,24 @@ func (c *connection) sendUrgentControl(payload []byte) error {
 	return c.writer.WriteUrgentControl(payload)
 }
 
-func (c *connection) trySendUrgentControl(payload []byte) error {
-	return c.writer.TryWriteUrgentControl(payload)
+func (c *connection) sendNotice(sessionID uint64, opCode uint8, body []byte) error {
+	key := transport.NoticeKey{ConnectionID: c.id, SessionID: sessionID}
+	switch opCode {
+	case proto.OpSessionDataChangedNotice:
+		payload := proto.BuildNotice(opCode, sessionID, body)
+		return c.noticeGate.SendDataChanged(key, func() error {
+			return c.writer.TryWritePayload(payload)
+		})
+	case proto.OpSessionCloseNotice:
+		payload := proto.BuildNotice(opCode, sessionID, body)
+		dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
+		return c.noticeGate.SendClosed(key, func() error {
+			c.writer.DropQueuedNormalPayload(dataChanged)
+			return c.writer.TryWriteUrgentControl(payload)
+		})
+	default:
+		return c.notify(proto.BuildNotice(opCode, sessionID, body))
+	}
 }
 
 func (c *connection) roundTripUrgentControl(payload []byte) ([]byte, error) {

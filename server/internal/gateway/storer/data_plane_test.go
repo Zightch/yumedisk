@@ -215,3 +215,54 @@ func TestDataPlaneCloseNoticeDoesNotWaitForFullUrgentQueue(t *testing.T) {
 
 	conn.closePending()
 }
+
+func TestDataPlaneCloseNoticeDropsQueuedDataChangedNotice(t *testing.T) {
+	t.Parallel()
+
+	registry := NewRegistry()
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	conn := registry.AttachConnection(10, serverConn)
+
+	dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, 7, nil)
+	if err := conn.writer.WritePayload(dataChanged); err != nil {
+		t.Fatalf("enqueue current data-changed notice: %v", err)
+	}
+	var frameHeader [2]byte
+	if _, err := io.ReadFull(clientConn, frameHeader[:]); err != nil {
+		t.Fatalf("read current frame header: %v", err)
+	}
+
+	if err := registry.DataPlane().SendNotice(10, 7, proto.OpSessionDataChangedNotice, nil); err != nil {
+		t.Fatalf("enqueue queued data-changed notice: %v", err)
+	}
+	closeBody := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose)
+	if err := registry.DataPlane().SendNotice(10, 7, proto.OpSessionCloseNotice, closeBody); err != nil {
+		t.Fatalf("enqueue close notice: %v", err)
+	}
+
+	currentPayload := make([]byte, len(dataChanged))
+	if _, err := io.ReadFull(clientConn, currentPayload); err != nil {
+		t.Fatalf("read current frame payload: %v", err)
+	}
+	if !bytes.Equal(currentPayload, dataChanged) {
+		t.Fatalf("current frame changed: got=%v want=%v", currentPayload, dataChanged)
+	}
+
+	buffer := make([]byte, transport.MaxPayloadSize)
+	closeNotice, err := transport.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read close notice: %v", err)
+	}
+	header, err := proto.ParseHeader(closeNotice)
+	if err != nil || header.OpCode != proto.OpSessionCloseNotice || header.Flags != proto.FlagNotice {
+		t.Fatalf("unexpected close notice: header=%+v err=%v", header, err)
+	}
+
+	_ = clientConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, err := transport.ReadFrameInto(clientConn, buffer); err == nil {
+		t.Fatal("queued data-changed notice was sent after close")
+	}
+	conn.closePending()
+}
