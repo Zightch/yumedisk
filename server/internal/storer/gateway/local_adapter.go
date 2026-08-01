@@ -105,7 +105,7 @@ func (b *LocalAdapter) RoundTrip(routeConnectionID uint64, sessionID uint64, opC
 		}
 		metadata, err := export.SessionService().Describe(sessionID)
 		if err != nil {
-			return mapSessionErrorStatus(err), nil, nil
+			return MapSessionErrorStatus(err), nil, nil
 		}
 		return proto.StatusOK, proto.BuildSessionDescribeResponseBody(
 			metadata.DiskSizeBytes,
@@ -122,7 +122,7 @@ func (b *LocalAdapter) RoundTrip(routeConnectionID uint64, sessionID uint64, opC
 		}
 		data, err := export.SessionService().Read(sessionID, offset, length)
 		if err != nil {
-			return mapSessionErrorStatus(err), nil, nil
+			return MapSessionErrorStatus(err), nil, nil
 		}
 		return proto.StatusOK, proto.BuildReadResponseBodyWithConfig(data, b.dataPlaneConfig), nil
 	case proto.OpWriteAt:
@@ -134,7 +134,7 @@ func (b *LocalAdapter) RoundTrip(routeConnectionID uint64, sessionID uint64, opC
 			return proto.StatusBadBody, nil, nil
 		}
 		if err := export.SessionService().Write(sessionID, offset, data); err != nil {
-			return mapSessionErrorStatus(err), nil, nil
+			return MapSessionErrorStatus(err), nil, nil
 		}
 		return proto.StatusOK, nil, nil
 	default:
@@ -166,24 +166,5 @@ func (b *LocalAdapter) SendNotice(routeConnectionID uint64, sessionID uint64, op
 func (b *LocalAdapter) CloseConnection(connectionID uint64) {
 	for _, export := range b.exportsByRoute {
 		export.SessionService().CloseConnection(connectionID)
-	}
-}
-
-func mapSessionErrorStatus(err error) uint16 {
-	switch err {
-	case session.ErrSessionUnavailable:
-		return proto.StatusSessionUnavailable
-	case session.ErrSessionOpenRejected:
-		return proto.StatusSessionOpenRejected
-	case session.ErrReadOnly:
-		return proto.StatusIOReadOnly
-	case session.ErrIOLimit:
-		return proto.StatusIOLarge
-	case session.ErrOutOfRange:
-		return proto.StatusIOOutOfRange
-	case session.ErrIOFailed:
-		return proto.StatusIOFailed
-	default:
-		return proto.StatusIOFailed
 	}
 }

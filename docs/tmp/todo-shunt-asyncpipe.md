@@ -314,6 +314,8 @@ SessionService.Write
 - gateway-storer reader 的 notice callback 已移入独立有界 worker；队列满时连接收束，避免 reader 无限等待。
 - storer RW 写完成后的 RO data-changed fanout 已改为单槽合并唤醒的异步 worker。
 - Rust GatewayConnection 的 notice callback 已移出 receive loop，response 配对不再等待 notice handler。
+- whole LocalAdapter 与远端 storer link handler 已共享 session error 到 protocol status 的映射；两者的生命周期和 remote proxy 边界仍保持独立。
+- transport 已增加约 `3Mbps`、接近 `64KiB` response 的受控带宽回归测试。
 
 新增的确定性测试覆盖：阻塞数据 handler 时 heartbeat 仍被处理、前一个 response 物理写阻塞时第二个数据帧仍能进入流水线、满 urgent 队列时 heartbeat 仍可入队，以及 gateway-storer notice handler 阻塞时 heartbeat response 仍能完成。
 

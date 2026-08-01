@@ -101,6 +101,28 @@ type orderedWriteHandler struct {
 	writeCount    atomic.Int32
 }
 
+type bandwidthHandler struct {
+	dataResponse  []byte
+	heartbeatSeen chan struct{}
+	heartbeatOnce sync.Once
+}
+
+func (h *bandwidthHandler) HandlePayload(payload []byte) ([]byte, error) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return nil, err
+	}
+	switch header.OpCode {
+	case proto.OpReadAt:
+		return buildPayload(proto.OpReadAt, proto.FlagResponse, header.SessionID, h.dataResponse), nil
+	case proto.OpConnHeartbeat:
+		h.heartbeatOnce.Do(func() { close(h.heartbeatSeen) })
+		return buildPayload(proto.OpConnHeartbeat, proto.FlagResponse, 0, nil), nil
+	default:
+		return nil, errors.New("unexpected test payload")
+	}
+}
+
 func (h *orderedWriteHandler) HandlePayload(payload []byte) ([]byte, error) {
 	header, err := proto.ParseHeader(payload)
 	if err != nil {
@@ -600,6 +622,87 @@ func TestRuntimeSerializesWritesWithinOneSession(t *testing.T) {
 	}
 }
 
+func TestRuntimeKeepsHeartbeatAliveAtThreeMbps(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	clientConn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer clientConn.Close()
+
+	serverConn, err := listener.Accept()
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	limitedConn := &rateLimitedConn{
+		Conn:           serverConn,
+		bytesPerSecond: 375_000,
+		writeStarted:   make(chan struct{}),
+	}
+	handler := &bandwidthHandler{
+		dataResponse:  bytes.Repeat([]byte{0xA5}, MaxPayloadSize-proto.HeaderSize),
+		heartbeatSeen: make(chan struct{}),
+	}
+	runtime := NewRuntime(limitedConn, handler)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+
+	if err := WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, 7, nil)); err != nil {
+		t.Fatalf("write data request: %v", err)
+	}
+	select {
+	case <-limitedConn.writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("large response did not start physical write")
+	}
+
+	if err := WriteFrame(clientConn, buildPayload(proto.OpConnHeartbeat, 0, 0, nil)); err != nil {
+		t.Fatalf("write heartbeat request: %v", err)
+	}
+	select {
+	case <-handler.heartbeatSeen:
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat handler was starved at 3Mbps")
+	}
+
+	buffer := make([]byte, MaxPayloadSize)
+	dataResponse, err := ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read large response: %v", err)
+	}
+	if len(dataResponse) != MaxPayloadSize {
+		t.Fatalf("unexpected large response size: %d", len(dataResponse))
+	}
+	heartbeatResponse, err := ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read heartbeat response: %v", err)
+	}
+	heartbeatHeader, err := proto.ParseHeader(heartbeatResponse)
+	if err != nil {
+		t.Fatalf("parse heartbeat response: %v", err)
+	}
+	if heartbeatHeader.OpCode != proto.OpConnHeartbeat || heartbeatHeader.Flags != proto.FlagResponse {
+		t.Fatalf("unexpected heartbeat response: %+v", heartbeatHeader)
+	}
+
+	if err := runtime.Close(); err != nil {
+		t.Fatalf("close runtime: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runtime returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not stop after bandwidth test")
+	}
+}
+
 func buildPayload(opCode uint8, flags uint8, sessionID uint64, body []byte) []byte {
 	payload := make([]byte, proto.HeaderSize+len(body))
 	requestID := uint64(1)
@@ -632,6 +735,22 @@ type scriptedConn struct {
 	firstFrameSeen    bool
 
 	closed atomic.Bool
+}
+
+type rateLimitedConn struct {
+	net.Conn
+	bytesPerSecond int64
+	writeStarted   chan struct{}
+	writeOnce      sync.Once
+}
+
+func (c *rateLimitedConn) Write(p []byte) (int, error) {
+	c.writeOnce.Do(func() { close(c.writeStarted) })
+	delay := time.Duration((int64(len(p)) * int64(time.Second)) / c.bytesPerSecond)
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	return c.Conn.Write(p)
 }
 
 func newScriptedConn(blockFirstFrame bool) *scriptedConn {

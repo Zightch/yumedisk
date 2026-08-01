@@ -5,6 +5,7 @@ import (
 
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
+	storegateway "yumedisk/server/internal/storer/gateway"
 )
 
 type dataPlaneHandler struct {
@@ -172,20 +173,5 @@ func (h *dataPlaneHandler) handleWrite(header proto.Header, body []byte) ([]byte
 }
 
 func (h *dataPlaneHandler) mapSessionError(header proto.Header, err error) []byte {
-	switch err {
-	case session.ErrSessionUnavailable:
-		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable)
-	case session.ErrSessionOpenRejected:
-		return proto.BuildErrorResponse(header, proto.StatusSessionOpenRejected)
-	case session.ErrReadOnly:
-		return proto.BuildErrorResponse(header, proto.StatusIOReadOnly)
-	case session.ErrIOLimit:
-		return proto.BuildErrorResponse(header, proto.StatusIOLarge)
-	case session.ErrOutOfRange:
-		return proto.BuildErrorResponse(header, proto.StatusIOOutOfRange)
-	case session.ErrIOFailed:
-		return proto.BuildErrorResponse(header, proto.StatusIOFailed)
-	default:
-		return proto.BuildErrorResponse(header, proto.StatusIOFailed)
-	}
+	return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err))
 }
