@@ -16,6 +16,7 @@ use crate::network::transport_client::write_frame;
 use std::net::TcpListener;
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::sync::Barrier;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -357,6 +358,48 @@ fn gateway_connection_calls_disconnect_handler_when_transport_breaks() {
         .expect("disconnect handler should be called");
 
     server.join().expect("server should join");
+}
+
+#[test]
+fn gateway_connection_releases_pending_requests_before_disconnect_handler_returns() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local_addr should succeed");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+        read_frame_into(&mut stream, &mut buffer).expect("request should arrive");
+        drop(stream);
+    });
+
+    let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let release = Arc::new(Barrier::new(2));
+    let callback_release = Arc::clone(&release);
+    connection.set_disconnect_handler(Some(Arc::new(move || {
+        let _ = entered_tx.send(());
+        callback_release.wait();
+    })));
+    connection.connect().expect("connect should succeed");
+
+    let request = ProtocolHeader::new_request(ClientOperationCode::ConnHeartbeat, 17, 0)
+        .expect("request header should be valid")
+        .encode(&[]);
+    let future = connection
+        .send_request(request)
+        .expect("send should succeed");
+
+    entered_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("disconnect handler should start");
+    let error = future
+        .recv_timeout(Duration::from_millis(200))
+        .expect_err("pending request should be released before callback returns");
+    assert_eq!(error.to_string(), "session-unavailable");
+
+    release.wait();
+    server.join().expect("server thread should join");
 }
 
 #[test]

@@ -489,6 +489,8 @@ impl GatewayConnection {
             return;
         }
         let _ = self.transport.close();
+        self.fail_all_pending(error.clone());
+        self.reset_lifecycle();
         if let Some(handler) = self
             .disconnect_handler
             .lock()
@@ -497,8 +499,6 @@ impl GatewayConnection {
         {
             handler();
         }
-        self.fail_all_pending(error);
-        self.reset_lifecycle();
     }
 
     fn start_receive_loop(self: &Arc<Self>) {

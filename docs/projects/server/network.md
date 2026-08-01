@@ -357,6 +357,8 @@ TCP
 - `storer -> gateway` 的 `SessionCloseNotice` 走 `urgent control`，`SessionDataChangedNotice` 走普通发送
 - `storer -> gateway -> client` 转发链上，控制 response 会在两跳都保持 `urgent control`；`ReadAt / WriteAt` response 仍保持普通发送
 
+异步 notice 的输出准入不等待物理 frame 完成：普通 data-changed notice 或 urgent close notice 在对应输出预算耗尽时立即触发目标连接收束。普通数据 response 和主动 RPC 仍可等待队列容量；任何 frame 一旦开始物理发送都必须完整发送。
+
 这一轮明确不做：
 
 - heartbeat 合并、覆盖发送或单槽位去重

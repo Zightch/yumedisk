@@ -178,12 +178,12 @@ session describe          读取稳定状态，不占用 heartbeat lane
 
 ### 2.2 Rust transport 现状
 
-`windows/network-core/src/transport_client.rs` 当前把 socket 读取和出站发送放在同一个 I/O loop 中：
+`windows/network-core/src/transport_client.rs` 已将 socket 读取机会从出站队列收束中拆出：
 
 ```text
-while outgoing not empty:
-    write next frame
+write at most one complete frame
 read socket once
+repeat
 ```
 
 关键行为：
@@ -199,22 +199,27 @@ read socket once
 `windows/network-core/src/transport_client.rs` 中的
 `transport_client_does_not_starve_inbound_response_behind_queued_normal_frame`。
 
-本测试改动只用于暴露现状，不代表生产代码已经修复。
+该回归测试现在验证修复后的行为：普通发送持续积压时，入站 response 仍能获得读取机会；当前 frame 仍然不可中断。
 
-Rust 业务层的 `GatewayConnection::start_receive_loop` 已经独立接收入站 payload，但 `dispatch_response` 仍同步执行 notice callback。当前正式 callback 主要是向 pending event vector 加锁追加事件，因此暂时不是主要瓶颈；但 callback 仍然可以阻塞整个 receive loop。
+Rust 业务层的 `GatewayConnection::start_receive_loop` 已独立接收入站 payload，notice callback 也已移出 receive loop；response 配对不再等待 notice callback。callback 退出和未发送事件的释放仍属于后续关闭收束工作。
 
 ### 2.3 Go transport runtime 现状
 
-`server/internal/transport/runtime.go` 当前循环是：
+`server/internal/transport/runtime.go` 当前结构是：
 
 ```text
-ReadFrame
-  -> handler.HandlePayload
-  -> writer.WriteResponsePayload
-  -> ReadFrame
+ReadFrame -> classify
+  -> heartbeat lane
+  -> lifecycle lane
+  -> bounded data admission -> two data workers
+all responses -> single PriorityWriter
 ```
 
-因此以下任意动作都会阻止继续读取同一连接上的 heartbeat：
+数据 handler、磁盘 I/O、远端 RPC 和 response 物理写不会再直接阻止 reader 读取同一连接上的 heartbeat。当前仍需注意：data admission 窗口耗尽时会对数据施加有界背压；已经排在 TCP 字节流前面的数据 frame 不能被控制 frame 在字节层越过。
+
+仍需补齐主动取消和未完成 data request 的 response 丢弃语义。
+
+历史串行结构曾被以下动作阻止：
 
 - `ReadAt` 或 `WriteAt` 的磁盘 I/O；
 - gateway 到 storer 的同步 round trip；
@@ -222,12 +227,12 @@ ReadFrame
 - 业务 handler 中的同步回调；
 - notice 转发时等待另一条连接的实际写入。
 
-当前已加入的故意失败复现测试位于：
+当前回归测试位于：
 
 `server/internal/transport/runtime_test.go` 的
 `TestRuntimeDoesNotStarveHeartbeatBehindBlockedDataHandler`。
 
-该测试阻塞一个数据 handler，再注入 heartbeat，当前实现无法在限定时间内进入 heartbeat handler。
+该测试阻塞一个数据 handler，再注入 heartbeat，验证 heartbeat handler 可以独立进入。
 
 ### 2.4 Go PriorityWriter 现状
 
@@ -239,42 +244,42 @@ ReadFrame
 - writer worker 在下一帧选择时优先 urgent；
 - `WriteResponsePayload` 按 opcode 自动把 heartbeat、控制 response 和 close notice 分类为 urgent。
 
-但当前 `enqueue` 会一直等待 request 的 `done`，直到物理 `WriteFrame` 完成。也就是说，调用方虽然使用了独立 writer worker，业务 handler 仍可能被“等待实际发送完成”重新串行化。
+`enqueue` 现在只等待输出队列预算，不等待 request 的物理 `WriteFrame` 完成；当前 frame 仍由唯一 writer 完整发送。heartbeat 有独立保留槽。
 
-另外，urgent 队列满时没有 heartbeat 保留槽。大量控制请求、close notice 或阻塞的当前控制帧可能让 heartbeat enqueue 等待。
+异步 notice 使用非阻塞准入；普通或 urgent notice 队列满时，调用方立即收到错误并收束目标连接，不把队列背压传回 reader 或 Core fanout worker。`PriorityWriter.Close` 会关闭底层连接，打断正在进行的物理写。
 
 ### 2.5 Gateway-Storer 读取路径现状
 
-`server/internal/gateway/storer/link_runtime.go` 的 `serveFrames` 在同一个 goroutine 中：
+`server/internal/gateway/storer/link_runtime.go` 的 `serveFrames` 仍由一个 reader 负责 frame 读取和响应配对，但 notice 只做校验、复制和入有界 queue；实际 registry callback 由独立 notice worker 执行。
 
 1. 读取 storer frame；
 2. 识别 notice 或 response；
-3. 对 notice 同步调用 registry handler；
+3. notice 入有界 queue，response 立即交 pending waiter；
 4. 继续读取下一帧。
 
-notice 回调最终可能调用：
+notice worker 最终可能调用：
 
 ```text
 gateway storer serveFrames
   -> Registry.NotifyRouteSessionDataChanged/Closed
   -> gateway client Handler
   -> client runtime.WritePayload/WriteUrgentControl
-  -> PriorityWriter 等待实际写入
+  -> PriorityWriter 非阻塞准入或收束目标连接
 ```
 
-如果 client 侧发送阻塞，gateway storer reader 就不会继续读取已经到达 socket 的 `LinkHeartbeat` response。此处 heartbeat request/response 本身虽然已经走 urgent control，但控制响应仍会因为 reader 被回调占用而无法完成配对。
+client 侧发送队列或物理写阻塞时，gateway storer reader 仍继续读取已经到达 socket 的 `LinkHeartbeat` response。close notice worker 在 reader 结束后会被显式收束。
 
 ### 2.6 Storer 数据处理和通知现状
 
-storer 侧 `server/internal/storer/gateway/link/runtime.go` 也使用通用 `transport.Runtime`，其 `dataPlaneHandler` 同步执行：
+storer 侧 `server/internal/storer/gateway/link/runtime.go` 使用通用 `transport.Runtime`，其 data handler 仍同步执行：
 
 - `SessionService.Read`；
 - `SessionService.Write`；
 - 磁盘 backend 访问。
 
-因此 Gateway 发出的 `LinkHeartbeat` 可能排在 storer 的数据业务 handler 后面。这是 Go 串行 handler 问题在 gateway-storer 边上的第二个实际实例。
+因此 Gateway 发出的 `LinkHeartbeat` 现在由独立 heartbeat lane 处理，不再排在 storer 的数据业务 handler 后面；底层 storage 读写本身仍需要更细粒度的顺序和取消测试。
 
-此外，写入提交后的通知链为：
+此外，写入提交后的通知链现在为异步 worker：
 
 ```text
 SessionService.Write
@@ -282,12 +287,12 @@ SessionService.Write
   -> Core.handleRWWriteCommitted
   -> 遍历 RO session
   -> RO LinkRuntime.NotifySessionDataChanged
-  -> runtime.WritePayload
+  -> runtime.TryWritePayload
 ```
 
-该链路同步发生在当前 `WriteAt` handler 内。RO 链路写入阻塞时，RW 链路的当前 handler 不返回，RW heartbeat 仍然会被饥饿。
+该链路不再同步发生在当前 `WriteAt` handler 内。RO 链路通知队列满时只收束目标连接，不占住 RW data worker 或 heartbeat lane。
 
-`whole` 模式也存在同类结构：本地写入完成后经过 `LocalAdapter`、gateway handler 和 client runtime 转发 data changed notice，可能同步占用当前 client connection 的业务 handler。
+`whole` 模式复用同一 client runtime；本地写入完成后经过独立 data-changed worker，notice 使用非阻塞输出准入，不占用当前 client connection 的 reader 或 data handler。
 
 ### 2.7 当前协议互斥事实
 
@@ -355,9 +360,9 @@ SessionService.Write
 - `server/internal/gateway/client/auth/authenticator.go` 的认证失败防暴力延迟在 `AuthFinish` handler 内同步执行，当前会把同一 client connection 的 reader 卡住 `2..5s`。认证互斥必须保留，但延迟只能阻塞 lifecycle lane，不能阻塞 heartbeat fast lane。
 - `server/internal/gateway/client/session/opener.go` 的 `SessionOpen`、`SessionDescribe`、`ReadAt`、`WriteAt` 都同步调用 `RouteSessionProxy`。whole 路径会同步调用本地 `SessionService`，Gateway 路径会同步等待 storer RPC；这既阻塞数据帧读取，也可能让 open/describe 控制响应等待远端网络。
 - `HandleSessionCloseNotice` 和 connection close 收束路径会同步调用 `SendNotice`。close 本身必须优先发送，但发送调用不能反过来占住 reader、heartbeat 或其他 session 的数据处理；close 的状态切换和 notice physical write 需要分离。
-- `gateway/storer/rpc_client.go` 的 `roundTripWithPriority` 先等待 `PriorityWriter` 物理写完成，再等待 pending response。这样即使请求已经进入 urgent API，也可能先被当前物理数据 frame 的阻塞拖住；重构后应区分“入队完成”和“frame 已写完”，response timeout 只负责业务 response，不依赖调用方占住 reader。
-- Rust `GatewayConnection::dispatch_response` 仍在接收循环中同步执行 notice callback，而且 callback 当前在 notice handler mutex guard 的作用域内执行。现有 callback 主要是事件收集，但以后任何磁盘、锁等待或跨线程同步都可能把 response/heartbeat 分发再次卡住。
-- route disconnect、RW committed fanout 和 session close fanout 都是跨连接级联操作。它们不一定直接阻塞原 socket reader，但可能阻塞连接清理 goroutine、占用共享 handler 或形成多个连接之间的反向等待，需要统一进入有界 notice/close scheduler。
+- `gateway/storer/rpc_client.go` 的 `roundTripWithPriority` 现在区分“入队完成”和“response 到达”；仍需补充 writer 错误向所有 pending waiter 的统一传播测试。
+- Rust `GatewayConnection::dispatch_response` 已不在接收循环中同步执行 notice callback；仍需验证 callback 退出时未发送事件的释放。
+- route disconnect、RW committed fanout 和 session close fanout 已进入独立或有界路径；仍需补齐跨连接 close 顺序和 worker 退出测试。
 
 这些入口的共同判定标准是：控制帧是否能在“读到完整 frame 后”独立完成协议处理并进入 urgent queue，而不等待数据业务、跨连接回调、物理写完成或远端普通 RPC。
 
