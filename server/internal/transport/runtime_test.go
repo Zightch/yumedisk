@@ -101,6 +101,29 @@ type orderedWriteHandler struct {
 	writeCount    atomic.Int32
 }
 
+type writeReadBarrierHandler struct {
+	writeStarted chan struct{}
+	readStarted  chan struct{}
+	releaseWrite chan struct{}
+	writeOnce    sync.Once
+	readOnce     sync.Once
+	releaseOnce  sync.Once
+}
+
+type closeBarrierHandler struct {
+	firstReadStarted  chan struct{}
+	secondReadStarted chan struct{}
+	closeStarted      chan struct{}
+	releaseFirstRead  chan struct{}
+	releaseClose      chan struct{}
+	firstReadOnce     sync.Once
+	secondReadOnce    sync.Once
+	closeOnce         sync.Once
+	releaseReadOnce   sync.Once
+	releaseCloseOnce  sync.Once
+	readCount         atomic.Int32
+}
+
 type bandwidthHandler struct {
 	dataResponse  []byte
 	heartbeatSeen chan struct{}
@@ -143,6 +166,60 @@ func (h *orderedWriteHandler) HandlePayload(payload []byte) ([]byte, error) {
 
 func (h *orderedWriteHandler) release() {
 	h.releaseOnce.Do(func() { close(h.releaseFirst) })
+}
+
+func (h *writeReadBarrierHandler) HandlePayload(payload []byte) ([]byte, error) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return nil, err
+	}
+	switch header.OpCode {
+	case proto.OpWriteAt:
+		h.writeOnce.Do(func() { close(h.writeStarted) })
+		<-h.releaseWrite
+	case proto.OpReadAt:
+		h.readOnce.Do(func() { close(h.readStarted) })
+	default:
+		return nil, errors.New("unexpected test opcode")
+	}
+	return buildPayload(header.OpCode, proto.FlagResponse, header.SessionID, nil), nil
+}
+
+func (h *writeReadBarrierHandler) release() {
+	h.releaseOnce.Do(func() { close(h.releaseWrite) })
+}
+
+func (h *closeBarrierHandler) HandlePayload(payload []byte) ([]byte, error) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return nil, err
+	}
+	switch header.OpCode {
+	case proto.OpReadAt:
+		if h.readCount.Add(1) == 1 {
+			h.firstReadOnce.Do(func() { close(h.firstReadStarted) })
+			<-h.releaseFirstRead
+		} else {
+			h.secondReadOnce.Do(func() { close(h.secondReadStarted) })
+		}
+	case proto.OpSessionCloseNotice:
+		h.closeOnce.Do(func() { close(h.closeStarted) })
+		<-h.releaseClose
+	default:
+		return nil, errors.New("unexpected test opcode")
+	}
+	if header.OpCode == proto.OpSessionCloseNotice {
+		return nil, nil
+	}
+	return buildPayload(header.OpCode, proto.FlagResponse, header.SessionID, nil), nil
+}
+
+func (h *closeBarrierHandler) releaseRead() {
+	h.releaseReadOnce.Do(func() { close(h.releaseFirstRead) })
+}
+
+func (h *closeBarrierHandler) releaseCloseHandler() {
+	h.releaseCloseOnce.Do(func() { close(h.releaseClose) })
 }
 
 func (h *blockingHandler) HandlePayload(payload []byte) ([]byte, error) {
@@ -659,6 +736,108 @@ func TestRuntimeSerializesWritesWithinOneSession(t *testing.T) {
 	case <-handler.secondStarted:
 	case <-time.After(time.Second):
 		t.Fatal("second write did not start after first write completed")
+	}
+}
+
+func TestRuntimeDoesNotRunReadBeforePreviousWriteCompletes(t *testing.T) {
+	conn := newScriptedConn(false)
+	defer conn.Close()
+
+	handler := &writeReadBarrierHandler{
+		writeStarted: make(chan struct{}),
+		readStarted:  make(chan struct{}),
+		releaseWrite: make(chan struct{}),
+	}
+	runtime := NewRuntime(conn, handler)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+	defer func() {
+		handler.release()
+		conn.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("runtime did not stop after read-after-write barrier test")
+		}
+	}()
+
+	conn.enqueueReadPayload(buildPayload(proto.OpWriteAt, 0, 7, []byte{1}))
+	select {
+	case <-handler.writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("write did not start")
+	}
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{2}))
+
+	select {
+	case <-handler.readStarted:
+		t.Fatal("read started before the previous write completed")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	handler.release()
+	select {
+	case <-handler.readStarted:
+	case <-time.After(time.Second):
+		t.Fatal("read did not start after the previous write completed")
+	}
+}
+
+func TestRuntimeHoldsDataBehindSessionCloseBarrier(t *testing.T) {
+	conn := newScriptedConn(false)
+	defer conn.Close()
+
+	handler := &closeBarrierHandler{
+		firstReadStarted:  make(chan struct{}),
+		secondReadStarted: make(chan struct{}),
+		closeStarted:      make(chan struct{}),
+		releaseFirstRead:  make(chan struct{}),
+		releaseClose:      make(chan struct{}),
+	}
+	runtime := NewRuntime(conn, handler)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+	defer func() {
+		handler.releaseCloseHandler()
+		handler.releaseRead()
+		conn.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("runtime did not stop after close barrier test")
+		}
+	}()
+
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{1}))
+	select {
+	case <-handler.firstReadStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first read did not start")
+	}
+	conn.enqueueReadPayload(buildPayload(
+		proto.OpSessionCloseNotice,
+		proto.FlagNotice,
+		7,
+		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
+	))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{2}))
+	select {
+	case <-handler.closeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("close handler did not start")
+	}
+
+	select {
+	case <-handler.secondReadStarted:
+		t.Fatal("data crossed an active session close barrier")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	handler.releaseCloseHandler()
+	select {
+	case <-handler.secondReadStarted:
+	case <-time.After(time.Second):
+		t.Fatal("data did not pass the session close barrier after close completed")
 	}
 }
 

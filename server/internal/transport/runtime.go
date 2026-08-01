@@ -332,6 +332,9 @@ func (r *Runtime) dispatchDataTask(
 			continue
 		}
 		task := queue.pending[0]
+		if task.opCode == proto.OpReadAt && queue.activeWrite {
+			continue
+		}
 		if task.opCode == proto.OpWriteAt && (queue.activeWrite || queue.activeReads != 0) {
 			continue
 		}
