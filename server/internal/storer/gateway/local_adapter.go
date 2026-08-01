@@ -21,10 +21,10 @@ type RouteSessionDataChangedHandler interface {
 
 type LocalAdapter struct {
 	exportsByRoute      map[uint64]LocalExport
+	dataPlanesByRoute   map[uint64]*SessionDataPlane
 	routes              *route.Registry
 	roRouteConnectionID uint64
 	dataChangedHandler  RouteSessionDataChangedHandler
-	dataPlaneConfig     proto.DataPlaneConfig
 }
 
 func NewLocalAdapter(exports []LocalExport, dataPlaneConfig ...proto.DataPlaneConfig) (*LocalAdapter, error) {
@@ -38,6 +38,7 @@ func NewLocalAdapter(exports []LocalExport, dataPlaneConfig ...proto.DataPlaneCo
 
 	routes := route.NewRegistry()
 	exportsByRoute := make(map[uint64]LocalExport, len(exports))
+	dataPlanesByRoute := make(map[uint64]*SessionDataPlane, len(exports))
 	var roRouteConnectionID uint64
 	for index, export := range exports {
 		if export == nil {
@@ -49,6 +50,7 @@ func NewLocalAdapter(exports []LocalExport, dataPlaneConfig ...proto.DataPlaneCo
 			return nil, err
 		}
 		exportsByRoute[routeConnectionID] = export
+		dataPlanesByRoute[routeConnectionID] = NewSessionDataPlane(export.SessionService(), config)
 		if export.ReadOnly() {
 			roRouteConnectionID = routeConnectionID
 		}
@@ -56,9 +58,9 @@ func NewLocalAdapter(exports []LocalExport, dataPlaneConfig ...proto.DataPlaneCo
 
 	return &LocalAdapter{
 		exportsByRoute:      exportsByRoute,
+		dataPlanesByRoute:   dataPlanesByRoute,
 		routes:              routes,
 		roRouteConnectionID: roRouteConnectionID,
-		dataPlaneConfig:     config,
 	}, nil
 }
 
@@ -78,11 +80,11 @@ func (b *LocalAdapter) NotifySessionDataChanged(sessionID uint64) {
 }
 
 func (b *LocalAdapter) Open(connectionID uint64, entry route.Entry) (uint64, error) {
-	export, ok := b.exportsByRoute[entry.ConnectionID]
+	dataPlane, ok := b.dataPlanesByRoute[entry.ConnectionID]
 	if !ok {
 		return 0, session.ErrSessionUnavailable
 	}
-	desc, err := export.SessionService().Open(connectionID)
+	desc, err := dataPlane.Open(connectionID)
 	if err != nil {
 		return 0, err
 	}
@@ -90,74 +92,23 @@ func (b *LocalAdapter) Open(connectionID uint64, entry route.Entry) (uint64, err
 }
 
 func (b *LocalAdapter) RoundTrip(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
-	export, ok := b.exportsByRoute[routeConnectionID]
+	dataPlane, ok := b.dataPlanesByRoute[routeConnectionID]
 	if !ok {
 		return proto.StatusSessionUnavailable, nil, nil
 	}
-
-	switch opCode {
-	case proto.OpSessionDescribe:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
-		if len(body) != 0 {
-			return proto.StatusBadBody, nil, nil
-		}
-		metadata, err := export.SessionService().Describe(sessionID)
-		if err != nil {
-			return MapSessionErrorStatus(err), nil, nil
-		}
-		return proto.StatusOK, proto.BuildSessionDescribeResponseBody(
-			metadata.DiskSizeBytes,
-			metadata.ReadOnly,
-			metadata.BackendID,
-		), nil
-	case proto.OpReadAt:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
-		offset, length, err := proto.ParseReadBody(body)
-		if err != nil {
-			return proto.StatusBadBody, nil, nil
-		}
-		data, err := export.SessionService().Read(sessionID, offset, length)
-		if err != nil {
-			return MapSessionErrorStatus(err), nil, nil
-		}
-		return proto.StatusOK, proto.BuildReadResponseBodyWithConfig(data, b.dataPlaneConfig), nil
-	case proto.OpWriteAt:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
-		offset, _, data, err := proto.ParseReadWriteBody(body)
-		if err != nil {
-			return proto.StatusBadBody, nil, nil
-		}
-		if err := export.SessionService().Write(sessionID, offset, data); err != nil {
-			return MapSessionErrorStatus(err), nil, nil
-		}
-		return proto.StatusOK, nil, nil
-	default:
-		return proto.StatusUnsupportedOp, nil, nil
-	}
+	status, responseBody := dataPlane.RoundTrip(sessionID, opCode, body)
+	return status, responseBody, nil
 }
 
 func (b *LocalAdapter) SendNotice(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) error {
-	export, ok := b.exportsByRoute[routeConnectionID]
+	dataPlane, ok := b.dataPlanesByRoute[routeConnectionID]
 	if !ok {
 		return nil
 	}
 
 	switch opCode {
 	case proto.OpSessionCloseNotice:
-		if sessionID == 0 {
-			return fmt.Errorf("session close notice requires session id")
-		}
-		if _, err := proto.ParseSessionCloseNoticeBody(body); err != nil {
-			return fmt.Errorf("session close notice body: %w", err)
-		}
-		export.SessionService().Close(sessionID)
-		return nil
+		return dataPlane.Close(sessionID, body)
 	default:
 		return fmt.Errorf("unsupported local adapter notice op: %d", opCode)
 	}

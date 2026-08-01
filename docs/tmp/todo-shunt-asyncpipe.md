@@ -338,12 +338,12 @@ SessionService.Write
 - `whole` 通过特殊 backend 参数接入现有内核：`NewLocalAdapter(exports, dataPlaneConfig)` 提供本地 route/session proxy，`dataPlaneConfig` 只注入压缩开关；`embedded://whole/<disk>` 只用于标识本地 fixed route。whole 没有重新解析 client payload，也没有重新实现 auth、open、heartbeat、session ownership 或 client connection watchdog。
 - `whole` 只复用自己的本地导出集合，并通过 `SetDataChangedHandler`、`SetDataChangedNotifier` 和 client notice notifier 完成装配。它不走 `StorerRegister`、外部 route connection 或 `LinkHeartbeat`，这是 whole 与 storer 两种部署形态的真实生命周期差异，不是协议重复实现。
 
-#### 仍然存在的重复应用分派
+#### 已收敛的共享应用语义
 
-- `server/internal/storer/gateway/local_adapter.go` 的 `LocalAdapter.RoundTrip` 和 `server/internal/storer/gateway/link/data_plane_handler.go` 的 `dataPlaneHandler` 都再次按 `SessionDescribe / ReadAt / WriteAt` 做 body 解析、调用 `SessionService`、构造 response，并各自维护一份 session error 到 protocol status 的映射。
-- 这不是第二套 wire format：两处仍然调用同一份 `proto.Parse*`、`proto.Build*`。但它们已经是两份相近的 data-plane 应用分派逻辑，后续很容易出现某一边先修了校验、压缩或错误语义，另一边没有同步。
+- `server/internal/storer/gateway/data_plane_semantics.go` 的 `SessionDataPlane` 现在统一承载 `SessionDescribe / ReadAt / WriteAt` 的 body 校验、`SessionService` 调用、压缩 response body、close 和 session error status 语义。
+- `LocalAdapter` 与 `storer/gateway/link/data_plane_handler` 只保留 route lookup、connection/session header 和各自的 response/notice 边界；没有再各自维护一套 data-plane dispatch。
 - `server/internal/gateway/storer/data_plane.go` 的职责不同：它是 Gateway 到远端 storer 的 request/response proxy，必须负责 route connection 查找、request/session 改写和 response 校验；不能把它与本地 backend 直接混成一个 handler。
-- 不能简单让 whole 复用远端 `dataPlaneHandler`。远端 handler 依赖 storer link connection、注册后的 connection ID 和 LinkHeartbeat watchdog；whole 需要的是进程内 route/backend 实现。正确的收敛方向是提取共享的 data-plane 语义核心或统一状态映射，再由本地 adapter 和远端 wire handler 分别提供边界装配，不是再增加一层薄桥接。
+- whole 不能直接复用远端 wire handler：远端 handler 依赖 storer link connection、注册后的 connection ID 和 LinkHeartbeat watchdog；whole 通过 `SessionDataPlane` 复用业务语义，再由本地 adapter 提供进程内 route/backend 边界。
 
 #### 不应强行合并的边界
 
@@ -351,7 +351,7 @@ SessionService.Write
 - gateway-storer 的 `link_runtime.go` 需要处理 register 前状态、storer notice 和 pending response 分发；它可以复用底层 reader/classifier、physical writer 和关闭收束组件，但不能直接复用 client-facing session handler。
 - Rust `windows/network-core` 与 Go `server/internal/proto` 是跨语言的两份协议实现，不属于 server 内重复代码；它们应通过协议兼容测试保持一致，不能为了“单一实现”跨语言强行抽取不可用的共享代码。
 
-结论：当前 `whole` 已经直接复用现成的协议、transport 和 Gateway client 内核，生产代码没有另写一套 whole 网关。需要纳入本次异步流水线重构的复用收敛点，是两份 storer data-plane 应用分派和两类连接 runtime 对底层 reader/classifier 生命周期的重复组织。
+结论：当前 `whole` 已经直接复用现成的协议、transport、Gateway client 内核和共享 session data-plane 语义，生产代码没有另写一套 whole 网关。剩余复用工作主要是 whole/独立 Gateway 的行为 parity 测试，以及两类连接 runtime 关闭语义的共同验证。
 
 ### 2.10 其他可能导致控制帧饥饿的入口
 
@@ -562,7 +562,7 @@ SessionService.Write
 - [ ] 保持 `server/internal/proto` 作为 server wire/body/压缩语义的唯一实现；新增异步 dispatcher 不得重新实现 header、body 或 status 编码。
 - [ ] 保持 `server/internal/transport`、`PriorityWriter` 和 urgent control gate 的唯一底层实现；client connection、storer link 和 gateway-storer RPC 只通过参数和边界 handler 装配差异。
 - [ ] 保持 Gateway 与 whole 共用 `gatewayclient.NewHandler`、`ServeAcceptedClientConnection` 和 client connection state 语义；whole 只注入 `LocalAdapter`、本地 TLS 和本地 notice notifier 等特殊参数。
-- [ ] 将 `LocalAdapter` 与 `storer/gateway/link/data_plane_handler` 的重复 data-plane dispatch、session error mapping 和 response 语义收敛到共享核心；共享核心不能反向依赖具体网络连接。
+- [x] 将 `LocalAdapter` 与 `storer/gateway/link/data_plane_handler` 的重复 data-plane dispatch、session error mapping 和 response 语义收敛到共享核心；共享核心不能反向依赖具体网络连接。
 - [ ] 对 `gateway/storer/data_plane.go` 保留其 remote proxy 边界：route lookup、request/session 映射、上游 response 校验属于 Gateway 语义，不下沉到本地 backend，也不复制到 whole。
 - [ ] 对 gateway-storer register/notice/pending-response 的特殊生命周期复用通用 reader/classifier、writer 和 close primitive，不复制 client-facing auth/session handler。
 - [ ] 增加 whole 与独立 Gateway 的协议 parity 测试：同一组 auth/open/describe/read/write/close/heartbeat 输入，在两种装配下产生相同的 client-facing header、body、status 和 urgent 分类。
@@ -570,10 +570,10 @@ SessionService.Write
 
 ### 3.9 同步文档和收束
 
-- [ ] 实现完成后同步更新 `docs/development/runtime-structure.md` 的运行时结构基线。
+- [x] 实现完成后同步更新 `docs/development/runtime-structure.md` 的运行时结构基线。
 - [ ] 若正式协议并发边界发生变化，更新 `docs/protocols/network/` 对应边界文档。
 - [ ] 更新 `docs/projects/server/network.md` 的连接层发送、notice bridge 和 data changed 口径。
-- [ ] 每个子步骤完成后写入对应日期的 `docs/progress/YYYY-MM-DD.md`。
+- [x] 每个子步骤完成后写入对应日期的 `docs/progress/YYYY-MM-DD.md`。
 - [ ] 当前 todo 只保留尚未完成的工作；完成项归档后从本文档删除或重写为下一轮待办。
 
 ## 4. 开发原则约束
