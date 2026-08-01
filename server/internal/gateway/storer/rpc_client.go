@@ -22,19 +22,31 @@ type connection struct {
 
 	pendingMu sync.Mutex
 	pending   map[uint64]chan []byte
+	closeOnce sync.Once
 
 	heartbeatStop chan struct{}
 	heartbeatOnce sync.Once
 }
 
 func newConnection(id uint64, conn net.Conn) *connection {
-	return &connection{
+	return newConnectionWithWriteTimeout(id, conn, 0)
+}
+
+func newConnectionWithWriteTimeout(id uint64, conn net.Conn, writeTimeout time.Duration) *connection {
+	connection := &connection{
 		id:            id,
 		conn:          conn,
-		writer:        transport.NewPriorityWriter(conn),
+		writer:        transport.NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
 		pending:       make(map[uint64]chan []byte),
 		heartbeatStop: make(chan struct{}),
 	}
+	go connection.watchWriter()
+	return connection
+}
+
+func (c *connection) watchWriter() {
+	<-c.writer.Done()
+	c.closePending()
 }
 
 func (c *connection) roundTrip(payload []byte) ([]byte, error) {
@@ -139,14 +151,16 @@ func (c *connection) markRegistered() {
 }
 
 func (c *connection) closePending() {
-	c.stopHeartbeat()
-	c.writer.Close()
-	c.pendingMu.Lock()
-	for id, ch := range c.pending {
-		delete(c.pending, id)
-		close(ch)
-	}
-	c.pendingMu.Unlock()
+	c.closeOnce.Do(func() {
+		c.stopHeartbeat()
+		c.writer.Close()
+		c.pendingMu.Lock()
+		for id, ch := range c.pending {
+			delete(c.pending, id)
+			close(ch)
+		}
+		c.pendingMu.Unlock()
+	})
 }
 
 func (c *connection) nextNonZeroRequestID() uint64 {

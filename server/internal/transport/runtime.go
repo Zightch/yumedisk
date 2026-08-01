@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 
 	"yumedisk/server/internal/proto"
 )
@@ -49,10 +50,14 @@ type Runtime struct {
 }
 
 func NewRuntime(conn net.Conn, handler Handler) *Runtime {
+	return NewRuntimeWithWriteTimeout(conn, handler, 0)
+}
+
+func NewRuntimeWithWriteTimeout(conn net.Conn, handler Handler, writeTimeout time.Duration) *Runtime {
 	return &Runtime{
 		conn:          conn,
 		handler:       handler,
-		writer:        NewPriorityWriter(conn),
+		writer:        NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
 		done:          make(chan struct{}),
 		closeBarriers: make(map[uint64]chan struct{}),
 	}
@@ -501,11 +506,28 @@ func WriteFrame(w io.Writer, payload []byte) error {
 	var header [2]byte
 	binary.BigEndian.PutUint16(header[:], uint16(len(payload)-1))
 
-	if _, err := w.Write(header[:]); err != nil {
+	if err := writeFull(w, header[:]); err != nil {
 		return err
 	}
-	if _, err := w.Write(payload); err != nil {
+	if err := writeFull(w, payload); err != nil {
 		return err
+	}
+	return nil
+}
+
+func writeFull(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		written, err := w.Write(data)
+		if written < 0 || written > len(data) {
+			return fmt.Errorf("invalid write count %d", written)
+		}
+		data = data[written:]
+		if err != nil {
+			return err
+		}
+		if written == 0 {
+			return io.ErrShortWrite
+		}
 	}
 	return nil
 }

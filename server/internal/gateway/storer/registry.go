@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net"
 	"sync"
+	"time"
 
 	"yumedisk/server/internal/route"
 )
@@ -63,6 +64,10 @@ func (r *Registry) Register(entry route.Entry) error {
 
 func (r *Registry) AttachConnection(connectionID uint64, conn net.Conn) *connection {
 	return r.links.Attach(connectionID, conn)
+}
+
+func (r *Registry) AttachConnectionWithWriteTimeout(connectionID uint64, conn net.Conn, writeTimeout time.Duration) *connection {
+	return r.links.AttachWithWriteTimeout(connectionID, conn, writeTimeout)
 }
 
 func (r *Registry) DisconnectConnection(connectionID uint64) {

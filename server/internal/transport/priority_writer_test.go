@@ -53,6 +53,24 @@ func TestPriorityWriterTryWritePayloadDoesNotWaitForFullNormalQueue(t *testing.T
 	}
 }
 
+func TestPriorityWriterWriteDeadlineClosesBlockedFrame(t *testing.T) {
+	t.Parallel()
+
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+
+	writer := NewPriorityWriterWithWriteTimeout(serverConn, 20*time.Millisecond)
+	if err := writer.WritePayload([]byte("blocked")); err != nil {
+		t.Fatalf("enqueue payload: %v", err)
+	}
+
+	select {
+	case <-writer.Done():
+	case <-time.After(time.Second):
+		t.Fatal("blocked physical write did not hit its deadline")
+	}
+}
+
 type blockingWriteConn struct {
 	writeStarted chan struct{}
 	writeDone    chan error

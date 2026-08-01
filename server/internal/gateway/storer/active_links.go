@@ -1,6 +1,9 @@
 package storer
 
-import "net"
+import (
+	"net"
+	"time"
+)
 
 type activeLinks struct {
 	connections *connectionRegistry
@@ -20,6 +23,10 @@ func (l *activeLinks) SetDisconnectHandler(handler DisconnectHandler) {
 
 func (l *activeLinks) Attach(connectionID uint64, conn net.Conn) *connection {
 	return l.connections.Attach(connectionID, conn)
+}
+
+func (l *activeLinks) AttachWithWriteTimeout(connectionID uint64, conn net.Conn, writeTimeout time.Duration) *connection {
+	return l.connections.AttachWithWriteTimeout(connectionID, conn, writeTimeout)
 }
 
 func (l *activeLinks) Lookup(connectionID uint64) (*connection, bool) {

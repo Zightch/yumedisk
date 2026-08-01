@@ -38,7 +38,7 @@ func newLinkRuntime(
 ) *linkRuntime {
 	return &linkRuntime{
 		registry:          registry,
-		connection:        registry.AttachConnection(connectionID, conn),
+		connection:        registry.AttachConnectionWithWriteTimeout(connectionID, conn, heartbeatTimeout),
 		registerGate:      newRegisterGate(registry.routes, gatewayToken),
 		heartbeatInterval: heartbeatInterval,
 		heartbeatTimeout:  heartbeatTimeout,

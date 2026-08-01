@@ -118,6 +118,46 @@ func TestConnectionClosePendingReleasesAllRoundTrips(t *testing.T) {
 	}
 }
 
+func TestConnectionWriterFailureReleasesPendingRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+
+	conn := newConnection(10, serverConn)
+	result := make(chan error, 1)
+	go func() {
+		_, err := conn.roundTrip(buildPayload(proto.OpReadAt, 1, 77, []byte{1}))
+		result <- err
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		conn.pendingMu.Lock()
+		pendingCount := len(conn.pending)
+		conn.pendingMu.Unlock()
+		if pendingCount == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pending round trip did not register: got=%d", pendingCount)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if err := clientConn.Close(); err != nil {
+		t.Fatalf("close peer connection: %v", err)
+	}
+	select {
+	case err := <-result:
+		if err == nil || err.Error() != "storer connection closed" {
+			t.Fatalf("round trip returned unexpected error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("writer failure did not release pending round trip")
+	}
+}
+
 func TestValidateUrgentControlPayloadAcceptsConfiguredControlFrames(t *testing.T) {
 	t.Parallel()
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"time"
 
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/proto"
@@ -32,6 +33,7 @@ type Handler struct {
 
 type Hooks struct {
 	LogPrefix       string
+	WriteTimeout    time.Duration
 	OnConnected     func(conn net.Conn, state *State)
 	OnRuntimeReady  func(runtime *transport.Runtime, state *State)
 	OnClosed        func(state *State)
@@ -105,7 +107,7 @@ func ServeAcceptedConnection(
 
 	// The transport runtime owns packet framing for this TCP connection; the
 	// higher-level connection state and business protocol run on top of it.
-	runtime := transport.NewRuntime(conn, NewHandler(handler, state))
+	runtime := transport.NewRuntimeWithWriteTimeout(conn, NewHandler(handler, state), hooks.WriteTimeout)
 	if hooks.OnRuntimeReady != nil {
 		hooks.OnRuntimeReady(runtime, state)
 	}

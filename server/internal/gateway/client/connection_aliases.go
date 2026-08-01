@@ -27,5 +27,8 @@ func ServeAcceptedClientConnection(
 			return newClientHeartbeatWatchdog(clientHeartbeatTimeout)
 		}
 	}
+	if hooks.WriteTimeout <= 0 {
+		hooks.WriteTimeout = clientHeartbeatTimeout
+	}
 	connectionpkg.ServeAcceptedConnection(ctx, conn, handler, connectionID, hooks)
 }

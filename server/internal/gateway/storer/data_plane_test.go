@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -173,6 +174,18 @@ func TestDataPlaneCloseNoticeDoesNotWaitForFullUrgentQueue(t *testing.T) {
 	conn := registry.AttachConnection(9, serverConn)
 
 	body := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose)
+	if err := conn.writer.WriteUrgentControl(proto.BuildNotice(
+		proto.OpSessionCloseNotice,
+		1,
+		body,
+	)); err != nil {
+		t.Fatalf("enqueue current close notice: %v", err)
+	}
+	var frameHeader [2]byte
+	if _, err := io.ReadFull(clientConn, frameHeader[:]); err != nil {
+		t.Fatalf("read current frame header: %v", err)
+	}
+
 	queueFull := false
 	for index := 0; index < 64; index++ {
 		if err := registry.DataPlane().SendNotice(9, uint64(index+1), proto.OpSessionCloseNotice, body); err != nil {

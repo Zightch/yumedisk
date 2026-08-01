@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"time"
 )
 
 var ErrOutputQueueFull = errors.New("transport output queue full")
@@ -27,10 +28,12 @@ type writeRequest struct {
 }
 
 type PriorityWriter struct {
-	conn net.Conn
+	conn         net.Conn
+	writeTimeout time.Duration
 
 	mu        sync.Mutex
 	ready     *sync.Cond
+	done      chan struct{}
 	heartbeat []*writeRequest
 	urgent    []*writeRequest
 	normal    []*writeRequest
@@ -38,10 +41,23 @@ type PriorityWriter struct {
 }
 
 func NewPriorityWriter(conn net.Conn) *PriorityWriter {
-	writer := &PriorityWriter{conn: conn}
+	return NewPriorityWriterWithWriteTimeout(conn, 0)
+}
+
+func NewPriorityWriterWithWriteTimeout(conn net.Conn, writeTimeout time.Duration) *PriorityWriter {
+	writer := &PriorityWriter{
+		conn:         conn,
+		writeTimeout: writeTimeout,
+		done:         make(chan struct{}),
+	}
 	writer.ready = sync.NewCond(&writer.mu)
 	go writer.run()
 	return writer
+}
+
+// Done is closed when the writer can no longer accept or send frames.
+func (w *PriorityWriter) Done() <-chan struct{} {
+	return w.done
 }
 
 func (w *PriorityWriter) WritePayload(payload []byte) error {
@@ -172,7 +188,19 @@ func (w *PriorityWriter) run() {
 		if request == nil {
 			return
 		}
+		if w.writeTimeout > 0 {
+			if err := w.conn.SetWriteDeadline(time.Now().Add(w.writeTimeout)); err != nil {
+				w.failPending()
+				_ = w.conn.Close()
+				return
+			}
+		}
 		err := WriteFrame(w.conn, request.payload)
+		if w.writeTimeout > 0 {
+			if clearErr := w.conn.SetWriteDeadline(time.Time{}); err == nil {
+				err = clearErr
+			}
+		}
 		if err != nil {
 			w.failPending()
 			_ = w.conn.Close()
@@ -222,5 +250,6 @@ func (w *PriorityWriter) failPending() {
 	w.urgent = nil
 	w.normal = nil
 	w.ready.Broadcast()
+	close(w.done)
 	w.mu.Unlock()
 }

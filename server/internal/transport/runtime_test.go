@@ -264,6 +264,24 @@ func TestReadFrameIntoAndWriteFrame(t *testing.T) {
 	}
 }
 
+func TestWriteFrameCompletesShortWrites(t *testing.T) {
+	t.Parallel()
+
+	var stream shortWriter
+	stream.max = 1
+	if err := WriteFrame(&stream, []byte("hello")); err != nil {
+		t.Fatalf("WriteFrame returned error: %v", err)
+	}
+
+	got, err := ReadFrameInto(&stream.Buffer, make([]byte, MaxPayloadSize))
+	if err != nil {
+		t.Fatalf("ReadFrameInto returned error: %v", err)
+	}
+	if string(got) != "hello" {
+		t.Fatalf("payload mismatch: got %q", string(got))
+	}
+}
+
 func TestReadFrameIntoRejectsSmallBuffer(t *testing.T) {
 	t.Parallel()
 
@@ -1107,6 +1125,18 @@ func takeFrame(payload []byte) []byte {
 		panic(err)
 	}
 	return frame.Bytes()
+}
+
+type shortWriter struct {
+	bytes.Buffer
+	max int
+}
+
+func (w *shortWriter) Write(data []byte) (int, error) {
+	if len(data) > w.max {
+		data = data[:w.max]
+	}
+	return w.Buffer.Write(data)
 }
 
 type scriptedAddr string

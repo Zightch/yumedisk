@@ -120,7 +120,7 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 	watchdogErr := watchdog.Start(conn)
 	defer watchdog.Stop()
 
-	runtime := transport.NewRuntime(conn, handler)
+	runtime := transport.NewRuntimeWithWriteTimeout(conn, handler, r.heartbeatTimeout)
 	r.setActiveRuntime(runtime)
 	defer r.setActiveRuntime(nil)
 	done := make(chan error, 1)
