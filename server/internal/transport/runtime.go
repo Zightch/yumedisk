@@ -20,6 +20,7 @@ const (
 	heartbeatLaneCapacity = 8
 	lifecycleLaneCapacity = 16
 	dataPipelineCapacity  = 1
+	dataInFlightCapacity  = 2
 )
 
 var (
@@ -61,10 +62,16 @@ func (r *Runtime) Run() error {
 	heartbeats := make(chan []byte, heartbeatLaneCapacity)
 	lifecycle := make(chan []byte, lifecycleLaneCapacity)
 	data := make(chan []byte, dataPipelineCapacity)
+	dataSlots := make(chan struct{}, dataInFlightCapacity)
+	dataCompletions := make(chan *dataTask, dataInFlightCapacity)
+	dataWorkerOne := make(chan *dataTask, 1)
+	dataWorkerTwo := make(chan *dataTask, 1)
 
 	go r.runLane(heartbeats)
 	go r.runLifecycleLane(lifecycle)
-	go r.runDataLane(data)
+	go r.runDataScheduler(data, dataSlots, dataCompletions, dataWorkerOne, dataWorkerTwo)
+	go r.runDataWorker(dataWorkerOne, dataCompletions)
+	go r.runDataWorker(dataWorkerTwo, dataCompletions)
 
 	buffer := make([]byte, MaxPayloadSize)
 
@@ -95,10 +102,22 @@ func (r *Runtime) Run() error {
 		switch lane {
 		case frameLaneHeartbeat:
 			target = heartbeats
-		case frameLaneData:
-			target = data
-		default:
+		case frameLaneLifecycle:
 			target = lifecycle
+		}
+		if lane == frameLaneData {
+			select {
+			case dataSlots <- struct{}{}:
+			case <-r.done:
+				return r.terminalError()
+			}
+			select {
+			case data <- frame:
+			case <-r.done:
+				<-dataSlots
+				return r.terminalError()
+			}
+			continue
 		}
 
 		select {
@@ -206,31 +225,157 @@ func (r *Runtime) runLifecycleLane(payloads <-chan []byte) {
 	}
 }
 
-func (r *Runtime) runDataLane(payloads <-chan []byte) {
+type dataTask struct {
+	payload   []byte
+	sessionID uint64
+	opCode    uint8
+	workerID  uint8
+}
+
+type dataSessionQueue struct {
+	pending     []*dataTask
+	activeReads int
+	activeWrite bool
+}
+
+func (r *Runtime) runDataScheduler(
+	payloads <-chan []byte,
+	slots chan struct{},
+	completions <-chan *dataTask,
+	workerOne chan<- *dataTask,
+	workerTwo chan<- *dataTask,
+) {
+	queues := make(map[uint64]*dataSessionQueue)
+	workerOneBusy := false
+	workerTwoBusy := false
 	for {
+		for r.dispatchDataTask(queues, workerOne, workerTwo, &workerOneBusy, &workerTwoBusy) {
+		}
+
 		select {
 		case <-r.done:
 			return
 		case payload := <-payloads:
-			if sessionID, ok := dataSessionID(payload); ok {
-				if barrier := r.sessionCloseBarrier(sessionID); barrier != nil {
-					select {
-					case <-barrier:
-					case <-r.done:
-						return
-					}
-				}
-			}
-			response, err := r.handler.HandlePayload(payload)
+			header, err := proto.ParseHeader(payload)
 			if err != nil {
 				r.stop(err)
 				return
 			}
-			if response == nil {
+			queue := queues[header.SessionID]
+			if queue == nil {
+				queue = &dataSessionQueue{}
+				queues[header.SessionID] = queue
+			}
+			queue.pending = append(queue.pending, &dataTask{
+				payload:   payload,
+				sessionID: header.SessionID,
+				opCode:    header.OpCode,
+			})
+		case task := <-completions:
+			switch task.workerID {
+			case 1:
+				workerOneBusy = false
+			case 2:
+				workerTwoBusy = false
+			default:
+				r.stop(errors.New("data scheduler worker accounting mismatch"))
+				return
+			}
+			queue := queues[task.sessionID]
+			if queue == nil {
 				continue
 			}
-			if err := r.writer.WriteResponsePayload(response); err != nil {
+			switch task.opCode {
+			case proto.OpReadAt:
+				if queue.activeReads > 0 {
+					queue.activeReads--
+				}
+			case proto.OpWriteAt:
+				queue.activeWrite = false
+			}
+			select {
+			case <-slots:
+			default:
+				r.stop(errors.New("data scheduler slot accounting mismatch"))
+				return
+			}
+			if len(queue.pending) == 0 && queue.activeReads == 0 && !queue.activeWrite {
+				delete(queues, task.sessionID)
+			}
+		}
+	}
+}
+
+func (r *Runtime) dispatchDataTask(
+	queues map[uint64]*dataSessionQueue,
+	workerOne chan<- *dataTask,
+	workerTwo chan<- *dataTask,
+	workerOneBusy *bool,
+	workerTwoBusy *bool,
+) bool {
+	for _, queue := range queues {
+		if len(queue.pending) == 0 {
+			continue
+		}
+		task := queue.pending[0]
+		if task.opCode == proto.OpWriteAt && (queue.activeWrite || queue.activeReads != 0) {
+			continue
+		}
+		if task.opCode != proto.OpReadAt && task.opCode != proto.OpWriteAt {
+			r.stop(errors.New("data scheduler received non-data opcode"))
+			return false
+		}
+
+		if !*workerOneBusy {
+			task.workerID = 1
+			workerOne <- task
+			*workerOneBusy = true
+		} else if !*workerTwoBusy {
+			task.workerID = 2
+			workerTwo <- task
+			*workerTwoBusy = true
+		} else {
+			continue
+		}
+
+		queue.pending = queue.pending[1:]
+		if task.opCode == proto.OpReadAt {
+			queue.activeReads++
+		} else {
+			queue.activeWrite = true
+		}
+		return true
+	}
+	return false
+}
+
+func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *dataTask) {
+	for {
+		select {
+		case <-r.done:
+			return
+		case task := <-tasks:
+			if barrier := r.sessionCloseBarrier(task.sessionID); barrier != nil {
+				select {
+				case <-barrier:
+				case <-r.done:
+					return
+				}
+			}
+			response, err := r.handler.HandlePayload(task.payload)
+			if err != nil {
 				r.stop(err)
+				return
+			}
+			if response != nil {
+				if err := r.writer.WriteResponsePayload(response); err != nil {
+					r.stop(err)
+					return
+				}
+			}
+			select {
+			case completions <- task:
+			case <-r.done:
 				return
 			}
 		}
@@ -240,14 +385,6 @@ func (r *Runtime) runDataLane(payloads <-chan []byte) {
 func sessionCloseID(payload []byte) (uint64, bool) {
 	header, err := proto.ParseHeader(payload)
 	if err != nil || header.OpCode != proto.OpSessionCloseNotice || header.Flags != proto.FlagNotice {
-		return 0, false
-	}
-	return header.SessionID, header.SessionID != 0
-}
-
-func dataSessionID(payload []byte) (uint64, bool) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil || (header.OpCode != proto.OpReadAt && header.OpCode != proto.OpWriteAt) {
 		return 0, false
 	}
 	return header.SessionID, header.SessionID != 0

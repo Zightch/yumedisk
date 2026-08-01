@@ -68,6 +68,61 @@ func (h *pipelineHandler) HandlePayload(payload []byte) ([]byte, error) {
 	return buildPayload(proto.OpReadAt, proto.FlagResponse, header.SessionID, nil), nil
 }
 
+type parallelReadHandler struct {
+	started     chan struct{}
+	secondStart chan struct{}
+	readCount   atomic.Int32
+	release     chan struct{}
+}
+
+func (h *parallelReadHandler) HandlePayload(payload []byte) ([]byte, error) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return nil, err
+	}
+	if header.OpCode != proto.OpReadAt {
+		return nil, errors.New("unexpected test payload")
+	}
+	switch h.readCount.Add(1) {
+	case 1:
+		close(h.started)
+	case 2:
+		close(h.secondStart)
+	}
+	<-h.release
+	return buildPayload(proto.OpReadAt, proto.FlagResponse, header.SessionID, nil), nil
+}
+
+type orderedWriteHandler struct {
+	firstStarted  chan struct{}
+	secondStarted chan struct{}
+	releaseFirst  chan struct{}
+	releaseOnce   sync.Once
+	writeCount    atomic.Int32
+}
+
+func (h *orderedWriteHandler) HandlePayload(payload []byte) ([]byte, error) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return nil, err
+	}
+	if header.OpCode != proto.OpWriteAt {
+		return nil, errors.New("unexpected test payload")
+	}
+	switch h.writeCount.Add(1) {
+	case 1:
+		close(h.firstStarted)
+		<-h.releaseFirst
+	case 2:
+		close(h.secondStarted)
+	}
+	return buildPayload(proto.OpWriteAt, proto.FlagResponse, header.SessionID, nil), nil
+}
+
+func (h *orderedWriteHandler) release() {
+	h.releaseOnce.Do(func() { close(h.releaseFirst) })
+}
+
 func (h *blockingHandler) HandlePayload(payload []byte) ([]byte, error) {
 	header, err := proto.ParseHeader(payload)
 	if err != nil {
@@ -463,6 +518,85 @@ func TestRuntimeAcceptsNextDataFrameWhilePreviousResponseIsBlocked(t *testing.T)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("runtime did not stop after pipeline test")
+	}
+}
+
+func TestRuntimeRunsConsecutiveReadsInParallel(t *testing.T) {
+	conn := newScriptedConn(false)
+	defer conn.Close()
+
+	handler := &parallelReadHandler{
+		started:     make(chan struct{}),
+		secondStart: make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	runtime := NewRuntime(conn, handler)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+	defer func() {
+		close(handler.release)
+		conn.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("runtime did not stop after parallel read test")
+		}
+	}()
+
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{1}))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{2}))
+	select {
+	case <-handler.started:
+	case <-time.After(time.Second):
+		t.Fatal("first read did not start")
+	}
+	select {
+	case <-handler.secondStart:
+	case <-time.After(time.Second):
+		t.Fatal("second read did not start while first read was active")
+	}
+}
+
+func TestRuntimeSerializesWritesWithinOneSession(t *testing.T) {
+	conn := newScriptedConn(false)
+	defer conn.Close()
+
+	handler := &orderedWriteHandler{
+		firstStarted:  make(chan struct{}),
+		secondStarted: make(chan struct{}),
+		releaseFirst:  make(chan struct{}),
+	}
+	runtime := NewRuntime(conn, handler)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+	defer func() {
+		handler.release()
+		conn.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("runtime did not stop after ordered write test")
+		}
+	}()
+
+	conn.enqueueReadPayload(buildPayload(proto.OpWriteAt, 0, 7, []byte{1}))
+	select {
+	case <-handler.firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first write did not start")
+	}
+	conn.enqueueReadPayload(buildPayload(proto.OpWriteAt, 0, 7, []byte{2}))
+	select {
+	case <-handler.secondStarted:
+		t.Fatal("second write started before first write completed")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	handler.release()
+	select {
+	case <-handler.secondStarted:
+	case <-time.After(time.Second):
+		t.Fatal("second write did not start after first write completed")
 	}
 }
 
