@@ -49,6 +49,10 @@ func (c *connection) sendUrgentControl(payload []byte) error {
 	return c.writer.WriteUrgentControl(payload)
 }
 
+func (c *connection) trySendUrgentControl(payload []byte) error {
+	return c.writer.TryWriteUrgentControl(payload)
+}
+
 func (c *connection) roundTripUrgentControl(payload []byte) ([]byte, error) {
 	return c.roundTripUrgentControlWithTimeout(payload, 0)
 }

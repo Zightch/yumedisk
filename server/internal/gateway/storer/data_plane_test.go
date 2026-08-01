@@ -2,9 +2,11 @@ package storer
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/transport"
@@ -159,4 +161,44 @@ func TestDataPlaneSendNoticePassesThroughOpaqueBody(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestDataPlaneCloseNoticeDoesNotWaitForFullUrgentQueue(t *testing.T) {
+	t.Parallel()
+
+	registry := NewRegistry()
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	conn := registry.AttachConnection(9, serverConn)
+
+	body := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose)
+	queueFull := false
+	for index := 0; index < 64; index++ {
+		if err := registry.DataPlane().SendNotice(9, uint64(index+1), proto.OpSessionCloseNotice, body); err != nil {
+			if !errors.Is(err, transport.ErrOutputQueueFull) {
+				t.Fatalf("enqueue close notice %d: %v", index, err)
+			}
+			queueFull = true
+			break
+		}
+	}
+	if !queueFull {
+		t.Fatal("urgent queue did not become full")
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- registry.DataPlane().SendNotice(9, 99, proto.OpSessionCloseNotice, body)
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, transport.ErrOutputQueueFull) {
+			t.Fatalf("unexpected full urgent queue error: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("close notice waited behind a full urgent queue")
+	}
+
+	conn.closePending()
 }
