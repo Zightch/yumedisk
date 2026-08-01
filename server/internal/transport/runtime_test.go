@@ -49,6 +49,32 @@ type blockingHandler struct {
 	heartbeatOnce   sync.Once
 }
 
+type blockingLifecycleHandler struct {
+	lifecycleStarted chan struct{}
+	releaseLifecycle chan struct{}
+	dataSeen         chan struct{}
+	lifecycleOnce    sync.Once
+	dataOnce         sync.Once
+}
+
+func (h *blockingLifecycleHandler) HandlePayload(payload []byte) ([]byte, error) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return nil, err
+	}
+	switch header.OpCode {
+	case proto.OpSessionOpen:
+		h.lifecycleOnce.Do(func() { close(h.lifecycleStarted) })
+		<-h.releaseLifecycle
+		return buildPayload(proto.OpSessionOpen, proto.FlagResponse, 0, nil), nil
+	case proto.OpReadAt:
+		h.dataOnce.Do(func() { close(h.dataSeen) })
+		return buildPayload(proto.OpReadAt, proto.FlagResponse, header.SessionID, nil), nil
+	default:
+		return nil, errors.New("unexpected lifecycle concurrency test opcode")
+	}
+}
+
 type pipelineHandler struct {
 	dataSeen       chan struct{}
 	dataCount      atomic.Int32
@@ -688,6 +714,47 @@ func TestRuntimeDoesNotStarveHeartbeatBehindBlockedDataHandler(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("runtime did not stop after test completion")
+	}
+}
+
+func TestRuntimeRunsDataWhileLifecycleHandlerIsBlocked(t *testing.T) {
+	t.Parallel()
+
+	conn := newScriptedConn(false)
+	defer conn.Close()
+	handler := &blockingLifecycleHandler{
+		lifecycleStarted: make(chan struct{}),
+		releaseLifecycle: make(chan struct{}),
+		dataSeen:         make(chan struct{}),
+	}
+	runtime := NewRuntime(conn, handler)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+
+	conn.enqueueReadPayload(buildPayload(proto.OpSessionOpen, 0, 0, nil))
+	select {
+	case <-handler.lifecycleStarted:
+	case <-time.After(time.Second):
+		runtime.Close()
+		t.Fatal("lifecycle handler did not start")
+	}
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, nil))
+	select {
+	case <-handler.dataSeen:
+	case <-time.After(time.Second):
+		close(handler.releaseLifecycle)
+		runtime.Close()
+		t.Fatal("data handler was starved behind blocked lifecycle handler")
+	}
+
+	close(handler.releaseLifecycle)
+	if err := runtime.Close(); err != nil {
+		t.Fatalf("close runtime: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not stop after lifecycle concurrency test")
 	}
 }
 

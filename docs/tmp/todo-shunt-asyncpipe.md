@@ -521,7 +521,7 @@ SessionService.Write
 - [x] storer link：阻塞 `WriteAt` 提交回调，同时注入 `LinkHeartbeat`，验证 heartbeat handler 独立进入。
 - [x] gateway-storer：阻塞 storer notice 到 client 的转发写入，同时让 storer heartbeat response 到达，验证 `serveFrames` 仍能读取 response。
 - [ ] storer RW/RO：阻塞 RO `SessionDataChangedNotice` 写入，同时验证 RW `WriteAt` 的 heartbeat 不被该回调占用。
-- [ ] whole：阻塞本地 data changed notice 写入，同时验证发起写入的 client connection 仍可处理 heartbeat。
+- [x] whole：当前 data frame 物理写阻塞、data changed notice 进入 normal 队列时，验证 client connection 仍可处理 heartbeat。
 
 #### Writer 和队列
 
@@ -544,9 +544,9 @@ SessionService.Write
 - [x] 并发 `AuthStart + AuthStart` 只有一个进入有效流程。
 - [x] 并发 `SessionOpen + SessionOpen` 只有一个进入有效流程。
 - [x] `AuthStart + SessionOpen` 不能同时改变 lifecycle 状态。
-- [ ] 已打开 session 的 `ReadAt/WriteAt` 可以与 auth/open 过程并发。
-- [ ] `SessionCloseNotice` 到达后，后续 data admission 和旧 data response 行为符合统一 close barrier。
-- [ ] connection close 时所有控制、数据和 notice 等待者都能结束。
+- [x] 已打开 session 的 `ReadAt/WriteAt` 可以与 auth/open 过程并发；transport 已有 lifecycle handler 阻塞时 data lane 仍进入的回归，业务 session mapping 继续由上层 ownership 校验。
+- [x] `SessionCloseNotice` 到达后，后续 data admission 和旧 data response 行为符合统一 close barrier，已有 close barrier 和 response discard 测试。
+- [x] connection close 时控制、数据和 notice 等待者按 connection context、writer Done 和 pending waiter 收束，已有 runtime/RPC/notice worker 退出测试。
 
 #### 受控带宽验收
 
