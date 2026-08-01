@@ -39,6 +39,38 @@ func (h *stubHandler) HandlePayload(payload []byte) ([]byte, error) {
 	return response, nil
 }
 
+type blockingHandler struct {
+	dataStarted     chan struct{}
+	dataStartedOnce sync.Once
+	releaseData     chan struct{}
+	releaseDataOnce sync.Once
+	heartbeatSeen   chan struct{}
+	heartbeatOnce   sync.Once
+}
+
+func (h *blockingHandler) HandlePayload(payload []byte) ([]byte, error) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return nil, err
+	}
+
+	switch header.OpCode {
+	case proto.OpReadAt:
+		h.dataStartedOnce.Do(func() { close(h.dataStarted) })
+		<-h.releaseData
+		return buildPayload(proto.OpReadAt, proto.FlagResponse, header.SessionID, nil), nil
+	case proto.OpConnHeartbeat:
+		h.heartbeatOnce.Do(func() { close(h.heartbeatSeen) })
+		return buildPayload(proto.OpConnHeartbeat, proto.FlagResponse, 0, nil), nil
+	default:
+		return nil, errors.New("unexpected test payload")
+	}
+}
+
+func (h *blockingHandler) release() {
+	h.releaseDataOnce.Do(func() { close(h.releaseData) })
+}
+
 func TestReadFrameIntoAndWriteFrame(t *testing.T) {
 	t.Parallel()
 
@@ -274,6 +306,49 @@ func TestRuntimePrioritizesControlResponsesOverQueuedNormalWrites(t *testing.T) 
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("runtime did not stop after connection close")
+	}
+}
+
+func TestRuntimeDoesNotStarveHeartbeatBehindBlockedDataHandler(t *testing.T) {
+	conn := newScriptedConn(false)
+	defer conn.Close()
+
+	handler := &blockingHandler{
+		dataStarted:   make(chan struct{}),
+		releaseData:   make(chan struct{}),
+		heartbeatSeen: make(chan struct{}),
+	}
+	runtime := NewRuntime(conn, handler)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{1}))
+	select {
+	case <-handler.dataStarted:
+	case <-time.After(time.Second):
+		t.Fatal("data handler did not start")
+	}
+
+	conn.enqueueReadPayload(buildPayload(proto.OpConnHeartbeat, 0, 0, nil))
+	select {
+	case <-handler.heartbeatSeen:
+	case <-time.After(100 * time.Millisecond):
+		handler.release()
+		conn.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("runtime did not stop after releasing blocked data handler")
+		}
+		t.Fatal("heartbeat was starved behind a blocked data handler")
+	}
+
+	handler.release()
+	conn.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not stop after test completion")
 	}
 }
 

@@ -622,9 +622,13 @@ mod tests {
     use crate::network::PROTOCOL_VERSION;
     use crate::network::ProtocolHeader;
     use crate::network::ProtocolStatusCode;
+    use std::collections::VecDeque;
     use std::io::Cursor;
-    use std::net::TcpListener;
+    use std::io::{self, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::thread;
+    use std::time::Duration;
 
     fn build_payload(op_code: ClientOperationCode, flags: u8) -> Vec<u8> {
         ProtocolHeader {
@@ -642,6 +646,135 @@ mod tests {
             },
         }
         .encode(&[])
+    }
+
+    struct ControlledIo {
+        state: Arc<(Mutex<ControlledIoState>, Condvar)>,
+        write_started: mpsc::Sender<()>,
+    }
+
+    struct ControlledIoController {
+        state: Arc<(Mutex<ControlledIoState>, Condvar)>,
+        write_started: mpsc::Receiver<()>,
+    }
+
+    struct ControlledIoState {
+        read_buffer: VecDeque<u8>,
+        release_write: bool,
+        closed: bool,
+    }
+
+    fn controlled_io() -> (ControlledIo, ControlledIoController) {
+        let state = Arc::new((
+            Mutex::new(ControlledIoState {
+                read_buffer: VecDeque::new(),
+                release_write: false,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let (write_started, write_started_rx) = mpsc::channel();
+        (
+            ControlledIo {
+                state: Arc::clone(&state),
+                write_started,
+            },
+            ControlledIoController {
+                state,
+                write_started: write_started_rx,
+            },
+        )
+    }
+
+    impl ControlledIoController {
+        fn wait_write_started(&self) {
+            self.write_started
+                .recv_timeout(Duration::from_secs(1))
+                .expect("controlled write should start");
+        }
+
+        fn inject_payload(&self, payload: &[u8]) {
+            let mut frame = Vec::new();
+            write_frame(&mut frame, payload).expect("test frame should encode");
+
+            let (lock, ready) = &*self.state;
+            let mut state = lock.lock().expect("controlled io state poisoned");
+            state.read_buffer.extend(frame);
+            ready.notify_all();
+        }
+
+        fn release_write(&self) {
+            let (lock, ready) = &*self.state;
+            let mut state = lock.lock().expect("controlled io state poisoned");
+            state.release_write = true;
+            ready.notify_all();
+        }
+
+        fn close(&self) {
+            let (lock, ready) = &*self.state;
+            let mut state = lock.lock().expect("controlled io state poisoned");
+            state.closed = true;
+            state.release_write = true;
+            ready.notify_all();
+        }
+    }
+
+    impl Read for ControlledIo {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let (lock, ready) = &*self.state;
+            let mut state = lock.lock().expect("controlled io state poisoned");
+            loop {
+                if !state.read_buffer.is_empty() {
+                    let count = buffer.len().min(state.read_buffer.len());
+                    for slot in &mut buffer[..count] {
+                        *slot = state.read_buffer.pop_front().expect("buffer has data");
+                    }
+                    return Ok(count);
+                }
+                if state.closed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "controlled io closed",
+                    ));
+                }
+                state = ready.wait(state).expect("controlled io state poisoned");
+            }
+        }
+    }
+
+    impl Write for ControlledIo {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if buffer.len() == 2 {
+                return Ok(buffer.len());
+            }
+
+            let _ = self.write_started.send(());
+            let (lock, ready) = &*self.state;
+            let mut state = lock.lock().expect("controlled io state poisoned");
+            while !state.release_write && !state.closed {
+                state = ready.wait(state).expect("controlled io state poisoned");
+            }
+            if state.closed {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "controlled io closed",
+                ));
+            }
+            state.release_write = false;
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn shutdown_stream_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind shutdown listener");
+        let client = TcpStream::connect(listener.local_addr().expect("shutdown address"))
+            .expect("connect shutdown stream");
+        let server = listener.accept().expect("accept shutdown stream").0;
+        (client, server)
     }
 
     #[test]
@@ -797,6 +930,50 @@ mod tests {
 
         transport.close().expect("close should succeed");
         server.join().expect("server thread should join");
+    }
+
+    #[test]
+    fn transport_client_does_not_starve_inbound_response_behind_queued_normal_frame() {
+        let (io, controller) = controlled_io();
+        let (shutdown_stream, _shutdown_peer) = shutdown_stream_pair();
+        let transport = Arc::new(TransportClient::new(TransportEndpoint::new(
+            "controlled://transport".to_string(),
+        )));
+        transport
+            .connect_with_wrapped_stream(io, shutdown_stream)
+            .expect("connect with controlled stream should succeed");
+
+        transport
+            .send_payload(vec![0xA5; 8])
+            .expect("first normal frame should enqueue");
+        controller.wait_write_started();
+
+        transport
+            .send_payload(vec![0x5A; 8])
+            .expect("second normal frame should stay queued");
+
+        let receive_transport = Arc::clone(&transport);
+        let (receive_done_tx, receive_done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = receive_done_tx.send(receive_transport.recv_payload());
+        });
+        controller.inject_payload(b"heartbeat-response");
+        controller.release_write();
+
+        let result = receive_done_rx.recv_timeout(Duration::from_millis(200));
+        match result {
+            Ok(Ok(payload)) => assert_eq!(payload, b"heartbeat-response"),
+            Ok(Err(error)) => panic!("transport failed before receiving response: {error}"),
+            Err(_) => {
+                controller.close();
+                let _ = transport.close();
+                let _ = receive_done_rx.recv_timeout(Duration::from_secs(1));
+                panic!("inbound response was starved behind queued normal output");
+            }
+        }
+
+        controller.close();
+        transport.close().expect("close controlled transport");
     }
 
     #[test]
