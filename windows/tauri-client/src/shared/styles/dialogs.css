@@ -493,3 +493,15 @@
   flex-direction: column;
   gap: 16px;
 }
+
+body .eject-cache-message-box .el-message-box__btns .el-button--primary {
+  order: -1;
+}
+
+body .eject-cache-message-box .el-message-box__btns {
+  gap: var(--el-messagebox-padding-primary);
+}
+
+body .eject-cache-message-box .el-message-box__btns .el-button + .el-button {
+  margin-left: 0;
+}

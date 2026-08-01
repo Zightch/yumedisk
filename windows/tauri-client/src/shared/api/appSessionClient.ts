@@ -17,6 +17,17 @@ export async function notifyAppSessionReady(): Promise<void> {
   return invoke<void>("notify_app_session_ready");
 }
 
+export function getErrorCode(error: unknown): string | null {
+  if (error && typeof error === "object") {
+    const code = Reflect.get(error, "code");
+    if (typeof code === "string" && code.length > 0) {
+      return code;
+    }
+  }
+
+  return null;
+}
+
 export function getErrorDetail(error: unknown): string | null {
   if (error && typeof error === "object") {
     const detail = Reflect.get(error, "detail");

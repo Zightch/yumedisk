@@ -55,5 +55,6 @@ pub(super) fn eject_disk(
         disk_catalog.runtime_store_mut(),
         &state.network_client,
         &request.local_disk_id,
+        request.allow_cache_busy,
     )
 }

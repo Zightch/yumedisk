@@ -122,6 +122,8 @@ pub struct MountDiskResponse {
 #[serde(rename_all = "camelCase")]
 pub struct EjectDiskRequestDto {
     pub local_disk_id: String,
+    #[serde(default)]
+    pub allow_cache_busy: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

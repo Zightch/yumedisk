@@ -6,6 +6,7 @@ import { useBrowserImportPreviewFlow } from "../../features/browserImportPreview
 import type { HomeDiskListItem } from "../../entities/disk/model";
 import CreateFileDiskDialog from "../../features/createFileDisk/CreateFileDiskDialog.vue";
 import CreateMemoryDiskDialog from "../../features/createMemoryDisk/CreateMemoryDiskDialog.vue";
+import { useEjectDiskFlow } from "../../features/ejectDisk/useEjectDiskFlow";
 import EditDiskDialog from "../../features/editDisk/EditDiskDialog.vue";
 import { mapHomeDiskDisplayItems } from "../../features/homeBootstrap/homeDisplayMapper";
 import { useHomeBootstrap } from "../../features/homeBootstrap/useHomeBootstrap";
@@ -13,9 +14,6 @@ import { useRemoveDiskFlow } from "../../features/removeDisk/useRemoveDiskFlow";
 import AppSessionStatusDialog from "../../features/appSessionStatus/AppSessionStatusDialog.vue";
 import CreateNetworkDiskDialog from "../../features/createNetworkDisk/CreateNetworkDiskDialog.vue";
 import { DEFAULT_THEME, applyTheme, type AppTheme } from "../../shared/theme/theme";
-import {
-  ejectDisk,
-} from "../../shared/api/diskClient";
 import { getErrorMessage } from "../../shared/api/appSessionClient";
 import AppHeader from "../../widgets/AppHeader/AppHeader.vue";
 import DiskListPanel from "../../widgets/DiskListPanel/DiskListPanel.vue";
@@ -61,6 +59,12 @@ const interactionDisabled = computed(() => rescanLoading.value);
 const { removeDisk } = useRemoveDiskFlow({
   actionLoadingDiskId,
   loadHomeDiskList,
+});
+const { handleEjectDisk } = useEjectDiskFlow({
+  actionLoadingDiskId,
+  interactionDisabled,
+  loadHomeDiskList,
+  runtimeDisks,
 });
 
 function handleOpenMemoryCreate() {
@@ -146,24 +150,6 @@ async function handleMountDisk(
 
   if (message) {
     ElMessage.error(message);
-  }
-}
-
-async function handleEjectDisk(localDiskId: string) {
-  if (interactionDisabled.value) {
-    return;
-  }
-
-  actionLoadingDiskId.value = localDiskId;
-
-  try {
-    await ejectDisk({ localDiskId });
-    ElMessage.success("磁盘已拔出");
-    await loadHomeDiskList({ showLoading: false });
-  } catch (error) {
-    ElMessage.error(getErrorMessage(error));
-  } finally {
-    actionLoadingDiskId.value = null;
   }
 }
 

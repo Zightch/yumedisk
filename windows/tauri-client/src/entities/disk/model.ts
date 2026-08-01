@@ -108,6 +108,7 @@ export interface MountDiskResponse {
 
 export interface EjectDiskRequest {
   localDiskId: string;
+  allowCacheBusy: boolean;
 }
 
 export interface DeleteDiskRequest {

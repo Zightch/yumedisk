@@ -141,6 +141,7 @@ pub fn eject_network_disk(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
+    allow_cache_busy: bool,
 ) -> Result<(), ApiError> {
     let runtime = runtime_store
         .find_runtime_mut(local_disk_id)
@@ -153,6 +154,19 @@ pub fn eject_network_disk(
         ));
     };
 
+    let cache_busy = backend
+        .snapshot_managed_disks()
+        .into_iter()
+        .find(|snapshot| snapshot.target_id == target_id)
+        .is_some_and(|snapshot| snapshot.cache_busy);
+    if should_block_eject_for_cache(cache_busy, allow_cache_busy) {
+        return Err(ApiError::new(
+            "disk-cache-busy",
+            "磁盘当前处于缓存状态，确认后才能拔出",
+            Some(local_disk_id.to_string()),
+        ));
+    }
+
     let mut error_text = String::new();
     let media = backend
         .remove_managed_disk_with_media(target_id, Some(&mut error_text))
@@ -161,6 +175,10 @@ pub fn eject_network_disk(
 
     runtime.set_network_unmounted(runtime.capacity_bytes(), runtime.source_read_only());
     Ok(())
+}
+
+fn should_block_eject_for_cache(cache_busy: bool, allow_cache_busy: bool) -> bool {
+    cache_busy && !allow_cache_busy
 }
 
 pub fn prepare_deleted_network_runtime(
@@ -215,6 +233,7 @@ mod tests {
 
     use super::mount_network_disk;
     use super::prepare_deleted_network_runtime;
+    use super::should_block_eject_for_cache;
     use crate::network::NETWORK_SESSION_MISSING_REASON;
     use crate::state::disk_runtime::DiskRuntime;
     use crate::state::disk_runtime::DiskRuntimeStatus;
@@ -438,5 +457,20 @@ mod tests {
             removed_runtime.runtime.status(),
             &DiskRuntimeStatus::Mounted { target_id: 7 }
         );
+    }
+
+    #[test]
+    fn eject_requires_confirmation_when_cache_is_busy() {
+        assert!(should_block_eject_for_cache(true, false));
+    }
+
+    #[test]
+    fn confirmed_eject_is_allowed_when_cache_is_busy() {
+        assert!(!should_block_eject_for_cache(true, true));
+    }
+
+    #[test]
+    fn eject_is_allowed_when_cache_is_idle() {
+        assert!(!should_block_eject_for_cache(false, false));
     }
 }

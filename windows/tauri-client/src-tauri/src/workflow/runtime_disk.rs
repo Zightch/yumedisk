@@ -64,6 +64,7 @@ pub fn eject_disk(
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     local_disk_id: &str,
+    allow_cache_busy: bool,
 ) -> Result<(), ApiError> {
     network_runtime::sync_runtime_state(backend, runtime_store, network_client_mutex);
 
@@ -78,7 +79,12 @@ pub fn eject_disk(
         })?
         .is_network()
     {
-        return runtime_flow::eject_network_disk(backend, runtime_store, local_disk_id);
+        return runtime_flow::eject_network_disk(
+            backend,
+            runtime_store,
+            local_disk_id,
+            allow_cache_busy,
+        );
     }
 
     disk_service::eject_local_disk(backend, runtime_store, local_disk_id)
