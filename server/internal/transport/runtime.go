@@ -40,6 +40,7 @@ type Runtime struct {
 
 	mu       sync.RWMutex
 	writer   *PriorityWriter
+	metrics  *runtimeMetrics
 	done     chan struct{}
 	stopOnce sync.Once
 	errMu    sync.Mutex
@@ -58,14 +59,19 @@ func NewRuntimeWithWriteTimeout(conn net.Conn, handler Handler, writeTimeout tim
 		conn:          conn,
 		handler:       handler,
 		writer:        NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
+		metrics:       &runtimeMetrics{},
 		done:          make(chan struct{}),
 		closeBarriers: make(map[uint64]chan struct{}),
 	}
 }
 
+func (r *Runtime) Metrics() RuntimeMetricsSnapshot {
+	return r.metrics.snapshot(r.writer.metricsSnapshot())
+}
+
 func (r *Runtime) Run() error {
-	heartbeats := make(chan []byte, heartbeatLaneCapacity)
-	lifecycle := make(chan []byte, lifecycleLaneCapacity)
+	heartbeats := make(chan controlFrame, heartbeatLaneCapacity)
+	lifecycle := make(chan controlFrame, lifecycleLaneCapacity)
 	data := make(chan []byte, dataPipelineCapacity)
 	dataSlots := make(chan struct{}, dataPipelineCapacity)
 	dataCompletions := make(chan *dataTask, dataWorkerCapacity)
@@ -103,7 +109,7 @@ func (r *Runtime) Run() error {
 			r.beginSessionClose(sessionID)
 		}
 		lane := classifyFrame(frame)
-		var target chan []byte
+		var target chan controlFrame
 		switch lane {
 		case frameLaneHeartbeat:
 			target = heartbeats
@@ -125,12 +131,19 @@ func (r *Runtime) Run() error {
 			continue
 		}
 
+		r.metrics.observeControlRead()
+		control := controlFrame{payload: frame, readAt: time.Now()}
 		select {
-		case target <- frame:
+		case target <- control:
 		case <-r.done:
 			return r.terminalError()
 		}
 	}
+}
+
+type controlFrame struct {
+	payload []byte
+	readAt  time.Time
 }
 
 func (r *Runtime) Close() error {
@@ -197,13 +210,14 @@ func classifyFrame(payload []byte) frameLane {
 	}
 }
 
-func (r *Runtime) runLane(payloads <-chan []byte) {
+func (r *Runtime) runLane(payloads <-chan controlFrame) {
 	for {
 		select {
 		case <-r.done:
 			return
-		case payload := <-payloads:
-			response, err := r.handler.HandlePayload(payload)
+		case frame := <-payloads:
+			r.metrics.observeControlHandlerStart(frame.readAt, time.Now())
+			response, err := r.handler.HandlePayload(frame.payload)
 			if err != nil {
 				r.stop(err)
 				return
@@ -215,18 +229,22 @@ func (r *Runtime) runLane(payloads <-chan []byte) {
 				r.stop(err)
 				return
 			}
+			if IsUrgentControlPayload(response) {
+				r.metrics.observeControlResponseEnqueued(frame.readAt, time.Now())
+			}
 		}
 	}
 }
 
-func (r *Runtime) runLifecycleLane(payloads <-chan []byte) {
+func (r *Runtime) runLifecycleLane(payloads <-chan controlFrame) {
 	for {
 		select {
 		case <-r.done:
 			return
-		case payload := <-payloads:
-			sessionID, isClose := sessionCloseID(payload)
-			response, err := r.handler.HandlePayload(payload)
+		case frame := <-payloads:
+			r.metrics.observeControlHandlerStart(frame.readAt, time.Now())
+			sessionID, isClose := sessionCloseID(frame.payload)
+			response, err := r.handler.HandlePayload(frame.payload)
 			if err != nil {
 				r.stop(err)
 				return
@@ -235,6 +253,9 @@ func (r *Runtime) runLifecycleLane(payloads <-chan []byte) {
 				if err := r.writer.WriteResponsePayload(response); err != nil {
 					r.stop(err)
 					return
+				}
+				if IsUrgentControlPayload(response) {
+					r.metrics.observeControlResponseEnqueued(frame.readAt, time.Now())
 				}
 			}
 			if isClose {

@@ -926,6 +926,18 @@ func TestRuntimeKeepsHeartbeatAliveAtThreeMbps(t *testing.T) {
 	if heartbeatHeader.OpCode != proto.OpConnHeartbeat || heartbeatHeader.Flags != proto.FlagResponse {
 		t.Fatalf("unexpected heartbeat response: %+v", heartbeatHeader)
 	}
+	metrics := runtime.Metrics()
+	if metrics.ControlFramesRead != 1 || metrics.ControlHandlersStarted != 1 || metrics.ControlResponsesEnqueued != 1 {
+		t.Fatalf("unexpected control metrics: %+v", metrics)
+	}
+	deadline := time.Now().Add(time.Second)
+	for metrics.UrgentWritesCompleted != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+		metrics = runtime.Metrics()
+	}
+	if metrics.UrgentWritesStarted != 1 || metrics.UrgentWritesCompleted != 1 {
+		t.Fatalf("unexpected urgent write metrics: %+v", metrics)
+	}
 
 	if err := runtime.Close(); err != nil {
 		t.Fatalf("close runtime: %v", err)

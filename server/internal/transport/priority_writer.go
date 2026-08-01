@@ -24,12 +24,15 @@ const (
 )
 
 type writeRequest struct {
-	payload []byte
+	payload    []byte
+	priority   writePriority
+	enqueuedAt time.Time
 }
 
 type PriorityWriter struct {
 	conn         net.Conn
 	writeTimeout time.Duration
+	metrics      *writerMetrics
 
 	mu        sync.Mutex
 	ready     *sync.Cond
@@ -48,6 +51,7 @@ func NewPriorityWriterWithWriteTimeout(conn net.Conn, writeTimeout time.Duration
 	writer := &PriorityWriter{
 		conn:         conn,
 		writeTimeout: writeTimeout,
+		metrics:      &writerMetrics{},
 		done:         make(chan struct{}),
 	}
 	writer.ready = sync.NewCond(&writer.mu)
@@ -58,6 +62,10 @@ func NewPriorityWriterWithWriteTimeout(conn net.Conn, writeTimeout time.Duration
 // Done is closed when the writer can no longer accept or send frames.
 func (w *PriorityWriter) Done() <-chan struct{} {
 	return w.done
+}
+
+func (w *PriorityWriter) metricsSnapshot() priorityWriterMetricsSnapshot {
+	return w.metrics.snapshot()
 }
 
 func (w *PriorityWriter) WritePayload(payload []byte) error {
@@ -114,7 +122,9 @@ func (w *PriorityWriter) Close() {
 
 func (w *PriorityWriter) enqueue(payload []byte, priority writePriority) error {
 	request := &writeRequest{
-		payload: append([]byte(nil), payload...),
+		payload:    append([]byte(nil), payload...),
+		priority:   priority,
+		enqueuedAt: time.Now(),
 	}
 
 	w.mu.Lock()
@@ -143,7 +153,9 @@ func (w *PriorityWriter) enqueue(payload []byte, priority writePriority) error {
 
 func (w *PriorityWriter) tryEnqueue(payload []byte, priority writePriority) error {
 	request := &writeRequest{
-		payload: append([]byte(nil), payload...),
+		payload:    append([]byte(nil), payload...),
+		priority:   priority,
+		enqueuedAt: time.Now(),
 	}
 
 	w.mu.Lock()
@@ -188,6 +200,12 @@ func (w *PriorityWriter) run() {
 		if request == nil {
 			return
 		}
+		isUrgent := request.priority != priorityNormal
+		writeStartedAt := time.Now()
+		if isUrgent {
+			w.metrics.urgentWritesStarted.Add(1)
+			atomicMaxDuration(&w.metrics.urgentQueueWaitMax, writeStartedAt.Sub(request.enqueuedAt))
+		}
 		if w.writeTimeout > 0 {
 			if err := w.conn.SetWriteDeadline(time.Now().Add(w.writeTimeout)); err != nil {
 				w.failPending()
@@ -205,6 +223,10 @@ func (w *PriorityWriter) run() {
 			w.failPending()
 			_ = w.conn.Close()
 			return
+		}
+		if isUrgent {
+			w.metrics.urgentWritesCompleted.Add(1)
+			atomicMaxDuration(&w.metrics.urgentWriteDurationMax, time.Now().Sub(writeStartedAt))
 		}
 	}
 }

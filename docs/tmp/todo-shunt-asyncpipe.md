@@ -360,7 +360,7 @@ SessionService.Write
 - `server/internal/gateway/client/auth/authenticator.go` 的认证失败防暴力延迟在 `AuthFinish` handler 内同步执行，当前会把同一 client connection 的 reader 卡住 `2..5s`。认证互斥必须保留，但延迟只能阻塞 lifecycle lane，不能阻塞 heartbeat fast lane。
 - `server/internal/gateway/client/session/opener.go` 的 `SessionOpen`、`SessionDescribe`、`ReadAt`、`WriteAt` 都同步调用 `RouteSessionProxy`。whole 路径会同步调用本地 `SessionService`，Gateway 路径会同步等待 storer RPC；这既阻塞数据帧读取，也可能让 open/describe 控制响应等待远端网络。
 - `HandleSessionCloseNotice` 和 connection close 收束路径会同步调用 `SendNotice`。close 本身必须优先发送，但发送调用不能反过来占住 reader、heartbeat 或其他 session 的数据处理；close 的状态切换和 notice physical write 需要分离。
-- `gateway/storer/rpc_client.go` 的 `roundTripWithPriority` 现在区分“入队完成”和“response 到达”；仍需补充 writer 错误向所有 pending waiter 的统一传播测试。
+- `gateway/storer/rpc_client.go` 的 `roundTripWithPriority` 现在区分“入队完成”和“response 到达”；writer 终态会主动收束所有 pending waiter，并已有 writer-only failure 回归测试。
 - Rust `GatewayConnection::dispatch_response` 已不在接收循环中同步执行 notice callback；仍需验证 callback 退出时未发送事件的释放。
 - route disconnect、RW committed fanout 和 session close fanout 已进入独立或有界路径；仍需补齐跨连接 close 顺序和 worker 退出测试。
 
@@ -374,9 +374,9 @@ SessionService.Write
 
 - [x] 为每种 connection 明确 reader、classifier、control worker、data worker、writer、notice worker 的所有权。
 - [x] 明确每条连接的 data in-flight 上限、data queue 上限和 notice queue 上限。
-- [ ] 明确控制帧从“完整读入”到“handler 开始”“response 入 urgent queue”“物理发送开始”的时间点。
+- [x] 明确控制帧从“完整读入”到“handler 开始”“response 入 urgent queue”“物理发送开始”的时间点。
 - [ ] 为 heartbeat、auth/open、data request、notice 分别定义 request 生命周期和关闭时行为。
-- [ ] 增加可测试的阶段性观测点，至少能区分：
+- [x] 增加可测试的阶段性观测点，至少能区分：
   - frame 尚未被 reader 读到；
   - frame 已读到但未分流；
   - frame 已进入业务队列；
@@ -412,7 +412,7 @@ SessionService.Write
 - [x] writer enqueue 的业务 API 不等待 frame 物理写完成；写失败通过统一连接错误状态传播。
 - [x] writer 必须有明确的当前 frame、队列关闭、队列清空和 pending request 唤醒语义。
 - [ ] 需要限制 urgent 长时间占满 normal 时，必须设计明确的公平策略，但不能为了 normal 公平而延迟 heartbeat。
-- [ ] 对物理写入设置可验证的超时或连接失败边界，避免 writer 因对端永久不读而无限挂起。
+- [x] 对物理写入设置可验证的超时或连接失败边界，避免 writer 因对端永久不读而无限挂起；生产连接沿用对应 heartbeat timeout，默认 transport 构造仍可显式使用无超时模式。
 
 #### Rust 侧专项
 
@@ -436,7 +436,7 @@ SessionService.Write
 - [x] heartbeat 处理不得等待 data queue、data worker、storage backend、upstream round trip 或 notice writer。
 - [x] heartbeat response 生成后立即进入 urgent writer queue。
 - [ ] watchdog 的 mark 时机固定为“合法 heartbeat 已被业务边界接受”，不能因为 response physical write 或其他业务回调延后。
-- [ ] heartbeat request/response 的 urgent 分类继续由 transport/connection 的唯一控制闸口完成。
+- [x] heartbeat request/response 的 urgent 分类继续由 transport/connection 的唯一控制闸口完成。
 
 #### Lifecycle lane
 
@@ -453,7 +453,7 @@ SessionService.Write
 - [x] `SessionDescribe` 使用稳定 session 状态读取，不阻塞 heartbeat lane。
 - [x] `SessionCloseNotice` 进入终止型控制路径，定义目标 session 的 data admission、在途任务和后续 response 的边界。
 - [ ] close 到达后，后续属于该 session 的 data request 必须明确返回 session unavailable、被取消或被丢弃，不能靠竞态决定。
-- [ ] close notice 的发送继续走 urgent control，但不把它改成等待 response 的同步 RPC。
+- [x] close notice 的发送继续走 urgent control，但不把它改成等待 response 的同步 RPC。
 - [ ] close 与 data changed notice 之间建立唯一顺序决策点，不能让两个 notice worker 各自决定发送顺序。
 
 ### 3.4 建立两级数据流水线
@@ -487,7 +487,7 @@ SessionService.Write
 - [x] data response 只提交给唯一 physical writer，不在 data worker 中直接写 socket。
 - [x] normal response 不能阻止 reader 读取后续 frame。
 - [x] normal response 的发送慢只能消耗 normal output budget，不得阻止 heartbeat response 进入 urgent queue。
-- [ ] writer 发生错误时，所有对应 request 都能被确定性唤醒，不能遗留永久等待。
+- [x] writer 发生错误时，所有对应 request 都能被确定性唤醒，不能遗留永久等待。
 
 ### 3.5 拆除同步 notice 和同步 fanout
 
@@ -504,7 +504,7 @@ SessionService.Write
 
 - [ ] connection close 先切换唯一 connection state，阻止新的 request 入队。
 - [ ] reader 收到 EOF、协议错误或 transport error 后，通知 control/data/notice 三条路径停止接收。
-- [ ] writer close 唤醒所有 enqueue、pending response 和队列容量等待者。
+- [x] writer close 唤醒所有 enqueue、pending response 和队列容量等待者。
 - [ ] data worker 对已取消 request 不再发送 response；已经开始的磁盘动作按底层可支持的取消语义处理。
 - [ ] lifecycle worker 在 close 时回滚 auth/open in-flight 状态，不留下半开状态。
 - [ ] session close 只影响目标 session；connection close 才收束整条 connection 下的所有 session。
@@ -517,27 +517,27 @@ SessionService.Write
 
 #### 控制与数据并行
 
-- [ ] gateway client：阻塞 `ReadAt` handler，同时注入 `ConnHeartbeat`，验证 heartbeat handler 独立进入。
+- [x] gateway client：阻塞 `ReadAt` handler，同时注入 `ConnHeartbeat`，验证 heartbeat handler 独立进入。
 - [ ] storer link：阻塞 `ReadAt` 或 `WriteAt` handler，同时注入 `LinkHeartbeat`，验证 heartbeat handler 独立进入。
-- [ ] gateway-storer：阻塞 storer notice 到 client 的转发写入，同时让 storer heartbeat response 到达，验证 `serveFrames` 仍能读取 response。
+- [x] gateway-storer：阻塞 storer notice 到 client 的转发写入，同时让 storer heartbeat response 到达，验证 `serveFrames` 仍能读取 response。
 - [ ] storer RW/RO：阻塞 RO `SessionDataChangedNotice` 写入，同时验证 RW `WriteAt` 的 heartbeat 不被该回调占用。
 - [ ] whole：阻塞本地 data changed notice 写入，同时验证发起写入的 client connection 仍可处理 heartbeat。
 
 #### Writer 和队列
 
-- [ ] 当前 normal frame 被人为阻塞时，urgent frame 只能在当前 frame 完整结束后发送，不能发生 frame 交叉。
-- [ ] 当前 normal frame 结束后，urgent response 不被已排队的 normal frame 越过。
-- [ ] writer physical write 阻塞时，业务 handler 不因等待 `done` 而停止 reader。
-- [ ] urgent queue 满时，验证 heartbeat 的等待、失败和 connection close 行为确定，不允许永久挂起。
+- [x] 当前 normal frame 被人为阻塞时，urgent frame 只能在当前 frame 完整结束后发送，不能发生 frame 交叉。
+- [x] 当前 normal frame 结束后，urgent response 不被已排队的 normal frame 越过。
+- [x] writer physical write 阻塞时，业务 handler 不因等待 `done` 而停止 reader。
+- [x] urgent queue 满时，验证 heartbeat 的等待、失败和 connection close 行为确定，不允许永久挂起。
 - [ ] normal queue 满时，验证 heartbeat 仍可进入 control lane 和 urgent queue。
 
 #### 数据流水线
 
-- [ ] 第一个 `ReadAt` 阻塞在读盘时，第二个 `ReadAt` 可以完成接收并进入有限在途窗口。
-- [ ] 第一个 `ReadAt` response 的 physical write 被阻塞时，第二个 `ReadAt` 可以开始读盘。
-- [ ] 两个 `WriteAt` 按同一 session 的请求顺序提交，不能后写先提交。
-- [ ] 连续 read 可以并行，但 read/write barrier 不被打破。
-- [ ] data queue 满后产生反压，但 control queue、heartbeat 和 close 仍有独立进展机会。
+- [x] 第一个 `ReadAt` 阻塞在读盘时，第二个 `ReadAt` 可以完成接收并进入有限在途窗口。
+- [x] 第一个 `ReadAt` response 的 physical write 被阻塞时，第二个 `ReadAt` 可以开始读盘。
+- [x] 两个 `WriteAt` 按同一 session 的请求顺序提交，不能后写先提交。
+- [x] 连续 read 可以并行，但 read/write barrier 不被打破。
+- [x] data queue 满后产生反压，但 control queue、heartbeat 和 close 仍有独立进展机会。
 
 #### 协议状态和收束
 
@@ -553,26 +553,26 @@ SessionService.Write
 - [ ] 使用约 `3Mbps` 的受控网络条件。
 - [ ] 使用接近单帧上限的 `ReadAt/WriteAt` payload。
 - [ ] 持续产生数据负载，同时周期性发送 heartbeat。
-- [ ] 记录 heartbeat 从读入、处理、入 urgent queue 到 response 完成的分段延迟。
+- [x] 记录 heartbeat 从读入、处理、入 urgent queue 到 response 完成的分段延迟。
 - [ ] 区分“单个当前 frame 正在发送”与“业务/队列/回调长期阻塞”两类情况。
 - [ ] 验证 watchdog 窗口内不因数据处理串行化而误判 connection 或 route 失效。
 
 ### 3.8 复用收敛与 whole 装配约束
 
-- [ ] 保持 `server/internal/proto` 作为 server wire/body/压缩语义的唯一实现；新增异步 dispatcher 不得重新实现 header、body 或 status 编码。
-- [ ] 保持 `server/internal/transport`、`PriorityWriter` 和 urgent control gate 的唯一底层实现；client connection、storer link 和 gateway-storer RPC 只通过参数和边界 handler 装配差异。
-- [ ] 保持 Gateway 与 whole 共用 `gatewayclient.NewHandler`、`ServeAcceptedClientConnection` 和 client connection state 语义；whole 只注入 `LocalAdapter`、本地 TLS 和本地 notice notifier 等特殊参数。
+- [x] 保持 `server/internal/proto` 作为 server wire/body/压缩语义的唯一实现；新增异步 dispatcher 不得重新实现 header、body 或 status 编码。
+- [x] 保持 `server/internal/transport`、`PriorityWriter` 和 urgent control gate 的唯一底层实现；client connection、storer link 和 gateway-storer RPC 只通过参数和边界 handler 装配差异。
+- [x] 保持 Gateway 与 whole 共用 `gatewayclient.NewHandler`、`ServeAcceptedClientConnection` 和 client connection state 语义；whole 只注入 `LocalAdapter`、本地 TLS 和本地 notice notifier 等特殊参数。
 - [x] 将 `LocalAdapter` 与 `storer/gateway/link/data_plane_handler` 的重复 data-plane dispatch、session error mapping 和 response 语义收敛到共享核心；共享核心不能反向依赖具体网络连接。
 - [ ] 对 `gateway/storer/data_plane.go` 保留其 remote proxy 边界：route lookup、request/session 映射、上游 response 校验属于 Gateway 语义，不下沉到本地 backend，也不复制到 whole。
 - [ ] 对 gateway-storer register/notice/pending-response 的特殊生命周期复用通用 reader/classifier、writer 和 close primitive，不复制 client-facing auth/session handler。
-- [ ] 增加 whole 与独立 Gateway 的协议 parity 测试：同一组 auth/open/describe/read/write/close/heartbeat 输入，在两种装配下产生相同的 client-facing header、body、status 和 urgent 分类。
+- [x] 增加 whole 与独立 Gateway 的协议 parity 测试：同一组 auth/open/describe/read/write/close/heartbeat 输入，在两种装配下产生相同的 client-facing header、body、status 和 urgent 分类。
 - [ ] 若共享 data-plane 核心无法在不增加反向依赖的情况下成立，优先删除 raw `opCode + body` 的重复分派入口，再调整调用方；不得为了保留旧入口在外层再包一层长期桥接。
 
 ### 3.9 同步文档和收束
 
 - [x] 实现完成后同步更新 `docs/development/runtime-structure.md` 的运行时结构基线。
 - [ ] 若正式协议并发边界发生变化，更新 `docs/protocols/network/` 对应边界文档。
-- [ ] 更新 `docs/projects/server/network.md` 的连接层发送、notice bridge 和 data changed 口径。
+- [x] 更新 `docs/projects/server/network.md` 的连接层发送、notice bridge 和 data changed 口径。
 - [x] 每个子步骤完成后写入对应日期的 `docs/progress/YYYY-MM-DD.md`。
 - [ ] 当前 todo 只保留尚未完成的工作；完成项归档后从本文档删除或重写为下一轮待办。
 
