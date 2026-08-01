@@ -529,7 +529,7 @@ SessionService.Write
 - [x] 当前 normal frame 结束后，urgent response 不被已排队的 normal frame 越过。
 - [x] writer physical write 阻塞时，业务 handler 不因等待 `done` 而停止 reader。
 - [x] urgent queue 满时，验证 heartbeat 的等待、失败和 connection close 行为确定，不允许永久挂起。
-- [ ] normal queue 满时，验证 heartbeat 仍可进入 control lane 和 urgent queue。
+- [x] normal queue 满时，验证 heartbeat 仍可进入 control lane 和 urgent queue。
 
 #### 数据流水线
 

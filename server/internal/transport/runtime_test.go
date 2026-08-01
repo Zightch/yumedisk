@@ -485,6 +485,53 @@ func TestPriorityWriterKeepsHeartbeatSlotWhenUrgentQueueIsFull(t *testing.T) {
 	}
 }
 
+func TestPriorityWriterKeepsHeartbeatProgressWhenNormalQueueIsFull(t *testing.T) {
+	t.Parallel()
+
+	conn := newScriptedConn(true)
+	defer conn.Close()
+
+	writer := NewPriorityWriter(conn)
+	defer writer.Close()
+
+	if err := writer.WritePayload([]byte("normal-current")); err != nil {
+		t.Fatalf("enqueue current normal frame: %v", err)
+	}
+	conn.waitFirstFrameStarted(t)
+	for index := 0; index < normalQueueCapacity; index++ {
+		if err := writer.WritePayload([]byte("normal-queued")); err != nil {
+			t.Fatalf("enqueue normal frame %d: %v", index, err)
+		}
+	}
+
+	heartbeatDone := make(chan error, 1)
+	go func() {
+		heartbeatDone <- writer.WriteUrgentControl(buildPayload(proto.OpConnHeartbeat, 0, 0, nil))
+	}()
+	select {
+	case err := <-heartbeatDone:
+		if err != nil {
+			t.Fatalf("enqueue heartbeat: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		conn.Close()
+		t.Fatal("heartbeat enqueue was blocked by a full normal queue")
+	}
+
+	conn.releaseFirstFrame()
+	if first := conn.readWrittenPayload(t); string(first) != "normal-current" {
+		t.Fatalf("unexpected first frame: %q", string(first))
+	}
+	second := conn.readWrittenPayload(t)
+	secondHeader, err := proto.ParseHeader(second)
+	if err != nil {
+		t.Fatalf("parse heartbeat frame: %v", err)
+	}
+	if secondHeader.OpCode != proto.OpConnHeartbeat {
+		t.Fatalf("heartbeat did not precede queued normal frames: %+v", secondHeader)
+	}
+}
+
 func TestRuntimePrioritizesControlResponsesOverQueuedNormalWrites(t *testing.T) {
 	t.Parallel()
 
@@ -605,7 +652,7 @@ func TestRuntimeReadsHeartbeatWithBoundedDataAdmissionBacklog(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
-	for index := byte(0); index < 3; index++ {
+	for index := byte(0); index < dataPipelineCapacity; index++ {
 		conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{index}))
 	}
 	select {
