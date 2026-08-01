@@ -382,6 +382,23 @@ fn gateway_connection_disconnect_callback_can_reenter_registration() {
 }
 
 #[test]
+fn gateway_connection_freezes_lifecycle_after_disconnect() {
+    let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
+    connection.begin_auth().expect("auth should begin");
+    connection
+        .register_auth_grant(31, "disk".to_string())
+        .expect("grant should register");
+
+    connection.handle_disconnect(NetworkClientError::SessionUnavailable);
+
+    assert!(connection.begin_auth().is_err());
+    assert!(connection.begin_session_open().is_err());
+    assert!(connection.finish_auth().is_err());
+    assert!(!connection.discard_auth_grant(31));
+    assert!(connection.should_close_after_session_close());
+}
+
+#[test]
 fn gateway_connection_releases_pending_requests_before_disconnect_handler_returns() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
     let address = listener.local_addr().expect("local_addr should succeed");

@@ -97,6 +97,7 @@ pub(crate) struct GatewayResponseFuture {
 
 #[derive(Debug, Default)]
 struct ConnectionLifecycle {
+    closed: bool,
     auth_in_flight: bool,
     open_in_flight: bool,
     active_sessions: HashSet<u64>,
@@ -337,7 +338,7 @@ impl GatewayConnection {
 
     pub(crate) fn begin_auth(&self) -> Result<(), NetworkClientError> {
         let mut lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
-        if lifecycle.auth_in_flight || lifecycle.open_in_flight {
+        if lifecycle.closed || lifecycle.auth_in_flight || lifecycle.open_in_flight {
             return Err(NetworkClientError::InvalidState("auth_start"));
         }
 
@@ -352,7 +353,7 @@ impl GatewayConnection {
 
     pub(crate) fn finish_auth(&self) -> Result<(), NetworkClientError> {
         let mut lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
-        if !lifecycle.auth_in_flight || lifecycle.open_in_flight {
+        if lifecycle.closed || !lifecycle.auth_in_flight || lifecycle.open_in_flight {
             return Err(NetworkClientError::InvalidState("auth_finish"));
         }
 
@@ -362,7 +363,7 @@ impl GatewayConnection {
 
     pub(crate) fn begin_session_open(&self) -> Result<(), NetworkClientError> {
         let mut lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
-        if lifecycle.auth_in_flight || lifecycle.open_in_flight {
+        if lifecycle.closed || lifecycle.auth_in_flight || lifecycle.open_in_flight {
             return Err(NetworkClientError::InvalidState("session_open"));
         }
 
@@ -376,7 +377,7 @@ impl GatewayConnection {
         }
 
         let mut lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
-        if !lifecycle.open_in_flight || lifecycle.auth_in_flight {
+        if lifecycle.closed || !lifecycle.open_in_flight || lifecycle.auth_in_flight {
             return Err(NetworkClientError::InvalidState("session_open"));
         }
 
@@ -397,21 +398,20 @@ impl GatewayConnection {
             return Err(NetworkClientError::InvalidArgument("disk_id"));
         }
 
-        self.lifecycle
-            .lock()
-            .expect("lifecycle poisoned")
-            .auth_grants
-            .insert(auth_id, disk_id);
+        let mut lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
+        if lifecycle.closed {
+            return Err(NetworkClientError::InvalidState("connection_closed"));
+        }
+        lifecycle.auth_grants.insert(auth_id, disk_id);
         Ok(())
     }
 
     pub(crate) fn consume_auth_grant(&self, auth_id: u64) -> bool {
-        self.lifecycle
-            .lock()
-            .expect("lifecycle poisoned")
-            .auth_grants
-            .remove(&auth_id)
-            .is_some()
+        let mut lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
+        if lifecycle.closed {
+            return false;
+        }
+        lifecycle.auth_grants.remove(&auth_id).is_some()
     }
 
     pub fn discard_auth_grant(&self, auth_id: u64) -> bool {
@@ -428,10 +428,11 @@ impl GatewayConnection {
 
     pub fn should_close_after_session_close(&self) -> bool {
         let lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
-        !lifecycle.auth_in_flight
-            && !lifecycle.open_in_flight
-            && lifecycle.active_sessions.is_empty()
-            && lifecycle.auth_grants.is_empty()
+        lifecycle.closed
+            || (!lifecycle.auth_in_flight
+                && !lifecycle.open_in_flight
+                && lifecycle.active_sessions.is_empty()
+                && lifecycle.auth_grants.is_empty())
     }
 
     pub(crate) fn fail_session_open(&self) {
@@ -476,6 +477,7 @@ impl GatewayConnection {
 
     fn reset_lifecycle(&self) {
         let mut lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
+        lifecycle.closed = true;
         lifecycle.auth_in_flight = false;
         lifecycle.open_in_flight = false;
         lifecycle.active_sessions.clear();
