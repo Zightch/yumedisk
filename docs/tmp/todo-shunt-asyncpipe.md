@@ -550,11 +550,11 @@ SessionService.Write
 
 #### 受控带宽验收
 
-- [ ] 使用约 `3Mbps` 的受控网络条件。
-- [ ] 使用接近单帧上限的 `ReadAt/WriteAt` payload。
-- [ ] 持续产生数据负载，同时周期性发送 heartbeat。
+- [x] 使用约 `3Mbps` 的受控网络条件。
+- [x] 使用接近单帧上限的 `ReadAt/WriteAt` payload。
+- [x] 持续产生 data 负载，同时在负载中周期性发送 heartbeat。
 - [x] 记录 heartbeat 从读入、处理、入 urgent queue 到 response 完成的分段延迟。
-- [ ] 区分“单个当前 frame 正在发送”与“业务/队列/回调长期阻塞”两类情况。
+- [x] 区分“单个当前 frame 正在发送”与“业务/队列/回调长期阻塞”两类情况。
 - [ ] 验证 watchdog 窗口内不因数据处理串行化而误判 connection 或 route 失效。
 
 ### 3.8 复用收敛与 whole 装配约束

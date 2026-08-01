@@ -1213,8 +1213,18 @@ func TestRuntimeKeepsHeartbeatAliveAtThreeMbps(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
-	if err := WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, 7, nil)); err != nil {
-		t.Fatalf("write data request: %v", err)
+	const dataRequestCount = 6
+	const heartbeatRequestCount = 3
+	for index := 0; index < dataRequestCount; index++ {
+		if err := WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, uint64(index+1), nil)); err != nil {
+			t.Fatalf("write data request %d: %v", index, err)
+		}
+		if (index+1)%2 == 0 {
+			requestID := uint64(dataRequestCount + (index / 2) + 1)
+			if err := WriteFrame(clientConn, buildPayload(proto.OpConnHeartbeat, 0, 0, nil)); err != nil {
+				t.Fatalf("write heartbeat request %d: %v", requestID, err)
+			}
+		}
 	}
 	select {
 	case <-limitedConn.writeStarted:
@@ -1222,9 +1232,6 @@ func TestRuntimeKeepsHeartbeatAliveAtThreeMbps(t *testing.T) {
 		t.Fatal("large response did not start physical write")
 	}
 
-	if err := WriteFrame(clientConn, buildPayload(proto.OpConnHeartbeat, 0, 0, nil)); err != nil {
-		t.Fatalf("write heartbeat request: %v", err)
-	}
 	select {
 	case <-handler.heartbeatSeen:
 	case <-time.After(time.Second):
@@ -1232,34 +1239,47 @@ func TestRuntimeKeepsHeartbeatAliveAtThreeMbps(t *testing.T) {
 	}
 
 	buffer := make([]byte, MaxPayloadSize)
-	dataResponse, err := ReadFrameInto(clientConn, buffer)
-	if err != nil {
-		t.Fatalf("read large response: %v", err)
+	dataResponses := 0
+	heartbeatResponses := 0
+	for index := 0; index < dataRequestCount+heartbeatRequestCount; index++ {
+		response, err := ReadFrameInto(clientConn, buffer)
+		if err != nil {
+			t.Fatalf("read sustained response %d: %v", index, err)
+		}
+		header, err := proto.ParseHeader(response)
+		if err != nil {
+			t.Fatalf("parse sustained response %d: %v", index, err)
+		}
+		switch header.OpCode {
+		case proto.OpReadAt:
+			dataResponses++
+			if len(response) != MaxPayloadSize {
+				t.Fatalf("unexpected large response size: %d", len(response))
+			}
+		case proto.OpConnHeartbeat:
+			heartbeatResponses++
+			if header.Flags != proto.FlagResponse {
+				t.Fatalf("unexpected heartbeat response: %+v", header)
+			}
+		default:
+			t.Fatalf("unexpected sustained response opcode: %d", header.OpCode)
+		}
 	}
-	if len(dataResponse) != MaxPayloadSize {
-		t.Fatalf("unexpected large response size: %d", len(dataResponse))
-	}
-	heartbeatResponse, err := ReadFrameInto(clientConn, buffer)
-	if err != nil {
-		t.Fatalf("read heartbeat response: %v", err)
-	}
-	heartbeatHeader, err := proto.ParseHeader(heartbeatResponse)
-	if err != nil {
-		t.Fatalf("parse heartbeat response: %v", err)
-	}
-	if heartbeatHeader.OpCode != proto.OpConnHeartbeat || heartbeatHeader.Flags != proto.FlagResponse {
-		t.Fatalf("unexpected heartbeat response: %+v", heartbeatHeader)
+	if dataResponses != dataRequestCount || heartbeatResponses != heartbeatRequestCount {
+		t.Fatalf("unexpected sustained response counts: data=%d heartbeat=%d", dataResponses, heartbeatResponses)
 	}
 	metrics := runtime.Metrics()
-	if metrics.ControlFramesRead != 1 || metrics.ControlHandlersStarted != 1 || metrics.ControlResponsesEnqueued != 1 {
+	if metrics.ControlFramesRead != heartbeatRequestCount ||
+		metrics.ControlHandlersStarted != heartbeatRequestCount ||
+		metrics.ControlResponsesEnqueued != heartbeatRequestCount {
 		t.Fatalf("unexpected control metrics: %+v", metrics)
 	}
 	deadline := time.Now().Add(time.Second)
-	for metrics.UrgentWritesCompleted != 1 && time.Now().Before(deadline) {
+	for metrics.UrgentWritesCompleted != heartbeatRequestCount && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 		metrics = runtime.Metrics()
 	}
-	if metrics.UrgentWritesStarted != 1 || metrics.UrgentWritesCompleted != 1 {
+	if metrics.UrgentWritesStarted != heartbeatRequestCount || metrics.UrgentWritesCompleted != heartbeatRequestCount {
 		t.Fatalf("unexpected urgent write metrics: %+v", metrics)
 	}
 
