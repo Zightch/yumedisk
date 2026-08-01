@@ -465,7 +465,7 @@ SessionService.Write
 - [x] 每条 connection 初始使用两个 data execution worker，并保留固定 8 个 payload admission 槽位。
 - [x] 超出窗口时使用明确的有界反压；不得无限扩容 payload 内存。
 - [x] data queue 满时不能锁住 control queue、control worker 或 urgent writer。
-- [ ] TCP 中控制帧位于大量数据帧之后时，按有界 ingress 规则处理；不能承诺字节流层面的越过前置数据帧。
+- [x] TCP 中控制帧位于大量数据帧之后时，按有界 ingress 规则处理；loopback 测试验证 data admission 全满时 heartbeat 仍可被 reader 读取，但不承诺字节流层面的越过前置数据帧。
 
 #### Data execution
 

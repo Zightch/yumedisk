@@ -679,6 +679,78 @@ func TestRuntimeReadsHeartbeatWithBoundedDataAdmissionBacklog(t *testing.T) {
 	}
 }
 
+func TestRuntimeReadsHeartbeatAfterFullTCPDataAdmission(t *testing.T) {
+	t.Parallel()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	clientConn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer clientConn.Close()
+
+	serverConn, err := listener.Accept()
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+
+	handler := &blockingHandler{
+		dataStarted:   make(chan struct{}),
+		releaseData:   make(chan struct{}),
+		heartbeatSeen: make(chan struct{}),
+	}
+	runtime := NewRuntime(serverConn, handler)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+
+	for index := byte(0); index < dataPipelineCapacity; index++ {
+		if err := WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, 7, []byte{index})); err != nil {
+			t.Fatalf("write data frame %d: %v", index, err)
+		}
+	}
+	select {
+	case <-handler.dataStarted:
+	case <-time.After(time.Second):
+		t.Fatal("data handler did not start")
+	}
+
+	if err := WriteFrame(clientConn, buildPayload(proto.OpConnHeartbeat, 0, 0, nil)); err != nil {
+		t.Fatalf("write heartbeat: %v", err)
+	}
+	select {
+	case <-handler.heartbeatSeen:
+	case <-time.After(time.Second):
+		handler.release()
+		_ = runtime.Close()
+		<-done
+		t.Fatal("heartbeat was blocked after TCP data admission became full")
+	}
+
+	handler.release()
+	buffer := make([]byte, MaxPayloadSize)
+	for index := 0; index < dataPipelineCapacity+1; index++ {
+		if _, err := ReadFrameInto(clientConn, buffer); err != nil {
+			t.Fatalf("read response %d: %v", index, err)
+		}
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatalf("close runtime: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runtime returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not stop after TCP admission test")
+	}
+}
+
 func TestRuntimeAcceptsNextDataFrameWhilePreviousResponseIsBlocked(t *testing.T) {
 	conn := newScriptedConn(true)
 	defer conn.Close()
