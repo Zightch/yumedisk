@@ -5,6 +5,7 @@ use crate::config::ServerUrl;
 use crate::network::ClientOperationCode;
 use crate::network::FLAG_NOTICE;
 use crate::network::FLAG_RESPONSE;
+use crate::network::NetworkClientError;
 use crate::network::PROTOCOL_VERSION;
 use crate::network::ProtocolHeader;
 use crate::network::ProtocolStatusCode;
@@ -361,6 +362,23 @@ fn gateway_connection_calls_disconnect_handler_when_transport_breaks() {
         .expect("disconnect handler should be called");
 
     server.join().expect("server should join");
+}
+
+#[test]
+fn gateway_connection_disconnect_callback_can_reenter_registration() {
+    let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
+    let callback_connection = Arc::clone(&connection);
+    let (done_tx, done_rx) = mpsc::channel();
+    connection.set_disconnect_handler(Some(Arc::new(move || {
+        callback_connection.set_disconnect_handler(None);
+        let _ = done_tx.send(());
+    })));
+
+    connection.handle_disconnect(NetworkClientError::SessionUnavailable);
+
+    done_rx
+        .recv_timeout(Duration::from_millis(200))
+        .expect("disconnect callback should run without holding its registration lock");
 }
 
 #[test]

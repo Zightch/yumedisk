@@ -493,12 +493,12 @@ impl GatewayConnection {
         let _ = self.transport.close();
         self.fail_all_pending(error.clone());
         self.reset_lifecycle();
-        if let Some(handler) = self
+        let disconnect_handler = self
             .disconnect_handler
             .lock()
             .expect("disconnect_handler poisoned")
-            .as_ref()
-        {
+            .clone();
+        if let Some(handler) = disconnect_handler {
             handler();
         }
     }

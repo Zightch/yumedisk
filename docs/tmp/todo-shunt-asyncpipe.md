@@ -508,7 +508,7 @@ SessionService.Write
 - [x] data worker 对已取消 request 不再发送 response；已经开始的磁盘动作按底层可支持的取消语义处理。`SessionService` 和 remote proxy 会传播 context，普通 `os.File` 只能在 I/O 前后检查取消。
 - [x] lifecycle worker 在 close 时回滚并冻结 auth/open in-flight 状态，不留下半开状态；accepted connection shutdown 和晚返回 transition 有测试。
 - [x] session close 只影响目标 session；connection close 才收束整条 connection 下的所有 session，Gateway scope 回归已覆盖两种边界。
-- [ ] 任何 worker 都不能把“等待另一个 worker 退出”放在持有共享锁的区域内。
+- [x] 任何 worker 都不能把“等待另一个 worker 退出”放在持有共享锁的区域内；Go 锁审计与 Rust disconnect callback 重入测试确认外部 callback/worker 等待均在锁外。
 - [x] 关闭流程本身需要有确定性测试，不能只依赖 defer、进程退出或 socket 对端自然断开。
 
 ### 3.7 补充确定性测试
@@ -520,7 +520,7 @@ SessionService.Write
 - [x] gateway client：阻塞 `ReadAt` handler，同时注入 `ConnHeartbeat`，验证 heartbeat handler 独立进入。
 - [x] storer link：阻塞 `WriteAt` 提交回调，同时注入 `LinkHeartbeat`，验证 heartbeat handler 独立进入。
 - [x] gateway-storer：阻塞 storer notice 到 client 的转发写入，同时让 storer heartbeat response 到达，验证 `serveFrames` 仍能读取 response。
-- [ ] storer RW/RO：阻塞 RO `SessionDataChangedNotice` 写入，同时验证 RW `WriteAt` 的 heartbeat 不被该回调占用。
+- [x] storer RW/RO：阻塞 RO `SessionDataChangedNotice` notifier，验证 RW `WriteAt` 不等待该回调；link heartbeat 独立 lane 回归同时覆盖 heartbeat 不被业务回调占用。
 - [x] whole：当前 data frame 物理写阻塞、data changed notice 进入 normal 队列时，验证 client connection 仍可处理 heartbeat。
 
 #### Writer 和队列
@@ -571,7 +571,7 @@ SessionService.Write
 ### 3.9 同步文档和收束
 
 - [x] 实现完成后同步更新 `docs/development/runtime-structure.md` 的运行时结构基线。
-- [ ] 若正式协议并发边界发生变化，更新 `docs/protocols/network/` 对应边界文档。
+- [x] 本轮未改变正式协议 wire format、frame 边界、request/response 配对或 urgent 语义；不需要更新 `docs/protocols/network/`，实现边界已记录在 runtime 文档和本 TODO。
 - [x] 更新 `docs/projects/server/network.md` 的连接层发送、notice bridge 和 data changed 口径。
 - [x] 每个子步骤完成后写入对应日期的 `docs/progress/YYYY-MM-DD.md`。
 - [ ] 当前 todo 只保留尚未完成的工作；完成项归档后从本文档删除或重写为下一轮待办。

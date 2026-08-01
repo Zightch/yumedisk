@@ -4,7 +4,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"yumedisk/server/internal/auth"
 	"yumedisk/server/internal/config"
@@ -176,4 +178,92 @@ func TestNewCoreRejectsZeroSizedStorageBackend(t *testing.T) {
 	if !errors.Is(err, ErrEmptyStorageBackend) {
 		t.Fatalf("expected ErrEmptyStorageBackend, got %v", err)
 	}
+}
+
+func TestRWWriteDoesNotWaitForBlockedRODataChangedNotifier(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+	rawPath := filepath.Join(tempDir, "disk.raw")
+	if err := os.WriteFile(rawPath, make([]byte, 4096), 0o644); err != nil {
+		t.Fatalf("write raw file: %v", err)
+	}
+	claimCodeRW, err := auth.GenerateClaimCode(64)
+	if err != nil {
+		t.Fatalf("generate rw claim code: %v", err)
+	}
+	claimCodeRO, err := auth.GenerateClaimCode(64)
+	if err != nil {
+		t.Fatalf("generate ro claim code: %v", err)
+	}
+
+	core, err := NewCore(config.StorerConfig{
+		Role:            config.StorerRoleWhole,
+		StorageFilePath: rawPath,
+		ClaimCodeRW:     claimCodeRW,
+		ClaimCodeRO:     claimCodeRO,
+		Whole: config.StorerWholeConfig{
+			ListenAddr: "127.0.0.1:9736",
+		},
+		Storer: config.StorerRemoteConfig{
+			GatewayAddr: config.DefaultStorerGatewayAddr,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCore returned error: %v", err)
+	}
+
+	notifier := &blockingDataChangedNotifier{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	core.SetDataChangedNotifier(notifier)
+	defer func() {
+		close(notifier.release)
+		_ = core.Close()
+	}()
+
+	rwExport, ok := core.Export(ExportIDRW)
+	if !ok {
+		t.Fatal("missing rw export")
+	}
+	roExport, ok := core.Export(ExportIDRO)
+	if !ok {
+		t.Fatal("missing ro export")
+	}
+	if _, err := rwExport.SessionService().Open(1); err != nil {
+		t.Fatalf("open rw session: %v", err)
+	}
+	if _, err := roExport.SessionService().Open(2); err != nil {
+		t.Fatalf("open ro session: %v", err)
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- rwExport.SessionService().Write(1, 0, []byte("YUME"))
+	}()
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatalf("rw write: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rw write waited for RO data-changed notifier")
+	}
+	select {
+	case <-notifier.entered:
+	case <-time.After(time.Second):
+		t.Fatal("RO data-changed notifier did not receive committed write")
+	}
+}
+
+type blockingDataChangedNotifier struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (n *blockingDataChangedNotifier) NotifySessionDataChanged(uint64) {
+	n.once.Do(func() { close(n.entered) })
+	<-n.release
 }
