@@ -24,6 +24,7 @@ type WholeRuntime struct {
 	clientConnMu sync.RWMutex
 	clientConns  map[uint64]*wholeClientConnection
 	clientTLS    *bootstrap.ServerTLSRuntime
+	noticeGate   *transport.NoticeGate
 }
 
 type wholeClientConnection struct {
@@ -68,6 +69,7 @@ func newWholeRuntime(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.S
 		gateway:     gatewayHandler,
 		clientConns: make(map[uint64]*wholeClientConnection),
 		clientTLS:   clientTLS,
+		noticeGate:  transport.NewNoticeGate(),
 	}
 	gatewayHandler.SetSessionDataChangedNotifier(runtime)
 	gatewayHandler.SetSessionCloseNotifier(runtime)
@@ -107,36 +109,57 @@ func (r *WholeRuntime) serveAcceptedConnection(ctx context.Context, connectionID
 			r.clientConnMu.Lock()
 			delete(r.clientConns, state.ID)
 			r.clientConnMu.Unlock()
+			r.noticeGate.ResetConnection(state.ID)
 		},
 	})
 }
 
 func (r *WholeRuntime) NotifySessionDataChanged(sessionID uint64, clientConnectionID uint64) {
-	r.clientConnMu.RLock()
-	client := r.clientConns[clientConnectionID]
-	r.clientConnMu.RUnlock()
-	if client == nil {
-		return
-	}
-
-	payload := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
-	err := client.runtime.TryWritePayload(payload)
+	var client *wholeClientConnection
+	err := r.noticeGate.SendDataChanged(transport.NoticeKey{
+		ConnectionID: clientConnectionID,
+		SessionID:    sessionID,
+	}, func() error {
+		r.clientConnMu.RLock()
+		client = r.clientConns[clientConnectionID]
+		r.clientConnMu.RUnlock()
+		if client == nil {
+			return nil
+		}
+		return client.runtime.TryWritePayload(proto.BuildNotice(
+			proto.OpSessionDataChangedNotice,
+			sessionID,
+			nil,
+		))
+	})
 	if err != nil {
-		_ = client.runtime.Close()
+		if client != nil {
+			_ = client.runtime.Close()
+		}
 	}
 }
 
 func (r *WholeRuntime) NotifySessionClosed(sessionID uint64, clientConnectionID uint64, body []byte) {
-	r.clientConnMu.RLock()
-	client := r.clientConns[clientConnectionID]
-	r.clientConnMu.RUnlock()
-	if client == nil {
-		return
-	}
-
-	payload := proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body)
-	err := client.runtime.TryWriteUrgentControl(payload)
+	var client *wholeClientConnection
+	err := r.noticeGate.SendClosed(transport.NoticeKey{
+		ConnectionID: clientConnectionID,
+		SessionID:    sessionID,
+	}, func() error {
+		r.clientConnMu.RLock()
+		client = r.clientConns[clientConnectionID]
+		r.clientConnMu.RUnlock()
+		if client == nil {
+			return nil
+		}
+		return client.runtime.TryWriteUrgentControl(proto.BuildNotice(
+			proto.OpSessionCloseNotice,
+			sessionID,
+			body,
+		))
+	})
 	if err != nil {
-		_ = client.runtime.Close()
+		if client != nil {
+			_ = client.runtime.Close()
+		}
 	}
 }

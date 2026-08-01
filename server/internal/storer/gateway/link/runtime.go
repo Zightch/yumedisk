@@ -28,6 +28,7 @@ type LinkRuntime struct {
 
 	activeRuntimeMu sync.RWMutex
 	activeRuntime   *transport.Runtime
+	noticeGate      *transport.NoticeGate
 }
 
 func NewLinkRuntime(
@@ -61,10 +62,14 @@ func NewLinkRuntime(
 		dataPlaneConfig:  config,
 		tlsEnabled:       tlsEnabled,
 		tlsRuntime:       tlsRuntime,
+		noticeGate:       transport.NewNoticeGate(),
 	}, nil
 }
 
 func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func()) error {
+	r.noticeGate.Reset()
+	defer r.noticeGate.Reset()
+
 	dialCtx, dialCancel := context.WithTimeout(ctx, gatewayDialTimeout)
 	defer dialCancel()
 
@@ -143,25 +148,33 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 }
 
 func (r *LinkRuntime) NotifySessionDataChanged(sessionID uint64) {
-	r.activeRuntimeMu.RLock()
-	runtime := r.activeRuntime
-	r.activeRuntimeMu.RUnlock()
-	if runtime == nil {
-		return
-	}
-	if err := runtime.TryWritePayload(proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)); err != nil {
+	var runtime *transport.Runtime
+	err := r.noticeGate.SendDataChanged(transport.NoticeKey{SessionID: sessionID}, func() error {
+		r.activeRuntimeMu.RLock()
+		runtime = r.activeRuntime
+		r.activeRuntimeMu.RUnlock()
+		if runtime == nil {
+			return nil
+		}
+		return runtime.TryWritePayload(proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil))
+	})
+	if err != nil && runtime != nil {
 		_ = runtime.Close()
 	}
 }
 
 func (r *LinkRuntime) NotifySessionClosed(sessionID uint64, body []byte) {
-	r.activeRuntimeMu.RLock()
-	runtime := r.activeRuntime
-	r.activeRuntimeMu.RUnlock()
-	if runtime == nil {
-		return
-	}
-	if err := runtime.TryWriteUrgentControl(proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body)); err != nil {
+	var runtime *transport.Runtime
+	err := r.noticeGate.SendClosed(transport.NoticeKey{SessionID: sessionID}, func() error {
+		r.activeRuntimeMu.RLock()
+		runtime = r.activeRuntime
+		r.activeRuntimeMu.RUnlock()
+		if runtime == nil {
+			return nil
+		}
+		return runtime.TryWriteUrgentControl(proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body))
+	})
+	if err != nil && runtime != nil {
 		_ = runtime.Close()
 	}
 }

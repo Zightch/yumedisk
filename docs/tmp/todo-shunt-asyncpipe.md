@@ -454,7 +454,7 @@ SessionService.Write
 - [x] `SessionCloseNotice` 进入终止型控制路径，定义目标 session 的 data admission、在途任务和后续 response 的边界。
 - [ ] close 到达后，后续属于该 session 的 data request 必须明确返回 session unavailable、被取消或被丢弃，不能靠竞态决定。
 - [x] close notice 的发送继续走 urgent control，但不把它改成等待 response 的同步 RPC。
-- [ ] close 与 data changed notice 之间建立唯一顺序决策点，不能让两个 notice worker 各自决定发送顺序。
+- [x] close 与 data changed notice 之间建立唯一顺序决策点，不能让两个 notice worker 各自决定发送顺序。
 
 ### 3.4 建立两级数据流水线
 
@@ -494,7 +494,7 @@ SessionService.Write
 - [x] 将 `SessionService.Write` 的 `writeCommittedHook` 从同步外部通知改为内部事件入队。
 - [x] notice worker 在锁外执行跨连接发送。
 - [x] 对同一目标 session 的 `SessionDataChangedNotice` 支持合并重复事件，避免一次写入 fanout 造成大量重复 payload。
-- [ ] `SessionCloseNotice` 不允许被 data changed 合并或覆盖。
+- [x] `SessionCloseNotice` 不允许被 data changed 合并或覆盖；Gateway、whole 和 storer-gateway link 统一通过 `transport.NoticeGate` 做 close/data-changed 的单点决策。
 - [x] gateway `serveFrames` 读到 storer notice 后只做校验、映射和入 notice queue，不同步调用 client runtime writer。
 - [x] whole 模式的本地 notice bridge 同样不能在数据 handler 内等待 client physical writer。
 - [x] notice queue 满时定义丢弃、合并、关闭 connection 或记录错误的唯一策略；不能在不同调用点各自阻塞等待。
