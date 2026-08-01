@@ -411,14 +411,14 @@ SessionService.Write
 - [x] 下一帧选择时 urgent 优先于 normal。
 - [x] writer enqueue 的业务 API 不等待 frame 物理写完成；写失败通过统一连接错误状态传播。
 - [x] writer 必须有明确的当前 frame、队列关闭、队列清空和 pending request 唤醒语义。
-- [ ] 需要限制 urgent 长时间占满 normal 时，必须设计明确的公平策略，但不能为了 normal 公平而延迟 heartbeat。
+- [x] 需要限制 urgent 长时间占满 normal 时，使用固定 8 帧普通 urgent burst；normal 非空时获得发送机会，heartbeat 不受该公平配额延迟。
 - [x] 对物理写入设置可验证的超时或连接失败边界，避免 writer 因对端永久不读而无限挂起；生产连接沿用对应 heartbeat timeout，默认 transport 构造仍可显式使用无超时模式。
 
 #### Rust 侧专项
 
 - [x] 重新组织 `TransportClient::spawn_io_loop`，避免“清空出站队列后才读 socket”的隐式批量行为。
 - [x] reader 和 writer 至少要在调度上互不依赖；若仍共用一个线程，必须有显式单步、公平和最大发送批次边界，并证明不会持续跳过 read。
-- [ ] `recv_payload` 的接收所有权保持单一，不能引入多个消费者竞争同一 receiver。
+- [x] `recv_payload` 的接收所有权保持单一；同一 receiver 由 mutex 串行保护，并有并发消费者回归测试。
 - [x] `GatewayConnection::dispatch_response` 不得执行不可控的同步 callback；callback 应改为入事件队列或独立 worker。
 
 #### Go 侧专项

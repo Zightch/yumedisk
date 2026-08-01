@@ -958,6 +958,41 @@ mod tests {
     }
 
     #[test]
+    fn transport_client_serializes_concurrent_recv_payload_consumers() {
+        let (io, controller) = controlled_io();
+        let (shutdown_stream, _shutdown_peer) = shutdown_stream_pair();
+        let transport = Arc::new(TransportClient::new(TransportEndpoint::new(
+            "controlled://transport".to_string(),
+        )));
+        transport
+            .connect_with_wrapped_stream(io, shutdown_stream)
+            .expect("connect with controlled stream should succeed");
+
+        let first_transport = Arc::clone(&transport);
+        let first = thread::spawn(move || first_transport.recv_payload());
+        let second_transport = Arc::clone(&transport);
+        let second = thread::spawn(move || second_transport.recv_payload());
+
+        controller.inject_payload(b"first-inbound");
+        controller.inject_payload(b"second-inbound");
+
+        let first_payload = first
+            .join()
+            .expect("first receiver should join")
+            .expect("first receiver should get payload");
+        let second_payload = second
+            .join()
+            .expect("second receiver should join")
+            .expect("second receiver should get payload");
+
+        assert_eq!(first_payload, b"first-inbound");
+        assert_eq!(second_payload, b"second-inbound");
+
+        controller.close();
+        transport.close().expect("close controlled transport");
+    }
+
+    #[test]
     fn transport_client_does_not_starve_inbound_response_behind_queued_normal_frame() {
         let (io, controller) = controlled_io();
         let (shutdown_stream, _shutdown_peer) = shutdown_stream_pair();

@@ -14,6 +14,7 @@ const (
 	normalQueueCapacity    = 64
 	urgentQueueCapacity    = 16
 	heartbeatQueueCapacity = 4
+	urgentBurstLimit       = 8
 )
 
 type writePriority uint8
@@ -35,13 +36,14 @@ type PriorityWriter struct {
 	writeTimeout time.Duration
 	metrics      *writerMetrics
 
-	mu        sync.Mutex
-	ready     *sync.Cond
-	done      chan struct{}
-	heartbeat []*writeRequest
-	urgent    []*writeRequest
-	normal    []*writeRequest
-	closed    bool
+	mu                sync.Mutex
+	ready             *sync.Cond
+	done              chan struct{}
+	heartbeat         []*writeRequest
+	urgent            []*writeRequest
+	normal            []*writeRequest
+	urgentSinceNormal int
+	closed            bool
 }
 
 func NewPriorityWriter(conn net.Conn) *PriorityWriter {
@@ -276,14 +278,18 @@ func (w *PriorityWriter) nextRequest() *writeRequest {
 			return request
 		}
 		if len(w.urgent) > 0 {
-			request := w.urgent[0]
-			w.urgent = w.urgent[1:]
-			w.ready.Broadcast()
-			return request
+			if len(w.normal) == 0 || w.urgentSinceNormal < urgentBurstLimit {
+				request := w.urgent[0]
+				w.urgent = w.urgent[1:]
+				w.urgentSinceNormal++
+				w.ready.Broadcast()
+				return request
+			}
 		}
 		if len(w.normal) > 0 {
 			request := w.normal[0]
 			w.normal = w.normal[1:]
+			w.urgentSinceNormal = 0
 			w.ready.Broadcast()
 			return request
 		}

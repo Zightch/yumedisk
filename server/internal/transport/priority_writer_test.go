@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"yumedisk/server/internal/proto"
 )
 
 func TestPriorityWriterCloseInterruptsCurrentPhysicalWrite(t *testing.T) {
@@ -50,6 +52,50 @@ func TestPriorityWriterTryWritePayloadDoesNotWaitForFullNormalQueue(t *testing.T
 
 	if err := writer.TryWritePayload([]byte("notice")); !errors.Is(err, ErrOutputQueueFull) {
 		t.Fatalf("expected full normal queue, got %v", err)
+	}
+}
+
+func TestPriorityWriterAllowsNormalProgressDuringUrgentBurst(t *testing.T) {
+	t.Parallel()
+
+	conn := newScriptedConn(true)
+	defer conn.Close()
+
+	writer := NewPriorityWriter(conn)
+	defer writer.Close()
+
+	if err := writer.WritePayload([]byte("normal-current")); err != nil {
+		t.Fatalf("enqueue current normal frame: %v", err)
+	}
+	conn.waitFirstFrameStarted(t)
+	if err := writer.WritePayload([]byte("normal-after-burst")); err != nil {
+		t.Fatalf("enqueue normal frame: %v", err)
+	}
+	for index := 0; index < urgentBurstLimit+1; index++ {
+		if err := writer.WriteUrgentControl(buildPayload(proto.OpAuthStart, 0, 0, nil)); err != nil {
+			t.Fatalf("enqueue urgent frame %d: %v", index, err)
+		}
+	}
+
+	conn.releaseFirstFrame()
+	if got := string(conn.readWrittenPayload(t)); got != "normal-current" {
+		t.Fatalf("unexpected current frame: %q", got)
+	}
+	for index := 0; index < urgentBurstLimit; index++ {
+		payload := conn.readWrittenPayload(t)
+		header, err := proto.ParseHeader(payload)
+		if err != nil {
+			t.Fatalf("parse urgent frame %d: %v", index, err)
+		}
+		if header.OpCode != proto.OpAuthStart {
+			t.Fatalf("unexpected urgent frame %d: %+v", index, header)
+		}
+	}
+	if got := string(conn.readWrittenPayload(t)); got != "normal-after-burst" {
+		t.Fatalf("normal frame did not get a fair turn: %q", got)
+	}
+	if payload := conn.readWrittenPayload(t); len(payload) < proto.HeaderSize {
+		t.Fatal("remaining urgent frame was not written")
 	}
 }
 
