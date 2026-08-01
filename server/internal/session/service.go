@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -84,6 +85,13 @@ func (s *Service) Manager() Manager {
 }
 
 func (s *Service) Read(sessionID uint64, offset uint64, length uint32) ([]byte, error) {
+	return s.ReadContext(context.Background(), sessionID, offset, length)
+}
+
+func (s *Service) ReadContext(ctx context.Context, sessionID uint64, offset uint64, length uint32) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	record, lease, err := s.manager.beginIO(sessionID)
 	if err != nil {
 		return nil, err
@@ -100,10 +108,20 @@ func (s *Service) Read(sessionID uint64, offset uint64, length uint32) ([]byte, 
 	if err := s.storage.ReadAt(offset, data); err != nil {
 		return nil, mapStorageError(err)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return data, nil
 }
 
 func (s *Service) Write(sessionID uint64, offset uint64, data []byte) error {
+	return s.WriteContext(context.Background(), sessionID, offset, data)
+}
+
+func (s *Service) WriteContext(ctx context.Context, sessionID uint64, offset uint64, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	record, lease, err := s.manager.beginIO(sessionID)
 	if err != nil {
 		return err
@@ -121,6 +139,9 @@ func (s *Service) Write(sessionID uint64, offset uint64, data []byte) error {
 
 	if err := s.storage.WriteAt(offset, data); err != nil {
 		return mapStorageError(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if s.writeCommittedHook != nil {
 		s.writeCommittedHook(record)

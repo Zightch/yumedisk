@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net"
 	"sync"
@@ -128,6 +129,57 @@ type bandwidthHandler struct {
 	dataResponse  []byte
 	heartbeatSeen chan struct{}
 	heartbeatOnce sync.Once
+}
+
+type cancellableDataHandler struct {
+	started  chan struct{}
+	canceled chan struct{}
+	start    sync.Once
+	cancel   sync.Once
+}
+
+func (h *cancellableDataHandler) HandlePayload(payload []byte) ([]byte, error) {
+	return nil, errors.New("unexpected non-context data handler call")
+}
+
+func (h *cancellableDataHandler) HandlePayloadContext(ctx context.Context, payload []byte) ([]byte, error) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return nil, err
+	}
+	if header.OpCode != proto.OpReadAt {
+		return nil, errors.New("unexpected cancellable test opcode")
+	}
+	h.start.Do(func() { close(h.started) })
+	<-ctx.Done()
+	h.cancel.Do(func() { close(h.canceled) })
+	return nil, ctx.Err()
+}
+
+type closeDiscardHandler struct {
+	readStarted  chan struct{}
+	releaseRead  chan struct{}
+	closeStarted chan struct{}
+	readOnce     sync.Once
+	closeOnce    sync.Once
+}
+
+func (h *closeDiscardHandler) HandlePayload(payload []byte) ([]byte, error) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return nil, err
+	}
+	switch header.OpCode {
+	case proto.OpReadAt:
+		h.readOnce.Do(func() { close(h.readStarted) })
+		<-h.releaseRead
+		return buildPayload(proto.OpReadAt, proto.FlagResponse, header.SessionID, nil), nil
+	case proto.OpSessionCloseNotice:
+		h.closeOnce.Do(func() { close(h.closeStarted) })
+		return nil, nil
+	default:
+		return nil, errors.New("unexpected close discard test opcode")
+	}
 }
 
 func (h *bandwidthHandler) HandlePayload(payload []byte) ([]byte, error) {
@@ -636,6 +688,92 @@ func TestRuntimeDoesNotStarveHeartbeatBehindBlockedDataHandler(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("runtime did not stop after test completion")
+	}
+}
+
+func TestRuntimeCancelsActiveDataHandlerOnClose(t *testing.T) {
+	t.Parallel()
+
+	conn := newScriptedConn(false)
+	defer conn.Close()
+	handler := &cancellableDataHandler{
+		started:  make(chan struct{}),
+		canceled: make(chan struct{}),
+	}
+	runtime := NewRuntime(conn, handler)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{1}))
+	select {
+	case <-handler.started:
+	case <-time.After(time.Second):
+		t.Fatal("cancellable data handler did not start")
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatalf("close runtime: %v", err)
+	}
+	select {
+	case <-handler.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("runtime close did not cancel active data handler")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runtime returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not stop after cancelling data handler")
+	}
+}
+
+func TestRuntimeDropsInFlightDataResponseAfterSessionClose(t *testing.T) {
+	t.Parallel()
+
+	conn := newScriptedConn(false)
+	defer conn.Close()
+	handler := &closeDiscardHandler{
+		readStarted:  make(chan struct{}),
+		releaseRead:  make(chan struct{}),
+		closeStarted: make(chan struct{}),
+	}
+	runtime := NewRuntime(conn, handler)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{1}))
+	select {
+	case <-handler.readStarted:
+	case <-time.After(time.Second):
+		t.Fatal("data handler did not start")
+	}
+	conn.enqueueReadPayload(buildPayload(
+		proto.OpSessionCloseNotice,
+		proto.FlagNotice,
+		7,
+		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
+	))
+	select {
+	case <-handler.closeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("session close handler did not start")
+	}
+	close(handler.releaseRead)
+
+	select {
+	case payload := <-conn.writtenFrames:
+		t.Fatalf("in-flight data response was written after session close: %x", payload)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if err := runtime.Close(); err != nil {
+		t.Fatalf("close runtime: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not stop after close discard test")
 	}
 }
 

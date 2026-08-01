@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -34,9 +35,17 @@ type Handler interface {
 	HandlePayload(payload []byte) ([]byte, error)
 }
 
+// ContextHandler is optional. It lets a data handler observe connection
+// shutdown without changing the synchronous control-handler contract.
+type ContextHandler interface {
+	HandlePayloadContext(ctx context.Context, payload []byte) ([]byte, error)
+}
+
 type Runtime struct {
 	conn    net.Conn
 	handler Handler
+	ctx     context.Context
+	cancel  context.CancelFunc
 
 	mu       sync.RWMutex
 	writer   *PriorityWriter
@@ -47,7 +56,12 @@ type Runtime struct {
 	err      error
 
 	barrierMu     sync.Mutex
-	closeBarriers map[uint64]chan struct{}
+	closeBarriers map[uint64]*sessionCloseState
+}
+
+type sessionCloseState struct {
+	done   chan struct{}
+	closed bool
 }
 
 func NewRuntime(conn net.Conn, handler Handler) *Runtime {
@@ -55,13 +69,16 @@ func NewRuntime(conn net.Conn, handler Handler) *Runtime {
 }
 
 func NewRuntimeWithWriteTimeout(conn net.Conn, handler Handler, writeTimeout time.Duration) *Runtime {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Runtime{
 		conn:          conn,
 		handler:       handler,
+		ctx:           ctx,
+		cancel:        cancel,
 		writer:        NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
 		metrics:       &runtimeMetrics{},
 		done:          make(chan struct{}),
-		closeBarriers: make(map[uint64]chan struct{}),
+		closeBarriers: make(map[uint64]*sessionCloseState),
 	}
 }
 
@@ -72,7 +89,7 @@ func (r *Runtime) Metrics() RuntimeMetricsSnapshot {
 func (r *Runtime) Run() error {
 	heartbeats := make(chan controlFrame, heartbeatLaneCapacity)
 	lifecycle := make(chan controlFrame, lifecycleLaneCapacity)
-	data := make(chan []byte, dataPipelineCapacity)
+	data := make(chan dataIngress, dataPipelineCapacity)
 	dataSlots := make(chan struct{}, dataPipelineCapacity)
 	dataCompletions := make(chan *dataTask, dataWorkerCapacity)
 	dataWorkerOne := make(chan *dataTask, 1)
@@ -123,7 +140,10 @@ func (r *Runtime) Run() error {
 				return r.terminalError()
 			}
 			select {
-			case data <- frame:
+			case data <- dataIngress{
+				payload:             frame,
+				admittedBeforeClose: !r.sessionCloseStarted(headerSessionID(frame)),
+			}:
 			case <-r.done:
 				<-dataSlots
 				return r.terminalError()
@@ -144,6 +164,11 @@ func (r *Runtime) Run() error {
 type controlFrame struct {
 	payload []byte
 	readAt  time.Time
+}
+
+type dataIngress struct {
+	payload             []byte
+	admittedBeforeClose bool
 }
 
 func (r *Runtime) Close() error {
@@ -266,10 +291,11 @@ func (r *Runtime) runLifecycleLane(payloads <-chan controlFrame) {
 }
 
 type dataTask struct {
-	payload   []byte
-	sessionID uint64
-	opCode    uint8
-	workerID  uint8
+	payload             []byte
+	sessionID           uint64
+	opCode              uint8
+	workerID            uint8
+	admittedBeforeClose bool
 }
 
 type dataSessionQueue struct {
@@ -279,7 +305,7 @@ type dataSessionQueue struct {
 }
 
 func (r *Runtime) runDataScheduler(
-	payloads <-chan []byte,
+	payloads <-chan dataIngress,
 	slots chan struct{},
 	completions <-chan *dataTask,
 	workerOne chan<- *dataTask,
@@ -295,8 +321,8 @@ func (r *Runtime) runDataScheduler(
 		select {
 		case <-r.done:
 			return
-		case payload := <-payloads:
-			header, err := proto.ParseHeader(payload)
+		case ingress := <-payloads:
+			header, err := proto.ParseHeader(ingress.payload)
 			if err != nil {
 				r.stop(err)
 				return
@@ -307,9 +333,10 @@ func (r *Runtime) runDataScheduler(
 				queues[header.SessionID] = queue
 			}
 			queue.pending = append(queue.pending, &dataTask{
-				payload:   payload,
-				sessionID: header.SessionID,
-				opCode:    header.OpCode,
+				payload:             ingress.payload,
+				sessionID:           header.SessionID,
+				opCode:              header.OpCode,
+				admittedBeforeClose: ingress.admittedBeforeClose,
 			})
 		case task := <-completions:
 			switch task.workerID {
@@ -405,12 +432,16 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 					return
 				}
 			}
-			response, err := r.handler.HandlePayload(task.payload)
+			response, err := r.handleDataPayload(task.payload)
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return
+			}
 			if err != nil {
 				r.stop(err)
 				return
 			}
-			if response != nil {
+			if response != nil && !r.isStopped() &&
+				!(task.admittedBeforeClose && r.sessionClosed(task.sessionID)) {
 				if err := r.writer.WriteResponsePayload(response); err != nil {
 					r.stop(err)
 					return
@@ -433,31 +464,65 @@ func sessionCloseID(payload []byte) (uint64, bool) {
 	return header.SessionID, header.SessionID != 0
 }
 
+func headerSessionID(payload []byte) uint64 {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return 0
+	}
+	return header.SessionID
+}
+
 func (r *Runtime) beginSessionClose(sessionID uint64) {
+	if sessionID == 0 {
+		return
+	}
 	r.barrierMu.Lock()
 	if _, ok := r.closeBarriers[sessionID]; !ok {
-		r.closeBarriers[sessionID] = make(chan struct{})
+		r.closeBarriers[sessionID] = &sessionCloseState{done: make(chan struct{})}
 	}
 	r.barrierMu.Unlock()
 }
 
 func (r *Runtime) sessionCloseBarrier(sessionID uint64) <-chan struct{} {
 	r.barrierMu.Lock()
-	barrier := r.closeBarriers[sessionID]
+	state := r.closeBarriers[sessionID]
 	r.barrierMu.Unlock()
-	return barrier
+	if state == nil {
+		return nil
+	}
+	return state.done
+}
+
+func (r *Runtime) sessionCloseStarted(sessionID uint64) bool {
+	r.barrierMu.Lock()
+	_, started := r.closeBarriers[sessionID]
+	r.barrierMu.Unlock()
+	return started
+}
+
+func (r *Runtime) sessionClosed(sessionID uint64) bool {
+	r.barrierMu.Lock()
+	state := r.closeBarriers[sessionID]
+	closed := state != nil && state.closed
+	r.barrierMu.Unlock()
+	return closed
 }
 
 func (r *Runtime) finishSessionClose(sessionID uint64) {
 	r.barrierMu.Lock()
-	barrier, ok := r.closeBarriers[sessionID]
-	if ok {
-		delete(r.closeBarriers, sessionID)
+	state, ok := r.closeBarriers[sessionID]
+	if ok && !state.closed {
+		state.closed = true
+		close(state.done)
 	}
 	r.barrierMu.Unlock()
-	if ok {
-		close(barrier)
+}
+
+func (r *Runtime) handleDataPayload(payload []byte) ([]byte, error) {
+	if handler, ok := r.handler.(ContextHandler); ok {
+		return handler.HandlePayloadContext(r.ctx, payload)
 	}
+	return r.handler.HandlePayload(payload)
 }
 
 func (r *Runtime) isStopped() bool {
@@ -480,6 +545,7 @@ func (r *Runtime) stop(err error) {
 
 	r.stopOnce.Do(func() {
 		close(r.done)
+		r.cancel()
 		r.mu.Lock()
 		conn := r.conn
 		r.conn = nil

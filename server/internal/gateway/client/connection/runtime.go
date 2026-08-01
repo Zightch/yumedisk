@@ -20,6 +20,10 @@ type Parent interface {
 	CloseConnectionWithReason(connectionID uint64, reason uint16)
 }
 
+type ContextParent interface {
+	HandlePayloadContext(ctx context.Context, state *State, payload []byte) ([]byte, error)
+}
+
 type Watchdog interface {
 	HeartbeatMarker
 	Start(conn net.Conn) <-chan error
@@ -49,6 +53,13 @@ func NewHandler(parent Parent, state *State) *Handler {
 }
 
 func (h *Handler) HandlePayload(payload []byte) ([]byte, error) {
+	return h.parent.HandlePayload(h.state, payload)
+}
+
+func (h *Handler) HandlePayloadContext(ctx context.Context, payload []byte) ([]byte, error) {
+	if parent, ok := h.parent.(ContextParent); ok {
+		return parent.HandlePayloadContext(ctx, h.state, payload)
+	}
 	return h.parent.HandlePayload(h.state, payload)
 }
 

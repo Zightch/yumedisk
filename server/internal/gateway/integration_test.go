@@ -647,31 +647,40 @@ func TestGatewayAndStorerSupportsReadOnlyExportDataPlane(t *testing.T) {
 func authenticateGatewayConnection(t *testing.T, conn net.Conn, material auth.Material, requestID *uint64) uint64 {
 	t.Helper()
 
-	startResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpAuthStart, *requestID, 0, []byte(material.DiskID)))
-	startHeader := mustGatewayHeader(t, startResp)
-	if startHeader.StatusCode != proto.StatusOK {
-		t.Fatalf("auth start status: %d", startHeader.StatusCode)
-	}
-	startBody, err := proto.ParseAuthStartResponseBody(startResp[proto.HeaderSize:])
-	if err != nil {
-		t.Fatalf("parse auth start: %v", err)
-	}
+	deadline := time.Now().Add(15 * time.Second)
+	var lastStatus uint16
+	for {
+		startResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpAuthStart, *requestID, 0, []byte(material.DiskID)))
+		startHeader := mustGatewayHeader(t, startResp)
+		if startHeader.StatusCode != proto.StatusOK {
+			t.Fatalf("auth start status: %d", startHeader.StatusCode)
+		}
+		startBody, err := proto.ParseAuthStartResponseBody(startResp[proto.HeaderSize:])
+		if err != nil {
+			t.Fatalf("parse auth start: %v", err)
+		}
 
-	*requestID++
-	proof := auth.ComputeProof(material.AuthVerifier, startBody.Salt[:])
-	finishBody := proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, proof)
-	finishResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpAuthFinish, *requestID, 0, finishBody))
-	finishHeader := mustGatewayHeader(t, finishResp)
-	if finishHeader.StatusCode != proto.StatusOK {
-		t.Fatalf("auth finish status: %d", finishHeader.StatusCode)
+		*requestID++
+		proof := auth.ComputeProof(material.AuthVerifier, startBody.Salt[:])
+		finishBody := proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, proof)
+		finishResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpAuthFinish, *requestID, 0, finishBody))
+		finishHeader := mustGatewayHeader(t, finishResp)
+		*requestID++
+		if finishHeader.StatusCode == proto.StatusOK {
+			authID, err := proto.ParseAuthFinishResponseBody(finishResp[proto.HeaderSize:])
+			if err != nil {
+				t.Fatalf("parse auth finish: %v", err)
+			}
+			return authID
+		}
+		lastStatus = finishHeader.StatusCode
+		if finishHeader.StatusCode != proto.StatusAuthFailed {
+			t.Fatalf("auth finish status: %d", finishHeader.StatusCode)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("auth finish remained unavailable after route registration wait: %d", lastStatus)
+		}
 	}
-	authID, err := proto.ParseAuthFinishResponseBody(finishResp[proto.HeaderSize:])
-	if err != nil {
-		t.Fatalf("parse auth finish: %v", err)
-	}
-
-	*requestID++
-	return authID
 }
 
 func reserveGatewayAddr(t *testing.T) string {

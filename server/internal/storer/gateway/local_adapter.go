@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"fmt"
 
 	"yumedisk/server/internal/proto"
@@ -92,12 +93,16 @@ func (b *LocalAdapter) Open(connectionID uint64, entry route.Entry) (uint64, err
 }
 
 func (b *LocalAdapter) RoundTrip(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
+	status, responseBody, err := b.RoundTripContext(context.Background(), routeConnectionID, sessionID, opCode, body)
+	return status, responseBody, err
+}
+
+func (b *LocalAdapter) RoundTripContext(ctx context.Context, routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
 	dataPlane, ok := b.dataPlanesByRoute[routeConnectionID]
 	if !ok {
 		return proto.StatusSessionUnavailable, nil, nil
 	}
-	status, responseBody := dataPlane.RoundTrip(sessionID, opCode, body)
-	return status, responseBody, nil
+	return dataPlane.RoundTripContext(ctx, sessionID, opCode, body)
 }
 
 func (b *LocalAdapter) SendNotice(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) error {

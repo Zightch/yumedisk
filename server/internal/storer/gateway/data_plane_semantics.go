@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"fmt"
 
 	"yumedisk/server/internal/proto"
@@ -27,50 +28,67 @@ func (p *SessionDataPlane) Open(connectionID uint64) (session.Record, error) {
 }
 
 func (p *SessionDataPlane) RoundTrip(sessionID uint64, opCode uint8, body []byte) (uint16, []byte) {
+	status, responseBody, _ := p.RoundTripContext(context.Background(), sessionID, opCode, body)
+	return status, responseBody
+}
+
+func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return proto.StatusSessionUnavailable, nil, err
+	}
 	switch opCode {
 	case proto.OpSessionDescribe:
 		if sessionID == 0 {
-			return proto.StatusBadHeader, nil
+			return proto.StatusBadHeader, nil, nil
 		}
 		if len(body) != 0 {
-			return proto.StatusBadBody, nil
+			return proto.StatusBadBody, nil, nil
 		}
 		metadata, err := p.sessions.Describe(sessionID)
 		if err != nil {
-			return MapSessionErrorStatus(err), nil
+			return MapSessionErrorStatus(err), nil, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return proto.StatusSessionUnavailable, nil, err
 		}
 		return proto.StatusOK, proto.BuildSessionDescribeResponseBody(
 			metadata.DiskSizeBytes,
 			metadata.ReadOnly,
 			metadata.BackendID,
-		)
+		), nil
 	case proto.OpReadAt:
 		if sessionID == 0 {
-			return proto.StatusBadHeader, nil
+			return proto.StatusBadHeader, nil, nil
 		}
 		offset, length, err := proto.ParseReadBody(body)
 		if err != nil {
-			return proto.StatusBadBody, nil
+			return proto.StatusBadBody, nil, nil
 		}
-		data, err := p.sessions.Read(sessionID, offset, length)
+		data, err := p.sessions.ReadContext(ctx, sessionID, offset, length)
 		if err != nil {
-			return MapSessionErrorStatus(err), nil
+			if ctx.Err() != nil {
+				return proto.StatusSessionUnavailable, nil, ctx.Err()
+			}
+			return MapSessionErrorStatus(err), nil, nil
 		}
-		return proto.StatusOK, proto.BuildReadResponseBodyWithConfig(data, p.dataPlaneConfig)
+		return proto.StatusOK, proto.BuildReadResponseBodyWithConfig(data, p.dataPlaneConfig), nil
 	case proto.OpWriteAt:
 		if sessionID == 0 {
-			return proto.StatusBadHeader, nil
+			return proto.StatusBadHeader, nil, nil
 		}
 		offset, _, data, err := proto.ParseReadWriteBody(body)
 		if err != nil {
-			return proto.StatusBadBody, nil
+			return proto.StatusBadBody, nil, nil
 		}
-		if err := p.sessions.Write(sessionID, offset, data); err != nil {
-			return MapSessionErrorStatus(err), nil
+		if err := p.sessions.WriteContext(ctx, sessionID, offset, data); err != nil {
+			if ctx.Err() != nil {
+				return proto.StatusSessionUnavailable, nil, ctx.Err()
+			}
+			return MapSessionErrorStatus(err), nil, nil
 		}
-		return proto.StatusOK, nil
+		return proto.StatusOK, nil, nil
 	default:
-		return proto.StatusUnsupportedOp, nil
+		return proto.StatusUnsupportedOp, nil, nil
 	}
 }
 

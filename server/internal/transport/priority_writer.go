@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"errors"
 	"net"
 	"sync"
@@ -69,7 +70,11 @@ func (w *PriorityWriter) metricsSnapshot() priorityWriterMetricsSnapshot {
 }
 
 func (w *PriorityWriter) WritePayload(payload []byte) error {
-	return w.enqueue(payload, priorityNormal)
+	return w.enqueueContext(context.Background(), payload, priorityNormal)
+}
+
+func (w *PriorityWriter) WritePayloadContext(ctx context.Context, payload []byte) error {
+	return w.enqueueContext(ctx, payload, priorityNormal)
 }
 
 // TryWritePayload applies the normal output budget without waiting for space.
@@ -87,7 +92,18 @@ func (w *PriorityWriter) WriteUrgentControl(payload []byte) error {
 	if IsHeartbeatControlPayload(payload) {
 		priority = priorityHeartbeat
 	}
-	return w.enqueue(payload, priority)
+	return w.enqueueContext(context.Background(), payload, priority)
+}
+
+func (w *PriorityWriter) WriteUrgentControlContext(ctx context.Context, payload []byte) error {
+	if err := ValidateUrgentControlPayload(payload); err != nil {
+		return err
+	}
+	priority := priorityUrgent
+	if IsHeartbeatControlPayload(payload) {
+		priority = priorityHeartbeat
+	}
+	return w.enqueueContext(ctx, payload, priority)
 }
 
 func (w *PriorityWriter) TryWriteUrgentControl(payload []byte) error {
@@ -102,14 +118,18 @@ func (w *PriorityWriter) TryWriteUrgentControl(payload []byte) error {
 }
 
 func (w *PriorityWriter) WriteResponsePayload(payload []byte) error {
+	return w.WriteResponsePayloadContext(context.Background(), payload)
+}
+
+func (w *PriorityWriter) WriteResponsePayloadContext(ctx context.Context, payload []byte) error {
 	if IsUrgentControlPayload(payload) {
 		priority := priorityUrgent
 		if IsHeartbeatControlPayload(payload) {
 			priority = priorityHeartbeat
 		}
-		return w.enqueue(payload, priority)
+		return w.enqueueContext(ctx, payload, priority)
 	}
-	return w.enqueue(payload, priorityNormal)
+	return w.enqueueContext(ctx, payload, priorityNormal)
 }
 
 func (w *PriorityWriter) Close() {
@@ -120,15 +140,28 @@ func (w *PriorityWriter) Close() {
 	_ = w.conn.Close()
 }
 
-func (w *PriorityWriter) enqueue(payload []byte, priority writePriority) error {
+func (w *PriorityWriter) enqueueContext(ctx context.Context, payload []byte, priority writePriority) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	request := &writeRequest{
 		payload:    append([]byte(nil), payload...),
 		priority:   priority,
 		enqueuedAt: time.Now(),
 	}
+	stopWake := context.AfterFunc(ctx, func() {
+		w.mu.Lock()
+		w.ready.Broadcast()
+		w.mu.Unlock()
+	})
+	defer stopWake()
 
 	w.mu.Lock()
 	for {
+		if err := ctx.Err(); err != nil {
+			w.mu.Unlock()
+			return err
+		}
 		if w.closed {
 			w.mu.Unlock()
 			return ErrConnectionClosed

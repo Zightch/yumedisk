@@ -1,6 +1,8 @@
 package storer
 
 import (
+	"context"
+
 	gatewayclient "yumedisk/server/internal/gateway/client"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
@@ -53,12 +55,20 @@ func (p *dataPlane) Open(_ uint64, entry route.Entry) (uint64, error) {
 }
 
 func (p *dataPlane) RoundTrip(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
+	return p.roundTrip(context.Background(), routeConnectionID, sessionID, opCode, body)
+}
+
+func (p *dataPlane) RoundTripContext(ctx context.Context, routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
+	return p.roundTrip(ctx, routeConnectionID, sessionID, opCode, body)
+}
+
+func (p *dataPlane) roundTrip(ctx context.Context, routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
 	conn, ok := p.links.Lookup(routeConnectionID)
 	if !ok {
 		return proto.StatusSessionUnavailable, nil, nil
 	}
 
-	resp, err := p.roundTripData(conn, opCode, sessionID, body)
+	resp, err := p.roundTripDataContext(ctx, conn, opCode, sessionID, body)
 	if err != nil {
 		return proto.StatusSessionUnavailable, nil, nil
 	}
@@ -92,6 +102,10 @@ func (p *dataPlane) SendNotice(routeConnectionID uint64, sessionID uint64, opCod
 func (p *dataPlane) CloseConnection(uint64) {}
 
 func (p *dataPlane) roundTripData(conn *connection, opCode uint8, sessionID uint64, body []byte) ([]byte, error) {
+	return p.roundTripDataContext(context.Background(), conn, opCode, sessionID, body)
+}
+
+func (p *dataPlane) roundTripDataContext(ctx context.Context, conn *connection, opCode uint8, sessionID uint64, body []byte) ([]byte, error) {
 	req := make([]byte, proto.HeaderSize+len(body))
 	proto.EncodeHeader(proto.Header{
 		ProtocolVersion: proto.ProtocolVersion,
@@ -102,9 +116,9 @@ func (p *dataPlane) roundTripData(conn *connection, opCode uint8, sessionID uint
 	}, req)
 	copy(req[proto.HeaderSize:], body)
 	if opCode == proto.OpSessionDescribe {
-		return conn.roundTripUrgentControl(req)
+		return conn.roundTripUrgentControlWithContext(ctx, req)
 	}
-	return conn.roundTrip(req)
+	return conn.roundTripWithContext(ctx, req)
 }
 
 func mapResponseStatus(status uint16) error {

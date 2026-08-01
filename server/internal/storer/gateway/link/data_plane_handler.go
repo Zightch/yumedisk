@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"fmt"
 
 	"yumedisk/server/internal/proto"
@@ -69,6 +70,38 @@ func (h *dataPlaneHandler) HandlePayload(payload []byte) ([]byte, error) {
 	default:
 		return proto.BuildErrorResponse(header, proto.StatusUnsupportedOp), nil
 	}
+}
+
+func (h *dataPlaneHandler) HandlePayloadContext(ctx context.Context, payload []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return nil, err
+	}
+	if err := proto.ValidateRequestHeader(header); err != nil {
+		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
+	}
+	var response []byte
+	switch header.OpCode {
+	case proto.OpReadAt, proto.OpWriteAt:
+		body := payload[proto.HeaderSize:]
+		status, responseBody, roundTripErr := h.dataPlane.RoundTripContext(ctx, header.SessionID, header.OpCode, body)
+		if roundTripErr != nil {
+			return nil, roundTripErr
+		}
+		response, err = proto.BuildResponseWithSessionID(header, status, header.SessionID, responseBody), nil
+	default:
+		response, err = h.HandlePayload(payload)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return response, nil
 }
 
 func (h *dataPlaneHandler) handleSessionOpen(header proto.Header, body []byte) ([]byte, error) {

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -91,6 +92,33 @@ func (h *Handler) HandlePayload(state *ConnectionState, payload []byte) ([]byte,
 	default:
 		return proto.BuildErrorResponse(header, proto.StatusUnsupportedOp), nil
 	}
+}
+
+func (h *Handler) HandlePayloadContext(ctx context.Context, state *ConnectionState, payload []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if header, err := proto.ParseHeader(payload); err == nil {
+		body := payload[proto.HeaderSize:]
+		if err := proto.ValidateRequestHeader(header); err == nil {
+			switch header.OpCode {
+			case proto.OpSessionDescribe:
+				return h.sessionOpener.HandleDescribeContext(ctx, state, header, body)
+			case proto.OpReadAt:
+				return h.sessionOpener.HandleReadContext(ctx, state, header, body)
+			case proto.OpWriteAt:
+				return h.sessionOpener.HandleWriteContext(ctx, state, header, body)
+			}
+		}
+	}
+	response, err := h.HandlePayload(state, payload)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return response, nil
 }
 
 func (h *Handler) CloseConnection(connectionID uint64) {

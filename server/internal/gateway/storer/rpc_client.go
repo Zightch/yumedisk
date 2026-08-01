@@ -1,6 +1,7 @@
 package storer
 
 import (
+	"context"
 	"errors"
 	"net"
 	"sync"
@@ -50,7 +51,7 @@ func (c *connection) watchWriter() {
 }
 
 func (c *connection) roundTrip(payload []byte) ([]byte, error) {
-	return c.roundTripWithTimeout(payload, 0)
+	return c.roundTripWithContext(context.Background(), payload)
 }
 
 func (c *connection) notify(payload []byte) error {
@@ -66,18 +67,29 @@ func (c *connection) trySendUrgentControl(payload []byte) error {
 }
 
 func (c *connection) roundTripUrgentControl(payload []byte) ([]byte, error) {
-	return c.roundTripUrgentControlWithTimeout(payload, 0)
+	return c.roundTripUrgentControlWithContext(context.Background(), payload)
 }
 
 func (c *connection) roundTripWithTimeout(payload []byte, timeout time.Duration) ([]byte, error) {
-	return c.roundTripWithPriority(payload, timeout, false)
+	return c.roundTripWithPriorityContext(context.Background(), payload, timeout, false)
 }
 
 func (c *connection) roundTripUrgentControlWithTimeout(payload []byte, timeout time.Duration) ([]byte, error) {
-	return c.roundTripWithPriority(payload, timeout, true)
+	return c.roundTripWithPriorityContext(context.Background(), payload, timeout, true)
 }
 
-func (c *connection) roundTripWithPriority(payload []byte, timeout time.Duration, urgent bool) ([]byte, error) {
+func (c *connection) roundTripWithContext(ctx context.Context, payload []byte) ([]byte, error) {
+	return c.roundTripWithPriorityContext(ctx, payload, 0, false)
+}
+
+func (c *connection) roundTripUrgentControlWithContext(ctx context.Context, payload []byte) ([]byte, error) {
+	return c.roundTripWithPriorityContext(ctx, payload, 0, true)
+}
+
+func (c *connection) roundTripWithPriorityContext(ctx context.Context, payload []byte, timeout time.Duration, urgent bool) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	header, err := proto.ParseHeader(payload)
 	if err != nil {
 		return nil, err
@@ -96,9 +108,9 @@ func (c *connection) roundTripWithPriority(payload []byte, timeout time.Duration
 	c.pendingMu.Unlock()
 
 	if urgent {
-		err = c.writer.WriteUrgentControl(payload)
+		err = c.writer.WriteUrgentControlContext(ctx, payload)
 	} else {
-		err = c.writer.WritePayload(payload)
+		err = c.writer.WritePayloadContext(ctx, payload)
 	}
 	if err != nil {
 		c.pendingMu.Lock()
@@ -107,16 +119,13 @@ func (c *connection) roundTripWithPriority(payload []byte, timeout time.Duration
 		return nil, err
 	}
 
-	if timeout <= 0 {
-		resp, ok := <-respCh
-		if !ok {
-			return nil, errors.New("storer connection closed")
-		}
-		return resp, nil
+	var timer *time.Timer
+	var timeoutCh <-chan time.Time
+	if timeout > 0 {
+		timer = time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
 	}
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 
 	select {
 	case resp, ok := <-respCh:
@@ -124,12 +133,19 @@ func (c *connection) roundTripWithPriority(payload []byte, timeout time.Duration
 			return nil, errors.New("storer connection closed")
 		}
 		return resp, nil
-	case <-timer.C:
-		c.pendingMu.Lock()
-		delete(c.pending, header.RequestID)
-		c.pendingMu.Unlock()
+	case <-ctx.Done():
+		c.removePending(header.RequestID)
+		return nil, ctx.Err()
+	case <-timeoutCh:
+		c.removePending(header.RequestID)
 		return nil, errors.New("storer heartbeat timeout")
 	}
+}
+
+func (c *connection) removePending(requestID uint64) {
+	c.pendingMu.Lock()
+	delete(c.pending, requestID)
+	c.pendingMu.Unlock()
 }
 
 func (c *connection) handleResponse(header proto.Header, payload []byte) {

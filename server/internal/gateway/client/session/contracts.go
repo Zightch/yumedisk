@@ -1,5 +1,7 @@
 package session
 
+import "context"
+
 import "yumedisk/server/internal/route"
 
 type RouteSource interface {
@@ -11,6 +13,10 @@ type RouteSessionProxy interface {
 	RoundTrip(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (statusCode uint16, responseBody []byte, err error)
 	SendNotice(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) error
 	CloseConnection(connectionID uint64)
+}
+
+type ContextRouteSessionProxy interface {
+	RoundTripContext(ctx context.Context, routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (statusCode uint16, responseBody []byte, err error)
 }
 
 type GrantRegistry interface {

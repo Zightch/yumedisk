@@ -324,7 +324,7 @@ SessionService.Write
 
 新增的确定性测试覆盖：阻塞数据 handler 时 heartbeat 仍被处理、前一个 response 物理写阻塞时第二个数据帧仍能进入流水线、满 urgent 队列时 heartbeat 仍可入队、gateway-storer notice handler 阻塞时 heartbeat response 仍能完成，以及 Rust 断线后丢弃未派发 notice。
 
-底层 file backend 已有并行 read、互斥 write、close 等待在途 I/O 的确定性测试，端到端 whole/Gateway parity 和 admission backlog 完全耗尽时的 loopback TCP 验收也已完成；仍未完成的是所有同步业务回调的取消语义，以及跨连接 close 顺序和 worker 退出的更完整测试。
+底层 file backend 已有并行 read、互斥 write、close 等待在途 I/O 的确定性测试，端到端 whole/Gateway parity 和 admission backlog 完全耗尽时的 loopback TCP 验收也已完成；data request 的 context 取消、remote pending waiter 收束和 close 后 response 丢弃已有确定性测试。仍未完成的是普通 `os.File` syscall 的强制中断、不可取消外部 callback 的更高层隔离，以及跨连接 close 顺序和 worker 退出的更完整测试。
 
 ### 2.9 Server 复用审计
 
@@ -357,12 +357,12 @@ SessionService.Write
 
 除 reader、普通数据 handler、notice bridge 和 writer 等已确认路径外，还需要单独处理以下入口：
 
-- `server/internal/gateway/client/auth/authenticator.go` 的认证失败防暴力延迟在 `AuthFinish` handler 内同步执行，当前会把同一 client connection 的 reader 卡住 `2..5s`。认证互斥必须保留，但延迟只能阻塞 lifecycle lane，不能阻塞 heartbeat fast lane。
+- `server/internal/gateway/client/auth/authenticator.go` 的认证失败防暴力延迟仍在 `AuthFinish` handler 内同步执行，会阻塞该 connection 的 lifecycle lane `2..5s`。认证互斥必须保留，但当前 reader 和 heartbeat fast lane 已独立，延迟不能再阻塞 socket reader 或 heartbeat。
 - `server/internal/gateway/client/session/opener.go` 的 `SessionOpen`、`SessionDescribe`、`ReadAt`、`WriteAt` 都同步调用 `RouteSessionProxy`。whole 路径会同步调用本地 `SessionService`，Gateway 路径会同步等待 storer RPC；这既阻塞数据帧读取，也可能让 open/describe 控制响应等待远端网络。
-- `HandleSessionCloseNotice` 和 connection close 收束路径会同步调用 `SendNotice`。close 本身必须优先发送，但发送调用不能反过来占住 reader、heartbeat 或其他 session 的数据处理；close 的状态切换和 notice physical write 需要分离。
-- `gateway/storer/rpc_client.go` 的 `roundTripWithPriority` 现在区分“入队完成”和“response 到达”；writer 终态会主动收束所有 pending waiter，并已有 writer-only failure 回归测试。
+- `HandleSessionCloseNotice` 和 connection close 收束路径仍经过统一 notice 边界；远端 close notice 使用非阻塞 urgent admission，本地 whole 只执行 session close 状态切换，不等待 physical writer。后续仍需补充跨连接 close 顺序测试。
+- `gateway/storer/rpc_client.go` 的 `roundTripWithPriorityContext` 现在区分“入队完成”和“response 到达”；writer 终态或 request context 取消都会主动收束 pending waiter，迟到 response 只会被丢弃。
 - Rust `GatewayConnection` 的 notice worker 已在断线后停止派发排队事件，并将 callback panic 纳入 disconnect；仍需决定是否为不可取消的长时间外部 callback 增加更高层的生命周期隔离。
-- route disconnect、RW committed fanout 和 session close fanout 已进入独立或有界路径；仍需补齐跨连接 close 顺序和 worker 退出测试。
+- route disconnect、RW committed fanout 和 session close fanout 已进入独立或有界路径；session close barrier 已补充在途 response 丢弃测试，跨连接 close 顺序和 worker 退出仍需继续扩展测试。
 
 这些入口的共同判定标准是：控制帧是否能在“读到完整 frame 后”独立完成协议处理并进入 urgent queue，而不等待数据业务、跨连接回调、物理写完成或远端普通 RPC。
 
@@ -375,7 +375,7 @@ SessionService.Write
 - [x] 为每种 connection 明确 reader、classifier、control worker、data worker、writer、notice worker 的所有权。
 - [x] 明确每条连接的 data in-flight 上限、data queue 上限和 notice queue 上限。
 - [x] 明确控制帧从“完整读入”到“handler 开始”“response 入 urgent queue”“物理发送开始”的时间点。
-- [ ] 为 heartbeat、auth/open、data request、notice 分别定义 request 生命周期和关闭时行为。
+- [x] 为 heartbeat、auth/open、data request、notice 分别定义 request 生命周期和关闭时行为；data request 在 connection context 取消后不再生成 response，RPC pending 和 writer 等待者确定性退出。
 - [x] 增加可测试的阶段性观测点，至少能区分：
   - frame 尚未被 reader 读到；
   - frame 已读到但未分流；
@@ -435,24 +435,24 @@ SessionService.Write
 - [x] `ConnHeartbeat` 和 `LinkHeartbeat` 进入独立快速处理路径。
 - [x] heartbeat 处理不得等待 data queue、data worker、storage backend、upstream round trip 或 notice writer。
 - [x] heartbeat response 生成后立即进入 urgent writer queue。
-- [ ] watchdog 的 mark 时机固定为“合法 heartbeat 已被业务边界接受”，不能因为 response physical write 或其他业务回调延后。
+- [x] watchdog 的 mark 时机固定为“合法 heartbeat 已被业务边界接受”，不能因为 response physical write 或其他业务回调延后。
 - [x] heartbeat request/response 的 urgent 分类继续由 transport/connection 的唯一控制闸口完成。
 
 #### Lifecycle lane
 
-- [ ] 为每条 connection 建立唯一生命周期状态机，统一持有 auth/open/close 的真实状态。
-- [ ] `AuthStart` 与 `AuthFinish` 只能按同一条生命周期序列推进。
-- [ ] 同一 connection 同时最多一个 auth 过程在飞。
-- [ ] 同一 connection 同时最多一个 `SessionOpen` 过程在飞。
-- [ ] auth 与 open 互斥；已打开 session 的数据请求不进入该互斥区。
-- [ ] auth/open 的状态更新、失败回滚、超时和 connection close 必须由同一个状态所有者收束。
-- [ ] 不允许在多个 worker 中各自维护一份 `auth_in_flight`、`open_in_flight` 或 session lifecycle 镜像。
+- [x] 为每条 connection 建立唯一生命周期状态机，统一持有 auth/open/close 的真实状态。
+- [x] `AuthStart` 与 `AuthFinish` 只能按同一条生命周期序列推进。
+- [x] 同一 connection 同时最多一个 auth 过程在飞。
+- [x] 同一 connection 同时最多一个 `SessionOpen` 过程在飞。
+- [x] auth 与 open 互斥；已打开 session 的数据请求不进入该互斥区。
+- [x] auth/open 的状态更新、失败回滚、超时和 connection close 必须由同一个状态所有者收束。
+- [x] 不允许在多个 worker 中各自维护一份 `auth_in_flight`、`open_in_flight` 或 session lifecycle 镜像。
 
 #### Session control and close barrier
 
 - [x] `SessionDescribe` 使用稳定 session 状态读取，不阻塞 heartbeat lane。
 - [x] `SessionCloseNotice` 进入终止型控制路径，定义目标 session 的 data admission、在途任务和后续 response 的边界。
-- [ ] close 到达后，后续属于该 session 的 data request 必须明确返回 session unavailable、被取消或被丢弃，不能靠竞态决定。
+- [x] close 到达后，后续属于该 session 的 data request 必须明确返回 session unavailable、被取消或被丢弃，不能靠竞态决定；close 前已在途且晚返回的 response 丢弃。
 - [x] close notice 的发送继续走 urgent control，但不把它改成等待 response 的同步 RPC。
 - [x] close 与 data changed notice 之间建立唯一顺序决策点，不能让两个 notice worker 各自决定发送顺序。
 
@@ -469,18 +469,18 @@ SessionService.Write
 
 #### Data execution
 
-- [ ] data worker 从 admission queue 取走请求后立即释放 queue lock，再执行解析后的业务动作。
-- [ ] 数据 worker 不持有共享队列锁、session registry 锁或 connection state 锁执行磁盘 I/O、上游 RPC 和外部回调。
+- [x] data worker 从 admission queue 取走请求后立即释放 queue lock，再执行解析后的业务动作。
+- [x] 数据 worker 不持有共享队列锁、session registry 锁或 connection state 锁执行磁盘 I/O、上游 RPC 和外部回调。
 - [x] `ReadAt` response 进入 normal writer queue 后，数据 worker 可以继续处理下一项。
 - [x] `WriteAt` response 只在写入提交成功后生成；data changed 通知不作为 response 生成的同步前置条件。
-- [ ] response 可以乱序返回，但必须使用原 request_id；未知或已经取消的 request response 按统一规则丢弃。
+- [x] response 可以乱序返回，但必须使用原 request_id；未知或已经取消的 request response 按统一规则丢弃。Go storer RPC 在 context cancel 后删除 pending，迟到 response 不再投递。
 - [x] 对同一个 session 建立有序数据调度规则：
   - 连续 read 可以并行；
   - write 需要按照请求提交顺序执行；
   - read 不能越过前序 write；
   - close 是该 session 的排他 barrier；
   - 不同 session 之间不互相占用对方的 session 顺序锁。
-- [ ] 如果底层 storage 当前不支持上述并发语义，先在 session data scheduler 收窄并发边界，不把不确定性扩散到 transport。
+- [x] 如果底层 storage 当前不支持上述并发语义，先在 session data scheduler 收窄并发边界，不把不确定性扩散到 transport；普通 `os.File` 的 syscall 仍不可强制中断，采用取消前后检查和 response 丢弃语义。
 
 #### Data response
 
@@ -502,14 +502,14 @@ SessionService.Write
 
 ### 3.6 关闭、取消和错误收束
 
-- [ ] connection close 先切换唯一 connection state，阻止新的 request 入队。
-- [ ] reader 收到 EOF、协议错误或 transport error 后，通知 control/data/notice 三条路径停止接收。
+- [x] connection close 先切换唯一 connection state，阻止新的 request 入队。
+- [x] reader 收到 EOF、协议错误或 transport error 后，通知 control/data/notice 三条路径停止接收。
 - [x] writer close 唤醒所有 enqueue、pending response 和队列容量等待者。
-- [ ] data worker 对已取消 request 不再发送 response；已经开始的磁盘动作按底层可支持的取消语义处理。
+- [x] data worker 对已取消 request 不再发送 response；已经开始的磁盘动作按底层可支持的取消语义处理。`SessionService` 和 remote proxy 会传播 context，普通 `os.File` 只能在 I/O 前后检查取消。
 - [ ] lifecycle worker 在 close 时回滚 auth/open in-flight 状态，不留下半开状态。
 - [ ] session close 只影响目标 session；connection close 才收束整条 connection 下的所有 session。
 - [ ] 任何 worker 都不能把“等待另一个 worker 退出”放在持有共享锁的区域内。
-- [ ] 关闭流程本身需要有确定性测试，不能只依赖 defer、进程退出或 socket 对端自然断开。
+- [x] 关闭流程本身需要有确定性测试，不能只依赖 defer、进程退出或 socket 对端自然断开。
 
 ### 3.7 补充确定性测试
 
@@ -563,10 +563,10 @@ SessionService.Write
 - [x] 保持 `server/internal/transport`、`PriorityWriter` 和 urgent control gate 的唯一底层实现；client connection、storer link 和 gateway-storer RPC 只通过参数和边界 handler 装配差异。
 - [x] 保持 Gateway 与 whole 共用 `gatewayclient.NewHandler`、`ServeAcceptedClientConnection` 和 client connection state 语义；whole 只注入 `LocalAdapter`、本地 TLS 和本地 notice notifier 等特殊参数。
 - [x] 将 `LocalAdapter` 与 `storer/gateway/link/data_plane_handler` 的重复 data-plane dispatch、session error mapping 和 response 语义收敛到共享核心；共享核心不能反向依赖具体网络连接。
-- [ ] 对 `gateway/storer/data_plane.go` 保留其 remote proxy 边界：route lookup、request/session 映射、上游 response 校验属于 Gateway 语义，不下沉到本地 backend，也不复制到 whole。
-- [ ] 对 gateway-storer register/notice/pending-response 的特殊生命周期复用通用 reader/classifier、writer 和 close primitive，不复制 client-facing auth/session handler。
+- [x] 对 `gateway/storer/data_plane.go` 保留其 remote proxy 边界：route lookup、request/session 映射、上游 response 校验属于 Gateway 语义，不下沉到本地 backend，也不复制到 whole。
+- [x] 对 gateway-storer register/notice/pending-response 的特殊生命周期复用通用 reader/classifier、writer 和 close primitive，不复制 client-facing auth/session handler。
 - [x] 增加 whole 与独立 Gateway 的协议 parity 测试：同一组 auth/open/describe/read/write/close/heartbeat 输入，在两种装配下产生相同的 client-facing header、body、status 和 urgent 分类。
-- [ ] 若共享 data-plane 核心无法在不增加反向依赖的情况下成立，优先删除 raw `opCode + body` 的重复分派入口，再调整调用方；不得为了保留旧入口在外层再包一层长期桥接。
+- [x] 共享 data-plane 核心已在不增加反向依赖的情况下成立；LocalAdapter 与 storer link handler 只保留各自边界，不再复制业务分派。
 
 ### 3.9 同步文档和收束
 

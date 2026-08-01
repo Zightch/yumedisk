@@ -1,6 +1,7 @@
 package storer
 
 import (
+	"context"
 	"net"
 	"testing"
 	"time"
@@ -70,6 +71,50 @@ func TestConnectionRoundTripTimesOutWithoutResponse(t *testing.T) {
 		}
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("round trip did not time out")
+	}
+}
+
+func TestConnectionRoundTripContextCancellationDiscardsLateResponse(t *testing.T) {
+	t.Parallel()
+
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	conn := newConnection(11, serverConn)
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := conn.roundTripWithContext(ctx, buildPayload(proto.OpReadAt, 1, 77, []byte{1}))
+		result <- err
+	}()
+
+	buffer := make([]byte, transport.MaxPayloadSize)
+	request, err := transport.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read outbound request: %v", err)
+	}
+	requestHeader, err := proto.ParseHeader(request)
+	if err != nil {
+		t.Fatalf("parse outbound request: %v", err)
+	}
+	cancel()
+
+	select {
+	case err := <-result:
+		if err == nil || err != context.Canceled {
+			t.Fatalf("unexpected cancellation error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("context cancellation did not release round trip")
+	}
+
+	conn.handleResponse(requestHeader, proto.BuildSuccessResponse(requestHeader, nil))
+	conn.pendingMu.Lock()
+	pendingCount := len(conn.pending)
+	conn.pendingMu.Unlock()
+	if pendingCount != 0 {
+		t.Fatalf("late response restored cancelled pending request: %d", pendingCount)
 	}
 }
 

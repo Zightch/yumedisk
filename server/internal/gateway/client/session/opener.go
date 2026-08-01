@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"fmt"
 
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
@@ -91,6 +92,17 @@ func (o *Opener) HandleDescribe(state ConnectionState, header proto.Header, body
 	return o.handleProxyRoundTrip(header, body, record), nil
 }
 
+func (o *Opener) HandleDescribeContext(ctx context.Context, state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
+	if header.SessionID == 0 {
+		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
+	}
+	record, ok := o.registry.LookupOwned(header.SessionID, state.ConnectionID())
+	if !ok {
+		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
+	}
+	return o.handleProxyRoundTripContext(ctx, header, body, record)
+}
+
 func (o *Opener) HandleConnHeartbeat(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
 	if header.SessionID != 0 {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
@@ -134,6 +146,17 @@ func (o *Opener) HandleRead(state ConnectionState, header proto.Header, body []b
 	return o.handleProxyRoundTrip(header, body, record), nil
 }
 
+func (o *Opener) HandleReadContext(ctx context.Context, state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
+	if header.SessionID == 0 {
+		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
+	}
+	record, ok := o.registry.LookupOwned(header.SessionID, state.ConnectionID())
+	if !ok {
+		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
+	}
+	return o.handleProxyRoundTripContext(ctx, header, body, record)
+}
+
 func (o *Opener) HandleWrite(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
 	if header.SessionID == 0 {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
@@ -144,6 +167,17 @@ func (o *Opener) HandleWrite(state ConnectionState, header proto.Header, body []
 		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
 	}
 	return o.handleProxyRoundTrip(header, body, record), nil
+}
+
+func (o *Opener) HandleWriteContext(ctx context.Context, state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
+	if header.SessionID == 0 {
+		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
+	}
+	record, ok := o.registry.LookupOwned(header.SessionID, state.ConnectionID())
+	if !ok {
+		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
+	}
+	return o.handleProxyRoundTripContext(ctx, header, body, record)
 }
 
 func (o *Opener) CloseConnection(connectionID uint64) {
@@ -184,6 +218,34 @@ func (o *Opener) handleProxyRoundTrip(header proto.Header, body []byte, record R
 		o.registry.Close(header.SessionID)
 	}
 	return proto.BuildResponseWithSessionID(header, status, header.SessionID, responseBody)
+}
+
+func (o *Opener) handleProxyRoundTripContext(ctx context.Context, header proto.Header, body []byte, record Record) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	status := uint16(proto.StatusSessionUnavailable)
+	var responseBody []byte
+	var err error
+	if proxy, ok := o.sessions.(ContextRouteSessionProxy); ok {
+		status, responseBody, err = proxy.RoundTripContext(ctx, record.RouteConnectionID, record.UpstreamSessionID, header.OpCode, body)
+	} else {
+		status, responseBody, err = o.sessions.RoundTrip(record.RouteConnectionID, record.UpstreamSessionID, header.OpCode, body)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		o.registry.Close(header.SessionID)
+		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if status == proto.StatusSessionUnavailable {
+		o.registry.Close(header.SessionID)
+	}
+	return proto.BuildResponseWithSessionID(header, status, header.SessionID, responseBody), nil
 }
 
 func (o *Opener) closeUpstreamSession(routeConnectionID uint64, upstreamSessionID uint64, reason uint16) {
