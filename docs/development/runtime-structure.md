@@ -104,6 +104,10 @@
 - `BackendRust` 的托管队列接口对外是单元素 `poll_*`；上层如需清空当前积压，应在调用层显式循环。
 - `rust-cli` 和 `tauri-client` 的后台同步、reaper、event reconcile 更偏“单次唤醒后收束当前积压”。
 - `server` 中的 writer、heartbeat、reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
+- `server/internal/transport.Runtime` 的 reader 是常驻单步 frame 推进；每个 frame 只进入一个明确 lane，heartbeat、lifecycle 和 bounded data scheduler 分别拥有自己的处理权。
+- `server/internal/transport.PriorityWriter` 是常驻单步 physical writer；每轮只取一个完整 frame，按 heartbeat、urgent、normal 顺序选择，当前 frame 不可中断。
+- server 的 data admission 是有界队列语义：当前实现固定两个 data execution worker 和八个 admission 槽位；队列满时施加背压，不隐式 drain，也不允许无限扩容 payload 内存。
+- 异步 notice worker 只在锁外执行跨连接通知；notice 的非阻塞输出准入在预算耗尽时收束目标 connection，不能把外部 physical write 等待带回 reader。
 
 后续如果新增与这些不同的新结构形态，必须先更新本文档，再落实现。
 

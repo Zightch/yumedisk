@@ -324,7 +324,7 @@ SessionService.Write
 
 新增的确定性测试覆盖：阻塞数据 handler 时 heartbeat 仍被处理、前一个 response 物理写阻塞时第二个数据帧仍能进入流水线、满 urgent 队列时 heartbeat 仍可入队，以及 gateway-storer notice handler 阻塞时 heartbeat response 仍能完成。
 
-这一阶段仍未完成 read/write 更细粒度的底层存储顺序验证、admission backlog 完全耗尽时的控制帧策略、whole parity 和所有同步业务回调的取消语义，后续工作项继续按第 3 节推进。
+这一阶段仍未完成底层 storage 的 read/write 顺序验证、admission backlog 完全耗尽时的控制帧观测、whole parity 和所有同步业务回调的取消语义；transport scheduler 的 read-after-write 与 close barrier 已经有确定性回归覆盖。
 
 ### 2.9 Server 复用审计
 
@@ -372,8 +372,8 @@ SessionService.Write
 
 ### 3.1 固定并发契约和观测点
 
-- [ ] 为每种 connection 明确 reader、classifier、control worker、data worker、writer、notice worker 的所有权。
-- [ ] 明确每条连接的 data in-flight 上限、data queue 上限和 notice queue 上限。
+- [x] 为每种 connection 明确 reader、classifier、control worker、data worker、writer、notice worker 的所有权。
+- [x] 明确每条连接的 data in-flight 上限、data queue 上限和 notice queue 上限。
 - [ ] 明确控制帧从“完整读入”到“handler 开始”“response 入 urgent queue”“物理发送开始”的时间点。
 - [ ] 为 heartbeat、auth/open、data request、notice 分别定义 request 生命周期和关闭时行为。
 - [ ] 增加可测试的阶段性观测点，至少能区分：
@@ -385,56 +385,56 @@ SessionService.Write
   - response 已 enqueue 但等待前一个 frame；
   - response 已开始物理发送；
   - response 已完成物理发送。
-- [ ] 在测试中使用事件 channel、可控 I/O 和确定性 barrier，避免只使用随机 sleep 证明并发行为。
+- [x] 在测试中使用事件 channel、可控 I/O 和确定性 barrier，避免只使用随机 sleep 证明并发行为。
 
 ### 3.2 拆分 socket reader、业务处理和 physical writer
 
 #### Reader / framer
 
-- [ ] reader 只负责从 socket 读取完整 frame、校验 frame 长度并把完整 payload 交给 classifier。
-- [ ] reader 不执行磁盘 I/O、上游 RPC、notice 回调或 response physical write。
-- [ ] reader 不因为 data handler 尚未完成而停止读取控制帧。
-- [ ] reader 关闭时必须唤醒所有下游队列和等待中的 request。
-- [ ] 保留 TCP 字节流的顺序和完整 frame 边界，不允许按业务字段拆分或拼接 frame。
+- [x] reader 只负责从 socket 读取完整 frame、校验 frame 长度并把完整 payload 交给 classifier。
+- [x] reader 不执行磁盘 I/O、上游 RPC、notice 回调或 response physical write。
+- [x] reader 不因为 data handler 尚未完成而停止读取控制帧。
+- [x] reader 关闭时必须唤醒所有下游队列和等待中的 request。
+- [x] 保留 TCP 字节流的顺序和完整 frame 边界，不允许按业务字段拆分或拼接 frame。
 
 #### Classifier / dispatcher
 
 - [ ] 在唯一入口解析业务 header，完成 flag、opcode、request_id、session_id 和 body 长度的边界校验。
 - [ ] 控制帧和数据帧在此处分流，不能让每个业务 handler 自己重复判断优先级。
-- [ ] 对非法或未知 frame 走统一协议错误和 connection close 路径。
-- [ ] dispatcher 只做分类和入队，不同步调用外部业务回调。
+- [x] 对非法或未知 frame 走统一协议错误和 connection close 路径。
+- [x] dispatcher 只做分类和入队，不同步调用外部业务回调。
 
 #### Physical writer
 
-- [ ] 每条连接保留唯一 physical writer，禁止多个 goroutine/thread 直接写同一个 socket。
-- [ ] 当前 frame 继续不可中断；一旦开始写，必须完整完成或按统一 I/O 错误关闭连接。
-- [ ] 下一帧选择时 urgent 优先于 normal。
-- [ ] writer enqueue 的业务 API 不等待 frame 物理写完成；写失败通过统一连接错误状态传播。
-- [ ] writer 必须有明确的当前 frame、队列关闭、队列清空和 pending request 唤醒语义。
+- [x] 每条连接保留唯一 physical writer，禁止多个 goroutine/thread 直接写同一个 socket。
+- [x] 当前 frame 继续不可中断；一旦开始写，必须完整完成或按统一 I/O 错误关闭连接。
+- [x] 下一帧选择时 urgent 优先于 normal。
+- [x] writer enqueue 的业务 API 不等待 frame 物理写完成；写失败通过统一连接错误状态传播。
+- [x] writer 必须有明确的当前 frame、队列关闭、队列清空和 pending request 唤醒语义。
 - [ ] 需要限制 urgent 长时间占满 normal 时，必须设计明确的公平策略，但不能为了 normal 公平而延迟 heartbeat。
 - [ ] 对物理写入设置可验证的超时或连接失败边界，避免 writer 因对端永久不读而无限挂起。
 
 #### Rust 侧专项
 
-- [ ] 重新组织 `TransportClient::spawn_io_loop`，避免“清空出站队列后才读 socket”的隐式批量行为。
-- [ ] reader 和 writer 至少要在调度上互不依赖；若仍共用一个线程，必须有显式单步、公平和最大发送批次边界，并证明不会持续跳过 read。
+- [x] 重新组织 `TransportClient::spawn_io_loop`，避免“清空出站队列后才读 socket”的隐式批量行为。
+- [x] reader 和 writer 至少要在调度上互不依赖；若仍共用一个线程，必须有显式单步、公平和最大发送批次边界，并证明不会持续跳过 read。
 - [ ] `recv_payload` 的接收所有权保持单一，不能引入多个消费者竞争同一 receiver。
-- [ ] `GatewayConnection::dispatch_response` 不得执行不可控的同步 callback；callback 应改为入事件队列或独立 worker。
+- [x] `GatewayConnection::dispatch_response` 不得执行不可控的同步 callback；callback 应改为入事件队列或独立 worker。
 
 #### Go 侧专项
 
-- [ ] 拆开 `transport.Runtime.Run` 的 ReadFrame、HandlePayload、WriteResponsePayload 串行链。
+- [x] 拆开 `transport.Runtime.Run` 的 ReadFrame、HandlePayload、WriteResponsePayload 串行链。
 - [ ] 统一 `Runtime`、gateway-storer RPC connection 和 client connection 的 reader/writer 生命周期。
-- [ ] `PriorityWriter` 只承担 physical write 和优先级选择，不让业务调用方等待物理写完成。
-- [ ] 所有 response 和 notice 的写入错误都进入所属 connection 的统一收束路径。
+- [x] `PriorityWriter` 只承担 physical write 和优先级选择，不让业务调用方等待物理写完成。
+- [x] 所有 response 和 notice 的写入错误都进入所属 connection 的统一收束路径。
 
 ### 3.3 建立控制处理模型
 
 #### Heartbeat fast lane
 
-- [ ] `ConnHeartbeat` 和 `LinkHeartbeat` 进入独立快速处理路径。
-- [ ] heartbeat 处理不得等待 data queue、data worker、storage backend、upstream round trip 或 notice writer。
-- [ ] heartbeat response 生成后立即进入 urgent writer queue。
+- [x] `ConnHeartbeat` 和 `LinkHeartbeat` 进入独立快速处理路径。
+- [x] heartbeat 处理不得等待 data queue、data worker、storage backend、upstream round trip 或 notice writer。
+- [x] heartbeat response 生成后立即进入 urgent writer queue。
 - [ ] watchdog 的 mark 时机固定为“合法 heartbeat 已被业务边界接受”，不能因为 response physical write 或其他业务回调延后。
 - [ ] heartbeat request/response 的 urgent 分类继续由 transport/connection 的唯一控制闸口完成。
 
@@ -450,8 +450,8 @@ SessionService.Write
 
 #### Session control and close barrier
 
-- [ ] `SessionDescribe` 使用稳定 session 状态读取，不阻塞 heartbeat lane。
-- [ ] `SessionCloseNotice` 进入终止型控制路径，定义目标 session 的 data admission、在途任务和后续 response 的边界。
+- [x] `SessionDescribe` 使用稳定 session 状态读取，不阻塞 heartbeat lane。
+- [x] `SessionCloseNotice` 进入终止型控制路径，定义目标 session 的 data admission、在途任务和后续 response 的边界。
 - [ ] close 到达后，后续属于该 session 的 data request 必须明确返回 session unavailable、被取消或被丢弃，不能靠竞态决定。
 - [ ] close notice 的发送继续走 urgent control，但不把它改成等待 response 的同步 RPC。
 - [ ] close 与 data changed notice 之间建立唯一顺序决策点，不能让两个 notice worker 各自决定发送顺序。
@@ -460,21 +460,21 @@ SessionService.Write
 
 #### Data admission
 
-- [ ] reader 完整接收并校验数据 frame 后，进入有界 data admission queue。
-- [ ] data admission 不等待磁盘完成，也不等待 response 物理发送完成。
-- [ ] 每条 connection 初始只允许两个数据请求进入在途窗口。
-- [ ] 超出窗口时使用明确的有界反压；不得无限扩容 payload 内存。
-- [ ] data queue 满时不能锁住 control queue、control worker 或 urgent writer。
+- [x] reader 完整接收并校验数据 frame 后，进入有界 data admission queue。
+- [x] data admission 不等待磁盘完成，也不等待 response 物理发送完成。
+- [x] 每条 connection 初始使用两个 data execution worker，并保留固定 8 个 payload admission 槽位。
+- [x] 超出窗口时使用明确的有界反压；不得无限扩容 payload 内存。
+- [x] data queue 满时不能锁住 control queue、control worker 或 urgent writer。
 - [ ] TCP 中控制帧位于大量数据帧之后时，按有界 ingress 规则处理；不能承诺字节流层面的越过前置数据帧。
 
 #### Data execution
 
 - [ ] data worker 从 admission queue 取走请求后立即释放 queue lock，再执行解析后的业务动作。
 - [ ] 数据 worker 不持有共享队列锁、session registry 锁或 connection state 锁执行磁盘 I/O、上游 RPC 和外部回调。
-- [ ] `ReadAt` response 进入 normal writer queue 后，数据 worker 可以继续处理下一项。
-- [ ] `WriteAt` response 只在写入提交成功后生成；data changed 通知不作为 response 生成的同步前置条件。
+- [x] `ReadAt` response 进入 normal writer queue 后，数据 worker 可以继续处理下一项。
+- [x] `WriteAt` response 只在写入提交成功后生成；data changed 通知不作为 response 生成的同步前置条件。
 - [ ] response 可以乱序返回，但必须使用原 request_id；未知或已经取消的 request response 按统一规则丢弃。
-- [ ] 对同一个 session 建立有序数据调度规则：
+- [x] 对同一个 session 建立有序数据调度规则：
   - 连续 read 可以并行；
   - write 需要按照请求提交顺序执行；
   - read 不能越过前序 write；
@@ -484,21 +484,21 @@ SessionService.Write
 
 #### Data response
 
-- [ ] data response 只提交给唯一 physical writer，不在 data worker 中直接写 socket。
-- [ ] normal response 不能阻止 reader 读取后续 frame。
-- [ ] normal response 的发送慢只能消耗 normal output budget，不得阻止 heartbeat response 进入 urgent queue。
+- [x] data response 只提交给唯一 physical writer，不在 data worker 中直接写 socket。
+- [x] normal response 不能阻止 reader 读取后续 frame。
+- [x] normal response 的发送慢只能消耗 normal output budget，不得阻止 heartbeat response 进入 urgent queue。
 - [ ] writer 发生错误时，所有对应 request 都能被确定性唤醒，不能遗留永久等待。
 
 ### 3.5 拆除同步 notice 和同步 fanout
 
-- [ ] 将 `SessionService.Write` 的 `writeCommittedHook` 从同步外部通知改为内部事件入队。
-- [ ] notice worker 在锁外执行跨连接发送。
-- [ ] 对同一目标 session 的 `SessionDataChangedNotice` 支持合并重复事件，避免一次写入 fanout 造成大量重复 payload。
+- [x] 将 `SessionService.Write` 的 `writeCommittedHook` 从同步外部通知改为内部事件入队。
+- [x] notice worker 在锁外执行跨连接发送。
+- [x] 对同一目标 session 的 `SessionDataChangedNotice` 支持合并重复事件，避免一次写入 fanout 造成大量重复 payload。
 - [ ] `SessionCloseNotice` 不允许被 data changed 合并或覆盖。
-- [ ] gateway `serveFrames` 读到 storer notice 后只做校验、映射和入 notice queue，不同步调用 client runtime writer。
-- [ ] whole 模式的本地 notice bridge 同样不能在数据 handler 内等待 client physical writer。
-- [ ] notice queue 满时定义丢弃、合并、关闭 connection 或记录错误的唯一策略；不能在不同调用点各自阻塞等待。
-- [ ] 跨连接 notice worker 退出时，必须释放或失败所有未发送 notice，不得悬挂调用方。
+- [x] gateway `serveFrames` 读到 storer notice 后只做校验、映射和入 notice queue，不同步调用 client runtime writer。
+- [x] whole 模式的本地 notice bridge 同样不能在数据 handler 内等待 client physical writer。
+- [x] notice queue 满时定义丢弃、合并、关闭 connection 或记录错误的唯一策略；不能在不同调用点各自阻塞等待。
+- [x] 跨连接 notice worker 退出时，必须释放或失败所有未发送 notice，不得悬挂调用方。
 
 ### 3.6 关闭、取消和错误收束
 
