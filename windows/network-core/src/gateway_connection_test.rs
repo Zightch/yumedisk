@@ -17,6 +17,9 @@ use std::net::TcpListener;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::Barrier;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -548,6 +551,79 @@ fn gateway_connection_emits_session_data_changed_notice_without_clearing_session
         77
     );
     assert!(connection.is_session_active(77));
+}
+
+#[test]
+fn gateway_connection_drops_queued_notices_after_disconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local addr should succeed");
+    let (callback_entered_tx, callback_entered_rx) = mpsc::channel();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+
+        let first = ProtocolHeader {
+            protocol_version: PROTOCOL_VERSION,
+            header_len: crate::network::HEADER_SIZE as u8,
+            op_code: ClientOperationCode::SessionDataChangedNotice,
+            flags: FLAG_NOTICE,
+            status_code: ProtocolStatusCode::Ok,
+            reserved: 0,
+            request_id: 0,
+            session_id: 11,
+        }
+        .encode(&[]);
+        write_frame(&mut stream, &first).expect("first notice should be written");
+
+        callback_entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first callback should start");
+
+        let second = ProtocolHeader {
+            protocol_version: PROTOCOL_VERSION,
+            header_len: crate::network::HEADER_SIZE as u8,
+            op_code: ClientOperationCode::SessionDataChangedNotice,
+            flags: FLAG_NOTICE,
+            status_code: ProtocolStatusCode::Ok,
+            reserved: 0,
+            request_id: 0,
+            session_id: 12,
+        }
+        .encode(&[]);
+        write_frame(&mut stream, &second).expect("second notice should be written");
+    });
+
+    let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let callback_count = Arc::new(AtomicUsize::new(0));
+    let callback_count_for_handler = Arc::clone(&callback_count);
+    let release_rx_for_handler = Arc::clone(&release_rx);
+    connection.set_session_data_changed_handler(Some(Arc::new(move |_| {
+        callback_count_for_handler.fetch_add(1, Ordering::SeqCst);
+        let _ = callback_entered_tx.send(());
+        let _ = release_rx_for_handler
+            .lock()
+            .expect("release receiver should not be poisoned")
+            .recv();
+    })));
+
+    connection.connect().expect("connect should succeed");
+    let disconnect_deadline = Instant::now() + Duration::from_secs(1);
+    while connection.is_connected() && Instant::now() < disconnect_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !connection.is_connected(),
+        "connection should close after server disconnect"
+    );
+
+    release_tx.send(()).expect("release first callback");
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(callback_count.load(Ordering::SeqCst), 1);
+
+    server.join().expect("server should join");
 }
 
 #[test]

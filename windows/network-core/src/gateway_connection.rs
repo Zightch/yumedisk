@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 use std::net::TcpStream;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -515,9 +517,22 @@ impl GatewayConnection {
         let notice_connection = Arc::clone(self);
         thread::spawn(move || {
             while let Ok(payload) = notice_rx.recv() {
-                if let Err(error) = notice_connection.dispatch_response(payload) {
-                    notice_connection.handle_disconnect(error);
+                if !notice_connection.is_connected() {
                     return;
+                }
+                let dispatch = catch_unwind(AssertUnwindSafe(|| {
+                    notice_connection.dispatch_response(payload)
+                }));
+                match dispatch {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        notice_connection.handle_disconnect(error);
+                        return;
+                    }
+                    Err(_) => {
+                        notice_connection.handle_disconnect(NetworkClientError::SessionUnavailable);
+                        return;
+                    }
                 }
             }
         });

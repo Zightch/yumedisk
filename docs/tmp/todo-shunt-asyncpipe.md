@@ -201,7 +201,7 @@ repeat
 
 该回归测试现在验证修复后的行为：普通发送持续积压时，入站 response 仍能获得读取机会；当前 frame 仍然不可中断。
 
-Rust 业务层的 `GatewayConnection::start_receive_loop` 已独立接收入站 payload，notice callback 也已移出 receive loop；response 配对不再等待 notice callback。callback 退出和未发送事件的释放仍属于后续关闭收束工作。
+Rust 业务层的 `GatewayConnection::start_receive_loop` 已独立接收入站 payload，notice callback 也已移出 receive loop；response 配对不再等待 notice callback。notice worker 会在断线后停止派发尚未执行的队列项，并把 callback panic 纳入统一 disconnect；已经开始执行的外部 callback 仍只能等待其自身返回。
 
 ### 2.3 Go transport runtime 现状
 
@@ -322,9 +322,9 @@ SessionService.Write
 - whole LocalAdapter 与远端 storer link handler 已共享 session error 到 protocol status 的映射；两者的生命周期和 remote proxy 边界仍保持独立。
 - transport 已增加约 `3Mbps`、接近 `64KiB` response 的受控带宽回归测试。
 
-新增的确定性测试覆盖：阻塞数据 handler 时 heartbeat 仍被处理、前一个 response 物理写阻塞时第二个数据帧仍能进入流水线、满 urgent 队列时 heartbeat 仍可入队，以及 gateway-storer notice handler 阻塞时 heartbeat response 仍能完成。
+新增的确定性测试覆盖：阻塞数据 handler 时 heartbeat 仍被处理、前一个 response 物理写阻塞时第二个数据帧仍能进入流水线、满 urgent 队列时 heartbeat 仍可入队、gateway-storer notice handler 阻塞时 heartbeat response 仍能完成，以及 Rust 断线后丢弃未派发 notice。
 
-这一阶段仍未完成底层 storage 的 read/write 顺序验证、admission backlog 完全耗尽时的控制帧观测、whole parity 和所有同步业务回调的取消语义；transport scheduler 的 read-after-write 与 close barrier 已经有确定性回归覆盖。
+底层 file backend 已有并行 read、互斥 write、close 等待在途 I/O 的确定性测试，端到端 whole/Gateway parity 也已完成；仍未完成的是 admission backlog 完全耗尽时的链路级验收、所有同步业务回调的取消语义，以及 close/data-changed notice 的跨 worker 顺序。
 
 ### 2.9 Server 复用审计
 
@@ -351,7 +351,7 @@ SessionService.Write
 - gateway-storer 的 `link_runtime.go` 需要处理 register 前状态、storer notice 和 pending response 分发；它可以复用底层 reader/classifier、physical writer 和关闭收束组件，但不能直接复用 client-facing session handler。
 - Rust `windows/network-core` 与 Go `server/internal/proto` 是跨语言的两份协议实现，不属于 server 内重复代码；它们应通过协议兼容测试保持一致，不能为了“单一实现”跨语言强行抽取不可用的共享代码。
 
-结论：当前 `whole` 已经直接复用现成的协议、transport、Gateway client 内核和共享 session data-plane 语义，生产代码没有另写一套 whole 网关。剩余复用工作主要是 whole/独立 Gateway 的行为 parity 测试，以及两类连接 runtime 关闭语义的共同验证。
+结论：当前 `whole` 已经直接复用现成的协议、transport、Gateway client 内核和共享 session data-plane 语义，生产代码没有另写一套 whole 网关。whole/独立 Gateway 的行为 parity 已有回归测试；剩余复用工作主要是两类连接 runtime 关闭语义的共同验证。
 
 ### 2.10 其他可能导致控制帧饥饿的入口
 
@@ -361,7 +361,7 @@ SessionService.Write
 - `server/internal/gateway/client/session/opener.go` 的 `SessionOpen`、`SessionDescribe`、`ReadAt`、`WriteAt` 都同步调用 `RouteSessionProxy`。whole 路径会同步调用本地 `SessionService`，Gateway 路径会同步等待 storer RPC；这既阻塞数据帧读取，也可能让 open/describe 控制响应等待远端网络。
 - `HandleSessionCloseNotice` 和 connection close 收束路径会同步调用 `SendNotice`。close 本身必须优先发送，但发送调用不能反过来占住 reader、heartbeat 或其他 session 的数据处理；close 的状态切换和 notice physical write 需要分离。
 - `gateway/storer/rpc_client.go` 的 `roundTripWithPriority` 现在区分“入队完成”和“response 到达”；writer 终态会主动收束所有 pending waiter，并已有 writer-only failure 回归测试。
-- Rust `GatewayConnection::dispatch_response` 已不在接收循环中同步执行 notice callback；仍需验证 callback 退出时未发送事件的释放。
+- Rust `GatewayConnection` 的 notice worker 已在断线后停止派发排队事件，并将 callback panic 纳入 disconnect；仍需决定是否为不可取消的长时间外部 callback 增加更高层的生命周期隔离。
 - route disconnect、RW committed fanout 和 session close fanout 已进入独立或有界路径；仍需补齐跨连接 close 顺序和 worker 退出测试。
 
 这些入口的共同判定标准是：控制帧是否能在“读到完整 frame 后”独立完成协议处理并进入 urgent queue，而不等待数据业务、跨连接回调、物理写完成或远端普通 RPC。
