@@ -506,8 +506,8 @@ SessionService.Write
 - [x] reader 收到 EOF、协议错误或 transport error 后，通知 control/data/notice 三条路径停止接收。
 - [x] writer close 唤醒所有 enqueue、pending response 和队列容量等待者。
 - [x] data worker 对已取消 request 不再发送 response；已经开始的磁盘动作按底层可支持的取消语义处理。`SessionService` 和 remote proxy 会传播 context，普通 `os.File` 只能在 I/O 前后检查取消。
-- [ ] lifecycle worker 在 close 时回滚 auth/open in-flight 状态，不留下半开状态。
-- [ ] session close 只影响目标 session；connection close 才收束整条 connection 下的所有 session。
+- [x] lifecycle worker 在 close 时回滚并冻结 auth/open in-flight 状态，不留下半开状态；accepted connection shutdown 和晚返回 transition 有测试。
+- [x] session close 只影响目标 session；connection close 才收束整条 connection 下的所有 session，Gateway scope 回归已覆盖两种边界。
 - [ ] 任何 worker 都不能把“等待另一个 worker 退出”放在持有共享锁的区域内。
 - [x] 关闭流程本身需要有确定性测试，不能只依赖 defer、进程退出或 socket 对端自然断开。
 
@@ -541,9 +541,9 @@ SessionService.Write
 
 #### 协议状态和收束
 
-- [ ] 并发 `AuthStart + AuthStart` 只有一个进入有效流程。
-- [ ] 并发 `SessionOpen + SessionOpen` 只有一个进入有效流程。
-- [ ] `AuthStart + SessionOpen` 不能同时改变 lifecycle 状态。
+- [x] 并发 `AuthStart + AuthStart` 只有一个进入有效流程。
+- [x] 并发 `SessionOpen + SessionOpen` 只有一个进入有效流程。
+- [x] `AuthStart + SessionOpen` 不能同时改变 lifecycle 状态。
 - [ ] 已打开 session 的 `ReadAt/WriteAt` 可以与 auth/open 过程并发。
 - [ ] `SessionCloseNotice` 到达后，后续 data admission 和旧 data response 行为符合统一 close barrier。
 - [ ] connection close 时所有控制、数据和 notice 等待者都能结束。

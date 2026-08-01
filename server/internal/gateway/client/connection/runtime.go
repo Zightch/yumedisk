@@ -108,6 +108,7 @@ func ServeAcceptedConnection(
 
 	closeReason := proto.SessionCloseReasonNormalClose
 	defer func() {
+		state.Close()
 		handler.CloseConnectionWithReason(state.ID, closeReason)
 	}()
 	if hooks.OnClosed != nil {

@@ -15,6 +15,7 @@ type State struct {
 	mu              sync.RWMutex
 	authInFlight    bool
 	openInFlight    bool
+	closed          bool
 	heartbeatMarker HeartbeatMarker
 }
 
@@ -25,7 +26,7 @@ func (s *State) ConnectionID() uint64 {
 func (s *State) BeginAuth() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.authInFlight || s.openInFlight {
+	if s.closed || s.authInFlight || s.openInFlight {
 		return errPhaseViolation
 	}
 	s.authInFlight = true
@@ -35,7 +36,7 @@ func (s *State) BeginAuth() error {
 func (s *State) FinishAuth() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.authInFlight || s.openInFlight {
+	if s.closed || !s.authInFlight || s.openInFlight {
 		return errPhaseViolation
 	}
 	s.authInFlight = false
@@ -58,7 +59,7 @@ func (s *State) PendingAuth() bool {
 func (s *State) BeginSessionOpen() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.authInFlight || s.openInFlight {
+	if s.closed || s.authInFlight || s.openInFlight {
 		return errPhaseViolation
 	}
 	s.openInFlight = true
@@ -68,7 +69,7 @@ func (s *State) BeginSessionOpen() error {
 func (s *State) FinishSessionOpen() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.openInFlight || s.authInFlight {
+	if s.closed || !s.openInFlight || s.authInFlight {
 		return errPhaseViolation
 	}
 	s.openInFlight = false
@@ -78,6 +79,18 @@ func (s *State) FinishSessionOpen() error {
 func (s *State) FailSessionOpen() {
 	s.mu.Lock()
 	s.openInFlight = false
+	s.mu.Unlock()
+}
+
+// Close invalidates all connection-local lifecycle work. A lifecycle handler
+// that returns after this point cannot finish an auth/open transition because
+// its corresponding in-flight bit has already been cleared.
+func (s *State) Close() {
+	s.mu.Lock()
+	s.authInFlight = false
+	s.openInFlight = false
+	s.closed = true
+	s.heartbeatMarker = nil
 	s.mu.Unlock()
 }
 

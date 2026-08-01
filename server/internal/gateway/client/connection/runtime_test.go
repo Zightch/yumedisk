@@ -75,6 +75,58 @@ func TestServeAcceptedConnectionUsesGatewayShutdownReasonOnContextCancel(t *test
 	}
 }
 
+func TestServeAcceptedConnectionClosesLifecycleStateOnShutdown(t *testing.T) {
+	t.Parallel()
+
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+
+	parent := &recordingParent{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stateReady := make(chan struct{})
+	var acceptedState *State
+	done := make(chan struct{})
+	go func() {
+		ServeAcceptedConnection(ctx, serverConn, parent, 10, Hooks{
+			LogPrefix: "test",
+			OnConnected: func(_ net.Conn, state *State) {
+				acceptedState = state
+				if err := state.BeginAuth(); err != nil {
+					panic(err)
+				}
+				close(stateReady)
+			},
+		})
+		close(done)
+	}()
+
+	if _, err := bootstrap.ConnectClient(clientConn); err != nil {
+		t.Fatalf("hello bootstrap: %v", err)
+	}
+	select {
+	case <-stateReady:
+	case <-time.After(time.Second):
+		t.Fatal("connection state was not initialized")
+	}
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("accepted connection did not stop")
+	}
+	if acceptedState == nil {
+		t.Fatal("missing accepted connection state")
+	}
+	if acceptedState.PendingAuth() {
+		t.Fatal("connection shutdown left auth in flight")
+	}
+	if err := acceptedState.BeginSessionOpen(); err == nil {
+		t.Fatal("connection shutdown state accepted a new session open")
+	}
+}
+
 func TestServeAcceptedConnectionReadsHeartbeatWhileDataHandlerIsBlocked(t *testing.T) {
 	t.Parallel()
 
