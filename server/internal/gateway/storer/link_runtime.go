@@ -110,7 +110,11 @@ func (r *linkRuntime) Serve(ctx context.Context) error {
 
 	log.Printf("gateway storer connection %d accepted from %s", r.connection.id, r.connection.conn.RemoteAddr())
 	notices := make(chan routeNotice, routeNoticeQueueCapacity)
-	go r.runNoticeWorker(notices)
+	noticeDone := make(chan struct{})
+	go func() {
+		r.runNoticeWorker(notices)
+		close(noticeDone)
+	}()
 
 	done := make(chan error, 1)
 	go func() {
@@ -122,9 +126,11 @@ func (r *linkRuntime) Serve(ctx context.Context) error {
 		_ = r.connection.conn.Close()
 		<-done
 		close(notices)
+		<-noticeDone
 		return nil
 	case err := <-done:
 		close(notices)
+		<-noticeDone
 		return err
 	}
 }

@@ -2,7 +2,9 @@ package connection
 
 import (
 	"context"
+	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -73,9 +75,122 @@ func TestServeAcceptedConnectionUsesGatewayShutdownReasonOnContextCancel(t *test
 	}
 }
 
+func TestServeAcceptedConnectionReadsHeartbeatWhileDataHandlerIsBlocked(t *testing.T) {
+	t.Parallel()
+
+	serverConn, clientConn := net.Pipe()
+	parent := &blockingConnectionParent{
+		dataStarted:   make(chan struct{}),
+		heartbeatSeen: make(chan struct{}),
+		releaseData:   make(chan struct{}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer clientConn.Close()
+
+	done := make(chan struct{})
+	go func() {
+		ServeAcceptedConnection(ctx, serverConn, parent, 9, Hooks{LogPrefix: "test"})
+		close(done)
+	}()
+
+	if _, err := bootstrap.ConnectClient(clientConn); err != nil {
+		t.Fatalf("hello bootstrap: %v", err)
+	}
+	if err := transport.WriteFrame(clientConn, connectionPayload(proto.OpReadAt, 1, 7)); err != nil {
+		t.Fatalf("write data request: %v", err)
+	}
+	select {
+	case <-parent.dataStarted:
+	case <-time.After(time.Second):
+		t.Fatal("data handler did not start")
+	}
+
+	if err := transport.WriteFrame(clientConn, connectionPayload(proto.OpConnHeartbeat, 2, 0)); err != nil {
+		t.Fatalf("write heartbeat request: %v", err)
+	}
+	select {
+	case <-parent.heartbeatSeen:
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat handler was starved behind a blocked data handler")
+	}
+
+	parent.release()
+	buffer := make([]byte, transport.MaxPayloadSize)
+	seenHeartbeatResponse := false
+	for index := 0; index < 2; index++ {
+		response, err := transport.ReadFrameInto(clientConn, buffer)
+		if err != nil {
+			t.Fatalf("read response %d: %v", index, err)
+		}
+		header, err := proto.ParseHeader(response)
+		if err != nil {
+			t.Fatalf("parse response %d: %v", index, err)
+		}
+		if header.OpCode == proto.OpConnHeartbeat && header.Flags == proto.FlagResponse {
+			seenHeartbeatResponse = true
+		}
+	}
+	if !seenHeartbeatResponse {
+		t.Fatal("heartbeat response was not produced")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("accepted connection did not stop")
+	}
+}
+
 type recordingParent struct {
 	handleErr error
 	reasonCh  chan uint16
+}
+
+type blockingConnectionParent struct {
+	dataStarted   chan struct{}
+	heartbeatSeen chan struct{}
+	releaseData   chan struct{}
+	dataOnce      sync.Once
+	heartbeatOnce sync.Once
+	releaseOnce   sync.Once
+}
+
+func (p *blockingConnectionParent) HandlePayload(_ *State, payload []byte) ([]byte, error) {
+	header, err := proto.ParseHeader(payload)
+	if err != nil {
+		return nil, err
+	}
+	switch header.OpCode {
+	case proto.OpReadAt:
+		p.dataOnce.Do(func() { close(p.dataStarted) })
+		<-p.releaseData
+		return proto.BuildSuccessResponse(header, nil), nil
+	case proto.OpConnHeartbeat:
+		p.heartbeatOnce.Do(func() { close(p.heartbeatSeen) })
+		return proto.BuildSuccessResponse(header, nil), nil
+	default:
+		return nil, errors.New("unexpected test opcode")
+	}
+}
+
+func (p *blockingConnectionParent) release() {
+	p.releaseOnce.Do(func() { close(p.releaseData) })
+}
+
+func (p *blockingConnectionParent) CloseConnectionWithReason(uint64, uint16) {}
+
+func connectionPayload(opCode uint8, requestID uint64, sessionID uint64) []byte {
+	payload := make([]byte, proto.HeaderSize)
+	proto.EncodeHeader(proto.Header{
+		ProtocolVersion: proto.ProtocolVersion,
+		HeaderLen:       proto.HeaderSize,
+		OpCode:          opCode,
+		RequestID:       requestID,
+		SessionID:       sessionID,
+	}, payload)
+	return payload
 }
 
 func (p *recordingParent) HandlePayload(*State, []byte) ([]byte, error) {

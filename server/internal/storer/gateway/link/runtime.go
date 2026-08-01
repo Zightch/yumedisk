@@ -149,7 +149,7 @@ func (r *LinkRuntime) NotifySessionDataChanged(sessionID uint64) {
 	if runtime == nil {
 		return
 	}
-	if err := runtime.WritePayload(proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)); err != nil {
+	if err := runtime.TryWritePayload(proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)); err != nil {
 		_ = runtime.Close()
 	}
 }
@@ -161,7 +161,7 @@ func (r *LinkRuntime) NotifySessionClosed(sessionID uint64, body []byte) {
 	if runtime == nil {
 		return
 	}
-	if err := runtime.WriteUrgentControl(proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body)); err != nil {
+	if err := runtime.TryWriteUrgentControl(proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body)); err != nil {
 		_ = runtime.Close()
 	}
 }

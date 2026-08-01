@@ -120,7 +120,7 @@ func (r *WholeRuntime) NotifySessionDataChanged(sessionID uint64, clientConnecti
 	}
 
 	payload := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
-	err := client.runtime.WritePayload(payload)
+	err := client.runtime.TryWritePayload(payload)
 	if err != nil {
 		_ = client.runtime.Close()
 	}
@@ -135,7 +135,7 @@ func (r *WholeRuntime) NotifySessionClosed(sessionID uint64, clientConnectionID 
 	}
 
 	payload := proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body)
-	err := client.runtime.WriteUrgentControl(payload)
+	err := client.runtime.TryWriteUrgentControl(payload)
 	if err != nil {
 		_ = client.runtime.Close()
 	}

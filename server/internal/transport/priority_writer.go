@@ -1,9 +1,12 @@
 package transport
 
 import (
+	"errors"
 	"net"
 	"sync"
 )
+
+var ErrOutputQueueFull = errors.New("transport output queue full")
 
 const (
 	normalQueueCapacity    = 64
@@ -45,6 +48,13 @@ func (w *PriorityWriter) WritePayload(payload []byte) error {
 	return w.enqueue(payload, priorityNormal)
 }
 
+// TryWritePayload applies the normal output budget without waiting for space.
+// It is intended for asynchronous notices whose caller must not become part
+// of the connection's physical write backpressure path.
+func (w *PriorityWriter) TryWritePayload(payload []byte) error {
+	return w.tryEnqueue(payload, priorityNormal)
+}
+
 func (w *PriorityWriter) WriteUrgentControl(payload []byte) error {
 	if err := ValidateUrgentControlPayload(payload); err != nil {
 		return err
@@ -54,6 +64,17 @@ func (w *PriorityWriter) WriteUrgentControl(payload []byte) error {
 		priority = priorityHeartbeat
 	}
 	return w.enqueue(payload, priority)
+}
+
+func (w *PriorityWriter) TryWriteUrgentControl(payload []byte) error {
+	if err := ValidateUrgentControlPayload(payload); err != nil {
+		return err
+	}
+	priority := priorityUrgent
+	if IsHeartbeatControlPayload(payload) {
+		priority = priorityHeartbeat
+	}
+	return w.tryEnqueue(payload, priority)
 }
 
 func (w *PriorityWriter) WriteResponsePayload(payload []byte) error {
@@ -69,6 +90,10 @@ func (w *PriorityWriter) WriteResponsePayload(payload []byte) error {
 
 func (w *PriorityWriter) Close() {
 	w.failPending()
+	// The writer owns the physical connection. Closing it here is required to
+	// interrupt a WriteFrame that is currently blocked in the kernel or in a
+	// test connection; queue wakeups alone cannot stop that write.
+	_ = w.conn.Close()
 }
 
 func (w *PriorityWriter) enqueue(payload []byte, priority writePriority) error {
@@ -97,6 +122,36 @@ func (w *PriorityWriter) enqueue(payload []byte, priority writePriority) error {
 			return nil
 		}
 		w.ready.Wait()
+	}
+}
+
+func (w *PriorityWriter) tryEnqueue(payload []byte, priority writePriority) error {
+	request := &writeRequest{
+		payload: append([]byte(nil), payload...),
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return ErrConnectionClosed
+	}
+	queueLen, capacity := w.queueState(priority)
+	if queueLen >= capacity {
+		return ErrOutputQueueFull
+	}
+	w.appendRequest(request, priority)
+	w.ready.Broadcast()
+	return nil
+}
+
+func (w *PriorityWriter) appendRequest(request *writeRequest, priority writePriority) {
+	switch priority {
+	case priorityHeartbeat:
+		w.heartbeat = append(w.heartbeat, request)
+	case priorityUrgent:
+		w.urgent = append(w.urgent, request)
+	default:
+		w.normal = append(w.normal, request)
 	}
 }
 

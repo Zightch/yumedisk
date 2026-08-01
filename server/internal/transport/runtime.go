@@ -140,11 +140,25 @@ func (r *Runtime) WritePayload(payload []byte) error {
 	return r.writer.WritePayload(payload)
 }
 
+func (r *Runtime) TryWritePayload(payload []byte) error {
+	if r.currentConn() == nil {
+		return ErrConnectionClosed
+	}
+	return r.writer.TryWritePayload(payload)
+}
+
 func (r *Runtime) WriteUrgentControl(payload []byte) error {
 	if r.currentConn() == nil {
 		return ErrConnectionClosed
 	}
 	return r.writer.WriteUrgentControl(payload)
+}
+
+func (r *Runtime) TryWriteUrgentControl(payload []byte) error {
+	if r.currentConn() == nil {
+		return ErrConnectionClosed
+	}
+	return r.writer.TryWriteUrgentControl(payload)
 }
 
 func (r *Runtime) currentConn() net.Conn {
