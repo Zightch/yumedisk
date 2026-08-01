@@ -40,3 +40,54 @@ func TestNoticeGateDropsDataChangedAfterCloseDecision(t *testing.T) {
 		t.Fatalf("unexpected notice sequence: %v", sent)
 	}
 }
+
+func TestNoticeGateConcurrentCloseMakesDataChangedStale(t *testing.T) {
+	t.Parallel()
+
+	gate := NewNoticeGate()
+	key := NoticeKey{ConnectionID: 9, SessionID: 17}
+	var mu sync.Mutex
+	var sent []string
+	var wg sync.WaitGroup
+
+	record := func(name string) func() error {
+		return func() error {
+			mu.Lock()
+			sent = append(sent, name)
+			mu.Unlock()
+			return nil
+		}
+	}
+
+	for index := 0; index < 32; index++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = gate.SendDataChanged(key, record("data"))
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = gate.SendClosed(key, record("close"))
+	}()
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	closeIndex := -1
+	for index, name := range sent {
+		if name == "close" {
+			if closeIndex != -1 {
+				t.Fatal("notice gate emitted close more than once")
+			}
+			closeIndex = index
+		}
+		if closeIndex != -1 && name == "data" {
+			t.Fatalf("stale data notice emitted after close: %v", sent)
+		}
+	}
+	if closeIndex == -1 {
+		t.Fatalf("notice gate did not emit close: %v", sent)
+	}
+}

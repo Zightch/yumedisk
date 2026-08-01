@@ -24,6 +24,14 @@ type ContextParent interface {
 	HandlePayloadContext(ctx context.Context, state *State, payload []byte) ([]byte, error)
 }
 
+type FrameParent interface {
+	HandleFrame(state *State, frame transport.Frame) ([]byte, error)
+}
+
+type ContextFrameParent interface {
+	HandleFrameContext(ctx context.Context, state *State, frame transport.Frame) ([]byte, error)
+}
+
 type Watchdog interface {
 	HeartbeatMarker
 	Start(conn net.Conn) <-chan error
@@ -56,11 +64,28 @@ func (h *Handler) HandlePayload(payload []byte) ([]byte, error) {
 	return h.parent.HandlePayload(h.state, payload)
 }
 
+func (h *Handler) HandleFrame(frame transport.Frame) ([]byte, error) {
+	if parent, ok := h.parent.(FrameParent); ok {
+		return parent.HandleFrame(h.state, frame)
+	}
+	return h.parent.HandlePayload(h.state, frame.Payload)
+}
+
 func (h *Handler) HandlePayloadContext(ctx context.Context, payload []byte) ([]byte, error) {
 	if parent, ok := h.parent.(ContextParent); ok {
 		return parent.HandlePayloadContext(ctx, h.state, payload)
 	}
 	return h.parent.HandlePayload(h.state, payload)
+}
+
+func (h *Handler) HandleFrameContext(ctx context.Context, frame transport.Frame) ([]byte, error) {
+	if parent, ok := h.parent.(ContextFrameParent); ok {
+		return parent.HandleFrameContext(ctx, h.state, frame)
+	}
+	if parent, ok := h.parent.(FrameParent); ok {
+		return parent.HandleFrame(h.state, frame)
+	}
+	return h.parent.HandlePayload(h.state, frame.Payload)
 }
 
 func ServeAcceptedConnection(
@@ -119,7 +144,12 @@ func ServeAcceptedConnection(
 
 	// The transport runtime owns packet framing for this TCP connection; the
 	// higher-level connection state and business protocol run on top of it.
-	runtime := transport.NewRuntimeWithWriteTimeout(conn, NewHandler(handler, state), hooks.WriteTimeout)
+	runtime := transport.NewRuntimeWithProfile(
+		conn,
+		NewHandler(handler, state),
+		transport.ClientFacingProfile,
+		hooks.WriteTimeout,
+	)
 	if hooks.OnRuntimeReady != nil {
 		hooks.OnRuntimeReady(runtime, state)
 	}
@@ -151,6 +181,8 @@ func ServeAcceptedConnection(
 
 func isProtocolViolation(err error) bool {
 	return errors.Is(err, ErrProtocolViolation) ||
+		errors.Is(err, transport.ErrProtocolFrame) ||
 		errors.Is(err, transport.ErrPayloadOutOfRange) ||
-		errors.Is(err, transport.ErrBufferTooSmall)
+		errors.Is(err, transport.ErrBufferTooSmall) ||
+		errors.Is(err, proto.ErrPayloadTooSmall)
 }

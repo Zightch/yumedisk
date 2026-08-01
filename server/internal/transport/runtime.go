@@ -41,9 +41,20 @@ type ContextHandler interface {
 	HandlePayloadContext(ctx context.Context, payload []byte) ([]byte, error)
 }
 
+// FrameHandler is an optional fast path for production handlers. The legacy
+// Handler interface remains available for small protocol-owning test handlers.
+type FrameHandler interface {
+	HandleFrame(frame Frame) ([]byte, error)
+}
+
+type ContextFrameHandler interface {
+	HandleFrameContext(ctx context.Context, frame Frame) ([]byte, error)
+}
+
 type Runtime struct {
 	conn    net.Conn
 	handler Handler
+	profile ConnectionProfile
 	ctx     context.Context
 	cancel  context.CancelFunc
 
@@ -65,14 +76,24 @@ type sessionCloseState struct {
 }
 
 func NewRuntime(conn net.Conn, handler Handler) *Runtime {
-	return NewRuntimeWithWriteTimeout(conn, handler, 0)
+	return NewRuntimeWithProfile(conn, handler, GenericProfile, 0)
 }
 
 func NewRuntimeWithWriteTimeout(conn net.Conn, handler Handler, writeTimeout time.Duration) *Runtime {
+	return NewRuntimeWithProfile(conn, handler, GenericProfile, writeTimeout)
+}
+
+func NewRuntimeWithProfile(
+	conn net.Conn,
+	handler Handler,
+	profile ConnectionProfile,
+	writeTimeout time.Duration,
+) *Runtime {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Runtime{
 		conn:          conn,
 		handler:       handler,
+		profile:       profile,
 		ctx:           ctx,
 		cancel:        cancel,
 		writer:        NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
@@ -122,18 +143,34 @@ func (r *Runtime) Run() error {
 		}
 
 		frame := append([]byte(nil), payload...)
-		if sessionID, ok := sessionCloseID(frame); ok {
-			r.beginSessionClose(sessionID)
+		classified, err := ClassifyFrame(frame, r.profile)
+		if err != nil {
+			r.stop(err)
+			return err
 		}
-		lane := classifyFrame(frame)
+		if classified.ResponseStatus != 0 {
+			if err := r.writer.WriteResponsePayload(proto.BuildErrorResponse(
+				classified.Frame.Header,
+				classified.ResponseStatus,
+			)); err != nil {
+				r.stop(err)
+				return err
+			}
+			continue
+		}
+		if classified.Frame.Header.OpCode == proto.OpSessionCloseNotice &&
+			classified.Frame.Header.Flags == proto.FlagNotice {
+			r.beginSessionClose(classified.Frame.Header.SessionID)
+		}
+		lane := classified.Lane
 		var target chan controlFrame
 		switch lane {
-		case frameLaneHeartbeat:
+		case FrameLaneHeartbeat:
 			target = heartbeats
-		case frameLaneLifecycle:
+		case FrameLaneLifecycle:
 			target = lifecycle
 		}
-		if lane == frameLaneData {
+		if lane == FrameLaneData {
 			select {
 			case dataSlots <- struct{}{}:
 			case <-r.done:
@@ -141,8 +178,8 @@ func (r *Runtime) Run() error {
 			}
 			select {
 			case data <- dataIngress{
-				payload:             frame,
-				admittedBeforeClose: !r.sessionCloseStarted(headerSessionID(frame)),
+				frame:               classified.Frame,
+				admittedBeforeClose: !r.sessionCloseStarted(classified.Frame.Header.SessionID),
 			}:
 			case <-r.done:
 				<-dataSlots
@@ -152,7 +189,7 @@ func (r *Runtime) Run() error {
 		}
 
 		r.metrics.observeControlRead()
-		control := controlFrame{payload: frame, readAt: time.Now()}
+		control := controlFrame{frame: classified.Frame, readAt: time.Now()}
 		select {
 		case target <- control:
 		case <-r.done:
@@ -162,12 +199,12 @@ func (r *Runtime) Run() error {
 }
 
 type controlFrame struct {
-	payload []byte
-	readAt  time.Time
+	frame  Frame
+	readAt time.Time
 }
 
 type dataIngress struct {
-	payload             []byte
+	frame               Frame
 	admittedBeforeClose bool
 }
 
@@ -211,30 +248,6 @@ func (r *Runtime) currentConn() net.Conn {
 	return conn
 }
 
-type frameLane uint8
-
-const (
-	frameLaneLifecycle frameLane = iota
-	frameLaneHeartbeat
-	frameLaneData
-)
-
-func classifyFrame(payload []byte) frameLane {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return frameLaneLifecycle
-	}
-
-	switch header.OpCode {
-	case proto.OpConnHeartbeat, proto.OpLinkHeartbeat:
-		return frameLaneHeartbeat
-	case proto.OpReadAt, proto.OpWriteAt:
-		return frameLaneData
-	default:
-		return frameLaneLifecycle
-	}
-}
-
 func (r *Runtime) runLane(payloads <-chan controlFrame) {
 	for {
 		select {
@@ -242,7 +255,7 @@ func (r *Runtime) runLane(payloads <-chan controlFrame) {
 			return
 		case frame := <-payloads:
 			r.metrics.observeControlHandlerStart(frame.readAt, time.Now())
-			response, err := r.handler.HandlePayload(frame.payload)
+			response, err := r.handleFrame(frame.frame)
 			if err != nil {
 				r.stop(err)
 				return
@@ -268,8 +281,8 @@ func (r *Runtime) runLifecycleLane(payloads <-chan controlFrame) {
 			return
 		case frame := <-payloads:
 			r.metrics.observeControlHandlerStart(frame.readAt, time.Now())
-			sessionID, isClose := sessionCloseID(frame.payload)
-			response, err := r.handler.HandlePayload(frame.payload)
+			sessionID, isClose := frame.frame.Header.SessionID, frame.frame.Header.OpCode == proto.OpSessionCloseNotice && frame.frame.Header.Flags == proto.FlagNotice
+			response, err := r.handleFrame(frame.frame)
 			if err != nil {
 				r.stop(err)
 				return
@@ -291,7 +304,7 @@ func (r *Runtime) runLifecycleLane(payloads <-chan controlFrame) {
 }
 
 type dataTask struct {
-	payload             []byte
+	frame               Frame
 	sessionID           uint64
 	opCode              uint8
 	workerID            uint8
@@ -322,18 +335,14 @@ func (r *Runtime) runDataScheduler(
 		case <-r.done:
 			return
 		case ingress := <-payloads:
-			header, err := proto.ParseHeader(ingress.payload)
-			if err != nil {
-				r.stop(err)
-				return
-			}
+			header := ingress.frame.Header
 			queue := queues[header.SessionID]
 			if queue == nil {
 				queue = &dataSessionQueue{}
 				queues[header.SessionID] = queue
 			}
 			queue.pending = append(queue.pending, &dataTask{
-				payload:             ingress.payload,
+				frame:               ingress.frame,
 				sessionID:           header.SessionID,
 				opCode:              header.OpCode,
 				admittedBeforeClose: ingress.admittedBeforeClose,
@@ -432,7 +441,7 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 					return
 				}
 			}
-			response, err := r.handleDataPayload(task.payload)
+			response, err := r.handleDataPayload(task.frame)
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return
 			}
@@ -454,22 +463,6 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 			}
 		}
 	}
-}
-
-func sessionCloseID(payload []byte) (uint64, bool) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil || header.OpCode != proto.OpSessionCloseNotice || header.Flags != proto.FlagNotice {
-		return 0, false
-	}
-	return header.SessionID, header.SessionID != 0
-}
-
-func headerSessionID(payload []byte) uint64 {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return 0
-	}
-	return header.SessionID
 }
 
 func (r *Runtime) beginSessionClose(sessionID uint64) {
@@ -518,11 +511,24 @@ func (r *Runtime) finishSessionClose(sessionID uint64) {
 	r.barrierMu.Unlock()
 }
 
-func (r *Runtime) handleDataPayload(payload []byte) ([]byte, error) {
-	if handler, ok := r.handler.(ContextHandler); ok {
-		return handler.HandlePayloadContext(r.ctx, payload)
+func (r *Runtime) handleFrame(frame Frame) ([]byte, error) {
+	if handler, ok := r.handler.(FrameHandler); ok {
+		return handler.HandleFrame(frame)
 	}
-	return r.handler.HandlePayload(payload)
+	return r.handler.HandlePayload(frame.Payload)
+}
+
+func (r *Runtime) handleDataPayload(frame Frame) ([]byte, error) {
+	if handler, ok := r.handler.(ContextFrameHandler); ok {
+		return handler.HandleFrameContext(r.ctx, frame)
+	}
+	if handler, ok := r.handler.(ContextHandler); ok {
+		return handler.HandlePayloadContext(r.ctx, frame.Payload)
+	}
+	if handler, ok := r.handler.(FrameHandler); ok {
+		return handler.HandleFrame(frame)
+	}
+	return r.handler.HandlePayload(frame.Payload)
 }
 
 func (r *Runtime) isStopped() bool {

@@ -408,7 +408,11 @@ func (p *blockingConnectionParent) release() {
 func (p *blockingConnectionParent) CloseConnectionWithReason(uint64, uint16) {}
 
 func connectionPayload(opCode uint8, requestID uint64, sessionID uint64) []byte {
-	payload := make([]byte, proto.HeaderSize)
+	body := []byte(nil)
+	if opCode == proto.OpReadAt {
+		body = proto.BuildReadBody(0, 1)
+	}
+	payload := make([]byte, proto.HeaderSize+len(body))
 	proto.EncodeHeader(proto.Header{
 		ProtocolVersion: proto.ProtocolVersion,
 		HeaderLen:       proto.HeaderSize,
@@ -416,6 +420,7 @@ func connectionPayload(opCode uint8, requestID uint64, sessionID uint64) []byte 
 		RequestID:       requestID,
 		SessionID:       sessionID,
 	}, payload)
+	copy(payload[proto.HeaderSize:], body)
 	return payload
 }
 

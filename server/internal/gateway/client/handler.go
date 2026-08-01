@@ -10,6 +10,7 @@ import (
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	clientsession "yumedisk/server/internal/gateway/client/session"
 	"yumedisk/server/internal/proto"
+	"yumedisk/server/internal/transport"
 )
 
 type Handler struct {
@@ -61,17 +62,26 @@ func (h *Handler) HandlePayload(state *ConnectionState, payload []byte) ([]byte,
 		if err := proto.ValidateNoticeHeader(header); err != nil {
 			return nil, fmt.Errorf("%w: connection %d validate notice: %v", connectionpkg.ErrProtocolViolation, state.ID, err)
 		}
-
-		switch header.OpCode {
-		case proto.OpSessionCloseNotice:
-			return h.sessionOpener.HandleSessionCloseNotice(state, header, body)
-		default:
+		if header.OpCode != proto.OpSessionCloseNotice {
 			return nil, fmt.Errorf("%w: connection %d unsupported notice op: %d", connectionpkg.ErrProtocolViolation, state.ID, header.OpCode)
 		}
+	} else if err := proto.ValidateRequestHeader(header); err != nil {
+		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
 
-	if err := proto.ValidateRequestHeader(header); err != nil {
-		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
+	return h.handleParsedPayload(state, header, body)
+}
+
+func (h *Handler) HandleFrame(state *ConnectionState, frame transport.Frame) ([]byte, error) {
+	return h.handleParsedPayload(state, frame.Header, frame.Body)
+}
+
+func (h *Handler) handleParsedPayload(state *ConnectionState, header proto.Header, body []byte) ([]byte, error) {
+	if header.Flags == proto.FlagNotice {
+		if header.OpCode == proto.OpSessionCloseNotice {
+			return h.sessionOpener.HandleSessionCloseNotice(state, header, body)
+		}
+		return nil, fmt.Errorf("%w: connection %d unsupported notice op: %d", connectionpkg.ErrProtocolViolation, state.ID, header.OpCode)
 	}
 
 	switch header.OpCode {
@@ -98,27 +108,52 @@ func (h *Handler) HandlePayloadContext(ctx context.Context, state *ConnectionSta
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if header, err := proto.ParseHeader(payload); err == nil {
-		body := payload[proto.HeaderSize:]
-		if err := proto.ValidateRequestHeader(header); err == nil {
-			switch header.OpCode {
-			case proto.OpSessionDescribe:
-				return h.sessionOpener.HandleDescribeContext(ctx, state, header, body)
-			case proto.OpReadAt:
-				return h.sessionOpener.HandleReadContext(ctx, state, header, body)
-			case proto.OpWriteAt:
-				return h.sessionOpener.HandleWriteContext(ctx, state, header, body)
-			}
-		}
-	}
-	response, err := h.HandlePayload(state, payload)
+	header, err := proto.ParseHeader(payload)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: connection %d parse header: %v", connectionpkg.ErrProtocolViolation, state.ID, err)
 	}
+	body := payload[proto.HeaderSize:]
+	if header.Flags == proto.FlagNotice {
+		if err := proto.ValidateNoticeHeader(header); err != nil {
+			return nil, fmt.Errorf("%w: connection %d validate notice: %v", connectionpkg.ErrProtocolViolation, state.ID, err)
+		}
+		return h.handleParsedPayload(state, header, body)
+	}
+	if err := proto.ValidateRequestHeader(header); err != nil {
+		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
+	}
+	return h.handleFrameContext(ctx, state, transport.Frame{
+		Payload: payload,
+		Header:  header,
+		Body:    body,
+	})
+}
+
+func (h *Handler) HandleFrameContext(ctx context.Context, state *ConnectionState, frame transport.Frame) ([]byte, error) {
+	return h.handleFrameContext(ctx, state, frame)
+}
+
+func (h *Handler) handleFrameContext(ctx context.Context, state *ConnectionState, frame transport.Frame) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return response, nil
+	switch frame.Header.OpCode {
+	case proto.OpSessionDescribe:
+		return h.sessionOpener.HandleDescribeContext(ctx, state, frame.Header, frame.Body)
+	case proto.OpReadAt:
+		return h.sessionOpener.HandleReadContext(ctx, state, frame.Header, frame.Body)
+	case proto.OpWriteAt:
+		return h.sessionOpener.HandleWriteContext(ctx, state, frame.Header, frame.Body)
+	default:
+		response, err := h.handleParsedPayload(state, frame.Header, frame.Body)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return response, nil
+	}
 }
 
 func (h *Handler) CloseConnection(connectionID uint64) {

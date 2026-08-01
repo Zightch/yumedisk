@@ -165,9 +165,20 @@ func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
 			return err
 		}
 
-		header, err := proto.ParseHeader(payload)
+		classified, err := transport.ClassifyFrame(payload, transport.GatewayStorerProfile)
 		if err != nil {
 			return err
+		}
+		frame := classified.Frame
+		header := frame.Header
+		if classified.ResponseStatus != 0 {
+			if err := r.connection.writer.WriteResponsePayload(proto.BuildErrorResponse(
+				header,
+				classified.ResponseStatus,
+			)); err != nil {
+				return err
+			}
+			continue
 		}
 
 		if header.Flags&proto.FlagResponse == 0 {
@@ -175,26 +186,17 @@ func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
 				if !registered {
 					return fmt.Errorf("unexpected storer notice before register")
 				}
-				if err := proto.ValidateNoticeHeader(header); err != nil {
-					return err
-				}
 				switch header.OpCode {
 				case proto.OpSessionCloseNotice:
-					if _, err := proto.ParseSessionCloseNoticeBody(payload[proto.HeaderSize:]); err != nil {
-						return err
-					}
 					if err := enqueueRouteNotice(notices, routeNotice{
 						opCode:     proto.OpSessionCloseNotice,
 						upstreamID: header.SessionID,
-						body:       bytes.Clone(payload[proto.HeaderSize:]),
+						body:       bytes.Clone(frame.Body),
 					}); err != nil {
 						return err
 					}
 					continue
 				case proto.OpSessionDataChangedNotice:
-					if len(payload[proto.HeaderSize:]) != 0 {
-						return fmt.Errorf("session data changed notice body must be empty")
-					}
 					if err := enqueueRouteNotice(notices, routeNotice{
 						opCode:     proto.OpSessionDataChangedNotice,
 						upstreamID: header.SessionID,
@@ -219,7 +221,7 @@ func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
 				r.connection.id,
 				r.connection.conn.RemoteAddr().String(),
 				header,
-				payload[proto.HeaderSize:],
+				frame.Body,
 			)
 			if err := r.connection.writer.WriteResponsePayload(resp); err != nil {
 				return err

@@ -7,6 +7,7 @@ import (
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	storegateway "yumedisk/server/internal/storer/gateway"
+	"yumedisk/server/internal/transport"
 )
 
 type dataPlaneHandler struct {
@@ -37,13 +38,29 @@ func (h *dataPlaneHandler) HandlePayload(payload []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("storer connection %d parse header: %w", h.connectionID, err)
 	}
-	body := payload[proto.HeaderSize:]
-
 	if header.Flags == proto.FlagNotice {
 		if err := proto.ValidateNoticeHeader(header); err != nil {
 			return nil, fmt.Errorf("storer connection %d validate notice: %w", h.connectionID, err)
 		}
+	} else if err := proto.ValidateRequestHeader(header); err != nil {
+		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
+	}
+	return h.handleFrame(transport.Frame{
+		Payload: payload,
+		Header:  header,
+		Body:    payload[proto.HeaderSize:],
+	})
+}
 
+func (h *dataPlaneHandler) HandleFrame(frame transport.Frame) ([]byte, error) {
+	return h.handleFrame(frame)
+}
+
+func (h *dataPlaneHandler) handleFrame(frame transport.Frame) ([]byte, error) {
+	header := frame.Header
+	body := frame.Body
+
+	if header.Flags == proto.FlagNotice {
 		switch header.OpCode {
 		case proto.OpSessionCloseNotice:
 			return h.handleSessionCloseNotice(header, body)
@@ -80,20 +97,39 @@ func (h *dataPlaneHandler) HandlePayloadContext(ctx context.Context, payload []b
 	if err != nil {
 		return nil, err
 	}
-	if err := proto.ValidateRequestHeader(header); err != nil {
+	if header.Flags == proto.FlagNotice {
+		if err := proto.ValidateNoticeHeader(header); err != nil {
+			return nil, err
+		}
+	} else if err := proto.ValidateRequestHeader(header); err != nil {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
-	var response []byte
+	return h.HandleFrameContext(ctx, transport.Frame{
+		Payload: payload,
+		Header:  header,
+		Body:    payload[proto.HeaderSize:],
+	})
+}
+
+func (h *dataPlaneHandler) HandleFrameContext(ctx context.Context, frame transport.Frame) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	header := frame.Header
+	var (
+		response []byte
+		err      error
+	)
 	switch header.OpCode {
 	case proto.OpReadAt, proto.OpWriteAt:
-		body := payload[proto.HeaderSize:]
+		body := frame.Body
 		status, responseBody, roundTripErr := h.dataPlane.RoundTripContext(ctx, header.SessionID, header.OpCode, body)
 		if roundTripErr != nil {
 			return nil, roundTripErr
 		}
 		response, err = proto.BuildResponseWithSessionID(header, status, header.SessionID, responseBody), nil
 	default:
-		response, err = h.HandlePayload(payload)
+		response, err = h.handleFrame(frame)
 	}
 	if err != nil {
 		return nil, err
