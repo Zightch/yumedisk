@@ -35,12 +35,16 @@ pub(crate) fn resolve_network_rescan_plan_updates(
 ) -> Vec<NetworkRescanPlanUpdate> {
     let mut observations = Vec::with_capacity(plan.tasks.len());
     let mut updates = Vec::with_capacity(plan.tasks.len());
+    let mut server_connection_failed = false;
 
     for (index, task) in plan.tasks.iter().cloned().enumerate() {
-        observations.push(super::observe::collect_task_observation(
+        let result = super::observe::collect_task_observation_for_server(
             network_client_mutex,
             task,
-        ));
+            server_connection_failed,
+        );
+        server_connection_failed |= result.server_connection_failed;
+        observations.push(result.observation);
 
         let actions = resolve_server_actions(&observations);
         let resolution = NetworkRescanServerResolution {

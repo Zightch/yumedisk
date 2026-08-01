@@ -26,6 +26,9 @@ import {
 } from "../../shared/api/appSessionClient";
 import type { HomeDiskDisplayPhase } from "./homeDisplayMapper";
 
+const RUNTIME_RESCAN_POLL_INTERVAL_MS = 100;
+const RUNTIME_RESCAN_WAIT_TIMEOUT_MS = 30_000;
+
 export interface HomeBootstrapState {
   runtimeDisks: HomeDiskListItem[];
   autoMountCount: number;
@@ -60,6 +63,7 @@ export function useHomeBootstrap() {
   let latestAppliedHomeDiskListSeq = 0;
   let backgroundRefreshInFlight = false;
   let backgroundRefreshQueued = false;
+  const completedRuntimeRescans = new Map<number, boolean>();
 
   function applyHomeDiskListSnapshot(snapshot: HomeDiskListSnapshot): void {
     runtimeDisks.value = snapshot.disks;
@@ -141,11 +145,46 @@ export function useHomeBootstrap() {
     rescanLoading.value = snapshot.running;
   }
 
+  async function waitForRuntimeRescanCompletion(runId: number): Promise<boolean> {
+    const deadline = Date.now() + RUNTIME_RESCAN_WAIT_TIMEOUT_MS;
+
+    while (true) {
+      const completed = completedRuntimeRescans.get(runId);
+      if (completed !== undefined) {
+        completedRuntimeRescans.delete(runId);
+        return completed;
+      }
+
+      const snapshot = await queryRuntimeRescanState();
+      lastCompletedRescanRunId = Math.max(
+        lastCompletedRescanRunId,
+        snapshot.lastCompletedRunId,
+      );
+      rescanLoading.value = snapshot.running;
+      if (!snapshot.running && snapshot.lastCompletedRunId >= runId) {
+        return true;
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error("runtime-rescan-timeout");
+      }
+
+      await new Promise((resolve) => {
+        window.setTimeout(resolve, RUNTIME_RESCAN_POLL_INTERVAL_MS);
+      });
+    }
+  }
+
   async function handleRescanRuntimeDisks(): Promise<HomeDiskListSnapshot | null> {
     errorText.value = null;
 
     try {
-      await rescanRuntimeDisks();
+      const start = await rescanRuntimeDisks();
+      rescanLoading.value = start.running;
+      const succeeded = await waitForRuntimeRescanCompletion(start.runId);
+      if (!succeeded) {
+        return null;
+      }
       await syncRuntimeRescanState();
 
       return loadHomeDiskList({
@@ -230,7 +269,15 @@ export function useHomeBootstrap() {
     );
     rescanLoading.value = false;
 
-    if (payload.phase === "failed") {
+    const succeeded = payload.phase === "finished";
+    for (const completedRunId of completedRuntimeRescans.keys()) {
+      if (completedRunId <= payload.runId) {
+        completedRuntimeRescans.delete(completedRunId);
+      }
+    }
+    completedRuntimeRescans.set(payload.runId, succeeded);
+
+    if (!succeeded) {
       errorText.value = resolveRescanFailureText(payload.errorText);
     }
   }

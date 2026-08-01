@@ -12,6 +12,7 @@ use super::dto::RuntimeRescanStartResponse;
 
 pub(super) fn rescan_runtime_disks(app: AppHandle) -> Result<RuntimeRescanStartResponse, ApiError> {
     runtime_rescan::start_runtime_rescan(app).map(|result| RuntimeRescanStartResponse {
+        run_id: result.run_id,
         started: result.started,
         running: result.running,
     })

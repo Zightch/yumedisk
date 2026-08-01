@@ -28,6 +28,7 @@ pub struct RuntimeRescanStateResponse {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeRescanStartResponse {
+    pub run_id: u64,
     pub started: bool,
     pub running: bool,
 }

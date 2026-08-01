@@ -340,6 +340,38 @@ fn gateway_connection_rejects_duplicate_in_flight_request_id() {
 }
 
 #[test]
+fn gateway_connection_times_out_urgent_control_and_closes_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local_addr should succeed");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+        read_frame_into(&mut stream, &mut buffer).expect("urgent request should arrive");
+        thread::sleep(Duration::from_millis(100));
+    });
+
+    let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
+    connection.connect().expect("connect should succeed");
+
+    let request = ProtocolHeader::new_request(ClientOperationCode::SessionDescribe, 401, 1)
+        .expect("request header should be valid")
+        .encode(&[]);
+    let started = Instant::now();
+    let error = connection
+        .send_urgent_control_request_and_wait_with_timeout(request, Duration::from_millis(20))
+        .expect_err("unanswered urgent control should time out");
+
+    assert_eq!(error, NetworkClientError::SessionUnavailable);
+    assert!(!connection.is_connected());
+    assert_eq!(connection.pending_request_count(), 0);
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    server.join().expect("server thread should join");
+}
+
+#[test]
 fn gateway_connection_calls_disconnect_handler_when_transport_breaks() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
     let address = listener.local_addr().expect("local_addr should succeed");

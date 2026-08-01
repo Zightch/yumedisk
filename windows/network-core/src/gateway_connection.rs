@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
+use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -51,6 +52,7 @@ const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(150);
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const NOTICE_QUEUE_CAPACITY: usize = 32;
 
 // GatewayConnection is the business-level connection that multiplexes requests,
@@ -95,6 +97,13 @@ pub(crate) struct GatewayResponseFuture {
     response_rx: Receiver<Result<Vec<u8>, NetworkClientError>>,
 }
 
+#[derive(Debug)]
+enum GatewayResponseWaitError {
+    Timeout,
+    Disconnected,
+    Response(NetworkClientError),
+}
+
 #[derive(Debug, Default)]
 struct ConnectionLifecycle {
     closed: bool,
@@ -115,6 +124,18 @@ impl GatewayResponseFuture {
         match self.response_rx.recv_timeout(timeout) {
             Ok(result) => result,
             Err(_) => Err(NetworkClientError::SessionUnavailable),
+        }
+    }
+
+    fn recv_timeout_for_control(
+        self,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, GatewayResponseWaitError> {
+        match self.response_rx.recv_timeout(timeout) {
+            Ok(Ok(payload)) => Ok(payload),
+            Ok(Err(error)) => Err(GatewayResponseWaitError::Response(error)),
+            Err(RecvTimeoutError::Timeout) => Err(GatewayResponseWaitError::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(GatewayResponseWaitError::Disconnected),
         }
     }
 }
@@ -288,6 +309,14 @@ impl GatewayConnection {
         if let Err(error) = send_result {
             let error = map_transport_error(error);
             let _ = self.take_pending_request(header.request_id);
+            if urgent
+                && matches!(
+                    &error,
+                    NetworkClientError::SessionUnavailable | NetworkClientError::Transport(_)
+                )
+            {
+                self.handle_disconnect(error.clone());
+            }
             return Err(error);
         }
 
@@ -305,7 +334,28 @@ impl GatewayConnection {
         &self,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, NetworkClientError> {
-        self.send_urgent_control_request(payload)?.recv()
+        self.send_urgent_control_request_and_wait_with_timeout(payload, CONTROL_REQUEST_TIMEOUT)
+    }
+
+    fn send_urgent_control_request_and_wait_with_timeout(
+        &self,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, NetworkClientError> {
+        match self
+            .send_urgent_control_request(payload)?
+            .recv_timeout_for_control(timeout)
+        {
+            Ok(payload) => Ok(payload),
+            Err(GatewayResponseWaitError::Response(error)) => Err(error),
+            Err(GatewayResponseWaitError::Disconnected) => {
+                Err(NetworkClientError::SessionUnavailable)
+            }
+            Err(GatewayResponseWaitError::Timeout) => {
+                self.handle_disconnect(NetworkClientError::SessionUnavailable);
+                Err(NetworkClientError::SessionUnavailable)
+            }
+        }
     }
 
     pub(crate) fn send_session_close_notice(

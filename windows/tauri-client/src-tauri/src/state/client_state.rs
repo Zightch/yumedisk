@@ -1,54 +1,17 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 
 use backend_rust::BackendContext;
 
-use crate::api_error::ApiError;
 use crate::state::browser_import_preview::{
     BrowserImportPreviewStackSnapshot, BrowserImportPreviewState,
 };
 use crate::state::disk_catalog::DiskCatalogState;
 use crate::state::network_client::NetworkClientState;
 
-#[derive(Default)]
-struct RuntimeRescanRun {
-    outcome: Mutex<Option<Result<(), ApiError>>>,
-    ready: Condvar,
-}
-
-impl RuntimeRescanRun {
-    fn wait(&self) -> Result<(), ApiError> {
-        let mut outcome = self
-            .outcome
-            .lock()
-            .expect("runtime rescan outcome mutex should not be poisoned");
-        while outcome.is_none() {
-            outcome = self
-                .ready
-                .wait(outcome)
-                .expect("runtime rescan outcome mutex should not be poisoned");
-        }
-
-        outcome
-            .as_ref()
-            .expect("runtime rescan outcome should be present")
-            .clone()
-    }
-
-    fn finish(&self, outcome: Result<(), ApiError>) {
-        let mut slot = self
-            .outcome
-            .lock()
-            .expect("runtime rescan outcome mutex should not be poisoned");
-        *slot = Some(outcome);
-        self.ready.notify_all();
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct RuntimeRescanJoinHandle {
     run_id: u64,
-    run: Arc<RuntimeRescanRun>,
 }
 
 impl RuntimeRescanJoinHandle {
@@ -61,7 +24,7 @@ impl RuntimeRescanJoinHandle {
 struct RuntimeRescanCoordinator {
     next_run_id: u64,
     last_completed_run_id: u64,
-    active: Option<Arc<RuntimeRescanRun>>,
+    active_run_id: Option<u64>,
 }
 
 pub struct ClientState {
@@ -98,63 +61,34 @@ impl ClientState {
             .runtime_rescan
             .lock()
             .expect("runtime rescan mutex should not be poisoned");
-        if let Some(run) = coordinator.active.as_ref() {
-            return (
-                false,
-                RuntimeRescanJoinHandle {
-                    run_id: coordinator.next_run_id,
-                    run: run.clone(),
-                },
-            );
+        if let Some(run_id) = coordinator.active_run_id {
+            return (false, RuntimeRescanJoinHandle { run_id });
         }
 
         coordinator.next_run_id += 1;
-        let run = Arc::new(RuntimeRescanRun::default());
-        coordinator.active = Some(run.clone());
-        (
-            true,
-            RuntimeRescanJoinHandle {
-                run_id: coordinator.next_run_id,
-                run,
-            },
-        )
+        let run_id = coordinator.next_run_id;
+        coordinator.active_run_id = Some(run_id);
+        (true, RuntimeRescanJoinHandle { run_id })
     }
 
-    pub fn wait_for_runtime_rescan(
-        &self,
-        handle: &RuntimeRescanJoinHandle,
-    ) -> Result<(), ApiError> {
-        handle.run.wait()
-    }
-
-    pub fn finish_runtime_rescan(
-        &self,
-        handle: &RuntimeRescanJoinHandle,
-        outcome: Result<(), ApiError>,
-    ) {
+    pub fn finish_runtime_rescan(&self, handle: &RuntimeRescanJoinHandle) {
         {
             let mut coordinator = self
                 .runtime_rescan
                 .lock()
                 .expect("runtime rescan mutex should not be poisoned");
             coordinator.last_completed_run_id = handle.run_id;
-            if coordinator
-                .active
-                .as_ref()
-                .is_some_and(|run| Arc::ptr_eq(run, &handle.run))
-            {
-                coordinator.active = None;
+            if coordinator.active_run_id == Some(handle.run_id) {
+                coordinator.active_run_id = None;
             }
         }
-
-        handle.run.finish(outcome);
     }
 
     pub fn is_runtime_rescan_running(&self) -> bool {
         self.runtime_rescan
             .lock()
             .expect("runtime rescan mutex should not be poisoned")
-            .active
+            .active_run_id
             .is_some()
     }
 
@@ -225,10 +159,9 @@ impl ClientState {
 #[cfg(test)]
 mod tests {
     use super::ClientState;
-    use crate::api_error::ApiError;
 
     #[test]
-    fn runtime_rescan_joiners_wait_for_shared_outcome() {
+    fn runtime_rescan_joiners_share_active_run_id() {
         let state = ClientState::default();
 
         let (started_first, first_handle) = state.begin_or_join_runtime_rescan();
@@ -236,41 +169,31 @@ mod tests {
 
         assert!(started_first);
         assert!(!started_second);
+        assert_eq!(first_handle.run_id(), second_handle.run_id());
         assert!(state.is_runtime_rescan_running());
 
-        state.finish_runtime_rescan(&first_handle, Ok(()));
+        state.finish_runtime_rescan(&first_handle);
 
-        assert!(state.wait_for_runtime_rescan(&first_handle).is_ok());
-        assert!(state.wait_for_runtime_rescan(&second_handle).is_ok());
         assert!(!state.is_runtime_rescan_running());
+        assert_eq!(
+            state.last_completed_runtime_rescan_run_id(),
+            first_handle.run_id()
+        );
     }
 
     #[test]
-    fn runtime_rescan_preserves_completed_outcome_across_next_run() {
+    fn runtime_rescan_assigns_a_new_run_id_after_completion() {
         let state = ClientState::default();
 
         let (_, first_handle) = state.begin_or_join_runtime_rescan();
-        state.finish_runtime_rescan(
-            &first_handle,
-            Err(ApiError::new(
-                "runtime-rescan-failed",
-                "rescan failed",
-                None,
-            )),
-        );
+        state.finish_runtime_rescan(&first_handle);
 
         let (started_second, second_handle) = state.begin_or_join_runtime_rescan();
 
         assert!(started_second);
-        assert_eq!(
-            state
-                .wait_for_runtime_rescan(&first_handle)
-                .unwrap_err()
-                .code,
-            "runtime-rescan-failed"
-        );
+        assert!(second_handle.run_id() > first_handle.run_id());
 
-        state.finish_runtime_rescan(&second_handle, Ok(()));
-        assert!(state.wait_for_runtime_rescan(&second_handle).is_ok());
+        state.finish_runtime_rescan(&second_handle);
+        assert!(!state.is_runtime_rescan_running());
     }
 }

@@ -35,6 +35,9 @@ pub fn acquire_connection(
                 if let Some(connection) = wait_action.wait() {
                     return Ok(connection);
                 }
+                return Err(NetworkClientError::Transport(
+                    "connection-acquire-timeout".to_string(),
+                ));
             }
         }
     }

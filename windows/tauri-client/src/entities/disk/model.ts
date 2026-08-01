@@ -51,6 +51,7 @@ export interface RuntimeRescanState {
 }
 
 export interface RuntimeRescanStartResponse {
+  runId: number;
   started: boolean;
   running: boolean;
 }

@@ -14,6 +14,7 @@ use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use super::protocol_client::ClientOperationCode;
 use super::protocol_client::FLAG_NOTICE;
@@ -28,6 +29,7 @@ const OUTBOUND_QUEUE_CAPACITY: usize = 64;
 const URGENT_QUEUE_CAPACITY: usize = 16;
 const HEARTBEAT_QUEUE_CAPACITY: usize = 4;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const URGENT_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_POLL_TIMEOUT: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +104,7 @@ pub enum TransportError {
     AlreadyConnected,
     NotConnected,
     ConnectionClosed,
+    QueueTimeout,
     BufferTooSmall { provided: usize, required: usize },
     PayloadOutOfRange { size: usize },
     InvalidUrgentPayload { reason: String },
@@ -115,6 +118,7 @@ impl fmt::Display for TransportError {
             Self::AlreadyConnected => formatter.write_str("already-connected"),
             Self::NotConnected => formatter.write_str("not-connected"),
             Self::ConnectionClosed => formatter.write_str("connection-closed"),
+            Self::QueueTimeout => formatter.write_str("outbound-queue-timeout"),
             Self::BufferTooSmall { provided, required } => {
                 write!(
                     formatter,
@@ -231,7 +235,7 @@ impl TransportClient {
         } else {
             QueuePriority::Urgent
         };
-        self.enqueue_payload(priority, payload)
+        self.enqueue_payload_with_timeout(priority, payload, URGENT_ENQUEUE_TIMEOUT)
     }
 
     pub fn recv_payload(&self) -> Result<Vec<u8>, TransportError> {
@@ -292,6 +296,24 @@ impl TransportClient {
         connected
             .outgoing
             .enqueue(priority, payload)
+            .map_err(|error| {
+                if matches!(error, TransportError::ConnectionClosed) {
+                    self.mark_disconnected();
+                }
+                error
+            })
+    }
+
+    fn enqueue_payload_with_timeout(
+        &self,
+        priority: QueuePriority,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        let connected = self.connected_state()?;
+        connected
+            .outgoing
+            .enqueue_with_timeout(priority, payload, timeout)
             .map_err(|error| {
                 if matches!(error, TransportError::ConnectionClosed) {
                     self.mark_disconnected();
@@ -449,6 +471,24 @@ impl WriterQueues {
     }
 
     fn enqueue(&self, priority: QueuePriority, payload: Vec<u8>) -> Result<(), TransportError> {
+        self.enqueue_until(priority, payload, None)
+    }
+
+    fn enqueue_with_timeout(
+        &self,
+        priority: QueuePriority,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        self.enqueue_until(priority, payload, Some(Instant::now() + timeout))
+    }
+
+    fn enqueue_until(
+        &self,
+        priority: QueuePriority,
+        payload: Vec<u8>,
+        deadline: Option<Instant>,
+    ) -> Result<(), TransportError> {
         let mut state = self.state.lock().expect("writer queue poisoned");
         loop {
             if state.closed {
@@ -475,7 +515,23 @@ impl WriterQueues {
                 return Ok(());
             }
 
-            state = self.ready.wait(state).expect("writer queue poisoned");
+            state = match deadline {
+                None => self.ready.wait(state).expect("writer queue poisoned"),
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(TransportError::QueueTimeout);
+                    }
+                    let (state, wait_result) = self
+                        .ready
+                        .wait_timeout(state, remaining)
+                        .expect("writer queue poisoned");
+                    if wait_result.timed_out() {
+                        return Err(TransportError::QueueTimeout);
+                    }
+                    state
+                }
+            };
         }
     }
 
@@ -636,6 +692,7 @@ mod tests {
     use super::TransportClient;
     use super::TransportEndpoint;
     use super::TransportError;
+    use super::URGENT_QUEUE_CAPACITY;
     use super::WriterQueues;
     use super::read_frame_into;
     use super::validate_urgent_control_payload;
@@ -654,6 +711,7 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::thread;
     use std::time::Duration;
+    use std::time::Instant;
 
     fn build_payload(op_code: ClientOperationCode, flags: u8) -> Vec<u8> {
         ProtocolHeader {
@@ -871,6 +929,29 @@ mod tests {
             crate::network::parse_request_header(&urgent).expect("parse urgent control");
         assert_eq!(urgent_header.op_code, ClientOperationCode::ConnHeartbeat);
         assert_eq!(queues.recv_next().expect("remaining normal"), b"normal-two");
+    }
+
+    #[test]
+    fn writer_queues_bound_urgent_enqueue_when_full() {
+        let queues = WriterQueues::new();
+        let urgent_payload = build_payload(ClientOperationCode::ConnHeartbeat, 0);
+        for _ in 0..URGENT_QUEUE_CAPACITY {
+            queues
+                .enqueue(QueuePriority::Urgent, urgent_payload.clone())
+                .expect("urgent queue should accept capacity");
+        }
+
+        let started = Instant::now();
+        let error = queues
+            .enqueue_with_timeout(
+                QueuePriority::Urgent,
+                urgent_payload,
+                Duration::from_millis(10),
+            )
+            .expect_err("full urgent queue should time out");
+
+        assert!(matches!(error, TransportError::QueueTimeout));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

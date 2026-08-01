@@ -31,6 +31,7 @@ pub struct RuntimeRescanStateSnapshot {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeRescanStartResult {
+    pub run_id: u64,
     pub started: bool,
     pub running: bool,
 }
@@ -92,11 +93,10 @@ pub fn start_runtime_rescan(app: AppHandle) -> Result<RuntimeRescanStartResult, 
         });
     }
 
-    state.wait_for_runtime_rescan(&handle)?;
-
     Ok(RuntimeRescanStartResult {
+        run_id: handle.run_id(),
         started,
-        running: false,
+        running: true,
     })
 }
 
@@ -228,7 +228,7 @@ fn finish_runtime_rescan(
         .as_ref()
         .err()
         .map(|error| resolve_api_error_text(error.clone()));
-    state.finish_runtime_rescan(handle, result);
+    state.finish_runtime_rescan(handle);
 
     emit_runtime_rescan_state(app, handle.run_id(), phase, error_text);
 }

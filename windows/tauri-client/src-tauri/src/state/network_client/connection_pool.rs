@@ -2,12 +2,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
 
 use network_core::client::GatewayConnection;
 use network_core::client::NetworkClientError;
 use network_core::config::ServerUrl;
 
 use super::pending_events::PendingNetworkSignals;
+
+const CONNECTION_ACQUIRE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 pub struct ConnectionPool {
@@ -55,7 +59,7 @@ impl ConnectionConnectAction {
 
 impl ConnectionWaitAction {
     pub(crate) fn wait(self) -> Option<Arc<GatewayConnection>> {
-        self.entry.wait_until_ready()
+        self.entry.wait_until_ready(CONNECTION_ACQUIRE_WAIT_TIMEOUT)
     }
 }
 
@@ -135,7 +139,8 @@ impl ConnectionEntry {
         }
     }
 
-    fn wait_until_ready(&self) -> Option<Arc<GatewayConnection>> {
+    fn wait_until_ready(&self, timeout: Duration) -> Option<Arc<GatewayConnection>> {
+        let deadline = Instant::now() + timeout;
         let mut state = self
             .state
             .lock()
@@ -154,10 +159,18 @@ impl ConnectionEntry {
                     return None;
                 }
                 ConnectionEntryState::Connecting => {
-                    state = self
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    let (next_state, wait_result) = self
                         .state_changed
-                        .wait(state)
+                        .wait_timeout(state, remaining)
                         .expect("connection entry state should not be poisoned");
+                    if wait_result.timed_out() {
+                        return None;
+                    }
+                    state = next_state;
                 }
             }
         }
@@ -268,9 +281,12 @@ impl ConnectionPool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use network_core::config::ServerUrl;
 
     use super::ConnectionAcquireAction;
+    use super::ConnectionEntry;
     use super::ConnectionPool;
     use crate::state::network_client::pending_events::PendingNetworkSignals;
 
@@ -302,5 +318,20 @@ mod tests {
 
         assert!(matches!(first, Ok(ConnectionAcquireAction::Connect(_))));
         assert!(matches!(second, Ok(ConnectionAcquireAction::Connect(_))));
+    }
+
+    #[test]
+    fn waiting_for_a_connection_is_bounded() {
+        let entry = std::sync::Arc::new(ConnectionEntry::new());
+        let signals = PendingNetworkSignals::default();
+        let server_url = ServerUrl::parse("zydn://127.0.0.1:9736").unwrap();
+        assert!(matches!(
+            entry.begin_acquire(&server_url, &signals),
+            ConnectionAcquireAction::Connect(_)
+        ));
+        let started = std::time::Instant::now();
+
+        assert!(entry.wait_until_ready(Duration::from_millis(10)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
