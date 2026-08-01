@@ -627,6 +627,9 @@ impl GatewayConnection {
         if header.op_code == ClientOperationCode::SessionDataChangedNotice {
             let notice = SessionDataChangedNotice::decode_notice(&payload)
                 .map_err(NetworkClientError::Protocol)?;
+            if !self.is_session_active(notice.session_id) {
+                return Ok(());
+            }
             let handler = self
                 .session_data_changed_handler
                 .lock()

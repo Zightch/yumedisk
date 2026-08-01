@@ -572,6 +572,56 @@ fn gateway_connection_emits_session_data_changed_notice_without_clearing_session
 }
 
 #[test]
+fn gateway_connection_drops_data_changed_after_session_close() {
+    let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
+    connection
+        .begin_session_open()
+        .expect("begin session open should succeed");
+    connection
+        .finish_session_open(77)
+        .expect("finish session open should succeed");
+
+    let close_notice = ProtocolHeader {
+        protocol_version: PROTOCOL_VERSION,
+        header_len: crate::network::HEADER_SIZE as u8,
+        op_code: ClientOperationCode::SessionCloseNotice,
+        flags: FLAG_NOTICE,
+        status_code: ProtocolStatusCode::Ok,
+        reserved: 0,
+        request_id: 0,
+        session_id: 77,
+    }
+    .encode(&1u16.to_be_bytes());
+    connection
+        .dispatch_response(close_notice)
+        .expect("close notice should dispatch");
+
+    let callback_count = Arc::new(AtomicUsize::new(0));
+    let callback_count_for_handler = Arc::clone(&callback_count);
+    connection.set_session_data_changed_handler(Some(Arc::new(move |_| {
+        callback_count_for_handler.fetch_add(1, Ordering::SeqCst);
+    })));
+
+    let data_changed_notice = ProtocolHeader {
+        protocol_version: PROTOCOL_VERSION,
+        header_len: crate::network::HEADER_SIZE as u8,
+        op_code: ClientOperationCode::SessionDataChangedNotice,
+        flags: FLAG_NOTICE,
+        status_code: ProtocolStatusCode::Ok,
+        reserved: 0,
+        request_id: 0,
+        session_id: 77,
+    }
+    .encode(&[]);
+    connection
+        .dispatch_response(data_changed_notice)
+        .expect("stale data changed notice should be ignored");
+
+    assert_eq!(callback_count.load(Ordering::SeqCst), 0);
+    assert!(!connection.is_session_active(77));
+}
+
+#[test]
 fn gateway_connection_drops_queued_notices_after_disconnect() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
     let address = listener.local_addr().expect("local addr should succeed");
@@ -626,6 +676,13 @@ fn gateway_connection_drops_queued_notices_after_disconnect() {
             .expect("release receiver should not be poisoned")
             .recv();
     })));
+
+    connection
+        .begin_session_open()
+        .expect("begin session open should succeed");
+    connection
+        .finish_session_open(11)
+        .expect("finish session open should succeed");
 
     connection.connect().expect("connect should succeed");
     let disconnect_deadline = Instant::now() + Duration::from_secs(1);
