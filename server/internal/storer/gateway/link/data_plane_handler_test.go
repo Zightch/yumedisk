@@ -194,6 +194,91 @@ func TestDataPlaneHandlerMarksWatchdogOnLinkHeartbeat(t *testing.T) {
 	}
 }
 
+func TestLinkRuntimeHeartbeatIsNotStarvedByBlockedWriteCommitHook(t *testing.T) {
+	t.Parallel()
+
+	core := newLinkTestCore(t)
+	writeEntered := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	core.SessionService().SetWriteCommittedHook(func(session.Record) {
+		close(writeEntered)
+		<-releaseWrite
+	})
+
+	serverConn, clientConn := net.Pipe()
+	runtime := transport.NewRuntime(serverConn, newDataPlaneHandler(21, core.SessionService(), nil))
+	done := make(chan error, 1)
+	released := false
+	go func() {
+		done <- runtime.Run()
+	}()
+	defer func() {
+		if !released {
+			close(releaseWrite)
+		}
+		_ = runtime.Close()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+		<-done
+	}()
+
+	if err := transport.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil)); err != nil {
+		t.Fatalf("write open request: %v", err)
+	}
+	buffer := make([]byte, transport.MaxPayloadSize)
+	openResp, err := transport.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read open response: %v", err)
+	}
+	openHeader := mustParseGatewayHeader(t, openResp)
+	if openHeader.StatusCode != proto.StatusOK {
+		t.Fatalf("unexpected open status: %d", openHeader.StatusCode)
+	}
+
+	writeBody := proto.BuildReadWriteBody(16, 4)
+	writeBody = append(writeBody, []byte("YUME")...)
+	if err := transport.WriteFrame(clientConn, buildGatewayRequest(proto.OpWriteAt, 2, openHeader.SessionID, writeBody)); err != nil {
+		t.Fatalf("write data request: %v", err)
+	}
+	select {
+	case <-writeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("write handler did not reach the blocking commit hook")
+	}
+
+	if err := transport.WriteFrame(clientConn, buildGatewayRequest(
+		proto.OpLinkHeartbeat,
+		3,
+		0,
+		proto.BuildLinkHeartbeatBody(7),
+	)); err != nil {
+		t.Fatalf("write heartbeat request: %v", err)
+	}
+	if err := clientConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("set heartbeat read deadline: %v", err)
+	}
+	heartbeatResp, err := transport.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("heartbeat was starved by blocked write hook: %v", err)
+	}
+	heartbeatHeader := mustParseGatewayHeader(t, heartbeatResp)
+	if heartbeatHeader.OpCode != proto.OpLinkHeartbeat || heartbeatHeader.RequestID != 3 || heartbeatHeader.StatusCode != proto.StatusOK {
+		t.Fatalf("unexpected heartbeat response: %+v", heartbeatHeader)
+	}
+	_ = clientConn.SetReadDeadline(time.Time{})
+
+	close(releaseWrite)
+	released = true
+	writeResp, err := transport.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read write response after releasing hook: %v", err)
+	}
+	writeHeader := mustParseGatewayHeader(t, writeResp)
+	if writeHeader.OpCode != proto.OpWriteAt || writeHeader.RequestID != 2 || writeHeader.StatusCode != proto.StatusOK {
+		t.Fatalf("unexpected write response: %+v", writeHeader)
+	}
+}
+
 func TestRegisterClientTimesOutWaitingForRegisterResponse(t *testing.T) {
 	t.Parallel()
 

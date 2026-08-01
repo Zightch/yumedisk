@@ -324,7 +324,7 @@ SessionService.Write
 
 新增的确定性测试覆盖：阻塞数据 handler 时 heartbeat 仍被处理、前一个 response 物理写阻塞时第二个数据帧仍能进入流水线、满 urgent 队列时 heartbeat 仍可入队、gateway-storer notice handler 阻塞时 heartbeat response 仍能完成，以及 Rust 断线后丢弃未派发 notice。
 
-底层 file backend 已有并行 read、互斥 write、close 等待在途 I/O 的确定性测试，端到端 whole/Gateway parity 和 admission backlog 完全耗尽时的 loopback TCP 验收也已完成；data request 的 context 取消、remote pending waiter 收束和 close 后 response 丢弃已有确定性测试。仍未完成的是普通 `os.File` syscall 的强制中断、不可取消外部 callback 的更高层隔离，以及跨连接 close 顺序和 worker 退出的更完整测试。
+底层 file backend 已有并行 read、互斥 write、close 等待在途 I/O、context-aware handle 取消和取消锁等待的确定性测试；storer link 也已验证写入业务回调阻塞时 heartbeat 仍可处理。端到端 whole/Gateway parity 和 admission backlog 完全耗尽时的 loopback TCP 验收也已完成；data request 的 context 取消、remote pending waiter 收束和 close 后 response 丢弃已有确定性测试。仍未完成的是普通 `os.File` syscall 的强制中断、不可取消外部 callback 的更高层隔离，以及跨连接 close 顺序和 worker 退出的更完整测试。
 
 ### 2.9 Server 复用审计
 
@@ -518,7 +518,7 @@ SessionService.Write
 #### 控制与数据并行
 
 - [x] gateway client：阻塞 `ReadAt` handler，同时注入 `ConnHeartbeat`，验证 heartbeat handler 独立进入。
-- [ ] storer link：阻塞 `ReadAt` 或 `WriteAt` handler，同时注入 `LinkHeartbeat`，验证 heartbeat handler 独立进入。
+- [x] storer link：阻塞 `WriteAt` 提交回调，同时注入 `LinkHeartbeat`，验证 heartbeat handler 独立进入。
 - [x] gateway-storer：阻塞 storer notice 到 client 的转发写入，同时让 storer heartbeat response 到达，验证 `serveFrames` 仍能读取 response。
 - [ ] storer RW/RO：阻塞 RO `SessionDataChangedNotice` 写入，同时验证 RW `WriteAt` 的 heartbeat 不被该回调占用。
 - [ ] whole：阻塞本地 data changed notice 写入，同时验证发起写入的 client connection 仍可处理 heartbeat。

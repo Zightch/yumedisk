@@ -105,7 +105,10 @@ func (s *Service) ReadContext(ctx context.Context, sessionID uint64, offset uint
 	}
 
 	data := make([]byte, length)
-	if err := s.storage.ReadAt(offset, data); err != nil {
+	if err := s.storage.ReadAtContext(ctx, offset, data); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, mapStorageError(err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -137,7 +140,10 @@ func (s *Service) WriteContext(ctx context.Context, sessionID uint64, offset uin
 		return ErrOutOfRange
 	}
 
-	if err := s.storage.WriteAt(offset, data); err != nil {
+	if err := s.storage.WriteAtContext(ctx, offset, data); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return mapStorageError(err)
 	}
 	if s.writeCommittedHook != nil {
@@ -151,6 +157,8 @@ func (s *Service) WriteContext(ctx context.Context, sessionID uint64, offset uin
 
 func mapStorageError(err error) error {
 	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return err
 	case errors.Is(err, filestorage.ErrReadOnly):
 		return ErrReadOnly
 	case errors.Is(err, filestorage.ErrOutOfRange):

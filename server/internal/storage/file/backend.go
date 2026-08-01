@@ -1,12 +1,14 @@
 package filestorage
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 var (
@@ -27,6 +29,17 @@ type fileHandle interface {
 	ReadAt(p []byte, off int64) (n int, err error)
 	WriteAt(p []byte, off int64) (n int, err error)
 	Close() error
+}
+
+// contextReader and contextWriter are optional capabilities. Ordinary
+// os.File handles use the non-cancellable fallback; storage backends that can
+// interrupt their underlying operation may implement either capability.
+type contextReader interface {
+	ReadAtContext(ctx context.Context, p []byte, off int64) (n int, err error)
+}
+
+type contextWriter interface {
+	WriteAtContext(ctx context.Context, p []byte, off int64) (n int, err error)
 }
 
 func Open(path string, readOnly bool) (*Backend, error) {
@@ -89,6 +102,13 @@ func (b *Backend) Size() uint64 {
 }
 
 func (b *Backend) ReadAt(offset uint64, dst []byte) error {
+	return b.ReadAtContext(context.Background(), offset, dst)
+}
+
+func (b *Backend) ReadAtContext(ctx context.Context, offset uint64, dst []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(dst) == 0 {
 		return nil
 	}
@@ -96,14 +116,26 @@ func (b *Backend) ReadAt(offset uint64, dst []byte) error {
 		return err
 	}
 
-	b.mu.RLock()
+	if err := b.lockReadContext(ctx); err != nil {
+		return err
+	}
 	defer b.mu.RUnlock()
 
 	if b.file == nil {
 		return ErrIOFailed
 	}
 
-	n, err := b.file.ReadAt(dst, int64(offset))
+	reader, contextAware := b.file.(contextReader)
+	var n int
+	var err error
+	if contextAware {
+		n, err = reader.ReadAtContext(ctx, dst, int64(offset))
+	} else {
+		n, err = b.file.ReadAt(dst, int64(offset))
+	}
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return err
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		return fmt.Errorf("read raw storage: %w", err)
 	}
@@ -114,6 +146,13 @@ func (b *Backend) ReadAt(offset uint64, dst []byte) error {
 }
 
 func (b *Backend) WriteAt(offset uint64, src []byte) error {
+	return b.WriteAtContext(context.Background(), offset, src)
+}
+
+func (b *Backend) WriteAtContext(ctx context.Context, offset uint64, src []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(src) == 0 {
 		return nil
 	}
@@ -124,15 +163,33 @@ func (b *Backend) WriteAt(offset uint64, src []byte) error {
 		return err
 	}
 
-	b.mu.Lock()
+	if err := b.lockWriteContext(ctx); err != nil {
+		return err
+	}
 	defer b.mu.Unlock()
 
 	if b.file == nil {
 		return ErrIOFailed
 	}
 
-	n, err := b.file.WriteAt(src, int64(offset))
+	writer, contextAware := b.file.(contextWriter)
+	var n int
+	var err error
+	if contextAware {
+		n, err = writer.WriteAtContext(ctx, src, int64(offset))
+	} else {
+		n, err = b.file.WriteAt(src, int64(offset))
+	}
+	// A context-aware backend may report cancellation after committing the
+	// complete write. Treat that as committed; Service will run its commit hook
+	// and return the context error afterwards.
+	if n == len(src) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		err = nil
+	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		return fmt.Errorf("write raw storage: %w", err)
 	}
 	if n != len(src) {
@@ -150,6 +207,28 @@ func (b *Backend) checkRange(offset, length uint64) error {
 	}
 	if length > b.size-offset {
 		return ErrOutOfRange
+	}
+	return nil
+}
+
+func (b *Backend) lockReadContext(ctx context.Context) error {
+	for !b.mu.TryRLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+	return nil
+}
+
+func (b *Backend) lockWriteContext(ctx context.Context) error {
+	for !b.mu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
 	}
 	return nil
 }

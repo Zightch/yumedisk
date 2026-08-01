@@ -1,6 +1,8 @@
 package session
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -52,6 +54,68 @@ func TestReadAndWriteKeepSessionOpen(t *testing.T) {
 	}
 	if record.Connection != 1 {
 		t.Fatalf("unexpected session connection: %d", record.Connection)
+	}
+}
+
+func TestWriteContextRunsCommitHookBeforeReturningCancellation(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+	storagePath := filepath.Join(tempDir, "disk.img")
+	file, err := os.Create(storagePath)
+	if err != nil {
+		t.Fatalf("create storage file: %v", err)
+	}
+	if err := file.Truncate(4096); err != nil {
+		_ = file.Close()
+		t.Fatalf("truncate storage file: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("close storage file: %v", err)
+	}
+
+	storage, err := filestorage.Open(storagePath, false)
+	if err != nil {
+		t.Fatalf("open storage: %v", err)
+	}
+	t.Cleanup(func() { _ = storage.Close() })
+
+	service := NewService(NewExclusiveManager(), storage, Metadata{
+		DiskID:        "A1b2C3d4E5f6G7h8",
+		DiskSizeBytes: storage.Size(),
+		ReadOnly:      storage.ReadOnly(),
+	})
+	desc, err := service.Open(1)
+	if err != nil {
+		t.Fatalf("open session: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hookCalled := make(chan struct{})
+	service.SetWriteCommittedHook(func(record Record) {
+		if record.ID != desc.ID {
+			t.Errorf("commit hook received session %d, want %d", record.ID, desc.ID)
+		}
+		close(hookCalled)
+		cancel()
+	})
+
+	if err := service.WriteContext(ctx, desc.ID, 16, []byte("YUME")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation after committed write, got %v", err)
+	}
+	select {
+	case <-hookCalled:
+	default:
+		t.Fatal("write commit hook did not run before cancellation was returned")
+	}
+
+	updated, err := os.ReadFile(storagePath)
+	if err != nil {
+		t.Fatalf("read committed storage: %v", err)
+	}
+	if string(updated[16:20]) != "YUME" {
+		t.Fatalf("committed data mismatch: %q", string(updated[16:20]))
 	}
 }
 

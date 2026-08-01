@@ -1,6 +1,7 @@
 package filestorage
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -99,6 +100,91 @@ func TestBackendReadReadCanRunInParallel(t *testing.T) {
 
 	file.releaseReads(2)
 	wg.Wait()
+}
+
+func TestBackendReadAtContextCancelsContextAwareRead(t *testing.T) {
+	t.Parallel()
+
+	file := newBlockingTestFile()
+	backend := newTestBackend(file)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- backend.ReadAtContext(ctx, 0, make([]byte, 8))
+	}()
+	file.waitReadStarts(t, 1)
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context cancellation, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("context-aware read did not stop after cancellation")
+	}
+}
+
+func TestBackendWriteAtContextCancelsContextAwareWrite(t *testing.T) {
+	t.Parallel()
+
+	file := newBlockingTestFile()
+	backend := newTestBackend(file)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- backend.WriteAtContext(ctx, 0, []byte("ABCD"))
+	}()
+	file.waitWriteStarts(t, 1)
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context cancellation, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("context-aware write did not stop after cancellation")
+	}
+}
+
+func TestBackendWriteAtContextCancelsWhileWaitingForReadLock(t *testing.T) {
+	t.Parallel()
+
+	file := newBlockingTestFile()
+	backend := newTestBackend(file)
+
+	readDone := make(chan error, 1)
+	go func() {
+		readDone <- backend.ReadAt(0, make([]byte, 8))
+	}()
+	file.waitReadStarts(t, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- backend.WriteAtContext(ctx, 0, []byte("ABCD"))
+	}()
+	file.assertNoWriteStart(t)
+	cancel()
+
+	select {
+	case err := <-writeDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context cancellation while waiting for lock, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("context-aware write did not stop while waiting for lock")
+	}
+
+	file.releaseReads(1)
+	if err := <-readDone; err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
 }
 
 func TestBackendWriteBlocksWhileReadInProgress(t *testing.T) {
@@ -232,20 +318,38 @@ func newBlockingTestFile() *blockingTestFile {
 }
 
 func (f *blockingTestFile) ReadAt(dst []byte, _ int64) (int, error) {
+	return f.ReadAtContext(context.Background(), dst, 0)
+}
+
+func (f *blockingTestFile) ReadAtContext(ctx context.Context, dst []byte, _ int64) (int, error) {
 	current := atomic.AddInt32(&f.activeReads, 1)
 	f.updateMax(&f.maxConcurrentReads, current)
 	f.readStarted <- struct{}{}
-	<-f.readPermit
+	select {
+	case <-f.readPermit:
+	case <-ctx.Done():
+		atomic.AddInt32(&f.activeReads, -1)
+		return 0, ctx.Err()
+	}
 	atomic.AddInt32(&f.activeReads, -1)
 	clear(dst)
 	return len(dst), nil
 }
 
 func (f *blockingTestFile) WriteAt(src []byte, _ int64) (int, error) {
+	return f.WriteAtContext(context.Background(), src, 0)
+}
+
+func (f *blockingTestFile) WriteAtContext(ctx context.Context, src []byte, _ int64) (int, error) {
 	current := atomic.AddInt32(&f.activeWrites, 1)
 	f.updateMax(&f.maxConcurrentWrite, current)
 	f.writeStarted <- struct{}{}
-	<-f.writePermit
+	select {
+	case <-f.writePermit:
+	case <-ctx.Done():
+		atomic.AddInt32(&f.activeWrites, -1)
+		return 0, ctx.Err()
+	}
 	atomic.AddInt32(&f.activeWrites, -1)
 	return len(src), nil
 }
