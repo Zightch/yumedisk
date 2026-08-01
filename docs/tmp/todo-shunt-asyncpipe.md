@@ -555,7 +555,7 @@ SessionService.Write
 - [x] 持续产生 data 负载，同时在负载中周期性发送 heartbeat。
 - [x] 记录 heartbeat 从读入、处理、入 urgent queue 到 response 完成的分段延迟。
 - [x] 区分“单个当前 frame 正在发送”与“业务/队列/回调长期阻塞”两类情况。
-- [ ] 验证 watchdog 窗口内不因数据处理串行化而误判 connection 或 route 失效。
+- [x] 验证 watchdog 窗口内不因数据处理串行化而误判 connection 或 route 失效；accepted client connection 受控带宽测试已覆盖真实 bootstrap、writer 和 watchdog。
 
 ### 3.8 复用收敛与 whole 装配约束
 
