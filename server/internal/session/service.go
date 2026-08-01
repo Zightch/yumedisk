@@ -140,11 +140,11 @@ func (s *Service) WriteContext(ctx context.Context, sessionID uint64, offset uin
 	if err := s.storage.WriteAt(offset, data); err != nil {
 		return mapStorageError(err)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if s.writeCommittedHook != nil {
 		s.writeCommittedHook(record)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return nil
 }
