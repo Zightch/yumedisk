@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"yumedisk/server/internal/auth"
+	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/storer"
@@ -174,6 +175,253 @@ func TestGatewayAndStorerMinimalClosure(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("storer runtime did not stop in time")
+	}
+}
+
+func TestWholeAndGatewayClientContractParity(t *testing.T) {
+	t.Parallel()
+
+	claimCode, err := auth.GenerateClaimCode(64)
+	if err != nil {
+		t.Fatalf("generate claim code: %v", err)
+	}
+	material, err := auth.ParseClaimCode(claimCode)
+	if err != nil {
+		t.Fatalf("parse claim code: %v", err)
+	}
+
+	wholeRawPath := filepath.Join(t.TempDir(), "whole.raw")
+	if err := os.WriteFile(wholeRawPath, make([]byte, 4096), 0o644); err != nil {
+		t.Fatalf("write whole raw file: %v", err)
+	}
+	wholeAddr := reserveGatewayAddr(t)
+	wholeTLS, err := bootstrap.NewServerTLSRuntimeForTest(gatewayIntegrationTLSBundle.ServerConfig(false), 2*time.Second)
+	if err != nil {
+		t.Fatalf("create whole tls runtime: %v", err)
+	}
+	wholeRuntime, err := storer.NewRoleRuntimeForTest(config.StorerConfig{
+		Role:            config.StorerRoleWhole,
+		StorageFilePath: wholeRawPath,
+		ClaimCodeRW:     claimCode,
+		Whole:           config.StorerWholeConfig{ListenAddr: wholeAddr},
+		Storer:          config.StorerRemoteConfig{GatewayAddr: config.DefaultStorerGatewayAddr},
+	}, wholeTLS, nil)
+	if err != nil {
+		t.Fatalf("new whole runtime: %v", err)
+	}
+	t.Cleanup(func() { _ = wholeRuntime.Close() })
+
+	wholeCtx, wholeCancel := context.WithCancel(context.Background())
+	wholeDone := make(chan error, 1)
+	go func() { wholeDone <- wholeRuntime.Run(wholeCtx) }()
+	waitForGatewayAddr(t, wholeAddr)
+	wholeSnapshot := exerciseClientContract(t, wholeAddr, material)
+	wholeCancel()
+	awaitRuntimeStop(t, wholeDone, "whole runtime")
+
+	remoteRawPath := filepath.Join(t.TempDir(), "remote.raw")
+	if err := os.WriteFile(remoteRawPath, make([]byte, 4096), 0o644); err != nil {
+		t.Fatalf("write remote raw file: %v", err)
+	}
+	clientAddr := reserveGatewayAddr(t)
+	storerListenAddr := reserveGatewayAddr(t)
+	gatewayToken := "parity-gateway-token"
+	gatewayRuntime, storerTLS, err := newGatewayRuntimeForIntegration(t, config.GatewayConfig{
+		Client: config.GatewayClientConfig{ListenAddr: clientAddr},
+		Storer: config.GatewayStorerConfig{
+			ListenAddr:   storerListenAddr,
+			GatewayToken: gatewayToken,
+		},
+	})
+	if err != nil {
+		t.Fatalf("new gateway runtime: %v", err)
+	}
+	remoteRuntime, err := storer.NewRoleRuntimeForTest(config.StorerConfig{
+		Role:            config.StorerRoleStorer,
+		StorageFilePath: remoteRawPath,
+		ClaimCodeRW:     claimCode,
+		Whole:           config.StorerWholeConfig{ListenAddr: config.DefaultWholeListenAddr},
+		Storer: config.StorerRemoteConfig{
+			GatewayAddr:  storerListenAddr,
+			GatewayToken: gatewayToken,
+			TLSEnabled:   true,
+		},
+	}, nil, storerTLS)
+	if err != nil {
+		t.Fatalf("new remote storer runtime: %v", err)
+	}
+	t.Cleanup(func() { _ = remoteRuntime.Close() })
+
+	remoteCtx, remoteCancel := context.WithCancel(context.Background())
+	gatewayDone := make(chan error, 1)
+	remoteDone := make(chan error, 1)
+	go func() { gatewayDone <- gatewayRuntime.Run(remoteCtx) }()
+	waitForGatewayAddr(t, clientAddr)
+	waitForGatewayAddr(t, storerListenAddr)
+	go func() { remoteDone <- remoteRuntime.Run(remoteCtx) }()
+	remoteSnapshot := exerciseClientContract(t, clientAddr, material)
+	remoteCancel()
+	awaitRuntimeStop(t, gatewayDone, "gateway runtime")
+	awaitRuntimeStop(t, remoteDone, "remote storer runtime")
+
+	if wholeSnapshot.authStartUrgent != remoteSnapshot.authStartUrgent ||
+		wholeSnapshot.authFinishUrgent != remoteSnapshot.authFinishUrgent ||
+		wholeSnapshot.openUrgent != remoteSnapshot.openUrgent ||
+		wholeSnapshot.describeUrgent != remoteSnapshot.describeUrgent ||
+		wholeSnapshot.writeUrgent != remoteSnapshot.writeUrgent ||
+		wholeSnapshot.readUrgent != remoteSnapshot.readUrgent ||
+		wholeSnapshot.heartbeatUrgent != remoteSnapshot.heartbeatUrgent ||
+		wholeSnapshot.afterCloseUrgent != remoteSnapshot.afterCloseUrgent ||
+		wholeSnapshot.authStartStatus != remoteSnapshot.authStartStatus ||
+		wholeSnapshot.authFinishStatus != remoteSnapshot.authFinishStatus ||
+		wholeSnapshot.openStatus != remoteSnapshot.openStatus ||
+		wholeSnapshot.describeStatus != remoteSnapshot.describeStatus ||
+		wholeSnapshot.describeSize != remoteSnapshot.describeSize ||
+		wholeSnapshot.describeReadOnly != remoteSnapshot.describeReadOnly ||
+		wholeSnapshot.writeStatus != remoteSnapshot.writeStatus ||
+		wholeSnapshot.readStatus != remoteSnapshot.readStatus ||
+		wholeSnapshot.heartbeatStatus != remoteSnapshot.heartbeatStatus ||
+		wholeSnapshot.afterCloseStatus != remoteSnapshot.afterCloseStatus ||
+		!bytes.Equal(wholeSnapshot.readBody, remoteSnapshot.readBody) {
+		t.Fatalf("whole and gateway client contract diverged: whole=%+v remote=%+v", wholeSnapshot, remoteSnapshot)
+	}
+}
+
+type clientContractSnapshot struct {
+	authStartStatus  uint16
+	authFinishStatus uint16
+	openStatus       uint16
+	describeStatus   uint16
+	describeSize     uint64
+	describeReadOnly bool
+	writeStatus      uint16
+	readStatus       uint16
+	readBody         []byte
+	heartbeatStatus  uint16
+	afterCloseStatus uint16
+	authStartUrgent  bool
+	authFinishUrgent bool
+	openUrgent       bool
+	describeUrgent   bool
+	writeUrgent      bool
+	readUrgent       bool
+	heartbeatUrgent  bool
+	afterCloseUrgent bool
+}
+
+func exerciseClientContract(t *testing.T, address string, material auth.Material) clientContractSnapshot {
+	t.Helper()
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatalf("dial client endpoint %s: %v", address, err)
+	}
+	defer conn.Close()
+	conn = mustGatewayHello(t, conn)
+
+	snapshot := clientContractSnapshot{}
+	requestID := uint64(1)
+	startResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpAuthStart, requestID, 0, []byte(material.DiskID)))
+	startHeader := mustGatewayHeader(t, startResp)
+	snapshot.authStartStatus = startHeader.StatusCode
+	snapshot.authStartUrgent = transport.IsUrgentControlPayload(startResp)
+	startBody, err := proto.ParseAuthStartResponseBody(startResp[proto.HeaderSize:])
+	if err != nil {
+		t.Fatalf("parse parity auth start: %v", err)
+	}
+	requestID++
+	proof := auth.ComputeProof(material.AuthVerifier, startBody.Salt[:])
+	finishResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(
+		proto.OpAuthFinish,
+		requestID,
+		0,
+		proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, proof),
+	))
+	finishHeader := mustGatewayHeader(t, finishResp)
+	snapshot.authFinishStatus = finishHeader.StatusCode
+	snapshot.authFinishUrgent = transport.IsUrgentControlPayload(finishResp)
+	authID, err := proto.ParseAuthFinishResponseBody(finishResp[proto.HeaderSize:])
+	if err != nil {
+		t.Fatalf("parse parity auth finish: %v", err)
+	}
+	requestID++
+
+	deadline := time.Now().Add(3 * time.Second)
+	var openResp []byte
+	for {
+		openResp = mustGatewayRoundTrip(t, conn, buildGatewayRequest(
+			proto.OpSessionOpen,
+			requestID,
+			0,
+			proto.BuildSessionOpenRequestBody(authID),
+		))
+		openHeader := mustGatewayHeader(t, openResp)
+		if openHeader.StatusCode == proto.StatusOK {
+			snapshot.openStatus = openHeader.StatusCode
+			break
+		}
+		if openHeader.StatusCode != proto.StatusSessionUnavailable || time.Now().After(deadline) {
+			t.Fatalf("parity session open failed: %d", openHeader.StatusCode)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	snapshot.openUrgent = transport.IsUrgentControlPayload(openResp)
+	openHeader := mustGatewayHeader(t, openResp)
+	sessionID := openHeader.SessionID
+	requestID++
+
+	describeResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpSessionDescribe, requestID, sessionID, nil))
+	describeHeader := mustGatewayHeader(t, describeResp)
+	snapshot.describeStatus = describeHeader.StatusCode
+	snapshot.describeUrgent = transport.IsUrgentControlPayload(describeResp)
+	snapshot.describeSize, snapshot.describeReadOnly, _, err = proto.ParseSessionDescribeResponseBody(describeResp[proto.HeaderSize:])
+	if err != nil {
+		t.Fatalf("parse parity describe: %v", err)
+	}
+	requestID++
+
+	writePayload := append(proto.BuildReadWriteBody(16, 4), []byte("SYNC")...)
+	writeResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpWriteAt, requestID, sessionID, writePayload))
+	writeHeader := mustGatewayHeader(t, writeResp)
+	snapshot.writeStatus = writeHeader.StatusCode
+	snapshot.writeUrgent = transport.IsUrgentControlPayload(writeResp)
+	requestID++
+
+	readResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpReadAt, requestID, sessionID, proto.BuildReadBody(16, 4)))
+	readHeader := mustGatewayHeader(t, readResp)
+	snapshot.readStatus = readHeader.StatusCode
+	snapshot.readUrgent = transport.IsUrgentControlPayload(readResp)
+	snapshot.readBody = append([]byte(nil), readResp[proto.HeaderSize:]...)
+	requestID++
+
+	heartbeatResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpConnHeartbeat, requestID, 0, nil))
+	heartbeatHeader := mustGatewayHeader(t, heartbeatResp)
+	snapshot.heartbeatStatus = heartbeatHeader.StatusCode
+	snapshot.heartbeatUrgent = transport.IsUrgentControlPayload(heartbeatResp)
+	requestID++
+
+	if err := transport.WriteFrame(conn, buildGatewayNotice(
+		proto.OpSessionCloseNotice,
+		sessionID,
+		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
+	)); err != nil {
+		t.Fatalf("write parity close notice: %v", err)
+	}
+	afterCloseResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpReadAt, requestID, sessionID, proto.BuildReadBody(0, 1)))
+	afterCloseHeader := mustGatewayHeader(t, afterCloseResp)
+	snapshot.afterCloseStatus = afterCloseHeader.StatusCode
+	snapshot.afterCloseUrgent = transport.IsUrgentControlPayload(afterCloseResp)
+	return snapshot
+}
+
+func awaitRuntimeStop(t *testing.T, done <-chan error, name string) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("%s exited with error: %v", name, err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s did not stop in time", name)
 	}
 }
 
