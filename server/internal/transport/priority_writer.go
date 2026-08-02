@@ -32,6 +32,13 @@ type writeRequest struct {
 	enqueuedAt time.Time
 }
 
+type currentWrite struct {
+	priority   writePriority
+	payloadLen int
+	written    int
+	startedAt  time.Time
+}
+
 type PriorityWriter struct {
 	conn         net.Conn
 	writeTimeout time.Duration
@@ -44,6 +51,7 @@ type PriorityWriter struct {
 	urgent            []*writeRequest
 	normal            []*writeRequest
 	urgentSinceNormal int
+	current           *currentWrite
 	closed            bool
 }
 
@@ -70,6 +78,32 @@ func (w *PriorityWriter) Done() <-chan struct{} {
 
 func (w *PriorityWriter) metricsSnapshot() priorityWriterMetricsSnapshot {
 	return w.metrics.snapshot()
+}
+
+func (w *PriorityWriter) DebugSnapshot() PriorityWriterDebugSnapshot {
+	now := time.Now()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	snapshot := PriorityWriterDebugSnapshot{
+		HeartbeatQueueLen:      len(w.heartbeat),
+		UrgentQueueLen:         len(w.urgent),
+		NormalQueueLen:         len(w.normal),
+		HeartbeatOldestAge:     oldestWriteAge(w.heartbeat, now),
+		UrgentOldestAge:        oldestWriteAge(w.urgent, now),
+		NormalOldestAge:        oldestWriteAge(w.normal, now),
+		UrgentWritesStarted:    w.metrics.urgentWritesStarted.Load(),
+		UrgentWritesCompleted:  w.metrics.urgentWritesCompleted.Load(),
+		UrgentQueueWaitMax:     time.Duration(w.metrics.urgentQueueWaitMax.Load()),
+		UrgentWriteDurationMax: time.Duration(w.metrics.urgentWriteDurationMax.Load()),
+	}
+	if w.current != nil {
+		snapshot.CurrentPriority = writePriorityName(w.current.priority)
+		snapshot.CurrentPayloadBytes = w.current.payloadLen
+		snapshot.CurrentWrittenBytes = w.current.written
+		snapshot.CurrentFrameAge = now.Sub(w.current.startedAt)
+	}
+	return snapshot
 }
 
 func (w *PriorityWriter) WritePayload(payload []byte) error {
@@ -264,6 +298,13 @@ func (w *PriorityWriter) run() {
 		}
 		isUrgent := request.priority != priorityNormal
 		writeStartedAt := time.Now()
+		w.mu.Lock()
+		w.current = &currentWrite{
+			priority:   request.priority,
+			payloadLen: len(request.payload),
+			startedAt:  writeStartedAt,
+		}
+		w.mu.Unlock()
 		if isUrgent {
 			w.metrics.urgentWritesStarted.Add(1)
 			atomicMaxDuration(&w.metrics.urgentQueueWaitMax, writeStartedAt.Sub(request.enqueuedAt))
@@ -275,13 +316,22 @@ func (w *PriorityWriter) run() {
 				return
 			}
 		}
-		err := WriteFrame(w.conn, request.payload)
+		err := writeFrameWithProgress(w.conn, request.payload, func(written int) {
+			w.mu.Lock()
+			if w.current != nil {
+				w.current.written += written
+			}
+			w.mu.Unlock()
+		})
 		if w.writeTimeout > 0 {
 			if clearErr := w.conn.SetWriteDeadline(time.Time{}); err == nil {
 				err = clearErr
 			}
 		}
 		if err != nil {
+			w.mu.Lock()
+			w.current = nil
+			w.mu.Unlock()
 			w.failPending()
 			_ = w.conn.Close()
 			return
@@ -290,6 +340,27 @@ func (w *PriorityWriter) run() {
 			w.metrics.urgentWritesCompleted.Add(1)
 			atomicMaxDuration(&w.metrics.urgentWriteDurationMax, time.Now().Sub(writeStartedAt))
 		}
+		w.mu.Lock()
+		w.current = nil
+		w.mu.Unlock()
+	}
+}
+
+func oldestWriteAge(queue []*writeRequest, now time.Time) time.Duration {
+	if len(queue) == 0 {
+		return 0
+	}
+	return now.Sub(queue[0].enqueuedAt)
+}
+
+func writePriorityName(priority writePriority) string {
+	switch priority {
+	case priorityHeartbeat:
+		return "heartbeat"
+	case priorityUrgent:
+		return "urgent"
+	default:
+		return "normal"
 	}
 }
 

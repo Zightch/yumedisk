@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"net"
 	"sync"
 	"time"
@@ -144,10 +146,16 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 		<-done
 		return nil
 	case err := <-watchdogErr:
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Printf("drop-debug role=server side=storer-link connection=%d reason=%q watchdog=%+v runtime=%+v", connectionID, err, watchdog.DebugSnapshot(), runtime.DebugSnapshot())
+		}
 		_ = runtime.Close()
 		<-done
 		return err
 	case err := <-done:
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Printf("drop-debug role=server side=storer-link connection=%d reason=%q runtime=%+v", connectionID, err, runtime.DebugSnapshot())
+		}
 		return err
 	}
 }

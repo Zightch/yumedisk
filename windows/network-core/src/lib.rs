@@ -45,7 +45,8 @@ pub mod protocol {
 
 pub mod transport {
     pub use crate::transport_client::{
-        MAX_FRAME_PAYLOAD_BYTES, TransportEndpoint, TransportError, read_frame_into, write_frame,
+        MAX_FRAME_PAYLOAD_BYTES, TransportDebugSnapshot, TransportEndpoint, TransportError,
+        read_frame_into, write_frame,
     };
 }
 

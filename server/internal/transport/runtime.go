@@ -61,6 +61,7 @@ type Runtime struct {
 	mu       sync.RWMutex
 	writer   *PriorityWriter
 	metrics  *runtimeMetrics
+	debug    *runtimeDebugState
 	done     chan struct{}
 	stopOnce sync.Once
 	errMu    sync.Mutex
@@ -98,6 +99,7 @@ func NewRuntimeWithProfile(
 		cancel:        cancel,
 		writer:        NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
 		metrics:       &runtimeMetrics{},
+		debug:         newRuntimeDebugState(),
 		done:          make(chan struct{}),
 		closeBarriers: make(map[uint64]*sessionCloseState),
 	}
@@ -105,6 +107,39 @@ func NewRuntimeWithProfile(
 
 func (r *Runtime) Metrics() RuntimeMetricsSnapshot {
 	return r.metrics.snapshot(r.writer.metricsSnapshot())
+}
+
+func (r *Runtime) DebugSnapshot() RuntimeDebugSnapshot {
+	now := time.Now()
+	fields := r.debug.snapshot(now)
+	return RuntimeDebugSnapshot{
+		CapturedAt:              now,
+		ReaderPhase:             fields.ReaderPhase,
+		ReaderPhaseAge:          fields.ReaderPhaseAge,
+		HeartbeatQueueLen:       fields.HeartbeatQueueLen,
+		LifecycleQueueLen:       fields.LifecycleQueueLen,
+		DataIngressQueueLen:     fields.DataIngressQueueLen,
+		DataIngressQueueCap:     fields.DataIngressQueueCap,
+		DataSlotsUsed:           fields.DataSlotsUsed,
+		DataSlotsCap:            fields.DataSlotsCap,
+		DataPending:             fields.DataPending,
+		DataActive:              fields.DataActive,
+		DataOldestPendingAge:    fields.DataOldestPendingAge,
+		DataOldestActiveAge:     fields.DataOldestActiveAge,
+		DataOldestPendingOpCode: fields.DataOldestPendingOpCode,
+		DataOldestPendingID:     fields.DataOldestPendingID,
+		DataOldestPendingOffset: fields.DataOldestPendingOffset,
+		DataOldestPendingLength: fields.DataOldestPendingLength,
+		DataOldestActiveOpCode:  fields.DataOldestActiveOpCode,
+		DataOldestActiveID:      fields.DataOldestActiveID,
+		DataOldestActiveOffset:  fields.DataOldestActiveOffset,
+		DataOldestActiveLength:  fields.DataOldestActiveLength,
+		CurrentControlOpCode:    fields.CurrentControlOpCode,
+		CurrentControlRequestID: fields.CurrentControlRequestID,
+		CurrentControlAge:       fields.CurrentControlAge,
+		Writer:                  r.writer.DebugSnapshot(),
+		Metrics:                 r.Metrics(),
+	}
 }
 
 func (r *Runtime) Run() error {
@@ -123,8 +158,11 @@ func (r *Runtime) Run() error {
 	go r.runDataWorker(dataWorkerTwo, dataCompletions)
 
 	buffer := make([]byte, MaxPayloadSize)
+	r.debug.setDataSlots(0, dataPipelineCapacity)
+	r.debug.setQueues(0, 0, 0, dataPipelineCapacity)
 
 	for {
+		r.debug.setReaderPhase("read_socket")
 		conn := r.currentConn()
 		if conn == nil {
 			return nil
@@ -171,18 +209,25 @@ func (r *Runtime) Run() error {
 			target = lifecycle
 		}
 		if lane == FrameLaneData {
+			r.debug.setReaderPhase("wait_data_slot")
 			select {
 			case dataSlots <- struct{}{}:
+				r.debug.setDataSlots(len(dataSlots), cap(dataSlots))
 			case <-r.done:
 				return r.terminalError()
 			}
+			debugID := r.debug.admitData(classified.Frame)
 			select {
 			case data <- dataIngress{
 				frame:               classified.Frame,
+				debugID:             debugID,
 				admittedBeforeClose: !r.sessionCloseStarted(classified.Frame.Header.SessionID),
 			}:
+				r.debug.setQueues(len(heartbeats), len(lifecycle), len(data), cap(data))
 			case <-r.done:
+				r.debug.finishData(debugID)
 				<-dataSlots
+				r.debug.setDataSlots(len(dataSlots), cap(dataSlots))
 				return r.terminalError()
 			}
 			continue
@@ -190,8 +235,10 @@ func (r *Runtime) Run() error {
 
 		r.metrics.observeControlRead()
 		control := controlFrame{frame: classified.Frame, readAt: time.Now()}
+		r.debug.setReaderPhase("wait_control_lane")
 		select {
 		case target <- control:
+			r.debug.setQueues(len(heartbeats), len(lifecycle), len(data), cap(data))
 		case <-r.done:
 			return r.terminalError()
 		}
@@ -205,6 +252,7 @@ type controlFrame struct {
 
 type dataIngress struct {
 	frame               Frame
+	debugID             uint64
 	admittedBeforeClose bool
 }
 
@@ -258,8 +306,11 @@ func (r *Runtime) runLane(payloads <-chan controlFrame) {
 		case <-r.done:
 			return
 		case frame := <-payloads:
+			r.debug.setControlQueueLen(len(payloads), false)
+			r.debug.setCurrentControl(frame)
 			r.metrics.observeControlHandlerStart(frame.readAt, time.Now())
 			response, err := r.handleFrame(frame.frame)
+			r.debug.clearCurrentControl()
 			if err != nil {
 				r.stop(err)
 				return
@@ -284,9 +335,12 @@ func (r *Runtime) runLifecycleLane(payloads <-chan controlFrame) {
 		case <-r.done:
 			return
 		case frame := <-payloads:
+			r.debug.setControlQueueLen(len(payloads), true)
+			r.debug.setCurrentControl(frame)
 			r.metrics.observeControlHandlerStart(frame.readAt, time.Now())
 			sessionID, isClose := frame.frame.Header.SessionID, frame.frame.Header.OpCode == proto.OpSessionCloseNotice && frame.frame.Header.Flags == proto.FlagNotice
 			response, err := r.handleFrame(frame.frame)
+			r.debug.clearCurrentControl()
 			if err != nil {
 				r.stop(err)
 				return
@@ -312,6 +366,7 @@ type dataTask struct {
 	sessionID           uint64
 	opCode              uint8
 	workerID            uint8
+	debugID             uint64
 	admittedBeforeClose bool
 }
 
@@ -349,8 +404,10 @@ func (r *Runtime) runDataScheduler(
 				frame:               ingress.frame,
 				sessionID:           header.SessionID,
 				opCode:              header.OpCode,
+				debugID:             ingress.debugID,
 				admittedBeforeClose: ingress.admittedBeforeClose,
 			})
+			r.debug.setDataIngress(len(payloads), cap(payloads))
 		case task := <-completions:
 			switch task.workerID {
 			case 1:
@@ -375,6 +432,7 @@ func (r *Runtime) runDataScheduler(
 			}
 			select {
 			case <-slots:
+				r.debug.setDataSlots(len(slots), cap(slots))
 			default:
 				r.stop(errors.New("data scheduler slot accounting mismatch"))
 				return
@@ -422,6 +480,7 @@ func (r *Runtime) dispatchDataTask(
 		}
 
 		queue.pending = queue.pending[1:]
+		r.debug.startData(task.debugID)
 		if task.opCode == proto.OpReadAt {
 			queue.activeReads++
 		} else {
@@ -462,6 +521,7 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 			}
 			select {
 			case completions <- task:
+				r.debug.finishData(task.debugID)
 			case <-r.done:
 				return
 			}
@@ -596,6 +656,10 @@ func ReadFrameInto(r io.Reader, buffer []byte) ([]byte, error) {
 }
 
 func WriteFrame(w io.Writer, payload []byte) error {
+	return writeFrameWithProgress(w, payload, nil)
+}
+
+func writeFrameWithProgress(w io.Writer, payload []byte, progress func(int)) error {
 	if len(payload) < MinPayloadSize || len(payload) > MaxPayloadSize {
 		return fmt.Errorf("%w: %d", ErrPayloadOutOfRange, len(payload))
 	}
@@ -603,22 +667,29 @@ func WriteFrame(w io.Writer, payload []byte) error {
 	var header [2]byte
 	binary.BigEndian.PutUint16(header[:], uint16(len(payload)-1))
 
-	if err := writeFull(w, header[:]); err != nil {
+	if err := writeFullWithProgress(w, header[:], progress); err != nil {
 		return err
 	}
-	if err := writeFull(w, payload); err != nil {
+	if err := writeFullWithProgress(w, payload, progress); err != nil {
 		return err
 	}
 	return nil
 }
 
 func writeFull(w io.Writer, data []byte) error {
+	return writeFullWithProgress(w, data, nil)
+}
+
+func writeFullWithProgress(w io.Writer, data []byte, progress func(int)) error {
 	for len(data) > 0 {
 		written, err := w.Write(data)
 		if written < 0 || written > len(data) {
 			return fmt.Errorf("invalid write count %d", written)
 		}
 		data = data[written:]
+		if progress != nil && written > 0 {
+			progress(written)
+		}
 		if err != nil {
 			return err
 		}

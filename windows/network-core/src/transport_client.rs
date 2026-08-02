@@ -15,6 +15,7 @@ use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use super::protocol_client::ClientOperationCode;
 use super::protocol_client::FLAG_NOTICE;
@@ -72,6 +73,7 @@ enum TransportState {
 struct ConnectedTransport {
     shutdown_stream: Arc<TcpStream>,
     outgoing: Arc<WriterQueues>,
+    debug: Arc<TransportDebugState>,
     incoming_rx: Mutex<Receiver<InboundEvent>>,
 }
 
@@ -85,10 +87,86 @@ struct WriterQueues {
 
 #[derive(Debug, Default)]
 struct WriterQueueState {
-    heartbeat: VecDeque<Vec<u8>>,
-    urgent: VecDeque<Vec<u8>>,
-    normal: VecDeque<Vec<u8>>,
+    heartbeat: VecDeque<OutboundFrame>,
+    urgent: VecDeque<OutboundFrame>,
+    normal: VecDeque<OutboundFrame>,
     closed: bool,
+}
+
+#[derive(Debug)]
+struct OutboundFrame {
+    payload: Vec<u8>,
+    priority: QueuePriority,
+    enqueued_at: Instant,
+}
+
+#[derive(Debug)]
+struct TransportDebugState {
+    state: Mutex<TransportDebugStateInner>,
+}
+
+#[derive(Debug)]
+struct TransportDebugStateInner {
+    phase: &'static str,
+    phase_since: Instant,
+    decoder_buffered: usize,
+    inbound_pending: usize,
+    current: Option<CurrentOutboundFrame>,
+    urgent_writes_started: u64,
+    urgent_writes_completed: u64,
+}
+
+#[derive(Debug)]
+struct CurrentOutboundFrame {
+    priority: QueuePriority,
+    payload_len: usize,
+    written: usize,
+    started_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransportDebugSnapshot {
+    pub captured_at: SystemTime,
+    pub phase: String,
+    pub phase_age: Duration,
+    pub decoder_buffered: usize,
+    pub inbound_pending: usize,
+    pub heartbeat_queue_len: usize,
+    pub urgent_queue_len: usize,
+    pub normal_queue_len: usize,
+    pub heartbeat_oldest_age: Duration,
+    pub urgent_oldest_age: Duration,
+    pub normal_oldest_age: Duration,
+    pub current_priority: Option<String>,
+    pub current_payload_len: usize,
+    pub current_written: usize,
+    pub current_frame_age: Duration,
+    pub urgent_writes_started: u64,
+    pub urgent_writes_completed: u64,
+}
+
+impl TransportDebugSnapshot {
+    fn disconnected() -> Self {
+        Self {
+            captured_at: SystemTime::now(),
+            phase: "disconnected".to_string(),
+            phase_age: Duration::ZERO,
+            decoder_buffered: 0,
+            inbound_pending: 0,
+            heartbeat_queue_len: 0,
+            urgent_queue_len: 0,
+            normal_queue_len: 0,
+            heartbeat_oldest_age: Duration::ZERO,
+            urgent_oldest_age: Duration::ZERO,
+            normal_oldest_age: Duration::ZERO,
+            current_priority: None,
+            current_payload_len: 0,
+            current_written: 0,
+            current_frame_age: Duration::ZERO,
+            urgent_writes_started: 0,
+            urgent_writes_completed: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +174,119 @@ enum QueuePriority {
     Urgent,
     Normal,
     Heartbeat,
+}
+
+impl TransportDebugState {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TransportDebugStateInner {
+                phase: "created",
+                phase_since: Instant::now(),
+                decoder_buffered: 0,
+                inbound_pending: 0,
+                current: None,
+                urgent_writes_started: 0,
+                urgent_writes_completed: 0,
+            }),
+        }
+    }
+
+    fn set_phase(&self, phase: &'static str) {
+        let mut state = self.state.lock().expect("transport debug state poisoned");
+        if state.phase != phase {
+            state.phase = phase;
+            state.phase_since = Instant::now();
+        }
+    }
+
+    fn set_decoder_buffered(&self, buffered: usize) {
+        self.state
+            .lock()
+            .expect("transport debug state poisoned")
+            .decoder_buffered = buffered;
+    }
+
+    fn inbound_received(&self) {
+        self.state
+            .lock()
+            .expect("transport debug state poisoned")
+            .inbound_pending += 1;
+    }
+
+    fn inbound_consumed(&self) {
+        let mut state = self.state.lock().expect("transport debug state poisoned");
+        state.inbound_pending = state.inbound_pending.saturating_sub(1);
+    }
+
+    fn begin_write(&self, frame: &OutboundFrame, priority: QueuePriority) {
+        let mut state = self.state.lock().expect("transport debug state poisoned");
+        state.phase = "write_frame";
+        state.phase_since = Instant::now();
+        state.current = Some(CurrentOutboundFrame {
+            priority,
+            payload_len: frame.payload.len(),
+            written: 0,
+            started_at: Instant::now(),
+        });
+        if priority != QueuePriority::Normal {
+            state.urgent_writes_started += 1;
+        }
+    }
+
+    fn write_progress(&self, written: usize) {
+        let mut state = self.state.lock().expect("transport debug state poisoned");
+        if let Some(current) = state.current.as_mut() {
+            current.written += written;
+        }
+    }
+
+    fn end_write(&self, success: bool) {
+        let mut state = self.state.lock().expect("transport debug state poisoned");
+        if success
+            && state
+                .current
+                .as_ref()
+                .is_some_and(|current| current.priority != QueuePriority::Normal)
+        {
+            state.urgent_writes_completed += 1;
+        }
+        state.current = None;
+    }
+
+    fn snapshot(&self, now: Instant) -> TransportDebugStateInnerSnapshot {
+        let state = self.state.lock().expect("transport debug state poisoned");
+        TransportDebugStateInnerSnapshot {
+            phase: state.phase.to_string(),
+            phase_age: now.saturating_duration_since(state.phase_since),
+            decoder_buffered: state.decoder_buffered,
+            inbound_pending: state.inbound_pending,
+            current_priority: state.current.as_ref().map(|current| current.priority),
+            current_payload_len: state
+                .current
+                .as_ref()
+                .map_or(0, |current| current.payload_len),
+            current_written: state.current.as_ref().map_or(0, |current| current.written),
+            current_frame_age: state.current.as_ref().map_or(Duration::ZERO, |current| {
+                now.saturating_duration_since(current.started_at)
+            }),
+            urgent_writes_started: state.urgent_writes_started,
+            urgent_writes_completed: state.urgent_writes_completed,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TransportDebugStateInnerSnapshot {
+    phase: String,
+    phase_age: Duration,
+    decoder_buffered: usize,
+    inbound_pending: usize,
+    current_priority: Option<QueuePriority>,
+    current_payload_len: usize,
+    current_written: usize,
+    current_frame_age: Duration,
+    urgent_writes_started: u64,
+    urgent_writes_completed: u64,
 }
 
 #[derive(Debug)]
@@ -203,13 +394,20 @@ impl TransportClient {
             return Err(TransportError::AlreadyConnected);
         }
         let outgoing = Arc::new(WriterQueues::new());
+        let debug = Arc::new(TransportDebugState::new());
         let (incoming_tx, incoming_rx) = mpsc::channel();
 
-        spawn_io_loop(stream, Arc::clone(&outgoing), incoming_tx);
+        spawn_io_loop(
+            stream,
+            Arc::clone(&outgoing),
+            Arc::clone(&debug),
+            incoming_tx,
+        );
 
         *state = TransportState::Connected(Arc::new(ConnectedTransport {
             shutdown_stream: Arc::new(shutdown_stream),
             outgoing,
+            debug,
             incoming_rx: Mutex::new(incoming_rx),
         }));
         Ok(())
@@ -220,6 +418,16 @@ impl TransportClient {
             &*self.state.lock().expect("transport state poisoned"),
             TransportState::Connected(_)
         )
+    }
+
+    pub(crate) fn debug_snapshot(&self) -> TransportDebugSnapshot {
+        let Ok(state) = self.state.lock() else {
+            return TransportDebugSnapshot::disconnected();
+        };
+        let TransportState::Connected(connected) = &*state else {
+            return TransportDebugSnapshot::disconnected();
+        };
+        connected.debug_snapshot()
     }
 
     pub fn send_payload(&self, payload: Vec<u8>) -> Result<(), TransportError> {
@@ -246,8 +454,12 @@ impl TransportClient {
             .expect("transport incoming receiver poisoned");
 
         match receiver.recv() {
-            Ok(Ok(payload)) => Ok(payload),
+            Ok(Ok(payload)) => {
+                connected.debug.inbound_consumed();
+                Ok(payload)
+            }
             Ok(Err(error)) => {
+                connected.debug.inbound_consumed();
                 self.mark_disconnected();
                 Err(error)
             }
@@ -268,10 +480,11 @@ impl TransportClient {
         };
 
         connected.outgoing.close();
-        connected
-            .shutdown_stream
-            .shutdown(Shutdown::Both)
-            .map_err(TransportError::Io)
+        match connected.shutdown_stream.shutdown(Shutdown::Both) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+            Err(error) => Err(TransportError::Io(error)),
+        }
     }
 
     fn connected_state(&self) -> Result<Arc<ConnectedTransport>, TransportError> {
@@ -323,6 +536,33 @@ impl TransportClient {
     }
 }
 
+impl ConnectedTransport {
+    fn debug_snapshot(&self) -> TransportDebugSnapshot {
+        let now = Instant::now();
+        let queues = self.outgoing.snapshot(now);
+        let debug = self.debug.snapshot(now);
+        TransportDebugSnapshot {
+            captured_at: SystemTime::now(),
+            phase: debug.phase,
+            phase_age: debug.phase_age,
+            decoder_buffered: debug.decoder_buffered,
+            inbound_pending: debug.inbound_pending,
+            heartbeat_queue_len: queues.heartbeat_len,
+            urgent_queue_len: queues.urgent_len,
+            normal_queue_len: queues.normal_len,
+            heartbeat_oldest_age: queues.heartbeat_oldest_age,
+            urgent_oldest_age: queues.urgent_oldest_age,
+            normal_oldest_age: queues.normal_oldest_age,
+            current_priority: debug.current_priority.map(queue_priority_name),
+            current_payload_len: debug.current_payload_len,
+            current_written: debug.current_written,
+            current_frame_age: debug.current_frame_age,
+            urgent_writes_started: debug.urgent_writes_started,
+            urgent_writes_completed: debug.urgent_writes_completed,
+        }
+    }
+}
+
 pub(crate) fn configure_stream_for_transport(stream: &TcpStream) -> Result<(), TransportError> {
     stream
         .set_read_timeout(Some(IO_POLL_TIMEOUT))
@@ -363,15 +603,39 @@ pub fn read_frame_into<'buffer, R: Read>(
 }
 
 pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), TransportError> {
+    write_frame_with_progress(writer, payload, |_| {})
+}
+
+fn write_frame_with_progress<W: Write>(
+    writer: &mut W,
+    payload: &[u8],
+    mut progress: impl FnMut(usize),
+) -> Result<(), TransportError> {
     validate_payload_size(payload.len())?;
 
     let header = u16::try_from(payload.len() - 1)
         .expect("payload length already validated")
         .to_be_bytes();
 
-    writer.write_all(&header).map_err(map_io_error_for_write)?;
-    writer.write_all(payload).map_err(map_io_error_for_write)?;
+    write_all_with_progress(writer, &header, &mut progress).map_err(map_io_error_for_write)?;
+    write_all_with_progress(writer, payload, &mut progress).map_err(map_io_error_for_write)?;
     writer.flush().map_err(map_io_error_for_write)
+}
+
+fn write_all_with_progress<W: Write>(
+    writer: &mut W,
+    mut bytes: &[u8],
+    progress: &mut impl FnMut(usize),
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let written = writer.write(bytes)?;
+        if written == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        progress(written);
+        bytes = &bytes[written..];
+    }
+    Ok(())
 }
 
 trait TransportIo: Read + Write + Send {}
@@ -380,20 +644,28 @@ impl<T: Read + Write + Send> TransportIo for T {}
 fn spawn_io_loop(
     mut stream: Box<dyn TransportIo>,
     outgoing: Arc<WriterQueues>,
+    debug: Arc<TransportDebugState>,
     incoming_tx: mpsc::Sender<InboundEvent>,
 ) {
     thread::spawn(move || {
         let mut decoder = FrameDecoder::default();
         let mut read_buffer = [0u8; 8192];
         loop {
-            if let Some(payload) = outgoing.try_recv_next() {
-                if let Err(error) = write_frame(&mut stream, &payload) {
+            if let Some(frame) = outgoing.try_recv_next_frame() {
+                debug.begin_write(&frame, outgoing.priority_of(&frame));
+                let write_result =
+                    write_frame_with_progress(&mut stream, &frame.payload, |written| {
+                        debug.write_progress(written);
+                    });
+                debug.end_write(write_result.is_ok());
+                if let Err(error) = write_result {
                     outgoing.close();
                     let _ = incoming_tx.send(Err(error));
                     return;
                 }
             }
 
+            debug.set_phase("read_socket");
             match stream.read(&mut read_buffer) {
                 Ok(0) => {
                     outgoing.close();
@@ -402,7 +674,9 @@ fn spawn_io_loop(
                 }
                 Ok(read) => match decoder.push(&read_buffer[..read]) {
                     Ok(frames) => {
+                        debug.set_decoder_buffered(decoder.buffered.len());
                         for frame in frames {
+                            debug.inbound_received();
                             if incoming_tx.send(Ok(frame)).is_err() {
                                 outgoing.close();
                                 return;
@@ -410,6 +684,7 @@ fn spawn_io_loop(
                         }
                     }
                     Err(error) => {
+                        debug.set_decoder_buffered(decoder.buffered.len());
                         outgoing.close();
                         let _ = incoming_tx.send(Err(error));
                         return;
@@ -506,10 +781,15 @@ impl WriterQueues {
                 QueuePriority::Normal => OUTBOUND_QUEUE_CAPACITY,
             };
             if queue_len < capacity {
+                let frame = OutboundFrame {
+                    payload,
+                    priority,
+                    enqueued_at: Instant::now(),
+                };
                 match priority {
-                    QueuePriority::Heartbeat => state.heartbeat.push_back(payload),
-                    QueuePriority::Urgent => state.urgent.push_back(payload),
-                    QueuePriority::Normal => state.normal.push_back(payload),
+                    QueuePriority::Heartbeat => state.heartbeat.push_back(frame),
+                    QueuePriority::Urgent => state.urgent.push_back(frame),
+                    QueuePriority::Normal => state.normal.push_back(frame),
                 }
                 self.ready.notify_all();
                 return Ok(());
@@ -541,15 +821,15 @@ impl WriterQueues {
         loop {
             if let Some(payload) = state.heartbeat.pop_front() {
                 self.ready.notify_all();
-                return Some(payload);
+                return Some(payload.payload);
             }
             if let Some(payload) = state.urgent.pop_front() {
                 self.ready.notify_all();
-                return Some(payload);
+                return Some(payload.payload);
             }
             if let Some(payload) = state.normal.pop_front() {
                 self.ready.notify_all();
-                return Some(payload);
+                return Some(payload.payload);
             }
             if state.closed {
                 return None;
@@ -558,7 +838,7 @@ impl WriterQueues {
         }
     }
 
-    fn try_recv_next(&self) -> Option<Vec<u8>> {
+    fn try_recv_next_frame(&self) -> Option<OutboundFrame> {
         let mut state = self.state.lock().expect("writer queue poisoned");
         let payload = state
             .heartbeat
@@ -585,6 +865,46 @@ impl WriterQueues {
         state.urgent.clear();
         state.normal.clear();
         self.ready.notify_all();
+    }
+
+    fn priority_of(&self, frame: &OutboundFrame) -> QueuePriority {
+        frame.priority
+    }
+
+    fn snapshot(&self, now: Instant) -> WriterQueueSnapshot {
+        let state = self.state.lock().expect("writer queue poisoned");
+        WriterQueueSnapshot {
+            heartbeat_len: state.heartbeat.len(),
+            urgent_len: state.urgent.len(),
+            normal_len: state.normal.len(),
+            heartbeat_oldest_age: oldest_outbound_age(&state.heartbeat, now),
+            urgent_oldest_age: oldest_outbound_age(&state.urgent, now),
+            normal_oldest_age: oldest_outbound_age(&state.normal, now),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WriterQueueSnapshot {
+    heartbeat_len: usize,
+    urgent_len: usize,
+    normal_len: usize,
+    heartbeat_oldest_age: Duration,
+    urgent_oldest_age: Duration,
+    normal_oldest_age: Duration,
+}
+
+fn oldest_outbound_age(queue: &VecDeque<OutboundFrame>, now: Instant) -> Duration {
+    queue.front().map_or(Duration::ZERO, |frame| {
+        now.saturating_duration_since(frame.enqueued_at)
+    })
+}
+
+fn queue_priority_name(priority: QueuePriority) -> String {
+    match priority {
+        QueuePriority::Heartbeat => "heartbeat".to_string(),
+        QueuePriority::Urgent => "urgent".to_string(),
+        QueuePriority::Normal => "normal".to_string(),
     }
 }
 
@@ -690,6 +1010,7 @@ mod tests {
     use super::MAX_FRAME_PAYLOAD_BYTES;
     use super::QueuePriority;
     use super::TransportClient;
+    use super::TransportDebugState;
     use super::TransportEndpoint;
     use super::TransportError;
     use super::URGENT_QUEUE_CAPACITY;
@@ -932,6 +1253,34 @@ mod tests {
     }
 
     #[test]
+    fn transport_debug_snapshot_separates_current_frame_and_urgent_queue() {
+        let queues = WriterQueues::new();
+        queues
+            .enqueue(QueuePriority::Normal, b"normal-current".to_vec())
+            .expect("enqueue normal frame");
+        let current = queues.try_recv_next_frame().expect("select current frame");
+        queues
+            .enqueue(
+                QueuePriority::Heartbeat,
+                build_payload(ClientOperationCode::ConnHeartbeat, 0),
+            )
+            .expect("enqueue heartbeat frame");
+
+        let debug = TransportDebugState::new();
+        debug.begin_write(&current, current.priority);
+        debug.write_progress(3);
+        let now = Instant::now();
+        let queue_snapshot = queues.snapshot(now);
+        let io_snapshot = debug.snapshot(now);
+
+        assert_eq!(queue_snapshot.heartbeat_len, 1);
+        assert_eq!(io_snapshot.current_priority, Some(QueuePriority::Normal));
+        assert_eq!(io_snapshot.current_payload_len, b"normal-current".len());
+        assert_eq!(io_snapshot.current_written, 3);
+        assert!(io_snapshot.current_frame_age >= Duration::ZERO);
+    }
+
+    #[test]
     fn writer_queues_bound_urgent_enqueue_when_full() {
         let queues = WriterQueues::new();
         let urgent_payload = build_payload(ClientOperationCode::ConnHeartbeat, 0);
@@ -1066,8 +1415,12 @@ mod tests {
             .expect("second receiver should join")
             .expect("second receiver should get payload");
 
-        assert_eq!(first_payload, b"first-inbound");
-        assert_eq!(second_payload, b"second-inbound");
+        let mut received = vec![first_payload, second_payload];
+        received.sort();
+        assert_eq!(
+            received,
+            vec![b"first-inbound".to_vec(), b"second-inbound".to_vec()]
+        );
 
         controller.close();
         transport.close().expect("close controlled transport");

@@ -2,7 +2,9 @@ package storer
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"log"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -22,12 +24,21 @@ type connection struct {
 	nextRequestID atomic.Uint64
 	registered    atomic.Bool
 
-	pendingMu sync.Mutex
-	pending   map[uint64]chan []byte
-	closeOnce sync.Once
+	pendingMu   sync.Mutex
+	pending     map[uint64]chan []byte
+	pendingMeta map[uint64]pendingDebugInfo
+	closeOnce   sync.Once
 
 	heartbeatStop chan struct{}
 	heartbeatOnce sync.Once
+}
+
+type pendingDebugInfo struct {
+	opCode     uint8
+	sessionID  uint64
+	offset     uint64
+	length     uint32
+	enqueuedAt time.Time
 }
 
 func newConnection(id uint64, conn net.Conn) *connection {
@@ -41,6 +52,7 @@ func newConnectionWithWriteTimeout(id uint64, conn net.Conn, writeTimeout time.D
 		writer:        transport.NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
 		noticeGate:    transport.NewNoticeGate(),
 		pending:       make(map[uint64]chan []byte),
+		pendingMeta:   make(map[uint64]pendingDebugInfo),
 		heartbeatStop: make(chan struct{}),
 	}
 	go connection.watchWriter()
@@ -123,6 +135,13 @@ func (c *connection) roundTripWithPriorityContext(ctx context.Context, payload [
 	respCh := make(chan []byte, 1)
 	c.pendingMu.Lock()
 	c.pending[header.RequestID] = respCh
+	c.pendingMeta[header.RequestID] = pendingDebugInfo{
+		opCode:     header.OpCode,
+		sessionID:  header.SessionID,
+		offset:     payloadOffset(header.OpCode, payload),
+		length:     payloadLength(header.OpCode, payload),
+		enqueuedAt: time.Now(),
+	}
 	c.pendingMu.Unlock()
 
 	if urgent {
@@ -133,6 +152,7 @@ func (c *connection) roundTripWithPriorityContext(ctx context.Context, payload [
 	if err != nil {
 		c.pendingMu.Lock()
 		delete(c.pending, header.RequestID)
+		delete(c.pendingMeta, header.RequestID)
 		c.pendingMu.Unlock()
 		return nil, err
 	}
@@ -163,6 +183,7 @@ func (c *connection) roundTripWithPriorityContext(ctx context.Context, payload [
 func (c *connection) removePending(requestID uint64) {
 	c.pendingMu.Lock()
 	delete(c.pending, requestID)
+	delete(c.pendingMeta, requestID)
 	c.pendingMu.Unlock()
 }
 
@@ -173,6 +194,7 @@ func (c *connection) handleResponse(header proto.Header, payload []byte) {
 	c.pendingMu.Lock()
 	ch := c.pending[header.RequestID]
 	delete(c.pending, header.RequestID)
+	delete(c.pendingMeta, header.RequestID)
 	c.pendingMu.Unlock()
 	if ch != nil {
 		ch <- resp
@@ -191,6 +213,7 @@ func (c *connection) closePending() {
 		c.pendingMu.Lock()
 		for id, ch := range c.pending {
 			delete(c.pending, id)
+			delete(c.pendingMeta, id)
 			close(ch)
 		}
 		c.pendingMu.Unlock()
@@ -229,6 +252,7 @@ func (c *connection) startHeartbeat(interval time.Duration, timeout time.Duratio
 				}, payload)
 				copy(payload[proto.HeaderSize:], proto.BuildLinkHeartbeatBody(nonce))
 				if _, err := c.roundTripUrgentControlWithTimeout(payload, timeout); err != nil {
+					log.Printf("drop-debug role=server side=gateway-storer connection=%d reason=%q snapshot=%+v", c.id, err, c.debugSnapshot())
 					_ = c.conn.Close()
 					return
 				}
@@ -237,6 +261,64 @@ func (c *connection) startHeartbeat(interval time.Duration, timeout time.Duratio
 			}
 		}
 	}()
+}
+
+type connectionDebugSnapshot struct {
+	ConnectionID     uint64
+	PendingRequests  int
+	OldestPendingAge time.Duration
+	OldestOpCode     uint8
+	OldestRequestID  uint64
+	OldestSessionID  uint64
+	OldestOffset     uint64
+	OldestLength     uint32
+	Writer           transport.PriorityWriterDebugSnapshot
+	Registered       bool
+}
+
+func (c *connection) debugSnapshot() connectionDebugSnapshot {
+	now := time.Now()
+	c.pendingMu.Lock()
+	oldest := time.Time{}
+	var oldestInfo pendingDebugInfo
+	var oldestRequestID uint64
+	for requestID, info := range c.pendingMeta {
+		if oldest.IsZero() || info.enqueuedAt.Before(oldest) {
+			oldest = info.enqueuedAt
+			oldestInfo = info
+			oldestRequestID = requestID
+		}
+	}
+	snapshot := connectionDebugSnapshot{
+		ConnectionID:    c.id,
+		PendingRequests: len(c.pending),
+		Registered:      c.registered.Load(),
+		OldestOpCode:    oldestInfo.opCode,
+		OldestRequestID: oldestRequestID,
+		OldestSessionID: oldestInfo.sessionID,
+		OldestOffset:    oldestInfo.offset,
+		OldestLength:    oldestInfo.length,
+		Writer:          c.writer.DebugSnapshot(),
+	}
+	c.pendingMu.Unlock()
+	if !oldest.IsZero() {
+		snapshot.OldestPendingAge = now.Sub(oldest)
+	}
+	return snapshot
+}
+
+func payloadOffset(opCode uint8, payload []byte) uint64 {
+	if (opCode != proto.OpReadAt && opCode != proto.OpWriteAt) || len(payload) < proto.HeaderSize+8 {
+		return 0
+	}
+	return binary.BigEndian.Uint64(payload[proto.HeaderSize : proto.HeaderSize+8])
+}
+
+func payloadLength(opCode uint8, payload []byte) uint32 {
+	if (opCode != proto.OpReadAt && opCode != proto.OpWriteAt) || len(payload) < proto.HeaderSize+12 {
+		return 0
+	}
+	return binary.BigEndian.Uint32(payload[proto.HeaderSize+8 : proto.HeaderSize+12])
 }
 
 func (c *connection) stopHeartbeat() {

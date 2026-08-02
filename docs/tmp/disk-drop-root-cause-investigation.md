@@ -92,6 +92,18 @@
 - 记录 pending control/data response 的数量、最老请求年龄、请求类型和请求 ID，并区分请求入队超时、等待回应超时、socket 错误和对端关闭。
 - 客户端掉盘回调必须在连接对象、pending 请求和发送队列被清理之前触发快照打印；若日志输出由上层 `rust-cli` 负责，`network-core` 仍必须提供完整、稳定的快照数据，不能只把一个字符串错误向上转发。
 
+#### 3.1.4 首轮代码落点和当前覆盖范围
+
+首轮诊断代码已经落在现有公共 transport 和连接生命周期中：
+
+- Go `transport.Runtime.DebugSnapshot()` 记录 reader 阶段、heartbeat/lifecycle/data 队列、数据槽位、两级 worker 的 pending/active 任务，以及最老 `readat` / `writeat` 的 request ID、offset、length 和年龄。
+- Go `PriorityWriter.DebugSnapshot()` 记录 heartbeat、urgent、normal 队列，最老项目年龄，当前不可中断帧的优先级、payload 长度、已写字节和帧年龄，并保留 urgent 写入计数和最坏等待时间。
+- client-facing、storer-link、gateway-storer 三条服务端连接路径都在 watchdog 或 runtime 非正常退出前输出 `drop-debug`；gateway-storer 的直接 writer/pending 连接也输出对应快照。
+- Rust `TransportClient` 记录三类发送队列、I/O 线程的 socket 阶段、解码器积压、尚未交付的 inbound 数量和当前物理写帧进度。
+- Rust `GatewayConnection` 在清理前输出 heartbeat 状态、pending 请求中最老的控制或数据请求，以及 receive loop 当前是在等待 socket 还是执行业务响应/notice 分发。
+
+首轮快照仍不等于完整根因。当前尚未把操作系统 TCP 内核缓冲、pcap 包序列、所有磁盘后端的内部 I/O 队列和跨主机版本信息自动纳入同一条日志；这些信息必须在联测脚本和服务端交互终端中补齐。快照中的 `time.Duration` 或 Rust `Duration` 是本机单调时钟年龄，跨主机对齐仍以各端墙上时间和抓包时间为准。
+
 ### 3.2 核实紧急发送链路
 
 对每一个控制帧建立从产生到线上可见的完整链路：
@@ -153,6 +165,8 @@
 - 掉盘发生前是否存在多个年龄超过阈值的排队请求，或者只有单个请求执行时间异常。
 
 必须区分“读写请求超时导致掉盘”和“网络控制先饥饿导致读写请求随后超时”这两个方向，不能只根据错误出现顺序判断因果。
+
+当前实现的一个重要事实是：客户端 `network-core` 对普通 `readat` / `writeat` 没有独立的请求超时，数据请求会一直保留在 pending 中等待响应；显式的控制请求和连接 heartbeat 才有独立等待截止时间。因此现场看到的“大龄 readat/writeat”首先表示响应尚未完成，不能直接命名为“readat 超时”。后续需要结合服务端数据任务年龄、存储后端返回时间、响应 writer 状态和 heartbeat 截止时间判断：是磁盘 I/O 卡住、响应发送卡住、控制帧先被饿住，还是 TCP 本身异常。
 
 ### 3.5 建立可复现联测矩阵
 
