@@ -395,3 +395,25 @@ connection 清理工作当前只发生在 session 关闭路径。
 - `SessionDataChangedNotice` 只表达数据变化，不触发 invalidation
 - `SessionCloseNotice` / disconnect 只负责标记失效
 - 真正的 backend 卸载仍走宿主自己的删除路径
+
+## 掉盘现场 network trace
+
+为调查数据面长期负载下的掉盘问题，`network-core` 提供按连接创建的本地 trace。默认不启用；在客户端进程启动前设置：
+
+```text
+YUMEDISK_NETWORK_TRACE_DIR=<客户端本地目录>
+```
+
+trace 目录必须位于客户端本地磁盘，不能位于正在被测试的 YumeDisk。每条连接单独生成一个 `network-trace-*.log`，由独立后台线程批量写入。热路径只尝试把固定大小事件放入有界 ring；ring 满时业务不等待，并在 trace 快照中累计丢失数量。控制事件和数据事件使用不同 ring。
+
+客户端 trace 至少记录以下时间点：
+
+- `scsi_request` / `scsi_response`：两种 `NetworkMedia` 的 SCSI 入口及完成延迟
+- `data_queue`：`ReadAt` / `WriteAt` 进入网络发送队列
+- `data_response`：按 `request_id` 配对的网络响应延迟
+- `control_queue` / `control_response`：控制帧入队及回应延迟
+- `frame_send_begin` / `frame_send_end`：当前不可中断帧的实际物理发送区间
+- `frame_received`：客户端收到完整协议帧的时间
+- `drop_marker`：连接进入掉盘 debug 路径的时间
+
+日志首行给出 wall-clock 锚点，事件行同时包含单调时间、`frame_id`、`operation_id`、`request_id`、`session_id`、opcode、offset、length、延迟和结果。原有 `drop-debug` 快照继续保留，并额外包含 trace ring 排队量、写入量和丢失计数。

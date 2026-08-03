@@ -10,6 +10,7 @@ use cache::{AtIo, Cache, CacheConfig, CacheError, RightIoErrorKind, TempBackendK
 use network_core::client::DiskSession;
 use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
+use network_core::client::TraceIoOperation;
 
 const CACHE_BLOCK_SIZE_BYTES: u32 = 32 * 1024;
 const CACHE_FIFO_CAPACITY_BLOCKS: usize = 1536;
@@ -159,7 +160,10 @@ impl Media for NetworkMedia {
             return Ok(());
         }
 
-        match &self.path {
+        let trace =
+            self.session()
+                .trace_scsi_request(TraceIoOperation::ReadAt, offset, buffer.len());
+        let result = match &self.path {
             Some(MediaPath::Bypass { session }) => {
                 read_session_bytes(session, &self.invalidation, offset, buffer)
             }
@@ -167,7 +171,9 @@ impl Media for NetworkMedia {
                 .read_locked(offset, buffer)
                 .map_err(map_cache_error_to_backend_error),
             None => Err(BackendError::SessionNotOpen),
-        }
+        };
+        trace.finish(result.is_ok());
+        result
     }
 
     fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
@@ -179,7 +185,10 @@ impl Media for NetworkMedia {
             return Ok(());
         }
 
-        match &self.path {
+        let trace =
+            self.session()
+                .trace_scsi_request(TraceIoOperation::WriteAt, offset, data.len());
+        let result = match &self.path {
             Some(MediaPath::Bypass { session }) => {
                 write_session_bytes(session, &self.invalidation, offset, data)
             }
@@ -187,7 +196,9 @@ impl Media for NetworkMedia {
                 .write_locked(offset, data)
                 .map_err(map_cache_error_to_backend_error),
             None => Err(BackendError::SessionNotOpen),
-        }
+        };
+        trace.finish(result.is_ok());
+        result
     }
 }
 

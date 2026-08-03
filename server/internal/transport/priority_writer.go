@@ -29,6 +29,7 @@ const (
 type writeRequest struct {
 	payload    []byte
 	priority   writePriority
+	frameID    uint64
 	enqueuedAt time.Time
 }
 
@@ -43,6 +44,8 @@ type PriorityWriter struct {
 	conn         net.Conn
 	writeTimeout time.Duration
 	metrics      *writerMetrics
+	trace        *traceRecorder
+	ownsTrace    bool
 
 	mu                sync.Mutex
 	ready             *sync.Cond
@@ -56,14 +59,20 @@ type PriorityWriter struct {
 }
 
 func NewPriorityWriter(conn net.Conn) *PriorityWriter {
-	return NewPriorityWriterWithWriteTimeout(conn, 0)
+	return newPriorityWriterWithTrace(conn, 0, newTraceRecorder("priority-writer"), true)
 }
 
 func NewPriorityWriterWithWriteTimeout(conn net.Conn, writeTimeout time.Duration) *PriorityWriter {
+	return newPriorityWriterWithTrace(conn, writeTimeout, newTraceRecorder("priority-writer"), true)
+}
+
+func newPriorityWriterWithTrace(conn net.Conn, writeTimeout time.Duration, trace *traceRecorder, ownsTrace bool) *PriorityWriter {
 	writer := &PriorityWriter{
 		conn:         conn,
 		writeTimeout: writeTimeout,
 		metrics:      &writerMetrics{},
+		trace:        trace,
+		ownsTrace:    ownsTrace,
 		done:         make(chan struct{}),
 	}
 	writer.ready = sync.NewCond(&writer.mu)
@@ -103,6 +112,7 @@ func (w *PriorityWriter) DebugSnapshot() PriorityWriterDebugSnapshot {
 		snapshot.CurrentWrittenBytes = w.current.written
 		snapshot.CurrentFrameAge = now.Sub(w.current.startedAt)
 	}
+	snapshot.Trace = w.trace.snapshot()
 	return snapshot
 }
 
@@ -201,6 +211,16 @@ func (w *PriorityWriter) Close() {
 	// interrupt a WriteFrame that is currently blocked in the kernel or in a
 	// test connection; queue wakeups alone cannot stop that write.
 	_ = w.conn.Close()
+	if w.ownsTrace {
+		w.trace.close()
+	}
+}
+
+// RecordDropDebug flushes the writer's transport timeline before callers log
+// the terminal snapshot.
+func (w *PriorityWriter) RecordDropDebug() {
+	w.trace.recordDropMarker()
+	w.trace.flushForDrop(200 * time.Millisecond)
 }
 
 func (w *PriorityWriter) enqueueContext(ctx context.Context, payload []byte, priority writePriority) error {
@@ -210,6 +230,7 @@ func (w *PriorityWriter) enqueueContext(ctx context.Context, payload []byte, pri
 	request := &writeRequest{
 		payload:    append([]byte(nil), payload...),
 		priority:   priority,
+		frameID:    w.trace.nextFrameID(),
 		enqueuedAt: time.Now(),
 	}
 	stopWake := context.AfterFunc(ctx, func() {
@@ -239,6 +260,7 @@ func (w *PriorityWriter) enqueueContext(ctx context.Context, payload []byte, pri
 			default:
 				w.normal = append(w.normal, request)
 			}
+			w.trace.recordFrameQueued(request.payload, request.frameID, request.priority)
 			w.ready.Broadcast()
 			w.mu.Unlock()
 			return nil
@@ -251,6 +273,7 @@ func (w *PriorityWriter) tryEnqueue(payload []byte, priority writePriority) erro
 	request := &writeRequest{
 		payload:    append([]byte(nil), payload...),
 		priority:   priority,
+		frameID:    w.trace.nextFrameID(),
 		enqueuedAt: time.Now(),
 	}
 
@@ -264,6 +287,7 @@ func (w *PriorityWriter) tryEnqueue(payload []byte, priority writePriority) erro
 		return ErrOutputQueueFull
 	}
 	w.appendRequest(request, priority)
+	w.trace.recordFrameQueued(request.payload, request.frameID, request.priority)
 	w.ready.Broadcast()
 	return nil
 }
@@ -309,6 +333,7 @@ func (w *PriorityWriter) run() {
 			w.metrics.urgentWritesStarted.Add(1)
 			atomicMaxDuration(&w.metrics.urgentQueueWaitMax, writeStartedAt.Sub(request.enqueuedAt))
 		}
+		w.trace.recordFrame("frame_send_begin", request.payload, request.frameID, request.priority, writeStartedAt.Sub(request.enqueuedAt), true)
 		if w.writeTimeout > 0 {
 			if err := w.conn.SetWriteDeadline(time.Now().Add(w.writeTimeout)); err != nil {
 				w.failPending()
@@ -329,6 +354,7 @@ func (w *PriorityWriter) run() {
 			}
 		}
 		if err != nil {
+			w.trace.recordFrame("frame_send_end", request.payload, request.frameID, request.priority, time.Since(writeStartedAt), false)
 			w.mu.Lock()
 			w.current = nil
 			w.mu.Unlock()
@@ -336,6 +362,7 @@ func (w *PriorityWriter) run() {
 			_ = w.conn.Close()
 			return
 		}
+		w.trace.recordFrame("frame_send_end", request.payload, request.frameID, request.priority, time.Since(writeStartedAt), true)
 		if isUrgent {
 			w.metrics.urgentWritesCompleted.Add(1)
 			atomicMaxDuration(&w.metrics.urgentWriteDurationMax, time.Now().Sub(writeStartedAt))

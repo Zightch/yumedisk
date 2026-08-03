@@ -4,6 +4,7 @@ use std::fmt;
 use std::net::TcpStream;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -37,6 +38,8 @@ use super::protocol_client::SessionDataChangedNotice;
 use super::protocol_client::parse_header;
 use super::protocol_client::parse_request_header;
 use super::server_url::ServerUrl;
+use super::trace::TraceIoOperation;
+use super::trace::TraceSpan;
 use super::transport_client::TransportClient;
 use super::transport_client::TransportDebugSnapshot;
 use super::transport_client::TransportEndpoint;
@@ -198,9 +201,21 @@ impl GatewayResponseFuture {
 
 impl GatewayConnection {
     pub fn new(server_url: ServerUrl) -> Arc<Self> {
+        Self::new_with_trace_directory(server_url, None)
+    }
+
+    pub fn new_with_trace_directory(
+        server_url: ServerUrl,
+        trace_directory: Option<PathBuf>,
+    ) -> Arc<Self> {
         let endpoint = TransportEndpoint::new(server_url.address().to_string());
         Arc::new(Self {
-            transport: TransportClient::new(endpoint),
+            transport: match trace_directory {
+                Some(directory) => {
+                    TransportClient::new_with_trace_directory(endpoint, Some(directory))
+                }
+                None => TransportClient::new(endpoint),
+            },
             server_url,
             next_request_id: AtomicU64::new(1),
             pending_requests: Mutex::new(HashMap::new()),
@@ -330,6 +345,17 @@ impl GatewayConnection {
         payload: Vec<u8>,
     ) -> Result<GatewayResponseFuture, NetworkClientError> {
         self.send_request_with_priority(payload, true)
+    }
+
+    pub(crate) fn trace_scsi_request(
+        &self,
+        operation: TraceIoOperation,
+        session_id: u64,
+        offset: u64,
+        length: u32,
+    ) -> TraceSpan {
+        self.transport
+            .trace_scsi_request(operation, session_id, offset, length)
     }
 
     fn send_request_with_priority(
@@ -681,11 +707,14 @@ impl GatewayConnection {
         {
             return;
         }
-        eprintln!(
+        let snapshot = self.debug_snapshot();
+        let report = format!(
             "drop-debug role=rust-client reason={} snapshot={:?}",
-            error,
-            self.debug_snapshot()
+            error, snapshot
         );
+        self.transport.record_drop_debug();
+        self.transport.write_drop_debug(&report);
+        eprintln!("{}", report);
         let _ = self.transport.close();
         self.fail_all_pending(error.clone());
         self.reset_lifecycle();
@@ -858,6 +887,7 @@ impl GatewayConnection {
                 request_id: header.request_id,
             },
         )?;
+        let response_duration = pending.enqueued_at.elapsed();
 
         if header.op_code != pending.op_code {
             let error = NetworkClientError::Protocol(
@@ -866,10 +896,28 @@ impl GatewayConnection {
                     actual: header.op_code as u8,
                 },
             );
+            self.transport.trace_request_response(
+                header.request_id,
+                pending.session_id,
+                header.op_code,
+                pending.offset,
+                pending.length,
+                response_duration,
+                false,
+            );
             let _ = pending.response_tx.send(Err(error));
             return Ok(());
         }
 
+        self.transport.trace_request_response(
+            header.request_id,
+            pending.session_id,
+            pending.op_code,
+            pending.offset,
+            pending.length,
+            response_duration,
+            true,
+        );
         let _ = pending.response_tx.send(Ok(payload));
         Ok(())
     }

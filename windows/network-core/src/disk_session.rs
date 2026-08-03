@@ -15,6 +15,8 @@ use super::protocol_client::SessionCloseNotice;
 use super::protocol_client::WriteAtRequest;
 use super::runtime_config::NetworkRuntimeConfig;
 use super::runtime_config::NetworkRuntimeConfigHandle;
+use super::trace::TraceIoOperation;
+use super::trace::TraceSpan;
 
 const STATE_OPEN: u8 = 0;
 const STATE_CLOSING: u8 = 1;
@@ -72,6 +74,17 @@ impl DiskSession {
 
     pub fn set_runtime_config(&self, config: NetworkRuntimeConfig) {
         self.runtime_config.set(config);
+    }
+
+    pub fn trace_scsi_request(
+        &self,
+        operation: TraceIoOperation,
+        offset: u64,
+        length: usize,
+    ) -> TraceSpan {
+        let length = length.min(u32::MAX as usize) as u32;
+        self.connection
+            .trace_scsi_request(operation, self.session_id, offset, length)
     }
 
     pub fn is_closed(&self) -> bool {

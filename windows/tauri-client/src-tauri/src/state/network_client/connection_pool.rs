@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -16,6 +18,7 @@ const CONNECTION_ACQUIRE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Default)]
 pub struct ConnectionPool {
     entries: HashMap<String, Arc<ConnectionEntry>>,
+    trace_directory: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -75,6 +78,7 @@ impl ConnectionEntry {
         self: &Arc<Self>,
         server_url: &ServerUrl,
         signals: &PendingNetworkSignals,
+        trace_directory: Option<&Path>,
     ) -> ConnectionAcquireAction {
         let mut state = self
             .state
@@ -95,7 +99,10 @@ impl ConnectionEntry {
                     });
                 }
                 ConnectionEntryState::Empty => {
-                    let connection = GatewayConnection::new(server_url.clone());
+                    let connection = GatewayConnection::new_with_trace_directory(
+                        server_url.clone(),
+                        trace_directory.map(Path::to_path_buf),
+                    );
                     connection.set_session_notice_handler(Some(
                         signals.session_notice_handler(server_url.as_str()),
                     ));
@@ -236,6 +243,13 @@ impl ConnectionEntry {
 }
 
 impl ConnectionPool {
+    pub(crate) fn with_trace_directory(trace_directory: Option<PathBuf>) -> Self {
+        Self {
+            entries: HashMap::new(),
+            trace_directory,
+        }
+    }
+
     pub fn begin_acquire_connection(
         &mut self,
         server_url: &ServerUrl,
@@ -251,7 +265,7 @@ impl ConnectionPool {
             }
         };
 
-        Ok(entry.begin_acquire(server_url, signals))
+        Ok(entry.begin_acquire(server_url, signals, self.trace_directory.as_deref()))
     }
 
     pub fn release_connection_after_session_close(&mut self, server_url: &str) {
@@ -326,7 +340,7 @@ mod tests {
         let signals = PendingNetworkSignals::default();
         let server_url = ServerUrl::parse("zydn://127.0.0.1:9736").unwrap();
         assert!(matches!(
-            entry.begin_acquire(&server_url, &signals),
+            entry.begin_acquire(&server_url, &signals, None),
             ConnectionAcquireAction::Connect(_)
         ));
         let started = std::time::Instant::now();

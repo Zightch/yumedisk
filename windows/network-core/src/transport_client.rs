@@ -7,6 +7,7 @@ use std::io::Write;
 use std::net::Shutdown;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -21,6 +22,10 @@ use super::protocol_client::ClientOperationCode;
 use super::protocol_client::FLAG_NOTICE;
 use super::protocol_client::FLAG_RESPONSE;
 use super::protocol_client::parse_header;
+use super::trace::TraceController;
+use super::trace::TraceEventKind;
+use super::trace::TraceRecorder;
+use super::trace::TraceSnapshot;
 
 pub const FRAME_HEADER_BYTES: usize = 2;
 pub const MIN_FRAME_PAYLOAD_BYTES: usize = 1;
@@ -61,6 +66,7 @@ impl TransportEndpoint {
 pub struct TransportClient {
     endpoint: TransportEndpoint,
     state: Arc<Mutex<TransportState>>,
+    trace: TraceController,
 }
 
 #[derive(Debug)]
@@ -74,6 +80,7 @@ struct ConnectedTransport {
     shutdown_stream: Arc<TcpStream>,
     outgoing: Arc<WriterQueues>,
     debug: Arc<TransportDebugState>,
+    trace: TraceRecorder,
     incoming_rx: Mutex<Receiver<InboundEvent>>,
 }
 
@@ -83,6 +90,7 @@ type InboundEvent = Result<Vec<u8>, TransportError>;
 struct WriterQueues {
     state: Mutex<WriterQueueState>,
     ready: Condvar,
+    trace: Option<TraceRecorder>,
 }
 
 #[derive(Debug, Default)]
@@ -97,6 +105,7 @@ struct WriterQueueState {
 struct OutboundFrame {
     payload: Vec<u8>,
     priority: QueuePriority,
+    frame_id: u64,
     enqueued_at: Instant,
 }
 
@@ -143,10 +152,11 @@ pub struct TransportDebugSnapshot {
     pub current_frame_age: Duration,
     pub urgent_writes_started: u64,
     pub urgent_writes_completed: u64,
+    pub trace: TraceSnapshot,
 }
 
 impl TransportDebugSnapshot {
-    fn disconnected() -> Self {
+    fn disconnected(trace: TraceSnapshot) -> Self {
         Self {
             captured_at: SystemTime::now(),
             phase: "disconnected".to_string(),
@@ -165,6 +175,7 @@ impl TransportDebugSnapshot {
             current_frame_age: Duration::ZERO,
             urgent_writes_started: 0,
             urgent_writes_completed: 0,
+            trace,
         }
     }
 }
@@ -340,6 +351,18 @@ impl TransportClient {
         Self {
             endpoint,
             state: Arc::new(Mutex::new(TransportState::Disconnected)),
+            trace: TraceController::from_env("rust-client"),
+        }
+    }
+
+    pub(crate) fn new_with_trace_directory(
+        endpoint: TransportEndpoint,
+        trace_directory: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            endpoint,
+            state: Arc::new(Mutex::new(TransportState::Disconnected)),
+            trace: TraceController::new(trace_directory.as_deref(), "rust-client"),
         }
     }
 
@@ -393,7 +416,8 @@ impl TransportClient {
         if matches!(&*state, TransportState::Connected(_)) {
             return Err(TransportError::AlreadyConnected);
         }
-        let outgoing = Arc::new(WriterQueues::new());
+        let trace = self.trace.recorder();
+        let outgoing = Arc::new(WriterQueues::with_trace(Some(trace.clone())));
         let debug = Arc::new(TransportDebugState::new());
         let (incoming_tx, incoming_rx) = mpsc::channel();
 
@@ -401,6 +425,7 @@ impl TransportClient {
             stream,
             Arc::clone(&outgoing),
             Arc::clone(&debug),
+            trace.clone(),
             incoming_tx,
         );
 
@@ -408,6 +433,7 @@ impl TransportClient {
             shutdown_stream: Arc::new(shutdown_stream),
             outgoing,
             debug,
+            trace,
             incoming_rx: Mutex::new(incoming_rx),
         }));
         Ok(())
@@ -422,12 +448,84 @@ impl TransportClient {
 
     pub(crate) fn debug_snapshot(&self) -> TransportDebugSnapshot {
         let Ok(state) = self.state.lock() else {
-            return TransportDebugSnapshot::disconnected();
+            return TransportDebugSnapshot::disconnected(self.trace.recorder().snapshot());
         };
         let TransportState::Connected(connected) = &*state else {
-            return TransportDebugSnapshot::disconnected();
+            return TransportDebugSnapshot::disconnected(self.trace.recorder().snapshot());
         };
         connected.debug_snapshot()
+    }
+
+    pub(crate) fn trace_scsi_request(
+        &self,
+        operation: super::trace::TraceIoOperation,
+        session_id: u64,
+        offset: u64,
+        length: u32,
+    ) -> super::trace::TraceSpan {
+        let recorder = self.trace.recorder();
+        let operation_id = recorder.next_id();
+        recorder.record_io(
+            TraceEventKind::ScsiRequest,
+            operation_id,
+            0,
+            session_id,
+            operation.opcode(),
+            offset,
+            length,
+            Duration::ZERO,
+            true,
+        );
+        super::trace::TraceSpan {
+            recorder: Some(recorder),
+            operation_id,
+            opcode: operation.opcode(),
+            session_id,
+            offset,
+            length,
+            started_at: Instant::now(),
+        }
+    }
+
+    pub(crate) fn trace_request_response(
+        &self,
+        request_id: u64,
+        session_id: u64,
+        opcode: ClientOperationCode,
+        offset: Option<u64>,
+        length: Option<u32>,
+        duration: Duration,
+        result: bool,
+    ) {
+        let kind = if matches!(
+            opcode,
+            ClientOperationCode::ReadAt | ClientOperationCode::WriteAt
+        ) {
+            TraceEventKind::DataResponse
+        } else {
+            TraceEventKind::ControlResponse
+        };
+        self.trace.recorder().record_io(
+            kind,
+            0,
+            request_id,
+            session_id,
+            opcode as u8,
+            offset.unwrap_or(0),
+            length.unwrap_or(0),
+            duration,
+            result,
+        );
+    }
+
+    pub(crate) fn record_drop_debug(&self) {
+        let recorder = self.trace.recorder();
+        recorder.record_drop_marker();
+        recorder.flush_for_drop(Duration::from_millis(200));
+    }
+
+    pub(crate) fn write_drop_debug(&self, report: &str) {
+        self.trace.write_drop_debug(report);
     }
 
     pub fn send_payload(&self, payload: Vec<u8>) -> Result<(), TransportError> {
@@ -480,6 +578,7 @@ impl TransportClient {
         };
 
         connected.outgoing.close();
+        connected.trace.flush_for_drop(Duration::from_millis(200));
         match connected.shutdown_stream.shutdown(Shutdown::Both) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
@@ -506,15 +605,17 @@ impl TransportClient {
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
         let connected = self.connected_state()?;
-        connected
+        let frame_id = connected.trace.next_id();
+        let result = connected
             .outgoing
-            .enqueue(priority, payload)
+            .enqueue_with_frame_id(priority, payload, frame_id)
             .map_err(|error| {
                 if matches!(error, TransportError::ConnectionClosed) {
                     self.mark_disconnected();
                 }
                 error
-            })
+            });
+        result
     }
 
     fn enqueue_payload_with_timeout(
@@ -524,15 +625,17 @@ impl TransportClient {
         timeout: Duration,
     ) -> Result<(), TransportError> {
         let connected = self.connected_state()?;
-        connected
+        let frame_id = connected.trace.next_id();
+        let result = connected
             .outgoing
-            .enqueue_with_timeout(priority, payload, timeout)
+            .enqueue_with_frame_id_with_timeout(priority, payload, frame_id, timeout)
             .map_err(|error| {
                 if matches!(error, TransportError::ConnectionClosed) {
                     self.mark_disconnected();
                 }
                 error
-            })
+            });
+        result
     }
 }
 
@@ -559,6 +662,7 @@ impl ConnectedTransport {
             current_frame_age: debug.current_frame_age,
             urgent_writes_started: debug.urgent_writes_started,
             urgent_writes_completed: debug.urgent_writes_completed,
+            trace: self.trace.snapshot(),
         }
     }
 }
@@ -645,6 +749,7 @@ fn spawn_io_loop(
     mut stream: Box<dyn TransportIo>,
     outgoing: Arc<WriterQueues>,
     debug: Arc<TransportDebugState>,
+    trace: TraceRecorder,
     incoming_tx: mpsc::Sender<InboundEvent>,
 ) {
     thread::spawn(move || {
@@ -653,11 +758,35 @@ fn spawn_io_loop(
         loop {
             if let Some(frame) = outgoing.try_recv_next_frame() {
                 debug.begin_write(&frame, outgoing.priority_of(&frame));
+                let started_at = Instant::now();
+                let (request_id, session_id, opcode) = trace_frame_fields(&frame.payload);
+                trace.record_frame(
+                    TraceEventKind::FrameSendBegin,
+                    frame.frame_id,
+                    request_id,
+                    session_id,
+                    opcode,
+                    frame.priority as u8,
+                    frame.payload.len(),
+                    started_at.saturating_duration_since(frame.enqueued_at),
+                    true,
+                );
                 let write_result =
                     write_frame_with_progress(&mut stream, &frame.payload, |written| {
                         debug.write_progress(written);
                     });
                 debug.end_write(write_result.is_ok());
+                trace.record_frame(
+                    TraceEventKind::FrameSendEnd,
+                    frame.frame_id,
+                    request_id,
+                    session_id,
+                    opcode,
+                    frame.priority as u8,
+                    frame.payload.len(),
+                    started_at.elapsed(),
+                    write_result.is_ok(),
+                );
                 if let Err(error) = write_result {
                     outgoing.close();
                     let _ = incoming_tx.send(Err(error));
@@ -676,6 +805,18 @@ fn spawn_io_loop(
                     Ok(frames) => {
                         debug.set_decoder_buffered(decoder.buffered.len());
                         for frame in frames {
+                            let (request_id, session_id, opcode) = trace_frame_fields(&frame);
+                            trace.record_frame(
+                                TraceEventKind::FrameReceived,
+                                trace.next_id(),
+                                request_id,
+                                session_id,
+                                opcode,
+                                1,
+                                frame.len(),
+                                Duration::ZERO,
+                                true,
+                            );
                             debug.inbound_received();
                             if incoming_tx.send(Ok(frame)).is_err() {
                                 outgoing.close();
@@ -738,30 +879,58 @@ impl FrameDecoder {
 }
 
 impl WriterQueues {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_trace(None)
+    }
+
+    fn with_trace(trace: Option<TraceRecorder>) -> Self {
         Self {
             state: Mutex::new(WriterQueueState::default()),
             ready: Condvar::new(),
+            trace,
         }
     }
 
+    #[cfg(test)]
     fn enqueue(&self, priority: QueuePriority, payload: Vec<u8>) -> Result<(), TransportError> {
-        self.enqueue_until(priority, payload, None)
+        self.enqueue_with_frame_id(priority, payload, 0)
     }
 
+    fn enqueue_with_frame_id(
+        &self,
+        priority: QueuePriority,
+        payload: Vec<u8>,
+        frame_id: u64,
+    ) -> Result<(), TransportError> {
+        self.enqueue_until(priority, payload, frame_id, None)
+    }
+
+    #[cfg(test)]
     fn enqueue_with_timeout(
         &self,
         priority: QueuePriority,
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<(), TransportError> {
-        self.enqueue_until(priority, payload, Some(Instant::now() + timeout))
+        self.enqueue_with_frame_id_with_timeout(priority, payload, 0, timeout)
+    }
+
+    fn enqueue_with_frame_id_with_timeout(
+        &self,
+        priority: QueuePriority,
+        payload: Vec<u8>,
+        frame_id: u64,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        self.enqueue_until(priority, payload, frame_id, Some(Instant::now() + timeout))
     }
 
     fn enqueue_until(
         &self,
         priority: QueuePriority,
         payload: Vec<u8>,
+        frame_id: u64,
         deadline: Option<Instant>,
     ) -> Result<(), TransportError> {
         let mut state = self.state.lock().expect("writer queue poisoned");
@@ -781,15 +950,35 @@ impl WriterQueues {
                 QueuePriority::Normal => OUTBOUND_QUEUE_CAPACITY,
             };
             if queue_len < capacity {
+                let payload_len = payload.len();
+                let (request_id, session_id, opcode) = trace_frame_fields(&payload);
                 let frame = OutboundFrame {
                     payload,
                     priority,
+                    frame_id,
                     enqueued_at: Instant::now(),
                 };
                 match priority {
                     QueuePriority::Heartbeat => state.heartbeat.push_back(frame),
                     QueuePriority::Urgent => state.urgent.push_back(frame),
                     QueuePriority::Normal => state.normal.push_back(frame),
+                }
+                if let Some(trace) = self.trace.as_ref() {
+                    trace.record_frame(
+                        if priority == QueuePriority::Normal {
+                            TraceEventKind::DataQueue
+                        } else {
+                            TraceEventKind::ControlQueue
+                        },
+                        frame_id,
+                        request_id,
+                        session_id,
+                        opcode,
+                        priority as u8,
+                        payload_len,
+                        Duration::ZERO,
+                        true,
+                    );
                 }
                 self.ready.notify_all();
                 return Ok(());
@@ -906,6 +1095,12 @@ fn queue_priority_name(priority: QueuePriority) -> String {
         QueuePriority::Urgent => "urgent".to_string(),
         QueuePriority::Normal => "normal".to_string(),
     }
+}
+
+fn trace_frame_fields(payload: &[u8]) -> (u64, u64, u8) {
+    parse_header(payload)
+        .map(|header| (header.request_id, header.session_id, header.op_code as u8))
+        .unwrap_or((0, 0, 0))
 }
 
 fn validate_urgent_control_payload(payload: &[u8]) -> Result<(), TransportError> {

@@ -169,6 +169,7 @@ func ServeAcceptedConnection(
 		<-done
 	case err := <-watchdogErr:
 		if err != nil && !errors.Is(err, net.ErrClosed) {
+			runtime.RecordDropDebug()
 			log.Printf("drop-debug role=server side=client connection=%d reason=%q watchdog=%+v runtime=%+v", state.ID, err, watchdogSnapshot(watchdog), runtime.DebugSnapshot())
 		}
 		_ = runtime.Close()
@@ -181,6 +182,7 @@ func ServeAcceptedConnection(
 			closeReason = proto.SessionCloseReasonProtocolError
 		}
 		if err != nil && !errors.Is(err, net.ErrClosed) {
+			runtime.RecordDropDebug()
 			log.Printf("drop-debug role=server side=client connection=%d reason=%q runtime=%+v", state.ID, err, runtime.DebugSnapshot())
 			log.Printf("%s connection %d runtime: %v", logPrefix, state.ID, err)
 		}

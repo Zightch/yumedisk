@@ -2,7 +2,7 @@
 
 本文档整理当前多机联调环境的机器信息、机器角色、MCP 工具、文件传输方式、抓包口径和操作约束，作为跨主机验证与故障调试的统一参考。
 
-更新时间：2026-07-21
+更新时间：2026-08-03
 
 ## 1. 机器信息
 
@@ -13,7 +13,7 @@
 | 本机 | `localhost` | `LAPTOP-ZIGHTCH` | `Microsoft Windows 11 专业工作站版` `10.0.26200` | `pwsh` | `192.168.86.1`, `192.168.23.1` | `C:`, `D:`, `Z:` |
 | Win10 虚拟机 | `vm_win10` | `DESKTOP-7681BD7` | `Microsoft Windows 10 专业工作站版` `10.0.19045` | `pwsh` | `192.168.86.129` | `C:`, `Z:` |
 | Win11 虚拟机 | `vm_win11` | `TEST` | `Microsoft Windows 11 专业工作站版` `10.0.26100` | `pwsh` | `192.168.86.128` | `C:`, `Y:` |
-| 公网 Linux 服务端主机 | `yumedisk_test_server-root` | docker | Linux 环境 | `bash` | 无, 通过mcp访问 | `/work` |
+| 公网 Linux 服务端主机 | `linux_server-root` | Linux 服务端环境 | Linux 环境 | `bash` | 无, 通过mcp访问 | `/work` |
 
 ### 1.2 目录与网络补充
 
@@ -24,10 +24,12 @@
   - `VMnet1`: `192.168.86.1/24`
   - `VMnet0`: `192.168.23.1/24`
 - 本机另有其他地址，例如 `172.23.80.1`、`192.168.2.141`，但当前联调主要只依赖 `VMnet1`
-- `yumedisk_test_server-root` 是远端服务端联调节点，通过 runner_bash 提供 Linux shell 与交互式终端能力
+- `linux_server-root` 是远端服务端联调节点，通过 runner_bash 提供 Linux shell 与交互式终端能力
 - 远端节点的 `/work` 是服务运行工作目录，不等同于本项目源代码目录；项目源代码和构建产物通过远端 HTTP 分发入口访问
-- Linux 服务端的 YumeDisk server 对外可用地址为 `sxjc1.staticplant.top:10784`，服务进程直接监听 `0.0.0.0:10784/tcp`
-  - 本机、`vm_win10`、`vm_win11` 均可访问该 TCP 服务端口
+- Linux 服务端对外映射端口为 `sxjc1.staticplant.top:10710-10719`，TCP 和 UDP 均可用
+  - `10710` 固定保留给 `linux_server-root` MCP，不用于业务服务
+  - `10711-10719` 用于 YumeDisk server、网关、实验服务和其他联调任务；启动任务时必须明确记录实际选用的端口
+  - 本机、`vm_win10`、`vm_win11` 均可访问这些公网映射端口
 - 远端 runner_bash 自身目录不作为项目工作区使用
 
 ## 2. 机器角色
@@ -48,7 +50,7 @@
   - Win11 行为验证机
   - 可承载 `gateway`、`storer`、`rust-cli`、驱动或原生测试程序
   - 适合做 Win11 对照实验
-- `yumedisk_test_server-root`：
+- `linux_server-root`：
   - 远端 Linux 服务端联调节点
   - 可承载 `gateway`、`storer`、`whole` 及其他需要长期运行的服务端程序
   - 适合观察跨公网链路、服务端日志和远端运行状态
@@ -73,7 +75,7 @@
 | `vm_win10_admin` | 管理员权限 | Win10 虚拟机管理员动作 |
 | `vm_win11` | 普通权限 | Win11 虚拟机联调入口 |
 | `vm_win11_admin` | 管理员权限 | Win11 虚拟机管理员动作 |
-| `yumedisk_test_server-root` | 远端 root 权限 | Linux 服务端联调入口 |
+| `linux_server-root` | 远端 root 权限 | Linux 服务端联调入口 |
 
 ### 3.2 共同能力
 
@@ -123,7 +125,7 @@
 - 其他需要长期常驻的服务进程
 - 其他自带内置命令行、交互输入或需要持续观察标准输出的程序
 
-在 `yumedisk_test_server-root` 上，`gateway`、`storer`、`whole` 等常驻任务必须使用交互式终端启动和管理，以便持续读取日志、发送终止信号和确定性收束进程。`execute_bash` 只用于一次性探查、准备和收集信息，不用于承载需要长期运行的服务。
+在 `linux_server-root` 上，`gateway`、`storer`、`whole` 等常驻任务必须使用交互式终端启动和管理，以便持续读取日志、发送终止信号和确定性收束进程。`execute_bash` 只用于一次性探查、准备和收集信息，不用于承载需要长期运行的服务。
 
 原因：
 
@@ -167,7 +169,7 @@ Windows 使用 `execute_pwsh`，远端 Linux 使用 `execute_bash`。
 - 远端项目 HTTP 入口：`http://sxjc1.staticplant.top:11000/`
 - 该入口用于访问本项目目录、构建产物和联调材料
 - `vm_win10`、`vm_win11` 与本机处于同一联调网段时，优先使用本机内网入口，避免绕行公网
-- `yumedisk_test_server-root` 获取项目文件或服务端产物时使用远端 HTTP 入口，再将需要运行的文件放入 `/work` 等服务运行目录
+- `linux_server-root` 获取项目文件或服务端产物时使用远端 HTTP 入口，再将需要运行的文件放入 `/work` 等服务运行目录
 - 远端 `/work` 只表示服务端运行工作目录，不应据此推断它就是 HTTP 分发的项目根目录
 
 ### 4.2.1 构建产物正确性
@@ -228,8 +230,9 @@ Windows 使用 `execute_pwsh`，远端 Linux 使用 `execute_bash`。
 - `vm_win11` 当前地址：`192.168.86.128`
 - 当前虚拟机访问本机产物和目录列表时，统一走 `http://192.168.86.1:11000/`
 - 远端服务端联调节点通过独立的远端入口提供服务端网络可达性和项目 HTTP 分发能力
-- YumeDisk server 使用 `sxjc1.staticplant.top:10784` 作为公网访问入口；Linux 服务端监听 `0.0.0.0:10784/tcp`
-- 本机、`vm_win10`、`vm_win11` 访问该服务时使用上述公网地址，不使用远端节点的容器内部地址
+- YumeDisk server 和其他服务使用 `10711-10719` 中明确分配的公网端口；Linux 服务端进程按任务需要监听对应的 `0.0.0.0:<port>`，协议可为 TCP、UDP 或两者
+- `10710` 只用于 MCP，不作为 YumeDisk server 或实验服务入口
+- 本机、`vm_win10`、`vm_win11` 访问远端服务时使用 `sxjc1.staticplant.top:<port>`，不使用远端节点的容器内部地址
 
 ### 5.2 `Npcap` 抓包口径
 

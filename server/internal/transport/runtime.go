@@ -60,6 +60,7 @@ type Runtime struct {
 
 	mu       sync.RWMutex
 	writer   *PriorityWriter
+	trace    *traceRecorder
 	metrics  *runtimeMetrics
 	debug    *runtimeDebugState
 	done     chan struct{}
@@ -91,13 +92,15 @@ func NewRuntimeWithProfile(
 	writeTimeout time.Duration,
 ) *Runtime {
 	ctx, cancel := context.WithCancel(context.Background())
+	trace := newTraceRecorder("server-runtime")
 	return &Runtime{
 		conn:          conn,
 		handler:       handler,
 		profile:       profile,
 		ctx:           ctx,
 		cancel:        cancel,
-		writer:        NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
+		writer:        newPriorityWriterWithTrace(conn, writeTimeout, trace, false),
+		trace:         trace,
 		metrics:       &runtimeMetrics{},
 		debug:         newRuntimeDebugState(),
 		done:          make(chan struct{}),
@@ -139,6 +142,7 @@ func (r *Runtime) DebugSnapshot() RuntimeDebugSnapshot {
 		CurrentControlAge:       fields.CurrentControlAge,
 		Writer:                  r.writer.DebugSnapshot(),
 		Metrics:                 r.Metrics(),
+		Trace:                   r.trace.snapshot(),
 	}
 }
 
@@ -179,6 +183,8 @@ func (r *Runtime) Run() error {
 			r.stop(err)
 			return err
 		}
+		readAt := time.Now()
+		r.trace.recordFrame("frame_received", payload, r.trace.nextFrameID(), priorityNormal, 0, true)
 
 		frame := append([]byte(nil), payload...)
 		classified, err := ClassifyFrame(frame, r.profile)
@@ -217,12 +223,15 @@ func (r *Runtime) Run() error {
 				return r.terminalError()
 			}
 			debugID := r.debug.admitData(classified.Frame)
+			queuedAt := time.Now()
 			select {
 			case data <- dataIngress{
 				frame:               classified.Frame,
 				debugID:             debugID,
 				admittedBeforeClose: !r.sessionCloseStarted(classified.Frame.Header.SessionID),
+				queuedAt:            queuedAt,
 			}:
+				r.trace.recordRequest("data_queue", classified.Frame, debugID, time.Since(readAt), true)
 				r.debug.setQueues(len(heartbeats), len(lifecycle), len(data), cap(data))
 			case <-r.done:
 				r.debug.finishData(debugID)
@@ -234,10 +243,11 @@ func (r *Runtime) Run() error {
 		}
 
 		r.metrics.observeControlRead()
-		control := controlFrame{frame: classified.Frame, readAt: time.Now()}
+		control := controlFrame{frame: classified.Frame, readAt: readAt}
 		r.debug.setReaderPhase("wait_control_lane")
 		select {
 		case target <- control:
+			r.trace.recordRequest("control_queue", control.frame, 0, time.Since(control.readAt), true)
 			r.debug.setQueues(len(heartbeats), len(lifecycle), len(data), cap(data))
 		case <-r.done:
 			return r.terminalError()
@@ -254,11 +264,19 @@ type dataIngress struct {
 	frame               Frame
 	debugID             uint64
 	admittedBeforeClose bool
+	queuedAt            time.Time
 }
 
 func (r *Runtime) Close() error {
 	r.stop(nil)
 	return nil
+}
+
+// RecordDropDebug preserves the event timeline before a watchdog or transport
+// failure closes the runtime.
+func (r *Runtime) RecordDropDebug() {
+	r.trace.recordDropMarker()
+	r.trace.flushForDrop(200 * time.Millisecond)
 }
 
 func (r *Runtime) WritePayload(payload []byte) error {
@@ -308,6 +326,8 @@ func (r *Runtime) runLane(payloads <-chan controlFrame) {
 		case frame := <-payloads:
 			r.debug.setControlQueueLen(len(payloads), false)
 			r.debug.setCurrentControl(frame)
+			handlerStartedAt := time.Now()
+			r.trace.recordRequest("control_handler_start", frame.frame, 0, handlerStartedAt.Sub(frame.readAt), true)
 			r.metrics.observeControlHandlerStart(frame.readAt, time.Now())
 			response, err := r.handleFrame(frame.frame)
 			r.debug.clearCurrentControl()
@@ -322,6 +342,7 @@ func (r *Runtime) runLane(payloads <-chan controlFrame) {
 				r.stop(err)
 				return
 			}
+			r.trace.recordRequest("control_response_enqueued", frame.frame, 0, time.Since(frame.readAt), true)
 			if IsUrgentControlPayload(response) {
 				r.metrics.observeControlResponseEnqueued(frame.readAt, time.Now())
 			}
@@ -337,6 +358,8 @@ func (r *Runtime) runLifecycleLane(payloads <-chan controlFrame) {
 		case frame := <-payloads:
 			r.debug.setControlQueueLen(len(payloads), true)
 			r.debug.setCurrentControl(frame)
+			handlerStartedAt := time.Now()
+			r.trace.recordRequest("control_handler_start", frame.frame, 0, handlerStartedAt.Sub(frame.readAt), true)
 			r.metrics.observeControlHandlerStart(frame.readAt, time.Now())
 			sessionID, isClose := frame.frame.Header.SessionID, frame.frame.Header.OpCode == proto.OpSessionCloseNotice && frame.frame.Header.Flags == proto.FlagNotice
 			response, err := r.handleFrame(frame.frame)
@@ -350,6 +373,7 @@ func (r *Runtime) runLifecycleLane(payloads <-chan controlFrame) {
 					r.stop(err)
 					return
 				}
+				r.trace.recordRequest("control_response_enqueued", frame.frame, 0, time.Since(frame.readAt), true)
 				if IsUrgentControlPayload(response) {
 					r.metrics.observeControlResponseEnqueued(frame.readAt, time.Now())
 				}
@@ -368,6 +392,8 @@ type dataTask struct {
 	workerID            uint8
 	debugID             uint64
 	admittedBeforeClose bool
+	queuedAt            time.Time
+	startedAt           time.Time
 }
 
 type dataSessionQueue struct {
@@ -406,6 +432,7 @@ func (r *Runtime) runDataScheduler(
 				opCode:              header.OpCode,
 				debugID:             ingress.debugID,
 				admittedBeforeClose: ingress.admittedBeforeClose,
+				queuedAt:            ingress.queuedAt,
 			})
 			r.debug.setDataIngress(len(payloads), cap(payloads))
 		case task := <-completions:
@@ -504,6 +531,8 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 					return
 				}
 			}
+			task.startedAt = time.Now()
+			r.trace.recordRequest("data_handler_start", task.frame, task.debugID, task.startedAt.Sub(task.queuedAt), true)
 			response, err := r.handleDataPayload(task.frame)
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return
@@ -518,6 +547,7 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 					r.stop(err)
 					return
 				}
+				r.trace.recordRequest("data_response_enqueued", task.frame, task.debugID, time.Since(task.queuedAt), true)
 			}
 			select {
 			case completions <- task:
@@ -606,6 +636,8 @@ func (r *Runtime) isStopped() bool {
 
 func (r *Runtime) stop(err error) {
 	if err != nil {
+		r.trace.recordDropMarker()
+		r.trace.flushForDrop(200 * time.Millisecond)
 		r.errMu.Lock()
 		if r.err == nil {
 			r.err = err
@@ -621,6 +653,7 @@ func (r *Runtime) stop(err error) {
 		r.conn = nil
 		r.mu.Unlock()
 		r.writer.Close()
+		r.trace.close()
 		if conn != nil {
 			_ = conn.Close()
 		}

@@ -252,6 +252,7 @@ func (c *connection) startHeartbeat(interval time.Duration, timeout time.Duratio
 				}, payload)
 				copy(payload[proto.HeaderSize:], proto.BuildLinkHeartbeatBody(nonce))
 				if _, err := c.roundTripUrgentControlWithTimeout(payload, timeout); err != nil {
+					c.writer.RecordDropDebug()
 					log.Printf("drop-debug role=server side=gateway-storer connection=%d reason=%q snapshot=%+v", c.id, err, c.debugSnapshot())
 					_ = c.conn.Close()
 					return

@@ -60,6 +60,7 @@ type PriorityWriterDebugSnapshot struct {
 	UrgentWritesCompleted  uint64
 	UrgentQueueWaitMax     time.Duration
 	UrgentWriteDurationMax time.Duration
+	Trace                  TraceSnapshot
 }
 
 // RuntimeDebugSnapshot is the transport snapshot emitted before a
@@ -93,6 +94,7 @@ type RuntimeDebugSnapshot struct {
 	CurrentControlAge       time.Duration
 	Writer                  PriorityWriterDebugSnapshot
 	Metrics                 RuntimeMetricsSnapshot
+	Trace                   TraceSnapshot
 }
 
 func (m *runtimeMetrics) snapshot(writer priorityWriterMetricsSnapshot) RuntimeMetricsSnapshot {

@@ -5,6 +5,7 @@ mod pending_events;
 
 use std::collections::BTreeMap;
 use std::hash::Hash;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use network_core::client::DiskSession;
@@ -74,6 +75,12 @@ pub struct NetworkClientState {
 }
 
 impl NetworkClientState {
+    pub(crate) fn with_trace_directory(trace_directory: Option<PathBuf>) -> Self {
+        let mut state = Self::default();
+        state.connection_pool = ConnectionPool::with_trace_directory(trace_directory);
+        state
+    }
+
     pub fn begin_acquire_connection(
         &mut self,
         server_url: &ServerUrl,
