@@ -417,3 +417,5 @@ trace 目录必须位于客户端本地磁盘，不能位于正在被测试的 Y
 - `drop_marker`：连接进入掉盘 debug 路径的时间
 
 日志首行给出 wall-clock 锚点，事件行同时包含单调时间、`frame_id`、`operation_id`、`request_id`、`session_id`、opcode、offset、length、延迟和结果。原有 `drop-debug` 快照继续保留，并额外包含 trace ring 排队量、写入量和丢失计数。
+
+在同一个目录启用 trace 时，`network-core` 还会创建一个 `network-diagnostic-*.log`。该文件由独立后台线程写入，记录 transport 的 `recv`/写帧错误返回、原始 OS 错误码、应用层返回阶段和用户态应用栈；掉盘路径会分配 `incident_id`，继续记录 gateway 的掉盘前快照、每个 pending 请求的年龄、transport close、pending 失败、lifecycle reset 和 disconnect handler 前后事件。诊断事件只记录元数据，不记录 payload、认证信息或领盘码；诊断 worker 的 flush 只发生在掉盘链收束后，不阻塞正常发送、接收和控制帧处理。

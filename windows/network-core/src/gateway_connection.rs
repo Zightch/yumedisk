@@ -553,7 +553,11 @@ impl GatewayConnection {
 
     pub(crate) fn begin_auth(&self) -> Result<(), NetworkClientError> {
         let mut lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
-        if lifecycle.closed || lifecycle.auth_in_flight || lifecycle.open_in_flight {
+        if self.is_connection_closing()
+            || lifecycle.closed
+            || lifecycle.auth_in_flight
+            || lifecycle.open_in_flight
+        {
             return Err(NetworkClientError::InvalidState("auth_start"));
         }
 
@@ -568,7 +572,11 @@ impl GatewayConnection {
 
     pub(crate) fn finish_auth(&self) -> Result<(), NetworkClientError> {
         let mut lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
-        if lifecycle.closed || !lifecycle.auth_in_flight || lifecycle.open_in_flight {
+        if self.is_connection_closing()
+            || lifecycle.closed
+            || !lifecycle.auth_in_flight
+            || lifecycle.open_in_flight
+        {
             return Err(NetworkClientError::InvalidState("auth_finish"));
         }
 
@@ -578,7 +586,11 @@ impl GatewayConnection {
 
     pub(crate) fn begin_session_open(&self) -> Result<(), NetworkClientError> {
         let mut lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
-        if lifecycle.closed || lifecycle.auth_in_flight || lifecycle.open_in_flight {
+        if self.is_connection_closing()
+            || lifecycle.closed
+            || lifecycle.auth_in_flight
+            || lifecycle.open_in_flight
+        {
             return Err(NetworkClientError::InvalidState("session_open"));
         }
 
@@ -699,33 +711,87 @@ impl GatewayConnection {
         lifecycle.auth_grants.clear();
     }
 
+    fn is_connection_closing(&self) -> bool {
+        self.disconnect_started.load(Ordering::Acquire)
+            || (self.receive_loop_started.load(Ordering::Acquire) && !self.transport.is_connected())
+    }
+
     fn handle_disconnect(&self, error: NetworkClientError) {
         if self
             .disconnect_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
+            self.transport.record_diagnostic_event(
+                0,
+                "gateway",
+                "disconnect_suppressed",
+                format_args!("error={}", error),
+            );
             return;
         }
+        let incident_id = self.transport.begin_diagnostic_incident(&error.to_string());
+        self.transport.record_diagnostic_event(
+            incident_id,
+            "gateway",
+            "handle_disconnect_enter",
+            format_args!("error={}", error),
+        );
         let snapshot = self.debug_snapshot();
+        self.transport.record_diagnostic_event(
+            incident_id,
+            "gateway",
+            "pre_close_snapshot",
+            format_args!("snapshot={:?}", snapshot),
+        );
+        self.record_pending_diagnostic(incident_id);
         let report = format!(
             "drop-debug role=rust-client reason={} snapshot={:?}",
             error, snapshot
         );
         self.transport.record_drop_debug();
         self.transport.write_drop_debug(&report);
+        self.transport.record_diagnostic_event(
+            incident_id,
+            "gateway",
+            "drop_debug_written",
+            format_args!("report_bytes={}", report.len()),
+        );
         eprintln!("{}", report);
-        let _ = self.transport.close();
-        self.fail_all_pending(error.clone());
+        self.transport
+            .record_diagnostic_event(incident_id, "gateway", "transport_close_begin", "");
+        let close_result = self.transport.close();
+        self.transport.record_diagnostic_event(
+            incident_id,
+            "gateway",
+            "transport_close_end",
+            format_args!("result={:?}", close_result),
+        );
+        self.fail_all_pending(error.clone(), incident_id);
         self.reset_lifecycle();
+        self.transport
+            .record_diagnostic_event(incident_id, "gateway", "lifecycle_reset", "");
         let disconnect_handler = self
             .disconnect_handler
             .lock()
             .expect("disconnect_handler poisoned")
             .clone();
         if let Some(handler) = disconnect_handler {
+            self.transport.record_diagnostic_event(
+                incident_id,
+                "gateway",
+                "disconnect_handler_begin",
+                "",
+            );
             handler();
+            self.transport.record_diagnostic_event(
+                incident_id,
+                "gateway",
+                "disconnect_handler_end",
+                "",
+            );
         }
+        self.transport.end_diagnostic_incident(incident_id);
     }
 
     fn start_receive_loop(self: &Arc<Self>) {
@@ -784,6 +850,12 @@ impl GatewayConnection {
                         }
                     }
                     Err(error) => {
+                        connection.transport.record_diagnostic_transport_error(
+                            0,
+                            "recv_payload",
+                            "application_return",
+                            &error,
+                        );
                         connection.handle_disconnect(map_transport_error(error));
                         return;
                     }
@@ -929,16 +1001,65 @@ impl GatewayConnection {
             .remove(&request_id)
     }
 
-    fn fail_all_pending(&self, error: NetworkClientError) {
+    fn record_pending_diagnostic(&self, incident_id: u64) {
+        let now = Instant::now();
+        let pending = self
+            .pending_requests
+            .lock()
+            .expect("pending_requests poisoned")
+            .iter()
+            .map(|(request_id, request)| {
+                (
+                    *request_id,
+                    request.op_code,
+                    request.session_id,
+                    request.offset,
+                    request.length,
+                    now.saturating_duration_since(request.enqueued_at),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (request_id, op_code, session_id, offset, length, age) in pending {
+            self.transport.record_diagnostic_event(
+                incident_id,
+                "gateway",
+                "pending_request_snapshot",
+                format_args!(
+                    "request_id={} op_code={:?} session_id={} offset={:?} length={:?} age_ms={}",
+                    request_id,
+                    op_code,
+                    session_id,
+                    offset,
+                    length,
+                    age.as_millis(),
+                ),
+            );
+        }
+    }
+
+    fn fail_all_pending(&self, error: NetworkClientError, incident_id: u64) {
         let pending = {
             let mut pending = self
                 .pending_requests
                 .lock()
                 .expect("pending_requests poisoned");
-            pending.drain().map(|(_, value)| value).collect::<Vec<_>>()
+            pending.drain().collect::<Vec<_>>()
         };
 
-        for request in pending {
+        for (request_id, request) in pending {
+            self.transport.record_diagnostic_event(
+                incident_id,
+                "gateway",
+                "pending_request_failed",
+                format_args!(
+                    "request_id={} op_code={:?} session_id={} age_ms={} error={}",
+                    request_id,
+                    request.op_code,
+                    request.session_id,
+                    request.enqueued_at.elapsed().as_millis(),
+                    error,
+                ),
+            );
             let _ = request.response_tx.send(Err(error.clone()));
         }
     }
