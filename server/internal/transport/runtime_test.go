@@ -865,13 +865,6 @@ func TestRuntimeReadsHeartbeatWithBoundedDataAdmissionBacklog(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("data handler did not start")
 	}
-	snapshot := runtime.DebugSnapshot()
-	if snapshot.DataActive == 0 || snapshot.DataSlotsUsed == 0 {
-		t.Fatalf("data pipeline state was not captured: %+v", snapshot)
-	}
-	if snapshot.DataOldestActiveOpCode != proto.OpReadAt || snapshot.DataOldestActiveID == 0 {
-		t.Fatalf("oldest active readat was not captured: %+v", snapshot)
-	}
 	conn.enqueueReadPayload(buildPayload(proto.OpConnHeartbeat, 0, 0, nil))
 	select {
 	case <-handler.heartbeatSeen:

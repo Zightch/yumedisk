@@ -160,7 +160,6 @@ pub fn run() {
         }
     };
     let startup_protocol_uri = startup_args.protocol_uri().map(ToOwned::to_owned);
-    let startup_trace_directory = startup_args.log_directory().map(ToOwned::to_owned);
 
     let single_instance_guard = match single_instance::initialize(startup_args.protocol_uri()) {
         Ok(single_instance::StartupAction::Continue(guard)) => guard,
@@ -173,9 +172,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(single_instance_guard)
-        .manage(
-            state::client_state::ClientState::with_network_trace_directory(startup_trace_directory),
-        )
+        .manage(state::client_state::ClientState::default())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
             build_tray(app.handle())?;

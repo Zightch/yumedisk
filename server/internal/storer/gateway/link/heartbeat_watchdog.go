@@ -18,13 +18,6 @@ type linkHeartbeatWatchdog struct {
 	stopOnce         sync.Once
 }
 
-type linkHeartbeatWatchdogSnapshot struct {
-	Timeout   time.Duration
-	Marked    bool
-	Deadline  time.Time
-	Remaining time.Duration
-}
-
 func newLinkHeartbeatWatchdog(timeout time.Duration) *linkHeartbeatWatchdog {
 	return &linkHeartbeatWatchdog{
 		timeout: timeout,
@@ -34,20 +27,6 @@ func newLinkHeartbeatWatchdog(timeout time.Duration) *linkHeartbeatWatchdog {
 
 func (w *linkHeartbeatWatchdog) Mark() {
 	w.deadlineUnixNano.Store(time.Now().Add(w.timeout).UnixNano())
-}
-
-func (w *linkHeartbeatWatchdog) DebugSnapshot() any {
-	deadlineUnixNano := w.deadlineUnixNano.Load()
-	if deadlineUnixNano == 0 {
-		return linkHeartbeatWatchdogSnapshot{Timeout: w.timeout}
-	}
-	deadline := time.Unix(0, deadlineUnixNano)
-	return linkHeartbeatWatchdogSnapshot{
-		Timeout:   w.timeout,
-		Marked:    true,
-		Deadline:  deadline,
-		Remaining: time.Until(deadline),
-	}
 }
 
 func (w *linkHeartbeatWatchdog) Start(conn net.Conn) <-chan error {

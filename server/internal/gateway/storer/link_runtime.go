@@ -131,10 +131,6 @@ func (r *linkRuntime) Serve(ctx context.Context) error {
 	case err := <-done:
 		close(notices)
 		<-noticeDone
-		if err != nil && !errors.Is(err, net.ErrClosed) {
-			r.connection.writer.RecordDropDebug()
-			log.Printf("drop-debug role=server side=gateway-storer connection=%d reason=%q snapshot=%+v", r.connection.id, err, r.connection.debugSnapshot())
-		}
 		return err
 	}
 }

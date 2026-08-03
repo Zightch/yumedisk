@@ -4,7 +4,6 @@ use std::fmt;
 use std::net::TcpStream;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -16,7 +15,6 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
-use std::time::SystemTime;
 
 use rustls::ClientConfig;
 use rustls::ClientConnection;
@@ -38,10 +36,7 @@ use super::protocol_client::SessionDataChangedNotice;
 use super::protocol_client::parse_header;
 use super::protocol_client::parse_request_header;
 use super::server_url::ServerUrl;
-use super::trace::TraceIoOperation;
-use super::trace::TraceSpan;
 use super::transport_client::TransportClient;
-use super::transport_client::TransportDebugSnapshot;
 use super::transport_client::TransportEndpoint;
 use super::transport_client::TransportError;
 use super::transport_client::configure_stream_for_transport;
@@ -75,8 +70,6 @@ pub struct GatewayConnection {
     receive_loop_started: AtomicBool,
     heartbeat_loop_started: AtomicBool,
     disconnect_started: AtomicBool,
-    heartbeat_debug: Mutex<HeartbeatDebugState>,
-    receive_debug: Mutex<ReceiveDebugState>,
 }
 
 impl fmt::Debug for GatewayConnection {
@@ -96,59 +89,7 @@ impl fmt::Debug for GatewayConnection {
 #[derive(Debug)]
 struct PendingRequest {
     op_code: ClientOperationCode,
-    session_id: u64,
-    offset: Option<u64>,
-    length: Option<u32>,
-    enqueued_at: Instant,
     response_tx: mpsc::SyncSender<Result<Vec<u8>, NetworkClientError>>,
-}
-
-#[derive(Debug, Default)]
-struct HeartbeatDebugState {
-    last_sent_at: Option<Instant>,
-    last_response_at: Option<Instant>,
-    deadline: Option<Instant>,
-    request_id: Option<u64>,
-    waiting: bool,
-}
-
-#[derive(Debug, Default)]
-struct ReceiveDebugState {
-    phase: String,
-    phase_since: Option<Instant>,
-    op_code: Option<ClientOperationCode>,
-    request_id: Option<u64>,
-}
-
-#[derive(Debug)]
-#[allow(dead_code)]
-pub(crate) struct GatewayConnectionDebugSnapshot {
-    pub captured_at: SystemTime,
-    pub server: String,
-    pub connected: bool,
-    pub pending_requests: usize,
-    pub oldest_pending_age: Duration,
-    pub oldest_pending_op: Option<ClientOperationCode>,
-    pub oldest_pending_request_id: Option<u64>,
-    pub oldest_pending_session_id: Option<u64>,
-    pub oldest_pending_offset: Option<u64>,
-    pub oldest_pending_length: Option<u32>,
-    pub auth_in_flight: bool,
-    pub open_in_flight: bool,
-    pub active_sessions: usize,
-    pub auth_grants: usize,
-    pub receive_loop_started: bool,
-    pub heartbeat_loop_started: bool,
-    pub heartbeat_waiting: bool,
-    pub heartbeat_request_id: Option<u64>,
-    pub heartbeat_last_sent_age: Duration,
-    pub heartbeat_last_response_age: Duration,
-    pub heartbeat_deadline_remaining: Duration,
-    pub receive_phase: String,
-    pub receive_phase_age: Duration,
-    pub receive_op_code: Option<ClientOperationCode>,
-    pub receive_request_id: Option<u64>,
-    pub transport: TransportDebugSnapshot,
 }
 
 #[derive(Debug)]
@@ -201,21 +142,9 @@ impl GatewayResponseFuture {
 
 impl GatewayConnection {
     pub fn new(server_url: ServerUrl) -> Arc<Self> {
-        Self::new_with_trace_directory(server_url, None)
-    }
-
-    pub fn new_with_trace_directory(
-        server_url: ServerUrl,
-        trace_directory: Option<PathBuf>,
-    ) -> Arc<Self> {
         let endpoint = TransportEndpoint::new(server_url.address().to_string());
         Arc::new(Self {
-            transport: match trace_directory {
-                Some(directory) => {
-                    TransportClient::new_with_trace_directory(endpoint, Some(directory))
-                }
-                None => TransportClient::new(endpoint),
-            },
+            transport: TransportClient::new(endpoint),
             server_url,
             next_request_id: AtomicU64::new(1),
             pending_requests: Mutex::new(HashMap::new()),
@@ -226,8 +155,6 @@ impl GatewayConnection {
             receive_loop_started: AtomicBool::new(false),
             heartbeat_loop_started: AtomicBool::new(false),
             disconnect_started: AtomicBool::new(false),
-            heartbeat_debug: Mutex::new(HeartbeatDebugState::default()),
-            receive_debug: Mutex::new(ReceiveDebugState::default()),
         })
     }
 
@@ -347,17 +274,6 @@ impl GatewayConnection {
         self.send_request_with_priority(payload, true)
     }
 
-    pub(crate) fn trace_scsi_request(
-        &self,
-        operation: TraceIoOperation,
-        session_id: u64,
-        offset: u64,
-        length: u32,
-    ) -> TraceSpan {
-        self.transport
-            .trace_scsi_request(operation, session_id, offset, length)
-    }
-
     fn send_request_with_priority(
         &self,
         payload: Vec<u8>,
@@ -380,10 +296,6 @@ impl GatewayConnection {
                 header.request_id,
                 PendingRequest {
                     op_code: header.op_code,
-                    session_id: header.session_id,
-                    offset: request_io_offset(&header.op_code, &payload),
-                    length: request_io_length(&header.op_code, &payload),
-                    enqueued_at: Instant::now(),
                     response_tx,
                 },
             );
@@ -409,83 +321,6 @@ impl GatewayConnection {
         }
 
         Ok(GatewayResponseFuture { response_rx })
-    }
-
-    pub(crate) fn debug_snapshot(&self) -> GatewayConnectionDebugSnapshot {
-        let now = Instant::now();
-        let (pending_requests, oldest_pending) = {
-            let pending = self
-                .pending_requests
-                .lock()
-                .expect("pending_requests poisoned");
-            let oldest = pending
-                .iter()
-                .min_by_key(|(_, request)| request.enqueued_at)
-                .map(|(request_id, request)| {
-                    (
-                        *request_id,
-                        request.op_code,
-                        request.session_id,
-                        request.offset,
-                        request.length,
-                        now.saturating_duration_since(request.enqueued_at),
-                    )
-                });
-            (pending.len(), oldest)
-        };
-        let (auth_in_flight, open_in_flight, active_sessions, auth_grants) = {
-            let lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
-            (
-                lifecycle.auth_in_flight,
-                lifecycle.open_in_flight,
-                lifecycle.active_sessions.len(),
-                lifecycle.auth_grants.len(),
-            )
-        };
-        let heartbeat = self
-            .heartbeat_debug
-            .lock()
-            .expect("heartbeat debug state poisoned");
-        let receive = self
-            .receive_debug
-            .lock()
-            .expect("receive debug state poisoned");
-        GatewayConnectionDebugSnapshot {
-            captured_at: SystemTime::now(),
-            server: self.server_url.address().to_string(),
-            connected: self.is_connected(),
-            pending_requests,
-            oldest_pending_age: oldest_pending.map_or(Duration::ZERO, |value| value.5),
-            oldest_pending_op: oldest_pending.map(|value| value.1),
-            oldest_pending_request_id: oldest_pending.map(|value| value.0),
-            oldest_pending_session_id: oldest_pending.map(|value| value.2),
-            oldest_pending_offset: oldest_pending.and_then(|value| value.3),
-            oldest_pending_length: oldest_pending.and_then(|value| value.4),
-            auth_in_flight,
-            open_in_flight,
-            active_sessions,
-            auth_grants,
-            receive_loop_started: self.receive_loop_started.load(Ordering::Acquire),
-            heartbeat_loop_started: self.heartbeat_loop_started.load(Ordering::Acquire),
-            heartbeat_waiting: heartbeat.waiting,
-            heartbeat_request_id: heartbeat.request_id,
-            heartbeat_last_sent_age: heartbeat
-                .last_sent_at
-                .map_or(Duration::ZERO, |value| now.saturating_duration_since(value)),
-            heartbeat_last_response_age: heartbeat
-                .last_response_at
-                .map_or(Duration::ZERO, |value| now.saturating_duration_since(value)),
-            heartbeat_deadline_remaining: heartbeat
-                .deadline
-                .map_or(Duration::ZERO, |value| value.saturating_duration_since(now)),
-            receive_phase: receive.phase.clone(),
-            receive_phase_age: receive
-                .phase_since
-                .map_or(Duration::ZERO, |value| now.saturating_duration_since(value)),
-            receive_op_code: receive.op_code,
-            receive_request_id: receive.request_id,
-            transport: self.transport.debug_snapshot(),
-        }
     }
 
     pub(crate) fn send_request_and_wait(
@@ -707,14 +542,6 @@ impl GatewayConnection {
         {
             return;
         }
-        let snapshot = self.debug_snapshot();
-        let report = format!(
-            "drop-debug role=rust-client reason={} snapshot={:?}",
-            error, snapshot
-        );
-        self.transport.record_drop_debug();
-        self.transport.write_drop_debug(&report);
-        eprintln!("{}", report);
         let _ = self.transport.close();
         self.fail_all_pending(error.clone());
         self.reset_lifecycle();
@@ -738,19 +565,18 @@ impl GatewayConnection {
         }
 
         let connection = Arc::clone(self);
-        let (notice_tx, notice_rx) = mpsc::sync_channel::<Vec<u8>>(NOTICE_QUEUE_CAPACITY);
+        let (notice_tx, notice_rx) = mpsc::sync_channel(NOTICE_QUEUE_CAPACITY);
         let notice_connection = Arc::clone(self);
         thread::spawn(move || {
             while let Ok(payload) = notice_rx.recv() {
                 if !notice_connection.is_connected() {
                     return;
                 }
-                notice_connection.mark_receive_dispatch(&payload);
                 let dispatch = catch_unwind(AssertUnwindSafe(|| {
                     notice_connection.dispatch_response(payload)
                 }));
                 match dispatch {
-                    Ok(Ok(())) => notice_connection.clear_receive_dispatch(),
+                    Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         notice_connection.handle_disconnect(error);
                         return;
@@ -765,12 +591,9 @@ impl GatewayConnection {
 
         thread::spawn(move || {
             loop {
-                connection.mark_receive_wait();
                 match connection.transport.recv_payload() {
                     Ok(payload) => {
-                        connection.mark_receive_dispatch(&payload);
                         if is_notice_payload(&payload) {
-                            connection.clear_receive_dispatch();
                             if notice_tx.try_send(payload).is_err() {
                                 connection
                                     .handle_disconnect(NetworkClientError::SessionUnavailable);
@@ -779,8 +602,6 @@ impl GatewayConnection {
                         } else if let Err(error) = connection.dispatch_response(payload) {
                             connection.handle_disconnect(error);
                             return;
-                        } else {
-                            connection.clear_receive_dispatch();
                         }
                     }
                     Err(error) => {
@@ -824,7 +645,6 @@ impl GatewayConnection {
                         return;
                     }
                 };
-                connection.mark_heartbeat_sent(request_id);
                 let response = match future.recv_timeout(CONN_HEARTBEAT_TIMEOUT) {
                     Ok(response) => response,
                     Err(error) => {
@@ -836,7 +656,6 @@ impl GatewayConnection {
                     connection.handle_disconnect(NetworkClientError::Protocol(error));
                     return;
                 }
-                connection.mark_heartbeat_response();
             }
         });
     }
@@ -887,7 +706,6 @@ impl GatewayConnection {
                 request_id: header.request_id,
             },
         )?;
-        let response_duration = pending.enqueued_at.elapsed();
 
         if header.op_code != pending.op_code {
             let error = NetworkClientError::Protocol(
@@ -896,28 +714,10 @@ impl GatewayConnection {
                     actual: header.op_code as u8,
                 },
             );
-            self.transport.trace_request_response(
-                header.request_id,
-                pending.session_id,
-                header.op_code,
-                pending.offset,
-                pending.length,
-                response_duration,
-                false,
-            );
             let _ = pending.response_tx.send(Err(error));
             return Ok(());
         }
 
-        self.transport.trace_request_response(
-            header.request_id,
-            pending.session_id,
-            pending.op_code,
-            pending.offset,
-            pending.length,
-            response_duration,
-            true,
-        );
         let _ = pending.response_tx.send(Ok(payload));
         Ok(())
     }
@@ -942,84 +742,6 @@ impl GatewayConnection {
             let _ = request.response_tx.send(Err(error.clone()));
         }
     }
-
-    fn mark_heartbeat_sent(&self, request_id: u64) {
-        let now = Instant::now();
-        let mut heartbeat = self
-            .heartbeat_debug
-            .lock()
-            .expect("heartbeat debug state poisoned");
-        heartbeat.last_sent_at = Some(now);
-        heartbeat.deadline = Some(now + CONN_HEARTBEAT_TIMEOUT);
-        heartbeat.request_id = Some(request_id);
-        heartbeat.waiting = true;
-    }
-
-    fn mark_heartbeat_response(&self) {
-        let mut heartbeat = self
-            .heartbeat_debug
-            .lock()
-            .expect("heartbeat debug state poisoned");
-        heartbeat.last_response_at = Some(Instant::now());
-        heartbeat.deadline = None;
-        heartbeat.waiting = false;
-    }
-
-    fn mark_receive_wait(&self) {
-        let mut receive = self
-            .receive_debug
-            .lock()
-            .expect("receive debug state poisoned");
-        receive.phase = "recv_payload".to_string();
-        receive.phase_since = Some(Instant::now());
-        receive.op_code = None;
-        receive.request_id = None;
-    }
-
-    fn mark_receive_dispatch(&self, payload: &[u8]) {
-        let header = parse_header(payload).ok();
-        let mut receive = self
-            .receive_debug
-            .lock()
-            .expect("receive debug state poisoned");
-        receive.phase = "dispatch_response".to_string();
-        receive.phase_since = Some(Instant::now());
-        receive.op_code = header.map(|header| header.op_code);
-        receive.request_id = header.map(|header| header.request_id);
-    }
-
-    fn clear_receive_dispatch(&self) {
-        let mut receive = self
-            .receive_debug
-            .lock()
-            .expect("receive debug state poisoned");
-        receive.phase = "idle".to_string();
-        receive.phase_since = Some(Instant::now());
-        receive.op_code = None;
-        receive.request_id = None;
-    }
-}
-
-fn request_io_offset(op_code: &ClientOperationCode, payload: &[u8]) -> Option<u64> {
-    if !matches!(
-        op_code,
-        ClientOperationCode::ReadAt | ClientOperationCode::WriteAt
-    ) || payload.len() < 32
-    {
-        return None;
-    }
-    Some(u64::from_be_bytes(payload[24..32].try_into().ok()?))
-}
-
-fn request_io_length(op_code: &ClientOperationCode, payload: &[u8]) -> Option<u32> {
-    if !matches!(
-        op_code,
-        ClientOperationCode::ReadAt | ClientOperationCode::WriteAt
-    ) || payload.len() < 36
-    {
-        return None;
-    }
-    Some(u32::from_be_bytes(payload[32..36].try_into().ok()?))
 }
 
 fn build_tls_client_config() -> Result<ClientConfig, NetworkClientError> {

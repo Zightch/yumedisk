@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -57,13 +56,6 @@ impl Default for ClientState {
 }
 
 impl ClientState {
-    pub(crate) fn with_network_trace_directory(trace_directory: Option<PathBuf>) -> Self {
-        let mut state = Self::default();
-        state.network_client =
-            Mutex::new(NetworkClientState::with_trace_directory(trace_directory));
-        state
-    }
-
     pub fn begin_or_join_runtime_rescan(&self) -> (bool, RuntimeRescanJoinHandle) {
         let mut coordinator = self
             .runtime_rescan

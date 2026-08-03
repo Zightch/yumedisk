@@ -7,7 +7,6 @@ use std::io::Write;
 use std::net::Shutdown;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -16,16 +15,11 @@ use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
-use std::time::SystemTime;
 
 use super::protocol_client::ClientOperationCode;
 use super::protocol_client::FLAG_NOTICE;
 use super::protocol_client::FLAG_RESPONSE;
 use super::protocol_client::parse_header;
-use super::trace::TraceController;
-use super::trace::TraceEventKind;
-use super::trace::TraceRecorder;
-use super::trace::TraceSnapshot;
 
 pub const FRAME_HEADER_BYTES: usize = 2;
 pub const MIN_FRAME_PAYLOAD_BYTES: usize = 1;
@@ -66,7 +60,6 @@ impl TransportEndpoint {
 pub struct TransportClient {
     endpoint: TransportEndpoint,
     state: Arc<Mutex<TransportState>>,
-    trace: TraceController,
 }
 
 #[derive(Debug)]
@@ -79,8 +72,6 @@ enum TransportState {
 struct ConnectedTransport {
     shutdown_stream: Arc<TcpStream>,
     outgoing: Arc<WriterQueues>,
-    debug: Arc<TransportDebugState>,
-    trace: TraceRecorder,
     incoming_rx: Mutex<Receiver<InboundEvent>>,
 }
 
@@ -90,94 +81,14 @@ type InboundEvent = Result<Vec<u8>, TransportError>;
 struct WriterQueues {
     state: Mutex<WriterQueueState>,
     ready: Condvar,
-    trace: Option<TraceRecorder>,
 }
 
 #[derive(Debug, Default)]
 struct WriterQueueState {
-    heartbeat: VecDeque<OutboundFrame>,
-    urgent: VecDeque<OutboundFrame>,
-    normal: VecDeque<OutboundFrame>,
+    heartbeat: VecDeque<Vec<u8>>,
+    urgent: VecDeque<Vec<u8>>,
+    normal: VecDeque<Vec<u8>>,
     closed: bool,
-}
-
-#[derive(Debug)]
-struct OutboundFrame {
-    payload: Vec<u8>,
-    priority: QueuePriority,
-    frame_id: u64,
-    enqueued_at: Instant,
-}
-
-#[derive(Debug)]
-struct TransportDebugState {
-    state: Mutex<TransportDebugStateInner>,
-}
-
-#[derive(Debug)]
-struct TransportDebugStateInner {
-    phase: &'static str,
-    phase_since: Instant,
-    decoder_buffered: usize,
-    inbound_pending: usize,
-    current: Option<CurrentOutboundFrame>,
-    urgent_writes_started: u64,
-    urgent_writes_completed: u64,
-}
-
-#[derive(Debug)]
-struct CurrentOutboundFrame {
-    priority: QueuePriority,
-    payload_len: usize,
-    written: usize,
-    started_at: Instant,
-}
-
-#[derive(Debug, Clone)]
-pub struct TransportDebugSnapshot {
-    pub captured_at: SystemTime,
-    pub phase: String,
-    pub phase_age: Duration,
-    pub decoder_buffered: usize,
-    pub inbound_pending: usize,
-    pub heartbeat_queue_len: usize,
-    pub urgent_queue_len: usize,
-    pub normal_queue_len: usize,
-    pub heartbeat_oldest_age: Duration,
-    pub urgent_oldest_age: Duration,
-    pub normal_oldest_age: Duration,
-    pub current_priority: Option<String>,
-    pub current_payload_len: usize,
-    pub current_written: usize,
-    pub current_frame_age: Duration,
-    pub urgent_writes_started: u64,
-    pub urgent_writes_completed: u64,
-    pub trace: TraceSnapshot,
-}
-
-impl TransportDebugSnapshot {
-    fn disconnected(trace: TraceSnapshot) -> Self {
-        Self {
-            captured_at: SystemTime::now(),
-            phase: "disconnected".to_string(),
-            phase_age: Duration::ZERO,
-            decoder_buffered: 0,
-            inbound_pending: 0,
-            heartbeat_queue_len: 0,
-            urgent_queue_len: 0,
-            normal_queue_len: 0,
-            heartbeat_oldest_age: Duration::ZERO,
-            urgent_oldest_age: Duration::ZERO,
-            normal_oldest_age: Duration::ZERO,
-            current_priority: None,
-            current_payload_len: 0,
-            current_written: 0,
-            current_frame_age: Duration::ZERO,
-            urgent_writes_started: 0,
-            urgent_writes_completed: 0,
-            trace,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,119 +96,6 @@ enum QueuePriority {
     Urgent,
     Normal,
     Heartbeat,
-}
-
-impl TransportDebugState {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(TransportDebugStateInner {
-                phase: "created",
-                phase_since: Instant::now(),
-                decoder_buffered: 0,
-                inbound_pending: 0,
-                current: None,
-                urgent_writes_started: 0,
-                urgent_writes_completed: 0,
-            }),
-        }
-    }
-
-    fn set_phase(&self, phase: &'static str) {
-        let mut state = self.state.lock().expect("transport debug state poisoned");
-        if state.phase != phase {
-            state.phase = phase;
-            state.phase_since = Instant::now();
-        }
-    }
-
-    fn set_decoder_buffered(&self, buffered: usize) {
-        self.state
-            .lock()
-            .expect("transport debug state poisoned")
-            .decoder_buffered = buffered;
-    }
-
-    fn inbound_received(&self) {
-        self.state
-            .lock()
-            .expect("transport debug state poisoned")
-            .inbound_pending += 1;
-    }
-
-    fn inbound_consumed(&self) {
-        let mut state = self.state.lock().expect("transport debug state poisoned");
-        state.inbound_pending = state.inbound_pending.saturating_sub(1);
-    }
-
-    fn begin_write(&self, frame: &OutboundFrame, priority: QueuePriority) {
-        let mut state = self.state.lock().expect("transport debug state poisoned");
-        state.phase = "write_frame";
-        state.phase_since = Instant::now();
-        state.current = Some(CurrentOutboundFrame {
-            priority,
-            payload_len: frame.payload.len(),
-            written: 0,
-            started_at: Instant::now(),
-        });
-        if priority != QueuePriority::Normal {
-            state.urgent_writes_started += 1;
-        }
-    }
-
-    fn write_progress(&self, written: usize) {
-        let mut state = self.state.lock().expect("transport debug state poisoned");
-        if let Some(current) = state.current.as_mut() {
-            current.written += written;
-        }
-    }
-
-    fn end_write(&self, success: bool) {
-        let mut state = self.state.lock().expect("transport debug state poisoned");
-        if success
-            && state
-                .current
-                .as_ref()
-                .is_some_and(|current| current.priority != QueuePriority::Normal)
-        {
-            state.urgent_writes_completed += 1;
-        }
-        state.current = None;
-    }
-
-    fn snapshot(&self, now: Instant) -> TransportDebugStateInnerSnapshot {
-        let state = self.state.lock().expect("transport debug state poisoned");
-        TransportDebugStateInnerSnapshot {
-            phase: state.phase.to_string(),
-            phase_age: now.saturating_duration_since(state.phase_since),
-            decoder_buffered: state.decoder_buffered,
-            inbound_pending: state.inbound_pending,
-            current_priority: state.current.as_ref().map(|current| current.priority),
-            current_payload_len: state
-                .current
-                .as_ref()
-                .map_or(0, |current| current.payload_len),
-            current_written: state.current.as_ref().map_or(0, |current| current.written),
-            current_frame_age: state.current.as_ref().map_or(Duration::ZERO, |current| {
-                now.saturating_duration_since(current.started_at)
-            }),
-            urgent_writes_started: state.urgent_writes_started,
-            urgent_writes_completed: state.urgent_writes_completed,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct TransportDebugStateInnerSnapshot {
-    phase: String,
-    phase_age: Duration,
-    decoder_buffered: usize,
-    inbound_pending: usize,
-    current_priority: Option<QueuePriority>,
-    current_payload_len: usize,
-    current_written: usize,
-    current_frame_age: Duration,
-    urgent_writes_started: u64,
-    urgent_writes_completed: u64,
 }
 
 #[derive(Debug)]
@@ -351,18 +149,6 @@ impl TransportClient {
         Self {
             endpoint,
             state: Arc::new(Mutex::new(TransportState::Disconnected)),
-            trace: TraceController::from_env("rust-client"),
-        }
-    }
-
-    pub(crate) fn new_with_trace_directory(
-        endpoint: TransportEndpoint,
-        trace_directory: Option<PathBuf>,
-    ) -> Self {
-        Self {
-            endpoint,
-            state: Arc::new(Mutex::new(TransportState::Disconnected)),
-            trace: TraceController::new(trace_directory.as_deref(), "rust-client"),
         }
     }
 
@@ -416,24 +202,14 @@ impl TransportClient {
         if matches!(&*state, TransportState::Connected(_)) {
             return Err(TransportError::AlreadyConnected);
         }
-        let trace = self.trace.recorder();
-        let outgoing = Arc::new(WriterQueues::with_trace(Some(trace.clone())));
-        let debug = Arc::new(TransportDebugState::new());
+        let outgoing = Arc::new(WriterQueues::new());
         let (incoming_tx, incoming_rx) = mpsc::channel();
 
-        spawn_io_loop(
-            stream,
-            Arc::clone(&outgoing),
-            Arc::clone(&debug),
-            trace.clone(),
-            incoming_tx,
-        );
+        spawn_io_loop(stream, Arc::clone(&outgoing), incoming_tx);
 
         *state = TransportState::Connected(Arc::new(ConnectedTransport {
             shutdown_stream: Arc::new(shutdown_stream),
             outgoing,
-            debug,
-            trace,
             incoming_rx: Mutex::new(incoming_rx),
         }));
         Ok(())
@@ -444,88 +220,6 @@ impl TransportClient {
             &*self.state.lock().expect("transport state poisoned"),
             TransportState::Connected(_)
         )
-    }
-
-    pub(crate) fn debug_snapshot(&self) -> TransportDebugSnapshot {
-        let Ok(state) = self.state.lock() else {
-            return TransportDebugSnapshot::disconnected(self.trace.recorder().snapshot());
-        };
-        let TransportState::Connected(connected) = &*state else {
-            return TransportDebugSnapshot::disconnected(self.trace.recorder().snapshot());
-        };
-        connected.debug_snapshot()
-    }
-
-    pub(crate) fn trace_scsi_request(
-        &self,
-        operation: super::trace::TraceIoOperation,
-        session_id: u64,
-        offset: u64,
-        length: u32,
-    ) -> super::trace::TraceSpan {
-        let recorder = self.trace.recorder();
-        let operation_id = recorder.next_id();
-        recorder.record_io(
-            TraceEventKind::ScsiRequest,
-            operation_id,
-            0,
-            session_id,
-            operation.opcode(),
-            offset,
-            length,
-            Duration::ZERO,
-            true,
-        );
-        super::trace::TraceSpan {
-            recorder: Some(recorder),
-            operation_id,
-            opcode: operation.opcode(),
-            session_id,
-            offset,
-            length,
-            started_at: Instant::now(),
-        }
-    }
-
-    pub(crate) fn trace_request_response(
-        &self,
-        request_id: u64,
-        session_id: u64,
-        opcode: ClientOperationCode,
-        offset: Option<u64>,
-        length: Option<u32>,
-        duration: Duration,
-        result: bool,
-    ) {
-        let kind = if matches!(
-            opcode,
-            ClientOperationCode::ReadAt | ClientOperationCode::WriteAt
-        ) {
-            TraceEventKind::DataResponse
-        } else {
-            TraceEventKind::ControlResponse
-        };
-        self.trace.recorder().record_io(
-            kind,
-            0,
-            request_id,
-            session_id,
-            opcode as u8,
-            offset.unwrap_or(0),
-            length.unwrap_or(0),
-            duration,
-            result,
-        );
-    }
-
-    pub(crate) fn record_drop_debug(&self) {
-        let recorder = self.trace.recorder();
-        recorder.record_drop_marker();
-        recorder.flush_for_drop(Duration::from_millis(200));
-    }
-
-    pub(crate) fn write_drop_debug(&self, report: &str) {
-        self.trace.write_drop_debug(report);
     }
 
     pub fn send_payload(&self, payload: Vec<u8>) -> Result<(), TransportError> {
@@ -552,12 +246,8 @@ impl TransportClient {
             .expect("transport incoming receiver poisoned");
 
         match receiver.recv() {
-            Ok(Ok(payload)) => {
-                connected.debug.inbound_consumed();
-                Ok(payload)
-            }
+            Ok(Ok(payload)) => Ok(payload),
             Ok(Err(error)) => {
-                connected.debug.inbound_consumed();
                 self.mark_disconnected();
                 Err(error)
             }
@@ -578,12 +268,10 @@ impl TransportClient {
         };
 
         connected.outgoing.close();
-        connected.trace.flush_for_drop(Duration::from_millis(200));
-        match connected.shutdown_stream.shutdown(Shutdown::Both) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
-            Err(error) => Err(TransportError::Io(error)),
-        }
+        connected
+            .shutdown_stream
+            .shutdown(Shutdown::Both)
+            .map_err(TransportError::Io)
     }
 
     fn connected_state(&self) -> Result<Arc<ConnectedTransport>, TransportError> {
@@ -605,17 +293,15 @@ impl TransportClient {
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
         let connected = self.connected_state()?;
-        let frame_id = connected.trace.next_id();
-        let result = connected
+        connected
             .outgoing
-            .enqueue_with_frame_id(priority, payload, frame_id)
+            .enqueue(priority, payload)
             .map_err(|error| {
                 if matches!(error, TransportError::ConnectionClosed) {
                     self.mark_disconnected();
                 }
                 error
-            });
-        result
+            })
     }
 
     fn enqueue_payload_with_timeout(
@@ -625,45 +311,15 @@ impl TransportClient {
         timeout: Duration,
     ) -> Result<(), TransportError> {
         let connected = self.connected_state()?;
-        let frame_id = connected.trace.next_id();
-        let result = connected
+        connected
             .outgoing
-            .enqueue_with_frame_id_with_timeout(priority, payload, frame_id, timeout)
+            .enqueue_with_timeout(priority, payload, timeout)
             .map_err(|error| {
                 if matches!(error, TransportError::ConnectionClosed) {
                     self.mark_disconnected();
                 }
                 error
-            });
-        result
-    }
-}
-
-impl ConnectedTransport {
-    fn debug_snapshot(&self) -> TransportDebugSnapshot {
-        let now = Instant::now();
-        let queues = self.outgoing.snapshot(now);
-        let debug = self.debug.snapshot(now);
-        TransportDebugSnapshot {
-            captured_at: SystemTime::now(),
-            phase: debug.phase,
-            phase_age: debug.phase_age,
-            decoder_buffered: debug.decoder_buffered,
-            inbound_pending: debug.inbound_pending,
-            heartbeat_queue_len: queues.heartbeat_len,
-            urgent_queue_len: queues.urgent_len,
-            normal_queue_len: queues.normal_len,
-            heartbeat_oldest_age: queues.heartbeat_oldest_age,
-            urgent_oldest_age: queues.urgent_oldest_age,
-            normal_oldest_age: queues.normal_oldest_age,
-            current_priority: debug.current_priority.map(queue_priority_name),
-            current_payload_len: debug.current_payload_len,
-            current_written: debug.current_written,
-            current_frame_age: debug.current_frame_age,
-            urgent_writes_started: debug.urgent_writes_started,
-            urgent_writes_completed: debug.urgent_writes_completed,
-            trace: self.trace.snapshot(),
-        }
+            })
     }
 }
 
@@ -707,39 +363,15 @@ pub fn read_frame_into<'buffer, R: Read>(
 }
 
 pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), TransportError> {
-    write_frame_with_progress(writer, payload, |_| {})
-}
-
-fn write_frame_with_progress<W: Write>(
-    writer: &mut W,
-    payload: &[u8],
-    mut progress: impl FnMut(usize),
-) -> Result<(), TransportError> {
     validate_payload_size(payload.len())?;
 
     let header = u16::try_from(payload.len() - 1)
         .expect("payload length already validated")
         .to_be_bytes();
 
-    write_all_with_progress(writer, &header, &mut progress).map_err(map_io_error_for_write)?;
-    write_all_with_progress(writer, payload, &mut progress).map_err(map_io_error_for_write)?;
+    writer.write_all(&header).map_err(map_io_error_for_write)?;
+    writer.write_all(payload).map_err(map_io_error_for_write)?;
     writer.flush().map_err(map_io_error_for_write)
-}
-
-fn write_all_with_progress<W: Write>(
-    writer: &mut W,
-    mut bytes: &[u8],
-    progress: &mut impl FnMut(usize),
-) -> io::Result<()> {
-    while !bytes.is_empty() {
-        let written = writer.write(bytes)?;
-        if written == 0 {
-            return Err(io::Error::from(io::ErrorKind::WriteZero));
-        }
-        progress(written);
-        bytes = &bytes[written..];
-    }
-    Ok(())
 }
 
 trait TransportIo: Read + Write + Send {}
@@ -748,53 +380,20 @@ impl<T: Read + Write + Send> TransportIo for T {}
 fn spawn_io_loop(
     mut stream: Box<dyn TransportIo>,
     outgoing: Arc<WriterQueues>,
-    debug: Arc<TransportDebugState>,
-    trace: TraceRecorder,
     incoming_tx: mpsc::Sender<InboundEvent>,
 ) {
     thread::spawn(move || {
         let mut decoder = FrameDecoder::default();
         let mut read_buffer = [0u8; 8192];
         loop {
-            if let Some(frame) = outgoing.try_recv_next_frame() {
-                debug.begin_write(&frame, outgoing.priority_of(&frame));
-                let started_at = Instant::now();
-                let (request_id, session_id, opcode) = trace_frame_fields(&frame.payload);
-                trace.record_frame(
-                    TraceEventKind::FrameSendBegin,
-                    frame.frame_id,
-                    request_id,
-                    session_id,
-                    opcode,
-                    frame.priority as u8,
-                    frame.payload.len(),
-                    started_at.saturating_duration_since(frame.enqueued_at),
-                    true,
-                );
-                let write_result =
-                    write_frame_with_progress(&mut stream, &frame.payload, |written| {
-                        debug.write_progress(written);
-                    });
-                debug.end_write(write_result.is_ok());
-                trace.record_frame(
-                    TraceEventKind::FrameSendEnd,
-                    frame.frame_id,
-                    request_id,
-                    session_id,
-                    opcode,
-                    frame.priority as u8,
-                    frame.payload.len(),
-                    started_at.elapsed(),
-                    write_result.is_ok(),
-                );
-                if let Err(error) = write_result {
+            if let Some(payload) = outgoing.try_recv_next() {
+                if let Err(error) = write_frame(&mut stream, &payload) {
                     outgoing.close();
                     let _ = incoming_tx.send(Err(error));
                     return;
                 }
             }
 
-            debug.set_phase("read_socket");
             match stream.read(&mut read_buffer) {
                 Ok(0) => {
                     outgoing.close();
@@ -803,21 +402,7 @@ fn spawn_io_loop(
                 }
                 Ok(read) => match decoder.push(&read_buffer[..read]) {
                     Ok(frames) => {
-                        debug.set_decoder_buffered(decoder.buffered.len());
                         for frame in frames {
-                            let (request_id, session_id, opcode) = trace_frame_fields(&frame);
-                            trace.record_frame(
-                                TraceEventKind::FrameReceived,
-                                trace.next_id(),
-                                request_id,
-                                session_id,
-                                opcode,
-                                1,
-                                frame.len(),
-                                Duration::ZERO,
-                                true,
-                            );
-                            debug.inbound_received();
                             if incoming_tx.send(Ok(frame)).is_err() {
                                 outgoing.close();
                                 return;
@@ -825,7 +410,6 @@ fn spawn_io_loop(
                         }
                     }
                     Err(error) => {
-                        debug.set_decoder_buffered(decoder.buffered.len());
                         outgoing.close();
                         let _ = incoming_tx.send(Err(error));
                         return;
@@ -879,58 +463,30 @@ impl FrameDecoder {
 }
 
 impl WriterQueues {
-    #[cfg(test)]
     fn new() -> Self {
-        Self::with_trace(None)
-    }
-
-    fn with_trace(trace: Option<TraceRecorder>) -> Self {
         Self {
             state: Mutex::new(WriterQueueState::default()),
             ready: Condvar::new(),
-            trace,
         }
     }
 
-    #[cfg(test)]
     fn enqueue(&self, priority: QueuePriority, payload: Vec<u8>) -> Result<(), TransportError> {
-        self.enqueue_with_frame_id(priority, payload, 0)
+        self.enqueue_until(priority, payload, None)
     }
 
-    fn enqueue_with_frame_id(
-        &self,
-        priority: QueuePriority,
-        payload: Vec<u8>,
-        frame_id: u64,
-    ) -> Result<(), TransportError> {
-        self.enqueue_until(priority, payload, frame_id, None)
-    }
-
-    #[cfg(test)]
     fn enqueue_with_timeout(
         &self,
         priority: QueuePriority,
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<(), TransportError> {
-        self.enqueue_with_frame_id_with_timeout(priority, payload, 0, timeout)
-    }
-
-    fn enqueue_with_frame_id_with_timeout(
-        &self,
-        priority: QueuePriority,
-        payload: Vec<u8>,
-        frame_id: u64,
-        timeout: Duration,
-    ) -> Result<(), TransportError> {
-        self.enqueue_until(priority, payload, frame_id, Some(Instant::now() + timeout))
+        self.enqueue_until(priority, payload, Some(Instant::now() + timeout))
     }
 
     fn enqueue_until(
         &self,
         priority: QueuePriority,
         payload: Vec<u8>,
-        frame_id: u64,
         deadline: Option<Instant>,
     ) -> Result<(), TransportError> {
         let mut state = self.state.lock().expect("writer queue poisoned");
@@ -950,35 +506,10 @@ impl WriterQueues {
                 QueuePriority::Normal => OUTBOUND_QUEUE_CAPACITY,
             };
             if queue_len < capacity {
-                let payload_len = payload.len();
-                let (request_id, session_id, opcode) = trace_frame_fields(&payload);
-                let frame = OutboundFrame {
-                    payload,
-                    priority,
-                    frame_id,
-                    enqueued_at: Instant::now(),
-                };
                 match priority {
-                    QueuePriority::Heartbeat => state.heartbeat.push_back(frame),
-                    QueuePriority::Urgent => state.urgent.push_back(frame),
-                    QueuePriority::Normal => state.normal.push_back(frame),
-                }
-                if let Some(trace) = self.trace.as_ref() {
-                    trace.record_frame(
-                        if priority == QueuePriority::Normal {
-                            TraceEventKind::DataQueue
-                        } else {
-                            TraceEventKind::ControlQueue
-                        },
-                        frame_id,
-                        request_id,
-                        session_id,
-                        opcode,
-                        priority as u8,
-                        payload_len,
-                        Duration::ZERO,
-                        true,
-                    );
+                    QueuePriority::Heartbeat => state.heartbeat.push_back(payload),
+                    QueuePriority::Urgent => state.urgent.push_back(payload),
+                    QueuePriority::Normal => state.normal.push_back(payload),
                 }
                 self.ready.notify_all();
                 return Ok(());
@@ -1010,15 +541,15 @@ impl WriterQueues {
         loop {
             if let Some(payload) = state.heartbeat.pop_front() {
                 self.ready.notify_all();
-                return Some(payload.payload);
+                return Some(payload);
             }
             if let Some(payload) = state.urgent.pop_front() {
                 self.ready.notify_all();
-                return Some(payload.payload);
+                return Some(payload);
             }
             if let Some(payload) = state.normal.pop_front() {
                 self.ready.notify_all();
-                return Some(payload.payload);
+                return Some(payload);
             }
             if state.closed {
                 return None;
@@ -1027,7 +558,7 @@ impl WriterQueues {
         }
     }
 
-    fn try_recv_next_frame(&self) -> Option<OutboundFrame> {
+    fn try_recv_next(&self) -> Option<Vec<u8>> {
         let mut state = self.state.lock().expect("writer queue poisoned");
         let payload = state
             .heartbeat
@@ -1055,52 +586,6 @@ impl WriterQueues {
         state.normal.clear();
         self.ready.notify_all();
     }
-
-    fn priority_of(&self, frame: &OutboundFrame) -> QueuePriority {
-        frame.priority
-    }
-
-    fn snapshot(&self, now: Instant) -> WriterQueueSnapshot {
-        let state = self.state.lock().expect("writer queue poisoned");
-        WriterQueueSnapshot {
-            heartbeat_len: state.heartbeat.len(),
-            urgent_len: state.urgent.len(),
-            normal_len: state.normal.len(),
-            heartbeat_oldest_age: oldest_outbound_age(&state.heartbeat, now),
-            urgent_oldest_age: oldest_outbound_age(&state.urgent, now),
-            normal_oldest_age: oldest_outbound_age(&state.normal, now),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct WriterQueueSnapshot {
-    heartbeat_len: usize,
-    urgent_len: usize,
-    normal_len: usize,
-    heartbeat_oldest_age: Duration,
-    urgent_oldest_age: Duration,
-    normal_oldest_age: Duration,
-}
-
-fn oldest_outbound_age(queue: &VecDeque<OutboundFrame>, now: Instant) -> Duration {
-    queue.front().map_or(Duration::ZERO, |frame| {
-        now.saturating_duration_since(frame.enqueued_at)
-    })
-}
-
-fn queue_priority_name(priority: QueuePriority) -> String {
-    match priority {
-        QueuePriority::Heartbeat => "heartbeat".to_string(),
-        QueuePriority::Urgent => "urgent".to_string(),
-        QueuePriority::Normal => "normal".to_string(),
-    }
-}
-
-fn trace_frame_fields(payload: &[u8]) -> (u64, u64, u8) {
-    parse_header(payload)
-        .map(|header| (header.request_id, header.session_id, header.op_code as u8))
-        .unwrap_or((0, 0, 0))
 }
 
 fn validate_urgent_control_payload(payload: &[u8]) -> Result<(), TransportError> {
@@ -1205,7 +690,6 @@ mod tests {
     use super::MAX_FRAME_PAYLOAD_BYTES;
     use super::QueuePriority;
     use super::TransportClient;
-    use super::TransportDebugState;
     use super::TransportEndpoint;
     use super::TransportError;
     use super::URGENT_QUEUE_CAPACITY;
@@ -1448,34 +932,6 @@ mod tests {
     }
 
     #[test]
-    fn transport_debug_snapshot_separates_current_frame_and_urgent_queue() {
-        let queues = WriterQueues::new();
-        queues
-            .enqueue(QueuePriority::Normal, b"normal-current".to_vec())
-            .expect("enqueue normal frame");
-        let current = queues.try_recv_next_frame().expect("select current frame");
-        queues
-            .enqueue(
-                QueuePriority::Heartbeat,
-                build_payload(ClientOperationCode::ConnHeartbeat, 0),
-            )
-            .expect("enqueue heartbeat frame");
-
-        let debug = TransportDebugState::new();
-        debug.begin_write(&current, current.priority);
-        debug.write_progress(3);
-        let now = Instant::now();
-        let queue_snapshot = queues.snapshot(now);
-        let io_snapshot = debug.snapshot(now);
-
-        assert_eq!(queue_snapshot.heartbeat_len, 1);
-        assert_eq!(io_snapshot.current_priority, Some(QueuePriority::Normal));
-        assert_eq!(io_snapshot.current_payload_len, b"normal-current".len());
-        assert_eq!(io_snapshot.current_written, 3);
-        assert!(io_snapshot.current_frame_age >= Duration::ZERO);
-    }
-
-    #[test]
     fn writer_queues_bound_urgent_enqueue_when_full() {
         let queues = WriterQueues::new();
         let urgent_payload = build_payload(ClientOperationCode::ConnHeartbeat, 0);
@@ -1610,12 +1066,8 @@ mod tests {
             .expect("second receiver should join")
             .expect("second receiver should get payload");
 
-        let mut received = vec![first_payload, second_payload];
-        received.sort();
-        assert_eq!(
-            received,
-            vec![b"first-inbound".to_vec(), b"second-inbound".to_vec()]
-        );
+        assert_eq!(first_payload, b"first-inbound");
+        assert_eq!(second_payload, b"second-inbound");
 
         controller.close();
         transport.close().expect("close controlled transport");

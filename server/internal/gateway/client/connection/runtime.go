@@ -38,10 +38,6 @@ type Watchdog interface {
 	Stop()
 }
 
-type debugWatchdog interface {
-	DebugSnapshot() any
-}
-
 type Handler struct {
 	parent Parent
 	state  *State
@@ -168,10 +164,6 @@ func ServeAcceptedConnection(
 		_ = runtime.Close()
 		<-done
 	case err := <-watchdogErr:
-		if err != nil && !errors.Is(err, net.ErrClosed) {
-			runtime.RecordDropDebug()
-			log.Printf("drop-debug role=server side=client connection=%d reason=%q watchdog=%+v runtime=%+v", state.ID, err, watchdogSnapshot(watchdog), runtime.DebugSnapshot())
-		}
 		_ = runtime.Close()
 		<-done
 		if err != nil && !errors.Is(err, net.ErrClosed) {
@@ -182,18 +174,9 @@ func ServeAcceptedConnection(
 			closeReason = proto.SessionCloseReasonProtocolError
 		}
 		if err != nil && !errors.Is(err, net.ErrClosed) {
-			runtime.RecordDropDebug()
-			log.Printf("drop-debug role=server side=client connection=%d reason=%q runtime=%+v", state.ID, err, runtime.DebugSnapshot())
 			log.Printf("%s connection %d runtime: %v", logPrefix, state.ID, err)
 		}
 	}
-}
-
-func watchdogSnapshot(watchdog Watchdog) any {
-	if debug, ok := watchdog.(debugWatchdog); ok {
-		return debug.DebugSnapshot()
-	}
-	return "unavailable"
 }
 
 func isProtocolViolation(err error) bool {

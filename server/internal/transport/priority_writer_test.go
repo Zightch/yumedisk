@@ -140,34 +140,6 @@ func TestPriorityWriterAllowsNormalProgressDuringUrgentBurst(t *testing.T) {
 	}
 }
 
-func TestPriorityWriterDebugSnapshotKeepsCurrentFrameSeparateFromUrgentQueue(t *testing.T) {
-	conn := newScriptedConn(true)
-	defer conn.Close()
-
-	writer := NewPriorityWriter(conn)
-	defer writer.Close()
-
-	if err := writer.WritePayload([]byte("normal-current")); err != nil {
-		t.Fatalf("enqueue current payload: %v", err)
-	}
-	conn.waitFirstFrameStarted(t)
-	if err := writer.WriteUrgentControl(buildPayload(proto.OpConnHeartbeat, 0, 0, nil)); err != nil {
-		t.Fatalf("enqueue urgent payload: %v", err)
-	}
-	time.Sleep(time.Millisecond)
-
-	snapshot := writer.DebugSnapshot()
-	if snapshot.CurrentPriority != "normal" || snapshot.CurrentPayloadBytes != len("normal-current") {
-		t.Fatalf("current frame was not captured: %+v", snapshot)
-	}
-	if snapshot.HeartbeatQueueLen != 1 || snapshot.HeartbeatOldestAge <= 0 {
-		t.Fatalf("urgent queue was not captured: %+v", snapshot)
-	}
-	if snapshot.CurrentWrittenBytes >= snapshot.CurrentPayloadBytes+2 {
-		t.Fatalf("current write progress is invalid: %+v", snapshot)
-	}
-}
-
 func TestPriorityWriterWriteDeadlineClosesBlockedFrame(t *testing.T) {
 	t.Parallel()
 

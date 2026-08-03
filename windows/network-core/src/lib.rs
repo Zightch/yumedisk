@@ -9,7 +9,6 @@ mod runtime_config;
 mod server_url;
 mod session_describer;
 mod session_opener;
-mod trace;
 mod transport_client;
 
 pub mod client {
@@ -21,7 +20,6 @@ pub mod client {
     pub use crate::protocol_client::SessionDataChangedNotice;
     pub use crate::session_describer::{SessionDescriber, SessionMetadata};
     pub use crate::session_opener::SessionOpener;
-    pub use crate::trace::{TraceIoOperation, TraceSpan};
 }
 
 pub mod config {
@@ -46,10 +44,8 @@ pub mod protocol {
 }
 
 pub mod transport {
-    pub use crate::trace::TraceSnapshot;
     pub use crate::transport_client::{
-        MAX_FRAME_PAYLOAD_BYTES, TransportDebugSnapshot, TransportEndpoint, TransportError,
-        read_frame_into, write_frame,
+        MAX_FRAME_PAYLOAD_BYTES, TransportEndpoint, TransportError, read_frame_into, write_frame,
     };
 }
 

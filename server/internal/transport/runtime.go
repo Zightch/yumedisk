@@ -60,9 +60,7 @@ type Runtime struct {
 
 	mu       sync.RWMutex
 	writer   *PriorityWriter
-	trace    *traceRecorder
 	metrics  *runtimeMetrics
-	debug    *runtimeDebugState
 	done     chan struct{}
 	stopOnce sync.Once
 	errMu    sync.Mutex
@@ -92,17 +90,14 @@ func NewRuntimeWithProfile(
 	writeTimeout time.Duration,
 ) *Runtime {
 	ctx, cancel := context.WithCancel(context.Background())
-	trace := newTraceRecorder("server-runtime")
 	return &Runtime{
 		conn:          conn,
 		handler:       handler,
 		profile:       profile,
 		ctx:           ctx,
 		cancel:        cancel,
-		writer:        newPriorityWriterWithTrace(conn, writeTimeout, trace, false),
-		trace:         trace,
+		writer:        NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
 		metrics:       &runtimeMetrics{},
-		debug:         newRuntimeDebugState(),
 		done:          make(chan struct{}),
 		closeBarriers: make(map[uint64]*sessionCloseState),
 	}
@@ -110,40 +105,6 @@ func NewRuntimeWithProfile(
 
 func (r *Runtime) Metrics() RuntimeMetricsSnapshot {
 	return r.metrics.snapshot(r.writer.metricsSnapshot())
-}
-
-func (r *Runtime) DebugSnapshot() RuntimeDebugSnapshot {
-	now := time.Now()
-	fields := r.debug.snapshot(now)
-	return RuntimeDebugSnapshot{
-		CapturedAt:              now,
-		ReaderPhase:             fields.ReaderPhase,
-		ReaderPhaseAge:          fields.ReaderPhaseAge,
-		HeartbeatQueueLen:       fields.HeartbeatQueueLen,
-		LifecycleQueueLen:       fields.LifecycleQueueLen,
-		DataIngressQueueLen:     fields.DataIngressQueueLen,
-		DataIngressQueueCap:     fields.DataIngressQueueCap,
-		DataSlotsUsed:           fields.DataSlotsUsed,
-		DataSlotsCap:            fields.DataSlotsCap,
-		DataPending:             fields.DataPending,
-		DataActive:              fields.DataActive,
-		DataOldestPendingAge:    fields.DataOldestPendingAge,
-		DataOldestActiveAge:     fields.DataOldestActiveAge,
-		DataOldestPendingOpCode: fields.DataOldestPendingOpCode,
-		DataOldestPendingID:     fields.DataOldestPendingID,
-		DataOldestPendingOffset: fields.DataOldestPendingOffset,
-		DataOldestPendingLength: fields.DataOldestPendingLength,
-		DataOldestActiveOpCode:  fields.DataOldestActiveOpCode,
-		DataOldestActiveID:      fields.DataOldestActiveID,
-		DataOldestActiveOffset:  fields.DataOldestActiveOffset,
-		DataOldestActiveLength:  fields.DataOldestActiveLength,
-		CurrentControlOpCode:    fields.CurrentControlOpCode,
-		CurrentControlRequestID: fields.CurrentControlRequestID,
-		CurrentControlAge:       fields.CurrentControlAge,
-		Writer:                  r.writer.DebugSnapshot(),
-		Metrics:                 r.Metrics(),
-		Trace:                   r.trace.snapshot(),
-	}
 }
 
 func (r *Runtime) Run() error {
@@ -162,11 +123,8 @@ func (r *Runtime) Run() error {
 	go r.runDataWorker(dataWorkerTwo, dataCompletions)
 
 	buffer := make([]byte, MaxPayloadSize)
-	r.debug.setDataSlots(0, dataPipelineCapacity)
-	r.debug.setQueues(0, 0, 0, dataPipelineCapacity)
 
 	for {
-		r.debug.setReaderPhase("read_socket")
 		conn := r.currentConn()
 		if conn == nil {
 			return nil
@@ -183,8 +141,6 @@ func (r *Runtime) Run() error {
 			r.stop(err)
 			return err
 		}
-		readAt := time.Now()
-		r.trace.recordFrame("frame_received", payload, r.trace.nextFrameID(), priorityNormal, 0, true)
 
 		frame := append([]byte(nil), payload...)
 		classified, err := ClassifyFrame(frame, r.profile)
@@ -215,40 +171,27 @@ func (r *Runtime) Run() error {
 			target = lifecycle
 		}
 		if lane == FrameLaneData {
-			r.debug.setReaderPhase("wait_data_slot")
 			select {
 			case dataSlots <- struct{}{}:
-				r.debug.setDataSlots(len(dataSlots), cap(dataSlots))
 			case <-r.done:
 				return r.terminalError()
 			}
-			debugID := r.debug.admitData(classified.Frame)
-			queuedAt := time.Now()
 			select {
 			case data <- dataIngress{
 				frame:               classified.Frame,
-				debugID:             debugID,
 				admittedBeforeClose: !r.sessionCloseStarted(classified.Frame.Header.SessionID),
-				queuedAt:            queuedAt,
 			}:
-				r.trace.recordRequest("data_queue", classified.Frame, debugID, time.Since(readAt), true)
-				r.debug.setQueues(len(heartbeats), len(lifecycle), len(data), cap(data))
 			case <-r.done:
-				r.debug.finishData(debugID)
 				<-dataSlots
-				r.debug.setDataSlots(len(dataSlots), cap(dataSlots))
 				return r.terminalError()
 			}
 			continue
 		}
 
 		r.metrics.observeControlRead()
-		control := controlFrame{frame: classified.Frame, readAt: readAt}
-		r.debug.setReaderPhase("wait_control_lane")
+		control := controlFrame{frame: classified.Frame, readAt: time.Now()}
 		select {
 		case target <- control:
-			r.trace.recordRequest("control_queue", control.frame, 0, time.Since(control.readAt), true)
-			r.debug.setQueues(len(heartbeats), len(lifecycle), len(data), cap(data))
 		case <-r.done:
 			return r.terminalError()
 		}
@@ -262,21 +205,12 @@ type controlFrame struct {
 
 type dataIngress struct {
 	frame               Frame
-	debugID             uint64
 	admittedBeforeClose bool
-	queuedAt            time.Time
 }
 
 func (r *Runtime) Close() error {
 	r.stop(nil)
 	return nil
-}
-
-// RecordDropDebug preserves the event timeline before a watchdog or transport
-// failure closes the runtime.
-func (r *Runtime) RecordDropDebug() {
-	r.trace.recordDropMarker()
-	r.trace.flushForDrop(200 * time.Millisecond)
 }
 
 func (r *Runtime) WritePayload(payload []byte) error {
@@ -324,13 +258,8 @@ func (r *Runtime) runLane(payloads <-chan controlFrame) {
 		case <-r.done:
 			return
 		case frame := <-payloads:
-			r.debug.setControlQueueLen(len(payloads), false)
-			r.debug.setCurrentControl(frame)
-			handlerStartedAt := time.Now()
-			r.trace.recordRequest("control_handler_start", frame.frame, 0, handlerStartedAt.Sub(frame.readAt), true)
 			r.metrics.observeControlHandlerStart(frame.readAt, time.Now())
 			response, err := r.handleFrame(frame.frame)
-			r.debug.clearCurrentControl()
 			if err != nil {
 				r.stop(err)
 				return
@@ -342,7 +271,6 @@ func (r *Runtime) runLane(payloads <-chan controlFrame) {
 				r.stop(err)
 				return
 			}
-			r.trace.recordRequest("control_response_enqueued", frame.frame, 0, time.Since(frame.readAt), true)
 			if IsUrgentControlPayload(response) {
 				r.metrics.observeControlResponseEnqueued(frame.readAt, time.Now())
 			}
@@ -356,14 +284,9 @@ func (r *Runtime) runLifecycleLane(payloads <-chan controlFrame) {
 		case <-r.done:
 			return
 		case frame := <-payloads:
-			r.debug.setControlQueueLen(len(payloads), true)
-			r.debug.setCurrentControl(frame)
-			handlerStartedAt := time.Now()
-			r.trace.recordRequest("control_handler_start", frame.frame, 0, handlerStartedAt.Sub(frame.readAt), true)
 			r.metrics.observeControlHandlerStart(frame.readAt, time.Now())
 			sessionID, isClose := frame.frame.Header.SessionID, frame.frame.Header.OpCode == proto.OpSessionCloseNotice && frame.frame.Header.Flags == proto.FlagNotice
 			response, err := r.handleFrame(frame.frame)
-			r.debug.clearCurrentControl()
 			if err != nil {
 				r.stop(err)
 				return
@@ -373,7 +296,6 @@ func (r *Runtime) runLifecycleLane(payloads <-chan controlFrame) {
 					r.stop(err)
 					return
 				}
-				r.trace.recordRequest("control_response_enqueued", frame.frame, 0, time.Since(frame.readAt), true)
 				if IsUrgentControlPayload(response) {
 					r.metrics.observeControlResponseEnqueued(frame.readAt, time.Now())
 				}
@@ -390,10 +312,7 @@ type dataTask struct {
 	sessionID           uint64
 	opCode              uint8
 	workerID            uint8
-	debugID             uint64
 	admittedBeforeClose bool
-	queuedAt            time.Time
-	startedAt           time.Time
 }
 
 type dataSessionQueue struct {
@@ -430,11 +349,8 @@ func (r *Runtime) runDataScheduler(
 				frame:               ingress.frame,
 				sessionID:           header.SessionID,
 				opCode:              header.OpCode,
-				debugID:             ingress.debugID,
 				admittedBeforeClose: ingress.admittedBeforeClose,
-				queuedAt:            ingress.queuedAt,
 			})
-			r.debug.setDataIngress(len(payloads), cap(payloads))
 		case task := <-completions:
 			switch task.workerID {
 			case 1:
@@ -459,7 +375,6 @@ func (r *Runtime) runDataScheduler(
 			}
 			select {
 			case <-slots:
-				r.debug.setDataSlots(len(slots), cap(slots))
 			default:
 				r.stop(errors.New("data scheduler slot accounting mismatch"))
 				return
@@ -507,7 +422,6 @@ func (r *Runtime) dispatchDataTask(
 		}
 
 		queue.pending = queue.pending[1:]
-		r.debug.startData(task.debugID)
 		if task.opCode == proto.OpReadAt {
 			queue.activeReads++
 		} else {
@@ -531,8 +445,6 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 					return
 				}
 			}
-			task.startedAt = time.Now()
-			r.trace.recordRequest("data_handler_start", task.frame, task.debugID, task.startedAt.Sub(task.queuedAt), true)
 			response, err := r.handleDataPayload(task.frame)
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return
@@ -547,11 +459,9 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 					r.stop(err)
 					return
 				}
-				r.trace.recordRequest("data_response_enqueued", task.frame, task.debugID, time.Since(task.queuedAt), true)
 			}
 			select {
 			case completions <- task:
-				r.debug.finishData(task.debugID)
 			case <-r.done:
 				return
 			}
@@ -636,8 +546,6 @@ func (r *Runtime) isStopped() bool {
 
 func (r *Runtime) stop(err error) {
 	if err != nil {
-		r.trace.recordDropMarker()
-		r.trace.flushForDrop(200 * time.Millisecond)
 		r.errMu.Lock()
 		if r.err == nil {
 			r.err = err
@@ -653,7 +561,6 @@ func (r *Runtime) stop(err error) {
 		r.conn = nil
 		r.mu.Unlock()
 		r.writer.Close()
-		r.trace.close()
 		if conn != nil {
 			_ = conn.Close()
 		}
@@ -689,10 +596,6 @@ func ReadFrameInto(r io.Reader, buffer []byte) ([]byte, error) {
 }
 
 func WriteFrame(w io.Writer, payload []byte) error {
-	return writeFrameWithProgress(w, payload, nil)
-}
-
-func writeFrameWithProgress(w io.Writer, payload []byte, progress func(int)) error {
 	if len(payload) < MinPayloadSize || len(payload) > MaxPayloadSize {
 		return fmt.Errorf("%w: %d", ErrPayloadOutOfRange, len(payload))
 	}
@@ -700,29 +603,22 @@ func writeFrameWithProgress(w io.Writer, payload []byte, progress func(int)) err
 	var header [2]byte
 	binary.BigEndian.PutUint16(header[:], uint16(len(payload)-1))
 
-	if err := writeFullWithProgress(w, header[:], progress); err != nil {
+	if err := writeFull(w, header[:]); err != nil {
 		return err
 	}
-	if err := writeFullWithProgress(w, payload, progress); err != nil {
+	if err := writeFull(w, payload); err != nil {
 		return err
 	}
 	return nil
 }
 
 func writeFull(w io.Writer, data []byte) error {
-	return writeFullWithProgress(w, data, nil)
-}
-
-func writeFullWithProgress(w io.Writer, data []byte, progress func(int)) error {
 	for len(data) > 0 {
 		written, err := w.Write(data)
 		if written < 0 || written > len(data) {
 			return fmt.Errorf("invalid write count %d", written)
 		}
 		data = data[written:]
-		if progress != nil && written > 0 {
-			progress(written)
-		}
 		if err != nil {
 			return err
 		}
