@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
 $scriptPath = $MyInvocation.MyCommand.Path
-$packageDir = Split-Path -LiteralPath $scriptPath -Parent
+$packageDir = [System.IO.Path]::GetDirectoryName($scriptPath)
 $runDir = $null
 $runtimeInfo = $null
 $exitCode = 1
