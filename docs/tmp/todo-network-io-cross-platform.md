@@ -155,10 +155,29 @@ socket owner / readiness loop
 - notice 已有独立 notice worker，但 notice 队列满、handler 长时间阻塞和断线收束仍需要明确的容量、取消和 debug 证据。
 - 数据异步流水线属于上层数据面；network-core 负责 transport readiness、frame 状态、响应分发和 pending request，不应把磁盘处理塞回 socket owner。
 
+### 2.5 Windows 外置 API 诊断现状
+
+为避免再次通过修改 `tauri-client` / `network-core` 热路径改变 997 的出现时序，当前已经撤回应用内自动诊断，改为独立的 [Windows API 外置诊断工具](../../tools/windows-api-diagnostic/README.md)：
+
+- 启动器以挂起状态创建目标进程，注入 DLL，并等待 hook 就绪事件；注入或 hook 失败时不允许目标程序继续运行。
+- DLL 使用 IAT hook 观测目标主程序和同目录应用 DLL，不修改 `rust-cli`、`tauri-client` 或 `network-core` 代码。
+- 已覆盖同步 Winsock、overlapped Winsock、完成 API、Win32 文件/设备 API、NT 文件/设备 API、错误获取以及正常退出前日志收束。
+- 真实 997 会记录 API 返回点的用户态调用栈、socket/handle、`OVERLAPPED`、请求与完成字节数，并开启三秒后续窗口，继续记录应用层调用了哪些 I/O、错误获取、关闭和等待 API。
+- `STATUS_PENDING=259` 与 Win32/Winsock 997 分开处理。NT pending 会关联等待对象和 `IO_STATUS_BLOCK`，但正常 pending 不单独触发高频事故日志。
+- hook 热路径只做固定容量入队和必要状态记录，格式化、磁盘写入和 PDB 符号化由独立线程完成；DLL 固定到目标进程生命周期，避免动态卸载时工作线程落入已卸载代码。
+- 已通过 TCP lab 验证 `WSARecv -> 997 -> WSAGetLastError -> WSAGetOverlappedResult`，并通过独立 NT 命名管道实验验证 `NtReadFile -> STATUS_PENDING -> WaitForSingleObject -> IO_STATUS_BLOCK`。
+
+当前 Rust toolchain 源码也已核对：`std::net::TcpStream` 标量读写走同步 `recv` / `send`；vectored 读写虽然调用 `WSARecv` / `WSASend`，但 `OVERLAPPED` 为 null；标准文件打开走 `CreateFileW`，同步文件读写才走 `NtReadFile` / `NtWriteFile` 和 `IO_STATUS_BLOCK` 完成链。这意味着用户机若再次出现非空 `OVERLAPPED` 的 997，可以直接排除当前标准库同步 `TcpStream` 标量路径；若只出现 NT 259，则不能把它当成 Win32 997。
+
+该工具只能提供用户态边界证据。通过未观测 `GetProcAddress` 调用的函数、直接 syscall、未 patch 的系统 DLL 内部调用和 KMDF/WDF 内核栈仍不在当前范围；若现场最终指向内核，必须升级到 ETW/WPR 或内核调试。
+
 ## 3. 工作内容
 
 ### 3.1 用户机 997 来源确认
 
+- [x] 建立外置 DLL 诊断工具，确保不修改客户端生产 I/O 路径即可抓取 997 返回点、用户态栈和三秒后续应用调用。
+- [x] 为外置工具补齐启动就绪握手、固定容量事件环、独立日志线程、退出前收束和原始错误恢复。
+- [x] 在可控实验中验证 Winsock 997 生命周期和 NT `STATUS_PENDING` 完成链。
 - [ ] 对用户机日志中的每一条 997 建立时间线：进程、线程、模块、I/O 操作、request ID、socket/handle、时间和后续完成事件。
 - [ ] 确认调用 API 是 `WSARecv/WSASend`、普通 `recv/send`、`ReadFile/WriteFile`、KMDF/WDF 请求，还是其他封装。
 - [ ] 确认调用是否带 OVERLAPPED，是否返回 `SOCKET_ERROR`/`ERROR_IO_PENDING`，完成通知来自 IOCP、事件、回调还是其他线程。
@@ -173,7 +192,7 @@ socket owner / readiness loop
 - [x] 覆盖 Linux `linux_server-root` 同参数对照，并保留 Rust 版本、平台和参数。
 - [x] 覆盖分片读取、延迟读取、延迟 accept、小接收窗口和部分写。
 - [ ] 增加明确的 `Progress/RetryableNoProgress/PendingCompletion/Closed/Fatal` 结果字段。
-- [ ] 增加 Windows 原生 overlapped/IOCP 对照实验，明确验证 997 的真正完成流程；该实验必须与 `std::net::TcpStream` 实验分开。
+- [x] 增加 Windows 原生 overlapped 对照实验，明确验证 997 的真正完成流程；该实验与 `std::net::TcpStream` 实验分开。
 - [ ] 增加 readiness 事件驱动场景，验证等待 readiness 后不会 busy-spin。
 - [ ] 保留每次实验的参数、Rust 版本、原始错误、字节偏移、完成时间和 peer 观察字节数。
 
@@ -209,7 +228,7 @@ socket owner / readiness loop
 - [ ] heartbeat、auth/open、close notice 和普通 data response 在并发条件下 request ID 不错配。
 - [ ] 阻塞 data handler、阻塞 notice handler、慢 normal writer 不影响 socket reader 和 control lane。
 - [ ] writer retry、connection close、cancel、TLS error 和 peer EOF 都能唤醒所有等待方并收束 worker。
-- [ ] 997 overlapped 实验验证“提交 -> pending -> completion -> buffer release”的完整生命周期。
+- [x] 997 overlapped 实验验证“提交 -> pending -> completion -> buffer release”的完整生命周期。
 - [ ] 完成 `cargo test`、必要的并发/时序测试、Windows/Linux lab 回归、`cargo fmt --check` 和 `git diff --check`。
 
 ## 4. 开发原则约束
