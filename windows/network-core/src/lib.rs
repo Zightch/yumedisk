@@ -1,6 +1,5 @@
 mod connection_authenticator;
 mod crypto_win32;
-mod diagnostic;
 mod disk_session;
 mod error;
 mod gateway_connection;

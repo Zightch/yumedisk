@@ -18,8 +18,6 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
-use super::diagnostic::DiagnosticController;
-use super::diagnostic::DiagnosticRecorder;
 use super::protocol_client::ClientOperationCode;
 use super::protocol_client::FLAG_NOTICE;
 use super::protocol_client::FLAG_RESPONSE;
@@ -69,8 +67,6 @@ pub struct TransportClient {
     endpoint: TransportEndpoint,
     state: Arc<Mutex<TransportState>>,
     trace: TraceController,
-    diagnostic: DiagnosticController,
-    last_error_snapshot: Mutex<Option<TransportDebugSnapshot>>,
 }
 
 #[derive(Debug)]
@@ -356,8 +352,6 @@ impl TransportClient {
             endpoint,
             state: Arc::new(Mutex::new(TransportState::Disconnected)),
             trace: TraceController::from_env("rust-client"),
-            diagnostic: DiagnosticController::from_env("rust-client"),
-            last_error_snapshot: Mutex::new(None),
         }
     }
 
@@ -369,8 +363,6 @@ impl TransportClient {
             endpoint,
             state: Arc::new(Mutex::new(TransportState::Disconnected)),
             trace: TraceController::new(trace_directory.as_deref(), "rust-client"),
-            diagnostic: DiagnosticController::new(trace_directory.as_deref(), "rust-client"),
-            last_error_snapshot: Mutex::new(None),
         }
     }
 
@@ -425,11 +417,6 @@ impl TransportClient {
             return Err(TransportError::AlreadyConnected);
         }
         let trace = self.trace.recorder();
-        let diagnostic = self.diagnostic.recorder();
-        *self
-            .last_error_snapshot
-            .lock()
-            .expect("transport error snapshot poisoned") = None;
         let outgoing = Arc::new(WriterQueues::with_trace(Some(trace.clone())));
         let debug = Arc::new(TransportDebugState::new());
         let (incoming_tx, incoming_rx) = mpsc::channel();
@@ -439,7 +426,6 @@ impl TransportClient {
             Arc::clone(&outgoing),
             Arc::clone(&debug),
             trace.clone(),
-            diagnostic.clone(),
             incoming_tx,
         );
 
@@ -465,15 +451,6 @@ impl TransportClient {
             return TransportDebugSnapshot::disconnected(self.trace.recorder().snapshot());
         };
         let TransportState::Connected(connected) = &*state else {
-            if let Some(snapshot) = self
-                .last_error_snapshot
-                .lock()
-                .expect("transport error snapshot poisoned")
-                .as_ref()
-                .cloned()
-            {
-                return snapshot;
-            }
             return TransportDebugSnapshot::disconnected(self.trace.recorder().snapshot());
         };
         connected.debug_snapshot()
@@ -551,48 +528,6 @@ impl TransportClient {
         self.trace.write_drop_debug(report);
     }
 
-    pub(crate) fn begin_diagnostic_incident(&self, trigger: &str) -> u64 {
-        self.diagnostic.recorder().begin_incident(trigger)
-    }
-
-    pub(crate) fn end_diagnostic_incident(&self, incident_id: u64) {
-        let recorder = self.diagnostic.recorder();
-        recorder.end_incident(incident_id);
-        recorder.flush_for_drop(Duration::from_millis(200));
-    }
-
-    pub(crate) fn record_diagnostic_event(
-        &self,
-        incident_id: u64,
-        layer: &str,
-        event: &str,
-        fields: impl std::fmt::Display,
-    ) {
-        self.diagnostic
-            .recorder()
-            .record_event(incident_id, layer, event, fields);
-    }
-
-    pub(crate) fn record_diagnostic_transport_error(
-        &self,
-        incident_id: u64,
-        api: &str,
-        phase: &str,
-        error: &TransportError,
-    ) {
-        let (raw_os_error, error_text) = match error {
-            TransportError::Io(error) => (error.raw_os_error(), error.to_string()),
-            _ => (None, error.to_string()),
-        };
-        self.diagnostic.recorder().record_transport_error(
-            incident_id,
-            api,
-            phase,
-            &error_text,
-            raw_os_error,
-        );
-    }
-
     pub fn send_payload(&self, payload: Vec<u8>) -> Result<(), TransportError> {
         validate_payload_size(payload.len())?;
         self.enqueue_payload(QueuePriority::Normal, payload)
@@ -623,18 +558,10 @@ impl TransportClient {
             }
             Ok(Err(error)) => {
                 connected.debug.inbound_consumed();
-                *self
-                    .last_error_snapshot
-                    .lock()
-                    .expect("transport error snapshot poisoned") = Some(connected.debug_snapshot());
                 self.mark_disconnected();
                 Err(error)
             }
             Err(_) => {
-                *self
-                    .last_error_snapshot
-                    .lock()
-                    .expect("transport error snapshot poisoned") = Some(connected.debug_snapshot());
                 self.mark_disconnected();
                 Err(TransportError::ConnectionClosed)
             }
@@ -823,7 +750,6 @@ fn spawn_io_loop(
     outgoing: Arc<WriterQueues>,
     debug: Arc<TransportDebugState>,
     trace: TraceRecorder,
-    diagnostic: DiagnosticRecorder,
     incoming_tx: mpsc::Sender<InboundEvent>,
 ) {
     thread::spawn(move || {
@@ -862,13 +788,6 @@ fn spawn_io_loop(
                     write_result.is_ok(),
                 );
                 if let Err(error) = write_result {
-                    diagnostic.record_transport_error(
-                        0,
-                        "send",
-                        "write_frame",
-                        &error.to_string(),
-                        transport_error_raw_os_error(&error),
-                    );
                     outgoing.close();
                     let _ = incoming_tx.send(Err(error));
                     return;
@@ -918,7 +837,6 @@ fn spawn_io_loop(
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) => {}
                 Err(error) => {
-                    diagnostic.record_io_error(0, "recv", "read_socket", &error);
                     let error = map_io_error_for_read(error);
                     outgoing.close();
                     let _ = incoming_tx.send(Err(error));
@@ -1280,13 +1198,6 @@ fn map_io_error_for_write(error: io::Error) -> TransportError {
         return TransportError::ConnectionClosed;
     }
     TransportError::Io(error)
-}
-
-fn transport_error_raw_os_error(error: &TransportError) -> Option<i32> {
-    match error {
-        TransportError::Io(error) => error.raw_os_error(),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
