@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
@@ -76,4 +77,41 @@ impl From<String> for ProviderError {
     fn from(message: String) -> Self {
         Self::new(message)
     }
+}
+
+pub(crate) fn call_provider_start(
+    provider: &dyn DiagnosticProvider,
+    session: ProviderSession,
+    deadline: Instant,
+) -> Result<(), ProviderError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        provider.start(session, deadline)
+    }))
+    .unwrap_or_else(|panic| Err(ProviderError::new(describe_panic(panic))))
+}
+
+pub(crate) fn call_provider_stop(
+    provider: &dyn DiagnosticProvider,
+    deadline: Instant,
+) -> Result<(), ProviderError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.stop(deadline)))
+        .unwrap_or_else(|panic| Err(ProviderError::new(describe_panic(panic))))
+}
+
+pub(crate) fn call_provider_shutdown(
+    provider: &dyn DiagnosticProvider,
+    deadline: Instant,
+) -> Result<(), ProviderError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.shutdown(deadline)))
+        .unwrap_or_else(|panic| Err(ProviderError::new(describe_panic(panic))))
+}
+
+fn describe_panic(panic: Box<dyn Any + Send>) -> String {
+    if let Some(message) = panic.downcast_ref::<&str>() {
+        return format!("provider panicked: {message}");
+    }
+    if let Some(message) = panic.downcast_ref::<String>() {
+        return format!("provider panicked: {message}");
+    }
+    "provider panicked with a non-string payload".to_string()
 }

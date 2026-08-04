@@ -5,6 +5,7 @@ description = "YumeDisk Diagnostic Recorder"
 edition = "2024"
 
 [dependencies]
+crossbeam-channel = "0.5"
 crc32fast = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

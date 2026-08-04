@@ -6,11 +6,16 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use yddr::ClockCalibration;
+use yddr::DictionaryRecord;
 use yddr::EventHeader;
 use yddr::EventRecord;
+use yddr::RecorderStatistics;
 use yddr::SessionConfig;
+use yddr::SessionFinalization;
 use yddr::SessionId;
 use yddr::SessionStore;
+use yddr::StoreWriteMode;
+use yddr::StoreWriteOutcome;
 use yddr::read_session;
 use yddr::schema::provider;
 
@@ -39,22 +44,40 @@ fn minimal_probe_creates_finishes_and_reads_a_session() {
     header.duration_ticks = 250;
     header.operation_id = 41;
     let event = EventRecord::new(header, b"minimal-probe-event".to_vec()).expect("probe event");
-    store.write_events(&[event]).expect("write probe event");
-    let finished_directory = store.finish().expect("finish probe session");
+    assert_eq!(
+        store
+            .write_events(&[event], StoreWriteMode::Normal)
+            .expect("write probe event"),
+        StoreWriteOutcome::Written
+    );
+    store
+        .write_dictionary(
+            &DictionaryRecord::public_string(1, "minimal-probe-provider")
+                .expect("probe dictionary"),
+        )
+        .expect("write probe dictionary");
+    let finished_directory = store
+        .finish(SessionFinalization {
+            providers: Vec::new(),
+            recorder: RecorderStatistics::default(),
+        })
+        .expect("finish probe session");
     assert_eq!(finished_directory, session_directory);
 
     let readback = read_session(&session_directory).expect("read probe session");
     assert!(readback.complete);
-    assert!(!readback.event_file.truncated_tail);
+    assert!(!readback.event_files[0].truncated_tail);
     assert_eq!(readback.manifest.recorder, "yddr");
     assert_eq!(readback.manifest.component, "minimal-probe");
     assert_eq!(readback.manifest.session_id, session_id.to_string());
-    assert_eq!(readback.event_file.events.len(), 1);
+    assert_eq!(readback.event_files[0].events.len(), 1);
     assert_eq!(
-        readback.event_file.events[0].payload,
+        readback.event_files[0].events[0].payload,
         b"minimal-probe-event"
     );
-    assert_eq!(readback.event_file.events[0].header.operation_id, 41);
+    assert_eq!(readback.event_files[0].events[0].header.operation_id, 41);
+    assert_eq!(readback.dictionary.records.len(), 1);
+    assert!(readback.summary.is_some());
 
     fs::remove_dir_all(&root).expect("remove probe test directory");
 }

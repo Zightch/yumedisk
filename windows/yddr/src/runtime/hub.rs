@@ -1,12 +1,18 @@
+use std::fmt;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::RwLock;
+use std::sync::TryLockError;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use super::DiagnosticSessionLease;
+use super::EventPriority;
+use super::RecordOutcome;
 use super::SessionGate;
 use super::session::SessionGateError;
+use crate::DictionaryRecord;
+use crate::EventRecord;
 
 static PROCESS_HUB: LazyLock<Arc<DiagnosticHub>> = LazyLock::new(|| Arc::new(DiagnosticHub::new()));
 
@@ -43,15 +49,46 @@ impl DiagnosticHub {
             return None;
         }
 
-        let active = self
-            .active
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = match self.active.try_read() {
+            Ok(active) => active,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
         let session = active.as_ref()?;
         if session.info().generation != generation {
             return None;
         }
         session.try_enter()
+    }
+
+    pub fn record_event(&self, priority: EventPriority, event: EventRecord) -> RecordOutcome {
+        match self.try_enter() {
+            Some(lease) => lease.record_event(priority, event),
+            None => RecordOutcome::Disabled,
+        }
+    }
+
+    pub fn record_event_for_generation(
+        &self,
+        generation: u64,
+        priority: EventPriority,
+        event: EventRecord,
+    ) -> RecordOutcome {
+        match self.try_enter() {
+            Some(lease) => lease.record_event_for_generation(generation, priority, event),
+            None => RecordOutcome::Disabled,
+        }
+    }
+
+    pub fn record_dictionary(
+        &self,
+        priority: EventPriority,
+        record: DictionaryRecord,
+    ) -> RecordOutcome {
+        match self.try_enter() {
+            Some(lease) => lease.record_dictionary(priority, record),
+            None => RecordOutcome::Disabled,
+        }
     }
 
     pub(crate) fn activate(&self, session: Arc<SessionGate>) -> Result<(), HubTransitionError> {
@@ -65,6 +102,7 @@ impl DiagnosticHub {
         session.activate().map_err(HubTransitionError::Session)?;
         let generation = session.info().generation;
         *active = Some(session);
+        drop(active);
         self.active_generation.store(generation, Ordering::Release);
         Ok(())
     }
@@ -105,4 +143,24 @@ pub(crate) enum HubTransitionError {
     NoActiveSession,
     GenerationMismatch { expected: u64, actual: u64 },
     Session(SessionGateError),
+}
+
+impl fmt::Display for HubTransitionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyActive => {
+                formatter.write_str("diagnostic hub already has an active session")
+            }
+            Self::NoActiveSession => {
+                formatter.write_str("diagnostic hub has no active session to stop")
+            }
+            Self::GenerationMismatch { expected, actual } => write!(
+                formatter,
+                "diagnostic hub generation mismatch: expected={expected}, actual={actual}"
+            ),
+            Self::Session(_) => {
+                formatter.write_str("diagnostic session gate is not in the prepared state")
+            }
+        }
+    }
 }

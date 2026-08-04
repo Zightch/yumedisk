@@ -8,8 +8,13 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use super::EventPriority;
+use super::RecordOutcome;
+use super::SessionRecorder;
 use super::metadata::SessionMetadata;
 use crate::ClockCalibration;
+use crate::DictionaryRecord;
+use crate::EventRecord;
 use crate::SessionId;
 
 const SESSION_PREPARED: u8 = 0;
@@ -41,16 +46,18 @@ pub(crate) struct SessionGate {
     info: DiagnosticSessionInfo,
     lifecycle: AtomicU8,
     in_flight: AtomicUsize,
+    recorder: Arc<SessionRecorder>,
     drain_lock: Mutex<()>,
     drain_changed: Condvar,
 }
 
 impl SessionGate {
-    pub(crate) fn new(info: DiagnosticSessionInfo) -> Arc<Self> {
+    pub(crate) fn new(info: DiagnosticSessionInfo, recorder: Arc<SessionRecorder>) -> Arc<Self> {
         Arc::new(Self {
             info,
             lifecycle: AtomicU8::new(SESSION_PREPARED),
             in_flight: AtomicUsize::new(0),
+            recorder,
             drain_lock: Mutex::new(()),
             drain_changed: Condvar::new(),
         })
@@ -118,6 +125,10 @@ impl SessionGate {
         }
     }
 
+    pub(crate) fn recorder(&self) -> &Arc<SessionRecorder> {
+        &self.recorder
+    }
+
     fn leave(&self) {
         let previous = self.in_flight.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(previous > 0, "YDDR session lease count underflow");
@@ -148,6 +159,24 @@ impl DiagnosticSessionHandle {
     pub fn try_enter(&self) -> Option<DiagnosticSessionLease> {
         self.session.try_enter()
     }
+
+    pub fn record_event(&self, priority: EventPriority, event: EventRecord) -> RecordOutcome {
+        match self.try_enter() {
+            Some(lease) => lease.record_event(priority, event),
+            None => RecordOutcome::Disabled,
+        }
+    }
+
+    pub fn record_dictionary(
+        &self,
+        priority: EventPriority,
+        record: DictionaryRecord,
+    ) -> RecordOutcome {
+        match self.try_enter() {
+            Some(lease) => lease.record_dictionary(priority, record),
+            None => RecordOutcome::Disabled,
+        }
+    }
 }
 
 impl fmt::Debug for DiagnosticSessionHandle {
@@ -170,6 +199,29 @@ impl DiagnosticSessionLease {
 
     pub fn generation(&self) -> u64 {
         self.session.info.generation
+    }
+
+    pub fn record_event(&self, priority: EventPriority, event: EventRecord) -> RecordOutcome {
+        self.session.recorder.record_event(priority, event)
+    }
+
+    pub(crate) fn record_event_for_generation(
+        &self,
+        generation: u64,
+        priority: EventPriority,
+        event: EventRecord,
+    ) -> RecordOutcome {
+        self.session
+            .recorder
+            .record_event_for_generation(generation, priority, event)
+    }
+
+    pub fn record_dictionary(
+        &self,
+        priority: EventPriority,
+        record: DictionaryRecord,
+    ) -> RecordOutcome {
+        self.session.recorder.record_dictionary(priority, record)
     }
 }
 

@@ -5,6 +5,8 @@ use crate::schema::EVENT_SCHEMA_MAJOR;
 use crate::schema::EVENT_SCHEMA_MINOR;
 use crate::schema::SessionId;
 
+use super::SessionStoreLimits;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClockCalibration {
     pub frequency_hz: u64,
@@ -38,7 +40,12 @@ pub struct SessionManifest {
     pub process_id: u32,
     pub started_utc_unix_ns: i64,
     pub clock: ClockCalibration,
+    pub state: ManifestSessionState,
     pub event_files: Vec<String>,
+    pub dictionary_file: String,
+    pub limits: SessionStoreLimits,
+    pub providers: Vec<ManifestProviderStatus>,
+    pub statistics: Option<SessionStatistics>,
 }
 
 impl SessionManifest {
@@ -48,6 +55,7 @@ impl SessionManifest {
         session_generation: u64,
         started_utc_unix_ns: i64,
         clock: ClockCalibration,
+        limits: SessionStoreLimits,
     ) -> Self {
         Self {
             recorder: "yddr".to_string(),
@@ -60,7 +68,55 @@ impl SessionManifest {
             process_id: std::process::id(),
             started_utc_unix_ns,
             clock,
+            state: ManifestSessionState::Recording,
             event_files: vec!["events-0001.bin".to_string()],
+            dictionary_file: "dictionary.bin".to_string(),
+            limits,
+            providers: Vec::new(),
+            statistics: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestSessionState {
+    #[default]
+    Recording,
+    Complete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestProviderStatus {
+    pub name: String,
+    pub state: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecorderStatistics {
+    pub normal_enqueued: u64,
+    pub critical_enqueued: u64,
+    pub normal_dropped_full: u64,
+    pub critical_dropped_full: u64,
+    pub dropped_closed: u64,
+    pub dropped_stale_generation: u64,
+    pub dropped_capacity: u64,
+    pub dropped_collector_failed: u64,
+    pub dropped_invalid_schema: u64,
+    pub dictionary_dropped_capacity: u64,
+    pub normal_max_depth: u64,
+    pub critical_max_depth: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStatistics {
+    pub recorder: RecorderStatistics,
+    pub events_written: u64,
+    pub event_chunks_written: u64,
+    pub event_bytes_written: u64,
+    pub dictionary_records_written: u64,
+    pub dictionary_bytes_written: u64,
+    pub event_capacity_reached: bool,
+    pub dictionary_capacity_reached: bool,
 }

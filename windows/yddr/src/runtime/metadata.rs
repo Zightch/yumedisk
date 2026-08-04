@@ -72,6 +72,23 @@ fn monotonic_clock() -> Result<(u64, u64), SessionMetadataError> {
     Ok((ticks as u64, frequency as u64))
 }
 
+#[cfg(windows)]
+pub(crate) fn current_monotonic_ticks() -> u64 {
+    let mut ticks = 0_i64;
+    // SAFETY: QueryPerformanceCounter receives a valid writable pointer for this call.
+    let succeeded = unsafe { QueryPerformanceCounter(&mut ticks) };
+    if succeeded == 0 || ticks < 0 {
+        0
+    } else {
+        ticks as u64
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn current_monotonic_ticks() -> u64 {
+    monotonic_clock().map(|(ticks, _)| ticks).unwrap_or(0)
+}
+
 #[cfg(not(windows))]
 fn monotonic_clock() -> Result<(u64, u64), SessionMetadataError> {
     use std::sync::OnceLock;

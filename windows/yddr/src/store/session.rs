@@ -11,7 +11,19 @@ use std::str::FromStr;
 use thiserror::Error;
 
 use super::ClockCalibration;
+use super::ManifestProviderStatus;
+use super::ManifestSessionState;
+use super::RecorderStatistics;
 use super::SessionManifest;
+use super::SessionStatistics;
+use super::SessionStoreLimits;
+use super::render_summary;
+use crate::schema::DictionaryCodecError;
+use crate::schema::DictionaryFileHeader;
+use crate::schema::DictionaryFileReadback;
+use crate::schema::DictionaryFileWriter;
+use crate::schema::DictionaryRecord;
+use crate::schema::EVENT_FILE_HEADER_BYTES;
 use crate::schema::EVENT_SCHEMA_MAJOR;
 use crate::schema::EVENT_SCHEMA_MINOR;
 use crate::schema::EventFileError;
@@ -20,10 +32,14 @@ use crate::schema::EventFileReadback;
 use crate::schema::EventFileWriter;
 use crate::schema::EventRecord;
 use crate::schema::SessionId;
+use crate::schema::encoded_chunk_bytes;
+use crate::schema::read_dictionary_file;
 use crate::schema::read_event_file;
 
 const MANIFEST_FILE_NAME: &str = "manifest.json";
-const EVENT_FILE_NAME: &str = "events-0001.bin";
+const MANIFEST_TEMP_FILE_NAME: &str = "manifest.json.next";
+const DICTIONARY_FILE_NAME: &str = "dictionary.bin";
+const SUMMARY_FILE_NAME: &str = "summary.txt";
 const COMPLETE_MARKER_FILE_NAME: &str = "complete.marker";
 const COMPLETE_MARKER: &[u8] = b"YDDR-COMPLETE 1\n";
 const MAX_DIRECTORY_NAME_BYTES: usize = 128;
@@ -36,6 +52,7 @@ pub struct SessionConfig {
     pub session_generation: u64,
     pub started_utc_unix_ns: i64,
     pub clock: ClockCalibration,
+    pub limits: SessionStoreLimits,
 }
 
 impl SessionConfig {
@@ -54,19 +71,38 @@ impl SessionConfig {
             session_generation,
             started_utc_unix_ns,
             clock,
+            limits: SessionStoreLimits::default(),
         }
+    }
+
+    pub fn with_limits(mut self, limits: SessionStoreLimits) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
 pub struct SessionStore {
     directory: PathBuf,
+    manifest: SessionManifest,
+    limits: SessionStoreLimits,
+    current_event_index: u32,
     event_writer: EventFileWriter<BufWriter<File>>,
+    dictionary_writer: DictionaryFileWriter<BufWriter<File>>,
+    event_bytes_written: u64,
+    event_chunks_written: u64,
+    events_written: u64,
+    event_capacity_reached: bool,
+    dictionary_capacity_reached: bool,
 }
 
 impl SessionStore {
     pub fn create(root: &Path, config: SessionConfig) -> Result<Self, StoreError> {
         validate_directory_name(&config.directory_name)?;
         validate_component(&config.component)?;
+        config
+            .limits
+            .validate()
+            .map_err(StoreError::InvalidLimits)?;
         if config.session_id.as_u128() == 0 {
             return Err(StoreError::InvalidSessionId);
         }
@@ -87,25 +123,40 @@ impl SessionStore {
             config.session_generation,
             config.started_utc_unix_ns,
             config.clock,
+            config.limits,
         );
-        write_manifest(&directory.join(MANIFEST_FILE_NAME), &manifest)?;
+        write_new_json(&directory.join(MANIFEST_FILE_NAME), &manifest)?;
 
-        let event_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(directory.join(EVENT_FILE_NAME))?;
-        let event_header = EventFileHeader::new(
+        let event_writer = open_event_writer(
+            &directory,
+            1,
             config.session_id,
             config.session_generation,
             config.clock.frequency_hz,
-        );
-        let mut event_writer = EventFileWriter::new(BufWriter::new(event_file), event_header)?;
-        event_writer.flush()?;
-        event_writer.get_ref().get_ref().sync_all()?;
+        )?;
+        let dictionary_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join(DICTIONARY_FILE_NAME))?;
+        let mut dictionary_writer = DictionaryFileWriter::new(
+            BufWriter::new(dictionary_file),
+            DictionaryFileHeader::new(config.session_id, config.session_generation),
+        )?;
+        dictionary_writer.flush()?;
+        dictionary_writer.get_ref().get_ref().sync_all()?;
 
         Ok(Self {
             directory,
+            manifest,
+            limits: config.limits,
+            current_event_index: 1,
             event_writer,
+            dictionary_writer,
+            event_bytes_written: EVENT_FILE_HEADER_BYTES as u64,
+            event_chunks_written: 0,
+            events_written: 0,
+            event_capacity_reached: false,
+            dictionary_capacity_reached: false,
         })
     }
 
@@ -113,32 +164,159 @@ impl SessionStore {
         &self.directory
     }
 
-    pub fn write_events(&mut self, events: &[EventRecord]) -> Result<(), StoreError> {
-        self.event_writer.write_chunk(events)?;
+    pub fn write_events(
+        &mut self,
+        events: &[EventRecord],
+        mode: StoreWriteMode,
+    ) -> Result<StoreWriteOutcome, StoreError> {
+        let chunk_bytes = encoded_chunk_bytes(events)?;
+        let rotate = self.event_writer.chunks_written() > 0
+            && self
+                .event_writer
+                .bytes_written()
+                .saturating_add(chunk_bytes)
+                > self.limits.event_file_max_bytes;
+        let extra_header = if rotate {
+            EVENT_FILE_HEADER_BYTES as u64
+        } else {
+            0
+        };
+        let limit = match mode {
+            StoreWriteMode::Normal => self
+                .limits
+                .session_event_max_bytes
+                .saturating_sub(self.limits.final_event_reserve_bytes),
+            StoreWriteMode::FinalReserve => self.limits.session_event_max_bytes,
+        };
+        if self
+            .event_bytes_written
+            .saturating_add(extra_header)
+            .saturating_add(chunk_bytes)
+            > limit
+        {
+            self.event_capacity_reached = true;
+            return Ok(StoreWriteOutcome::CapacityReached);
+        }
+
+        if rotate {
+            self.rotate_event_file()?;
+        }
+        let written = self.event_writer.write_chunk(events)?;
+        self.event_bytes_written = self.event_bytes_written.saturating_add(written);
+        self.event_chunks_written = self.event_chunks_written.saturating_add(1);
+        self.events_written = self.events_written.saturating_add(events.len() as u64);
+        Ok(StoreWriteOutcome::Written)
+    }
+
+    pub fn write_dictionary(
+        &mut self,
+        record: &DictionaryRecord,
+    ) -> Result<StoreWriteOutcome, StoreError> {
+        let next_records = self.dictionary_writer.records_written().saturating_add(1);
+        let next_bytes = self
+            .dictionary_writer
+            .bytes_written()
+            .saturating_add(record.encoded_len() as u64);
+        if next_records > self.limits.dictionary_max_entries
+            || next_bytes > self.limits.dictionary_max_bytes
+        {
+            self.dictionary_capacity_reached = true;
+            return Ok(StoreWriteOutcome::CapacityReached);
+        }
+        self.dictionary_writer.write_record(record)?;
+        Ok(StoreWriteOutcome::Written)
+    }
+
+    pub fn flush(&mut self) -> Result<(), StoreError> {
+        self.event_writer.flush()?;
+        self.dictionary_writer.flush()?;
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<PathBuf, StoreError> {
-        self.event_writer.flush()?;
-        self.event_writer.get_ref().get_ref().sync_all()?;
+    pub(crate) fn mark_dictionary_capacity_reached(&mut self) {
+        self.dictionary_capacity_reached = true;
+    }
 
-        let marker_path = self.directory.join(COMPLETE_MARKER_FILE_NAME);
-        let mut marker = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(marker_path)?;
-        marker.write_all(COMPLETE_MARKER)?;
-        marker.flush()?;
-        marker.sync_all()?;
+    pub fn finish(mut self, finalization: SessionFinalization) -> Result<PathBuf, StoreError> {
+        self.flush()?;
+        self.event_writer.get_ref().get_ref().sync_all()?;
+        self.dictionary_writer.get_ref().get_ref().sync_all()?;
+
+        self.manifest.state = ManifestSessionState::Complete;
+        self.manifest.providers = finalization.providers;
+        self.manifest.statistics = Some(SessionStatistics {
+            recorder: finalization.recorder,
+            events_written: self.events_written,
+            event_chunks_written: self.event_chunks_written,
+            event_bytes_written: self.event_bytes_written,
+            dictionary_records_written: self.dictionary_writer.records_written(),
+            dictionary_bytes_written: self.dictionary_writer.bytes_written(),
+            event_capacity_reached: self.event_capacity_reached,
+            dictionary_capacity_reached: self.dictionary_capacity_reached,
+        });
+
+        let summary = render_summary(&self.manifest, true);
+        write_new_bytes(&self.directory.join(SUMMARY_FILE_NAME), summary.as_bytes())?;
+        replace_manifest(&self.directory, &self.manifest)?;
+        write_new_bytes(
+            &self.directory.join(COMPLETE_MARKER_FILE_NAME),
+            COMPLETE_MARKER,
+        )?;
         sync_directory(&self.directory)?;
         Ok(self.directory)
     }
+
+    fn rotate_event_file(&mut self) -> Result<(), StoreError> {
+        self.event_writer.flush()?;
+        self.event_writer.get_ref().get_ref().sync_all()?;
+        let next_index = self
+            .current_event_index
+            .checked_add(1)
+            .ok_or(StoreError::TooManyEventFiles)?;
+        let next_writer = open_event_writer(
+            &self.directory,
+            next_index,
+            SessionId::from_str(&self.manifest.session_id)
+                .map_err(|error| StoreError::InvalidManifest(error.to_string()))?,
+            self.manifest.session_generation,
+            self.manifest.clock.frequency_hz,
+        )?;
+        self.current_event_index = next_index;
+        self.event_bytes_written = self
+            .event_bytes_written
+            .saturating_add(EVENT_FILE_HEADER_BYTES as u64);
+        self.manifest.event_files.push(event_file_name(next_index));
+        replace_manifest(&self.directory, &self.manifest)?;
+        self.event_writer = next_writer;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreWriteMode {
+    Normal,
+    FinalReserve,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreWriteOutcome {
+    Written,
+    CapacityReached,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFinalization {
+    pub providers: Vec<ManifestProviderStatus>,
+    pub recorder: RecorderStatistics,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SessionReadback {
     pub manifest: SessionManifest,
-    pub event_file: EventFileReadback,
+    pub event_files: Vec<EventFileReadback>,
+    pub dictionary: DictionaryFileReadback,
+    pub actual_statistics: SessionStatistics,
+    pub summary: Option<String>,
     pub complete: bool,
 }
 
@@ -146,20 +324,170 @@ pub fn read_session(directory: &Path) -> Result<SessionReadback, StoreError> {
     let manifest_file = File::open(directory.join(MANIFEST_FILE_NAME))?;
     let manifest: SessionManifest = serde_json::from_reader(BufReader::new(manifest_file))?;
     validate_manifest(&manifest)?;
-    if manifest.event_files.as_slice() != [EVENT_FILE_NAME] {
-        return Err(StoreError::InvalidManifest(
-            "event_files must contain only events-0001.bin".to_string(),
-        ));
-    }
-
     let manifest_session_id = SessionId::from_str(&manifest.session_id)
         .map_err(|error| StoreError::InvalidManifest(error.to_string()))?;
     if manifest_session_id.as_u128() == 0 {
         return Err(StoreError::InvalidSessionId);
     }
-    let event_file = File::open(directory.join(EVENT_FILE_NAME))?;
-    let event_file = read_event_file(BufReader::new(event_file))?;
-    if event_file.header.session_id != manifest_session_id {
+
+    let mut event_files = Vec::with_capacity(manifest.event_files.len());
+    let mut event_bytes_written = 0u64;
+    for (offset, file_name) in manifest.event_files.iter().enumerate() {
+        let expected_index =
+            u32::try_from(offset + 1).map_err(|_| StoreError::TooManyEventFiles)?;
+        if file_name != &event_file_name(expected_index) {
+            return Err(StoreError::InvalidManifest(format!(
+                "unexpected event file name at index {expected_index}: {file_name}"
+            )));
+        }
+        let event_path = directory.join(file_name);
+        event_bytes_written = event_bytes_written.saturating_add(fs::metadata(&event_path)?.len());
+        let event_file = File::open(event_path)?;
+        let event_file = read_event_file(BufReader::new(event_file))?;
+        validate_event_header(&manifest, manifest_session_id, &event_file)?;
+        event_files.push(event_file);
+    }
+
+    if manifest.dictionary_file != DICTIONARY_FILE_NAME {
+        return Err(StoreError::InvalidManifest(
+            "dictionary_file must be dictionary.bin".to_string(),
+        ));
+    }
+    let dictionary_file = File::open(directory.join(DICTIONARY_FILE_NAME))?;
+    let dictionary = read_dictionary_file(BufReader::new(dictionary_file))?;
+    if dictionary.header.session_id != manifest_session_id
+        || dictionary.header.session_generation != manifest.session_generation
+    {
+        return Err(StoreError::InvalidManifest(
+            "dictionary file session identity does not match manifest".to_string(),
+        ));
+    }
+
+    let complete = read_complete_marker(directory)?;
+    if complete
+        && (manifest.state != ManifestSessionState::Complete || manifest.statistics.is_none())
+    {
+        return Err(StoreError::InvalidManifest(
+            "complete session must have complete manifest state and statistics".to_string(),
+        ));
+    }
+    let summary = match fs::read_to_string(directory.join(SUMMARY_FILE_NAME)) {
+        Ok(summary) => Some(summary),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(StoreError::Io(error)),
+    };
+    let manifest_statistics = manifest.statistics.clone();
+    let actual_statistics = SessionStatistics {
+        recorder: manifest_statistics
+            .as_ref()
+            .map(|statistics| statistics.recorder.clone())
+            .unwrap_or_default(),
+        events_written: event_files
+            .iter()
+            .map(|file| file.events.len() as u64)
+            .sum(),
+        event_chunks_written: event_files.iter().map(|file| file.chunks_read).sum(),
+        event_bytes_written,
+        dictionary_records_written: dictionary.records.len() as u64,
+        dictionary_bytes_written: fs::metadata(directory.join(DICTIONARY_FILE_NAME))?.len(),
+        event_capacity_reached: manifest_statistics
+            .as_ref()
+            .is_some_and(|statistics| statistics.event_capacity_reached),
+        dictionary_capacity_reached: manifest_statistics
+            .as_ref()
+            .is_some_and(|statistics| statistics.dictionary_capacity_reached),
+    };
+    if complete {
+        let expected = manifest_statistics
+            .as_ref()
+            .expect("validated final statistics");
+        if expected != &actual_statistics
+            || event_files.iter().any(|file| file.truncated_tail)
+            || dictionary.truncated_tail
+        {
+            return Err(StoreError::InvalidManifest(
+                "complete session statistics do not match recovered files".to_string(),
+            ));
+        }
+        let expected_summary = render_summary(&manifest, true);
+        if summary.as_deref() != Some(expected_summary.as_str()) {
+            return Err(StoreError::InvalidManifest(
+                "complete session summary is missing or does not match its manifest".to_string(),
+            ));
+        }
+    }
+
+    Ok(SessionReadback {
+        manifest,
+        event_files,
+        dictionary,
+        actual_statistics,
+        summary,
+        complete,
+    })
+}
+
+pub fn generate_session_summary(directory: &Path) -> Result<String, StoreError> {
+    let readback = read_session(directory)?;
+    let mut manifest = readback.manifest;
+    if manifest.statistics.is_none() {
+        manifest.statistics = Some(readback.actual_statistics);
+    }
+    Ok(render_summary(&manifest, readback.complete))
+}
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("YDDR session store I/O failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("YDDR event file failed: {0}")]
+    EventFile(#[from] EventFileError),
+    #[error("YDDR dictionary file failed: {0}")]
+    Dictionary(#[from] DictionaryCodecError),
+    #[error("YDDR manifest JSON failed: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid YDDR session directory name")]
+    InvalidDirectoryName,
+    #[error("invalid YDDR component name")]
+    InvalidComponent,
+    #[error("YDDR session generation must be non-zero")]
+    InvalidSessionGeneration,
+    #[error("YDDR session id must be non-zero")]
+    InvalidSessionId,
+    #[error("YDDR clock frequency must be non-zero")]
+    InvalidClockFrequency,
+    #[error("invalid YDDR store limits: {0}")]
+    InvalidLimits(String),
+    #[error("YDDR event file index space is exhausted")]
+    TooManyEventFiles,
+    #[error("invalid YDDR manifest: {0}")]
+    InvalidManifest(String),
+}
+
+fn open_event_writer(
+    directory: &Path,
+    index: u32,
+    session_id: SessionId,
+    session_generation: u64,
+    clock_frequency_hz: u64,
+) -> Result<EventFileWriter<BufWriter<File>>, StoreError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(directory.join(event_file_name(index)))?;
+    let header = EventFileHeader::new(session_id, session_generation, clock_frequency_hz);
+    let mut writer = EventFileWriter::new(BufWriter::new(file), header)?;
+    writer.flush()?;
+    writer.get_ref().get_ref().sync_all()?;
+    Ok(writer)
+}
+
+fn validate_event_header(
+    manifest: &SessionManifest,
+    session_id: SessionId,
+    event_file: &EventFileReadback,
+) -> Result<(), StoreError> {
+    if event_file.header.session_id != session_id {
         return Err(StoreError::InvalidManifest(
             "event file session id does not match manifest".to_string(),
         ));
@@ -174,43 +502,6 @@ pub fn read_session(directory: &Path) -> Result<SessionReadback, StoreError> {
             "event file clock frequency does not match manifest".to_string(),
         ));
     }
-
-    Ok(SessionReadback {
-        manifest,
-        event_file,
-        complete: read_complete_marker(directory)?,
-    })
-}
-
-#[derive(Debug, Error)]
-pub enum StoreError {
-    #[error("YDDR session store I/O failed: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("YDDR event file failed: {0}")]
-    EventFile(#[from] EventFileError),
-    #[error("YDDR manifest JSON failed: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("invalid YDDR session directory name")]
-    InvalidDirectoryName,
-    #[error("invalid YDDR component name")]
-    InvalidComponent,
-    #[error("YDDR session generation must be non-zero")]
-    InvalidSessionGeneration,
-    #[error("YDDR session id must be non-zero")]
-    InvalidSessionId,
-    #[error("YDDR clock frequency must be non-zero")]
-    InvalidClockFrequency,
-    #[error("invalid YDDR manifest: {0}")]
-    InvalidManifest(String),
-}
-
-fn write_manifest(path: &Path, manifest: &SessionManifest) -> Result<(), StoreError> {
-    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer_pretty(&mut writer, manifest)?;
-    writer.write_all(b"\n")?;
-    writer.flush()?;
-    writer.get_ref().sync_all()?;
     Ok(())
 }
 
@@ -229,24 +520,46 @@ fn validate_manifest(manifest: &SessionManifest) -> Result<(), StoreError> {
         )));
     }
     validate_component(&manifest.component)?;
+    manifest
+        .limits
+        .validate()
+        .map_err(StoreError::InvalidLimits)?;
     if manifest.session_generation == 0 {
         return Err(StoreError::InvalidSessionGeneration);
     }
     if manifest.clock.frequency_hz == 0 {
         return Err(StoreError::InvalidClockFrequency);
     }
+    if manifest.event_files.is_empty() {
+        return Err(StoreError::InvalidManifest(
+            "event_files must not be empty".to_string(),
+        ));
+    }
     Ok(())
 }
 
-fn validate_directory_name(value: &str) -> Result<(), StoreError> {
-    if value.is_empty()
-        || value.len() > MAX_DIRECTORY_NAME_BYTES
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(StoreError::InvalidDirectoryName);
-    }
+fn write_new_json(path: &Path, manifest: &SessionManifest) -> Result<(), StoreError> {
+    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, manifest)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    writer.get_ref().sync_all()?;
+    Ok(())
+}
+
+fn replace_manifest(directory: &Path, manifest: &SessionManifest) -> Result<(), StoreError> {
+    let temporary = directory.join(MANIFEST_TEMP_FILE_NAME);
+    write_new_json(&temporary, manifest)?;
+    replace_file(&temporary, &directory.join(MANIFEST_FILE_NAME))?;
+    Ok(())
+}
+
+fn write_new_bytes(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -259,6 +572,22 @@ fn read_complete_marker(directory: &Path) -> Result<bool, StoreError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(StoreError::Io(error)),
     }
+}
+
+fn event_file_name(index: u32) -> String {
+    format!("events-{index:04}.bin")
+}
+
+fn validate_directory_name(value: &str) -> Result<(), StoreError> {
+    if value.is_empty()
+        || value.len() > MAX_DIRECTORY_NAME_BYTES
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(StoreError::InvalidDirectoryName);
+    }
+    Ok(())
 }
 
 fn validate_component(value: &str) -> Result<(), StoreError> {
@@ -274,6 +603,42 @@ fn validate_component(value: &str) -> Result<(), StoreError> {
 }
 
 #[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> Result<(), StoreError> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let source: Vec<u16> = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both UTF-16 paths are NUL-terminated and remain alive for the duration of the call.
+    let replaced = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if replaced == 0 {
+        return Err(StoreError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> Result<(), StoreError> {
+    fs::rename(source, destination)?;
+    Ok(())
+}
+
+#[cfg(windows)]
 fn sync_directory(_directory: &Path) -> Result<(), StoreError> {
     Ok(())
 }
@@ -282,4 +647,10 @@ fn sync_directory(_directory: &Path) -> Result<(), StoreError> {
 fn sync_directory(directory: &Path) -> Result<(), StoreError> {
     File::open(directory)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(windows)]
+#[link(name = "Kernel32")]
+unsafe extern "system" {
+    fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32) -> i32;
 }

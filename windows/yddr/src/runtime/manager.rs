@@ -1,9 +1,7 @@
-use std::any::Any;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -13,16 +11,26 @@ use std::time::Instant;
 
 use thiserror::Error;
 
+use super::CollectorFinalization;
+use super::CollectorHandle;
+use super::CollectorStopError;
 use super::DiagnosticHub;
 use super::DiagnosticProvider;
 use super::DiagnosticSessionHandle;
 use super::DiagnosticSessionInfo;
-use super::ProviderError;
 use super::ProviderSession;
+use super::RecorderConfig;
+use super::RecorderMetricsSnapshot;
 use super::SessionGate;
-use super::hub::HubTransitionError;
+use super::create_recorder;
 use super::metadata::capture_session_metadata;
 use super::process_hub_arc;
+use super::provider::call_provider_shutdown;
+use super::provider::call_provider_start;
+use super::provider::call_provider_stop;
+use super::spawn_collector;
+use super::transition::TransitionGate;
+use crate::ManifestProviderStatus;
 use crate::SessionConfig;
 use crate::SessionStore;
 
@@ -36,6 +44,7 @@ pub struct DiagnosticManagerConfig {
     root_directory: PathBuf,
     component: String,
     lifecycle_timeout: Duration,
+    recorder: RecorderConfig,
 }
 
 impl DiagnosticManagerConfig {
@@ -44,11 +53,17 @@ impl DiagnosticManagerConfig {
             root_directory: root_directory.into(),
             component: component.into(),
             lifecycle_timeout: DEFAULT_LIFECYCLE_TIMEOUT,
+            recorder: RecorderConfig::default(),
         }
     }
 
     pub fn with_lifecycle_timeout(mut self, timeout: Duration) -> Self {
         self.lifecycle_timeout = timeout;
+        self
+    }
+
+    pub fn with_recorder_config(mut self, recorder: RecorderConfig) -> Self {
+        self.recorder = recorder;
         self
     }
 
@@ -62,6 +77,10 @@ impl DiagnosticManagerConfig {
 
     pub fn lifecycle_timeout(&self) -> Duration {
         self.lifecycle_timeout
+    }
+
+    pub fn recorder_config(&self) -> &RecorderConfig {
+        &self.recorder
     }
 }
 
@@ -98,6 +117,8 @@ pub enum DiagnosticFailureStage {
     HubActivation,
     ProviderStop,
     RecorderDrain,
+    CollectorStart,
+    CollectorStop,
     StoreFinish,
     ProviderShutdown,
 }
@@ -124,6 +145,7 @@ pub struct DiagnosticStatus {
     pub generation: u64,
     pub session: Option<DiagnosticSessionInfo>,
     pub providers: Vec<DiagnosticProviderStatus>,
+    pub recorder: Option<RecorderMetricsSnapshot>,
     pub failure: Option<DiagnosticFailure>,
     pub shutdown_requested: bool,
 }
@@ -184,6 +206,11 @@ impl DiagnosticSessionManager {
                 MAX_LIFECYCLE_TIMEOUT.as_secs()
             )));
         }
+        config.recorder.validate().map_err(|error| {
+            InstallProcessManagerError::InvalidConfiguration(format!(
+                "invalid recorder configuration: {error}"
+            ))
+        })?;
 
         let mut provider_names = HashSet::new();
         for provider in &providers {
@@ -216,6 +243,7 @@ impl DiagnosticSessionManager {
                     generation: 0,
                     session: None,
                     providers: provider_statuses,
+                    recorder: None,
                     failure: None,
                     shutdown_requested: false,
                 },
@@ -226,7 +254,12 @@ impl DiagnosticSessionManager {
     }
 
     pub fn status(&self) -> DiagnosticStatus {
-        let mut status = lock_unpoisoned(&self.state).status.clone();
+        let state = lock_unpoisoned(&self.state);
+        let mut status = state.status.clone();
+        if let Some(resources) = &state.resources {
+            status.recorder = Some(resources.gate.recorder().metrics());
+        }
+        drop(state);
         status.shutdown_requested = self.shutdown_requested.load(Ordering::Acquire);
         status
     }
@@ -270,6 +303,7 @@ impl DiagnosticSessionManager {
             state.status.state = DiagnosticState::Starting;
             state.status.generation = generation;
             state.status.session = None;
+            state.status.recorder = None;
             state.status.failure = None;
             reset_provider_statuses(&mut state.status.providers);
             generation
@@ -400,7 +434,8 @@ impl DiagnosticSessionManager {
             info.generation,
             info.started_utc_unix_ns,
             info.clock,
-        );
+        )
+        .with_limits(self.config.recorder.store_limits());
         let store = match SessionStore::create(&self.config.root_directory, session_config) {
             Ok(store) => store,
             Err(error) => {
@@ -411,7 +446,22 @@ impl DiagnosticSessionManager {
             }
         };
 
-        let gate = SessionGate::new(info.clone());
+        let (recorder, receivers) = create_recorder(info.generation, &self.config.recorder);
+        let collector = match spawn_collector(
+            store,
+            Arc::clone(&recorder),
+            receivers,
+            self.config.recorder.clone(),
+        ) {
+            Ok(collector) => collector,
+            Err(error) => {
+                return self.fail_start_without_resources(DiagnosticFailure::new(
+                    DiagnosticFailureStage::CollectorStart,
+                    error.to_string(),
+                ));
+            }
+        };
+        let gate = SessionGate::new(info.clone(), recorder);
         let provider_session = ProviderSession::new(
             info.clone(),
             DiagnosticSessionHandle::new(Arc::clone(&gate)),
@@ -419,9 +469,14 @@ impl DiagnosticSessionManager {
         let mut resources = SessionResources {
             info: info.clone(),
             gate,
-            store: Some(store),
+            collector: Some(collector),
             started_providers: Vec::new(),
+            activated: false,
         };
+        {
+            let mut state = lock_unpoisoned(&self.state);
+            state.status.recorder = Some(resources.gate.recorder().metrics());
+        }
 
         for index in 0..self.providers.len() {
             if Instant::now() >= deadline {
@@ -472,12 +527,11 @@ impl DiagnosticSessionManager {
         let mut state = lock_unpoisoned(&self.state);
         if let Err(error) = self.hub.activate(Arc::clone(&resources.gate)) {
             drop(state);
-            let failure = DiagnosticFailure::new(
-                DiagnosticFailureStage::HubActivation,
-                describe_hub_error(error),
-            );
+            let failure =
+                DiagnosticFailure::new(DiagnosticFailureStage::HubActivation, error.to_string());
             return self.rollback_start(resources, failure, deadline);
         }
+        resources.activated = true;
         state.resources = Some(resources);
         state.status.state = DiagnosticState::Running;
         state.status.session = Some(info.clone());
@@ -519,7 +573,7 @@ impl DiagnosticSessionManager {
                     resources.gate.close();
                     let failure = DiagnosticFailure::new(
                         DiagnosticFailureStage::RecorderDrain,
-                        describe_hub_error(error),
+                        error.to_string(),
                     );
                     self.set_failed_status(failure.clone(), Some(resources));
                     return Err(SessionControlError::Failed(failure));
@@ -543,6 +597,7 @@ impl DiagnosticSessionManager {
         let provider_errors = self.stop_started_providers(&mut resources, deadline);
         let drained = resources.gate.wait_for_drain(deadline);
         if !provider_errors.is_empty() || !drained {
+            resources.gate.recorder().close();
             let (stage, mut messages) = if provider_errors.is_empty() {
                 (DiagnosticFailureStage::RecorderDrain, Vec::new())
             } else {
@@ -556,33 +611,63 @@ impl DiagnosticSessionManager {
             return Err(SessionControlError::Failed(failure));
         }
 
-        if Instant::now() >= deadline {
-            let failure = DiagnosticFailure::new(
-                DiagnosticFailureStage::StoreFinish,
-                "lifecycle deadline expired before the session store could be finalized",
-            );
-            self.set_failed_status(failure.clone(), Some(resources));
-            return Err(SessionControlError::Failed(failure));
-        }
+        let collector_result = if let Some(collector) = resources.collector.as_mut() {
+            if resources.activated {
+                collector
+                    .finish(self.collector_finalization(), deadline)
+                    .map(Some)
+            } else {
+                collector.abort(deadline).map(|()| None)
+            }
+        } else if resources.activated {
+            Err(CollectorStopError::InvalidTransition)
+        } else {
+            Ok(None)
+        };
 
-        let store = resources
-            .store
-            .take()
-            .expect("active YDDR session must own its store");
-        match store.finish() {
+        match collector_result {
             Ok(directory) => {
-                debug_assert_eq!(directory, resources.info.directory);
+                if let Some(directory) = directory {
+                    debug_assert_eq!(directory, resources.info.directory);
+                }
+                let recorder = resources.gate.recorder().metrics();
                 let mut state = lock_unpoisoned(&self.state);
                 state.status.state = DiagnosticState::Stopped;
                 state.status.session = Some(resources.info);
+                state.status.recorder = Some(recorder);
                 state.status.failure = None;
                 state.resources = None;
                 Ok(state.status.clone())
             }
+            Err(CollectorStopError::Timeout) => {
+                let failure = DiagnosticFailure::new(
+                    DiagnosticFailureStage::CollectorStop,
+                    "collector did not stop before the lifecycle deadline",
+                );
+                self.set_failed_status(failure.clone(), Some(resources));
+                Err(SessionControlError::Failed(failure))
+            }
+            Err(CollectorStopError::StoreFinish(message)) => {
+                let recorder = resources.gate.recorder().metrics();
+                let failure = DiagnosticFailure::new(DiagnosticFailureStage::StoreFinish, message);
+                let mut state = lock_unpoisoned(&self.state);
+                state.status.state = DiagnosticState::Failed;
+                state.status.recorder = Some(recorder);
+                state.status.failure = Some(failure.clone());
+                state.resources = None;
+                Err(SessionControlError::Failed(failure))
+            }
             Err(error) => {
-                let failure =
-                    DiagnosticFailure::new(DiagnosticFailureStage::StoreFinish, error.to_string());
-                self.set_failed_status(failure.clone(), None);
+                let recorder = resources.gate.recorder().metrics();
+                let failure = DiagnosticFailure::new(
+                    DiagnosticFailureStage::CollectorStop,
+                    error.to_string(),
+                );
+                let mut state = lock_unpoisoned(&self.state);
+                state.status.state = DiagnosticState::Failed;
+                state.status.recorder = Some(recorder);
+                state.status.failure = Some(failure.clone());
+                state.resources = None;
                 Err(SessionControlError::Failed(failure))
             }
         }
@@ -595,14 +680,36 @@ impl DiagnosticSessionManager {
         deadline: Instant,
     ) -> Result<DiagnosticSessionInfo, SessionControlError> {
         resources.gate.close();
-        let cleanup_errors = self.stop_started_providers(&mut resources, deadline);
+        let mut cleanup_errors = self.stop_started_providers(&mut resources, deadline);
+        if let Some(collector) = resources.collector.as_mut() {
+            match collector.abort(deadline) {
+                Ok(()) => {
+                    resources.collector = None;
+                }
+                Err(CollectorStopError::Timeout) => cleanup_errors
+                    .push("collector abort did not complete before the deadline".to_string()),
+                Err(error) => {
+                    cleanup_errors.push(format!("collector abort failed: {error}"));
+                    resources.collector = None;
+                }
+            }
+        }
         if !cleanup_errors.is_empty() {
             failure.message = format!(
                 "{}; rollback incomplete: {}",
                 failure.message,
                 cleanup_errors.join("; ")
             );
-            self.set_failed_status(failure.clone(), Some(resources));
+            let cleanup_pending =
+                !resources.started_providers.is_empty() || resources.collector.is_some();
+            self.set_failed_status(
+                failure.clone(),
+                if cleanup_pending {
+                    Some(resources)
+                } else {
+                    None
+                },
+            );
         } else {
             drop(resources);
             self.set_failed_status(failure.clone(), None);
@@ -669,7 +776,26 @@ impl DiagnosticSessionManager {
         let mut state = lock_unpoisoned(&self.state);
         state.status.state = DiagnosticState::Failed;
         state.status.failure = Some(failure);
+        if let Some(resources) = &resources {
+            state.status.recorder = Some(resources.gate.recorder().metrics());
+        }
         state.resources = resources;
+    }
+
+    fn collector_finalization(&self) -> CollectorFinalization {
+        let state = lock_unpoisoned(&self.state);
+        CollectorFinalization {
+            providers: state
+                .status
+                .providers
+                .iter()
+                .map(|provider| ManifestProviderStatus {
+                    name: provider.name.clone(),
+                    state: provider_state_name(provider.state).to_string(),
+                    last_error: provider.last_error.clone(),
+                })
+                .collect(),
+        }
     }
 
     fn set_provider_status(
@@ -741,55 +867,26 @@ struct ManagerState {
 struct SessionResources {
     info: DiagnosticSessionInfo,
     gate: Arc<SessionGate>,
-    store: Option<SessionStore>,
+    collector: Option<CollectorHandle>,
     started_providers: Vec<usize>,
-}
-
-#[derive(Default)]
-struct TransitionGate {
-    busy: Mutex<bool>,
-    changed: Condvar,
-}
-
-impl TransitionGate {
-    fn acquire_until(&self, deadline: Instant) -> Option<TransitionGuard<'_>> {
-        let mut busy = lock_unpoisoned(&self.busy);
-        while *busy {
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let wait = deadline.saturating_duration_since(now);
-            let (next_busy, timeout) = self
-                .changed
-                .wait_timeout(busy, wait)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            busy = next_busy;
-            if timeout.timed_out() && *busy {
-                return None;
-            }
-        }
-        *busy = true;
-        Some(TransitionGuard { gate: self })
-    }
-}
-
-struct TransitionGuard<'a> {
-    gate: &'a TransitionGate,
-}
-
-impl Drop for TransitionGuard<'_> {
-    fn drop(&mut self) {
-        let mut busy = lock_unpoisoned(&self.gate.busy);
-        *busy = false;
-        self.gate.changed.notify_all();
-    }
+    activated: bool,
 }
 
 fn reset_provider_statuses(statuses: &mut [DiagnosticProviderStatus]) {
     for status in statuses {
         status.state = DiagnosticProviderState::Stopped;
         status.last_error = None;
+    }
+}
+
+fn provider_state_name(state: DiagnosticProviderState) -> &'static str {
+    match state {
+        DiagnosticProviderState::Stopped => "stopped",
+        DiagnosticProviderState::Starting => "starting",
+        DiagnosticProviderState::Running => "running",
+        DiagnosticProviderState::Stopping => "stopping",
+        DiagnosticProviderState::Failed => "failed",
+        DiagnosticProviderState::Shutdown => "shutdown",
     }
 }
 
@@ -819,58 +916,6 @@ fn validate_provider_name(name: &str) -> Result<(), InstallProcessManagerError> 
         )));
     }
     Ok(())
-}
-
-fn call_provider_start(
-    provider: &dyn DiagnosticProvider,
-    session: ProviderSession,
-    deadline: Instant,
-) -> Result<(), ProviderError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        provider.start(session, deadline)
-    }))
-    .unwrap_or_else(|panic| Err(ProviderError::new(describe_panic(panic))))
-}
-
-fn call_provider_stop(
-    provider: &dyn DiagnosticProvider,
-    deadline: Instant,
-) -> Result<(), ProviderError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.stop(deadline)))
-        .unwrap_or_else(|panic| Err(ProviderError::new(describe_panic(panic))))
-}
-
-fn call_provider_shutdown(
-    provider: &dyn DiagnosticProvider,
-    deadline: Instant,
-) -> Result<(), ProviderError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.shutdown(deadline)))
-        .unwrap_or_else(|panic| Err(ProviderError::new(describe_panic(panic))))
-}
-
-fn describe_panic(panic: Box<dyn Any + Send>) -> String {
-    if let Some(message) = panic.downcast_ref::<&str>() {
-        return format!("provider panicked: {message}");
-    }
-    if let Some(message) = panic.downcast_ref::<String>() {
-        return format!("provider panicked: {message}");
-    }
-    "provider panicked with a non-string payload".to_string()
-}
-
-fn describe_hub_error(error: HubTransitionError) -> String {
-    match error {
-        HubTransitionError::AlreadyActive => "diagnostic hub already has an active session".into(),
-        HubTransitionError::NoActiveSession => {
-            "diagnostic hub has no active session to stop".into()
-        }
-        HubTransitionError::GenerationMismatch { expected, actual } => {
-            format!("diagnostic hub generation mismatch: expected={expected}, actual={actual}")
-        }
-        HubTransitionError::Session(_) => {
-            "diagnostic session gate is not in the prepared state".into()
-        }
-    }
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

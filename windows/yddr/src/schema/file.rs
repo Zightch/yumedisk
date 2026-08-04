@@ -14,11 +14,11 @@ use super::SessionId;
 pub const EVENT_FILE_FORMAT_MAJOR: u16 = 1;
 pub const EVENT_FILE_FORMAT_MINOR: u16 = 0;
 const EVENT_FILE_MAGIC: [u8; 8] = *b"YDDREVT\0";
-const EVENT_FILE_HEADER_BYTES: usize = 56;
+pub(crate) const EVENT_FILE_HEADER_BYTES: usize = 56;
 const CHUNK_MAGIC: [u8; 4] = *b"YCHK";
 const CHUNK_FORMAT_VERSION: u16 = 1;
-const CHUNK_HEADER_BYTES: usize = 32;
-const MAX_CHUNK_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const CHUNK_HEADER_BYTES: usize = 32;
+pub(crate) const MAX_CHUNK_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventFileHeader {
@@ -53,6 +53,7 @@ pub struct EventFileWriter<W> {
     writer: W,
     header: EventFileHeader,
     next_chunk_sequence: u64,
+    bytes_written: u64,
 }
 
 impl<W: Write> EventFileWriter<W> {
@@ -62,10 +63,11 @@ impl<W: Write> EventFileWriter<W> {
             writer,
             header,
             next_chunk_sequence: 0,
+            bytes_written: EVENT_FILE_HEADER_BYTES as u64,
         })
     }
 
-    pub fn write_chunk(&mut self, events: &[EventRecord]) -> Result<(), EventFileError> {
+    pub fn write_chunk(&mut self, events: &[EventRecord]) -> Result<u64, EventFileError> {
         if events.is_empty() {
             return Err(EventFileError::EmptyChunk);
         }
@@ -115,7 +117,9 @@ impl<W: Write> EventFileWriter<W> {
         self.writer.write_all(&chunk_header)?;
         self.writer.write_all(&payload)?;
         self.next_chunk_sequence = self.next_chunk_sequence.wrapping_add(1);
-        Ok(())
+        let written = CHUNK_HEADER_BYTES as u64 + u64::from(payload_bytes);
+        self.bytes_written = self.bytes_written.saturating_add(written);
+        Ok(written)
     }
 
     pub fn flush(&mut self) -> Result<(), EventFileError> {
@@ -127,10 +131,40 @@ impl<W: Write> EventFileWriter<W> {
         &self.writer
     }
 
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    pub fn chunks_written(&self) -> u64 {
+        self.next_chunk_sequence
+    }
+
     pub fn into_inner(mut self) -> Result<W, EventFileError> {
         self.flush()?;
         Ok(self.writer)
     }
+}
+
+pub(crate) fn encoded_chunk_bytes(events: &[EventRecord]) -> Result<u64, EventFileError> {
+    if events.is_empty() {
+        return Err(EventFileError::EmptyChunk);
+    }
+    let payload_bytes = events.iter().try_fold(0usize, |total, event| {
+        total.checked_add(event.encoded_len())
+    });
+    let Some(payload_bytes) = payload_bytes else {
+        return Err(EventFileError::ChunkTooLarge {
+            size: usize::MAX,
+            maximum: MAX_CHUNK_PAYLOAD_BYTES,
+        });
+    };
+    if payload_bytes > MAX_CHUNK_PAYLOAD_BYTES {
+        return Err(EventFileError::ChunkTooLarge {
+            size: payload_bytes,
+            maximum: MAX_CHUNK_PAYLOAD_BYTES,
+        });
+    }
+    Ok(CHUNK_HEADER_BYTES as u64 + payload_bytes as u64)
 }
 
 pub fn read_event_file<R: Read>(mut reader: R) -> Result<EventFileReadback, EventFileError> {
