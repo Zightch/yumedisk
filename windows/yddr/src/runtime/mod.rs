@@ -28,6 +28,7 @@ pub use product::RecordedIncident;
 pub use product::RecordedSnapshot;
 pub use product::product_recorder;
 pub use provider::DiagnosticProvider;
+pub use provider::DiagnosticProviderAvailability;
 pub use provider::ProviderError;
 pub use provider::ProviderSession;
 pub use recorder::EventPriority;

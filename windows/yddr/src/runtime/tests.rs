@@ -18,6 +18,7 @@ use super::DiagnosticFailureStage;
 use super::DiagnosticHub;
 use super::DiagnosticManagerConfig;
 use super::DiagnosticProvider;
+use super::DiagnosticProviderAvailability;
 use super::DiagnosticProviderState;
 use super::DiagnosticSessionHandle;
 use super::DiagnosticSessionManager;
@@ -199,7 +200,22 @@ fn provider_start_failure_rolls_back_every_invoked_provider() {
 
     let failure = manager.start().expect_err("second provider must fail");
     assert_failure_stage(failure, DiagnosticFailureStage::ProviderStart);
-    let failed_info = manager.status().session.expect("failed session info");
+    let failed_status = manager.status();
+    assert_eq!(
+        failed_status.providers[0].state,
+        DiagnosticProviderState::Stopped
+    );
+    assert_eq!(
+        failed_status.providers[1].state,
+        DiagnosticProviderState::Failed
+    );
+    assert!(
+        failed_status.providers[1]
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("configured start failure"))
+    );
+    let failed_info = failed_status.session.expect("failed session info");
     assert_eq!(first.starts.load(Ordering::Acquire), 1);
     assert_eq!(second.starts.load(Ordering::Acquire), 1);
     assert_eq!(first.stops.load(Ordering::Acquire), 1);
@@ -214,6 +230,42 @@ fn provider_start_failure_rolls_back_every_invoked_provider() {
     let retry = manager.start().expect("retry after complete rollback");
     assert!(retry.generation > failed_info.generation);
     manager.stop().expect("stop retried session");
+}
+
+#[test]
+fn unavailable_provider_does_not_block_or_fake_a_running_session() {
+    let root = TestRoot::new("provider-unavailable");
+    let hub = Arc::new(DiagnosticHub::new());
+    let provider = Arc::new(UnavailableProvider::default());
+    let manager = isolated_manager(
+        &root,
+        vec![provider.clone() as Arc<dyn DiagnosticProvider>],
+        hub,
+        Duration::from_secs(1),
+    );
+
+    assert_eq!(
+        manager.status().providers[0].state,
+        DiagnosticProviderState::Unavailable
+    );
+    let info = manager.start().expect("unavailable provider is optional");
+    let running = manager.status();
+    assert_eq!(running.state, DiagnosticState::Running);
+    assert_eq!(
+        running.providers[0].state,
+        DiagnosticProviderState::Unavailable
+    );
+    assert_eq!(provider.starts.load(Ordering::Acquire), 0);
+
+    manager
+        .stop()
+        .expect("stop session without optional provider");
+    assert_eq!(provider.stops.load(Ordering::Acquire), 0);
+    let readback = read_session(&info.directory).expect("read complete unavailable session");
+    assert!(readback.complete);
+    assert_eq!(readback.manifest.providers[0].name, "optional");
+    assert_eq!(readback.manifest.providers[0].state, "unavailable");
+    assert_eq!(readback.manifest.providers[0].last_error, None);
 }
 
 #[test]
@@ -653,6 +705,32 @@ struct ProbeProvider {
     fail_starts: AtomicUsize,
     fail_stops: AtomicUsize,
     sessions: Mutex<Vec<ProviderSession>>,
+}
+
+#[derive(Default)]
+struct UnavailableProvider {
+    starts: AtomicUsize,
+    stops: AtomicUsize,
+}
+
+impl DiagnosticProvider for UnavailableProvider {
+    fn name(&self) -> &'static str {
+        "optional"
+    }
+
+    fn availability(&self) -> DiagnosticProviderAvailability {
+        DiagnosticProviderAvailability::Unavailable
+    }
+
+    fn start(&self, _session: ProviderSession, _deadline: Instant) -> Result<(), ProviderError> {
+        self.starts.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn stop(&self, _deadline: Instant) -> Result<(), ProviderError> {
+        self.stops.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
 }
 
 impl ProbeProvider {

@@ -16,6 +16,7 @@ pub use runtime::DiagnosticFailureStage;
 pub use runtime::DiagnosticHub;
 pub use runtime::DiagnosticManagerConfig;
 pub use runtime::DiagnosticProvider;
+pub use runtime::DiagnosticProviderAvailability;
 pub use runtime::DiagnosticProviderState;
 pub use runtime::DiagnosticProviderStatus;
 pub use runtime::DiagnosticSessionHandle;

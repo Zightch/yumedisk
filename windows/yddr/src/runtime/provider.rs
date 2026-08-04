@@ -67,6 +67,10 @@ impl fmt::Debug for ProviderSession {
 pub trait DiagnosticProvider: Send + Sync + 'static {
     fn name(&self) -> &'static str;
 
+    fn availability(&self) -> DiagnosticProviderAvailability {
+        DiagnosticProviderAvailability::Available
+    }
+
     fn start(&self, session: ProviderSession, deadline: Instant) -> Result<(), ProviderError>;
 
     fn stop(&self, deadline: Instant) -> Result<(), ProviderError>;
@@ -74,6 +78,12 @@ pub trait DiagnosticProvider: Send + Sync + 'static {
     fn shutdown(&self, _deadline: Instant) -> Result<(), ProviderError> {
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticProviderAvailability {
+    Available,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -115,6 +125,13 @@ pub(crate) fn call_provider_start(
         provider.start(session, deadline)
     }))
     .unwrap_or_else(|panic| Err(ProviderError::new(describe_panic(panic))))
+}
+
+pub(crate) fn call_provider_availability(
+    provider: &dyn DiagnosticProvider,
+) -> Result<DiagnosticProviderAvailability, ProviderError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.availability()))
+        .map_err(|panic| ProviderError::new(describe_panic(panic)))
 }
 
 pub(crate) fn call_provider_stop(

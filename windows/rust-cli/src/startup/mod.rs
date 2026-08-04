@@ -26,12 +26,21 @@ fn run_primary_instance(
     startup_args: StartupArgs,
 ) -> Result<(), String> {
     let listener = primary_instance.start_activation_listener(handle_protocol_activation)?;
+    crate::diagnostics::install()?;
     if let Some(protocol_uri) = startup_args.protocol_uri() {
         handle_protocol_activation(protocol_uri.to_string());
     }
     let shell_result = crate::cli::run_shell();
     drop(listener);
-    shell_result
+    let diagnostics_result = crate::diagnostics::shutdown();
+    match (shell_result, diagnostics_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Err(shell_error), Err(diagnostics_error)) => Err(format!(
+            "{shell_error}; diagnostics shutdown also failed: {diagnostics_error}"
+        )),
+    }
 }
 
 fn handle_protocol_activation(protocol_uri: String) {

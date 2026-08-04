@@ -16,6 +16,7 @@ use super::CollectorHandle;
 use super::CollectorStopError;
 use super::DiagnosticHub;
 use super::DiagnosticProvider;
+use super::DiagnosticProviderAvailability;
 use super::DiagnosticSessionHandle;
 use super::DiagnosticSessionInfo;
 use super::ProviderSession;
@@ -25,6 +26,7 @@ use super::SessionGate;
 use super::create_recorder;
 use super::metadata::capture_session_metadata;
 use super::process_hub_arc;
+use super::provider::call_provider_availability;
 use super::provider::call_provider_shutdown;
 use super::provider::call_provider_start;
 use super::provider::call_provider_stop;
@@ -95,6 +97,7 @@ pub enum DiagnosticState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticProviderState {
+    Unavailable,
     Stopped,
     Starting,
     Running,
@@ -225,11 +228,7 @@ impl DiagnosticSessionManager {
 
         let provider_statuses = providers
             .iter()
-            .map(|provider| DiagnosticProviderStatus {
-                name: provider.name().to_string(),
-                state: DiagnosticProviderState::Stopped,
-                last_error: None,
-            })
+            .map(|provider| initial_provider_status(provider.as_ref()))
             .collect();
         Ok(Self {
             config,
@@ -495,6 +494,28 @@ impl DiagnosticSessionManager {
                 return self.rollback_start(resources, failure, deadline);
             }
 
+            match call_provider_availability(self.providers[index].as_ref()) {
+                Ok(DiagnosticProviderAvailability::Unavailable) => {
+                    self.set_provider_status(index, DiagnosticProviderState::Unavailable, None);
+                    continue;
+                }
+                Ok(DiagnosticProviderAvailability::Available) => {}
+                Err(error) => {
+                    let message = format!(
+                        "provider {} availability check: {error}",
+                        self.providers[index].name()
+                    );
+                    self.set_provider_status(
+                        index,
+                        DiagnosticProviderState::Failed,
+                        Some(&message),
+                    );
+                    let failure =
+                        DiagnosticFailure::new(DiagnosticFailureStage::ProviderStart, message);
+                    return self.rollback_start(resources, failure, deadline);
+                }
+            }
+
             self.set_provider_status(index, DiagnosticProviderState::Starting, None);
             resources.started_providers.push(index);
             match call_provider_start(
@@ -510,9 +531,17 @@ impl DiagnosticSessionManager {
                         DiagnosticProviderState::Failed,
                         Some(&message),
                     );
-                    let failure =
-                        DiagnosticFailure::new(DiagnosticFailureStage::ProviderStart, message);
-                    return self.rollback_start(resources, failure, deadline);
+                    let failure = DiagnosticFailure::new(
+                        DiagnosticFailureStage::ProviderStart,
+                        message.clone(),
+                    );
+                    let result = self.rollback_start(resources, failure, deadline);
+                    self.set_provider_status(
+                        index,
+                        DiagnosticProviderState::Failed,
+                        Some(&message),
+                    );
+                    return result;
                 }
             }
         }
@@ -882,12 +911,28 @@ fn reset_provider_statuses(statuses: &mut [DiagnosticProviderStatus]) {
 
 fn provider_state_name(state: DiagnosticProviderState) -> &'static str {
     match state {
+        DiagnosticProviderState::Unavailable => "unavailable",
         DiagnosticProviderState::Stopped => "stopped",
         DiagnosticProviderState::Starting => "starting",
         DiagnosticProviderState::Running => "running",
         DiagnosticProviderState::Stopping => "stopping",
         DiagnosticProviderState::Failed => "failed",
         DiagnosticProviderState::Shutdown => "shutdown",
+    }
+}
+
+fn initial_provider_status(provider: &dyn DiagnosticProvider) -> DiagnosticProviderStatus {
+    let (state, last_error) = match call_provider_availability(provider) {
+        Ok(DiagnosticProviderAvailability::Available) => (DiagnosticProviderState::Stopped, None),
+        Ok(DiagnosticProviderAvailability::Unavailable) => {
+            (DiagnosticProviderState::Unavailable, None)
+        }
+        Err(error) => (DiagnosticProviderState::Failed, Some(error.to_string())),
+    };
+    DiagnosticProviderStatus {
+        name: provider.name().to_string(),
+        state,
+        last_error,
     }
 }
 

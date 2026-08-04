@@ -31,14 +31,24 @@
   - 承接配置恢复、UI、创建/挂载/拔出/删除
 - `rust-cli`
   - 最小命令行验证入口
+  - YDDR 诊断 session 与旁置 WinAPI observer 联调宿主
 
-## 3. 工具
+## 3. 诊断
+
+- `yddr`
+  - 通用诊断 schema、动态 session、产品运行时事件和有界日志 store
+  - provider 生命周期与可恢复日志读取
+- `yddr-winapi.dll`
+  - 同进程 Windows API observer
+  - 非阻塞 hook 事件、调用栈和 pending/completion correlation
+
+## 4. 工具
 
 - `mkfs`
   - 纯 `C` 离线镜像格式化工具
   - 不参与运行期介质面
 
-## 4. 运行链
+## 5. 运行链
 
 ```text
 tauri-client

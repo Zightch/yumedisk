@@ -1,0 +1,195 @@
+use std::path::Path;
+
+use yddr::DiagnosticProviderState;
+use yddr::DiagnosticState;
+use yddr::WinApiObserverState;
+use yddr::WinApiObserverStatus;
+
+use super::DiagnosticSnapshot;
+
+pub(super) fn render(snapshot: &DiagnosticSnapshot) -> Vec<String> {
+    let status = &snapshot.status;
+    let mut lines = vec![format!(
+        "diag state={} generation={} log_root={} session_id={} session_dir={} shutdown_requested={}",
+        diagnostic_state_name(status.state),
+        status.generation,
+        quote_path(&snapshot.log_root),
+        status
+            .session
+            .as_ref()
+            .map(|session| session.session_id.to_string())
+            .unwrap_or_else(|| "none".to_string()),
+        status
+            .session
+            .as_ref()
+            .map(|session| quote_path(&session.directory))
+            .unwrap_or_else(|| "none".to_string()),
+        status.shutdown_requested
+    )];
+    for provider in &status.providers {
+        lines.push(format!(
+            "diag_provider name={} state={} last_error={}",
+            provider.name,
+            provider_state_name(provider.state),
+            provider
+                .last_error
+                .as_deref()
+                .map(quote_text)
+                .unwrap_or_else(|| "none".to_string())
+        ));
+    }
+    lines.push(format!(
+        "diag_winapi_sidecar dll_path={}",
+        quote_path(&snapshot.winapi_dll)
+    ));
+    if let Some(recorder) = &status.recorder {
+        lines.push(format!(
+            "diag_recorder normal_enqueued={} critical_enqueued={} normal_dropped_full={} critical_dropped_full={} dropped_closed={} dropped_stale_generation={} dropped_capacity={} dropped_collector_failed={} normal_max_depth={} critical_max_depth={}",
+            recorder.normal_enqueued,
+            recorder.critical_enqueued,
+            recorder.normal_dropped_full,
+            recorder.critical_dropped_full,
+            recorder.dropped_closed,
+            recorder.dropped_stale_generation,
+            recorder.dropped_capacity,
+            recorder.dropped_collector_failed,
+            recorder.normal_max_depth,
+            recorder.critical_max_depth
+        ));
+    }
+    match &snapshot.winapi_status {
+        Ok(Some(native)) => lines.push(render_winapi_status(native)),
+        Ok(None) => lines.push("diag_winapi state=not_loaded".to_string()),
+        Err(error) => lines.push(format!(
+            "diag_winapi state=status_failed error={}",
+            quote_text(error)
+        )),
+    }
+    if let Some(failure) = &status.failure {
+        lines.push(format!(
+            "diag_failure stage={:?} message={}",
+            failure.stage,
+            quote_text(&failure.message)
+        ));
+    }
+    lines
+}
+
+fn render_winapi_status(status: &WinApiObserverStatus) -> String {
+    format!(
+        "diag_winapi state={} abi={}.{} generation={} events_emitted={} dropped_ring={} dropped_host={} dropped_pending={} hooks={} modules={} ring_depth={} ring_capacity={} pending_depth={} in_flight_hooks={} last_result={} system_error={}",
+        winapi_state_name(status.state),
+        status.abi.major,
+        status.abi.minor,
+        status.session_generation,
+        status.events_emitted,
+        status.dropped_ring,
+        status.dropped_host,
+        status.dropped_pending,
+        status.hook_count,
+        status.module_count,
+        status.ring_depth,
+        status.ring_capacity,
+        status.pending_depth,
+        status.in_flight_hooks,
+        status.last_result,
+        status.system_error
+    )
+}
+
+fn diagnostic_state_name(state: DiagnosticState) -> &'static str {
+    match state {
+        DiagnosticState::Stopped => "stopped",
+        DiagnosticState::Starting => "starting",
+        DiagnosticState::Running => "running",
+        DiagnosticState::Stopping => "stopping",
+        DiagnosticState::Failed => "failed",
+    }
+}
+
+fn provider_state_name(state: DiagnosticProviderState) -> &'static str {
+    match state {
+        DiagnosticProviderState::Unavailable => "unavailable",
+        DiagnosticProviderState::Stopped => "stopped",
+        DiagnosticProviderState::Starting => "starting",
+        DiagnosticProviderState::Running => "running",
+        DiagnosticProviderState::Stopping => "stopping",
+        DiagnosticProviderState::Failed => "failed",
+        DiagnosticProviderState::Shutdown => "shutdown",
+    }
+}
+
+fn winapi_state_name(state: WinApiObserverState) -> String {
+    match state {
+        WinApiObserverState::Uninitialized => "uninitialized".to_string(),
+        WinApiObserverState::Initialized => "initialized".to_string(),
+        WinApiObserverState::Running => "running".to_string(),
+        WinApiObserverState::Stopping => "stopping".to_string(),
+        WinApiObserverState::Shutdown => "shutdown".to_string(),
+        WinApiObserverState::Failed => "failed".to_string(),
+        WinApiObserverState::Unknown(value) => format!("unknown-{value}"),
+    }
+}
+
+fn quote_path(path: &Path) -> String {
+    quote_text(&path.to_string_lossy())
+}
+
+fn quote_text(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for character in text.chars() {
+        match character {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            character if character.is_control() => quoted.push(' '),
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use yddr::DiagnosticProviderState;
+    use yddr::DiagnosticProviderStatus;
+    use yddr::DiagnosticState;
+    use yddr::DiagnosticStatus;
+
+    use super::super::DiagnosticSnapshot;
+    use super::render;
+
+    #[test]
+    fn report_names_unavailable_sidecar_and_escapes_paths() {
+        let snapshot = DiagnosticSnapshot {
+            status: DiagnosticStatus {
+                state: DiagnosticState::Stopped,
+                generation: 0,
+                session: None,
+                providers: vec![DiagnosticProviderStatus {
+                    name: "winapi".to_string(),
+                    state: DiagnosticProviderState::Unavailable,
+                    last_error: None,
+                }],
+                recorder: None,
+                failure: None,
+                shutdown_requested: false,
+            },
+            log_root: PathBuf::from("C:\\Users\\0\\.yumedisk\\log"),
+            winapi_dll: PathBuf::from("C:\\probe \"quoted\"\\yddr-winapi.dll"),
+            winapi_status: Ok(None),
+        };
+
+        let lines = render(&snapshot);
+        assert!(lines[0].contains("state=stopped"));
+        assert!(lines[1].contains("state=unavailable"));
+        assert!(lines[2].contains("\\\"quoted\\\""));
+        assert_eq!(lines[3], "diag_winapi state=not_loaded");
+    }
+}

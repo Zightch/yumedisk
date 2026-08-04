@@ -5,6 +5,7 @@
 ## 索引
 
 - [协议启动](#协议启动)
+- [诊断记录](#诊断记录)
 - [网络实现](./network.md)
 
 ## 边界
@@ -85,3 +86,27 @@ auth <server_url> <claim_code>
 - 不自动调用 `consume_url`
 - 不自动创建网络盘卡片
 - 不自动进入挂载或确认对话框
+
+## 诊断记录
+
+`rust-cli` 通过 YDDR 提供联调诊断入口，交互 shell 固定支持：
+
+```text
+diag start
+diag status
+diag stop
+```
+
+固定行为：
+
+- 日志根目录固定为当前用户家目录下的 `.yumedisk/log`，每次 start 创建独立的时间 session 目录；
+- `rust-cli.exe` 只检查自身目录下精确命名的 `yddr-winapi.dll`，不搜索环境变量、工作目录或系统 DLL 路径；
+- DLL 存在且 ABI 正确时按需加载 WinAPI provider，同一进程后续 session 复用已初始化 observer；
+- DLL 不存在时 WinAPI provider 状态为 `unavailable`，但 Rust recorder session 仍正常启动、停止并生成 complete manifest；
+- DLL 存在但损坏、缺少导出或 ABI 不兼容时，`diag start` 明确失败，不按“缺失 DLL”降级；
+- `diag status` 输出 session、provider、recorder、sidecar 和原生 observer 状态，包括队列丢弃、ring、pending、在途 hook 和错误字段；
+- 重复 start/stop 为幂等操作；进程退出时若诊断仍在运行，会在生命周期超时内执行 stop、排空并完成 session。
+
+诊断生命周期不持有 `CliHost` 业务互斥锁。停止和日志收束期间，磁盘事件、网络响应、session notice 和掉盘回收链不会因为 shell 命令分发锁而被暂停。
+
+当前旁置 DLL只用于 `rust-cli` 开发联调。正式 `tauri-client` 不从安装目录接受用户可替换的同名 DLL，后续统一使用版本化资源释放和校验流程。

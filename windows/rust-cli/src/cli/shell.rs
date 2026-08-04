@@ -85,10 +85,8 @@ fn run_command_loop(host: &Arc<Mutex<CliHost>>) -> AppResult<()> {
         }
         let token_refs = tokens.iter().map(String::as_str).collect::<Vec<_>>();
 
-        let mut host_guard = host.lock().expect("host poisoned");
-        match execute_command(&mut host_guard, token_refs[0], &token_refs[1..]) {
+        match dispatch_command(host, token_refs[0], &token_refs[1..]) {
             Ok(LoopControl::Continue) => {
-                drop(host_guard);
                 reap_host_disk_events(host);
                 reap_host_responses(host);
                 reap_host_session_notices(host);
@@ -96,12 +94,36 @@ fn run_command_loop(host: &Arc<Mutex<CliHost>>) -> AppResult<()> {
                 reap_dead_network_disks(host);
             }
             Ok(LoopControl::Exit) => {
-                drop(host_guard);
                 return Ok(());
             }
             Err(error) => eprintln!("error: {}", error),
         }
     }
+}
+
+fn dispatch_command(
+    host: &Arc<Mutex<CliHost>>,
+    command: &str,
+    args: &[&str],
+) -> AppResult<LoopControl> {
+    if command.eq_ignore_ascii_case("diag") {
+        return execute_diagnostic_command(args);
+    }
+    let mut host = host.lock().expect("host poisoned");
+    execute_command(&mut host, command, args)
+}
+
+fn execute_diagnostic_command(args: &[&str]) -> AppResult<LoopControl> {
+    let command = parse_diagnostic_command(args)?;
+    let lines = match command {
+        DiagnosticCommand::Start => crate::diagnostics::start()?,
+        DiagnosticCommand::Status => crate::diagnostics::status()?,
+        DiagnosticCommand::Stop => crate::diagnostics::stop()?,
+    };
+    for line in lines {
+        println!("{line}");
+    }
+    Ok(LoopControl::Continue)
 }
 
 fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResult<LoopControl> {
@@ -294,6 +316,22 @@ struct DebugWriteCommand {
     target_id: u32,
     offset: u64,
     bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagnosticCommand {
+    Start,
+    Status,
+    Stop,
+}
+
+fn parse_diagnostic_command(args: &[&str]) -> AppResult<DiagnosticCommand> {
+    match args {
+        [command] if command.eq_ignore_ascii_case("start") => Ok(DiagnosticCommand::Start),
+        [command] if command.eq_ignore_ascii_case("status") => Ok(DiagnosticCommand::Status),
+        [command] if command.eq_ignore_ascii_case("stop") => Ok(DiagnosticCommand::Stop),
+        _ => Err("diag requires start|status|stop".to_string()),
+    }
 }
 
 fn parse_remove_args(args: &[&str]) -> AppResult<RemoveCommand> {
@@ -622,6 +660,9 @@ pub fn print_runtime_help() {
     println!("  ls                                 list managed targets");
     println!("  stats                              print aggregated AppKernel counters");
     println!("  debug                              print backend snapshot");
+    println!("  diag start                         start YDDR diagnostic recording");
+    println!("  diag status                        print YDDR and WinAPI provider status");
+    println!("  diag stop                          stop and finalize diagnostic recording");
     println!("  dbg-read target=<id> offset=<bytes> length=<bytes>");
     println!("                                     read raw bytes from shared local backing");
     println!("  dbg-write target=<id> offset=<bytes> hex=<...>");
@@ -1030,6 +1071,7 @@ mod tests {
     use super::CreateLocalDiskSource;
     use super::DebugReadCommand;
     use super::DebugWriteCommand;
+    use super::DiagnosticCommand;
     use super::NetworkConfigCommand;
     use super::NetworkConfigUpdate;
     use super::RemoveCommand;
@@ -1041,6 +1083,7 @@ mod tests {
     use super::parse_create_memory_disk_args;
     use super::parse_debug_read_args;
     use super::parse_debug_write_args;
+    use super::parse_diagnostic_command;
     use super::parse_network_config_args;
     use super::parse_remove_args;
     use super::tokenize_command_line;
@@ -1143,6 +1186,30 @@ mod tests {
         let error = tokenize_command_line("file \"C:\\temp path\\disk.img")
             .expect_err("tokenize should fail");
         assert_eq!(error, "unterminated quote: \"");
+    }
+
+    #[test]
+    fn parse_diagnostic_command_accepts_exact_lifecycle_commands() {
+        assert_eq!(
+            parse_diagnostic_command(&["start"]).expect("parse start"),
+            DiagnosticCommand::Start
+        );
+        assert_eq!(
+            parse_diagnostic_command(&["STATUS"]).expect("parse status"),
+            DiagnosticCommand::Status
+        );
+        assert_eq!(
+            parse_diagnostic_command(&["stop"]).expect("parse stop"),
+            DiagnosticCommand::Stop
+        );
+        assert_eq!(
+            parse_diagnostic_command(&[]).expect_err("missing command"),
+            "diag requires start|status|stop"
+        );
+        assert_eq!(
+            parse_diagnostic_command(&["start", "extra"]).expect_err("extra argument"),
+            "diag requires start|status|stop"
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 pub mod cli;
+mod diagnostics;
 mod network;
 mod startup;
 

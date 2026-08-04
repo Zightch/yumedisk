@@ -2,7 +2,7 @@
 
 > 状态：当前活跃 TODO。
 >
-> 当前范围：先以 Windows `rust-cli` 完成诊断核心和 WinAPI observer 的第一轮集成验收，再接入 Windows `tauri-client` 正式产品流程；覆盖宿主进程以及静态链接或动态加载进该进程的本项目用户态模块。本轮不改 KMDF/SCSI 驱动，不开启远端 server 诊断。
+> 当前范围：基于已经通过 `rust-cli + vm_win11` 第一轮验收的诊断主链，继续扩展通用 WinAPI、stack/module/memory 和 incident/snapshot 能力，再接入 Windows `tauri-client` 正式产品流程；覆盖宿主进程以及静态链接或动态加载进该进程的本项目用户态模块。本轮不改 KMDF/SCSI 驱动，不开启远端 server 诊断。
 >
 > 进度归档：已完成事实统一写入 [docs/progress/README.md](../progress/README.md) 所指向的当日进度文档；本文只保留当前目标、现状、未完成工作和开发约束。
 
@@ -240,7 +240,7 @@ complete.marker
 ### 2.1 当前主线
 
 - `master` 当前位于 readiness/nonblocking/TLS I/O pump 收束后的实现，业务连接阶段已经不再使用 `10ms SO_RCVTIMEO` 轮询，也不再先处理发送队列再读取 socket。
-- 当前生产 tree 不包含 trace、drop-debug 或 WinAPI DLL，适合作为不受旧诊断时序影响的干净基线。
+- 当前主线没有恢复旧 trace、drop-debug、外置 launcher 或旧 transport 诊断分支；YDDR 只以 `rust-cli` 可选旁置 DLL方式进入联调路径，`tauri-client` 正式产品流程尚未接入。
 - 历史诊断代码保存在远端 `archive/trace-debug-dll-20260803` 分支，没有丢失，但不属于当前生产主线。
 
 ### 2.2 已有可复用经验
@@ -262,7 +262,6 @@ complete.marker
 - 当前 WinAPI observer 首轮只覆盖主程序及同目录产品 DLL 的普通/ordinal IAT，已实现 `recv`、`send`、`WSARecv`、`WSASend`、`WSAGetOverlappedResult`、错误获取、NT 读写、等待和 NTSTATUS 映射；Rust 标准库等通过 `GetProcAddress` 动态解析的入口仍需在覆盖报告阶段补齐。
 - 当前模块事件只提供加载地址和 image size，stack 只保存原始地址；模块/PDB identity、卸载、离线符号化、低频线程栈和内存变化 provider 尚未完成。
 - 当前 incident 只存在于 WinAPI provider 内部的错误/慢调用窗口，尚未与产品运行时 incident coordinator、network-core、缓存和最终 drop snapshot 统一。
-- `rust-cli` 尚未接入 YDDR 的 start/status/stop 命令和旁置 DLL 发现，也尚未在 `vm_win11` 进行真实挂盘验收。
 - `tauri-client` 尚未实现资源 DLL释放、hash/版本校验、后端诊断命令和设置界面的开始/关闭入口。
 - 当前设置界面只有“通用”和“关于”，没有诊断 session 状态或 start/stop 命令面。
 
@@ -276,7 +275,7 @@ complete.marker
 ### 2.5 当前明确不做
 
 - 不在本轮给 KMDF/SCSI 增加 trace、调试协议或日志上报；
-- 不恢复旧环境变量/位置参数日志目录作为并行生产入口；`rust-cli` 只增加面向联调的诊断 start/status/stop 命令，并统一使用 `~/.yumedisk/log`；
+- 不恢复旧环境变量/位置参数日志目录作为并行生产入口；`rust-cli` 保持面向联调的诊断 start/status/stop 命令，并统一使用 `~/.yumedisk/log`；
 - 不保留“外置 launcher 模式”和“内置设置模式”两套正式产品流程；
 - 不先做自动上传、日志中心、远程控制或动态插件系统；
 - 不为尚未出现的问题提前 hook 每一种 Windows 子系统或默认开启完整 heap allocation trace。
@@ -285,17 +284,7 @@ complete.marker
 
 本节按开发顺序排列。完成一项后按工作流归档到当日 `docs/progress`，并从当前 TODO 中删除已完成内容；首项始终代表当前优先工作。
 
-### 3.1 先接入 `rust-cli` 并在 `vm_win11` 完成第一轮验收
-
-- `rust-cli` 依赖 `yddr`，增加最小 `diag start`、`diag status`、`diag stop` 命令，日志固定写入 `~/.yumedisk/log`。
-- `diag start` 检查 `rust-cli.exe` 同目录的 `yddr-winapi.dll`；存在时加载，不存在时只禁用 WinAPI provider，并在 status/manifest 中明确显示。
-- 将 `rust-cli.exe`、可选 `yddr-winapi.dll` 和必要运行文件放入 `vm_win11` 同一测试目录，不采用资源内嵌，也不要求安装脚本。
-- 先用可控 socket/file/memory probe 验证 session、stack、memory、WinAPI、correlation、stop 和日志解析，再挂盘运行真实读写。
-- 此后每完成新的 WinAPI、stack、memory 或 incident provider，优先通过 `rust-cli` 和 `vm_win11` 验收，再进入 `tauri-client` 集成，避免 UI/持久化/自动挂载噪音掩盖 recorder 本身问题。
-
-验收：有 DLL时日志包含 WinAPI provider，无 DLL时 session 正常完成且明确标记 unavailable；两种情况下 Rust 事件、资源指标、文件收束和 CLI 状态一致。
-
-### 3.2 扩展 WinAPI 域并建立覆盖报告
+### 3.1 扩展 WinAPI 域并建立覆盖报告
 
 - 按网络、文件/设备、等待/同步、thread/process、module/exception、memory/time 拆分 hook 表和事件 payload。
 - 对同步、nonblocking、overlapped、IOCP 和 NT pending 分别建立真实 probe，不把 997、259、WouldBlock 和终态错误混为一类。
@@ -306,7 +295,7 @@ complete.marker
 
 验收：当前产品构建的 Windows API 覆盖报告没有未分类的关键 I/O、等待、线程和内存入口；probe 能验证每类事件和调用栈。
 
-### 3.3 实现 stack、module 和内存变化 provider
+### 3.2 实现 stack、module 和内存变化 provider
 
 - 记录模块加载/卸载、base、size、build identity 和 PDB identity，支持 raw address 到 module/RVA 的稳定映射。
 - 错误、慢调用、incident 和指定运行时事件捕获 stack ID；后台或离线符号化。
@@ -317,7 +306,7 @@ complete.marker
 
 验收：可在时间线上看到线程执行栈、模块解析和内存增长；连续采样不会造成明显 UI 卡顿、网络行为改变或日志递归。
 
-### 3.4 统一 incident、snapshot 和 Drop Debug
+### 3.3 统一 incident、snapshot 和 Drop Debug
 
 - 建立唯一 incident coordinator，为系统错误、慢调用、transport/session 失效和掉盘决策分配 incident ID。
 - 支持事故前有界历史、事故后增强窗口和最终 stop snapshot。
@@ -327,7 +316,7 @@ complete.marker
 
 验收：人为触发 transport error、session invalid 和超时后，每个事故只有一个主 ID，日志能还原触发前后链条且 stop 不死锁。
 
-### 3.5 将 DLL 编译为 Tauri 资源并接入设置界面
+### 3.4 将 DLL 编译为 Tauri 资源并接入设置界面
 
 - 在 `rust-cli` 验证通过后，将同一个 `yddr-winapi.dll` 作为版本化资源编入 `tauri-client`，实现私有目录释放、原子替换、hash 校验和 required-provider 加载。
 - 后端增加 query diagnostic status、start diagnostic 和 stop diagnostic 三个最小命令。
@@ -339,7 +328,7 @@ complete.marker
 
 验收：UI 与后端状态一致；重复点击、命令失败、应用退出和重新打开设置页测试通过。
 
-### 3.6 自动化测试、开销验收和 997 用户机联测
+### 3.5 自动化测试、开销验收和 997 用户机联测
 
 自动化测试至少包括：
 
@@ -370,7 +359,7 @@ complete.marker
 
 正式发给用户前，先在 `vm_win11` 完成 `rust-cli + yddr` 同目录联测；`tauri-client` 资源内嵌、设置 UI 和真实自动挂载只承接已经通过的 recorder 能力。
 
-### 3.7 正式文档和归档收束
+### 3.6 正式文档和归档收束
 
 - 更新 Tauri 设置、运行时结构、Windows 构建、日志格式、隐私边界和用户操作正式文档。
 - 记录资源 DLL 的构建、版本、hash 和发布验证流程。
