@@ -1,12 +1,33 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod abi;
+pub mod runtime;
 pub mod schema;
 pub mod store;
 
 pub use abi::ABI_MAJOR;
 pub use abi::ABI_MINOR;
 pub use abi::AbiVersion;
+pub use runtime::DiagnosticFailure;
+pub use runtime::DiagnosticFailureStage;
+pub use runtime::DiagnosticHub;
+pub use runtime::DiagnosticManagerConfig;
+pub use runtime::DiagnosticProvider;
+pub use runtime::DiagnosticProviderState;
+pub use runtime::DiagnosticProviderStatus;
+pub use runtime::DiagnosticSessionHandle;
+pub use runtime::DiagnosticSessionInfo;
+pub use runtime::DiagnosticSessionLease;
+pub use runtime::DiagnosticSessionManager;
+pub use runtime::DiagnosticState;
+pub use runtime::DiagnosticStatus;
+pub use runtime::InstallProcessManagerError;
+pub use runtime::ProviderError;
+pub use runtime::ProviderSession;
+pub use runtime::SessionControlError;
+pub use runtime::diagnostic_hub;
+pub use runtime::install_process_session_manager;
+pub use runtime::process_session_manager;
 pub use schema::EVENT_SCHEMA_MAJOR;
 pub use schema::EVENT_SCHEMA_MINOR;
 pub use schema::EventHeader;
