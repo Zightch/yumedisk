@@ -50,11 +50,16 @@ CliHost
 
 ### `GatewayConnection` 当前发送优先级口径
 
-当前 `rust-cli` 通过共享 `network_core` 的 `GatewayConnection` 持有 connection 级双队列 writer：
+当前 `rust-cli` 通过共享 `network_core` 的 `GatewayConnection` 持有 connection 级三级发送队列与单一 physical writer：
 
+- 一条 `heartbeat queue`
 - 一条 `urgent queue`
 - 一条 `normal queue`
-- 当前 frame 一旦开始发送就不打断；下一帧优先取 `urgent`
+- 当前 frame 一旦开始发送就不打断；下一帧固定按 `heartbeat -> urgent -> normal` 选择
+
+当前进入 `heartbeat` 的 client-gateway 控制帧固定为：
+
+- `ConnHeartbeat` request/response
 
 当前进入 `urgent` 的 client-gateway 控制帧固定为：
 
@@ -62,14 +67,17 @@ CliHost
 - `AuthFinish` request/response
 - `SessionOpen` request/response
 - `SessionDescribe` request/response
-- `ConnHeartbeat` request/response
 - `SessionCloseNotice`
 
-当前明确不进入 `urgent`：
+当前明确不进入 `heartbeat / urgent`：
 
 - `ReadAt`
 - `WriteAt`
 - `SessionDataChangedNotice`
+
+业务连接阶段的 TCP socket 固定清除 read/write timeout 并切换为非阻塞模式。单个 `yumedisk-network-io` owner 独占 socket 与 TLS 状态，通过 `mio` readiness 同时推进可读和可写方向；任一发送队列入队后只通过 `Waker` 唤醒该 owner，不存在“先清空普通发送队列，再尝试读取 socket”的阶段顺序。
+
+`zydns` 的业务热路径不再通过 `StreamOwned::read/write` 隐式等待 socket。I/O owner 在可读事件中显式执行 TLS 密文读取、record 处理和明文 frame 解码，在可写事件中显式执行 frame 明文写入和 TLS 密文排空。只有当前完整 frame 的对应密文全部送入 socket 后，writer 才能选择下一帧；TCP connect、TLS 握手和 Hello 仍属于有界 bootstrap，各自保留显式 `5s` 超时。
 
 ### `AuthGrant`
 

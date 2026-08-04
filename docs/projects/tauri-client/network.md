@@ -236,12 +236,15 @@ draft、browser import、restore 和 rescan 都先通过共享 `ServerUrl` 解�
 
 `tauri-client` 后端当前直接复用共享 `network_core` 的 `GatewayConnection` 与 `DiskSession`，因此所有 draft、重扫、挂载和运行态 I/O 都继承同一条连接层发送语义：
 
-- connection writer 固定为 `urgent queue + normal queue`
-- 当前 frame 一旦开始发送就不打断；下一帧优先取 `urgent`
-- `AuthStart`、`AuthFinish`、`SessionOpen`、`SessionDescribe`、`ConnHeartbeat` 的 request/response，以及 `SessionCloseNotice`，固定走 `urgent control`
+- connection writer 固定为 `heartbeat queue + urgent queue + normal queue`
+- 当前 frame 一旦开始发送就不打断；下一帧固定按 `heartbeat -> urgent -> normal` 选择
+- `ConnHeartbeat` request/response 固定进入 `heartbeat queue`
+- `AuthStart`、`AuthFinish`、`SessionOpen`、`SessionDescribe` 的 request/response，以及 `SessionCloseNotice`，固定进入 `urgent queue`
 - `ReadAt`、`WriteAt`、`SessionDataChangedNotice` 固定走普通发送序列
 - `DiskSession::close()` 会先进入本地 `closing`，随后新的同 session `ReadAt / WriteAt` 会直接本地失败
 - 这一版还不会按 session 主动清扫已经进入 connection 普通队列的旧业务帧
+
+业务连接阶段由共享 `network_core` 的单个 `yumedisk-network-io` owner 独占 socket 与 TLS 状态。TCP 固定清除 read/write timeout 并切换为非阻塞模式，由 `mio` readiness 同时推进读写；发送入队通过 `Waker` 唤醒 owner，不允许先清空普通发送队列再读 socket。`zydns` 在该阶段使用显式 TLS I/O pump，分别推进密文读取、record 处理、明文 frame 解码、明文写入和密文排空，不通过 TLS stream 包装隐藏阻塞等待。TCP connect、TLS 握手和 Hello 仍是各自带显式 `5s` 超时的 bootstrap。
 
 `NetworkMedia` 不负责：
 

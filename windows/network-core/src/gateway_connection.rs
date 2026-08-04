@@ -39,7 +39,6 @@ use super::server_url::ServerUrl;
 use super::transport_client::TransportClient;
 use super::transport_client::TransportEndpoint;
 use super::transport_client::TransportError;
-use super::transport_client::configure_stream_for_transport;
 
 #[cfg(not(test))]
 const CONN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -184,9 +183,6 @@ impl GatewayConnection {
             let mut tls_connection = ClientConnection::new(Arc::new(tls_config), server_name)
                 .map_err(|error| NetworkClientError::Transport(format!("tls-config: {error}")))?;
             complete_tls_handshake(&mut tls_connection, &mut stream, TLS_HANDSHAKE_TIMEOUT)?;
-            let shutdown_stream = stream
-                .try_clone()
-                .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
             let mut tls_stream = StreamOwned::new(tls_connection, stream);
             tls_stream
                 .sock
@@ -196,9 +192,9 @@ impl GatewayConnection {
             if let Err(error) = perform_client_hello_over_stream(&mut tls_stream) {
                 return Err(map_hello_error(error));
             }
-            configure_stream_for_transport(&tls_stream.sock).map_err(map_transport_error)?;
+            let (tls_connection, stream) = tls_stream.into_parts();
             self.transport
-                .connect_with_wrapped_stream(tls_stream, shutdown_stream)
+                .connect_with_tls_stream(tls_connection, stream)
                 .map_err(map_transport_error)?;
         } else {
             if let Err(error) = perform_client_hello(&mut stream) {

@@ -12,14 +12,18 @@ use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
-use std::thread;
 use std::time::Duration;
 use std::time::Instant;
+
+use mio::Waker;
+use rustls::ClientConnection;
 
 use super::protocol_client::ClientOperationCode;
 use super::protocol_client::FLAG_NOTICE;
 use super::protocol_client::FLAG_RESPONSE;
 use super::protocol_client::parse_header;
+
+mod io_driver;
 
 pub const FRAME_HEADER_BYTES: usize = 2;
 pub const MIN_FRAME_PAYLOAD_BYTES: usize = 1;
@@ -30,7 +34,6 @@ const URGENT_QUEUE_CAPACITY: usize = 16;
 const HEARTBEAT_QUEUE_CAPACITY: usize = 4;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const URGENT_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
-const IO_POLL_TIMEOUT: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportEndpoint {
@@ -81,6 +84,14 @@ type InboundEvent = Result<Vec<u8>, TransportError>;
 struct WriterQueues {
     state: Mutex<WriterQueueState>,
     ready: Condvar,
+    wake: QueueWake,
+}
+
+#[derive(Debug)]
+enum QueueWake {
+    Driver(Arc<Waker>),
+    #[cfg(test)]
+    Test,
 }
 
 #[derive(Debug, Default)]
@@ -176,36 +187,32 @@ impl TransportClient {
         stream.set_nodelay(true).map_err(TransportError::Io)?;
         configure_stream_for_transport(&stream)?;
         let shutdown_stream = stream.try_clone().map_err(TransportError::Io)?;
-        self.connect_with_io(Box::new(stream), shutdown_stream)
+        self.connect_with_io(stream, None, shutdown_stream)
     }
 
-    pub(crate) fn connect_with_wrapped_stream<S>(
+    pub(crate) fn connect_with_tls_stream(
         &self,
-        stream: S,
-        shutdown_stream: TcpStream,
-    ) -> Result<(), TransportError>
-    where
-        S: Read + Write + Send + 'static,
-    {
-        shutdown_stream
-            .set_write_timeout(Some(TCP_CONNECT_TIMEOUT))
-            .map_err(TransportError::Io)?;
-        self.connect_with_io(Box::new(stream), shutdown_stream)
+        tls_connection: ClientConnection,
+        stream: TcpStream,
+    ) -> Result<(), TransportError> {
+        stream.set_nodelay(true).map_err(TransportError::Io)?;
+        configure_stream_for_transport(&stream)?;
+        let shutdown_stream = stream.try_clone().map_err(TransportError::Io)?;
+        self.connect_with_io(stream, Some(tls_connection), shutdown_stream)
     }
 
     fn connect_with_io(
         &self,
-        stream: Box<dyn TransportIo>,
+        stream: TcpStream,
+        tls_connection: Option<ClientConnection>,
         shutdown_stream: TcpStream,
     ) -> Result<(), TransportError> {
         let mut state = self.state.lock().expect("transport state poisoned");
         if matches!(&*state, TransportState::Connected(_)) {
             return Err(TransportError::AlreadyConnected);
         }
-        let outgoing = Arc::new(WriterQueues::new());
         let (incoming_tx, incoming_rx) = mpsc::channel();
-
-        spawn_io_loop(stream, Arc::clone(&outgoing), incoming_tx);
+        let outgoing = io_driver::spawn(stream, tls_connection, incoming_tx)?;
 
         *state = TransportState::Connected(Arc::new(ConnectedTransport {
             shutdown_stream: Arc::new(shutdown_stream),
@@ -324,12 +331,9 @@ impl TransportClient {
 }
 
 pub(crate) fn configure_stream_for_transport(stream: &TcpStream) -> Result<(), TransportError> {
-    stream
-        .set_read_timeout(Some(IO_POLL_TIMEOUT))
-        .map_err(TransportError::Io)?;
-    stream
-        .set_write_timeout(Some(TCP_CONNECT_TIMEOUT))
-        .map_err(TransportError::Io)
+    stream.set_read_timeout(None).map_err(TransportError::Io)?;
+    stream.set_write_timeout(None).map_err(TransportError::Io)?;
+    stream.set_nonblocking(true).map_err(TransportError::Io)
 }
 
 impl Drop for TransportClient {
@@ -363,76 +367,20 @@ pub fn read_frame_into<'buffer, R: Read>(
 }
 
 pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), TransportError> {
-    validate_payload_size(payload.len())?;
-
-    let header = u16::try_from(payload.len() - 1)
-        .expect("payload length already validated")
-        .to_be_bytes();
-
-    writer.write_all(&header).map_err(map_io_error_for_write)?;
-    writer.write_all(payload).map_err(map_io_error_for_write)?;
+    let frame = encode_frame(payload)?;
+    writer.write_all(&frame).map_err(map_io_error_for_write)?;
     writer.flush().map_err(map_io_error_for_write)
 }
 
-trait TransportIo: Read + Write + Send {}
-impl<T: Read + Write + Send> TransportIo for T {}
-
-fn spawn_io_loop(
-    mut stream: Box<dyn TransportIo>,
-    outgoing: Arc<WriterQueues>,
-    incoming_tx: mpsc::Sender<InboundEvent>,
-) {
-    thread::spawn(move || {
-        let mut decoder = FrameDecoder::default();
-        let mut read_buffer = [0u8; 8192];
-        loop {
-            if let Some(payload) = outgoing.try_recv_next() {
-                if let Err(error) = write_frame(&mut stream, &payload) {
-                    outgoing.close();
-                    let _ = incoming_tx.send(Err(error));
-                    return;
-                }
-            }
-
-            match stream.read(&mut read_buffer) {
-                Ok(0) => {
-                    outgoing.close();
-                    let _ = incoming_tx.send(Err(TransportError::ConnectionClosed));
-                    return;
-                }
-                Ok(read) => match decoder.push(&read_buffer[..read]) {
-                    Ok(frames) => {
-                        for frame in frames {
-                            if incoming_tx.send(Ok(frame)).is_err() {
-                                outgoing.close();
-                                return;
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        outgoing.close();
-                        let _ = incoming_tx.send(Err(error));
-                        return;
-                    }
-                },
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
-                Err(error) => {
-                    let error = map_io_error_for_read(error);
-                    outgoing.close();
-                    let _ = incoming_tx.send(Err(error));
-                    return;
-                }
-            }
-
-            if outgoing.is_closed() {
-                return;
-            }
-        }
-    });
+fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, TransportError> {
+    validate_payload_size(payload.len())?;
+    let header = u16::try_from(payload.len() - 1)
+        .expect("payload length already validated")
+        .to_be_bytes();
+    let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len());
+    frame.extend_from_slice(&header);
+    frame.extend_from_slice(payload);
+    Ok(frame)
 }
 
 #[derive(Default)]
@@ -463,10 +411,20 @@ impl FrameDecoder {
 }
 
 impl WriterQueues {
-    fn new() -> Self {
+    fn new(wake: Arc<Waker>) -> Self {
         Self {
             state: Mutex::new(WriterQueueState::default()),
             ready: Condvar::new(),
+            wake: QueueWake::Driver(wake),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test() -> Self {
+        Self {
+            state: Mutex::new(WriterQueueState::default()),
+            ready: Condvar::new(),
+            wake: QueueWake::Test,
         }
     }
 
@@ -512,6 +470,8 @@ impl WriterQueues {
                     QueuePriority::Normal => state.normal.push_back(payload),
                 }
                 self.ready.notify_all();
+                drop(state);
+                self.wake_driver();
                 return Ok(());
             }
 
@@ -585,6 +545,18 @@ impl WriterQueues {
         state.urgent.clear();
         state.normal.clear();
         self.ready.notify_all();
+        drop(state);
+        self.wake_driver();
+    }
+
+    fn wake_driver(&self) {
+        match &self.wake {
+            QueueWake::Driver(wake) => {
+                let _ = wake.wake();
+            }
+            #[cfg(test)]
+            QueueWake::Test => {}
+        }
     }
 }
 
@@ -688,12 +660,14 @@ fn map_io_error_for_write(error: io::Error) -> TransportError {
 #[cfg(test)]
 mod tests {
     use super::MAX_FRAME_PAYLOAD_BYTES;
+    use super::OUTBOUND_QUEUE_CAPACITY;
     use super::QueuePriority;
     use super::TransportClient;
     use super::TransportEndpoint;
     use super::TransportError;
     use super::URGENT_QUEUE_CAPACITY;
     use super::WriterQueues;
+    use super::configure_stream_for_transport;
     use super::read_frame_into;
     use super::validate_urgent_control_payload;
     use super::write_frame;
@@ -704,14 +678,44 @@ mod tests {
     use crate::network::PROTOCOL_VERSION;
     use crate::network::ProtocolHeader;
     use crate::network::ProtocolStatusCode;
-    use std::collections::VecDeque;
+    use rustls::ClientConfig;
+    use rustls::ClientConnection;
+    use rustls::RootCertStore;
+    use rustls::ServerConfig;
+    use rustls::ServerConnection;
+    use rustls::StreamOwned;
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use rustls::pki_types::ServerName;
     use std::io::Cursor;
-    use std::io::{self, Read, Write};
+    use std::io::Read;
     use std::net::{TcpListener, TcpStream};
-    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::sync::Arc;
+    use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
     use std::time::Instant;
+
+    const TEST_CERT_DER_HEX: &str = concat!(
+        "3082012e3081d5a003020102020101300a06082a8648ce3d040302301431123010",
+        "06035504030c096c6f63616c686f7374301e170d3230303130313030303030305a",
+        "170d3430303130313030303030305a30143112301006035504030c096c6f63616c",
+        "686f73743059301306072a8648ce3d020106082a8648ce3d030107034200047dac",
+        "766c350a3c50e96c374686fbfd4094ebe05c27ecd513a9b4aa23b9e7758a62ad",
+        "51382c120b58537d856a5377218d8d11ea4882bfacc24cc548e03ba9a7b6a318",
+        "301630140603551d11040d300b82096c6f63616c686f7374300a06082a8648ce3d",
+        "04030203480030450220254c6d91d2cb882810c2e2ade2330070247202f77d8bdd",
+        "a28ae13b4785546616022100f95bbc40929814df9b1c61d86b67b29ad3b2f0aa",
+        "687c31250d600b3e3de3df0f",
+    );
+    const TEST_KEY_DER_HEX: &str = concat!(
+        "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201",
+        "010420e6ae9fad547c26411d28eb6c82cadef02fd3d17de7879d89d97a54487503",
+        "4e73a144034200047dac766c350a3c50e96c374686fbfd4094ebe05c27ecd513a9",
+        "b4aa23b9e7758a62ad51382c120b58537d856a5377218d8d11ea4882bfacc24cc",
+        "548e03ba9a7b6",
+    );
 
     fn build_payload(op_code: ClientOperationCode, flags: u8) -> Vec<u8> {
         ProtocolHeader {
@@ -731,132 +735,36 @@ mod tests {
         .encode(&[])
     }
 
-    struct ControlledIo {
-        state: Arc<(Mutex<ControlledIoState>, Condvar)>,
-        write_started: mpsc::Sender<()>,
+    fn decode_hex(value: &str) -> Vec<u8> {
+        value
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let pair = std::str::from_utf8(pair).expect("test DER hex should be UTF-8");
+                u8::from_str_radix(pair, 16).expect("test DER hex should be valid")
+            })
+            .collect()
     }
 
-    struct ControlledIoController {
-        state: Arc<(Mutex<ControlledIoState>, Condvar)>,
-        write_started: mpsc::Receiver<()>,
-    }
-
-    struct ControlledIoState {
-        read_buffer: VecDeque<u8>,
-        release_write: bool,
-        closed: bool,
-    }
-
-    fn controlled_io() -> (ControlledIo, ControlledIoController) {
-        let state = Arc::new((
-            Mutex::new(ControlledIoState {
-                read_buffer: VecDeque::new(),
-                release_write: false,
-                closed: false,
-            }),
-            Condvar::new(),
-        ));
-        let (write_started, write_started_rx) = mpsc::channel();
-        (
-            ControlledIo {
-                state: Arc::clone(&state),
-                write_started,
-            },
-            ControlledIoController {
-                state,
-                write_started: write_started_rx,
-            },
-        )
-    }
-
-    impl ControlledIoController {
-        fn wait_write_started(&self) {
-            self.write_started
-                .recv_timeout(Duration::from_secs(1))
-                .expect("controlled write should start");
-        }
-
-        fn inject_payload(&self, payload: &[u8]) {
-            let mut frame = Vec::new();
-            write_frame(&mut frame, payload).expect("test frame should encode");
-
-            let (lock, ready) = &*self.state;
-            let mut state = lock.lock().expect("controlled io state poisoned");
-            state.read_buffer.extend(frame);
-            ready.notify_all();
-        }
-
-        fn release_write(&self) {
-            let (lock, ready) = &*self.state;
-            let mut state = lock.lock().expect("controlled io state poisoned");
-            state.release_write = true;
-            ready.notify_all();
-        }
-
-        fn close(&self) {
-            let (lock, ready) = &*self.state;
-            let mut state = lock.lock().expect("controlled io state poisoned");
-            state.closed = true;
-            state.release_write = true;
-            ready.notify_all();
-        }
-    }
-
-    impl Read for ControlledIo {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            let (lock, ready) = &*self.state;
-            let mut state = lock.lock().expect("controlled io state poisoned");
-            loop {
-                if !state.read_buffer.is_empty() {
-                    let count = buffer.len().min(state.read_buffer.len());
-                    for slot in &mut buffer[..count] {
-                        *slot = state.read_buffer.pop_front().expect("buffer has data");
-                    }
-                    return Ok(count);
-                }
-                if state.closed {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "controlled io closed",
-                    ));
-                }
-                state = ready.wait(state).expect("controlled io state poisoned");
-            }
-        }
-    }
-
-    impl Write for ControlledIo {
-        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-            if buffer.len() == 2 {
-                return Ok(buffer.len());
-            }
-
-            let _ = self.write_started.send(());
-            let (lock, ready) = &*self.state;
-            let mut state = lock.lock().expect("controlled io state poisoned");
-            while !state.release_write && !state.closed {
-                state = ready.wait(state).expect("controlled io state poisoned");
-            }
-            if state.closed {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "controlled io closed",
-                ));
-            }
-            state.release_write = false;
-            Ok(buffer.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn shutdown_stream_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind shutdown listener");
-        let client = TcpStream::connect(listener.local_addr().expect("shutdown address"))
-            .expect("connect shutdown stream");
-        let server = listener.accept().expect("accept shutdown stream").0;
+    fn test_tls_configs() -> (ClientConfig, ServerConfig) {
+        let certificate = CertificateDer::from(decode_hex(TEST_CERT_DER_HEX));
+        let private_key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_KEY_DER_HEX)));
+        let server = ServerConfig::builder_with_protocol_versions(&[
+            &rustls::version::TLS13,
+            &rustls::version::TLS12,
+        ])
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.clone()], private_key)
+        .expect("test TLS server config");
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate).expect("add test TLS root");
+        let client = ClientConfig::builder_with_protocol_versions(&[
+            &rustls::version::TLS13,
+            &rustls::version::TLS12,
+        ])
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         (client, server)
     }
 
@@ -893,7 +801,7 @@ mod tests {
 
     #[test]
     fn writer_queues_keep_normal_payloads_fifo() {
-        let queues = WriterQueues::new();
+        let queues = WriterQueues::new_for_test();
         queues
             .enqueue(QueuePriority::Normal, b"first".to_vec())
             .expect("enqueue first");
@@ -907,7 +815,7 @@ mod tests {
 
     #[test]
     fn writer_queues_prioritize_urgent_after_current_frame() {
-        let queues = WriterQueues::new();
+        let queues = WriterQueues::new_for_test();
         queues
             .enqueue(QueuePriority::Normal, b"normal-one".to_vec())
             .expect("enqueue first normal");
@@ -933,7 +841,7 @@ mod tests {
 
     #[test]
     fn writer_queues_bound_urgent_enqueue_when_full() {
-        let queues = WriterQueues::new();
+        let queues = WriterQueues::new_for_test();
         let urgent_payload = build_payload(ClientOperationCode::ConnHeartbeat, 0);
         for _ in 0..URGENT_QUEUE_CAPACITY {
             queues
@@ -1040,22 +948,25 @@ mod tests {
 
     #[test]
     fn transport_client_serializes_concurrent_recv_payload_consumers() {
-        let (io, controller) = controlled_io();
-        let (shutdown_stream, _shutdown_peer) = shutdown_stream_pair();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            write_frame(&mut stream, b"first-inbound").expect("write first inbound");
+            write_frame(&mut stream, b"second-inbound").expect("write second inbound");
+            let mut closed = [0u8; 1];
+            let _ = stream.read(&mut closed);
+        });
+
         let transport = Arc::new(TransportClient::new(TransportEndpoint::new(
-            "controlled://transport".to_string(),
+            address.to_string(),
         )));
-        transport
-            .connect_with_wrapped_stream(io, shutdown_stream)
-            .expect("connect with controlled stream should succeed");
+        transport.connect().expect("connect should succeed");
 
         let first_transport = Arc::clone(&transport);
         let first = thread::spawn(move || first_transport.recv_payload());
         let second_transport = Arc::clone(&transport);
         let second = thread::spawn(move || second_transport.recv_payload());
-
-        controller.inject_payload(b"first-inbound");
-        controller.inject_payload(b"second-inbound");
 
         let first_payload = first
             .join()
@@ -1066,55 +977,221 @@ mod tests {
             .expect("second receiver should join")
             .expect("second receiver should get payload");
 
-        assert_eq!(first_payload, b"first-inbound");
-        assert_eq!(second_payload, b"second-inbound");
+        let mut received = vec![first_payload, second_payload];
+        received.sort();
+        assert_eq!(
+            received,
+            vec![b"first-inbound".to_vec(), b"second-inbound".to_vec()]
+        );
 
-        controller.close();
-        transport.close().expect("close controlled transport");
+        transport.close().expect("close transport");
+        server.join().expect("server should join");
     }
 
     #[test]
-    fn transport_client_does_not_starve_inbound_response_behind_queued_normal_frame() {
-        let (io, controller) = controlled_io();
-        let (shutdown_stream, _shutdown_peer) = shutdown_stream_pair();
-        let transport = Arc::new(TransportClient::new(TransportEndpoint::new(
-            "controlled://transport".to_string(),
-        )));
-        transport
-            .connect_with_wrapped_stream(io, shutdown_stream)
-            .expect("connect with controlled stream should succeed");
-
-        transport
-            .send_payload(vec![0xA5; 8])
-            .expect("first normal frame should enqueue");
-        controller.wait_write_started();
-
-        transport
-            .send_payload(vec![0x5A; 8])
-            .expect("second normal frame should stay queued");
-
-        let receive_transport = Arc::clone(&transport);
-        let (receive_done_tx, receive_done_rx) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = receive_done_tx.send(receive_transport.recv_payload());
+    fn transport_client_wakes_idle_readiness_driver_for_outbound_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+            let payload = read_frame_into(&mut stream, &mut buffer)
+                .expect("server should receive late outbound frame")
+                .to_vec();
+            assert_eq!(payload, b"late-outbound");
+            write_frame(&mut stream, b"late-ack").expect("server should write ack");
         });
-        controller.inject_payload(b"heartbeat-response");
-        controller.release_write();
 
-        let result = receive_done_rx.recv_timeout(Duration::from_millis(200));
-        match result {
-            Ok(Ok(payload)) => assert_eq!(payload, b"heartbeat-response"),
-            Ok(Err(error)) => panic!("transport failed before receiving response: {error}"),
-            Err(_) => {
-                controller.close();
-                let _ = transport.close();
-                let _ = receive_done_rx.recv_timeout(Duration::from_secs(1));
-                panic!("inbound response was starved behind queued normal output");
+        let transport = TransportClient::new(TransportEndpoint::new(address.to_string()));
+        transport.connect().expect("connect should succeed");
+        thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        transport
+            .send_payload(b"late-outbound".to_vec())
+            .expect("late frame should enqueue");
+        let response = transport.recv_payload().expect("late ack should arrive");
+        assert_eq!(response, b"late-ack");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        transport.close().expect("close transport");
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn transport_client_reads_while_normal_output_is_backpressured() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local address");
+        let (send_inbound_tx, send_inbound_rx) = mpsc::channel();
+        let (stop_server_tx, stop_server_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            send_inbound_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("client output should become backpressured");
+            write_frame(&mut stream, b"inbound-under-backpressure")
+                .expect("server should write inbound frame");
+            let _ = stop_server_rx.recv_timeout(Duration::from_secs(3));
+        });
+
+        let transport = Arc::new(TransportClient::new(TransportEndpoint::new(
+            address.to_string(),
+        )));
+        transport.connect().expect("connect should succeed");
+
+        let producer_transport = Arc::clone(&transport);
+        let producer = thread::spawn(move || {
+            let payload = vec![0x5a; MAX_FRAME_PAYLOAD_BYTES];
+            loop {
+                if producer_transport.send_payload(payload.clone()).is_err() {
+                    return;
+                }
             }
+        });
+
+        let queue_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let connected = transport
+                .connected_state()
+                .expect("transport should stay connected");
+            let normal_len = connected
+                .outgoing
+                .state
+                .lock()
+                .expect("writer queue poisoned")
+                .normal
+                .len();
+            if normal_len == OUTBOUND_QUEUE_CAPACITY {
+                break;
+            }
+            if Instant::now() >= queue_deadline {
+                transport.close().expect("close transport after timeout");
+                let _ = stop_server_tx.send(());
+                producer.join().expect("producer should join");
+                server.join().expect("server should join");
+                panic!("normal output queue did not become backpressured");
+            }
+            thread::yield_now();
         }
 
-        controller.close();
-        transport.close().expect("close controlled transport");
+        let (receive_done_tx, receive_done_rx) = mpsc::channel();
+        let receiver_transport = Arc::clone(&transport);
+        let receiver = thread::spawn(move || {
+            let _ = receive_done_tx.send(receiver_transport.recv_payload());
+        });
+        send_inbound_tx
+            .send(())
+            .expect("trigger server inbound frame");
+        let result = receive_done_rx.recv_timeout(Duration::from_secs(1));
+
+        transport.close().expect("close transport");
+        let _ = stop_server_tx.send(());
+        producer.join().expect("producer should join");
+        receiver.join().expect("receiver should join");
+        server.join().expect("server should join");
+
+        match result {
+            Ok(Ok(payload)) => assert_eq!(payload, b"inbound-under-backpressure"),
+            Ok(Err(error)) => panic!("transport failed before receiving inbound frame: {error}"),
+            Err(_) => panic!("inbound frame was starved behind backpressured normal output"),
+        }
+    }
+
+    #[test]
+    fn transport_client_runs_idle_readiness_driver_over_tls() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local address");
+        let (client_config, server_config) = test_tls_configs();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept should succeed");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set server read timeout");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .expect("set server write timeout");
+            let tls_connection =
+                ServerConnection::new(Arc::new(server_config)).expect("server TLS connection");
+            let mut tls_stream = StreamOwned::new(tls_connection, stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+            let payload = read_frame_into(&mut tls_stream, &mut buffer)
+                .expect("server should receive late TLS frame")
+                .to_vec();
+            assert_eq!(payload, b"late-tls-one");
+            let payload = read_frame_into(&mut tls_stream, &mut buffer)
+                .expect("server should receive second TLS frame")
+                .to_vec();
+            assert_eq!(payload, b"late-tls-two");
+            write_frame(&mut tls_stream, b"late-tls-ack").expect("server should write TLS ack");
+        });
+
+        let mut stream = TcpStream::connect(address).expect("connect should succeed");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set client handshake read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("set client handshake write timeout");
+        let server_name = ServerName::try_from("localhost").expect("test server name");
+        let mut tls_connection = ClientConnection::new(Arc::new(client_config), server_name)
+            .expect("client TLS connection");
+        while tls_connection.is_handshaking() {
+            tls_connection
+                .complete_io(&mut stream)
+                .expect("client TLS handshake should complete");
+        }
+
+        let transport = TransportClient::new(TransportEndpoint::new(address.to_string()));
+        transport
+            .connect_with_tls_stream(tls_connection, stream)
+            .expect("attach TLS stream");
+        thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        transport
+            .send_payload(b"late-tls-one".to_vec())
+            .expect("first late TLS frame should enqueue");
+        transport
+            .send_payload(b"late-tls-two".to_vec())
+            .expect("second late TLS frame should enqueue");
+        let response = transport
+            .recv_payload()
+            .expect("late TLS ack should arrive");
+        assert_eq!(response, b"late-tls-ack");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        transport.close().expect("close TLS transport");
+        server.join().expect("TLS server should join");
+    }
+
+    #[test]
+    fn transport_configuration_uses_nonblocking_socket_without_io_timeouts() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            let mut closed = [0u8; 1];
+            let _ = stream.read(&mut closed);
+        });
+        let mut stream = TcpStream::connect(address).expect("connect should succeed");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .expect("set initial read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_millis(25)))
+            .expect("set initial write timeout");
+
+        configure_stream_for_transport(&stream).expect("configure transport stream");
+
+        assert_eq!(stream.read_timeout().expect("read timeout"), None);
+        assert_eq!(stream.write_timeout().expect("write timeout"), None);
+        let started = Instant::now();
+        let error = stream
+            .read(&mut [0u8; 1])
+            .expect_err("idle nonblocking read should not wait");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        drop(stream);
+        server.join().expect("server should join");
     }
 
     #[test]

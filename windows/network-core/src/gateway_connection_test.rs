@@ -245,12 +245,20 @@ fn gateway_connection_pairs_responses_by_request_id_under_concurrency() {
     let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
     connection.connect().expect("connect should succeed");
 
-    let request_one = ProtocolHeader::new_request(ClientOperationCode::ConnHeartbeat, 1, 0)
-        .expect("request one header")
-        .encode(&[]);
-    let request_two = ProtocolHeader::new_request(ClientOperationCode::SessionDescribe, 2, 7)
-        .expect("request two header")
-        .encode(&[]);
+    let request_one = ProtocolHeader::new_request(
+        ClientOperationCode::ConnHeartbeat,
+        connection.allocate_request_id(),
+        0,
+    )
+    .expect("request one header")
+    .encode(&[]);
+    let request_two = ProtocolHeader::new_request(
+        ClientOperationCode::SessionDescribe,
+        connection.allocate_request_id(),
+        7,
+    )
+    .expect("request two header")
+    .encode(&[]);
 
     let future_one = connection
         .send_request(request_one)

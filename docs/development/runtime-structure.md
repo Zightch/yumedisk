@@ -103,6 +103,9 @@
 
 - `BackendRust` 的托管队列接口对外是单元素 `poll_*`；上层如需清空当前积压，应在调用层显式循环。
 - `rust-cli` 和 `tauri-client` 的后台同步、reaper、event reconcile 更偏“单次唤醒后收束当前积压”。
+- `rust-cli` 和 `tauri-client` 共享的 `network_core` transport 由单个常驻 I/O owner 独占 socket 与 TLS 状态；业务连接阶段固定使用非阻塞 socket，由 `mio` readiness 同时推进读写，发送入队通过 `Waker` 唤醒 poll，不允许先清空发送队列再读 socket。
+- `network_core` 的 TLS 业务热路径固定使用显式 I/O pump：可读时依次推进 `read_tls`、TLS record 处理和明文 frame 解码，可写时依次推进明文写入与 `write_tls` 密文排空；不使用会把 socket 等待隐藏在业务读写调用内的 TLS stream 包装。
+- `network_core` 的 physical writer 每次只持有一个完整 frame，按 heartbeat、urgent、normal 选择下一帧；当前 frame 的明文与对应 TLS 密文未全部送入 socket 前不可切换。`close` 同时关闭队列、唤醒 poll 并 shutdown socket，使常驻 owner 确定退出。
 - `server` 中的 writer、heartbeat、reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
 - `server/internal/transport.Runtime` 的 reader 是常驻单步 frame 推进；每个 frame 只进入一个明确 lane，heartbeat、lifecycle 和 bounded data scheduler 分别拥有自己的处理权。
 - `server/internal/transport.ClassifyFrame` 是业务连接的单一 frame 闸口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 边界校验，并把已解析的 `Frame` 交给 lane。
