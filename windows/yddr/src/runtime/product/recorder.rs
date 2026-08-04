@@ -1,0 +1,313 @@
+use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
+use super::DiagnosticContext;
+use super::ProductSpan;
+use crate::CounterEvent;
+use crate::DiagnosticHub;
+use crate::EventPriority;
+use crate::EventRecord;
+use crate::IncidentEvent;
+use crate::ProductSnapshot;
+use crate::RecordOutcome;
+use crate::RuntimePoint;
+use crate::SnapshotEvent;
+use crate::StateTransitionEvent;
+use crate::runtime::metadata::current_monotonic_ticks;
+use crate::runtime::process_hub_arc;
+use crate::schema::SpanEvent;
+use crate::schema::encode_counter;
+use crate::schema::encode_incident;
+use crate::schema::encode_instant;
+use crate::schema::encode_snapshot;
+use crate::schema::encode_span;
+use crate::schema::encode_state_transition;
+use crate::schema::product_event_kind;
+use crate::schema::provider;
+
+static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
+static PROCESS_PRODUCT_RECORDER: LazyLock<ProductRecorder> =
+    LazyLock::new(|| ProductRecorder::new(process_hub_arc()));
+
+#[derive(Clone)]
+pub struct ProductRecorder {
+    hub: Arc<DiagnosticHub>,
+}
+
+impl ProductRecorder {
+    pub(crate) fn new(hub: Arc<DiagnosticHub>) -> Self {
+        Self { hub }
+    }
+
+    pub fn new_operation_context(&self) -> DiagnosticContext {
+        let context = DiagnosticContext::new().with_operation_id(self.next_id());
+        match self.hub.active_generation() {
+            Some(generation) => context.with_diagnostic_generation(generation),
+            None => context,
+        }
+    }
+
+    pub fn instant(
+        &self,
+        priority: EventPriority,
+        context: DiagnosticContext,
+        point: RuntimePoint,
+    ) -> RecordOutcome {
+        self.instant_with_result(priority, context, point, 0)
+    }
+
+    pub fn instant_with_result(
+        &self,
+        priority: EventPriority,
+        context: DiagnosticContext,
+        point: RuntimePoint,
+        result_code: i64,
+    ) -> RecordOutcome {
+        self.record(
+            priority,
+            context,
+            product_event_kind::INSTANT,
+            RecordMetadata::with_result(result_code),
+            || encode_instant(point),
+        )
+        .outcome
+    }
+
+    pub fn start_span(
+        &self,
+        priority: EventPriority,
+        context: DiagnosticContext,
+        point: RuntimePoint,
+    ) -> ProductSpan {
+        ProductSpan::start(self.clone(), priority, context, point)
+    }
+
+    pub fn counter(
+        &self,
+        priority: EventPriority,
+        context: DiagnosticContext,
+        event: CounterEvent,
+    ) -> RecordOutcome {
+        self.record(
+            priority,
+            context,
+            product_event_kind::COUNTER,
+            RecordMetadata::default(),
+            || encode_counter(event),
+        )
+        .outcome
+    }
+
+    pub fn state_transition(
+        &self,
+        priority: EventPriority,
+        context: DiagnosticContext,
+        event: StateTransitionEvent,
+    ) -> RecordOutcome {
+        self.record(
+            priority,
+            context,
+            product_event_kind::STATE_TRANSITION,
+            RecordMetadata::default(),
+            || encode_state_transition(event),
+        )
+        .outcome
+    }
+
+    pub fn incident(
+        &self,
+        context: DiagnosticContext,
+        event: IncidentEvent,
+        result_code: i64,
+    ) -> RecordedIncident {
+        let context = context.with_incident_id(self.next_id()).with_snapshot_id(0);
+        let admission = self.record(
+            EventPriority::Critical,
+            context,
+            product_event_kind::INCIDENT,
+            RecordMetadata::with_result(result_code),
+            || encode_incident(event),
+        );
+        let context = match admission.generation {
+            0 => context,
+            generation => context.with_diagnostic_generation(generation),
+        };
+        let outcome = admission.outcome;
+        RecordedIncident { context, outcome }
+    }
+
+    pub fn snapshot(
+        &self,
+        context: DiagnosticContext,
+        snapshot: ProductSnapshot,
+    ) -> RecordedSnapshot {
+        let context = context.with_snapshot_id(self.next_id());
+        let event = SnapshotEvent::new(context.snapshot_id(), snapshot);
+        let admission = self.record(
+            EventPriority::Critical,
+            context,
+            product_event_kind::SNAPSHOT,
+            RecordMetadata::default(),
+            move || encode_snapshot(&event),
+        );
+        let context = match admission.generation {
+            0 => context,
+            generation => context.with_diagnostic_generation(generation),
+        };
+        let outcome = admission.outcome;
+        RecordedSnapshot { context, outcome }
+    }
+
+    pub(crate) fn next_id(&self) -> u64 {
+        loop {
+            let id = NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    pub(super) fn record_span(
+        &self,
+        priority: EventPriority,
+        context: DiagnosticContext,
+        event_kind: u16,
+        event: SpanEvent,
+        metadata: RecordMetadata,
+    ) -> RecordAdmission {
+        self.record(priority, context, event_kind, metadata, || {
+            encode_span(event)
+        })
+    }
+
+    fn record<EncodePayload>(
+        &self,
+        priority: EventPriority,
+        context: DiagnosticContext,
+        event_kind: u16,
+        metadata: RecordMetadata,
+        encode_payload: EncodePayload,
+    ) -> RecordAdmission
+    where
+        EncodePayload: FnOnce() -> Vec<u8>,
+    {
+        let lease = match context.diagnostic_generation() {
+            0 => self.hub.try_enter(),
+            generation => self.hub.try_enter_generation(generation),
+        };
+        let Some(lease) = lease else {
+            return RecordAdmission::disabled();
+        };
+        let generation = lease.generation();
+        let monotonic_ticks = current_monotonic_ticks();
+        let mut header = context.event_header(provider::PRODUCT, event_kind);
+        header.monotonic_ticks = monotonic_ticks;
+        header.duration_ticks = match metadata.duration_start_ticks {
+            0 => 0,
+            started_ticks => monotonic_ticks.saturating_sub(started_ticks),
+        };
+        header.result_code = metadata.result_code;
+        let event = EventRecord::new(header, encode_payload())
+            .expect("bounded YDDR product payload must fit the event envelope");
+        let outcome = lease.record_event(priority, event);
+        RecordAdmission {
+            outcome,
+            generation,
+            monotonic_ticks,
+        }
+    }
+}
+
+impl std::fmt::Debug for ProductRecorder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProductRecorder")
+            .field("active_generation", &self.hub.active_generation())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedIncident {
+    context: DiagnosticContext,
+    outcome: RecordOutcome,
+}
+
+impl RecordedIncident {
+    pub const fn context(self) -> DiagnosticContext {
+        self.context
+    }
+
+    pub const fn incident_id(self) -> u64 {
+        self.context.incident_id()
+    }
+
+    pub const fn outcome(self) -> RecordOutcome {
+        self.outcome
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedSnapshot {
+    context: DiagnosticContext,
+    outcome: RecordOutcome,
+}
+
+impl RecordedSnapshot {
+    pub const fn context(self) -> DiagnosticContext {
+        self.context
+    }
+
+    pub const fn snapshot_id(self) -> u64 {
+        self.context.snapshot_id()
+    }
+
+    pub const fn outcome(self) -> RecordOutcome {
+        self.outcome
+    }
+}
+
+pub fn product_recorder() -> &'static ProductRecorder {
+    &PROCESS_PRODUCT_RECORDER
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct RecordMetadata {
+    duration_start_ticks: u64,
+    result_code: i64,
+}
+
+impl RecordMetadata {
+    const fn with_result(result_code: i64) -> Self {
+        Self {
+            duration_start_ticks: 0,
+            result_code,
+        }
+    }
+
+    pub(super) const fn span_end(started_ticks: u64, result_code: i64) -> Self {
+        Self {
+            duration_start_ticks: started_ticks,
+            result_code,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RecordAdmission {
+    pub(super) outcome: RecordOutcome,
+    pub(super) generation: u64,
+    pub(super) monotonic_ticks: u64,
+}
+
+impl RecordAdmission {
+    const fn disabled() -> Self {
+        Self {
+            outcome: RecordOutcome::Disabled,
+            generation: 0,
+            monotonic_ticks: 0,
+        }
+    }
+}

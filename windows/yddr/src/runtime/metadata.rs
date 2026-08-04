@@ -84,6 +84,17 @@ pub(crate) fn current_monotonic_ticks() -> u64 {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn current_thread_id() -> u32 {
+    // SAFETY: GetCurrentThreadId has no preconditions and returns the calling OS thread id.
+    unsafe { GetCurrentThreadId() }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn current_thread_id() -> u32 {
+    0
+}
+
 #[cfg(not(windows))]
 pub(crate) fn current_monotonic_ticks() -> u64 {
     monotonic_clock().map(|(ticks, _)| ticks).unwrap_or(0)
@@ -178,6 +189,7 @@ unsafe extern "system" {
     fn QueryPerformanceCounter(performance_count: *mut i64) -> i32;
     fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
     fn GetLocalTime(system_time: *mut WindowsSystemTime);
+    fn GetCurrentThreadId() -> u32;
 }
 
 #[derive(Debug, Error)]

@@ -3,7 +3,7 @@ use thiserror::Error;
 use super::EVENT_SCHEMA_MAJOR;
 use super::EVENT_SCHEMA_MINOR;
 
-pub const EVENT_HEADER_BYTES: usize = 120;
+pub const EVENT_HEADER_BYTES: usize = 136;
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +24,8 @@ pub struct EventHeader {
     pub request_id: u64,
     pub frame_id: u64,
     pub product_session_id: u64,
+    pub span_id: u64,
+    pub snapshot_id: u64,
     pub stack_id: u64,
     pub result_code: i64,
 }
@@ -47,6 +49,8 @@ impl EventHeader {
             request_id: 0,
             frame_id: 0,
             product_session_id: 0,
+            span_id: 0,
+            snapshot_id: 0,
             stack_id: 0,
             result_code: 0,
         }
@@ -116,6 +120,8 @@ impl EventRecord {
         put_u64(output, self.header.request_id);
         put_u64(output, self.header.frame_id);
         put_u64(output, self.header.product_session_id);
+        put_u64(output, self.header.span_id);
+        put_u64(output, self.header.snapshot_id);
         put_u64(output, self.header.stack_id);
         put_i64(output, self.header.result_code);
         put_u32(output, payload_bytes);
@@ -162,6 +168,8 @@ impl EventRecord {
         let request_id = cursor.u64()?;
         let frame_id = cursor.u64()?;
         let product_session_id = cursor.u64()?;
+        let span_id = cursor.u64()?;
+        let snapshot_id = cursor.u64()?;
         let stack_id = cursor.u64()?;
         let result_code = cursor.i64()?;
         let payload_bytes = cursor.u32()? as usize;
@@ -209,6 +217,8 @@ impl EventRecord {
                     request_id,
                     frame_id,
                     product_session_id,
+                    span_id,
+                    snapshot_id,
                     stack_id,
                     result_code,
                 },
@@ -314,8 +324,10 @@ mod tests {
         header.request_id = 18;
         header.frame_id = 19;
         header.product_session_id = 20;
-        header.stack_id = 21;
-        header.result_code = -22;
+        header.span_id = 21;
+        header.snapshot_id = 22;
+        header.stack_id = 23;
+        header.result_code = -24;
         let event = EventRecord::new(header, b"probe-payload".to_vec()).expect("build event");
 
         let mut encoded = Vec::new();

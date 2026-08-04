@@ -14,6 +14,7 @@ use crate::EVENT_SCHEMA_MAJOR;
 use crate::EVENT_SCHEMA_MINOR;
 use crate::EventRecord;
 use crate::runtime::metadata::current_monotonic_ticks;
+use crate::runtime::metadata::current_thread_id;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventPriority {
@@ -135,6 +136,9 @@ impl SessionRecorder {
         event.header.session_generation = self.generation;
         if event.header.monotonic_ticks == 0 {
             event.header.monotonic_ticks = current_monotonic_ticks();
+        }
+        if event.header.thread_id == 0 {
+            event.header.thread_id = current_thread_id();
         }
         let queued = QueuedRecord::Event {
             generation: self.generation,

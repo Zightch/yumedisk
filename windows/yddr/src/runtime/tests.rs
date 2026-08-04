@@ -35,6 +35,8 @@ use crate::SessionStoreLimits;
 use crate::read_session;
 use crate::schema::provider;
 
+mod product;
+
 static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(1);
 
 #[test]

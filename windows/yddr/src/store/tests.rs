@@ -22,6 +22,9 @@ use crate::DictionaryRecord;
 use crate::EventHeader;
 use crate::EventRecord;
 use crate::SessionId;
+use crate::schema::CHUNK_HEADER_BYTES;
+use crate::schema::EVENT_FILE_HEADER_BYTES;
+use crate::schema::EVENT_HEADER_BYTES;
 use crate::schema::provider;
 
 static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(1);
@@ -60,7 +63,9 @@ fn event_store_rotates_shards_and_summary_reports_final_counts() {
         .expect("final statistics");
     assert_eq!(statistics.events_written, 3);
     assert_eq!(statistics.event_chunks_written, 3);
-    assert_eq!(statistics.event_bytes_written, 924);
+    let expected_bytes =
+        3 * (EVENT_FILE_HEADER_BYTES + CHUNK_HEADER_BYTES + EVENT_HEADER_BYTES + 100);
+    assert_eq!(statistics.event_bytes_written, expected_bytes as u64);
     let generated = generate_session_summary(&directory).expect("generate offline summary");
     assert!(generated.contains("events_written=3"));
     assert_eq!(readback.summary.as_deref(), Some(generated.as_str()));
