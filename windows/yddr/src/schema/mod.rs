@@ -3,6 +3,7 @@ mod event;
 mod file;
 mod product;
 mod session_id;
+mod winapi;
 
 pub use dictionary::DICTIONARY_FILE_FORMAT_MAJOR;
 pub use dictionary::DICTIONARY_FILE_FORMAT_MINOR;
@@ -43,6 +44,13 @@ pub use product::product_event_kind;
 pub use product::runtime_boundary;
 pub use product::span_flag;
 pub use session_id::SessionId;
+pub use winapi::WINAPI_PAYLOAD_VERSION;
+pub use winapi::WinApiEvent;
+pub use winapi::WinApiEventCodecError;
+pub use winapi::WinApiId;
+pub use winapi::decode_winapi_event;
+pub use winapi::winapi_event_flag;
+pub use winapi::winapi_event_kind;
 
 pub(crate) use dictionary::FILE_HEADER_BYTES as DICTIONARY_FILE_HEADER_BYTES;
 pub(crate) use file::CHUNK_HEADER_BYTES;
@@ -54,6 +62,7 @@ pub(crate) use product::encode_instant;
 pub(crate) use product::encode_snapshot;
 pub(crate) use product::encode_span;
 pub(crate) use product::encode_state_transition;
+pub(crate) use winapi::encode_winapi_event;
 
 pub const EVENT_SCHEMA_MAJOR: u16 = 2;
 pub const EVENT_SCHEMA_MINOR: u16 = 0;

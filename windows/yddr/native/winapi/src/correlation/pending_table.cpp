@@ -1,0 +1,107 @@
+#include "correlation/pending_table.h"
+
+namespace yddr::winapi {
+
+PendingTable::PendingTable() noexcept = default;
+
+uint64_t PendingTable::add(PendingOperation operation) noexcept {
+    uint64_t correlation = next_correlation_.fetch_add(1, std::memory_order_relaxed);
+    if (correlation == 0) {
+        correlation = next_correlation_.fetch_add(1, std::memory_order_relaxed);
+    }
+    operation.correlation_id = correlation;
+
+    AcquireSRWLockExclusive(&lock_);
+    for (PendingOperation& entry : entries_) {
+        if (entry.key == operation.key && entry.generation == operation.generation) {
+            entry = operation;
+            ReleaseSRWLockExclusive(&lock_);
+            return correlation;
+        }
+    }
+    for (PendingOperation& entry : entries_) {
+        if (entry.key == 0) {
+            entry = operation;
+            depth_.fetch_add(1, std::memory_order_relaxed);
+            ReleaseSRWLockExclusive(&lock_);
+            return correlation;
+        }
+    }
+    ReleaseSRWLockExclusive(&lock_);
+    dropped_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
+bool PendingTable::take(
+    uint64_t generation,
+    uintptr_t key,
+    PendingOperation* operation) noexcept {
+    if (key == 0 || operation == nullptr) {
+        return false;
+    }
+    AcquireSRWLockExclusive(&lock_);
+    for (PendingOperation& entry : entries_) {
+        if (entry.generation == generation && entry.key == key) {
+            *operation = entry;
+            entry = PendingOperation{};
+            depth_.fetch_sub(1, std::memory_order_relaxed);
+            ReleaseSRWLockExclusive(&lock_);
+            return true;
+        }
+    }
+    ReleaseSRWLockExclusive(&lock_);
+    return false;
+}
+
+bool PendingTable::take_wait(
+    uint64_t generation,
+    uintptr_t wait_object,
+    PendingOperation* operation) noexcept {
+    if (wait_object == 0 || operation == nullptr) {
+        return false;
+    }
+    AcquireSRWLockExclusive(&lock_);
+    PendingOperation* selected = nullptr;
+    const uint32_t thread_id = GetCurrentThreadId();
+    for (PendingOperation& entry : entries_) {
+        if (entry.generation != generation || entry.wait_object != wait_object) {
+            continue;
+        }
+        if (selected == nullptr ||
+            (entry.thread_id == thread_id && selected->thread_id != thread_id) ||
+            (entry.thread_id == selected->thread_id &&
+             entry.submitted_qpc < selected->submitted_qpc)) {
+            selected = &entry;
+        }
+    }
+    if (selected != nullptr) {
+        *operation = *selected;
+        *selected = PendingOperation{};
+        depth_.fetch_sub(1, std::memory_order_relaxed);
+        ReleaseSRWLockExclusive(&lock_);
+        return true;
+    }
+    ReleaseSRWLockExclusive(&lock_);
+    return false;
+}
+
+void PendingTable::clear_generation(uint64_t generation) noexcept {
+    AcquireSRWLockExclusive(&lock_);
+    for (PendingOperation& entry : entries_) {
+        if (entry.generation == generation) {
+            entry = PendingOperation{};
+            depth_.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+    ReleaseSRWLockExclusive(&lock_);
+}
+
+uint32_t PendingTable::depth() const noexcept {
+    return depth_.load(std::memory_order_acquire);
+}
+
+uint64_t PendingTable::dropped() const noexcept {
+    return dropped_.load(std::memory_order_acquire);
+}
+
+} // namespace yddr::winapi

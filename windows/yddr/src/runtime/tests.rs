@@ -513,6 +513,35 @@ fn final_store_failure_is_reported_separately_from_collector_drain_failure() {
 }
 
 #[test]
+fn provider_session_recorder_drains_events_after_hub_admission_closes() {
+    let root = TestRoot::new("provider-stop-drain");
+    let hub = Arc::new(DiagnosticHub::new());
+    let provider = Arc::new(StopRecordingProvider::new());
+    let manager = isolated_manager(
+        &root,
+        vec![provider.clone() as Arc<dyn DiagnosticProvider>],
+        hub,
+        Duration::from_secs(1),
+    );
+    let info = manager.start().expect("start provider stop drain session");
+
+    manager.stop().expect("stop provider drain session");
+    assert!(matches!(
+        provider.outcome(),
+        Some(RecordOutcome::Queued { .. })
+    ));
+    let readback = read_session(&info.directory).expect("read provider drain session");
+    let events: Vec<_> = readback
+        .event_files
+        .iter()
+        .flat_map(|file| file.events.iter())
+        .filter(|event| event.header.provider_id == provider::PRODUCT)
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].header.session_generation, info.generation);
+}
+
+#[test]
 fn concurrent_record_and_stop_persists_every_successfully_admitted_event() {
     let root = TestRoot::new("record-stop-race");
     let hub = Arc::new(DiagnosticHub::new());
@@ -684,6 +713,56 @@ struct BlockingStartProvider {
     entered: (Mutex<bool>, Condvar),
     released: (Mutex<bool>, Condvar),
     stops: AtomicUsize,
+}
+
+struct StopRecordingProvider {
+    session: Mutex<Option<ProviderSession>>,
+    outcome: Mutex<Option<RecordOutcome>>,
+}
+
+impl StopRecordingProvider {
+    fn new() -> Self {
+        Self {
+            session: Mutex::new(None),
+            outcome: Mutex::new(None),
+        }
+    }
+
+    fn outcome(&self) -> Option<RecordOutcome> {
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl DiagnosticProvider for StopRecordingProvider {
+    fn name(&self) -> &'static str {
+        "stop-recorder"
+    }
+
+    fn start(&self, session: ProviderSession, _deadline: Instant) -> Result<(), ProviderError> {
+        *self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
+        Ok(())
+    }
+
+    fn stop(&self, _deadline: Instant) -> Result<(), ProviderError> {
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("provider session");
+        let outcome = session.record_event(EventPriority::Critical, product_event(16));
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+        Ok(())
+    }
 }
 
 impl BlockingStartProvider {

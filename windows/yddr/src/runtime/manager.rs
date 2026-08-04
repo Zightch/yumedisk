@@ -461,10 +461,11 @@ impl DiagnosticSessionManager {
                 ));
             }
         };
-        let gate = SessionGate::new(info.clone(), recorder);
+        let gate = SessionGate::new(info.clone(), Arc::clone(&recorder));
         let provider_session = ProviderSession::new(
             info.clone(),
             DiagnosticSessionHandle::new(Arc::clone(&gate)),
+            Arc::clone(&recorder),
         );
         let mut resources = SessionResources {
             info: info.clone(),

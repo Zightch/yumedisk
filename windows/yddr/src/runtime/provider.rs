@@ -7,16 +7,30 @@ use thiserror::Error;
 
 use super::DiagnosticSessionHandle;
 use super::DiagnosticSessionInfo;
+use super::EventPriority;
+use super::RecordOutcome;
+use super::SessionRecorder;
+use crate::DictionaryRecord;
+use crate::EventRecord;
 
 #[derive(Clone)]
 pub struct ProviderSession {
     info: DiagnosticSessionInfo,
     handle: DiagnosticSessionHandle,
+    recorder: Arc<SessionRecorder>,
 }
 
 impl ProviderSession {
-    pub(crate) fn new(info: DiagnosticSessionInfo, handle: DiagnosticSessionHandle) -> Self {
-        Self { info, handle }
+    pub(crate) fn new(
+        info: DiagnosticSessionInfo,
+        handle: DiagnosticSessionHandle,
+        recorder: Arc<SessionRecorder>,
+    ) -> Self {
+        Self {
+            info,
+            handle,
+            recorder,
+        }
     }
 
     pub fn info(&self) -> &DiagnosticSessionInfo {
@@ -25,6 +39,19 @@ impl ProviderSession {
 
     pub fn handle(&self) -> DiagnosticSessionHandle {
         self.handle.clone()
+    }
+
+    pub fn record_event(&self, priority: EventPriority, event: EventRecord) -> RecordOutcome {
+        self.recorder
+            .record_event_for_generation(self.info.generation, priority, event)
+    }
+
+    pub fn record_dictionary(
+        &self,
+        priority: EventPriority,
+        record: DictionaryRecord,
+    ) -> RecordOutcome {
+        self.recorder.record_dictionary(priority, record)
     }
 }
 

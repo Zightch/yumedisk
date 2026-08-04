@@ -4,6 +4,8 @@ pub mod abi;
 pub mod runtime;
 pub mod schema;
 pub mod store;
+#[cfg(windows)]
+pub mod winapi;
 
 pub use abi::ABI_MAJOR;
 pub use abi::ABI_MINOR;
@@ -59,10 +61,17 @@ pub use schema::SnapshotEntry;
 pub use schema::SnapshotEvent;
 pub use schema::SpanEvent;
 pub use schema::StateTransitionEvent;
+pub use schema::WINAPI_PAYLOAD_VERSION;
+pub use schema::WinApiEvent;
+pub use schema::WinApiEventCodecError;
+pub use schema::WinApiId;
 pub use schema::decode_product_event;
+pub use schema::decode_winapi_event;
 pub use schema::product_event_kind;
 pub use schema::runtime_boundary;
 pub use schema::span_flag;
+pub use schema::winapi_event_flag;
+pub use schema::winapi_event_kind;
 pub use store::ClockCalibration;
 pub use store::ManifestProviderStatus;
 pub use store::ManifestSessionState;
@@ -77,3 +86,11 @@ pub use store::StoreWriteMode;
 pub use store::StoreWriteOutcome;
 pub use store::generate_session_summary;
 pub use store::read_session;
+#[cfg(windows)]
+pub use winapi::WinApiLoadError;
+#[cfg(windows)]
+pub use winapi::WinApiObserver;
+#[cfg(windows)]
+pub use winapi::WinApiObserverState;
+#[cfg(windows)]
+pub use winapi::WinApiObserverStatus;

@@ -258,18 +258,13 @@ complete.marker
 
 ### 2.3 现有方案的结构缺口
 
-- trace/diagnostic 由组件构造时读取环境变量，不能由运行中的设置界面动态开启；
-- 不同组件各自持有 controller，没有进程级唯一 session 和统一停止收束；
-- 已创建对象可能永久持有 disabled recorder，开始记录后不能自动接入；
-- 部分事件在热路径格式化文本或经过共享 mutex，可能改变故障时序；
-- trace、drop-debug、WinAPI 日志分别写文件，缺少统一 schema、manifest、incident 和 correlation；
-- 外置 DLL 依赖 launcher、脚本、挂起创建和用户手动启动，不符合产品内置操作；
-- 当前 DLL 是大型单文件实现，API 分类、hook 安装、pending 关联、stack、writer 和 lifecycle 职责混杂；
-- 产品模块尚未接入 YDDR 的统一轮换、总容量、隐私分类和异常尾部恢复口径；
-- 当前只在错误/事故 API 附近抓栈，没有完整的模块化 stack sampling 和内存变化 provider；
+- `windows/yddr` 已具备基础 schema、动态 session 生命周期、有界 recorder/collector、可恢复 store、统一产品运行时接口，以及模块化 `yddr-winapi.dll` 的宿主加载/provider 闭环；旧环境变量、外置 launcher 和各组件独立 controller 均未恢复到主线。
+- 当前 WinAPI observer 首轮只覆盖主程序及同目录产品 DLL 的普通/ordinal IAT，已实现 `recv`、`send`、`WSARecv`、`WSASend`、`WSAGetOverlappedResult`、错误获取、NT 读写、等待和 NTSTATUS 映射；Rust 标准库等通过 `GetProcAddress` 动态解析的入口仍需在覆盖报告阶段补齐。
+- 当前模块事件只提供加载地址和 image size，stack 只保存原始地址；模块/PDB identity、卸载、离线符号化、低频线程栈和内存变化 provider 尚未完成。
+- 当前 incident 只存在于 WinAPI provider 内部的错误/慢调用窗口，尚未与产品运行时 incident coordinator、network-core、缓存和最终 drop snapshot 统一。
+- `rust-cli` 尚未接入 YDDR 的 start/status/stop 命令和旁置 DLL 发现，也尚未在 `vm_win11` 进行真实挂盘验收。
+- `tauri-client` 尚未实现资源 DLL释放、hash/版本校验、后端诊断命令和设置界面的开始/关闭入口。
 - 当前设置界面只有“通用”和“关于”，没有诊断 session 状态或 start/stop 命令面。
-- `windows/yddr` 已具备基础 schema、动态 session 生命周期、有界 recorder/collector、可恢复 store，以及统一的产品运行时 event/span/counter/state/incident/snapshot 接口；当前首个未完成缺口是 WinAPI observer 的模块化迁入与宿主加载，具体基础 provider 和消费者接入仍未实现。
-- 归档的 Rust trace/diagnostic 和 C++ WinAPI observer 仍只作为参考保存在历史分支，尚未迁入 `yddr`。
 
 ### 2.4 997 验收基线
 
@@ -290,18 +285,7 @@ complete.marker
 
 本节按开发顺序排列。完成一项后按工作流归档到当日 `docs/progress`，并从当前 TODO 中删除已完成内容；首项始终代表当前优先工作。
 
-### 3.1 将 WinAPI observer 重构到 `windows/yddr` 并支持宿主加载
-
-- 从归档版本提取已经验证的 hook、pending、completion、stack 和错误保持能力，按 lifecycle、hook registry、API domain、correlation、ring、stack 和 writer bridge 拆成多层目录。
-- 原生工程固定输出 x64 `yddr-winapi.dll`，并提供由 `yddr` Rust 侧调用的版本化 C ABI。
-- `yddr` 实现宿主加载边界、导出函数解析、版本校验、状态查询和错误清理；旁置路径和资源释放路径最终都只把一个已校验 DLL 交给同一加载入口。
-- 由 session manager 自动启动/停止 DLL provider，不恢复外置 launcher、环境变量或注入主链。
-- DLL stop 后保持已加载且 recorder disabled；应用退出时执行最终 shutdown，但不在 hook 仍可能执行时卸载模块。
-- 保留 thread-local reentry guard、last-error 保持、pending/completion 关联、module load 追踪和 fixed ring。
-
-验收：`yddr-winapi.dll` probe 可由宿主自动加载；文件损坏、版本不匹配、导出缺失和重复 start/stop 都有确定失败结果。
-
-### 3.2 先接入 `rust-cli` 并在 `vm_win11` 完成第一轮验收
+### 3.1 先接入 `rust-cli` 并在 `vm_win11` 完成第一轮验收
 
 - `rust-cli` 依赖 `yddr`，增加最小 `diag start`、`diag status`、`diag stop` 命令，日志固定写入 `~/.yumedisk/log`。
 - `diag start` 检查 `rust-cli.exe` 同目录的 `yddr-winapi.dll`；存在时加载，不存在时只禁用 WinAPI provider，并在 status/manifest 中明确显示。
@@ -311,7 +295,7 @@ complete.marker
 
 验收：有 DLL时日志包含 WinAPI provider，无 DLL时 session 正常完成且明确标记 unavailable；两种情况下 Rust 事件、资源指标、文件收束和 CLI 状态一致。
 
-### 3.3 扩展 WinAPI 域并建立覆盖报告
+### 3.2 扩展 WinAPI 域并建立覆盖报告
 
 - 按网络、文件/设备、等待/同步、thread/process、module/exception、memory/time 拆分 hook 表和事件 payload。
 - 对同步、nonblocking、overlapped、IOCP 和 NT pending 分别建立真实 probe，不把 997、259、WouldBlock 和终态错误混为一类。
@@ -322,7 +306,7 @@ complete.marker
 
 验收：当前产品构建的 Windows API 覆盖报告没有未分类的关键 I/O、等待、线程和内存入口；probe 能验证每类事件和调用栈。
 
-### 3.4 实现 stack、module 和内存变化 provider
+### 3.3 实现 stack、module 和内存变化 provider
 
 - 记录模块加载/卸载、base、size、build identity 和 PDB identity，支持 raw address 到 module/RVA 的稳定映射。
 - 错误、慢调用、incident 和指定运行时事件捕获 stack ID；后台或离线符号化。
@@ -333,7 +317,7 @@ complete.marker
 
 验收：可在时间线上看到线程执行栈、模块解析和内存增长；连续采样不会造成明显 UI 卡顿、网络行为改变或日志递归。
 
-### 3.5 统一 incident、snapshot 和 Drop Debug
+### 3.4 统一 incident、snapshot 和 Drop Debug
 
 - 建立唯一 incident coordinator，为系统错误、慢调用、transport/session 失效和掉盘决策分配 incident ID。
 - 支持事故前有界历史、事故后增强窗口和最终 stop snapshot。
@@ -343,7 +327,7 @@ complete.marker
 
 验收：人为触发 transport error、session invalid 和超时后，每个事故只有一个主 ID，日志能还原触发前后链条且 stop 不死锁。
 
-### 3.6 将 DLL 编译为 Tauri 资源并接入设置界面
+### 3.5 将 DLL 编译为 Tauri 资源并接入设置界面
 
 - 在 `rust-cli` 验证通过后，将同一个 `yddr-winapi.dll` 作为版本化资源编入 `tauri-client`，实现私有目录释放、原子替换、hash 校验和 required-provider 加载。
 - 后端增加 query diagnostic status、start diagnostic 和 stop diagnostic 三个最小命令。
@@ -355,7 +339,7 @@ complete.marker
 
 验收：UI 与后端状态一致；重复点击、命令失败、应用退出和重新打开设置页测试通过。
 
-### 3.7 自动化测试、开销验收和 997 用户机联测
+### 3.6 自动化测试、开销验收和 997 用户机联测
 
 自动化测试至少包括：
 
@@ -386,7 +370,7 @@ complete.marker
 
 正式发给用户前，先在 `vm_win11` 完成 `rust-cli + yddr` 同目录联测；`tauri-client` 资源内嵌、设置 UI 和真实自动挂载只承接已经通过的 recorder 能力。
 
-### 3.8 正式文档和归档收束
+### 3.7 正式文档和归档收束
 
 - 更新 Tauri 设置、运行时结构、Windows 构建、日志格式、隐私边界和用户操作正式文档。
 - 记录资源 DLL 的构建、版本、hash 和发布验证流程。
