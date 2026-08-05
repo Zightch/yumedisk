@@ -107,6 +107,7 @@
 - YDDR snapshot provider 只允许有界 `try_lock`、原子读取和数字转换，默认回调预算为 10ms；锁竞争、回调失败、超预算和事件拒绝分别进入 unavailable/failed/budget-exceeded/dropped 状态。provider registration 使用 RAII 注销，不得为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。
 - YDDR `ProcessObserver` 固定由一个常驻 sampler worker 拥有进程资源和模块目录采集权；每轮只读取有界系统快照，在资源达到变化阈值、heartbeat 或 final 边界时入队，日志落盘仍由唯一 collector 负责。allocation 数据只通过无锁计数器协作采样，sampler 不暂停或遍历业务线程执行上下文。
 - YDDR provider 顺序固定为 incident、process、WinAPI，停止时反向先收束 WinAPI，再生成 process final sample，最后由 incident worker 写事故结束、session final snapshot 和 summary。sampler 与 incident worker 都必须由明确通知响应 stop；生命周期 deadline 到期时保留 worker 供下一次 stop 重试，不做无界 `join`，也不允许未清理 worker 与下一代 session 并存。
+- `tauri-client` 只允许主实例在 Tauri Builder 启动前部署并加载内嵌的 `yddr-winapi.dll`，目标固定为 `~/.yumedisk/yddr-winapi.dll`；相同 SHA-256 必须直接复用，不同内容通过同目录临时文件原子替换。安装后的进程 manager 默认保持 `Stopped`，框架加载本身不得启动 provider、创建 session 或写诊断日志。
 - `rust-cli` 退出时先停止 YDDR，再销毁 `CliHost` 持有的 Backend、network 和 cache；这样 final snapshot 在 provider registration 与业务对象仍存活时完成。诊断停止不得持有 `CliHost` 业务互斥锁。
 - `rust-cli` 和 `tauri-client` 共享的 `network_core` transport 由单个常驻 I/O owner 独占 socket 与 TLS 状态；业务连接阶段固定使用非阻塞 socket，由 `mio` readiness 同时推进读写，发送入队通过 `Waker` 唤醒 poll，不允许先清空发送队列再读 socket。
 - `network_core` 的 TLS 业务热路径固定使用显式 I/O pump：可读时依次推进 `read_tls`、TLS record 处理和明文 frame 解码，可写时依次推进明文写入与 `write_tls` 密文排空；不使用会把 socket 等待隐藏在业务读写调用内的 TLS stream 包装。

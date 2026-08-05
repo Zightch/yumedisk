@@ -2,7 +2,7 @@
 
 > 状态：当前活跃 TODO。
 >
-> 当前范围：基于已经完成 WinAPI 分域、覆盖报告、事件栈、模块身份、进程资源观测、统一 incident/snapshot/Drop Debug，并通过 `rust-cli + vm_win11` 真实断连 session 验收的诊断主链，下一步接入 Windows `tauri-client` 正式产品流程；覆盖宿主进程以及静态链接或动态加载进该进程的本项目用户态模块。本轮不改 KMDF/SCSI 驱动，不开启远端 server 诊断。
+> 当前范围：`tauri-client` 已完成内嵌 `yddr-winapi.dll`、启动时 hash 部署、自动加载和停止态 manager 安装；下一步只在关键业务路径接入产品事件、关联和现场快照。设置界面动态开关、真实 session 生成和用户机联测继续留在后续步骤。本轮不改 KMDF/SCSI 驱动，不开启远端 server 诊断。
 >
 > 进度归档：已完成事实统一写入 [docs/progress/README.md](../progress/README.md) 所指向的当日进度文档；本文只保留当前目标、现状、未完成工作和开发约束。
 
@@ -99,7 +99,10 @@ WinAPI observer 保持独立 DLL 模块边界，产物名固定为 `yddr-winapi.
 `tauri-client` 正式产品交付采用资源内嵌和自动加载：
 
 - DLL 作为 `tauri-client` 构建资源进入正式产物，DLL 与主程序版本固定配对；
-- 点击开始时，由 Tauri 后端自动释放到当前用户私有的版本目录，校验内置 hash/版本后调用 `LoadLibraryW`；
+- 主实例启动时由 Tauri 后端解析唯一的 `~/.yumedisk/` 根目录，并将 DLL 固定部署为 `~/.yumedisk/yddr-winapi.dll`；
+- 启动时比较内嵌字节与目标文件的 SHA-256；文件缺失或 hash 不同时在同目录写临时文件并原子替换，hash 相同时直接加载且不重复写盘；
+- DLL 加载并完成 ABI 初始化后安装进程唯一的 `DiagnosticSessionManager`，默认日志根目录固定为 `~/.yumedisk/log/`；
+- 框架安装后 manager 必须保持 `Stopped`；在后续动态开关接入前，不启动 provider、不创建 session，也不写任何诊断日志；
 - DLL 使用静态 MSVC runtime，用户不需要额外安装运行库；
 - stop 只停止记录、等待 hook 调用退出并排空事件，不在进程运行中冒险 `FreeLibrary`；后续 start 复用已经加载的同版本 DLL；
 - `tauri-client` 正常产品路径只有“内置资源 + 自动加载”一条；不会在用户目录旁搜索可替换 DLL；
@@ -240,7 +243,7 @@ complete.marker
 ### 2.1 当前主线
 
 - `master` 当前位于 readiness/nonblocking/TLS I/O pump 收束后的实现，业务连接阶段已经不再使用 `10ms SO_RCVTIMEO` 轮询，也不再先处理发送队列再读取 socket。
-- 当前主线没有恢复旧 trace、drop-debug、外置 launcher 或旧 transport 诊断分支；YDDR 只以 `rust-cli` 可选旁置 DLL方式进入联调路径，`tauri-client` 正式产品流程尚未接入。
+- 当前主线没有恢复旧 trace、drop-debug、外置 launcher 或旧 transport 诊断分支；`rust-cli` 使用可选旁置 DLL联调，`tauri-client` 使用内嵌资源和 `~/.yumedisk/yddr-winapi.dll` 唯一正式装配路径。
 - 历史诊断代码保存在远端 `archive/trace-debug-dll-20260803` 分支，没有丢失，但不属于当前生产主线。
 
 ### 2.2 已有可复用经验
@@ -270,7 +273,7 @@ complete.marker
 - `rust-cli` 已完成 snapshot 注册和 transport/session/cache/drop/AppKernel 故障入口适配；transport 在状态销毁前提交 inline 快照，产品触发可加入 WinAPI 已开启的同一 incident。进程退出顺序固定为先完成 YDDR final snapshot，再销毁 `CliHost` 中的 Backend/network/cache 对象。
 - `session-inspect` 已能汇总唯一 incident ID、产品/WinAPI 触发、summary、snapshot source/kind/phase 与 unavailable/failed/budget 状态；`vm_win11` 的容量、正常挂载、空闲断连和读负载断连 session 均已验证 complete、snapshot 无丢弃且 stop 不死锁。
 - 当前全量 wait/sync 观测在驱动 I/O 洪峰下仍会快速放大普通事件量并触及 session 容量；普通/critical 隔离和停止收束已经成立，但采样、聚合和开销分级仍需在后续验收项完成。
-- `tauri-client` 尚未实现资源 DLL释放、hash/版本校验、后端诊断命令和设置界面的开始/关闭入口。
+- `tauri-client` 已在主实例启动早期完成资源 DLL构建、内嵌、SHA-256 复用/原子替换、required load、默认日志根目录和停止态 manager 安装；当前尚未接入关键业务事件、snapshot registration、后端诊断命令和设置界面的开始/关闭入口。
 - 当前设置界面只有“通用”和“关于”，没有诊断 session 状态或 start/stop 命令面。
 
 ### 2.4 997 验收基线
@@ -292,9 +295,20 @@ complete.marker
 
 本节按开发顺序排列。完成一项后按工作流归档到当日 `docs/progress`，并从当前 TODO 中删除已完成内容；首项始终代表当前优先工作。
 
-### 3.2 将 DLL 编译为 Tauri 资源并接入设置界面
+### 3.3 在 tauri-client 关键路径接入产品观测
 
-- 在 `rust-cli` 验证通过后，将同一个 `yddr-winapi.dll` 作为版本化资源编入 `tauri-client`，实现私有目录释放、原子替换、hash 校验和 required-provider 加载。
+- 先盘点 `rust-cli` 已经使用的 BackendRust、network-core 和 cache 中立 snapshot/observer 接口；`tauri-client` 只做宿主装配和语义映射，不复制底层状态，不为同一现场再写一套快照实现。
+- 在应用启动、网络连接获取、远端 session 打开/关闭、磁盘挂载/拔出、SCSI/Backend 请求、cache 作业、transport 断连、session invalid、watchdog/drop 决策等稳定边界接入 event、span、state transition、incident 和 snapshot registration。
+- 为跨线程、跨队列和异步完成传播 operation/request/session 等关联标识；线程 ID 只作为执行现场，不代替因果关联。
+- 真实终态错误、异常状态转换和明确长尾记录调用栈；正常高频请求只保留必要时序与计数，不在热路径格式化文本、符号化或同步写文件。
+- snapshot provider 继续使用弱引用、RAII 注销、有界 `try_lock` 和数字字段；不得为了诊断延长磁盘、session、cache 或 Backend 对象生命周期。
+- manager 为 `Stopped` 时所有插点只经过统一 disabled 快速判断，不创建线程、session 或文件；本步骤不增加设置 UI、Tauri command 和动态启停入口。
+- 观测字段遵守隐私边界，不记录领盘码、认证材料、payload、文件内容、完整路径和可还原用户身份的原始字符串。
+
+验收：隔离测试 session 能把关键路径事件与已有中立快照关联起来；停止态运行不产生 session 或日志文件；现有挂载、读写、断连和退出行为不因插点改变。
+
+### 3.4 接入设置界面动态启停
+
 - 后端增加 query diagnostic status、start diagnostic 和 stop diagnostic 三个最小命令。
 - 设置页增加“诊断”区域，严格复用现有 Element Plus 组件和项目样式。
 - 未运行显示“开始生成日志”，运行时显示“关闭生成日志”；显示状态、开始时间和实际目录。
@@ -302,9 +316,9 @@ complete.marker
 - 应用退出流程调用有界 stop；停止超时时将 session 标记 incomplete，不让退出永久卡住。
 - 本轮不增加上传、压缩分享、复杂模式选择和 provider 开关 UI。
 
-验收：UI 与后端状态一致；重复点击、命令失败、应用退出和重新打开设置页测试通过。
+验收：UI 与后端唯一 manager 状态一致；重复点击、命令失败、应用退出和重新打开设置页测试通过。
 
-### 3.3 自动化测试、开销验收和 997 用户机联测
+### 3.5 自动化测试、开销验收和 997 用户机联测
 
 自动化测试至少包括：
 
@@ -336,7 +350,7 @@ complete.marker
 
 正式发给用户前，先在 `vm_win11` 完成 `rust-cli + yddr` 同目录联测；`tauri-client` 资源内嵌、设置 UI 和真实自动挂载只承接已经通过的 recorder 能力。
 
-### 3.4 正式文档和归档收束
+### 3.6 正式文档和归档收束
 
 - 更新 Tauri 设置、运行时结构、Windows 构建、日志格式、隐私边界和用户操作正式文档。
 - 记录资源 DLL 的构建、版本、hash 和发布验证流程。

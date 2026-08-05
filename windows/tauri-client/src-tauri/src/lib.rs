@@ -2,6 +2,9 @@ mod api_error;
 mod backend;
 mod browser_import_preview;
 mod commands;
+#[cfg(target_os = "windows")]
+mod diagnostics;
+mod host_paths;
 mod network;
 mod single_instance;
 mod startup_args;
@@ -169,6 +172,12 @@ pub fn run() {
             return;
         }
     };
+
+    #[cfg(target_os = "windows")]
+    if let Err(error) = diagnostics::install() {
+        eprintln!("{error}");
+        return;
+    }
 
     tauri::Builder::default()
         .manage(single_instance_guard)

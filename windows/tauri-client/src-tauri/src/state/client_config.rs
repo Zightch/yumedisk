@@ -1,5 +1,4 @@
 use std::convert::TryFrom;
-use std::env;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -10,7 +9,6 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub const CONFIG_VERSION: u32 = 5;
-const CONFIG_DIR_NAME: &str = ".yumedisk";
 const CONFIG_FILE_NAME: &str = "client.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,12 +227,10 @@ pub fn save_client_config(config: &PersistedClientConfig) -> Result<(), ClientCo
 }
 
 pub fn resolve_client_config_path() -> Result<PathBuf, ClientConfigStoreError> {
-    let home_directory = env::var_os("USERPROFILE")
-        .or_else(|| env::var_os("HOME"))
-        .map(PathBuf::from)
+    let yumedisk_directory = crate::host_paths::resolve_yumedisk_root()
         .ok_or(ClientConfigStoreError::HomeDirectoryNotFound)?;
 
-    Ok(home_directory.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME))
+    Ok(yumedisk_directory.join(CONFIG_FILE_NAME))
 }
 
 #[cfg(test)]

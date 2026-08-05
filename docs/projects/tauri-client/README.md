@@ -4,6 +4,7 @@
 
 ## 索引
 
+- [YDDR 框架启动](#yddr-框架启动)
 - [浏览器导入协议](#浏览器导入协议)
 - [网络实现](./network.md)
 - [UI 设计](./ui-design.md)
@@ -15,6 +16,26 @@
 - 协议字段和网络时序进入 `docs/protocols/network/`
 - `tauri-client` 只收口桌面宿主、UI 和本地 runtime 规则
 - 与其他宿主共享的公共介质结构进入 `docs/public/network-media/`
+
+## YDDR 框架启动
+
+Windows 正式产物将 `windows/yddr` 构建出的 `yddr-winapi.dll` 作为字节资源编入 `tauri-client.exe`。主实例通过命名 mutex 确认后、Tauri Builder 启动前，宿主按以下唯一顺序安装诊断框架：
+
+1. 从当前用户家目录解析唯一的 `~/.yumedisk/` 根目录；`client.json`、诊断 DLL和日志根目录都从该入口派生。
+2. 比较内嵌 DLL与 `~/.yumedisk/yddr-winapi.dll` 的 SHA-256。
+3. hash 相同时直接复用目标文件，不执行写盘；文件缺失或 hash 不同时，在同目录写入临时文件、同步落盘、原子替换并再次校验。
+4. 从固定目标路径加载 DLL，完成 ABI 初始化并确认 observer 处于 `Initialized`。
+5. 以 `~/.yumedisk/log/` 为日志根目录安装进程唯一的 YDDR manager，并确认 manager 保持 `Stopped`。
+
+当前边界只负责把框架可靠装入进程。未接入设置界面动态开关前，不启动 Process/WinAPI provider，不创建诊断 session，不写诊断日志；关键业务路径 event/snapshot 也不属于这一启动步骤。次实例只向主实例投递协议参数，不部署或加载 DLL。
+
+构建必须使用：
+
+```powershell
+pnpm tauri build --no-bundle
+```
+
+构建脚本会按 Cargo profile 构建匹配的 `yddr-winapi.dll` 并嵌入最终 EXE。正式联测必须重新核对 EXE 和释放后 DLL的 SHA-256，不能使用旧构建产物。
 
 ## 浏览器导入协议
 
