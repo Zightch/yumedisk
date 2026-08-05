@@ -21,10 +21,18 @@ add_library(
     SHARED
     src/bridge/writer.cpp
     src/correlation/pending_table.cpp
+    src/coverage/policy.cpp
+    src/coverage/registry.cpp
     src/dll/dllmain.cpp
     src/domain/error.cpp
+    src/domain/file_device/observation.cpp
+    src/domain/memory_time.cpp
+    src/domain/module_exception.cpp
     src/domain/native_io.cpp
+    src/domain/thread_process.cpp
+    src/domain/wait_sync.cpp
     src/domain/winsock.cpp
+    src/hook/catalog.cpp
     src/hook/registry.cpp
     src/lifecycle/exports.cpp
     src/ring/event_ring.cpp
@@ -110,6 +118,7 @@ if (BUILD_TESTING)
     target_link_libraries(
         yddr_winapi_native_probe
         PRIVATE
+        ntdll
         ws2_32
     )
     set_target_properties(

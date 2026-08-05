@@ -5,11 +5,11 @@ use std::time::Instant;
 
 use super::super::Cache;
 use super::super::heavy_io_gate::{DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM, HeavyIoGate};
+#[cfg(test)]
+use super::super::state::TempOpKind;
 use super::super::state::{
     CacheRuntimeState, QueuedPreWriteDrain, QueuedTempWrite, SnapshotTempWriteMode, WorkerAction,
 };
-#[cfg(test)]
-use super::super::state::TempOpKind;
 use super::transitions;
 use super::{JobRuntime, WorkerJob};
 use crate::pre_write::PreWriteDrainCause;

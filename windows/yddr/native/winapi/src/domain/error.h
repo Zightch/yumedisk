@@ -13,8 +13,12 @@
 
 namespace yddr::winapi {
 
+class HookCatalog;
+struct RealApis;
+
 DWORD WINAPI hook_get_last_error() noexcept;
 int WSAAPI hook_wsa_get_last_error() noexcept;
 ULONG NTAPI hook_rtl_nt_status_to_dos_error(NTSTATUS status) noexcept;
+void register_error_hooks(HookCatalog& catalog, RealApis& real) noexcept;
 
 } // namespace yddr::winapi

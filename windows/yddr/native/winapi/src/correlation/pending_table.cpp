@@ -85,6 +85,20 @@ bool PendingTable::take_wait(
     return false;
 }
 
+void PendingTable::clear_object(uint64_t generation, uintptr_t object) noexcept {
+    if (object == 0) {
+        return;
+    }
+    AcquireSRWLockExclusive(&lock_);
+    for (PendingOperation& entry : entries_) {
+        if (entry.generation == generation && entry.object == object) {
+            entry = PendingOperation{};
+            depth_.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+    ReleaseSRWLockExclusive(&lock_);
+}
+
 void PendingTable::clear_generation(uint64_t generation) noexcept {
     AcquireSRWLockExclusive(&lock_);
     for (PendingOperation& entry : entries_) {

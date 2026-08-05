@@ -36,11 +36,11 @@
 ## 3. 诊断
 
 - `yddr`
-  - 通用诊断 schema、动态 session、产品运行时事件和有界日志 store
-  - provider 生命周期与可恢复日志读取
+  - 通用诊断 schema、动态 session、产品运行时事件、有界日志 store 和停止阶段元数据保留区
+  - provider 生命周期、WinAPI 覆盖报告与可恢复日志读取
 - `yddr-winapi.dll`
   - 同进程 Windows API observer
-  - 非阻塞 hook 事件、调用栈和 pending/completion correlation
+  - 分域非阻塞 hook、调用栈、pending/completion correlation 和可审计 import/dynamic coverage registry
 
 ## 4. 工具
 

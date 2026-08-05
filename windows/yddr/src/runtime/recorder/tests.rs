@@ -74,6 +74,10 @@ fn recorder_rejects_stale_schema_and_closed_events_before_queueing() {
         RecordOutcome::CapacityReached
     );
     assert!(matches!(
+        recorder.record_final_event_for_generation(11, EventPriority::Critical, event()),
+        RecordOutcome::Queued { .. }
+    ));
+    assert!(matches!(
         recorder.record_dictionary(
             EventPriority::Normal,
             DictionaryRecord::public_string(1, "still-allowed").expect("dictionary")
@@ -91,6 +95,7 @@ fn recorder_rejects_stale_schema_and_closed_events_before_queueing() {
     assert_eq!(metrics.dropped_invalid_schema, 1);
     assert_eq!(metrics.dropped_capacity, 1);
     assert_eq!(metrics.dropped_closed, 1);
+    assert_eq!(metrics.critical_enqueued, 1);
 }
 
 #[test]

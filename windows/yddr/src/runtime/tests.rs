@@ -520,6 +520,57 @@ fn collector_capacity_keeps_a_final_marker_event_and_reports_drops() {
 }
 
 #[test]
+fn provider_final_events_survive_normal_event_capacity() {
+    let root = TestRoot::new("provider-final-capacity");
+    let hub = Arc::new(DiagnosticHub::new());
+    let stop_provider = Arc::new(StopRecordingProvider::new_final());
+    let recorder = RecorderConfig::default()
+        .with_queue_capacities(16, 8)
+        .with_batch_limits(1, 1024)
+        .with_store_limits(SessionStoreLimits::new(1_000, 1_200, 512, 1_000, 10));
+    let manager = isolated_manager_with_recorder(
+        &root,
+        vec![stop_provider.clone() as Arc<dyn DiagnosticProvider>],
+        Arc::clone(&hub),
+        Duration::from_secs(1),
+        recorder,
+    );
+    let info = manager.start().expect("start final-reserve session");
+    for _ in 0..3 {
+        let outcome = hub.record_event(EventPriority::Normal, product_event(100));
+        assert!(matches!(
+            outcome,
+            RecordOutcome::Queued { .. } | RecordOutcome::CapacityReached
+        ));
+    }
+
+    manager.stop().expect("stop final-reserve session");
+    assert!(matches!(
+        stop_provider.outcome(),
+        Some(RecordOutcome::Queued { .. })
+    ));
+    let readback = read_session(&info.directory).expect("read final-reserve session");
+    assert!(readback.complete);
+    assert!(
+        readback
+            .manifest
+            .statistics
+            .as_ref()
+            .expect("final-reserve statistics")
+            .event_capacity_reached
+    );
+    assert!(
+        readback
+            .event_files
+            .iter()
+            .flat_map(|file| &file.events)
+            .any(|event| {
+                event.header.provider_id == provider::PRODUCT && event.payload.len() == 16
+            })
+    );
+}
+
+#[test]
 fn conflicting_dictionary_ids_fail_the_collector_without_complete_marker() {
     let root = TestRoot::new("dictionary-conflict");
     let hub = Arc::new(DiagnosticHub::new());
@@ -796,6 +847,7 @@ struct BlockingStartProvider {
 struct StopRecordingProvider {
     session: Mutex<Option<ProviderSession>>,
     outcome: Mutex<Option<RecordOutcome>>,
+    final_reserve: bool,
 }
 
 impl StopRecordingProvider {
@@ -803,6 +855,15 @@ impl StopRecordingProvider {
         Self {
             session: Mutex::new(None),
             outcome: Mutex::new(None),
+            final_reserve: false,
+        }
+    }
+
+    fn new_final() -> Self {
+        Self {
+            session: Mutex::new(None),
+            outcome: Mutex::new(None),
+            final_reserve: true,
         }
     }
 
@@ -834,7 +895,11 @@ impl DiagnosticProvider for StopRecordingProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .expect("provider session");
-        let outcome = session.record_event(EventPriority::Critical, product_event(16));
+        let outcome = if self.final_reserve {
+            session.record_final_event(EventPriority::Critical, product_event(16))
+        } else {
+            session.record_event(EventPriority::Critical, product_event(16))
+        };
         *self
             .outcome
             .lock()

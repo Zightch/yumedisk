@@ -13,12 +13,15 @@
 **/build-*/
 **/cmake-build-*/
 **/out/
+**/Testing/
 
 # Frontend / Node.js
 **/node_modules/
 **/dist/
 **/.vite/
 **/coverage/
+!windows/yddr/native/winapi/src/coverage/
+!windows/yddr/native/winapi/src/coverage/**
 **/*.tsbuildinfo
 **/.pnpm-store/
 **/.npm/

@@ -46,6 +46,11 @@ impl ProviderSession {
             .record_event_for_generation(self.info.generation, priority, event)
     }
 
+    pub fn record_final_event(&self, priority: EventPriority, event: EventRecord) -> RecordOutcome {
+        self.recorder
+            .record_final_event_for_generation(self.info.generation, priority, event)
+    }
+
     pub fn record_dictionary(
         &self,
         priority: EventPriority,

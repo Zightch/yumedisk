@@ -13,6 +13,7 @@ use thiserror::Error;
 use super::RecorderConfig;
 use super::RecorderReceivers;
 use super::SessionRecorder;
+use super::queue::QueuedEventMode;
 use super::queue::QueuedRecord;
 use crate::EventHeader;
 use crate::EventRecord;
@@ -285,28 +286,53 @@ impl Collector {
 
     fn accept(&mut self, queued: QueuedRecord) -> Result<(), String> {
         match queued {
-            QueuedRecord::Event { generation, event } => {
+            QueuedRecord::Event {
+                generation,
+                event,
+                mode,
+            } => {
                 self.validate_generation(generation)?;
-                let event_bytes = 120usize.saturating_add(event.payload.len());
-                if !self.event_batch.is_empty()
-                    && (self.event_batch.len() >= self.config.max_batch_events()
-                        || self.event_batch_bytes.saturating_add(event_bytes)
-                            > self.config.max_batch_bytes())
-                {
-                    self.flush_events()?;
+                match mode {
+                    QueuedEventMode::Normal => self.accept_normal_event(event),
+                    QueuedEventMode::FinalReserve => self.accept_final_event(event),
                 }
-                self.event_batch_bytes = self.event_batch_bytes.saturating_add(event_bytes);
-                self.event_batch.push(event);
-                if self.event_batch.len() >= self.config.max_batch_events()
-                    || self.event_batch_bytes >= self.config.max_batch_bytes()
-                {
-                    self.flush_events()?;
-                }
-                Ok(())
             }
             QueuedRecord::Dictionary { generation, record } => {
                 self.validate_generation(generation)?;
                 self.accept_dictionary(record)
+            }
+        }
+    }
+
+    fn accept_normal_event(&mut self, event: EventRecord) -> Result<(), String> {
+        let event_bytes = event.encoded_len();
+        if !self.event_batch.is_empty()
+            && (self.event_batch.len() >= self.config.max_batch_events()
+                || self.event_batch_bytes.saturating_add(event_bytes)
+                    > self.config.max_batch_bytes())
+        {
+            self.flush_events()?;
+        }
+        self.event_batch_bytes = self.event_batch_bytes.saturating_add(event_bytes);
+        self.event_batch.push(event);
+        if self.event_batch.len() >= self.config.max_batch_events()
+            || self.event_batch_bytes >= self.config.max_batch_bytes()
+        {
+            self.flush_events()?;
+        }
+        Ok(())
+    }
+
+    fn accept_final_event(&mut self, event: EventRecord) -> Result<(), String> {
+        self.flush_events()?;
+        match self
+            .store
+            .write_events(&[event], StoreWriteMode::FinalReserve)
+            .map_err(|error| error.to_string())?
+        {
+            StoreWriteOutcome::Written => Ok(()),
+            StoreWriteOutcome::CapacityReached => {
+                Err("reserved final event capacity was exhausted".to_string())
             }
         }
     }

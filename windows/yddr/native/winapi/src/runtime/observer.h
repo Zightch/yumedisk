@@ -35,6 +35,7 @@ public:
     uint32_t stop_session(uint32_t timeout_ms) noexcept;
     uint32_t shutdown(uint32_t timeout_ms) noexcept;
     uint32_t query_status(YddrWinApiStatus* status) const noexcept;
+    uint32_t query_coverage(YddrWinApiCoverageQuery* query) const noexcept;
 
     bool try_enter_hook() noexcept;
     void leave_hook(DWORD last_error, int wsa_error) noexcept;
@@ -55,6 +56,7 @@ public:
         uint64_t end) noexcept;
     void submit(YddrWinApiEvent event, bool capture_stack) noexcept;
     void record_module(HMODULE module, uint64_t image_size) noexcept;
+    void record_module_unload(HMODULE module) noexcept;
 
 private:
     Observer();

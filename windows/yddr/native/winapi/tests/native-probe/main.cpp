@@ -10,13 +10,28 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winternl.h>
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
 
 namespace {
+
+extern "C" NTSYSAPI NTSTATUS NTAPI NtReadFile(
+    HANDLE,
+    HANDLE,
+    PIO_APC_ROUTINE,
+    PVOID,
+    PIO_STATUS_BLOCK,
+    PVOID,
+    ULONG,
+    PLARGE_INTEGER,
+    PULONG);
 
 constexpr size_t kCapturedEventCapacity = 8192;
 
@@ -25,8 +40,11 @@ using InitializeFn = uint32_t(YDDR_WINAPI_CALL*)(const YddrWinApiHost*);
 using StartSessionFn = uint32_t(YDDR_WINAPI_CALL*)(const YddrWinApiSessionConfig*);
 using StopSessionFn = uint32_t(YDDR_WINAPI_CALL*)(uint32_t);
 using QueryStatusFn = uint32_t(YDDR_WINAPI_CALL*)(YddrWinApiStatus*);
+using QueryCoverageFn = uint32_t(YDDR_WINAPI_CALL*)(YddrWinApiCoverageQuery*);
 using ShutdownFn = uint32_t(YDDR_WINAPI_CALL*)(uint32_t);
 using FixtureGetLastErrorFn = DWORD(WINAPI*)();
+using VirtualAllocFn = LPVOID(WINAPI*)(LPVOID, SIZE_T, DWORD, DWORD);
+using LdrGetProcedureAddressFn = NTSTATUS(NTAPI*)(PVOID, PANSI_STRING, ULONG, PVOID*);
 
 struct Exports {
     GetAbiVersionFn get_abi_version = nullptr;
@@ -34,6 +52,7 @@ struct Exports {
     StartSessionFn start_session = nullptr;
     StopSessionFn stop_session = nullptr;
     QueryStatusFn query_status = nullptr;
+    QueryCoverageFn query_coverage = nullptr;
     ShutdownFn shutdown = nullptr;
 };
 
@@ -93,6 +112,7 @@ Exports load_exports(HMODULE module) {
     exports.start_session = resolve<StartSessionFn>(module, "yddr_winapi_start_session");
     exports.stop_session = resolve<StopSessionFn>(module, "yddr_winapi_stop_session");
     exports.query_status = resolve<QueryStatusFn>(module, "yddr_winapi_query_status");
+    exports.query_coverage = resolve<QueryCoverageFn>(module, "yddr_winapi_query_coverage");
     exports.shutdown = resolve<ShutdownFn>(module, "yddr_winapi_shutdown");
     return exports;
 }
@@ -100,7 +120,8 @@ Exports load_exports(HMODULE module) {
 bool exports_complete(const Exports& exports) {
     return exports.get_abi_version != nullptr && exports.initialize != nullptr &&
         exports.start_session != nullptr && exports.stop_session != nullptr &&
-        exports.query_status != nullptr && exports.shutdown != nullptr;
+        exports.query_status != nullptr && exports.query_coverage != nullptr &&
+        exports.shutdown != nullptr;
 }
 
 YddrWinApiSessionConfig session_config(uint64_t generation) {
@@ -203,6 +224,39 @@ bool has_pending_and_completion(uint64_t generation) {
     return pending && completion;
 }
 
+bool has_correlated_completion(
+    uint64_t generation,
+    uint16_t submission_api,
+    uint16_t completion_api) {
+    std::array<uint64_t, kCapturedEventCapacity> pending{};
+    size_t pending_count = 0;
+    bool completion = false;
+    AcquireSRWLockShared(&g_capture.lock);
+    for (size_t index = 0; index < g_capture.count; ++index) {
+        const YddrWinApiEvent& event = g_capture.events[index];
+        if (event.session_generation != generation) {
+            continue;
+        }
+        if (event.api == submission_api &&
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_PENDING) != 0 &&
+            event.correlation_id != 0 && pending_count < pending.size()) {
+            pending[pending_count++] = event.correlation_id;
+        }
+        if (event.api != completion_api || event.related_api != submission_api ||
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_COMPLETION) == 0) {
+            continue;
+        }
+        for (size_t pending_index = 0; pending_index < pending_count; ++pending_index) {
+            if (pending[pending_index] == event.correlation_id) {
+                completion = true;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_capture.lock);
+    return completion;
+}
+
 bool has_module_event(uint64_t generation, HMODULE module) {
     bool found = false;
     AcquireSRWLockShared(&g_capture.lock);
@@ -217,6 +271,359 @@ bool has_module_event(uint64_t generation, HMODULE module) {
     }
     ReleaseSRWLockShared(&g_capture.lock);
     return found;
+}
+
+bool has_api_event(
+    uint64_t generation,
+    uint16_t api,
+    uint16_t domain,
+    uint32_t required_flags = 0) {
+    bool found = false;
+    AcquireSRWLockShared(&g_capture.lock);
+    for (size_t index = 0; index < g_capture.count; ++index) {
+        const YddrWinApiEvent& event = g_capture.events[index];
+        if (event.session_generation == generation && event.api == api &&
+            event.domain == domain && (event.flags & required_flags) == required_flags) {
+            found = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_capture.lock);
+    return found;
+}
+
+bool read_coverage(
+    const Exports& exports,
+    uint64_t generation,
+    std::vector<YddrWinApiCoverageRecord>* records) {
+    if (records == nullptr) {
+        return false;
+    }
+    YddrWinApiCoverageQuery count{};
+    count.struct_bytes = sizeof(count);
+    count.abi = {sizeof(YddrAbiVersion), YDDR_ABI_MAJOR, YDDR_ABI_MINOR};
+    count.session_generation = generation;
+    if (exports.query_coverage(&count) != YDDR_WINAPI_RESULT_OK) {
+        return false;
+    }
+    records->assign(count.total, YddrWinApiCoverageRecord{});
+    if (count.total == 0) {
+        return true;
+    }
+    YddrWinApiCoverageQuery query{};
+    query.struct_bytes = sizeof(query);
+    query.abi = {sizeof(YddrAbiVersion), YDDR_ABI_MAJOR, YDDR_ABI_MINOR};
+    query.session_generation = generation;
+    query.capacity = count.total;
+    query.records = records->data();
+    return exports.query_coverage(&query) == YDDR_WINAPI_RESULT_OK &&
+        query.returned == count.total && query.total == count.total;
+}
+
+bool has_coverage(
+    const std::vector<YddrWinApiCoverageRecord>& records,
+    const char* function,
+    uint16_t classification,
+    uint16_t domain,
+    uint16_t source = YDDR_WINAPI_COVERAGE_SOURCE_IMPORT) {
+    for (const YddrWinApiCoverageRecord& record : records) {
+        if (record.source == source && record.classification == classification &&
+            record.domain == domain && _stricmp(record.function, function) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool import_coverage_is_classified(const std::vector<YddrWinApiCoverageRecord>& records) {
+    bool classified = true;
+    for (const YddrWinApiCoverageRecord& record : records) {
+        if (record.source != YDDR_WINAPI_COVERAGE_SOURCE_IMPORT ||
+            (record.classification != YDDR_WINAPI_COVERAGE_UNKNOWN &&
+             record.classification != YDDR_WINAPI_COVERAGE_FAILED)) {
+            continue;
+        }
+        classified = false;
+        std::fprintf(
+            stderr,
+            "unclassified import coverage: classification=%u domain=%u reason=%u import=%s function=%s\n",
+            record.classification,
+            record.domain,
+            record.reason,
+            record.imported_module,
+            record.function);
+    }
+    return classified;
+}
+
+bool exercise_sync_file_io() {
+    wchar_t temporary[MAX_PATH]{};
+    if (GetTempPathW(static_cast<DWORD>(std::size(temporary)), temporary) == 0) {
+        return false;
+    }
+    const std::wstring path = std::wstring(temporary) + L"yddr-native-probe-" +
+        std::to_wstring(GetCurrentProcessId()) + L".bin";
+    HANDLE file = CreateFileW(
+        path.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    constexpr char payload[] = "yddr-file-domain";
+    DWORD written = 0;
+    bool success = WriteFile(file, payload, sizeof(payload), &written, nullptr) != FALSE &&
+        written == sizeof(payload);
+    LARGE_INTEGER start{};
+    success = success && SetFilePointerEx(file, start, nullptr, FILE_BEGIN) != FALSE;
+    char readback[sizeof(payload)]{};
+    DWORD read = 0;
+    success = success && ReadFile(file, readback, sizeof(readback), &read, nullptr) != FALSE &&
+        read == sizeof(readback) && std::memcmp(readback, payload, sizeof(payload)) == 0;
+    success = CloseHandle(file) != FALSE && success;
+    (void)DeleteFileW(path.c_str());
+    return success;
+}
+
+DWORD WINAPI concurrent_memory_worker(void*) {
+    for (DWORD index = 0; index < 64; ++index) {
+        void* memory = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (memory == nullptr || VirtualFree(memory, 0, MEM_RELEASE) == FALSE) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+bool exercise_thread_wait_and_memory() {
+    constexpr size_t thread_count = 4;
+    HANDLE threads[thread_count]{};
+    for (HANDLE& thread : threads) {
+        thread = CreateThread(nullptr, 0, &concurrent_memory_worker, nullptr, 0, nullptr);
+        if (thread == nullptr) {
+            return false;
+        }
+    }
+    const DWORD wait = WaitForMultipleObjects(
+        static_cast<DWORD>(thread_count), threads, TRUE, 5000);
+    bool success = wait == WAIT_OBJECT_0;
+    for (HANDLE thread : threads) {
+        DWORD exit_code = 1;
+        success = GetExitCodeThread(thread, &exit_code) != FALSE && exit_code == 0 && success;
+        success = CloseHandle(thread) != FALSE && success;
+    }
+    void* memory = VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (memory == nullptr) {
+        return false;
+    }
+    DWORD previous = 0;
+    success = VirtualProtect(memory, 8192, PAGE_READONLY, &previous) != FALSE && success;
+    success = VirtualFree(memory, 0, MEM_RELEASE) != FALSE && success;
+    return success;
+}
+
+LONG CALLBACK probe_exception_handler(PEXCEPTION_POINTERS) {
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+bool exercise_exception_registration() {
+    PVOID handler = AddVectoredExceptionHandler(1, &probe_exception_handler);
+    if (handler == nullptr) {
+        return false;
+    }
+    const bool removed = RemoveVectoredExceptionHandler(handler) != 0;
+    LPTOP_LEVEL_EXCEPTION_FILTER previous = SetUnhandledExceptionFilter(nullptr);
+    (void)SetUnhandledExceptionFilter(previous);
+    return removed;
+}
+
+bool exercise_dynamic_resolution() {
+    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (kernel == nullptr || ntdll == nullptr) {
+        return false;
+    }
+    VirtualAllocFn get_proc_virtual_alloc = resolve<VirtualAllocFn>(kernel, "VirtualAlloc");
+    LdrGetProcedureAddressFn ldr_get_procedure_address =
+        resolve<LdrGetProcedureAddressFn>(ntdll, "LdrGetProcedureAddress");
+    if (get_proc_virtual_alloc == nullptr || ldr_get_procedure_address == nullptr) {
+        return false;
+    }
+    void* first = get_proc_virtual_alloc(
+        nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    bool success = first != nullptr && VirtualFree(first, 0, MEM_RELEASE) != FALSE;
+
+    char function_name[] = "VirtualAlloc";
+    ANSI_STRING name{};
+    name.Length = static_cast<USHORT>(std::strlen(function_name));
+    name.MaximumLength = static_cast<USHORT>(name.Length + 1);
+    name.Buffer = function_name;
+    PVOID resolved = nullptr;
+    const NTSTATUS status = ldr_get_procedure_address(kernel, &name, 0, &resolved);
+    if (status < 0 || resolved == nullptr) {
+        return false;
+    }
+    auto ldr_virtual_alloc = reinterpret_cast<VirtualAllocFn>(resolved);
+    void* second = ldr_virtual_alloc(
+        nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    success = second != nullptr && VirtualFree(second, 0, MEM_RELEASE) != FALSE && success;
+    return success;
+}
+
+bool exercise_invalid_device_io() {
+    DWORD returned = 0;
+    SetLastError(0x7654);
+    const BOOL device_result = DeviceIoControl(
+        INVALID_HANDLE_VALUE,
+        0,
+        nullptr,
+        0,
+        nullptr,
+        0,
+        &returned,
+        nullptr);
+    const DWORD device_error = GetLastError();
+    SetLastError(0x7654);
+    const BOOL cancel_result = CancelIo(INVALID_HANDLE_VALUE);
+    const DWORD cancel_error = GetLastError();
+    return device_result == FALSE && device_error == ERROR_INVALID_HANDLE &&
+        cancel_result == FALSE && cancel_error == ERROR_INVALID_HANDLE;
+}
+
+bool exercise_iocp(SocketPair& sockets) {
+    HANDLE port = CreateIoCompletionPort(
+        reinterpret_cast<HANDLE>(sockets.server), nullptr, 0x55, 0);
+    if (port == nullptr) {
+        return false;
+    }
+    WSAOVERLAPPED overlapped{};
+    char byte = 0;
+    WSABUF buffer{1, &byte};
+    DWORD received = 0;
+    DWORD flags = 0;
+    const int submit = WSARecv(
+        sockets.server, &buffer, 1, &received, &flags, &overlapped, nullptr);
+    const int submit_error = submit == SOCKET_ERROR ? WSAGetLastError() : 0;
+    bool success = submit == SOCKET_ERROR && submit_error == WSA_IO_PENDING &&
+        send(sockets.client, "i", 1, 0) == 1;
+    OVERLAPPED_ENTRY entry{};
+    ULONG removed = 0;
+    success = GetQueuedCompletionStatusEx(port, &entry, 1, &removed, 5000, FALSE) != FALSE &&
+        removed == 1 && entry.lpOverlapped == &overlapped &&
+        entry.dwNumberOfBytesTransferred == 1 && byte == 'i' && success;
+    success = CloseHandle(port) != FALSE && success;
+    return success;
+}
+
+struct PipeWriterContext {
+    const wchar_t* name = nullptr;
+    DWORD error = ERROR_SUCCESS;
+};
+
+DWORD WINAPI pipe_writer(void* raw) {
+    auto* context = static_cast<PipeWriterContext*>(raw);
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    for (DWORD attempt = 0; attempt < 50; ++attempt) {
+        pipe = CreateFileW(
+            context->name,
+            GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (pipe != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        const DWORD error = GetLastError();
+        if (error != ERROR_PIPE_BUSY) {
+            context->error = error;
+            return 1;
+        }
+        Sleep(10);
+    }
+    if (pipe == INVALID_HANDLE_VALUE) {
+        context->error = GetLastError();
+        return 1;
+    }
+    Sleep(100);
+    constexpr char payload[] = "native-pending";
+    DWORD written = 0;
+    const BOOL result = WriteFile(pipe, payload, sizeof(payload), &written, nullptr);
+    context->error = result != FALSE && written == sizeof(payload)
+        ? ERROR_SUCCESS
+        : GetLastError();
+    CloseHandle(pipe);
+    return context->error == ERROR_SUCCESS ? 0 : 1;
+}
+
+bool exercise_nt_pending() {
+    const std::wstring name = L"\\\\.\\pipe\\yddr-native-pending-" +
+        std::to_wstring(GetCurrentProcessId());
+    HANDLE server = CreateNamedPipeW(
+        name.c_str(),
+        PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        1,
+        4096,
+        4096,
+        0,
+        nullptr);
+    if (server == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    PipeWriterContext context{name.c_str(), ERROR_SUCCESS};
+    HANDLE writer = CreateThread(nullptr, 0, &pipe_writer, &context, 0, nullptr);
+    HANDLE connect_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (writer == nullptr || connect_event == nullptr) {
+        if (writer != nullptr) {
+            CloseHandle(writer);
+        }
+        CloseHandle(server);
+        return false;
+    }
+    OVERLAPPED connection{};
+    connection.hEvent = connect_event;
+    const BOOL connected = ConnectNamedPipe(server, &connection);
+    const DWORD connect_error = connected == FALSE ? GetLastError() : ERROR_SUCCESS;
+    bool success = connected != FALSE || connect_error == ERROR_PIPE_CONNECTED ||
+        (connect_error == ERROR_IO_PENDING &&
+         WaitForSingleObject(connect_event, 5000) == WAIT_OBJECT_0);
+    HANDLE read_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    char buffer[64]{};
+    IO_STATUS_BLOCK io_status{};
+    constexpr NTSTATUS status_pending = static_cast<NTSTATUS>(0x00000103L);
+    if (success && read_event != nullptr) {
+        const NTSTATUS status = NtReadFile(
+            server,
+            read_event,
+            nullptr,
+            nullptr,
+            &io_status,
+            buffer,
+            static_cast<ULONG>(sizeof(buffer)),
+            nullptr,
+            nullptr);
+        success = status == status_pending &&
+            WaitForSingleObject(read_event, 5000) == WAIT_OBJECT_0 &&
+            io_status.Status >= 0 && io_status.Information == sizeof("native-pending");
+    } else {
+        success = false;
+    }
+    success = WaitForSingleObject(writer, 5000) == WAIT_OBJECT_0 &&
+        context.error == ERROR_SUCCESS && success;
+    if (read_event != nullptr) {
+        CloseHandle(read_event);
+    }
+    CloseHandle(connect_event);
+    CloseHandle(writer);
+    DisconnectNamedPipe(server);
+    CloseHandle(server);
+    return success;
 }
 
 } // namespace
@@ -302,6 +709,11 @@ int wmain(int argc, wchar_t** argv) {
     YDDR_CHECK(status.hook_count > initial_hook_count);
     SetLastError(0x4567);
     YDDR_CHECK(fixture_get_last_error() == 0x4567);
+    YDDR_CHECK(exercise_sync_file_io());
+    YDDR_CHECK(exercise_thread_wait_and_memory());
+    YDDR_CHECK(exercise_exception_registration());
+    YDDR_CHECK(exercise_dynamic_resolution());
+    YDDR_CHECK(exercise_invalid_device_io());
     SocketPair sockets = connected_sockets();
     YDDR_CHECK(sockets.client != INVALID_SOCKET && sockets.server != INVALID_SOCKET);
 
@@ -334,6 +746,8 @@ int wmain(int argc, wchar_t** argv) {
                    FALSE,
                    &completion_flags) != FALSE);
     YDDR_CHECK(transferred == 1 && receive_byte == 'x');
+    YDDR_CHECK(exercise_iocp(sockets));
+    YDDR_CHECK(exercise_nt_pending());
     WSAEventSelect(sockets.server, nullptr, 0);
     WSACloseEvent(completion_event);
     closesocket(sockets.server);
@@ -342,7 +756,85 @@ int wmain(int argc, wchar_t** argv) {
 
     YDDR_CHECK(exports.stop_session(5000) == YDDR_WINAPI_RESULT_OK);
     YDDR_CHECK(has_pending_and_completion(11));
+    YDDR_CHECK(has_correlated_completion(
+        11, YDDR_WINAPI_API_WSA_RECV, YDDR_WINAPI_API_GET_QUEUED_COMPLETION_STATUS_EX));
+    YDDR_CHECK(has_correlated_completion(
+        11, YDDR_WINAPI_API_NT_READ_FILE, YDDR_WINAPI_API_WAIT_FOR_SINGLE_OBJECT));
     YDDR_CHECK(has_module_event(11, fixture));
+    YDDR_CHECK(has_api_event(11, YDDR_WINAPI_API_READ_FILE, YDDR_WINAPI_DOMAIN_FILE_DEVICE));
+    YDDR_CHECK(has_api_event(11, YDDR_WINAPI_API_WRITE_FILE, YDDR_WINAPI_DOMAIN_FILE_DEVICE));
+    YDDR_CHECK(has_api_event(
+        11,
+        YDDR_WINAPI_API_DEVICE_IO_CONTROL,
+        YDDR_WINAPI_DOMAIN_FILE_DEVICE,
+        YDDR_WINAPI_EVENT_FLAG_FAILED));
+    YDDR_CHECK(has_api_event(
+        11,
+        YDDR_WINAPI_API_CANCEL_IO,
+        YDDR_WINAPI_DOMAIN_FILE_DEVICE,
+        YDDR_WINAPI_EVENT_FLAG_FAILED));
+    YDDR_CHECK(has_api_event(
+        11, YDDR_WINAPI_API_WAIT_FOR_MULTIPLE_OBJECTS, YDDR_WINAPI_DOMAIN_WAIT_SYNC));
+    YDDR_CHECK(has_api_event(
+        11, YDDR_WINAPI_API_CREATE_THREAD, YDDR_WINAPI_DOMAIN_THREAD_PROCESS));
+    YDDR_CHECK(has_api_event(
+        11, YDDR_WINAPI_API_ADD_VECTORED_EXCEPTION_HANDLER,
+        YDDR_WINAPI_DOMAIN_MODULE_EXCEPTION));
+    YDDR_CHECK(has_api_event(
+        11, YDDR_WINAPI_API_VIRTUAL_ALLOC, YDDR_WINAPI_DOMAIN_MEMORY_TIME));
+    YDDR_CHECK(has_api_event(
+        11, YDDR_WINAPI_API_VIRTUAL_PROTECT, YDDR_WINAPI_DOMAIN_MEMORY_TIME));
+    YDDR_CHECK(has_api_event(
+        11,
+        YDDR_WINAPI_API_GET_PROC_ADDRESS,
+        YDDR_WINAPI_DOMAIN_MODULE_EXCEPTION,
+        YDDR_WINAPI_EVENT_FLAG_DYNAMIC_RESOLUTION));
+    YDDR_CHECK(has_api_event(
+        11,
+        YDDR_WINAPI_API_LDR_GET_PROCEDURE_ADDRESS,
+        YDDR_WINAPI_DOMAIN_MODULE_EXCEPTION,
+        YDDR_WINAPI_EVENT_FLAG_DYNAMIC_RESOLUTION));
+    std::vector<YddrWinApiCoverageRecord> coverage;
+    YDDR_CHECK(read_coverage(exports, 11, &coverage));
+    YDDR_CHECK(import_coverage_is_classified(coverage));
+    YDDR_CHECK(has_coverage(
+        coverage,
+        "ReadFile",
+        YDDR_WINAPI_COVERAGE_HOOKED,
+        YDDR_WINAPI_DOMAIN_FILE_DEVICE));
+    YDDR_CHECK(has_coverage(
+        coverage,
+        "CancelIo",
+        YDDR_WINAPI_COVERAGE_HOOKED,
+        YDDR_WINAPI_DOMAIN_FILE_DEVICE));
+    YDDR_CHECK(has_coverage(
+        coverage,
+        "WaitForMultipleObjects",
+        YDDR_WINAPI_COVERAGE_HOOKED,
+        YDDR_WINAPI_DOMAIN_WAIT_SYNC));
+    YDDR_CHECK(has_coverage(
+        coverage,
+        "CreateThread",
+        YDDR_WINAPI_COVERAGE_HOOKED,
+        YDDR_WINAPI_DOMAIN_THREAD_PROCESS));
+    YDDR_CHECK(has_coverage(
+        coverage,
+        "VirtualAlloc",
+        YDDR_WINAPI_COVERAGE_HOOKED,
+        YDDR_WINAPI_DOMAIN_MEMORY_TIME,
+        YDDR_WINAPI_COVERAGE_SOURCE_GET_PROC_ADDRESS));
+    YDDR_CHECK(has_coverage(
+        coverage,
+        "VirtualAlloc",
+        YDDR_WINAPI_COVERAGE_HOOKED,
+        YDDR_WINAPI_DOMAIN_MEMORY_TIME,
+        YDDR_WINAPI_COVERAGE_SOURCE_LDR_GET_PROCEDURE_ADDRESS));
+    YDDR_CHECK(has_coverage(
+        coverage,
+        "yddr_fixture_get_last_error",
+        YDDR_WINAPI_COVERAGE_UNKNOWN,
+        YDDR_WINAPI_DOMAIN_UNKNOWN,
+        YDDR_WINAPI_COVERAGE_SOURCE_GET_PROC_ADDRESS));
     YDDR_CHECK(FreeLibrary(fixture) != FALSE);
     status = empty_status();
     YDDR_CHECK(exports.query_status(&status) == YDDR_WINAPI_RESULT_OK);

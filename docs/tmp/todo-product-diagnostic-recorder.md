@@ -2,7 +2,7 @@
 
 > 状态：当前活跃 TODO。
 >
-> 当前范围：基于已经通过 `rust-cli + vm_win11` 第一轮验收的诊断主链，继续扩展通用 WinAPI、stack/module/memory 和 incident/snapshot 能力，再接入 Windows `tauri-client` 正式产品流程；覆盖宿主进程以及静态链接或动态加载进该进程的本项目用户态模块。本轮不改 KMDF/SCSI 驱动，不开启远端 server 诊断。
+> 当前范围：基于已经完成 WinAPI 分域与覆盖报告闭环、并通过 `rust-cli + vm_win11` 容量耗尽验收的诊断主链，继续实现 stack/module/memory 和 incident/snapshot 能力，再接入 Windows `tauri-client` 正式产品流程；覆盖宿主进程以及静态链接或动态加载进该进程的本项目用户态模块。本轮不改 KMDF/SCSI 驱动，不开启远端 server 诊断。
 >
 > 进度归档：已完成事实统一写入 [docs/progress/README.md](../progress/README.md) 所指向的当日进度文档；本文只保留当前目标、现状、未完成工作和开发约束。
 
@@ -259,9 +259,11 @@ complete.marker
 ### 2.3 现有方案的结构缺口
 
 - `windows/yddr` 已具备基础 schema、动态 session 生命周期、有界 recorder/collector、可恢复 store、统一产品运行时接口，以及模块化 `yddr-winapi.dll` 的宿主加载/provider 闭环；旧环境变量、外置 launcher 和各组件独立 controller 均未恢复到主线。
-- 当前 WinAPI observer 首轮只覆盖主程序及同目录产品 DLL 的普通/ordinal IAT，已实现 `recv`、`send`、`WSARecv`、`WSASend`、`WSAGetOverlappedResult`、错误获取、NT 读写、等待和 NTSTATUS 映射；Rust 标准库等通过 `GetProcAddress` 动态解析的入口仍需在覆盖报告阶段补齐。
+- WinAPI observer 已按 network、file/device、wait/sync、thread/process、module/exception、memory/time 和 error 域拆分；主程序及同目录产品 DLL 的普通/ordinal import、`GetProcAddress` / `LdrGetProcedureAddress` 动态解析均进入固定容量 coverage registry，当前 Release/Debug 产品构建为 `0 unknown / 0 failed`。
+- WinAPI coverage 已作为版本化事件和字典进入统一 session，并提供离线报告；停止阶段 coverage 使用独立 final reserve，普通事件达到 session 容量后仍能完整收束。997 pending、996 incomplete、10035 WouldBlock 和仅处于 incident 上下文的事件不会挤占 critical 队列。
 - 当前模块事件只提供加载地址和 image size，stack 只保存原始地址；模块/PDB identity、卸载、离线符号化、低频线程栈和内存变化 provider 尚未完成。
 - 当前 incident 只存在于 WinAPI provider 内部的错误/慢调用窗口，尚未与产品运行时 incident coordinator、network-core、缓存和最终 drop snapshot 统一。
+- 当前全量 wait/sync 观测在驱动 I/O 洪峰下仍会快速放大普通事件量并触及 session 容量；普通/critical 隔离和停止收束已经成立，但采样、聚合和开销分级仍需在后续验收项完成。
 - `tauri-client` 尚未实现资源 DLL释放、hash/版本校验、后端诊断命令和设置界面的开始/关闭入口。
 - 当前设置界面只有“通用”和“关于”，没有诊断 session 状态或 start/stop 命令面。
 
@@ -284,18 +286,7 @@ complete.marker
 
 本节按开发顺序排列。完成一项后按工作流归档到当日 `docs/progress`，并从当前 TODO 中删除已完成内容；首项始终代表当前优先工作。
 
-### 3.1 扩展 WinAPI 域并建立覆盖报告
-
-- 按网络、文件/设备、等待/同步、thread/process、module/exception、memory/time 拆分 hook 表和事件 payload。
-- 对同步、nonblocking、overlapped、IOCP 和 NT pending 分别建立真实 probe，不把 997、259、WouldBlock 和终态错误混为一类。
-- 扫描主程序和本项目用户态 DLL 的 imports，生成已覆盖/排除/未知清单。
-- 观测 `GetProcAddress` / `LdrGetProcedureAddress` 和后续模块加载，发现运行时新增系统入口。
-- 未知 API 只记录覆盖缺口，不尝试用错误签名动态 hook。
-- 新增 API domain 必须有返回语义、错误保持、递归和并发测试。
-
-验收：当前产品构建的 Windows API 覆盖报告没有未分类的关键 I/O、等待、线程和内存入口；probe 能验证每类事件和调用栈。
-
-### 3.2 实现 stack、module 和内存变化 provider
+### 3.1 实现 stack、module 和内存变化 provider
 
 - 记录模块加载/卸载、base、size、build identity 和 PDB identity，支持 raw address 到 module/RVA 的稳定映射。
 - 错误、慢调用、incident 和指定运行时事件捕获 stack ID；后台或离线符号化。
@@ -306,7 +297,7 @@ complete.marker
 
 验收：可在时间线上看到线程执行栈、模块解析和内存增长；连续采样不会造成明显 UI 卡顿、网络行为改变或日志递归。
 
-### 3.3 统一 incident、snapshot 和 Drop Debug
+### 3.2 统一 incident、snapshot 和 Drop Debug
 
 - 建立唯一 incident coordinator，为系统错误、慢调用、transport/session 失效和掉盘决策分配 incident ID。
 - 支持事故前有界历史、事故后增强窗口和最终 stop snapshot。
@@ -316,7 +307,7 @@ complete.marker
 
 验收：人为触发 transport error、session invalid 和超时后，每个事故只有一个主 ID，日志能还原触发前后链条且 stop 不死锁。
 
-### 3.4 将 DLL 编译为 Tauri 资源并接入设置界面
+### 3.3 将 DLL 编译为 Tauri 资源并接入设置界面
 
 - 在 `rust-cli` 验证通过后，将同一个 `yddr-winapi.dll` 作为版本化资源编入 `tauri-client`，实现私有目录释放、原子替换、hash 校验和 required-provider 加载。
 - 后端增加 query diagnostic status、start diagnostic 和 stop diagnostic 三个最小命令。
@@ -328,7 +319,7 @@ complete.marker
 
 验收：UI 与后端状态一致；重复点击、命令失败、应用退出和重新打开设置页测试通过。
 
-### 3.5 自动化测试、开销验收和 997 用户机联测
+### 3.4 自动化测试、开销验收和 997 用户机联测
 
 自动化测试至少包括：
 
@@ -347,6 +338,7 @@ complete.marker
 
 - disabled 不启动日志线程、不创建 session 文件，基础 recorder 只保留极低成本判断；
 - enabled 下 hook/event 不同步等待文件，记录洪峰只增加 dropped counter；
+- 对 wait/sync 等高频普通事件建立分级、采样或聚合策略，保留总量、长尾、错误和 incident 边界，同时避免正常驱动 I/O 在数分钟内耗尽默认 session 容量；
 - 对固定网络和文件 I/O probe 比较未启用/启用时的吞吐、长尾、CPU 和内存变化；
 - 诊断启用后不得改变 pending、WouldBlock、997、error mapping 和连接关闭结果。
 
@@ -359,7 +351,7 @@ complete.marker
 
 正式发给用户前，先在 `vm_win11` 完成 `rust-cli + yddr` 同目录联测；`tauri-client` 资源内嵌、设置 UI 和真实自动挂载只承接已经通过的 recorder 能力。
 
-### 3.6 正式文档和归档收束
+### 3.5 正式文档和归档收束
 
 - 更新 Tauri 设置、运行时结构、Windows 构建、日志格式、隐私边界和用户操作正式文档。
 - 记录资源 DLL 的构建、版本、hash 和发布验证流程。

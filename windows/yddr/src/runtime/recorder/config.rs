@@ -15,7 +15,7 @@ const MAX_BATCH_EVENTS: usize = 65_536;
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const CAPACITY_EVENT_PAYLOAD_BYTES: usize = b"event_capacity_reached".len();
-const MINIMUM_FINAL_EVENT_RESERVE_BYTES: u64 = (EVENT_FILE_HEADER_BYTES
+pub(super) const CAPACITY_MARKER_RESERVE_BYTES: u64 = (EVENT_FILE_HEADER_BYTES
     + CHUNK_HEADER_BYTES
     + EVENT_HEADER_BYTES
     + CAPACITY_EVENT_PAYLOAD_BYTES) as u64;
@@ -104,9 +104,9 @@ impl RecorderConfig {
                 MAX_FLUSH_INTERVAL.as_secs()
             ));
         }
-        if self.store_limits.final_event_reserve_bytes < MINIMUM_FINAL_EVENT_RESERVE_BYTES {
+        if self.store_limits.final_event_reserve_bytes < CAPACITY_MARKER_RESERVE_BYTES {
             return Err(format!(
-                "final event reserve must be at least {MINIMUM_FINAL_EVENT_RESERVE_BYTES} bytes"
+                "final event reserve must be at least {CAPACITY_MARKER_RESERVE_BYTES} bytes"
             ));
         }
         Ok(())

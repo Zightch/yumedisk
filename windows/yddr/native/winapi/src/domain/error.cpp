@@ -1,5 +1,6 @@
 #include "domain/error.h"
 
+#include "hook/catalog.h"
 #include "runtime/observer.h"
 
 namespace yddr::winapi {
@@ -95,6 +96,30 @@ ULONG NTAPI hook_rtl_nt_status_to_dos_error(NTSTATUS status) noexcept {
     observer.submit(event, result == ERROR_IO_PENDING && status != kStatusPending);
     observer.leave_hook(last_error, wsa_error);
     return result;
+}
+
+void register_error_hooks(HookCatalog& catalog, RealApis& real) noexcept {
+    (void)catalog.add({
+        SystemModule::Kernel,
+        "GetLastError",
+        YDDR_WINAPI_API_GET_LAST_ERROR,
+        YDDR_WINAPI_DOMAIN_ERROR,
+        function_address(real.get_last_error),
+        function_address(&hook_get_last_error)});
+    (void)catalog.add({
+        SystemModule::Winsock,
+        "WSAGetLastError",
+        YDDR_WINAPI_API_WSA_GET_LAST_ERROR,
+        YDDR_WINAPI_DOMAIN_ERROR,
+        function_address(real.wsa_get_last_error),
+        function_address(&hook_wsa_get_last_error)});
+    (void)catalog.add({
+        SystemModule::Ntdll,
+        "RtlNtStatusToDosError",
+        YDDR_WINAPI_API_RTL_NT_STATUS_TO_DOS_ERROR,
+        YDDR_WINAPI_DOMAIN_ERROR,
+        function_address(real.rtl_nt_status_to_dos_error),
+        function_address(&hook_rtl_nt_status_to_dos_error)});
 }
 
 } // namespace yddr::winapi

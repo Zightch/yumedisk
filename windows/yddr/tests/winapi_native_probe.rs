@@ -15,6 +15,10 @@ use std::time::UNIX_EPOCH;
 
 use yddr::DiagnosticManagerConfig;
 use yddr::DiagnosticProvider;
+use yddr::RecorderConfig;
+use yddr::SessionStoreLimits;
+use yddr::WinApiCoverageReport;
+use yddr::WinApiDomain;
 use yddr::WinApiId;
 use yddr::WinApiObserver;
 use yddr::WinApiObserverState;
@@ -34,6 +38,16 @@ unsafe extern "system" {
     fn winsock_send(socket: usize, buffer: *const u8, length: i32, flags: i32) -> i32;
 }
 
+#[link(name = "Kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    fn GetProcAddress(
+        module: *mut std::ffi::c_void,
+        name: *const std::ffi::c_char,
+    ) -> *mut std::ffi::c_void;
+    fn Sleep(milliseconds: u32);
+}
+
 #[test]
 fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
     let Some(dll_path) = std::env::var_os("YDDR_WINAPI_TEST_DLL").map(PathBuf::from) else {
@@ -48,8 +62,17 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
         WinApiObserverState::Initialized
     );
     let provider: Arc<dyn DiagnosticProvider> = observer.clone();
+    let recorder = RecorderConfig::default()
+        .with_batch_limits(64, 64 * 1024)
+        .with_store_limits(SessionStoreLimits::new(
+            64 * 1024,
+            128 * 1024,
+            64 * 1024,
+            64 * 1024 * 1024,
+            100_000,
+        ));
     let manager = install_process_session_manager(
-        DiagnosticManagerConfig::new(&root, "winapi-native-probe"),
+        DiagnosticManagerConfig::new(&root, "winapi-native-probe").with_recorder_config(recorder),
         vec![provider],
     )
     .expect("install process diagnostic manager");
@@ -57,7 +80,9 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
         .start()
         .expect("start integrated diagnostic session");
 
+    exercise_dynamic_resolution();
     exercise_tcp_send_and_receive();
+    exercise_event_capacity();
 
     manager.stop().expect("stop integrated diagnostic session");
     let native = observer.status().expect("stopped native status");
@@ -75,6 +100,13 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
 
     let readback = read_session(&info.directory).expect("read integrated diagnostic session");
     assert!(readback.complete);
+    let statistics = readback
+        .manifest
+        .statistics
+        .as_ref()
+        .expect("integrated session statistics");
+    assert!(statistics.event_capacity_reached);
+    assert!(statistics.recorder.dropped_capacity > 0);
     let events: Vec<_> = readback
         .event_files
         .iter()
@@ -89,8 +121,38 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
         matches!(
             event.api,
             WinApiId::RECV | WinApiId::SEND | WinApiId::WSA_RECV | WinApiId::WSA_SEND
-        )
+        ) && event.domain == WinApiDomain::NETWORK
     }));
+    let coverage = WinApiCoverageReport::from_session(&readback)
+        .expect("build persisted WinAPI coverage report");
+    let rendered_coverage = coverage.render();
+    assert!(coverage.hooked > 0);
+    assert!(coverage.excluded > 0);
+    assert!(coverage.dynamic > 0);
+    assert_eq!(coverage.unknown, 0, "{rendered_coverage}");
+    assert_eq!(coverage.failed, 0, "{rendered_coverage}");
+    assert!(coverage.entries.iter().any(|entry| {
+        entry.function.eq_ignore_ascii_case("recv")
+            && entry.coverage.classification == 1
+            && entry.coverage.domain == WinApiDomain::NETWORK
+    }));
+    for (function, domain) in [
+        ("CancelIo", WinApiDomain::FILE_DEVICE),
+        ("ReadFile", WinApiDomain::FILE_DEVICE),
+        ("NtReadFile", WinApiDomain::FILE_DEVICE),
+        ("WaitForSingleObject", WinApiDomain::WAIT_SYNC),
+        ("CreateThread", WinApiDomain::THREAD_PROCESS),
+    ] {
+        assert!(
+            coverage.entries.iter().any(|entry| {
+                entry.function.eq_ignore_ascii_case(function)
+                    && entry.coverage.classification == 1
+                    && entry.coverage.domain == domain
+            }),
+            "missing hooked coverage for {function}: {rendered_coverage}"
+        );
+    }
+    assert!(rendered_coverage.contains("classification=hooked"));
     assert!(
         readback
             .dictionary
@@ -101,6 +163,24 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
     );
 
     fs::remove_dir_all(root).expect("remove integrated probe directory");
+}
+
+fn exercise_event_capacity() {
+    for _ in 0..2_000 {
+        // SAFETY: Sleep has no pointer arguments and zero milliseconds only yields the thread.
+        unsafe { Sleep(0) };
+    }
+}
+
+fn exercise_dynamic_resolution() {
+    let wide: Vec<u16> = "ws2_32.dll".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: both names are NUL-terminated and ws2_32 is loaded by the probe process.
+    let resolved = unsafe {
+        let module = GetModuleHandleW(wide.as_ptr());
+        assert!(!module.is_null());
+        GetProcAddress(module, c"recv".as_ptr())
+    };
+    assert!(!resolved.is_null());
 }
 
 fn exercise_tcp_send_and_receive() {

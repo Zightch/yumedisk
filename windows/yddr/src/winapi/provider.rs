@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use super::abi::NativeCoverageQuery;
+use super::abi::NativeCoverageRecord;
 use super::abi::NativeHost;
 use super::abi::NativeSessionConfig;
 use super::abi::NativeStatus;
@@ -73,14 +75,51 @@ impl WinApiObserver {
     }
 
     fn stop_native(&self, deadline: Instant) -> Result<(), ProviderError> {
-        let timeout_ms = remaining_milliseconds(deadline)?;
-        // SAFETY: the export was validated at load time.
-        let result = unsafe { (self.native.exports.stop_session)(timeout_ms) };
-        if result != RESULT_OK {
-            return Err(native_provider_error("stop_session", result, None));
+        let native_status = self.status()?;
+        if matches!(
+            native_status.state,
+            WinApiObserverState::Running | WinApiObserverState::Stopping
+        ) {
+            let timeout_ms = remaining_milliseconds(deadline)?;
+            // SAFETY: the export was validated at load time.
+            let result = unsafe { (self.native.exports.stop_session)(timeout_ms) };
+            if result != RESULT_OK {
+                return Err(native_provider_error("stop_session", result, None));
+            }
         }
+        let records = self.read_native_coverage(native_status.session_generation)?;
+        self.bridge
+            .record_coverage(&records)
+            .map_err(ProviderError::new)?;
         self.bridge.stop();
         Ok(())
+    }
+
+    fn read_native_coverage(
+        &self,
+        generation: u64,
+    ) -> Result<Vec<NativeCoverageRecord>, ProviderError> {
+        let mut query = NativeCoverageQuery::new(generation, std::ptr::null_mut(), 0);
+        // SAFETY: query is a valid writable ABI structure and the native observer is initialized.
+        let result = unsafe { (self.native.exports.query_coverage)(&mut query) };
+        if result != RESULT_OK {
+            return Err(native_provider_error("query_coverage", result, None));
+        }
+        let total = usize::try_from(query.total)
+            .map_err(|_| ProviderError::new("native coverage count does not fit host memory"))?;
+        let mut records = vec![NativeCoverageRecord::empty(); total];
+        if total == 0 {
+            return Ok(records);
+        }
+        let capacity = u32::try_from(total)
+            .map_err(|_| ProviderError::new("native coverage count exceeds ABI capacity"))?;
+        let mut page = NativeCoverageQuery::new(generation, records.as_mut_ptr(), capacity);
+        // SAFETY: records has capacity for the exact bounded native coverage count.
+        let result = unsafe { (self.native.exports.query_coverage)(&mut page) };
+        if result != RESULT_OK || page.returned != page.total || page.total != capacity {
+            return Err(native_provider_error("query_coverage_page", result, None));
+        }
+        Ok(records)
     }
 
     fn shutdown_native(&self, deadline: Instant) -> Result<(), ProviderError> {
@@ -142,6 +181,13 @@ pub struct WinApiObserverStatus {
     pub ring_depth: u32,
     pub pending_depth: u32,
     pub in_flight_hooks: u32,
+    pub dropped_coverage: u64,
+    pub coverage_total: u32,
+    pub coverage_hooked: u32,
+    pub coverage_excluded: u32,
+    pub coverage_unknown: u32,
+    pub coverage_dynamic: u32,
+    pub coverage_capacity: u32,
 }
 
 impl WinApiObserverStatus {
@@ -162,6 +208,13 @@ impl WinApiObserverStatus {
             ring_depth: status.ring_depth,
             pending_depth: status.pending_depth,
             in_flight_hooks: status.in_flight_hooks,
+            dropped_coverage: status.dropped_coverage,
+            coverage_total: status.coverage_total,
+            coverage_hooked: status.coverage_hooked,
+            coverage_excluded: status.coverage_excluded,
+            coverage_unknown: status.coverage_unknown,
+            coverage_dynamic: status.coverage_dynamic,
+            coverage_capacity: status.coverage_capacity,
         }
     }
 }

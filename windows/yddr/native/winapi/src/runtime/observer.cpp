@@ -155,6 +155,8 @@ uint32_t Observer::start_session(const YddrWinApiSessionConfig* config) noexcept
     state_.store(YDDR_WINAPI_STATE_RUNNING, std::memory_order_release);
     set_last_failure(YDDR_WINAPI_RESULT_OK, 0);
 
+    hooks_.begin_session(config->session_generation);
+
     const uint64_t now = qpc_now();
     YddrWinApiEvent event = make_event(
         YDDR_WINAPI_EVENT_RUNTIME,
@@ -262,8 +264,19 @@ uint32_t Observer::query_status(YddrWinApiStatus* status) const noexcept {
     snapshot.ring_depth = ring_.depth();
     snapshot.pending_depth = pending_.depth();
     snapshot.in_flight_hooks = in_flight_hooks_.load(std::memory_order_acquire);
+    snapshot.dropped_coverage = hooks_.dropped_coverage();
+    snapshot.coverage_total = hooks_.coverage_total();
+    snapshot.coverage_hooked = hooks_.coverage_hooked();
+    snapshot.coverage_excluded = hooks_.coverage_excluded();
+    snapshot.coverage_unknown = hooks_.coverage_unknown();
+    snapshot.coverage_dynamic = hooks_.coverage_dynamic();
+    snapshot.coverage_capacity = static_cast<uint32_t>(CoverageRegistry::kCapacity);
     *status = snapshot;
     return YDDR_WINAPI_RESULT_OK;
+}
+
+uint32_t Observer::query_coverage(YddrWinApiCoverageQuery* query) const noexcept {
+    return hooks_.query_coverage(query);
 }
 
 bool Observer::try_enter_hook() noexcept {
@@ -344,6 +357,7 @@ YddrWinApiEvent Observer::make_event(
     event.schema_minor = YDDR_WINAPI_EVENT_SCHEMA_MINOR;
     event.event_kind = kind;
     event.api = api;
+    event.domain = hooks_.domain_for_api(api);
     event.session_generation = generation();
     event.qpc_begin = begin;
     event.qpc_end = end;
@@ -396,6 +410,21 @@ void Observer::record_module(HMODULE module, uint64_t image_size) noexcept {
     event.object = reinterpret_cast<uint64_t>(module);
     event.auxiliary = image_size;
     submit(event, false);
+}
+
+void Observer::record_module_unload(HMODULE module) noexcept {
+    if (!recording_.load(std::memory_order_acquire) || module == nullptr) {
+        return;
+    }
+    const uint64_t now = qpc_now();
+    YddrWinApiEvent event = make_event(
+        YDDR_WINAPI_EVENT_MODULE_UNLOAD,
+        YDDR_WINAPI_API_NONE,
+        now,
+        now);
+    event.object = reinterpret_cast<uint64_t>(module);
+    submit(event, false);
+    hooks_.module_unloaded(module);
 }
 
 DWORD WINAPI Observer::scanner_entry(void* context) noexcept {
@@ -484,6 +513,7 @@ uint32_t Observer::stop_locked(uint32_t timeout_ms, bool for_shutdown) noexcept 
         set_last_failure(YDDR_WINAPI_RESULT_TIMEOUT, 0);
         return YDDR_WINAPI_RESULT_TIMEOUT;
     }
+    hooks_.end_session(generation());
     pending_.clear_generation(generation());
     if (!writer_.drain(remaining_timeout(started_ms, timeout_ms))) {
         set_last_failure(YDDR_WINAPI_RESULT_TIMEOUT, 0);

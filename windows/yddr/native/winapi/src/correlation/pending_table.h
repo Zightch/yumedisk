@@ -25,6 +25,7 @@ struct PendingOperation {
     uint16_t api = 0;
     uint64_t submitted_qpc = 0;
     uint32_t requested_bytes = 0;
+    uint32_t control_code = 0;
     uint32_t thread_id = 0;
 };
 
@@ -43,6 +44,7 @@ public:
         uint64_t generation,
         uintptr_t wait_object,
         PendingOperation* operation) noexcept;
+    void clear_object(uint64_t generation, uintptr_t object) noexcept;
     void clear_generation(uint64_t generation) noexcept;
 
     uint32_t depth() const noexcept;

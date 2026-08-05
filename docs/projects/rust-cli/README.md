@@ -104,7 +104,9 @@ diag stop
 - DLL 存在且 ABI 正确时按需加载 WinAPI provider，同一进程后续 session 复用已初始化 observer；
 - DLL 不存在时 WinAPI provider 状态为 `unavailable`，但 Rust recorder session 仍正常启动、停止并生成 complete manifest；
 - DLL 存在但损坏、缺少导出或 ABI 不兼容时，`diag start` 明确失败，不按“缺失 DLL”降级；
-- `diag status` 输出 session、provider、recorder、sidecar 和原生 observer 状态，包括队列丢弃、ring、pending、在途 hook 和错误字段；
+- `diag status` 输出 session、provider、recorder、sidecar 和原生 observer 状态，包括队列丢弃、ring、pending、在途 hook、WinAPI coverage 分类和错误字段；
+- provider 停止时会把当前产品模块的 WinAPI import、动态符号解析及 hooked/excluded/unknown/failed 分类写入 session；这些最终覆盖元数据使用独立保留区，即使普通事件已达到 session 容量上限也不能令正常 stop 失败；
+- 997 pending、996 incomplete、10035 WouldBlock 和仅处于 incident 上下文的事件不占用 critical 队列；事故起点和真实终态失败仍使用 critical 保留通道；
 - 重复 start/stop 为幂等操作；进程退出时若诊断仍在运行，会在生命周期超时内执行 stop、排空并完成 session。
 
 诊断生命周期不持有 `CliHost` 业务互斥锁。停止和日志收束期间，磁盘事件、网络响应、session notice 和掉盘回收链不会因为 shell 命令分发锁而被暂停。

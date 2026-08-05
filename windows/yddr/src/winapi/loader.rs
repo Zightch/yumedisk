@@ -12,6 +12,7 @@ use thiserror::Error;
 use super::abi::GetAbiVersionFn;
 use super::abi::InitializeFn;
 use super::abi::NativeHost;
+use super::abi::QueryCoverageFn;
 use super::abi::QueryStatusFn;
 use super::abi::RESULT_OK;
 use super::abi::ShutdownFn;
@@ -29,6 +30,7 @@ pub(crate) struct NativeExports {
     pub(crate) start_session: StartSessionFn,
     pub(crate) stop_session: StopSessionFn,
     pub(crate) query_status: QueryStatusFn,
+    pub(crate) query_coverage: QueryCoverageFn,
     pub(crate) shutdown: ShutdownFn,
 }
 
@@ -131,6 +133,7 @@ unsafe fn resolve_exports(
     let start_session = resolve_address(module, c"yddr_winapi_start_session")?;
     let stop_session = resolve_address(module, c"yddr_winapi_stop_session")?;
     let query_status = resolve_address(module, c"yddr_winapi_query_status")?;
+    let query_coverage = resolve_address(module, c"yddr_winapi_query_coverage")?;
     let shutdown = resolve_address(module, c"yddr_winapi_shutdown")?;
     // SAFETY: every address came from the exact required export name and each C ABI signature is
     // fixed by yddr_winapi.h.
@@ -142,6 +145,7 @@ unsafe fn resolve_exports(
                 start_session: transmute::<*mut c_void, StartSessionFn>(start_session),
                 stop_session: transmute::<*mut c_void, StopSessionFn>(stop_session),
                 query_status: transmute::<*mut c_void, QueryStatusFn>(query_status),
+                query_coverage: transmute::<*mut c_void, QueryCoverageFn>(query_coverage),
                 shutdown: transmute::<*mut c_void, ShutdownFn>(shutdown),
             },
         )

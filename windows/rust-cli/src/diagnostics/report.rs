@@ -77,7 +77,7 @@ pub(super) fn render(snapshot: &DiagnosticSnapshot) -> Vec<String> {
 
 fn render_winapi_status(status: &WinApiObserverStatus) -> String {
     format!(
-        "diag_winapi state={} abi={}.{} generation={} events_emitted={} dropped_ring={} dropped_host={} dropped_pending={} hooks={} modules={} ring_depth={} ring_capacity={} pending_depth={} in_flight_hooks={} last_result={} system_error={}",
+        "diag_winapi state={} abi={}.{} generation={} events_emitted={} dropped_ring={} dropped_host={} dropped_pending={} dropped_coverage={} hooks={} modules={} ring_depth={} ring_capacity={} pending_depth={} in_flight_hooks={} coverage_total={} coverage_hooked={} coverage_excluded={} coverage_unknown={} coverage_dynamic={} coverage_capacity={} last_result={} system_error={}",
         winapi_state_name(status.state),
         status.abi.major,
         status.abi.minor,
@@ -86,12 +86,19 @@ fn render_winapi_status(status: &WinApiObserverStatus) -> String {
         status.dropped_ring,
         status.dropped_host,
         status.dropped_pending,
+        status.dropped_coverage,
         status.hook_count,
         status.module_count,
         status.ring_depth,
         status.ring_capacity,
         status.pending_depth,
         status.in_flight_hooks,
+        status.coverage_total,
+        status.coverage_hooked,
+        status.coverage_excluded,
+        status.coverage_unknown,
+        status.coverage_dynamic,
+        status.coverage_capacity,
         status.last_result,
         status.system_error
     )

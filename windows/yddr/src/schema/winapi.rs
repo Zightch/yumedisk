@@ -3,13 +3,17 @@ use thiserror::Error;
 use super::EventRecord;
 use super::provider;
 
-pub const WINAPI_PAYLOAD_VERSION: u16 = 1;
+pub const WINAPI_PAYLOAD_VERSION: u16 = 2;
 const WINAPI_PAYLOAD_BYTES: usize = 104;
+pub const WINAPI_COVERAGE_PAYLOAD_VERSION: u16 = 1;
+const WINAPI_COVERAGE_PAYLOAD_BYTES: usize = 80;
 
 pub mod winapi_event_kind {
     pub const API_RETURN: u16 = 1;
     pub const RUNTIME: u16 = 2;
     pub const MODULE_LOAD: u16 = 3;
+    pub const COVERAGE: u16 = 4;
+    pub const MODULE_UNLOAD: u16 = 5;
 }
 
 pub mod winapi_event_flag {
@@ -20,6 +24,33 @@ pub mod winapi_event_flag {
     pub const INCIDENT_START: u32 = 1 << 4;
     pub const INCIDENT_ACTIVE: u32 = 1 << 5;
     pub const NATIVE_STATUS: u32 = 1 << 6;
+    pub const NONBLOCKING: u32 = 1 << 7;
+    pub const DYNAMIC_RESOLUTION: u32 = 1 << 8;
+    pub const HOOK_SUBSTITUTED: u32 = 1 << 9;
+    pub const MULTI_COMPLETION: u32 = 1 << 10;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WinApiDomain(u16);
+
+impl WinApiDomain {
+    pub const UNKNOWN: Self = Self(0);
+    pub const NETWORK: Self = Self(1);
+    pub const FILE_DEVICE: Self = Self(2);
+    pub const WAIT_SYNC: Self = Self(3);
+    pub const THREAD_PROCESS: Self = Self(4);
+    pub const MODULE_EXCEPTION: Self = Self(5);
+    pub const MEMORY_TIME: Self = Self(6);
+    pub const ERROR: Self = Self(7);
+    pub const OTHER: Self = Self(8);
+
+    pub const fn from_raw(value: u16) -> Self {
+        Self(value)
+    }
+
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +87,34 @@ impl WinApiId {
     pub const WAIT_FOR_SINGLE_OBJECT: Self = Self(27);
     pub const NT_CREATE_FILE: Self = Self(28);
     pub const NT_OPEN_FILE: Self = Self(29);
+    pub const CREATE_IO_COMPLETION_PORT: Self = Self(30);
+    pub const POST_QUEUED_COMPLETION_STATUS: Self = Self(31);
+    pub const SELECT: Self = Self(32);
+    pub const IOCTLSOCKET: Self = Self(33);
+    pub const WAIT_FOR_SINGLE_OBJECT_EX: Self = Self(34);
+    pub const WAIT_FOR_MULTIPLE_OBJECTS: Self = Self(35);
+    pub const WAIT_FOR_MULTIPLE_OBJECTS_EX: Self = Self(36);
+    pub const SLEEP: Self = Self(37);
+    pub const SLEEP_EX: Self = Self(38);
+    pub const SET_EVENT: Self = Self(39);
+    pub const RESET_EVENT: Self = Self(40);
+    pub const CREATE_THREAD: Self = Self(41);
+    pub const TERMINATE_PROCESS: Self = Self(42);
+    pub const EXIT_PROCESS: Self = Self(43);
+    pub const LOAD_LIBRARY_EX_W: Self = Self(44);
+    pub const FREE_LIBRARY: Self = Self(45);
+    pub const GET_PROC_ADDRESS: Self = Self(46);
+    pub const LDR_GET_PROCEDURE_ADDRESS: Self = Self(47);
+    pub const ADD_VECTORED_EXCEPTION_HANDLER: Self = Self(48);
+    pub const SET_UNHANDLED_EXCEPTION_FILTER: Self = Self(49);
+    pub const VIRTUAL_ALLOC: Self = Self(50);
+    pub const VIRTUAL_FREE: Self = Self(51);
+    pub const VIRTUAL_PROTECT: Self = Self(52);
+    pub const CREATE_FILE_MAPPING_W: Self = Self(53);
+    pub const MAP_VIEW_OF_FILE: Self = Self(54);
+    pub const UNMAP_VIEW_OF_FILE: Self = Self(55);
+    pub const NT_CANCEL_IO_FILE_EX: Self = Self(56);
+    pub const CANCEL_IO: Self = Self(57);
 
     pub const fn from_raw(value: u16) -> Self {
         Self(value)
@@ -70,6 +129,7 @@ impl WinApiId {
 pub struct WinApiEvent {
     pub api: WinApiId,
     pub related_api: WinApiId,
+    pub domain: WinApiDomain,
     pub flags: u32,
     pub native_sequence: u64,
     pub correlation_id: u64,
@@ -96,6 +156,7 @@ pub fn decode_winapi_event(
             winapi_event_kind::API_RETURN
                 | winapi_event_kind::RUNTIME
                 | winapi_event_kind::MODULE_LOAD
+                | winapi_event_kind::MODULE_UNLOAD
         )
     {
         return Ok(None);
@@ -104,6 +165,7 @@ pub fn decode_winapi_event(
     Ok(Some(WinApiEvent {
         api: WinApiId::from_raw(read_u16(&event.payload, 4)),
         related_api: WinApiId::from_raw(read_u16(&event.payload, 6)),
+        domain: WinApiDomain::from_raw(read_u16(&event.payload, 36)),
         flags: read_u32(&event.payload, 8),
         raw_error: read_i32(&event.payload, 12),
         last_error: read_u32(&event.payload, 16),
@@ -135,6 +197,7 @@ pub(crate) fn encode_winapi_event(event: WinApiEvent) -> Vec<u8> {
     put_u32(&mut payload, 24, event.requested_bytes);
     put_u32(&mut payload, 28, event.completed_bytes);
     put_u32(&mut payload, 32, event.control_code);
+    put_u16(&mut payload, 36, event.domain.raw());
     put_u64(&mut payload, 40, event.native_sequence);
     put_u64(&mut payload, 48, event.correlation_id);
     put_u64(&mut payload, 56, event.qpc_begin);
@@ -144,6 +207,87 @@ pub(crate) fn encode_winapi_event(event: WinApiEvent) -> Vec<u8> {
     put_u64(&mut payload, 88, event.overlapped);
     put_u64(&mut payload, 96, event.auxiliary);
     payload
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WinApiCoverage {
+    pub source: u16,
+    pub classification: u16,
+    pub domain: WinApiDomain,
+    pub reason: u16,
+    pub api: WinApiId,
+    pub flags: u16,
+    pub qpc: u64,
+    pub product_module_base: u64,
+    pub resolved_address: u64,
+    pub replacement_address: u64,
+    pub product_module_name_id: u64,
+    pub imported_module_name_id: u64,
+    pub function_name_id: u64,
+}
+
+pub fn decode_winapi_coverage(
+    event: &EventRecord,
+) -> Result<Option<WinApiCoverage>, WinApiCoverageCodecError> {
+    if event.header.provider_id != provider::WINAPI
+        || event.header.event_kind != winapi_event_kind::COVERAGE
+    {
+        return Ok(None);
+    }
+    validate_coverage_payload(&event.payload)?;
+    Ok(Some(WinApiCoverage {
+        source: read_u16(&event.payload, 4),
+        classification: read_u16(&event.payload, 6),
+        domain: WinApiDomain::from_raw(read_u16(&event.payload, 8)),
+        reason: read_u16(&event.payload, 10),
+        api: WinApiId::from_raw(read_u16(&event.payload, 12)),
+        flags: read_u16(&event.payload, 14),
+        qpc: read_u64(&event.payload, 16),
+        product_module_base: read_u64(&event.payload, 24),
+        resolved_address: read_u64(&event.payload, 32),
+        replacement_address: read_u64(&event.payload, 40),
+        product_module_name_id: read_u64(&event.payload, 48),
+        imported_module_name_id: read_u64(&event.payload, 56),
+        function_name_id: read_u64(&event.payload, 64),
+    }))
+}
+
+pub(crate) fn encode_winapi_coverage(coverage: WinApiCoverage) -> Vec<u8> {
+    let mut payload = vec![0; WINAPI_COVERAGE_PAYLOAD_BYTES];
+    put_u16(&mut payload, 0, WINAPI_COVERAGE_PAYLOAD_VERSION);
+    put_u16(&mut payload, 2, WINAPI_COVERAGE_PAYLOAD_BYTES as u16);
+    put_u16(&mut payload, 4, coverage.source);
+    put_u16(&mut payload, 6, coverage.classification);
+    put_u16(&mut payload, 8, coverage.domain.raw());
+    put_u16(&mut payload, 10, coverage.reason);
+    put_u16(&mut payload, 12, coverage.api.raw());
+    put_u16(&mut payload, 14, coverage.flags);
+    put_u64(&mut payload, 16, coverage.qpc);
+    put_u64(&mut payload, 24, coverage.product_module_base);
+    put_u64(&mut payload, 32, coverage.resolved_address);
+    put_u64(&mut payload, 40, coverage.replacement_address);
+    put_u64(&mut payload, 48, coverage.product_module_name_id);
+    put_u64(&mut payload, 56, coverage.imported_module_name_id);
+    put_u64(&mut payload, 64, coverage.function_name_id);
+    payload
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum WinApiCoverageCodecError {
+    #[error(
+        "YDDR WinAPI coverage payload is truncated: available={available}, required={required}"
+    )]
+    Truncated { available: usize, required: usize },
+    #[error("unsupported YDDR WinAPI coverage payload version: {0}")]
+    UnsupportedVersion(u16),
+    #[error(
+        "invalid YDDR WinAPI coverage payload struct size: declared={declared}, minimum={minimum}, available={available}"
+    )]
+    InvalidStructSize {
+        declared: usize,
+        minimum: usize,
+        available: usize,
+    },
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -184,6 +328,28 @@ fn validate_payload(payload: &[u8]) -> Result<(), WinApiEventCodecError> {
     Ok(())
 }
 
+fn validate_coverage_payload(payload: &[u8]) -> Result<(), WinApiCoverageCodecError> {
+    if payload.len() < 4 {
+        return Err(WinApiCoverageCodecError::Truncated {
+            available: payload.len(),
+            required: 4,
+        });
+    }
+    let version = read_u16(payload, 0);
+    if version != WINAPI_COVERAGE_PAYLOAD_VERSION {
+        return Err(WinApiCoverageCodecError::UnsupportedVersion(version));
+    }
+    let declared = read_u16(payload, 2) as usize;
+    if declared < WINAPI_COVERAGE_PAYLOAD_BYTES || declared > payload.len() {
+        return Err(WinApiCoverageCodecError::InvalidStructSize {
+            declared,
+            minimum: WINAPI_COVERAGE_PAYLOAD_BYTES,
+            available: payload.len(),
+        });
+    }
+    Ok(())
+}
+
 fn put_u16(payload: &mut [u8], offset: usize, value: u16) {
     payload[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
@@ -218,9 +384,13 @@ fn read_u64(payload: &[u8], offset: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::WinApiCoverage;
+    use super::WinApiDomain;
     use super::WinApiEvent;
     use super::WinApiId;
+    use super::decode_winapi_coverage;
     use super::decode_winapi_event;
+    use super::encode_winapi_coverage;
     use super::encode_winapi_event;
     use super::winapi_event_kind;
     use crate::EventHeader;
@@ -232,6 +402,7 @@ mod tests {
         let expected = WinApiEvent {
             api: WinApiId::WSA_RECV,
             related_api: WinApiId::WSA_GET_OVERLAPPED_RESULT,
+            domain: WinApiDomain::NETWORK,
             flags: 7,
             native_sequence: 8,
             correlation_id: 9,
@@ -264,5 +435,37 @@ mod tests {
         let event = EventRecord::new(EventHeader::new(provider::WINAPI, u16::MAX), Vec::new())
             .expect("unknown WinAPI event");
         assert_eq!(decode_winapi_event(&event).expect("skip unknown"), None);
+    }
+
+    #[test]
+    fn winapi_coverage_payload_round_trips_names_and_classification_ids() {
+        let expected = WinApiCoverage {
+            source: 2,
+            classification: 1,
+            domain: WinApiDomain::NETWORK,
+            reason: 2,
+            api: WinApiId::RECV,
+            flags: 3,
+            qpc: 4,
+            product_module_base: 5,
+            resolved_address: 6,
+            replacement_address: 7,
+            product_module_name_id: 8,
+            imported_module_name_id: 9,
+            function_name_id: 10,
+        };
+        let event = EventRecord::new(
+            EventHeader::new(provider::WINAPI, winapi_event_kind::COVERAGE),
+            encode_winapi_coverage(expected),
+        )
+        .expect("WinAPI coverage event");
+        assert_eq!(
+            decode_winapi_coverage(&event).expect("decode WinAPI coverage"),
+            Some(expected)
+        );
+        assert_eq!(
+            super::decode_winapi_event(&event).expect("skip coverage as API event"),
+            None
+        );
     }
 }
