@@ -571,7 +571,7 @@ fn provider_final_events_survive_normal_event_capacity() {
 }
 
 #[test]
-fn conflicting_dictionary_ids_fail_the_collector_without_complete_marker() {
+fn conflicting_dictionary_ids_across_kinds_fail_the_collector_without_complete_marker() {
     let root = TestRoot::new("dictionary-conflict");
     let hub = Arc::new(DiagnosticHub::new());
     let manager = isolated_manager(&root, Vec::new(), Arc::clone(&hub), Duration::from_secs(1));
@@ -586,7 +586,7 @@ fn conflicting_dictionary_ids_fail_the_collector_without_complete_marker() {
     assert!(matches!(
         hub.record_dictionary(
             EventPriority::Normal,
-            DictionaryRecord::public_string(1, "different").expect("second dictionary")
+            DictionaryRecord::stack(1, &[0x1234]).expect("second dictionary")
         ),
         RecordOutcome::Queued { .. }
     ));

@@ -5,6 +5,22 @@ use crate::RecorderStatistics;
 
 pub type RecorderMetricsSnapshot = RecorderStatistics;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecorderRuntimeSnapshot {
+    pub statistics: RecorderMetricsSnapshot,
+    pub normal_depth: u64,
+    pub normal_capacity: u64,
+    pub critical_depth: u64,
+    pub critical_capacity: u64,
+    pub collector_batch_bytes: u64,
+    pub event_bytes_written: u64,
+    pub dictionary_bytes_written: u64,
+    pub event_file_count: u64,
+    pub final_event_budget_remaining: u64,
+    pub event_capacity_reached: bool,
+    pub collector_failed: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct RecorderMetrics {
     normal_enqueued: AtomicU64,
@@ -19,6 +35,10 @@ pub(crate) struct RecorderMetrics {
     dictionary_dropped_capacity: AtomicU64,
     normal_max_depth: AtomicU64,
     critical_max_depth: AtomicU64,
+    collector_batch_bytes: AtomicU64,
+    event_bytes_written: AtomicU64,
+    dictionary_bytes_written: AtomicU64,
+    event_file_count: AtomicU64,
 }
 
 impl RecorderMetrics {
@@ -82,6 +102,32 @@ impl RecorderMetrics {
             normal_max_depth: self.normal_max_depth.load(Ordering::Relaxed),
             critical_max_depth: self.critical_max_depth.load(Ordering::Relaxed),
         }
+    }
+
+    pub(crate) fn update_collector(
+        &self,
+        batch_bytes: u64,
+        event_bytes_written: u64,
+        dictionary_bytes_written: u64,
+        event_file_count: u64,
+    ) {
+        self.collector_batch_bytes
+            .store(batch_bytes, Ordering::Relaxed);
+        self.event_bytes_written
+            .store(event_bytes_written, Ordering::Relaxed);
+        self.dictionary_bytes_written
+            .store(dictionary_bytes_written, Ordering::Relaxed);
+        self.event_file_count
+            .store(event_file_count, Ordering::Relaxed);
+    }
+
+    pub(crate) fn collector_snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.collector_batch_bytes.load(Ordering::Relaxed),
+            self.event_bytes_written.load(Ordering::Relaxed),
+            self.dictionary_bytes_written.load(Ordering::Relaxed),
+            self.event_file_count.load(Ordering::Relaxed),
+        )
     }
 }
 

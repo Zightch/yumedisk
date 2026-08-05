@@ -2,6 +2,8 @@ use std::path::Path;
 
 use yddr::DiagnosticProviderState;
 use yddr::DiagnosticState;
+use yddr::ProcessObserverState;
+use yddr::ProcessObserverStatus;
 use yddr::WinApiObserverState;
 use yddr::WinApiObserverStatus;
 
@@ -57,6 +59,7 @@ pub(super) fn render(snapshot: &DiagnosticSnapshot) -> Vec<String> {
             recorder.critical_max_depth
         ));
     }
+    lines.push(render_process_status(&snapshot.process_status));
     match &snapshot.winapi_status {
         Ok(Some(native)) => lines.push(render_winapi_status(native)),
         Ok(None) => lines.push("diag_winapi state=not_loaded".to_string()),
@@ -73,6 +76,28 @@ pub(super) fn render(snapshot: &DiagnosticSnapshot) -> Vec<String> {
         ));
     }
     lines
+}
+
+fn render_process_status(status: &ProcessObserverStatus) -> String {
+    format!(
+        "diag_process state={} generation={} samples_collected={} samples_emitted={} samples_unchanged={} sample_failures={} module_loads={} module_unloads={} active_modules={} module_failures={} last_system_error={} last_error={}",
+        process_state_name(status.state),
+        status.generation,
+        status.samples_collected,
+        status.samples_emitted,
+        status.samples_unchanged,
+        status.sample_failures,
+        status.module_loads,
+        status.module_unloads,
+        status.active_modules,
+        status.module_failures,
+        status.last_system_error,
+        status
+            .last_error
+            .as_deref()
+            .map(quote_text)
+            .unwrap_or_else(|| "none".to_string())
+    )
 }
 
 fn render_winapi_status(status: &WinApiObserverStatus) -> String {
@@ -126,6 +151,17 @@ fn provider_state_name(state: DiagnosticProviderState) -> &'static str {
     }
 }
 
+fn process_state_name(state: ProcessObserverState) -> &'static str {
+    match state {
+        ProcessObserverState::Stopped => "stopped",
+        ProcessObserverState::Starting => "starting",
+        ProcessObserverState::Running => "running",
+        ProcessObserverState::Stopping => "stopping",
+        ProcessObserverState::Failed => "failed",
+        ProcessObserverState::Shutdown => "shutdown",
+    }
+}
+
 fn winapi_state_name(state: WinApiObserverState) -> String {
     match state {
         WinApiObserverState::Uninitialized => "uninitialized".to_string(),
@@ -168,6 +204,8 @@ mod tests {
     use yddr::DiagnosticProviderStatus;
     use yddr::DiagnosticState;
     use yddr::DiagnosticStatus;
+    use yddr::ProcessObserverState;
+    use yddr::ProcessObserverStatus;
 
     use super::super::DiagnosticSnapshot;
     use super::render;
@@ -190,6 +228,20 @@ mod tests {
             },
             log_root: PathBuf::from("C:\\Users\\0\\.yumedisk\\log"),
             winapi_dll: PathBuf::from("C:\\probe \"quoted\"\\yddr-winapi.dll"),
+            process_status: ProcessObserverStatus {
+                state: ProcessObserverState::Stopped,
+                generation: 0,
+                samples_collected: 0,
+                samples_emitted: 0,
+                samples_unchanged: 0,
+                sample_failures: 0,
+                module_loads: 0,
+                module_unloads: 0,
+                active_modules: 0,
+                module_failures: 0,
+                last_system_error: 0,
+                last_error: None,
+            },
             winapi_status: Ok(None),
         };
 
@@ -197,6 +249,7 @@ mod tests {
         assert!(lines[0].contains("state=stopped"));
         assert!(lines[1].contains("state=unavailable"));
         assert!(lines[2].contains("\\\"quoted\\\""));
-        assert_eq!(lines[3], "diag_winapi state=not_loaded");
+        assert!(lines[3].starts_with("diag_process state=stopped"));
+        assert_eq!(lines[4], "diag_winapi state=not_loaded");
     }
 }

@@ -289,6 +289,24 @@ fn incident_snapshot_and_abandoned_span_keep_causal_identity() {
         .expect("incident event");
     assert_eq!(incident_event.header.incident_id, incident.incident_id());
     assert_eq!(incident_event.header.result_code, 997);
+    #[cfg(windows)]
+    {
+        assert_ne!(abandoned_end.0.header.stack_id, 0);
+        assert_ne!(incident_event.header.stack_id, 0);
+        for stack_id in [
+            abandoned_end.0.header.stack_id,
+            incident_event.header.stack_id,
+        ] {
+            assert!(
+                readback
+                    .dictionary
+                    .records
+                    .iter()
+                    .any(|record| record.id() == stack_id && record.stack_frames().is_some()),
+                "stack dictionary {stack_id}"
+            );
+        }
+    }
     let snapshot_event = events
         .iter()
         .find(|event| event.header.event_kind == product_event_kind::SNAPSHOT)

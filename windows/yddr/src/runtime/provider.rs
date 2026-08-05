@@ -9,6 +9,7 @@ use super::DiagnosticSessionHandle;
 use super::DiagnosticSessionInfo;
 use super::EventPriority;
 use super::RecordOutcome;
+use super::RecorderRuntimeSnapshot;
 use super::SessionRecorder;
 use crate::DictionaryRecord;
 use crate::EventRecord;
@@ -57,6 +58,14 @@ impl ProviderSession {
         record: DictionaryRecord,
     ) -> RecordOutcome {
         self.recorder.record_dictionary(priority, record)
+    }
+
+    pub fn next_dictionary_id(&self) -> u64 {
+        self.recorder.reserve_dictionary_id()
+    }
+
+    pub fn recorder_runtime(&self) -> RecorderRuntimeSnapshot {
+        self.recorder.runtime_metrics()
     }
 }
 

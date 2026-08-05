@@ -37,7 +37,9 @@
 
 - `yddr`
   - 通用诊断 schema、动态 session、产品运行时事件、有界日志 store 和停止阶段元数据保留区
-  - provider 生命周期、WinAPI 覆盖报告与可恢复日志读取
+  - 进程资源与 recorder 自观测、协作式 allocation sampling，以及不挂起业务线程的事件栈采集
+  - 模块 load/unload、隐私化 build/PDB identity、统一 stack/module 字典和离线 module/RVA/符号解析
+  - provider 有界生命周期、WinAPI 覆盖报告与可恢复日志读取
 - `yddr-winapi.dll`
   - 同进程 Windows API observer
   - 分域非阻塞 hook、调用栈、pending/completion correlation 和可审计 import/dynamic coverage registry

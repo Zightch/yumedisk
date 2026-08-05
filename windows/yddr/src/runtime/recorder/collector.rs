@@ -267,13 +267,13 @@ struct Collector {
     config: RecorderConfig,
     event_batch: Vec<EventRecord>,
     event_batch_bytes: usize,
-    dictionaries: HashMap<(u16, u64), crate::DictionaryRecord>,
+    dictionaries: HashMap<u64, crate::DictionaryRecord>,
     capacity_event_written: bool,
 }
 
 impl Collector {
     fn new(store: SessionStore, recorder: Arc<SessionRecorder>, config: RecorderConfig) -> Self {
-        Self {
+        let collector = Self {
             store,
             recorder,
             event_batch: Vec::with_capacity(config.max_batch_events()),
@@ -281,7 +281,9 @@ impl Collector {
             dictionaries: HashMap::new(),
             capacity_event_written: false,
             config,
-        }
+        };
+        collector.publish_runtime_metrics();
+        collector
     }
 
     fn accept(&mut self, queued: QueuedRecord) -> Result<(), String> {
@@ -315,6 +317,7 @@ impl Collector {
         }
         self.event_batch_bytes = self.event_batch_bytes.saturating_add(event_bytes);
         self.event_batch.push(event);
+        self.publish_runtime_metrics();
         if self.event_batch.len() >= self.config.max_batch_events()
             || self.event_batch_bytes >= self.config.max_batch_bytes()
         {
@@ -325,7 +328,7 @@ impl Collector {
 
     fn accept_final_event(&mut self, event: EventRecord) -> Result<(), String> {
         self.flush_events()?;
-        match self
+        let outcome = match self
             .store
             .write_events(&[event], StoreWriteMode::FinalReserve)
             .map_err(|error| error.to_string())?
@@ -334,17 +337,20 @@ impl Collector {
             StoreWriteOutcome::CapacityReached => {
                 Err("reserved final event capacity was exhausted".to_string())
             }
-        }
+        };
+        self.publish_runtime_metrics();
+        outcome
     }
 
     fn accept_dictionary(&mut self, record: crate::DictionaryRecord) -> Result<(), String> {
-        let key = (record.kind(), record.id());
+        let key = record.id();
         if let Some(existing) = self.dictionaries.get(&key) {
             if existing == &record {
                 return Ok(());
             }
             return Err(format!(
-                "dictionary id conflict: kind={}, id={}",
+                "dictionary id conflict: existing_kind={}, new_kind={}, id={}",
+                existing.kind(),
                 record.kind(),
                 record.id()
             ));
@@ -364,6 +370,7 @@ impl Collector {
             }
             StoreWriteOutcome::CapacityReached => self.recorder.drop_dictionary_for_capacity(),
         }
+        self.publish_runtime_metrics();
         Ok(())
     }
 
@@ -376,6 +383,7 @@ impl Collector {
                 .drop_queued_for_capacity(self.event_batch.len());
             self.event_batch.clear();
             self.event_batch_bytes = 0;
+            self.publish_runtime_metrics();
             return Ok(());
         }
 
@@ -394,7 +402,18 @@ impl Collector {
         }
         self.event_batch.clear();
         self.event_batch_bytes = 0;
+        self.publish_runtime_metrics();
         Ok(())
+    }
+
+    fn publish_runtime_metrics(&self) {
+        let (event_bytes, dictionary_bytes, event_files) = self.store.runtime_progress();
+        self.recorder.update_collector_metrics(
+            self.event_batch_bytes as u64,
+            event_bytes,
+            dictionary_bytes,
+            event_files,
+        );
     }
 
     fn write_capacity_event(&mut self) -> Result<(), String> {

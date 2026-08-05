@@ -50,9 +50,7 @@ impl BridgeState {
         *current = Some(BridgeSession {
             session,
             stacks: HashMap::new(),
-            next_stack_id: 1,
             strings: HashMap::new(),
-            next_string_id: 1,
         });
         Ok(())
     }
@@ -89,9 +87,7 @@ impl BridgeState {
 struct BridgeSession {
     session: ProviderSession,
     stacks: HashMap<Vec<u64>, u64>,
-    next_stack_id: u64,
     strings: HashMap<String, u64>,
-    next_string_id: u64,
 }
 
 impl BridgeSession {
@@ -189,8 +185,7 @@ impl BridgeSession {
         if let Some(id) = self.stacks.get(&frames) {
             return *id;
         }
-        let id = self.next_stack_id;
-        self.next_stack_id = self.next_stack_id.saturating_add(1).max(1);
+        let id = self.session.next_dictionary_id();
         let dictionary = match DictionaryRecord::stack(id, &frames) {
             Ok(dictionary) => dictionary,
             Err(_) => return 0,
@@ -212,8 +207,7 @@ impl BridgeSession {
         if let Some(id) = self.strings.get(&value) {
             return *id;
         }
-        let id = self.next_string_id;
-        self.next_string_id = self.next_string_id.saturating_add(1).max(1);
+        let id = self.session.next_dictionary_id();
         let dictionary = match DictionaryRecord::public_string(id, value.clone()) {
             Ok(dictionary) => dictionary,
             Err(_) => return 0,

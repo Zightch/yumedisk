@@ -10,6 +10,7 @@ use crossbeam_channel::TrySendError;
 use super::RecorderConfig;
 use super::config::CAPACITY_MARKER_RESERVE_BYTES;
 use super::metrics::RecorderMetrics;
+use super::metrics::RecorderRuntimeSnapshot;
 use crate::DictionaryRecord;
 use crate::EVENT_SCHEMA_MAJOR;
 use crate::EVENT_SCHEMA_MINOR;
@@ -68,6 +69,7 @@ pub(crate) struct SessionRecorder {
     final_event_budget_remaining: AtomicU64,
     collector_failed: AtomicBool,
     next_sequence: AtomicU64,
+    next_dictionary_id: AtomicU64,
     metrics: RecorderMetrics,
 }
 
@@ -91,6 +93,7 @@ pub(crate) fn create_recorder(
             final_event_budget_remaining: AtomicU64::new(final_event_budget),
             collector_failed: AtomicBool::new(false),
             next_sequence: AtomicU64::new(1),
+            next_dictionary_id: AtomicU64::new(1),
             metrics: RecorderMetrics::default(),
         }),
         RecorderReceivers {
@@ -237,6 +240,15 @@ impl SessionRecorder {
         self.next_sequence.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub(crate) fn reserve_dictionary_id(&self) -> u64 {
+        loop {
+            let id = self.next_dictionary_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
     pub(crate) fn close(&self) {
         self.accepting.store(false, Ordering::Release);
     }
@@ -260,6 +272,44 @@ impl SessionRecorder {
 
     pub(crate) fn metrics(&self) -> super::RecorderMetricsSnapshot {
         self.metrics.snapshot()
+    }
+
+    pub(crate) fn runtime_metrics(&self) -> RecorderRuntimeSnapshot {
+        let (
+            collector_batch_bytes,
+            event_bytes_written,
+            dictionary_bytes_written,
+            event_file_count,
+        ) = self.metrics.collector_snapshot();
+        RecorderRuntimeSnapshot {
+            statistics: self.metrics.snapshot(),
+            normal_depth: self.normal.len() as u64,
+            normal_capacity: self.normal.capacity().unwrap_or(0) as u64,
+            critical_depth: self.critical.len() as u64,
+            critical_capacity: self.critical.capacity().unwrap_or(0) as u64,
+            collector_batch_bytes,
+            event_bytes_written,
+            dictionary_bytes_written,
+            event_file_count,
+            final_event_budget_remaining: self.final_event_budget_remaining.load(Ordering::Acquire),
+            event_capacity_reached: self.event_capacity_reached.load(Ordering::Acquire),
+            collector_failed: self.collector_failed.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn update_collector_metrics(
+        &self,
+        batch_bytes: u64,
+        event_bytes_written: u64,
+        dictionary_bytes_written: u64,
+        event_file_count: u64,
+    ) {
+        self.metrics.update_collector(
+            batch_bytes,
+            event_bytes_written,
+            dictionary_bytes_written,
+            event_file_count,
+        );
     }
 
     fn preflight_common(&self) -> Option<RecordOutcome> {

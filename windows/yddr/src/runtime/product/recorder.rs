@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use super::DiagnosticContext;
 use super::ProductSpan;
+use super::stack::ProductStackRegistry;
 use crate::CounterEvent;
 use crate::DiagnosticHub;
 use crate::EventPriority;
@@ -34,11 +35,15 @@ static PROCESS_PRODUCT_RECORDER: LazyLock<ProductRecorder> =
 #[derive(Clone)]
 pub struct ProductRecorder {
     hub: Arc<DiagnosticHub>,
+    stacks: Arc<ProductStackRegistry>,
 }
 
 impl ProductRecorder {
     pub(crate) fn new(hub: Arc<DiagnosticHub>) -> Self {
-        Self { hub }
+        Self {
+            hub,
+            stacks: Arc::new(ProductStackRegistry::default()),
+        }
     }
 
     pub fn new_operation_context(&self) -> DiagnosticContext {
@@ -70,6 +75,23 @@ impl ProductRecorder {
             context,
             product_event_kind::INSTANT,
             RecordMetadata::with_result(result_code),
+            || encode_instant(point),
+        )
+        .outcome
+    }
+
+    pub fn instant_with_stack(
+        &self,
+        priority: EventPriority,
+        context: DiagnosticContext,
+        point: RuntimePoint,
+        result_code: i64,
+    ) -> RecordOutcome {
+        self.record(
+            priority,
+            context,
+            product_event_kind::INSTANT,
+            RecordMetadata::with_stack(result_code),
             || encode_instant(point),
         )
         .outcome
@@ -127,7 +149,7 @@ impl ProductRecorder {
             EventPriority::Critical,
             context,
             product_event_kind::INCIDENT,
-            RecordMetadata::with_result(result_code),
+            RecordMetadata::with_stack(result_code),
             || encode_incident(event),
         );
         let context = match admission.generation {
@@ -209,6 +231,9 @@ impl ProductRecorder {
             started_ticks => monotonic_ticks.saturating_sub(started_ticks),
         };
         header.result_code = metadata.result_code;
+        if metadata.should_capture_stack(header.duration_ticks, lease.info().clock.frequency_hz) {
+            header.stack_id = self.stacks.capture_and_record(&lease, priority);
+        }
         let event = EventRecord::new(header, encode_payload())
             .expect("bounded YDDR product payload must fit the event envelope");
         let outcome = lease.record_event(priority, event);
@@ -277,6 +302,9 @@ pub fn product_recorder() -> &'static ProductRecorder {
 pub(super) struct RecordMetadata {
     duration_start_ticks: u64,
     result_code: i64,
+    capture_stack: bool,
+    capture_stack_on_failure: bool,
+    capture_stack_on_slow: bool,
 }
 
 impl RecordMetadata {
@@ -284,14 +312,43 @@ impl RecordMetadata {
         Self {
             duration_start_ticks: 0,
             result_code,
+            capture_stack: false,
+            capture_stack_on_failure: true,
+            capture_stack_on_slow: false,
         }
     }
 
-    pub(super) const fn span_end(started_ticks: u64, result_code: i64) -> Self {
+    const fn with_stack(result_code: i64) -> Self {
+        Self {
+            duration_start_ticks: 0,
+            result_code,
+            capture_stack: true,
+            capture_stack_on_failure: false,
+            capture_stack_on_slow: false,
+        }
+    }
+
+    pub(super) const fn span_end(
+        started_ticks: u64,
+        result_code: i64,
+        capture_stack: bool,
+    ) -> Self {
         Self {
             duration_start_ticks: started_ticks,
             result_code,
+            capture_stack,
+            capture_stack_on_failure: true,
+            capture_stack_on_slow: true,
         }
+    }
+
+    fn should_capture_stack(self, duration_ticks: u64, frequency_hz: u64) -> bool {
+        const SLOW_STACK_MILLISECONDS: u64 = 250;
+        self.capture_stack
+            || (self.capture_stack_on_failure && self.result_code != 0)
+            || (self.capture_stack_on_slow
+                && frequency_hz != 0
+                && duration_ticks >= frequency_hz.saturating_mul(SLOW_STACK_MILLISECONDS) / 1_000)
     }
 }
 
@@ -309,5 +366,21 @@ impl RecordAdmission {
             generation: 0,
             monotonic_ticks: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RecordMetadata;
+
+    #[test]
+    fn stack_policy_covers_failures_explicit_points_and_slow_spans() {
+        let frequency = 10_000_000;
+        assert!(RecordMetadata::with_result(997).should_capture_stack(0, frequency));
+        assert!(RecordMetadata::with_stack(0).should_capture_stack(0, frequency));
+        let slow = RecordMetadata::span_end(1, 0, false);
+        assert!(!slow.should_capture_stack(2_499_999, frequency));
+        assert!(slow.should_capture_stack(2_500_000, frequency));
+        assert!(RecordMetadata::span_end(1, 0, true).should_capture_stack(0, frequency));
     }
 }

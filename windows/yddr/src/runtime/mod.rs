@@ -35,11 +35,13 @@ pub use recorder::EventPriority;
 pub use recorder::RecordOutcome;
 pub use recorder::RecorderConfig;
 pub use recorder::RecorderMetricsSnapshot;
+pub use recorder::RecorderRuntimeSnapshot;
 pub use session::DiagnosticSessionHandle;
 pub use session::DiagnosticSessionInfo;
 pub use session::DiagnosticSessionLease;
 
 pub(crate) use hub::process_hub_arc;
+pub(crate) use metadata::current_monotonic_ticks;
 pub(crate) use recorder::CollectorFinalization;
 pub(crate) use recorder::CollectorHandle;
 pub(crate) use recorder::CollectorStopError;

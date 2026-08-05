@@ -1,6 +1,7 @@
 mod context;
 mod recorder;
 mod span;
+mod stack;
 
 pub use context::DiagnosticContext;
 pub use recorder::ProductRecorder;

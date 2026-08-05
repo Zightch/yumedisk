@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::io::Write;
@@ -10,18 +11,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use yddr::DiagnosticManagerConfig;
 use yddr::DiagnosticProvider;
+use yddr::ProcessEvent;
+use yddr::ProcessObserver;
+use yddr::ProcessObserverConfig;
 use yddr::RecorderConfig;
 use yddr::SessionStoreLimits;
+use yddr::StackReport;
 use yddr::WinApiCoverageReport;
 use yddr::WinApiDomain;
 use yddr::WinApiId;
 use yddr::WinApiObserver;
 use yddr::WinApiObserverState;
+use yddr::decode_process_event;
 use yddr::decode_winapi_event;
 use yddr::install_process_session_manager;
 use yddr::read_session;
@@ -61,7 +68,17 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
         observer.status().expect("initial native status").state,
         WinApiObserverState::Initialized
     );
-    let provider: Arc<dyn DiagnosticProvider> = observer.clone();
+    let process = Arc::new(
+        ProcessObserver::new(
+            ProcessObserverConfig::new(
+                Duration::from_millis(20),
+                Duration::from_millis(40),
+                Duration::from_millis(100),
+            )
+            .expect("process observer config"),
+        )
+        .expect("process observer"),
+    );
     let recorder = RecorderConfig::default()
         .with_batch_limits(64, 64 * 1024)
         .with_store_limits(SessionStoreLimits::new(
@@ -73,7 +90,10 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
         ));
     let manager = install_process_session_manager(
         DiagnosticManagerConfig::new(&root, "winapi-native-probe").with_recorder_config(recorder),
-        vec![provider],
+        vec![
+            process as Arc<dyn DiagnosticProvider>,
+            observer.clone() as Arc<dyn DiagnosticProvider>,
+        ],
     )
     .expect("install process diagnostic manager");
     let info = manager
@@ -161,6 +181,47 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
             .any(|record| record.kind() == 3),
         "failed socket call did not persist its stack dictionary"
     );
+    assert!(
+        readback
+            .event_files
+            .iter()
+            .flat_map(|file| &file.events)
+            .any(|event| matches!(
+                decode_process_event(event),
+                Ok(Some(ProcessEvent::ResourceSample(_)))
+            ))
+    );
+    let process_thread_ids: HashSet<_> = readback
+        .event_files
+        .iter()
+        .flat_map(|file| &file.events)
+        .filter(|event| matches!(decode_process_event(event), Ok(Some(_))))
+        .map(|event| event.header.thread_id)
+        .collect();
+    assert!(
+        process_thread_ids.iter().all(|thread_id| *thread_id != 0),
+        "process provider events must carry the sampler thread id"
+    );
+    assert!(
+        readback
+            .event_files
+            .iter()
+            .flat_map(|file| &file.events)
+            .filter(|event| decode_winapi_event(event).is_ok_and(|decoded| decoded.is_some()))
+            .all(|event| !process_thread_ids.contains(&event.header.thread_id)),
+        "the WinAPI observer recursively recorded the diagnostic sampler thread"
+    );
+    let stacks =
+        StackReport::from_session(&readback).expect("resolve native stack/module timeline");
+    assert!(stacks.issues.is_empty(), "{:?}", stacks.issues);
+    assert!(!stacks.modules.is_empty());
+    assert!(!stacks.module_intervals.is_empty());
+    assert!(stacks.event_stacks.iter().any(|stack| {
+        stack
+            .frames
+            .iter()
+            .any(|frame| frame.module_id.is_some() && frame.relative_virtual_address.is_some())
+    }));
 
     fs::remove_dir_all(root).expect("remove integrated probe directory");
 }

@@ -14,6 +14,8 @@ use yddr::DiagnosticSessionManager;
 use yddr::DiagnosticState;
 use yddr::DiagnosticStatus;
 use yddr::EventPriority;
+use yddr::ProcessObserver;
+use yddr::ProcessObserverStatus;
 use yddr::RuntimePoint;
 use yddr::WinApiObserverStatus;
 use yddr::install_process_session_manager;
@@ -28,6 +30,7 @@ static DIAGNOSTICS: OnceLock<DiagnosticsRuntime> = OnceLock::new();
 
 struct DiagnosticsRuntime {
     manager: &'static DiagnosticSessionManager,
+    process: Arc<ProcessObserver>,
     winapi: Arc<WinApiSidecarProvider>,
     log_root: PathBuf,
 }
@@ -36,6 +39,7 @@ pub(crate) struct DiagnosticSnapshot {
     pub(crate) status: DiagnosticStatus,
     pub(crate) log_root: PathBuf,
     pub(crate) winapi_dll: PathBuf,
+    pub(crate) process_status: ProcessObserverStatus,
     pub(crate) winapi_status: Result<Option<WinApiObserverStatus>, String>,
 }
 
@@ -52,7 +56,11 @@ pub(crate) fn install() -> Result<(), String> {
     let winapi = Arc::new(WinApiSidecarProvider::new(
         executable_directory.join(WINAPI_DLL_NAME),
     ));
-    let providers = vec![Arc::clone(&winapi) as Arc<dyn DiagnosticProvider>];
+    let process = Arc::new(ProcessObserver::default());
+    let providers = vec![
+        Arc::clone(&process) as Arc<dyn DiagnosticProvider>,
+        Arc::clone(&winapi) as Arc<dyn DiagnosticProvider>,
+    ];
     let manager = install_process_session_manager(
         DiagnosticManagerConfig::new(&log_root, "rust-cli"),
         providers,
@@ -61,6 +69,7 @@ pub(crate) fn install() -> Result<(), String> {
     DIAGNOSTICS
         .set(DiagnosticsRuntime {
             manager,
+            process,
             winapi,
             log_root,
         })
@@ -121,6 +130,7 @@ fn snapshot_lines(runtime: &DiagnosticsRuntime) -> Result<Vec<String>, String> {
         status: runtime.manager.status(),
         log_root: runtime.log_root.clone(),
         winapi_dll: runtime.winapi.path().to_path_buf(),
+        process_status: runtime.process.status(),
         winapi_status: runtime.winapi.native_status(),
     };
     Ok(report::render(&snapshot))
@@ -129,10 +139,11 @@ fn snapshot_lines(runtime: &DiagnosticsRuntime) -> Result<Vec<String>, String> {
 fn record_session_action(action: u16) {
     let recorder = product_recorder();
     let context = recorder.new_operation_context();
-    let _ = recorder.instant(
+    let _ = recorder.instant_with_stack(
         EventPriority::Critical,
         context,
         RuntimePoint::new(runtime_boundary::SESSION_LIFECYCLE, action),
+        0,
     );
 }
 

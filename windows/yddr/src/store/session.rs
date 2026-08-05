@@ -164,6 +164,14 @@ impl SessionStore {
         &self.directory
     }
 
+    pub(crate) fn runtime_progress(&self) -> (u64, u64, u64) {
+        (
+            self.event_bytes_written,
+            self.dictionary_writer.bytes_written(),
+            self.manifest.event_files.len() as u64,
+        )
+    }
+
     pub fn write_events(
         &mut self,
         events: &[EventRecord],

@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use super::EventPriority;
 use super::RecordOutcome;
+use super::RecorderRuntimeSnapshot;
 use super::SessionRecorder;
 use super::metadata::SessionMetadata;
 use crate::ClockCalibration;
@@ -222,6 +223,14 @@ impl DiagnosticSessionLease {
         record: DictionaryRecord,
     ) -> RecordOutcome {
         self.session.recorder.record_dictionary(priority, record)
+    }
+
+    pub fn next_dictionary_id(&self) -> u64 {
+        self.session.recorder.reserve_dictionary_id()
+    }
+
+    pub fn recorder_runtime(&self) -> RecorderRuntimeSnapshot {
+        self.session.recorder.runtime_metrics()
     }
 }
 

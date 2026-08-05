@@ -8,8 +8,12 @@ use thiserror::Error;
 use super::SessionId;
 
 pub const DICTIONARY_FILE_FORMAT_MAJOR: u16 = 1;
-pub const DICTIONARY_FILE_FORMAT_MINOR: u16 = 0;
+pub const DICTIONARY_FILE_FORMAT_MINOR: u16 = 1;
 pub const MAX_DICTIONARY_PAYLOAD_BYTES: usize = 64 * 1024;
+
+const LEGACY_MODULE_PAYLOAD_BYTES: usize = 80;
+const MODULE_PAYLOAD_VERSION: u16 = 1;
+const MODULE_PAYLOAD_BYTES: usize = 128;
 
 pub mod kind {
     pub const PUBLIC_STRING: u16 = 1;
@@ -67,12 +71,43 @@ impl DictionaryRecord {
     }
 
     pub fn module(id: u64, value: ModuleDictionaryValue) -> Result<Self, DictionaryCodecError> {
-        let mut payload = Vec::with_capacity(80);
-        payload.extend_from_slice(&value.base_address.to_le_bytes());
-        payload.extend_from_slice(&value.image_size.to_le_bytes());
-        payload.extend_from_slice(&value.path_hash);
-        payload.extend_from_slice(&value.build_id);
+        let mut payload = vec![0; MODULE_PAYLOAD_BYTES];
+        write_u16(&mut payload, 0, MODULE_PAYLOAD_VERSION);
+        write_u16(&mut payload, 2, MODULE_PAYLOAD_BYTES as u16);
+        write_u32(&mut payload, 4, value.flags);
+        write_u64(&mut payload, 8, value.base_address);
+        write_u64(&mut payload, 16, value.image_size);
+        write_u64(&mut payload, 24, value.image_name_id);
+        write_u64(&mut payload, 32, value.pdb_name_id);
+        payload[40..72].copy_from_slice(&value.path_hash);
+        payload[72..104].copy_from_slice(&value.build_id);
+        payload[104..120].copy_from_slice(&value.pdb_guid);
+        write_u32(&mut payload, 120, value.pdb_age);
         Self::new(kind::MODULE, id, payload)
+    }
+
+    pub fn public_string_value(&self) -> Option<&str> {
+        (self.kind == kind::PUBLIC_STRING)
+            .then(|| std::str::from_utf8(&self.payload).ok())
+            .flatten()
+    }
+
+    pub fn stack_frames(&self) -> Option<Vec<u64>> {
+        if self.kind != kind::STACK || !self.payload.len().is_multiple_of(8) {
+            return None;
+        }
+        Some(
+            self.payload
+                .chunks_exact(8)
+                .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("stack frame")))
+                .collect(),
+        )
+    }
+
+    pub fn module_value(&self) -> Option<ModuleDictionaryValue> {
+        (self.kind == kind::MODULE)
+            .then(|| decode_module_payload(&self.payload))
+            .flatten()
     }
 
     pub fn kind(&self) -> u16 {
@@ -122,10 +157,24 @@ impl DictionaryRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModuleDictionaryValue {
+    pub flags: u32,
     pub base_address: u64,
     pub image_size: u64,
+    pub image_name_id: u64,
+    pub pdb_name_id: u64,
     pub path_hash: [u8; 32],
     pub build_id: [u8; 32],
+    pub pdb_guid: [u8; 16],
+    pub pdb_age: u32,
+}
+
+pub mod module_flag {
+    pub const PATH_HASH: u32 = 1 << 0;
+    pub const BUILD_ID: u32 = 1 << 1;
+    pub const PDB_ID: u32 = 1 << 2;
+    pub const IMAGE_NAME: u32 = 1 << 3;
+    pub const PDB_NAME: u32 = 1 << 4;
+    pub const LEGACY_PAYLOAD: u32 = 1 << 31;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -289,7 +338,7 @@ fn validate_known_payload(kind: u16, payload: &[u8]) -> Result<(), DictionaryCod
         kind::PUBLIC_STRING => std::str::from_utf8(payload).is_ok(),
         kind::SENSITIVE_STRING_HASH => payload.len() == 32,
         kind::STACK => payload.len().is_multiple_of(8),
-        kind::MODULE => payload.len() == 80,
+        kind::MODULE => decode_module_payload(payload).is_some(),
         _ => true,
     };
     if valid {
@@ -300,6 +349,40 @@ fn validate_known_payload(kind: u16, payload: &[u8]) -> Result<(), DictionaryCod
             bytes: payload.len(),
         })
     }
+}
+
+fn decode_module_payload(payload: &[u8]) -> Option<ModuleDictionaryValue> {
+    if payload.len() == LEGACY_MODULE_PAYLOAD_BYTES {
+        return Some(ModuleDictionaryValue {
+            flags: module_flag::PATH_HASH | module_flag::BUILD_ID | module_flag::LEGACY_PAYLOAD,
+            base_address: read_u64(payload, 0),
+            image_size: read_u64(payload, 8),
+            image_name_id: 0,
+            pdb_name_id: 0,
+            path_hash: payload[16..48].try_into().ok()?,
+            build_id: payload[48..80].try_into().ok()?,
+            pdb_guid: [0; 16],
+            pdb_age: 0,
+        });
+    }
+    if payload.len() != MODULE_PAYLOAD_BYTES
+        || read_u16(payload, 0) != MODULE_PAYLOAD_VERSION
+        || read_u16(payload, 2) as usize != MODULE_PAYLOAD_BYTES
+        || read_u32(payload, 124) != 0
+    {
+        return None;
+    }
+    Some(ModuleDictionaryValue {
+        flags: read_u32(payload, 4),
+        base_address: read_u64(payload, 8),
+        image_size: read_u64(payload, 16),
+        image_name_id: read_u64(payload, 24),
+        pdb_name_id: read_u64(payload, 32),
+        path_hash: payload[40..72].try_into().ok()?,
+        build_id: payload[72..104].try_into().ok()?,
+        pdb_guid: payload[104..120].try_into().ok()?,
+        pdb_age: read_u32(payload, 120),
+    })
 }
 
 fn encode_file_header(header: DictionaryFileHeader) -> [u8; FILE_HEADER_BYTES] {
@@ -411,6 +494,18 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("u64 field"))
 }
 
+fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -432,10 +527,19 @@ mod tests {
         let module = DictionaryRecord::module(
             3,
             ModuleDictionaryValue {
+                flags: super::module_flag::PATH_HASH
+                    | super::module_flag::BUILD_ID
+                    | super::module_flag::PDB_ID
+                    | super::module_flag::IMAGE_NAME
+                    | super::module_flag::PDB_NAME,
                 base_address: 0x0001_4000_0000,
                 image_size: 4096,
+                image_name_id: 6,
+                pdb_name_id: 7,
                 path_hash: [4; 32],
                 build_id: [5; 32],
+                pdb_guid: [8; 16],
+                pdb_age: 9,
             },
         )
         .expect("module");
@@ -478,5 +582,22 @@ mod tests {
         assert!(readback.truncated_tail);
         assert_eq!(readback.records.len(), 1);
         assert_eq!(readback.records[0].id(), 1);
+    }
+
+    #[test]
+    fn module_dictionary_exposes_stable_identity_and_pdb_fields() {
+        let expected = ModuleDictionaryValue {
+            flags: super::module_flag::PATH_HASH | super::module_flag::PDB_ID,
+            base_address: 0x140000000,
+            image_size: 0x2000,
+            image_name_id: 11,
+            pdb_name_id: 12,
+            path_hash: [13; 32],
+            build_id: [14; 32],
+            pdb_guid: [15; 16],
+            pdb_age: 16,
+        };
+        let record = DictionaryRecord::module(17, expected).expect("module dictionary");
+        assert_eq!(record.module_value(), Some(expected));
     }
 }

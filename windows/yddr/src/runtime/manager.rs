@@ -183,7 +183,7 @@ pub struct DiagnosticSessionManager {
 }
 
 impl DiagnosticSessionManager {
-    fn build(
+    pub(crate) fn build(
         mut config: DiagnosticManagerConfig,
         providers: Vec<Arc<dyn DiagnosticProvider>>,
         hub: Arc<DiagnosticHub>,

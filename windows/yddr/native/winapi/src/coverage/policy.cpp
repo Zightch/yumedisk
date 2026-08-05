@@ -66,6 +66,25 @@ bool is_memory_runtime_api(const char* name) noexcept {
         _stricmp(name, "GetSystemInfo") == 0 || starts_with(name, "VirtualQuery");
 }
 
+bool is_process_resource_metadata_api(const char* name) noexcept {
+    return _stricmp(name, "GetProcessHandleCount") == 0 ||
+        _stricmp(name, "GetProcessHeaps") == 0 ||
+        _stricmp(name, "GetProcessIoCounters") == 0 ||
+        _stricmp(name, "K32GetProcessMemoryInfo") == 0;
+}
+
+bool is_module_metadata_api(const char* name) noexcept {
+    return _stricmp(name, "K32EnumProcessModules") == 0 ||
+        _stricmp(name, "K32GetModuleFileNameExW") == 0 ||
+        _stricmp(name, "K32GetModuleInformation") == 0;
+}
+
+bool is_thread_metadata_api(const char* name) noexcept {
+    return _stricmp(name, "CreateToolhelp32Snapshot") == 0 ||
+        _stricmp(name, "Thread32First") == 0 ||
+        _stricmp(name, "Thread32Next") == 0;
+}
+
 bool is_locale_or_process_setup_api(const char* name) noexcept {
     return starts_with(name, "GetStringType") || starts_with(name, "CompareString") ||
         starts_with(name, "LCMapString") || starts_with(name, "GetCPInfo") ||
@@ -162,6 +181,21 @@ CoveragePolicy classify_unhooked_api(
     if (is_thread_runtime_api(function_name)) {
         return excluded(
             YDDR_WINAPI_DOMAIN_THREAD_PROCESS,
+            YDDR_WINAPI_COVERAGE_REASON_SETUP_OR_METADATA_ONLY);
+    }
+    if (is_thread_metadata_api(function_name)) {
+        return excluded(
+            YDDR_WINAPI_DOMAIN_THREAD_PROCESS,
+            YDDR_WINAPI_COVERAGE_REASON_SETUP_OR_METADATA_ONLY);
+    }
+    if (is_process_resource_metadata_api(function_name)) {
+        return excluded(
+            YDDR_WINAPI_DOMAIN_MEMORY_TIME,
+            YDDR_WINAPI_COVERAGE_REASON_SETUP_OR_METADATA_ONLY);
+    }
+    if (is_module_metadata_api(function_name)) {
+        return excluded(
+            YDDR_WINAPI_DOMAIN_MODULE_EXCEPTION,
             YDDR_WINAPI_COVERAGE_REASON_SETUP_OR_METADATA_ONLY);
     }
     if (is_memory_runtime_api(function_name)) {

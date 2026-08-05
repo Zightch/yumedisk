@@ -5,6 +5,7 @@ mod queue;
 
 pub use config::RecorderConfig;
 pub use metrics::RecorderMetricsSnapshot;
+pub use metrics::RecorderRuntimeSnapshot;
 pub use queue::EventPriority;
 pub use queue::RecordOutcome;
 

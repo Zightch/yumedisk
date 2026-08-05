@@ -87,7 +87,11 @@ impl ProductSpan {
                     parent_span_id: self.parent_span_id,
                     flags,
                 },
-                RecordMetadata::span_end(self.started_ticks, result_code),
+                RecordMetadata::span_end(
+                    self.started_ticks,
+                    result_code,
+                    flags & span_flag::ABANDONED != 0,
+                ),
             )
             .outcome
     }
