@@ -143,6 +143,20 @@
 - temp 全部 flush 完
 - `pre_write` 全部 drain 完
 
+## 诊断只读快照
+
+`Cache::diagnostic_handle()` 提供一个弱引用、非阻塞的数字观测面，供宿主在独立诊断线程中读取。该 handle 不持有 cache 所有权，不会阻止 `Drop`，也不依赖 YDDR 或其他具体日志实现。
+
+当前快照覆盖：
+
+- cache 是否仍存活，以及主 state 是否能立即取得；
+- dirty block、active temp operation、pre-write、live temp、flush in-flight 和前台 dirty-eviction waiter 数；
+- force-flush 与 stop 状态；
+- exec/send job 队列深度及各自最老 job 的排队时间；
+- `HeavyIoGate` 的 global/temp-local/right 在途许可数。
+
+主 state、job queue 和 `HeavyIoGate` 只允许 `try_lock`。锁竞争时对应 `available` 字段为 false，其余已取得字段仍可返回；诊断不得等待 condvar、执行 temp/right I/O、扫描 payload 或改变 worker 唤醒。job 入队时间只用于计算年龄，不改变现有 FIFO 顺序和消费语义。
+
 ## 一致性语义
 
 当前缓存模型依赖一个固定前提：

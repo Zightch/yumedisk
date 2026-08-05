@@ -348,6 +348,20 @@ I/O 的固定口径为：
 - 单次 heartbeat response timeout 当前为 `5s`
 - TCP connect、TLS 握手与 `Hello` 当前各自收为显式 `5s` 超时
 
+## 诊断观测边界
+
+共享 `network_core` 只提供与具体记录器无关的只读数字快照，不依赖 YDDR，也不负责创建 incident 或写日志。当前观测面固定包括：
+
+- `GatewayConnection`：连接状态、pending request 数、最老请求的 operation/session/offset/length 和等待时间、auth/open lane、活动 session/auth grant、notice/response handler 在途量，以及 heartbeat request、最近响应和 deadline；
+- transport：heartbeat/urgent/normal 队列深度与最老排队时间、当前不可中断 frame 的优先级/长度/已发送量/年龄、TLS 待发送密文、decoder 已缓存字节、入站待处理量、I/O owner 状态和最近读写进展；
+- `DiskSession`：生命周期、终态错误种类、connection 是否存活，以及 session 是否仍在 connection 活动集合内。
+
+所有快照都只做原子读取或有界 `try_lock`。锁竞争时对应 `available` 字段为 false，不等待业务锁；快照不包含服务器地址、disk ID、路径、payload、领盘码或 secret。诊断 handle 不改变 connection/session 所有权，也不能延长其生命周期。
+
+`GatewayConnection` 在 transport 收束状态尚未销毁时先调用 disconnect observer，并把 connection 与 transport 数字快照一并交给宿主。`rust-cli` 才负责把它映射成 YDDR transport incident 和 inline snapshot；remote session close、网络 I/O 终态错误、cache failure、AppKernel broken 与最终掉盘决策也由宿主映射。这样 `network_core`、cache 和 BackendRust 仍可被其他消费者直接复用，而 `rust-cli` 的产品语义集中在一个适配层中。
+
+YDDR 的周期/事故 snapshot provider 只在 `NetworkMedia` 和挂载对象存活期间注册，registration 析构即注销。掉盘收束后 provider 消失属于真实生命周期；transport 断开前的 inline snapshot 用来保留销毁前现场，session final snapshot 则只描述停止时仍然存活的对象。
+
 ## connection 清理触发点
 
 connection 清理工作当前只发生在 session 关闭路径。

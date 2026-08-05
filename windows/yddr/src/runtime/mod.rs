@@ -1,4 +1,6 @@
 mod hub;
+mod identity;
+mod incident;
 mod manager;
 mod metadata;
 mod product;
@@ -9,6 +11,13 @@ mod transition;
 
 pub use hub::DiagnosticHub;
 pub use hub::diagnostic_hub;
+pub use incident::IncidentCoordinatorStatus;
+pub use incident::IncidentWorkerState;
+pub use incident::SnapshotCapture;
+pub use incident::SnapshotPhase;
+pub use incident::SnapshotProviderRegistration;
+pub use incident::SnapshotRegistrationError;
+pub use incident::SnapshotRequestContext;
 pub use manager::DiagnosticFailure;
 pub use manager::DiagnosticFailureStage;
 pub use manager::DiagnosticManagerConfig;
@@ -41,6 +50,11 @@ pub use session::DiagnosticSessionInfo;
 pub use session::DiagnosticSessionLease;
 
 pub(crate) use hub::process_hub_arc;
+pub(crate) use incident::IncidentActivation;
+pub(crate) use incident::IncidentActivationNotice;
+pub(crate) use incident::IncidentActivationRegistration;
+pub(crate) use incident::IncidentCoordinator;
+pub(crate) use incident::IncidentTrigger;
 pub(crate) use metadata::current_monotonic_ticks;
 pub(crate) use recorder::CollectorFinalization;
 pub(crate) use recorder::CollectorHandle;

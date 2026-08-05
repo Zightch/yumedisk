@@ -1,14 +1,20 @@
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::PathBuf;
 
+use yddr::EventRecord;
 use yddr::ProcessEvent;
 use yddr::ProcessResourceSample;
+use yddr::ProductEvent;
 use yddr::StackReport;
 use yddr::WinApiCoverageReport;
 use yddr::decode_process_event;
+use yddr::decode_product_event;
+use yddr::decode_winapi_event;
 use yddr::module_flag;
 use yddr::process_sample_flag;
 use yddr::read_session;
+use yddr::winapi_event_flag;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let directory = std::env::args_os()
@@ -49,6 +55,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     print_process_summary(&samples, module_loads, module_unloads, sampler_errors);
+    print_product_diagnostics(
+        readback
+            .event_files
+            .iter()
+            .flat_map(|file| file.events.iter()),
+    )?;
 
     let stacks = StackReport::from_session(&readback)?;
     let modules_with_path_hash = stacks
@@ -126,6 +138,126 @@ fn main() -> Result<(), Box<dyn Error>> {
         coverage.unknown,
         coverage.failed,
         coverage.dynamic
+    );
+    Ok(())
+}
+
+fn print_product_diagnostics<'a>(
+    events: impl Iterator<Item = &'a EventRecord>,
+) -> Result<(), Box<dyn Error>> {
+    let mut incident_ids = BTreeSet::new();
+    let mut product_incidents = 0u64;
+    let mut winapi_incident_starts = 0u64;
+    let mut summaries = 0u64;
+    let mut snapshots = 0u64;
+    let mut unavailable = 0u64;
+    let mut failed = 0u64;
+    let mut budget_exceeded = 0u64;
+    for event in events {
+        match decode_product_event(event)? {
+            Some(ProductEvent::Incident(incident)) => {
+                product_incidents = product_incidents.saturating_add(1);
+                if event.header.incident_id != 0 {
+                    incident_ids.insert(event.header.incident_id);
+                }
+                println!(
+                    "incident id={} kind={} severity={} flags=0x{:08X} trigger_code={} result={}",
+                    event.header.incident_id,
+                    incident.incident_kind,
+                    incident.severity.raw(),
+                    incident.flags,
+                    incident.trigger_code,
+                    event.header.result_code,
+                );
+            }
+            Some(ProductEvent::Snapshot(snapshot)) => {
+                snapshots = snapshots.saturating_add(1);
+                let value = snapshot.snapshot();
+                if value.flags() & yddr::snapshot_flag::UNAVAILABLE != 0 {
+                    unavailable = unavailable.saturating_add(1);
+                }
+                if value.flags() & yddr::snapshot_flag::FAILED != 0 {
+                    failed = failed.saturating_add(1);
+                }
+                if value.flags() & yddr::snapshot_flag::BUDGET_EXCEEDED != 0 {
+                    budget_exceeded = budget_exceeded.saturating_add(1);
+                }
+                let entries = value
+                    .entries()
+                    .iter()
+                    .map(|entry| {
+                        format!("{}:{}:0x{:08X}", entry.field_id, entry.value, entry.flags)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!(
+                    "snapshot incident_id={} snapshot_id={} source={} kind={} flags=0x{:08X} entries=[{}]",
+                    event.header.incident_id,
+                    snapshot.snapshot_id(),
+                    value.source_id(),
+                    value.snapshot_kind(),
+                    value.flags(),
+                    entries,
+                );
+            }
+            Some(ProductEvent::IncidentSummary(summary)) => {
+                summaries = summaries.saturating_add(1);
+                if event.header.incident_id != 0 {
+                    incident_ids.insert(event.header.incident_id);
+                }
+                println!(
+                    "incident_summary id={} kind={} close_reason={} flags=0x{:08X} triggers={} product_events={} winapi_events={} process_events={} snapshots_requested={} snapshots_captured={} snapshots_unavailable={} snapshots_failed={} snapshots_dropped={} started_ticks={} ended_ticks={}",
+                    event.header.incident_id,
+                    summary.incident_kind,
+                    summary.close_reason,
+                    summary.flags,
+                    summary.trigger_count,
+                    summary.product_events,
+                    summary.winapi_events,
+                    summary.process_events,
+                    summary.snapshot_requested,
+                    summary.snapshot_captured,
+                    summary.snapshot_unavailable,
+                    summary.snapshot_failed,
+                    summary.snapshot_dropped,
+                    summary.started_ticks,
+                    summary.ended_ticks,
+                );
+            }
+            _ => {}
+        }
+        if let Some(winapi) = decode_winapi_event(event)?
+            && winapi.flags & winapi_event_flag::INCIDENT_START != 0
+        {
+            winapi_incident_starts = winapi_incident_starts.saturating_add(1);
+            if event.header.incident_id != 0 {
+                incident_ids.insert(event.header.incident_id);
+            }
+            println!(
+                "winapi_incident_start id={} api={} domain={} flags=0x{:08X} duration_ticks={} auxiliary={} raw_error={} last_error={} wsa_error={} result={}",
+                event.header.incident_id,
+                winapi.api.raw(),
+                winapi.domain.raw(),
+                winapi.flags,
+                event.header.duration_ticks,
+                winapi.auxiliary,
+                winapi.raw_error,
+                winapi.last_error,
+                winapi.wsa_error,
+                event.header.result_code,
+            );
+        }
+    }
+    println!(
+        "diagnostics incident_ids={} product_incidents={} winapi_incident_starts={} summaries={} snapshots={} unavailable={} failed={} budget_exceeded={}",
+        incident_ids.len(),
+        product_incidents,
+        winapi_incident_starts,
+        summaries,
+        snapshots,
+        unavailable,
+        failed,
+        budget_exceeded
     );
     Ok(())
 }

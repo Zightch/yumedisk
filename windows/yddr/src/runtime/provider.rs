@@ -8,6 +8,11 @@ use thiserror::Error;
 use super::DiagnosticSessionHandle;
 use super::DiagnosticSessionInfo;
 use super::EventPriority;
+use super::IncidentActivation;
+use super::IncidentActivationNotice;
+use super::IncidentActivationRegistration;
+use super::IncidentCoordinator;
+use super::IncidentTrigger;
 use super::RecordOutcome;
 use super::RecorderRuntimeSnapshot;
 use super::SessionRecorder;
@@ -19,6 +24,7 @@ pub struct ProviderSession {
     info: DiagnosticSessionInfo,
     handle: DiagnosticSessionHandle,
     recorder: Arc<SessionRecorder>,
+    incidents: Arc<IncidentCoordinator>,
 }
 
 impl ProviderSession {
@@ -26,11 +32,13 @@ impl ProviderSession {
         info: DiagnosticSessionInfo,
         handle: DiagnosticSessionHandle,
         recorder: Arc<SessionRecorder>,
+        incidents: Arc<IncidentCoordinator>,
     ) -> Self {
         Self {
             info,
             handle,
             recorder,
+            incidents,
         }
     }
 
@@ -42,14 +50,28 @@ impl ProviderSession {
         self.handle.clone()
     }
 
-    pub fn record_event(&self, priority: EventPriority, event: EventRecord) -> RecordOutcome {
-        self.recorder
-            .record_event_for_generation(self.info.generation, priority, event)
+    pub fn record_event(&self, priority: EventPriority, mut event: EventRecord) -> RecordOutcome {
+        self.incidents.attach_active_incident(&mut event.header);
+        let header = event.header.clone();
+        let outcome =
+            self.recorder
+                .record_event_for_generation(self.info.generation, priority, event);
+        self.incidents.observe_recorded_event(&header, outcome);
+        outcome
     }
 
-    pub fn record_final_event(&self, priority: EventPriority, event: EventRecord) -> RecordOutcome {
-        self.recorder
-            .record_final_event_for_generation(self.info.generation, priority, event)
+    pub fn record_final_event(
+        &self,
+        priority: EventPriority,
+        mut event: EventRecord,
+    ) -> RecordOutcome {
+        self.incidents.attach_active_incident(&mut event.header);
+        let header = event.header.clone();
+        let outcome =
+            self.recorder
+                .record_final_event_for_generation(self.info.generation, priority, event);
+        self.incidents.observe_recorded_event(&header, outcome);
+        outcome
     }
 
     pub fn record_dictionary(
@@ -66,6 +88,31 @@ impl ProviderSession {
 
     pub fn recorder_runtime(&self) -> RecorderRuntimeSnapshot {
         self.recorder.runtime_metrics()
+    }
+
+    pub(crate) fn activate_incident(
+        &self,
+        monotonic_ticks: u64,
+        trigger: IncidentTrigger,
+    ) -> IncidentActivation {
+        self.incidents
+            .activate(self.info.generation, monotonic_ticks, trigger)
+    }
+
+    pub(crate) fn request_start_snapshot(&self, activation: IncidentActivation) {
+        self.incidents.request_start_snapshot(activation);
+    }
+
+    pub(crate) fn active_incident_id(&self, monotonic_ticks: u64) -> u64 {
+        self.incidents
+            .active_incident_id(self.info.generation, monotonic_ticks)
+    }
+
+    pub(crate) fn register_incident_activation_sink(
+        &self,
+        callback: Arc<dyn Fn(IncidentActivationNotice) -> bool + Send + Sync>,
+    ) -> IncidentActivationRegistration {
+        self.incidents.register_activation_sink(callback)
     }
 }
 

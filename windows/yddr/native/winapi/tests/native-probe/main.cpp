@@ -38,6 +38,7 @@ constexpr size_t kCapturedEventCapacity = 8192;
 using GetAbiVersionFn = uint32_t(YDDR_WINAPI_CALL*)(YddrAbiVersion*);
 using InitializeFn = uint32_t(YDDR_WINAPI_CALL*)(const YddrWinApiHost*);
 using StartSessionFn = uint32_t(YDDR_WINAPI_CALL*)(const YddrWinApiSessionConfig*);
+using ActivateIncidentFn = uint32_t(YDDR_WINAPI_CALL*)(const YddrWinApiIncidentActivation*);
 using StopSessionFn = uint32_t(YDDR_WINAPI_CALL*)(uint32_t);
 using QueryStatusFn = uint32_t(YDDR_WINAPI_CALL*)(YddrWinApiStatus*);
 using QueryCoverageFn = uint32_t(YDDR_WINAPI_CALL*)(YddrWinApiCoverageQuery*);
@@ -50,6 +51,7 @@ struct Exports {
     GetAbiVersionFn get_abi_version = nullptr;
     InitializeFn initialize = nullptr;
     StartSessionFn start_session = nullptr;
+    ActivateIncidentFn activate_incident = nullptr;
     StopSessionFn stop_session = nullptr;
     QueryStatusFn query_status = nullptr;
     QueryCoverageFn query_coverage = nullptr;
@@ -110,6 +112,8 @@ Exports load_exports(HMODULE module) {
     exports.get_abi_version = resolve<GetAbiVersionFn>(module, "yddr_winapi_get_abi_version");
     exports.initialize = resolve<InitializeFn>(module, "yddr_winapi_initialize");
     exports.start_session = resolve<StartSessionFn>(module, "yddr_winapi_start_session");
+    exports.activate_incident =
+        resolve<ActivateIncidentFn>(module, "yddr_winapi_activate_incident");
     exports.stop_session = resolve<StopSessionFn>(module, "yddr_winapi_stop_session");
     exports.query_status = resolve<QueryStatusFn>(module, "yddr_winapi_query_status");
     exports.query_coverage = resolve<QueryCoverageFn>(module, "yddr_winapi_query_coverage");
@@ -120,6 +124,7 @@ Exports load_exports(HMODULE module) {
 bool exports_complete(const Exports& exports) {
     return exports.get_abi_version != nullptr && exports.initialize != nullptr &&
         exports.start_session != nullptr && exports.stop_session != nullptr &&
+        exports.activate_incident != nullptr &&
         exports.query_status != nullptr && exports.query_coverage != nullptr &&
         exports.shutdown != nullptr;
 }
@@ -138,6 +143,18 @@ YddrWinApiStatus empty_status() {
     status.struct_bytes = sizeof(status);
     status.abi = {sizeof(YddrAbiVersion), YDDR_ABI_MAJOR, YDDR_ABI_MINOR};
     return status;
+}
+
+YddrWinApiIncidentActivation incident_activation(
+    uint64_t generation,
+    uint64_t incident_id,
+    uint64_t until_qpc) {
+    YddrWinApiIncidentActivation activation{};
+    activation.struct_bytes = sizeof(activation);
+    activation.session_generation = generation;
+    activation.incident_id = incident_id;
+    activation.until_qpc = until_qpc;
+    return activation;
 }
 
 struct SocketPair {
@@ -284,6 +301,32 @@ bool has_api_event(
         const YddrWinApiEvent& event = g_capture.events[index];
         if (event.session_generation == generation && event.api == api &&
             event.domain == domain && (event.flags & required_flags) == required_flags) {
+            found = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_capture.lock);
+    return found;
+}
+
+bool find_slow_api_flags(
+    uint64_t generation,
+    uint16_t api,
+    uint64_t minimum_duration_ticks,
+    uint32_t* flags) {
+    if (flags == nullptr) {
+        return false;
+    }
+    bool found = false;
+    AcquireSRWLockShared(&g_capture.lock);
+    for (size_t index = 0; index < g_capture.count; ++index) {
+        const YddrWinApiEvent& event = g_capture.events[index];
+        const uint64_t duration = event.qpc_end >= event.qpc_begin
+            ? event.qpc_end - event.qpc_begin
+            : 0;
+        if (event.session_generation == generation && event.api == api &&
+            duration >= minimum_duration_ticks) {
+            *flags = event.flags;
             found = true;
             break;
         }
@@ -669,9 +712,30 @@ int wmain(int argc, wchar_t** argv) {
 
     YddrWinApiSessionConfig invalid_config{};
     YDDR_CHECK(exports.start_session(&invalid_config) == YDDR_WINAPI_RESULT_INVALID_ARGUMENT);
+    YDDR_CHECK(exports.activate_incident(nullptr) == YDDR_WINAPI_RESULT_INVALID_ARGUMENT);
+    YddrWinApiIncidentActivation inactive = incident_activation(10, 1001, 1);
+    YDDR_CHECK(exports.activate_incident(&inactive) == YDDR_WINAPI_RESULT_INVALID_STATE);
     YddrWinApiSessionConfig first = session_config(10);
     YDDR_CHECK(exports.start_session(&first) == YDDR_WINAPI_RESULT_OK);
     YDDR_CHECK(exports.start_session(&first) == YDDR_WINAPI_RESULT_INVALID_STATE);
+    LARGE_INTEGER incident_now{};
+    YDDR_CHECK(QueryPerformanceCounter(&incident_now) != FALSE);
+    YddrWinApiIncidentActivation activation = incident_activation(
+        10,
+        1001,
+        static_cast<uint64_t>(incident_now.QuadPart) + 1000000);
+    YddrWinApiIncidentActivation invalid_activation{};
+    YDDR_CHECK(
+        exports.activate_incident(&invalid_activation) == YDDR_WINAPI_RESULT_INVALID_ARGUMENT);
+    YddrWinApiIncidentActivation wrong_generation = activation;
+    wrong_generation.session_generation = 11;
+    YDDR_CHECK(
+        exports.activate_incident(&wrong_generation) == YDDR_WINAPI_RESULT_INVALID_STATE);
+    YDDR_CHECK(exports.activate_incident(&activation) == YDDR_WINAPI_RESULT_OK);
+    status = empty_status();
+    YDDR_CHECK(exports.query_status(&status) == YDDR_WINAPI_RESULT_OK);
+    YDDR_CHECK(status.active_incident_id == activation.incident_id);
+    YDDR_CHECK(status.incident_until_qpc == activation.until_qpc);
 
     ResetEvent(g_capture.callback_entered);
     ResetEvent(g_capture.callback_release);
@@ -683,6 +747,9 @@ int wmain(int argc, wchar_t** argv) {
     SetEvent(g_capture.callback_release);
     YDDR_CHECK(exports.stop_session(5000) == YDDR_WINAPI_RESULT_OK);
     YDDR_CHECK(exports.stop_session(5000) == YDDR_WINAPI_RESULT_INVALID_STATE);
+    status = empty_status();
+    YDDR_CHECK(exports.query_status(&status) == YDDR_WINAPI_RESULT_OK);
+    YDDR_CHECK(status.active_incident_id == 0 && status.incident_until_qpc == 0);
 
     WSADATA winsock{};
     YDDR_CHECK(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
@@ -707,6 +774,26 @@ int wmain(int argc, wchar_t** argv) {
         Sleep(10);
     } while (GetTickCount64() < scanner_deadline);
     YDDR_CHECK(status.hook_count > initial_hook_count);
+    LARGE_INTEGER qpc_frequency{};
+    YDDR_CHECK(QueryPerformanceFrequency(&qpc_frequency) != FALSE);
+    Sleep(2100);
+    uint32_t slow_sleep_flags = 0;
+    const uint64_t slow_sleep_deadline = GetTickCount64() + 5000;
+    bool slow_sleep_found = find_slow_api_flags(
+        11,
+        YDDR_WINAPI_API_SLEEP,
+        static_cast<uint64_t>(qpc_frequency.QuadPart) * 2,
+        &slow_sleep_flags);
+    while (!slow_sleep_found && GetTickCount64() < slow_sleep_deadline) {
+        Sleep(10);
+        slow_sleep_found = find_slow_api_flags(
+            11,
+            YDDR_WINAPI_API_SLEEP,
+            static_cast<uint64_t>(qpc_frequency.QuadPart) * 2,
+            &slow_sleep_flags);
+    }
+    YDDR_CHECK(slow_sleep_found);
+    YDDR_CHECK((slow_sleep_flags & YDDR_WINAPI_EVENT_FLAG_INCIDENT_START) == 0);
     SetLastError(0x4567);
     YDDR_CHECK(fixture_get_last_error() == 0x4567);
     YDDR_CHECK(exercise_sync_file_io());

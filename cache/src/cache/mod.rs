@@ -1,3 +1,4 @@
+mod diagnostics;
 mod execution;
 pub(crate) mod heavy_io_gate;
 mod lifecycle;
@@ -6,6 +7,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+pub use self::diagnostics::CacheDiagnosticHandle;
 #[allow(unused_imports)]
 pub(crate) use self::state::TempLifecycle;
 #[allow(unused_imports)]
@@ -203,6 +205,14 @@ impl<R: AtIo + 'static> Cache<R> {
     pub fn activity_snapshot(&self) -> CacheActivitySnapshot {
         let state = self.state.lock().unwrap();
         state.activity_snapshot()
+    }
+
+    pub fn diagnostic_handle(&self) -> CacheDiagnosticHandle {
+        CacheDiagnosticHandle::new(
+            Arc::downgrade(&self.state),
+            Arc::downgrade(&self.jobs),
+            Arc::downgrade(&self.heavy_io_gate),
+        )
     }
 
     fn notify_runtime_waiters(&self) {

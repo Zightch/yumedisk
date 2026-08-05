@@ -43,7 +43,9 @@ impl ProductSpan {
         );
         let admitted = matches!(admission.outcome, RecordOutcome::Queued { .. });
         if admitted {
-            context = context.with_diagnostic_generation(admission.generation);
+            context = context
+                .with_diagnostic_generation(admission.generation)
+                .with_incident_id(admission.incident_id);
         }
         Self {
             recorder: admitted.then_some(recorder),

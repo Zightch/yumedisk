@@ -255,6 +255,14 @@ typedef struct YddrWinApiSessionConfig {
     uint64_t session_id_low;
 } YddrWinApiSessionConfig;
 
+typedef struct YddrWinApiIncidentActivation {
+    uint32_t struct_bytes;
+    uint32_t reserved;
+    uint64_t session_generation;
+    uint64_t incident_id;
+    uint64_t until_qpc;
+} YddrWinApiIncidentActivation;
+
 typedef struct YddrWinApiStatus {
     uint32_t struct_bytes;
     YddrAbiVersion abi;
@@ -280,6 +288,8 @@ typedef struct YddrWinApiStatus {
     uint32_t coverage_unknown;
     uint32_t coverage_dynamic;
     uint32_t coverage_capacity;
+    uint64_t active_incident_id;
+    uint64_t incident_until_qpc;
 } YddrWinApiStatus;
 
 #ifdef __cplusplus
@@ -294,6 +304,9 @@ YDDR_WINAPI_EXPORT uint32_t YDDR_WINAPI_CALL yddr_winapi_initialize(
 
 YDDR_WINAPI_EXPORT uint32_t YDDR_WINAPI_CALL yddr_winapi_start_session(
     const YddrWinApiSessionConfig* config);
+
+YDDR_WINAPI_EXPORT uint32_t YDDR_WINAPI_CALL yddr_winapi_activate_incident(
+    const YddrWinApiIncidentActivation* activation);
 
 YDDR_WINAPI_EXPORT uint32_t YDDR_WINAPI_CALL yddr_winapi_stop_session(
     uint32_t timeout_ms);

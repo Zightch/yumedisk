@@ -10,6 +10,11 @@ use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::TryLockError;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
@@ -22,6 +27,9 @@ use super::protocol_client::ClientOperationCode;
 use super::protocol_client::FLAG_NOTICE;
 use super::protocol_client::FLAG_RESPONSE;
 use super::protocol_client::parse_header;
+use crate::diagnostics::TransportDiagnosticSnapshot;
+use crate::diagnostics::elapsed_micros;
+use crate::diagnostics::monotonic_micros;
 
 mod io_driver;
 
@@ -63,6 +71,7 @@ impl TransportEndpoint {
 pub struct TransportClient {
     endpoint: TransportEndpoint,
     state: Arc<Mutex<TransportState>>,
+    last_disconnect_snapshot: Arc<Mutex<Option<TransportDiagnosticSnapshot>>>,
 }
 
 #[derive(Debug)]
@@ -76,6 +85,7 @@ struct ConnectedTransport {
     shutdown_stream: Arc<TcpStream>,
     outgoing: Arc<WriterQueues>,
     incoming_rx: Mutex<Receiver<InboundEvent>>,
+    diagnostics: Arc<TransportRuntimeDiagnostics>,
 }
 
 type InboundEvent = Result<Vec<u8>, TransportError>;
@@ -96,10 +106,37 @@ enum QueueWake {
 
 #[derive(Debug, Default)]
 struct WriterQueueState {
-    heartbeat: VecDeque<Vec<u8>>,
-    urgent: VecDeque<Vec<u8>>,
-    normal: VecDeque<Vec<u8>>,
+    heartbeat: VecDeque<QueuedFrame>,
+    urgent: VecDeque<QueuedFrame>,
+    normal: VecDeque<QueuedFrame>,
     closed: bool,
+}
+
+#[derive(Debug)]
+struct QueuedFrame {
+    payload: Vec<u8>,
+    enqueued_micros: u64,
+}
+
+#[derive(Debug)]
+struct DequeuedFrame {
+    payload: Vec<u8>,
+    enqueued_micros: u64,
+    priority: QueuePriority,
+}
+
+#[derive(Debug, Default)]
+struct TransportRuntimeDiagnostics {
+    current_frame_priority: AtomicU8,
+    current_frame_length: AtomicU64,
+    current_frame_sent: AtomicU64,
+    current_frame_enqueued_micros: AtomicU64,
+    tls_output_pending: AtomicBool,
+    decoder_buffered_bytes: AtomicU64,
+    inbound_pending: AtomicU64,
+    driver_state: AtomicU8,
+    last_read_progress_micros: AtomicU64,
+    last_write_progress_micros: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +197,7 @@ impl TransportClient {
         Self {
             endpoint,
             state: Arc::new(Mutex::new(TransportState::Disconnected)),
+            last_disconnect_snapshot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -212,12 +250,18 @@ impl TransportClient {
             return Err(TransportError::AlreadyConnected);
         }
         let (incoming_tx, incoming_rx) = mpsc::channel();
-        let outgoing = io_driver::spawn(stream, tls_connection, incoming_tx)?;
+        let (outgoing, diagnostics) = io_driver::spawn(stream, tls_connection, incoming_tx)?;
+
+        *self
+            .last_disconnect_snapshot
+            .lock()
+            .expect("transport diagnostic snapshot poisoned") = None;
 
         *state = TransportState::Connected(Arc::new(ConnectedTransport {
             shutdown_stream: Arc::new(shutdown_stream),
             outgoing,
             incoming_rx: Mutex::new(incoming_rx),
+            diagnostics,
         }));
         Ok(())
     }
@@ -253,8 +297,12 @@ impl TransportClient {
             .expect("transport incoming receiver poisoned");
 
         match receiver.recv() {
-            Ok(Ok(payload)) => Ok(payload),
+            Ok(Ok(payload)) => {
+                decrement_saturating(&connected.diagnostics.inbound_pending);
+                Ok(payload)
+            }
             Ok(Err(error)) => {
+                decrement_saturating(&connected.diagnostics.inbound_pending);
                 self.mark_disconnected();
                 Err(error)
             }
@@ -290,8 +338,43 @@ impl TransportClient {
     }
 
     fn mark_disconnected(&self) {
-        let mut state = self.state.lock().expect("transport state poisoned");
-        *state = TransportState::Disconnected;
+        let snapshot = {
+            let mut state = self.state.lock().expect("transport state poisoned");
+            let snapshot = match &*state {
+                TransportState::Connected(connected) => connected.try_diagnostic_snapshot(true),
+                TransportState::Disconnected => None,
+            };
+            *state = TransportState::Disconnected;
+            snapshot
+        };
+        if let Some(snapshot) = snapshot {
+            *self
+                .last_disconnect_snapshot
+                .lock()
+                .expect("transport diagnostic snapshot poisoned") = Some(snapshot);
+        }
+    }
+
+    pub fn try_diagnostic_snapshot(&self) -> Option<TransportDiagnosticSnapshot> {
+        let connected = match self.state.try_lock() {
+            Ok(state) => match &*state {
+                TransportState::Connected(connected) => Some(Arc::clone(connected)),
+                TransportState::Disconnected => None,
+            },
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(error)) => match &*error.into_inner() {
+                TransportState::Connected(connected) => Some(Arc::clone(connected)),
+                TransportState::Disconnected => None,
+            },
+        };
+        if let Some(connected) = connected {
+            return connected.try_diagnostic_snapshot(true);
+        }
+        match self.last_disconnect_snapshot.try_lock() {
+            Ok(snapshot) => *snapshot,
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(error)) => *error.into_inner(),
+        }
     }
 
     fn enqueue_payload(
@@ -464,10 +547,14 @@ impl WriterQueues {
                 QueuePriority::Normal => OUTBOUND_QUEUE_CAPACITY,
             };
             if queue_len < capacity {
+                let frame = QueuedFrame {
+                    payload,
+                    enqueued_micros: monotonic_micros(),
+                };
                 match priority {
-                    QueuePriority::Heartbeat => state.heartbeat.push_back(payload),
-                    QueuePriority::Urgent => state.urgent.push_back(payload),
-                    QueuePriority::Normal => state.normal.push_back(payload),
+                    QueuePriority::Heartbeat => state.heartbeat.push_back(frame),
+                    QueuePriority::Urgent => state.urgent.push_back(frame),
+                    QueuePriority::Normal => state.normal.push_back(frame),
                 }
                 self.ready.notify_all();
                 drop(state);
@@ -501,15 +588,15 @@ impl WriterQueues {
         loop {
             if let Some(payload) = state.heartbeat.pop_front() {
                 self.ready.notify_all();
-                return Some(payload);
+                return Some(payload.payload);
             }
             if let Some(payload) = state.urgent.pop_front() {
                 self.ready.notify_all();
-                return Some(payload);
+                return Some(payload.payload);
             }
             if let Some(payload) = state.normal.pop_front() {
                 self.ready.notify_all();
-                return Some(payload);
+                return Some(payload.payload);
             }
             if state.closed {
                 return None;
@@ -518,17 +605,32 @@ impl WriterQueues {
         }
     }
 
-    fn try_recv_next(&self) -> Option<Vec<u8>> {
+    fn try_recv_next(&self) -> Option<DequeuedFrame> {
         let mut state = self.state.lock().expect("writer queue poisoned");
-        let payload = state
+        let frame = state
             .heartbeat
             .pop_front()
-            .or_else(|| state.urgent.pop_front())
-            .or_else(|| state.normal.pop_front());
-        if payload.is_some() {
+            .map(|frame| (frame, QueuePriority::Heartbeat))
+            .or_else(|| {
+                state
+                    .urgent
+                    .pop_front()
+                    .map(|frame| (frame, QueuePriority::Urgent))
+            })
+            .or_else(|| {
+                state
+                    .normal
+                    .pop_front()
+                    .map(|frame| (frame, QueuePriority::Normal))
+            });
+        if frame.is_some() {
             self.ready.notify_all();
         }
-        payload
+        frame.map(|(frame, priority)| DequeuedFrame {
+            payload: frame.payload,
+            enqueued_micros: frame.enqueued_micros,
+            priority,
+        })
     }
 
     fn is_closed(&self) -> bool {
@@ -558,6 +660,88 @@ impl WriterQueues {
             QueueWake::Test => {}
         }
     }
+
+    fn try_diagnostic_snapshot(&self, snapshot: &mut TransportDiagnosticSnapshot) {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        snapshot.queue_available = true;
+        snapshot.queue_closed = state.closed;
+        snapshot.heartbeat_queue_depth = saturating_u32(state.heartbeat.len());
+        snapshot.urgent_queue_depth = saturating_u32(state.urgent.len());
+        snapshot.normal_queue_depth = saturating_u32(state.normal.len());
+        snapshot.oldest_heartbeat_age_micros =
+            queue_age(&state.heartbeat, snapshot.captured_micros);
+        snapshot.oldest_urgent_age_micros = queue_age(&state.urgent, snapshot.captured_micros);
+        snapshot.oldest_normal_age_micros = queue_age(&state.normal, snapshot.captured_micros);
+    }
+}
+
+impl ConnectedTransport {
+    fn try_diagnostic_snapshot(&self, connected: bool) -> Option<TransportDiagnosticSnapshot> {
+        let now = monotonic_micros();
+        let mut snapshot = self.diagnostics.snapshot(now, connected);
+        self.outgoing.try_diagnostic_snapshot(&mut snapshot);
+        Some(snapshot)
+    }
+}
+
+impl TransportRuntimeDiagnostics {
+    fn snapshot(&self, now: u64, connected: bool) -> TransportDiagnosticSnapshot {
+        TransportDiagnosticSnapshot {
+            captured_micros: now,
+            connected,
+            current_frame_priority: self.current_frame_priority.load(Ordering::Acquire),
+            current_frame_length: self.current_frame_length.load(Ordering::Acquire),
+            current_frame_sent: self.current_frame_sent.load(Ordering::Acquire),
+            current_frame_age_micros: elapsed_micros(
+                now,
+                self.current_frame_enqueued_micros.load(Ordering::Acquire),
+            ),
+            tls_output_pending: self.tls_output_pending.load(Ordering::Acquire),
+            decoder_buffered_bytes: self.decoder_buffered_bytes.load(Ordering::Acquire),
+            inbound_pending: self.inbound_pending.load(Ordering::Acquire),
+            driver_state: self.driver_state.load(Ordering::Acquire),
+            last_read_progress_age_micros: elapsed_micros(
+                now,
+                self.last_read_progress_micros.load(Ordering::Acquire),
+            ),
+            last_write_progress_age_micros: elapsed_micros(
+                now,
+                self.last_write_progress_micros.load(Ordering::Acquire),
+            ),
+            ..TransportDiagnosticSnapshot::default()
+        }
+    }
+}
+
+impl QueuePriority {
+    fn diagnostic_value(self) -> u8 {
+        match self {
+            Self::Heartbeat => 1,
+            Self::Urgent => 2,
+            Self::Normal => 3,
+        }
+    }
+}
+
+fn queue_age(queue: &VecDeque<QueuedFrame>, now: u64) -> u64 {
+    queue
+        .front()
+        .map(|frame| elapsed_micros(now, frame.enqueued_micros))
+        .unwrap_or(0)
+}
+
+fn saturating_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn decrement_saturating(value: &AtomicU64) {
+    let _ = value.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        Some(current.saturating_sub(1))
+    });
 }
 
 fn validate_urgent_control_payload(payload: &[u8]) -> Result<(), TransportError> {
@@ -663,11 +847,13 @@ mod tests {
     use super::OUTBOUND_QUEUE_CAPACITY;
     use super::QueuePriority;
     use super::TransportClient;
+    use super::TransportDiagnosticSnapshot;
     use super::TransportEndpoint;
     use super::TransportError;
     use super::URGENT_QUEUE_CAPACITY;
     use super::WriterQueues;
     use super::configure_stream_for_transport;
+    use super::monotonic_micros;
     use super::read_frame_into;
     use super::validate_urgent_control_payload;
     use super::write_frame;
@@ -811,6 +997,45 @@ mod tests {
 
         assert_eq!(queues.recv_next().expect("first payload"), b"first");
         assert_eq!(queues.recv_next().expect("second payload"), b"second");
+    }
+
+    #[test]
+    fn writer_queue_diagnostic_snapshot_reports_each_lane_and_contention() {
+        let queues = WriterQueues::new_for_test();
+        queues
+            .enqueue(
+                QueuePriority::Heartbeat,
+                build_payload(ClientOperationCode::ConnHeartbeat, 0),
+            )
+            .expect("enqueue heartbeat");
+        queues
+            .enqueue(
+                QueuePriority::Urgent,
+                build_payload(ClientOperationCode::SessionOpen, 0),
+            )
+            .expect("enqueue urgent");
+        queues
+            .enqueue(QueuePriority::Normal, b"normal".to_vec())
+            .expect("enqueue normal");
+
+        let mut snapshot = TransportDiagnosticSnapshot {
+            captured_micros: monotonic_micros(),
+            ..TransportDiagnosticSnapshot::default()
+        };
+        queues.try_diagnostic_snapshot(&mut snapshot);
+        assert!(snapshot.queue_available);
+        assert_eq!(snapshot.heartbeat_queue_depth, 1);
+        assert_eq!(snapshot.urgent_queue_depth, 1);
+        assert_eq!(snapshot.normal_queue_depth, 1);
+
+        let state_guard = queues
+            .state
+            .lock()
+            .expect("writer queue should not be poisoned");
+        let mut contended = TransportDiagnosticSnapshot::default();
+        queues.try_diagnostic_snapshot(&mut contended);
+        assert!(!contended.queue_available);
+        drop(state_guard);
     }
 
     #[test]

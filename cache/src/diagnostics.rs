@@ -1,0 +1,22 @@
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheDiagnosticSnapshot {
+    pub cache_alive: bool,
+    pub state_available: bool,
+    pub dirty_block_count: u64,
+    pub active_temp_op_count: u64,
+    pub pre_write_count: u64,
+    pub temp_live_count: u64,
+    pub temp_flush_in_flight_count: u64,
+    pub foreground_dirty_eviction_waiters: u64,
+    pub force_flush_requested: bool,
+    pub stop_requested: bool,
+    pub job_queues_available: bool,
+    pub exec_queue_depth: u64,
+    pub send_queue_depth: u64,
+    pub oldest_exec_job_age_micros: u64,
+    pub oldest_send_job_age_micros: u64,
+    pub heavy_io_available: bool,
+    pub heavy_io_global_in_flight: u64,
+    pub heavy_io_temp_local_in_flight: u64,
+    pub heavy_io_right_in_flight: u64,
+}

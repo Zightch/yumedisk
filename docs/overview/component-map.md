@@ -37,12 +37,16 @@
 
 - `yddr`
   - 通用诊断 schema、动态 session、产品运行时事件、有界日志 store 和停止阶段元数据保留区
+  - 进程唯一 incident coordinator、统一事故 ID、5 秒增强窗口、异步 start/final/session-final snapshot 和事故 summary
   - 进程资源与 recorder 自观测、协作式 allocation sampling，以及不挂起业务线程的事件栈采集
   - 模块 load/unload、隐私化 build/PDB identity、统一 stack/module 字典和离线 module/RVA/符号解析
-  - provider 有界生命周期、WinAPI 覆盖报告与可恢复日志读取
+  - provider 有界生命周期、WinAPI 覆盖报告、snapshot provider registry 与可恢复日志读取
 - `yddr-winapi.dll`
   - 同进程 Windows API observer
-  - 分域非阻塞 hook、调用栈、pending/completion correlation 和可审计 import/dynamic coverage registry
+  - 分域非阻塞 hook、调用栈、pending/completion correlation、产品 incident 激活桥和可审计 import/dynamic coverage registry
+- `BackendRust` / `network-core` / `cache` 诊断快照
+  - 各组件只导出弱引用、`try_lock`、数字化的中立状态，不反向依赖 YDDR
+  - `rust-cli` 负责注册 snapshot、映射 transport/session/cache/drop 触发，并保证 final snapshot 先于宿主对象销毁
 
 ## 4. 工具
 

@@ -36,6 +36,7 @@ use crate::SessionStoreLimits;
 use crate::read_session;
 use crate::schema::provider;
 
+mod incident;
 mod product;
 
 static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(1);
@@ -201,16 +202,20 @@ fn provider_start_failure_rolls_back_every_invoked_provider() {
     let failure = manager.start().expect_err("second provider must fail");
     assert_failure_stage(failure, DiagnosticFailureStage::ProviderStart);
     let failed_status = manager.status();
-    assert_eq!(
-        failed_status.providers[0].state,
-        DiagnosticProviderState::Stopped
-    );
-    assert_eq!(
-        failed_status.providers[1].state,
-        DiagnosticProviderState::Failed
-    );
+    let first_status = failed_status
+        .providers
+        .iter()
+        .find(|provider| provider.name == "first")
+        .expect("first provider status");
+    let second_status = failed_status
+        .providers
+        .iter()
+        .find(|provider| provider.name == "second")
+        .expect("second provider status");
+    assert_eq!(first_status.state, DiagnosticProviderState::Stopped);
+    assert_eq!(second_status.state, DiagnosticProviderState::Failed);
     assert!(
-        failed_status.providers[1]
+        second_status
             .last_error
             .as_deref()
             .is_some_and(|error| error.contains("configured start failure"))
@@ -245,14 +250,25 @@ fn unavailable_provider_does_not_block_or_fake_a_running_session() {
     );
 
     assert_eq!(
-        manager.status().providers[0].state,
+        manager
+            .status()
+            .providers
+            .iter()
+            .find(|provider| provider.name == "optional")
+            .expect("optional provider status")
+            .state,
         DiagnosticProviderState::Unavailable
     );
     let info = manager.start().expect("unavailable provider is optional");
     let running = manager.status();
     assert_eq!(running.state, DiagnosticState::Running);
     assert_eq!(
-        running.providers[0].state,
+        running
+            .providers
+            .iter()
+            .find(|provider| provider.name == "optional")
+            .expect("optional running status")
+            .state,
         DiagnosticProviderState::Unavailable
     );
     assert_eq!(provider.starts.load(Ordering::Acquire), 0);
@@ -263,9 +279,14 @@ fn unavailable_provider_does_not_block_or_fake_a_running_session() {
     assert_eq!(provider.stops.load(Ordering::Acquire), 0);
     let readback = read_session(&info.directory).expect("read complete unavailable session");
     assert!(readback.complete);
-    assert_eq!(readback.manifest.providers[0].name, "optional");
-    assert_eq!(readback.manifest.providers[0].state, "unavailable");
-    assert_eq!(readback.manifest.providers[0].last_error, None);
+    let optional = readback
+        .manifest
+        .providers
+        .iter()
+        .find(|provider| provider.name == "optional")
+        .expect("optional manifest provider");
+    assert_eq!(optional.state, "unavailable");
+    assert_eq!(optional.last_error, None);
 }
 
 #[test]
@@ -319,7 +340,15 @@ fn shutdown_stops_finishes_and_permanently_disables_the_manager() {
     let status = manager.shutdown().expect("shutdown manager");
     assert_eq!(status.state, DiagnosticState::Stopped);
     assert!(status.shutdown_requested);
-    assert_eq!(status.providers[0].state, DiagnosticProviderState::Shutdown);
+    assert_eq!(
+        status
+            .providers
+            .iter()
+            .find(|provider| provider.name == "probe")
+            .expect("probe shutdown status")
+            .state,
+        DiagnosticProviderState::Shutdown
+    );
     assert_eq!(provider.stops.load(Ordering::Acquire), 1);
     assert_eq!(provider.shutdowns.load(Ordering::Acquire), 1);
     assert!(
@@ -349,7 +378,15 @@ fn shutdown_can_finalize_after_provider_stop_fails_but_provider_shutdown_succeed
 
     let status = manager.shutdown().expect("shutdown recovers failed stop");
     assert_eq!(status.state, DiagnosticState::Stopped);
-    assert_eq!(status.providers[0].state, DiagnosticProviderState::Shutdown);
+    assert_eq!(
+        status
+            .providers
+            .iter()
+            .find(|provider| provider.name == "probe")
+            .expect("probe recovered shutdown status")
+            .state,
+        DiagnosticProviderState::Shutdown
+    );
     assert_eq!(provider.stops.load(Ordering::Acquire), 1);
     assert_eq!(provider.shutdowns.load(Ordering::Acquire), 1);
     assert!(
@@ -421,17 +458,34 @@ fn hub_events_and_dictionaries_are_drained_by_the_collector() {
         .iter()
         .flat_map(|file| file.events.iter())
         .collect();
-    assert_eq!(events.len(), 2);
+    let admitted_events: Vec<_> = events
+        .iter()
+        .copied()
+        .filter(|event| event.header.snapshot_id == 0)
+        .collect();
+    assert_eq!(admitted_events.len(), 2);
     assert!(
         events
             .iter()
             .all(|event| event.header.session_generation == info.generation)
     );
-    assert_ne!(events[0].header.sequence, events[1].header.sequence);
+    assert_ne!(
+        admitted_events[0].header.sequence,
+        admitted_events[1].header.sequence
+    );
     assert_eq!(readback.dictionary.records.len(), 1);
     let statistics = readback.manifest.statistics.expect("collector statistics");
     assert_eq!(statistics.recorder.dropped_stale_generation, 3);
-    assert_eq!(readback.manifest.providers[0].state, "stopped");
+    assert_eq!(
+        readback
+            .manifest
+            .providers
+            .iter()
+            .find(|provider| provider.name == "probe")
+            .expect("probe manifest provider")
+            .state,
+        "stopped"
+    );
 }
 
 #[test]
@@ -640,8 +694,11 @@ fn provider_session_recorder_drains_events_after_hub_admission_closes() {
         .flat_map(|file| file.events.iter())
         .filter(|event| event.header.provider_id == provider::PRODUCT)
         .collect();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].header.session_generation, info.generation);
+    let provider_event = events
+        .iter()
+        .find(|event| event.header.snapshot_id == 0)
+        .expect("provider stop event");
+    assert_eq!(provider_event.header.session_generation, info.generation);
 }
 
 #[test]
@@ -695,7 +752,12 @@ fn concurrent_record_and_stop_persists_every_successfully_admitted_event() {
     let persisted: usize = readback
         .event_files
         .iter()
-        .map(|file| file.events.len())
+        .map(|file| {
+            file.events
+                .iter()
+                .filter(|event| event.header.snapshot_id == 0)
+                .count()
+        })
         .sum();
     let admitted = admitted.load(Ordering::Acquire);
     assert_eq!(persisted, admitted);

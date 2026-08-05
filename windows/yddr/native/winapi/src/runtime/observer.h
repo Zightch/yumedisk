@@ -32,6 +32,7 @@ public:
 
     uint32_t initialize(const YddrWinApiHost* host) noexcept;
     uint32_t start_session(const YddrWinApiSessionConfig* config) noexcept;
+    uint32_t activate_incident(const YddrWinApiIncidentActivation* activation) noexcept;
     uint32_t stop_session(uint32_t timeout_ms) noexcept;
     uint32_t shutdown(uint32_t timeout_ms) noexcept;
     uint32_t query_status(YddrWinApiStatus* status) const noexcept;

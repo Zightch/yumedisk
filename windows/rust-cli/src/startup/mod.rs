@@ -32,15 +32,7 @@ fn run_primary_instance(
     }
     let shell_result = crate::cli::run_shell();
     drop(listener);
-    let diagnostics_result = crate::diagnostics::shutdown();
-    match (shell_result, diagnostics_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(()), Err(error)) => Err(error),
-        (Err(shell_error), Err(diagnostics_error)) => Err(format!(
-            "{shell_error}; diagnostics shutdown also failed: {diagnostics_error}"
-        )),
-    }
+    shell_result
 }
 
 fn handle_protocol_activation(protocol_uri: String) {

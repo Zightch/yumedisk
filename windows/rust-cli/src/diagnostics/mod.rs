@@ -1,5 +1,17 @@
 mod provider;
 mod report;
+mod snapshot;
+
+pub(crate) use snapshot::NetworkMountDiagnosticSnapshot;
+pub(crate) use snapshot::SnapshotRegistrations;
+pub(crate) use snapshot::record_appkernel_session_broken;
+pub(crate) use snapshot::record_cache_failure;
+pub(crate) use snapshot::record_network_disconnect;
+pub(crate) use snapshot::record_network_io_failure;
+pub(crate) use snapshot::record_remote_session_close;
+pub(crate) use snapshot::record_terminal_drop_decision;
+pub(crate) use snapshot::register_host_snapshot_providers;
+pub(crate) use snapshot::register_network_media_snapshot_providers;
 
 use std::ffi::OsString;
 use std::path::Path;

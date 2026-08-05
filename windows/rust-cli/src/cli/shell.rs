@@ -33,7 +33,12 @@ enum LoopControl {
 }
 
 pub fn run_shell() -> AppResult<()> {
-    let host = Arc::new(Mutex::new(CliHost::open()?));
+    let host = match CliHost::open() {
+        Ok(host) => Arc::new(Mutex::new(host)),
+        Err(error) => {
+            return combine_shutdown_results(Err(error), crate::diagnostics::shutdown());
+        }
+    };
     let reaper = start_dead_network_reaper(Arc::clone(&host));
     println!("state=ready(rust-cli)");
     println!(
@@ -46,8 +51,26 @@ pub fn run_shell() -> AppResult<()> {
 
     let loop_result = run_command_loop(&host);
     stop_dead_network_reaper(reaper);
+    // The final diagnostic snapshot must run while BackendRust and every
+    // network/cache snapshot registration are still alive. CliHost::shutdown
+    // tears those resources down, so diagnostics intentionally finish first.
+    let diagnostics_result = crate::diagnostics::shutdown();
     host.lock().expect("host poisoned").shutdown();
-    loop_result
+    combine_shutdown_results(loop_result, diagnostics_result)
+}
+
+fn combine_shutdown_results(
+    shell_result: AppResult<()>,
+    diagnostics_result: Result<(), String>,
+) -> AppResult<()> {
+    match (shell_result, diagnostics_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Err(shell_error), Err(diagnostics_error)) => Err(format!(
+            "{shell_error}; diagnostics shutdown also failed: {diagnostics_error}"
+        )),
+    }
 }
 
 fn run_command_loop(host: &Arc<Mutex<CliHost>>) -> AppResult<()> {

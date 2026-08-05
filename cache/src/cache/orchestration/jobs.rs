@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Condvar, Mutex};
+use std::time::Instant;
 
 use super::super::state::{QueuedPreWriteDrain, QueuedTempWrite};
 use crate::CacheError;
@@ -56,23 +57,43 @@ pub(crate) enum WorkerJob {
 
 #[derive(Debug, Default)]
 pub(crate) struct JobRuntime {
-    exec_queue: Mutex<VecDeque<WorkerJob>>,
+    exec_queue: Mutex<VecDeque<QueuedJob>>,
     exec_changed: Condvar,
-    send_queue: Mutex<VecDeque<WorkerJob>>,
+    send_queue: Mutex<VecDeque<QueuedJob>>,
     send_changed: Condvar,
+}
+
+#[derive(Debug)]
+struct QueuedJob {
+    job: WorkerJob,
+    queued_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::cache) struct JobQueueDiagnosticSnapshot {
+    pub exec_depth: u64,
+    pub send_depth: u64,
+    pub oldest_exec_age_micros: u64,
+    pub oldest_send_age_micros: u64,
 }
 
 impl JobRuntime {
     pub(crate) fn push_exec(&self, job: WorkerJob) {
         let mut queue = self.exec_queue.lock().unwrap();
-        queue.push_back(job);
+        queue.push_back(QueuedJob {
+            job,
+            queued_at: Instant::now(),
+        });
         drop(queue);
         self.exec_changed.notify_one();
     }
 
     pub(crate) fn push_send(&self, job: WorkerJob) {
         let mut queue = self.send_queue.lock().unwrap();
-        queue.push_back(job);
+        queue.push_back(QueuedJob {
+            job,
+            queued_at: Instant::now(),
+        });
         drop(queue);
         self.send_changed.notify_one();
     }
@@ -84,7 +105,7 @@ impl JobRuntime {
         let mut queue = self.exec_queue.lock().unwrap();
         loop {
             if let Some(job) = queue.pop_front() {
-                return Some(job);
+                return Some(job.job);
             }
             if should_stop() {
                 return None;
@@ -100,7 +121,7 @@ impl JobRuntime {
         let mut queue = self.send_queue.lock().unwrap();
         loop {
             if let Some(job) = queue.pop_front() {
-                return Some(job);
+                return Some(job.job);
             }
             if should_stop() {
                 return None;
@@ -113,4 +134,26 @@ impl JobRuntime {
         self.exec_changed.notify_all();
         self.send_changed.notify_all();
     }
+
+    pub(in crate::cache) fn try_diagnostic_snapshot(&self) -> Option<JobQueueDiagnosticSnapshot> {
+        let exec = self.exec_queue.try_lock().ok()?;
+        let send = self.send_queue.try_lock().ok()?;
+        Some(JobQueueDiagnosticSnapshot {
+            exec_depth: saturating_u64(exec.len()),
+            send_depth: saturating_u64(send.len()),
+            oldest_exec_age_micros: oldest_age(&exec),
+            oldest_send_age_micros: oldest_age(&send),
+        })
+    }
+}
+
+fn oldest_age(queue: &VecDeque<QueuedJob>) -> u64 {
+    queue
+        .front()
+        .map(|job| u64::try_from(job.queued_at.elapsed().as_micros()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn saturating_u64(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
 }

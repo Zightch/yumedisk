@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use super::abi::ActivateIncidentFn;
 use super::abi::GetAbiVersionFn;
 use super::abi::InitializeFn;
 use super::abi::NativeHost;
@@ -28,6 +29,7 @@ const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
 pub(crate) struct NativeExports {
     pub(crate) initialize: InitializeFn,
     pub(crate) start_session: StartSessionFn,
+    pub(crate) activate_incident: ActivateIncidentFn,
     pub(crate) stop_session: StopSessionFn,
     pub(crate) query_status: QueryStatusFn,
     pub(crate) query_coverage: QueryCoverageFn,
@@ -131,6 +133,7 @@ unsafe fn resolve_exports(
     let get_abi_version = resolve_address(module, c"yddr_winapi_get_abi_version")?;
     let initialize = resolve_address(module, c"yddr_winapi_initialize")?;
     let start_session = resolve_address(module, c"yddr_winapi_start_session")?;
+    let activate_incident = resolve_address(module, c"yddr_winapi_activate_incident")?;
     let stop_session = resolve_address(module, c"yddr_winapi_stop_session")?;
     let query_status = resolve_address(module, c"yddr_winapi_query_status")?;
     let query_coverage = resolve_address(module, c"yddr_winapi_query_coverage")?;
@@ -143,6 +146,7 @@ unsafe fn resolve_exports(
             NativeExports {
                 initialize: transmute::<*mut c_void, InitializeFn>(initialize),
                 start_session: transmute::<*mut c_void, StartSessionFn>(start_session),
+                activate_incident: transmute::<*mut c_void, ActivateIncidentFn>(activate_incident),
                 stop_session: transmute::<*mut c_void, StopSessionFn>(stop_session),
                 query_status: transmute::<*mut c_void, QueryStatusFn>(query_status),
                 query_coverage: transmute::<*mut c_void, QueryCoverageFn>(query_coverage),

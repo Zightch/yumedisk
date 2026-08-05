@@ -20,6 +20,7 @@ use crate::read_session;
 use crate::schema::product_event_kind;
 use crate::schema::provider;
 use crate::schema::runtime_boundary;
+use crate::schema::snapshot_flag;
 use crate::schema::span_flag;
 
 #[test]
@@ -84,8 +85,9 @@ fn keeps_correlation_across_queue_thread_io_and_winapi() {
         .iter()
         .flat_map(|file| file.events.iter())
         .filter(|event| {
-            event.header.provider_id == provider::PRODUCT
-                || event.header.provider_id == provider::WINAPI
+            (event.header.provider_id == provider::PRODUCT
+                || event.header.provider_id == provider::WINAPI)
+                && event.header.snapshot_id == 0
         })
         .collect();
     assert_eq!(events.len(), 6);
@@ -351,6 +353,7 @@ fn recorder_created_before_start_tracks_the_dynamic_session() {
         .iter()
         .flat_map(|file| file.events.iter())
         .filter(|event| event.header.provider_id == provider::PRODUCT)
+        .filter(|event| event.header.snapshot_id == 0)
         .count();
     assert_eq!(product_events, 1);
 }
@@ -406,16 +409,32 @@ fn operation_span_and_incident_contexts_do_not_cross_session_generations() {
     assert!(first_kinds.contains(&product_event_kind::SPAN_BEGIN));
     assert!(first_kinds.contains(&product_event_kind::INCIDENT));
     assert!(!first_kinds.contains(&product_event_kind::SPAN_END));
-    assert!(!first_kinds.contains(&product_event_kind::SNAPSHOT));
-
-    let second_readback = read_session(&second.directory).expect("read second product session");
+    assert!(first_kinds.contains(&product_event_kind::SNAPSHOT));
     assert!(
-        second_readback
+        first_readback
             .event_files
             .iter()
             .flat_map(|file| file.events.iter())
-            .all(|event| event.header.provider_id != provider::PRODUCT)
+            .all(|event| event.header.snapshot_id != late_snapshot.snapshot_id())
     );
+
+    let second_readback = read_session(&second.directory).expect("read second product session");
+    let second_product_events: Vec<_> = second_readback
+        .event_files
+        .iter()
+        .flat_map(|file| file.events.iter())
+        .filter(|event| event.header.provider_id == provider::PRODUCT)
+        .collect();
+    assert_eq!(second_product_events.len(), 1);
+    match decode_product_event(second_product_events[0]).expect("decode session final snapshot") {
+        Some(ProductEvent::Snapshot(snapshot)) => {
+            assert_ne!(
+                snapshot.snapshot().flags() & snapshot_flag::SESSION_FINAL,
+                0
+            );
+        }
+        other => panic!("expected session final snapshot, got {other:?}"),
+    }
 }
 
 #[test]
@@ -428,13 +447,22 @@ fn base_session_completes_without_product_runtime_events() {
 
     let readback = read_session(&info.directory).expect("read base session");
     assert!(readback.complete);
-    assert!(
-        readback
-            .event_files
-            .iter()
-            .flat_map(|file| file.events.iter())
-            .all(|event| event.header.provider_id != provider::PRODUCT)
-    );
+    let product_events: Vec<_> = readback
+        .event_files
+        .iter()
+        .flat_map(|file| file.events.iter())
+        .filter(|event| event.header.provider_id == provider::PRODUCT)
+        .collect();
+    assert_eq!(product_events.len(), 1);
+    match decode_product_event(product_events[0]).expect("decode base session final snapshot") {
+        Some(ProductEvent::Snapshot(snapshot)) => {
+            assert_ne!(
+                snapshot.snapshot().flags() & snapshot_flag::SESSION_FINAL,
+                0
+            );
+        }
+        other => panic!("expected session final snapshot, got {other:?}"),
+    }
 }
 
 fn assert_queued(outcome: RecordOutcome) {

@@ -59,6 +59,22 @@ pub(super) fn render(snapshot: &DiagnosticSnapshot) -> Vec<String> {
             recorder.critical_max_depth
         ));
     }
+    lines.push(format!(
+        "diag_incident generation={} active_incident_id={} incidents_started={} triggers_joined={} snapshots_requested={} snapshots_captured={} snapshots_unavailable={} snapshots_failed={} snapshots_dropped={} summaries_written={} registered_snapshot_providers={} worker_state={:?} activation_notifications_dropped={}",
+        status.incidents.generation,
+        status.incidents.active_incident_id,
+        status.incidents.incidents_started,
+        status.incidents.incident_triggers_joined,
+        status.incidents.snapshots_requested,
+        status.incidents.snapshots_captured,
+        status.incidents.snapshots_unavailable,
+        status.incidents.snapshots_failed,
+        status.incidents.snapshots_dropped,
+        status.incidents.summaries_written,
+        status.incidents.registered_snapshot_providers,
+        status.incidents.worker_state,
+        status.incidents.activation_notifications_dropped,
+    ));
     lines.push(render_process_status(&snapshot.process_status));
     match &snapshot.winapi_status {
         Ok(Some(native)) => lines.push(render_winapi_status(native)),
@@ -223,6 +239,7 @@ mod tests {
                     last_error: None,
                 }],
                 recorder: None,
+                incidents: Default::default(),
                 failure: None,
                 shutdown_requested: false,
             },
@@ -249,7 +266,8 @@ mod tests {
         assert!(lines[0].contains("state=stopped"));
         assert!(lines[1].contains("state=unavailable"));
         assert!(lines[2].contains("\\\"quoted\\\""));
-        assert!(lines[3].starts_with("diag_process state=stopped"));
-        assert_eq!(lines[4], "diag_winapi state=not_loaded");
+        assert!(lines[3].starts_with("diag_incident generation=0"));
+        assert!(lines[4].starts_with("diag_process state=stopped"));
+        assert_eq!(lines[5], "diag_winapi state=not_loaded");
     }
 }

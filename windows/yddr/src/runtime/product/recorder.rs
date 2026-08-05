@@ -1,7 +1,5 @@
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 
 use super::DiagnosticContext;
 use super::ProductSpan;
@@ -11,11 +9,14 @@ use crate::DiagnosticHub;
 use crate::EventPriority;
 use crate::EventRecord;
 use crate::IncidentEvent;
+use crate::IncidentSeverity;
 use crate::ProductSnapshot;
 use crate::RecordOutcome;
 use crate::RuntimePoint;
 use crate::SnapshotEvent;
 use crate::StateTransitionEvent;
+use crate::runtime::IncidentTrigger;
+use crate::runtime::identity::next_runtime_id;
 use crate::runtime::metadata::current_monotonic_ticks;
 use crate::runtime::process_hub_arc;
 use crate::schema::SpanEvent;
@@ -25,10 +26,11 @@ use crate::schema::encode_instant;
 use crate::schema::encode_snapshot;
 use crate::schema::encode_span;
 use crate::schema::encode_state_transition;
+use crate::schema::incident_flag;
+use crate::schema::incident_kind;
 use crate::schema::product_event_kind;
 use crate::schema::provider;
 
-static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 static PROCESS_PRODUCT_RECORDER: LazyLock<ProductRecorder> =
     LazyLock::new(|| ProductRecorder::new(process_hub_arc()));
 
@@ -75,7 +77,7 @@ impl ProductRecorder {
             context,
             product_event_kind::INSTANT,
             RecordMetadata::with_result(result_code),
-            || encode_instant(point),
+            |_| encode_instant(point),
         )
         .outcome
     }
@@ -92,7 +94,7 @@ impl ProductRecorder {
             context,
             product_event_kind::INSTANT,
             RecordMetadata::with_stack(result_code),
-            || encode_instant(point),
+            |_| encode_instant(point),
         )
         .outcome
     }
@@ -117,7 +119,7 @@ impl ProductRecorder {
             context,
             product_event_kind::COUNTER,
             RecordMetadata::default(),
-            || encode_counter(event),
+            |_| encode_counter(event),
         )
         .outcome
     }
@@ -133,7 +135,7 @@ impl ProductRecorder {
             context,
             product_event_kind::STATE_TRANSITION,
             RecordMetadata::default(),
-            || encode_state_transition(event),
+            |_| encode_state_transition(event),
         )
         .outcome
     }
@@ -144,14 +146,31 @@ impl ProductRecorder {
         event: IncidentEvent,
         result_code: i64,
     ) -> RecordedIncident {
-        let context = context.with_incident_id(self.next_id()).with_snapshot_id(0);
+        let context = context.with_snapshot_id(0);
+        let source_flags = event.flags
+            & (incident_flag::SOURCE_TRANSPORT
+                | incident_flag::SOURCE_SESSION
+                | incident_flag::SOURCE_CACHE
+                | incident_flag::SOURCE_DROP);
+        let trigger = IncidentTrigger {
+            kind: event.incident_kind,
+            severity: event.severity,
+            code: event.trigger_code,
+            source_flag: incident_flag::SOURCE_PRODUCT | source_flags,
+        };
         let admission = self.record(
             EventPriority::Critical,
             context,
             product_event_kind::INCIDENT,
-            RecordMetadata::with_stack(result_code),
-            || encode_incident(event),
+            RecordMetadata::with_incident(result_code, trigger),
+            |boundary_flag| {
+                encode_incident(IncidentEvent {
+                    flags: event.flags | incident_flag::SOURCE_PRODUCT | boundary_flag,
+                    ..event
+                })
+            },
         );
+        let context = context.with_incident_id(admission.incident_id);
         let context = match admission.generation {
             0 => context,
             generation => context.with_diagnostic_generation(generation),
@@ -172,8 +191,9 @@ impl ProductRecorder {
             context,
             product_event_kind::SNAPSHOT,
             RecordMetadata::default(),
-            move || encode_snapshot(&event),
+            move |_| encode_snapshot(&event),
         );
+        let context = context.with_incident_id(admission.incident_id);
         let context = match admission.generation {
             0 => context,
             generation => context.with_diagnostic_generation(generation),
@@ -183,12 +203,7 @@ impl ProductRecorder {
     }
 
     pub(crate) fn next_id(&self) -> u64 {
-        loop {
-            let id = NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
-            if id != 0 {
-                return id;
-            }
-        }
+        next_runtime_id()
     }
 
     pub(super) fn record_span(
@@ -199,7 +214,7 @@ impl ProductRecorder {
         event: SpanEvent,
         metadata: RecordMetadata,
     ) -> RecordAdmission {
-        self.record(priority, context, event_kind, metadata, || {
+        self.record(priority, context, event_kind, metadata, |_| {
             encode_span(event)
         })
     }
@@ -207,13 +222,13 @@ impl ProductRecorder {
     fn record<EncodePayload>(
         &self,
         priority: EventPriority,
-        context: DiagnosticContext,
+        mut context: DiagnosticContext,
         event_kind: u16,
         metadata: RecordMetadata,
         encode_payload: EncodePayload,
     ) -> RecordAdmission
     where
-        EncodePayload: FnOnce() -> Vec<u8>,
+        EncodePayload: FnOnce(u32) -> Vec<u8>,
     {
         let lease = match context.diagnostic_generation() {
             0 => self.hub.try_enter(),
@@ -224,23 +239,69 @@ impl ProductRecorder {
         };
         let generation = lease.generation();
         let monotonic_ticks = current_monotonic_ticks();
-        let mut header = context.event_header(provider::PRODUCT, event_kind);
-        header.monotonic_ticks = monotonic_ticks;
-        header.duration_ticks = match metadata.duration_start_ticks {
+        let duration_ticks = match metadata.duration_start_ticks {
             0 => 0,
             started_ticks => monotonic_ticks.saturating_sub(started_ticks),
         };
+        let trigger = metadata.trigger.or_else(|| {
+            if metadata.result_code != 0 {
+                Some(IncidentTrigger {
+                    kind: incident_kind::SYSTEM_ERROR,
+                    severity: IncidentSeverity::ERROR,
+                    code: metadata.result_code.unsigned_abs(),
+                    source_flag: incident_flag::SOURCE_PRODUCT,
+                })
+            } else if metadata.duration_start_ticks != 0
+                && lease.info().clock.frequency_hz != 0
+                && duration_ticks >= lease.info().clock.frequency_hz.saturating_mul(2)
+            {
+                Some(IncidentTrigger {
+                    kind: incident_kind::SLOW_CALL,
+                    severity: IncidentSeverity::WARNING,
+                    code: duration_ticks,
+                    source_flag: incident_flag::SOURCE_PRODUCT,
+                })
+            } else {
+                None
+            }
+        });
+        let activation = trigger
+            .map(|trigger| {
+                self.hub
+                    .incident_coordinator()
+                    .activate(generation, monotonic_ticks, trigger)
+            })
+            .unwrap_or_else(crate::runtime::IncidentActivation::disabled);
+        if context.incident_id() == 0 {
+            let incident_id = if activation.incident_id != 0 {
+                activation.incident_id
+            } else {
+                self.hub
+                    .incident_coordinator()
+                    .active_incident_id(generation, monotonic_ticks)
+            };
+            context = context.with_incident_id(incident_id);
+        }
+        let mut header = context.event_header(provider::PRODUCT, event_kind);
+        header.session_generation = generation;
+        header.monotonic_ticks = monotonic_ticks;
+        header.duration_ticks = duration_ticks;
         header.result_code = metadata.result_code;
         if metadata.should_capture_stack(header.duration_ticks, lease.info().clock.frequency_hz) {
             header.stack_id = self.stacks.capture_and_record(&lease, priority);
         }
-        let event = EventRecord::new(header, encode_payload())
+        let recorded_header = header.clone();
+        let event = EventRecord::new(header, encode_payload(activation.boundary_flag))
             .expect("bounded YDDR product payload must fit the event envelope");
         let outcome = lease.record_event(priority, event);
+        let incidents = self.hub.incident_coordinator();
+        incidents.observe_recorded_event(&recorded_header, outcome);
+        incidents.request_start_snapshot(activation);
         RecordAdmission {
             outcome,
             generation,
             monotonic_ticks,
+            incident_id: context.incident_id(),
         }
     }
 }
@@ -305,6 +366,7 @@ pub(super) struct RecordMetadata {
     capture_stack: bool,
     capture_stack_on_failure: bool,
     capture_stack_on_slow: bool,
+    trigger: Option<IncidentTrigger>,
 }
 
 impl RecordMetadata {
@@ -315,6 +377,7 @@ impl RecordMetadata {
             capture_stack: false,
             capture_stack_on_failure: true,
             capture_stack_on_slow: false,
+            trigger: None,
         }
     }
 
@@ -325,6 +388,18 @@ impl RecordMetadata {
             capture_stack: true,
             capture_stack_on_failure: false,
             capture_stack_on_slow: false,
+            trigger: None,
+        }
+    }
+
+    const fn with_incident(result_code: i64, trigger: IncidentTrigger) -> Self {
+        Self {
+            duration_start_ticks: 0,
+            result_code,
+            capture_stack: true,
+            capture_stack_on_failure: false,
+            capture_stack_on_slow: false,
+            trigger: Some(trigger),
         }
     }
 
@@ -339,6 +414,7 @@ impl RecordMetadata {
             capture_stack,
             capture_stack_on_failure: true,
             capture_stack_on_slow: true,
+            trigger: None,
         }
     }
 
@@ -357,6 +433,7 @@ pub(super) struct RecordAdmission {
     pub(super) outcome: RecordOutcome,
     pub(super) generation: u64,
     pub(super) monotonic_ticks: u64,
+    pub(super) incident_id: u64,
 }
 
 impl RecordAdmission {
@@ -365,6 +442,7 @@ impl RecordAdmission {
             outcome: RecordOutcome::Disabled,
             generation: 0,
             monotonic_ticks: 0,
+            incident_id: 0,
         }
     }
 }

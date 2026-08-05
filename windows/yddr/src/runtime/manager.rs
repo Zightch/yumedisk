@@ -19,6 +19,7 @@ use super::DiagnosticProvider;
 use super::DiagnosticProviderAvailability;
 use super::DiagnosticSessionHandle;
 use super::DiagnosticSessionInfo;
+use super::IncidentCoordinatorStatus;
 use super::ProviderSession;
 use super::RecorderConfig;
 use super::RecorderMetricsSnapshot;
@@ -149,6 +150,7 @@ pub struct DiagnosticStatus {
     pub session: Option<DiagnosticSessionInfo>,
     pub providers: Vec<DiagnosticProviderStatus>,
     pub recorder: Option<RecorderMetricsSnapshot>,
+    pub incidents: IncidentCoordinatorStatus,
     pub failure: Option<DiagnosticFailure>,
     pub shutdown_requested: bool,
 }
@@ -185,7 +187,7 @@ pub struct DiagnosticSessionManager {
 impl DiagnosticSessionManager {
     pub(crate) fn build(
         mut config: DiagnosticManagerConfig,
-        providers: Vec<Arc<dyn DiagnosticProvider>>,
+        external_providers: Vec<Arc<dyn DiagnosticProvider>>,
         hub: Arc<DiagnosticHub>,
     ) -> Result<Self, InstallProcessManagerError> {
         validate_component(&config.component)?;
@@ -215,6 +217,11 @@ impl DiagnosticSessionManager {
             ))
         })?;
 
+        let incident_provider: Arc<dyn DiagnosticProvider> = hub.incident_coordinator();
+        let mut providers = Vec::with_capacity(external_providers.len() + 1);
+        providers.push(incident_provider);
+        providers.extend(external_providers);
+
         let mut provider_names = HashSet::new();
         for provider in &providers {
             let name = provider.name();
@@ -230,6 +237,7 @@ impl DiagnosticSessionManager {
             .iter()
             .map(|provider| initial_provider_status(provider.as_ref()))
             .collect();
+        let incident_status = hub.incident_status();
         Ok(Self {
             config,
             providers,
@@ -243,6 +251,7 @@ impl DiagnosticSessionManager {
                     session: None,
                     providers: provider_statuses,
                     recorder: None,
+                    incidents: incident_status,
                     failure: None,
                     shutdown_requested: false,
                 },
@@ -259,6 +268,7 @@ impl DiagnosticSessionManager {
             status.recorder = Some(resources.gate.recorder().metrics());
         }
         drop(state);
+        status.incidents = self.hub.incident_status();
         status.shutdown_requested = self.shutdown_requested.load(Ordering::Acquire);
         status
     }
@@ -465,6 +475,7 @@ impl DiagnosticSessionManager {
             info.clone(),
             DiagnosticSessionHandle::new(Arc::clone(&gate)),
             Arc::clone(&recorder),
+            self.hub.incident_coordinator(),
         );
         let mut resources = SessionResources {
             info: info.clone(),

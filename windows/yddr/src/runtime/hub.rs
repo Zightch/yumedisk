@@ -8,8 +8,14 @@ use std::sync::atomic::Ordering;
 
 use super::DiagnosticSessionLease;
 use super::EventPriority;
+use super::IncidentCoordinator;
+use super::IncidentCoordinatorStatus;
 use super::RecordOutcome;
 use super::SessionGate;
+use super::SnapshotCapture;
+use super::SnapshotProviderRegistration;
+use super::SnapshotRegistrationError;
+use super::SnapshotRequestContext;
 use super::session::SessionGateError;
 use crate::DictionaryRecord;
 use crate::EventRecord;
@@ -19,6 +25,7 @@ static PROCESS_HUB: LazyLock<Arc<DiagnosticHub>> = LazyLock::new(|| Arc::new(Dia
 pub struct DiagnosticHub {
     active_generation: AtomicU64,
     active: RwLock<Option<Arc<SessionGate>>>,
+    incidents: Arc<IncidentCoordinator>,
 }
 
 impl DiagnosticHub {
@@ -26,7 +33,29 @@ impl DiagnosticHub {
         Self {
             active_generation: AtomicU64::new(0),
             active: RwLock::new(None),
+            incidents: Arc::new(IncidentCoordinator::new()),
         }
+    }
+
+    pub fn register_snapshot_provider<F>(
+        &self,
+        source_id: u32,
+        snapshot_kind: u32,
+        callback: F,
+    ) -> Result<SnapshotProviderRegistration, SnapshotRegistrationError>
+    where
+        F: Fn(SnapshotRequestContext) -> SnapshotCapture + Send + Sync + 'static,
+    {
+        self.incidents
+            .register_snapshot_provider(source_id, snapshot_kind, callback)
+    }
+
+    pub fn incident_status(&self) -> IncidentCoordinatorStatus {
+        self.incidents.status()
+    }
+
+    pub(crate) fn incident_coordinator(&self) -> Arc<IncidentCoordinator> {
+        Arc::clone(&self.incidents)
     }
 
     pub fn active_generation(&self) -> Option<u64> {

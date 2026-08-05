@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::TryLockError;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
@@ -15,6 +16,8 @@ use super::protocol_client::SessionCloseNotice;
 use super::protocol_client::WriteAtRequest;
 use super::runtime_config::NetworkRuntimeConfig;
 use super::runtime_config::NetworkRuntimeConfigHandle;
+use crate::diagnostics::DiskSessionDiagnosticSnapshot;
+use crate::diagnostics::error_kind;
 
 const STATE_OPEN: u8 = 0;
 const STATE_CLOSING: u8 = 1;
@@ -88,6 +91,28 @@ impl DiskSession {
             .lock()
             .expect("disk session terminal_error poisoned")
             .is_some()
+    }
+
+    pub fn try_diagnostic_snapshot(&self) -> DiskSessionDiagnosticSnapshot {
+        let connection = self.connection.try_diagnostic_snapshot();
+        let mut snapshot = DiskSessionDiagnosticSnapshot {
+            session_id: self.session_id,
+            lifecycle_state: self.lifecycle.state.load(Ordering::Acquire),
+            connection_alive: connection.connected,
+            ..DiskSessionDiagnosticSnapshot::default()
+        };
+        match self.lifecycle.terminal_error.try_lock() {
+            Ok(error) => fill_terminal_snapshot(&mut snapshot, error.as_ref()),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(error)) => {
+                fill_terminal_snapshot(&mut snapshot, error.into_inner().as_ref())
+            }
+        }
+        if let Some(active) = self.connection.try_is_session_active(self.session_id) {
+            snapshot.session_active_available = true;
+            snapshot.session_active = active;
+        }
+        snapshot
     }
 
     pub(crate) fn mark_closed(&self) {
@@ -258,6 +283,15 @@ impl DiskSession {
     }
 }
 
+fn fill_terminal_snapshot(
+    snapshot: &mut DiskSessionDiagnosticSnapshot,
+    error: Option<&NetworkClientError>,
+) {
+    snapshot.terminal_available = true;
+    snapshot.terminal = error.is_some();
+    snapshot.terminal_error_kind = error.map(error_kind).unwrap_or(0);
+}
+
 fn map_request_error<'a>(
     session: &'a DiskSession,
 ) -> impl FnOnce(ProtocolClientError) -> NetworkClientError + 'a {
@@ -355,6 +389,34 @@ mod tests {
 
         assert_eq!(session.session_id(), 77);
         assert!(!session.is_closed());
+    }
+
+    #[test]
+    fn disk_session_diagnostic_snapshot_reports_terminal_state_and_contention() {
+        let connection = staged_connection("zydn://127.0.0.1:1", 78);
+        let session = DiskSession::new(connection, 78, default_runtime_config_handle())
+            .expect("session should build");
+
+        let initial = session.try_diagnostic_snapshot();
+        assert!(initial.terminal_available);
+        assert!(!initial.terminal);
+        assert!(initial.session_active_available);
+        assert!(initial.session_active);
+
+        session.mark_terminal(NetworkClientError::SessionUnavailable);
+        let terminal = session.try_diagnostic_snapshot();
+        assert!(terminal.terminal_available);
+        assert!(terminal.terminal);
+        assert_eq!(terminal.terminal_error_kind, 7);
+
+        let terminal_guard = session
+            .lifecycle
+            .terminal_error
+            .lock()
+            .expect("terminal error should not be poisoned");
+        let contended = session.try_diagnostic_snapshot();
+        assert!(!contended.terminal_available);
+        drop(terminal_guard);
     }
 
     #[test]

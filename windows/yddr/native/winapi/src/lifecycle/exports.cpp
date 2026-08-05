@@ -8,7 +8,8 @@ static_assert(sizeof(YddrWinApiCoverageRecord) == 320, "unexpected coverage reco
 static_assert(sizeof(YddrWinApiCoverageQuery) == 56, "unexpected coverage query layout");
 static_assert(sizeof(YddrWinApiHost) == 32, "unexpected YDDR WinAPI host layout");
 static_assert(sizeof(YddrWinApiSessionConfig) == 32, "unexpected YDDR session layout");
-static_assert(sizeof(YddrWinApiStatus) == 128, "unexpected YDDR status layout");
+static_assert(sizeof(YddrWinApiIncidentActivation) == 32, "unexpected incident activation layout");
+static_assert(sizeof(YddrWinApiStatus) == 144, "unexpected YDDR status layout");
 
 extern "C" {
 
@@ -34,6 +35,15 @@ uint32_t YDDR_WINAPI_CALL yddr_winapi_start_session(
     const YddrWinApiSessionConfig* config) {
     try {
         return yddr::winapi::Observer::instance().start_session(config);
+    } catch (...) {
+        return YDDR_WINAPI_RESULT_SYSTEM_ERROR;
+    }
+}
+
+uint32_t YDDR_WINAPI_CALL yddr_winapi_activate_incident(
+    const YddrWinApiIncidentActivation* activation) {
+    try {
+        return yddr::winapi::Observer::instance().activate_incident(activation);
     } catch (...) {
         return YDDR_WINAPI_RESULT_SYSTEM_ERROR;
     }

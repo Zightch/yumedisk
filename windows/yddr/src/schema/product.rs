@@ -11,8 +11,10 @@ const SPAN_BYTES: usize = 72;
 const COUNTER_BYTES: usize = 24;
 const STATE_TRANSITION_BYTES: usize = 24;
 const INCIDENT_BYTES: usize = 24;
-const SNAPSHOT_HEADER_BYTES: usize = 24;
+const SNAPSHOT_HEADER_BYTES_V1: usize = 24;
+const SNAPSHOT_HEADER_BYTES: usize = 32;
 const SNAPSHOT_ENTRY_BYTES: usize = 16;
+const INCIDENT_SUMMARY_BYTES: usize = 96;
 
 pub mod product_event_kind {
     pub const INSTANT: u16 = 1;
@@ -22,6 +24,7 @@ pub mod product_event_kind {
     pub const STATE_TRANSITION: u16 = 5;
     pub const INCIDENT: u16 = 6;
     pub const SNAPSHOT: u16 = 7;
+    pub const INCIDENT_SUMMARY: u16 = 8;
 }
 
 pub mod runtime_boundary {
@@ -36,6 +39,60 @@ pub mod runtime_boundary {
 
 pub mod span_flag {
     pub const ABANDONED: u32 = 1;
+}
+
+pub mod incident_kind {
+    pub const SYSTEM_ERROR: u32 = 1;
+    pub const SLOW_CALL: u32 = 2;
+    pub const WINAPI_FAILURE: u32 = 3;
+    pub const TRANSPORT_FAILURE: u32 = 4;
+    pub const SESSION_UNAVAILABLE: u32 = 5;
+    pub const DROP_DECISION: u32 = 6;
+    pub const CACHE_FAILURE: u32 = 7;
+}
+
+pub mod incident_flag {
+    pub const START: u32 = 1 << 0;
+    pub const JOIN: u32 = 1 << 1;
+    pub const SOURCE_PRODUCT: u32 = 1 << 8;
+    pub const SOURCE_WINAPI: u32 = 1 << 9;
+    pub const SOURCE_TRANSPORT: u32 = 1 << 10;
+    pub const SOURCE_SESSION: u32 = 1 << 11;
+    pub const SOURCE_CACHE: u32 = 1 << 12;
+    pub const SOURCE_DROP: u32 = 1 << 13;
+}
+
+pub mod snapshot_flag {
+    pub const INCIDENT_START: u32 = 1 << 0;
+    pub const INCIDENT_FINAL: u32 = 1 << 1;
+    pub const SESSION_FINAL: u32 = 1 << 2;
+    pub const UNAVAILABLE: u32 = 1 << 3;
+    pub const FAILED: u32 = 1 << 4;
+    pub const BUDGET_EXCEEDED: u32 = 1 << 5;
+}
+
+pub mod snapshot_source {
+    pub const INCIDENT_COORDINATOR: u32 = 1;
+    pub const NETWORK_CORE: u32 = 2;
+    pub const CACHE: u32 = 3;
+    pub const BACKEND: u32 = 4;
+    pub const NETWORK_MOUNTS: u32 = 5;
+}
+
+pub mod snapshot_kind {
+    pub const INCIDENT_COORDINATOR: u32 = 1;
+    pub const NETWORK_CONNECTION: u32 = 2;
+    pub const NETWORK_TRANSPORT: u32 = 3;
+    pub const NETWORK_DISK_SESSION: u32 = 4;
+    pub const CACHE: u32 = 5;
+    pub const BACKEND: u32 = 6;
+    pub const NETWORK_MOUNTS: u32 = 7;
+}
+
+pub mod incident_summary_flag {
+    pub const WINDOW_ELAPSED: u32 = 1 << 0;
+    pub const REPLACED: u32 = 1 << 1;
+    pub const SESSION_STOPPED: u32 = 1 << 2;
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -246,6 +303,7 @@ impl SnapshotEntry {
 pub struct ProductSnapshot {
     snapshot_kind: u32,
     flags: u32,
+    source_id: u32,
     entries: Vec<SnapshotEntry>,
 }
 
@@ -263,12 +321,18 @@ impl ProductSnapshot {
         Ok(Self {
             snapshot_kind,
             flags: 0,
+            source_id: 0,
             entries,
         })
     }
 
     pub fn with_flags(mut self, flags: u32) -> Self {
         self.flags = flags;
+        self
+    }
+
+    pub fn with_source_id(mut self, source_id: u32) -> Self {
+        self.source_id = source_id;
         self
     }
 
@@ -280,6 +344,10 @@ impl ProductSnapshot {
         self.flags
     }
 
+    pub const fn source_id(&self) -> u32 {
+        self.source_id
+    }
+
     pub fn entries(&self) -> &[SnapshotEntry] {
         &self.entries
     }
@@ -289,6 +357,26 @@ impl ProductSnapshot {
 pub struct SnapshotEvent {
     snapshot_id: u64,
     snapshot: ProductSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncidentSummaryEvent {
+    pub flags: u32,
+    pub trigger_count: u32,
+    pub snapshot_requested: u32,
+    pub snapshot_captured: u32,
+    pub snapshot_unavailable: u32,
+    pub snapshot_failed: u32,
+    pub snapshot_dropped: u32,
+    pub product_events: u64,
+    pub winapi_events: u64,
+    pub process_events: u64,
+    pub started_ticks: u64,
+    pub ended_ticks: u64,
+    pub pre_window_ticks: u64,
+    pub post_window_ticks: u64,
+    pub incident_kind: u32,
+    pub close_reason: u32,
 }
 
 impl SnapshotEvent {
@@ -317,6 +405,7 @@ pub enum ProductEvent {
     StateTransition(StateTransitionEvent),
     Incident(IncidentEvent),
     Snapshot(SnapshotEvent),
+    IncidentSummary(IncidentSummaryEvent),
 }
 
 pub fn decode_product_event(
@@ -335,6 +424,9 @@ pub fn decode_product_event(
         }
         product_event_kind::INCIDENT => ProductEvent::Incident(decode_incident(&event.payload)?),
         product_event_kind::SNAPSHOT => ProductEvent::Snapshot(decode_snapshot(&event.payload)?),
+        product_event_kind::INCIDENT_SUMMARY => {
+            ProductEvent::IncidentSummary(decode_incident_summary(&event.payload)?)
+        }
         _ => return Ok(None),
     };
     Ok(Some(decoded))
@@ -389,12 +481,34 @@ pub(crate) fn encode_snapshot(event: &SnapshotEvent) -> Vec<u8> {
     put_u32(&mut payload, 8, event.snapshot.flags);
     put_u32(&mut payload, 12, event.snapshot.entries.len() as u32);
     put_u64(&mut payload, 16, event.snapshot_id);
+    put_u32(&mut payload, 24, event.snapshot.source_id);
     for (index, entry) in event.snapshot.entries.iter().enumerate() {
         let offset = SNAPSHOT_HEADER_BYTES + index * SNAPSHOT_ENTRY_BYTES;
         put_u32(&mut payload, offset, entry.field_id);
         put_u32(&mut payload, offset + 4, entry.flags);
         put_i64(&mut payload, offset + 8, entry.value);
     }
+    payload
+}
+
+pub(crate) fn encode_incident_summary(event: IncidentSummaryEvent) -> Vec<u8> {
+    let mut payload = payload_with_prefix(INCIDENT_SUMMARY_BYTES);
+    put_u32(&mut payload, 4, event.flags);
+    put_u32(&mut payload, 8, event.trigger_count);
+    put_u32(&mut payload, 12, event.snapshot_requested);
+    put_u32(&mut payload, 16, event.snapshot_captured);
+    put_u32(&mut payload, 20, event.snapshot_unavailable);
+    put_u32(&mut payload, 24, event.snapshot_failed);
+    put_u32(&mut payload, 28, event.snapshot_dropped);
+    put_u64(&mut payload, 32, event.product_events);
+    put_u64(&mut payload, 40, event.winapi_events);
+    put_u64(&mut payload, 48, event.process_events);
+    put_u64(&mut payload, 56, event.started_ticks);
+    put_u64(&mut payload, 64, event.ended_ticks);
+    put_u64(&mut payload, 72, event.pre_window_ticks);
+    put_u64(&mut payload, 80, event.post_window_ticks);
+    put_u32(&mut payload, 88, event.incident_kind);
+    put_u32(&mut payload, 92, event.close_reason);
     payload
 }
 
@@ -500,7 +614,7 @@ fn decode_incident(payload: &[u8]) -> Result<IncidentEvent, ProductEventCodecErr
 }
 
 fn decode_snapshot(payload: &[u8]) -> Result<SnapshotEvent, ProductEventCodecError> {
-    let header_bytes = validate_prefix(payload, SNAPSHOT_HEADER_BYTES)?;
+    let header_bytes = validate_prefix(payload, SNAPSHOT_HEADER_BYTES_V1)?;
     let count = read_u32(payload, 12) as usize;
     if count > MAX_SNAPSHOT_ENTRIES {
         return Err(ProductEventCodecError::TooManySnapshotEntries {
@@ -535,8 +649,35 @@ fn decode_snapshot(payload: &[u8]) -> Result<SnapshotEvent, ProductEventCodecErr
         snapshot: ProductSnapshot {
             snapshot_kind: read_u32(payload, 4),
             flags: read_u32(payload, 8),
+            source_id: if header_bytes >= SNAPSHOT_HEADER_BYTES {
+                read_u32(payload, 24)
+            } else {
+                0
+            },
             entries,
         },
+    })
+}
+
+fn decode_incident_summary(payload: &[u8]) -> Result<IncidentSummaryEvent, ProductEventCodecError> {
+    validate_fixed_payload(payload, INCIDENT_SUMMARY_BYTES)?;
+    Ok(IncidentSummaryEvent {
+        flags: read_u32(payload, 4),
+        trigger_count: read_u32(payload, 8),
+        snapshot_requested: read_u32(payload, 12),
+        snapshot_captured: read_u32(payload, 16),
+        snapshot_unavailable: read_u32(payload, 20),
+        snapshot_failed: read_u32(payload, 24),
+        snapshot_dropped: read_u32(payload, 28),
+        product_events: read_u64(payload, 32),
+        winapi_events: read_u64(payload, 40),
+        process_events: read_u64(payload, 48),
+        started_ticks: read_u64(payload, 56),
+        ended_ticks: read_u64(payload, 64),
+        pre_window_ticks: read_u64(payload, 72),
+        post_window_ticks: read_u64(payload, 80),
+        incident_kind: read_u32(payload, 88),
+        close_reason: read_u32(payload, 92),
     })
 }
 

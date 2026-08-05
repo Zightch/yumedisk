@@ -6,6 +6,7 @@ use std::time::Instant;
 use super::abi::NativeCoverageQuery;
 use super::abi::NativeCoverageRecord;
 use super::abi::NativeHost;
+use super::abi::NativeIncidentActivation;
 use super::abi::NativeSessionConfig;
 use super::abi::NativeStatus;
 use super::abi::RESULT_OK;
@@ -23,13 +24,19 @@ use crate::AbiVersion;
 use crate::DiagnosticProvider;
 use crate::ProviderError;
 use crate::ProviderSession;
+use crate::runtime::IncidentActivationRegistration;
 
 pub use super::loader::WinApiLoadError;
 
 pub struct WinApiObserver {
     native: LoadedWinApi,
     bridge: &'static BridgeState,
-    lifecycle: Mutex<()>,
+    lifecycle: Mutex<Lifecycle>,
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    activation: Option<IncidentActivationRegistration>,
 }
 
 impl WinApiObserver {
@@ -41,7 +48,7 @@ impl WinApiObserver {
         Ok(Arc::new(Self {
             native,
             bridge,
-            lifecycle: Mutex::new(()),
+            lifecycle: Mutex::new(Lifecycle::default()),
         }))
     }
 
@@ -59,7 +66,11 @@ impl WinApiObserver {
         self.native.module()
     }
 
-    fn start_native(&self, session: ProviderSession) -> Result<(), ProviderError> {
+    fn start_native(
+        &self,
+        session: ProviderSession,
+        lifecycle: &mut Lifecycle,
+    ) -> Result<(), ProviderError> {
         self.bridge
             .start(session.clone())
             .map_err(ProviderError::new)?;
@@ -67,6 +78,18 @@ impl WinApiObserver {
         // SAFETY: the export was validated and config is readable for this call.
         let result = unsafe { (self.native.exports.start_session)(&config) };
         if result == RESULT_OK {
+            let exports = self.native.exports;
+            let activation = session.register_incident_activation_sink(Arc::new(move |notice| {
+                let activation = NativeIncidentActivation::new(
+                    notice.generation,
+                    notice.incident_id,
+                    notice.until_ticks,
+                );
+                // SAFETY: the export table remains valid for the process-pinned observer module,
+                // and the activation structure is readable for this non-blocking atomic call.
+                (unsafe { (exports.activate_incident)(&activation) }) == RESULT_OK
+            }));
+            lifecycle.activation = Some(activation);
             Ok(())
         } else {
             self.bridge.stop();
@@ -74,7 +97,11 @@ impl WinApiObserver {
         }
     }
 
-    fn stop_native(&self, deadline: Instant) -> Result<(), ProviderError> {
+    fn stop_native(
+        &self,
+        deadline: Instant,
+        lifecycle: &mut Lifecycle,
+    ) -> Result<(), ProviderError> {
         let native_status = self.status()?;
         if matches!(
             native_status.state,
@@ -92,6 +119,7 @@ impl WinApiObserver {
             .record_coverage(&records)
             .map_err(ProviderError::new)?;
         self.bridge.stop();
+        lifecycle.activation = None;
         Ok(())
     }
 
@@ -122,7 +150,11 @@ impl WinApiObserver {
         Ok(records)
     }
 
-    fn shutdown_native(&self, deadline: Instant) -> Result<(), ProviderError> {
+    fn shutdown_native(
+        &self,
+        deadline: Instant,
+        lifecycle: &mut Lifecycle,
+    ) -> Result<(), ProviderError> {
         let timeout_ms = remaining_milliseconds(deadline)?;
         // SAFETY: the export was validated at load time.
         let result = unsafe { (self.native.exports.shutdown)(timeout_ms) };
@@ -130,6 +162,7 @@ impl WinApiObserver {
             return Err(native_provider_error("shutdown", result, None));
         }
         self.bridge.stop();
+        lifecycle.activation = None;
         Ok(())
     }
 }
@@ -140,27 +173,27 @@ impl DiagnosticProvider for WinApiObserver {
     }
 
     fn start(&self, session: ProviderSession, _deadline: Instant) -> Result<(), ProviderError> {
-        let _guard = self
+        let mut lifecycle = self
             .lifecycle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.start_native(session)
+        self.start_native(session, &mut lifecycle)
     }
 
     fn stop(&self, deadline: Instant) -> Result<(), ProviderError> {
-        let _guard = self
+        let mut lifecycle = self
             .lifecycle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.stop_native(deadline)
+        self.stop_native(deadline, &mut lifecycle)
     }
 
     fn shutdown(&self, deadline: Instant) -> Result<(), ProviderError> {
-        let _guard = self
+        let mut lifecycle = self
             .lifecycle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.shutdown_native(deadline)
+        self.shutdown_native(deadline, &mut lifecycle)
     }
 }
 
@@ -188,6 +221,8 @@ pub struct WinApiObserverStatus {
     pub coverage_unknown: u32,
     pub coverage_dynamic: u32,
     pub coverage_capacity: u32,
+    pub active_incident_id: u64,
+    pub incident_until_qpc: u64,
 }
 
 impl WinApiObserverStatus {
@@ -215,6 +250,8 @@ impl WinApiObserverStatus {
             coverage_unknown: status.coverage_unknown,
             coverage_dynamic: status.coverage_dynamic,
             coverage_capacity: status.coverage_capacity,
+            active_incident_id: status.active_incident_id,
+            incident_until_qpc: status.incident_until_qpc,
         }
     }
 }

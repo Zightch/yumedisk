@@ -2,7 +2,7 @@
 
 > 状态：当前活跃 TODO。
 >
-> 当前范围：基于已经完成 WinAPI 分域、覆盖报告、事件栈、模块身份和进程资源观测闭环，并通过 `rust-cli + vm_win11` 真实 session 验收的诊断主链，继续统一 incident/snapshot/Drop Debug，再接入 Windows `tauri-client` 正式产品流程；覆盖宿主进程以及静态链接或动态加载进该进程的本项目用户态模块。本轮不改 KMDF/SCSI 驱动，不开启远端 server 诊断。
+> 当前范围：基于已经完成 WinAPI 分域、覆盖报告、事件栈、模块身份、进程资源观测、统一 incident/snapshot/Drop Debug，并通过 `rust-cli + vm_win11` 真实断连 session 验收的诊断主链，下一步接入 Windows `tauri-client` 正式产品流程；覆盖宿主进程以及静态链接或动态加载进该进程的本项目用户态模块。本轮不改 KMDF/SCSI 驱动，不开启远端 server 诊断。
 >
 > 进度归档：已完成事实统一写入 [docs/progress/README.md](../progress/README.md) 所指向的当日进度文档；本文只保留当前目标、现状、未完成工作和开发约束。
 
@@ -264,7 +264,11 @@ complete.marker
 - `ProcessObserver` 已用唯一低频线程采集 working set、private/commit、虚拟地址分类、handle/thread/heap、进程 I/O、recorder 队列/落盘/丢弃量和协作式 allocation counters；只在变化、heartbeat、initial/final 边界写事件，停止可由条件变量立即唤醒并在 deadline 超时后保留 worker 供重试。
 - 产品事件与 WinAPI 事件已共用 session 级 stack/string/module ID 空间；非零结果、incident、abandoned/慢 span 和显式事件可记录调用栈。首版明确采用 `EVENT_STACKS_ONLY`，不使用 `SuspendThread`、PSS 或默认 ETW 去周期暂停业务线程。
 - 模块记录已包含 load/unload、base/size、路径 hash、build ID 和 PDB GUID/age，且不泄露完整路径；离线 `StackReport` 可合并周期模块身份与 WinAPI 即时模块事件，正确处理 unload/base reuse，将 raw frame 映射到 module/RVA，并允许按身份注入符号解析器。
-- 当前 incident 只存在于 WinAPI provider 内部的错误/慢调用窗口，尚未与产品运行时 incident coordinator、network-core、缓存和最终 drop snapshot 统一。
+- 当前已经建立进程唯一 incident coordinator。产品错误、非预期慢调用、WinAPI 真实失败、transport/session 失效、cache failure 和 drop 决策共用一个 5 秒事故窗口与主 incident ID；窗口内触发只做 join，结束时写事件计数、snapshot 结果和 close reason summary。
+- incident worker 已异步完成事故开始、事故结束和 session final snapshot；snapshot registry 使用 RAII registration，回调只允许有界 `try_lock` 与数字转换，锁竞争、失败、超预算和落盘拒绝均有明确状态。停止阶段通过 final reserve 保留事故收束，不依赖普通事件剩余容量。
+- BackendRust、network-core 和 cache 已分别公开中立的弱引用数字快照，不反向依赖 YDDR。现场覆盖 AppKernel/Backend 队列、网络 pending/heartbeat/三级发送队列/当前 frame/TLS I/O pump、DiskSession 生命周期，以及 cache dirty/temp/pre-write/job age/heavy-I/O；不记录地址、disk ID、路径、payload、领盘码或 secret。
+- `rust-cli` 已完成 snapshot 注册和 transport/session/cache/drop/AppKernel 故障入口适配；transport 在状态销毁前提交 inline 快照，产品触发可加入 WinAPI 已开启的同一 incident。进程退出顺序固定为先完成 YDDR final snapshot，再销毁 `CliHost` 中的 Backend/network/cache 对象。
+- `session-inspect` 已能汇总唯一 incident ID、产品/WinAPI 触发、summary、snapshot source/kind/phase 与 unavailable/failed/budget 状态；`vm_win11` 的容量、正常挂载、空闲断连和读负载断连 session 均已验证 complete、snapshot 无丢弃且 stop 不死锁。
 - 当前全量 wait/sync 观测在驱动 I/O 洪峰下仍会快速放大普通事件量并触及 session 容量；普通/critical 隔离和停止收束已经成立，但采样、聚合和开销分级仍需在后续验收项完成。
 - `tauri-client` 尚未实现资源 DLL释放、hash/版本校验、后端诊断命令和设置界面的开始/关闭入口。
 - 当前设置界面只有“通用”和“关于”，没有诊断 session 状态或 start/stop 命令面。
@@ -287,16 +291,6 @@ complete.marker
 ## 3. 工作内容
 
 本节按开发顺序排列。完成一项后按工作流归档到当日 `docs/progress`，并从当前 TODO 中删除已完成内容；首项始终代表当前优先工作。
-
-### 3.1 统一 incident、snapshot 和 Drop Debug
-
-- 建立唯一 incident coordinator，为系统错误、慢调用、transport/session 失效和掉盘决策分配 incident ID。
-- 支持事故前有界历史、事故后增强窗口和最终 stop snapshot。
-- 为 network-core、缓存、BackendRust/AppKernel 用户态边界建立 snapshot 注册口，按需报告队列、在途 operation、timer、连接和缓存状态。
-- snapshot 只能读取有界快照；无法立即取得的数据标记 unavailable，不能在事故路径等待长锁。
-- incident summary 关联 WinAPI、应用 state transition、stack、memory 和最终收束结果。
-
-验收：人为触发 transport error、session invalid 和超时后，每个事故只有一个主 ID，日志能还原触发前后链条且 stop 不死锁。
 
 ### 3.2 将 DLL 编译为 Tauri 资源并接入设置界面
 

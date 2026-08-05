@@ -1,5 +1,6 @@
 mod connection_authenticator;
 mod crypto_win32;
+mod diagnostics;
 mod disk_session;
 mod error;
 mod gateway_connection;
@@ -13,6 +14,10 @@ mod transport_client;
 
 pub mod client {
     pub use crate::connection_authenticator::{AuthGrant, ConnectionAuthenticator};
+    pub use crate::diagnostics::{
+        DiskSessionDiagnosticSnapshot, GatewayConnectionDiagnosticSnapshot,
+        NetworkDisconnectDiagnostic, TransportDiagnosticSnapshot,
+    };
     pub use crate::disk_session::DiskSession;
     pub use crate::error::NetworkClientError;
     pub use crate::gateway_connection::GatewayConnection;

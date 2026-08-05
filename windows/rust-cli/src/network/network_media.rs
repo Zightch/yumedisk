@@ -1,6 +1,8 @@
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,6 +58,7 @@ pub struct NetworkMedia {
     cache_enabled: bool,
     invalidation: Arc<InvalidationDispatch>,
     path: Option<MediaPath>,
+    _diagnostic_registrations: crate::diagnostics::SnapshotRegistrations,
 }
 
 enum MediaPath {
@@ -81,6 +84,7 @@ struct DiskSessionAtIo {
 #[derive(Default)]
 struct InvalidationDispatch {
     handler: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    terminal_drop_recorded: AtomicBool,
 }
 
 impl fmt::Debug for NetworkMedia {
@@ -115,6 +119,8 @@ impl NetworkMedia {
         let invalidation = Arc::new(InvalidationDispatch::default());
         let read_only = metadata.read_only;
         let cache_enabled = !read_only && cache_enabled;
+        let diagnostic_session = session.clone();
+        let mut cache_diagnostic = None;
         let path = if !cache_enabled {
             MediaPath::Direct { session }
         } else {
@@ -129,12 +135,18 @@ impl NetworkMedia {
             )?;
             let cache =
                 Cache::new(config, right).map_err(|_| NetworkClientError::InvalidState("cache"))?;
+            cache_diagnostic = Some(cache.diagnostic_handle());
             MediaPath::CachedRw {
                 session,
                 cache,
                 temp_dir,
             }
         };
+        let diagnostic_registrations =
+            crate::diagnostics::register_network_media_snapshot_providers(
+                diagnostic_session,
+                cache_diagnostic,
+            );
 
         Ok(Self {
             disk_id,
@@ -143,6 +155,7 @@ impl NetworkMedia {
             cache_enabled,
             invalidation,
             path: Some(path),
+            _diagnostic_registrations: diagnostic_registrations,
         })
     }
 
@@ -229,9 +242,18 @@ impl Media for NetworkMedia {
 
         match &self.path {
             Some(MediaPath::Direct { session }) => self.read_direct(session, offset, buffer),
-            Some(MediaPath::CachedRw { cache, .. }) => cache
-                .read_locked(offset, buffer)
-                .map_err(map_cache_error_to_backend_error),
+            Some(MediaPath::CachedRw { cache, .. }) => {
+                cache.read_locked(offset, buffer).map_err(|error| {
+                    crate::diagnostics::record_cache_failure(
+                        cache.diagnostic_handle(),
+                        &error,
+                        false,
+                        offset,
+                        buffer.len(),
+                    );
+                    map_cache_error_to_backend_error(error)
+                })
+            }
             None => Err(BackendError::SessionNotOpen),
         }
     }
@@ -247,9 +269,18 @@ impl Media for NetworkMedia {
 
         match &self.path {
             Some(MediaPath::Direct { session }) => self.write_direct(session, offset, data),
-            Some(MediaPath::CachedRw { cache, .. }) => cache
-                .write_locked(offset, data)
-                .map_err(map_cache_error_to_backend_error),
+            Some(MediaPath::CachedRw { cache, .. }) => {
+                cache.write_locked(offset, data).map_err(|error| {
+                    crate::diagnostics::record_cache_failure(
+                        cache.diagnostic_handle(),
+                        &error,
+                        true,
+                        offset,
+                        data.len(),
+                    );
+                    map_cache_error_to_backend_error(error)
+                })
+            }
             None => Err(BackendError::SessionNotOpen),
         }
     }
@@ -267,8 +298,16 @@ impl Drop for NetworkMedia {
             temp_dir,
         } = path
         {
-            if session.ensure_usable().is_ok() {
-                let _ = cache.flush_and_wait(CACHE_QUIESCE_TIMEOUT);
+            if session.ensure_usable().is_ok()
+                && let Err(error) = cache.flush_and_wait(CACHE_QUIESCE_TIMEOUT)
+            {
+                crate::diagnostics::record_cache_failure(
+                    cache.diagnostic_handle(),
+                    &error,
+                    true,
+                    0,
+                    0,
+                );
             }
             drop(cache);
             let _ = fs::remove_dir_all(temp_dir);
@@ -300,6 +339,13 @@ impl InvalidationDispatch {
     fn fire_if_terminal(&self, error: &NetworkClientError) {
         if !is_terminal_media_error(error) {
             return;
+        }
+        if self
+            .terminal_drop_recorded
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            crate::diagnostics::record_terminal_drop_decision(error);
         }
         if let Some(handler) = self
             .handler
@@ -463,6 +509,7 @@ fn read_session_bytes(
     buffer: &mut [u8],
 ) -> Result<(), BackendError> {
     if let Err(error) = session.read_at(offset, buffer) {
+        crate::diagnostics::record_network_io_failure(session, &error, false, offset, buffer.len());
         invalidation.fire_if_terminal(&error);
         return Err(map_network_error_to_backend_error(error));
     }
@@ -476,6 +523,7 @@ fn write_session_bytes(
     data: &[u8],
 ) -> Result<(), BackendError> {
     if let Err(error) = session.write_at(offset, data) {
+        crate::diagnostics::record_network_io_failure(session, &error, true, offset, data.len());
         invalidation.fire_if_terminal(&error);
         return Err(map_network_error_to_backend_error(error));
     }
@@ -489,6 +537,7 @@ fn read_session_bytes_for_cache(
     buffer: &mut [u8],
 ) -> Result<(), CacheError> {
     if let Err(error) = session.read_at(offset, buffer) {
+        crate::diagnostics::record_network_io_failure(session, &error, false, offset, buffer.len());
         invalidation.fire_if_terminal(&error);
         return Err(map_network_error_to_cache_error("read_at", error));
     }
@@ -502,6 +551,7 @@ fn write_session_bytes_for_cache(
     data: &[u8],
 ) -> Result<(), CacheError> {
     if let Err(error) = session.write_at(offset, data) {
+        crate::diagnostics::record_network_io_failure(session, &error, true, offset, data.len());
         invalidation.fire_if_terminal(&error);
         return Err(map_network_error_to_cache_error("write_at", error));
     }

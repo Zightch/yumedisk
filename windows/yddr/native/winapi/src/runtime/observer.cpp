@@ -29,6 +29,25 @@ bool benign_failure(const YddrWinApiEvent& event) noexcept {
     return event.raw_error == kWsaWouldBlock || event.raw_error == kIoIncomplete;
 }
 
+bool is_expected_blocking_api(uint16_t api) noexcept {
+    switch (api) {
+    case YDDR_WINAPI_API_WSA_GET_OVERLAPPED_RESULT:
+    case YDDR_WINAPI_API_GET_OVERLAPPED_RESULT:
+    case YDDR_WINAPI_API_GET_QUEUED_COMPLETION_STATUS:
+    case YDDR_WINAPI_API_GET_QUEUED_COMPLETION_STATUS_EX:
+    case YDDR_WINAPI_API_SELECT:
+    case YDDR_WINAPI_API_WAIT_FOR_SINGLE_OBJECT:
+    case YDDR_WINAPI_API_WAIT_FOR_SINGLE_OBJECT_EX:
+    case YDDR_WINAPI_API_WAIT_FOR_MULTIPLE_OBJECTS:
+    case YDDR_WINAPI_API_WAIT_FOR_MULTIPLE_OBJECTS_EX:
+    case YDDR_WINAPI_API_SLEEP:
+    case YDDR_WINAPI_API_SLEEP_EX:
+        return true;
+    default:
+        return false;
+    }
+}
+
 uint64_t saturating_add(uint64_t left, uint64_t right) noexcept {
     return left > std::numeric_limits<uint64_t>::max() - right
         ? std::numeric_limits<uint64_t>::max()
@@ -169,6 +188,23 @@ uint32_t Observer::start_session(const YddrWinApiSessionConfig* config) noexcept
     return YDDR_WINAPI_RESULT_OK;
 }
 
+uint32_t Observer::activate_incident(
+    const YddrWinApiIncidentActivation* activation) noexcept {
+    if (activation == nullptr || activation->struct_bytes != sizeof(*activation) ||
+        activation->reserved != 0 || activation->session_generation == 0 ||
+        activation->incident_id == 0 || activation->until_qpc == 0) {
+        return YDDR_WINAPI_RESULT_INVALID_ARGUMENT;
+    }
+    if (state_.load(std::memory_order_acquire) != YDDR_WINAPI_STATE_RUNNING ||
+        !recording_.load(std::memory_order_acquire) ||
+        generation_.load(std::memory_order_acquire) != activation->session_generation) {
+        return YDDR_WINAPI_RESULT_INVALID_STATE;
+    }
+    incident_id_.store(activation->incident_id, std::memory_order_release);
+    incident_until_qpc_.store(activation->until_qpc, std::memory_order_release);
+    return YDDR_WINAPI_RESULT_OK;
+}
+
 uint32_t Observer::stop_session(uint32_t timeout_ms) noexcept {
     AcquireSRWLockExclusive(&lifecycle_lock_);
     if (shutdown_requested_.load(std::memory_order_acquire)) {
@@ -271,6 +307,8 @@ uint32_t Observer::query_status(YddrWinApiStatus* status) const noexcept {
     snapshot.coverage_unknown = hooks_.coverage_unknown();
     snapshot.coverage_dynamic = hooks_.coverage_dynamic();
     snapshot.coverage_capacity = static_cast<uint32_t>(CoverageRegistry::kCapacity);
+    snapshot.active_incident_id = incident_id_.load(std::memory_order_acquire);
+    snapshot.incident_until_qpc = incident_until_qpc_.load(std::memory_order_acquire);
     *status = snapshot;
     return YDDR_WINAPI_RESULT_OK;
 }
@@ -377,7 +415,8 @@ void Observer::submit(YddrWinApiEvent event, bool capture) noexcept {
         : 0;
     const bool slow_stack = duration >= (qpc_frequency_ * kSlowStackMilliseconds) / 1000;
     const bool slow_incident =
-        duration >= (qpc_frequency_ * kSlowIncidentMilliseconds) / 1000;
+        duration >= (qpc_frequency_ * kSlowIncidentMilliseconds) / 1000 &&
+        !is_expected_blocking_api(event.api);
     const bool meaningful_failure =
         (event.flags & YDDR_WINAPI_EVENT_FLAG_FAILED) != 0 && !benign_failure(event);
     if (meaningful_failure || slow_incident) {
@@ -519,6 +558,8 @@ uint32_t Observer::stop_locked(uint32_t timeout_ms, bool for_shutdown) noexcept 
         set_last_failure(YDDR_WINAPI_RESULT_TIMEOUT, 0);
         return YDDR_WINAPI_RESULT_TIMEOUT;
     }
+    incident_id_.store(0, std::memory_order_release);
+    incident_until_qpc_.store(0, std::memory_order_release);
     if (!for_shutdown) {
         state_.store(YDDR_WINAPI_STATE_INITIALIZED, std::memory_order_release);
     }

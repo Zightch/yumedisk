@@ -1,7 +1,9 @@
 use super::GatewayConnection;
+use super::PendingRequest;
 use super::TLS_HANDSHAKE_TIMEOUT;
 use super::complete_tls_handshake;
 use crate::config::ServerUrl;
+use crate::diagnostics::monotonic_micros;
 use crate::network::ClientOperationCode;
 use crate::network::FLAG_NOTICE;
 use crate::network::FLAG_RESPONSE;
@@ -30,6 +32,88 @@ use rustls::ClientConfig;
 use rustls::ClientConnection;
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
+
+#[test]
+fn gateway_diagnostic_snapshot_reports_oldest_pending_request_without_waiting() {
+    let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
+    connection
+        .begin_session_open()
+        .expect("session open should begin");
+    connection
+        .finish_session_open(71)
+        .expect("session open should finish");
+    let (response_tx, _response_rx) = mpsc::sync_channel(1);
+    connection
+        .pending_requests
+        .lock()
+        .expect("pending requests should not be poisoned")
+        .insert(
+            91,
+            PendingRequest {
+                op_code: ClientOperationCode::ReadAt,
+                session_id: 71,
+                offset: 4096,
+                length: 8192,
+                submitted_micros: monotonic_micros().saturating_sub(100),
+                response_tx,
+            },
+        );
+
+    let snapshot = connection.try_diagnostic_snapshot();
+    assert!(snapshot.pending_available);
+    assert_eq!(snapshot.pending_request_count, 1);
+    assert_eq!(snapshot.oldest_request_id, 91);
+    assert_eq!(snapshot.oldest_request_session_id, 71);
+    assert_eq!(snapshot.oldest_request_offset, 4096);
+    assert_eq!(snapshot.oldest_request_length, 8192);
+    assert!(snapshot.lifecycle_available);
+    assert_eq!(snapshot.active_session_count, 1);
+
+    let pending_guard = connection
+        .pending_requests
+        .lock()
+        .expect("pending requests should not be poisoned");
+    let contended = connection.try_diagnostic_snapshot();
+    assert!(!contended.pending_available);
+    assert!(contended.lifecycle_available);
+    drop(pending_guard);
+}
+
+#[test]
+fn disconnect_observer_receives_the_scene_before_pending_requests_are_cleared() {
+    let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
+    let (response_tx, _response_rx) = mpsc::sync_channel(1);
+    connection
+        .pending_requests
+        .lock()
+        .expect("pending requests should not be poisoned")
+        .insert(
+            92,
+            PendingRequest {
+                op_code: ClientOperationCode::WriteAt,
+                session_id: 72,
+                offset: 12288,
+                length: 4096,
+                submitted_micros: monotonic_micros(),
+                response_tx,
+            },
+        );
+    let (diagnostic_tx, diagnostic_rx) = mpsc::sync_channel(1);
+    connection.set_disconnect_observer(Some(Arc::new(move |snapshot| {
+        diagnostic_tx
+            .send(snapshot)
+            .expect("disconnect diagnostic receiver should remain alive");
+    })));
+
+    connection.handle_disconnect(NetworkClientError::Transport("probe".to_string()));
+
+    let diagnostic = diagnostic_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("disconnect observer should receive a snapshot");
+    assert_eq!(diagnostic.connection.pending_request_count, 1);
+    assert_eq!(diagnostic.connection.oldest_request_id, 92);
+    assert_eq!(connection.pending_request_count(), 0);
+}
 
 #[test]
 fn gateway_connection_uses_plaintext_server_url() {

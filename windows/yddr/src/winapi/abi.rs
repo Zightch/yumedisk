@@ -43,7 +43,7 @@ pub(crate) const COVERAGE_FUNCTION_BYTES: usize = 128;
 pub(crate) type RecordEventFn = unsafe extern "C" fn(*mut c_void, *const NativeEvent) -> u32;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct NativeEvent {
     pub(crate) struct_bytes: u32,
     pub(crate) schema_major: u16,
@@ -184,6 +184,27 @@ pub(crate) struct NativeSessionConfig {
     pub(crate) session_id_low: u64,
 }
 
+#[repr(C)]
+pub(crate) struct NativeIncidentActivation {
+    pub(crate) struct_bytes: u32,
+    pub(crate) reserved: u32,
+    pub(crate) session_generation: u64,
+    pub(crate) incident_id: u64,
+    pub(crate) until_qpc: u64,
+}
+
+impl NativeIncidentActivation {
+    pub(crate) fn new(session_generation: u64, incident_id: u64, until_qpc: u64) -> Self {
+        Self {
+            struct_bytes: size_of::<Self>() as u32,
+            reserved: 0,
+            session_generation,
+            incident_id,
+            until_qpc,
+        }
+    }
+}
+
 impl NativeSessionConfig {
     pub(crate) fn new(generation: u64, session_id: SessionId) -> Self {
         Self {
@@ -223,6 +244,8 @@ pub(crate) struct NativeStatus {
     pub(crate) coverage_unknown: u32,
     pub(crate) coverage_dynamic: u32,
     pub(crate) coverage_capacity: u32,
+    pub(crate) active_incident_id: u64,
+    pub(crate) incident_until_qpc: u64,
 }
 
 impl NativeStatus {
@@ -252,6 +275,8 @@ impl NativeStatus {
             coverage_unknown: 0,
             coverage_dynamic: 0,
             coverage_capacity: 0,
+            active_incident_id: 0,
+            incident_until_qpc: 0,
         }
     }
 }
@@ -259,6 +284,7 @@ impl NativeStatus {
 pub(crate) type GetAbiVersionFn = unsafe extern "C" fn(*mut AbiVersion) -> u32;
 pub(crate) type InitializeFn = unsafe extern "C" fn(*const NativeHost) -> u32;
 pub(crate) type StartSessionFn = unsafe extern "C" fn(*const NativeSessionConfig) -> u32;
+pub(crate) type ActivateIncidentFn = unsafe extern "C" fn(*const NativeIncidentActivation) -> u32;
 pub(crate) type StopSessionFn = unsafe extern "C" fn(u32) -> u32;
 pub(crate) type QueryStatusFn = unsafe extern "C" fn(*mut NativeStatus) -> u32;
 pub(crate) type QueryCoverageFn = unsafe extern "C" fn(*mut NativeCoverageQuery) -> u32;
@@ -272,6 +298,7 @@ mod tests {
     use super::NativeCoverageRecord;
     use super::NativeEvent;
     use super::NativeHost;
+    use super::NativeIncidentActivation;
     use super::NativeSessionConfig;
     use super::NativeStatus;
 
@@ -282,7 +309,8 @@ mod tests {
         assert_eq!(size_of::<NativeCoverageQuery>(), 56);
         assert_eq!(size_of::<NativeHost>(), 32);
         assert_eq!(size_of::<NativeSessionConfig>(), 32);
-        assert_eq!(size_of::<NativeStatus>(), 128);
+        assert_eq!(size_of::<NativeIncidentActivation>(), 32);
+        assert_eq!(size_of::<NativeStatus>(), 144);
 
         let header = include_str!("../../native/include/yddr_winapi.h");
         assert!(header.contains("YDDR_WINAPI_EVENT_SCHEMA_MAJOR 1"));
@@ -290,6 +318,7 @@ mod tests {
         assert!(header.contains("YDDR_WINAPI_STACK_CAPACITY 32"));
         assert!(header.contains("yddr_winapi_initialize"));
         assert!(header.contains("yddr_winapi_start_session"));
+        assert!(header.contains("yddr_winapi_activate_incident"));
         assert!(header.contains("yddr_winapi_query_coverage"));
         assert!(header.contains("yddr_winapi_shutdown"));
     }

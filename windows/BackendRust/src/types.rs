@@ -137,6 +137,52 @@ pub struct BackendStatsSnapshot {
     pub disk_count: u64,
 }
 
+/// A bounded, non-blocking view of the backend state for incident diagnostics.
+///
+/// This type deliberately contains only counters, state codes and availability
+/// bits.  It must not grow to include disk identifiers, paths, payloads or
+/// other user-controlled data.  Callers should treat a `false` availability
+/// bit as an explicit lock-contention/closed-state result, not as zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackendDiagnosticSnapshot {
+    pub captured_micros: u64,
+    pub session_available: bool,
+    pub session_open: bool,
+    pub session_state: u8,
+    pub session_id: u64,
+    pub heartbeat_running: bool,
+    pub transport_ready: bool,
+    pub session_last_error: AkStatusCode,
+    pub open_state_available: bool,
+    pub open_succeeded: bool,
+    pub open_status: AkStatusCode,
+    pub open_win32_error: u32,
+    pub stop_requested: bool,
+    pub response_queue_available: bool,
+    pub response_queue_depth: u32,
+    pub event_queue_available: bool,
+    pub event_queue_depth: u32,
+    pub session_notice_queue_available: bool,
+    pub session_notice_queue_depth: u32,
+    pub disk_map_available: bool,
+    pub disk_map_count: u32,
+    pub disk_runtime_available_count: u32,
+    pub disk_runtime_unavailable_count: u32,
+    pub disk_running_count: u32,
+    pub appkernel_stats_available: bool,
+    pub heartbeat_sent: u64,
+    pub command_failures: u64,
+    pub protocol_failures: u64,
+    pub responses_queued: u64,
+    pub responses_dropped: u64,
+    pub session_notices_queued: u64,
+    pub session_notices_dropped: u64,
+}
+
+/// Keep native status values opaque to BackendRust consumers while retaining
+/// their original bit pattern in a signed 32-bit field.
+pub type AkStatusCode = i32;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DebugSnapshot {
     pub session_state_text: String,

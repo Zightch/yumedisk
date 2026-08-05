@@ -17,14 +17,19 @@ use crate::DictionaryRecord;
 use crate::EventHeader;
 use crate::EventPriority;
 use crate::EventRecord;
+use crate::IncidentSeverity;
 use crate::ProviderSession;
 use crate::RecordOutcome;
 use crate::WinApiCoverage;
 use crate::WinApiDomain;
 use crate::WinApiEvent;
 use crate::WinApiId;
+use crate::runtime::IncidentActivation;
+use crate::runtime::IncidentTrigger;
 use crate::schema::encode_winapi_coverage;
 use crate::schema::encode_winapi_event;
+use crate::schema::incident_flag;
+use crate::schema::incident_kind;
 use crate::schema::provider;
 use crate::winapi_event_flag;
 
@@ -95,7 +100,32 @@ impl BridgeSession {
         if native.session_generation != self.session.info().generation {
             return RecordOutcome::StaleGeneration;
         }
-        let priority = event_priority(native.flags, native.raw_error);
+        let mut flags = native.flags;
+        let mut activation = IncidentActivation::disabled();
+        let native_incident =
+            flags & (winapi_event_flag::INCIDENT_START | winapi_event_flag::INCIDENT_ACTIVE) != 0;
+        let current_incident = self.session.active_incident_id(native.qpc_end);
+        if flags & winapi_event_flag::INCIDENT_START != 0
+            || (native_incident && current_incident == 0)
+        {
+            activation = self.session.activate_incident(
+                native.qpc_end,
+                native_incident_trigger(native, flags & winapi_event_flag::INCIDENT_START != 0),
+            );
+        }
+        let incident_id = if activation.incident_id != 0 {
+            activation.incident_id
+        } else {
+            self.session.active_incident_id(native.qpc_end)
+        };
+        flags &= !winapi_event_flag::INCIDENT_START;
+        if incident_id != 0 {
+            flags |= winapi_event_flag::INCIDENT_ACTIVE;
+        }
+        if activation.started {
+            flags |= winapi_event_flag::INCIDENT_START;
+        }
+        let priority = event_priority(flags, native.raw_error);
         let stack_id = self.record_stack(priority, native);
         let mut header = EventHeader::new(provider::WINAPI, native.event_kind);
         header.session_generation = native.session_generation;
@@ -103,14 +133,14 @@ impl BridgeSession {
         header.duration_ticks = native.qpc_end.saturating_sub(native.qpc_begin);
         header.process_id = native.process_id;
         header.thread_id = native.thread_id;
-        header.incident_id = native.incident_id;
+        header.incident_id = incident_id;
         header.stack_id = stack_id;
         header.result_code = native.return_value;
         let payload = encode_winapi_event(WinApiEvent {
             api: WinApiId::from_raw(native.api),
             related_api: WinApiId::from_raw(native.related_api),
             domain: WinApiDomain::from_raw(native.domain),
-            flags: native.flags,
+            flags,
             native_sequence: native.sequence,
             correlation_id: native.correlation_id,
             qpc_begin: native.qpc_begin,
@@ -128,7 +158,9 @@ impl BridgeSession {
         });
         let event =
             EventRecord::new(header, payload).expect("fixed WinAPI payload must be bounded");
-        self.session.record_event(priority, event)
+        let outcome = self.session.record_event(priority, event);
+        self.session.request_start_snapshot(activation);
+        outcome
     }
 
     fn record_coverage(&mut self, native: &NativeCoverageRecord) -> Result<(), &'static str> {
@@ -223,6 +255,28 @@ impl BridgeSession {
     }
 }
 
+fn native_incident_trigger(native: &NativeEvent, observed_start: bool) -> IncidentTrigger {
+    let failed = native.flags & winapi_event_flag::FAILED != 0;
+    if observed_start && !failed {
+        return IncidentTrigger {
+            kind: incident_kind::SLOW_CALL,
+            severity: IncidentSeverity::WARNING,
+            code: native.qpc_end.saturating_sub(native.qpc_begin),
+            source_flag: incident_flag::SOURCE_WINAPI,
+        };
+    }
+    IncidentTrigger {
+        kind: incident_kind::WINAPI_FAILURE,
+        severity: IncidentSeverity::ERROR,
+        code: if native.raw_error == 0 {
+            u64::from(native.api)
+        } else {
+            u64::from(native.raw_error.unsigned_abs())
+        },
+        source_flag: incident_flag::SOURCE_WINAPI,
+    }
+}
+
 fn event_priority(flags: u32, raw_error: i32) -> EventPriority {
     const WSA_WOULD_BLOCK: i32 = 10_035;
     const IO_INCOMPLETE: i32 = 996;
@@ -282,8 +336,54 @@ pub(crate) unsafe extern "C" fn record_event_callback(
 #[cfg(test)]
 mod tests {
     use super::event_priority;
+    use super::native_incident_trigger;
     use crate::EventPriority;
+    use crate::IncidentSeverity;
+    use crate::schema::incident_flag;
+    use crate::schema::incident_kind;
+    use crate::winapi::abi::NativeEvent;
     use crate::winapi_event_flag;
+
+    #[test]
+    fn native_incident_boundaries_distinguish_slow_calls_from_failures() {
+        let slow = native_incident_trigger(
+            &NativeEvent {
+                flags: winapi_event_flag::INCIDENT_START,
+                api: 23,
+                qpc_begin: 100,
+                qpc_end: 500,
+                ..NativeEvent::default()
+            },
+            true,
+        );
+        assert_eq!(slow.kind, incident_kind::SLOW_CALL);
+        assert_eq!(slow.severity, IncidentSeverity::WARNING);
+        assert_eq!(slow.code, 400);
+        assert_eq!(slow.source_flag, incident_flag::SOURCE_WINAPI);
+
+        let failure = native_incident_trigger(
+            &NativeEvent {
+                flags: winapi_event_flag::INCIDENT_START | winapi_event_flag::FAILED,
+                api: 8,
+                raw_error: -997,
+                ..NativeEvent::default()
+            },
+            true,
+        );
+        assert_eq!(failure.kind, incident_kind::WINAPI_FAILURE);
+        assert_eq!(failure.severity, IncidentSeverity::ERROR);
+        assert_eq!(failure.code, 997);
+
+        let recovered_active = native_incident_trigger(
+            &NativeEvent {
+                flags: winapi_event_flag::INCIDENT_ACTIVE,
+                api: 27,
+                ..NativeEvent::default()
+            },
+            false,
+        );
+        assert_eq!(recovered_active.kind, incident_kind::WINAPI_FAILURE);
+    }
 
     #[test]
     fn only_incident_boundaries_and_terminal_failures_use_the_critical_queue() {

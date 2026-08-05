@@ -1,3 +1,4 @@
+use std::sync::TryLockError;
 use std::sync::{Condvar, Mutex};
 #[cfg(any(test, feature = "test-hooks"))]
 use std::time::Instant;
@@ -34,6 +35,13 @@ struct HeavyIoGateState {
     global_in_flight: usize,
     temp_local_in_flight: usize,
     right_in_flight: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeavyIoDiagnosticSnapshot {
+    pub global_in_flight: u64,
+    pub temp_local_in_flight: u64,
+    pub right_in_flight: u64,
 }
 
 #[derive(Debug)]
@@ -143,6 +151,23 @@ impl HeavyIoGate {
             HeavyIoBudgetClass::Right => state.right_in_flight < self.limits.right_parallelism,
         }
     }
+
+    pub(super) fn try_diagnostic_snapshot(&self) -> Option<HeavyIoDiagnosticSnapshot> {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        Some(HeavyIoDiagnosticSnapshot {
+            global_in_flight: saturating_u64(state.global_in_flight),
+            temp_local_in_flight: saturating_u64(state.temp_local_in_flight),
+            right_in_flight: saturating_u64(state.right_in_flight),
+        })
+    }
+}
+
+fn saturating_u64(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 impl Drop for HeavyIoPermit<'_> {

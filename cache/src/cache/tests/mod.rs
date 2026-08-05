@@ -1,5 +1,6 @@
 mod basics;
 mod concurrency;
+mod diagnostics;
 mod eviction;
 mod io_paths;
 mod resident;

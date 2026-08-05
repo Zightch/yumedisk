@@ -3,6 +3,7 @@ use std::io::Read;
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::thread;
 
@@ -17,10 +18,12 @@ use rustls::ClientConnection;
 use super::FrameDecoder;
 use super::InboundEvent;
 use super::TransportError;
+use super::TransportRuntimeDiagnostics;
 use super::WriterQueues;
 use super::encode_frame;
 use super::map_io_error_for_read;
 use super::map_io_error_for_write;
+use crate::diagnostics::monotonic_micros;
 
 const SOCKET_TOKEN: Token = Token(0);
 const WAKE_TOKEN: Token = Token(1);
@@ -30,7 +33,7 @@ pub(super) fn spawn(
     stream: TcpStream,
     tls_connection: Option<ClientConnection>,
     incoming_tx: Sender<InboundEvent>,
-) -> Result<Arc<WriterQueues>, TransportError> {
+) -> Result<(Arc<WriterQueues>, Arc<TransportRuntimeDiagnostics>), TransportError> {
     let mut poll = Poll::new().map_err(TransportError::Io)?;
     let mut socket = MioTcpStream::from_std(stream);
     poll.registry()
@@ -39,23 +42,37 @@ pub(super) fn spawn(
     let wake = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN).map_err(TransportError::Io)?);
     let outgoing = Arc::new(WriterQueues::new(wake));
     let worker_outgoing = Arc::clone(&outgoing);
+    let diagnostics = Arc::new(TransportRuntimeDiagnostics::default());
+    let worker_diagnostics = Arc::clone(&diagnostics);
 
     thread::Builder::new()
         .name("yumedisk-network-io".to_string())
         .spawn(move || {
-            let mut driver = IoDriver::new(socket, tls_connection);
+            worker_diagnostics.driver_state.store(1, Ordering::Release);
+            let mut driver = IoDriver::new(socket, tls_connection, worker_diagnostics.clone());
             let result = run_driver(&mut poll, &mut driver, &worker_outgoing, &incoming_tx);
             let was_closed = worker_outgoing.is_closed();
             worker_outgoing.close();
-            if let Err(error) = result
-                && !was_closed
-            {
-                let _ = incoming_tx.send(Err(error));
+            match result {
+                Ok(()) => worker_diagnostics.driver_state.store(2, Ordering::Release),
+                Err(error) => {
+                    worker_diagnostics.driver_state.store(3, Ordering::Release);
+                    if !was_closed {
+                        worker_diagnostics
+                            .inbound_pending
+                            .fetch_add(1, Ordering::AcqRel);
+                        if incoming_tx.send(Err(error)).is_err() {
+                            worker_diagnostics
+                                .inbound_pending
+                                .fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                }
             }
         })
         .map_err(TransportError::Io)?;
 
-    Ok(outgoing)
+    Ok((outgoing, diagnostics))
 }
 
 fn run_driver(
@@ -113,6 +130,7 @@ struct IoDriver {
     decoder: FrameDecoder,
     current_write: Option<PendingFrame>,
     write_interest_enabled: bool,
+    diagnostics: Arc<TransportRuntimeDiagnostics>,
 }
 
 enum WireMode {
@@ -123,10 +141,16 @@ enum WireMode {
 struct PendingFrame {
     bytes: Vec<u8>,
     offset: usize,
+    enqueued_micros: u64,
+    priority: u8,
 }
 
 impl IoDriver {
-    fn new(socket: MioTcpStream, tls_connection: Option<ClientConnection>) -> Self {
+    fn new(
+        socket: MioTcpStream,
+        tls_connection: Option<ClientConnection>,
+        diagnostics: Arc<TransportRuntimeDiagnostics>,
+    ) -> Self {
         Self {
             socket,
             wire: match tls_connection {
@@ -136,6 +160,7 @@ impl IoDriver {
             decoder: FrameDecoder::default(),
             current_write: None,
             write_interest_enabled: false,
+            diagnostics,
         }
     }
 
@@ -143,13 +168,16 @@ impl IoDriver {
         if self.current_write.is_some() || self.has_tls_output() {
             return Ok(());
         }
-        let Some(payload) = outgoing.try_recv_next() else {
+        let Some(frame) = outgoing.try_recv_next() else {
             return Ok(());
         };
         self.current_write = Some(PendingFrame {
-            bytes: encode_frame(&payload)?,
+            bytes: encode_frame(&frame.payload)?,
             offset: 0,
+            enqueued_micros: frame.enqueued_micros,
+            priority: frame.priority.diagnostic_value(),
         });
+        self.publish_write_state();
         Ok(())
     }
 
@@ -171,23 +199,37 @@ impl IoDriver {
     }
 
     fn read_ready(&mut self, incoming_tx: &Sender<InboundEvent>) -> Result<bool, TransportError> {
-        match &mut self.wire {
-            WireMode::Plain => {
-                Self::read_plaintext(&mut self.socket, &mut self.decoder, incoming_tx)
-            }
-            WireMode::Tls(connection) => {
-                Self::read_tls(&mut self.socket, connection, &mut self.decoder, incoming_tx)
-            }
-        }
+        let result = match &mut self.wire {
+            WireMode::Plain => Self::read_plaintext(
+                &mut self.socket,
+                &mut self.decoder,
+                incoming_tx,
+                &self.diagnostics,
+            ),
+            WireMode::Tls(connection) => Self::read_tls(
+                &mut self.socket,
+                connection,
+                &mut self.decoder,
+                incoming_tx,
+                &self.diagnostics,
+            ),
+        };
+        self.diagnostics.decoder_buffered_bytes.store(
+            u64::try_from(self.decoder.buffered.len()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+        result
     }
 
     fn write_ready(&mut self) -> Result<(), TransportError> {
-        match &mut self.wire {
+        let result = match &mut self.wire {
             WireMode::Plain => Self::write_plaintext(&mut self.socket, &mut self.current_write),
             WireMode::Tls(connection) => {
                 Self::write_tls(&mut self.socket, connection, &mut self.current_write)
             }
-        }
+        };
+        self.publish_write_state();
+        result
     }
 
     fn has_tls_output(&self) -> bool {
@@ -208,13 +250,17 @@ impl IoDriver {
         socket: &mut MioTcpStream,
         decoder: &mut FrameDecoder,
         incoming_tx: &Sender<InboundEvent>,
+        diagnostics: &TransportRuntimeDiagnostics,
     ) -> Result<bool, TransportError> {
         let mut buffer = [0u8; READ_BUFFER_BYTES];
         loop {
             match socket.read(&mut buffer) {
                 Ok(0) => return Err(TransportError::ConnectionClosed),
                 Ok(read) => {
-                    if !decode_and_send(decoder, &buffer[..read], incoming_tx)? {
+                    diagnostics
+                        .last_read_progress_micros
+                        .store(monotonic_micros(), Ordering::Release);
+                    if !decode_and_send(decoder, &buffer[..read], incoming_tx, diagnostics)? {
                         return Ok(false);
                     }
                 }
@@ -230,18 +276,22 @@ impl IoDriver {
         connection: &mut ClientConnection,
         decoder: &mut FrameDecoder,
         incoming_tx: &Sender<InboundEvent>,
+        diagnostics: &TransportRuntimeDiagnostics,
     ) -> Result<bool, TransportError> {
         loop {
             match connection.read_tls(socket) {
                 Ok(0) => return Err(TransportError::ConnectionClosed),
                 Ok(_) => {
+                    diagnostics
+                        .last_read_progress_micros
+                        .store(monotonic_micros(), Ordering::Release);
                     let state = connection.process_new_packets().map_err(|error| {
                         TransportError::Io(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("tls-record: {error}"),
                         ))
                     })?;
-                    if !drain_tls_plaintext(connection, decoder, incoming_tx)? {
+                    if !drain_tls_plaintext(connection, decoder, incoming_tx, diagnostics)? {
                         return Ok(false);
                     }
                     if state.peer_has_closed() {
@@ -322,6 +372,44 @@ impl IoDriver {
             }
         }
     }
+
+    fn publish_write_state(&self) {
+        if let Some(frame) = self.current_write.as_ref() {
+            self.diagnostics
+                .current_frame_priority
+                .store(frame.priority, Ordering::Release);
+            self.diagnostics.current_frame_length.store(
+                u64::try_from(frame.bytes.len()).unwrap_or(u64::MAX),
+                Ordering::Release,
+            );
+            self.diagnostics.current_frame_sent.store(
+                u64::try_from(frame.offset).unwrap_or(u64::MAX),
+                Ordering::Release,
+            );
+            self.diagnostics
+                .current_frame_enqueued_micros
+                .store(frame.enqueued_micros, Ordering::Release);
+            self.diagnostics
+                .last_write_progress_micros
+                .store(monotonic_micros(), Ordering::Release);
+        } else {
+            self.diagnostics
+                .current_frame_priority
+                .store(0, Ordering::Release);
+            self.diagnostics
+                .current_frame_length
+                .store(0, Ordering::Release);
+            self.diagnostics
+                .current_frame_sent
+                .store(0, Ordering::Release);
+            self.diagnostics
+                .current_frame_enqueued_micros
+                .store(0, Ordering::Release);
+        }
+        self.diagnostics
+            .tls_output_pending
+            .store(self.has_tls_output(), Ordering::Release);
+    }
 }
 
 fn drain_tls_output(
@@ -348,13 +436,14 @@ fn drain_tls_plaintext(
     connection: &mut ClientConnection,
     decoder: &mut FrameDecoder,
     incoming_tx: &Sender<InboundEvent>,
+    diagnostics: &TransportRuntimeDiagnostics,
 ) -> Result<bool, TransportError> {
     let mut buffer = [0u8; READ_BUFFER_BYTES];
     loop {
         match connection.reader().read(&mut buffer) {
             Ok(0) => return Ok(true),
             Ok(read) => {
-                if !decode_and_send(decoder, &buffer[..read], incoming_tx)? {
+                if !decode_and_send(decoder, &buffer[..read], incoming_tx, diagnostics)? {
                     return Ok(false);
                 }
             }
@@ -369,9 +458,12 @@ fn decode_and_send(
     decoder: &mut FrameDecoder,
     bytes: &[u8],
     incoming_tx: &Sender<InboundEvent>,
+    diagnostics: &TransportRuntimeDiagnostics,
 ) -> Result<bool, TransportError> {
     for frame in decoder.push(bytes)? {
+        diagnostics.inbound_pending.fetch_add(1, Ordering::AcqRel);
         if incoming_tx.send(Ok(frame)).is_err() {
+            diagnostics.inbound_pending.fetch_sub(1, Ordering::AcqRel);
             return Ok(false);
         }
     }

@@ -6,6 +6,7 @@ mod cache_p2_tests;
 mod cache_perf_tests;
 mod config;
 mod deps;
+mod diagnostics;
 mod error;
 mod io;
 mod pre_write;
@@ -17,7 +18,9 @@ mod touched;
 
 pub use activity::CacheActivitySnapshot;
 pub use cache::Cache;
+pub use cache::CacheDiagnosticHandle;
 pub use config::{CacheConfig, TempBackendKind};
+pub use diagnostics::CacheDiagnosticSnapshot;
 pub use error::CacheError;
 pub use error::RightIoErrorKind;
 pub use io::AtIo;

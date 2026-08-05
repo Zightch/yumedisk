@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::TryLockError;
 
 use backend_rust::BackendContext;
 use backend_rust::BackendStatsSnapshot;
@@ -29,6 +30,7 @@ use network_core::client::SessionOpener;
 use network_core::config::NetworkRuntimeConfig;
 use network_core::config::NetworkRuntimeConfigHandle;
 use network_core::config::ServerUrl;
+use network_core::protocol::SESSION_CLOSE_REASON_NORMAL_CLOSE;
 
 use crate::NetworkCacheDefaults;
 use crate::NetworkMedia;
@@ -37,6 +39,8 @@ use crate::cli::local::RawFileMedia;
 use crate::cli::local::RawFileMediaError;
 use crate::cli::local::SharedMemoryRegistry;
 use crate::cli::local::SharedMemorySnapshot;
+use crate::diagnostics::NetworkMountDiagnosticSnapshot;
+use crate::diagnostics::SnapshotRegistrations;
 
 pub type AppResult<T> = Result<T, String>;
 
@@ -120,6 +124,7 @@ pub struct CliHost {
     network_mounts: NetworkMountRegistry,
     network_cache_defaults: NetworkCacheDefaults,
     network_runtime_config: NetworkRuntimeConfig,
+    _diagnostic_registrations: SnapshotRegistrations,
 }
 
 impl CliHost {
@@ -134,12 +139,20 @@ impl CliHost {
             return Err(error);
         }
 
+        let network_mounts = NetworkMountRegistry::default();
+        let diagnostic_mounts = network_mounts.clone();
+        let diagnostic_registrations = crate::diagnostics::register_host_snapshot_providers(
+            context.diagnostic_handle(),
+            move || diagnostic_mounts.try_diagnostic_snapshot(),
+        );
+
         Ok(Self {
             context,
             shared_memory: SharedMemoryRegistry::default(),
-            network_mounts: NetworkMountRegistry::default(),
+            network_mounts,
             network_cache_defaults: NetworkCacheDefaults::default(),
             network_runtime_config: NetworkRuntimeConfig::default(),
+            _diagnostic_registrations: diagnostic_registrations,
         })
     }
 
@@ -611,7 +624,10 @@ impl CliHost {
 
     fn handle_host_session_notice(&mut self, notice: &ManagedSessionNotice) -> AppResult<()> {
         match notice.notice_type {
-            ManagedSessionNoticeType::Broken => Ok(()),
+            ManagedSessionNoticeType::Broken => {
+                crate::diagnostics::record_appkernel_session_broken(notice.status);
+                Ok(())
+            }
         }
     }
 }
@@ -803,6 +819,9 @@ impl NetworkMountRegistry {
         let notice_registry = self.clone();
         let notice_server_url = server_url.to_string();
         connection.set_session_notice_handler(Some(Arc::new(move |notice: SessionCloseNotice| {
+            if notice.reason_code != SESSION_CLOSE_REASON_NORMAL_CLOSE {
+                crate::diagnostics::record_remote_session_close(notice.reason_code);
+            }
             notice_registry.mark_session_for_cleanup(&notice_server_url, notice.session_id);
         })));
         let data_changed_registry = self.clone();
@@ -818,6 +837,9 @@ impl NetworkMountRegistry {
         connection.set_disconnect_handler(Some(Arc::new(move || {
             disconnect_registry.mark_connection_for_cleanup(&disconnect_server_url);
         })));
+        connection.set_disconnect_observer(Some(Arc::new(
+            crate::diagnostics::record_network_disconnect,
+        )));
         connection.connect()?;
 
         self.insert_connection(server_url.to_string(), Arc::clone(&connection));
@@ -953,6 +975,52 @@ impl NetworkMountRegistry {
         state.pending_cleanup_targets.clear();
         state.pending_data_changed_targets.clear();
     }
+
+    fn try_diagnostic_snapshot(&self) -> Option<NetworkMountDiagnosticSnapshot> {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        let sessions = state
+            .mounted
+            .values()
+            .map(|mounted| mounted.session.clone())
+            .collect::<Vec<_>>();
+        let mut snapshot = NetworkMountDiagnosticSnapshot {
+            connection_count: saturating_u32(state.connections.len()),
+            connected_connection_count: saturating_u32(
+                state
+                    .connections
+                    .values()
+                    .filter(|connection| connection.is_connected())
+                    .count(),
+            ),
+            mounted_disk_count: saturating_u32(state.mounted.len()),
+            cached_disk_count: saturating_u32(
+                state
+                    .mounted
+                    .values()
+                    .filter(|mounted| mounted.cache_enabled)
+                    .count(),
+            ),
+            terminal_session_count: 0,
+            pending_cleanup_count: saturating_u32(state.pending_cleanup_targets.len()),
+            pending_data_changed_count: saturating_u32(state.pending_data_changed_targets.len()),
+        };
+        drop(state);
+        snapshot.terminal_session_count = saturating_u32(
+            sessions
+                .iter()
+                .filter(|session| session.try_diagnostic_snapshot().terminal)
+                .count(),
+        );
+        Some(snapshot)
+    }
+}
+
+fn saturating_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 fn collect_cleanup_target_ids(

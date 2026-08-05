@@ -6,7 +6,9 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::TryLockError;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -39,6 +41,12 @@ use super::server_url::ServerUrl;
 use super::transport_client::TransportClient;
 use super::transport_client::TransportEndpoint;
 use super::transport_client::TransportError;
+use crate::diagnostics::GatewayConnectionDiagnosticSnapshot;
+use crate::diagnostics::NetworkDisconnectDiagnostic;
+use crate::diagnostics::elapsed_micros;
+use crate::diagnostics::error_kind;
+use crate::diagnostics::monotonic_micros;
+use crate::diagnostics::remaining_micros;
 
 #[cfg(not(test))]
 const CONN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -54,6 +62,11 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const NOTICE_QUEUE_CAPACITY: usize = 32;
 
+type DisconnectHandler = Arc<dyn Fn() + Send + Sync>;
+type DisconnectObserver = Arc<dyn Fn(NetworkDisconnectDiagnostic) + Send + Sync>;
+type SessionNoticeHandler = Arc<dyn Fn(SessionCloseNotice) + Send + Sync>;
+type SessionDataChangedHandler = Arc<dyn Fn(SessionDataChangedNotice) + Send + Sync>;
+
 // GatewayConnection is the business-level connection that multiplexes requests,
 // responses, and notices on top of one framed transport session.
 pub struct GatewayConnection {
@@ -61,14 +74,21 @@ pub struct GatewayConnection {
     transport: TransportClient,
     next_request_id: AtomicU64,
     pending_requests: Mutex<HashMap<u64, PendingRequest>>,
-    disconnect_handler: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    session_notice_handler: Mutex<Option<Arc<dyn Fn(SessionCloseNotice) + Send + Sync>>>,
-    session_data_changed_handler:
-        Mutex<Option<Arc<dyn Fn(SessionDataChangedNotice) + Send + Sync>>>,
+    disconnect_handler: Mutex<Option<DisconnectHandler>>,
+    disconnect_observer: Mutex<Option<DisconnectObserver>>,
+    session_notice_handler: Mutex<Option<SessionNoticeHandler>>,
+    session_data_changed_handler: Mutex<Option<SessionDataChangedHandler>>,
     lifecycle: Mutex<ConnectionLifecycle>,
     receive_loop_started: AtomicBool,
     heartbeat_loop_started: AtomicBool,
     disconnect_started: AtomicBool,
+    notice_queue_depth: AtomicU32,
+    notice_handler_in_flight: AtomicU32,
+    response_handler_in_flight: AtomicU32,
+    heartbeat_request_id: AtomicU64,
+    heartbeat_sent_micros: AtomicU64,
+    heartbeat_deadline_micros: AtomicU64,
+    last_heartbeat_response_micros: AtomicU64,
 }
 
 impl fmt::Debug for GatewayConnection {
@@ -88,6 +108,10 @@ impl fmt::Debug for GatewayConnection {
 #[derive(Debug)]
 struct PendingRequest {
     op_code: ClientOperationCode,
+    session_id: u64,
+    offset: u64,
+    length: u64,
+    submitted_micros: u64,
     response_tx: mpsc::SyncSender<Result<Vec<u8>, NetworkClientError>>,
 }
 
@@ -148,12 +172,20 @@ impl GatewayConnection {
             next_request_id: AtomicU64::new(1),
             pending_requests: Mutex::new(HashMap::new()),
             disconnect_handler: Mutex::new(None),
+            disconnect_observer: Mutex::new(None),
             session_notice_handler: Mutex::new(None),
             session_data_changed_handler: Mutex::new(None),
             lifecycle: Mutex::new(ConnectionLifecycle::default()),
             receive_loop_started: AtomicBool::new(false),
             heartbeat_loop_started: AtomicBool::new(false),
             disconnect_started: AtomicBool::new(false),
+            notice_queue_depth: AtomicU32::new(0),
+            notice_handler_in_flight: AtomicU32::new(0),
+            response_handler_in_flight: AtomicU32::new(0),
+            heartbeat_request_id: AtomicU64::new(0),
+            heartbeat_sent_micros: AtomicU64::new(0),
+            heartbeat_deadline_micros: AtomicU64::new(0),
+            last_heartbeat_response_micros: AtomicU64::new(0),
         })
     }
 
@@ -247,6 +279,61 @@ impl GatewayConnection {
             .expect("disconnect_handler poisoned") = handler;
     }
 
+    pub fn set_disconnect_observer(
+        &self,
+        observer: Option<Arc<dyn Fn(NetworkDisconnectDiagnostic) + Send + Sync>>,
+    ) {
+        *self
+            .disconnect_observer
+            .lock()
+            .expect("disconnect_observer poisoned") = observer;
+    }
+
+    pub fn try_diagnostic_snapshot(&self) -> GatewayConnectionDiagnosticSnapshot {
+        let now = monotonic_micros();
+        let mut snapshot = GatewayConnectionDiagnosticSnapshot {
+            captured_micros: now,
+            notice_queue_depth: self.notice_queue_depth.load(Ordering::Acquire),
+            notice_handler_in_flight: self.notice_handler_in_flight.load(Ordering::Acquire),
+            response_handler_in_flight: self.response_handler_in_flight.load(Ordering::Acquire),
+            heartbeat_request_id: self.heartbeat_request_id.load(Ordering::Acquire),
+            heartbeat_sent_age_micros: elapsed_micros(
+                now,
+                self.heartbeat_sent_micros.load(Ordering::Acquire),
+            ),
+            heartbeat_deadline_remaining_micros: remaining_micros(
+                now,
+                self.heartbeat_deadline_micros.load(Ordering::Acquire),
+            ),
+            last_heartbeat_response_age_micros: elapsed_micros(
+                now,
+                self.last_heartbeat_response_micros.load(Ordering::Acquire),
+            ),
+            transport: self.transport.try_diagnostic_snapshot(),
+            ..GatewayConnectionDiagnosticSnapshot::default()
+        };
+        snapshot.connected = snapshot
+            .transport
+            .as_ref()
+            .is_some_and(|transport| transport.connected);
+
+        match self.pending_requests.try_lock() {
+            Ok(pending) => fill_pending_snapshot(&mut snapshot, &pending, now),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(error)) => {
+                fill_pending_snapshot(&mut snapshot, &error.into_inner(), now)
+            }
+        }
+        match self.lifecycle.try_lock() {
+            Ok(lifecycle) => fill_lifecycle_snapshot(&mut snapshot, &lifecycle),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(error)) => {
+                fill_lifecycle_snapshot(&mut snapshot, &error.into_inner())
+            }
+        }
+        snapshot
+    }
+
     pub(crate) fn allocate_request_id(&self) -> u64 {
         loop {
             let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
@@ -276,6 +363,7 @@ impl GatewayConnection {
         urgent: bool,
     ) -> Result<GatewayResponseFuture, NetworkClientError> {
         let header = parse_request_header(&payload).map_err(NetworkClientError::Protocol)?;
+        let (offset, length) = request_range(header.op_code, &payload);
         let (response_tx, response_rx) = mpsc::sync_channel(1);
 
         {
@@ -292,6 +380,10 @@ impl GatewayConnection {
                 header.request_id,
                 PendingRequest {
                     op_code: header.op_code,
+                    session_id: header.session_id,
+                    offset,
+                    length,
+                    submitted_micros: monotonic_micros(),
                     response_tx,
                 },
             );
@@ -494,6 +586,16 @@ impl GatewayConnection {
             .contains(&session_id)
     }
 
+    pub(crate) fn try_is_session_active(&self, session_id: u64) -> Option<bool> {
+        match self.lifecycle.try_lock() {
+            Ok(lifecycle) => Some(lifecycle.active_sessions.contains(&session_id)),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(error)) => {
+                Some(error.into_inner().active_sessions.contains(&session_id))
+            }
+        }
+    }
+
     pub(crate) fn clear_session(&self, session_id: u64) {
         self.lifecycle
             .lock()
@@ -538,6 +640,18 @@ impl GatewayConnection {
         {
             return;
         }
+        let diagnostic = NetworkDisconnectDiagnostic {
+            reason_kind: error_kind(&error),
+            connection: self.try_diagnostic_snapshot(),
+        };
+        let observer = self
+            .disconnect_observer
+            .lock()
+            .expect("disconnect_observer poisoned")
+            .clone();
+        if let Some(observer) = observer {
+            let _ = catch_unwind(AssertUnwindSafe(|| observer(diagnostic)));
+        }
         let _ = self.transport.close();
         self.fail_all_pending(error.clone());
         self.reset_lifecycle();
@@ -565,9 +679,11 @@ impl GatewayConnection {
         let notice_connection = Arc::clone(self);
         thread::spawn(move || {
             while let Ok(payload) = notice_rx.recv() {
+                decrement_saturating(&notice_connection.notice_queue_depth);
                 if !notice_connection.is_connected() {
                     return;
                 }
+                let _in_flight = InFlightGuard::enter(&notice_connection.notice_handler_in_flight);
                 let dispatch = catch_unwind(AssertUnwindSafe(|| {
                     notice_connection.dispatch_response(payload)
                 }));
@@ -590,14 +706,20 @@ impl GatewayConnection {
                 match connection.transport.recv_payload() {
                     Ok(payload) => {
                         if is_notice_payload(&payload) {
+                            connection.notice_queue_depth.fetch_add(1, Ordering::AcqRel);
                             if notice_tx.try_send(payload).is_err() {
+                                decrement_saturating(&connection.notice_queue_depth);
                                 connection
                                     .handle_disconnect(NetworkClientError::SessionUnavailable);
                                 return;
                             }
-                        } else if let Err(error) = connection.dispatch_response(payload) {
-                            connection.handle_disconnect(error);
-                            return;
+                        } else {
+                            let _in_flight =
+                                InFlightGuard::enter(&connection.response_handler_in_flight);
+                            if let Err(error) = connection.dispatch_response(payload) {
+                                connection.handle_disconnect(error);
+                                return;
+                            }
                         }
                     }
                     Err(error) => {
@@ -641,6 +763,19 @@ impl GatewayConnection {
                         return;
                     }
                 };
+                let sent_micros = monotonic_micros();
+                connection
+                    .heartbeat_request_id
+                    .store(request_id, Ordering::Release);
+                connection
+                    .heartbeat_sent_micros
+                    .store(sent_micros, Ordering::Release);
+                connection.heartbeat_deadline_micros.store(
+                    sent_micros.saturating_add(
+                        u64::try_from(CONN_HEARTBEAT_TIMEOUT.as_micros()).unwrap_or(u64::MAX),
+                    ),
+                    Ordering::Release,
+                );
                 let response = match future.recv_timeout(CONN_HEARTBEAT_TIMEOUT) {
                     Ok(response) => response,
                     Err(error) => {
@@ -652,6 +787,14 @@ impl GatewayConnection {
                     connection.handle_disconnect(NetworkClientError::Protocol(error));
                     return;
                 }
+                connection
+                    .last_heartbeat_response_micros
+                    .store(monotonic_micros(), Ordering::Release);
+                connection.heartbeat_request_id.store(0, Ordering::Release);
+                connection.heartbeat_sent_micros.store(0, Ordering::Release);
+                connection
+                    .heartbeat_deadline_micros
+                    .store(0, Ordering::Release);
             }
         });
     }
@@ -738,6 +881,82 @@ impl GatewayConnection {
             let _ = request.response_tx.send(Err(error.clone()));
         }
     }
+}
+
+struct InFlightGuard<'a> {
+    counter: &'a AtomicU32,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn enter(counter: &'a AtomicU32) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        decrement_saturating(self.counter);
+    }
+}
+
+fn fill_pending_snapshot(
+    snapshot: &mut GatewayConnectionDiagnosticSnapshot,
+    pending: &HashMap<u64, PendingRequest>,
+    now: u64,
+) {
+    snapshot.pending_available = true;
+    snapshot.pending_request_count = saturating_u32(pending.len());
+    let Some((request_id, request)) = pending
+        .iter()
+        .min_by_key(|(_, request)| request.submitted_micros)
+    else {
+        return;
+    };
+    snapshot.oldest_request_id = *request_id;
+    snapshot.oldest_request_age_micros = elapsed_micros(now, request.submitted_micros);
+    snapshot.oldest_request_operation = request.op_code as u8;
+    snapshot.oldest_request_session_id = request.session_id;
+    snapshot.oldest_request_offset = request.offset;
+    snapshot.oldest_request_length = request.length;
+}
+
+fn fill_lifecycle_snapshot(
+    snapshot: &mut GatewayConnectionDiagnosticSnapshot,
+    lifecycle: &ConnectionLifecycle,
+) {
+    snapshot.lifecycle_available = true;
+    snapshot.lifecycle_closed = lifecycle.closed;
+    snapshot.auth_in_flight = lifecycle.auth_in_flight;
+    snapshot.open_in_flight = lifecycle.open_in_flight;
+    snapshot.active_session_count = saturating_u32(lifecycle.active_sessions.len());
+    snapshot.auth_grant_count = saturating_u32(lifecycle.auth_grants.len());
+}
+
+fn request_range(op_code: ClientOperationCode, payload: &[u8]) -> (u64, u64) {
+    const RANGE_END: usize = 36;
+    if !matches!(
+        op_code,
+        ClientOperationCode::ReadAt | ClientOperationCode::WriteAt
+    ) || payload.len() < RANGE_END
+    {
+        return (0, 0);
+    }
+    let offset = u64::from_be_bytes(payload[24..32].try_into().expect("request offset"));
+    let length = u64::from(u32::from_be_bytes(
+        payload[32..36].try_into().expect("request length"),
+    ));
+    (offset, length)
+}
+
+fn decrement_saturating(counter: &AtomicU32) {
+    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        Some(current.saturating_sub(1))
+    });
+}
+
+fn saturating_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 fn build_tls_client_config() -> Result<ClientConfig, NetworkClientError> {
