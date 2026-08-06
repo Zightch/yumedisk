@@ -12,6 +12,7 @@ import {
 } from "element-plus";
 import { computed, ref, watch } from "vue";
 import type { ComponentVersionSnapshot } from "../../entities/appInfo/model";
+import DiagnosticSettingsSection from "../../features/diagnostics/DiagnosticSettingsSection.vue";
 import { queryComponentVersions } from "../../shared/api/appInfoClient";
 import type { AppTheme, ThemeColor, ThemeMode } from "../../shared/theme/theme";
 
@@ -25,7 +26,7 @@ const emit = defineEmits<{
   "update:theme": [theme: AppTheme];
 }>();
 
-type SettingsTabName = "general" | "about";
+type SettingsTabName = "general" | "diagnostics" | "about";
 
 const themeModeOptions: Array<{ value: ThemeMode; label: string }> = [
   { value: "dark", label: "暗色" },
@@ -163,6 +164,20 @@ function handleThemeColorChange(value: string | number | boolean | undefined) {
                       </ElRadioButton>
                     </ElRadioGroup>
                   </div>
+                </ElCard>
+              </div>
+            </ElTabPane>
+
+            <ElTabPane label="诊断" name="diagnostics">
+              <div class="settings-tab-panel">
+                <ElCard class="settings-section" shadow="never">
+                  <template #header>
+                    <div class="settings-section__header">
+                      <h3 class="settings-section__title">诊断日志</h3>
+                    </div>
+                  </template>
+
+                  <DiagnosticSettingsSection :active="modelValue" />
                 </ElCard>
               </div>
             </ElTabPane>

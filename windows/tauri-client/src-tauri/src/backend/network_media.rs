@@ -1,6 +1,8 @@
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,6 +30,7 @@ pub struct NetworkMedia {
     read_only: bool,
     invalidation: Arc<InvalidationDispatch>,
     path: Option<MediaPath>,
+    _diagnostic_registrations: yddr_product::SnapshotRegistrations,
 }
 
 enum MediaPath {
@@ -53,6 +56,7 @@ struct DiskSessionAtIo {
 #[derive(Default)]
 struct InvalidationDispatch {
     handler: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    terminal_drop_recorded: AtomicBool,
 }
 
 impl fmt::Debug for NetworkMedia {
@@ -85,6 +89,8 @@ impl NetworkMedia {
 
         let invalidation = Arc::new(InvalidationDispatch::default());
         let read_only = configured_read_only || metadata.read_only;
+        let diagnostic_session = session.clone();
+        let mut cache_diagnostic = None;
         let path = if read_only || !cache_enabled {
             MediaPath::Bypass { session }
         } else {
@@ -99,12 +105,17 @@ impl NetworkMedia {
             )?;
             let cache =
                 Cache::new(config, right).map_err(|_| NetworkClientError::InvalidState("cache"))?;
+            cache_diagnostic = Some(cache.diagnostic_handle());
             MediaPath::CachedRw {
                 session,
                 cache,
                 temp_dir,
             }
         };
+        let diagnostic_registrations = yddr_product::register_network_media_snapshot_providers(
+            diagnostic_session,
+            cache_diagnostic,
+        );
 
         Ok(Self {
             remote_disk_id,
@@ -112,6 +123,7 @@ impl NetworkMedia {
             read_only,
             invalidation,
             path: Some(path),
+            _diagnostic_registrations: diagnostic_registrations,
         })
     }
 
@@ -163,9 +175,21 @@ impl Media for NetworkMedia {
             Some(MediaPath::Bypass { session }) => {
                 read_session_bytes(session, &self.invalidation, offset, buffer)
             }
-            Some(MediaPath::CachedRw { cache, .. }) => cache
-                .read_locked(offset, buffer)
-                .map_err(map_cache_error_to_backend_error),
+            Some(MediaPath::CachedRw { session, cache, .. }) => {
+                let span = yddr_product::start_cache_io(session, false, offset, buffer.len());
+                let result = cache.read_locked(offset, buffer);
+                yddr_product::finish_cache_operation(span, &result);
+                result.map_err(|error| {
+                    yddr_product::record_cache_failure(
+                        cache.diagnostic_handle(),
+                        &error,
+                        false,
+                        offset,
+                        buffer.len(),
+                    );
+                    map_cache_error_to_backend_error(error)
+                })
+            }
             None => Err(BackendError::SessionNotOpen),
         }
     }
@@ -183,9 +207,21 @@ impl Media for NetworkMedia {
             Some(MediaPath::Bypass { session }) => {
                 write_session_bytes(session, &self.invalidation, offset, data)
             }
-            Some(MediaPath::CachedRw { cache, .. }) => cache
-                .write_locked(offset, data)
-                .map_err(map_cache_error_to_backend_error),
+            Some(MediaPath::CachedRw { session, cache, .. }) => {
+                let span = yddr_product::start_cache_io(session, true, offset, data.len());
+                let result = cache.write_locked(offset, data);
+                yddr_product::finish_cache_operation(span, &result);
+                result.map_err(|error| {
+                    yddr_product::record_cache_failure(
+                        cache.diagnostic_handle(),
+                        &error,
+                        true,
+                        offset,
+                        data.len(),
+                    );
+                    map_cache_error_to_backend_error(error)
+                })
+            }
             None => Err(BackendError::SessionNotOpen),
         }
     }
@@ -204,7 +240,18 @@ impl Drop for NetworkMedia {
         } = path
         {
             if session.ensure_usable().is_ok() {
-                let _ = cache.flush_and_wait(CACHE_QUIESCE_TIMEOUT);
+                let span = yddr_product::start_cache_io(&session, true, 0, 0);
+                let result = cache.flush_and_wait(CACHE_QUIESCE_TIMEOUT);
+                yddr_product::finish_cache_operation(span, &result);
+                if let Err(error) = result {
+                    yddr_product::record_cache_failure(
+                        cache.diagnostic_handle(),
+                        &error,
+                        true,
+                        0,
+                        0,
+                    );
+                }
             }
             drop(cache);
             let _ = fs::remove_dir_all(temp_dir);
@@ -236,6 +283,13 @@ impl InvalidationDispatch {
     fn fire_if_terminal(&self, error: &NetworkClientError) {
         if !is_terminal_media_error(error) {
             return;
+        }
+        if self
+            .terminal_drop_recorded
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            yddr_product::record_terminal_drop_decision(error);
         }
         if let Some(handler) = self
             .handler
@@ -398,7 +452,11 @@ fn read_session_bytes(
     offset: u64,
     buffer: &mut [u8],
 ) -> Result<(), BackendError> {
-    if let Err(error) = session.read_at(offset, buffer) {
+    let span = yddr_product::start_network_io(session, false, offset, buffer.len());
+    let result = session.read_at(offset, buffer);
+    yddr_product::finish_network_operation(span, &result);
+    if let Err(error) = result {
+        yddr_product::record_network_io_failure(session, &error, false, offset, buffer.len());
         invalidation.fire_if_terminal(&error);
         return Err(map_network_error_to_backend_error(error));
     }
@@ -411,7 +469,11 @@ fn write_session_bytes(
     offset: u64,
     data: &[u8],
 ) -> Result<(), BackendError> {
-    if let Err(error) = session.write_at(offset, data) {
+    let span = yddr_product::start_network_io(session, true, offset, data.len());
+    let result = session.write_at(offset, data);
+    yddr_product::finish_network_operation(span, &result);
+    if let Err(error) = result {
+        yddr_product::record_network_io_failure(session, &error, true, offset, data.len());
         invalidation.fire_if_terminal(&error);
         return Err(map_network_error_to_backend_error(error));
     }
@@ -424,7 +486,11 @@ fn read_session_bytes_for_cache(
     offset: u64,
     buffer: &mut [u8],
 ) -> Result<(), CacheError> {
-    if let Err(error) = session.read_at(offset, buffer) {
+    let span = yddr_product::start_network_io(session, false, offset, buffer.len());
+    let result = session.read_at(offset, buffer);
+    yddr_product::finish_network_operation(span, &result);
+    if let Err(error) = result {
+        yddr_product::record_network_io_failure(session, &error, false, offset, buffer.len());
         invalidation.fire_if_terminal(&error);
         return Err(map_network_error_to_cache_error("read_at", error));
     }
@@ -437,7 +503,11 @@ fn write_session_bytes_for_cache(
     offset: u64,
     data: &[u8],
 ) -> Result<(), CacheError> {
-    if let Err(error) = session.write_at(offset, data) {
+    let span = yddr_product::start_network_io(session, true, offset, data.len());
+    let result = session.write_at(offset, data);
+    yddr_product::finish_network_operation(span, &result);
+    if let Err(error) = result {
+        yddr_product::record_network_io_failure(session, &error, true, offset, data.len());
         invalidation.fire_if_terminal(&error);
         return Err(map_network_error_to_cache_error("write_at", error));
     }

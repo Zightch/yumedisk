@@ -1,17 +1,16 @@
 mod provider;
 mod report;
-mod snapshot;
 
-pub(crate) use snapshot::NetworkMountDiagnosticSnapshot;
-pub(crate) use snapshot::SnapshotRegistrations;
-pub(crate) use snapshot::record_appkernel_session_broken;
-pub(crate) use snapshot::record_cache_failure;
-pub(crate) use snapshot::record_network_disconnect;
-pub(crate) use snapshot::record_network_io_failure;
-pub(crate) use snapshot::record_remote_session_close;
-pub(crate) use snapshot::record_terminal_drop_decision;
-pub(crate) use snapshot::register_host_snapshot_providers;
-pub(crate) use snapshot::register_network_media_snapshot_providers;
+pub(crate) use yddr_product::NetworkMountDiagnosticSnapshot;
+pub(crate) use yddr_product::SnapshotRegistrations;
+pub(crate) use yddr_product::record_appkernel_session_broken;
+pub(crate) use yddr_product::record_cache_failure;
+pub(crate) use yddr_product::record_network_disconnect;
+pub(crate) use yddr_product::record_network_io_failure;
+pub(crate) use yddr_product::record_remote_session_close;
+pub(crate) use yddr_product::record_terminal_drop_decision;
+pub(crate) use yddr_product::register_host_snapshot_providers;
+pub(crate) use yddr_product::register_network_media_snapshot_providers;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -25,18 +24,12 @@ use yddr::DiagnosticProvider;
 use yddr::DiagnosticSessionManager;
 use yddr::DiagnosticState;
 use yddr::DiagnosticStatus;
-use yddr::EventPriority;
 use yddr::ProcessObserver;
 use yddr::ProcessObserverStatus;
-use yddr::RuntimePoint;
 use yddr::WinApiObserverStatus;
 use yddr::install_process_session_manager;
-use yddr::product_recorder;
-use yddr::runtime_boundary;
 
 const WINAPI_DLL_NAME: &str = "yddr-winapi.dll";
-const SESSION_ACTION_START: u16 = 1;
-const SESSION_ACTION_STOP: u16 = 2;
 
 static DIAGNOSTICS: OnceLock<DiagnosticsRuntime> = OnceLock::new();
 
@@ -96,7 +89,9 @@ pub(crate) fn start() -> Result<Vec<String>, String> {
         .start()
         .map_err(|error| format!("cannot start diagnostics: {error}"))?;
     if !was_running {
-        record_session_action(SESSION_ACTION_START);
+        yddr_product::record_diagnostics_session_action(
+            yddr_product::diagnostics_session_action::START,
+        );
     }
     snapshot_lines(runtime)
 }
@@ -108,7 +103,9 @@ pub(crate) fn status() -> Result<Vec<String>, String> {
 pub(crate) fn stop() -> Result<Vec<String>, String> {
     let runtime = runtime()?;
     if runtime.manager.status().state == DiagnosticState::Running {
-        record_session_action(SESSION_ACTION_STOP);
+        yddr_product::record_diagnostics_session_action(
+            yddr_product::diagnostics_session_action::STOP,
+        );
     }
     runtime
         .manager
@@ -122,7 +119,9 @@ pub(crate) fn shutdown() -> Result<(), String> {
         return Ok(());
     };
     if runtime.manager.status().state == DiagnosticState::Running {
-        record_session_action(SESSION_ACTION_STOP);
+        yddr_product::record_diagnostics_session_action(
+            yddr_product::diagnostics_session_action::STOP,
+        );
     }
     runtime
         .manager
@@ -146,17 +145,6 @@ fn snapshot_lines(runtime: &DiagnosticsRuntime) -> Result<Vec<String>, String> {
         winapi_status: runtime.winapi.native_status(),
     };
     Ok(report::render(&snapshot))
-}
-
-fn record_session_action(action: u16) {
-    let recorder = product_recorder();
-    let context = recorder.new_operation_context();
-    let _ = recorder.instant_with_stack(
-        EventPriority::Critical,
-        context,
-        RuntimePoint::new(runtime_boundary::SESSION_LIFECYCLE, action),
-        0,
-    );
 }
 
 fn resolve_home_directory() -> Result<PathBuf, String> {

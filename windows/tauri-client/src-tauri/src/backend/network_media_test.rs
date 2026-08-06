@@ -368,6 +368,10 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
         right,
     )
     .expect("cache should build");
+    let diagnostic_registrations = yddr_product::register_network_media_snapshot_providers(
+        session.clone(),
+        Some(cache.diagnostic_handle()),
+    );
     let media = NetworkMedia {
         remote_disk_id: "A1b2C3d4E5f6G7h8".to_string(),
         disk_size_bytes: 100,
@@ -378,6 +382,7 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
             cache,
             temp_dir,
         }),
+        _diagnostic_registrations: diagnostic_registrations,
     };
 
     media

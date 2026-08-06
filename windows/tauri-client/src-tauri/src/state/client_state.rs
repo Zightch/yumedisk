@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -29,8 +30,8 @@ struct RuntimeRescanCoordinator {
 
 pub struct ClientState {
     pub backend: BackendContext,
-    pub disk_catalog: Mutex<DiskCatalogState>,
-    pub network_client: Mutex<NetworkClientState>,
+    pub disk_catalog: Arc<Mutex<DiskCatalogState>>,
+    pub network_client: Arc<Mutex<NetworkClientState>>,
     pub(crate) browser_import_preview: Mutex<BrowserImportPreviewState>,
     runtime_rescan: Mutex<RuntimeRescanCoordinator>,
     main_window_ready: AtomicBool,
@@ -43,8 +44,8 @@ impl Default for ClientState {
     fn default() -> Self {
         Self {
             backend: BackendContext::new(),
-            disk_catalog: Mutex::new(DiskCatalogState::default()),
-            network_client: Mutex::new(NetworkClientState::default()),
+            disk_catalog: Arc::new(Mutex::new(DiskCatalogState::default())),
+            network_client: Arc::new(Mutex::new(NetworkClientState::default())),
             browser_import_preview: Mutex::new(BrowserImportPreviewState::default()),
             runtime_rescan: Mutex::new(RuntimeRescanCoordinator::default()),
             main_window_ready: AtomicBool::new(false),

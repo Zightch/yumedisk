@@ -27,20 +27,20 @@ use yddr::snapshot_flag;
 use yddr::snapshot_kind;
 use yddr::snapshot_source;
 
+use crate::operation::cache_error_code;
+use crate::operation::connection_action;
+use crate::operation::io_action;
+use crate::operation::is_enabled;
+use crate::operation::network_error_code;
+use crate::operation::session_action;
+
 const SNAPSHOT_UNAVAILABLE: i64 = 1;
 const SNAPSHOT_ENCODING_FAILED: i64 = 2;
 
-const IO_ACTION_READ: u16 = 1;
-const IO_ACTION_WRITE: u16 = 2;
-const IO_ACTION_CACHE_READ: u16 = 3;
-const IO_ACTION_CACHE_WRITE: u16 = 4;
-const CONNECTION_ACTION_DISCONNECTED: u16 = 1;
-const SESSION_ACTION_REMOTE_CLOSE: u16 = 3;
-const SESSION_ACTION_APPKERNEL_BROKEN: u16 = 4;
 const DROP_ACTION_TERMINAL_MEDIA: u16 = 1;
 
 #[derive(Default)]
-pub(crate) struct SnapshotRegistrations {
+pub struct SnapshotRegistrations {
     registrations: Vec<SnapshotProviderRegistration>,
 }
 
@@ -62,7 +62,7 @@ impl SnapshotRegistrations {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct NetworkMountDiagnosticSnapshot {
+pub struct NetworkMountDiagnosticSnapshot {
     pub connection_count: u32,
     pub connected_connection_count: u32,
     pub mounted_disk_count: u32,
@@ -72,7 +72,7 @@ pub(crate) struct NetworkMountDiagnosticSnapshot {
     pub pending_data_changed_count: u32,
 }
 
-pub(crate) fn register_host_snapshot_providers<F>(
+pub fn register_host_snapshot_providers<F>(
     backend: BackendDiagnosticHandle,
     mounts: F,
 ) -> SnapshotRegistrations
@@ -96,7 +96,7 @@ where
     registrations
 }
 
-pub(crate) fn register_network_media_snapshot_providers(
+pub fn register_network_media_snapshot_providers(
     session: DiskSession,
     cache: Option<CacheDiagnosticHandle>,
 ) -> SnapshotRegistrations {
@@ -116,7 +116,10 @@ pub(crate) fn register_network_media_snapshot_providers(
     registrations
 }
 
-pub(crate) fn record_network_disconnect(diagnostic: NetworkDisconnectDiagnostic) {
+pub fn record_network_disconnect(diagnostic: NetworkDisconnectDiagnostic) {
+    if !is_enabled() {
+        return;
+    }
     let recorder = product_recorder();
     let context = recorder.new_operation_context();
     let _ = recorder.instant(
@@ -124,7 +127,7 @@ pub(crate) fn record_network_disconnect(diagnostic: NetworkDisconnectDiagnostic)
         context,
         RuntimePoint::new(
             runtime_boundary::CONNECTION_LIFECYCLE,
-            CONNECTION_ACTION_DISCONNECTED,
+            connection_action::DISCONNECTED,
         )
         .with_value(i64::from(diagnostic.reason_kind)),
     );
@@ -148,13 +151,16 @@ pub(crate) fn record_network_disconnect(diagnostic: NetworkDisconnectDiagnostic)
     );
 }
 
-pub(crate) fn record_network_io_failure(
+pub fn record_network_io_failure(
     session: &DiskSession,
     error: &NetworkClientError,
     write: bool,
     offset: u64,
     length: usize,
 ) {
+    if !is_enabled() {
+        return;
+    }
     let error_code = network_error_code(error);
     let recorder = product_recorder();
     let context = recorder.new_operation_context();
@@ -164,9 +170,9 @@ pub(crate) fn record_network_io_failure(
         RuntimePoint::new(
             runtime_boundary::IO,
             if write {
-                IO_ACTION_WRITE
+                io_action::WRITE
             } else {
-                IO_ACTION_READ
+                io_action::READ
             },
         )
         .with_range(offset, saturating_u64(length))
@@ -196,13 +202,16 @@ pub(crate) fn record_network_io_failure(
     );
 }
 
-pub(crate) fn record_cache_failure(
+pub fn record_cache_failure(
     cache: CacheDiagnosticHandle,
     error: &CacheError,
     write: bool,
     offset: u64,
     length: usize,
 ) {
+    if !is_enabled() {
+        return;
+    }
     let error_code = cache_error_code(error);
     let recorder = product_recorder();
     let context = recorder.new_operation_context();
@@ -212,9 +221,9 @@ pub(crate) fn record_cache_failure(
         RuntimePoint::new(
             runtime_boundary::IO,
             if write {
-                IO_ACTION_CACHE_WRITE
+                io_action::CACHE_WRITE
             } else {
-                IO_ACTION_CACHE_READ
+                io_action::CACHE_READ
             },
         )
         .with_range(offset, saturating_u64(length))
@@ -236,7 +245,10 @@ pub(crate) fn record_cache_failure(
     );
 }
 
-pub(crate) fn record_terminal_drop_decision(error: &NetworkClientError) {
+pub fn record_terminal_drop_decision(error: &NetworkClientError) {
+    if !is_enabled() {
+        return;
+    }
     let code = network_error_code(error);
     let recorder = product_recorder();
     let context = recorder.new_operation_context();
@@ -258,7 +270,10 @@ pub(crate) fn record_terminal_drop_decision(error: &NetworkClientError) {
     );
 }
 
-pub(crate) fn record_remote_session_close(reason_code: u16) {
+pub fn record_remote_session_close(reason_code: u16) {
+    if !is_enabled() {
+        return;
+    }
     let recorder = product_recorder();
     let context = recorder.new_operation_context();
     let _ = recorder.instant(
@@ -266,7 +281,7 @@ pub(crate) fn record_remote_session_close(reason_code: u16) {
         context,
         RuntimePoint::new(
             runtime_boundary::SESSION_LIFECYCLE,
-            SESSION_ACTION_REMOTE_CLOSE,
+            session_action::REMOTE_CLOSE,
         )
         .with_value(i64::from(reason_code)),
     );
@@ -282,7 +297,10 @@ pub(crate) fn record_remote_session_close(reason_code: u16) {
     );
 }
 
-pub(crate) fn record_appkernel_session_broken(status: i32) {
+pub fn record_appkernel_session_broken(status: i32) {
+    if !is_enabled() {
+        return;
+    }
     let code = u64::from(status.unsigned_abs());
     let recorder = product_recorder();
     let context = recorder.new_operation_context();
@@ -291,7 +309,7 @@ pub(crate) fn record_appkernel_session_broken(status: i32) {
         context,
         RuntimePoint::new(
             runtime_boundary::SESSION_LIFECYCLE,
-            SESSION_ACTION_APPKERNEL_BROKEN,
+            session_action::APPKERNEL_BROKEN,
         )
         .with_value(i64::from(status)),
     );
@@ -585,44 +603,6 @@ impl SnapshotValue for i64 {
 
 fn saturating_u64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
-}
-
-fn network_error_code(error: &NetworkClientError) -> u32 {
-    match error {
-        NetworkClientError::InvalidArgument(_) => 1,
-        NetworkClientError::InvalidState(_) => 2,
-        NetworkClientError::UnauthorizedDisk { .. } => 3,
-        NetworkClientError::OpenRejected => 4,
-        NetworkClientError::InvalidIo(_) => 5,
-        NetworkClientError::IoFailed => 6,
-        NetworkClientError::SessionUnavailable => 7,
-        NetworkClientError::AlreadyConnected => 8,
-        NetworkClientError::PendingRequestConflict { .. } => 9,
-        NetworkClientError::UnknownPendingRequest { .. } => 10,
-        NetworkClientError::Protocol(_) => 11,
-        NetworkClientError::Transport(_) => 12,
-        NetworkClientError::Crypto(_) => 13,
-        NetworkClientError::Unimplemented(_) => 14,
-    }
-}
-
-fn cache_error_code(error: &CacheError) -> u32 {
-    match error {
-        CacheError::InvalidConfig(_) => 1,
-        CacheError::InvalidRange { .. } => 2,
-        CacheError::BufferTooSmall { .. } => 3,
-        CacheError::ArithmeticOverflow(_) => 4,
-        CacheError::InvalidBlockDataLength { .. } => 5,
-        CacheError::InvalidValidLength { .. } => 6,
-        CacheError::MisalignedRightIo { .. } => 7,
-        CacheError::TempIo { .. } => 8,
-        CacheError::RightIo { .. } => 9,
-        CacheError::TimedOut { .. } => 10,
-        CacheError::ResidentBlockAlreadyExists { .. } => 11,
-        CacheError::InvariantViolation(_) => 12,
-        CacheError::Stopped => 13,
-        CacheError::NotImplemented => 14,
-    }
 }
 
 #[cfg(test)]

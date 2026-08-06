@@ -22,39 +22,61 @@ pub(super) fn mount_disk(
     state: &ClientState,
     request: MountDiskRequestDto,
 ) -> Result<MountDiskResponse, ApiError> {
-    runtime_rescan::ensure_runtime_rescan_idle(state)?;
+    let span = start_disk_operation(yddr_product::application_action::MOUNT_DISK);
+    let result = (|| {
+        runtime_rescan::ensure_runtime_rescan_idle(state)?;
 
-    let target_id = {
-        let mut disk_catalog = state
-            .disk_catalog
-            .lock()
-            .expect("disk catalog mutex should not be poisoned");
-        runtime_disk::mount_disk(
-            &state.backend,
-            disk_catalog.runtime_store_mut(),
-            &state.network_client,
-            &request.local_disk_id,
-        )?
-    };
+        let target_id = {
+            let mut disk_catalog = state
+                .disk_catalog
+                .lock()
+                .expect("disk catalog mutex should not be poisoned");
+            runtime_disk::mount_disk(
+                &state.backend,
+                disk_catalog.runtime_store_mut(),
+                &state.network_client,
+                &request.local_disk_id,
+            )?
+        };
 
-    Ok(MountDiskResponse { target_id })
+        Ok(MountDiskResponse { target_id })
+    })();
+    finish_disk_operation(span, &result);
+    result
 }
 
 pub(super) fn eject_disk(
     state: &ClientState,
     request: EjectDiskRequestDto,
 ) -> Result<(), ApiError> {
-    runtime_rescan::ensure_runtime_rescan_idle(state)?;
+    let span = start_disk_operation(yddr_product::application_action::EJECT_DISK);
+    let result = (|| {
+        runtime_rescan::ensure_runtime_rescan_idle(state)?;
 
-    let mut disk_catalog = state
-        .disk_catalog
-        .lock()
-        .expect("disk catalog mutex should not be poisoned");
-    runtime_disk::eject_disk(
-        &state.backend,
-        disk_catalog.runtime_store_mut(),
-        &state.network_client,
-        &request.local_disk_id,
-        request.allow_cache_busy,
+        let mut disk_catalog = state
+            .disk_catalog
+            .lock()
+            .expect("disk catalog mutex should not be poisoned");
+        runtime_disk::eject_disk(
+            &state.backend,
+            disk_catalog.runtime_store_mut(),
+            &state.network_client,
+            &request.local_disk_id,
+            request.allow_cache_busy,
+        )
+    })();
+    finish_disk_operation(span, &result);
+    result
+}
+
+fn start_disk_operation(action: u16) -> Option<yddr::ProductSpan> {
+    yddr_product::start_operation(
+        yddr::EventPriority::Normal,
+        yddr::RuntimePoint::new(yddr::runtime_boundary::APPLICATION_REQUEST, action),
+        None,
     )
+}
+
+fn finish_disk_operation<T>(span: Option<yddr::ProductSpan>, result: &Result<T, ApiError>) {
+    yddr_product::finish_operation(span, i64::from(result.is_err()));
 }

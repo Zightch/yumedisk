@@ -1,0 +1,11 @@
+[package]
+name = "yddr-product"
+version = "0.1.0"
+description = "YumeDisk product adapters for YDDR"
+edition = "2024"
+
+[dependencies]
+backend_rust = { path = "../../BackendRust" }
+cache = { path = "../../../cache" }
+network_core = { path = "../../network-core" }
+yddr = { path = ".." }

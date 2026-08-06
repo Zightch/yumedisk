@@ -1,8 +1,10 @@
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::TryLockError;
 
 use network_core::client::SessionCloseNotice;
 use network_core::client::SessionDataChangedNotice;
+use network_core::protocol::SESSION_CLOSE_REASON_NORMAL_CLOSE;
 
 use super::NetworkClientEvent;
 
@@ -20,6 +22,9 @@ impl PendingNetworkSignals {
         let pending_events = Arc::clone(&self.pending_events);
         let notice_server_url = server_url.to_string();
         Arc::new(move |notice| {
+            if notice.reason_code != SESSION_CLOSE_REASON_NORMAL_CLOSE {
+                yddr_product::record_remote_session_close(notice.reason_code);
+            }
             if let Ok(mut events) = pending_events.lock() {
                 events.push(NetworkClientEvent::SessionClosed {
                     server_url: notice_server_url.clone(),
@@ -89,6 +94,39 @@ impl PendingNetworkSignals {
         invalidations.sort();
         invalidations.dedup();
         invalidations
+    }
+
+    pub(super) fn try_diagnostic_counts(&self) -> Option<(usize, usize)> {
+        let events = match self.pending_events.try_lock() {
+            Ok(events) => events,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        let pending_cleanup = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    NetworkClientEvent::SessionClosed { .. }
+                        | NetworkClientEvent::ConnectionLost { .. }
+                )
+            })
+            .count();
+        let pending_data_changed = events
+            .iter()
+            .filter(|event| matches!(event, NetworkClientEvent::SessionDataChanged { .. }))
+            .count();
+        drop(events);
+
+        let invalidations = match self.pending_media_invalidations.try_lock() {
+            Ok(invalidations) => invalidations,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        Some((
+            pending_cleanup.saturating_add(invalidations.len()),
+            pending_data_changed,
+        ))
     }
 
     #[cfg(test)]

@@ -162,6 +162,7 @@ fn held_recorder_lease_leaves_session_incomplete_until_retry() {
     let failure = manager.stop().expect_err("lease must delay stop");
     assert_failure_stage(failure, DiagnosticFailureStage::RecorderDrain);
     assert_eq!(manager.status().state, DiagnosticState::Failed);
+    assert!(manager.cleanup_required());
     assert_eq!(
         lease.record_event(EventPriority::Normal, product_event(8)),
         RecordOutcome::Disabled
@@ -175,6 +176,7 @@ fn held_recorder_lease_leaves_session_incomplete_until_retry() {
     drop(lease);
     let stopped = manager.stop().expect("retry stop after lease release");
     assert_eq!(stopped.state, DiagnosticState::Stopped);
+    assert!(!manager.cleanup_required());
     assert!(
         read_session(&info.directory)
             .expect("read complete session")

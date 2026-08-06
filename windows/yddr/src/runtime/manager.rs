@@ -273,6 +273,11 @@ impl DiagnosticSessionManager {
         status
     }
 
+    pub fn cleanup_required(&self) -> bool {
+        let state = lock_unpoisoned(&self.state);
+        state.status.state == DiagnosticState::Failed && state.resources.is_some()
+    }
+
     pub fn start(&self) -> Result<DiagnosticSessionInfo, SessionControlError> {
         let deadline = self.lifecycle_deadline();
         let _transition = self

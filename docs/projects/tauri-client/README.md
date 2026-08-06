@@ -27,7 +27,7 @@ Windows 正式产物将 `windows/yddr` 构建出的 `yddr-winapi.dll` 作为字�
 4. 从固定目标路径加载 DLL，完成 ABI 初始化并确认 observer 处于 `Initialized`。
 5. 以 `~/.yumedisk/log/` 为日志根目录安装进程唯一的 YDDR manager，并确认 manager 保持 `Stopped`。
 
-当前边界只负责把框架可靠装入进程。未接入设置界面动态开关前，不启动 Process/WinAPI provider，不创建诊断 session，不写诊断日志；关键业务路径 event/snapshot 也不属于这一启动步骤。次实例只向主实例投递协议参数，不部署或加载 DLL。
+安装完成后 manager 仍保持 `Stopped`，不会仅因应用启动而创建诊断 session。只有设置页明确执行“开始生成日志”后才启动 Process/WinAPI provider并写入 `~/.yumedisk/log/<time>-<session-id>/`；次实例只向主实例投递协议参数，不部署或加载 DLL。
 
 构建必须使用：
 
@@ -36,6 +36,22 @@ pnpm tauri build --no-bundle
 ```
 
 构建脚本会按 Cargo profile 构建匹配的 `yddr-winapi.dll` 并嵌入最终 EXE。正式联测必须重新核对 EXE 和释放后 DLL的 SHA-256，不能使用旧构建产物。
+
+## YDDR 运行时与设置控制
+
+产品级诊断语义统一由 `windows/yddr/product` 提供。`rust-cli` 与 `tauri-client` 共同复用 Backend、network-core、cache 和 mount 的中立数字快照，以及 operation/request 关联、I/O span、transport/session 故障和 drop decision 映射；Tauri 宿主只负责对象注册和业务动作装配，不复制底层现场实现。
+
+`tauri-client` 进程内只有一个诊断 runtime。它持有唯一 `DiagnosticSessionManager`、`~/.yumedisk/log/` 根目录和 snapshot registrations，并提供三个 Tauri 命令：
+
+- `query_diagnostic_status`
+- `start_diagnostics`
+- `stop_diagnostics`
+
+设置页“诊断”Tab 只展示后端返回的状态快照，包括状态、开始时间、实际 session 目录、失败信息和当前允许执行的动作。前端不自行推导第二份诊断状态；每次重新打开设置页都重新查询后端。Starting/Stopping 和命令执行期间禁止重复操作，Failed 状态根据 `cleanupRequired` 选择重新开始或重试关闭。
+
+关键产品观测覆盖应用启动/退出、运行时重扫、连接获取与建立、认证、远端 session open/describe/close、磁盘挂载/拔出、网络与缓存 I/O、transport 断连、远端异常关闭、AppKernel broken 和最终介质失效。每个网络/缓存请求携带 operation/request/product-session 关联、范围和响应耗时；故障路径进入统一 incident 与弱引用现场快照。停止态插点只经过统一 generation disabled 判断，不创建 session 或文件。
+
+正常退出通过 Tauri `RunEvent::Exit` 执行有界 shutdown。停止先拒绝新事件，再完成已有 lease、provider final event、最终快照和 store 收束；若 cleanup 尚未完成，manager 保留可重试状态，不把不完整 session 伪装成 complete。
 
 ## 浏览器导入协议
 

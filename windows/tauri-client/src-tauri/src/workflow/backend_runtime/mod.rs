@@ -67,6 +67,7 @@ fn drain_session_notices(
 
     while let Some(notice) = backend.poll_managed_session_notice() {
         if let Some(status_text) = map_session_notice_failure_text(&notice) {
+            yddr_product::record_appkernel_session_broken(notice.status);
             broken_status_text = Some(status_text);
         }
     }

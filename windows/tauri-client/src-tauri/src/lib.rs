@@ -24,7 +24,7 @@ use crate::workflow::runtime_rescan;
 use tauri::image::Image;
 use tauri::menu::{MenuBuilder, MenuEvent, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
 const MAIN_WINDOW_LABEL: &str = "main";
 const TRAY_OPEN_ID: &str = "tray-open-main-window";
@@ -184,6 +184,12 @@ pub fn run() {
         .manage(state::client_state::ClientState::default())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
+            #[cfg(target_os = "windows")]
+            {
+                let state = app.state::<state::client_state::ClientState>();
+                diagnostics::register_client_state(&state).map_err(std::io::Error::other)?;
+                diagnostics::record_application_startup();
+            }
             build_tray(app.handle())?;
             let single_instance_guard = app.state::<single_instance::SingleInstanceGuard>();
             single_instance::spawn_wake_listener(
@@ -240,6 +246,9 @@ pub fn run() {
             commands::window::notify_main_window_ready,
             commands::config::query_backend_defaults,
             commands::config::query_app_session_config,
+            commands::diagnostics::query_diagnostic_status,
+            commands::diagnostics::start_diagnostics,
+            commands::diagnostics::stop_diagnostics,
             commands::disk::query_managed_disks,
             commands::disk::query_home_disk_list,
             commands::disk::rescan_runtime_disks,
@@ -262,6 +271,14 @@ pub fn run() {
             commands::network_disk::submit_network_draft,
             commands::network_disk::dispose_network_draft
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            if let RunEvent::Exit = event {
+                #[cfg(target_os = "windows")]
+                if let Err(error) = diagnostics::shutdown() {
+                    eprintln!("{error}");
+                }
+            }
+        });
 }

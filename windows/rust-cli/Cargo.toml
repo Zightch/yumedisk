@@ -11,6 +11,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 serde = { version = "1", features = ["derive"] }
 url = "2"
 yddr = { path = "../yddr" }
+yddr-product = { path = "../yddr/product" }
 
 [dev-dependencies]
 network_core = { path = "../network-core", features = ["test-support"] }

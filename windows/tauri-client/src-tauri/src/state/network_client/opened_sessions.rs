@@ -42,4 +42,11 @@ impl OpenedSessionTable {
             .cloned()
             .collect()
     }
+
+    pub(super) fn diagnostic_sessions(&self) -> Vec<network_core::client::DiskSession> {
+        self.entries
+            .values()
+            .map(|entry| entry.session.clone())
+            .collect()
+    }
 }

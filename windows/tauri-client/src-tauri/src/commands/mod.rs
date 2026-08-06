@@ -2,6 +2,8 @@ pub mod app_info;
 pub mod app_session;
 pub mod browser_import_preview;
 pub mod config;
+#[cfg(target_os = "windows")]
+pub mod diagnostics;
 pub mod disk;
 pub mod network_disk;
 pub mod window;
