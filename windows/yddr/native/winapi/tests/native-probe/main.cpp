@@ -34,6 +34,7 @@ extern "C" NTSYSAPI NTSTATUS NTAPI NtReadFile(
     PULONG);
 
 constexpr size_t kCapturedEventCapacity = 8192;
+constexpr uint64_t kWaitAggregationCalls = 4096;
 
 using GetAbiVersionFn = uint32_t(YDDR_WINAPI_CALL*)(YddrAbiVersion*);
 using InitializeFn = uint32_t(YDDR_WINAPI_CALL*)(const YddrWinApiHost*);
@@ -307,6 +308,26 @@ bool has_api_event(
     }
     ReleaseSRWLockShared(&g_capture.lock);
     return found;
+}
+
+bool has_bounded_wait_aggregation(uint64_t generation, uint16_t api, uint64_t minimum_calls) {
+    uint64_t aggregated_calls = 0;
+    uint64_t sampled_details = 0;
+    AcquireSRWLockShared(&g_capture.lock);
+    for (size_t index = 0; index < g_capture.count; ++index) {
+        const YddrWinApiEvent& event = g_capture.events[index];
+        if (event.session_generation != generation || event.api != api) {
+            continue;
+        }
+        if ((event.flags & YDDR_WINAPI_EVENT_FLAG_AGGREGATE) != 0) {
+            aggregated_calls += event.object;
+        }
+        if ((event.flags & YDDR_WINAPI_EVENT_FLAG_SAMPLED) != 0) {
+            ++sampled_details;
+        }
+    }
+    ReleaseSRWLockShared(&g_capture.lock);
+    return aggregated_calls >= minimum_calls && sampled_details > 0 && sampled_details < 64;
 }
 
 bool find_slow_api_flags(
@@ -755,6 +776,9 @@ int wmain(int argc, wchar_t** argv) {
     YDDR_CHECK(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
     YddrWinApiSessionConfig second = session_config(11);
     YDDR_CHECK(exports.start_session(&second) == YDDR_WINAPI_RESULT_OK);
+    for (uint64_t index = 0; index < kWaitAggregationCalls; ++index) {
+        Sleep(0);
+    }
     HMODULE fixture = LoadLibraryExW(
         argv[2],
         nullptr,
@@ -842,6 +866,8 @@ int wmain(int argc, wchar_t** argv) {
     WSACleanup();
 
     YDDR_CHECK(exports.stop_session(5000) == YDDR_WINAPI_RESULT_OK);
+    YDDR_CHECK(has_bounded_wait_aggregation(
+        11, YDDR_WINAPI_API_SLEEP, kWaitAggregationCalls));
     YDDR_CHECK(has_pending_and_completion(11));
     YDDR_CHECK(has_correlated_completion(
         11, YDDR_WINAPI_API_WSA_RECV, YDDR_WINAPI_API_GET_QUEUED_COMPLETION_STATUS_EX));

@@ -2,7 +2,7 @@
 
 > 状态：当前活跃 TODO。
 >
-> 当前范围：`tauri-client` 已完成关键业务路径产品观测、共享 snapshot 适配、后端诊断命令和设置界面动态启停；下一步从 3.5 开始，只进行自动化补强、开销验收和 997 用户机联测。本轮不改 KMDF/SCSI 驱动，不开启远端 server 诊断。
+> 当前范围：3.5 的自动化、开销和 `vm_win11` 验收以及 3.6 正式文档均已完成并归档；当前只等待目标用户机执行一次 997 最终联测。联测证据收齐后进入 3.7，删除 `tauri-client` 临时业务观测插点，只保留 YDDR 加载、设置启停和 start/stop 生命周期记录。本轮不改 KMDF/SCSI 驱动，不开启远端 server 诊断。
 >
 > 进度归档：已完成事实统一写入 [docs/progress/README.md](../progress/README.md) 所指向的当日进度文档；本文只保留当前目标、现状、未完成工作和开发约束。
 
@@ -28,6 +28,8 @@
 3. **问题增强层**：当某一模块出现新问题时，只在少量关键边界补事件字段或 snapshot provider，不重新实现 session、日志线程、文件格式、调用栈、内存采样和 UI 控制。
 
 基础观测层必须能够独立工作；产品运行时事件用于增加业务语义，但不能成为记录器唯一的信息来源。
+
+3.7 完成后的正式 Tauri 边界进一步收紧为：`tauri-client` 默认只消费基础观测层和诊断 session 生命周期，不长期携带本次掉盘调查加入的业务插点；通用产品运行时层继续保留在 YDDR 与 `rust-cli` 中，后续只有在明确问题需要时才由具体宿主按窄接口接入。
 
 诊断项目固定落在：
 
@@ -272,12 +274,13 @@ complete.marker
 - BackendRust、network-core 和 cache 已分别公开中立的弱引用数字快照，不反向依赖 YDDR。现场覆盖 AppKernel/Backend 队列、网络 pending/heartbeat/三级发送队列/当前 frame/TLS I/O pump、DiskSession 生命周期，以及 cache dirty/temp/pre-write/job age/heavy-I/O；不记录地址、disk ID、路径、payload、领盘码或 secret。
 - `rust-cli` 已完成 snapshot 注册和 transport/session/cache/drop/AppKernel 故障入口适配；transport 在状态销毁前提交 inline 快照，产品触发可加入 WinAPI 已开启的同一 incident。进程退出顺序固定为先完成 YDDR final snapshot，再销毁 `CliHost` 中的 Backend/network/cache 对象。
 - `session-inspect` 已能汇总唯一 incident ID、产品/WinAPI 触发、summary、snapshot source/kind/phase 与 unavailable/failed/budget 状态；`vm_win11` 的容量、正常挂载、空闲断连和读负载断连 session 均已验证 complete、snapshot 无丢弃且 stop 不死锁。
-- 当前全量 wait/sync 观测在驱动 I/O 洪峰下仍会快速放大普通事件量并触及 session 容量；普通/critical 隔离和停止收束已经成立，但采样、聚合和开销分级仍需在后续验收项完成。
+- 普通快速 wait/sync、select、overlapped/IOCP wait 已使用固定桶聚合；错误、pending/completion、250ms 长尾、显式栈和 incident 窗口保留明细，每 1024 次保留样本，stop 会在 hook 排空后 flush 残余聚合。固定 4KiB 网络/文件微基准已完成 disabled/enabled 五轮对比，所有运行均无 recorder/native dropped。
 - `windows/yddr/product` 已成为 `rust-cli` 与 `tauri-client` 共用的产品适配层，统一承接 Backend、network-core、cache、mount 快照，以及 operation/request 关联、网络/缓存 I/O、transport/session 故障和 drop decision 语义；宿主不再复制 snapshot 实现。
 - `tauri-client` 已在应用启动、重扫、连接获取、认证/open/describe/close session、挂载/拔出、网络与缓存 I/O、transport 断连、远端异常关闭、AppKernel broken 和最终介质失效边界接入产品观测。高频请求携带 operation/request/session 关联和耗时，故障路径进入统一 incident 与现场快照。
 - `tauri-client` 使用进程唯一诊断 runtime 持有 manager、日志根目录和 snapshot registration；snapshot 只持弱引用并使用有界 `try_lock`，应用退出执行有界 shutdown。manager 的 `cleanup_required` 明确区分可直接重启的 Failed 状态和必须重试 stop 的清理状态。
 - 后端已提供 `query_diagnostic_status`、`start_diagnostics` 和 `stop_diagnostics` 三个命令；设置页已有“诊断”Tab，状态、开始时间、实际目录、可执行动作和失败恢复均以 manager 返回快照为唯一事实源。
-- `vm_win11` 已验证内嵌 DLL同 hash 复用、设置页开始/关闭、重新打开设置页查询真实状态、完整 session 收束和一次网络重扫产品现场；3.5 的持续压力、开销比较和 997 用户机联测尚未开始。
+- `vm_win11` 已用最终 Release 产物再次验证 `rust-cli + yddr-winapi.dll` 同目录装配、Tauri 内嵌 DLL替换与同 hash 复用、动态 start/stop、完整 session、聚合统计、栈映射和 coverage。Tauri 最终 coverage 为 `420 total / 43 hooked / 377 excluded / 0 unknown / 0 failed`，Rust CLI 为 `198 / 42 / 156 / 0 / 0`，两侧均无 dropped 或残留进程。
+- 3.5 只剩目标用户机 997 联测这一项外部验收；3.6 的用户操作、构建发布、日志格式、隐私边界和内部分析文档已经完成。3.7 尚未执行，当前 Tauri 业务观测插点仍完整保留。
 
 ### 2.4 997 验收基线
 
@@ -298,45 +301,29 @@ complete.marker
 
 本节按开发顺序排列。完成一项后按工作流归档到当日 `docs/progress`，并从当前 TODO 中删除已完成内容；首项始终代表当前优先工作。
 
-### 3.5 自动化测试、开销验收和 997 用户机联测
+### 3.5 目标用户机 997 最终联测
 
-自动化测试至少包括：
+自动化、开销、构建产物和 `vm_win11` 前置验收已经归档。目标用户机必须使用同一份最终 Release EXE：大小 `15,972,352` bytes，SHA-256 为 `D237CB7E7B2E47B0B2A7FC03CCD974105FD17188B9C7BE9D52AE1F699732B0C0`；不得复用旧诊断包或旧 Tauri 产物。
 
-- session 状态机、generation、目录、schema、rotation、capacity、incomplete 和恢复解析；
-- recorder disabled、ring 满、collector 慢、stop race 和应用退出；
-- DLL 资源完整性、自动加载、ABI、重复启停和错误回滚；
-- `rust-cli` 同目录 DLL存在/缺失/损坏/ABI 不匹配四种装配结果；
-- hook reentry、last-error/WSA error 保持、异常、模块加载和应用退出；
-- Winsock 同步/nonblocking/overlapped/IOCP、文件/设备 pending/completion 和取消；
-- stack 原始地址、module/RVA、符号可用/不可用两条路径；
-- process memory、virtual memory、heap summary/sampling 和 recorder 自身内存稳定性；
-- Tauri 命令和设置界面状态；
-- release 构建产物确实内含正确版本 DLL，不允许拿旧产物联测。
+联测只要求用户在设置页执行“开始生成日志 -> 正常使用并尝试复现 -> 关闭生成日志”，随后回传完整 session 目录，不安装 WinDbg、不运行脚本，也不手工替换 DLL：
 
-开销验收必须分别测 disabled 和 enabled：
-
-- disabled 不启动日志线程、不创建 session 文件，基础 recorder 只保留极低成本判断；
-- enabled 下 hook/event 不同步等待文件，记录洪峰只增加 dropped counter；
-- 对 wait/sync 等高频普通事件建立分级、采样或聚合策略，保留总量、长尾、错误和 incident 边界，同时避免正常驱动 I/O 在数分钟内耗尽默认 session 容量；
-- 对固定网络和文件 I/O probe 比较未启用/启用时的吞吐、长尾、CPU 和内存变化；
-- 诊断启用后不得改变 pending、WouldBlock、997、error mapping 和连接关闭结果。
-
-用户机 997 验收分两种结果：
-
-1. **没有再次掉盘**：验证 session 完整、WinAPI 覆盖、调用栈、应用位置、内存变化、correlation、最终 snapshot、dropped counter 和 stop 收束全部到位。
+1. **没有再次掉盘**：验证 session 完整、WinAPI coverage、调用栈、内存变化、correlation、最终 snapshot、dropped counter 和 stop 收束全部到位。
 2. **再次掉盘**：在上述完整性成立的前提下，进一步分析 997 或其他错误从系统返回、应用层处理、session/transport 决策到最终掉盘的完整链路。
 
-联测日志只由用户执行“开始生成日志 -> 正常使用 -> 关闭生成日志”产生，不要求用户安装 WinDbg、运行脚本或理解调试命令。
+在收到并解析目标用户机 session 前，3.5 不标记完成，也不提前执行 3.7；用户机结果不要求必须复现掉盘，但必须能证明当前 recorder 在真实目标环境中完整工作。
 
-正式发给用户前，先在 `vm_win11` 完成 `rust-cli + yddr` 同目录联测；`tauri-client` 资源内嵌、设置 UI 和真实自动挂载只承接已经通过的 recorder 能力。
+### 3.7 清理 tauri-client 生产业务观测插点
 
-### 3.6 正式文档和归档收束
+3.5/3.6 完成并保留所需验收证据后，去掉 `tauri-client` 生产业务代码中为本次调查临时加入的产品观测逻辑，使主程序保持干净：
 
-- 更新 Tauri 设置、运行时结构、Windows 构建、日志格式、隐私边界和用户操作正式文档。
-- 记录资源 DLL 的构建、版本、hash 和发布验证流程。
-- 提供内部日志解析和故障分析说明，但不要求普通用户手工解析。
-- 每完成一个子步骤即时写入当日 progress，并从本 TODO 删除已完成内容。
-- 总目标完成后将本 TODO 标记归档，不保留旧环境变量、外置 launcher 或临时诊断主线的正式入口。
+- 删除 Tauri 业务路径中的 application/connection/session/I/O/cache/transport/drop/AppKernel 事件、span、incident、inline snapshot 和业务 snapshot registration；
+- 删除 Tauri 对 `yddr-product` 的生产依赖，以及仅为这些插点引入的适配、字段和锁结构；`windows/yddr/product` 继续保留给 `rust-cli` 和后续需要明确观测的宿主，不回收到 Tauri 内部；
+- 保留 YDDR DLL 资源构建、SHA-256 部署/复用、ABI 初始化、manager 安装、Process/WinAPI provider 能力和设置页动态 start/stop；
+- 保留设置页“开始生成日志”和“关闭生成日志”对应的诊断 session lifecycle 记录，除此之外 Tauri 不主动写产品业务事件；
+- 保留设置页状态、session 文件收束、退出 shutdown 和 YDDR 核心测试，不把清理误做成删除诊断框架；
+- 通过源码依赖审计、事件解码验收和 Release 构建确认生产 Tauri session 中只有框架/provider 事件及设置启停记录，且挂载、读写、重扫、断连行为与清理前一致。
+
+验收：`tauri-client` 主程序不再包含本次调查专属业务观测插点；只保留 YDDR 装载、设置控制和 start/stop 生命周期记录，`rust-cli` 的完整诊断能力与历史验收证据不受影响。
 
 ## 4. 开发原则约束
 

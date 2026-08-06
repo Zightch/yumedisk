@@ -37,6 +37,7 @@ add_library(
     src/lifecycle/exports.cpp
     src/ring/event_ring.cpp
     src/runtime/hook_context.cpp
+    src/runtime/event_aggregator.cpp
     src/runtime/observer.cpp
     src/runtime/real_apis.cpp
 )
@@ -103,6 +104,11 @@ if (BUILD_TESTING)
         yddr_winapi_native_probe
         tests/native-probe/main.cpp
     )
+    add_executable(
+        yddr_winapi_coverage_policy_probe
+        src/coverage/policy.cpp
+        tests/coverage-policy-probe/main.cpp
+    )
     target_include_directories(
         yddr_winapi_native_probe
         PRIVATE
@@ -113,6 +119,20 @@ if (BUILD_TESTING)
         PRIVATE
         WIN32_LEAN_AND_MEAN
         NOMINMAX
+        _WIN32_WINNT=0x0601
+    )
+    target_include_directories(
+        yddr_winapi_coverage_policy_probe
+        PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_definitions(
+        yddr_winapi_coverage_policy_probe
+        PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _CRT_SECURE_NO_WARNINGS
         _WIN32_WINNT=0x0601
     )
     target_link_libraries(
@@ -142,7 +162,18 @@ if (BUILD_TESTING)
             /permissive-
             /wd4191
         )
+        target_compile_options(
+            yddr_winapi_coverage_policy_probe
+            PRIVATE
+            /W4
+            /WX
+            /permissive-
+        )
     endif ()
+    add_test(
+        NAME yddr_winapi_coverage_policy_probe
+        COMMAND yddr_winapi_coverage_policy_probe
+    )
     add_test(
         NAME yddr_winapi_native_probe
         COMMAND

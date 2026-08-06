@@ -11,6 +11,7 @@ namespace {
 constexpr uint64_t kIncidentWindowSeconds = 5;
 constexpr uint64_t kSlowStackMilliseconds = 250;
 constexpr uint64_t kSlowIncidentMilliseconds = 2000;
+constexpr uint64_t kAggregateFlushMilliseconds = 1000;
 constexpr DWORD kScannerPeriodMilliseconds = 250;
 constexpr int32_t kWsaWouldBlock = WSAEWOULDBLOCK;
 constexpr int32_t kIoIncomplete = ERROR_IO_INCOMPLETE;
@@ -166,6 +167,7 @@ uint32_t Observer::start_session(const YddrWinApiSessionConfig* config) noexcept
         return YDDR_WINAPI_RESULT_INVALID_STATE;
     }
 
+    aggregator_.reset();
     generation_.store(config->session_generation, std::memory_order_release);
     event_sequence_.store(1, std::memory_order_release);
     incident_id_.store(0, std::memory_order_release);
@@ -409,7 +411,6 @@ void Observer::submit(YddrWinApiEvent event, bool capture) noexcept {
         event.session_generation != generation_.load(std::memory_order_acquire)) {
         return;
     }
-    event.sequence = event_sequence_.fetch_add(1, std::memory_order_relaxed);
     const uint64_t duration = event.qpc_end >= event.qpc_begin
         ? event.qpc_end - event.qpc_begin
         : 0;
@@ -428,11 +429,54 @@ void Observer::submit(YddrWinApiEvent event, bool capture) noexcept {
             event.flags |= YDDR_WINAPI_EVENT_FLAG_INCIDENT_ACTIVE;
         }
     }
-    if (capture || meaningful_failure || slow_stack || event.incident_id != 0) {
+    const bool preserve_detail =
+        capture || meaningful_failure || slow_stack || event.incident_id != 0;
+    if (preserve_detail) {
         capture_stack(&event);
     }
+    const AggregateDisposition disposition =
+        aggregator_.observe(&event, duration, preserve_detail);
+    if (disposition == AggregateDisposition::Aggregated) {
+        return;
+    }
+    enqueue_event(event);
+}
+
+void Observer::enqueue_event(YddrWinApiEvent event) noexcept {
+    if (event.session_generation != generation_.load(std::memory_order_acquire)) {
+        return;
+    }
+    event.sequence = event_sequence_.fetch_add(1, std::memory_order_relaxed);
     if (ring_.enqueue(event)) {
         writer_.notify();
+    }
+}
+
+void Observer::flush_aggregates(bool wait_for_bucket) noexcept {
+    std::array<AggregateSnapshot, EventAggregator::kMaximumSnapshots> snapshots{};
+    const size_t count =
+        aggregator_.flush(snapshots.data(), snapshots.size(), wait_for_bucket);
+    for (size_t index = 0; index < count; ++index) {
+        const AggregateSnapshot& snapshot = snapshots[index];
+        YddrWinApiEvent event = make_event(
+            YDDR_WINAPI_EVENT_RUNTIME,
+            snapshot.api,
+            snapshot.first_qpc,
+            snapshot.last_qpc);
+        event.domain = snapshot.domain;
+        event.flags = YDDR_WINAPI_EVENT_FLAG_AGGREGATE;
+        event.thread_id = 0;
+        event.object = snapshot.count;
+        event.auxiliary = snapshot.total_duration;
+        event.return_value = snapshot.maximum_duration >
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+            ? std::numeric_limits<int64_t>::max()
+            : static_cast<int64_t>(snapshot.maximum_duration);
+        event.requested_bytes = snapshot.count > std::numeric_limits<uint32_t>::max()
+            ? std::numeric_limits<uint32_t>::max()
+            : static_cast<uint32_t>(snapshot.count);
+        event.control_code = static_cast<uint32_t>(snapshot.outcome);
+        enqueue_event(event);
     }
 }
 
@@ -475,8 +519,20 @@ DWORD WINAPI Observer::scanner_entry(void* context) noexcept {
 
 DWORD Observer::run_scanner() noexcept {
     ScopedHookSuppression suppression;
+    uint64_t next_aggregate_flush = 0;
     for (;;) {
         hooks_.scan();
+        if (recording_.load(std::memory_order_acquire)) {
+            const uint64_t now = qpc_now();
+            if (next_aggregate_flush == 0 || now >= next_aggregate_flush) {
+                flush_aggregates(false);
+                next_aggregate_flush = saturating_add(
+                    now,
+                    (qpc_frequency_ * kAggregateFlushMilliseconds) / 1000);
+            }
+        } else {
+            next_aggregate_flush = 0;
+        }
         const DWORD result = WaitForSingleObject(scanner_stop_, kScannerPeriodMilliseconds);
         if (result == WAIT_OBJECT_0) {
             return ERROR_SUCCESS;
@@ -554,6 +610,11 @@ uint32_t Observer::stop_locked(uint32_t timeout_ms, bool for_shutdown) noexcept 
     }
     hooks_.end_session(generation());
     pending_.clear_generation(generation());
+    if (!writer_.drain(remaining_timeout(started_ms, timeout_ms))) {
+        set_last_failure(YDDR_WINAPI_RESULT_TIMEOUT, 0);
+        return YDDR_WINAPI_RESULT_TIMEOUT;
+    }
+    flush_aggregates(true);
     if (!writer_.drain(remaining_timeout(started_ms, timeout_ms))) {
         set_last_failure(YDDR_WINAPI_RESULT_TIMEOUT, 0);
         return YDDR_WINAPI_RESULT_TIMEOUT;

@@ -28,6 +28,8 @@ pub mod winapi_event_flag {
     pub const DYNAMIC_RESOLUTION: u32 = 1 << 8;
     pub const HOOK_SUBSTITUTED: u32 = 1 << 9;
     pub const MULTI_COMPLETION: u32 = 1 << 10;
+    pub const AGGREGATE: u32 = 1 << 11;
+    pub const SAMPLED: u32 = 1 << 12;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

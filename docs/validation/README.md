@@ -5,4 +5,5 @@
 ## 索引
 
 - [Windows 驱动问题排查笔记](Windows驱动问题排查笔记.md)
+- [YDDR 诊断日志分析](YDDR诊断日志分析.md)
 - [进度归档](../progress/README.md)

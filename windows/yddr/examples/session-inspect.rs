@@ -17,10 +17,23 @@ use yddr::read_session;
 use yddr::winapi_event_flag;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let directory = std::env::args_os()
-        .nth(1)
+    let mut arguments = std::env::args_os().skip(1);
+    let directory = arguments
+        .next()
         .map(PathBuf::from)
-        .ok_or("usage: session-inspect <yddr-session-directory>")?;
+        .ok_or("usage: session-inspect <yddr-session-directory> [--coverage-details]")?;
+    let coverage_details = match arguments.next() {
+        None => false,
+        Some(flag) if flag == "--coverage-details" => true,
+        Some(_) => {
+            return Err(
+                "usage: session-inspect <yddr-session-directory> [--coverage-details]".into(),
+            );
+        }
+    };
+    if arguments.next().is_some() {
+        return Err("usage: session-inspect <yddr-session-directory> [--coverage-details]".into());
+    }
     let readback = read_session(&directory)?;
     let events = readback
         .event_files
@@ -56,6 +69,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     print_process_summary(&samples, module_loads, module_unloads, sampler_errors);
     print_product_diagnostics(
+        readback
+            .event_files
+            .iter()
+            .flat_map(|file| file.events.iter()),
+    )?;
+    print_winapi_volume(
         readback
             .event_files
             .iter()
@@ -138,6 +157,54 @@ fn main() -> Result<(), Box<dyn Error>> {
         coverage.unknown,
         coverage.failed,
         coverage.dynamic
+    );
+    if coverage_details {
+        print!("{}", coverage.render());
+    }
+    Ok(())
+}
+
+fn print_winapi_volume<'a>(
+    events: impl Iterator<Item = &'a EventRecord>,
+) -> Result<(), Box<dyn Error>> {
+    let mut records = 0u64;
+    let mut aggregate_records = 0u64;
+    let mut aggregate_calls = 0u64;
+    let mut sampled_details = 0u64;
+    let mut aggregate_duration_ticks = 0u64;
+    let mut aggregate_max_ticks = 0u64;
+    let mut aggregate_outcomes = [0u64; 4];
+    for event in events {
+        let Some(winapi) = decode_winapi_event(event)? else {
+            continue;
+        };
+        records = records.saturating_add(1);
+        if winapi.flags & yddr::winapi_event_flag::SAMPLED != 0 {
+            sampled_details = sampled_details.saturating_add(1);
+        }
+        if winapi.flags & yddr::winapi_event_flag::AGGREGATE == 0 {
+            continue;
+        }
+        aggregate_records = aggregate_records.saturating_add(1);
+        aggregate_calls = aggregate_calls.saturating_add(winapi.object);
+        aggregate_duration_ticks = aggregate_duration_ticks.saturating_add(winapi.auxiliary);
+        aggregate_max_ticks = aggregate_max_ticks.max(event.header.result_code.max(0) as u64);
+        if let Some(outcome) = aggregate_outcomes.get_mut(winapi.control_code as usize) {
+            *outcome = outcome.saturating_add(winapi.object);
+        }
+    }
+    println!(
+        "winapi records={} aggregate_records={} aggregate_calls={} sampled_details={} aggregate_duration_ticks={} aggregate_max_ticks={} aggregate_success={} aggregate_timeout={} aggregate_abandoned={} aggregate_alerted={}",
+        records,
+        aggregate_records,
+        aggregate_calls,
+        sampled_details,
+        aggregate_duration_ticks,
+        aggregate_max_ticks,
+        aggregate_outcomes[0],
+        aggregate_outcomes[1],
+        aggregate_outcomes[2],
+        aggregate_outcomes[3],
     );
     Ok(())
 }

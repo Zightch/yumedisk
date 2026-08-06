@@ -106,6 +106,8 @@
 - YDDR 进程内只允许一个 incident coordinator，统一分配事故 ID 和固定 5 秒增强窗口；窗口内的产品、WinAPI、transport/session、cache 和 drop 触发只能加入已有主 ID。独立 `yumedisk-diagnostic-incident` worker 拥有 start/final/session-final snapshot 与 summary 写入权，普通命令和 final stop 各有有界通道，事故业务线程不执行 snapshot 回调。
 - YDDR snapshot provider 只允许有界 `try_lock`、原子读取和数字转换，默认回调预算为 10ms；锁竞争、回调失败、超预算和事件拒绝分别进入 unavailable/failed/budget-exceeded/dropped 状态。provider registration 使用 RAII 注销，不得为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。
 - YDDR `ProcessObserver` 固定由一个常驻 sampler worker 拥有进程资源和模块目录采集权；每轮只读取有界系统快照，在资源达到变化阈值、heartbeat 或 final 边界时入队，日志落盘仍由唯一 collector 负责。allocation 数据只通过无锁计数器协作采样，sampler 不暂停或遍历业务线程执行上下文。
+- YDDR 对普通快速 wait/sync、select 和 completion wait 使用独立固定桶聚合；hook 只允许 `TryAcquireSRWLockExclusive`，竞争失败直接保留明细，不等待聚合器。错误、pending/completion、250ms 以上长尾、显式栈和事故窗口事件不得聚合；每 1024 次保留样本，scanner 周期 flush，stop 在 hook 排空后 flush 残余并再次排空 writer。
+- YDDR WinAPI coverage 不能用默认排除掩盖新增系统入口：窗口、GDI、Shell、COM 和 WebView 装配模块按明确模块清单归为诊断范围外，条件变量等待归为高频 wait/sync；其他未认识的签名和 ordinal 继续保留 `unknown`。Release 验收必须同时检查 unknown 与 failed，并可从完整 coverage 明细追溯模块和函数。
 - YDDR provider 顺序固定为 incident、process、WinAPI，停止时反向先收束 WinAPI，再生成 process final sample，最后由 incident worker 写事故结束、session final snapshot 和 summary。sampler 与 incident worker 都必须由明确通知响应 stop；生命周期 deadline 到期时保留 worker 供下一次 stop 重试，不做无界 `join`，也不允许未清理 worker 与下一代 session 并存。
 - `tauri-client` 只允许主实例在 Tauri Builder 启动前部署并加载内嵌的 `yddr-winapi.dll`，目标固定为 `~/.yumedisk/yddr-winapi.dll`；相同 SHA-256 必须直接复用，不同内容通过同目录临时文件原子替换。安装后的进程 manager 默认保持 `Stopped`，框架加载本身不得启动 provider、创建 session 或写诊断日志。
 - `rust-cli` 退出时先停止 YDDR，再销毁 `CliHost` 持有的 Backend、network 和 cache；这样 final snapshot 在 provider registration 与业务对象仍存活时完成。诊断停止不得持有 `CliHost` 业务互斥锁。

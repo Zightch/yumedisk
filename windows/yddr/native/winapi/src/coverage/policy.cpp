@@ -17,6 +17,15 @@ bool is_crt_module(const char* module) noexcept {
         starts_with(module, "msvcp") || _stricmp(module, "ucrtbase.dll") == 0;
 }
 
+bool is_ui_shell_or_com_module(const char* module) noexcept {
+    return _stricmp(module, "user32.dll") == 0 || _stricmp(module, "gdi32.dll") == 0 ||
+        _stricmp(module, "shell32.dll") == 0 || _stricmp(module, "shlwapi.dll") == 0 ||
+        _stricmp(module, "shcore.dll") == 0 || _stricmp(module, "ole32.dll") == 0 ||
+        _stricmp(module, "oleaut32.dll") == 0 || _stricmp(module, "comctl32.dll") == 0 ||
+        _stricmp(module, "dwmapi.dll") == 0 || _stricmp(module, "uxtheme.dll") == 0 ||
+        _stricmp(module, "EmbeddedBrowserWebView.dll") == 0;
+}
+
 bool is_time_api(const char* name) noexcept {
     return starts_with(name, "QueryPerformance") || starts_with(name, "GetTickCount") ||
         starts_with(name, "GetSystemTime") || starts_with(name, "GetLocalTime") ||
@@ -47,8 +56,10 @@ bool is_wait_runtime_api(const char* name) noexcept {
         starts_with(name, "TryEnterCriticalSection") ||
         starts_with(name, "LeaveCriticalSection") ||
         starts_with(name, "DeleteCriticalSection") || starts_with(name, "InitOnce") ||
-        starts_with(name, "Interlocked") || starts_with(name, "CreateWaitableTimer") ||
-        starts_with(name, "SetWaitableTimer");
+        starts_with(name, "Interlocked") || starts_with(name, "SleepConditionVariable") ||
+        starts_with(name, "WakeConditionVariable") ||
+        starts_with(name, "WakeAllConditionVariable") ||
+        starts_with(name, "CreateWaitableTimer") || starts_with(name, "SetWaitableTimer");
 }
 
 bool is_thread_runtime_api(const char* name) noexcept {
@@ -94,8 +105,10 @@ bool is_locale_or_process_setup_api(const char* name) noexcept {
         starts_with(name, "GetSystemDirectory") || starts_with(name, "GetWindowsDirectory") ||
         starts_with(name, "GetUserProfileDirectory") || starts_with(name, "lstrlen") ||
         starts_with(name, "EnumSystemLocales") || starts_with(name, "GetUserDefaultLCID") ||
+        starts_with(name, "GetUserDefaultUILanguage") || starts_with(name, "LCIDToLocaleName") ||
         starts_with(name, "IsValidLocale") || starts_with(name, "GetLocaleInfo") ||
-        starts_with(name, "GetTimeFormat") || starts_with(name, "GetDateFormat");
+        starts_with(name, "GetTimeFormat") || starts_with(name, "GetDateFormat") ||
+        _stricmp(name, "RtlGetVersion") == 0;
 }
 
 bool is_file_setup_api(const char* name) noexcept {
@@ -162,6 +175,11 @@ CoveragePolicy classify_unhooked_api(
         return excluded(
             YDDR_WINAPI_DOMAIN_OTHER,
             YDDR_WINAPI_COVERAGE_REASON_CRT_RUNTIME);
+    }
+    if (is_ui_shell_or_com_module(imported_module)) {
+        return excluded(
+            YDDR_WINAPI_DOMAIN_OTHER,
+            YDDR_WINAPI_COVERAGE_REASON_OUTSIDE_DIAGNOSTIC_SCOPE);
     }
     if (_stricmp(function_name, "SetLastError") == 0) {
         return excluded(

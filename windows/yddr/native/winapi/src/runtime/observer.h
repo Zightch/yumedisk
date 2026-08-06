@@ -11,6 +11,7 @@
 #include "correlation/pending_table.h"
 #include "hook/registry.h"
 #include "ring/event_ring.h"
+#include "runtime/event_aggregator.h"
 #include "runtime/real_apis.h"
 #include "yddr_winapi.h"
 
@@ -67,6 +68,8 @@ private:
 
     void capture_stack(YddrWinApiEvent* event) noexcept;
     void begin_incident(YddrWinApiEvent* event) noexcept;
+    void enqueue_event(YddrWinApiEvent event) noexcept;
+    void flush_aggregates(bool wait_for_bucket) noexcept;
     void set_last_failure(uint32_t result, uint32_t system_error) noexcept;
     uint32_t stop_locked(uint32_t timeout_ms, bool for_shutdown) noexcept;
     bool pin_module() noexcept;
@@ -79,6 +82,7 @@ private:
     PendingTable pending_;
     RealApis real_;
     HookRegistry hooks_;
+    EventAggregator aggregator_;
     WriterBridge writer_;
     HANDLE scanner_stop_ = nullptr;
     HANDLE scanner_thread_ = nullptr;

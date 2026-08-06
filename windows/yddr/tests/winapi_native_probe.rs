@@ -32,6 +32,7 @@ use yddr::decode_process_event;
 use yddr::decode_winapi_event;
 use yddr::install_process_session_manager;
 use yddr::read_session;
+use yddr::winapi_event_flag;
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(1);
 
@@ -53,6 +54,8 @@ unsafe extern "system" {
         name: *const std::ffi::c_char,
     ) -> *mut std::ffi::c_void;
     fn Sleep(milliseconds: u32);
+    fn GetLastError() -> u32;
+    fn SetLastError(error: u32);
 }
 
 #[test]
@@ -102,6 +105,7 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
 
     exercise_dynamic_resolution();
     exercise_tcp_send_and_receive();
+    exercise_wait_aggregation();
     exercise_event_capacity();
 
     manager.stop().expect("stop integrated diagnostic session");
@@ -142,6 +146,20 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
             event.api,
             WinApiId::RECV | WinApiId::SEND | WinApiId::WSA_RECV | WinApiId::WSA_SEND
         ) && event.domain == WinApiDomain::NETWORK
+    }));
+    assert!(
+        events
+            .iter()
+            .filter(|event| {
+                event.api == WinApiId::SLEEP && event.flags & winapi_event_flag::AGGREGATE != 0
+            })
+            .map(|event| event.object)
+            .sum::<u64>()
+            >= 4_096,
+        "high-frequency Sleep calls were not preserved as bounded aggregate events"
+    );
+    assert!(events.iter().any(|event| {
+        event.api == WinApiId::SLEEP && event.flags & winapi_event_flag::SAMPLED != 0
     }));
     let coverage = WinApiCoverageReport::from_session(&readback)
         .expect("build persisted WinAPI coverage report");
@@ -228,9 +246,21 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
 
 fn exercise_event_capacity() {
     for _ in 0..2_000 {
+        // Keep this capacity test on an unaggregated error-domain API. Wait/sync APIs are
+        // deliberately sampled by the native observer and are covered by the native probe.
+        unsafe {
+            SetLastError(0);
+            assert_eq!(GetLastError(), 0);
+        }
+    }
+}
+
+fn exercise_wait_aggregation() {
+    for _ in 0..4_096 {
         // SAFETY: Sleep has no pointer arguments and zero milliseconds only yields the thread.
         unsafe { Sleep(0) };
     }
+    std::thread::sleep(Duration::from_millis(1_200));
 }
 
 fn exercise_dynamic_resolution() {

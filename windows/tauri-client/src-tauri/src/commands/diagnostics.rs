@@ -67,3 +67,37 @@ fn map_status(status: diagnostics::DiagnosticControlSnapshot) -> DiagnosticStatu
 fn map_diagnostic_error(error: String) -> ApiError {
     ApiError::new("diagnostic-control-failed", "诊断操作失败", Some(error))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::diagnostics::DiagnosticControlSnapshot;
+    use crate::diagnostics::DiagnosticControlState;
+
+    use super::map_status;
+
+    #[test]
+    fn status_dto_preserves_the_frontend_control_contract() {
+        let value = serde_json::to_value(map_status(DiagnosticControlSnapshot {
+            state: DiagnosticControlState::Running,
+            started_at_unix_ms: Some(1_786_000_000_123),
+            session_directory: Some("C:\\diagnostic-session".to_string()),
+            log_root: "C:\\diagnostics".to_string(),
+            failure_message: None,
+            can_start: false,
+            can_stop: true,
+            busy: false,
+            cleanup_required: false,
+        }))
+        .expect("serialize diagnostic status DTO");
+
+        assert_eq!(value["state"], "running");
+        assert_eq!(value["startedAtUnixMs"], 1_786_000_000_123_i64);
+        assert_eq!(value["sessionDirectory"], "C:\\diagnostic-session");
+        assert_eq!(value["logRoot"], "C:\\diagnostics");
+        assert_eq!(value["canStart"], false);
+        assert_eq!(value["canStop"], true);
+        assert_eq!(value["busy"], false);
+        assert_eq!(value["cleanupRequired"], false);
+        assert!(value.get("started_at_unix_ms").is_none());
+    }
+}

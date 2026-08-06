@@ -5,6 +5,7 @@
 ## 索引
 
 - [YDDR 框架启动](#yddr-框架启动)
+- [诊断日志使用与发布验证](./diagnostics.md)
 - [浏览器导入协议](#浏览器导入协议)
 - [网络实现](./network.md)
 - [UI 设计](./ui-design.md)
