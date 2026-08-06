@@ -206,7 +206,7 @@ pub(crate) fn stop() -> Result<DiagnosticControlSnapshot, String> {
     }
     runtime
         .manager
-        .stop()
+        .stop_with_cleanup_retry()
         .map_err(|error| format!("cannot stop diagnostics: {error}"))?;
     Ok(snapshot(runtime))
 }

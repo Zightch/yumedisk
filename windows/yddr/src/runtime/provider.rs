@@ -82,6 +82,14 @@ impl ProviderSession {
         self.recorder.record_dictionary(priority, record)
     }
 
+    pub(crate) fn record_final_dictionary(
+        &self,
+        priority: EventPriority,
+        record: DictionaryRecord,
+    ) -> RecordOutcome {
+        self.recorder.record_final_dictionary(priority, record)
+    }
+
     pub fn next_dictionary_id(&self) -> u64 {
         self.recorder.reserve_dictionary_id()
     }

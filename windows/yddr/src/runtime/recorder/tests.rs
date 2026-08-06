@@ -95,7 +95,41 @@ fn recorder_rejects_stale_schema_and_closed_events_before_queueing() {
     assert_eq!(metrics.dropped_invalid_schema, 1);
     assert_eq!(metrics.dropped_capacity, 1);
     assert_eq!(metrics.dropped_closed, 1);
+    assert_eq!(metrics.critical_enqueued, 0);
+    assert_eq!(metrics.final_enqueued, 1);
+}
+
+#[test]
+fn finalization_buffer_admits_events_when_critical_queue_is_full_and_closed() {
+    let config = RecorderConfig::default().with_queue_capacities(1, 1);
+    let (recorder, _receivers) = create_recorder(13, &config);
+
+    assert!(matches!(
+        recorder.record_event(EventPriority::Critical, event()),
+        RecordOutcome::Queued { .. }
+    ));
+    assert!(matches!(
+        recorder.record_final_event_for_generation(13, EventPriority::Critical, event()),
+        RecordOutcome::Queued { .. }
+    ));
+    assert_eq!(recorder.runtime_metrics().critical_depth, 1);
+    assert_eq!(recorder.runtime_metrics().finalization_depth, 1);
+
+    recorder.close();
+    assert!(matches!(
+        recorder.record_final_dictionary(
+            EventPriority::Critical,
+            DictionaryRecord::public_string(1, "final-after-close").expect("dictionary")
+        ),
+        RecordOutcome::Queued { sequence: None }
+    ));
+
+    let metrics = recorder.metrics();
     assert_eq!(metrics.critical_enqueued, 1);
+    assert_eq!(metrics.final_enqueued, 2);
+    assert_eq!(metrics.critical_dropped_full, 0);
+    assert_eq!(metrics.final_max_depth, 2);
+    assert_eq!(recorder.runtime_metrics().finalization_depth, 2);
 }
 
 #[test]

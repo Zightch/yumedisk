@@ -56,23 +56,29 @@ impl BridgeState {
             session,
             stacks: HashMap::new(),
             strings: HashMap::new(),
+            coverage_cursor: 0,
         });
         Ok(())
     }
 
-    pub(crate) fn record_coverage(
-        &self,
-        records: &[NativeCoverageRecord],
-    ) -> Result<(), &'static str> {
+    pub(crate) fn record_coverage(&self, records: &[NativeCoverageRecord]) -> Result<(), String> {
         let mut current = self
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(session) = current.as_mut() else {
-            return Err("WinAPI bridge has no active provider session");
+            return Err("WinAPI bridge has no active provider session".to_string());
         };
-        for record in records {
+        if session.coverage_cursor > records.len() {
+            return Err(format!(
+                "WinAPI coverage batch shrank during retry: cursor={} records={}",
+                session.coverage_cursor,
+                records.len()
+            ));
+        }
+        for (index, record) in records.iter().enumerate().skip(session.coverage_cursor) {
             session.record_coverage(record)?;
+            session.coverage_cursor = index.saturating_add(1);
         }
         Ok(())
     }
@@ -93,6 +99,7 @@ struct BridgeSession {
     session: ProviderSession,
     stacks: HashMap<Vec<u64>, u64>,
     strings: HashMap<String, u64>,
+    coverage_cursor: usize,
 }
 
 impl BridgeSession {
@@ -163,21 +170,22 @@ impl BridgeSession {
         outcome
     }
 
-    fn record_coverage(&mut self, native: &NativeCoverageRecord) -> Result<(), &'static str> {
+    fn record_coverage(&mut self, native: &NativeCoverageRecord) -> Result<(), String> {
         if native.struct_bytes as usize != size_of::<NativeCoverageRecord>()
             || native.schema_major != EVENT_SCHEMA_MAJOR
             || native.schema_minor > EVENT_SCHEMA_MINOR
             || native.reserved != 0
             || native.session_generation != self.session.info().generation
         {
-            return Err("invalid native WinAPI coverage record");
+            return Err("invalid native WinAPI coverage record".to_string());
         }
         let priority = EventPriority::Critical;
         let product_module_name_id =
-            self.record_public_string(priority, native_string(&native.product_module));
+            self.record_public_string(priority, native_string(&native.product_module))?;
         let imported_module_name_id =
-            self.record_public_string(priority, native_string(&native.imported_module));
-        let function_name_id = self.record_public_string(priority, native_string(&native.function));
+            self.record_public_string(priority, native_string(&native.imported_module))?;
+        let function_name_id =
+            self.record_public_string(priority, native_string(&native.function))?;
         let mut header = EventHeader::new(provider::WINAPI, crate::winapi_event_kind::COVERAGE);
         header.session_generation = native.session_generation;
         header.monotonic_ticks = native.qpc;
@@ -202,7 +210,7 @@ impl BridgeSession {
             .expect("fixed WinAPI coverage payload must be bounded");
         match self.session.record_final_event(priority, event) {
             RecordOutcome::Queued { .. } => Ok(()),
-            _ => Err("WinAPI coverage event was rejected"),
+            outcome => Err(format!("WinAPI coverage event was rejected: {outcome:?}")),
         }
     }
 
@@ -232,26 +240,31 @@ impl BridgeSession {
         id
     }
 
-    fn record_public_string(&mut self, priority: EventPriority, value: String) -> u64 {
+    fn record_public_string(
+        &mut self,
+        priority: EventPriority,
+        value: String,
+    ) -> Result<u64, String> {
         if value.is_empty() {
-            return 0;
+            return Ok(0);
         }
         if let Some(id) = self.strings.get(&value) {
-            return *id;
+            return Ok(*id);
         }
         let id = self.session.next_dictionary_id();
         let dictionary = match DictionaryRecord::public_string(id, value.clone()) {
             Ok(dictionary) => dictionary,
-            Err(_) => return 0,
+            Err(error) => return Err(error.to_string()),
         };
-        if !matches!(
-            self.session.record_dictionary(priority, dictionary),
-            RecordOutcome::Queued { .. }
-        ) {
-            return 0;
+        match self.session.record_final_dictionary(priority, dictionary) {
+            RecordOutcome::Queued { .. } => {
+                self.strings.insert(value, id);
+                Ok(id)
+            }
+            outcome => Err(format!(
+                "WinAPI coverage dictionary was rejected: {outcome:?}"
+            )),
         }
-        self.strings.insert(value, id);
-        id
     }
 }
 

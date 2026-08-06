@@ -80,6 +80,11 @@ pub(crate) fn render_summary(manifest: &SessionManifest, complete_marker: bool) 
         );
         push_value(
             &mut text,
+            "final_enqueued",
+            &recorder.final_enqueued.to_string(),
+        );
+        push_value(
+            &mut text,
             "normal_dropped_full",
             &recorder.normal_dropped_full.to_string(),
         );
@@ -127,6 +132,11 @@ pub(crate) fn render_summary(manifest: &SessionManifest, complete_marker: bool) 
             &mut text,
             "critical_max_depth",
             &recorder.critical_max_depth.to_string(),
+        );
+        push_value(
+            &mut text,
+            "final_max_depth",
+            &recorder.final_max_depth.to_string(),
         );
     } else {
         push_line(&mut text, "statistics=unavailable");

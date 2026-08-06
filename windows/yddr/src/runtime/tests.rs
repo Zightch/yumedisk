@@ -327,6 +327,76 @@ fn failed_provider_stop_blocks_new_session_until_cleanup_retry() {
 }
 
 #[test]
+fn failed_provider_stop_can_record_final_events_again_after_recorder_close() {
+    let root = TestRoot::new("stop-final-retry");
+    let hub = Arc::new(DiagnosticHub::new());
+    let provider = Arc::new(StopRecordingProvider::new_final_with_stop_failure());
+    let manager = isolated_manager(
+        &root,
+        vec![provider.clone() as Arc<dyn DiagnosticProvider>],
+        hub,
+        Duration::from_secs(1),
+    );
+    let info = manager.start().expect("start final retry session");
+
+    let failure = manager
+        .stop()
+        .expect_err("first provider stop must fail after recording final event");
+    assert_failure_stage(failure, DiagnosticFailureStage::ProviderStop);
+    assert!(manager.cleanup_required());
+    assert!(matches!(
+        provider.outcome(),
+        Some(RecordOutcome::Queued { .. })
+    ));
+
+    manager
+        .stop()
+        .expect("retry provider cleanup and finalization");
+    let readback = read_session(&info.directory).expect("read final retry session");
+    assert!(readback.complete);
+    let statistics = readback
+        .manifest
+        .statistics
+        .as_ref()
+        .expect("final retry statistics");
+    assert!(statistics.recorder.final_enqueued >= 2);
+    let final_events = readback
+        .event_files
+        .iter()
+        .flat_map(|file| file.events.iter())
+        .filter(|event| event.header.provider_id == provider::PRODUCT && event.payload.len() == 16)
+        .count();
+    assert_eq!(final_events, 2);
+}
+
+#[test]
+fn stop_with_cleanup_retry_hides_a_transient_provider_stop_failure() {
+    let root = TestRoot::new("stop-auto-retry");
+    let hub = Arc::new(DiagnosticHub::new());
+    let provider = Arc::new(ProbeProvider::new("probe"));
+    provider.fail_stops.store(1, Ordering::Release);
+    let manager = isolated_manager(
+        &root,
+        vec![provider.clone() as Arc<dyn DiagnosticProvider>],
+        hub,
+        Duration::from_secs(1),
+    );
+    let info = manager.start().expect("start automatic retry session");
+
+    let status = manager
+        .stop_with_cleanup_retry()
+        .expect("automatic cleanup retry");
+    assert_eq!(status.state, DiagnosticState::Stopped);
+    assert!(!manager.cleanup_required());
+    assert_eq!(provider.stops.load(Ordering::Acquire), 2);
+    assert!(
+        read_session(&info.directory)
+            .expect("read automatic retry session")
+            .complete
+    );
+}
+
+#[test]
 fn shutdown_stops_finishes_and_permanently_disables_the_manager() {
     let root = TestRoot::new("shutdown");
     let hub = Arc::new(DiagnosticHub::new());
@@ -912,6 +982,7 @@ struct StopRecordingProvider {
     session: Mutex<Option<ProviderSession>>,
     outcome: Mutex<Option<RecordOutcome>>,
     final_reserve: bool,
+    fail_stops: AtomicUsize,
 }
 
 impl StopRecordingProvider {
@@ -920,6 +991,7 @@ impl StopRecordingProvider {
             session: Mutex::new(None),
             outcome: Mutex::new(None),
             final_reserve: false,
+            fail_stops: AtomicUsize::new(0),
         }
     }
 
@@ -928,6 +1000,16 @@ impl StopRecordingProvider {
             session: Mutex::new(None),
             outcome: Mutex::new(None),
             final_reserve: true,
+            fail_stops: AtomicUsize::new(0),
+        }
+    }
+
+    fn new_final_with_stop_failure() -> Self {
+        Self {
+            session: Mutex::new(None),
+            outcome: Mutex::new(None),
+            final_reserve: true,
+            fail_stops: AtomicUsize::new(1),
         }
     }
 
@@ -968,6 +1050,9 @@ impl DiagnosticProvider for StopRecordingProvider {
             .outcome
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+        if consume_failure(&self.fail_stops) {
+            return Err(ProviderError::new("configured stop failure"));
+        }
         Ok(())
     }
 }

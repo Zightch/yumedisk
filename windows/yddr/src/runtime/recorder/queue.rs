@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -49,6 +51,34 @@ pub(crate) enum QueuedRecord {
     },
 }
 
+#[derive(Default)]
+pub(crate) struct FinalizationBuffer {
+    records: Mutex<VecDeque<QueuedRecord>>,
+}
+
+impl FinalizationBuffer {
+    pub(crate) fn push(&self, record: QueuedRecord) {
+        self.records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(record);
+    }
+
+    pub(crate) fn pop(&self) -> Option<QueuedRecord> {
+        self.records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueuedEventMode {
     Normal,
@@ -58,12 +88,14 @@ pub(crate) enum QueuedEventMode {
 pub(crate) struct RecorderReceivers {
     pub(crate) critical: Receiver<QueuedRecord>,
     pub(crate) normal: Receiver<QueuedRecord>,
+    pub(crate) finalization: Arc<FinalizationBuffer>,
 }
 
 pub(crate) struct SessionRecorder {
     generation: u64,
     critical: Sender<QueuedRecord>,
     normal: Sender<QueuedRecord>,
+    finalization: Arc<FinalizationBuffer>,
     accepting: AtomicBool,
     event_capacity_reached: AtomicBool,
     final_event_budget_remaining: AtomicU64,
@@ -79,6 +111,7 @@ pub(crate) fn create_recorder(
 ) -> (Arc<SessionRecorder>, RecorderReceivers) {
     let (critical_tx, critical_rx) = crossbeam_channel::bounded(config.critical_capacity());
     let (normal_tx, normal_rx) = crossbeam_channel::bounded(config.normal_capacity());
+    let finalization = Arc::new(FinalizationBuffer::default());
     let final_event_budget = config
         .store_limits()
         .final_event_reserve_bytes
@@ -88,6 +121,7 @@ pub(crate) fn create_recorder(
             generation,
             critical: critical_tx,
             normal: normal_tx,
+            finalization: Arc::clone(&finalization),
             accepting: AtomicBool::new(true),
             event_capacity_reached: AtomicBool::new(false),
             final_event_budget_remaining: AtomicU64::new(final_event_budget),
@@ -99,6 +133,7 @@ pub(crate) fn create_recorder(
         RecorderReceivers {
             critical: critical_rx,
             normal: normal_rx,
+            finalization,
         },
     )
 }
@@ -142,7 +177,7 @@ impl SessionRecorder {
             self.metrics.dropped_stale_generation();
             return RecordOutcome::StaleGeneration;
         }
-        if let Some(outcome) = self.preflight_common() {
+        if let Some(outcome) = self.preflight_common(false) {
             return outcome;
         }
         if self.event_capacity_reached.load(Ordering::Acquire) {
@@ -170,7 +205,7 @@ impl SessionRecorder {
     pub(crate) fn record_final_event_for_generation(
         &self,
         generation: u64,
-        priority: EventPriority,
+        _priority: EventPriority,
         mut event: EventRecord,
     ) -> RecordOutcome {
         if event.header.schema_major != EVENT_SCHEMA_MAJOR
@@ -183,7 +218,7 @@ impl SessionRecorder {
             self.metrics.dropped_stale_generation();
             return RecordOutcome::StaleGeneration;
         }
-        if let Some(outcome) = self.preflight_common() {
+        if let Some(outcome) = self.preflight_common(true) {
             return outcome;
         }
 
@@ -209,12 +244,11 @@ impl SessionRecorder {
             event,
             mode: QueuedEventMode::FinalReserve,
         };
-        let outcome = self.try_send(priority, queued, Some(sequence));
-        if !matches!(outcome, RecordOutcome::Queued { .. }) {
-            self.final_event_budget_remaining
-                .fetch_add(reserved_bytes, Ordering::AcqRel);
+        self.finalization.push(queued);
+        self.metrics.final_enqueued(self.finalization.len());
+        RecordOutcome::Queued {
+            sequence: Some(sequence),
         }
-        outcome
     }
 
     pub(crate) fn record_dictionary(
@@ -222,7 +256,7 @@ impl SessionRecorder {
         priority: EventPriority,
         record: DictionaryRecord,
     ) -> RecordOutcome {
-        if let Some(outcome) = self.preflight_common() {
+        if let Some(outcome) = self.preflight_common(false) {
             return outcome;
         }
         let queued = QueuedRecord::Dictionary {
@@ -230,6 +264,22 @@ impl SessionRecorder {
             record,
         };
         self.try_send(priority, queued, None)
+    }
+
+    pub(crate) fn record_final_dictionary(
+        &self,
+        _priority: EventPriority,
+        record: DictionaryRecord,
+    ) -> RecordOutcome {
+        if let Some(outcome) = self.preflight_common(true) {
+            return outcome;
+        }
+        self.finalization.push(QueuedRecord::Dictionary {
+            generation: self.generation,
+            record,
+        });
+        self.metrics.final_enqueued(self.finalization.len());
+        RecordOutcome::Queued { sequence: None }
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -287,6 +337,7 @@ impl SessionRecorder {
             normal_capacity: self.normal.capacity().unwrap_or(0) as u64,
             critical_depth: self.critical.len() as u64,
             critical_capacity: self.critical.capacity().unwrap_or(0) as u64,
+            finalization_depth: self.finalization.len() as u64,
             collector_batch_bytes,
             event_bytes_written,
             dictionary_bytes_written,
@@ -312,12 +363,12 @@ impl SessionRecorder {
         );
     }
 
-    fn preflight_common(&self) -> Option<RecordOutcome> {
+    fn preflight_common(&self, finalization: bool) -> Option<RecordOutcome> {
         if self.collector_failed.load(Ordering::Acquire) {
             self.metrics.dropped_collector_failed();
             return Some(RecordOutcome::CollectorFailed);
         }
-        if !self.accepting.load(Ordering::Acquire) {
+        if !finalization && !self.accepting.load(Ordering::Acquire) {
             self.metrics.dropped_closed();
             return Some(RecordOutcome::Disabled);
         }

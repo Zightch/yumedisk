@@ -469,6 +469,12 @@ impl Collector {
             self.recorder.mark_collector_failed();
             return CollectorExit::Failed(error);
         }
+        while let Some(record) = receivers.finalization.pop() {
+            if let Err(error) = self.accept(record) {
+                self.recorder.mark_collector_failed();
+                return CollectorExit::Failed(error);
+            }
+        }
         let finalization = SessionFinalization {
             providers: finalization.providers,
             recorder: self.recorder.metrics(),

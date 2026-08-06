@@ -265,7 +265,7 @@ complete.marker
 
 - `windows/yddr` 已具备基础 schema、动态 session 生命周期、有界 recorder/collector、可恢复 store、统一产品运行时接口、进程观测 provider，以及模块化 `yddr-winapi.dll` 的宿主加载/provider 闭环；旧环境变量、外置 launcher 和各组件独立 controller 均未恢复到主线。
 - WinAPI observer 已按 network、file/device、wait/sync、thread/process、module/exception、memory/time 和 error 域拆分；主程序及同目录产品 DLL 的普通/ordinal import、`GetProcAddress` / `LdrGetProcedureAddress` 动态解析均进入固定容量 coverage registry，当前 Release/Debug 产品构建为 `0 unknown / 0 failed`。
-- WinAPI coverage 已作为版本化事件和字典进入统一 session，并提供离线报告；停止阶段 coverage 使用独立 final reserve，普通事件达到 session 容量后仍能完整收束。997 pending、996 incomplete、10035 WouldBlock 和仅处于 incident 上下文的事件不会挤占 critical 队列。
+- WinAPI coverage 已作为版本化事件和字典进入统一 session，并提供离线报告；停止阶段 coverage 使用独立 finalization buffer 接纳，再由 collector 通过独立 final reserve 写入，普通事件达到 session 容量、critical 队列满或普通 recorder 已关闭后仍能完整收束。997 pending、996 incomplete、10035 WouldBlock 和仅处于 incident 上下文的事件不会挤占 critical 队列。
 - `ProcessObserver` 已用唯一低频线程采集 working set、private/commit、虚拟地址分类、handle/thread/heap、进程 I/O、recorder 队列/落盘/丢弃量和协作式 allocation counters；只在变化、heartbeat、initial/final 边界写事件，停止可由条件变量立即唤醒并在 deadline 超时后保留 worker 供重试。
 - 产品事件与 WinAPI 事件已共用 session 级 stack/string/module ID 空间；非零结果、incident、abandoned/慢 span 和显式事件可记录调用栈。首版明确采用 `EVENT_STACKS_ONLY`，不使用 `SuspendThread`、PSS 或默认 ETW 去周期暂停业务线程。
 - 模块记录已包含 load/unload、base/size、路径 hash、build ID 和 PDB GUID/age，且不泄露完整路径；离线 `StackReport` 可合并周期模块身份与 WinAPI 即时模块事件，正确处理 unload/base reuse，将 raw frame 映射到 module/RVA，并允许按身份注入符号解析器。
@@ -277,7 +277,7 @@ complete.marker
 - 普通快速 wait/sync、select、overlapped/IOCP wait 已使用固定桶聚合；错误、pending/completion、250ms 长尾、显式栈和 incident 窗口保留明细，每 1024 次保留样本，stop 会在 hook 排空后 flush 残余聚合。固定 4KiB 网络/文件微基准已完成 disabled/enabled 五轮对比，所有运行均无 recorder/native dropped。
 - `windows/yddr/product` 已成为 `rust-cli` 与 `tauri-client` 共用的产品适配层，统一承接 Backend、network-core、cache、mount 快照，以及 operation/request 关联、网络/缓存 I/O、transport/session 故障和 drop decision 语义；宿主不再复制 snapshot 实现。
 - `tauri-client` 已在应用启动、重扫、连接获取、认证/open/describe/close session、挂载/拔出、网络与缓存 I/O、transport 断连、远端异常关闭、AppKernel broken 和最终介质失效边界接入产品观测。高频请求携带 operation/request/session 关联和耗时，故障路径进入统一 incident 与现场快照。
-- `tauri-client` 使用进程唯一诊断 runtime 持有 manager、日志根目录和 snapshot registration；snapshot 只持弱引用并使用有界 `try_lock`，应用退出执行有界 shutdown。manager 的 `cleanup_required` 明确区分可直接重启的 Failed 状态和必须重试 stop 的清理状态。
+- `tauri-client` 使用进程唯一诊断 runtime 持有 manager、日志根目录和 snapshot registration；snapshot 只持弱引用并使用有界 `try_lock`，应用退出执行有界 shutdown。manager 的 `cleanup_required` 明确区分可直接重启的 Failed 状态和仍需清理的 Failed 状态；产品 stop 对后者自动执行一次有界 cleanup retry。
 - 后端已提供 `query_diagnostic_status`、`start_diagnostics` 和 `stop_diagnostics` 三个命令；设置页已有“诊断”Tab，状态、开始时间、实际目录、可执行动作和失败恢复均以 manager 返回快照为唯一事实源。
 - `vm_win11` 已用最终 Release 产物再次验证 `rust-cli + yddr-winapi.dll` 同目录装配、Tauri 内嵌 DLL替换与同 hash 复用、动态 start/stop、完整 session、聚合统计、栈映射和 coverage。Tauri 最终 coverage 为 `420 total / 43 hooked / 377 excluded / 0 unknown / 0 failed`，Rust CLI 为 `198 / 42 / 156 / 0 / 0`，两侧均无 dropped 或残留进程。
 - 3.5 只剩目标用户机 997 联测这一项外部验收；3.6 的用户操作、构建发布、日志格式、隐私边界和内部分析文档已经完成。3.7 尚未执行，当前 Tauri 业务观测插点仍完整保留。

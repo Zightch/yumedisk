@@ -12,6 +12,7 @@ pub struct RecorderRuntimeSnapshot {
     pub normal_capacity: u64,
     pub critical_depth: u64,
     pub critical_capacity: u64,
+    pub finalization_depth: u64,
     pub collector_batch_bytes: u64,
     pub event_bytes_written: u64,
     pub dictionary_bytes_written: u64,
@@ -25,6 +26,7 @@ pub struct RecorderRuntimeSnapshot {
 pub(crate) struct RecorderMetrics {
     normal_enqueued: AtomicU64,
     critical_enqueued: AtomicU64,
+    final_enqueued: AtomicU64,
     normal_dropped_full: AtomicU64,
     critical_dropped_full: AtomicU64,
     dropped_closed: AtomicU64,
@@ -35,6 +37,7 @@ pub(crate) struct RecorderMetrics {
     dictionary_dropped_capacity: AtomicU64,
     normal_max_depth: AtomicU64,
     critical_max_depth: AtomicU64,
+    final_max_depth: AtomicU64,
     collector_batch_bytes: AtomicU64,
     event_bytes_written: AtomicU64,
     dictionary_bytes_written: AtomicU64,
@@ -50,6 +53,11 @@ impl RecorderMetrics {
             self.normal_enqueued.fetch_add(1, Ordering::Relaxed);
             update_max(&self.normal_max_depth, depth as u64);
         }
+    }
+
+    pub(crate) fn final_enqueued(&self, depth: usize) {
+        self.final_enqueued.fetch_add(1, Ordering::Relaxed);
+        update_max(&self.final_max_depth, depth as u64);
     }
 
     pub(crate) fn dropped_full(&self, critical: bool) {
@@ -91,6 +99,7 @@ impl RecorderMetrics {
         RecorderStatistics {
             normal_enqueued: self.normal_enqueued.load(Ordering::Relaxed),
             critical_enqueued: self.critical_enqueued.load(Ordering::Relaxed),
+            final_enqueued: self.final_enqueued.load(Ordering::Relaxed),
             normal_dropped_full: self.normal_dropped_full.load(Ordering::Relaxed),
             critical_dropped_full: self.critical_dropped_full.load(Ordering::Relaxed),
             dropped_closed: self.dropped_closed.load(Ordering::Relaxed),
@@ -101,6 +110,7 @@ impl RecorderMetrics {
             dictionary_dropped_capacity: self.dictionary_dropped_capacity.load(Ordering::Relaxed),
             normal_max_depth: self.normal_max_depth.load(Ordering::Relaxed),
             critical_max_depth: self.critical_max_depth.load(Ordering::Relaxed),
+            final_max_depth: self.final_max_depth.load(Ordering::Relaxed),
         }
     }
 

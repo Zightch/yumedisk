@@ -335,6 +335,14 @@ impl DiagnosticSessionManager {
         self.stop_under_transition(deadline)
     }
 
+    pub fn stop_with_cleanup_retry(&self) -> Result<DiagnosticStatus, SessionControlError> {
+        match self.stop() {
+            Ok(status) => Ok(status),
+            Err(_) if self.cleanup_required() => self.stop(),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn shutdown(&self) -> Result<DiagnosticStatus, SessionControlError> {
         self.shutdown_requested.store(true, Ordering::Release);
         let deadline = self.lifecycle_deadline();

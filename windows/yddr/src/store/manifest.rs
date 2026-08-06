@@ -97,6 +97,7 @@ pub struct ManifestProviderStatus {
 pub struct RecorderStatistics {
     pub normal_enqueued: u64,
     pub critical_enqueued: u64,
+    pub final_enqueued: u64,
     pub normal_dropped_full: u64,
     pub critical_dropped_full: u64,
     pub dropped_closed: u64,
@@ -107,6 +108,7 @@ pub struct RecorderStatistics {
     pub dictionary_dropped_capacity: u64,
     pub normal_max_depth: u64,
     pub critical_max_depth: u64,
+    pub final_max_depth: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
