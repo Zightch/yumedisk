@@ -25,6 +25,7 @@ use crate::StoreWriteOutcome;
 use crate::schema::provider;
 
 const CORE_EVENT_CAPACITY_REACHED: u16 = 1;
+const CORE_EVENT_INCIDENT_CAPACITY_REACHED: u16 = 2;
 
 pub(crate) struct CollectorFinalization {
     pub(crate) providers: Vec<ManifestProviderStatus>,
@@ -233,6 +234,15 @@ fn run_collector(
                 }
                 Ok(CollectorControl::Abort) | Err(_) => return CollectorExit::Aborted,
             },
+            recv(receivers.incident) -> record => match record {
+                Ok(record) => {
+                    if let Err(error) = collector.accept(record) {
+                        recorder.mark_collector_failed();
+                        return CollectorExit::Failed(error);
+                    }
+                },
+                Err(_) => return CollectorExit::Failed("incident queue disconnected".to_string()),
+            },
             recv(receivers.critical) -> record => match record {
                 Ok(record) => {
                     if let Err(error) = collector.accept(record) {
@@ -252,7 +262,9 @@ fn run_collector(
                 Err(_) => return CollectorExit::Failed("normal queue disconnected".to_string()),
             },
             default(collector.config.flush_interval()) => {
-                if let Err(error) = collector.flush_events().and_then(|_| collector.store.flush().map_err(|error| error.to_string())) {
+                if let Err(error) = collector.flush_events()
+                    .and_then(|_| collector.write_pending_capacity_events())
+                    .and_then(|_| collector.store.flush().map_err(|error| error.to_string())) {
                     recorder.mark_collector_failed();
                     return CollectorExit::Failed(error);
                 }
@@ -269,6 +281,8 @@ struct Collector {
     event_batch_bytes: usize,
     dictionaries: HashMap<u64, crate::DictionaryRecord>,
     capacity_event_written: bool,
+    incident_capacity_event_written: bool,
+    incident_writes_closed: bool,
 }
 
 impl Collector {
@@ -280,6 +294,8 @@ impl Collector {
             event_batch_bytes: 0,
             dictionaries: HashMap::new(),
             capacity_event_written: false,
+            incident_capacity_event_written: false,
+            incident_writes_closed: false,
             config,
         };
         collector.publish_runtime_metrics();
@@ -296,6 +312,7 @@ impl Collector {
                 self.validate_generation(generation)?;
                 match mode {
                     QueuedEventMode::Normal => self.accept_normal_event(event),
+                    QueuedEventMode::IncidentReserve => self.accept_incident_event(event),
                     QueuedEventMode::FinalReserve => self.accept_final_event(event),
                 }
             }
@@ -340,6 +357,30 @@ impl Collector {
         };
         self.publish_runtime_metrics();
         outcome
+    }
+
+    fn accept_incident_event(&mut self, event: EventRecord) -> Result<(), String> {
+        self.flush_events()?;
+        if self.incident_writes_closed {
+            self.recorder.drop_incident_for_capacity(1);
+            self.write_incident_capacity_event()?;
+            return Ok(());
+        }
+        match self
+            .store
+            .write_events(&[event], StoreWriteMode::IncidentReserve)
+            .map_err(|error| error.to_string())?
+        {
+            StoreWriteOutcome::Written => {}
+            StoreWriteOutcome::CapacityReached => {
+                self.incident_writes_closed = true;
+                self.recorder.mark_incident_capacity_reached();
+                self.recorder.drop_incident_for_capacity(1);
+                self.write_incident_capacity_event()?;
+            }
+        }
+        self.publish_runtime_metrics();
+        Ok(())
     }
 
     fn accept_dictionary(&mut self, record: crate::DictionaryRecord) -> Result<(), String> {
@@ -439,12 +480,54 @@ impl Collector {
         }
     }
 
+    fn write_incident_capacity_event(&mut self) -> Result<(), String> {
+        if self.incident_capacity_event_written {
+            return Ok(());
+        }
+        self.incident_capacity_event_written = true;
+        self.store.mark_incident_capacity_reached();
+        let mut header = EventHeader::new(provider::CORE, CORE_EVENT_INCIDENT_CAPACITY_REACHED);
+        header.sequence = self.recorder.reserve_sequence();
+        header.session_generation = self.recorder.generation();
+        header.monotonic_ticks = crate::runtime::metadata::current_monotonic_ticks();
+        let event = EventRecord::new(header, b"incident_capacity_reached".to_vec())
+            .map_err(|error| error.to_string())?;
+        match self
+            .store
+            .write_events(&[event], StoreWriteMode::FinalReserve)
+            .map_err(|error| error.to_string())?
+        {
+            StoreWriteOutcome::Written => Ok(()),
+            StoreWriteOutcome::CapacityReached => Err(
+                "reserved final event capacity could not fit the incident capacity marker"
+                    .to_string(),
+            ),
+        }
+    }
+
+    fn write_pending_capacity_events(&mut self) -> Result<(), String> {
+        if self.recorder.incident_capacity_reached() {
+            self.write_incident_capacity_event()?;
+        }
+        Ok(())
+    }
+
     fn finish(
         mut self,
         finalization: CollectorFinalization,
         receivers: &RecorderReceivers,
     ) -> CollectorExit {
         loop {
+            match receivers.incident.try_recv() {
+                Ok(record) => {
+                    if let Err(error) = self.accept(record) {
+                        self.recorder.mark_collector_failed();
+                        return CollectorExit::Failed(error);
+                    }
+                    continue;
+                }
+                Err(TryRecvError::Disconnected | TryRecvError::Empty) => {}
+            }
             match receivers.critical.try_recv() {
                 Ok(record) => {
                     if let Err(error) = self.accept(record) {
@@ -466,6 +549,10 @@ impl Collector {
             }
         }
         if let Err(error) = self.flush_events() {
+            self.recorder.mark_collector_failed();
+            return CollectorExit::Failed(error);
+        }
+        if let Err(error) = self.write_pending_capacity_events() {
             self.recorder.mark_collector_failed();
             return CollectorExit::Failed(error);
         }

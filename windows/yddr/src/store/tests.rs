@@ -32,7 +32,7 @@ static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(1);
 #[test]
 fn event_store_rotates_shards_and_summary_reports_final_counts() {
     let root = TestRoot::new("rotation");
-    let limits = SessionStoreLimits::new(400, 5_000, 200, 1_000, 10);
+    let limits = SessionStoreLimits::new(400, 5_000, 200, 200, 1_000, 10);
     let mut store = create_store(&root, 1, limits);
     let directory = store.directory().to_path_buf();
     for sequence in 1..=3 {
@@ -74,7 +74,7 @@ fn event_store_rotates_shards_and_summary_reports_final_counts() {
 #[test]
 fn store_reserves_final_event_space_and_bounds_dictionary_growth() {
     let root = TestRoot::new("capacity");
-    let limits = SessionStoreLimits::new(1_000, 650, 200, 90, 2);
+    let limits = SessionStoreLimits::new(1_000, 650, 100, 100, 90, 2);
     let mut store = create_store(&root, 2, limits);
     let directory = store.directory().to_path_buf();
 
@@ -124,7 +124,7 @@ fn store_reserves_final_event_space_and_bounds_dictionary_growth() {
 #[test]
 fn incomplete_rotated_store_recovers_prior_shards_and_truncated_tail() {
     let root = TestRoot::new("rotated-tail");
-    let limits = SessionStoreLimits::new(400, 5_000, 200, 1_000, 10);
+    let limits = SessionStoreLimits::new(400, 5_000, 200, 200, 1_000, 10);
     let mut store = create_store(&root, 3, limits);
     let directory = store.directory().to_path_buf();
     store
@@ -160,7 +160,7 @@ fn incomplete_rotated_store_recovers_prior_shards_and_truncated_tail() {
 #[test]
 fn complete_store_rejects_a_missing_final_summary() {
     let root = TestRoot::new("missing-summary");
-    let limits = SessionStoreLimits::new(1_000, 5_000, 256, 1_000, 10);
+    let limits = SessionStoreLimits::new(1_000, 5_000, 256, 512, 1_000, 10);
     let store = create_store(&root, 4, limits);
     let directory = store.directory().to_path_buf();
     store.finish(finalization()).expect("finish complete store");

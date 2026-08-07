@@ -104,6 +104,7 @@
 - `BackendRust` 的托管队列接口对外是单元素 `poll_*`；上层如需清空当前积压，应在调用层显式循环。
 - `rust-cli` 和 `tauri-client` 的后台同步、reaper、event reconcile 更偏“单次唤醒后收束当前积压”。
 - YDDR 进程内只允许一个 incident coordinator，统一分配事故 ID 和固定 5 秒增强窗口；窗口内的产品、WinAPI、transport/session、cache 和 drop 触发只能加入已有主 ID。独立 `yumedisk-diagnostic-incident` worker 拥有 start/final/session-final snapshot 与 summary 写入权，普通命令和 final stop 各有有界通道，事故业务线程不执行 snapshot 回调。
+- YDDR recorder 的事件落盘容量固定分为 normal、incident、finalization 三段：默认 512 MiB session 中为 incident 单独保留 16 MiB、为最终收束保留 2 MiB。只有 `incident_id != 0` 的事件和其栈字典进入独立 incident 通道并使用 incident reserve；普通 critical 仍属于 normal 区。collector 顺序固定为 control、incident、critical、normal，incident reserve 耗尽只关闭事故区并写独立 marker，不能挤占 session-final/complete 所需的 finalization reserve。
 - YDDR snapshot provider 只允许有界 `try_lock`、原子读取和数字转换，默认回调预算为 10ms；锁竞争、回调失败、超预算和事件拒绝分别进入 unavailable/failed/budget-exceeded/dropped 状态。provider registration 使用 RAII 注销，不得为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。
 - YDDR `ProcessObserver` 固定由一个常驻 sampler worker 拥有进程资源和模块目录采集权；每轮只读取有界系统快照，在资源达到变化阈值、heartbeat 或 final 边界时入队，日志落盘仍由唯一 collector 负责。allocation 数据只通过无锁计数器协作采样，sampler 不暂停或遍历业务线程执行上下文。
 - YDDR 对普通快速 wait/sync 和已证明正常的 readiness 链使用独立固定桶聚合；readiness 范围固定为 `recv/send` 成功或 WouldBlock、`WSAGetLastError` 的正常异步状态、Mio AFD poll 提交/预期取消及其 IOCP completion。其他 pending/completion/native status、真实错误、250ms 以上长尾、显式栈和事故窗口事件不得聚合。hook 只尝试取得桶 SRW lock，竞争失败进入同桶固定原子旁路计数，不退化成全量明细；每 1024 次保留样本，scanner 周期 flush，stop 在 hook 排空后 flush 残余并再次排空 writer。

@@ -225,6 +225,10 @@ impl DiagnosticSessionLease {
         self.session.recorder.record_dictionary(priority, record)
     }
 
+    pub(crate) fn record_incident_dictionary(&self, record: DictionaryRecord) -> RecordOutcome {
+        self.session.recorder.record_incident_dictionary(record)
+    }
+
     pub fn next_dictionary_id(&self) -> u64 {
         self.session.recorder.reserve_dictionary_id()
     }

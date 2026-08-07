@@ -6,12 +6,18 @@ use std::time::Duration;
 
 use super::TestRoot;
 use super::isolated_manager;
+use super::isolated_manager_with_recorder;
+use super::product_event;
 use crate::DiagnosticHub;
+use crate::EventPriority;
 use crate::IncidentEvent;
 use crate::IncidentSeverity;
 use crate::ProductEvent;
 use crate::ProductRecorder;
 use crate::ProductSnapshot;
+use crate::RecordOutcome;
+use crate::RecorderConfig;
+use crate::SessionStoreLimits;
 use crate::SnapshotCapture;
 use crate::SnapshotEntry;
 use crate::decode_product_event;
@@ -227,6 +233,185 @@ fn snapshot_command_queue_drops_excess_work_while_worker_is_busy() {
     changed.notify_all();
     drop(state);
     manager.stop().expect("stop queue capacity session");
+}
+
+#[test]
+fn late_incident_survives_exhausted_normal_capacity_with_dictionary_and_summary() {
+    let root = TestRoot::new("late-incident-reserve");
+    let hub = Arc::new(DiagnosticHub::new());
+    let _snapshot_registration = hub
+        .register_snapshot_provider(77, 77, move |_| captured_snapshot(77))
+        .expect("register late incident snapshot");
+    let recorder_config = RecorderConfig::default()
+        .with_queue_capacities(64, 16, 32)
+        .with_batch_limits(1, 4 * 1024)
+        .with_store_limits(SessionStoreLimits::new(
+            64 * 1024,
+            64 * 1024,
+            24 * 1024,
+            16 * 1024,
+            64 * 1024,
+            1_000,
+        ));
+    let manager = isolated_manager_with_recorder(
+        &root,
+        Vec::new(),
+        Arc::clone(&hub),
+        Duration::from_secs(2),
+        recorder_config,
+    );
+    let recorder = ProductRecorder::new(Arc::clone(&hub));
+    let info = manager.start().expect("start late incident session");
+
+    let mut normal_capacity_reached = false;
+    for _ in 0..1_000 {
+        match hub.record_event(EventPriority::Normal, product_event(2 * 1024)) {
+            RecordOutcome::Queued { .. } => thread::sleep(Duration::from_millis(1)),
+            RecordOutcome::QueueFull => thread::yield_now(),
+            RecordOutcome::CapacityReached => {
+                normal_capacity_reached = true;
+                break;
+            }
+            outcome => panic!("unexpected normal capacity outcome: {outcome:?}"),
+        }
+    }
+    assert!(normal_capacity_reached);
+    assert_eq!(
+        hub.record_event(EventPriority::Critical, product_event(8)),
+        RecordOutcome::CapacityReached,
+        "ordinary critical events must not consume incident reserve"
+    );
+
+    let incident = recorder.incident(
+        recorder.new_operation_context(),
+        IncidentEvent::new(
+            incident_kind::TRANSPORT_FAILURE,
+            IncidentSeverity::ERROR,
+            997,
+        )
+        .with_flags(incident_flag::SOURCE_TRANSPORT | incident_flag::SOURCE_DROP),
+        997,
+    );
+    assert!(matches!(incident.outcome(), RecordOutcome::Queued { .. }));
+    assert_ne!(incident.incident_id(), 0);
+    manager.stop().expect("stop late incident session");
+
+    let readback = read_session(&info.directory).expect("read late incident session");
+    assert!(readback.complete);
+    let statistics = readback
+        .manifest
+        .statistics
+        .as_ref()
+        .expect("late incident statistics");
+    assert!(statistics.event_capacity_reached);
+    assert!(!statistics.incident_capacity_reached);
+    assert!(statistics.recorder.incident_enqueued >= 6);
+    assert_eq!(statistics.recorder.incident_dropped_capacity, 0);
+
+    let events = readback
+        .event_files
+        .iter()
+        .flat_map(|file| file.events.iter())
+        .collect::<Vec<_>>();
+    let incident_event = events
+        .iter()
+        .find(|event| {
+            event.header.incident_id == incident.incident_id()
+                && event.header.event_kind == product_event_kind::INCIDENT
+        })
+        .expect("late incident boundary event");
+    assert_ne!(incident_event.header.stack_id, 0);
+    assert!(readback.dictionary.records.iter().any(|record| {
+        record.id() == incident_event.header.stack_id && record.stack_frames().is_some()
+    }));
+    assert!(events.iter().any(|event| {
+        event.header.incident_id == incident.incident_id()
+            && event.header.event_kind == product_event_kind::INCIDENT_SUMMARY
+    }));
+    assert!(events.iter().any(|event| {
+        event.header.incident_id == incident.incident_id()
+            && matches!(
+                decode_product_event(event),
+                Ok(Some(ProductEvent::Snapshot(snapshot)))
+                    if snapshot.snapshot().source_id() == 77
+                        && snapshot.snapshot().flags() & snapshot_flag::INCIDENT_START != 0
+            )
+    }));
+    assert!(events.iter().any(|event| {
+        event.header.incident_id == incident.incident_id()
+            && matches!(
+                decode_product_event(event),
+                Ok(Some(ProductEvent::Snapshot(snapshot)))
+                    if snapshot.snapshot().source_id() == 77
+                        && snapshot.snapshot().flags() & snapshot_flag::INCIDENT_FINAL != 0
+            )
+    }));
+}
+
+#[test]
+fn exhausted_incident_reserve_keeps_marker_and_session_finalization() {
+    let root = TestRoot::new("incident-reserve-exhausted");
+    let hub = Arc::new(DiagnosticHub::new());
+    let recorder_config = RecorderConfig::default()
+        .with_queue_capacities(16, 8, 16)
+        .with_batch_limits(1, 4 * 1024)
+        .with_store_limits(SessionStoreLimits::new(
+            16 * 1024,
+            16 * 1024,
+            512,
+            8 * 1024,
+            16 * 1024,
+            1_000,
+        ));
+    let manager = isolated_manager_with_recorder(
+        &root,
+        Vec::new(),
+        Arc::clone(&hub),
+        Duration::from_secs(2),
+        recorder_config,
+    );
+    let recorder = ProductRecorder::new(Arc::clone(&hub));
+    let info = manager.start().expect("start incident capacity session");
+    let incident = recorder.incident(
+        recorder.new_operation_context(),
+        IncidentEvent::new(incident_kind::SYSTEM_ERROR, IncidentSeverity::ERROR, 997),
+        997,
+    );
+    assert!(matches!(incident.outcome(), RecordOutcome::Queued { .. }));
+    manager.stop().expect("stop incident capacity session");
+
+    let readback = read_session(&info.directory).expect("read incident capacity session");
+    assert!(readback.complete);
+    let statistics = readback
+        .manifest
+        .statistics
+        .as_ref()
+        .expect("incident capacity statistics");
+    assert!(statistics.incident_capacity_reached);
+    assert!(statistics.recorder.incident_dropped_capacity > 0);
+    let events = readback
+        .event_files
+        .iter()
+        .flat_map(|file| file.events.iter())
+        .collect::<Vec<_>>();
+    assert!(events.iter().any(|event| {
+        event.header.provider_id == provider::CORE
+            && event.payload.as_slice() == b"incident_capacity_reached"
+    }));
+    assert!(events.iter().any(|event| {
+        matches!(
+            decode_product_event(event),
+            Ok(Some(ProductEvent::Snapshot(snapshot)))
+                if snapshot.snapshot().flags() & snapshot_flag::SESSION_FINAL != 0
+        )
+    }));
+    assert!(
+        readback
+            .summary
+            .as_deref()
+            .expect("incident capacity summary")
+            .contains("incident_capacity_reached=true")
+    );
 }
 
 fn trigger(kind: u32, source_flag: u32) -> IncidentTrigger {

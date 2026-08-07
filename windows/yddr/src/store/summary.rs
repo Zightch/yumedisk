@@ -64,6 +64,11 @@ pub(crate) fn render_summary(manifest: &SessionManifest, complete_marker: bool) 
         );
         push_value(
             &mut text,
+            "incident_capacity_reached",
+            bool_text(statistics.incident_capacity_reached),
+        );
+        push_value(
+            &mut text,
             "dictionary_capacity_reached",
             bool_text(statistics.dictionary_capacity_reached),
         );
@@ -80,6 +85,11 @@ pub(crate) fn render_summary(manifest: &SessionManifest, complete_marker: bool) 
         );
         push_value(
             &mut text,
+            "incident_enqueued",
+            &recorder.incident_enqueued.to_string(),
+        );
+        push_value(
+            &mut text,
             "final_enqueued",
             &recorder.final_enqueued.to_string(),
         );
@@ -92,6 +102,16 @@ pub(crate) fn render_summary(manifest: &SessionManifest, complete_marker: bool) 
             &mut text,
             "critical_dropped_full",
             &recorder.critical_dropped_full.to_string(),
+        );
+        push_value(
+            &mut text,
+            "incident_dropped_full",
+            &recorder.incident_dropped_full.to_string(),
+        );
+        push_value(
+            &mut text,
+            "incident_dropped_capacity",
+            &recorder.incident_dropped_capacity.to_string(),
         );
         push_value(
             &mut text,
@@ -132,6 +152,11 @@ pub(crate) fn render_summary(manifest: &SessionManifest, complete_marker: bool) 
             &mut text,
             "critical_max_depth",
             &recorder.critical_max_depth.to_string(),
+        );
+        push_value(
+            &mut text,
+            "incident_max_depth",
+            &recorder.incident_max_depth.to_string(),
         );
         push_value(
             &mut text,

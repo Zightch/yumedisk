@@ -267,6 +267,8 @@ fn apply_recorder_sample(sample: &mut ProcessResourceSample, recorder: &Recorder
     sample.recorder_dropped_events = statistics
         .normal_dropped_full
         .saturating_add(statistics.critical_dropped_full)
+        .saturating_add(statistics.incident_dropped_full)
+        .saturating_add(statistics.incident_dropped_capacity)
         .saturating_add(statistics.dropped_closed)
         .saturating_add(statistics.dropped_stale_generation)
         .saturating_add(statistics.dropped_capacity)

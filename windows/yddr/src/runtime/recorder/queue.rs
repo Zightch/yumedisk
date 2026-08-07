@@ -10,7 +10,7 @@ use crossbeam_channel::Sender;
 use crossbeam_channel::TrySendError;
 
 use super::RecorderConfig;
-use super::config::CAPACITY_MARKER_RESERVE_BYTES;
+use super::config::CAPACITY_MARKERS_RESERVE_BYTES;
 use super::metrics::RecorderMetrics;
 use super::metrics::RecorderRuntimeSnapshot;
 use crate::DictionaryRecord;
@@ -82,10 +82,12 @@ impl FinalizationBuffer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueuedEventMode {
     Normal,
+    IncidentReserve,
     FinalReserve,
 }
 
 pub(crate) struct RecorderReceivers {
+    pub(crate) incident: Receiver<QueuedRecord>,
     pub(crate) critical: Receiver<QueuedRecord>,
     pub(crate) normal: Receiver<QueuedRecord>,
     pub(crate) finalization: Arc<FinalizationBuffer>,
@@ -94,10 +96,13 @@ pub(crate) struct RecorderReceivers {
 pub(crate) struct SessionRecorder {
     generation: u64,
     critical: Sender<QueuedRecord>,
+    incident: Sender<QueuedRecord>,
     normal: Sender<QueuedRecord>,
     finalization: Arc<FinalizationBuffer>,
     accepting: AtomicBool,
     event_capacity_reached: AtomicBool,
+    incident_capacity_reached: AtomicBool,
+    incident_event_budget_remaining: AtomicU64,
     final_event_budget_remaining: AtomicU64,
     collector_failed: AtomicBool,
     next_sequence: AtomicU64,
@@ -110,20 +115,26 @@ pub(crate) fn create_recorder(
     config: &RecorderConfig,
 ) -> (Arc<SessionRecorder>, RecorderReceivers) {
     let (critical_tx, critical_rx) = crossbeam_channel::bounded(config.critical_capacity());
+    let (incident_tx, incident_rx) = crossbeam_channel::bounded(config.incident_capacity());
     let (normal_tx, normal_rx) = crossbeam_channel::bounded(config.normal_capacity());
     let finalization = Arc::new(FinalizationBuffer::default());
     let final_event_budget = config
         .store_limits()
         .final_event_reserve_bytes
-        .saturating_sub(CAPACITY_MARKER_RESERVE_BYTES);
+        .saturating_sub(CAPACITY_MARKERS_RESERVE_BYTES);
     (
         Arc::new(SessionRecorder {
             generation,
             critical: critical_tx,
+            incident: incident_tx,
             normal: normal_tx,
             finalization: Arc::clone(&finalization),
             accepting: AtomicBool::new(true),
             event_capacity_reached: AtomicBool::new(false),
+            incident_capacity_reached: AtomicBool::new(false),
+            incident_event_budget_remaining: AtomicU64::new(
+                config.store_limits().incident_event_reserve_bytes,
+            ),
             final_event_budget_remaining: AtomicU64::new(final_event_budget),
             collector_failed: AtomicBool::new(false),
             next_sequence: AtomicU64::new(1),
@@ -131,6 +142,7 @@ pub(crate) fn create_recorder(
             metrics: RecorderMetrics::default(),
         }),
         RecorderReceivers {
+            incident: incident_rx,
             critical: critical_rx,
             normal: normal_rx,
             finalization,
@@ -180,10 +192,27 @@ impl SessionRecorder {
         if let Some(outcome) = self.preflight_common(false) {
             return outcome;
         }
-        if self.event_capacity_reached.load(Ordering::Acquire) {
+        let incident = event.header.incident_id != 0;
+        if incident && self.incident_capacity_reached.load(Ordering::Acquire) {
+            self.metrics.incident_dropped_capacity(1);
+            return RecordOutcome::CapacityReached;
+        }
+        if !incident && self.event_capacity_reached.load(Ordering::Acquire) {
             self.metrics.dropped_capacity(1);
             return RecordOutcome::CapacityReached;
         }
+
+        let reserved_bytes = if incident {
+            let bytes = event_reservation_bytes(&event);
+            if !self.reserve_incident_event_bytes(bytes) {
+                self.mark_incident_capacity_reached();
+                self.metrics.incident_dropped_capacity(1);
+                return RecordOutcome::CapacityReached;
+            }
+            Some(bytes)
+        } else {
+            None
+        };
 
         let sequence = self.reserve_sequence();
         event.header.sequence = sequence;
@@ -197,9 +226,17 @@ impl SessionRecorder {
         let queued = QueuedRecord::Event {
             generation: self.generation,
             event,
-            mode: QueuedEventMode::Normal,
+            mode: if incident {
+                QueuedEventMode::IncidentReserve
+            } else {
+                QueuedEventMode::Normal
+            },
         };
-        self.try_send(priority, queued, Some(sequence))
+        if incident {
+            self.try_send_incident(queued, Some(sequence), reserved_bytes.unwrap_or(0))
+        } else {
+            self.try_send(priority, queued, Some(sequence))
+        }
     }
 
     pub(crate) fn record_final_event_for_generation(
@@ -222,9 +259,7 @@ impl SessionRecorder {
             return outcome;
         }
 
-        let reserved_bytes = (EVENT_FILE_HEADER_BYTES as u64)
-            .saturating_add(CHUNK_HEADER_BYTES as u64)
-            .saturating_add(event.encoded_len() as u64);
+        let reserved_bytes = event_reservation_bytes(&event);
         if !self.reserve_final_event_bytes(reserved_bytes) {
             self.metrics.dropped_capacity(1);
             return RecordOutcome::CapacityReached;
@@ -264,6 +299,24 @@ impl SessionRecorder {
             record,
         };
         self.try_send(priority, queued, None)
+    }
+
+    pub(crate) fn record_incident_dictionary(&self, record: DictionaryRecord) -> RecordOutcome {
+        if let Some(outcome) = self.preflight_common(false) {
+            return outcome;
+        }
+        if self.incident_capacity_reached.load(Ordering::Acquire) {
+            self.metrics.incident_dropped_capacity(1);
+            return RecordOutcome::CapacityReached;
+        }
+        self.try_send_incident(
+            QueuedRecord::Dictionary {
+                generation: self.generation,
+                record,
+            },
+            None,
+            0,
+        )
     }
 
     pub(crate) fn record_final_dictionary(
@@ -307,6 +360,15 @@ impl SessionRecorder {
         self.event_capacity_reached.store(true, Ordering::Release);
     }
 
+    pub(crate) fn mark_incident_capacity_reached(&self) {
+        self.incident_capacity_reached
+            .store(true, Ordering::Release);
+    }
+
+    pub(crate) fn incident_capacity_reached(&self) -> bool {
+        self.incident_capacity_reached.load(Ordering::Acquire)
+    }
+
     pub(crate) fn mark_collector_failed(&self) {
         self.collector_failed.store(true, Ordering::Release);
         self.accepting.store(false, Ordering::Release);
@@ -314,6 +376,10 @@ impl SessionRecorder {
 
     pub(crate) fn drop_queued_for_capacity(&self, count: usize) {
         self.metrics.dropped_capacity(count as u64);
+    }
+
+    pub(crate) fn drop_incident_for_capacity(&self, count: usize) {
+        self.metrics.incident_dropped_capacity(count as u64);
     }
 
     pub(crate) fn drop_dictionary_for_capacity(&self) {
@@ -337,13 +403,19 @@ impl SessionRecorder {
             normal_capacity: self.normal.capacity().unwrap_or(0) as u64,
             critical_depth: self.critical.len() as u64,
             critical_capacity: self.critical.capacity().unwrap_or(0) as u64,
+            incident_depth: self.incident.len() as u64,
+            incident_capacity: self.incident.capacity().unwrap_or(0) as u64,
             finalization_depth: self.finalization.len() as u64,
             collector_batch_bytes,
             event_bytes_written,
             dictionary_bytes_written,
             event_file_count,
             final_event_budget_remaining: self.final_event_budget_remaining.load(Ordering::Acquire),
+            incident_event_budget_remaining: self
+                .incident_event_budget_remaining
+                .load(Ordering::Acquire),
             event_capacity_reached: self.event_capacity_reached.load(Ordering::Acquire),
+            incident_capacity_reached: self.incident_capacity_reached.load(Ordering::Acquire),
             collector_failed: self.collector_failed.load(Ordering::Acquire),
         }
     }
@@ -383,6 +455,41 @@ impl SessionRecorder {
             .is_ok()
     }
 
+    fn reserve_incident_event_bytes(&self, bytes: u64) -> bool {
+        self.incident_event_budget_remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                remaining.checked_sub(bytes)
+            })
+            .is_ok()
+    }
+
+    fn try_send_incident(
+        &self,
+        record: QueuedRecord,
+        sequence: Option<u64>,
+        reserved_bytes: u64,
+    ) -> RecordOutcome {
+        match self.incident.try_send(record) {
+            Ok(()) => {
+                self.metrics.incident_enqueued(self.incident.len().max(1));
+                RecordOutcome::Queued { sequence }
+            }
+            Err(TrySendError::Full(_)) => {
+                self.incident_event_budget_remaining
+                    .fetch_add(reserved_bytes, Ordering::AcqRel);
+                self.metrics.incident_dropped_full();
+                RecordOutcome::QueueFull
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.incident_event_budget_remaining
+                    .fetch_add(reserved_bytes, Ordering::AcqRel);
+                self.mark_collector_failed();
+                self.metrics.dropped_collector_failed();
+                RecordOutcome::CollectorFailed
+            }
+        }
+    }
+
     fn try_send(
         &self,
         priority: EventPriority,
@@ -409,4 +516,10 @@ impl SessionRecorder {
             }
         }
     }
+}
+
+fn event_reservation_bytes(event: &EventRecord) -> u64 {
+    (EVENT_FILE_HEADER_BYTES as u64)
+        .saturating_add(CHUNK_HEADER_BYTES as u64)
+        .saturating_add(event.encoded_len() as u64)
 }

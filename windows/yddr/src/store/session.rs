@@ -92,6 +92,7 @@ pub struct SessionStore {
     event_chunks_written: u64,
     events_written: u64,
     event_capacity_reached: bool,
+    incident_capacity_reached: bool,
     dictionary_capacity_reached: bool,
 }
 
@@ -156,6 +157,7 @@ impl SessionStore {
             event_chunks_written: 0,
             events_written: 0,
             event_capacity_reached: false,
+            incident_capacity_reached: false,
             dictionary_capacity_reached: false,
         })
     }
@@ -193,6 +195,11 @@ impl SessionStore {
             StoreWriteMode::Normal => self
                 .limits
                 .session_event_max_bytes
+                .saturating_sub(self.limits.incident_event_reserve_bytes)
+                .saturating_sub(self.limits.final_event_reserve_bytes),
+            StoreWriteMode::IncidentReserve => self
+                .limits
+                .session_event_max_bytes
                 .saturating_sub(self.limits.final_event_reserve_bytes),
             StoreWriteMode::FinalReserve => self.limits.session_event_max_bytes,
         };
@@ -202,7 +209,11 @@ impl SessionStore {
             .saturating_add(chunk_bytes)
             > limit
         {
-            self.event_capacity_reached = true;
+            match mode {
+                StoreWriteMode::Normal => self.event_capacity_reached = true,
+                StoreWriteMode::IncidentReserve => self.incident_capacity_reached = true,
+                StoreWriteMode::FinalReserve => {}
+            }
             return Ok(StoreWriteOutcome::CapacityReached);
         }
 
@@ -245,6 +256,10 @@ impl SessionStore {
         self.dictionary_capacity_reached = true;
     }
 
+    pub(crate) fn mark_incident_capacity_reached(&mut self) {
+        self.incident_capacity_reached = true;
+    }
+
     pub fn finish(mut self, finalization: SessionFinalization) -> Result<PathBuf, StoreError> {
         self.flush()?;
         self.event_writer.get_ref().get_ref().sync_all()?;
@@ -260,6 +275,7 @@ impl SessionStore {
             dictionary_records_written: self.dictionary_writer.records_written(),
             dictionary_bytes_written: self.dictionary_writer.bytes_written(),
             event_capacity_reached: self.event_capacity_reached,
+            incident_capacity_reached: self.incident_capacity_reached,
             dictionary_capacity_reached: self.dictionary_capacity_reached,
         });
 
@@ -303,6 +319,7 @@ impl SessionStore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreWriteMode {
     Normal,
+    IncidentReserve,
     FinalReserve,
 }
 
@@ -401,6 +418,9 @@ pub fn read_session(directory: &Path) -> Result<SessionReadback, StoreError> {
         event_capacity_reached: manifest_statistics
             .as_ref()
             .is_some_and(|statistics| statistics.event_capacity_reached),
+        incident_capacity_reached: manifest_statistics
+            .as_ref()
+            .is_some_and(|statistics| statistics.incident_capacity_reached),
         dictionary_capacity_reached: manifest_statistics
             .as_ref()
             .is_some_and(|statistics| statistics.dictionary_capacity_reached),

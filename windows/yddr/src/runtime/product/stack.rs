@@ -25,6 +25,7 @@ impl ProductStackRegistry {
         &self,
         lease: &DiagnosticSessionLease,
         priority: EventPriority,
+        incident: bool,
     ) -> u64 {
         let frames = capture_current_stack();
         if frames.is_empty() {
@@ -46,10 +47,12 @@ impl ProductStackRegistry {
             Ok(dictionary) => dictionary,
             Err(_) => return 0,
         };
-        if !matches!(
-            lease.record_dictionary(priority, dictionary),
-            RecordOutcome::Queued { .. }
-        ) {
+        let outcome = if incident {
+            lease.record_incident_dictionary(dictionary)
+        } else {
+            lease.record_dictionary(priority, dictionary)
+        };
+        if !matches!(outcome, RecordOutcome::Queued { .. }) {
             return 0;
         }
         state.stacks.insert(frames, id);

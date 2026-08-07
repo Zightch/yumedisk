@@ -7,6 +7,7 @@ use crate::schema::EVENT_HEADER_BYTES;
 
 const DEFAULT_NORMAL_CAPACITY: usize = 16_384;
 const DEFAULT_CRITICAL_CAPACITY: usize = 2_048;
+const DEFAULT_INCIDENT_CAPACITY: usize = 4_096;
 const DEFAULT_MAX_BATCH_EVENTS: usize = 256;
 const DEFAULT_MAX_BATCH_BYTES: usize = 1024 * 1024;
 const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
@@ -14,16 +15,25 @@ const MAX_QUEUE_CAPACITY: usize = 1_000_000;
 const MAX_BATCH_EVENTS: usize = 65_536;
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
-const CAPACITY_EVENT_PAYLOAD_BYTES: usize = b"event_capacity_reached".len();
-pub(super) const CAPACITY_MARKER_RESERVE_BYTES: u64 = (EVENT_FILE_HEADER_BYTES
-    + CHUNK_HEADER_BYTES
-    + EVENT_HEADER_BYTES
-    + CAPACITY_EVENT_PAYLOAD_BYTES) as u64;
+const NORMAL_CAPACITY_EVENT_PAYLOAD_BYTES: usize = b"event_capacity_reached".len();
+const INCIDENT_CAPACITY_EVENT_PAYLOAD_BYTES: usize = b"incident_capacity_reached".len();
+const fn marker_reserve_bytes(payload_bytes: usize) -> u64 {
+    (EVENT_FILE_HEADER_BYTES + CHUNK_HEADER_BYTES + EVENT_HEADER_BYTES + payload_bytes) as u64
+}
+pub(super) const NORMAL_CAPACITY_MARKER_RESERVE_BYTES: u64 =
+    marker_reserve_bytes(NORMAL_CAPACITY_EVENT_PAYLOAD_BYTES);
+pub(super) const INCIDENT_CAPACITY_MARKER_RESERVE_BYTES: u64 =
+    marker_reserve_bytes(INCIDENT_CAPACITY_EVENT_PAYLOAD_BYTES);
+pub(super) const CAPACITY_MARKERS_RESERVE_BYTES: u64 =
+    NORMAL_CAPACITY_MARKER_RESERVE_BYTES + INCIDENT_CAPACITY_MARKER_RESERVE_BYTES;
+const MINIMUM_INCIDENT_EVENT_RESERVE_BYTES: u64 =
+    (EVENT_FILE_HEADER_BYTES + CHUNK_HEADER_BYTES + EVENT_HEADER_BYTES) as u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecorderConfig {
     normal_capacity: usize,
     critical_capacity: usize,
+    incident_capacity: usize,
     max_batch_events: usize,
     max_batch_bytes: usize,
     flush_interval: Duration,
@@ -31,9 +41,15 @@ pub struct RecorderConfig {
 }
 
 impl RecorderConfig {
-    pub fn with_queue_capacities(mut self, normal: usize, critical: usize) -> Self {
+    pub fn with_queue_capacities(
+        mut self,
+        normal: usize,
+        critical: usize,
+        incident: usize,
+    ) -> Self {
         self.normal_capacity = normal;
         self.critical_capacity = critical;
+        self.incident_capacity = incident;
         self
     }
 
@@ -61,6 +77,10 @@ impl RecorderConfig {
         self.critical_capacity
     }
 
+    pub fn incident_capacity(&self) -> usize {
+        self.incident_capacity
+    }
+
     pub fn max_batch_events(&self) -> usize {
         self.max_batch_events
     }
@@ -81,8 +101,10 @@ impl RecorderConfig {
         self.store_limits.validate()?;
         if self.normal_capacity == 0
             || self.critical_capacity == 0
+            || self.incident_capacity == 0
             || self.normal_capacity > MAX_QUEUE_CAPACITY
             || self.critical_capacity > MAX_QUEUE_CAPACITY
+            || self.incident_capacity > MAX_QUEUE_CAPACITY
         {
             return Err(format!(
                 "queue capacities must be within 1..={MAX_QUEUE_CAPACITY}"
@@ -104,9 +126,14 @@ impl RecorderConfig {
                 MAX_FLUSH_INTERVAL.as_secs()
             ));
         }
-        if self.store_limits.final_event_reserve_bytes < CAPACITY_MARKER_RESERVE_BYTES {
+        if self.store_limits.incident_event_reserve_bytes < MINIMUM_INCIDENT_EVENT_RESERVE_BYTES {
             return Err(format!(
-                "final event reserve must be at least {CAPACITY_MARKER_RESERVE_BYTES} bytes"
+                "incident event reserve must be at least {MINIMUM_INCIDENT_EVENT_RESERVE_BYTES} bytes"
+            ));
+        }
+        if self.store_limits.final_event_reserve_bytes < CAPACITY_MARKERS_RESERVE_BYTES {
+            return Err(format!(
+                "final event reserve must be at least {CAPACITY_MARKERS_RESERVE_BYTES} bytes"
             ));
         }
         Ok(())
@@ -118,6 +145,7 @@ impl Default for RecorderConfig {
         Self {
             normal_capacity: DEFAULT_NORMAL_CAPACITY,
             critical_capacity: DEFAULT_CRITICAL_CAPACITY,
+            incident_capacity: DEFAULT_INCIDENT_CAPACITY,
             max_batch_events: DEFAULT_MAX_BATCH_EVENTS,
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             flush_interval: DEFAULT_FLUSH_INTERVAL,

@@ -9,7 +9,7 @@ YDDR 固定分为三层：
 ```text
 宿主控制与产品语义
   -> DiagnosticSessionManager / ProductRecorder / incident / snapshot
-  -> 固定容量 normal + critical recorder
+  -> 固定容量 incident + critical + normal recorder
   -> 唯一 collector / SessionStore
 
 同进程 yddr-winapi.dll
@@ -33,7 +33,7 @@ ProcessObserver
 2. `manifest.state` 为 `complete`，并存在内容正确的 `complete.marker`。
 3. `summary.txt` 与 manifest 最终统计一致。
 4. `events-*.bin` 和 `dictionary.bin` 没有 checksum 错误或截断尾。
-5. provider 最终状态为 stopped，`normal_dropped_full`、`critical_dropped_full`、`dropped_capacity`、`dropped_collector_failed` 和字典容量状态均已读取。
+5. provider 最终状态为 stopped，`normal_dropped_full`、`critical_dropped_full`、`incident_dropped_full`、`dropped_capacity`、`incident_dropped_capacity`、`dropped_collector_failed` 和字典容量状态均已读取。
 
 缺少 `complete.marker`、manifest 仍为 `recording` 或尾部截断不代表目录无价值。读取器会保留已经完整写出的 chunk；分析结论必须明确标注 session incomplete，并避免把缺失的最终事件解释成“程序没有执行”。
 
@@ -75,6 +75,14 @@ pending/completion 必须成对理解：pending 表示提交已被系统接受�
 | `thread_id` | 固定为 0，表示跨线程汇总 |
 
 `SAMPLED` 明细已经包含在对应聚合的 `object` 计数中，统计总量时不能重复相加。异常退出最多可能失去最后一个尚未周期 flush 的聚合窗口；此时 session 本身也会明确为 incomplete，已写出的样本、长尾、错误和事故事件仍可使用。
+
+### 4.1 事件容量分区
+
+默认 512 MiB session 事件空间按唯一闸口分为三段：normal 区、16 MiB incident reserve 和 2 MiB finalization reserve。normal 与普通 critical 共用 normal 区；只有 envelope 中 `incident_id != 0` 的事故边界、窗口事件、snapshot、summary 及其栈字典进入独立 incident 通道。session-final snapshot、coverage 最终收束、停止状态和 complete 所需事件只使用 finalization reserve。
+
+普通区耗尽时，manifest/summary 中 `event_capacity_reached=true`，并保留 `event_capacity_reached` core marker；后续非事故事件计入 `dropped_capacity`，但晚发生事故仍可写入。incident reserve 耗尽时，`incident_capacity_reached=true`，并保留 `incident_capacity_reached` core marker；拒绝量进入 `incident_dropped_capacity`，finalization reserve 仍可完成 session。`incident_enqueued`、`incident_dropped_full` 和 `incident_max_depth` 用于判断事故专用通道是否发生瞬时反压。
+
+容量判断不能只看 `EventPriority::Critical`：普通 critical 不得借用 incident reserve，事故窗口内即使优先级为 normal，只要已有非零 incident ID 就必须进入事故区。离线分析应先检查两类 capacity marker 和各自 dropped 统计，再判断事故链缺失是“未发生”还是“对应独立容量已耗尽”。
 
 ## 5. 内部解析工具
 

@@ -474,7 +474,7 @@ fn hub_events_and_dictionaries_are_drained_by_the_collector() {
     let hub = Arc::new(DiagnosticHub::new());
     let provider_probe = Arc::new(ProbeProvider::new("probe"));
     let recorder = RecorderConfig::default()
-        .with_queue_capacities(64, 16)
+        .with_queue_capacities(64, 16, 16)
         .with_batch_limits(16, 16 * 1024);
     let manager = isolated_manager_with_recorder(
         &root,
@@ -565,9 +565,9 @@ fn collector_rotates_files_and_stop_drains_every_admitted_event() {
     let root = TestRoot::new("collector-rotation");
     let hub = Arc::new(DiagnosticHub::new());
     let recorder = RecorderConfig::default()
-        .with_queue_capacities(64, 8)
+        .with_queue_capacities(64, 8, 8)
         .with_batch_limits(1, 1024)
-        .with_store_limits(SessionStoreLimits::new(400, 10_000, 256, 1_000, 10));
+        .with_store_limits(SessionStoreLimits::new(400, 10_000, 512, 512, 1_000, 10));
     let manager = isolated_manager_with_recorder(
         &root,
         Vec::new(),
@@ -601,9 +601,9 @@ fn collector_capacity_keeps_a_final_marker_event_and_reports_drops() {
     let root = TestRoot::new("collector-capacity");
     let hub = Arc::new(DiagnosticHub::new());
     let recorder = RecorderConfig::default()
-        .with_queue_capacities(16, 4)
+        .with_queue_capacities(16, 4, 4)
         .with_batch_limits(1, 1024)
-        .with_store_limits(SessionStoreLimits::new(1_000, 650, 256, 1_000, 10));
+        .with_store_limits(SessionStoreLimits::new(1_000, 1_400, 400, 512, 1_000, 10));
     let manager = isolated_manager_with_recorder(
         &root,
         Vec::new(),
@@ -651,9 +651,9 @@ fn provider_final_events_survive_normal_event_capacity() {
     let hub = Arc::new(DiagnosticHub::new());
     let stop_provider = Arc::new(StopRecordingProvider::new_final());
     let recorder = RecorderConfig::default()
-        .with_queue_capacities(16, 8)
+        .with_queue_capacities(16, 8, 8)
         .with_batch_limits(1, 1024)
-        .with_store_limits(SessionStoreLimits::new(1_000, 1_200, 512, 1_000, 10));
+        .with_store_limits(SessionStoreLimits::new(1_000, 1_600, 400, 768, 1_000, 10));
     let manager = isolated_manager_with_recorder(
         &root,
         vec![stop_provider.clone() as Arc<dyn DiagnosticProvider>],
@@ -778,7 +778,7 @@ fn concurrent_record_and_stop_persists_every_successfully_admitted_event() {
     let root = TestRoot::new("record-stop-race");
     let hub = Arc::new(DiagnosticHub::new());
     let recorder = RecorderConfig::default()
-        .with_queue_capacities(8_192, 256)
+        .with_queue_capacities(8_192, 256, 512)
         .with_batch_limits(128, 128 * 1024);
     let manager = isolated_manager_with_recorder(
         &root,

@@ -133,7 +133,7 @@ impl BridgeSession {
             flags |= winapi_event_flag::INCIDENT_START;
         }
         let priority = event_priority(flags, native.raw_error);
-        let stack_id = self.record_stack(priority, native);
+        let stack_id = self.record_stack(priority, native, incident_id != 0);
         let mut header = EventHeader::new(provider::WINAPI, native.event_kind);
         header.session_generation = native.session_generation;
         header.monotonic_ticks = native.qpc_end;
@@ -214,7 +214,12 @@ impl BridgeSession {
         }
     }
 
-    fn record_stack(&mut self, priority: EventPriority, native: &NativeEvent) -> u64 {
+    fn record_stack(
+        &mut self,
+        priority: EventPriority,
+        native: &NativeEvent,
+        incident: bool,
+    ) -> u64 {
         let count = usize::try_from(native.stack_count)
             .unwrap_or(EVENT_STACK_CAPACITY)
             .min(EVENT_STACK_CAPACITY);
@@ -230,10 +235,12 @@ impl BridgeSession {
             Ok(dictionary) => dictionary,
             Err(_) => return 0,
         };
-        if !matches!(
-            self.session.record_dictionary(priority, dictionary),
-            RecordOutcome::Queued { .. }
-        ) {
+        let outcome = if incident {
+            self.session.record_incident_dictionary(dictionary)
+        } else {
+            self.session.record_dictionary(priority, dictionary)
+        };
+        if !matches!(outcome, RecordOutcome::Queued { .. }) {
             return 0;
         }
         self.stacks.insert(frames, id);

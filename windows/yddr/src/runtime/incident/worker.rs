@@ -127,7 +127,7 @@ fn process_final_command(
         process_normal_command(coordinator, session, command);
     }
     if let Some(finalization) = active {
-        finalize_incident(coordinator, session, finalization, true);
+        finalize_incident(coordinator, session, finalization, false);
     }
     let counts = capture_snapshots(
         coordinator,

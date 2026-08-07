@@ -95,6 +95,7 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
         .with_store_limits(SessionStoreLimits::new(
             64 * 1024,
             128 * 1024,
+            16 * 1024,
             64 * 1024,
             64 * 1024 * 1024,
             100_000,

@@ -14,7 +14,7 @@ use crate::schema::provider;
 
 #[test]
 fn stalled_consumer_never_blocks_and_critical_has_reserved_capacity() {
-    let config = RecorderConfig::default().with_queue_capacities(2, 1);
+    let config = RecorderConfig::default().with_queue_capacities(2, 1, 1);
     let (recorder, _receivers) = create_recorder(7, &config);
     let started = Instant::now();
 
@@ -51,7 +51,7 @@ fn stalled_consumer_never_blocks_and_critical_has_reserved_capacity() {
 
 #[test]
 fn recorder_rejects_stale_schema_and_closed_events_before_queueing() {
-    let config = RecorderConfig::default().with_queue_capacities(4, 2);
+    let config = RecorderConfig::default().with_queue_capacities(4, 2, 2);
     let (recorder, _receivers) = create_recorder(11, &config);
 
     let mut stale = event();
@@ -101,7 +101,7 @@ fn recorder_rejects_stale_schema_and_closed_events_before_queueing() {
 
 #[test]
 fn finalization_buffer_admits_events_when_critical_queue_is_full_and_closed() {
-    let config = RecorderConfig::default().with_queue_capacities(1, 1);
+    let config = RecorderConfig::default().with_queue_capacities(1, 1, 1);
     let (recorder, _receivers) = create_recorder(13, &config);
 
     assert!(matches!(
@@ -135,11 +135,11 @@ fn finalization_buffer_admits_events_when_critical_queue_is_full_and_closed() {
 #[test]
 fn recorder_config_reserves_enough_space_for_the_capacity_marker() {
     let insufficient = RecorderConfig::default()
-        .with_store_limits(SessionStoreLimits::new(1_000, 2_000, 200, 1_000, 10));
+        .with_store_limits(SessionStoreLimits::new(1_000, 2_000, 256, 400, 1_000, 10));
     assert!(insufficient.validate().is_err());
 
     let sufficient = RecorderConfig::default()
-        .with_store_limits(SessionStoreLimits::new(1_000, 2_000, 256, 1_000, 10));
+        .with_store_limits(SessionStoreLimits::new(1_000, 2_000, 256, 512, 1_000, 10));
     sufficient.validate().expect("valid final event reserve");
 }
 

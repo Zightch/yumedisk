@@ -288,7 +288,9 @@ impl ProductRecorder {
         header.duration_ticks = duration_ticks;
         header.result_code = metadata.result_code;
         if metadata.should_capture_stack(header.duration_ticks, lease.info().clock.frequency_hz) {
-            header.stack_id = self.stacks.capture_and_record(&lease, priority);
+            header.stack_id =
+                self.stacks
+                    .capture_and_record(&lease, priority, header.incident_id != 0);
         }
         let recorded_header = header.clone();
         let event = EventRecord::new(header, encode_payload(activation.boundary_flag))

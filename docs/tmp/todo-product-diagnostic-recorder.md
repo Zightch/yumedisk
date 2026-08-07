@@ -41,7 +41,7 @@
 
 - `windows/yddr` 已有统一 session manager、recorder、collector/store、ProcessObserver、WinAPI observer、stack/module 映射、incident coordinator、snapshot registry 和离线解析工具。
 - `rust-cli` 可选加载同目录 `yddr-winapi.dll`；`tauri-client` 从资源部署到 `~/.yumedisk/yddr-winapi.dll`，相同 SHA-256 直接复用，并通过设置页动态 start/stop。
-- 普通快速 wait/sync 和已证明正常的 readiness 链已有固定桶聚合、每 1024 次明细采样、锁竞争原子旁路计数和 scanner/stop flush；provider 停止顺序、finalization buffer 和 final reserve 已有自动化覆盖。
+- 普通快速 wait/sync 和已证明正常的 readiness 链已有固定桶聚合、每 1024 次明细采样、锁竞争原子旁路计数和 scanner/stop flush；事件容量已分为 normal、独立 incident reserve 和 finalization reserve，并有晚发生事故自动化覆盖。
 - Mio AFD poll 已使用 `IO_STATUS_BLOCK*` 主键、`ApcContext` completion key 和取消意图关联同一 operation。已关联的 AFD 正常取消带 `EXPECTED`，不再触发 incident；其他同码错误不受影响。
 
 ### 2.2 目标用户机证据
@@ -52,20 +52,10 @@
 
 ### 2.3 尚未收束的结构缺口
 
-- 普通容量写满后，normal 和 critical 事件都会被容量闸口拒绝；现有 final reserve 只保护 stop/finalization，无法证明晚发生真实 incident 一定可落盘。
 - `DeviceIoControl/NtDeviceIoControlFile` 已记录控制码和长度，但尚未安全解析 `IOCTL_YUMEDISK_APP_COMMAND` 输入头中的命令号，无法直接区分 heartbeat、PostReadSlot、PostWriteSlot 和 PostEventSlot。
 - 当前 `tauri-client` 仍保留本轮调查专用的 connection/session/I/O/cache/transport/drop/AppKernel 产品插点和 `yddr-product` 依赖，尚未执行最终生产代码清理。
 
 ## 3. 工作内容
-
-### 3.5.2 建立独立 incident 容量留存
-
-1. 在 collector/store 的唯一容量闸口增加独立 incident reserve，明确普通区、incident 区和 finalization 区的用途、上限和拒绝顺序。
-2. 只有带有效 incident ID 的 start、关键事故事件、snapshot 和 summary 可使用 incident reserve；普通 critical 事件不能借优先级占用该空间。
-3. 普通容量耗尽后继续记录一次完整事故链，同时保持总磁盘占用严格有界；incident reserve 自身耗尽时记录唯一、可解析的容量状态。
-4. 增加“先写满普通区，再触发事故”的确定性测试，覆盖事件、dictionary、snapshot、summary、manifest 统计和 complete marker。
-
-验收：晚发生事故不再因普通日志先写满而完全失去现场，final stop 空间也不会被事故流量挤占。
 
 ### 3.5.3 补充 YumeDisk DeviceIoControl 命令观测
 
