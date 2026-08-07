@@ -297,6 +297,7 @@ fn event_priority(flags: u32, raw_error: i32) -> EventPriority {
     let incident_start = flags & winapi_event_flag::INCIDENT_START != 0;
     let failed = flags & winapi_event_flag::FAILED != 0;
     let benign_failure = flags & winapi_event_flag::PENDING != 0
+        || flags & winapi_event_flag::EXPECTED != 0
         || raw_error == WSA_WOULD_BLOCK
         || raw_error == IO_INCOMPLETE;
     if incident_start || (failed && !benign_failure) {
@@ -429,6 +430,10 @@ mod tests {
         );
         assert_eq!(
             event_priority(winapi_event_flag::FAILED, 996),
+            EventPriority::Normal
+        );
+        assert_eq!(
+            event_priority(winapi_event_flag::FAILED | winapi_event_flag::EXPECTED, -1),
             EventPriority::Normal
         );
         assert_eq!(

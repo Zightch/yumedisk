@@ -30,6 +30,7 @@ pub mod winapi_event_flag {
     pub const MULTI_COMPLETION: u32 = 1 << 10;
     pub const AGGREGATE: u32 = 1 << 11;
     pub const SAMPLED: u32 = 1 << 12;
+    pub const EXPECTED: u32 = 1 << 13;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

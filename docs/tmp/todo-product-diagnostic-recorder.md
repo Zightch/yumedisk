@@ -1,395 +1,135 @@
-# TODO：tauri-client 产品级通用诊断记录器框架
+# YDDR 产品诊断记录器收束 TODO
 
-> 状态：当前活跃 TODO。
->
-> 当前范围：3.5 的自动化、开销和 `vm_win11` 验收以及 3.6 正式文档均已完成并归档；当前只等待目标用户机执行一次 997 最终联测。联测证据收齐后进入 3.7，删除 `tauri-client` 临时业务观测插点，只保留 YDDR 加载、设置启停和 start/stop 生命周期记录。本轮不改 KMDF/SCSI 驱动，不开启远端 server 诊断。
->
-> 进度归档：已完成事实统一写入 [docs/progress/README.md](../progress/README.md) 所指向的当日进度文档；本文只保留当前目标、现状、未完成工作和开发约束。
+进度归档见 [docs/progress/README.md](../progress/README.md)。本文只保留当前未完成工作。
 
 ## 1. 目标要求
 
-### 1.1 产品定位
+### 1.1 低侵入地保留真正故障现场
 
-本轮目标不是再为某一次掉盘、某一个网络错误或某一段临时代码增加专用日志，而是在 `tauri-client` 内建立一套长期存在、可由普通用户直接操作的产品级通用诊断记录器。
+- YDDR 必须持续覆盖产品通用的 WinAPI、调用栈、模块、进程资源、应用 trace、统一 incident 和 snapshot，不依赖某一版业务实现才能工作。
+- 记录器开启后不能改变被观测 API 的返回值、last-error、pending/completion、取消、线程调度和退出语义；诊断失败不能反向触发磁盘掉盘、网络断开或业务失败。
+- 正常运行至少支撑 20 至 30 分钟真实读写压力，不得因高频 readiness、wait、pending/completion 或抓栈在数分钟内耗尽 512 MiB 容量。
+- 正常高频路径保留精确聚合统计和有界样本；真实失败、非预期长尾、事故边界及事故窗口保留足够明细，使日志体积与证据密度同时可控。
 
-记录器必须在后续业务逻辑、网络实现、缓存实现和线程组织发生变化后仍然保有基础诊断价值。即使某一段业务代码没有新增专用 trace，记录器也应继续提供：
+### 1.2 正确区分异步状态和故障
 
-- 统一单调时间轴以及进程、线程、模块和诊断 session 生命周期；
-- 产品进程跨入 Windows API 边界时的调用、返回、耗时、错误和用户态调用栈；
-- 文件、设备、网络、等待、线程、同步、定时、内存和进程生命周期等通用系统行为；
-- 工作集、private bytes、commit、虚拟地址空间、句柄、线程、进程 I/O 和已支持 heap 指标的变化；
-- 异常、进程退出、连接断开、session 失效、watchdog/drop 等事故标记前后的连续现场；
-- 日志自身的队列深度、落盘进度、丢失事件、文件轮换和停止收束状态。
+- Windows pending、WouldBlock、incomplete、取消竞态和 IOCP completion 必须按调用链解释，不得只看单个错误码开启 incident。
+- 预期状态必须建立在 API、operation correlation、控制码和上下文均匹配的证据上；不得全局忽略 `997`、`995`、`STATUS_CANCELLED`、`STATUS_NOT_FOUND` 或其他可能代表真实故障的状态。
+- WinAPI、Rust bridge、离线解码和报告对事件 flags、优先级和 incident 语义保持一致，避免原生层判为正常而宿主层再次判为故障。
 
-通用性采用三层结构实现：
+### 1.3 保证晚发生事故可记录
 
-1. **基础观测层**：Windows API、模块、线程、异常、时钟和进程资源采样，不依赖当前业务对象和函数名称。
-2. **产品运行时层**：提供稳定的 event、span、counter、state transition、incident 和 snapshot 记录入口，用于表达请求、队列、等待、I/O 和错误决策等长期不变的运行时概念。
-3. **问题增强层**：当某一模块出现新问题时，只在少量关键边界补事件字段或 snapshot provider，不重新实现 session、日志线程、文件格式、调用栈、内存采样和 UI 控制。
+- 普通事件容量耗尽后，真实 incident 的 start、关键事件、snapshot、summary 和 session final 仍必须拥有独立、明确、有界的落盘空间。
+- incident 留存不能依赖普通队列剩余容量，也不能挪用只为 stop/finalization 准备的最终收束空间。
+- 容量分区、拒绝原因和丢弃计数必须能从 manifest、summary 和离线工具中验证。
 
-基础观测层必须能够独立工作；产品运行时事件用于增加业务语义，但不能成为记录器唯一的信息来源。
+### 1.4 补齐 YumeDisk 设备命令语义
 
-3.7 完成后的正式 Tauri 边界进一步收紧为：`tauri-client` 默认只消费基础观测层和诊断 session 生命周期，不长期携带本次掉盘调查加入的业务插点；通用产品运行时层继续保留在 YDDR 与 `rust-cli` 中，后续只有在明确问题需要时才由具体宿主按窄接口接入。
+- 对 `IOCTL_YUMEDISK_APP_COMMAND(0x222402)` 安全读取并记录经过审查的命令号，使心跳、读 slot、写 slot、事件 slot 等控制路径可在 WinAPI 时间线上区分。
+- 只记录命令、长度、状态、correlation 和时延；不得记录 token、disk ID、路径、payload、文件内容或其他敏感数据。
+- 非 YumeDisk IOCTL、缓冲区不足、非法指针和未知命令保持通用观测语义，hook 不因诊断读取导致异常或改变调用结果。
 
-诊断项目固定落在：
+### 1.5 收束产品代码
 
-```text
-windows/yddr/
-```
-
-项目名固定为 `yddr`，全称为 `YumeDisk Diagnostic Recorder`。Rust 诊断核心、事件 schema、session/store、WinAPI observer 原生工程、probe 和解析测试都从该目录向下组织；`rust-cli`、`tauri-client`、`network-core` 等消费者只依赖 `yddr` 暴露的窄接口，不各自复制 recorder。
-
-### 1.2 用户操作和 session 生命周期
-
-设置界面增加明确的诊断区域，当前只提供一套正式运行模式，不提前暴露多档配置：
-
-- 未运行时显示“开始生成日志”；
-- 运行时显示“关闭生成日志”；
-- 显示当前状态、开始时间和日志目录；
-- Starting、Stopping 期间按钮禁用，防止重复启动或重复停止；
-- 启动失败必须在界面显示可理解的错误，不能静默退化为“看起来正在记录”；
-- 应用正常退出时必须走有界停止流程；异常退出留下未完成标记，不能伪装成完整日志。
-
-进程内只允许一个活动诊断 session。生命周期固定为：
-
-```text
-Stopped -> Starting -> Running -> Stopping -> Stopped
-                  \-> Failed <-/
-```
-
-唯一 `DiagnosticSessionManager` 持有当前状态、session generation、目录、provider 状态和停止收束。前端只读取该状态并发送 start/stop 命令，不复制维护另一份运行事实。
-
-日志根目录固定为当前用户家目录：
-
-```text
-~/.yumedisk/log/
-```
-
-每次开始生成日志时创建独立时间目录，例如：
-
-```text
-~/.yumedisk/log/20260803-225742-<session-id>/
-```
-
-目录名同时包含本地时间和不会重复的 session ID。目录创建、路径规范化、权限和容量检查统一由后端完成，前端不得自行拼接真实路径。
-
-### 1.3 动态启停必须覆盖既有运行对象
-
-点击开始时，已经存在的磁盘、网络连接、缓存、后台 worker 和业务对象不能被要求重建。记录器需要提供进程级 `DiagnosticHub`：
-
-- 未启用时，调用入口只进行极低成本的 disabled 判断；
-- 开始时原子切换到新的活动 session；
-- 已经持有 recorder 的对象自动写入当前 session，不绑定对象创建时的环境变量或日志目录；
-- 停止时先阻止新事件进入，再等待已经取得当前 session 引用的短临界记录完成，最后排空并关闭文件；
-- 每条事件携带 session generation，禁止停止后的迟到事件污染下一次 session。
-
-不得继续采用“组件构造时读取环境变量，未启用就永久 disabled”的模型。
-
-### 1.4 WinAPI 观测组件的交付和加载方式
-
-WinAPI observer 保持独立 DLL 模块边界，产物名固定为 `yddr-winapi.dll`。DLL 不向其他进程注入，通过宿主进程自身调用 `LoadLibraryW` 加载，并通过固定、版本化的 C ABI 完成 initialize、start session、stop session、query status 和 shutdown。
-
-`rust-cli` 第一轮联调使用开发期旁置加载：
-
-- `rust-cli.exe` 与 `yddr-winapi.dll` 直接放入 `vm_win11` 上同一个测试目录；
-- `rust-cli` 开始诊断时检查自身可执行文件所在目录是否存在该 DLL；
-- DLL 存在时校验 ABI/版本后加载并启用 WinAPI provider；
-- DLL 不存在时仍允许启动 Rust 产品事件、资源采样和日志 store，但 manifest/status 必须明确记录 `winapi_provider=unavailable`，本次不产生 WinAPI 事件；
-- DLL 存在但损坏、ABI 不匹配或初始化失败时必须报告 provider failure，不能把它伪装成“文件不存在”的正常降级；
-- 该旁置能力只用于 `rust-cli` 开发联调，不要求把 DLL 编译成 `rust-cli` 资源。
-
-`tauri-client` 正式产品交付采用资源内嵌和自动加载：
-
-- DLL 作为 `tauri-client` 构建资源进入正式产物，DLL 与主程序版本固定配对；
-- 主实例启动时由 Tauri 后端解析唯一的 `~/.yumedisk/` 根目录，并将 DLL 固定部署为 `~/.yumedisk/yddr-winapi.dll`；
-- 启动时比较内嵌字节与目标文件的 SHA-256；文件缺失或 hash 不同时在同目录写临时文件并原子替换，hash 相同时直接加载且不重复写盘；
-- DLL 加载并完成 ABI 初始化后安装进程唯一的 `DiagnosticSessionManager`，默认日志根目录固定为 `~/.yumedisk/log/`；
-- 框架安装后 manager 必须保持 `Stopped`；只有用户从设置页执行“开始生成日志”后才启动 provider、创建 session 和写入诊断日志；
-- DLL 使用静态 MSVC runtime，用户不需要额外安装运行库；
-- stop 只停止记录、等待 hook 调用退出并排空事件，不在进程运行中冒险 `FreeLibrary`；后续 start 复用已经加载的同版本 DLL；
-- `tauri-client` 正常产品路径只有“内置资源 + 自动加载”一条；不会在用户目录旁搜索可替换 DLL；
-- 外置 launcher 只保留在历史归档中，不作为兼容入口并存。
-
-Windows 原生不支持直接对普通 DLL 字节执行 `LoadLibraryW`。本轮不实现自定义 PE manual mapper；资源 DLL 必须先安全释放到私有目录再加载，避免为了“纯内存加载”引入新的高风险装载器。
-
-### 1.5 WinAPI 覆盖口径
-
-“完整 WinAPI 观测”指产品用户态模块跨入 Windows 系统边界时，能够覆盖当前诊断领域并对未覆盖项给出可审计清单；不把“盲目 hook Windows 所有导出函数”当成可验证目标。
-
-首版正式覆盖域至少包括：
-
-- Winsock 建连、收发、poll/readiness、overlapped 提交、完成、取消、错误获取和关闭；
-- Win32/NT 文件读取、写入、创建、打开、关闭、等待、取消和完成；
-- `DeviceIoControl`、`NtDeviceIoControlFile` 及其 pending/completion 链；
-- thread/process 创建、退出、等待、睡眠、事件、互斥、信号量和 timer；
-- DLL 加载、动态符号解析、异常和进程终止；
-- virtual alloc/free/protect、file mapping、map/unmap view 和可稳定观测的 heap 摘要边界；
-- QPC、FILETIME 等用于时间校准的系统时钟入口。
-
-对每个被 hook 的 API 必须有显式签名和返回语义，不能用一个不理解调用约定和参数布局的通用 trampoline 猜测。构建或测试阶段应生成产品模块 WinAPI import 覆盖报告，至少列出：
-
-- 当前导入的 Windows API；
-- 已观测 API 及所属 provider；
-- 明确排除 API和原因；
-- 通过 `GetProcAddress` / `LdrGetProcedureAddress` 动态取得、需要运行时跟踪的 API；
-- 新版本相对上一版本新增但尚未分类的系统入口。
-
-以后程序逻辑变化或引入新的 Windows API 时，覆盖报告必须直接暴露缺口；增加支持只需要在对应原生 provider 中增加签名、事件字段和测试。
-
-### 1.6 事件、时钟和关联模型
-
-所有 provider 共用一个版本化事件 envelope，至少包含：
-
-- schema version、provider ID、event kind 和 sequence；
-- diagnostic session ID、incident ID 和 session generation；
-- process ID、系统 thread ID、可选产品线程名；
-- QPC/单调时间戳、必要时的开始和结束时间；
-- operation ID、request ID、frame ID、session ID、SCSI request ID 等可选关联字段；
-- result、raw OS error、状态码、请求/完成字节和 provider 固定 payload；
-- 可选 stack ID、module generation 和 snapshot ID。
-
-本机事件排序以 QPC/单调时钟为准；session 启动时记录 QPC 与 UTC FILETIME 的同点采样，用于日志目录、跨文件和人工时间对齐。不能使用会回拨的 wall clock 直接计算业务耗时。
-
-异步工作必须显式传播 operation/correlation ID。线程 ID 只能说明“当时在哪个线程执行”，不能代替跨线程 request、queue、completion 和 callback 的因果关系。
-
-### 1.7 调用栈、线程和内存变化
-
-调用栈至少分为三类：
-
-1. WinAPI hook 返回错误、调用过慢或位于事故窗口时，捕获当前用户态原始调用栈；
-2. 产品运行时的关键错误决策、状态转换和长尾 span 捕获调用栈；
-3. 低频线程/执行采样补充“不经过已 hook API 的 CPU 运行路径”，具体实现必须先验证不会通过长时间 suspend 业务线程制造新的故障。
-
-热路径只保存原始地址或去重后的 stack ID。模块枚举、PDB 查找、符号化和文本格式化全部在日志线程或离线分析阶段进行。没有 PDB 时仍须保留 module、RVA 和原始地址，不能因为符号缺失丢弃栈。
-
-内存观测至少包括：
-
-- 周期性 process working set、private bytes、commit、virtual size、page fault、handle count、thread count 和 process I/O counters；
-- virtual alloc/free、mapping 和保护属性变化；
-- recorder 自身 ring、writer buffer、日志文件和 dropped event 指标；
-- 可控开销的 heap 摘要或分配采样接口；
-- 事故窗口或手动停止时可请求的增强 snapshot。
-
-首版不默认对每一次 heap allocation 抓完整调用栈，也不默认生成 full-memory dump。高频分配 hook 极易递归进入记录器并显著改变程序时序；完整 allocation trace、heap diff 和 dump 应建立在统一 provider/snapshot 接口上，经过开销验收后再启用。
-
-### 1.8 记录热路径和文件格式
-
-记录器对被观测程序的影响必须有结构性约束：
-
-- hook 和产品 event 热路径不执行文件 I/O、PDB 符号化、压缩或字符串格式化；
-- 不在 hook 内持有可能与业务、loader、heap 或日志线程互锁的普通 mutex；
-- hook 进入后先保存并在返回前恢复 `GetLastError` / `WSAGetLastError` 契约；
-- 使用 thread-local reentry guard，禁止记录器调用 Windows API 时递归记录自身；
-- 事件进入固定容量、有界、非阻塞 ring；容量耗尽记录 dropped counter，不能等待日志磁盘；
-- control、error、incident 与高频普通事件至少分开预算，普通事件洪峰不能覆盖事故边界；
-- stack、module、string 等重复数据通过 ID 字典去重；
-- 文件按大小轮换，并设置单 session 总容量上限；达到上限时必须记录明确状态并优先保留事故窗口，不能无限占满用户磁盘。
-
-日志采用可恢复的 append-only 二进制 chunk 作为事实源，停止后生成便于人工查看的摘要。进程异常退出时，分析器能够读取最后一个完整 chunk，不能因为尾部半写导致整个 session 无法解析。
-
-建议的当前目录内容为：
-
-```text
-manifest.json
-events-0001.bin
-events-0002.bin
-dictionary.bin
-summary.txt
-complete.marker
-```
-
-`manifest.json` 记录应用、Rust crate、AppKernel、KMDF/SCSI 版本，操作系统、架构、进程、session、schema、启用 provider、时间校准、日志容量和隐私策略。`complete.marker` 只能在所有 provider 停止且日志线程完成最终 flush 后创建。
-
-### 1.9 事故和 Drop Debug
-
-完整记录 session 与事故窗口不是两套日志系统。统一 recorder 应支持：
-
-- session 持续记录紧凑事件和周期指标；
-- recorder 保留有界近期现场，事故触发时标记 incident 并提升后续窗口记录密度；
-- transport 断开、session invalid、watchdog/drop、未处理异常和显式错误决策可以触发 incident；
-- incident 请求各模块通过统一 snapshot 接口提交队列深度、在途请求、连接状态、缓存状态和计时器状态；
-- snapshot 回调不得执行无界等待或在共享业务锁内做文件 I/O；
-- 同一事故的 WinAPI、应用 trace、资源指标和 snapshot 使用同一个 incident ID；
-- stop 时仍生成一次最终状态快照，便于在未掉盘场景验证记录完整性。
-
-以后新增某模块的 drop debug 时，只实现该模块的 snapshot 数据和触发条件，不新建专用日志线程、专用目录和另一套格式。
-
-### 1.10 隐私、安全和范围边界
-
-- 不记录领盘码、认证 secret、密钥、文件内容、网络 payload 或用户写入数据；默认只记录长度、offset、状态和经过审查的标识。
-- 文件路径、服务器地址、用户名等可能敏感的字符串必须有统一脱敏或 hash 规则，不能由各 provider 自行决定。
-- `tauri-client` 的资源 DLL 只从当前可执行文件内置字节释放，加载前验证版本、hash 和目标路径；不在正式产品目录搜索用户可替换的同名 DLL。
-- `rust-cli` 开发联调只检查自身目录下明确命名的 `yddr-winapi.dll`，并验证 ABI/版本；该旁置路径不进入 `tauri-client` 产品流程。
-- 日志目录使用当前用户权限，不自动上传、不自动共享。
-- 本轮不实现断点、单步、寄存器修改、进程内存修改或任意进程注入。
-- 本轮不改 KMDF/SCSI 驱动。若未来出现只能在内核层区分的问题，再单独设计 WPP/ETW/上报方案，不在当前框架里预留一套虚假驱动接口。
-- 本轮不自动控制远端 server trace。服务端现场仍由服务端独立记录，后续如需端到端对齐，只复用 correlation 和时间语义。
-
-### 1.11 完成判定
-
-本 TODO 完成必须同时满足：
-
-- 普通用户只通过设置界面即可开始、停止并找到一次完整日志 session；
-- 正式安装/分发只需要 `tauri-client` 产物，不需要附带脚本、launcher 或手工 DLL 注入步骤；
-- `rust-cli` 能通过同目录可选 `yddr-winapi.dll` 先完成诊断核心、API 观测和日志完整性验收，DLL 缺失时仍能明确运行非 WinAPI providers；
-- 开始记录时无需重新挂载磁盘、重建连接或重启程序；
-- 未增加业务专用事件时，仍能看到 WinAPI、调用栈、线程、模块、内存和事故前后时间线；
-- 增加少量业务 event/snapshot 后，可以把 SCSI/应用请求、缓存、network-core frame、WinAPI 和错误决策关联到同一 operation/incident；
-- disabled、running、stopping、异常退出、ring 满、日志容量满和 DLL 初始化失败都有明确状态和回归测试；
-- 记录器不会改变被 hook API 的返回值、last-error、pending/completion 或关闭语义；
-- 997 用户机联测无论是否再次掉盘，都能完成日志完整性验收；如再次掉盘，日志能够还原系统调用返回、应用层后续决策和最终掉盘路径；
-- 正式文档、构建说明、日志格式和用户操作说明与实现一致。
+- 完成记录器验收后，删除 `tauri-client` 业务路径中为本轮调查临时加入的产品观测插点和依赖。
+- 保留内嵌 YDDR DLL部署/复用、进程与 WinAPI provider、设置页“开始生成日志/关闭生成日志”、状态查询和有界退出收束。
+- `rust-cli` 继续保留完整产品观测能力，作为后续明确问题的开发联调宿主。
 
 ## 2. 当前现状
 
-### 2.1 当前主线
+### 2.1 已成立的记录器基线
 
-- `master` 当前位于 readiness/nonblocking/TLS I/O pump 收束后的实现，业务连接阶段已经不再使用 `10ms SO_RCVTIMEO` 轮询，也不再先处理发送队列再读取 socket。
-- 当前主线没有恢复旧 trace、drop-debug、外置 launcher 或旧 transport 诊断分支；`rust-cli` 使用可选旁置 DLL联调，`tauri-client` 使用内嵌资源和 `~/.yumedisk/yddr-winapi.dll` 唯一正式装配路径。
-- 历史诊断代码保存在远端 `archive/trace-debug-dll-20260803` 分支，没有丢失，但不属于当前生产主线。
+- `windows/yddr` 已有统一 session manager、recorder、collector/store、ProcessObserver、WinAPI observer、stack/module 映射、incident coordinator、snapshot registry 和离线解析工具。
+- `rust-cli` 可选加载同目录 `yddr-winapi.dll`；`tauri-client` 从资源部署到 `~/.yumedisk/yddr-winapi.dll`，相同 SHA-256 直接复用，并通过设置页动态 start/stop。
+- 普通快速 wait/sync 已有固定桶聚合、每 1024 次明细采样和 scanner/stop flush；provider 停止顺序、finalization buffer 和 final reserve 已有自动化覆盖。
+- Mio AFD poll 已使用 `IO_STATUS_BLOCK*` 主键、`ApcContext` completion key 和取消意图关联同一 operation。已关联的 AFD 正常取消带 `EXPECTED`，不再触发 incident；其他同码错误不受影响。
 
-### 2.2 已有可复用经验
+### 2.2 目标用户机证据
 
-归档版本已经验证过以下能力和经验：
+- 最新用户机 session 正常运行且未掉盘，心跳约每秒一次，最大间隔约 `1.0201s`；数据 slot 存在秒级长尾，但没有阻塞 AppKernel 心跳线程。
+- 该 session 在约 134 秒内产生约 222 万个落盘事件并耗尽 512 MiB 普通容量，之后约 1203 万个事件被拒绝，说明当前记录强度本身足以产生明显探针效应。
+- 误报 AFD incident 已收束，但即使去掉五秒事故窗口放大，正常 readiness 周期中的 AFD poll submit、cancel、IOCP completion、`recv/WSAGetLastError` 等仍可能在长时间压力下持续放大。
 
-- Rust trace 使用独立线程、固定容量 control/data ring、单调时间、operation/frame/request/session ID 和 dropped counter；
-- drop-debug 能在连接收束时输出队列、在途请求、计时器和 transport 状态；
-- Rust diagnostic 能建立 incident、记录系统错误、应用调用栈和事故后的应用层动作；
-- 外置 WinAPI DLL 已覆盖 Winsock、Win32/NT 文件和设备 I/O、overlapped completion、pending、wait、last-error、模块栈和事故窗口；
-- DLL hook 已验证真实 `WSARecv -> 997 -> completion` 与 `NtReadFile -> STATUS_PENDING -> wait -> IO_STATUS_BLOCK` 链；
-- 约 `400MB` 的 WinAPI 日志已经证明全量文本化和高频栈记录会快速放大体积，后续必须采用二进制、去重、分片和分级增强。
+### 2.3 尚未收束的结构缺口
 
-这些代码只能作为能力来源和测试参考，不能整块 cherry-pick 回当前 transport：归档实现建立在旧 I/O 结构上，直接恢复会重新引入已经删除的诊断路径和冲突。
-
-### 2.3 现有方案的结构缺口
-
-- `windows/yddr` 已具备基础 schema、动态 session 生命周期、有界 recorder/collector、可恢复 store、统一产品运行时接口、进程观测 provider，以及模块化 `yddr-winapi.dll` 的宿主加载/provider 闭环；旧环境变量、外置 launcher 和各组件独立 controller 均未恢复到主线。
-- WinAPI observer 已按 network、file/device、wait/sync、thread/process、module/exception、memory/time 和 error 域拆分；主程序及同目录产品 DLL 的普通/ordinal import、`GetProcAddress` / `LdrGetProcedureAddress` 动态解析均进入固定容量 coverage registry，当前 Release/Debug 产品构建为 `0 unknown / 0 failed`。
-- WinAPI coverage 已作为版本化事件和字典进入统一 session，并提供离线报告；停止阶段 coverage 使用独立 finalization buffer 接纳，再由 collector 通过独立 final reserve 写入，普通事件达到 session 容量、critical 队列满或普通 recorder 已关闭后仍能完整收束。997 pending、996 incomplete、10035 WouldBlock 和仅处于 incident 上下文的事件不会挤占 critical 队列。
-- `ProcessObserver` 已用唯一低频线程采集 working set、private/commit、虚拟地址分类、handle/thread/heap、进程 I/O、recorder 队列/落盘/丢弃量和协作式 allocation counters；只在变化、heartbeat、initial/final 边界写事件，停止可由条件变量立即唤醒并在 deadline 超时后保留 worker 供重试。
-- 产品事件与 WinAPI 事件已共用 session 级 stack/string/module ID 空间；非零结果、incident、abandoned/慢 span 和显式事件可记录调用栈。首版明确采用 `EVENT_STACKS_ONLY`，不使用 `SuspendThread`、PSS 或默认 ETW 去周期暂停业务线程。
-- 模块记录已包含 load/unload、base/size、路径 hash、build ID 和 PDB GUID/age，且不泄露完整路径；离线 `StackReport` 可合并周期模块身份与 WinAPI 即时模块事件，正确处理 unload/base reuse，将 raw frame 映射到 module/RVA，并允许按身份注入符号解析器。
-- 当前已经建立进程唯一 incident coordinator。产品错误、非预期慢调用、WinAPI 真实失败、transport/session 失效、cache failure 和 drop 决策共用一个 5 秒事故窗口与主 incident ID；窗口内触发只做 join，结束时写事件计数、snapshot 结果和 close reason summary。
-- incident worker 已异步完成事故开始、事故结束和 session final snapshot；snapshot registry 使用 RAII registration，回调只允许有界 `try_lock` 与数字转换，锁竞争、失败、超预算和落盘拒绝均有明确状态。停止阶段通过 final reserve 保留事故收束，不依赖普通事件剩余容量。
-- BackendRust、network-core 和 cache 已分别公开中立的弱引用数字快照，不反向依赖 YDDR。现场覆盖 AppKernel/Backend 队列、网络 pending/heartbeat/三级发送队列/当前 frame/TLS I/O pump、DiskSession 生命周期，以及 cache dirty/temp/pre-write/job age/heavy-I/O；不记录地址、disk ID、路径、payload、领盘码或 secret。
-- `rust-cli` 已完成 snapshot 注册和 transport/session/cache/drop/AppKernel 故障入口适配；transport 在状态销毁前提交 inline 快照，产品触发可加入 WinAPI 已开启的同一 incident。进程退出顺序固定为先完成 YDDR final snapshot，再销毁 `CliHost` 中的 Backend/network/cache 对象。
-- `session-inspect` 已能汇总唯一 incident ID、产品/WinAPI 触发、summary、snapshot source/kind/phase 与 unavailable/failed/budget 状态；`vm_win11` 的容量、正常挂载、空闲断连和读负载断连 session 均已验证 complete、snapshot 无丢弃且 stop 不死锁。
-- 普通快速 wait/sync、select、overlapped/IOCP wait 已使用固定桶聚合；错误、pending/completion、250ms 长尾、显式栈和 incident 窗口保留明细，每 1024 次保留样本，stop 会在 hook 排空后 flush 残余聚合。固定 4KiB 网络/文件微基准已完成 disabled/enabled 五轮对比，所有运行均无 recorder/native dropped。
-- `windows/yddr/product` 已成为 `rust-cli` 与 `tauri-client` 共用的产品适配层，统一承接 Backend、network-core、cache、mount 快照，以及 operation/request 关联、网络/缓存 I/O、transport/session 故障和 drop decision 语义；宿主不再复制 snapshot 实现。
-- `tauri-client` 已在应用启动、重扫、连接获取、认证/open/describe/close session、挂载/拔出、网络与缓存 I/O、transport 断连、远端异常关闭、AppKernel broken 和最终介质失效边界接入产品观测。高频请求携带 operation/request/session 关联和耗时，故障路径进入统一 incident 与现场快照。
-- `tauri-client` 使用进程唯一诊断 runtime 持有 manager、日志根目录和 snapshot registration；snapshot 只持弱引用并使用有界 `try_lock`，应用退出执行有界 shutdown。manager 的 `cleanup_required` 明确区分可直接重启的 Failed 状态和仍需清理的 Failed 状态；产品 stop 对后者自动执行一次有界 cleanup retry。
-- 后端已提供 `query_diagnostic_status`、`start_diagnostics` 和 `stop_diagnostics` 三个命令；设置页已有“诊断”Tab，状态、开始时间、实际目录、可执行动作和失败恢复均以 manager 返回快照为唯一事实源。
-- `vm_win11` 已用最终 Release 产物再次验证 `rust-cli + yddr-winapi.dll` 同目录装配、Tauri 内嵌 DLL替换与同 hash 复用、动态 start/stop、完整 session、聚合统计、栈映射和 coverage。Tauri 最终 coverage 为 `420 total / 43 hooked / 377 excluded / 0 unknown / 0 failed`，Rust CLI 为 `198 / 42 / 156 / 0 / 0`，两侧均无 dropped 或残留进程。
-- 3.5 只剩目标用户机 997 联测这一项外部验收；3.6 的用户操作、构建发布、日志格式、隐私边界和内部分析文档已经完成。3.7 尚未执行，当前 Tauri 业务观测插点仍完整保留。
-
-### 2.4 997 验收基线
-
-- 用户机曾在旧版本抓到 Windows 997，并且现有 DLL 能识别 overlapped pending、completion 和应用后续错误获取。
-- 当前 readiness/nonblocking 改造可能已经消除原触发条件，后续不能把“必须再次掉盘”作为记录器通过条件。
-- 若用户机不再掉盘，仍可通过正常磁盘读写、网络 I/O 和开始/停止流程检查 API 覆盖、调用栈、内存采样、correlation、事故/最终 snapshot、文件收束和 dropped counter。
-- 若再次掉盘，则使用同一份日志检查是否仍存在 997、其他 WinAPI 错误、应用错误映射、session invalid、watchdog 或新的长尾路径。
-
-### 2.5 当前明确不做
-
-- 不在本轮给 KMDF/SCSI 增加 trace、调试协议或日志上报；
-- 不恢复旧环境变量/位置参数日志目录作为并行生产入口；`rust-cli` 保持面向联调的诊断 start/status/stop 命令，并统一使用 `~/.yumedisk/log`；
-- 不保留“外置 launcher 模式”和“内置设置模式”两套正式产品流程；
-- 不先做自动上传、日志中心、远程控制或动态插件系统；
-- 不为尚未出现的问题提前 hook 每一种 Windows 子系统或默认开启完整 heap allocation trace。
+- 高频 readiness 事件目前跨多个 API分别记录；pending/completion/native status 默认禁止聚合，部分正常 WouldBlock/错误查询仍会抓栈，尚未形成一次 readiness 周期的有界观测口径。
+- 普通容量写满后，normal 和 critical 事件都会被容量闸口拒绝；现有 final reserve 只保护 stop/finalization，无法证明晚发生真实 incident 一定可落盘。
+- `DeviceIoControl/NtDeviceIoControlFile` 已记录控制码和长度，但尚未安全解析 `IOCTL_YUMEDISK_APP_COMMAND` 输入头中的命令号，无法直接区分 heartbeat、PostReadSlot、PostWriteSlot 和 PostEventSlot。
+- 当前 `tauri-client` 仍保留本轮调查专用的 connection/session/I/O/cache/transport/drop/AppKernel 产品插点和 `yddr-product` 依赖，尚未执行最终生产代码清理。
 
 ## 3. 工作内容
 
-本节按开发顺序排列。完成一项后按工作流归档到当日 `docs/progress`，并从当前 TODO 中删除已完成内容；首项始终代表当前优先工作。
+### 3.5.1 治理 readiness 与正常 WinAPI 事件洪水
 
-### 3.5 目标用户机 997 最终联测
+1. 以一次正常 readiness 生命周期为单位统计实际事件来源，明确 AFD poll submit、取消、IOCP completion、`recv/send` WouldBlock 和错误查询之间的关联边界。
+2. 扩展现有固定容量聚合器，按 API、结果类别、必要控制码和预期状态建立有界桶；正常高频事件进入聚合并周期输出精确 count、总耗时、最大耗时和样本，真实错误、未知状态和非预期长尾保留明细。
+3. 收紧抓栈条件：pending、WouldBlock、incomplete、已关联取消和普通错误查询不因返回形式看似失败而强制抓栈；只有真实故障、显式请求、非预期长尾和有效 incident 窗口抓栈。
+4. 保证 hook 热路径不分配堆内存、不执行日志 I/O、不等待无界锁；聚合锁竞争时使用明确的有界退化策略并计数，不把竞争放大成全量日志。
+5. 新增真实 Mio loopback 和 readiness 压力测试，验证计数守恒、样本有界、真实错误不被聚合、stop 后残余桶全部 flush，且事件量不随调用次数线性无界增长。
 
-自动化、开销、构建产物和 `vm_win11` 前置验收已经归档。目标用户机必须使用同一份最终 Release EXE：大小 `15,972,352` bytes，SHA-256 为 `D237CB7E7B2E47B0B2A7FC03CCD974105FD17188B9C7BE9D52AE1F699732B0C0`；不得复用旧诊断包或旧 Tauri 产物。
+验收：修复后的同类压力不再由正常 readiness 产生持续抓栈和五秒明细洪水；自动化可证明正常链有界、错误链完整、hook 语义不变。
 
-联测只要求用户在设置页执行“开始生成日志 -> 正常使用并尝试复现 -> 关闭生成日志”，随后回传完整 session 目录，不安装 WinDbg、不运行脚本，也不手工替换 DLL：
+### 3.5.2 建立独立 incident 容量留存
 
-1. **没有再次掉盘**：验证 session 完整、WinAPI coverage、调用栈、内存变化、correlation、最终 snapshot、dropped counter 和 stop 收束全部到位。
-2. **再次掉盘**：在上述完整性成立的前提下，进一步分析 997 或其他错误从系统返回、应用层处理、session/transport 决策到最终掉盘的完整链路。
+1. 在 collector/store 的唯一容量闸口增加独立 incident reserve，明确普通区、incident 区和 finalization 区的用途、上限和拒绝顺序。
+2. 只有带有效 incident ID 的 start、关键事故事件、snapshot 和 summary 可使用 incident reserve；普通 critical 事件不能借优先级占用该空间。
+3. 普通容量耗尽后继续记录一次完整事故链，同时保持总磁盘占用严格有界；incident reserve 自身耗尽时记录唯一、可解析的容量状态。
+4. 增加“先写满普通区，再触发事故”的确定性测试，覆盖事件、dictionary、snapshot、summary、manifest 统计和 complete marker。
 
-在收到并解析目标用户机 session 前，3.5 不标记完成，也不提前执行 3.7；用户机结果不要求必须复现掉盘，但必须能证明当前 recorder 在真实目标环境中完整工作。
+验收：晚发生事故不再因普通日志先写满而完全失去现场，final stop 空间也不会被事故流量挤占。
+
+### 3.5.3 补充 YumeDisk DeviceIoControl 命令观测
+
+1. 在 DeviceIoControl 观测边界识别 `0x222402`，使用 SEH 保护的定长读取检查输入长度并提取 `YUMEDISK_HEADER.Command`。
+2. 为 heartbeat=`6`、PostReadSlot=`20`、PostWriteSlot=`21`、PostEventSlot=`27` 保留原始命令号，不复制业务协议状态机，也不解析或记录后续 payload。
+3. 让 Win32 submission、native submission、completion 和 wait correlation 能携带同一命令语义；未知命令仍可按数字离线分析。
+4. 用合法头、短缓冲区、不可读指针、未知命令、同步完成和 pending completion 覆盖安全性与关联测试。
+
+验收：日志可直接区分心跳和数据 slot 命令，诊断读取在所有边界下均不影响原 API 行为。
+
+### 3.5.4 完整回归与长时间验收
+
+1. 运行 YDDR Rust 全量测试、原生 Debug/Release 构建与 CTest、无豁免 Clippy、格式和 ABI/coverage 检查。
+2. 在 `rust-cli` 先执行 disabled/enabled 对照和至少 20 至 30 分钟的 readiness、网络与文件混合压力，统计事件速率、抓栈量、日志增长、CPU/内存和 dropped 状态。
+3. 在 `vm_win11` 验证旁置 DLL加载、Tauri 内嵌 DLL替换与同 hash 复用、设置页 start/stop、session complete、coverage `unknown=0/failed=0` 和进程无残留。
+4. 更新离线分析文档、日志字段说明、容量边界和开销基线；确认用户拿到单一正确 Release 产物。
+
+验收：长时间压力下日志不提前写满、真实 incident 有容量、停止可恢复、所有 provider 和文件完整收束，且没有新增业务掉盘或明显探针效应。
 
 ### 3.7 清理 tauri-client 生产业务观测插点
 
-3.5/3.6 完成并保留所需验收证据后，去掉 `tauri-client` 生产业务代码中为本次调查临时加入的产品观测逻辑，使主程序保持干净：
+1. 删除 Tauri 业务路径中的 application/connection/session/I/O/cache/transport/drop/AppKernel event、span、incident、inline snapshot 和业务 snapshot registration。
+2. 删除 Tauri 对 `yddr-product` 的生产依赖及仅为插点引入的字段、锁和适配；`windows/yddr/product` 保留给 `rust-cli`。
+3. 保留 YDDR 资源 DLL构建、SHA-256 部署/复用、ABI 初始化、Process/WinAPI provider、manager、设置页动态 start/stop、状态查询和退出 shutdown。
+4. 通过源码依赖审计、事件解码、Tauri Release 构建和 VM 启停验证，确认生产 session 只包含框架/provider 和设置启停生命周期记录，挂载、读写、重扫和断连行为不变。
 
-- 删除 Tauri 业务路径中的 application/connection/session/I/O/cache/transport/drop/AppKernel 事件、span、incident、inline snapshot 和业务 snapshot registration；
-- 删除 Tauri 对 `yddr-product` 的生产依赖，以及仅为这些插点引入的适配、字段和锁结构；`windows/yddr/product` 继续保留给 `rust-cli` 和后续需要明确观测的宿主，不回收到 Tauri 内部；
-- 保留 YDDR DLL 资源构建、SHA-256 部署/复用、ABI 初始化、manager 安装、Process/WinAPI provider 能力和设置页动态 start/stop；
-- 保留设置页“开始生成日志”和“关闭生成日志”对应的诊断 session lifecycle 记录，除此之外 Tauri 不主动写产品业务事件；
-- 保留设置页状态、session 文件收束、退出 shutdown 和 YDDR 核心测试，不把清理误做成删除诊断框架；
-- 通过源码依赖审计、事件解码验收和 Release 构建确认生产 Tauri session 中只有框架/provider 事件及设置启停记录，且挂载、读写、重扫、断连行为与清理前一致。
-
-验收：`tauri-client` 主程序不再包含本次调查专属业务观测插点；只保留 YDDR 装载、设置控制和 start/stop 生命周期记录，`rust-cli` 的完整诊断能力与历史验收证据不受影响。
+验收：`tauri-client` 主程序不再包含本次调查专属业务观测逻辑，但普通用户仍可在设置页生成完整 YDDR 框架日志。
 
 ## 4. 开发原则约束
 
-本节对应 [开发原则](../development/development-principles.md)、[运行时结构约定](../development/runtime-structure.md) 和 [工作流](../development/workflow.md)。
+### 4.1 极简核心与删除优先
 
-### 4.1 极简核心原则
+- 每一步只收束一个真实缺口：先事件洪水，再事故容量，再设备命令，最后整体验收和 Tauri 插点清理。
+- 复用现有 pending table、聚合器、recorder、collector、store 和 schema，不建立第二套 readiness logger、incident writer 或专用日志格式。
+- 旧的全量抓栈/全量明细行为一旦被有界模型替代就直接删除，不保留 profile 开关或兼容双轨。
 
-- 首轮只提供一个“开始/关闭生成日志”模式，不提前设计用户可配置 provider、动态插件、远程上传和多套 profile。
-- 最小闭环是 session manager、统一事件、一个 collector、一个 store、基础产品事件、内置 WinAPI provider、资源指标和设置入口。
-- stack、memory、incident 都接入同一事件与文件主链，不分别再造日志系统。
-- UI 直接复用 Element Plus 和现有设置页样式，不创建自定义组件体系。
+### 4.2 单一真实来源与边界闸口
 
-### 4.2 激进更新和删除优先
+- pending table 是异步 operation 主键、completion key、取消意图和 correlation 的唯一状态源。
+- native observer 是系统返回值是否属于预期异步状态的唯一判定点；Rust bridge 只消费明确 flags，不重新猜测系统调用语义。
+- collector/store 是普通、incident、finalization 容量的唯一决策点；provider 和 hook 不自行判断磁盘剩余量。
+- DeviceIoControl 输入只在 hook 边界做一次安全、定长、隐私审查后的解析，内部模块不重复读取用户缓冲区。
 
-- 当前主线只保留新的动态 session 模型，不恢复旧环境变量、命令行 log dir、每组件 controller 和外置 launcher 生产路径。
-- 归档代码只提取已经验证的最小能力，不能通过兼容桥把旧 transport/trace 整体接回。
-- recorder core、schema 和 DLL ABI 只有一套；`rust-cli` 同目录 DLL是开发联调装配，`tauri-client` 资源 DLL是唯一正式产品装配，不演化为两套 observer 实现。
-- 不再并行实现“原生代码静态链接进 EXE”和“资源 DLL”两种正式方案；当前 observer 模块边界固定为 DLL。
-- 发现 hook 或 writer 旧结构妨碍低侵入时直接重写，不在 3583 行单文件外继续叠 helper。
+### 4.3 运行时与低侵入约束
 
-### 4.3 单一真实来源原则
+- hook 内禁止堆分配、日志 I/O、PDB、普通阻塞锁、业务回调和无界循环；失败退化必须有界且可统计。
+- recorder/collector 的批量 drain、scanner 聚合 flush 和 stop 收束必须有明确 owner、唤醒、停止条件和 deadline。
+- 诊断队列满、文件失败、容量满、符号化失败和 provider 失败只改变诊断状态，不传播为业务 I/O 错误。
+- 不通过 sleep 碰运气验证竞态；取消/完成、容量耗尽和 stop 竞争使用真实 API配合 barrier、事件或可控 workload。
 
-- `DiagnosticSessionManager` 是 Running/Stopped、目录、generation 和 provider 生命周期唯一状态源。
-- `DiagnosticHub` 是活动 recorder sink 的唯一入口；业务组件不各自保存 enabled 和路径真状态。
-- event schema、provider ID、API ID、stack/module ID 和隐私分类各有唯一 registry。
-- incident coordinator 是 incident ID 和增强窗口的唯一决策点。
-- collector/store 是日志分片、容量、flush、complete marker 和 dropped 汇总的唯一 owner。
+### 4.4 测试与文档跟随
 
-### 4.4 边界闸口原则
-
-- start 请求在后端一次性完成目录、空间、DLL、ABI、provider 和状态校验，核心运行时只接收合法 session。
-- WinAPI hook registry 是签名、参数、返回和错误语义唯一闸口；未知签名不安装 hook。
-- recorder admission 是事件大小、provider、generation 和容量的唯一闸口。
-- privacy policy 是字符串、路径、地址和标识能否落盘的唯一闸口，provider 不自行绕过。
-- 二进制 reader 在 schema/chunk 边界统一处理未知版本、尾部半写和损坏数据。
-
-### 4.5 结构重构和层次依赖
-
-- 诊断核心只能依赖基础系统能力，不能反向依赖 network-core、缓存或 Tauri UI。
-- 产品模块通过窄 recorder/snapshot 接口向下记录；诊断核心不得调用业务 handler 或控制业务状态。
-- Tauri 层只负责命令、资源 DLL 装配和 UI 状态展示，不持有事件队列与 writer 细节。
-- `rust-cli` 只负责 CLI 命令和可选旁置 DLL发现，不复制 `yddr` session、store 或 provider 状态。
-- C/C++ WinAPI observer 按 lifecycle、hooks、domains、pending、stack、ring 和 bridge 等最小组件目录组织，不继续使用职责混杂的大单文件。
-- 文件接近或超过 1000 行、共享前缀开始成组时立即按目录继续拆分，不靠前缀平铺模拟模块。
-- 本轮不设计动态第三方 provider 插件；“可扩展”只表示内部新增明确 provider/event 的成本低。
-
-### 4.6 运行时、锁和故障隔离
-
-- hook、recorder、collector、sampler 和 stop worker 各自有明确 owner、停止条件和唤醒路径。
-- 业务线程不等待日志线程；日志线程失败不能关闭磁盘、网络连接或改变业务错误。
-- hook 内禁止普通堆分配、日志 I/O、PDB、无界锁和可能递归的复杂 Windows 调用。
-- collector 批量 drain 的边界必须明确；stop 只等待有界收束，不能让应用退出永久卡住。
-- ring 溢出、文件失败、容量满和符号化失败都进入诊断状态，不传播成业务 I/O 错误。
-- 记录器不得吞掉、改写或重新解释原始系统错误。
-
-### 4.7 测试覆盖原则
-
-- 每个 hook 都要测试原始返回值、last-error、pending、completion、取消、递归和并发语义。
-- 重点覆盖 start/stop 与业务 I/O 并发、DLL 加载与模块加载并发、ring 满、磁盘慢、异常退出和 session generation 竞争。
-- 时序测试使用 barrier、事件和可控 probe，不以随机 sleep 作为唯一证明。
-- 既验证日志“记录到了什么”，也验证启用/关闭诊断没有改变被测程序结果。
-- 997 用户机联测是现实验收，不替代本机可重复的 API lab 和自动化测试。
-
-### 4.8 文档跟随实现原则
-
-- 本 TODO 只保留未完成工作；每完成一项立即归档，不追加历史流水账。
-- 正式文档只描述当前唯一产品路径，不把归档 DLL、旧环境变量和临时启动脚本写成仍受支持能力。
-- 日志 schema、目录、容量、隐私、DLL 资源和 UI 行为变化时必须同步文档。
-- 驱动诊断若未来成为真实需求，另开 TODO；不在本文提前保留无实现接口。
+- 每次修改 pending/completion、聚合、优先级、容量和 stop 行为，都同时验证原始 API 返回值、last-error、correlation、丢弃统计和文件收束。
+- 测试既证明正常高频链被压缩，也证明真实错误不会被采样或聚合掩盖。
+- 每完成一个子步骤，立即归档到当日 `docs/progress`，更新正式行为文档，检查 `.gitignore`，提交并按工作流单步停止。
+- 当前 TODO 只保留未完成内容，不回填实现过程或已完成历史。

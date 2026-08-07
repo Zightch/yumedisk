@@ -53,6 +53,64 @@ bool PendingTable::take(
     return false;
 }
 
+bool PendingTable::take_completion(
+    uint64_t generation,
+    uintptr_t completion_key,
+    PendingOperation* operation) noexcept {
+    if (completion_key == 0 || operation == nullptr) {
+        return false;
+    }
+    AcquireSRWLockExclusive(&lock_);
+    PendingOperation* selected = nullptr;
+    for (PendingOperation& entry : entries_) {
+        if (entry.generation == generation && entry.key == completion_key) {
+            selected = &entry;
+            break;
+        }
+    }
+    if (selected == nullptr) {
+        for (PendingOperation& entry : entries_) {
+            if (entry.generation == generation &&
+                entry.completion_key == completion_key) {
+                selected = &entry;
+                break;
+            }
+        }
+    }
+    if (selected != nullptr) {
+        *operation = *selected;
+        *selected = PendingOperation{};
+        depth_.fetch_sub(1, std::memory_order_relaxed);
+        ReleaseSRWLockExclusive(&lock_);
+        return true;
+    }
+    ReleaseSRWLockExclusive(&lock_);
+    return false;
+}
+
+bool PendingTable::mark_cancellation_requested(
+    uint64_t generation,
+    uintptr_t key,
+    uint16_t api,
+    uint32_t control_code,
+    PendingOperation* operation) noexcept {
+    if (key == 0 || operation == nullptr) {
+        return false;
+    }
+    AcquireSRWLockExclusive(&lock_);
+    for (PendingOperation& entry : entries_) {
+        if (entry.generation == generation && entry.key == key && entry.api == api &&
+            entry.control_code == control_code) {
+            entry.cancellation_requested = true;
+            *operation = entry;
+            ReleaseSRWLockExclusive(&lock_);
+            return true;
+        }
+    }
+    ReleaseSRWLockExclusive(&lock_);
+    return false;
+}
+
 bool PendingTable::take_wait(
     uint64_t generation,
     uintptr_t wait_object,

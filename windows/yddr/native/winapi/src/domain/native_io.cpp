@@ -9,6 +9,14 @@
 #include <cstdint>
 
 namespace yddr::winapi {
+namespace {
+
+constexpr NTSTATUS kStatusSuccess = static_cast<NTSTATUS>(0x00000000L);
+constexpr NTSTATUS kStatusNotFound = static_cast<NTSTATUS>(0xC0000225UL);
+constexpr uint32_t kAfdPollControlCode = 0x00012024;
+
+} // namespace
+
 using file_device::attach_completion;
 using file_device::finish_file_event;
 using file_device::kStatusNotImplemented;
@@ -139,7 +147,13 @@ BOOL WINAPI hook_get_overlapped_result(
             reinterpret_cast<uintptr_t>(overlapped),
             end);
     }
-    finish_file_event(observer, &event, last_error, wsa_error, result == FALSE && !incomplete);
+    finish_file_event(
+        observer,
+        &event,
+        last_error,
+        wsa_error,
+        result == FALSE && !incomplete &&
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_EXPECTED) == 0);
     return result;
 }
 
@@ -188,7 +202,12 @@ BOOL WINAPI hook_get_queued_completion_status(
             reinterpret_cast<uintptr_t>(completed),
             end);
     }
-    finish_file_event(observer, &event, last_error, wsa_error, failed);
+    finish_file_event(
+        observer,
+        &event,
+        last_error,
+        wsa_error,
+        failed && (event.flags & YDDR_WINAPI_EVENT_FLAG_EXPECTED) == 0);
     return result;
 }
 
@@ -267,7 +286,9 @@ BOOL WINAPI hook_get_queued_completion_status_ex(
                 end);
             event.last_error = last_error;
             event.wsa_error = wsa_error;
-            observer.submit(event, status < 0);
+            observer.submit(
+                event,
+                status < 0 && (event.flags & YDDR_WINAPI_EVENT_FLAG_EXPECTED) == 0);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         YddrWinApiEvent event = observer.make_event(
@@ -578,7 +599,8 @@ NTSTATUS NTAPI hook_nt_read_file(
     const int wsa_error = observer.real().wsa_get_last_error();
     const uint64_t end = observer.qpc_now();
     observe_native_submission(
-        observer, YDDR_WINAPI_API_NT_READ_FILE, begin, end, handle, event, io_status_block,
+        observer, YDDR_WINAPI_API_NT_READ_FILE, begin, end, handle, event, apc_context,
+        io_status_block,
         length, 0, read_offset(byte_offset), status, last_error, wsa_error);
     return status;
 }
@@ -608,7 +630,8 @@ NTSTATUS NTAPI hook_nt_write_file(
     const int wsa_error = observer.real().wsa_get_last_error();
     const uint64_t end = observer.qpc_now();
     observe_native_submission(
-        observer, YDDR_WINAPI_API_NT_WRITE_FILE, begin, end, handle, event, io_status_block,
+        observer, YDDR_WINAPI_API_NT_WRITE_FILE, begin, end, handle, event, apc_context,
+        io_status_block,
         length, 0, read_offset(byte_offset), status, last_error, wsa_error);
     return status;
 }
@@ -643,7 +666,8 @@ NTSTATUS NTAPI hook_nt_device_io_control_file(
     const uint64_t end = observer.qpc_now();
     observe_native_submission(
         observer, YDDR_WINAPI_API_NT_DEVICE_IO_CONTROL_FILE, begin, end, handle, event,
-        io_status_block, input_bytes, control_code, output_bytes, status, last_error, wsa_error);
+        apc_context, io_status_block, input_bytes, control_code, output_bytes, status, last_error,
+        wsa_error);
     return status;
 }
 
@@ -659,6 +683,13 @@ NTSTATUS NTAPI hook_nt_cancel_io_file_ex(
     if (!observer.try_enter_hook()) {
         return real(handle, request_to_cancel, io_status_block);
     }
+    PendingOperation operation{};
+    const bool linked_afd_poll = observer.pending().mark_cancellation_requested(
+        observer.generation(),
+        reinterpret_cast<uintptr_t>(request_to_cancel),
+        YDDR_WINAPI_API_NT_DEVICE_IO_CONTROL_FILE,
+        kAfdPollControlCode,
+        &operation);
     const uint64_t begin = observer.qpc_now();
     const NTSTATUS status = real(handle, request_to_cancel, io_status_block);
     const DWORD last_error = observer.real().get_last_error();
@@ -676,10 +707,24 @@ NTSTATUS NTAPI hook_nt_cancel_io_file_ex(
     event.raw_error = status;
     event.last_error = last_error;
     event.wsa_error = wsa_error;
+    if (linked_afd_poll) {
+        event.related_api = operation.api;
+        event.correlation_id = operation.correlation_id;
+        event.submitted_qpc = operation.submitted_qpc;
+        event.control_code = operation.control_code;
+        event.auxiliary = end >= operation.submitted_qpc
+            ? end - operation.submitted_qpc
+            : 0;
+        if (status == kStatusSuccess || status == kStatusNotFound) {
+            event.flags |= YDDR_WINAPI_EVENT_FLAG_EXPECTED;
+        }
+    }
     if (status < 0) {
         event.flags |= YDDR_WINAPI_EVENT_FLAG_FAILED;
     }
-    observer.submit(event, status < 0);
+    observer.submit(
+        event,
+        status < 0 && (event.flags & YDDR_WINAPI_EVENT_FLAG_EXPECTED) == 0);
     observer.leave_hook(last_error, wsa_error);
     return status;
 }

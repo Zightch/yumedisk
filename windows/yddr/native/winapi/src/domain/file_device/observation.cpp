@@ -8,6 +8,8 @@ namespace yddr::winapi::file_device {
 namespace {
 
 constexpr NTSTATUS kStatusPending = static_cast<NTSTATUS>(0x00000103L);
+constexpr NTSTATUS kStatusCancelled = static_cast<NTSTATUS>(0xC0000120UL);
+constexpr uint32_t kAfdPollControlCode = 0x00012024;
 
 struct IoStatusSnapshot {
     bool valid = false;
@@ -52,6 +54,7 @@ void add_pending(
     Observer& observer,
     YddrWinApiEvent* event,
     uintptr_t key,
+    uintptr_t completion_key,
     uintptr_t object,
     uintptr_t wait_object,
     uint16_t api,
@@ -64,6 +67,7 @@ void add_pending(
     PendingOperation operation{};
     operation.generation = observer.generation();
     operation.key = key;
+    operation.completion_key = completion_key;
     operation.object = object;
     operation.wait_object = wait_object;
     operation.api = api;
@@ -152,7 +156,7 @@ void attach_completion(
         return;
     }
     PendingOperation operation{};
-    if (!observer.pending().take(observer.generation(), key, &operation)) {
+    if (!observer.pending().take_completion(observer.generation(), key, &operation)) {
         return;
     }
     event->related_api = operation.api;
@@ -163,6 +167,15 @@ void attach_completion(
     event->auxiliary = completed_qpc >= operation.submitted_qpc
         ? completed_qpc - operation.submitted_qpc
         : 0;
+    const bool cancelled =
+        ((event->flags & YDDR_WINAPI_EVENT_FLAG_NATIVE_STATUS) != 0 &&
+            event->raw_error == kStatusCancelled) ||
+        event->raw_error == static_cast<int32_t>(ERROR_OPERATION_ABORTED);
+    if (operation.cancellation_requested &&
+        operation.api == YDDR_WINAPI_API_NT_DEVICE_IO_CONTROL_FILE &&
+        operation.control_code == kAfdPollControlCode && cancelled) {
+        event->flags |= YDDR_WINAPI_EVENT_FLAG_EXPECTED;
+    }
 }
 
 void finish_file_event(
@@ -215,6 +228,7 @@ void observe_win32_submission(
             observer,
             &event,
             reinterpret_cast<uintptr_t>(overlapped),
+            reinterpret_cast<uintptr_t>(overlapped),
             reinterpret_cast<uintptr_t>(handle),
             overlapped_wait_object(handle, overlapped),
             api,
@@ -232,6 +246,7 @@ void observe_native_submission(
     uint64_t end,
     HANDLE handle,
     HANDLE completion_event,
+    PVOID completion_context,
     PIO_STATUS_BLOCK io_status_block,
     ULONG length,
     uint32_t control_code,
@@ -267,6 +282,7 @@ void observe_native_submission(
             observer,
             &event,
             reinterpret_cast<uintptr_t>(io_status_block),
+            reinterpret_cast<uintptr_t>(completion_context),
             reinterpret_cast<uintptr_t>(handle),
             reinterpret_cast<uintptr_t>(completion_event != nullptr ? completion_event : handle),
             api,

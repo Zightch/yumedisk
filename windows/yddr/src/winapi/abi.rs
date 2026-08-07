@@ -316,6 +316,7 @@ mod tests {
         assert!(header.contains("YDDR_WINAPI_EVENT_SCHEMA_MAJOR 1"));
         assert!(header.contains("YDDR_WINAPI_EVENT_SCHEMA_MINOR 1"));
         assert!(header.contains("YDDR_WINAPI_STACK_CAPACITY 32"));
+        assert!(header.contains("YDDR_WINAPI_EVENT_FLAG_EXPECTED = 1u << 13"));
         assert!(header.contains("yddr_winapi_initialize"));
         assert!(header.contains("yddr_winapi_start_session"));
         assert!(header.contains("yddr_winapi_activate_incident"));

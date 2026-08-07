@@ -24,7 +24,8 @@ bool compatible_abi(const YddrAbiVersion& abi) noexcept {
 }
 
 bool benign_failure(const YddrWinApiEvent& event) noexcept {
-    if ((event.flags & YDDR_WINAPI_EVENT_FLAG_PENDING) != 0) {
+    if ((event.flags &
+            (YDDR_WINAPI_EVENT_FLAG_PENDING | YDDR_WINAPI_EVENT_FLAG_EXPECTED)) != 0) {
         return true;
     }
     return event.raw_error == kWsaWouldBlock || event.raw_error == kIoIncomplete;

@@ -20,6 +20,7 @@ struct PendingOperation {
     uint64_t generation = 0;
     uint64_t correlation_id = 0;
     uintptr_t key = 0;
+    uintptr_t completion_key = 0;
     uintptr_t object = 0;
     uintptr_t wait_object = 0;
     uint16_t api = 0;
@@ -27,6 +28,7 @@ struct PendingOperation {
     uint32_t requested_bytes = 0;
     uint32_t control_code = 0;
     uint32_t thread_id = 0;
+    bool cancellation_requested = false;
 };
 
 class PendingTable final {
@@ -40,6 +42,16 @@ public:
 
     uint64_t add(PendingOperation operation) noexcept;
     bool take(uint64_t generation, uintptr_t key, PendingOperation* operation) noexcept;
+    bool take_completion(
+        uint64_t generation,
+        uintptr_t completion_key,
+        PendingOperation* operation) noexcept;
+    bool mark_cancellation_requested(
+        uint64_t generation,
+        uintptr_t key,
+        uint16_t api,
+        uint32_t control_code,
+        PendingOperation* operation) noexcept;
     bool take_wait(
         uint64_t generation,
         uintptr_t wait_object,

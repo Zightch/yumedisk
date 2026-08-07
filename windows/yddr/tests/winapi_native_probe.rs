@@ -15,6 +15,11 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use mio::Events;
+use mio::Interest;
+use mio::Poll;
+use mio::Token;
+use mio::net::TcpStream as MioTcpStream;
 use yddr::DiagnosticManagerConfig;
 use yddr::DiagnosticProvider;
 use yddr::ProcessEvent;
@@ -105,6 +110,7 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
 
     exercise_dynamic_resolution();
     exercise_tcp_send_and_receive();
+    exercise_mio_afd_poll_cancellation();
     exercise_wait_aggregation();
     exercise_event_capacity();
 
@@ -147,6 +153,45 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
             WinApiId::RECV | WinApiId::SEND | WinApiId::WSA_RECV | WinApiId::WSA_SEND
         ) && event.domain == WinApiDomain::NETWORK
     }));
+    const AFD_POLL: u32 = 0x00012024;
+    const STATUS_CANCELLED: i32 = 0xC0000120_u32 as i32;
+    let afd_submissions: HashSet<_> = events
+        .iter()
+        .filter(|event| {
+            event.api == WinApiId::NT_DEVICE_IO_CONTROL_FILE
+                && event.control_code == AFD_POLL
+                && event.flags & winapi_event_flag::PENDING != 0
+                && event.correlation_id != 0
+        })
+        .map(|event| event.correlation_id)
+        .collect();
+    assert!(
+        !afd_submissions.is_empty(),
+        "Mio did not submit a pending IOCTL_AFD_POLL"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.api == WinApiId::NT_CANCEL_IO_FILE_EX
+                && event.related_api == WinApiId::NT_DEVICE_IO_CONTROL_FILE
+                && event.control_code == AFD_POLL
+                && afd_submissions.contains(&event.correlation_id)
+                && event.flags & winapi_event_flag::EXPECTED != 0
+                && event.flags & winapi_event_flag::INCIDENT_START == 0
+        }),
+        "Mio AFD cancellation was not correlated as an expected result"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.api == WinApiId::GET_QUEUED_COMPLETION_STATUS_EX
+                && event.related_api == WinApiId::NT_DEVICE_IO_CONTROL_FILE
+                && event.control_code == AFD_POLL
+                && event.raw_error == STATUS_CANCELLED
+                && afd_submissions.contains(&event.correlation_id)
+                && event.flags & winapi_event_flag::EXPECTED != 0
+                && event.flags & winapi_event_flag::INCIDENT_START == 0
+        }),
+        "Mio AFD STATUS_CANCELLED completion was not correlated as expected"
+    );
     assert!(
         events
             .iter()
@@ -331,6 +376,34 @@ fn exercise_tcp_send_and_receive() {
     }
     assert_eq!(&response, b"pong");
     server.join().expect("join probe server");
+}
+
+fn exercise_mio_afd_poll_cancellation() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind Mio loopback listener");
+    let address = listener.local_addr().expect("Mio listener address");
+    let client = TcpStream::connect(address).expect("connect Mio probe client");
+    let (server, _) = listener.accept().expect("accept Mio probe connection");
+    client
+        .set_nonblocking(true)
+        .expect("enable Mio client nonblocking mode");
+    let mut client = MioTcpStream::from_std(client);
+    let mut poll = Poll::new().expect("create Mio poll");
+    poll.registry()
+        .register(&mut client, Token(7), Interest::READABLE)
+        .expect("register Mio readable interest");
+    let mut events = Events::with_capacity(8);
+    poll.poll(&mut events, Some(Duration::from_millis(5)))
+        .expect("submit pending Mio AFD poll");
+    poll.registry()
+        .reregister(
+            &mut client,
+            Token(7),
+            Interest::READABLE.add(Interest::WRITABLE),
+        )
+        .expect("reregister Mio writable interest");
+    poll.poll(&mut events, Some(Duration::from_millis(100)))
+        .expect("drain cancelled Mio AFD poll");
+    drop(server);
 }
 
 fn unique_test_root() -> PathBuf {
