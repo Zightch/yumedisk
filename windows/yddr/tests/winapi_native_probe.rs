@@ -56,6 +56,16 @@ unsafe extern "system" {
 
 #[link(name = "Kernel32")]
 unsafe extern "system" {
+    fn DeviceIoControl(
+        handle: *mut std::ffi::c_void,
+        control_code: u32,
+        input: *mut std::ffi::c_void,
+        input_bytes: u32,
+        output: *mut std::ffi::c_void,
+        output_bytes: u32,
+        bytes_returned: *mut u32,
+        overlapped: *mut std::ffi::c_void,
+    ) -> i32;
     fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
     fn GetProcAddress(
         module: *mut std::ffi::c_void,
@@ -117,8 +127,9 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
     exercise_mio_afd_poll_cancellation();
     exercise_mio_readiness_pressure();
     exercise_wait_aggregation();
-    exercise_terminal_socket_error();
     exercise_event_capacity();
+    exercise_yumedisk_device_commands();
+    exercise_terminal_socket_error();
 
     manager.stop().expect("stop integrated diagnostic session");
     let native = observer.status().expect("stopped native status");
@@ -160,6 +171,7 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
         ) && event.domain == WinApiDomain::NETWORK
     }));
     const AFD_POLL: u32 = 0x00012024;
+    const YUMEDISK_APP_COMMAND: u32 = 0x00222402;
     const STATUS_CANCELLED: i32 = 0xC0000120_u32 as i32;
     let afd_submissions: HashSet<_> = events
         .iter()
@@ -175,6 +187,14 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
         !afd_submissions.is_empty(),
         "Mio did not submit a pending IOCTL_AFD_POLL"
     );
+    for command in [6, 0xDEADBEEF] {
+        assert!(events.iter().any(|event| {
+            event.api == WinApiId::DEVICE_IO_CONTROL
+                && event.control_code == YUMEDISK_APP_COMMAND
+                && event.device_command == command
+                && event.flags & winapi_event_flag::DEVICE_COMMAND != 0
+        }));
+    }
     assert!(
         events.iter().any(|event| {
             event.api == WinApiId::NT_CANCEL_IO_FILE_EX
@@ -369,6 +389,32 @@ fn exercise_event_capacity() {
             SetLastError(0);
             assert_eq!(GetLastError(), 0);
         }
+    }
+}
+
+fn exercise_yumedisk_device_commands() {
+    const YUMEDISK_APP_COMMAND: u32 = 0x00222402;
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    for command in [6_u32, 0xDEADBEEF] {
+        let mut header = [0_u8; 48];
+        header[4..8].copy_from_slice(&command.to_le_bytes());
+        let mut returned = 0_u32;
+        // SAFETY: the fixed input header and output count remain writable/readable for the call.
+        let result = unsafe {
+            DeviceIoControl(
+                usize::MAX as *mut std::ffi::c_void,
+                YUMEDISK_APP_COMMAND,
+                header.as_mut_ptr().cast(),
+                header.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, 0);
+        // SAFETY: GetLastError has no arguments.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_HANDLE);
     }
 }
 

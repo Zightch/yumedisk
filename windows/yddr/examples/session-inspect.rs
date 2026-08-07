@@ -178,7 +178,7 @@ fn print_winapi_volume<'a>(
     let mut aggregate_duration_ticks = 0u64;
     let mut aggregate_max_ticks = 0u64;
     let mut aggregate_outcomes = [0u64; 7];
-    let mut volume = BTreeMap::<(u16, u8, u32), (u64, u64)>::new();
+    let mut volume = BTreeMap::<(u16, u8, u32, u8, u32), (u64, u64)>::new();
     for event in events {
         let Some(winapi) = decode_winapi_event(event)? else {
             continue;
@@ -194,8 +194,15 @@ fn print_winapi_volume<'a>(
             0
         };
         let represented = if category == 2 { winapi.object } else { 1 };
+        let command_present = u8::from(winapi.flags & yddr::winapi_event_flag::DEVICE_COMMAND != 0);
         let entry = volume
-            .entry((winapi.api.raw(), category, winapi.control_code))
+            .entry((
+                winapi.api.raw(),
+                category,
+                winapi.control_code,
+                command_present,
+                winapi.device_command,
+            ))
             .or_default();
         entry.0 = entry.0.saturating_add(1);
         entry.1 = entry.1.saturating_add(represented);
@@ -230,9 +237,13 @@ fn print_winapi_volume<'a>(
         aggregate_outcomes[6],
     );
     if details {
-        for ((api, category, control_code), (stored, represented)) in volume {
+        for (
+            (api, category, control_code, command_present, device_command),
+            (stored, represented),
+        ) in volume
+        {
             println!(
-                "winapi_volume api={api} category={category} control_code={control_code} stored={stored} represented={represented}"
+                "winapi_volume api={api} category={category} control_code={control_code} command_present={command_present} device_command={device_command} stored={stored} represented={represented}"
             );
         }
     }

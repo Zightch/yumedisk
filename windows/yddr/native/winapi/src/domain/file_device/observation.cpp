@@ -61,7 +61,8 @@ void add_pending(
     uint16_t api,
     uint64_t submitted_qpc,
     uint32_t requested_bytes,
-    uint32_t control_code) noexcept {
+    uint32_t control_code,
+    DeviceCommand device_command) noexcept {
     if (event == nullptr || key == 0) {
         return;
     }
@@ -75,6 +76,8 @@ void add_pending(
     operation.submitted_qpc = submitted_qpc;
     operation.requested_bytes = requested_bytes;
     operation.control_code = control_code;
+    operation.device_command = device_command.value;
+    operation.has_device_command = device_command.present;
     operation.thread_id = GetCurrentThreadId();
     event->correlation_id = observer.pending().add(operation);
     event->submitted_qpc = submitted_qpc;
@@ -165,6 +168,9 @@ void attach_completion(
     event->submitted_qpc = operation.submitted_qpc;
     event->requested_bytes = operation.requested_bytes;
     event->control_code = operation.control_code;
+    apply_device_command(
+        event,
+        DeviceCommand{operation.device_command, operation.has_device_command});
     event->auxiliary = completed_qpc >= operation.submitted_qpc
         ? completed_qpc - operation.submitted_qpc
         : 0;
@@ -204,6 +210,7 @@ void observe_win32_submission(
     uint32_t requested_bytes,
     uint32_t completed_bytes,
     uint32_t control_code,
+    DeviceCommand device_command,
     uint64_t auxiliary) noexcept {
     const bool failed = result == FALSE;
     const bool pending = failed && last_error == ERROR_IO_PENDING && overlapped != nullptr;
@@ -219,6 +226,7 @@ void observe_win32_submission(
     event.requested_bytes = requested_bytes;
     event.completed_bytes = completed_bytes;
     event.control_code = control_code;
+    apply_device_command(&event, device_command);
     event.auxiliary = auxiliary;
     if (failed) {
         event.flags |= YDDR_WINAPI_EVENT_FLAG_FAILED;
@@ -235,7 +243,8 @@ void observe_win32_submission(
             api,
             begin,
             requested_bytes,
-            control_code);
+            control_code,
+            device_command);
     }
     finish_file_event(observer, &event, last_error, wsa_error, failed && !pending);
 }
@@ -251,6 +260,7 @@ void observe_native_submission(
     PIO_STATUS_BLOCK io_status_block,
     ULONG length,
     uint32_t control_code,
+    DeviceCommand device_command,
     uint64_t auxiliary,
     NTSTATUS status,
     DWORD last_error,
@@ -276,6 +286,7 @@ void observe_native_submission(
     event.requested_bytes = length;
     event.completed_bytes = io.valid ? bounded_information(io.information) : 0;
     event.control_code = control_code;
+    apply_device_command(&event, device_command);
     event.auxiliary = auxiliary;
     if (failed) {
         event.flags |= YDDR_WINAPI_EVENT_FLAG_FAILED;
@@ -294,7 +305,8 @@ void observe_native_submission(
             api,
             begin,
             length,
-            control_code);
+            control_code,
+            device_command);
     }
     observer.submit(event, failed);
     observer.leave_hook(last_error, wsa_error);

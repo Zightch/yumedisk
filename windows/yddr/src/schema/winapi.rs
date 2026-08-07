@@ -3,8 +3,8 @@ use thiserror::Error;
 use super::EventRecord;
 use super::provider;
 
-pub const WINAPI_PAYLOAD_VERSION: u16 = 2;
-const WINAPI_PAYLOAD_BYTES: usize = 104;
+pub const WINAPI_PAYLOAD_VERSION: u16 = 3;
+const WINAPI_PAYLOAD_BYTES: usize = 112;
 pub const WINAPI_COVERAGE_PAYLOAD_VERSION: u16 = 1;
 const WINAPI_COVERAGE_PAYLOAD_BYTES: usize = 80;
 
@@ -31,6 +31,7 @@ pub mod winapi_event_flag {
     pub const AGGREGATE: u32 = 1 << 11;
     pub const SAMPLED: u32 = 1 << 12;
     pub const EXPECTED: u32 = 1 << 13;
+    pub const DEVICE_COMMAND: u32 = 1 << 14;
 }
 
 pub mod winapi_aggregate_outcome {
@@ -158,6 +159,7 @@ pub struct WinApiEvent {
     pub requested_bytes: u32,
     pub completed_bytes: u32,
     pub control_code: u32,
+    pub device_command: u32,
 }
 
 pub fn decode_winapi_event(
@@ -194,6 +196,7 @@ pub fn decode_winapi_event(
         object: read_u64(&event.payload, 80),
         overlapped: read_u64(&event.payload, 88),
         auxiliary: read_u64(&event.payload, 96),
+        device_command: read_u32(&event.payload, 104),
     }))
 }
 
@@ -219,6 +222,7 @@ pub(crate) fn encode_winapi_event(event: WinApiEvent) -> Vec<u8> {
     put_u64(&mut payload, 80, event.object);
     put_u64(&mut payload, 88, event.overlapped);
     put_u64(&mut payload, 96, event.auxiliary);
+    put_u32(&mut payload, 104, event.device_command);
     payload
 }
 
@@ -431,6 +435,7 @@ mod tests {
             requested_bytes: 18,
             completed_bytes: 19,
             control_code: 20,
+            device_command: 21,
         };
         let event = EventRecord::new(
             EventHeader::new(provider::WINAPI, winapi_event_kind::API_RETURN),

@@ -52,19 +52,9 @@
 
 ### 2.3 尚未收束的结构缺口
 
-- `DeviceIoControl/NtDeviceIoControlFile` 已记录控制码和长度，但尚未安全解析 `IOCTL_YUMEDISK_APP_COMMAND` 输入头中的命令号，无法直接区分 heartbeat、PostReadSlot、PostWriteSlot 和 PostEventSlot。
 - 当前 `tauri-client` 仍保留本轮调查专用的 connection/session/I/O/cache/transport/drop/AppKernel 产品插点和 `yddr-product` 依赖，尚未执行最终生产代码清理。
 
 ## 3. 工作内容
-
-### 3.5.3 补充 YumeDisk DeviceIoControl 命令观测
-
-1. 在 DeviceIoControl 观测边界识别 `0x222402`，使用 SEH 保护的定长读取检查输入长度并提取 `YUMEDISK_HEADER.Command`。
-2. 为 heartbeat=`6`、PostReadSlot=`20`、PostWriteSlot=`21`、PostEventSlot=`27` 保留原始命令号，不复制业务协议状态机，也不解析或记录后续 payload。
-3. 让 Win32 submission、native submission、completion 和 wait correlation 能携带同一命令语义；未知命令仍可按数字离线分析。
-4. 用合法头、短缓冲区、不可读指针、未知命令、同步完成和 pending completion 覆盖安全性与关联测试。
-
-验收：日志可直接区分心跳和数据 slot 命令，诊断读取在所有边界下均不影响原 API 行为。
 
 ### 3.5.4 完整回归与长时间验收
 

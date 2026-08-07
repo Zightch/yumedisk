@@ -820,6 +820,7 @@ mod tests {
                 requested_bytes: 0,
                 completed_bytes: 0,
                 control_code: 0,
+                device_command: 0,
             }),
         )
         .expect("native module event")

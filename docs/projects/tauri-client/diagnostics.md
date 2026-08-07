@@ -40,19 +40,19 @@ Starting、Stopping 或命令执行期间按钮会禁用。关闭操作发现 pr
 - `summary.txt` 是便于快速检查完整性和 dropped counter 的文本摘要。
 - `complete.marker` 只会在所有 provider 停止、collector 排空并完成最终 flush 后生成。没有该文件的目录属于未完整收束现场，仍应原样保留并发送，不能手工补 marker。
 
-默认单 session 的事件容量上限为 512 MiB，字典容量上限为 64 MiB，其中事件区保留 2 MiB 给停止阶段的 coverage、事故汇总和最终快照。达到容量后记录器停止接收对应普通内容并累计 dropped/capacity 状态，不会无限占满磁盘。应用不会自动上传日志，也不会自动删除旧 session；问题确认结束后可由用户删除不再需要的旧目录。
+默认单 session 的事件容量上限为 512 MiB，字典容量上限为 64 MiB，其中事件区为晚发生事故独立保留 16 MiB，并为停止阶段的 coverage、session-final 和 complete 收束保留 2 MiB。普通区或事故区达到各自容量后只停止接收对应内容并累计独立 dropped/capacity 状态，不会互相挤占，也不会无限占满磁盘。应用不会自动上传日志，也不会自动删除旧 session；问题确认结束后可由用户删除不再需要的旧目录。
 
 ## 3. 记录内容与隐私边界
 
 YDDR 记录以下诊断信息：
 
 - 单调时间、进程/线程 ID、模块 basename、模块 hash/build/PDB identity 和用户态调用栈地址；
-- WinAPI 类型、开始/结束时间、返回值、原始系统错误、请求/完成字节、pending/completion 关联，以及进程内 handle、socket、overlapped 等数值身份；
+- WinAPI 类型、开始/结束时间、返回值、原始系统错误、请求/完成字节、pending/completion 关联、YumeDisk DeviceIoControl 命令号，以及进程内 handle、socket、overlapped 等数值身份；
 - working set、private/commit、虚拟内存、page fault、handle/thread/heap 和进程 I/O 计数；
 - recorder 队列、容量、轮换、丢弃和 provider 生命周期；
 - 当前宿主明确接入的数字化产品事件、关联 ID、事故和只读快照。
 
-正式观测入口不得写入文件内容、网络 payload、领盘码、认证 token、密码、服务器地址、disk ID 或业务文件完整路径。模块完整路径只用于本进程内计算 hash，日志公开 basename 和 identity；WinAPI observer 只记录指针/handle 等数值，不解引用并持久化调用参数中的路径或 buffer。
+正式观测入口不得写入文件内容、网络 payload、领盘码、认证 token、密码、服务器地址、disk ID 或业务文件完整路径。模块完整路径只用于本进程内计算 hash，日志公开 basename 和 identity；WinAPI observer 只记录指针/handle 等数值。对 `0x222402` 也只以 SEH 保护读取固定头中的单个命令号，不记录 token、disk ID、路径或命令后的 payload。
 
 日志仍包含进程布局、调用栈、错误时序和资源使用等内部信息，应按故障诊断材料处理：只发送给明确的维护人员，不上传公开论坛；对外转发前保留完整目录结构，不使用文本编辑器改写二进制文件。
 

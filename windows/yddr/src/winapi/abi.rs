@@ -34,7 +34,7 @@ pub(crate) const STATE_SHUTDOWN: u32 = 4;
 pub(crate) const STATE_FAILED: u32 = 5;
 
 pub(crate) const EVENT_SCHEMA_MAJOR: u16 = 1;
-pub(crate) const EVENT_SCHEMA_MINOR: u16 = 1;
+pub(crate) const EVENT_SCHEMA_MINOR: u16 = 2;
 pub(crate) const EVENT_STACK_CAPACITY: usize = 32;
 pub(crate) const COVERAGE_PRODUCT_MODULE_BYTES: usize = 64;
 pub(crate) const COVERAGE_IMPORTED_MODULE_BYTES: usize = 64;
@@ -73,7 +73,7 @@ pub(crate) struct NativeEvent {
     pub(crate) requested_bytes: u32,
     pub(crate) completed_bytes: u32,
     pub(crate) control_code: u32,
-    pub(crate) reserved1: u32,
+    pub(crate) device_command: u32,
     pub(crate) stack: [u64; EVENT_STACK_CAPACITY],
 }
 
@@ -314,9 +314,11 @@ mod tests {
 
         let header = include_str!("../../native/include/yddr_winapi.h");
         assert!(header.contains("YDDR_WINAPI_EVENT_SCHEMA_MAJOR 1"));
-        assert!(header.contains("YDDR_WINAPI_EVENT_SCHEMA_MINOR 1"));
+        assert!(header.contains("YDDR_WINAPI_EVENT_SCHEMA_MINOR 2"));
         assert!(header.contains("YDDR_WINAPI_STACK_CAPACITY 32"));
         assert!(header.contains("YDDR_WINAPI_EVENT_FLAG_EXPECTED = 1u << 13"));
+        assert!(header.contains("YDDR_WINAPI_EVENT_FLAG_DEVICE_COMMAND = 1u << 14"));
+        assert!(header.contains("uint32_t device_command;"));
         assert!(header.contains("yddr_winapi_initialize"));
         assert!(header.contains("yddr_winapi_start_session"));
         assert!(header.contains("yddr_winapi_activate_incident"));

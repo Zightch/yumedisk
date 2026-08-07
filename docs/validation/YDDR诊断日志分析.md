@@ -49,6 +49,8 @@ ProcessObserver
 
 pending/completion 必须成对理解：pending 表示提交已被系统接受但尚未终结，不是致命错误；completion 通过 overlapped/correlation ID 回到提交事件。997、996、10035 等值必须同时检查 API、flags、raw error、last error、WSA error 和后续 completion，不能脱离调用语义只按数字判定掉线。
 
+`DeviceIoControl/NtDeviceIoControlFile` 的 `control_code=0x222402` 表示 YumeDisk 应用命令。带 `DEVICE_COMMAND` flag 时，`device_command` 保存 48 字节固定输入头偏移 4 的原始命令号：heartbeat=`6`、PostReadSlot=`20`、PostWriteSlot=`21`、PostEventSlot=`27`；未知命令保留原始数字。没有该 flag 表示输入不是目标 IOCTL、长度不足或指针不可安全读取，不能把 `device_command=0` 擅自解释为命令 0。submission 与已关联的 wait/IOCP completion 必须携带相同命令号。
+
 ## 4. 高频 wait/sync 与 readiness 聚合
 
 普通快速 wait/sync 和可证明正常的 readiness 事件采用固定容量聚合，避免驱动 I/O 洪峰在数分钟内耗尽默认 session：
@@ -94,7 +96,7 @@ cargo run --manifest-path windows/yddr/Cargo.toml --example session-inspect -- <
 cargo run --manifest-path windows/yddr/Cargo.toml --example session-inspect -- <session-directory> --winapi-details
 ```
 
-第一条输出摘要；只有 coverage 存在 unknown/failed 或需要审计明确排除项时才使用第二条。需要定位日志洪水、聚合缺口或某一 API 的 stored/represented 比例时使用第三条，避免正常分析被逐 API 数据淹没。
+第一条输出摘要；只有 coverage 存在 unknown/failed 或需要审计明确排除项时才使用第二条。需要定位日志洪水、聚合缺口、某一 API 的 stored/represented 比例或按 YumeDisk 命令区分设备调用时使用第三条；其 `winapi_volume` 同时输出 `command_present` 与 `device_command`，避免正常分析被逐 API 数据淹没。
 
 工具会只读输出：
 

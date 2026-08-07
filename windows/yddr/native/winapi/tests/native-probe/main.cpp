@@ -35,6 +35,8 @@ extern "C" NTSYSAPI NTSTATUS NTAPI NtReadFile(
 
 constexpr size_t kCapturedEventCapacity = 8192;
 constexpr uint64_t kWaitAggregationCalls = 4096;
+constexpr DWORD kYumeDiskAppCommandControlCode = 0x00222402;
+constexpr size_t kYumeDiskHeaderBytes = 48;
 
 using GetAbiVersionFn = uint32_t(YDDR_WINAPI_CALL*)(YddrAbiVersion*);
 using InitializeFn = uint32_t(YDDR_WINAPI_CALL*)(const YddrWinApiHost*);
@@ -310,6 +312,25 @@ bool has_api_event(
     return found;
 }
 
+bool has_device_command(uint64_t generation, uint32_t command) {
+    bool found = false;
+    AcquireSRWLockShared(&g_capture.lock);
+    for (size_t index = 0; index < g_capture.count; ++index) {
+        const YddrWinApiEvent& event = g_capture.events[index];
+        if (event.session_generation == generation &&
+            (event.api == YDDR_WINAPI_API_DEVICE_IO_CONTROL ||
+                event.api == YDDR_WINAPI_API_NT_DEVICE_IO_CONTROL_FILE) &&
+            event.control_code == kYumeDiskAppCommandControlCode &&
+            event.device_command == command &&
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_DEVICE_COMMAND) != 0) {
+            found = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_capture.lock);
+    return found;
+}
+
 bool has_bounded_wait_aggregation(uint64_t generation, uint16_t api, uint64_t minimum_calls) {
     uint64_t aggregated_calls = 0;
     uint64_t sampled_details = 0;
@@ -540,21 +561,45 @@ bool exercise_dynamic_resolution() {
 
 bool exercise_invalid_device_io() {
     DWORD returned = 0;
+    std::array<uint8_t, kYumeDiskHeaderBytes> heartbeat{};
+    const uint32_t heartbeat_command = 6;
+    std::memcpy(
+        heartbeat.data() + sizeof(uint32_t),
+        &heartbeat_command,
+        sizeof(heartbeat_command));
     SetLastError(0x7654);
     const BOOL device_result = DeviceIoControl(
         INVALID_HANDLE_VALUE,
-        0,
-        nullptr,
-        0,
+        kYumeDiskAppCommandControlCode,
+        heartbeat.data(),
+        static_cast<DWORD>(heartbeat.size()),
         nullptr,
         0,
         &returned,
         nullptr);
     const DWORD device_error = GetLastError();
+    std::array<uint8_t, kYumeDiskHeaderBytes> unknown{};
+    const uint32_t unknown_command = 0xDEADBEEF;
+    std::memcpy(
+        unknown.data() + sizeof(uint32_t),
+        &unknown_command,
+        sizeof(unknown_command));
+    SetLastError(0x7654);
+    const BOOL unknown_result = DeviceIoControl(
+        INVALID_HANDLE_VALUE,
+        kYumeDiskAppCommandControlCode,
+        unknown.data(),
+        static_cast<DWORD>(unknown.size()),
+        nullptr,
+        0,
+        &returned,
+        nullptr);
+    const DWORD unknown_error = GetLastError();
     SetLastError(0x7654);
     const BOOL cancel_result = CancelIo(INVALID_HANDLE_VALUE);
     const DWORD cancel_error = GetLastError();
     return device_result == FALSE && device_error == ERROR_INVALID_HANDLE &&
+        unknown_result == FALSE && unknown_error == ERROR_INVALID_HANDLE &&
         cancel_result == FALSE && cancel_error == ERROR_INVALID_HANDLE;
 }
 
@@ -881,6 +926,8 @@ int wmain(int argc, wchar_t** argv) {
         YDDR_WINAPI_API_DEVICE_IO_CONTROL,
         YDDR_WINAPI_DOMAIN_FILE_DEVICE,
         YDDR_WINAPI_EVENT_FLAG_FAILED));
+    YDDR_CHECK(has_device_command(11, 6));
+    YDDR_CHECK(has_device_command(11, 0xDEADBEEF));
     YDDR_CHECK(has_api_event(
         11,
         YDDR_WINAPI_API_CANCEL_IO,

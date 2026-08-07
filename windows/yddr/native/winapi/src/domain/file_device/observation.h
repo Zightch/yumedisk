@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain/native_io.h"
+#include "domain/file_device/device_command.h"
 #include "yddr_winapi.h"
 
 #include <cstdint>
@@ -44,6 +45,7 @@ void observe_win32_submission(
     uint32_t requested_bytes,
     uint32_t completed_bytes,
     uint32_t control_code,
+    DeviceCommand device_command,
     uint64_t auxiliary) noexcept;
 void observe_native_submission(
     Observer& observer,
@@ -56,6 +58,7 @@ void observe_native_submission(
     PIO_STATUS_BLOCK io_status_block,
     ULONG length,
     uint32_t control_code,
+    DeviceCommand device_command,
     uint64_t auxiliary,
     NTSTATUS status,
     DWORD last_error,

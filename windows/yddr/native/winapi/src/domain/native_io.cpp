@@ -18,6 +18,7 @@ constexpr uint32_t kAfdPollControlCode = 0x00012024;
 } // namespace
 
 using file_device::attach_completion;
+using file_device::DeviceCommand;
 using file_device::finish_file_event;
 using file_device::kStatusNotImplemented;
 using file_device::observe_native_submission;
@@ -28,6 +29,7 @@ using file_device::safe_read_handle;
 using file_device::safe_read_overlapped;
 using file_device::safe_read_ulong;
 using file_device::safe_read_ulong_ptr;
+using file_device::safe_read_yumedisk_command;
 
 BOOL WINAPI hook_read_file(
     HANDLE handle,
@@ -62,6 +64,7 @@ BOOL WINAPI hook_read_file(
         bytes_to_read,
         safe_read_dword(bytes_read),
         0,
+        DeviceCommand{},
         0);
     return result;
 }
@@ -99,6 +102,7 @@ BOOL WINAPI hook_write_file(
         bytes_to_write,
         safe_read_dword(bytes_written),
         0,
+        DeviceCommand{},
         0);
     return result;
 }
@@ -408,6 +412,8 @@ BOOL WINAPI hook_device_io_control(
             bytes_returned,
             overlapped);
     }
+    const DeviceCommand device_command =
+        safe_read_yumedisk_command(control_code, input, input_bytes);
     const uint64_t begin = observer.qpc_now();
     const BOOL result = real(
         handle,
@@ -434,6 +440,7 @@ BOOL WINAPI hook_device_io_control(
         input_bytes,
         safe_read_dword(bytes_returned),
         control_code,
+        device_command,
         output_bytes);
     return result;
 }
@@ -601,7 +608,7 @@ NTSTATUS NTAPI hook_nt_read_file(
     observe_native_submission(
         observer, YDDR_WINAPI_API_NT_READ_FILE, begin, end, handle, event, apc_context,
         io_status_block,
-        length, 0, read_offset(byte_offset), status, last_error, wsa_error);
+        length, 0, DeviceCommand{}, read_offset(byte_offset), status, last_error, wsa_error);
     return status;
 }
 
@@ -632,7 +639,7 @@ NTSTATUS NTAPI hook_nt_write_file(
     observe_native_submission(
         observer, YDDR_WINAPI_API_NT_WRITE_FILE, begin, end, handle, event, apc_context,
         io_status_block,
-        length, 0, read_offset(byte_offset), status, last_error, wsa_error);
+        length, 0, DeviceCommand{}, read_offset(byte_offset), status, last_error, wsa_error);
     return status;
 }
 
@@ -657,6 +664,8 @@ NTSTATUS NTAPI hook_nt_device_io_control_file(
             handle, event, apc_routine, apc_context, io_status_block, control_code,
             input, input_bytes, output, output_bytes);
     }
+    const DeviceCommand device_command =
+        safe_read_yumedisk_command(control_code, input, input_bytes);
     const uint64_t begin = observer.qpc_now();
     const NTSTATUS status = real(
         handle, event, apc_routine, apc_context, io_status_block, control_code,
@@ -666,8 +675,8 @@ NTSTATUS NTAPI hook_nt_device_io_control_file(
     const uint64_t end = observer.qpc_now();
     observe_native_submission(
         observer, YDDR_WINAPI_API_NT_DEVICE_IO_CONTROL_FILE, begin, end, handle, event,
-        apc_context, io_status_block, input_bytes, control_code, output_bytes, status, last_error,
-        wsa_error);
+        apc_context, io_status_block, input_bytes, control_code, device_command, output_bytes,
+        status, last_error, wsa_error);
     return status;
 }
 

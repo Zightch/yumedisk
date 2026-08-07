@@ -1,5 +1,6 @@
 #include "domain/wait_sync.h"
 
+#include "domain/file_device/device_command.h"
 #include "hook/catalog.h"
 #include "runtime/observer.h"
 
@@ -76,6 +77,11 @@ bool attach_wait_completion(
     event->requested_bytes = operation.requested_bytes;
     event->completed_bytes = io.valid ? bounded_information(io.information) : 0;
     event->control_code = operation.control_code;
+    file_device::apply_device_command(
+        event,
+        file_device::DeviceCommand{
+            operation.device_command,
+            operation.has_device_command});
     event->auxiliary = end >= operation.submitted_qpc ? end - operation.submitted_qpc : 0;
     if (io.valid && io.status < 0) {
         event->flags |= YDDR_WINAPI_EVENT_FLAG_FAILED;

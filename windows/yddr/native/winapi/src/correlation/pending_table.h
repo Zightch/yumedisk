@@ -27,7 +27,9 @@ struct PendingOperation {
     uint64_t submitted_qpc = 0;
     uint32_t requested_bytes = 0;
     uint32_t control_code = 0;
+    uint32_t device_command = 0;
     uint32_t thread_id = 0;
+    bool has_device_command = false;
     bool cancellation_requested = false;
 };
 

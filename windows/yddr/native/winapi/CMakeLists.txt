@@ -25,6 +25,7 @@ add_library(
     src/coverage/registry.cpp
     src/dll/dllmain.cpp
     src/domain/error.cpp
+    src/domain/file_device/device_command.cpp
     src/domain/file_device/observation.cpp
     src/domain/memory_time.cpp
     src/domain/module_exception.cpp
@@ -109,6 +110,12 @@ if (BUILD_TESTING)
         src/coverage/policy.cpp
         tests/coverage-policy-probe/main.cpp
     )
+    add_executable(
+        yddr_winapi_device_command_probe
+        src/correlation/pending_table.cpp
+        src/domain/file_device/device_command.cpp
+        tests/device-command-probe/main.cpp
+    )
     target_include_directories(
         yddr_winapi_native_probe
         PRIVATE
@@ -133,6 +140,19 @@ if (BUILD_TESTING)
         WIN32_LEAN_AND_MEAN
         NOMINMAX
         _CRT_SECURE_NO_WARNINGS
+        _WIN32_WINNT=0x0601
+    )
+    target_include_directories(
+        yddr_winapi_device_command_probe
+        PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_definitions(
+        yddr_winapi_device_command_probe
+        PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
         _WIN32_WINNT=0x0601
     )
     target_link_libraries(
@@ -169,6 +189,13 @@ if (BUILD_TESTING)
             /WX
             /permissive-
         )
+        target_compile_options(
+            yddr_winapi_device_command_probe
+            PRIVATE
+            /W4
+            /WX
+            /permissive-
+        )
     endif ()
     add_test(
         NAME yddr_winapi_coverage_policy_probe
@@ -180,6 +207,10 @@ if (BUILD_TESTING)
             yddr_winapi_native_probe
             $<TARGET_FILE:yddr_winapi>
             $<TARGET_FILE:yddr_winapi_module_fixture>
+    )
+    add_test(
+        NAME yddr_winapi_device_command_probe
+        COMMAND yddr_winapi_device_command_probe
     )
     find_program(CARGO_EXECUTABLE cargo REQUIRED)
     add_test(

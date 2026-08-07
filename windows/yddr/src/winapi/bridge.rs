@@ -162,6 +162,7 @@ impl BridgeSession {
             requested_bytes: native.requested_bytes,
             completed_bytes: native.completed_bytes,
             control_code: native.control_code,
+            device_command: native.device_command,
         });
         let event =
             EventRecord::new(header, payload).expect("fixed WinAPI payload must be bounded");
@@ -336,7 +337,7 @@ pub(crate) unsafe extern "C" fn record_event_callback(
     if native.struct_bytes as usize != size_of::<NativeEvent>()
         || native.schema_major != EVENT_SCHEMA_MAJOR
         || native.schema_minor > EVENT_SCHEMA_MINOR
-        || native.reserved1 != 0
+        || (native.flags & winapi_event_flag::DEVICE_COMMAND == 0 && native.device_command != 0)
     {
         return RESULT_ABI_MISMATCH;
     }

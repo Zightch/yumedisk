@@ -13,7 +13,7 @@
 #endif
 
 #define YDDR_WINAPI_EVENT_SCHEMA_MAJOR 1
-#define YDDR_WINAPI_EVENT_SCHEMA_MINOR 1
+#define YDDR_WINAPI_EVENT_SCHEMA_MINOR 2
 #define YDDR_WINAPI_STACK_CAPACITY 32
 #define YDDR_WINAPI_COVERAGE_PRODUCT_MODULE_BYTES 64
 #define YDDR_WINAPI_COVERAGE_IMPORTED_MODULE_BYTES 64
@@ -133,7 +133,8 @@ enum {
     YDDR_WINAPI_EVENT_FLAG_MULTI_COMPLETION = 1u << 10,
     YDDR_WINAPI_EVENT_FLAG_AGGREGATE = 1u << 11,
     YDDR_WINAPI_EVENT_FLAG_SAMPLED = 1u << 12,
-    YDDR_WINAPI_EVENT_FLAG_EXPECTED = 1u << 13
+    YDDR_WINAPI_EVENT_FLAG_EXPECTED = 1u << 13,
+    YDDR_WINAPI_EVENT_FLAG_DEVICE_COMMAND = 1u << 14
 };
 
 typedef struct YddrWinApiEvent {
@@ -165,7 +166,7 @@ typedef struct YddrWinApiEvent {
     uint32_t requested_bytes;
     uint32_t completed_bytes;
     uint32_t control_code;
-    uint32_t reserved1;
+    uint32_t device_command;
     uint64_t stack[YDDR_WINAPI_STACK_CAPACITY];
 } YddrWinApiEvent;
 
