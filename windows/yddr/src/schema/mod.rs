@@ -75,6 +75,7 @@ pub use winapi::WinApiEventCodecError;
 pub use winapi::WinApiId;
 pub use winapi::decode_winapi_coverage;
 pub use winapi::decode_winapi_event;
+pub use winapi::winapi_aggregate_outcome;
 pub use winapi::winapi_event_flag;
 pub use winapi::winapi_event_kind;
 

@@ -33,6 +33,16 @@ pub mod winapi_event_flag {
     pub const EXPECTED: u32 = 1 << 13;
 }
 
+pub mod winapi_aggregate_outcome {
+    pub const SUCCESS: u32 = 0;
+    pub const TIMEOUT: u32 = 1;
+    pub const ABANDONED: u32 = 2;
+    pub const ALERTED: u32 = 3;
+    pub const WOULD_BLOCK: u32 = 4;
+    pub const PENDING: u32 = 5;
+    pub const EXPECTED: u32 = 6;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinApiDomain(u16);
 

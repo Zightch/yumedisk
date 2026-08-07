@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -28,6 +29,9 @@ enum class AggregateOutcome : uint32_t {
     Timeout = 1,
     Abandoned = 2,
     Alerted = 3,
+    WouldBlock = 4,
+    Pending = 5,
+    Expected = 6,
 };
 
 struct AggregateSnapshot {
@@ -39,12 +43,14 @@ struct AggregateSnapshot {
     uint64_t count = 0;
     uint64_t total_duration = 0;
     uint64_t maximum_duration = 0;
+    uint64_t total_requested_bytes = 0;
+    uint64_t total_completed_bytes = 0;
 };
 
 class EventAggregator final {
 public:
     static constexpr size_t kApiCount = YDDR_WINAPI_API_CANCEL_IO + 1;
-    static constexpr size_t kOutcomeCount = 4;
+    static constexpr size_t kOutcomeCount = 7;
     static constexpr size_t kMaximumSnapshots = kApiCount * kOutcomeCount;
 
     EventAggregator() = default;
@@ -64,15 +70,20 @@ public:
 private:
     struct Bucket {
         SRWLOCK lock = SRWLOCK_INIT;
-        uint64_t seen = 0;
+        std::atomic<uint64_t> seen{0};
         uint64_t count = 0;
         uint64_t total_duration = 0;
         uint64_t maximum_duration = 0;
+        uint64_t total_requested_bytes = 0;
+        uint64_t total_completed_bytes = 0;
         uint64_t first_qpc = 0;
         uint64_t last_qpc = 0;
-        uint16_t api = YDDR_WINAPI_API_NONE;
-        uint16_t domain = YDDR_WINAPI_DOMAIN_UNKNOWN;
-        AggregateOutcome outcome = AggregateOutcome::Success;
+        std::atomic<uint16_t> domain{YDDR_WINAPI_DOMAIN_UNKNOWN};
+        std::atomic<uint64_t> contended_count{0};
+        std::atomic<uint64_t> contended_total_duration{0};
+        std::atomic<uint64_t> contended_maximum_duration{0};
+        std::atomic<uint64_t> contended_requested_bytes{0};
+        std::atomic<uint64_t> contended_completed_bytes{0};
     };
 
     std::array<Bucket, kMaximumSnapshots> buckets_{};

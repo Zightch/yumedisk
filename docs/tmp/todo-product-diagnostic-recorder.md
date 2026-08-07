@@ -41,33 +41,22 @@
 
 - `windows/yddr` 已有统一 session manager、recorder、collector/store、ProcessObserver、WinAPI observer、stack/module 映射、incident coordinator、snapshot registry 和离线解析工具。
 - `rust-cli` 可选加载同目录 `yddr-winapi.dll`；`tauri-client` 从资源部署到 `~/.yumedisk/yddr-winapi.dll`，相同 SHA-256 直接复用，并通过设置页动态 start/stop。
-- 普通快速 wait/sync 已有固定桶聚合、每 1024 次明细采样和 scanner/stop flush；provider 停止顺序、finalization buffer 和 final reserve 已有自动化覆盖。
+- 普通快速 wait/sync 和已证明正常的 readiness 链已有固定桶聚合、每 1024 次明细采样、锁竞争原子旁路计数和 scanner/stop flush；provider 停止顺序、finalization buffer 和 final reserve 已有自动化覆盖。
 - Mio AFD poll 已使用 `IO_STATUS_BLOCK*` 主键、`ApcContext` completion key 和取消意图关联同一 operation。已关联的 AFD 正常取消带 `EXPECTED`，不再触发 incident；其他同码错误不受影响。
 
 ### 2.2 目标用户机证据
 
 - 最新用户机 session 正常运行且未掉盘，心跳约每秒一次，最大间隔约 `1.0201s`；数据 slot 存在秒级长尾，但没有阻塞 AppKernel 心跳线程。
 - 该 session 在约 134 秒内产生约 222 万个落盘事件并耗尽 512 MiB 普通容量，之后约 1203 万个事件被拒绝，说明当前记录强度本身足以产生明显探针效应。
-- 误报 AFD incident 已收束，但即使去掉五秒事故窗口放大，正常 readiness 周期中的 AFD poll submit、cancel、IOCP completion、`recv/WSAGetLastError` 等仍可能在长时间压力下持续放大。
+- 误报 AFD incident 和正常 readiness 线性日志放大均已收束，后续长时间验收需确认真实产品负载下的事件速率、容量和探针开销。
 
 ### 2.3 尚未收束的结构缺口
 
-- 高频 readiness 事件目前跨多个 API分别记录；pending/completion/native status 默认禁止聚合，部分正常 WouldBlock/错误查询仍会抓栈，尚未形成一次 readiness 周期的有界观测口径。
 - 普通容量写满后，normal 和 critical 事件都会被容量闸口拒绝；现有 final reserve 只保护 stop/finalization，无法证明晚发生真实 incident 一定可落盘。
 - `DeviceIoControl/NtDeviceIoControlFile` 已记录控制码和长度，但尚未安全解析 `IOCTL_YUMEDISK_APP_COMMAND` 输入头中的命令号，无法直接区分 heartbeat、PostReadSlot、PostWriteSlot 和 PostEventSlot。
 - 当前 `tauri-client` 仍保留本轮调查专用的 connection/session/I/O/cache/transport/drop/AppKernel 产品插点和 `yddr-product` 依赖，尚未执行最终生产代码清理。
 
 ## 3. 工作内容
-
-### 3.5.1 治理 readiness 与正常 WinAPI 事件洪水
-
-1. 以一次正常 readiness 生命周期为单位统计实际事件来源，明确 AFD poll submit、取消、IOCP completion、`recv/send` WouldBlock 和错误查询之间的关联边界。
-2. 扩展现有固定容量聚合器，按 API、结果类别、必要控制码和预期状态建立有界桶；正常高频事件进入聚合并周期输出精确 count、总耗时、最大耗时和样本，真实错误、未知状态和非预期长尾保留明细。
-3. 收紧抓栈条件：pending、WouldBlock、incomplete、已关联取消和普通错误查询不因返回形式看似失败而强制抓栈；只有真实故障、显式请求、非预期长尾和有效 incident 窗口抓栈。
-4. 保证 hook 热路径不分配堆内存、不执行日志 I/O、不等待无界锁；聚合锁竞争时使用明确的有界退化策略并计数，不把竞争放大成全量日志。
-5. 新增真实 Mio loopback 和 readiness 压力测试，验证计数守恒、样本有界、真实错误不被聚合、stop 后残余桶全部 flush，且事件量不随调用次数线性无界增长。
-
-验收：修复后的同类压力不再由正常 readiness 产生持续抓栈和五秒明细洪水；自动化可证明正常链有界、错误链完整、hook 语义不变。
 
 ### 3.5.2 建立独立 incident 容量留存
 

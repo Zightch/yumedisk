@@ -60,7 +60,15 @@ int WSAAPI hook_wsa_get_last_error() noexcept {
     event.raw_error = value;
     event.last_error = last_error;
     event.wsa_error = value;
-    observer.submit(event, value != ERROR_SUCCESS);
+    if (value == WSAEWOULDBLOCK) {
+        event.flags |= YDDR_WINAPI_EVENT_FLAG_NONBLOCKING;
+    }
+    if (value == WSA_IO_PENDING || value == WSA_IO_INCOMPLETE) {
+        event.flags |= YDDR_WINAPI_EVENT_FLAG_PENDING;
+    }
+    const bool expected_async = value == ERROR_SUCCESS || value == WSAEWOULDBLOCK ||
+        value == WSA_IO_PENDING || value == WSA_IO_INCOMPLETE;
+    observer.submit(event, !expected_async);
     observer.leave_hook(last_error, value);
     return value;
 }

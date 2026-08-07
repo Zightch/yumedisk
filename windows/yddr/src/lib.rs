@@ -113,6 +113,7 @@ pub use schema::snapshot_flag;
 pub use schema::snapshot_kind;
 pub use schema::snapshot_source;
 pub use schema::span_flag;
+pub use schema::winapi_aggregate_outcome;
 pub use schema::winapi_event_flag;
 pub use schema::winapi_event_kind;
 pub use store::ClockCalibration;

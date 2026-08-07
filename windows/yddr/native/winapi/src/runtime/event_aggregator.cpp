@@ -7,14 +7,19 @@ namespace yddr::winapi {
 namespace {
 
 constexpr uint64_t kDetailSampleInterval = 1024;
-constexpr uint32_t kAggregationForbiddenFlags =
+constexpr uint32_t kAlwaysForbiddenFlags =
+    YDDR_WINAPI_EVENT_FLAG_STACK |
+    YDDR_WINAPI_EVENT_FLAG_INCIDENT_START |
+    YDDR_WINAPI_EVENT_FLAG_INCIDENT_ACTIVE;
+constexpr uint32_t kStandardForbiddenFlags =
     YDDR_WINAPI_EVENT_FLAG_FAILED |
     YDDR_WINAPI_EVENT_FLAG_PENDING |
     YDDR_WINAPI_EVENT_FLAG_COMPLETION |
-    YDDR_WINAPI_EVENT_FLAG_STACK |
-    YDDR_WINAPI_EVENT_FLAG_INCIDENT_START |
-    YDDR_WINAPI_EVENT_FLAG_INCIDENT_ACTIVE |
-    YDDR_WINAPI_EVENT_FLAG_NATIVE_STATUS;
+    YDDR_WINAPI_EVENT_FLAG_NATIVE_STATUS |
+    YDDR_WINAPI_EVENT_FLAG_EXPECTED;
+constexpr int32_t kWsaWouldBlock = WSAEWOULDBLOCK;
+constexpr int32_t kIoIncomplete = ERROR_IO_INCOMPLETE;
+constexpr uint32_t kAfdPollControlCode = 0x00012024;
 
 uint64_t saturating_add(uint64_t left, uint64_t right) noexcept {
     return left > std::numeric_limits<uint64_t>::max() - right
@@ -41,14 +46,64 @@ bool expected_blocking_api(uint16_t api) noexcept {
     }
 }
 
+bool readiness_event(const YddrWinApiEvent& event) noexcept {
+    switch (event.api) {
+    case YDDR_WINAPI_API_RECV:
+    case YDDR_WINAPI_API_SEND:
+        return event.return_value > 0 || event.raw_error == kWsaWouldBlock;
+    case YDDR_WINAPI_API_WSA_GET_LAST_ERROR:
+        return event.raw_error == ERROR_SUCCESS || event.raw_error == kWsaWouldBlock ||
+            event.raw_error == kIoIncomplete ||
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_PENDING) != 0;
+    case YDDR_WINAPI_API_RTL_NT_STATUS_TO_DOS_ERROR:
+        return (event.flags & YDDR_WINAPI_EVENT_FLAG_PENDING) != 0;
+    case YDDR_WINAPI_API_NT_DEVICE_IO_CONTROL_FILE:
+        return event.control_code == kAfdPollControlCode &&
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_FAILED) == 0 &&
+            ((event.flags & YDDR_WINAPI_EVENT_FLAG_PENDING) != 0 ||
+                event.correlation_id != 0);
+    case YDDR_WINAPI_API_NT_CANCEL_IO_FILE_EX:
+        return event.control_code == kAfdPollControlCode &&
+            event.related_api == YDDR_WINAPI_API_NT_DEVICE_IO_CONTROL_FILE &&
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_EXPECTED) != 0;
+    case YDDR_WINAPI_API_GET_QUEUED_COMPLETION_STATUS:
+    case YDDR_WINAPI_API_GET_QUEUED_COMPLETION_STATUS_EX:
+        return event.control_code == kAfdPollControlCode &&
+            event.related_api == YDDR_WINAPI_API_NT_DEVICE_IO_CONTROL_FILE &&
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_COMPLETION) != 0 &&
+            ((event.flags & YDDR_WINAPI_EVENT_FLAG_FAILED) == 0 ||
+                (event.flags & YDDR_WINAPI_EVENT_FLAG_EXPECTED) != 0);
+    default:
+        return false;
+    }
+}
+
 bool eligible(const YddrWinApiEvent& event, bool preserve_detail) noexcept {
-    return !preserve_detail && event.event_kind == YDDR_WINAPI_EVENT_API_RETURN &&
+    if (preserve_detail || event.event_kind != YDDR_WINAPI_EVENT_API_RETURN ||
+        event.api <= YDDR_WINAPI_API_NONE || event.api >= EventAggregator::kApiCount ||
+        (event.flags & kAlwaysForbiddenFlags) != 0) {
+        return false;
+    }
+    if (readiness_event(event)) {
+        return true;
+    }
+    return
         event.api > YDDR_WINAPI_API_NONE && event.api < EventAggregator::kApiCount &&
         (event.domain == YDDR_WINAPI_DOMAIN_WAIT_SYNC || expected_blocking_api(event.api)) &&
-        (event.flags & kAggregationForbiddenFlags) == 0;
+        (event.flags & kStandardForbiddenFlags) == 0;
 }
 
 AggregateOutcome classify_outcome(const YddrWinApiEvent& event) noexcept {
+    if ((event.flags & YDDR_WINAPI_EVENT_FLAG_EXPECTED) != 0) {
+        return AggregateOutcome::Expected;
+    }
+    if (event.raw_error == kWsaWouldBlock) {
+        return AggregateOutcome::WouldBlock;
+    }
+    if ((event.flags & YDDR_WINAPI_EVENT_FLAG_PENDING) != 0 ||
+        event.raw_error == kIoIncomplete) {
+        return AggregateOutcome::Pending;
+    }
     if (event.raw_error == static_cast<int32_t>(WAIT_TIMEOUT) ||
         (event.api == YDDR_WINAPI_API_SELECT && event.return_value == 0) ||
         ((event.api == YDDR_WINAPI_API_WAIT_FOR_SINGLE_OBJECT ||
@@ -73,20 +128,36 @@ size_t bucket_index(uint16_t api, AggregateOutcome outcome) noexcept {
         static_cast<size_t>(outcome);
 }
 
+void update_maximum(std::atomic<uint64_t>& maximum, uint64_t value) noexcept {
+    uint64_t current = maximum.load(std::memory_order_relaxed);
+    while (current < value &&
+        !maximum.compare_exchange_weak(
+            current,
+            value,
+            std::memory_order_relaxed,
+            std::memory_order_relaxed)) {
+    }
+}
+
 } // namespace
 
 void EventAggregator::reset() noexcept {
     for (Bucket& bucket : buckets_) {
         AcquireSRWLockExclusive(&bucket.lock);
-        bucket.seen = 0;
+        bucket.seen.store(0, std::memory_order_relaxed);
         bucket.count = 0;
         bucket.total_duration = 0;
         bucket.maximum_duration = 0;
+        bucket.total_requested_bytes = 0;
+        bucket.total_completed_bytes = 0;
         bucket.first_qpc = 0;
         bucket.last_qpc = 0;
-        bucket.api = YDDR_WINAPI_API_NONE;
-        bucket.domain = YDDR_WINAPI_DOMAIN_UNKNOWN;
-        bucket.outcome = AggregateOutcome::Success;
+        bucket.domain.store(YDDR_WINAPI_DOMAIN_UNKNOWN, std::memory_order_relaxed);
+        bucket.contended_count.store(0, std::memory_order_relaxed);
+        bucket.contended_total_duration.store(0, std::memory_order_relaxed);
+        bucket.contended_maximum_duration.store(0, std::memory_order_relaxed);
+        bucket.contended_requested_bytes.store(0, std::memory_order_relaxed);
+        bucket.contended_completed_bytes.store(0, std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&bucket.lock);
     }
 }
@@ -100,22 +171,35 @@ AggregateDisposition EventAggregator::observe(
     }
     const AggregateOutcome outcome = classify_outcome(*event);
     Bucket& bucket = buckets_[bucket_index(event->api, outcome)];
+    const uint64_t seen = bucket.seen.fetch_add(1, std::memory_order_relaxed) + 1;
+    bucket.domain.store(event->domain, std::memory_order_relaxed);
     if (TryAcquireSRWLockExclusive(&bucket.lock) == FALSE) {
-        return AggregateDisposition::NotAggregated;
+        bucket.contended_count.fetch_add(1, std::memory_order_relaxed);
+        bucket.contended_total_duration.fetch_add(duration, std::memory_order_relaxed);
+        bucket.contended_requested_bytes.fetch_add(
+            event->requested_bytes,
+            std::memory_order_relaxed);
+        bucket.contended_completed_bytes.fetch_add(
+            event->completed_bytes,
+            std::memory_order_relaxed);
+        update_maximum(bucket.contended_maximum_duration, duration);
+        return AggregateDisposition::Aggregated;
     }
 
-    bucket.api = event->api;
-    bucket.domain = event->domain;
-    bucket.outcome = outcome;
-    bucket.seen = saturating_add(bucket.seen, 1);
     bucket.count = saturating_add(bucket.count, 1);
     bucket.total_duration = saturating_add(bucket.total_duration, duration);
     bucket.maximum_duration = std::max(bucket.maximum_duration, duration);
+    bucket.total_requested_bytes = saturating_add(
+        bucket.total_requested_bytes,
+        event->requested_bytes);
+    bucket.total_completed_bytes = saturating_add(
+        bucket.total_completed_bytes,
+        event->completed_bytes);
     bucket.first_qpc = bucket.first_qpc == 0
         ? event->qpc_begin
         : std::min(bucket.first_qpc, event->qpc_begin);
     bucket.last_qpc = std::max(bucket.last_qpc, event->qpc_end);
-    const bool sample = bucket.seen == 1 || bucket.seen % kDetailSampleInterval == 0;
+    const bool sample = seen == 1 || seen % kDetailSampleInterval == 0;
     ReleaseSRWLockExclusive(&bucket.lock);
 
     if (sample) {
@@ -133,29 +217,47 @@ size_t EventAggregator::flush(
         return 0;
     }
     size_t count = 0;
-    for (Bucket& bucket : buckets_) {
+    for (size_t index = 0; index < buckets_.size(); ++index) {
         if (count >= capacity) {
             break;
         }
+        Bucket& bucket = buckets_[index];
         if (wait_for_bucket) {
             AcquireSRWLockExclusive(&bucket.lock);
         } else if (TryAcquireSRWLockExclusive(&bucket.lock) == FALSE) {
             continue;
         }
-        if (bucket.count != 0) {
+        const uint64_t contended_count =
+            bucket.contended_count.exchange(0, std::memory_order_relaxed);
+        const uint64_t contended_duration =
+            bucket.contended_total_duration.exchange(0, std::memory_order_relaxed);
+        const uint64_t contended_maximum =
+            bucket.contended_maximum_duration.exchange(0, std::memory_order_relaxed);
+        const uint64_t contended_requested =
+            bucket.contended_requested_bytes.exchange(0, std::memory_order_relaxed);
+        const uint64_t contended_completed =
+            bucket.contended_completed_bytes.exchange(0, std::memory_order_relaxed);
+        const uint64_t combined_count = saturating_add(bucket.count, contended_count);
+        if (combined_count != 0) {
+            const uint16_t api = static_cast<uint16_t>(index / kOutcomeCount);
+            const auto outcome = static_cast<AggregateOutcome>(index % kOutcomeCount);
             snapshots[count++] = AggregateSnapshot{
-                bucket.api,
-                bucket.domain,
-                bucket.outcome,
+                api,
+                bucket.domain.load(std::memory_order_relaxed),
+                outcome,
                 bucket.first_qpc,
                 bucket.last_qpc,
-                bucket.count,
-                bucket.total_duration,
-                bucket.maximum_duration,
+                combined_count,
+                saturating_add(bucket.total_duration, contended_duration),
+                std::max(bucket.maximum_duration, contended_maximum),
+                saturating_add(bucket.total_requested_bytes, contended_requested),
+                saturating_add(bucket.total_completed_bytes, contended_completed),
             };
             bucket.count = 0;
             bucket.total_duration = 0;
             bucket.maximum_duration = 0;
+            bucket.total_requested_bytes = 0;
+            bucket.total_completed_bytes = 0;
             bucket.first_qpc = 0;
             bucket.last_qpc = 0;
         }

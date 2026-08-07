@@ -49,13 +49,15 @@ ProcessObserver
 
 pending/completion 必须成对理解：pending 表示提交已被系统接受但尚未终结，不是致命错误；completion 通过 overlapped/correlation ID 回到提交事件。997、996、10035 等值必须同时检查 API、flags、raw error、last error、WSA error 和后续 completion，不能脱离调用语义只按数字判定掉线。
 
-## 4. 高频 wait/sync 聚合
+## 4. 高频 wait/sync 与 readiness 聚合
 
-普通快速 wait/sync 事件采用固定容量聚合，避免驱动 I/O 洪峰在数分钟内耗尽默认 session：
+普通快速 wait/sync 和可证明正常的 readiness 事件采用固定容量聚合，避免驱动 I/O 洪峰在数分钟内耗尽默认 session：
 
-- 适用范围为 wait/sync 域及 select、overlapped wait、IOCP wait 等预期阻塞 API；
-- failed、pending、completion、native status、250 ms 以上长尾、显式栈事件和 incident 窗口内事件一律保留完整明细；
-- 聚合锁只使用 `TryAcquireSRWLockExclusive`，业务 hook 竞争失败时直接保留当前明细，不等待聚合器；
+- 普通范围为 wait/sync 域及 select、overlapped wait、IOCP wait 等预期阻塞 API；
+- readiness 范围只包括 `recv/send` 成功或 WouldBlock、`WSAGetLastError` 的 10035/996/997、Mio `IOCTL_AFD_POLL` 提交/预期取消及其已关联 IOCP completion；
+- AFD poll 同步返回成功但仍投递 IOCP completion 时也会建立 correlation，不会形成两条孤立明细；
+- 上述范围之外的 failed、pending、completion、native status，以及 250 ms 以上长尾、显式栈事件和 incident 窗口内事件一律保留完整明细；
+- 聚合锁只使用 `TryAcquireSRWLockExclusive`；业务 hook 竞争失败时进入同桶固定原子旁路计数，不等待聚合器，也不放大全量日志；
 - 每个 API/结果类别的第 1 次及后续每 1024 次保留一条带 `SAMPLED` flag 的明细；
 - 独立 scanner 约每秒输出聚合，stop 在 hook 排空后输出残余聚合并再次排空 writer。
 
@@ -68,7 +70,8 @@ pending/completion 必须成对理解：pending 表示提交已被系统接受�
 | `object` | 本聚合代表的精确调用数 |
 | `auxiliary` | 所有调用耗时 ticks 的饱和求和 |
 | `result_code` | 单次最大耗时 ticks |
-| `control_code` | `0=success`、`1=timeout`、`2=abandoned`、`3=alerted` |
+| `requested_bytes` / `completed_bytes` | 本窗口请求/完成字节的饱和求和 |
+| `control_code` | `0=success`、`1=timeout`、`2=abandoned`、`3=alerted`、`4=would-block`、`5=pending`、`6=expected` |
 | `thread_id` | 固定为 0，表示跨线程汇总 |
 
 `SAMPLED` 明细已经包含在对应聚合的 `object` 计数中，统计总量时不能重复相加。异常退出最多可能失去最后一个尚未周期 flush 的聚合窗口；此时 session 本身也会明确为 incomplete，已写出的样本、长尾、错误和事故事件仍可使用。
@@ -80,9 +83,10 @@ pending/completion 必须成对理解：pending 表示提交已被系统接受�
 ```powershell
 cargo run --manifest-path windows/yddr/Cargo.toml --example session-inspect -- <session-directory>
 cargo run --manifest-path windows/yddr/Cargo.toml --example session-inspect -- <session-directory> --coverage-details
+cargo run --manifest-path windows/yddr/Cargo.toml --example session-inspect -- <session-directory> --winapi-details
 ```
 
-第一条输出摘要；只有 coverage 存在 unknown/failed 或需要审计明确排除项时才使用第二条输出逐项明细，避免正常分析被数百条已分类系统入口淹没。
+第一条输出摘要；只有 coverage 存在 unknown/failed 或需要审计明确排除项时才使用第二条。需要定位日志洪水、聚合缺口或某一 API 的 stored/represented 比例时使用第三条，避免正常分析被逐 API 数据淹没。
 
 工具会只读输出：
 

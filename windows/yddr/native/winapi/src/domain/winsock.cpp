@@ -114,7 +114,15 @@ int WSAAPI hook_recv(SOCKET socket, char* buffer, int length, int flags) noexcep
     if (failed) {
         event.flags |= YDDR_WINAPI_EVENT_FLAG_FAILED;
     }
-    finish_socket_event(observer, &event, last_error, wsa_error, failed);
+    if (failed && wsa_error == WSAEWOULDBLOCK) {
+        event.flags |= YDDR_WINAPI_EVENT_FLAG_NONBLOCKING;
+    }
+    finish_socket_event(
+        observer,
+        &event,
+        last_error,
+        wsa_error,
+        failed && wsa_error != WSAEWOULDBLOCK);
     return result;
 }
 
@@ -148,7 +156,15 @@ int WSAAPI hook_send(SOCKET socket, const char* buffer, int length, int flags) n
     if (failed) {
         event.flags |= YDDR_WINAPI_EVENT_FLAG_FAILED;
     }
-    finish_socket_event(observer, &event, last_error, wsa_error, failed);
+    if (failed && wsa_error == WSAEWOULDBLOCK) {
+        event.flags |= YDDR_WINAPI_EVENT_FLAG_NONBLOCKING;
+    }
+    finish_socket_event(
+        observer,
+        &event,
+        last_error,
+        wsa_error,
+        failed && wsa_error != WSAEWOULDBLOCK);
     return result;
 }
 

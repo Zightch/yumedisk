@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::PathBuf;
@@ -18,21 +19,22 @@ use yddr::winapi_event_flag;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut arguments = std::env::args_os().skip(1);
-    let directory = arguments
-        .next()
-        .map(PathBuf::from)
-        .ok_or("usage: session-inspect <yddr-session-directory> [--coverage-details]")?;
-    let coverage_details = match arguments.next() {
-        None => false,
-        Some(flag) if flag == "--coverage-details" => true,
-        Some(_) => {
+    let directory = arguments.next().map(PathBuf::from).ok_or(
+        "usage: session-inspect <yddr-session-directory> [--coverage-details] [--winapi-details]",
+    )?;
+    let mut coverage_details = false;
+    let mut winapi_details = false;
+    for argument in arguments {
+        if argument == "--coverage-details" {
+            coverage_details = true;
+        } else if argument == "--winapi-details" {
+            winapi_details = true;
+        } else {
             return Err(
-                "usage: session-inspect <yddr-session-directory> [--coverage-details]".into(),
+                "usage: session-inspect <yddr-session-directory> [--coverage-details] [--winapi-details]"
+                    .into(),
             );
         }
-    };
-    if arguments.next().is_some() {
-        return Err("usage: session-inspect <yddr-session-directory> [--coverage-details]".into());
     }
     let readback = read_session(&directory)?;
     let events = readback
@@ -79,6 +81,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .event_files
             .iter()
             .flat_map(|file| file.events.iter()),
+        winapi_details,
     )?;
 
     let stacks = StackReport::from_session(&readback)?;
@@ -166,6 +169,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn print_winapi_volume<'a>(
     events: impl Iterator<Item = &'a EventRecord>,
+    details: bool,
 ) -> Result<(), Box<dyn Error>> {
     let mut records = 0u64;
     let mut aggregate_records = 0u64;
@@ -173,12 +177,28 @@ fn print_winapi_volume<'a>(
     let mut sampled_details = 0u64;
     let mut aggregate_duration_ticks = 0u64;
     let mut aggregate_max_ticks = 0u64;
-    let mut aggregate_outcomes = [0u64; 4];
+    let mut aggregate_outcomes = [0u64; 7];
+    let mut volume = BTreeMap::<(u16, u8, u32), (u64, u64)>::new();
     for event in events {
         let Some(winapi) = decode_winapi_event(event)? else {
             continue;
         };
         records = records.saturating_add(1);
+        let category = if winapi.flags & yddr::winapi_event_flag::AGGREGATE != 0 {
+            2
+        } else if winapi.flags & yddr::winapi_event_flag::SAMPLED != 0 {
+            1
+        } else if winapi.flags & yddr::winapi_event_flag::INCIDENT_ACTIVE != 0 {
+            3
+        } else {
+            0
+        };
+        let represented = if category == 2 { winapi.object } else { 1 };
+        let entry = volume
+            .entry((winapi.api.raw(), category, winapi.control_code))
+            .or_default();
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = entry.1.saturating_add(represented);
         if winapi.flags & yddr::winapi_event_flag::SAMPLED != 0 {
             sampled_details = sampled_details.saturating_add(1);
         }
@@ -194,7 +214,7 @@ fn print_winapi_volume<'a>(
         }
     }
     println!(
-        "winapi records={} aggregate_records={} aggregate_calls={} sampled_details={} aggregate_duration_ticks={} aggregate_max_ticks={} aggregate_success={} aggregate_timeout={} aggregate_abandoned={} aggregate_alerted={}",
+        "winapi records={} aggregate_records={} aggregate_calls={} sampled_details={} aggregate_duration_ticks={} aggregate_max_ticks={} aggregate_success={} aggregate_timeout={} aggregate_abandoned={} aggregate_alerted={} aggregate_would_block={} aggregate_pending={} aggregate_expected={}",
         records,
         aggregate_records,
         aggregate_calls,
@@ -205,7 +225,17 @@ fn print_winapi_volume<'a>(
         aggregate_outcomes[1],
         aggregate_outcomes[2],
         aggregate_outcomes[3],
+        aggregate_outcomes[4],
+        aggregate_outcomes[5],
+        aggregate_outcomes[6],
     );
+    if details {
+        for ((api, category, control_code), (stored, represented)) in volume {
+            println!(
+                "winapi_volume api={api} category={category} control_code={control_code} stored={stored} represented={represented}"
+            );
+        }
+    }
     Ok(())
 }
 

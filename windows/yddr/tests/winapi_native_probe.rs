@@ -37,11 +37,14 @@ use yddr::decode_process_event;
 use yddr::decode_winapi_event;
 use yddr::install_process_session_manager;
 use yddr::read_session;
+use yddr::winapi_aggregate_outcome;
 use yddr::winapi_event_flag;
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(1);
 
 const SOCKET_ERROR: i32 = -1;
+const INVALID_SOCKET: usize = usize::MAX;
+const READINESS_CYCLES: u64 = 2_048;
 
 #[link(name = "Ws2_32")]
 unsafe extern "system" {
@@ -111,7 +114,9 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
     exercise_dynamic_resolution();
     exercise_tcp_send_and_receive();
     exercise_mio_afd_poll_cancellation();
+    exercise_mio_readiness_pressure();
     exercise_wait_aggregation();
+    exercise_terminal_socket_error();
     exercise_event_capacity();
 
     manager.stop().expect("stop integrated diagnostic session");
@@ -191,6 +196,72 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
                 && event.flags & winapi_event_flag::INCIDENT_START == 0
         }),
         "Mio AFD STATUS_CANCELLED completion was not correlated as expected"
+    );
+    assert!(
+        aggregate_calls(&events, WinApiId::RECV, winapi_aggregate_outcome::SUCCESS)
+            >= READINESS_CYCLES,
+        "successful readiness recv calls were not aggregated"
+    );
+    assert!(
+        aggregate_calls(
+            &events,
+            WinApiId::RECV,
+            winapi_aggregate_outcome::WOULD_BLOCK,
+        ) >= READINESS_CYCLES,
+        "WouldBlock readiness recv calls were not aggregated"
+    );
+    assert!(
+        aggregate_calls(
+            &events,
+            WinApiId::NT_DEVICE_IO_CONTROL_FILE,
+            winapi_aggregate_outcome::PENDING,
+        ) > 0,
+        "pending AFD polls were not aggregated"
+    );
+    assert!(
+        aggregate_calls(
+            &events,
+            WinApiId::GET_QUEUED_COMPLETION_STATUS_EX,
+            winapi_aggregate_outcome::SUCCESS,
+        ) > 0,
+        "successful AFD IOCP completions were not aggregated"
+    );
+    let readiness_details = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.api,
+                WinApiId::RECV
+                    | WinApiId::WSA_GET_LAST_ERROR
+                    | WinApiId::NT_DEVICE_IO_CONTROL_FILE
+                    | WinApiId::NT_CANCEL_IO_FILE_EX
+                    | WinApiId::GET_QUEUED_COMPLETION_STATUS_EX
+            ) && event.flags & winapi_event_flag::SAMPLED != 0
+        })
+        .count();
+    assert!(
+        readiness_details < 64,
+        "readiness detail sampling was not bounded: {readiness_details}"
+    );
+    assert!(
+        events
+            .iter()
+            .filter(|event| {
+                matches!(event.api, WinApiId::RECV | WinApiId::WSA_GET_LAST_ERROR)
+                    && event.raw_error == 10_035
+            })
+            .all(|event| event.flags & winapi_event_flag::STACK == 0),
+        "benign WouldBlock events unexpectedly captured stacks"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.api == WinApiId::RECV
+                && event.flags & winapi_event_flag::FAILED != 0
+                && event.flags & winapi_event_flag::AGGREGATE == 0
+                && event.flags & winapi_event_flag::STACK != 0
+                && event.raw_error != 10_035
+        }),
+        "terminal recv failure was aggregated or lost its stack"
     );
     assert!(
         events
@@ -300,6 +371,18 @@ fn exercise_event_capacity() {
     }
 }
 
+fn aggregate_calls(events: &[yddr::WinApiEvent], api: WinApiId, outcome: u32) -> u64 {
+    events
+        .iter()
+        .filter(|event| {
+            event.api == api
+                && event.flags & winapi_event_flag::AGGREGATE != 0
+                && event.control_code == outcome
+        })
+        .map(|event| event.object)
+        .sum()
+}
+
 fn exercise_wait_aggregation() {
     for _ in 0..4_096 {
         // SAFETY: Sleep has no pointer arguments and zero milliseconds only yields the thread.
@@ -404,6 +487,61 @@ fn exercise_mio_afd_poll_cancellation() {
     poll.poll(&mut events, Some(Duration::from_millis(100)))
         .expect("drain cancelled Mio AFD poll");
     drop(server);
+}
+
+fn exercise_mio_readiness_pressure() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind readiness listener");
+    let address = listener.local_addr().expect("readiness listener address");
+    let client = TcpStream::connect(address).expect("connect readiness client");
+    let (mut server, _) = listener.accept().expect("accept readiness connection");
+    server.set_nodelay(true).expect("disable readiness Nagle");
+    client
+        .set_nonblocking(true)
+        .expect("enable readiness nonblocking mode");
+    let mut client = MioTcpStream::from_std(client);
+    let mut poll = Poll::new().expect("create readiness poll");
+    poll.registry()
+        .register(&mut client, Token(11), Interest::READABLE)
+        .expect("register readiness client");
+    let mut events = Events::with_capacity(8);
+    let mut byte = [0_u8; 1];
+    for cycle in 0..READINESS_CYCLES {
+        server
+            .write_all(&[(cycle & 0xff) as u8])
+            .expect("write readiness byte");
+        let mut readable = false;
+        for _ in 0..4 {
+            poll.poll(&mut events, Some(Duration::from_secs(1)))
+                .expect("poll readiness event");
+            if events
+                .iter()
+                .any(|event| event.token() == Token(11) && event.is_readable())
+            {
+                readable = true;
+                break;
+            }
+        }
+        assert!(readable, "readiness cycle {cycle} did not become readable");
+        assert_eq!(client.read(&mut byte).expect("read readiness byte"), 1);
+        assert_eq!(byte[0], (cycle & 0xff) as u8);
+        assert_eq!(
+            client
+                .read(&mut byte)
+                .expect_err("drained readiness socket must WouldBlock")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+fn exercise_terminal_socket_error() {
+    let mut byte = [0_u8; 1];
+    // SAFETY: INVALID_SOCKET is intentionally used to verify that a real Winsock failure remains
+    // a detailed event; Winsock does not dereference the provided buffer for an invalid socket.
+    assert_eq!(
+        unsafe { winsock_recv(INVALID_SOCKET, byte.as_mut_ptr(), byte.len() as i32, 0) },
+        SOCKET_ERROR
+    );
 }
 
 fn unique_test_root() -> PathBuf {

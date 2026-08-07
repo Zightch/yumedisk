@@ -473,9 +473,14 @@ void Observer::flush_aggregates(bool wait_for_bucket) noexcept {
                 static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
             ? std::numeric_limits<int64_t>::max()
             : static_cast<int64_t>(snapshot.maximum_duration);
-        event.requested_bytes = snapshot.count > std::numeric_limits<uint32_t>::max()
+        event.requested_bytes = snapshot.total_requested_bytes >
+                std::numeric_limits<uint32_t>::max()
             ? std::numeric_limits<uint32_t>::max()
-            : static_cast<uint32_t>(snapshot.count);
+            : static_cast<uint32_t>(snapshot.total_requested_bytes);
+        event.completed_bytes = snapshot.total_completed_bytes >
+                std::numeric_limits<uint32_t>::max()
+            ? std::numeric_limits<uint32_t>::max()
+            : static_cast<uint32_t>(snapshot.total_completed_bytes);
         event.control_code = static_cast<uint32_t>(snapshot.outcome);
         enqueue_event(event);
     }

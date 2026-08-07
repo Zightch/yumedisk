@@ -8,6 +8,7 @@ namespace yddr::winapi::file_device {
 namespace {
 
 constexpr NTSTATUS kStatusPending = static_cast<NTSTATUS>(0x00000103L);
+constexpr NTSTATUS kStatusSuccess = static_cast<NTSTATUS>(0x00000000L);
 constexpr NTSTATUS kStatusCancelled = static_cast<NTSTATUS>(0xC0000120UL);
 constexpr uint32_t kAfdPollControlCode = 0x00012024;
 
@@ -256,6 +257,9 @@ void observe_native_submission(
     int wsa_error) noexcept {
     const bool pending = status == kStatusPending;
     const bool failed = status < 0;
+    const bool synchronous_afd_completion =
+        status == kStatusSuccess && api == YDDR_WINAPI_API_NT_DEVICE_IO_CONTROL_FILE &&
+        control_code == kAfdPollControlCode && completion_context != nullptr;
     const IoStatusSnapshot io = pending ? IoStatusSnapshot{} : read_io_status(io_status_block);
     YddrWinApiEvent event = observer.make_event(
         YDDR_WINAPI_EVENT_API_RETURN,
@@ -276,8 +280,10 @@ void observe_native_submission(
     if (failed) {
         event.flags |= YDDR_WINAPI_EVENT_FLAG_FAILED;
     }
-    if (pending && io_status_block != nullptr) {
-        event.flags |= YDDR_WINAPI_EVENT_FLAG_PENDING;
+    if ((pending || synchronous_afd_completion) && io_status_block != nullptr) {
+        if (pending) {
+            event.flags |= YDDR_WINAPI_EVENT_FLAG_PENDING;
+        }
         add_pending(
             observer,
             &event,
