@@ -45,13 +45,17 @@ struct AggregateSnapshot {
     uint64_t maximum_duration = 0;
     uint64_t total_requested_bytes = 0;
     uint64_t total_completed_bytes = 0;
+    uint32_t device_command = 0;
+    bool has_device_command = false;
 };
 
 class EventAggregator final {
 public:
     static constexpr size_t kApiCount = YDDR_WINAPI_API_CANCEL_IO + 1;
     static constexpr size_t kOutcomeCount = 7;
-    static constexpr size_t kMaximumSnapshots = kApiCount * kOutcomeCount;
+    static constexpr size_t kAggregationKeyCount = 9;
+    static constexpr size_t kMaximumSnapshots =
+        kApiCount * kOutcomeCount * kAggregationKeyCount;
 
     EventAggregator() = default;
     EventAggregator(const EventAggregator&) = delete;

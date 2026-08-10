@@ -45,6 +45,7 @@ static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(1);
 const SOCKET_ERROR: i32 = -1;
 const INVALID_SOCKET: usize = usize::MAX;
 const READINESS_CYCLES: u64 = 2_048;
+const ERROR_INVALID_DATA: u32 = 13;
 
 #[link(name = "Ws2_32")]
 unsafe extern "system" {
@@ -383,11 +384,11 @@ fn native_observer_events_cross_the_rust_provider_and_store_boundary() {
 
 fn exercise_event_capacity() {
     for _ in 0..2_000 {
-        // Keep this capacity test on an unaggregated error-domain API. Wait/sync APIs are
-        // deliberately sampled by the native observer and are covered by the native probe.
+        // Keep this capacity test on a nonzero error-domain detail. Successful GetLastError is
+        // deliberately aggregated because real driver loops call it after every normal I/O.
         unsafe {
-            SetLastError(0);
-            assert_eq!(GetLastError(), 0);
+            SetLastError(ERROR_INVALID_DATA);
+            assert_eq!(GetLastError(), ERROR_INVALID_DATA);
         }
     }
 }

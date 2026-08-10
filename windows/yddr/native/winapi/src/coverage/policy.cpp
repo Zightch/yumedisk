@@ -263,6 +263,7 @@ CoveragePolicy classify_unhooked_api(
     if (is_setup_or_metadata_api(function_name) ||
         _stricmp(function_name, "SetFileCompletionNotificationModes") == 0 ||
         _stricmp(function_name, "CancelSynchronousIo") == 0 ||
+        _stricmp(function_name, "CreatePipe") == 0 ||
         _stricmp(function_name, "CreateNamedPipeW") == 0 ||
         _stricmp(function_name, "ConnectNamedPipe") == 0 ||
         _stricmp(function_name, "DisconnectNamedPipe") == 0 ||

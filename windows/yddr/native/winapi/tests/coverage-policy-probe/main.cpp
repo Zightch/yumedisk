@@ -56,6 +56,13 @@ int main() {
         YDDR_WINAPI_COVERAGE_REASON_HIGH_FREQUENCY_DEFERRED);
     valid &= expect_policy(
         "kernel32.dll",
+        "CreatePipe",
+        false,
+        YDDR_WINAPI_COVERAGE_EXCLUDED,
+        YDDR_WINAPI_DOMAIN_OTHER,
+        YDDR_WINAPI_COVERAGE_REASON_SETUP_OR_METADATA_ONLY);
+    valid &= expect_policy(
+        "kernel32.dll",
         "WakeAllConditionVariable",
         false,
         YDDR_WINAPI_COVERAGE_EXCLUDED,

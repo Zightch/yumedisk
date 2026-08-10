@@ -2,23 +2,26 @@
 
 本文档整理当前多机联调环境的机器信息、机器角色、MCP 工具、文件传输方式、抓包口径和操作约束，作为跨主机验证与故障调试的统一参考。
 
-更新时间：2026-07-21
+更新时间：2026-08-10
 
 ## 1. 机器信息
 
 ### 1.1 基础信息表
 
-| 机器 | MCP 名称 | 主机名 | 系统 | PowerShell | IPv4 | 关键盘符 |
+| 机器 | MCP 名称 | 主机名 | 系统 | 终端 | IPv4 | 关键盘符 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 本机 | `localhost` | `LAPTOP-ZIGHTCH` | `Microsoft Windows 11 专业工作站版` `10.0.26200` | `7.6.2` | `192.168.86.1`, `192.168.23.1` | `C:`, `D:`, `Z:` |
-| Win10 虚拟机 | `vm_win10` | `DESKTOP-7681BD7` | `Microsoft Windows 10 专业工作站版` `10.0.19045` | `7.6.2` | `192.168.86.129` | `C:`, `Z:` |
-| Win11 虚拟机 | `vm_win11` | `TEST` | `Microsoft Windows 11 专业工作站版` `10.0.26100` | `7.6.2` | `192.168.86.128` | `C:`, `Y:` |
+| 本机 | `localhost` | `LAPTOP-ZIGHTCH` | `Microsoft Windows 11 专业工作站版` `10.0.26200` | `pwsh 7.6.4` | `192.168.86.1`, `192.168.23.1` | `C:`, `D:`, `Z:` |
+| Win10 虚拟机 | `vm_win10` | `DESKTOP-7681BD7` | `Microsoft Windows 10 专业工作站版` `10.0.19045` | `pwsh 7.6.2` | `192.168.86.129` | `C:`, `Z:` |
+| Win11 虚拟机 | `vm_win11` | `TEST` | `Microsoft Windows 11 专业工作站版` `10.0.26100` | `pwsh 7.6.2` | `192.168.86.128` | `C:`, `Y:` |
+| PVE Win10 虚拟机 | `pve-2500k-scnc-vm_win10` | `DESKTOP-THTKJHE` | `Windows 10 专业版` | `pwsh 7.6.4` | `lp.staticplant.top`, 端口号范围 10000-10999, 80-89, 443, 8000-8999, 9736-9739, 9836-9839 | `C:` |
+| 公网 linux 服务器 | `linux_server-root` |  | linux | bash | `sxjc1.staticplant.top`, 端口号范围 10711-10719 |  |
 
 ### 1.2 目录与网络补充
 
 - 本机仓库工作目录：`C:\Users\Zightch\Desktop\driver`
 - `vm_win10` 当前默认目录：`C:\Users\0\Desktop`
 - `vm_win11` 当前默认目录：`C:\Users\0\Desktop`
+- `pve-2500k-scnc-vm_win10` 当前默认目录：以首次环境探查结果为准，不在探查前假定用户目录或盘符。
 - 本机联调相关网卡：
   - `VMnet1`: `192.168.86.1/24`
   - `VMnet0`: `192.168.23.1/24`
@@ -42,6 +45,11 @@
   - Win11 行为验证机
   - 可承载 `gateway`、`storer`、`rust-cli`、驱动或原生测试程序
   - 适合做 Win11 对照实验
+- `pve-2500k-scnc-vm_win10`：
+  - 新增的 Win10 联调验证机
+  - 可承载 `gateway`、`storer`、`rust-cli`、驱动或原生测试程序
+  - 通过 `lp.staticplant.top` 访问主机侧 HTTP、YumeDisk server 和 custom 联调端口
+  - 当前用于替代关机状态的 `vm_win10` / `vm_win11` 承担真实测试
 
 ### 2.2 角色分配建议
 
@@ -57,11 +65,14 @@
 | 目标 | 权限级别 | 说明 |
 | --- | --- | --- |
 | `localhost` | 普通权限 | 本机日常读写文件、执行 PowerShell |
-| `localhost_admin` | 管理员权限 | 需要管理员权限的本机动作 |
+| `localhost-admin` | 管理员权限 | 需要管理员权限的本机动作 |
 | `vm_win10` | 普通权限 | Win10 虚拟机联调入口 |
-| `vm_win10_admin` | 管理员权限 | Win10 虚拟机管理员动作 |
+| `vm_win10-admin` | 管理员权限 | Win10 虚拟机管理员动作 |
 | `vm_win11` | 普通权限 | Win11 虚拟机联调入口 |
-| `vm_win11_admin` | 管理员权限 | Win11 虚拟机管理员动作 |
+| `vm_win11-admin` | 管理员权限 | Win11 虚拟机管理员动作 |
+| `linux_server-root` | root 权限 | 公网 linux 服务器任何动作 |
+| `pve-2500k-scnc-vm_win10` | 普通权限 | PVE 上新增的 Win10 联调虚拟机 |
+| `pve-2500k-scnc-vm_win10-admin` | 管理员权限 | PVE Win10 联调虚拟机管理员动作 |
 
 ### 3.2 共同能力
 
@@ -69,7 +80,7 @@
 
 - `read_file`
 - `edit_file`
-- `execute_pwsh`
+- `execute_pwsh/bash`
 - `terminal_start`
 - `terminal_read`
 - `terminal_write`
@@ -80,19 +91,21 @@
 ### 3.3 使用约定
 
 - 非必需场景默认只使用非管理员 MCP。
-- 一次性命令优先用 `execute_pwsh`。
+- 一次性命令优先用 `execute_pwsh/bash`。
 - 需要长期运行程序、持续看日志、分步交互时使用 `terminal_*`。
 - 如果一个验证场景会同时跑多个进程，建议一个进程对应一个终端会话。
 - 联调结束后要主动关闭遗留终端，避免影响下一轮验证。
 - 清理联调残留进程时，不要误杀承载 MCP 的常驻进程。
   - 当前已知需要保护的典型例子包括：
-    - `runner.exe --port 8013`
-    - `runner.exe --port 8014`
-    - `runner.py`
+    - `runner_pwsh.exe --port 801x`
+    - `runner_bash.exe --port 801x`
+    - `runner_pwsh.py`
+    - `runner_bash.py`
   - 还要保护承载产物下发的 `python -m http.server`。
     - 本机当前典型例子：
-      - `python.exe -m http.server 80 --bind 192.168.86.1`
-    - `vm_win10`、`vm_win11` 如果也临时承担 HTTP 分发，同样不要把对应 `python.exe -m http.server ...` 当作普通测试残留进程清掉。
+      - `python.exe -m http.server 11000`
+- `vm_win10`、`vm_win11` 如果也临时承担 HTTP 分发，同样不要把对应 `python.exe -m http.server ...` 当作普通测试残留进程清掉。
+  - `pve-2500k-scnc-vm_win10` 上的 MCP runner、HTTP 服务和联调常驻进程同样属于保护对象；清理时必须按会话、PID 或完整命令行精确处理。
   - 如果这些进程被清掉，对应 MCP 会直接断开，后续无法继续通过该目标执行命令。
   - 清理进程时应优先按明确的测试程序名、目标命令行或终端会话 ID 精确回收，不要做宽泛的 `python.exe` / `runner.exe` 全量清杀。
 
@@ -111,7 +124,7 @@
 - 这类程序通常不会立即退出。
 - 联调时经常需要持续看日志、等待异步输出、分步输入命令或在运行中注入动作。
 
-以下程序或场景，默认适合使用 `execute_pwsh`：
+以下程序或场景，默认适合使用 `execute_pwsh/bash`：
 
 - `mkfs`
 - 其他一次性执行、执行完即可返回结果的命令行工具
@@ -125,20 +138,37 @@
 
 ### 4.1 主机 HTTP 分发
 
-- 当前本机 HTTP 入口：`http://192.168.86.1/`
-- 当前监听方式：`python -m http.server 80 --bind 192.168.86.1`
+- 当前本机文件服务器入口：`http://192.168.86.1:11000/`
+- 当前本机文件服务器根目录：`C:\Users\Zightch\Desktop`
+- `11000` 仅表示本机当前分发服务的监听端口；实际访问入口以目标机器能连通的地址为准。
+- `pve-2500k-scnc-vm_win10` 获取本机桌面文件时，统一使用 `http://sxjc1.staticplant.top:11000/`；该入口的根目录仍是本机桌面。
+- 新增 PVE 主机可通过 `http://lp.staticplant.top:<http-port>/` 访问公开 HTTP 入口；公开 HTTP 端口范围为 `80-89`、`443` 和 `8000-8999`，具体端口必须先探测，不得假定某个端口一定承载当前目录。
 - 当前监听进程：
   - 进程名：`python.exe`
   - 进程路径：`C:\Users\Zightch\.conda\envs\zightch\python.exe`
-- 2026-06-17 已确认：
-  - `vm_win10` 访问 `http://192.168.86.1` 返回 `200`
-  - `vm_win11` 访问 `http://192.168.86.1` 返回 `200`
+- 目标主机分发前必须先做连通性、HTTP 状态码、目录根路径和产物 SHA-256 校验；不能因为 HTTP 返回成功就默认下载的是最新构建产物。
 
 适用场景：
 
 - 从本机构建后向 VM 分发驱动、可执行文件、脚本和测试数据
 - 在 VM 中快速查看本机目录内容
 - 不共享仓库工作区时的统一下载入口
+
+在本机 `11000` 服务下，仓库中的相对路径以桌面为根。例如本项目位于桌面 `driver` 目录时，分发 URL 使用：
+
+```text
+http://192.168.86.1:11000/driver/<relative-path>
+```
+
+向 `pve-2500k-scnc-vm_win10` 分发时，若 `11000` 不在该主机可达端口范围内，应使用 `lp.staticplant.top` 上已开放的 HTTP 端口，先通过目录探查确定实际文件入口，再下载并校验。
+
+`pve-2500k-scnc-vm_win10` 回传文件时，先在该主机的交互式终端中启动临时 HTTP 服务，例如：
+
+```powershell
+python -m http.server <port> --directory <directory>
+```
+
+本机通过 `http://lp.staticplant.top:<port>/<path>` 获取文件。临时服务必须使用交互式终端保持常驻，验证结束后关闭对应终端；回传文件仍需校验大小和 SHA-256，不能仅凭 HTTP 下载成功判断文件正确。
 
 ### 4.2 rclone 共享盘
 
@@ -172,7 +202,7 @@
 
 #### 4.2.4 当前建议
 
-- 产物分发的主路径仍然优先使用 `http://192.168.86.1/`。
+- 产物分发的主路径仍然优先使用 `http://192.168.86.1:11000/`。
 - rclone 共享盘更适合作为补充通道，尤其适合一次性投放完整产物。
 - 如果某端刚写入而另一端没立刻看到，先考虑同步延迟，等待后再刷新和复查。
 - 不要把共享盘当作“可原地编辑”的工作目录使用。
@@ -185,7 +215,14 @@
 - 本机通过 `VMnet1` 暴露主机侧地址 `192.168.86.1/24`。
 - `vm_win10` 当前地址：`192.168.86.129`
 - `vm_win11` 当前地址：`192.168.86.128`
-- 当前虚拟机访问本机产物和目录列表时，统一走 `http://192.168.86.1/`
+- 普通 VM 访问本机产物和目录列表时，统一走 `http://192.168.86.1:11000/`；PVE Win10 使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
+- `pve-2500k-scnc-vm_win10` 的主机侧统一域名为 `lp.staticplant.top`。
+- 该主机公开端口范围：
+  - HTTP：`80-89`、`443`、`8000-8999`
+  - YumeDisk server：`9736-9739`、`9836-9839`
+  - custom：TCP 与 UDP 均可用，端口 `10000-10999`
+- 上述端口范围只说明允许探测的边界，不说明具体服务固定绑定在哪个端口；每轮联调必须先用连通性检查确认实际 listener。
+- `pve-2500k-scnc-vm_win10` 预装 Conda。进入该主机后先执行 `conda env list`、`conda info` 和 `Get-Command conda`，确认存在名为 `0` 的环境，再执行 `conda activate 0` 或使用 `conda run -n 0`；禁止直接修改 `base`，也禁止在未确认环境的情况下构建或运行测试程序。
 
 ### 5.2 `Npcap` 抓包口径
 
@@ -249,11 +286,12 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
 ## 6. 推荐工作流
 
 1. 在本机构建目标产物。
-2. 优先通过 `http://192.168.86.1/` 向目标 VM 分发文件。
+2. 优先通过 `http://192.168.86.1:11000/` 向普通 VM 分发文件；向 `pve-2500k-scnc-vm_win10` 分发时使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
 3. 如果要使用共享盘，先确认使用的是文档中约定的可写目录，而不是挂载盘根目录。
-4. `gateway`、`storer`、`rust-cli` 等常驻或交互式程序用 `terminal_*` 运行；`mkfs` 这类一次性工具直接用 `execute_pwsh`。
-5. 如果要抓包，在目标流量经过的机器上使用 `Npcap + dumpcap`；同机自连选择回环接口，跨机流量选择对应实体网卡。
-6. 验证结束后关闭遗留终端，并回收临时抓包文件与调试产物。
+4. 在 `pve-2500k-scnc-vm_win10` 上确认并切换到 Conda `0` 环境；不要直接动 `base`。
+5. `gateway`、`storer`、`rust-cli` 等常驻或交互式程序用 `terminal_*` 运行；`mkfs` 这类一次性工具直接用 `execute_pwsh`。
+6. 如果要抓包，在目标流量经过的机器上使用 `Npcap + dumpcap`；同机自连选择回环接口，跨机流量选择对应实体网卡。
+7. 验证结束后关闭遗留终端，并回收临时抓包文件与调试产物。
 
 ## 7. 使用约束
 
@@ -265,3 +303,4 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
   - `Npcap` 或 Wireshark 安装状态、抓包接口名称发生变化
   - 共享盘可写目录发生变化
   - 共享盘同步延迟或写入限制的行为发生变化
+  - `pve-2500k-scnc-vm_win10` 的 MCP 名称、Conda 环境、`lp.staticplant.top` 端口范围或可达性发生变化

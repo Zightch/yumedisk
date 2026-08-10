@@ -418,7 +418,8 @@ void Observer::submit(YddrWinApiEvent event, bool capture) noexcept {
     const bool slow_stack = duration >= (qpc_frequency_ * kSlowStackMilliseconds) / 1000;
     const bool slow_incident =
         duration >= (qpc_frequency_ * kSlowIncidentMilliseconds) / 1000 &&
-        !is_expected_blocking_api(event.api);
+        !is_expected_blocking_api(event.api) &&
+        (event.flags & YDDR_WINAPI_EVENT_FLAG_EXPECTED) == 0;
     const bool meaningful_failure =
         (event.flags & YDDR_WINAPI_EVENT_FLAG_FAILED) != 0 && !benign_failure(event);
     if (meaningful_failure || slow_incident) {
@@ -482,6 +483,10 @@ void Observer::flush_aggregates(bool wait_for_bucket) noexcept {
             ? std::numeric_limits<uint32_t>::max()
             : static_cast<uint32_t>(snapshot.total_completed_bytes);
         event.control_code = static_cast<uint32_t>(snapshot.outcome);
+        if (snapshot.has_device_command) {
+            event.flags |= YDDR_WINAPI_EVENT_FLAG_DEVICE_COMMAND;
+            event.device_command = snapshot.device_command;
+        }
         enqueue_event(event);
     }
 }

@@ -20,6 +20,19 @@ constexpr uint32_t kStandardForbiddenFlags =
 constexpr int32_t kWsaWouldBlock = WSAEWOULDBLOCK;
 constexpr int32_t kIoIncomplete = ERROR_IO_INCOMPLETE;
 constexpr uint32_t kAfdPollControlCode = 0x00012024;
+constexpr uint32_t kYumeDiskAppCommandControlCode = 0x00222402;
+constexpr size_t kInvalidAggregationKey = EventAggregator::kAggregationKeyCount;
+constexpr std::array<uint32_t, EventAggregator::kAggregationKeyCount> kDeviceCommands{
+    0,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    27,
+    28,
+};
 
 uint64_t saturating_add(uint64_t left, uint64_t right) noexcept {
     return left > std::numeric_limits<uint64_t>::max() - right
@@ -78,13 +91,78 @@ bool readiness_event(const YddrWinApiEvent& event) noexcept {
     }
 }
 
-bool eligible(const YddrWinApiEvent& event, bool preserve_detail) noexcept {
+size_t aggregation_key(const YddrWinApiEvent& event) noexcept {
+    if ((event.flags & YDDR_WINAPI_EVENT_FLAG_DEVICE_COMMAND) == 0) {
+        return 0;
+    }
+    if (event.control_code != kYumeDiskAppCommandControlCode) {
+        return kInvalidAggregationKey;
+    }
+    for (size_t index = 1; index < kDeviceCommands.size(); ++index) {
+        if (event.device_command == kDeviceCommands[index]) {
+            return index;
+        }
+    }
+    return kInvalidAggregationKey;
+}
+
+bool normal_completion_event(const YddrWinApiEvent& event) noexcept {
+    switch (event.api) {
+    case YDDR_WINAPI_API_GET_OVERLAPPED_RESULT:
+    case YDDR_WINAPI_API_GET_QUEUED_COMPLETION_STATUS:
+    case YDDR_WINAPI_API_GET_QUEUED_COMPLETION_STATUS_EX:
+        return (event.flags & YDDR_WINAPI_EVENT_FLAG_COMPLETION) != 0 &&
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_FAILED) == 0;
+    default:
+        return false;
+    }
+}
+
+bool normal_file_io_event(const YddrWinApiEvent& event) noexcept {
+    switch (event.api) {
+    case YDDR_WINAPI_API_READ_FILE:
+    case YDDR_WINAPI_API_WRITE_FILE:
+    case YDDR_WINAPI_API_READ_FILE_EX:
+    case YDDR_WINAPI_API_WRITE_FILE_EX:
+    case YDDR_WINAPI_API_NT_READ_FILE:
+    case YDDR_WINAPI_API_NT_WRITE_FILE:
+        return (event.flags & YDDR_WINAPI_EVENT_FLAG_FAILED) == 0 ||
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_PENDING) != 0;
+    default:
+        return false;
+    }
+}
+
+bool eligible(
+    const YddrWinApiEvent& event,
+    bool preserve_detail,
+    size_t key) noexcept {
     if (preserve_detail || event.event_kind != YDDR_WINAPI_EVENT_API_RETURN ||
         event.api <= YDDR_WINAPI_API_NONE || event.api >= EventAggregator::kApiCount ||
         (event.flags & kAlwaysForbiddenFlags) != 0) {
         return false;
     }
+    if ((event.flags & YDDR_WINAPI_EVENT_FLAG_DEVICE_COMMAND) != 0) {
+        if (key == 0 || key == kInvalidAggregationKey) {
+            return false;
+        }
+        const bool terminal_failure =
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_FAILED) != 0 &&
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_PENDING) == 0 &&
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_EXPECTED) == 0;
+        return !terminal_failure;
+    }
     if (readiness_event(event)) {
+        return true;
+    }
+    if (event.api == YDDR_WINAPI_API_GET_LAST_ERROR &&
+        event.raw_error == ERROR_SUCCESS) {
+        return true;
+    }
+    if (normal_completion_event(event)) {
+        return true;
+    }
+    if (normal_file_io_event(event)) {
         return true;
     }
     return
@@ -123,9 +201,12 @@ AggregateOutcome classify_outcome(const YddrWinApiEvent& event) noexcept {
     return AggregateOutcome::Success;
 }
 
-size_t bucket_index(uint16_t api, AggregateOutcome outcome) noexcept {
-    return static_cast<size_t>(api) * EventAggregator::kOutcomeCount +
-        static_cast<size_t>(outcome);
+size_t bucket_index(uint16_t api, AggregateOutcome outcome, size_t key) noexcept {
+    return
+        (static_cast<size_t>(api) * EventAggregator::kOutcomeCount +
+            static_cast<size_t>(outcome)) *
+            EventAggregator::kAggregationKeyCount +
+        key;
 }
 
 void update_maximum(std::atomic<uint64_t>& maximum, uint64_t value) noexcept {
@@ -166,11 +247,15 @@ AggregateDisposition EventAggregator::observe(
     YddrWinApiEvent* event,
     uint64_t duration,
     bool preserve_detail) noexcept {
-    if (event == nullptr || !eligible(*event, preserve_detail)) {
+    if (event == nullptr) {
+        return AggregateDisposition::NotAggregated;
+    }
+    const size_t key = aggregation_key(*event);
+    if (!eligible(*event, preserve_detail, key)) {
         return AggregateDisposition::NotAggregated;
     }
     const AggregateOutcome outcome = classify_outcome(*event);
-    Bucket& bucket = buckets_[bucket_index(event->api, outcome)];
+    Bucket& bucket = buckets_[bucket_index(event->api, outcome, key)];
     const uint64_t seen = bucket.seen.fetch_add(1, std::memory_order_relaxed) + 1;
     bucket.domain.store(event->domain, std::memory_order_relaxed);
     if (TryAcquireSRWLockExclusive(&bucket.lock) == FALSE) {
@@ -239,8 +324,11 @@ size_t EventAggregator::flush(
             bucket.contended_completed_bytes.exchange(0, std::memory_order_relaxed);
         const uint64_t combined_count = saturating_add(bucket.count, contended_count);
         if (combined_count != 0) {
-            const uint16_t api = static_cast<uint16_t>(index / kOutcomeCount);
-            const auto outcome = static_cast<AggregateOutcome>(index % kOutcomeCount);
+            const size_t key = index % kAggregationKeyCount;
+            const size_t api_outcome = index / kAggregationKeyCount;
+            const uint16_t api = static_cast<uint16_t>(api_outcome / kOutcomeCount);
+            const auto outcome =
+                static_cast<AggregateOutcome>(api_outcome % kOutcomeCount);
             snapshots[count++] = AggregateSnapshot{
                 api,
                 bucket.domain.load(std::memory_order_relaxed),
@@ -252,6 +340,8 @@ size_t EventAggregator::flush(
                 std::max(bucket.maximum_duration, contended_maximum),
                 saturating_add(bucket.total_requested_bytes, contended_requested),
                 saturating_add(bucket.total_completed_bytes, contended_completed),
+                kDeviceCommands[key],
+                key != 0,
             };
             bucket.count = 0;
             bucket.total_duration = 0;

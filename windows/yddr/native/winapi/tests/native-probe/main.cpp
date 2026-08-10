@@ -633,6 +633,60 @@ struct PipeWriterContext {
     DWORD error = ERROR_SUCCESS;
 };
 
+struct DelayedPipeWriterContext {
+    HANDLE start = nullptr;
+    HANDLE pipe = nullptr;
+    DWORD error = ERROR_SUCCESS;
+};
+
+DWORD WINAPI delayed_pipe_writer(void* raw) {
+    auto* context = static_cast<DelayedPipeWriterContext*>(raw);
+    if (WaitForSingleObject(context->start, 5000) != WAIT_OBJECT_0) {
+        context->error = ERROR_TIMEOUT;
+        return 1;
+    }
+    Sleep(2100);
+    const char payload = 'p';
+    DWORD written = 0;
+    const BOOL result = WriteFile(context->pipe, &payload, sizeof(payload), &written, nullptr);
+    context->error = result != FALSE && written == sizeof(payload)
+        ? ERROR_SUCCESS
+        : GetLastError();
+    return context->error == ERROR_SUCCESS ? 0 : 1;
+}
+
+bool exercise_expected_blocking_pipe_read() {
+    HANDLE read_pipe = nullptr;
+    HANDLE write_pipe = nullptr;
+    if (CreatePipe(&read_pipe, &write_pipe, nullptr, 0) == FALSE) {
+        return false;
+    }
+    HANDLE start = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    DelayedPipeWriterContext context{start, write_pipe, ERROR_SUCCESS};
+    HANDLE writer = start != nullptr
+        ? CreateThread(nullptr, 0, &delayed_pipe_writer, &context, 0, nullptr)
+        : nullptr;
+    bool success = start != nullptr && writer != nullptr;
+    char payload = 0;
+    DWORD read = 0;
+    if (success) {
+        success = SetEvent(start) != FALSE &&
+            ReadFile(read_pipe, &payload, sizeof(payload), &read, nullptr) != FALSE &&
+            payload == 'p' && read == sizeof(payload);
+    }
+    if (writer != nullptr) {
+        success = WaitForSingleObject(writer, 5000) == WAIT_OBJECT_0 &&
+            context.error == ERROR_SUCCESS && success;
+        CloseHandle(writer);
+    }
+    if (start != nullptr) {
+        CloseHandle(start);
+    }
+    CloseHandle(write_pipe);
+    CloseHandle(read_pipe);
+    return success;
+}
+
 DWORD WINAPI pipe_writer(void* raw) {
     auto* context = static_cast<PipeWriterContext*>(raw);
     HANDLE pipe = INVALID_HANDLE_VALUE;
@@ -863,6 +917,15 @@ int wmain(int argc, wchar_t** argv) {
     }
     YDDR_CHECK(slow_sleep_found);
     YDDR_CHECK((slow_sleep_flags & YDDR_WINAPI_EVENT_FLAG_INCIDENT_START) == 0);
+    YDDR_CHECK(exercise_expected_blocking_pipe_read());
+    uint32_t slow_pipe_flags = 0;
+    YDDR_CHECK(find_slow_api_flags(
+        11,
+        YDDR_WINAPI_API_READ_FILE,
+        static_cast<uint64_t>(qpc_frequency.QuadPart) * 2,
+        &slow_pipe_flags));
+    YDDR_CHECK((slow_pipe_flags & YDDR_WINAPI_EVENT_FLAG_EXPECTED) != 0);
+    YDDR_CHECK((slow_pipe_flags & YDDR_WINAPI_EVENT_FLAG_INCIDENT_START) == 0);
     SetLastError(0x4567);
     YDDR_CHECK(fixture_get_last_error() == 0x4567);
     YDDR_CHECK(exercise_sync_file_io());

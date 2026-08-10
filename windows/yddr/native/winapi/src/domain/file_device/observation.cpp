@@ -51,6 +51,15 @@ uint32_t bounded_information(ULONG_PTR information) noexcept {
         : static_cast<uint32_t>(information);
 }
 
+bool expected_blocking_read(uint16_t api, HANDLE handle) noexcept {
+    if ((api != YDDR_WINAPI_API_READ_FILE && api != YDDR_WINAPI_API_NT_READ_FILE) ||
+        handle == nullptr || handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const DWORD type = GetFileType(handle);
+    return type == FILE_TYPE_CHAR || type == FILE_TYPE_PIPE;
+}
+
 void add_pending(
     Observer& observer,
     YddrWinApiEvent* event,
@@ -228,6 +237,9 @@ void observe_win32_submission(
     event.control_code = control_code;
     apply_device_command(&event, device_command);
     event.auxiliary = auxiliary;
+    if (expected_blocking_read(api, handle)) {
+        event.flags |= YDDR_WINAPI_EVENT_FLAG_EXPECTED;
+    }
     if (failed) {
         event.flags |= YDDR_WINAPI_EVENT_FLAG_FAILED;
     }
@@ -288,6 +300,9 @@ void observe_native_submission(
     event.control_code = control_code;
     apply_device_command(&event, device_command);
     event.auxiliary = auxiliary;
+    if (expected_blocking_read(api, handle)) {
+        event.flags |= YDDR_WINAPI_EVENT_FLAG_EXPECTED;
+    }
     if (failed) {
         event.flags |= YDDR_WINAPI_EVENT_FLAG_FAILED;
     }
