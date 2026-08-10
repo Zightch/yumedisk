@@ -165,10 +165,10 @@ http://192.168.86.1:11000/driver/<relative-path>
 `pve-2500k-scnc-vm_win10` 回传文件时，先在该主机的交互式终端中启动临时 HTTP 服务，例如：
 
 ```powershell
-python -m http.server <port> --directory <directory>
+python -m http.server <port> --bind :: --directory <directory>
 ```
 
-本机通过 `http://lp.staticplant.top:<port>/<path>` 获取文件。临时服务必须使用交互式终端保持常驻，验证结束后关闭对应终端；回传文件仍需校验大小和 SHA-256，不能仅凭 HTTP 下载成功判断文件正确。
+`lp.staticplant.top` 的该转发链路使用 IPv6；必须绑定 `::`，绑定 `0.0.0.0` 时本机无法连接。临时服务必须使用交互式终端保持常驻，验证结束后关闭对应终端；本机通过 `http://lp.staticplant.top:<port>/<path>` 获取文件，回传文件仍需校验大小和 SHA-256，不能仅凭 HTTP 下载成功判断文件正确。
 
 ### 4.2 rclone 共享盘
 
