@@ -35,6 +35,14 @@ pub const BROWSER_IMPORT_PREVIEW_STACK_CHANGED_EVENT: &str = "browser-import-pre
 
 const PROTOCOL_SCHEME: &str = "yumedisk";
 const IMPORT_NETWORK_DISK_ACTION: &str = "import-network-disk";
+const DIAGNOSTICS_ACTION: &str = "diagnostics";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolAction {
+    ImportNetworkDisk,
+    StartDiagnostics,
+    StopDiagnostics,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProtocolRoute {
@@ -78,6 +86,27 @@ impl ProtocolError {
 }
 
 pub fn handle_protocol_activation(app: AppHandle, protocol_uri: String) {
+    match parse_protocol_action(&protocol_uri) {
+        Ok(ProtocolAction::StartDiagnostics) => {
+            #[cfg(target_os = "windows")]
+            if let Err(error) = crate::diagnostics::start() {
+                eprintln!("diagnostics_start_from_protocol_failed: {error}");
+            }
+            return;
+        }
+        Ok(ProtocolAction::StopDiagnostics) => {
+            #[cfg(target_os = "windows")]
+            if let Err(error) = crate::diagnostics::stop() {
+                eprintln!("diagnostics_stop_from_protocol_failed: {error}");
+            }
+            return;
+        }
+        Ok(ProtocolAction::ImportNetworkDisk) => {}
+        Err(error) => {
+            log_protocol_error(&error);
+            return;
+        }
+    }
     let Some(state) = app.try_state::<ClientState>() else {
         return;
     };
@@ -108,6 +137,10 @@ pub fn handle_protocol_activation(app: AppHandle, protocol_uri: String) {
         }
         Err(error) => log_protocol_error(&error),
     });
+}
+
+pub fn handle_startup_action(app: &AppHandle, protocol_uri: &str) {
+    handle_protocol_activation(app.clone(), protocol_uri.to_string());
 }
 
 pub fn emit_visible_preview_stack_if_needed(app: &AppHandle, state: &ClientState) {
@@ -497,6 +530,36 @@ fn parse_protocol_uri(protocol_uri: &str) -> Result<ProtocolRoute, ProtocolError
     }
 }
 
+pub fn parse_protocol_action(protocol_uri: &str) -> Result<ProtocolAction, ProtocolError> {
+    let parsed = Url::parse(protocol_uri)
+        .map_err(|_| ProtocolError::new("invalid_protocol_uri", None, None))?;
+    if parsed.scheme() != PROTOCOL_SCHEME {
+        return Err(ProtocolError::new("invalid_protocol_uri", None, None));
+    }
+    let action = parsed
+        .host_str()
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| parsed.path().trim_matches('/').to_string());
+    match action.as_str() {
+        IMPORT_NETWORK_DISK_ACTION => Ok(ProtocolAction::ImportNetworkDisk),
+        DIAGNOSTICS_ACTION => match parsed
+            .query_pairs()
+            .find_map(|(key, value)| (key == "action").then(|| value.into_owned()))
+            .as_deref()
+        {
+            Some("start") => Ok(ProtocolAction::StartDiagnostics),
+            Some("stop") => Ok(ProtocolAction::StopDiagnostics),
+            _ => Err(ProtocolError::new("invalid_diagnostics_action", None, None)),
+        },
+        _ => Err(ProtocolError::new(
+            "unsupported_protocol_action",
+            None,
+            None,
+        )),
+    }
+}
+
 fn fetch_entry_preview(entry_url: &str) -> Result<EntryPreviewResponse, ProtocolError> {
     let client = reqwest::blocking::Client::builder().build().map_err(|_| {
         ProtocolError::new("entry_request_failed", None, Some(entry_url.to_string()))
@@ -610,11 +673,32 @@ fn log_protocol_error(error: &ProtocolError) {
 
 #[cfg(test)]
 mod tests {
+    use super::ProtocolAction;
+    use super::parse_protocol_action;
     use super::parse_protocol_uri;
     use super::resolve_entry_preview;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn parses_diagnostics_protocol_actions() {
+        assert_eq!(
+            parse_protocol_action("yumedisk://diagnostics?action=start").expect("start"),
+            ProtocolAction::StartDiagnostics
+        );
+        assert_eq!(
+            parse_protocol_action("yumedisk://diagnostics?action=stop").expect("stop"),
+            ProtocolAction::StopDiagnostics
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_diagnostics_action() {
+        let error = parse_protocol_action("yumedisk://diagnostics?action=restart")
+            .expect_err("unknown action should fail");
+        assert_eq!(error.reason(), "invalid_diagnostics_action");
+    }
 
     #[test]
     fn parses_import_network_disk_protocol_uri() {

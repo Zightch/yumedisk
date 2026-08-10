@@ -206,10 +206,7 @@ pub fn run() {
             })
             .map_err(std::io::Error::other)?;
             if let Some(protocol_uri) = startup_protocol_uri.clone() {
-                browser_import_preview::handle_protocol_activation(
-                    app.handle().clone(),
-                    protocol_uri,
-                );
+                browser_import_preview::handle_startup_action(app.handle(), &protocol_uri);
             }
             spawn_runtime_event_watcher(app.handle().clone());
             Ok(())
