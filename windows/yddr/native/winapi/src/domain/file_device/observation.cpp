@@ -51,9 +51,16 @@ uint32_t bounded_information(ULONG_PTR information) noexcept {
         : static_cast<uint32_t>(information);
 }
 
-bool expected_blocking_read(uint16_t api, HANDLE handle) noexcept {
+bool expected_blocking_read(
+    Observer& observer,
+    uint16_t api,
+    uint64_t begin,
+    uint64_t end,
+    HANDLE handle,
+    bool synchronous_candidate) noexcept {
     if ((api != YDDR_WINAPI_API_READ_FILE && api != YDDR_WINAPI_API_NT_READ_FILE) ||
-        handle == nullptr || handle == INVALID_HANDLE_VALUE) {
+        !synchronous_candidate || handle == nullptr || handle == INVALID_HANDLE_VALUE ||
+        end < begin || end - begin < observer.qpc_frequency() * 2) {
         return false;
     }
     const DWORD type = GetFileType(handle);
@@ -237,7 +244,13 @@ void observe_win32_submission(
     event.control_code = control_code;
     apply_device_command(&event, device_command);
     event.auxiliary = auxiliary;
-    if (expected_blocking_read(api, handle)) {
+    if (!failed && expected_blocking_read(
+            observer,
+            api,
+            begin,
+            end,
+            handle,
+            overlapped == nullptr)) {
         event.flags |= YDDR_WINAPI_EVENT_FLAG_EXPECTED;
     }
     if (failed) {
@@ -269,6 +282,7 @@ void observe_native_submission(
     HANDLE handle,
     HANDLE completion_event,
     PVOID completion_context,
+    bool synchronous_candidate,
     PIO_STATUS_BLOCK io_status_block,
     ULONG length,
     uint32_t control_code,
@@ -300,7 +314,13 @@ void observe_native_submission(
     event.control_code = control_code;
     apply_device_command(&event, device_command);
     event.auxiliary = auxiliary;
-    if (expected_blocking_read(api, handle)) {
+    if (!failed && expected_blocking_read(
+            observer,
+            api,
+            begin,
+            end,
+            handle,
+            synchronous_candidate)) {
         event.flags |= YDDR_WINAPI_EVENT_FLAG_EXPECTED;
     }
     if (failed) {

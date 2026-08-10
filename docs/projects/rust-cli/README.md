@@ -109,7 +109,7 @@ diag stop
 - incident 的开始快照、窗口结束快照和 session final 快照由独立的 `yumedisk-diagnostic-incident` worker 异步采集。每个 provider 回调预算为 10ms，只允许有界 `try_lock` 和数字转换；拿不到状态时写 `unavailable`，回调失败、超预算和落盘拒绝都有独立标志与计数；
 - 当前 `rust-cli` 注册 BackendRust、网络挂载表、`network-core` session/connection/transport 和 cache 快照。现场覆盖 AppKernel 会话与响应队列、挂载/cleanup 状态、pending 请求及最老等待、heartbeat timer、heartbeat/urgent/normal 发送队列、当前不可中断 frame、TLS/decoder/read-write progress、cache job 队列、最老 job、dirty/temp/pre-write 和 heavy-I/O 在途量；这些快照只保存中立数字，不保存服务器地址、disk ID、路径、payload、领盘码或 secret；
 - transport 断开会在 connection 状态销毁前先提交一份 inline 快照；网络 I/O、remote session close、AppKernel broken、cache failure 和 terminal drop 决策也会写产品触发。若 WinAPI 已经开启事故窗口，这些触发会直接加入同一个 incident；
-- 每个事故结束时写 `IncidentSummary`，汇总触发数、产品/WinAPI/process 事件数、snapshot requested/captured/unavailable/failed/dropped 和结束原因；停止阶段使用 final reserve，即使普通事件容量已满也优先保留事故收束与最终快照；
+- 每个事故结束时写 `IncidentSummary`，汇总触发数、产品/WinAPI/process 事件数、snapshot requested/captured/unavailable/failed/dropped 和结束原因；事故 start/final snapshot 与 summary 使用独立 incident reserve，session-final snapshot、coverage 和 complete 收束使用 finalization reserve，即使普通事件容量已满也不互相挪用；
 - process provider 只使用一个名为 `yumedisk-diagnostic-process-sampler` 的低频线程：默认每 2 秒采集进程资源、每 5 秒核对模块，只有达到变化阈值、30 秒 heartbeat、初始样本或最终样本时才写事件；
 - 资源样本包含 working set、private/commit、虚拟地址 reserve/commit/private/mapped/image、page fault、handle/thread/heap、进程 I/O counters，以及 recorder 队列深度、batch、落盘字节、分片数、容量状态和丢弃量；allocation 指标由业务按需调用协作式采样接口累计，首版不 hook 或全量记录每次分配；
 - 首版线程观测口径固定为 `EVENT_STACKS_ONLY`：不使用 `SuspendThread`、PSS 或默认 ETW sampled profile，不为周期采样暂停业务、loader 或 heap 线程；产品运行时会为非零结果、incident、abandoned span、超过 250ms 的 span 和显式 `instant_with_stack` 捕获当前事件线程栈；

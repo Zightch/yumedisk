@@ -312,6 +312,28 @@ bool has_api_event(
     return found;
 }
 
+bool has_failed_api_event(
+    uint64_t generation,
+    uint16_t api,
+    int32_t raw_error,
+    uint32_t required_flags,
+    uint32_t forbidden_flags) {
+    bool found = false;
+    AcquireSRWLockShared(&g_capture.lock);
+    for (size_t index = 0; index < g_capture.count; ++index) {
+        const YddrWinApiEvent& event = g_capture.events[index];
+        if (event.session_generation == generation && event.api == api &&
+            event.raw_error == raw_error &&
+            (event.flags & required_flags) == required_flags &&
+            (event.flags & forbidden_flags) == 0) {
+            found = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_capture.lock);
+    return found;
+}
+
 bool has_device_command(uint64_t generation, uint32_t command) {
     bool found = false;
     AcquireSRWLockShared(&g_capture.lock);
@@ -687,6 +709,22 @@ bool exercise_expected_blocking_pipe_read() {
     return success;
 }
 
+bool exercise_failed_pipe_read() {
+    HANDLE read_pipe = nullptr;
+    HANDLE write_pipe = nullptr;
+    if (CreatePipe(&read_pipe, &write_pipe, nullptr, 0) == FALSE) {
+        return false;
+    }
+    CloseHandle(write_pipe);
+    char payload = 0;
+    DWORD read = 0;
+    SetLastError(ERROR_SUCCESS);
+    const BOOL result = ReadFile(read_pipe, &payload, sizeof(payload), &read, nullptr);
+    const DWORD error = GetLastError();
+    CloseHandle(read_pipe);
+    return result == FALSE && error == ERROR_BROKEN_PIPE;
+}
+
 DWORD WINAPI pipe_writer(void* raw) {
     auto* context = static_cast<PipeWriterContext*>(raw);
     HANDLE pipe = INVALID_HANDLE_VALUE;
@@ -926,6 +964,7 @@ int wmain(int argc, wchar_t** argv) {
         &slow_pipe_flags));
     YDDR_CHECK((slow_pipe_flags & YDDR_WINAPI_EVENT_FLAG_EXPECTED) != 0);
     YDDR_CHECK((slow_pipe_flags & YDDR_WINAPI_EVENT_FLAG_INCIDENT_START) == 0);
+    YDDR_CHECK(exercise_failed_pipe_read());
     SetLastError(0x4567);
     YDDR_CHECK(fixture_get_last_error() == 0x4567);
     YDDR_CHECK(exercise_sync_file_io());
@@ -974,6 +1013,12 @@ int wmain(int argc, wchar_t** argv) {
     WSACleanup();
 
     YDDR_CHECK(exports.stop_session(5000) == YDDR_WINAPI_RESULT_OK);
+    YDDR_CHECK(has_failed_api_event(
+        11,
+        YDDR_WINAPI_API_READ_FILE,
+        ERROR_BROKEN_PIPE,
+        YDDR_WINAPI_EVENT_FLAG_FAILED | YDDR_WINAPI_EVENT_FLAG_INCIDENT_START,
+        YDDR_WINAPI_EVENT_FLAG_EXPECTED));
     YDDR_CHECK(has_bounded_wait_aggregation(
         11, YDDR_WINAPI_API_SLEEP, kWaitAggregationCalls));
     YDDR_CHECK(has_pending_and_completion(11));

@@ -41,8 +41,9 @@
 
 - `windows/yddr` 已有统一 session manager、recorder、collector/store、ProcessObserver、WinAPI observer、stack/module 映射、incident coordinator、snapshot registry 和离线解析工具。
 - `rust-cli` 可选加载同目录 `yddr-winapi.dll`；`tauri-client` 从资源部署到 `~/.yumedisk/yddr-winapi.dll`，相同 SHA-256 直接复用，并通过设置页动态 start/stop。
-- 普通快速 wait/sync 和已证明正常的 readiness 链已有固定桶聚合、每 1024 次明细采样、锁竞争原子旁路计数和 scanner/stop flush；事件容量已分为 normal、独立 incident reserve 和 finalization reserve，并有晚发生事故自动化覆盖。
+- 普通快速 wait/sync、已证明正常的 readiness、成功 `GetLastError`、正常 completion 和普通快速文件 I/O 已有固定桶聚合、每 1024 次明细采样、锁竞争原子旁路计数和 scanner/stop flush；YumeDisk 数据命令按命令号分桶，heartbeat、未知命令和真实失败保留明细。事件容量已分为 normal、独立 incident reserve 和 finalization reserve，并有晚发生事故自动化覆盖。
 - Mio AFD poll 已使用 `IO_STATUS_BLOCK*` 主键、`ApcContext` completion key 和取消意图关联同一 operation。已关联的 AFD 正常取消带 `EXPECTED`，不再触发 incident；其他同码错误不受影响。
+- 达到慢调用阈值的成功同步 console/pipe 读取按句柄类型标记为 `EXPECTED`，正常等待输入不再启动事故；普通快速磁盘读取不增加 `GetFileType` 调用，真实读取失败仍按错误处理。
 
 ### 2.2 目标用户机证据
 
@@ -52,16 +53,17 @@
 
 ### 2.3 尚未收束的结构缺口
 
+- 自动化与短基准已收束，但最新 DLL尚未在新的 PVE Win10 联调机完成 20 至 30 分钟真实 rust-cli/Tauri 挂盘压力。当前分发和回传公网入口未实际连通，不能使用旧产物代替验收。
 - 当前 `tauri-client` 仍保留本轮调查专用的 connection/session/I/O/cache/transport/drop/AppKernel 产品插点和 `yddr-product` 依赖，尚未执行最终生产代码清理。
 
 ## 3. 工作内容
 
 ### 3.5.4 完整回归与长时间验收
 
-1. 运行 YDDR Rust 全量测试、原生 Debug/Release 构建与 CTest、无豁免 Clippy、格式和 ABI/coverage 检查。
-2. 在 `rust-cli` 先执行 disabled/enabled 对照和至少 20 至 30 分钟的 readiness、网络与文件混合压力，统计事件速率、抓栈量、日志增长、CPU/内存和 dropped 状态。
-3. 在 `vm_win11` 验证旁置 DLL加载、Tauri 内嵌 DLL替换与同 hash 复用、设置页 start/stop、session complete、coverage `unknown=0/failed=0` 和进程无残留。
-4. 更新离线分析文档、日志字段说明、容量边界和开销基线；确认用户拿到单一正确 Release 产物。
+1. 恢复并验证 `sxjc1.staticplant.top:11000` 分发及 `lp.staticplant.top:<port>` 回传链路，把唯一最新 Release EXE/DLL分发到 `pve-2500k-scnc-vm_win10`，逐文件校验大小和 SHA-256。
+2. 在 Conda `0` 环境下用 `rust-cli` 执行至少 20 至 30 分钟的 readiness、网络与文件混合压力，统计事件速率、抓栈量、日志增长、CPU/内存和 dropped 状态。
+3. 在同一主机验证旁置 DLL加载、Tauri 内嵌 DLL替换与同 hash 复用、设置页 start/stop、session complete、coverage `unknown=0/failed=0` 和进程无残留。
+4. 回传并使用正式离线工具检查完整 session，确认普通容量未提前写满、incident/finalization reserve 未互相挪用且没有新增业务掉盘或明显探针效应。
 
 验收：长时间压力下日志不提前写满、真实 incident 有容量、停止可恢复、所有 provider 和文件完整收束，且没有新增业务掉盘或明显探针效应。
 

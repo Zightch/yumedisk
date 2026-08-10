@@ -55,6 +55,7 @@ void observe_native_submission(
     HANDLE handle,
     HANDLE completion_event,
     PVOID completion_context,
+    bool synchronous_candidate,
     PIO_STATUS_BLOCK io_status_block,
     ULONG length,
     uint32_t control_code,

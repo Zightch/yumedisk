@@ -49,18 +49,23 @@ ProcessObserver
 
 pending/completion 必须成对理解：pending 表示提交已被系统接受但尚未终结，不是致命错误；completion 通过 overlapped/correlation ID 回到提交事件。997、996、10035 等值必须同时检查 API、flags、raw error、last error、WSA error 和后续 completion，不能脱离调用语义只按数字判定掉线。
 
-`DeviceIoControl/NtDeviceIoControlFile` 的 `control_code=0x222402` 表示 YumeDisk 应用命令。带 `DEVICE_COMMAND` flag 时，`device_command` 保存 48 字节固定输入头偏移 4 的原始命令号：heartbeat=`6`、PostReadSlot=`20`、PostWriteSlot=`21`、PostEventSlot=`27`；未知命令保留原始数字。没有该 flag 表示输入不是目标 IOCTL、长度不足或指针不可安全读取，不能把 `device_command=0` 擅自解释为命令 0。submission 与已关联的 wait/IOCP completion 必须携带相同命令号。
+`DeviceIoControl/NtDeviceIoControlFile` 的 `control_code=0x222402` 表示 YumeDisk 应用命令。带 `DEVICE_COMMAND` flag 时，`device_command` 保存 48 字节固定输入头偏移 4 的原始命令号：heartbeat=`6`、PostReadSlot=`20`、PostWriteSlot=`21`、ReadAck=`22`、WriteAckBatch=`23`、SubmitSlot=`24`、CancelSlot=`25`、PostEventSlot=`27`、SubmitEventSlot=`28`；未知命令保留原始数字。没有该 flag 表示输入不是目标 IOCTL、长度不足或指针不可安全读取，不能把 `device_command=0` 擅自解释为命令 0。submission 与已关联的 wait/IOCP completion 必须携带相同命令号。
 
 ## 4. 高频 wait/sync 与 readiness 聚合
 
-普通快速 wait/sync 和可证明正常的 readiness 事件采用固定容量聚合，避免驱动 I/O 洪峰在数分钟内耗尽默认 session：
+普通快速 wait/sync、可证明正常的 readiness、完成查询和文件 I/O 事件采用固定容量聚合，避免驱动 I/O 洪峰在数分钟内耗尽默认 session：
 
 - 普通范围为 wait/sync 域及 select、overlapped wait、IOCP wait 等预期阻塞 API；
 - readiness 范围只包括 `recv/send` 成功或 WouldBlock、`WSAGetLastError` 的 10035/996/997、Mio `IOCTL_AFD_POLL` 提交/预期取消及其已关联 IOCP completion；
+- `GetLastError` 只在返回 `ERROR_SUCCESS` 时聚合；非零错误始终保留明细；
+- `GetOverlappedResult`、`GetQueuedCompletionStatus/Ex` 只聚合正常 completion，失败 completion 始终保留明细；
+- `ReadFile/WriteFile`、Ex 变体和 `NtReadFile/NtWriteFile` 的正常成功、pending 和普通快速返回可聚合；终态失败、慢调用、显式要求保留和 incident 窗口事件仍保留明细；
+- 达到两秒慢调用阈值的成功同步 `ReadFile/NtReadFile` 才检查句柄类型；char/pipe 读取标记 `EXPECTED`，不因正常等待输入启动 incident。普通快速磁盘读取不会额外调用 `GetFileType`，真实读取失败仍按错误处理；
 - AFD poll 同步返回成功但仍投递 IOCP completion 时也会建立 correlation，不会形成两条孤立明细；
-- 上述范围之外的 failed、pending、completion、native status，以及 250 ms 以上长尾、显式栈事件和 incident 窗口内事件一律保留完整明细；
+- 上述正常范围之外的终态失败、native status、250 ms 以上长尾、显式栈事件和 incident 窗口内事件一律保留完整明细；
+- YumeDisk 数据命令按命令号建立独立固定桶，避免不同 slot/ack/submit/cancel 路径在同一 API 桶中混为一体；heartbeat `6`、未知命令和真实终态失败不进入数据命令聚合；
 - 聚合锁只使用 `TryAcquireSRWLockExclusive`；业务 hook 竞争失败时进入同桶固定原子旁路计数，不等待聚合器，也不放大全量日志；
-- 每个 API/结果类别的第 1 次及后续每 1024 次保留一条带 `SAMPLED` flag 的明细；
+- 每个 API/结果类别/设备命令类别的第 1 次及后续每 1024 次保留一条带 `SAMPLED` flag 的明细；
 - 独立 scanner 约每秒输出聚合，stop 在 hook 排空后输出残余聚合并再次排空 writer。
 
 带 `AGGREGATE` flag 的 WinAPI runtime 事件字段固定解释为：
@@ -74,6 +79,7 @@ pending/completion 必须成对理解：pending 表示提交已被系统接受�
 | `result_code` | 单次最大耗时 ticks |
 | `requested_bytes` / `completed_bytes` | 本窗口请求/完成字节的饱和求和 |
 | `control_code` | `0=success`、`1=timeout`、`2=abandoned`、`3=alerted`、`4=would-block`、`5=pending`、`6=expected` |
+| `device_command` / `DEVICE_COMMAND` | 数据命令聚合桶保留对应命令号和 flag；非设备命令聚合不设置该 flag |
 | `thread_id` | 固定为 0，表示跨线程汇总 |
 
 `SAMPLED` 明细已经包含在对应聚合的 `object` 计数中，统计总量时不能重复相加。异常退出最多可能失去最后一个尚未周期 flush 的聚合窗口；此时 session 本身也会明确为 incomplete，已写出的样本、长尾、错误和事故事件仍可使用。

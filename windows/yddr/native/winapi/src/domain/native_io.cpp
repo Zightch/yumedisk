@@ -607,7 +607,7 @@ NTSTATUS NTAPI hook_nt_read_file(
     const uint64_t end = observer.qpc_now();
     observe_native_submission(
         observer, YDDR_WINAPI_API_NT_READ_FILE, begin, end, handle, event, apc_context,
-        io_status_block,
+        event == nullptr && apc_routine == nullptr && apc_context == nullptr, io_status_block,
         length, 0, DeviceCommand{}, read_offset(byte_offset), status, last_error, wsa_error);
     return status;
 }
@@ -637,7 +637,7 @@ NTSTATUS NTAPI hook_nt_write_file(
     const int wsa_error = observer.real().wsa_get_last_error();
     const uint64_t end = observer.qpc_now();
     observe_native_submission(
-        observer, YDDR_WINAPI_API_NT_WRITE_FILE, begin, end, handle, event, apc_context,
+        observer, YDDR_WINAPI_API_NT_WRITE_FILE, begin, end, handle, event, apc_context, false,
         io_status_block,
         length, 0, DeviceCommand{}, read_offset(byte_offset), status, last_error, wsa_error);
     return status;
@@ -675,7 +675,7 @@ NTSTATUS NTAPI hook_nt_device_io_control_file(
     const uint64_t end = observer.qpc_now();
     observe_native_submission(
         observer, YDDR_WINAPI_API_NT_DEVICE_IO_CONTROL_FILE, begin, end, handle, event,
-        apc_context, io_status_block, input_bytes, control_code, device_command, output_bytes,
+        apc_context, false, io_status_block, input_bytes, control_code, device_command, output_bytes,
         status, last_error, wsa_error);
     return status;
 }
