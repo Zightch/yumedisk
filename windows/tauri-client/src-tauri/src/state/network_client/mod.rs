@@ -73,15 +73,6 @@ pub struct NetworkClientState {
     pending_signals: PendingNetworkSignals,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct NetworkClientDiagnosticSnapshot {
-    pub connection_count: usize,
-    pub connected_connection_count: usize,
-    pub terminal_session_count: usize,
-    pub pending_cleanup_count: usize,
-    pub pending_data_changed_count: usize,
-}
-
 impl NetworkClientState {
     pub fn begin_acquire_connection(
         &mut self,
@@ -168,26 +159,6 @@ impl NetworkClientState {
         self.connection_pool.cleanup_connection_if_idle(server_url);
     }
 
-    pub(crate) fn try_diagnostic_snapshot(&self) -> Option<NetworkClientDiagnosticSnapshot> {
-        let (connection_count, connected_connection_count) =
-            self.connection_pool.try_diagnostic_counts()?;
-        let sessions = self.opened_sessions.diagnostic_sessions();
-        let (pending_cleanup_count, pending_data_changed_count) =
-            self.pending_signals.try_diagnostic_counts()?;
-        let terminal_session_count = sessions
-            .iter()
-            .filter(|session| session.try_diagnostic_snapshot().terminal)
-            .count();
-
-        Some(NetworkClientDiagnosticSnapshot {
-            connection_count,
-            connected_connection_count,
-            terminal_session_count,
-            pending_cleanup_count,
-            pending_data_changed_count,
-        })
-    }
-
     #[cfg(test)]
     pub(crate) fn push_test_event(&self, event: NetworkClientEvent) {
         self.pending_signals.push_event(event);
@@ -227,12 +198,6 @@ mod tests {
         invalidate_disk_two();
         invalidate_disk_one();
         invalidate_disk_two();
-
-        let diagnostic = network_client
-            .try_diagnostic_snapshot()
-            .expect("uncontended network state should be observable");
-        assert_eq!(diagnostic.pending_cleanup_count, 3);
-        assert_eq!(diagnostic.pending_data_changed_count, 0);
 
         assert_eq!(
             network_client.drain_media_invalidations(),

@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
-use std::sync::TryLockError;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -106,9 +105,6 @@ impl ConnectionEntry {
                     connection.set_disconnect_handler(Some(
                         signals.disconnect_handler(server_url.as_str()),
                     ));
-                    connection.set_disconnect_observer(Some(Arc::new(
-                        yddr_product::record_network_disconnect,
-                    )));
                     *state = ConnectionEntryState::Connecting;
                     return ConnectionAcquireAction::Connect(ConnectionConnectAction {
                         connection,
@@ -280,22 +276,6 @@ impl ConnectionPool {
         if should_remove {
             self.entries.remove(server_url);
         }
-    }
-
-    pub(super) fn try_diagnostic_counts(&self) -> Option<(usize, usize)> {
-        let mut connected = 0usize;
-        for entry in self.entries.values() {
-            let state = match entry.state.try_lock() {
-                Ok(state) => state,
-                Err(TryLockError::WouldBlock) => return None,
-                Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            };
-            if matches!(&*state, ConnectionEntryState::Ready(connection) if connection.is_connected())
-            {
-                connected = connected.saturating_add(1);
-            }
-        }
-        Some((self.entries.len(), connected))
     }
 }
 

@@ -3,9 +3,7 @@ mod resource;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::TryLockError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -18,10 +16,6 @@ use yddr::ProcessObserver;
 use yddr::WinApiObserver;
 use yddr::WinApiObserverState;
 use yddr::install_process_session_manager;
-use yddr_product::NetworkMountDiagnosticSnapshot;
-use yddr_product::SnapshotRegistrations;
-
-use crate::state::client_state::ClientState;
 
 const LOG_DIRECTORY_NAME: &str = "log";
 pub(crate) const STATUS_CHANGED_EVENT: &str = "diagnostic-status-changed";
@@ -31,7 +25,6 @@ static DIAGNOSTICS: OnceLock<DiagnosticsRuntime> = OnceLock::new();
 struct DiagnosticsRuntime {
     manager: &'static DiagnosticSessionManager,
     log_root: PathBuf,
-    product_registrations: Mutex<Option<SnapshotRegistrations>>,
     shutdown_started: AtomicBool,
 }
 
@@ -111,74 +104,9 @@ pub(crate) fn install() -> Result<(), String> {
         .set(DiagnosticsRuntime {
             manager,
             log_root,
-            product_registrations: Mutex::new(None),
             shutdown_started: AtomicBool::new(false),
         })
         .map_err(|_| "tauri-client YDDR framework was concurrently installed".to_string())
-}
-
-pub(crate) fn register_client_state(state: &ClientState) -> Result<(), String> {
-    let runtime = runtime()?;
-    let disk_catalog = Arc::downgrade(&state.disk_catalog);
-    let network_client = Arc::downgrade(&state.network_client);
-    let registrations = yddr_product::register_host_snapshot_providers(
-        state.backend.diagnostic_handle(),
-        move || {
-            let disk_catalog = disk_catalog.upgrade()?;
-            let disk_catalog = match disk_catalog.try_lock() {
-                Ok(state) => state,
-                Err(TryLockError::WouldBlock) => return None,
-                Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            };
-            let mounted_disk_count = disk_catalog
-                .runtime_store()
-                .runtimes()
-                .filter(|runtime| runtime.is_network() && runtime.mounted_target_id().is_some())
-                .count();
-            let cached_disk_count = disk_catalog
-                .runtime_store()
-                .runtimes()
-                .filter(|runtime| {
-                    runtime.is_network()
-                        && runtime.mounted_target_id().is_some()
-                        && runtime.network_cache_enabled() == Some(true)
-                })
-                .count();
-            drop(disk_catalog);
-
-            let network_client = network_client.upgrade()?;
-            let network_client = match network_client.try_lock() {
-                Ok(state) => state,
-                Err(TryLockError::WouldBlock) => return None,
-                Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            };
-            let network = network_client.try_diagnostic_snapshot()?;
-
-            Some(NetworkMountDiagnosticSnapshot {
-                connection_count: saturating_u32(network.connection_count),
-                connected_connection_count: saturating_u32(network.connected_connection_count),
-                mounted_disk_count: saturating_u32(mounted_disk_count),
-                cached_disk_count: saturating_u32(cached_disk_count),
-                terminal_session_count: saturating_u32(network.terminal_session_count),
-                pending_cleanup_count: saturating_u32(network.pending_cleanup_count),
-                pending_data_changed_count: saturating_u32(network.pending_data_changed_count),
-            })
-        },
-    );
-
-    let mut current = runtime
-        .product_registrations
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if current.is_some() {
-        return Err("tauri-client YDDR product sources are already registered".to_string());
-    }
-    *current = Some(registrations);
-    Ok(())
-}
-
-pub(crate) fn record_application_startup() {
-    yddr_product::record_application_action(yddr_product::application_action::STARTUP);
 }
 
 pub(crate) fn query_status() -> Result<DiagnosticControlSnapshot, String> {
@@ -187,26 +115,15 @@ pub(crate) fn query_status() -> Result<DiagnosticControlSnapshot, String> {
 
 pub(crate) fn start() -> Result<DiagnosticControlSnapshot, String> {
     let runtime = runtime()?;
-    let was_running = runtime.manager.status().state == DiagnosticState::Running;
     runtime
         .manager
         .start()
         .map_err(|error| format!("cannot start diagnostics: {error}"))?;
-    if !was_running {
-        yddr_product::record_diagnostics_session_action(
-            yddr_product::diagnostics_session_action::START,
-        );
-    }
     Ok(snapshot(runtime))
 }
 
 pub(crate) fn stop() -> Result<DiagnosticControlSnapshot, String> {
     let runtime = runtime()?;
-    if runtime.manager.status().state == DiagnosticState::Running {
-        yddr_product::record_diagnostics_session_action(
-            yddr_product::diagnostics_session_action::STOP,
-        );
-    }
     runtime
         .manager
         .stop_with_cleanup_retry()
@@ -222,12 +139,6 @@ pub(crate) fn shutdown() -> Result<(), String> {
         return Ok(());
     }
 
-    yddr_product::record_application_action(yddr_product::application_action::SHUTDOWN);
-    if runtime.manager.status().state == DiagnosticState::Running {
-        yddr_product::record_diagnostics_session_action(
-            yddr_product::diagnostics_session_action::STOP,
-        );
-    }
     runtime
         .manager
         .shutdown()
@@ -286,10 +197,6 @@ fn control_flags(
             || (state == DiagnosticState::Failed && cleanup_required));
     let busy = matches!(state, DiagnosticState::Starting | DiagnosticState::Stopping);
     (can_start, can_stop, busy)
-}
-
-fn saturating_u32(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

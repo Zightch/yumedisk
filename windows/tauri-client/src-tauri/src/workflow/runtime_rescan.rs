@@ -83,21 +83,12 @@ pub fn start_runtime_rescan(app: AppHandle) -> Result<RuntimeRescanStartResult, 
     let (started, handle) = state.begin_or_join_runtime_rescan();
 
     if started {
-        let diagnostic_span = yddr_product::start_operation(
-            yddr::EventPriority::Normal,
-            yddr::RuntimePoint::new(
-                yddr::runtime_boundary::APPLICATION_REQUEST,
-                yddr_product::application_action::RESCAN_DISKS,
-            ),
-            None,
-        );
         emit_runtime_rescan_state(&app, handle.run_id(), RuntimeRescanPhase::Started, None);
 
         let worker_app = app.clone();
         let worker_handle = handle.clone();
         thread::spawn(move || {
             let result = execute_runtime_rescan(&worker_app);
-            yddr_product::finish_operation(diagnostic_span, i64::from(result.is_err()));
             finish_runtime_rescan(&worker_app, &worker_handle, result);
         });
     }

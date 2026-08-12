@@ -184,12 +184,6 @@ pub fn run() {
         .manage(state::client_state::ClientState::default())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
-            #[cfg(target_os = "windows")]
-            {
-                let state = app.state::<state::client_state::ClientState>();
-                diagnostics::register_client_state(&state).map_err(std::io::Error::other)?;
-                diagnostics::record_application_startup();
-            }
             build_tray(app.handle())?;
             let single_instance_guard = app.state::<single_instance::SingleInstanceGuard>();
             single_instance::spawn_wake_listener(

@@ -160,17 +160,7 @@ pub fn set_network_runtime_invalid(
 }
 
 pub fn close_session_for_cleanup(session: &DiskSession) -> bool {
-    let span = yddr_product::start_operation(
-        yddr::EventPriority::Normal,
-        yddr::RuntimePoint::new(
-            yddr::runtime_boundary::SESSION_LIFECYCLE,
-            yddr_product::session_action::CLOSE,
-        ),
-        Some(session.session_id()),
-    );
-    let result = session.close();
-    yddr_product::finish_network_operation(span, &result);
-    match result {
+    match session.close() {
         Ok(()) | Err(NetworkClientError::SessionUnavailable) => true,
         Err(_) => false,
     }

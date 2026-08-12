@@ -15,34 +15,17 @@ pub struct AppSessionSnapshotDto {
 
 #[tauri::command]
 pub fn restore_client_state(state: State<'_, ClientState>) -> Result<(), ApiError> {
-    let span = start_application_operation(yddr_product::application_action::RESTORE_STATE);
-    let result = app_session_service::restore_client_state(&state);
-    finish_api_operation(span, &result);
-    result
+    app_session_service::restore_client_state(&state)
 }
 
 #[tauri::command]
 pub fn open_app_session(state: State<'_, ClientState>) -> Result<AppSessionSnapshotDto, ApiError> {
-    let span = start_application_operation(yddr_product::application_action::OPEN_BACKEND_SESSION);
-    let result =
-        app_session_service::open_app_session(&state).map(|session| AppSessionSnapshotDto {
-            ready: session.ready,
-            state_text: session.state_text,
-        });
-    finish_api_operation(span, &result);
-    result
-}
+    let session = app_session_service::open_app_session(&state)?;
 
-fn start_application_operation(action: u16) -> Option<yddr::ProductSpan> {
-    yddr_product::start_operation(
-        yddr::EventPriority::Normal,
-        yddr::RuntimePoint::new(yddr::runtime_boundary::APPLICATION_REQUEST, action),
-        None,
-    )
-}
-
-fn finish_api_operation<T>(span: Option<yddr::ProductSpan>, result: &Result<T, ApiError>) {
-    yddr_product::finish_operation(span, i64::from(result.is_err()));
+    Ok(AppSessionSnapshotDto {
+        ready: session.ready,
+        state_text: session.state_text,
+    })
 }
 
 #[tauri::command]
