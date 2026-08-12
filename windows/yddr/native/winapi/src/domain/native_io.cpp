@@ -455,6 +455,12 @@ BOOL WINAPI hook_cancel_io(HANDLE handle) noexcept {
     if (!observer.try_enter_hook()) {
         return real(handle);
     }
+    PendingOperation operation{};
+    const uint32_t linked_operations = observer.pending().mark_cancellation_by_object(
+        observer.generation(),
+        reinterpret_cast<uintptr_t>(handle),
+        GetCurrentThreadId(),
+        &operation);
     const uint64_t begin = observer.qpc_now();
     const BOOL result = real(handle);
     const DWORD last_error = observer.real().get_last_error();
@@ -468,6 +474,16 @@ BOOL WINAPI hook_cancel_io(HANDLE handle) noexcept {
     event.object = reinterpret_cast<uint64_t>(handle);
     event.return_value = result;
     event.raw_error = result == FALSE ? static_cast<int32_t>(last_error) : 0;
+    if (linked_operations != 0) {
+        event.related_api = operation.api;
+        event.correlation_id = operation.correlation_id;
+        event.submitted_qpc = operation.submitted_qpc;
+        event.control_code = operation.control_code;
+        event.completed_bytes = linked_operations;
+        if (result != FALSE) {
+            event.flags |= YDDR_WINAPI_EVENT_FLAG_EXPECTED;
+        }
+    }
     if (result == FALSE) {
         event.flags |= YDDR_WINAPI_EVENT_FLAG_FAILED;
     }
@@ -485,6 +501,17 @@ BOOL WINAPI hook_cancel_io_ex(HANDLE handle, LPOVERLAPPED overlapped) noexcept {
     if (!observer.try_enter_hook()) {
         return real(handle, overlapped);
     }
+    PendingOperation operation{};
+    const uint32_t linked_operations = overlapped != nullptr
+        ? observer.pending().mark_cancellation_by_key(
+              observer.generation(),
+              reinterpret_cast<uintptr_t>(overlapped),
+              &operation)
+        : observer.pending().mark_cancellation_by_object(
+              observer.generation(),
+              reinterpret_cast<uintptr_t>(handle),
+              0,
+              &operation);
     const uint64_t begin = observer.qpc_now();
     const BOOL result = real(handle, overlapped);
     const DWORD last_error = observer.real().get_last_error();
@@ -499,6 +526,16 @@ BOOL WINAPI hook_cancel_io_ex(HANDLE handle, LPOVERLAPPED overlapped) noexcept {
     event.overlapped = reinterpret_cast<uint64_t>(overlapped);
     event.return_value = result;
     event.raw_error = result == FALSE ? static_cast<int32_t>(last_error) : 0;
+    if (linked_operations != 0) {
+        event.related_api = operation.api;
+        event.correlation_id = operation.correlation_id;
+        event.submitted_qpc = operation.submitted_qpc;
+        event.control_code = operation.control_code;
+        event.completed_bytes = linked_operations;
+        if (result != FALSE) {
+            event.flags |= YDDR_WINAPI_EVENT_FLAG_EXPECTED;
+        }
+    }
     if (result == FALSE) {
         event.flags |= YDDR_WINAPI_EVENT_FLAG_FAILED;
     }
@@ -693,12 +730,16 @@ NTSTATUS NTAPI hook_nt_cancel_io_file_ex(
         return real(handle, request_to_cancel, io_status_block);
     }
     PendingOperation operation{};
-    const bool linked_afd_poll = observer.pending().mark_cancellation_requested(
-        observer.generation(),
-        reinterpret_cast<uintptr_t>(request_to_cancel),
-        YDDR_WINAPI_API_NT_DEVICE_IO_CONTROL_FILE,
-        kAfdPollControlCode,
-        &operation);
+    const uint32_t linked_operations = request_to_cancel != nullptr
+        ? observer.pending().mark_cancellation_by_key(
+              observer.generation(),
+              reinterpret_cast<uintptr_t>(request_to_cancel),
+              &operation)
+        : observer.pending().mark_cancellation_by_object(
+              observer.generation(),
+              reinterpret_cast<uintptr_t>(handle),
+              0,
+              &operation);
     const uint64_t begin = observer.qpc_now();
     const NTSTATUS status = real(handle, request_to_cancel, io_status_block);
     const DWORD last_error = observer.real().get_last_error();
@@ -716,11 +757,15 @@ NTSTATUS NTAPI hook_nt_cancel_io_file_ex(
     event.raw_error = status;
     event.last_error = last_error;
     event.wsa_error = wsa_error;
-    if (linked_afd_poll) {
+    if (linked_operations != 0) {
         event.related_api = operation.api;
         event.correlation_id = operation.correlation_id;
         event.submitted_qpc = operation.submitted_qpc;
         event.control_code = operation.control_code;
+        event.completed_bytes = linked_operations;
+        apply_device_command(
+            &event,
+            DeviceCommand{operation.device_command, operation.has_device_command});
         event.auxiliary = end >= operation.submitted_qpc
             ? end - operation.submitted_qpc
             : 0;

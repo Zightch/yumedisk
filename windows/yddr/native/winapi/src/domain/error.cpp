@@ -32,7 +32,15 @@ DWORD WINAPI hook_get_last_error() noexcept {
     event.raw_error = static_cast<int32_t>(value);
     event.last_error = value;
     event.wsa_error = static_cast<int32_t>(value);
-    observer.submit(event, value != ERROR_SUCCESS);
+    if (value == WSAEWOULDBLOCK) {
+        event.flags |= YDDR_WINAPI_EVENT_FLAG_NONBLOCKING;
+    }
+    if (value == ERROR_IO_PENDING || value == ERROR_IO_INCOMPLETE) {
+        event.flags |= YDDR_WINAPI_EVENT_FLAG_PENDING;
+    }
+    const bool expected_async = value == ERROR_SUCCESS || value == WSAEWOULDBLOCK ||
+        value == ERROR_IO_PENDING || value == ERROR_IO_INCOMPLETE;
+    observer.submit(event, !expected_async);
     observer.leave_hook(value, static_cast<int>(value));
     return value;
 }

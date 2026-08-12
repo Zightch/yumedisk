@@ -9,6 +9,8 @@ namespace yddr::winapi {
 namespace {
 
 constexpr uint64_t kIncidentWindowSeconds = 5;
+constexpr uint64_t kIncidentInitialDetailEvents = 1024;
+constexpr uint64_t kIncidentDetailSampleInterval = 1024;
 constexpr uint64_t kSlowStackMilliseconds = 250;
 constexpr uint64_t kSlowIncidentMilliseconds = 2000;
 constexpr uint64_t kAggregateFlushMilliseconds = 1000;
@@ -162,7 +164,10 @@ uint32_t Observer::start_session(const YddrWinApiSessionConfig* config) noexcept
         ReleaseSRWLockExclusive(&lifecycle_lock_);
         return YDDR_WINAPI_RESULT_INVALID_ARGUMENT;
     }
-    if (ring_.depth() != 0 || in_flight_hooks_.load(std::memory_order_acquire) != 0) {
+    // Hooks may legitimately span diagnostic session boundaries (for example a blocking
+    // socket read). Their events carry the generation captured on entry and are discarded
+    // when they eventually return if that generation is no longer active.
+    if (ring_.depth() != 0) {
         set_last_failure(YDDR_WINAPI_RESULT_INVALID_STATE, 0);
         ReleaseSRWLockExclusive(&lifecycle_lock_);
         return YDDR_WINAPI_RESULT_INVALID_STATE;
@@ -173,6 +178,7 @@ uint32_t Observer::start_session(const YddrWinApiSessionConfig* config) noexcept
     event_sequence_.store(1, std::memory_order_release);
     incident_id_.store(0, std::memory_order_release);
     incident_until_qpc_.store(0, std::memory_order_release);
+    incident_event_sequence_.store(0, std::memory_order_release);
     recording_.store(true, std::memory_order_release);
     state_.store(YDDR_WINAPI_STATE_RUNNING, std::memory_order_release);
     set_last_failure(YDDR_WINAPI_RESULT_OK, 0);
@@ -204,6 +210,7 @@ uint32_t Observer::activate_incident(
         return YDDR_WINAPI_RESULT_INVALID_STATE;
     }
     incident_id_.store(activation->incident_id, std::memory_order_release);
+    incident_event_sequence_.store(0, std::memory_order_release);
     incident_until_qpc_.store(activation->until_qpc, std::memory_order_release);
     return YDDR_WINAPI_RESULT_OK;
 }
@@ -431,8 +438,21 @@ void Observer::submit(YddrWinApiEvent event, bool capture) noexcept {
             event.flags |= YDDR_WINAPI_EVENT_FLAG_INCIDENT_ACTIVE;
         }
     }
+    bool incident_detail = false;
+    if (event.incident_id != 0) {
+        const uint64_t incident_index =
+            incident_event_sequence_.fetch_add(1, std::memory_order_relaxed) + 1;
+        incident_detail =
+            (event.flags & YDDR_WINAPI_EVENT_FLAG_INCIDENT_START) != 0 ||
+            incident_index <= kIncidentInitialDetailEvents ||
+            incident_index % kIncidentDetailSampleInterval == 0;
+        if (!incident_detail && !capture && !meaningful_failure && !slow_stack) {
+            event.incident_id = 0;
+            event.flags &= ~YDDR_WINAPI_EVENT_FLAG_INCIDENT_ACTIVE;
+        }
+    }
     const bool preserve_detail =
-        capture || meaningful_failure || slow_stack || event.incident_id != 0;
+        capture || meaningful_failure || slow_stack || incident_detail;
     if (preserve_detail) {
         capture_stack(&event);
     }
@@ -585,6 +605,7 @@ void Observer::begin_incident(YddrWinApiEvent* event) noexcept {
                 id = incident_sequence_.fetch_add(1, std::memory_order_relaxed);
             }
             incident_id_.store(id, std::memory_order_release);
+            incident_event_sequence_.store(0, std::memory_order_release);
             incident_until_qpc_.store(
                 saturating_add(now, qpc_frequency_ * kIncidentWindowSeconds),
                 std::memory_order_release);
@@ -615,7 +636,11 @@ uint32_t Observer::stop_locked(uint32_t timeout_ms, bool for_shutdown) noexcept 
     }
 
     const uint64_t started_ms = GetTickCount64();
-    if (!wait_for_hooks(timeout_ms)) {
+    // A regular session stop must not wait for every hooked call to return: blocking WinAPI
+    // calls can remain in flight for the lifetime of the process. Shutdown still waits before
+    // tearing down the observer runtime; session stop only closes admission and drains events
+    // that were already submitted to the native ring.
+    if (for_shutdown && !wait_for_hooks(timeout_ms)) {
         set_last_failure(YDDR_WINAPI_RESULT_TIMEOUT, 0);
         return YDDR_WINAPI_RESULT_TIMEOUT;
     }
@@ -632,6 +657,7 @@ uint32_t Observer::stop_locked(uint32_t timeout_ms, bool for_shutdown) noexcept 
     }
     incident_id_.store(0, std::memory_order_release);
     incident_until_qpc_.store(0, std::memory_order_release);
+    incident_event_sequence_.store(0, std::memory_order_release);
     if (!for_shutdown) {
         state_.store(YDDR_WINAPI_STATE_INITIALIZED, std::memory_order_release);
     }

@@ -148,6 +148,19 @@ YddrWinApiStatus empty_status() {
     return status;
 }
 
+size_t incident_event_count(uint64_t generation, uint64_t incident_id) {
+    size_t count = 0;
+    AcquireSRWLockShared(&g_capture.lock);
+    for (size_t index = 0; index < g_capture.count; ++index) {
+        const YddrWinApiEvent& event = g_capture.events[index];
+        if (event.session_generation == generation && event.incident_id == incident_id) {
+            ++count;
+        }
+    }
+    ReleaseSRWLockShared(&g_capture.lock);
+    return count;
+}
+
 YddrWinApiIncidentActivation incident_activation(
     uint64_t generation,
     uint64_t incident_id,
@@ -894,6 +907,9 @@ int wmain(int argc, wchar_t** argv) {
     YDDR_CHECK(exports.query_status(&status) == YDDR_WINAPI_RESULT_OK);
     YDDR_CHECK(status.active_incident_id == activation.incident_id);
     YDDR_CHECK(status.incident_until_qpc == activation.until_qpc);
+    for (uint64_t index = 0; index < kWaitAggregationCalls; ++index) {
+        Sleep(0);
+    }
 
     ResetEvent(g_capture.callback_entered);
     ResetEvent(g_capture.callback_release);
@@ -905,6 +921,7 @@ int wmain(int argc, wchar_t** argv) {
     SetEvent(g_capture.callback_release);
     YDDR_CHECK(exports.stop_session(5000) == YDDR_WINAPI_RESULT_OK);
     YDDR_CHECK(exports.stop_session(5000) == YDDR_WINAPI_RESULT_INVALID_STATE);
+    YDDR_CHECK(incident_event_count(10, activation.incident_id) <= 1100);
     status = empty_status();
     YDDR_CHECK(exports.query_status(&status) == YDDR_WINAPI_RESULT_OK);
     YDDR_CHECK(status.active_incident_id == 0 && status.incident_until_qpc == 0);

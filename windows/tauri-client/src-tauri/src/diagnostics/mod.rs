@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use std::sync::TryLockError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use yddr::DiagnosticManagerConfig;
 use yddr::DiagnosticProvider;
@@ -23,6 +24,7 @@ use yddr_product::SnapshotRegistrations;
 use crate::state::client_state::ClientState;
 
 const LOG_DIRECTORY_NAME: &str = "log";
+pub(crate) const STATUS_CHANGED_EVENT: &str = "diagnostic-status-changed";
 
 static DIAGNOSTICS: OnceLock<DiagnosticsRuntime> = OnceLock::new();
 
@@ -96,7 +98,8 @@ pub(crate) fn install() -> Result<(), String> {
         observer as Arc<dyn DiagnosticProvider>,
     ];
     let manager = install_process_session_manager(
-        DiagnosticManagerConfig::new(&log_root, "tauri-client"),
+        DiagnosticManagerConfig::new(&log_root, "tauri-client")
+            .with_lifecycle_timeout(Duration::from_secs(60)),
         providers,
     )
     .map_err(|error| format!("cannot install tauri-client YDDR framework: {error}"))?;

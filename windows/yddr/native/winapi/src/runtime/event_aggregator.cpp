@@ -65,6 +65,7 @@ bool readiness_event(const YddrWinApiEvent& event) noexcept {
     case YDDR_WINAPI_API_SEND:
         return event.return_value > 0 || event.raw_error == kWsaWouldBlock;
     case YDDR_WINAPI_API_WSA_GET_LAST_ERROR:
+    case YDDR_WINAPI_API_GET_LAST_ERROR:
         return event.raw_error == ERROR_SUCCESS || event.raw_error == kWsaWouldBlock ||
             event.raw_error == kIoIncomplete ||
             (event.flags & YDDR_WINAPI_EVENT_FLAG_PENDING) != 0;
@@ -163,6 +164,10 @@ bool eligible(
         return true;
     }
     if (normal_file_io_event(event)) {
+        return true;
+    }
+    if (event.api == YDDR_WINAPI_API_POST_QUEUED_COMPLETION_STATUS &&
+        (event.flags & YDDR_WINAPI_EVENT_FLAG_FAILED) == 0) {
         return true;
     }
     return

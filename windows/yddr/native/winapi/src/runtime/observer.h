@@ -94,6 +94,7 @@ private:
     std::atomic<uint64_t> incident_sequence_{1};
     std::atomic<uint64_t> incident_id_{0};
     std::atomic<uint64_t> incident_until_qpc_{0};
+    std::atomic<uint64_t> incident_event_sequence_{0};
     std::atomic_flag incident_lock_ = ATOMIC_FLAG_INIT;
     std::atomic<uint32_t> in_flight_hooks_{0};
     std::atomic<bool> shutdown_requested_{false};

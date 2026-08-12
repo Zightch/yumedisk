@@ -1,4 +1,5 @@
 #include "runtime/observer.h"
+#include "runtime/hook_context.h"
 #include "yddr_winapi.h"
 
 static_assert(sizeof(void*) == 8, "yddr-winapi only supports x64 hosts");
@@ -25,6 +26,7 @@ uint32_t YDDR_WINAPI_CALL yddr_winapi_get_abi_version(YddrAbiVersion* version) {
 
 uint32_t YDDR_WINAPI_CALL yddr_winapi_initialize(const YddrWinApiHost* host) {
     try {
+        yddr::winapi::ScopedHookSuppression suppression;
         return yddr::winapi::Observer::instance().initialize(host);
     } catch (...) {
         return YDDR_WINAPI_RESULT_SYSTEM_ERROR;
@@ -34,6 +36,7 @@ uint32_t YDDR_WINAPI_CALL yddr_winapi_initialize(const YddrWinApiHost* host) {
 uint32_t YDDR_WINAPI_CALL yddr_winapi_start_session(
     const YddrWinApiSessionConfig* config) {
     try {
+        yddr::winapi::ScopedHookSuppression suppression;
         return yddr::winapi::Observer::instance().start_session(config);
     } catch (...) {
         return YDDR_WINAPI_RESULT_SYSTEM_ERROR;
@@ -43,6 +46,7 @@ uint32_t YDDR_WINAPI_CALL yddr_winapi_start_session(
 uint32_t YDDR_WINAPI_CALL yddr_winapi_activate_incident(
     const YddrWinApiIncidentActivation* activation) {
     try {
+        yddr::winapi::ScopedHookSuppression suppression;
         return yddr::winapi::Observer::instance().activate_incident(activation);
     } catch (...) {
         return YDDR_WINAPI_RESULT_SYSTEM_ERROR;
@@ -51,6 +55,7 @@ uint32_t YDDR_WINAPI_CALL yddr_winapi_activate_incident(
 
 uint32_t YDDR_WINAPI_CALL yddr_winapi_stop_session(uint32_t timeout_ms) {
     try {
+        yddr::winapi::ScopedHookSuppression suppression;
         return yddr::winapi::Observer::instance().stop_session(timeout_ms);
     } catch (...) {
         return YDDR_WINAPI_RESULT_SYSTEM_ERROR;
@@ -59,6 +64,7 @@ uint32_t YDDR_WINAPI_CALL yddr_winapi_stop_session(uint32_t timeout_ms) {
 
 uint32_t YDDR_WINAPI_CALL yddr_winapi_query_status(YddrWinApiStatus* status) {
     try {
+        yddr::winapi::ScopedHookSuppression suppression;
         return yddr::winapi::Observer::instance().query_status(status);
     } catch (...) {
         return YDDR_WINAPI_RESULT_SYSTEM_ERROR;
@@ -67,6 +73,7 @@ uint32_t YDDR_WINAPI_CALL yddr_winapi_query_status(YddrWinApiStatus* status) {
 
 uint32_t YDDR_WINAPI_CALL yddr_winapi_query_coverage(YddrWinApiCoverageQuery* query) {
     try {
+        yddr::winapi::ScopedHookSuppression suppression;
         return yddr::winapi::Observer::instance().query_coverage(query);
     } catch (...) {
         return YDDR_WINAPI_RESULT_SYSTEM_ERROR;
@@ -75,6 +82,7 @@ uint32_t YDDR_WINAPI_CALL yddr_winapi_query_coverage(YddrWinApiCoverageQuery* qu
 
 uint32_t YDDR_WINAPI_CALL yddr_winapi_shutdown(uint32_t timeout_ms) {
     try {
+        yddr::winapi::ScopedHookSuppression suppression;
         return yddr::winapi::Observer::instance().shutdown(timeout_ms);
     } catch (...) {
         return YDDR_WINAPI_RESULT_SYSTEM_ERROR;

@@ -57,13 +57,23 @@ pending/completion 必须成对理解：pending 表示提交已被系统接受�
 
 - 普通范围为 wait/sync 域及 select、overlapped wait、IOCP wait 等预期阻塞 API；
 - readiness 范围只包括 `recv/send` 成功或 WouldBlock、`WSAGetLastError` 的 10035/996/997、Mio `IOCTL_AFD_POLL` 提交/预期取消及其已关联 IOCP completion；
-- `GetLastError` 只在返回 `ERROR_SUCCESS` 时聚合；非零错误始终保留明细；
+- `GetLastError` 的 `ERROR_SUCCESS`、`WSAEWOULDBLOCK`、`ERROR_IO_INCOMPLETE` 和
+  `ERROR_IO_PENDING` 按正常同步/异步状态聚合，并保留首条及每 1024 次采样明细；其他
+  非零错误始终保留明细；
 - `GetOverlappedResult`、`GetQueuedCompletionStatus/Ex` 只聚合正常 completion，失败 completion 始终保留明细；
+- 成功的 `PostQueuedCompletionStatus` 进入聚合，失败提交始终保留明细；
 - `ReadFile/WriteFile`、Ex 变体和 `NtReadFile/NtWriteFile` 的正常成功、pending 和普通快速返回可聚合；终态失败、慢调用、显式要求保留和 incident 窗口事件仍保留明细；
 - 达到两秒慢调用阈值的成功同步 `ReadFile/NtReadFile` 才检查句柄类型；char/pipe 读取标记 `EXPECTED`，不因正常等待输入启动 incident。普通快速磁盘读取不会额外调用 `GetFileType`，真实读取失败仍按错误处理；
 - AFD poll 同步返回成功但仍投递 IOCP completion 时也会建立 correlation，不会形成两条孤立明细；
 - 上述正常范围之外的终态失败、native status、250 ms 以上长尾、显式栈事件和 incident 窗口内事件一律保留完整明细；
 - YumeDisk 数据命令按命令号建立独立固定桶，避免不同 slot/ack/submit/cancel 路径在同一 API 桶中混为一体；heartbeat `6`、未知命令和真实终态失败不进入数据命令聚合；
+- `CancelIo`、`CancelIoEx` 和 `NtCancelIoFileEx` 会先关联 pending operation；只有已明确
+  请求取消且后续 completion 返回 `STATUS_CANCELLED` 或 `ERROR_OPERATION_ABORTED` 时才标记
+  `EXPECTED`。已关联的 Mio `IOCTL_AFD_POLL` 取消 completion 也固定视为 readiness 正常收束，
+  因为取消请求可能跨越诊断 session 边界；其他未关联取消状态仍按真实失败保留；
+- incident 起始、终态失败和慢调用始终保留完整明细与栈。每个 incident 的前 1024 条
+  普通窗口事件保留完整明细，之后每 1024 条保留一条事故采样；其余高频正常事件回到
+  普通聚合/记录路径，可继续按 QPC 窗口关联，但不消耗 incident reserve；
 - 聚合锁只使用 `TryAcquireSRWLockExclusive`；业务 hook 竞争失败时进入同桶固定原子旁路计数，不等待聚合器，也不放大全量日志；
 - 每个 API/结果类别/设备命令类别的第 1 次及后续每 1024 次保留一条带 `SAMPLED` flag 的明细；
 - 独立 scanner 约每秒输出聚合，stop 在 hook 排空后输出残余聚合并再次排空 writer。

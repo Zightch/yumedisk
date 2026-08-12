@@ -54,6 +54,15 @@ public:
         uint16_t api,
         uint32_t control_code,
         PendingOperation* operation) noexcept;
+    uint32_t mark_cancellation_by_key(
+        uint64_t generation,
+        uintptr_t key,
+        PendingOperation* operation) noexcept;
+    uint32_t mark_cancellation_by_object(
+        uint64_t generation,
+        uintptr_t object,
+        uint32_t thread_id,
+        PendingOperation* operation) noexcept;
     bool take_wait(
         uint64_t generation,
         uintptr_t wait_object,

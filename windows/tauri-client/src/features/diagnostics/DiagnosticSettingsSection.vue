@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ElAlert, ElButton, ElTag } from "element-plus";
-import { computed, ref, watch } from "vue";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import type {
   DiagnosticState,
   DiagnosticStatus,
@@ -19,6 +20,20 @@ const status = ref<DiagnosticStatus | null>(null);
 const queryPending = ref(false);
 const commandPending = ref(false);
 const commandError = ref<string | null>(null);
+let unlistenStatusChanged: UnlistenFn | null = null;
+
+void listen("diagnostic-status-changed", () => {
+  if (props.active && !commandPending.value) {
+    void refreshStatus();
+  }
+}).then((unlisten) => {
+  unlistenStatusChanged = unlisten;
+});
+
+onBeforeUnmount(() => {
+  unlistenStatusChanged?.();
+  unlistenStatusChanged = null;
+});
 
 const stateLabels: Record<DiagnosticState, string> = {
   stopped: "未运行",

@@ -91,5 +91,38 @@ int main() {
     YDDR_CHECK(completion.device_command == unknown.value);
     YDDR_CHECK((completion.flags & YDDR_WINAPI_EVENT_FLAG_DEVICE_COMMAND) != 0);
     YDDR_CHECK(pending.depth() == 0);
+
+    PendingOperation cancel_by_key{};
+    cancel_by_key.generation = 8;
+    cancel_by_key.key = 0x3000;
+    cancel_by_key.completion_key = 0x4000;
+    cancel_by_key.object = 0x5000;
+    cancel_by_key.thread_id = 11;
+    cancel_by_key.api = YDDR_WINAPI_API_DEVICE_IO_CONTROL;
+    YDDR_CHECK(pending.add(cancel_by_key) != 0);
+    PendingOperation linked{};
+    YDDR_CHECK(pending.mark_cancellation_by_key(8, 0x4000, &linked) == 1);
+    YDDR_CHECK(linked.cancellation_requested);
+    YDDR_CHECK(pending.take_completion(8, 0x4000, &completed));
+    YDDR_CHECK(completed.cancellation_requested);
+
+    PendingOperation first_object{};
+    first_object.generation = 9;
+    first_object.key = 0x6000;
+    first_object.object = 0x7000;
+    first_object.thread_id = 21;
+    PendingOperation second_object = first_object;
+    second_object.key = 0x6001;
+    second_object.thread_id = 22;
+    YDDR_CHECK(pending.add(first_object) != 0);
+    YDDR_CHECK(pending.add(second_object) != 0);
+    YDDR_CHECK(pending.mark_cancellation_by_object(9, 0x7000, 21, &linked) == 1);
+    YDDR_CHECK(linked.thread_id == 21 && linked.cancellation_requested);
+    YDDR_CHECK(pending.mark_cancellation_by_object(9, 0x7000, 0, &linked) == 2);
+    YDDR_CHECK(pending.take(9, 0x6000, &completed));
+    YDDR_CHECK(completed.cancellation_requested);
+    YDDR_CHECK(pending.take(9, 0x6001, &completed));
+    YDDR_CHECK(completed.cancellation_requested);
+    YDDR_CHECK(pending.depth() == 0);
     return 0;
 }

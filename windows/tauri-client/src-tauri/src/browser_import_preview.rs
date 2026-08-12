@@ -89,15 +89,31 @@ pub fn handle_protocol_activation(app: AppHandle, protocol_uri: String) {
     match parse_protocol_action(&protocol_uri) {
         Ok(ProtocolAction::StartDiagnostics) => {
             #[cfg(target_os = "windows")]
-            if let Err(error) = crate::diagnostics::start() {
-                eprintln!("diagnostics_start_from_protocol_failed: {error}");
+            {
+                match crate::diagnostics::start() {
+                    Ok(_) => {
+                        let _ = app.emit(crate::diagnostics::STATUS_CHANGED_EVENT, ());
+                    }
+                    Err(error) => {
+                        eprintln!("diagnostics_start_from_protocol_failed: {error}");
+                        let _ = app.emit(crate::diagnostics::STATUS_CHANGED_EVENT, ());
+                    }
+                }
             }
             return;
         }
         Ok(ProtocolAction::StopDiagnostics) => {
             #[cfg(target_os = "windows")]
-            if let Err(error) = crate::diagnostics::stop() {
-                eprintln!("diagnostics_stop_from_protocol_failed: {error}");
+            {
+                match crate::diagnostics::stop() {
+                    Ok(_) => {
+                        let _ = app.emit(crate::diagnostics::STATUS_CHANGED_EVENT, ());
+                    }
+                    Err(error) => {
+                        eprintln!("diagnostics_stop_from_protocol_failed: {error}");
+                        let _ = app.emit(crate::diagnostics::STATUS_CHANGED_EVENT, ());
+                    }
+                }
             }
             return;
         }

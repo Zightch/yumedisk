@@ -104,6 +104,26 @@ int main() {
         aggregator.observe(&nonzero_last_error, 1, false) ==
             AggregateDisposition::NotAggregated,
         "nonzero GetLastError must remain a detail event");
+    YddrWinApiEvent pending_last_error = last_error;
+    pending_last_error.flags = YDDR_WINAPI_EVENT_FLAG_PENDING;
+    pending_last_error.raw_error = ERROR_IO_PENDING;
+    valid &= expect(
+        aggregator.observe(&pending_last_error, 1, false) ==
+            AggregateDisposition::Sampled,
+        "GetLastError IO pending should use the pending aggregate bucket");
+
+    YddrWinApiEvent posted = event(YDDR_WINAPI_API_POST_QUEUED_COMPLETION_STATUS);
+    posted.completed_bytes = 4096;
+    valid &= expect(
+        aggregator.observe(&posted, 2, false) == AggregateDisposition::Sampled,
+        "successful PostQueuedCompletionStatus should be aggregated");
+    YddrWinApiEvent failed_post = posted;
+    failed_post.flags = YDDR_WINAPI_EVENT_FLAG_FAILED;
+    failed_post.raw_error = ERROR_INVALID_HANDLE;
+    valid &= expect(
+        aggregator.observe(&failed_post, 2, false) ==
+            AggregateDisposition::NotAggregated,
+        "failed PostQueuedCompletionStatus must remain a detail event");
 
     YddrWinApiEvent completion = event(YDDR_WINAPI_API_GET_OVERLAPPED_RESULT);
     completion.flags = YDDR_WINAPI_EVENT_FLAG_COMPLETION;

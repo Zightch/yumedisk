@@ -111,6 +111,55 @@ bool PendingTable::mark_cancellation_requested(
     return false;
 }
 
+uint32_t PendingTable::mark_cancellation_by_key(
+    uint64_t generation,
+    uintptr_t key,
+    PendingOperation* operation) noexcept {
+    if (key == 0) {
+        return 0;
+    }
+    AcquireSRWLockExclusive(&lock_);
+    uint32_t count = 0;
+    for (PendingOperation& entry : entries_) {
+        if (entry.generation != generation ||
+            (entry.key != key && entry.completion_key != key)) {
+            continue;
+        }
+        entry.cancellation_requested = true;
+        if (count == 0 && operation != nullptr) {
+            *operation = entry;
+        }
+        ++count;
+    }
+    ReleaseSRWLockExclusive(&lock_);
+    return count;
+}
+
+uint32_t PendingTable::mark_cancellation_by_object(
+    uint64_t generation,
+    uintptr_t object,
+    uint32_t thread_id,
+    PendingOperation* operation) noexcept {
+    if (object == 0) {
+        return 0;
+    }
+    AcquireSRWLockExclusive(&lock_);
+    uint32_t count = 0;
+    for (PendingOperation& entry : entries_) {
+        if (entry.generation != generation || entry.object != object ||
+            (thread_id != 0 && entry.thread_id != thread_id)) {
+            continue;
+        }
+        entry.cancellation_requested = true;
+        if (count == 0 && operation != nullptr) {
+            *operation = entry;
+        }
+        ++count;
+    }
+    ReleaseSRWLockExclusive(&lock_);
+    return count;
+}
+
 bool PendingTable::take_wait(
     uint64_t generation,
     uintptr_t wait_object,

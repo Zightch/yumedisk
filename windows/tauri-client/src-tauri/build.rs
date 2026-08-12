@@ -1,4 +1,5 @@
 use std::env;
+use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -25,7 +26,7 @@ fn build_yddr_winapi_resource() {
         "Debug"
     };
 
-    println!("cargo:rerun-if-changed={}", source_directory.display());
+    emit_rerun_if_changed(&source_directory);
     println!("cargo:rerun-if-env-changed=CMAKE_GENERATOR");
     println!("cargo:rerun-if-env-changed=CMAKE_GENERATOR_PLATFORM");
 
@@ -60,6 +61,33 @@ fn build_yddr_winapi_resource() {
         "cargo:rustc-env=YDDR_WINAPI_EMBEDDED_DLL={}",
         dll_path.display()
     );
+}
+
+fn emit_rerun_if_changed(directory: &Path) {
+    let mut entries: Vec<_> = fs::read_dir(directory)
+        .unwrap_or_else(|error| panic!("cannot enumerate {}: {error}", directory.display()))
+        .map(|entry| {
+            entry.unwrap_or_else(|error| {
+                panic!(
+                    "cannot inspect an entry below {}: {error}",
+                    directory.display()
+                )
+            })
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = entry.file_name();
+            if name == "build" || name == ".git" {
+                continue;
+            }
+            emit_rerun_if_changed(&path);
+        } else {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
 }
 
 fn run(command: &mut Command, description: &str) {

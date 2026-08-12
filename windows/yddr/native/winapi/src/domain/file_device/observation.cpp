@@ -194,9 +194,10 @@ void attach_completion(
         ((event->flags & YDDR_WINAPI_EVENT_FLAG_NATIVE_STATUS) != 0 &&
             event->raw_error == kStatusCancelled) ||
         event->raw_error == static_cast<int32_t>(ERROR_OPERATION_ABORTED);
-    if (operation.cancellation_requested &&
+    const bool expected_afd_poll_cancel =
         operation.api == YDDR_WINAPI_API_NT_DEVICE_IO_CONTROL_FILE &&
-        operation.control_code == kAfdPollControlCode && cancelled) {
+        operation.control_code == kAfdPollControlCode;
+    if (cancelled && (operation.cancellation_requested || expected_afd_poll_cancel)) {
         event->flags |= YDDR_WINAPI_EVENT_FLAG_EXPECTED;
     }
 }
