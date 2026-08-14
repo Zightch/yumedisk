@@ -19,6 +19,7 @@ use super::RecorderStatistics;
 use super::SessionManifest;
 use super::SessionStatistics;
 use super::SessionStoreLimits;
+use super::SnapshotManifest;
 use super::render_summary;
 use super::window::ClosedShard;
 use super::window::SlidingWindow;
@@ -104,6 +105,8 @@ pub struct SessionStore {
     current_last_ticks: u64,
     current_protected: bool,
     shard_duration_ticks: u64,
+    observed_events: u64,
+    observed_event_bytes: u64,
     dictionary_writer: DictionaryFileWriter<BufWriter<File>>,
     event_bytes_written: u64,
     event_chunks_written: u64,
@@ -190,6 +193,8 @@ impl SessionStore {
             current_last_ticks: 0,
             current_protected: false,
             shard_duration_ticks,
+            observed_events: 0,
+            observed_event_bytes: 0,
             dictionary_writer,
             event_bytes_written: EVENT_FILE_HEADER_BYTES as u64,
             event_chunks_written: 0,
@@ -202,6 +207,90 @@ impl SessionStore {
 
     pub fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    pub(crate) fn snapshot_window(
+        &mut self,
+        incident_id: u64,
+        phase: &str,
+    ) -> Result<PathBuf, StoreError> {
+        if incident_id == 0 {
+            return Err(StoreError::InvalidSnapshot(
+                "incident id must be non-zero".to_string(),
+            ));
+        }
+        if !matches!(phase, "pre" | "post" | "final") {
+            return Err(StoreError::InvalidSnapshot(
+                "unknown snapshot phase".to_string(),
+            ));
+        }
+        self.flush()?;
+        self.event_writer.get_ref().get_ref().sync_all()?;
+        self.dictionary_writer.get_ref().get_ref().sync_all()?;
+
+        let snapshot_root = self.directory.join("snapshots");
+        fs::create_dir_all(&snapshot_root)?;
+        let snapshot_directory = snapshot_root.join(format!("incident-{incident_id:016x}-{phase}"));
+        fs::create_dir(&snapshot_directory)?;
+
+        for file_name in &self.manifest.event_files {
+            fs::copy(
+                self.directory.join(file_name),
+                snapshot_directory.join(file_name),
+            )?;
+        }
+        fs::copy(
+            self.directory.join(&self.manifest.dictionary_file),
+            snapshot_directory.join(&self.manifest.dictionary_file),
+        )?;
+
+        let snapshot_manifest = SnapshotManifest {
+            recorder: "yddr".to_string(),
+            source_session_id: self.manifest.session_id.clone(),
+            source_session_generation: self.manifest.session_generation,
+            incident_id,
+            phase: phase.to_string(),
+            captured_monotonic_ticks: crate::runtime::current_monotonic_ticks(),
+            retained_event_count: self.events_written,
+            retained_event_bytes: self.event_bytes_written,
+            event_rate_per_second: self.observed_rate(false),
+            byte_rate_per_second: self.observed_rate(true),
+            event_files: self.manifest.event_files.clone(),
+            dictionary_file: self.manifest.dictionary_file.clone(),
+            complete: true,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&snapshot_manifest)?;
+        write_new_bytes(
+            &snapshot_directory.join("snapshot-manifest.json"),
+            &manifest_bytes,
+        )?;
+        let summary = render_summary(&self.manifest, false);
+        write_new_bytes(&snapshot_directory.join("summary.txt"), summary.as_bytes())?;
+        write_new_bytes(
+            &snapshot_directory.join(COMPLETE_MARKER_FILE_NAME),
+            COMPLETE_MARKER,
+        )?;
+        sync_directory(&snapshot_directory)?;
+        Ok(snapshot_directory)
+    }
+
+    fn observed_rate(&self, bytes: bool) -> u64 {
+        let now = crate::runtime::current_monotonic_ticks();
+        let elapsed = now.saturating_sub(self.manifest.clock.origin_monotonic_ticks);
+        if elapsed == 0 {
+            return 0;
+        }
+        let value = if bytes {
+            self.observed_event_bytes
+        } else {
+            self.observed_events
+        };
+        value.saturating_mul(self.manifest.clock.frequency_hz) / elapsed
+    }
+
+    pub(crate) fn release_incident_protection(&mut self) {
+        self.window.release_protection();
+        self.current_protected = false;
     }
 
     pub(crate) fn runtime_progress(&self) -> (u64, u64, u64) {
@@ -270,6 +359,8 @@ impl SessionStore {
         self.event_bytes_written = self.event_bytes_written.saturating_add(written);
         self.event_chunks_written = self.event_chunks_written.saturating_add(1);
         self.events_written = self.events_written.saturating_add(events.len() as u64);
+        self.observed_events = self.observed_events.saturating_add(events.len() as u64);
+        self.observed_event_bytes = self.observed_event_bytes.saturating_add(written);
         self.current_events_written = self
             .current_events_written
             .saturating_add(events.len() as u64);
@@ -337,6 +428,13 @@ impl SessionStore {
             event_capacity_reached: self.event_capacity_reached,
             incident_capacity_reached: self.incident_capacity_reached,
             dictionary_capacity_reached: self.dictionary_capacity_reached,
+            observed_events: self.observed_events,
+            observed_event_bytes: self.observed_event_bytes,
+            event_rate_per_second: self.observed_rate(false),
+            byte_rate_per_second: self.observed_rate(true),
+            retained_window_ticks: self
+                .current_last_ticks
+                .saturating_sub(self.current_first_ticks),
         });
 
         let summary = render_summary(&self.manifest, true);
@@ -511,6 +609,21 @@ pub fn read_session(directory: &Path) -> Result<SessionReadback, StoreError> {
         dictionary_capacity_reached: manifest_statistics
             .as_ref()
             .is_some_and(|statistics| statistics.dictionary_capacity_reached),
+        observed_events: manifest_statistics
+            .as_ref()
+            .map_or(0, |statistics| statistics.observed_events),
+        observed_event_bytes: manifest_statistics
+            .as_ref()
+            .map_or(0, |statistics| statistics.observed_event_bytes),
+        event_rate_per_second: manifest_statistics
+            .as_ref()
+            .map_or(0, |statistics| statistics.event_rate_per_second),
+        byte_rate_per_second: manifest_statistics
+            .as_ref()
+            .map_or(0, |statistics| statistics.byte_rate_per_second),
+        retained_window_ticks: manifest_statistics
+            .as_ref()
+            .map_or(0, |statistics| statistics.retained_window_ticks),
     };
     if complete {
         let expected = manifest_statistics
@@ -573,6 +686,8 @@ pub enum StoreError {
     InvalidClockFrequency,
     #[error("YDDR window duration must be non-zero and fit u64 milliseconds")]
     InvalidWindowDuration,
+    #[error("YDDR snapshot is invalid: {0}")]
+    InvalidSnapshot(String),
     #[error("invalid YDDR store limits: {0}")]
     InvalidLimits(String),
     #[error("YDDR event file index space is exhausted")]

@@ -59,6 +59,12 @@ impl SlidingWindow {
         evicted
     }
 
+    pub(crate) fn release_protection(&mut self) {
+        for shard in &mut self.shards {
+            shard.protected = false;
+        }
+    }
+
     fn evict_while(&mut self, predicate: impl Fn(&ClosedShard) -> bool) -> Vec<ClosedShard> {
         let mut evicted = Vec::new();
         while self

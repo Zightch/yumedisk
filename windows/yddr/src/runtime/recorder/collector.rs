@@ -22,6 +22,8 @@ use crate::SessionFinalization;
 use crate::SessionStore;
 use crate::StoreWriteMode;
 use crate::StoreWriteOutcome;
+use crate::runtime::IncidentActivationNotice;
+use crate::runtime::metadata::current_monotonic_ticks;
 use crate::schema::provider;
 
 const CORE_EVENT_CAPACITY_REACHED: u16 = 1;
@@ -68,6 +70,13 @@ pub(crate) fn spawn_collector(
 }
 
 impl CollectorHandle {
+    pub(crate) fn activation_sink(
+        &self,
+    ) -> Arc<dyn Fn(IncidentActivationNotice) -> bool + Send + Sync> {
+        let control = self.control.clone();
+        Arc::new(move |notice| control.try_send(CollectorControl::Snapshot(notice)).is_ok())
+    }
+
     pub(crate) fn finish(
         &mut self,
         finalization: CollectorFinalization,
@@ -207,6 +216,7 @@ enum CollectorCommandState {
 }
 
 enum CollectorControl {
+    Snapshot(IncidentActivationNotice),
     Finish(CollectorFinalization),
     Abort,
 }
@@ -227,8 +237,18 @@ fn run_collector(
 ) -> CollectorExit {
     let mut collector = Collector::new(store, Arc::clone(&recorder), config);
     loop {
+        if let Err(error) = collector.poll_post_snapshot() {
+            recorder.mark_collector_failed();
+            return CollectorExit::Failed(error);
+        }
         crossbeam_channel::select_biased! {
             recv(control) -> command => match command {
+                Ok(CollectorControl::Snapshot(notice)) => {
+                    if let Err(error) = collector.start_snapshot(notice) {
+                        recorder.mark_collector_failed();
+                        return CollectorExit::Failed(error);
+                    }
+                }
                 Ok(CollectorControl::Finish(finalization)) => {
                     return collector.finish(finalization, &receivers);
                 }
@@ -283,6 +303,12 @@ struct Collector {
     capacity_event_written: bool,
     incident_capacity_event_written: bool,
     incident_writes_closed: bool,
+    pending_post_snapshot: Option<PendingPostSnapshot>,
+}
+
+struct PendingPostSnapshot {
+    incident_id: u64,
+    due_ticks: u64,
 }
 
 impl Collector {
@@ -296,6 +322,7 @@ impl Collector {
             capacity_event_written: false,
             incident_capacity_event_written: false,
             incident_writes_closed: false,
+            pending_post_snapshot: None,
             config,
         };
         collector.publish_runtime_metrics();
@@ -321,6 +348,45 @@ impl Collector {
                 self.accept_dictionary(record)
             }
         }
+    }
+
+    fn start_snapshot(&mut self, notice: IncidentActivationNotice) -> Result<(), String> {
+        if let Some(previous) = self.pending_post_snapshot.take() {
+            self.flush_events()?;
+            self.store
+                .snapshot_window(previous.incident_id, "final")
+                .map_err(|error| format!("previous incident final snapshot failed: {error}"))?;
+            self.store.release_incident_protection();
+        }
+        self.flush_events()?;
+        self.store
+            .snapshot_window(notice.incident_id, "pre")
+            .map(|_| ())
+            .map_err(|error| format!("incident pre-snapshot failed: {error}"))?;
+        self.pending_post_snapshot = Some(PendingPostSnapshot {
+            incident_id: notice.incident_id,
+            due_ticks: notice.until_ticks,
+        });
+        Ok(())
+    }
+
+    fn poll_post_snapshot(&mut self) -> Result<(), String> {
+        let Some(pending) = self.pending_post_snapshot.as_ref() else {
+            return Ok(());
+        };
+        if current_monotonic_ticks() < pending.due_ticks {
+            return Ok(());
+        }
+        let pending = self
+            .pending_post_snapshot
+            .take()
+            .expect("pending post snapshot was checked");
+        self.flush_events()?;
+        self.store
+            .snapshot_window(pending.incident_id, "post")
+            .map_err(|error| format!("incident post-snapshot failed: {error}"))?;
+        self.store.release_incident_protection();
+        Ok(())
     }
 
     fn accept_normal_event(&mut self, event: EventRecord) -> Result<(), String> {
@@ -555,6 +621,18 @@ impl Collector {
         if let Err(error) = self.write_pending_capacity_events() {
             self.recorder.mark_collector_failed();
             return CollectorExit::Failed(error);
+        }
+        if let Some(pending) = self.pending_post_snapshot.take() {
+            if let Err(error) = self.flush_events().and_then(|_| {
+                self.store
+                    .snapshot_window(pending.incident_id, "final")
+                    .map(|_| ())
+                    .map_err(|error| format!("incident final snapshot failed: {error}"))
+            }) {
+                self.recorder.mark_collector_failed();
+                return CollectorExit::Failed(error);
+            }
+            self.store.release_incident_protection();
         }
         while let Some(record) = receivers.finalization.pop() {
             if let Err(error) = self.accept(record) {

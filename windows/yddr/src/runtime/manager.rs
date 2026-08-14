@@ -19,6 +19,7 @@ use super::DiagnosticProvider;
 use super::DiagnosticProviderAvailability;
 use super::DiagnosticSessionHandle;
 use super::DiagnosticSessionInfo;
+use super::IncidentActivationRegistration;
 use super::IncidentCoordinatorStatus;
 use super::ProviderSession;
 use super::RecorderConfig;
@@ -491,11 +492,14 @@ impl DiagnosticSessionManager {
             Arc::clone(&recorder),
             self.hub.incident_coordinator(),
         );
+        let activation_registration =
+            provider_session.register_incident_activation_sink(collector.activation_sink());
         let mut resources = SessionResources {
             info: info.clone(),
             gate,
             collector: Some(collector),
             started_providers: Vec::new(),
+            _activation_registration: Some(activation_registration),
             activated: false,
         };
         {
@@ -924,6 +928,7 @@ struct SessionResources {
     gate: Arc<SessionGate>,
     collector: Option<CollectorHandle>,
     started_providers: Vec<usize>,
+    _activation_registration: Option<IncidentActivationRegistration>,
     activated: bool,
 }
 

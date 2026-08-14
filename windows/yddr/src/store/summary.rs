@@ -77,6 +77,31 @@ pub(crate) fn render_summary(manifest: &SessionManifest, complete_marker: bool) 
             "dictionary_capacity_reached",
             bool_text(statistics.dictionary_capacity_reached),
         );
+        push_value(
+            &mut text,
+            "observed_events",
+            &statistics.observed_events.to_string(),
+        );
+        push_value(
+            &mut text,
+            "observed_event_bytes",
+            &statistics.observed_event_bytes.to_string(),
+        );
+        push_value(
+            &mut text,
+            "event_rate_per_second",
+            &statistics.event_rate_per_second.to_string(),
+        );
+        push_value(
+            &mut text,
+            "byte_rate_per_second",
+            &statistics.byte_rate_per_second.to_string(),
+        );
+        push_value(
+            &mut text,
+            "retained_window_ticks",
+            &statistics.retained_window_ticks.to_string(),
+        );
         let recorder = &statistics.recorder;
         push_value(
             &mut text,

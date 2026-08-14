@@ -113,6 +113,26 @@ fn event_store_slides_out_expired_closed_normal_shards() {
 }
 
 #[test]
+fn store_captures_a_fixed_incident_snapshot_of_the_current_window() {
+    let root = TestRoot::new("incident-snapshot");
+    let limits = SessionStoreLimits::new(1_000, 5_000, 200, 200, 1_000, 10);
+    let mut store = create_store(&root, 100, limits);
+    store
+        .write_events(&[event(100, 1, 100)], StoreWriteMode::Normal)
+        .expect("write snapshot event");
+
+    let snapshot = store
+        .snapshot_window(0x55, "pre")
+        .expect("capture incident snapshot");
+    assert!(snapshot.join("events-0001.bin").exists());
+    assert!(snapshot.join("dictionary.bin").exists());
+    assert!(snapshot.join("snapshot-manifest.json").exists());
+    assert!(snapshot.join("summary.txt").exists());
+    assert!(snapshot.join("complete.marker").exists());
+    assert!(store.snapshot_window(0, "pre").is_err());
+}
+
+#[test]
 fn store_reserves_final_event_space_and_bounds_dictionary_growth() {
     let root = TestRoot::new("capacity");
     let limits = SessionStoreLimits::new(1_000, 650, 100, 100, 90, 2);

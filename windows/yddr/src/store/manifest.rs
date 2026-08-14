@@ -49,6 +49,23 @@ pub struct SessionManifest {
     pub statistics: Option<SessionStatistics>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SnapshotManifest {
+    pub recorder: String,
+    pub source_session_id: String,
+    pub source_session_generation: u64,
+    pub incident_id: u64,
+    pub phase: String,
+    pub captured_monotonic_ticks: u64,
+    pub retained_event_count: u64,
+    pub retained_event_bytes: u64,
+    pub event_rate_per_second: u64,
+    pub byte_rate_per_second: u64,
+    pub event_files: Vec<String>,
+    pub dictionary_file: String,
+    pub complete: bool,
+}
+
 impl SessionManifest {
     pub(crate) fn new(
         component: String,
@@ -129,4 +146,9 @@ pub struct SessionStatistics {
     pub event_capacity_reached: bool,
     pub incident_capacity_reached: bool,
     pub dictionary_capacity_reached: bool,
+    pub observed_events: u64,
+    pub observed_event_bytes: u64,
+    pub event_rate_per_second: u64,
+    pub byte_rate_per_second: u64,
+    pub retained_window_ticks: u64,
 }

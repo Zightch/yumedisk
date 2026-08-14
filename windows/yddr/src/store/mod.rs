@@ -13,6 +13,7 @@ pub use manifest::ManifestSessionState;
 pub use manifest::RecorderStatistics;
 pub use manifest::SessionManifest;
 pub use manifest::SessionStatistics;
+pub(crate) use manifest::SnapshotManifest;
 pub use session::SessionConfig;
 pub use session::SessionFinalization;
 pub use session::SessionReadback;
