@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -7,6 +8,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -18,6 +20,8 @@ use super::SessionManifest;
 use super::SessionStatistics;
 use super::SessionStoreLimits;
 use super::render_summary;
+use super::window::ClosedShard;
+use super::window::SlidingWindow;
 use crate::schema::DictionaryCodecError;
 use crate::schema::DictionaryFileHeader;
 use crate::schema::DictionaryFileReadback;
@@ -52,6 +56,7 @@ pub struct SessionConfig {
     pub session_generation: u64,
     pub started_utc_unix_ns: i64,
     pub clock: ClockCalibration,
+    pub window_duration: Duration,
     pub limits: SessionStoreLimits,
 }
 
@@ -71,12 +76,18 @@ impl SessionConfig {
             session_generation,
             started_utc_unix_ns,
             clock,
+            window_duration: Duration::from_secs(30),
             limits: SessionStoreLimits::default(),
         }
     }
 
     pub fn with_limits(mut self, limits: SessionStoreLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    pub fn with_window_duration(mut self, duration: Duration) -> Self {
+        self.window_duration = duration;
         self
     }
 }
@@ -87,6 +98,12 @@ pub struct SessionStore {
     limits: SessionStoreLimits,
     current_event_index: u32,
     event_writer: EventFileWriter<BufWriter<File>>,
+    window: SlidingWindow,
+    current_events_written: u64,
+    current_first_ticks: u64,
+    current_last_ticks: u64,
+    current_protected: bool,
+    shard_duration_ticks: u64,
     dictionary_writer: DictionaryFileWriter<BufWriter<File>>,
     event_bytes_written: u64,
     event_chunks_written: u64,
@@ -113,6 +130,20 @@ impl SessionStore {
         if config.clock.frequency_hz == 0 {
             return Err(StoreError::InvalidClockFrequency);
         }
+        if config.window_duration.is_zero() {
+            return Err(StoreError::InvalidWindowDuration);
+        }
+        let window_duration_millis = u64::try_from(config.window_duration.as_millis())
+            .map_err(|_| StoreError::InvalidWindowDuration)?;
+        let window_duration_ticks = config
+            .clock
+            .frequency_hz
+            .saturating_mul(window_duration_millis)
+            / 1_000;
+        if window_duration_ticks == 0 {
+            return Err(StoreError::InvalidWindowDuration);
+        }
+        let shard_duration_ticks = (window_duration_ticks / 6).max(config.clock.frequency_hz);
 
         fs::create_dir_all(root)?;
         let directory = root.join(&config.directory_name);
@@ -124,6 +155,7 @@ impl SessionStore {
             config.session_generation,
             config.started_utc_unix_ns,
             config.clock,
+            window_duration_millis,
             config.limits,
         );
         write_new_json(&directory.join(MANIFEST_FILE_NAME), &manifest)?;
@@ -152,6 +184,12 @@ impl SessionStore {
             limits: config.limits,
             current_event_index: 1,
             event_writer,
+            window: SlidingWindow::new(window_duration_ticks),
+            current_events_written: 0,
+            current_first_ticks: 0,
+            current_last_ticks: 0,
+            current_protected: false,
+            shard_duration_ticks,
             dictionary_writer,
             event_bytes_written: EVENT_FILE_HEADER_BYTES as u64,
             event_chunks_written: 0,
@@ -180,17 +218,27 @@ impl SessionStore {
         mode: StoreWriteMode,
     ) -> Result<StoreWriteOutcome, StoreError> {
         let chunk_bytes = encoded_chunk_bytes(events)?;
-        let rotate = self.event_writer.chunks_written() > 0
-            && self
-                .event_writer
-                .bytes_written()
-                .saturating_add(chunk_bytes)
-                > self.limits.event_file_max_bytes;
-        let extra_header = if rotate {
-            EVENT_FILE_HEADER_BYTES as u64
-        } else {
-            0
-        };
+        let newest_ticks = events
+            .iter()
+            .map(|event| event.header.monotonic_ticks)
+            .max()
+            .unwrap_or(0);
+        let rotate_for_size = self
+            .event_writer
+            .bytes_written()
+            .saturating_add(chunk_bytes)
+            > self.limits.event_file_max_bytes;
+        let rotate_for_time = newest_ticks != 0
+            && self.current_first_ticks != 0
+            && newest_ticks.saturating_sub(self.current_first_ticks) >= self.shard_duration_ticks;
+        let rotate = self.event_writer.chunks_written() > 0 && (rotate_for_size || rotate_for_time);
+        if rotate {
+            self.rotate_event_file()?;
+        }
+        if mode == StoreWriteMode::Normal {
+            let expired = self.window.evict_expired(newest_ticks);
+            self.evict_shards(expired)?;
+        }
         let limit = match mode {
             StoreWriteMode::Normal => self
                 .limits
@@ -203,12 +251,13 @@ impl SessionStore {
                 .saturating_sub(self.limits.final_event_reserve_bytes),
             StoreWriteMode::FinalReserve => self.limits.session_event_max_bytes,
         };
-        if self
-            .event_bytes_written
-            .saturating_add(extra_header)
-            .saturating_add(chunk_bytes)
-            > limit
-        {
+        if mode == StoreWriteMode::Normal {
+            let capacity_evictions =
+                self.window
+                    .evict_for_capacity(self.event_bytes_written, chunk_bytes, limit);
+            self.evict_shards(capacity_evictions)?;
+        }
+        if self.event_bytes_written.saturating_add(chunk_bytes) > limit {
             match mode {
                 StoreWriteMode::Normal => self.event_capacity_reached = true,
                 StoreWriteMode::IncidentReserve => self.incident_capacity_reached = true,
@@ -217,13 +266,24 @@ impl SessionStore {
             return Ok(StoreWriteOutcome::CapacityReached);
         }
 
-        if rotate {
-            self.rotate_event_file()?;
-        }
         let written = self.event_writer.write_chunk(events)?;
         self.event_bytes_written = self.event_bytes_written.saturating_add(written);
         self.event_chunks_written = self.event_chunks_written.saturating_add(1);
         self.events_written = self.events_written.saturating_add(events.len() as u64);
+        self.current_events_written = self
+            .current_events_written
+            .saturating_add(events.len() as u64);
+        for event in events {
+            if event.header.monotonic_ticks != 0 {
+                if self.current_first_ticks == 0 {
+                    self.current_first_ticks = event.header.monotonic_ticks;
+                }
+                self.current_last_ticks = self.current_last_ticks.max(event.header.monotonic_ticks);
+            }
+        }
+        if mode != StoreWriteMode::Normal {
+            self.current_protected = true;
+        }
         Ok(StoreWriteOutcome::Written)
     }
 
@@ -293,6 +353,14 @@ impl SessionStore {
     fn rotate_event_file(&mut self) -> Result<(), StoreError> {
         self.event_writer.flush()?;
         self.event_writer.get_ref().get_ref().sync_all()?;
+        self.window.close_shard(ClosedShard {
+            index: self.current_event_index,
+            bytes: self.event_writer.bytes_written(),
+            chunks: self.event_writer.chunks_written(),
+            events: self.current_events_written,
+            last_ticks: self.current_last_ticks,
+            protected: self.current_protected,
+        });
         let next_index = self
             .current_event_index
             .checked_add(1)
@@ -312,6 +380,26 @@ impl SessionStore {
         self.manifest.event_files.push(event_file_name(next_index));
         replace_manifest(&self.directory, &self.manifest)?;
         self.event_writer = next_writer;
+        self.current_events_written = 0;
+        self.current_first_ticks = 0;
+        self.current_last_ticks = 0;
+        self.current_protected = false;
+        Ok(())
+    }
+
+    fn evict_shards(&mut self, shards: Vec<ClosedShard>) -> Result<(), StoreError> {
+        if shards.is_empty() {
+            return Ok(());
+        }
+        for shard in shards {
+            let file_name = event_file_name(shard.index);
+            fs::remove_file(self.directory.join(&file_name))?;
+            self.manifest.event_files.retain(|name| name != &file_name);
+            self.event_bytes_written = self.event_bytes_written.saturating_sub(shard.bytes);
+            self.event_chunks_written = self.event_chunks_written.saturating_sub(shard.chunks);
+            self.events_written = self.events_written.saturating_sub(shard.events);
+        }
+        replace_manifest(&self.directory, &self.manifest)?;
         Ok(())
     }
 }
@@ -357,12 +445,11 @@ pub fn read_session(directory: &Path) -> Result<SessionReadback, StoreError> {
 
     let mut event_files = Vec::with_capacity(manifest.event_files.len());
     let mut event_bytes_written = 0u64;
-    for (offset, file_name) in manifest.event_files.iter().enumerate() {
-        let expected_index =
-            u32::try_from(offset + 1).map_err(|_| StoreError::TooManyEventFiles)?;
-        if file_name != &event_file_name(expected_index) {
+    let mut event_file_names = HashSet::with_capacity(manifest.event_files.len());
+    for file_name in &manifest.event_files {
+        if !valid_event_file_name(file_name) || !event_file_names.insert(file_name) {
             return Err(StoreError::InvalidManifest(format!(
-                "unexpected event file name at index {expected_index}: {file_name}"
+                "invalid or duplicate event file name: {file_name}"
             )));
         }
         let event_path = directory.join(file_name);
@@ -484,6 +571,8 @@ pub enum StoreError {
     InvalidSessionId,
     #[error("YDDR clock frequency must be non-zero")]
     InvalidClockFrequency,
+    #[error("YDDR window duration must be non-zero and fit u64 milliseconds")]
+    InvalidWindowDuration,
     #[error("invalid YDDR store limits: {0}")]
     InvalidLimits(String),
     #[error("YDDR event file index space is exhausted")]
@@ -604,6 +693,13 @@ fn read_complete_marker(directory: &Path) -> Result<bool, StoreError> {
 
 fn event_file_name(index: u32) -> String {
     format!("events-{index:04}.bin")
+}
+
+fn valid_event_file_name(value: &str) -> bool {
+    value
+        .strip_prefix("events-")
+        .and_then(|value| value.strip_suffix(".bin"))
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn validate_directory_name(value: &str) -> Result<(), StoreError> {

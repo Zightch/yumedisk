@@ -4,6 +4,7 @@ mod session;
 mod stack_report;
 mod summary;
 mod winapi_coverage;
+mod window;
 
 pub use config::SessionStoreLimits;
 pub use manifest::ClockCalibration;

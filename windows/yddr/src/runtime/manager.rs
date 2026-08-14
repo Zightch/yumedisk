@@ -457,7 +457,8 @@ impl DiagnosticSessionManager {
             info.started_utc_unix_ns,
             info.clock,
         )
-        .with_limits(self.config.recorder.store_limits());
+        .with_limits(self.config.recorder.store_limits())
+        .with_window_duration(self.config.recorder.window_duration());
         let store = match SessionStore::create(&self.config.root_directory, session_config) {
             Ok(store) => store,
             Err(error) => {

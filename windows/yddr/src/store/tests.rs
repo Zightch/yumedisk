@@ -4,6 +4,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -69,6 +70,46 @@ fn event_store_rotates_shards_and_summary_reports_final_counts() {
     let generated = generate_session_summary(&directory).expect("generate offline summary");
     assert!(generated.contains("events_written=3"));
     assert_eq!(readback.summary.as_deref(), Some(generated.as_str()));
+}
+
+#[test]
+fn event_store_slides_out_expired_closed_normal_shards() {
+    let root = TestRoot::new("sliding-window");
+    let limits = SessionStoreLimits::new(400, 5_000, 200, 200, 1_000, 10);
+    let clock = ClockCalibration::new(10_000_000, 100, 1_800_000_000_000_000_000);
+    let mut store = SessionStore::create(
+        root.path(),
+        SessionConfig::new(
+            "store-sliding-window",
+            "store-tests",
+            SessionId::from_u128(999),
+            99,
+            clock.origin_utc_unix_ns,
+            clock,
+        )
+        .with_limits(limits)
+        .with_window_duration(Duration::from_secs(1)),
+    )
+    .expect("create sliding store");
+    let directory = store.directory().to_path_buf();
+
+    let mut first = event(99, 1, 100);
+    first.header.monotonic_ticks = 1;
+    store
+        .write_events(&[first], StoreWriteMode::Normal)
+        .expect("write first shard");
+    let mut second = event(99, 2, 100);
+    second.header.monotonic_ticks = 10_000_002;
+    store
+        .write_events(&[second], StoreWriteMode::Normal)
+        .expect("write second shard and evict the expired first shard");
+    store.finish(finalization()).expect("finish sliding store");
+
+    assert!(!directory.join("events-0001.bin").exists());
+    assert!(directory.join("events-0002.bin").exists());
+    let readback = read_session(&directory).expect("read sliding session");
+    assert_eq!(readback.manifest.event_files, vec!["events-0002.bin"]);
+    assert_eq!(readback.actual_statistics.events_written, 1);
 }
 
 #[test]

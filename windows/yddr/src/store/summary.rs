@@ -30,6 +30,11 @@ pub(crate) fn render_summary(manifest: &SessionManifest, complete_marker: bool) 
         &manifest.event_files.len().to_string(),
     );
     push_value(&mut text, "dictionary_file", &manifest.dictionary_file);
+    push_value(
+        &mut text,
+        "window_duration_millis",
+        &manifest.window_duration_millis.to_string(),
+    );
 
     if let Some(statistics) = &manifest.statistics {
         push_value(

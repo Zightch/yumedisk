@@ -149,6 +149,26 @@ fn recorder_config_rejects_unbounded_batch_allocation() {
     assert!(config.validate().is_err());
 }
 
+#[test]
+fn recorder_config_rejects_window_duration_outside_supported_bounds() {
+    assert!(
+        RecorderConfig::default()
+            .with_window_duration(std::time::Duration::from_millis(999))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        RecorderConfig::default()
+            .with_window_duration(std::time::Duration::from_secs(24 * 60 * 60 + 1))
+            .validate()
+            .is_err()
+    );
+    RecorderConfig::default()
+        .with_window_duration(std::time::Duration::from_secs(30))
+        .validate()
+        .expect("default window duration remains valid");
+}
+
 fn event() -> EventRecord {
     EventRecord::new(EventHeader::new(provider::PRODUCT, 1), vec![1, 2, 3]).expect("test event")
 }

@@ -40,6 +40,7 @@ pub struct SessionManifest {
     pub process_id: u32,
     pub started_utc_unix_ns: i64,
     pub clock: ClockCalibration,
+    pub window_duration_millis: u64,
     pub state: ManifestSessionState,
     pub event_files: Vec<String>,
     pub dictionary_file: String,
@@ -55,6 +56,7 @@ impl SessionManifest {
         session_generation: u64,
         started_utc_unix_ns: i64,
         clock: ClockCalibration,
+        window_duration_millis: u64,
         limits: SessionStoreLimits,
     ) -> Self {
         Self {
@@ -68,6 +70,7 @@ impl SessionManifest {
             process_id: std::process::id(),
             started_utc_unix_ns,
             clock,
+            window_duration_millis,
             state: ManifestSessionState::Recording,
             event_files: vec!["events-0001.bin".to_string()],
             dictionary_file: "dictionary.bin".to_string(),

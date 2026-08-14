@@ -11,10 +11,13 @@ const DEFAULT_INCIDENT_CAPACITY: usize = 4_096;
 const DEFAULT_MAX_BATCH_EVENTS: usize = 256;
 const DEFAULT_MAX_BATCH_BYTES: usize = 1024 * 1024;
 const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const DEFAULT_WINDOW_DURATION: Duration = Duration::from_secs(30);
 const MAX_QUEUE_CAPACITY: usize = 1_000_000;
 const MAX_BATCH_EVENTS: usize = 65_536;
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+const MIN_WINDOW_DURATION: Duration = Duration::from_secs(1);
+const MAX_WINDOW_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 const NORMAL_CAPACITY_EVENT_PAYLOAD_BYTES: usize = b"event_capacity_reached".len();
 const INCIDENT_CAPACITY_EVENT_PAYLOAD_BYTES: usize = b"incident_capacity_reached".len();
 const fn marker_reserve_bytes(payload_bytes: usize) -> u64 {
@@ -37,6 +40,7 @@ pub struct RecorderConfig {
     max_batch_events: usize,
     max_batch_bytes: usize,
     flush_interval: Duration,
+    window_duration: Duration,
     store_limits: SessionStoreLimits,
 }
 
@@ -61,6 +65,11 @@ impl RecorderConfig {
 
     pub fn with_flush_interval(mut self, interval: Duration) -> Self {
         self.flush_interval = interval;
+        self
+    }
+
+    pub fn with_window_duration(mut self, duration: Duration) -> Self {
+        self.window_duration = duration;
         self
     }
 
@@ -91,6 +100,10 @@ impl RecorderConfig {
 
     pub fn flush_interval(&self) -> Duration {
         self.flush_interval
+    }
+
+    pub fn window_duration(&self) -> Duration {
+        self.window_duration
     }
 
     pub fn store_limits(&self) -> SessionStoreLimits {
@@ -126,6 +139,14 @@ impl RecorderConfig {
                 MAX_FLUSH_INTERVAL.as_secs()
             ));
         }
+        if self.window_duration < MIN_WINDOW_DURATION || self.window_duration > MAX_WINDOW_DURATION
+        {
+            return Err(format!(
+                "window duration must be within {}..={} seconds",
+                MIN_WINDOW_DURATION.as_secs(),
+                MAX_WINDOW_DURATION.as_secs()
+            ));
+        }
         if self.store_limits.incident_event_reserve_bytes < MINIMUM_INCIDENT_EVENT_RESERVE_BYTES {
             return Err(format!(
                 "incident event reserve must be at least {MINIMUM_INCIDENT_EVENT_RESERVE_BYTES} bytes"
@@ -149,6 +170,7 @@ impl Default for RecorderConfig {
             max_batch_events: DEFAULT_MAX_BATCH_EVENTS,
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             flush_interval: DEFAULT_FLUSH_INTERVAL,
+            window_duration: DEFAULT_WINDOW_DURATION,
             store_limits: SessionStoreLimits::default(),
         }
     }
