@@ -4,6 +4,7 @@ use serde::Serialize;
 use crate::schema::EVENT_SCHEMA_MAJOR;
 use crate::schema::EVENT_SCHEMA_MINOR;
 use crate::schema::SessionId;
+use std::collections::BTreeMap;
 
 use super::SessionStoreLimits;
 
@@ -57,13 +58,21 @@ pub(crate) struct SnapshotManifest {
     pub incident_id: u64,
     pub phase: String,
     pub captured_monotonic_ticks: u64,
+    pub coverage_start_ticks: u64,
+    pub coverage_end_ticks: u64,
     pub retained_event_count: u64,
     pub retained_event_bytes: u64,
     pub event_rate_per_second: u64,
     pub byte_rate_per_second: u64,
-    pub event_files: Vec<String>,
+    pub files: Vec<SnapshotFile>,
     pub dictionary_file: String,
     pub complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SnapshotFile {
+    pub name: String,
+    pub bytes: u64,
 }
 
 impl SessionManifest {
@@ -151,4 +160,6 @@ pub struct SessionStatistics {
     pub event_rate_per_second: u64,
     pub byte_rate_per_second: u64,
     pub retained_window_ticks: u64,
+    pub provider_event_counts: BTreeMap<u16, u64>,
+    pub provider_event_bytes: BTreeMap<u16, u64>,
 }

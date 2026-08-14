@@ -6,6 +6,7 @@ pub(crate) struct ClosedShard {
     pub bytes: u64,
     pub chunks: u64,
     pub events: u64,
+    pub first_ticks: u64,
     pub last_ticks: u64,
     pub protected: bool,
 }
@@ -63,6 +64,22 @@ impl SlidingWindow {
         for shard in &mut self.shards {
             shard.protected = false;
         }
+    }
+
+    pub(crate) fn coverage(&self) -> (u64, u64) {
+        let start = self
+            .shards
+            .iter()
+            .filter_map(|shard| (shard.first_ticks != 0).then_some(shard.first_ticks))
+            .min()
+            .unwrap_or(0);
+        let end = self
+            .shards
+            .iter()
+            .map(|shard| shard.last_ticks)
+            .max()
+            .unwrap_or(0);
+        (start, end)
     }
 
     fn evict_while(&mut self, predicate: impl Fn(&ClosedShard) -> bool) -> Vec<ClosedShard> {
@@ -123,6 +140,7 @@ mod tests {
             bytes,
             chunks: 1,
             events: 1,
+            first_ticks: last_ticks,
             last_ticks,
             protected,
         }

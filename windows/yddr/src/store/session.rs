@@ -19,6 +19,7 @@ use super::RecorderStatistics;
 use super::SessionManifest;
 use super::SessionStatistics;
 use super::SessionStoreLimits;
+use super::SnapshotFile;
 use super::SnapshotManifest;
 use super::render_summary;
 use super::window::ClosedShard;
@@ -107,6 +108,8 @@ pub struct SessionStore {
     shard_duration_ticks: u64,
     observed_events: u64,
     observed_event_bytes: u64,
+    provider_event_counts: std::collections::BTreeMap<u16, u64>,
+    provider_event_bytes: std::collections::BTreeMap<u16, u64>,
     dictionary_writer: DictionaryFileWriter<BufWriter<File>>,
     event_bytes_written: u64,
     event_chunks_written: u64,
@@ -195,6 +198,8 @@ impl SessionStore {
             shard_duration_ticks,
             observed_events: 0,
             observed_event_bytes: 0,
+            provider_event_counts: std::collections::BTreeMap::new(),
+            provider_event_bytes: std::collections::BTreeMap::new(),
             dictionary_writer,
             event_bytes_written: EVENT_FILE_HEADER_BYTES as u64,
             event_chunks_written: 0,
@@ -244,18 +249,33 @@ impl SessionStore {
             snapshot_directory.join(&self.manifest.dictionary_file),
         )?;
 
+        let captured_ticks = crate::runtime::current_monotonic_ticks();
+        let (coverage_start_ticks, coverage_end_ticks) = self.retained_coverage();
+        let mut files = Vec::new();
+        for file_name in &self.manifest.event_files {
+            files.push(SnapshotFile {
+                name: file_name.clone(),
+                bytes: fs::metadata(snapshot_directory.join(file_name))?.len(),
+            });
+        }
+        files.push(SnapshotFile {
+            name: self.manifest.dictionary_file.clone(),
+            bytes: fs::metadata(snapshot_directory.join(&self.manifest.dictionary_file))?.len(),
+        });
         let snapshot_manifest = SnapshotManifest {
             recorder: "yddr".to_string(),
             source_session_id: self.manifest.session_id.clone(),
             source_session_generation: self.manifest.session_generation,
             incident_id,
             phase: phase.to_string(),
-            captured_monotonic_ticks: crate::runtime::current_monotonic_ticks(),
+            captured_monotonic_ticks: captured_ticks,
+            coverage_start_ticks,
+            coverage_end_ticks,
             retained_event_count: self.events_written,
             retained_event_bytes: self.event_bytes_written,
             event_rate_per_second: self.observed_rate(false),
             byte_rate_per_second: self.observed_rate(true),
-            event_files: self.manifest.event_files.clone(),
+            files,
             dictionary_file: self.manifest.dictionary_file.clone(),
             complete: true,
         };
@@ -286,6 +306,21 @@ impl SessionStore {
             self.observed_events
         };
         value.saturating_mul(self.manifest.clock.frequency_hz) / elapsed
+    }
+
+    fn retained_coverage(&self) -> (u64, u64) {
+        let start = self
+            .window
+            .coverage()
+            .0
+            .min(if self.current_first_ticks == 0 {
+                u64::MAX
+            } else {
+                self.current_first_ticks
+            });
+        let end = self.window.coverage().1.max(self.current_last_ticks);
+        let start = if start == u64::MAX { 0 } else { start };
+        (start, end)
     }
 
     pub(crate) fn release_incident_protection(&mut self) {
@@ -334,7 +369,7 @@ impl SessionStore {
                 .session_event_max_bytes
                 .saturating_sub(self.limits.incident_event_reserve_bytes)
                 .saturating_sub(self.limits.final_event_reserve_bytes),
-            StoreWriteMode::IncidentReserve => self
+            StoreWriteMode::IncidentReserve | StoreWriteMode::ProtectedIncidentReserve => self
                 .limits
                 .session_event_max_bytes
                 .saturating_sub(self.limits.final_event_reserve_bytes),
@@ -349,7 +384,9 @@ impl SessionStore {
         if self.event_bytes_written.saturating_add(chunk_bytes) > limit {
             match mode {
                 StoreWriteMode::Normal => self.event_capacity_reached = true,
-                StoreWriteMode::IncidentReserve => self.incident_capacity_reached = true,
+                StoreWriteMode::IncidentReserve | StoreWriteMode::ProtectedIncidentReserve => {
+                    self.incident_capacity_reached = true;
+                }
                 StoreWriteMode::FinalReserve => {}
             }
             return Ok(StoreWriteOutcome::CapacityReached);
@@ -361,6 +398,16 @@ impl SessionStore {
         self.events_written = self.events_written.saturating_add(events.len() as u64);
         self.observed_events = self.observed_events.saturating_add(events.len() as u64);
         self.observed_event_bytes = self.observed_event_bytes.saturating_add(written);
+        for event in events {
+            *self
+                .provider_event_counts
+                .entry(event.header.provider_id)
+                .or_default() += 1;
+            *self
+                .provider_event_bytes
+                .entry(event.header.provider_id)
+                .or_default() += event.encoded_len() as u64;
+        }
         self.current_events_written = self
             .current_events_written
             .saturating_add(events.len() as u64);
@@ -372,7 +419,10 @@ impl SessionStore {
                 self.current_last_ticks = self.current_last_ticks.max(event.header.monotonic_ticks);
             }
         }
-        if mode != StoreWriteMode::Normal {
+        if matches!(
+            mode,
+            StoreWriteMode::ProtectedIncidentReserve | StoreWriteMode::FinalReserve
+        ) {
             self.current_protected = true;
         }
         Ok(StoreWriteOutcome::Written)
@@ -432,9 +482,12 @@ impl SessionStore {
             observed_event_bytes: self.observed_event_bytes,
             event_rate_per_second: self.observed_rate(false),
             byte_rate_per_second: self.observed_rate(true),
-            retained_window_ticks: self
-                .current_last_ticks
-                .saturating_sub(self.current_first_ticks),
+            retained_window_ticks: {
+                let (start, end) = self.retained_coverage();
+                end.saturating_sub(start)
+            },
+            provider_event_counts: self.provider_event_counts.clone(),
+            provider_event_bytes: self.provider_event_bytes.clone(),
         });
 
         let summary = render_summary(&self.manifest, true);
@@ -456,6 +509,7 @@ impl SessionStore {
             bytes: self.event_writer.bytes_written(),
             chunks: self.event_writer.chunks_written(),
             events: self.current_events_written,
+            first_ticks: self.current_first_ticks,
             last_ticks: self.current_last_ticks,
             protected: self.current_protected,
         });
@@ -506,6 +560,7 @@ impl SessionStore {
 pub enum StoreWriteMode {
     Normal,
     IncidentReserve,
+    ProtectedIncidentReserve,
     FinalReserve,
 }
 
@@ -624,6 +679,16 @@ pub fn read_session(directory: &Path) -> Result<SessionReadback, StoreError> {
         retained_window_ticks: manifest_statistics
             .as_ref()
             .map_or(0, |statistics| statistics.retained_window_ticks),
+        provider_event_counts: manifest_statistics
+            .as_ref()
+            .map_or_else(Default::default, |statistics| {
+                statistics.provider_event_counts.clone()
+            }),
+        provider_event_bytes: manifest_statistics
+            .as_ref()
+            .map_or_else(Default::default, |statistics| {
+                statistics.provider_event_bytes.clone()
+            }),
     };
     if complete {
         let expected = manifest_statistics

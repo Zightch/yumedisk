@@ -102,6 +102,16 @@ pub(crate) fn render_summary(manifest: &SessionManifest, complete_marker: bool) 
             "retained_window_ticks",
             &statistics.retained_window_ticks.to_string(),
         );
+        push_value(
+            &mut text,
+            "provider_event_counts",
+            &format_map(&statistics.provider_event_counts),
+        );
+        push_value(
+            &mut text,
+            "provider_event_bytes",
+            &format_map(&statistics.provider_event_bytes),
+        );
         let recorder = &statistics.recorder;
         push_value(
             &mut text,
@@ -220,6 +230,14 @@ fn bool_text(value: bool) -> &'static str {
 
 fn push_value(text: &mut String, name: &str, value: &str) {
     push_line(text, &format!("{name}={value}"));
+}
+
+fn format_map(values: &std::collections::BTreeMap<u16, u64>) -> String {
+    values
+        .iter()
+        .map(|(key, value)| format!("{key}:{value}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn push_line(text: &mut String, line: &str) {

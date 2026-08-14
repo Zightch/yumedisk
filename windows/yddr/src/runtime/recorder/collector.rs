@@ -432,9 +432,14 @@ impl Collector {
             self.write_incident_capacity_event()?;
             return Ok(());
         }
+        let mode = if self.pending_post_snapshot.is_some() {
+            StoreWriteMode::ProtectedIncidentReserve
+        } else {
+            StoreWriteMode::IncidentReserve
+        };
         match self
             .store
-            .write_events(&[event], StoreWriteMode::IncidentReserve)
+            .write_events(&[event], mode)
             .map_err(|error| error.to_string())?
         {
             StoreWriteOutcome::Written => {}

@@ -133,6 +133,62 @@ fn store_captures_a_fixed_incident_snapshot_of_the_current_window() {
 }
 
 #[test]
+fn late_incident_events_do_not_restore_released_window_protection() {
+    let root = TestRoot::new("late-incident-window-release");
+    let clock = ClockCalibration::new(10_000_000, 100, 1_800_000_000_000_000_000);
+    let mut store = SessionStore::create(
+        root.path(),
+        SessionConfig::new(
+            "store-late-incident-window-release",
+            "store-tests",
+            SessionId::from_u128(1_001),
+            101,
+            clock.origin_utc_unix_ns,
+            clock,
+        )
+        .with_window_duration(Duration::from_secs(3)),
+    )
+    .expect("create store");
+
+    let mut protected = event(101, 1, 0);
+    protected.header.monotonic_ticks = clock.frequency_hz;
+    store
+        .write_events(&[protected], StoreWriteMode::ProtectedIncidentReserve)
+        .expect("write protected incident event");
+    store.release_incident_protection();
+    let mut late = event(101, 2, 0);
+    late.header.monotonic_ticks = clock.frequency_hz * 2;
+    store
+        .write_events(&[late], StoreWriteMode::IncidentReserve)
+        .expect("write late unprotected incident event");
+    let mut normal = event(101, 3, 0);
+    normal.header.monotonic_ticks = clock.frequency_hz * 4;
+    store
+        .write_events(&[normal], StoreWriteMode::Normal)
+        .expect("advance window and evict released incident shards");
+    let mut newest = event(101, 4, 0);
+    newest.header.monotonic_ticks = clock.frequency_hz * 6;
+    store
+        .write_events(&[newest], StoreWriteMode::Normal)
+        .expect("advance window beyond the released incident shards");
+
+    let directory = store.finish(finalization()).expect("finish store");
+    let readback = read_session(&directory).expect("read session");
+    assert_eq!(
+        readback.manifest.event_files,
+        vec!["events-0003.bin", "events-0004.bin"]
+    );
+    assert_eq!(
+        readback
+            .manifest
+            .statistics
+            .expect("final statistics")
+            .retained_window_ticks,
+        clock.frequency_hz * 2
+    );
+}
+
+#[test]
 fn store_reserves_final_event_space_and_bounds_dictionary_growth() {
     let root = TestRoot::new("capacity");
     let limits = SessionStoreLimits::new(1_000, 650, 100, 100, 90, 2);
