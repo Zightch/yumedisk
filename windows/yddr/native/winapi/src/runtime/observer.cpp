@@ -1,13 +1,13 @@
 #include "runtime/observer.h"
 
 #include "runtime/hook_context.h"
+#include "runtime/stack_capture.h"
 
 #include <algorithm>
 #include <limits>
 
 namespace yddr::winapi {
 namespace {
-
 constexpr uint64_t kIncidentWindowSeconds = 5;
 constexpr uint64_t kIncidentInitialDetailEvents = 1024;
 constexpr uint64_t kIncidentDetailSampleInterval = 1024;
@@ -575,17 +575,14 @@ DWORD Observer::run_scanner() noexcept {
 }
 
 void Observer::capture_stack(YddrWinApiEvent* event) noexcept {
-    static_assert(sizeof(uintptr_t) == sizeof(uint64_t), "yddr-winapi requires x64");
-    if (event == nullptr || real_.capture_stack == nullptr) {
+    if (event == nullptr) {
         return;
     }
-    ULONG hash = 0;
-    const USHORT count = real_.capture_stack(
+    event->stack_count = yddr::winapi::capture_stack(
+        real_.capture_stack,
         2,
-        YDDR_WINAPI_STACK_CAPACITY,
-        reinterpret_cast<PVOID*>(event->stack),
-        &hash);
-    event->stack_count = std::min<uint32_t>(count, YDDR_WINAPI_STACK_CAPACITY);
+        event->stack,
+        YDDR_WINAPI_STACK_CAPACITY);
     if (event->stack_count != 0) {
         event->flags |= YDDR_WINAPI_EVENT_FLAG_STACK;
     }

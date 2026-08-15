@@ -63,6 +63,13 @@ int main() {
         YDDR_WINAPI_COVERAGE_REASON_SETUP_OR_METADATA_ONLY);
     valid &= expect_policy(
         "kernel32.dll",
+        "CopyFileExW",
+        false,
+        YDDR_WINAPI_COVERAGE_EXCLUDED,
+        YDDR_WINAPI_DOMAIN_FILE_DEVICE,
+        YDDR_WINAPI_COVERAGE_REASON_OUTSIDE_DIAGNOSTIC_SCOPE);
+    valid &= expect_policy(
+        "kernel32.dll",
         "WakeAllConditionVariable",
         false,
         YDDR_WINAPI_COVERAGE_EXCLUDED,

@@ -261,6 +261,7 @@ CoveragePolicy classify_unhooked_api(
             YDDR_WINAPI_COVERAGE_REASON_HIGH_FREQUENCY_DEFERRED);
     }
     if (is_setup_or_metadata_api(function_name) ||
+        _stricmp(function_name, "CopyFileExW") == 0 ||
         _stricmp(function_name, "SetFileCompletionNotificationModes") == 0 ||
         _stricmp(function_name, "CancelSynchronousIo") == 0 ||
         _stricmp(function_name, "CreatePipe") == 0 ||
@@ -269,8 +270,12 @@ CoveragePolicy classify_unhooked_api(
         _stricmp(function_name, "DisconnectNamedPipe") == 0 ||
         _stricmp(function_name, "SetNamedPipeHandleState") == 0) {
         return excluded(
-            YDDR_WINAPI_DOMAIN_OTHER,
-            YDDR_WINAPI_COVERAGE_REASON_SETUP_OR_METADATA_ONLY);
+            _stricmp(function_name, "CopyFileExW") == 0
+                ? YDDR_WINAPI_DOMAIN_FILE_DEVICE
+                : YDDR_WINAPI_DOMAIN_OTHER,
+            _stricmp(function_name, "CopyFileExW") == 0
+                ? YDDR_WINAPI_COVERAGE_REASON_OUTSIDE_DIAGNOSTIC_SCOPE
+                : YDDR_WINAPI_COVERAGE_REASON_SETUP_OR_METADATA_ONLY);
     }
     if (_stricmp(imported_module, "bcrypt.dll") == 0 ||
         _stricmp(imported_module, "bcryptprimitives.dll") == 0 ||
