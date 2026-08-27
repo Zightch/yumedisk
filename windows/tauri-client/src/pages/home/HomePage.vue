@@ -56,6 +56,7 @@ const displayDisks = computed(() => mapHomeDiskDisplayItems(runtimeDisks.value, 
   diskDisplayPhase: diskDisplayPhase.value,
 }));
 const interactionDisabled = computed(() => rescanLoading.value);
+const rescanDisabled = computed(() => appSessionPhase.value !== "ready" || rescanLoading.value);
 const { removeDisk } = useRemoveDiskFlow({
   actionLoadingDiskId,
   loadHomeDiskList,
@@ -168,6 +169,10 @@ async function handleDeleteDisk(localDiskId: string) {
 }
 
 async function handleRescanRuntimeDisks() {
+  if (rescanDisabled.value) {
+    return;
+  }
+
   try {
     const snapshot = await runRescanRuntimeDisks();
     if (snapshot === null) {
@@ -230,6 +235,7 @@ async function handleConfirmBrowserImportPreview() {
         :auto-mount-count="autoMountCount"
         :loading="loading"
         :rescan-loading="rescanLoading"
+        :rescan-disabled="rescanDisabled"
         :interaction-disabled="interactionDisabled"
         :error-text="errorText"
         :action-loading-disk-id="actionLoadingDiskId"

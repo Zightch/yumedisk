@@ -9,6 +9,7 @@ const props = defineProps<{
   autoMountCount: number;
   loading: boolean;
   rescanLoading: boolean;
+  rescanDisabled: boolean;
   interactionDisabled: boolean;
   errorText: string | null;
   actionLoadingDiskId: string | null;
@@ -41,7 +42,7 @@ const diskCount = computed(() => props.disks.length);
             aria-label="重扫"
             :icon="RefreshRight"
             :loading="rescanLoading"
-            :disabled="interactionDisabled"
+            :disabled="rescanDisabled"
             @click="emit('rescan')"
           />
 
