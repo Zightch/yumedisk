@@ -15,12 +15,18 @@ function handleWindowKeydown(event: KeyboardEvent) {
   event.stopPropagation();
 }
 
+function handleWindowContextMenu(event: MouseEvent) {
+  event.preventDefault();
+}
+
 onMounted(() => {
   window.addEventListener("keydown", handleWindowKeydown, true);
+  window.addEventListener("contextmenu", handleWindowContextMenu, true);
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleWindowKeydown, true);
+  window.removeEventListener("contextmenu", handleWindowContextMenu, true);
 });
 </script>
 
