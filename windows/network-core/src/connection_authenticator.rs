@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 
 use super::crypto_win32;
@@ -13,6 +14,36 @@ use super::protocol_client::ProtocolStatusCode;
 pub struct AuthGrant {
     disk_id: String,
     auth_id: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthCredentials {
+    disk_id: String,
+    auth_verifier: [u8; 64],
+}
+
+impl fmt::Debug for AuthCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthCredentials")
+            .field("disk_id", &self.disk_id)
+            .field("auth_verifier", &"<redacted>")
+            .finish()
+    }
+}
+
+impl AuthCredentials {
+    pub fn from_claim_code(claim_code: &str) -> Result<Self, NetworkClientError> {
+        parse_claim_code(claim_code)
+    }
+
+    pub fn disk_id(&self) -> &str {
+        self.disk_id.as_str()
+    }
+
+    pub(crate) fn auth_verifier(&self) -> [u8; 64] {
+        self.auth_verifier
+    }
 }
 
 impl AuthGrant {
@@ -51,12 +82,19 @@ impl ConnectionAuthenticator {
     }
 
     pub fn authenticate(&self, claim_code: &str) -> Result<AuthGrant, NetworkClientError> {
-        let material = parse_claim_code(claim_code)?;
+        let credentials = AuthCredentials::from_claim_code(claim_code)?;
+        self.authenticate_with_credentials(&credentials)
+    }
+
+    pub fn authenticate_with_credentials(
+        &self,
+        credentials: &AuthCredentials,
+    ) -> Result<AuthGrant, NetworkClientError> {
         self.connection.begin_auth()?;
 
         let start_request_id = self.connection.allocate_request_id();
         let start_payload = AuthStartRequest {
-            disk_id: material.disk_id.clone(),
+            disk_id: credentials.disk_id.clone(),
         }
         .encode_request(start_request_id)
         .map_err(NetworkClientError::Protocol)?;
@@ -79,7 +117,7 @@ impl ConnectionAuthenticator {
                 }
             };
 
-        let proof = match compute_proof(material.auth_verifier, &start_response) {
+        let proof = match compute_proof(credentials.auth_verifier(), &start_response) {
             Ok(proof) => proof,
             Err(error) => {
                 self.connection.fail_auth();
@@ -108,7 +146,7 @@ impl ConnectionAuthenticator {
         };
         let finish_response =
             match AuthFinishRequest::decode_response(&finish_response_payload, finish_request_id)
-                .map_err(map_auth_finish_error(&material.disk_id))
+                .map_err(map_auth_finish_error(credentials.disk_id()))
             {
                 Ok(response) => response,
                 Err(error) => {
@@ -116,7 +154,7 @@ impl ConnectionAuthenticator {
                     return Err(error);
                 }
             };
-        let grant = match AuthGrant::new(material.disk_id.clone(), finish_response.auth_id) {
+        let grant = match AuthGrant::new(credentials.disk_id.clone(), finish_response.auth_id) {
             Ok(grant) => grant,
             Err(error) => {
                 self.connection.fail_auth();
@@ -138,13 +176,7 @@ impl ConnectionAuthenticator {
     }
 }
 
-#[derive(Debug)]
-struct ClaimCodeMaterial {
-    disk_id: String,
-    auth_verifier: [u8; 64],
-}
-
-fn parse_claim_code(claim_code: &str) -> Result<ClaimCodeMaterial, NetworkClientError> {
+fn parse_claim_code(claim_code: &str) -> Result<AuthCredentials, NetworkClientError> {
     const DISK_ID_BYTES: usize = 16;
     const MIN_CLAIM_SECRET_BYTES: usize = 64;
     const MIN_CLAIM_CODE_BYTES: usize = DISK_ID_BYTES + MIN_CLAIM_SECRET_BYTES;
@@ -159,7 +191,7 @@ fn parse_claim_code(claim_code: &str) -> Result<ClaimCodeMaterial, NetworkClient
 
     let auth_verifier = crypto_win32::sha512(bytes)?;
 
-    Ok(ClaimCodeMaterial {
+    Ok(AuthCredentials {
         disk_id: claim_code[..DISK_ID_BYTES].to_string(),
         auth_verifier,
     })

@@ -20,8 +20,7 @@ use crate::NetworkCacheDefaults;
 
 const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [temps=<slots>] [tempio=<n>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]";
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
-const AUTH_USAGE: &str =
-    "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>]";
+const AUTH_USAGE: &str = "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnect=<true|false>]";
 const CREATE_MEMORY_TARGET_USAGE: &str =
     "mem requires size=<mib>|smid=<id> [ro=<true|false>] [read_split=<bytes>] [target=<id>]";
 const CREATE_FILE_TARGET_USAGE: &str =
@@ -227,9 +226,10 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
                 auth.claim_code,
                 auth.target_id,
                 auth.cache_enabled,
+                auth.reconnect_enabled,
             )?;
             println!(
-                "mounted target={}, server_url={}, disk_id={}, session_id={}, disk_bytes={}, read_only={}, cache_enabled={}, raw_limit_bytes={}",
+                "mounted target={}, server_url={}, disk_id={}, session_id={}, disk_bytes={}, read_only={}, cache_enabled={}, reconnect_enabled={}, raw_limit_bytes={}",
                 result.target_id,
                 result.server_url,
                 result.disk_id,
@@ -237,6 +237,7 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
                 result.disk_size_bytes,
                 bool_to_text(result.read_only),
                 bool_to_text(result.cache_enabled),
+                bool_to_text(result.reconnect_enabled),
                 network_core::protocol::MAX_DATA_PLANE_RAW_BYTES
             );
             Ok(LoopControl::Continue)
@@ -318,6 +319,7 @@ struct AuthCommand<'a> {
     claim_code: &'a str,
     target_id: Option<u32>,
     cache_enabled: bool,
+    reconnect_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -659,7 +661,9 @@ pub fn print_runtime_help() {
     println!("commands:");
     println!("  help                               show this help");
     println!("  query                              print AppKernel session state");
-    println!("  auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>]");
+    println!(
+        "  auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnect=<true|false>]"
+    );
     println!("                                     authenticate and mount one network disk");
     println!(
         "  cc [fifo=<n>] [lru=<n>] [temps=<n>] [tempio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]"
@@ -703,8 +707,10 @@ fn parse_auth_args<'a>(args: &'a [&'a str]) -> AppResult<AuthCommand<'a>> {
 
     let mut target_id = None;
     let mut cache_enabled = true;
+    let mut reconnect_enabled = false;
     let mut target_seen = false;
     let mut cache_seen = false;
+    let mut reconnect_seen = false;
     for token in args.iter().skip(2).copied() {
         if let Ok((key, value)) = split_key_value(token) {
             match key {
@@ -721,6 +727,13 @@ fn parse_auth_args<'a>(args: &'a [&'a str]) -> AppResult<AuthCommand<'a>> {
                     }
                     cache_enabled = parse_bool_value(value)?;
                     cache_seen = true;
+                }
+                "reconnect" => {
+                    if reconnect_seen {
+                        return Err("duplicate reconnect".to_string());
+                    }
+                    reconnect_enabled = parse_bool_value(value)?;
+                    reconnect_seen = true;
                 }
                 _ => return Err(AUTH_USAGE.to_string()),
             }
@@ -739,6 +752,7 @@ fn parse_auth_args<'a>(args: &'a [&'a str]) -> AppResult<AuthCommand<'a>> {
         claim_code,
         target_id,
         cache_enabled,
+        reconnect_enabled,
     })
 }
 
@@ -1123,6 +1137,7 @@ mod tests {
         assert_eq!(parsed.server_url, "zydn://127.0.0.1:9736");
         assert_eq!(parsed.target_id, Some(3));
         assert!(parsed.cache_enabled);
+        assert!(!parsed.reconnect_enabled);
     }
 
     #[test]
@@ -1137,6 +1152,41 @@ mod tests {
         assert_eq!(parsed.server_url, "zydn://127.0.0.1:9736");
         assert_eq!(parsed.target_id, Some(5));
         assert!(!parsed.cache_enabled);
+        assert!(!parsed.reconnect_enabled);
+    }
+
+    #[test]
+    fn parse_auth_args_accepts_reconnect_toggle() {
+        let parsed = parse_auth_args(&[
+            "zydn://127.0.0.1:9736",
+            "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab",
+            "cache=false",
+            "reconnect=true",
+        ])
+        .expect("parse should succeed");
+        assert!(!parsed.cache_enabled);
+        assert!(parsed.reconnect_enabled);
+    }
+
+    #[test]
+    fn parse_auth_args_rejects_duplicate_or_invalid_reconnect() {
+        let claim_code =
+            "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab";
+        assert_eq!(
+            parse_auth_args(&[
+                "zydn://127.0.0.1:9736",
+                claim_code,
+                "reconnect=true",
+                "reconnect=false",
+            ])
+            .expect_err("duplicate reconnect should fail"),
+            "duplicate reconnect"
+        );
+        assert_eq!(
+            parse_auth_args(&["zydn://127.0.0.1:9736", claim_code, "reconnect=maybe"])
+                .expect_err("invalid reconnect should fail"),
+            "invalid bool: maybe"
+        );
     }
 
     #[test]
@@ -1145,6 +1195,8 @@ mod tests {
         assert_eq!(
             error,
             "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>]"
+                .to_string()
+                + " [reconnect=<true|false>]"
         );
     }
 

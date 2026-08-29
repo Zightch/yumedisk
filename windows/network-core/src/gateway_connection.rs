@@ -75,6 +75,7 @@ pub struct GatewayConnection {
     next_request_id: AtomicU64,
     pending_requests: Mutex<HashMap<u64, PendingRequest>>,
     disconnect_handler: Mutex<Option<DisconnectHandler>>,
+    disconnect_handlers: Mutex<Vec<DisconnectHandler>>,
     disconnect_observer: Mutex<Option<DisconnectObserver>>,
     session_notice_handler: Mutex<Option<SessionNoticeHandler>>,
     session_data_changed_handler: Mutex<Option<SessionDataChangedHandler>>,
@@ -172,6 +173,7 @@ impl GatewayConnection {
             next_request_id: AtomicU64::new(1),
             pending_requests: Mutex::new(HashMap::new()),
             disconnect_handler: Mutex::new(None),
+            disconnect_handlers: Mutex::new(Vec::new()),
             disconnect_observer: Mutex::new(None),
             session_notice_handler: Mutex::new(None),
             session_data_changed_handler: Mutex::new(None),
@@ -277,6 +279,13 @@ impl GatewayConnection {
             .disconnect_handler
             .lock()
             .expect("disconnect_handler poisoned") = handler;
+    }
+
+    pub fn add_disconnect_handler(&self, handler: Arc<dyn Fn() + Send + Sync>) {
+        self.disconnect_handlers
+            .lock()
+            .expect("disconnect_handlers poisoned")
+            .push(handler);
     }
 
     pub fn set_disconnect_observer(
@@ -446,7 +455,7 @@ impl GatewayConnection {
         }
     }
 
-    pub(crate) fn send_session_close_notice(
+    pub fn send_session_close_notice(
         &self,
         notice: SessionCloseNotice,
     ) -> Result<(), NetworkClientError> {
@@ -604,6 +613,10 @@ impl GatewayConnection {
             .remove(&session_id);
     }
 
+    pub fn discard_session(&self, session_id: u64) {
+        self.clear_session(session_id);
+    }
+
     pub fn phase_name(&self) -> &'static str {
         let lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
         if lifecycle.auth_in_flight {
@@ -661,6 +674,14 @@ impl GatewayConnection {
             .expect("disconnect_handler poisoned")
             .clone();
         if let Some(handler) = disconnect_handler {
+            handler();
+        }
+        let disconnect_handlers = self
+            .disconnect_handlers
+            .lock()
+            .expect("disconnect_handlers poisoned")
+            .clone();
+        for handler in disconnect_handlers {
             handler();
         }
     }

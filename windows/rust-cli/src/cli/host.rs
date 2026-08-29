@@ -19,9 +19,11 @@ use backend_rust::ManagedSessionNoticeType;
 use backend_rust::Media;
 use backend_rust::YUMEDISK_MAX_TARGETS;
 use backend_rust::YUMEDISK_MAX_USABLE_TARGET_ID;
+use network_core::client::AuthCredentials;
 use network_core::client::ConnectionAuthenticator;
 use network_core::client::DiskSession;
 use network_core::client::GatewayConnection;
+use network_core::client::GatewayRuntime;
 use network_core::client::NetworkClientError;
 use network_core::client::SessionCloseNotice;
 use network_core::client::SessionDataChangedNotice;
@@ -86,6 +88,7 @@ pub struct NetworkMountResult {
     pub disk_size_bytes: u64,
     pub read_only: bool,
     pub cache_enabled: bool,
+    pub reconnect_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +106,7 @@ struct MountedNetworkDisk {
     disk_size_bytes: u64,
     read_only: bool,
     cache_enabled: bool,
+    reconnect_enabled: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -113,6 +117,7 @@ struct NetworkMountRegistry {
 #[derive(Debug, Default)]
 struct NetworkMountState {
     connections: BTreeMap<String, Arc<GatewayConnection>>,
+    runtimes: BTreeMap<String, GatewayRuntime>,
     mounted: BTreeMap<u32, MountedNetworkDisk>,
     pending_cleanup_targets: BTreeSet<u32>,
     pending_data_changed_targets: BTreeSet<u32>,
@@ -308,6 +313,7 @@ impl CliHost {
         claim_code: &str,
         target_id: Option<u32>,
         cache_enabled: bool,
+        reconnect_enabled: bool,
     ) -> AppResult<NetworkMountResult> {
         let server_url = ServerUrl::parse(server_url).map_err(|error| error.to_string())?;
         let target_id = target_id.unwrap_or_else(|| self.context.find_first_free_target());
@@ -315,40 +321,79 @@ impl CliHost {
             return Err("no-free-target".to_string());
         }
 
+        let reconnect_credentials = if reconnect_enabled {
+            Some(AuthCredentials::from_claim_code(claim_code).map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+
         let connection = self
             .network_mounts
             .acquire_connection(&server_url)
             .map_err(|error| error.to_string())?;
-        let authenticator = ConnectionAuthenticator::new(Arc::clone(&connection));
-        let auth = authenticator
-            .authenticate(claim_code)
+        let runtime = self
+            .network_mounts
+            .runtime_for_connection(server_url.as_str(), &connection)
+            .ok_or_else(|| "network runtime unavailable".to_string())?;
+        let claim_code = claim_code.to_string();
+        let (auth, session_id, metadata) = runtime
+            .run_control(|| {
+                let authenticator = ConnectionAuthenticator::new(Arc::clone(&connection));
+                let auth = match reconnect_credentials.as_ref() {
+                    Some(credentials) => authenticator.authenticate_with_credentials(credentials),
+                    None => authenticator.authenticate(&claim_code),
+                }?;
+                let session_id = SessionOpener::new(Arc::clone(&connection)).open(&auth)?;
+                let metadata =
+                    match SessionDescriber::new(Arc::clone(&connection)).describe(session_id) {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            let _ = connection.send_session_close_notice(SessionCloseNotice {
+                                session_id,
+                                reason_code: SESSION_CLOSE_REASON_NORMAL_CLOSE,
+                            });
+                            connection.discard_session(session_id);
+                            return Err(error);
+                        }
+                    };
+                Ok::<_, NetworkClientError>((auth, session_id, metadata))
+            })
             .map_err(|error| error.to_string())?;
-
-        let opener = SessionOpener::new(Arc::clone(&connection));
-        let session_id = opener.open(&auth).map_err(|error| error.to_string())?;
         let runtime_config = NetworkRuntimeConfigHandle::new(self.network_runtime_config);
-        let session = DiskSession::new(Arc::clone(&connection), session_id, runtime_config)
-            .map_err(|error| {
-                let _ = connection.close();
-                error.to_string()
-            })?;
-        let describer = SessionDescriber::new(Arc::clone(&connection));
-        let metadata = describer.describe(session_id).map_err(|error| {
-            if close_session_for_cleanup(&session) {
-                self.network_mounts
-                    .release_connection_after_session_close(&connection);
-            }
-            error.to_string()
-        })?;
+        let initial_session =
+            DiskSession::new(Arc::clone(&connection), session_id, runtime_config.clone()).map_err(
+                |error| {
+                    let _ = connection.close();
+                    error.to_string()
+                },
+            )?;
         self.network_mounts
             .ensure_unique_mount(server_url.as_str(), auth.disk_id(), metadata.backend_id)
             .map_err(|error| {
-                if close_session_for_cleanup(&session) {
+                if close_session_for_cleanup(&initial_session) {
                     self.network_mounts
                         .release_connection_after_session_close(&connection);
                 }
                 error
             })?;
+
+        let session = match reconnect_credentials {
+            Some(credentials) => DiskSession::new_with_auto_reconnect_in_runtime(
+                Arc::clone(&connection),
+                session_id,
+                runtime_config,
+                credentials,
+                metadata,
+                runtime.clone(),
+            ),
+            None => Ok(initial_session.clone()),
+        }
+        .map_err(|error: NetworkClientError| {
+            let _ = close_session_for_cleanup(&initial_session);
+            self.network_mounts
+                .release_connection_after_session_close(&connection);
+            error.to_string()
+        })?;
 
         let cache_defaults = self.network_cache_defaults;
         let media = NetworkMedia::bind(
@@ -375,6 +420,7 @@ impl CliHost {
             metadata.disk_size_bytes,
             metadata.read_only,
             media.cache_enabled(),
+            reconnect_enabled,
         );
 
         let disk_config = DiskConfig {
@@ -421,10 +467,14 @@ impl CliHost {
         drop(media);
 
         if let Some(mounted) = self.network_mounts.take(target_id) {
+            let active_connection = mounted
+                .session
+                .active_connection()
+                .unwrap_or_else(|| Arc::clone(mounted.session.connection()));
             let session_closed = close_session_for_cleanup(&mounted.session);
             if session_closed {
                 self.network_mounts
-                    .release_connection_after_session_close(mounted.session.connection());
+                    .release_connection_after_session_close(&active_connection);
             }
         }
         self.network_mounts.clear_cleanup_mark(target_id);
@@ -685,6 +735,7 @@ impl MountedNetworkDisk {
         disk_size_bytes: u64,
         read_only: bool,
         cache_enabled: bool,
+        reconnect_enabled: bool,
     ) -> Self {
         Self {
             server_url,
@@ -694,11 +745,12 @@ impl MountedNetworkDisk {
             disk_size_bytes,
             read_only,
             cache_enabled,
+            reconnect_enabled,
         }
     }
 
     fn shutdown(&self) {
-        let _ = self.session.connection().close();
+        let _ = self.session.close();
     }
 
     fn mount_result(&self, target_id: u32) -> NetworkMountResult {
@@ -710,6 +762,7 @@ impl MountedNetworkDisk {
             disk_size_bytes: self.disk_size_bytes,
             read_only: self.read_only,
             cache_enabled: self.cache_enabled,
+            reconnect_enabled: self.reconnect_enabled,
         }
     }
 }
@@ -768,7 +821,7 @@ impl NetworkMountRegistry {
                 .mounted
                 .iter()
                 .filter_map(|(target_id, mounted)| {
-                    if mounted.server_url == server_url {
+                    if mounted.server_url == server_url && !mounted.reconnect_enabled {
                         Some(*target_id)
                     } else {
                         None
@@ -811,39 +864,84 @@ impl NetworkMountRegistry {
         &self,
         server_url: &ServerUrl,
     ) -> Result<Arc<GatewayConnection>, NetworkClientError> {
+        if let Some(runtime) = self.runtime(server_url.as_str()) {
+            if let Some(connection) = runtime.connection() {
+                return Ok(connection);
+            }
+            if runtime.has_auto_reconnect_sessions() {
+                return Err(NetworkClientError::SessionUnavailable);
+            }
+            self.remove_runtime_if_matches(server_url.as_str(), &runtime);
+        }
         if let Some(connection) = self.connection(server_url.as_str()) {
             return Ok(connection);
         }
 
         let connection = GatewayConnection::new(server_url.clone());
+        let runtime = GatewayRuntime::new(Arc::clone(&connection));
+        self.configure_runtime(&runtime);
+        connection.connect()?;
+        self.insert_runtime(server_url.to_string(), runtime);
+        self.insert_connection(server_url.to_string(), Arc::clone(&connection));
+        Ok(connection)
+    }
+
+    fn configure_runtime(&self, runtime: &GatewayRuntime) {
         let notice_registry = self.clone();
-        let notice_server_url = server_url.to_string();
-        connection.set_session_notice_handler(Some(Arc::new(move |notice: SessionCloseNotice| {
+        let notice_server_url = runtime.server_url().to_string();
+        runtime.set_session_notice_handler(Some(Arc::new(move |notice: SessionCloseNotice| {
             if notice.reason_code != SESSION_CLOSE_REASON_NORMAL_CLOSE {
                 crate::diagnostics::record_remote_session_close(notice.reason_code);
             }
             notice_registry.mark_session_for_cleanup(&notice_server_url, notice.session_id);
         })));
         let data_changed_registry = self.clone();
-        let data_changed_server_url = server_url.to_string();
-        connection.set_session_data_changed_handler(Some(Arc::new(
+        let data_changed_server_url = runtime.server_url().to_string();
+        runtime.set_session_data_changed_handler(Some(Arc::new(
             move |notice: SessionDataChangedNotice| {
                 data_changed_registry
                     .mark_session_data_changed(&data_changed_server_url, notice.session_id);
             },
         )));
         let disconnect_registry = self.clone();
-        let disconnect_server_url = server_url.to_string();
-        connection.set_disconnect_handler(Some(Arc::new(move || {
+        let disconnect_server_url = runtime.server_url().to_string();
+        runtime.set_disconnect_handler(Some(Arc::new(move || {
             disconnect_registry.mark_connection_for_cleanup(&disconnect_server_url);
         })));
-        connection.set_disconnect_observer(Some(Arc::new(
+        runtime.set_disconnect_observer(Some(Arc::new(
             crate::diagnostics::record_network_disconnect,
         )));
-        connection.connect()?;
+    }
 
-        self.insert_connection(server_url.to_string(), Arc::clone(&connection));
-        Ok(connection)
+    fn runtime_for_connection(
+        &self,
+        server_url: &str,
+        connection: &Arc<GatewayConnection>,
+    ) -> Option<GatewayRuntime> {
+        let state = self.state.lock().expect("network_mount_state poisoned");
+        state.runtimes.get(server_url).and_then(|runtime| {
+            runtime
+                .connection()
+                .filter(|current| Arc::ptr_eq(current, connection))?;
+            Some(runtime.clone())
+        })
+    }
+
+    fn insert_runtime(&self, server_url: String, runtime: GatewayRuntime) {
+        self.state
+            .lock()
+            .expect("network_mount_state poisoned")
+            .runtimes
+            .insert(server_url, runtime);
+    }
+
+    fn runtime(&self, server_url: &str) -> Option<GatewayRuntime> {
+        self.state
+            .lock()
+            .expect("network_mount_state poisoned")
+            .runtimes
+            .get(server_url)
+            .cloned()
     }
 
     fn connection(&self, server_url: &str) -> Option<Arc<GatewayConnection>> {
@@ -867,6 +965,17 @@ impl NetworkMountRegistry {
 
     fn release_connection_after_session_close(&self, connection: &Arc<GatewayConnection>) {
         let server_url = connection.server_url().as_str();
+        if let Some(runtime) = self.runtime(server_url) {
+            if let Some(current) = runtime.connection() {
+                if current.should_close_after_session_close() {
+                    let _ = current.close();
+                    self.remove_runtime_if_matches(server_url, &runtime);
+                }
+            } else if !runtime.has_auto_reconnect_sessions() {
+                self.remove_runtime_if_matches(server_url, &runtime);
+            }
+            return;
+        }
         if connection.should_close_after_session_close() {
             let _ = connection.close();
             self.remove_connection_if_matches(server_url, connection);
@@ -885,6 +994,19 @@ impl NetworkMountRegistry {
             .map(|current| Arc::ptr_eq(current, connection))
             .unwrap_or(false);
         if should_remove {
+            state.connections.remove(server_url);
+        }
+    }
+
+    fn remove_runtime_if_matches(&self, server_url: &str, runtime: &GatewayRuntime) {
+        let mut state = self.state.lock().expect("network_mount_state poisoned");
+        let should_remove = state
+            .runtimes
+            .get(server_url)
+            .map(|current| current.same_instance(runtime))
+            .unwrap_or(false);
+        if should_remove {
+            state.runtimes.remove(server_url);
             state.connections.remove(server_url);
         }
     }
@@ -970,10 +1092,16 @@ impl NetworkMountRegistry {
 
     fn clear(&self) {
         let mut state = self.state.lock().expect("network_mount_state poisoned");
+        let runtimes = state.runtimes.values().cloned().collect::<Vec<_>>();
         state.connections.clear();
+        state.runtimes.clear();
         state.mounted.clear();
         state.pending_cleanup_targets.clear();
         state.pending_data_changed_targets.clear();
+        drop(state);
+        for runtime in runtimes {
+            runtime.close();
+        }
     }
 
     fn try_diagnostic_snapshot(&self) -> Option<NetworkMountDiagnosticSnapshot> {
@@ -988,13 +1116,19 @@ impl NetworkMountRegistry {
             .map(|mounted| mounted.session.clone())
             .collect::<Vec<_>>();
         let mut snapshot = NetworkMountDiagnosticSnapshot {
-            connection_count: saturating_u32(state.connections.len()),
+            connection_count: saturating_u32(state.runtimes.len().max(state.connections.len())),
             connected_connection_count: saturating_u32(
                 state
-                    .connections
+                    .runtimes
                     .values()
-                    .filter(|connection| connection.is_connected())
-                    .count(),
+                    .filter_map(|runtime| runtime.connection())
+                    .count()
+                    + state
+                        .connections
+                        .iter()
+                        .filter(|(server_url, _)| !state.runtimes.contains_key(*server_url))
+                        .filter(|(_, connection)| connection.is_connected())
+                        .count(),
             ),
             mounted_disk_count: saturating_u32(state.mounted.len()),
             cached_disk_count: saturating_u32(
@@ -1032,7 +1166,7 @@ fn collect_cleanup_target_ids(
         .filter_map(|(target_id, mounted)| {
             if pending_cleanup_targets.contains(target_id)
                 || mounted.session.is_terminal()
-                || !mounted.session.is_connection_alive()
+                || (!mounted.reconnect_enabled && !mounted.session.is_connection_alive())
             {
                 Some(*target_id)
             } else {
@@ -1060,6 +1194,7 @@ mod tests {
     use network_core::client::GatewayConnection;
     use network_core::config::NetworkRuntimeConfig;
     use network_core::config::NetworkRuntimeConfigHandle;
+    use network_core::config::ServerUrl;
     use network_core::test_support::clear_session;
     use network_core::test_support::expect_client_hello;
     use network_core::test_support::is_session_active;
@@ -1114,6 +1249,7 @@ mod tests {
                 disk_size_bytes: 4096,
                 read_only: false,
                 cache_enabled: false,
+                reconnect_enabled: false,
             },
             connection,
             server,
@@ -1149,6 +1285,7 @@ mod tests {
                 disk_size_bytes: 4096,
                 read_only: false,
                 cache_enabled: false,
+                reconnect_enabled: false,
             },
         )]);
 
@@ -1156,6 +1293,28 @@ mod tests {
             collect_cleanup_target_ids(&mounted_network_disks, &BTreeSet::new()),
             vec![4]
         );
+    }
+
+    #[test]
+    fn collect_cleanup_target_ids_keeps_reconnecting_sessions_during_connection_loss() {
+        let connection = stage_connection("zydn://127.0.0.1:1", 77);
+        let session = DiskSession::new(connection, 77, default_runtime_config_handle())
+            .expect("session should build");
+        let mounted_network_disks = BTreeMap::from([(
+            4,
+            MountedNetworkDisk {
+                server_url: "zydn://127.0.0.1:1".to_string(),
+                disk_id: "A1b2C3d4E5f6G7h8".to_string(),
+                remote_backend_id: [0u8; 16],
+                session,
+                disk_size_bytes: 4096,
+                read_only: false,
+                cache_enabled: false,
+                reconnect_enabled: true,
+            },
+        )]);
+
+        assert!(collect_cleanup_target_ids(&mounted_network_disks, &BTreeSet::new()).is_empty());
     }
 
     #[test]
@@ -1213,6 +1372,7 @@ mod tests {
                 disk_size_bytes: 4096,
                 read_only: false,
                 cache_enabled: false,
+                reconnect_enabled: false,
             }]
         );
 
@@ -1225,6 +1385,33 @@ mod tests {
         assert!(registry.network_mounts().is_empty());
 
         mount.shutdown();
+    }
+
+    #[test]
+    fn network_mount_registry_reuses_one_runtime_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener
+            .local_addr()
+            .expect("local address should be available");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            thread::sleep(Duration::from_millis(100));
+        });
+
+        let registry = NetworkMountRegistry::default();
+        let server_url =
+            ServerUrl::parse(&format!("zydn://{address}")).expect("server URL should parse");
+        let first = registry
+            .acquire_connection(&server_url)
+            .expect("first connection should succeed");
+        let second = registry
+            .acquire_connection(&server_url)
+            .expect("second connection should reuse the runtime");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        registry.clear();
+        server.join().expect("server should join");
     }
 
     #[test]

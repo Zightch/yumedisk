@@ -6,6 +6,7 @@ mod error;
 mod gateway_connection;
 mod hello_client;
 mod protocol_client;
+mod reconnectable_session;
 mod runtime_config;
 mod server_url;
 mod session_describer;
@@ -13,7 +14,9 @@ mod session_opener;
 mod transport_client;
 
 pub mod client {
-    pub use crate::connection_authenticator::{AuthGrant, ConnectionAuthenticator};
+    pub use crate::connection_authenticator::{
+        AuthCredentials, AuthGrant, ConnectionAuthenticator,
+    };
     pub use crate::diagnostics::{
         DiskSessionDiagnosticSnapshot, GatewayConnectionDiagnosticSnapshot,
         NetworkDisconnectDiagnostic, TransportDiagnosticSnapshot,
@@ -23,6 +26,7 @@ pub mod client {
     pub use crate::gateway_connection::GatewayConnection;
     pub use crate::protocol_client::SessionCloseNotice;
     pub use crate::protocol_client::SessionDataChangedNotice;
+    pub use crate::reconnectable_session::GatewayRuntime;
     pub use crate::session_describer::{SessionDescriber, SessionMetadata};
     pub use crate::session_opener::SessionOpener;
 }

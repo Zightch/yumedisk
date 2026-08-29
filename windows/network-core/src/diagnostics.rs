@@ -65,6 +65,11 @@ pub struct DiskSessionDiagnosticSnapshot {
     pub connection_alive: bool,
     pub session_active_available: bool,
     pub session_active: bool,
+    pub reconnect_enabled: bool,
+    pub reconnect_state: u8,
+    pub reconnect_generation: u64,
+    pub reconnect_attempt_count: u64,
+    pub reconnect_blocked_io: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

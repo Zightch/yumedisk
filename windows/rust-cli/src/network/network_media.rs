@@ -298,7 +298,8 @@ impl Drop for NetworkMedia {
             temp_dir,
         } = path
         {
-            if session.ensure_usable().is_ok()
+            if session.is_connection_alive()
+                && session.ensure_usable().is_ok()
                 && let Err(error) = cache.flush_and_wait(CACHE_QUIESCE_TIMEOUT)
             {
                 crate::diagnostics::record_cache_failure(

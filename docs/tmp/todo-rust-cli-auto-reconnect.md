@@ -49,7 +49,7 @@ connect
 ### 1.4 严格区分可恢复和不可恢复故障
 
 - TCP 断开、连接建立暂时失败、heartbeat 超时、TLS I/O 中断和恢复阶段的临时 open 冲突，应进入重连流程。
-- 认证凭据无效、协议帧损坏、协议状态不可恢复、盘元数据变化和明确的 session close，应进入终态处理。
+- 认证凭据无效、协议帧损坏、协议状态不可恢复、硬盘元数据变化和明确的 session close，应进入终态处理；`backend_id` 按 4.5 的跨 storer 重启策略单独处理。
 - 用户主动关闭、拔出和进程退出属于取消/关闭，不得被识别为网络故障并重新拉起连接。
 - 故障分类必须由类型化错误或明确的枚举状态完成，不能依赖错误字符串包含关系。
 - 终态决策必须按单个逻辑网盘隔离；一个网盘恢复失败不应无依据地删除同一服务器上的其他网盘。
@@ -68,7 +68,7 @@ connect
 当前 `windows/rust-cli/src/cli/shell.rs` 的 `auth` 语法是：
 
 ```text
-auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>]
+auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnect=<true|false>]
 ```
 
 当前解析行为包括：
@@ -77,45 +77,38 @@ auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>]
 - `target` 可以使用键值形式或位置形式，默认选择第一个空闲 target。
 - `cache` 默认开启。
 - 未知键、重复键和非法布尔值直接报错。
-- 当前没有自动重连选项。
+- 当前已支持 `reconnect=<true|false>`；缺省仍为 `false`，所以普通 auth 行为不变。
 
-本阶段拟扩展为：
+参数名称、帮助文本、错误提示和单元测试必须保持一致；不另造第二套位置参数含义。
 
-```text
-auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnect=<true|false>]
-```
-
-其中 `reconnect` 默认 `false`。参数名称、帮助文本、错误提示和单元测试必须保持一致；不另造第二套位置参数含义。
-
-### 2.2 当前挂载链是一次性物理 session
+### 2.2 当前挂载链由物理连接和逻辑 session 分层承接
 
 当前 `windows/rust-cli/src/cli/host.rs` 的网络挂载流程大致是：
 
-1. 通过 `NetworkMountRegistry` 按 server URL 获取或复用 `GatewayConnection`。
+1. 通过 `NetworkMountRegistry` 按 server URL 获取或复用 `GatewayRuntime` 及其当前 `GatewayConnection`。
 2. 使用 `ConnectionAuthenticator` 执行 `AuthStart/AuthFinish`，获得一次性 `AuthGrant`。
 3. 使用 `SessionOpener` 执行 `SessionOpen`，获得 `session_id`。
-4. 用 `DiskSession::new` 绑定连接和 session。
+4. 用 `DiskSession::new` 绑定非重连逻辑 session；开启自动重连时，使用共享 `GatewayRuntime` 注册可恢复逻辑 session。
 5. 使用 `SessionDescriber` 获取盘大小、只读属性和 backend 身份。
 6. 创建 `NetworkMedia`，再交给 `BackendRust` 创建 managed disk。
 7. 保存当前 session 和挂载信息，用于读写、通知和关闭。
 
-当前 `NetworkMountResult` 只返回 target、服务器、disk、session、容量、只读和缓存信息，没有自动重连策略字段。`MountedNetworkDisk` 也以当前物理 session 为主要生命周期对象，没有保存完整的恢复配置。
+当前 `NetworkMountResult` 返回 target、服务器、disk、session、容量、只读、缓存和自动重连策略。`NetworkMountRegistry` 按规范化 server URL 复用 `GatewayRuntime`；runtime 持有当前物理 `GatewayConnection`、generation、共享控制 lane 和唯一重连 worker，逻辑 session 只保存自己的恢复凭据、metadata 和可替换 binding。
 
-### 2.3 当前 auth 结果不能单独完成重新认证
+### 2.3 auth 结果已经补齐重新认证材料
 
 `windows/network-core/src/connection_authenticator.rs` 当前对外主要提供 `AuthGrant`，其中包含 `disk_id` 和当前连接生成的 `auth_id`。`auth_id` 绑定当前 connection，不能用于新连接；`AuthGrant` 本身也不包含重新计算 `AuthFinish` 所需的领盘码认证材料。
 
-因此，自动重连不能只保存旧 `AuthGrant`。逻辑网盘必须在内存中保存可重新执行认证所需的最小凭据材料，至少包括：
+当前已新增 `AuthCredentials`，自动重连逻辑不再只保存旧 `AuthGrant`，而是在逻辑网盘存活期间保存可重新执行认证所需的最小认证材料：
 
 - 经过解析的 `disk_id`；
 - 用于重新生成 proof 的认证 verifier 或等价材料；
-- 自动重连开关；
-- 服务器地址和运行时网络配置；
-- 断线前确认过的盘元数据。
+
+自动重连开关、服务器地址、运行时网络配置和断线前确认过的盘元数据由 `ReconnectSession`/`GatewayRuntime` 分别持有，不混入认证凭据类型。
 
 原始领盘码不写入日志、诊断快照或普通状态输出；凭据材料只在逻辑网盘存活期间保留，并在关闭、拔出和进程退出时释放。是否引入内存清零能力要结合当前 Rust 类型和依赖确定，但不能为了方便把 secret 复制到多个业务对象。
 
-### 2.4 当前断线会终止整个 connection 生命周期
+### 2.4 物理连接仍然一次性，逻辑 runtime 负责恢复
 
 当前 `windows/network-core/src/gateway_connection.rs` 的断线收束会：
 
@@ -125,18 +118,18 @@ auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnec
 - `reset_lifecycle()`，清空 active sessions 和 auth grants；
 - 触发断线回调和诊断回调。
 
-当前连接对象还带有 receive loop、heartbeat loop 和 disconnect-once 状态，一次实例原则上只服务一次物理连接生命周期。直接在原对象上强行重连会把旧 worker、旧 pending、旧 lifecycle 状态和新连接混在一起，存在旧事件串入新连接的风险。
+当前连接对象仍带有 receive loop、heartbeat loop 和 disconnect-once 状态，一次实例只服务一次物理连接生命周期。已落地的 `GatewayRuntime` 不在旧对象上复用 socket，而是创建新 `GatewayConnection`，并按 generation 隔离旧连接事件、pending 和 lifecycle 状态。
 
-### 2.5 当前 DiskSession 会把断线视为终态
+### 2.5 DiskSession 已支持可替换 binding，但仍是同步调用面的阻塞等待
 
 当前 `windows/network-core/src/disk_session.rs`：
 
-- `DiskSession` 固定持有 `Arc<GatewayConnection>` 和固定 `session_id`；
-- `ensure_usable()` 发现连接不在线或 session 不 active 时，会调用 `mark_terminal()`；
-- 后续读写会直接返回 `SessionUnavailable`；
-- `close()` 只针对当前固定 session 发送 close notice。
+- 非重连 `DiskSession` 继续固定持有一次物理 `GatewayConnection` 和 `session_id`；
+- 自动重连 `DiskSession` 通过 runtime 注册逻辑 session，`ensure_usable()` 在 availability gate 上等待恢复；
+- `ReadAt` 和固定偏移 `WriteAt` 在断线边界后重新取得 binding，并在恢复后使用新 session 重试；
+- 等待通过条件变量退出，用户 close 可唤醒等待者。当前 API 仍是同步 read/write 调用，尚未把逻辑 I/O 显式收束为独立的有界请求队列。
 
-这套实现适用于“断线即拔盘”的现状，不适用于恢复后替换物理连接和物理 session。
+这套实现已经覆盖 rust-cli 首轮断线恢复实验；Tauri 仍保持原有断线失效策略，暂不接入本阶段 runtime。
 
 ### 2.6 当前 Tauri 行为暂不纳入本阶段实现
 
@@ -146,7 +139,7 @@ auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnec
 
 ## 3. 工作内容
 
-### 3.1 固化 auth 参数和恢复策略
+### 3.1 固化 auth 参数和恢复策略（已完成首版）
 
 - 扩展 `AuthCommand`、`parse_auth_args`、auth 帮助文本和 `host.mount_network_disk` 调用链。
 - 使用 `reconnect=<true|false>` 作为可选键值参数，缺省为 `false`。
@@ -155,9 +148,9 @@ auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnec
 - 确认缓存开启时，缓存命中、后台回写和未完成的远端任务也遵守挂起/关闭语义；不能因为本地缓存绕过恢复状态闸口。
 - 非自动重连网盘保留现有“connection 故障后失效”的行为，便于做 A/B 对照实验。
 
-### 3.2 在 network-core 建立稳定的逻辑连接层
+### 3.2 在 network-core 建立稳定的逻辑连接层（已完成首版）
 
-建议新增按 server URL 归属的稳定运行时，例如 `GatewayRuntime`，并保留 `GatewayConnection` 作为单次物理连接对象：
+当前已新增按 server URL 归属的 `GatewayRuntime`，并保留 `GatewayConnection` 作为单次物理连接对象：
 
 ```text
 GatewayRuntime
@@ -176,14 +169,14 @@ GatewayRuntime
 具体工作：
 
 - 为每次物理连接分配单调递增 generation。
-- 一个 `GatewayRuntime` 只允许一个 reconnect supervisor 取得重连推进权。
+- 一个 `GatewayRuntime` 只允许一个 reconnect supervisor 取得重连推进权；`worker_started` 保证同一 runtime 不会启动多个 worker。
 - 每次重连新建 `GatewayConnection`，重新启动该连接自己的 receive、heartbeat 和 writer 生命周期。
 - 新连接完全 ready 前，不替换逻辑 session 的可用绑定。
 - 旧 connection 的 disconnect callback 携带 generation；如果不是当前 generation，只能完成旧资源收束，不能改变新连接状态。
-- 按 server URL 复用 `GatewayRuntime`，继续保持一个服务器连接上多个逻辑盘的能力。
+- `rust-cli` 按 server URL 复用 `GatewayRuntime`，并已用双逻辑盘测试确认同一轮断线只建立一个新物理连接。
 - mixed policy 场景按逻辑盘处理：自动重连盘进入 suspended，未开启自动重连的盘按原规则终止；物理 connection 的恢复 worker不得因为某一个非重连盘而误删重连盘。
 
-### 3.3 为逻辑网盘实现状态机和 availability gate
+### 3.3 为逻辑网盘实现状态机和 availability gate（已完成首版）
 
 逻辑网盘建议至少具备以下状态：
 
@@ -205,7 +198,7 @@ Online
 
 状态要求：
 
-- 状态唯一归属于逻辑网盘或其唯一 owner，不在 `GatewayConnection`、`NetworkMedia` 和 rust-cli host 中各维护一份可变真相。
+- 状态由 `GatewayRuntime` 和其注册的 `ReconnectSession` 分层承接；`GatewayConnection` 只负责物理生命周期，`NetworkMedia` 和 rust-cli host 不维护第二份重连状态机。
 - `Suspended/Reconnecting` 对外表示“暂时不可服务但仍然挂载”，不是错误终态。
 - `Terminal` 只能由明确不可恢复错误、元数据不一致、用户关闭或退出等路径进入。
 - `Closing` 优先级高于 reconnect；进入后禁止创建新连接和新 session。
@@ -213,14 +206,14 @@ Online
 - 新 I/O 必须先通过 gate 获取当前 generation/session binding；恢复中只能排队等待。
 - 业务 I/O 完成前再次确认 generation 和逻辑状态，避免旧连接回应在断线边界后被错误提交。
 
-### 3.4 实现重连流程
+### 3.4 实现重连流程（已完成首版）
 
 重连 worker 的一次完整恢复尝试必须按以下顺序执行：
 
 1. 观察当前 runtime 仍处于 `Recovering`，且没有进入 closing/terminal。
 2. 使用退避策略建立新的 TCP/TLS 物理连接。
 3. 让新连接完成 hello、reader、heartbeat 和 writer 的基本启动。
-4. 按 auth/open lane 的互斥规则，逐个或按明确调度恢复自动重连逻辑盘。
+4. 按 runtime 共享的 auth/open control lane，逐个恢复自动重连逻辑盘。
 5. 对每个逻辑盘使用保存的认证材料重新执行 `AuthStart/AuthFinish`。
 6. 使用新 `auth_id` 执行 `SessionOpen`。
 7. 使用新 `session_id` 执行 `SessionDescribe`。
@@ -230,7 +223,7 @@ Online
 
 恢复调度必须允许已经恢复的盘先恢复 I/O，不要求同一服务器上的所有盘都完成后才能唤醒全部盘；但同一 connection 的 auth/open 互斥不能被并行恢复任务破坏。
 
-### 3.5 处理服务端旧 session 清理窗口
+### 3.5 处理服务端旧 session 清理窗口（代码与确定性测试已完成，待实机验证）
 
 服务端可能要等 heartbeat watchdog 发现旧连接后才释放旧 session。新物理连接建立后，立即 `SessionOpen` 可能暂时得到 open reject。恢复路径必须把这类短期冲突视为可重试条件：
 
@@ -240,7 +233,9 @@ Online
 - 建议自动重连开启后默认持续重试，直到用户关闭、进程退出或收到明确不可恢复错误；不能因固定的短超时再次自动拔盘。
 - 初次人工 `auth` 的 open reject 与断线恢复阶段的 open reject 要区分，不能把恢复专用的重试语义泄漏到普通挂载失败路径。
 
-### 3.6 迁移读写请求和响应语义
+当前实现已在同一条新 TCP 连接上验证：第一次 `SessionOpen` 返回 `ErrSessionOpenRejected` 后，客户端丢弃本次临时 auth grant，重新执行 `AuthStart/AuthFinish/SessionOpen/SessionDescribe`，而不是关闭连接或把逻辑盘置为终态。
+
+### 3.6 迁移读写请求和响应语义（已完成首版，队列化仍待收束）
 
 旧 `GatewayConnection` 的物理 pending 不跨连接复用；旧连接可以在内部以 `ConnectionInterrupted` 收束。但这个内部结果不能直接越过逻辑 session 返回到 rust-cli 的上层。
 
@@ -248,13 +243,13 @@ Online
 - `WriteAt` 保存 offset 和完全相同的 payload，恢复后在新 session 重发。
 - 当前数据请求按分块发送时，已经明确收到成功响应的块不重复发送；断线时状态不确定的当前块重新发送。
 - 同一逻辑盘需要有唯一的 I/O 顺序控制点，不能让恢复重发的旧写入被恢复后的新写入越过。
-- 新请求在恢复阶段进入有界等待队列，队列满时只能施加明确背压，不能无限增加内存。
+- 当前新请求通过同步 API 在 availability gate 上等待；缓存自身已有并发/容量边界。显式逻辑 I/O 有界等待队列、队列满背压和跨调用顺序控制仍是后续收束项。
 - response 到达后必须通过 request correlation、generation 和 session binding 检查，旧连接的迟到 response 不能完成新连接的请求。
 - 用户关闭时，等待队列和 in-flight 逻辑操作统一收到取消通知并收束。
 
 无协议去重能力意味着客户端无法判断“服务端已经写成功但回应丢失”的情况。固定 offset 覆盖写重复提交同一 payload 在值上可接受；未来非幂等操作不能直接复用这套自动重试策略。这个限制必须写入 API 和测试，不得宣称实现了通用的 exactly-once。
 
-### 3.7 收紧 BackendRust/rust-cli 的阻塞边界
+### 3.7 收紧 BackendRust/rust-cli 的阻塞边界（代码审查完成，待实机验证）
 
 虽然本阶段以 rust-cli 为实验宿主，但逻辑 session 进入等待后仍需检查 BackendRust 的锁边界：
 
@@ -264,7 +259,7 @@ Online
 - 不允许为了保持“当前挂载”而让 `AkRemoveDisk`、shell 命令分发或本地心跳永久等待远端恢复。
 - 先保证 rust-cli 普通命令、退出和 remove 不死锁，再扩大到 Tauri。
 
-### 3.8 错误类型和诊断状态收束
+### 3.8 错误类型和诊断状态收束（首版已接入，详细观测仍需扩展）
 
 - 将可恢复传输错误、暂时 open 冲突、协议终态、认证终态和用户取消分为明确类型。
 - 重连状态至少可输出当前阶段、generation、尝试次数、最近错误类别、下次尝试时间、等待盘数量和挂起 I/O 数量。
@@ -272,33 +267,41 @@ Online
 - 复用现有 YDDR 的 network/transport/session/cache 快照能力；本阶段不另造第二套诊断格式。
 - 断线和恢复期间的诊断记录不能阻塞连接 reader、reconnect worker 或 I/O gate。
 
-### 3.9 补齐测试并归档文档
+### 3.9 补齐测试并归档文档（自动化完成，实机部分待执行）
 
-- 为 auth 参数解析补单元测试。
-- 为逻辑 session 状态机补纯内存测试，覆盖断线、恢复、失败、关闭和旧 generation 事件。
-- 为 network-core 增加可控 TCP 测试服务，验证真实的 auth/open/describe 重跑，不改协议字节布局。
-- 为读写挂起、恢复重试、顺序和取消补确定性测试。
-- 完成一个可运行版本后更新正式 rust-cli/network 文档和进度归档；当前 TODO 只保留未完成事项。
+已完成：
+
+- auth 参数解析单元测试，覆盖缺省值、显式开关、重复参数和非法值。
+- 可控 TCP 测试服务，覆盖真实的 auth/open/describe 重跑、读请求恢复、同一新连接上的临时 open reject 和关闭唤醒。
+- 共享 runtime、多逻辑盘复用、旧 generation 请求隔离以及 `reconnect=false` 清理策略测试。
+- network-core 与 rust-cli 的自动化测试、格式检查和差异检查。
+
+仍需完成：
+
+- 在 PVE Win10 上完成本地 server 断线/恢复联调。
+- 在 Linux server 公网路径上完成服务端停止、重启、旧 session 清理窗口和真实读写联调。
+- 将稳定的恢复状态、错误类别、backend 身份变化和实机结果归档到正式进度文档。
+- 显式逻辑 I/O 有界等待队列、队列满背压和更完整的恢复阶段诊断仍不属于本首版的已完成范围。
 
 ## 4. 实现细节
 
-### 4.1 推荐的对象边界
+### 4.1 当前对象边界
 
-建议把对象职责收束为三层：
+当前实现把对象职责收束为三层：
 
 1. `GatewayConnection`：一次 TCP/TLS 物理生命周期，独占 socket、TLS 状态、reader、writer、heartbeat 和物理 pending。
 2. `GatewayRuntime`：按 server URL 持有当前 connection、generation、重连 worker、停止通知和逻辑 session 集合。
-3. `LogicalDiskSession`：持有恢复凭据、自动重连策略、预期元数据、I/O gate、顺序队列和当前物理 session binding。
+3. `ReconnectSession`/逻辑网盘 session：持有恢复凭据、自动重连策略、预期元数据、availability gate、同步 I/O 等待计数和当前物理 session binding。
 
-`SessionOpener`、`ConnectionAuthenticator`、`SessionDescriber` 仍然是协议业务操作的复用入口；不在重连代码里重新编码 Auth、Open、Describe 的 frame/body。`DiskSession` 可以继续承担单次物理 session 的数据操作，但上层要增加可替换 binding 的逻辑封装，不能让旧 `DiskSession` 冒充可恢复对象。
+`SessionOpener`、`ConnectionAuthenticator`、`SessionDescriber` 仍然是协议业务操作的复用入口；重连代码没有重新编码 Auth、Open、Describe 的 frame/body。`DiskSession` 保留数据操作接口，自动重连路径通过 `ReconnectSession` 承接可替换 binding。
 
 ### 4.2 状态变更和绑定替换
 
 物理 binding 替换要遵循以下原子边界：
 
-- 先在逻辑 session 内锁定恢复阶段并取得重连 generation。
+- 先在逻辑 session 内锁定恢复阶段，并由 runtime 分配重连 generation。
 - 锁外完成 connect、auth、open、describe 以及元数据校验。
-- 锁内一次性写入新 connection、新 session_id 和新 generation，清理旧 binding 的可用标志。
+- 锁内一次性写入新 connection、新 session_id 和新 generation，清理旧 binding 的可用标志；同一 runtime 的其他 session 不复用该旧 binding。
 - 释放锁后通知等待者。
 - 任何等待者唤醒后重新读取当前 binding，不缓存旧 `Arc<GatewayConnection>` 作为永久来源。
 
@@ -316,7 +319,7 @@ Online
 
 ### 4.4 恢复重试和关闭
 
-重试至少需要记录：
+设计上每次重试至少需要记录：
 
 - attempt 编号；
 - connect/auth/open/describe 当前阶段；
@@ -325,7 +328,7 @@ Online
 - 退避时间和下次唤醒时间；
 - 当前逻辑盘数量和挂起操作数量。
 
-推荐使用有限上限的指数退避并设置最大间隔；自动重连总时限默认不因网络短时不可用而触发终态。`close`、`remove`、进程退出和显式取消拥有更高优先级，必须取消重试定时器、唤醒 gate、阻止新建连接，并回收所有 worker。
+当前实现使用有限上限的指数退避，并由条件变量同时承担退避等待和关闭唤醒；连接建立和控制请求自身有超时。`close`、`remove`、进程退出和显式取消拥有更高优先级，会唤醒 gate、阻止新建连接，并让 worker 在当前有界网络操作结束后退出。当前 worker 没有暴露可 join 的句柄，实机验收仍需确认退出收束时间；如果该边界不满足，再补显式 worker 完成通知和有界回收接口。
 
 ### 4.5 metadata 校验策略
 
@@ -333,9 +336,9 @@ Online
 
 - `disk_size_bytes` 必须与原挂载一致；
 - `read_only` 必须与原挂载一致；
-- `backend_id` 变化必须被记录并有明确策略。
+- `backend_id` 不作为跨 storer 重启的硬恢复条件；变化必须有明确策略，不能误当成同一对象的稳定永久 ID。
 
-协议文档说明 `backend_id` 不承诺跨 storer 重启稳定，因此不能无依据地把它当成永久磁盘 ID。第一版实验必须把断线前后值完整记录并纳入验收判断：如果 backend 身份变化代表底层盘已不是同一对象，应终止恢复；如果联调确认服务端重启只改变实例身份而数据对象仍可安全续接，则需要在正式实现文档中明确允许的判断依据，不能静默放宽校验。
+协议文档说明 `backend_id` 不承诺跨 storer 重启稳定，因此当前首版只硬校验 `disk_size_bytes` 和 `read_only`，允许 `backend_id` 变化以避免把服务实例身份变化误判为磁盘终态。初次挂载时 `backend_id` 仍用于现有重复 backend 检查；恢复阶段尚未把前后值写入独立诊断字段，后续应补充变化计数和前后值的脱敏/定长记录，并在实机联调中确认该策略。
 
 ### 4.6 与现有网络 I/O 模型的关系
 

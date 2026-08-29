@@ -462,6 +462,11 @@ fn disk_session_entries(snapshot: DiskSessionDiagnosticSnapshot) -> Vec<Snapshot
         entry(6, snapshot.connection_alive),
         entry(7, snapshot.session_active_available),
         entry(8, snapshot.session_active),
+        entry(9, snapshot.reconnect_enabled),
+        entry(10, snapshot.reconnect_state),
+        entry(11, snapshot.reconnect_generation),
+        entry(12, snapshot.reconnect_attempt_count),
+        entry(13, snapshot.reconnect_blocked_io),
     ]
 }
 
