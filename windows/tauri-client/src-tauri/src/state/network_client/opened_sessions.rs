@@ -55,14 +55,14 @@ impl OpenedSessionTable {
             .is_some_and(|opened| opened.session.is_reconnecting())
     }
 
-    pub fn reconnecting_server_urls(&self) -> BTreeSet<String> {
+    pub fn reconnecting_disk_keys(&self) -> BTreeSet<(String, String)> {
         self.entries
             .iter()
             .filter_map(|(key, opened)| {
                 opened
                     .session
                     .is_reconnecting()
-                    .then(|| key.server_url.clone())
+                    .then(|| (key.server_url.clone(), key.remote_disk_id.clone()))
             })
             .collect()
     }

@@ -117,8 +117,8 @@ impl NetworkClientState {
             .is_reconnecting_for_disk(server_url, remote_disk_id)
     }
 
-    pub fn reconnecting_server_urls(&self) -> BTreeSet<String> {
-        self.opened_sessions.reconnecting_server_urls()
+    pub fn reconnecting_disk_keys(&self) -> BTreeSet<(String, String)> {
+        self.opened_sessions.reconnecting_disk_keys()
     }
 
     pub fn insert_draft(&mut self, draft: NetworkCreateDraft) {

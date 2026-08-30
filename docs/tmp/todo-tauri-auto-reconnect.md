@@ -105,8 +105,8 @@
 ### 2.4 当前前端卡片模型
 
 - `DiskStatus` 目前只有 `unmounted | mounted | invalid`。
-- `HomeDiskListItem` 当前包含 `autoMount`、`cacheBusy`、`status`、`online`、`targetId` 等字段，但没有 `reconnecting` 字段。
-- `DiskCard.vue` 的右上角 `.disk-card__badges` 当前依次渲染 `自动挂载`、`缓存中` 和主状态 badge。
+- `HomeDiskListItem` 当前包含 `autoMount`、`cacheBusy`、`status`、`online`、`targetId` 和 `reconnecting` 字段。
+- `DiskCard.vue` 的右上角 `.disk-card__badges` 当前依次渲染 `重连中`、`自动挂载`、`缓存中` 和主状态 badge。
 - `.disk-card__badges` 当前位于卡片右上角，使用现有的间距、颜色和 badge 样式；“重连中”应沿用这套 UI 结构，不新增独立浮层或第四种主状态。
 - `online === false` 不能直接等价推导为“重连中”，因为离线可能代表终态失效、未建立 session 或用户主动关闭。
 
@@ -168,16 +168,6 @@
 - `backend_id` 变化本身不判错；`remote_disk_id` 用于识别逻辑盘，不能把恢复后的自身 backend 当成重复盘。
 - 元数据校验失败进入 invalid，并记录可供 UI 展示的明确原因；不能继续用旧 metadata 强行恢复读写。
 - `reconnecting` 只存在于 live runtime 或前端展示 DTO，不写入磁盘配置，不参与自动挂载配置统计。
-
-### 3.6 增加前端“重连中” badge
-
-- 在后端返回的主页磁盘快照中增加 `reconnecting` 展示字段，或通过唯一状态映射接口提供该字段。
-- 非网络盘固定为 `false`；网络盘是否重连中必须由后端运行态提供，前端不得仅凭 `online` 或主状态猜测。
-- 在 `DiskCard.vue` 的现有 badge 区最前面增加“重连中”，保持现有右上角定位和 gap 规则。
-- 增加对应的样式类，颜色应表达临时恢复状态并与自动挂载、缓存中、主状态区分；不引入新的卡片主状态颜色体系。
-- 重连中期间主状态标签保持三态语义，不能显示成“重连中”替代“已挂载/未挂载”。
-- 重新打开窗口或收到新的后端快照时，badge 必须反映实际 runtime 状态，不能依赖上一次前端本地缓存。
-- 检查卡片操作按钮：重连期间的挂载、拔出、删除、编辑哪些允许、哪些禁用，必须由后端生命周期语义统一决定，前端只展示后端返回结果。
 
 ### 3.7 补齐自动化测试和生命周期竞态测试
 
@@ -462,4 +452,3 @@ pve-2500k-scnc-vm_win10 上的本地 whole server
 - 用户关闭、拔出、删除和退出能够打断重连及挂起 I/O，不发生死锁、无限等待或取消后复活。
 - 认证失败、协议终态和 metadata 不一致仍能进入无效状态，并且不会无限重试。
 - 自动化测试、PVE 本地 whole server 验证和 Linux 公网服务端验证结果均已归档，构建产物和回传截图经过 SHA-256 校验。
-
