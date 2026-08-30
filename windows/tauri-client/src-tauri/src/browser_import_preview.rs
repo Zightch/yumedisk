@@ -377,7 +377,11 @@ fn prepare_preview_session(
 
     let connection = gateway_ops::acquire_connection(&state.network_client, &server_url)
         .map_err(|_| "连接失败".to_string())?;
-    let auth = match gateway_ops::authenticate(Arc::clone(&connection), &task.claim_code) {
+    let auth = match gateway_ops::authenticate(
+        &state.network_client,
+        Arc::clone(&connection),
+        &task.claim_code,
+    ) {
         Ok(auth) => auth,
         Err(_) => {
             cleanup_connection_if_idle(&state, &task.server_url);
@@ -386,8 +390,10 @@ fn prepare_preview_session(
     };
     let remote_disk_id = auth.disk_id().to_string();
     let session = match gateway_ops::open_session(
+        &state.network_client,
         Arc::clone(&connection),
         &auth,
+        &task.claim_code,
         NetworkRuntimeConfig {
             compression_enabled: false,
         },
@@ -398,14 +404,7 @@ fn prepare_preview_session(
             return Err("会话打开失败".to_string());
         }
     };
-    let metadata =
-        match gateway_ops::describe_session(Arc::clone(&connection), session.session_id()) {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                cleanup_prepared_preview_session(&state, &task.server_url, &session);
-                return Err("元数据获取失败".to_string());
-            }
-        };
+    let (session, metadata) = session;
 
     Ok((remote_disk_id, session, metadata))
 }

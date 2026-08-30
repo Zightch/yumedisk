@@ -12,9 +12,7 @@ use super::types::NetworkRescanTask;
 use crate::network::NETWORK_AUTH_FAILED_REASON;
 use crate::network::NETWORK_AUTH_MISMATCH_REASON;
 use crate::network::NETWORK_CONNECTION_UNAVAILABLE_REASON;
-use crate::network::NETWORK_METADATA_FAILED_REASON;
 use crate::network::NETWORK_OPEN_FAILED_REASON;
-use crate::network::cleanup;
 use crate::network::gateway_ops;
 use crate::network::lock_network_client;
 use crate::state::network_client::NetworkClientState;
@@ -106,7 +104,11 @@ pub(super) fn collect_task_observation_for_server(
         }
     };
 
-    let auth = match gateway_ops::authenticate(connection.clone(), &task.auth_material) {
+    let auth = match gateway_ops::authenticate(
+        network_client_mutex,
+        connection.clone(),
+        &task.auth_material,
+    ) {
         Ok(auth) => auth,
         Err(error) => {
             return failed_task(
@@ -129,8 +131,10 @@ pub(super) fn collect_task_observation_for_server(
     }
 
     let session = match gateway_ops::open_session(
+        network_client_mutex,
         connection.clone(),
         &auth,
+        &task.auth_material,
         NetworkRuntimeConfig {
             compression_enabled: task.compression_enabled,
         },
@@ -146,20 +150,7 @@ pub(super) fn collect_task_observation_for_server(
         }
     };
 
-    let metadata = match gateway_ops::describe_session(connection, session.session_id()) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            let _ = cleanup::close_session_for_cleanup(&session);
-            let mut network_client = lock_network_client(network_client_mutex);
-            network_client.release_connection_after_session_close(&task.server_url);
-            return failed_task(
-                task,
-                NETWORK_METADATA_FAILED_REASON,
-                stale_opened_session,
-                is_server_connection_failure(&error),
-            );
-        }
-    };
+    let (session, metadata) = session;
 
     TaskObservationResult {
         observation: NetworkRescanObservation::Candidate(NetworkRescanCandidate {

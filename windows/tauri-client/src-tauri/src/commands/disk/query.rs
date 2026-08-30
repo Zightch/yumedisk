@@ -25,7 +25,11 @@ pub(super) fn query_home_disk_list(state: &ClientState) -> QueryHomeDiskListResp
             .lock()
             .expect("disk catalog mutex should not be poisoned");
         if state.is_runtime_rescan_running() {
-            disk_service::query_home_disk_list(&state.backend, disk_catalog.runtime_store())
+            runtime_disk::query_home_disk_list_without_sync(
+                &state.backend,
+                disk_catalog.runtime_store(),
+                &state.network_client,
+            )
         } else {
             runtime_disk::query_home_disk_list(
                 &state.backend,

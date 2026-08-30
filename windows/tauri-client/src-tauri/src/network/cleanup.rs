@@ -44,7 +44,7 @@ pub fn remove_draft_sessions_by_session_id(
     removed
 }
 
-pub fn remove_all_draft_sessions_for_server(
+pub fn remove_non_reconnectable_draft_sessions_for_server(
     network_client: &mut NetworkClientState,
     server_url: &str,
 ) -> Vec<DiskSession> {
@@ -57,8 +57,16 @@ pub fn remove_all_draft_sessions_for_server(
         } else {
             BTreeMap::new()
         };
+        let mut retained_items = BTreeMap::new();
         for item in items.into_values() {
-            removed.push(item.session);
+            if item.session.runtime().is_none() || item.session.is_terminal() {
+                removed.push(item.session);
+            } else {
+                retained_items.insert(item.key.remote_disk_id.clone(), item);
+            }
+        }
+        if let Some(draft) = network_client.draft_mut(&draft_id) {
+            draft.items = retained_items;
         }
     }
 

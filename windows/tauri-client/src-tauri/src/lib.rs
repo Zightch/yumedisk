@@ -12,6 +12,7 @@ mod state;
 mod workflow;
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::thread;
 use std::time::Duration;
 
@@ -89,6 +90,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 fn spawn_runtime_event_watcher(app: AppHandle) {
     thread::spawn(move || {
         let mut previous_cache_busy_by_target = BTreeMap::new();
+        let mut previous_reconnecting_servers = BTreeSet::new();
         loop {
             thread::sleep(RUNTIME_EVENT_POLL_INTERVAL);
 
@@ -139,8 +141,18 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
                 .collect::<BTreeMap<_, _>>();
             let cache_busy_changed = current_cache_busy_by_target != previous_cache_busy_by_target;
             previous_cache_busy_by_target = current_cache_busy_by_target;
+            let current_reconnecting_servers = {
+                let network_client = state
+                    .network_client
+                    .lock()
+                    .expect("network client mutex should not be poisoned");
+                network_client.reconnecting_server_urls()
+            };
+            let reconnecting_changed =
+                current_reconnecting_servers != previous_reconnecting_servers;
+            previous_reconnecting_servers = current_reconnecting_servers;
 
-            if changed || cache_busy_changed {
+            if changed || cache_busy_changed || reconnecting_changed {
                 let _ = app.emit(runtime_rescan::RUNTIME_DISKS_CHANGED_EVENT, ());
             }
             if let Some(app_session_event) = app_session_event {

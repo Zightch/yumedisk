@@ -4,11 +4,13 @@ mod opened_sessions;
 mod pending_events;
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::hash::Hash;
 use std::sync::Arc;
 
 use network_core::client::DiskSession;
 use network_core::client::GatewayConnection;
+use network_core::client::GatewayRuntime;
 use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
 use network_core::config::ServerUrl;
@@ -110,6 +112,14 @@ impl NetworkClientState {
         self.opened_sessions.keys_for_server(server_url)
     }
 
+    pub fn is_reconnecting_for_server(&self, server_url: &str) -> bool {
+        self.opened_sessions.is_reconnecting_for_server(server_url)
+    }
+
+    pub fn reconnecting_server_urls(&self) -> BTreeSet<String> {
+        self.opened_sessions.reconnecting_server_urls()
+    }
+
     pub fn insert_draft(&mut self, draft: NetworkCreateDraft) {
         self.drafts.insert(draft);
     }
@@ -157,6 +167,15 @@ impl NetworkClientState {
 
     pub fn cleanup_connection_if_idle(&mut self, server_url: &str) {
         self.connection_pool.cleanup_connection_if_idle(server_url);
+    }
+
+    pub fn runtime_for_connection(
+        &self,
+        server_url: &str,
+        connection: &Arc<GatewayConnection>,
+    ) -> Option<GatewayRuntime> {
+        self.connection_pool
+            .runtime_for_connection(server_url, connection)
     }
 
     #[cfg(test)]

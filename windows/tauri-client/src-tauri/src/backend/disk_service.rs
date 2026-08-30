@@ -35,6 +35,7 @@ pub struct HomeDiskListItemSnapshot {
     pub status: DiskRuntimeStatus,
     pub invalid_reason: Option<String>,
     pub online: bool,
+    pub reconnecting: bool,
     pub target_id: Option<u32>,
     pub lifecycle_text: String,
     pub media: DiskMediaConfig,
@@ -771,6 +772,7 @@ fn map_home_disk_list_item_snapshot(
         online: runtime_snapshot
             .map(|snapshot| snapshot.online)
             .unwrap_or(false),
+        reconnecting: false,
         target_id,
         lifecycle_text: runtime_snapshot
             .map(|snapshot| snapshot.lifecycle_text.clone())

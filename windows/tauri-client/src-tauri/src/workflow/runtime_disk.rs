@@ -17,7 +17,25 @@ pub fn query_home_disk_list(
     network_client_mutex: &Mutex<NetworkClientState>,
 ) -> disk_service::HomeDiskListSnapshot {
     network_runtime::sync_runtime_state(backend, runtime_store, network_client_mutex);
-    disk_service::query_home_disk_list(backend, runtime_store)
+    query_home_disk_list_without_sync(backend, runtime_store, network_client_mutex)
+}
+
+pub fn query_home_disk_list_without_sync(
+    backend: &BackendContext,
+    runtime_store: &DiskRuntimeStore,
+    network_client_mutex: &Mutex<NetworkClientState>,
+) -> disk_service::HomeDiskListSnapshot {
+    let mut snapshot = disk_service::query_home_disk_list(backend, runtime_store);
+    let network_client = network_client_mutex
+        .lock()
+        .expect("network client mutex should not be poisoned");
+    for disk in &mut snapshot.disks {
+        let Some(server_url) = disk.media.server_url() else {
+            continue;
+        };
+        disk.reconnecting = network_client.is_reconnecting_for_server(server_url);
+    }
+    snapshot
 }
 
 pub fn rescan_local_runtime_disks(

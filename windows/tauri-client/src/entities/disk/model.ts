@@ -35,6 +35,7 @@ export interface HomeDiskListItem {
   status: DiskStatus;
   invalidReason: string | null;
   online: boolean;
+  reconnecting: boolean;
   targetId: number | null;
   lifecycleText: string;
   media: HomeDiskMedia;

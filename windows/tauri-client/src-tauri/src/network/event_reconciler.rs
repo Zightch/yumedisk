@@ -93,12 +93,20 @@ where
                 false
             }
             NetworkClientEvent::ConnectionLost { server_url } => {
-                let opened_session_keys = {
+                let terminal_session_keys = {
                     let network_client = lock_network_client(network_client_mutex);
-                    network_client.opened_session_keys_for_server(&server_url)
+                    network_client
+                        .opened_session_keys_for_server(&server_url)
+                        .into_iter()
+                        .filter(|key| {
+                            network_client.opened_session(key).is_some_and(|opened| {
+                                opened.session.runtime().is_none() || opened.session.is_terminal()
+                            })
+                        })
+                        .collect::<Vec<_>>()
                 };
 
-                for key in opened_session_keys {
+                for key in terminal_session_keys {
                     cleanup::invalidate_runtime_by_key(
                         backend,
                         runtime_store,
@@ -110,7 +118,10 @@ where
 
                 let draft_sessions = {
                     let mut network_client = lock_network_client(network_client_mutex);
-                    cleanup::remove_all_draft_sessions_for_server(&mut network_client, &server_url)
+                    cleanup::remove_non_reconnectable_draft_sessions_for_server(
+                        &mut network_client,
+                        &server_url,
+                    )
                 };
                 for session in draft_sessions {
                     let _ = cleanup::close_session_for_cleanup(&session);

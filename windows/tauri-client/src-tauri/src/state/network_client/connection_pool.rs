@@ -6,6 +6,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use network_core::client::GatewayConnection;
+use network_core::client::GatewayRuntime;
 use network_core::client::NetworkClientError;
 use network_core::config::ServerUrl;
 
@@ -21,8 +22,14 @@ pub struct ConnectionPool {
 #[derive(Debug)]
 enum ConnectionEntryState {
     Empty,
-    Connecting,
-    Ready(Arc<GatewayConnection>),
+    Connecting(ConnectionBinding),
+    Ready(ConnectionBinding),
+}
+
+#[derive(Debug, Clone)]
+struct ConnectionBinding {
+    connection: Arc<GatewayConnection>,
+    runtime: GatewayRuntime,
 }
 
 #[derive(Debug)]
@@ -40,25 +47,31 @@ pub(crate) enum ConnectionAcquireAction {
 
 #[derive(Debug)]
 pub(crate) struct ConnectionConnectAction {
-    connection: Arc<GatewayConnection>,
+    binding: ConnectionBinding,
     entry: Arc<ConnectionEntry>,
 }
 
 #[derive(Debug)]
 pub(crate) struct ConnectionWaitAction {
     entry: Arc<ConnectionEntry>,
+    runtime: Option<GatewayRuntime>,
 }
 
 impl ConnectionConnectAction {
     pub(crate) fn connect(self) -> Result<Arc<GatewayConnection>, NetworkClientError> {
-        let result = self.connection.connect();
-        self.entry
-            .finish_connect(Arc::clone(&self.connection), result)
+        let result = self.binding.connection.connect();
+        self.entry.finish_connect(self.binding, result)
     }
 }
 
 impl ConnectionWaitAction {
     pub(crate) fn wait(self) -> Option<Arc<GatewayConnection>> {
+        if let Some(runtime) = self.runtime {
+            let connection = runtime.wait_for_connection(CONNECTION_ACQUIRE_WAIT_TIMEOUT)?;
+            self.entry
+                .promote_runtime_connection(runtime, Arc::clone(&connection));
+            return Some(connection);
+        }
         self.entry.wait_until_ready(CONNECTION_ACQUIRE_WAIT_TIMEOUT)
     }
 }
@@ -83,31 +96,51 @@ impl ConnectionEntry {
 
         loop {
             match &*state {
-                ConnectionEntryState::Ready(connection) if connection.is_connected() => {
-                    return ConnectionAcquireAction::Ready(Arc::clone(connection));
+                ConnectionEntryState::Ready(binding) if binding.connection.is_connected() => {
+                    return ConnectionAcquireAction::Ready(Arc::clone(&binding.connection));
                 }
-                ConnectionEntryState::Ready(_) => {
+                ConnectionEntryState::Ready(binding) => {
+                    if let Some(connection) = binding.runtime.connection() {
+                        let promoted = ConnectionBinding {
+                            connection: Arc::clone(&connection),
+                            runtime: binding.runtime.clone(),
+                        };
+                        *state = ConnectionEntryState::Ready(promoted);
+                        return ConnectionAcquireAction::Ready(connection);
+                    }
+                    if binding.runtime.is_recovering() {
+                        return ConnectionAcquireAction::Wait(ConnectionWaitAction {
+                            entry: Arc::clone(self),
+                            runtime: Some(binding.runtime.clone()),
+                        });
+                    }
                     *state = ConnectionEntryState::Empty;
                 }
-                ConnectionEntryState::Connecting => {
+                ConnectionEntryState::Connecting(_) => {
                     return ConnectionAcquireAction::Wait(ConnectionWaitAction {
                         entry: Arc::clone(self),
+                        runtime: None,
                     });
                 }
                 ConnectionEntryState::Empty => {
                     let connection = GatewayConnection::new(server_url.clone());
-                    connection.set_session_notice_handler(Some(
+                    let runtime = GatewayRuntime::new(Arc::clone(&connection));
+                    runtime.set_session_notice_handler(Some(
                         signals.session_notice_handler(server_url.as_str()),
                     ));
-                    connection.set_session_data_changed_handler(Some(
+                    runtime.set_session_data_changed_handler(Some(
                         signals.session_data_changed_handler(server_url.as_str()),
                     ));
-                    connection.set_disconnect_handler(Some(
+                    runtime.set_disconnect_handler(Some(
                         signals.disconnect_handler(server_url.as_str()),
                     ));
-                    *state = ConnectionEntryState::Connecting;
-                    return ConnectionAcquireAction::Connect(ConnectionConnectAction {
+                    let binding = ConnectionBinding {
                         connection,
+                        runtime,
+                    };
+                    *state = ConnectionEntryState::Connecting(binding.clone());
+                    return ConnectionAcquireAction::Connect(ConnectionConnectAction {
+                        binding,
                         entry: Arc::clone(self),
                     });
                 }
@@ -117,7 +150,7 @@ impl ConnectionEntry {
 
     fn finish_connect(
         &self,
-        connection: Arc<GatewayConnection>,
+        binding: ConnectionBinding,
         result: Result<(), NetworkClientError>,
     ) -> Result<Arc<GatewayConnection>, NetworkClientError> {
         let mut state = self
@@ -127,9 +160,9 @@ impl ConnectionEntry {
 
         match result {
             Ok(()) => {
-                *state = ConnectionEntryState::Ready(Arc::clone(&connection));
+                *state = ConnectionEntryState::Ready(binding.clone());
                 self.state_changed.notify_all();
-                Ok(connection)
+                Ok(binding.connection)
             }
             Err(error) => {
                 *state = ConnectionEntryState::Empty;
@@ -148,17 +181,20 @@ impl ConnectionEntry {
 
         loop {
             match &*state {
-                ConnectionEntryState::Ready(connection) if connection.is_connected() => {
-                    return Some(Arc::clone(connection));
+                ConnectionEntryState::Ready(binding) if binding.connection.is_connected() => {
+                    return Some(Arc::clone(&binding.connection));
                 }
-                ConnectionEntryState::Ready(_) => {
+                ConnectionEntryState::Ready(binding) => {
+                    if let Some(connection) = binding.runtime.connection() {
+                        return Some(connection);
+                    }
                     *state = ConnectionEntryState::Empty;
                     return None;
                 }
                 ConnectionEntryState::Empty => {
                     return None;
                 }
-                ConnectionEntryState::Connecting => {
+                ConnectionEntryState::Connecting(_) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         return None;
@@ -183,9 +219,9 @@ impl ConnectionEntry {
                 .lock()
                 .expect("connection entry state should not be poisoned");
             match &*state {
-                ConnectionEntryState::Ready(connection) => Arc::clone(connection),
+                ConnectionEntryState::Ready(binding) => Arc::clone(&binding.connection),
                 ConnectionEntryState::Empty => return true,
-                ConnectionEntryState::Connecting => return false,
+                ConnectionEntryState::Connecting(_) => return false,
             }
         };
 
@@ -203,9 +239,9 @@ impl ConnectionEntry {
                 .lock()
                 .expect("connection entry state should not be poisoned");
             match &*state {
-                ConnectionEntryState::Ready(connection) => Arc::clone(connection),
+                ConnectionEntryState::Ready(binding) => Arc::clone(&binding.connection),
                 ConnectionEntryState::Empty => return true,
-                ConnectionEntryState::Connecting => return false,
+                ConnectionEntryState::Connecting(_) => return false,
             }
         };
 
@@ -223,14 +259,36 @@ impl ConnectionEntry {
             .expect("connection entry state should not be poisoned");
 
         match &*state {
-            ConnectionEntryState::Ready(connection)
-                if Arc::ptr_eq(connection, expected_connection) && !connection.is_connected() =>
+            ConnectionEntryState::Ready(binding)
+                if Arc::ptr_eq(&binding.connection, expected_connection)
+                    && !binding.connection.is_connected()
+                    && !binding.runtime.has_auto_reconnect_sessions() =>
             {
                 *state = ConnectionEntryState::Empty;
                 true
             }
             ConnectionEntryState::Empty => true,
             _ => false,
+        }
+    }
+
+    fn promote_runtime_connection(
+        &self,
+        runtime: GatewayRuntime,
+        connection: Arc<GatewayConnection>,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("connection entry state should not be poisoned");
+        if let ConnectionEntryState::Ready(binding) = &*state
+            && binding.runtime.same_instance(&runtime)
+        {
+            *state = ConnectionEntryState::Ready(ConnectionBinding {
+                connection,
+                runtime,
+            });
+            self.state_changed.notify_all();
         }
     }
 }
@@ -275,6 +333,28 @@ impl ConnectionPool {
 
         if should_remove {
             self.entries.remove(server_url);
+        }
+    }
+
+    pub fn runtime_for_connection(
+        &self,
+        server_url: &str,
+        expected_connection: &Arc<GatewayConnection>,
+    ) -> Option<GatewayRuntime> {
+        let entry = self.entries.get(server_url)?;
+        let state = entry
+            .state
+            .lock()
+            .expect("connection entry state should not be poisoned");
+        match &*state {
+            ConnectionEntryState::Connecting(binding) | ConnectionEntryState::Ready(binding)
+                if Arc::ptr_eq(&binding.connection, expected_connection) =>
+            {
+                Some(binding.runtime.clone())
+            }
+            ConnectionEntryState::Empty
+            | ConnectionEntryState::Connecting(_)
+            | ConnectionEntryState::Ready(_) => None,
         }
     }
 }

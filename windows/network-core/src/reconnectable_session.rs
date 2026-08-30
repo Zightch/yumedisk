@@ -146,6 +146,36 @@ impl GatewayRuntime {
         })
     }
 
+    pub fn wait_for_connection(&self, timeout: Duration) -> Option<Arc<GatewayConnection>> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.inner.state.lock().expect("gateway runtime poisoned");
+
+        loop {
+            if state.closing || state.phase == RECONNECT_STATE_TERMINAL {
+                return None;
+            }
+            if let Some(binding) = state.current.as_ref()
+                && binding.connection.is_connected()
+            {
+                return Some(Arc::clone(&binding.connection));
+            }
+
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next_state, wait_result) = self
+                .inner
+                .wake
+                .wait_timeout(state, remaining)
+                .expect("gateway runtime poisoned");
+            if wait_result.timed_out() {
+                return None;
+            }
+            state = next_state;
+        }
+    }
+
     pub fn has_auto_reconnect_sessions(&self) -> bool {
         self.session_list()
             .into_iter()

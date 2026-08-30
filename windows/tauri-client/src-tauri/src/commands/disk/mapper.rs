@@ -84,6 +84,7 @@ fn map_home_disk_list_item_dto(
         },
         invalid_reason: snapshot.invalid_reason,
         online: snapshot.online,
+        reconnecting: snapshot.reconnecting,
         target_id: snapshot.target_id,
         lifecycle_text: snapshot.lifecycle_text,
         media: map_home_disk_media_dto(snapshot.media),

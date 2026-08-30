@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use super::NetworkDiskKey;
@@ -40,6 +41,29 @@ impl OpenedSessionTable {
             .keys()
             .filter(|key| key.server_url == server_url)
             .cloned()
+            .collect()
+    }
+
+    pub fn is_reconnecting_for_server(&self, server_url: &str) -> bool {
+        self.entries.iter().any(|(key, opened)| {
+            key.server_url == server_url
+                && opened
+                    .session
+                    .runtime()
+                    .is_some_and(|runtime| runtime.is_recovering())
+        })
+    }
+
+    pub fn reconnecting_server_urls(&self) -> BTreeSet<String> {
+        self.entries
+            .iter()
+            .filter_map(|(key, opened)| {
+                opened
+                    .session
+                    .runtime()
+                    .is_some_and(|runtime| runtime.is_recovering())
+                    .then(|| key.server_url.clone())
+            })
             .collect()
     }
 }

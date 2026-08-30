@@ -25,6 +25,9 @@ const summaryText = computed(() => formatDiskSummaryText(props.disk));
 const isMounted = computed(() => props.disk.status === "mounted");
 const isInvalid = computed(() => props.disk.status === "invalid");
 const showCacheBusy = computed(() => props.disk.media.kind === "network" && props.disk.cacheBusy);
+const showReconnecting = computed(
+  () => props.disk.media.kind === "network" && props.disk.reconnecting,
+);
 const avatarText = computed(() => {
   if (props.disk.media.kind === "memory") {
     return "M";
@@ -106,6 +109,10 @@ function handleDelete(): void {
 <template>
   <article class="disk-card" :class="{ 'is-mounted': isMounted }">
     <div class="disk-card__badges">
+      <span v-if="showReconnecting" class="disk-card__status disk-card__status--reconnecting">
+        重连中
+      </span>
+
       <span v-if="disk.autoMount" class="disk-card__status disk-card__status--auto">
         自动挂载
       </span>

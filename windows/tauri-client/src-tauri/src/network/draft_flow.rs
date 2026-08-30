@@ -106,8 +106,12 @@ pub fn add_network_draft_item(
         (draft.server_url.clone(), Arc::clone(&draft.connection))
     };
 
-    let auth = gateway_ops::authenticate(Arc::clone(&connection), &request.claim_code)
-        .map_err(map_auth_error)?;
+    let auth = gateway_ops::authenticate(
+        network_client_mutex,
+        Arc::clone(&connection),
+        &request.claim_code,
+    )
+    .map_err(map_auth_error)?;
     let key = NetworkDiskKey::new(server_url.clone(), auth.disk_id().to_string());
 
     {
@@ -121,23 +125,16 @@ pub fn add_network_draft_item(
     }
 
     let session = gateway_ops::open_session(
+        network_client_mutex,
         Arc::clone(&connection),
         &auth,
+        &request.claim_code,
         NetworkRuntimeConfig {
             compression_enabled: false,
         },
     )
     .map_err(map_open_error)?;
-    let metadata =
-        match gateway_ops::describe_session(Arc::clone(&connection), session.session_id()) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                let _ = cleanup::close_session_for_cleanup(&session);
-                let mut network_client = lock_network_client(network_client_mutex);
-                network_client.release_connection_after_session_close(&server_url);
-                return Err(map_metadata_error(error));
-            }
-        };
+    let (session, metadata) = session;
     {
         let network_client = lock_network_client(network_client_mutex);
         if let Err(error) = uniqueness::ensure_unique_network_backend(
@@ -325,14 +322,6 @@ fn map_open_error(error: NetworkClientError) -> ApiError {
     ApiError::new(
         "network-session-open-failed",
         "会话打开失败",
-        Some(error.to_string()),
-    )
-}
-
-fn map_metadata_error(error: NetworkClientError) -> ApiError {
-    ApiError::new(
-        "network-metadata-failed",
-        "元数据获取失败",
         Some(error.to_string()),
     )
 }
