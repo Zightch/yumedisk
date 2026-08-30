@@ -112,8 +112,9 @@ impl NetworkClientState {
         self.opened_sessions.keys_for_server(server_url)
     }
 
-    pub fn is_reconnecting_for_server(&self, server_url: &str) -> bool {
-        self.opened_sessions.is_reconnecting_for_server(server_url)
+    pub fn is_reconnecting_for_disk(&self, server_url: &str, remote_disk_id: &str) -> bool {
+        self.opened_sessions
+            .is_reconnecting_for_disk(server_url, remote_disk_id)
     }
 
     pub fn reconnecting_server_urls(&self) -> BTreeSet<String> {
@@ -169,6 +170,22 @@ impl NetworkClientState {
         self.connection_pool.cleanup_connection_if_idle(server_url);
     }
 
+    pub fn shutdown(&mut self) {
+        let opened_sessions = std::mem::take(&mut self.opened_sessions);
+        let drafts = std::mem::take(&mut self.drafts);
+
+        for opened_session in opened_sessions.drain() {
+            let _ = opened_session.session.close();
+        }
+        for draft in drafts.drain() {
+            for item in draft.items.into_values() {
+                let _ = item.session.close();
+            }
+            let _ = draft.connection.close();
+        }
+        self.connection_pool.shutdown();
+    }
+
     pub fn runtime_for_connection(
         &self,
         server_url: &str,
@@ -205,7 +222,17 @@ impl NetworkCreateDraft {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use network_core::client::DiskSession;
+    use network_core::client::SessionMetadata;
+    use network_core::test_support::stage_connection;
+
     use super::NetworkClientState;
+    use super::NetworkCreateDraft;
+    use super::NetworkDiskKey;
+    use super::NetworkDraftItem;
+    use super::OpenedNetworkDiskSession;
 
     #[test]
     fn media_invalidations_drain_once_and_deduplicate() {
@@ -223,5 +250,66 @@ mod tests {
             vec!["disk-1".to_string(), "disk-2".to_string()]
         );
         assert!(network_client.drain_media_invalidations().is_empty());
+    }
+
+    #[test]
+    fn shutdown_closes_opened_and_draft_sessions() {
+        let opened_connection = stage_connection("zydn://127.0.0.1:9101", 71);
+        let opened_session = DiskSession::new(
+            Arc::clone(&opened_connection),
+            71,
+            network_core::config::NetworkRuntimeConfigHandle::default(),
+        )
+        .expect("opened session should build");
+        let opened_session_handle = opened_session.clone();
+
+        let draft_connection = stage_connection("zydn://127.0.0.1:9102", 72);
+        let draft_session = DiskSession::new(
+            Arc::clone(&draft_connection),
+            72,
+            network_core::config::NetworkRuntimeConfigHandle::default(),
+        )
+        .expect("draft session should build");
+        let draft_session_handle = draft_session.clone();
+
+        let mut draft = NetworkCreateDraft::new(
+            "draft-1".to_string(),
+            "zydn://127.0.0.1:9102".to_string(),
+            draft_connection,
+        );
+        draft.insert_item(NetworkDraftItem {
+            key: NetworkDiskKey::new("zydn://127.0.0.1:9102", "A1b2C3d4E5f6G7h8"),
+            disk_name: "draft-disk".to_string(),
+            auth_material: "claim".to_string(),
+            session: draft_session,
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [0; 16],
+            },
+        });
+
+        let mut network_client = NetworkClientState::default();
+        network_client.insert_opened_session(OpenedNetworkDiskSession {
+            key: NetworkDiskKey::new("zydn://127.0.0.1:9101", "Z9y8X7w6V5u4T3s2"),
+            session: opened_session,
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [0; 16],
+            },
+        });
+        network_client.insert_draft(draft);
+
+        network_client.shutdown();
+
+        assert!(opened_session_handle.ensure_usable().is_err());
+        assert!(draft_session_handle.ensure_usable().is_err());
+        assert!(
+            network_client
+                .opened_session_keys_for_server("zydn://127.0.0.1:9101")
+                .is_empty()
+        );
+        assert!(network_client.draft("draft-1").is_none());
     }
 }

@@ -22,6 +22,10 @@ impl OpenedSessionTable {
         self.entries.remove(key)
     }
 
+    pub fn drain(self) -> impl Iterator<Item = OpenedNetworkDiskSession> {
+        self.entries.into_values()
+    }
+
     pub fn find_key_by_session_id(
         &self,
         server_url: &str,
@@ -44,14 +48,11 @@ impl OpenedSessionTable {
             .collect()
     }
 
-    pub fn is_reconnecting_for_server(&self, server_url: &str) -> bool {
-        self.entries.iter().any(|(key, opened)| {
-            key.server_url == server_url
-                && opened
-                    .session
-                    .runtime()
-                    .is_some_and(|runtime| runtime.is_recovering())
-        })
+    pub fn is_reconnecting_for_disk(&self, server_url: &str, remote_disk_id: &str) -> bool {
+        let key = NetworkDiskKey::new(server_url, remote_disk_id);
+        self.entries
+            .get(&key)
+            .is_some_and(|opened| opened.session.is_reconnecting())
     }
 
     pub fn reconnecting_server_urls(&self) -> BTreeSet<String> {
@@ -60,8 +61,7 @@ impl OpenedSessionTable {
             .filter_map(|(key, opened)| {
                 opened
                     .session
-                    .runtime()
-                    .is_some_and(|runtime| runtime.is_recovering())
+                    .is_reconnecting()
                     .then(|| key.server_url.clone())
             })
             .collect()

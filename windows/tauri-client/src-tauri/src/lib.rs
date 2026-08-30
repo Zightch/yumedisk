@@ -276,8 +276,12 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_app, event| {
+        .run(|app, event| {
             if let RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<state::client_state::ClientState>() {
+                    state.mark_exiting();
+                    state.shutdown_network();
+                }
                 #[cfg(target_os = "windows")]
                 if let Err(error) = diagnostics::shutdown() {
                     eprintln!("{error}");

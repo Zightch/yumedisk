@@ -55,7 +55,9 @@ pub(super) fn collect_task_observation_for_server(
     };
 
     if let Some(opened_session) = existing_opened_session.clone() {
-        if opened_session.session.ensure_usable().is_ok() {
+        if opened_session.session.is_reconnecting()
+            || opened_session.session.ensure_usable().is_ok()
+        {
             return TaskObservationResult {
                 observation: NetworkRescanObservation::Candidate(NetworkRescanCandidate {
                     task,
@@ -68,8 +70,9 @@ pub(super) fn collect_task_observation_for_server(
         }
     }
 
-    let stale_opened_session =
-        existing_opened_session.filter(|session| session.session.ensure_usable().is_err());
+    let stale_opened_session = existing_opened_session.filter(|session| {
+        !session.session.is_reconnecting() && session.session.ensure_usable().is_err()
+    });
 
     let server_url = match ServerUrl::parse(&task.server_url) {
         Ok(server_url) => server_url,

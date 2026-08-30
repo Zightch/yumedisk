@@ -141,17 +141,29 @@ pub fn eject_network_disk(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
+    network_client_mutex: &Mutex<NetworkClientState>,
     allow_cache_busy: bool,
 ) -> Result<(), ApiError> {
-    let runtime = runtime_store
-        .find_runtime_mut(local_disk_id)
-        .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
-    let Some(target_id) = runtime.mounted_target_id() else {
-        return Err(ApiError::new(
-            "disk-not-mounted",
-            "磁盘当前未挂载，不能拔出",
-            Some(local_disk_id.to_string()),
-        ));
+    let (key, target_id, capacity_bytes, source_read_only) = {
+        let runtime = runtime_store
+            .find_runtime(local_disk_id)
+            .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
+        let (server_url, remote_disk_id) = runtime
+            .network_key()
+            .ok_or_else(|| ApiError::new("disk-not-network", "磁盘不是网络盘", None))?;
+        let target_id = runtime.mounted_target_id().ok_or_else(|| {
+            ApiError::new(
+                "disk-not-mounted",
+                "磁盘当前未挂载，不能拔出",
+                Some(local_disk_id.to_string()),
+            )
+        })?;
+        (
+            NetworkDiskKey::new(server_url, remote_disk_id),
+            target_id,
+            runtime.capacity_bytes(),
+            runtime.source_read_only(),
+        )
     };
 
     let cache_busy = backend
@@ -173,7 +185,11 @@ pub fn eject_network_disk(
         .ok_or_else(|| ApiError::new("eject-disk-failed", "拔出磁盘失败", Some(error_text)))?;
     drop(media);
 
-    runtime.set_network_unmounted(runtime.capacity_bytes(), runtime.source_read_only());
+    let _ = cleanup::close_opened_session_for_cleanup(network_client_mutex, &key);
+    let runtime = runtime_store
+        .find_runtime_mut(local_disk_id)
+        .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
+    runtime.set_network_unmounted(capacity_bytes, source_read_only);
     Ok(())
 }
 
@@ -199,16 +215,8 @@ pub fn prepare_deleted_network_runtime(
     }
 
     if let Some((server_url, remote_disk_id)) = removed_runtime.runtime.network_key() {
-        let key = NetworkDiskKey::new(server_url.clone(), remote_disk_id);
-        let opened_session = {
-            let mut network_client = lock_network_client(network_client_mutex);
-            let opened_session = network_client.remove_opened_session(&key);
-            network_client.release_connection_after_session_close(&server_url);
-            opened_session
-        };
-        if let Some(opened_session) = opened_session {
-            let _ = cleanup::close_session_for_cleanup(&opened_session.session);
-        }
+        let key = NetworkDiskKey::new(server_url, remote_disk_id);
+        let _ = cleanup::close_opened_session_for_cleanup(network_client_mutex, &key);
     }
 
     removed_runtime

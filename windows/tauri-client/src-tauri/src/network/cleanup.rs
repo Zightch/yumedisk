@@ -174,6 +174,22 @@ pub fn close_session_for_cleanup(session: &DiskSession) -> bool {
     }
 }
 
+pub fn close_opened_session_for_cleanup(
+    network_client_mutex: &Mutex<NetworkClientState>,
+    key: &NetworkDiskKey,
+) -> bool {
+    let session = {
+        let mut network_client = lock_network_client(network_client_mutex);
+        network_client
+            .remove_opened_session(key)
+            .map(|opened_session| opened_session.session)
+    };
+    let closed = session.as_ref().is_none_or(close_session_for_cleanup);
+    let mut network_client = lock_network_client(network_client_mutex);
+    network_client.release_connection_after_session_close(&key.server_url);
+    closed
+}
+
 fn detach_managed_disk_if_mounted(
     backend: &BackendContext,
     runtime: &mut crate::state::disk_runtime::DiskRuntime,

@@ -174,12 +174,20 @@ fn find_mounted_network_target_id(
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+    use std::time::Duration;
 
     use backend_rust::BackendContext;
+    use network_core::client::AuthCredentials;
     use network_core::client::DiskSession;
+    use network_core::client::GatewayConnection;
     use network_core::client::SessionMetadata;
+    use network_core::test_support::expect_client_hello;
     use network_core::test_support::stage_connection;
 
     use super::sync_pending_events;
@@ -197,6 +205,65 @@ mod tests {
 
     fn default_runtime_config_handle() -> network_core::config::NetworkRuntimeConfigHandle {
         network_core::config::NetworkRuntimeConfigHandle::default()
+    }
+
+    struct ConnectedReconnectHarness {
+        server_url: String,
+        connection: Arc<GatewayConnection>,
+        stop: Arc<AtomicBool>,
+        server: thread::JoinHandle<()>,
+    }
+
+    impl ConnectedReconnectHarness {
+        fn new(session_id: u64) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+            let server_url = format!(
+                "zydn://{}",
+                listener.local_addr().expect("local addr should exist")
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_for_server = Arc::clone(&stop);
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept should succeed");
+                expect_client_hello(&mut stream);
+                while !stop_for_server.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+
+            let connection = stage_connection(&server_url, session_id);
+            connection.connect().expect("connection should connect");
+            Self {
+                server_url,
+                connection,
+                stop,
+                server,
+            }
+        }
+
+        fn session(&self, session_id: u64, disk_id: &str) -> DiskSession {
+            let claim_code = format!(
+                "{disk_id}abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+            );
+            DiskSession::new_with_auto_reconnect(
+                Arc::clone(&self.connection),
+                session_id,
+                default_runtime_config_handle(),
+                AuthCredentials::from_claim_code(&claim_code).expect("claim code should parse"),
+                SessionMetadata {
+                    disk_size_bytes: 4096,
+                    read_only: false,
+                    backend_id: [1; 16],
+                },
+            )
+            .expect("reconnect session should build")
+        }
+
+        fn shutdown(self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = self.connection.close();
+            self.server.join().expect("server should join");
+        }
     }
 
     #[test]
@@ -404,6 +471,73 @@ mod tests {
     }
 
     #[test]
+    fn connection_lost_event_preserves_auto_reconnect_runtime() {
+        let backend = BackendContext::default();
+        let harness = ConnectedReconnectHarness::new(41);
+        let session = harness.session(41, "A1b2C3d4E5f6G7h8");
+        let session_for_cleanup = session.clone();
+        let key = NetworkDiskKey::new(&harness.server_url, "A1b2C3d4E5f6G7h8");
+
+        let mut network_client = NetworkClientState::default();
+        network_client.insert_opened_session(OpenedNetworkDiskSession {
+            key: key.clone(),
+            session,
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [1; 16],
+            },
+        });
+        network_client.push_test_event(NetworkClientEvent::ConnectionLost {
+            server_url: harness.server_url.clone(),
+        });
+        let network_client_mutex = Mutex::new(network_client);
+
+        let mut runtime_store = DiskRuntimeStore::default();
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            harness.server_url.clone(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+                .to_string(),
+            4096,
+            false,
+            false,
+            false,
+            0,
+            false,
+        );
+        runtime.set_mounted(7);
+        runtime_store.insert_runtime(runtime);
+
+        assert!(sync_pending_events(
+            &backend,
+            &mut runtime_store,
+            &network_client_mutex,
+        ));
+        assert_eq!(
+            runtime_store
+                .find_runtime("disk-1")
+                .expect("runtime should exist")
+                .status(),
+            &DiskRuntimeStatus::Mounted { target_id: 7 }
+        );
+        assert!(
+            network_client_mutex
+                .lock()
+                .expect("network client mutex should not be poisoned")
+                .opened_session(&key)
+                .is_some()
+        );
+        assert!(!session_for_cleanup.is_closed());
+
+        session_for_cleanup.close().expect("session should close");
+        harness.shutdown();
+    }
+
+    #[test]
     fn connection_lost_event_clears_draft_items_for_server() {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();
@@ -446,6 +580,57 @@ mod tests {
             .draft("draft-1")
             .expect("draft should still exist");
         assert!(draft.items.is_empty());
+    }
+
+    #[test]
+    fn connection_lost_event_preserves_auto_reconnect_draft_items() {
+        let backend = BackendContext::default();
+        let harness = ConnectedReconnectHarness::new(43);
+        let session = harness.session(43, "P1o2I3u4Y5t6R7e8");
+        let session_for_cleanup = session.clone();
+        let mut draft = NetworkCreateDraft::new(
+            "draft-1".to_string(),
+            harness.server_url.clone(),
+            Arc::clone(&harness.connection),
+        );
+        draft.insert_item(NetworkDraftItem {
+            key: NetworkDiskKey::new(&harness.server_url, "P1o2I3u4Y5t6R7e8"),
+            disk_name: "draft-disk".to_string(),
+            auth_material:
+                "P1o2I3u4Y5t6R7e8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+                    .to_string(),
+            session,
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [1; 16],
+            },
+        });
+
+        let mut network_client = NetworkClientState::default();
+        network_client.insert_draft(draft);
+        network_client.push_test_event(NetworkClientEvent::ConnectionLost {
+            server_url: harness.server_url.clone(),
+        });
+        let network_client_mutex = Mutex::new(network_client);
+
+        assert!(sync_pending_events(
+            &backend,
+            &mut DiskRuntimeStore::default(),
+            &network_client_mutex,
+        ));
+        let network_client = network_client_mutex
+            .lock()
+            .expect("network client mutex should not be poisoned");
+        let draft = network_client
+            .draft("draft-1")
+            .expect("draft should remain after recoverable disconnect");
+        assert_eq!(draft.items.len(), 1);
+        assert!(!session_for_cleanup.is_closed());
+        drop(network_client);
+
+        session_for_cleanup.close().expect("session should close");
+        harness.shutdown();
     }
 
     #[test]

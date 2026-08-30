@@ -121,6 +121,13 @@ impl ClientState {
         self.is_exiting.store(true, Ordering::SeqCst);
     }
 
+    pub fn shutdown_network(&self) {
+        self.network_client
+            .lock()
+            .expect("network client mutex should not be poisoned")
+            .shutdown();
+    }
+
     pub fn is_exiting(&self) -> bool {
         self.is_exiting.load(Ordering::SeqCst)
     }

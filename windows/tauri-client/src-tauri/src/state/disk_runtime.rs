@@ -39,15 +39,6 @@ pub enum DiskMediaConfig {
     },
 }
 
-impl DiskMediaConfig {
-    pub fn server_url(&self) -> Option<&str> {
-        match self {
-            Self::Network { server_url, .. } => Some(server_url.as_str()),
-            Self::Memory { .. } | Self::File { .. } => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskRuntimeSnapshot {
     pub local_disk_id: String,

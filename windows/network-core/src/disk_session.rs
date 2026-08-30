@@ -180,6 +180,12 @@ impl DiskSession {
             .is_some()
     }
 
+    pub fn is_reconnecting(&self) -> bool {
+        self.reconnect
+            .as_ref()
+            .is_some_and(|reconnect| reconnect.is_reconnecting())
+    }
+
     pub fn try_diagnostic_snapshot(&self) -> DiskSessionDiagnosticSnapshot {
         let (session_id, connection, reconnect_snapshot) = match &self.reconnect {
             Some(reconnect) => {
@@ -258,6 +264,14 @@ impl DiskSession {
     pub fn ensure_usable(&self) -> Result<(), NetworkClientError> {
         if let Some(reconnect) = &self.reconnect {
             reconnect.wait_for_binding().map(|_| ())
+        } else {
+            self.ensure_static_usable()
+        }
+    }
+
+    pub fn try_ensure_usable(&self) -> Result<(), NetworkClientError> {
+        if let Some(reconnect) = &self.reconnect {
+            reconnect.try_current_binding().map(|_| ())
         } else {
             self.ensure_static_usable()
         }

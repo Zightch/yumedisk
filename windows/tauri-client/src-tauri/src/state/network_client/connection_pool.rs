@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -36,6 +38,7 @@ struct ConnectionBinding {
 struct ConnectionEntry {
     state: Mutex<ConnectionEntryState>,
     state_changed: Condvar,
+    closing: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -81,6 +84,7 @@ impl ConnectionEntry {
         Self {
             state: Mutex::new(ConnectionEntryState::Empty),
             state_changed: Condvar::new(),
+            closing: AtomicBool::new(false),
         }
     }
 
@@ -157,6 +161,13 @@ impl ConnectionEntry {
             .state
             .lock()
             .expect("connection entry state should not be poisoned");
+
+        if self.closing.load(Ordering::Acquire) {
+            let _ = binding.connection.close();
+            *state = ConnectionEntryState::Empty;
+            self.state_changed.notify_all();
+            return Err(NetworkClientError::SessionUnavailable);
+        }
 
         match result {
             Ok(()) => {
@@ -291,6 +302,26 @@ impl ConnectionEntry {
             self.state_changed.notify_all();
         }
     }
+
+    fn shutdown(&self) {
+        self.closing.store(true, Ordering::Release);
+        let binding = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("connection entry state should not be poisoned");
+            match std::mem::replace(&mut *state, ConnectionEntryState::Empty) {
+                ConnectionEntryState::Empty => None,
+                ConnectionEntryState::Connecting(binding)
+                | ConnectionEntryState::Ready(binding) => Some(binding),
+            }
+        };
+        self.state_changed.notify_all();
+        if let Some(binding) = binding {
+            binding.runtime.close();
+            let _ = binding.connection.close();
+        }
+    }
 }
 
 impl ConnectionPool {
@@ -355,6 +386,13 @@ impl ConnectionPool {
             ConnectionEntryState::Empty
             | ConnectionEntryState::Connecting(_)
             | ConnectionEntryState::Ready(_) => None,
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        let entries = std::mem::take(&mut self.entries);
+        for entry in entries.into_values() {
+            entry.shutdown();
         }
     }
 }

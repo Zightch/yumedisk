@@ -47,6 +47,10 @@ impl DraftStore {
         self.entries.remove(draft_id)
     }
 
+    pub fn drain(self) -> impl Iterator<Item = NetworkCreateDraft> {
+        self.entries.into_values()
+    }
+
     pub fn allocate_id(&mut self) -> String {
         let draft_id = format!("draft-{}", self.next_draft_number);
         self.next_draft_number += 1;

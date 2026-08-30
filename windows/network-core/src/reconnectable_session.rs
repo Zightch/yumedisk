@@ -634,6 +634,7 @@ impl GatewayRuntime {
             .lock()
             .expect("gateway runtime sessions poisoned")
             .remove(&registration_key);
+        self.inner.wake.notify_all();
     }
 
     fn session_list(&self) -> Vec<Arc<ReconnectSession>> {
@@ -875,6 +876,24 @@ impl ReconnectSession {
         }
     }
 
+    pub(crate) fn try_current_binding(&self) -> Result<SessionBinding, NetworkClientError> {
+        let state = self.state.lock().expect("reconnect state poisoned");
+        if state.closing {
+            return Err(NetworkClientError::SessionUnavailable);
+        }
+        if let Some(error) = state.terminal_error.clone() {
+            return Err(error);
+        }
+        state
+            .current
+            .clone()
+            .filter(|binding| {
+                binding.connection.is_connected()
+                    && binding.connection.is_session_active(binding.session_id)
+            })
+            .ok_or(NetworkClientError::SessionUnavailable)
+    }
+
     pub(crate) fn current_connection(&self) -> Option<Arc<GatewayConnection>> {
         self.state
             .lock()
@@ -923,6 +942,16 @@ impl ReconnectSession {
     pub(crate) fn is_closed(&self) -> bool {
         let state = self.state.lock().expect("reconnect state poisoned");
         state.closing || state.terminal_error.is_some()
+    }
+
+    pub(crate) fn is_reconnecting(&self) -> bool {
+        let state = self.state.lock().expect("reconnect state poisoned");
+        !state.closing
+            && state.terminal_error.is_none()
+            && matches!(
+                state.phase,
+                RECONNECT_STATE_SUSPENDED | RECONNECT_STATE_RECONNECTING
+            )
     }
 
     pub(crate) fn is_terminal(&self) -> bool {

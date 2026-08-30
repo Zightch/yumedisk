@@ -5,6 +5,7 @@ use backend_rust::BackendContext;
 use crate::api_error::ApiError;
 use crate::backend::disk_service;
 use crate::network::runtime_flow;
+use crate::state::disk_runtime::DiskMediaConfig;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::disk_runtime::RemovedDiskRuntime;
 use crate::state::network_client::NetworkClientState;
@@ -30,10 +31,14 @@ pub fn query_home_disk_list_without_sync(
         .lock()
         .expect("network client mutex should not be poisoned");
     for disk in &mut snapshot.disks {
-        let Some(server_url) = disk.media.server_url() else {
-            continue;
-        };
-        disk.reconnecting = network_client.is_reconnecting_for_server(server_url);
+        if let DiskMediaConfig::Network {
+            server_url,
+            remote_disk_id,
+            ..
+        } = &disk.media
+        {
+            disk.reconnecting = network_client.is_reconnecting_for_disk(server_url, remote_disk_id);
+        }
     }
     snapshot
 }
@@ -101,6 +106,7 @@ pub fn eject_disk(
             backend,
             runtime_store,
             local_disk_id,
+            network_client_mutex,
             allow_cache_busy,
         );
     }

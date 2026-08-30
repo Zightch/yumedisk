@@ -203,8 +203,13 @@ impl Drop for NetworkMedia {
             temp_dir,
         } = path
         {
-            if session.ensure_usable().is_ok() {
-                let _ = cache.flush_and_wait(CACHE_QUIESCE_TIMEOUT);
+            let flushed = session.try_ensure_usable().is_ok()
+                && cache.flush_and_wait(CACHE_QUIESCE_TIMEOUT).is_ok();
+            if !flushed {
+                // A reconnecting session may leave cache workers waiting for a
+                // new binding. Explicitly close it before dropping the cache
+                // so those workers are woken instead of joining forever.
+                let _ = session.close();
             }
             drop(cache);
             let _ = fs::remove_dir_all(temp_dir);
