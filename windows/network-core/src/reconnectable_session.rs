@@ -439,6 +439,7 @@ impl GatewayRuntime {
                     if !state.closing && state.current.is_some() {
                         state.phase = RECONNECT_STATE_ONLINE;
                     }
+                    self.inner.wake.notify_all();
                 }
                 Err(error) if is_reconnect_retryable(&error) => {
                     let _ = connection.close();
@@ -480,6 +481,7 @@ impl GatewayRuntime {
             });
             state.phase = RECONNECT_STATE_RECONNECTING;
         }
+        self.inner.wake.notify_all();
 
         let mut pending = self.session_list();
         while !pending.is_empty() {
