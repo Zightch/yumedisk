@@ -688,6 +688,17 @@ mod tests {
         auth_id: u64,
         session_id: u64,
     ) {
+        serve_reconnect_open_with_metadata(stream, buffer, auth_id, session_id, 4096, false);
+    }
+
+    fn serve_reconnect_open_with_metadata(
+        stream: &mut std::net::TcpStream,
+        buffer: &mut [u8],
+        auth_id: u64,
+        session_id: u64,
+        disk_size_bytes: u64,
+        read_only: bool,
+    ) {
         serve_reconnect_auth(stream, buffer, auth_id);
 
         let open = read_next_request(stream, buffer, ClientOperationCode::SessionOpen);
@@ -710,8 +721,8 @@ mod tests {
             crate::network::parse_request_header(&describe).expect("parse describe");
         assert_eq!(describe_header.session_id, session_id);
         let mut describe_body = Vec::new();
-        describe_body.extend_from_slice(&4096u64.to_be_bytes());
-        describe_body.extend_from_slice(&0u16.to_be_bytes());
+        describe_body.extend_from_slice(&disk_size_bytes.to_be_bytes());
+        describe_body.extend_from_slice(&u16::from(read_only).to_be_bytes());
         describe_body.extend_from_slice(&0u16.to_be_bytes());
         describe_body.extend_from_slice(&[9u8; 16]);
         let describe_response = ProtocolHeader {
@@ -1347,6 +1358,64 @@ mod tests {
         assert_eq!(session.session_id(), 88);
         assert!(session.try_diagnostic_snapshot().reconnect_generation >= 2);
         session.close().expect("session close should succeed");
+        let _ = connection.close();
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn reconnecting_disk_session_marks_only_itself_terminal_on_metadata_mismatch() {
+        let claim_code =
+            "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener
+            .local_addr()
+            .expect("local address should be available");
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("initial connection should arrive");
+            expect_client_hello(&mut first);
+            drop(first);
+
+            let (mut stream, _) = listener.accept().expect("reconnect should arrive");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+            serve_reconnect_open_with_metadata(&mut stream, &mut buffer, 2, 88, 8192, false);
+            thread::sleep(Duration::from_millis(100));
+        });
+
+        let connection = staged_connection(&format!("zydn://{address}"), 77);
+        connection
+            .connect()
+            .expect("initial connection should succeed");
+        let session = DiskSession::new_with_auto_reconnect(
+            connection.clone(),
+            77,
+            default_runtime_config_handle(),
+            AuthCredentials::from_claim_code(claim_code).expect("credentials should parse"),
+            SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [9u8; 16],
+            },
+        )
+        .expect("reconnecting session should build");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !session.is_terminal() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "metadata mismatch should terminate the logical session"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!session.is_reconnecting());
+        assert_eq!(
+            session.ensure_usable(),
+            Err(NetworkClientError::InvalidState(
+                "reconnect_metadata_mismatch"
+            ))
+        );
+
+        session.close().expect("terminal session should close");
         let _ = connection.close();
         server.join().expect("server should join");
     }

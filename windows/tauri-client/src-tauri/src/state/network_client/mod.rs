@@ -89,6 +89,28 @@ pub struct NetworkClientState {
     pending_signals: PendingNetworkSignals,
 }
 
+#[derive(Debug)]
+pub(crate) struct NetworkClientShutdown {
+    sessions: Vec<DiskSession>,
+    draft_connections: Vec<Arc<GatewayConnection>>,
+    connections: Vec<(GatewayRuntime, Arc<GatewayConnection>)>,
+}
+
+impl NetworkClientShutdown {
+    pub(crate) fn execute(self) {
+        for session in self.sessions {
+            let _ = session.close();
+        }
+        for connection in self.draft_connections {
+            let _ = connection.close();
+        }
+        for (runtime, connection) in self.connections {
+            runtime.close();
+            let _ = connection.close();
+        }
+    }
+}
+
 impl NetworkClientState {
     pub fn begin_acquire_connection(
         &mut self,
@@ -204,20 +226,27 @@ impl NetworkClientState {
         self.connection_pool.cleanup_connection_if_idle(server_url);
     }
 
-    pub fn shutdown(&mut self) {
+    pub(crate) fn shutdown(&mut self) -> NetworkClientShutdown {
         let opened_sessions = std::mem::take(&mut self.opened_sessions);
         let drafts = std::mem::take(&mut self.drafts);
+        let mut sessions = Vec::new();
+        let mut draft_connections = Vec::new();
 
         for opened_session in opened_sessions.drain() {
-            let _ = opened_session.session.close();
+            sessions.push(opened_session.session);
         }
         for draft in drafts.drain() {
             for item in draft.items.into_values() {
-                let _ = item.session.close();
+                sessions.push(item.session);
             }
-            let _ = draft.connection.close();
+            draft_connections.push(draft.connection);
         }
-        self.connection_pool.shutdown();
+        let connections = self.connection_pool.shutdown();
+        NetworkClientShutdown {
+            sessions,
+            draft_connections,
+            connections,
+        }
     }
 
     pub fn runtime_for_connection(
@@ -335,7 +364,7 @@ mod tests {
         });
         network_client.insert_draft(draft);
 
-        network_client.shutdown();
+        network_client.shutdown().execute();
 
         assert!(opened_session_handle.ensure_usable().is_err());
         assert!(draft_session_handle.ensure_usable().is_err());

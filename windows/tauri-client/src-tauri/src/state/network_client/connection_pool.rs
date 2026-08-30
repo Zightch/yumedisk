@@ -306,7 +306,7 @@ impl ConnectionEntry {
         }
     }
 
-    fn shutdown(&self) {
+    fn begin_shutdown(&self) -> Option<(GatewayRuntime, Arc<GatewayConnection>)> {
         self.closing.store(true, Ordering::Release);
         let binding = {
             let mut state = self
@@ -320,10 +320,7 @@ impl ConnectionEntry {
             }
         };
         self.state_changed.notify_all();
-        if let Some(binding) = binding {
-            binding.runtime.close();
-            let _ = binding.connection.close();
-        }
+        binding.map(|binding| (binding.runtime, binding.connection))
     }
 }
 
@@ -392,11 +389,12 @@ impl ConnectionPool {
         }
     }
 
-    pub fn shutdown(&mut self) {
+    pub(super) fn shutdown(&mut self) -> Vec<(GatewayRuntime, Arc<GatewayConnection>)> {
         let entries = std::mem::take(&mut self.entries);
-        for entry in entries.into_values() {
-            entry.shutdown();
-        }
+        entries
+            .into_values()
+            .filter_map(|entry| entry.begin_shutdown())
+            .collect()
     }
 }
 

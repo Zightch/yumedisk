@@ -634,6 +634,101 @@ mod tests {
     }
 
     #[test]
+    fn terminal_session_event_does_not_invalidate_other_disk_on_shared_server() {
+        let backend = BackendContext::default();
+        let harness = ConnectedReconnectHarness::new(51);
+        network_core::test_support::stage_session(&harness.connection, 52);
+        let first_session = harness.session(51, "A1b2C3d4E5f6G7h8");
+        let second_session = harness.session(52, "Z9y8X7w6V5u4T3s2");
+        let first_key = NetworkDiskKey::new(&harness.server_url, "A1b2C3d4E5f6G7h8");
+        let second_key = NetworkDiskKey::new(&harness.server_url, "Z9y8X7w6V5u4T3s2");
+
+        let mut network_client = NetworkClientState::default();
+        network_client.insert_opened_session(OpenedNetworkDiskSession {
+            key: first_key.clone(),
+            session: first_session.clone(),
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [1; 16],
+            },
+        });
+        network_client.insert_opened_session(OpenedNetworkDiskSession {
+            key: second_key.clone(),
+            session: second_session.clone(),
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [2; 16],
+            },
+        });
+        network_client.push_test_event(NetworkClientEvent::SessionTerminal {
+            server_url: harness.server_url.clone(),
+            session_id: 51,
+            error: network_core::client::NetworkClientError::UnauthorizedDisk {
+                disk_id: "A1b2C3d4E5f6G7h8".to_string(),
+            },
+        });
+        let network_client_mutex = Mutex::new(network_client);
+
+        let mut runtime_store = DiskRuntimeStore::default();
+        for (local_disk_id, remote_disk_id) in [
+            ("disk-1", "A1b2C3d4E5f6G7h8"),
+            ("disk-2", "Z9y8X7w6V5u4T3s2"),
+        ] {
+            let mut runtime = DiskRuntime::new_network(
+                local_disk_id.to_string(),
+                local_disk_id.to_string(),
+                false,
+                harness.server_url.clone(),
+                remote_disk_id.to_string(),
+                format!(
+                    "{remote_disk_id}abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+                ),
+                4096,
+                false,
+                false,
+                false,
+                0,
+                false,
+            );
+            runtime.set_network_unmounted(4096, false);
+            runtime_store.insert_runtime(runtime);
+        }
+
+        assert!(sync_pending_events(
+            &backend,
+            &mut runtime_store,
+            &network_client_mutex,
+        ));
+        assert_eq!(
+            runtime_store
+                .find_runtime("disk-1")
+                .expect("first runtime should exist")
+                .invalid_reason(),
+            Some("网络盘认证失败")
+        );
+        assert_eq!(
+            runtime_store
+                .find_runtime("disk-2")
+                .expect("second runtime should exist")
+                .status(),
+            &DiskRuntimeStatus::Unmounted
+        );
+        let network_client = network_client_mutex
+            .lock()
+            .expect("network client mutex should not be poisoned");
+        assert!(network_client.opened_session(&first_key).is_none());
+        assert!(network_client.opened_session(&second_key).is_some());
+        drop(network_client);
+
+        assert!(first_session.is_closed());
+        assert!(!second_session.is_closed());
+        second_session.close().expect("second session should close");
+        harness.shutdown();
+    }
+
+    #[test]
     fn connection_lost_event_invalidates_matching_runtime() {
         let backend = BackendContext::default();
         let mut network_client = NetworkClientState::default();

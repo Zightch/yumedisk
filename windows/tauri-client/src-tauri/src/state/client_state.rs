@@ -122,10 +122,12 @@ impl ClientState {
     }
 
     pub fn shutdown_network(&self) {
-        self.network_client
+        let shutdown = self
+            .network_client
             .lock()
             .expect("network client mutex should not be poisoned")
             .shutdown();
+        shutdown.execute();
     }
 
     pub fn is_exiting(&self) -> bool {

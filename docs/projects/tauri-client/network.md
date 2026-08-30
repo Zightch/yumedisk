@@ -7,6 +7,7 @@
 它承接 `docs/protocols/network` 没有定义的 client 侧内容，包括：
 
 - `tauri-client` 的网络真状态边界
+- 网络盘自动重连、可恢复断线和终态故障的分流
 - browser import preview 的宿主真状态与确认链
 - `DiskRuntime`、`disksession`、`NetworkMedia` 的职责划分
 - 创建网络盘对话框的 draft 生命周期
@@ -52,6 +53,9 @@ DiskRuntime
 - `DiskRuntimeStore` 持有本地盘运行态，网络盘配置直接保存规范化 `server_url`
 - `DiskRuntime` 只描述本地盘卡片与单盘持久化配置
 - `NetworkMedia` 只在真正挂载到 `BackendRust` 时构造
+
+正式网络盘的 `DiskSession` 默认启用自动重连。物理连接是短生命周期资源，逻辑
+`DiskSession` 才是网络盘 I/O 和恢复的稳定入口。
 
 ## 命名与唯一键
 
@@ -127,6 +131,7 @@ draft、browser import、restore 和 rescan 都先通过共享 `ServerUrl` 解�
 - `SessionDataChangedNotice` / `SessionCloseNotice` / disconnect 收束
 - `NetworkMedia` 终态错误失效队列
 - 网络盘重扫任务汇总与分发
+- 按 `server_url` 复用 `GatewayRuntime`，把同一服务端的逻辑 session 注册到同一个重连 owner
 
 它固定是多 connection 全局协调层，不是单个 connection 管理器。
 

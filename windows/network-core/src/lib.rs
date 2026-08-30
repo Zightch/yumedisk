@@ -66,13 +66,17 @@ pub mod test_support {
 
     pub fn stage_connection(server_url: &str, session_id: u64) -> Arc<GatewayConnection> {
         let connection = GatewayConnection::new_test_plaintext(server_url);
+        stage_session(&connection, session_id);
+        connection
+    }
+
+    pub fn stage_session(connection: &Arc<GatewayConnection>, session_id: u64) {
         connection
             .begin_session_open()
             .expect("begin session open should succeed");
         connection
             .finish_session_open(session_id)
             .expect("finish session open should succeed");
-        connection
     }
 
     pub fn expect_client_hello(stream: &mut std::net::TcpStream) {
