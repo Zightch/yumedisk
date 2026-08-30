@@ -162,6 +162,7 @@ impl CliHost {
     }
 
     pub fn shutdown(&mut self) {
+        self.network_mounts.close_sessions();
         self.remove_all_disks_for_shutdown();
         self.context.close();
         self.network_mounts.clear();
@@ -454,11 +455,27 @@ impl CliHost {
     }
 
     pub fn remove_disk(&mut self, target_id: u32) -> AppResult<()> {
+        // Stop network callbacks before asking AppKernel to join disk workers.
+        // The workers can be inside Media::read_bytes/stage_write, so waiting
+        // for AkRemoveDisk first would make a disconnected session stall exit.
+        let mounted = self.network_mounts.take(target_id);
+        if let Some(mounted) = &mounted {
+            mounted.shutdown();
+        }
+
         let mut error_text = String::new();
         let media = self
             .context
             .remove_managed_disk_with_media(target_id, Some(&mut error_text));
         let Some(media) = media else {
+            if let Some(mounted) = mounted {
+                let active_connection = mounted
+                    .session
+                    .active_connection()
+                    .unwrap_or_else(|| Arc::clone(mounted.session.connection()));
+                self.network_mounts
+                    .release_connection_after_session_close(&active_connection);
+            }
             if error_text.is_empty() {
                 error_text = "remove-failed".to_string();
             }
@@ -466,7 +483,7 @@ impl CliHost {
         };
         drop(media);
 
-        if let Some(mounted) = self.network_mounts.take(target_id) {
+        if let Some(mounted) = mounted {
             let active_connection = mounted
                 .session
                 .active_connection()
@@ -527,9 +544,7 @@ impl CliHost {
                 .context
                 .remove_managed_disk_with_media(target_id, Some(&mut error_text));
             drop(media);
-            if let Some(mounted) = self.network_mounts.take(target_id) {
-                mounted.shutdown();
-            }
+            let _ = self.network_mounts.take(target_id);
             self.network_mounts.clear_cleanup_mark(target_id);
             self.shared_memory.unbind_target(target_id, false);
         }
@@ -1090,6 +1105,24 @@ impl NetworkMountRegistry {
         }
     }
 
+    fn close_sessions(&self) {
+        let sessions = self
+            .state
+            .lock()
+            .expect("network_mount_state poisoned")
+            .mounted
+            .values()
+            .map(|mounted| mounted.session.clone())
+            .collect::<Vec<_>>();
+
+        // Do not hold the registry lock while closing a session.  A close can
+        // send a notice and trigger a connection callback that consults this
+        // registry again.
+        for session in sessions {
+            let _ = session.close();
+        }
+    }
+
     fn clear(&self) {
         let mut state = self.state.lock().expect("network_mount_state poisoned");
         let runtimes = state.runtimes.values().cloned().collect::<Vec<_>>();
@@ -1448,6 +1481,21 @@ mod tests {
         assert!(registry.take_data_changed_target_ids().is_empty());
 
         mount.shutdown();
+    }
+
+    #[test]
+    fn network_mount_registry_closes_sessions_before_backend_shutdown() {
+        let mount = connected_mount(11, "A1b2C3d4E5f6G7h8", 123);
+        let registry = NetworkMountRegistry::default();
+        registry.insert(11, mount.mounted.clone());
+
+        registry.close_sessions();
+
+        assert!(mount.mounted.session.is_closed());
+        assert!(!is_session_active(&mount.connection, 123));
+
+        registry.clear();
+        mount.server.join().expect("server should join");
     }
 
     #[test]

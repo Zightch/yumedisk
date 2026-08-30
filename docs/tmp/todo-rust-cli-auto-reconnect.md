@@ -223,7 +223,7 @@ Online
 
 恢复调度必须允许已经恢复的盘先恢复 I/O，不要求同一服务器上的所有盘都完成后才能唤醒全部盘；但同一 connection 的 auth/open 互斥不能被并行恢复任务破坏。
 
-### 3.5 处理服务端旧 session 清理窗口（代码与确定性测试已完成，待实机验证）
+### 3.5 处理服务端旧 session 清理窗口（已完成：代码、确定性测试与实机验证）
 
 服务端可能要等 heartbeat watchdog 发现旧连接后才释放旧 session。新物理连接建立后，立即 `SessionOpen` 可能暂时得到 open reject。恢复路径必须把这类短期冲突视为可重试条件：
 
@@ -234,6 +234,8 @@ Online
 - 初次人工 `auth` 的 open reject 与断线恢复阶段的 open reject 要区分，不能把恢复专用的重试语义泄漏到普通挂载失败路径。
 
 当前实现已在同一条新 TCP 连接上验证：第一次 `SessionOpen` 返回 `ErrSessionOpenRejected` 后，客户端丢弃本次临时 auth grant，重新执行 `AuthStart/AuthFinish/SessionOpen/SessionDescribe`，而不是关闭连接或把逻辑盘置为终态。
+
+实机验证已覆盖服务端停止、旧 session 清理和服务端恢复：PVE Win10 上的 `rust-cli` 在 Linux 公网服务端重启后保持进程和逻辑 target，客户端重新建立物理连接并完成认证、开盘和描述；恢复后读写继续成功。PVE 本地 whole server 验证还覆盖了停止服务端后直接执行 `exit` 的关闭竞态，确认不会因为旧网络 I/O 阻塞 BackendRust 清理。
 
 ### 3.6 迁移读写请求和响应语义（已完成首版，队列化仍待收束）
 
@@ -249,7 +251,7 @@ Online
 
 无协议去重能力意味着客户端无法判断“服务端已经写成功但回应丢失”的情况。固定 offset 覆盖写重复提交同一 payload 在值上可接受；未来非幂等操作不能直接复用这套自动重试策略。这个限制必须写入 API 和测试，不得宣称实现了通用的 exactly-once。
 
-### 3.7 收紧 BackendRust/rust-cli 的阻塞边界（代码审查完成，待实机验证）
+### 3.7 收紧 BackendRust/rust-cli 的阻塞边界（已完成：代码、回归测试与实机验证）
 
 虽然本阶段以 rust-cli 为实验宿主，但逻辑 session 进入等待后仍需检查 BackendRust 的锁边界：
 
@@ -259,6 +261,8 @@ Online
 - 不允许为了保持“当前挂载”而让 `AkRemoveDisk`、shell 命令分发或本地心跳永久等待远端恢复。
 - 先保证 rust-cli 普通命令、退出和 remove 不死锁，再扩大到 Tauri。
 
+本轮修复了 `shutdown/remove` 的顺序：先关闭网络 session、唤醒并终止网络 I/O，再调用 BackendRust 删除 managed disk/target。PVE 实机上服务端停止且读写负载仍在运行时执行 `exit`，`rust-cli` 约 3.7 秒返回码 0；随后读写负载收到设备不可用并退出，未残留客户端、服务端、监听端口或测试 target。该结果证明进程级关闭边界已满足本阶段要求；重连 worker 的显式 `JoinHandle` 回收接口仍属于后续增强。
+
 ### 3.8 错误类型和诊断状态收束（首版已接入，详细观测仍需扩展）
 
 - 将可恢复传输错误、暂时 open 冲突、协议终态、认证终态和用户取消分为明确类型。
@@ -267,21 +271,24 @@ Online
 - 复用现有 YDDR 的 network/transport/session/cache 快照能力；本阶段不另造第二套诊断格式。
 - 断线和恢复期间的诊断记录不能阻塞连接 reader、reconnect worker 或 I/O gate。
 
-### 3.9 补齐测试并归档文档（自动化完成，实机部分待执行）
+### 3.9 补齐测试并归档文档（已完成本阶段验收）
 
-已完成：
+自动化已完成：
 
 - auth 参数解析单元测试，覆盖缺省值、显式开关、重复参数和非法值。
 - 可控 TCP 测试服务，覆盖真实的 auth/open/describe 重跑、读请求恢复、同一新连接上的临时 open reject 和关闭唤醒。
 - 共享 runtime、多逻辑盘复用、旧 generation 请求隔离以及 `reconnect=false` 清理策略测试。
 - network-core 与 rust-cli 的自动化测试、格式检查和差异检查。
 
-仍需完成：
+实机联调已完成：
 
-- 在 PVE Win10 上完成本地 server 断线/恢复联调。
-- 在 Linux server 公网路径上完成服务端停止、重启、旧 session 清理窗口和真实读写联调。
-- 将稳定的恢复状态、错误类别、backend 身份变化和实机结果归档到正式进度文档。
-- 显式逻辑 I/O 有界等待队列、队列满背压和更完整的恢复阶段诊断仍不属于本首版的已完成范围。
+- 在 PVE Win10 上完成本地 whole server 的服务停止、`exit` 关闭竞态和资源清理验证。
+- 在 Linux server 公网路径上完成服务端停止、重启、重新 auth/open/describe 和真实读写恢复联调。
+- 确认恢复期间逻辑盘和 target 保持存在；服务端恢复后新物理连接和新 session 能够接管数据路径。
+- 确认同一轮恢复只建立一个 reconnect worker，恢复后的 `debug` 显示 `command_failures=0`、`protocol_failures=0`，读写负载分别完成 3000 个写块和 300000 个读块。
+- 将本阶段的自动化、PVE 实机和 Linux 公网结果归档到 `docs/progress/2026-08-30.md`。
+
+本首版仍明确不包含：显式逻辑 I/O 有界等待队列、队列满背压、跨调用顺序调度、`backend_id` 前后变化的独立诊断字段，以及 reconnect worker 的显式 `JoinHandle` 回收接口。这些是后续增强，不作为本 TODO 的遗留验收项。
 
 ## 4. 实现细节
 
@@ -328,7 +335,7 @@ Online
 - 退避时间和下次唤醒时间；
 - 当前逻辑盘数量和挂起操作数量。
 
-当前实现使用有限上限的指数退避，并由条件变量同时承担退避等待和关闭唤醒；连接建立和控制请求自身有超时。`close`、`remove`、进程退出和显式取消拥有更高优先级，会唤醒 gate、阻止新建连接，并让 worker 在当前有界网络操作结束后退出。当前 worker 没有暴露可 join 的句柄，实机验收仍需确认退出收束时间；如果该边界不满足，再补显式 worker 完成通知和有界回收接口。
+当前实现使用有限上限的指数退避，并由条件变量同时承担退避等待和关闭唤醒；连接建立和控制请求自身有超时。`close`、`remove`、进程退出和显式取消拥有更高优先级，会唤醒 gate、阻止新建连接，并让 worker 在当前有界网络操作结束后退出。PVE 实机已确认进程级关闭边界满足要求：服务端断开且存在读写负载时执行 `exit`，客户端约 3.7 秒退出并清理资源。当前 worker 没有暴露显式可 `join` 的句柄，属于后续增强；本阶段以通知加有界网络操作完成收束，不把该增强误记为已实现。
 
 ### 4.5 metadata 校验策略
 
@@ -338,7 +345,7 @@ Online
 - `read_only` 必须与原挂载一致；
 - `backend_id` 不作为跨 storer 重启的硬恢复条件；变化必须有明确策略，不能误当成同一对象的稳定永久 ID。
 
-协议文档说明 `backend_id` 不承诺跨 storer 重启稳定，因此当前首版只硬校验 `disk_size_bytes` 和 `read_only`，允许 `backend_id` 变化以避免把服务实例身份变化误判为磁盘终态。初次挂载时 `backend_id` 仍用于现有重复 backend 检查；恢复阶段尚未把前后值写入独立诊断字段，后续应补充变化计数和前后值的脱敏/定长记录，并在实机联调中确认该策略。
+协议文档说明 `backend_id` 不承诺跨 storer 重启稳定，因此当前首版只硬校验 `disk_size_bytes` 和 `read_only`，允许 `backend_id` 变化以避免把服务实例身份变化误判为磁盘终态。初次挂载时 `backend_id` 仍用于现有重复 backend 检查；恢复阶段尚未把前后值写入独立诊断字段。实机联调已证明允许服务端实例身份变化不会阻断恢复，但前后值的变化计数和定长诊断记录仍属于后续增强。
 
 ### 4.6 与现有网络 I/O 模型的关系
 
