@@ -362,6 +362,13 @@ impl GatewayRuntime {
                 GatewayRuntime { inner }.connection_lost(generation);
             }
         }));
+
+        let inner = Arc::downgrade(&self.inner);
+        connection.add_disconnect_error_handler(Arc::new(move |error| {
+            if let Some(inner) = inner.upgrade() {
+                GatewayRuntime { inner }.connection_failed(generation, error);
+            }
+        }));
     }
 
     fn configure_connection(&self, connection: &Arc<GatewayConnection>, generation: u64) {
@@ -580,6 +587,38 @@ impl GatewayRuntime {
             self.notify_sessions_connection_lost(generation);
             self.inner.wake.notify_all();
         }
+    }
+
+    fn connection_failed(&self, generation: u64, error: NetworkClientError) {
+        if is_reconnectable_connection_error(&error) {
+            return;
+        }
+        self.mark_generation_terminal(generation, error);
+    }
+
+    fn mark_generation_terminal(&self, generation: u64, error: NetworkClientError) {
+        let connection = {
+            let mut state = self.inner.state.lock().expect("gateway runtime poisoned");
+            let Some(binding) = state.current.as_ref() else {
+                return;
+            };
+            if state.closing || binding.generation != generation {
+                return;
+            }
+            let connection = state
+                .current
+                .take()
+                .expect("current binding should still exist");
+            state.phase = RECONNECT_STATE_TERMINAL;
+            state.reconnect_requested = false;
+            connection.connection
+        };
+
+        for session in self.session_list() {
+            session.mark_terminal(error.clone());
+        }
+        self.inner.wake.notify_all();
+        let _ = connection.close();
     }
 
     fn notify_sessions_connection_lost(&self, generation: u64) {
@@ -1106,6 +1145,13 @@ fn is_reconnect_retryable(error: &NetworkClientError) -> bool {
     )
 }
 
+fn is_reconnectable_connection_error(error: &NetworkClientError) -> bool {
+    matches!(
+        error,
+        NetworkClientError::SessionUnavailable | NetworkClientError::Transport(_)
+    )
+}
+
 fn close_recovered_session(connection: &Arc<GatewayConnection>, session_id: u64) {
     if connection.is_connected() && connection.is_session_active(session_id) {
         let _ = connection.send_session_close_notice(SessionCloseNotice {
@@ -1121,6 +1167,9 @@ mod tests {
     use super::GatewayConnection;
     use super::GatewayRuntime;
     use super::RECONNECT_STATE_ONLINE;
+    use super::RECONNECT_STATE_TERMINAL;
+    use crate::error::NetworkClientError;
+    use crate::protocol_client::ProtocolClientError;
     use std::sync::Arc;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
@@ -1171,6 +1220,22 @@ mod tests {
         let snapshot = runtime.runtime_snapshot();
         assert_eq!(snapshot.phase, RECONNECT_STATE_ONLINE);
         assert_eq!(snapshot.generation, 1);
+        assert_eq!(snapshot.attempt_count, 0);
+        runtime.close();
+    }
+
+    #[test]
+    fn protocol_disconnect_marks_runtime_terminal_instead_of_reconnecting() {
+        let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
+        let runtime = GatewayRuntime::new(connection);
+
+        runtime.connection_failed(
+            1,
+            NetworkClientError::Protocol(ProtocolClientError::InvalidBody("probe")),
+        );
+
+        let snapshot = runtime.runtime_snapshot();
+        assert_eq!(snapshot.phase, RECONNECT_STATE_TERMINAL);
         assert_eq!(snapshot.attempt_count, 0);
         runtime.close();
     }

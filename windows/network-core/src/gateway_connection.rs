@@ -63,6 +63,7 @@ const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const NOTICE_QUEUE_CAPACITY: usize = 32;
 
 type DisconnectHandler = Arc<dyn Fn() + Send + Sync>;
+type DisconnectErrorHandler = Arc<dyn Fn(NetworkClientError) + Send + Sync>;
 type DisconnectObserver = Arc<dyn Fn(NetworkDisconnectDiagnostic) + Send + Sync>;
 type SessionNoticeHandler = Arc<dyn Fn(SessionCloseNotice) + Send + Sync>;
 type SessionDataChangedHandler = Arc<dyn Fn(SessionDataChangedNotice) + Send + Sync>;
@@ -76,6 +77,7 @@ pub struct GatewayConnection {
     pending_requests: Mutex<HashMap<u64, PendingRequest>>,
     disconnect_handler: Mutex<Option<DisconnectHandler>>,
     disconnect_handlers: Mutex<Vec<DisconnectHandler>>,
+    disconnect_error_handlers: Mutex<Vec<DisconnectErrorHandler>>,
     disconnect_observer: Mutex<Option<DisconnectObserver>>,
     session_notice_handler: Mutex<Option<SessionNoticeHandler>>,
     session_data_changed_handler: Mutex<Option<SessionDataChangedHandler>>,
@@ -174,6 +176,7 @@ impl GatewayConnection {
             pending_requests: Mutex::new(HashMap::new()),
             disconnect_handler: Mutex::new(None),
             disconnect_handlers: Mutex::new(Vec::new()),
+            disconnect_error_handlers: Mutex::new(Vec::new()),
             disconnect_observer: Mutex::new(None),
             session_notice_handler: Mutex::new(None),
             session_data_changed_handler: Mutex::new(None),
@@ -285,6 +288,13 @@ impl GatewayConnection {
         self.disconnect_handlers
             .lock()
             .expect("disconnect_handlers poisoned")
+            .push(handler);
+    }
+
+    pub(crate) fn add_disconnect_error_handler(&self, handler: DisconnectErrorHandler) {
+        self.disconnect_error_handlers
+            .lock()
+            .expect("disconnect_error_handlers poisoned")
             .push(handler);
     }
 
@@ -668,6 +678,15 @@ impl GatewayConnection {
         let _ = self.transport.close();
         self.fail_all_pending(error.clone());
         self.reset_lifecycle();
+        let disconnect_error_handlers = self
+            .disconnect_error_handlers
+            .lock()
+            .expect("disconnect_error_handlers poisoned")
+            .clone();
+        for handler in disconnect_error_handlers {
+            let error = error.clone();
+            let _ = catch_unwind(AssertUnwindSafe(|| handler(error)));
+        }
         let disconnect_handler = self
             .disconnect_handler
             .lock()

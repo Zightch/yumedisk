@@ -9,6 +9,7 @@ use crate::network::FLAG_NOTICE;
 use crate::network::FLAG_RESPONSE;
 use crate::network::NetworkClientError;
 use crate::network::PROTOCOL_VERSION;
+use crate::network::ProtocolClientError;
 use crate::network::ProtocolHeader;
 use crate::network::ProtocolStatusCode;
 use crate::network::SessionCloseNotice;
@@ -562,6 +563,32 @@ fn gateway_connection_releases_pending_requests_before_disconnect_handler_return
 
     release.wait();
     server.join().expect("server thread should join");
+}
+
+#[test]
+fn gateway_connection_reports_disconnect_error_before_plain_disconnect_event() {
+    let connection = GatewayConnection::new_test_plaintext("zydn://127.0.0.1:1");
+    let (error_tx, error_rx) = mpsc::channel();
+    let (disconnect_tx, disconnect_rx) = mpsc::channel();
+    connection.add_disconnect_error_handler(Arc::new(move |error| {
+        let _ = error_tx.send(error);
+    }));
+    connection.set_disconnect_handler(Some(Arc::new(move || {
+        let _ = disconnect_tx.send(());
+    })));
+
+    let expected = NetworkClientError::Protocol(ProtocolClientError::InvalidBody("probe"));
+    connection.handle_disconnect(expected.clone());
+
+    assert_eq!(
+        error_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("disconnect error handler should run"),
+        expected
+    );
+    disconnect_rx
+        .recv_timeout(Duration::from_millis(200))
+        .expect("plain disconnect handler should run");
 }
 
 #[test]

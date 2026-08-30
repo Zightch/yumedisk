@@ -524,7 +524,7 @@ fn map_request_error<'a>(
 ) -> impl FnOnce(ProtocolClientError) -> NetworkClientError + 'a {
     move |error| {
         let mapped = map_data_plane_error(error);
-        if session.reconnect.is_none() && is_terminal_session_error(&mapped) {
+        if is_terminal_session_error(&mapped) {
             session.mark_terminal(mapped.clone());
         }
         mapped
@@ -532,7 +532,7 @@ fn map_request_error<'a>(
 }
 
 fn is_terminal_session_error(error: &NetworkClientError) -> bool {
-    matches!(error, NetworkClientError::SessionUnavailable)
+    matches!(error, NetworkClientError::Protocol(_))
 }
 
 fn map_data_plane_error(error: ProtocolClientError) -> NetworkClientError {
@@ -560,6 +560,7 @@ fn map_data_plane_error(error: ProtocolClientError) -> NetworkClientError {
 mod tests {
     use super::DiskSession;
     use super::SessionMetadata;
+    use super::is_terminal_session_error;
     use super::map_data_plane_error;
     use crate::client::GatewayRuntime;
     use crate::config::NetworkRuntimeConfig;
@@ -793,6 +794,25 @@ mod tests {
         let contended = session.try_diagnostic_snapshot();
         assert!(!contended.terminal_available);
         drop(terminal_guard);
+    }
+
+    #[test]
+    fn session_unavailable_data_error_remains_reconnectable() {
+        let error = map_data_plane_error(ProtocolClientError::GatewayStatus(
+            ProtocolStatusCode::ErrSessionUnavailable,
+        ));
+        assert_eq!(error, NetworkClientError::SessionUnavailable);
+        assert!(!is_terminal_session_error(&error));
+    }
+
+    #[test]
+    fn malformed_data_response_is_terminal() {
+        let error = map_data_plane_error(ProtocolClientError::InvalidBody("read-response"));
+        assert_eq!(
+            error,
+            NetworkClientError::Protocol(ProtocolClientError::InvalidBody("read-response"))
+        );
+        assert!(is_terminal_session_error(&error));
     }
 
     #[test]

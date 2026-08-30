@@ -238,8 +238,14 @@ impl InvalidationDispatch {
         *self.handler.lock().expect("invalidation handler poisoned") = Some(handler);
     }
 
-    fn fire_if_terminal(&self, error: &NetworkClientError) {
+    fn fire_if_terminal(&self, session: &DiskSession, error: &NetworkClientError) {
         if !is_terminal_media_error(error) {
+            return;
+        }
+        // An auto-reconnect session can transiently surface SessionUnavailable
+        // while its replacement binding is being published. Only a confirmed
+        // terminal session may invalidate the mounted media.
+        if session.runtime().is_some() && !session.is_terminal() {
             return;
         }
         if let Some(handler) = self
@@ -404,7 +410,7 @@ fn read_session_bytes(
     buffer: &mut [u8],
 ) -> Result<(), BackendError> {
     if let Err(error) = session.read_at(offset, buffer) {
-        invalidation.fire_if_terminal(&error);
+        invalidation.fire_if_terminal(session, &error);
         return Err(map_network_error_to_backend_error(error));
     }
     Ok(())
@@ -417,7 +423,7 @@ fn write_session_bytes(
     data: &[u8],
 ) -> Result<(), BackendError> {
     if let Err(error) = session.write_at(offset, data) {
-        invalidation.fire_if_terminal(&error);
+        invalidation.fire_if_terminal(session, &error);
         return Err(map_network_error_to_backend_error(error));
     }
     Ok(())
@@ -430,7 +436,7 @@ fn read_session_bytes_for_cache(
     buffer: &mut [u8],
 ) -> Result<(), CacheError> {
     if let Err(error) = session.read_at(offset, buffer) {
-        invalidation.fire_if_terminal(&error);
+        invalidation.fire_if_terminal(session, &error);
         return Err(map_network_error_to_cache_error("read_at", error));
     }
     Ok(())
@@ -443,7 +449,7 @@ fn write_session_bytes_for_cache(
     data: &[u8],
 ) -> Result<(), CacheError> {
     if let Err(error) = session.write_at(offset, data) {
-        invalidation.fire_if_terminal(&error);
+        invalidation.fire_if_terminal(session, &error);
         return Err(map_network_error_to_cache_error("write_at", error));
     }
     Ok(())
