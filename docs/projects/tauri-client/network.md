@@ -627,44 +627,48 @@ find DiskRuntime by local_disk_id
 
 ## 故障与 cleanup
 
-### 留白口径
+### 断线分类
 
-网络层只负责上报事件，不直接规定 client 必须采用哪种清理策略。
+`network-core` 先在连接和逻辑 session 的唯一边界完成故障分类，Tauri 只消费分类后的事件：
 
-固定事实：
+- TCP/TLS 断开、连接建立失败、心跳超时和 `Transport`/`SessionUnavailable` 属于可恢复通信故障
+- 可恢复通信故障进入 `GatewayRuntime` 的自动重连流程，保留逻辑 `DiskSession`、已挂载的 Backend target 和 `NetworkMedia`
+- 协议帧损坏、不可恢复的协议状态、认证失败、元数据不一致和非网关关闭类的明确 session close 属于终态故障
+- 终态故障只收束对应逻辑盘，清理其 target、media 和 live session，最终将该盘置为 `invalid`
+- 用户拔出、删除和应用退出属于主动关闭流程，不得被自动重连复活
 
-- `disksession` 关闭后，只调用 `DiskRuntime` 或宿主的事件通知接口
-- 具体是立即清理、挂死保留还是别的处理，交给 client 当前实现决定
+### 当前实现
 
-### 当前最小闭环实现
-
-当前 `tauri-client` 采用的具体策略是：
+当前 `tauri-client` 的具体策略是：
 
 - 收到 `SessionDataChangedNotice` 时：
   - 若目标 session 当前已挂载，则调用本地 data-changed 通知入口
   - 若目标 session 仅处于已打开未挂载状态，则当前最小闭环直接忽略
   - 同一轮重复 notice 会先去重，再下沉一次本地通知
-- 已挂载或未挂载网络盘收到 `SessionCloseNotice` 或 connection 死亡后，直接转为 `invalid`
-- `NetworkMedia` 读写遇到终态错误时，只上报失效事件，再由后台收束器统一转为 `invalid`
-- 若当前已挂载，则先 eject
-- 清理对应 live `disksession`
-- 清理挂载侧 `NetworkMedia`
-- 不主动重连
-- 不后台感知服务器是否恢复上线
-- 只能通过后续 rescan 重新走 `bootstrap -> auth -> open -> describe`
+- 网关发送 `SessionCloseNotice(GATEWAY_SHUTDOWN)` 时，逻辑 session 请求 runtime 重连；已挂载盘仍保持 `mounted`，未挂载 live session 仍保持 `unmounted`
+- 可恢复 connection lost 事件只清理没有自动重连能力或已经进入终态的 session；自动重连 session 保留在 `NetworkClientState`
+- `NetworkMedia` 读写遇到 `SessionUnavailable` 等临时错误时，等待 `DiskSession` 的 availability gate；只有确认 session 已进入 terminal 才上报失效事件
+- `NetworkMedia` 的 cache flush、后台回写和直通读写都复用同一个 `DiskSession`，不保存旧物理 connection
+- 重连 worker 在新物理 connection 上重新执行 `AuthStart -> AuthFinish -> SessionOpen -> SessionDescribe`，校验稳定 metadata 后原子替换 binding 并唤醒等待 I/O
+- `backend_id` 只作为当前 `SessionDescribe` 的运行时 backend 身份；服务端重启后的变化本身不触发 invalid
+- 终态事件由唯一 event reconciler 收束：若当前已挂载则先移除 target 并释放 media，再清理对应 live `disksession`，最后将 runtime 置为 `invalid`
+- 不再把 rescan 作为正常断线恢复入口；rescan 只负责显式扫描和启动恢复时的候选裁决
 
 ### connection cleanup 触发点
 
-当前 `tauri-client` 只有两个 cleanup 闸口：
+当前 `tauri-client` 的 cleanup 仍只有明确的生命周期闸口：
 
 1. `disksession` 关闭路径
 2. 创建网络盘对话框消失路径
+3. 终态事件收束路径
+4. 应用退出路径
 
 当前明确不做：
 
 - 任意时刻只要 connection 暂时空闲就立即关闭
 - 独立后台 idle sweeper
 - 删除临时卡片时立即回收 connection
+- 可恢复断线期间主动清理 connection 或把网络盘重置为 invalid
 
 ## 当前最小闭环结论
 
@@ -681,5 +685,7 @@ find DiskRuntime by local_disk_id
 - 删除后关闭 live `disksession`
 - `SessionDataChangedNotice` 只驱动本地 data-changed 通知，不驱动 invalidation
 - 文件盘完整路径判重是独立本地规则，不混入网络盘逻辑
-- 故障后盘直接转 `invalid`
-- 恢复入口统一回到 rescan
+- 可恢复通信故障保留逻辑盘、target 和 media，由 `GatewayRuntime` 自动重建物理连接并恢复 session
+- 终态协议/认证/元数据故障只使对应逻辑盘转为 `invalid`
+- 重连期间卡片主状态维持三态，并由 `reconnecting` badge 表示临时恢复状态
+- 重连恢复统一由 `network-core` 的 runtime/session 流程完成，不依赖后续 rescan

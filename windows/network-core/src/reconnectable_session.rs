@@ -1171,9 +1171,12 @@ mod tests {
     use super::RECONNECT_STATE_ONLINE;
     use super::RECONNECT_STATE_TERMINAL;
     use crate::error::NetworkClientError;
+    use crate::hello_client::expect_client_hello;
     use crate::protocol_client::ProtocolClientError;
+    use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::thread;
@@ -1240,5 +1243,47 @@ mod tests {
         assert_eq!(snapshot.phase, RECONNECT_STATE_TERMINAL);
         assert_eq!(snapshot.attempt_count, 0);
         runtime.close();
+    }
+
+    #[test]
+    fn wait_for_connection_is_woken_when_replacement_is_published() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let server_url = format!(
+            "zydn://{}",
+            listener
+                .local_addr()
+                .expect("listener address should exist")
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("replacement should connect");
+            expect_client_hello(&mut stream);
+            while !server_stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        let initial = GatewayConnection::new_test_plaintext(&server_url);
+        let runtime = GatewayRuntime::new(initial);
+        let waiter_runtime = runtime.clone();
+        let waiter =
+            thread::spawn(move || waiter_runtime.wait_for_connection(Duration::from_secs(1)));
+        thread::sleep(Duration::from_millis(20));
+
+        let replacement = GatewayConnection::new_test_plaintext(&server_url);
+        runtime
+            .restore_connection(replacement.clone(), 2, Duration::from_millis(1))
+            .expect("replacement connection should publish");
+
+        let connected = waiter
+            .join()
+            .expect("connection waiter should join")
+            .expect("connection waiter should be woken");
+        assert!(Arc::ptr_eq(&connected, &replacement));
+
+        runtime.close();
+        stop.store(true, Ordering::Release);
+        server.join().expect("server should join");
     }
 }
