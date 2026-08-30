@@ -2,7 +2,7 @@
 
 本文档整理当前多机联调环境的机器信息、机器角色、MCP 工具、文件传输方式、抓包口径和操作约束，作为跨主机验证与故障调试的统一参考。
 
-更新时间：2026-08-10
+更新时间：2026-08-30
 
 ## 1. 机器信息
 
@@ -162,13 +162,13 @@ http://192.168.86.1:11000/driver/<relative-path>
 
 向 `pve-2500k-scnc-vm_win10` 分发时，若 `11000` 不在该主机可达端口范围内，应使用 `lp.staticplant.top` 上已开放的 HTTP 端口，先通过目录探查确定实际文件入口，再下载并校验。
 
-`pve-2500k-scnc-vm_win10` 回传文件时，先在该主机的交互式终端中启动临时 HTTP 服务，例如：
+`pve-2500k-scnc-vm_win10` 回传文件时，统一在该主机的交互式终端中使用 `10402` 端口启动临时 HTTP 服务：
 
 ```powershell
-python -m http.server <port> --bind :: --directory <directory>
+python -m http.server 10402 --bind 0.0.0.0 --directory <directory>
 ```
 
-`lp.staticplant.top` 的该转发链路使用 IPv6；必须绑定 `::`，绑定 `0.0.0.0` 时本机无法连接。临时服务必须使用交互式终端保持常驻，验证结束后关闭对应终端；本机通过 `http://lp.staticplant.top:<port>/<path>` 获取文件，回传文件仍需校验大小和 SHA-256，不能仅凭 HTTP 下载成功判断文件正确。
+本机通过 `http://sxjc1.staticplant.top:10402/<path>` 获取 PVE 回传文件。该转发链路使用 IPv4；绑定 `0.0.0.0`。临时服务必须使用交互式终端保持常驻，验证结束后关闭对应终端；回传文件仍需校验大小和 SHA-256，不能仅凭 HTTP 下载成功判断文件正确。
 
 ### 4.2 rclone 共享盘
 
