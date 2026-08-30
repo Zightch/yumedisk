@@ -135,6 +135,9 @@ impl ConnectionEntry {
                     runtime.set_session_data_changed_handler(Some(
                         signals.session_data_changed_handler(server_url.as_str()),
                     ));
+                    runtime.set_session_terminal_handler(Some(
+                        signals.session_terminal_handler(server_url.as_str()),
+                    ));
                     runtime.set_disconnect_handler(Some(
                         signals.disconnect_handler(server_url.as_str()),
                     ));

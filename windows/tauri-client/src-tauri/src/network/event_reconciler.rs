@@ -2,12 +2,18 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use backend_rust::BackendContext;
+use network_core::client::NetworkClientError;
+use network_core::protocol::SESSION_CLOSE_REASON_GATEWAY_SHUTDOWN;
 
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientEvent;
 use crate::state::network_client::NetworkClientState;
 
+use super::NETWORK_AUTH_FAILED_REASON;
 use super::NETWORK_CONNECTION_UNAVAILABLE_REASON;
+use super::NETWORK_METADATA_MISMATCH_REASON;
+use super::NETWORK_OPEN_FAILED_REASON;
+use super::NETWORK_PROTOCOL_ERROR_REASON;
 use super::NETWORK_SESSION_MISSING_REASON;
 use super::cleanup;
 use super::lock_network_client;
@@ -47,6 +53,64 @@ where
             NetworkClientEvent::SessionClosed {
                 server_url,
                 session_id,
+                reason_code,
+            } => {
+                if is_recoverable_session_close(reason_code) {
+                    let session = {
+                        let network_client = lock_network_client(network_client_mutex);
+                        if let Some(key) = network_client
+                            .find_opened_session_by_session_id(&server_url, session_id)
+                        {
+                            network_client
+                                .opened_session(&key)
+                                .map(|opened_session| opened_session.session)
+                        } else {
+                            network_client.draft_session_by_session_id(&server_url, session_id)
+                        }
+                    };
+                    if let Some(session) = session {
+                        session.request_reconnect();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let opened_session_key = {
+                        let network_client = lock_network_client(network_client_mutex);
+                        network_client.find_opened_session_by_session_id(&server_url, session_id)
+                    };
+                    if let Some(key) = opened_session_key.as_ref() {
+                        cleanup::invalidate_runtime_by_key(
+                            backend,
+                            runtime_store,
+                            network_client_mutex,
+                            key,
+                            NETWORK_SESSION_MISSING_REASON,
+                        );
+                    }
+
+                    let draft_sessions = {
+                        let mut network_client = lock_network_client(network_client_mutex);
+                        cleanup::remove_draft_sessions_by_session_id(
+                            &mut network_client,
+                            &server_url,
+                            session_id,
+                        )
+                    };
+                    for session in draft_sessions {
+                        let _ = cleanup::close_session_for_cleanup(&session);
+                    }
+                    {
+                        let mut network_client = lock_network_client(network_client_mutex);
+                        network_client.release_connection_after_session_close(&server_url);
+                    }
+                    true
+                }
+            }
+            NetworkClientEvent::SessionTerminal {
+                server_url,
+                session_id,
+                error,
             } => {
                 let opened_session_key = {
                     let network_client = lock_network_client(network_client_mutex);
@@ -58,7 +122,7 @@ where
                         runtime_store,
                         network_client_mutex,
                         key,
-                        NETWORK_SESSION_MISSING_REASON,
+                        terminal_reason(&error),
                     );
                 }
 
@@ -154,6 +218,22 @@ where
     }
 
     changed
+}
+
+fn is_recoverable_session_close(reason_code: u16) -> bool {
+    reason_code == SESSION_CLOSE_REASON_GATEWAY_SHUTDOWN
+}
+
+fn terminal_reason(error: &NetworkClientError) -> &'static str {
+    match error {
+        NetworkClientError::UnauthorizedDisk { .. } => NETWORK_AUTH_FAILED_REASON,
+        NetworkClientError::OpenRejected => NETWORK_OPEN_FAILED_REASON,
+        NetworkClientError::InvalidState("reconnect_metadata_mismatch") => {
+            NETWORK_METADATA_MISMATCH_REASON
+        }
+        NetworkClientError::Protocol(_) => NETWORK_PROTOCOL_ERROR_REASON,
+        _ => NETWORK_SESSION_MISSING_REASON,
+    }
 }
 
 fn find_mounted_network_target_id(
@@ -336,6 +416,7 @@ mod tests {
         network_client.push_test_event(NetworkClientEvent::SessionClosed {
             server_url: "127.0.0.1:9004".to_string(),
             session_id: 17,
+            reason_code: network_core::protocol::SESSION_CLOSE_REASON_NORMAL_CLOSE,
         });
 
         let network_client_mutex = Mutex::new(network_client);
@@ -375,6 +456,7 @@ mod tests {
         network_client.push_test_event(NetworkClientEvent::SessionClosed {
             server_url: "127.0.0.1:9006".to_string(),
             session_id: 19,
+            reason_code: network_core::protocol::SESSION_CLOSE_REASON_NORMAL_CLOSE,
         });
 
         let network_client_mutex = Mutex::new(network_client);
@@ -413,6 +495,142 @@ mod tests {
             .lock()
             .expect("network client mutex should not be poisoned");
         assert!(network_client.opened_session(&key).is_none());
+    }
+
+    #[test]
+    fn gateway_shutdown_notice_preserves_auto_reconnect_runtime() {
+        let backend = BackendContext::default();
+        let harness = ConnectedReconnectHarness::new(37);
+        let session = harness.session(37, "G1a2T3e4W5a6Y7s8");
+        let session_for_cleanup = session.clone();
+        let key = NetworkDiskKey::new(&harness.server_url, "G1a2T3e4W5a6Y7s8");
+
+        let mut network_client = NetworkClientState::default();
+        network_client.insert_opened_session(OpenedNetworkDiskSession {
+            key: key.clone(),
+            session,
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [1; 16],
+            },
+        });
+        network_client.push_test_event(NetworkClientEvent::SessionClosed {
+            server_url: harness.server_url.clone(),
+            session_id: 37,
+            reason_code: network_core::protocol::SESSION_CLOSE_REASON_GATEWAY_SHUTDOWN,
+        });
+        let network_client_mutex = Mutex::new(network_client);
+
+        let mut runtime_store = DiskRuntimeStore::default();
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            harness.server_url.clone(),
+            "G1a2T3e4W5a6Y7s8".to_string(),
+            "G1a2T3e4W5a6Y7s8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+                .to_string(),
+            4096,
+            false,
+            false,
+            false,
+            0,
+            false,
+        );
+        runtime.set_mounted(7);
+        runtime_store.insert_runtime(runtime);
+
+        assert!(sync_pending_events(
+            &backend,
+            &mut runtime_store,
+            &network_client_mutex,
+        ));
+        assert!(
+            network_client_mutex
+                .lock()
+                .expect("network client mutex should not be poisoned")
+                .opened_session(&key)
+                .is_some()
+        );
+        assert!(session_for_cleanup.is_reconnecting());
+        assert_eq!(
+            runtime_store
+                .find_runtime("disk-1")
+                .expect("runtime should exist")
+                .status(),
+            &DiskRuntimeStatus::Mounted { target_id: 7 }
+        );
+
+        session_for_cleanup.close().expect("session should close");
+        harness.shutdown();
+    }
+
+    #[test]
+    fn terminal_session_event_invalidates_runtime_with_mapped_reason() {
+        let backend = BackendContext::default();
+        let mut network_client = NetworkClientState::default();
+        let connection = stage_connection("zydn://127.0.0.1:9010", 47);
+        let session =
+            DiskSession::new(Arc::clone(&connection), 47, default_runtime_config_handle())
+                .expect("session should build");
+        let key = NetworkDiskKey::new("zydn://127.0.0.1:9010", "A1u2T3h4F5a6i7l8");
+
+        network_client.insert_opened_session(OpenedNetworkDiskSession {
+            key: key.clone(),
+            session,
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [0; 16],
+            },
+        });
+        network_client.push_test_event(NetworkClientEvent::SessionTerminal {
+            server_url: "zydn://127.0.0.1:9010".to_string(),
+            session_id: 47,
+            error: network_core::client::NetworkClientError::UnauthorizedDisk {
+                disk_id: "A1u2T3h4F5a6i7l8".to_string(),
+            },
+        });
+        let network_client_mutex = Mutex::new(network_client);
+
+        let mut runtime_store = DiskRuntimeStore::default();
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            "zydn://127.0.0.1:9010".to_string(),
+            "A1u2T3h4F5a6i7l8".to_string(),
+            "claim-7".to_string(),
+            4096,
+            false,
+            false,
+            false,
+            0,
+            false,
+        );
+        runtime.set_network_unmounted(4096, false);
+        runtime_store.insert_runtime(runtime);
+
+        assert!(sync_pending_events(
+            &backend,
+            &mut runtime_store,
+            &network_client_mutex,
+        ));
+        assert_eq!(
+            runtime_store
+                .find_runtime("disk-1")
+                .expect("runtime should exist")
+                .invalid_reason(),
+            Some("网络盘认证失败")
+        );
+        assert!(
+            network_client_mutex
+                .lock()
+                .expect("network client mutex should not be poisoned")
+                .opened_session(&key)
+                .is_none()
+        );
     }
 
     #[test]

@@ -186,6 +186,12 @@ impl DiskSession {
             .is_some_and(|reconnect| reconnect.is_reconnecting())
     }
 
+    pub fn request_reconnect(&self) {
+        if let Some(reconnect) = &self.reconnect {
+            reconnect.request_reconnect_now();
+        }
+    }
+
     pub fn try_diagnostic_snapshot(&self) -> DiskSessionDiagnosticSnapshot {
         let (session_id, connection, reconnect_snapshot) = match &self.reconnect {
             Some(reconnect) => {

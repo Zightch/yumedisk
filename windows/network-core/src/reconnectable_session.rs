@@ -96,6 +96,7 @@ struct RuntimeHandlers {
     session_notice: Option<Arc<dyn Fn(SessionCloseNotice) + Send + Sync>>,
     session_data_changed:
         Option<Arc<dyn Fn(super::protocol_client::SessionDataChangedNotice) + Send + Sync>>,
+    session_terminal: Option<Arc<dyn Fn(u64, NetworkClientError) + Send + Sync>>,
     disconnect: Option<Arc<dyn Fn() + Send + Sync>>,
     disconnect_observer:
         Option<Arc<dyn Fn(crate::diagnostics::NetworkDisconnectDiagnostic) + Send + Sync>>,
@@ -223,6 +224,17 @@ impl GatewayRuntime {
             .expect("gateway runtime handlers poisoned")
             .session_data_changed = handler;
         self.apply_handlers_to_live_connections();
+    }
+
+    pub fn set_session_terminal_handler(
+        &self,
+        handler: Option<Arc<dyn Fn(u64, NetworkClientError) + Send + Sync>>,
+    ) {
+        self.inner
+            .handlers
+            .lock()
+            .expect("gateway runtime handlers poisoned")
+            .session_terminal = handler;
     }
 
     pub fn set_disconnect_handler(&self, handler: Option<Arc<dyn Fn() + Send + Sync>>) {
@@ -594,37 +606,53 @@ impl GatewayRuntime {
     }
 
     pub(crate) fn request_reconnect(&self, generation: u64) {
-        let should_notify = {
+        let (should_notify, connection_to_close) = {
             let mut state = self.inner.state.lock().expect("gateway runtime poisoned");
             if state.closing {
-                false
+                (false, None)
             } else if state
                 .current
                 .as_ref()
                 .is_some_and(|binding| binding.generation == generation)
             {
-                state.current = None;
+                let connection = state.current.take().map(|binding| binding.connection);
                 state.phase = RECONNECT_STATE_SUSPENDED;
                 state.reconnect_requested = true;
-                true
+                (true, connection)
             } else if state.current.is_some() {
                 // A request that belongs to an older physical connection must
                 // not tear down or restart the current generation.
-                false
+                (false, None)
             } else if state.phase == RECONNECT_STATE_RECONNECTING {
                 // The supervisor may be between creating the replacement
                 // socket and publishing its runtime binding. Do not cancel
                 // that in-progress attempt because a waiter observed the
                 // expected temporary absence of a binding.
-                false
+                (false, None)
             } else {
                 state.reconnect_requested = true;
-                true
+                (true, None)
             }
         };
         if should_notify {
             self.notify_sessions_connection_lost(generation);
             self.inner.wake.notify_all();
+            if let Some(connection) = connection_to_close {
+                let _ = connection.close();
+            }
+        }
+    }
+
+    fn notify_session_terminal(&self, session_id: u64, error: NetworkClientError) {
+        let handler = self
+            .inner
+            .handlers
+            .lock()
+            .expect("gateway runtime handlers poisoned")
+            .session_terminal
+            .clone();
+        if let Some(handler) = handler {
+            handler(session_id, error);
         }
     }
 
@@ -817,19 +845,38 @@ impl ReconnectSession {
         self.runtime.request_reconnect(generation);
     }
 
+    pub(crate) fn request_reconnect_now(&self) {
+        let generation = {
+            let state = self.state.lock().expect("reconnect state poisoned");
+            if state.closing || state.terminal_error.is_some() {
+                return;
+            }
+            state
+                .current
+                .as_ref()
+                .map(|binding| binding.generation)
+                .unwrap_or(0)
+        };
+        self.runtime.request_reconnect(generation);
+    }
+
     pub(crate) fn runtime(&self) -> GatewayRuntime {
         self.runtime.clone()
     }
 
     pub(crate) fn mark_terminal(&self, error: NetworkClientError) {
-        let mut state = self.state.lock().expect("reconnect state poisoned");
-        if state.closing || state.terminal_error.is_some() {
-            return;
-        }
-        state.current = None;
-        state.phase = RECONNECT_STATE_TERMINAL;
-        state.terminal_error = Some(error);
+        let session_id = {
+            let mut state = self.state.lock().expect("reconnect state poisoned");
+            if state.closing || state.terminal_error.is_some() {
+                return;
+            }
+            state.current = None;
+            state.phase = RECONNECT_STATE_TERMINAL;
+            state.terminal_error = Some(error.clone());
+            state.last_session_id
+        };
         self.wake.notify_all();
+        self.runtime.notify_session_terminal(session_id, error);
     }
 
     pub(crate) fn wait_for_binding(&self) -> Result<SessionBinding, NetworkClientError> {
@@ -972,12 +1019,14 @@ impl ReconnectSession {
     }
 
     pub(crate) fn session_id(&self) -> Option<u64> {
-        self.state
-            .lock()
-            .expect("reconnect state poisoned")
-            .current
-            .as_ref()
-            .map(|binding| binding.session_id)
+        let state = self.state.lock().expect("reconnect state poisoned");
+        Some(
+            state
+                .current
+                .as_ref()
+                .map(|binding| binding.session_id)
+                .unwrap_or(state.last_session_id),
+        )
     }
 
     pub(crate) fn try_snapshot(&self) -> ReconnectSnapshot {

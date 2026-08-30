@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use network_core::client::NetworkClientError;
 use network_core::client::SessionCloseNotice;
 use network_core::client::SessionDataChangedNotice;
 
@@ -24,6 +25,24 @@ impl PendingNetworkSignals {
                 events.push(NetworkClientEvent::SessionClosed {
                     server_url: notice_server_url.clone(),
                     session_id: notice.session_id,
+                    reason_code: notice.reason_code,
+                });
+            }
+        })
+    }
+
+    pub fn session_terminal_handler(
+        &self,
+        server_url: &str,
+    ) -> Arc<dyn Fn(u64, NetworkClientError) + Send + Sync> {
+        let pending_events = Arc::clone(&self.pending_events);
+        let terminal_server_url = server_url.to_string();
+        Arc::new(move |session_id, error| {
+            if let Ok(mut events) = pending_events.lock() {
+                events.push(NetworkClientEvent::SessionTerminal {
+                    server_url: terminal_server_url.clone(),
+                    session_id,
+                    error,
                 });
             }
         })

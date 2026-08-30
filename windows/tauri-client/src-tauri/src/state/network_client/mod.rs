@@ -38,9 +38,23 @@ impl NetworkDiskKey {
 
 #[derive(Debug, Clone)]
 pub enum NetworkClientEvent {
-    SessionClosed { server_url: String, session_id: u64 },
-    SessionDataChanged { server_url: String, session_id: u64 },
-    ConnectionLost { server_url: String },
+    SessionClosed {
+        server_url: String,
+        session_id: u64,
+        reason_code: u16,
+    },
+    SessionTerminal {
+        server_url: String,
+        session_id: u64,
+        error: NetworkClientError,
+    },
+    SessionDataChanged {
+        server_url: String,
+        session_id: u64,
+    },
+    ConnectionLost {
+        server_url: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +149,26 @@ impl NetworkClientState {
 
     pub fn draft_ids_for_server(&self, server_url: &str) -> Vec<String> {
         self.drafts.ids_for_server(server_url)
+    }
+
+    pub fn draft_session_by_session_id(
+        &self,
+        server_url: &str,
+        session_id: u64,
+    ) -> Option<DiskSession> {
+        for draft_id in self.drafts.ids_for_server(server_url) {
+            let Some(draft) = self.drafts.get(&draft_id) else {
+                continue;
+            };
+            if let Some(item) = draft
+                .items
+                .values()
+                .find(|item| item.session.session_id() == session_id)
+            {
+                return Some(item.session.clone());
+            }
+        }
+        None
     }
 
     pub fn remove_draft(&mut self, draft_id: &str) -> Option<NetworkCreateDraft> {
