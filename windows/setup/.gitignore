@@ -3,5 +3,8 @@
 /output/
 /vendor/
 
+# Local release version (copy from version.example.txt)
+/version.txt
+
 # Production-signed driver binaries placed locally for packaging
 /sys/*.sys

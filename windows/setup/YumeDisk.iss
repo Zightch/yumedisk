@@ -1,6 +1,8 @@
 ; YumeDisk product installer (compiled by windows/setup/build.ps1)
+; Version is supplied by build.ps1 via /DMyAppVersion=...
+; Local value lives in gitignored windows/setup/version.txt
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "dev"
 #endif
 #ifndef HaveWebView2Installer
   #define HaveWebView2Installer "0"
@@ -45,6 +47,7 @@ Source: "{#WebView2Installer}"; DestDir: "{tmp}"; DestName: "MicrosoftEdgeWebVie
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 
 [Code]
 var

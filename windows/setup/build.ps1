@@ -3,7 +3,8 @@ param(
     [switch]$SkipHelperBuild,
     [string]$Configuration = 'Release',
     [string]$Platform = 'x64',
-    [string]$Version = '0.1.0'
+    # Empty => read windows/setup/version.txt (gitignored). Explicit -Version still wins.
+    [string]$Version = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,35 @@ $windowsRoot = Split-Path -Parent $setupRoot
 # 2) Place already-trusted/vendor-signed .sys under setup/sys
 # 3) Assemble package from Release INF + signed sys, Inf2Cat, then sign .cat with the store cert
 # 4) Do NOT re-sign the vendor-signed .sys
+
+function Get-SetupVersion {
+    param([string]$ExplicitVersion)
+
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitVersion)) {
+        return $ExplicitVersion.Trim()
+    }
+
+    $versionFile = Join-Path $setupRoot 'version.txt'
+    if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) {
+        throw @"
+Version file not found: $versionFile
+Copy version.example.txt to version.txt and set the release version (gitignored).
+Or pass -Version <value>.
+"@
+    }
+
+    $lines = Get-Content -LiteralPath $versionFile | ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -ne '' -and -not $_.StartsWith('#') }
+    if ($lines.Count -lt 1 -or [string]::IsNullOrWhiteSpace($lines[0])) {
+        throw "Version file is empty: $versionFile"
+    }
+
+    $value = [string]$lines[0]
+    if ($value -match '[\\/:*?"<>|]') {
+        throw "Version contains invalid filename characters: $value"
+    }
+    return $value
+}
 
 function Resolve-ExistingPath {
     param([string]$Path, [string]$Label)
@@ -206,6 +236,9 @@ function Sign-CatalogWithStoreCertificate {
         throw "signtool failed for $($cat[0].FullName) with exit code $LASTEXITCODE."
     }
 }
+
+$Version = Get-SetupVersion -ExplicitVersion $Version
+Write-Host "==> Setup version: $Version"
 
 Write-Host '==> Preparing output directories'
 $outputRoot = Join-Path $setupRoot 'output'

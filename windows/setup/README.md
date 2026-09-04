@@ -54,6 +54,20 @@ output/
 4. Release 构建 `tauri-client.exe`
 5. 已安装 Windows Kits（`Inf2Cat.exe`、`signtool.exe`）
 6. （打完整安装包时）Inno Setup 6；可选 WebView2 离线安装器放到 `vendor/`
+7. 本地版本文件：复制 `version.example.txt` → `version.txt` 并改版本号（`version.txt` 已被 gitignore）
+
+## 版本号
+
+版本号只写在本地 `windows/setup/version.txt`（一行，例如 `alpha5.3`），**不要**改 `build.ps1` / `YumeDisk.iss` 来改版本。
+
+```powershell
+Copy-Item windows\setup\version.example.txt windows\setup\version.txt
+# 编辑 version.txt
+```
+
+也可临时覆盖：`build.ps1 -Version alpha5.4`
+
+产物文件名：`output/YumeDisk-Setup-<version>.exe`
 
 ## 构建
 
@@ -65,6 +79,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\setup\build.ps1
 
 - `-SkipInno`：只组装并签名 `output/drivers`，不编译安装包
 - `-SkipHelperBuild`：不重建 helper
+- `-Version <ver>`：覆盖 `version.txt`
 
 单独验证驱动包：
 
