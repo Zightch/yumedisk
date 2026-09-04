@@ -143,6 +143,12 @@ draft、browser import、restore 和 rescan 都先通过共享 `ServerUrl` 解�
 
 这里固定的是“多 connection + 每 connection 独立 lane”的模型，不写死线程实现方式。
 
+### 与共享 `network-core` 的适配边界
+
+当前共享核心已经提供 `NetworkRuntime` 作为 host-independent 的 endpoint/session 入口：它统一连接复用、物理 generation、logical session、binding 矩阵以及自动重连协调。`GatewayRuntime` 只表示物理连接生命周期，逻辑 session 的恢复注册表和 worker 由 endpoint 级 `ReconnectCoordinator` 持有。
+
+本 TODO 先完成 `rust-cli` 到该入口的迁移；Tauri 当前的 `NetworkClientState`、draft、rescan 和 UI event reconciler 仍按本项目自己的工作流运行，不在本阶段复制 rust-cli 的宿主代码。Tauri 现有的 `GatewayRuntime`/`DiskSession` 兼容构造入口会委托到同一个 coordinator，不会产生第二份 session 注册表或重连 worker；后续 Tauri 重构时应直接接入 `NetworkRuntime` 的公共入口和矩阵快照。
+
 ### 当前代码落点
 
 当前实现已经按职责拆成以下几层：

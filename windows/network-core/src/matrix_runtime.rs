@@ -16,6 +16,10 @@ impl EndpointKey {
         Self(server_url.as_str().to_owned())
     }
 
+    pub(crate) fn from_canonical(value: String) -> Self {
+        Self(value)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -146,11 +150,25 @@ pub enum MatrixEvent {
         endpoint: EndpointKey,
         generation: ConnectionGeneration,
     },
+    ConnectionRecovering {
+        endpoint: EndpointKey,
+        generation: ConnectionGeneration,
+        attempt: ConnectionAttemptId,
+    },
+    SessionBindingLost {
+        session: LogicalSessionId,
+        revision: SessionRevision,
+        generation: ConnectionGeneration,
+    },
     SessionBindingReady {
         session: LogicalSessionId,
         revision: SessionRevision,
         generation: ConnectionGeneration,
         wire_session_id: u64,
+    },
+    SessionTerminal {
+        session: LogicalSessionId,
+        revision: SessionRevision,
     },
 }
 
@@ -161,6 +179,16 @@ pub struct MatrixRuntime {
 }
 
 impl MatrixRuntime {
+    pub fn ensure_endpoint(&mut self, endpoint: EndpointKey) {
+        self.endpoints
+            .entry(endpoint.clone())
+            .or_insert_with(|| EndpointState {
+                key: endpoint,
+                phase: EndpointPhase::Offline,
+                sessions: Vec::new(),
+            });
+    }
+
     pub fn register_session(
         &mut self,
         id: LogicalSessionId,
@@ -171,13 +199,10 @@ impl MatrixRuntime {
             return Err(MatrixError::DuplicateSession(id));
         }
         let revision = SessionRevision::initial();
+        self.ensure_endpoint(endpoint.clone());
         self.endpoints
-            .entry(endpoint.clone())
-            .or_insert_with(|| EndpointState {
-                key: endpoint.clone(),
-                phase: EndpointPhase::Offline,
-                sessions: Vec::new(),
-            })
+            .get_mut(&endpoint)
+            .expect("endpoint ensured above")
             .sessions
             .push(id);
         let phase = self
@@ -254,6 +279,58 @@ impl MatrixRuntime {
                     }
                 }
             }
+            MatrixEvent::ConnectionRecovering {
+                endpoint,
+                generation,
+                attempt,
+            } => {
+                let state = self
+                    .endpoints
+                    .get_mut(&endpoint)
+                    .ok_or_else(|| MatrixError::UnknownEndpoint(endpoint.clone()))?;
+                if !matches!(
+                    state.phase,
+                    EndpointPhase::Online(current) if current == generation
+                ) && !matches!(state.phase, EndpointPhase::Offline)
+                {
+                    return Ok(());
+                }
+                state.phase = EndpointPhase::AutoReconnecting(attempt);
+                for id in &state.sessions {
+                    if let Some(session) = self.sessions.get_mut(id)
+                        && session
+                            .binding
+                            .is_some_and(|binding| binding.generation == generation)
+                    {
+                        session.binding = None;
+                        if session.desired == DesiredState::Open {
+                            session.phase = SessionPhase::WaitingConnection;
+                        }
+                    }
+                }
+            }
+            MatrixEvent::SessionBindingLost {
+                session,
+                revision,
+                generation,
+            } => {
+                let state = self
+                    .sessions
+                    .get_mut(&session)
+                    .ok_or(MatrixError::UnknownSession(session))?;
+                if state.revision != revision {
+                    return Err(MatrixError::StaleSession { session, revision });
+                }
+                if state
+                    .binding
+                    .is_some_and(|binding| binding.generation == generation)
+                {
+                    state.binding = None;
+                    if state.desired == DesiredState::Open {
+                        state.phase = SessionPhase::WaitingConnection;
+                    }
+                }
+            }
             MatrixEvent::SessionBindingReady {
                 session,
                 revision,
@@ -283,6 +360,17 @@ impl MatrixRuntime {
                 });
                 state.phase = SessionPhase::Ready(generation);
             }
+            MatrixEvent::SessionTerminal { session, revision } => {
+                let state = self
+                    .sessions
+                    .get_mut(&session)
+                    .ok_or(MatrixError::UnknownSession(session))?;
+                if state.revision != revision {
+                    return Err(MatrixError::StaleSession { session, revision });
+                }
+                state.binding = None;
+                state.phase = SessionPhase::Terminal;
+            }
         }
         Ok(())
     }
@@ -297,6 +385,23 @@ impl MatrixRuntime {
         state.binding = None;
         state.phase = SessionPhase::Closing;
         Ok(state.revision)
+    }
+
+    pub fn remove_session(&mut self, id: LogicalSessionId) -> Result<(), MatrixError> {
+        let state = self
+            .sessions
+            .remove(&id)
+            .ok_or(MatrixError::UnknownSession(id))?;
+        let remove_endpoint = if let Some(endpoint) = self.endpoints.get_mut(&state.endpoint) {
+            endpoint.sessions.retain(|candidate| *candidate != id);
+            endpoint.sessions.is_empty()
+        } else {
+            false
+        };
+        if remove_endpoint {
+            self.endpoints.remove(&state.endpoint);
+        }
+        Ok(())
     }
 
     pub fn session(&self, id: LogicalSessionId) -> Option<&LogicalSessionState> {

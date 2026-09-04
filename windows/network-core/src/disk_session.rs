@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::TryLockError;
@@ -39,10 +40,28 @@ pub struct DiskSession {
     reconnect: Option<Arc<ReconnectSession>>,
 }
 
-#[derive(Debug)]
 struct DiskSessionLifecycle {
     terminal_error: Mutex<Option<NetworkClientError>>,
     state: AtomicU8,
+    terminal_handler: Mutex<Option<Arc<dyn Fn(NetworkClientError) + Send + Sync>>>,
+}
+
+impl fmt::Debug for DiskSessionLifecycle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DiskSessionLifecycle")
+            .field("state", &self.state.load(Ordering::Acquire))
+            .field(
+                "terminal_error",
+                &self
+                    .terminal_error
+                    .lock()
+                    .expect("disk session terminal_error poisoned")
+                    .as_ref()
+                    .map(error_kind),
+            )
+            .finish()
+    }
 }
 
 impl DiskSession {
@@ -64,6 +83,7 @@ impl DiskSession {
             lifecycle: Arc::new(DiskSessionLifecycle {
                 terminal_error: Mutex::new(None),
                 state: AtomicU8::new(STATE_OPEN),
+                terminal_handler: Mutex::new(None),
             }),
             runtime_config,
             reconnect: None,
@@ -96,6 +116,26 @@ impl DiskSession {
         expected_metadata: SessionMetadata,
         runtime: GatewayRuntime,
     ) -> Result<Self, NetworkClientError> {
+        Self::new_with_auto_reconnect_in_runtime_for_logical_id(
+            session_id,
+            connection,
+            session_id,
+            runtime_config,
+            credentials,
+            expected_metadata,
+            runtime,
+        )
+    }
+
+    pub(crate) fn new_with_auto_reconnect_in_runtime_for_logical_id(
+        logical_session_id: u64,
+        connection: Arc<GatewayConnection>,
+        session_id: u64,
+        runtime_config: NetworkRuntimeConfigHandle,
+        credentials: AuthCredentials,
+        expected_metadata: SessionMetadata,
+        runtime: GatewayRuntime,
+    ) -> Result<Self, NetworkClientError> {
         if session_id == 0 {
             return Err(NetworkClientError::InvalidArgument("session_id"));
         }
@@ -106,7 +146,8 @@ impl DiskSession {
             return Err(NetworkClientError::InvalidArgument("disk_id"));
         }
 
-        let reconnect = runtime.register_session(
+        let reconnect = runtime.register_session_with_logical_id(
+            logical_session_id,
             connection.clone(),
             session_id,
             credentials,
@@ -119,6 +160,7 @@ impl DiskSession {
             lifecycle: Arc::new(DiskSessionLifecycle {
                 terminal_error: Mutex::new(None),
                 state: AtomicU8::new(STATE_OPEN),
+                terminal_handler: Mutex::new(None),
             }),
             runtime_config,
             reconnect: Some(reconnect),
@@ -153,6 +195,17 @@ impl DiskSession {
 
     pub fn set_runtime_config(&self, config: NetworkRuntimeConfig) {
         self.runtime_config.set(config);
+    }
+
+    pub(crate) fn set_terminal_handler(
+        &self,
+        handler: Option<Arc<dyn Fn(NetworkClientError) + Send + Sync>>,
+    ) {
+        *self
+            .lifecycle
+            .terminal_handler
+            .lock()
+            .expect("disk session terminal handler poisoned") = handler;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -488,15 +541,31 @@ impl DiskSession {
             return;
         }
         self.lifecycle.state.store(STATE_CLOSED, Ordering::Release);
-        let mut terminal_error = self
-            .lifecycle
-            .terminal_error
-            .lock()
-            .expect("disk session terminal_error poisoned");
-        if terminal_error.is_none() {
-            *terminal_error = Some(error);
-        }
+        let should_notify = {
+            let mut terminal_error = self
+                .lifecycle
+                .terminal_error
+                .lock()
+                .expect("disk session terminal_error poisoned");
+            if terminal_error.is_none() {
+                *terminal_error = Some(error.clone());
+                true
+            } else {
+                false
+            }
+        };
         self.connection.clear_session(self.session_id);
+        if should_notify {
+            let handler = self
+                .lifecycle
+                .terminal_handler
+                .lock()
+                .expect("disk session terminal handler poisoned")
+                .clone();
+            if let Some(handler) = handler {
+                handler(error);
+            }
+        }
     }
 
     fn can_send_close_notice(&self) -> bool {

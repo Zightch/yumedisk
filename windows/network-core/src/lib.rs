@@ -1,3 +1,10 @@
+//! Shared network lifecycle primitives for host applications.
+//!
+//! `NetworkRuntime` is the host-independent endpoint/session boundary.  It
+//! owns endpoint reuse and the logical-session matrix, while
+//! `GatewayRuntime` only represents one physical connection generation and
+//! `ReconnectCoordinator` owns logical-session recovery for that endpoint.
+
 mod connection_authenticator;
 mod crypto_win32;
 mod diagnostics;
@@ -6,6 +13,7 @@ mod error;
 mod gateway_connection;
 mod hello_client;
 mod matrix_runtime;
+mod network_runtime;
 mod protocol_client;
 mod reconnectable_session;
 mod runtime_config;
@@ -29,6 +37,9 @@ pub mod client {
         ConnectionAttemptId, ConnectionGeneration, DesiredState, EndpointKey, EndpointPhase,
         LogicalSessionId, LogicalSessionState, MatrixError, MatrixEvent, MatrixRuntime,
         ReconnectPolicy, SessionBinding as MatrixSessionBinding, SessionPhase, SessionRevision,
+    };
+    pub use crate::network_runtime::{
+        AcquiredEndpoint, NetworkRuntime, NetworkSessionRequest, OpenedNetworkSession,
     };
     pub use crate::protocol_client::SessionCloseNotice;
     pub use crate::protocol_client::SessionDataChangedNotice;

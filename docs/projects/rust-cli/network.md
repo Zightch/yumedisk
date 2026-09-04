@@ -21,7 +21,12 @@
 ```text
 CliHost
   -> NetworkMountRegistry
-    -> GatewayConnection[*]
+    -> NetworkRuntime
+      -> endpoint[server_url]
+        -> GatewayRuntime
+        -> ReconnectCoordinator
+        -> generation/binding matrix
+      -> logical session[logical_session_id]
     -> MountedNetworkDisk[*]
       -> DiskSession
       -> NetworkMedia
@@ -90,14 +95,15 @@ CliHost
 
 ### `DiskSession`
 
-表示一条已打开 session：
+表示稳定的逻辑网络盘 session。它的当前物理 binding 不是逻辑身份的一部分：
 
-- 持有 `GatewayConnection`
-- 持有 `session_id`
+- `logical_session_id` 在整个逻辑盘生命周期内稳定
+- 当前 binding 携带 `connection generation` 和本轮 `wire session_id`
+- 可恢复 session 的认证材料、稳定 metadata 预期和等待中的 I/O 由独立的
+  `ReconnectCoordinator`/session 对象持有
 
 它负责：
 
-- `SessionDescribe`
 - 对左侧公开 `ReadAt`
 - 对左侧公开 `WriteAt`
 - 在真正发单次共享数据面请求前统一吸收 `60KiB` 限制并拆片
@@ -107,12 +113,16 @@ CliHost
 
 - `ConnHeartbeat`
 - connection 保活
+- endpoint 连接复用
+- 自己创建 socket 或第二个重连 worker
 
 补充口径：
 
 - `DiskSession::close()` 会先把本地状态切到 `closing`，再发送 `SessionCloseNotice`
 - 一旦 session 进入 `closing`，新的同 session `ReadAt / WriteAt` 会直接本地失败
-- 这一版还不会按 session 主动清扫已经进入 connection 普通队列的旧业务帧
+- 物理连接断开时仅清理当前 binding；自动重连 session 进入等待，连接恢复后重新执行
+  `AuthStart -> AuthFinish -> SessionOpen -> SessionDescribe`，校验稳定 metadata 后原子发布新 binding
+- 尚未发出的 I/O 可以在新 binding 上继续；已经发出但未收到回应的写请求不做无条件重复提交
 
 ### `MountedNetworkDisk`
 
@@ -164,6 +174,21 @@ CliHost
 
 当前 `remote_backend_id` 不保存在 `NetworkMedia`，而是保存在 `MountedNetworkDisk`，只用于本地重复拒绝与挂载注册管理。
 
+## NetworkRuntime 与矩阵边界
+
+`NetworkRuntime` 是 rust-cli 网络盘的唯一 endpoint/session 入口，负责：
+
+- 按规范化 `EndpointKey` 复用物理连接；同一 endpoint 同时只允许一个连接推进者；
+- 分配单调递增的 `ConnectionGeneration`，并把旧 generation 的事件隔离在矩阵边界之外；
+- 注册稳定的 `LogicalSessionId`，维护 endpoint 与 logical session 的映射；
+- 在同一物理连接的 control lane 中完成初始 `AuthStart/AuthFinish -> SessionOpen -> SessionDescribe`；
+- 为自动重连 session 创建一个 endpoint 级 `ReconnectCoordinator`，恢复时重新认证、开盘、描述并原子替换 binding；
+- 向宿主提供 endpoint/session 快照，宿主不再复制一份连接池或 generation 状态。
+
+`GatewayRuntime` 只承载当前物理 connection、generation、控制 lane 和物理生命周期事件。逻辑 session 的注册表、恢复 worker、binding 等待和 terminal 收束由 `ReconnectCoordinator` 持有；`CliHost` 只负责 stdio 命令、`BackendRust` target 与 `NetworkMedia` 的宿主绑定。
+
+因此同一 endpoint 上可以同时存在多个逻辑盘，即使它们的 reconnect 策略不同，也不会用一个盘的生命周期覆盖其他盘。自动重连只清理和替换对应 logical session 的 binding；`backend_id` 变化本身不构成逻辑盘失效，只有稳定 metadata 或明确协议终态不匹配才收束对应 session。
+
 ## claim code 口径
 
 当前 `rust-cli` 的 claim code 规则为：
@@ -181,7 +206,7 @@ CliHost
 
 当前 `rust-cli shell` 的相关命令面固定为：
 
-- `auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>]`
+- `auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnect=<true|false>]`
 - `cc [fifo=<n>] [lru=<n>] [temps=<n>] [tempio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]`
 - `nc [compress=<true|false>]`
 
@@ -212,26 +237,29 @@ CliHost
 
 ## 连接复用边界
 
-当前连接池键固定为 gateway endpoint 地址字符串。
+当前 `NetworkRuntime` 的 endpoint 键固定为规范化 gateway endpoint 地址字符串。
 
 直接结果：
 
-- 同一 gateway 地址上的不同盘认证与会话会优先复用同一条 `GatewayConnection`
-- 不同 gateway 地址使用不同连接
-- 多条 connection 之间互不共享 `auth_id`、session 或 pending request
+- 同一 gateway 地址上的不同盘认证与会话会优先复用同一条物理 `GatewayConnection`
+- 同一 endpoint 只有一个连接推进者和一个 `ReconnectCoordinator`
+- 不同 gateway 地址使用不同物理连接
+- endpoint 的 physical generation 与逻辑 session/binding 通过 `NetworkRuntime` 矩阵接线
+- 多条 connection 之间互不共享 `auth_id`、wire session 或 pending request
 
-当前连接复用不按 `disk_id` 切分。
+当前连接复用不按 `disk_id` 切分；`disk_id` 只参与逻辑盘唯一性判断。
 
 ## 当前挂载主链
 
 `mount_network_disk` 当前固定执行：
 
 ```text
-acquire/reuse GatewayConnection
-  -> authenticate(claim_code)
-  -> SessionOpen(auth_id)
-  -> build DiskSession
-  -> SessionDescribe(session_id)
+NetworkRuntime::open_session(NetworkSessionRequest)
+  -> ensure/reuse endpoint and physical connection
+  -> control lane: authenticate(claim_code)
+  -> control lane: SessionOpen(auth_id)
+  -> control lane: SessionDescribe(session_id)
+  -> create logical DiskSession + binding
   -> duplicate check by (server_url, remote_disk_id) and (server_url, remote_backend_id)
   -> resolve actual data path by (metadata.read_only, auth cache toggle)
   -> bind NetworkMedia(disk_id, session, metadata, cache_enabled, cache_defaults)
@@ -331,15 +359,15 @@ I/O 的固定口径为：
 
 - session 被主动关闭时：直接卸载并清理该盘
 - 收到 `SessionCloseNotice` 时：标记对应盘等待清理，然后卸载
-- connection 断开或 `ConnHeartbeat` 超时时：标记该 connection 名下全部盘等待清理，然后卸载
+- connection 断开或 `ConnHeartbeat` 超时时：
+  - `reconnect=false` 的 session 沿用失效/清理策略
+  - `reconnect=true` 的 session 保留挂载对象，清理旧 binding，进入等待并由 coordinator 自动恢复
 - `NetworkMedia` 读写遇到终态错误时：触发 invalidation handler，标记该盘等待清理，然后卸载
 
 当前不引入：
 
-- 假死挂起态
-- 自动重连
-- 自动 reopen
-- 失效后继续保留挂载对象
+- 跨物理 generation 复制旧 `auth_id`、wire `session_id` 或 pending request
+- 对未确认的写请求无条件重复提交
 
 补充口径：
 

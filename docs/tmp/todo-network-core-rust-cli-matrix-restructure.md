@@ -175,7 +175,7 @@ server_url A
 
 ### 2.3 当前 GatewayRuntime 的职责混合
 
-当前 `GatewayRuntime` 主要按 `server_url` 复用，并持有：
+进入本 TODO 前，`GatewayRuntime` 主要按 `server_url` 复用，并曾持有：
 
 - 当前 `GatewayConnection`。
 - 当前物理 binding 和 generation。
@@ -185,7 +185,7 @@ server_url A
 - 断开、notice、terminal 和诊断回调。
 - 连接恢复 worker。
 
-当前实现已经不是最初的“一次连接永远不变”，但 runtime 仍然直接拥有 session 注册表并参与 session 恢复。这导致 connection manager、session registry 和 binding coordinator 的职责没有完全分开，后续新增 rescan、add、import 或其他连接管理时容易继续形成包含式关系。
+这正是本 TODO 要消除的旧边界：连接 manager、session registry 和 binding coordinator 不能继续由同一个 runtime 直接包含。实现完成后，session 注册表和恢复 worker 已移动到 endpoint 级 `ReconnectCoordinator`；`GatewayRuntime` 仅通过弱引用接收/转发协调事件，不再保存 logical session 列表。
 
 ### 2.4 当前 DiskSession 的职责边界
 
@@ -212,7 +212,7 @@ SessionBinding
 
 ### 2.5 当前 rust-cli 的宿主结构
 
-当前 `windows/rust-cli/src/cli/host.rs` 仍维护：
+进入本 TODO 前，`windows/rust-cli/src/cli/host.rs` 仍维护：
 
 - 按 `server_url` 索引的 `GatewayConnection`。
 - 按 `server_url` 索引的 `GatewayRuntime`。
@@ -220,7 +220,7 @@ SessionBinding
 - 网络盘的 `DiskSession`、metadata、cache 和 reconnect 配置。
 - connection acquire、复用、cleanup 和 session close 的业务判断。
 
-当前网络挂载流程大致为：
+旧网络挂载流程大致为：
 
 ```text
 acquire_connection(server_url)
@@ -234,7 +234,7 @@ acquire_connection(server_url)
   -> BackendRust::create_managed_disk
 ```
 
-这条流程可以作为用户可见的 `auth` 命令语义继续保留，但 connection/session 的真正调度不能长期留在 `CliHost`。
+这条流程的用户可见 `auth` 命令语义继续保留，但实现已经迁移到 `NetworkRuntime::open_session`；`CliHost` 不再直接执行 auth/open/describe，也不再维护第二套 connection、runtime、matrix 或 reconnect 状态。
 
 ### 2.6 当前 rust-cli 的 stdio 和协议启动边界
 
@@ -1343,6 +1343,23 @@ T9  IO resumed/completed
 - Linux server 公网小流量联调通过。
 - 必要时 GPD 低性能实机验证通过或记录明确的环境性限制。
 - 代码、正式文档、AGENTS、progress 和 TODO 已同步到唯一实现口径。
-- 旧入口、旧兼容桥和失效测试已删除。
+- 旧的 host 连接/重连主路径和失效测试已删除；为兼容尚未迁移的 Tauri 调用方保留的旧构造入口只能委托到同一个 `ReconnectCoordinator`，不得形成第二份状态或 worker。
 
 在以上证据完成前，不把 rust-cli 实验结果直接宣称为 tauri-client 已完成；Tauri 只能在后续接入同一个已验证的 `network-core` 模型。
+
+## 8. 当前实现进度
+
+### 8.1 已完成的代码收束
+
+- `NetworkRuntime` 已成为 rust-cli 初始连接、认证、开盘、描述、逻辑 session 注册和矩阵 binding 的唯一入口。
+- 同一规范化 endpoint 的并发 acquire 只产生一个物理连接推进者，generation 由 endpoint 级单调计数器分配。
+- `GatewayRuntime` 已移除 logical session 弱引用列表、session 注册序号和 worker 所有权；这些状态归 endpoint 级 `ReconnectCoordinator`。
+- 自动重连使用稳定 logical session 和可替换 binding；恢复时重新执行认证、开盘和描述，不复用旧 wire session 或旧请求上下文。
+- `rust-cli` 的 `CliHost` 已删除原有 connection/runtime/matrix 的重复维护和直接 auth/open/describe 编排，只把 stdio 参数转换为 `NetworkSessionRequest` 并负责 BackendRust/NetworkMedia 适配。
+- 已覆盖 endpoint 复用、generation 单调性、完整 attach、矩阵初始 binding、自动重连 binding 切换、逻辑 session 注销以及同一 runtime 复用单一协调器的测试。
+- `network-core` 全量单线程测试通过：108 个；`rust-cli` 全量单线程测试通过：72 个；`tauri-client` 后端 `cargo check` 通过。
+- rust-cli 网络正式文档和 `windows/rust-cli/AGENTS.md` 已同步到新的唯一入口和职责边界。
+
+### 8.2 进入真实联调前的剩余事项
+
+代码重构和 rust-cli 改造已经完成，但本 TODO 的真实环境验收尚未完成。开始联调前仍需重新执行格式、编译和 diff 检查，确认最终提交号及各构建产物 SHA-256；然后才在本次临时替代主机上运行本地 server、rust-cli 断线恢复和 Linux server 公网冒烟。2080Ti 主机属于本轮临时联调环境，不写入正式联调文档。
