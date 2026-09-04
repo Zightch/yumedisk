@@ -26,29 +26,6 @@ const std::array<DeviceSpec, 2> kDeviceSpecs = {{
 
 namespace {
 
-const char* kOutputSchema = "v1";
-
-void WriteEvent(
-    const char* level,
-    const char* event,
-    const wchar_t* device,
-    const Json::Value& data
-) {
-    Json::Value root(Json::objectValue);
-    root["schema"] = kOutputSchema;
-    root["level"] = level;
-    root["event"] = event;
-    root["device"] = (device != nullptr) ? JsonText(device) : Json::Value(Json::nullValue);
-    root["data"] = data;
-
-    Json::StreamWriterBuilder builder;
-    builder["indentation"] = "";
-    builder["commentStyle"] = "None";
-    builder["enableYAMLCompatibility"] = false;
-
-    std::cout << Json::writeString(builder, root) << std::endl;
-}
-
 fs::path GetExecutablePath() {
     std::wstring buffer(MAX_PATH, L'\0');
 
@@ -67,6 +44,10 @@ fs::path GetExecutablePath() {
 
         buffer.resize(buffer.size() * 2);
     }
+}
+
+void WriteLogLine(std::ostream& stream, const std::string& prefix, const std::wstring& message) {
+    stream << prefix << WideToUtf8(message) << std::endl;
 }
 
 }  // namespace
@@ -110,99 +91,85 @@ std::string WideToUtf8(const wchar_t* value) {
     return WideToUtf8(std::wstring(value));
 }
 
-Json::Value JsonText(const std::string& value) {
-    return Json::Value(value);
+void LogInfo(const std::wstring& message) {
+    WriteLogLine(std::cout, "[信息] ", message);
 }
 
-Json::Value JsonText(const std::wstring& value) {
-    return Json::Value(WideToUtf8(value));
+void LogError(const std::wstring& message) {
+    WriteLogLine(std::cerr, "[错误] ", message);
 }
 
-Json::Value JsonText(const wchar_t* value) {
-    return Json::Value(WideToUtf8(value));
+void LogInfoDevice(const wchar_t* device, const std::wstring& message) {
+    const std::string prefix =
+        std::string("[信息][") + WideToUtf8(device) + "] ";
+    WriteLogLine(std::cout, prefix, message);
 }
 
-Json::Value JsonTextArray(const std::vector<std::wstring>& values) {
-    Json::Value array(Json::arrayValue);
-    for (const std::wstring& value : values) {
-        array.append(WideToUtf8(value));
-    }
-
-    return array;
-}
-
-Json::Value JsonUint(DWORD value) {
-    return Json::Value(static_cast<Json::UInt>(value));
-}
-
-Json::Value JsonSize(size_t value) {
-    return Json::Value(static_cast<Json::UInt64>(value));
-}
-
-Json::Value JsonObject(
-    std::initializer_list<std::pair<const char*, Json::Value>> fields
-) {
-    Json::Value object(Json::objectValue);
-    for (const auto& field : fields) {
-        object[field.first] = field.second;
-    }
-
-    return object;
-}
-
-void WriteInfoEvent(const char* event, const Json::Value& data) {
-    WriteEvent("info", event, nullptr, data);
-}
-
-void WriteInfoDeviceEvent(
-    const char* event,
-    const wchar_t* device,
-    const Json::Value& data
-) {
-    WriteEvent("info", event, device, data);
-}
-
-void WriteErrorEvent(const char* event, const Json::Value& data) {
-    WriteEvent("error", event, nullptr, data);
-}
-
-void WriteErrorDeviceEvent(
-    const char* event,
-    const wchar_t* device,
-    const Json::Value& data
-) {
-    WriteEvent("error", event, device, data);
+void LogErrorDevice(const wchar_t* device, const std::wstring& message) {
+    const std::string prefix =
+        std::string("[错误][") + WideToUtf8(device) + "] ";
+    WriteLogLine(std::cerr, prefix, message);
 }
 
 std::wstring GetLastErrorMessage(DWORD error) {
-    wchar_t* buffer = nullptr;
-    const DWORD length = FormatMessageW(
-        FORMAT_MESSAGE_ALLOCATE_BUFFER |
-            FORMAT_MESSAGE_FROM_SYSTEM |
-            FORMAT_MESSAGE_IGNORE_INSERTS,
-        nullptr,
-        error,
-        0,
-        reinterpret_cast<LPWSTR>(&buffer),
-        0,
-        nullptr);
-
-    std::wstring message;
-    if (length != 0 && buffer != nullptr) {
-        message.assign(buffer, length);
+    auto trimMessage = [](std::wstring message) {
         while (!message.empty() &&
                (message.back() == L'\r' || message.back() == L'\n' || message.back() == L' ')) {
             message.pop_back();
         }
-    } else {
-        message = L"unknown error";
+        return message;
+    };
+
+    auto formatFromModule = [&](HMODULE module) -> std::wstring {
+        wchar_t* buffer = nullptr;
+        DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+            FORMAT_MESSAGE_FROM_SYSTEM |
+            FORMAT_MESSAGE_IGNORE_INSERTS;
+        if (module != nullptr) {
+            flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                FORMAT_MESSAGE_FROM_HMODULE |
+                FORMAT_MESSAGE_IGNORE_INSERTS;
+        }
+
+        const DWORD length = FormatMessageW(
+            flags,
+            module,
+            error,
+            0,
+            reinterpret_cast<LPWSTR>(&buffer),
+            0,
+            nullptr);
+        std::wstring message;
+        if (length != 0 && buffer != nullptr) {
+            message = trimMessage(std::wstring(buffer, length));
+        }
+        if (buffer != nullptr) {
+            LocalFree(buffer);
+        }
+        return message;
+    };
+
+    std::wstring message = formatFromModule(nullptr);
+    if (message.empty()) {
+        HMODULE setupApi = LoadLibraryW(L"setupapi.dll");
+        if (setupApi != nullptr) {
+            message = formatFromModule(setupApi);
+            FreeLibrary(setupApi);
+        }
     }
 
-    if (buffer != nullptr) {
-        LocalFree(buffer);
-    }
+    wchar_t codeBuffer[48] = {};
+    swprintf_s(
+        codeBuffer,
+        L"0x%08X (%lu)",
+        error,
+        static_cast<unsigned long>(error));
 
-    return message;
+    // SetupAPI / driver-store failures often have no system text; always surface the raw code.
+    if (message.empty()) {
+        return std::wstring(L"错误码 ") + codeBuffer;
+    }
+    return message + L" [错误码 " + codeBuffer + L"]";
 }
 
 fs::path GetPackageRootFromExecutable() {

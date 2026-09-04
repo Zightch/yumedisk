@@ -4,7 +4,6 @@
     <YumeDriverSigningSubjectName Condition="'$(YumeDriverSigningSubjectName)' == ''">CN=YumeDisk Driver Certificate</YumeDriverSigningSubjectName>
     <YumeDriverCertDir Condition="'$(YumeDriverCertDir)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\YumeDiskCert\driver'))</YumeDriverCertDir>
     <YumeDriverCertPath Condition="'$(YumeDriverCertPath)' == ''">$(YumeDriverCertDir)\YumeDiskDriver.cer</YumeDriverCertPath>
-    <YumeDriverKeyPath Condition="'$(YumeDriverKeyPath)' == ''">$(YumeDriverCertDir)\YumeDiskDriver.key</YumeDriverKeyPath>
     <YumeDriverSigningScript Condition="'$(YumeDriverSigningScript)' == ''">$(MSBuildThisFileDirectory)YumeDriverSelfSign.ps1</YumeDriverSigningScript>
   </PropertyGroup>
 
@@ -12,13 +11,13 @@
     Name="YumeSignDriverBinary"
     AfterTargets="DriverTestSign;DriverProductionSign"
     Condition="'$(ConfigurationType)' == 'Driver' and Exists('$(TargetPath)') and Exists('$(YumeDriverSigningScript)')">
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(YumeDriverSigningScript)&quot; -Action SignBinary -SubjectName &quot;$(YumeDriverSigningSubjectName)&quot; -CertPath &quot;$(YumeDriverCertPath)&quot; -KeyPath &quot;$(YumeDriverKeyPath)&quot; -FilePath &quot;$(TargetPath)&quot;" />
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(YumeDriverSigningScript)&quot; -Action SignBinary -SubjectName &quot;$(YumeDriverSigningSubjectName)&quot; -CertPath &quot;$(YumeDriverCertPath)&quot; -FilePath &quot;$(TargetPath)&quot;" />
   </Target>
 
   <Target
     Name="YumeFinalizeDriverPackage"
     AfterTargets="PackageTestSign;PackageProductionSign"
     Condition="'$(ConfigurationType)' == 'Driver' and Exists('$(PackageDir)') and Exists('$(YumeDriverSigningScript)')">
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(YumeDriverSigningScript)&quot; -Action FinalizePackage -SubjectName &quot;$(YumeDriverSigningSubjectName)&quot; -CertPath &quot;$(YumeDriverCertPath)&quot; -KeyPath &quot;$(YumeDriverKeyPath)&quot; -FilePath &quot;$(TargetPath)&quot; -PackageDir &quot;$(PackageDir).&quot;" />
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(YumeDriverSigningScript)&quot; -Action FinalizePackage -SubjectName &quot;$(YumeDriverSigningSubjectName)&quot; -CertPath &quot;$(YumeDriverCertPath)&quot; -FilePath &quot;$(TargetPath)&quot; -PackageDir &quot;$(PackageDir).&quot;" />
   </Target>
 </Project>

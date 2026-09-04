@@ -145,6 +145,82 @@ bool RemoveCertificateFromStore(
     return true;
 }
 
+std::wstring GetCertificateDisplayName(PCCERT_CONTEXT context) {
+    const DWORD subjectLength = CertGetNameStringW(
+        context,
+        CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        0,
+        nullptr,
+        nullptr,
+        0);
+    if (subjectLength <= 1) {
+        return {};
+    }
+
+    std::wstring subject(subjectLength, L'\0');
+    CertGetNameStringW(
+        context,
+        CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        0,
+        nullptr,
+        subject.data(),
+        subjectLength);
+    subject.resize(subjectLength - 1);
+    return subject;
+}
+
+bool RemoveCertificatesBySubjectFromStore(
+    const std::wstring& subjectDisplayName,
+    const wchar_t* storeName,
+    size_t* removedCount,
+    std::wstring* errorMessage
+) {
+    HCERTSTORE store = OpenLocalMachineStore(storeName);
+    if (store == nullptr) {
+        if (errorMessage != nullptr) {
+            *errorMessage = GetLastErrorMessage(GetLastError());
+        }
+        return false;
+    }
+
+    size_t removed = 0;
+    PCCERT_CONTEXT current = nullptr;
+    while ((current = CertEnumCertificatesInStore(store, current)) != nullptr) {
+        const std::wstring displayName = GetCertificateDisplayName(current);
+        if (!EqualInsensitive(displayName, subjectDisplayName)) {
+            continue;
+        }
+
+        PCCERT_CONTEXT toDelete = CertDuplicateCertificateContext(current);
+        if (toDelete == nullptr) {
+            if (errorMessage != nullptr) {
+                *errorMessage = GetLastErrorMessage(GetLastError());
+            }
+            CertFreeCertificateContext(current);
+            CertCloseStore(store, 0);
+            return false;
+        }
+
+        if (!CertDeleteCertificateFromStore(toDelete)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = GetLastErrorMessage(GetLastError());
+            }
+            CertFreeCertificateContext(current);
+            CertCloseStore(store, 0);
+            return false;
+        }
+
+        ++removed;
+    }
+
+    if (removedCount != nullptr) {
+        *removedCount = removed;
+    }
+
+    CertCloseStore(store, 0);
+    return true;
+}
+
 }  // namespace
 
 bool InstallCertificates(const std::vector<CertificateSpec>& certificates) {
@@ -157,15 +233,8 @@ bool InstallCertificates(const std::vector<CertificateSpec>& certificates) {
         std::wstring publisherError;
 
         if (!EnsureCertificateInStore(certificate, L"ROOT", &rootAdded, &rootError)) {
-            WriteErrorEvent(
-                "certificate_install_failed",
-                JsonObject({
-                    {"certificate_path", JsonText(certificate.path.native())},
-                    {"subject", JsonText(certificate.subject)},
-                    {"thumbprint", JsonText(certificate.thumbprint)},
-                    {"store", JsonText("Root")},
-                    {"error", JsonText(rootError)}
-                }));
+            LogError(
+                L"安装证书失败（Root）：" + certificate.subject + L" — " + rootError);
             ok = false;
             continue;
         }
@@ -175,28 +244,18 @@ bool InstallCertificates(const std::vector<CertificateSpec>& certificates) {
                 L"TrustedPublisher",
                 &publisherAdded,
                 &publisherError)) {
-            WriteErrorEvent(
-                "certificate_install_failed",
-                JsonObject({
-                    {"certificate_path", JsonText(certificate.path.native())},
-                    {"subject", JsonText(certificate.subject)},
-                    {"thumbprint", JsonText(certificate.thumbprint)},
-                    {"store", JsonText("TrustedPublisher")},
-                    {"error", JsonText(publisherError)}
-                }));
+            LogError(
+                L"安装证书失败（TrustedPublisher）：" + certificate.subject + L" — " +
+                publisherError);
             ok = false;
             continue;
         }
 
-        WriteInfoEvent(
-            (rootAdded || publisherAdded) ? "certificate_installed" : "certificate_present",
-            JsonObject({
-                {"certificate_path", JsonText(certificate.path.native())},
-                {"subject", JsonText(certificate.subject)},
-                {"thumbprint", JsonText(certificate.thumbprint)},
-                {"root_store_added", Json::Value(rootAdded)},
-                {"trusted_publisher_store_added", Json::Value(publisherAdded)}
-            }));
+        if (rootAdded || publisherAdded) {
+            LogInfo(L"已安装证书：" + certificate.subject + L"（" + certificate.thumbprint + L"）");
+        } else {
+            LogInfo(L"证书已存在：" + certificate.subject + L"（" + certificate.thumbprint + L"）");
+        }
     }
 
     return ok;
@@ -212,15 +271,8 @@ bool RemoveCertificates(const std::vector<CertificateSpec>& certificates) {
         std::wstring publisherError;
 
         if (!RemoveCertificateFromStore(certificate, L"ROOT", &rootRemoved, &rootError)) {
-            WriteErrorEvent(
-                "certificate_remove_failed",
-                JsonObject({
-                    {"certificate_path", JsonText(certificate.path.native())},
-                    {"subject", JsonText(certificate.subject)},
-                    {"thumbprint", JsonText(certificate.thumbprint)},
-                    {"store", JsonText("Root")},
-                    {"error", JsonText(rootError)}
-                }));
+            LogError(
+                L"移除证书失败（Root）：" + certificate.subject + L" — " + rootError);
             ok = false;
         }
 
@@ -229,40 +281,63 @@ bool RemoveCertificates(const std::vector<CertificateSpec>& certificates) {
                 L"TrustedPublisher",
                 &publisherRemoved,
                 &publisherError)) {
-            WriteErrorEvent(
-                "certificate_remove_failed",
-                JsonObject({
-                    {"certificate_path", JsonText(certificate.path.native())},
-                    {"subject", JsonText(certificate.subject)},
-                    {"thumbprint", JsonText(certificate.thumbprint)},
-                    {"store", JsonText("TrustedPublisher")},
-                    {"error", JsonText(publisherError)}
-                }));
+            LogError(
+                L"移除证书失败（TrustedPublisher）：" + certificate.subject + L" — " +
+                publisherError);
             ok = false;
         }
 
         if (!rootRemoved && !publisherRemoved) {
-            WriteInfoEvent(
-                "certificate_absent",
-                JsonObject({
-                    {"certificate_path", JsonText(certificate.path.native())},
-                    {"subject", JsonText(certificate.subject)},
-                    {"thumbprint", JsonText(certificate.thumbprint)}
-                }));
+            LogInfo(L"证书不存在（已跳过）：" + certificate.subject);
         } else {
-            WriteInfoEvent(
-                "certificate_removed",
-                JsonObject({
-                    {"certificate_path", JsonText(certificate.path.native())},
-                    {"subject", JsonText(certificate.subject)},
-                    {"thumbprint", JsonText(certificate.thumbprint)},
-                    {"root_store_removed", Json::Value(rootRemoved)},
-                    {"trusted_publisher_store_removed", Json::Value(publisherRemoved)}
-                }));
+            LogInfo(L"已移除证书：" + certificate.subject + L"（" + certificate.thumbprint + L"）");
         }
     }
 
     return ok;
+}
+
+bool RemoveCertificatesBySubject(const std::wstring& subjectDisplayName) {
+    size_t rootRemoved = 0;
+    size_t publisherRemoved = 0;
+    std::wstring rootError;
+    std::wstring publisherError;
+    bool ok = true;
+
+    if (!RemoveCertificatesBySubjectFromStore(
+            subjectDisplayName,
+            L"ROOT",
+            &rootRemoved,
+            &rootError)) {
+        LogError(L"按主题移除证书失败（Root）：" + subjectDisplayName + L" — " + rootError);
+        ok = false;
+    }
+
+    if (!RemoveCertificatesBySubjectFromStore(
+            subjectDisplayName,
+            L"TrustedPublisher",
+            &publisherRemoved,
+            &publisherError)) {
+        LogError(
+            L"按主题移除证书失败（TrustedPublisher）：" + subjectDisplayName + L" — " +
+            publisherError);
+        ok = false;
+    }
+
+    if (!ok) {
+        return false;
+    }
+
+    if (rootRemoved == 0 && publisherRemoved == 0) {
+        LogInfo(L"未找到主题为“" + subjectDisplayName + L"”的证书（已跳过）");
+    } else {
+        LogInfo(
+            L"已按主题移除证书：“" + subjectDisplayName + L"”（Root " +
+            std::to_wstring(rootRemoved) + L" 份，TrustedPublisher " +
+            std::to_wstring(publisherRemoved) + L" 份）");
+    }
+
+    return true;
 }
 
 }  // namespace devtidy

@@ -6,6 +6,6 @@ namespace devtidy {
 
 bool RunInstall(const fs::path& packageRoot);
 bool RunUninstall(const fs::path& packageRoot);
-void PrintUsage();
+bool RunPurge(const fs::path& packageRoot);
 
 }  // namespace devtidy

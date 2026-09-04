@@ -1,15 +1,14 @@
 #pragma once
 
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 
 #include <Windows.h>
-#include <json/json.h>
 
 #include <array>
 #include <filesystem>
-#include <initializer_list>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace devtidy {
@@ -45,7 +44,8 @@ enum class CertificateMode {
 
 enum class RunMode {
     Install,
-    Uninstall
+    Uninstall,
+    Purge
 };
 
 extern const std::array<DeviceSpec, 2> kDeviceSpecs;
@@ -53,25 +53,10 @@ extern const std::array<DeviceSpec, 2> kDeviceSpecs;
 std::string WideToUtf8(const std::wstring& value);
 std::string WideToUtf8(const wchar_t* value);
 
-Json::Value JsonText(const std::string& value);
-Json::Value JsonText(const std::wstring& value);
-Json::Value JsonText(const wchar_t* value);
-Json::Value JsonTextArray(const std::vector<std::wstring>& values);
-Json::Value JsonUint(DWORD value);
-Json::Value JsonSize(size_t value);
-Json::Value JsonObject(
-    std::initializer_list<std::pair<const char*, Json::Value>> fields = {});
-
-void WriteInfoEvent(const char* event, const Json::Value& data = JsonObject());
-void WriteInfoDeviceEvent(
-    const char* event,
-    const wchar_t* device,
-    const Json::Value& data = JsonObject());
-void WriteErrorEvent(const char* event, const Json::Value& data = JsonObject());
-void WriteErrorDeviceEvent(
-    const char* event,
-    const wchar_t* device,
-    const Json::Value& data = JsonObject());
+void LogInfo(const std::wstring& message);
+void LogError(const std::wstring& message);
+void LogInfoDevice(const wchar_t* device, const std::wstring& message);
+void LogErrorDevice(const wchar_t* device, const std::wstring& message);
 
 std::wstring GetLastErrorMessage(DWORD error);
 fs::path GetPackageRootFromExecutable();

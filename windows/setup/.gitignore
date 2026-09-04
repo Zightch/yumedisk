@@ -1,0 +1,7 @@
+# Build staging and outputs
+/staging/
+/output/
+/vendor/
+
+# Production-signed driver binaries placed locally for packaging
+/sys/*.sys

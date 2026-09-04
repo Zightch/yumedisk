@@ -97,7 +97,7 @@ bool UninstallDeviceByInstanceId(
         reinterpret_cast<DiUninstallDeviceFn>(GetProcAddress(newdevModule, "DiUninstallDevice"));
     if (uninstallDevice == nullptr) {
         if (errorMessage != nullptr) {
-            *errorMessage = L"DiUninstallDevice not available in newdev.dll";
+            *errorMessage = L"newdev.dll 中找不到 DiUninstallDevice";
         }
         FreeLibrary(newdevModule);
         return false;
@@ -153,7 +153,7 @@ bool UninstallDeviceByInstanceId(
     SetupDiDestroyDeviceInfoList(info);
     FreeLibrary(newdevModule);
     if (!removed && errorMessage != nullptr) {
-        *errorMessage = L"device instance not found";
+        *errorMessage = L"未找到设备实例";
     }
     return removed;
 }
@@ -196,13 +196,9 @@ size_t ChoosePrimaryDeviceIndex(const std::vector<DeviceInstance>& devices) {
 bool CreateRootDevice(const DeviceSpec& spec, std::wstring* createdInstanceId) {
     HDEVINFO info = SetupDiCreateDeviceInfoList(spec.classGuid, nullptr);
     if (info == INVALID_HANDLE_VALUE) {
-        WriteErrorDeviceEvent(
-            "device_info_list_failed",
+        LogErrorDevice(
             spec.name,
-            JsonObject({
-                {"error_code", JsonUint(GetLastError())},
-                {"error", JsonText(GetLastErrorMessage(GetLastError()))}
-            }));
+            L"创建设备信息列表失败：" + GetLastErrorMessage(GetLastError()));
         return false;
     }
 
@@ -218,13 +214,7 @@ bool CreateRootDevice(const DeviceSpec& spec, std::wstring* createdInstanceId) {
             DICD_GENERATE_ID,
             &devInfoData)) {
         const DWORD error = GetLastError();
-        WriteErrorDeviceEvent(
-            "device_create_failed",
-            spec.name,
-            JsonObject({
-                {"error_code", JsonUint(error)},
-                {"error", JsonText(GetLastErrorMessage(error))}
-            }));
+        LogErrorDevice(spec.name, L"创建设备失败：" + GetLastErrorMessage(error));
         SetupDiDestroyDeviceInfoList(info);
         return false;
     }
@@ -240,26 +230,14 @@ bool CreateRootDevice(const DeviceSpec& spec, std::wstring* createdInstanceId) {
             reinterpret_cast<const BYTE*>(hardwareIds.c_str()),
             static_cast<DWORD>(hardwareIds.size() * sizeof(wchar_t)))) {
         const DWORD error = GetLastError();
-        WriteErrorDeviceEvent(
-            "device_hwid_failed",
-            spec.name,
-            JsonObject({
-                {"error_code", JsonUint(error)},
-                {"error", JsonText(GetLastErrorMessage(error))}
-            }));
+        LogErrorDevice(spec.name, L"设置硬件 ID 失败：" + GetLastErrorMessage(error));
         SetupDiDestroyDeviceInfoList(info);
         return false;
     }
 
     if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, info, &devInfoData)) {
         const DWORD error = GetLastError();
-        WriteErrorDeviceEvent(
-            "device_register_failed",
-            spec.name,
-            JsonObject({
-                {"error_code", JsonUint(error)},
-                {"error", JsonText(GetLastErrorMessage(error))}
-            }));
+        LogErrorDevice(spec.name, L"注册设备失败：" + GetLastErrorMessage(error));
         SetupDiDestroyDeviceInfoList(info);
         return false;
     }
@@ -288,26 +266,17 @@ bool BindDriverToHardwareId(const DeviceSpec& spec, const fs::path& infPath) {
             INSTALLFLAG_FORCE,
             &rebootRequired)) {
         const DWORD error = GetLastError();
-        WriteErrorDeviceEvent(
-            "device_bind_failed",
+        LogErrorDevice(
             spec.name,
-            JsonObject({
-                {"source_inf", JsonText(infPath.native())},
-                {"hardware_id", JsonText(spec.hardwareId)},
-                {"error_code", JsonUint(error)},
-                {"error", JsonText(GetLastErrorMessage(error))}
-            }));
+            L"绑定驱动失败：" + GetLastErrorMessage(error) + L" — " + infPath.native());
         return false;
     }
 
-    WriteInfoDeviceEvent(
-        "device_bound",
-        spec.name,
-        JsonObject({
-            {"source_inf", JsonText(infPath.native())},
-            {"hardware_id", JsonText(spec.hardwareId)},
-            {"need_reboot", Json::Value(rebootRequired != FALSE)}
-        }));
+    std::wstring message = L"已绑定驱动：" + infPath.native();
+    if (rebootRequired != FALSE) {
+        message += L"（需要重启）";
+    }
+    LogInfoDevice(spec.name, message);
     return true;
 }
 
@@ -327,32 +296,17 @@ bool EnsureDriverPackage(const DeviceSpec& spec, const fs::path& infPath) {
             nullptr)) {
         const DWORD error = GetLastError();
         if (error != ERROR_FILE_EXISTS) {
-            WriteErrorDeviceEvent(
-                "package_stage_failed",
+            LogErrorDevice(
                 spec.name,
-                JsonObject({
-                    {"source_inf", JsonText(infPath.native())},
-                    {"error_code", JsonUint(error)},
-                    {"error", JsonText(GetLastErrorMessage(error))}
-                }));
+                L"驱动包入库失败：" + GetLastErrorMessage(error) + L" — " + infPath.native());
             return false;
         }
 
-        WriteInfoDeviceEvent(
-            "package_present",
-            spec.name,
-            JsonObject({
-                {"source_inf", JsonText(infPath.native())}
-            }));
+        LogInfoDevice(spec.name, L"驱动包已就绪：" + infPath.native());
         return true;
     }
 
-    WriteInfoDeviceEvent(
-        "package_staged",
-        spec.name,
-        JsonObject({
-            {"published_inf", JsonText(publishedInf)}
-        }));
+    LogInfoDevice(spec.name, L"驱动包已就绪：" + std::wstring(publishedInf));
     return true;
 }
 
@@ -369,14 +323,9 @@ bool EnsureUniqueDevice(const DeviceSpec& spec, const fs::path& infPath) {
             return false;
         }
 
-        WriteInfoDeviceEvent(
-            "device_created",
+        LogInfoDevice(
             spec.name,
-            JsonObject({
-                {"instance_id", JsonText(createdInstanceId)},
-                {"instance_count", JsonSize(1)},
-                {"duplicate_count", JsonSize(0)}
-            }));
+            L"设备已创建：" + (createdInstanceId.empty() ? L"（未知实例）" : createdInstanceId));
         return true;
     }
 
@@ -385,14 +334,11 @@ bool EnsureUniqueDevice(const DeviceSpec& spec, const fs::path& infPath) {
     }
 
     const size_t keepIndex = ChoosePrimaryDeviceIndex(devices);
-    WriteInfoDeviceEvent(
-        "device_kept",
+    LogInfoDevice(
         spec.name,
-        JsonObject({
-            {"instance_id", JsonText(devices[keepIndex].instanceId)},
-            {"instance_count", JsonSize(devices.size())},
-            {"duplicate_count", JsonSize(devices.size() - 1)}
-        }));
+        L"保留设备实例：" + devices[keepIndex].instanceId + L"（共 " +
+            std::to_wstring(devices.size()) + L" 个，重复 " +
+            std::to_wstring(devices.size() - 1) + L" 个）");
 
     bool ok = true;
     for (size_t index = 0; index < devices.size(); ++index) {
@@ -403,24 +349,18 @@ bool EnsureUniqueDevice(const DeviceSpec& spec, const fs::path& infPath) {
         bool needReboot = false;
         std::wstring errorMessage;
         if (!UninstallDeviceByInstanceId(devices[index].instanceId, &needReboot, &errorMessage)) {
-            WriteErrorDeviceEvent(
-                "device_remove_failed",
+            LogErrorDevice(
                 spec.name,
-                JsonObject({
-                    {"instance_id", JsonText(devices[index].instanceId)},
-                    {"error", JsonText(errorMessage)}
-                }));
+                L"移除设备失败：" + devices[index].instanceId + L" — " + errorMessage);
             ok = false;
             continue;
         }
 
-        WriteInfoDeviceEvent(
-            "device_removed",
-            spec.name,
-            JsonObject({
-                {"instance_id", JsonText(devices[index].instanceId)},
-                {"need_reboot", Json::Value(needReboot)}
-            }));
+        std::wstring message = L"已移除重复设备：" + devices[index].instanceId;
+        if (needReboot) {
+            message += L"（需要重启）";
+        }
+        LogInfoDevice(spec.name, message);
     }
 
     return ok;
@@ -434,33 +374,22 @@ bool RemoveAllDevices(const DeviceSpec& spec) {
         bool needReboot = false;
         std::wstring errorMessage;
         if (!UninstallDeviceByInstanceId(device.instanceId, &needReboot, &errorMessage)) {
-            WriteErrorDeviceEvent(
-                "device_remove_failed",
+            LogErrorDevice(
                 spec.name,
-                JsonObject({
-                    {"instance_id", JsonText(device.instanceId)},
-                    {"error", JsonText(errorMessage)}
-                }));
+                L"移除设备失败：" + device.instanceId + L" — " + errorMessage);
             ok = false;
             continue;
         }
 
-        WriteInfoDeviceEvent(
-            "device_removed",
-            spec.name,
-            JsonObject({
-                {"instance_id", JsonText(device.instanceId)},
-                {"need_reboot", Json::Value(needReboot)}
-            }));
+        std::wstring message = L"已移除设备：" + device.instanceId;
+        if (needReboot) {
+            message += L"（需要重启）";
+        }
+        LogInfoDevice(spec.name, message);
     }
 
     if (devices.empty()) {
-        WriteInfoDeviceEvent(
-            "device_absent",
-            spec.name,
-            JsonObject({
-                {"instance_count", JsonSize(0)}
-            }));
+        LogInfoDevice(spec.name, L"设备不存在（已跳过）");
     }
 
     return ok;
@@ -470,29 +399,18 @@ bool UninstallDriverPackage(const DeviceSpec& spec, const fs::path& infPath) {
     HMODULE newdevModule = LoadLibraryW(L"newdev.dll");
     if (newdevModule == nullptr) {
         const DWORD error = GetLastError();
-        WriteErrorDeviceEvent(
-            "package_uninstall_failed",
+        LogErrorDevice(
             spec.name,
-            JsonObject({
-                {"source_inf", JsonText(infPath.native())},
-                {"error_code", JsonUint(error)},
-                {"error", JsonText(GetLastErrorMessage(error))}
-            }));
+            L"卸载驱动包失败：" + GetLastErrorMessage(error) + L"（" + infPath.native() + L"）");
         return false;
     }
 
     const auto uninstallDriver =
         reinterpret_cast<DiUninstallDriverWFn>(GetProcAddress(newdevModule, "DiUninstallDriverW"));
     if (uninstallDriver == nullptr) {
-        const DWORD error = GetLastError();
-        WriteErrorDeviceEvent(
-            "package_uninstall_failed",
+        LogErrorDevice(
             spec.name,
-            JsonObject({
-                {"source_inf", JsonText(infPath.native())},
-                {"error_code", JsonUint(error)},
-                {"error", JsonText("DiUninstallDriverW not available in newdev.dll")}
-            }));
+            L"卸载驱动包失败：newdev.dll 中找不到 DiUninstallDriverW（" + infPath.native() + L"）");
         FreeLibrary(newdevModule);
         return false;
     }
@@ -500,25 +418,18 @@ bool UninstallDriverPackage(const DeviceSpec& spec, const fs::path& infPath) {
     BOOL needReboot = FALSE;
     if (!uninstallDriver(nullptr, infPath.c_str(), 0, &needReboot)) {
         const DWORD error = GetLastError();
-        WriteErrorDeviceEvent(
-            "package_uninstall_failed",
+        LogErrorDevice(
             spec.name,
-            JsonObject({
-                {"source_inf", JsonText(infPath.native())},
-                {"error_code", JsonUint(error)},
-                {"error", JsonText(GetLastErrorMessage(error))}
-            }));
+            L"卸载驱动包失败：" + GetLastErrorMessage(error) + L"（" + infPath.native() + L"）");
         FreeLibrary(newdevModule);
         return false;
     }
 
-    WriteInfoDeviceEvent(
-        "package_uninstalled",
-        spec.name,
-        JsonObject({
-            {"source_inf", JsonText(infPath.native())},
-            {"need_reboot", Json::Value(needReboot != FALSE)}
-        }));
+    std::wstring message = L"已卸载驱动包：" + infPath.native();
+    if (needReboot != FALSE) {
+        message += L"（需要重启）";
+    }
+    LogInfoDevice(spec.name, message);
     FreeLibrary(newdevModule);
     return true;
 }

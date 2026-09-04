@@ -1,9 +1,32 @@
 #include "common.h"
 #include "workflow.h"
 
+#include <iostream>
+
+namespace {
+
+void PrintUsage() {
+    std::cout
+        << "用法：\n"
+        << "  devtidy install [--package-root <路径>]\n"
+        << "  devtidy uninstall [--package-root <路径>]\n"
+        << "  devtidy purge [--package-root <路径>]\n"
+        << "\n"
+        << "说明：\n"
+        << "  install    安装证书（如有）、入库驱动包并创建设备\n"
+        << "  uninstall  移除设备、卸载驱动包，并移除包内证书\n"
+        << "  purge      强制清理设备与证书；若包布局完整则同时卸载驱动包\n"
+        << "  --package-root  指定驱动包根目录（默认为程序所在目录）\n";
+}
+
+}  // namespace
+
 namespace devtidy {
 
 int RunMain(int argc, wchar_t** argv) {
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+
     fs::path packageRoot;
     RunMode mode = RunMode::Install;
     bool modeSeen = false;
@@ -30,6 +53,16 @@ int RunMain(int argc, wchar_t** argv) {
             modeSeen = true;
             continue;
         }
+        if (arg == L"purge") {
+            if (modeSeen) {
+                PrintUsage();
+                return 1;
+            }
+
+            mode = RunMode::Purge;
+            modeSeen = true;
+            continue;
+        }
         if (arg == L"--package-root") {
             if (index + 1 >= argc) {
                 PrintUsage();
@@ -53,29 +86,40 @@ int RunMain(int argc, wchar_t** argv) {
     }
 
     if (packageRoot.empty()) {
-        WriteErrorEvent(
-            "package_root_not_found",
-            JsonObject({
-                {"error", JsonText("unable to resolve package root from executable path")},
-                {"hint", JsonText("pass --package-root <path>")}
-            }));
+        LogError(L"无法解析驱动包根目录。请使用 --package-root <路径> 指定。");
         return 1;
     }
 
-    WriteInfoEvent(
-        "package_root",
-        JsonObject({
-            {"package_root", JsonText(packageRoot.native())}
-        }));
+    {
+        std::error_code ec;
+        const fs::path absoluteRoot = fs::weakly_canonical(packageRoot, ec);
+        if (!ec && !absoluteRoot.empty()) {
+            packageRoot = absoluteRoot;
+        } else {
+            packageRoot = fs::absolute(packageRoot, ec);
+        }
+    }
 
-    const bool ok =
-        (mode == RunMode::Install) ? RunInstall(packageRoot) : RunUninstall(packageRoot);
+    LogInfo(L"驱动包目录：" + packageRoot.native());
 
-    WriteInfoEvent(
-        "summary",
-        JsonObject({
-            {"ok", Json::Value(ok)}
-        }));
+    bool ok = false;
+    switch (mode) {
+    case RunMode::Install:
+        ok = RunInstall(packageRoot);
+        break;
+    case RunMode::Uninstall:
+        ok = RunUninstall(packageRoot);
+        break;
+    case RunMode::Purge:
+        ok = RunPurge(packageRoot);
+        break;
+    }
+
+    if (ok) {
+        LogInfo(L"完成：成功");
+    } else {
+        LogError(L"完成：失败");
+    }
     return ok ? 0 : 1;
 }
 

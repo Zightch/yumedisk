@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <fstream>
-#include <memory>
 
 #include <wincrypt.h>
 
@@ -41,13 +40,23 @@ bool CollectFilesWithExtension(
     return true;
 }
 
+std::wstring JoinFileNames(const std::vector<fs::path>& files) {
+    std::wstring joined;
+    for (size_t index = 0; index < files.size(); ++index) {
+        if (index != 0) {
+            joined += L", ";
+        }
+        joined += files[index].filename().native();
+    }
+    return joined;
+}
+
 bool TryFindSinglePackageFile(
     const DeviceSpec& spec,
     const fs::path& packageRoot,
     const std::wstring& extension,
-    const char* notFoundEvent,
-    const char* multipleFoundEvent,
-    const char* fileKind,
+    const std::wstring& notFoundMessage,
+    const std::wstring& multipleFoundMessage,
     bool allowMissing,
     bool* found,
     fs::path* filePath
@@ -56,24 +65,16 @@ bool TryFindSinglePackageFile(
     std::error_code ec;
 
     if (!fs::exists(packageDir, ec) || !fs::is_directory(packageDir, ec)) {
-        WriteErrorDeviceEvent(
-            "package_dir_not_found",
-            spec.name,
-            JsonObject({
-                {"package_dir", JsonText(packageDir.native())}
-            }));
+        LogErrorDevice(spec.name, L"未找到驱动包目录：" + packageDir.native());
         return false;
     }
 
     std::vector<fs::path> files;
     if (!CollectFilesWithExtension(packageDir, extension, &files, &ec)) {
-        WriteErrorDeviceEvent(
-            "package_dir_scan_failed",
+        LogErrorDevice(
             spec.name,
-            JsonObject({
-                {"package_dir", JsonText(packageDir.native())},
-                {"error", JsonText(ec.message())}
-            }));
+            L"扫描驱动包目录失败：" + packageDir.native() + L" — " +
+                std::wstring(ec.message().begin(), ec.message().end()));
         return false;
     }
 
@@ -85,28 +86,13 @@ bool TryFindSinglePackageFile(
             return true;
         }
 
-        WriteErrorDeviceEvent(
-            notFoundEvent,
-            spec.name,
-            JsonObject({
-                {"package_dir", JsonText(packageDir.native())}
-            }));
+        LogErrorDevice(spec.name, notFoundMessage + L"：" + packageDir.native());
         return false;
     }
     if (files.size() > 1) {
-        Json::Value foundFiles(Json::arrayValue);
-        for (const fs::path& candidate : files) {
-            foundFiles.append(WideToUtf8(candidate.filename().native()));
-        }
-
-        WriteErrorDeviceEvent(
-            multipleFoundEvent,
+        LogErrorDevice(
             spec.name,
-            JsonObject({
-                {"package_dir", JsonText(packageDir.native())},
-                {"files", foundFiles},
-                {"kind", JsonText(fileKind)}
-            }));
+            multipleFoundMessage + L"：" + packageDir.native() + L" → " + JoinFileNames(files));
         return false;
     }
 
@@ -117,54 +103,6 @@ bool TryFindSinglePackageFile(
     return true;
 }
 
-bool RejectCertificateFilesInPackageDirs(const fs::path& packageRoot) {
-    bool ok = true;
-
-    for (const DeviceSpec& spec : kDeviceSpecs) {
-        const fs::path packageDir = packageRoot / spec.packageDirName;
-        std::error_code ec;
-        if (!fs::exists(packageDir, ec) || !fs::is_directory(packageDir, ec)) {
-            continue;
-        }
-
-        std::vector<fs::path> files;
-        if (!CollectFilesWithExtension(packageDir, L".cer", &files, &ec)) {
-            WriteErrorDeviceEvent(
-                "package_dir_scan_failed",
-                spec.name,
-                JsonObject({
-                    {"package_dir", JsonText(packageDir.native())},
-                    {"error", JsonText(ec.message())}
-                }));
-            ok = false;
-            continue;
-        }
-
-        if (files.empty()) {
-            continue;
-        }
-
-        Json::Value foundFiles(Json::arrayValue);
-        for (const fs::path& candidate : files) {
-            foundFiles.append(WideToUtf8(candidate.filename().native()));
-        }
-
-        WriteErrorDeviceEvent(
-            "certificate_in_package_dir",
-            spec.name,
-            JsonObject({
-                {"package_dir", JsonText(packageDir.native())},
-                {"files", foundFiles},
-                {"kind", JsonText("certificate")},
-                {"hint", JsonText(
-                    "place a single YumeDiskDriver.cer at the package root instead of inside driver package directories")}
-            }));
-        ok = false;
-    }
-
-    return ok;
-}
-
 bool TryFindOptionalRootCertificatePath(
     const fs::path& packageRoot,
     bool* found,
@@ -172,24 +110,17 @@ bool TryFindOptionalRootCertificatePath(
 ) {
     std::error_code ec;
     if (!fs::exists(packageRoot, ec) || !fs::is_directory(packageRoot, ec)) {
-        WriteErrorEvent(
-            "package_root_not_found",
-            JsonObject({
-                {"package_root", JsonText(packageRoot.native())},
-                {"error", JsonText("package root directory not found")},
-                {"hint", JsonText("pass --package-root or place packages next to devtidy.exe")}
-            }));
+        LogError(
+            L"未找到驱动包根目录：" + packageRoot.native() +
+            L"。请传入 --package-root，或把驱动包放在程序同目录。");
         return false;
     }
 
     std::vector<fs::path> files;
     if (!CollectFilesWithExtension(packageRoot, L".cer", &files, &ec)) {
-        WriteErrorEvent(
-            "package_root_scan_failed",
-            JsonObject({
-                {"package_root", JsonText(packageRoot.native())},
-                {"error", JsonText(ec.message())}
-            }));
+        LogError(
+            L"扫描驱动包根目录失败：" + packageRoot.native() + L" — " +
+            std::wstring(ec.message().begin(), ec.message().end()));
         return false;
     }
 
@@ -199,18 +130,9 @@ bool TryFindOptionalRootCertificatePath(
     }
 
     if (files.size() > 1) {
-        Json::Value foundFiles(Json::arrayValue);
-        for (const fs::path& candidate : files) {
-            foundFiles.append(WideToUtf8(candidate.filename().native()));
-        }
-
-        WriteErrorEvent(
-            "multiple_certificate_found",
-            JsonObject({
-                {"package_root", JsonText(packageRoot.native())},
-                {"files", foundFiles},
-                {"kind", JsonText("certificate")}
-            }));
+        LogError(
+            L"驱动包根目录存在多个证书文件，请只保留一个：" + packageRoot.native() + L" → " +
+            JoinFileNames(files));
         return false;
     }
 
@@ -227,7 +149,7 @@ bool ReadFileBinary(
     std::ifstream input(path, std::ios::binary);
     if (!input) {
         if (errorMessage != nullptr) {
-            *errorMessage = L"unable to open file";
+            *errorMessage = L"无法打开文件";
         }
         return false;
     }
@@ -236,7 +158,7 @@ bool ReadFileBinary(
     const std::streamoff size = input.tellg();
     if (size <= 0) {
         if (errorMessage != nullptr) {
-            *errorMessage = L"certificate file is empty";
+            *errorMessage = L"证书文件为空";
         }
         return false;
     }
@@ -246,7 +168,7 @@ bool ReadFileBinary(
     input.read(reinterpret_cast<char*>(encoded->data()), static_cast<std::streamsize>(size));
     if (!input) {
         if (errorMessage != nullptr) {
-            *errorMessage = L"unable to read file";
+            *errorMessage = L"无法读取文件";
         }
         return false;
     }
@@ -334,9 +256,8 @@ bool TryFindSingleInfPath(
         spec,
         packageRoot,
         L".inf",
-        "inf_not_found",
-        "multiple_inf_found",
-        "inf",
+        L"未找到 INF 文件",
+        L"找到多个 INF 文件",
         false,
         nullptr,
         infPath);
@@ -349,10 +270,6 @@ bool CollectPackageCertificates(
 ) {
     certificates->clear();
 
-    if (!RejectCertificateFilesInPackageDirs(packageRoot)) {
-        return false;
-    }
-
     fs::path certificatePath;
     bool found = false;
     if (!TryFindOptionalRootCertificatePath(packageRoot, &found, &certificatePath)) {
@@ -361,36 +278,20 @@ bool CollectPackageCertificates(
 
     if (!found) {
         *mode = CertificateMode::Release;
-        WriteInfoEvent(
-            "certificate_mode",
-            JsonObject({
-                {"mode", JsonText("release")},
-                {"certificate_count", JsonSize(0)}
-            }));
+        LogInfo(L"证书模式：正式签名（无需安装证书）");
         return true;
     }
 
     CertificateSpec certificate;
     std::wstring errorMessage;
     if (!LoadCertificateSpec(certificatePath, &certificate, &errorMessage)) {
-        WriteErrorEvent(
-            "certificate_load_failed",
-            JsonObject({
-                {"certificate_path", JsonText(certificatePath.native())},
-                {"error", JsonText(errorMessage)}
-            }));
+        LogError(L"加载证书失败：" + certificatePath.native() + L" — " + errorMessage);
         return false;
     }
 
     certificates->push_back(std::move(certificate));
     *mode = CertificateMode::SelfSigned;
-    WriteInfoEvent(
-        "certificate_mode",
-        JsonObject({
-            {"mode", JsonText("self_signed")},
-            {"certificate_count", JsonSize(certificates->size())},
-            {"certificate_path", JsonText(certificatePath.native())}
-        }));
+    LogInfo(L"证书模式：自签名（" + certificatePath.native() + L"）");
     return true;
 }
 
