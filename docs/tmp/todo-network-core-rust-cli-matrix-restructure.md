@@ -1360,6 +1360,55 @@ T9  IO resumed/completed
 - `network-core` 全量单线程测试通过：108 个；`rust-cli` 全量单线程测试通过：72 个；`tauri-client` 后端 `cargo check` 通过。
 - rust-cli 网络正式文档和 `windows/rust-cli/AGENTS.md` 已同步到新的唯一入口和职责边界。
 
-### 8.2 进入真实联调前的剩余事项
+### 8.2 真实联调结论（已完成）
 
-代码重构和 rust-cli 改造已经完成，但本 TODO 的真实环境验收尚未完成。开始联调前仍需重新执行格式、编译和 diff 检查，确认最终提交号及各构建产物 SHA-256；然后才在本次临时替代主机上运行本地 server、rust-cli 断线恢复和 Linux server 公网冒烟。2080Ti 主机属于本轮临时联调环境，不写入正式联调文档。
+代码重构、rust-cli 改造和本轮真实环境验收已经完成。本轮使用恢复后的
+`pve-2500k-scnc-vm_win10`，没有使用 2080Ti 临时主机，也没有修改正式联调文档中的环境口径。
+
+构建与分发核对：
+
+- 当前提交为 `ed3a6aa`，工作树在联调前干净。
+- PVE 上运行的 `rust-cli.exe` 大小为 `6182912` 字节，SHA-256 为
+  `136A46DA6A4E4E61196830EF60AA2FBC309EC8E9F16C66B6D11331D3E189C4B7`。
+- Linux 上运行的 whole `storer` 来自同一提交，大小为 `8274323` 字节，SHA-256 为
+  `C20372FF0B014442D351AF998F87A24B04E96DD15FD0FDDD08163D2D98F0FE32`；旧的
+  `/work/yumedisk-public-smoke/storer` 没有被当作当前版本使用。
+
+PVE 本地 whole 验收：
+
+- 在 PVE 上使用 `127.0.0.1:10712` 启动当前 whole，rust-cli 使用
+  `reconnect=true` 完成挂载；测试盘为确认过的非系统盘，容量 512 MiB，挂载盘符为 `F:`。
+- 服务端停止后，客户端进程、逻辑 session、Backend target 和盘符均保留；一个无缓存
+  64 MiB 写入在断线期间等待，服务端恢复后继续完成。
+- 源文件与目标文件大小均为 64 MiB，SHA-256 均为
+  `3B6A07D0D404FAB4E23B6D34BC6696A6A312DD92821385E5AF7C01C421351`。
+- 恢复后的 `debug` 显示 `transport=ready`、`disk_count=1`、
+  `command_failures=0`、`protocol_failures=0`；随后执行 `exit` 返回码为 0。
+
+Linux 公网 whole 验收：
+
+- 在 `/work/yumedisk-public-smoke-ed3a6aa` 使用当前 Linux whole，监听
+  `0.0.0.0:10711`；PVE rust-cli 通过 `sxjc1.staticplant.top:10711` 完成
+  `auth` 和 `reconnect=true` 挂载。
+- 已完成 64 MiB 公网写入，并在服务端停止/重启后确认客户端仍保留 target 和
+  `transport=ready`；恢复后再次完成 4 MiB 写入，源文件前 4 MiB 与目标 SHA-256 均为
+  `BB9F8DF61474D25E71FA00722318CD387396CA1736605E1248821CC0DE3D3AF8`。
+- Linux 服务端日志确认重启后接受了来自 PVE 的新 TCP 连接；rust-cli 全程未退出，
+  恢复后的 `debug` 显示 `command_failures=0`、`protocol_failures=0`。
+- 256 MiB/96 MiB 额外负载尝试受测试盘剩余空间限制，未作为重连成功证据；它只说明
+  联调数据必须先核对剩余空间，不能把磁盘空间不足误判为网络或矩阵问题。
+
+证据边界：
+
+- `rust-cli debug_network_mount` 当前输出的是 `DiskSession` 的当前 session 字段；whole
+  服务端重启后 session allocator 可以重新从低值分配，因此不能仅凭这个字段证明新旧
+  数字 ID 必然不同。新连接和重新 attach 由服务端新连接日志、transport 状态、恢复后
+  I/O 以及 core 单元测试共同确认；如需单独审计 wire session 前后值，应后续补充专用
+  snapshot 字段，不能从现有 CLI 文本反推。
+- GPD 低性能实机不是本阶段最低验收前提，本轮未在 GPD 上重复该场景；其约束和后续
+  低性能验证范围仍以联调文档和本 TODO 的 7.7 为准。
+
+本 TODO 的 network-core/rust-cli 重构最低标准已满足：core 统一持有连接/session/matrix
+生命周期，rust-cli 只保留 stdio 宿主职责，PVE 本地和 Linux 公网均验证了断线保留、
+重连恢复、恢复后读写以及有界退出。Tauri 仍不因本 TODO 自动宣称完成，后续接入继续
+复用同一个 `NetworkRuntime`。

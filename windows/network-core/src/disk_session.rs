@@ -650,6 +650,7 @@ mod tests {
     use crate::network::transport_client::MAX_FRAME_PAYLOAD_BYTES;
     use crate::network::transport_client::read_frame_into;
     use crate::network::transport_client::write_frame;
+    use std::io::Read;
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::thread;
@@ -983,6 +984,9 @@ mod tests {
             }
             .encode(&[]);
             write_frame(&mut stream, &write_response).expect("write write response");
+
+            let mut close_probe = [0u8; 1];
+            let _ = stream.read(&mut close_probe);
         });
 
         let connection = staged_connection(&format!("zydn://{address}"), 77);
