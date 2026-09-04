@@ -5,6 +5,7 @@ mod disk_session;
 mod error;
 mod gateway_connection;
 mod hello_client;
+mod matrix_runtime;
 mod protocol_client;
 mod reconnectable_session;
 mod runtime_config;
@@ -24,6 +25,11 @@ pub mod client {
     pub use crate::disk_session::DiskSession;
     pub use crate::error::NetworkClientError;
     pub use crate::gateway_connection::GatewayConnection;
+    pub use crate::matrix_runtime::{
+        ConnectionAttemptId, ConnectionGeneration, DesiredState, EndpointKey, EndpointPhase,
+        LogicalSessionId, LogicalSessionState, MatrixError, MatrixEvent, MatrixRuntime,
+        ReconnectPolicy, SessionBinding as MatrixSessionBinding, SessionPhase, SessionRevision,
+    };
     pub use crate::protocol_client::SessionCloseNotice;
     pub use crate::protocol_client::SessionDataChangedNotice;
     pub use crate::reconnectable_session::GatewayRuntime;

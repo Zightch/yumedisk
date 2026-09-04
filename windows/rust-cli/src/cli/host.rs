@@ -22,9 +22,14 @@ use backend_rust::YUMEDISK_MAX_USABLE_TARGET_ID;
 use network_core::client::AuthCredentials;
 use network_core::client::ConnectionAuthenticator;
 use network_core::client::DiskSession;
+use network_core::client::EndpointKey;
 use network_core::client::GatewayConnection;
 use network_core::client::GatewayRuntime;
+use network_core::client::LogicalSessionId;
+use network_core::client::MatrixEvent;
+use network_core::client::MatrixRuntime;
 use network_core::client::NetworkClientError;
+use network_core::client::ReconnectPolicy;
 use network_core::client::SessionCloseNotice;
 use network_core::client::SessionDataChangedNotice;
 use network_core::client::SessionDescriber;
@@ -121,6 +126,7 @@ struct NetworkMountState {
     mounted: BTreeMap<u32, MountedNetworkDisk>,
     pending_cleanup_targets: BTreeSet<u32>,
     pending_data_changed_targets: BTreeSet<u32>,
+    matrix: MatrixRuntime,
 }
 
 pub struct CliHost {
@@ -377,6 +383,9 @@ impl CliHost {
                 }
                 error
             })?;
+
+        self.network_mounts
+            .register_matrix_session(target_id, &server_url, reconnect_enabled)?;
 
         let session = match reconnect_credentials {
             Some(credentials) => DiskSession::new_with_auto_reconnect_in_runtime(
@@ -896,9 +905,41 @@ impl NetworkMountRegistry {
         let runtime = GatewayRuntime::new(Arc::clone(&connection));
         self.configure_runtime(&runtime);
         connection.connect()?;
+        self.mark_matrix_online(server_url, 1);
         self.insert_runtime(server_url.to_string(), runtime);
         self.insert_connection(server_url.to_string(), Arc::clone(&connection));
         Ok(connection)
+    }
+
+    fn register_matrix_session(
+        &self,
+        target_id: u32,
+        server_url: &ServerUrl,
+        reconnect_enabled: bool,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().expect("network_mount_state poisoned");
+        state
+            .matrix
+            .register_session(
+                LogicalSessionId::new(u64::from(target_id)),
+                EndpointKey::new(server_url),
+                if reconnect_enabled {
+                    ReconnectPolicy::Auto
+                } else {
+                    ReconnectPolicy::Disabled
+                },
+            )
+            .map(|_| ())
+            .map_err(|error| format!("matrix session registration failed: {error:?}"))
+    }
+
+    fn mark_matrix_online(&self, server_url: &ServerUrl, generation: u64) {
+        let mut state = self.state.lock().expect("network_mount_state poisoned");
+        let key = EndpointKey::new(server_url);
+        let _ = state.matrix.apply(MatrixEvent::ConnectionOnline {
+            endpoint: key,
+            generation: network_core::client::ConnectionGeneration::new(generation),
+        });
     }
 
     fn configure_runtime(&self, runtime: &GatewayRuntime) {
