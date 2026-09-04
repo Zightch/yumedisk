@@ -15,6 +15,17 @@
 **/out/
 **/Testing/
 
+# YumeDiskCert: keep generators, never commit certificate/key material
+windows/YumeDiskCert/**/*.cer
+windows/YumeDiskCert/**/*.crt
+windows/YumeDiskCert/**/*.key
+windows/YumeDiskCert/**/*.pem
+windows/YumeDiskCert/**/*.pfx
+windows/YumeDiskCert/**/*.p12
+windows/YumeDiskCert/**/*.pvk
+windows/YumeDiskCert/**/*.spc
+
+
 # Frontend / Node.js
 **/node_modules/
 **/dist/

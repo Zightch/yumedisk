@@ -10,6 +10,37 @@ namespace devtidy {
 
 namespace {
 
+bool CollectFilesWithExtension(
+    const fs::path& directory,
+    const std::wstring& extension,
+    std::vector<fs::path>* files,
+    std::error_code* errorCode
+) {
+    files->clear();
+    std::error_code ec;
+    for (const fs::directory_entry& entry : fs::directory_iterator(directory, ec)) {
+        if (ec) {
+            break;
+        }
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        if (EqualInsensitive(entry.path().extension().native(), extension)) {
+            files->push_back(entry.path());
+        }
+    }
+
+    if (ec) {
+        if (errorCode != nullptr) {
+            *errorCode = ec;
+        }
+        return false;
+    }
+
+    std::sort(files->begin(), files->end());
+    return true;
+}
+
 bool TryFindSinglePackageFile(
     const DeviceSpec& spec,
     const fs::path& packageRoot,
@@ -35,19 +66,7 @@ bool TryFindSinglePackageFile(
     }
 
     std::vector<fs::path> files;
-    for (const fs::directory_entry& entry : fs::directory_iterator(packageDir, ec)) {
-        if (ec) {
-            break;
-        }
-        if (!entry.is_regular_file()) {
-            continue;
-        }
-        if (EqualInsensitive(entry.path().extension().native(), extension)) {
-            files.push_back(entry.path());
-        }
-    }
-
-    if (ec) {
+    if (!CollectFilesWithExtension(packageDir, extension, &files, &ec)) {
         WriteErrorDeviceEvent(
             "package_dir_scan_failed",
             spec.name,
@@ -58,7 +77,6 @@ bool TryFindSinglePackageFile(
         return false;
     }
 
-    std::sort(files.begin(), files.end());
     if (files.empty()) {
         if (found != nullptr) {
             *found = false;
@@ -99,22 +117,106 @@ bool TryFindSinglePackageFile(
     return true;
 }
 
-bool TryFindOptionalSingleCertificatePath(
-    const DeviceSpec& spec,
+bool RejectCertificateFilesInPackageDirs(const fs::path& packageRoot) {
+    bool ok = true;
+
+    for (const DeviceSpec& spec : kDeviceSpecs) {
+        const fs::path packageDir = packageRoot / spec.packageDirName;
+        std::error_code ec;
+        if (!fs::exists(packageDir, ec) || !fs::is_directory(packageDir, ec)) {
+            continue;
+        }
+
+        std::vector<fs::path> files;
+        if (!CollectFilesWithExtension(packageDir, L".cer", &files, &ec)) {
+            WriteErrorDeviceEvent(
+                "package_dir_scan_failed",
+                spec.name,
+                JsonObject({
+                    {"package_dir", JsonText(packageDir.native())},
+                    {"error", JsonText(ec.message())}
+                }));
+            ok = false;
+            continue;
+        }
+
+        if (files.empty()) {
+            continue;
+        }
+
+        Json::Value foundFiles(Json::arrayValue);
+        for (const fs::path& candidate : files) {
+            foundFiles.append(WideToUtf8(candidate.filename().native()));
+        }
+
+        WriteErrorDeviceEvent(
+            "certificate_in_package_dir",
+            spec.name,
+            JsonObject({
+                {"package_dir", JsonText(packageDir.native())},
+                {"files", foundFiles},
+                {"kind", JsonText("certificate")},
+                {"hint", JsonText(
+                    "place a single YumeDiskDriver.cer at the package root instead of inside driver package directories")}
+            }));
+        ok = false;
+    }
+
+    return ok;
+}
+
+bool TryFindOptionalRootCertificatePath(
     const fs::path& packageRoot,
     bool* found,
     fs::path* certificatePath
 ) {
-    return TryFindSinglePackageFile(
-        spec,
-        packageRoot,
-        L".cer",
-        "certificate_not_found",
-        "multiple_certificate_found",
-        "certificate",
-        true,
-        found,
-        certificatePath);
+    std::error_code ec;
+    if (!fs::exists(packageRoot, ec) || !fs::is_directory(packageRoot, ec)) {
+        WriteErrorEvent(
+            "package_root_not_found",
+            JsonObject({
+                {"package_root", JsonText(packageRoot.native())},
+                {"error", JsonText("package root directory not found")},
+                {"hint", JsonText("pass --package-root or place packages next to devtidy.exe")}
+            }));
+        return false;
+    }
+
+    std::vector<fs::path> files;
+    if (!CollectFilesWithExtension(packageRoot, L".cer", &files, &ec)) {
+        WriteErrorEvent(
+            "package_root_scan_failed",
+            JsonObject({
+                {"package_root", JsonText(packageRoot.native())},
+                {"error", JsonText(ec.message())}
+            }));
+        return false;
+    }
+
+    if (files.empty()) {
+        *found = false;
+        return true;
+    }
+
+    if (files.size() > 1) {
+        Json::Value foundFiles(Json::arrayValue);
+        for (const fs::path& candidate : files) {
+            foundFiles.append(WideToUtf8(candidate.filename().native()));
+        }
+
+        WriteErrorEvent(
+            "multiple_certificate_found",
+            JsonObject({
+                {"package_root", JsonText(packageRoot.native())},
+                {"files", foundFiles},
+                {"kind", JsonText("certificate")}
+            }));
+        return false;
+    }
+
+    *found = true;
+    *certificatePath = files.front();
+    return true;
 }
 
 bool ReadFileBinary(
@@ -245,86 +347,51 @@ bool CollectPackageCertificates(
     CertificateMode* mode,
     std::vector<CertificateSpec>* certificates
 ) {
-    bool ok = true;
-    size_t packagesWithCertificates = 0;
-    size_t packagesWithoutCertificates = 0;
-    std::vector<std::wstring> packageDirsWithCertificates;
-    std::vector<std::wstring> packageDirsWithoutCertificates;
     certificates->clear();
 
-    for (const DeviceSpec& spec : kDeviceSpecs) {
-        fs::path certificatePath;
-        bool found = false;
-        if (!TryFindOptionalSingleCertificatePath(spec, packageRoot, &found, &certificatePath)) {
-            ok = false;
-            continue;
-        }
-        if (!found) {
-            ++packagesWithoutCertificates;
-            packageDirsWithoutCertificates.push_back(spec.packageDirName);
-            continue;
-        }
-
-        ++packagesWithCertificates;
-        packageDirsWithCertificates.push_back(spec.packageDirName);
-
-        CertificateSpec certificate;
-        std::wstring errorMessage;
-        if (!LoadCertificateSpec(certificatePath, &certificate, &errorMessage)) {
-            WriteErrorDeviceEvent(
-                "certificate_load_failed",
-                spec.name,
-                JsonObject({
-                    {"certificate_path", JsonText(certificatePath.native())},
-                    {"error", JsonText(errorMessage)}
-                }));
-            ok = false;
-            continue;
-        }
-
-        const auto duplicate = std::find_if(
-            certificates->begin(),
-            certificates->end(),
-            [&](const CertificateSpec& existing) {
-                return EqualInsensitive(existing.thumbprint, certificate.thumbprint);
-            });
-        if (duplicate == certificates->end()) {
-            certificates->push_back(std::move(certificate));
-        }
-    }
-
-    if (!ok) {
+    if (!RejectCertificateFilesInPackageDirs(packageRoot)) {
         return false;
     }
 
-    if (packagesWithCertificates == 0) {
+    fs::path certificatePath;
+    bool found = false;
+    if (!TryFindOptionalRootCertificatePath(packageRoot, &found, &certificatePath)) {
+        return false;
+    }
+
+    if (!found) {
         *mode = CertificateMode::Release;
         WriteInfoEvent(
             "certificate_mode",
             JsonObject({
                 {"mode", JsonText("release")},
-                {"package_count", JsonSize(kDeviceSpecs.size())},
-                {"certificate_count", JsonSize(0)},
-                {"package_dirs_with_certificate", JsonTextArray(packageDirsWithCertificates)},
-                {"package_dirs_without_certificate", JsonTextArray(packageDirsWithoutCertificates)}
+                {"certificate_count", JsonSize(0)}
             }));
         return true;
     }
 
-    *mode = (packagesWithoutCertificates == 0)
-        ? CertificateMode::SelfSigned
-        : CertificateMode::Mixed;
+    CertificateSpec certificate;
+    std::wstring errorMessage;
+    if (!LoadCertificateSpec(certificatePath, &certificate, &errorMessage)) {
+        WriteErrorEvent(
+            "certificate_load_failed",
+            JsonObject({
+                {"certificate_path", JsonText(certificatePath.native())},
+                {"error", JsonText(errorMessage)}
+            }));
+        return false;
+    }
+
+    certificates->push_back(std::move(certificate));
+    *mode = CertificateMode::SelfSigned;
     WriteInfoEvent(
         "certificate_mode",
         JsonObject({
-            {"mode", JsonText(
-                (*mode == CertificateMode::SelfSigned) ? "self_signed" : "mixed")},
-            {"package_count", JsonSize(kDeviceSpecs.size())},
+            {"mode", JsonText("self_signed")},
             {"certificate_count", JsonSize(certificates->size())},
-            {"package_dirs_with_certificate", JsonTextArray(packageDirsWithCertificates)},
-            {"package_dirs_without_certificate", JsonTextArray(packageDirsWithoutCertificates)}
+            {"certificate_path", JsonText(certificatePath.native())}
         }));
-    return !certificates->empty();
+    return true;
 }
 
 }  // namespace devtidy

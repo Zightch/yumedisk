@@ -40,8 +40,7 @@ struct CertificateSpec {
 
 enum class CertificateMode {
     SelfSigned,
-    Release,
-    Mixed
+    Release
 };
 
 enum class RunMode {
