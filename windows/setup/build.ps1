@@ -33,6 +33,7 @@ function Get-IsccPath {
     }
 
     $candidates = @(
+        'C:\opt\Inno Setup 6\ISCC.exe',
         "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
         "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
         "${env:LocalAppData}\Programs\Inno Setup 6\ISCC.exe"

@@ -115,9 +115,11 @@ begin
 end;
 
 function EnsureWebView2: Boolean;
+#if HaveWebView2Installer == "1"
 var
   ResultCode: Integer;
   InstallerPath: String;
+#endif
 begin
   if IsWebView2Installed then
   begin
