@@ -2,7 +2,7 @@
 
 本文档整理当前多机联调环境的机器信息、机器角色、MCP 工具、文件传输方式、抓包口径和操作约束，作为跨主机验证与故障调试的统一参考。
 
-更新时间：2026-08-30
+更新时间：2026-09-04
 
 ## 1. 机器信息
 
@@ -10,10 +10,11 @@
 
 | 机器 | MCP 名称 | 主机名 | 系统 | 终端 | IPv4 | 关键盘符 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 本机 | `localhost` | `LAPTOP-ZIGHTCH` | `Microsoft Windows 11 专业工作站版` `10.0.26200` | `pwsh 7.6.4` | `192.168.86.1`, `192.168.23.1` | `C:`, `D:`, `Z:` |
+| 本机 | `localhost` | `LAPTOP-ZIGHTCH` | `Microsoft Windows 11 专业工作站版` `10.0.26200` | `pwsh 7.6.5` | `192.168.86.1`, `192.168.23.1` | `C:`, `D:`, `Z:` |
 | Win10 虚拟机 | `vm_win10` | `DESKTOP-7681BD7` | `Microsoft Windows 10 专业工作站版` `10.0.19045` | `pwsh 7.6.2` | `192.168.86.129` | `C:`, `Z:` |
 | Win11 虚拟机 | `vm_win11` | `TEST` | `Microsoft Windows 11 专业工作站版` `10.0.26100` | `pwsh 7.6.2` | `192.168.86.128` | `C:`, `Y:` |
 | PVE Win10 虚拟机 | `pve-2500k-scnc-vm_win10` | `DESKTOP-THTKJHE` | `Windows 10 专业版` | `pwsh 7.6.4` | `lp.staticplant.top`, 端口号范围 10000-10999, 80-89, 443, 8000-8999, 9736-9739, 9836-9839 | `C:` |
+| GPD Win11 实机 | `gpd_win11` | `GPD-ZIGHTCH` | `Windows 11 专业工作站版 24H2` `10.0.26100.9278` | `pwsh 7.6.5` | `gpd_pocket1` (`192.168.0.199`) | `C:` |
 | 公网 linux 服务器 | `linux_server-root` |  | linux | bash | `sxjc1.staticplant.top`, 端口号范围 10711-10719 |  |
 
 ### 1.2 目录与网络补充
@@ -22,10 +23,32 @@
 - `vm_win10` 当前默认目录：`C:\Users\0\Desktop`
 - `vm_win11` 当前默认目录：`C:\Users\0\Desktop`
 - `pve-2500k-scnc-vm_win10` 当前默认目录：以首次环境探查结果为准，不在探查前假定用户目录或盘符。
+- `gpd_win11` 当前用户目录：`C:\Users\1`；桌面目录：`C:\Users\1\Desktop`。
 - 本机联调相关网卡：
   - `VMnet1`: `192.168.86.1/24`
   - `VMnet0`: `192.168.23.1/24`
-- 本机另有其他地址，例如 `172.23.80.1`、`192.168.2.141`，但当前联调主要只依赖 `VMnet1`
+- 本机与 GPD 实机当前通过 `192.168.0.0/24` 内网互通，本机入口为 `192.168.0.100`，GPD 为 `192.168.0.199`。
+- 本机另有其他地址，例如 `172.23.80.1`、`192.168.2.141`，普通 VM 联调仍主要依赖 `VMnet1`。
+
+### 1.3 GPD 实机资源与工具基线
+
+2026-09-04 探测结果：
+
+- 处理器：`Intel Atom x7-Z8750 @ 1.60 GHz`，4 个逻辑处理器。
+- 内存：约 `7.91 GiB`。
+- `C:` 为 NTFS，容量约 `115.51 GiB`，探测时可用约 `77.37 GiB`。
+- 当前 Conda 环境为 `1`，路径 `C:\Users\1\.conda\envs\1`；Conda `26.7.1`，Python `3.14.7`。
+- 未发现 Git、Rust、Node.js、pnpm、CMake、Ninja、Visual Studio 或 Windows SDK，因此默认只运行本机构建并分发的产物，不在该机临时搭建构建环境。
+- 未安装 Npcap 和 Wireshark，当前不能直接承担正式抓包任务。
+- `YumeDiskKMDF` 和 `YumeDiskSCSI` 驱动均已安装并处于运行状态。
+- `C:\Users\1\.yumedisk` 已存在，包含客户端配置、YDDR DLL 和日志目录；桌面已有 `tauri-client.exe`。
+
+该机属于低性能实机。CIM、Conda 环境枚举等系统命令可能明显慢于其他联调主机，使用时遵循以下约束：
+
+- 避免同时执行多个构建、系统枚举、压测或日志分析任务。
+- 一次只启动必要的被测进程和观测工具，避免观测行为本身显著改变调度结果。
+- 为启动、停止和环境探测预留更长超时；单次命令变慢不能直接判定 MCP、应用或网络失联。
+- 吞吐和延迟结果需要结合低功耗 CPU 与无线网络解释，不与桌面主机或虚拟机做无条件横向比较。
 
 ## 2. 机器角色
 
@@ -50,6 +73,11 @@
   - 可承载 `gateway`、`storer`、`rust-cli`、驱动或原生测试程序
   - 通过 `lp.staticplant.top` 访问主机侧 HTTP、YumeDisk server 和 custom 联调端口
   - 当前用于替代关机状态的 `vm_win10` / `vm_win11` 承担真实测试
+- `gpd_win11`：
+  - 内网 Win11 低性能实机验证入口
+  - 适合验证客户端、驱动和网络盘在弱 CPU、低调度余量环境中的运行行为
+  - 默认只运行已构建产物，不承担仓库构建或正式抓包
+  - 通过内网域名 `gpd_pocket1` 从本机访问
 
 ### 2.2 角色分配建议
 
@@ -73,6 +101,8 @@
 | `linux_server-root` | root 权限 | 公网 linux 服务器任何动作 |
 | `pve-2500k-scnc-vm_win10` | 普通权限 | PVE 上新增的 Win10 联调虚拟机 |
 | `pve-2500k-scnc-vm_win10-admin` | 管理员权限 | PVE Win10 联调虚拟机管理员动作 |
+| `gpd_win11` | 普通权限 | GPD Win11 实机日常联调入口 |
+| `gpd_win11-admin` | 管理员权限 | GPD Win11 实机驱动、服务等管理员动作 |
 
 ### 3.2 共同能力
 
@@ -106,6 +136,7 @@
       - `python.exe -m http.server 11000`
 - `vm_win10`、`vm_win11` 如果也临时承担 HTTP 分发，同样不要把对应 `python.exe -m http.server ...` 当作普通测试残留进程清掉。
   - `pve-2500k-scnc-vm_win10` 上的 MCP runner、HTTP 服务和联调常驻进程同样属于保护对象；清理时必须按会话、PID 或完整命令行精确处理。
+  - `gpd_win11` 上的 `runner_pwsh.exe` 是 MCP 入口，不能在清理客户端或测试进程时一并终止。
   - 如果这些进程被清掉，对应 MCP 会直接断开，后续无法继续通过该目标执行命令。
   - 清理进程时应优先按明确的测试程序名、目标命令行或终端会话 ID 精确回收，不要做宽泛的 `python.exe` / `runner.exe` 全量清杀。
 
@@ -142,6 +173,7 @@
 - 当前本机文件服务器根目录：`C:\Users\Zightch\Desktop`
 - `11000` 仅表示本机当前分发服务的监听端口；实际访问入口以目标机器能连通的地址为准。
 - `pve-2500k-scnc-vm_win10` 获取本机桌面文件时，统一使用 `http://sxjc1.staticplant.top:11000/`；该入口的根目录仍是本机桌面。
+- `gpd_win11` 获取本机桌面文件时，统一使用内网入口 `http://192.168.0.100:11000/`；2026-09-04 已实测返回 HTTP 200。
 - 新增 PVE 主机可通过 `http://lp.staticplant.top:<http-port>/` 访问公开 HTTP 入口；公开 HTTP 端口范围为 `80-89`、`443` 和 `8000-8999`，具体端口必须先探测，不得假定某个端口一定承载当前目录。
 - 当前监听进程：
   - 进程名：`python.exe`
@@ -169,6 +201,14 @@ python -m http.server 10402 --bind 0.0.0.0 --directory <directory>
 ```
 
 本机通过 `http://sxjc1.staticplant.top:10402/<path>` 获取 PVE 回传文件。该转发链路使用 IPv4；绑定 `0.0.0.0`。临时服务必须使用交互式终端保持常驻，验证结束后关闭对应终端；回传文件仍需校验大小和 SHA-256，不能仅凭 HTTP 下载成功判断文件正确。
+
+`gpd_win11` 回传文件时，同样在交互式终端中启动临时 HTTP 服务：
+
+```powershell
+python -m http.server 10402 --bind 0.0.0.0 --directory <directory>
+```
+
+本机通过 `http://gpd_pocket1:10402/<path>` 获取文件。2026-09-04 已使用 GPD 桌面目录完成双向连通验证，域名解析为 `192.168.0.199` 且 HTTP 返回 200。验证结束后必须关闭对应终端；回传产物仍需核对大小和 SHA-256。
 
 ### 4.2 rclone 共享盘
 
@@ -216,6 +256,7 @@ python -m http.server 10402 --bind 0.0.0.0 --directory <directory>
 - `vm_win10` 当前地址：`192.168.86.129`
 - `vm_win11` 当前地址：`192.168.86.128`
 - 普通 VM 访问本机产物和目录列表时，统一走 `http://192.168.86.1:11000/`；PVE Win10 使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
+- GPD Win11 位于本机内网，使用 `gpd_pocket1` 访问，当前解析为 `192.168.0.199`；GPD 获取本机产物走 `http://192.168.0.100:11000/`。
 - `pve-2500k-scnc-vm_win10` 的主机侧统一域名为 `lp.staticplant.top`。
 - 该主机公开端口范围：
   - HTTP：`80-89`、`443`、`8000-8999`
@@ -228,6 +269,7 @@ python -m http.server 10402 --bind 0.0.0.0 --directory <directory>
 
 - 正式抓包方案统一使用 `Npcap`，命令行入口使用 Wireshark 自带的 `dumpcap.exe`。
 - 抓包应在目标流量实际经过的机器上进行；当前主要用于观察 `gateway` 对外客户端端口 `9736` 的联调流量。
+- `gpd_win11` 当前未安装 Npcap/Wireshark。需要观测该机网络流量时，优先在链路另一端或网关侧抓包；确需 GPD 本机抓包时应先单独补齐工具并重新确认文档基线。
 - 2026-07-21 已在 `vm_win11` 确认：
   - `Npcap 1.88` 已安装且服务正在运行。
   - `Wireshark 4.6.7` 已安装，`dumpcap.exe` 位于 `C:\Program Files\Wireshark\dumpcap.exe`。
@@ -286,12 +328,13 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
 ## 6. 推荐工作流
 
 1. 在本机构建目标产物。
-2. 优先通过 `http://192.168.86.1:11000/` 向普通 VM 分发文件；向 `pve-2500k-scnc-vm_win10` 分发时使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
+2. 优先通过 `http://192.168.86.1:11000/` 向普通 VM 分发文件；GPD 使用 `http://192.168.0.100:11000/`；向 `pve-2500k-scnc-vm_win10` 分发时使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
 3. 如果要使用共享盘，先确认使用的是文档中约定的可写目录，而不是挂载盘根目录。
 4. 在 `pve-2500k-scnc-vm_win10` 上确认并切换到 Conda `0` 环境；不要直接动 `base`。
-5. `gateway`、`storer`、`rust-cli` 等常驻或交互式程序用 `terminal_*` 运行；`mkfs` 这类一次性工具直接用 `execute_pwsh`。
-6. 如果要抓包，在目标流量经过的机器上使用 `Npcap + dumpcap`；同机自连选择回环接口，跨机流量选择对应实体网卡。
-7. 验证结束后关闭遗留终端，并回收临时抓包文件与调试产物。
+5. 在 `gpd_win11` 上默认使用现有 Conda `1` 环境和已分发产物，不并行运行重型环境枚举、构建和压测任务。
+6. `gateway`、`storer`、`rust-cli` 等常驻或交互式程序用 `terminal_*` 运行；`mkfs` 这类一次性工具直接用 `execute_pwsh`。
+7. 如果要抓包，在目标流量经过的机器上使用 `Npcap + dumpcap`；同机自连选择回环接口，跨机流量选择对应实体网卡。
+8. 验证结束后关闭遗留终端，并回收临时抓包文件与调试产物。
 
 ## 7. 使用约束
 
@@ -304,3 +347,4 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
   - 共享盘可写目录发生变化
   - 共享盘同步延迟或写入限制的行为发生变化
   - `pve-2500k-scnc-vm_win10` 的 MCP 名称、Conda 环境、`lp.staticplant.top` 端口范围或可达性发生变化
+  - `gpd_win11` 的 MCP 名称、内网域名、地址、Conda 环境、工具基线或 HTTP 分发路径发生变化
