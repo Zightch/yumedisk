@@ -4,7 +4,14 @@
 #include <newdev.h>
 #include <setupapi.h>
 
+#include <algorithm>
+#include <cwctype>
+#include <fstream>
 #include <vector>
+
+#ifndef SUOI_FORCEDELETE
+#define SUOI_FORCEDELETE 0x0001
+#endif
 
 namespace devtidy {
 
@@ -12,6 +19,206 @@ namespace {
 
 using DiUninstallDeviceFn = BOOL(WINAPI*)(HWND, HDEVINFO, PSP_DEVINFO_DATA, DWORD, PBOOL);
 using DiUninstallDriverWFn = BOOL(WINAPI*)(HWND, LPCWSTR, DWORD, PBOOL);
+
+std::wstring ToLowerCopy(std::wstring value) {
+    for (wchar_t& ch : value) {
+        ch = static_cast<wchar_t>(towlower(ch));
+    }
+    return value;
+}
+
+bool BytesContainAsciiTokenInsensitive(const std::vector<char>& bytes, const std::string& tokenAscii) {
+    if (tokenAscii.empty() || bytes.size() < tokenAscii.size()) {
+        return false;
+    }
+
+    auto lower = [](char ch) -> char {
+        if (ch >= 'A' && ch <= 'Z') {
+            return static_cast<char>(ch - 'A' + 'a');
+        }
+        return ch;
+    };
+
+    for (size_t index = 0; index + tokenAscii.size() <= bytes.size(); ++index) {
+        bool matched = true;
+        for (size_t offset = 0; offset < tokenAscii.size(); ++offset) {
+            if (lower(bytes[index + offset]) != lower(tokenAscii[offset])) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool BytesContainUtf16TokenInsensitive(const std::vector<char>& bytes, const std::wstring& token) {
+    if (token.empty() || bytes.size() < token.size() * sizeof(wchar_t)) {
+        return false;
+    }
+
+    const size_t wcharCount = bytes.size() / sizeof(wchar_t);
+    const auto* wide = reinterpret_cast<const wchar_t*>(bytes.data());
+    const std::wstring needle = ToLowerCopy(token);
+
+    for (size_t index = 0; index + needle.size() <= wcharCount; ++index) {
+        bool matched = true;
+        for (size_t offset = 0; offset < needle.size(); ++offset) {
+            if (towlower(wide[index + offset]) != needle[offset]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ReadFileBytes(const fs::path& path, std::vector<char>* bytes) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return false;
+    }
+    input.seekg(0, std::ios::end);
+    const std::streamoff size = input.tellg();
+    if (size <= 0) {
+        return false;
+    }
+    input.seekg(0, std::ios::beg);
+    bytes->resize(static_cast<size_t>(size));
+    input.read(bytes->data(), static_cast<std::streamsize>(size));
+    return static_cast<bool>(input);
+}
+
+std::wstring TryReadCatalogFileName(const fs::path& sourceInfPath) {
+    std::vector<char> bytes;
+    if (!ReadFileBytes(sourceInfPath, &bytes)) {
+        return {};
+    }
+
+    // INF CatalogFile values are ASCII in our packages, e.g. CatalogFile = YumeDiskSCSI.cat
+    const std::string content(bytes.begin(), bytes.end());
+    const std::string lower = [&content]() {
+        std::string value = content;
+        for (char& ch : value) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        return value;
+    }();
+
+    const std::string key = "catalogfile";
+    size_t pos = lower.find(key);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    pos = lower.find('=', pos);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    ++pos;
+    while (pos < content.size() && (content[pos] == ' ' || content[pos] == '\t')) {
+        ++pos;
+    }
+    size_t end = pos;
+    while (end < content.size() &&
+           content[end] != '\r' &&
+           content[end] != '\n' &&
+           content[end] != ';' &&
+           content[end] != ' ' &&
+           content[end] != '\t') {
+        ++end;
+    }
+    if (end <= pos) {
+        return {};
+    }
+    return std::wstring(content.begin() + static_cast<std::ptrdiff_t>(pos),
+                        content.begin() + static_cast<std::ptrdiff_t>(end));
+}
+
+bool OemInfMatchesDriverPackage(
+    const fs::path& oemInfPath,
+    const DeviceSpec& spec,
+    const std::wstring& catalogFileName
+) {
+    std::vector<char> bytes;
+    if (!ReadFileBytes(oemInfPath, &bytes)) {
+        return false;
+    }
+
+    const std::string hardwareIdUtf8 = WideToUtf8(spec.hardwareId);
+    if (BytesContainAsciiTokenInsensitive(bytes, hardwareIdUtf8) ||
+        BytesContainUtf16TokenInsensitive(bytes, spec.hardwareId)) {
+        return true;
+    }
+
+    if (!catalogFileName.empty()) {
+        const std::string catalogUtf8 = WideToUtf8(catalogFileName);
+        if (BytesContainAsciiTokenInsensitive(bytes, catalogUtf8) ||
+            BytesContainUtf16TokenInsensitive(bytes, catalogFileName)) {
+            return true;
+        }
+    }
+
+    // Fallback: package leaf name, e.g. YumeDiskSCSI
+    const std::string packageNameUtf8 = WideToUtf8(spec.packageDirName);
+    return BytesContainAsciiTokenInsensitive(bytes, packageNameUtf8) ||
+        BytesContainUtf16TokenInsensitive(bytes, spec.packageDirName);
+}
+
+std::vector<std::wstring> FindPublishedOemInfFileNames(
+    const DeviceSpec& spec,
+    const fs::path& sourceInfPath
+) {
+    std::vector<std::wstring> matches;
+
+    wchar_t windowsDirectory[MAX_PATH] = {};
+    const UINT length = GetWindowsDirectoryW(windowsDirectory, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) {
+        return matches;
+    }
+
+    const fs::path infDirectory = fs::path(windowsDirectory) / L"INF";
+    std::error_code ec;
+    if (!fs::exists(infDirectory, ec) || !fs::is_directory(infDirectory, ec)) {
+        return matches;
+    }
+
+    std::wstring catalogFileName;
+    if (!sourceInfPath.empty()) {
+        catalogFileName = TryReadCatalogFileName(sourceInfPath);
+    }
+
+    for (const fs::directory_entry& entry : fs::directory_iterator(infDirectory, ec)) {
+        if (ec) {
+            break;
+        }
+        if (!entry.is_regular_file(ec) || ec) {
+            continue;
+        }
+
+        const std::wstring fileName = entry.path().filename().native();
+        const std::wstring lowerName = ToLowerCopy(fileName);
+        if (lowerName.rfind(L"oem", 0) != 0 ||
+            lowerName.size() < 5 ||
+            lowerName.substr(lowerName.size() - 4) != L".inf") {
+            continue;
+        }
+
+        if (OemInfMatchesDriverPackage(entry.path(), spec, catalogFileName)) {
+            matches.push_back(fileName);
+        }
+    }
+
+    std::sort(matches.begin(), matches.end());
+    matches.erase(std::unique(matches.begin(), matches.end()), matches.end());
+    return matches;
+}
 
 std::vector<DeviceInstance> EnumerateDevicesByHardwareId(const DeviceSpec& spec) {
     std::vector<DeviceInstance> devices;
@@ -302,7 +509,18 @@ bool EnsureDriverPackage(const DeviceSpec& spec, const fs::path& infPath) {
             return false;
         }
 
-        LogInfoDevice(spec.name, L"驱动包已就绪：" + infPath.native());
+        const std::vector<std::wstring> existing =
+            FindPublishedOemInfFileNames(spec, infPath);
+        if (!existing.empty()) {
+            std::wstring joined = existing.front();
+            for (size_t index = 1; index < existing.size(); ++index) {
+                joined += L", ";
+                joined += existing[index];
+            }
+            LogInfoDevice(spec.name, L"驱动包已就绪：" + joined);
+        } else {
+            LogInfoDevice(spec.name, L"驱动包已就绪：" + infPath.native());
+        }
         return true;
     }
 
@@ -396,42 +614,35 @@ bool RemoveAllDevices(const DeviceSpec& spec) {
 }
 
 bool UninstallDriverPackage(const DeviceSpec& spec, const fs::path& infPath) {
-    HMODULE newdevModule = LoadLibraryW(L"newdev.dll");
-    if (newdevModule == nullptr) {
-        const DWORD error = GetLastError();
-        LogErrorDevice(
-            spec.name,
-            L"卸载驱动包失败：" + GetLastErrorMessage(error) + L"（" + infPath.native() + L"）");
-        return false;
+    // Never hardcode oemXX.inf. Discover published packages by matching the
+    // hardware ID / CatalogFile / package name inside %WINDIR%\INF\oem*.inf.
+    const std::vector<std::wstring> publishedNames =
+        FindPublishedOemInfFileNames(spec, infPath);
+    if (publishedNames.empty()) {
+        LogInfoDevice(spec.name, L"驱动包不存在（已跳过）");
+        return true;
     }
 
-    const auto uninstallDriver =
-        reinterpret_cast<DiUninstallDriverWFn>(GetProcAddress(newdevModule, "DiUninstallDriverW"));
-    if (uninstallDriver == nullptr) {
-        LogErrorDevice(
-            spec.name,
-            L"卸载驱动包失败：newdev.dll 中找不到 DiUninstallDriverW（" + infPath.native() + L"）");
-        FreeLibrary(newdevModule);
-        return false;
+    bool ok = true;
+    for (const std::wstring& oemFileName : publishedNames) {
+        // SetupUninstallOEMInf expects the published file name only, e.g. "oem12.inf".
+        if (!SetupUninstallOEMInfW(oemFileName.c_str(), SUOI_FORCEDELETE, nullptr)) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_NOT_FOUND) {
+                LogInfoDevice(spec.name, L"驱动包不存在（已跳过）：" + oemFileName);
+                continue;
+            }
+            LogErrorDevice(
+                spec.name,
+                L"卸载驱动包失败：" + GetLastErrorMessage(error) + L" — " + oemFileName);
+            ok = false;
+            continue;
+        }
+
+        LogInfoDevice(spec.name, L"已卸载驱动包：" + oemFileName);
     }
 
-    BOOL needReboot = FALSE;
-    if (!uninstallDriver(nullptr, infPath.c_str(), 0, &needReboot)) {
-        const DWORD error = GetLastError();
-        LogErrorDevice(
-            spec.name,
-            L"卸载驱动包失败：" + GetLastErrorMessage(error) + L"（" + infPath.native() + L"）");
-        FreeLibrary(newdevModule);
-        return false;
-    }
-
-    std::wstring message = L"已卸载驱动包：" + infPath.native();
-    if (needReboot != FALSE) {
-        message += L"（需要重启）";
-    }
-    LogInfoDevice(spec.name, message);
-    FreeLibrary(newdevModule);
-    return true;
+    return ok;
 }
 
 }  // namespace devtidy

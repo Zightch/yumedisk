@@ -131,17 +131,18 @@ bool RunUninstall(const fs::path& packageRoot) {
         }
     }
 
-    std::vector<fs::path> infPaths;
-    if (!TryCollectInfPaths(packageRoot, &infPaths)) {
-        ok = false;
-    }
-
-    for (size_t index = 0; index < kDeviceSpecs.size(); ++index) {
-        if (infPaths[index].empty()) {
-            continue;
+    // Uninstall published oemXX.inf packages discovered from %WINDIR%\INF by
+    // hardware ID / CatalogFile / package name. Do not require the original
+    // source INF path (and never hardcode oem98/oem99).
+    for (const DeviceSpec& spec : kDeviceSpecs) {
+        fs::path sourceInfPath;
+        std::error_code ec;
+        const fs::path candidate =
+            packageRoot / spec.packageDirName / (std::wstring(spec.packageDirName) + L".inf");
+        if (!packageRoot.empty() && fs::is_regular_file(candidate, ec)) {
+            sourceInfPath = candidate;
         }
-
-        if (!UninstallDriverPackage(kDeviceSpecs[index], infPaths[index])) {
+        if (!UninstallDriverPackage(spec, sourceInfPath)) {
             ok = false;
         }
     }
@@ -174,44 +175,29 @@ bool RunPurge(const fs::path& packageRoot) {
         }
     }
 
-    if (validLayout) {
-        // Same sequence as RunUninstall, using already-collected certificate info when possible.
-        for (const DeviceSpec& spec : kDeviceSpecs) {
-            if (!RemoveAllDevices(spec)) {
-                ok = false;
-            }
-        }
-
-        std::vector<fs::path> infPaths;
-        if (!TryCollectInfPaths(packageRoot, &infPaths)) {
-            ok = false;
-        }
-
-        for (size_t index = 0; index < kDeviceSpecs.size(); ++index) {
-            if (infPaths[index].empty()) {
-                continue;
-            }
-            if (!UninstallDriverPackage(kDeviceSpecs[index], infPaths[index])) {
-                ok = false;
-            }
-        }
-
-        if (haveCer && !RemoveCertificates(certificates)) {
-            ok = false;
-        }
-    } else if (!packageRoot.empty()) {
-        LogInfo(L"驱动包布局不完整，将跳过驱动包卸载，继续清理设备与证书");
-    }
-
-    // Always also remove devices for both specs.
     for (const DeviceSpec& spec : kDeviceSpecs) {
         if (!RemoveAllDevices(spec)) {
             ok = false;
         }
     }
 
+    for (const DeviceSpec& spec : kDeviceSpecs) {
+        fs::path sourceInfPath;
+        if (validLayout) {
+            std::error_code ec;
+            const fs::path candidate =
+                packageRoot / spec.packageDirName / (std::wstring(spec.packageDirName) + L".inf");
+            if (fs::is_regular_file(candidate, ec)) {
+                sourceInfPath = candidate;
+            }
+        }
+        if (!UninstallDriverPackage(spec, sourceInfPath)) {
+            ok = false;
+        }
+    }
+
     if (haveCer) {
-        if (!validLayout && !RemoveCertificates(certificates)) {
+        if (!RemoveCertificates(certificates)) {
             ok = false;
         }
     } else if (!RemoveCertificatesBySubject(kDriverCertificateSubject)) {
