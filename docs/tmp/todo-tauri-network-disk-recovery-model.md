@@ -207,6 +207,10 @@ yumedisk://network?action=retry-invalid-network-disks
 - 一次性句柄只能观察它绑定的 attempt，不得跨 attempt 无限等待。
 - endpoint 当前正在 Auto 重连时，一次性操作只加入当前这一轮恢复尝试。
 - 当前 attempt 失败时，前台操作立即结束；后台 Auto session 继续自己的重连循环。
+- 测试连接成功后只生成绑定 `endpoint + connection_generation + attempt_id + draft_revision` 的临时验证票据，不能把“测试成功”当作永久有效连接保证。
+- 正式提交前必须重新检查验证票据和当前 runtime；连接仍在线且 generation 未变化时正常提交，连接正在恢复时最多等待当前这一轮，随后重新执行正常 auth/open。
+- 正式提交请求尚未发出时的断线可以按当前连接状态重新进入一次性流程；请求已经发出后发生传输断线，不得自动重放可能已经抵达服务端的添加/open 操作。
+- 添加/导入因提交后断线而失败或结果不确定时，验证票据立即失效，前台立即返回，保留服务器地址、领盘码和其他输入，不等待下一轮 Auto 重连。
 - 正式添加/导入提交时，完成临时 session 到正式 Auto session 的原子接管或等价唯一流程。
 - 提交失败时保留领盘码、服务器地址和其他用户输入，不留下孤儿 draft/preview session。
 
@@ -377,6 +381,41 @@ Endpoint E1
   -> 不自动跟随后续 attempt
 ```
 
+### 4.6.1 测试票据与正式提交闸口
+
+测试连接成功只能证明测试发生时的 endpoint 状态，不能保证用户稍后点击添加时连接仍然可用。草稿必须把
+测试结果和当前连接代次绑定，最小票据包含：
+
+- 规范化后的 `endpoint`。
+- `connection_generation` 和当前 attempt ID。
+- 测试时确认的服务端身份/必要 metadata。
+- 草稿输入的 `draft_revision`。
+
+添加或确认导入时，先在唯一提交闸口重新检查草稿版本、唯一性和票据：
+
+```text
+点击添加/确认导入
+  -> 校验 draft_revision 和用户输入
+  -> 当前 endpoint 在线且 generation 未变化
+       -> 发送本次 auth/open/提交请求
+  -> 当前 endpoint 正在“连接中”
+       -> 只等待当前这一轮
+       -> 成功后重新执行正常 auth/open/提交请求
+  -> 当前 endpoint 不存在
+       -> 创建 OneShot attempt 并执行正常流程
+  -> 当前 endpoint 无效
+       -> 请求一次无效网络盘恢复并只等待第一轮
+  -> 当前 attempt 失败
+       -> 本次前台操作失败，保留全部输入
+```
+
+一旦本次添加或导入的 auth/open/提交请求已经发出，后续 transport 断线不得由客户端透明重放。此时服务端可能已经
+执行成功但响应丢失，自动重放会造成重复 session、重复添加或一次性领盘码状态不确定。客户端应立即使验证票据
+失效，返回明确失败或结果未知，保留输入；用户下一次操作再重新测试或重新走当前连接状态矩阵。
+
+每个成功添加的盘独立从临时 session 接管为正式 `Auto` session。连续添加中的某一盘失败，只影响当前盘和当前
+草稿，不回滚已经成功提交的盘，也不能让后续 Auto 重连结果倒灌成这次前台提交成功。
+
 提交过程必须有唯一性闸口，不能因为恢复后台同时完成而创建重复网络盘。
 
 ### 4.7 关闭、删除和迟到事件
@@ -410,6 +449,7 @@ Endpoint E1
 - `yumedisk://network?action=retry-invalid-network-disks` 是唯一的外部批量恢复动作；它触发恢复意图，不代表同步完成重连，也不恢复旧的全局重扫语义。
 - 测试连接、添加草稿和导入预览可以使用 OneShot，但不能因此复制第二套物理连接实现。
 - 没有协议级去重时，不宣称跨连接写入具备通用 exactly-once 语义。
+- 添加/导入请求发出后发生 transport 断线时，默认按结果不确定处理，禁止透明重放；除非协议明确提供幂等键和可验证的服务端结果，否则必须由用户重新发起操作。
 
 ### 5.2 状态和并发约束
 
@@ -417,6 +457,7 @@ Endpoint E1
 - 内存盘和文件盘在 App Session ready 后不得残留稳定 Invalid。
 - 网络盘 Invalid 与 reconnecting 可以同时存在，但 reconnecting 必须来自真实恢复请求、Auto session 或后台 attempt；对用户统一显示为“连接中”。
 - 恢复请求必须幂等，endpoint 必须去重，logical session 必须独立裁决。
+- 测试票据不是状态源；connection generation、draft revision 和实际提交状态必须在唯一提交闸口重新核对。
 - 连接、认证、open、读写和外部通知不能放在全局共享锁内。
 - 不允许通过定时全局扫描代替明确的恢复请求和唤醒事件。
 - 任何后台 worker 都必须有明确停止条件、取消路径和资源收束动作。
@@ -546,6 +587,8 @@ Endpoint E1
 - `yumedisk://network?action=retry-invalid-network-disks` 只接受精确动作，未知动作、额外参数和非法 URI 在边界层拒绝。
 - 主实例收到该 URI 时与 UI 使用同一个恢复入口；App Session 未 ready 时暂存，ready 后只提交一次幂等恢复请求。
 - 次实例只转发完整 URI 到主实例并退出；无效盘为空时协议调用仍成功返回 accepted，不创建空恢复任务。
+- 测试成功后 connection generation 变化会使验证票据失效；提交前可以等待当前一轮恢复，但不会复用旧票据直接提交。
+- 添加/导入请求发出后断线不会自动重放；失败或结果不确定时输入保留，下一次操作必须重新经过连接状态判断。
 
 ### 7.3 前端行为验收
 
@@ -596,6 +639,9 @@ Endpoint E1
 - 一个 endpoint 下多个无效盘同时恢复，其中一个认证失败。
 - 一个 endpoint 恢复期间对另一个 endpoint 添加或导入。
 - 测试连接成功后断线，再点击添加，确认输入保留。
+- 测试成功后 generation 未变化再添加，确认直接复用当前 endpoint；generation 已变化但当前正在“连接中”时，确认只等待当前一轮并重新执行流程。
+- 添加请求发出后制造 transport 断线，确认不自动重放、不误报成功、票据失效且领盘码保留。
+- 测试成功后制造 session 级不可恢复错误，确认草稿/导入失败但同 endpoint 的其他正式盘不受影响。
 - 文件盘打开失败后不退出 Tauri，修复路径/占用问题后再次挂载。
 
 每个用例记录：
