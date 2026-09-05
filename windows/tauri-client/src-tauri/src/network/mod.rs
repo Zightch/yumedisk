@@ -6,8 +6,8 @@ use crate::state::network_client::NetworkClientState;
 pub mod cleanup;
 pub mod draft_flow;
 pub mod event_reconciler;
-pub mod gateway_ops;
 pub mod runtime_flow;
+pub mod session_ops;
 pub mod uniqueness;
 pub mod validation;
 

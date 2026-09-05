@@ -118,6 +118,9 @@
 - `rust-cli` 和 `tauri-client` 共享的 `network_core` transport 由单个常驻 I/O owner 独占 socket 与 TLS 状态；业务连接阶段固定使用非阻塞 socket，由 `mio` readiness 同时推进读写，发送入队通过 `Waker` 唤醒 poll，不允许先清空发送队列再读 socket。
 - `network_core` 的 TLS 业务热路径固定使用显式 I/O pump：可读时依次推进 `read_tls`、TLS record 处理和明文 frame 解码，可写时依次推进明文写入与 `write_tls` 密文排空；不使用会把 socket 等待隐藏在业务读写调用内的 TLS stream 包装。
 - `network_core` 的 physical writer 每次只持有一个完整 frame，按 heartbeat、urgent、normal 选择下一帧；当前 frame 的明文与对应 TLS 密文未全部送入 socket 前不可切换。`close` 同时关闭队列、唤醒 poll 并 shutdown socket，使常驻 owner 确定退出。
+- `network_core::NetworkRuntime` 是 client endpoint、connection generation、logical session 与 wire binding 矩阵的唯一 owner。同 endpoint 的 acquire 由一个推进者串行建立连接，不同 endpoint 可并行；active acquire 使用 RAII 租约阻止 idle release。应用 shutdown 后，迟到连接、binding 和 notice 回调不得重建矩阵。
+- client 主动关闭 logical session 时，`SessionCloseNotice` 进入 urgent 队列，并只在同一个 1 秒总截止时间内等待当前完整控制帧交给 socket；该确认只属于 close 收束路径，不能进入普通控制或数据热路径，也不能打断已经开始发送的 frame。
+- `tauri-client` 网络重扫固定为“短锁收集与 endpoint 级全有或全无预留 + detached dispatcher + 不同 endpoint scoped worker + endpoint 级完整裁决提交”。在线、连接中、自动重连中和已有单次任务的 endpoint 在计划阶段跳过；远端盘键预留只由唯一 RAII guard 在正常、错误和 panic unwind 路径释放一次。提交必须重新校验当前盘键和 logical session，shutdown 后的迟到结果不得重新插入 session。
 - `server` 中的 writer、heartbeat、reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
 - `server/internal/transport.Runtime` 的 reader 是常驻单步 frame 推进；每个 frame 只进入一个明确 lane，heartbeat、lifecycle 和 bounded data scheduler 分别拥有自己的处理权。
 - `server/internal/transport.ClassifyFrame` 是业务连接的单一 frame 闸口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 边界校验，并把已解析的 `Frame` 交给 lane。

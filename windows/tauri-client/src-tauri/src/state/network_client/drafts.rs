@@ -43,12 +43,12 @@ impl DraftStore {
             .collect()
     }
 
-    pub fn remove(&mut self, draft_id: &str) -> Option<NetworkCreateDraft> {
-        self.entries.remove(draft_id)
+    pub fn all_ids(&self) -> Vec<String> {
+        self.entries.keys().cloned().collect()
     }
 
-    pub fn drain(self) -> impl Iterator<Item = NetworkCreateDraft> {
-        self.entries.into_values()
+    pub fn remove(&mut self, draft_id: &str) -> Option<NetworkCreateDraft> {
+        self.entries.remove(draft_id)
     }
 
     pub fn allocate_id(&mut self) -> String {

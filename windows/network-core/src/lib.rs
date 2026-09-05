@@ -39,7 +39,8 @@ pub mod client {
         ReconnectPolicy, SessionBinding as MatrixSessionBinding, SessionPhase, SessionRevision,
     };
     pub use crate::network_runtime::{
-        AcquiredEndpoint, NetworkRuntime, NetworkSessionRequest, OpenedNetworkSession,
+        AcquiredEndpoint, NetworkRuntime, NetworkRuntimeEvent, NetworkSessionRequest,
+        OpenedNetworkSession,
     };
     pub use crate::protocol_client::SessionCloseNotice;
     pub use crate::protocol_client::SessionDataChangedNotice;

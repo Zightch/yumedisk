@@ -1,10 +1,7 @@
-use std::sync::Arc;
 use std::sync::Mutex;
 
 use backend_rust::BackendContext;
-use network_core::client::DiskSession;
 use network_core::client::NetworkClientError;
-use network_core::client::SessionMetadata;
 use network_core::config::NetworkRuntimeConfig;
 
 use crate::api_error::ApiError;
@@ -17,9 +14,8 @@ use crate::state::network_client::NetworkDiskKey;
 use crate::state::network_client::NetworkDraftItem;
 use crate::state::network_client::OpenedNetworkDiskSession;
 
-use super::cleanup;
-use super::gateway_ops;
 use super::lock_network_client;
+use super::session_ops;
 use super::uniqueness;
 use super::validation;
 
@@ -67,14 +63,19 @@ pub struct DisposeNetworkDraftRequest {
     pub draft_id: String,
 }
 
+#[derive(Debug)]
+pub struct PreparedNetworkDraftItem {
+    draft_id: String,
+    server_url: String,
+    item: NetworkDraftItem,
+}
+
 pub fn test_connection(
     network_client_mutex: &Mutex<NetworkClientState>,
     server_url: &str,
 ) -> Result<(), ApiError> {
     let server_url = validation::validate_server_url(server_url)?;
-    gateway_ops::acquire_connection(network_client_mutex, &server_url)
-        .map(|_| ())
-        .map_err(map_connect_error)
+    session_ops::test_connection(network_client_mutex, &server_url).map_err(map_connect_error)
 }
 
 pub fn create_network_draft(
@@ -82,89 +83,103 @@ pub fn create_network_draft(
     request: CreateNetworkDraftRequest,
 ) -> Result<NetworkCreateDraftSnapshot, ApiError> {
     let server_url = validation::validate_server_url(&request.server_url)?;
-    let connection = gateway_ops::acquire_connection(network_client_mutex, &server_url)
-        .map_err(map_connect_error)?;
+    session_ops::acquire_endpoint(network_client_mutex, &server_url).map_err(map_connect_error)?;
     let mut network_client = lock_network_client(network_client_mutex);
     let draft_id = network_client.allocate_draft_id();
-    let draft = NetworkCreateDraft::new(draft_id.clone(), server_url.to_string(), connection);
+    let draft = NetworkCreateDraft::new(draft_id.clone(), server_url.to_string());
     let snapshot = map_draft_snapshot(&draft);
     network_client.insert_draft(draft);
     Ok(snapshot)
 }
 
+#[cfg(test)]
 pub fn add_network_draft_item(
     runtime_store: &DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     request: AddNetworkDraftItemRequest,
 ) -> Result<NetworkCreateDraftSnapshot, ApiError> {
+    let prepared = prepare_network_draft_item(network_client_mutex, request)?;
+    commit_prepared_network_draft_item(runtime_store, network_client_mutex, prepared)
+}
+
+pub fn prepare_network_draft_item(
+    network_client_mutex: &Mutex<NetworkClientState>,
+    request: AddNetworkDraftItemRequest,
+) -> Result<PreparedNetworkDraftItem, ApiError> {
     let disk_name = validation::validate_disk_name(&request.disk_name)?.to_string();
-    let (server_url, connection) = {
+    let server_url = {
         let network_client = lock_network_client(network_client_mutex);
         let draft = network_client
             .draft(&request.draft_id)
             .ok_or_else(|| validation::draft_not_found_error(&request.draft_id))?;
-        (draft.server_url.clone(), Arc::clone(&draft.connection))
+        draft.server_url.clone()
     };
 
-    let auth = gateway_ops::authenticate(
+    let parsed_server_url = validation::validate_server_url(&server_url)?;
+    let opened = session_ops::open_session(
         network_client_mutex,
-        Arc::clone(&connection),
-        &request.claim_code,
-    )
-    .map_err(map_auth_error)?;
-    let key = NetworkDiskKey::new(server_url.clone(), auth.disk_id().to_string());
-
-    {
-        let network_client = lock_network_client(network_client_mutex);
-        if let Err(error) =
-            uniqueness::ensure_unique_network_key(runtime_store, &network_client, &key, None)
-        {
-            let _ = connection.discard_auth_grant(auth.auth_id());
-            return Err(error);
-        }
-    }
-
-    let session = gateway_ops::open_session(
-        network_client_mutex,
-        Arc::clone(&connection),
-        &auth,
+        parsed_server_url,
         &request.claim_code,
         NetworkRuntimeConfig {
             compression_enabled: false,
         },
     )
-    .map_err(map_open_error)?;
-    let (session, metadata) = session;
-    {
-        let network_client = lock_network_client(network_client_mutex);
-        if let Err(error) = uniqueness::ensure_unique_network_backend(
-            &network_client,
-            &server_url,
-            &metadata.backend_id,
-            None,
-        ) {
-            drop(network_client);
-            let _ = cleanup::close_session_for_cleanup(&session);
-            return Err(error);
-        }
-    }
-
-    let snapshot = {
-        let mut network_client = lock_network_client(network_client_mutex);
-        let draft = network_client
-            .draft_mut(&request.draft_id)
-            .ok_or_else(|| validation::draft_not_found_error(&request.draft_id))?;
-        draft.insert_item(NetworkDraftItem {
+    .map_err(map_auth_error)?;
+    let key = NetworkDiskKey::new(server_url.clone(), opened.disk_id.clone());
+    Ok(PreparedNetworkDraftItem {
+        draft_id: request.draft_id,
+        server_url,
+        item: NetworkDraftItem {
+            logical_session_id: opened.logical_session_id,
             key,
             disk_name,
             auth_material: request.claim_code,
-            session,
-            metadata,
-        });
-        map_draft_snapshot(draft)
-    };
+            session: opened.session,
+            metadata: opened.metadata,
+        },
+    })
+}
 
-    Ok(snapshot)
+pub fn commit_prepared_network_draft_item(
+    runtime_store: &DiskRuntimeStore,
+    network_client_mutex: &Mutex<NetworkClientState>,
+    prepared: PreparedNetworkDraftItem,
+) -> Result<NetworkCreateDraftSnapshot, ApiError> {
+    let logical_session_id = prepared.item.logical_session_id;
+    let result = (|| {
+        let mut network_client = lock_network_client(network_client_mutex);
+        if prepared.item.session.is_closed() {
+            return Err(ApiError::new(
+                "network-session-terminal",
+                "网络盘会话已经失效",
+                Some(prepared.item.key.remote_disk_id.clone()),
+            ));
+        }
+        uniqueness::ensure_unique_network_key(
+            runtime_store,
+            &network_client,
+            &prepared.item.key,
+            None,
+        )?;
+        uniqueness::ensure_unique_network_backend(
+            &network_client,
+            &prepared.server_url,
+            &prepared.item.metadata.backend_id,
+            None,
+        )?;
+        let draft = network_client
+            .draft_mut(&prepared.draft_id)
+            .ok_or_else(|| validation::draft_not_found_error(&prepared.draft_id))?;
+        if draft.server_url != prepared.server_url {
+            return Err(validation::draft_not_found_error(&prepared.draft_id));
+        }
+        draft.insert_item(prepared.item);
+        Ok(map_draft_snapshot(draft))
+    })();
+    if result.is_err() {
+        session_ops::unregister_session(network_client_mutex, logical_session_id);
+    }
+    result
 }
 
 pub fn remove_network_draft_item(
@@ -180,7 +195,7 @@ pub fn remove_network_draft_item(
             .remove_item(&request.remote_disk_id)
             .ok_or_else(|| validation::draft_item_not_found_error(&request.remote_disk_id))?
     };
-    let _ = cleanup::close_session_for_cleanup(&removed_item.session);
+    session_ops::unregister_session(network_client_mutex, removed_item.logical_session_id);
 
     let network_client = lock_network_client(network_client_mutex);
     let draft = network_client
@@ -196,38 +211,42 @@ pub fn submit_network_draft(
     request: SubmitNetworkDraftRequest,
 ) -> Result<(), ApiError> {
     let draft = {
-        let network_client = lock_network_client(network_client_mutex);
-        let draft = network_client
-            .draft(&request.draft_id)
-            .ok_or_else(|| validation::draft_not_found_error(&request.draft_id))?;
-        if draft.items.is_empty() {
-            return Err(ApiError::new(
-                "network-draft-empty",
-                "当前没有可提交的网络盘",
-                Some(request.draft_id.clone()),
-            ));
+        let mut network_client = lock_network_client(network_client_mutex);
+        {
+            let draft = network_client
+                .draft(&request.draft_id)
+                .ok_or_else(|| validation::draft_not_found_error(&request.draft_id))?;
+            if draft.items.is_empty() {
+                return Err(ApiError::new(
+                    "network-draft-empty",
+                    "当前没有可提交的网络盘",
+                    Some(request.draft_id.clone()),
+                ));
+            }
+            for item in draft.items.values() {
+                uniqueness::ensure_unique_network_key(
+                    runtime_store,
+                    &network_client,
+                    &item.key,
+                    Some(request.draft_id.as_str()),
+                )?;
+                uniqueness::ensure_unique_network_backend(
+                    &network_client,
+                    &draft.server_url,
+                    &item.metadata.backend_id,
+                    Some(request.draft_id.as_str()),
+                )?;
+            }
         }
-        for item in draft.items.values() {
-            uniqueness::ensure_unique_network_key(
-                runtime_store,
-                &network_client,
-                &item.key,
-                Some(request.draft_id.as_str()),
-            )?;
-            uniqueness::ensure_unique_network_backend(
-                &network_client,
-                &draft.server_url,
-                &item.metadata.backend_id,
-                Some(request.draft_id.as_str()),
-            )?;
-        }
-        draft.clone()
+        network_client
+            .remove_draft(&request.draft_id)
+            .expect("validated draft should still exist")
     };
 
     let mut inserted_local_disk_ids = Vec::new();
     for item in draft.items.values() {
         let local_disk_id = runtime_store.allocate_local_disk_id();
-        runtime_store.insert_runtime(DiskRuntime::new_network(
+        let mut runtime = DiskRuntime::new_network(
             local_disk_id.clone(),
             item.disk_name.clone(),
             false,
@@ -240,7 +259,9 @@ pub fn submit_network_draft(
             false,
             0,
             item.metadata.read_only,
-        ));
+        );
+        runtime.set_network_unmounted(item.metadata.disk_size_bytes, item.metadata.read_only);
+        runtime_store.insert_runtime(runtime);
         inserted_local_disk_ids.push(local_disk_id);
     }
 
@@ -248,16 +269,15 @@ pub fn submit_network_draft(
         for local_disk_id in inserted_local_disk_ids.iter().rev() {
             let _ = runtime_store.remove_runtime(local_disk_id);
         }
+        lock_network_client(network_client_mutex).insert_draft(draft);
         return Err(error);
     }
 
     {
         let mut network_client = lock_network_client(network_client_mutex);
-        let draft = network_client
-            .remove_draft(&request.draft_id)
-            .ok_or_else(|| validation::draft_not_found_error(&request.draft_id))?;
         for item in draft.items.into_values() {
             network_client.insert_opened_session(OpenedNetworkDiskSession {
+                logical_session_id: item.logical_session_id,
                 key: item.key,
                 session: item.session,
                 metadata: item.metadata,
@@ -280,11 +300,11 @@ pub fn dispose_network_draft(
     };
 
     for item in draft.items.into_values() {
-        let _ = cleanup::close_session_for_cleanup(&item.session);
+        session_ops::unregister_session(network_client_mutex, item.logical_session_id);
     }
-
-    let mut network_client = lock_network_client(network_client_mutex);
-    network_client.cleanup_connection_if_idle(&draft.server_url);
+    if let Ok(server_url) = validation::validate_server_url(&draft.server_url) {
+        session_ops::release_endpoint_if_idle(network_client_mutex, &server_url);
+    }
     Ok(())
 }
 
@@ -317,17 +337,6 @@ fn map_connect_error(error: NetworkClientError) -> ApiError {
 fn map_auth_error(error: NetworkClientError) -> ApiError {
     ApiError::new("network-auth-failed", "认证失败", Some(error.to_string()))
 }
-
-fn map_open_error(error: NetworkClientError) -> ApiError {
-    ApiError::new(
-        "network-session-open-failed",
-        "会话打开失败",
-        Some(error.to_string()),
-    )
-}
-
-#[allow(dead_code)]
-fn _assert_session_metadata_is_copy(_: SessionMetadata, _: DiskSession) {}
 
 #[cfg(test)]
 #[path = "draft_flow_test.rs"]

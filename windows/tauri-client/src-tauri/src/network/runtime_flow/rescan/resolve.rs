@@ -10,7 +10,6 @@ use super::types::NetworkRescanCandidate;
 use super::types::NetworkRescanCommitResult;
 use super::types::NetworkRescanFailure;
 use super::types::NetworkRescanObservation;
-use super::types::NetworkRescanPlanUpdate;
 use super::types::NetworkRescanServerPlan;
 use super::types::NetworkRescanServerResolution;
 use super::types::NetworkResolvedAction;
@@ -23,43 +22,7 @@ pub(crate) fn resolve_network_rescan_plan(
 ) -> NetworkRescanServerResolution {
     let observations = collect_server_observations(network_client_mutex, &plan.tasks);
     let actions = resolve_server_actions(&observations);
-    NetworkRescanServerResolution {
-        server_url: plan.server_url.clone(),
-        actions,
-    }
-}
-
-pub(crate) fn resolve_network_rescan_plan_updates(
-    network_client_mutex: &Mutex<NetworkClientState>,
-    plan: &NetworkRescanServerPlan,
-) -> Vec<NetworkRescanPlanUpdate> {
-    let mut observations = Vec::with_capacity(plan.tasks.len());
-    let mut updates = Vec::with_capacity(plan.tasks.len());
-    let mut server_connection_failed = false;
-
-    for (index, task) in plan.tasks.iter().cloned().enumerate() {
-        let result = super::observe::collect_task_observation_for_server(
-            network_client_mutex,
-            task,
-            server_connection_failed,
-        );
-        server_connection_failed |= result.server_connection_failed;
-        observations.push(result.observation);
-
-        let actions = resolve_server_actions(&observations);
-        let resolution = NetworkRescanServerResolution {
-            server_url: plan.server_url.clone(),
-            actions,
-        };
-
-        if index + 1 == plan.tasks.len() {
-            updates.push(NetworkRescanPlanUpdate::Finished(resolution));
-        } else {
-            updates.push(NetworkRescanPlanUpdate::Progress(resolution));
-        }
-    }
-
-    updates
+    NetworkRescanServerResolution { actions }
 }
 
 pub(super) fn resolve_server_actions(

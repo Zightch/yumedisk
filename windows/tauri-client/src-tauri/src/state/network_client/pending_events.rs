@@ -1,9 +1,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use network_core::client::NetworkClientError;
-use network_core::client::SessionCloseNotice;
-use network_core::client::SessionDataChangedNotice;
+use network_core::client::NetworkRuntimeEvent;
 
 use super::NetworkClientEvent;
 
@@ -14,63 +12,21 @@ pub struct PendingNetworkSignals {
 }
 
 impl PendingNetworkSignals {
-    pub fn session_notice_handler(
-        &self,
-        server_url: &str,
-    ) -> Arc<dyn Fn(SessionCloseNotice) + Send + Sync> {
+    pub fn runtime_event_handler(&self) -> Arc<dyn Fn(NetworkRuntimeEvent) + Send + Sync> {
         let pending_events = Arc::clone(&self.pending_events);
-        let notice_server_url = server_url.to_string();
-        Arc::new(move |notice| {
+        Arc::new(move |event| {
             if let Ok(mut events) = pending_events.lock() {
-                events.push(NetworkClientEvent::SessionClosed {
-                    server_url: notice_server_url.clone(),
-                    session_id: notice.session_id,
-                    reason_code: notice.reason_code,
-                });
-            }
-        })
-    }
-
-    pub fn session_terminal_handler(
-        &self,
-        server_url: &str,
-    ) -> Arc<dyn Fn(u64, NetworkClientError) + Send + Sync> {
-        let pending_events = Arc::clone(&self.pending_events);
-        let terminal_server_url = server_url.to_string();
-        Arc::new(move |session_id, error| {
-            if let Ok(mut events) = pending_events.lock() {
-                events.push(NetworkClientEvent::SessionTerminal {
-                    server_url: terminal_server_url.clone(),
-                    session_id,
-                    error,
-                });
-            }
-        })
-    }
-
-    pub fn disconnect_handler(&self, server_url: &str) -> Arc<dyn Fn() + Send + Sync> {
-        let pending_events = Arc::clone(&self.pending_events);
-        let disconnect_server_url = server_url.to_string();
-        Arc::new(move || {
-            if let Ok(mut events) = pending_events.lock() {
-                events.push(NetworkClientEvent::ConnectionLost {
-                    server_url: disconnect_server_url.clone(),
-                });
-            }
-        })
-    }
-
-    pub fn session_data_changed_handler(
-        &self,
-        server_url: &str,
-    ) -> Arc<dyn Fn(SessionDataChangedNotice) + Send + Sync> {
-        let pending_events = Arc::clone(&self.pending_events);
-        let notice_server_url = server_url.to_string();
-        Arc::new(move |notice| {
-            if let Ok(mut events) = pending_events.lock() {
-                events.push(NetworkClientEvent::SessionDataChanged {
-                    server_url: notice_server_url.clone(),
-                    session_id: notice.session_id,
+                events.push(match event {
+                    NetworkRuntimeEvent::SessionTerminal {
+                        logical_session_id,
+                        error,
+                    } => NetworkClientEvent::SessionTerminal {
+                        logical_session_id,
+                        error,
+                    },
+                    NetworkRuntimeEvent::SessionDataChanged { logical_session_id } => {
+                        NetworkClientEvent::SessionDataChanged { logical_session_id }
+                    }
                 });
             }
         })

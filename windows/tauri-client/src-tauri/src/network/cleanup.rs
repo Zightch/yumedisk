@@ -1,9 +1,6 @@
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use backend_rust::BackendContext;
-use network_core::client::DiskSession;
-use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
 
 use crate::state::disk_runtime::DiskRuntimeStore;
@@ -11,66 +8,17 @@ use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkDiskKey;
 
 use super::lock_network_client;
+use super::session_ops;
 
-pub fn remove_draft_sessions_by_session_id(
+pub fn remove_draft_session_by_logical_session_id(
     network_client: &mut NetworkClientState,
-    server_url: &str,
-    session_id: u64,
-) -> Vec<DiskSession> {
-    let draft_ids = network_client.draft_ids_for_server(server_url);
-    let mut removed = Vec::new();
-
-    for draft_id in draft_ids {
-        let remote_disk_id = network_client.draft(&draft_id).and_then(|draft| {
-            draft.items.iter().find_map(|(remote_disk_id, item)| {
-                if item.session.session_id() == session_id {
-                    Some(remote_disk_id.clone())
-                } else {
-                    None
-                }
-            })
-        });
-        let Some(remote_disk_id) = remote_disk_id else {
-            continue;
-        };
-
-        if let Some(draft) = network_client.draft_mut(&draft_id) {
-            if let Some(item) = draft.remove_item(&remote_disk_id) {
-                removed.push(item.session);
-            }
-        }
-    }
-
-    removed
-}
-
-pub fn remove_non_reconnectable_draft_sessions_for_server(
-    network_client: &mut NetworkClientState,
-    server_url: &str,
-) -> Vec<DiskSession> {
-    let draft_ids = network_client.draft_ids_for_server(server_url);
-    let mut removed = Vec::new();
-
-    for draft_id in draft_ids {
-        let items = if let Some(draft) = network_client.draft_mut(&draft_id) {
-            std::mem::take(&mut draft.items)
-        } else {
-            BTreeMap::new()
-        };
-        let mut retained_items = BTreeMap::new();
-        for item in items.into_values() {
-            if item.session.runtime().is_none() || item.session.is_terminal() {
-                removed.push(item.session);
-            } else {
-                retained_items.insert(item.key.remote_disk_id.clone(), item);
-            }
-        }
-        if let Some(draft) = network_client.draft_mut(&draft_id) {
-            draft.items = retained_items;
-        }
-    }
-
-    removed
+    logical_session_id: network_core::client::LogicalSessionId,
+) -> Option<crate::state::network_client::NetworkDraftItem> {
+    let (draft_id, remote_disk_id) =
+        network_client.draft_session_by_logical_session_id(logical_session_id)?;
+    network_client
+        .draft_mut(&draft_id)
+        .and_then(|draft| draft.remove_item(&remote_disk_id))
 }
 
 pub fn invalidate_runtime_by_key(
@@ -104,7 +52,7 @@ pub fn invalidate_runtime_by_key(
     }
 
     if let Some(opened_session) = opened_session {
-        let _ = close_session_for_cleanup(&opened_session.session);
+        session_ops::unregister_session(network_client_mutex, opened_session.logical_session_id);
     }
 }
 
@@ -124,11 +72,6 @@ pub fn invalidate_runtime_by_local_disk_id(
 
     let key = NetworkDiskKey::new(server_url, remote_disk_id);
     invalidate_runtime_by_key(backend, runtime_store, network_client_mutex, &key, reason);
-
-    {
-        let mut network_client = lock_network_client(network_client_mutex);
-        network_client.release_connection_after_session_close(&key.server_url);
-    }
 
     true
 }
@@ -167,27 +110,18 @@ pub fn set_network_runtime_invalid(
     }
 }
 
-pub fn close_session_for_cleanup(session: &DiskSession) -> bool {
-    match session.close() {
-        Ok(()) | Err(NetworkClientError::SessionUnavailable) => true,
-        Err(_) => false,
-    }
-}
-
 pub fn close_opened_session_for_cleanup(
     network_client_mutex: &Mutex<NetworkClientState>,
     key: &NetworkDiskKey,
 ) -> bool {
-    let session = {
+    let opened_session = {
         let mut network_client = lock_network_client(network_client_mutex);
-        network_client
-            .remove_opened_session(key)
-            .map(|opened_session| opened_session.session)
+        network_client.remove_opened_session(key)
     };
-    let closed = session.as_ref().is_none_or(close_session_for_cleanup);
-    let mut network_client = lock_network_client(network_client_mutex);
-    network_client.release_connection_after_session_close(&key.server_url);
-    closed
+    if let Some(opened_session) = opened_session {
+        session_ops::unregister_session(network_client_mutex, opened_session.logical_session_id);
+    }
+    true
 }
 
 fn detach_managed_disk_if_mounted(

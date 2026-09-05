@@ -4,7 +4,6 @@ use crate::state::client_state::ClientState;
 use crate::state::disk_catalog::PendingDiskDeletion;
 use crate::workflow::network_runtime;
 use crate::workflow::runtime_disk;
-use crate::workflow::runtime_rescan;
 
 use super::dto::CommitDeletedDiskRequestDto;
 use super::dto::DeleteDiskRequestDto;
@@ -15,8 +14,6 @@ pub(super) fn delete_disk(
     state: &ClientState,
     request: DeleteDiskRequestDto,
 ) -> Result<DeleteDiskResponse, ApiError> {
-    runtime_rescan::ensure_runtime_rescan_idle(state)?;
-
     let mut disk_catalog = state
         .disk_catalog
         .lock()
@@ -62,8 +59,6 @@ pub(super) fn undo_delete_disk(
     state: &ClientState,
     request: UndoDeleteDiskRequestDto,
 ) -> Result<(), ApiError> {
-    runtime_rescan::ensure_runtime_rescan_idle(state)?;
-
     let mut disk_catalog = state
         .disk_catalog
         .lock()
@@ -108,8 +103,6 @@ pub(super) fn commit_deleted_disk(
     state: &ClientState,
     request: CommitDeletedDiskRequestDto,
 ) -> Result<(), ApiError> {
-    runtime_rescan::ensure_runtime_rescan_idle(state)?;
-
     let mut disk_catalog = state
         .disk_catalog
         .lock()

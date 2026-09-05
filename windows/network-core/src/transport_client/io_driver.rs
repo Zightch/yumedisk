@@ -143,6 +143,7 @@ struct PendingFrame {
     offset: usize,
     enqueued_micros: u64,
     priority: u8,
+    completion: Option<Sender<()>>,
 }
 
 impl IoDriver {
@@ -176,6 +177,7 @@ impl IoDriver {
             offset: 0,
             enqueued_micros: frame.enqueued_micros,
             priority: frame.priority.diagnostic_value(),
+            completion: frame.completion,
         });
         self.publish_write_state();
         Ok(())
@@ -325,7 +327,11 @@ impl IoDriver {
                 Err(error) => return Err(map_io_error_for_write(error)),
             }
         }
-        *current_write = None;
+        if let Some(frame) = current_write.take()
+            && let Some(completion) = frame.completion
+        {
+            let _ = completion.send(());
+        }
         Ok(())
     }
 
@@ -364,7 +370,11 @@ impl IoDriver {
                 .map(|frame| frame.offset == frame.bytes.len())
                 .unwrap_or(false);
             if frame_complete && !connection.wants_write() {
-                *current_write = None;
+                if let Some(frame) = current_write.take()
+                    && let Some(completion) = frame.completion
+                {
+                    let _ = completion.send(());
+                }
                 return Ok(());
             }
             if current_write.is_none() || (!accepted_plaintext && !connection.wants_write()) {

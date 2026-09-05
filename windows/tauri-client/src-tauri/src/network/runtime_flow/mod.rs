@@ -18,14 +18,16 @@ use crate::state::network_client::NetworkDiskKey;
 use super::NETWORK_SESSION_MISSING_REASON;
 use super::cleanup;
 use super::lock_network_client;
+use super::session_ops;
 use super::validation;
 
-pub(crate) use rescan::NetworkRescanPlanUpdate;
+pub(crate) use rescan::NetworkRescanServerPlan;
+pub(crate) use rescan::NetworkRescanServerResolution;
 pub(crate) use rescan::collect_network_rescan_plans;
 pub(crate) use rescan::commit_runtime_rescan_resolution_runtime_only;
 pub(crate) use rescan::finalize_network_rescan_resolution_sessions;
-pub use rescan::rescan_network_runtimes;
-pub(crate) use rescan::resolve_network_rescan_plan_updates;
+pub(crate) use rescan::finish_network_rescan_plan_reservations;
+pub(crate) use rescan::resolve_network_rescan_plan;
 
 pub fn mount_network_disk(
     backend: &BackendContext,
@@ -78,12 +80,19 @@ pub fn mount_network_disk(
         ));
     };
 
-    if opened_session.session.ensure_usable().is_err() {
+    if opened_session.session.try_ensure_usable().is_err() {
+        if opened_session.session.runtime().is_some() && !opened_session.session.is_terminal() {
+            return Err(ApiError::new(
+                "disk-reconnecting",
+                "网络盘正在重连，请稍后再试",
+                None,
+            ));
+        }
         {
             let mut network_client = lock_network_client(network_client_mutex);
             let _ = network_client.remove_opened_session(&key);
-            network_client.release_connection_after_session_close(&key.server_url);
         }
+        session_ops::unregister_session(network_client_mutex, opened_session.logical_session_id);
         if let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) {
             runtime.set_network_invalid(NETWORK_SESSION_MISSING_REASON.to_string());
         }
@@ -231,10 +240,13 @@ fn map_mount_error(error: NetworkClientError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::Mutex;
+    use std::thread;
 
     use backend_rust::BackendContext;
+    use network_core::client::AuthCredentials;
     use network_core::client::DiskSession;
     use network_core::client::SessionMetadata;
     use network_core::test_support::stage_connection;
@@ -275,6 +287,7 @@ mod tests {
         (
             key.clone(),
             OpenedNetworkDiskSession {
+                logical_session_id: network_core::client::LogicalSessionId::new(session_id),
                 key,
                 session,
                 metadata: sample_metadata(),
@@ -380,6 +393,90 @@ mod tests {
             .lock()
             .expect("network client mutex should not be poisoned");
         assert!(network_client.opened_session(&key).is_none());
+    }
+
+    #[test]
+    fn mount_network_disk_reports_reconnecting_without_removing_the_session() {
+        const CLAIM_CODE: &str =
+            "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab";
+        let backend = BackendContext::default();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener
+            .local_addr()
+            .expect("listener address should exist");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("connection should be accepted");
+            network_core::test_support::expect_client_hello(&mut stream);
+            let mut byte = [0_u8; 1];
+            let _ = std::io::Read::read(&mut stream, &mut byte);
+        });
+        let server_url = format!("zydn://{address}");
+        let remote_disk_id = "A1b2C3d4E5f6G7h8";
+        let connection = stage_connection(&server_url, 19);
+        connection.connect().expect("connection should connect");
+        let session = DiskSession::new_with_auto_reconnect(
+            connection,
+            19,
+            network_core::config::NetworkRuntimeConfigHandle::default(),
+            AuthCredentials::from_claim_code(CLAIM_CODE).expect("claim code should parse"),
+            sample_metadata(),
+        )
+        .expect("auto reconnect session should build");
+        session.request_reconnect();
+        assert!(session.is_reconnecting());
+
+        let key = NetworkDiskKey::new(&server_url, remote_disk_id);
+        let mut network_client = NetworkClientState::default();
+        network_client.insert_opened_session(OpenedNetworkDiskSession {
+            logical_session_id: network_core::client::LogicalSessionId::new(19),
+            key: key.clone(),
+            session: session.clone(),
+            metadata: sample_metadata(),
+        });
+        let network_client_mutex = Mutex::new(network_client);
+        let mut runtime_store = DiskRuntimeStore::default();
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            server_url.clone(),
+            remote_disk_id.to_string(),
+            CLAIM_CODE.to_string(),
+            4096,
+            false,
+            false,
+            false,
+            0,
+            false,
+        );
+        runtime.set_network_unmounted(4096, false);
+        runtime_store.insert_runtime(runtime);
+
+        let error = mount_network_disk(
+            &backend,
+            &mut runtime_store,
+            &network_client_mutex,
+            "disk-1",
+        )
+        .expect_err("mount should wait for reconnect instead of invalidating the disk");
+
+        assert_eq!(error.code, "disk-reconnecting");
+        assert!(
+            runtime_store
+                .find_runtime("disk-1")
+                .expect("runtime should remain")
+                .invalid_reason()
+                .is_none()
+        );
+        assert!(
+            network_client_mutex
+                .lock()
+                .expect("network client mutex should not be poisoned")
+                .opened_session(&key)
+                .is_some()
+        );
+        session.close().expect("session should close");
+        server.join().expect("server should join");
     }
 
     #[test]

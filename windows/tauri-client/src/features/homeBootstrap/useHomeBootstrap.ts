@@ -51,7 +51,7 @@ export function useHomeBootstrap() {
   const appSessionStatusText = ref<string | null>("正在恢复配置");
   const diskDisplayPhase = ref<HomeDiskDisplayPhase>("startup");
   const appSessionSnapshot = ref<AppSessionSnapshot | null>(null);
-  const initialAutoMountCompleted = ref(false);
+  const pendingInitialAutoMountDiskIds = new Set<string>();
   const actionLoadingDiskId = ref<string | null>(null);
   let stopNetworkRuntimeListener: (() => void) | null = null;
   let stopAppSessionRuntimeListener: (() => void) | null = null;
@@ -63,6 +63,9 @@ export function useHomeBootstrap() {
   let latestAppliedHomeDiskListSeq = 0;
   let backgroundRefreshInFlight = false;
   let backgroundRefreshQueued = false;
+  let initialAutoMountInitialized = false;
+  let initialAutoMountDrainInFlight = false;
+  let initialAutoMountDrainQueued = false;
   const completedRuntimeRescans = new Map<number, boolean>();
 
   function applyHomeDiskListSnapshot(snapshot: HomeDiskListSnapshot): void {
@@ -126,10 +129,13 @@ export function useHomeBootstrap() {
     try {
       do {
         backgroundRefreshQueued = false;
-        await loadHomeDiskList({
+        const snapshot = await loadHomeDiskList({
           showLoading: false,
           preserveSnapshotOnError: true,
         });
+        if (snapshot !== null) {
+          await continueInitialAutoMount(snapshot);
+        }
       } while (backgroundRefreshQueued);
     } finally {
       backgroundRefreshInFlight = false;
@@ -225,18 +231,60 @@ export function useHomeBootstrap() {
   }
 
   async function runInitialAutoMount(snapshot: HomeDiskListSnapshot) {
-    if (initialAutoMountCompleted.value) {
+    if (!initialAutoMountInitialized) {
+      for (const disk of snapshot.disks) {
+        if (disk.autoMount) {
+          pendingInitialAutoMountDiskIds.add(disk.localDiskId);
+        }
+      }
+      initialAutoMountInitialized = true;
+    }
+    await continueInitialAutoMount(snapshot);
+  }
+
+  async function continueInitialAutoMount(snapshot: HomeDiskListSnapshot) {
+    if (!initialAutoMountInitialized) {
+      return;
+    }
+    if (initialAutoMountDrainInFlight) {
+      initialAutoMountDrainQueued = true;
       return;
     }
 
-    initialAutoMountCompleted.value = true;
-
-    const localDiskIds = snapshot.disks
-      .filter((disk) => disk.autoMount && disk.status === "unmounted")
-      .map((disk) => disk.localDiskId);
-
-    for (const localDiskId of localDiskIds) {
-      await handleMountDisk(localDiskId, { silentSuccess: true });
+    initialAutoMountDrainInFlight = true;
+    let currentSnapshot = snapshot;
+    try {
+      do {
+        initialAutoMountDrainQueued = false;
+        const disksById = new Map(
+          currentSnapshot.disks.map((disk) => [disk.localDiskId, disk]),
+        );
+        for (const localDiskId of [...pendingInitialAutoMountDiskIds]) {
+          const disk = disksById.get(localDiskId);
+          if (disk === undefined || !disk.autoMount || disk.status === "mounted") {
+            pendingInitialAutoMountDiskIds.delete(localDiskId);
+            continue;
+          }
+          if (disk.status !== "unmounted") {
+            continue;
+          }
+          const result = await handleMountDisk(localDiskId, { silentSuccess: true });
+          if (result.ok) {
+            pendingInitialAutoMountDiskIds.delete(localDiskId);
+          }
+        }
+        if (initialAutoMountDrainQueued) {
+          const refreshed = await loadHomeDiskList({
+            showLoading: false,
+            preserveSnapshotOnError: true,
+          });
+          if (refreshed !== null) {
+            currentSnapshot = refreshed;
+          }
+        }
+      } while (initialAutoMountDrainQueued);
+    } finally {
+      initialAutoMountDrainInFlight = false;
     }
   }
 
@@ -353,7 +401,10 @@ export function useHomeBootstrap() {
     appSessionPhase.value = "initializing";
     appSessionStatusText.value = "正在恢复配置";
     diskDisplayPhase.value = "startup";
-    initialAutoMountCompleted.value = false;
+    pendingInitialAutoMountDiskIds.clear();
+    initialAutoMountInitialized = false;
+    initialAutoMountDrainInFlight = false;
+    initialAutoMountDrainQueued = false;
     appSessionReadyNotified = false;
 
     try {
@@ -385,7 +436,9 @@ export function useHomeBootstrap() {
   }
 
   async function retryOpenAppSessionFlow(): Promise<boolean> {
-    initialAutoMountCompleted.value = false;
+    pendingInitialAutoMountDiskIds.clear();
+    initialAutoMountInitialized = false;
+    initialAutoMountDrainQueued = false;
     actionLoadingDiskId.value = null;
     return runOpenAppSessionFlow();
   }

@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
+use crate::network::lock_network_client;
 use crate::state::disk_runtime::DiskRuntimeStore;
+use crate::state::network_client::NetworkClientState;
 
 use super::types::NetworkRescanServerPlan;
 use super::types::NetworkRescanTask;
@@ -8,12 +11,31 @@ use super::types::compare_local_disk_id;
 
 pub(crate) fn collect_network_rescan_plans(
     runtime_store: &DiskRuntimeStore,
+    network_client_mutex: &Mutex<NetworkClientState>,
 ) -> Vec<NetworkRescanServerPlan> {
-    let tasks = collect_network_rescan_tasks(runtime_store);
-    group_rescan_tasks_by_server(tasks)
+    let tasks_by_server = group_rescan_tasks_by_server(collect_network_rescan_tasks(runtime_store));
+    let mut network_client = lock_network_client(network_client_mutex);
+    tasks_by_server
         .into_iter()
-        .map(|(server_url, tasks)| NetworkRescanServerPlan { server_url, tasks })
+        .filter_map(|(server_url, tasks)| {
+            let keys = tasks.iter().map(NetworkRescanTask::key).collect::<Vec<_>>();
+            network_client
+                .reserve_rescan_endpoint(&server_url, &keys)
+                .then_some(NetworkRescanServerPlan { tasks })
+        })
         .collect()
+}
+
+pub(crate) fn finish_network_rescan_plan_reservations(
+    network_client_mutex: &Mutex<NetworkClientState>,
+    plans: &[NetworkRescanServerPlan],
+) {
+    let mut network_client = lock_network_client(network_client_mutex);
+    for plan in plans {
+        for task in &plan.tasks {
+            network_client.finish_rescan_key(&task.key());
+        }
+    }
 }
 
 fn collect_network_rescan_tasks(runtime_store: &DiskRuntimeStore) -> Vec<NetworkRescanTask> {

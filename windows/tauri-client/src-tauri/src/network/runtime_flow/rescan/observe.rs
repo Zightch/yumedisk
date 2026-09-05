@@ -12,9 +12,8 @@ use super::types::NetworkRescanTask;
 use crate::network::NETWORK_AUTH_FAILED_REASON;
 use crate::network::NETWORK_AUTH_MISMATCH_REASON;
 use crate::network::NETWORK_CONNECTION_UNAVAILABLE_REASON;
-use crate::network::NETWORK_OPEN_FAILED_REASON;
-use crate::network::gateway_ops;
 use crate::network::lock_network_client;
+use crate::network::session_ops;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::OpenedNetworkDiskSession;
 
@@ -54,24 +53,25 @@ pub(super) fn collect_task_observation_for_server(
         network_client.opened_session(&key)
     };
 
-    if let Some(opened_session) = existing_opened_session.clone() {
-        if opened_session.session.is_reconnecting()
-            || opened_session.session.ensure_usable().is_ok()
-        {
-            return TaskObservationResult {
-                observation: NetworkRescanObservation::Candidate(NetworkRescanCandidate {
-                    task,
-                    opened_session,
-                    source: CandidateSource::Existing,
-                    stale_opened_session: None,
-                }),
-                server_connection_failed: false,
-            };
-        }
+    if let Some(opened_session) = existing_opened_session.clone()
+        && (opened_session.session.is_reconnecting()
+            || opened_session.session.try_ensure_usable().is_ok()
+            || (opened_session.session.runtime().is_some()
+                && !opened_session.session.is_terminal()))
+    {
+        return TaskObservationResult {
+            observation: NetworkRescanObservation::Candidate(NetworkRescanCandidate {
+                task,
+                opened_session,
+                source: CandidateSource::Existing,
+                stale_opened_session: None,
+            }),
+            server_connection_failed: false,
+        };
     }
 
     let stale_opened_session = existing_opened_session.filter(|session| {
-        !session.session.is_reconnecting() && session.session.ensure_usable().is_err()
+        !session.session.is_reconnecting() && session.session.try_ensure_usable().is_err()
     });
 
     let server_url = match ServerUrl::parse(&task.server_url) {
@@ -95,24 +95,15 @@ pub(super) fn collect_task_observation_for_server(
         );
     }
 
-    let connection = match gateway_ops::acquire_connection(network_client_mutex, &server_url) {
-        Ok(connection) => connection,
-        Err(_) => {
-            return failed_task(
-                task,
-                NETWORK_CONNECTION_UNAVAILABLE_REASON,
-                stale_opened_session,
-                true,
-            );
-        }
-    };
-
-    let auth = match gateway_ops::authenticate(
+    let opened = match session_ops::open_session_one_shot(
         network_client_mutex,
-        connection.clone(),
+        server_url,
         &task.auth_material,
+        NetworkRuntimeConfig {
+            compression_enabled: task.compression_enabled,
+        },
     ) {
-        Ok(auth) => auth,
+        Ok(opened) => opened,
         Err(error) => {
             return failed_task(
                 task,
@@ -123,8 +114,8 @@ pub(super) fn collect_task_observation_for_server(
         }
     };
 
-    if auth.disk_id() != task.remote_disk_id {
-        let _ = connection.discard_auth_grant(auth.auth_id());
+    if opened.disk_id != task.remote_disk_id {
+        session_ops::unregister_session(network_client_mutex, opened.logical_session_id);
         return failed_task(
             task,
             NETWORK_AUTH_MISMATCH_REASON,
@@ -133,35 +124,14 @@ pub(super) fn collect_task_observation_for_server(
         );
     }
 
-    let session = match gateway_ops::open_session(
-        network_client_mutex,
-        connection.clone(),
-        &auth,
-        &task.auth_material,
-        NetworkRuntimeConfig {
-            compression_enabled: task.compression_enabled,
-        },
-    ) {
-        Ok(session) => session,
-        Err(error) => {
-            return failed_task(
-                task,
-                NETWORK_OPEN_FAILED_REASON,
-                stale_opened_session,
-                is_server_connection_failure(&error),
-            );
-        }
-    };
-
-    let (session, metadata) = session;
-
     TaskObservationResult {
         observation: NetworkRescanObservation::Candidate(NetworkRescanCandidate {
             task: task.clone(),
             opened_session: OpenedNetworkDiskSession {
+                logical_session_id: opened.logical_session_id,
                 key,
-                session,
-                metadata,
+                session: opened.session,
+                metadata: opened.metadata,
             },
             source: CandidateSource::Fresh,
             stale_opened_session,

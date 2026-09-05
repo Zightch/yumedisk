@@ -1,4 +1,5 @@
 use network_core::client::DiskSession;
+use network_core::client::LogicalSessionId;
 use network_core::client::SessionMetadata;
 use serde::Serialize;
 
@@ -92,11 +93,8 @@ pub struct BrowserImportPreviewPresentationUpdate {
 #[derive(Debug)]
 pub enum BrowserImportPreviewCleanupPlan {
     None,
-    ConnectionOnly {
-        server_url: String,
-    },
     Session {
-        server_url: String,
+        logical_session_id: LogicalSessionId,
         session: DiskSession,
     },
 }
@@ -118,6 +116,7 @@ pub struct BrowserImportPreviewPrepareSuccessOutcome {
     pub update: BrowserImportPreviewPresentationUpdate,
     pub store_result: BrowserImportPreviewPrepareStoreResult,
     pub discarded_session: Option<DiskSession>,
+    pub discarded_logical_session_id: Option<LogicalSessionId>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +125,7 @@ pub struct BrowserImportPreviewPreparedSelection {
     pub server_url: String,
     pub claim_code: String,
     pub remote_disk_id: String,
+    pub logical_session_id: LogicalSessionId,
     pub session: DiskSession,
     pub metadata: SessionMetadata,
 }
@@ -163,6 +163,7 @@ enum BrowserImportPreviewEntryPhase {
 #[derive(Debug)]
 struct PreparedBrowserImportPreviewEntry {
     remote_disk_id: String,
+    logical_session_id: LogicalSessionId,
     session: DiskSession,
     metadata: SessionMetadata,
 }
@@ -228,14 +229,12 @@ impl BrowserImportPreviewState {
                     .prepared
                     .expect("prepared preview should contain a session");
                 BrowserImportPreviewCleanupPlan::Session {
-                    server_url: entry.server_url,
+                    logical_session_id: prepared.logical_session_id,
                     session: prepared.session,
                 }
             }
             BrowserImportPreviewEntryPhase::Pending | BrowserImportPreviewEntryPhase::Failed => {
-                BrowserImportPreviewCleanupPlan::ConnectionOnly {
-                    server_url: entry.server_url,
-                }
+                BrowserImportPreviewCleanupPlan::None
             }
         };
 
@@ -249,6 +248,7 @@ impl BrowserImportPreviewState {
         &mut self,
         preview_id: u64,
         remote_disk_id: String,
+        logical_session_id: LogicalSessionId,
         session: DiskSession,
         metadata: SessionMetadata,
     ) -> BrowserImportPreviewPrepareSuccessOutcome {
@@ -260,6 +260,7 @@ impl BrowserImportPreviewState {
             entry.phase = BrowserImportPreviewEntryPhase::Ready;
             entry.prepared = Some(PreparedBrowserImportPreviewEntry {
                 remote_disk_id,
+                logical_session_id,
                 session,
                 metadata,
             });
@@ -276,6 +277,9 @@ impl BrowserImportPreviewState {
             update: self.sync_presentation(),
             store_result,
             discarded_session,
+            discarded_logical_session_id: (store_result
+                == BrowserImportPreviewPrepareStoreResult::Discarded)
+                .then_some(logical_session_id),
         }
     }
 
@@ -323,6 +327,7 @@ impl BrowserImportPreviewState {
                     server_url: entry.server_url.clone(),
                     claim_code: entry.claim_code.clone(),
                     remote_disk_id: prepared.remote_disk_id.clone(),
+                    logical_session_id: prepared.logical_session_id,
                     session: prepared.session.clone(),
                     metadata: prepared.metadata,
                 })
@@ -551,6 +556,7 @@ mod tests {
     use network_core::client::SessionMetadata;
     use network_core::test_support::stage_connection;
 
+    use super::BrowserImportPreviewCleanupPlan;
     use super::BrowserImportPreviewPreparePhase;
     use super::BrowserImportPreviewPrepareStoreResult;
     use super::BrowserImportPreviewResolvedItemData;
@@ -631,6 +637,7 @@ mod tests {
         let success = state.complete_prepare_success(
             first_task.preview_id,
             "remote-a".to_string(),
+            network_core::client::LogicalSessionId::new(11),
             build_session(&first_task.server_url, 11),
             sample_metadata(),
         );
@@ -645,6 +652,43 @@ mod tests {
             BrowserImportPreviewPreparePhase::Ready
         );
         assert!(success.update.next_prepare_task.is_none());
+    }
+
+    #[test]
+    fn dismissing_ready_preview_returns_its_logical_session_for_cleanup() {
+        let mut state = BrowserImportPreviewState::default();
+        let sequence = state.reserve_activation_sequence();
+        state.insert_resolved(sequence, build_preview("a"));
+        let task = state
+            .sync_presentation()
+            .next_prepare_task
+            .expect("preview should begin preparing");
+        state.complete_prepare_success(
+            task.preview_id,
+            "remote-a".to_string(),
+            network_core::client::LogicalSessionId::new(21),
+            build_session(&task.server_url, 21),
+            sample_metadata(),
+        );
+
+        let dismissed = state
+            .dismiss_top(task.preview_id)
+            .expect("ready preview should be dismissible");
+        match dismissed.cleanup {
+            BrowserImportPreviewCleanupPlan::Session {
+                logical_session_id,
+                session,
+            } => {
+                assert_eq!(
+                    logical_session_id,
+                    network_core::client::LogicalSessionId::new(21)
+                );
+                session.close().expect("prepared session should close");
+            }
+            BrowserImportPreviewCleanupPlan::None => {
+                panic!("ready preview must return its prepared session")
+            }
+        }
     }
 
     #[test]
@@ -691,6 +735,7 @@ mod tests {
         let success = state.complete_prepare_success(
             first_task.preview_id,
             "remote-a".to_string(),
+            network_core::client::LogicalSessionId::new(31),
             build_session(&first_task.server_url, 31),
             sample_metadata(),
         );

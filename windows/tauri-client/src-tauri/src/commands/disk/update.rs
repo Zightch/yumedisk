@@ -8,7 +8,6 @@ use crate::state::disk_runtime::DiskMediaConfig;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeSnapshot;
 use crate::state::network_client::NetworkDiskKey;
-use crate::workflow::runtime_rescan;
 
 use super::dto::UpdateDiskRequestDto;
 
@@ -16,8 +15,6 @@ pub(super) fn update_disk(
     state: &ClientState,
     request: UpdateDiskRequestDto,
 ) -> Result<(), ApiError> {
-    runtime_rescan::ensure_runtime_rescan_idle(state)?;
-
     let mut disk_catalog = state
         .disk_catalog
         .lock()

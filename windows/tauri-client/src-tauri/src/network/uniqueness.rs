@@ -159,12 +159,10 @@ mod tests {
             .expect("session should build");
 
         let mut network_client = NetworkClientState::default();
-        let mut draft = NetworkCreateDraft::new(
-            "draft-1".to_string(),
-            "127.0.0.1:9001".to_string(),
-            connection,
-        );
+        let mut draft =
+            NetworkCreateDraft::new("draft-1".to_string(), "127.0.0.1:9001".to_string());
         draft.insert_item(NetworkDraftItem {
+            logical_session_id: network_core::client::LogicalSessionId::new(17),
             key: NetworkDiskKey::new("127.0.0.1:9001", "Z9y8X7w6V5u4T3s2"),
             disk_name: "draft-disk".to_string(),
             auth_material: "claim-2".to_string(),
@@ -195,12 +193,10 @@ mod tests {
             .expect("session should build");
 
         let mut network_client = NetworkClientState::default();
-        let mut draft = NetworkCreateDraft::new(
-            "draft-1".to_string(),
-            "127.0.0.1:9013".to_string(),
-            connection,
-        );
+        let mut draft =
+            NetworkCreateDraft::new("draft-1".to_string(), "127.0.0.1:9013".to_string());
         draft.insert_item(NetworkDraftItem {
+            logical_session_id: network_core::client::LogicalSessionId::new(23),
             key: NetworkDiskKey::new("127.0.0.1:9013", "A1b2C3d4E5f6G7h8"),
             disk_name: "draft-disk".to_string(),
             auth_material: "claim-1".to_string(),
@@ -232,6 +228,7 @@ mod tests {
 
         let mut network_client = NetworkClientState::default();
         network_client.insert_opened_session(OpenedNetworkDiskSession {
+            logical_session_id: network_core::client::LogicalSessionId::new(29),
             key: NetworkDiskKey::new("127.0.0.1:9014", "Q1w2E3r4T5y6U7i8"),
             session,
             metadata: SessionMetadata {
@@ -255,12 +252,10 @@ mod tests {
             .expect("session should build");
 
         let mut network_client = NetworkClientState::default();
-        let mut draft = NetworkCreateDraft::new(
-            "draft-1".to_string(),
-            "127.0.0.1:9015".to_string(),
-            connection,
-        );
+        let mut draft =
+            NetworkCreateDraft::new("draft-1".to_string(), "127.0.0.1:9015".to_string());
         draft.insert_item(NetworkDraftItem {
+            logical_session_id: network_core::client::LogicalSessionId::new(31),
             key: NetworkDiskKey::new("127.0.0.1:9015", "Z9y8X7w6V5u4T3s2"),
             disk_name: "draft-disk".to_string(),
             auth_material: "claim-1".to_string(),

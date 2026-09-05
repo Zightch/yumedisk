@@ -41,6 +41,8 @@ use super::server_url::ServerUrl;
 use super::transport_client::TransportClient;
 use super::transport_client::TransportEndpoint;
 use super::transport_client::TransportError;
+
+const SESSION_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 use crate::diagnostics::GatewayConnectionDiagnosticSnapshot;
 use crate::diagnostics::NetworkDisconnectDiagnostic;
 use crate::diagnostics::elapsed_micros;
@@ -469,20 +471,19 @@ impl GatewayConnection {
         &self,
         notice: SessionCloseNotice,
     ) -> Result<(), NetworkClientError> {
-        let payload = notice
-            .encode_notice()
-            .map_err(NetworkClientError::Protocol)?;
-        let header = parse_header(&payload).map_err(NetworkClientError::Protocol)?;
-        if !header.is_notice() {
-            return Err(NetworkClientError::Protocol(
-                ProtocolClientError::UnexpectedFlags {
-                    expected: super::protocol_client::FLAG_NOTICE,
-                    actual: header.flags,
-                },
-            ));
-        }
+        let payload = encode_session_close_notice(notice)?;
         self.transport
             .send_urgent_control(payload)
+            .map_err(map_transport_error)
+    }
+
+    pub(crate) fn send_session_close_notice_and_wait(
+        &self,
+        notice: SessionCloseNotice,
+    ) -> Result<(), NetworkClientError> {
+        let payload = encode_session_close_notice(notice)?;
+        self.transport
+            .send_urgent_control_and_wait(payload, SESSION_CLOSE_FLUSH_TIMEOUT)
             .map_err(map_transport_error)
     }
 
@@ -1060,6 +1061,22 @@ fn is_notice_payload(payload: &[u8]) -> bool {
     parse_header(payload)
         .map(|header| header.is_notice())
         .unwrap_or(false)
+}
+
+fn encode_session_close_notice(notice: SessionCloseNotice) -> Result<Vec<u8>, NetworkClientError> {
+    let payload = notice
+        .encode_notice()
+        .map_err(NetworkClientError::Protocol)?;
+    let header = parse_header(&payload).map_err(NetworkClientError::Protocol)?;
+    if !header.is_notice() {
+        return Err(NetworkClientError::Protocol(
+            ProtocolClientError::UnexpectedFlags {
+                expected: super::protocol_client::FLAG_NOTICE,
+                actual: header.flags,
+            },
+        ));
+    }
+    Ok(payload)
 }
 
 fn map_transport_error(error: TransportError) -> NetworkClientError {

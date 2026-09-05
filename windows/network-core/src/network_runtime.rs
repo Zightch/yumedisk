@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -14,12 +15,15 @@ use crate::gateway_connection::GatewayConnection;
 use crate::matrix_runtime::ConnectionAttemptId;
 use crate::matrix_runtime::ConnectionGeneration;
 use crate::matrix_runtime::EndpointKey;
+use crate::matrix_runtime::EndpointPhase;
 use crate::matrix_runtime::LogicalSessionId;
 use crate::matrix_runtime::MatrixEvent;
 use crate::matrix_runtime::MatrixRuntime;
 use crate::matrix_runtime::ReconnectPolicy;
+use crate::protocol_client::SESSION_CLOSE_REASON_GATEWAY_SHUTDOWN;
 use crate::protocol_client::SESSION_CLOSE_REASON_NORMAL_CLOSE;
 use crate::protocol_client::SessionCloseNotice;
+use crate::protocol_client::SessionDataChangedNotice;
 use crate::reconnectable_session::GatewayRuntime;
 use crate::runtime_config::NetworkRuntimeConfigHandle;
 use crate::server_url::ServerUrl;
@@ -47,6 +51,19 @@ pub struct OpenedNetworkSession {
     pub session: DiskSession,
 }
 
+#[derive(Debug, Clone)]
+pub enum NetworkRuntimeEvent {
+    SessionTerminal {
+        logical_session_id: LogicalSessionId,
+        error: NetworkClientError,
+    },
+    SessionDataChanged {
+        logical_session_id: LogicalSessionId,
+    },
+}
+
+type NetworkRuntimeEventHandler = Arc<dyn Fn(NetworkRuntimeEvent) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct NetworkRuntime {
     inner: Arc<NetworkRuntimeInner>,
@@ -67,7 +84,8 @@ struct NetworkRuntimeInner {
     endpoints: Mutex<BTreeMap<EndpointKey, Arc<EndpointEntry>>>,
     matrix: Mutex<MatrixRuntime>,
     sessions: Mutex<BTreeMap<LogicalSessionId, LogicalSessionRecord>>,
-    pending_sessions: Mutex<BTreeSet<LogicalSessionId>>,
+    pending_sessions: Mutex<BTreeMap<LogicalSessionId, EndpointKey>>,
+    event_handler: Mutex<Option<NetworkRuntimeEventHandler>>,
     closing: Mutex<bool>,
 }
 
@@ -80,6 +98,7 @@ struct EndpointEntry {
     state: Mutex<EndpointState>,
     changed: Condvar,
     next_generation: Mutex<u64>,
+    active_acquires: AtomicUsize,
 }
 
 enum EndpointState {
@@ -97,6 +116,25 @@ pub struct AcquiredEndpoint {
     pub connection: Arc<GatewayConnection>,
     pub runtime: GatewayRuntime,
     pub generation: ConnectionGeneration,
+    _lease: EndpointAcquireLease,
+}
+
+struct EndpointAcquireLease {
+    entry: Arc<EndpointEntry>,
+}
+
+impl EndpointAcquireLease {
+    fn new(entry: Arc<EndpointEntry>) -> Self {
+        entry.active_acquires.fetch_add(1, Ordering::AcqRel);
+        Self { entry }
+    }
+}
+
+impl Drop for EndpointAcquireLease {
+    fn drop(&mut self) {
+        self.entry.active_acquires.fetch_sub(1, Ordering::AcqRel);
+        self.entry.changed.notify_all();
+    }
 }
 
 impl NetworkRuntime {
@@ -106,7 +144,8 @@ impl NetworkRuntime {
                 endpoints: Mutex::new(BTreeMap::new()),
                 matrix: Mutex::new(MatrixRuntime::default()),
                 sessions: Mutex::new(BTreeMap::new()),
-                pending_sessions: Mutex::new(BTreeSet::new()),
+                pending_sessions: Mutex::new(BTreeMap::new()),
+                event_handler: Mutex::new(None),
                 closing: Mutex::new(false),
             }),
         }
@@ -119,25 +158,59 @@ impl NetworkRuntime {
         self.open_session_with_setup(request, |_| {})
     }
 
+    pub fn open_session_one_shot(
+        &self,
+        request: NetworkSessionRequest,
+    ) -> Result<OpenedNetworkSession, NetworkClientError> {
+        self.open_session_with_setup_and_phase(request, |_| {}, true)
+    }
+
+    pub fn set_event_handler(&self, handler: Option<NetworkRuntimeEventHandler>) {
+        *self
+            .inner
+            .event_handler
+            .lock()
+            .expect("network runtime event handler poisoned") = handler;
+    }
+
     pub fn open_session_with_setup(
         &self,
         request: NetworkSessionRequest,
         setup: impl FnOnce(&GatewayRuntime),
     ) -> Result<OpenedNetworkSession, NetworkClientError> {
-        let logical_id = request.logical_session_id;
-        self.reserve_session(logical_id)?;
+        self.open_session_with_setup_and_phase(request, setup, false)
+    }
 
+    fn open_session_with_setup_and_phase(
+        &self,
+        request: NetworkSessionRequest,
+        setup: impl FnOnce(&GatewayRuntime),
+        one_shot: bool,
+    ) -> Result<OpenedNetworkSession, NetworkClientError> {
+        let logical_id = request.logical_session_id;
         let endpoint = EndpointKey::new(&request.server_url);
-        let acquired = match self.acquire_with_setup(&request.server_url, setup) {
+        self.reserve_session(logical_id, endpoint.clone())?;
+        let acquired = match self.acquire_with_setup_and_phase(&request.server_url, setup, one_shot)
+        {
             Ok(acquired) => acquired,
             Err(error) => {
                 self.release_pending_session(logical_id);
+                self.release_endpoint_if_idle(&endpoint);
                 return Err(error);
             }
         };
 
+        if self.is_closing() {
+            self.release_pending_session(logical_id);
+            drop(acquired);
+            self.release_endpoint_if_idle(&endpoint);
+            return Err(NetworkClientError::SessionUnavailable);
+        }
+
         if let Err(error) = self.register_matrix_session(logical_id, &endpoint, request.reconnect) {
             self.release_pending_session(logical_id);
+            drop(acquired);
+            self.release_endpoint_if_idle(&endpoint);
             return Err(error);
         }
 
@@ -168,6 +241,8 @@ impl NetworkRuntime {
             Err(error) => {
                 self.remove_matrix_session(logical_id);
                 self.release_pending_session(logical_id);
+                drop(acquired);
+                self.release_endpoint_if_idle(&endpoint);
                 return Err(error);
             }
         };
@@ -176,6 +251,8 @@ impl NetworkRuntime {
             close_open_session(&acquired.connection, session_id);
             self.remove_matrix_session(logical_id);
             self.release_pending_session(logical_id);
+            drop(acquired);
+            self.release_endpoint_if_idle(&endpoint);
             return Err(NetworkClientError::SessionUnavailable);
         }
 
@@ -204,6 +281,8 @@ impl NetworkRuntime {
                 close_open_session(&acquired.connection, session_id);
                 self.remove_matrix_session(logical_id);
                 self.release_pending_session(logical_id);
+                drop(acquired);
+                self.release_endpoint_if_idle(&endpoint);
                 return Err(error);
             }
         };
@@ -221,6 +300,8 @@ impl NetworkRuntime {
             let _ = session.close();
             self.remove_matrix_session(logical_id);
             self.release_pending_session(logical_id);
+            drop(acquired);
+            self.release_endpoint_if_idle(&endpoint);
             return Err(error);
         }
 
@@ -231,17 +312,37 @@ impl NetworkRuntime {
             metadata,
             session: session.clone(),
         };
-        self.inner
-            .sessions
-            .lock()
-            .expect("network runtime sessions poisoned")
-            .insert(
-                logical_id,
-                LogicalSessionRecord {
-                    endpoint: endpoint.clone(),
-                    session,
-                },
-            );
+        let published = {
+            let closing = self
+                .inner
+                .closing
+                .lock()
+                .expect("network runtime closing poisoned");
+            if *closing {
+                false
+            } else {
+                self.inner
+                    .sessions
+                    .lock()
+                    .expect("network runtime sessions poisoned")
+                    .insert(
+                        logical_id,
+                        LogicalSessionRecord {
+                            endpoint: endpoint.clone(),
+                            session: session.clone(),
+                        },
+                    );
+                true
+            }
+        };
+        if !published {
+            let _ = session.close();
+            self.remove_matrix_session(logical_id);
+            self.release_pending_session(logical_id);
+            drop(acquired);
+            self.release_endpoint_if_idle(&endpoint);
+            return Err(NetworkClientError::SessionUnavailable);
+        }
         self.release_pending_session(logical_id);
         Ok(opened)
     }
@@ -251,23 +352,40 @@ impl NetworkRuntime {
         server_url: &ServerUrl,
         setup: impl FnOnce(&GatewayRuntime),
     ) -> Result<AcquiredEndpoint, NetworkClientError> {
+        self.acquire_with_setup_and_phase(server_url, setup, false)
+    }
+
+    fn acquire_with_setup_and_phase(
+        &self,
+        server_url: &ServerUrl,
+        setup: impl FnOnce(&GatewayRuntime),
+        one_shot: bool,
+    ) -> Result<AcquiredEndpoint, NetworkClientError> {
         let key = EndpointKey::new(server_url);
-        let entry = {
+        let (entry, lease) = {
+            let closing = self
+                .inner
+                .closing
+                .lock()
+                .expect("network runtime closing poisoned");
+            if *closing {
+                return Err(NetworkClientError::SessionUnavailable);
+            }
             let mut endpoints = self
                 .inner
                 .endpoints
                 .lock()
                 .expect("network runtime endpoints poisoned");
-            if self.is_closing() {
-                return Err(NetworkClientError::SessionUnavailable);
-            }
-            Arc::clone(endpoints.entry(key.clone()).or_insert_with(|| {
+            let entry = Arc::clone(endpoints.entry(key.clone()).or_insert_with(|| {
                 Arc::new(EndpointEntry {
                     state: Mutex::new(EndpointState::Empty),
                     changed: Condvar::new(),
                     next_generation: Mutex::new(0),
+                    active_acquires: AtomicUsize::new(0),
                 })
-            }))
+            }));
+            let lease = EndpointAcquireLease::new(Arc::clone(&entry));
+            (entry, lease)
         };
 
         let deadline = Instant::now() + ACQUIRE_WAIT_TIMEOUT;
@@ -284,12 +402,20 @@ impl NetworkRuntime {
                     self.install_runtime_handlers(&key, &entry, &runtime);
                     let binding = EndpointBinding { runtime };
                     *state = EndpointState::Connecting(binding.clone());
+                    self.mark_connecting(&key, generation, one_shot);
                     drop(state);
                     setup(&binding.runtime);
                     let result = connection.connect();
                     let mut current = entry.state.lock().expect("network endpoint state poisoned");
                     match result {
                         Ok(()) => {
+                            if self.is_closing() {
+                                *current = EndpointState::Empty;
+                                entry.changed.notify_all();
+                                drop(current);
+                                let _ = connection.close();
+                                return Err(NetworkClientError::SessionUnavailable);
+                            }
                             *current = EndpointState::Ready(binding.clone());
                             entry.changed.notify_all();
                             self.mark_online(&key, generation);
@@ -297,11 +423,13 @@ impl NetworkRuntime {
                                 connection,
                                 runtime: binding.runtime,
                                 generation,
+                                _lease: lease,
                             });
                         }
                         Err(error) => {
                             *current = EndpointState::Empty;
                             entry.changed.notify_all();
+                            self.mark_connect_failed(&key, generation);
                             return Err(error);
                         }
                     }
@@ -314,6 +442,7 @@ impl NetworkRuntime {
                             connection,
                             runtime: binding.runtime.clone(),
                             generation,
+                            _lease: lease,
                         });
                     }
                     if binding.runtime.is_recovering()
@@ -344,6 +473,7 @@ impl NetworkRuntime {
                     self.install_runtime_handlers(&key, &entry, &runtime);
                     let replacement = EndpointBinding { runtime };
                     *state = EndpointState::Connecting(replacement.clone());
+                    self.mark_connecting(&key, generation, one_shot);
                     drop(state);
                     old_runtime.close();
                     setup(&replacement.runtime);
@@ -351,6 +481,13 @@ impl NetworkRuntime {
                     let mut current = entry.state.lock().expect("network endpoint state poisoned");
                     match result {
                         Ok(()) => {
+                            if self.is_closing() {
+                                *current = EndpointState::Empty;
+                                entry.changed.notify_all();
+                                drop(current);
+                                let _ = connection.close();
+                                return Err(NetworkClientError::SessionUnavailable);
+                            }
                             *current = EndpointState::Ready(replacement.clone());
                             entry.changed.notify_all();
                             self.mark_online(&key, generation);
@@ -358,11 +495,13 @@ impl NetworkRuntime {
                                 connection,
                                 runtime: replacement.runtime,
                                 generation,
+                                _lease: lease,
                             });
                         }
                         Err(error) => {
                             *current = EndpointState::Empty;
                             entry.changed.notify_all();
+                            self.mark_connect_failed(&key, generation);
                             return Err(error);
                         }
                     }
@@ -456,43 +595,108 @@ impl NetworkRuntime {
                 .values()
                 .any(|record| record.endpoint == endpoint);
             if !has_sessions {
-                self.close_endpoint(&endpoint);
+                self.release_endpoint_if_idle(&endpoint);
             }
         }
     }
 
-    pub fn close_all(&self) {
-        *self
-            .inner
-            .closing
-            .lock()
-            .expect("network runtime closing poisoned") = true;
-
-        let sessions = std::mem::take(
-            &mut *self
+    pub fn release_endpoint_if_idle(&self, endpoint: &EndpointKey) -> bool {
+        let removed = {
+            let sessions = self
                 .inner
                 .sessions
                 .lock()
-                .expect("network runtime sessions poisoned"),
-        );
+                .expect("network runtime sessions poisoned");
+            let pending = self
+                .inner
+                .pending_sessions
+                .lock()
+                .expect("network runtime pending sessions poisoned");
+            if sessions.values().any(|record| record.endpoint == *endpoint)
+                || pending.values().any(|candidate| candidate == endpoint)
+            {
+                return false;
+            }
+            let mut endpoints = self
+                .inner
+                .endpoints
+                .lock()
+                .expect("network runtime endpoints poisoned");
+            if endpoints
+                .get(endpoint)
+                .is_some_and(|entry| entry.active_acquires.load(Ordering::Acquire) != 0)
+            {
+                return false;
+            }
+            endpoints.remove(endpoint)
+        };
+
+        let Some(entry) = removed else {
+            self.inner
+                .matrix
+                .lock()
+                .expect("network runtime matrix poisoned")
+                .remove_endpoint_if_idle(endpoint);
+            return false;
+        };
+
+        let runtime = {
+            let state = entry.state.lock().expect("network endpoint state poisoned");
+            match &*state {
+                EndpointState::Empty => None,
+                EndpointState::Connecting(binding) | EndpointState::Ready(binding) => {
+                    Some(binding.runtime.clone())
+                }
+            }
+        };
+        if let Some(runtime) = runtime {
+            runtime.close();
+        }
+        entry.changed.notify_all();
         self.inner
-            .pending_sessions
+            .matrix
             .lock()
-            .expect("network runtime pending sessions poisoned")
-            .clear();
+            .expect("network runtime matrix poisoned")
+            .remove_endpoint_if_idle(endpoint);
+        true
+    }
+
+    pub fn close_all(&self) {
+        let sessions = {
+            let mut closing = self
+                .inner
+                .closing
+                .lock()
+                .expect("network runtime closing poisoned");
+            *closing = true;
+            let sessions = std::mem::take(
+                &mut *self
+                    .inner
+                    .sessions
+                    .lock()
+                    .expect("network runtime sessions poisoned"),
+            );
+            self.inner
+                .pending_sessions
+                .lock()
+                .expect("network runtime pending sessions poisoned")
+                .clear();
+            sessions
+        };
         for (logical_id, record) in sessions {
             let _ = record.session.close();
             self.remove_matrix_session(logical_id);
         }
 
-        let endpoints = self
-            .inner
-            .endpoints
-            .lock()
-            .expect("network runtime endpoints poisoned")
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let endpoints = std::mem::take(
+            &mut *self
+                .inner
+                .endpoints
+                .lock()
+                .expect("network runtime endpoints poisoned"),
+        )
+        .into_values()
+        .collect::<Vec<_>>();
         for entry in endpoints {
             let state = entry.state.lock().expect("network endpoint state poisoned");
             let runtime = match &*state {
@@ -504,6 +708,12 @@ impl NetworkRuntime {
             runtime.close();
             entry.changed.notify_all();
         }
+        *self
+            .inner
+            .matrix
+            .lock()
+            .expect("network runtime matrix poisoned") = MatrixRuntime::default();
+        self.set_event_handler(None);
     }
 
     pub fn session_snapshot(
@@ -531,6 +741,9 @@ impl NetworkRuntime {
     }
 
     pub fn mark_online(&self, endpoint: &EndpointKey, generation: ConnectionGeneration) {
+        if self.is_closing() {
+            return;
+        }
         let mut matrix = self
             .inner
             .matrix
@@ -543,7 +756,58 @@ impl NetworkRuntime {
         });
     }
 
+    fn mark_connecting(
+        &self,
+        endpoint: &EndpointKey,
+        generation: ConnectionGeneration,
+        one_shot: bool,
+    ) {
+        if self.is_closing() {
+            return;
+        }
+        let mut matrix = self
+            .inner
+            .matrix
+            .lock()
+            .expect("network runtime matrix poisoned");
+        matrix.ensure_endpoint(endpoint.clone());
+        let attempt = ConnectionAttemptId::new(generation.get());
+        matrix.set_endpoint_phase(
+            endpoint,
+            if one_shot {
+                EndpointPhase::OneShotReconnecting(attempt)
+            } else {
+                EndpointPhase::Connecting(attempt)
+            },
+        );
+    }
+
+    fn mark_connect_failed(&self, endpoint: &EndpointKey, generation: ConnectionGeneration) {
+        if self.is_closing() {
+            return;
+        }
+        let mut matrix = self
+            .inner
+            .matrix
+            .lock()
+            .expect("network runtime matrix poisoned");
+        let attempt = ConnectionAttemptId::new(generation.get());
+        if matrix.endpoint(endpoint).is_some_and(|state| {
+            matches!(
+                state.phase,
+                EndpointPhase::Connecting(current)
+                    | EndpointPhase::OneShotReconnecting(current)
+                    if current == attempt
+            )
+        }) {
+            matrix.set_endpoint_phase(endpoint, EndpointPhase::Offline);
+        }
+    }
+
     fn mark_offline(&self, endpoint: &EndpointKey, generation: ConnectionGeneration) {
+        if self.is_closing() {
+            return;
+        }
         let _ = self
             .inner
             .matrix
@@ -561,6 +825,9 @@ impl NetworkRuntime {
         generation: ConnectionGeneration,
         attempt: u64,
     ) {
+        if self.is_closing() {
+            return;
+        }
         let _ = self
             .inner
             .matrix
@@ -579,6 +846,9 @@ impl NetworkRuntime {
         generation: ConnectionGeneration,
         session_id: u64,
     ) {
+        if self.is_closing() {
+            return;
+        }
         let mut matrix = self
             .inner
             .matrix
@@ -595,7 +865,10 @@ impl NetworkRuntime {
         });
     }
 
-    fn mark_session_terminal(&self, logical_id: LogicalSessionId, _error: NetworkClientError) {
+    fn mark_session_terminal(&self, logical_id: LogicalSessionId, error: NetworkClientError) {
+        if self.is_closing() {
+            return;
+        }
         let mut matrix = self
             .inner
             .matrix
@@ -608,6 +881,81 @@ impl NetworkRuntime {
             session: logical_id,
             revision,
         });
+        drop(matrix);
+        self.emit_event(NetworkRuntimeEvent::SessionTerminal {
+            logical_session_id: logical_id,
+            error,
+        });
+    }
+
+    fn handle_session_notice(
+        &self,
+        endpoint: &EndpointKey,
+        generation: ConnectionGeneration,
+        notice: SessionCloseNotice,
+    ) {
+        if self.is_closing() {
+            return;
+        }
+        let logical_id = {
+            self.inner
+                .matrix
+                .lock()
+                .expect("network runtime matrix poisoned")
+                .logical_session_for_binding(endpoint, generation, notice.session_id)
+        };
+        let Some(logical_id) = logical_id else {
+            return;
+        };
+
+        let session = self
+            .inner
+            .sessions
+            .lock()
+            .expect("network runtime sessions poisoned")
+            .get(&logical_id)
+            .map(|record| record.session.clone());
+        let Some(session) = session else {
+            return;
+        };
+        if notice.reason_code == SESSION_CLOSE_REASON_GATEWAY_SHUTDOWN {
+            session.request_reconnect();
+        } else {
+            session.mark_terminal(NetworkClientError::SessionUnavailable);
+        }
+    }
+
+    fn handle_session_data_changed(
+        &self,
+        endpoint: &EndpointKey,
+        generation: ConnectionGeneration,
+        notice: SessionDataChangedNotice,
+    ) {
+        if self.is_closing() {
+            return;
+        }
+        let logical_id = {
+            self.inner
+                .matrix
+                .lock()
+                .expect("network runtime matrix poisoned")
+                .logical_session_for_binding(endpoint, generation, notice.session_id)
+        };
+        if let Some(logical_session_id) = logical_id {
+            self.emit_event(NetworkRuntimeEvent::SessionDataChanged { logical_session_id });
+        }
+    }
+
+    fn emit_event(&self, event: NetworkRuntimeEvent) {
+        let handler = self
+            .inner
+            .event_handler
+            .lock()
+            .expect("network runtime event handler poisoned")
+            .clone();
+        if let Some(handler) = handler {
+            handler(event);
+        }
     }
 
     fn bind_matrix_session(
@@ -659,23 +1007,34 @@ impl NetworkRuntime {
             .remove_session(logical_id);
     }
 
-    fn reserve_session(&self, logical_id: LogicalSessionId) -> Result<(), NetworkClientError> {
-        if self.is_closing() {
+    fn reserve_session(
+        &self,
+        logical_id: LogicalSessionId,
+        endpoint: EndpointKey,
+    ) -> Result<(), NetworkClientError> {
+        let closing = self
+            .inner
+            .closing
+            .lock()
+            .expect("network runtime closing poisoned");
+        if *closing {
             return Err(NetworkClientError::SessionUnavailable);
         }
-        let mut pending = self
-            .inner
-            .pending_sessions
-            .lock()
-            .expect("network runtime pending sessions poisoned");
         let sessions = self
             .inner
             .sessions
             .lock()
             .expect("network runtime sessions poisoned");
-        if sessions.contains_key(&logical_id) || !pending.insert(logical_id) {
+        let mut pending = self
+            .inner
+            .pending_sessions
+            .lock()
+            .expect("network runtime pending sessions poisoned");
+        if sessions.contains_key(&logical_id) || pending.contains_key(&logical_id) {
             return Err(NetworkClientError::InvalidState("logical_session"));
         }
+        pending.insert(logical_id, endpoint);
+        drop(closing);
         Ok(())
     }
 
@@ -693,29 +1052,6 @@ impl NetworkRuntime {
             .closing
             .lock()
             .expect("network runtime closing poisoned")
-    }
-
-    fn close_endpoint(&self, endpoint: &EndpointKey) {
-        let runtime = {
-            let endpoints = self
-                .inner
-                .endpoints
-                .lock()
-                .expect("network runtime endpoints poisoned");
-            let Some(entry) = endpoints.get(endpoint) else {
-                return;
-            };
-            let state = entry.state.lock().expect("network endpoint state poisoned");
-            match &*state {
-                EndpointState::Empty => None,
-                EndpointState::Connecting(binding) | EndpointState::Ready(binding) => {
-                    Some(binding.runtime.clone())
-                }
-            }
-        };
-        if let Some(runtime) = runtime {
-            runtime.close();
-        }
     }
 
     fn install_runtime_handlers(
@@ -774,24 +1110,38 @@ impl NetworkRuntime {
         )));
 
         let weak_inner = Arc::downgrade(&self.inner);
-        runtime.set_logical_session_terminal_handler(Some(Arc::new(move |logical_id, _error| {
+        runtime.set_logical_session_terminal_handler(Some(Arc::new(move |logical_id, error| {
             if let Some(inner) = weak_inner.upgrade() {
-                let runtime = NetworkRuntime { inner };
-                let mut matrix = runtime
-                    .inner
-                    .matrix
-                    .lock()
-                    .expect("network runtime matrix poisoned");
-                let logical_id = LogicalSessionId::new(logical_id);
-                let Some(revision) = matrix.session(logical_id).map(|state| state.revision) else {
-                    return;
-                };
-                let _ = matrix.apply(MatrixEvent::SessionTerminal {
-                    session: logical_id,
-                    revision,
-                });
+                NetworkRuntime { inner }
+                    .mark_session_terminal(LogicalSessionId::new(logical_id), error);
             }
         })));
+
+        let weak_inner = Arc::downgrade(&self.inner);
+        let endpoint_key = endpoint.clone();
+        runtime.set_generation_session_notice_handler(Some(Arc::new(move |generation, notice| {
+            if let Some(inner) = weak_inner.upgrade() {
+                NetworkRuntime { inner }.handle_session_notice(
+                    &endpoint_key,
+                    ConnectionGeneration::new(generation),
+                    notice,
+                );
+            }
+        })));
+
+        let weak_inner = Arc::downgrade(&self.inner);
+        let endpoint_key = endpoint.clone();
+        runtime.set_generation_session_data_changed_handler(Some(Arc::new(
+            move |generation, notice| {
+                if let Some(inner) = weak_inner.upgrade() {
+                    NetworkRuntime { inner }.handle_session_data_changed(
+                        &endpoint_key,
+                        ConnectionGeneration::new(generation),
+                        notice,
+                    );
+                }
+            },
+        )));
     }
 }
 
@@ -812,7 +1162,7 @@ fn is_current_connection(runtime: &GatewayRuntime, connection: &Arc<GatewayConne
 
 fn close_open_session(connection: &Arc<GatewayConnection>, session_id: u64) {
     if connection.is_session_active(session_id) {
-        let _ = connection.send_session_close_notice(SessionCloseNotice {
+        let _ = connection.send_session_close_notice_and_wait(SessionCloseNotice {
             session_id,
             reason_code: SESSION_CLOSE_REASON_NORMAL_CLOSE,
         });
@@ -870,8 +1220,12 @@ mod tests {
     fn serve_initial_attach(mut stream: std::net::TcpStream) {
         expect_client_hello(&mut stream);
         let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+        serve_attach(&mut stream, &mut buffer, 77);
+        thread::sleep(Duration::from_millis(100));
+    }
 
-        let auth_start = read_frame_into(&mut stream, &mut buffer)
+    fn serve_attach(stream: &mut std::net::TcpStream, buffer: &mut [u8], session_id: u64) {
+        let auth_start = read_frame_into(&mut *stream, buffer)
             .expect("auth start should arrive")
             .to_vec();
         let auth_start_header = parse_request_header(&auth_start).expect("auth start should parse");
@@ -883,7 +1237,7 @@ mod tests {
         auth_start_body.extend_from_slice(&3u16.to_be_bytes());
         auth_start_body.extend_from_slice(b"tok");
         write_frame(
-            &mut stream,
+            &mut *stream,
             &response(
                 ClientOperationCode::AuthStart,
                 auth_start_header.request_id,
@@ -893,14 +1247,14 @@ mod tests {
         )
         .expect("auth start response should arrive");
 
-        let auth_finish = read_frame_into(&mut stream, &mut buffer)
+        let auth_finish = read_frame_into(&mut *stream, buffer)
             .expect("auth finish should arrive")
             .to_vec();
         let auth_finish_header =
             parse_request_header(&auth_finish).expect("auth finish should parse");
         assert_eq!(auth_finish_header.op_code, ClientOperationCode::AuthFinish);
         write_frame(
-            &mut stream,
+            &mut *stream,
             &response(
                 ClientOperationCode::AuthFinish,
                 auth_finish_header.request_id,
@@ -910,7 +1264,7 @@ mod tests {
         )
         .expect("auth finish response should arrive");
 
-        let session_open = read_frame_into(&mut stream, &mut buffer)
+        let session_open = read_frame_into(&mut *stream, buffer)
             .expect("session open should arrive")
             .to_vec();
         let session_open_header =
@@ -919,9 +1273,8 @@ mod tests {
             session_open_header.op_code,
             ClientOperationCode::SessionOpen
         );
-        let session_id = 77;
         write_frame(
-            &mut stream,
+            &mut *stream,
             &response(
                 ClientOperationCode::SessionOpen,
                 session_open_header.request_id,
@@ -931,7 +1284,7 @@ mod tests {
         )
         .expect("session open response should arrive");
 
-        let describe = read_frame_into(&mut stream, &mut buffer)
+        let describe = read_frame_into(&mut *stream, buffer)
             .expect("session describe should arrive")
             .to_vec();
         let describe_header = parse_request_header(&describe).expect("describe should parse");
@@ -945,7 +1298,7 @@ mod tests {
         describe_body.extend_from_slice(&0u16.to_be_bytes());
         describe_body.extend_from_slice(&[9u8; 16]);
         write_frame(
-            &mut stream,
+            &mut *stream,
             &response(
                 ClientOperationCode::SessionDescribe,
                 describe_header.request_id,
@@ -954,7 +1307,6 @@ mod tests {
             ),
         )
         .expect("describe response should arrive");
-        thread::sleep(Duration::from_millis(100));
     }
 
     #[test]
@@ -1075,11 +1427,103 @@ mod tests {
     }
 
     #[test]
+    fn different_endpoints_connect_without_blocking_each_other() {
+        let first_listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let first_address = first_listener.local_addr().expect("address should exist");
+        let second_listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let second_address = second_listener.local_addr().expect("address should exist");
+        let (first_seen_tx, first_seen_rx) = std::sync::mpsc::channel();
+        let (first_release_tx, first_release_rx) = std::sync::mpsc::channel();
+        let (second_seen_tx, second_seen_rx) = std::sync::mpsc::channel();
+        let (second_release_tx, second_release_rx) = std::sync::mpsc::channel();
+
+        let first_server = thread::spawn(move || {
+            let (mut stream, _) = first_listener
+                .accept()
+                .expect("connection should be accepted");
+            let mut hello = [0_u8; 12];
+            std::io::Read::read_exact(&mut stream, &mut hello).expect("hello should arrive");
+            first_seen_tx.send(()).expect("hello signal should send");
+            first_release_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("hello release should arrive");
+            std::io::Write::write_all(
+                &mut stream,
+                &[b'Y', b'D', b'H', b'L', 1, 2, 0, 0, 0, 0, 0, 0],
+            )
+            .expect("hello response should send");
+            let mut byte = [0_u8; 1];
+            let _ = std::io::Read::read(&mut stream, &mut byte);
+        });
+        let second_server = thread::spawn(move || {
+            let (mut stream, _) = second_listener
+                .accept()
+                .expect("connection should be accepted");
+            let mut hello = [0_u8; 12];
+            std::io::Read::read_exact(&mut stream, &mut hello).expect("hello should arrive");
+            second_seen_tx.send(()).expect("hello signal should send");
+            second_release_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("hello release should arrive");
+            std::io::Write::write_all(
+                &mut stream,
+                &[b'Y', b'D', b'H', b'L', 1, 2, 0, 0, 0, 0, 0, 0],
+            )
+            .expect("hello response should send");
+            let mut byte = [0_u8; 1];
+            let _ = std::io::Read::read(&mut stream, &mut byte);
+        });
+
+        let runtime = NetworkRuntime::new();
+        let first_runtime = runtime.clone();
+        let first_url =
+            ServerUrl::parse(&format!("zydn://{first_address}")).expect("URL should parse");
+        let first_acquire_url = first_url.clone();
+        let first_acquire =
+            thread::spawn(move || first_runtime.acquire_with_setup(&first_acquire_url, |_| {}));
+        let second_runtime = runtime.clone();
+        let second_url =
+            ServerUrl::parse(&format!("zydn://{second_address}")).expect("URL should parse");
+        let second_acquire_url = second_url.clone();
+        let second_acquire =
+            thread::spawn(move || second_runtime.acquire_with_setup(&second_acquire_url, |_| {}));
+
+        first_seen_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first endpoint should start connecting");
+        second_seen_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("second endpoint should connect independently");
+        first_release_tx.send(()).expect("release should send");
+        second_release_tx.send(()).expect("release should send");
+        let first_acquired = first_acquire
+            .join()
+            .expect("first acquire should join")
+            .expect("first acquire should succeed");
+        let second_acquired = second_acquire
+            .join()
+            .expect("second acquire should join")
+            .expect("second acquire should succeed");
+
+        assert!(!Arc::ptr_eq(
+            &first_acquired.connection,
+            &second_acquired.connection
+        ));
+        assert_eq!(runtime.connection_counts(), (2, 2));
+        drop(first_acquired);
+        drop(second_acquired);
+        runtime.close_all();
+        first_server.join().expect("server should join");
+        second_server.join().expect("server should join");
+    }
+
+    #[test]
     fn endpoint_generation_allocator_is_monotonic() {
         let entry = Arc::new(EndpointEntry {
             state: Mutex::new(EndpointState::Empty),
             changed: Condvar::new(),
             next_generation: Mutex::new(0),
+            active_acquires: AtomicUsize::new(0),
         });
         assert_eq!(allocate_generation(&entry).get(), 1);
         assert_eq!(allocate_generation(&entry).get(), 2);
@@ -1099,5 +1543,398 @@ mod tests {
             .expect("session should register");
         runtime.unregister_session(id);
         assert!(runtime.session_snapshot(id).is_none());
+    }
+
+    #[test]
+    fn idle_endpoint_release_removes_transport_and_matrix_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener.local_addr().expect("address should exist");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("connection should be accepted");
+            expect_client_hello(&mut stream);
+            let mut byte = [0_u8; 1];
+            let _ = std::io::Read::read(&mut stream, &mut byte);
+        });
+
+        let runtime = NetworkRuntime::new();
+        let url = ServerUrl::parse(&format!("zydn://{address}")).expect("URL should parse");
+        let endpoint = EndpointKey::new(&url);
+        runtime
+            .acquire_with_setup(&url, |_| {})
+            .expect("endpoint should connect");
+
+        assert_eq!(runtime.connection_counts(), (1, 1));
+        assert!(runtime.endpoint_snapshot(&endpoint).is_some());
+        assert!(runtime.release_endpoint_if_idle(&endpoint));
+        assert_eq!(runtime.connection_counts(), (0, 0));
+        assert!(runtime.endpoint_snapshot(&endpoint).is_none());
+
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn active_endpoint_acquire_prevents_idle_release() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener.local_addr().expect("address should exist");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("connection should be accepted");
+            expect_client_hello(&mut stream);
+            let mut byte = [0_u8; 1];
+            let _ = std::io::Read::read(&mut stream, &mut byte);
+        });
+
+        let runtime = NetworkRuntime::new();
+        let url = ServerUrl::parse(&format!("zydn://{address}")).expect("URL should parse");
+        let endpoint = EndpointKey::new(&url);
+        let acquired = runtime
+            .acquire_with_setup(&url, |_| {})
+            .expect("endpoint should connect");
+
+        assert!(!runtime.release_endpoint_if_idle(&endpoint));
+        drop(acquired);
+        assert!(runtime.release_endpoint_if_idle(&endpoint));
+
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn one_shot_open_exposes_one_shot_endpoint_phase() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener.local_addr().expect("address should exist");
+        let (hello_sender, hello_receiver) = std::sync::mpsc::channel();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("connection should be accepted");
+            let mut hello = [0_u8; 12];
+            std::io::Read::read_exact(&mut stream, &mut hello).expect("hello should arrive");
+            hello_sender.send(()).expect("hello signal should send");
+            release_receiver
+                .recv()
+                .expect("release signal should arrive");
+        });
+
+        let runtime = NetworkRuntime::new();
+        let open_runtime = runtime.clone();
+        let server_url = ServerUrl::parse(&format!("zydn://{address}")).expect("URL should parse");
+        let endpoint = EndpointKey::new(&server_url);
+        let open = thread::spawn(move || {
+            open_runtime.open_session_one_shot(NetworkSessionRequest {
+                logical_session_id: LogicalSessionId::new(31),
+                server_url,
+                credentials: AuthCredentials::from_claim_code(CLAIM_CODE)
+                    .expect("claim code should parse"),
+                reconnect: ReconnectPolicy::Auto,
+                runtime_config: NetworkRuntimeConfigHandle::default(),
+            })
+        });
+
+        hello_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("connect should reach hello");
+        assert!(matches!(
+            runtime
+                .endpoint_snapshot(&endpoint)
+                .expect("endpoint should exist")
+                .phase,
+            EndpointPhase::OneShotReconnecting(_)
+        ));
+
+        release_sender.send(()).expect("release signal should send");
+        assert!(open.join().expect("open thread should join").is_err());
+        assert_eq!(runtime.connection_counts(), (0, 0));
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn one_shot_open_reuses_an_online_auto_reconnect_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener.local_addr().expect("address should exist");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("connection should be accepted");
+            accepted_server.fetch_add(1, Ordering::AcqRel);
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+            serve_attach(&mut stream, &mut buffer, 77);
+            serve_attach(&mut stream, &mut buffer, 78);
+            let mut sink = [0_u8; 256];
+            while std::io::Read::read(&mut stream, &mut sink).unwrap_or(0) != 0 {}
+        });
+
+        let runtime = NetworkRuntime::new();
+        let server_url = ServerUrl::parse(&format!("zydn://{address}")).expect("URL should parse");
+        let first = runtime
+            .open_session(NetworkSessionRequest {
+                logical_session_id: LogicalSessionId::new(51),
+                server_url: server_url.clone(),
+                credentials: AuthCredentials::from_claim_code(CLAIM_CODE)
+                    .expect("claim code should parse"),
+                reconnect: ReconnectPolicy::Auto,
+                runtime_config: NetworkRuntimeConfigHandle::default(),
+            })
+            .expect("initial session should open");
+        let second = runtime
+            .open_session_one_shot(NetworkSessionRequest {
+                logical_session_id: LogicalSessionId::new(52),
+                server_url: server_url.clone(),
+                credentials: AuthCredentials::from_claim_code(CLAIM_CODE)
+                    .expect("claim code should parse"),
+                reconnect: ReconnectPolicy::Auto,
+                runtime_config: NetworkRuntimeConfigHandle::default(),
+            })
+            .expect("one-shot session should reuse the endpoint");
+
+        assert!(Arc::ptr_eq(
+            first.session.connection(),
+            second.session.connection()
+        ));
+        assert_eq!(accepted.load(Ordering::Acquire), 1);
+        assert_eq!(runtime.connection_counts(), (1, 1));
+        assert_eq!(
+            runtime
+                .endpoint_snapshot(&EndpointKey::new(&server_url))
+                .expect("endpoint should exist")
+                .phase,
+            EndpointPhase::Online(ConnectionGeneration::new(1))
+        );
+
+        runtime.close_all();
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn one_shot_open_joins_an_auto_reconnect_attempt() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener.local_addr().expect("address should exist");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+        let (replacement_hello_tx, replacement_hello_rx) = std::sync::mpsc::channel();
+        let (replacement_release_tx, replacement_release_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (first, _) = listener
+                .accept()
+                .expect("first connection should be accepted");
+            accepted_server.fetch_add(1, Ordering::AcqRel);
+            serve_initial_attach(first);
+
+            let (mut replacement, _) = listener
+                .accept()
+                .expect("replacement connection should be accepted");
+            accepted_server.fetch_add(1, Ordering::AcqRel);
+            let mut hello = [0_u8; 12];
+            std::io::Read::read_exact(&mut replacement, &mut hello)
+                .expect("replacement hello should arrive");
+            replacement_hello_tx
+                .send(())
+                .expect("replacement hello signal should send");
+            replacement_release_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("replacement release should arrive");
+            std::io::Write::write_all(
+                &mut replacement,
+                &[b'Y', b'D', b'H', b'L', 1, 2, 0, 0, 0, 0, 0, 0],
+            )
+            .expect("replacement hello response should send");
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+            serve_attach(&mut replacement, &mut buffer, 88);
+            serve_attach(&mut replacement, &mut buffer, 89);
+            let mut sink = [0_u8; 256];
+            while std::io::Read::read(&mut replacement, &mut sink).unwrap_or(0) != 0 {}
+        });
+
+        let runtime = NetworkRuntime::new();
+        let server_url = ServerUrl::parse(&format!("zydn://{address}")).expect("URL should parse");
+        runtime
+            .open_session(NetworkSessionRequest {
+                logical_session_id: LogicalSessionId::new(61),
+                server_url: server_url.clone(),
+                credentials: AuthCredentials::from_claim_code(CLAIM_CODE)
+                    .expect("claim code should parse"),
+                reconnect: ReconnectPolicy::Auto,
+                runtime_config: NetworkRuntimeConfigHandle::default(),
+            })
+            .expect("initial session should open");
+        replacement_hello_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("replacement should start");
+        assert!(matches!(
+            runtime
+                .endpoint_snapshot(&EndpointKey::new(&server_url))
+                .expect("endpoint should exist")
+                .phase,
+            EndpointPhase::AutoReconnecting(_)
+        ));
+
+        let one_shot_runtime = runtime.clone();
+        let one_shot_url = server_url.clone();
+        let one_shot = thread::spawn(move || {
+            one_shot_runtime.open_session_one_shot(NetworkSessionRequest {
+                logical_session_id: LogicalSessionId::new(62),
+                server_url: one_shot_url,
+                credentials: AuthCredentials::from_claim_code(CLAIM_CODE)
+                    .expect("claim code should parse"),
+                reconnect: ReconnectPolicy::Auto,
+                runtime_config: NetworkRuntimeConfigHandle::default(),
+            })
+        });
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(accepted.load(Ordering::Acquire), 2);
+        replacement_release_tx
+            .send(())
+            .expect("replacement release should send");
+        one_shot
+            .join()
+            .expect("one-shot open should join")
+            .expect("one-shot open should reuse the replacement");
+
+        for logical_id in [61, 62] {
+            assert_eq!(
+                runtime
+                    .session_snapshot(LogicalSessionId::new(logical_id))
+                    .expect("session should exist")
+                    .phase,
+                crate::matrix_runtime::SessionPhase::Ready(ConnectionGeneration::new(2))
+            );
+        }
+        assert_eq!(accepted.load(Ordering::Acquire), 2);
+        assert_eq!(runtime.connection_counts(), (1, 1));
+
+        runtime.close_all();
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn runtime_events_use_logical_identity_and_reject_stale_generation() {
+        let runtime = NetworkRuntime::new();
+        let endpoint = EndpointKey::from_canonical("zydn://example.test:9736".to_owned());
+        let logical_id = LogicalSessionId::new(41);
+        let generation = ConnectionGeneration::new(2);
+        {
+            let mut matrix = runtime
+                .inner
+                .matrix
+                .lock()
+                .expect("matrix should not be poisoned");
+            let revision = matrix
+                .register_session(logical_id, endpoint.clone(), ReconnectPolicy::Auto)
+                .expect("session should register");
+            matrix
+                .apply(MatrixEvent::ConnectionOnline {
+                    endpoint: endpoint.clone(),
+                    generation,
+                })
+                .expect("endpoint should become online");
+            matrix
+                .apply(MatrixEvent::SessionBindingReady {
+                    session: logical_id,
+                    revision,
+                    generation,
+                    wire_session_id: 71,
+                })
+                .expect("session should bind");
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        runtime.set_event_handler(Some(Arc::new(move |event| {
+            captured
+                .lock()
+                .expect("events should not be poisoned")
+                .push(event);
+        })));
+
+        runtime.handle_session_data_changed(
+            &endpoint,
+            ConnectionGeneration::new(1),
+            SessionDataChangedNotice { session_id: 71 },
+        );
+        runtime.handle_session_data_changed(
+            &endpoint,
+            generation,
+            SessionDataChangedNotice { session_id: 71 },
+        );
+        runtime.mark_session_terminal(logical_id, NetworkClientError::OpenRejected);
+
+        let events = events.lock().expect("events should not be poisoned");
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            NetworkRuntimeEvent::SessionDataChanged { logical_session_id }
+                if *logical_session_id == logical_id
+        ));
+        assert!(matches!(
+            &events[1],
+            NetworkRuntimeEvent::SessionTerminal {
+                logical_session_id,
+                error: NetworkClientError::OpenRejected,
+            } if *logical_session_id == logical_id
+        ));
+    }
+
+    #[test]
+    fn shutdown_prevents_an_inflight_open_from_publishing_a_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener.local_addr().expect("address should exist");
+        let (hello_seen_sender, hello_seen_receiver) = std::sync::mpsc::channel();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel();
+        let (closed_sender, closed_receiver) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("connection should be accepted");
+            let mut hello = [0_u8; 12];
+            std::io::Read::read_exact(&mut stream, &mut hello).expect("hello should arrive");
+            assert_eq!(&hello[0..4], b"YDHL");
+            assert_eq!(hello[5], 1);
+            hello_seen_sender
+                .send(())
+                .expect("hello signal should send");
+            release_receiver
+                .recv()
+                .expect("release signal should arrive");
+            let _ = std::io::Write::write_all(
+                &mut stream,
+                &[b'Y', b'D', b'H', b'L', 1, 2, 0, 0, 0, 0, 0, 0],
+            );
+            let mut byte = [0_u8; 1];
+            while std::io::Read::read(&mut stream, &mut byte).unwrap_or(0) != 0 {}
+            closed_sender.send(()).expect("close signal should send");
+        });
+
+        let runtime = NetworkRuntime::new();
+        let open_runtime = runtime.clone();
+        let server_url = ServerUrl::parse(&format!("zydn://{address}")).expect("URL should parse");
+        let endpoint = EndpointKey::new(&server_url);
+        let open = thread::spawn(move || {
+            open_runtime.open_session(NetworkSessionRequest {
+                logical_session_id: LogicalSessionId::new(91),
+                server_url,
+                credentials: AuthCredentials::from_claim_code(CLAIM_CODE)
+                    .expect("claim code should parse"),
+                reconnect: ReconnectPolicy::Auto,
+                runtime_config: NetworkRuntimeConfigHandle::default(),
+            })
+        });
+
+        hello_seen_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("connect should reach hello");
+        runtime.close_all();
+        release_sender.send(()).expect("release signal should send");
+
+        assert!(
+            open.join().expect("open thread should join").is_err(),
+            "inflight open must fail once shutdown begins"
+        );
+        assert!(
+            runtime
+                .session_snapshot(LogicalSessionId::new(91))
+                .is_none()
+        );
+        assert!(runtime.endpoint_snapshot(&endpoint).is_none());
+        assert_eq!(runtime.connection_counts(), (0, 0));
+        closed_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("late connected socket must be closed during shutdown");
+        server.join().expect("server should join");
     }
 }

@@ -55,7 +55,7 @@ const displayDisks = computed(() => mapHomeDiskDisplayItems(runtimeDisks.value, 
   appSessionPhase: appSessionPhase.value,
   diskDisplayPhase: diskDisplayPhase.value,
 }));
-const interactionDisabled = computed(() => rescanLoading.value);
+const interactionDisabled = computed(() => appSessionPhase.value !== "ready");
 const rescanDisabled = computed(() => appSessionPhase.value !== "ready" || rescanLoading.value);
 const { removeDisk } = useRemoveDiskFlow({
   actionLoadingDiskId,
@@ -182,7 +182,7 @@ async function handleRescanRuntimeDisks() {
       return;
     }
 
-    ElMessage.success("已完成重扫");
+    ElMessage.success("已提交重扫");
   } catch (error) {
     errorText.value = getErrorMessage(error);
     ElMessage.error(errorText.value);

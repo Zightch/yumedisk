@@ -36,8 +36,10 @@ use network_core::transport::write_frame;
 use super::AddNetworkDraftItemRequest;
 use super::CreateNetworkDraftRequest;
 use super::DisposeNetworkDraftRequest;
+use super::PreparedNetworkDraftItem;
 use super::SubmitNetworkDraftRequest;
 use super::add_network_draft_item;
+use super::commit_prepared_network_draft_item;
 use super::create_network_draft;
 use super::dispose_network_draft;
 use crate::state::client_config;
@@ -190,9 +192,9 @@ fn build_draft_with_item(
     .expect("session should build");
     let session_handle = session.clone();
 
-    let mut draft =
-        NetworkCreateDraft::new(draft_id.to_string(), server_url.to_string(), connection);
+    let mut draft = NetworkCreateDraft::new(draft_id.to_string(), server_url.to_string());
     draft.insert_item(NetworkDraftItem {
+        logical_session_id: network_core::client::LogicalSessionId::new(session_id),
         key: NetworkDiskKey::new(server_url, remote_disk_id),
         disk_name: "network-disk".to_string(),
         auth_material: "claim-1".to_string(),
@@ -209,12 +211,9 @@ fn submit_network_draft_moves_items_to_opened_sessions_and_persists_runtime() {
         let backend = BackendContext::default();
         let mut runtime_store = DiskRuntimeStore::default();
         let harness = ConnectedSessionHarness::new(31);
-        let mut draft = NetworkCreateDraft::new(
-            "draft-1".to_string(),
-            harness.server_url.clone(),
-            Arc::clone(&harness.connection),
-        );
+        let mut draft = NetworkCreateDraft::new("draft-1".to_string(), harness.server_url.clone());
         draft.insert_item(NetworkDraftItem {
+            logical_session_id: network_core::client::LogicalSessionId::new(31),
             key: NetworkDiskKey::new(&harness.server_url, "A1b2C3d4E5f6G7h8"),
             disk_name: "network-disk".to_string(),
             auth_material: "claim-1".to_string(),
@@ -263,7 +262,7 @@ fn submit_network_draft_moves_items_to_opened_sessions_and_persists_runtime() {
 }
 
 #[test]
-fn submit_network_draft_keeps_existing_mounted_runtime_mounted() {
+fn submit_network_draft_does_not_rescan_existing_mounted_runtime() {
     with_test_home("submit-keeps-mounted", |_| {
         let backend = BackendContext::default();
         let existing_harness = ConnectedSessionHarness::new(33);
@@ -288,12 +287,10 @@ fn submit_network_draft_keeps_existing_mounted_runtime_mounted() {
         existing_runtime.set_mounted(7);
         runtime_store.insert_runtime(existing_runtime);
 
-        let mut draft = NetworkCreateDraft::new(
-            "draft-1".to_string(),
-            draft_harness.server_url.clone(),
-            Arc::clone(&draft_harness.connection),
-        );
+        let mut draft =
+            NetworkCreateDraft::new("draft-1".to_string(), draft_harness.server_url.clone());
         draft.insert_item(NetworkDraftItem {
+            logical_session_id: network_core::client::LogicalSessionId::new(34),
             key: NetworkDiskKey::new(&draft_harness.server_url, "A1b2C3d4E5f6G7h8"),
             disk_name: "new-network-disk".to_string(),
             auth_material: "claim-draft".to_string(),
@@ -304,6 +301,7 @@ fn submit_network_draft_keeps_existing_mounted_runtime_mounted() {
         let mut network_client = NetworkClientState::default();
         network_client.insert_opened_session(
             crate::state::network_client::OpenedNetworkDiskSession {
+                logical_session_id: network_core::client::LogicalSessionId::new(33),
                 key: existing_key.clone(),
                 session: existing_harness.session(33),
                 metadata: sample_metadata(),
@@ -329,8 +327,8 @@ fn submit_network_draft_keeps_existing_mounted_runtime_mounted() {
             existing_runtime.status(),
             &DiskRuntimeStatus::Mounted { target_id: 7 }
         );
-        assert_eq!(existing_runtime.capacity_bytes(), 4096);
-        assert!(!existing_runtime.source_read_only());
+        assert_eq!(existing_runtime.capacity_bytes(), 1);
+        assert!(existing_runtime.source_read_only());
         assert!(!existing_runtime.configured_read_only());
 
         let new_runtime = runtime_store
@@ -392,6 +390,66 @@ fn submit_network_draft_rejects_duplicate_runtime_and_keeps_draft() {
                 "Z9y8X7w6V5u4T3s2",
             ))
             .is_none()
+    );
+}
+
+#[test]
+fn prepared_add_is_rechecked_after_a_competing_import_commits() {
+    let server_url = "zydn://127.0.0.1:9016";
+    let remote_disk_id = "A1b2C3d4E5f6G7h8";
+    let mut network_client = NetworkClientState::default();
+    network_client.insert_draft(NetworkCreateDraft::new(
+        "draft-1".to_string(),
+        server_url.to_string(),
+    ));
+    let network_client_mutex = Mutex::new(network_client);
+    let prepared = PreparedNetworkDraftItem {
+        draft_id: "draft-1".to_string(),
+        server_url: server_url.to_string(),
+        item: NetworkDraftItem {
+            logical_session_id: network_core::client::LogicalSessionId::new(81),
+            key: NetworkDiskKey::new(server_url, remote_disk_id),
+            disk_name: "draft-disk".to_string(),
+            auth_material: "claim".to_string(),
+            session: DiskSession::new(
+                stage_connection(server_url, 81),
+                81,
+                default_runtime_config_handle(),
+            )
+            .expect("prepared session should build"),
+            metadata: sample_metadata(),
+        },
+    };
+
+    let mut runtime_store = DiskRuntimeStore::default();
+    runtime_store.insert_runtime(DiskRuntime::new_network(
+        "disk-1".to_string(),
+        "imported-disk".to_string(),
+        false,
+        server_url.to_string(),
+        remote_disk_id.to_string(),
+        "claim".to_string(),
+        4096,
+        false,
+        false,
+        false,
+        0,
+        false,
+    ));
+
+    let error = commit_prepared_network_draft_item(&runtime_store, &network_client_mutex, prepared)
+        .expect_err("competing import should win the unique key");
+
+    assert_eq!(error.code, "network-disk-duplicate");
+    let network_client = network_client_mutex
+        .lock()
+        .expect("network client mutex should not be poisoned");
+    assert!(
+        network_client
+            .draft("draft-1")
+            .expect("draft should remain")
+            .items
+            .is_empty()
     );
 }
 
@@ -533,6 +591,7 @@ fn add_network_draft_item_rejects_known_backend_conflict_and_closes_session() {
         DiskSession::new(existing_connection, 13, default_runtime_config_handle())
             .expect("existing session should build");
     network_client.insert_opened_session(crate::state::network_client::OpenedNetworkDiskSession {
+        logical_session_id: network_core::client::LogicalSessionId::new(13),
         key: NetworkDiskKey::new(&server_url, "existing-ro"),
         session: existing_session,
         metadata: sample_metadata_with_backend([9; 16]),
@@ -567,7 +626,6 @@ fn add_network_draft_item_rejects_known_backend_conflict_and_closes_session() {
         .draft(&draft.draft_id)
         .expect("draft should remain after rejection");
     assert!(draft.items.is_empty());
-    assert!(draft.connection.is_connected());
     assert!(
         network_client
             .opened_session(&NetworkDiskKey::new(&server_url, "existing-ro"))
@@ -586,12 +644,9 @@ fn submit_network_draft_rejects_backend_conflict_and_keeps_draft() {
     let live_session = DiskSession::new(live_connection, 62, default_runtime_config_handle())
         .expect("live session should build");
 
-    let mut draft = NetworkCreateDraft::new(
-        "draft-1".to_string(),
-        harness.server_url.clone(),
-        Arc::clone(&harness.connection),
-    );
+    let mut draft = NetworkCreateDraft::new("draft-1".to_string(), harness.server_url.clone());
     draft.insert_item(NetworkDraftItem {
+        logical_session_id: network_core::client::LogicalSessionId::new(61),
         key: NetworkDiskKey::new(&harness.server_url, "draft-ro"),
         disk_name: "draft-disk".to_string(),
         auth_material: "claim-draft".to_string(),
@@ -601,6 +656,7 @@ fn submit_network_draft_rejects_backend_conflict_and_keeps_draft() {
 
     let mut network_client = NetworkClientState::default();
     network_client.insert_opened_session(crate::state::network_client::OpenedNetworkDiskSession {
+        logical_session_id: network_core::client::LogicalSessionId::new(62),
         key: NetworkDiskKey::new(&harness.server_url, "live-ro"),
         session: live_session,
         metadata: sample_metadata_with_backend([4; 16]),

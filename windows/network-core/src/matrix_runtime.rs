@@ -411,6 +411,33 @@ impl MatrixRuntime {
     pub fn endpoint(&self, key: &EndpointKey) -> Option<&EndpointState> {
         self.endpoints.get(key)
     }
+
+    pub fn remove_endpoint_if_idle(&mut self, key: &EndpointKey) -> bool {
+        let idle = self
+            .endpoints
+            .get(key)
+            .is_some_and(|endpoint| endpoint.sessions.is_empty());
+        if idle {
+            self.endpoints.remove(key);
+        }
+        idle
+    }
+
+    pub fn logical_session_for_binding(
+        &self,
+        endpoint: &EndpointKey,
+        generation: ConnectionGeneration,
+        wire_session_id: u64,
+    ) -> Option<LogicalSessionId> {
+        let endpoint = self.endpoints.get(endpoint)?;
+        endpoint.sessions.iter().copied().find(|session_id| {
+            self.sessions.get(session_id).is_some_and(|session| {
+                session.binding.is_some_and(|binding| {
+                    binding.generation == generation && binding.wire_session_id == wire_session_id
+                })
+            })
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -541,5 +568,54 @@ mod tests {
             runtime.session(id).unwrap().phase,
             SessionPhase::Ready(ConnectionGeneration::new(2))
         );
+    }
+
+    #[test]
+    fn binding_lookup_rejects_stale_generation_even_when_wire_id_is_reused() {
+        let mut runtime = MatrixRuntime::default();
+        let id = LogicalSessionId::new(1);
+        let key = endpoint();
+        let revision = runtime
+            .register_session(id, key.clone(), ReconnectPolicy::Auto)
+            .unwrap();
+        runtime
+            .apply(MatrixEvent::ConnectionOnline {
+                endpoint: key.clone(),
+                generation: ConnectionGeneration::new(2),
+            })
+            .unwrap();
+        runtime
+            .apply(MatrixEvent::SessionBindingReady {
+                session: id,
+                revision,
+                generation: ConnectionGeneration::new(2),
+                wire_session_id: 11,
+            })
+            .unwrap();
+
+        assert_eq!(
+            runtime.logical_session_for_binding(&key, ConnectionGeneration::new(2), 11),
+            Some(id)
+        );
+        assert_eq!(
+            runtime.logical_session_for_binding(&key, ConnectionGeneration::new(1), 11),
+            None
+        );
+    }
+
+    #[test]
+    fn idle_endpoint_can_be_removed_but_session_endpoint_is_retained() {
+        let mut runtime = MatrixRuntime::default();
+        let key = endpoint();
+        runtime.ensure_endpoint(key.clone());
+
+        assert!(runtime.remove_endpoint_if_idle(&key));
+        assert!(runtime.endpoint(&key).is_none());
+
+        runtime
+            .register_session(LogicalSessionId::new(1), key.clone(), ReconnectPolicy::Auto)
+            .unwrap();
+        assert!(!runtime.remove_endpoint_if_idle(&key));
+        assert!(runtime.endpoint(&key).is_some());
     }
 }

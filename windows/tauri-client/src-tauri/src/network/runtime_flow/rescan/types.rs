@@ -17,20 +17,12 @@ pub(super) struct NetworkRescanTask {
 
 #[derive(Debug, Clone)]
 pub(crate) struct NetworkRescanServerPlan {
-    pub(super) server_url: String,
     pub(super) tasks: Vec<NetworkRescanTask>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct NetworkRescanServerResolution {
-    pub(super) server_url: String,
     pub(super) actions: Vec<NetworkResolvedAction>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum NetworkRescanPlanUpdate {
-    Progress(NetworkRescanServerResolution),
-    Finished(NetworkRescanServerResolution),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

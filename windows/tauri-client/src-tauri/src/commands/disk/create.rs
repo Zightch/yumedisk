@@ -2,7 +2,6 @@ use crate::api_error::ApiError;
 use crate::backend::disk_service;
 use crate::backend::persistence_service;
 use crate::state::client_state::ClientState;
-use crate::workflow::runtime_rescan;
 
 use super::dto::CreateFileDiskRequestDto;
 use super::dto::CreateFileDiskResponse;
@@ -17,8 +16,6 @@ pub(super) fn create_memory_disk(
     state: &ClientState,
     request: CreateMemoryDiskRequestDto,
 ) -> Result<CreateMemoryDiskResponse, ApiError> {
-    runtime_rescan::ensure_runtime_rescan_idle(state)?;
-
     let local_disk_id = {
         let mut disk_catalog = state
             .disk_catalog
@@ -65,8 +62,6 @@ pub(super) fn create_file_disk(
     state: &ClientState,
     request: CreateFileDiskRequestDto,
 ) -> Result<CreateFileDiskResponse, ApiError> {
-    runtime_rescan::ensure_runtime_rescan_idle(state)?;
-
     let local_disk_id = {
         let mut disk_catalog = state
             .disk_catalog
@@ -99,8 +94,6 @@ pub(super) fn create_new_file_disk(
     state: &ClientState,
     request: CreateNewFileDiskRequestDto,
 ) -> Result<CreateFileDiskResponse, ApiError> {
-    runtime_rescan::ensure_runtime_rescan_idle(state)?;
-
     let local_disk_id = {
         let mut disk_catalog = state
             .disk_catalog

@@ -380,7 +380,7 @@ impl DiskSession {
         if self.can_send_close_notice() {
             let _ = self
                 .connection
-                .send_session_close_notice(SessionCloseNotice {
+                .send_session_close_notice_and_wait(SessionCloseNotice {
                     session_id: self.session_id,
                     reason_code: SESSION_CLOSE_REASON_NORMAL_CLOSE,
                 });
@@ -535,7 +535,7 @@ impl DiskSession {
         true
     }
 
-    fn mark_terminal(&self, error: NetworkClientError) {
+    pub(crate) fn mark_terminal(&self, error: NetworkClientError) {
         if let Some(reconnect) = &self.reconnect {
             reconnect.mark_terminal(error);
             return;

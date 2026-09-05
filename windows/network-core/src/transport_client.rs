@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -116,6 +117,7 @@ struct WriterQueueState {
 struct QueuedFrame {
     payload: Vec<u8>,
     enqueued_micros: u64,
+    completion: Option<Sender<()>>,
 }
 
 #[derive(Debug)]
@@ -123,6 +125,7 @@ struct DequeuedFrame {
     payload: Vec<u8>,
     enqueued_micros: u64,
     priority: QueuePriority,
+    completion: Option<Sender<()>>,
 }
 
 #[derive(Debug, Default)]
@@ -287,6 +290,33 @@ impl TransportClient {
             QueuePriority::Urgent
         };
         self.enqueue_payload_with_timeout(priority, payload, URGENT_ENQUEUE_TIMEOUT)
+    }
+
+    pub(crate) fn send_urgent_control_and_wait(
+        &self,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        validate_payload_size(payload.len())?;
+        validate_urgent_control_payload(&payload)?;
+        let priority = if is_heartbeat_control_payload(&payload) {
+            QueuePriority::Heartbeat
+        } else {
+            QueuePriority::Urgent
+        };
+        let connected = self.connected_state()?;
+        let (completion_tx, completion_rx) = mpsc::channel();
+        let deadline = Instant::now() + timeout;
+        connected
+            .outgoing
+            .enqueue_until(priority, payload, Some(deadline), Some(completion_tx))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TransportError::QueueTimeout);
+        }
+        completion_rx
+            .recv_timeout(remaining)
+            .map_err(|_| TransportError::QueueTimeout)
     }
 
     pub fn recv_payload(&self) -> Result<Vec<u8>, TransportError> {
@@ -512,7 +542,7 @@ impl WriterQueues {
     }
 
     fn enqueue(&self, priority: QueuePriority, payload: Vec<u8>) -> Result<(), TransportError> {
-        self.enqueue_until(priority, payload, None)
+        self.enqueue_until(priority, payload, None, None)
     }
 
     fn enqueue_with_timeout(
@@ -521,7 +551,7 @@ impl WriterQueues {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<(), TransportError> {
-        self.enqueue_until(priority, payload, Some(Instant::now() + timeout))
+        self.enqueue_until(priority, payload, Some(Instant::now() + timeout), None)
     }
 
     fn enqueue_until(
@@ -529,6 +559,7 @@ impl WriterQueues {
         priority: QueuePriority,
         payload: Vec<u8>,
         deadline: Option<Instant>,
+        completion: Option<Sender<()>>,
     ) -> Result<(), TransportError> {
         let mut state = self.state.lock().expect("writer queue poisoned");
         loop {
@@ -550,6 +581,7 @@ impl WriterQueues {
                 let frame = QueuedFrame {
                     payload,
                     enqueued_micros: monotonic_micros(),
+                    completion,
                 };
                 match priority {
                     QueuePriority::Heartbeat => state.heartbeat.push_back(frame),
@@ -630,6 +662,7 @@ impl WriterQueues {
             payload: frame.payload,
             enqueued_micros: frame.enqueued_micros,
             priority,
+            completion: frame.completion,
         })
     }
 

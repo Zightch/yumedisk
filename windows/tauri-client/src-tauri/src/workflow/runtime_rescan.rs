@@ -14,7 +14,30 @@ use crate::workflow::runtime_disk;
 
 #[derive(Debug)]
 struct RuntimeRescanWorkerUpdate {
-    update: runtime_flow::NetworkRescanPlanUpdate,
+    resolution: runtime_flow::NetworkRescanServerResolution,
+}
+
+struct RuntimeRescanReservationGuard {
+    app: AppHandle,
+    plans: Vec<runtime_flow::NetworkRescanServerPlan>,
+}
+
+impl RuntimeRescanReservationGuard {
+    fn new(app: AppHandle, plans: Vec<runtime_flow::NetworkRescanServerPlan>) -> Self {
+        Self { app, plans }
+    }
+}
+
+impl Drop for RuntimeRescanReservationGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.app.try_state::<ClientState>() {
+            runtime_flow::finish_network_rescan_plan_reservations(
+                &state.network_client,
+                &self.plans,
+            );
+            emit_runtime_disks_changed(&self.app);
+        }
+    }
 }
 
 pub const RUNTIME_DISKS_CHANGED_EVENT: &str = "network-runtime-changed";
@@ -57,18 +80,6 @@ pub fn query_runtime_rescan_state(state: &ClientState) -> RuntimeRescanStateSnap
         running: state.is_runtime_rescan_running(),
         last_completed_run_id: state.last_completed_runtime_rescan_run_id(),
     }
-}
-
-pub fn ensure_runtime_rescan_idle(state: &ClientState) -> Result<(), ApiError> {
-    if !state.is_runtime_rescan_running() {
-        return Ok(());
-    }
-
-    Err(ApiError::new(
-        "runtime-rescan-running",
-        "重扫进行中，暂不允许该操作",
-        None,
-    ))
 }
 
 pub fn start_runtime_rescan(app: AppHandle) -> Result<RuntimeRescanStartResult, ApiError> {
@@ -133,24 +144,63 @@ fn execute_runtime_rescan(app: &AppHandle) -> Result<(), ApiError> {
         if app_session_event.is_none() {
             app_session_event = settle_outcome.app_session_event;
         }
-        let plans = runtime_flow::collect_network_rescan_plans(disk_catalog.runtime_store());
+        let plans = runtime_flow::collect_network_rescan_plans(
+            disk_catalog.runtime_store(),
+            &state.network_client,
+        );
         persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store_mut())?;
         (plans, app_session_event)
     };
     emit_runtime_disks_changed(app);
     emit_app_session_runtime_event(app, app_session_event);
 
+    let worker_app = app.clone();
+    let spawn_cleanup_plans = plans.clone();
+    thread::Builder::new()
+        .name("yumedisk-runtime-rescan".to_string())
+        .spawn(move || {
+            let _reservation_guard =
+                RuntimeRescanReservationGuard::new(worker_app.clone(), plans.clone());
+            if let Err(error) = run_network_rescan_plans(&worker_app, plans) {
+                eprintln!("network runtime rescan worker failed: {error:?}");
+            }
+        })
+        .map_err(|error| {
+            runtime_flow::finish_network_rescan_plan_reservations(
+                &state.network_client,
+                &spawn_cleanup_plans,
+            );
+            emit_runtime_disks_changed(app);
+            ApiError::new(
+                "runtime-rescan-worker-start-failed",
+                "无法启动网络盘重扫任务",
+                Some(error.to_string()),
+            )
+        })?;
+
+    Ok(())
+}
+
+fn run_network_rescan_plans(
+    app: &AppHandle,
+    plans: Vec<runtime_flow::NetworkRescanServerPlan>,
+) -> Result<(), ApiError> {
+    let Some(state) = app.try_state::<ClientState>() else {
+        return Err(ApiError::new(
+            "client-state-missing",
+            "客户端状态不可用",
+            None,
+        ));
+    };
     let (update_sender, update_receiver) = mpsc::channel::<RuntimeRescanWorkerUpdate>();
     thread::scope(|scope| {
         for plan in plans {
             let sender = update_sender.clone();
             let network_client_mutex = &state.network_client;
             scope.spawn(move || {
-                for update in
-                    runtime_flow::resolve_network_rescan_plan_updates(network_client_mutex, &plan)
-                {
-                    let _ = sender.send(RuntimeRescanWorkerUpdate { update });
-                }
+                let resolution =
+                    runtime_flow::resolve_network_rescan_plan(network_client_mutex, &plan);
+                let _ = sender.send(RuntimeRescanWorkerUpdate { resolution });
             });
         }
         drop(update_sender);
@@ -161,42 +211,28 @@ fn execute_runtime_rescan(app: &AppHandle) -> Result<(), ApiError> {
                     .disk_catalog
                     .lock()
                     .expect("disk catalog mutex should not be poisoned");
-                let app_session_event = match worker_update.update {
-                    runtime_flow::NetworkRescanPlanUpdate::Progress(ref resolution) => {
-                        runtime_flow::commit_runtime_rescan_resolution_runtime_only(
-                            &state.backend,
-                            disk_catalog.runtime_store_mut(),
-                            resolution,
-                        );
-                        persistence_service::save_client_state(
-                            &state.backend,
-                            disk_catalog.runtime_store_mut(),
-                        )?;
-                        None
-                    }
-                    runtime_flow::NetworkRescanPlanUpdate::Finished(resolution) => {
-                        runtime_flow::commit_runtime_rescan_resolution_runtime_only(
-                            &state.backend,
-                            disk_catalog.runtime_store_mut(),
-                            &resolution,
-                        );
-                        runtime_flow::finalize_network_rescan_resolution_sessions(
-                            &state.network_client,
-                            resolution,
-                        );
-                        let settle_outcome = settle_runtime_side_effects_in_place(
-                            &state.backend,
-                            disk_catalog.runtime_store_mut(),
-                            &state.network_client,
-                        );
-                        persistence_service::save_client_state(
-                            &state.backend,
-                            disk_catalog.runtime_store_mut(),
-                        )?;
-                        settle_outcome.app_session_event
-                    }
-                };
-                app_session_event
+                runtime_flow::commit_runtime_rescan_resolution_runtime_only(
+                    &state.backend,
+                    disk_catalog.runtime_store_mut(),
+                    &worker_update.resolution,
+                );
+                runtime_flow::finalize_network_rescan_resolution_sessions(
+                    disk_catalog.runtime_store(),
+                    &state.network_client,
+                    worker_update.resolution,
+                );
+                let settle_outcome = settle_runtime_side_effects_in_place(
+                    &state.backend,
+                    disk_catalog.runtime_store_mut(),
+                    &state.network_client,
+                );
+                if let Err(error) = persistence_service::save_client_state(
+                    &state.backend,
+                    disk_catalog.runtime_store_mut(),
+                ) {
+                    eprintln!("network runtime rescan state save failed: {error:?}");
+                }
+                settle_outcome.app_session_event
             };
             emit_runtime_disks_changed(app);
             emit_app_session_runtime_event(app, app_session_event);

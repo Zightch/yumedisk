@@ -26,6 +26,9 @@ type GenerationHandler = Arc<dyn Fn(u64) + Send + Sync>;
 type RecoveryHandler = Arc<dyn Fn(u64, u64) + Send + Sync>;
 type SessionBindingHandler = Arc<dyn Fn(u64, u64, u64) + Send + Sync>;
 type LogicalSessionTerminalHandler = Arc<dyn Fn(u64, NetworkClientError) + Send + Sync>;
+type GenerationSessionNoticeHandler = Arc<dyn Fn(u64, SessionCloseNotice) + Send + Sync>;
+type GenerationSessionDataChangedHandler =
+    Arc<dyn Fn(u64, super::protocol_client::SessionDataChangedNotice) + Send + Sync>;
 
 pub(crate) const RECONNECT_STATE_ONLINE: u8 = 0;
 pub(crate) const RECONNECT_STATE_SUSPENDED: u8 = 1;
@@ -94,7 +97,7 @@ struct RuntimeBinding {
     generation: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RuntimeHandlers {
     session_notice: Option<Arc<dyn Fn(SessionCloseNotice) + Send + Sync>>,
     session_data_changed:
@@ -108,6 +111,8 @@ struct RuntimeHandlers {
     connection_recovering: Option<RecoveryHandler>,
     session_binding_ready: Option<SessionBindingHandler>,
     logical_session_terminal: Option<LogicalSessionTerminalHandler>,
+    generation_session_notice: Option<GenerationSessionNoticeHandler>,
+    generation_session_data_changed: Option<GenerationSessionDataChangedHandler>,
 }
 
 impl GatewayRuntime {
@@ -325,6 +330,30 @@ impl GatewayRuntime {
             .logical_session_terminal = handler;
     }
 
+    pub(crate) fn set_generation_session_notice_handler(
+        &self,
+        handler: Option<GenerationSessionNoticeHandler>,
+    ) {
+        self.inner
+            .handlers
+            .lock()
+            .expect("gateway runtime handlers poisoned")
+            .generation_session_notice = handler;
+        self.apply_handlers_to_live_connections();
+    }
+
+    pub(crate) fn set_generation_session_data_changed_handler(
+        &self,
+        handler: Option<GenerationSessionDataChangedHandler>,
+    ) {
+        self.inner
+            .handlers
+            .lock()
+            .expect("gateway runtime handlers poisoned")
+            .generation_session_data_changed = handler;
+        self.apply_handlers_to_live_connections();
+    }
+
     pub(crate) fn register_session_with_logical_id(
         &self,
         logical_session_id: u64,
@@ -405,9 +434,9 @@ impl GatewayRuntime {
             .inner
             .handlers
             .lock()
-            .expect("gateway runtime handlers poisoned");
-        connection.set_session_notice_handler(handlers.session_notice.clone());
-        connection.set_session_data_changed_handler(handlers.session_data_changed.clone());
+            .expect("gateway runtime handlers poisoned")
+            .clone();
+        apply_session_handlers(connection, generation, &handlers);
         connection.set_disconnect_handler(handlers.disconnect.clone());
         connection.set_disconnect_observer(handlers.disconnect_observer.clone());
     }
@@ -418,17 +447,17 @@ impl GatewayRuntime {
             state
                 .current
                 .iter()
-                .map(|binding| Arc::clone(&binding.connection))
+                .map(|binding| (Arc::clone(&binding.connection), binding.generation))
                 .collect::<Vec<_>>()
         };
         let handlers = self
             .inner
             .handlers
             .lock()
-            .expect("gateway runtime handlers poisoned");
-        for connection in connections {
-            connection.set_session_notice_handler(handlers.session_notice.clone());
-            connection.set_session_data_changed_handler(handlers.session_data_changed.clone());
+            .expect("gateway runtime handlers poisoned")
+            .clone();
+        for (connection, generation) in connections {
+            apply_session_handlers(&connection, generation, &handlers);
             connection.set_disconnect_handler(handlers.disconnect.clone());
             connection.set_disconnect_observer(handlers.disconnect_observer.clone());
         }
@@ -721,6 +750,45 @@ impl GatewayRuntime {
             let _ = connection.close();
         }
     }
+}
+
+fn apply_session_handlers(
+    connection: &Arc<GatewayConnection>,
+    generation: u64,
+    handlers: &RuntimeHandlers,
+) {
+    let raw_notice = handlers.session_notice.clone();
+    let generation_notice = handlers.generation_session_notice.clone();
+    connection.set_session_notice_handler(
+        (raw_notice.is_some() || generation_notice.is_some()).then(|| {
+            Arc::new(move |notice: SessionCloseNotice| {
+                if let Some(handler) = &generation_notice {
+                    handler(generation, notice.clone());
+                }
+                if let Some(handler) = &raw_notice {
+                    handler(notice);
+                }
+            }) as Arc<dyn Fn(SessionCloseNotice) + Send + Sync>
+        }),
+    );
+
+    let raw_data_changed = handlers.session_data_changed.clone();
+    let generation_data_changed = handlers.generation_session_data_changed.clone();
+    connection.set_session_data_changed_handler(
+        (raw_data_changed.is_some() || generation_data_changed.is_some()).then(|| {
+            Arc::new(
+                move |notice: super::protocol_client::SessionDataChangedNotice| {
+                    if let Some(handler) = &generation_data_changed {
+                        handler(generation, notice.clone());
+                    }
+                    if let Some(handler) = &raw_data_changed {
+                        handler(notice);
+                    }
+                },
+            )
+                as Arc<dyn Fn(super::protocol_client::SessionDataChangedNotice) + Send + Sync>
+        }),
+    );
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -1271,7 +1339,7 @@ impl ReconnectSession {
             {
                 let _ = binding
                     .connection
-                    .send_session_close_notice(SessionCloseNotice {
+                    .send_session_close_notice_and_wait(SessionCloseNotice {
                         session_id: binding.session_id,
                         reason_code: SESSION_CLOSE_REASON_NORMAL_CLOSE,
                     });

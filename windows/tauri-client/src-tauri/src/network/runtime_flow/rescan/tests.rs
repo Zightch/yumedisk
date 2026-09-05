@@ -27,10 +27,16 @@ use network_core::transport::MAX_FRAME_PAYLOAD_BYTES;
 use network_core::transport::read_frame_into;
 use network_core::transport::write_frame;
 
-use super::NetworkRescanPlanUpdate;
 use super::collect_network_rescan_plans;
+use super::finalize_network_rescan_resolution_sessions;
+use super::finish_network_rescan_plan_reservations;
 use super::rescan_network_runtimes;
-use super::resolve_network_rescan_plan_updates;
+use super::resolve_network_rescan_plan;
+use super::types::NetworkRescanCommitResult;
+use super::types::NetworkRescanServerResolution;
+use super::types::NetworkRescanTask;
+use super::types::NetworkResolvedAction;
+use super::types::PendingSessionCleanup;
 use crate::network::NETWORK_BACKEND_CONFLICT_REASON;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStatus;
@@ -72,6 +78,68 @@ fn sample_metadata() -> SessionMetadata {
 
 fn default_runtime_config_handle() -> network_core::config::NetworkRuntimeConfigHandle {
     network_core::config::NetworkRuntimeConfigHandle::default()
+}
+
+#[test]
+fn rescan_plan_reservation_prevents_duplicate_inflight_work() {
+    let mut runtime_store = DiskRuntimeStore::default();
+    runtime_store.insert_runtime(DiskRuntime::new_network(
+        "disk-1".to_string(),
+        "network-disk".to_string(),
+        false,
+        "zydn://127.0.0.1:9023".to_string(),
+        "A1b2C3d4E5f6G7h8".to_string(),
+        "claim".to_string(),
+        4096,
+        false,
+        false,
+        false,
+        0,
+        false,
+    ));
+    let network_client = Mutex::new(NetworkClientState::default());
+
+    let first = collect_network_rescan_plans(&runtime_store, &network_client);
+    assert_eq!(first.len(), 1);
+    assert!(collect_network_rescan_plans(&runtime_store, &network_client).is_empty());
+
+    finish_network_rescan_plan_reservations(&network_client, &first);
+    let retried = collect_network_rescan_plans(&runtime_store, &network_client);
+    assert_eq!(retried.len(), 1);
+    finish_network_rescan_plan_reservations(&network_client, &retried);
+}
+
+#[test]
+fn rescan_plan_reserves_every_disk_for_an_endpoint_as_one_task() {
+    let server_url = "zydn://127.0.0.1:9024";
+    let mut runtime_store = DiskRuntimeStore::default();
+    for (local_disk_id, remote_disk_id) in [
+        ("disk-1", "A1b2C3d4E5f6G7h8"),
+        ("disk-2", "Z9y8X7w6V5u4T3s2"),
+    ] {
+        runtime_store.insert_runtime(DiskRuntime::new_network(
+            local_disk_id.to_string(),
+            local_disk_id.to_string(),
+            false,
+            server_url.to_string(),
+            remote_disk_id.to_string(),
+            "claim".to_string(),
+            4096,
+            false,
+            false,
+            false,
+            0,
+            false,
+        ));
+    }
+    let network_client = Mutex::new(NetworkClientState::default());
+
+    let plans = collect_network_rescan_plans(&runtime_store, &network_client);
+
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].tasks.len(), 2);
+    assert!(collect_network_rescan_plans(&runtime_store, &network_client).is_empty());
+    finish_network_rescan_plan_reservations(&network_client, &plans);
 }
 
 fn insert_plaintext_network_runtime(runtime_store: &mut DiskRuntimeStore, runtime: DiskRuntime) {
@@ -337,11 +405,12 @@ impl ScriptedGatewayServer {
 }
 
 #[test]
-fn rescan_network_runtimes_reuses_live_opened_session() {
+fn rescan_network_runtimes_skips_live_opened_session() {
     let backend = BackendContext::default();
     let harness = ConnectedSessionHarness::new(31);
     let key = NetworkDiskKey::new(&harness.server_url, "Q1w2E3r4T5y6U7i8");
     let opened_session = OpenedNetworkDiskSession {
+        logical_session_id: network_core::client::LogicalSessionId::new(31),
         key: key.clone(),
         session: harness.session(31),
         metadata: sample_metadata(),
@@ -361,14 +430,18 @@ fn rescan_network_runtimes_reuses_live_opened_session() {
             harness.server_url.clone(),
             "Q1w2E3r4T5y6U7i8".to_string(),
             "claim-4".to_string(),
-            1,
+            4096,
             false,
             false,
             false,
             0,
-            true,
+            false,
         ),
     );
+    runtime_store
+        .find_runtime_mut("disk-1")
+        .expect("runtime should exist")
+        .set_network_unmounted(4096, false);
 
     rescan_network_runtimes(&backend, &mut runtime_store, &network_client_mutex);
 
@@ -389,11 +462,12 @@ fn rescan_network_runtimes_reuses_live_opened_session() {
 }
 
 #[test]
-fn rescan_network_runtimes_keeps_mounted_runtime_mounted_when_session_is_live() {
+fn rescan_network_runtimes_skips_consistent_mounted_runtime_when_session_is_live() {
     let backend = BackendContext::default();
     let harness = ConnectedSessionHarness::new(32);
     let key = NetworkDiskKey::new(&harness.server_url, "Q1w2E3r4T5y6U7i8");
     let opened_session = OpenedNetworkDiskSession {
+        logical_session_id: network_core::client::LogicalSessionId::new(32),
         key: key.clone(),
         session: harness.session(32),
         metadata: sample_metadata(),
@@ -411,12 +485,12 @@ fn rescan_network_runtimes_keeps_mounted_runtime_mounted_when_session_is_live() 
         harness.server_url.clone(),
         "Q1w2E3r4T5y6U7i8".to_string(),
         "claim-5".to_string(),
-        1,
+        4096,
         false,
         false,
         false,
         0,
-        true,
+        false,
     );
     runtime.set_mounted(7);
     insert_plaintext_network_runtime(&mut runtime_store, runtime);
@@ -470,6 +544,7 @@ fn rescan_network_runtimes_reopens_stale_mounted_runtime_as_unmounted() {
     let key = NetworkDiskKey::new(&server.server_url, "A1b2C3d4E5f6G7h8");
     let mut network_client = NetworkClientState::default();
     network_client.insert_opened_session(OpenedNetworkDiskSession {
+        logical_session_id: network_core::client::LogicalSessionId::new(41),
         key: key.clone(),
         session: stale_session,
         metadata: sample_metadata(),
@@ -717,7 +792,7 @@ fn rescan_network_runtimes_keeps_smallest_ro_local_disk_id_for_backend_conflict(
 }
 
 #[test]
-fn resolve_network_rescan_plan_updates_emits_progress_then_finished() {
+fn resolve_network_rescan_plan_returns_one_authoritative_endpoint_result() {
     let server = ScriptedGatewayServer::new(vec![
         ScriptedDisk {
             disk_id: "A1b2C3d4E5f6G7h8".to_string(),
@@ -780,34 +855,201 @@ fn resolve_network_rescan_plan_updates_emits_progress_then_finished() {
         ),
     );
 
-    let plans = collect_network_rescan_plans(&runtime_store);
+    let plans = collect_network_rescan_plans(&runtime_store, &network_client_mutex);
     assert_eq!(plans.len(), 1);
 
-    let updates = resolve_network_rescan_plan_updates(&network_client_mutex, &plans[0]);
-    assert_eq!(updates.len(), 2);
+    let resolution = resolve_network_rescan_plan(&network_client_mutex, &plans[0]);
+    assert_eq!(resolution.actions.len(), 2);
+    assert_eq!(resolution.actions[0].task.local_disk_id, "disk-1");
+    assert_eq!(resolution.actions[1].task.local_disk_id, "disk-2");
 
-    match &updates[0] {
-        NetworkRescanPlanUpdate::Progress(resolution) => {
-            assert_eq!(resolution.server_url, server.server_url);
-            assert_eq!(resolution.actions.len(), 1);
-            assert_eq!(resolution.actions[0].task.local_disk_id, "disk-1");
-        }
-        NetworkRescanPlanUpdate::Finished(_) => {
-            panic!("first update should be progress");
-        }
-    }
-
-    match &updates[1] {
-        NetworkRescanPlanUpdate::Finished(resolution) => {
-            assert_eq!(resolution.server_url, server.server_url);
-            assert_eq!(resolution.actions.len(), 2);
-            assert_eq!(resolution.actions[0].task.local_disk_id, "disk-1");
-            assert_eq!(resolution.actions[1].task.local_disk_id, "disk-2");
-        }
-        NetworkRescanPlanUpdate::Progress(_) => {
-            panic!("last update should be finished");
-        }
-    }
-
+    finish_network_rescan_plan_reservations(&network_client_mutex, &plans);
     server.shutdown();
+}
+
+#[test]
+fn late_rescan_result_does_not_recreate_a_deleted_disk_session() {
+    let server_url = "zydn://127.0.0.1:9021";
+    let key = NetworkDiskKey::new(server_url, "A1b2C3d4E5f6G7h8");
+    let connection = stage_connection(server_url, 51);
+    let session = DiskSession::new(connection, 51, default_runtime_config_handle())
+        .expect("session should build");
+    let resolution = NetworkRescanServerResolution {
+        actions: vec![NetworkResolvedAction {
+            task: NetworkRescanTask {
+                local_disk_id: "disk-1".to_string(),
+                server_url: server_url.to_string(),
+                remote_disk_id: "A1b2C3d4E5f6G7h8".to_string(),
+                auth_material: "claim".to_string(),
+                compression_enabled: false,
+                was_mounted: false,
+            },
+            result: NetworkRescanCommitResult::SetUnmounted {
+                metadata: sample_metadata(),
+                session_to_insert: Some(OpenedNetworkDiskSession {
+                    logical_session_id: network_core::client::LogicalSessionId::new(51),
+                    key: key.clone(),
+                    session,
+                    metadata: sample_metadata(),
+                }),
+            },
+            sessions_to_cleanup: Vec::new(),
+        }],
+    };
+    let network_client_mutex = Mutex::new(NetworkClientState::default());
+
+    finalize_network_rescan_resolution_sessions(
+        &DiskRuntimeStore::default(),
+        &network_client_mutex,
+        resolution,
+    );
+
+    let network_client = network_client_mutex
+        .lock()
+        .expect("network client mutex should not be poisoned");
+    assert!(network_client.opened_session(&key).is_none());
+}
+
+#[test]
+fn late_rescan_result_does_not_recreate_a_session_after_shutdown() {
+    let server_url = "zydn://127.0.0.1:9023";
+    let remote_disk_id = "A1b2C3d4E5f6G7h8";
+    let key = NetworkDiskKey::new(server_url, remote_disk_id);
+    let session = DiskSession::new(
+        stage_connection(server_url, 71),
+        71,
+        default_runtime_config_handle(),
+    )
+    .expect("session should build");
+    let resolution = NetworkRescanServerResolution {
+        actions: vec![NetworkResolvedAction {
+            task: NetworkRescanTask {
+                local_disk_id: "disk-1".to_string(),
+                server_url: server_url.to_string(),
+                remote_disk_id: remote_disk_id.to_string(),
+                auth_material: "claim".to_string(),
+                compression_enabled: false,
+                was_mounted: false,
+            },
+            result: NetworkRescanCommitResult::SetUnmounted {
+                metadata: sample_metadata(),
+                session_to_insert: Some(OpenedNetworkDiskSession {
+                    logical_session_id: network_core::client::LogicalSessionId::new(71),
+                    key: key.clone(),
+                    session,
+                    metadata: sample_metadata(),
+                }),
+            },
+            sessions_to_cleanup: Vec::new(),
+        }],
+    };
+    let mut runtime_store = DiskRuntimeStore::default();
+    runtime_store.insert_runtime(DiskRuntime::new_network(
+        "disk-1".to_string(),
+        "network-disk".to_string(),
+        false,
+        server_url.to_string(),
+        remote_disk_id.to_string(),
+        "claim".to_string(),
+        4096,
+        false,
+        false,
+        false,
+        0,
+        false,
+    ));
+    let mut network_client = NetworkClientState::default();
+    assert!(network_client.reserve_rescan_endpoint(server_url, std::slice::from_ref(&key)));
+    let shutdown = network_client.shutdown();
+    shutdown.execute();
+    let network_client_mutex = Mutex::new(network_client);
+
+    finalize_network_rescan_resolution_sessions(&runtime_store, &network_client_mutex, resolution);
+
+    let network_client = network_client_mutex
+        .lock()
+        .expect("network client mutex should not be poisoned");
+    assert!(network_client.opened_session(&key).is_none());
+    assert!(!network_client.is_reconnecting_for_disk(server_url, remote_disk_id));
+}
+
+#[test]
+fn late_rescan_cleanup_does_not_remove_a_newer_logical_session() {
+    let server_url = "zydn://127.0.0.1:9022";
+    let remote_disk_id = "Z9y8X7w6V5u4T3s2";
+    let key = NetworkDiskKey::new(server_url, remote_disk_id);
+    let old_session = DiskSession::new(
+        stage_connection(server_url, 61),
+        61,
+        default_runtime_config_handle(),
+    )
+    .expect("old session should build");
+    let new_session = DiskSession::new(
+        stage_connection(server_url, 62),
+        62,
+        default_runtime_config_handle(),
+    )
+    .expect("new session should build");
+
+    let mut runtime_store = DiskRuntimeStore::default();
+    runtime_store.insert_runtime(DiskRuntime::new_network(
+        "disk-1".to_string(),
+        "network-disk".to_string(),
+        false,
+        server_url.to_string(),
+        remote_disk_id.to_string(),
+        "claim".to_string(),
+        4096,
+        false,
+        false,
+        false,
+        0,
+        false,
+    ));
+
+    let mut network_client = NetworkClientState::default();
+    network_client.insert_opened_session(OpenedNetworkDiskSession {
+        logical_session_id: network_core::client::LogicalSessionId::new(62),
+        key: key.clone(),
+        session: new_session,
+        metadata: sample_metadata(),
+    });
+    let network_client_mutex = Mutex::new(network_client);
+    let resolution = NetworkRescanServerResolution {
+        actions: vec![NetworkResolvedAction {
+            task: NetworkRescanTask {
+                local_disk_id: "disk-1".to_string(),
+                server_url: server_url.to_string(),
+                remote_disk_id: remote_disk_id.to_string(),
+                auth_material: "claim".to_string(),
+                compression_enabled: false,
+                was_mounted: false,
+            },
+            result: NetworkRescanCommitResult::Invalid {
+                reason: NETWORK_BACKEND_CONFLICT_REASON,
+            },
+            sessions_to_cleanup: vec![PendingSessionCleanup {
+                opened_session: OpenedNetworkDiskSession {
+                    logical_session_id: network_core::client::LogicalSessionId::new(61),
+                    key: key.clone(),
+                    session: old_session,
+                    metadata: sample_metadata(),
+                },
+                remove_from_state: true,
+            }],
+        }],
+    };
+
+    finalize_network_rescan_resolution_sessions(&runtime_store, &network_client_mutex, resolution);
+
+    let network_client = network_client_mutex
+        .lock()
+        .expect("network client mutex should not be poisoned");
+    assert_eq!(
+        network_client
+            .opened_session(&key)
+            .expect("newer session should remain")
+            .logical_session_id,
+        network_core::client::LogicalSessionId::new(62)
+    );
 }

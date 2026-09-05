@@ -22,8 +22,6 @@ pub(super) fn mount_disk(
     state: &ClientState,
     request: MountDiskRequestDto,
 ) -> Result<MountDiskResponse, ApiError> {
-    runtime_rescan::ensure_runtime_rescan_idle(state)?;
-
     let target_id = {
         let mut disk_catalog = state
             .disk_catalog
@@ -44,8 +42,6 @@ pub(super) fn eject_disk(
     state: &ClientState,
     request: EjectDiskRequestDto,
 ) -> Result<(), ApiError> {
-    runtime_rescan::ensure_runtime_rescan_idle(state)?;
-
     let mut disk_catalog = state
         .disk_catalog
         .lock()

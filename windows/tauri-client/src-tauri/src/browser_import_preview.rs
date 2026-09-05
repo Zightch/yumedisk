@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,9 +13,8 @@ use url::Url;
 use crate::api_error::ApiError;
 use crate::backend::persistence_service;
 use crate::commands::window;
-use crate::network::cleanup;
-use crate::network::gateway_ops;
 use crate::network::lock_network_client;
+use crate::network::session_ops;
 use crate::network::uniqueness;
 use crate::state::browser_import_preview::{
     BrowserImportPreviewCleanupPlan, BrowserImportPreviewDismissOutcome,
@@ -215,8 +213,6 @@ pub fn confirm_preview(
     let state = app
         .try_state::<ClientState>()
         .ok_or_else(client_state_missing_error)?;
-    runtime_rescan::ensure_runtime_rescan_idle(&state)?;
-
     let selection = {
         let preview_state = state
             .browser_import_preview
@@ -304,9 +300,8 @@ fn spawn_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepareTask) {
 
 fn run_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepareTask) {
     match prepare_preview_session(&app, &task) {
-        Ok((remote_disk_id, session, metadata)) => {
+        Ok((remote_disk_id, logical_session_id, session, metadata)) => {
             let Some(state) = app.try_state::<ClientState>() else {
-                let _ = session.close();
                 return;
             };
             let outcome = {
@@ -317,15 +312,22 @@ fn run_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepareTask) {
                 preview_state.complete_prepare_success(
                     task.preview_id,
                     remote_disk_id,
+                    logical_session_id,
                     session,
                     metadata,
                 )
             };
 
-            if outcome.store_result == BrowserImportPreviewPrepareStoreResult::Discarded {
-                if let Some(discarded_session) = outcome.discarded_session {
-                    cleanup_prepared_preview_session(&state, &task.server_url, &discarded_session);
-                }
+            if outcome.store_result == BrowserImportPreviewPrepareStoreResult::Discarded
+                && let Some(discarded_session) = outcome.discarded_session
+            {
+                cleanup_prepared_preview_session(
+                    &state,
+                    outcome
+                        .discarded_logical_session_id
+                        .expect("discarded session should retain its logical id"),
+                    &discarded_session,
+                );
             }
 
             if !outcome.update.snapshot.entries.is_empty()
@@ -355,7 +357,15 @@ fn run_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepareTask) {
 fn prepare_preview_session(
     app: &AppHandle,
     task: &BrowserImportPreviewPrepareTask,
-) -> Result<(String, DiskSession, SessionMetadata), String> {
+) -> Result<
+    (
+        String,
+        network_core::client::LogicalSessionId,
+        DiskSession,
+        SessionMetadata,
+    ),
+    String,
+> {
     let Some(state) = app.try_state::<ClientState>() else {
         return Err("客户端状态不可用".to_string());
     };
@@ -375,73 +385,51 @@ fn prepare_preview_session(
     let server_url =
         ServerUrl::parse(&task.server_url).map_err(|_| "服务器 URL 无效".to_string())?;
 
-    let connection = gateway_ops::acquire_connection(&state.network_client, &server_url)
-        .map_err(|_| "连接失败".to_string())?;
-    let auth = match gateway_ops::authenticate(
+    let opened = match session_ops::open_session(
         &state.network_client,
-        Arc::clone(&connection),
-        &task.claim_code,
-    ) {
-        Ok(auth) => auth,
-        Err(_) => {
-            cleanup_connection_if_idle(&state, &task.server_url);
-            return Err("认证失败".to_string());
-        }
-    };
-    let remote_disk_id = auth.disk_id().to_string();
-    let session = match gateway_ops::open_session(
-        &state.network_client,
-        Arc::clone(&connection),
-        &auth,
+        server_url,
         &task.claim_code,
         NetworkRuntimeConfig {
             compression_enabled: false,
         },
     ) {
-        Ok(session) => session,
-        Err(_) => {
-            cleanup_connection_if_idle(&state, &task.server_url);
-            return Err("会话打开失败".to_string());
-        }
+        Ok(opened) => opened,
+        Err(_) => return Err("认证或会话打开失败".to_string()),
     };
-    let (session, metadata) = session;
 
-    Ok((remote_disk_id, session, metadata))
+    Ok((
+        opened.disk_id,
+        opened.logical_session_id,
+        opened.session,
+        opened.metadata,
+    ))
 }
 
 fn cleanup_dismissed_preview(state: &ClientState, cleanup: BrowserImportPreviewCleanupPlan) {
     match cleanup {
         BrowserImportPreviewCleanupPlan::None => {}
-        BrowserImportPreviewCleanupPlan::ConnectionOnly { server_url } => {
-            cleanup_connection_if_idle(state, &server_url);
-        }
         BrowserImportPreviewCleanupPlan::Session {
-            server_url,
+            logical_session_id,
             session,
         } => {
-            cleanup_prepared_preview_session(state, &server_url, &session);
+            cleanup_prepared_preview_session(state, logical_session_id, &session);
         }
     }
 }
 
-fn cleanup_prepared_preview_session(state: &ClientState, server_url: &str, session: &DiskSession) {
-    let _ = cleanup::close_session_for_cleanup(session);
-    {
-        let mut network_client = lock_network_client(&state.network_client);
-        network_client.release_connection_after_session_close(server_url);
-        network_client.cleanup_connection_if_idle(server_url);
-    }
-}
-
-fn cleanup_connection_if_idle(state: &ClientState, server_url: &str) {
-    let mut network_client = lock_network_client(&state.network_client);
-    network_client.cleanup_connection_if_idle(server_url);
+fn cleanup_prepared_preview_session(
+    state: &ClientState,
+    logical_session_id: network_core::client::LogicalSessionId,
+    _session: &DiskSession,
+) {
+    session_ops::unregister_session(&state.network_client, logical_session_id);
 }
 
 fn submit_confirmed_preview(
     state: &ClientState,
     selection: &BrowserImportPreviewPreparedSelection,
 ) -> Result<(), ApiError> {
+    ensure_preview_session_confirmable(selection)?;
     let key = NetworkDiskKey::new(
         selection.server_url.clone(),
         selection.remote_disk_id.clone(),
@@ -470,17 +458,28 @@ fn submit_confirmed_preview(
             let _ = runtime_store.remove_runtime(&local_disk_id);
             return Err(error);
         }
-    }
-
-    {
         let mut network_client = lock_network_client(&state.network_client);
         network_client.insert_opened_session(OpenedNetworkDiskSession {
+            logical_session_id: selection.logical_session_id,
             key,
             session: selection.session.clone(),
             metadata: selection.metadata,
         });
     }
 
+    Ok(())
+}
+
+fn ensure_preview_session_confirmable(
+    selection: &BrowserImportPreviewPreparedSelection,
+) -> Result<(), ApiError> {
+    if selection.session.is_closed() {
+        return Err(ApiError::new(
+            "network-session-terminal",
+            "网络盘会话已经失效",
+            Some(selection.remote_disk_id.clone()),
+        ));
+    }
     Ok(())
 }
 
@@ -688,13 +687,20 @@ fn log_protocol_error(error: &ProtocolError) {
 
 #[cfg(test)]
 mod tests {
+    use super::BrowserImportPreviewPreparedSelection;
     use super::ProtocolAction;
+    use super::ensure_preview_session_confirmable;
     use super::parse_protocol_action;
     use super::parse_protocol_uri;
     use super::resolve_entry_preview;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    use network_core::client::DiskSession;
+    use network_core::client::LogicalSessionId;
+    use network_core::client::SessionMetadata;
+    use network_core::test_support::stage_connection;
 
     #[test]
     fn parses_diagnostics_protocol_actions() {
@@ -713,6 +719,34 @@ mod tests {
         let error = parse_protocol_action("yumedisk://diagnostics?action=restart")
             .expect_err("unknown action should fail");
         assert_eq!(error.reason(), "invalid_diagnostics_action");
+    }
+
+    #[test]
+    fn confirm_rejects_a_preview_session_that_became_terminal() {
+        let session = DiskSession::new(
+            stage_connection("zydn://127.0.0.1:9736", 41),
+            41,
+            network_core::config::NetworkRuntimeConfigHandle::default(),
+        )
+        .expect("session should build");
+        session.close().expect("session should close");
+        let selection = BrowserImportPreviewPreparedSelection {
+            display_name: "disk-a".to_string(),
+            server_url: "zydn://127.0.0.1:9736".to_string(),
+            claim_code: "claim".to_string(),
+            remote_disk_id: "A1b2C3d4E5f6G7h8".to_string(),
+            logical_session_id: LogicalSessionId::new(41),
+            session,
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [0; 16],
+            },
+        };
+
+        let error = ensure_preview_session_confirmable(&selection)
+            .expect_err("terminal preview must not be committed");
+        assert_eq!(error.code, "network-session-terminal");
     }
 
     #[test]
