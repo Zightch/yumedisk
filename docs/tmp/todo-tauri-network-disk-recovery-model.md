@@ -1,0 +1,552 @@
+# Tauri 网络盘状态与无效恢复模型 TODO
+
+本 TODO 定义 `tauri-client` 下一阶段的网络盘运行时收束工作。目标是把“磁盘状态”“物理连接”“逻辑会话”和“恢复意图”彻底分层，并删除已经不准确的全局重扫语义。
+
+当前实现和开发执行必须同时遵循：
+
+- [`docs/development/development-principles.md`](../development/development-principles.md)
+- [`docs/development/runtime-structure.md`](../development/runtime-structure.md)
+- [`docs/development/workflow.md`](../development/workflow.md)
+- [`docs/projects/tauri-client/network.md`](../projects/tauri-client/network.md)
+- [`docs/progress/README.md`](../progress/README.md)
+
+上一轮网络重连 TODO、旧矩阵草案和旧人工测试矩阵已经归档到：
+
+`docs/tmp/archive/2026-09-05-network-runtime-model/`
+
+归档文档只用于追溯，不再作为本轮实现和测试依据。
+
+## 1. 目标要求
+
+### 1.1 建立按介质区分的磁盘状态模型
+
+App Session 初始化完成后，磁盘状态必须遵守以下约束：
+
+- 内存盘只允许已挂载和未挂载。
+- 文件盘只允许已挂载和未挂载。
+- 网络盘允许已挂载、未挂载和无效。
+- “重连中”是网络盘卡片上的辅助状态，不是第四种主状态。
+- App Session 初始化前内存盘和文件盘可以有短暂的占位无效状态，但该状态不得作为稳定业务状态保存。
+- 文件盘打开失败只代表本次挂载操作失败，必须保持未挂载，不能写入持久化无效原因。
+- 网络盘的无效状态只用于表达不可恢复会话故障，或尚未成功建立初始会话且后台仍在尝试恢复的状态。
+
+### 1.2 删除过时的全局重扫语义
+
+网络盘已经拥有自动重连能力，内存盘不需要重新发现，文件盘也只需要在挂载时重新打开。因此本轮不再把“重扫”作为三类磁盘通用的恢复动作。
+
+目标行为是：
+
+- 启动时执行一次内部运行时恢复，不对外暴露为重扫。
+- 内存盘由 App Session 直接重建。
+- 文件盘只在挂载动作中尝试打开；失败后用户可以再次挂载。
+- 正常网络盘由 `Auto` session 自动维护。
+- 无效网络盘通过显式的“重试无效网络盘”提交恢复意图。
+- 不扫描、重建或干扰已经在线的正常网络盘。
+
+### 1.3 让无效网络盘可以重新进入自动重连
+
+全局按钮“重试无效网络盘”只负责提交请求：
+
+1. 收集当前所有无效网络盘。
+2. 为这些网络盘设置待恢复意图。
+3. 唤醒后台网络协调器。
+4. 立即向前端返回“操作已提交”。
+
+按钮不能等待连接、认证、open、metadata 或挂载完成，也不能因为后台重试时间较长而阻塞 UI。
+
+后台负责把待恢复的网络盘重新接入 `ReconnectPolicy::Auto` 生命周期。恢复成功后清除无效状态；再次遇到不可恢复错误时清除“重连中”并保留无效状态及最新原因。
+
+### 1.4 正确处理共享 endpoint
+
+同一个 `server_url` 可以被多个逻辑网络盘共享。必须满足：
+
+- 一个 endpoint 只有一个物理连接协调器和一个当前连接推进者。
+- 多个无效网络盘的恢复请求按 endpoint 去重。
+- endpoint 已在线时，只为无效盘重新执行自己的 auth/open/describe，不重建物理连接。
+- endpoint 离线时，一次物理连接恢复可以承载多个逻辑盘的独立 session 恢复。
+- 某个逻辑盘认证失败或 metadata 不一致时，不得影响同 endpoint 下其他正常逻辑盘。
+- UI 不需要展示连接共享关系，连接去重由 `NetworkRuntime` 矩阵层统一完成。
+
+### 1.5 保持添加、导入和测试连接的一次性语义
+
+测试连接、添加草稿和导入预览不属于已经提交的正式网络盘：
+
+- 它们只加入当前一次 connection attempt。
+- 当前 attempt 成功后，前台操作继续执行自己的 auth/open 流程。
+- 当前 attempt 失败后，前台立即显示失败，不继续等待后台后续 attempt。
+- 正式网络盘的后台 Auto 重连不因前台测试失败而停止。
+- 测试成功到点击添加之间如果连接断开，添加失败但领盘码和其他输入内容必须保留。
+- 只有正式添加或导入提交成功后，临时 session 才能转为正式网络盘的 Auto session。
+
+### 1.6 维持挂载和数据面连续性
+
+对已经挂载的正式网络盘：
+
+- 可恢复连接故障期间保留 Backend target、盘符、NetworkMedia 和逻辑 session。
+- 未完成的读写等待 availability gate，不立即返回网络失败。
+- 网络恢复后继续原有读写，并校验文件内容完整性。
+- 只有确认逻辑 session 进入 terminal，才允许清理 target 并将网络盘置为无效。
+- 用户主动拔出、删除、关闭或退出优先于自动重连，不能被迟到的恢复任务复活。
+
+### 1.7 收敛到唯一实现
+
+本轮完成后：
+
+- 不保留旧的全局重扫恢复主路径。
+- 不保留旧的文件盘持久无效分支。
+- 不为 Tauri 重新实现第二套连接池、session 状态机或重连 worker。
+- 不修改协议和服务端，只调整客户端状态归属、恢复意图和任务编排。
+
+## 2. 当前现状
+
+### 2.1 已有的运行时基础
+
+当前 `network-core` 已经具备连接/session 矩阵迁移后的基础能力：
+
+- `NetworkRuntime` 负责 endpoint、物理连接 generation 和逻辑 session 接线。
+- 同一 endpoint 的多个逻辑盘可以复用同一个物理连接推进者。
+- `ReconnectSession` 可以在连接更换后重新执行 auth、open、describe，并替换 binding。
+- 可恢复连接故障期间，已挂载 target 和阻塞中的 I/O 可以保留。
+- Tauri 正式网络盘已经接入自动重连 session。
+- `reconnecting` 已作为卡片辅助字段输出，不是 `DiskRuntimeStatus` 的第四种主状态。
+
+本轮基线提交为当前工作树的 `c25ba30`；后续实现必须在此基础上继续收束，不能恢复已经删除的旧 ConnectionPool 双轨。
+
+### 2.2 当前磁盘状态仍有旧语义残留
+
+当前 Tauri 代码仍存在需要调整的边界：
+
+- `runtime_flow/rescan` 仍把重扫作为网络盘恢复和本地运行时校准的主入口。
+- 文件盘打开失败的路径仍可能调用 `set_file_invalid`，与“失败后保持未挂载”的目标冲突。
+- 通用挂载闸口仍需要区分“网络盘终态无效”和“文件盘本次打开失败”。
+- 启动恢复、网络重连和显式重试之间还没有统一的恢复意图对象。
+- 当前没有正式的 `recovery_requested` 领取、去重和后台唤醒协议。
+
+### 2.3 当前网络故障分层
+
+当前网络层已经可以区分大致两类故障：
+
+- `Transport`、`SessionUnavailable` 等连接级临时故障：进入自动恢复。
+- 协议错误、认证失败、metadata 不一致和明确 session 终止：进入 terminal。
+
+本轮需要补充的是：terminal 网络盘如何由一次用户操作重新建立新的 Auto logical session，以及该操作如何不影响共享 endpoint 上的其他 session。
+
+### 2.4 当前添加和导入边界
+
+当前正式盘和临时草稿/预览都已经通过统一 network runtime 建立连接关系，但草稿和预览不能沿用正式盘的无限自动重连语义。本轮需要明确：
+
+- 草稿/预览只观察一个 attempt。
+- 前台错误有确定终点。
+- 后台正式盘重连继续独立运行。
+- 添加提交成功后再完成 Auto session 所有权接管。
+
+### 2.5 当前验证基础
+
+前一轮本地自动验证基线为：
+
+- `network-core`：118 项测试通过。
+- Tauri Rust：102 项测试通过。
+- `cargo fmt --check`、`cargo check`、`cargo test --no-run`、`pnpm build` 和 release 构建已通过。
+- PVE 自动断线恢复和用户人工冲突矩阵尚未作为本轮新模型的验收证据执行。
+
+以上结果只能证明上一轮矩阵迁移基线，不代表本轮新的“无效网络盘恢复”和“文件盘失败保持未挂载”已经完成。
+
+## 3. 工作内容
+
+工作按以下顺序执行，首项为当前优先动作。
+
+### 3.1 先收紧状态定义和唯一状态源
+
+- 明确 `DiskRuntimeStatus` 在 App Session ready 后的介质约束。
+- 删除或隔离文件盘打开失败写入 `invalid_reason` 的路径。
+- 将文件盘挂载错误定义为本次命令结果或短期错误提示，不改变持久运行态。
+- 明确网络盘 `Invalid`、`reconnecting`、`recovery_requested` 和 session terminal 的关系。
+- 确定无效原因的唯一持有者，避免 UI、DiskRuntime、NetworkClientState 各自维护一份可恢复状态。
+
+### 3.2 将启动恢复从“重扫”中分离
+
+- 保留启动时必要的配置恢复和 session 注册，但去掉“扫描所有磁盘”的命名和职责。
+- 内存盘只执行重建。
+- 文件盘只恢复配置为可挂载对象，不因启动时打不开就永久无效。
+- 网络盘按照持久化配置注册正式 Auto session。
+- 启动恢复完成后逐盘发布状态，不设置全局重扫锁。
+- 删除不再需要的本地盘重扫、网络盘重扫 candidate 和相关旧事件字段。
+
+### 3.3 增加无效网络盘恢复意图
+
+- 在后端增加“请求恢复所有无效网络盘”的唯一入口。
+- 入口短暂获取运行态锁，收集无效网络盘并设置 `recovery_requested`。
+- 请求必须幂等，重复点击不能创建重复 logical session、endpoint worker 或 connection attempt。
+- 设置请求后通过条件变量、事件或等价唤醒机制通知后台协调器。
+- 后台领取请求后清除待领取标记，并将恢复责任转交给 Auto session。
+- shutdown、删除和用户主动关闭发生后，尚未领取的恢复请求必须被丢弃，迟到任务不能复活对象。
+
+### 3.4 实现 endpoint 级去重和 session 级恢复
+
+- 对待恢复网络盘按规范化 endpoint 分组。
+- endpoint 在线时复用当前连接，只为目标逻辑盘重新执行 auth/open/describe。
+- endpoint 离线时由唯一 coordinator 建立替代连接，所有目标逻辑盘共享该连接推进。
+- 对每个逻辑盘独立保存恢复结果、metadata 校验结果和 terminal 原因。
+- 连接级临时失败继续由 Auto coordinator 退避重试。
+- 会话级不可恢复失败只终止对应逻辑盘。
+- 新 logical session 或新 generation 发布前，旧 terminal session 的事件不得覆盖新状态。
+- 恢复成功后按原 `auto_mount` 期望决定保持未挂载或重新挂载；不把恢复连接成功直接等同于已挂载。
+
+### 3.5 收紧添加、导入和测试连接
+
+- 为测试连接、添加草稿和导入预览明确使用 `OneShot` 生命周期。
+- 为当前连接 attempt 提供可等待、可返回结果的一次性句柄。
+- 一次性句柄只能观察它绑定的 attempt，不得跨 attempt 无限等待。
+- endpoint 当前正在 Auto 重连时，一次性操作只加入当前这一轮恢复尝试。
+- 当前 attempt 失败时，前台操作立即结束；后台 Auto session 继续自己的重连循环。
+- 正式添加/导入提交时，完成临时 session 到正式 Auto session 的原子接管或等价唯一流程。
+- 提交失败时保留领盘码、服务器地址和其他用户输入，不留下孤儿 draft/preview session。
+
+### 3.6 调整 Tauri UI 和命令语义
+
+- 将原全局重扫入口改为“重试无效网络盘”。
+- 按钮只在存在无效网络盘时启用。
+- 点击后只提示“操作已提交”，不显示持续等待和全局 loading。
+- 不为每张磁盘卡片增加常驻的物理重连按钮。
+- 卡片继续显示已挂载、未挂载、无效三种主状态，并在适用时显示“重连中”。
+- 已挂载网络盘断线时主状态保持已挂载；未挂载网络盘断线时主状态保持未挂载。
+- 文件盘打开失败后保持未挂载，下一次点击挂载继续执行打开尝试。
+- 无效网络盘恢复成功后及时清除无效和重连中字段，并按配置更新挂载状态。
+
+### 3.7 补测试、正式文档和进度归档
+
+- 删除验证旧重扫行为的失效测试，补充新恢复意图和文件盘状态测试。
+- 同步更新 Tauri 网络正式文档、运行时结构说明和 UI 状态契约。
+- 每完成一组代码边界，按工作流更新当天 progress 并提交稳定内容。
+- 完成本地自动验收后，再进入 PVE 自动联调。
+- PVE 自动联调通过后，重新编写并执行基于新模型的人工冲突矩阵；旧人工矩阵不再复用。
+
+## 4. 实现细节
+
+### 4.1 分层和状态所有权
+
+目标结构如下：
+
+```text
+DiskRuntime / 持久化配置
+  -> 本地盘类型、配置、期望挂载、网络盘无效原因
+
+NetworkRuntime
+  -> endpoint、物理连接、generation、attempt、连接级 Auto 重试
+
+LogicalSession
+  -> 远端盘身份、认证材料、session 阶段、待处理 I/O、session 级终态
+
+Matrix binding
+  -> LogicalSession 与 Endpoint + generation + wire session_id 的临时映射
+
+Recovery coordinator
+  -> recovery_requested 的领取、endpoint 去重、任务唤醒和结果发布
+
+UI
+  -> 只读取统一快照，不自行推导或复制连接/session 状态
+```
+
+固定规则：
+
+- `DiskRuntime` 不持有物理连接和 wire session。
+- endpoint 连接层不决定单块网络盘是否无效。
+- logical session 不自行创建第二个 TCP 连接。
+- UI 不通过“是否在线”字符串猜测重连状态。
+- `recovery_requested` 只能有一个最终持有者和一个后台领取入口。
+
+### 4.2 磁盘状态转换
+
+```text
+App Session 未 ready
+  -> 内存盘/文件盘短暂占位状态
+
+App Session ready
+  -> 内存盘：未挂载 <-> 已挂载
+  -> 文件盘：未挂载 --mount/open 成功--> 已挂载
+                    \--open 失败--------> 未挂载 + 本次错误
+
+网络盘启动
+  -> 无效 + 重连中
+  -> 恢复成功
+       -> 未挂载，或按 auto_mount 进入已挂载
+
+网络盘已挂载
+  -> 已挂载 + 重连中
+  -> 恢复成功 -> 已挂载
+  -> terminal  -> 无效，清理 target
+
+网络盘无效
+  -> 点击“重试无效网络盘”
+  -> 无效 + 重连中
+  -> 成功 -> 未挂载或已挂载
+  -> 不可恢复失败 -> 无效
+```
+
+文件盘的 open 失败不能进入最后一个网络盘专属的 Invalid 分支。
+
+### 4.3 “重试无效网络盘”请求流程
+
+```text
+UI 点击按钮
+  -> 后端收集 Invalid 网络盘
+  -> 设置 recovery_requested
+  -> 唤醒后台 coordinator
+  -> 立即返回 accepted
+
+后台 coordinator
+  -> 领取请求
+  -> 按 endpoint 去重
+  -> endpoint 在线：复用连接
+  -> endpoint 离线：进入/创建 Auto reconnect attempt
+  -> 各 logical session 独立 auth/open/describe
+  -> 发布成功、继续重试或 terminal 结果
+```
+
+收集和标记需要在同一个短临界区完成，但任何连接、认证、open、metadata、挂载或 UI 通知都必须在锁外执行。
+
+### 4.4 自动重连和手动恢复的关系
+
+手动恢复不是另一种连接模式，而是把 terminal 网络盘重新放回正式 Auto 需求集合：
+
+- 已经 Auto 重连的盘不重复登记。
+- 已有在线 endpoint 不重复建立物理连接。
+- 已有同 endpoint 的 Auto attempt 不重复启动 worker。
+- 新恢复任务必须携带 logical session ID、endpoint key 和期望版本。
+- 删除、关闭或配置替换后，旧版本恢复任务必须被拒绝。
+
+手动点击只负责恢复“想要继续存在”的逻辑盘，不代表强制立即成功，也不代表清除所有错误原因。错误原因只有在新 session 成功建立并完成 metadata 校验后才清除。
+
+### 4.5 共享 endpoint 下的独立结果
+
+同 endpoint 下恢复多个无效盘时，连接级和会话级结果必须分开：
+
+```text
+Endpoint E1
+  -> physical attempt A
+     -> Disk A auth/open 成功 -> A 恢复
+     -> Disk B auth 失败       -> B 无效
+     -> Disk C metadata 不符   -> C 无效
+```
+
+如果连接级 attempt 失败，相关正式 Auto session 保持重连中并等待下一次 attempt；如果某个 session 自身失败，不得直接关闭 E1 或修改其他盘的主状态。
+
+### 4.6 添加和导入的提交边界
+
+```text
+测试/导入开始
+  -> 创建 OneShot draft/preview session
+  -> 等待一个明确 attempt
+  -> auth/open/describe
+  -> 前台显示结果
+
+成功并点击提交
+  -> 再次检查 session、配置和唯一性
+  -> 持久化 DiskRuntime
+  -> 接管为正式 Auto session
+  -> 提交成功后清空输入
+
+连接在提交前断开
+  -> 保留输入
+  -> 返回失败原因
+  -> 不自动跟随后续 attempt
+```
+
+提交过程必须有唯一性闸口，不能因为恢复后台同时完成而创建重复网络盘。
+
+### 4.7 关闭、删除和迟到事件
+
+- 用户关闭、拔出、删除和应用退出时，先设置 closing/closed 期望，再唤醒等待中的 I/O 和恢复 worker。
+- 恢复 worker 领取任务前必须检查 logical session、runtime revision 和 shutdown 状态。
+- 旧 connection generation 的 disconnect、response、notice 和 recovery result 只能完成自身资源释放。
+- 关闭后的 session 不得因为 endpoint 后续在线而重新出现。
+- 用户主动删除后，配置、卡片、target 和临时 session 的最终状态由删除流程唯一决定。
+
+### 4.8 诊断和证据
+
+本轮不新增与业务无关的诊断框架。需要验证时，使用现有 network-core/Tauri 快照记录：
+
+- endpoint key、connection generation 和 attempt。
+- logical session ID、session phase 和 binding generation。
+- recovery_requested 的设置、领取和结果。
+- 网络盘主状态、reconnecting、invalid reason 和 target ID。
+- 文件盘 mount/open 的本次错误，不将其写成持久无效状态。
+- 添加/导入的一次性 attempt 起止时间和最终结果。
+
+日志中不得记录领盘码、认证 secret 或业务数据 payload。
+
+## 5. 问题约束
+
+### 5.1 产品和协议约束
+
+- 不修改网络协议帧格式、命令、字段、状态码和服务端恢复逻辑。
+- 不修改 gateway、whole、storer 的 session 清理和认证语义来迁就客户端。
+- 正式网络盘默认使用 Auto，不新增每盘自动重连配置开关。
+- 测试连接、添加草稿和导入预览可以使用 OneShot，但不能因此复制第二套物理连接实现。
+- 没有协议级去重时，不宣称跨连接写入具备通用 exactly-once 语义。
+
+### 5.2 状态和并发约束
+
+- 文件盘打开失败不得设置持久化 Invalid。
+- 内存盘和文件盘在 App Session ready 后不得残留稳定 Invalid。
+- 网络盘 Invalid 与 reconnecting 可以同时存在，但 reconnecting 必须来自真实恢复请求、Auto session 或后台 attempt。
+- 恢复请求必须幂等，endpoint 必须去重，logical session 必须独立裁决。
+- 连接、认证、open、读写和外部通知不能放在全局共享锁内。
+- 不允许通过定时全局扫描代替明确的恢复请求和唤醒事件。
+- 任何后台 worker 都必须有明确停止条件、取消路径和资源收束动作。
+
+### 5.3 用户体验约束
+
+- 全局恢复按钮点击后立即返回“操作已提交”。
+- 不给用户暴露 endpoint 共享拓扑，不在每张卡片放置物理重连按钮。
+- 添加/导入失败不能清空领盘码和用户输入。
+- 文件盘打开失败后用户可以直接再次点击挂载。
+- 已挂载网络盘的临时断线不能让卡片跳成无效。
+- 无效网络盘恢复失败时必须留下可理解的原因，并允许再次提交恢复。
+
+### 5.4 联调和数据安全约束
+
+- 联调严格使用已核对 SHA-256 的当前构建产物，禁止用旧产物替代当前版本。
+- 测试盘必须先确认不是系统盘，禁止未经确认格式化。
+- Linux/PVE 常驻服务使用联调文档规定的交互式终端。
+- 大文件优先使用 `fallocate` 或 `fsutil` 快速分配，不使用 `dd` 做无意义的全盘填充。
+- 读写恢复必须通过文件大小、内容校验或 SHA-256 验证，不能只看 UI 状态。
+
+## 6. 开发原则
+
+本轮严格执行 [`docs/development/development-principles.md`](../development/development-principles.md)，具体落地如下：
+
+### 6.1 极简核心原则
+
+- 先完成“无效网络盘提交恢复意图 -> 后台 Auto 恢复 -> 状态更新”的最小闭环。
+- 不为未来可能的连接管理方式提前增加插件、策略矩阵或多套恢复模式。
+- UI 优先复用现有按钮、卡片状态和 Element Plus 提示能力。
+
+### 6.2 激进更新原则
+
+- 全局重扫语义已经不准确时直接替换，不在旧 rescan 流程外再包一层新按钮。
+- 文件盘旧的持久无效分支直接删除，不保留兼容双轨。
+- 正式网络盘、草稿和预览的策略边界直接收敛到 Auto/OneShot 两种真实语义。
+
+### 6.3 单一真实来源原则
+
+- 网络连接事实只由 `NetworkRuntime` 持有。
+- logical session 事实只由 session 层持有。
+- 磁盘主状态只由 `DiskRuntime` 持有。
+- UI 只消费统一快照，不复制 `reconnecting`、attempt 或 invalid 状态。
+- 恢复请求只保留一个待领取来源和一个后台领取点。
+
+### 6.4 边界闸口原则
+
+- “哪些盘可以恢复”在后端恢复入口统一判断。
+- endpoint 去重、重复点击和 session revision 在唯一闸口处理。
+- 文件盘 open 错误在 mount 命令边界处理，不下沉为持久无效状态。
+- OneShot 前台等待的 attempt 边界在 runtime API 入口固定下来。
+
+### 6.5 结构重构与层次依赖原则
+
+- 将启动恢复、恢复意图、endpoint 协调、session attach 和 UI 命令分为清晰层次。
+- 不让 Tauri workflow 直接操纵 transport 或创建连接 worker。
+- 复杂模块继续按职责拆分目录，优先形成“底层 runtime / 中层协调 / 上层业务编排”的多层结构。
+- 修改所有调用方后删除旧入口、旧桥接和旧状态字段。
+
+### 6.6 删除优先原则
+
+- 优先删除全局 rescan candidate、旧本地盘无效分支和无效的全局 loading 语义。
+- 不通过增加 `RecoveryService` 包装层来掩盖旧 rescan 复杂度。
+- 每增加一个字段或 worker，都必须证明不能由现有唯一状态源直接完成。
+
+### 6.7 测试覆盖原则
+
+- 覆盖文件盘 open 失败后再次挂载、网络盘 terminal 恢复、共享 endpoint 去重、重复点击和迟到事件。
+- 覆盖连接级故障与 session 级故障的不同影响范围。
+- 覆盖添加/导入一次性 attempt 失败后不跟随后续后台重连。
+- 覆盖关闭、删除、shutdown 与恢复任务的竞态。
+- 删除验证旧行为的测试，避免测试继续固化重扫模型。
+
+### 6.8 文档跟随实现原则
+
+- 代码、正式网络文档、状态契约、工作流和 progress 必须描述同一套七板块 TODO 对应的模型。
+- 旧 TODO 和旧矩阵文档只能归档，不能与新口径并列作为现行说明。
+- 每次状态边界变化都同步检查 Tauri、network-core、rust-cli 和联调文档中的旧名称。
+
+## 7. 测试和联调说明
+
+### 7.1 本地 network-core 测试
+
+至少补充以下自动测试：
+
+- 多个无效 logical session 指向同一 endpoint 时只产生一个恢复 attempt。
+- 重复提交恢复请求不会创建重复 coordinator、worker 或 logical session。
+- endpoint 已在线时恢复无效盘不重建在线物理连接。
+- endpoint 离线时一个新 generation 可以独立恢复多个目标 session。
+- 一个 session 认证失败或 metadata 不一致时，其他 session 仍能恢复。
+- 恢复成功后新 session/binding 替换旧 terminal session，旧事件被丢弃。
+- shutdown、删除和配置 revision 变化后，迟到恢复结果不能复活 session。
+- OneShot 只观察绑定的 attempt，不会跨后续 Auto attempt 无限等待。
+
+### 7.2 Tauri Rust 测试
+
+至少覆盖：
+
+- App Session ready 后内存盘只有已挂载/未挂载。
+- 文件盘打开成功进入已挂载。
+- 文件盘打开失败返回具体错误但保持未挂载。
+- 文件盘第一次打开失败后，第二次挂载可以重新尝试。
+- 启动网络盘未连接时显示无效 + 重连中，恢复成功后清除无效。
+- 已挂载网络盘临时断线保持已挂载 + 重连中。
+- 无效网络盘恢复请求只影响无效网络盘，正常盘状态不变。
+- 同 endpoint 的多个无效盘恢复时物理连接只创建一次。
+- 重复点击恢复操作返回 accepted，不产生重复任务。
+- 添加/导入在当前 attempt 失败后保留用户输入，并且后台 Auto 重连继续。
+- 添加提交成功后才完成临时 session 到正式 Auto session 的接管。
+- 关闭、删除和退出期间恢复请求不能复活磁盘。
+
+### 7.3 前端行为验收
+
+- 没有无效网络盘时，“重试无效网络盘”按钮不可用或不显示。
+- 点击按钮后只出现一次“操作已提交”提示，不等待后台恢复完成。
+- 不增加每张卡片的常驻物理重连按钮。
+- 已挂载网络盘断线时卡片主状态不变，右上角显示“重连中”。
+- 文件盘挂载失败后卡片仍显示未挂载，下一次挂载入口仍可用。
+- 网络盘恢复成功后“重连中”和无效状态按统一快照同时收束。
+- 添加/导入失败后领盘码和输入内容仍在。
+
+### 7.4 PVE 自动联调
+
+本地自动测试通过后，按联调文档在正式 PVE Win10 上执行，不使用临时替代主机：
+
+1. 记录当前 commit、`tauri-client.exe` 大小和 SHA-256。
+2. 分发到 PVE 后再次核对大小和 SHA-256，确认没有使用旧产物。
+3. 使用确认过的测试盘和自动挂载配置启动 Tauri。
+4. 验证正常已挂载盘和正常未挂载盘的初始状态。
+5. 制造服务端断线，确认已挂载盘保持 target/盘符，读写等待而不失败。
+6. 恢复服务端，确认原读写继续完成且内容哈希一致。
+7. 通过制造认证、open 或 metadata 终态错误，确认对应网络盘进入无效。
+8. 点击“重试无效网络盘”，确认只提交请求，后台按 endpoint 恢复。
+9. 使用同 endpoint 多盘验证一次物理连接恢复多个逻辑盘，且单盘失败不污染其他盘。
+10. 关闭 Tauri，确认恢复中的连接、I/O、target 和 worker 有界收束。
+
+### 7.5 添加、导入和恢复冲突联调
+
+在自动联调通过后，重新建立符合新模型的人工矩阵，至少包含：
+
+- 无效网络盘恢复 + 添加同 endpoint 新盘。
+- 无效网络盘恢复 + 导入同 endpoint 新盘。
+- 无效网络盘恢复 + 添加重复远端盘。
+- 无效网络盘恢复 + 导入重复远端盘。
+- 一个 endpoint 下多个无效盘同时恢复，其中一个认证失败。
+- 一个 endpoint 恢复期间对另一个 endpoint 添加或导入。
+- 测试连接成功后断线，再点击添加，确认输入保留。
+- 文件盘打开失败后不退出 Tauri，修复路径/占用问题后再次挂载。
+
+每个用例记录：
+
+- 主状态和“重连中”辅助状态。
+- local disk ID、remote disk ID、logical session ID、generation 和 target ID。
+- endpoint 物理连接数量。
+- 操作提交、attempt 失败/成功和最终 UI 状态时间。
+- 文件读写结果和 SHA-256。
+- 失败后是否可以立即重复操作，是否存在残留任务或旧卡片复活。
+
+本 TODO 在本地代码和自动测试完成后，再进入 PVE 自动联调；在真实联调证据完成前，不把网络盘恢复模型标记为最终完成。
