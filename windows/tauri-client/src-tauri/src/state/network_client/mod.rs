@@ -3,8 +3,6 @@ mod opened_sessions;
 mod pending_events;
 
 use network_core::client::DiskSession;
-use network_core::client::EndpointKey;
-use network_core::client::EndpointPhase;
 use network_core::client::LogicalSessionId;
 use network_core::client::NetworkClientError;
 use network_core::client::NetworkRuntime;
@@ -12,7 +10,6 @@ use network_core::client::SessionMetadata;
 use network_core::client::SessionPhase;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashSet;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -20,7 +17,7 @@ use self::drafts::DraftStore;
 use self::opened_sessions::OpenedSessionTable;
 use self::pending_events::PendingNetworkSignals;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NetworkDiskKey {
     pub server_url: String,
     pub remote_disk_id: String,
@@ -54,6 +51,12 @@ pub struct OpenedNetworkDiskSession {
     pub metadata: SessionMetadata,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkRecoveryRequest {
+    pub key: NetworkDiskKey,
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct NetworkDraftItem {
     pub logical_session_id: LogicalSessionId,
@@ -69,6 +72,8 @@ pub struct NetworkCreateDraft {
     pub draft_id: String,
     pub server_url: String,
     pub items: BTreeMap<String, NetworkDraftItem>,
+    revision: u64,
+    submitting_revision: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -77,8 +82,9 @@ pub struct NetworkClientState {
     opened_sessions: OpenedSessionTable,
     drafts: DraftStore,
     pending_signals: PendingNetworkSignals,
-    pending_rescan_keys: HashSet<NetworkDiskKey>,
+    pending_recoveries: BTreeMap<NetworkDiskKey, u64>,
     next_logical_session_id: u64,
+    next_recovery_revision: u64,
     shutdown_started: bool,
 }
 
@@ -103,8 +109,9 @@ impl Default for NetworkClientState {
             opened_sessions: OpenedSessionTable::default(),
             drafts: DraftStore::default(),
             pending_signals,
-            pending_rescan_keys: HashSet::new(),
+            pending_recoveries: BTreeMap::new(),
             next_logical_session_id: 1,
+            next_recovery_revision: 1,
             shutdown_started: false,
         }
     }
@@ -159,46 +166,68 @@ impl NetworkClientState {
 
     pub fn is_reconnecting_for_disk(&self, server_url: &str, remote_disk_id: &str) -> bool {
         let key = NetworkDiskKey::new(server_url, remote_disk_id);
-        if let Some(opened) = self.opened_sessions.get(&key)
-            && self.logical_session_is_reconnecting(opened.logical_session_id)
-        {
-            return true;
-        }
-        if self.opened_sessions.get(&key).is_none() && self.pending_rescan_keys.contains(&key) {
-            return true;
-        }
-        false
+        self.pending_recoveries.contains_key(&key)
+            || self.opened_sessions.get(&key).is_some_and(|opened| {
+                self.logical_session_is_reconnecting(opened.logical_session_id)
+            })
     }
 
-    pub fn reserve_rescan_endpoint(&mut self, server_url: &str, keys: &[NetworkDiskKey]) -> bool {
-        if self.shutdown_started || keys.is_empty() {
-            return false;
+    pub fn request_recovery(&mut self, keys: impl IntoIterator<Item = NetworkDiskKey>) -> usize {
+        if self.shutdown_started {
+            return 0;
         }
-        if self
-            .pending_rescan_keys
+
+        let mut inserted = 0;
+        for key in keys {
+            if self.pending_recoveries.contains_key(&key) {
+                continue;
+            }
+            let revision = self.next_recovery_revision;
+            self.next_recovery_revision = self.next_recovery_revision.saturating_add(1).max(1);
+            self.pending_recoveries.insert(key, revision);
+            inserted += 1;
+        }
+        inserted
+    }
+
+    pub fn pending_recoveries(&self) -> Vec<NetworkRecoveryRequest> {
+        self.pending_recoveries
             .iter()
-            .any(|key| key.server_url == server_url)
+            .map(|(key, revision)| NetworkRecoveryRequest {
+                key: key.clone(),
+                revision: *revision,
+            })
+            .collect()
+    }
+
+    pub fn finish_recovery(&mut self, request: &NetworkRecoveryRequest) -> bool {
+        let is_current = self
+            .pending_recoveries
+            .get(&request.key)
+            .is_some_and(|revision| *revision == request.revision);
+        is_current && self.pending_recoveries.remove(&request.key).is_some()
+    }
+
+    pub fn cancel_recovery(&mut self, key: &NetworkDiskKey) -> bool {
+        self.pending_recoveries.remove(key).is_some()
+    }
+
+    pub fn insert_recovered_session_if_requested(
+        &mut self,
+        request: &NetworkRecoveryRequest,
+        session: OpenedNetworkDiskSession,
+    ) -> bool {
+        if self.shutdown_started
+            || self
+                .pending_recoveries
+                .get(&request.key)
+                .is_none_or(|revision| *revision != request.revision)
+            || self.opened_sessions.get(&request.key).is_some()
         {
             return false;
         }
-        if self.opened_sessions.entries().any(|(key, opened)| {
-            key.server_url == server_url
-                && (opened.session.is_reconnecting()
-                    || opened.session.try_ensure_usable().is_ok()
-                    || (opened.session.runtime().is_some() && !opened.session.is_terminal()))
-        }) {
-            return false;
-        }
-        if !self.endpoint_is_offline(server_url) {
-            return false;
-        }
-
-        self.pending_rescan_keys.extend(keys.iter().cloned());
+        self.opened_sessions.insert(session);
         true
-    }
-
-    pub fn finish_rescan_key(&mut self, key: &NetworkDiskKey) {
-        self.pending_rescan_keys.remove(key);
     }
 
     pub fn reconnecting_disk_keys(&self) -> BTreeSet<(String, String)> {
@@ -209,9 +238,9 @@ impl NetworkClientState {
             .map(|(key, _)| (key.server_url.clone(), key.remote_disk_id.clone()))
             .collect::<BTreeSet<_>>();
         keys.extend(
-            self.pending_rescan_keys
+            self.pending_recoveries
                 .iter()
-                .map(|key| (key.server_url.clone(), key.remote_disk_id.clone())),
+                .map(|(key, _)| (key.server_url.clone(), key.remote_disk_id.clone())),
         );
         keys
     }
@@ -279,12 +308,13 @@ impl NetworkClientState {
         self.shutdown_started = true;
         self.opened_sessions = OpenedSessionTable::default();
         self.drafts = DraftStore::default();
-        self.pending_rescan_keys.clear();
+        self.pending_recoveries.clear();
         NetworkClientShutdown {
             runtime: self.runtime.clone(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn shutdown_started(&self) -> bool {
         self.shutdown_started
     }
@@ -304,15 +334,6 @@ impl NetworkClientState {
             })
     }
 
-    fn endpoint_is_offline(&self, server_url: &str) -> bool {
-        let Ok(server_url) = network_core::config::ServerUrl::parse(server_url) else {
-            return true;
-        };
-        self.runtime
-            .endpoint_snapshot(&EndpointKey::new(&server_url))
-            .is_none_or(|endpoint| endpoint.phase == EndpointPhase::Offline)
-    }
-
     #[cfg(test)]
     pub(crate) fn push_test_event(&self, event: NetworkClientEvent) {
         self.pending_signals.push_event(event);
@@ -325,15 +346,48 @@ impl NetworkCreateDraft {
             draft_id,
             server_url,
             items: BTreeMap::new(),
+            revision: 1,
+            submitting_revision: None,
         }
     }
 
     pub fn insert_item(&mut self, item: NetworkDraftItem) {
         self.items.insert(item.key.remote_disk_id.clone(), item);
+        self.revision = self.revision.saturating_add(1).max(1);
     }
 
     pub fn remove_item(&mut self, remote_disk_id: &str) -> Option<NetworkDraftItem> {
-        self.items.remove(remote_disk_id)
+        let removed = self.items.remove(remote_disk_id);
+        if removed.is_some() {
+            self.revision = self.revision.saturating_add(1).max(1);
+        }
+        removed
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn is_submitting(&self) -> bool {
+        self.submitting_revision.is_some()
+    }
+
+    pub fn begin_submission(&mut self, expected_revision: u64) -> bool {
+        if self.revision != expected_revision || self.submitting_revision.is_some() {
+            return false;
+        }
+        self.submitting_revision = Some(expected_revision);
+        true
+    }
+
+    pub fn submission_is_current(&self, expected_revision: u64) -> bool {
+        self.revision == expected_revision && self.submitting_revision == Some(expected_revision)
+    }
+
+    pub fn cancel_submission(&mut self, expected_revision: u64) {
+        if self.submitting_revision == Some(expected_revision) {
+            self.submitting_revision = None;
+        }
     }
 }
 
@@ -351,6 +405,26 @@ mod tests {
     use super::NetworkDiskKey;
     use super::NetworkDraftItem;
     use super::OpenedNetworkDiskSession;
+
+    fn opened_session(key: NetworkDiskKey, logical_session_id: u64) -> OpenedNetworkDiskSession {
+        let connection = stage_connection(&key.server_url, logical_session_id);
+        let session = DiskSession::new(
+            Arc::clone(&connection),
+            logical_session_id,
+            network_core::config::NetworkRuntimeConfigHandle::default(),
+        )
+        .expect("opened session should build");
+        OpenedNetworkDiskSession {
+            logical_session_id: LogicalSessionId::new(logical_session_id),
+            key,
+            session,
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [0; 16],
+            },
+        }
+    }
 
     #[test]
     fn media_invalidations_drain_once_and_deduplicate() {
@@ -371,16 +445,12 @@ mod tests {
     }
 
     #[test]
-    fn pending_rescan_endpoint_is_unique_and_drives_the_reconnecting_badge() {
+    fn pending_recovery_is_idempotent_and_drives_the_connecting_badge() {
         let mut network_client = NetworkClientState::default();
         let key = NetworkDiskKey::new("zydn://127.0.0.1:9103", "A1b2C3d4E5f6G7h8");
 
-        assert!(
-            network_client.reserve_rescan_endpoint(&key.server_url, std::slice::from_ref(&key))
-        );
-        assert!(
-            !network_client.reserve_rescan_endpoint(&key.server_url, std::slice::from_ref(&key))
-        );
+        assert_eq!(network_client.request_recovery([key.clone()]), 1);
+        assert_eq!(network_client.request_recovery([key.clone()]), 0);
         assert!(network_client.is_reconnecting_for_disk(&key.server_url, &key.remote_disk_id,));
         assert!(
             network_client
@@ -388,26 +458,109 @@ mod tests {
                 .contains(&(key.server_url.clone(), key.remote_disk_id.clone()))
         );
 
-        network_client.finish_rescan_key(&key);
+        let request = network_client
+            .pending_recoveries()
+            .into_iter()
+            .next()
+            .expect("recovery should be pending");
+        assert!(network_client.finish_recovery(&request));
         assert!(!network_client.is_reconnecting_for_disk(&key.server_url, &key.remote_disk_id,));
         assert!(network_client.reconnecting_disk_keys().is_empty());
     }
 
     #[test]
-    fn rescan_skips_an_online_endpoint() {
+    fn pending_recovery_drives_the_connecting_badge_alongside_a_terminal_session() {
+        let mut network_client = NetworkClientState::default();
+        let key = NetworkDiskKey::new("zydn://127.0.0.1:9108", "A1b2C3d4E5f6G7h8");
+        let session = opened_session(key.clone(), 82);
+        session.session.close().expect("session should close");
+        network_client.insert_opened_session(session);
+
+        assert_eq!(network_client.request_recovery([key.clone()]), 1);
+        assert!(network_client.is_reconnecting_for_disk(&key.server_url, &key.remote_disk_id));
+    }
+
+    #[test]
+    fn draft_submission_revision_is_exclusive_and_cancelable() {
+        let mut draft =
+            NetworkCreateDraft::new("draft-1".to_string(), "zydn://127.0.0.1:9109".to_string());
+        let revision = draft.revision();
+
+        assert!(draft.begin_submission(revision));
+        assert!(draft.is_submitting());
+        assert!(!draft.begin_submission(revision));
+
+        draft.cancel_submission(revision);
+        assert!(!draft.is_submitting());
+    }
+
+    #[test]
+    fn recovery_request_deduplicates_keys() {
         let mut network_client = NetworkClientState::default();
         let key = NetworkDiskKey::new("zydn://127.0.0.1:9104", "A1b2C3d4E5f6G7h8");
-        let server_url = network_core::config::ServerUrl::parse(&key.server_url)
-            .expect("server url should parse");
-        network_client.runtime().mark_online(
-            &network_core::client::EndpointKey::new(&server_url),
-            network_core::client::ConnectionGeneration::new(1),
+        assert_eq!(
+            network_client.request_recovery([key.clone(), key.clone()]),
+            1
         );
+        assert_eq!(
+            network_client
+                .pending_recoveries()
+                .into_iter()
+                .map(|request| request.key)
+                .collect::<Vec<_>>(),
+            vec![key]
+        );
+    }
+
+    #[test]
+    fn stale_recovery_revision_cannot_finish_a_new_request() {
+        let mut network_client = NetworkClientState::default();
+        let key = NetworkDiskKey::new("zydn://127.0.0.1:9106", "A1b2C3d4E5f6G7h8");
+        assert_eq!(network_client.request_recovery([key.clone()]), 1);
+        let stale = network_client.pending_recoveries()[0].clone();
+        assert!(network_client.cancel_recovery(&key));
+        assert_eq!(network_client.request_recovery([key.clone()]), 1);
+
+        assert!(!network_client.finish_recovery(&stale));
+        let current = network_client.pending_recoveries();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].key, key);
+        assert_ne!(current[0].revision, stale.revision);
+    }
+
+    #[test]
+    fn stale_recovery_revision_cannot_insert_a_session() {
+        let mut network_client = NetworkClientState::default();
+        let key = NetworkDiskKey::new("zydn://127.0.0.1:9107", "A1b2C3d4E5f6G7h8");
+        assert_eq!(network_client.request_recovery([key.clone()]), 1);
+        let stale = network_client.pending_recoveries()[0].clone();
+        assert!(network_client.cancel_recovery(&key));
+        assert_eq!(network_client.request_recovery([key.clone()]), 1);
 
         assert!(
-            !network_client.reserve_rescan_endpoint(&key.server_url, std::slice::from_ref(&key))
+            !network_client
+                .insert_recovered_session_if_requested(&stale, opened_session(key.clone(), 81),)
         );
-        assert!(network_client.reconnecting_disk_keys().is_empty());
+        assert!(network_client.opened_session(&key).is_none());
+        assert_eq!(network_client.pending_recoveries().len(), 1);
+    }
+
+    #[test]
+    fn shutdown_drops_pending_recovery_and_rejects_new_requests() {
+        let mut network_client = NetworkClientState::default();
+        let key = NetworkDiskKey::new("zydn://127.0.0.1:9105", "A1b2C3d4E5f6G7h8");
+        assert_eq!(network_client.request_recovery([key]), 1);
+
+        network_client.shutdown().execute();
+
+        assert!(network_client.pending_recoveries().is_empty());
+        assert_eq!(
+            network_client.request_recovery([NetworkDiskKey::new(
+                "zydn://127.0.0.1:9105",
+                "A1b2C3d4E5f6G7h8",
+            )]),
+            0
+        );
     }
 
     #[test]

@@ -27,11 +27,18 @@ pub fn acquire_endpoint(
     network_client_mutex: &Mutex<NetworkClientState>,
     server_url: &ServerUrl,
 ) -> Result<(), NetworkClientError> {
+    acquire_endpoint_lease(network_client_mutex, server_url).map(|_| ())
+}
+
+pub fn acquire_endpoint_lease(
+    network_client_mutex: &Mutex<NetworkClientState>,
+    server_url: &ServerUrl,
+) -> Result<network_core::client::AcquiredEndpoint, NetworkClientError> {
     let runtime = {
         let network_client = lock_network_client(network_client_mutex);
         network_client.runtime()
     };
-    runtime.acquire_with_setup(server_url, |_| {}).map(|_| ())
+    runtime.acquire_with_setup(server_url, |_| {})
 }
 
 pub fn release_endpoint_if_idle(
@@ -94,7 +101,11 @@ fn open_session_with_mode(
         logical_session_id,
         server_url,
         credentials,
-        reconnect: ReconnectPolicy::Auto,
+        reconnect: if one_shot {
+            ReconnectPolicy::Disabled
+        } else {
+            ReconnectPolicy::Auto
+        },
         runtime_config: NetworkRuntimeConfigHandle::new(runtime_config),
     };
     if one_shot {

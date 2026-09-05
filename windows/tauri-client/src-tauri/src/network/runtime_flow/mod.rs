@@ -1,5 +1,3 @@
-mod rescan;
-
 use std::sync::Mutex;
 
 use backend_rust::BackendContext;
@@ -20,14 +18,6 @@ use super::cleanup;
 use super::lock_network_client;
 use super::session_ops;
 use super::validation;
-
-pub(crate) use rescan::NetworkRescanServerPlan;
-pub(crate) use rescan::NetworkRescanServerResolution;
-pub(crate) use rescan::collect_network_rescan_plans;
-pub(crate) use rescan::commit_runtime_rescan_resolution_runtime_only;
-pub(crate) use rescan::finalize_network_rescan_resolution_sessions;
-pub(crate) use rescan::finish_network_rescan_plan_reservations;
-pub(crate) use rescan::resolve_network_rescan_plan;
 
 pub fn mount_network_disk(
     backend: &BackendContext,
@@ -225,6 +215,7 @@ pub fn prepare_deleted_network_runtime(
 
     if let Some((server_url, remote_disk_id)) = removed_runtime.runtime.network_key() {
         let key = NetworkDiskKey::new(server_url, remote_disk_id);
+        lock_network_client(network_client_mutex).cancel_recovery(&key);
         let _ = cleanup::close_opened_session_for_cleanup(network_client_mutex, &key);
     }
 
@@ -487,6 +478,7 @@ mod tests {
 
         let mut network_client = NetworkClientState::default();
         network_client.insert_opened_session(opened_session);
+        assert_eq!(network_client.request_recovery([key.clone()]), 1);
         let network_client_mutex = Mutex::new(network_client);
 
         let mut runtime_store = DiskRuntimeStore::default();
@@ -525,6 +517,7 @@ mod tests {
             .lock()
             .expect("network client mutex should not be poisoned");
         assert!(network_client.opened_session(&key).is_none());
+        assert!(network_client.pending_recoveries().is_empty());
     }
 
     #[test]

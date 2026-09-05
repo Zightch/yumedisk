@@ -1,11 +1,13 @@
 use serde::Deserialize;
 use serde::Serialize;
+use tauri::AppHandle;
 use tauri::State;
 
 use crate::api_error::ApiError;
 use crate::network::draft_flow;
 use crate::state::client_state::ClientState;
 use crate::workflow::network_draft;
+use crate::workflow::network_recovery;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,6 +66,14 @@ pub struct NetworkDraftSnapshotDto {
     pub items: Vec<NetworkDraftItemDto>,
 }
 
+#[tauri::command]
+pub fn retry_invalid_network_disks(
+    app: AppHandle,
+    state: State<'_, ClientState>,
+) -> network_recovery::RetryInvalidNetworkDisksResponse {
+    network_recovery::request_retry_invalid_network_disks(&app, &state)
+}
+
 fn map_network_draft_snapshot(
     snapshot: draft_flow::NetworkCreateDraftSnapshot,
 ) -> NetworkDraftSnapshotDto {
@@ -86,17 +96,25 @@ fn map_network_draft_snapshot(
 
 #[tauri::command]
 pub fn test_network_connection(
+    app: AppHandle,
     state: State<'_, ClientState>,
     request: TestNetworkConnectionRequestDto,
 ) -> Result<(), ApiError> {
+    let server_url = crate::network::validation::validate_server_url(&request.server_url)?;
+    state.start_network_recovery_worker(app);
+    network_recovery::request_invalid_network_disks_for_endpoint(&state, server_url.as_str());
     draft_flow::test_connection(&state.network_client, &request.server_url)
 }
 
 #[tauri::command]
 pub fn create_network_draft(
+    app: AppHandle,
     state: State<'_, ClientState>,
     request: CreateNetworkDraftRequestDto,
 ) -> Result<NetworkDraftSnapshotDto, ApiError> {
+    let server_url = crate::network::validation::validate_server_url(&request.server_url)?;
+    state.start_network_recovery_worker(app);
+    network_recovery::request_invalid_network_disks_for_endpoint(&state, server_url.as_str());
     draft_flow::create_network_draft(
         &state.network_client,
         draft_flow::CreateNetworkDraftRequest {
@@ -142,14 +160,8 @@ pub fn submit_network_draft(
     state: State<'_, ClientState>,
     request: SubmitNetworkDraftRequestDto,
 ) -> Result<(), ApiError> {
-    let mut disk_catalog = state
-        .disk_catalog
-        .lock()
-        .expect("disk catalog mutex should not be poisoned");
     network_draft::submit_network_draft(
-        &state.backend,
-        disk_catalog.runtime_store_mut(),
-        &state.network_client,
+        &state,
         draft_flow::SubmitNetworkDraftRequest {
             draft_id: request.draft_id,
         },

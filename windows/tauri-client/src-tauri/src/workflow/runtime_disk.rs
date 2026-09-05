@@ -43,15 +43,6 @@ pub fn query_home_disk_list_without_sync(
     snapshot
 }
 
-pub fn rescan_local_runtime_disks(
-    backend: &BackendContext,
-    runtime_store: &mut DiskRuntimeStore,
-    network_client_mutex: &Mutex<NetworkClientState>,
-) {
-    network_runtime::sync_runtime_state(backend, runtime_store, network_client_mutex);
-    disk_service::rescan_local_runtime_disks(backend, runtime_store);
-}
-
 pub fn mount_disk(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,

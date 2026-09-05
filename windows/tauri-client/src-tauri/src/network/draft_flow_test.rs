@@ -2,6 +2,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::net::TcpListener;
+use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,8 +41,11 @@ use super::PreparedNetworkDraftItem;
 use super::SubmitNetworkDraftRequest;
 use super::add_network_draft_item;
 use super::commit_prepared_network_draft_item;
+use super::commit_prepared_network_draft_submission;
 use super::create_network_draft;
 use super::dispose_network_draft;
+use super::prepare_network_draft_submission;
+use super::validate_network_draft_submission;
 use crate::state::client_config;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStatus;
@@ -50,9 +54,10 @@ use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkCreateDraft;
 use crate::state::network_client::NetworkDiskKey;
 use crate::state::network_client::NetworkDraftItem;
-use crate::workflow::network_draft as network_draft_workflow;
 
 static TEST_HOME_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const TEST_CLAIM_CODE: &str =
+    "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab";
 
 struct TestHomeGuard {
     previous_userprofile: Option<OsString>,
@@ -65,6 +70,17 @@ struct ConnectedSessionHarness {
     connection: Arc<GatewayConnection>,
     stop: Arc<AtomicBool>,
     server: thread::JoinHandle<()>,
+}
+
+fn submit_network_draft_for_test(
+    backend: &BackendContext,
+    runtime_store: &mut DiskRuntimeStore,
+    network_client_mutex: &Mutex<NetworkClientState>,
+    request: SubmitNetworkDraftRequest,
+) -> Result<(), crate::api_error::ApiError> {
+    validate_network_draft_submission(runtime_store, network_client_mutex, &request.draft_id)?;
+    let prepared = prepare_network_draft_submission(network_client_mutex, request)?;
+    commit_prepared_network_draft_submission(backend, runtime_store, network_client_mutex, prepared)
 }
 
 impl TestHomeGuard {
@@ -87,6 +103,9 @@ impl TestHomeGuard {
 impl ConnectedSessionHarness {
     fn new(session_id: u64) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        listener
+            .set_nonblocking(true)
+            .expect("listener should become nonblocking");
         let address = listener
             .local_addr()
             .expect("local addr should exist")
@@ -95,10 +114,23 @@ impl ConnectedSessionHarness {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_server = Arc::clone(&stop);
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept should succeed");
-            expect_client_hello(&mut stream);
+            let mut connections = Vec::new();
             while !stop_for_server.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(10));
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let stop = Arc::clone(&stop_for_server);
+                        connections.push(thread::spawn(move || {
+                            serve_harness_connection(stream, stop)
+                        }));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("accept should succeed: {error}"),
+                }
+            }
+            for connection in connections {
+                connection.join().expect("harness connection should join");
             }
         });
 
@@ -126,6 +158,69 @@ impl ConnectedSessionHarness {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.connection.close();
         let _ = self.server.join();
+    }
+}
+
+fn serve_harness_connection(mut stream: TcpStream, stop: Arc<AtomicBool>) {
+    expect_client_hello(&mut stream);
+    stream
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("harness stream should have a read timeout");
+    let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+    let mut next_session_id = 100;
+    while !stop.load(Ordering::SeqCst) {
+        let frame = match read_frame_into(&mut stream, &mut buffer) {
+            Ok(frame) => frame.to_vec(),
+            Err(_) => continue,
+        };
+        let header = match parse_header(&frame) {
+            Ok(header) => header,
+            Err(_) => break,
+        };
+        let response = match header.op_code {
+            ClientOperationCode::AuthStart => {
+                let mut body = Vec::new();
+                body.push(1);
+                body.extend_from_slice(&30u16.to_be_bytes());
+                body.extend_from_slice(&[5u8; 16]);
+                body.extend_from_slice(&3u16.to_be_bytes());
+                body.extend_from_slice(b"tok");
+                Some((0, body))
+            }
+            ClientOperationCode::AuthFinish => Some((0, 1u64.to_be_bytes().to_vec())),
+            ClientOperationCode::SessionOpen => {
+                let session_id = next_session_id;
+                next_session_id += 1;
+                Some((session_id, Vec::new()))
+            }
+            ClientOperationCode::SessionDescribe => {
+                let mut body = Vec::new();
+                body.extend_from_slice(&4096u64.to_be_bytes());
+                body.extend_from_slice(&0u16.to_be_bytes());
+                body.extend_from_slice(&0u16.to_be_bytes());
+                body.extend_from_slice(&[0u8; 16]);
+                Some((header.session_id, body))
+            }
+            ClientOperationCode::SessionCloseNotice => None,
+            _ => break,
+        };
+        let Some((session_id, body)) = response else {
+            continue;
+        };
+        let response = ProtocolHeader {
+            protocol_version: PROTOCOL_VERSION,
+            header_len: HEADER_SIZE as u8,
+            op_code: header.op_code,
+            flags: FLAG_RESPONSE,
+            status_code: ProtocolStatusCode::Ok,
+            reserved: 0,
+            request_id: header.request_id,
+            session_id,
+        }
+        .encode(&body);
+        if write_frame(&mut stream, &response).is_err() {
+            break;
+        }
     }
 }
 
@@ -197,7 +292,7 @@ fn build_draft_with_item(
         logical_session_id: network_core::client::LogicalSessionId::new(session_id),
         key: NetworkDiskKey::new(server_url, remote_disk_id),
         disk_name: "network-disk".to_string(),
-        auth_material: "claim-1".to_string(),
+        auth_material: TEST_CLAIM_CODE.to_string(),
         session,
         metadata: sample_metadata(),
     });
@@ -216,7 +311,7 @@ fn submit_network_draft_moves_items_to_opened_sessions_and_persists_runtime() {
             logical_session_id: network_core::client::LogicalSessionId::new(31),
             key: NetworkDiskKey::new(&harness.server_url, "A1b2C3d4E5f6G7h8"),
             disk_name: "network-disk".to_string(),
-            auth_material: "claim-1".to_string(),
+            auth_material: TEST_CLAIM_CODE.to_string(),
             session: harness.session(31),
             metadata: sample_metadata(),
         });
@@ -226,7 +321,7 @@ fn submit_network_draft_moves_items_to_opened_sessions_and_persists_runtime() {
         network_client.insert_draft(draft);
         let network_client_mutex = Mutex::new(network_client);
 
-        network_draft_workflow::submit_network_draft(
+        submit_network_draft_for_test(
             &backend,
             &mut runtime_store,
             &network_client_mutex,
@@ -242,14 +337,17 @@ fn submit_network_draft_moves_items_to_opened_sessions_and_persists_runtime() {
         assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
         assert_eq!(runtime.server_url(), Some(harness.server_url.as_str()));
         assert_eq!(runtime.remote_disk_id(), Some("A1b2C3d4E5f6G7h8"));
-        assert_eq!(runtime.auth_material(), Some("claim-1"));
+        assert_eq!(runtime.auth_material(), Some(TEST_CLAIM_CODE));
         assert_eq!(runtime.capacity_bytes(), 4096);
 
         let network_client = network_client_mutex
             .lock()
             .expect("network client mutex should not be poisoned");
         assert!(network_client.draft("draft-1").is_none());
-        assert!(network_client.opened_session(&key).is_some());
+        let opened = network_client
+            .opened_session(&key)
+            .expect("formal session should be registered");
+        assert!(opened.session.runtime().is_some());
 
         let persisted = client_config::load_client_config()
             .expect("persisted client config should be readable");
@@ -262,7 +360,7 @@ fn submit_network_draft_moves_items_to_opened_sessions_and_persists_runtime() {
 }
 
 #[test]
-fn submit_network_draft_does_not_rescan_existing_mounted_runtime() {
+fn submit_network_draft_does_not_disturb_existing_mounted_runtime() {
     with_test_home("submit-keeps-mounted", |_| {
         let backend = BackendContext::default();
         let existing_harness = ConnectedSessionHarness::new(33);
@@ -293,7 +391,7 @@ fn submit_network_draft_does_not_rescan_existing_mounted_runtime() {
             logical_session_id: network_core::client::LogicalSessionId::new(34),
             key: NetworkDiskKey::new(&draft_harness.server_url, "A1b2C3d4E5f6G7h8"),
             disk_name: "new-network-disk".to_string(),
-            auth_material: "claim-draft".to_string(),
+            auth_material: TEST_CLAIM_CODE.to_string(),
             session: draft_harness.session(34),
             metadata: sample_metadata(),
         });
@@ -310,7 +408,7 @@ fn submit_network_draft_does_not_rescan_existing_mounted_runtime() {
         network_client.insert_draft(draft);
         let network_client_mutex = Mutex::new(network_client);
 
-        network_draft_workflow::submit_network_draft(
+        submit_network_draft_for_test(
             &backend,
             &mut runtime_store,
             &network_client_mutex,
@@ -366,7 +464,7 @@ fn submit_network_draft_rejects_duplicate_runtime_and_keeps_draft() {
     network_client.insert_draft(draft);
     let network_client_mutex = Mutex::new(network_client);
 
-    let error = network_draft_workflow::submit_network_draft(
+    let error = submit_network_draft_for_test(
         &backend,
         &mut runtime_store,
         &network_client_mutex,
@@ -664,7 +762,7 @@ fn submit_network_draft_rejects_backend_conflict_and_keeps_draft() {
     network_client.insert_draft(draft);
     let network_client_mutex = Mutex::new(network_client);
 
-    let error = network_draft_workflow::submit_network_draft(
+    let error = submit_network_draft_for_test(
         &backend,
         &mut runtime_store,
         &network_client_mutex,

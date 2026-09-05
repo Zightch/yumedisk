@@ -110,7 +110,7 @@ function handleDelete(): void {
   <article class="disk-card" :class="{ 'is-mounted': isMounted }">
     <div class="disk-card__badges">
       <span v-if="showReconnecting" class="disk-card__status disk-card__status--reconnecting">
-        重连中
+        连接中
       </span>
 
       <span v-if="disk.autoMount" class="disk-card__status disk-card__status--auto">

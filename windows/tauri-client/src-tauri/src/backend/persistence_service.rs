@@ -24,11 +24,10 @@ use crate::state::client_config::PersistedFileMediaKind;
 use crate::state::client_config::PersistedMemoryMediaKind;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
+
+pub(crate) const DUPLICATE_FILE_REASON: &str = "文件路径重复";
 use crate::state::disk_runtime::FileMediaKind;
 use crate::state::disk_runtime::MemoryMediaKind;
-
-const INVALID_FILE_REASON: &str = "文件路径必须指向已存在文件";
-pub(crate) const DUPLICATE_FILE_REASON: &str = "文件路径重复";
 
 pub struct RestoredClientState {
     pub session_config: SessionConfig,
@@ -135,7 +134,7 @@ fn restore_disk_runtime(
             };
             let normalized_file_path = match normalize_full_file_path(&file_path) {
                 Ok(value) => value,
-                Err(error) => {
+                Err(_error) => {
                     return Ok(DiskRuntime::new_file(
                         persisted_disk.local_disk_id,
                         persisted_disk.disk_name,
@@ -146,9 +145,7 @@ fn restore_disk_runtime(
                         file_path,
                         0,
                         false,
-                        crate::state::disk_runtime::DiskRuntimeStatus::Invalid {
-                            reason: error.message,
-                        },
+                        crate::state::disk_runtime::DiskRuntimeStatus::Unmounted,
                         None,
                     ));
                 }
@@ -165,9 +162,7 @@ fn restore_disk_runtime(
                     file_path,
                     0,
                     false,
-                    crate::state::disk_runtime::DiskRuntimeStatus::Invalid {
-                        reason: DUPLICATE_FILE_REASON.to_string(),
-                    },
+                    crate::state::disk_runtime::DiskRuntimeStatus::Unmounted,
                     None,
                 ));
             }
@@ -186,7 +181,7 @@ fn restore_disk_runtime(
                     crate::state::disk_runtime::DiskRuntimeStatus::Unmounted,
                     None,
                 )),
-                Err(error) => Ok(DiskRuntime::new_file(
+                Err(_error) => Ok(DiskRuntime::new_file(
                     persisted_disk.local_disk_id,
                     persisted_disk.disk_name,
                     persisted_disk.auto_mount,
@@ -196,13 +191,7 @@ fn restore_disk_runtime(
                     file_path,
                     0,
                     false,
-                    crate::state::disk_runtime::DiskRuntimeStatus::Invalid {
-                        reason: if error.code == "invalid-file-path" {
-                            INVALID_FILE_REASON.to_string()
-                        } else {
-                            error.message
-                        },
-                    },
+                    crate::state::disk_runtime::DiskRuntimeStatus::Unmounted,
                     None,
                 )),
             }
@@ -504,7 +493,6 @@ mod tests {
     use crate::state::client_config::PersistedFileMediaKind;
     use crate::state::disk_runtime::DiskRuntimeStatus;
 
-    use super::DUPLICATE_FILE_REASON;
     use super::build_restored_runtime_store;
     use super::normalize_full_file_path;
 
@@ -530,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_marks_duplicate_file_path_runtime_invalid() {
+    fn restore_keeps_duplicate_file_path_runtime_unmounted() {
         let file_path = unique_test_file_path("restore_duplicate_file_path_runtime_invalid.img");
         fs::write(&file_path, vec![0u8; 4096]).expect("test file should be created");
 
@@ -575,17 +563,12 @@ mod tests {
         };
 
         let runtime_store = build_restored_runtime_store(config)
-            .expect("restore should succeed with invalid loser");
+            .expect("restore should succeed with unmounted loser");
         let snapshots = runtime_store.disk_runtime_store.snapshots();
 
         assert_eq!(snapshots.len(), 2);
         assert_eq!(snapshots[0].status, DiskRuntimeStatus::Unmounted);
-        assert_eq!(
-            snapshots[1].status,
-            DiskRuntimeStatus::Invalid {
-                reason: DUPLICATE_FILE_REASON.to_string(),
-            },
-        );
+        assert_eq!(snapshots[1].status, DiskRuntimeStatus::Unmounted);
 
         let _ = fs::remove_file(file_path);
     }

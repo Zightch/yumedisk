@@ -3,7 +3,6 @@ import { nextTick, onMounted, onUnmounted, ref } from "vue";
 import type {
   HomeDiskListItem,
   HomeDiskListSnapshot,
-  RuntimeRescanLifecycleEvent,
 } from "../../entities/disk/model";
 import type {
   AppSessionPhase,
@@ -12,9 +11,7 @@ import type {
 } from "../../entities/appSession/model";
 import {
   mountDisk,
-  queryRuntimeRescanState,
   queryHomeDiskList,
-  rescanRuntimeDisks,
 } from "../../shared/api/diskClient";
 import {
   getErrorDetail,
@@ -26,14 +23,10 @@ import {
 } from "../../shared/api/appSessionClient";
 import type { HomeDiskDisplayPhase } from "./homeDisplayMapper";
 
-const RUNTIME_RESCAN_POLL_INTERVAL_MS = 100;
-const RUNTIME_RESCAN_WAIT_TIMEOUT_MS = 30_000;
-
 export interface HomeBootstrapState {
   runtimeDisks: HomeDiskListItem[];
   autoMountCount: number;
   loading: boolean;
-  rescanLoading: boolean;
   errorText: string | null;
   appSessionPhase: AppSessionPhase;
   appSessionStatusText: string | null;
@@ -45,7 +38,6 @@ export function useHomeBootstrap() {
   const runtimeDisks = ref<HomeDiskListItem[]>([]);
   const autoMountCount = ref(0);
   const loading = ref(true);
-  const rescanLoading = ref(false);
   const errorText = ref<string | null>(null);
   const appSessionPhase = ref<AppSessionPhase>("initializing");
   const appSessionStatusText = ref<string | null>("正在恢复配置");
@@ -55,10 +47,8 @@ export function useHomeBootstrap() {
   const actionLoadingDiskId = ref<string | null>(null);
   let stopNetworkRuntimeListener: (() => void) | null = null;
   let stopAppSessionRuntimeListener: (() => void) | null = null;
-  let stopRuntimeRescanListener: (() => void) | null = null;
   let mainWindowReadyNotified = false;
   let appSessionReadyNotified = false;
-  let lastCompletedRescanRunId = 0;
   let homeDiskListRequestSeq = 0;
   let latestAppliedHomeDiskListSeq = 0;
   let backgroundRefreshInFlight = false;
@@ -66,7 +56,6 @@ export function useHomeBootstrap() {
   let initialAutoMountInitialized = false;
   let initialAutoMountDrainInFlight = false;
   let initialAutoMountDrainQueued = false;
-  const completedRuntimeRescans = new Map<number, boolean>();
 
   function applyHomeDiskListSnapshot(snapshot: HomeDiskListSnapshot): void {
     runtimeDisks.value = snapshot.disks;
@@ -139,72 +128,6 @@ export function useHomeBootstrap() {
       } while (backgroundRefreshQueued);
     } finally {
       backgroundRefreshInFlight = false;
-    }
-  }
-
-  async function syncRuntimeRescanState(): Promise<void> {
-    const snapshot = await queryRuntimeRescanState();
-    lastCompletedRescanRunId = Math.max(
-      lastCompletedRescanRunId,
-      snapshot.lastCompletedRunId,
-    );
-    rescanLoading.value = snapshot.running;
-  }
-
-  async function waitForRuntimeRescanCompletion(runId: number): Promise<boolean> {
-    const deadline = Date.now() + RUNTIME_RESCAN_WAIT_TIMEOUT_MS;
-
-    while (true) {
-      const completed = completedRuntimeRescans.get(runId);
-      if (completed !== undefined) {
-        completedRuntimeRescans.delete(runId);
-        return completed;
-      }
-
-      const snapshot = await queryRuntimeRescanState();
-      lastCompletedRescanRunId = Math.max(
-        lastCompletedRescanRunId,
-        snapshot.lastCompletedRunId,
-      );
-      rescanLoading.value = snapshot.running;
-      if (!snapshot.running && snapshot.lastCompletedRunId >= runId) {
-        return true;
-      }
-
-      if (Date.now() >= deadline) {
-        throw new Error("runtime-rescan-timeout");
-      }
-
-      await new Promise((resolve) => {
-        window.setTimeout(resolve, RUNTIME_RESCAN_POLL_INTERVAL_MS);
-      });
-    }
-  }
-
-  async function handleRescanRuntimeDisks(): Promise<HomeDiskListSnapshot | null> {
-    errorText.value = null;
-
-    try {
-      const start = await rescanRuntimeDisks();
-      rescanLoading.value = start.running;
-      const succeeded = await waitForRuntimeRescanCompletion(start.runId);
-      if (!succeeded) {
-        return null;
-      }
-      await syncRuntimeRescanState();
-
-      return loadHomeDiskList({
-        showLoading: false,
-        preserveSnapshotOnError: true,
-      });
-    } catch (error) {
-      errorText.value = getErrorMessage(error);
-      try {
-        await syncRuntimeRescanState();
-      } catch {
-        rescanLoading.value = false;
-      }
-      return null;
     }
   }
 
@@ -298,38 +221,6 @@ export function useHomeBootstrap() {
     return getErrorDetail(error) ?? getErrorMessage(error);
   }
 
-  function resolveRescanFailureText(errorTextValue: string | null): string {
-    return errorTextValue ?? "重扫磁盘运行态失败";
-  }
-
-  function handleRuntimeRescanLifecycleEvent(payload: RuntimeRescanLifecycleEvent) {
-    if (payload.phase === "started") {
-      if (payload.runId <= lastCompletedRescanRunId) {
-        return;
-      }
-      rescanLoading.value = true;
-      return;
-    }
-
-    lastCompletedRescanRunId = Math.max(
-      lastCompletedRescanRunId,
-      payload.runId,
-    );
-    rescanLoading.value = false;
-
-    const succeeded = payload.phase === "finished";
-    for (const completedRunId of completedRuntimeRescans.keys()) {
-      if (completedRunId <= payload.runId) {
-        completedRuntimeRescans.delete(completedRunId);
-      }
-    }
-    completedRuntimeRescans.set(payload.runId, succeeded);
-
-    if (!succeeded) {
-      errorText.value = resolveRescanFailureText(payload.errorText);
-    }
-  }
-
   function handleAppSessionRuntimeEvent(payload: AppSessionRuntimeEvent) {
     appSessionSnapshot.value = null;
     appSessionPhase.value = payload.phase;
@@ -356,11 +247,14 @@ export function useHomeBootstrap() {
     try {
       appSessionSnapshot.value = await openAppSession();
       appSessionPhase.value = "ready";
+      await ensureAppSessionReady();
 
-      appSessionStatusText.value = "正在重扫磁盘运行态";
-      const rescanSnapshot = await handleRescanRuntimeDisks();
-      if (rescanSnapshot === null) {
-        setAppSessionFailureState(resolveRescanFailureText(errorText.value));
+      const initialSnapshot = await loadHomeDiskList({
+        showLoading: false,
+        preserveSnapshotOnError: true,
+      });
+      if (initialSnapshot === null) {
+        setAppSessionFailureState(errorText.value ?? "加载磁盘运行态失败");
         return false;
       }
 
@@ -368,7 +262,7 @@ export function useHomeBootstrap() {
       await nextTick();
 
       appSessionStatusText.value = "正在执行自动挂载";
-      await runInitialAutoMount(rescanSnapshot);
+      await runInitialAutoMount(initialSnapshot);
       appSessionStatusText.value = appSessionSnapshot.value.stateText;
       return true;
     } catch (error) {
@@ -390,7 +284,6 @@ export function useHomeBootstrap() {
 
   async function continueOpenAppSessionFlow(): Promise<void> {
     await runOpenAppSessionFlow();
-    await ensureAppSessionReady();
   }
 
   async function bootstrapHomePage() {
@@ -416,7 +309,6 @@ export function useHomeBootstrap() {
         setAppSessionFailureState(errorText.value ?? "加载磁盘配置失败");
         loading.value = false;
         await ensureMainWindowReady();
-        await ensureAppSessionReady();
         return;
       }
 
@@ -429,7 +321,6 @@ export function useHomeBootstrap() {
       setAppSessionFailureState(resolveAppSessionFailureText(error));
       errorText.value = getErrorMessage(error);
       await ensureMainWindowReady();
-      await ensureAppSessionReady();
     } finally {
       loading.value = false;
     }
@@ -454,13 +345,6 @@ export function useHomeBootstrap() {
           handleAppSessionRuntimeEvent(event.payload);
         },
       );
-      stopRuntimeRescanListener = await listen<RuntimeRescanLifecycleEvent>(
-        "runtime-rescan-state-changed",
-        (event) => {
-          handleRuntimeRescanLifecycleEvent(event.payload);
-        },
-      );
-      await syncRuntimeRescanState();
       await bootstrapHomePage();
     })();
   });
@@ -470,8 +354,6 @@ export function useHomeBootstrap() {
     stopNetworkRuntimeListener = null;
     stopAppSessionRuntimeListener?.();
     stopAppSessionRuntimeListener = null;
-    stopRuntimeRescanListener?.();
-    stopRuntimeRescanListener = null;
   });
 
   return {
@@ -480,10 +362,8 @@ export function useHomeBootstrap() {
     diskDisplayPhase,
     errorText,
     handleMountDisk,
-    handleRescanRuntimeDisks,
     loadHomeDiskList,
     loading,
-    rescanLoading,
     retryOpenAppSessionFlow,
     runtimeDisks,
     appSessionPhase,

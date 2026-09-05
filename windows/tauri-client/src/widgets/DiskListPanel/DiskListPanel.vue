@@ -8,15 +8,15 @@ const props = defineProps<{
   disks: HomeDiskListItem[];
   autoMountCount: number;
   loading: boolean;
-  rescanLoading: boolean;
-  rescanDisabled: boolean;
+  retryInvalidLoading: boolean;
+  retryInvalidDisabled: boolean;
   interactionDisabled: boolean;
   errorText: string | null;
   actionLoadingDiskId: string | null;
 }>();
 
 const emit = defineEmits<{
-  rescan: [];
+  retryInvalid: [];
   mount: [localDiskId: string];
   eject: [localDiskId: string];
   delete: [localDiskId: string];
@@ -37,13 +37,14 @@ const diskCount = computed(() => props.disks.length);
 
         <div class="list-panel__meta">
           <el-button
-            class="list-panel__rescan"
+            class="list-panel__retry-invalid"
             text
-            aria-label="重扫"
+            aria-label="重试无效网络盘"
+            title="重试无效网络盘"
             :icon="RefreshRight"
-            :loading="rescanLoading"
-            :disabled="rescanDisabled"
-            @click="emit('rescan')"
+            :loading="retryInvalidLoading"
+            :disabled="retryInvalidDisabled"
+            @click="emit('retryInvalid')"
           />
 
           <div class="list-panel__summary">

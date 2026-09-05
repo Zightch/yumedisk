@@ -11,7 +11,6 @@ use crate::backend::persistence_service;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
 
-const INVALID_FILE_REASON: &str = "文件路径必须指向已存在文件";
 const MEMORY_MEDIA_LOST_REASON: &str = "内存盘介质已丢失";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -142,7 +141,7 @@ fn detach_runtime_after_backend_loss(runtime: &mut DiskRuntime) -> bool {
 
     match persistence_service::probe_raw_file_media(&file_path) {
         Ok(probe) => runtime.set_file_unmounted(probe.capacity_bytes, probe.read_only),
-        Err(_) => runtime.set_file_invalid(INVALID_FILE_REASON.to_string()),
+        Err(_) => runtime.set_file_unmounted(0, false),
     }
     true
 }
@@ -162,7 +161,6 @@ mod tests {
     use backend_rust::ManagedDiskResponseType;
     use backend_rust::ManagedSessionNoticeType;
 
-    use super::INVALID_FILE_REASON;
     use super::MEMORY_MEDIA_LOST_REASON;
     use super::apply_disk_event;
     use super::apply_disk_response;
@@ -301,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn disk_removed_response_marks_missing_file_invalid() {
+    fn disk_removed_response_keeps_missing_file_unmounted() {
         let missing_path = unique_temp_path("missing-runtime.raw");
         let mut runtime_store = DiskRuntimeStore::default();
         runtime_store.insert_runtime(DiskRuntime::new_file(
@@ -335,12 +333,7 @@ mod tests {
             .find_runtime("disk-1")
             .expect("runtime should exist");
         assert!(changed);
-        assert_eq!(
-            runtime.status(),
-            &DiskRuntimeStatus::Invalid {
-                reason: INVALID_FILE_REASON.to_string(),
-            }
-        );
+        assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
     }
 
     #[test]

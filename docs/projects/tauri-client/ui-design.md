@@ -58,17 +58,18 @@ flowchart TD
 
 1. `restore_client_state`
 2. `query_home_disk_list`
-3. `open_session`
-4. `rescan_runtime_disks`
-5. 退出主页启动覆盖
-6. 首次自动挂载
+3. `open_app_session`
+4. `notify_app_session_ready`
+5. 网络盘恢复协调器注册正式 Auto session
+6. 退出主页启动覆盖
+7. 首次自动挂载
 
 行为要求：
 
 - 程序一进入主页，顶部会话状态按钮先显示 `正在初始化`。
 - 配置恢复出来的磁盘先进入统一无效覆盖，hover 原因显示 `正在初始化`。
 - `open_session` 失败时，顶部状态切到 `会话失败`，磁盘列表统一保持 `invalid + 会话失败`。
-- 只有启动重扫成功后，磁盘列表才恢复真实状态并开始自动挂载。
+- App Session ready 后磁盘列表退出启动覆盖；网络盘恢复由后台协调器异步执行，恢复成功后再按配置自动挂载。
 
 ### 3.2 主页
 
@@ -155,8 +156,8 @@ flowchart LR
 
 - 左侧标题：`磁盘列表`。
 - 标题旁展示数量，只显示数字，例如 `7`。
-- 右侧先展示重扫按钮，再展示自动挂载统计，例如 `自动挂载 3 / 5`。
-- 重扫入口当前使用刷新图标按钮，不再显示“重扫”文字。
+- 右侧先展示“重试无效网络盘”按钮，再展示自动挂载统计，例如 `自动挂载 3 / 5`。
+- “重试无效网络盘”入口使用刷新图标按钮，不显示长文本；悬停和无障碍标签明确说明动作。
 
 面板主体：
 
@@ -219,13 +220,17 @@ flowchart LR
 
 `运行中`、`选中` 等额外状态当前不进入主页展示。
 
+网络盘卡片可以在右上角额外显示 `连接中` 辅助标记。该标记不改变上表主状态：已挂载盘仍显示
+`已挂载`，未挂载盘仍显示 `未挂载`，无效盘仍显示 `无效`。标记由宿主返回的 `reconnecting` 字段驱动，
+UI 不根据 endpoint 或网络字符串自行推断。
+
 主页启动阶段额外叠加一层展示覆盖：
 
 | 会话阶段 | 展示相位 | 卡片状态 | 悬停说明 |
 |---|---|---|---|
 | `initializing` | `startup` | `invalid` | `正在初始化` |
 | `failed` | `startup` | `invalid` | `会话失败` |
-| `ready` 且启动重扫成功 | `normal` | 展示真实状态 | 由真实状态决定 |
+| `ready` | `normal` | 展示真实状态 | 由真实状态决定 |
 
 这层覆盖只存在于主页展示映射，不进入 Backend 真实磁盘状态。
 
@@ -813,7 +818,7 @@ UI 通过 Tauri command 调用宿主能力。
 | 拔出 | `ejectDisk` | 从 `BackendRust` 拔出指定磁盘；内存盘回收 `media`，文件盘清空 `media` |
 | 更新 | `updateDiskConfig` | 修改名称、自动挂载、路径等配置 |
 | 设置 | `updateClientSettings` | 更新主题和其他客户端设置 |
-| 重扫 | `rescanRuntimeDisks` | 只重扫当前进程内运行时磁盘列表，不重读配置文件 |
+| 重试无效网络盘 | `retry_invalid_network_disks` | 提交所有无效网络盘的后台恢复意图，立即返回，不等待连接结果 |
 
 返回结构要求：
 
@@ -838,12 +843,12 @@ UI 通过 Tauri command 调用宿主能力。
 - `createDisk` 成功后只代表配置建立成功；内存盘会立即建立内存 `media`，文件盘只记录配置并在需要时按路径重建。
 - `mountDisk` 才是把盘真正交给 `BackendRust` 并创建系统可见盘的动作。
 - `ejectDisk` 后，内存盘会回收同一份 `media`；文件盘会清空 `media`，下次挂载按路径重新打开。
-- `rescanRuntimeDisks` 只作用于当前进程运行时磁盘列表，不重读配置，也不重新触发自动挂载。
+- `retry_invalid_network_disks` 只收集当前无效网络盘，不重读配置、不扫描内存盘或文件盘，也不等待自动重连完成。
 
 启动与重试边界：
 
-- 启动链固定为“`restore_client_state -> query_home_disk_list -> open_session -> rescan_runtime_disks -> 退出启动覆盖 -> 自动挂载`”。
-- 会话失败后的重试链固定为“`open_session -> rescan_runtime_disks -> 自动挂载`”。
+- 启动链固定为“`restore_client_state -> query_home_disk_list -> open_app_session -> notify_app_session_ready -> 网络盘恢复协调器 -> 退出启动覆盖 -> 自动挂载`”。
+- 网络盘无效恢复链固定为“`retry_invalid_network_disks -> recovery intent -> endpoint 级 Auto auth/open/describe -> 按配置自动挂载`”。
 - 重试不重复执行 `restore_client_state`，也不重建整个主页。
 
 ## 14. 配置持久化
@@ -911,7 +916,7 @@ UI 通过 Tauri command 调用宿主能力。
 - 失败态显示红圆点和 `会话失败`。
 - 点击状态按钮可打开会话状态对话框。
 - 对话框只负责查看当前状态；只有失败态显示 `重试` 按钮。
-- 重试只执行“打开会话 -> 启动重扫 -> 自动挂载”，不重复恢复配置。
+- 网络盘恢复只提交无效网络盘的后台恢复意图，不重复恢复配置，也不等待下一次连接尝试。
 
 ### 16.3 新建流程
 
@@ -933,7 +938,7 @@ UI 通过 Tauri command 调用宿主能力。
 - 手动点击拔出时，内存盘必须重新接回该 `media`；文件盘必须清空该 `media`。
 - 内存盘在当前 App 常驻期间拔出后再次挂载，数据不丢。
 - App 退出后，内存盘数据丢失；再次启动只能按配置重建空介质。
-- 首次自动挂载只在程序首次进入主页且启动重扫成功后触发一次。
+- 首次自动挂载只在程序首次进入主页且 App Session ready 后触发一次；网络盘恢复完成后可由后台刷新继续挂载。
 - 托盘重新显示主窗口不重复触发自动挂载。
 
 ### 16.5 设置页

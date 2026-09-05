@@ -76,7 +76,7 @@
   white-space: nowrap;
 }
 
-.list-panel__rescan.el-button {
+.list-panel__retry-invalid.el-button {
   width: 28px;
   height: 28px;
   padding: 0;
@@ -91,21 +91,21 @@
     color var(--transition-fast);
 }
 
-.list-panel__rescan.el-button.is-text,
-.list-panel__rescan.el-button.is-text:not(.is-disabled):hover,
-.list-panel__rescan.el-button.is-text:not(.is-disabled):focus {
+.list-panel__retry-invalid.el-button.is-text,
+.list-panel__retry-invalid.el-button.is-text:not(.is-disabled):hover,
+.list-panel__retry-invalid.el-button.is-text:not(.is-disabled):focus {
   background: var(--bg-surface-selected);
   border-color: var(--border-soft);
 }
 
-.list-panel__rescan.el-button:hover,
-.list-panel__rescan.el-button:focus-visible {
+.list-panel__retry-invalid.el-button:hover,
+.list-panel__retry-invalid.el-button:focus-visible {
   background: var(--bg-surface);
   border-color: var(--accent-border);
   color: var(--text-primary);
 }
 
-.list-panel__rescan .el-icon {
+.list-panel__retry-invalid .el-icon {
   font-size: 14px;
 }
 

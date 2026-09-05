@@ -5,6 +5,7 @@ use crate::api_error::ApiError;
 use crate::backend::app_session_service;
 use crate::browser_import_preview;
 use crate::state::client_state::ClientState;
+use crate::workflow::network_recovery;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +35,7 @@ pub fn notify_app_session_ready(
     state: State<'_, ClientState>,
 ) -> Result<(), ApiError> {
     state.mark_app_session_ready();
+    network_recovery::initialize_after_app_session_ready(&app, &state);
     browser_import_preview::emit_visible_preview_stack_if_needed(&app, &state);
     Ok(())
 }

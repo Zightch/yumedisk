@@ -196,6 +196,10 @@ impl DiskRuntime {
         status: DiskRuntimeStatus,
         media: Option<Box<dyn Media>>,
     ) -> Self {
+        let status = match status {
+            DiskRuntimeStatus::Invalid { .. } => DiskRuntimeStatus::Unmounted,
+            status => status,
+        };
         Self {
             local_disk_id,
             disk_name,
@@ -360,6 +364,10 @@ impl DiskRuntime {
         matches!(self.media_config, DiskMediaConfig::Memory { .. })
     }
 
+    pub fn is_file(&self) -> bool {
+        matches!(self.media_config, DiskMediaConfig::File { .. })
+    }
+
     pub fn is_network(&self) -> bool {
         matches!(self.media_config, DiskMediaConfig::Network { .. })
     }
@@ -428,19 +436,6 @@ impl DiskRuntime {
         }
         self.source_read_only = source_read_only;
         self.state = DiskRuntimeStatus::Unmounted;
-    }
-
-    pub fn set_file_invalid(&mut self, reason: String) {
-        if let DiskMediaConfig::File {
-            capacity_bytes: current_capacity_bytes,
-            ..
-        } = &mut self.media_config
-        {
-            *current_capacity_bytes = 0;
-        }
-        self.source_read_only = false;
-        self.state = DiskRuntimeStatus::Invalid { reason };
-        self.media = None;
     }
 
     pub fn set_network_unmounted(&mut self, capacity_bytes: u64, source_read_only: bool) {

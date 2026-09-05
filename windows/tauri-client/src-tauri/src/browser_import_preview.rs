@@ -26,20 +26,23 @@ use crate::state::browser_import_preview::{
 use crate::state::client_state::ClientState;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::network_client::{NetworkDiskKey, OpenedNetworkDiskSession};
+use crate::workflow::network_recovery;
 use crate::workflow::network_runtime;
-use crate::workflow::runtime_rescan;
 
 pub const BROWSER_IMPORT_PREVIEW_STACK_CHANGED_EVENT: &str = "browser-import-preview-stack-changed";
 
 const PROTOCOL_SCHEME: &str = "yumedisk";
 const IMPORT_NETWORK_DISK_ACTION: &str = "import-network-disk";
 const DIAGNOSTICS_ACTION: &str = "diagnostics";
+const NETWORK_ACTION: &str = "network";
+const RETRY_INVALID_NETWORK_DISKS_ACTION: &str = "retry-invalid-network-disks";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolAction {
     ImportNetworkDisk,
     StartDiagnostics,
     StopDiagnostics,
+    RetryInvalidNetworkDisks,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +88,13 @@ impl ProtocolError {
 
 pub fn handle_protocol_activation(app: AppHandle, protocol_uri: String) {
     match parse_protocol_action(&protocol_uri) {
+        Ok(ProtocolAction::RetryInvalidNetworkDisks) => {
+            let Some(state) = app.try_state::<ClientState>() else {
+                return;
+            };
+            let _ = network_recovery::request_retry_invalid_network_disks(&app, &state);
+            return;
+        }
         Ok(ProtocolAction::StartDiagnostics) => {
             #[cfg(target_os = "windows")]
             {
@@ -248,7 +258,7 @@ pub fn confirm_preview(
 
     let snapshot = update.snapshot.clone();
     publish_preview_update(app, update);
-    let _ = app.emit(runtime_rescan::RUNTIME_DISKS_CHANGED_EVENT, ());
+    let _ = app.emit(network_recovery::RUNTIME_DISKS_CHANGED_EVENT, ());
     Ok(snapshot)
 }
 
@@ -385,7 +395,10 @@ fn prepare_preview_session(
     let server_url =
         ServerUrl::parse(&task.server_url).map_err(|_| "服务器 URL 无效".to_string())?;
 
-    let opened = match session_ops::open_session(
+    state.start_network_recovery_worker(app.clone());
+    network_recovery::request_invalid_network_disks_for_endpoint(&state, &task.server_url);
+
+    let opened = match session_ops::open_session_one_shot(
         &state.network_client,
         server_url,
         &task.claim_code,
@@ -430,10 +443,37 @@ fn submit_confirmed_preview(
     selection: &BrowserImportPreviewPreparedSelection,
 ) -> Result<(), ApiError> {
     ensure_preview_session_confirmable(selection)?;
+    let server_url = ServerUrl::parse(&selection.server_url)
+        .map_err(|_| ApiError::new("network-auth-failed", "服务器 URL 无效", None))?;
+    let promoted = session_ops::open_session(
+        &state.network_client,
+        server_url,
+        &selection.claim_code,
+        NetworkRuntimeConfig {
+            compression_enabled: false,
+        },
+    )
+    .map_err(|error| {
+        ApiError::new(
+            "network-auth-failed",
+            "认证或会话打开失败",
+            Some(error.to_string()),
+        )
+    })?;
+    if promoted.disk_id != selection.remote_disk_id {
+        session_ops::unregister_session(&state.network_client, promoted.logical_session_id);
+        return Err(ApiError::new(
+            "network-auth-failed",
+            "认证材料与网络盘不匹配",
+            Some(promoted.disk_id),
+        ));
+    }
+
     let key = NetworkDiskKey::new(
         selection.server_url.clone(),
         selection.remote_disk_id.clone(),
     );
+    let metadata = promoted.metadata;
     {
         let mut disk_catalog = state
             .disk_catalog
@@ -441,31 +481,43 @@ fn submit_confirmed_preview(
             .expect("disk catalog mutex should not be poisoned");
         let runtime_store = disk_catalog.runtime_store_mut();
         network_runtime::sync_runtime_state(&state.backend, runtime_store, &state.network_client);
-        {
+        let uniqueness_result = {
             let network_client = lock_network_client(&state.network_client);
-            uniqueness::ensure_unique_network_key(runtime_store, &network_client, &key, None)?;
-            uniqueness::ensure_unique_network_backend(
-                &network_client,
-                &selection.server_url,
-                &selection.metadata.backend_id,
-                None,
-            )?;
+            uniqueness::ensure_unique_network_key(runtime_store, &network_client, &key, None)
+                .and_then(|()| {
+                    uniqueness::ensure_unique_network_backend(
+                        &network_client,
+                        &selection.server_url,
+                        &metadata.backend_id,
+                        None,
+                    )
+                })
+        };
+        if let Err(error) = uniqueness_result {
+            session_ops::unregister_session(&state.network_client, promoted.logical_session_id);
+            return Err(error);
         }
 
         let local_disk_id = runtime_store.allocate_local_disk_id();
-        runtime_store.insert_runtime(build_confirmed_preview_runtime(&local_disk_id, selection));
+        runtime_store.insert_runtime(build_confirmed_preview_runtime(
+            &local_disk_id,
+            selection,
+            metadata,
+        ));
         if let Err(error) = persistence_service::save_client_state(&state.backend, runtime_store) {
             let _ = runtime_store.remove_runtime(&local_disk_id);
+            session_ops::unregister_session(&state.network_client, promoted.logical_session_id);
             return Err(error);
         }
         let mut network_client = lock_network_client(&state.network_client);
         network_client.insert_opened_session(OpenedNetworkDiskSession {
-            logical_session_id: selection.logical_session_id,
+            logical_session_id: promoted.logical_session_id,
             key,
-            session: selection.session.clone(),
-            metadata: selection.metadata,
+            session: promoted.session,
+            metadata,
         });
     }
+    session_ops::unregister_session(&state.network_client, selection.logical_session_id);
 
     Ok(())
 }
@@ -486,6 +538,7 @@ fn ensure_preview_session_confirmable(
 fn build_confirmed_preview_runtime(
     local_disk_id: &str,
     selection: &BrowserImportPreviewPreparedSelection,
+    metadata: SessionMetadata,
 ) -> DiskRuntime {
     let mut runtime = DiskRuntime::new_network(
         local_disk_id.to_string(),
@@ -494,17 +547,14 @@ fn build_confirmed_preview_runtime(
         selection.server_url.clone(),
         selection.remote_disk_id.clone(),
         selection.claim_code.clone(),
-        selection.metadata.disk_size_bytes,
+        metadata.disk_size_bytes,
         false,
         false,
         false,
         0,
-        selection.metadata.read_only,
+        metadata.read_only,
     );
-    runtime.set_network_unmounted(
-        selection.metadata.disk_size_bytes,
-        selection.metadata.read_only,
-    );
+    runtime.set_network_unmounted(metadata.disk_size_bytes, metadata.read_only);
     runtime
 }
 
@@ -557,6 +607,20 @@ pub fn parse_protocol_action(protocol_uri: &str) -> Result<ProtocolAction, Proto
         .unwrap_or_else(|| parsed.path().trim_matches('/').to_string());
     match action.as_str() {
         IMPORT_NETWORK_DISK_ACTION => Ok(ProtocolAction::ImportNetworkDisk),
+        NETWORK_ACTION => {
+            if parsed.host_str() != Some(NETWORK_ACTION) || !parsed.path().is_empty() {
+                return Err(ProtocolError::new("invalid_network_action", None, None));
+            }
+            let mut pairs = parsed.query_pairs();
+            let is_exact = pairs.next().is_some_and(|(key, value)| {
+                key == "action" && value == RETRY_INVALID_NETWORK_DISKS_ACTION
+            }) && pairs.next().is_none();
+            if is_exact {
+                Ok(ProtocolAction::RetryInvalidNetworkDisks)
+            } else {
+                Err(ProtocolError::new("invalid_network_action", None, None))
+            }
+        }
         DIAGNOSTICS_ACTION => match parsed
             .query_pairs()
             .find_map(|(key, value)| (key == "action").then(|| value.into_owned()))
@@ -699,7 +763,6 @@ mod tests {
 
     use network_core::client::DiskSession;
     use network_core::client::LogicalSessionId;
-    use network_core::client::SessionMetadata;
     use network_core::test_support::stage_connection;
 
     #[test]
@@ -722,6 +785,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_retry_invalid_network_disks_protocol_action() {
+        assert_eq!(
+            parse_protocol_action("yumedisk://network?action=retry-invalid-network-disks")
+                .expect("retry action should parse"),
+            ProtocolAction::RetryInvalidNetworkDisks
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_network_protocol_action_shapes() {
+        for uri in [
+            "yumedisk://network",
+            "yumedisk://network?action=retry-invalid-network-disks&extra=1",
+            "yumedisk://network?action=retry-other",
+            "yumedisk://network/extra?action=retry-invalid-network-disks",
+            "yumedisk:///network?action=retry-invalid-network-disks",
+        ] {
+            let error = parse_protocol_action(uri).expect_err("invalid action should reject");
+            assert_eq!(error.reason(), "invalid_network_action", "uri={uri}");
+        }
+        assert_eq!(
+            parse_protocol_action("yumedisk://other?action=retry-invalid-network-disks")
+                .expect_err("wrong host should reject")
+                .reason(),
+            "unsupported_protocol_action"
+        );
+    }
+
+    #[test]
     fn confirm_rejects_a_preview_session_that_became_terminal() {
         let session = DiskSession::new(
             stage_connection("zydn://127.0.0.1:9736", 41),
@@ -737,11 +829,6 @@ mod tests {
             remote_disk_id: "A1b2C3d4E5f6G7h8".to_string(),
             logical_session_id: LogicalSessionId::new(41),
             session,
-            metadata: SessionMetadata {
-                disk_size_bytes: 4096,
-                read_only: false,
-                backend_id: [0; 16],
-            },
         };
 
         let error = ensure_preview_session_confirmable(&selection)

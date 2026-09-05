@@ -15,6 +15,7 @@ import AppSessionStatusDialog from "../../features/appSessionStatus/AppSessionSt
 import CreateNetworkDiskDialog from "../../features/createNetworkDisk/CreateNetworkDiskDialog.vue";
 import { DEFAULT_THEME, applyTheme, type AppTheme } from "../../shared/theme/theme";
 import { getErrorMessage } from "../../shared/api/appSessionClient";
+import { retryInvalidNetworkDisks } from "../../shared/api/diskClient";
 import AppHeader from "../../widgets/AppHeader/AppHeader.vue";
 import DiskListPanel from "../../widgets/DiskListPanel/DiskListPanel.vue";
 import SettingsPage from "../../widgets/SettingsPage/SettingsPage.vue";
@@ -41,10 +42,8 @@ const {
   diskDisplayPhase,
   errorText,
   handleMountDisk: runMountDisk,
-  handleRescanRuntimeDisks: runRescanRuntimeDisks,
   loadHomeDiskList,
   loading,
-  rescanLoading,
   retryOpenAppSessionFlow,
   runtimeDisks,
   appSessionPhase,
@@ -56,7 +55,13 @@ const displayDisks = computed(() => mapHomeDiskDisplayItems(runtimeDisks.value, 
   diskDisplayPhase: diskDisplayPhase.value,
 }));
 const interactionDisabled = computed(() => appSessionPhase.value !== "ready");
-const rescanDisabled = computed(() => appSessionPhase.value !== "ready" || rescanLoading.value);
+const retryInvalidLoading = ref(false);
+const retryInvalidCount = computed(
+  () => runtimeDisks.value.filter((disk) => disk.media.kind === "network" && disk.status === "invalid").length,
+);
+const retryInvalidDisabled = computed(
+  () => appSessionPhase.value !== "ready" || retryInvalidLoading.value || retryInvalidCount.value === 0,
+);
 const { removeDisk } = useRemoveDiskFlow({
   actionLoadingDiskId,
   loadHomeDiskList,
@@ -168,24 +173,19 @@ async function handleDeleteDisk(localDiskId: string) {
   await removeDisk(disk);
 }
 
-async function handleRescanRuntimeDisks() {
-  if (rescanDisabled.value) {
+async function handleRetryInvalidNetworkDisks() {
+  if (retryInvalidDisabled.value) {
     return;
   }
 
+  retryInvalidLoading.value = true;
   try {
-    const snapshot = await runRescanRuntimeDisks();
-    if (snapshot === null) {
-      if (errorText.value) {
-        ElMessage.error(errorText.value);
-      }
-      return;
-    }
-
-    ElMessage.success("已提交重扫");
+    await retryInvalidNetworkDisks();
+    ElMessage.success("操作已提交");
   } catch (error) {
-    errorText.value = getErrorMessage(error);
-    ElMessage.error(errorText.value);
+    ElMessage.error(getErrorMessage(error));
+  } finally {
+    retryInvalidLoading.value = false;
   }
 }
 
@@ -234,12 +234,12 @@ async function handleConfirmBrowserImportPreview() {
         :disks="displayDisks"
         :auto-mount-count="autoMountCount"
         :loading="loading"
-        :rescan-loading="rescanLoading"
-        :rescan-disabled="rescanDisabled"
+        :retry-invalid-loading="retryInvalidLoading"
+        :retry-invalid-disabled="retryInvalidDisabled"
         :interaction-disabled="interactionDisabled"
         :error-text="errorText"
         :action-loading-disk-id="actionLoadingDiskId"
-        @rescan="handleRescanRuntimeDisks"
+        @retry-invalid="handleRetryInvalidNetworkDisks"
         @mount="handleMountDisk"
         @eject="handleEjectDisk"
         @edit="handleEditDisk"

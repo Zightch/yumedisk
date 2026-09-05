@@ -1,23 +1,10 @@
-use tauri::AppHandle;
-
 use crate::api_error::ApiError;
 use crate::state::client_state::ClientState;
 use crate::workflow::runtime_disk;
-use crate::workflow::runtime_rescan;
 
 use super::dto::EjectDiskRequestDto;
 use super::dto::MountDiskRequestDto;
 use super::dto::MountDiskResponse;
-use super::dto::RuntimeRescanStartResponse;
-
-pub(super) fn rescan_runtime_disks(app: AppHandle) -> Result<RuntimeRescanStartResponse, ApiError> {
-    runtime_rescan::start_runtime_rescan(app).map(|result| RuntimeRescanStartResponse {
-        run_id: result.run_id,
-        started: result.started,
-        running: result.running,
-    })
-}
-
 pub(super) fn mount_disk(
     state: &ClientState,
     request: MountDiskRequestDto,

@@ -1,5 +1,9 @@
+use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use backend_rust::BackendContext;
 
@@ -9,22 +13,43 @@ use crate::state::browser_import_preview::{
 use crate::state::disk_catalog::DiskCatalogState;
 use crate::state::network_client::NetworkClientState;
 
-#[derive(Clone)]
-pub(crate) struct RuntimeRescanJoinHandle {
-    run_id: u64,
+#[derive(Debug, Default)]
+pub(crate) struct NetworkRecoveryCoordinator {
+    state: Mutex<NetworkRecoveryCoordinatorState>,
+    wake: Condvar,
 }
 
-impl RuntimeRescanJoinHandle {
-    pub(crate) fn run_id(&self) -> u64 {
-        self.run_id
+#[derive(Debug, Default)]
+struct NetworkRecoveryCoordinatorState {
+    worker_started: bool,
+    deferred_retry_invalid: bool,
+    wake_revision: u64,
+}
+
+impl NetworkRecoveryCoordinator {
+    pub(crate) fn wait(&self, observed_revision: u64, timeout: Duration) -> u64 {
+        let state = self
+            .state
+            .lock()
+            .expect("network recovery coordinator mutex should not be poisoned");
+        if state.wake_revision != observed_revision {
+            return state.wake_revision;
+        }
+        self.wake
+            .wait_timeout(state, timeout)
+            .expect("network recovery coordinator mutex should not be poisoned")
+            .0
+            .wake_revision
     }
-}
 
-#[derive(Default)]
-struct RuntimeRescanCoordinator {
-    next_run_id: u64,
-    last_completed_run_id: u64,
-    active_run_id: Option<u64>,
+    fn wake(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("network recovery coordinator mutex should not be poisoned");
+        state.wake_revision = state.wake_revision.saturating_add(1).max(1);
+        self.wake.notify_one();
+    }
 }
 
 pub struct ClientState {
@@ -32,7 +57,7 @@ pub struct ClientState {
     pub disk_catalog: Mutex<DiskCatalogState>,
     pub network_client: Mutex<NetworkClientState>,
     pub(crate) browser_import_preview: Mutex<BrowserImportPreviewState>,
-    runtime_rescan: Mutex<RuntimeRescanCoordinator>,
+    network_recovery: Arc<NetworkRecoveryCoordinator>,
     main_window_ready: AtomicBool,
     main_window_show_requested: AtomicBool,
     app_session_ready: AtomicBool,
@@ -46,7 +71,7 @@ impl Default for ClientState {
             disk_catalog: Mutex::new(DiskCatalogState::default()),
             network_client: Mutex::new(NetworkClientState::default()),
             browser_import_preview: Mutex::new(BrowserImportPreviewState::default()),
-            runtime_rescan: Mutex::new(RuntimeRescanCoordinator::default()),
+            network_recovery: Arc::new(NetworkRecoveryCoordinator::default()),
             main_window_ready: AtomicBool::new(false),
             main_window_show_requested: AtomicBool::new(true),
             app_session_ready: AtomicBool::new(false),
@@ -56,47 +81,51 @@ impl Default for ClientState {
 }
 
 impl ClientState {
-    pub fn begin_or_join_runtime_rescan(&self) -> (bool, RuntimeRescanJoinHandle) {
-        let mut coordinator = self
-            .runtime_rescan
-            .lock()
-            .expect("runtime rescan mutex should not be poisoned");
-        if let Some(run_id) = coordinator.active_run_id {
-            return (false, RuntimeRescanJoinHandle { run_id });
-        }
-
-        coordinator.next_run_id += 1;
-        let run_id = coordinator.next_run_id;
-        coordinator.active_run_id = Some(run_id);
-        (true, RuntimeRescanJoinHandle { run_id })
-    }
-
-    pub fn finish_runtime_rescan(&self, handle: &RuntimeRescanJoinHandle) {
-        {
-            let mut coordinator = self
-                .runtime_rescan
+    pub(crate) fn start_network_recovery_worker(&self, app: tauri::AppHandle) {
+        let should_start = {
+            let mut state = self
+                .network_recovery
+                .state
                 .lock()
-                .expect("runtime rescan mutex should not be poisoned");
-            coordinator.last_completed_run_id = handle.run_id;
-            if coordinator.active_run_id == Some(handle.run_id) {
-                coordinator.active_run_id = None;
+                .expect("network recovery coordinator mutex should not be poisoned");
+            if state.worker_started {
+                false
+            } else {
+                state.worker_started = true;
+                true
             }
+        };
+        if !should_start {
+            return;
         }
+
+        let worker_state = Arc::clone(&self.network_recovery);
+        thread::Builder::new()
+            .name("yumedisk-network-recovery".to_string())
+            .spawn(move || crate::workflow::network_recovery::run_worker(app, worker_state))
+            .expect("network recovery worker should start");
     }
 
-    pub fn is_runtime_rescan_running(&self) -> bool {
-        self.runtime_rescan
-            .lock()
-            .expect("runtime rescan mutex should not be poisoned")
-            .active_run_id
-            .is_some()
+    pub(crate) fn wake_network_recovery(&self) {
+        self.network_recovery.wake();
     }
 
-    pub fn last_completed_runtime_rescan_run_id(&self) -> u64 {
-        self.runtime_rescan
+    pub(crate) fn defer_retry_invalid_network_disks(&self) {
+        let mut state = self
+            .network_recovery
+            .state
             .lock()
-            .expect("runtime rescan mutex should not be poisoned")
-            .last_completed_run_id
+            .expect("network recovery coordinator mutex should not be poisoned");
+        state.deferred_retry_invalid = true;
+    }
+
+    pub(crate) fn take_deferred_retry_invalid_network_disks(&self) -> bool {
+        let mut state = self
+            .network_recovery
+            .state
+            .lock()
+            .expect("network recovery coordinator mutex should not be poisoned");
+        std::mem::take(&mut state.deferred_retry_invalid)
     }
 
     pub fn mark_main_window_ready(&self) {
@@ -119,6 +148,7 @@ impl ClientState {
 
     pub fn mark_exiting(&self) {
         self.is_exiting.store(true, Ordering::SeqCst);
+        self.network_recovery.wake();
     }
 
     pub fn shutdown_network(&self) {
@@ -167,42 +197,29 @@ impl ClientState {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+    use std::time::Instant;
+
     use super::ClientState;
+    use super::NetworkRecoveryCoordinator;
 
     #[test]
-    fn runtime_rescan_joiners_share_active_run_id() {
+    fn deferred_retry_is_consumed_once() {
         let state = ClientState::default();
-
-        let (started_first, first_handle) = state.begin_or_join_runtime_rescan();
-        let (started_second, second_handle) = state.begin_or_join_runtime_rescan();
-
-        assert!(started_first);
-        assert!(!started_second);
-        assert_eq!(first_handle.run_id(), second_handle.run_id());
-        assert!(state.is_runtime_rescan_running());
-
-        state.finish_runtime_rescan(&first_handle);
-
-        assert!(!state.is_runtime_rescan_running());
-        assert_eq!(
-            state.last_completed_runtime_rescan_run_id(),
-            first_handle.run_id()
-        );
+        state.defer_retry_invalid_network_disks();
+        assert!(state.take_deferred_retry_invalid_network_disks());
+        assert!(!state.take_deferred_retry_invalid_network_disks());
     }
 
     #[test]
-    fn runtime_rescan_assigns_a_new_run_id_after_completion() {
-        let state = ClientState::default();
+    fn recovery_wake_before_wait_is_not_lost() {
+        let coordinator = NetworkRecoveryCoordinator::default();
+        coordinator.wake();
 
-        let (_, first_handle) = state.begin_or_join_runtime_rescan();
-        state.finish_runtime_rescan(&first_handle);
+        let started = Instant::now();
+        let revision = coordinator.wait(0, Duration::from_secs(1));
 
-        let (started_second, second_handle) = state.begin_or_join_runtime_rescan();
-
-        assert!(started_second);
-        assert!(second_handle.run_id() > first_handle.run_id());
-
-        state.finish_runtime_rescan(&second_handle);
-        assert!(!state.is_runtime_rescan_running());
+        assert_eq!(revision, 1);
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 }

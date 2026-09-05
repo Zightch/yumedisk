@@ -160,8 +160,9 @@ impl NetworkRuntime {
 
     pub fn open_session_one_shot(
         &self,
-        request: NetworkSessionRequest,
+        mut request: NetworkSessionRequest,
     ) -> Result<OpenedNetworkSession, NetworkClientError> {
+        request.reconnect = ReconnectPolicy::Disabled;
         self.open_session_with_setup_and_phase(request, |_| {}, true)
     }
 
@@ -1697,6 +1698,13 @@ mod tests {
                 .expect("endpoint should exist")
                 .phase,
             EndpointPhase::Online(ConnectionGeneration::new(1))
+        );
+        assert_eq!(
+            runtime
+                .session_snapshot(LogicalSessionId::new(52))
+                .expect("one-shot session should exist")
+                .reconnect,
+            ReconnectPolicy::Disabled
         );
 
         runtime.close_all();

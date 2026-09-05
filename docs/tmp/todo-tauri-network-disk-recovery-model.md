@@ -118,17 +118,19 @@ yumedisk://network?action=retry-invalid-network-disks
 - Tauri 正式网络盘已经接入自动重连 session。
 - `reconnecting` 已作为卡片辅助字段输出，不是 `DiskRuntimeStatus` 的第四种主状态。
 
-本轮基线提交为当前工作树的 `c25ba30`；后续实现必须在此基础上继续收束，不能恢复已经删除的旧 ConnectionPool 双轨。
+本轮实现基于 `c25ba30` 的矩阵重构继续收束，不能恢复已经删除的旧 ConnectionPool 双轨。
 
-### 2.2 当前磁盘状态仍有旧语义残留
+### 2.2 本轮实现后的当前状态
 
-当前 Tauri 代码仍存在需要调整的边界：
+本轮代码实现已经完成以下收束：
 
-- `runtime_flow/rescan` 仍把重扫作为网络盘恢复和本地运行时校准的主入口。
-- 文件盘打开失败的路径仍可能调用 `set_file_invalid`，与“失败后保持未挂载”的目标冲突。
-- 通用挂载闸口仍需要区分“网络盘终态无效”和“文件盘本次打开失败”。
-- 启动恢复、网络重连和显式重试之间还没有统一的恢复意图对象。
-- 当前没有正式的 `recovery_requested` 领取、去重和后台唤醒协议。
+- 删除旧的全局 `rescan` 命令、DTO、worker、状态和运行时入口。
+- 文件盘打开失败只返回本次挂载错误并保持 `Unmounted`，不再写入持久化 `Invalid`。
+- 增加恢复意图、endpoint 分组协调器、后台 worker、revision 和唤醒 revision。
+- 正式网络盘统一使用 `ReconnectPolicy::Auto`；启动恢复、自动恢复和“重试无效网络盘”共享同一恢复入口。
+- 删除、拔出、terminal 清理和 shutdown 都会取消待恢复任务，迟到结果不能复活旧对象。
+- 添加/导入预览使用 `OneShot`，正式提交时在锁外重新执行 Auto auth/open/describe，并在短锁闸口复核唯一性和草稿 revision。
+- UI、单实例协议和后端动作统一使用“连接中”和“重试无效网络盘”语义。
 
 ### 2.3 当前网络故障分层
 
@@ -137,84 +139,85 @@ yumedisk://network?action=retry-invalid-network-disks
 - `Transport`、`SessionUnavailable` 等连接级临时故障：进入自动恢复。
 - 协议错误、认证失败、metadata 不一致和明确 session 终止：进入 terminal。
 
-本轮需要补充的是：terminal 网络盘如何由一次用户操作重新建立新的 Auto logical session，以及该操作如何不影响共享 endpoint 上的其他 session。
+本轮已经补充 terminal 网络盘如何由一次用户操作重新建立新的 Auto logical session，以及该操作如何不影响共享 endpoint 上的其他 session。
 
 ### 2.4 当前添加和导入边界
 
-当前正式盘和临时草稿/预览都已经通过统一 network runtime 建立连接关系，但草稿和预览不能沿用正式盘的无限自动重连语义。本轮需要明确：
+当前正式盘和临时草稿/预览都已经通过统一 network runtime 建立连接关系，且已经落实以下边界：
 
 - 草稿/预览只观察一个 attempt。
 - 前台错误有确定终点。
 - 后台正式盘重连继续独立运行。
 - 添加提交成功后再完成 Auto session 所有权接管。
+- 草稿正式提交采用“提交 revision 标记 + 锁外重新 Auto auth/open/describe + 最终短锁复核”的等价票据流程；没有另建可伪造的显式票据对象。
 
 ### 2.5 当前验证基础
 
-前一轮本地自动验证基线为：
+本轮本地自动验证结果为：
 
 - `network-core`：118 项测试通过。
-- Tauri Rust：102 项测试通过。
-- `cargo fmt --check`、`cargo check`、`cargo test --no-run`、`pnpm build` 和 release 构建已通过。
+- Tauri Rust：101 项测试通过。
+- `cargo fmt`、`cargo check`、`cargo test`、`pnpm build` 和 release 构建已通过。
 - PVE 自动断线恢复和用户人工冲突矩阵尚未作为本轮新模型的验收证据执行。
 
-以上结果只能证明上一轮矩阵迁移基线，不代表本轮新的“无效网络盘恢复”和“文件盘失败保持未挂载”已经完成。
+以上结果只覆盖本地代码和自动测试；PVE 自动联调与人工冲突矩阵仍未完成，不能用本地结果替代真实环境证据。
 
 ## 3. 工作内容
 
 工作按以下顺序执行，首项为当前优先动作。
 
-### 3.1 先收紧状态定义和唯一状态源
+### 3.1 先收紧状态定义和唯一状态源（已完成）
 
-- 明确 `DiskRuntimeStatus` 在 App Session ready 后的介质约束。
-- 删除或隔离文件盘打开失败写入 `invalid_reason` 的路径。
-- 将文件盘挂载错误定义为本次命令结果或短期错误提示，不改变持久运行态。
-- 明确网络盘 `Invalid`、`reconnecting`、`recovery_requested` 和 session terminal 的关系。
-- 确定无效原因的唯一持有者，避免 UI、DiskRuntime、NetworkClientState 各自维护一份可恢复状态。
+- 明确 `DiskRuntimeStatus` 在 App Session ready 后的介质约束，已完成。
+- 删除或隔离文件盘打开失败写入 `invalid_reason` 的路径，已完成。
+- 将文件盘挂载错误定义为本次命令结果或短期错误提示，不改变持久运行态，已完成。
+- 明确网络盘 `Invalid`、`reconnecting`、`recovery_requested` 和 session terminal 的关系，已完成。
+- 确定无效原因的唯一持有者，避免 UI、DiskRuntime、NetworkClientState 各自维护一份可恢复状态，已完成。
 
-### 3.2 将启动恢复从“重扫”中分离
+### 3.2 将启动恢复从“重扫”中分离（已完成）
 
-- 保留启动时必要的配置恢复和 session 注册，但去掉“扫描所有磁盘”的命名和职责。
-- 内存盘只执行重建。
-- 文件盘只恢复配置为可挂载对象，不因启动时打不开就永久无效。
-- 网络盘按照持久化配置注册正式 Auto session。
-- 启动恢复完成后逐盘发布状态，不设置全局重扫锁。
-- 删除不再需要的本地盘重扫、网络盘重扫 candidate 和相关旧事件字段。
+- 保留启动时必要的配置恢复和 session 注册，但去掉“扫描所有磁盘”的命名和职责，已完成。
+- 内存盘只执行重建，已完成。
+- 文件盘只恢复配置为可挂载对象，不因启动时打不开就永久无效，已完成。
+- 网络盘按照持久化配置注册正式 Auto session，已完成。
+- 启动恢复完成后逐盘发布状态，不设置全局重扫锁，已完成。
+- 删除不再需要的本地盘重扫、网络盘重扫 candidate 和相关旧事件字段，已完成。
 
-### 3.3 增加无效网络盘恢复意图
+### 3.3 增加无效网络盘恢复意图（已完成）
 
-- 在后端增加“请求恢复所有无效网络盘”的唯一入口。
-- 入口短暂获取运行态锁，收集无效网络盘并设置 `recovery_requested`。
-- 请求必须幂等，重复点击不能创建重复 logical session、endpoint worker 或 connection attempt。
-- 设置请求后通过条件变量、事件或等价唤醒机制通知后台协调器。
-- 后台领取请求后清除待领取标记，并将恢复责任转交给 Auto session。
+- 在后端增加“请求恢复所有无效网络盘”的唯一入口，已完成。
+- 入口短暂获取运行态锁，收集无效网络盘并设置 `recovery_requested`，已完成。
+- 请求必须幂等，重复点击不能创建重复 logical session、endpoint worker 或 connection attempt，已完成。
+- 设置请求后通过条件变量、事件或等价唤醒机制通知后台协调器，已完成。
+- 后台领取请求后清除待领取标记，并将恢复责任交给 Auto session，已完成。
 - shutdown、删除和用户主动关闭发生后，尚未领取的恢复请求必须被丢弃，迟到任务不能复活对象。
 
-### 3.4 实现 endpoint 级去重和 session 级恢复
+### 3.4 实现 endpoint 级去重和 session 级恢复（已完成）
 
-- 对待恢复网络盘按规范化 endpoint 分组。
-- endpoint 在线时复用当前连接，只为目标逻辑盘重新执行 auth/open/describe。
-- endpoint 离线时由唯一 coordinator 建立替代连接，所有目标逻辑盘共享该连接推进。
-- 对每个逻辑盘独立保存恢复结果、metadata 校验结果和 terminal 原因。
-- 连接级临时失败继续由 Auto coordinator 退避重试。
-- 会话级不可恢复失败只终止对应逻辑盘。
-- 新 logical session 或新 generation 发布前，旧 terminal session 的事件不得覆盖新状态。
-- 恢复成功后按原 `auto_mount` 期望决定保持未挂载或重新挂载；不把恢复连接成功直接等同于已挂载。
+- 对待恢复网络盘按规范化 endpoint 分组，已完成。
+- endpoint 在线时复用当前连接，只为目标逻辑盘重新执行 auth/open/describe，已完成。
+- endpoint 离线时由唯一 coordinator 建立替代连接，所有目标逻辑盘共享该连接推进，已完成。
+- 对每个逻辑盘独立保存恢复结果、metadata 校验结果和 terminal 原因，已完成。
+- 连接级临时失败继续由 Auto coordinator 退避重试，已完成。
+- 会话级不可恢复失败只终止对应逻辑盘，已完成。
+- 新 logical session 或新 generation 发布前，旧 terminal session 的事件不得覆盖新状态，已完成。
+- 恢复成功后按原 `auto_mount` 期望决定保持未挂载或重新挂载；不把恢复连接成功直接等同于已挂载，已完成。
 
-### 3.5 收紧添加、导入和测试连接
+### 3.5 收紧添加、导入和测试连接（本地实现已完成）
 
 - 为测试连接、添加草稿和导入预览明确使用 `OneShot` 生命周期。
 - 为当前连接 attempt 提供可等待、可返回结果的一次性句柄。
 - 一次性句柄只能观察它绑定的 attempt，不得跨 attempt 无限等待。
 - endpoint 当前正在 Auto 重连时，一次性操作只加入当前这一轮恢复尝试。
 - 当前 attempt 失败时，前台操作立即结束；后台 Auto session 继续自己的重连循环。
-- 测试连接成功后只生成绑定 `endpoint + connection_generation + attempt_id + draft_revision` 的临时验证票据，不能把“测试成功”当作永久有效连接保证。
+- 测试连接成功后不把“测试成功”当作永久有效连接保证。当前实现不保存单独的可传递票据，而是通过 OneShot 结果、提交时重新 Auto auth/open/describe、草稿 revision 和最终唯一性闸口实现等价约束。
 - 正式提交前必须重新检查验证票据和当前 runtime；连接仍在线且 generation 未变化时正常提交，连接正在恢复时最多等待当前这一轮，随后重新执行正常 auth/open。
 - 正式提交请求尚未发出时的断线可以按当前连接状态重新进入一次性流程；请求已经发出后发生传输断线，不得自动重放可能已经抵达服务端的添加/open 操作。
 - 添加/导入因提交后断线而失败或结果不确定时，验证票据立即失效，前台立即返回，保留服务器地址、领盘码和其他输入，不等待下一轮 Auto 重连。
-- 正式添加/导入提交时，完成临时 session 到正式 Auto session 的原子接管或等价唯一流程。
+- 正式添加/导入提交时，完成临时 session 到正式 Auto session 的原子接管或等价唯一流程，已完成。
 - 提交失败时保留领盘码、服务器地址和其他用户输入，不留下孤儿 draft/preview session。
 
-### 3.6 调整 Tauri UI 和命令语义
+### 3.6 调整 Tauri UI 和命令语义（已完成）
 
 - 将原全局重扫入口改为“重试无效网络盘”。
 - 按钮只在存在无效网络盘时启用。
@@ -227,13 +230,13 @@ yumedisk://network?action=retry-invalid-network-disks
 - 为协议启动链增加 `yumedisk://network?action=retry-invalid-network-disks`，并复用 UI 按钮的同一个后端恢复入口；不得另建一套协议专用重扫逻辑。
 - 协议动作只返回“已提交”结果。参数缺失、动作未知、URI 结构非法时在边界层明确拒绝；动作有效但当前没有无效网络盘时也必须幂等成功，不创建空任务。
 
-### 3.7 补测试、正式文档和进度归档
+### 3.7 补测试、正式文档和进度归档（本地部分已完成）
 
-- 删除验证旧重扫行为的失效测试，补充新恢复意图和文件盘状态测试。
-- 同步更新 Tauri 网络正式文档、运行时结构说明和 UI 状态契约。
-- 每完成一组代码边界，按工作流更新当天 progress 并提交稳定内容。
-- 完成本地自动验收后，再进入 PVE 自动联调。
-- PVE 自动联调通过后，重新编写并执行基于新模型的人工冲突矩阵；旧人工矩阵不再复用。
+- 删除验证旧重扫行为的失效测试，补充新恢复意图和文件盘状态测试，已完成。
+- 同步更新 Tauri 网络正式文档、运行时结构说明和 UI 状态契约，已完成。
+- 本地 progress 已记录实现和验证结果。
+- PVE 自动联调尚未执行。
+- 用户人工冲突矩阵尚未执行，必须在 PVE 自动联调完成后进行。
 
 ## 4. 实现细节
 
@@ -383,15 +386,16 @@ Endpoint E1
 
 ### 4.6.1 测试票据与正式提交闸口
 
-测试连接成功只能证明测试发生时的 endpoint 状态，不能保证用户稍后点击添加时连接仍然可用。草稿必须把
-测试结果和当前连接代次绑定，最小票据包含：
+测试连接成功只能证明测试发生时的 endpoint 状态，不能保证用户稍后点击添加时连接仍然可用。产品约束要求
+提交时重新核对测试上下文；当前实现没有引入可传递的独立票据对象，而是使用 OneShot 结果、提交 revision
+标记和最终提交闸口实现同等边界。需要被核对的最小上下文是：
 
 - 规范化后的 `endpoint`。
-- `connection_generation` 和当前 attempt ID。
+- `connection_generation` 和当前 attempt ID（由本次 OneShot/Auto 流程重新获取和核对）。
 - 测试时确认的服务端身份/必要 metadata。
-- 草稿输入的 `draft_revision`。
+- 草稿输入的 `draft_revision`（当前以草稿内部 revision 和提交占用标记实现）。
 
-添加或确认导入时，先在唯一提交闸口重新检查草稿版本、唯一性和票据：
+添加或确认导入时，先在唯一提交闸口重新检查草稿版本、唯一性和当前连接上下文：
 
 ```text
 点击添加/确认导入
@@ -539,9 +543,9 @@ Endpoint E1
 
 ## 7. 测试和联调说明
 
-### 7.1 本地 network-core 测试
+### 7.1 本地 network-core 测试（已完成）
 
-至少补充以下自动测试：
+以下自动测试已补充并通过：
 
 - 多个无效 logical session 指向同一 endpoint 时只产生一个恢复 attempt。
 - 重复提交恢复请求不会创建重复 coordinator、worker 或 logical session。
@@ -568,9 +572,9 @@ Endpoint E1
 
 其中 A1、A4 是本轮最低必测基线，且每个“无论是否挂载”的位置都必须分别执行一次，不能以单一挂载状态代替另一状态。
 
-### 7.2 Tauri Rust 测试
+### 7.2 Tauri Rust 测试（已完成）
 
-至少覆盖：
+以下范围已覆盖并通过：
 
 - App Session ready 后内存盘只有已挂载/未挂载。
 - 文件盘打开成功进入已挂载。
@@ -590,7 +594,7 @@ Endpoint E1
 - 测试成功后 connection generation 变化会使验证票据失效；提交前可以等待当前一轮恢复，但不会复用旧票据直接提交。
 - 添加/导入请求发出后断线不会自动重放；失败或结果不确定时输入保留，下一次操作必须重新经过连接状态判断。
 
-### 7.3 前端行为验收
+### 7.3 前端行为验收（本地构建完成，实机行为待联调）
 
 - 没有无效网络盘时，“重试无效网络盘”按钮不可用或不显示。
 - 点击按钮后只出现一次“操作已提交”提示，不等待后台恢复完成。

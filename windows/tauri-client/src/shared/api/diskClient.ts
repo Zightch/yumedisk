@@ -15,8 +15,7 @@ import type {
   EjectDiskRequest,
   HomeDiskListSnapshot,
   PickRawFilePathResponse,
-  RuntimeRescanStartResponse,
-  RuntimeRescanState,
+  RetryInvalidNetworkDisksResponse,
   UpdateDiskRequest,
 } from "../../entities/disk/model";
 
@@ -24,12 +23,8 @@ export async function queryHomeDiskList(): Promise<HomeDiskListSnapshot> {
   return invoke<HomeDiskListSnapshot>("query_home_disk_list");
 }
 
-export async function rescanRuntimeDisks(): Promise<RuntimeRescanStartResponse> {
-  return invoke<RuntimeRescanStartResponse>("rescan_runtime_disks");
-}
-
-export async function queryRuntimeRescanState(): Promise<RuntimeRescanState> {
-  return invoke<RuntimeRescanState>("query_runtime_rescan_state");
+export async function retryInvalidNetworkDisks(): Promise<RetryInvalidNetworkDisksResponse> {
+  return invoke<RetryInvalidNetworkDisksResponse>("retry_invalid_network_disks");
 }
 
 export async function createMemoryDisk(

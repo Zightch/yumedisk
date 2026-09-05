@@ -6,7 +6,7 @@ mod query;
 mod runtime;
 mod update;
 
-use tauri::{AppHandle, State};
+use tauri::State;
 
 use crate::api_error::ApiError;
 use crate::state::client_state::ClientState;
@@ -21,16 +21,6 @@ pub fn query_managed_disks(state: State<'_, ClientState>) -> QueryManagedDisksRe
 #[tauri::command]
 pub fn query_home_disk_list(state: State<'_, ClientState>) -> QueryHomeDiskListResponse {
     query::query_home_disk_list(&state)
-}
-
-#[tauri::command]
-pub fn rescan_runtime_disks(app: AppHandle) -> Result<RuntimeRescanStartResponse, ApiError> {
-    runtime::rescan_runtime_disks(app)
-}
-
-#[tauri::command]
-pub fn query_runtime_rescan_state(state: State<'_, ClientState>) -> RuntimeRescanStateResponse {
-    query::query_runtime_rescan_state(&state)
 }
 
 #[tauri::command]

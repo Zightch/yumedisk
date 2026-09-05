@@ -1,11 +1,9 @@
 use std::sync::Mutex;
 
-use backend_rust::BackendContext;
-use network_core::client::SessionMetadata;
-
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkDiskKey;
+use backend_rust::BackendContext;
 
 use super::lock_network_client;
 use super::session_ops;
@@ -30,6 +28,7 @@ pub fn invalidate_runtime_by_key(
 ) {
     let opened_session = {
         let mut network_client = lock_network_client(network_client_mutex);
+        network_client.cancel_recovery(key);
         network_client.remove_opened_session(key)
     };
 
@@ -76,28 +75,6 @@ pub fn invalidate_runtime_by_local_disk_id(
     true
 }
 
-pub fn set_network_runtime_unmounted(
-    backend: &BackendContext,
-    runtime_store: &mut DiskRuntimeStore,
-    local_disk_id: &str,
-    metadata: SessionMetadata,
-) {
-    if let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) {
-        detach_managed_disk_if_mounted(backend, runtime);
-        runtime.set_network_unmounted(metadata.disk_size_bytes, metadata.read_only);
-    }
-}
-
-pub fn refresh_network_runtime(
-    runtime_store: &mut DiskRuntimeStore,
-    local_disk_id: &str,
-    metadata: SessionMetadata,
-) {
-    if let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) {
-        runtime.refresh_network_metadata(metadata.disk_size_bytes, metadata.read_only);
-    }
-}
-
 pub fn set_network_runtime_invalid(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
@@ -116,6 +93,7 @@ pub fn close_opened_session_for_cleanup(
 ) -> bool {
     let opened_session = {
         let mut network_client = lock_network_client(network_client_mutex);
+        network_client.cancel_recovery(key);
         network_client.remove_opened_session(key)
     };
     if let Some(opened_session) = opened_session {

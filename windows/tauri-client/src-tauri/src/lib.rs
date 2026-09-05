@@ -20,8 +20,8 @@ use crate::backend::persistence_service;
 use crate::commands::window;
 use crate::state::client_state::ClientState;
 use crate::workflow::backend_runtime;
+use crate::workflow::network_recovery;
 use crate::workflow::network_runtime;
-use crate::workflow::runtime_rescan;
 use tauri::image::Image;
 use tauri::menu::{MenuBuilder, MenuEvent, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -100,10 +100,6 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
             if state.is_exiting() {
                 break;
             }
-            if state.is_runtime_rescan_running() {
-                continue;
-            }
-
             let (changed, app_session_event) = {
                 let mut disk_catalog = state
                     .disk_catalog
@@ -152,7 +148,7 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
             previous_reconnecting_disks = current_reconnecting_disks;
 
             if changed || cache_busy_changed || reconnecting_changed {
-                let _ = app.emit(runtime_rescan::RUNTIME_DISKS_CHANGED_EVENT, ());
+                let _ = app.emit(network_recovery::RUNTIME_DISKS_CHANGED_EVENT, ());
             }
             if let Some(app_session_event) = app_session_event {
                 let _ = app.emit(
@@ -214,6 +210,9 @@ pub fn run() {
                 browser_import_preview::handle_startup_action(app.handle(), &protocol_uri);
             }
             spawn_runtime_event_watcher(app.handle().clone());
+            if let Some(state) = app.try_state::<state::client_state::ClientState>() {
+                state.start_network_recovery_worker(app.handle().clone());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -253,8 +252,7 @@ pub fn run() {
             commands::diagnostics::stop_diagnostics,
             commands::disk::query_managed_disks,
             commands::disk::query_home_disk_list,
-            commands::disk::rescan_runtime_disks,
-            commands::disk::query_runtime_rescan_state,
+            commands::network_disk::retry_invalid_network_disks,
             commands::disk::create_memory_disk,
             commands::disk::pick_raw_file_path,
             commands::disk::pick_new_raw_file_path,

@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
@@ -109,8 +108,6 @@ pub struct UpdateDiskRequest {
 
 const MIB_BYTES: u64 = 1024 * 1024;
 const MAX_DENSE_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
-const INVALID_FILE_REASON: &str = "文件路径必须指向已存在文件";
-
 pub fn query_managed_disks(backend: &BackendContext) -> Vec<ManagedDiskSnapshot> {
     backend.snapshot_managed_disks()
 }
@@ -233,9 +230,7 @@ pub fn create_file_disk(
             file_path.to_string(),
             0,
             false,
-            DiskRuntimeStatus::Invalid {
-                reason: INVALID_FILE_REASON.to_string(),
-            },
+            DiskRuntimeStatus::Unmounted,
             None,
         ),
     };
@@ -352,11 +347,12 @@ pub fn mount_local_disk(
         ));
     }
 
-    if runtime.invalid_reason().is_some() {
+    if !runtime.is_file() && runtime.invalid_reason().is_some() {
+        let reason = runtime.invalid_reason().map(str::to_owned);
         return Err(ApiError::new(
             "disk-invalid",
             "磁盘当前无效，不能挂载",
-            Some(INVALID_FILE_REASON.to_string()),
+            reason,
         ));
     }
 
@@ -450,9 +446,7 @@ pub fn eject_local_disk(
         Ok(probe) => {
             runtime.set_file_unmounted(probe.capacity_bytes, probe.read_only);
         }
-        Err(_) => {
-            runtime.set_file_invalid(INVALID_FILE_REASON.to_string());
-        }
+        Err(_) => runtime.set_file_unmounted(0, false),
     }
 
     Ok(())
@@ -490,11 +484,7 @@ pub fn prepare_deleted_local_runtime(
                     .runtime
                     .set_file_unmounted(probe.capacity_bytes, probe.read_only);
             }
-            Err(_) => {
-                removed_runtime
-                    .runtime
-                    .set_file_invalid(INVALID_FILE_REASON.to_string());
-            }
+            Err(_) => removed_runtime.runtime.set_file_unmounted(0, false),
         }
     }
 
@@ -580,54 +570,6 @@ pub fn update_disk(
     Ok(UpdatedDiskState { previous_snapshot })
 }
 
-pub fn rescan_local_runtime_disks(backend: &BackendContext, runtime_store: &mut DiskRuntimeStore) {
-    let duplicate_runtime_ids = collect_duplicate_file_runtime_ids(runtime_store);
-
-    for runtime in runtime_store.runtimes_mut() {
-        if runtime.is_memory() || runtime.is_network() {
-            continue;
-        }
-
-        if duplicate_runtime_ids.contains(runtime.local_disk_id()) {
-            if let Some(target_id) = runtime.mounted_target_id() {
-                let mut error_text = String::new();
-                if let Some(media) =
-                    backend.remove_managed_disk_with_media(target_id, Some(&mut error_text))
-                {
-                    drop(media);
-                }
-            }
-
-            runtime.set_file_invalid(persistence_service::DUPLICATE_FILE_REASON.to_string());
-            continue;
-        }
-
-        let Some(file_path) = runtime.file_path().map(str::to_string) else {
-            continue;
-        };
-
-        if let Some(target_id) = runtime.mounted_target_id() {
-            if persistence_service::probe_raw_file_media(&file_path).is_err() {
-                let mut error_text = String::new();
-                if let Some(media) =
-                    backend.remove_managed_disk_with_media(target_id, Some(&mut error_text))
-                {
-                    drop(media);
-                }
-
-                runtime.set_file_invalid(INVALID_FILE_REASON.to_string());
-            }
-
-            continue;
-        }
-
-        match persistence_service::probe_raw_file_media(&file_path) {
-            Ok(probe) => runtime.set_file_unmounted(probe.capacity_bytes, probe.read_only),
-            Err(_) => runtime.set_file_invalid(INVALID_FILE_REASON.to_string()),
-        }
-    }
-}
-
 fn ensure_unique_file_path(
     runtime_store: &DiskRuntimeStore,
     file_path: &str,
@@ -654,29 +596,6 @@ fn ensure_unique_file_path(
     }
 
     Ok(())
-}
-
-fn collect_duplicate_file_runtime_ids(runtime_store: &DiskRuntimeStore) -> BTreeSet<String> {
-    let mut seen_file_paths = HashMap::<String, String>::new();
-    let mut duplicate_runtime_ids = BTreeSet::new();
-
-    for runtime in runtime_store.runtimes() {
-        let Some(file_path) = runtime.file_path() else {
-            continue;
-        };
-        let Ok(normalized_path) = persistence_service::normalize_full_file_path(file_path) else {
-            continue;
-        };
-
-        if seen_file_paths.contains_key(&normalized_path) {
-            duplicate_runtime_ids.insert(runtime.local_disk_id().to_string());
-            continue;
-        }
-
-        seen_file_paths.insert(normalized_path, runtime.local_disk_id().to_string());
-    }
-
-    duplicate_runtime_ids
 }
 
 fn resolve_memory_kind(
@@ -800,7 +719,6 @@ mod tests {
     use std::time::SystemTime;
     use std::time::UNIX_EPOCH;
 
-    use backend_rust::BackendContext;
     use backend_rust::ManagedDiskSnapshot;
 
     use super::CreateFileDiskRequest;
@@ -810,9 +728,7 @@ mod tests {
     use super::create_file_disk;
     use super::create_new_file_disk;
     use super::map_home_disk_list_item_snapshot;
-    use super::rescan_local_runtime_disks;
     use super::update_disk;
-    use crate::backend::persistence_service;
     use crate::state::disk_runtime::DiskMediaConfig;
     use crate::state::disk_runtime::DiskRuntime;
     use crate::state::disk_runtime::DiskRuntimeStatus;
@@ -1175,67 +1091,6 @@ mod tests {
         .expect_err("duplicate runtime path should reject new file disk creation");
 
         assert_eq!(error.code, "file-disk-duplicate");
-    }
-
-    #[test]
-    fn rescan_local_runtime_disks_keeps_duplicate_runtime_invalid() {
-        let backend = BackendContext::default();
-        let mut runtime_store = DiskRuntimeStore::default();
-        let file_path = unique_test_file_path("rescan_duplicate_file_disk.img");
-        fs::write(&file_path, vec![0u8; 4096]).expect("test file should be created");
-        let duplicate_path = file_path
-            .parent()
-            .expect("temp file should have parent")
-            .join(".")
-            .join(file_path.file_name().expect("temp file should have name"));
-
-        runtime_store.insert_runtime(DiskRuntime::new_file(
-            "disk-1".to_string(),
-            "primary".to_string(),
-            false,
-            false,
-            0,
-            FileMediaKind::RawFile,
-            file_path.display().to_string(),
-            0,
-            false,
-            DiskRuntimeStatus::Invalid {
-                reason: "pending".to_string(),
-            },
-            None,
-        ));
-        runtime_store.insert_runtime(DiskRuntime::new_file(
-            "disk-2".to_string(),
-            "duplicate".to_string(),
-            false,
-            false,
-            0,
-            FileMediaKind::RawFile,
-            duplicate_path.display().to_string(),
-            0,
-            false,
-            DiskRuntimeStatus::Unmounted,
-            None,
-        ));
-
-        rescan_local_runtime_disks(&backend, &mut runtime_store);
-
-        let first = runtime_store
-            .find_runtime("disk-1")
-            .expect("first runtime should exist");
-        assert_eq!(first.status(), &DiskRuntimeStatus::Unmounted);
-
-        let second = runtime_store
-            .find_runtime("disk-2")
-            .expect("second runtime should exist");
-        assert_eq!(
-            second.status(),
-            &DiskRuntimeStatus::Invalid {
-                reason: persistence_service::DUPLICATE_FILE_REASON.to_string(),
-            },
-        );
-
-        let _ = fs::remove_file(file_path);
     }
 
     fn unique_test_file_path(file_name: &str) -> PathBuf {

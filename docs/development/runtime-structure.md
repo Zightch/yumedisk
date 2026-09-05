@@ -120,7 +120,7 @@
 - `network_core` 的 physical writer 每次只持有一个完整 frame，按 heartbeat、urgent、normal 选择下一帧；当前 frame 的明文与对应 TLS 密文未全部送入 socket 前不可切换。`close` 同时关闭队列、唤醒 poll 并 shutdown socket，使常驻 owner 确定退出。
 - `network_core::NetworkRuntime` 是 client endpoint、connection generation、logical session 与 wire binding 矩阵的唯一 owner。同 endpoint 的 acquire 由一个推进者串行建立连接，不同 endpoint 可并行；active acquire 使用 RAII 租约阻止 idle release。应用 shutdown 后，迟到连接、binding 和 notice 回调不得重建矩阵。
 - client 主动关闭 logical session 时，`SessionCloseNotice` 进入 urgent 队列，并只在同一个 1 秒总截止时间内等待当前完整控制帧交给 socket；该确认只属于 close 收束路径，不能进入普通控制或数据热路径，也不能打断已经开始发送的 frame。
-- `tauri-client` 网络重扫固定为“短锁收集与 endpoint 级全有或全无预留 + detached dispatcher + 不同 endpoint scoped worker + endpoint 级完整裁决提交”。在线、连接中、自动重连中和已有单次任务的 endpoint 在计划阶段跳过；远端盘键预留只由唯一 RAII guard 在正常、错误和 panic unwind 路径释放一次。提交必须重新校验当前盘键和 logical session，shutdown 后的迟到结果不得重新插入 session。
+- `tauri-client` 网络恢复固定为“短锁收集无效盘 + recovery intent 去重 + endpoint 分组 lease + 独立 worker”。在线或 Auto 恢复中的 logical session 直接复用；无效盘才提交恢复意图，worker 按 endpoint 持有 active acquire lease 后逐个执行正式 Auto auth/open/describe。连接级临时失败保留待恢复意图，不可恢复的 session 故障只影响对应盘；删除、shutdown 后的迟到结果不得重新插入或复活 session。
 - `server` 中的 writer、heartbeat、reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
 - `server/internal/transport.Runtime` 的 reader 是常驻单步 frame 推进；每个 frame 只进入一个明确 lane，heartbeat、lifecycle 和 bounded data scheduler 分别拥有自己的处理权。
 - `server/internal/transport.ClassifyFrame` 是业务连接的单一 frame 闸口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 边界校验，并把已解析的 `Frame` 交给 lane。

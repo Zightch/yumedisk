@@ -46,23 +46,9 @@ export interface HomeDiskListSnapshot {
   autoMountCount: number;
 }
 
-export interface RuntimeRescanState {
-  running: boolean;
-  lastCompletedRunId: number;
-}
-
-export interface RuntimeRescanStartResponse {
-  runId: number;
-  started: boolean;
-  running: boolean;
-}
-
-export type RuntimeRescanPhase = "started" | "finished" | "failed";
-
-export interface RuntimeRescanLifecycleEvent {
-  runId: number;
-  phase: RuntimeRescanPhase;
-  errorText: string | null;
+export interface RetryInvalidNetworkDisksResponse {
+  accepted: boolean;
+  requestedCount: number;
 }
 
 export interface CreateMemoryDiskRequest {
