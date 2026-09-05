@@ -1,19 +1,56 @@
-# IDE / tooling
 **/.idea/
-**/.codebuddy/
-**/.vs/
+**/__pycache__/
+**/.venv/
+**/.pytest_cache/
+**/.mypy_cache/
 **/.vscode/
+**/.devcontainer/
+**/.vs/
+**/.codebuddy/
+**/.cursor/
+**/typings/
 
-# Configuration files
-**/*.toml
+# build artifacts
+**/build
+**/build-*
+**/build_*
+**/.build
+**/.build-*
+**/.build_*
+**/out
+**/out-*
+**/out_*
+**/.out
+**/.out-*
+**/.out_*
+**/dist
+**/dist-*
+**/dist_*
+**/.dist
+**/.dist-*
+**/.dist_*
 
-# Native build outputs
-**/x64/
-**/build/
-**/build-*/
+# temporary files
+**/.DS_Store
+**/Thumbs.db
+**/*.user
+**/*.suo
+**/tmp
+**/tmp-*
+**/tmp_*
+**/.tmp
+**/.tmp-*
+**/.tmp_*
+**/Temporary
+!docs/tmp
+
+# cmake, vs
 **/cmake-build-*/
-**/out/
-**/Testing/
+**/CMakePresets.json
+**/CMakeUserPresets.json
+**/CMakeSettings.json
+**/env.cmake
+**/x64/
 
 # YumeDiskCert: keep generators, never commit certificate/key material
 windows/YumeDiskCert/**/*.cer
@@ -25,59 +62,42 @@ windows/YumeDiskCert/**/*.p12
 windows/YumeDiskCert/**/*.pvk
 windows/YumeDiskCert/**/*.spc
 
-
-# Frontend / Node.js
+# npm, pnpm
 **/node_modules/
-**/dist/
-**/.vite/
-**/coverage/
-!windows/yddr/native/winapi/src/coverage/
-!windows/yddr/native/winapi/src/coverage/**
-**/*.tsbuildinfo
-**/.pnpm-store/
-**/.npm/
-**/.yarn/*
-!**/.yarn/patches/
-!**/.yarn/plugins/
-!**/.yarn/releases/
-!**/.yarn/sdks/
-!**/.yarn/versions/
-**/npm-debug.log*
-**/pnpm-debug.log*
-**/yarn-debug.log*
-**/yarn-error.log*
-**/lerna-debug.log*
-**/pnpm-lock.yaml
 
-# Go
-**/go.sum
-**/go.work
-**/*.exe
-**/*.img
-
-# Tauri / Rust generated outputs
-**/src-tauri/target/
-**/src-tauri/gen/
-**/src-tauri/Cargo.lock
+# rust
 **/target/
-**/Cargo.lock
-!**/Cargo.toml
+**/gen/
+**/vortex-draw/output/
+
+# tauri
+**/.tauri/
+**/.cache/
+**/.turbo/
+**/coverage/
+
+**/*.pcap
+**/*.pcapng
+**/*.elf
+**/*.map
+**/*.log
+**/*.bin
+**/*.exe
+**/*.dll
+**/*.etl
+**/*.sr
+
+# lock files
+**/*.lock
+**/*-lock.*
+!**/Cargo.lock
+!**/package-lock.json
+!**/pnpm-lock.yaml
+
+# go
+**/go.sum
 
 # Project-local runtime / assets
 symbol/
 symbol.txt
 /storage/
-jsoncpp/
-
-# Temporary docs / scratch
-**/tmp/
-**/.tmp/
-**/tmp-*/
-**/.tmp-*/
-!docs/tmp/
-
-# Local environment
-**/env.cmake
-
-# Python
-**/__pycache__/
