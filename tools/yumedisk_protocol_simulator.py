@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-TOKEN_TTL_SECONDS = 30
+TOKEN_TTL_SECONDS = int(os.environ.get("YUMEDISK_SIMULATOR_TOKEN_TTL_SECONDS", "30"))
 DEFAULT_BASE_URL = "http://127.0.0.1:39081"
 
 

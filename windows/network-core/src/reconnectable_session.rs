@@ -818,6 +818,12 @@ pub(crate) struct ReconnectCoordinator {
     sessions: Mutex<BTreeMap<u64, Weak<ReconnectSession>>>,
     next_session_key: AtomicU64,
     worker_started: AtomicBool,
+    session_restore_requested: AtomicBool,
+}
+
+enum RecoveryWork {
+    ReconnectEndpoint { generation: u64, attempt: u64 },
+    RestoreSessions(RuntimeBinding),
 }
 
 impl ReconnectCoordinator {
@@ -827,6 +833,7 @@ impl ReconnectCoordinator {
             sessions: Mutex::new(BTreeMap::new()),
             next_session_key: AtomicU64::new(1),
             worker_started: AtomicBool::new(false),
+            session_restore_requested: AtomicBool::new(false),
         })
     }
 
@@ -878,6 +885,7 @@ impl ReconnectCoordinator {
                 last_session_id: session_id,
                 closing: false,
                 terminal_error: None,
+                restore_requested: false,
             }),
             wake: Condvar::new(),
             blocked_io: AtomicU64::new(0),
@@ -937,70 +945,166 @@ impl ReconnectCoordinator {
     }
 
     fn run_worker(self: Arc<Self>) {
-        let mut backoff = RECONNECT_INITIAL_BACKOFF;
+        let mut endpoint_backoff = RECONNECT_INITIAL_BACKOFF;
+        let mut session_backoff = RECONNECT_INITIAL_BACKOFF;
         loop {
-            let (generation, attempt) = {
-                let mut state = self
-                    .runtime
-                    .inner
-                    .state
-                    .lock()
-                    .expect("gateway runtime poisoned");
-                while !state.reconnect_requested && !state.closing {
-                    state = self
-                        .runtime
-                        .inner
-                        .wake
-                        .wait(state)
-                        .expect("gateway runtime poisoned");
+            let Some(work) = self.next_work() else {
+                return;
+            };
+
+            match work {
+                RecoveryWork::ReconnectEndpoint {
+                    generation,
+                    attempt,
+                } => {
+                    self.runtime
+                        .notify_connection_recovering(generation, attempt);
+                    let connection = GatewayConnection::new(self.runtime.inner.server_url.clone());
+                    self.runtime.configure_connection(&connection, generation);
+                    let result =
+                        self.restore_sessions(connection.clone(), generation, endpoint_backoff);
+                    match result {
+                        Ok(()) => {
+                            endpoint_backoff = RECONNECT_INITIAL_BACKOFF;
+                            session_backoff = RECONNECT_INITIAL_BACKOFF;
+                            let mut state = self
+                                .runtime
+                                .inner
+                                .state
+                                .lock()
+                                .expect("gateway runtime poisoned");
+                            if !state.closing && state.current.is_some() {
+                                state.phase = RECONNECT_STATE_ONLINE;
+                            }
+                            self.runtime.inner.wake.notify_all();
+                        }
+                        Err(error) if is_reconnect_retryable(&error) => {
+                            let _ = connection.close();
+                            self.runtime.drop_current_connection(generation);
+                            if !self.runtime.wait_before_retry(endpoint_backoff) {
+                                self.worker_finished();
+                                return;
+                            }
+                            endpoint_backoff = endpoint_backoff
+                                .saturating_mul(2)
+                                .min(RECONNECT_MAX_BACKOFF);
+                        }
+                        Err(error) => {
+                            let _ = connection.close();
+                            self.mark_all_terminal(error);
+                            self.worker_finished();
+                            return;
+                        }
+                    }
                 }
-                if state.closing || !self.has_open_sessions() {
-                    self.worker_finished();
-                    return;
+                RecoveryWork::RestoreSessions(binding) => {
+                    match self.restore_requested_sessions(&binding) {
+                        Ok(false) => session_backoff = RECONNECT_INITIAL_BACKOFF,
+                        Ok(true) => {
+                            if self.runtime.wait_on_current(session_backoff).is_err() {
+                                self.runtime.request_reconnect(binding.generation);
+                            }
+                            session_backoff =
+                                session_backoff.saturating_mul(2).min(RECONNECT_MAX_BACKOFF);
+                        }
+                        Err(_) => self.runtime.request_reconnect(binding.generation),
+                    }
                 }
+            }
+        }
+    }
+
+    fn next_work(&self) -> Option<RecoveryWork> {
+        let mut state = self
+            .runtime
+            .inner
+            .state
+            .lock()
+            .expect("gateway runtime poisoned");
+        loop {
+            if state.closing || !self.has_open_sessions() {
+                // Publish worker termination while holding the same runtime
+                // lock used by registration. A concurrent registration will
+                // therefore either observe this worker or start its successor.
+                self.worker_started.store(false, Ordering::Release);
+                return None;
+            }
+            if state.reconnect_requested {
                 state.reconnect_requested = false;
                 state.phase = RECONNECT_STATE_RECONNECTING;
                 state.next_generation = state.next_generation.saturating_add(1);
                 state.attempt_count = state.attempt_count.saturating_add(1);
-                (state.next_generation, state.attempt_count)
-            };
+                self.session_restore_requested
+                    .store(false, Ordering::Release);
+                return Some(RecoveryWork::ReconnectEndpoint {
+                    generation: state.next_generation,
+                    attempt: state.attempt_count,
+                });
+            }
+            if self.session_restore_requested.swap(false, Ordering::AcqRel) {
+                if let Some(binding) = state
+                    .current
+                    .as_ref()
+                    .filter(|binding| binding.connection.is_connected())
+                    .cloned()
+                {
+                    return Some(RecoveryWork::RestoreSessions(binding));
+                }
+                state.reconnect_requested = true;
+                continue;
+            }
+            state = self
+                .runtime
+                .inner
+                .wake
+                .wait(state)
+                .expect("gateway runtime poisoned");
+        }
+    }
 
-            self.runtime
-                .notify_connection_recovering(generation, attempt);
-            let connection = GatewayConnection::new(self.runtime.inner.server_url.clone());
-            self.runtime.configure_connection(&connection, generation);
-            let result = self.restore_sessions(connection.clone(), generation, backoff);
-            match result {
-                Ok(()) => {
-                    backoff = RECONNECT_INITIAL_BACKOFF;
-                    let mut state = self
-                        .runtime
-                        .inner
-                        .state
-                        .lock()
-                        .expect("gateway runtime poisoned");
-                    if !state.closing && state.current.is_some() {
-                        state.phase = RECONNECT_STATE_ONLINE;
-                    }
-                    self.runtime.inner.wake.notify_all();
+    fn restore_requested_sessions(
+        &self,
+        binding: &RuntimeBinding,
+    ) -> Result<bool, NetworkClientError> {
+        if !self
+            .runtime
+            .candidate_is_current(&binding.connection, binding.generation)
+        {
+            return Err(NetworkClientError::SessionUnavailable);
+        }
+
+        let pending = self
+            .session_list()
+            .into_iter()
+            .filter(|session| session.take_restore_request())
+            .collect::<Vec<_>>();
+        let mut retry = false;
+        for session in pending {
+            if !self
+                .runtime
+                .candidate_is_current(&binding.connection, binding.generation)
+            {
+                session.defer_restore();
+                return Err(NetworkClientError::SessionUnavailable);
+            }
+            match session.restore_on(&binding.connection, binding.generation) {
+                Ok(()) => {}
+                Err(error) if is_session_restore_retryable(&error) => {
+                    session.defer_restore();
+                    retry = true;
                 }
-                Err(error) if is_reconnect_retryable(&error) => {
-                    let _ = connection.close();
-                    self.runtime.drop_current_connection(generation);
-                    if !self.runtime.wait_before_retry(backoff) {
-                        self.worker_finished();
-                        return;
-                    }
-                    backoff = backoff.saturating_mul(2).min(RECONNECT_MAX_BACKOFF);
+                Err(NetworkClientError::Transport(error)) => {
+                    session.defer_restore();
+                    return Err(NetworkClientError::Transport(error));
                 }
-                Err(error) => {
-                    let _ = connection.close();
-                    self.mark_all_terminal(error);
-                    self.worker_finished();
-                    return;
-                }
+                Err(error) => session.mark_terminal(error),
             }
         }
+        if retry {
+            self.session_restore_requested
+                .store(true, Ordering::Release);
+        }
+        Ok(retry)
     }
 
     fn restore_sessions(
@@ -1089,6 +1193,21 @@ impl ReconnectCoordinator {
     fn request_reconnect(&self, generation: u64) {
         self.runtime.request_reconnect(generation);
     }
+
+    fn request_session_restore(&self) {
+        // Synchronize the predicate update with the condition-variable wait.
+        // Without this lock, notify_all could run after next_work checks the
+        // flag but immediately before it sleeps, leaving recovery stranded.
+        let _state = self
+            .runtime
+            .inner
+            .state
+            .lock()
+            .expect("gateway runtime poisoned");
+        self.session_restore_requested
+            .store(true, Ordering::Release);
+        self.runtime.inner.wake.notify_all();
+    }
 }
 
 #[derive(Debug)]
@@ -1110,6 +1229,7 @@ struct ReconnectSessionState {
     last_session_id: u64,
     closing: bool,
     terminal_error: Option<NetworkClientError>,
+    restore_requested: bool,
 }
 
 impl ReconnectSession {
@@ -1178,6 +1298,7 @@ impl ReconnectSession {
                     generation,
                 });
                 state.phase = RECONNECT_STATE_ONLINE;
+                state.restore_requested = false;
                 self.wake.notify_all();
                 self.coordinator.runtime.notify_session_binding_ready(
                     self.logical_session_id,
@@ -1195,14 +1316,58 @@ impl ReconnectSession {
         if state.closing || state.terminal_error.is_some() {
             return;
         }
-        if state
-            .current
-            .as_ref()
-            .is_some_and(|binding| binding.generation == generation)
+        if state.current.is_none()
+            || state
+                .current
+                .as_ref()
+                .is_some_and(|binding| binding.generation == generation)
         {
             state.current = None;
             state.phase = RECONNECT_STATE_SUSPENDED;
+            state.restore_requested = false;
         }
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn binding_lost(&self, generation: u64) -> bool {
+        {
+            let mut state = self.state.lock().expect("reconnect state poisoned");
+            if state.closing || state.terminal_error.is_some() {
+                return false;
+            }
+            if !state
+                .current
+                .as_ref()
+                .is_some_and(|binding| binding.generation == generation)
+            {
+                return false;
+            }
+            state.current = None;
+            state.phase = RECONNECT_STATE_SUSPENDED;
+            state.restore_requested = true;
+        }
+        self.wake.notify_all();
+        self.coordinator.request_session_restore();
+        true
+    }
+
+    fn take_restore_request(&self) -> bool {
+        let mut state = self.state.lock().expect("reconnect state poisoned");
+        if state.closing || state.terminal_error.is_some() || !state.restore_requested {
+            return false;
+        }
+        state.restore_requested = false;
+        true
+    }
+
+    fn defer_restore(&self) {
+        let mut state = self.state.lock().expect("reconnect state poisoned");
+        if state.closing || state.terminal_error.is_some() {
+            return;
+        }
+        state.current = None;
+        state.phase = RECONNECT_STATE_SUSPENDED;
+        state.restore_requested = true;
         self.wake.notify_all();
     }
 
@@ -1238,6 +1403,7 @@ impl ReconnectSession {
             state.current = None;
             state.phase = RECONNECT_STATE_TERMINAL;
             state.terminal_error = Some(error.clone());
+            state.restore_requested = false;
             state.last_session_id
         };
         self.wake.notify_all();
@@ -1287,7 +1453,22 @@ impl ReconnectSession {
             state.current = None;
             state.phase = RECONNECT_STATE_SUSPENDED;
             drop(state);
-            self.coordinator.request_reconnect(generation);
+            if self.coordinator.runtime.connection().is_some() {
+                let restore_session = {
+                    let mut state = self.state.lock().expect("reconnect state poisoned");
+                    if state.closing || state.terminal_error.is_some() || state.current.is_some() {
+                        false
+                    } else {
+                        state.restore_requested = true;
+                        true
+                    }
+                };
+                if restore_session {
+                    self.coordinator.request_session_restore();
+                }
+            } else {
+                self.coordinator.request_reconnect(generation);
+            }
             state = self.state.lock().expect("reconnect state poisoned");
             state = self.wake.wait(state).expect("reconnect state poisoned");
         }
@@ -1328,6 +1509,7 @@ impl ReconnectSession {
             }
             state.closing = true;
             state.phase = RECONNECT_STATE_CLOSING;
+            state.restore_requested = false;
             let binding = state.current.take();
             self.wake.notify_all();
             binding
@@ -1353,6 +1535,7 @@ impl ReconnectSession {
         state.closing = true;
         state.phase = RECONNECT_STATE_CLOSING;
         state.current = None;
+        state.restore_requested = false;
         self.wake.notify_all();
     }
 
@@ -1473,6 +1656,15 @@ fn is_reconnect_retryable(error: &NetworkClientError) -> bool {
         NetworkClientError::OpenRejected
             | NetworkClientError::SessionUnavailable
             | NetworkClientError::Transport(_)
+    )
+}
+
+fn is_session_restore_retryable(error: &NetworkClientError) -> bool {
+    matches!(
+        error,
+        NetworkClientError::UnauthorizedDisk { .. }
+            | NetworkClientError::OpenRejected
+            | NetworkClientError::SessionUnavailable
     )
 }
 

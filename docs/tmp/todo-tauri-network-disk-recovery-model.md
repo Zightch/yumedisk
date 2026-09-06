@@ -230,12 +230,13 @@ yumedisk://network?action=retry-invalid-network-disks
 - 为协议启动链增加 `yumedisk://network?action=retry-invalid-network-disks`，并复用 UI 按钮的同一个后端恢复入口；不得另建一套协议专用重扫逻辑。
 - 协议动作只返回“已提交”结果。参数缺失、动作未知、URI 结构非法时在边界层明确拒绝；动作有效但当前没有无效网络盘时也必须幂等成功，不创建空任务。
 
-### 3.7 补测试、正式文档和进度归档（本地部分已完成）
+### 3.7 补测试、正式文档和进度归档（自动部分已完成，A1 待修复）
 
 - 删除验证旧重扫行为的失效测试，补充新恢复意图和文件盘状态测试，已完成。
 - 同步更新 Tauri 网络正式文档、运行时结构说明和 UI 状态契约，已完成。
 - 本地 progress 已记录实现和验证结果。
-- PVE 自动联调尚未执行。
+- PVE 单盘在途写入断线续传，以及 A1-A9 组合矩阵自动联调已执行；A1 暴露出
+  `SessionCloseNotice(RouteLost)` 被误判为不可恢复错误的问题，A2-A9 通过。
 - 用户人工冲突矩阵尚未执行，必须在 PVE 自动联调完成后进行。
 
 ## 4. 实现细节
@@ -632,6 +633,56 @@ Endpoint E1
 11. 在主实例尚未 ready 时发送该 URI，确认动作暂存且 ready 后只提交一次；重复发送不产生重复连接或 worker。
 12. 关闭 Tauri，确认处于“连接中”的连接、I/O、target 和 worker 有界收束。
 
+2026-09-06 已完成 PVE 单盘断线恢复主路径联调：
+
+- 被测提交为 `ee0f681`。PVE 端 `tauri-client.exe` 大小为 `16245760` 字节，SHA-256 为
+  `59DB167937813FD9BD009F205B8427EC0174D66B7704DE847C334C155B6BFA26`。
+- Linux whole 使用同提交交叉构建产物，大小为 `8285685` 字节，SHA-256 为
+  `5722CE2CC7F2D9238E7F995626704419526C60194569A9F4F197BA546EA8D0FC`，监听
+  `0.0.0.0:10711`。
+- PVE 设备树确认 `YumeDiskKMDF`、`YumeDiskSCSI` 正常；自动挂载后出现 512 MiB 的
+  `Zightch YumeDisk`，明确为非系统、非启动虚拟磁盘。仅对该磁盘初始化 MBR、创建单分区并
+  快速格式化为 FAT32，盘符为 `F:`，卷标为 `YUMEJOINT`。
+- 基础 32 MiB 写入和回读 SHA-256 一致。
+- 使用 128 MiB 不可压缩随机文件，通过 `WriteThrough` 并逐 MiB `Flush(true)` 制造真实在途
+  写入。写入确认推进至 24 MiB 后终止 Linux whole；断线期间 Tauri 保持响应，磁盘 1、`F:`
+  和挂载状态均保留，写请求停留等待而未失败。
+- 重启同一 whole 后，服务端接受新的客户端连接，写入从 32 MiB 继续推进并最终完成
+  134217728 字节。源文件和目标文件 SHA-256 均为
+  `D111C366A1662231C015698C95F7238BE0D356CB3009FBD32A7353A5131D28EB`。
+
+本轮证据证明单 endpoint、单逻辑盘的“断线保盘、阻塞在途 I/O、自动重连、重新认证打开、继续
+写入并保持数据一致”主路径通过。
+
+随后使用 `tools/yumedisk_fault_proxy.py` 完成 A1-A9 组合矩阵。代理为纯 Python 常驻进程，保留
+进程内交互命令行，可在客户端连接存活期间使用 `fault set/clear/show`、`disconnect`、`stats`、
+`connections` 和 `routes` 动态调整故障及观察连接；代理按完整 Hello 和完整长度前缀帧转发，
+JSONL 只记录帧元数据，不记录业务 payload。认证失败、open 拒绝、Describe metadata 篡改、
+协议头错误、响应延迟和断连等故障均通过该代理按方向、opcode、出现次数、session 或 disk 定向
+注入。导入 OneShot 测试使用 `tools/yumedisk_protocol_simulator.py`，联调时仅通过环境变量延长
+token TTL，默认值仍为 30 秒。
+
+组合矩阵结果如下：
+
+| 用例 | 结果 | PVE/Linux 实机证据 |
+| --- | --- | --- |
+| A1 | **通过** | `SessionCloseNotice(RouteLost)` 只恢复命中的 Auto logical session。实机补齐了 gateway 在 storer 缺失时从 AuthStart 返回 `ErrAuthFailed` 的真实路径，并统一映射为可重试 `UnauthorizedDisk`。已挂载分支中 A 可持续读写且 8 MiB 文件哈希一致；未挂载分支中 A 保持未挂载、B 显示“已挂载 + 连接中”并在恢复后清除标签；两轮均保持单一 client TCP。 |
+| A2 | 通过 | 同 endpoint 的认证失败只令目标盘无效，正常盘和共享物理连接不受污染。 |
+| A3 | 通过 | metadata mismatch 与 session/storer 终态可分别裁决；一个 logical session 的 terminal 不会升级成 endpoint terminal。 |
+| A4 | 通过 | endpoint 初始离线时，已分别覆盖 A 未挂载和 A 自动挂载两个分支；连接恢复后 A 正常，B 认证失败、C Describe reserved 错误各自无效，每轮代理 `max_active=1`。自动挂载分支在 Windows 设备树中出现 128 MiB `Zightch YumeDisk`。 |
+| A5 | 通过 | endpoint 持续离线时三盘均保持“连接中”，恢复后由同一物理连接建立三个独立 session，没有提前无效。 |
+| A6 | 通过 | A 已挂载、C 未挂载、B 无效；恢复中通过 `yumedisk://network?action=retry-invalid-network-disks` 提交 B，主进程数量保持 1。B 加入同一 endpoint worker，A/C 主状态不变；恢复后 A/C 正常，错误凭据的 B 仍独立无效，代理 `max_active=1`。 |
+| A7 | 通过 | endpoint 1 故障时 endpoint 2 的 D 始终正常且不显示“连接中”；截图 `a7-endpoint-isolation.png` 已回传核对。 |
+| A8 | 通过 | 真实浏览器导入模拟器的 OneShot 在当前 attempt 约 5 秒失败后固定显示“认证或会话打开失败”；后续 Auto 只恢复正式 A/C，代理中没有 E session，失败预览未被后续成功倒灌。截图 `a8-auto-recovered-oneshot-fixed.png` 已回传核对，代理 `max_active=1`。 |
+| A9 | 通过 | endpoint 1 断线、正式盘处于恢复窗口时，通过真实托盘“退出”正常关闭 Tauri。进程退出后虚拟磁盘消失；恢复 endpoint 1 后 15 秒，PVE 上进程和磁盘均未复活，endpoint 1 代理 `accepted=0/active=0`，endpoint 2 代理也为 `active=0`。 |
+
+协议次实例联调还确认：管理员主实例必须由管理员第二实例发送 URI；非管理员进程受 Windows 完整性
+级别限制，打开主实例协议管道会得到 `拒绝访问 (os error 5)`。这属于联调调用前提，不计为恢复
+模型失败。
+
+因此，A1-A9 的自动组合证据已经完成；第 7.5 节人工导入、草稿、添加和恢复冲突矩阵尚未执行，
+不得标记为全部完成。
+
 ### 7.5 添加、导入和恢复冲突联调
 
 在自动联调通过后，重新建立符合新模型的人工矩阵，至少包含：
@@ -658,4 +709,5 @@ Endpoint E1
 - 失败后是否可以立即重复操作，是否存在残留任务或旧卡片复活。
 - 协议触发 URI、单实例转发结果、动作是否在 App Session ready 后执行，以及重复 URI 是否合并为一个恢复意图。
 
-本 TODO 在本地代码和自动测试完成后，再进入 PVE 自动联调；在真实联调证据完成前，不把网络盘恢复模型标记为最终完成。
+本 TODO 的本地实现、自动测试和 PVE 自动联调均已执行，A1-A9 自动矩阵全部通过。第 7.5 节人工
+冲突矩阵尚未执行；人工验收完成前，不把网络盘恢复模型标记为最终完成。

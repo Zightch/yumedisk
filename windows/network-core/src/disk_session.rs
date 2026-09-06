@@ -245,6 +245,12 @@ impl DiskSession {
         }
     }
 
+    pub(crate) fn request_session_restore(&self, generation: u64) -> bool {
+        self.reconnect
+            .as_ref()
+            .is_some_and(|reconnect| reconnect.binding_lost(generation))
+    }
+
     pub fn try_diagnostic_snapshot(&self) -> DiskSessionDiagnosticSnapshot {
         let (session_id, connection, reconnect_snapshot) = match &self.reconnect {
             Some(reconnect) => {

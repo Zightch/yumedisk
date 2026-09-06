@@ -109,11 +109,13 @@ impl ConnectionAuthenticator {
             }
         };
         let start_response =
-            match AuthStartResponse::decode_response(&start_response_payload, start_request_id) {
+            match AuthStartResponse::decode_response(&start_response_payload, start_request_id)
+                .map_err(map_auth_error(credentials.disk_id(), "auth_start"))
+            {
                 Ok(response) => response,
                 Err(error) => {
                     self.connection.fail_auth();
-                    return Err(NetworkClientError::Protocol(error));
+                    return Err(error);
                 }
             };
 
@@ -146,7 +148,7 @@ impl ConnectionAuthenticator {
         };
         let finish_response =
             match AuthFinishRequest::decode_response(&finish_response_payload, finish_request_id)
-                .map_err(map_auth_finish_error(credentials.disk_id()))
+                .map_err(map_auth_error(credentials.disk_id(), "auth_finish"))
             {
                 Ok(response) => response,
                 Err(error) => {
@@ -204,8 +206,9 @@ fn compute_proof(
     crypto_win32::hmac_sha512(&auth_verifier, &response.salt)
 }
 
-fn map_auth_finish_error<'a>(
+fn map_auth_error<'a>(
     disk_id: &'a str,
+    phase: &'static str,
 ) -> impl FnOnce(ProtocolClientError) -> NetworkClientError + 'a {
     move |error| match error {
         ProtocolClientError::GatewayStatus(ProtocolStatusCode::ErrAuthFailed) => {
@@ -214,7 +217,7 @@ fn map_auth_finish_error<'a>(
             }
         }
         ProtocolClientError::GatewayStatus(ProtocolStatusCode::ErrInvalidRequest) => {
-            NetworkClientError::InvalidState("auth_finish")
+            NetworkClientError::InvalidState(phase)
         }
         other => NetworkClientError::Protocol(other),
     }
@@ -382,6 +385,48 @@ mod tests {
         let authenticator = ConnectionAuthenticator::new(connection.clone());
 
         let error = authenticator
+            .authenticate(claim_code)
+            .expect_err("authenticate should fail");
+        assert_eq!(error.to_string(), "unauthorized-disk: A1b2C3d4E5f6G7h8");
+        assert_eq!(connection.phase_name(), "idle");
+
+        let _ = connection.close();
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn authenticate_maps_auth_start_failure_to_unauthorized_disk() {
+        let claim_code =
+            "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+        let address = listener.local_addr().expect("local addr should succeed");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+            let auth_start = read_frame_into(&mut stream, &mut buffer)
+                .expect("read auth start should succeed")
+                .to_vec();
+            let start_header =
+                crate::network::parse_request_header(&auth_start).expect("parse auth start");
+            let response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::AuthStart,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::ErrAuthFailed,
+                reserved: 0,
+                request_id: start_header.request_id,
+                session_id: 0,
+            }
+            .encode(&[]);
+            write_frame(&mut stream, &response).expect("write auth start failure");
+        });
+
+        let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
+        connection.connect().expect("connect should succeed");
+        let error = ConnectionAuthenticator::new(connection.clone())
             .authenticate(claim_code)
             .expect_err("authenticate should fail");
         assert_eq!(error.to_string(), "unauthorized-disk: A1b2C3d4E5f6G7h8");

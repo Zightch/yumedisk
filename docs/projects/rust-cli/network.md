@@ -358,7 +358,10 @@ I/O 的固定口径为：
 `docs/protocols/network` 只定义 session / connection / route 失效事实。当前 `rust-cli` 采用的具体策略是：
 
 - session 被主动关闭时：直接卸载并清理该盘
-- 收到 `SessionCloseNotice` 时：标记对应盘等待清理，然后卸载
+- 收到 `SessionCloseNotice(RouteLost)` 时：`reconnect=true` 只暂停对应 logical session，并在当前物理连接上重新执行 auth/open/describe；同 endpoint 其他盘不受影响
+- 收到 `SessionCloseNotice(GatewayShutdown)` 时：进入 endpoint 级自动重连
+- 收到其他明确终态 `SessionCloseNotice`，或 `reconnect=false` 收到 RouteLost 时：只终止并清理对应盘
+- RouteLost 恢复时，`AuthStart` 与 `AuthFinish` 返回的 `ErrAuthFailed` 都映射为可重试 `UnauthorizedDisk`；storer 恢复后继续在同一在线 connection 上完成 session binding
 - connection 断开或 `ConnHeartbeat` 超时时：
   - `reconnect=false` 的 session 沿用失效/清理策略
   - `reconnect=true` 的 session 保留挂载对象，清理旧 binding，进入等待并由 coordinator 自动恢复
@@ -436,12 +439,12 @@ connection 清理工作当前只发生在 session 关闭路径。
 - `SessionDataChangedNotice(session_id)` 只作用于匹配 `(server_url, session_id)` 的挂载
 - 若目标 session 当前已挂载到本地 managed disk，则调用本地 data-changed 通知入口
 - 若目标 session 当前仅处于已打开未挂载状态，则当前最小闭环直接忽略
-- `SessionCloseNotice(session_id)` 只标记匹配 `(server_url, session_id)` 的挂载
-- disconnect 只标记匹配 `server_url` 的全部挂载
+- `SessionCloseNotice(session_id)` 先由 `NetworkRuntime` 按 reason 和 binding generation 分流；RouteLost 的 Auto session 保持挂载并恢复 binding，终态才通知宿主清理匹配 logical session
+- disconnect 由 `NetworkRuntime` 将匹配 endpoint 的 Auto session 转入等待；宿主不直接按 `server_url` 批量卸载
 - 真实卸载动作在 `reap_dead_network_disks` / remove 流程中完成
 
 这保证了：
 
 - `SessionDataChangedNotice` 只表达数据变化，不触发 invalidation
-- `SessionCloseNotice` / disconnect 只负责标记失效
+- `SessionCloseNotice` / disconnect 的可恢复分支只更新矩阵和唤醒 coordinator，终态分支才标记失效
 - 真正的 backend 卸载仍走宿主自己的删除路径

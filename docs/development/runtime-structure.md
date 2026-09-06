@@ -119,6 +119,9 @@
 - `network_core` 的 TLS 业务热路径固定使用显式 I/O pump：可读时依次推进 `read_tls`、TLS record 处理和明文 frame 解码，可写时依次推进明文写入与 `write_tls` 密文排空；不使用会把 socket 等待隐藏在业务读写调用内的 TLS stream 包装。
 - `network_core` 的 physical writer 每次只持有一个完整 frame，按 heartbeat、urgent、normal 选择下一帧；当前 frame 的明文与对应 TLS 密文未全部送入 socket 前不可切换。`close` 同时关闭队列、唤醒 poll 并 shutdown socket，使常驻 owner 确定退出。
 - `network_core::NetworkRuntime` 是 client endpoint、connection generation、logical session 与 wire binding 矩阵的唯一 owner。同 endpoint 的 acquire 由一个推进者串行建立连接，不同 endpoint 可并行；active acquire 使用 RAII 租约阻止 idle release。应用 shutdown 后，迟到连接、binding 和 notice 回调不得重建矩阵。
+- `SessionCloseNotice(RouteLost)` 是 logical session binding 丢失事件，只允许暂停命中的 session，并在当前在线 connection 上重新执行 auth/open/describe；不得关闭或换代同 endpoint 的物理 connection。恢复期间发生 transport 故障时才提升为一次 endpoint 重连，由同一个 coordinator 在新 generation 上恢复全部仍存活的 Auto session。
+- session 恢复请求必须与 coordinator 条件变量使用同一 runtime 互斥边界发布，worker 退出标志必须在 session 注册使用的同一锁序中清除，避免丢唤醒和“已注册但无 worker”。关闭、terminal、旧 generation 或 metadata 不一致的结果只收束对应 logical session，不能复活已注销对象。
+- gateway 在 route 暂不可用时可能于 `AuthStart` 或 `AuthFinish` 返回 `ErrAuthFailed`；两个认证阶段必须统一映射为 session 恢复可重试的 `UnauthorizedDisk`。不能把 AuthStart 的同一状态遗留为通用协议错误，否则 storer 短暂离线会错误终止 logical session。
 - client 主动关闭 logical session 时，`SessionCloseNotice` 进入 urgent 队列，并只在同一个 1 秒总截止时间内等待当前完整控制帧交给 socket；该确认只属于 close 收束路径，不能进入普通控制或数据热路径，也不能打断已经开始发送的 frame。
 - `tauri-client` 网络恢复固定为“短锁收集无效盘 + recovery intent 去重 + endpoint 分组 lease + 独立 worker”。在线或 Auto 恢复中的 logical session 直接复用；无效盘才提交恢复意图，worker 按 endpoint 持有 active acquire lease 后逐个执行正式 Auto auth/open/describe。连接级临时失败保留待恢复意图，不可恢复的 session 故障只影响对应盘；删除、shutdown 后的迟到结果不得重新插入或复活 session。
 - `server` 中的 writer、heartbeat、reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。

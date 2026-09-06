@@ -115,6 +115,16 @@ endpoint offline
 gate 等待，不取消、不伪造成功、不由 Tauri 重建 target。协议拒绝、认证失败、metadata 不匹配和明确 session
 终止进入逻辑 session 终态，由事件 reconcile 唯一清理对应盘。
 
+gateway 下发 `SessionCloseNotice(RouteLost)` 时，只把该 wire binding 对应的 logical session 置为
+`WaitingConnection`，并在当前物理 connection 上重新执行 auth/open/describe。共享 endpoint 上其他盘的
+binding、generation、挂载和 I/O 不变。只有恢复过程中确认 transport 已断开，才升级为 endpoint 级恢复；
+`GatewayShutdown` 仍直接表达 endpoint 级恢复。禁用自动重连的 OneShot session 和其他明确终态 notice
+不会进入后台 session 恢复。
+
+storer 离线期间，gateway 可能在恢复认证的 `AuthStart` 阶段直接返回 `ErrAuthFailed`。该状态与
+`AuthFinish` 的认证失败统一映射为可重试 `UnauthorizedDisk`；它只维持当前盘的“连接中”，不能触发
+terminal reconcile。凭据在可达 storer 上被实际拒绝时，前台 OneShot 与初始建立流程仍按自身固定终点返回失败。
+
 ## 无效网络盘恢复
 
 UI 按钮和协议动作共享唯一后端入口：
