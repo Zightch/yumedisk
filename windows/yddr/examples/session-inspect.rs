@@ -76,6 +76,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             .iter()
             .flat_map(|file| file.events.iter()),
     )?;
+    print_application_diagnostics(
+        readback
+            .event_files
+            .iter()
+            .flat_map(|file| file.events.iter()),
+        &readback.dictionary.records,
+    )?;
     print_winapi_volume(
         readback
             .event_files
@@ -165,6 +172,89 @@ fn main() -> Result<(), Box<dyn Error>> {
         print!("{}", coverage.render());
     }
     Ok(())
+}
+
+fn print_application_diagnostics<'a>(
+    events: impl Iterator<Item = &'a EventRecord>,
+    dictionaries: &[yddr::DictionaryRecord],
+) -> Result<(), Box<dyn Error>> {
+    let strings = dictionaries
+        .iter()
+        .filter_map(|record| record.public_string_value().map(|value| (record.id(), value)))
+        .collect::<BTreeMap<_, _>>();
+    for event in events {
+        let Some(ProductEvent::Instant(point)) = decode_product_event(event)? else {
+            continue;
+        };
+        if point.boundary == yddr::runtime_boundary::ERROR_MAPPING && point.action == 1 {
+            println!(
+                "app_error code={} detail={} detail_bytes={} incident={} stack={}",
+                strings.get(&(point.operation_kind as u64)).copied().unwrap_or("<missing>"),
+                strings.get(&point.offset).copied().unwrap_or("<none>"),
+                point.value,
+                event.header.incident_id,
+                event.header.stack_id,
+            );
+            continue;
+        }
+        if point.boundary != yddr::runtime_boundary::APPLICATION_REQUEST {
+            continue;
+        }
+        match point.action {
+            100 => println!(
+                "app_matrix phase={} endpoints={} sessions={} incident={} stack={}",
+                point.operation_kind,
+                point.offset,
+                point.length,
+                event.header.incident_id,
+                event.header.stack_id,
+            ),
+            101 => println!(
+                "app_endpoint phase={} index={} url={} state={} state_id={} sessions={} incident={} stack={}",
+                point.lane,
+                point.value,
+                strings.get(&point.size_bytes).copied().unwrap_or("<missing>"),
+                endpoint_phase_name(point.flags),
+                point.offset,
+                point.length,
+                event.header.incident_id,
+                event.header.stack_id,
+            ),
+            102 => println!(
+                "app_session phase={} logical_id={} endpoint={} state={} binding_generation={} wire_session_id={} incident={} stack={}",
+                point.lane,
+                point.offset,
+                strings.get(&point.size_bytes).copied().unwrap_or("<missing>"),
+                session_phase_name(point.flags),
+                point.length,
+                point.value,
+                event.header.incident_id,
+                event.header.stack_id,
+            ),
+            103 => println!(
+                "app_session_meta phase={} logical_id={} state={} revision={} binding_generation={} desired_open={} reconnect_auto={} incident={} stack={}",
+                point.lane,
+                point.value,
+                session_phase_name(point.flags),
+                point.offset,
+                point.length,
+                (point.flags >> 16) & 1,
+                (point.flags >> 17) & 1,
+                event.header.incident_id,
+                event.header.stack_id,
+            ),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn endpoint_phase_name(code: u32) -> &'static str {
+    match code { 0 => "offline", 1 => "connecting", 2 => "online", 3 => "one-shot-reconnecting", 4 => "auto-reconnecting", 5 => "closing", _ => "unknown" }
+}
+
+fn session_phase_name(code: u32) -> &'static str {
+    match code & 0xff { 0 => "detached", 1 => "waiting-connection", 2 => "authenticating", 3 => "opening", 4 => "describing", 5 => "ready", 6 => "retry-waiting", 7 => "closing", 8 => "terminal", _ => "unknown" }
 }
 
 fn print_winapi_volume<'a>(

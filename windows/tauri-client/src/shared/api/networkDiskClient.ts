@@ -4,6 +4,7 @@ import type {
   CreateNetworkDraftRequest,
   DisposeNetworkDraftRequest,
   NetworkDraftSnapshot,
+  NetworkDraftSubmissionResult,
   RemoveNetworkDraftItemRequest,
   SubmitNetworkDraftRequest,
   TestNetworkConnectionRequest,
@@ -35,8 +36,8 @@ export async function removeNetworkDraftItem(
 
 export async function submitNetworkDraft(
   request: SubmitNetworkDraftRequest,
-): Promise<void> {
-  return invoke<void>("submit_network_draft", { request });
+): Promise<NetworkDraftSubmissionResult> {
+  return invoke<NetworkDraftSubmissionResult>("submit_network_draft", { request });
 }
 
 export async function disposeNetworkDraft(

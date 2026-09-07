@@ -68,14 +68,15 @@ where
                     continue;
                 }
 
-                let removed_draft_item = {
-                    let mut network_client = lock_network_client(network_client_mutex);
-                    cleanup::remove_draft_session_by_logical_session_id(
-                        &mut network_client,
-                        logical_session_id,
-                    )
+                let draft_item_exists = {
+                    let network_client = lock_network_client(network_client_mutex);
+                    network_client
+                        .draft_session_by_logical_session_id(logical_session_id)
+                        .is_some()
                 };
-                if removed_draft_item.is_some() {
+                if draft_item_exists {
+                    // A terminal session does not invalidate the draft.  Its claim
+                    // code is the recovery material used by the next submission.
                     session_ops::unregister_session(network_client_mutex, logical_session_id);
                     changed = true;
                 }
@@ -332,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn logical_terminal_event_removes_the_matching_draft_item() {
+    fn logical_terminal_event_keeps_the_matching_draft_item() {
         let backend = BackendContext::default();
         let server_url = "zydn://127.0.0.1:9011";
         let session = build_session(server_url, 21);
@@ -358,14 +359,15 @@ mod tests {
             &mut DiskRuntimeStore::default(),
             &network_client_mutex
         ));
-        assert!(
+        assert_eq!(
             network_client_mutex
                 .lock()
                 .expect("network client mutex should not be poisoned")
                 .draft("draft-1")
                 .expect("draft should remain")
                 .items
-                .is_empty()
+                .len(),
+            1
         );
         session.close().expect("draft session should close");
     }

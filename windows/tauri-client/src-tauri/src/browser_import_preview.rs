@@ -25,7 +25,8 @@ use crate::state::browser_import_preview::{
 };
 use crate::state::client_state::ClientState;
 use crate::state::disk_runtime::DiskRuntime;
-use crate::state::network_client::{NetworkDiskKey, OpenedNetworkDiskSession};
+use crate::state::disk_runtime::DiskRuntimeStore;
+use crate::state::network_client::{NetworkClientState, NetworkDiskKey, OpenedNetworkDiskSession};
 use crate::workflow::network_recovery;
 use crate::workflow::network_runtime;
 
@@ -395,12 +396,9 @@ fn prepare_preview_session(
     let server_url =
         ServerUrl::parse(&task.server_url).map_err(|_| "服务器 URL 无效".to_string())?;
 
-    state.start_network_recovery_worker(app.clone());
-    network_recovery::request_invalid_network_disks_for_endpoint(&state, &task.server_url);
-
-    let opened = match session_ops::open_session_one_shot(
+    let opened = match session_ops::open_session(
         &state.network_client,
-        server_url,
+        server_url.clone(),
         &task.claim_code,
         NetworkRuntimeConfig {
             compression_enabled: false,
@@ -410,12 +408,47 @@ fn prepare_preview_session(
         Err(_) => return Err("认证或会话打开失败".to_string()),
     };
 
+    let key = NetworkDiskKey::new(server_url.to_string(), opened.disk_id.clone());
+    let uniqueness_result = {
+        let disk_catalog = state
+            .disk_catalog
+            .lock()
+            .expect("disk catalog mutex should not be poisoned");
+        let network_client = lock_network_client(&state.network_client);
+        ensure_preview_network_disk_is_unique(
+            disk_catalog.runtime_store(),
+            &network_client,
+            &key,
+            &opened.metadata,
+        )
+    };
+    if let Err(error) = uniqueness_result {
+        session_ops::unregister_session(&state.network_client, opened.logical_session_id);
+        return Err(error.message);
+    }
+
     Ok((
         opened.disk_id,
         opened.logical_session_id,
         opened.session,
         opened.metadata,
     ))
+}
+
+fn ensure_preview_network_disk_is_unique(
+    runtime_store: &DiskRuntimeStore,
+    network_client: &NetworkClientState,
+    key: &NetworkDiskKey,
+    metadata: &SessionMetadata,
+) -> Result<(), ApiError> {
+    uniqueness::ensure_unique_network_key(runtime_store, network_client, key, None).and_then(|()| {
+        uniqueness::ensure_unique_network_backend(
+            network_client,
+            key.server_url.as_str(),
+            &metadata.backend_id,
+            None,
+        )
+    })
 }
 
 fn cleanup_dismissed_preview(state: &ClientState, cleanup: BrowserImportPreviewCleanupPlan) {
@@ -442,38 +475,61 @@ fn submit_confirmed_preview(
     state: &ClientState,
     selection: &BrowserImportPreviewPreparedSelection,
 ) -> Result<(), ApiError> {
-    ensure_preview_session_confirmable(selection)?;
     let server_url = ServerUrl::parse(&selection.server_url)
         .map_err(|_| ApiError::new("network-auth-failed", "服务器 URL 无效", None))?;
-    let promoted = session_ops::open_session(
-        &state.network_client,
-        server_url,
-        &selection.claim_code,
-        NetworkRuntimeConfig {
-            compression_enabled: false,
-        },
-    )
-    .map_err(|error| {
-        ApiError::new(
-            "network-auth-failed",
-            "认证或会话打开失败",
-            Some(error.to_string()),
-        )
-    })?;
-    if promoted.disk_id != selection.remote_disk_id {
-        session_ops::unregister_session(&state.network_client, promoted.logical_session_id);
-        return Err(ApiError::new(
-            "network-auth-failed",
-            "认证材料与网络盘不匹配",
-            Some(promoted.disk_id),
-        ));
-    }
+    let (logical_session_id, session, metadata, rebuilt_session) =
+        if selection.session.is_closed() || selection.session.is_terminal() {
+            session_ops::unregister_session(&state.network_client, selection.logical_session_id);
+            let opened = session_ops::open_session(
+                &state.network_client,
+                server_url,
+                &selection.claim_code,
+                NetworkRuntimeConfig {
+                    compression_enabled: false,
+                },
+            )
+            .map_err(|error| {
+                ApiError::new(
+                    "network-auth-failed",
+                    "认证或会话打开失败",
+                    Some(error.to_string()),
+                )
+            })?;
+            if opened.disk_id != selection.remote_disk_id {
+                session_ops::unregister_session(&state.network_client, opened.logical_session_id);
+                return Err(ApiError::new(
+                    "network-disk-mismatch",
+                    "认证材料与网络盘不匹配",
+                    Some(opened.disk_id),
+                ));
+            }
+            (
+                opened.logical_session_id,
+                opened.session,
+                opened.metadata,
+                true,
+            )
+        } else {
+            session_ops::ensure_session_ready(&state.network_client, selection.logical_session_id)
+                .map_err(|error| {
+                    ApiError::new(
+                        "network-session-unavailable",
+                        "网络连接或会话已经失效",
+                        Some(error.to_string()),
+                    )
+                })?;
+            (
+                selection.logical_session_id,
+                selection.session.clone(),
+                selection.metadata.clone(),
+                false,
+            )
+        };
 
     let key = NetworkDiskKey::new(
         selection.server_url.clone(),
         selection.remote_disk_id.clone(),
     );
-    let metadata = promoted.metadata;
     {
         let mut disk_catalog = state
             .disk_catalog
@@ -494,7 +550,9 @@ fn submit_confirmed_preview(
                 })
         };
         if let Err(error) = uniqueness_result {
-            session_ops::unregister_session(&state.network_client, promoted.logical_session_id);
+            if rebuilt_session {
+                session_ops::unregister_session(&state.network_client, logical_session_id);
+            }
             return Err(error);
         }
 
@@ -506,32 +564,20 @@ fn submit_confirmed_preview(
         ));
         if let Err(error) = persistence_service::save_client_state(&state.backend, runtime_store) {
             let _ = runtime_store.remove_runtime(&local_disk_id);
-            session_ops::unregister_session(&state.network_client, promoted.logical_session_id);
+            if rebuilt_session {
+                session_ops::unregister_session(&state.network_client, logical_session_id);
+            }
             return Err(error);
         }
         let mut network_client = lock_network_client(&state.network_client);
         network_client.insert_opened_session(OpenedNetworkDiskSession {
-            logical_session_id: promoted.logical_session_id,
+            logical_session_id,
             key,
-            session: promoted.session,
+            session,
             metadata,
         });
     }
-    session_ops::unregister_session(&state.network_client, selection.logical_session_id);
 
-    Ok(())
-}
-
-fn ensure_preview_session_confirmable(
-    selection: &BrowserImportPreviewPreparedSelection,
-) -> Result<(), ApiError> {
-    if selection.session.is_closed() {
-        return Err(ApiError::new(
-            "network-session-terminal",
-            "网络盘会话已经失效",
-            Some(selection.remote_disk_id.clone()),
-        ));
-    }
     Ok(())
 }
 
@@ -753,7 +799,7 @@ fn log_protocol_error(error: &ProtocolError) {
 mod tests {
     use super::BrowserImportPreviewPreparedSelection;
     use super::ProtocolAction;
-    use super::ensure_preview_session_confirmable;
+    use super::ensure_preview_network_disk_is_unique;
     use super::parse_protocol_action;
     use super::parse_protocol_uri;
     use super::resolve_entry_preview;
@@ -763,7 +809,14 @@ mod tests {
 
     use network_core::client::DiskSession;
     use network_core::client::LogicalSessionId;
+    use network_core::client::SessionMetadata;
     use network_core::test_support::stage_connection;
+
+    use crate::state::disk_runtime::DiskRuntime;
+    use crate::state::disk_runtime::DiskRuntimeStore;
+    use crate::state::network_client::NetworkClientState;
+    use crate::state::network_client::NetworkDiskKey;
+    use crate::state::network_client::OpenedNetworkDiskSession;
 
     #[test]
     fn parses_diagnostics_protocol_actions() {
@@ -814,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_rejects_a_preview_session_that_became_terminal() {
+    fn prepared_selection_retains_terminal_session_and_metadata() {
         let session = DiskSession::new(
             stage_connection("zydn://127.0.0.1:9736", 41),
             41,
@@ -829,11 +882,104 @@ mod tests {
             remote_disk_id: "A1b2C3d4E5f6G7h8".to_string(),
             logical_session_id: LogicalSessionId::new(41),
             session,
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [0; 16],
+            },
         };
 
-        let error = ensure_preview_session_confirmable(&selection)
-            .expect_err("terminal preview must not be committed");
-        assert_eq!(error.code, "network-session-terminal");
+        assert!(selection.session.is_closed());
+        assert_eq!(selection.metadata.disk_size_bytes, 4096);
+    }
+
+    #[test]
+    fn preview_uniqueness_rejects_an_existing_network_disk_key() {
+        let server_url = "zydn://127.0.0.1:9741";
+        let remote_disk_id = "A1b2C3d4E5f6G7h8";
+        let key = NetworkDiskKey::new(server_url, remote_disk_id);
+        let mut runtime_store = DiskRuntimeStore::default();
+        runtime_store.insert_runtime(DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "existing-disk".to_string(),
+            false,
+            server_url.to_string(),
+            remote_disk_id.to_string(),
+            "claim".to_string(),
+            4096,
+            false,
+            false,
+            false,
+            0,
+            false,
+        ));
+
+        let error = ensure_preview_network_disk_is_unique(
+            &runtime_store,
+            &NetworkClientState::default(),
+            &key,
+            &SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [1; 16],
+            },
+        )
+        .expect_err("an existing network disk key should be rejected");
+
+        assert_eq!(error.code, "network-disk-duplicate");
+    }
+
+    #[test]
+    fn preview_uniqueness_rejects_an_existing_backend() {
+        let server_url = "zydn://127.0.0.1:9742";
+        let connection = stage_connection(server_url, 42);
+        let session = DiskSession::new(
+            connection,
+            42,
+            network_core::config::NetworkRuntimeConfigHandle::default(),
+        )
+        .expect("existing session should build");
+        let mut network_client = NetworkClientState::default();
+        network_client.insert_opened_session(OpenedNetworkDiskSession {
+            logical_session_id: LogicalSessionId::new(42),
+            key: NetworkDiskKey::new(server_url, "existing-disk"),
+            session,
+            metadata: SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [2; 16],
+            },
+        });
+
+        let error = ensure_preview_network_disk_is_unique(
+            &DiskRuntimeStore::default(),
+            &network_client,
+            &NetworkDiskKey::new(server_url, "new-disk"),
+            &SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: true,
+                backend_id: [2; 16],
+            },
+        )
+        .expect_err("an existing backend should be rejected");
+
+        assert_eq!(error.code, "network-backend-conflict");
+    }
+
+    #[test]
+    fn preview_uniqueness_accepts_a_new_key_and_backend() {
+        let error = ensure_preview_network_disk_is_unique(
+            &DiskRuntimeStore::default(),
+            &NetworkClientState::default(),
+            &NetworkDiskKey::new("zydn://127.0.0.1:9743", "new-disk"),
+            &SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [3; 16],
+            },
+        );
+
+        assert!(error.is_ok());
     }
 
     #[test]

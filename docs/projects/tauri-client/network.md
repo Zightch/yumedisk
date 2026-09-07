@@ -40,7 +40,7 @@ ClientState
   `NetworkRuntime` 持有。
 - `NetworkClientState` 只保存正式 session 句柄、draft、导入预览关联和待恢复意图，不复制物理连接状态机。
 - `DiskRuntimeStore` 保存本地盘配置、主状态和 Backend target 绑定，不持有 connection。
-- `BrowserImportPreviewState` 保存确认前的预览队列和 OneShot session。
+- `BrowserImportPreviewState` 保存确认前的预览队列、领盘码和可恢复的 Auto session。
 - `NetworkMedia` 只在盘已挂载时存在，持有稳定的 `DiskSession`；物理连接切换对它透明。
 
 ## 身份与唯一性
@@ -78,9 +78,10 @@ host 或端口在共享 `ServerUrl` 解析边界拒绝。重复检查集中在 `
 endpoint acquire 使用 RAII lease，connect/auth/open 进行期间不能被空闲回收。没有正式 session、draft、预览、
 待打开 session 或 active acquire 时，宿主可以回收 endpoint。
 
-正式网络盘使用 `ReconnectPolicy::Auto`。测试连接使用 acquire/release 的一次性连接检查；草稿添加和浏览器
-导入预览使用 `open_session_one_shot`，该 API 强制使用 `ReconnectPolicy::Disabled`。OneShot 只观察当前一次
-attempt，不会跨后续 Auto attempt 无限等待。
+正式网络盘、草稿项和浏览器导入预览都使用 `ReconnectPolicy::Auto`。测试连接只使用
+acquire/release 做 endpoint 级连接检查，不创建逻辑盘 session。草稿添加和导入预览创建并保存自己的 Auto
+session；确认时优先复用这个 session，只有它已经关闭或进入 terminal 才用保存的领盘码重建一次新的 Auto
+session。前台等待只观察调用时的当前连接恢复轮次，不会跨后续轮次无限等待。
 
 ### session 打开
 
@@ -118,12 +119,12 @@ gate 等待，不取消、不伪造成功、不由 Tauri 重建 target。协议�
 gateway 下发 `SessionCloseNotice(RouteLost)` 时，只把该 wire binding 对应的 logical session 置为
 `WaitingConnection`，并在当前物理 connection 上重新执行 auth/open/describe。共享 endpoint 上其他盘的
 binding、generation、挂载和 I/O 不变。只有恢复过程中确认 transport 已断开，才升级为 endpoint 级恢复；
-`GatewayShutdown` 仍直接表达 endpoint 级恢复。禁用自动重连的 OneShot session 和其他明确终态 notice
+`GatewayShutdown` 仍直接表达 endpoint 级恢复。明确关闭自动重连的 session 和其他明确终态 notice
 不会进入后台 session 恢复。
 
 storer 离线期间，gateway 可能在恢复认证的 `AuthStart` 阶段直接返回 `ErrAuthFailed`。该状态与
 `AuthFinish` 的认证失败统一映射为可重试 `UnauthorizedDisk`；它只维持当前盘的“连接中”，不能触发
-terminal reconcile。凭据在可达 storer 上被实际拒绝时，前台 OneShot 与初始建立流程仍按自身固定终点返回失败。
+terminal reconcile。凭据在可达 storer 上被实际拒绝时，前台一次性操作与初始建立流程仍按自身固定终点返回失败。
 
 ## 无效网络盘恢复
 
@@ -156,27 +157,36 @@ lease，即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一
 
 ## 添加、草稿与浏览器导入
 
-### OneShot 准备
+### 草稿和导入准备
 
-测试连接只做当前 endpoint 的一次连接检查。创建草稿后，添加草稿项在锁外执行 `open_session_one_shot`，
-成功后保存 `LogicalSessionId + DiskSession + SessionMetadata`。当前 attempt 失败立即返回前台错误，不等待
-后台后续 Auto attempt。
+测试连接只做当前 endpoint 的一次连接检查。创建草稿后，添加草稿项在锁外执行 Auto
+`auth/open/describe`，成功后保存 `LogicalSessionId + DiskSession + SessionMetadata + 领盘码`。当前 attempt
+失败立即返回前台错误，不等待后台后续 attempt。endpoint 正在 Auto 恢复时，调用方固定观察进入时已经进行中
+的 attempt；该轮失败后，即使后台立即开始下一轮也不能把后续成功倒灌给本次前台操作。
 
-浏览器导入预览的 prepare 同样使用 OneShot。预览取消、准备失败或迟到结果被丢弃时，统一注销对应 logical
-session，不能遗留 endpoint 或 session。
+浏览器导入预览的 prepare 同样创建 Auto session，并在预览状态中保存领盘码、逻辑 session 和 metadata。预览
+取消、准备失败或迟到结果被丢弃时，统一注销对应 logical session，不能遗留 endpoint 或 session。测试连接、
+草稿和导入都不主动触发同 endpoint 无效正式盘恢复；正式盘只由恢复意图和后台协调器推进。
 
 ### 正式提交接管
 
-OneShot session 不能直接成为正式网络盘。提交草稿或确认导入时：
+草稿或预览 session 不能在未复核的情况下直接成为正式网络盘。提交草稿或确认导入时：
 
 1. 重新校验唯一远端盘键和 backend 键。
-2. 使用保存的领盘码重新执行正式 Auto auth/open/describe。
-3. 校验返回的 remote disk ID 与草稿/预览一致，并以新 metadata 建立本地 runtime。
-4. 持久化成功后，原子登记新的 Auto session，注销旧 OneShot session。
-5. 任一步失败都注销新建的 Auto session，保留草稿、领盘码、服务器地址和预览输入。
+2. 如果保存的 Auto session 仍可用，等待并复核当前 session binding、connection generation 和 endpoint
+   phase；不得重复执行 auth/open。
+3. 如果保存的 session 已关闭或 terminal，先注销旧 logical session，再使用保存的领盘码执行一次正式 Auto
+   auth/open/describe，并校验返回的 remote disk ID 与草稿/预览一致。
+4. 在唯一提交闸口检查所有待提交 session 的 matrix phase、binding generation 和 endpoint generation 仍为
+   `Ready/Online`。
+5. 以复核后的 metadata 建立本地 runtime，持久化成功后登记正式 Auto session；已复用的 session 直接完成
+   所有权转移，新建的 session也不再重复注销。
+6. 任一步失败都清理本轮新建的 session，保留草稿、领盘码、服务器地址和预览输入。
 
 重新打开是提交前的最后一次验证，不会自动重放一个已经发出且结果不确定的添加操作。测试成功到点击添加
-之间发生断线时，前台只等待当前提交需要的这一次尝试；失败立即返回，不继续观察后续后台重连。
+之间发生断线时，前台只等待当前提交需要的这一次尝试；失败立即返回，不继续观察后续后台重连。Auto session
+在复核或新建 session 后、持久化前发生 RouteLost 或进入 reconnecting 时，本次提交同样失败，不能借助其后台
+恢复能力继续提交。
 
 ## 事件、清理与迟到结果
 
@@ -184,7 +194,8 @@ OneShot session 不能直接成为正式网络盘。提交草稿或确认导入�
 reconcile 负责：
 
 - 可恢复 connection 变化只刷新卡片，不拔盘。
-- terminal session 只清理匹配的 `DiskRuntime`、Backend target 和 opened session。
+- terminal 正式 session 只清理匹配的 `DiskRuntime`、Backend target 和 opened session；terminal 草稿项只注销
+  失效运行时 session，保留草稿项和领盘码等待提交时重建。
 - 一个逻辑 session 的 terminal 不能污染同 endpoint 的其他逻辑盘。
 - 旧 generation、旧 revision、已删除盘和已替换 session 的迟到事件直接丢弃。
 - media invalidation 与 network terminal 在同一 reconcile 闸口收束，避免重复清理。
@@ -232,7 +243,7 @@ urgent、normal 选择。TLS I/O pump 明确推进 `read_tls`、TLS record、明
 
 ## 代码落点
 
-- `windows/network-core/src/network_runtime.rs`：endpoint、matrix、logical session 和 OneShot/Auto 打开边界。
+- `windows/network-core/src/network_runtime.rs`：endpoint、matrix、logical session 和 Auto 打开边界。
 - `windows/network-core/src/matrix_runtime.rs`：endpoint/session/binding 状态与 generation 校验。
 - `windows/network-core/src/reconnectable_session.rs`：endpoint 自动重连和逻辑 session 恢复。
 - `windows/tauri-client/src-tauri/src/state/network_client/`：正式 session、draft、恢复意图和信号。
@@ -247,9 +258,9 @@ urgent、normal 选择。TLS I/O pump 明确推进 `read_tls`、TLS record、明
 
 本地自动验证覆盖：
 
-- 同 endpoint 多 session 复用、OneShot 强制 Disabled 和 Auto reconnect generation。
+- 同 endpoint 多 session 复用、endpoint attempt 和 Auto reconnect generation。
 - recovery intent 去重、shutdown 丢弃 pending、endpoint 分组及 active lease。
-- 草稿/导入的 OneShot 准备和正式 Auto 接管，失败时保留输入和清理临时 session。
+- 草稿/导入的 Auto session 复用、terminal 重建和正式登记，失败时保留输入并清理本轮新建 session。
 - 文件盘重复路径和打开失败保持 `Unmounted`。
 - 协议动作的正确 URI、缺少/未知/多余参数及错误 host/path。
 

@@ -5,6 +5,7 @@ import type { NetworkDraftItem } from "../../entities/disk/model";
 defineProps<{
   items: NetworkDraftItem[];
   errorText: string | null;
+  itemErrors: Record<string, string>;
   removingRemoteDiskId: string | null;
   interactionLocked: boolean;
 }>();
@@ -71,6 +72,10 @@ function formatCapacityText(value: number, readOnly: boolean): string {
           <div class="network-draft-card__capacity">
             {{ formatCapacityText(item.capacityBytes, item.readOnly) }}
           </div>
+
+          <p v-if="itemErrors[item.remoteDiskId]" class="network-draft-card__error">
+            {{ itemErrors[item.remoteDiskId] }}
+          </p>
 
           <el-button
             class="network-draft-card__remove"
@@ -168,6 +173,14 @@ function formatCapacityText(value: number, readOnly: boolean): string {
   font-size: 20px;
   font-weight: 600;
   line-height: 1.1;
+}
+
+.network-draft-card__error {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: #fca5a5;
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .network-draft-card__remove.el-button {

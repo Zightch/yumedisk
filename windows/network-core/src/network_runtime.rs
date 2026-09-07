@@ -20,6 +20,7 @@ use crate::matrix_runtime::LogicalSessionId;
 use crate::matrix_runtime::MatrixEvent;
 use crate::matrix_runtime::MatrixRuntime;
 use crate::matrix_runtime::ReconnectPolicy;
+use crate::matrix_runtime::SessionPhase;
 use crate::protocol_client::SESSION_CLOSE_REASON_GATEWAY_SHUTDOWN;
 use crate::protocol_client::SESSION_CLOSE_REASON_NORMAL_CLOSE;
 use crate::protocol_client::SESSION_CLOSE_REASON_ROUTE_LOST;
@@ -33,6 +34,7 @@ use crate::session_describer::SessionMetadata;
 use crate::session_opener::SessionOpener;
 
 const ACQUIRE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SESSION_READY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct NetworkSessionRequest {
@@ -70,6 +72,12 @@ pub struct NetworkRuntime {
     inner: Arc<NetworkRuntimeInner>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatrixDiagnosticSnapshot {
+    pub endpoints: Vec<crate::matrix_runtime::EndpointState>,
+    pub sessions: Vec<crate::matrix_runtime::LogicalSessionState>,
+}
+
 impl fmt::Debug for NetworkRuntime {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (endpoint_count, connected_count) = self.connection_counts();
@@ -99,7 +107,43 @@ struct EndpointEntry {
     state: Mutex<EndpointState>,
     changed: Condvar,
     next_generation: Mutex<u64>,
+    attempts: Mutex<EndpointAttemptTracker>,
     active_acquires: AtomicUsize,
+}
+
+#[derive(Default)]
+struct EndpointAttemptTracker {
+    next_sequence: u64,
+    active: Option<u64>,
+    active_generation: Option<u64>,
+    last_failed: Option<u64>,
+}
+
+impl EndpointAttemptTracker {
+    fn begin(&mut self, generation: u64) -> u64 {
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        let sequence = self.next_sequence;
+        self.active = Some(sequence);
+        self.active_generation = Some(generation);
+        sequence
+    }
+
+    fn complete(&mut self, generation: u64, succeeded: bool) {
+        if self.active_generation != Some(generation) {
+            return;
+        }
+        let Some(sequence) = self.active.take() else {
+            return;
+        };
+        self.active_generation = None;
+        if !succeeded {
+            self.last_failed = Some(sequence);
+        }
+    }
+
+    fn observed_attempt_failed(&self, observed: u64) -> bool {
+        self.last_failed.is_some_and(|failed| failed >= observed)
+    }
 }
 
 enum EndpointState {
@@ -383,6 +427,7 @@ impl NetworkRuntime {
                     state: Mutex::new(EndpointState::Empty),
                     changed: Condvar::new(),
                     next_generation: Mutex::new(0),
+                    attempts: Mutex::new(EndpointAttemptTracker::default()),
                     active_acquires: AtomicUsize::new(0),
                 })
             }));
@@ -391,8 +436,39 @@ impl NetworkRuntime {
         };
 
         let deadline = Instant::now() + ACQUIRE_WAIT_TIMEOUT;
+        let mut observed_attempt = entry
+            .attempts
+            .lock()
+            .expect("network endpoint attempts poisoned")
+            .active;
         let mut state = entry.state.lock().expect("network endpoint state poisoned");
+        let observed_runtime_attempt = match &*state {
+            EndpointState::Connecting(binding) | EndpointState::Ready(binding) => Some((
+                binding.runtime.clone(),
+                binding.runtime.connection_attempt_state(),
+            )),
+            EndpointState::Empty => None,
+        };
         loop {
+            {
+                let attempts = entry
+                    .attempts
+                    .lock()
+                    .expect("network endpoint attempts poisoned");
+                if observed_attempt.is_none() {
+                    observed_attempt = attempts.active;
+                }
+                if let Some(observed) = observed_attempt {
+                    if attempts.observed_attempt_failed(observed) {
+                        return Err(NetworkClientError::SessionUnavailable);
+                    }
+                }
+            }
+            if let Some((runtime, (attempt, active))) = &observed_runtime_attempt
+                && let Some(error) = runtime.connection_attempt_failure_after(*attempt, *active)
+            {
+                return Err(error);
+            }
             match &*state {
                 EndpointState::Empty => {
                     let generation = allocate_generation(&entry);
@@ -403,6 +479,11 @@ impl NetworkRuntime {
                     );
                     self.install_runtime_handlers(&key, &entry, &runtime);
                     let binding = EndpointBinding { runtime };
+                    entry
+                        .attempts
+                        .lock()
+                        .expect("network endpoint attempts poisoned")
+                        .begin(generation.get());
                     *state = EndpointState::Connecting(binding.clone());
                     self.mark_connecting(&key, generation, one_shot);
                     drop(state);
@@ -411,6 +492,11 @@ impl NetworkRuntime {
                     let mut current = entry.state.lock().expect("network endpoint state poisoned");
                     match result {
                         Ok(()) => {
+                            entry
+                                .attempts
+                                .lock()
+                                .expect("network endpoint attempts poisoned")
+                                .complete(generation.get(), true);
                             if self.is_closing() {
                                 *current = EndpointState::Empty;
                                 entry.changed.notify_all();
@@ -429,6 +515,11 @@ impl NetworkRuntime {
                             });
                         }
                         Err(error) => {
+                            entry
+                                .attempts
+                                .lock()
+                                .expect("network endpoint attempts poisoned")
+                                .complete(generation.get(), false);
                             *current = EndpointState::Empty;
                             entry.changed.notify_all();
                             self.mark_connect_failed(&key, generation);
@@ -474,6 +565,11 @@ impl NetworkRuntime {
                     );
                     self.install_runtime_handlers(&key, &entry, &runtime);
                     let replacement = EndpointBinding { runtime };
+                    entry
+                        .attempts
+                        .lock()
+                        .expect("network endpoint attempts poisoned")
+                        .begin(generation.get());
                     *state = EndpointState::Connecting(replacement.clone());
                     self.mark_connecting(&key, generation, one_shot);
                     drop(state);
@@ -483,6 +579,11 @@ impl NetworkRuntime {
                     let mut current = entry.state.lock().expect("network endpoint state poisoned");
                     match result {
                         Ok(()) => {
+                            entry
+                                .attempts
+                                .lock()
+                                .expect("network endpoint attempts poisoned")
+                                .complete(generation.get(), true);
                             if self.is_closing() {
                                 *current = EndpointState::Empty;
                                 entry.changed.notify_all();
@@ -501,6 +602,11 @@ impl NetworkRuntime {
                             });
                         }
                         Err(error) => {
+                            entry
+                                .attempts
+                                .lock()
+                                .expect("network endpoint attempts poisoned")
+                                .complete(generation.get(), false);
                             *current = EndpointState::Empty;
                             entry.changed.notify_all();
                             self.mark_connect_failed(&key, generation);
@@ -728,6 +834,56 @@ impl NetworkRuntime {
             .expect("network runtime matrix poisoned")
             .session(logical_id)
             .cloned()
+    }
+
+    pub fn matrix_diagnostic_snapshot(&self) -> MatrixDiagnosticSnapshot {
+        let matrix = self
+            .inner
+            .matrix
+            .lock()
+            .expect("network runtime matrix poisoned");
+        MatrixDiagnosticSnapshot {
+            endpoints: matrix.endpoint_states(),
+            sessions: matrix.session_states(),
+        }
+    }
+
+    pub fn ensure_session_ready(
+        &self,
+        logical_id: LogicalSessionId,
+    ) -> Result<(), NetworkClientError> {
+        let session = self
+            .inner
+            .sessions
+            .lock()
+            .expect("network runtime sessions poisoned")
+            .get(&logical_id)
+            .map(|record| record.session.clone())
+            .ok_or(NetworkClientError::SessionUnavailable)?;
+        session.ensure_currently_usable(SESSION_READY_WAIT_TIMEOUT)?;
+
+        let matrix = self
+            .inner
+            .matrix
+            .lock()
+            .expect("network runtime matrix poisoned");
+        let current = matrix
+            .session(logical_id)
+            .ok_or(NetworkClientError::SessionUnavailable)?;
+        let generation = match current.phase {
+            SessionPhase::Ready(generation) => generation,
+            _ => return Err(NetworkClientError::SessionUnavailable),
+        };
+        if !current
+            .binding
+            .is_some_and(|binding| binding.generation == generation)
+            || !matrix
+                .endpoint(&current.endpoint)
+                .is_some_and(|endpoint| endpoint.phase == EndpointPhase::Online(generation))
+        {
+            return Err(NetworkClientError::SessionUnavailable);
+        }
+        Ok(())
     }
 
     pub fn endpoint_snapshot(
@@ -1090,6 +1246,11 @@ impl NetworkRuntime {
         let endpoint_key = endpoint.clone();
         let entry_for_online = Arc::clone(entry);
         runtime.set_connection_online_handler(Some(Arc::new(move |generation| {
+            entry_for_online
+                .attempts
+                .lock()
+                .expect("network endpoint attempts poisoned")
+                .complete(generation, true);
             if let Some(inner) = weak_inner.upgrade() {
                 NetworkRuntime { inner }
                     .mark_online(&endpoint_key, ConnectionGeneration::new(generation));
@@ -1101,6 +1262,11 @@ impl NetworkRuntime {
         let endpoint_key = endpoint.clone();
         let entry_for_offline = Arc::clone(entry);
         runtime.set_connection_offline_handler(Some(Arc::new(move |generation| {
+            entry_for_offline
+                .attempts
+                .lock()
+                .expect("network endpoint attempts poisoned")
+                .complete(generation, false);
             if let Some(inner) = weak_inner.upgrade() {
                 NetworkRuntime { inner }
                     .mark_offline(&endpoint_key, ConnectionGeneration::new(generation));
@@ -1112,6 +1278,11 @@ impl NetworkRuntime {
         let endpoint_key = endpoint.clone();
         let entry_for_recovering = Arc::clone(entry);
         runtime.set_connection_recovering_handler(Some(Arc::new(move |generation, attempt| {
+            entry_for_recovering
+                .attempts
+                .lock()
+                .expect("network endpoint attempts poisoned")
+                .begin(generation);
             if let Some(inner) = weak_inner.upgrade() {
                 NetworkRuntime { inner }.mark_recovering(
                     &endpoint_key,
@@ -1571,10 +1742,52 @@ mod tests {
             state: Mutex::new(EndpointState::Empty),
             changed: Condvar::new(),
             next_generation: Mutex::new(0),
+            attempts: Mutex::new(EndpointAttemptTracker::default()),
             active_acquires: AtomicUsize::new(0),
         });
         assert_eq!(allocate_generation(&entry).get(), 1);
         assert_eq!(allocate_generation(&entry).get(), 2);
+    }
+
+    #[test]
+    fn endpoint_attempt_tracker_keeps_a_failed_round_distinct_from_its_successor() {
+        let mut attempts = EndpointAttemptTracker::default();
+        let first = attempts.begin(1);
+        attempts.complete(1, false);
+        let second = attempts.begin(2);
+
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
+        assert_eq!(attempts.active, Some(second));
+        assert_eq!(attempts.last_failed, Some(first));
+        assert!(attempts.observed_attempt_failed(first));
+        assert!(!attempts.observed_attempt_failed(second));
+    }
+
+    #[test]
+    fn endpoint_attempt_tracker_does_not_fail_a_successful_round_when_next_round_starts() {
+        let mut attempts = EndpointAttemptTracker::default();
+        let first = attempts.begin(1);
+        attempts.complete(1, true);
+        let second = attempts.begin(2);
+
+        assert!(!attempts.observed_attempt_failed(first));
+        assert!(!attempts.observed_attempt_failed(second));
+    }
+
+    #[test]
+    fn endpoint_attempt_tracker_ignores_late_callbacks_from_an_old_generation() {
+        let mut attempts = EndpointAttemptTracker::default();
+        let first = attempts.begin(1);
+        let second = attempts.begin(2);
+
+        attempts.complete(1, false);
+        assert_eq!(attempts.active, Some(second));
+        assert!(!attempts.observed_attempt_failed(second));
+
+        attempts.complete(2, true);
+        assert!(!attempts.observed_attempt_failed(first));
+        assert!(!attempts.observed_attempt_failed(second));
     }
 
     #[test]
@@ -1753,6 +1966,12 @@ mod tests {
                 .reconnect,
             ReconnectPolicy::Disabled
         );
+        runtime
+            .ensure_session_ready(LogicalSessionId::new(51))
+            .expect("auto session should be ready");
+        runtime
+            .ensure_session_ready(LogicalSessionId::new(52))
+            .expect("one-shot session should be ready");
 
         runtime.close_all();
         server.join().expect("server should join");
@@ -1963,6 +2182,15 @@ mod tests {
             first_snapshot.phase,
             SessionPhase::Ready(ConnectionGeneration::new(1))
         );
+        runtime
+            .ensure_session_ready(LogicalSessionId::new(71))
+            .expect("unaffected session should remain ready");
+        allow_restore
+            .send(())
+            .expect("session restore should continue");
+        runtime
+            .ensure_session_ready(LogicalSessionId::new(72))
+            .expect("readiness gate should wait for the current restore round");
         assert_eq!(
             first_snapshot
                 .binding
@@ -1974,12 +2202,9 @@ mod tests {
             .session
             .ensure_usable()
             .expect("unaffected session should remain usable");
-        assert!(second.session.is_reconnecting());
+        assert!(!second.session.is_reconnecting());
         assert_eq!(accepted.load(Ordering::Acquire), 1);
 
-        allow_restore
-            .send(())
-            .expect("session restore should continue");
         wait_restored
             .recv_timeout(Duration::from_secs(2))
             .expect("session should restore");

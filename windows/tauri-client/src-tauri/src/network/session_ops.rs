@@ -58,28 +58,7 @@ pub fn open_session(
     claim_code: &str,
     runtime_config: NetworkRuntimeConfig,
 ) -> Result<OpenedNetworkSession, NetworkClientError> {
-    open_session_with_mode(
-        network_client_mutex,
-        server_url,
-        claim_code,
-        runtime_config,
-        false,
-    )
-}
-
-pub fn open_session_one_shot(
-    network_client_mutex: &Mutex<NetworkClientState>,
-    server_url: ServerUrl,
-    claim_code: &str,
-    runtime_config: NetworkRuntimeConfig,
-) -> Result<OpenedNetworkSession, NetworkClientError> {
-    open_session_with_mode(
-        network_client_mutex,
-        server_url,
-        claim_code,
-        runtime_config,
-        true,
-    )
+    open_session_with_mode(network_client_mutex, server_url, claim_code, runtime_config)
 }
 
 fn open_session_with_mode(
@@ -87,7 +66,6 @@ fn open_session_with_mode(
     server_url: ServerUrl,
     claim_code: &str,
     runtime_config: NetworkRuntimeConfig,
-    one_shot: bool,
 ) -> Result<OpenedNetworkSession, NetworkClientError> {
     let credentials = AuthCredentials::from_claim_code(claim_code)?;
     let (runtime, logical_session_id) = {
@@ -101,18 +79,10 @@ fn open_session_with_mode(
         logical_session_id,
         server_url,
         credentials,
-        reconnect: if one_shot {
-            ReconnectPolicy::Disabled
-        } else {
-            ReconnectPolicy::Auto
-        },
+        reconnect: ReconnectPolicy::Auto,
         runtime_config: NetworkRuntimeConfigHandle::new(runtime_config),
     };
-    if one_shot {
-        runtime.open_session_one_shot(request)
-    } else {
-        runtime.open_session(request)
-    }
+    runtime.open_session(request)
 }
 
 pub fn unregister_session(
@@ -124,4 +94,15 @@ pub fn unregister_session(
         network_client.runtime()
     };
     runtime.unregister_session(logical_session_id);
+}
+
+pub fn ensure_session_ready(
+    network_client_mutex: &Mutex<NetworkClientState>,
+    logical_session_id: network_core::client::LogicalSessionId,
+) -> Result<(), NetworkClientError> {
+    let runtime = {
+        let network_client = lock_network_client(network_client_mutex);
+        network_client.runtime()
+    };
+    runtime.ensure_session_ready(logical_session_id)
 }

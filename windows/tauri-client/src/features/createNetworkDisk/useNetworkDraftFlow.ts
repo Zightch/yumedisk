@@ -30,6 +30,7 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
   const disposingDraft = ref(false);
   const removingRemoteDiskId = ref<string | null>(null);
   const errorText = ref<string | null>(null);
+  const itemErrors = ref<Record<string, string>>({});
   const draftId = ref<string | null>(null);
   const draftServerUrl = ref("");
   const draftItems = ref<NetworkDraftItem[]>([]);
@@ -111,6 +112,7 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
     form.diskName = "";
     form.claimCode = "";
     errorText.value = null;
+    itemErrors.value = {};
     testing.value = false;
     adding.value = false;
     submitting.value = false;
@@ -123,6 +125,7 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
     form.diskName = "";
     form.claimCode = "";
     errorText.value = null;
+    itemErrors.value = {};
     adding.value = false;
     removingRemoteDiskId.value = null;
     draftItems.value = [];
@@ -132,6 +135,7 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
     draftId.value = null;
     draftServerUrl.value = "";
     draftItems.value = [];
+    itemErrors.value = {};
   }
 
   function validateServerUrl(): string | null {
@@ -245,6 +249,7 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
       draftId.value = snapshot.draftId;
       draftServerUrl.value = snapshot.serverUrl;
       draftItems.value = snapshot.items;
+      itemErrors.value = {};
       errorText.value = null;
       ElMessage.success("测试连接成功");
     } catch (error) {
@@ -286,6 +291,7 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
       }
 
       draftItems.value = snapshot.items;
+      itemErrors.value = {};
       form.diskName = "";
       form.claimCode = "";
       errorText.value = null;
@@ -345,7 +351,20 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
 
     submitting.value = true;
     try {
-      await submitNetworkDraft({ draftId: draftId.value });
+      const result = await submitNetworkDraft({ draftId: draftId.value });
+      if (!result.committed) {
+        itemErrors.value = Object.fromEntries(
+          result.itemErrors.map((item) => [item.remoteDiskId, item.error.message]),
+        );
+        if (result.connectionError) {
+          errorText.value = result.connectionError.message;
+          ElMessage.error(result.connectionError.message);
+        } else if (result.itemErrors.length > 0) {
+          errorText.value = null;
+          ElMessage.error("部分网络盘无法提交");
+        }
+        return;
+      }
       clearDraftState();
       options.onCreated();
       ElMessage.success("网络盘已提交");
@@ -371,6 +390,7 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
     connectionStatusClass,
     connectionStatusText,
     draftItems,
+    itemErrors,
     errorText,
     form,
     handleAddDraftItem,

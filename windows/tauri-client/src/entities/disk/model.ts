@@ -150,6 +150,23 @@ export interface NetworkDraftSnapshot {
   items: NetworkDraftItem[];
 }
 
+export interface NetworkDraftError {
+  code: string;
+  message: string;
+  detail: string | null;
+}
+
+export interface NetworkDraftItemError {
+  remoteDiskId: string;
+  error: NetworkDraftError;
+}
+
+export interface NetworkDraftSubmissionResult {
+  committed: boolean;
+  connectionError: NetworkDraftError | null;
+  itemErrors: NetworkDraftItemError[];
+}
+
 export interface AddNetworkDraftItemRequest {
   draftId: string;
   diskName: string;

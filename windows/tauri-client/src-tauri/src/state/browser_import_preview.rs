@@ -127,6 +127,7 @@ pub struct BrowserImportPreviewPreparedSelection {
     pub remote_disk_id: String,
     pub logical_session_id: LogicalSessionId,
     pub session: DiskSession,
+    pub metadata: SessionMetadata,
 }
 
 #[derive(Debug, Default)]
@@ -328,6 +329,7 @@ impl BrowserImportPreviewState {
                     remote_disk_id: prepared.remote_disk_id.clone(),
                     logical_session_id: prepared.logical_session_id,
                     session: prepared.session.clone(),
+                    metadata: prepared.metadata.clone(),
                 })
             }
         }

@@ -66,6 +66,29 @@ pub struct NetworkDraftSnapshotDto {
     pub items: Vec<NetworkDraftItemDto>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkDraftErrorDto {
+    pub code: String,
+    pub message: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkDraftItemErrorDto {
+    pub remote_disk_id: String,
+    pub error: NetworkDraftErrorDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkDraftSubmissionResultDto {
+    pub committed: bool,
+    pub connection_error: Option<NetworkDraftErrorDto>,
+    pub item_errors: Vec<NetworkDraftItemErrorDto>,
+}
+
 #[tauri::command]
 pub fn retry_invalid_network_disks(
     app: AppHandle,
@@ -96,25 +119,17 @@ fn map_network_draft_snapshot(
 
 #[tauri::command]
 pub fn test_network_connection(
-    app: AppHandle,
     state: State<'_, ClientState>,
     request: TestNetworkConnectionRequestDto,
 ) -> Result<(), ApiError> {
-    let server_url = crate::network::validation::validate_server_url(&request.server_url)?;
-    state.start_network_recovery_worker(app);
-    network_recovery::request_invalid_network_disks_for_endpoint(&state, server_url.as_str());
     draft_flow::test_connection(&state.network_client, &request.server_url)
 }
 
 #[tauri::command]
 pub fn create_network_draft(
-    app: AppHandle,
     state: State<'_, ClientState>,
     request: CreateNetworkDraftRequestDto,
 ) -> Result<NetworkDraftSnapshotDto, ApiError> {
-    let server_url = crate::network::validation::validate_server_url(&request.server_url)?;
-    state.start_network_recovery_worker(app);
-    network_recovery::request_invalid_network_disks_for_endpoint(&state, server_url.as_str());
     draft_flow::create_network_draft(
         &state.network_client,
         draft_flow::CreateNetworkDraftRequest {
@@ -159,13 +174,39 @@ pub fn remove_network_draft_item(
 pub fn submit_network_draft(
     state: State<'_, ClientState>,
     request: SubmitNetworkDraftRequestDto,
-) -> Result<(), ApiError> {
+) -> Result<NetworkDraftSubmissionResultDto, ApiError> {
     network_draft::submit_network_draft(
         &state,
         draft_flow::SubmitNetworkDraftRequest {
             draft_id: request.draft_id,
         },
     )
+    .map(map_network_draft_submission_result)
+}
+
+fn map_network_draft_submission_result(
+    result: draft_flow::NetworkDraftSubmissionSnapshot,
+) -> NetworkDraftSubmissionResultDto {
+    NetworkDraftSubmissionResultDto {
+        committed: result.committed,
+        connection_error: result.connection_error.map(map_network_draft_error),
+        item_errors: result
+            .item_errors
+            .into_iter()
+            .map(|item| NetworkDraftItemErrorDto {
+                remote_disk_id: item.remote_disk_id,
+                error: map_network_draft_error(item.error),
+            })
+            .collect(),
+    }
+}
+
+fn map_network_draft_error(error: draft_flow::NetworkDraftErrorSnapshot) -> NetworkDraftErrorDto {
+    NetworkDraftErrorDto {
+        code: error.code,
+        message: error.message,
+        detail: error.detail,
+    }
 }
 
 #[tauri::command]

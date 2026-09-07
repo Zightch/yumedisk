@@ -28,6 +28,7 @@ const {
   connectionStatusText,
   draftItems,
   errorText,
+  itemErrors,
   form,
   handleAddDraftItem,
   handleCancel,
@@ -92,6 +93,7 @@ const {
           <NetworkDraftList
             :items="draftItems"
             :error-text="errorText"
+            :item-errors="itemErrors"
             :removing-remote-disk-id="removingRemoteDiskId"
             :interaction-locked="interactionLocked"
             @remove="handleRemoveDraftItem"

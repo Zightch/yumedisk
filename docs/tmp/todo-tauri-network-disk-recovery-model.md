@@ -75,16 +75,18 @@ yumedisk://network?action=retry-invalid-network-disks
 - 某个逻辑盘认证失败或 metadata 不一致时，不得影响同 endpoint 下其他正常逻辑盘。
 - UI 不需要展示连接共享关系，连接去重由 `NetworkRuntime` 矩阵层统一完成。
 
-### 1.5 保持添加、导入和测试连接的一次性语义
+### 1.5 保持添加、导入和测试连接的前台一次性语义
 
-测试连接、添加草稿和导入预览不属于已经提交的正式网络盘：
+测试连接、草稿项和导入预览不属于已经提交的正式网络盘，但它们的逻辑 session 同样使用 Auto 生命周期：
 
-- 它们只加入当前一次 connection attempt。
+- 测试连接只检查 endpoint，不创建逻辑盘 session；草稿添加和导入预览创建并保存 Auto logical session。
+- 草稿/预览项同时保存领盘码，作为 session 已关闭或 terminal 时的重建材料。
 - 当前 attempt 成功后，前台操作继续执行自己的 auth/open 流程。
 - 当前 attempt 失败后，前台立即显示失败，不继续等待后台后续 attempt。
 - 正式网络盘的后台 Auto 重连不因前台测试失败而停止。
 - 测试成功到点击添加之间如果连接断开，添加失败但领盘码和其他输入内容必须保留。
-- 只有正式添加或导入提交成功后，临时 session 才能转为正式网络盘的 Auto session。
+- 最终提交优先复用仍然可用的草稿/预览 Auto session，不重复 auth/open；只有 session 已关闭或 terminal 时，
+  才使用保存的领盘码重建一次新的 Auto session。
 
 ### 1.6 维持挂载和数据面连续性
 
@@ -129,7 +131,8 @@ yumedisk://network?action=retry-invalid-network-disks
 - 增加恢复意图、endpoint 分组协调器、后台 worker、revision 和唤醒 revision。
 - 正式网络盘统一使用 `ReconnectPolicy::Auto`；启动恢复、自动恢复和“重试无效网络盘”共享同一恢复入口。
 - 删除、拔出、terminal 清理和 shutdown 都会取消待恢复任务，迟到结果不能复活旧对象。
-- 添加/导入预览使用 `OneShot`，正式提交时在锁外重新执行 Auto auth/open/describe，并在短锁闸口复核唯一性和草稿 revision。
+- 草稿添加和导入预览使用 `Auto`，最终提交时优先复用现有 session；session 已关闭或 terminal 时在锁外使用保存
+  的领盘码重建 Auto auth/open/describe，并在短锁闸口复核唯一性和草稿 revision。
 - UI、单实例协议和后端动作统一使用“连接中”和“重试无效网络盘”语义。
 
 ### 2.3 当前网络故障分层
@@ -141,21 +144,22 @@ yumedisk://network?action=retry-invalid-network-disks
 
 本轮已经补充 terminal 网络盘如何由一次用户操作重新建立新的 Auto logical session，以及该操作如何不影响共享 endpoint 上的其他 session。
 
-### 2.4 当前添加和导入边界
+### 2.4 本轮复核发现的添加和导入边界
 
-当前正式盘和临时草稿/预览都已经通过统一 network runtime 建立连接关系，且已经落实以下边界：
+本轮实现前，正式盘和临时草稿/预览已经通过统一 network runtime 建立连接关系，但代码复核发现以下边界需要收束：
 
-- 草稿/预览只观察一个 attempt。
-- 前台错误有确定终点。
-- 后台正式盘重连继续独立运行。
-- 添加提交成功后再完成 Auto session 所有权接管。
-- 草稿正式提交采用“提交 revision 标记 + 锁外重新 Auto auth/open/describe + 最终短锁复核”的等价票据流程；没有另建可伪造的显式票据对象。
+- 测试连接已经只使用 `server_url`，endpoint 在线时立即成功，不存在时创建一次连接。
+- endpoint 正在 Auto 恢复时，现有 acquire 没有固定调用时的 attempt，存在跨过失败轮次继续等待后续轮次的窗口。
+- 改造前草稿添加和导入预览使用 OneShot auth/open/describe；导入预览还会主动触发同 endpoint 正式无效盘恢复，职责耦合尚未删除。
+- 改造前草稿最终确认和导入确认都会重新创建正式 Auto session 并检查盘级冲突，但最终持久化前只检查 session 是否 closed，没有统一验证 connection、generation 和 session binding 仍为 Ready。
+- 草稿或导入确认期间若在 open 成功后发生 RouteLost，现有代码可能让 Auto session 进入后台恢复后仍继续提交；这不符合“本次前台操作失败并保留页面”的确定边界。
+- 后台正式盘的 Auto 恢复必须继续独立运行，不能由草稿或导入流程主动启动、停止或等待后续轮次。
 
 ### 2.5 当前验证基础
 
 本轮本地自动验证结果为：
 
-- `network-core`：118 项测试通过。
+- `network-core`：124 项测试通过。
 - Tauri Rust：101 项测试通过。
 - `cargo fmt`、`cargo check`、`cargo test`、`pnpm build` 和 release 构建已通过。
 - PVE 自动断线恢复和用户人工冲突矩阵尚未作为本轮新模型的验收证据执行。
@@ -205,16 +209,22 @@ yumedisk://network?action=retry-invalid-network-disks
 
 ### 3.5 收紧添加、导入和测试连接（本地实现已完成）
 
-- 为测试连接、添加草稿和导入预览明确使用 `OneShot` 生命周期。
-- 为当前连接 attempt 提供可等待、可返回结果的一次性句柄。
-- 一次性句柄只能观察它绑定的 attempt，不得跨 attempt 无限等待。
-- endpoint 当前正在 Auto 重连时，一次性操作只加入当前这一轮恢复尝试。
+- 为草稿添加和导入预览明确使用 `Auto` 生命周期；测试连接只使用 endpoint acquire/release。
+- 为当前连接 attempt 提供可等待、可返回结果的一次性观察边界。
+- 一次性观察只能绑定调用时已经进行中的 attempt；若调用时尚未开始，则绑定紧接着开始的第一轮 attempt，不得跨轮次等待。
+- 被观察 attempt 成功时返回当前 connection 和 generation；失败、被替换或错过结果时立即返回失败，即使后台 Auto 已经开始下一轮也不能倒灌成功。
+- endpoint 当前正在 Auto 重连时，测试连接、草稿和导入只加入当前这一轮恢复尝试。
 - 当前 attempt 失败时，前台操作立即结束；后台 Auto session 继续自己的重连循环。
-- 测试连接成功后不把“测试成功”当作永久有效连接保证。当前实现不保存单独的可传递票据，而是通过 OneShot 结果、提交时重新 Auto auth/open/describe、草稿 revision 和最终唯一性闸口实现等价约束。
-- 正式提交前必须重新检查验证票据和当前 runtime；连接仍在线且 generation 未变化时正常提交，连接正在恢复时最多等待当前这一轮，随后重新执行正常 auth/open。
+- 测试连接成功后不把“测试成功”当作永久有效连接保证。当前实现不保存单独的可传递票据，而是通过 Auto session 结果、提交时复用或按需重建 Auto session、草稿 revision 和最终唯一性闸口实现等价约束。
+- 草稿测试连接只检查 connection；草稿添加检查当前盘 + connection；草稿最终确认检查全部草稿盘 + connection。
+- 导入预览和导入确认各自检查一次当前导入盘 + connection；两次检查彼此独立，不能把预览成功当作确认时仍在线的保证。
+- 所有流程统一先取得本次 connection 结果，再执行自己的 auth/open/describe 和冲突检查。
+- 正式提交前必须在唯一短锁闸口重新检查当前 runtime；全部待提交 Auto session 的 matrix phase、binding generation 和 endpoint generation 必须仍为 Ready/Online。
+- connection、route 或 session binding 在 open 成功后、持久化前丢失时，本次提交失败，保留草稿/预览和用户输入，并清理本轮临时 promoted session；其后台 Auto 能力不得把本次确认倒灌为成功。
+- 删除导入流程对 `request_invalid_network_disks_for_endpoint` 的调用；正式无效盘只由既有恢复意图和连接事件推进。
 - 正式提交请求尚未发出时的断线可以按当前连接状态重新进入一次性流程；请求已经发出后发生传输断线，不得自动重放可能已经抵达服务端的添加/open 操作。
 - 添加/导入因提交后断线而失败或结果不确定时，验证票据立即失效，前台立即返回，保留服务器地址、领盘码和其他输入，不等待下一轮 Auto 重连。
-- 正式添加/导入提交时，完成临时 session 到正式 Auto session 的原子接管或等价唯一流程，已完成。
+- 正式添加/导入提交时，完成临时 session 到正式 Auto session 的原子接管或等价唯一流程。
 - 提交失败时保留领盘码、服务器地址和其他用户输入，不留下孤儿 draft/preview session。
 
 ### 3.6 调整 Tauri UI 和命令语义（已完成）
@@ -230,13 +240,13 @@ yumedisk://network?action=retry-invalid-network-disks
 - 为协议启动链增加 `yumedisk://network?action=retry-invalid-network-disks`，并复用 UI 按钮的同一个后端恢复入口；不得另建一套协议专用重扫逻辑。
 - 协议动作只返回“已提交”结果。参数缺失、动作未知、URI 结构非法时在边界层明确拒绝；动作有效但当前没有无效网络盘时也必须幂等成功，不创建空任务。
 
-### 3.7 补测试、正式文档和进度归档（自动部分已完成，A1 待修复）
+### 3.7 补测试、正式文档和进度归档（自动部分已完成，人工矩阵待执行）
 
 - 删除验证旧重扫行为的失效测试，补充新恢复意图和文件盘状态测试，已完成。
 - 同步更新 Tauri 网络正式文档、运行时结构说明和 UI 状态契约，已完成。
 - 本地 progress 已记录实现和验证结果。
-- PVE 单盘在途写入断线续传，以及 A1-A9 组合矩阵自动联调已执行；A1 暴露出
-  `SessionCloseNotice(RouteLost)` 被误判为不可恢复错误的问题，A2-A9 通过。
+- PVE 单盘在途写入断线续传，以及 A1-A9 组合矩阵自动联调已执行；此前 A1 暴露的
+  `SessionCloseNotice(RouteLost)` 误判问题已修复，A1-A9 均通过。
 - 用户人工冲突矩阵尚未执行，必须在 PVE 自动联调完成后进行。
 
 ## 4. 实现细节
@@ -368,7 +378,7 @@ Endpoint E1
 
 ```text
 测试/导入开始
-  -> 创建 OneShot draft/preview session
+  -> 创建 Auto draft/preview session
   -> 等待一个明确 attempt
   -> auth/open/describe
   -> 前台显示结果
@@ -388,11 +398,11 @@ Endpoint E1
 ### 4.6.1 测试票据与正式提交闸口
 
 测试连接成功只能证明测试发生时的 endpoint 状态，不能保证用户稍后点击添加时连接仍然可用。产品约束要求
-提交时重新核对测试上下文；当前实现没有引入可传递的独立票据对象，而是使用 OneShot 结果、提交 revision
+提交时重新核对测试上下文；当前实现没有引入可传递的独立票据对象，而是使用 Auto session 结果、提交 revision
 标记和最终提交闸口实现同等边界。需要被核对的最小上下文是：
 
 - 规范化后的 `endpoint`。
-- `connection_generation` 和当前 attempt ID（由本次 OneShot/Auto 流程重新获取和核对）。
+- `connection_generation` 和当前 attempt ID（由本次 Auto 流程重新获取和核对）。
 - 测试时确认的服务端身份/必要 metadata。
 - 草稿输入的 `draft_revision`（当前以草稿内部 revision 和提交占用标记实现）。
 
@@ -402,14 +412,14 @@ Endpoint E1
 点击添加/确认导入
   -> 校验 draft_revision 和用户输入
   -> 当前 endpoint 在线且 generation 未变化
-       -> 发送本次 auth/open/提交请求
+       -> 复用当前 Auto session，执行提交前就绪核对
   -> 当前 endpoint 正在“连接中”
        -> 只等待当前这一轮
-       -> 成功后重新执行正常 auth/open/提交请求
+       -> 成功后复用已保存的 Auto session
   -> 当前 endpoint 不存在
-       -> 创建 OneShot attempt 并执行正常流程
+       -> 建立 Auto session 并执行正常流程
   -> 当前 endpoint 无效
-       -> 请求一次无效网络盘恢复并只等待第一轮
+       -> 按保存的领盘码重建 Auto session，并只等待第一轮
   -> 当前 attempt 失败
        -> 本次前台操作失败，保留全部输入
 ```
@@ -452,7 +462,7 @@ Endpoint E1
 - 不修改 gateway、whole、storer 的 session 清理和认证语义来迁就客户端。
 - 正式网络盘默认使用 Auto，不新增每盘自动重连配置开关。
 - `yumedisk://network?action=retry-invalid-network-disks` 是唯一的外部批量恢复动作；它触发恢复意图，不代表同步完成重连，也不恢复旧的全局重扫语义。
-- 测试连接、添加草稿和导入预览可以使用 OneShot，但不能因此复制第二套物理连接实现。
+- 测试连接只使用 endpoint acquire/release；添加草稿和导入预览使用 Auto session，但不能因此复制第二套物理连接实现。
 - 没有协议级去重时，不宣称跨连接写入具备通用 exactly-once 语义。
 - 添加/导入请求发出后发生 transport 断线时，默认按结果不确定处理，禁止透明重放；除非协议明确提供幂等键和可验证的服务端结果，否则必须由用户重新发起操作。
 
@@ -498,7 +508,7 @@ Endpoint E1
 
 - 全局重扫语义已经不准确时直接替换，不在旧 rescan 流程外再包一层新按钮。
 - 文件盘旧的持久无效分支直接删除，不保留兼容双轨。
-- 正式网络盘、草稿和预览的策略边界直接收敛到 Auto/OneShot 两种真实语义。
+- 正式网络盘、草稿和预览的策略边界统一收敛到 Auto；测试连接只使用 endpoint 级 acquire/release。
 
 ### 6.3 单一真实来源原则
 
@@ -513,7 +523,7 @@ Endpoint E1
 - “哪些盘可以恢复”在后端恢复入口统一判断。
 - endpoint 去重、重复点击和 session revision 在唯一闸口处理。
 - 文件盘 open 错误在 mount 命令边界处理，不下沉为持久无效状态。
-- OneShot 前台等待的 attempt 边界在 runtime API 入口固定下来。
+- 前台 endpoint/session 等待的 attempt 边界在 runtime API 入口固定下来。
 
 ### 6.5 结构重构与层次依赖原则
 
@@ -555,7 +565,7 @@ Endpoint E1
 - 一个 session 认证失败或 metadata 不一致时，其他 session 仍能恢复。
 - 恢复成功后新 session/binding 替换旧 terminal session，旧事件被丢弃。
 - shutdown、删除和配置 revision 变化后，迟到恢复结果不能复活 session。
-- OneShot 只观察绑定的 attempt，不会跨后续 Auto attempt 无限等待。
+- 前台操作只观察绑定的 attempt，不会跨后续 Auto attempt 无限等待。
 
 自动重连必须用组合矩阵验证，不能只测“所有盘一起成功”的单一路径：
 
@@ -568,7 +578,7 @@ Endpoint E1
 | A5 | endpoint 最初不存在 | A/B/C 均等待同一 Auto attempt | 连接级建立失败，下一轮成功 | 三盘都保持“连接中”并等待下一轮；不能提前标无效；下一轮完成后各自独立 auth/open |
 | A6 | endpoint 正在自动恢复 | 一个已挂载盘、一个未挂载盘、一个无效盘 | 外部动作再次提交恢复 | 已在恢复的盘不重复建 worker；无效盘加入同一 endpoint 恢复；挂载与未挂载主状态不被改写 |
 | A7 | endpoint 在线/离线混合 | 多 endpoint、多 logical session | 一个 endpoint 连接级失败，另一个 endpoint 正常 | 故障隔离到 endpoint；不同 endpoint 可并行；正常 endpoint 不出现“连接中” |
-| A8 | endpoint 正在恢复 | 正式 session 与 OneShot 草稿/导入并存 | OneShot attempt 失败或 Auto 重试继续 | 前台 OneShot 只等待当前轮并立即失败；正式 Auto 仍继续；不产生重复物理连接或孤儿 session |
+| A8 | endpoint 正在恢复 | 正式 session 与 Auto 草稿/导入并存 | 当前 attempt 失败或 Auto 重试继续 | 前台操作只等待当前轮并立即失败；正式 Auto 仍继续；不产生重复物理连接或孤儿 session |
 | A9 | 任意上述阶段 | 正式盘正在关闭、删除或应用退出 | 恢复结果、notice、连接事件迟到 | 关闭/删除/退出优先；迟到结果不能复活卡片、target、logical session 或 worker |
 
 其中 A1、A4 是本轮最低必测基线，且每个“无论是否挂载”的位置都必须分别执行一次，不能以单一挂载状态代替另一状态。
@@ -592,7 +602,8 @@ Endpoint E1
 - `yumedisk://network?action=retry-invalid-network-disks` 只接受精确动作，未知动作、额外参数和非法 URI 在边界层拒绝。
 - 主实例收到该 URI 时与 UI 使用同一个恢复入口；App Session 未 ready 时暂存，ready 后只提交一次幂等恢复请求。
 - 次实例只转发完整 URI 到主实例并退出；无效盘为空时协议调用仍成功返回 accepted，不创建空恢复任务。
-- 测试成功后 connection generation 变化会使验证票据失效；提交前可以等待当前一轮恢复，但不会复用旧票据直接提交。
+- 测试成功后 connection generation 变化会使旧的即时上下文失效；提交前重新复核当前 Auto session，正常可用时复用，
+  已 terminal/closed 时使用保留领盘码重建，不重复叠加 auth/open。
 - 添加/导入请求发出后断线不会自动重放；失败或结果不确定时输入保留，下一次操作必须重新经过连接状态判断。
 
 ### 7.3 前端行为验收（本地构建完成，实机行为待联调）
@@ -605,16 +616,17 @@ Endpoint E1
 - 网络盘恢复成功后“连接中”和无效状态按统一快照同时收束。
 - 添加/导入失败后领盘码和输入内容仍在。
 
-人工导入/草稿测试必须使用现有 `tools/yumedisk_protocol_simulator.py` 生成导入入口，并在下列四种 endpoint 状态下分别执行：
+人工导入/草稿测试必须使用现有 `tools/yumedisk_protocol_simulator.py` 生成导入入口，并在下列三种 endpoint 状态下分别执行：
 
 | 状态 | 操作 | 预期 |
 | --- | --- | --- |
 | 当前没有该 URL 的连接 | 导入或测试连接/创建草稿 | 创建一个新的 endpoint，按正常 connect -> auth/open 流程完成 |
-| 该 endpoint 有无效网络盘 | 导入或测试连接/创建草稿 | 触发一次无效网络盘恢复，并只等待第一轮 attempt；本次结果有明确终点 |
 | 该 endpoint 正在“连接中” | 导入或测试连接/创建草稿 | 复用当前这一轮 attempt；成功后继续正常流程，失败立即提示，不等待下一轮 Auto attempt |
 | 该 endpoint 有效在线 | 导入或测试连接/创建草稿 | 复用现有连接，按正常流程完成，不创建第二条 TCP |
 
-导入和草稿还必须覆盖正式提交前的窗口：测试连接已经成功、用户正在连续添加盘时，分别在提交前制造 transport 断线和 session 级不可恢复错误。前台本次提交必须重新检查 draft/session/generation 和唯一性闸口；若提交所需 session 已失效，应保留服务器地址、领盘码和其他输入，返回明确失败，并清理临时 session，不得把后续 Auto 恢复结果倒灌成这次提交成功。该窗口的最终交互文案和是否允许用户重新提交，作为实现前需要确认的产品细节，但状态一致性、输入保留和无孤儿资源是不可变要求。
+同 endpoint 是否存在无效正式盘不构成第四种前台分支。草稿或导入不主动提交无效盘恢复；连接成功事件和正式盘后台协调器按各自状态自然推进。前台只观察 endpoint 当前连接结果和本次盘级 auth/open/describe 结果。
+
+导入和草稿还必须覆盖正式提交前的窗口：测试连接已经成功、用户正在连续添加盘时，分别在提交前制造 transport 断线、RouteLost 和 session 级不可恢复错误。前台本次提交必须重新检查 session binding、generation、endpoint phase、draft revision 和唯一性闸口；若提交所需 session 已失效，应保留服务器地址、领盘码和其他输入，返回明确失败，并清理临时 promoted session，不得把后续 Auto 恢复结果倒灌成这次提交成功。
 
 ### 7.4 PVE 自动联调
 
@@ -659,7 +671,7 @@ Endpoint E1
 `connections` 和 `routes` 动态调整故障及观察连接；代理按完整 Hello 和完整长度前缀帧转发，
 JSONL 只记录帧元数据，不记录业务 payload。认证失败、open 拒绝、Describe metadata 篡改、
 协议头错误、响应延迟和断连等故障均通过该代理按方向、opcode、出现次数、session 或 disk 定向
-注入。导入 OneShot 测试使用 `tools/yumedisk_protocol_simulator.py`，联调时仅通过环境变量延长
+注入。导入 Auto 预览测试使用 `tools/yumedisk_protocol_simulator.py`，联调时仅通过环境变量延长
 token TTL，默认值仍为 30 秒。
 
 组合矩阵结果如下：
@@ -673,7 +685,7 @@ token TTL，默认值仍为 30 秒。
 | A5 | 通过 | endpoint 持续离线时三盘均保持“连接中”，恢复后由同一物理连接建立三个独立 session，没有提前无效。 |
 | A6 | 通过 | A 已挂载、C 未挂载、B 无效；恢复中通过 `yumedisk://network?action=retry-invalid-network-disks` 提交 B，主进程数量保持 1。B 加入同一 endpoint worker，A/C 主状态不变；恢复后 A/C 正常，错误凭据的 B 仍独立无效，代理 `max_active=1`。 |
 | A7 | 通过 | endpoint 1 故障时 endpoint 2 的 D 始终正常且不显示“连接中”；截图 `a7-endpoint-isolation.png` 已回传核对。 |
-| A8 | 通过 | 真实浏览器导入模拟器的 OneShot 在当前 attempt 约 5 秒失败后固定显示“认证或会话打开失败”；后续 Auto 只恢复正式 A/C，代理中没有 E session，失败预览未被后续成功倒灌。截图 `a8-auto-recovered-oneshot-fixed.png` 已回传核对，代理 `max_active=1`。 |
+| A8 | 前置证据（旧模型） | 真实浏览器导入模拟器的 OneShot 预览在当前 attempt 约 5 秒失败后固定显示“认证或会话打开失败”；后续 Auto 只恢复正式 A/C，代理中没有 E session，失败预览未被后续成功倒灌。截图 `a8-auto-recovered-oneshot-fixed.png` 已回传核对，代理 `max_active=1`。本记录不替代本轮 Auto 预览人工验收。 |
 | A9 | 通过 | endpoint 1 断线、正式盘处于恢复窗口时，通过真实托盘“退出”正常关闭 Tauri。进程退出后虚拟磁盘消失；恢复 endpoint 1 后 15 秒，PVE 上进程和磁盘均未复活，endpoint 1 代理 `accepted=0/active=0`，endpoint 2 代理也为 `active=0`。 |
 
 协议次实例联调还确认：管理员主实例必须由管理员第二实例发送 URI；非管理员进程受 Windows 完整性
@@ -685,19 +697,26 @@ token TTL，默认值仍为 30 秒。
 
 ### 7.5 添加、导入和恢复冲突联调
 
-在自动联调通过后，重新建立符合新模型的人工矩阵，至少包含：
+人工验收按以下阶段矩阵执行，不能只验证正常路径：
 
-- 无效网络盘恢复 + 添加同 endpoint 新盘。
-- 无效网络盘恢复 + 导入同 endpoint 新盘。
-- 无效网络盘恢复 + 添加重复远端盘。
-- 无效网络盘恢复 + 导入重复远端盘。
-- 一个 endpoint 下多个无效盘同时恢复，其中一个认证失败。
-- 一个 endpoint 恢复期间对另一个 endpoint 添加或导入。
-- 测试连接成功后断线，再点击添加，确认输入保留。
-- 测试成功后 generation 未变化再添加，确认直接复用当前 endpoint；generation 已变化但当前正在“连接中”时，确认只等待当前一轮并重新执行流程。
-- 添加请求发出后制造 transport 断线，确认不自动重放、不误报成功、票据失效且领盘码保留。
-- 测试成功后制造 session 级不可恢复错误，确认草稿/导入失败但同 endpoint 的其他正式盘不受影响。
-- 文件盘打开失败后不退出 Tauri，修复路径/占用问题后再次挂载。
+| 编号 | 流程阶段 | endpoint 初态 | 注入条件 | 预期结果 |
+| --- | --- | --- | --- | --- |
+| M1 | 草稿测试连接 | 不存在 | 无 | 只创建 connection，不执行盘级 auth/open；成功后创建空草稿 |
+| M2 | 草稿测试连接 | 正在连接 | 当前轮成功/失败各一次 | 只等待当前轮；失败立即提示，后台下一轮成功不能倒灌 |
+| M3 | 草稿测试连接 | 在线 | 无 | 立即成功，不创建第二条 TCP |
+| M4 | 草稿添加单盘 | 上述三种状态分别覆盖 | 正常盘、认证失败、open 失败、重复 remote disk、重复 backend 分别覆盖 | 创建 Auto session 并只检查当前盘 + connection；失败保留草稿和输入，不影响正式盘 |
+| M5 | 草稿最终确认 | 在线 | 全部盘正常 | 复用仍就绪的草稿 Auto session，必要时仅重建已关闭/终止 session，检查全部草稿盘并一次提交 |
+| M6 | 草稿最终确认 | open 后、落盘前断线 | transport 断线或 RouteLost | Ready 闸口拒绝提交，草稿页保持，临时 promoted session 全部清理 |
+| M7 | 草稿最终确认 | 在线 | 任一盘认证、协议、remote ID 或 backend 冲突 | 整批失败，不部分落盘，已有正式盘不受影响 |
+| M8 | 导入预览 | 不存在/正在连接/在线分别覆盖 | 正常盘及 auth/open/describe 失败 | 创建 Auto session 并只检查导入盘 + connection；失败预览保留错误，不主动恢复同 endpoint 无效正式盘 |
+| M9 | 导入确认 | 预览后仍在线 | 无 | 复用预览 Auto session，检查当前 connection/session binding 与冲突后提交；不得重复 auth/open |
+| M10 | 导入确认 | 预览后连接丢失，或正式 session open 后 RouteLost | transport/route 故障 | 本次确认失败且预览页保持；后台后续恢复不能改写为成功 |
+| M11 | 导入预览/确认 | 在线 | 重复 remote disk、重复 backend、认证材料变化分别覆盖 | 页面显示准确错误，不新增配置、卡片或孤儿 session |
+| M12 | 草稿或导入 | endpoint 有正常盘、无效盘和连接中盘的组合 | 执行前台操作 | 只以连接级状态决定等待；无效正式盘恢复由后台独立推进，正常盘不受干扰 |
+| M13 | 跨 endpoint | 一个 endpoint 正在恢复，另一个在线或不存在 | 在另一 endpoint 添加/导入 | 两个 endpoint 并行且互不阻塞，不共享错误状态 |
+| M14 | 文件盘挂载 | 文件首次不可用 | 修复路径或占用后再次挂载 | 始终保持未挂载而非无效，第二次可以成功 |
+
+草稿三阶段的固定语义是：测试连接只检查 connection；添加草稿盘检查当前盘 + connection；最终确认检查全部草稿盘 + connection。导入两阶段的固定语义是：预览和确认各自独立检查一次当前盘 + connection。所有盘级流程都必须先取得本轮 connection 结果，再进行 auth/open/describe 和冲突检查。
 
 每个用例记录：
 
@@ -709,5 +728,6 @@ token TTL，默认值仍为 30 秒。
 - 失败后是否可以立即重复操作，是否存在残留任务或旧卡片复活。
 - 协议触发 URI、单实例转发结果、动作是否在 App Session ready 后执行，以及重复 URI 是否合并为一个恢复意图。
 
-本 TODO 的本地实现、自动测试和 PVE 自动联调均已执行，A1-A9 自动矩阵全部通过。第 7.5 节人工
-冲突矩阵尚未执行；人工验收完成前，不把网络盘恢复模型标记为最终完成。
+本 TODO 的本地实现和自动测试已执行；PVE 记录中的 A1-A9 属于前置网络恢复模型的既有证据，
+不替代本轮草稿/导入提交矩阵。第 7.5 节人工冲突矩阵尚未执行；人工验收完成前，不把网络盘恢复模型
+标记为最终完成。

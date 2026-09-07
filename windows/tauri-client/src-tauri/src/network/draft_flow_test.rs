@@ -16,6 +16,7 @@ use std::time::Duration;
 use backend_rust::BackendContext;
 use network_core::client::DiskSession;
 use network_core::client::GatewayConnection;
+use network_core::client::LogicalSessionId;
 use network_core::client::SessionMetadata;
 use network_core::protocol::ClientOperationCode;
 use network_core::protocol::FLAG_NOTICE;
@@ -40,6 +41,7 @@ use super::DisposeNetworkDraftRequest;
 use super::PreparedNetworkDraftItem;
 use super::SubmitNetworkDraftRequest;
 use super::add_network_draft_item;
+use super::collect_network_draft_item_errors;
 use super::commit_prepared_network_draft_item;
 use super::commit_prepared_network_draft_submission;
 use super::create_network_draft;
@@ -81,6 +83,23 @@ fn submit_network_draft_for_test(
     validate_network_draft_submission(runtime_store, network_client_mutex, &request.draft_id)?;
     let prepared = prepare_network_draft_submission(network_client_mutex, request)?;
     commit_prepared_network_draft_submission(backend, runtime_store, network_client_mutex, prepared)
+        .and_then(|result| {
+            if result.committed {
+                Ok(())
+            } else if let Some(item) = result.item_errors.into_iter().next() {
+                Err(crate::api_error::ApiError::new(
+                    item.error.code,
+                    item.error.message,
+                    item.error.detail,
+                ))
+            } else {
+                Err(crate::api_error::ApiError::new(
+                    "network-session-unavailable",
+                    "网络连接或会话已经失效",
+                    None,
+                ))
+            }
+        })
 }
 
 impl TestHomeGuard {
@@ -347,7 +366,8 @@ fn submit_network_draft_moves_items_to_opened_sessions_and_persists_runtime() {
         let opened = network_client
             .opened_session(&key)
             .expect("formal session should be registered");
-        assert!(opened.session.runtime().is_some());
+        assert_eq!(opened.logical_session_id, LogicalSessionId::new(31));
+        assert_eq!(opened.session.session_id(), 31);
 
         let persisted = client_config::load_client_config()
             .expect("persisted client config should be readable");
@@ -810,4 +830,106 @@ fn dispose_network_draft_removes_draft_and_closes_item_sessions() {
         .lock()
         .expect("network client mutex should not be poisoned");
     assert!(network_client.draft("draft-1").is_none());
+}
+
+#[test]
+fn collect_network_draft_item_errors_returns_every_conflicting_item_by_id() {
+    let server_url = "zydn://127.0.0.1:9017";
+    let first_connection = stage_connection(server_url, 71);
+    let second_connection = stage_connection(server_url, 72);
+    let first_session = DiskSession::new(first_connection, 71, default_runtime_config_handle())
+        .expect("first session should build");
+    let second_session = DiskSession::new(second_connection, 72, default_runtime_config_handle())
+        .expect("second session should build");
+
+    let mut draft = NetworkCreateDraft::new("draft-1".to_string(), server_url.to_string());
+    draft.insert_item(NetworkDraftItem {
+        logical_session_id: LogicalSessionId::new(71),
+        key: NetworkDiskKey::new(server_url, "disk-a"),
+        disk_name: "disk-a".to_string(),
+        auth_material: TEST_CLAIM_CODE.to_string(),
+        session: first_session,
+        metadata: sample_metadata_with_backend([7; 16]),
+    });
+    draft.insert_item(NetworkDraftItem {
+        logical_session_id: LogicalSessionId::new(72),
+        key: NetworkDiskKey::new(server_url, "disk-b"),
+        disk_name: "disk-b".to_string(),
+        auth_material: TEST_CLAIM_CODE.to_string(),
+        session: second_session,
+        metadata: sample_metadata_with_backend([7; 16]),
+    });
+
+    let mut network_client = NetworkClientState::default();
+    network_client.insert_draft(draft);
+    let network_client_mutex = Mutex::new(network_client);
+    let errors = collect_network_draft_item_errors(
+        &DiskRuntimeStore::default(),
+        &network_client_mutex,
+        "draft-1",
+    )
+    .expect("draft validation should complete");
+
+    assert_eq!(
+        errors
+            .iter()
+            .map(|item| item.remote_disk_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["disk-a", "disk-b"]
+    );
+    assert!(
+        errors
+            .iter()
+            .all(|item| item.error.code == "network-backend-conflict")
+    );
+}
+
+#[test]
+fn submit_rebuilds_a_terminal_draft_session_from_its_saved_claim_code() {
+    with_test_home("submit-rebuilds-terminal", |_| {
+        let backend = BackendContext::default();
+        let mut runtime_store = DiskRuntimeStore::default();
+        let harness = ConnectedSessionHarness::new(73);
+        let session = harness.session(73);
+        session.close().expect("draft session should close");
+
+        let mut draft = NetworkCreateDraft::new("draft-1".to_string(), harness.server_url.clone());
+        draft.insert_item(NetworkDraftItem {
+            logical_session_id: LogicalSessionId::new(73),
+            key: NetworkDiskKey::new(&harness.server_url, "A1b2C3d4E5f6G7h8"),
+            disk_name: "recovered-disk".to_string(),
+            auth_material: TEST_CLAIM_CODE.to_string(),
+            session,
+            metadata: sample_metadata(),
+        });
+
+        let mut network_client = NetworkClientState::default();
+        network_client.insert_draft(draft);
+        let network_client_mutex = Mutex::new(network_client);
+
+        submit_network_draft_for_test(
+            &backend,
+            &mut runtime_store,
+            &network_client_mutex,
+            SubmitNetworkDraftRequest {
+                draft_id: "draft-1".to_string(),
+            },
+        )
+        .expect("terminal draft should be rebuilt and submitted");
+
+        let network_client = network_client_mutex
+            .lock()
+            .expect("network client mutex should not be poisoned");
+        let opened = network_client
+            .opened_session(&NetworkDiskKey::new(
+                &harness.server_url,
+                "A1b2C3d4E5f6G7h8",
+            ))
+            .expect("rebuilt session should become formal");
+        assert_ne!(opened.logical_session_id, LogicalSessionId::new(73));
+        assert!(!opened.session.is_closed());
+        assert!(network_client.draft("draft-1").is_none());
+        drop(network_client);
+        harness.shutdown();
+    });
 }

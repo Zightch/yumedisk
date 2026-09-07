@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::sync::TryLockError;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use super::connection_authenticator::AuthCredentials;
 use super::error::NetworkClientError;
@@ -329,6 +330,14 @@ impl DiskSession {
     pub fn ensure_usable(&self) -> Result<(), NetworkClientError> {
         if let Some(reconnect) = &self.reconnect {
             reconnect.wait_for_binding().map(|_| ())
+        } else {
+            self.ensure_static_usable()
+        }
+    }
+
+    pub fn ensure_currently_usable(&self, timeout: Duration) -> Result<(), NetworkClientError> {
+        if let Some(reconnect) = &self.reconnect {
+            reconnect.wait_for_current_binding(timeout).map(|_| ())
         } else {
             self.ensure_static_usable()
         }

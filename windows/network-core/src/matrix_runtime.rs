@@ -179,6 +179,13 @@ pub struct MatrixRuntime {
 }
 
 impl MatrixRuntime {
+    pub(crate) fn endpoint_states(&self) -> Vec<EndpointState> {
+        self.endpoints.values().cloned().collect()
+    }
+
+    pub(crate) fn session_states(&self) -> Vec<LogicalSessionState> {
+        self.sessions.values().cloned().collect()
+    }
     pub fn ensure_endpoint(&mut self, endpoint: EndpointKey) {
         self.endpoints
             .entry(endpoint.clone())

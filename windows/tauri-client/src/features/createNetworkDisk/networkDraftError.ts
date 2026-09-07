@@ -19,6 +19,14 @@ export function mapNetworkDraftError(error: unknown, fallback: string): string {
       return "网络盘草稿不存在";
     case "network-draft-item-not-found":
       return "网络盘草稿项不存在";
+    case "network-draft-changed":
+      return "网络盘草稿已发生变化，请重新提交";
+    case "network-draft-submitting":
+      return "网络盘草稿正在提交";
+    case "network-session-unavailable":
+      return "网络连接或会话已经失效";
+    case "network-disk-mismatch":
+      return "认证材料与网络盘不匹配";
     case "network-server-url-invalid":
       return "服务器 URL 无效";
     default:

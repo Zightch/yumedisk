@@ -89,6 +89,7 @@ struct GatewayRuntimeState {
     reconnect_requested: bool,
     closing: bool,
     attempt_count: u64,
+    last_attempt_failure: Option<(u64, NetworkClientError)>,
 }
 
 #[derive(Clone)]
@@ -137,6 +138,7 @@ impl GatewayRuntime {
                 reconnect_requested: false,
                 closing: false,
                 attempt_count: 0,
+                last_attempt_failure: None,
             }),
             wake: Condvar::new(),
             control_lane: Mutex::new(()),
@@ -524,9 +526,12 @@ impl GatewayRuntime {
         !state.closing
     }
 
-    fn drop_current_connection(&self, generation: u64) {
+    fn drop_current_connection(&self, generation: u64, failure: Option<NetworkClientError>) {
         let connection = {
             let mut state = self.inner.state.lock().expect("gateway runtime poisoned");
+            if let Some(error) = failure {
+                state.last_attempt_failure = Some((state.attempt_count, error));
+            }
             let Some(binding) = state.current.take() else {
                 let _ = generation;
                 state.phase = RECONNECT_STATE_SUSPENDED;
@@ -733,6 +738,30 @@ impl GatewayRuntime {
         }
     }
 
+    pub(crate) fn connection_attempt_state(&self) -> (u64, bool) {
+        let state = self.inner.state.lock().expect("gateway runtime poisoned");
+        (
+            state.attempt_count,
+            state.phase == RECONNECT_STATE_RECONNECTING,
+        )
+    }
+
+    pub(crate) fn connection_attempt_failure_after(
+        &self,
+        observed_attempt: u64,
+        observed_attempt_active: bool,
+    ) -> Option<NetworkClientError> {
+        let state = self.inner.state.lock().expect("gateway runtime poisoned");
+        state
+            .last_attempt_failure
+            .as_ref()
+            .filter(|(attempt, _)| {
+                *attempt > observed_attempt
+                    || (observed_attempt_active && *attempt == observed_attempt)
+            })
+            .map(|(_, error)| error.clone())
+    }
+
     pub fn close(&self) {
         let connection = {
             let mut state = self.inner.state.lock().expect("gateway runtime poisoned");
@@ -886,6 +915,8 @@ impl ReconnectCoordinator {
                 closing: false,
                 terminal_error: None,
                 restore_requested: false,
+                restore_attempt: 0,
+                last_restore_failure: None,
             }),
             wake: Condvar::new(),
             blocked_io: AtomicU64::new(0),
@@ -980,7 +1011,8 @@ impl ReconnectCoordinator {
                         }
                         Err(error) if is_reconnect_retryable(&error) => {
                             let _ = connection.close();
-                            self.runtime.drop_current_connection(generation);
+                            self.runtime
+                                .drop_current_connection(generation, Some(error));
                             if !self.runtime.wait_before_retry(endpoint_backoff) {
                                 self.worker_finished();
                                 return;
@@ -1230,6 +1262,8 @@ struct ReconnectSessionState {
     closing: bool,
     terminal_error: Option<NetworkClientError>,
     restore_requested: bool,
+    restore_attempt: u64,
+    last_restore_failure: Option<(u64, NetworkClientError)>,
 }
 
 impl ReconnectSession {
@@ -1238,7 +1272,7 @@ impl ReconnectSession {
         connection: &Arc<GatewayConnection>,
         generation: u64,
     ) -> Result<(), NetworkClientError> {
-        {
+        let restore_attempt = {
             let mut state = self.state.lock().expect("reconnect state poisoned");
             if state.closing {
                 return Err(NetworkClientError::SessionUnavailable);
@@ -1247,7 +1281,11 @@ impl ReconnectSession {
                 return Err(NetworkClientError::InvalidState("reconnect_terminal"));
             }
             state.phase = RECONNECT_STATE_RECONNECTING;
-        }
+            state.restore_attempt = state.restore_attempt.saturating_add(1).max(1);
+            let restore_attempt = state.restore_attempt;
+            state.last_restore_failure = None;
+            restore_attempt
+        };
 
         let result = self.coordinator.runtime.run_control(|| {
             if !connection.is_connected() {
@@ -1299,6 +1337,7 @@ impl ReconnectSession {
                 });
                 state.phase = RECONNECT_STATE_ONLINE;
                 state.restore_requested = false;
+                state.last_restore_failure = None;
                 self.wake.notify_all();
                 self.coordinator.runtime.notify_session_binding_ready(
                     self.logical_session_id,
@@ -1307,7 +1346,12 @@ impl ReconnectSession {
                 );
                 Ok(())
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                let mut state = self.state.lock().expect("reconnect state poisoned");
+                state.last_restore_failure = Some((restore_attempt, error.clone()));
+                self.wake.notify_all();
+                Err(error)
+            }
         }
     }
 
@@ -1471,6 +1515,113 @@ impl ReconnectSession {
             }
             state = self.state.lock().expect("reconnect state poisoned");
             state = self.wake.wait(state).expect("reconnect state poisoned");
+        }
+    }
+
+    pub(crate) fn wait_for_current_binding(
+        &self,
+        timeout: Duration,
+    ) -> Result<SessionBinding, NetworkClientError> {
+        let deadline = std::time::Instant::now() + timeout;
+        let runtime = self.coordinator.runtime.clone();
+        let (observed_endpoint_attempt, observed_endpoint_attempt_active) =
+            runtime.connection_attempt_state();
+        let mut state = self.state.lock().expect("reconnect state poisoned");
+        if let Some(binding) = state.current.clone()
+            && binding.connection.is_connected()
+            && binding.connection.is_session_active(binding.session_id)
+        {
+            return Ok(binding);
+        }
+        if state.closing {
+            return Err(NetworkClientError::SessionUnavailable);
+        }
+        if let Some(error) = state.terminal_error.clone() {
+            return Err(error);
+        }
+
+        let waiting_for_active_attempt = state.phase == RECONNECT_STATE_RECONNECTING;
+        let observed_attempt = state.restore_attempt;
+        let expected_attempt = if waiting_for_active_attempt {
+            observed_attempt
+        } else {
+            observed_attempt.saturating_add(1).max(1)
+        };
+        let generation = state
+            .current
+            .as_ref()
+            .map(|binding| binding.generation)
+            .unwrap_or(0);
+        if !waiting_for_active_attempt {
+            state.current = None;
+            state.phase = RECONNECT_STATE_SUSPENDED;
+            state.restore_requested = true;
+        }
+        drop(state);
+
+        if waiting_for_active_attempt {
+            // The reconnect worker already owns this round. Only observe it.
+        } else if self.coordinator.runtime.connection().is_some() {
+            self.coordinator.request_session_restore();
+        } else {
+            self.coordinator.request_reconnect(generation);
+        }
+
+        state = self.state.lock().expect("reconnect state poisoned");
+        loop {
+            if state.closing {
+                return Err(NetworkClientError::SessionUnavailable);
+            }
+            if let Some(error) = state.terminal_error.clone() {
+                return Err(error);
+            }
+            if let Some(error) = runtime.connection_attempt_failure_after(
+                observed_endpoint_attempt,
+                observed_endpoint_attempt_active,
+            ) {
+                return Err(error);
+            }
+            if let Some(binding) = state.current.clone()
+                && binding.connection.is_connected()
+                && binding.connection.is_session_active(binding.session_id)
+            {
+                return Ok(binding);
+            }
+            let failed_current_attempt =
+                state
+                    .last_restore_failure
+                    .as_ref()
+                    .is_some_and(|(attempt, _)| {
+                        if waiting_for_active_attempt {
+                            *attempt == expected_attempt
+                        } else {
+                            *attempt >= expected_attempt && *attempt > observed_attempt
+                        }
+                    });
+            if failed_current_attempt {
+                return Err(state
+                    .last_restore_failure
+                    .as_ref()
+                    .expect("restore failure should exist")
+                    .1
+                    .clone());
+            }
+
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(NetworkClientError::SessionUnavailable);
+            }
+            let wait_duration = remaining.min(Duration::from_millis(25));
+            let (next_state, wait_result) = self
+                .wake
+                .wait_timeout(state, wait_duration)
+                .expect("reconnect state poisoned");
+            if wait_result.timed_out() {
+                if wait_duration >= remaining {
+                    return Err(NetworkClientError::SessionUnavailable);
+                }
+            }
+            state = next_state;
         }
     }
 

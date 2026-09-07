@@ -8,17 +8,6 @@ use backend_rust::BackendContext;
 use super::lock_network_client;
 use super::session_ops;
 
-pub fn remove_draft_session_by_logical_session_id(
-    network_client: &mut NetworkClientState,
-    logical_session_id: network_core::client::LogicalSessionId,
-) -> Option<crate::state::network_client::NetworkDraftItem> {
-    let (draft_id, remote_disk_id) =
-        network_client.draft_session_by_logical_session_id(logical_session_id)?;
-    network_client
-        .draft_mut(&draft_id)
-        .and_then(|draft| draft.remove_item(&remote_disk_id))
-}
-
 pub fn invalidate_runtime_by_key(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,

@@ -1,6 +1,10 @@
 use std::sync::Mutex;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use backend_rust::BackendContext;
+use network_core::client::LogicalSessionId;
 use network_core::client::NetworkClientError;
 use network_core::config::NetworkRuntimeConfig;
 
@@ -33,6 +37,26 @@ pub struct NetworkCreateDraftSnapshot {
     pub draft_id: String,
     pub server_url: String,
     pub items: Vec<NetworkDraftItemSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkDraftErrorSnapshot {
+    pub code: String,
+    pub message: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkDraftItemErrorSnapshot {
+    pub remote_disk_id: String,
+    pub error: NetworkDraftErrorSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkDraftSubmissionSnapshot {
+    pub committed: bool,
+    pub connection_error: Option<NetworkDraftErrorSnapshot>,
+    pub item_errors: Vec<NetworkDraftItemErrorSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +98,11 @@ pub struct PreparedNetworkDraftItem {
 pub struct PreparedNetworkDraftSubmission {
     draft: NetworkCreateDraft,
     draft_revision: u64,
-    promoted_items: Vec<NetworkDraftItem>,
+}
+
+enum NetworkDraftSubmissionValidationError {
+    Draft(ApiError),
+    ItemErrors(Vec<NetworkDraftItemErrorSnapshot>),
 }
 
 pub fn test_connection(
@@ -126,7 +154,9 @@ pub fn prepare_network_draft_item(
     };
 
     let parsed_server_url = validation::validate_server_url(&server_url)?;
-    let opened = session_ops::open_session_one_shot(
+    // A draft session must remain upgradeable.  Submission reuses this exact
+    // session; creating a second handshake here causes duplicate auth/open.
+    let opened = session_ops::open_session(
         network_client_mutex,
         parsed_server_url,
         &request.claim_code,
@@ -157,14 +187,23 @@ pub fn commit_prepared_network_draft_item(
 ) -> Result<NetworkCreateDraftSnapshot, ApiError> {
     let logical_session_id = prepared.item.logical_session_id;
     let result = (|| {
-        let mut network_client = lock_network_client(network_client_mutex);
-        if prepared.item.session.is_closed() {
-            return Err(ApiError::new(
-                "network-session-terminal",
-                "网络盘会话已经失效",
-                Some(prepared.item.key.remote_disk_id.clone()),
-            ));
+        {
+            let network_client = lock_network_client(network_client_mutex);
+            uniqueness::ensure_unique_network_key(
+                runtime_store,
+                &network_client,
+                &prepared.item.key,
+                None,
+            )?;
+            uniqueness::ensure_unique_network_backend(
+                &network_client,
+                &prepared.server_url,
+                &prepared.item.metadata.backend_id,
+                None,
+            )?;
         }
+        ensure_draft_item_ready(network_client_mutex, &prepared.item).map_err(map_auth_error)?;
+        let mut network_client = lock_network_client(network_client_mutex);
         uniqueness::ensure_unique_network_key(
             runtime_store,
             &network_client,
@@ -242,6 +281,9 @@ pub fn prepare_network_draft_submission(
         draft.clone()
     };
     let draft_revision = draft.revision();
+    for item in draft.items.values() {
+        validation::validate_server_url(&item.key.server_url)?;
+    }
     {
         let mut network_client = lock_network_client(network_client_mutex);
         let draft = network_client
@@ -252,69 +294,13 @@ pub fn prepare_network_draft_submission(
         }
     }
 
-    // A draft owns a one-shot session. Re-open every item with Auto before the
-    // draft is persisted so the committed disk never inherits a finite attempt.
-    let mut promoted_items = Vec::with_capacity(draft.items.len());
-    for item in draft.items.values() {
-        let server_url = match validation::validate_server_url(&item.key.server_url) {
-            Ok(server_url) => server_url,
-            Err(error) => {
-                cancel_draft_submission(network_client_mutex, &request.draft_id, draft_revision);
-                return Err(error);
-            }
-        };
-        let opened = match session_ops::open_session(
-            network_client_mutex,
-            server_url,
-            &item.auth_material,
-            NetworkRuntimeConfig {
-                compression_enabled: item.session.runtime_config().compression_enabled,
-            },
-        ) {
-            Ok(opened) => opened,
-            Err(error) => {
-                cancel_draft_submission(network_client_mutex, &request.draft_id, draft_revision);
-                unregister_promoted_sessions(network_client_mutex, &promoted_items);
-                return Err(map_auth_error(error));
-            }
-        };
-        if opened.disk_id != item.key.remote_disk_id {
-            cancel_draft_submission(network_client_mutex, &request.draft_id, draft_revision);
-            session_ops::unregister_session(network_client_mutex, opened.logical_session_id);
-            unregister_promoted_sessions(network_client_mutex, &promoted_items);
-            return Err(map_auth_error(NetworkClientError::UnauthorizedDisk {
-                disk_id: opened.disk_id,
-            }));
-        }
-        if promoted_items.iter().any(|candidate: &NetworkDraftItem| {
-            candidate.metadata.backend_id == opened.metadata.backend_id
-        }) {
-            cancel_draft_submission(network_client_mutex, &request.draft_id, draft_revision);
-            session_ops::unregister_session(network_client_mutex, opened.logical_session_id);
-            unregister_promoted_sessions(network_client_mutex, &promoted_items);
-            return Err(ApiError::new(
-                "network-backend-conflict",
-                "网络盘后端冲突",
-                Some(item.key.server_url.clone()),
-            ));
-        }
-        promoted_items.push(NetworkDraftItem {
-            logical_session_id: opened.logical_session_id,
-            key: item.key.clone(),
-            disk_name: item.disk_name.clone(),
-            auth_material: item.auth_material.clone(),
-            session: opened.session,
-            metadata: opened.metadata,
-        });
-    }
-
     Ok(PreparedNetworkDraftSubmission {
         draft,
         draft_revision,
-        promoted_items,
     })
 }
 
+#[cfg(test)]
 pub fn validate_network_draft_submission(
     runtime_store: &DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
@@ -334,21 +320,50 @@ pub fn validate_network_draft_submission(
     if draft.is_submitting() {
         return Err(draft_submission_in_progress_error(draft_id));
     }
-    for item in draft.items.values() {
-        uniqueness::ensure_unique_network_key(
-            runtime_store,
-            &network_client,
-            &item.key,
-            Some(draft_id),
-        )?;
-        uniqueness::ensure_unique_network_backend(
-            &network_client,
-            &draft.server_url,
-            &item.metadata.backend_id,
-            Some(draft_id),
-        )?;
+    if let Some(item_error) = collect_item_uniqueness_errors(
+        runtime_store,
+        &network_client,
+        draft_id,
+        draft.items.values(),
+    )
+    .into_iter()
+    .next()
+    {
+        return Err(ApiError::new(
+            item_error.error.code,
+            item_error.error.message,
+            item_error.error.detail,
+        ));
     }
     Ok(())
+}
+
+pub fn collect_network_draft_item_errors(
+    runtime_store: &DiskRuntimeStore,
+    network_client_mutex: &Mutex<NetworkClientState>,
+    draft_id: &str,
+) -> Result<Vec<NetworkDraftItemErrorSnapshot>, ApiError> {
+    let network_client = lock_network_client(network_client_mutex);
+    let draft = network_client
+        .draft(draft_id)
+        .ok_or_else(|| validation::draft_not_found_error(draft_id))?;
+    if draft.items.is_empty() {
+        return Err(ApiError::new(
+            "network-draft-empty",
+            "当前没有可提交的网络盘",
+            Some(draft_id.to_string()),
+        ));
+    }
+    if draft.is_submitting() {
+        return Err(draft_submission_in_progress_error(draft_id));
+    }
+
+    Ok(collect_item_uniqueness_errors(
+        runtime_store,
+        &network_client,
+        draft_id,
+        draft.items.values(),
+    ))
 }
 
 pub fn commit_prepared_network_draft_submission(
@@ -356,13 +371,83 @@ pub fn commit_prepared_network_draft_submission(
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     prepared: PreparedNetworkDraftSubmission,
-) -> Result<(), ApiError> {
+) -> Result<NetworkDraftSubmissionSnapshot, ApiError> {
     let PreparedNetworkDraftSubmission {
         draft,
         draft_revision,
-        promoted_items,
     } = prepared;
-    let validation_result = {
+    let mut promoted_items = Vec::with_capacity(draft.items.len());
+    let mut temporary_sessions = Vec::new();
+    let mut item_errors = Vec::new();
+    for item in draft.items.values() {
+        let mut promoted = item.clone();
+        let result = if item.session.is_closed() || item.session.is_terminal() {
+            let previous_logical_id = item.logical_session_id;
+            session_ops::unregister_session(network_client_mutex, previous_logical_id);
+            let server_url = match validation::validate_server_url(&item.key.server_url) {
+                Ok(server_url) => server_url,
+                Err(error) => {
+                    item_errors.push(NetworkDraftItemErrorSnapshot {
+                        remote_disk_id: item.key.remote_disk_id.clone(),
+                        error: map_api_error_snapshot(&error),
+                    });
+                    promoted_items.push(promoted);
+                    continue;
+                }
+            };
+            match session_ops::open_session(
+                network_client_mutex,
+                server_url,
+                &item.auth_material,
+                NetworkRuntimeConfig {
+                    compression_enabled: false,
+                },
+            ) {
+                Ok(opened) if opened.disk_id == item.key.remote_disk_id => {
+                    promoted.logical_session_id = opened.logical_session_id;
+                    promoted.session = opened.session;
+                    promoted.metadata = opened.metadata;
+                    temporary_sessions.push(opened.logical_session_id);
+                    Ok(())
+                }
+                Ok(opened) => {
+                    session_ops::unregister_session(
+                        network_client_mutex,
+                        opened.logical_session_id,
+                    );
+                    Err(NetworkClientError::InvalidState("network_disk_mismatch"))
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            ensure_draft_item_ready(network_client_mutex, item)
+        };
+        if let Err(error) = result {
+            item_errors.push(NetworkDraftItemErrorSnapshot {
+                remote_disk_id: item.key.remote_disk_id.clone(),
+                error: map_network_error_snapshot(&error),
+            });
+        }
+        promoted_items.push(promoted);
+    }
+    if !item_errors.is_empty() {
+        let connection_error = item_errors
+            .iter()
+            .find(|item| is_connection_error_code(&item.error.code))
+            .map(|item| item.error.clone());
+        let item_errors = item_errors
+            .into_iter()
+            .filter(|item| !is_connection_error_code(&item.error.code))
+            .collect();
+        cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
+        unregister_sessions(network_client_mutex, &temporary_sessions);
+        return Ok(NetworkDraftSubmissionSnapshot {
+            committed: false,
+            connection_error,
+            item_errors,
+        });
+    }
+    let validation_result: Result<(), NetworkDraftSubmissionValidationError> = {
         let network_client = lock_network_client(network_client_mutex);
         let draft_is_current = network_client
             .draft(&draft.draft_id)
@@ -372,34 +457,69 @@ pub fn commit_prepared_network_draft_submission(
                     && current.submission_is_current(draft_revision)
             });
         if !draft_is_current {
-            Err(draft_changed_error(&draft.draft_id))
+            Err(NetworkDraftSubmissionValidationError::Draft(
+                draft_changed_error(&draft.draft_id),
+            ))
         } else {
-            let mut result = Ok(());
-            for item in &promoted_items {
-                result = result.and_then(|()| {
-                    uniqueness::ensure_unique_network_key(
-                        runtime_store,
-                        &network_client,
-                        &item.key,
-                        Some(draft.draft_id.as_str()),
-                    )
-                });
-                result = result.and_then(|()| {
-                    uniqueness::ensure_unique_network_backend(
-                        &network_client,
-                        &item.key.server_url,
-                        &item.metadata.backend_id,
-                        Some(draft.draft_id.as_str()),
-                    )
-                });
+            let item_errors = collect_item_uniqueness_errors(
+                runtime_store,
+                &network_client,
+                &draft.draft_id,
+                promoted_items.iter(),
+            );
+            if item_errors.is_empty() {
+                Ok(())
+            } else {
+                Err(NetworkDraftSubmissionValidationError::ItemErrors(
+                    item_errors,
+                ))
             }
-            result
         }
     };
     if let Err(error) = validation_result {
         cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
-        unregister_promoted_sessions(network_client_mutex, &promoted_items);
-        return Err(error);
+        unregister_sessions(network_client_mutex, &temporary_sessions);
+        return match error {
+            NetworkDraftSubmissionValidationError::ItemErrors(item_errors) => {
+                Ok(NetworkDraftSubmissionSnapshot {
+                    committed: false,
+                    connection_error: None,
+                    item_errors,
+                })
+            }
+            NetworkDraftSubmissionValidationError::Draft(error) => Err(error),
+        };
+    }
+
+    // Recheck immediately before persistence. The earlier pass can span a
+    // reconnect transition while another draft item is being validated.
+    let final_readiness_errors = promoted_items
+        .iter()
+        .filter_map(|item| {
+            ensure_draft_item_ready(network_client_mutex, item)
+                .err()
+                .map(|error| NetworkDraftItemErrorSnapshot {
+                    remote_disk_id: item.key.remote_disk_id.clone(),
+                    error: map_network_error_snapshot(&error),
+                })
+        })
+        .collect::<Vec<_>>();
+    if !final_readiness_errors.is_empty() {
+        let connection_error = final_readiness_errors
+            .iter()
+            .find(|item| is_connection_error_code(&item.error.code))
+            .map(|item| item.error.clone());
+        let item_errors = final_readiness_errors
+            .into_iter()
+            .filter(|item| !is_connection_error_code(&item.error.code))
+            .collect();
+        cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
+        unregister_sessions(network_client_mutex, &temporary_sessions);
+        return Ok(NetworkDraftSubmissionSnapshot {
+            committed: false,
+            connection_error,
+            item_errors,
+        });
     }
 
     let mut inserted_local_disk_ids = Vec::new();
@@ -429,15 +549,10 @@ pub fn commit_prepared_network_draft_submission(
             let _ = runtime_store.remove_runtime(local_disk_id);
         }
         cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
-        unregister_promoted_sessions(network_client_mutex, &promoted_items);
+        unregister_sessions(network_client_mutex, &temporary_sessions);
         return Err(error);
     }
 
-    let one_shot_session_ids = draft
-        .items
-        .values()
-        .map(|item| item.logical_session_id)
-        .collect::<Vec<_>>();
     {
         let mut network_client = lock_network_client(network_client_mutex);
         let submission_is_current = network_client
@@ -449,7 +564,7 @@ pub fn commit_prepared_network_draft_submission(
                 let _ = runtime_store.remove_runtime(local_disk_id);
             }
             let _ = persistence_service::save_client_state(backend, runtime_store);
-            unregister_promoted_sessions(network_client_mutex, &promoted_items);
+            unregister_sessions(network_client_mutex, &temporary_sessions);
             return Err(draft_changed_error(&draft.draft_id));
         }
         network_client
@@ -464,11 +579,11 @@ pub fn commit_prepared_network_draft_submission(
             });
         }
     }
-    for logical_session_id in one_shot_session_ids {
-        session_ops::unregister_session(network_client_mutex, logical_session_id);
-    }
-
-    Ok(())
+    Ok(NetworkDraftSubmissionSnapshot {
+        committed: true,
+        connection_error: None,
+        item_errors: Vec::new(),
+    })
 }
 
 fn cancel_draft_submission(
@@ -498,13 +613,113 @@ fn draft_submission_in_progress_error(draft_id: &str) -> ApiError {
     )
 }
 
-fn unregister_promoted_sessions(
+fn unregister_sessions(
     network_client_mutex: &Mutex<NetworkClientState>,
-    items: &[NetworkDraftItem],
+    logical_session_ids: &[LogicalSessionId],
 ) {
-    for item in items {
-        session_ops::unregister_session(network_client_mutex, item.logical_session_id);
+    for logical_session_id in logical_session_ids {
+        session_ops::unregister_session(network_client_mutex, *logical_session_id);
     }
+}
+
+fn ensure_draft_item_ready(
+    network_client_mutex: &Mutex<NetworkClientState>,
+    item: &NetworkDraftItem,
+) -> Result<(), NetworkClientError> {
+    if item.session.runtime().is_some() {
+        session_ops::ensure_session_ready(network_client_mutex, item.logical_session_id)
+    } else {
+        item.session.try_ensure_usable()
+    }
+}
+
+fn collect_item_uniqueness_errors<'a, I>(
+    runtime_store: &DiskRuntimeStore,
+    network_client: &NetworkClientState,
+    draft_id: &str,
+    items: I,
+) -> Vec<NetworkDraftItemErrorSnapshot>
+where
+    I: IntoIterator<Item = &'a NetworkDraftItem>,
+{
+    let items = items.into_iter().collect::<Vec<_>>();
+    let mut errors = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let mut error = uniqueness::ensure_unique_network_key(
+            runtime_store,
+            network_client,
+            &item.key,
+            Some(draft_id),
+        )
+        .err();
+        if error.is_none() {
+            error = uniqueness::ensure_unique_network_backend(
+                network_client,
+                &item.key.server_url,
+                &item.metadata.backend_id,
+                Some(draft_id),
+            )
+            .err();
+        }
+        if error.is_none()
+            && items
+                .iter()
+                .enumerate()
+                .any(|(candidate_index, candidate)| {
+                    candidate_index != index
+                        && candidate.key.server_url == item.key.server_url
+                        && candidate.metadata.backend_id == item.metadata.backend_id
+                })
+        {
+            error = Some(ApiError::new(
+                "network-backend-conflict",
+                "网络盘后端冲突",
+                Some(item.key.remote_disk_id.clone()),
+            ));
+        }
+        if let Some(error) = error {
+            errors.push(NetworkDraftItemErrorSnapshot {
+                remote_disk_id: item.key.remote_disk_id.clone(),
+                error: map_api_error_snapshot(&error),
+            });
+        }
+    }
+    errors
+}
+
+fn map_api_error_snapshot(error: &ApiError) -> NetworkDraftErrorSnapshot {
+    NetworkDraftErrorSnapshot {
+        code: error.code.clone(),
+        message: error.message.clone(),
+        detail: error.detail.clone(),
+    }
+}
+
+fn map_network_error_snapshot(error: &NetworkClientError) -> NetworkDraftErrorSnapshot {
+    let (code, message) = match error {
+        NetworkClientError::UnauthorizedDisk { .. } => ("network-auth-failed", "认证失败"),
+        NetworkClientError::OpenRejected => ("network-session-open-failed", "会话打开失败"),
+        NetworkClientError::InvalidState("network_disk_mismatch") => {
+            ("network-disk-mismatch", "认证材料与网络盘不匹配")
+        }
+        NetworkClientError::SessionUnavailable => {
+            ("network-session-unavailable", "网络连接或会话已经失效")
+        }
+        NetworkClientError::Transport(_) => ("network-connect-failed", "网络连接失败"),
+        _ => ("network-session-unavailable", "网络连接或会话已经失效"),
+    };
+    NetworkDraftErrorSnapshot {
+        code: code.to_string(),
+        message: message.to_string(),
+        detail: Some(error.to_string()),
+    }
+}
+
+fn is_connection_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "network-connect-failed" | "network-session-unavailable"
+    )
 }
 
 pub fn dispose_network_draft(

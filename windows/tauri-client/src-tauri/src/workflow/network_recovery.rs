@@ -236,17 +236,6 @@ pub fn request_retry_invalid_network_disks(
 }
 
 fn request_invalid_network_disks(state: &ClientState) -> usize {
-    request_invalid_network_disks_for_endpoint_inner(state, None)
-}
-
-pub fn request_invalid_network_disks_for_endpoint(state: &ClientState, server_url: &str) -> usize {
-    request_invalid_network_disks_for_endpoint_inner(state, Some(server_url))
-}
-
-fn request_invalid_network_disks_for_endpoint_inner(
-    state: &ClientState,
-    server_url: Option<&str>,
-) -> usize {
     let keys = {
         let disk_catalog = state
             .disk_catalog
@@ -258,7 +247,6 @@ fn request_invalid_network_disks_for_endpoint_inner(
             .filter(|runtime| {
                 runtime.is_network()
                     && matches!(runtime.status(), DiskRuntimeStatus::Invalid { .. })
-                    && server_url.is_none_or(|server_url| runtime.server_url() == Some(server_url))
             })
             .filter_map(|runtime| runtime.network_key())
             .map(|(server_url, remote_disk_id)| NetworkDiskKey::new(server_url, remote_disk_id))
@@ -626,16 +614,13 @@ mod tests {
     use super::apply_recovered_runtime;
     use super::endpoint_acquire_needed;
     use super::group_pending_requests;
-    use super::request_invalid_network_disks_for_endpoint;
     use network_core::client::DiskSession;
     use network_core::client::SessionMetadata;
     use network_core::test_support::stage_connection;
     use std::sync::Arc;
     use std::sync::Mutex;
 
-    use crate::state::client_state::ClientState;
     use crate::state::disk_runtime::DiskRuntime;
-    use crate::state::disk_runtime::DiskRuntimeStatus;
     use crate::state::network_client::NetworkClientState;
     use crate::state::network_client::NetworkDiskKey;
     use crate::state::network_client::NetworkRecoveryRequest;
@@ -742,70 +727,5 @@ mod tests {
         assert_eq!(runtime.mounted_target_id(), Some(71));
         assert_eq!(runtime.capacity_bytes(), 8192);
         assert!(runtime.source_read_only());
-    }
-
-    #[test]
-    fn invalid_recovery_request_is_limited_to_one_endpoint() {
-        let state = ClientState::default();
-        {
-            let mut disk_catalog = state
-                .disk_catalog
-                .lock()
-                .expect("disk catalog mutex should not be poisoned");
-            disk_catalog
-                .runtime_store_mut()
-                .insert_runtime(DiskRuntime::new_network(
-                    "disk-1".to_string(),
-                    "invalid-a".to_string(),
-                    false,
-                    "zydn://127.0.0.1:9743".to_string(),
-                    "disk-a".to_string(),
-                    "claim-a".to_string(),
-                    4096,
-                    false,
-                    false,
-                    false,
-                    0,
-                    false,
-                ));
-            disk_catalog
-                .runtime_store_mut()
-                .insert_runtime(DiskRuntime::new_network(
-                    "disk-2".to_string(),
-                    "invalid-b".to_string(),
-                    false,
-                    "zydn://127.0.0.1:9744".to_string(),
-                    "disk-b".to_string(),
-                    "claim-b".to_string(),
-                    4096,
-                    false,
-                    false,
-                    false,
-                    0,
-                    false,
-                ));
-            let runtime = disk_catalog
-                .runtime_store_mut()
-                .find_runtime_mut("disk-1")
-                .expect("first runtime should exist");
-            runtime.set_network_unmounted(4096, false);
-            runtime.set_network_invalid("terminal".to_string());
-            assert!(matches!(
-                runtime.status(),
-                DiskRuntimeStatus::Invalid { .. }
-            ));
-        }
-
-        assert_eq!(
-            request_invalid_network_disks_for_endpoint(&state, "zydn://127.0.0.1:9743"),
-            1
-        );
-        let network_client = state
-            .network_client
-            .lock()
-            .expect("network client mutex should not be poisoned");
-        let pending = network_client.pending_recoveries();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].key.server_url, "zydn://127.0.0.1:9743");
     }
 }
