@@ -399,15 +399,12 @@ impl MatrixRuntime {
             .sessions
             .remove(&id)
             .ok_or(MatrixError::UnknownSession(id))?;
-        let remove_endpoint = if let Some(endpoint) = self.endpoints.get_mut(&state.endpoint) {
+        if let Some(endpoint) = self.endpoints.get_mut(&state.endpoint) {
             endpoint.sessions.retain(|candidate| *candidate != id);
-            endpoint.sessions.is_empty()
-        } else {
-            false
-        };
-        if remove_endpoint {
-            self.endpoints.remove(&state.endpoint);
         }
+        // Endpoint lifetime is owned by the transport runtime. Keep the
+        // matrix entry until release_endpoint_if_idle observes that the
+        // physical endpoint is no longer retained by a session or lease.
         Ok(())
     }
 
@@ -624,5 +621,20 @@ mod tests {
             .unwrap();
         assert!(!runtime.remove_endpoint_if_idle(&key));
         assert!(runtime.endpoint(&key).is_some());
+    }
+
+    #[test]
+    fn removing_last_session_retains_endpoint_until_explicit_idle_cleanup() {
+        let mut runtime = MatrixRuntime::default();
+        let key = endpoint();
+        runtime
+            .register_session(LogicalSessionId::new(1), key.clone(), ReconnectPolicy::Auto)
+            .unwrap();
+
+        runtime.remove_session(LogicalSessionId::new(1)).unwrap();
+
+        assert!(runtime.endpoint(&key).is_some());
+        assert!(runtime.remove_endpoint_if_idle(&key));
+        assert!(runtime.endpoint(&key).is_none());
     }
 }

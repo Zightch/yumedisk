@@ -162,9 +162,9 @@ yumedisk://network?action=retry-invalid-network-disks
 - `network-core`：124 项测试通过。
 - Tauri Rust：101 项测试通过。
 - `cargo fmt`、`cargo check`、`cargo test`、`pnpm build` 和 release 构建已通过。
-- PVE 自动断线恢复和用户人工冲突矩阵尚未作为本轮新模型的验收证据执行。
+- PVE 自动断线恢复已有前置证据；第 7.5 节草稿/导入冲突矩阵仍待按 UIA 驱动流程执行。
 
-以上结果只覆盖本地代码和自动测试；PVE 自动联调与人工冲突矩阵仍未完成，不能用本地结果替代真实环境证据。
+以上结果只覆盖本地代码和自动测试；PVE 自动联调已有 A1-A9 前置证据，第 7.5 节矩阵完成前不能把本轮恢复模型标记为最终完成。
 
 ## 3. 工作内容
 
@@ -240,14 +240,16 @@ yumedisk://network?action=retry-invalid-network-disks
 - 为协议启动链增加 `yumedisk://network?action=retry-invalid-network-disks`，并复用 UI 按钮的同一个后端恢复入口；不得另建一套协议专用重扫逻辑。
 - 协议动作只返回“已提交”结果。参数缺失、动作未知、URI 结构非法时在边界层明确拒绝；动作有效但当前没有无效网络盘时也必须幂等成功，不创建空任务。
 
-### 3.7 补测试、正式文档和进度归档（自动部分已完成，人工矩阵待执行）
+### 3.7 补测试、正式文档和进度归档（自动部分已完成，第 7.5 节矩阵待 UIA 驱动执行）
 
 - 删除验证旧重扫行为的失效测试，补充新恢复意图和文件盘状态测试，已完成。
 - 同步更新 Tauri 网络正式文档、运行时结构说明和 UI 状态契约，已完成。
 - 本地 progress 已记录实现和验证结果。
 - PVE 单盘在途写入断线续传，以及 A1-A9 组合矩阵自动联调已执行；此前 A1 暴露的
   `SessionCloseNotice(RouteLost)` 误判问题已修复，A1-A9 均通过。
-- 用户人工冲突矩阵尚未执行，必须在 PVE 自动联调完成后进行。
+- 第 7.5 节草稿/导入冲突矩阵尚未执行。Win11 已接入 `vm_win11-uia`，Agent 可用 UIA
+  语义操作自行驱动 Tauri 前台；故障代理、gateway/storer 与配置核对仍由 `vm_win11` /
+  `vm_win11-admin` 承担。能力评估见 7.5.1，正式开跑前不得把矩阵记为完成。
 
 ## 4. 实现细节
 
@@ -489,6 +491,9 @@ Endpoint E1
 ### 5.4 联调和数据安全约束
 
 - 联调严格使用已核对 SHA-256 的当前构建产物，禁止用旧产物替代当前版本。
+- 本机与 `vm_win11` 交换产物、日志和截图时，优先使用 VMware 共享文件夹：本机
+  `C:\Users\Zightch\Desktop\VM\win11\share`，虚拟机 `Z:\share`。详见
+  [`docs/development/joint-debugging-environment.md`](../development/joint-debugging-environment.md) 第 4.3 节。
 - 测试盘必须先确认不是系统盘，禁止未经确认格式化。
 - Linux/PVE 常驻服务使用联调文档规定的交互式终端。
 - 大文件优先使用 `fallocate` 或 `fsutil` 快速分配，不使用 `dd` 做无意义的全盘填充。
@@ -606,7 +611,7 @@ Endpoint E1
   已 terminal/closed 时使用保留领盘码重建，不重复叠加 auth/open。
 - 添加/导入请求发出后断线不会自动重放；失败或结果不确定时输入保留，下一次操作必须重新经过连接状态判断。
 
-### 7.3 前端行为验收（本地构建完成，实机行为待联调）
+### 7.3 前端行为验收（本地构建完成，实机行为待第 7.5 节联调）
 
 - 没有无效网络盘时，“重试无效网络盘”按钮不可用或不显示。
 - 点击按钮后只出现一次“操作已提交”提示，不等待后台恢复完成。
@@ -616,7 +621,7 @@ Endpoint E1
 - 网络盘恢复成功后“连接中”和无效状态按统一快照同时收束。
 - 添加/导入失败后领盘码和输入内容仍在。
 
-人工导入/草稿测试必须使用现有 `tools/yumedisk_protocol_simulator.py` 生成导入入口，并在下列三种 endpoint 状态下分别执行：
+导入/草稿测试必须使用现有 `tools/yumedisk_protocol_simulator.py` 生成导入入口，并在下列三种 endpoint 状态下分别执行；前台操作默认由 `vm_win11-uia` 驱动，详见 7.5.1：
 
 | 状态 | 操作 | 预期 |
 | --- | --- | --- |
@@ -692,12 +697,13 @@ token TTL，默认值仍为 30 秒。
 级别限制，打开主实例协议管道会得到 `拒绝访问 (os error 5)`。这属于联调调用前提，不计为恢复
 模型失败。
 
-因此，A1-A9 的自动组合证据已经完成；第 7.5 节人工导入、草稿、添加和恢复冲突矩阵尚未执行，
+因此，A1-A9 的自动组合证据已经完成；第 7.5 节导入、草稿、添加和恢复冲突矩阵尚未执行，
 不得标记为全部完成。
 
 ### 7.5 添加、导入和恢复冲突联调
 
-人工验收按以下阶段矩阵执行，不能只验证正常路径：
+按以下阶段矩阵执行，不能只验证正常路径。执行方式以 7.5.1 的 UIA 驱动为主；不再默认要求
+操作者手工点 UI。矩阵条目本身的验收标准不变。
 
 | 编号 | 流程阶段 | endpoint 初态 | 注入条件 | 预期结果 |
 | --- | --- | --- | --- | --- |
@@ -727,7 +733,110 @@ token TTL，默认值仍为 30 秒。
 - 文件读写结果和 SHA-256。
 - 失败后是否可以立即重复操作，是否存在残留任务或旧卡片复活。
 - 协议触发 URI、单实例转发结果、动作是否在 App Session ready 后执行，以及重复 URI 是否合并为一个恢复意图。
+- UIA 定位依据（控件 Name / ControlType / class_name）、关键截图路径，以及故障代理 `fault` /
+  `routes` / `stats` 摘要。
 
-本 TODO 的本地实现和自动测试已执行；PVE 记录中的 A1-A9 属于前置网络恢复模型的既有证据，
-不替代本轮草稿/导入提交矩阵。第 7.5 节人工冲突矩阵尚未执行；人工验收完成前，不把网络盘恢复模型
-标记为最终完成。
+#### 7.5.1 Win11 UIA 驱动能力评估（2026-10-14）
+
+结论：**可以**由 Agent 通过 MCP 自行完成第 7.5 节前台操作测试。不再把“等人手点 Tauri”
+作为默认前提。
+
+**正式环境约定**（MCP 表、文本优先观测、截图兜底、offscreen Invoke、fault proxy stdin、
+共享目录路径）已写入联调文档，执行时以该文档为准，避免只在本 TODO 里维护一份副本：
+
+- [联调环境说明 §3.5 Win11 前台 UIA](../development/joint-debugging-environment.md)
+- [联调环境说明 §4.3 本机 ↔ vm_win11 共享文件夹](../development/joint-debugging-environment.md)
+
+后台故障注入、进程与配置核对继续用 `vm_win11` / `vm_win11-admin`；前台点击、填表、读文案
+用 `vm_win11-uia`。默认用控件枚举的**文本反馈**判断 UI；仅在文本不够清晰或需要归档证据时
+再 `ui_screenshot`。
+
+| 通道 | 职责 |
+| --- | --- |
+| `vm_win11-uia`（`http://192.168.86.128:8016/mcp`） | 窗口发现、控件查找、Invoke/SetValue、等待、必要时截图、剪贴板 |
+| `vm_win11` | 启动/停止 `tauri-client.exe`、读写 `client.json`、普通权限脚本 |
+| `vm_win11-admin` | 需要提升权限的驱动、设备或协议次实例场景 |
+| 本机 / Linux 侧终端 | gateway、storer、`yumedisk_fault_proxy.py`、`yumedisk_protocol_simulator.py` |
+| 本机 ↔ `vm_win11` 文件交换 | VMware 共享文件夹：本机 `C:\Users\Zightch\Desktop\VM\win11\share`，虚拟机 `Z:\share` |
+
+UIA 进程与桌面同属 console session 1，可以看见交互桌面窗口。探测时已启动桌面产物：
+
+```text
+C:\Users\0\Desktop\tauri-client.exe
+Length  16325120
+SHA-256 FFAA5181008643AFF2A7006A92D842491BF1B934FB103EF43FE26F6D81D3EC3B
+```
+
+该哈希对应此前 M7 协议错误映射修复后的 release 产物。开跑第 7.5 节前仍须按联调约束
+再次核对当前仓库构建与远端 EXE 是否一致。构建产物优先放入共享目录
+`C:\Users\Zightch\Desktop\VM\win11\share\`，虚拟机侧从 `Z:\share\` 拷贝或直接运行后再做
+SHA-256 校验。
+
+**已实测可通过的前台能力：**
+
+| 动作 | 结果 | 说明 |
+| --- | --- | --- |
+| `ui_list_windows` / `ui_attach_window` | 通过 | 可稳定附着 `name=tauri-client`、`class_name=Tauri Window` |
+| WebView2 内容树查找 | 通过 | `ui_find_controls` 可定位 Vue/Element Plus 控件；`framework_id=Chrome` |
+| 按钮 Invoke | 通过 | `添加磁盘`、`N 网络盘`、`测试连接` 均可 `ui_invoke` |
+| 启用态输入框 SetValue | 通过 | `服务器地址` 的 `el-input__inner` 可写入，例如 `zydn://127.0.0.1:10717` |
+| 错误文案读取 | 通过 | 无后端时点击测试连接后可读到 `测试连接失败` |
+| 条件等待 | 通过 | `ui_wait_for` 可等待对话框或失败文案出现 |
+| 窗口截图 | 通过 | `ui_screenshot` 可核对主列表、添加菜单、创建网络盘对话框 |
+
+**边界与操作约束：**
+
+- UIA MCP **不提供**物理鼠标/键盘注入、OCR、坐标点击或拖拽。无 Pattern 时不得用坐标兜底。
+- 产品逻辑会在“测试连接成功”前禁用 `磁盘名称`、`领盘码` 等输入框；此时 UIA 返回
+  `PATTERN_NOT_SUPPORTED` / read-only，这是业务门闩，不是 UIA 失效。必须先完成测试连接，
+  再对变为可写的 Edit 执行 `ui_set_value`。
+- 控件 Name 可能随状态变化（例如 `服务器地址 尚未测试`）。定位优先使用稳定 Name
+  （`添加磁盘`、`测试连接`、`N 网络盘`）、`control_type` 和 Element Plus `class_name`；
+  已有 `aria-label` 的按钮继续优先按 Name 查找。
+- 浅层 `ui_get_control_tree` 主要看到 WebView 壳和浏览器 chrome；业务控件要用
+  `ui_find_controls` 按 Name/ControlType 深查，或先找到 `Document`/`RootWebArea` 再缩小范围。
+- Element Plus 弹出层可能呈现为 `ToolTip`/`el-popper`；菜单项仍可作为 Button Invoke。
+- 瞬时 toast 需要在出现窗口内立刻 `ui_find_controls` 或截图；不能假设长驻。
+- 剪贴板读写可用，但没有按键注入时不能依赖 Ctrl+V 作为填表主路径；填表主路径是
+  `ValuePattern.SetValue`。
+- 导入流程仍使用 `tools/yumedisk_protocol_simulator.py` 生成入口；浏览器导入页若需
+  Agent 点击，同样先评估该页 UIA 树，再决定是否可全自动。
+- 每个用例仍必须交叉核对：UI 文案/截图、代理 `routes`/`stats`/`fault`、以及
+  `C:\Users\0\.yumedisk\client.json` 是否部分落盘。只看截图不算通过。
+
+**第 7.5 节推荐执行顺序（开跑后）：**
+
+1. 本机构建后将产物放入 `C:\Users\Zightch\Desktop\VM\win11\share\`，在 Win11 上从
+   `Z:\share\` 取得文件，并核对大小与 SHA-256。
+2. 拉起本轮所需 gateway / storer / fault proxy / 导入模拟器，并记录终端会话。
+3. 用 `vm_win11` 启动或重启已校验的 `tauri-client.exe`；用 `vm_win11-uia` 附着窗口。
+4. 按 M1 → M14 顺序执行；每步先注入或确认 endpoint 初态，再 UIA 操作，再读 UI 与代理证据。
+5. M6/M7/M10 等冲突项必须保留草稿/预览页，确认无部分正式配置写入。
+6. 单条失败先判定是产品缺陷、定位失效还是环境问题；不得跳过记录直接改矩阵定义。
+7. 需要回传的截图、YDDR 日志和配置快照优先写入 `Z:\share\`，本机从
+   `C:\Users\Zightch\Desktop\VM\win11\share\` 读取。
+
+**当前状态（2026-10-14）：**
+
+- UIA 能力评估完成；正式约定见联调文档 §3.5 / §4.3。
+- 矩阵环境已在 `vm_win11` 拉起：G2=`9737/10716`，G3=`9738/10717`，storer G2S1/G3S1/G3S2。
+- **M7 通过（协议冲突隔离）**，证据如下。其余 M1–M6、M8–M14 尚未正式记为通过。
+
+#### M7 执行记录（2026-10-14）
+
+| 项 | 内容 |
+| --- | --- |
+| 正式盘基线 | `zightch`（外网）、`M7-G2S1`（`zydn://127.0.0.1:10716` / `G2S1RW0000000001`） |
+| 草稿 | 同 endpoint `10717` 下 `M7-G3S1` + `M7-G3S2` |
+| 故障 | G3 proxy：`fault set session-describe-reserved --disk-id G3S2RW0000000001 --occurrence 0` |
+| 触发 | 提交前 `disconnect all`，迫使最终确认重建 Auto session 并再次 SessionDescribe |
+| UI | 文案 `协议处理失败`；创建网络盘对话框与待提交 2 项草稿保留 |
+| 配置 | `client.json` 仍仅 `zightch`、`M7-G2S1`；无 G3 部分落盘 |
+| 代理 | `fault_matched=2`、`fault_injected=2`（Auto 重试也被持续污染） |
+| 归档截图 | `Z:\share\uia_shots\m7-protocol-fail-result.png` |
+
+注入注意：`occurrence=1` 只污染首次 describe，Auto 重试第二次成功会导致误提交；协议隔离验收须用
+`occurrence=0`（每次匹配都注入），或保证失败路径在首次错误后即停止重试。
+
+本 TODO 的本地实现和自动测试已执行；PVE 记录中的 A1-A9 属于前置网络恢复模型的既有证据。
+第 7.5 节其余矩阵项完成前，不把网络盘恢复模型标记为最终完成。

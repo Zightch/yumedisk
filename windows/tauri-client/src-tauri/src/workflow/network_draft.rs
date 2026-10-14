@@ -28,7 +28,20 @@ pub fn add_network_draft_item(
         );
     }
 
-    let prepared = match draft_flow::prepare_network_draft_item(&state.network_client, request) {
+    let preflight = {
+        let disk_catalog = state
+            .disk_catalog
+            .lock()
+            .expect("disk catalog mutex should not be poisoned");
+        draft_flow::validate_network_draft_item(
+            disk_catalog.runtime_store(),
+            &state.network_client,
+            &request,
+        )
+    };
+    let prepared = match preflight
+        .and_then(|()| draft_flow::prepare_network_draft_item(&state.network_client, request))
+    {
         Ok(prepared) => prepared,
         Err(error) => {
             let runtime = state

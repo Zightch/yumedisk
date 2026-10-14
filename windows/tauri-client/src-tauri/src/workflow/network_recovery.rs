@@ -170,6 +170,9 @@ fn recover_endpoint_group(
     let _endpoint_lease = endpoint_lease;
     for request in needs_endpoint {
         if state.is_exiting() {
+            drop(_endpoint_lease);
+            let _ =
+                session_ops::release_endpoint_if_idle(&state.network_client, &parsed_server_url);
             return false;
         }
         match recover_one(
@@ -188,6 +191,8 @@ fn recover_endpoint_group(
             }
         }
     }
+    drop(_endpoint_lease);
+    let _ = session_ops::release_endpoint_if_idle(&state.network_client, &parsed_server_url);
     should_retry
 }
 

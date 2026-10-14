@@ -23,6 +23,7 @@ use network_core::protocol::FLAG_NOTICE;
 use network_core::protocol::FLAG_RESPONSE;
 use network_core::protocol::HEADER_SIZE;
 use network_core::protocol::PROTOCOL_VERSION;
+use network_core::protocol::ProtocolClientError;
 use network_core::protocol::ProtocolHeader;
 use network_core::protocol::ProtocolStatusCode;
 use network_core::protocol::SESSION_CLOSE_REASON_NORMAL_CLOSE;
@@ -46,7 +47,10 @@ use super::commit_prepared_network_draft_item;
 use super::commit_prepared_network_draft_submission;
 use super::create_network_draft;
 use super::dispose_network_draft;
+use super::is_connection_error_code;
+use super::map_network_error_snapshot;
 use super::prepare_network_draft_submission;
+use super::validate_network_draft_item;
 use super::validate_network_draft_submission;
 use crate::state::client_config;
 use crate::state::disk_runtime::DiskRuntime;
@@ -512,6 +516,29 @@ fn submit_network_draft_rejects_duplicate_runtime_and_keeps_draft() {
 }
 
 #[test]
+fn add_network_draft_item_rejects_duplicate_remote_before_handshake() {
+    let server_url = "zydn://127.0.0.1:9017";
+    let (draft, _) = build_draft_with_item("draft-1", server_url, "A1b2C3d4E5f6G7h8", 42);
+    let mut network_client = NetworkClientState::default();
+    network_client.insert_draft(draft);
+    let network_client_mutex = Mutex::new(network_client);
+    let runtime_store = DiskRuntimeStore::default();
+
+    let error = validate_network_draft_item(
+        &runtime_store,
+        &network_client_mutex,
+        &AddNetworkDraftItemRequest {
+            draft_id: "draft-1".to_string(),
+            disk_name: "duplicate-disk".to_string(),
+            claim_code: TEST_CLAIM_CODE.to_string(),
+        },
+    )
+    .expect_err("duplicate remote disk should fail before network handshake");
+
+    assert_eq!(error.code, "network-disk-duplicate");
+}
+
+#[test]
 fn prepared_add_is_rechecked_after_a_competing_import_commits() {
     let server_url = "zydn://127.0.0.1:9016";
     let remote_disk_id = "A1b2C3d4E5f6G7h8";
@@ -882,6 +909,17 @@ fn collect_network_draft_item_errors_returns_every_conflicting_item_by_id() {
             .iter()
             .all(|item| item.error.code == "network-backend-conflict")
     );
+}
+
+#[test]
+fn protocol_failure_remains_scoped_to_the_draft_item() {
+    let snapshot = map_network_error_snapshot(&network_core::client::NetworkClientError::Protocol(
+        ProtocolClientError::InvalidBody("session_describe_reserved"),
+    ));
+
+    assert_eq!(snapshot.code, "network-protocol-failed");
+    assert_eq!(snapshot.message, "协议处理失败");
+    assert!(!is_connection_error_code(&snapshot.code));
 }
 
 #[test]

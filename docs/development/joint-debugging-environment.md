@@ -2,7 +2,7 @@
 
 本文档整理当前多机联调环境的机器信息、机器角色、MCP 工具、文件传输方式、抓包口径和操作约束，作为跨主机验证与故障调试的统一参考。
 
-更新时间：2026-09-04
+更新时间：2026-10-14
 
 ## 1. 机器信息
 
@@ -12,7 +12,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | 本机 | `localhost` | `LAPTOP-ZIGHTCH` | `Microsoft Windows 11 专业工作站版` `10.0.26200` | `pwsh 7.6.5` | `192.168.86.1`, `192.168.23.1` | `C:`, `D:`, `Z:` |
 | Win10 虚拟机 | `vm_win10` | `DESKTOP-7681BD7` | `Microsoft Windows 10 专业工作站版` `10.0.19045` | `pwsh 7.6.2` | `192.168.86.129` | `C:`, `Z:` |
-| Win11 虚拟机 | `vm_win11` | `TEST` | `Microsoft Windows 11 专业工作站版` `10.0.26100` | `pwsh 7.6.2` | `192.168.86.128` | `C:`, `Y:` |
+| Win11 虚拟机 | `vm_win11` | `TEST` | `Microsoft Windows 11 专业工作站版` `10.0.26100` | `pwsh 7.6.2` | `192.168.86.128` | `C:`, `Z:`（VMware Shared Folders，见 4.3） |
 | PVE Win10 虚拟机 | `pve-2500k-scnc-vm_win10` | `DESKTOP-THTKJHE` | `Windows 10 专业版` | `pwsh 7.6.4` | `lp.staticplant.top`, 端口号范围 10000-10999, 80-89, 443, 8000-8999, 9736-9739, 9836-9839 | `C:` |
 | GPD Win11 实机 | `gpd_win11` | `GPD-ZIGHTCH` | `Windows 11 专业工作站版 24H2` `10.0.26100.9278` | `pwsh 7.6.5` | `gpd_pocket1` (`192.168.0.199`) | `C:` |
 | 公网 linux 服务器 | `linux_server-root` |  | linux | bash | `sxjc1.staticplant.top`, 端口号范围 10711-10719 |  |
@@ -98,6 +98,7 @@
 | `vm_win10-admin` | 管理员权限 | Win10 虚拟机管理员动作 |
 | `vm_win11` | 普通权限 | Win11 虚拟机联调入口 |
 | `vm_win11-admin` | 管理员权限 | Win11 虚拟机管理员动作 |
+| `vm_win11-uia` | UI Automation | Win11 前台窗口与控件操作（见 3.5） |
 | `linux_server-root` | root 权限 | 公网 linux 服务器任何动作 |
 | `pve-2500k-scnc-vm_win10` | 普通权限 | PVE 上新增的 Win10 联调虚拟机 |
 | `pve-2500k-scnc-vm_win10-admin` | 管理员权限 | PVE Win10 联调虚拟机管理员动作 |
@@ -165,6 +166,76 @@
 
 - 这类命令通常是“执行一次 -> 返回结果 -> 退出”，不需要保留进程上下文。
 
+### 3.5 Win11 前台 UIA（`vm_win11-uia`）
+
+`vm_win11-uia` 是 Win11 虚拟机上的 Windows UI Automation MCP，用于 Agent 自行驱动前台 GUI，
+不必默认等人手点客户端。与 `vm_win11` / `vm_win11-admin` 的分工：
+
+| 通道 | 职责 |
+| --- | --- |
+| `vm_win11-uia` | 窗口发现与附着、控件查找、Invoke / SetValue、条件等待、必要时截图、剪贴板 |
+| `vm_win11` | 启动/停止进程、读写配置与日志、普通权限脚本、终端中的 gateway/storer/fault proxy |
+| `vm_win11-admin` | 需要提升权限的驱动、设备或协议次实例场景 |
+
+入口与会话：
+
+- MCP 入口示例：`http://192.168.86.128:8016/mcp`（以当前 runner 实际端口为准）。
+- UIA 进程须与交互桌面同属同一 console session，才能看见桌面窗口。
+- 典型附着：`ui_attach_window`，定位 `name=tauri-client`、`class_name=Tauri Window`。
+- WebView2 / Vue 内容的 `framework_id` 多为 `Chrome`；浅层 `ui_get_control_tree` 主要看到
+  壳层 chrome，业务控件要用 `ui_find_controls` 按 Name / ControlType / `class_name` 深查。
+
+常用能力（2026-10-14 在 `tauri-client` 上已实测）：
+
+- 按钮 `ui_invoke`：如 `添加磁盘`、`N 网络盘`、`测试连接`、`添加`、`提交`。
+- 启用态输入框 `ui_set_value`：如 `服务器地址 …` 的 `el-input__inner`。
+- `ui_wait_for`：等待控件出现、消失、启用或禁用。
+- 读 Name / value / is_enabled / is_offscreen 做状态判定。
+- `ui_screenshot`：仅在需要时核对画面（见下方观测约定）。
+
+#### 3.5.1 前台观测约定（文本优先，截图兜底）
+
+默认用 UIA **枚举控件的文本化反馈**判断界面状态，不要每一步都截图。
+
+优先读取并依据：
+
+- 控件 `name`、`control_type`、`class_name`、`is_enabled`、`is_offscreen`
+- Edit 的 `value`
+- 可见 Text / 状态文案（例如连接徽章、错误提示、磁盘卡片标题与副标题）
+- 按钮启用/禁用与草稿计数等结构化字段
+
+仅在以下情况再调用 `ui_screenshot`：
+
+- 文本枚举与业务预期明显矛盾，需要对照真实像素
+- 关键层、滚动、遮挡或 offscreen 导致关键控件 Name/树结构不清晰
+- 瞬时 toast / 动画态，文本来不及稳定读到
+- 用例收尾需要一张归档证据图（写入 `Z:\share\uia_shots\` 等约定目录）
+
+截图是辅助证据，**不能**单独作为通过依据。正式结论仍须交叉：UIA 文本状态、代理
+`fault` / `routes` / `stats`、配置文件（如 `C:\Users\0\.yumedisk\client.json`）以及必要日志。
+
+#### 3.5.2 操作边界
+
+- UIA MCP **不提供**物理鼠标/键盘注入、OCR、坐标点击或拖拽。无 Pattern 时不得用坐标兜底。
+- 填表主路径是 `ValuePattern` 的 `ui_set_value`；不要把 Ctrl+V 当主路径。
+- 产品可能在“测试连接成功”前禁用 `磁盘名称`、`领盘码` 等；此时 SetValue 失败是业务门闩，
+  须先完成测试连接再填。
+- 控件 Name 会随状态变化（例如 `服务器地址 尚未测试` → `服务器地址 已连接 · …`）。
+  定位优先用稳定 Name、`control_type` 和 Element Plus `class_name`；查找 Edit 时若结果偏少，
+  打开 `include_offscreen`，对话框顶部字段常被标成 offscreen 但仍可 SetValue / Invoke。
+- 对话框底部 `提交` / `取消` 也可能 `is_offscreen=true`，仍可对已取得的 `element_ref` 直接
+  `ui_invoke`。
+- Element Plus 弹出层可能是 `ToolTip` / `el-popper`；菜单项仍可作为 Button Invoke。
+- 瞬时 toast 须在出现窗口内立刻 `ui_find_controls`；不能假设长驻。文本读不到再截图。
+- fault proxy 的 `fault set` / `fault clear` / `stats` 走承载该代理的 `terminal_write` 交互
+  shell（stdin 命令），不是对脚本再开一套 CLI 参数入口。
+
+#### 3.5.3 与文件交换的配合
+
+- 前台驱动产生的归档截图、临时配置快照优先写入 `Z:\share\uia_shots\` 或 `Z:\share\` 下
+  本轮子目录；本机从 `C:\Users\Zightch\Desktop\VM\win11\share\` 读取（见 4.3）。
+- 构建与分发 `tauri-client.exe` 仍按 4.3；UIA 只负责前台操作，不替代产物 SHA-256 校验。
+
 ## 4. 文件传输
 
 ### 4.1 主机 HTTP 分发
@@ -218,7 +289,7 @@ python -m http.server 10402 --bind 0.0.0.0 --directory <directory>
 | --- | --- | --- | --- |
 | 本机 | `Z:` | `1panel 001` | `FUSE-rclone` |
 | `vm_win10` | `Z:` | `1panel 001` | `FUSE-rclone` |
-| `vm_win11` | `Y:` | `my_s3 001` | `FUSE-rclone` |
+| `vm_win11` | （2026-10-14 探测时未挂载 rclone；`Z:` 已改作 VMware Shared Folders，见 4.3） | — | — |
 
 #### 4.2.2 已知情况
 
@@ -242,11 +313,49 @@ python -m http.server 10402 --bind 0.0.0.0 --directory <directory>
 
 #### 4.2.4 当前建议
 
-- 产物分发的主路径仍然优先使用 `http://192.168.86.1:11000/`。
-- rclone 共享盘更适合作为补充通道，尤其适合一次性投放完整产物。
-- 如果某端刚写入而另一端没立刻看到，先考虑同步延迟，等待后再刷新和复查。
-- 不要把共享盘当作“可原地编辑”的工作目录使用。
-- 等你确认共享盘上的实际可写目录后，应把该目录路径补进本文档。
+- 本机与 `vm_win11` 之间交换构建产物、日志和截图时，优先使用 4.3 的 VMware 共享文件夹。
+- 对 `vm_win10`、PVE、GPD 等没有本机共享文件夹映射的目标，继续使用 `http://192.168.86.1:11000/` 或对应 HTTP 入口。
+- rclone 共享盘更适合作为跨机补充通道，尤其适合一次性投放完整产物。
+- 如果 rclone 一端刚写入而另一端没立刻看到，先考虑同步延迟，等待后再刷新和复查。
+- 不要把 rclone 共享盘当作“可原地编辑”的工作目录使用。
+
+### 4.3 本机 ↔ vm_win11 VMware 共享文件夹
+
+本机与 `vm_win11` 已通过 VMware 共享文件夹互通，作为双方交换构建产物、日志、截图和小型测试数据的**默认通道**。2026-10-14 已用探针文件完成主机写入、虚拟机读取的双向可见性与 SHA-256 一致性核对。
+
+| 端 | 路径 | 说明 |
+| --- | --- | --- |
+| 本机 | `C:\Users\Zightch\Desktop\VM\win11\share` | 主机侧共享根目录 |
+| `vm_win11` | `Z:\share` | 虚拟机侧同一目录；`Z:` 的 DisplayRoot 为 `\\vmware-host\Shared Folders` |
+
+约定：
+
+- 两端指向同一共享目录。本机写入 `C:\Users\Zightch\Desktop\VM\win11\share\...` 后，虚拟机侧按 `Z:\share\...` 读取；虚拟机写入后本机同路径可见。
+- 本机与 `vm_win11` 之间分发 `tauri-client.exe`、驱动包、日志、截图、故障代理配置和小型测试数据时，优先走本通道，不再默认走 4.1 的 HTTP `11000`。
+- 分发后仍须核对文件大小和 SHA-256；共享文件夹只解决传输路径，不替代产物身份校验。
+- 不要把仓库工作区直接映射成共享根目录后在虚拟机里改代码；代码修改仍在本机仓库完成，再把构建产物放入共享目录。
+- 需要给 `vm_win10`、PVE、GPD 或其他没有本机 VMware 共享映射的主机分发时，仍使用 4.1 的 HTTP 入口。
+- 注意与 4.2 rclone 的盘符区分：本机 rclone 仍可能占用 `Z:`（`1panel 001`），那是另一套挂载；`vm_win11` 上的 `Z:` 专指 VMware Shared Folders，不要把两端的 `Z:` 当成同一 rclone 卷。
+
+示例：
+
+```text
+本机构建产物放入：
+C:\Users\Zightch\Desktop\VM\win11\share\tauri-client.exe
+
+虚拟机读取 / 复制到桌面：
+Copy-Item Z:\share\tauri-client.exe $env:USERPROFILE\Desktop\tauri-client.exe -Force
+```
+
+虚拟机回传日志或截图示例：
+
+```text
+虚拟机写入：
+Z:\share\uia_shots\m7-result.png
+
+本机读取：
+C:\Users\Zightch\Desktop\VM\win11\share\uia_shots\m7-result.png
+```
 
 ## 5. 网络与抓包
 
@@ -255,7 +364,7 @@ python -m http.server 10402 --bind 0.0.0.0 --directory <directory>
 - 本机通过 `VMnet1` 暴露主机侧地址 `192.168.86.1/24`。
 - `vm_win10` 当前地址：`192.168.86.129`
 - `vm_win11` 当前地址：`192.168.86.128`
-- 普通 VM 访问本机产物和目录列表时，统一走 `http://192.168.86.1:11000/`；PVE Win10 使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
+- `vm_win11` 与本机交换产物时优先走 4.3 的 VMware 共享文件夹；其他普通 VM 访问本机产物和目录列表时，统一走 `http://192.168.86.1:11000/`；PVE Win10 使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
 - GPD Win11 位于本机内网，使用 `gpd_pocket1` 访问，当前解析为 `192.168.0.199`；GPD 获取本机产物走 `http://192.168.0.100:11000/`。
 - `pve-2500k-scnc-vm_win10` 的主机侧统一域名为 `lp.staticplant.top`。
 - 该主机公开端口范围：
@@ -328,23 +437,26 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
 ## 6. 推荐工作流
 
 1. 在本机构建目标产物。
-2. 优先通过 `http://192.168.86.1:11000/` 向普通 VM 分发文件；GPD 使用 `http://192.168.0.100:11000/`；向 `pve-2500k-scnc-vm_win10` 分发时使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
-3. 如果要使用共享盘，先确认使用的是文档中约定的可写目录，而不是挂载盘根目录。
+2. 向 `vm_win11` 分发时，优先把产物放入本机 `C:\Users\Zightch\Desktop\VM\win11\share\`，虚拟机从 `Z:\share\` 读取并校验大小与 SHA-256；向 `vm_win10` 等普通 VM 分发时走 `http://192.168.86.1:11000/`；GPD 使用 `http://192.168.0.100:11000/`；向 `pve-2500k-scnc-vm_win10` 分发时使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
+3. 如果要使用 4.2 的 rclone 共享盘，先确认使用的是文档中约定的可写目录，而不是挂载盘根目录；不要把本机 rclone 的 `Z:` 与 `vm_win11` VMware 的 `Z:\share` 混用。
 4. 在 `pve-2500k-scnc-vm_win10` 上确认并切换到 Conda `0` 环境；不要直接动 `base`。
 5. 在 `gpd_win11` 上默认使用现有 Conda `1` 环境和已分发产物，不并行运行重型环境枚举、构建和压测任务。
-6. `gateway`、`storer`、`rust-cli` 等常驻或交互式程序用 `terminal_*` 运行；`mkfs` 这类一次性工具直接用 `execute_pwsh`。
-7. 如果要抓包，在目标流量经过的机器上使用 `Npcap + dumpcap`；同机自连选择回环接口，跨机流量选择对应实体网卡。
-8. 验证结束后关闭遗留终端，并回收临时抓包文件与调试产物。
+6. `gateway`、`storer`、`rust-cli`、fault proxy 等常驻或交互式程序用 `terminal_*` 运行；`mkfs` 这类一次性工具直接用 `execute_pwsh`。
+7. 需要操作 Win11 上 `tauri-client` 等 GUI 时，用 `vm_win11-uia` 附着窗口；默认靠控件文本枚举判断状态，仅在 3.5.1 约定的情况下截图。
+8. 如果要抓包，在目标流量经过的机器上使用 `Npcap + dumpcap`；同机自连选择回环接口，跨机流量选择对应实体网卡。
+9. 验证结束后关闭遗留终端，并回收临时抓包文件与调试产物。
 
 ## 7. 使用约束
 
-- 虚拟机默认不共享本机仓库工作区。
+- 虚拟机默认不共享本机仓库工作区；本机与 `vm_win11` 仅通过 4.3 的 `share` 子目录交换产物，不把仓库根目录映射进虚拟机。
 - 本文档描述的是“环境事实”和“稳定入口”，不承接某一轮测试步骤或临时排障记录。
 - 如果以下任一事实发生变化，应先更新本文档，再继续依赖本文档执行联调：
   - 主机 HTTP 地址、端口或绑定方式变化
   - VM 名称、IP、盘符映射变化
+  - 本机 ↔ `vm_win11` VMware 共享文件夹路径、盘符或 DisplayRoot 变化
+  - `vm_win11-uia` 的 MCP 入口、会话模型或 3.5 节操作边界发生变化
   - `Npcap` 或 Wireshark 安装状态、抓包接口名称发生变化
-  - 共享盘可写目录发生变化
-  - 共享盘同步延迟或写入限制的行为发生变化
+  - rclone 共享盘可写目录发生变化
+  - rclone 共享盘同步延迟或写入限制的行为发生变化
   - `pve-2500k-scnc-vm_win10` 的 MCP 名称、Conda 环境、`lp.staticplant.top` 端口范围或可达性发生变化
   - `gpd_win11` 的 MCP 名称、内网域名、地址、Conda 环境、工具基线或 HTTP 分发路径发生变化

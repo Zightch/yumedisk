@@ -1,0 +1,115 @@
+
+Command Line: C:\Users\test\Desktop\MemDiskSCSI\diskspd.exe -d15 -W5 -C0 -Sh -L -b4K -o32 -t1 -w100 -r F:\layer2-diskspd.dat
+
+Input parameters:
+
+  timespan:   1
+  -------------
+    duration: 15s
+    warm up time: 5s
+    cool down time: 0s
+    measuring latency
+    random seed: 0
+    affinity assignment: cpu order, fill groups, P-cores first
+    buffer separation: thread optimized (16MiB)
+    path: 'F:\layer2-diskspd.dat'
+      think time: 0ms
+      burst size: 0
+      software cache disabled
+      hardware write cache disabled, writethrough on
+      performing write test
+      block size: 4KiB
+      using random I/O (alignment: 4KiB)
+      number of outstanding I/O operations per thread: 32
+      threads per file: 1
+      using I/O Completion Ports
+      IO priority: normal
+
+System information:
+
+  computer name:        DESKTOP-THTKJHE
+  processor name:       AMD Ryzen 5 5500
+  start time:           2026/09/08 00:37:35 UTC
+  active power scheme:  高性能 (8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c)
+  page size:            4KiB
+
+  cpu count:            12
+  core count:           12
+  group count:          1
+  node count:           1
+  socket count:         1
+  heterogeneous cores:  n
+
+  cache information:
+
+    Cache |   Size   | Line  | Assoc  | CPU
+    -------------------------------------------------------
+    L1d   |    64KiB |   64B |  2-way | 0-11 (per cpu)
+    L1i   |    64KiB |   64B |  2-way | 0-11 (per cpu)
+    L2    |   512KiB |   64B | 16-way | 0-11 (per cpu)
+    L3    |    16MiB |   64B | 16-way | 0-11 (per cpu)
+
+Results for timespan 1:
+*******************************************************************************
+
+actual test time:	15.01s
+thread count:		1
+
+effective affinity (cpu): 0
+
+CPU |  Usage |  User  | Kernel |  Idle
+----------------------------------------
+   0|  99.90%|   5.72%|  94.17%|   0.10%
+   1|  86.68%|  17.17%|  69.51%|  13.32%
+   2|  85.64%|  19.04%|  66.60%|  14.36%
+   3|  88.24%|  20.60%|  67.64%|  11.76%
+   4|  86.58%|  15.92%|  70.66%|  13.42%
+   5|  84.50%|  18.52%|  65.97%|  15.50%
+   6|  87.10%|  18.52%|  68.57%|  12.90%
+   7|  86.16%|  23.20%|  62.96%|  13.84%
+   8|  82.62%|  13.63%|  68.99%|  17.38%
+   9|  84.91%|  14.46%|  70.45%|  15.09%
+  10|  86.16%|  19.46%|  66.70%|  13.84%
+  11|  86.89%|  20.71%|  66.18%|  13.11%
+----------------------------------------
+avg.|  87.11%|  17.25%|  69.87%|  12.89%
+
+Total IO
+thread |       bytes     |     I/Os     |    MiB/s   |  I/O per s |  AvgLat  | LatStdDev |  file
+-----------------------------------------------------------------------------------------------------
+     0 |       799469568 |       195183 |      50.80 |   13004.82 |    0.872 |     0.685 | F:\layer2-diskspd.dat (800MiB)
+-----------------------------------------------------------------------------------------------------
+total:         799469568 |       195183 |      50.80 |   13004.82 |    0.872 |     0.685
+
+Read IO
+thread |       bytes     |     I/Os     |    MiB/s   |  I/O per s |  AvgLat  | LatStdDev |  file
+-----------------------------------------------------------------------------------------------------
+     0 |               0 |            0 |       0.00 |       0.00 |    0.000 |       N/A | F:\layer2-diskspd.dat (800MiB)
+-----------------------------------------------------------------------------------------------------
+total:                 0 |            0 |       0.00 |       0.00 |    0.000 |       N/A
+
+Write IO
+thread |       bytes     |     I/Os     |    MiB/s   |  I/O per s |  AvgLat  | LatStdDev |  file
+-----------------------------------------------------------------------------------------------------
+     0 |       799469568 |       195183 |      50.80 |   13004.82 |    0.872 |     0.685 | F:\layer2-diskspd.dat (800MiB)
+-----------------------------------------------------------------------------------------------------
+total:         799469568 |       195183 |      50.80 |   13004.82 |    0.872 |     0.685
+
+Total latency distribution:
+  %-ile |  Read (ms) | Write (ms) | Total (ms)
+----------------------------------------------
+    min |        N/A |      0.191 |      0.191
+   25th |        N/A |      0.400 |      0.400
+   50th |        N/A |      0.646 |      0.646
+   75th |        N/A |      1.038 |      1.038
+   90th |        N/A |      1.912 |      1.912
+   95th |        N/A |      2.144 |      2.144
+   99th |        N/A |      2.845 |      2.845
+3-nines |        N/A |      6.117 |      6.117
+4-nines |        N/A |      7.554 |      7.554
+5-nines |        N/A |     17.805 |     17.805
+6-nines |        N/A |     18.365 |     18.365
+7-nines |        N/A |     18.365 |     18.365
+8-nines |        N/A |     18.365 |     18.365
+9-nines |        N/A |     18.365 |     18.365
+    max |        N/A |     18.365 |     18.365

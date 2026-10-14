@@ -7,6 +7,8 @@ export function mapNetworkDraftError(error: unknown, fallback: string): string {
       return "认证失败";
     case "network-session-open-failed":
       return "会话打开失败";
+    case "network-protocol-failed":
+      return "协议处理失败";
     case "network-metadata-failed":
       return "元数据获取失败";
     case "network-disk-duplicate":

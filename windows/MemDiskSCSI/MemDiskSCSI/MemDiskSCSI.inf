@@ -1,0 +1,49 @@
+;
+; MemDiskSCSI.inf
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = SCSIAdapter
+ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider    = %ManufacturerName%
+DriverVer   = 09/07/2026,1.0.0.0
+CatalogFile = MemDiskSCSI.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+MemDiskSCSI.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NT$ARCH$.10.0...16299
+
+[Standard.NT$ARCH$.10.0...16299]
+%MemDiskSCSI.DeviceDesc% = MemDiskSCSI_Device, Root\MemDiskSCSI
+
+[MemDiskSCSI_Device.NT]
+CopyFiles = File_Copy
+
+[File_Copy]
+MemDiskSCSI.sys
+
+[MemDiskSCSI_Device.NT.Services]
+AddService = MemDiskSCSI,%SPSVCINST_ASSOCSERVICE%, MemDiskSCSI_Service_Inst
+
+[MemDiskSCSI_Service_Inst]
+DisplayName   = %MemDiskSCSI.SVCDESC%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\MemDiskSCSI.sys
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName = "Zightch"
+DiskName = "MemDiskSCSI Installation Disk"
+MemDiskSCSI.DeviceDesc = "MemDiskSCSI 1GiB"
+MemDiskSCSI.SVCDESC = "MemDiskSCSI Service"

@@ -1,0 +1,115 @@
+
+Command Line: C:\Users\test\Desktop\MemDiskSCSI\diskspd.exe -d15 -W5 -C0 -Sh -L -b1M -o8 -t1 -w0 M:\diskspd-test.dat
+
+Input parameters:
+
+  timespan:   1
+  -------------
+    duration: 15s
+    warm up time: 5s
+    cool down time: 0s
+    measuring latency
+    random seed: 0
+    affinity assignment: cpu order, fill groups, P-cores first
+    buffer separation: thread optimized (16MiB)
+    path: 'M:\diskspd-test.dat'
+      think time: 0ms
+      burst size: 0
+      software cache disabled
+      hardware write cache disabled, writethrough on
+      performing read test
+      block size: 1MiB
+      using sequential I/O (stride: 1MiB)
+      number of outstanding I/O operations per thread: 8
+      threads per file: 1
+      using I/O Completion Ports
+      IO priority: normal
+
+System information:
+
+  computer name:        DESKTOP-THTKJHE
+  processor name:       AMD Ryzen 5 5500
+  start time:           2026/09/07 12:20:20 UTC
+  active power scheme:  高性能 (8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c)
+  page size:            4KiB
+
+  cpu count:            12
+  core count:           12
+  group count:          1
+  node count:           1
+  socket count:         1
+  heterogeneous cores:  n
+
+  cache information:
+
+    Cache |   Size   | Line  | Assoc  | CPU
+    -------------------------------------------------------
+    L1d   |    64KiB |   64B |  2-way | 0-11 (per cpu)
+    L1i   |    64KiB |   64B |  2-way | 0-11 (per cpu)
+    L2    |   512KiB |   64B | 16-way | 0-11 (per cpu)
+    L3    |    16MiB |   64B | 16-way | 0-11 (per cpu)
+
+Results for timespan 1:
+*******************************************************************************
+
+actual test time:	15.00s
+thread count:		1
+
+effective affinity (cpu): 0
+
+CPU |  Usage |  User  | Kernel |  Idle
+----------------------------------------
+   0| 100.00%|   0.52%|  99.48%|   0.00%
+   1|   5.83%|   4.38%|   1.46%|  94.17%
+   2|   1.56%|   0.94%|   0.62%|  98.44%
+   3|   2.29%|   1.56%|   0.73%|  97.71%
+   4|   1.25%|   0.73%|   0.52%|  98.75%
+   5|   1.25%|   0.52%|   0.73%|  98.75%
+   6|   0.42%|   0.31%|   0.10%|  99.58%
+   7|  10.63%|  10.52%|   0.10%|  89.38%
+   8|   6.98%|   5.31%|   1.67%|  93.02%
+   9|   3.85%|   1.67%|   2.19%|  96.15%
+  10|   0.94%|   0.83%|   0.10%|  99.06%
+  11|   0.83%|   0.73%|   0.10%|  99.17%
+----------------------------------------
+avg.|  11.32%|   2.34%|   8.98%|  88.68%
+
+Total IO
+thread |       bytes     |     I/Os     |    MiB/s   |  I/O per s |  AvgLat  | LatStdDev |  file
+-----------------------------------------------------------------------------------------------------
+     0 |     68913463296 |        65721 |    4380.52 |    4380.52 |    0.228 |     0.086 | M:\diskspd-test.dat (800MiB)
+-----------------------------------------------------------------------------------------------------
+total:       68913463296 |        65721 |    4380.52 |    4380.52 |    0.228 |     0.086
+
+Read IO
+thread |       bytes     |     I/Os     |    MiB/s   |  I/O per s |  AvgLat  | LatStdDev |  file
+-----------------------------------------------------------------------------------------------------
+     0 |     68913463296 |        65721 |    4380.52 |    4380.52 |    0.228 |     0.086 | M:\diskspd-test.dat (800MiB)
+-----------------------------------------------------------------------------------------------------
+total:       68913463296 |        65721 |    4380.52 |    4380.52 |    0.228 |     0.086
+
+Write IO
+thread |       bytes     |     I/Os     |    MiB/s   |  I/O per s |  AvgLat  | LatStdDev |  file
+-----------------------------------------------------------------------------------------------------
+     0 |               0 |            0 |       0.00 |       0.00 |    0.000 |       N/A | M:\diskspd-test.dat (800MiB)
+-----------------------------------------------------------------------------------------------------
+total:                 0 |            0 |       0.00 |       0.00 |    0.000 |       N/A
+
+Total latency distribution:
+  %-ile |  Read (ms) | Write (ms) | Total (ms)
+----------------------------------------------
+    min |      0.175 |        N/A |      0.175
+   25th |      0.203 |        N/A |      0.203
+   50th |      0.218 |        N/A |      0.218
+   75th |      0.238 |        N/A |      0.238
+   90th |      0.266 |        N/A |      0.266
+   95th |      0.296 |        N/A |      0.296
+   99th |      0.375 |        N/A |      0.375
+3-nines |      0.671 |        N/A |      0.671
+4-nines |      5.430 |        N/A |      5.430
+5-nines |      5.564 |        N/A |      5.564
+6-nines |      5.564 |        N/A |      5.564
+7-nines |      5.564 |        N/A |      5.564
+8-nines |      5.564 |        N/A |      5.564
+9-nines |      5.564 |        N/A |      5.564
+    max |      5.564 |        N/A |      5.564

@@ -143,7 +143,7 @@ pub fn eject_network_disk(
     network_client_mutex: &Mutex<NetworkClientState>,
     allow_cache_busy: bool,
 ) -> Result<(), ApiError> {
-    let (key, target_id, capacity_bytes, source_read_only) = {
+    let (key, target_id) = {
         let runtime = runtime_store
             .find_runtime(local_disk_id)
             .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
@@ -157,12 +157,7 @@ pub fn eject_network_disk(
                 Some(local_disk_id.to_string()),
             )
         })?;
-        (
-            NetworkDiskKey::new(server_url, remote_disk_id),
-            target_id,
-            runtime.capacity_bytes(),
-            runtime.source_read_only(),
-        )
+        (NetworkDiskKey::new(server_url, remote_disk_id), target_id)
     };
 
     let cache_busy = backend
@@ -184,11 +179,14 @@ pub fn eject_network_disk(
         .ok_or_else(|| ApiError::new("eject-disk-failed", "拔出磁盘失败", Some(error_text)))?;
     drop(media);
 
+    // Eject intentionally unregisters the logical session. Without a live Auto
+    // session the runtime cannot stay "Unmounted" (ready to mount); it must
+    // become Invalid until the user retries recovery.
     let _ = cleanup::close_opened_session_for_cleanup(network_client_mutex, &key);
     let runtime = runtime_store
         .find_runtime_mut(local_disk_id)
         .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
-    runtime.set_network_unmounted(capacity_bytes, source_read_only);
+    runtime.set_network_invalid(NETWORK_SESSION_MISSING_REASON.to_string());
     Ok(())
 }
 

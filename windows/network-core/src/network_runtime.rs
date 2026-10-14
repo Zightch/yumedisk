@@ -1859,6 +1859,53 @@ mod tests {
     }
 
     #[test]
+    fn removing_last_session_keeps_online_endpoint_for_transport_reuse() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener
+            .local_addr()
+            .expect("listener address should exist");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("connection should be accepted");
+            expect_client_hello(&mut stream);
+            let mut byte = [0_u8; 1];
+            let _ = std::io::Read::read(&mut stream, &mut byte);
+        });
+
+        let runtime = NetworkRuntime::new();
+        let server_url = ServerUrl::parse(&format!("zydn://{address}")).expect("URL should parse");
+        let endpoint = EndpointKey::new(&server_url);
+        let acquired = runtime
+            .acquire_with_setup(&server_url, |_| {})
+            .expect("endpoint should connect");
+        let generation = acquired.generation;
+
+        runtime
+            .register_matrix_session(LogicalSessionId::new(81), &endpoint, ReconnectPolicy::Auto)
+            .expect("first matrix session should register");
+        runtime.remove_matrix_session(LogicalSessionId::new(81));
+
+        assert_eq!(
+            runtime
+                .endpoint_snapshot(&endpoint)
+                .expect("endpoint should remain in the matrix")
+                .phase,
+            EndpointPhase::Online(generation)
+        );
+
+        runtime
+            .register_matrix_session(LogicalSessionId::new(82), &endpoint, ReconnectPolicy::Auto)
+            .expect("reused matrix session should register");
+        runtime
+            .bind_matrix_session(LogicalSessionId::new(82), generation, 9001)
+            .expect("reused endpoint should accept the new session binding");
+
+        runtime.remove_matrix_session(LogicalSessionId::new(82));
+        drop(acquired);
+        assert!(runtime.release_endpoint_if_idle(&endpoint));
+        server.join().expect("server should join");
+    }
+
+    #[test]
     fn one_shot_open_exposes_one_shot_endpoint_phase() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
         let address = listener.local_addr().expect("address should exist");

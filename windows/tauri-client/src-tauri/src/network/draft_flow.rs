@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use backend_rust::BackendContext;
+use network_core::client::AuthCredentials;
 use network_core::client::LogicalSessionId;
 use network_core::client::NetworkClientError;
 use network_core::config::NetworkRuntimeConfig;
@@ -133,8 +134,32 @@ pub fn add_network_draft_item(
     network_client_mutex: &Mutex<NetworkClientState>,
     request: AddNetworkDraftItemRequest,
 ) -> Result<NetworkCreateDraftSnapshot, ApiError> {
+    validate_network_draft_item(runtime_store, network_client_mutex, &request)?;
     let prepared = prepare_network_draft_item(network_client_mutex, request)?;
     commit_prepared_network_draft_item(runtime_store, network_client_mutex, prepared)
+}
+
+pub fn validate_network_draft_item(
+    runtime_store: &DiskRuntimeStore,
+    network_client_mutex: &Mutex<NetworkClientState>,
+    request: &AddNetworkDraftItemRequest,
+) -> Result<(), ApiError> {
+    let server_url = {
+        let network_client = lock_network_client(network_client_mutex);
+        let draft = network_client
+            .draft(&request.draft_id)
+            .ok_or_else(|| validation::draft_not_found_error(&request.draft_id))?;
+        if draft.is_submitting() {
+            return Err(draft_submission_in_progress_error(&request.draft_id));
+        }
+        draft.server_url.clone()
+    };
+    let server_url = validation::validate_server_url(&server_url)?;
+    let credentials =
+        AuthCredentials::from_claim_code(&request.claim_code).map_err(map_auth_error)?;
+    let key = NetworkDiskKey::new(server_url.to_string(), credentials.disk_id().to_string());
+    let network_client = lock_network_client(network_client_mutex);
+    uniqueness::ensure_unique_network_key(runtime_store, &network_client, &key, None)
 }
 
 pub fn prepare_network_draft_item(
@@ -706,6 +731,7 @@ fn map_network_error_snapshot(error: &NetworkClientError) -> NetworkDraftErrorSn
             ("network-session-unavailable", "网络连接或会话已经失效")
         }
         NetworkClientError::Transport(_) => ("network-connect-failed", "网络连接失败"),
+        NetworkClientError::Protocol(_) => ("network-protocol-failed", "协议处理失败"),
         _ => ("network-session-unavailable", "网络连接或会话已经失效"),
     };
     NetworkDraftErrorSnapshot {
@@ -775,7 +801,22 @@ fn map_connect_error(error: NetworkClientError) -> ApiError {
 }
 
 fn map_auth_error(error: NetworkClientError) -> ApiError {
-    ApiError::new("network-auth-failed", "认证失败", Some(error.to_string()))
+    let (code, message) = match &error {
+        NetworkClientError::UnauthorizedDisk { .. } => ("network-auth-failed", "认证失败"),
+        NetworkClientError::OpenRejected | NetworkClientError::InvalidState("session_open") => {
+            ("network-session-open-failed", "会话打开失败")
+        }
+        NetworkClientError::SessionUnavailable => {
+            ("network-session-unavailable", "网络连接或会话已经失效")
+        }
+        NetworkClientError::Transport(_) => ("network-connect-failed", "网络连接失败"),
+        NetworkClientError::InvalidState("network_disk_mismatch") => {
+            ("network-disk-mismatch", "认证材料与网络盘不匹配")
+        }
+        NetworkClientError::Protocol(_) => ("network-protocol-failed", "协议处理失败"),
+        _ => ("network-auth-failed", "认证失败"),
+    };
+    ApiError::new(code, message, Some(error.to_string()))
 }
 
 #[cfg(test)]

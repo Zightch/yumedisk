@@ -4,9 +4,11 @@ use std::sync::Mutex;
 use backend_rust::BackendContext;
 use network_core::client::NetworkClientError;
 
+use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientEvent;
 use crate::state::network_client::NetworkClientState;
+use crate::state::network_client::NetworkDiskKey;
 
 use super::NETWORK_AUTH_FAILED_REASON;
 use super::NETWORK_METADATA_MISMATCH_REASON;
@@ -111,6 +113,64 @@ where
         }
     }
 
+    changed |= reconcile_missing_or_dead_sessions(backend, runtime_store, network_client_mutex);
+
+    changed
+}
+
+/// Network disks that are still Mounted/Unmounted must own a usable Auto session
+/// (or an in-flight recovery). Otherwise the card lies as "未挂载" while the
+/// logical connection is already gone — especially after eject, long idle, or a
+/// missed terminal event.
+fn reconcile_missing_or_dead_sessions(
+    backend: &BackendContext,
+    runtime_store: &mut DiskRuntimeStore,
+    network_client_mutex: &Mutex<NetworkClientState>,
+) -> bool {
+    let stale_keys = {
+        let network_client = lock_network_client(network_client_mutex);
+        runtime_store
+            .runtimes()
+            .filter_map(|runtime| {
+                if !runtime.is_network() {
+                    return None;
+                }
+                if matches!(runtime.status(), DiskRuntimeStatus::Invalid { .. }) {
+                    return None;
+                }
+                let (server_url, remote_disk_id) = runtime.network_key()?;
+                let key = NetworkDiskKey::new(server_url, remote_disk_id);
+                if network_client.is_reconnecting_for_disk(&key.server_url, &key.remote_disk_id) {
+                    return None;
+                }
+                match network_client.opened_session(&key) {
+                    None => Some((key, NETWORK_SESSION_MISSING_REASON)),
+                    Some(opened)
+                        if opened.session.is_closed() || opened.session.is_terminal() =>
+                    {
+                        Some((key, NETWORK_SESSION_MISSING_REASON))
+                    }
+                    Some(_) => None,
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
+    if stale_keys.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for (key, reason) in stale_keys {
+        cleanup::invalidate_runtime_by_key(
+            backend,
+            runtime_store,
+            network_client_mutex,
+            &key,
+            reason,
+        );
+        changed = true;
+    }
     changed
 }
 
@@ -370,6 +430,95 @@ mod tests {
             1
         );
         session.close().expect("draft session should close");
+    }
+
+    #[test]
+    fn unmounted_runtime_without_opened_session_is_reconciled_to_invalid() {
+        let backend = BackendContext::default();
+        let network_client_mutex = Mutex::new(NetworkClientState::default());
+        let mut runtime_store = DiskRuntimeStore::default();
+        runtime_store.insert_runtime(build_runtime(
+            "disk-1",
+            "zydn://127.0.0.1:9013",
+            "A1b2C3d4E5f6G7h8",
+        ));
+
+        assert!(sync_pending_events(
+            &backend,
+            &mut runtime_store,
+            &network_client_mutex
+        ));
+        assert!(matches!(
+            runtime_store
+                .find_runtime("disk-1")
+                .expect("runtime should exist")
+                .status(),
+            DiskRuntimeStatus::Invalid { reason }
+                if reason == crate::network::NETWORK_SESSION_MISSING_REASON
+        ));
+    }
+
+    #[test]
+    fn unmounted_runtime_keeps_status_while_recovery_is_pending() {
+        let backend = BackendContext::default();
+        let server_url = "zydn://127.0.0.1:9014";
+        let remote_disk_id = "A1b2C3d4E5f6G7h8";
+        let key = NetworkDiskKey::new(server_url, remote_disk_id);
+        let mut network_client = NetworkClientState::default();
+        assert_eq!(network_client.request_recovery([key]), 1);
+        let network_client_mutex = Mutex::new(network_client);
+        let mut runtime_store = DiskRuntimeStore::default();
+        runtime_store.insert_runtime(build_runtime("disk-1", server_url, remote_disk_id));
+
+        assert!(!sync_pending_events(
+            &backend,
+            &mut runtime_store,
+            &network_client_mutex
+        ));
+        assert!(matches!(
+            runtime_store
+                .find_runtime("disk-1")
+                .expect("runtime should exist")
+                .status(),
+            DiskRuntimeStatus::Unmounted
+        ));
+    }
+
+    #[test]
+    fn unmounted_runtime_with_closed_opened_session_is_reconciled_to_invalid() {
+        let backend = BackendContext::default();
+        let server_url = "zydn://127.0.0.1:9015";
+        let remote_disk_id = "A1b2C3d4E5f6G7h8";
+        let key = NetworkDiskKey::new(server_url, remote_disk_id);
+        let session = build_session(server_url, 41);
+        session.close().expect("session should close");
+        let mut network_client = NetworkClientState::default();
+        network_client.insert_opened_session(OpenedNetworkDiskSession {
+            logical_session_id: LogicalSessionId::new(41),
+            key: key.clone(),
+            session,
+            metadata: sample_metadata(),
+        });
+        let network_client_mutex = Mutex::new(network_client);
+        let mut runtime_store = DiskRuntimeStore::default();
+        runtime_store.insert_runtime(build_runtime("disk-1", server_url, remote_disk_id));
+
+        assert!(sync_pending_events(
+            &backend,
+            &mut runtime_store,
+            &network_client_mutex
+        ));
+        assert!(matches!(
+            runtime_store
+                .find_runtime("disk-1")
+                .expect("runtime should exist")
+                .status(),
+            DiskRuntimeStatus::Invalid { .. }
+        ));
+        let network_client = network_client_mutex
+            .lock()
+            .expect("network client mutex should not be poisoned");
+        assert!(network_client.opened_session(&key).is_none());
     }
 
     #[test]

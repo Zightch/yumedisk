@@ -6,4 +6,5 @@
 
 - [Windows 驱动问题排查笔记](Windows驱动问题排查笔记.md)
 - [YDDR 诊断日志分析](YDDR诊断日志分析.md)
+- [Tauri 网络盘恢复模型 TODO（含第 7.5 节联调矩阵与 UIA 驱动评估）](../tmp/todo-tauri-network-disk-recovery-model.md)
 - [进度归档](../progress/README.md)

@@ -1,0 +1,116 @@
+WARNING: Error adjusting token privileges for SeManageVolumePrivilege (error code: 1300)
+WARNING: Could not set privileges for setting valid file size; will use a slower method of preparing the file
+
+Command Line: C:\Users\test\Desktop\MemDiskSCSI\diskspd.exe -c800M -d15 -W5 -C0 -Sh -L -b1M -o1 -t1 -w0 F:\layer2-diskspd.dat
+
+Input parameters:
+
+  timespan:   1
+  -------------
+    duration: 15s
+    warm up time: 5s
+    cool down time: 0s
+    measuring latency
+    random seed: 0
+    affinity assignment: cpu order, fill groups, P-cores first
+    buffer separation: thread optimized (16MiB)
+    path: 'F:\layer2-diskspd.dat'
+      think time: 0ms
+      burst size: 0
+      software cache disabled
+      hardware write cache disabled, writethrough on
+      performing read test
+      block size: 1MiB
+      using sequential I/O (stride: 1MiB)
+      number of outstanding I/O operations per thread: 1
+      threads per file: 1
+      IO priority: normal
+
+System information:
+
+  computer name:        DESKTOP-THTKJHE
+  processor name:       AMD Ryzen 5 5500
+  start time:           2026/09/08 00:35:15 UTC
+  active power scheme:  高性能 (8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c)
+  page size:            4KiB
+
+  cpu count:            12
+  core count:           12
+  group count:          1
+  node count:           1
+  socket count:         1
+  heterogeneous cores:  n
+
+  cache information:
+
+    Cache |   Size   | Line  | Assoc  | CPU
+    -------------------------------------------------------
+    L1d   |    64KiB |   64B |  2-way | 0-11 (per cpu)
+    L1i   |    64KiB |   64B |  2-way | 0-11 (per cpu)
+    L2    |   512KiB |   64B | 16-way | 0-11 (per cpu)
+    L3    |    16MiB |   64B | 16-way | 0-11 (per cpu)
+
+Results for timespan 1:
+*******************************************************************************
+
+actual test time:	15.01s
+thread count:		1
+
+effective affinity (cpu): 0
+
+CPU |  Usage |  User  | Kernel |  Idle
+----------------------------------------
+   0|  73.57%|   2.91%|  70.66%|  26.43%
+   1|  74.09%|   3.64%|  70.45%|  25.91%
+   2|  76.90%|   2.29%|  74.61%|  23.10%
+   3|  77.42%|   3.75%|  73.67%|  22.58%
+   4|  75.55%|   5.62%|  69.93%|  24.45%
+   5|  71.07%|   4.16%|  66.91%|  28.93%
+   6|  68.68%|   3.43%|  65.24%|  31.32%
+   7|  66.70%|   2.39%|  64.31%|  33.30%
+   8|  62.02%|   3.02%|  59.00%|  37.98%
+   9|  72.74%|   2.19%|  70.55%|  27.26%
+  10|  74.30%|   2.81%|  71.49%|  25.70%
+  11|  75.55%|   2.29%|  73.26%|  24.45%
+----------------------------------------
+avg.|  72.38%|   3.21%|  69.17%|  27.62%
+
+Total IO
+thread |       bytes     |     I/Os     |    MiB/s   |  I/O per s |  AvgLat  | LatStdDev |  file
+-----------------------------------------------------------------------------------------------------
+     0 |     17401118720 |        16595 |    1105.26 |    1105.26 |    0.904 |     0.280 | F:\layer2-diskspd.dat (800MiB)
+-----------------------------------------------------------------------------------------------------
+total:       17401118720 |        16595 |    1105.26 |    1105.26 |    0.904 |     0.280
+
+Read IO
+thread |       bytes     |     I/Os     |    MiB/s   |  I/O per s |  AvgLat  | LatStdDev |  file
+-----------------------------------------------------------------------------------------------------
+     0 |     17401118720 |        16595 |    1105.26 |    1105.26 |    0.904 |     0.280 | F:\layer2-diskspd.dat (800MiB)
+-----------------------------------------------------------------------------------------------------
+total:       17401118720 |        16595 |    1105.26 |    1105.26 |    0.904 |     0.280
+
+Write IO
+thread |       bytes     |     I/Os     |    MiB/s   |  I/O per s |  AvgLat  | LatStdDev |  file
+-----------------------------------------------------------------------------------------------------
+     0 |               0 |            0 |       0.00 |       0.00 |    0.000 |       N/A | F:\layer2-diskspd.dat (800MiB)
+-----------------------------------------------------------------------------------------------------
+total:                 0 |            0 |       0.00 |       0.00 |    0.000 |       N/A
+
+Total latency distribution:
+  %-ile |  Read (ms) | Write (ms) | Total (ms)
+----------------------------------------------
+    min |      0.611 |        N/A |      0.611
+   25th |      0.818 |        N/A |      0.818
+   50th |      0.858 |        N/A |      0.858
+   75th |      0.933 |        N/A |      0.933
+   90th |      1.002 |        N/A |      1.002
+   95th |      1.053 |        N/A |      1.053
+   99th |      1.812 |        N/A |      1.812
+3-nines |      5.362 |        N/A |      5.362
+4-nines |      6.031 |        N/A |      6.031
+5-nines |      6.039 |        N/A |      6.039
+6-nines |      6.039 |        N/A |      6.039
+7-nines |      6.039 |        N/A |      6.039
+8-nines |      6.039 |        N/A |      6.039
+9-nines |      6.039 |        N/A |      6.039
+    max |      6.039 |        N/A |      6.039

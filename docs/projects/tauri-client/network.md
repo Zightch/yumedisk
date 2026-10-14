@@ -66,6 +66,10 @@ host 或端口在共享 `ServerUrl` 解析边界拒绝。重复检查集中在 `
 - 网络盘可以处于 `Invalid`，表示尚未建立或已经终止的不可恢复逻辑 session。
 - “连接中”是网络盘卡片右上角辅助字段，不是第四种主状态；它覆盖启动初次连接、自动恢复和用户提交的无效盘恢复。
 - 已挂载网络盘发生可恢复断线时保持 `Mounted + 连接中`，未挂载网络盘保持 `Unmounted + 连接中`。
+- `Unmounted` 只表示“逻辑 session 仍可用、尚未挂到 Windows”。主动拔出会注销 logical session，
+  因此拔出后必须进入 `Invalid`（原因如“网络盘会话未打开”），不能继续显示 `Unmounted`。
+- 运行时 reconcile 会纠正“卡片仍是已挂载/未挂载，但 opened session 已缺失、已关闭或 terminal”
+  的漂移；正在恢复（pending recovery 或 session 重连中）的盘保持原主状态并显示“连接中”。
 - 无效网络盘点击“重试无效网络盘”后显示 `Invalid + 连接中`；成功后清除无效原因和连接中字段。
 
 连接中只来自该盘自己的 matrix session phase 或 pending recovery intent，不从同 endpoint 其他盘推导。

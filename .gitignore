@@ -51,6 +51,30 @@
 **/CMakeSettings.json
 **/env.cmake
 **/x64/
+**/Win32/
+**/ARM64/
+**/ipch/
+**/*.tlog/
+*.VC.db
+*.VC.VC.opendb
+*.sdf
+*.opensdf
+*.aps
+
+# MSVC / WDK intermediates (safe outside platform dirs too)
+*.obj
+*.pdb
+*.iobj
+*.ipdb
+*.ilk
+*.idb
+*.tlog
+*.recipe
+*.lastbuildstate
+*.FileListAbsolute.txt
+*.exp
+*.sys
+*.cat
 
 # YumeDiskCert: keep generators, never commit certificate/key material
 windows/YumeDiskCert/**/*.cer
@@ -86,6 +110,9 @@ windows/YumeDiskCert/**/*.spc
 **/*.dll
 **/*.etl
 **/*.sr
+**/*.cer
+**/*.lib
+**/*.a
 
 # lock files
 **/*.lock
