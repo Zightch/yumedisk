@@ -64,30 +64,32 @@ function formatCapacityText(value: number, readOnly: boolean): string {
           :key="item.remoteDiskId"
           class="network-draft-card"
         >
-          <div class="network-draft-card__identity">
-            <h5 class="network-draft-card__title">{{ item.diskName }}</h5>
-            <p class="network-draft-card__disk-id">{{ item.remoteDiskId }}</p>
-          </div>
+          <div class="network-draft-card__main">
+            <div class="network-draft-card__identity">
+              <h5 class="network-draft-card__title">{{ item.diskName }}</h5>
+              <p class="network-draft-card__disk-id">{{ item.remoteDiskId }}</p>
+            </div>
 
-          <div class="network-draft-card__capacity">
-            {{ formatCapacityText(item.capacityBytes, item.readOnly) }}
+            <div class="network-draft-card__capacity">
+              {{ formatCapacityText(item.capacityBytes, item.readOnly) }}
+            </div>
+
+            <el-button
+              class="network-draft-card__remove"
+              aria-label="删除草稿项"
+              :loading="removingRemoteDiskId === item.remoteDiskId"
+              :disabled="interactionLocked"
+              @click="emit('remove', item.remoteDiskId)"
+            >
+              <el-icon>
+                <Delete />
+              </el-icon>
+            </el-button>
           </div>
 
           <p v-if="itemErrors[item.remoteDiskId]" class="network-draft-card__error">
             {{ itemErrors[item.remoteDiskId] }}
           </p>
-
-          <el-button
-            class="network-draft-card__remove"
-            aria-label="删除草稿项"
-            :loading="removingRemoteDiskId === item.remoteDiskId"
-            :disabled="interactionLocked"
-            @click="emit('remove', item.remoteDiskId)"
-          >
-            <el-icon>
-              <Delete />
-            </el-icon>
-          </el-button>
         </article>
       </div>
     </el-scrollbar>
@@ -139,14 +141,20 @@ function formatCapacityText(value: number, readOnly: boolean): string {
 }
 
 .network-draft-card {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(120px, 148px) auto;
-  gap: 16px;
-  align-items: start;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   padding: 14px 18px;
   border-radius: 18px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.network-draft-card__main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(120px, 148px) auto;
+  gap: 16px;
+  align-items: center;
 }
 
 .network-draft-card__identity {
@@ -168,7 +176,6 @@ function formatCapacityText(value: number, readOnly: boolean): string {
 }
 
 .network-draft-card__capacity {
-  align-self: center;
   justify-self: center;
   font-size: 20px;
   font-weight: 600;
@@ -176,7 +183,6 @@ function formatCapacityText(value: number, readOnly: boolean): string {
 }
 
 .network-draft-card__error {
-  grid-column: 1 / -1;
   margin: 0;
   color: #fca5a5;
   font-size: 12px;
@@ -184,7 +190,6 @@ function formatCapacityText(value: number, readOnly: boolean): string {
 }
 
 .network-draft-card__remove.el-button {
-  align-self: center;
   justify-self: end;
   width: 32px;
   height: 32px;

@@ -354,7 +354,10 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
       const result = await submitNetworkDraft({ draftId: draftId.value });
       if (!result.committed) {
         itemErrors.value = Object.fromEntries(
-          result.itemErrors.map((item) => [item.remoteDiskId, item.error.message]),
+          result.itemErrors.map((item) => [
+            item.remoteDiskId,
+            mapNetworkDraftError(item.error, item.error.message || "提交失败"),
+          ]),
         );
         if (result.connectionError) {
           errorText.value = result.connectionError.message;
