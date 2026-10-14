@@ -820,7 +820,8 @@ SHA-256 校验。
 
 - UIA 能力评估完成；正式约定见联调文档 §3.5 / §4.3。
 - 矩阵环境已在 `vm_win11` 拉起：G2=`9737/10716`，G3=`9738/10717`，storer G2S1/G3S1/G3S2。
-- **M7 通过（协议冲突隔离）**，证据如下。其余 M1–M6、M8–M14 尚未正式记为通过。
+- **M7 通过（协议冲突隔离）**，证据如下。
+- **M8 通过（导入预览）**，证据如下。其余 M1–M6、M9–M14 尚未正式记为通过。
 
 #### M7 执行记录（2026-10-14）
 
@@ -844,6 +845,20 @@ M7 归档截图暴露：`network-draft-card` 用单层 CSS Grid，条目错误�
 `grid-column: 1 / -1`，会把删除按钮挤到下一行，卡片互相叠压。已改为
 `main` 行（名称/容量/删除）+ 下方独立错误行；并用 UIA 复现确认
 （`Z:\share\uia_shots\m7fix-protocol-fail-layout.png`）。
+
+#### M8 执行记录（2026-10-14）
+
+入口一律 `tools/yumedisk_protocol_simulator.py` → `yumedisk://import-network-disk`；
+预览页由 `vm_win11-uia` 核对。正式配置始终只有 `zightch`、`M7-G2S1`（失败预览不落盘）。
+
+| 分支 | 初态 / 注入 | 结果 |
+| --- | --- | --- |
+| endpoint 不存在 · 正常 | 导入 `M8-G3S1` → `10717` | 预览就绪（64 MB / 读写）；G3 proxy 新建 connection，session=`G3S1RW…`；确认可点；取消后无落盘 |
+| endpoint 在线 · 正常 | G2 已有 `M7-G2S1`；导入 `M8-G2S2` → `10716` | 预览就绪；proxy `accepted=0`/`active=1`/`max_active=1`；同 `connection_id` 上并存 G2S1+G2S2 session |
+| auth 失败 | G3 `fault set auth-failed --occurrence 1` + 坏领盘码盘 | 预览保留「认证或会话打开失败」；容量仍「获取中…」；确认禁用；`重试无效网络盘` 仍禁用 |
+| describe 失败 | G3 `session-describe-reserved --disk-id G3S2RW… --occurrence 0` | 预览同样保留失败文案；确认禁用；`client.json` 仍仅两盘 |
+| 同 endpoint 无效正式盘 | 先把 `M7-G2S1` 打成「无效」并启用重试；清 fault 后导入 `M8-G2S2` | 预览成功就绪；`M7-G2S1` 仍「无效」；`重试无效网络盘` 仍启用 → 导入未主动恢复无效正式盘 |
+| 正在连接 | G3 `delay --delay-ms 12000` 后开导入 | 未稳定观察到“只等当前轮”的中态（很快落到失败文案）；不阻塞 M8 其余分支通过，后续可用更稳的 delay/断线时序补测 |
 
 本 TODO 的本地实现和自动测试已执行；PVE 记录中的 A1-A9 属于前置网络恢复模型的既有证据。
 第 7.5 节其余矩阵项完成前，不把网络盘恢复模型标记为最终完成。
