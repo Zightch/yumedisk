@@ -23,11 +23,11 @@
 ## 2. 宿主
 
 - `BackendRust`
-  - 正式 Rust 宿主运行时
+  - Rust 宿主运行时
   - 直接承接 `AppKernel`
   - 管理 `Media`、`DiskRuntime` 和事件轮询
 - `tauri-client`
-  - 正式桌面客户端
+  - 桌面客户端
   - 承接配置恢复、UI、创建/挂载/拔出/删除
 - `rust-cli`
   - 最小命令行验证入口

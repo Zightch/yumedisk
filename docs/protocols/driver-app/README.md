@@ -2,9 +2,9 @@
 
 ## 定位
 
-`docs/protocols/driver-app/` 定义 `AppKernel`、`YumeDiskKMDF`、`YumeDiskSCSI` 之间的正式契约。
+`docs/protocols/driver-app/` 定义 `AppKernel`、`YumeDiskKMDF`、`YumeDiskSCSI` 之间的交互。
 
-这里只收口跨边界事实：
+这里只记录跨模块事实：
 
 - session 建立、保活与销毁
 - `POST_READ_SLOT`
@@ -28,14 +28,14 @@
 - [I/O 与生命周期](./io-lifecycle.md)
 - [并发与锁](./concurrency.md)
 
-## 固定口径
+## 固定约定
 
 - 数据面只保留一条 app-owned slot queue
-- 当前正式数据面命令只保留 `POST_READ_SLOT`、`POST_WRITE_SLOT`、`READ_ACK`、`WRITE_ACK_BATCH`
+- 当前数据面命令只保留 `POST_READ_SLOT`、`POST_WRITE_SLOT`、`READ_ACK`、`WRITE_ACK_BATCH`
 - `POST_WRITE_SLOT` 只提交写槽，不捎带 ACK trailer
-- 系统侧取消统一收在 `YumeDiskSCSI`
+- 系统侧取消只在 `YumeDiskSCSI` 处理
 - late `READ_ACK` / `WRITE_ACK_BATCH` 由 `YumeDiskSCSI` 按 stale、cancelled、not found 处理
-- session close 的收束顺序固定为 `RemoveAllDisks | SessionClose -> drain in-flight slot I/O -> close miniport handle`
+- session close 的顺序固定为 `RemoveAllDisks | SessionClose -> drain in-flight slot I/O -> close miniport handle`
 - `YumeDiskKMDF` 只持有 session、watchdog、miniport transport
 - `YumeDiskSCSI` 只持有 per-target request、slot 和 SRB completion
-- 介质真状态只在用户态宿主
+- 介质状态只由用户态宿主持有

@@ -1,15 +1,15 @@
-# Network Define
+# 网络协议
 
 ## 定位
 
 `docs/protocols/network` 只定义网络协议本身：
 
-- bootstrap 与 transport 边界
+- bootstrap 与 transport 的分工
 - wire header / body / 字段语义
 - 消息方向、时序与失效事实
 - `connection / request_id / auth_id / session_id / disk_id` 的协议含义
 
-固定分层口径：
+分层约定：
 
 - `TCP` 提供字节流
 - `transport` 在连接级把字节流切成有边界的小帧
@@ -41,11 +41,11 @@
 - [model-topology.svg](./model-topology.svg)
 - [网盘结构模型.jpeg](./网盘结构模型.jpeg)
 
-这两张图保留为正式文档资产，只用于表达当前正式拓扑，不承载历史口径。
+这两张图属于文档资产，只表达当前拓扑，不含历史协议。
 
 ## 协议主模型
 
-正式主链固定为：
+主链固定为：
 
 ```text
 client <-> gateway <-> storer
@@ -60,7 +60,7 @@ client <-> gateway <-> storer
 - 生命周期 notice 桥接
   - `SessionDataChangedNotice / SessionCloseNotice`
 
-这三个面共存，但边界必须清楚：
+这三个面共存，但职责分界要清楚：
 
 - 控制面职责继续留在 gateway
 - `SessionDescribe / ReadAt / WriteAt` 不在 gateway 上再生第二套业务 body 语义
@@ -90,7 +90,7 @@ client <-> gateway <-> storer
 
 ## 主链与并发约束
 
-在 `client-gateway` 边界，正式链路为：
+在 `client-gateway` 边界，链路为：
 
 ```text
 TCP
@@ -107,7 +107,7 @@ TCP
   <-> SessionCloseNotice
 ```
 
-Bootstrap rules:
+Bootstrap 规则：
 
 - `zydn://host:port` uses plaintext TCP and then Hello.
 - `zydns://host:port` performs TLS immediately after TCP and sends Hello inside the TLS stream.
@@ -115,15 +115,15 @@ Bootstrap rules:
 
 固定约束如下：
 
-- 一条 connection 同时最多一个 auth 过程在飞
-- 一条 connection 同时最多一个 `SessionOpen` 过程在飞
+- 一条 connection 同时最多进行一个 auth 过程
+- 一条 connection 同时最多进行一个 `SessionOpen` 过程
 - auth 过程与 `SessionOpen` 过程互斥
 - 同一条 connection 可以同时持有多个已签发 `auth_id`
 - 同一条 connection 可以同时持有多个已打开 session
 - 已打开 session 上的 `SessionDescribe / ReadAt / WriteAt` 允许并发
 - 已打开 session 的并发存在，不阻止该 connection 后续再次串行发起 auth/open
 
-补充口径：
+补充说明：
 
 - `SessionDescribe / ReadAt / WriteAt` 的业务 `status_code` 与 body 语义在两条协议边上保持一致
 - 当它们经过 gateway 时，gateway 只负责：
@@ -134,7 +134,7 @@ Bootstrap rules:
 
 ## 连接层发送调度边界
 
-正式协议不改 transport wire format，但要求连接层实现满足以下调度边界：
+协议不改 transport wire format，但要求连接层实现满足以下调度边界：
 
 - 当前正在发送的 transport frame 不允许被打断
 - 控制帧只能插到“当前 frame 完成后的下一帧选择”位置
@@ -145,7 +145,7 @@ Bootstrap rules:
 
 ## 元数据边界
 
-协议层固定收口如下：
+协议层的固定约定：
 
 - `SessionOpen` 只负责打开会话
 - `SessionOpen` 不返回 metadata 语义
@@ -155,7 +155,7 @@ Bootstrap rules:
   - `read_only`
   - `backend_id`
 
-其中 `backend_id` 是 session 可见 backend 身份，只用于等值比较，不承诺跨重启稳定。
+其中 `backend_id` 是 session 可见 backend 身份，只用于等值比较，不保证跨重启后保持不变。
 
 `SessionOpen` 成功时的最小协议结果为：
 
@@ -166,7 +166,7 @@ Bootstrap rules:
 
 ## 心跳与失效事实
 
-当前正式只保留两个心跳方向：
+当前只保留两个心跳方向：
 
 - `client(connection) -> gateway : ConnHeartbeat`
 - `gateway -> storer : LinkHeartbeat`
@@ -177,11 +177,11 @@ Bootstrap rules:
 - route connection 死亡时，该 route 下 session 一起失效
 - `SessionDataChangedNotice` 是独立于 close 的 data notice
 - `SessionDataChangedNotice` 到达时，目标 session 仍然有效
-- `SessionCloseNotice` 是唯一正式 close 语义
+- `SessionCloseNotice` 是唯一的 close 语义
 - `SessionCloseNotice` 可由某条协议边的任意一端主动发出
 - `SessionCloseNotice` 一旦到达，目标 session 已经失效
 
-补充口径：
+补充说明：
 
 - `SessionCloseNotice.reason_code` 只说明关闭事实来源
 - 它不区分该 close 是对端直接产生、经中间层桥接，还是由中间层在故障路径中合成
@@ -193,4 +193,4 @@ Bootstrap rules:
 - gateway 如何清理内部表
 - storer watchdog 超时后是否退出
 
-都由具体实现文档定义，不在本目录收口。
+都由具体实现文档定义，不在本目录定义。

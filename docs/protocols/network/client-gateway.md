@@ -58,7 +58,7 @@
 ### `request_id`
 
 - request 必须非 `0`
-- 同一条 connection 上，在飞 request 的 `request_id` 必须唯一
+- 同一条 connection 上，未完成 request 的 `request_id` 必须唯一
 - response 必须原样回显 request 的 `request_id`
 - notice 的 `request_id` 固定为 `0`
 
@@ -70,7 +70,7 @@
 - `SessionDataChangedNotice` 在 notice 头中写目标 `session_id`
 - `SessionCloseNotice` 在 notice 头中写目标 `session_id`
 
-## 业务对象与字段边界
+## 业务对象与字段位置
 
 协议中四个常见标识的出现位置固定如下：
 
@@ -85,7 +85,7 @@
 
 `ReadAt / WriteAt` 的请求与响应 body 细节见 [data-plane](data-plane.md)。
 
-在这条边上，gateway 的正式角色固定为混合模型：
+在这条边上，gateway 是混合模型：
 
 - 控制面
   - `AuthStart / AuthFinish / SessionOpen / ConnHeartbeat`
@@ -94,7 +94,7 @@
 - 生命周期 notice 桥接端点
   - `SessionDataChangedNotice / SessionCloseNotice`
 
-因此固定口径为：
+因此固定约定为：
 
 - gateway 可以校验通用 header、connection 状态与 session ownership
 - gateway 可以改写 `request_id / session_id`
@@ -170,7 +170,7 @@
 | `0x1303` | 只读盘写入 |
 | `0x1304` | 远端 I/O 失败 |
 
-补充口径：
+补充说明：
 
 - `docs/network` 不为 `SessionOpen` 定义统一失败业务语义
 - 若某实现使用额外 session/open reject 状态码，它的业务含义由实现文档定义
@@ -179,8 +179,8 @@
 
 固定规则：
 
-- 一条 connection 同时最多一个 auth 过程在飞
-- 一条 connection 同时最多一个 `SessionOpen` 过程在飞
+- 一条 connection 同时最多进行一个 auth 过程
+- 一条 connection 同时最多进行一个 `SessionOpen` 过程
 - auth 过程与 `SessionOpen` 过程互斥
 - 已签发 `auth_id` 可以并存
 - 已打开 session 可以并存
@@ -283,17 +283,17 @@
 
 - session 可见 backend 身份
 - client 只能做等值比较，不能解释其内部结构
-- 不承诺跨 storer 重启稳定
+- 不保证跨 storer 重启后保持不变
 
-补充口径：
+补充说明：
 
 - 这条边上的 `SessionDescribe` body 语义与 `gateway-storer` 边上的 route-facing `SessionDescribe` 一致
-- gateway 不应在这条边上再生一份不同形状的 metadata body
+- gateway 不在这条边上生成另一份不同形状的 metadata body
 - 共享数据面的单次 `60KiB raw 数据` 语义统一见 [data-plane](data-plane.md)
 
 ## ConnHeartbeat
 
-边界固定如下：
+固定约定如下：
 
 - 方向：`client -> gateway`
 - `session_id = 0`
@@ -308,9 +308,9 @@
 
 ## SessionDataChangedNotice
 
-### 主动发起边界
+### 主动发起方向
 
-在这条边上，当前正式方向固定为：
+在这条边上，当前方向固定为：
 
 - `gateway -> client`
 
@@ -330,7 +330,7 @@
 
 ## SessionCloseNotice
 
-### 主动发起边界
+### 主动发起方向
 
 在这条边上，协议层允许：
 
@@ -339,7 +339,7 @@
 
 主动发出 `SessionCloseNotice`。
 
-当前项目的最小闭环实现只要求这两个方向，不要求其他附加 close 分支。
+当前项目只要求这两个方向，不要求其他附加 close 分支。
 
 ### notice body
 
@@ -362,13 +362,13 @@
 
 ### 语义
 
-- `SessionCloseNotice` 是这条边上的唯一正式 close 语义
+- `SessionCloseNotice` 是这条边上的唯一 close 语义
 - notice 一旦发出，发送方不等待回复
 - notice 一旦送达，就表示目标 session 已经失效
 - 若连接层实现提供 `urgent control` 调度，notice 应按终止型控制帧优先发送
 - 若目标 session 已不存在，接收方按幂等忽略
 - `gateway -> client` 的 close 可以来自：
   - 上游 session close 的桥接
-  - gateway 本地故障收束时的合成 close
+  - gateway 本地故障时的合成 close
 - `client -> gateway` 的 close 用于请求关闭当前 session；当 gateway 继续把它转到上游时，应保留原始 notice body 语义
 - `reason_code` 只说明 close 事实来源，不区分该 notice 是直接产生、经中间层桥接，还是由中间层合成

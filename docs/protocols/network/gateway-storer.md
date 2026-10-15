@@ -40,7 +40,7 @@ TCP
 
 一次成功注册后，该 route connection 绑定一次声明的 `disk_id`。
 
-在这条边上，gateway 的正式角色也固定为混合模型：
+在这条边上，gateway 同样是混合模型：
 
 - 控制面
   - `StorerRegister / SessionOpen / LinkHeartbeat`
@@ -136,7 +136,7 @@ TCP
 
 含义为：
 
-- 在当前 route 上为已绑定的盘打开一个真实上游 session
+- 在当前 route 上为已绑定的盘打开一个上游 session
 
 ### 成功响应
 
@@ -162,11 +162,11 @@ TCP
 
 成功响应 body 与 `client-gateway` 的 `SessionDescribe` 完全一致，见 [client-gateway](client-gateway.md)。
 
-metadata 真源固定在 `storer`，gateway 只负责按 session 映射转发。
+metadata 由 `storer` 提供，gateway 只负责按 session 映射转发。
 
-补充口径：
+补充说明：
 
-- gateway 在这条边上不应再生第二套 route-facing metadata body
+- gateway 在这条边上不生成第二套 route-facing metadata body
 - `SessionDescribe` 的业务 body 与 `status_code` 语义，应在 `client-gateway` 与 `gateway-storer` 两条边上保持一致
 
 ## 共享数据面
@@ -183,7 +183,7 @@ metadata 真源固定在 `storer`，gateway 只负责按 session 映射转发。
 
 此处的 `session_id` 是 storer 自己的会话标识，不等于 client 看到的 `session_id`。
 
-补充口径：
+补充说明：
 
 - 对 `SessionDescribe / ReadAt / WriteAt`，gateway 在这条边上只做：
   - `request_id` 映射
@@ -191,7 +191,7 @@ metadata 真源固定在 `storer`，gateway 只负责按 session 映射转发。
   - route 发送与接收
 - gateway 不在这条边上重新解释这些 op 的业务 body 或 `status_code`
 
-固定边界：
+失败处理：
 
 - hello 失败时，不进入 register 和 data plane
 - register 失败时，不建立 route connection
@@ -208,11 +208,11 @@ metadata 真源固定在 `storer`，gateway 只负责按 session 映射转发。
 
 notice body 与 `reason_code` 定义见 [data-plane](data-plane.md)。
 
-补充口径：
+补充说明：
 
 - `gateway -> storer` 的 close 可以来自：
   - client close 的桥接
-  - gateway 本地故障收束时的合成 close
+  - gateway 本地故障时的合成 close
 - `storer -> gateway` 的 close 可以表示上游 session 主动关闭事实
 - 若连接层实现提供 `urgent control` 调度，notice 应按终止型控制帧优先发送
 - `reason_code` 只说明关闭事实来源，不区分该 close 是直接产生、经中间层桥接，还是由中间层合成
@@ -221,7 +221,7 @@ notice body 与 `reason_code` 定义见 [data-plane](data-plane.md)。
 
 ### 主动发起边界
 
-在这条边上，当前正式方向固定为：
+在这条边上，当前方向固定为：
 
 - `storer -> gateway`
 
@@ -271,7 +271,7 @@ notice body 与 `reason_code` 定义见 [data-plane](data-plane.md)。
 - route transport 断开时，该 route 下 session 全部失效
 - `LinkHeartbeat` 失败时，该 route 可以被判定为失效
 - route 失效后，gateway 不能再把新的 `SessionOpen / SessionDescribe / ReadAt / WriteAt` 发到该 route
-- `storer` 不对 session 维护独立 TTL；session 生命周期由 `SessionCloseNotice`、route 失效和 connection 断开收束
+- `storer` 不对 session 维护独立 TTL；session 生命周期由 `SessionCloseNotice`、route 失效和 connection 断开决定
 
 至于：
 

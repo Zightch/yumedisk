@@ -1,8 +1,8 @@
-# 体系与边界
+# 体系与分工
 
 ## 定位
 
-本文档定义驱动 / App 协议的总体分层、组件职责、设备发现边界、磁盘模型和版本兼容口径。
+本文档定义驱动 / App 协议的总体分层、组件职责、设备发现方式、磁盘模型和版本兼容规则。
 
 它只描述长期有效的契约，不描述某个具体宿主的 UI 或配置流程。
 
@@ -31,7 +31,7 @@ Windows
   -> disk.sys / classpnp / volmgr / file systems
 ```
 
-当前正式桌面主线在这三层之上再套一层宿主：
+当前桌面主线在这三层之上再套一层宿主：
 
 ```text
 tauri-client
@@ -45,7 +45,7 @@ tauri-client
 
 ### AppKernel 与业务宿主
 
-- 业务宿主持有实际存储介质、配置状态和宿主级运行时真状态
+- 业务宿主持有实际存储介质、配置状态和宿主级运行时状态
 - `AppKernel` 打开 `YumeDiskKMDF`，建立唯一控制会话
 - `AppKernel` 周期性 heartbeat
 - `AppKernel` 为每个磁盘维护独立 read workers、write workers 和 `WRITE_ACK_BATCH` flush worker
@@ -55,7 +55,7 @@ tauri-client
 - `AppKernel` 收到 write slot 后调用宿主暂存写入并发送 `WRITE_ACK_BATCH`
 - 宿主负责 LBA overlap 下的数据一致性策略
 
-当前实现口径：
+当前实现：
 
 - 每个磁盘不是“单线程 slot engine”
 - 当前 `AppKernel` 数据面已经收敛为“每盘少量 read worker + 少量 write worker + 一个独立 write ACK flush worker”
@@ -102,13 +102,13 @@ tauri-client
 - 处理 `READ_ACK` 和 `WRITE_ACK_BATCH`
 - session close、reset、remove、cancel 时取消 slot 并失败完成 pending SRB
 
-## 设备发现边界
+## 设备发现
 
 ### App 到 YumeDiskKMDF
 
 App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，不直接枚举 `GUID_DEVINTERFACE_STORAGEPORT`。
 
-驱动侧长期目标要求宿主在进入接口枚举前完成本地唯一性收敛：
+驱动侧长期目标要求宿主在进入接口枚举前完成本地唯一性检查：
 
 - 通过命名互斥体或等效锁保证单进程
 - 通过 SetupAPI/ConfigMgr 枚举 `YumeDiskKMDF` Root/devnode 实例
@@ -118,8 +118,8 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 
 补充当前事实：
 
-- 当前 `AppKernel` 已落地“通过 `SetupDiEnumDeviceInterfaces` 打开 `YumeDiskKMDF` 控制接口”
-- 当前正式桌面主线尚未把“驱动包安装 / devnode 创建 / devnode 去重”作为已落地功能
+- 当前 `AppKernel` 已经实现“通过 `SetupDiEnumDeviceInterfaces` 打开 `YumeDiskKMDF` 控制接口”
+- 当前桌面主线尚不包含驱动包安装、devnode 创建和 devnode 去重
 
 ### YumeDiskKMDF 到 YumeDiskSCSI
 
@@ -174,9 +174,9 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 - `TargetId`
 - `Generation`
 
-`READ_CAPACITY` 和 `READ_CAPACITY16` 必须都正确实现。超过 2TB 的介质必须保证 `READ_CAPACITY16` 返回真实容量，`READ_CAPACITY` 返回 `0xFFFFFFFF` 封顶语义。
+`READ_CAPACITY` 和 `READ_CAPACITY16` 必须都正确实现。超过 2TB 的介质必须保证 `READ_CAPACITY16` 返回实际容量，`READ_CAPACITY` 返回 `0xFFFFFFFF` 封顶语义。
 
-## 版本与兼容口径
+## 版本与兼容
 
 当前不再单独维护 `ProtocolVersion`。统一改为“单一组件版本即协议门槛”：
 
@@ -198,7 +198,7 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 
 兼容性只通过 `VersionBe` 相等判定，不再额外引入 `Features`、能力位或其他并行准入规则。
 
-信息查询应拆成独立来源，不允许再把“当前返回的是谁的版本”混在一个模糊 `QueryInfo` 里：
+信息查询应拆成独立来源，不把“当前返回的是谁的版本”混在一个 `QueryInfo` 里：
 
 - `QueryKmdfInfo`
 - `QueryScsiInfo`

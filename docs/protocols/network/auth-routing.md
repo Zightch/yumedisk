@@ -1,4 +1,4 @@
-# Auth And Routing
+# 认证与路由
 
 ## 定位
 
@@ -9,7 +9,7 @@
 - gateway 内部 registry 实现
 - `whole` 的 fixed route 实现
 
-## 协议边界
+## 协议适用范围
 
 认证只发生在 `client-gateway` 边界。
 

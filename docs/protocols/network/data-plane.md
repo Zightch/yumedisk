@@ -1,12 +1,12 @@
-# Data Plane
+# 数据面
 
 ## 定位
 
 本文档只定义会话打开后的 metadata 查询与共享数据面，不定义 client 盘对象或 server 内部转发表。
 
-固定边界：
+本文档的范围：
 
-- 本文档只讨论业务层的 `SessionDescribe / ReadAt / WriteAt / Notice` 语义
+- 只讨论业务层的 `SessionDescribe / ReadAt / WriteAt / Notice` 语义
 - transport 分帧、实际帧长和连接级收发规则不在这里重复定义
 
 ## 进入数据面的前置条件
@@ -38,15 +38,15 @@ client 进入数据面前必须已经完成：
 
 两条边上的这三类 op 使用同一份业务 body 模型。
 
-若某条链路存在中间层，例如 gateway，则固定口径为：
+若某条链路存在中间层，例如 gateway，则固定约定为：
 
 - 中间层可以改写 `request_id`
 - 中间层可以改写 `session_id`
 - 中间层可以做 session ownership 与路由校验
-- 中间层不应再生第二套共享数据面 body 形状
-- 中间层不应重新定义第二套共享数据面 `status_code` 语义
+- 中间层不生成第二套共享数据面 body 形状
+- 中间层不重新定义第二套共享数据面 `status_code` 语义
 
-## Compression Code
+## 压缩码
 
 共享数据面里的压缩选择固定使用 `compress:u8`。
 
@@ -59,7 +59,7 @@ client 进入数据面前必须已经完成：
 | `2` | `zstd-3` |
 | `255` | `solid-byte block` |
 
-补充口径：
+补充说明：
 
 - `3..254` 当前未分配
 - `compress=255` 时，`payload` 固定长度为 `1`
@@ -71,7 +71,7 @@ client 进入数据面前必须已经完成：
 
 本文中的 `raw 数据` 固定指一次 `ReadAt / WriteAt` 真正读写的逻辑数据 payload。
 
-固定口径：
+固定约定：
 
 - 它只包含这次 I/O 的实际数据字节串
 - 它不包含通用业务头
@@ -97,15 +97,15 @@ client 进入数据面前必须已经完成：
 - `read_only`
 - `backend_id`
 
-它描述的是这个 session 的可见视图，不额外承诺动态 metadata 刷新模型。
+它描述的是这个 session 的可见视图，不保证动态 metadata 刷新模型。
 
 其中 `backend_id` 的固定语义为：
 
 - 标识当前 session 看到的 backend 身份
 - 只用于等值比较
-- 不承诺跨 storer 重启稳定
+- 不保证跨 storer 重启后保持不变
 
-补充口径：
+补充说明：
 
 - `SessionDescribe` 的成功响应 body 在复用该共享数据面的协议边之间保持一致
 
@@ -136,9 +136,9 @@ client 进入数据面前必须已经完成：
 - `compress=0` 时，`payload` 就是原始数据，且 `N == length`
 - `compress=1/2` 时，`payload` 是对应压缩结果，且 `N <= 60KiB`
 - `compress=255` 时，`payload` 必须正好是 `1` 字节，且解码结果为重复该字节值的整块数据
-- 无论哪种形态，接收端解码后的真实长度都必须等于请求里的 `length`
+- 无论哪种形态，接收端解码后的长度都必须等于请求里的 `length`
 
-补充口径：
+补充说明：
 
 - 若这条数据面经过中间层桥接，`ReadAt` 的成功响应 body 语义保持不变
 
@@ -167,7 +167,7 @@ client 进入数据面前必须已经完成：
 
 - 固定为空
 
-补充口径：
+补充说明：
 
 - 若这条数据面经过中间层桥接，`WriteAt` 的请求 body 与响应 `status_code` 语义保持不变
 
@@ -203,12 +203,12 @@ client 进入数据面前必须已经完成：
 - 它不直接等于关闭整条 connection
 - 它是单向 notice，不等待回复
 - 某条协议边的任意一端都可以主动发出它
-- 当前项目的最小闭环实现方向由具体边界文档定义
+- 当前允许的方向由具体边界文档定义
 - 若目标 session 已不存在，接收方按幂等忽略
 - 若 client 需要等待本地在途 I/O 完成，再决定是否关闭，责任在 client 自己
-- 协议层不承诺 graceful close
+- 协议层不保证 graceful close
 - 若连接层实现提供 `urgent control` 调度，`SessionCloseNotice` 应按终止型控制帧优先发送
-- 当前最小闭环实现允许：
+- 当前允许：
   - 已经进入同步处理链路的请求自然执行完成
   - 若 session 已关闭，后续回复可以直接丢弃
 - 若某条链路存在中间层，它既可以桥接 close，也可以在本地故障路径中合成 close
@@ -224,7 +224,7 @@ client 进入数据面前必须已经完成：
 - 需要大块 I/O 时，由发起端在本地协议实现层于 `ReadAt / WriteAt` 之外主动拆片
 - 对端只处理单个 request，协议本身不承担跨 request 的业务重组
 
-补充口径：
+补充说明：
 
 - `payload` 字段只承载单次 I/O 的一份编码结果，可能是 raw，也可能是压缩结果
 - 单次 I/O 不做多段 `payload` 拆分或拼装
@@ -251,7 +251,7 @@ client 进入数据面前必须已经完成：
 
 - client-gateway connection 死亡时，该 connection 下 session 全部失效
 - route 死亡时，该 route 下 session 全部失效
-- session 不定义独立 TTL；它只在 `SessionCloseNotice`、connection 死亡或 route 死亡时收束
+- session 不定义独立 TTL；它只在 `SessionCloseNotice`、connection 死亡或 route 死亡时结束
 - `SessionCloseNotice` 到达时，目标 session 已经失效
 
 ## SessionCloseNotice Reason
@@ -267,4 +267,4 @@ client 进入数据面前必须已经完成：
 | `5` | normal close |
 | `6` | protocol error |
 
-这些 reason code 只说明关闭事实来源，不定义 client 盘对象该如何收束。
+这些 reason code 只说明关闭事实来源，不定义 client 盘对象该如何清理。

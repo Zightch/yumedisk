@@ -2,13 +2,13 @@
 
 ## 定位
 
-本文档只定义 bootstrap 与 framed transport 的协议边界，不定义认证、路由、会话和宿主策略。
+本文档只定义 bootstrap 与 framed transport，不定义认证、路由、会话和宿主策略。
 
-固定分层口径：
+分层约定：
 
 - transport 层只定义包边界与当前帧的实际长度
 - transport 属于连接级能力，建立在 TCP 字节流之上
-- business connection 复用、request 并发和 notice 交错，都建立在 transport 已经提供稳定帧边界这件事上
+- business connection 复用、request 并发和 notice 交错，都建立在 transport 提供帧边界之上
 - 业务层自己定义 `ReadAt / WriteAt`、`auth`、`notice` 等消息语义
 - transport 不参与解释业务层的长度限制、状态码或 metadata 语义
 - 以后讨论业务协议时，不应再把 transport 细节混进业务 body 语义里
@@ -99,7 +99,7 @@ TCP
 
 这条边与 `client-gateway` 复用同一套 `Hello/bootstrap` 协议格式。
 
-固定口径：
+固定约定：
 
 - `Hello` 仍然不属于 transport 帧
 - `Hello` 只负责连接级 bootstrap，不承载 route 注册语义
@@ -161,8 +161,8 @@ transport 必须支持一条连接上的全双工并发收发：
 - 优先级裁决只发生在下一帧选择阶段
 - 实现至少区分 `urgent control` 与 `normal` 两类本地出站序列
 - 若 `urgent control` 非空，则下一帧先发 `urgent control`，否则发 `normal`
-- 这条规则只改变本地发送顺序，不改变 frame 颗粒、长度编码或业务 header/body
+- 这条规则只改变本地发送顺序，不改变 frame 划分、长度编码或业务 header/body
 - 哪些业务帧被上层定义为 `urgent control`，由各边界业务协议文档单独规定，不在本页枚举具体 op
-- 普通业务帧不应绕过上层定义的控制帧闸口进入 `urgent control`
+- 未被上层定义为控制帧的业务帧不进入 `urgent control`
 - 这条要求同时适用于主动发起的控制请求和接受侧生成的控制响应
 - 若网络已经慢到单个 `64 KiB` frame 会长时间占住发送窗口，`urgent control` 也不负责拯救该链路；实现可以直接判定这条 connection 不适合继续服务

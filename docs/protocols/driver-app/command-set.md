@@ -2,7 +2,7 @@
 
 ## 定位
 
-本文档定义驱动 / App 协议中的命令分类、固定结构体和当前正式数据面命令集。
+本文档定义驱动 / App 协议中的命令分类、固定结构体和当前数据面命令集。
 
 ## 命令分类
 
@@ -11,7 +11,7 @@
 - `AppKernel / 业务宿主 <-> YumeDiskKMDF` 用户态控制协议
 - `YumeDiskKMDF <-> YumeDiskSCSI` 私有 miniport 协议
 
-用户态协议可以与 miniport 私有协议保持同构，但应保留明确的结构边界。
+用户态协议可以与 miniport 私有协议保持同构，但应保留清楚的结构划分。
 
 ### 短控制命令
 
@@ -22,7 +22,7 @@
 - `REMOVE_ALL_DISKS`
 - `QUERY_DEBUG_STATE`
 
-### 当前正式数据面命令
+### 当前数据面命令
 
 - `POST_READ_SLOT`
 - `POST_WRITE_SLOT`
@@ -35,11 +35,11 @@
 - 旧 `READ_REPLY`
 - 旧 `WRITE_ACK` inline payload
 
-都不再作为当前正式命令集保留。
+都不再保留在当前命令集中。
 
 ## Slot 描述符
 
-`YumeDiskKMDF` 传给 `YumeDiskSCSI` 的不应是大 payload，而是小 slot 描述符：
+`YumeDiskKMDF` 传给 `YumeDiskSCSI` 的不是大 payload，而是小 slot 描述符：
 
 ```c
 typedef struct _YUMEDISK_SLOT_DESCRIPTOR {
@@ -108,7 +108,7 @@ typedef struct _YUMEDISK_WRITE_SLOT_HEADER {
 
 ## WRITE_ACK_BATCH
 
-写确认统一走独立 batch：
+写确认走独立 batch：
 
 ```c
 typedef struct _YUMEDISK_WRITE_ACK_RANGE {
@@ -135,18 +135,18 @@ typedef struct _YUMEDISK_WRITE_ACK_BATCH {
 - ACK 必须校验 `EventId`、`SeqCount`、整数溢出、`TotalSeq`、`NextIssueSeq` 和重复 ACK
 - 只有 `AckedCount == TotalSeq` 时才能完成原始 WRITE SRB
 
-## Query 信息边界
+## Query 信息
 
 当前版本查询必须拆成独立来源：
 
 - `QueryKmdfInfo`
 - `QueryScsiInfo`
 
-不允许继续保留一个模糊的 `QueryInfo`，把 `KMDF` 和 `SCSI` 的版本或身份混在一起。
+不再保留一个 `QueryInfo` 把 `KMDF` 和 `SCSI` 的版本或身份混在一起。
 
-## 当前正式非目标
+## 非目标
 
-以下能力不再进入当前正式命令集：
+以下能力不属于当前命令集：
 
 - `WAIT_EVENT` inline data
 - 旧 `READ_REPLY`

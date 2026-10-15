@@ -4,7 +4,7 @@
 
 - `overview/` 只放项目范围和主线
 - `rules/` 只放长期规范
-- `protocols/` 只放跨子项目的协议契约
+- `protocols/` 只放跨子项目的协议定义
 - `projects/` 只放单个子项目自己的文档
 - `validation/` 只放测试、联调、排障和验证结果
 

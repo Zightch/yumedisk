@@ -2,7 +2,7 @@
 
 ## 定位
 
-本文档定义驱动 / App 协议实现中的锁边界、禁止项、`YumeDiskKMDF` 同步模型和 `YumeDiskSCSI` 同步模型。
+本文档定义驱动 / App 协议实现中的锁范围、禁止项、`YumeDiskKMDF` 同步模型和 `YumeDiskSCSI` 同步模型。
 
 ## 总原则
 
@@ -59,7 +59,7 @@
 - in-flight async slot transport 引用
 - watchdog timer 状态
 
-当前锁类型边界：
+当前锁类型：
 
 - `OpenLock` 使用 `WDFSPINLOCK`，只保护 `OpenCount/OpenFileObject`
 - `SessionLock` 使用 `WDFWAITLOCK`，只用于 open、heartbeat、cleanup、watchdog、close miniport handle 等低频生命周期路径

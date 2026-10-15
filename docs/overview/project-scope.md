@@ -2,15 +2,15 @@
 
 ## 1. 项目目标
 
-YumeDisk 要实现一个由用户态宿主主导的数据盘型虚拟磁盘系统。Windows 看到的是 `YumeDiskSCSI` 暴露的 Storport SCSI target；真实存储介质、读写一致性策略和磁盘生命周期由用户态宿主负责。
+YumeDisk 要实现一个由用户态宿主主导的数据盘型虚拟磁盘系统。Windows 看到的是 `YumeDiskSCSI` 暴露的 Storport SCSI target；实际存储介质、读写一致性策略和磁盘生命周期由用户态宿主负责。
 
-驱动与用户态数据面内核的长期收口边界由三层组成：
+驱动与用户态数据面内核的长期分工由三层组成：
 
 - `AppKernel`：用户态数据面内核，负责会话、slot、ACK、事件和 per-disk worker 运行时。
 - `YumeDiskKMDF`：控制驱动，负责自定义设备接口、单会话、watchdog、file cleanup 和 App direct I/O buffer 到 miniport 的 transport。
 - `YumeDiskSCSI`：Storport miniport，负责 SCSI 枚举、系统 READ/WRITE SRB、per-target 队列和原始 SRB completion。
 
-当前仓内正式宿主主线是：
+当前仓内宿主主线是：
 
 - `windows/tauri-client`
 - `windows/BackendRust`
@@ -25,7 +25,7 @@ YumeDisk 要实现一个由用户态宿主主导的数据盘型虚拟磁盘系�
 
 其中 `mkfs/` 是独立的离线镜像格式化工具，不参与运行期 `YumeDiskKMDF -> YumeDiskSCSI -> AppKernel` 会话链路。
 
-正式文档只使用当前组件名和当前目录结构。
+文档只使用当前组件名和当前目录结构。
 
 最终目标不是传统内核自包含 ramdisk，而是 App-owned media 架构：
 
@@ -45,7 +45,7 @@ Windows storage stack
 - 应用软件直接读写的数据卷。
 - 测试型、专用型、受控环境中的虚拟存储。
 
-明确不支持以下场景：
+不支持以下场景：
 
 - 系统盘。
 - 启动盘。
@@ -56,18 +56,15 @@ Windows storage stack
 
 ### 3.1 App 不在线即无盘
 
-只要没有有效用户态会话，`YumeDiskSCSI` 就不应暴露任何数据盘。宿主正常退出、异常退出、heartbeat 超时或 KMDF file cleanup 都必须收敛到同一结果：清盘、取消 pending slot、失败完成 pending SRB。
+只要没有有效用户态会话，`YumeDiskSCSI` 就不暴露任何数据盘。宿主正常退出、异常退出、heartbeat 超时或 KMDF file cleanup 都要走到同一结果：清盘、取消 pending slot、失败完成 pending SRB。
 
-补充硬约束：
+这条约束覆盖所有承载 `SCSI/KMDF` 介质面的 App，不只针对当前某一个宿主实现。只要某个 App 持有介质对象、承接 `AppKernel` 数据面，或负责持续打开 `YumeDiskKMDF` 控制会话并定时喂 watchdog，它就只能是常驻进程。
 
-- 这条约束不只针对当前某一个宿主实现，而是针对所有承载 `SCSI/KMDF` 介质面的 App。
-- 只要某个 App 实际持有介质对象、承接 `AppKernel` 数据面，或负责持续打开 `YumeDiskKMDF` 控制会话并定时喂 watchdog，该 App 就必须是常驻进程。
-- 这类 App 不能被设计为“一次启动、做完命令就退出”的一次性工具；一旦退出，介质面就消失，`KMDF` 会话和 watchdog 也随之失效，系统侧读写请求将失去可操作介质。
-- 因此，命令行、桌面端、调试宿主都只能在“常驻宿主进程”内部提供命令入口，而不能把承载介质面的主体做成短生命周期子命令模型。
+命令行、桌面端和调试宿主都只能在常驻宿主进程内部提供命令入口。承载介质面的主体不能设计成一次启动、做完命令就退出的子命令模型：进程一退出，介质面就消失，`KMDF` 会话和 watchdog 随之失效，系统侧读写请求会找不到可操作的介质。
 
 ### 3.2 启动即自检与自修复
 
-驱动侧长期目标要求宿主在启动前具备环境收敛能力：
+驱动侧长期目标要求宿主在启动前完成环境检查：
 
 - 检查 `YumeDiskKMDF` 和 `YumeDiskSCSI` 驱动包。
 - 检查两个 Root/devnode 设备实例是否存在且唯一。
@@ -77,13 +74,13 @@ Windows storage stack
 
 补充说明：
 
-- 这是驱动侧和宿主侧的长期目标边界。
-- 当前正式桌面主线已经具备“只打开 `YumeDiskKMDF` 控制接口”和版本校验能力。
-- 当前正式桌面主线尚未把“驱动包安装、devnode 创建/去重”作为已落地事实写死。
+- 这是驱动侧和宿主侧的长期目标。
+- 当前桌面主线已经具备“只打开 `YumeDiskKMDF` 控制接口”和版本校验能力。
+- 当前桌面主线尚不包含驱动包安装和 devnode 创建/去重。
 
 ### 3.3 控制入口和 SCSI 入口分离
 
-用户态宿主不直接枚举或打开 `GUID_DEVINTERFACE_STORAGEPORT`。`YumeDiskKMDF` 对外提供稳定控制入口，并在内核中通过 `QueryScsiInfo` 等私有命令确认目标 `YumeDiskSCSI` miniport；兼容性本身只通过组件版本相等判定。
+用户态宿主不直接枚举或打开 `GUID_DEVINTERFACE_STORAGEPORT`。`YumeDiskKMDF` 对外提供固定的控制入口，并在内核中通过 `QueryScsiInfo` 等私有命令确认目标 `YumeDiskSCSI` miniport；兼容性只按组件版本是否相等判定。
 
 ### 3.4 数据面只有一条链路
 
@@ -100,7 +97,7 @@ Windows storage stack
 
 - `YumeDiskKMDF` 只拥有 session、watchdog、miniport handle 和 App request 生命周期。
 - `YumeDiskSCSI` 最终只拥有 per-target posted slots、pending reads/writes、eventId 和 SRB completion。
-- 用户态宿主最终只拥有介质、配置和盘运行时真状态；`AppKernel` 负责 per-disk workers、queue depth、READ_ACK 和 WRITE_ACK_BATCH flush。
+- 用户态宿主最终只拥有介质、配置和盘运行时状态；`AppKernel` 负责 per-disk workers、queue depth、READ_ACK 和 WRITE_ACK_BATCH flush。
 
 不要回到 adapter 级共享数据面队列，也不要让多盘共享 App 全局 worker pool。
 
@@ -118,7 +115,7 @@ Windows storage stack
 4. `YumeDiskKMDF` 打开同会话生命周期的 `YumeDiskSCSI` miniport handle，并通过 `QueryScsiInfo` 确认目标。
 5. `AppKernel` 开始 heartbeat。
 
-当前正式桌面主线中，这条链路具体表现为：
+当前桌面主线中，这条链路表现为：
 
 1. `tauri-client` 恢复 `.yumedisk/client.json`
 2. `BackendRust` 恢复 `DiskRuntimeStore`
@@ -162,9 +159,9 @@ Windows storage stack
 
 项目完成后应具备以下结果：
 
-- 宿主可稳定打开会话并动态创建和删除多个虚拟盘。
+- 宿主可以打开会话，并动态创建和删除多个虚拟盘。
 - 系统可将这些虚拟盘识别为普通数据盘。
 - 读写路径由 App-owned slot queue 主导。
-- 宿主退出后虚拟盘立即消失，pending I/O 被明确失败完成或取消。
+- 宿主退出后虚拟盘立即消失，pending I/O 被失败完成或取消。
 - 多盘按多 Target 方式暴露，不使用多 LUN 方案。
 - `Q1T1 / Q8 / Q32` 压测不再出现 100% 无读写假死、盘被误判死亡、会话残留或多盘全局串扰。

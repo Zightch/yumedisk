@@ -56,7 +56,7 @@
 - 必须已有有效 App session
 - 一个 `TargetId` 同时只能对应一块盘
 - 建盘成功后由 `YumeDiskSCSI` 通知总线变化
-- `ReadOnly != 0` 时，对系统暴露为只读盘；只读写保护由 `SCSI` 单点生效，不在 `AppKernel` 和业务层并行决策
+- `ReadOnly != 0` 时，对系统暴露为只读盘；只读写保护只在 `SCSI` 生效，不在 `AppKernel` 和业务层并行决策
 
 ### 删除磁盘
 
@@ -101,16 +101,16 @@
 - 系统侧取消只追到 `SCSI`；`App` 只需要继续按正常路径回 ACK
 - `SCSI` 在 ACK 到达时再判断对应系统请求是否仍存在
 - 单个 ACK range 找不到 `eventId` 时，返回该 range 的失败结果，例如 `STATUS_NOT_FOUND`
-- 单个 range 失败不应导致整条 `WRITE_ACK_BATCH` 命令失败
+- 单个 range 失败不导致整条 `WRITE_ACK_BATCH` 命令失败
 - 重复 ACK、越界 ACK、未投递 seq ACK 必须被显式识别，便于定位 App 侧错误或取消竞态
 
 ## 取消模型
 
-取消边界统一收在 `YumeDiskSCSI`，不额外实现一套“系统取消一路追到 App，再由 App 回取消 ACK”的全链路复杂取消协议。
+取消只在 `YumeDiskSCSI` 处理，不额外实现一套“系统取消一路追到 App，再由 App 回取消 ACK”的全链路复杂取消协议。
 
-固定原则：
+固定如下：
 
-- 系统侧 `Cancel / Reset / Remove / SessionClose` 只要求追到 `SCSI` request completion 边界
+- 系统侧 `Cancel / Reset / Remove / SessionClose` 只追到 `SCSI` request completion
 - `SCSI` 负责取消或失败完成原始系统 `READ/WRITE SRB`，并清理自己的 pending / issued request 状态
 - 已经发给 App 的 posted slot 不要求同步追回；App 可以继续按正常路径返回 `READ_ACK` 或 `WRITE_ACK_BATCH`
 - 当 App 的 ACK 晚到时，由 `SCSI` 再判断原始系统请求是否还存在
@@ -166,7 +166,7 @@ SystemReadSrb
 - `Cancel`
 - `InvalidAck`
 
-这些路径必须进入失败完成或明确取消。
+这些路径都以失败完成或取消结束。
 
 ### WRITE 状态机
 
@@ -193,7 +193,7 @@ SystemWriteSrb
 
 ## 热插拔与清理策略
 
-删除盘时动作顺序必须固定：
+删除盘的动作顺序固定：
 
 1. 标记目标盘 `Present = FALSE`
 2. 从 per-target pending 表中摘除相关 READ/WRITE 请求
@@ -213,11 +213,11 @@ session close 时必须覆盖全部 target，并额外关闭 KMDF 持有的 mini
 - 关闭 miniport handle
 - 锁定 session
 
-### 启动收敛失败
+### 启动检查失败
 
 - 不进入工作态
 - 不允许建盘
-- 记录清晰错误并退出
+- 记录错误原因并退出
 
 ### READ_ACK 错误
 
@@ -232,9 +232,9 @@ session close 时必须覆盖全部 target，并额外关闭 KMDF 持有的 mini
 - stale / cancelled ACK 可返回 `STATUS_NOT_FOUND` 或 `STATUS_CANCELLED`
 - 不因为单个 ACK range 失败让整条控制命令失败
 
-## 验证口径
+## 验证方式
 
-最终多盘口径下，核心验证不再是旧 `WAIT_EVENT` 是否闭环，而是：
+在多盘方案下，核心验证不再是旧 `WAIT_EVENT` 能否走通，而是：
 
 - `POST_READ_SLOT` / `READ_ACK` 可以完成系统 probe read 和 steady-state read
 - `POST_WRITE_SLOT` / `WRITE_ACK_BATCH` 可以完成顺序和并发 write
