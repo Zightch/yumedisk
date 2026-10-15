@@ -28,14 +28,14 @@
 - `worker.rs`
   - 后台调度和 job 执行
 
-其中 `worker.rs` 的后台运行时细节，正式归到 [worker.md](./worker.md)。
+其中 `worker.rs` 的后台运行时细节，归到 [worker.md](./worker.md)。
 
 ## 组件职责
 
 当前 orchestration 负责：
 
 - 逐个 touched block 做 resident / `pre_write` / temp / remote 裁决
-- 把裁决结果表达成稳定动作词汇
+- 把裁决结果表达成固定动作词汇
 - 把需要重 I/O 的动作排进 exec/send 队列
 - 按等待原因挂起并重判
 - 在 worker 完成后统一提交跨层完成态
@@ -128,16 +128,16 @@
 - 跨 resident / `pre_write` / temp 的 handoff，不允许散落在各层自己提交
 - transitions 是当前唯一 completion 提交口
 
-因此这版结构明确拒绝下面这些写法：
+因此这版结构拒绝下面这些写法：
 
-- resident 直接改 temp 真状态
-- `pre_write` 直接改 resident 真状态
+- resident 直接改 temp 状态
+- `pre_write` 直接改 resident 状态
 - temp backend I/O 成功后直接越层散装改多层状态
 - 前台自己直接执行 temp/right I/O
 
 ## 阻塞链
 
-当前前台阻塞口径固定如下。
+当前前台阻塞约定固定如下。
 
 块级阻塞：
 
@@ -163,9 +163,9 @@ temp 预算阻塞：
 - 满整块 `pre_write` 拿不到 temp 预算时，不自动变成新的全局阻塞
 - 真正需要新 temp 预算才能继续的 miss，才走 `DirtyEvictionSlotsFull`
 
-## 边界
+## 职责范围
 
-orchestration 的正式边界必须继续收紧：
+orchestration 的职责范围必须继续收紧：
 
 - 不直接做 touched 计算
 - 不直接执行 temp/right I/O

@@ -128,7 +128,7 @@ Avoid: exaggerated holograms, cartoon icons, busy cyberpunk scenes, fake futuris
 ## 5. `05-ending-beta-card.png`
 
 定位：
-- 结尾品牌收束。
+- 结尾品牌收尾。
 - 强调“免 VPN 的 Windows 远程块设备”，并预留后期叠加“内测招募 / 敬请期待 / 二维码”等信息的位置。
 
 Prompt：

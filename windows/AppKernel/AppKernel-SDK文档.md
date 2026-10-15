@@ -6,7 +6,7 @@
 
 - 业务宿主如何接入 `AppKernel`
 - 业务宿主需要实现哪些回调
-- 写暂存、最终提交、最终拒绝如何闭环
+- 写暂存、最终提交、最终拒绝如何走通
 - `AkOpen / AkCreateDisk / AkWaitResponse / AkClose` 应该怎么用
 
 看这份文档即可。
@@ -21,7 +21,7 @@
 
 ## 目录
 
-1. [目标与边界](#1-目标与边界)
+1. [目标与范围](#1-目标与范围)
 2. [交付物](#2-交付物)
 3. [当前版本规则](#3-当前版本规则)
 4. [快速接入路径](#4-快速接入路径)
@@ -30,13 +30,13 @@
 7. [Disk API](#7-disk-api)
 8. [宿主必须实现的 AK_DISK_OPS](#8-宿主必须实现的-ak_disk_ops)
 9. [事件模型](#9-事件模型)
-10. [写路径真实语义](#10-写路径真实语义)
+10. [写路径语义](#10-写路径语义)
 11. [推荐宿主线程模型](#11-推荐宿主线程模型)
 12. [常用状态码](#12-常用状态码)
 13. [最小接入示例](#13-最小接入示例)
 14. [宿主接入检查清单](#14-宿主接入检查清单)
 
-## 1. 目标与边界
+## 1. 目标与范围
 
 `AppKernel` 是纯 `C` 的用户态数据面内核，以 `Windows DLL` 形式交付。
 
@@ -46,14 +46,14 @@
 - 按盘维护 read worker、write worker、write ACK flush worker。
 - 预投 `POST_READ_SLOT` / `POST_WRITE_SLOT`。
 - 驱动协议推进：`READ_ACK` / `WRITE_ACK_BATCH`。
-- 将写路径收束为“先 `stage_write`，再等最终事件”。
+- 将写路径确定为“先 `stage_write`，再等最终事件”。
 - 通过 session 级 response / notice 队列把最终状态回传给宿主。
 
 它不负责：
 
 - 驱动安装、卸载、修复。
 - 系统设备路径枚举。
-- 正式介质、暂存层、overlay 读视图。
+- 介质、暂存层、overlay 读视图。
 - 系统取消的全链路上浮。
 - CLI、压测、业务逻辑。
 
@@ -67,11 +67,11 @@
 补充固定约束：
 
 - `AppKernel` 不承接系统可见盘枚举。
-- 当前正式宿主链路不枚举系统设备路径，建盘成功以 target/runtime/lifecycle/online 为准。
+- 当前宿主链路不枚举系统设备路径，建盘成功以 target/runtime/lifecycle/online 为准。
 
 ## 2. 交付物
 
-`AppKernel SDK` 的交付边界固定为：
+`AppKernel SDK` 的交付范围固定为：
 
 - `AppKernel.dll`
 - 对应 import library
@@ -99,7 +99,7 @@
 
 ## 3. 当前版本规则
 
-版本规则已经收束为唯一口径，不再单独维护“协议版本”。
+版本规则已经确定为唯一约定，不再单独维护“协议版本”。
 
 - 版本格式：`A.B.C.D`
 - 每段范围：`0-255`
@@ -143,7 +143,7 @@
 9. 收到 `AkSessionNoticeBroken` 后，停止新流程并进入关闭/重建。
 10. 退出时先 `AkRemoveDisk`，最后 `AkClose`。
 
-不要把事件消费做成“有空再看”的附属逻辑。对写路径来说，最终事件是正确性链路的一部分。
+不要把事件消费做成“有空再看”的附属逻辑。对写路径来说，最终事件是决定这笔写结果的一环。
 
 ## 5. 对外接口总览
 
@@ -289,13 +289,13 @@ AK_STATUS AK_CALL AkRemoveAllDisks(
 
 - 它是一个“向驱动发送 `REMOVE_ALL`”的 session 级控制命令。
 - 它不是宿主本地 disk runtime 的主生命周期接口。
-- 它不会替代 `AkRemoveDisk` 对本地 `AK_DISK*`、worker、`disk_ctx` 的同步收口。
+- 它不会替代 `AkRemoveDisk` 对本地 `AK_DISK*`、worker、`disk_ctx` 的同步清理。
 
 推荐用法：
 
 - 作为会话级紧急控制命令使用。
 - 正常删盘仍然优先逐盘 `AkRemoveDisk`。
-- 最终退出仍然优先 `AkClose` 完整收尾。
+- 最终退出仍然优先 `AkClose` 收尾。
 
 ### 6.4 `AkQuerySessionState` / `AkQuerySessionStats`
 
@@ -323,8 +323,8 @@ AK_STATUS AK_CALL AkQuerySessionStats(
 | `AkStateInit` | `0` | 对象刚创建，还没开始启动 | session/disk 初建后 |
 | `AkStateStarting` | `1` | 正在打开 session 或正在建盘 | `AkOpen`、`AkCreateDisk` 过程中 |
 | `AkStateRunning` | `2` | 当前对象处于正常运行态 | 稳态运行期间 |
-| `AkStateRemoving` | `3` | 盘对象正在删盘收口 | `AkRemoveDisk` 过程中 |
-| `AkStateClosing` | `4` | session 正在关闭收口 | `AkClose` 过程中 |
+| `AkStateRemoving` | `3` | 盘对象正在删盘收尾 | `AkRemoveDisk` 过程中 |
+| `AkStateClosing` | `4` | session 正在关闭收尾 | `AkClose` 过程中 |
 | `AkStateClosed` | `5` | 对象已经关闭完成 | close/remove 收尾后 |
 | `AkStateBroken` | `6` | 运行时已经损坏，不能再继续信任 | heartbeat/transport/协议失效后 |
 
@@ -381,7 +381,7 @@ typedef struct AK_SESSION_STATS {
 | `ProtocolFailures` | 协议层约束失败累计次数 | 例如版本不匹配、事件队列保序失败、协议不支持 |
 | `ResponsesQueued` | 已成功压入 session response 队列的总数 | 不是已消费 response 数 |
 | `ResponsesDropped` | 无法保留的 response 总数 | 常见于 response 队列扩容失败等资源异常场景 |
-| `SessionNoticesQueued` | 已成功压入 session notice 队列的总数 | 当前最小闭环主要是 `Broken` |
+| `SessionNoticesQueued` | 已成功压入 session notice 队列的总数 | 当前最小流程主要是 `Broken` |
 | `SessionNoticesDropped` | 无法保留的 session notice 总数 | notice 队列扩容失败时累计 |
 
 ### 6.5 `AkWaitResponse` / `AkPollResponse`
@@ -442,7 +442,7 @@ AK_STATUS AK_CALL AkPollSessionNotice(
 固定规则：
 
 - session notice 队列与 response 队列分开维护、分开消费。
-- 当前最小闭环只有 `AkSessionNoticeBroken`。
+- 当前最小流程只有 `AkSessionNoticeBroken`。
 - `AkSessionNoticeBroken` 只保证“当前 session 已失效”，不保证每笔未决写都会补齐最终 response。
 
 ## 7. Disk API
@@ -477,7 +477,7 @@ typedef struct AK_DISK_PARAMS {
 } AK_DISK_PARAMS;
 ```
 
-边界约束：
+参数约束：
 
 - `TargetId <= 254`
 - `SectorSize > 0`
@@ -530,7 +530,7 @@ typedef struct AK_DISK_PARAMS {
 
 - 系统一定已经完成盘符/磁盘管理器可见性刷新
 
-当前正式宿主链路不以系统设备路径作为建盘成功判据。
+当前宿主链路不以系统设备路径作为建盘成功判据。
 
 ### 7.2 `AkRemoveDisk`
 
@@ -578,7 +578,7 @@ AK_STATUS AK_CALL AkDetachDisk(
 
 - 目标 target 已经由驱动/系统侧先清理完成。
 - 宿主只需要被动收掉 `AppKernel` 本地盘对象。
-- 典型就是未来某条正式盘级主动事件之后的异步收尾。
+- 典型就是未来某条盘级主动事件之后的异步收尾。
 
 返回后保证：
 
@@ -742,7 +742,7 @@ typedef struct AK_DISK_EVENT {
 | `out_data_length` | `read_bytes` | 需要回填的实际返回字节数 | 当前实现要求与请求长度匹配 |
 | `data_buffer` | `stage_write` | 当前 write fragment 数据载荷 | 长度由 `data_length` 指定 |
 | `data_length` | `stage_write` | 当前 write fragment 数据长度 | 应与 `AK_WRITE_OP.DataLength` 一致 |
-| `event_record` | `on_event` | 驱动主动上报的单盘事件 | 当前最小闭环只保留结构和入口，不定义正式事件类型 |
+| `event_record` | `on_event` | 驱动主动上报的单盘事件 | 当前最小流程只保留结构和入口，不定义事件类型 |
 
 ### 8.1 `read_bytes`
 
@@ -750,11 +750,11 @@ typedef struct AK_DISK_EVENT {
 
 - 返回宿主当前“对系统可见”的读视图。
 
-这句话的真实含义是：
+这句话的实际含义是：
 
-- 不能只读正式介质。
+- 不能只读介质。
 - 如果请求区间命中了尚未最终裁决的 staged write，必须先覆盖 staged 数据。
-- 未命中的区域再回落到正式介质。
+- 未命中的区域再回落到介质。
 
 也就是宿主自己负责 overlay read view。
 
@@ -797,7 +797,7 @@ typedef struct AK_READ_OP {
 职责：
 
 - 只把本次 write fragment 写入宿主暂存层
-- 不直接改正式介质
+- 不直接改介质
 
 `AK_WRITE_OP`：
 
@@ -839,10 +839,10 @@ typedef struct AK_WRITE_OP {
 
 宿主必须自己保证：
 
-- 介质锁正确
-- staged write 记录正确
-- overlay 读视图正确
-- LBA overlap 策略正确
+- 介质锁无误
+- staged write 记录无误
+- overlay 读视图无误
+- LBA overlap 策略无误
 - `on_event` 不和宿主自己的盘销毁/控制路径打架
 
 `AppKernel` 不帮你做这些策略层决策。
@@ -903,7 +903,7 @@ typedef struct AK_RESPONSE {
 - `AkResponseDiskOnline`
   - 表示该盘 runtime 已启动，且 `CREATE_DISK` 已完成。
 - `AkResponseDiskRemoved`
-  - 表示该盘删除收口已完成。
+  - 表示该盘删除已完成。
 - `AkResponseWriteFinalCommitted`
   - 表示该 `EventId` 的全部 fragment 已被 `SCSI` 最终接受。
 - `AkResponseWriteFinalRejected`
@@ -927,7 +927,7 @@ typedef struct AK_SESSION_NOTICE {
 
 固定要求：
 
-- 当前最小闭环只定义 `AkSessionNoticeBroken`。
+- 当前最小流程只定义 `AkSessionNoticeBroken`。
 - `AkSessionNoticeBroken` 只保证“当前 session 已失效”。
 - 它不保证每笔未完成写都会再收到一个 `Rejected` response。
 - 宿主不能等待“所有未决写都被补齐最终 response”再退出。
@@ -954,9 +954,9 @@ typedef struct AK_DISK_EVENT {
 
 - 它是单盘级驱动主动上行面，不走 response，也不走 session notice。
 - 当前 `event slot` 骨架已经在 `AppKernel / KMDF / SCSI` 之间接通，并且 `AK_DISK_OPS.on_event` 只从这一条链路接收盘级事件。
-- 当前最小闭环只保留事件结构和回调入口，不定义任何正式盘级事件类型。
+- 当前最小流程只保留事件结构和回调入口，不定义任何盘级事件类型。
 
-## 10. 写路径真实语义
+## 10. 写路径语义
 
 `AppKernel` 的写路径已经固定为 staging 模型：
 
@@ -968,13 +968,13 @@ typedef struct AK_DISK_EVENT {
 
 这意味着：
 
-- `stage_write` 成功，不代表系统写已经正式成立。
-- 只有 `AkResponseWriteFinalCommitted` 才允许落正式介质。
+- `stage_write` 成功，不代表系统写已经成立。
+- 只有 `AkResponseWriteFinalCommitted` 才允许落到介质。
 - `AkResponseWriteFinalRejected` 到来前，宿主必须保留 staged 记录。
 
 当前取消模型也固定为：
 
-- 系统取消只收口到 `SCSI`
+- 系统取消只在 `SCSI` 处理
 - `AppKernel` 不再把“某个系统请求取消”单独上浮给宿主
 - 宿主只看最终事件做 `commit / discard`
 
@@ -993,7 +993,7 @@ typedef struct AK_DISK_EVENT {
   - 在宿主侧做 `commit / discard / runtime 状态刷新`
 - 1 个 session notice 消费线程
   - 持续 `AkWaitSessionNotice`
-  - 在宿主侧做 `session broken` 故障收口
+  - 在宿主侧做 `session broken` 故障收尾
 
 不要再在宿主层额外包一层 read/write worker pool 去和 `AppKernel` 抢职责。
 
@@ -1019,7 +1019,7 @@ typedef struct AK_DISK_EVENT {
 
 ## 13. 最小接入示例
 
-下面给出一个简化宿主骨架，只表达接线关系，不表达完整业务实现。
+下面给出一个简化宿主骨架，只表达接线关系，不表达业务实现。
 
 ```c
 static AK_STATUS AK_CALL HostReadBytes(
@@ -1143,9 +1143,9 @@ for (;;) {
 
 - 是否先完成驱动安装/修复，再调用 `AkOpen`？
 - 是否只用一个线程直接消费 `AkWaitResponse / AkPollResponse`？
-- 是否实现了 overlay 读视图，而不是只读正式介质？
-- 是否把 write 先写到暂存层，而不是直接落正式介质？
-- 是否只在 `AkResponseWriteFinalCommitted` 后提交正式介质？
+- 是否实现了 overlay 读视图，而不是只读介质？
+- 是否把 write 先写到暂存层，而不是直接落到介质？
+- 是否只在 `AkResponseWriteFinalCommitted` 后提交到介质？
 - 是否在 `AkResponseWriteFinalRejected` 后丢弃 staged write？
 - 是否在 `AkSessionNoticeBroken` 时停止等待“补齐所有最终事件”？
 - 是否保证 `disk_ctx` 在 `AkRemoveDisk / AkClose` 返回前一直有效？

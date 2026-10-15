@@ -2,7 +2,7 @@
 
 ## 定位
 
-`docs/projects/cache` 是当前 `NetworkMedia` 缓存设计的正式入口。
+`docs/projects/cache` 是当前 `NetworkMedia` 缓存设计的入口。
 
 当前版本只覆盖权威侧 `rw` 缓存，`ro` 继续直通，不做缓存。
 
@@ -31,17 +31,17 @@ BackendRust
    -> DiskSession / AtIo
 ```
 
-这版正式文档不再单独保留“行为模型”和“阻塞模型”两张总述页。
+这版文档不再单独保留“行为模型”和“阻塞模型”两张总述页。
 
-数据链、控制链、逻辑链、阻塞链，统一拆回各组件文档归属，避免总述页和真实代码边界继续分叉。
+数据链、控制链、逻辑链、阻塞链，统一拆回各组件文档归属，避免总述页和代码实际范围继续分叉。
 
-这里的总边界先收紧为一组固定口径：
+这里的总体范围先收紧为一组固定约定：
 
 - `mux` 只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `60KiB` 协议拆片
 - `cache` 左侧直接接 `BackendRust`，接受任意起始字节和任意长度
 - `cache` 第一层先做触达块计算，把字节请求映射成当前配置块大小下的逻辑块列表
 - `cache/orchestration` 负责 planning、前台重判、job 排队和 completion 状态迁移提交
-- `cache/execution` 是唯一同步重 I/O 边界；`temp/right` I/O 一律从这里经过 `HeavyIoGate`
+- `cache/execution` 是唯一同步重 I/O 执行入口；`temp/right` I/O 一律从这里经过 `HeavyIoGate`
 - `cache/state` 负责组合 resident、pre_write、temp lifecycle catalog、waiter 和 action 类型
 - resident 只负责 `2Q`、dirty、pending patch、loading/ready 等本层状态
 - `pre_write` 只承接 `resident miss + authoritative temp miss` 的冷写块，负责局部写覆盖合并和后续 handoff reservation
@@ -64,11 +64,11 @@ BackendRust
 - [运行约束](./runtime-constraints.md)
 - [性能指标](./perf.md)
 
-## 当前固定口径
+## 当前固定约定
 
 - 只缓存 `rw`；`ro` 继续直通
 - 块大小由 `CacheConfig.block_size_bytes` 配置；当前上层建议值可以设为 `32 KiB`
-- `temp` 当前正式支持 `file` 和 `memory` 两种 backend
+- `temp` 当前支持 `file` 和 `memory` 两种 backend
 - resident 使用 `2Q = FIFO + LRU`
 - `resident miss + authoritative temp miss` 的写不会立刻 remote read，而是先进入 `pre_write`
 - `pre_write` 满整块后优先尝试 `pre_write -> temp`；temp 预算不足时继续由 `pre_write` 持有

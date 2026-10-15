@@ -27,7 +27,7 @@
 
 `cache` 是一个独立 Rust crate，目标是在左侧“任意字节范围 I/O”和右侧“固定块 I/O”之间插入一层块缓存。
 
-当前正式口径：
+当前约定：
 
 - 左侧面对上层 `read_locked/write_locked` 风格的字节请求
 - 右侧只依赖一个 `AtIo` 抽象
@@ -41,14 +41,14 @@
   - execution / heavy_io_gate
   - worker runtime
 
-当前正式实现里：
+当前实现里：
 
 - `temp v3` 已经收住 temp 命中和短窗口一致性问题
 - `pre_write v1` 已经进入代码，承接 `resident miss + authoritative temp miss` 的冷写块
 
-更细的性能回归口径见 [性能指标](../docs/projects/cache/perf.md)。
+更细的性能回归说明见 [性能指标](../docs/projects/cache/perf.md)。
 
-如果需要看正式组件边界，当前入口在：
+如果需要看组件划分，当前入口在：
 
 - [docs/projects/cache/README.md](../docs/projects/cache/README.md)
 - [docs/projects/cache/components.md](../docs/projects/cache/components.md)
@@ -96,7 +96,7 @@ pub trait AtIo: Send + Sync {
 
 ### 3.2 `Cache`
 
-正式接入方默认只需要下面这些方法：
+接入方默认只需要下面这些方法：
 
 | 方法 | 返回 | 说明 |
 | --- | --- | --- |
@@ -218,9 +218,9 @@ pub struct CacheConfig {
 | `pre_write_slots` | `> 0`；组件本身不内建默认值，由宿主按冷写并发决定 |
 | `pre_write_ttl` | `>= 100ms`；小于 `100ms` 会统一按 `100ms` 归一化 |
 | `temp_slots` | `> 0`，实际接入建议至少 `2` |
-| `temp_dir` | `File` backend 下要求目录可写；`Memory` backend 下不参与真实 I/O |
+| `temp_dir` | `File` backend 下要求目录可写；`Memory` backend 下不参与实际 I/O |
 
-### 5.3 `temp_slots` 当前真实口径
+### 5.3 `temp_slots` 当前语义
 
 当前代码里，`temp_slots` 不是“目录中文件个数限制”，而是 slot 预算：
 
@@ -232,7 +232,7 @@ pub struct CacheConfig {
 - `DeadPendingDelete`
 - `temp.delete` 收尾
 
-### 5.4 `temp_io_parallelism` 当前真实口径
+### 5.4 `temp_io_parallelism` 当前语义
 
 当前代码里，`temp_io_parallelism` 是 send 并发预算：
 
@@ -269,7 +269,7 @@ pub struct CacheConfig {
 3. orchestration 逐块做 resident / pre_write / temp / remote 裁决
 4. foreground 只做 enqueue / wait / retry，不直接执行 `temp/right` 同步 I/O
 5. job runtime 把 exec job 和 send job 分开排队
-6. execution 作为唯一同步重 I/O 边界，统一经过 `HeavyIoGate`
+6. execution 作为唯一同步重 I/O 落点，统一经过 `HeavyIoGate`
 7. transitions 回交 resident、pre_write、temp catalog 和 waiter 完成态
 
 当前内部结构已经收为：
@@ -297,7 +297,7 @@ pub struct CacheConfig {
 - `execution` 是唯一同步重 I/O 落点
 - `transitions` 是跨 resident / pre_write / temp catalog / waiter 状态迁移的统一提交口
 
-对应正式组件文档：
+对应组件文档：
 
 - [touched](../docs/projects/cache/touched.md)
 - [resident](../docs/projects/cache/resident.md)
@@ -310,7 +310,7 @@ pub struct CacheConfig {
 
 ### 6.2 读逻辑
 
-当前读路径口径：
+当前读路径：
 
 1. resident hit：
    - 直接返回
@@ -319,8 +319,8 @@ pub struct CacheConfig {
    - 只服务当前请求
    - 不安装 resident
 3. resident miss 且 temp miss，但命中 `pre_write`：
-   - 若已是完整块，直接物化
-   - 若仍是不完整块，先 remote read 整块再叠加覆盖
+   - 若已覆盖整块，直接物化
+   - 若仍未覆盖整块，先 remote read 整块再叠加覆盖
    - 物化后安装 resident
 4. resident miss 且 temp / `pre_write` 都不可用：
    - 从右侧按整块读取
@@ -328,12 +328,12 @@ pub struct CacheConfig {
 
 ### 6.3 写逻辑
 
-当前写路径口径：
+当前写路径：
 
 1. resident hit：
    - 直接 patch resident
 2. resident miss 且命中 `spilled_dirty(Alive)`：
-   - 由 foreground job 从 temp 取完整块
+   - 由 foreground job 从 temp 取整块
    - 安装到 resident
    - 再 patch
 3. resident miss 且 authoritative temp miss：
@@ -347,7 +347,7 @@ pub struct CacheConfig {
 
 ### 6.4 `pre_write` 逻辑
 
-当前 `pre_write` 的真实职责只有三件事：
+当前 `pre_write` 的职责只有三件事：
 
 - 合并同一逻辑块的局部冷写覆盖
 - 在前台读命中时提供物化 snapshot
@@ -362,7 +362,7 @@ pub struct CacheConfig {
 
 ### 6.5 temp 逻辑
 
-当前 temp 已经按 `temp v3` 收口：
+当前 temp 已经按 `temp v3` 确定：
 
 - `Alive`：
   - 可作为 `spilled_dirty` 的权威数据源
@@ -398,13 +398,13 @@ pub struct CacheConfig {
 
 ### 6.7 后续性能回归
 
-更细的回归口径见 [docs/projects/cache/perf.md](../docs/projects/cache/perf.md)。
+更细的回归说明见 [docs/projects/cache/perf.md](../docs/projects/cache/perf.md)。
 
 ## 7. 常见踩坑
 
 ### 7.1 接入层常见坑
 
-- `AtIo` 必须自己保证真实介质范围合法；cache 不知道盘总大小。
+- `AtIo` 必须自己保证介质范围合法；cache 不知道盘总大小。
 - `AtIo` 必须把右侧错误映射成 `CacheError`。
 - 不要一边通过 `Cache` 写，一边绕过 cache 直接写右侧介质，否则会破坏一致性。
 - `write_locked()` 返回 `Ok(())` 只表示本地缓存接受成功，不表示远端已经确认。
@@ -427,7 +427,7 @@ pub struct CacheConfig {
 ### 7.4 当前性能相关坑
 
 - 当前 hot path 已经基本健康。
-- 更细的性能回归口径见 [docs/projects/cache/perf.md](../docs/projects/cache/perf.md)。
+- 更细的性能回归说明见 [docs/projects/cache/perf.md](../docs/projects/cache/perf.md)。
 
 ## 8. 测试座子说明
 
@@ -468,9 +468,9 @@ pub struct CacheConfig {
 
 | 字段 | 说明 |
 | --- | --- |
-| `right_read_ops/right_write_ops` | 远端真实 I/O 次数 |
-| `right_read_bytes/right_write_bytes` | 远端真实 I/O 字节数 |
-| `temp_read_ops/temp_write_ops/temp_delete_ops` | temp 真实 I/O 次数 |
+| `right_read_ops/right_write_ops` | 远端实际 I/O 次数 |
+| `right_read_bytes/right_write_bytes` | 远端实际 I/O 字节数 |
+| `temp_read_ops/temp_write_ops/temp_delete_ops` | temp 实际 I/O 次数 |
 | `peak_right_in_flight` | 远端并发峰值 |
 | `peak_temp_flush_in_flight` | send worker flush 并发峰值 |
 | `peak_temp_live` | authoritative temp 存活峰值 |
@@ -495,9 +495,9 @@ pub struct CacheConfig {
 
 ## 9. 一句话结论
 
-当前 `cache` 的正式接入口径已经足够稳定：
+当前 `cache` 的接入约定如下：
 
-- hot path、temp 命中和 `pre_write` 冷写 miss 语义都已进入正式代码
+- hot path、temp 命中和 `pre_write` 冷写 miss 语义都已进入生产代码
 - temp v3 已经解决短窗口一致性问题
 - 前台已经收成“只裁决、排队、等待、重判”，同步重 I/O 全量下沉到 worker 执行层
 - 后续性能回归见 [docs/projects/cache/perf.md](../docs/projects/cache/perf.md)

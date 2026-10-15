@@ -5,17 +5,17 @@
 ## 目标
 
 - 本项目是 `BackendCore` 的 Rust 版重建实现。
-- 当前阶段按现有 `BackendCore` 的职责边界完整重建到 Rust，并继续保留现有 C++ `BackendCore` 作为并行参考实现。
-- 保持核心抽象极简，不为未来 `NetworkMedia` 提前补完整确认链。
+- 当前阶段按现有 `BackendCore` 的职责范围重建到 Rust，并继续保留现有 C++ `BackendCore` 作为并行参考实现。
+- 保持核心抽象极简，不为未来 `NetworkMedia` 提前补确认链。
 
 ## 目录组织
 
 - `src/lib.rs`
-  - crate 对外导出面，只做模块汇总和稳定 re-export。
+  - crate 对外导出面，只做模块汇总和 re-export。
 - `src/types.rs`
   - 对外基础类型、常量、快照 DTO。
 - `src/error.rs`
-  - core 错误枚举与稳定错误文本。
+  - core 错误枚举与错误文本。
 - `src/config.rs`
   - session / disk 配置校验。
 - `src/appkernel.rs`
@@ -38,7 +38,7 @@
 - 函数、字段、局部变量使用 `snake_case`。
 - 常量使用 `UPPER_SNAKE_CASE`。
 
-## 抽象与边界原则
+## 抽象与范围原则
 
 - `BackendRust` 只把 `Media` 当作随机读写逻辑块设备。
 - `BackendRust` 不理解 `Media` 内部的文件、内存、网络、缓存、压缩、预读细节。
@@ -49,11 +49,11 @@
   - staging 生命周期
   - 快照与统计
   - `AppKernel` FFI 接入
-- `BackendRust` 不负责系统可见盘路径枚举，也不输出系统盘路径文本；运行态真状态以 target、lifecycle、online 为准。
-- 当前不提前补完整 `NetworkMedia` 确认链。
+- `BackendRust` 不负责系统可见盘路径枚举，也不输出系统盘路径文本；运行状态以 target、lifecycle、online 为准。
+- 当前不提前补 `NetworkMedia` 确认链。
 
 ## 实现原则
 
 - 先用同步线程模型、锁和显式状态，不先引入 async runtime。
-- 不为未来场景过度抽象，先把当前最小闭环收清。
-- 如果后续接 `AppKernel`，优先通过清晰 FFI 模块显式收口，不把 FFI 细节散落到 runtime 主线。
+- 不为未来场景过度抽象，先把当前最小流程走通。
+- 如果后续接 `AppKernel`，优先通过清晰的 FFI 模块集中处理，不把 FFI 细节散落到 runtime 主线。

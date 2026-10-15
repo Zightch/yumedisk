@@ -1,6 +1,6 @@
 # YumeDisk 文档
 
-本文档集按“稳定性 + 归属对象”重构，避免再把总览、协议、子项目规则和临时结论混写在同一层。
+本文档集按“层级 + 归属对象”重构，避免再把总览、协议、子项目规则和临时结论混写在同一层。
 
 ## 主入口
 
@@ -23,16 +23,16 @@
   - `YumeDiskKMDF`
   - `YumeDiskSCSI`
   - `AppKernel`
-- 正式宿主：
+- 主要宿主：
   - `windows/BackendRust`
   - `windows/tauri-client`
 - 辅助宿主与工具：
   - `windows/rust-cli`
   - `mkfs/`
 
-## 核心口径
+## 核心约定
 
-- 用户态宿主持有唯一真实介质。
+- 用户态宿主持有唯一实际介质。
 - `AppKernel` 只打开 `YumeDiskKMDF` 自定义设备接口。
 - `YumeDiskKMDF` 负责 session/watchdog/transport。
 - `YumeDiskSCSI` 负责系统可见磁盘和 SRB completion。

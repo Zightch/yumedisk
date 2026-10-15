@@ -8,7 +8,7 @@
 
 - 固定当前仓库允许使用的运行时结构形态。
 - 防止“接口是单步、调用方默认批量”或“底层已批量、上层仍按单步心智书写”的结构漂移。
-- 为后续新增异步/定时/后台机制提供统一边界和命名规则。
+- 为后续新增异步/定时/后台机制提供统一规则和命名。
 
 ## 2. 适用范围
 
@@ -26,7 +26,7 @@
 适用场景：
 
 - 需要严格串行化。
-- 需要显式声明公平性或背压边界。
+- 需要显式声明公平性或背压要求。
 - 外部动作代价高，不适合在一次调度内连续吞吐多个元素。
 
 固定要求：
@@ -47,7 +47,7 @@
 固定要求：
 
 - 必须在接口名或调用名上体现批量语义。
-- 停止边界必须清楚，不能在没有说明的情况下做“处理一部分就停”的隐式半批量。
+- 停止条件必须清楚，不能在没有说明的情况下做“处理一部分就停”的隐式半批量。
 
 ### 3.3 常驻 worker
 
@@ -80,7 +80,7 @@
 - `tick_*`、`retry_*`、`reconnect_*`：表示按节拍或失败后重复推进的动作。
 - 如果名字和行为不一致，优先改名，不靠注释硬撑。
 
-## 6. 边界规则
+## 6. 职责划分规则
 
 - 队列所有者负责自身锁和一致性，不把外部 I/O、外部回调、阻塞等待长期放在共享锁内。
 - 批量处理前如果需要在锁内读取状态，优先在锁内完成快照，然后释放锁，再执行外部处理。
@@ -92,26 +92,26 @@
 
 - 底层接口名看起来是单步，实际内部偷偷把当前队列 drain 完。
 - 底层接口名看起来是批量，实际只处理一个元素却不在名字或文档里说明。
-- 定时回调内部既不是严格单步，也没有批量停止边界，而是根据调度碰运气处理若干个元素。
+- 定时回调内部既不是严格单步，也没有批量停止条件，而是根据调度碰运气处理若干个元素。
 - 同一锁内既持有队列，又执行外部 I/O、外部通知或潜在重入回调。
 - 后台 worker 没有 stop 路径，只能靠进程退出回收。
 - 一个职责需要顺序保证，却同时由多个循环体共享推进权。
 
 ## 8. 当前仓库基线
 
-当前仓库已经存在以下合法模式，这些模式本身不冲突，但各自边界必须保持清楚：
+当前仓库已经存在以下合法模式，这些模式本身不冲突，但各自职责必须保持清楚：
 
 - `BackendRust` 的托管队列接口对外是单元素 `poll_*`；上层如需清空当前积压，应在调用层显式循环。
 - `rust-cli` 和 `tauri-client` 的后台同步、reaper、event reconcile 更偏“单次唤醒后处理完当前积压”。
 - YDDR 进程内只允许一个 incident coordinator，统一分配事故 ID 和固定 5 秒增强窗口；窗口内的产品、WinAPI、transport/session、cache 和 drop 触发只能加入已有主 ID。独立 `yumedisk-diagnostic-incident` worker 拥有 start/final/session-final snapshot 与 summary 写入权，普通命令和 final stop 各有有界通道，事故业务线程不执行 snapshot 回调。
 - YDDR recorder 的事件落盘容量固定分为 normal、incident、finalization 三段：默认 512 MiB session 中为 incident 单独保留 16 MiB、为最终结束保留 2 MiB。只有 `incident_id != 0` 的事件和其栈字典进入独立 incident 通道并使用 incident reserve；普通 critical 仍属于 normal 区。incident reserve 只决定容量来源，分片保护只由 collector 尚未完成的 incident `post/final` 固定快照决定；快照完成后的迟到 incident 事件不得重新建立滑动窗口淘汰屏障。collector 顺序固定为 control、incident、critical、normal，incident reserve 耗尽只关闭事故区并写独立 marker，不能挤占 session-final/complete 所需的 finalization reserve。
 - YDDR snapshot provider 只允许有界 `try_lock`、原子读取和数字转换，默认回调预算为 10ms；锁竞争、回调失败、超预算和事件拒绝分别进入 unavailable/failed/budget-exceeded/dropped 状态。provider registration 使用 RAII 注销，不得为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。
-- YDDR `ProcessObserver` 固定由一个常驻 sampler worker 拥有进程资源和模块目录采集权；每轮只读取有界系统快照，在资源达到变化阈值、heartbeat 或 final 边界时入队，日志落盘仍由唯一 collector 负责。allocation 数据只通过无锁计数器协作采样，sampler 不暂停或遍历业务线程执行上下文。
+- YDDR `ProcessObserver` 固定由一个常驻 sampler worker 拥有进程资源和模块目录采集权；每轮只读取有界系统快照，在资源达到变化阈值、heartbeat 或 final 收尾时入队，日志落盘仍由唯一 collector 负责。allocation 数据只通过无锁计数器协作采样，sampler 不暂停或遍历业务线程执行上下文。
 - YDDR 对普通快速 wait/sync 和已证明正常的 readiness 链使用独立固定桶聚合；readiness 范围固定为 `recv/send` 成功或 WouldBlock、`WSAGetLastError` 的正常异步状态、Mio AFD poll 提交/预期取消及其 IOCP completion。其他 pending/completion/native status、异常错误、250ms 以上长尾、显式栈和事故窗口事件不得聚合。hook 只尝试取得桶 SRW lock，竞争失败进入同桶固定原子旁路计数，不退化成全量明细；每 1024 次保留样本，scanner 周期 flush，stop 在 hook 排空后 flush 残余并再次排空 writer。
 - YDDR native pending table 同时保存系统调用使用的主键和 IOCP 返回的 completion key；`NtCancelIoFileEx` 通过主键标记取消意图，completion 通过任一键结束同一 operation。只有已关联的 Mio `IOCTL_AFD_POLL` 取消链可将 `STATUS_NOT_FOUND`、`STATUS_CANCELLED` 或 `ERROR_OPERATION_ABORTED` 标为预期结果，禁止全局忽略这些状态码。
-- YDDR 对 `IOCTL_YUMEDISK_APP_COMMAND(0x222402)` 只在 DeviceIoControl hook 边界执行一次 SEH 保护的定长头读取；输入至少 48 字节时提取偏移 4 的命令号，并通过 pending table 传递到 wait/IOCP completion。事件只保存 `device_command` 数字和 present flag，不解析或复制后续 payload。
+- YDDR 对 `IOCTL_YUMEDISK_APP_COMMAND(0x222402)` 只在 DeviceIoControl hook 入口执行一次 SEH 保护的定长头读取；输入至少 48 字节时提取偏移 4 的命令号，并通过 pending table 传递到 wait/IOCP completion。事件只保存 `device_command` 数字和 present flag，不解析或复制后续 payload。
 - YDDR WinAPI coverage 不能用默认排除掩盖新增系统入口：窗口、GDI、Shell、COM 和 WebView 装配模块按明确模块清单归为诊断范围外；当前产品不使用的 `CopyFileExW` 也明确归为文件设备域的诊断范围外。条件变量等待归为高频 wait/sync；其他未认识的签名和 ordinal 继续保留 `unknown`。Release 验收必须同时检查 unknown 与 failed，并可从 coverage 明细追溯模块和函数。
-- YDDR WinAPI 调用栈只在 native observer 的故障、长尾和 incident 明细边界统一采集；优先使用 `RtlCaptureStackBackTrace`，其返回空栈时必须在 SEH 保护内通过 x64 `RtlVirtualUnwind` 回退，且至少保留到调用模块的帧。业务层不得复制调用栈采集逻辑。
+- YDDR WinAPI 调用栈只在 native observer 的故障、长尾和 incident 明细处理点统一采集；优先使用 `RtlCaptureStackBackTrace`，其返回空栈时必须在 SEH 保护内通过 x64 `RtlVirtualUnwind` 回退，且至少保留到调用模块的帧。业务层不得复制调用栈采集逻辑。
 - YDDR provider 顺序固定为 incident、process、WinAPI，停止时反向先结束 WinAPI，再生成 process final sample，最后由 incident worker 写事故结束、session final snapshot 和 summary。sampler 与 incident worker 都必须由显式通知响应 stop；生命周期 deadline 到期时保留 worker 供下一次 stop 重试，不做无界 `join`，也不允许未清理 worker 与下一代 session 并存。
 - `tauri-client` 只允许主实例在 Tauri Builder 启动前部署并加载内嵌的 `yddr-winapi.dll`，目标固定为 `~/.yumedisk/yddr-winapi.dll`；相同 SHA-256 必须直接复用，不同内容通过同目录临时文件原子替换。安装后的进程 manager 默认保持 `Stopped`，框架加载本身不得启动 provider、创建 session 或写诊断日志。
 - `rust-cli` 退出时先停止 YDDR，再销毁 `CliHost` 持有的 Backend、network 和 cache；这样 final snapshot 在 provider registration 与业务对象仍存活时完成。诊断停止不得持有 `CliHost` 业务互斥锁。
@@ -120,14 +120,14 @@
 - `network_core` 的 physical writer 每次只持有一个完整 frame，按 heartbeat、urgent、normal 选择下一帧；当前 frame 的明文与对应 TLS 密文未全部送入 socket 前不可切换。`close` 同时关闭队列、唤醒 poll 并 shutdown socket，使常驻 owner 确定退出。
 - `network_core::NetworkRuntime` 是 client endpoint、connection generation、logical session 与 wire binding 矩阵的唯一 owner。同 endpoint 的 acquire 由一个推进者串行建立连接，不同 endpoint 可并行；active acquire 使用 RAII 租约阻止 idle release。应用 shutdown 后，迟到连接、binding 和 notice 回调不得重建矩阵。
 - `SessionCloseNotice(RouteLost)` 是 logical session binding 丢失事件，只允许暂停命中的 session，并在当前在线 connection 上重新执行 auth/open/describe；不得关闭或换代同 endpoint 的物理 connection。恢复期间发生 transport 故障时才提升为一次 endpoint 重连，由同一个 coordinator 在新 generation 上恢复全部仍存活的 Auto session。
-- session 恢复请求必须与 coordinator 条件变量使用同一 runtime 互斥边界发布，worker 退出标志必须在 session 注册使用的同一锁序中清除，避免丢唤醒和“已注册但无 worker”。关闭、terminal、旧 generation 或 metadata 不一致的结果只结束对应 logical session，不能复活已注销对象。
+- session 恢复请求必须与 coordinator 条件变量使用同一 runtime 互斥锁发布，worker 退出标志必须在 session 注册使用的同一锁序中清除，避免丢唤醒和“已注册但无 worker”。关闭、terminal、旧 generation 或 metadata 不一致的结果只结束对应 logical session，不能复活已注销对象。
 - gateway 在 route 暂不可用时可能于 `AuthStart` 或 `AuthFinish` 返回 `ErrAuthFailed`；两个认证阶段必须统一映射为 session 恢复可重试的 `UnauthorizedDisk`。不能把 AuthStart 的同一状态遗留为通用协议错误，否则 storer 短暂离线会错误终止 logical session。
 - client 主动关闭 logical session 时，`SessionCloseNotice` 进入 urgent 队列，并只在同一个 1 秒总截止时间内等待当前完整控制帧交给 socket；该确认只属于 close 路径，不能进入普通控制或数据热路径，也不能打断已经开始发送的 frame。
 - `tauri-client` 网络恢复固定为“短锁收集无效盘 + recovery intent 去重 + endpoint 分组 lease + 独立 worker”。在线或 Auto 恢复中的 logical session 直接复用；无效盘才提交恢复意图，worker 按 endpoint 持有 active acquire lease 后逐个执行 Auto auth/open/describe。连接级临时失败保留待恢复意图，不可恢复的 session 故障只影响对应盘；删除、shutdown 后的迟到结果不得重新插入或复活 session。
 - `server` 中的 writer、heartbeat、reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
 - `server/internal/transport.Runtime` 的 reader 是常驻单步 frame 推进；每个 frame 只进入一个明确 lane，heartbeat、lifecycle 和 bounded data scheduler 分别拥有自己的处理权。
-- `server/internal/transport.ClassifyFrame` 是业务连接的唯一 frame 分类入口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 边界校验，并把已解析的 `Frame` 交给 lane。
-- client connection、storer link 和 gateway-storer reader 共用 `ReadFrameInto`、`ClassifyFrame`、`PriorityWriter` 和统一协议错误处理；client/whole 通过现有 Gateway client runtime 装配，gateway-storer 保留 pending response 与 notice queue 的业务边界。
+- `server/internal/transport.ClassifyFrame` 是业务连接的唯一 frame 分类入口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 校验，并把已解析的 `Frame` 交给 lane。
+- client connection、storer link 和 gateway-storer reader 共用 `ReadFrameInto`、`ClassifyFrame`、`PriorityWriter` 和统一协议错误处理；client/whole 通过现有 Gateway client runtime 装配，gateway-storer 保留 pending response 与 notice queue 的业务职责。
 - `server/internal/transport.PriorityWriter` 是常驻单步 physical writer；每轮只取一个完整 frame，按 heartbeat、urgent、normal 顺序选择，当前 frame 不可中断。
 - server 的 data admission 是有界队列语义：当前实现固定两个 data execution worker 和八个 admission 槽位；队列满时施加背压，不隐式 drain，也不允许无限扩容 payload 内存。
 - 异步 notice worker 只在锁外执行跨连接通知；notice 的非阻塞输出准入在预算耗尽时结束目标 connection，不能把外部 physical write 等待带回 reader。close 决策进入 urgent 队列前，唯一 writer owner 会淘汰尚未开始发送的同 session stale data-changed；当前 frame 仍不可中断。

@@ -214,7 +214,7 @@
 截图是辅助证据，**不能**单独作为通过依据。结论仍须交叉：UIA 文本状态、代理
 `fault` / `routes` / `stats`、配置文件（如 `C:\Users\0\.yumedisk\client.json`）以及必要日志。
 
-#### 3.5.2 操作边界
+#### 3.5.2 操作范围
 
 - UIA MCP **不提供**物理鼠标/键盘注入、OCR、坐标点击或拖拽。无 Pattern 时不得用坐标兜底。
 - 填表主路径是 `ValuePattern` 的 `ui_set_value`；不要把 Ctrl+V 当主路径。
@@ -371,7 +371,7 @@ C:\Users\Zightch\Desktop\VM\win11\share\uia_shots\m7-result.png
   - HTTP：`80-89`、`443`、`8000-8999`
   - YumeDisk server：`9736-9739`、`9836-9839`
   - custom：TCP 与 UDP 均可用，端口 `10000-10999`
-- 上述端口范围只说明允许探测的边界，不说明具体服务固定绑定在哪个端口；每轮联调必须先用连通性检查确认实际 listener。
+- 上述端口范围只说明允许探测的范围，不说明具体服务固定绑定在哪个端口；每轮联调必须先用连通性检查确认实际 listener。
 - `pve-2500k-scnc-vm_win10` 预装 Conda。进入该主机后先执行 `conda env list`、`conda info` 和 `Get-Command conda`，确认存在名为 `0` 的环境，再执行 `conda activate 0` 或使用 `conda run -n 0`；禁止直接修改 `base`，也禁止在未确认环境的情况下构建或运行测试程序。
 
 ### 5.2 `Npcap` 抓包方式
@@ -403,11 +403,11 @@ $dumpcap = 'C:\Program Files\Wireshark\dumpcap.exe'
 - `-s 0` 表示抓取整包。
 - 抓包应在交互终端中运行，验证结束后用 `Ctrl+C` 停止并等待文件正常写完。
 
-### 5.3 当前抓包边界
+### 5.3 当前抓包范围
 
 - 同一台 Windows 机器上的本机自连链路统一使用 `\Device\NPF_Loopback` 抓取，包括域名解析到 `127.0.0.1` 的场景。
 - 跨机器链路应先用 `dumpcap -D` 找到流量实际经过的实体网卡，再通过 `-i` 指定该接口。
-- 如果一轮验证同时包含回环和跨机流量，应分别启动抓包会话并分别落盘，避免遗漏链路或混淆接口边界。
+- 如果一轮验证同时包含回环和跨机流量，应分别启动抓包会话并分别落盘，避免遗漏链路或混淆接口划分。
 - `zydn` 明文链路可直接观察 `Hello` 及后续协议消息；`zydns` 链路只能直接观察 TCP、TLS 握手、密文记录、时序和断连行为，不能把加密后的 `Hello` 当作可直接解析的明文样本。
 
 ### 5.4 导出与清洗
@@ -454,7 +454,7 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
   - 主机 HTTP 地址、端口或绑定方式变化
   - VM 名称、IP、盘符映射变化
   - 本机 ↔ `vm_win11` VMware 共享文件夹路径、盘符或 DisplayRoot 变化
-  - `vm_win11-uia` 的 MCP 入口、会话模型或 3.5 节操作边界发生变化
+  - `vm_win11-uia` 的 MCP 入口、会话模型或 3.5 节操作范围发生变化
   - `Npcap` 或 Wireshark 安装状态、抓包接口名称发生变化
   - rclone 共享盘可写目录发生变化
   - rclone 共享盘同步延迟或写入限制的行为发生变化

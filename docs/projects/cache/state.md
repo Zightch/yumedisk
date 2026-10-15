@@ -104,7 +104,7 @@ reader / install / waiter：
    - 等待
    - enqueue job
 4. worker 完成 I/O 后，再通过 transitions 回写 state
-5. quiesce / flush / stop 都以 state 聚合视角判断全局是否稳定
+5. quiesce / flush / stop 都以 state 聚合视角判断全局是否已经静止
 
 因此 state 当前是“统一持有 + 统一协调”，不是“统一执行”。
 
@@ -130,7 +130,7 @@ state 当前的逻辑角色固定如下：
 
 - 它是 cache 当前所有“需要锁内一起判定”的组合状态
 - 它负责提供最小必要的协调谓词
-- 它负责把 orchestration 的动作词汇稳定下来
+- 它负责把 orchestration 的动作词汇确定下来
 
 当前 waiters 也刻意收得很窄：
 
@@ -142,7 +142,7 @@ state 当前的逻辑角色固定如下：
 
 state 自己不主动等待，但它承载了前台等待判定所需的统一信息。
 
-当前正式等待族固定如下：
+当前等待族固定如下：
 
 - `WaitReason::BlockLocal(...)`
 - `WaitReason::ResidentAdmission(...)`
@@ -157,9 +157,9 @@ state 自己不主动等待，但它承载了前台等待判定所需的统一�
 - temp slot 背压需要显式登记 / 释放 waiter
 - 其他块级或 resident admission 等待，只依赖 condvar 重判，不单独维护等待计数
 
-## 边界
+## 职责范围
 
-state 的正式边界必须继续收紧：
+state 的职责范围必须继续收紧：
 
 - 只做聚合与协调
 - 不承担 temp/right I/O

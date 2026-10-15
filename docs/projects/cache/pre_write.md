@@ -4,7 +4,7 @@
 
 `pre_write` 位于 `cache/src/pre_write/`，是当前冷写 miss 的第一承接层。
 
-它不是 resident 的附属脏位，也不是 temp 的前置真假态，而是 cache 主链中的正式 staging 层。
+它不是 resident 的附属脏位，也不是 temp 的前置真假态，而是 cache 主链中的 staging 层。
 
 ## 组件职责
 
@@ -155,9 +155,9 @@
 - 新建元素受容量背压
 - drain 受 temp 预算背压
 
-## 边界
+## 职责范围
 
-`pre_write` 的正式边界必须继续收紧：
+`pre_write` 的职责范围必须继续收紧：
 
 - 只维护本层 staging buffer、覆盖范围、时间戳和 reservation
 - 不直接改 resident

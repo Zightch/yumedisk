@@ -1,12 +1,12 @@
 # BackendRust SDK 文档
 
-本文档面向 `BackendRust` 的宿主接入方，描述当前稳定公开面、参数口径、调用流程和接入注意事项。
+本文档面向 `BackendRust` 的宿主接入方，描述当前公开面、参数说明、调用流程和接入注意事项。
 
 ## 1. 定位
 
 `BackendRust` 是 `windows/BackendCore/` 的 Rust 版重建实现。
 
-当前边界：
+当前职责范围：
 
 - 负责：
   - `AppKernel` session 打开、关闭、状态查询
@@ -27,11 +27,11 @@
 
 - `BackendRust` 只把 `Media` 看作“随机读写逻辑块设备”。
 - 具体 `Media` 由宿主创建，再把所有权移交给 `BackendRust`。
-- 建盘成功的 runtime 真状态由 `target_id / lifecycle_text / online` 表达，不依赖系统设备路径枚举。
+- 建盘成功的 runtime 状态由 `target_id / lifecycle_text / online` 表达，不依赖系统设备路径枚举。
 
-## 2. 稳定公开面
+## 2. 公开面
 
-当前 crate 根导出仅保留以下稳定接口：
+当前 crate 根导出仅保留以下公开接口：
 
 ### 2.1 类型
 
@@ -73,7 +73,7 @@
 - `validate_disk_config()`
 - `validate_create_disk_inputs()`
 
-以下内容不视为宿主稳定 API：
+以下内容不视为宿主公开 API：
 
 - `appkernel::*`
 - `config::build_ak_*`
@@ -191,7 +191,7 @@ pub struct ManagedDiskSnapshot {
 | `poll_managed_session_notice()` | `Option<ManagedSessionNotice>` | 取一条 session notice |
 | `snapshot_managed_disks()` | `Vec<ManagedDiskSnapshot>` | 当前所有管理盘 |
 | `query_backend_stats()` | `bool` | 查询统计，失败时写 `out_error_text` |
-| `query_debug_snapshot()` | `bool` | 查询完整 debug 快照 |
+| `query_debug_snapshot()` | `bool` | 查询 debug 快照 |
 | `find_first_free_target()` | `u32` | 找首个空闲 target |
 | `create_managed_disk()` | `bool` | 建盘 |
 | `try_create_managed_disk()` | `Result<u32, Box<dyn Media>>` | 建盘，失败时返还 media |
@@ -201,11 +201,11 @@ pub struct ManagedDiskSnapshot {
 | `detach_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 被动收掉单盘并返还 media |
 | `remove_all_managed_disks()` | `bool` | 删全部宿主持有盘 |
 
-### 7.1 当前 `AppKernel` 事件接入口径
+### 7.1 当前 `AppKernel` 事件接入约定
 
 - `BackendRust` 当前已经为每个盘向 `AppKernel` 提供非空 `AK_DISK_OPS.on_event` 回调。
 - 这条回调已经和 `AppKernel` 的 per-disk `event slot` 链接通，用来保证 `AppKernel -> BackendRust` 的盘级事件入口不分叉。
-- 当前最小闭环里，这条回调已经正式上浮为新的 `ManagedDiskEvent` 公开类型。
+- 当前已经走通的最小流程里，这条回调已经上浮为新的 `ManagedDiskEvent` 公开类型。
 - 当前宿主公开消费面固定为三条：
   - `ManagedDiskResponse`
   - `ManagedDiskEvent`
@@ -214,8 +214,8 @@ pub struct ManagedDiskSnapshot {
 固定要求：
 
 - 这是一条驱动主动上行事件，不走 response，也不走 session notice。
-- 当前最小闭环只保留 `ManagedDiskEvent` 结构和 `poll_managed_disk_event()` 入口，不定义任何正式盘级事件类型。
-- 不要把 `ManagedDiskEvent` 当成当前版本稳定业务语义去绑定自动清理动作。
+- 当前已经走通的最小流程只保留 `ManagedDiskEvent` 结构和 `poll_managed_disk_event()` 入口，不定义任何盘级事件类型。
+- 不要把 `ManagedDiskEvent` 当成当前版本业务语义去绑定自动清理动作。
 
 ### 7.2 `notify_managed_disk_data_changed()`
 
@@ -252,7 +252,7 @@ pub fn notify_managed_disk_data_changed(
   - `query-disk-state-failed(0xXXXXXXXX)`
   - `notify-data-changed-failed(0xXXXXXXXX)`
 
-边界说明：
+影响范围说明：
 
 - 这条调用成功或失败，都不会回滚当前盘已经 committed 的写。
 - 这条调用也不会修改 `BackendRust` 内部 staged write、共享组关系或额外事件队列。
@@ -275,7 +275,7 @@ pub fn notify_managed_disk_data_changed(
 
 ## 9. 错误模型
 
-`BackendError` 当前为一组稳定错误码文本。
+`BackendError` 当前为一组错误码文本。
 
 | 枚举 | `as_code()` | 说明 |
 | --- | --- | --- |
@@ -306,4 +306,4 @@ pub fn notify_managed_disk_data_changed(
 - 建盘成功不代表宿主需要等待系统设备路径；当前 SDK 不提供这类路径。
 - 如果宿主直接校验内存介质，应允许 staged write 到最终 commit 之间存在短暂窗口。
 - `notify_managed_disk_data_changed()` 只接单盘目标，不提供共享组或 sibling 批量语义。
-- 当前版本没有正式定义的盘级主动事件；若后续补事件语义，再按实现文档决定宿主如何被动收口。
+- 当前版本没有定义盘级主动事件；若后续补事件语义，再按实现文档决定宿主如何被动处理。

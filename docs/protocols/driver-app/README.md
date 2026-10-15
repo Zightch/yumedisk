@@ -13,7 +13,7 @@
 - `WRITE_ACK_BATCH`
 - 磁盘暴露、移除与清理
 - 取消、late ACK、失效事实
-- 并发与锁边界
+- 并发与锁
 
 这里不定义：
 
@@ -23,7 +23,7 @@
 
 ## 文档索引
 
-- [体系与边界](./architecture.md)
+- [体系与分工](./architecture.md)
 - [命令与结构](./command-set.md)
 - [I/O 与生命周期](./io-lifecycle.md)
 - [并发与锁](./concurrency.md)

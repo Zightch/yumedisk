@@ -77,17 +77,17 @@
 
 ## 后续性能回归
 
-更细的性能回归口径见 [性能指标](./perf.md)。
+更细的性能回归方式见 [性能指标](./perf.md)。
 
 ## 与 `BackendRust` 的配合
 
-这层仍然遵守当前 `BackendRust` 运行时的边界：
+这层仍然遵守当前 `BackendRust` 运行时的接口约定：
 
 - 读路径里，`BackendRust` 先读 `Media`，再叠加它自己的 staging overlay
 - 写路径里，AppKernel 的写碎片仍然先留在 `BackendRust staging`
-- `cache` 实际看到的是 staging commit 之后的正式 `write_locked()`
+- `cache` 实际看到的是 staging commit 之后的 `write_locked()`
 
-所以 `cache` 不需要直接接半包写碎片，只需要处理已经进入 `Media` 边界的正式读写。
+所以 `cache` 不需要直接接半包写碎片，只需要处理已经进入 `Media` 接口的读写。
 
 ## 写成功的语义
 

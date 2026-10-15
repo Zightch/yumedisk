@@ -1,10 +1,10 @@
 # AppKernel 设计文档
 
-本文档定义 `AppKernel` 的正式目标方案。
+本文档定义 `AppKernel` 的目标方案。
 
 宿主侧接入、导出 ABI 和调用语义见 [AppKernel-SDK文档](./AppKernel-SDK文档.md)。
 
-当前代码里，`AppKernel` 已经作为独立用户态数据面内核落地；当前正式主宿主由 `BackendRust` 直接承接，`cpp-cli` 和 `rust-cli` 作为辅助宿主保留。本文件描述的是必须长期保持的唯一边界，而不是历史草案。
+当前代码里，`AppKernel` 已经作为独立用户态数据面内核实现；当前主宿主由 `BackendRust` 直接承接，`cpp-cli` 和 `rust-cli` 作为辅助宿主保留。本文件描述的是必须长期保持的唯一分层，而不是历史草案。
 
 ## 1. 目标
 
@@ -19,7 +19,7 @@
 
 其中：
 
-- 当前正式业务宿主主线由 `BackendRust + tauri-client` 承载。
+- 当前业务宿主主线由 `BackendRust + tauri-client` 承载。
 - `AppKernel` 是唯一用户态数据面内核。
 - 不保留“宿主直连驱动实现”和“`AppKernel` 实现”双轨长期并存。
 
@@ -32,7 +32,7 @@
 - 单实例。
 - 驱动包安装、自修复、devnode 收敛。
 - 介质对象创建与销毁。
-- 正式介质和暂存层管理。
+- 介质和暂存层管理。
 - 对外可见读视图实现。
 - 写暂存提交与丢弃。
 - LBA overlap 一致性策略。
@@ -75,26 +75,26 @@
 驱动侧职责保持不变：
 
 - `YumeDiskKMDF` 只负责 session、watchdog、direct-I/O transport、miniport 代理。
-- `YumeDiskSCSI` 只负责 per-target queue、系统 SRB、ACK 判定和取消收口。
+- `YumeDiskSCSI` 只负责 per-target queue、系统 SRB、ACK 判定和取消处理。
 
 `AppKernel` 不能把驱动侧职责重新抬回用户态。
 
 当前实现进度补充：
 
-- `session` 最小闭环已经落地。
-- `session-owned` response / notice 队列已经落地。
+- `session` 最小流程已经走通。
+- `session-owned` response / notice 队列已经实现。
 - `protocol transport` 已经开始独立成层：
   - 同步短命令统一走一套内部封装。
-  - 异步 slot I/O 的 `OVERLAPPED` 生命周期和 wait/finish/cancel 已统一收口。
+  - 异步 slot I/O 的 `OVERLAPPED` 生命周期和 wait/finish/cancel 已统一处理。
   - 后续 per-disk runtime 只调用 protocol transport，不再自行拼底层 `IOCTL`。
 
-## 3. 单一真实来源
+## 3. 单一来源
 
 状态归属固定如下：
 
 - `KMDF session` 生命周期：只在 `AppKernel session` 内。
 - per-disk worker、slot、ACK flush 运行态：只在 `AppKernel disk runtime` 内。
-- 正式介质、暂存层、叠加读视图和介质锁：只在业务宿主 disk object 内。
+- 介质、暂存层、叠加读视图和介质锁：只在业务宿主 disk object 内。
 - 设备实例收敛：只在业务宿主控制层内。
 - 系统请求取消最终判定：只在 `YumeDiskSCSI` 内。
 
@@ -118,30 +118,30 @@ typedef struct AK_DISK AK_DISK;
 
 业务宿主只能通过这两个句柄和 `AppKernel` 导出的 `C ABI` 交互，不允许直接穿透到底层 `DeviceIoControl`。
 
-## 4.1.1 ABI 交付边界
+## 4.1.1 ABI 交付范围
 
 `AppKernel` 的交付形式固定为：
 
 - 一个 `Windows DLL`
-- 一套稳定的 `C` 导出函数
+- 一套 `C` 导出函数
 - 一份与导出接口对应的公开头文件
-- 一份与公开头文件和 DLL 导出边界对应的 `SDK` 文档
+- 一份与公开头文件和 DLL 导出接口对应的 `SDK` 文档
 
 固定约束：
 
 - `AppKernel` 内部实现继续按纯 `C` 收敛，不引入第二套 `C++` 宿主包装 API。
-- 导出边界只暴露 opaque handle、POD 结构和函数指针回调。
+- 导出接口只暴露 opaque handle、POD 结构和函数指针回调。
 - 宿主只能依赖公开头文件和 DLL 导出，不允许依赖内部结构布局。
-- 当前阶段只承诺“本仓当前唯一实现”的导出边界，不额外承诺历史兼容 ABI。
+- 当前阶段只承诺“本仓当前唯一实现”的导出接口，不额外承诺历史兼容 ABI。
 - `AppKernel` 的 DLL 构建和宿主接入必须同时兼容 `MSVC` 和 `MinGW`。
 - 公开头文件不得依赖只对单一工具链成立的扩展语义；导出宏、调用约定、整数类型和结构体布局必须走两种工具链都能成立的 `C ABI` 写法。
 
 为此固定要求：
 
-- 公开头使用统一的 `AK_API` / `AK_CALL` 一类宏收口 `dllexport/dllimport` 和调用约定。
+- 公开头使用统一的 `AK_API` / `AK_CALL` 一类宏统一封装 `dllexport/dllimport` 和调用约定。
 - 导出函数必须使用 `extern "C"` 语义，避免 C++ name mangling。
-- 公开结构只使用稳定的 Win32/C 基础类型和明确宽度整数类型，不暴露 STL、异常、RTTI 或编译器私有对象模型。
-- `CMake` 和样例宿主在落地阶段必须至少验证一次 `MSVC` 构建与一次 `MinGW` 构建。
+- 公开结构只使用 Win32/C 基础类型和固定宽度整数类型，不暴露 STL、异常、RTTI 或编译器私有对象模型。
+- `CMake` 和样例宿主在实现阶段必须至少验证一次 `MSVC` 构建与一次 `MinGW` 构建。
 - `SDK` 文档必须与当前导出函数、结构定义、状态模型、事件模型和宿主接入方式保持一致，不记录历史分叉。
 
 ## 4.2 介质操作
@@ -195,9 +195,9 @@ typedef struct AK_DISK_OPS {
 约束：
 
 - `read_bytes` / `stage_write` 可以被同盘并发调用。
-- `read_bytes` 必须返回业务宿主当前“对系统可见”的读视图，而不是只读正式介质。
-- 如果对应区间存在尚未最终裁决的 staged write，`read_bytes` 必须先命中暂存层，再回落到正式介质。
-- `stage_write` 只写暂存层，不直接改正式介质。
+- `read_bytes` 必须返回业务宿主当前“对系统可见”的读视图，而不是只读介质。
+- 如果对应区间存在尚未最终裁决的 staged write，`read_bytes` 必须先命中暂存层，再回落到介质。
+- `stage_write` 只写暂存层，不直接改介质。
 - 介质锁、staging journal 和一致性策略由业务宿主自己保证。
 - `AppKernel` 不参与 LBA overlap 排序。
 
@@ -260,7 +260,7 @@ typedef struct AK_DISK_EVENT {
 - `AkSessionNoticeBroken` 只允许进入 session notice 队列。
 - `AK_DISK_EVENT` 只允许从单盘 `event slot` 上行，不回塞到 response 或 notice。
 - 当前已经打通 `AkWaitResponse / AkPollResponse` 和 `AkWaitSessionNotice / AkPollSessionNotice` 两条公开消费口。
-- 当前最小闭环只保留 `event slot` 骨架和回调入口，不定义任何正式盘级事件类型。
+- 当前最小流程只保留 `event slot` 骨架和回调入口，不定义任何盘级事件类型。
 
 ## 5. 对外接口
 
@@ -454,7 +454,7 @@ LONG AkQueryDiskStats(
 - `QueryKmdfInfo`
 - `QueryScsiInfo`
 
-版本常量必须只有一个共享真源头；`KMDF / SCSI / AppKernel` 都从同一处编译进来，不允许三处各自手填。
+版本常量必须只有一个共享来源；`KMDF / SCSI / AppKernel` 都从同一处编译进来，不允许三处各自手填。
 
 ## 5.5 状态与统计接口
 
@@ -543,7 +543,7 @@ typedef struct AK_DISK_STATS {
    - 全部 `seq` 都被 `SCSI` 接受后，入队一次 `AkResponseWriteFinalCommitted`。
    - 任一 `seq` 被最终拒绝后，入队一次 `AkResponseWriteFinalRejected`，并终止该 `EventId` 的后续 committed 可能。
 5. 业务宿主收到最终事件后：
-   - `AkResponseWriteFinalCommitted`：把该 `EventId` 的 staged write 合并到正式介质。
+   - `AkResponseWriteFinalCommitted`：把该 `EventId` 的 staged write 合并到介质。
    - `AkResponseWriteFinalRejected`：把该 `EventId` 的 staged write 直接丢弃。
 
 这里的最终事件不是“附加通知”，而是 staging 模型的一部分。
@@ -551,12 +551,12 @@ typedef struct AK_DISK_STATS {
 固定语义：
 
 - `stage_write` 成功不代表这笔系统写已经最终成立。
-- 只有 `AkResponseWriteFinalCommitted` 才允许业务宿主把 staged write 转成正式介质。
+- 只有 `AkResponseWriteFinalCommitted` 才允许业务宿主把 staged write 提交到介质。
 - `AkResponseWriteFinalRejected` 到达前，业务宿主必须保留该 `EventId` 的 staged write 记录。
 
 ## 7. 取消模型
 
-`AppKernel` 不改变现有取消边界：
+`AppKernel` 不改变现有取消范围：
 
 - 系统侧取消只追到 `SCSI`。
 - `AppKernel` 不向业务宿主上浮“某个系统请求已取消”的额外协议。
@@ -592,28 +592,28 @@ typedef struct AK_DISK_STATS {
 
 ## 9. 当前不做的事情
 
-本方案明确不做：
+本方案不做：
 
 - plugin 化。
-- 多宿主 ABI 稳定承诺。
+- 多宿主 ABI 兼容承诺。
 - “AppKernel C + AppKernel C++ 双实现”。
 - 业务宿主直通底层 `IOCTL` 的旁路接口。
-- 旁路绕过 staging/finalize 语义直接改正式介质。
+- 旁路绕过 staging/finalize 语义直接改介质。
 
-## 10. 落地要求
+## 10. 实现要求
 
-当前阶段按以下顺序继续收口：
+当前阶段按以下顺序继续完成：
 
 1. 保持 `AppKernel` 作为唯一用户态数据面内核，不把协议运行时重新散回宿主。
-2. 保持正式介质、暂存层、overlay 读视图和介质锁只归业务宿主所有。
-3. 继续让正式主宿主和辅助宿主都通过 `AppKernel` 接入，不再新增旁路实现。
+2. 保持介质、暂存层、overlay 读视图和介质锁只归业务宿主所有。
+3. 继续让主宿主和辅助宿主都通过 `AppKernel` 接入，不再新增旁路实现。
 4. 同步维护 `AppKernel SDK` 文档，收敛导出接口、调用时序、宿主职责和错误语义。
 
-收口后的最终形态必须是：
+完成后的最终形态必须是：
 
 - 业务宿主只拥有控制和介质。
 - `AppKernel` 只拥有协议和运行时。
 - 驱动只拥有 session、target queue 和系统 I/O。
-- DLL 导出边界在 `MSVC` / `MinGW` 下都可构建、可链接、可被宿主调用。
+- DLL 导出接口在 `MSVC` / `MinGW` 下都可构建、可链接、可被宿主调用。
 - `SDK` 文档能够单独指导宿主完成接入，而不需要回头翻实现源码猜接口语义。
 

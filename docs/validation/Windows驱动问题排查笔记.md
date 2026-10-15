@@ -1,12 +1,12 @@
 # Windows驱动问题排查笔记
 
-本文档记录当前 `YumeDiskKMDF`、`YumeDiskSCSI`、`AppKernel` 以及正式宿主链路在重建 App-owned media queue 过程中已经遇到过的典型问题、确认过的根因、修复方式和后续注意事项。
+本文档记录当前 `YumeDiskKMDF`、`YumeDiskSCSI`、`AppKernel` 以及宿主链路在重建 App-owned media queue 过程中已经遇到过的典型问题、确认过的根因、修复方式和后续注意事项。
 
-目标不是复述协议设计，而是把真实踩坑过程收成一本可复用的排查笔记，方便后续重构、回归和多盘并发验证时快速对照。
+目标不是复述协议设计，而是把踩坑过程收成一本可复用的排查笔记，方便后续重构、回归和多盘并发验证时快速对照。
 
 ## 1. 适用范围
 
-- 当前正式宿主链路：`windows/tauri-client/` + `windows/BackendRust/` + `windows/AppKernel/`
+- 当前宿主链路：`windows/tauri-client/` + `windows/BackendRust/` + `windows/AppKernel/`
 - KMDF 控制驱动：`windows/YumeDiskKMDF/YumeDiskKMDF`
 - Storport miniport：`windows/YumeDiskSCSI/YumeDiskSCSI`
 - 当前协议：`POST_READ_SLOT`、`POST_WRITE_SLOT`、`READ_ACK`、`WRITE_ACK_BATCH`
@@ -19,7 +19,7 @@
 
 1. `App` 是否成功打开 `YumeDiskKMDF`，并持续预投 slot。
 2. `KMDF` 是否成功持有 miniport handle，并把 slot transport 到 `YumeDiskSCSI`。
-3. `SCSI` 是否把系统 `READ/WRITE SRB` 正确挂到 per-target 队列，并完成首个 probe read。
+3. `SCSI` 是否把系统 `READ/WRITE SRB` 挂到 per-target 队列，并完成首个 probe read。
 4. 系统存储栈是否已经拿到 probe read 结果，真正把盘枚举成 `Get-Disk` 可见磁盘。
 
 ### 2.2 最有价值的观测点
@@ -142,17 +142,17 @@ active_read_slots=1
 - 只有通过 `QueryScsiInfo` 校验签名和组件版本后，才能确认目标 miniport。
 - 否则容易打开到别的 storageport 接口，`ZwDeviceIoControlFile(IOCTL_SCSI_MINIPORT)` 直接失败。
 
-第二类是首个 probe read 没真正闭环：
+第二类是首个 probe read 没走通：
 
 - 系统会先对新盘发 `LBA 0 / 4KB` 一类的探测读。
 - `SCSI` 已经把这个读排进 `PendingReads`，并且把 read slot 派发给 `KMDF`。
-- 但 `App` 没有真正拿到这个 slot completion，或者拿到了 completion 但没有被正确消费。
+- 但 `App` 没有真正拿到这个 slot completion，或者拿到了 completion 但没有被消费。
 - 结果是设备节点存在，但 disk.sys/classpnp 一直等不到 probe read 成功返回，因此磁盘永远停在“设备已到达，盘未枚举完成”的状态。
 
 这类问题在异步 transport 上尤其隐蔽：
 
 - `IoCallDriver` 有时会同步 inline 完成 miniport control IRP。
-- 如果 `KMDF` 无条件把这次调用当成“真正的异步 pending”，上层 `WDFREQUEST` 就可能永远不被正确完成。
+- 如果 `KMDF` 无条件把这次调用当成“真正的异步 pending”，上层 `WDFREQUEST` 就可能永远不被完成。
 - 从外部看起来就是：`SCSI` 已 dispatch，`KMDF` 似乎也收到了 completion，但 `App` 侧 completion 计数仍然为零。
 
 第三类是本次最终确认的 `POST_READ_SLOT` 提交线程阻塞：
@@ -173,7 +173,7 @@ active_read_slots=1
   - 同步 inline completion
 - `ControlProxySubmitSlotAsync` 必须先让原始 `WDFREQUEST` 进入长 pending，再把实际 `IoCallDriver` 放到 `IO_WORKITEM` 中执行，避免阻塞用户态 `DeviceIoControl` 提交流程。
 - 手工分配的 slot IRP 由 completion routine 和 work item 用单一 `CompletionState` 竞争收尾；completion routine 返回 `STATUS_MORE_PROCESSING_REQUIRED`，由 KMDF transport 自己完成原始 App request、释放 IRP/work item、注销 pending slot 引用。
-- `WdfRequestCompleteWithInformation` 必须返回真实输出长度：
+- `WdfRequestCompleteWithInformation` 必须返回实际输出长度：
   - read slot 返回 `sizeof(YUMEDISK_READ_SLOT_EVENT)`
   - write slot 返回 `YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + DataLength`
 - App 侧保留 `posting_read_slots / posting_write_slots` 调试计数，用来区分“已经投递但没完成”和“还卡在投递调用内部”。
@@ -191,8 +191,8 @@ active_read_slots=1
 - 这个问题可以简单理解成“两段式登记”。
 - 第一段是“系统知道来了一个设备”，所以设备管理器里能看到设备。
 - 第二段是“系统再问一遍：你是不是一块真盘，前几个扇区能不能正常读出来”，这一步通常就是首个 `LBA 0 / 4KB` probe read。
-- 我们当时卡住的是第二段：设备已经到了，但这第一笔探测读没有完整走完，系统一直等不到成功答复。
-- 所以外在表现就是“有设备，但没有盘”；不是盘没创建出来，而是系统还不敢把它正式枚举成可用磁盘。
+- 当时卡住的是第二段：设备已经到了，但这第一笔探测读没有走完，系统一直等不到成功答复。
+- 所以外在表现就是“有设备，但没有盘”；不是盘没创建出来，而是系统还不敢把它枚举成可用磁盘。
 
 ### 3.3 高队列挂死：`Q2/Q8/Q32` 跑一半变成 100% 无读写
 
@@ -250,7 +250,7 @@ POST_READ_SLOT transient failure, error=1117
 注意事项：
 
 - 这类挂死很容易被误判成“纯锁死”，实际上更常见的是 slot 丢失、request 悬挂、ACK 失配导致的逻辑性假死。
-- `Ctrl+C` 停不掉 `diskspd`，通常不是 `diskspd` 自己坏了，而是底层 raw I/O 没有被正确 cancel/complete。
+- `Ctrl+C` 停不掉 `diskspd`，通常不是 `diskspd` 自己坏了，而是底层 raw I/O 没有被 cancel/complete。
 - 取消和清理必须按“单请求失败不判盘死”的原则实现，不能因为单次读写错误直接把整盘打死。
 
 ### 3.4 `POST_READ_SLOT` / `POST_WRITE_SLOT` 出现 `1117`、`995`
@@ -279,13 +279,13 @@ POST_READ_SLOT transient failure, error=995
 
 实际判读：
 
-- 在当前 slot transport 里，`1117` 不一定代表真实介质坏块。
+- 在当前 slot transport 里，`1117` 不一定代表介质坏块。
 - 更常见的语义是：对应的 miniport control request 因 reset/remove/session close/cancel 被打断，最后在用户态表面上看成 I/O device error。
 - `995` 则更接近“这次 I/O 被系统主动终止/取消”。
 
 修复：
 
-- `KMDF` 对 `YumeDiskCommandSubmitSlot` 的 `STATUS_IO_DEVICE_ERROR` 做特殊映射，转成更接近真实语义的 `STATUS_CANCELLED`。
+- `KMDF` 对 `YumeDiskCommandSubmitSlot` 的 `STATUS_IO_DEVICE_ERROR` 做特殊映射，转成更接近实际语义的 `STATUS_CANCELLED`。
 - `App` 侧把 `1117` / `995` / `ERROR_NOT_READY` / `ERROR_DEVICE_NOT_CONNECTED` 当作可恢复 slot 错误处理：
   - 先尝试 `CancelSlot`
   - 短暂延迟后重投
@@ -346,7 +346,7 @@ POST_READ_SLOT transient failure, error=995
 根因：
 
 - 这些现象本质上还是取消和 session cleanup 的一部分，不是和 `Q8/Q32` 完全无关的新问题。
-- 旧链路里，系统 I/O cancel、App slot cancel、session close、miniport handle close 没有被收进唯一边界。
+- 旧链路里，系统 I/O cancel、App slot cancel、session close、miniport handle close 没有被纳入同一条清理路径。
 - 一旦先后顺序反了，就会出现：
   - session 已关，但 slot 还活着
   - slot 已取消，但原始 SRB 还 pending
@@ -401,7 +401,7 @@ RemoveAllDisks | SessionClose
 
 现象：
 
-- 多盘并发闭环打通后，单盘顺序吞吐一度从约 `500 MB/s` 掉到约 `250 MB/s`。
+- 多盘并发走通后，单盘顺序吞吐一度从约 `500 MB/s` 掉到约 `250 MB/s`。
 - 把每盘数据面先改成“1 个读线程 + 1 个写线程”后，单盘只回升到约 `320 MB/s`。
 - 再继续改成“每盘少量 read workers + 少量 write workers + 1 个独立 write ACK flush worker”后，单盘恢复到约 `600 MB/s`。
 
@@ -413,7 +413,7 @@ RemoveAllDisks | SessionClose
 
 修复：
 
-- 保持 per-disk 边界不变，不回退到旧版 `Q` 个读 worker、`Q` 个写 worker 的海量线程模型。
+- 保持 per-disk 划分不变，不回退到旧版 `Q` 个读 worker、`Q` 个写 worker 的海量线程模型。
 - 改成“每盘少量有上限的小常数 worker”，并把 `queue depth` 继续留给 in-flight slot，而不是交给线程数量。
 - 读侧和写侧都保留独立 ACK 路径，不再回到单线程串行 completion 消费。
 
@@ -545,17 +545,17 @@ POST_READ_SLOT / POST_WRITE_SLOT
 - 由于 `App-owned` 架构依赖用户态 worker 持续处理 slot 和 ACK，用户态调度被打断时出现短时补水不足是可预期现象。
 - 只要吞吐能自行恢复，就不把它定性为当前要修的 bug。
 
-与真正缺陷的区分口径：
+与真正缺陷的区分方式：
 
 - 如果外部扰动后吞吐短时下降，但数秒内能自行恢复：按环境扰动处理，不改驱动/`AppKernel`。
 - 如果一次扰动后吞吐长期停在低档位，且不再恢复：再按 `AppKernel` 数据面恢复能力缺陷处理。
-- 如果无外部扰动、纯正常压测也会稳定掉速：再回到真正性能回归排查。
+- 如果无外部扰动、纯正常压测也会持续掉速：再回到真正性能回归排查。
 
 注意事项：
 
 - 做性能对比时，尽量避免在宿主机上同时执行截图、远程桌面抓图、重型调试器刷新等会干扰 VM 调度的操作。
 - 这类现象优先记录为“环境扰动敏感”，不要直接据此重构驱动。
-- 真正需要修的前提仍是“不可恢复”或“无扰动也稳定复现”。
+- 真正需要修的前提仍是“不可恢复”或“无扰动也持续复现”。
 
 ### 3.12 `SCSI` 盘身份从“软盘路径”收回到“固定 SSD”，但仍无系统手动弹出
 
@@ -587,20 +587,20 @@ POST_READ_SLOT / POST_WRITE_SLOT
 
 - Windows `classpnp` 会用 `Block Device Characteristics VPD page (0xB1)` 中的 `MediumRotationRate` 判断是否存在 seek penalty。
 - `MediumRotationRate = 0x0001` 表示 non-rotating media，也就是纯 SSD。
-- 因此“让系统把盘认成 SSD”的正确做法是补 `VPD 00h/B1h`，而不是重新打开 `RemovableMedia`。
+- 因此“让系统把盘认成 SSD”的做法是补 `VPD 00h/B1h`，而不是重新打开 `RemovableMedia`。
 
 第三层是总线类型和盘介质类型是两回事：
 
 - 不补总线类型时，Storport 默认会把盘枚举成 `Fibre Channel`。
 - 这会让任务管理器/存储工具展示结果比较脏，即使介质层已经是 `SSD`。
-- 通过 adapter bus type 和 unit bus type 收口后，系统可以把盘统一显示为 `NVMe`/`Virtual + SSD`。
+- 通过 adapter bus type 和 unit bus type 设置后，系统可以把盘统一显示为 `NVMe`/`Virtual + SSD`。
 
 第四层是“系统手动弹出”仍然没起来，问题已经不在盘身份，而在 `SCSIAdapter` 能力面：
 
 - 目标机实测中，即使盘已经是 `NVMe + SSD`，其 `DEVPKEY_Device_RemovalPolicy` 仍是 `RemovalPolicyExpectNoRemoval`。
 - `DEVPKEY_Device_SafeRemovalRequired = False`。
 - `DEVPKEY_Device_Capabilities` 也没有进入带 `EjectSupported/Removable` 的 hotplug 语义。
-- 这说明“没有手动弹出入口”不再是盘身份问题，而是 `ROOT\\SCSIADAPTER` 这一层还没有把热插拔/弹出能力正确交给系统。
+- 这说明“没有手动弹出入口”不再是盘身份问题，而是 `ROOT\\SCSIADAPTER` 这一层还没有把热插拔/弹出能力交给系统。
 
 本轮 `SCSI` 侧实际修改：
 
@@ -621,16 +621,16 @@ POST_READ_SLOT / POST_WRITE_SLOT
 - “固定 SSD” 这条线当前已经收干净：
   - 不再走软盘语义。
   - 盘介质能识别成 SSD。
-  - 总线类型也可以显式收口。
+  - 总线类型也可以显式设置。
 - 若后续继续做系统原生手动弹出，剩余问题会聚焦到 `SCSIAdapter` 层：
   - 重点不是再改盘类型。
-  - 重点是把 adapter request 的 `StorQueryCapabilities`、`RemovalPolicy`、safe-removal 语义真正补完整。
-- 但当前项目已经明确收口为“不做系统手动弹出”：
+  - 重点是把 adapter request 的 `StorQueryCapabilities`、`RemovalPolicy`、safe-removal 语义补齐。
+- 但当前项目已经确定为“不做系统手动弹出”：
   - 只保留 `Virtual + SSD` 身份。
   - 不再向系统声明 `Removable / EjectSupported`。
-  - `event slot` 骨架保留，但当前不定义正式盘级事件类型。
+  - `event slot` 骨架保留，但当前不定义盘级事件类型。
 
-后续排查口径：
+后续排查方式：
 
 - 若未来重开这条线，再先看 `ROOT\\SCSIADAPTER\\0000` 的 `DEVPKEY_Device_Capabilities`、`DEVPKEY_Device_RemovalPolicy`、`DEVPKEY_Device_SafeRemovalRequired`。
 - 不先看 UI，也不先看 `DiskDrive` 名称展示。
@@ -641,15 +641,15 @@ POST_READ_SLOT / POST_WRITE_SLOT
 ### 4.1 `diskspd` 使用注意
 
 - 直接对 `\\.\PhysicalDriveN` 压测时，可能出现 `Error getting file size`。
-- 当前调试中更稳定的方式是使用 `diskspd` 的 `#N` 目标。
+- 当前调试中优先使用 `diskspd` 的 `#N` 目标。
 - 压测前要先确认磁盘已经真正进入 `Get-Disk`，而不是只在设备管理器里可见。
 
 ### 4.2 首个 probe read 的价值最高
 
-- 只要 `LBA 0 / 4KB` 的读没闭环，后面的 QDepth 压测结论都没有意义。
+- 只要 `LBA 0 / 4KB` 的读没走通，后面的 QDepth 压测结论都没有意义。
 - “有设备无盘”优先抓 probe read，不要先看大块顺序读写。
 
-### 4.3 先看单请求边界，再看全局行为
+### 4.3 先看单个请求，再看全局行为
 
 - 读错误：只影响该 `eventId`。
 - 写错误：只影响该大 write 对应的 `eventId`。

@@ -4,7 +4,7 @@
 
 `resident` 位于 `cache/src/resident/`，是 cache 当前仍保留在内存中的整块集合。
 
-它是前台普通读写命中的主承载层，但不是 temp 或 `pre_write` 的真状态来源。
+它是前台普通读写命中的主承载层，但不是 temp 或 `pre_write` 的状态来源。
 
 ## 组件职责
 
@@ -40,9 +40,9 @@ resident 当前的核心状态固定如下：
 - `pending_patches`
   - loading resident 块上的待应用 patch
 - `valid_len`
-  - 该块真实有效字节数，允许尾块小于整块大小
+  - 该块的有效字节数，允许尾块小于整块大小
 
-resident 内部始终持有一整块大小的内存缓冲区，`valid_len` 只表达右侧真实有效数据范围。
+resident 内部始终持有一整块大小的内存缓冲区，`valid_len` 只表达右侧有效数据范围。
 
 ## 对外接口
 
@@ -133,11 +133,11 @@ resident 自己不做等待，但 resident 相关阻塞会通过 orchestration �
 
 因此 resident 当前不会因为无关 miss 或后台 flush，把普通 resident hit 一起拖住。
 
-## 边界
+## 职责范围
 
-resident 的正式边界应保持如下：
+resident 的职责范围应保持如下：
 
-- 不记录 temp 真状态
+- 不记录 temp 状态
 - 不吸收 `pre_write` 局部覆盖状态
 - 不直接发 temp/right I/O
 - 不自己提交跨层完成态

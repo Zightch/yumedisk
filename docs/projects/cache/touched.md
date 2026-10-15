@@ -62,7 +62,7 @@
 1. `Cache::read_locked()` 先调用 `touched_blocks()`
 2. `Cache::write_locked()` 先调用 `touched_blocks()`
 3. orchestration 逐个 `TouchedBlock` 做后续 resident / pre_write / temp / remote 裁决
-4. 右侧真正落地 I/O 前，执行层可用 `validate_right_io()` 再做一层整块校验
+4. 右侧实际执行 I/O 前，执行层可用 `validate_right_io()` 再做一层整块校验
 
 也就是说，`touched` 只处在请求入口和局部 copy / patch 两个位置。
 
@@ -78,7 +78,7 @@
   - `offset` 按块大小对齐
   - `length == block_size`
 
-因此 `touched` 明确把左侧字节语义和右侧整块语义分开了。
+因此 `touched` 把左侧字节语义和右侧整块语义分开了。
 
 ## 阻塞链
 
@@ -98,9 +98,9 @@
 - 非法右侧对齐
 - 缓冲区长度不匹配
 
-## 边界
+## 职责范围
 
-后续如果 cache 内部继续重构，`touched` 的边界仍应保持收紧：
+后续如果 cache 内部继续重构，`touched` 的职责范围仍应保持收紧：
 
 - 只负责映射
 - 不负责缓存策略

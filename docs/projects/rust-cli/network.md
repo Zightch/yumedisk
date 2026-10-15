@@ -2,11 +2,11 @@
 
 ## 定位
 
-本文档只描述当前 `rust-cli` 的实现口径。
+本文档只描述当前 `rust-cli` 的实现约定。
 
 它承接 `docs/protocols/network` 没有定义的 client 侧策略，包括：
 
-- connection 复用边界
+- connection 复用范围
 - auth/open lane 的本地对象组织
 - `NetworkMedia` 如何绑定 metadata
 - `remote_backend_id` 如何参与本地重复拒绝
@@ -53,7 +53,7 @@ CliHost
 - 自动重试认证
 - 自动重新打开 session
 
-### `GatewayConnection` 当前发送优先级口径
+### `GatewayConnection` 当前发送优先级约定
 
 当前 `rust-cli` 通过共享 `network_core` 的 `GatewayConnection` 持有 connection 级三级发送队列与单一 physical writer：
 
@@ -74,7 +74,7 @@ CliHost
 - `SessionDescribe` request/response
 - `SessionCloseNotice`
 
-当前明确不进入 `heartbeat / urgent`：
+当前不进入 `heartbeat / urgent`：
 
 - `ReadAt`
 - `WriteAt`
@@ -82,7 +82,7 @@ CliHost
 
 业务连接阶段的 TCP socket 固定清除 read/write timeout 并切换为非阻塞模式。单个 `yumedisk-network-io` owner 独占 socket 与 TLS 状态，通过 `mio` readiness 同时推进可读和可写方向；任一发送队列入队后只通过 `Waker` 唤醒该 owner，不存在“先清空普通发送队列，再尝试读取 socket”的阶段顺序。
 
-`zydns` 的业务热路径不再通过 `StreamOwned::read/write` 隐式等待 socket。I/O owner 在可读事件中显式执行 TLS 密文读取、record 处理和明文 frame 解码，在可写事件中显式执行 frame 明文写入和 TLS 密文排空。只有当前完整 frame 的对应密文全部送入 socket 后，writer 才能选择下一帧；TCP connect、TLS 握手和 Hello 仍属于有界 bootstrap，各自保留显式 `5s` 超时。
+`zydns` 的业务热路径不再通过 `StreamOwned::read/write` 隐式等待 socket。I/O owner 在可读事件中显式执行 TLS 密文读取、record 处理和明文 frame 解码，在可写事件中显式执行 frame 明文写入和 TLS 密文排空。只有当前 frame 的对应密文全部送入 socket 后，writer 才能选择下一帧；TCP connect、TLS 握手和 Hello 仍属于有界 bootstrap，各自保留显式 `5s` 超时。
 
 ### `AuthGrant`
 
@@ -95,11 +95,11 @@ CliHost
 
 ### `DiskSession`
 
-表示稳定的逻辑网络盘 session。它的当前物理 binding 不是逻辑身份的一部分：
+表示逻辑网络盘 session。它的当前物理 binding 不是逻辑身份的一部分：
 
-- `logical_session_id` 在整个逻辑盘生命周期内稳定
+- `logical_session_id` 在整个逻辑盘生命周期内保持不变
 - 当前 binding 携带 `connection generation` 和本轮 `wire session_id`
-- 可恢复 session 的认证材料、稳定 metadata 预期和等待中的 I/O 由独立的
+- 可恢复 session 的认证材料、metadata 一致性预期和等待中的 I/O 由独立的
   `ReconnectCoordinator`/session 对象持有
 
 它负责：
@@ -116,12 +116,12 @@ CliHost
 - endpoint 连接复用
 - 自己创建 socket 或第二个重连 worker
 
-补充口径：
+补充说明：
 
 - `DiskSession::close()` 会先把本地状态切到 `closing`，再发送 `SessionCloseNotice`
 - 一旦 session 进入 `closing`，新的同 session `ReadAt / WriteAt` 会直接本地失败
 - 物理连接断开时仅清理当前 binding；自动重连 session 进入等待，连接恢复后重新执行
-  `AuthStart -> AuthFinish -> SessionOpen -> SessionDescribe`，校验稳定 metadata 后原子发布新 binding
+  `AuthStart -> AuthFinish -> SessionOpen -> SessionDescribe`，校验 metadata 一致后原子发布新 binding
 - 尚未发出的 I/O 可以在新 binding 上继续；已经发出但未收到回应的写请求不做无条件重复提交
 
 ### `MountedNetworkDisk`
@@ -174,22 +174,22 @@ CliHost
 
 当前 `remote_backend_id` 不保存在 `NetworkMedia`，而是保存在 `MountedNetworkDisk`，只用于本地重复拒绝与挂载注册管理。
 
-## NetworkRuntime 与矩阵边界
+## NetworkRuntime 与矩阵职责
 
 `NetworkRuntime` 是 rust-cli 网络盘的唯一 endpoint/session 入口，负责：
 
 - 按规范化 `EndpointKey` 复用物理连接；同一 endpoint 同时只允许一个连接推进者；
-- 分配单调递增的 `ConnectionGeneration`，并把旧 generation 的事件隔离在矩阵边界之外；
-- 注册稳定的 `LogicalSessionId`，维护 endpoint 与 logical session 的映射；
+- 分配单调递增的 `ConnectionGeneration`，并把旧 generation 的事件隔离在矩阵范围之外；
+- 注册 `LogicalSessionId`，维护 endpoint 与 logical session 的映射；
 - 在同一物理连接的 control lane 中完成初始 `AuthStart/AuthFinish -> SessionOpen -> SessionDescribe`；
 - 为自动重连 session 创建一个 endpoint 级 `ReconnectCoordinator`，恢复时重新认证、开盘、描述并原子替换 binding；
 - 向宿主提供 endpoint/session 快照，宿主不再复制一份连接池或 generation 状态。
 
-`GatewayRuntime` 只承载当前物理 connection、generation、控制 lane 和物理生命周期事件。逻辑 session 的注册表、恢复 worker、binding 等待和 terminal 收束由 `ReconnectCoordinator` 持有；`CliHost` 只负责 stdio 命令、`BackendRust` target 与 `NetworkMedia` 的宿主绑定。
+`GatewayRuntime` 只承载当前物理 connection、generation、控制 lane 和物理生命周期事件。逻辑 session 的注册表、恢复 worker、binding 等待和 terminal 结束由 `ReconnectCoordinator` 持有；`CliHost` 只负责 stdio 命令、`BackendRust` target 与 `NetworkMedia` 的宿主绑定。
 
-因此同一 endpoint 上可以同时存在多个逻辑盘，即使它们的 reconnect 策略不同，也不会用一个盘的生命周期覆盖其他盘。自动重连只清理和替换对应 logical session 的 binding；`backend_id` 变化本身不构成逻辑盘失效，只有稳定 metadata 或明确协议终态不匹配才收束对应 session。
+因此同一 endpoint 上可以同时存在多个逻辑盘，即使它们的 reconnect 策略不同，也不会用一个盘的生命周期覆盖其他盘。自动重连只清理和替换对应 logical session 的 binding；`backend_id` 变化本身不构成逻辑盘失效，只有 metadata 不一致或协议终态不匹配才结束对应 session。
 
-## claim code 口径
+## claim code 约定
 
 当前 `rust-cli` 的 claim code 规则为：
 
@@ -210,7 +210,7 @@ CliHost
 - `cc [fifo=<n>] [lru=<n>] [temps=<n>] [tempio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]`
 - `nc [compress=<true|false>]`
 
-固定口径：
+固定约定：
 
 - `auth` 里的 `cache` 开关只作用于当前这一笔挂载
 - `auth` 省略 `cache` 时，默认按 `true` 处理
@@ -235,7 +235,7 @@ CliHost
 - `auth cache=<true|false>` 决定“这一笔挂载要不要尝试接 cache”
 - `cc ...` 决定“当这一笔挂载确实进入 cache 路径时，用什么默认 cache 参数”
 
-## 连接复用边界
+## 连接复用范围
 
 当前 `NetworkRuntime` 的 endpoint 键固定为规范化 gateway endpoint 地址字符串。
 
@@ -266,7 +266,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
   -> create managed disk
 ```
 
-固定口径：
+固定约定：
 
 - `SessionOpen` 成功后一定再做一次 `SessionDescribe`
 - rust-cli 不从 `SessionOpen` 推导 metadata
@@ -275,9 +275,9 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 - `auth cache=false` 不会阻止 `SessionOpen` / `SessionDescribe`，它只影响本地 `NetworkMedia` 选哪条数据路径
 - 当前挂载结果里导出的 `cache_enabled` 是“实际启用状态”，不是单纯的命令输入值
 
-## 唯一性口径
+## 唯一性约定
 
-当前 `rust-cli` 对同一 gateway 地址上的网络盘冲突收口为：
+当前 `rust-cli` 对同一 gateway 地址上的网络盘冲突规定如下：
 
 - `(server_url, remote_disk_id)` 相同则拒绝
 - `(server_url, remote_backend_id)` 相同则拒绝
@@ -312,7 +312,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 - 同一条 connection 上多盘读写可以并发
 - 新 auth/open 不需要先关闭已经打开的其他 session
 
-## I/O 与 metadata 落地
+## I/O 与 metadata 实现
 
 当前 `NetworkMedia` 在本地直接使用 `SessionDescribe` 返回的：
 
@@ -323,44 +323,44 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 
 - `backend_id`
 
-I/O 的固定口径为：
+I/O 的固定约定为：
 
-- `NetworkMedia` 继续先按真实 `disk_size_bytes` 做越界判断
+- `NetworkMedia` 继续先按 `disk_size_bytes` 做越界判断
 - 直通路径和 `cache` 右侧都直接调用 `DiskSession::read_at()` / `write_at()`
 - `DiskSession` 左侧吸收任意长度读写请求
 - `DiskSession` 在真正发单次共享数据面请求前统一按 `60KiB` 拆成多个子请求
 - server 不负责替 client 做跨请求重组
 - 共享数据面的单次 `60KiB raw 数据` 语义统一见 [data-plane](../../protocols/network/data-plane.md)
 
-### 当前 `NetworkMedia` mux 固定口径
+### 当前 `NetworkMedia` mux 固定约定
 
 当前 `rust-cli` 的 `NetworkMedia` `mux` 固定为：
 
-- `mux` 先按 `SessionDescribe.disk_size_bytes` 对外层请求做真实越界判断
+- `mux` 先按 `SessionDescribe.disk_size_bytes` 对外层请求做越界判断
 - 若 `SessionDescribe.read_only == true`，无论 `auth cache=<...>` 怎么传，都固定走直通 `Direct`
 - 若 `SessionDescribe.read_only == false` 且 `auth cache=false`，固定走直通 `Direct`
 - 若 `SessionDescribe.read_only == false` 且 `auth cache=true`，才进入 `CachedRw`
 - `debug_network_mount` / `mounted ...` 输出中的 `cache_enabled` 表示这次挂载最终是否真的进入 `CachedRw`
 
-### 当前 `CachedRw` 路径固定口径
+### 当前 `CachedRw` 路径固定约定
 
-当前 `rust-cli` 的 `CachedRw` 路径固定口径为：
+当前 `rust-cli` 的 `CachedRw` 路径固定约定为：
 
 - `cache` 只在 `metadata.read_only == false && auth cache=true` 时接入
 - 接入 `cache` 时使用当次 bind 时刻的 `cc` 默认参数
-- `cache` 右侧 `DiskSessionAtIo` 会把真实容量按 cache block size 视为一个向上对齐后的逻辑尾块，只用于服务最后一个不足整块的块
-- 命中最后一个不足整块的尾块时，读路径只拉取真实前缀并在本地补 `0`；写路径只推送真实前缀，超出真实 EOF 的尾部直接丢弃
+- `cache` 右侧 `DiskSessionAtIo` 会把实际容量按 cache block size 视为一个向上对齐后的逻辑尾块，只用于服务最后一个不足整块的块
+- 命中最后一个不足整块的尾块时，读路径只拉取实际前缀并在本地补 `0`；写路径只推送实际前缀，超出实际 EOF 的尾部直接丢弃
 - `rw` 路径的 `write_locked()` 成功，只表示本地 cache 已接受写入，不再等价于远端已经确认写成功
-- 若后续 flush 失败，包括最后短尾块的真实前缀写失败，当前项目不把这个延迟失败再追到 kernel，也不额外提供解释或恢复语义
+- 若后续 flush 失败，包括最后短尾块的实际前缀写失败，当前项目不把这个延迟失败再追到 kernel，也不额外提供解释或恢复语义
 
-## 当前故障收束策略
+## 当前故障处理策略
 
 `docs/protocols/network` 只定义 session / connection / route 失效事实。当前 `rust-cli` 采用的具体策略是：
 
 - session 被主动关闭时：直接卸载并清理该盘
 - 收到 `SessionCloseNotice(RouteLost)` 时：`reconnect=true` 只暂停对应 logical session，并在当前物理连接上重新执行 auth/open/describe；同 endpoint 其他盘不受影响
 - 收到 `SessionCloseNotice(GatewayShutdown)` 时：进入 endpoint 级自动重连
-- 收到其他明确终态 `SessionCloseNotice`，或 `reconnect=false` 收到 RouteLost 时：只终止并清理对应盘
+- 收到其他终态 `SessionCloseNotice`，或 `reconnect=false` 收到 RouteLost 时：只终止并清理对应盘
 - RouteLost 恢复时，`AuthStart` 与 `AuthFinish` 返回的 `ErrAuthFailed` 都映射为可重试 `UnauthorizedDisk`；storer 恢复后继续在同一在线 connection 上完成 session binding
 - connection 断开或 `ConnHeartbeat` 超时时：
   - `reconnect=false` 的 session 沿用失效/清理策略
@@ -372,14 +372,14 @@ I/O 的固定口径为：
 - 跨物理 generation 复制旧 `auth_id`、wire `session_id` 或 pending request
 - 对未确认的写请求无条件重复提交
 
-补充口径：
+补充说明：
 
 - 当前 `GatewayConnection` 仍负责 `ConnHeartbeat`
 - `ConnHeartbeat` 当前按固定 `5s` 周期发送
 - 单次 heartbeat response timeout 当前为 `5s`
 - TCP connect、TLS 握手与 `Hello` 当前各自收为显式 `5s` 超时
 
-## 诊断观测边界
+## 诊断观测范围
 
 共享 `network_core` 只提供与具体记录器无关的只读数字快照，不依赖 YDDR，也不负责创建 incident 或写日志。当前观测面固定包括：
 
@@ -389,9 +389,9 @@ I/O 的固定口径为：
 
 所有快照都只做原子读取或有界 `try_lock`。锁竞争时对应 `available` 字段为 false，不等待业务锁；快照不包含服务器地址、disk ID、路径、payload、领盘码或 secret。诊断 handle 不改变 connection/session 所有权，也不能延长其生命周期。
 
-`GatewayConnection` 在 transport 收束状态尚未销毁时先调用 disconnect observer，并把 connection 与 transport 数字快照一并交给宿主。`rust-cli` 才负责把它映射成 YDDR transport incident 和 inline snapshot；remote session close、网络 I/O 终态错误、cache failure、AppKernel broken 与最终掉盘决策也由宿主映射。这样 `network_core`、cache 和 BackendRust 仍可被其他消费者直接复用，而 `rust-cli` 的产品语义集中在一个适配层中。
+`GatewayConnection` 在 transport 正在结束、尚未销毁时先调用 disconnect observer，并把 connection 与 transport 数字快照一并交给宿主。`rust-cli` 才负责把它映射成 YDDR transport incident 和 inline snapshot；remote session close、网络 I/O 终态错误、cache failure、AppKernel broken 与最终掉盘决策也由宿主映射。这样 `network_core`、cache 和 BackendRust 仍可被其他消费者直接复用，而 `rust-cli` 的产品语义集中在一个适配层中。
 
-YDDR 的周期/事故 snapshot provider 只在 `NetworkMedia` 和挂载对象存活期间注册，registration 析构即注销。掉盘收束后 provider 消失属于真实生命周期；transport 断开前的 inline snapshot 用来保留销毁前现场，session final snapshot 则只描述停止时仍然存活的对象。
+YDDR 的周期/事故 snapshot provider 只在 `NetworkMedia` 和挂载对象存活期间注册，registration 析构即注销。掉盘结束后 provider 消失属于正常的生命周期；transport 断开前的 inline snapshot 用来保留销毁前现场，session final snapshot 则只描述停止时仍然存活的对象。
 
 ## connection 清理触发点
 
@@ -403,8 +403,8 @@ connection 清理工作当前只发生在 session 关闭路径。
 2. 然后调用 `release_connection_after_session_close`
 3. 只有当该 connection 同时满足以下条件时，才关闭连接：
    - 没有活跃 session
-   - 没有 auth 过程在飞
-   - 没有 `SessionOpen` 过程在飞
+   - 没有进行中的 auth 过程
+   - 没有进行中的 `SessionOpen` 过程
    - 没有未消费 `auth_id`
 
 也就是说：
@@ -414,9 +414,9 @@ connection 清理工作当前只发生在 session 关闭路径。
 - 没有独立后台 idle sweeper
 - 关闭判断入口固定在 session close / remove 路径
 
-## `SessionOpen` 当前 client 口径
+## `SessionOpen` 当前 client 约定
 
-`docs/protocols/network` 不为 `SessionOpen` 失败定义统一业务语义。当前 `rust-cli` 的实现口径是：
+`docs/protocols/network` 不为 `SessionOpen` 失败定义统一业务语义。当前 `rust-cli` 的实现约定是：
 
 - 只认 `OK + session_id` 为成功
 - 成功后始终再做 `SessionDescribe`
@@ -438,10 +438,10 @@ connection 清理工作当前只发生在 session 关闭路径。
 
 - `SessionDataChangedNotice(session_id)` 只作用于匹配 `(server_url, session_id)` 的挂载
 - 若目标 session 当前已挂载到本地 managed disk，则调用本地 data-changed 通知入口
-- 若目标 session 当前仅处于已打开未挂载状态，则当前最小闭环直接忽略
+- 若目标 session 当前仅处于已打开未挂载状态，则当前最小实现直接忽略
 - `SessionCloseNotice(session_id)` 先由 `NetworkRuntime` 按 reason 和 binding generation 分流；RouteLost 的 Auto session 保持挂载并恢复 binding，终态才通知宿主清理匹配 logical session
 - disconnect 由 `NetworkRuntime` 将匹配 endpoint 的 Auto session 转入等待；宿主不直接按 `server_url` 批量卸载
-- 真实卸载动作在 `reap_dead_network_disks` / remove 流程中完成
+- 实际卸载动作在 `reap_dead_network_disks` / remove 流程中完成
 
 这保证了：
 

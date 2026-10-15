@@ -1,8 +1,8 @@
 # YumeDisk Windows 安装包
 
-本目录用 Inno Setup 打出正式安装程序，并复用 `driver-setup-core` / `setup-helper` 完成证书与驱动安装、协议注册、预清理与失败回滚。
+本目录用 Inno Setup 打出安装程序，并复用 `driver-setup-core` / `setup-helper` 完成证书与驱动安装、协议注册、预清理与失败回滚。
 
-证书与驱动签名的完整口径见 [`../YumeDiskCert/README.md`](../YumeDiskCert/README.md)。
+证书与驱动签名的说明见 [`../YumeDiskCert/README.md`](../YumeDiskCert/README.md)。
 
 ## 发行驱动包固定流程
 
@@ -53,7 +53,7 @@ output/
 3. 放入已签好的 `windows/setup/sys/YumeDiskSCSI.sys`、`YumeDiskKMDF.sys`
 4. Release 构建 `tauri-client.exe`
 5. 已安装 Windows Kits（`Inf2Cat.exe`、`signtool.exe`）
-6. （打完整安装包时）Inno Setup 6；可选 WebView2 离线安装器放到 `vendor/`
+6. （打安装包时）Inno Setup 6；可选 WebView2 离线安装器放到 `vendor/`
 7. 本地版本文件：复制 `version.example.txt` → `version.txt` 并改版本号（`version.txt` 已被 gitignore）
 
 ## 版本号

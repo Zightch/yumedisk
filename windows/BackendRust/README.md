@@ -9,7 +9,7 @@
 - 宿主创建 `Media`，`BackendRust` 只负责 session / runtime / staging
 - 不枚举系统设备路径，不输出系统盘路径文本
 
-## 稳定公开面
+## 公开面
 
 当前建议宿主只从 crate 根使用这些导出：
 

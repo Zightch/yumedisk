@@ -1,8 +1,8 @@
 # YumeDisk 驱动证书（开发 / 安装信任根）
 
-## 最终口径
+## 最终约定
 
-正式安装包采用这条固定链路：
+安装包采用这条固定链路：
 
 1. **用 Windows 证书库私钥生成自签名代码签名证书**（`New-SelfSignedCertificate` → `CurrentUser\My`）
 2. **只导出公钥** `driver/YumeDiskDriver.cer`（**不**导出 `.key` 文件）
@@ -29,4 +29,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\YumeDiskCert\driver\
 ## 为什么必须 Inf2Cat
 
 `.cat` 里登记的是文件哈希。只替换 `.sys`、沿用旧 `.cat` 再签名，Windows 会在 `SetupCopyOEMInf` 阶段失败（目录清单与文件不一致）。  
-正确顺序永远是：**最终 sys 定稿 → Inf2Cat → 再签 cat**。
+顺序永远是：**最终 sys 定稿 → Inf2Cat → 再签 cat**。

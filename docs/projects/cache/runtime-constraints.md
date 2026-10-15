@@ -14,9 +14,9 @@
 - [execution.md](./execution.md)
 - [worker.md](./worker.md)
 
-## 宿主边界
+## 宿主接口范围
 
-当前 `cache` 的宿主边界固定如下：
+当前 `cache` 的宿主接口范围固定如下：
 
 - `ro` 路径不创建 cache 状态、不创建 temp、不启动 worker
 - `rw` 路径才接入 cache
@@ -52,7 +52,7 @@
 
 ## temp backend 与目录约束
 
-当前正式支持两类 temp backend：
+当前支持两类 temp backend：
 
 - `file`
 - `memory`
@@ -69,7 +69,7 @@
 
 - `<system temp>/yumedisk-network-media/<server_address>/<remote_disk_id>/block-<block_index>.temp`
 
-当前正式不做：
+当前不做：
 
 - WAL
 - 崩溃恢复 replay
@@ -79,7 +79,7 @@
 
 ## 资源计数语义
 
-当前资源计数必须按下面口径理解：
+当前资源计数必须按下面约定理解：
 
 - `temp_slots`
   - 只约束 `Alive temp` 数，以及会新建 `Alive temp` 的 pending slot claim
@@ -97,9 +97,9 @@
 
 当前组件不把 send 并发混成前台 temp 背压条件。
 
-## 同步重 I/O 边界
+## 同步重 I/O 执行范围
 
-当前同步重 I/O 的正式边界固定如下：
+当前同步重 I/O 的执行范围固定如下：
 
 - 前台允许做：
   - touched 计算
@@ -119,7 +119,7 @@
 它和 `temp_io_parallelism` 是两套不同维度：
 
 - `temp_io_parallelism` 控 send worker 数
-- `HeavyIoGate` 控真正落地的重 I/O 许可
+- `HeavyIoGate` 控实际执行的重 I/O 许可
 
 ## flush / quiesce / stop 语义
 
@@ -163,7 +163,7 @@
 
 - 写端唯一
 
-在这个前提下，正式语义固定如下：
+在这个前提下，语义固定如下：
 
 - `write_locked()` 成功
   - 只表示本地 cache 已接受这次写
@@ -175,4 +175,4 @@
 
 ## 后续性能回归
 
-更细的性能回归口径见 [性能指标](./perf.md)。
+更细的性能回归方式见 [性能指标](./perf.md)。

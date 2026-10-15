@@ -2,15 +2,15 @@
 
 ## 定位
 
-本文档只描述当前 server 侧实现口径。
+本文档只描述当前 server 侧实现约定。
 
 它承接 `docs/protocols/network` 没有定义的 server 侧策略，包括：
 
-- 程序边界与运行形态
-- gateway 内部真源状态
+- 程序职责与运行形态
+- gateway 内部来源状态
 - storer 的注册、watchdog 与重连策略
 - `whole` 的内嵌网关方式
-- 当前 bootstrap payload、metadata 真源与 `backend_id` 生成口径
+- 当前 bootstrap payload、metadata 来源与 `backend_id` 生成约定
 
 ## 程序关系
 
@@ -21,7 +21,7 @@
 程序 storer(role=storer | whole)
 ```
 
-这里要明确区分：
+这里要区分：
 
 - `gateway` 是独立程序
 - `storer` 是独立程序
@@ -39,7 +39,7 @@
 
 - 对 client 提供 `optional TLS -> Hello -> transport -> auth -> session -> data plane`
 - 接收外部 storer 的 `Hello -> transport -> StorerRegister`
-- 持有 route / auth grant / session 三张真源表
+- 持有 route / auth grant / session 三张来源表
 - 负责 route 选择、认证、会话建立、共享数据面代理、notice bridge 与故障传播
 
 ### storer 程序 `role=storer`
@@ -53,7 +53,7 @@
 - 在 `rw` 写入 committed 后，向受影响 `ro session` 发 `SessionDataChangedNotice`
 - 维护 gateway 主动喂狗的 `LinkHeartbeat` watchdog
 
-当前共享导出口径为：
+当前共享导出约定为：
 
 - `claim_code_rw` 总是对应一个 `rw` 导出
 - `claim_code_ro` 非空时再额外对应一个 `ro` 导出
@@ -72,13 +72,13 @@
 
 - 打开本地介质
 - 内嵌 gateway core
-- 对 client 暴露完整 client-facing 监听口
+- 对 client 暴露 client-facing 监听口
 - 固定把 route 路由到自己的本地导出集合
 
 约束固定为：
 
-- `whole` 对 client 仍完整走 `optional TLS -> Hello -> transport -> auth -> session -> SessionDescribe -> data plane`
-- `whole` 的 metadata 真源和 `data changed` 决策真源仍在自己的 storer/backend 侧
+- `whole` 对 client 仍走 `optional TLS -> Hello -> transport -> auth -> session -> SessionDescribe -> data plane`
+- `whole` 的 metadata 来源和 `data changed` 决策来源仍在自己的 storer/backend 侧
 - `whole` 不对其他 storer 暴露 storer listener
 - `whole` 不走外部 `StorerRegister` 网络注册
 - `whole` 的本地 route 注册表里只承载自己的本地导出
@@ -88,7 +88,7 @@
 
 ## gateway 当前角色模型
 
-当前 gateway 的正式角色固定为混合模型：
+当前 gateway 的角色固定为混合模型：
 
 - 控制面
   - `AuthStart / AuthFinish / SessionOpen / ConnHeartbeat`
@@ -97,7 +97,7 @@
 - 生命周期 notice bridge
   - `SessionDataChangedNotice / SessionCloseNotice`
 
-固定口径：
+固定约定：
 
 - gateway 保留控制面职责
 - gateway 不再为 `SessionDescribe / ReadAt / WriteAt` 发明第二套本地业务 body 语义
@@ -109,7 +109,7 @@
 
 ## 当前第一版非目标
 
-当前正式主线不做以下事情：
+当前主线不做以下事情：
 
 - client 直连 storer
 - 一个 storer 进程承载多个彼此独立的本地 backend
@@ -120,11 +120,11 @@
 - client-facing session 自动续活
 - 历史协议兼容桥
 
-## 真源状态
+## 来源状态
 
-### gateway 真源
+### gateway 来源
 
-gateway 的唯一控制真源固定为：
+gateway 唯一的控制来源固定为：
 
 - `route_registry`
 - `auth_grant_registry`
@@ -141,7 +141,7 @@ gateway 的唯一控制真源固定为：
 - `auth_verifier`
 - `route_state`
 
-当前正式约束：
+当前约束：
 
 - 一个 route connection 只绑定一个 `disk_id`
 - 同一时刻一个 `disk_id` 只允许一个活跃 route
@@ -151,7 +151,7 @@ gateway 的唯一控制真源固定为：
 
 ### `auth_grant_registry`
 
-表示 `auth_id` 真源，至少承接：
+表示 `auth_id` 来源，至少承接：
 
 - `auth_id`
 - `client_connection_id`
@@ -161,7 +161,7 @@ gateway 的唯一控制真源固定为：
 
 ### `session_registry`
 
-表示 client 可见 session 真源，至少承接：
+表示 client 可见 session 来源，至少承接：
 
 - `gateway_session_id`
 - `client_connection_id`
@@ -170,18 +170,18 @@ gateway 的唯一控制真源固定为：
 - `disk_id`
 - `session_state`
 
-### storer 真源
+### storer 来源
 
-metadata 与 `data changed` 决策真源固定在 storer/backend 侧：
+metadata 与 `data changed` 决策来源固定在 storer/backend 侧：
 
 - `SessionDescribe` 的返回内容由 storer 直接生成
 - `rw committed` 后哪些 `ro session` 需要收到 `SessionDataChangedNotice`，由 storer 直接决定
 - gateway 不保存 metadata snapshot
 - gateway 不维护 backend 分组表
 
-## metadata 与 `backend_id` 当前口径
+## metadata 与 `backend_id` 当前约定
 
-当前项目采用单一真实来源原则，metadata 路径固定为：
+当前项目采用单一来源原则，metadata 路径固定为：
 
 ```text
 client SessionDescribe(gateway_session_id)
@@ -201,7 +201,7 @@ client SessionDescribe(gateway_session_id)
 
 - `backend_id` 由 storer 在程序启动时为本地 backend 临时生成
 - 同一个本地 backend 下的 `rw` 和 `ro` 导出必须共用同一个 `backend_id`
-- `backend_id` 不要求跨重启稳定
+- `backend_id` 不要求跨重启保持不变
 - `backend_id` 不进入 route registry
 - `backend_id` 不进入 auth grant
 - `backend_id` 不进入 gateway session registry
@@ -212,9 +212,9 @@ client SessionDescribe(gateway_session_id)
 - gateway 本地回答 `SessionDescribe`
 - route metadata 与 session metadata 双份维护
 
-## 当前 bootstrap 口径
+## 当前 bootstrap 约定
 
-当前 server bootstrap 口径固定为：
+当前 server bootstrap 约定固定为：
 
 - `HelloRequest` 与成功 `HelloResponse` body 均为空，不再携带 capability
 - listener 同时配置 cert/key 时，在 TCP 后先完成 TLS，再在 TLS 流内处理 Hello；两者都不配置时直接在 TCP 流内处理 Hello
@@ -226,7 +226,7 @@ client SessionDescribe(gateway_session_id)
 
 cert/key 单独配置或启动期 PEM 加载失败都会在程序进入监听/拨号循环前失败；顶层日志输出到 stdout，并以非零状态退出。
 
-## 当前认证口径
+## 当前认证约定
 
 gateway 当前实现策略为：
 
@@ -236,7 +236,7 @@ gateway 当前实现策略为：
 - 认证材料按 `HMAC-SHA512(key = auth_verifier, msg = salt)` 校验
 - 认证失败时当前 gateway 采用随机 `2..5s` 延迟失败路径
 
-当前 storer / whole 侧认证材料口径为：
+当前 storer / whole 侧认证材料约定为：
 
 - claim code 至少 `80` 个字节
 - 前 `16` 字节对应 `disk_id`
@@ -244,7 +244,7 @@ gateway 当前实现策略为：
 - storer 注册时上传的是 `auth_verifier`，不是原始 claim code
 - gateway 不保存原始 claim code，只保存 route 侧认证材料
 
-当前 challenge token 的内部编码口径为：
+当前 challenge token 的内部编码约定为：
 
 - version
 - `connection_id`
@@ -255,16 +255,16 @@ gateway 当前实现策略为：
 
 也就是说，token 当前同时绑定 connection、目标盘、随机盐和过期时间。这个结构属于 gateway 实现细节，不在 `docs/protocols/network` 展开。
 
-## `SessionOpen` 当前 server 口径
+## `SessionOpen` 当前 server 约定
 
-当前 server 文档对 `SessionOpen` 收口如下：
+当前 server 文档对 `SessionOpen` 规定如下：
 
 - network 协议层只定义 `auth_id -> session_id`
 - gateway 成功时返回 `OK + session_id`
 - 当前 gateway 成功响应不额外携带业务负载
 - metadata 一律走后续 `SessionDescribe`
 
-失败面当前收口为：
+失败面当前规定为：
 
 - `docs/protocols/network` 不定义统一 open-failure 业务语义
 - 当前项目把 open 失败视为 server 自己的 reject / failure
@@ -274,9 +274,9 @@ gateway 当前实现策略为：
 - open reject 不消费 `auth_id`
 - 被 reject 的 `auth_id` 继续保留，直到后续 open 成功、授权过期、connection 关闭或 route 被撤销
 
-也就是说，open 失败的具体业务含义属于 server 实现口径，不再写进 network 正式协议。
+也就是说，open 失败的具体业务含义属于 server 实现约定，不再写进 network 协议。
 
-## gateway-storer route 口径
+## gateway-storer route 约定
 
 当前 gateway 程序对外 route 逻辑固定为：
 
@@ -298,13 +298,13 @@ TCP
   -> SessionOpen / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice
 ```
 
-当前 `role=whole` 的固定路由口径为：
+当前 `role=whole` 的固定路由约定为：
 
 - 不走外部 storer 网络边
 - 内嵌 gateway 通过本地 backend / export 固定路由到自己
-- client 看到的仍是完整 client-gateway 协议
+- client 看到的仍是 client-gateway 协议
 
-## 当前数据面转发口径
+## 当前数据面转发约定
 
 当前 gateway 的数据面职责固定为：
 
@@ -325,7 +325,7 @@ TCP
 - `SessionDataChangedNotice`
 - `SessionCloseNotice`
 
-当前明确不做：
+当前不做：
 
 - 缓存盘数据
 - 为共享数据面改写第二套成功/失败业务语义
@@ -334,15 +334,15 @@ TCP
 - 缓存 metadata snapshot
 - 按 backend 做 fanout 决策
 
-## 当前连接层发送优先级口径
+## 当前连接层发送优先级约定
 
-当前 server 侧的连接层发送调度已经统一收成“双队列 + 控制闸口”模型：
+当前 server 侧的连接层发送调度已经统一收成“双队列 + 控制帧优先”模型：
 
 - `transport.Runtime` 与 `gateway -> storer` RPC writer 当前统一使用 `PriorityWriter`
 - 当前正在发送的 frame 不打断；writer 只在下一帧选择时先取 `urgent`，再取 `normal`
 - 这条规则只改变本地排队顺序，不改变 transport frame 颗粒或业务 payload 语义
 
-当前 server 侧控制帧发送口径固定为：
+当前 server 侧控制帧发送约定固定为：
 
 - handler 产生的控制 response 统一经 `transport.Runtime.WriteResponsePayload(...)` 写回，由 transport 层自动判定是否进入 `urgent`
 - `client-gateway` 边上的 `AuthStart`、`AuthFinish`、`SessionOpen`、`SessionDescribe`、`ConnHeartbeat` response，以及 `SessionCloseNotice`，当前都按 `urgent control` 发送
@@ -350,23 +350,23 @@ TCP
 - `gateway -> storer` 主动发起的 `StorerRegister`、`SessionOpen`、`SessionDescribe`、`LinkHeartbeat` request，当前也走 `urgent control`
 - `ReadAt`、`WriteAt`、`SessionDataChangedNotice` 继续走普通发送序列
 
-当前异步 notice / 转发链的口径固定为：
+当前异步 notice / 转发链的约定固定为：
 
 - `gateway -> client` 的 `SessionCloseNotice` 走 `urgent control`，`SessionDataChangedNotice` 走普通发送
 - `whole -> client` 的 `SessionCloseNotice` 走 `urgent control`，`SessionDataChangedNotice` 走普通发送
 - `storer -> gateway` 的 `SessionCloseNotice` 走 `urgent control`，`SessionDataChangedNotice` 走普通发送
 - `storer -> gateway -> client` 转发链上，控制 response 会在两跳都保持 `urgent control`；`ReadAt / WriteAt` response 仍保持普通发送
 
-异步 notice 的输出准入不等待物理 frame 完成：普通 data-changed notice 或 urgent close notice 在对应输出预算耗尽时立即触发目标连接收束。普通数据 response 和主动 RPC 仍可等待队列容量；任何 frame 一旦开始物理发送都必须完整发送。
+异步 notice 的输出准入不等待物理 frame 完成：普通 data-changed notice 或 urgent close notice 在对应输出预算耗尽时立即结束目标连接。普通数据 response 和主动 RPC 仍可等待队列容量；任何 frame 一旦开始物理发送，都必须整帧发送完成。
 
-这一轮明确不做：
+这一轮不做：
 
 - heartbeat 合并、覆盖发送或单槽位去重
 - 为极差网络保活
 
 若链路已经慢到单个 `64 KiB` frame 的发送都能逼近 watchdog 窗口，则当前项目直接视为这条链路不适合继续承载网盘服务。
 
-## `data changed` 当前口径
+## `data changed` 当前约定
 
 当前共享盘的 `data changed` 路径固定为：
 
@@ -424,7 +424,7 @@ gateway 对 `ConnHeartbeat` 返回控制 response，并按 `urgent control` 发�
 
 ### 进程级退出提示
 
-当前 `role=storer` 在 hello / register bootstrap fatal 时，顶层日志口径固定为：
+当前 `role=storer` 在 hello / register bootstrap fatal 时，顶层日志约定固定为：
 
 - 疑似不是正常的 gateway，进程已退出
 
@@ -434,7 +434,7 @@ gateway 对 `ConnHeartbeat` 返回控制 response，并按 `urgent control` 发�
 
 当前 gateway 对 client connection 的 `ConnHeartbeat` watchdog 阈值为 `10s`。
 
-## storage I/O 取消边界
+## storage I/O 取消范围
 
 server 的数据流水线通过 `context.Context` 取消未完成请求，但取消能力取决于
 storage backend 是否提供可中断的 I/O 能力：
@@ -442,29 +442,29 @@ storage backend 是否提供可中断的 I/O 能力：
 - `server/internal/storage/file.Backend` 在进入 I/O 前检查 context，并在读写锁等待阶段响应取消。
 - backend 若实现 `ReadAtContext` 或 `WriteAtContext`，则对应操作可以在底层能力允许时响应 context。
 - 普通 `os.File` 只实现 `ReadAt` / `WriteAt`。一旦进入这两个系统调用，Go 没有可移植的强制中断接口；连接关闭或 context 取消不能保证它们立即返回。
-- 普通文件 I/O 返回后，上层仍会检查 context 并丢弃已取消请求的 response。对 write 来说，如果写入已经完整提交，`writeCommittedHook` 仍然执行，不能把“response 被取消”解释成“磁盘写入未发生”。
+- 普通文件 I/O 返回后，上层仍会检查 context 并丢弃已取消请求的 response。对 write 来说，如果写入已经提交完成，`writeCommittedHook` 仍然执行，不能把“response 被取消”解释成“磁盘写入未发生”。
 - 不通过额外 goroutine 包裹普通 `os.File` 来伪造取消能力。这样只能把阻塞 syscall 泄漏到后台，并且无法可靠判断写入是否已经提交。
 
-因此，transport 的取消语义固定为：停止排队、停止生成可回传的 response，并收束连接状态；storage 的提交语义由 backend 返回的实际 I/O 结果决定。
+因此，transport 的取消语义固定为：停止排队、停止生成可回传的 response，并结束连接状态；storage 的提交语义由 backend 返回的实际 I/O 结果决定。
 
 ## route / connection / session 清理
 
-当前 gateway 在 route 失效后的清理口径为：
+当前 gateway 在 route 失效后的清理约定为：
 
 1. 撤销该 route
 2. 撤销该 route 名下未消费 `auth_id`
-3. 收束该 route 名下活跃 session
+3. 结束该 route 名下活跃 session
 4. 对仍在线的 client 发送 `SessionCloseNotice`
 5. 清理本地映射
 
-当前 gateway 在 client 连接失效后的清理口径为：
+当前 gateway 在 client 连接失效后的清理约定为：
 
 1. 断开该 client 连接
-2. 收束该 connection 名下活跃 session
+2. 结束该 connection 名下活跃 session
 3. 对这些 session 所属 route/storer 发 `SessionCloseNotice`
 4. 清理本地映射
 
-当前 storer 在 connection 结束后的口径为：
+当前 storer 在 connection 结束后的约定为：
 
 - 关闭该 connection 名下本地 session
 - 结束本地 route runtime
@@ -477,7 +477,7 @@ storage backend 是否提供可中断的 I/O 能力：
 因此：
 
 - client 不需要知道对端是独立 gateway 还是 `whole`
-- `whole` 对 client 的心跳超时与连接失效，按 gateway 的 client-connection 语义收束，只关闭该条连接和其名下 session，不结束整个进程
+- `whole` 对 client 的心跳超时与连接失效，按 gateway 的 client-connection 语义处理，只关闭该条连接和其名下 session，不结束整个进程
 - `whole` 内部本地导出或 shared backend 失效时，也必须映射成标准 session / connection 失效结果
-- `whole` 内部 metadata 真源与 `data changed` 决策路径，与独立 storer 模式保持同一语义
+- `whole` 内部 metadata 来源与 `data changed` 决策路径，与独立 storer 模式保持同一语义
 - 对 client 的故障表达仍通过已有状态码与 `SessionCloseNotice` 完成

@@ -21,7 +21,7 @@ worker runtime 位于：
 - `send workers`
   - 只执行 `Alive temp -> right.write_at`
 
-当前线程数口径固定如下：
+当前线程数规定如下：
 
 - scheduler worker
   - 固定 1 个
@@ -43,7 +43,7 @@ worker runtime 位于：
 - exec queue 承接 snapshot、drain、materialize、remote load、temp install、temp read、delete
 - send queue 只承接 `FlushTempToRight`
 
-这条拆分的正式口径是：
+这条拆分的约定是：
 
 - `temp_io_parallelism` 只约束 send 路径
 - snapshot / drain / delete / materialize 不再和 send 抢同一条逻辑队列
@@ -104,7 +104,7 @@ worker runtime 位于：
 当前 worker runtime 的逻辑角色固定如下：
 
 - foreground 不再自己做 temp/right 重 I/O
-- send、producer、delete 三条后台责任被明确拆开
+- send、producer、delete 三条后台责任已经拆开
 - `temp_io_parallelism` 已经收成 send-only 语义
 
 当前结构的目标，就是避免把：
@@ -118,7 +118,7 @@ worker runtime 位于：
 
 ## 阻塞链
 
-worker 当前正式口径是“能做就做，不能做就跳过”，而不是原地死等。
+worker 当前约定是“能做就做，不能做就跳过”，而不是原地死等。
 
 具体固定为：
 
@@ -135,16 +135,16 @@ worker 当前正式口径是“能做就做，不能做就跳过”，而不是�
 
 也就是说，worker 自己不应成为新的长期阻塞点。
 
-## 边界
+## 职责范围
 
-worker runtime 的正式边界必须继续收紧：
+worker runtime 的职责范围必须继续收紧：
 
 - scheduler 只做选择和派发
 - executor / send worker 只做执行
 - completion 统一回到 transitions
-- worker 不直接越层散装改 resident / `pre_write` / temp catalog 真状态
+- worker 不直接越层散装改 resident / `pre_write` / temp catalog 状态
 
-相关裁决和执行边界见：
+相关裁决和执行范围见：
 
 - [orchestration.md](./orchestration.md)
 - [execution.md](./execution.md)

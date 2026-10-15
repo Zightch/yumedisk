@@ -151,7 +151,7 @@ catalog / state 层接口由 `CacheRuntimeState` 暴露，主要包括：
 - dirty 数据离开 resident 前的必要落点
 - `spilled_dirty(Alive)` 命中时的临时权威数据源
 
-temp backend 的目录口径固定为：
+temp backend 的目录约定固定为：
 
 - `file` backend 文件名是 `block-<block_index>.temp`
 - 建议根目录是 `<system temp>/yumedisk-network-media/<server_address>/<remote_disk_id>/`
@@ -186,7 +186,7 @@ temp backend 的目录口径固定为：
   - 只要 temp 仍是 `Alive`
   - 前台读 miss / 写 miss 仍可继续命中 temp
 
-当前明确不构成新的前台阻塞的点：
+当前不构成新的前台阻塞的点：
 
 - `DeadPendingDelete`
   - 已经释放 slot
@@ -195,9 +195,9 @@ temp backend 的目录口径固定为：
   - 不参与 `temp_io_parallelism`
   - 不是新的前台背压理由
 
-## 边界
+## 职责范围
 
-temp 的正式边界应保持如下：
+temp 的职责范围应保持如下：
 
 - backend 只做 `write/read/delete`
 - catalog 才持有 lifecycle 和 reader/install 语义

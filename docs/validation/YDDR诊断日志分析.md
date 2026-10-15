@@ -1,8 +1,8 @@
 # YDDR 诊断日志分析
 
-本文面向维护人员，定义 YDDR session 的完整性检查、事件解释、wait/sync 聚合、开销基线和故障分析顺序。普通用户只需按 [tauri-client 诊断日志](../projects/tauri-client/diagnostics.md) 开始、复现、关闭并发送整个目录，不需要执行本文命令。
+本文面向维护人员，定义 YDDR session 的一致性检查、事件解释、wait/sync 聚合、开销基线和故障分析顺序。普通用户只需按 [tauri-client 诊断日志](../projects/tauri-client/diagnostics.md) 开始、复现、关闭并发送整个目录，不需要执行本文命令。
 
-## 1. 分层与线程边界
+## 1. 分层与线程划分
 
 YDDR 固定分为三层：
 
@@ -23,19 +23,19 @@ ProcessObserver
   -> 资源、模块与 recorder 自观测
 ```
 
-业务线程上的 Rust 入口只做 generation 闸口、固定字段编码和非阻塞入队；原生 hook 只做 TLS/原子状态、必要的 pending correlation、可选栈采集和 native ring 入队。日志文件 I/O、字典去重和 summary 生成不在业务线程执行。ring、host recorder 或 session 容量不足时累计 dropped 状态，不把诊断失败返回成业务 I/O 失败。
+业务线程上的 Rust 入口只做 generation 校验、固定字段编码和非阻塞入队；原生 hook 只做 TLS/原子状态、必要的 pending correlation、可选栈采集和 native ring 入队。日志文件 I/O、字典去重和 summary 生成不在业务线程执行。ring、host recorder 或 session 容量不足时累计 dropped 状态，不把诊断失败返回成业务 I/O 失败。
 
-## 2. Session 完整性
+## 2. Session 一致性
 
 分析前先检查：
 
 1. `manifest.json` 能解析，session ID、generation、schema 和所有事件文件一致。
-2. `manifest.state` 为 `complete`，并存在内容正确的 `complete.marker`。
+2. `manifest.state` 为 `complete`，并存在内容有效的 `complete.marker`。
 3. `summary.txt` 与 manifest 最终统计一致。
 4. `events-*.bin` 和 `dictionary.bin` 没有 checksum 错误或截断尾。
 5. provider 最终状态为 stopped，`normal_dropped_full`、`critical_dropped_full`、`incident_dropped_full`、`dropped_capacity`、`incident_dropped_capacity`、`dropped_collector_failed` 和字典容量状态均已读取。
 
-缺少 `complete.marker`、manifest 仍为 `recording` 或尾部截断不代表目录无价值。读取器会保留已经完整写出的 chunk；分析结论必须明确标注 session incomplete，并避免把缺失的最终事件解释成“程序没有执行”。
+缺少 `complete.marker`、manifest 仍为 `recording` 或尾部截断不代表目录无价值。读取器会保留已经写出的 chunk；分析结论必须标注 session incomplete，并避免把缺失的最终事件解释成“程序没有执行”。
 
 ## 3. 事件与关联
 
@@ -63,16 +63,16 @@ pending/completion 必须成对理解：pending 表示提交已被系统接受�
 - `GetOverlappedResult`、`GetQueuedCompletionStatus/Ex` 只聚合正常 completion，失败 completion 始终保留明细；
 - 成功的 `PostQueuedCompletionStatus` 进入聚合，失败提交始终保留明细；
 - `ReadFile/WriteFile`、Ex 变体和 `NtReadFile/NtWriteFile` 的正常成功、pending 和普通快速返回可聚合；终态失败、慢调用、显式要求保留和 incident 窗口事件仍保留明细；
-- 达到两秒慢调用阈值的成功同步 `ReadFile/NtReadFile` 才检查句柄类型；char/pipe 读取标记 `EXPECTED`，不因正常等待输入启动 incident。普通快速磁盘读取不会额外调用 `GetFileType`，真实读取失败仍按错误处理；
+- 达到两秒慢调用阈值的成功同步 `ReadFile/NtReadFile` 才检查句柄类型；char/pipe 读取标记 `EXPECTED`，不因正常等待输入启动 incident。普通快速磁盘读取不会额外调用 `GetFileType`，读取失败仍按错误处理；
 - AFD poll 同步返回成功但仍投递 IOCP completion 时也会建立 correlation，不会形成两条孤立明细；
-- 上述正常范围之外的终态失败、native status、250 ms 以上长尾、显式栈事件和 incident 窗口内事件一律保留完整明细；
-- YumeDisk 数据命令按命令号建立独立固定桶，避免不同 slot/ack/submit/cancel 路径在同一 API 桶中混为一体；heartbeat `6`、未知命令和真实终态失败不进入数据命令聚合；
-- `CancelIo`、`CancelIoEx` 和 `NtCancelIoFileEx` 会先关联 pending operation；只有已明确
+- 上述正常范围之外的终态失败、native status、250 ms 以上长尾、显式栈事件和 incident 窗口内事件一律保留明细；
+- YumeDisk 数据命令按命令号建立独立固定桶，避免不同 slot/ack/submit/cancel 路径在同一 API 桶中混为一体；heartbeat `6`、未知命令和终态失败不进入数据命令聚合；
+- `CancelIo`、`CancelIoEx` 和 `NtCancelIoFileEx` 会先关联 pending operation；只有已
   请求取消且后续 completion 返回 `STATUS_CANCELLED` 或 `ERROR_OPERATION_ABORTED` 时才标记
-  `EXPECTED`。已关联的 Mio `IOCTL_AFD_POLL` 取消 completion 也固定视为 readiness 正常收束，
-  因为取消请求可能跨越诊断 session 边界；其他未关联取消状态仍按真实失败保留；
-- incident 起始、终态失败和慢调用始终保留完整明细与栈。每个 incident 的前 1024 条
-  普通窗口事件保留完整明细，之后每 1024 条保留一条事故采样；其余高频正常事件回到
+  `EXPECTED`。已关联的 Mio `IOCTL_AFD_POLL` 取消 completion 也固定视为 readiness 正常完成，
+  因为取消请求可能跨越诊断 session 分界；其他未关联取消状态仍按失败保留；
+- incident 起始、终态失败和慢调用始终保留明细与栈。每个 incident 的前 1024 条
+  普通窗口事件保留明细，之后每 1024 条保留一条事故采样；其余高频正常事件回到
   普通聚合/记录路径，可继续按 QPC 窗口关联，但不消耗 incident reserve；
 - 聚合锁只使用 `TryAcquireSRWLockExclusive`；业务 hook 竞争失败时进入同桶固定原子旁路计数，不等待聚合器，也不放大全量日志；
 - 每个 API/结果类别/设备命令类别的第 1 次及后续每 1024 次保留一条带 `SAMPLED` flag 的明细；
@@ -92,11 +92,11 @@ pending/completion 必须成对理解：pending 表示提交已被系统接受�
 | `device_command` / `DEVICE_COMMAND` | 数据命令聚合桶保留对应命令号和 flag；非设备命令聚合不设置该 flag |
 | `thread_id` | 固定为 0，表示跨线程汇总 |
 
-`SAMPLED` 明细已经包含在对应聚合的 `object` 计数中，统计总量时不能重复相加。异常退出最多可能失去最后一个尚未周期 flush 的聚合窗口；此时 session 本身也会明确为 incomplete，已写出的样本、长尾、错误和事故事件仍可使用。
+`SAMPLED` 明细已经包含在对应聚合的 `object` 计数中，统计总量时不能重复相加。异常退出最多可能失去最后一个尚未周期 flush 的聚合窗口；此时 session 本身也会标记为 incomplete，已写出的样本、长尾、错误和事故事件仍可使用。
 
 ### 4.1 事件容量分区
 
-默认 512 MiB session 事件空间按唯一闸口分为三段：normal 区、16 MiB incident reserve 和 2 MiB finalization reserve。normal 与普通 critical 共用 normal 区；只有 envelope 中 `incident_id != 0` 的事故边界、窗口事件、snapshot、summary 及其栈字典进入独立 incident 通道。session-final snapshot、coverage 最终收束、停止状态和 complete 所需事件只使用 finalization reserve。
+默认 512 MiB session 事件空间按固定划分分为三段：normal 区、16 MiB incident reserve 和 2 MiB finalization reserve。normal 与普通 critical 共用 normal 区；只有 envelope 中 `incident_id != 0` 的事故起止、窗口事件、snapshot、summary 及其栈字典进入独立 incident 通道。session-final snapshot、coverage 最终完成、停止状态和 complete 所需事件只使用 finalization reserve。
 
 普通区耗尽时，manifest/summary 中 `event_capacity_reached=true`，并保留 `event_capacity_reached` core marker；后续非事故事件计入 `dropped_capacity`，但晚发生事故仍可写入。incident reserve 耗尽时，`incident_capacity_reached=true`，并保留 `incident_capacity_reached` core marker；拒绝量进入 `incident_dropped_capacity`，finalization reserve 仍可完成 session。`incident_enqueued`、`incident_dropped_full` 和 `incident_max_depth` 用于判断事故专用通道是否发生瞬时反压。
 
@@ -112,7 +112,7 @@ cargo run --manifest-path windows/yddr/Cargo.toml --example session-inspect -- <
 cargo run --manifest-path windows/yddr/Cargo.toml --example session-inspect -- <session-directory> --winapi-details
 ```
 
-第一条输出摘要；只有 coverage 存在 unknown/failed 或需要审计明确排除项时才使用第二条。需要定位日志洪水、聚合缺口、某一 API 的 stored/represented 比例或按 YumeDisk 命令区分设备调用时使用第三条；其 `winapi_volume` 同时输出 `command_present` 与 `device_command`，避免正常分析被逐 API 数据淹没。
+第一条输出摘要；只有 coverage 存在 unknown/failed 或需要审计排除项时才使用第二条。需要定位日志洪水、聚合缺口、某一 API 的 stored/represented 比例或按 YumeDisk 命令区分设备调用时使用第三条；其 `winapi_volume` 同时输出 `command_present` 与 `device_command`，避免正常分析被逐 API 数据淹没。
 
 工具会只读输出：
 
@@ -123,13 +123,13 @@ cargo run --manifest-path windows/yddr/Cargo.toml --example session-inspect -- <
 - 模块 identity、raw stack 到 module/RVA 的映射率及符号化问题；
 - import/dynamic WinAPI coverage 的 hooked/excluded/unknown/failed 分类。
 
-解析工具不修改 session。若需要其他统计，应在 `windows/yddr/examples/session-inspect.rs` 或正式 store API 上增加只读解码，不使用脚本猜测二进制布局。
+解析工具不修改 session。若需要其他统计，应在 `windows/yddr/examples/session-inspect.rs` 或 store API 上增加只读解码，不使用脚本猜测二进制布局。
 
 ## 6. 故障分析顺序
 
 统一按以下顺序分析，避免先从单条错误跳到结论：
 
-1. **完整性**：确认 complete/incomplete、truncated、capacity 和 dropped；先界定证据缺口。
+1. **一致性**：确认 complete/incomplete、truncated、capacity 和 dropped；先界定证据缺口。
 2. **覆盖率**：检查当前产品模块的 WinAPI coverage；存在 unknown/failed 时先确认目标调用是否根本未被观测。
 3. **事故窗口**：按 incident ID 找触发、开始/结束 snapshot 和 `IncidentSummary`，确认多层错误是否属于同一事故。
 4. **系统调用链**：按 thread、operation/correlation 和 QPC 还原提交、pending、readiness/wait、completion、错误返回和 close。
@@ -149,17 +149,17 @@ cargo build --manifest-path windows/yddr/Cargo.toml --example overhead-probe --r
 .\windows\yddr\target\release\examples\overhead-probe.exe enabled  <yddr-winapi.dll> 16384
 ```
 
-两种模式都加载同一 DLL并安装同一 manager；disabled 不执行 start，enabled 才启动 provider 和 session。每次运行使用独立进程，至少交替重复 5 轮并比较中位数和范围，不能拿单次冷启动结果作结论。disabled 必须满足 `recorder_present=false`、`session_present=false`、`events=0`、所有 dropped 为 0；enabled 必须生成一个完整 session、payload 结果不变且所有队列错误可见。
+两种模式都加载同一 DLL并安装同一 manager；disabled 不执行 start，enabled 才启动 provider 和 session。每次运行使用独立进程，至少交替重复 5 轮并比较中位数和范围，不能拿单次冷启动结果作结论。disabled 必须满足 `recorder_present=false`、`session_present=false`、`events=0`、所有 dropped 为 0；enabled 必须生成一个带 `complete.marker` 的 session、payload 结果不变且所有队列错误可见。
 
-该 probe 是 4 KiB 高频系统调用微基准，用于放大 observer 固定成本，不等同于 64 KiB 网络帧、12 Mbps 公网或真实文件资源管理器负载。发布验收还必须在 `vm_win11` 和目标用户机执行真实 start/stop、挂盘和读写场景。
+该 probe 是 4 KiB 高频系统调用微基准，用于放大 observer 固定成本，不等同于 64 KiB 网络帧、12 Mbps 公网或实际文件资源管理器负载。发布验收还必须在 `vm_win11` 和目标用户机执行 start/stop、挂盘和读写场景。
 
 ## 8. 用户机回传检查
 
 收到用户目录后至少保留：
 
-- 完整 session 文件夹；
+- 整个 session 文件夹；
 - `tauri-client.exe` SHA-256、文件大小和版本来源；
 - 复现的大致本地时间、是否看到 Windows 盘消失、Tauri 显示状态以及用户点击关闭日志是否成功；
-- 若没有掉盘，也要保留一次正常关闭的 session，用于确认 coverage、栈、资源、关联和停止收束是否到位。
+- 若没有掉盘，也要保留一次正常关闭的 session，用于确认 coverage、栈、资源、关联和停止完成是否到位。
 
-日志不包含业务 payload 和认证材料，但仍按内部诊断材料保存。对外共享前遵守 [tauri-client 诊断日志](../projects/tauri-client/diagnostics.md) 的隐私边界。
+日志不包含业务 payload 和认证材料，但仍按内部诊断材料保存。对外共享前遵守 [tauri-client 诊断日志](../projects/tauri-client/diagnostics.md) 的隐私范围。

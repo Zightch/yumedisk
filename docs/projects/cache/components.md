@@ -42,7 +42,7 @@ BackendRust
 
 ## 阅读顺序
 
-建议按下面顺序阅读正式文档：
+建议按下面顺序阅读文档：
 
 1. [README.md](./README.md)
 2. [usage-model.md](./usage-model.md)
@@ -53,11 +53,11 @@ BackendRust
 7. [runtime-constraints.md](./runtime-constraints.md)
 8. [perf.md](./perf.md)
 
-## 目录边界
+## 目录职责范围
 
-这版正式文档把原先跨组件的“行为模型 / 阻塞模型”总述页拆回组件自身。
+这版文档把原先跨组件的“行为模型 / 阻塞模型”总述页拆回组件自身。
 
-现在的固定口径是：
+现在的固定约定是：
 
 - touched 只讲块映射，不讲热点、dirty、temp
 - resident 只讲 `2Q`、load、dirty、pending patch 和 admission
@@ -65,7 +65,7 @@ BackendRust
 - temp 只讲 backend、catalog、lifecycle、reader / install / send / delete 语义
 - state 只讲状态聚合和协调谓词
 - orchestration 只讲裁决、排队、等待、重判和 transition 提交
-- execution 只讲同步重 I/O 的统一执行边界
+- execution 只讲同步重 I/O 的统一执行入口
 - worker 只讲调度、队列和后台执行角色
 
-后续如果代码继续演进，也应该优先往这些稳定归属里补，而不是再长出新的总述页。
+后续如果代码继续演进，也应该优先往这些固定归属里补，而不是再长出新的总述页。

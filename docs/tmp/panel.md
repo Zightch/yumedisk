@@ -6,9 +6,9 @@
 
 - 用户 / 管理员登录
 - 基于数据库的用户信息、控制面配置、runner、任务、审计管理
-- 浏览器到 `tauri-client` 的“一键导入网络盘”闭环
+- 浏览器到 `tauri-client` 的“一键导入网络盘”链路
 
-当前方案明确把 `panel` 定位为控制面，不替代现有：
+当前方案把 `panel` 定位为控制面，不替代现有：
 
 - `gateway`
 - `storer`
@@ -32,7 +32,7 @@
 - 磁盘控制面记录与配置
 - runner 注册、配置、分配和健康状态
 - 用户创建磁盘后的后台任务编排
-- runner 执行结果收束
+- runner 执行结果汇总
 - 浏览器导入令牌的签发与校验
 - 审计日志
 
@@ -44,7 +44,7 @@
 - 直接承接 `ReadAt / WriteAt` 数据面
 - 把数据库当作磁盘介质或块存储后端
 - 替代 `tauri-client` 的本地 `DiskRuntime`
-- 替代 `gateway` 的 `auth/session/route` 真源
+- 替代 `gateway` 的 `auth/session/route` 来源
 - 把网络盘导入流程硬塞进当前的 draft 状态机
 
 ## 2. 总体结构
@@ -109,7 +109,7 @@ tauri-client
 硬约束：
 
 - runner 只能由 `admin` 配置
-- user 不能直接决定 runner 的真实安装、启动和系统级配置
+- user 不能直接决定 runner 的安装、启动和系统级配置
 
 ## 4. `runner` 的定位
 
@@ -135,7 +135,7 @@ tauri-client
 
 首版不要让 runner 承接任意脚本执行，否则控制面会过早变成远程执行平台。
 
-这里的职责边界要收紧：
+这里的职责范围要收紧：
 
 - 磁盘介质仍然属于 `storer`
 - `runner` 只是 `storer` 的配置、拉起和监控代理
@@ -163,7 +163,7 @@ tauri-client
 - 失败后需要重试和审计
 - 控制面需要有可追踪的状态机
 
-补充边界：
+补充约束：
 
 - `panel` 数据库里保存的是“谁拥有这块盘、它应该落到哪个 runner、它应该使用什么配置”
 - 真正的磁盘介质仍然由 `storer` 持有和打开
@@ -171,7 +171,7 @@ tauri-client
 
 ## 6. 磁盘与导出信息
 
-当前 server 口径里，网络盘的核心导入信息仍然是：
+按当前 server 的约定，网络盘的核心导入信息仍然是：
 
 - `server_addr`
 - `claim_code`
@@ -179,7 +179,7 @@ tauri-client
 其中：
 
 - `claim_code` 前 `16` 字符可导出 `disk_id`
-- 真实容量、只读属性、`backend_id` 仍以 `SessionDescribe` 为准
+- 实际容量、只读属性、`backend_id` 仍以 `SessionDescribe` 为准
 
 因此 `panel` 对磁盘的控制面记录，至少要能持有：
 
@@ -209,7 +209,7 @@ tauri-client
 - 任务与审计
 - 导入令牌
 
-不承接磁盘块数据或真实介质内容。
+不承接磁盘块数据或介质内容。
 
 ### 7.1 `users`
 
@@ -325,7 +325,7 @@ tauri-client
 
 ## 9. 浏览器一键导入
 
-## 9.1 目标口径
+## 9.1 目标约定
 
 浏览器导入是单独流程，不和当前网络盘 draft 混在一起。
 
@@ -366,7 +366,7 @@ tauri-client
 
 ## 9.3 回调方式
 
-当前口径改为走系统自定义协议 `yumedisk://`，不再走本地 `localhost` 回调。
+当前改为走系统自定义协议 `yumedisk://`，不再走本地 `localhost` 回调。
 
 建议形态：
 
@@ -382,7 +382,7 @@ panel/web
 
 - 不占用本地网络端口，没有端口冲突和防火墙语义
 - 冷启动时可以直接由系统拉起 `tauri-client`
-- 浏览器导入入口更接近正式产品形态
+- 浏览器导入入口更接近产品形态
 - 协议层只承接一个自包含入口链接，客户端不需要预先知道 panel API 路由规则
 - 入口链接里仍然不暴露 `claim_code`
 
@@ -412,7 +412,7 @@ panel/web
 
 `yumedisk://` 协议采用常驻注册表方案，而不是运行时临时注册。
 
-职责边界建议固定为：
+职责范围建议固定为：
 
 - 安装器负责写入协议注册表项
 - 卸载器负责回收协议注册表项
@@ -426,7 +426,7 @@ panel/web
 tauri-client.exe "%1"
 ```
 
-这样可以让系统在浏览器打开 `yumedisk://...` 时，把完整 URI 作为启动参数传给客户端。
+这样可以让系统在浏览器打开 `yumedisk://...` 时，把整个 URI 作为启动参数传给客户端。
 
 ### 9.3.2 冷启动与热启动
 
@@ -442,7 +442,7 @@ tauri-client.exe "%1"
   - 第二个进程负责把 URI 转交给已运行实例，然后退出
   - 已运行实例继续沿用当前唤醒主窗口逻辑，并消费 URI
 
-这里要明确一点：
+需要注意：
 
 - 协议常驻注册并不意味着已运行实例会原地收到浏览器调用
 - 热启动场景仍然需要一条“第二进程 -> 第一进程”的 payload handoff 通道
@@ -453,7 +453,7 @@ tauri-client.exe "%1"
 
 这类失败不由 `tauri-client` 在本机兜底，因为应用本身并未被成功拉起。
 
-因此控制面口径建议收成：
+因此控制面约定建议固定为：
 
 - `panel/web` 发起导入时默认走协议
 - 如果浏览器侧发现协议打开失败，应提示用户检查客户端是否已安装
@@ -480,7 +480,7 @@ tauri-client.exe "%1"
 
 - `entry` 必须是一次性导入入口链接，且内部自带 token
 - 客户端必须先做 `entry` 格式校验和规范化
-- 正式环境建议只接受 `https` 入口链接；本地测试可临时接受 `http://127.0.0.1:...`
+- 生产环境建议只接受 `https` 入口链接；本地测试可临时接受 `http://127.0.0.1:...`
 - `30s` 内未完成导入，或过期后再次导入，请求必须失败并要求用户重新发起
 - token 一旦被消费，系统中就不再保留其映射
 - 过期与已消费在接口语义上统一视为“当前系统中不存在该 token 映射”，统一返回 `404`
@@ -525,7 +525,7 @@ idle
 3. 浏览器打开 `yumedisk://import-network-disk?entry=https%3A%2F%2Fpanel.example.com%2Fapi%2Fbrowser-import%2Fentry%3Ftoken%3D...`
 4. `tauri-client` 在冷启动或热启动 handoff 后收到 `entry`
 5. `tauri-client` 对 `entry` 发起预览请求，拿到 `server_addr + claim_code + display_name + consume_url`
-6. `tauri-client` 依据预览结果，真实执行：
+6. `tauri-client` 依据预览结果，实际执行：
    - connect
    - auth
    - session open
@@ -546,7 +546,7 @@ idle
 - 不写入本地列表
 - token 保持未消费，直到过期或被显式撤销
 
-## 9.7 对话框展示口径
+## 9.7 对话框展示约定
 
 浏览器导入确认对话框只展示单盘信息，至少包含：
 
@@ -563,13 +563,13 @@ idle
   - `server_addr`
   - `claim_code`
   - `consume_url`
-- 来自真实 `SessionDescribe`
+- 来自实际 `SessionDescribe`
   - `capacity_bytes`
   - `read_only`
   - `remote_disk_id`
   - `remote_backend_id`
 
-也就是说，展示前必须经过真实网络校验，不能只信浏览器传来的展示数据。
+也就是说，展示前必须经过实际网络校验，不能只信浏览器传来的展示数据。
 
 ## 9.8 与当前 `tauri-client` 的关系
 
@@ -621,7 +621,7 @@ idle
 - 协议触发只进入“待确认”，不能直接把盘加进本地列表
 - token 必须短期有效、可撤销、可消费
 - `entry` 链接必须经过客户端校验与规范化，避免把任意畸形地址直接带入 HTTP 请求
-- 确认前必须走真实 `gateway auth + SessionDescribe`
+- 确认前必须走一遍 `gateway auth + SessionDescribe`
 - 确认时必须再次做唯一性检查
 
 ## 12. MVP 范围
@@ -652,7 +652,7 @@ idle
 - 一个面向分布机的 runner 编排中心
 - 一个面向 `tauri-client` 的导入入口提供者
 
-浏览器一键导入这条链，当前应明确收成：
+浏览器一键导入这条链，当前应固定为：
 
 - 单盘
 - 单独流程
@@ -661,4 +661,4 @@ idle
 - 用户确认后直接入列表
 - 不进入 draft
 
-这是目前最干净、最容易落地，也最不容易把现有 `tauri-client` 网络状态机搅乱的方案。
+这是目前最干净、最容易实现，也最不容易把现有 `tauri-client` 网络状态机搅乱的方案。

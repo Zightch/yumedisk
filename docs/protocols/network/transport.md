@@ -63,7 +63,7 @@ TCP
 
 body 最大 `65536` 字节。
 
-### Hello 消息体边界
+### Hello 消息体范围
 
 `Hello` request body 和成功 response body 当前固定为空。非空 body 属于 bootstrap 失败；TLS 模式由连接入口在 Hello 之前决定，不通过 capability 协商。
 
@@ -75,7 +75,7 @@ body 最大 `65536` 字节。
 | `1` | 协议版本不匹配 |
 | `2` | bootstrap 请求非法 |
 
-### Bootstrap 错误边界
+### Bootstrap 错误处理
 
 以下错误不进入 transport：
 
@@ -162,7 +162,7 @@ transport 必须支持一条连接上的全双工并发收发：
 - 实现至少区分 `urgent control` 与 `normal` 两类本地出站序列
 - 若 `urgent control` 非空，则下一帧先发 `urgent control`，否则发 `normal`
 - 这条规则只改变本地发送顺序，不改变 frame 划分、长度编码或业务 header/body
-- 哪些业务帧被上层定义为 `urgent control`，由各边界业务协议文档单独规定，不在本页枚举具体 op
+- 哪些业务帧被上层定义为 `urgent control`，由各接口的业务协议文档单独规定，不在本页枚举具体 op
 - 未被上层定义为控制帧的业务帧不进入 `urgent control`
 - 这条要求同时适用于主动发起的控制请求和接受侧生成的控制响应
 - 若网络已经慢到单个 `64 KiB` frame 会长时间占住发送窗口，`urgent control` 也不负责拯救该链路；实现可以直接判定这条 connection 不适合继续服务

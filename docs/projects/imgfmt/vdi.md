@@ -2,7 +2,7 @@
 
 ## 1. 定位
 
-`VDI` 是 `imgfmt` 第一批正式落地的真实镜像格式之一。
+`VDI` 是 `imgfmt` 第一批已经实现的镜像格式之一。
 
 当前 `imgfmt` 对 `VDI` 的定位固定为：
 
@@ -12,12 +12,12 @@
 - 通过统一 `img_file_open(...)` 进入
 - 由 `imgfmt` 自己负责格式识别、格式加载、格式检查和安全修复
 
-当前可以认为 `VDI` 已进入基本闭环状态：
+当前可以认为 `VDI` 已经走通基本流程：
 
 - `mkfs` 可以新建并格式化 `VDI`
 - `VirtualBox` 可以挂载并写入干净 `VDI`
 - `imgfmt-tests` 可以重新打开并读取 `VDI`
-- `imgfmt` 已具备首批安全修复能力和明确拒绝边界
+- `imgfmt` 已具备首批安全修复能力和拒绝范围
 
 ## 2. 当前范围
 
@@ -25,7 +25,7 @@
 
 - dynamic `VDI`
 - fixed `VDI`
-- 按头部真实 `block size` 读写
+- 按头部实际 `block size` 读写
 - `block_extra == 0`
 - `block_extra != 0`
 - 新文件自动创建和初始化
@@ -34,7 +34,7 @@
 - dynamic 盘 `discard`
 - dynamic 盘 `compact`
 
-当前明确不做：
+当前不做：
 
 - 父盘链
 - 快照链
@@ -78,7 +78,7 @@ pre-header -> header -> block map -> data area
 
 ## 4. 当前能力
 
-当前 `VDI` 已落地的能力包括：
+当前 `VDI` 已经实现的能力包括：
 
 - 打开已有 `VDI`
 - 创建空宿主文件上的新 `VDI`
@@ -92,7 +92,7 @@ pre-header -> header -> block map -> data area
 - discard
 - compact
 
-当前公开使用口径固定为：
+当前公开使用约定固定为：
 
 - 上层统一通过 `img_file_open(...)` 打开
 - `IMG_FORMAT_VDI` 的专项创建参数走 `imgfmt_vdi_file_options`
@@ -100,7 +100,7 @@ pre-header -> header -> block map -> data area
 
 ## 5. 创建默认值
 
-当前 `VDI` 创建时，真正有默认值意义的参数固定为：
+当前 `VDI` 创建时，有默认值意义的参数固定为：
 
 | 参数 | 当前默认值 |
 | --- | --- |
@@ -135,9 +135,9 @@ pre-header -> header -> block map -> data area
   - 在 `offset_bmap + block_map_bytes` 基础上，再按 `1 MiB` 对齐
 - 初始宿主文件大小
   - `dynamic` 初始只扩到 `offset_data`
-  - `fixed` 初始直接扩到完整数据区末尾
+  - `fixed` 初始直接扩到数据区末尾
 
-当前创建约束也要一起明确：
+当前创建约束也要一起说明：
 
 - `disk_size` 必须显式给出，没有默认值
 - `disk_size` 必须按 `512` 字节对齐
@@ -158,7 +158,7 @@ pre-header -> header -> block map -> data area
 
 - `img_file_open(..., IMG_OPEN_FLAG_SAFE_REPAIR, ...)`
 
-当前已明确收口的 safe repair 项包括：
+当前已确定的 safe repair 项包括：
 
 - `IMGFMT_VDI_REPAIR_IMAGE_UUID_IF_ZERO`
 - `IMGFMT_VDI_REPAIR_MODIFY_UUID_IF_ZERO`
@@ -166,7 +166,7 @@ pre-header -> header -> block map -> data area
 - `IMGFMT_VDI_REPAIR_BLOCKS_ALLOCATED`
 - `IMGFMT_VDI_REPAIR_FIXED_BLOCK_MAP`
 
-当前修复口径固定为：
+当前修复约定固定为：
 
 - 只修可安全确定的元数据错误
 - 先检查，再修复，再写回
@@ -182,12 +182,12 @@ pre-header -> header -> block map -> data area
 | base 盘 `link/parent uuid` 非零 | `open` 可成功，自动清空 base linkage |
 | fixed `VDI` 块表非恒等映射 | `open` 可成功，自动重写为恒等块表 |
 
-### 6.2 当前已确认的打开闸口缺口
+### 6.2 当前已确认的打开检查缺口
 
-`IMGFMT_VDI_REPAIR_BLOCKS_ALLOCATED` 这个 repair API 已存在，但当前统一打开路径还有一个前置闸口缺口：
+`IMGFMT_VDI_REPAIR_BLOCKS_ALLOCATED` 这个 repair API 已存在，但当前统一打开路径还有一个前置检查缺口：
 
 - 当前会先经过 `load_block_map -> rebuild_allocation_state`
-- 如果 `blocks_allocated` 与真实块表不一致
+- 如果 `blocks_allocated` 与实际的块表不一致
 - 会在进入 safe repair 之前先失败
 
 因此当前下面这些情形都还不能算“open 即可自动修复”：
@@ -200,20 +200,20 @@ pre-header -> header -> block map -> data area
 这些情形当前应视为：
 
 - 已声明 repair 方向
-- 但统一打开闸口尚未放行到 repair 阶段
+- 但统一打开的检查入口尚未放行到 repair 阶段
 
-### 6.3 当前明确拒绝的高风险坏图
+### 6.3 当前拒绝的高风险坏图
 
 下面这些情形当前应直接拒绝，而不是自动修：
 
 - 块表项越界
 - 多个逻辑块指向同一物理块
-- 宿主文件被截断，已分配块区域不完整
+- 宿主文件被截断，已分配块区域有缺失
 - `offset_bmap` / `offset_data` / `blocks_in_image` 等关键布局字段不自洽
 
-这类错误的共同口径是：
+这类错误的共同判断依据是：
 
-- 当前无法安全推断真实数据意图
+- 当前无法安全推断数据意图
 - 一旦猜修，风险高于直接拒绝
 
 ## 7. 当前验证结论
@@ -232,7 +232,7 @@ pre-header -> header -> block map -> data area
   - `out-of-range-block-entry`
   - `truncated-host`
   - `offset-layout-dirty`
-- `blocks_allocated` 相关样本当前统一表现为打开前闸口失败，而不是 repair 成功
+- `blocks_allocated` 相关样本当前统一表现为打开前检查失败，而不是 repair 成功
 
 当前人工工具侧观察还应固定为：
 
@@ -255,16 +255,16 @@ pre-header -> header -> block map -> data area
 
 ## 8. 当前状态
 
-当前 `VDI` 可以按“基本闭环已达成”理解，但边界也要明确：
+当前 `VDI` 可以按“已经走通基本流程”理解，但适用范围也要说明：
 
 - 基础创建、打开、读写、flush、UUID、discard、compact 已打通
 - dynamic/fixed 两条主路径已打通
-- safe repair 首批能力已落地
-- 高风险坏图拒绝边界已明确
+- safe repair 首批能力已实现
+- 高风险坏图拒绝范围已确定
 
-当前仍未进入“完全收口”的点主要是：
+当前仍未完成的点主要是：
 
-- `blocks_allocated` 相关 safe repair 还存在统一打开闸口缺口
+- `blocks_allocated` 相关 safe repair 还存在统一打开检查缺口
 - 父盘链、快照链、多文件等非当前范围能力仍未接入
 
-在当前范围内，`VDI` 已经可以作为 `imgfmt` 第一批正式格式进入稳定使用和后续增量迭代阶段。
+在当前范围内，`VDI` 已经可以作为 `imgfmt` 第一批格式进入使用和后续增量迭代阶段。

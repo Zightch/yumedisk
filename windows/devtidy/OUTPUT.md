@@ -35,7 +35,7 @@ devtidy purge [--package-root <路径>]
 - `.cat` 必须与当前 `.sys`/`.inf` 哈希一致（最终 sys 定稿后 Inf2Cat，再签 cat）
 - `purge` 在没有包内证书时，会按主题名 `YumeDisk Driver Certificate` 从本机 Root / TrustedPublisher 清理
 
-发行组装口径见 `windows/YumeDiskCert/README.md` 与 `windows/setup/README.md`。
+发行组装说明见 `windows/YumeDiskCert/README.md` 与 `windows/setup/README.md`。
 
 ## 常见日志含义
 

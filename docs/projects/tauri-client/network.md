@@ -3,7 +3,7 @@
 ## 定位
 
 本文档描述 `tauri-client` 当前网络盘实现。协议字段和 wire 语义以
-`docs/protocols/network/` 为准；本文只规定客户端宿主的状态归属、业务入口、并发边界、故障分流和
+`docs/protocols/network/` 为准；本文只规定客户端宿主的状态归属、业务入口、并发约束、故障分流和
 清理顺序。
 
 客户端统一复用 `network_core::NetworkRuntime`。Tauri 不维护第二套 connection pool、物理连接状态机
@@ -38,23 +38,23 @@ ClientState
 
 - endpoint、物理 connection、generation、logical session、wire binding、重连阶段和终态由
   `NetworkRuntime` 持有。
-- `NetworkClientState` 只保存正式 session 句柄、draft、导入预览关联和待恢复意图，不复制物理连接状态机。
+- `NetworkClientState` 只保存已经建立的 session 句柄、draft、导入预览关联和待恢复意图，不复制物理连接状态机。
 - `DiskRuntimeStore` 保存本地盘配置、主状态和 Backend target 绑定，不持有 connection。
 - `BrowserImportPreviewState` 保存确认前的预览队列、领盘码和可恢复的 Auto session。
-- `NetworkMedia` 只在盘已挂载时存在，持有稳定的 `DiskSession`；物理连接切换对它透明。
+- `NetworkMedia` 只在盘已挂载时存在，持有 `DiskSession`；物理连接切换对它透明。
 
 ## 身份与唯一性
 
 - `EndpointKey` 是规范化后的 `server_url`，表示一个服务端 endpoint。
 - `ConnectionGeneration` 是同一 endpoint 每次物理连接的单调递增代次。
-- `LogicalSessionId` 是客户端逻辑盘会话的稳定身份，跨物理重连保持不变。
+- `LogicalSessionId` 是客户端逻辑盘会话的身份，跨物理重连保持不变。
 - wire session ID 只在一个 generation 内有效，不能作为逻辑盘身份。
 - `local_disk_id` 是本地盘卡片和 `DiskRuntime` 的身份。
 - `(server_url, remote_disk_id)` 是远端盘唯一键。
 - `(server_url, remote_backend_id)` 是同一服务端上的后端存储唯一键。
 
-客户端只接受带明确 scheme 和端口的 `zydn://`、`zydns://` URL。path、query、fragment、userinfo、缺失
-host 或端口在共享 `ServerUrl` 解析边界拒绝。重复检查集中在 `network/uniqueness.rs`，远端 backend ID
+客户端只接受带 scheme 和端口的 `zydn://`、`zydns://` URL。path、query、fragment、userinfo、缺失
+host 或端口在共享 `ServerUrl` 解析阶段拒绝。重复检查集中在 `network/uniqueness.rs`，远端 backend ID
 只来自成功的 `SessionDescribe`。
 
 ## 磁盘主状态与连接中
@@ -75,15 +75,15 @@ host 或端口在共享 `ServerUrl` 解析边界拒绝。重复检查集中在 `
 
 连接中只来自该盘自己的 matrix session phase 或 pending recovery intent，不从同 endpoint 其他盘推导。
 
-## NetworkRuntime 边界
+## NetworkRuntime 职责范围
 
 ### endpoint 获取
 
 同一 `EndpointKey` 的首次 connect 只有一个推进者，其余调用等待该结果；不同 endpoint 可以并行连接。
-endpoint acquire 使用 RAII lease，connect/auth/open 进行期间不能被空闲回收。没有正式 session、draft、预览、
+endpoint acquire 使用 RAII lease，connect/auth/open 进行期间不能被空闲回收。没有已建立的 session、draft、预览、
 待打开 session 或 active acquire 时，宿主可以回收 endpoint。
 
-正式网络盘、草稿项和浏览器导入预览都使用 `ReconnectPolicy::Auto`。测试连接只使用
+已经保存的网络盘、草稿项和浏览器导入预览都使用 `ReconnectPolicy::Auto`。测试连接只使用
 acquire/release 做 endpoint 级连接检查，不创建逻辑盘 session。草稿添加和导入预览创建并保存自己的 Auto
 session；确认时优先复用这个 session，只有它已经关闭或进入 terminal 才用保存的领盘码重建一次新的 Auto
 session。前台等待只观察调用时的当前连接恢复轮次，不会跨后续轮次无限等待。
@@ -118,13 +118,13 @@ endpoint offline
 ```
 
 断线期间 `NetworkMedia`、Backend target、Windows 盘符和未完成读写保持。`ReadAt`/`WriteAt` 在 availability
-gate 等待，不取消、不伪造成功、不由 Tauri 重建 target。协议拒绝、认证失败、metadata 不匹配和明确 session
+gate 等待，不取消、不伪造成功、不由 Tauri 重建 target。协议拒绝、认证失败、metadata 不匹配和 session
 终止进入逻辑 session 终态，由事件 reconcile 唯一清理对应盘。
 
 gateway 下发 `SessionCloseNotice(RouteLost)` 时，只把该 wire binding 对应的 logical session 置为
 `WaitingConnection`，并在当前物理 connection 上重新执行 auth/open/describe。共享 endpoint 上其他盘的
 binding、generation、挂载和 I/O 不变。只有恢复过程中确认 transport 已断开，才升级为 endpoint 级恢复；
-`GatewayShutdown` 仍直接表达 endpoint 级恢复。明确关闭自动重连的 session 和其他明确终态 notice
+`GatewayShutdown` 仍直接表达 endpoint 级恢复。已关闭自动重连的 session 和其他终态 notice
 不会进入后台 session 恢复。
 
 storer 离线期间，gateway 可能在恢复认证的 `AuthStart` 阶段直接返回 `ErrAuthFailed`。该状态与
@@ -172,20 +172,20 @@ lease，即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一
 
 浏览器导入预览的 prepare 同样创建 Auto session，并在预览状态中保存领盘码、逻辑 session 和 metadata。预览
 取消、准备失败或迟到结果被丢弃时，统一注销对应 logical session，不能遗留 endpoint 或 session。测试连接、
-草稿和导入都不主动触发同 endpoint 无效正式盘恢复；正式盘只由恢复意图和后台协调器推进。
+草稿和导入都不主动触发同 endpoint 无效网络盘恢复；网络盘只由恢复意图和后台协调器推进。
 
-### 正式提交接管
+### 提交接管
 
-草稿或预览 session 不能在未复核的情况下直接成为正式网络盘。提交草稿或确认导入时：
+草稿或预览 session 不能在未复核的情况下直接成为已经保存的网络盘。提交草稿或确认导入时：
 
 1. 重新校验唯一远端盘键和 backend 键。
 2. 如果保存的 Auto session 仍可用，等待并复核当前 session binding、connection generation 和 endpoint
    phase；不得重复执行 auth/open。
-3. 如果保存的 session 已关闭或 terminal，先注销旧 logical session，再使用保存的领盘码执行一次正式 Auto
+3. 如果保存的 session 已关闭或 terminal，先注销旧 logical session，再使用保存的领盘码执行一次 Auto
    auth/open/describe，并校验返回的 remote disk ID 与草稿/预览一致。
-4. 在唯一提交闸口检查所有待提交 session 的 matrix phase、binding generation 和 endpoint generation 仍为
+4. 在唯一校验入口检查所有待提交 session 的 matrix phase、binding generation 和 endpoint generation 仍为
    `Ready/Online`。
-5. 以复核后的 metadata 建立本地 runtime，持久化成功后登记正式 Auto session；已复用的 session 直接完成
+5. 以复核后的 metadata 建立本地 runtime，持久化成功后登记 Auto session；已复用的 session 直接完成
    所有权转移，新建的 session也不再重复注销。
 6. 任一步失败都清理本轮新建的 session，保留草稿、领盘码、服务器地址和预览输入。
 
@@ -200,16 +200,16 @@ lease，即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一
 reconcile 负责：
 
 - 可恢复 connection 变化只刷新卡片，不拔盘。
-- terminal 正式 session 只清理匹配的 `DiskRuntime`、Backend target 和 opened session；terminal 草稿项只注销
+- terminal 网络盘 session 只清理匹配的 `DiskRuntime`、Backend target 和 opened session；terminal 草稿项只注销
   失效运行时 session，保留草稿项和领盘码等待提交时重建。
 - 一个逻辑 session 的 terminal 不能污染同 endpoint 的其他逻辑盘。
 - 旧 generation、旧 revision、已删除盘和已替换 session 的迟到事件直接丢弃。
-- media invalidation 与 network terminal 在同一 reconcile 闸口收束，避免重复清理。
+- media invalidation 与 network terminal 在同一 reconcile 检查入口完成，避免重复清理。
 
 主动拔出只卸挂载，不注销 formal Auto logical session。草稿取消、应用退出，以及网络盘彻底删除
 （`commit_deleted_disk`，撤销窗口结束后）才注销对应 logical session。应用退出先标记 exiting，清空
 Tauri 的 opened/draft/pending recovery 状态，再调用 `NetworkRuntime::close_all()`。关闭、彻底删除或
-shutdown 之后的恢复任务只允许关闭自己持有的临时 session，不得插入新的正式 session。
+shutdown 之后的恢复任务只允许关闭自己持有的临时 session，不得插入新的常驻 session。
 
 ## 启动和 UI 协作
 
@@ -233,47 +233,47 @@ restore_client_state
 yumedisk://network?action=retry-invalid-network-disks
 ```
 
-它只提交恢复意图并立即返回。缺少 action、未知 action、多余 query 参数、错误 host 或 path 在协议边界拒绝。
+它只提交恢复意图并立即返回。缺少 action、未知 action、多余 query 参数、错误 host 或 path 在协议入口拒绝。
 主实例和次实例复用同一单实例转发链；App Session 尚未 ready 时只暂存一次动作，ready 后幂等消费。
 
 ## 数据面与 transport
 
-`NetworkMedia` 转发真实容量范围内的 `ReadAt`/`WriteAt`。`DiskSession` 按协议上限拆片，缓存路径继续使用
-现有 cache 的尾块、flush 和 cache busy 语义。网络重连不改变这些数据边界。
+`NetworkMedia` 转发实际容量范围内的 `ReadAt`/`WriteAt`。`DiskSession` 按协议上限拆片，缓存路径继续使用
+现有 cache 的尾块、flush 和 cache busy 语义。网络重连不改变这些数据语义。
 
 业务 transport 由单个 `yumedisk-network-io` owner 独占非阻塞 socket 与 TLS 状态，使用 `mio` readiness 同时
 推进读写。发送入队通过 waker 唤醒 owner，不允许先清空发送队列再读 socket。
 
-physical writer 维护 heartbeat、urgent、normal 三个有界队列；当前完整 frame 不可中断，下一帧按 heartbeat、
-urgent、normal 选择。TLS I/O pump 明确推进 `read_tls`、TLS record、明文 frame 解码以及密文排空，不把 socket
+physical writer 维护 heartbeat、urgent、normal 三个有界队列；当前 frame 不可中断，下一帧按 heartbeat、
+urgent、normal 选择。TLS I/O pump 推进 `read_tls`、TLS record、明文 frame 解码以及密文排空，不把 socket
 等待隐藏在业务读写调用内。
 
 ## 代码落点
 
-- `windows/network-core/src/network_runtime/`：endpoint、matrix、logical session 和 Auto 打开边界。
+- `windows/network-core/src/network_runtime/`：endpoint、matrix、logical session 和 Auto 打开流程。
 - `windows/network-core/src/matrix_runtime.rs`：endpoint/session/binding 状态与 generation 校验。
 - `windows/network-core/src/reconnectable_session/`：endpoint 自动重连和逻辑 session 恢复。
 - `windows/network-core/src/disk_session/`：数据面 `ReadAt`/`WriteAt` 与 session 生命周期。
 - `windows/network-core/src/transport_client/`：frame 编解码、writer 队列与 readiness 驱动。
 - `windows/network-core/src/gateway_connection/`：session/auth 状态机、心跳循环与错误映射。
-- `windows/tauri-client/src-tauri/src/state/network_client/`：正式 session、draft、恢复意图和信号。
+- `windows/tauri-client/src-tauri/src/state/network_client/`：session、draft、恢复意图和信号。
 - `windows/tauri-client/src-tauri/src/network/session_ops.rs`：Tauri 到 `NetworkRuntime` 的唯一 session 入口。
 - `windows/tauri-client/src-tauri/src/network/draft_flow/`：草稿 prepare、Auto 接管、commit 和 cleanup。
 - `windows/tauri-client/src-tauri/src/workflow/network_recovery.rs`：无效网络盘恢复 coordinator/worker。
-- `windows/tauri-client/src-tauri/src/network/event_reconciler.rs`：terminal、data-changed、media 统一收束。
+- `windows/tauri-client/src-tauri/src/network/event_reconciler.rs`：terminal、data-changed、media 统一处理。
 - `windows/tauri-client/src-tauri/src/browser_import_preview/`：导入 preview prepare、Auto 接管和确认。
 - `windows/tauri-client/src-tauri/src/backend/disk_service/`：本地磁盘的创建、挂载、弹出、更新与查询。
 - `windows/tauri-client/src/features/homeBootstrap/useHomeBootstrap.ts`：快照刷新和自动挂载。
 
-## 验证边界
+## 验证范围
 
 本地自动验证覆盖：
 
 - 同 endpoint 多 session 复用、endpoint attempt 和 Auto reconnect generation。
 - recovery intent 去重、shutdown 丢弃 pending、endpoint 分组及 active lease。
-- 草稿/导入的 Auto session 复用、terminal 重建和正式登记，失败时保留输入并清理本轮新建 session。
+- 草稿/导入的 Auto session 复用、terminal 重建和提交登记，失败时保留输入并清理本轮新建 session。
 - 文件盘重复路径和打开失败保持 `Unmounted`。
-- 协议动作的正确 URI、缺少/未知/多余参数及错误 host/path。
+- 协议动作的合法 URI、缺少/未知/多余参数及错误 host/path。
 
 本地自动测试通过后，才进入 PVE 自动联调；PVE 联调之后再执行导入、草稿、测试连接、无效网络盘恢复动作与重连并发
 矩阵的人工验收。联调和人工验收不属于本轮本地实现阶段。

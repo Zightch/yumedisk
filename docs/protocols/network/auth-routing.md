@@ -11,7 +11,7 @@
 
 ## 协议适用范围
 
-认证只发生在 `client-gateway` 边界。
+认证只发生在 `client-gateway` 接口。
 
 固定事实：
 

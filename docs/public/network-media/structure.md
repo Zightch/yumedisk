@@ -31,7 +31,7 @@ BackendRust / host runtime
 
 它负责：
 
-- 真实容量边界判断
+- 实际容量范围判断
 - 只读语义承载
 - 选择直通路径或缓存路径
 - 持有 invalidation handler
@@ -60,7 +60,7 @@ BackendRust / host runtime
 
 负责路径复用和分流。
 
-固定边界：
+职责范围：
 
 - 接受任意起始字节和任意长度
 - 不负责对齐、拼接、裁剪
@@ -80,7 +80,7 @@ BackendRust / host runtime
 
 负责把右侧请求收成固定块 I/O。
 
-## 当前正式口径
+## 当前约定
 
 - `rw` 走 `cache`
 - `ro` 继续直通 `DiskSession`

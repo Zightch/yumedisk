@@ -219,7 +219,7 @@ notice body 与 `reason_code` 定义见 [data-plane](data-plane.md)。
 
 ## SessionDataChangedNotice
 
-### 主动发起边界
+### 主动发起
 
 在这条边上，当前方向固定为：
 

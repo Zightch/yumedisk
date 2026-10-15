@@ -9,7 +9,7 @@ execution 是当前 cache 的同步重 I/O 执行层。
 - `cache/src/cache/execution.rs`
 - `cache/src/cache/heavy_io_gate.rs`
 
-正式口径不是“所有 helper 都在一个文件里”，而是：
+约定不是“所有 helper 都在一个文件里”，而是：
 
 - 任何 temp/right 同步重 I/O，都必须经过这一层的统一执行口
 - 任何这类同步重 I/O，都必须经过 `HeavyIoGate`
@@ -20,7 +20,7 @@ execution 是当前 cache 的同步重 I/O 执行层。
 
 - 承接 `right.read_at / right.write_at`
 - 承接 `temp.read_block / write_block / remove_block`
-- 在真正落地 I/O 前申请 `HeavyIoGate` 许可
+- 在实际执行 I/O 前申请 `HeavyIoGate` 许可
 - 记录 temp/right 重 I/O 的观测点
 - 给 cache 宿主提供前台 wrapper
 
@@ -99,13 +99,13 @@ execution 是当前 cache 的同步重 I/O 执行层。
 
 当前 execution 的逻辑角色固定如下：
 
-- temp/right 同步重 I/O 的唯一语义边界
-- `HeavyIoGate` 的唯一落地点
+- temp/right 同步重 I/O 的唯一语义入口
+- `HeavyIoGate` 的唯一入口
 - 调用方和底层介质之间的最薄执行层
 
 当前代码里，`execution.rs` 还放着一部分 resident hit copy / patch slice / hit refresh helper。
 
-这些 helper 不改变 execution 的正式定位：
+这些 helper 不改变 execution 的定位：
 
 - temp/right 重 I/O 仍然必须从这里过
 - completion 仍然不在这里提交
@@ -124,9 +124,9 @@ execution 不产生 cache 语义上的独立等待原因。
 - 不改变 resident / `pre_write` / temp 的业务语义
 - 不替代 orchestration 的 `WaitReason`
 
-## 边界
+## 职责范围
 
-execution 的正式边界必须继续收紧：
+execution 的职责范围必须继续收紧：
 
 - 不做策略
 - 不做状态迁移
