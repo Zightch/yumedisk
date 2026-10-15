@@ -824,7 +824,8 @@ SHA-256 校验。
 - **M8 通过（导入预览）**，证据如下。
 - **M9 通过（导入确认）**，证据如下。
 - **M10 通过（导入确认：预览后连接丢失）**，证据如下。
-- **M11 通过（导入预览/确认：重复 remote disk / backend）**，证据如下。其余 M1–M6、M12–M14 尚未正式记为通过。
+- **M11 通过（导入预览/确认：重复 remote disk / backend）**，证据如下。
+- **M12 通过（同 endpoint 正常/无效/连接中组合下前台操作隔离）**，证据如下。其余 M1–M6、M13–M14 尚未正式记为通过。
 
 #### M7 执行记录（2026-10-14）
 
@@ -901,6 +902,20 @@ M7 归档截图暴露：`network-draft-card` 用单层 CSS Grid，条目错误�
 | 重复 backend | 再导入 `M11-dup-backend` = `G3S1RO…`（同 storer backend）；预览文案 `网络盘后端冲突`；确认禁用；取消后配置仍 3 盘 |
 | 代码调整 | 删除不可达的 `network-disk-mismatch`（claim 前 16 字即 disk_id，导入/草稿重建路径两侧必然相等）；导入 prepare 将 `ensure_unique_network_key` 前移到 `open_session` 之前，避免同盘已打开时先报「认证或会话打开失败」 |
 | 归档截图 | `Z:\share\uia_shots\m11-baseline.png`、`m11-dup-remote.png`、`m11-dup-backend.png` |
+
+#### M12 执行记录（2026-10-15）
+
+| 项 | 内容 |
+| --- | --- |
+| 初态 | 正式盘 `zightch`、`M7-G2S1`（正常）、`M9-G3S1`、`M12-G2S2`（导入确认落盘后） |
+| 驱动 | 本机脚本 `m12_endpoint_combo.py`（MCP HTTP → `vm_win11` / `vm_win11-uia`），归档 `Z:\share\m12_endpoint_combo.py` |
+| 组合注入 | G2 proxy：`fault set auth-failed --disk-id G2S2RW0000000001 --occurrence 0` + `disconnect all` → `M12-G2S2` 无效、`M7-G2S1` 恢复为未挂载；再点 `重试无效网络盘` → `M12-G2S2` 显示「无效 + 连接中」 |
+| 前台操作 | `添加磁盘` → `N 网络盘` → 填 `zydn://127.0.0.1:10716` → `测试连接` |
+| 结果 | 测试连接约 **2.70s** 成功（连接级短路径；未被无效盘后台恢复拖住）；结束后 `M7-G2S1` 仍未挂载且非无效，`M12-G2S2` 仍无效 |
+| 代理 | `max_active=1`；routes 仅 `G2S1RW…` session（G2S2 auth-failed 未建立 session） |
+| 配置 | `client.json` 仍 4 盘：`zightch,M7-G2S1,M9-G3S1,M12-G2S2`；前台测试未改正式配置 |
+| 归档截图 | `Z:\share\uia_shots\m12-combo.png`、`m12-test-online.png`、`m12-final.png` |
+| 附注 | 全连接 `disconnect` 后须重新 `ui_attach_window`（旧 `window_ref` 会失效）；定位「N 网络盘」须精确匹配，避免命中「重试无效网络盘」 |
 
 本 TODO 的本地实现和自动测试已执行；PVE 记录中的 A1-A9 属于前置网络恢复模型的既有证据。
 第 7.5 节其余矩阵项完成前，不把网络盘恢复模型标记为最终完成。
