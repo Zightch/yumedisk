@@ -34,7 +34,7 @@
 - 接口语义必须固定为“单元素”或“单动作”。
 - 调用方如果要批量处理，必须显式在上层写循环，不能靠底层偷偷扩义。
 
-### 3.2 批量排空
+### 3.2 批量处理
 
 一次调度会持续处理当前可见积压，直到处理为空，或达到停止点后再返回。
 
@@ -42,7 +42,7 @@
 
 - 该层职责本来就是“把当前积压处理干净”。
 - 该层面对的是快照、待办集或一次性待清理列表。
-- 批量排空比多次调度更直接。
+- 批量处理比多次调度更直接。
 
 固定要求：
 
@@ -62,7 +62,7 @@
 固定要求：
 
 - 必须写明停止条件、退出路径和资源释放动作。
-- 必须写明每一轮是“单步推进”还是“批量排空”，不能把两种语义混在一个循环体里靠分支临时决定。
+- 必须写明每一轮是“单步推进”还是“批量处理”，不能把两种语义混在一个循环体里靠分支临时决定。
 
 ## 4. 层次选择规则
 
@@ -75,7 +75,7 @@
 ## 5. 命名规则
 
 - `poll_*`、`pop_*`、`take_*`：表示单元素或单快照提取，不默认批量。
-- `drain_*`、`reap_*`、`sync_*`：表示排空当前积压、当前集合或当前状态。
+- `drain_*`、`reap_*`、`sync_*`：表示处理完当前积压、当前集合或当前状态。
 - `run_*`、`watch_*`、`worker_*`：表示常驻循环体、后台拥有者或长期任务。
 - `tick_*`、`retry_*`、`reconnect_*`：表示按节拍或失败后重复推进的动作。
 - 如果名字和行为不一致，优先改名，不靠注释硬撑。
@@ -83,7 +83,7 @@
 ## 6. 边界规则
 
 - 队列所有者负责自身锁和一致性，不把外部 I/O、外部回调、阻塞等待长期放在共享锁内。
-- 批量排空前如果需要在锁内读取状态，优先在锁内完成快照，然后释放锁，再执行外部处理。
+- 批量处理前如果需要在锁内读取状态，优先在锁内完成快照，然后释放锁，再执行外部处理。
 - `close`、`stop`、`cancel` 必须能让等待中的 worker、watcher 或 drain 流程确定性退出，不能依赖额外的隐式事件。
 - 定时循环只保证“按节拍再次尝试”，不保证每个 tick 处理固定数量，也不保证天然公平分片；如果需要这些性质，必须在结构上显式设计出来。
 - 需要顺序、优先级、去重或幂等语义时，只允许一个决策点，不能分散在多个循环体里各自补一部分。
@@ -102,7 +102,7 @@
 当前仓库已经存在以下合法模式，这些模式本身不冲突，但各自边界必须保持清楚：
 
 - `BackendRust` 的托管队列接口对外是单元素 `poll_*`；上层如需清空当前积压，应在调用层显式循环。
-- `rust-cli` 和 `tauri-client` 的后台同步、reaper、event reconcile 更偏“单次唤醒后排空当前积压”。
+- `rust-cli` 和 `tauri-client` 的后台同步、reaper、event reconcile 更偏“单次唤醒后处理完当前积压”。
 - YDDR 进程内只允许一个 incident coordinator，统一分配事故 ID 和固定 5 秒增强窗口；窗口内的产品、WinAPI、transport/session、cache 和 drop 触发只能加入已有主 ID。独立 `yumedisk-diagnostic-incident` worker 拥有 start/final/session-final snapshot 与 summary 写入权，普通命令和 final stop 各有有界通道，事故业务线程不执行 snapshot 回调。
 - YDDR recorder 的事件落盘容量固定分为 normal、incident、finalization 三段：默认 512 MiB session 中为 incident 单独保留 16 MiB、为最终结束保留 2 MiB。只有 `incident_id != 0` 的事件和其栈字典进入独立 incident 通道并使用 incident reserve；普通 critical 仍属于 normal 区。incident reserve 只决定容量来源，分片保护只由 collector 尚未完成的 incident `post/final` 固定快照决定；快照完成后的迟到 incident 事件不得重新建立滑动窗口淘汰屏障。collector 顺序固定为 control、incident、critical、normal，incident reserve 耗尽只关闭事故区并写独立 marker，不能挤占 session-final/complete 所需的 finalization reserve。
 - YDDR snapshot provider 只允许有界 `try_lock`、原子读取和数字转换，默认回调预算为 10ms；锁竞争、回调失败、超预算和事件拒绝分别进入 unavailable/failed/budget-exceeded/dropped 状态。provider registration 使用 RAII 注销，不得为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。
