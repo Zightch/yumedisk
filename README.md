@@ -1,28 +1,12 @@
 # YumeDisk
 
-## 无需 VPN 组网的 Windows 远程块设备
+面向 Windows 的互联网远程块设备。客户端通过自有协议连接服务端，把远端一块存储接入 Windows 存储栈，呈现为系统可识别的磁盘。
 
-YumeDisk 是一套面向 Windows 的互联网远程块存储系统。它使用自有的网络传输协议，把服务端的一块存储空间接入 Windows，呈现为系统可识别的远程磁盘。
+两台设备不在同一局域网、服务端位于 NAT 后面时，不需要配置 VPN、虚拟网卡和路由，远端容量可以直接用于分区、格式化和随机读写。
 
-它解决的不是“如何分享一个文件”，而是：
+> 项目处于开发阶段。功能、性能和兼容性以 `docs/progress/` 中的验证记录为准。
 
-> 两台设备不在同一个局域网、服务端位于 NAT 后面时，如何不配置 VPN、虚拟网卡和复杂路由，直接把一块远程容量交给 Windows 使用。
-
-挂载后，Windows 和上层应用看到的是一块磁盘。用户可以像管理其他数据盘一样进行分区、格式化、挂载文件系统和随机读写，也可以将它用于受控的虚拟机或磁盘镜像场景。
-
-> 当前项目仍处于开发阶段，功能、性能和兼容性以实际验证结果为准。
-
-## 先说清楚：YumeDisk 不是什么
-
-YumeDisk 不是百度网盘、阿里云盘、123 云盘、迅雷云盘等云厂商网盘的客户端，也不会去兼容这些厂商不公开的私有协议。
-
-这些服务的定位是文件存储、同步和分享；YumeDisk 的定位是自建服务端与 Windows 客户端之间的远程块设备连接。两者不是同一种产品，也不存在把云厂商网盘“接入 YumeDisk”这一产品路线。
-
-YumeDisk 也不是文件同步器、多人协作盘或云盘聚合器。它不负责替用户管理文件目录，不提供云厂商账号体系，也不把文件级共享伪装成块设备。
-
-## 它和 WebDAV、SMB、iSCSI 的关系
-
-不同方案解决的是不同层次的问题：
+## 它和现有方案的区别
 
 | 方案 | 主要语义 | 更适合的场景 | 跨公网时的典型前提 |
 |---|---|---|---|
@@ -32,129 +16,175 @@ YumeDisk 也不是文件同步器、多人协作盘或云盘聚合器。它不�
 | iSCSI | 传统网络块设备 | 机房、存储网络、受控环境 | 跨网通常需要 VPN、专用网络和额外配置 |
 | YumeDisk | 互联网远程块设备 | Windows 数据盘、分区、虚拟机、磁盘镜像 | YumeDisk 自有单连接协议 |
 
-### WebDAV 是文件级方案，YumeDisk 是块级方案
+WebDAV 配合 WinFsp 可以挂载盘符、直接打开文件，适合文件分享和多端读写。差异在存储语义：WebDAV 面向文件、目录和文件操作，YumeDisk 面向扇区、块和系统磁盘。分区、格式化、原始磁盘访问不是普通 WebDAV 挂载的目标。
 
-WebDAV 配合 WinFsp 和上层挂载工具，在很多情况下已经很好用：可以挂载盘符，可以直接打开文件，也天然适合文件分享和多端读写。YumeDisk 不否认这一点，也不试图替代 WebDAV 的文件协作场景。
+SMB 和 iSCSI 在局域网或受控存储网络里工作正常，难点出现在跨网段、NAT 和公网环境：用户需要先用 VPN 或组网工具把两端变成同一个局域网，再处理虚拟网卡、路由、防火墙、端口转发、门户发现和认证加密。iSCSI 的发现阶段还可能暴露服务端内部地址。YumeDisk 把这一层复杂度放进协议和服务端：
 
-差异在于存储语义：
+- 客户端只连接一个 YumeDisk 服务入口，地址形如 `zydn://host:port`（明文）或 `zydns://host:port`（TLS）；
+- Gateway 部署在公网，Storer 可以位于 NAT 后的内网，由 Storer 主动注册到 Gateway；
+- 客户端不安装虚拟网卡；
+- 认证、会话、帧边界、读写请求和断线恢复由 YumeDisk 协议处理。
 
-- WebDAV 面向文件、目录和文件操作；
-- YumeDisk 面向扇区、块和系统磁盘；
-- WebDAV 适合让多个客户端访问同一组文件；
-- YumeDisk 可以把远端容量交给磁盘管理器、文件系统或虚拟机；
-- 分区、格式化、原始磁盘访问等需求，不是普通 WebDAV 挂载的目标。
+YumeDisk 不兼容云厂商网盘的私有协议，也不把文件级共享包装成块设备；接入云盘不在产品方向内。
 
-因此可以简单概括为：
+### 为什么只做 Windows 客户端
 
-> 文件分享用 WebDAV，远程块磁盘用 YumeDisk。
-
-### SMB 和 iSCSI 的问题是跨网部署复杂
-
-SMB 和 iSCSI 在局域网或受控存储网络中都有明确价值。问题出现在跨网段、NAT 和公网环境：用户通常需要先通过 VPN 或其他组网工具把两端变成“像在同一个局域网”，再处理虚拟网卡、路由、防火墙、端口转发、门户发现和认证加密等问题。
-
-iSCSI 还存在传统门户发现和网络边界假设：发现阶段可能暴露服务端内部地址，客户端与目标之间也需要额外处理网络可达性。SMB 则通常依赖局域网语义和固定服务入口。把它们简单套到公网，往往只是把存储问题转化成网络组网问题。
-
-YumeDisk 的目标是把这部分复杂度收回协议和产品内部：
-
-- 客户端只连接一个 YumeDisk 服务入口；
-- Gateway 可以作为公网入口，Storer 可以位于 NAT 后的内网；
-- 不要求客户端安装虚拟网卡；
-- 不要求用户配置 VPN、跨端路由或复杂的门户发现；
-- 认证、会话、帧边界、读写请求和故障收束由 YumeDisk 协议统一管理；
-- 协议提供 TLS/mTLS 安全传输路径，生产部署应使用加密连接。
-
-这不是“把 iSCSI 改个端口”，而是从传输层、会话层到 Windows 磁盘驱动重新设计一条面向公网的块设备链路。
-
-## 为什么专注 Windows
-
-Linux 本身已经提供了非常开放的网络和存储拼装能力：虚拟网卡、路由、VPN、NBD、iSCSI、FUSE 以及丰富的自动化工具，都可以组合出适合具体环境的方案。YumeDisk 没有必要把 Linux 客户端作为主要产品方向。
-
-Windows 的难点不同：网络组网、虚拟网卡、路由和系统块设备接入分散在不同层次，很多所谓“远程磁盘工具”实际上只是 iSCSI 的管理器和 UI，跨公网的本质问题仍然留给用户解决。
-
-YumeDisk 直接打通 Windows 的正式磁盘链路：
+Linux 已经提供了虚拟网卡、路由、VPN、NBD、iSCSI、FUSE 等拼装网络和存储的能力，不需要 YumeDisk。Windows 的难点在网络组网、虚拟网卡、路由和系统块设备接入分散在不同层次，市面上的远程磁盘工具多数只是 iSCSI 的管理界面。YumeDisk 直接接入 Windows 存储栈：
 
 ```text
-YumeDisk Client
-  -> YumeDisk protocol / Gateway
-  -> YumeDisk Storer
-  -> Windows SCSI / KMDF driver
-  -> Windows storage stack
+Windows 侧
+  tauri-client -> BackendRust -> AppKernel -> YumeDiskKMDF -> YumeDiskSCSI -> Windows storage stack
+
+网络侧
+  tauri-client == YumeDisk 协议 ==> Gateway ==> Storer ==> 文件后端 / 磁盘镜像
 ```
 
-用户不需要先把 Windows 变成一个 VPN 网络节点，再去使用远程存储。安装客户端、启动服务端、输入连接信息后，远端容量即可进入 Windows 的磁盘工作流。
+## 产品行为
 
-## 核心产品契约
+挂载后 Windows 看到一块磁盘，可以分区、格式化、挂载 NTFS/exFAT 等文件系统，也可以作为受控的虚拟机磁盘或磁盘镜像使用。系统盘、启动盘、分页盘这类必须在用户态回包期间维持系统运行的核心卷不在目标范围内。
 
-### 远端容量以系统磁盘呈现
-
-YumeDisk 的结果不是一个特殊文件浏览器，而是一块进入 Windows 存储栈的数据盘。目标场景包括：
-
-- Windows 磁盘管理中的分区和格式化；
-- NTFS、exFAT 等文件系统的数据卷；
-- 需要随机读写的应用数据；
-- 受控的 VMware 虚拟机磁盘或磁盘镜像；
-- 远程数据盘、测试盘和隔离盘。
-
-它不面向系统盘、启动盘、分页盘等必须在用户态回包前提下仍维持系统运行的核心卷。
-
-### 单写多读，而不是多端同时写
-
-块设备的本质决定了多个客户端同时写入同一文件系统可能造成不可恢复的结构损坏。YumeDisk 因此明确采用两类访问模式：
+同一块远程磁盘只允许一个活动读写会话，只读会话可以多个并存：
 
 | 模式 | 行为 |
 |---|---|
 | 读写 | 同一块远程磁盘只允许一个活动读写会话 |
-| 只读 | 可以允许多个客户端同时读取，不接受写入 |
+| 只读 | 允许多个客户端同时读取，不接受写入 |
 
-这就是“单写多读”共享模式。它不是集群文件系统，也不是多人协作编辑协议；如果需求是多端同时写文件，应使用 WebDAV、SMB 或专门的协作系统。
+读写端提交变更后，只读会话会收到数据变化通知。通知不替代文件系统快照和应用自身的一致性机制。需要多端同时写文件时使用 WebDAV、SMB 或专门的协作系统。
 
-读写端提交变更后，只读会话可以收到数据变化通知并重新读取数据。通知不等同于文件系统快照，也不替代应用或文件系统自身的一致性机制。
+协议层不把一次 TCP `recv` 当成一条完整消息：TCP 只提供字节流，YumeDisk 在应用层提供帧边界、长度校验和请求配对，处理拆包、粘包和重组。协议负责单连接入口、Gateway 与 Storer 的中继和 NAT 适配、challenge-response 认证、TLS/mTLS、会话与磁盘身份、并发读写请求、心跳与断线失效、块数据传输。
 
-## 协议设计方向
+## 仓库结构
 
-YumeDisk 的网络协议不是把一次 TCP `recv` 当成一条完整消息。TCP 只提供字节流，YumeDisk 在应用层提供明确的帧边界、长度校验和请求配对，正确处理拆包、粘包和重组。
+| 目录 | 技术 | 职责 |
+|---|---|---|
+| `windows/tauri-client` | Tauri 2 + Vue 3 + TypeScript，`src-tauri` 为 Rust | 桌面客户端、配置和挂载管理 |
+| `windows/BackendRust` | Rust | 用户态宿主与介质运行时 |
+| `windows/network-core` | Rust | 连接、会话矩阵与自动重连 |
+| `windows/AppKernel` | C | 用户态数据面、slot 预投、READ_ACK / WRITE_ACK_BATCH |
+| `windows/YumeDiskKMDF` | C（KMDF） | 控制会话、watchdog、驱动传输 |
+| `windows/YumeDiskSCSI` | C（Storport） | 向 Windows 存储栈暴露系统磁盘 |
+| `windows/yddr` | Rust + WinAPI DLL | 诊断框架：incident、调用栈采集、会话快照 |
+| `windows/setup`、`windows/devtidy` | PowerShell、C++ | 驱动包组装、安装包与设备管理工具 |
+| `server` | Go | `cmd/gateway`、`cmd/storer`、认证、路由与转发 |
+| `mkfs`、`imgfmt` | C | 离线镜像格式化、镜像格式 `file` 层 |
+| `docs` | Markdown | 项目文档，入口为 [`docs/README.md`](docs/README.md) |
 
-协议层负责：
+## 环境要求
 
-- 单一连接入口；
-- Gateway 与 Storer 的中继和 NAT 适配；
-- challenge-response 认证；
-- TLS/mTLS 安全传输路径；
-- 会话和磁盘身份管理；
-- 并发读写请求；
-- 心跳、断线和会话失效；
-- 块数据传输和错误收束。
-
-因此“粘包零容忍”的准确含义是：协议帧必须被完整、无歧义地重组，数据不能因为网络分段、合并或中间转发而失去边界和完整性；不是要求 TCP 网络本身不能发生分段。
-
-## 当前项目结构
-
-当前仓库已经覆盖远程块设备主链路：
-
-| 组件 | 职责 |
+| 用途 | 要求 |
 |---|---|
-| `windows/tauri-client` | Windows 桌面客户端、配置和挂载管理 |
-| `windows/BackendRust` | Windows 用户态宿主和介质运行时 |
-| `AppKernel` | 用户态数据面、队列和读写调度 |
-| `YumeDiskKMDF` | 控制会话、watchdog 和驱动传输 |
-| `YumeDiskSCSI` | 向 Windows 存储栈暴露系统磁盘 |
-| `server` | Gateway、Storer、认证和数据转发 |
-| `mkfs` | 离线磁盘镜像格式化工具 |
+| 运行客户端 | Windows 10 / 11 x64 |
+| 构建 Rust 组件 | Rust 1.85 或更新（crate 使用 edition 2024） |
+| 构建客户端前端 | Node.js 18 或更新、pnpm |
+| 构建服务端 | Go 1.25.1 或更新（见 `server/go.mod`） |
+| 构建 `mkfs` / `imgfmt` | CMake 3.20 或更新、支持 C11 的编译器 |
+| 构建驱动 | Visual Studio 2022、WDK，x64 |
+| 打包安装程序 | Windows Kits（`Inf2Cat.exe`、`signtool.exe`）、Inno Setup 6；可选 WebView2 离线安装器 |
 
-当前服务端主要承载本地文件或磁盘镜像后端。云厂商网盘适配不属于 YumeDisk 的产品路线。
+## 构建与运行
 
-## 当前能力
+### 服务端
 
-- Windows 系统级虚拟数据盘链路；
-- 本地内存介质和文件介质；
-- 自有 Gateway / Storer 网络拓扑；
-- 单连接协议和帧级传输；
-- 认证、可选 TLS/mTLS 和心跳机制；
-- 读写会话独占；
-- 只读会话共享；
-- 本地文件后端和磁盘镜像工具。
+```bash
+cd server
+go build -o gateway.exe ./cmd/gateway
+go build -o storer.exe ./cmd/storer
+```
 
-当前项目仍在开发和验证中，公网长期稳定性、吞吐、弱网行为、虚拟机工作负载兼容性以及驱动安装体验仍需要持续验证。
+首次运行会交互式提示写入 `config.toml`。两种部署方式：
+
+- **单机（`whole`）**：只启动 `storer`，`role = whole`，监听 `127.0.0.1:9736` 默认端口，直接接受客户端连接。
+- **分布式**：先启动 `gateway`（客户端端口默认 `9736`，Storer 端口默认 `9836`），拿到输出的 `gateway_token`；再启动 `storer`，`role = storer`，填入 Gateway 地址和 token。
+
+`storage_file_path` 必须指向一个已初始化的非零大小文件，新建的空文件会让 Storer 启动时报错退出。镜像可以用 `mkfs` 生成：
+
+```bash
+cmake -S mkfs -B build/mkfs
+cmake --build build/mkfs
+build/mkfs/yumedisk-mkfs --fs fat32 --path disk.img --new 64
+```
+
+完整配置字段、领取码格式和 TLS/mTLS 开关见 [`server/README.md`](server/README.md)。
+
+### 客户端
+
+```powershell
+cd windows\tauri-client
+pnpm install
+pnpm tauri dev                    # 开发运行
+pnpm tauri build --no-bundle      # 发布构建
+```
+
+发布产物为 `windows/tauri-client/src-tauri/target/release/tauri-client.exe`。构建脚本会按 Cargo profile 编译 `windows/yddr` 的 `yddr-winapi.dll` 并内嵌进 EXE。
+
+不要只跑 `cargo build --release`：那样不会产出前端资源，客户端启动后请求本地页面会失败。
+
+### 驱动与安装包
+
+驱动本体先按 `Release|x64` 构建：
+
+```powershell
+msbuild windows\YumeDiskSCSI\YumeDiskSCSI.sln /t:Build /p:Configuration=Release /p:Platform=x64 /m
+msbuild windows\YumeDiskKMDF\YumeDiskKMDF.sln /t:Build /p:Configuration=Release /p:Platform=x64 /m
+```
+
+首次打包前生成自签代码签名证书，复用时不必重复执行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\YumeDiskCert\driver\New-YumeDiskDriverCert.ps1
+```
+
+再组装驱动包并打出安装程序：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\setup\build.ps1
+```
+
+产物在 `windows/setup/output/`：`drivers/` 是可直接交给 `devtidy` 的 package-root，`YumeDisk-Setup-<version>.exe` 是安装程序。版本号写在本地 `windows/setup/version.txt`（已被 gitignore，模板为 `version.example.txt`），不要改 `build.ps1` 或 `YumeDisk.iss`。
+
+只验证驱动包：
+
+```powershell
+devtidy install --package-root windows\setup\output\drivers
+```
+
+前置条件、签名链路和参数说明见 [`windows/setup/README.md`](windows/setup/README.md) 与 [`windows/YumeDiskCert/README.md`](windows/YumeDiskCert/README.md)。
+
+## 测试
+
+```bash
+# Rust 组件，在各 crate 目录下执行
+cargo test
+
+# 服务端
+cd server && go test ./...
+
+# mkfs / imgfmt
+cmake -S mkfs -B build/mkfs && cmake --build build/mkfs
+# 产出 yumedisk-mkfs（格式化工具）和 imgfmt-tests（交互式测试 shell）
+```
+
+客户端发布前需要按 [`docs/projects/tauri-client/diagnostics.md`](docs/projects/tauri-client/diagnostics.md) 核对 EXE 与内嵌 DLL 的 SHA-256，不能复用旧构建产物。
+
+## 文档
+
+- [`docs/README.md`](docs/README.md) —— 文档体系入口
+- [`docs/overview/`](docs/overview/README.md) —— 项目范围与组件划分
+- [`docs/protocols/`](docs/protocols/README.md) —— 协议定义与消息时序
+- [`docs/development/`](docs/development/README.md) —— 开发原则与工作流
+- [`docs/validation/`](docs/validation/README.md) —— 验证与排障
+- [`docs/progress/`](docs/progress/README.md) —— 进度归档（追溯用，不随正文同步）
+
+## 已知限制
+
+- 公网长期运行的表现、吞吐和弱网行为仍在验证中。
+- 虚拟机工作负载兼容性、驱动安装体验尚未完成验证。
+- 服务端当前只承载本地文件和磁盘镜像后端。
+
+## 反馈
+
+问题与建议提交到仓库的 issue 区：<https://sxjc1.staticplant.top:7443/Zightch/yumedisk/issues>
 
 ## 界面预览
 
@@ -178,7 +208,7 @@ YumeDisk 的网络协议不是把一次 TCP `recv` 当成一条完整消息。TC
       <br>
       <strong>统一管理本地与远程介质</strong>
       <br>
-      <sub>内存盘、文件盘和远程盘放在同一列表中管理，挂载状态和容量信息一目了然。</sub>
+      <sub>内存盘、文件盘和远程盘放在同一列表中，显示挂载状态和容量。</sub>
     </td>
     <td width="33.33%" valign="top">
       <a href="./img/3.png">
@@ -214,16 +244,12 @@ YumeDisk 的网络协议不是把一次 TCP `recv` 当成一条完整消息。TC
         <img src="./img/6.png" alt="Windows 识别 YumeDisk SCSI 设备" width="100%">
       </a>
       <br>
-      <strong>系统识别为正式磁盘设备</strong>
+      <strong>系统识别为磁盘设备</strong>
       <br>
       <sub>YumeDisk 进入 Windows 存储栈，而不是停留在普通文件浏览器中。</sub>
     </td>
   </tr>
 </table>
-
-## 一句话总结
-
-> YumeDisk 把跨公网远程块存储的复杂度收进协议和驱动，让 Windows 用户无需 VPN、虚拟网卡和复杂路由，就能把一块远程容量作为系统数据盘使用。
 
 ## License
 
