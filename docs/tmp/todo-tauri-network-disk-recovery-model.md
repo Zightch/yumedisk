@@ -816,12 +816,13 @@ SHA-256 校验。
 7. 需要回传的截图、YDDR 日志和配置快照优先写入 `Z:\share\`，本机从
    `C:\Users\Zightch\Desktop\VM\win11\share\` 读取。
 
-**当前状态（2026-10-14）：**
+**当前状态（2026-10-15）：**
 
 - UIA 能力评估完成；正式约定见联调文档 §3.5 / §4.3。
 - 矩阵环境已在 `vm_win11` 拉起：G2=`9737/10716`，G3=`9738/10717`，storer G2S1/G3S1/G3S2。
 - **M7 通过（协议冲突隔离）**，证据如下。
-- **M8 通过（导入预览）**，证据如下。其余 M1–M6、M9–M14 尚未正式记为通过。
+- **M8 通过（导入预览）**，证据如下。
+- **M9 通过（导入确认）**，证据如下。其余 M1–M6、M10–M14 尚未正式记为通过。
 
 #### M7 执行记录（2026-10-14）
 
@@ -859,6 +860,20 @@ M7 归档截图暴露：`network-draft-card` 用单层 CSS Grid，条目错误�
 | describe 失败 | G3 `session-describe-reserved --disk-id G3S2RW… --occurrence 0` | 预览同样保留失败文案；确认禁用；`client.json` 仍仅两盘 |
 | 同 endpoint 无效正式盘 | 先把 `M7-G2S1` 打成「无效」并启用重试；清 fault 后导入 `M8-G2S2` | 预览成功就绪；`M7-G2S1` 仍「无效」；`重试无效网络盘` 仍启用 → 导入未主动恢复无效正式盘 |
 | 正在连接 | G3 `delay --delay-ms 12000` 后开导入 | 未稳定观察到“只等当前轮”的中态（很快落到失败文案）；不阻塞 M8 其余分支通过，后续可用更稳的 delay/断线时序补测 |
+
+#### M9 执行记录（2026-10-15）
+
+| 项 | 内容 |
+| --- | --- |
+| 初态 | 正式盘 `zightch`、`M7-G2S1`；G3 endpoint 无正式盘；G3 fault 已 clear |
+| 入口 | simulator `ad M9-G3S1` → `open disk 5` → `yumedisk://import-network-disk` |
+| 预览 | 对话框就绪：`M9-G3S1` / `zydn://127.0.0.1:10717` / `64.0 MB` / 读写；确认可点 |
+| 确认前 proxy | `accepted=8`/`active=1`/`max_active=1`；`connection_id=17`；session=`9223372036854775838` / `G3S1RW0000000001` |
+| 确认后 proxy | `accepted=8`（未增）/`active=1`；同 `connection_id=17` 与同 `session_id` |
+| 协议帧 | conn 17 仅在预览瞬间有一次 `auth-start`→`auth-finish`→`session-open`→`session-describe`；确认后只有 `conn-heartbeat`，无二次 auth/open |
+| UI | 预览关闭；列表 `3` 盘；`M9-G3S1` 以「未挂载」出现 |
+| 配置 | `client.json` 新增 `disk-5` / `M9-G3S1` / `G3S1RW0000000001` |
+| 归档截图 | `Z:\share\uia_shots\m9-preview-ready.png`、`m9-confirm-success.png` |
 
 本 TODO 的本地实现和自动测试已执行；PVE 记录中的 A1-A9 属于前置网络恢复模型的既有证据。
 第 7.5 节其余矩阵项完成前，不把网络盘恢复模型标记为最终完成。
