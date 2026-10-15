@@ -826,7 +826,8 @@ SHA-256 校验。
 - **M10 通过（导入确认：预览后连接丢失）**，证据如下。
 - **M11 通过（导入预览/确认：重复 remote disk / backend）**，证据如下。
 - **M12 通过（同 endpoint 正常/无效/连接中组合下前台操作隔离）**，证据如下。
-- **M13 通过（跨 endpoint：一端恢复中，另一端添加/导入互不阻塞）**，证据如下。其余 M1–M6、M14 尚未正式记为通过。
+- **M13 通过（跨 endpoint：一端恢复中，另一端添加/导入互不阻塞）**，证据如下。
+- **M14 通过（文件盘：首次打开失败保持未挂载，修复后再次挂载成功）**，证据如下。其余 M1–M6 尚未正式记为通过。
 
 #### M7 执行记录（2026-10-14）
 
@@ -931,6 +932,20 @@ M7 归档截图暴露：`network-draft-card` 用单层 CSS Grid，条目错误�
 | 配置 | `client.json` 5 盘：`zightch,M7-G2S1,M9-G3S1,M12-G2S2,M13-G3S2` |
 | 归档截图 | `Z:\share\uia_shots\m13-g2-recovering.png`、`m13-g3-test-online.png`、`m13-preview-ready.png`、`m13-final.png` |
 | 附注 | UIA `dismiss_dialogs` 不可点标题栏「关闭」（会匹配主窗口 chrome 并关掉 tauri-client）；只关对话框「取消」 |
+
+#### M14 执行记录（2026-10-15）
+
+| 项 | 内容 |
+| --- | --- |
+| 初态 | 正式盘含网络盘 5 项；新建 RAW 文件 `C:\Users\0\Desktop\m14-filedisk.raw`（8 MiB） |
+| 驱动 | MCP `vm_win11` / `vm_win11-uia` + 坐标/ClassName 点击；归档说明 `Z:\share\m14_file_disk_mount.py` |
+| 创建 | `添加磁盘` → `F 文件盘` → `选择现有文件` → 名称 `M14-file` → 路径上述 RAW → 创建；列表出现 `F` / `文件盘 · RAW · 8.0 MB` / 未挂载 |
+| 首次不可用 | 将文件改名为 `m14-filedisk.raw.missing` 后点 `挂载` |
+| 失败结果 | Toast：`挂载失败：打开文件盘失败：系统找不到指定的文件。 (os error 2)`；卡片主状态仍为 **未挂载**，未进入 **无效**；`client.json` 无 invalid 字段 |
+| 修复后再挂载 | 恢复文件名；`client.json` 将 `M14-file.autoMount=true` 后重启客户端 |
+| 成功结果 | `M14-file` 显示 **已挂载** + 自动挂载；摘要 `1 / 6`；主按钮变为 `拔出` |
+| 归档截图 | `Z:\share\uia_shots\m14-baseline.png`、`m14-mount-fail-toast.png`、`m14-mount-success.png` |
+| 附注 | 卡片 `挂载`/`拔出` 常不出现在浅层 UIA Button 枚举；可用 ClassName `disk-card__primary-action` 深挖或屏幕坐标点击 |
 
 本 TODO 的本地实现和自动测试已执行；PVE 记录中的 A1-A9 属于前置网络恢复模型的既有证据。
 第 7.5 节其余矩阵项完成前，不把网络盘恢复模型标记为最终完成。
