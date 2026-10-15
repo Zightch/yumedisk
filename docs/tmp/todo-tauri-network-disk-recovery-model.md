@@ -822,7 +822,8 @@ SHA-256 校验。
 - 矩阵环境已在 `vm_win11` 拉起：G2=`9737/10716`，G3=`9738/10717`，storer G2S1/G3S1/G3S2。
 - **M7 通过（协议冲突隔离）**，证据如下。
 - **M8 通过（导入预览）**，证据如下。
-- **M9 通过（导入确认）**，证据如下。其余 M1–M6、M10–M14 尚未正式记为通过。
+- **M9 通过（导入确认）**，证据如下。
+- **M10 通过（导入确认：预览后连接丢失）**，证据如下。其余 M1–M6、M11–M14 尚未正式记为通过。
 
 #### M7 执行记录（2026-10-14）
 
@@ -874,6 +875,20 @@ M7 归档截图暴露：`network-draft-card` 用单层 CSS Grid，条目错误�
 | UI | 预览关闭；列表 `3` 盘；`M9-G3S1` 以「未挂载」出现 |
 | 配置 | `client.json` 新增 `disk-5` / `M9-G3S1` / `G3S1RW0000000001` |
 | 归档截图 | `Z:\share\uia_shots\m9-preview-ready.png`、`m9-confirm-success.png` |
+
+#### M10 执行记录（2026-10-15）
+
+| 项 | 内容 |
+| --- | --- |
+| 初态 | 正式盘 `zightch`、`M7-G2S1`、`M9-G3S1`；导入目标 `M10-G3S2` → `10717` |
+| 驱动 | 本机脚本 `m10_disconnect_confirm.py`（经 MCP HTTP 调 `vm_win11` / `vm_win11-uia`），归档 `Z:\share\m10_disconnect_confirm.py` |
+| 预览 | 对话框就绪后 `确认` 可点 |
+| 注入 | 固定时序：`disconnect all` → 停止 `gateway-g3`（`9738` 不再监听）→ 立即 `ui_invoke 确认` |
+| UI | 预览保留；文案 `网络连接或会话已经失效`；列表仍 3 盘 |
+| 配置 | 确认后与恢复等待后 `client.json` 均无 `M10-G3S2` |
+| 恢复观察 | 重启 `gateway-g3` 后等待 25s；预览仍在且错误保留；后台 Auto 未把本次确认倒灌为成功 |
+| 附注 | 仅 `disconnect all` 不够：确认路径会在 session closed 后 `open_session` 重建并可能成功落盘；M10 需在确认窗口保持 transport 不可用 |
+| 归档截图 | `Z:\share\uia_shots\m10-preview-ready.png`、`m10-confirm-after-disconnect.png`、`m10-after-recovery-wait.png` |
 
 本 TODO 的本地实现和自动测试已执行；PVE 记录中的 A1-A9 属于前置网络恢复模型的既有证据。
 第 7.5 节其余矩阵项完成前，不把网络盘恢复模型标记为最终完成。
