@@ -27,8 +27,6 @@ export function mapNetworkDraftError(error: unknown, fallback: string): string {
       return "网络盘草稿正在提交";
     case "network-session-unavailable":
       return "网络连接或会话已经失效";
-    case "network-disk-mismatch":
-      return "认证材料与网络盘不匹配";
     case "network-server-url-invalid":
       return "服务器 URL 无效";
     default:

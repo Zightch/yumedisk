@@ -25,8 +25,11 @@ use crate::state::browser_import_preview::{
 };
 use crate::state::client_state::ClientState;
 use crate::state::disk_runtime::DiskRuntime;
+#[cfg(test)]
 use crate::state::disk_runtime::DiskRuntimeStore;
-use crate::state::network_client::{NetworkClientState, NetworkDiskKey, OpenedNetworkDiskSession};
+#[cfg(test)]
+use crate::state::network_client::NetworkClientState;
+use crate::state::network_client::{NetworkDiskKey, OpenedNetworkDiskSession};
 use crate::workflow::network_recovery;
 use crate::workflow::network_runtime;
 
@@ -395,6 +398,21 @@ fn prepare_preview_session(
 
     let server_url =
         ServerUrl::parse(&task.server_url).map_err(|_| "服务器 URL 无效".to_string())?;
+    let credentials = network_core::client::AuthCredentials::from_claim_code(&task.claim_code)
+        .map_err(|_| "认证或会话打开失败".to_string())?;
+    let key = NetworkDiskKey::new(server_url.to_string(), credentials.disk_id().to_string());
+    {
+        let disk_catalog = state
+            .disk_catalog
+            .lock()
+            .expect("disk catalog mutex should not be poisoned");
+        let network_client = lock_network_client(&state.network_client);
+        if let Err(error) =
+            uniqueness::ensure_unique_network_key(disk_catalog.runtime_store(), &network_client, &key, None)
+        {
+            return Err(error.message);
+        }
+    }
 
     let opened = match session_ops::open_session(
         &state.network_client,
@@ -408,18 +426,13 @@ fn prepare_preview_session(
         Err(_) => return Err("认证或会话打开失败".to_string()),
     };
 
-    let key = NetworkDiskKey::new(server_url.to_string(), opened.disk_id.clone());
     let uniqueness_result = {
-        let disk_catalog = state
-            .disk_catalog
-            .lock()
-            .expect("disk catalog mutex should not be poisoned");
         let network_client = lock_network_client(&state.network_client);
-        ensure_preview_network_disk_is_unique(
-            disk_catalog.runtime_store(),
+        uniqueness::ensure_unique_network_backend(
             &network_client,
-            &key,
-            &opened.metadata,
+            key.server_url.as_str(),
+            &opened.metadata.backend_id,
+            None,
         )
     };
     if let Err(error) = uniqueness_result {
@@ -435,6 +448,7 @@ fn prepare_preview_session(
     ))
 }
 
+#[cfg(test)]
 fn ensure_preview_network_disk_is_unique(
     runtime_store: &DiskRuntimeStore,
     network_client: &NetworkClientState,
@@ -495,14 +509,6 @@ fn submit_confirmed_preview(
                     Some(error.to_string()),
                 )
             })?;
-            if opened.disk_id != selection.remote_disk_id {
-                session_ops::unregister_session(&state.network_client, opened.logical_session_id);
-                return Err(ApiError::new(
-                    "network-disk-mismatch",
-                    "认证材料与网络盘不匹配",
-                    Some(opened.disk_id),
-                ));
-            }
             (
                 opened.logical_session_id,
                 opened.session,

@@ -428,19 +428,12 @@ pub fn commit_prepared_network_draft_submission(
                     compression_enabled: false,
                 },
             ) {
-                Ok(opened) if opened.disk_id == item.key.remote_disk_id => {
+                Ok(opened) => {
                     promoted.logical_session_id = opened.logical_session_id;
                     promoted.session = opened.session;
                     promoted.metadata = opened.metadata;
                     temporary_sessions.push(opened.logical_session_id);
                     Ok(())
-                }
-                Ok(opened) => {
-                    session_ops::unregister_session(
-                        network_client_mutex,
-                        opened.logical_session_id,
-                    );
-                    Err(NetworkClientError::InvalidState("network_disk_mismatch"))
                 }
                 Err(error) => Err(error),
             }
@@ -724,9 +717,6 @@ fn map_network_error_snapshot(error: &NetworkClientError) -> NetworkDraftErrorSn
     let (code, message) = match error {
         NetworkClientError::UnauthorizedDisk { .. } => ("network-auth-failed", "认证失败"),
         NetworkClientError::OpenRejected => ("network-session-open-failed", "会话打开失败"),
-        NetworkClientError::InvalidState("network_disk_mismatch") => {
-            ("network-disk-mismatch", "认证材料与网络盘不匹配")
-        }
         NetworkClientError::SessionUnavailable => {
             ("network-session-unavailable", "网络连接或会话已经失效")
         }
@@ -810,9 +800,6 @@ fn map_auth_error(error: NetworkClientError) -> ApiError {
             ("network-session-unavailable", "网络连接或会话已经失效")
         }
         NetworkClientError::Transport(_) => ("network-connect-failed", "网络连接失败"),
-        NetworkClientError::InvalidState("network_disk_mismatch") => {
-            ("network-disk-mismatch", "认证材料与网络盘不匹配")
-        }
         NetworkClientError::Protocol(_) => ("network-protocol-failed", "协议处理失败"),
         _ => ("network-auth-failed", "认证失败"),
     };

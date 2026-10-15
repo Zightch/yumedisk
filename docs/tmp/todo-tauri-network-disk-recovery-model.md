@@ -717,7 +717,7 @@ token TTL，默认值仍为 30 秒。
 | M8 | 导入预览 | 不存在/正在连接/在线分别覆盖 | 正常盘及 auth/open/describe 失败 | 创建 Auto session 并只检查导入盘 + connection；失败预览保留错误，不主动恢复同 endpoint 无效正式盘 |
 | M9 | 导入确认 | 预览后仍在线 | 无 | 复用预览 Auto session，检查当前 connection/session binding 与冲突后提交；不得重复 auth/open |
 | M10 | 导入确认 | 预览后连接丢失，或正式 session open 后 RouteLost | transport/route 故障 | 本次确认失败且预览页保持；后台后续恢复不能改写为成功 |
-| M11 | 导入预览/确认 | 在线 | 重复 remote disk、重复 backend、认证材料变化分别覆盖 | 页面显示准确错误，不新增配置、卡片或孤儿 session |
+| M11 | 导入预览/确认 | 在线 | 重复 remote disk、重复 backend 分别覆盖 | 页面显示准确错误，不新增配置、卡片或孤儿 session |
 | M12 | 草稿或导入 | endpoint 有正常盘、无效盘和连接中盘的组合 | 执行前台操作 | 只以连接级状态决定等待；无效正式盘恢复由后台独立推进，正常盘不受干扰 |
 | M13 | 跨 endpoint | 一个 endpoint 正在恢复，另一个在线或不存在 | 在另一 endpoint 添加/导入 | 两个 endpoint 并行且互不阻塞，不共享错误状态 |
 | M14 | 文件盘挂载 | 文件首次不可用 | 修复路径或占用后再次挂载 | 始终保持未挂载而非无效，第二次可以成功 |
@@ -823,7 +823,8 @@ SHA-256 校验。
 - **M7 通过（协议冲突隔离）**，证据如下。
 - **M8 通过（导入预览）**，证据如下。
 - **M9 通过（导入确认）**，证据如下。
-- **M10 通过（导入确认：预览后连接丢失）**，证据如下。其余 M1–M6、M11–M14 尚未正式记为通过。
+- **M10 通过（导入确认：预览后连接丢失）**，证据如下。
+- **M11 通过（导入预览/确认：重复 remote disk / backend）**，证据如下。其余 M1–M6、M12–M14 尚未正式记为通过。
 
 #### M7 执行记录（2026-10-14）
 
@@ -889,6 +890,17 @@ M7 归档截图暴露：`network-draft-card` 用单层 CSS Grid，条目错误�
 | 恢复观察 | 重启 `gateway-g3` 后等待 25s；预览仍在且错误保留；后台 Auto 未把本次确认倒灌为成功 |
 | 附注 | 仅 `disconnect all` 不够：确认路径会在 session closed 后 `open_session` 重建并可能成功落盘；M10 需在确认窗口保持 transport 不可用 |
 | 归档截图 | `Z:\share\uia_shots\m10-preview-ready.png`、`m10-confirm-after-disconnect.png`、`m10-after-recovery-wait.png` |
+
+#### M11 执行记录（2026-10-15）
+
+| 项 | 内容 |
+| --- | --- |
+| 初态 | 正式盘 `zightch`、`M7-G2S1`、`M9-G3S1`；G3 fault clear；`client.json` 3 盘 |
+| 驱动 | 本机脚本 `m11_import_conflicts.py`（MCP HTTP → `vm_win11` / `vm_win11-uia`），归档 `Z:\share\m11_import_conflicts.py` |
+| 重复 remote | 再导入 `M11-dup-remote` = `G3S1RW…` → `10717`；预览文案 `网络盘已存在`；确认禁用；取消后配置仍 3 盘 |
+| 重复 backend | 再导入 `M11-dup-backend` = `G3S1RO…`（同 storer backend）；预览文案 `网络盘后端冲突`；确认禁用；取消后配置仍 3 盘 |
+| 代码调整 | 删除不可达的 `network-disk-mismatch`（claim 前 16 字即 disk_id，导入/草稿重建路径两侧必然相等）；导入 prepare 将 `ensure_unique_network_key` 前移到 `open_session` 之前，避免同盘已打开时先报「认证或会话打开失败」 |
+| 归档截图 | `Z:\share\uia_shots\m11-baseline.png`、`m11-dup-remote.png`、`m11-dup-backend.png` |
 
 本 TODO 的本地实现和自动测试已执行；PVE 记录中的 A1-A9 属于前置网络恢复模型的既有证据。
 第 7.5 节其余矩阵项完成前，不把网络盘恢复模型标记为最终完成。
