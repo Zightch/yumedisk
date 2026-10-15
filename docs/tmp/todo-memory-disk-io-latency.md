@@ -23,7 +23,7 @@
 
 ## 2. 当前现状
 
-1M 顺序读 Q1T1 已经从 61.91 MiB/s 提到 519.30 MiB/s，4K 随机读 Q1T1 从 61.97 IOPS 提到 3565.20 IOPS，两处的时钟量子等待已经移除。完整对照表见 [`docs/progress/2026-10-15.md`](../progress/2026-10-15.md) 的「内存盘链路读延迟修复（P0）」。
+1M 顺序读 Q1T1 已经从 61.91 MiB/s 提到 519.30 MiB/s，4K 随机读 Q1T1 从 61.97 IOPS 提到 3565.20 IOPS，两处的时钟量子等待已经移除。8 组对照见表 [`docs/progress/2026-10-15.md`](../progress/2026-10-15.md) 的「内存盘链路读延迟修复（P0）」。
 
 剩余的等待和拷贝集中在四层，按 2026-10-15 的实测和代码走查结果列出：
 
@@ -48,13 +48,13 @@
 
 候选位置按先验概率排列：
 
-- `windows/AppKernel/src/disk/ak_disk.c` 读 worker：worker 数量为 12，每 worker 8 个读槽。Q8T1 只有 8 个请求在飞，可能落在同一 worker 上，也可能是 8 个 worker 各一个。同一 worker 内 drain 会批量收割，不同 worker 各自独立等待。
+- `windows/AppKernel/src/disk/ak_disk.c` 读 worker：worker 数量为 12，每 worker 8 个读槽。Q8T1 只有 8 个请求未完成，可能落在同一 worker 上，也可能是 8 个 worker 各一个。同一 worker 内 drain 会批量收割，不同 worker 各自独立等待。
 - `windows/AppKernel/src/protocol/ak_protocol.c` 的 `AkProtocolAsyncIoBegin`：`AkDiskBeginReadAckAsync` 把读槽的 `ReadDataBuffer` 作为 `DeviceIoControl` 的输出缓冲传给 `IOCTL_YUMEDISK_APP_COMMAND`，长度是当时的 `DataLength`。需要确认驱动从哪个方向搬运这 1 MiB，以及这是否在每笔读上多付一次内核拷贝。
 - `windows/shared/yumedisk_proto.h` 与驱动读路径：确认 `READ_ACK` 的数据是在调用线程内同步搬完，还是挂到 work item 上。
 
 ### 4.2 已知的读槽缓冲别名边界
 
-`AkDiskDispatchPendingReadAcks` 把 `ack_context->DataBuffer` 指向 `slot_context->ReadDataBuffer`，然后 `AkDiskResetReadSlotPendingState` 释放该读槽供下次投递。正常路径下驱动先完成 `READ_ACK` 再交付下一个读请求，`AkDiskDrainCompletedReadPlane` 也先查 ack 再查 slot，所以不会读到被覆盖的缓冲。当 `AkDiskHandleReadAckCompletion` 走可恢复错误分支时，`HasPayload` 和 `DataBuffer` 都保留，而读槽已经可以被新完成覆盖。改动这一块时要一并处理，不额外扩大暴露。
+`AkDiskDispatchPendingReadAcks` 把 `ack_context->DataBuffer` 指向 `slot_context->ReadDataBuffer`，然后 `AkDiskResetReadSlotPendingState` 释放该读槽供下次投递。正常路径下驱动先完成 `READ_ACK` 再交付下一个读请求，`AkDiskDrainCompletedReadPlane` 也先查 ack 再查 slot，所以不会读到被覆盖的缓冲。当 `AkDiskHandleReadAckCompletion` 走可恢复错误分支时，`HasPayload` 和 `DataBuffer` 都保留，而读槽已经可以被新完成覆盖。改动这一块时一并处理这个分支。
 
 ## 5. 问题约束
 
@@ -67,7 +67,7 @@
 
 ## 6. 开发原则
 
-- 一次只改一条推进链，每改一条就在 `vm_win11` 上跑完整 8 组复测，保留修复前后的两个二进制和 SHA-256。
+- 一次只改一条推进链，每改一条就在 `vm_win11` 上把 8 组全部复测一遍，保留修复前后的两个二进制和 SHA-256。
 - 先量后改。每个改动都要能指到具体的计数器或延迟数字，不能只凭代码观感。
 - 去掉冗余拷贝优先于新增缓冲池。新增结构前先判断能不能靠删除已有结构解决。
 - 读写两条 worker 循环各自写清每轮是单步推进还是批量处理，不把两种语义混在一个循环体里靠分支临时决定。
