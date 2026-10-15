@@ -140,16 +140,16 @@ pub fn eject_network_disk(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
-    network_client_mutex: &Mutex<NetworkClientState>,
+    _network_client_mutex: &Mutex<NetworkClientState>,
     allow_cache_busy: bool,
 ) -> Result<(), ApiError> {
-    let (key, target_id) = {
+    let (target_id, capacity_bytes, source_read_only) = {
         let runtime = runtime_store
             .find_runtime(local_disk_id)
             .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
-        let (server_url, remote_disk_id) = runtime
-            .network_key()
-            .ok_or_else(|| ApiError::new("disk-not-network", "磁盘不是网络盘", None))?;
+        if runtime.network_key().is_none() {
+            return Err(ApiError::new("disk-not-network", "磁盘不是网络盘", None));
+        }
         let target_id = runtime.mounted_target_id().ok_or_else(|| {
             ApiError::new(
                 "disk-not-mounted",
@@ -157,7 +157,11 @@ pub fn eject_network_disk(
                 Some(local_disk_id.to_string()),
             )
         })?;
-        (NetworkDiskKey::new(server_url, remote_disk_id), target_id)
+        (
+            target_id,
+            runtime.capacity_bytes(),
+            runtime.source_read_only(),
+        )
     };
 
     let cache_busy = backend
@@ -179,14 +183,13 @@ pub fn eject_network_disk(
         .ok_or_else(|| ApiError::new("eject-disk-failed", "拔出磁盘失败", Some(error_text)))?;
     drop(media);
 
-    // Eject intentionally unregisters the logical session. Without a live Auto
-    // session the runtime cannot stay "Unmounted" (ready to mount); it must
-    // become Invalid until the user retries recovery.
-    let _ = cleanup::close_opened_session_for_cleanup(network_client_mutex, &key);
+    // Eject only detaches the Windows mount. The Auto logical session stays
+    // resident so the card can remain Unmounted and remount without recovery.
+    // Session cleanup belongs to process exit, permanent delete commit, or fault.
     let runtime = runtime_store
         .find_runtime_mut(local_disk_id)
         .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
-    runtime.set_network_invalid(NETWORK_SESSION_MISSING_REASON.to_string());
+    runtime.set_network_unmounted(capacity_bytes, source_read_only);
     Ok(())
 }
 
@@ -211,16 +214,24 @@ pub fn prepare_deleted_network_runtime(
         );
     }
 
+    // Keep the Auto session through the undo window so undo can restore a
+    // remountable disk. Permanent cleanup happens in commit_deleted_network_session.
     if let Some((server_url, remote_disk_id)) = removed_runtime.runtime.network_key() {
         let key = NetworkDiskKey::new(server_url, remote_disk_id);
         lock_network_client(network_client_mutex).cancel_recovery(&key);
-        let _ = cleanup::close_opened_session_for_cleanup(network_client_mutex, &key);
     }
 
-    removed_runtime
-        .runtime
-        .set_network_invalid(NETWORK_SESSION_MISSING_REASON.to_string());
     Ok(())
+}
+
+pub fn commit_deleted_network_session(
+    removed_runtime: &RemovedDiskRuntime,
+    network_client_mutex: &Mutex<NetworkClientState>,
+) {
+    if let Some((server_url, remote_disk_id)) = removed_runtime.runtime.network_key() {
+        let key = NetworkDiskKey::new(server_url, remote_disk_id);
+        let _ = cleanup::close_opened_session_for_cleanup(network_client_mutex, &key);
+    }
 }
 
 fn map_mount_error(error: NetworkClientError) -> ApiError {
@@ -469,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_deleted_network_runtime_closes_unmounted_opened_session() {
+    fn prepare_deleted_network_runtime_keeps_session_for_undo_window() {
         let backend = BackendContext::default();
         let (key, opened_session, session_handle) =
             build_opened_session("zydn://127.0.0.1:9007", "Z9y8X7w6V5u4T3s2", 21);
@@ -503,19 +514,28 @@ mod tests {
         prepare_deleted_network_runtime(&backend, &mut removed_runtime, &network_client_mutex)
             .expect("unmounted delete should succeed");
 
-        assert!(session_handle.ensure_usable().is_err());
+        assert!(!session_handle.is_closed());
+        assert!(!session_handle.is_terminal());
         assert_eq!(
             removed_runtime.runtime.status(),
-            &DiskRuntimeStatus::Invalid {
-                reason: NETWORK_SESSION_MISSING_REASON.to_string(),
-            }
+            &DiskRuntimeStatus::Unmounted
         );
 
+        {
+            let network_client = network_client_mutex
+                .lock()
+                .expect("network client mutex should not be poisoned");
+            assert!(network_client.opened_session(&key).is_some());
+            assert!(network_client.pending_recoveries().is_empty());
+        }
+
+        super::commit_deleted_network_session(&removed_runtime, &network_client_mutex);
+
+        assert!(session_handle.is_closed() || session_handle.ensure_usable().is_err());
         let network_client = network_client_mutex
             .lock()
             .expect("network client mutex should not be poisoned");
         assert!(network_client.opened_session(&key).is_none());
-        assert!(network_client.pending_recoveries().is_empty());
     }
 
     #[test]

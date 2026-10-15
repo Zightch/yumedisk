@@ -66,8 +66,9 @@ host 或端口在共享 `ServerUrl` 解析边界拒绝。重复检查集中在 `
 - 网络盘可以处于 `Invalid`，表示尚未建立或已经终止的不可恢复逻辑 session。
 - “连接中”是网络盘卡片右上角辅助字段，不是第四种主状态；它覆盖启动初次连接、自动恢复和用户提交的无效盘恢复。
 - 已挂载网络盘发生可恢复断线时保持 `Mounted + 连接中`，未挂载网络盘保持 `Unmounted + 连接中`。
-- `Unmounted` 只表示“逻辑 session 仍可用、尚未挂到 Windows”。主动拔出会注销 logical session，
-  因此拔出后必须进入 `Invalid`（原因如“网络盘会话未打开”），不能继续显示 `Unmounted`。
+- `Unmounted` 表示“逻辑 session 仍可用、尚未挂到 Windows”。主动拔出只卸下 Backend target /
+  Windows 挂载，保持 Auto logical session 常驻，卡片回到 `Unmounted`，可再次挂载而无需恢复。
+- 逻辑 session 只在进程退出、彻底删除网络盘（撤销窗口结束后的 commit）、或故障/terminal 路径清理。
 - 运行时 reconcile 会纠正“卡片仍是已挂载/未挂载，但 opened session 已缺失、已关闭或 terminal”
   的漂移；正在恢复（pending recovery 或 session 重连中）的盘保持原主状态并显示“连接中”。
 - 无效网络盘点击“重试无效网络盘”后显示 `Invalid + 连接中`；成功后清除无效原因和连接中字段。
@@ -150,7 +151,8 @@ recovery worker
 ```
 
 恢复入口不扫描配置、不重建内存盘、不执行文件盘重新发现，也不等待网络、认证、metadata 或挂载结束。
-重复点击只增加尚未存在的盘键。shutdown、删除或拔出后，pending 意图会被清理，迟到结果不能复活对象。
+重复点击只增加尚未存在的盘键。shutdown、开始删除（进入撤销窗口）后，pending 意图会被清理；拔出
+不清理 logical session。迟到结果不能复活已删除或已退出的对象。
 
 同一个 endpoint 的多个逻辑盘共享 `NetworkRuntime` 的物理连接。worker 在整组任务期间持有 active acquire
 lease，即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一个逻辑盘开始前被空闲回收。逻辑盘故障只
@@ -204,9 +206,10 @@ reconcile 负责：
 - 旧 generation、旧 revision、已删除盘和已替换 session 的迟到事件直接丢弃。
 - media invalidation 与 network terminal 在同一 reconcile 闸口收束，避免重复清理。
 
-主动拔出、删除、草稿取消和应用退出通过 logical session 注销。应用退出先标记 exiting，清空 Tauri 的
-opened/draft/pending recovery 状态，再调用 `NetworkRuntime::close_all()`。关闭、删除或 shutdown 之后的恢复
-任务只允许关闭自己持有的临时 session，不得插入新的正式 session。
+主动拔出只卸挂载，不注销 formal Auto logical session。草稿取消、应用退出，以及网络盘彻底删除
+（`commit_deleted_disk`，撤销窗口结束后）才注销对应 logical session。应用退出先标记 exiting，清空
+Tauri 的 opened/draft/pending recovery 状态，再调用 `NetworkRuntime::close_all()`。关闭、彻底删除或
+shutdown 之后的恢复任务只允许关闭自己持有的临时 session，不得插入新的正式 session。
 
 ## 启动和 UI 协作
 

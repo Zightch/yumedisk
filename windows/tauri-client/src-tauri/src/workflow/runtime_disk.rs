@@ -120,3 +120,12 @@ pub fn prepare_deleted_runtime(
         disk_service::prepare_deleted_local_runtime(backend, removed_runtime)
     }
 }
+
+pub fn commit_deleted_runtime(
+    removed_runtime: &RemovedDiskRuntime,
+    network_client_mutex: &Mutex<NetworkClientState>,
+) {
+    if removed_runtime.runtime.is_network() {
+        runtime_flow::commit_deleted_network_session(removed_runtime, network_client_mutex);
+    }
+}

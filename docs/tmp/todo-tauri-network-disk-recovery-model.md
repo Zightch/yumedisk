@@ -130,7 +130,7 @@ yumedisk://network?action=retry-invalid-network-disks
 - 文件盘打开失败只返回本次挂载错误并保持 `Unmounted`，不再写入持久化 `Invalid`。
 - 增加恢复意图、endpoint 分组协调器、后台 worker、revision 和唤醒 revision。
 - 正式网络盘统一使用 `ReconnectPolicy::Auto`；启动恢复、自动恢复和“重试无效网络盘”共享同一恢复入口。
-- 删除、拔出、terminal 清理和 shutdown 都会取消待恢复任务，迟到结果不能复活旧对象。
+- 删除准备、terminal 清理和 shutdown 会取消待恢复任务；拔出只卸挂载并保持 Auto session。迟到结果不能复活旧对象。
 - 草稿添加和导入预览使用 `Auto`，最终提交时优先复用现有 session；session 已关闭或 terminal 时在锁外使用保存
   的领盘码重建 Auto auth/open/describe，并在短锁闸口复核唯一性和草稿 revision。
 - UI、单实例协议和后端动作统一使用“连接中”和“重试无效网络盘”语义。

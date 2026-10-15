@@ -120,8 +120,8 @@ where
 
 /// Network disks that are still Mounted/Unmounted must own a usable Auto session
 /// (or an in-flight recovery). Otherwise the card lies as "未挂载" while the
-/// logical connection is already gone — especially after eject, long idle, or a
-/// missed terminal event.
+/// logical connection is already gone — for example after a fault/terminal path,
+/// long idle, or a missed terminal event. Eject itself keeps the session.
 fn reconcile_missing_or_dead_sessions(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,

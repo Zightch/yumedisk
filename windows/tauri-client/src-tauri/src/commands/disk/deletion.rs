@@ -108,7 +108,7 @@ pub(super) fn commit_deleted_disk(
         .lock()
         .expect("disk catalog mutex should not be poisoned");
 
-    disk_catalog
+    let pending_deletion = disk_catalog
         .commit_pending_deletion(&request.deletion_id)
         .ok_or_else(|| {
             ApiError::new(
@@ -117,6 +117,11 @@ pub(super) fn commit_deleted_disk(
                 Some(request.deletion_id),
             )
         })?;
+
+    runtime_disk::commit_deleted_runtime(
+        &pending_deletion.removed_runtime,
+        &state.network_client,
+    );
 
     Ok(())
 }
