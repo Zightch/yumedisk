@@ -102,6 +102,8 @@
 当前仓库已经存在以下合法模式，这些模式本身不冲突，但各自职责必须保持清楚：
 
 - `BackendRust` 的托管队列接口对外是单元素 `poll_*`；上层如需清空当前积压，应在调用层显式循环。
+- AppKernel 的读 worker 是常驻 worker，每轮批量推进一次当前可见工作：投出可用读槽、收割已完成的 slot 和 ack、把收割到的读数据派发成 `READ_ACK`。`AkDiskDrainCompletedReadPlane` 通过 `out_drained` 报告本轮是否收割到完成；收割到就立即开始下一轮，只有确认没有新完成时才用 `WaitForMultipleObjects(..., AK_DISK_SLOT_ENGINE_POLL_MS)` 等待下一个完成事件。读数据和 `READ_ACK` 必须在同一轮内衔接，否则每个读会多付一次等待周期。
+- AppKernel 的写 worker 是常驻 worker，每轮投出可用写槽后收割已完成的 slot，再进入等待。写槽的持久化确认由 `WRITE_ACK_BATCH` 独立承担，写 worker 不派发 ack。
 - `rust-cli` 和 `tauri-client` 的后台同步、reaper、event reconcile 更偏“单次唤醒后处理完当前积压”。
 - YDDR 进程内只允许一个 incident coordinator，统一分配事故 ID 和固定 5 秒增强窗口；窗口内的产品、WinAPI、transport/session、cache 和 drop 触发只能加入已有主 ID。独立 `yumedisk-diagnostic-incident` worker 拥有 start/final/session-final snapshot 与 summary 写入权，普通命令和 final stop 各有有界通道，事故业务线程不执行 snapshot 回调。
 - YDDR recorder 的事件落盘容量固定分为 normal、incident、finalization 三段：默认 512 MiB session 中为 incident 单独保留 16 MiB、为最终结束保留 2 MiB。只有 `incident_id != 0` 的事件和其栈字典进入独立 incident 通道并使用 incident reserve；普通 critical 仍属于 normal 区。incident reserve 只决定容量来源，分片保护只由 collector 尚未完成的 incident `post/final` 固定快照决定；快照完成后的迟到 incident 事件不得重新建立滑动窗口淘汰屏障。collector 顺序固定为 control、incident、critical、normal，incident reserve 耗尽只关闭事故区并写独立 marker，不能挤占 session-final/complete 所需的 finalization reserve。

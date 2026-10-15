@@ -1604,11 +1604,18 @@ static AK_STATUS AkDiskDrainCompletedReadPlane(
     HANDLE control_file,
     AK_READ_SLOT_CONTEXT* slot_contexts,
     AK_READ_ACK_CONTEXT* ack_contexts,
-    UINT32 slot_count)
+    UINT32 slot_count,
+    BOOLEAN* out_drained)
 {
     UINT32 index;
     BOOLEAN progressed;
+    BOOLEAN drained;
 
+    if (out_drained != NULL) {
+        *out_drained = FALSE;
+    }
+
+    drained = FALSE;
     do {
         progressed = FALSE;
 
@@ -1653,7 +1660,15 @@ static AK_STATUS AkDiskDrainCompletedReadPlane(
 
             progressed = TRUE;
         }
+
+        if (progressed) {
+            drained = TRUE;
+        }
     } while (progressed);
+
+    if (out_drained != NULL) {
+        *out_drained = drained;
+    }
 
     return AK_STATUS_SUCCESS;
 }
@@ -2528,47 +2543,37 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
         }
     }
 
+    /* 常驻读 worker，每轮批量推进一次当前可见工作：
+       投出可用读槽 -> 收割已完成的 slot/ack -> 把收割到的读数据派发成 READ_ACK。
+       只要本轮收割到任何完成，就立即开始下一轮，不进入等待；只有确认没有新完成时才
+       阻塞等待下一个完成事件。 */
     for (;;) {
         UINT32 wait_count;
         DWORD wait_status;
+        BOOLEAN drained;
 
-        wait_count = 0u;
+        drained = FALSE;
 
         if (!shutting_down && !AkDiskIsStopRequested(disk)) {
-            status = AkDiskDispatchPendingReadAcks(
-                disk,
-                control_file,
-                session_id,
-                slot_contexts,
-                ack_contexts,
-                worker->SlotCount);
-            if (status != AK_STATUS_SUCCESS) {
-                AkDiskRecordCommandFailure(disk, status);
-                AkDiskSetBroken(disk, status);
-                shutting_down = TRUE;
-            }
+            for (index = 0u; index < worker->SlotCount; ++index) {
+                AK_READ_SLOT_CONTEXT* slot_context;
 
-            if (!shutting_down) {
-                for (index = 0u; index < worker->SlotCount; ++index) {
-                    AK_READ_SLOT_CONTEXT* slot_context;
+                slot_context = &slot_contexts[index];
+                if (slot_context->Active || slot_context->AckPending ||
+                    !AkDiskIsRetryReady(slot_context->RetryTick)) {
+                    continue;
+                }
 
-                    slot_context = &slot_contexts[index];
-                    if (slot_context->Active || slot_context->AckPending ||
-                        !AkDiskIsRetryReady(slot_context->RetryTick)) {
-                        continue;
-                    }
-
-                    status = AkDiskPostReadSlotAsync(
-                        disk,
-                        control_file,
-                        session_id,
-                        slot_context);
-                    if (status != AK_STATUS_SUCCESS) {
-                        AkDiskRecordCommandFailure(disk, status);
-                        AkDiskSetBroken(disk, status);
-                        shutting_down = TRUE;
-                        break;
-                    }
+                status = AkDiskPostReadSlotAsync(
+                    disk,
+                    control_file,
+                    session_id,
+                    slot_context);
+                if (status != AK_STATUS_SUCCESS) {
+                    AkDiskRecordCommandFailure(disk, status);
+                    AkDiskSetBroken(disk, status);
+                    shutting_down = TRUE;
+                    break;
                 }
             }
         } else {
@@ -2603,11 +2608,31 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
             control_file,
             slot_contexts,
             ack_contexts,
-            worker->SlotCount);
+            worker->SlotCount,
+            &drained);
         if (status != AK_STATUS_SUCCESS) {
             AkDiskRecordCommandFailure(disk, status);
             AkDiskSetBroken(disk, status);
             shutting_down = TRUE;
+        }
+
+        if (!shutting_down) {
+            status = AkDiskDispatchPendingReadAcks(
+                disk,
+                control_file,
+                session_id,
+                slot_contexts,
+                ack_contexts,
+                worker->SlotCount);
+            if (status != AK_STATUS_SUCCESS) {
+                AkDiskRecordCommandFailure(disk, status);
+                AkDiskSetBroken(disk, status);
+                shutting_down = TRUE;
+            }
+        }
+
+        if (drained && !shutting_down) {
+            continue;
         }
 
         wait_count = 0u;
