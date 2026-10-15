@@ -118,10 +118,7 @@ pub(super) fn commit_deleted_disk(
             )
         })?;
 
-    runtime_disk::commit_deleted_runtime(
-        &pending_deletion.removed_runtime,
-        &state.network_client,
-    );
+    runtime_disk::commit_deleted_runtime(&pending_deletion.removed_runtime, &state.network_client);
 
     Ok(())
 }

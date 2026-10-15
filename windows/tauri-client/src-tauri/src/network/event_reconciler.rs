@@ -145,9 +145,7 @@ fn reconcile_missing_or_dead_sessions(
                 }
                 match network_client.opened_session(&key) {
                     None => Some((key, NETWORK_SESSION_MISSING_REASON)),
-                    Some(opened)
-                        if opened.session.is_closed() || opened.session.is_terminal() =>
-                    {
+                    Some(opened) if opened.session.is_closed() || opened.session.is_terminal() => {
                         Some((key, NETWORK_SESSION_MISSING_REASON))
                     }
                     Some(_) => None,

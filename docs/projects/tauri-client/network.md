@@ -250,15 +250,19 @@ urgent、normal 选择。TLS I/O pump 明确推进 `read_tls`、TLS record、明
 
 ## 代码落点
 
-- `windows/network-core/src/network_runtime.rs`：endpoint、matrix、logical session 和 Auto 打开边界。
+- `windows/network-core/src/network_runtime/`：endpoint、matrix、logical session 和 Auto 打开边界。
 - `windows/network-core/src/matrix_runtime.rs`：endpoint/session/binding 状态与 generation 校验。
-- `windows/network-core/src/reconnectable_session.rs`：endpoint 自动重连和逻辑 session 恢复。
+- `windows/network-core/src/reconnectable_session/`：endpoint 自动重连和逻辑 session 恢复。
+- `windows/network-core/src/disk_session/`：数据面 `ReadAt`/`WriteAt` 与 session 生命周期。
+- `windows/network-core/src/transport_client/`：frame 编解码、writer 队列与 readiness 驱动。
+- `windows/network-core/src/gateway_connection/`：session/auth 状态机、心跳循环与错误映射。
 - `windows/tauri-client/src-tauri/src/state/network_client/`：正式 session、draft、恢复意图和信号。
 - `windows/tauri-client/src-tauri/src/network/session_ops.rs`：Tauri 到 `NetworkRuntime` 的唯一 session 入口。
-- `windows/tauri-client/src-tauri/src/network/draft_flow.rs`：草稿 prepare、Auto 接管、commit 和 cleanup。
+- `windows/tauri-client/src-tauri/src/network/draft_flow/`：草稿 prepare、Auto 接管、commit 和 cleanup。
 - `windows/tauri-client/src-tauri/src/workflow/network_recovery.rs`：无效网络盘恢复 coordinator/worker。
 - `windows/tauri-client/src-tauri/src/network/event_reconciler.rs`：terminal、data-changed、media 统一收束。
-- `windows/tauri-client/src-tauri/src/browser_import_preview.rs`：导入 preview prepare、Auto 接管和确认。
+- `windows/tauri-client/src-tauri/src/browser_import_preview/`：导入 preview prepare、Auto 接管和确认。
+- `windows/tauri-client/src-tauri/src/backend/disk_service/`：本地磁盘的创建、挂载、弹出、更新与查询。
 - `windows/tauri-client/src/features/homeBootstrap/useHomeBootstrap.ts`：快照刷新和自动挂载。
 
 ## 验证边界

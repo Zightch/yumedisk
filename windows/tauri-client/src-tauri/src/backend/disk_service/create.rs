@@ -1,0 +1,308 @@
+//! Disk creation: memory-backed and file-backed.
+
+use crate::api_error::ApiError;
+use crate::backend::memory_media::DenseMemoryMedia;
+use crate::backend::memory_media::DenseMemoryMediaError;
+use crate::backend::memory_media::SparseMemoryMedia;
+use crate::backend::persistence_service;
+use crate::state::disk_runtime::DiskRuntime;
+use crate::state::disk_runtime::DiskRuntimeStatus;
+use crate::state::disk_runtime::DiskRuntimeStore;
+use crate::state::disk_runtime::FileMediaKind;
+use crate::state::disk_runtime::MemoryMediaKind;
+use backend_rust::Media;
+use rfd::FileDialog;
+use std::fs::OpenOptions;
+use std::path::PathBuf;
+
+use super::*;
+
+const MIB_BYTES: u64 = 1024 * 1024;
+const MAX_DENSE_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
+
+pub fn create_memory_disk(
+    runtime_store: &mut DiskRuntimeStore,
+    request: CreateMemoryDiskRequest,
+) -> Result<String, ApiError> {
+    let disk_name = request.disk_name.trim();
+    if disk_name.is_empty() {
+        return Err(ApiError::new("invalid-disk-name", "磁盘名称不能为空", None));
+    }
+
+    if request.capacity_mib == 0 {
+        return Err(ApiError::new(
+            "invalid-disk-capacity",
+            "容量必须是大于 0 的 MiB 整数",
+            None,
+        ));
+    }
+
+    let capacity_bytes = request.capacity_mib.checked_mul(MIB_BYTES).ok_or_else(|| {
+        ApiError::new(
+            "invalid-disk-capacity",
+            "容量必须是大于 0 的 MiB 整数",
+            None,
+        )
+    })?;
+
+    let memory_kind = resolve_memory_kind(request.requested_memory_kind, capacity_bytes);
+    let media = create_memory_media(memory_kind, capacity_bytes)?;
+    let local_disk_id = runtime_store.allocate_local_disk_id();
+
+    runtime_store.insert_runtime(DiskRuntime::new_memory(
+        local_disk_id.clone(),
+        disk_name.to_string(),
+        request.auto_mount,
+        false,
+        request.read_split_bytes,
+        memory_kind,
+        capacity_bytes,
+        media,
+    ));
+
+    Ok(local_disk_id)
+}
+
+pub fn pick_raw_file_path() -> Option<String> {
+    FileDialog::new()
+        .set_title("选择文件")
+        .pick_file()
+        .map(|path| path.display().to_string())
+}
+
+pub fn pick_new_raw_file_path() -> Option<String> {
+    FileDialog::new()
+        .set_title("选择新文件位置")
+        .save_file()
+        .map(|path| path.display().to_string())
+}
+
+pub fn create_file_disk(
+    runtime_store: &mut DiskRuntimeStore,
+    request: CreateFileDiskRequest,
+) -> Result<String, ApiError> {
+    let disk_name = request.disk_name.trim();
+    if disk_name.is_empty() {
+        return Err(ApiError::new("invalid-disk-name", "磁盘名称不能为空", None));
+    }
+
+    let file_path = request.file_path.trim();
+    if file_path.is_empty() {
+        return Err(ApiError::new("invalid-file-path", "文件路径不能为空", None));
+    }
+
+    ensure_unique_file_path(runtime_store, file_path)?;
+
+    let local_disk_id = runtime_store.allocate_local_disk_id();
+
+    let runtime = match persistence_service::probe_raw_file_media(file_path) {
+        Ok(probe) => DiskRuntime::new_file(
+            local_disk_id.clone(),
+            disk_name.to_string(),
+            request.auto_mount,
+            request.configured_read_only,
+            request.read_split_bytes,
+            FileMediaKind::RawFile,
+            file_path.to_string(),
+            probe.capacity_bytes,
+            probe.read_only,
+            DiskRuntimeStatus::Unmounted,
+            None,
+        ),
+        Err(_) => DiskRuntime::new_file(
+            local_disk_id.clone(),
+            disk_name.to_string(),
+            request.auto_mount,
+            request.configured_read_only,
+            request.read_split_bytes,
+            FileMediaKind::RawFile,
+            file_path.to_string(),
+            0,
+            false,
+            DiskRuntimeStatus::Unmounted,
+            None,
+        ),
+    };
+
+    runtime_store.insert_runtime(runtime);
+    Ok(local_disk_id)
+}
+
+pub fn create_new_file_disk(
+    runtime_store: &mut DiskRuntimeStore,
+    request: CreateNewFileDiskRequest,
+) -> Result<String, ApiError> {
+    let disk_name = request.disk_name.trim();
+    if disk_name.is_empty() {
+        return Err(ApiError::new("invalid-disk-name", "磁盘名称不能为空", None));
+    }
+
+    let file_path = request.file_path.trim();
+    if file_path.is_empty() {
+        return Err(ApiError::new("invalid-file-path", "文件路径不能为空", None));
+    }
+
+    ensure_unique_file_path(runtime_store, file_path)?;
+
+    if request.capacity_mib == 0 {
+        return Err(ApiError::new(
+            "invalid-disk-capacity",
+            "容量必须是大于 0 的 MiB 整数",
+            None,
+        ));
+    }
+
+    if request.file_format != CreateFileFormat::Raw {
+        return Err(ApiError::new(
+            "unsupported-file-format",
+            "当前阶段只支持 RAW",
+            None,
+        ));
+    }
+
+    let capacity_bytes = request.capacity_mib.checked_mul(MIB_BYTES).ok_or_else(|| {
+        ApiError::new(
+            "invalid-disk-capacity",
+            "容量必须是大于 0 的 MiB 整数",
+            None,
+        )
+    })?;
+
+    let file_path_buf = PathBuf::from(file_path);
+    let parent_path = file_path_buf.parent().ok_or_else(|| {
+        ApiError::new(
+            "invalid-file-path",
+            "文件路径必须包含父目录",
+            Some(file_path.to_string()),
+        )
+    })?;
+
+    if !parent_path.is_dir() {
+        return Err(ApiError::new(
+            "invalid-file-path",
+            "目标目录不存在",
+            Some(parent_path.display().to_string()),
+        ));
+    }
+
+    if file_path_buf.exists() {
+        return Err(ApiError::new(
+            "file-already-exists",
+            "目标文件已存在",
+            Some(file_path.to_string()),
+        ));
+    }
+
+    create_raw_file(&file_path_buf, capacity_bytes)?;
+
+    match create_file_disk(
+        runtime_store,
+        CreateFileDiskRequest {
+            disk_name: request.disk_name,
+            file_path: request.file_path,
+            auto_mount: request.auto_mount,
+            configured_read_only: false,
+            read_split_bytes: request.read_split_bytes,
+        },
+    ) {
+        Ok(local_disk_id) => Ok(local_disk_id),
+        Err(error) => {
+            let _ = std::fs::remove_file(&file_path_buf);
+            Err(error)
+        }
+    }
+}
+
+fn ensure_unique_file_path(
+    runtime_store: &DiskRuntimeStore,
+    file_path: &str,
+) -> Result<(), ApiError> {
+    let normalized_candidate = persistence_service::normalize_full_file_path(file_path)?;
+
+    for runtime in runtime_store.runtimes() {
+        let Some(existing_file_path) = runtime.file_path() else {
+            continue;
+        };
+        let Ok(normalized_existing) =
+            persistence_service::normalize_full_file_path(existing_file_path)
+        else {
+            continue;
+        };
+
+        if normalized_existing == normalized_candidate {
+            return Err(ApiError::new(
+                "file-disk-duplicate",
+                persistence_service::DUPLICATE_FILE_REASON,
+                Some(existing_file_path.to_string()),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_memory_kind(
+    requested_kind: RequestedMemoryMediaKind,
+    capacity_bytes: u64,
+) -> MemoryMediaKind {
+    match requested_kind {
+        RequestedMemoryMediaKind::DenseMem => MemoryMediaKind::DenseMem,
+        RequestedMemoryMediaKind::SparseMem => MemoryMediaKind::SparseMem,
+        RequestedMemoryMediaKind::Auto => {
+            if capacity_bytes <= MAX_DENSE_MEMORY_BYTES {
+                MemoryMediaKind::DenseMem
+            } else {
+                MemoryMediaKind::SparseMem
+            }
+        }
+    }
+}
+
+fn create_memory_media(
+    memory_kind: MemoryMediaKind,
+    capacity_bytes: u64,
+) -> Result<Box<dyn Media>, ApiError> {
+    match memory_kind {
+        MemoryMediaKind::DenseMem => DenseMemoryMedia::new(capacity_bytes)
+            .map(|media| Box::new(media) as Box<dyn Media>)
+            .map_err(|error| map_dense_memory_media_error(error, capacity_bytes)),
+        MemoryMediaKind::SparseMem => Ok(Box::new(SparseMemoryMedia::new(capacity_bytes))),
+    }
+}
+
+fn map_dense_memory_media_error(error: DenseMemoryMediaError, capacity_bytes: u64) -> ApiError {
+    match error {
+        DenseMemoryMediaError::SizeExceedsProcessLimit => ApiError::new(
+            "dense-memory-size-exceeds-process-limit",
+            "denseMem 大小超出当前进程可分配范围",
+            Some(capacity_bytes.to_string()),
+        ),
+        DenseMemoryMediaError::AllocationFailed => ApiError::new(
+            "dense-memory-allocation-failed",
+            "denseMem 分配失败",
+            Some(capacity_bytes.to_string()),
+        ),
+    }
+}
+
+fn create_raw_file(file_path: &PathBuf, capacity_bytes: u64) -> Result<(), ApiError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file_path)
+        .map_err(|io_error| {
+            ApiError::new(
+                "create-file-open-failed",
+                "创建目标文件失败",
+                Some(format!("{} | {}", file_path.display(), io_error)),
+            )
+        })?;
+
+    file.set_len(capacity_bytes).map_err(|io_error| {
+        ApiError::new(
+            "create-file-size-failed",
+            "设置目标文件大小失败",
+            Some(format!("{} | {}", file_path.display(), io_error)),
+        )
+    })
+}

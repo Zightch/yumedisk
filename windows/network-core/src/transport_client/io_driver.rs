@@ -15,12 +15,12 @@ use mio::Waker;
 use mio::net::TcpStream as MioTcpStream;
 use rustls::ClientConnection;
 
-use super::FrameDecoder;
 use super::InboundEvent;
 use super::TransportError;
 use super::TransportRuntimeDiagnostics;
 use super::WriterQueues;
-use super::encode_frame;
+use super::frames::FrameDecoder;
+use super::frames::encode_frame;
 use super::map_io_error_for_read;
 use super::map_io_error_for_write;
 use crate::diagnostics::monotonic_micros;
