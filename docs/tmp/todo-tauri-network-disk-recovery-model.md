@@ -825,7 +825,8 @@ SHA-256 校验。
 - **M9 通过（导入确认）**，证据如下。
 - **M10 通过（导入确认：预览后连接丢失）**，证据如下。
 - **M11 通过（导入预览/确认：重复 remote disk / backend）**，证据如下。
-- **M12 通过（同 endpoint 正常/无效/连接中组合下前台操作隔离）**，证据如下。其余 M1–M6、M13–M14 尚未正式记为通过。
+- **M12 通过（同 endpoint 正常/无效/连接中组合下前台操作隔离）**，证据如下。
+- **M13 通过（跨 endpoint：一端恢复中，另一端添加/导入互不阻塞）**，证据如下。其余 M1–M6、M14 尚未正式记为通过。
 
 #### M7 执行记录（2026-10-14）
 
@@ -916,6 +917,20 @@ M7 归档截图暴露：`network-draft-card` 用单层 CSS Grid，条目错误�
 | 配置 | `client.json` 仍 4 盘：`zightch,M7-G2S1,M9-G3S1,M12-G2S2`；前台测试未改正式配置 |
 | 归档截图 | `Z:\share\uia_shots\m12-combo.png`、`m12-test-online.png`、`m12-final.png` |
 | 附注 | 全连接 `disconnect` 后须重新 `ui_attach_window`（旧 `window_ref` 会失效）；定位「N 网络盘」须精确匹配，避免命中「重试无效网络盘」 |
+
+#### M13 执行记录（2026-10-15）
+
+| 项 | 内容 |
+| --- | --- |
+| 初态 | 正式盘 `zightch`、`M7-G2S1`、`M9-G3S1`、`M12-G2S2`（无效）；G3 fault clear |
+| 驱动 | 本机脚本 `m13_cross_endpoint.py`（MCP HTTP → `vm_win11` / `vm_win11-uia`），归档 `Z:\share\m13_cross_endpoint.py` |
+| G2 恢复态 | 保持 `M12-G2S2` 无效（`重试无效网络盘` 仍启用）；G2 proxy `fault set delay --delay-ms 12000`（连接级变慢）；**不点**重试（auth-failed 下点重试会打挂主窗口） |
+| 前台 A | 草稿 `测试连接` → `zydn://127.0.0.1:10717`，约 **1.57s** 成功；结束后 `M12` 仍无效、`M7`/`M9` 仍未挂载 |
+| 前台 B | 导入确认 `M13-G3S2` = `G3S2RW…` → `10717`，约 **5.57s** 落盘为未挂载 |
+| 代理 | G3 `max_active=1`，同 `connection_id` 并存 `G3S1RW`+`G3S2RW`；G2 仍为 delay、与 G3 无共享 fault |
+| 配置 | `client.json` 5 盘：`zightch,M7-G2S1,M9-G3S1,M12-G2S2,M13-G3S2` |
+| 归档截图 | `Z:\share\uia_shots\m13-g2-recovering.png`、`m13-g3-test-online.png`、`m13-preview-ready.png`、`m13-final.png` |
+| 附注 | UIA `dismiss_dialogs` 不可点标题栏「关闭」（会匹配主窗口 chrome 并关掉 tauri-client）；只关对话框「取消」 |
 
 本 TODO 的本地实现和自动测试已执行；PVE 记录中的 A1-A9 属于前置网络恢复模型的既有证据。
 第 7.5 节其余矩阵项完成前，不把网络盘恢复模型标记为最终完成。
