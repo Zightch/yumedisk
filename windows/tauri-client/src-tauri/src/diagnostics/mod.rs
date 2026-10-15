@@ -1,3 +1,10 @@
+//! Host wiring for the YDDR diagnostic framework.
+//!
+//! The module owns the single process-wide diagnostic session manager, installs
+//! the embedded WinAPI observer plus the process observer, and exposes the
+//! start/stop/status control surface used by the settings page. It inserts no
+//! product observation points of its own.
+
 mod resource;
 
 use std::fs;
@@ -8,25 +15,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use network_core::client::{MatrixDiagnosticSnapshot, NetworkRuntime};
-use yddr::DiagnosticContext;
 use yddr::DiagnosticManagerConfig;
 use yddr::DiagnosticProvider;
 use yddr::DiagnosticSessionManager;
 use yddr::DiagnosticState;
-use yddr::DictionaryRecord;
-use yddr::EventPriority;
-use yddr::IncidentEvent;
-use yddr::IncidentSeverity;
 use yddr::ProcessObserver;
-use yddr::RuntimePoint;
 use yddr::WinApiObserver;
 use yddr::WinApiObserverState;
-use yddr::diagnostic_hub;
-use yddr::incident_kind;
 use yddr::install_process_session_manager;
-use yddr::product_recorder;
-use yddr::runtime_boundary;
 
 const LOG_DIRECTORY_NAME: &str = "log";
 pub(crate) const STATUS_CHANGED_EVENT: &str = "diagnostic-status-changed";
@@ -155,168 +151,6 @@ pub(crate) fn shutdown() -> Result<(), String> {
         .shutdown()
         .map(|_| ())
         .map_err(|error| format!("cannot shut down diagnostics: {error}"))
-}
-
-/// Records a fixed incident snapshot when an application workflow fails.
-/// YDDR's incident coordinator copies the active ring window asynchronously.
-pub(crate) fn record_application_failure(code: &str, detail: Option<&str>) {
-    let code_id = record_public_string(code);
-    let detail_id = detail.map(record_public_string).unwrap_or(0);
-    let point = RuntimePoint::new(runtime_boundary::ERROR_MAPPING, 1)
-        .with_operation_kind(code_id as u32)
-        .with_range(detail_id, code.len() as u64)
-        .with_value(detail.map_or(0, str::len) as i64);
-    record_application_point(point, true);
-    record_application_incident(code, detail, IncidentSeverity::ERROR);
-}
-
-pub(crate) fn record_application_checkpoint(code: &str) {
-    record_application_incident(code, None, IncidentSeverity::INFO);
-}
-
-pub(crate) fn record_application_stage(stage: u16, value: i64, with_stack: bool) {
-    let point = RuntimePoint::new(runtime_boundary::APPLICATION_REQUEST, stage).with_value(value);
-    let recorder = product_recorder();
-    let context = recorder.new_operation_context();
-    if with_stack {
-        let _ = recorder.instant_with_stack(EventPriority::Critical, context, point, value);
-    } else {
-        let _ = recorder.instant_with_result(EventPriority::Critical, context, point, value);
-    }
-}
-
-const MATRIX_ACTION: u16 = 100;
-const ENDPOINT_ACTION: u16 = 101;
-const SESSION_ACTION: u16 = 102;
-const SESSION_META_ACTION: u16 = 103;
-const OBJECT_ENDPOINT: u32 = 1;
-const OBJECT_SESSION: u32 = 2;
-
-pub(crate) fn record_matrix_snapshot(runtime: &NetworkRuntime, phase: u16) {
-    let snapshot: MatrixDiagnosticSnapshot = runtime.matrix_diagnostic_snapshot();
-    let mut marker = RuntimePoint::new(runtime_boundary::APPLICATION_REQUEST, MATRIX_ACTION)
-        .with_operation_kind(phase as u32)
-        .with_range(
-            snapshot.endpoints.len() as u64,
-            snapshot.sessions.len() as u64,
-        );
-    marker.value = phase as i64;
-    record_application_point(marker, false);
-
-    for (index, endpoint) in snapshot.endpoints.into_iter().enumerate() {
-        let endpoint_name_id = record_public_string(endpoint.key.as_str());
-        let (phase_code, phase_id) = endpoint_phase(endpoint.phase);
-        let point = RuntimePoint::new(runtime_boundary::APPLICATION_REQUEST, ENDPOINT_ACTION)
-            .with_operation_kind(OBJECT_ENDPOINT)
-            .with_lane(phase)
-            .with_flags(phase_code)
-            .with_size_bytes(endpoint_name_id)
-            .with_range(phase_id, endpoint.sessions.len() as u64)
-            .with_value(index as i64);
-        record_application_point(point, false);
-    }
-
-    for session in snapshot.sessions {
-        let endpoint_name_id = record_public_string(session.endpoint.as_str());
-        let (phase_code, phase_generation) = session_phase(session.phase);
-        let binding_generation = session
-            .binding
-            .map(|binding| binding.generation.get())
-            .unwrap_or(0);
-        let wire_session_id = session
-            .binding
-            .map(|binding| binding.wire_session_id)
-            .unwrap_or(0);
-        let point = RuntimePoint::new(runtime_boundary::APPLICATION_REQUEST, SESSION_ACTION)
-            .with_operation_kind(OBJECT_SESSION)
-            .with_lane(phase)
-            .with_flags(phase_code)
-            .with_size_bytes(endpoint_name_id)
-            .with_range(session.id.get(), binding_generation)
-            .with_value(wire_session_id as i64);
-        record_application_point(point, false);
-
-        let meta_flags = (u32::from(matches!(
-            session.desired,
-            network_core::client::DesiredState::Open
-        )) << 16)
-            | (u32::from(matches!(
-                session.reconnect,
-                network_core::client::ReconnectPolicy::Auto
-            )) << 17)
-            | phase_code;
-        let meta = RuntimePoint::new(runtime_boundary::APPLICATION_REQUEST, SESSION_META_ACTION)
-            .with_operation_kind(phase_generation as u32)
-            .with_lane(phase)
-            .with_flags(meta_flags)
-            .with_range(session.revision.get(), binding_generation)
-            .with_value(session.id.get() as i64);
-        record_application_point(meta, false);
-    }
-}
-
-fn record_application_point(point: RuntimePoint, with_stack: bool) {
-    let recorder = product_recorder();
-    let context = recorder.new_operation_context();
-    if with_stack {
-        let _ = recorder.instant_with_stack(EventPriority::Critical, context, point, point.value);
-    } else {
-        let _ = recorder.instant_with_result(EventPriority::Critical, context, point, point.value);
-    }
-}
-
-fn record_public_string(value: &str) -> u64 {
-    let Some(lease) = diagnostic_hub().try_enter() else {
-        return 0;
-    };
-    let id = lease.next_dictionary_id();
-    let Ok(record) = DictionaryRecord::public_string(id, value) else {
-        return 0;
-    };
-    if matches!(
-        lease.record_dictionary(EventPriority::Critical, record),
-        yddr::RecordOutcome::Queued { .. }
-    ) {
-        id
-    } else {
-        0
-    }
-}
-
-fn endpoint_phase(phase: network_core::client::EndpointPhase) -> (u32, u64) {
-    match phase {
-        network_core::client::EndpointPhase::Offline => (0, 0),
-        network_core::client::EndpointPhase::Connecting(attempt) => (1, attempt.get()),
-        network_core::client::EndpointPhase::Online(generation) => (2, generation.get()),
-        network_core::client::EndpointPhase::OneShotReconnecting(attempt) => (3, attempt.get()),
-        network_core::client::EndpointPhase::AutoReconnecting(attempt) => (4, attempt.get()),
-        network_core::client::EndpointPhase::Closing => (5, 0),
-    }
-}
-
-fn session_phase(phase: network_core::client::SessionPhase) -> (u32, u64) {
-    match phase {
-        network_core::client::SessionPhase::Detached => (0, 0),
-        network_core::client::SessionPhase::WaitingConnection => (1, 0),
-        network_core::client::SessionPhase::Authenticating(generation) => (2, generation.get()),
-        network_core::client::SessionPhase::Opening(generation) => (3, generation.get()),
-        network_core::client::SessionPhase::Describing(generation) => (4, generation.get()),
-        network_core::client::SessionPhase::Ready(generation) => (5, generation.get()),
-        network_core::client::SessionPhase::RetryWaiting => (6, 0),
-        network_core::client::SessionPhase::Closing => (7, 0),
-        network_core::client::SessionPhase::Terminal => (8, 0),
-    }
-}
-
-fn record_application_incident(code: &str, detail: Option<&str>, severity: IncidentSeverity) {
-    let trigger_code = code.bytes().fold(0u64, |value, byte| {
-        value.wrapping_mul(131).wrapping_add(byte as u64)
-    });
-    let _ = product_recorder().incident(
-        DiagnosticContext::new(),
-        IncidentEvent::new(incident_kind::SYSTEM_ERROR, severity, trigger_code),
-        detail.map_or(0, |value| value.len() as i64),
-    );
 }
 
 fn runtime() -> Result<&'static DiagnosticsRuntime, String> {

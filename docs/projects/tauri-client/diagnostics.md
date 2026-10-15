@@ -50,7 +50,7 @@ YDDR 记录以下诊断信息：
 - WinAPI 类型、开始/结束时间、返回值、原始系统错误、请求/完成字节、pending/completion 关联、YumeDisk DeviceIoControl 命令号，以及进程内 handle、socket、overlapped 等数值身份；
 - working set、private/commit、虚拟内存、page fault、handle/thread/heap 和进程 I/O 计数；
 - recorder 队列、容量、轮换、丢弃和 provider 生命周期；
-- 当前宿主明确接入的数字化产品事件、关联 ID、事故和只读快照。
+- 框架自身产出的数字化产品事件、关联 ID、事故和只读快照。宿主进程在本版本不自行接入产品观测点，业务路径不出现诊断调用。
 
 正式观测入口不得写入文件内容、网络 payload、领盘码、认证 token、密码、服务器地址、disk ID 或业务文件完整路径。模块完整路径只用于本进程内计算 hash，日志公开 basename 和 identity；WinAPI observer 只记录指针/handle 等数值。对 `0x222402` 也只以 SEH 保护读取固定头中的单个命令号，不记录 token、disk ID、路径或命令后的 payload。
 

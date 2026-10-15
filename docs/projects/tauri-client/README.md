@@ -40,9 +40,9 @@ pnpm tauri build --no-bundle
 
 ## YDDR 运行时与设置控制
 
-产品级诊断语义统一由 `windows/yddr/product` 提供。`rust-cli` 与 `tauri-client` 共同复用 Backend、network-core、cache 和 mount 的中立数字快照，以及 operation/request 关联、I/O span、transport/session 故障和 drop decision 映射；Tauri 宿主只负责对象注册和业务动作装配，不复制底层现场实现。
+产品级诊断语义统一由 `windows/yddr/product` 提供，当前由 `rust-cli` 消费：它复用 Backend、network-core、cache 和 mount 的中立数字快照，以及 operation/request 关联、I/O span、transport/session 故障和 drop decision 映射。Tauri 宿主不链接该适配层，只做框架层装载，不复制底层现场实现。
 
-`tauri-client` 进程内只有一个诊断 runtime。它持有唯一 `DiagnosticSessionManager`、`~/.yumedisk/log/` 根目录和 snapshot registrations，并提供三个 Tauri 命令：
+`tauri-client` 进程内只有一个诊断 runtime。它持有唯一 `DiagnosticSessionManager` 和 `~/.yumedisk/log/` 根目录，并提供三个 Tauri 命令：
 
 - `query_diagnostic_status`
 - `start_diagnostics`
@@ -50,7 +50,7 @@ pnpm tauri build --no-bundle
 
 设置页“诊断”Tab 只展示后端返回的状态快照，包括状态、开始时间、实际 session 目录、失败信息和当前允许执行的动作。前端不自行推导第二份诊断状态；每次重新打开设置页都重新查询后端。Starting/Stopping 和命令执行期间禁止重复操作，Failed 状态根据 `cleanupRequired` 选择重新开始或重试关闭。
 
-关键产品观测覆盖应用启动/退出、启动恢复、无效网络盘恢复、连接获取与建立、认证、远端 session open/describe/close、磁盘挂载/拔出、网络与缓存 I/O、transport 断连、远端异常关闭、AppKernel broken 和最终介质失效。每个网络/缓存请求携带 operation/request/product-session 关联、范围和响应耗时；故障路径进入统一 incident 与弱引用现场快照。停止态插点只经过统一 generation disabled 判断，不创建 session 或文件。
+`tauri-client` 自身不再插入任何产品观测点。它只装载框架：Process/WinAPI observer、唯一的 `DiagnosticSessionManager` 和 session 生命周期事件都由框架自身覆盖，宿主不注入业务级 stage、incident 或 matrix 快照。`diagnostics` 模块因此只剩装载、控制与 DTO 三件事，`workflow::network_draft` 等业务路径不再出现诊断调用。停止态插点只经过统一 generation disabled 判断，不创建 session 或文件。
 
 正常退出通过 Tauri `RunEvent::Exit` 执行有界 shutdown。停止先拒绝新事件，再完成已有 lease、provider final event、最终快照和 store 收束；若 cleanup 尚未完成，manager 保留可重试状态，不把不完整 session 伪装成 complete。
 
