@@ -351,6 +351,7 @@ ack 那条路的处置：应用侧 154 µs 的派发里，绝大部分是 KMDF �
 ## 7. 测试和联调说明
 
 - 测试机：`vm_win11`（Windows 11，AMD Ryzen 7 5800H，4 vCPU，10 GiB 内存），驱动 `YumeDiskKMDF` 与 `YumeDiskSCSI` 已安装并运行。
+- 系统蓝屏或重装驱动之后重启了虚拟机：等 1 分钟让 MCP 自启恢复（8013 普通权限走 HKCU `Run`，8014 管理员权限走登录计划任务）。恢复了就继续手上的工作；1 分钟还没恢复就停下来等手动恢复，不要持续重试。`AutoAdminLogon` 是 0，重启后停在登录界面，要在控制台登录一次才会触发这两条自启。
 - 运行壳：桌面 `rust-cli`，用 `mem size=1024` 建 denseMem 盘，在管理员会话里初始化并格式化 NTFS 后挂 `X:`。
 - 压测命令：`C:\Users\0\Desktop\DiskSpd\amd64\diskspd.exe -c256M -d15 -W5 -C0 -Sh -L -t1`，顺序组用 `-b1M -si`、随机组用 `-b4K -r`，队列深度用 `-o1`、`-o8` 和 `-o32`，写组加 `-w100`。目标文件固定为 `<盘>:\ds-<tag>.dat`。
 - 每组取 DiskSpd 文本输出的 `total:` 行，**MiB/s 和 IOPS 两项都记**，与该组的主量纲无关：过去 1M 组只记 MiB/s、4K 组只记 IOPS，两个量纲不能直接比，回算要靠块大小（4 KiB 下 MiB/s = IOPS ÷ 256，256 KiB 下 MiB/s = IOPS ÷ 4，1 MiB 下两者数值相等）。平均延迟和延迟标准差一并记。落盘的 `diskspd.csv` 每行给 `用例, 基线 IOPS, 基线 MiB/s, 当前 IOPS, 当前 MiB/s, 倍数`；进度文档和本 TODO 引用某一组数字时同样给两项，只留了单项的旧数字回算后标注来源。
