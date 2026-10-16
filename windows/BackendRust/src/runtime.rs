@@ -652,9 +652,26 @@ impl BackendContext {
             .push_back(notice);
     }
 
+    fn signal_stop(&self, log_message: String) {
+        self.append_log(log_message);
+        self.inner.stop.store(true, Ordering::Relaxed);
+        let stop_event = *self.inner.stop_event.lock().expect("stop_event poisoned");
+        if stop_event != 0 {
+            // SAFETY: event handle created by CreateEventW.
+            unsafe { win32::SetEvent(stop_event as win32::Handle) };
+        }
+    }
+
+    /* 常驻信令循环，每轮批量推进一次当前可见工作：
+       收完响应队列 -> 收完会话通知队列 -> 两条队列都空时才阻塞等待。
+       响应队列的等待事件由 `AkResponseQueuePush` 入队时 `SetEvent`，
+       出队到空时 `ResetEvent`，所以空闲等待不会丢唤醒：只要在等待前已有新响应，
+       事件保持置位，`AkWaitResponse` 立即返回。等待本身只作为空闲上限，
+       不再是每轮固定付出的 100 ms 轮询。 */
     fn run_signal_loop(inner: Arc<Inner>) {
         let context = ManuallyDrop::new(Self { inner });
-        loop {
+
+        'signal: loop {
             if context.inner.stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -662,6 +679,73 @@ impl BackendContext {
             let session = *context.inner.session.lock().expect("session poisoned");
             if session == 0 {
                 break;
+            }
+
+            let mut progressed = false;
+
+            loop {
+                let mut response_record = appkernel::AkResponse {
+                    response_type: appkernel::AkResponseType::DiskOnline,
+                    target_id: 0,
+                    disk_runtime_id: 0,
+                    event_id: 0,
+                    total_seq: 0,
+                    flags: 0,
+                    status: 0,
+                };
+
+                // SAFETY: valid session while open.
+                let response_status = unsafe {
+                    appkernel::AkPollResponse(
+                        session as *mut appkernel::AkSession,
+                        &mut response_record,
+                    )
+                };
+                if response_status == appkernel::AK_STATUS_SUCCESS {
+                    context.handle_appkernel_response(&response_record);
+                    progressed = true;
+                    continue;
+                }
+                if response_status != appkernel::AK_STATUS_NO_MORE_ENTRIES {
+                    context.signal_stop(format!(
+                        "[backend] response loop failed, status={}",
+                        format_status_hex(response_status)
+                    ));
+                    break 'signal;
+                }
+                break;
+            }
+
+            loop {
+                let mut notice_record = appkernel::AkSessionNotice {
+                    notice_type: appkernel::AkSessionNoticeType::Broken,
+                    flags: 0,
+                    status: 0,
+                };
+                // SAFETY: valid session while open.
+                let notice_status = unsafe {
+                    appkernel::AkPollSessionNotice(
+                        session as *mut appkernel::AkSession,
+                        &mut notice_record,
+                    )
+                };
+                if notice_status == appkernel::AK_STATUS_SUCCESS {
+                    context.handle_appkernel_session_notice(&notice_record);
+                    progressed = true;
+                    continue;
+                }
+                if notice_status != appkernel::AK_STATUS_NO_MORE_ENTRIES {
+                    context.signal_stop(format!(
+                        "[backend] session notice loop failed, status={}",
+                        format_status_hex(notice_status)
+                    ));
+                    break 'signal;
+                }
+                break;
+            }
+
+            if progressed || context.inner.stop.load(Ordering::Relaxed) {
+                continue;
             }
 
             let mut response_record = appkernel::AkResponse {
@@ -673,78 +757,30 @@ impl BackendContext {
                 flags: 0,
                 status: 0,
             };
-
             // SAFETY: valid session while open.
-            let response_status = unsafe {
-                appkernel::AkPollResponse(
+            let wait_status = unsafe {
+                appkernel::AkWaitResponse(
                     session as *mut appkernel::AkSession,
+                    types::EVENT_WAIT_POLL_MS,
                     &mut response_record,
                 )
             };
-            if response_status == appkernel::AK_STATUS_SUCCESS {
+            if wait_status == appkernel::AK_STATUS_SUCCESS {
                 context.handle_appkernel_response(&response_record);
+                continue;
             }
-            if response_status != appkernel::AK_STATUS_SUCCESS
-                && response_status != appkernel::AK_STATUS_NO_MORE_ENTRIES
+            if wait_status == appkernel::AK_STATUS_TIMEOUT
+                || wait_status == appkernel::AK_STATUS_NO_MORE_ENTRIES
+                || wait_status == appkernel::AK_STATUS_DEVICE_NOT_READY
             {
-                context.append_log(format!(
-                    "[backend] response loop failed, status={}",
-                    format_status_hex(response_status)
-                ));
-                context.inner.stop.store(true, Ordering::Relaxed);
-                let stop_event = *context
-                    .inner
-                    .stop_event
-                    .lock()
-                    .expect("stop_event poisoned");
-                if stop_event != 0 {
-                    // SAFETY: event handle created by CreateEventW.
-                    unsafe { win32::SetEvent(stop_event as win32::Handle) };
-                }
-                break;
+                continue;
             }
 
-            let mut notice_record = appkernel::AkSessionNotice {
-                notice_type: appkernel::AkSessionNoticeType::Broken,
-                flags: 0,
-                status: 0,
-            };
-            // SAFETY: valid session while open.
-            let notice_status = unsafe {
-                appkernel::AkPollSessionNotice(
-                    session as *mut appkernel::AkSession,
-                    &mut notice_record,
-                )
-            };
-            if notice_status == appkernel::AK_STATUS_SUCCESS {
-                context.handle_appkernel_session_notice(&notice_record);
-            }
-            if notice_status != appkernel::AK_STATUS_SUCCESS
-                && notice_status != appkernel::AK_STATUS_NO_MORE_ENTRIES
-            {
-                context.append_log(format!(
-                    "[backend] session notice loop failed, status={}",
-                    format_status_hex(notice_status)
-                ));
-                context.inner.stop.store(true, Ordering::Relaxed);
-                let stop_event = *context
-                    .inner
-                    .stop_event
-                    .lock()
-                    .expect("stop_event poisoned");
-                if stop_event != 0 {
-                    // SAFETY: event handle created by CreateEventW.
-                    unsafe { win32::SetEvent(stop_event as win32::Handle) };
-                }
-                break;
-            }
-
-            if response_status == appkernel::AK_STATUS_NO_MORE_ENTRIES
-                && notice_status == appkernel::AK_STATUS_NO_MORE_ENTRIES
-            {
-                // SAFETY: bounded polling sleep.
-                unsafe { win32::Sleep(types::EVENT_WAIT_POLL_MS) };
-            }
+            context.signal_stop(format!(
+                "[backend] response wait failed, status={}",
+                format_status_hex(wait_status)
+            ));
+            break;
         }
     }
 

@@ -975,6 +975,13 @@ static void AkDiskSetBroken(
     ReleaseSRWLockExclusive(&disk->Lock);
 }
 
+static UINT32 AkDiskCeilDivU32(
+    UINT32 value,
+    UINT32 divisor)
+{
+    return (UINT32)(((UINT64)value + (UINT64)divisor - 1ull) / (UINT64)divisor);
+}
+
 static AK_STATUS AkDiskValidateParams(
     const AK_DISK_PARAMS* params,
     const AK_DISK_OPS* disk_ops)
@@ -1003,6 +1010,21 @@ static AK_STATUS AkDiskValidateParams(
     }
 
     if ((params->ReadWorkerCount == 0u) || (params->WriteWorkerCount == 0u)) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    /* WaitForMultipleObjects 一次最多接受 MAXIMUM_WAIT_OBJECTS 个句柄，超出就直接
+       WAIT_FAILED，worker 会把盘置为 broken。读 worker 把读槽和读 ACK 两组事件放在
+       同一次等待里，所以每个 worker 的句柄数按槽位数的两倍算；写 worker 只等写槽事件。
+       这里在建盘前就把越界的 queue_depth 与 worker 数组合拒掉，避免运行期才以
+       WAIT_FAILED 的形式暴露。 */
+    if ((AkDiskCeilDivU32(params->QueueDepth, params->ReadWorkerCount) * 2u) >
+        (UINT32)MAXIMUM_WAIT_OBJECTS) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    if (AkDiskCeilDivU32(params->QueueDepth, params->WriteWorkerCount) >
+        (UINT32)MAXIMUM_WAIT_OBJECTS) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
@@ -2065,10 +2087,18 @@ static AK_STATUS AkDiskDrainCompletedWritePlane(
     HANDLE control_file,
     AK_WRITE_SLOT_CONTEXT* slot_contexts,
     UINT32 slot_count,
-    AK_WRITE_ACK_FLUSH_CONTEXT* ack_context)
+    AK_WRITE_ACK_FLUSH_CONTEXT* ack_context,
+    BOOLEAN* out_drained)
 {
     UINT32 index;
     BOOLEAN progressed;
+    BOOLEAN drained;
+
+    if (out_drained != NULL) {
+        *out_drained = FALSE;
+    }
+
+    drained = FALSE;
 
     do {
         progressed = FALSE;
@@ -2103,7 +2133,15 @@ static AK_STATUS AkDiskDrainCompletedWritePlane(
 
             progressed = TRUE;
         }
+
+        if (progressed) {
+            drained = TRUE;
+        }
     } while (progressed);
+
+    if (out_drained != NULL) {
+        *out_drained = drained;
+    }
 
     return AK_STATUS_SUCCESS;
 }
@@ -2166,11 +2204,18 @@ static DWORD WINAPI AkDiskWriteWorkerThreadProc(
         }
     }
 
+    /* 常驻写 worker，每轮批量推进一次当前可见工作：
+       投出可用写槽 -> 收割已完成的写槽。
+       只要本轮收割到任何完成，就立即开始下一轮，不进入等待；只有确认没有新完成时才
+       阻塞等待下一个完成事件。否则刚空出来的写槽要等到下一次完成事件到达才被重新投出，
+       在途请求数会在每个等待周期里少一份，队列深度越高这个缺口越明显。 */
     for (;;) {
         UINT32 wait_count;
         DWORD wait_status;
+        BOOLEAN drained;
 
         wait_count = 0u;
+        drained = FALSE;
 
         if (!shutting_down && !AkDiskIsStopRequested(disk)) {
             for (index = 0u; index < worker->SlotCount; ++index) {
@@ -2209,11 +2254,16 @@ static DWORD WINAPI AkDiskWriteWorkerThreadProc(
             control_file,
             slot_contexts,
             worker->SlotCount,
-            NULL);
+            NULL,
+            &drained);
         if (status != AK_STATUS_SUCCESS) {
             AkDiskRecordCommandFailure(disk, status);
             AkDiskSetBroken(disk, status);
             shutting_down = TRUE;
+        }
+
+        if (drained && !shutting_down) {
+            continue;
         }
 
         for (index = 0u; index < worker->SlotCount; ++index) {
@@ -2335,7 +2385,8 @@ static DWORD WINAPI AkDiskWriteAckFlusherThreadProc(
             control_file,
             NULL,
             0u,
-            &ack_context);
+            &ack_context,
+            NULL);
         if (status != AK_STATUS_SUCCESS) {
             AkDiskRecordCommandFailure(disk, status);
             AkDiskSetBroken(disk, status);

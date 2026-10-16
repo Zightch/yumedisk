@@ -30,5 +30,4 @@ unsafe extern "system" {
     ) -> Handle;
     pub fn SetEvent(handle: Handle) -> Bool;
     pub fn GetLastError() -> u32;
-    pub fn Sleep(milliseconds: u32);
 }
