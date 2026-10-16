@@ -101,9 +101,9 @@
 
 当前仓库已经存在以下合法模式，这些模式本身不冲突，但各自职责必须保持清楚：
 
-- `BackendRust` 的托管队列接口对外是单元素 `poll_*`；上层如需清空当前积压，应在调用层显式循环。
-- AppKernel 的读 worker 是常驻 worker，每轮批量推进一次当前可见工作：投出可用读槽、收割已完成的 slot 和 ack、把收割到的读数据派发成 `READ_ACK`。`AkDiskDrainCompletedReadPlane` 通过 `out_drained` 报告本轮是否收割到完成；收割到就立即开始下一轮，只有确认没有新完成时才用 `WaitForMultipleObjects(..., AK_DISK_SLOT_ENGINE_POLL_MS)` 等待下一个完成事件。读数据和 `READ_ACK` 必须在同一轮内衔接，否则每个读会多付一次等待周期。
-- AppKernel 的写 worker 是常驻 worker，每轮投出可用写槽后收割已完成的 slot，再进入等待。写槽的持久化确认由 `WRITE_ACK_BATCH` 独立承担，写 worker 不派发 ack。
+- `BackendRust` 的托管队列接口对外是单元素 `poll_*`，批量语义由调用方决定。`rust-cli` 的信令循环 `BackendContext::run_signal_loop` 每轮先把响应队列和会话通知队列里的当前积压收完，只有两条队列都空时才用 `AkWaitResponse` 阻塞等待响应队列的唤醒事件，不再用固定周期的 `Sleep` 轮询。`AkResponseQueuePush` 入队时 `SetEvent`、出队到空时 `ResetEvent`，所以从收完到进入等待之间到达的响应不会丢唤醒。
+- AppKernel 的读 worker 是常驻 worker，每轮批量推进一次当前可见工作：投出可用读槽、收割已完成的 slot 和 ack、把收割到的读数据派发成 `READ_ACK`。`AkDiskDrainCompletedReadPlane` 通过 `out_drained` 报告本轮是否收割到完成；收割到就立即开始下一轮，只有确认没有新完成时才用 `WaitForMultipleObjects(..., AK_DISK_SLOT_ENGINE_POLL_MS)` 等待下一个完成事件。读数据和 `READ_ACK` 必须在同一轮内衔接，否则每个读会多付一次等待周期。读 worker 把读槽和读 ACK 两组事件放进同一次等待，句柄数是槽位数的两倍；`AkDiskValidateParams` 在建盘前按 `MAXIMUM_WAIT_OBJECTS` 拒绝越界的 `queue_depth` 与 worker 数组合，不让它在运行期才以 `WAIT_FAILED` 暴露。
+- AppKernel 的写 worker 是常驻 worker，每轮批量推进一次当前可见工作：投出可用写槽、收割已完成的写槽。`AkDiskDrainCompletedWritePlane` 通过 `out_drained` 报告本轮是否收割到完成；收割到就立即开始下一轮，只有确认没有新完成时才用 `WaitForMultipleObjects(..., AK_DISK_SLOT_ENGINE_POLL_MS)` 等待下一个完成事件。否则刚空出来的写槽要等到下一次完成事件到达才被重新投出，在途请求数会在每个等待周期里少一份，队列深度越高缺口越明显。写槽的持久化确认由 `WRITE_ACK_BATCH` 独立承担，写 worker 不派发 ack；`AkDiskDrainCompletedWritePlane` 的 `out_drained` 只在写 worker 处取值，写 ACK 回刷线程传 `NULL`。
 - `rust-cli` 和 `tauri-client` 的后台同步、reaper、event reconcile 更偏“单次唤醒后处理完当前积压”。
 - YDDR 进程内只允许一个 incident coordinator，统一分配事故 ID 和固定 5 秒增强窗口；窗口内的产品、WinAPI、transport/session、cache 和 drop 触发只能加入已有主 ID。独立 `yumedisk-diagnostic-incident` worker 拥有 start/final/session-final snapshot 与 summary 写入权，普通命令和 final stop 各有有界通道，事故业务线程不执行 snapshot 回调。
 - YDDR recorder 的事件落盘容量固定分为 normal、incident、finalization 三段：默认 512 MiB session 中为 incident 单独保留 16 MiB、为最终结束保留 2 MiB。只有 `incident_id != 0` 的事件和其栈字典进入独立 incident 通道并使用 incident reserve；普通 critical 仍属于 normal 区。incident reserve 只决定容量来源，分片保护只由 collector 尚未完成的 incident `post/final` 固定快照决定；快照完成后的迟到 incident 事件不得重新建立滑动窗口淘汰屏障。collector 顺序固定为 control、incident、critical、normal，incident reserve 耗尽只关闭事故区并写独立 marker，不能挤占 session-final/complete 所需的 finalization reserve。
