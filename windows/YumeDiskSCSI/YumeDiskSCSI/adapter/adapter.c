@@ -380,6 +380,15 @@ DiskFindAdapter(
     ConfigInfo->AlignmentMask = FILE_QUAD_ALIGNMENT;
     ConfigInfo->NumberOfBuses = 1;
     ConfigInfo->MapBuffers = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
+
+    /* Storport leaves NumberOfPhysicalBreaks at its 0x11 default, so the
+       storage stack reports MaximumPhysicalPages=17 and NTFS splits every
+       1 MiB request into sixteen 64 KiB SRBs. Each SRB costs one slot post
+       plus one READ_ACK round trip, so a split 1 MiB read pays sixteen of
+       them. Declare the real 1 MiB transfer capability so one upper layer
+       request arrives as one SRB. */
+    ConfigInfo->MaximumTransferLength = YUMEDISK_SCSI_MAX_TRANSFER_BYTES;
+    ConfigInfo->NumberOfPhysicalBreaks = YUMEDISK_SCSI_MAX_TRANSFER_PAGES;
     return SP_RETURN_FOUND;
 }
 

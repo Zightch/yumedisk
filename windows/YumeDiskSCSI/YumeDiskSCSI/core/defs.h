@@ -9,6 +9,13 @@
 #define DRIVER_NAME "YumeDiskSCSI"
 #define MEM_TAG 'SDmY'
 
+/* Upper bound for one SRB transfer. Matches the AppKernel write_slot_bytes
+   default of 1 MiB so that one upper layer read or write maps to one slot.
+   The physical break count leaves room for a 1 MiB buffer that is not
+   contiguous at 4 KiB page granularity. */
+#define YUMEDISK_SCSI_MAX_TRANSFER_BYTES (1024u * 1024u)
+#define YUMEDISK_SCSI_MAX_TRANSFER_PAGES 0x200u
+
 typedef struct _REPORT_LUNS_DATA {
     UINT32 LunListLength;
     UINT32 Reserved;
