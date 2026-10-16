@@ -49,7 +49,7 @@ DiskComputeWritePayloadBytes(
 
 PYUME_POSTED_SLOT
 DiskAllocPostedSlot(
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ const YUME_SLOT_OWNER* Owner,
     _In_ const YUMEDISK_SLOT_DESCRIPTOR* Slot
 )
 {
@@ -61,7 +61,7 @@ DiskAllocPostedSlot(
     }
 
     RtlZeroMemory(postedSlot, sizeof(*postedSlot));
-    postedSlot->Srb = Srb;
+    postedSlot->Owner = *Owner;
     postedSlot->SlotId = Slot->SlotId;
     postedSlot->KernelVa = Slot->KernelVa;
     postedSlot->Capacity = Slot->Capacity;
@@ -163,8 +163,28 @@ DiskWriteWriteSlotPayload(
     return STATUS_SUCCESS;
 }
 
+/* Report a finished slot to whoever owns it. The direct endpoint path calls back
+   into YumeDiskKMDF, which runs at DISPATCH_LEVEL or below and must therefore not
+   be reached while holding a spin lock. */
+static
 VOID
-DiskCompleteSlotSrb(
+DiskNotifyDirectSlot(
+    _In_ const YUME_SLOT_OWNER* Owner,
+    _In_ NTSTATUS Status
+)
+{
+    PYUMEDISK_CONTROL_COMPLETE_ROUTINE complete;
+
+    if (Owner->CompletionRoutine == 0ull) {
+        return;
+    }
+
+    complete = (PYUMEDISK_CONTROL_COMPLETE_ROUTINE)(ULONG_PTR)Owner->CompletionRoutine;
+    complete(Owner->CompletionContext, Owner->Token, Status);
+}
+
+VOID
+DiskCompleteSlot(
     _In_ PVOID DeviceExtension,
     _In_ PYUME_POSTED_SLOT Slot,
     _In_ NTSTATUS Status
@@ -173,45 +193,58 @@ DiskCompleteSlotSrb(
     PSRB_IO_CONTROL srbIoControl;
     PYUMEDISK_MESSAGE message;
 
-    srbIoControl = DiskGetIoctlControl(Slot->Srb);
-    message = DiskGetIoctlMessage(Slot->Srb);
-    DiskInitMessageStatus(message, YumeDiskCommandSubmitSlot, Status, 0);
-    DiskCompleteIoctlSrb(Slot->Srb, srbIoControl, Status, message->Header.Size);
-    StorPortNotification(RequestComplete, DeviceExtension, Slot->Srb);
+    if (Slot->Owner.Srb == NULL) {
+        DiskNotifyDirectSlot(&Slot->Owner, Status);
+        return;
+    }
+
+    srbIoControl = DiskGetIoctlControl(Slot->Owner.Srb);
+    message = DiskGetIoctlMessage(Slot->Owner.Srb);
+    DiskInitMessageStatus(message, Slot->Owner.Command, Status, 0);
+    DiskCompleteIoctlSrb(Slot->Owner.Srb, srbIoControl, Status, message->Header.Size);
+    StorPortNotification(RequestComplete, DeviceExtension, Slot->Owner.Srb);
 }
 
 VOID
-DiskCompleteEventSlotSrb(
+DiskCompleteEventSlot(
     _In_ PVOID DeviceExtension,
     _In_ UCHAR TargetId,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ UINT64 KernelVa,
-    _In_ ULONG Capacity,
+    _In_ const YUME_DISK_EVENT_SLOT_STATE* Pending,
     _In_ NTSTATUS Status,
     _In_opt_ const YUMEDISK_DISK_EVENT* EventRecord
 )
 {
+    YUME_SLOT_OWNER owner;
     PSRB_IO_CONTROL srbIoControl;
     PYUMEDISK_MESSAGE message;
 
-    srbIoControl = DiskGetIoctlControl(Srb);
-    message = DiskGetIoctlMessage(Srb);
-
     if (NT_SUCCESS(Status)) {
-        if (KernelVa == 0 ||
-            Capacity < sizeof(YUMEDISK_DISK_EVENT) ||
+        if (Pending->KernelVa == 0ull ||
+            Pending->Capacity < sizeof(YUMEDISK_DISK_EVENT) ||
             EventRecord == NULL) {
             Status = STATUS_DEVICE_PROTOCOL_ERROR;
         } else {
             RtlCopyMemory(
-                (PVOID)(ULONG_PTR)KernelVa,
+                (PVOID)(ULONG_PTR)Pending->KernelVa,
                 EventRecord,
                 sizeof(YUMEDISK_DISK_EVENT));
         }
     }
 
+    if (Pending->PendingSrb == NULL) {
+        owner.Srb = NULL;
+        owner.Token = Pending->PendingToken;
+        owner.CompletionContext = Pending->PendingCompletionContext;
+        owner.CompletionRoutine = Pending->PendingCompletionRoutine;
+        owner.Command = YumeDiskCommandSubmitEventSlot;
+        DiskNotifyDirectSlot(&owner, Status);
+        return;
+    }
+
+    srbIoControl = DiskGetIoctlControl(Pending->PendingSrb);
+    message = DiskGetIoctlMessage(Pending->PendingSrb);
     DiskInitMessageStatus(message, YumeDiskCommandSubmitEventSlot, Status, 0);
     message->Header.TargetId = TargetId;
-    DiskCompleteIoctlSrb(Srb, srbIoControl, Status, message->Header.Size);
-    StorPortNotification(RequestComplete, DeviceExtension, Srb);
+    DiskCompleteIoctlSrb(Pending->PendingSrb, srbIoControl, Status, message->Header.Size);
+    StorPortNotification(RequestComplete, DeviceExtension, Pending->PendingSrb);
 }

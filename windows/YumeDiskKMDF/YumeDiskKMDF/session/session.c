@@ -64,6 +64,8 @@ ControlSessionCreateResources(
         RtlZeroMemory(FileContext->PendingEventSlots, sizeof(FileContext->PendingEventSlots));
         InterlockedExchange(&FileContext->State, CtrlSessionStateInvalid);
         FileContext->TransportRuntime = NULL;
+        FileContext->ControlSubmitRoutine = 0ull;
+        FileContext->ControlMiniportContext = 0ull;
     }
 
     if (FileContext->WatchdogTimer == NULL) {
@@ -310,6 +312,24 @@ ControlSessionTryOpen(
 
     status = ControlTransportRuntimeStart(fileContext, FileObject);
     if (!NT_SUCCESS(status)) {
+        WdfWaitLockAcquire(fileContext->SessionLock, NULL);
+        ControlCloseMiniportHandle(fileContext);
+        fileContext->SessionId = 0;
+        fileContext->LastHeartbeatTick = 0;
+        InterlockedExchange(&fileContext->State, CtrlSessionStateInvalid);
+        WdfWaitLockRelease(fileContext->SessionLock);
+        ControlSessionReleaseDeviceOpen(Context, FileObject);
+        if (SessionId != NULL) {
+            *SessionId = 0;
+        }
+        return status;
+    }
+
+    /* Slots do not run without the direct endpoint, so a failed attach is a
+       failed session rather than a session on the slow path. */
+    status = ControlAttachMiniportEndpoint(fileContext);
+    if (!NT_SUCCESS(status)) {
+        ControlTransportRuntimeStop(fileContext);
         WdfWaitLockAcquire(fileContext->SessionLock, NULL);
         ControlCloseMiniportHandle(fileContext);
         fileContext->SessionId = 0;

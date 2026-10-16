@@ -47,7 +47,10 @@ typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandCancelSlot = 25,
     YumeDiskCommandQueryDebugState = 26,
     YumeDiskCommandPostEventSlot = 27,
-    YumeDiskCommandSubmitEventSlot = 28
+    YumeDiskCommandSubmitEventSlot = 28,
+    YumeDiskCommandReadAckSlot = 29,
+    YumeDiskCommandAttachControl = 30,
+    YumeDiskCommandDetachControl = 31
 } YUMEDISK_COMMAND;
 
 typedef enum _YUMEDISK_SLOT_TYPE {
@@ -160,6 +163,23 @@ typedef struct _YUMEDISK_READ_ACK {
     UINT64 KernelVa;
 } YUMEDISK_READ_ACK, *PYUMEDISK_READ_ACK;
 
+/* Merged ack + re-post: the app settles the previous read of this slot first,
+   then KMDF queues the slot again with the very same request. The output buffer
+   layout is fixed as [YUMEDISK_READ_SLOT_EVENT][payload], so KMDF derives the
+   payload address from the offset below. */
+typedef struct _YUMEDISK_READ_ACK_SLOT {
+    UINT64 EventId;
+    LONG IoStatus;
+    UINT32 DataLength;
+    UINT32 Reserved0;
+    YUMEDISK_SLOT_DESCRIPTOR Slot;
+    UINT64 PayloadVa;
+} YUMEDISK_READ_ACK_SLOT, *PYUMEDISK_READ_ACK_SLOT;
+
+#define YUMEDISK_READ_ACK_SLOT_BASE_SIZE sizeof(YUMEDISK_READ_ACK_SLOT)
+#define YUMEDISK_READ_ACK_SLOT_SIZE() YUMEDISK_READ_ACK_SLOT_BASE_SIZE
+#define YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET ((UINT32)sizeof(YUMEDISK_READ_SLOT_EVENT))
+
 typedef struct _YUMEDISK_WRITE_SLOT_HEADER {
     UINT64 EventId;
     UINT32 Seq;
@@ -220,6 +240,87 @@ typedef struct _YUMEDISK_DISK_EVENT {
     UINT32 Reserved0;
 } YUMEDISK_DISK_EVENT, *PYUMEDISK_DISK_EVENT;
 
+/* Direct KMDF <-> miniport control endpoint.
+   Every slot command travels through the SCSI miniport IOCTL by default, and
+   Storport answers one such IOCTL with one contiguous bounce buffer per
+   command, which dominates the kernel cost of a 4 KiB read (see
+   docs/tmp/todo-memory-disk-io-latency.md). AttachControl therefore hands the
+   KMDF a way to call the miniport directly: after AttachControl, the KMDF
+   delivers slot commands with SubmitRoutine and the miniport reports the
+   deferred ones back with the KMDF completion routine, so the steady state
+   never enters Storport at all.
+
+   SubmitRoutine returns STATUS_PENDING when the miniport kept the token and
+   will call the completion routine exactly once, and any other status when the
+   command was settled inline and no callback follows. Message is only valid for
+   the duration of the call: a deferred command copies what it needs.
+
+   A slot is settled from whichever context completes it, so the callback has to
+   name the submission it belongs to: the submitter passes its own
+   CompletionContext on every call and the miniport hands that value back
+   untouched, together with the token. The endpoint therefore registers the
+   routine alone - the routine is device-wide, while what it completes is
+   per-submission.
+
+   DetachRoutine is called before the endpoint goes away and afterwards the
+   miniport makes no further callbacks. The KMDF only detaches once the miniport
+   side has no queued slot work left for the session.
+
+   Both commands carry YUMEDISK_CONTROL_ENDPOINT through the miniport IOCTL.
+   AttachControl: the KMDF fills the fields above the divider and the miniport
+   fills the ones below it. DetachControl: only Version and Size are filled, and
+   the miniport reports the context it dropped. Function pointers travel as
+   UINT64 so the layout cannot depend on the caller's pointer type. */
+#define YUMEDISK_CONTROL_ENDPOINT_VERSION 2u
+
+typedef VOID YUMEDISK_CONTROL_COMPLETE_ROUTINE(
+    UINT64 CompletionContext,
+    UINT64 Token,
+    NTSTATUS Status);
+
+typedef NTSTATUS YUMEDISK_CONTROL_SUBMIT_ROUTINE(
+    UINT64 MiniportContext,
+    UINT64 CompletionContext,
+    PYUMEDISK_MESSAGE Message,
+    ULONG MessageSize,
+    UINT64 Token);
+
+typedef VOID YUMEDISK_CONTROL_DETACH_ROUTINE(
+    UINT64 MiniportContext);
+
+typedef YUMEDISK_CONTROL_COMPLETE_ROUTINE* PYUMEDISK_CONTROL_COMPLETE_ROUTINE;
+typedef YUMEDISK_CONTROL_SUBMIT_ROUTINE* PYUMEDISK_CONTROL_SUBMIT_ROUTINE;
+typedef YUMEDISK_CONTROL_DETACH_ROUTINE* PYUMEDISK_CONTROL_DETACH_ROUTINE;
+
+typedef struct _YUMEDISK_CONTROL_ENDPOINT {
+    ULONG Version;
+    ULONG Size;
+    UINT64 CompletionRoutine;
+    UINT64 MiniportContext;
+    UINT64 SubmitRoutine;
+    UINT64 DetachRoutine;
+} YUMEDISK_CONTROL_ENDPOINT, *PYUMEDISK_CONTROL_ENDPOINT;
+
+/* Fixed per-read cost breakdown of the data path. All fields are QPC tick
+   accumulators; divide by the matching sample count for a mean. YumeDiskKMDF
+   fills the first four, YumeDiskSCSI fills the last four.
+
+   SubmitQueueTicks and IrpPrepTicks belonged to the work item and IRP that used
+   to carry a slot command, and stay zero now that slots go through the direct
+   control endpoint; CallDriverTicks is the SubmitRoutine round trip instead of
+   IoCallDriver. */
+typedef struct _YUMEDISK_PATH_PROBE {
+    UINT64 Samples;            /* Slot submissions counted into the accumulators */
+    UINT64 SubmitQueueTicks;   /* Queue stamp until the work item runs (unused) */
+    UINT64 IrpPrepTicks;       /* IoAllocateIrp until the stack is filled in (unused) */
+    UINT64 CallDriverTicks;    /* SubmitRoutine round trip */
+    UINT64 CompletionTicks;    /* Completion routine until the app request completes */
+    UINT64 AckApplyTicks;      /* Miniport settles the previous read of a merged command */
+    UINT64 AckApplySamples;
+    UINT64 PairTicks;          /* Miniport pairs a read to a slot and completes the app request */
+    UINT64 PairSamples;
+} YUMEDISK_PATH_PROBE, *PYUMEDISK_PATH_PROBE;
+
 typedef struct _YUMEDISK_DEBUG_STATE {
     UINT64 ActiveSessionId;
     UINT64 ProgressCounter;
@@ -241,4 +342,5 @@ typedef struct _YUMEDISK_DEBUG_STATE {
     UINT32 PendingWriteFragmentsIssued;
     UINT32 PendingWriteFragmentsAcked;
     UINT32 Reserved;
+    YUMEDISK_PATH_PROBE PathProbe;
 } YUMEDISK_DEBUG_STATE, *PYUMEDISK_DEBUG_STATE;

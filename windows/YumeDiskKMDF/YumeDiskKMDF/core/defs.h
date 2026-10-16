@@ -19,6 +19,27 @@ typedef enum _CTRL_SESSION_STATE {
 typedef struct _CTRL_TRANSPORT_RUNTIME CTRL_TRANSPORT_RUNTIME, *PCTRL_TRANSPORT_RUNTIME;
 typedef struct _CTRL_ASYNC_SLOT_REQUEST CTRL_ASYNC_SLOT_REQUEST, *PCTRL_ASYNC_SLOT_REQUEST;
 
+/* Temporary measurement: QPC accumulators for the slot submission path, copied
+   into the matching YUMEDISK_PATH_PROBE fields on a debug state query. See
+   docs/tmp/todo-memory-disk-io-latency.md.
+
+   Slot commands now reach the miniport through the direct control endpoint, so
+   SubmitQueueTicks (work item queue latency) and IrpPrepTicks (IRP setup) stay
+   zero, and CallDriverTicks measures the SubmitRoutine round trip instead of
+   IoCallDriver. */
+typedef struct _CTRL_PATH_PROBE {
+    volatile LONG64 SlotSamples;
+    volatile LONG64 SubmitQueueTicks;
+    volatile LONG64 IrpPrepTicks;
+    volatile LONG64 CallDriverTicks;
+    volatile LONG64 CompletionTicks;
+} CTRL_PATH_PROBE, *PCTRL_PATH_PROBE;
+
+UINT64
+ControlProbeQueryTicks(
+    VOID
+);
+
 typedef struct _CTRL_FRIENDLY_NAME_PENDING {
     BOOLEAN Active;
     WCHAR Name[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
@@ -40,6 +61,12 @@ typedef struct _CTRL_FILE_CONTEXT {
     HANDLE MiniportHandle;
     PFILE_OBJECT MiniportFileObject;
     PDEVICE_OBJECT MiniportDeviceObject;
+    /* Direct control endpoint taken out of the miniport by
+       ControlAttachMiniportEndpoint. Slot commands travel through the routine
+       pointer instead of an IRP through the storage stack; both fields are zero
+       until the attach succeeds. */
+    UINT64 ControlSubmitRoutine;
+    UINT64 ControlMiniportContext;
     UINT64 SessionId;
     LONGLONG LastHeartbeatTick;
     KEVENT InFlightZeroEvent;
@@ -49,6 +76,7 @@ typedef struct _CTRL_FILE_CONTEXT {
     volatile LONG State;
     PCTRL_TRANSPORT_RUNTIME TransportRuntime;
     PCTRL_ASYNC_SLOT_REQUEST PendingEventSlots[YUMEDISK_MAX_TARGETS];
+    CTRL_PATH_PROBE PathProbe;
 } CTRL_FILE_CONTEXT, *PCTRL_FILE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CTRL_DEVICE_CONTEXT, ControlGetContext);

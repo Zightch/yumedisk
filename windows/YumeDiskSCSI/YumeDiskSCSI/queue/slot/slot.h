@@ -4,7 +4,7 @@
 
 typedef struct _YUME_POSTED_SLOT {
     LIST_ENTRY Link;
-    PSTORAGE_REQUEST_BLOCK Srb;
+    YUME_SLOT_OWNER Owner;
     UINT64 SlotId;
     UINT64 KernelVa;
     ULONG Capacity;
@@ -25,7 +25,7 @@ DiskComputeWritePayloadBytes(
 
 PYUME_POSTED_SLOT
 DiskAllocPostedSlot(
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ const YUME_SLOT_OWNER* Owner,
     _In_ const YUMEDISK_SLOT_DESCRIPTOR* Slot
 );
 
@@ -57,20 +57,20 @@ DiskWriteWriteSlotPayload(
     _In_ PYUME_POSTED_SLOT Slot
 );
 
+/* Both funnels below call the direct completion callback when the slot came in
+   through the control endpoint, so they must not run under a spin lock. */
 VOID
-DiskCompleteSlotSrb(
+DiskCompleteSlot(
     _In_ PVOID DeviceExtension,
     _In_ PYUME_POSTED_SLOT Slot,
     _In_ NTSTATUS Status
 );
 
 VOID
-DiskCompleteEventSlotSrb(
+DiskCompleteEventSlot(
     _In_ PVOID DeviceExtension,
     _In_ UCHAR TargetId,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ UINT64 KernelVa,
-    _In_ ULONG Capacity,
+    _In_ const YUME_DISK_EVENT_SLOT_STATE* Pending,
     _In_ NTSTATUS Status,
     _In_opt_ const YUMEDISK_DISK_EVENT* EventRecord
 );

@@ -58,6 +58,13 @@ AK_STATUS AkProtocolPrepareReadAck(
     UINT32 target_id,
     const YUMEDISK_READ_ACK* ack);
 
+AK_STATUS AkProtocolPrepareReadAckSlot(
+    AK_PROTOCOL_MESSAGE_BUFFER* request,
+    UINT64 session_id,
+    UINT32 target_id,
+    UINT64 tx_id,
+    const YUMEDISK_READ_ACK* ack);
+
 AK_STATUS AkProtocolPrepareWriteAckBatch(
     AK_PROTOCOL_MESSAGE_BUFFER* request,
     UINT64 session_id,

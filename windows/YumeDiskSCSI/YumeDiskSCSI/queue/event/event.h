@@ -13,6 +13,6 @@ DiskCompletePendingEventSlot(
 NTSTATUS
 DiskHandleSubmitEventSlotIoctl(
     _In_ PVOID DeviceExtension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ const YUME_SLOT_OWNER* Owner,
     _Inout_ PYUMEDISK_MESSAGE Message
 );

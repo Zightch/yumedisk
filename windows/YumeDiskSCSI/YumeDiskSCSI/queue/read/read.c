@@ -215,9 +215,9 @@ DiskDrainReadSlots(
                 slot))) {
             InterlockedIncrement64(&extension->DebugReadSlotsIssued);
             DiskTickProgress(extension);
-            DiskCompleteSlotSrb(DeviceExtension, slot, STATUS_SUCCESS);
+            DiskCompleteSlot(DeviceExtension, slot, STATUS_SUCCESS);
         } else {
-            DiskCompleteSlotSrb(DeviceExtension, slot, STATUS_BUFFER_TOO_SMALL);
+            DiskCompleteSlot(DeviceExtension, slot, STATUS_BUFFER_TOO_SMALL);
         }
 
         DiskFree(slot);
@@ -342,14 +342,21 @@ DiskQueueReadSrb(
     return STATUS_PENDING;
 }
 
+/* Settle one issued read: copy the payload into the owning SRB and finish the
+   read with the ack status, taking down the sibling fragments of the same
+   parent request when the ack reports an error. Returns STATUS_NOT_FOUND when
+   no request matches the ack. */
 NTSTATUS
-DiskHandleReadAckIoctl(
+DiskApplyReadAck(
     _In_ PVOID DeviceExtension,
-    _Inout_ PYUMEDISK_MESSAGE Message
+    _In_ UINT32 TargetId,
+    _In_ UINT64 EventId,
+    _In_ NTSTATUS IoStatus,
+    _In_ ULONG DataLength,
+    _In_ UINT64 KernelVa
 )
 {
     PDEVICE_CONTEXT extension;
-    PYUMEDISK_READ_ACK readAck;
     PYUME_DISK disk;
     PYUME_READ_REQUEST request;
     PYUME_READ_PARENT_REQUEST parent;
@@ -359,19 +366,16 @@ DiskHandleReadAckIoctl(
     NTSTATUS completionStatus;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
-    if (Message->Header.PayloadLength < sizeof(*readAck) ||
-        Message->Header.TargetId >= extension->MaxTargets ||
-        !DiskIsUsableTargetId(Message->Header.TargetId)) {
+    if (TargetId >= extension->MaxTargets || !DiskIsUsableTargetId(TargetId)) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    disk = &extension->Disk[Message->Header.TargetId];
-    readAck = (PYUMEDISK_READ_ACK)Message->Payload;
+    disk = &extension->Disk[TargetId];
     InitializeListHead(&detachedRequests);
     commandStatus = STATUS_SUCCESS;
 
     KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
-    request = DiskFindReadRequestByEventIdLocked(&disk->Queue, readAck->EventId);
+    request = DiskFindReadRequestByEventIdLocked(&disk->Queue, EventId);
     if (request == NULL) {
         KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
         return STATUS_NOT_FOUND;
@@ -384,12 +388,15 @@ DiskHandleReadAckIoctl(
         disk->Queue.PendingReadIssuedCount--;
     }
 
-    completionStatus = readAck->IoStatus;
-    if (NT_SUCCESS(completionStatus) &&
-        (readAck->DataLength != request->DataLength ||
-         (readAck->DataLength != 0u && readAck->KernelVa == 0ull))) {
-        completionStatus = STATUS_INVALID_PARAMETER;
-        commandStatus = STATUS_INVALID_PARAMETER;
+    completionStatus = IoStatus;
+    if (NT_SUCCESS(completionStatus)) {
+        if (DataLength != request->DataLength) {
+            completionStatus = STATUS_INVALID_PARAMETER;
+            commandStatus = STATUS_INVALID_PARAMETER;
+        } else if (DataLength != 0u && KernelVa == 0ull) {
+            completionStatus = STATUS_INVALID_PARAMETER;
+            commandStatus = STATUS_INVALID_PARAMETER;
+        }
     }
 
     if (!NT_SUCCESS(completionStatus)) {
@@ -400,11 +407,11 @@ DiskHandleReadAckIoctl(
 
     if (NT_SUCCESS(completionStatus)) {
         if (NT_SUCCESS(DiskQueryReadParentFinalStatus(parent)) &&
-            readAck->DataLength != 0u) {
+            DataLength != 0u) {
             RtlCopyMemory(
                 (PUCHAR)parent->Srb->DataBuffer + request->ByteOffset,
-                (PVOID)(ULONG_PTR)readAck->KernelVa,
-                readAck->DataLength);
+                (PVOID)(ULONG_PTR)KernelVa,
+                DataLength);
         }
 
         InterlockedIncrement64(&extension->DebugReadAcksApplied);
@@ -419,6 +426,38 @@ DiskHandleReadAckIoctl(
         DiskCompleteReadRequest(DeviceExtension, detachedRequest, completionStatus);
     }
 
-    DiskInitMessageStatus(Message, YumeDiskCommandReadAck, STATUS_SUCCESS, 0);
     return commandStatus;
+}
+
+NTSTATUS
+DiskHandleReadAckIoctl(
+    _In_ PVOID DeviceExtension,
+    _Inout_ PYUMEDISK_MESSAGE Message
+)
+{
+    PDEVICE_CONTEXT extension;
+    PYUMEDISK_READ_ACK readAck;
+    NTSTATUS status;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    if (Message->Header.PayloadLength < sizeof(*readAck) ||
+        Message->Header.TargetId >= extension->MaxTargets ||
+        !DiskIsUsableTargetId(Message->Header.TargetId)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    readAck = (PYUMEDISK_READ_ACK)Message->Payload;
+    status = DiskApplyReadAck(
+        DeviceExtension,
+        Message->Header.TargetId,
+        readAck->EventId,
+        readAck->IoStatus,
+        readAck->DataLength,
+        readAck->KernelVa);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    DiskInitMessageStatus(Message, YumeDiskCommandReadAck, STATUS_SUCCESS, 0);
+    return status;
 }

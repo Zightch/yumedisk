@@ -197,6 +197,40 @@ AK_STATUS AkProtocolPrepareReadAck(
     return AK_STATUS_SUCCESS;
 }
 
+AK_STATUS AkProtocolPrepareReadAckSlot(
+    AK_PROTOCOL_MESSAGE_BUFFER* request,
+    UINT64 session_id,
+    UINT32 target_id,
+    UINT64 tx_id,
+    const YUMEDISK_READ_ACK* ack)
+{
+    YUMEDISK_READ_ACK_SLOT* payload;
+    AK_STATUS status;
+
+    if (ack == NULL) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    status = AkProtocolMessageReset(
+        request,
+        YumeDiskCommandReadAckSlot,
+        (ULONG)sizeof(YUMEDISK_READ_ACK_SLOT),
+        session_id,
+        tx_id,
+        target_id,
+        0u);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    /* Slot 和 PayloadVa 由 KMDF 按本次请求的输出缓冲填，应用侧留零。 */
+    payload = (YUMEDISK_READ_ACK_SLOT*)request->Message->Payload;
+    payload->EventId = ack->EventId;
+    payload->IoStatus = ack->IoStatus;
+    payload->DataLength = ack->DataLength;
+    return AK_STATUS_SUCCESS;
+}
+
 AK_STATUS AkProtocolPrepareWriteAckBatch(
     AK_PROTOCOL_MESSAGE_BUFFER* request,
     UINT64 session_id,

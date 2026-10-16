@@ -44,6 +44,16 @@ DiskQueueReadSrb(
 );
 
 NTSTATUS
+DiskApplyReadAck(
+    _In_ PVOID DeviceExtension,
+    _In_ UINT32 TargetId,
+    _In_ UINT64 EventId,
+    _In_ NTSTATUS IoStatus,
+    _In_ ULONG DataLength,
+    _In_ UINT64 KernelVa
+);
+
+NTSTATUS
 DiskHandleReadAckIoctl(
     _In_ PVOID DeviceExtension,
     _Inout_ PYUMEDISK_MESSAGE Message

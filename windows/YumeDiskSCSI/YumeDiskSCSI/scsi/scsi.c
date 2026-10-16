@@ -470,7 +470,7 @@ DiskHandleModeSense(
     *DataTransferLength = RequiredLength;
 }
 
-VOID
+BOOLEAN
 DiskHandleScsiCdb(
     _In_ PVOID DeviceExtension,
     _In_ PSTORAGE_REQUEST_BLOCK Srb,
@@ -499,12 +499,12 @@ DiskHandleScsiCdb(
 
     if (extension == NULL) {
         *SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        return;
+        return FALSE;
     }
 
     if (!DiskIsTargetVisible(extension, TargetId)) {
         *SrbStatus = SRB_STATUS_INVALID_TARGET_ID;
-        return;
+        return FALSE;
     }
 
     disk = &extension->Disk[TargetId];
@@ -652,20 +652,23 @@ DiskHandleScsiCdb(
             break;
         }
 
+        /* The SRB is marked pending before it is queued. DiskQueueReadSrb
+           publishes it on PendingReads and then drains slots, so a read ack
+           can reach DiskCompleteReadRequest and complete this SRB while the
+           queue call is still running. Leaving the status at SUCCESS until the
+           call returned let that completion find a SRB that did not look
+           pending, and then let DiskHandleExecuteScsi complete it a second
+           time. Marking it first keeps the SRB consistent for the whole time
+           the queue owns it, which is also what the IOCTL path does. */
+        *SrbStatus = SRB_STATUS_PENDING;
         status = DiskQueueReadSrb(DeviceExtension, Srb, TargetId, lba, blockCount, transferLength);
-        if (status == STATUS_PENDING) {
-            *SrbStatus = SRB_STATUS_PENDING;
-            return;
+        if (NT_SUCCESS(status)) {
+            return TRUE;
         }
 
-        if (!NT_SUCCESS(status)) {
-            *SrbStatus = DiskMapQueueFailureToSrbStatus(status);
-            *ScsiStatus = SCSISTAT_CHECK_CONDITION;
-            *DataTransferLength = 0;
-            break;
-        }
-
-        *DataTransferLength = transferLength;
+        *SrbStatus = DiskMapQueueFailureToSrbStatus(status);
+        *ScsiStatus = SCSISTAT_CHECK_CONDITION;
+        *DataTransferLength = 0;
         break;
     case SCSIOP_WRITE6:
     case SCSIOP_WRITE:
@@ -698,25 +701,22 @@ DiskHandleScsiCdb(
             break;
         }
 
+        *SrbStatus = SRB_STATUS_PENDING;
         status = DiskQueueWriteSrb(DeviceExtension, Srb, TargetId, lba, blockCount, transferLength);
-        if (status == STATUS_PENDING) {
-            *SrbStatus = SRB_STATUS_PENDING;
-            return;
+        if (NT_SUCCESS(status)) {
+            return TRUE;
         }
 
-        if (!NT_SUCCESS(status)) {
-            *SrbStatus = DiskMapQueueFailureToSrbStatus(status);
-            *ScsiStatus = SCSISTAT_CHECK_CONDITION;
-            *DataTransferLength = 0;
-            break;
-        }
-
-        *DataTransferLength = transferLength;
+        *SrbStatus = DiskMapQueueFailureToSrbStatus(status);
+        *ScsiStatus = SCSISTAT_CHECK_CONDITION;
+        *DataTransferLength = 0;
         break;
     default:
         *DataTransferLength = 0;
         *SrbStatus = SRB_STATUS_INVALID_REQUEST;
         break;
     }
+
+    return FALSE;
 }
 

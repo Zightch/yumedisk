@@ -153,6 +153,36 @@ ControlHandleQueryKmdfInfo(
     return STATUS_SUCCESS;
 }
 
+/* Temporary measurement: fold the KMDF side path timings into the debug state
+   the miniport returned. Writes nothing when the returned length cannot hold a
+   full YUMEDISK_DEBUG_STATE. */
+static
+VOID
+ControlPublishPathProbe(
+    _In_ PCTRL_FILE_CONTEXT Context,
+    _In_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG BytesReturned
+)
+{
+    PYUMEDISK_DEBUG_STATE debugState;
+    PYUMEDISK_PATH_PROBE probe;
+
+    if (Context == NULL ||
+        BytesReturned < (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_DEBUG_STATE)) ||
+        Message->Header.Size < (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_DEBUG_STATE)) ||
+        Message->Header.PayloadLength < (ULONG)sizeof(YUMEDISK_DEBUG_STATE)) {
+        return;
+    }
+
+    debugState = (PYUMEDISK_DEBUG_STATE)Message->Payload;
+    probe = &debugState->PathProbe;
+    probe->Samples = (UINT64)InterlockedCompareExchange64(&Context->PathProbe.SlotSamples, 0, 0);
+    probe->SubmitQueueTicks = (UINT64)InterlockedCompareExchange64(&Context->PathProbe.SubmitQueueTicks, 0, 0);
+    probe->IrpPrepTicks = (UINT64)InterlockedCompareExchange64(&Context->PathProbe.IrpPrepTicks, 0, 0);
+    probe->CallDriverTicks = (UINT64)InterlockedCompareExchange64(&Context->PathProbe.CallDriverTicks, 0, 0);
+    probe->CompletionTicks = (UINT64)InterlockedCompareExchange64(&Context->PathProbe.CompletionTicks, 0, 0);
+}
+
 static
 NTSTATUS
 ControlProxyMessage(
@@ -209,6 +239,16 @@ ControlProxyMessage(
 
     if (bytesReturned >= (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) {
         ((PYUMEDISK_MESSAGE)outputBuffer)->Header.SessionId = SessionId;
+    }
+
+    if (InputMessage->Message->Header.Command == YumeDiskCommandQueryDebugState) {
+        /* Temporary measurement: the miniport filled its fields, KMDF adds its
+           own into the same buffer. This has to happen before the request is
+           completed, because completion hands the buffer back to the app. */
+        ControlPublishPathProbe(
+            Context,
+            (PYUMEDISK_MESSAGE)outputBuffer,
+            bytesReturned);
     }
 
     WdfRequestCompleteWithInformation(Request, status, bytesReturned);
@@ -411,6 +451,60 @@ ControlHandlePostReadSlot(
         YumeDiskSlotTypeRead,
         outputBuffer,
         outputSize);
+}
+
+/* Merged ack + re-post: settle the previous read through this same request,
+   then queue the slot again. The ack payload lives in the payload area of the
+   output buffer and the miniport copies it from PayloadVa. */
+static
+NTSTATUS
+ControlHandleReadAckSlot(
+    _In_ PCTRL_FILE_CONTEXT Context,
+    _In_ WDFREQUEST Request,
+    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
+    _In_ size_t OutputBufferLength,
+    _In_ UINT64 SessionId
+)
+{
+    NTSTATUS status;
+    PUCHAR outputBuffer;
+    size_t outputSize;
+    const YUMEDISK_READ_ACK_SLOT* inputAckSlot;
+
+    if (InputMessage->Message->Header.PayloadLength != sizeof(YUMEDISK_READ_ACK_SLOT) ||
+        InputMessage->Message->Header.TxId == 0 ||
+        InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    inputAckSlot = (const YUMEDISK_READ_ACK_SLOT*)InputMessage->Message->Payload;
+    if (inputAckSlot->EventId == 0 ||
+        inputAckSlot->Slot.KernelVa != 0 ||
+        inputAckSlot->PayloadVa != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    outputBuffer = NULL;
+    outputSize = 0;
+    status = ControlGetOutputBuffer(
+        Request,
+        OutputBufferLength,
+        YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET + inputAckSlot->DataLength,
+        &outputBuffer,
+        &outputSize);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    return ControlProxyReadAckSlotAsync(
+        Context,
+        Request,
+        SessionId,
+        InputMessage->Message->Header.TxId,
+        InputMessage->Message->Header.TargetId,
+        outputBuffer,
+        outputSize,
+        inputAckSlot);
 }
 
 static
@@ -626,6 +720,22 @@ ControlEvtIoDeviceControl(
         }
 
         status = ControlHandlePostWriteSlot(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
+        if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
+            ControlSessionReleaseSlot(sessionContext);
+            WdfRequestComplete(Request, status);
+        }
+        return;
+    }
+
+    if (command == YumeDiskCommandReadAckSlot) {
+        sessionContext = NULL;
+        status = ControlSessionAcquireSlot(fileObject, &sessionContext, &sessionId);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(Request, status);
+            return;
+        }
+
+        status = ControlHandleReadAckSlot(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
         if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
             ControlSessionReleaseSlot(sessionContext);
             WdfRequestComplete(Request, status);

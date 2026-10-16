@@ -4,26 +4,26 @@
 
 typedef struct _CTRL_ASYNC_SLOT_REQUEST {
     LIST_ENTRY PoolLink;
-    LIST_ENTRY SubmitLink;
     PCTRL_TRANSPORT_RUNTIME Runtime;
     PCTRL_FILE_CONTEXT SessionContext;
     WDFREQUEST Request;
-    PIRP Irp;
-    PIO_WORKITEM WorkItem;
     UINT32 Command;
     UINT64 SlotId;
     UINT32 TargetId;
     UINT32 SlotType;
     PUCHAR DirectBuffer;
     size_t DirectBufferSize;
-    PUCHAR IoctlBuffer;
-    ULONG IoctlBufferSize;
-    IO_STATUS_BLOCK IoStatusBlock;
+    PUCHAR MessageBuffer;
+    ULONG MessageBufferSize;
+    /* Handshake with the completion callback of the control endpoint: 0 = the
+       submitter still owns the request, 1 = the submitter kept it and waits for
+       the callback, 2 = the callback ran first and left the request to the
+       submitter. */
     volatile LONG CompletionState;
+    /* Token the miniport is holding for this submission, 0 while there is none.
+       The callback claims it, so a repeat or a late call finds nothing to claim. */
+    volatile LONG64 ActiveToken;
     NTSTATUS CompletionStatus;
-    ULONG_PTR CompletionInformation;
-    CCHAR IrpStackSize;
-    BOOLEAN IrpHasBeenSubmitted;
 } CTRL_ASYNC_SLOT_REQUEST, *PCTRL_ASYNC_SLOT_REQUEST;
 
 typedef struct _CTRL_SYNC_COMMAND_BUFFER {
@@ -53,8 +53,7 @@ ControlTransportRuntimeStop(
 NTSTATUS
 ControlTransportRuntimeAcquireSlotRequest(
     _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ CCHAR IrpStackSize,
-    _In_ ULONG IoctlBufferSize,
+    _In_ ULONG MessageBufferSize,
     _Outptr_ PCTRL_ASYNC_SLOT_REQUEST* SlotRequest
 );
 
@@ -63,9 +62,11 @@ ControlTransportRuntimeReleaseSlotRequest(
     _Inout_opt_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
 );
 
-NTSTATUS
-ControlTransportRuntimeSubmitSlotRequest(
-    _Inout_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
+/* Hand out the token for one slot submission. The counter is per runtime and
+   monotonic, so a token that has been consumed is never handed out again. */
+UINT64
+ControlTransportRuntimeNextToken(
+    _Inout_ PCTRL_FILE_CONTEXT Context
 );
 
 NTSTATUS

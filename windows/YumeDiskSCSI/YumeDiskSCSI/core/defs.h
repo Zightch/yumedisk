@@ -40,6 +40,9 @@ typedef struct _YUME_DISK_QUEUE_STATE {
 typedef struct _YUME_DISK_EVENT_SLOT_STATE {
     KSPIN_LOCK Lock;
     PSTORAGE_REQUEST_BLOCK PendingSrb;
+    UINT64 PendingToken;
+    UINT64 PendingCompletionContext;
+    UINT64 PendingCompletionRoutine;
     UINT64 SlotId;
     UINT64 KernelVa;
     UINT32 Capacity;
@@ -63,8 +66,25 @@ typedef struct _YUME_DISK {
     BOOLEAN PendingDataChangedUa;
 } YUME_DISK, *PYUME_DISK;
 
+/* Who is told when a deferred slot command finally completes. The miniport IOCTL
+   path completes the owning SRB through Storport, so Srb is set and the callback
+   fields stay clear. The direct control endpoint has no SRB and calls back into
+   the KMDF instead, with the context and token the submitter named. Command is
+   the message command to echo in the SRB status. */
+typedef struct _YUME_SLOT_OWNER {
+    PSTORAGE_REQUEST_BLOCK Srb;
+    UINT64 Token;
+    UINT64 CompletionContext;
+    UINT64 CompletionRoutine;
+    ULONG Command;
+} YUME_SLOT_OWNER, *PYUME_SLOT_OWNER;
+
 typedef struct _DEVICE_CONTEXT {
     KSPIN_LOCK SessionLock;
+    /* Direct control endpoint handed over by YumeDiskKMDF, see
+       YUMEDISK_CONTROL_ENDPOINT. Guarded by ControlEndpointLock. */
+    KSPIN_LOCK ControlEndpointLock;
+    UINT64 ControlCompletionRoutine;
     ULONG MaxTargets;
     UINT64 CurrentSessionId;
     volatile LONG64 NextEventId;

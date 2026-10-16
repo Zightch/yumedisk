@@ -36,16 +36,15 @@ ZwResetEvent(
     _Out_opt_ PLONG PreviousState
 );
 
-VOID
-ControlTransportDispatchSlotRequest(
-    _Inout_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
-);
-
-VOID
-ControlTransportFailSlotRequest(
-    _Inout_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest,
-    _In_ NTSTATUS Status
-);
+/* Temporary measurement helper: QPC count, usable at any IRQL. The count is the
+   return value; the out parameter would receive the frequency. */
+UINT64
+ControlProbeQueryTicks(
+    VOID
+)
+{
+    return (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
+}
 
 typedef enum _CTRL_TRANSPORT_RUNTIME_STATE {
     CtrlTransportRuntimeStopped = 0,
@@ -68,7 +67,7 @@ struct _CTRL_TRANSPORT_RUNTIME {
     volatile LONG SyncPoolObjectCount;
     volatile LONG SyncPoolHighWater;
     volatile LONG SyncPoolAcquireFailures;
-    volatile LONG SubmitQueued;
+    volatile LONG64 TokenSeed;
 };
 
 static
@@ -141,11 +140,6 @@ ControlTransportRuntimeResetSlotRequest(
     _Inout_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
 )
 {
-    if (SlotRequest->Irp != NULL) {
-        IoFreeIrp(SlotRequest->Irp);
-        SlotRequest->Irp = NULL;
-    }
-
     SlotRequest->SessionContext = NULL;
     SlotRequest->Request = NULL;
     SlotRequest->Command = YumeDiskCommandInvalid;
@@ -154,14 +148,11 @@ ControlTransportRuntimeResetSlotRequest(
     SlotRequest->SlotType = YumeDiskSlotTypeInvalid;
     SlotRequest->DirectBuffer = NULL;
     SlotRequest->DirectBufferSize = 0;
-    RtlZeroMemory(&SlotRequest->IoStatusBlock, sizeof(SlotRequest->IoStatusBlock));
     SlotRequest->CompletionState = 0;
     SlotRequest->CompletionStatus = STATUS_UNSUCCESSFUL;
-    SlotRequest->CompletionInformation = 0;
-    SlotRequest->IrpHasBeenSubmitted = FALSE;
 
-    if (SlotRequest->IoctlBuffer != NULL && SlotRequest->IoctlBufferSize != 0) {
-        RtlZeroMemory(SlotRequest->IoctlBuffer, SlotRequest->IoctlBufferSize);
+    if (SlotRequest->MessageBuffer != NULL && SlotRequest->MessageBufferSize != 0) {
+        RtlZeroMemory(SlotRequest->MessageBuffer, SlotRequest->MessageBufferSize);
     }
 }
 
@@ -175,16 +166,8 @@ ControlTransportRuntimeDestroySlotRequest(
         return;
     }
 
-    if (SlotRequest->Irp != NULL) {
-        IoFreeIrp(SlotRequest->Irp);
-        SlotRequest->Irp = NULL;
-    }
-    if (SlotRequest->WorkItem != NULL) {
-        IoFreeWorkItem(SlotRequest->WorkItem);
-        SlotRequest->WorkItem = NULL;
-    }
-    ControlFree(SlotRequest->IoctlBuffer);
-    SlotRequest->IoctlBuffer = NULL;
+    ControlFree(SlotRequest->MessageBuffer);
+    SlotRequest->MessageBuffer = NULL;
     ControlFree(SlotRequest);
 }
 
@@ -288,8 +271,7 @@ static
 NTSTATUS
 ControlTransportRuntimeCreateSlotRequest(
     _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime,
-    _In_ CCHAR IrpStackSize,
-    _In_ ULONG IoctlBufferSize,
+    _In_ ULONG MessageBufferSize,
     _Outptr_ PCTRL_ASYNC_SLOT_REQUEST* SlotRequest
 )
 {
@@ -304,22 +286,14 @@ ControlTransportRuntimeCreateSlotRequest(
 
     RtlZeroMemory(slotRequest, sizeof(*slotRequest));
     InitializeListHead(&slotRequest->PoolLink);
-    InitializeListHead(&slotRequest->SubmitLink);
     slotRequest->Runtime = Runtime;
-    slotRequest->IrpStackSize = IrpStackSize;
 
-    slotRequest->WorkItem = IoAllocateWorkItem(Runtime->SessionContext->MiniportDeviceObject);
-    if (slotRequest->WorkItem == NULL) {
+    slotRequest->MessageBuffer = (PUCHAR)ControlAlloc(MessageBufferSize);
+    if (slotRequest->MessageBuffer == NULL) {
         ControlTransportRuntimeDestroySlotRequest(slotRequest);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-
-    slotRequest->IoctlBuffer = (PUCHAR)ControlAlloc(IoctlBufferSize);
-    if (slotRequest->IoctlBuffer == NULL) {
-        ControlTransportRuntimeDestroySlotRequest(slotRequest);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    slotRequest->IoctlBufferSize = IoctlBufferSize;
+    slotRequest->MessageBufferSize = MessageBufferSize;
 
     ControlTransportRuntimeResetSlotRequest(slotRequest);
     *SlotRequest = slotRequest;
@@ -398,33 +372,6 @@ ControlTransportRuntimeDrainActive(
     while (InterlockedCompareExchange(&Runtime->ActiveCount, 0, 0) != 0) {
         KeWaitForSingleObject(&Runtime->ActiveZeroEvent, Executive, KernelMode, FALSE, NULL);
     }
-}
-
-static
-VOID
-ControlTransportRuntimeSlotWorkItem(
-    _In_ PDEVICE_OBJECT DeviceObject,
-    _In_opt_ PVOID Context
-)
-{
-    PCTRL_ASYNC_SLOT_REQUEST slotRequest;
-    PCTRL_TRANSPORT_RUNTIME runtime;
-
-    UNREFERENCED_PARAMETER(DeviceObject);
-
-    slotRequest = (PCTRL_ASYNC_SLOT_REQUEST)Context;
-    if (slotRequest == NULL) {
-        return;
-    }
-
-    runtime = slotRequest->Runtime;
-    if (runtime == NULL ||
-        InterlockedCompareExchange(&runtime->State, 0, 0) != CtrlTransportRuntimeRunning) {
-        ControlTransportFailSlotRequest(slotRequest, STATUS_DELETE_PENDING);
-        return;
-    }
-
-    ControlTransportDispatchSlotRequest(slotRequest);
 }
 
 NTSTATUS
@@ -533,8 +480,7 @@ ControlTransportRuntimeStop(
 NTSTATUS
 ControlTransportRuntimeAcquireSlotRequest(
     _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ CCHAR IrpStackSize,
-    _In_ ULONG IoctlBufferSize,
+    _In_ ULONG MessageBufferSize,
     _Outptr_ PCTRL_ASYNC_SLOT_REQUEST* SlotRequest
 )
 {
@@ -545,7 +491,7 @@ ControlTransportRuntimeAcquireSlotRequest(
 
     *SlotRequest = NULL;
 
-    if (Context == NULL || IrpStackSize <= 0 || IoctlBufferSize == 0) {
+    if (Context == NULL || MessageBufferSize == 0) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -587,8 +533,7 @@ ControlTransportRuntimeAcquireSlotRequest(
 
         status = ControlTransportRuntimeCreateSlotRequest(
             runtime,
-            IrpStackSize,
-            IoctlBufferSize,
+            MessageBufferSize,
             &slotRequest);
         if (!NT_SUCCESS(status)) {
             InterlockedDecrement(&runtime->PoolObjectCount);
@@ -598,8 +543,7 @@ ControlTransportRuntimeAcquireSlotRequest(
         }
 
         ControlTransportRuntimeUpdateHighWater(runtime, createdCount);
-    } else if (slotRequest->IrpStackSize < IrpStackSize ||
-               slotRequest->IoctlBufferSize < IoctlBufferSize) {
+    } else if (slotRequest->MessageBufferSize < MessageBufferSize) {
         ControlTransportRuntimeReleaseSlotRequest(slotRequest);
         InterlockedIncrement(&runtime->PoolAcquireFailures);
         return STATUS_BUFFER_TOO_SMALL;
@@ -638,29 +582,25 @@ ControlTransportRuntimeReleaseSlotRequest(
     ControlTransportRuntimeDereferenceActive(runtime);
 }
 
-NTSTATUS
-ControlTransportRuntimeSubmitSlotRequest(
-    _Inout_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
+UINT64
+ControlTransportRuntimeNextToken(
+    _Inout_ PCTRL_FILE_CONTEXT Context
 )
 {
     PCTRL_TRANSPORT_RUNTIME runtime;
 
-    if (SlotRequest == NULL || SlotRequest->Runtime == NULL || SlotRequest->WorkItem == NULL) {
-        return STATUS_INVALID_PARAMETER;
+    if (Context == NULL) {
+        return 0ull;
     }
 
-    runtime = SlotRequest->Runtime;
-    if (InterlockedCompareExchange(&runtime->State, 0, 0) != CtrlTransportRuntimeRunning) {
-        return STATUS_DELETE_PENDING;
+    /* A caller only reaches here holding an active reference taken by
+       ControlTransportRuntimeAcquireSlotRequest, so the runtime outlives it. */
+    runtime = Context->TransportRuntime;
+    if (runtime == NULL) {
+        return 0ull;
     }
 
-    InterlockedIncrement(&runtime->SubmitQueued);
-    IoQueueWorkItem(
-        SlotRequest->WorkItem,
-        ControlTransportRuntimeSlotWorkItem,
-        DelayedWorkQueue,
-        SlotRequest);
-    return STATUS_PENDING;
+    return (UINT64)InterlockedIncrement64(&runtime->TokenSeed);
 }
 
 NTSTATUS

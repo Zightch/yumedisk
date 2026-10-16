@@ -4,6 +4,7 @@
 #include "protocol/ak_protocol.h"
 #include "session/ak_session.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #define AK_DISK_WORKER_KIND_READ 1u
@@ -14,31 +15,25 @@
 #define AK_DISK_SLOT_ENGINE_POLL_MS 10u
 #define AK_DISK_RECOVERABLE_RETRY_DELAY_MS 10u
 
+/* 一个槽一份上下文：读事件、载荷和下一次投递共用同一个请求。
+   SlotBuffer 布局固定为 [YUMEDISK_READ_SLOT_EVENT][载荷]，整块作为 IOCTL 的输出缓冲，
+   所以驱动侧回填的事件和 ack 要搬的载荷共用一次 MDL 锁定。 */
 typedef struct AK_READ_SLOT_CONTEXT {
     AK_PROTOCOL_ASYNC_IO AsyncIo;
     AK_PROTOCOL_MESSAGE_BUFFER RequestBuffer;
     YUMEDISK_READ_SLOT_EVENT Event;
-    BYTE* ReadDataBuffer;
-    UINT32 ReadDataCapacity;
+    BYTE* SlotBuffer;
+    UINT32 SlotBufferCapacity;
+    UINT32 PayloadCapacity;
     UINT64 SlotId;
     AK_STATUS IoStatus;
     UINT32 DataLength;
     BOOLEAN Active;
     BOOLEAN AckPending;
     DWORD RetryTick;
+    /* 临时测量字段：本槽投出时刻，用于统计投槽到收到读事件的时间。 */
+    UINT64 PostTick;
 } AK_READ_SLOT_CONTEXT;
-
-typedef struct AK_READ_ACK_CONTEXT {
-    AK_PROTOCOL_ASYNC_IO AsyncIo;
-    AK_PROTOCOL_MESSAGE_BUFFER RequestBuffer;
-    UINT64 EventId;
-    AK_STATUS IoStatus;
-    UINT32 DataLength;
-    BYTE* DataBuffer;
-    BOOLEAN Active;
-    BOOLEAN HasPayload;
-    DWORD RetryTick;
-} AK_READ_ACK_CONTEXT;
 
 typedef struct AK_WRITE_SLOT_CONTEXT {
     AK_PROTOCOL_ASYNC_IO AsyncIo;
@@ -142,13 +137,6 @@ static BOOLEAN AkDiskIsRecoverableSlotStatus(
 {
     return (BOOLEAN)((status == AK_STATUS_DEVICE_NOT_READY) ||
                      (status == AK_STATUS_CANCELLED));
-}
-
-static BOOLEAN AkDiskIsRecoverableReadAckStatus(
-    AK_STATUS status)
-{
-    return (BOOLEAN)(AkDiskIsRecoverableSlotStatus(status) ||
-                     (status == AK_STATUS_NOT_FOUND));
 }
 
 static BOOLEAN AkDiskIsRecoverableWriteAckStatus(
@@ -862,6 +850,32 @@ static void AkDiskDestroyWriteAckFlushContext(
     AkProtocolMessageRelease(&ack_context->RequestBuffer);
 }
 
+/* 临时测量辅助：读路径分层计时用，见 docs/tmp/todo-memory-disk-io-latency.md。 */
+static UINT64 AkDiskProbeTicks(VOID)
+{
+    LARGE_INTEGER value;
+
+    QueryPerformanceCounter(&value);
+    return (UINT64)value.QuadPart;
+}
+
+/* 临时测量辅助：把 QPC 计数换算成微秒用，读路径计时专属。 */
+static UINT64 AkDiskProbeTicksPerSecond(VOID)
+{
+    static volatile LONG initialized = 0;
+    static UINT64 ticks_per_second = 0ull;
+    LARGE_INTEGER value;
+
+    if (initialized == 0) {
+        if (QueryPerformanceFrequency(&value)) {
+            ticks_per_second = (UINT64)value.QuadPart;
+        }
+        initialized = 1;
+    }
+
+    return ticks_per_second != 0ull ? ticks_per_second : 1ull;
+}
+
 static void AkDiskRecordReadSlotPost(
     AK_DISK* disk)
 {
@@ -1204,15 +1218,10 @@ static void AkDiskResetReadSlotPendingState(
     slot_context->DataLength = 0u;
 }
 
-static void AkDiskResetReadAckPayload(
-    AK_READ_ACK_CONTEXT* ack_context)
+static BYTE* AkDiskReadSlotPayload(
+    AK_READ_SLOT_CONTEXT* slot_context)
 {
-    ack_context->HasPayload = FALSE;
-    ack_context->EventId = 0ull;
-    ack_context->IoStatus = AK_STATUS_SUCCESS;
-    ack_context->DataLength = 0u;
-    ack_context->DataBuffer = NULL;
-    ack_context->RetryTick = 0u;
+    return slot_context->SlotBuffer + YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET;
 }
 
 static AK_STATUS AkDiskEnsureReadBufferCapacity(
@@ -1220,19 +1229,26 @@ static AK_STATUS AkDiskEnsureReadBufferCapacity(
     UINT32 required_capacity)
 {
     BYTE* new_buffer;
+    UINT32 total_capacity;
 
-    if (required_capacity <= slot_context->ReadDataCapacity) {
+    if (required_capacity <= slot_context->PayloadCapacity) {
         return AK_STATUS_SUCCESS;
     }
 
-    new_buffer = (BYTE*)AkAllocZero(required_capacity);
+    if (required_capacity > (UINT32)(MAXDWORD - YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET)) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    total_capacity = YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET + required_capacity;
+    new_buffer = (BYTE*)AkAllocZero(total_capacity);
     if (new_buffer == NULL) {
         return AK_STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    AkFree(slot_context->ReadDataBuffer);
-    slot_context->ReadDataBuffer = new_buffer;
-    slot_context->ReadDataCapacity = required_capacity;
+    AkFree(slot_context->SlotBuffer);
+    slot_context->SlotBuffer = new_buffer;
+    slot_context->SlotBufferCapacity = total_capacity;
+    slot_context->PayloadCapacity = required_capacity;
     return AK_STATUS_SUCCESS;
 }
 
@@ -1294,10 +1310,11 @@ static AK_STATUS AkDiskInitializeReadSlotContext(
 
     (void)memset(slot_context, 0, sizeof(*slot_context));
 
+    /* 稳态用的是 ack+投槽合并命令，预热期的纯投槽命令复用同一块消息缓冲。 */
     status = AkProtocolMessageAllocate(
-        YumeDiskCommandPostReadSlot,
-        0u,
-        0u,
+        YumeDiskCommandReadAckSlot,
+        (ULONG)sizeof(YUMEDISK_READ_ACK_SLOT),
+        (ULONG)sizeof(YUMEDISK_READ_ACK_SLOT),
         &slot_context->RequestBuffer);
     if (status != AK_STATUS_SUCCESS) {
         return status;
@@ -1319,38 +1336,6 @@ static void AkDiskDestroyReadSlotContext(
     AkProtocolMessageRelease(&slot_context->RequestBuffer);
 }
 
-static AK_STATUS AkDiskInitializeReadAckContext(
-    AK_READ_ACK_CONTEXT* ack_context)
-{
-    AK_STATUS status;
-
-    (void)memset(ack_context, 0, sizeof(*ack_context));
-
-    status = AkProtocolMessageAllocate(
-        YumeDiskCommandReadAck,
-        (ULONG)sizeof(YUMEDISK_READ_ACK),
-        (ULONG)sizeof(YUMEDISK_READ_ACK),
-        &ack_context->RequestBuffer);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    status = AkProtocolAsyncIoInitialize(&ack_context->AsyncIo);
-    if (status != AK_STATUS_SUCCESS) {
-        AkProtocolMessageRelease(&ack_context->RequestBuffer);
-        return status;
-    }
-
-    return AK_STATUS_SUCCESS;
-}
-
-static void AkDiskDestroyReadAckContext(
-    AK_READ_ACK_CONTEXT* ack_context)
-{
-    AkProtocolAsyncIoDestroy(&ack_context->AsyncIo);
-    AkProtocolMessageRelease(&ack_context->RequestBuffer);
-}
-
 static AK_STATUS AkDiskPostReadSlotAsync(
     AK_DISK* disk,
     HANDLE control_file,
@@ -1367,6 +1352,7 @@ static AK_STATUS AkDiskPostReadSlotAsync(
 
     slot_context->SlotId = slot_id;
     (void)memset(&slot_context->Event, 0, sizeof(slot_context->Event));
+    (void)memset(slot_context->SlotBuffer, 0, sizeof(slot_context->Event));
 
     status = AkProtocolPreparePostReadSlot(
         &slot_context->RequestBuffer,
@@ -1383,8 +1369,8 @@ static AK_STATUS AkDiskPostReadSlotAsync(
         control_file,
         slot_context->RequestBuffer.Message,
         slot_context->RequestBuffer.Size,
-        &slot_context->Event,
-        (DWORD)sizeof(slot_context->Event),
+        slot_context->SlotBuffer,
+        (DWORD)slot_context->SlotBufferCapacity,
         &slot_context->AsyncIo);
     if (status != AK_STATUS_SUCCESS) {
         slot_context->SlotId = 0ull;
@@ -1396,52 +1382,72 @@ static AK_STATUS AkDiskPostReadSlotAsync(
         return status;
     }
 
+    slot_context->PostTick = AkDiskProbeTicks();
     slot_context->Active = TRUE;
     slot_context->RetryTick = 0u;
     return AK_STATUS_SUCCESS;
 }
 
-static AK_STATUS AkDiskBeginReadAckAsync(
+/* 一笔读的收尾和该槽的下一次投递合成一次调用：载荷已经在 SlotBuffer 里，
+   驱动先按 EventId 结算这笔读，再用同一个 SRB 把槽挂回队列。 */
+static AK_STATUS AkDiskIssueReadAckSlotAsync(
     AK_DISK* disk,
     HANDLE control_file,
     UINT64 session_id,
-    AK_READ_ACK_CONTEXT* ack_context)
+    AK_READ_SLOT_CONTEXT* slot_context)
 {
     AK_STATUS status;
+    UINT64 slot_id;
     YUMEDISK_READ_ACK ack;
 
-    ack.EventId = ack_context->EventId;
-    ack.IoStatus = ack_context->IoStatus;
-    ack.DataLength = ack_context->DataLength;
+    slot_id = AkSessionAllocateTxId(disk->Session);
+    if (slot_id == 0ull) {
+        return AK_STATUS_UNSUCCESSFUL;
+    }
+
+    slot_context->SlotId = slot_id;
+
+    ack.EventId = slot_context->Event.EventId;
+    ack.IoStatus = slot_context->IoStatus;
+    ack.DataLength = slot_context->DataLength;
     ack.KernelVa = 0ull;
 
-    status = AkProtocolPrepareReadAck(
-        &ack_context->RequestBuffer,
+    status = AkProtocolPrepareReadAckSlot(
+        &slot_context->RequestBuffer,
         session_id,
         disk->Params.TargetId,
+        slot_id,
         &ack);
     if (status != AK_STATUS_SUCCESS) {
+        slot_context->SlotId = 0ull;
         return status;
     }
 
+    (void)memset(&slot_context->Event, 0, sizeof(slot_context->Event));
+    (void)memset(slot_context->SlotBuffer, 0, sizeof(slot_context->Event));
+
     status = AkProtocolAsyncIoBegin(
         control_file,
-        ack_context->RequestBuffer.Message,
-        ack_context->RequestBuffer.Size,
-        ack_context->DataLength == 0u ? NULL : ack_context->DataBuffer,
-        ack_context->DataLength,
-        &ack_context->AsyncIo);
+        slot_context->RequestBuffer.Message,
+        slot_context->RequestBuffer.Size,
+        slot_context->SlotBuffer,
+        (DWORD)slot_context->SlotBufferCapacity,
+        &slot_context->AsyncIo);
     if (status != AK_STATUS_SUCCESS) {
-        if (AkDiskIsRecoverableReadAckStatus(status)) {
-            ack_context->RetryTick = AkDiskGetRetryTick();
+        slot_context->SlotId = 0ull;
+        if (AkDiskIsRecoverableSlotStatus(status)) {
+            slot_context->RetryTick = AkDiskGetRetryTick();
             return AK_STATUS_SUCCESS;
         }
 
         return status;
     }
 
-    ack_context->Active = TRUE;
-    ack_context->RetryTick = 0u;
+    AkDiskRecordReadSlotPost(disk);
+    AkDiskRecordReadAckCommand(disk);
+    slot_context->PostTick = AkDiskProbeTicks();
+    slot_context->Active = TRUE;
+    slot_context->RetryTick = 0u;
     return AK_STATUS_SUCCESS;
 }
 
@@ -1475,6 +1481,9 @@ static AK_STATUS AkDiskHandleReadSlotCompletion(
     }
 
     (void)bytes_transferred;
+
+    slot_context->Event = *(PYUMEDISK_READ_SLOT_EVENT)slot_context->SlotBuffer;
+
     status = AkDiskValidateReadSlotEvent(disk, &slot_context->Event);
     if (status != AK_STATUS_SUCCESS) {
         AkDiskRecordProtocolFailure(disk, status);
@@ -1497,8 +1506,8 @@ static AK_STATUS AkDiskHandleReadSlotCompletion(
     status = AkDiskCopyReadData(
         disk,
         &slot_context->Event,
-        slot_context->ReadDataBuffer,
-        slot_context->ReadDataCapacity,
+        AkDiskReadSlotPayload(slot_context),
+        slot_context->PayloadCapacity,
         &slot_context->DataLength);
     slot_context->IoStatus = status;
     slot_context->AckPending = TRUE;
@@ -1508,113 +1517,33 @@ static AK_STATUS AkDiskHandleReadSlotCompletion(
     return AK_STATUS_SUCCESS;
 }
 
-static AK_STATUS AkDiskHandleReadAckCompletion(
-    AK_DISK* disk,
-    HANDLE control_file,
-    AK_READ_ACK_CONTEXT* ack_context)
-{
-    AK_STATUS status;
-    DWORD bytes_transferred;
-
-    ack_context->Active = FALSE;
-
-    status = AkProtocolAsyncIoFinish(
-        control_file,
-        &ack_context->AsyncIo,
-        &bytes_transferred);
-    if (status != AK_STATUS_SUCCESS) {
-        if (AkDiskIsStopRequested(disk)) {
-            AkDiskResetReadAckPayload(ack_context);
-            return AK_STATUS_SUCCESS;
-        }
-
-        if (AkDiskIsRecoverableReadAckStatus(status)) {
-            ack_context->RetryTick = AkDiskGetRetryTick();
-            return AK_STATUS_SUCCESS;
-        }
-
-        return status;
-    }
-
-    (void)bytes_transferred;
-    if (ack_context->RequestBuffer.Message->Header.Status != AK_STATUS_SUCCESS) {
-        status = ack_context->RequestBuffer.Message->Header.Status;
-        if (AkDiskIsRecoverableReadAckStatus(status)) {
-            ack_context->RetryTick = AkDiskGetRetryTick();
-            return AK_STATUS_SUCCESS;
-        }
-
-        AkDiskResetReadAckPayload(ack_context);
-        return AK_STATUS_SUCCESS;
-    }
-
-    AkDiskRecordReadAckCommand(disk);
-    AkDiskResetReadAckPayload(ack_context);
-    return AK_STATUS_SUCCESS;
-}
-
-static AK_STATUS AkDiskDispatchPendingReadAcks(
+/* 投出所有该动的槽：没有待 ack 载荷的走纯投槽，有待 ack 载荷的走 ack+投槽合并命令。
+   前一笔读的结果跟着合并命令一起交出去，所以槽在这里不会被提前放回队列。 */
+static AK_STATUS AkDiskIssueReadyReadSlots(
     AK_DISK* disk,
     HANDLE control_file,
     UINT64 session_id,
     AK_READ_SLOT_CONTEXT* slot_contexts,
-    AK_READ_ACK_CONTEXT* ack_contexts,
     UINT32 slot_count)
 {
-    UINT32 slot_index;
+    UINT32 index;
 
-    for (slot_index = 0u; slot_index < slot_count; ++slot_index) {
+    for (index = 0u; index < slot_count; ++index) {
         AK_READ_SLOT_CONTEXT* slot_context;
-        UINT32 ack_index;
-        BOOLEAN found;
+        AK_STATUS status;
 
-        slot_context = &slot_contexts[slot_index];
-        if (!slot_context->AckPending) {
+        slot_context = &slot_contexts[index];
+        if (slot_context->Active || !AkDiskIsRetryReady(slot_context->RetryTick)) {
             continue;
         }
 
-        found = FALSE;
-        for (ack_index = 0u; ack_index < slot_count; ++ack_index) {
-            AK_READ_ACK_CONTEXT* ack_context;
-
-            ack_context = &ack_contexts[ack_index];
-            if (ack_context->HasPayload || ack_context->Active) {
-                continue;
-            }
-
-            ack_context->EventId = slot_context->Event.EventId;
-            ack_context->IoStatus = slot_context->IoStatus;
-            ack_context->DataLength = slot_context->DataLength;
-            ack_context->DataBuffer = slot_context->ReadDataBuffer;
-            ack_context->HasPayload = TRUE;
-            ack_context->RetryTick = 0u;
-
-            AkDiskResetReadSlotPendingState(slot_context);
-            found = TRUE;
-            break;
+        if (slot_context->AckPending) {
+            status = AkDiskIssueReadAckSlotAsync(disk, control_file, session_id, slot_context);
+        } else {
+            status = AkDiskPostReadSlotAsync(disk, control_file, session_id, slot_context);
         }
-
-        if (!found) {
-            return AK_STATUS_SUCCESS;
-        }
-    }
-
-    for (slot_index = 0u; slot_index < slot_count; ++slot_index) {
-        AK_READ_ACK_CONTEXT* ack_context;
-
-        ack_context = &ack_contexts[slot_index];
-        if (!ack_context->HasPayload || ack_context->Active ||
-            !AkDiskIsRetryReady(ack_context->RetryTick)) {
-            continue;
-        }
-
-        {
-            AK_STATUS ack_status;
-
-            ack_status = AkDiskBeginReadAckAsync(disk, control_file, session_id, ack_context);
-            if (ack_status != AK_STATUS_SUCCESS) {
-                return ack_status;
-            }
+        if (status != AK_STATUS_SUCCESS) {
+            return status;
         }
     }
 
@@ -1625,7 +1554,6 @@ static AK_STATUS AkDiskDrainCompletedReadPlane(
     AK_DISK* disk,
     HANDLE control_file,
     AK_READ_SLOT_CONTEXT* slot_contexts,
-    AK_READ_ACK_CONTEXT* ack_contexts,
     UINT32 slot_count,
     BOOLEAN* out_drained)
 {
@@ -1640,27 +1568,6 @@ static AK_STATUS AkDiskDrainCompletedReadPlane(
     drained = FALSE;
     do {
         progressed = FALSE;
-
-        for (index = 0u; index < slot_count; ++index) {
-            AK_READ_ACK_CONTEXT* ack_context;
-            AK_STATUS completion_status;
-
-            ack_context = &ack_contexts[index];
-            if (!ack_context->Active) {
-                continue;
-            }
-
-            if (WaitForSingleObject(ack_context->AsyncIo.Overlapped.hEvent, 0u) != WAIT_OBJECT_0) {
-                continue;
-            }
-
-            completion_status = AkDiskHandleReadAckCompletion(disk, control_file, ack_context);
-            if (completion_status != AK_STATUS_SUCCESS) {
-                return completion_status;
-            }
-
-            progressed = TRUE;
-        }
 
         for (index = 0u; index < slot_count; ++index) {
             AK_READ_SLOT_CONTEXT* slot_context;
@@ -2466,42 +2373,19 @@ static void AkDiskCancelActiveReadSlots(
     }
 }
 
-static void AkDiskCancelActiveReadAcks(
-    HANDLE control_file,
-    AK_READ_ACK_CONTEXT* ack_contexts,
-    UINT32 slot_count)
-{
-    UINT32 index;
-
-    for (index = 0u; index < slot_count; ++index) {
-        AK_READ_ACK_CONTEXT* ack_context;
-
-        ack_context = &ack_contexts[index];
-        if (ack_context->Active) {
-            (void)CancelIoEx(control_file, &ack_context->AsyncIo.Overlapped);
-        }
-    }
-}
-
 static void AkDiskCloseReadContexts(
     AK_READ_SLOT_CONTEXT* slot_contexts,
-    AK_READ_ACK_CONTEXT* ack_contexts,
     UINT32 slot_count)
 {
     UINT32 index;
 
     if (slot_contexts != NULL) {
         for (index = 0u; index < slot_count; ++index) {
-            AkFree(slot_contexts[index].ReadDataBuffer);
-            slot_contexts[index].ReadDataBuffer = NULL;
-            slot_contexts[index].ReadDataCapacity = 0u;
+            AkFree(slot_contexts[index].SlotBuffer);
+            slot_contexts[index].SlotBuffer = NULL;
+            slot_contexts[index].SlotBufferCapacity = 0u;
+            slot_contexts[index].PayloadCapacity = 0u;
             AkDiskDestroyReadSlotContext(&slot_contexts[index]);
-        }
-    }
-
-    if (ack_contexts != NULL) {
-        for (index = 0u; index < slot_count; ++index) {
-            AkDiskDestroyReadAckContext(&ack_contexts[index]);
         }
     }
 }
@@ -2512,7 +2396,6 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
     AK_DISK_WORKER_CONTEXT* worker;
     AK_DISK* disk;
     AK_READ_SLOT_CONTEXT* slot_contexts;
-    AK_READ_ACK_CONTEXT* ack_contexts;
     HANDLE control_file;
     UINT64 session_id;
     AK_STATUS status;
@@ -2520,6 +2403,19 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
     BOOLEAN shutting_down;
     BOOLEAN cancel_issued;
     HANDLE* wait_handles;
+    /* 临时测量累加器：读路径分层计时用，见 docs/tmp/todo-memory-disk-io-latency.md。 */
+    UINT64 probe_loop_start;
+    UINT64 probe_issue_ticks;
+    UINT64 probe_drain_ticks;
+    UINT64 probe_wait_ticks;
+    UINT64 probe_wait_event_ticks;
+    UINT64 probe_roundtrip_ticks;
+    UINT32 probe_served;
+    UINT32 probe_served_fast;
+    UINT32 probe_served_slow;
+    UINT32 probe_drain_calls;
+    UINT32 probe_max_batch;
+    UINT32 probe_wait_timeouts;
 
     worker = (AK_DISK_WORKER_CONTEXT*)context;
     if ((worker == NULL) || (worker->Disk == NULL) || (worker->SlotCount == 0u)) {
@@ -2528,10 +2424,21 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
 
     disk = worker->Disk;
     slot_contexts = NULL;
-    ack_contexts = NULL;
     wait_handles = NULL;
     shutting_down = FALSE;
     cancel_issued = FALSE;
+    probe_loop_start = 0ull;
+    probe_issue_ticks = 0ull;
+    probe_drain_ticks = 0ull;
+    probe_wait_ticks = 0ull;
+    probe_wait_event_ticks = 0ull;
+    probe_roundtrip_ticks = 0ull;
+    probe_served = 0u;
+    probe_served_fast = 0u;
+    probe_served_slow = 0u;
+    probe_drain_calls = 0u;
+    probe_max_batch = 0u;
+    probe_wait_timeouts = 0u;
 
     status = AkSessionAcquireTransport(disk->Session, &control_file, &session_id);
     if (status != AK_STATUS_SUCCESS) {
@@ -2542,15 +2449,12 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
 
     slot_contexts = (AK_READ_SLOT_CONTEXT*)AkAllocZero(
         (size_t)worker->SlotCount * sizeof(AK_READ_SLOT_CONTEXT));
-    ack_contexts = (AK_READ_ACK_CONTEXT*)AkAllocZero(
-        (size_t)worker->SlotCount * sizeof(AK_READ_ACK_CONTEXT));
-    wait_handles = (HANDLE*)AkAllocZero((size_t)(worker->SlotCount * 2u) * sizeof(HANDLE));
-    if ((slot_contexts == NULL) || (ack_contexts == NULL) || (wait_handles == NULL)) {
+    wait_handles = (HANDLE*)AkAllocZero((size_t)worker->SlotCount * sizeof(HANDLE));
+    if ((slot_contexts == NULL) || (wait_handles == NULL)) {
         AkDiskRecordCommandFailure(disk, AK_STATUS_INSUFFICIENT_RESOURCES);
         AkDiskSetBroken(disk, AK_STATUS_INSUFFICIENT_RESOURCES);
-        AkDiskCloseReadContexts(slot_contexts, ack_contexts, worker->SlotCount);
+        AkDiskCloseReadContexts(slot_contexts, worker->SlotCount);
         AkFree(slot_contexts);
-        AkFree(ack_contexts);
         AkFree(wait_handles);
         return 0u;
     }
@@ -2560,72 +2464,58 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
         if (status != AK_STATUS_SUCCESS) {
             AkDiskRecordCommandFailure(disk, status);
             AkDiskSetBroken(disk, status);
-            AkDiskCloseReadContexts(slot_contexts, ack_contexts, worker->SlotCount);
+            AkDiskCloseReadContexts(slot_contexts, worker->SlotCount);
             AkFree(slot_contexts);
-            AkFree(ack_contexts);
             AkFree(wait_handles);
             return 0u;
         }
 
-        slot_contexts[index].ReadDataCapacity =
+        slot_contexts[index].PayloadCapacity =
             disk->Params.ReadSplitBytes != 0u ? disk->Params.ReadSplitBytes : disk->Params.SectorSize;
-        slot_contexts[index].ReadDataBuffer =
-            (BYTE*)AkAllocZero(slot_contexts[index].ReadDataCapacity);
-        if (slot_contexts[index].ReadDataBuffer == NULL) {
+        slot_contexts[index].SlotBufferCapacity =
+            YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET + slot_contexts[index].PayloadCapacity;
+        slot_contexts[index].SlotBuffer =
+            (BYTE*)AkAllocZero(slot_contexts[index].SlotBufferCapacity);
+        if (slot_contexts[index].SlotBuffer == NULL) {
             status = AK_STATUS_INSUFFICIENT_RESOURCES;
             AkDiskRecordCommandFailure(disk, status);
             AkDiskSetBroken(disk, status);
-            AkDiskCloseReadContexts(slot_contexts, ack_contexts, worker->SlotCount);
+            AkDiskCloseReadContexts(slot_contexts, worker->SlotCount);
             AkFree(slot_contexts);
-            AkFree(ack_contexts);
-            AkFree(wait_handles);
-            return 0u;
-        }
-
-        status = AkDiskInitializeReadAckContext(&ack_contexts[index]);
-        if (status != AK_STATUS_SUCCESS) {
-            AkDiskRecordCommandFailure(disk, status);
-            AkDiskSetBroken(disk, status);
-            AkDiskCloseReadContexts(slot_contexts, ack_contexts, worker->SlotCount);
-            AkFree(slot_contexts);
-            AkFree(ack_contexts);
             AkFree(wait_handles);
             return 0u;
         }
     }
 
-    /* 常驻读 worker，每轮批量推进一次当前可见工作：
-       投出可用读槽 -> 收割已完成的 slot/ack -> 把收割到的读数据派发成 READ_ACK。
-       只要本轮收割到任何完成，就立即开始下一轮，不进入等待；只有确认没有新完成时才
-       阻塞等待下一个完成事件。 */
+    /* 常驻读 worker，每轮推进一次当前可见工作：
+       投出该动的槽 -> 收割已完成的读事件并备好载荷。收割到任何完成就立即再走一轮，
+       那一轮会把「ack + 重新投槽」合并成一次调用发出去，不进入等待；只有确认没有
+       新完成时才阻塞等待下一个完成事件。
+       合并调用的完成就是下一个读事件，所以一笔读在应用侧只有一次往返。 */
     for (;;) {
         UINT32 wait_count;
         DWORD wait_status;
         BOOLEAN drained;
+        UINT64 probe_block_start;
 
         drained = FALSE;
 
+        if (probe_loop_start == 0ull) {
+            probe_loop_start = AkDiskProbeTicks();
+        }
+        probe_block_start = AkDiskProbeTicks();
+
         if (!shutting_down && !AkDiskIsStopRequested(disk)) {
-            for (index = 0u; index < worker->SlotCount; ++index) {
-                AK_READ_SLOT_CONTEXT* slot_context;
-
-                slot_context = &slot_contexts[index];
-                if (slot_context->Active || slot_context->AckPending ||
-                    !AkDiskIsRetryReady(slot_context->RetryTick)) {
-                    continue;
-                }
-
-                status = AkDiskPostReadSlotAsync(
-                    disk,
-                    control_file,
-                    session_id,
-                    slot_context);
-                if (status != AK_STATUS_SUCCESS) {
-                    AkDiskRecordCommandFailure(disk, status);
-                    AkDiskSetBroken(disk, status);
-                    shutting_down = TRUE;
-                    break;
-                }
+            status = AkDiskIssueReadyReadSlots(
+                disk,
+                control_file,
+                session_id,
+                slot_contexts,
+                worker->SlotCount);
+            if (status != AK_STATUS_SUCCESS) {
+                AkDiskRecordCommandFailure(disk, status);
+                AkDiskSetBroken(disk, status);
+                shutting_down = TRUE;
             }
         } else {
             shutting_down = TRUE;
@@ -2633,9 +2523,6 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
             for (index = 0u; index < worker->SlotCount; ++index) {
                 if (!slot_contexts[index].Active) {
                     AkDiskResetReadSlotPendingState(&slot_contexts[index]);
-                }
-                if (!ack_contexts[index].Active) {
-                    AkDiskResetReadAckPayload(&ack_contexts[index]);
                 }
             }
 
@@ -2646,19 +2533,16 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
                     session_id,
                     slot_contexts,
                     worker->SlotCount);
-                AkDiskCancelActiveReadAcks(
-                    control_file,
-                    ack_contexts,
-                    worker->SlotCount);
                 cancel_issued = TRUE;
             }
         }
+        probe_issue_ticks += AkDiskProbeTicks() - probe_block_start;
 
+        probe_block_start = AkDiskProbeTicks();
         status = AkDiskDrainCompletedReadPlane(
             disk,
             control_file,
             slot_contexts,
-            ack_contexts,
             worker->SlotCount,
             &drained);
         if (status != AK_STATUS_SUCCESS) {
@@ -2667,25 +2551,44 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
             shutting_down = TRUE;
         }
 
-        if (!shutting_down) {
-            status = AkDiskDispatchPendingReadAcks(
-                disk,
-                control_file,
-                session_id,
-                slot_contexts,
-                ack_contexts,
-                worker->SlotCount);
-            if (status != AK_STATUS_SUCCESS) {
-                AkDiskRecordCommandFailure(disk, status);
-                AkDiskSetBroken(disk, status);
-                shutting_down = TRUE;
+        {
+            UINT64 probe_now;
+            UINT32 probe_slot_index;
+            UINT32 probe_batch;
+
+            probe_now = AkDiskProbeTicks();
+            probe_batch = 0u;
+            for (probe_slot_index = 0u; probe_slot_index < worker->SlotCount; ++probe_slot_index) {
+                if (slot_contexts[probe_slot_index].AckPending &&
+                    (slot_contexts[probe_slot_index].PostTick != 0ull)) {
+                    UINT64 probe_delta;
+
+                    probe_delta = probe_now - slot_contexts[probe_slot_index].PostTick;
+                    slot_contexts[probe_slot_index].PostTick = 0ull;
+                    probe_served += 1u;
+                    probe_batch += 1u;
+                    /* 投槽到完成的区间里，槽在驱动侧空等的部分单独计，不混进单笔
+                       读的往返均值。 */
+                    if (probe_delta < (50ull * 1000ull * (AkDiskProbeTicksPerSecond() / 1000000ull))) {
+                        probe_roundtrip_ticks += probe_delta;
+                        probe_served_fast += 1u;
+                    } else {
+                        probe_served_slow += 1u;
+                    }
+                }
+            }
+            if (probe_batch > probe_max_batch) {
+                probe_max_batch = probe_batch;
             }
         }
+        probe_drain_calls += 1u;
+        probe_drain_ticks += AkDiskProbeTicks() - probe_block_start;
 
         if (drained && !shutting_down) {
             continue;
         }
 
+        probe_block_start = AkDiskProbeTicks();
         wait_count = 0u;
         for (index = 0u; index < worker->SlotCount; ++index) {
             if (slot_contexts[index].Active) {
@@ -2693,19 +2596,15 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
                 wait_count += 1u;
             }
         }
-        for (index = 0u; index < worker->SlotCount; ++index) {
-            if (ack_contexts[index].Active) {
-                wait_handles[wait_count] = ack_contexts[index].AsyncIo.Overlapped.hEvent;
-                wait_count += 1u;
-            }
-        }
 
         if (shutting_down && (wait_count == 0u)) {
+            probe_wait_ticks += AkDiskProbeTicks() - probe_block_start;
             break;
         }
 
         if (wait_count == 0u) {
             Sleep(AK_DISK_SLOT_ENGINE_POLL_MS);
+            probe_wait_ticks += AkDiskProbeTicks() - probe_block_start;
             continue;
         }
 
@@ -2714,6 +2613,12 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
             wait_handles,
             FALSE,
             AK_DISK_SLOT_ENGINE_POLL_MS);
+        if (wait_status == WAIT_TIMEOUT) {
+            probe_wait_ticks += AkDiskProbeTicks() - probe_block_start;
+            probe_wait_timeouts += 1u;
+        } else {
+            probe_wait_event_ticks += AkDiskProbeTicks() - probe_block_start;
+        }
         if ((wait_status == WAIT_TIMEOUT) ||
             (wait_status < (WAIT_OBJECT_0 + wait_count))) {
             continue;
@@ -2729,9 +2634,37 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
         }
     }
 
-    AkDiskCloseReadContexts(slot_contexts, ack_contexts, worker->SlotCount);
+    {
+        double probe_scale;
+
+        probe_scale = 1000000.0 / (double)AkDiskProbeTicksPerSecond();
+        fprintf(stderr,
+            "AKPROBE read worker=%u slots=%u served=%u fast=%u slow=%u drains=%u "
+            "maxbatch=%u timeouts=%u issue_us=%.0f drain_us=%.0f "
+            "wait_idle_us=%.0f wait_event_us=%.0f rt_avg_us=%.1f wall_us=%.0f\n",
+            worker->WorkerIndex,
+            worker->SlotCount,
+            probe_served,
+            probe_served_fast,
+            probe_served_slow,
+            probe_drain_calls,
+            probe_max_batch,
+            probe_wait_timeouts,
+            (double)probe_issue_ticks * probe_scale,
+            (double)probe_drain_ticks * probe_scale,
+            (double)probe_wait_ticks * probe_scale,
+            (double)probe_wait_event_ticks * probe_scale,
+            probe_served_fast != 0u
+                ? ((double)probe_roundtrip_ticks * probe_scale) / (double)probe_served_fast
+                : 0.0,
+            probe_loop_start != 0ull
+                ? (double)(AkDiskProbeTicks() - probe_loop_start) * probe_scale
+                : 0.0);
+        fflush(stderr);
+    }
+
+    AkDiskCloseReadContexts(slot_contexts, worker->SlotCount);
     AkFree(slot_contexts);
-    AkFree(ack_contexts);
     AkFree(wait_handles);
     return 0u;
 }
@@ -3292,6 +3225,71 @@ AK_STATUS AkDiskRemove(AK_DISK* disk)
     }
 
     AkDiskStopWorkers(disk);
+
+    {
+        /* 临时测量：向驱动要一次路径探针的 QPC 累加，见
+           docs/tmp/todo-memory-disk-io-latency.md。 */
+        AK_STATUS query_status;
+
+        query_status = AK_STATUS_UNSUCCESSFUL;
+        if ((control_file != NULL) && (control_file != INVALID_HANDLE_VALUE) &&
+            (session_id != 0ull)) {
+            YUMEDISK_DEBUG_STATE probe_state;
+
+            query_status = AkProtocolQueryDebugState(control_file, session_id, &probe_state);
+            if (query_status == AK_STATUS_SUCCESS) {
+                double probe_scale;
+                const YUMEDISK_PATH_PROBE* path_probe;
+
+                probe_scale = 1000000.0 / (double)AkDiskProbeTicksPerSecond();
+                path_probe = &probe_state.PathProbe;
+                fprintf(stderr,
+                    "AKPROBE path samples=%llu submit_q_us=%.2f irp_prep_us=%.2f "
+                    "call_driver_us=%.2f completion_us=%.2f "
+                    "ack_apply_us=%.2f ack_apply_n=%llu pair_us=%.2f pair_n=%llu "
+                    "raw=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+                    (unsigned long long)path_probe->Samples,
+                    path_probe->Samples != 0u
+                        ? ((double)path_probe->SubmitQueueTicks * probe_scale) /
+                            (double)path_probe->Samples
+                        : 0.0,
+                    path_probe->Samples != 0u
+                        ? ((double)path_probe->IrpPrepTicks * probe_scale) /
+                            (double)path_probe->Samples
+                        : 0.0,
+                    path_probe->Samples != 0u
+                        ? ((double)path_probe->CallDriverTicks * probe_scale) /
+                            (double)path_probe->Samples
+                        : 0.0,
+                    path_probe->Samples != 0u
+                        ? ((double)path_probe->CompletionTicks * probe_scale) /
+                            (double)path_probe->Samples
+                        : 0.0,
+                    path_probe->AckApplySamples != 0u
+                        ? ((double)path_probe->AckApplyTicks * probe_scale) /
+                            (double)path_probe->AckApplySamples
+                        : 0.0,
+                    (unsigned long long)path_probe->AckApplySamples,
+                    path_probe->PairSamples != 0u
+                        ? ((double)path_probe->PairTicks * probe_scale) /
+                            (double)path_probe->PairSamples
+                        : 0.0,
+                    (unsigned long long)path_probe->PairSamples,
+                    (unsigned long long)path_probe->SubmitQueueTicks,
+                    (unsigned long long)path_probe->IrpPrepTicks,
+                    (unsigned long long)path_probe->CallDriverTicks,
+                    (unsigned long long)path_probe->CompletionTicks,
+                    (unsigned long long)path_probe->AckApplyTicks,
+                    (unsigned long long)path_probe->PairTicks,
+                    (unsigned long long)AkDiskProbeTicksPerSecond());
+            }
+        }
+
+        fprintf(stderr,
+            "AKPROBE path status query=%u\n",
+            (unsigned)query_status);
+        fflush(stderr);
+    }
 
     if (remove_status != AK_STATUS_SUCCESS) {
         AkDiskSetLastError(disk, remove_status);

@@ -197,6 +197,16 @@ DiskHandleRemoveAllDisks(
     DiskFreeQueuedState(DeviceExtension);
 
     if (closeSession) {
+        /* The slot completion above has already reported every slot the direct
+           control endpoint was waiting on, so the endpoint can be released here
+           even if the session never sends its detach. It has to happen after
+           those completions, never before. */
+        KeAcquireSpinLock(&Extension->ControlEndpointLock, &oldIrql);
+        Extension->ControlCompletionRoutine = 0ull;
+        KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
+    }
+
+    if (closeSession) {
         KeAcquireSpinLock(&Extension->SessionLock, &oldIrql);
         Extension->CurrentSessionId = 0;
         Extension->NextEventId = 0;
@@ -206,6 +216,169 @@ DiskHandleRemoveAllDisks(
     DiskInitMessageStatus(Message, YumeDiskCommandRemoveAllDisks, STATUS_SUCCESS, 0);
     StorPortNotification(BusChangeDetected, DeviceExtension, 0);
     return STATUS_SUCCESS;
+}
+
+/* Slot commands arriving over the miniport IOCTL are owned by their SRB; the
+   direct control endpoint has none, so it hands the KMDF token and callback
+   here instead. Both ends then travel through the same queue handlers. */
+static
+VOID
+DiskInitSlotOwnerFromSrb(
+    _Out_ PYUME_SLOT_OWNER Owner,
+    _In_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ ULONG Command
+)
+{
+    Owner->Srb = Srb;
+    Owner->Token = 0ull;
+    Owner->CompletionContext = 0ull;
+    Owner->CompletionRoutine = 0ull;
+    Owner->Command = Command;
+}
+
+static
+NTSTATUS
+DiskHandleAttachControl(
+    _In_ PDEVICE_CONTEXT Extension,
+    _Inout_ PYUMEDISK_MESSAGE Message
+)
+{
+    PYUMEDISK_CONTROL_ENDPOINT endpoint;
+    NTSTATUS status;
+    KIRQL oldIrql;
+
+    if (Message->Header.PayloadLength != sizeof(*endpoint)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    endpoint = (PYUMEDISK_CONTROL_ENDPOINT)Message->Payload;
+    if (endpoint->Version != YUMEDISK_CONTROL_ENDPOINT_VERSION ||
+        endpoint->Size != sizeof(*endpoint) ||
+        endpoint->CompletionRoutine == 0ull ||
+        endpoint->MiniportContext != 0ull ||
+        endpoint->SubmitRoutine != 0ull) {
+        return STATUS_REVISION_MISMATCH;
+    }
+
+    status = STATUS_SUCCESS;
+    KeAcquireSpinLock(&Extension->ControlEndpointLock, &oldIrql);
+    if (Extension->ControlCompletionRoutine != 0ull) {
+        /* The session that owns the endpoint has to detach first. */
+        status = STATUS_DEVICE_BUSY;
+    } else {
+        Extension->ControlCompletionRoutine = endpoint->CompletionRoutine;
+    }
+    KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    endpoint->MiniportContext = (UINT64)(ULONG_PTR)Extension;
+    endpoint->SubmitRoutine = (UINT64)(ULONG_PTR)DiskSubmitControlCommand;
+
+    DiskInitMessageStatus(Message, YumeDiskCommandAttachControl, STATUS_SUCCESS, sizeof(*endpoint));
+    return STATUS_SUCCESS;
+}
+
+/* Dropping the callback is the detach: from here on no deferred slot reports
+   back, and a slot kept from before the detach finds no endpoint to report to. */
+static
+NTSTATUS
+DiskHandleDetachControl(
+    _Inout_ PDEVICE_CONTEXT Extension,
+    _Inout_ PYUMEDISK_MESSAGE Message
+)
+{
+    PYUMEDISK_CONTROL_ENDPOINT endpoint;
+    KIRQL oldIrql;
+
+    if (Message->Header.PayloadLength != sizeof(*endpoint)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    endpoint = (PYUMEDISK_CONTROL_ENDPOINT)Message->Payload;
+    if (endpoint->Version != YUMEDISK_CONTROL_ENDPOINT_VERSION ||
+        endpoint->Size != sizeof(*endpoint)) {
+        return STATUS_REVISION_MISMATCH;
+    }
+
+    KeAcquireSpinLock(&Extension->ControlEndpointLock, &oldIrql);
+    Extension->ControlCompletionRoutine = 0ull;
+    KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
+
+    endpoint->MiniportContext = (UINT64)(ULONG_PTR)Extension;
+    endpoint->SubmitRoutine = 0ull;
+
+    DiskInitMessageStatus(Message, YumeDiskCommandDetachControl, STATUS_SUCCESS, sizeof(*endpoint));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+DiskSubmitControlCommand(
+    _In_ UINT64 MiniportContext,
+    _In_ UINT64 CompletionContext,
+    _In_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize,
+    _In_ UINT64 Token
+)
+{
+    PDEVICE_CONTEXT extension;
+    YUME_SLOT_OWNER owner;
+    NTSTATUS status;
+    KIRQL oldIrql;
+
+    if (MiniportContext == 0ull || CompletionContext == 0ull ||
+        Message == NULL || Token == 0ull) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    extension = (PDEVICE_CONTEXT)(ULONG_PTR)MiniportContext;
+
+    if (MessageSize < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
+        Message->Header.Size < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
+        Message->Header.Size > MessageSize ||
+        (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + Message->Header.PayloadLength) > Message->Header.Size) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* CompletionContext belongs to this submission, so it is taken from the
+       call and not from the endpoint: a slot can outlive the call and is
+       reported back to whoever submitted it. */
+    KeAcquireSpinLock(&extension->ControlEndpointLock, &oldIrql);
+    owner.Srb = NULL;
+    owner.Token = Token;
+    owner.CompletionContext = CompletionContext;
+    owner.CompletionRoutine = extension->ControlCompletionRoutine;
+    owner.Command = Message->Header.Command;
+    status = (owner.CompletionRoutine == 0ull) ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+    KeReleaseSpinLock(&extension->ControlEndpointLock, oldIrql);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    KeAcquireSpinLock(&extension->SessionLock, &oldIrql);
+    status = DiskClaimSessionLocked(extension, &Message->Header);
+    KeReleaseSpinLock(&extension->SessionLock, oldIrql);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    switch (Message->Header.Command) {
+    case YumeDiskCommandSubmitSlot:
+        status = DiskHandleSubmitSlotIoctl(extension, &owner, Message);
+        break;
+    case YumeDiskCommandSubmitEventSlot:
+        status = DiskHandleSubmitEventSlotIoctl(extension, &owner, Message);
+        break;
+    case YumeDiskCommandReadAckSlot:
+        status = DiskHandleReadAckSlotIoctl(extension, &owner, Message);
+        break;
+    default:
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
+    }
+
+    return status;
 }
 
 BOOLEAN
@@ -219,6 +392,7 @@ DiskHandleIoControlSrb(
     PYUMEDISK_MESSAGE message;
     NTSTATUS status;
     KIRQL oldIrql;
+    YUME_SLOT_OWNER slotOwner;
     LIST_ENTRY deferredWriteCompletions;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
@@ -291,7 +465,8 @@ DiskHandleIoControlSrb(
         break;
     case YumeDiskCommandSubmitSlot:
         Srb->SrbStatus = SRB_STATUS_PENDING;
-        status = DiskHandleSubmitSlotIoctl(DeviceExtension, Srb, message);
+        DiskInitSlotOwnerFromSrb(&slotOwner, Srb, message->Header.Command);
+        status = DiskHandleSubmitSlotIoctl(DeviceExtension, &slotOwner, message);
         if (status == STATUS_PENDING) {
             return TRUE;
         }
@@ -299,11 +474,27 @@ DiskHandleIoControlSrb(
         break;
     case YumeDiskCommandSubmitEventSlot:
         Srb->SrbStatus = SRB_STATUS_PENDING;
-        status = DiskHandleSubmitEventSlotIoctl(DeviceExtension, Srb, message);
+        DiskInitSlotOwnerFromSrb(&slotOwner, Srb, message->Header.Command);
+        status = DiskHandleSubmitEventSlotIoctl(DeviceExtension, &slotOwner, message);
         if (status == STATUS_PENDING) {
             return TRUE;
         }
         DiskInitMessageStatus(message, message->Header.Command, status, 0);
+        break;
+    case YumeDiskCommandReadAckSlot:
+        Srb->SrbStatus = SRB_STATUS_PENDING;
+        DiskInitSlotOwnerFromSrb(&slotOwner, Srb, message->Header.Command);
+        status = DiskHandleReadAckSlotIoctl(DeviceExtension, &slotOwner, message);
+        if (status == STATUS_PENDING) {
+            return TRUE;
+        }
+        DiskInitMessageStatus(message, message->Header.Command, status, 0);
+        break;
+    case YumeDiskCommandAttachControl:
+        status = DiskHandleAttachControl(extension, message);
+        break;
+    case YumeDiskCommandDetachControl:
+        status = DiskHandleDetachControl(extension, message);
         break;
     case YumeDiskCommandReadAck:
         status = DiskHandleReadAckIoctl(DeviceExtension, message);

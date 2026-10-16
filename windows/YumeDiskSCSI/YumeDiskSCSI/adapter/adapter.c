@@ -274,19 +274,22 @@ DiskHandleExecuteScsi(
     cdb16 = (PSRBEX_DATA_SCSI_CDB16)exData;
     cdb16->ScsiStatus = SCSISTAT_GOOD;
 
-    DiskHandleScsiCdb(
-        DeviceExtension,
-        Srb,
-        targetId,
-        &Srb->SrbStatus,
-        &cdb16->ScsiStatus,
-        (PUCHAR)Srb->DataBuffer,
-        &Srb->DataTransferLength,
-        (PUCHAR)cdb16->SenseInfoBuffer,
-        &cdb16->SenseInfoBufferLength,
-        (PCDB)cdb16->Cdb);
-
-    if (Srb->SrbStatus != SRB_STATUS_PENDING) {
+    /* Complete the SRB only when the CDB handler did not hand it to the read or
+       write queue. Reading SrbStatus back here instead is not equivalent: the
+       queue owns the SRB from the moment it enqueues it, so a completion that
+       lands while the queue call is still running would leave a status that
+       looks final and make this complete the same SRB twice. */
+    if (!DiskHandleScsiCdb(
+            DeviceExtension,
+            Srb,
+            targetId,
+            &Srb->SrbStatus,
+            &cdb16->ScsiStatus,
+            (PUCHAR)Srb->DataBuffer,
+            &Srb->DataTransferLength,
+            (PUCHAR)cdb16->SenseInfoBuffer,
+            &cdb16->SenseInfoBufferLength,
+            (PCDB)cdb16->Cdb)) {
         StorPortNotification(RequestComplete, DeviceExtension, Srb);
     }
 
@@ -405,6 +408,7 @@ DiskInitializeAdapter(
     RtlZeroMemory(extension, sizeof(*extension));
 
     KeInitializeSpinLock(&extension->SessionLock);
+    KeInitializeSpinLock(&extension->ControlEndpointLock);
     extension->MaxTargets = YUMEDISK_MAX_TARGETS;
     DiskInitializeQueueState(extension);
 

@@ -23,6 +23,9 @@ DiskResetQueueTargetState(
     Disk->Queue.PendingWriteCount = 0;
     Disk->Queue.WriteSlotPayloadBytes = 0;
     Disk->EventSlot.PendingSrb = NULL;
+    Disk->EventSlot.PendingToken = 0ull;
+    Disk->EventSlot.PendingCompletionContext = 0ull;
+    Disk->EventSlot.PendingCompletionRoutine = 0ull;
     Disk->EventSlot.SlotId = 0ull;
     Disk->EventSlot.KernelVa = 0ull;
     Disk->EventSlot.Capacity = 0u;
@@ -105,7 +108,7 @@ DiskCompleteTargetPendingInternal(
         PYUME_POSTED_SLOT slot;
 
         slot = CONTAINING_RECORD(RemoveHeadList(&readSlots), YUME_POSTED_SLOT, Link);
-        DiskCompleteSlotSrb(DeviceExtension, slot, IoStatus);
+        DiskCompleteSlot(DeviceExtension, slot, IoStatus);
         DiskFree(slot);
     }
 
@@ -121,7 +124,7 @@ DiskCompleteTargetPendingInternal(
         PYUME_POSTED_SLOT slot;
 
         slot = CONTAINING_RECORD(RemoveHeadList(&writeSlots), YUME_POSTED_SLOT, Link);
-        DiskCompleteSlotSrb(DeviceExtension, slot, IoStatus);
+        DiskCompleteSlot(DeviceExtension, slot, IoStatus);
         DiskFree(slot);
     }
 

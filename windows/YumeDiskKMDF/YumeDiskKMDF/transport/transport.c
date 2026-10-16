@@ -35,93 +35,29 @@ static const GUID ControlStoragePortGuid = {
 };
 
 static
-PYUMEDISK_MESSAGE
-ControlGetMiniportMessage(
-    _In_reads_bytes_(IoctlBufferSize) PUCHAR IoctlBuffer,
-    _In_ ULONG IoctlBufferSize
-)
-{
-    if (IoctlBuffer == NULL ||
-        IoctlBufferSize < sizeof(SRB_IO_CONTROL) + (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) {
-        return NULL;
-    }
-
-    return (PYUMEDISK_MESSAGE)(((PSRB_IO_CONTROL)IoctlBuffer) + 1);
-}
-
-static
-NTSTATUS
-ControlMapSubmitSlotStatus(
-    _In_ NTSTATUS Status,
-    _In_reads_bytes_opt_(IoctlBufferSize) PUCHAR IoctlBuffer,
-    _In_ ULONG IoctlBufferSize
-)
-{
-    PYUMEDISK_MESSAGE message;
-
-    if (Status != STATUS_IO_DEVICE_ERROR) {
-        return Status;
-    }
-
-    message = ControlGetMiniportMessage(IoctlBuffer, IoctlBufferSize);
-    if (message != NULL &&
-        (message->Header.Command == YumeDiskCommandSubmitSlot ||
-            message->Header.Command == YumeDiskCommandSubmitEventSlot)) {
-        return STATUS_CANCELLED;
-    }
-
-    return Status;
-}
-
-static
 NTSTATUS
 ControlCompleteAsyncSlotRequest(
     _Inout_ PCTRL_ASYNC_SLOT_REQUEST AsyncRequest,
-    _In_ NTSTATUS IoStatus,
-    _In_ ULONG_PTR Information
+    _In_ NTSTATUS Status
 )
 {
-    NTSTATUS status;
     ULONG_PTR completionInformation;
-    PSRB_IO_CONTROL srbIoControl;
-    PYUMEDISK_MESSAGE message;
-    ULONG transferLength;
 
-    status = IoStatus;
     completionInformation = 0;
-    if (NT_SUCCESS(status)) {
-        if (Information < sizeof(SRB_IO_CONTROL) + YUMEDISK_MESSAGE_BASE_SIZE) {
-            status = STATUS_DEVICE_PROTOCOL_ERROR;
-        } else {
-            srbIoControl = (PSRB_IO_CONTROL)AsyncRequest->IoctlBuffer;
-            transferLength = (ULONG)min(
-                (ULONG_PTR)(Information - sizeof(SRB_IO_CONTROL)),
-                (ULONG_PTR)(AsyncRequest->IoctlBufferSize - sizeof(SRB_IO_CONTROL)));
-            message = (PYUMEDISK_MESSAGE)(srbIoControl + 1);
-            if (transferLength < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
-                message->Header.Size > transferLength) {
-                status = STATUS_DEVICE_PROTOCOL_ERROR;
-            } else {
-                status = (NTSTATUS)srbIoControl->ReturnCode;
-            }
-        }
-    }
-
-    status = ControlMapSubmitSlotStatus(status, AsyncRequest->IoctlBuffer, AsyncRequest->IoctlBufferSize);
-    if (NT_SUCCESS(status)) {
+    if (NT_SUCCESS(Status)) {
         if (AsyncRequest->Command == YumeDiskCommandSubmitEventSlot) {
             if (AsyncRequest->DirectBuffer != NULL &&
                 AsyncRequest->DirectBufferSize >= sizeof(YUMEDISK_DISK_EVENT)) {
                 completionInformation = sizeof(YUMEDISK_DISK_EVENT);
             } else {
-                status = STATUS_DEVICE_PROTOCOL_ERROR;
+                Status = STATUS_DEVICE_PROTOCOL_ERROR;
             }
         } else if (AsyncRequest->SlotType == YumeDiskSlotTypeRead) {
             if (AsyncRequest->DirectBuffer != NULL &&
                 AsyncRequest->DirectBufferSize >= sizeof(YUMEDISK_READ_SLOT_EVENT)) {
                 completionInformation = sizeof(YUMEDISK_READ_SLOT_EVENT);
             } else {
-                status = STATUS_DEVICE_PROTOCOL_ERROR;
+                Status = STATUS_DEVICE_PROTOCOL_ERROR;
             }
         } else if (AsyncRequest->SlotType == YumeDiskSlotTypeWrite) {
             if (AsyncRequest->DirectBuffer != NULL &&
@@ -133,108 +69,135 @@ ControlCompleteAsyncSlotRequest(
                     (AsyncRequest->DirectBufferSize - YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE)) {
                     completionInformation = YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + writeHeader->DataLength;
                 } else {
-                    status = STATUS_DEVICE_PROTOCOL_ERROR;
+                    Status = STATUS_DEVICE_PROTOCOL_ERROR;
                 }
             } else {
-                status = STATUS_DEVICE_PROTOCOL_ERROR;
+                Status = STATUS_DEVICE_PROTOCOL_ERROR;
             }
         } else {
-            status = STATUS_INVALID_PARAMETER;
+            Status = STATUS_INVALID_PARAMETER;
         }
     }
 
-    WdfRequestCompleteWithInformation(AsyncRequest->Request, status, completionInformation);
+    WdfRequestCompleteWithInformation(AsyncRequest->Request, Status, completionInformation);
     ControlSessionReleaseSlot(AsyncRequest->SessionContext);
-    return status;
+    return Status;
 }
 
-_Function_class_(IO_COMPLETION_ROUTINE)
+/* Completion callback of the direct control endpoint. CompletionContext is the
+   request that named itself when it submitted, so the callback always speaks for
+   the submission it was given rather than for the session as a whole. The
+   miniport runs it from whichever context settles the slot, up to DISPATCH_LEVEL,
+   so it must not take a WDF wait lock or touch anything pageable.
+
+   Claiming ActiveToken is what makes a repeat or a late call harmless: it matches
+   only while this object is waiting for exactly this submission, and the claim
+   clears it, so a second call for the same token finds nothing. */
+_Function_class_(YUMEDISK_CONTROL_COMPLETE_ROUTINE)
 static
-NTSTATUS
-ControlSubmitSlotCompletionRoutine(
-    _In_ PDEVICE_OBJECT DeviceObject,
-    _In_ PIRP Irp,
-    _In_ PVOID Context
-)
-{
-    PCTRL_ASYNC_SLOT_REQUEST asyncRequest;
-
-    UNREFERENCED_PARAMETER(DeviceObject);
-
-    asyncRequest = (PCTRL_ASYNC_SLOT_REQUEST)Context;
-    if (asyncRequest != NULL) {
-        LONG ownerState;
-
-        asyncRequest->CompletionStatus = Irp->IoStatus.Status;
-        asyncRequest->CompletionInformation = Irp->IoStatus.Information;
-        ownerState = InterlockedCompareExchange(&asyncRequest->CompletionState, 2, 0);
-        if (ownerState == 1) {
-            (VOID)ControlCompleteAsyncSlotRequest(
-                asyncRequest,
-                Irp->IoStatus.Status,
-                Irp->IoStatus.Information);
-            ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
-        }
-    }
-
-    return STATUS_MORE_PROCESSING_REQUIRED;
-}
-
 VOID
-ControlTransportDispatchSlotRequest(
-    _Inout_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
+ControlCompleteDirectSlot(
+    _In_ UINT64 CompletionContext,
+    _In_ UINT64 Token,
+    _In_ NTSTATUS Status
 )
 {
     PCTRL_ASYNC_SLOT_REQUEST asyncRequest;
-    NTSTATUS status;
+    PCTRL_FILE_CONTEXT context;
+    UINT64 completionTick;
     LONG ownerState;
 
-    asyncRequest = SlotRequest;
+    asyncRequest = (PCTRL_ASYNC_SLOT_REQUEST)(ULONG_PTR)CompletionContext;
     if (asyncRequest == NULL) {
         return;
     }
 
-    status = IoCallDriver(asyncRequest->SessionContext->MiniportDeviceObject, asyncRequest->Irp);
-    ownerState = InterlockedCompareExchange(&asyncRequest->CompletionState, 1, 0);
-    if (ownerState == 2) {
-        (VOID)ControlCompleteAsyncSlotRequest(
-            asyncRequest,
-            asyncRequest->CompletionStatus,
-            asyncRequest->CompletionInformation);
-        ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
+    if ((UINT64)InterlockedCompareExchange64(
+            &asyncRequest->ActiveToken,
+            0,
+            (LONG64)Token) != Token) {
         return;
     }
 
-    if (status != STATUS_PENDING && ownerState == 0) {
-        NTSTATUS completionStatus;
-        ULONG_PTR completionInformation;
-
-        completionStatus = asyncRequest->Irp->IoStatus.Status;
-        completionInformation = asyncRequest->Irp->IoStatus.Information;
-        if (completionStatus == STATUS_NOT_SUPPORTED) {
-            completionStatus = status;
-        }
-
-        (VOID)ControlCompleteAsyncSlotRequest(
-            asyncRequest,
-            completionStatus,
-            completionInformation);
+    context = asyncRequest->SessionContext;
+    completionTick = ControlProbeQueryTicks();
+    asyncRequest->CompletionStatus = Status;
+    ownerState = InterlockedCompareExchange(&asyncRequest->CompletionState, 2, 0);
+    if (ownerState == 1) {
+        (VOID)ControlCompleteAsyncSlotRequest(asyncRequest, Status);
         ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
+    }
+
+    if (context != NULL) {
+        InterlockedAdd64(
+            &context->PathProbe.CompletionTicks,
+            (LONG64)(ControlProbeQueryTicks() - completionTick));
     }
 }
 
-VOID
-ControlTransportFailSlotRequest(
-    _Inout_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest,
-    _In_ NTSTATUS Status
+/* Hand one prepared slot message to the miniport through the direct control
+   endpoint. Both proxy functions below end here, so the handshake that lets the
+   miniport complete inline lives in one place: CompletionState == 1 means this
+   call owns the request and waits for the callback, == 2 means the callback ran
+   first and left the request here. Anything but STATUS_PENDING means the token
+   was not kept, so no callback is coming and the request is settled here.
+
+   The call also names the request as the completion context, because a slot can
+   be settled long after this call returns and the callback then has nothing but
+   the context and the token to find the submission it belongs to. */
+static
+NTSTATUS
+ControlSubmitSlotMessage(
+    _Inout_ PCTRL_ASYNC_SLOT_REQUEST AsyncRequest
 )
 {
-    if (SlotRequest == NULL) {
-        return;
+    PCTRL_FILE_CONTEXT context;
+    PYUMEDISK_CONTROL_SUBMIT_ROUTINE submit;
+    UINT64 token;
+    NTSTATUS status;
+    LONG ownerState;
+    UINT64 callTick;
+
+    context = AsyncRequest->SessionContext;
+    submit = (PYUMEDISK_CONTROL_SUBMIT_ROUTINE)(ULONG_PTR)context->ControlSubmitRoutine;
+    token = ControlTransportRuntimeNextToken(context);
+    if (submit == NULL || token == 0ull) {
+        (VOID)ControlCompleteAsyncSlotRequest(AsyncRequest, STATUS_DEVICE_NOT_READY);
+        ControlTransportRuntimeReleaseSlotRequest(AsyncRequest);
+        return STATUS_SUCCESS;
     }
 
-    (VOID)ControlCompleteAsyncSlotRequest(SlotRequest, Status, 0);
-    ControlTransportRuntimeReleaseSlotRequest(SlotRequest);
+    AsyncRequest->CompletionState = 0;
+    AsyncRequest->CompletionStatus = STATUS_UNSUCCESSFUL;
+    (VOID)InterlockedExchange64(&AsyncRequest->ActiveToken, (LONG64)token);
+
+    callTick = ControlProbeQueryTicks();
+    status = submit(
+        context->ControlMiniportContext,
+        (UINT64)(ULONG_PTR)AsyncRequest,
+        (PYUMEDISK_MESSAGE)AsyncRequest->MessageBuffer,
+        AsyncRequest->MessageBufferSize,
+        token);
+    InterlockedAdd64(
+        &context->PathProbe.CallDriverTicks,
+        (LONG64)(ControlProbeQueryTicks() - callTick));
+    InterlockedIncrement64(&context->PathProbe.SlotSamples);
+
+    ownerState = InterlockedCompareExchange(&AsyncRequest->CompletionState, 1, 0);
+    if (ownerState == 2) {
+        (VOID)ControlCompleteAsyncSlotRequest(AsyncRequest, AsyncRequest->CompletionStatus);
+        ControlTransportRuntimeReleaseSlotRequest(AsyncRequest);
+        return STATUS_SUCCESS;
+    }
+
+    if (status == STATUS_PENDING) {
+        return STATUS_PENDING;
+    }
+
+    (VOID)InterlockedExchange64(&AsyncRequest->ActiveToken, 0);
+    (VOID)ControlCompleteAsyncSlotRequest(AsyncRequest, status);
+    ControlTransportRuntimeReleaseSlotRequest(AsyncRequest);
+    return STATUS_SUCCESS;
 }
 
 static
@@ -607,6 +570,135 @@ ControlTryReservePendingEventSlot(
     return status;
 }
 
+/* Slot commands share one pool of async requests, and a pooled request is only
+   handed out again while its message buffer can still carry the message, so
+   every object in the pool is sized by the largest slot message instead of by
+   the command that happened to create it: the plain re-post carries the slot
+   descriptor alone, the merged ack + re-post carries the ack in front of it. */
+static
+ULONG
+ControlSlotMessageBufferSizeMax(
+    VOID
+)
+{
+    ULONG payloadSize;
+
+    payloadSize = (ULONG)YUMEDISK_SUBMIT_SLOT_SIZE();
+    if ((ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_SIZE() > payloadSize) {
+        payloadSize = (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_SIZE();
+    }
+
+    if ((ULONG)YUMEDISK_READ_ACK_SLOT_SIZE() > payloadSize) {
+        payloadSize = (ULONG)YUMEDISK_READ_ACK_SLOT_SIZE();
+    }
+
+    return (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + payloadSize);
+}
+
+/* SubmitSlot and the merged ack + re-post share one delivery pipeline and differ
+   only in the message command code and payload: the merged command carries the
+   ack fields in front of the slot descriptor, and the descriptor plus payload
+   address are derived here from the direct output buffer. ReadAckSlot == NULL
+   means the plain re-post. */
+static
+NTSTATUS
+ControlProxySlotSubmitAsync(
+    _In_ PCTRL_FILE_CONTEXT Context,
+    _In_ WDFREQUEST Request,
+    _In_ UINT64 SessionId,
+    _In_ UINT64 SlotId,
+    _In_ UINT32 TargetId,
+    _In_ UINT32 SlotType,
+    _In_ PUCHAR DirectBuffer,
+    _In_ size_t DirectBufferSize,
+    _In_opt_ const YUMEDISK_READ_ACK_SLOT* ReadAckSlot
+)
+{
+    NTSTATUS status;
+    PCTRL_ASYNC_SLOT_REQUEST asyncRequest;
+    ULONG command;
+    ULONG payloadSize;
+    ULONG bufferSize;
+    PYUMEDISK_MESSAGE message;
+    PYUMEDISK_SUBMIT_SLOT submitSlot;
+    PYUMEDISK_READ_ACK_SLOT readAckSlot;
+
+    if (Context == NULL ||
+        Context->MiniportHandle == NULL ||
+        Context->ControlSubmitRoutine == 0ull ||
+        Request == NULL ||
+        DirectBuffer == NULL ||
+        DirectBufferSize > MAXULONG ||
+        SlotId == 0 ||
+        (SlotType != YumeDiskSlotTypeRead && SlotType != YumeDiskSlotTypeWrite)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    command = (ReadAckSlot != NULL) ? YumeDiskCommandReadAckSlot : YumeDiskCommandSubmitSlot;
+    payloadSize = (ReadAckSlot != NULL)
+        ? (ULONG)YUMEDISK_READ_ACK_SLOT_SIZE()
+        : (ULONG)YUMEDISK_SUBMIT_SLOT_SIZE();
+    bufferSize = YUMEDISK_MESSAGE_BASE_SIZE + payloadSize;
+
+    /* The pool object is sized by the pool's largest slot message, not by this
+       command's message, so a request created for the plain re-post still
+       serves the merged ack + re-post. */
+    status = ControlTransportRuntimeAcquireSlotRequest(
+        Context,
+        ControlSlotMessageBufferSizeMax(),
+        &asyncRequest);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    asyncRequest->SessionContext = Context;
+    asyncRequest->Request = Request;
+    asyncRequest->Command = command;
+    asyncRequest->SlotId = SlotId;
+    asyncRequest->TargetId = TargetId;
+    asyncRequest->SlotType = SlotType;
+    asyncRequest->DirectBuffer = DirectBuffer;
+    asyncRequest->DirectBufferSize = DirectBufferSize;
+
+    RtlZeroMemory(asyncRequest->MessageBuffer, bufferSize);
+
+    message = (PYUMEDISK_MESSAGE)asyncRequest->MessageBuffer;
+    message->Header.Size = bufferSize;
+    message->Header.Command = command;
+    message->Header.SessionId = SessionId;
+    message->Header.TargetId = TargetId;
+    message->Header.PayloadLength = payloadSize;
+
+    if (ReadAckSlot != NULL) {
+        readAckSlot = (PYUMEDISK_READ_ACK_SLOT)message->Payload;
+        readAckSlot->EventId = ReadAckSlot->EventId;
+        readAckSlot->IoStatus = ReadAckSlot->IoStatus;
+        readAckSlot->DataLength = ReadAckSlot->DataLength;
+        readAckSlot->Reserved0 = 0u;
+        readAckSlot->Slot.SessionId = SessionId;
+        readAckSlot->Slot.SlotId = SlotId;
+        readAckSlot->Slot.SlotType = SlotType;
+        readAckSlot->Slot.TargetId = TargetId;
+        readAckSlot->Slot.KernelVa = (UINT64)(ULONG_PTR)DirectBuffer;
+        readAckSlot->Slot.Capacity = (UINT32)DirectBufferSize;
+        readAckSlot->Slot.Flags = YumeDiskSlotFlagNone;
+        /* Output buffer layout is fixed as [event][payload]. */
+        readAckSlot->PayloadVa =
+            (UINT64)(ULONG_PTR)(DirectBuffer + YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET);
+    } else {
+        submitSlot = (PYUMEDISK_SUBMIT_SLOT)message->Payload;
+        submitSlot->Slot.SessionId = SessionId;
+        submitSlot->Slot.SlotId = SlotId;
+        submitSlot->Slot.SlotType = SlotType;
+        submitSlot->Slot.TargetId = TargetId;
+        submitSlot->Slot.KernelVa = (UINT64)(ULONG_PTR)DirectBuffer;
+        submitSlot->Slot.Capacity = (UINT32)DirectBufferSize;
+        submitSlot->Slot.Flags = YumeDiskSlotFlagNone;
+    }
+
+    return ControlSubmitSlotMessage(asyncRequest);
+}
+
 NTSTATUS
 ControlProxySubmitSlotAsync(
     _In_ PCTRL_FILE_CONTEXT Context,
@@ -619,116 +711,44 @@ ControlProxySubmitSlotAsync(
     _In_ size_t DirectBufferSize
 )
 {
-    NTSTATUS status;
-    PCTRL_ASYNC_SLOT_REQUEST asyncRequest;
-    ULONG bufferSize;
-    ULONG ioctlBufferSize;
-    PIRP irp;
-    PIO_STACK_LOCATION stack;
-    PSRB_IO_CONTROL srbIoControl;
-    PYUMEDISK_MESSAGE message;
-    PYUMEDISK_SUBMIT_SLOT submitSlot;
+    return ControlProxySlotSubmitAsync(
+        Context,
+        Request,
+        SessionId,
+        SlotId,
+        TargetId,
+        SlotType,
+        DirectBuffer,
+        DirectBufferSize,
+        NULL);
+}
 
-    if (Context == NULL ||
-        Context->MiniportHandle == NULL ||
-        Context->MiniportFileObject == NULL ||
-        Context->MiniportDeviceObject == NULL ||
-        Request == NULL ||
-        DirectBuffer == NULL ||
-        DirectBufferSize > MAXULONG ||
-        SlotId == 0 ||
-        (SlotType != YumeDiskSlotTypeRead && SlotType != YumeDiskSlotTypeWrite)) {
+NTSTATUS
+ControlProxyReadAckSlotAsync(
+    _In_ PCTRL_FILE_CONTEXT Context,
+    _In_ WDFREQUEST Request,
+    _In_ UINT64 SessionId,
+    _In_ UINT64 SlotId,
+    _In_ UINT32 TargetId,
+    _In_ PUCHAR DirectBuffer,
+    _In_ size_t DirectBufferSize,
+    _In_ const YUMEDISK_READ_ACK_SLOT* ReadAckSlot
+)
+{
+    if (ReadAckSlot == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    bufferSize = YUMEDISK_MESSAGE_BASE_SIZE + YUMEDISK_SUBMIT_SLOT_SIZE();
-    ioctlBufferSize = sizeof(SRB_IO_CONTROL) + bufferSize;
-
-    status = ControlTransportRuntimeAcquireSlotRequest(
+    return ControlProxySlotSubmitAsync(
         Context,
-        Context->MiniportDeviceObject->StackSize,
-        ioctlBufferSize,
-        &asyncRequest);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    asyncRequest->SessionContext = Context;
-    asyncRequest->Request = Request;
-    asyncRequest->Command = YumeDiskCommandSubmitSlot;
-    asyncRequest->SlotId = SlotId;
-    asyncRequest->TargetId = TargetId;
-    asyncRequest->SlotType = SlotType;
-    asyncRequest->DirectBuffer = DirectBuffer;
-    asyncRequest->DirectBufferSize = DirectBufferSize;
-    asyncRequest->CompletionState = 0;
-    asyncRequest->CompletionStatus = STATUS_UNSUCCESSFUL;
-    asyncRequest->CompletionInformation = 0;
-
-    RtlZeroMemory(asyncRequest->IoctlBuffer, ioctlBufferSize);
-
-    srbIoControl = (PSRB_IO_CONTROL)asyncRequest->IoctlBuffer;
-    srbIoControl->HeaderLength = sizeof(SRB_IO_CONTROL);
-    srbIoControl->Timeout = YUMEDISK_MINIPORT_TIMEOUT_SEC;
-    srbIoControl->ControlCode = YUMEDISK_MINIPORT_CONTROL_CODE;
-    srbIoControl->Length = bufferSize;
-    RtlCopyMemory(srbIoControl->Signature, YUMEDISK_MINIPORT_SIGNATURE, sizeof(srbIoControl->Signature));
-
-    message = (PYUMEDISK_MESSAGE)(srbIoControl + 1);
-    message->Header.Size = bufferSize;
-    message->Header.Command = YumeDiskCommandSubmitSlot;
-    message->Header.SessionId = SessionId;
-    message->Header.TargetId = TargetId;
-    message->Header.PayloadLength = YUMEDISK_SUBMIT_SLOT_SIZE();
-
-    submitSlot = (PYUMEDISK_SUBMIT_SLOT)message->Payload;
-    submitSlot->Slot.SessionId = SessionId;
-    submitSlot->Slot.SlotId = SlotId;
-    submitSlot->Slot.SlotType = SlotType;
-    submitSlot->Slot.TargetId = TargetId;
-    submitSlot->Slot.KernelVa = (UINT64)(ULONG_PTR)DirectBuffer;
-    submitSlot->Slot.Capacity = (UINT32)DirectBufferSize;
-    submitSlot->Slot.Flags = YumeDiskSlotFlagNone;
-
-    irp = IoAllocateIrp(Context->MiniportDeviceObject->StackSize, FALSE);
-    if (irp == NULL) {
-        ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    asyncRequest->Irp = irp;
-    asyncRequest->IrpHasBeenSubmitted = TRUE;
-
-    irp->RequestorMode = KernelMode;
-    irp->AssociatedIrp.SystemBuffer = asyncRequest->IoctlBuffer;
-    irp->UserBuffer = asyncRequest->IoctlBuffer;
-    irp->Flags = IRP_BUFFERED_IO;
-    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-    irp->IoStatus.Information = 0;
-
-    stack = IoGetNextIrpStackLocation(irp);
-    stack->MajorFunction = IRP_MJ_DEVICE_CONTROL;
-    stack->FileObject = Context->MiniportFileObject;
-    stack->Parameters.DeviceIoControl.IoControlCode = IOCTL_SCSI_MINIPORT;
-    stack->Parameters.DeviceIoControl.InputBufferLength = ioctlBufferSize;
-    stack->Parameters.DeviceIoControl.OutputBufferLength = ioctlBufferSize;
-    stack->Parameters.DeviceIoControl.Type3InputBuffer = NULL;
-
-    IoSetCompletionRoutine(
-        irp,
-        ControlSubmitSlotCompletionRoutine,
-        asyncRequest,
-        TRUE,
-        TRUE,
-        TRUE);
-
-    status = ControlTransportRuntimeSubmitSlotRequest(asyncRequest);
-    if (!NT_SUCCESS(status)) {
-        ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
-        return status;
-    }
-
-    return STATUS_PENDING;
+        Request,
+        SessionId,
+        SlotId,
+        TargetId,
+        YumeDiskSlotTypeRead,
+        DirectBuffer,
+        DirectBufferSize,
+        ReadAckSlot);
 }
 
 NTSTATUS
@@ -745,17 +765,12 @@ ControlProxySubmitEventSlotAsync(
     NTSTATUS status;
     PCTRL_ASYNC_SLOT_REQUEST asyncRequest;
     ULONG bufferSize;
-    ULONG ioctlBufferSize;
-    PIRP irp;
-    PIO_STACK_LOCATION stack;
-    PSRB_IO_CONTROL srbIoControl;
     PYUMEDISK_MESSAGE message;
     PYUMEDISK_SUBMIT_EVENT_SLOT submitEventSlot;
 
     if (Context == NULL ||
         Context->MiniportHandle == NULL ||
-        Context->MiniportFileObject == NULL ||
-        Context->MiniportDeviceObject == NULL ||
+        Context->ControlSubmitRoutine == 0ull ||
         Context->PendingEventSlotLock == NULL ||
         Request == NULL ||
         DirectBuffer == NULL ||
@@ -767,12 +782,10 @@ ControlProxySubmitEventSlotAsync(
     }
 
     bufferSize = YUMEDISK_MESSAGE_BASE_SIZE + YUMEDISK_SUBMIT_EVENT_SLOT_SIZE();
-    ioctlBufferSize = sizeof(SRB_IO_CONTROL) + bufferSize;
 
     status = ControlTransportRuntimeAcquireSlotRequest(
         Context,
-        Context->MiniportDeviceObject->StackSize,
-        ioctlBufferSize,
+        ControlSlotMessageBufferSizeMax(),
         &asyncRequest);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -786,9 +799,6 @@ ControlProxySubmitEventSlotAsync(
     asyncRequest->SlotType = YumeDiskSlotTypeInvalid;
     asyncRequest->DirectBuffer = DirectBuffer;
     asyncRequest->DirectBufferSize = DirectBufferSize;
-    asyncRequest->CompletionState = 0;
-    asyncRequest->CompletionStatus = STATUS_UNSUCCESSFUL;
-    asyncRequest->CompletionInformation = 0;
 
     status = ControlTryReservePendingEventSlot(Context, TargetId, asyncRequest);
     if (!NT_SUCCESS(status)) {
@@ -796,16 +806,9 @@ ControlProxySubmitEventSlotAsync(
         return status;
     }
 
-    RtlZeroMemory(asyncRequest->IoctlBuffer, ioctlBufferSize);
+    RtlZeroMemory(asyncRequest->MessageBuffer, bufferSize);
 
-    srbIoControl = (PSRB_IO_CONTROL)asyncRequest->IoctlBuffer;
-    srbIoControl->HeaderLength = sizeof(SRB_IO_CONTROL);
-    srbIoControl->Timeout = YUMEDISK_MINIPORT_TIMEOUT_SEC;
-    srbIoControl->ControlCode = YUMEDISK_MINIPORT_CONTROL_CODE;
-    srbIoControl->Length = bufferSize;
-    RtlCopyMemory(srbIoControl->Signature, YUMEDISK_MINIPORT_SIGNATURE, sizeof(srbIoControl->Signature));
-
-    message = (PYUMEDISK_MESSAGE)(srbIoControl + 1);
+    message = (PYUMEDISK_MESSAGE)asyncRequest->MessageBuffer;
     message->Header.Size = bufferSize;
     message->Header.Command = YumeDiskCommandSubmitEventSlot;
     message->Header.SessionId = SessionId;
@@ -821,45 +824,117 @@ ControlProxySubmitEventSlotAsync(
     submitEventSlot->Slot.Capacity = (UINT32)DirectBufferSize;
     submitEventSlot->Slot.Flags = YumeDiskSlotFlagNone;
 
-    irp = IoAllocateIrp(Context->MiniportDeviceObject->StackSize, FALSE);
-    if (irp == NULL) {
-        ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    return ControlSubmitSlotMessage(asyncRequest);
+}
+
+/* Take the miniport's direct control endpoint for this session. The miniport
+   hands back a routine pointer and its own context, and from then on the four
+   slot commands skip the storage stack entirely: no IOCTL, no SRB, and none of
+   the per-command contiguous bounce buffer the storage stack allocates for one.
+   Everything else, including this attach, stays on the synchronous SRB path,
+   which is what proves the miniport is alive.
+
+   The endpoint is device-global, so an occupied one fails the attach loudly
+   instead of silently sharing: that means a session leaked rather than closed. */
+NTSTATUS
+ControlAttachMiniportEndpoint(
+    _Inout_ PCTRL_FILE_CONTEXT Context
+)
+{
+    UCHAR buffer[YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_CONTROL_ENDPOINT)];
+    PYUMEDISK_MESSAGE message;
+    PYUMEDISK_CONTROL_ENDPOINT endpoint;
+    ULONG bytesReturned;
+    NTSTATUS status;
+
+    if (Context == NULL || Context->MiniportHandle == NULL || Context->SessionId == 0) {
+        return STATUS_INVALID_PARAMETER;
     }
 
-    asyncRequest->Irp = irp;
-    asyncRequest->IrpHasBeenSubmitted = TRUE;
+    RtlZeroMemory(buffer, sizeof(buffer));
+    message = (PYUMEDISK_MESSAGE)buffer;
+    message->Header.Size = sizeof(buffer);
+    message->Header.Command = YumeDiskCommandAttachControl;
+    message->Header.SessionId = Context->SessionId;
+    message->Header.PayloadLength = sizeof(YUMEDISK_CONTROL_ENDPOINT);
 
-    irp->RequestorMode = KernelMode;
-    irp->AssociatedIrp.SystemBuffer = asyncRequest->IoctlBuffer;
-    irp->UserBuffer = asyncRequest->IoctlBuffer;
-    irp->Flags = IRP_BUFFERED_IO;
-    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-    irp->IoStatus.Information = 0;
+    endpoint = (PYUMEDISK_CONTROL_ENDPOINT)message->Payload;
+    endpoint->Version = YUMEDISK_CONTROL_ENDPOINT_VERSION;
+    endpoint->Size = sizeof(YUMEDISK_CONTROL_ENDPOINT);
+    endpoint->CompletionRoutine = (UINT64)(ULONG_PTR)ControlCompleteDirectSlot;
+    endpoint->MiniportContext = 0ull;
+    endpoint->SubmitRoutine = 0ull;
+    endpoint->DetachRoutine = 0ull;
 
-    stack = IoGetNextIrpStackLocation(irp);
-    stack->MajorFunction = IRP_MJ_DEVICE_CONTROL;
-    stack->FileObject = Context->MiniportFileObject;
-    stack->Parameters.DeviceIoControl.IoControlCode = IOCTL_SCSI_MINIPORT;
-    stack->Parameters.DeviceIoControl.InputBufferLength = ioctlBufferSize;
-    stack->Parameters.DeviceIoControl.OutputBufferLength = ioctlBufferSize;
-    stack->Parameters.DeviceIoControl.Type3InputBuffer = NULL;
-
-    IoSetCompletionRoutine(
-        irp,
-        ControlSubmitSlotCompletionRoutine,
-        asyncRequest,
-        TRUE,
-        TRUE,
-        TRUE);
-
-    status = ControlTransportRuntimeSubmitSlotRequest(asyncRequest);
+    bytesReturned = 0;
+    status = ControlSendMiniportBuffer(
+        Context->MiniportHandle,
+        buffer,
+        sizeof(buffer),
+        sizeof(buffer),
+        &bytesReturned);
     if (!NT_SUCCESS(status)) {
-        ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
         return status;
     }
 
-    return STATUS_PENDING;
+    if (bytesReturned < sizeof(buffer) ||
+        endpoint->Version != YUMEDISK_CONTROL_ENDPOINT_VERSION ||
+        endpoint->Size != sizeof(YUMEDISK_CONTROL_ENDPOINT) ||
+        endpoint->SubmitRoutine == 0ull ||
+        endpoint->MiniportContext == 0ull) {
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+
+    Context->ControlMiniportContext = endpoint->MiniportContext;
+    Context->ControlSubmitRoutine = endpoint->SubmitRoutine;
+    return STATUS_SUCCESS;
+}
+
+/* Drop the endpoint before the handle goes away. The session teardown has
+   already completed every slot the miniport was holding, so the routine pointer
+   can be dropped without waiting for anything. */
+VOID
+ControlDetachMiniportEndpoint(
+    _Inout_ PCTRL_FILE_CONTEXT Context
+)
+{
+    UCHAR buffer[YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_CONTROL_ENDPOINT)];
+    PYUMEDISK_MESSAGE message;
+    PYUMEDISK_CONTROL_ENDPOINT endpoint;
+    ULONG bytesReturned;
+
+    if (Context == NULL) {
+        return;
+    }
+
+    /* Only a session that took the endpoint may give it back; a session whose
+       attach failed must not clear the endpoint the failure reported as
+       occupied. */
+    if (Context->ControlSubmitRoutine != 0ull &&
+        Context->MiniportHandle != NULL &&
+        Context->SessionId != 0) {
+        RtlZeroMemory(buffer, sizeof(buffer));
+        message = (PYUMEDISK_MESSAGE)buffer;
+        message->Header.Size = sizeof(buffer);
+        message->Header.Command = YumeDiskCommandDetachControl;
+        message->Header.SessionId = Context->SessionId;
+        message->Header.PayloadLength = sizeof(YUMEDISK_CONTROL_ENDPOINT);
+
+        endpoint = (PYUMEDISK_CONTROL_ENDPOINT)message->Payload;
+        endpoint->Version = YUMEDISK_CONTROL_ENDPOINT_VERSION;
+        endpoint->Size = sizeof(YUMEDISK_CONTROL_ENDPOINT);
+
+        bytesReturned = 0;
+        (VOID)ControlSendMiniportBuffer(
+            Context->MiniportHandle,
+            buffer,
+            sizeof(buffer),
+            sizeof(buffer),
+            &bytesReturned);
+    }
+
+    Context->ControlSubmitRoutine = 0ull;
+    Context->ControlMiniportContext = 0ull;
 }
 
 VOID
@@ -873,6 +948,8 @@ ControlCloseMiniportHandle(
     if (Context == NULL) {
         return;
     }
+
+    ControlDetachMiniportEndpoint(Context);
 
     handle = Context->MiniportHandle;
     fileObject = Context->MiniportFileObject;
