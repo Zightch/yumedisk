@@ -49,6 +49,14 @@
 - 在锁内读取当前 session id、state、generation
 - 在锁内把需要完成的对象移动到本地 list
 
+## SRB 状态与队列所有权
+
+读/写 SRB 交给队列之后，队列可能在入队函数返回之前就把它完成：
+
+- 入队前先写 `SRB_STATUS_PENDING`，再调用入队函数。入队函数把 SRB 发布到 pending 表后会立刻排空可用槽，结算可能在同一线程上追回来。
+- 入队函数用返回值表达所有权：返回成功表示队列接管这笔 SRB，调用方不得再完成它；返回失败表示 `SrbStatus` 上已经写好最终状态。`DiskHandleScsiCdb` 按这个约定返回 `BOOLEAN`，`DiskHandleExecuteScsi` 只按返回值决定是否向 Storport 上报，不回读 `SrbStatus`。
+- 一笔 SRB 只允许被完成一次。重复完成不会立刻崩溃，但会以非零状态落进 `disk` 提供程序的 Event 11，存储栈按控制器错误重试那笔请求。
+
 ## YumeDiskKMDF
 
 至少维护以下同步对象：
@@ -143,7 +151,7 @@ complete slot SRB
 free slot object
 ```
 
-### READ_ACK
+### READ_ACK_SLOT
 
 ```text
 lock ReadQueueLock
@@ -152,11 +160,15 @@ remove request from pending list
 update counters
 unlock
 
-validate data length / KernelVa
-copy App buffer to original SRB
+validate data length / payload VA
+copy slot payload to original SRB
 complete original READ SRB
 free request
+
+post the same slot again
 ```
+
+合并命令在同一笔调用里先做上面这段结算，再把槽挂回 posted 队列。结算过程不持有 `ReadQueueLock`：这笔调用跑在提交线程的栈上，而完成原始 SRB 会走存储栈的完成路径。
 
 ### WRITE_ACK_BATCH
 

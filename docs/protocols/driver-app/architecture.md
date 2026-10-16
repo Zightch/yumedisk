@@ -23,7 +23,7 @@ AppKernel
 YumeDiskKMDF
   -> session/watchdog/direct-I/O transport
   -> locate YumeDiskSCSI storageport interface
-  -> IOCTL_SCSI_MINIPORT / async slot I/O
+  -> AttachControl 换回 SubmitRoutine，槽命令直接调用，短命令仍走 IOCTL_SCSI_MINIPORT
 YumeDiskSCSI
   -> Storport miniport
   -> expose SCSI targets
@@ -131,6 +131,13 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 - `QueryScsiInfo` 私有命令验证签名和组件版本
 
 最终以 `QueryScsiInfo` 返回固定签名和组件版本作为确认手段。
+
+打开 miniport 之后，`YumeDiskKMDF` 用 `ATTACH_CONTROL` 把 `YUMEDISK_CONTROL_ENDPOINT` 交给 `YumeDiskSCSI`，把数据面槽命令的入口注册过去：
+
+- 槽命令（`POST_READ_SLOT` / `READ_ACK_SLOT` / `POST_WRITE_SLOT` / `SUBMIT_SLOT` / `POST_EVENT_SLOT` / `CANCEL_SLOT`）走这个例程指针，`YumeDiskKMDF` 在提交者的线程栈上直接调用，不再为每笔命令分配 IRP 或排队 work item。
+- 短控制命令（`QUERY_KMDF_INFO` / `QUERY_SCSI_INFO` / `CREATE_DISK` / `REMOVE_DISK` / `QUERY_DEBUG_STATE` 等）仍走 `IOCTL_SCSI_MINIPORT`。
+- 例程返回 `STATUS_PENDING` 表示 token 被保留、完成后由注册的完成例程回调一次；其他返回值表示命令在调用内已经结算。
+- 注册失败按 session 打开失败处理，不回落到每笔命令一条 IRP 的路径。`DETACH_CONTROL` 在 session 关闭时取回端点。
 
 ## 磁盘模型
 

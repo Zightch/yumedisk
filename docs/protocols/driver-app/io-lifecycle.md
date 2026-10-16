@@ -80,8 +80,8 @@
 3. `YumeDiskSCSI` 消费该 target 的 posted read slot
 4. `YumeDiskKMDF` 完成 App 的 `POST_READ_SLOT`
 5. 宿主读视图读取数据
-6. `AppKernel` 通过 `READ_ACK(eventId, data)` 回包
-7. `YumeDiskSCSI` 复制数据并完成原始 READ SRB
+6. `AppKernel` 把数据写进该槽的载荷区，下一次投这个槽时用 `READ_ACK_SLOT(eventId, data)` 一次完成「结算这笔读 + 挂回槽」
+7. `YumeDiskSCSI` 从载荷区复制数据、完成原始 READ SRB，并把同一个槽挂回该 target 的 posted read 队列
 
 ## 系统写盘流程
 
@@ -96,8 +96,9 @@
 
 ## ACK 语义
 
+- 读侧结算与投槽合成一条 `READ_ACK_SLOT`：读数据跟着槽一起回来，因为那个槽本来就要重新投出去
+- 写侧没有这个载体，`WRITE_ACK_BATCH` 仍是唯一写确认入口
 - `POST_WRITE_SLOT` 输入 payload 固定为空，不再携带 ACK trailer
-- `WRITE_ACK_BATCH` 是唯一写确认入口
 - 系统侧取消只追到 `SCSI`；`App` 只需要继续按正常路径回 ACK
 - `SCSI` 在 ACK 到达时再判断对应系统请求是否仍存在
 - 单个 ACK range 找不到 `eventId` 时，返回该 range 的失败结果，例如 `STATUS_NOT_FOUND`
@@ -154,7 +155,7 @@ SystemReadSrb
   -> AllocateEventId
   -> PendingReadsByEventId
   -> CompletePostedReadSlotToApp
-  -> READ_ACK
+  -> READ_ACK_SLOT (结算这笔读 + 挂回同一个槽)
   -> CopyToSrbBuffer
   -> SrbCompleted
 ```

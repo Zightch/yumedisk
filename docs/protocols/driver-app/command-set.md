@@ -24,10 +24,15 @@
 
 ### 当前数据面命令
 
-- `POST_READ_SLOT`
+- `POST_READ_SLOT`：投一个空读槽，槽上不带待结算的读
+- `READ_ACK_SLOT`：结算该槽上一笔读，并把同一个槽挂回去，一次命令完成两件事
 - `POST_WRITE_SLOT`
-- `READ_ACK`
+- `READ_ACK`：单笔结算通道，驱动侧保留；应用侧当前只用 `READ_ACK_SLOT`
 - `WRITE_ACK_BATCH`
+
+### 私有 miniport 控制命令
+
+`ATTACH_CONTROL` / `DETACH_CONTROL` 只走 `YumeDiskKMDF <-> YumeDiskSCSI`，用来把控制端点（`SubmitRoutine` 及配套完成例程、detach 例程）交给 miniport 或取回。见 [architecture.md](./architecture.md) 的「设备发现」。
 
 历史背景：
 
@@ -80,6 +85,27 @@ typedef struct _YUMEDISK_READ_SLOT_EVENT {
 - late `READ_ACK` 由 `SCSI` 判断为 stale、cancelled 或 not found，而不是要求 `App` 参与整条取消回传
 - `READ_ACK.DataLength` 必须匹配 pending read，除非 `IoStatus` 为失败
 - READ 失败只影响对应 READ SRB
+
+## READ_ACK_SLOT
+
+一次控制调用做两件事：结算该槽上一次投出去的读，再把同一个槽挂回该 target 的 posted read 队列。
+
+```c
+typedef struct _YUMEDISK_READ_ACK_SLOT {
+    UINT64 EventId;
+    LONG IoStatus;
+    UINT32 DataLength;
+    UINT32 Reserved0;
+    YUMEDISK_SLOT_DESCRIPTOR Slot;
+    UINT64 PayloadVa;
+} YUMEDISK_READ_ACK_SLOT;
+```
+
+应用侧缓冲的布局固定为 `[YUMEDISK_READ_SLOT_EVENT][载荷]`：驱动把挂回来的槽事件写在开头，结算要用的数据放在 `YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET` 之后，`PayloadVa` 由 `YumeDiskKMDF` 按这个偏移填。规则：
+
+- `EventId` / `IoStatus` / `DataLength` 指向该槽上一次的读，语义与 `READ_ACK` 相同
+- `Slot` 是本次挂回的槽，`SlotId` 由 App 侧新取
+- 槽上没有待结算的读时用 `POST_READ_SLOT`，这是启动预热阶段的唯一形式
 
 ## WRITE Slot 事件
 
@@ -143,6 +169,8 @@ typedef struct _YUMEDISK_WRITE_ACK_BATCH {
 - `QueryScsiInfo`
 
 不再保留一个 `QueryInfo` 把 `KMDF` 和 `SCSI` 的版本或身份混在一起。
+
+`QUERY_DEBUG_STATE` 返回的 `YUMEDISK_DEBUG_STATE` 带一个 `YUMEDISK_PATH_PROBE` 段，记数据路径上每笔读的固定成本：`YumeDiskKMDF` 填投递侧四项，`YumeDiskSCSI` 填结算与配槽四项。它只为性能取证存在，字段清空后不承载运行语义，测量口径见 [../../tmp/todo-memory-disk-io-latency.md](../../tmp/todo-memory-disk-io-latency.md) 的 §2.2。
 
 ## 非目标
 
