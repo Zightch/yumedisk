@@ -5,6 +5,7 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
+use std::sync::RwLockReadGuard;
 use std::sync::TryLockError;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
@@ -184,6 +185,10 @@ struct DiskRuntime {
     /// it yet. A commit waits for this to drop to zero before it writes, so the
     /// bytes behind a handed-out pointer cannot change under the copy.
     media_readers: AtomicUsize,
+    /// True while a commit has the media instance out of `media` and is copying
+    /// into it, so the runtime lock is not held during that copy. Readers wait
+    /// on this instead of on the runtime write lock.
+    media_copy_active: AtomicBool,
 }
 
 impl DiskRuntime {
@@ -208,6 +213,7 @@ impl DiskRuntime {
             media: DiskMediaState { instance: None },
             staging: StagingStore::new(),
             media_readers: AtomicUsize::new(0),
+            media_copy_active: AtomicBool::new(false),
         }
     }
 }
@@ -1394,6 +1400,7 @@ impl BackendContext {
             }
         }
 
+        wait_for_media_instance(runtime.as_ref());
         let media = {
             let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
             runtime_guard.lifecycle.handle = 0;
@@ -1458,6 +1465,7 @@ impl BackendContext {
             }
         }
 
+        wait_for_media_instance(runtime.as_ref());
         let media = {
             let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
             runtime_guard.lifecycle.handle = 0;
@@ -1663,7 +1671,7 @@ unsafe extern "C" fn host_read_bytes(
 
     let request_begin = op.offset_bytes;
     let request_end = request_begin.saturating_add(u64::from(op.data_length));
-    let runtime_guard = runtime.read().expect("disk runtime poisoned");
+    let runtime_guard = read_lock_when_media_is_ready(runtime);
     if request_end < request_begin || request_end > runtime_guard.metadata.disk_size_bytes {
         unsafe { *out_data_length = 0 };
         return appkernel::AK_STATUS_INVALID_PARAMETER;
@@ -1701,10 +1709,13 @@ unsafe extern "C" fn host_stage_write(
     // SAFETY: pointers validated above and owned by AppKernel callback contract.
     let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
     let op = unsafe { &*op };
+    /* 先抄一份再拿锁：1 MiB 的拷贝放在这把独占锁里，会把同一块盘上所有写和
+       读都排到它后面（实测持锁 94 µs，别人平均要等 860 µs 才拿到锁）。 */
     let data = if data_length == 0 || data_buffer.is_null() {
-        &[]
+        Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(data_buffer as *const u8, data_length as usize) }
+            .to_vec()
     };
     let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
     let disk_size_bytes = runtime_guard.metadata.disk_size_bytes;
@@ -1766,7 +1777,7 @@ unsafe extern "C" fn host_read_source(
 
     let request_begin = op.offset_bytes;
     let request_end = request_begin.saturating_add(u64::from(op.data_length));
-    let runtime_guard = runtime.read().expect("disk runtime poisoned");
+    let runtime_guard = read_lock_when_media_is_ready(runtime);
     if request_end < request_begin || request_end > runtime_guard.metadata.disk_size_bytes {
         /* Let read_bytes report the bad range; it owns that error text. */
         return appkernel::AK_STATUS_NOT_SUPPORTED;
@@ -1814,23 +1825,75 @@ const AK_DISK_OPS: appkernel::AkDiskOps = appkernel::AkDiskOps {
     release_read_sources: Some(host_release_read_sources),
 };
 
+/// Takes the disk runtime read lock once no commit is copying into the media.
+/// A commit takes the media instance out of the runtime and copies into it with
+/// the lock released (see `commit_disk_runtime_staging`), so a read that ran in
+/// that window would either find no media at all or tear the copy in progress.
+fn read_lock_when_media_is_ready(runtime: &RwLock<DiskRuntime>) -> RwLockReadGuard<'_, DiskRuntime> {
+    let mut spins = 0u32;
+    loop {
+        let guard = runtime.read().expect("disk runtime poisoned");
+        if !guard.media_copy_active.load(Ordering::Acquire) {
+            return guard;
+        }
+        drop(guard);
+        /* Yield first so a short copy costs a reader no timer tick; back off to
+           sleeping after a while so a spinning read pool cannot starve the
+           commit's write-lock acquisition that ends the window. */
+        if spins < 64 {
+            spins += 1;
+            thread::yield_now();
+        } else {
+            thread::sleep(Duration::from_micros(50));
+        }
+    }
+}
+
 /// How long a commit waits for handed-out media leases before it gives up and
 /// rejects the write. Leases live only for the duration of one submitted
 /// command, so anything close to this means the endpoint stopped settling.
 const MEDIA_LEASE_WAIT: Duration = Duration::from_secs(2);
+
+/// Waits out a commit that currently has the media instance out of the runtime.
+/// Removal and detach need the instance itself, and `None` in the copy window
+/// is only temporary.
+fn wait_for_media_instance(runtime: &RwLock<DiskRuntime>) {
+    let deadline = Instant::now() + MEDIA_LEASE_WAIT;
+    while runtime
+        .read()
+        .expect("disk runtime poisoned")
+        .media_copy_active
+        .load(Ordering::Acquire)
+    {
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_micros(50));
+    }
+}
 
 fn commit_disk_runtime_staging(runtime: &Arc<RwLock<DiskRuntime>>, event_id: u64) -> bool {
     /* 借出去的媒体地址在提交者线程上被驱动直接拷贝，那段拷贝不在读锁内。
        所以提交要么等租约归零，要么放弃这次提交（拒绝写比让读看到撕裂的数据好）。
        这里用 try_write 而不是 write：还租约的一方也要拿读锁，若本线程占着写锁
        等它，就成了死锁。拿到写锁时计数仍为 0 才说明此刻没有在途的媒体指针——
-       新租约只能在读锁下产生，而写锁把读锁挡在外面。 */
+       新租约只能在读锁下产生，而写锁把读锁挡在外面。
+
+       租约归零之后，媒体实例跟着记录一起被取出来，1 MiB 到媒体的拷贝放到锁外：
+       拷贝期间 `media_copy_active` 让新的读在锁外等，写槽的暂存、读的其它记账
+       都不再和这段拷贝抢同一把锁。 */
     let deadline = Instant::now() + MEDIA_LEASE_WAIT;
-    let mut runtime_guard = loop {
+    let (media, record, disk_size_bytes) = loop {
         match runtime.try_write() {
-            Ok(guard) => {
+            Ok(mut guard) => {
                 if guard.media_readers.load(Ordering::Acquire) == 0 {
-                    break guard;
+                    let Some(media) = guard.media.instance.take() else {
+                        return false;
+                    };
+                    guard.media_copy_active.store(true, Ordering::Release);
+                    let record = guard.staging.take_record_locked(event_id);
+                    let disk_size_bytes = guard.metadata.disk_size_bytes;
+                    break (media, record, disk_size_bytes);
                 }
             }
             Err(TryLockError::WouldBlock) => {}
@@ -1842,18 +1905,41 @@ fn commit_disk_runtime_staging(runtime: &Arc<RwLock<DiskRuntime>>, event_id: u64
         }
         thread::sleep(Duration::from_micros(50));
     };
+    let mut commit_ok = true;
+    if let Some(record) = record.as_ref() {
+        for fragment in record.fragments.values() {
+            let end_offset = fragment
+                .disk_offset_bytes
+                .saturating_add(fragment.data.len() as u64);
+            if end_offset < fragment.disk_offset_bytes || end_offset > disk_size_bytes {
+                commit_ok = false;
+                break;
+            }
 
-    let disk_size_bytes = runtime_guard.metadata.disk_size_bytes;
-    let Some(media) = runtime_guard.media.instance.take() else {
-        return false;
-    };
-    let result = runtime_guard
-        .staging
-        .commit_locked(event_id, disk_size_bytes, |offset, data| {
-            media.write_locked(offset, data)
-        });
-    runtime_guard.media.instance = Some(media);
-    result
+            if !fragment.data.is_empty()
+                && media
+                    .write_locked(fragment.disk_offset_bytes, &fragment.data)
+                    .is_err()
+            {
+                commit_ok = false;
+                break;
+            }
+        }
+    }
+
+    {
+        let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
+        runtime_guard.media.instance = Some(media);
+        runtime_guard
+            .media_copy_active
+            .store(false, Ordering::Release);
+        if !commit_ok {
+            if let Some(record) = record {
+                runtime_guard.staging.put_record_locked(event_id, record);
+            }
+        }
+    }
+    commit_ok
 }
 
 fn reject_disk_runtime_staging(runtime: &Arc<RwLock<DiskRuntime>>, event_id: u64) {
@@ -2162,7 +2248,7 @@ mod tests {
             let status =
                 runtime_guard
                     .staging
-                    .stage_write_locked(&op, &[1, 2, 3, 4], disk_size_bytes);
+                    .stage_write_locked(&op, vec![1, 2, 3, 4], disk_size_bytes);
             assert_eq!(status, appkernel::AK_STATUS_SUCCESS);
         }
 

@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use crate::appkernel;
-use crate::error::BackendError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedFragment {
@@ -31,13 +30,16 @@ impl StagingStore {
         }
     }
 
+    /// `data` is already a private copy: the caller takes it before it grabs
+    /// the disk runtime lock, because copying a 1 MiB write while holding that
+    /// exclusive lock stalls every other writer and reader on the disk.
     pub fn stage_write_locked(
         &mut self,
         op: &appkernel::AkWriteOp,
-        data_buffer: &[u8],
+        data: Vec<u8>,
         disk_size_bytes: u64,
     ) -> appkernel::AkStatus {
-        if data_buffer.len() != op.data_length as usize {
+        if data.len() != op.data_length as usize {
             return appkernel::AK_STATUS_INVALID_PARAMETER;
         }
 
@@ -57,7 +59,7 @@ impl StagingStore {
             seq: op.seq,
             disk_offset_bytes: op.offset_bytes,
             ordinal: self.next_ordinal,
-            data: data_buffer.to_vec(),
+            data,
         };
         self.next_ordinal += 1;
         record.fragments.insert(op.seq, fragment);
@@ -138,46 +140,16 @@ impl StagingStore {
         }
     }
 
-    pub fn commit_locked<F>(
-        &mut self,
-        event_id: u64,
-        disk_size_bytes: u64,
-        mut write_range_fn: F,
-    ) -> bool
-    where
-        F: FnMut(u64, &[u8]) -> Result<(), BackendError>,
-    {
-        /* 直接取走整条记录的所有权，让每个 fragment 的数据块跟着所有权进到媒体写，
-           不再为了提交而整条克隆一次。失败时把记录放回原位，保持和改动前一致的
-           语义：提交失败的写仍然留在 store 里，后续 overlay 读依旧能看到它。 */
-        let Some(record) = self.writes.remove(&event_id) else {
-            return true;
-        };
+    /// Takes the whole record out of the store. The caller copies its fragments
+    /// into media outside the disk runtime lock, then calls `put_record_locked`
+    /// back only if that copy failed: a failed commit keeps the record so later
+    /// overlay reads still see the not-yet-committed bytes.
+    pub fn take_record_locked(&mut self, event_id: u64) -> Option<StagedWriteRecord> {
+        self.writes.remove(&event_id)
+    }
 
-        let mut commit_ok = true;
-        for fragment in record.fragments.values() {
-            let end_offset = fragment
-                .disk_offset_bytes
-                .saturating_add(fragment.data.len() as u64);
-            if end_offset < fragment.disk_offset_bytes || end_offset > disk_size_bytes {
-                commit_ok = false;
-                break;
-            }
-
-            if !fragment.data.is_empty()
-                && write_range_fn(fragment.disk_offset_bytes, &fragment.data).is_err()
-            {
-                commit_ok = false;
-                break;
-            }
-        }
-
-        if !commit_ok {
-            self.writes.insert(event_id, record);
-            return false;
-        }
-
-        true
+    pub fn put_record_locked(&mut self, event_id: u64, record: StagedWriteRecord) {
+        self.writes.insert(event_id, record);
     }
 
     pub fn reject_locked(&mut self, event_id: u64) {
@@ -194,7 +166,6 @@ impl StagingStore {
 mod tests {
     use super::StagingStore;
     use crate::appkernel;
-    use crate::error::BackendError;
 
     const DISK_SIZE_BYTES: u64 = 1024u64 * 1024u64;
 
@@ -230,29 +201,32 @@ mod tests {
     }
 
     #[test]
-    fn commit_writes_every_fragment_then_drops_the_record() {
+    fn taken_record_hands_every_fragment_to_the_caller() {
         let mut store = StagingStore::new();
         assert_eq!(
-            store.stage_write_locked(&write_op(7, 0, 2, 4096, 4), &[1, 2, 3, 4], DISK_SIZE_BYTES),
+            store.stage_write_locked(&write_op(7, 0, 2, 4096, 4), vec![1, 2, 3, 4], DISK_SIZE_BYTES),
             appkernel::AK_STATUS_SUCCESS
         );
         assert_eq!(
             store.stage_write_locked(
                 &write_op(7, 1, 2, 8192, 2),
-                &[9, 9],
+                vec![9, 9],
                 DISK_SIZE_BYTES
             ),
             appkernel::AK_STATUS_SUCCESS
         );
 
-        let mut written: Vec<(u64, Vec<u8>)> = Vec::new();
-        let committed = store.commit_locked(7, DISK_SIZE_BYTES, |offset, data| {
-            written.push((offset, data.to_vec()));
-            Ok(())
-        });
+        let record = store
+            .take_record_locked(7)
+            .expect("the staged record should be handed out");
+        let written: Vec<(u64, Vec<u8>)> = record
+            .fragments
+            .values()
+            .map(|fragment| (fragment.disk_offset_bytes, fragment.data.clone()))
+            .collect();
 
-        assert!(committed);
         assert_eq!(written, vec![(4096u64, vec![1u8, 2, 3, 4]), (8192u64, vec![9u8, 9])]);
+        assert!(store.take_record_locked(7).is_none());
 
         let mut buffer = [0u8; 4];
         store.overlay_read_locked(4096, &mut buffer);
@@ -260,18 +234,17 @@ mod tests {
     }
 
     #[test]
-    fn commit_failure_keeps_the_record_for_later_overlay_reads() {
+    fn a_record_put_back_after_a_failed_commit_still_feeds_overlay_reads() {
         let mut store = StagingStore::new();
         assert_eq!(
-            store.stage_write_locked(&write_op(3, 0, 1, 512, 2), &[7, 7], DISK_SIZE_BYTES),
+            store.stage_write_locked(&write_op(3, 0, 1, 512, 2), vec![7, 7], DISK_SIZE_BYTES),
             appkernel::AK_STATUS_SUCCESS
         );
 
-        let committed = store.commit_locked(3, DISK_SIZE_BYTES, |_offset, _data| {
-            Err(BackendError::InvalidMediaInstance)
-        });
-
-        assert!(!committed);
+        let record = store
+            .take_record_locked(3)
+            .expect("the staged record should be handed out");
+        store.put_record_locked(3, record);
 
         let mut buffer = [0u8; 2];
         store.overlay_read_locked(512, &mut buffer);
@@ -285,7 +258,7 @@ mod tests {
         assert_eq!(
             store.stage_write_locked(
                 &write_op(5, 0, 1, DISK_SIZE_BYTES - 2u64, 4),
-                &[1, 2, 3, 4],
+                vec![1, 2, 3, 4],
                 DISK_SIZE_BYTES
             ),
             appkernel::AK_STATUS_INVALID_PARAMETER
@@ -300,11 +273,11 @@ mod tests {
     fn overlay_read_applies_the_newest_write_last() {
         let mut store = StagingStore::new();
         assert_eq!(
-            store.stage_write_locked(&write_op(1, 0, 1, 0, 4), &[1, 1, 1, 1], DISK_SIZE_BYTES),
+            store.stage_write_locked(&write_op(1, 0, 1, 0, 4), vec![1, 1, 1, 1], DISK_SIZE_BYTES),
             appkernel::AK_STATUS_SUCCESS
         );
         assert_eq!(
-            store.stage_write_locked(&write_op(2, 0, 1, 1, 2), &[2, 2], DISK_SIZE_BYTES),
+            store.stage_write_locked(&write_op(2, 0, 1, 1, 2), vec![2, 2], DISK_SIZE_BYTES),
             appkernel::AK_STATUS_SUCCESS
         );
 
@@ -320,7 +293,7 @@ mod tests {
         assert!(!store.overlaps_locked(0, 4096));
 
         assert_eq!(
-            store.stage_write_locked(&write_op(4, 0, 1, 1024, 512), &[3u8; 512], DISK_SIZE_BYTES),
+            store.stage_write_locked(&write_op(4, 0, 1, 1024, 512), vec![3u8; 512], DISK_SIZE_BYTES),
             appkernel::AK_STATUS_SUCCESS
         );
 
@@ -333,16 +306,9 @@ mod tests {
     }
 
     #[test]
-    fn commit_of_an_unknown_event_succeeds_without_writing() {
+    fn taking_an_unknown_event_yields_nothing() {
         let mut store = StagingStore::new();
-        let mut write_count = 0u32;
 
-        let committed = store.commit_locked(99, DISK_SIZE_BYTES, |_offset, _data| {
-            write_count += 1u32;
-            Ok(())
-        });
-
-        assert!(committed);
-        assert_eq!(write_count, 0u32);
+        assert!(store.take_record_locked(99).is_none());
     }
 }
