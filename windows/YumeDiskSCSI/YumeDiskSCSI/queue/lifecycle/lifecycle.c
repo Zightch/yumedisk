@@ -22,6 +22,7 @@ DiskResetQueueTargetState(
     Disk->Queue.PostedWriteSlotCount = 0;
     Disk->Queue.PendingWriteCount = 0;
     Disk->Queue.WriteSlotPayloadBytes = 0;
+    Disk->Queue.LastReadGroup = 0;
     Disk->EventSlot.PendingSrb = NULL;
     Disk->EventSlot.PendingToken = 0ull;
     Disk->EventSlot.PendingCompletionContext = 0ull;

@@ -165,13 +165,20 @@ typedef struct _YUMEDISK_READ_SLOT_EVENT {
    Event i is written at ResultVa + sizeof(RESULT) + i * sizeof(EVENT), in slot
    order. AckCount == 0 && SlotCount == 0 is a flush: every partially filled
    batch of the target is completed right away. One batch carries one TxId, and
-   CancelSlot cancels the whole batch by it. */
+   CancelSlot cancels the whole batch by it.
+
+   GroupId names the poster (the read worker index, constant for a worker). The
+   miniport fills groups round robin and keeps each group on its head batch, so
+   a worker's reads all land in the batch that worker is waiting on: a second
+   context of the same worker stays a spare slot pool for the copy window
+   instead of diluting the fill across both. 0 means no group, which falls back
+   to plain FIFO over every batch. */
 typedef struct _YUMEDISK_READ_BATCH {
     UINT64 KernelVa;   /* Output buffer base: [RESULT][EVENT x SlotCount][data] */
     UINT32 Capacity;   /* Bytes in the output buffer */
     UINT32 AckCount;
     UINT32 SlotCount;
-    UINT32 Reserved0;
+    UINT32 GroupId;    /* Poster group; 0 = ungrouped (FIFO) */
 } YUMEDISK_READ_BATCH, *PYUMEDISK_READ_BATCH;
 
 #define YUMEDISK_READ_BATCH_MAX_ACKS 64u

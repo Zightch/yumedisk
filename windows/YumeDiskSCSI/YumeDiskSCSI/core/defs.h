@@ -38,7 +38,8 @@ typedef struct _YUME_SLOT_OWNER {
 /* One pending READ_BATCH control request. The request owns the output buffer
    named by ResultVa and completes exactly once, when its last slot is filled,
    when the app flushes it, or when the app cancels it. NextSlot is the index of
-   the next event to write, so it doubles as the number of events filled. */
+   the next event to write, so it doubles as the number of events filled.
+   GroupId is the fill group its poster belongs to (see DiskDrainReadSlots). */
 typedef struct _YUME_READ_BATCH {
     LIST_ENTRY Link;
     YUME_SLOT_OWNER Owner;
@@ -47,6 +48,7 @@ typedef struct _YUME_READ_BATCH {
     UINT32 ResultCapacity;
     ULONG SlotCount;
     ULONG NextSlot;
+    ULONG GroupId;
 } YUME_READ_BATCH, *PYUME_READ_BATCH;
 
 typedef struct _YUME_DISK_QUEUE_STATE {
@@ -63,6 +65,9 @@ typedef struct _YUME_DISK_QUEUE_STATE {
     ULONG PostedWriteSlotCount;
     ULONG PendingWriteCount;
     ULONG WriteSlotPayloadBytes;
+    /* Group that was last served by DiskDrainReadSlots, so the next read goes
+       to a different group and every worker keeps getting its share. */
+    ULONG LastReadGroup;
 } YUME_DISK_QUEUE_STATE, *PYUME_DISK_QUEUE_STATE;
 
 typedef struct _YUME_DISK_EVENT_SLOT_STATE {

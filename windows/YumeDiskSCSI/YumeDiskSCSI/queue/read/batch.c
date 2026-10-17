@@ -119,6 +119,7 @@ DiskHandleReadBatchIoctl(
         batch->ResultCapacity = request->Capacity;
         batch->SlotCount = request->SlotCount;
         batch->NextSlot = 0;
+        batch->GroupId = request->GroupId;
 
         KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
         InsertTailList(&disk->Queue.PostedReadBatches, &batch->Link);

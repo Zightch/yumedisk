@@ -261,12 +261,83 @@ DiskCompleteReadRequest(
     DiskFreeReadRequest(Request);
 }
 
-/* Fill posted batches from pending reads. A batch is taken from the head and put
-   back at the tail, so every batch gets a turn: a plain FIFO would feed the head
-   batch only and leave the other workers' batches empty forever, which would
-   serialize the media reads behind one worker. A batch completes exactly once,
-   when its last slot is filled; a partially filled one waits for the app to
-   flush or cancel it.
+/* Pick the batch that takes the next read. Groups are served round robin, and
+   within a group the head batch keeps taking reads until it is full. That
+   combination is what holds two things at once:
+
+   - A worker's reads are spread over the workers, not over the worker's own
+     batches. Serving one batch from each group in turn keeps every worker's
+     current batch filling at the rate its reads arrive, so a batch still reaches
+     its full size instead of collecting two reads and waiting.
+   - Within a group the head batch takes every read, and a partially filled
+     batch is put back at the front of the list. The sibling batch a worker also
+     has posted therefore stays empty until the head completes, which is exactly
+     when the worker is busy copying the completed batch out: at that moment the
+     sibling already has its slots in the pool and starts collecting the next
+     reads without waiting for the worker to re-post.
+
+   GroupId 0 means the batch was posted without a group; several such batches
+   simply behave as a plain FIFO, head first. */
+static
+PYUME_READ_BATCH
+DiskSelectReadBatchLocked(
+    _Inout_ PYUME_DISK_QUEUE_STATE Queue
+)
+{
+    PLIST_ENTRY entry;
+    PYUME_READ_BATCH selected;
+    ULONG selectedGroup;
+
+    selected = NULL;
+    selectedGroup = MAXULONG;
+
+    /* First pass: the lowest group after the one served last. Selection is by
+       GroupId, so list order only breaks ties inside a group, where the first
+       entry is that group's head batch. */
+    for (entry = Queue->PostedReadBatches.Flink;
+         entry != &Queue->PostedReadBatches;
+         entry = entry->Flink) {
+        PYUME_READ_BATCH batch;
+
+        batch = CONTAINING_RECORD(entry, YUME_READ_BATCH, Link);
+        if (batch->GroupId <= Queue->LastReadGroup ||
+            batch->GroupId >= selectedGroup) {
+            continue;
+        }
+        selected = batch;
+        selectedGroup = batch->GroupId;
+    }
+
+    if (selected != NULL) {
+        return selected;
+    }
+
+    /* Nothing is posted after the last served group: wrap around to the lowest
+       group so a worker that stayed busy for a while still gets its turn. */
+    for (entry = Queue->PostedReadBatches.Flink;
+         entry != &Queue->PostedReadBatches;
+         entry = entry->Flink) {
+        PYUME_READ_BATCH batch;
+
+        batch = CONTAINING_RECORD(entry, YUME_READ_BATCH, Link);
+        if (batch->GroupId >= selectedGroup) {
+            continue;
+        }
+        selected = batch;
+        selectedGroup = batch->GroupId;
+    }
+
+    return selected;
+}
+
+/* Fill posted batches from pending reads. The head batch of a group keeps
+   taking slots until it is full and completes; only then does the group's next
+   batch start collecting. That matters when fewer reads are pending than the
+   posted slots: spreading N reads over N batches leaves every one of them one
+   slot short and nothing completes until a flush, while head-first finishes one
+   real batch and starts filling the next. A batch completes exactly once, when
+   its last slot is filled; a partially filled one waits for the app to flush or
+   cancel it.
 
    The event is written while the queue lock is held: the batch is out of the
    list for that window, so a concurrent flush could otherwise complete the
@@ -304,10 +375,9 @@ DiskDrainReadSlots(
             break;
         }
 
-        batch = CONTAINING_RECORD(
-            RemoveHeadList(&queue->PostedReadBatches),
-            YUME_READ_BATCH,
-            Link);
+        batch = DiskSelectReadBatchLocked(queue);
+        RemoveEntryList(&batch->Link);
+        queue->LastReadGroup = batch->GroupId;
         slotIndex = batch->NextSlot;
         batch->NextSlot++;
         queue->PostedReadSlotCount--;
@@ -330,7 +400,10 @@ DiskDrainReadSlots(
            takes the last slot of the same batch would otherwise make this one
            believe it filled the batch too, completing and freeing it twice. */
         if (batch->NextSlot < batch->SlotCount) {
-            InsertTailList(&queue->PostedReadBatches, &batch->Link);
+            /* Still this group's head: put it at the front so it also comes
+               first in list order among its group's batches, which is what
+               keeps the next read in this same batch. */
+            InsertHeadList(&queue->PostedReadBatches, &batch->Link);
         } else {
             pendingAfter = DiskCountUnissuedPendingLocked(queue);
             batchFull = TRUE;

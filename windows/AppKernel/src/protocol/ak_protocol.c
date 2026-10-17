@@ -132,7 +132,8 @@ AK_STATUS AkProtocolPrepareReadBatch(
     UINT64 tx_id,
     const YUMEDISK_READ_BATCH_ACK* acks,
     UINT32 ack_count,
-    UINT32 slot_count)
+    UINT32 slot_count,
+    UINT32 group_id)
 {
     ULONG payload_length;
     PYUMEDISK_READ_BATCH payload;
@@ -164,7 +165,7 @@ AK_STATUS AkProtocolPrepareReadBatch(
     payload->Capacity = 0u;
     payload->AckCount = ack_count;
     payload->SlotCount = slot_count;
-    payload->Reserved0 = 0u;
+    payload->GroupId = group_id;
 
     if (ack_count != 0u) {
         (void)memcpy(
@@ -201,6 +202,7 @@ AK_STATUS AkProtocolFlushReadBatches(
         target_id,
         0ull,
         NULL,
+        0u,
         0u,
         0u);
     if (status == AK_STATUS_SUCCESS) {

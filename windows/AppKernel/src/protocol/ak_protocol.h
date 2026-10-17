@@ -37,7 +37,9 @@ ULONG AkProtocolWriteAckBatchPayloadSize(
 /* One read batch: the acks of the previous batch and the slots of the next one
    in a single request body. acks == NULL is allowed only when ack_count == 0.
    ack_count == 0 && slot_count == 0 is a flush of every partially filled batch
-   of the target. */
+   of the target. group_id names the posting worker (1-based); the miniport fills
+   groups round robin so a worker's reads keep landing in its own batch. 0 means
+   ungrouped, which the miniport serves first come first served. */
 AK_STATUS AkProtocolPrepareReadBatch(
     AK_PROTOCOL_MESSAGE_BUFFER* request,
     UINT64 session_id,
@@ -45,7 +47,8 @@ AK_STATUS AkProtocolPrepareReadBatch(
     UINT64 tx_id,
     const YUMEDISK_READ_BATCH_ACK* acks,
     UINT32 ack_count,
-    UINT32 slot_count);
+    UINT32 slot_count,
+    UINT32 group_id);
 
 /* Complete every partially filled read batch of the target. Synchronous: the
    caller's own pending batch (if any) is completed by the miniport as part of
