@@ -51,6 +51,7 @@ DiskAllocWriteRequest(
     request->TotalBytes = DataLength;
     request->MaxSeq = maxSeq;
     request->FinalStatus = STATUS_SUCCESS;
+    request->Signature = YUME_WRITE_REQUEST_SIGNATURE;
     RtlInitializeBitMap(&request->AckedBitmap, request->AckedBits, maxSeq);
     RtlClearAllBits(&request->AckedBitmap);
     return request;
@@ -132,21 +133,40 @@ DiskFindWriteRequestByEventIdLocked(
     return NULL;
 }
 
+/* Settle one write request. Same rule as DiskCompleteReadRequest: a request is
+   settled at most once, and only while it still carries its own signature. A
+   second settle would complete one SRB twice (disk Event 11,
+   RaidUnitCompleteRequest bugcheck), so it is counted and dropped instead. */
 VOID
 DiskCompleteWriteRequest(
     _In_ PVOID DeviceExtension,
     _In_ PYUME_WRITE_REQUEST Request
 )
 {
+    PDEVICE_CONTEXT extension;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+
+    if (Request->Signature != YUME_WRITE_REQUEST_SIGNATURE) {
+        InterlockedIncrement64(&extension->DebugWriteCompletionsRejected);
+        return;
+    }
+
+    if (InterlockedExchange(&Request->Completed, TRUE) != FALSE) {
+        InterlockedIncrement64(&extension->DebugWriteDuplicated);
+        return;
+    }
+
     if (NT_SUCCESS(Request->FinalStatus)) {
-        InterlockedIncrement64(&((PDEVICE_CONTEXT)DeviceExtension)->DebugWriteRequestsCompleted);
+        InterlockedIncrement64(&extension->DebugWriteRequestsCompleted);
         DiskCompleteScsiSrb(DeviceExtension, Request->Srb, STATUS_SUCCESS, Request->TotalBytes);
     } else {
-        InterlockedIncrement64(&((PDEVICE_CONTEXT)DeviceExtension)->DebugWriteRequestsFailed);
+        InterlockedIncrement64(&extension->DebugWriteRequestsFailed);
         DiskCompleteScsiSrb(DeviceExtension, Request->Srb, Request->FinalStatus, 0);
     }
 
-    DiskTickProgress((PDEVICE_CONTEXT)DeviceExtension);
+    DiskTickProgress(extension);
+    Request->Signature = 0u;
     DiskFree(Request);
 }
 

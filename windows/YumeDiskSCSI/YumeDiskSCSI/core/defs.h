@@ -89,6 +89,17 @@ typedef struct _DEVICE_CONTEXT {
     UINT64 CurrentSessionId;
     volatile LONG64 NextEventId;
     volatile LONG64 DebugProgressCounter;
+    /* Settles refused by the ownership guard in DiskCompleteReadRequest /
+       DiskCompleteWriteRequest: *Rejected counts objects that no longer carry
+       their signature (already settled and freed), *Duplicated counts objects
+       whose Completed flag was already set. Both stay zero on a healthy path;
+       a non-zero value is the forensic trace of a path that would otherwise
+       have completed one SRB twice. See §3 条目 5 of
+       docs/tmp/todo-memory-disk-io-latency.md. */
+    volatile LONG64 DebugReadCompletionsRejected;
+    volatile LONG64 DebugReadDuplicated;
+    volatile LONG64 DebugWriteCompletionsRejected;
+    volatile LONG64 DebugWriteDuplicated;
     volatile LONG64 DebugReadRequestsQueued;
     volatile LONG64 DebugReadSlotsIssued;
     volatile LONG64 DebugReadAcksApplied;

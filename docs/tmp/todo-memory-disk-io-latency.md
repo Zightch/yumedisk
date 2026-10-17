@@ -242,7 +242,7 @@ ep2 探针实测（覆盖 114.8 万笔读，4K 与 1M 混合；数字在 session
   `DiskCompleteReadRequest` 拒绝第二次完成并计数。现在这两处都没有签名，
   一笔请求被完成两次时 `parent` 会被提前 `DiskFree`，下一次仍然是 storport 拿到非法 SRB 指针。
   这一条移到 §3 条目 5。
-5. 让越界的请求完成变成可记录的拒绝，而不是蓝屏。给 `PYUME_READ_PARENT_REQUEST` 和 `YUME_READ_REQUEST` 各加一个归属签名和完成标志，`DiskCompleteReadRequest` / `DiskCompleteWriteRequest` 在动 `OutstandingFragmentCount` 之前先验证签名与「未完成」，失败则记录并返回，不再往下走 `DiskCompleteScsiSrb`。计数进 `AKPROBE`。这一条来自 §3 条目 4 的蓝屏取证：那两次蓝屏是 storport 拿到了非法 SRB 指针，而 `DiskCompleteScsiSrb` 会把这样的指针原样交给 `StorPortNotification`（`DiskGetScsiCdbExData`（`core/protocol.c:17`）对 `Srb == NULL` 返回 `NULL` 而不是崩），所以同类越界完成的下一次仍然崩。加签名不修竞态，它把「崩」换成「一条可读的计数」，也是下一次取证的前提。
+5. 让越界的请求完成变成可记录的拒绝，而不是蓝屏（**已完成**，2026-10-17）。`PYUME_READ_PARENT_REQUEST` / `YUME_READ_REQUEST` / `YUME_WRITE_REQUEST` 各带归属签名与完成标志，两个完成函数先校验签名、再用 `InterlockedExchange` 抢完成标志，通过才动 `OutstandingFragmentCount` / `AckedCount` 并走 `DiskCompleteScsiSrb`，失败只计数返回。四个计数在 `AKPROBE path` 上是 `reject_read=` / `dup_read=` / `reject_write=` / `dup_write=`。共享头改了结构 ⇒ `YUMEDISK_COMPONENT_VERSION_BE` 升到 `1.1.3`，顺带把控制端点例程的 `NTSTATUS` 参数改成 `LONG`（`WIN32_LEAN_AND_MEAN` 下用户态没有这个 typedef）。验证：约 78.6 万次槽提交、45 万笔读、17.8 万笔写下四个计数全为 0，今天无新增 Event 11，三处 SHA-256 一致。实现与数据见 [`docs/progress/2026-10-17.md`](../progress/2026-10-17.md)。和条目 4 一样，蓝屏是低频事件，这里只证明校验没误伤合法路径、也没抓到越界；四个计数继续留在后续每轮压测里读。
 6. 评估 `AppKernel` 侧写槽缓冲的归属，判断能否让 `stage_write_locked` 不再复制。这属于结构调整，改之前先把每笔 1M 写的拷贝链数清楚。
 
 ## 4. 实现细节
@@ -351,7 +351,7 @@ ack 那条路的处置：应用侧 154 µs 的派发里，绝大部分是 KMDF �
 ## 7. 测试和联调说明
 
 - 测试机：`vm_win11`（Windows 11，AMD Ryzen 7 5800H，4 vCPU，10 GiB 内存），驱动 `YumeDiskKMDF` 与 `YumeDiskSCSI` 已安装并运行。
-- 系统蓝屏或重装驱动之后重启了虚拟机：等 1 分钟让 MCP 自启恢复（8013 普通权限走 HKCU `Run`，8014 管理员权限走登录计划任务）。恢复了就继续手上的工作；1 分钟还没恢复就停下来等手动恢复，不要持续重试。`AutoAdminLogon` 是 0，重启后停在登录界面，要在控制台登录一次才会触发这两条自启。
+- 系统蓝屏或重装驱动之后重启了虚拟机：等 1 分钟让 MCP 自启恢复（8013 普通权限走 HKCU `Run`，8014 管理员权限走登录计划任务）。恢复了就继续手上的工作；1 分钟还没恢复就停下来等手动恢复，不要持续重试。虚拟机是自动登录的，登录会话由系统自己建立，不需要在控制台人工登录。
 - 运行壳：桌面 `rust-cli`，用 `mem size=1024` 建 denseMem 盘，在管理员会话里初始化并格式化 NTFS 后挂 `X:`。
 - 压测命令：`C:\Users\0\Desktop\DiskSpd\amd64\diskspd.exe -c256M -d15 -W5 -C0 -Sh -L -t1`，顺序组用 `-b1M -si`、随机组用 `-b4K -r`，队列深度用 `-o1`、`-o8` 和 `-o32`，写组加 `-w100`。目标文件固定为 `<盘>:\ds-<tag>.dat`。
 - 每组取 DiskSpd 文本输出的 `total:` 行，**MiB/s 和 IOPS 两项都记**，与该组的主量纲无关：过去 1M 组只记 MiB/s、4K 组只记 IOPS，两个量纲不能直接比，回算要靠块大小（4 KiB 下 MiB/s = IOPS ÷ 256，256 KiB 下 MiB/s = IOPS ÷ 4，1 MiB 下两者数值相等）。平均延迟和延迟标准差一并记。落盘的 `diskspd.csv` 每行给 `用例, 基线 IOPS, 基线 MiB/s, 当前 IOPS, 当前 MiB/s, 倍数`；进度文档和本 TODO 引用某一组数字时同样给两项，只留了单项的旧数字回算后标注来源。
@@ -360,6 +360,7 @@ ack 那条路的处置：应用侧 154 µs 的派发里，绝大部分是 KMDF �
 - 驱动侧探针从 `AKPROBE path ...` 行读，测量字段与不能相减的原因见 §2.2；失败原因和配槽来源从同一行的 `raw=` 段读（§3 条目 1 第四步、条目 4）。
 - 事件日志用 `Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='disk'}` 取。Event 11 的 CDB 在 `[xml]$e.ToXml()` 的 `<EventData><Binary>` 里解（`$e.Binary` 是空的），`28 00 <LBA> 00 00 08 00` 是 4 KiB 的 READ(10)。
 - `AppKernel` 由 `windows/BackendRust/build.rs` 通过 `cc` 编进 `rust-cli`，所以它的改动和 Rust 侧改动一起构建、一起替换；需要单独归因时，临时回退其中一个改动，分别构建两个二进制，在同一次开机内各跑一遍。
+- 构建 `rust-cli` 要在 MSVC 环境里跑，否则 `cc` 起的 `cl.exe` 找不到 `windows.h`（报 `C1083`）：先 `call "C:\opt\MicrosoftVisualStudio\2026\Community\VC\Auxiliary\Build\vcvars64.bat"`，再 `cargo build --release`（在 `windows/rust-cli` 下），产物 `windows/rust-cli/target/release/rust-cli.exe`，VM 上的位置是 `C:\Users\0\Desktop\rust-cli.exe`。
 - 数据完整性：每轮改完读写路径后写 32 MiB 和 7777777 字节两种长度的随机内容，比对写入源、盘上直读和 `robocopy /J` 无缓冲回读三处 SHA-256，并读 `stats` 和 `query` 确认 `command_failures`、`protocol_failures`、`responses_dropped`、`session_notices_dropped` 全为 0。
 - 结果落到 `vm_win11` 的 `Z:\share\perf-YYYYMMDD\`，本机从 `C:\Users\Zightch\Desktop\VM\win11\share\` 读取。
 - 收尾时删除 `X:` 上的测试文件，`rm target=all` 后退出 `rust-cli`，关闭自己开的终端会话。不清理 `storer`、`gateway`、fault proxy、协议模拟器和 MCP runner。

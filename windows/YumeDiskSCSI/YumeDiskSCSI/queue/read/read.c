@@ -4,6 +4,30 @@
 #include "..\slot\slot.h"
 #include "..\..\core\memory.h"
 
+/* Clearing the signature before the object goes away is what makes a stale
+   pointer visible to DiskCompleteReadRequest: a request that still looks valid
+   when somebody settles it for the second time no longer carries its own
+   signature. */
+static
+VOID
+DiskFreeReadRequest(
+    _In_ PYUME_READ_REQUEST Request
+)
+{
+    Request->Signature = 0u;
+    DiskFree(Request);
+}
+
+static
+VOID
+DiskFreeReadParentRequest(
+    _In_ PYUME_READ_PARENT_REQUEST Parent
+)
+{
+    Parent->Signature = 0u;
+    DiskFree(Parent);
+}
+
 static
 PYUME_READ_PARENT_REQUEST
 DiskAllocReadParentRequest(
@@ -22,6 +46,7 @@ DiskAllocReadParentRequest(
     parent->Srb = Srb;
     parent->TotalDataLength = TotalDataLength;
     parent->FinalStatus = STATUS_SUCCESS;
+    parent->Signature = YUME_READ_PARENT_SIGNATURE;
     return parent;
 }
 
@@ -50,6 +75,7 @@ DiskAllocReadRequest(
     request->BlockCount = BlockCount;
     request->DataLength = DataLength;
     request->ByteOffset = ByteOffset;
+    request->Signature = YUME_READ_REQUEST_SIGNATURE;
     return request;
 }
 
@@ -134,6 +160,15 @@ DiskFindReadRequestByEventIdLocked(
     return NULL;
 }
 
+/* Settle one read fragment. Every path that finishes a fragment funnels
+   through here, so this is where a fragment is allowed to be settled at most
+   once: settling twice would decrement OutstandingFragmentCount twice and
+   complete the same SRB twice, which reaches Storport as a controller error
+   (disk Event 11, RaidUnitCompleteRequest bugcheck). An object that no longer
+   carries its own signature has already been settled and freed, one whose
+   Completed flag is already set is being settled for the second time. Both are
+   counted and dropped instead of being passed on, so the path stays visible
+   without taking the machine down. */
 VOID
 DiskCompleteReadRequest(
     _In_ PVOID DeviceExtension,
@@ -149,12 +184,36 @@ DiskCompleteReadRequest(
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     parent = Request->Parent;
 
+    if (Request->Signature != YUME_READ_REQUEST_SIGNATURE ||
+        parent == NULL ||
+        parent->Signature != YUME_READ_PARENT_SIGNATURE) {
+        InterlockedIncrement64(&extension->DebugReadCompletionsRejected);
+        return;
+    }
+
+    if (InterlockedExchange(&Request->Completed, TRUE) != FALSE) {
+        InterlockedIncrement64(&extension->DebugReadDuplicated);
+        return;
+    }
+
     if (!NT_SUCCESS(Status)) {
         (VOID)InterlockedCompareExchange(&parent->FinalStatus, Status, STATUS_SUCCESS);
     }
 
     remainingFragments = InterlockedDecrement(&parent->OutstandingFragmentCount);
     if (remainingFragments == 0) {
+        if (parent->Signature != YUME_READ_PARENT_SIGNATURE) {
+            InterlockedIncrement64(&extension->DebugReadCompletionsRejected);
+            DiskFreeReadRequest(Request);
+            return;
+        }
+
+        if (InterlockedExchange(&parent->Completed, TRUE) != FALSE) {
+            InterlockedIncrement64(&extension->DebugReadDuplicated);
+            DiskFreeReadRequest(Request);
+            return;
+        }
+
         finalStatus = DiskQueryReadParentFinalStatus(parent);
         if (NT_SUCCESS(finalStatus)) {
             InterlockedIncrement64(&extension->DebugReadRequestsCompleted);
@@ -169,10 +228,10 @@ DiskCompleteReadRequest(
         }
 
         DiskTickProgress(extension);
-        DiskFree(parent);
+        DiskFreeReadParentRequest(parent);
     }
 
-    DiskFree(Request);
+    DiskFreeReadRequest(Request);
 }
 
 VOID
@@ -304,10 +363,10 @@ DiskQueueReadSrb(
         if (request == NULL) {
             while (!IsListEmpty(&stagedRequests)) {
                 request = CONTAINING_RECORD(RemoveHeadList(&stagedRequests), YUME_READ_REQUEST, Link);
-                DiskFree(request);
+                DiskFreeReadRequest(request);
             }
 
-            DiskFree(parent);
+            DiskFreeReadParentRequest(parent);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
@@ -319,10 +378,10 @@ DiskQueueReadSrb(
     if (blockOffset != BlockCount) {
         while (!IsListEmpty(&stagedRequests)) {
             request = CONTAINING_RECORD(RemoveHeadList(&stagedRequests), YUME_READ_REQUEST, Link);
-            DiskFree(request);
+            DiskFreeReadRequest(request);
         }
 
-        DiskFree(parent);
+        DiskFreeReadParentRequest(parent);
         return STATUS_INVALID_PARAMETER;
     }
 

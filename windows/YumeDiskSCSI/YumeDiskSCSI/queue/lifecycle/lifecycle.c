@@ -140,6 +140,10 @@ DiskInitializeQueueState(
 
     Extension->NextEventId = 0;
     Extension->DebugProgressCounter = 0;
+    Extension->DebugReadCompletionsRejected = 0;
+    Extension->DebugReadDuplicated = 0;
+    Extension->DebugWriteCompletionsRejected = 0;
+    Extension->DebugWriteDuplicated = 0;
     Extension->DebugReadRequestsQueued = 0;
     Extension->DebugReadSlotsIssued = 0;
     Extension->DebugReadAcksApplied = 0;

@@ -3247,6 +3247,7 @@ AK_STATUS AkDiskRemove(AK_DISK* disk)
                     "AKPROBE path samples=%llu submit_q_us=%.2f irp_prep_us=%.2f "
                     "call_driver_us=%.2f completion_us=%.2f "
                     "ack_apply_us=%.2f ack_apply_n=%llu pair_us=%.2f pair_n=%llu "
+                    "reject_read=%llu dup_read=%llu reject_write=%llu dup_write=%llu "
                     "raw=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
                     (unsigned long long)path_probe->Samples,
                     path_probe->Samples != 0u
@@ -3275,6 +3276,10 @@ AK_STATUS AkDiskRemove(AK_DISK* disk)
                             (double)path_probe->PairSamples
                         : 0.0,
                     (unsigned long long)path_probe->PairSamples,
+                    (unsigned long long)probe_state.ReadCompletionsRejected,
+                    (unsigned long long)probe_state.ReadDuplicated,
+                    (unsigned long long)probe_state.WriteCompletionsRejected,
+                    (unsigned long long)probe_state.WriteDuplicated,
                     (unsigned long long)path_probe->SubmitQueueTicks,
                     (unsigned long long)path_probe->IrpPrepTicks,
                     (unsigned long long)path_probe->CallDriverTicks,

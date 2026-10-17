@@ -29,6 +29,10 @@ DiskQueryDebugState(
     DebugState->WriteAcksApplied = InterlockedCompareExchange64(&extension->DebugWriteAcksApplied, 0, 0);
     DebugState->WriteRequestsCompleted = InterlockedCompareExchange64(&extension->DebugWriteRequestsCompleted, 0, 0);
     DebugState->WriteRequestsFailed = InterlockedCompareExchange64(&extension->DebugWriteRequestsFailed, 0, 0);
+    DebugState->ReadCompletionsRejected = InterlockedCompareExchange64(&extension->DebugReadCompletionsRejected, 0, 0);
+    DebugState->ReadDuplicated = InterlockedCompareExchange64(&extension->DebugReadDuplicated, 0, 0);
+    DebugState->WriteCompletionsRejected = InterlockedCompareExchange64(&extension->DebugWriteCompletionsRejected, 0, 0);
+    DebugState->WriteDuplicated = InterlockedCompareExchange64(&extension->DebugWriteDuplicated, 0, 0);
 
     for (index = 0; index < extension->MaxTargets; ++index) {
         PYUME_DISK_QUEUE_STATE queue;

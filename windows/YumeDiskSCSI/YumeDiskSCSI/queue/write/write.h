@@ -2,6 +2,9 @@
 
 #include "..\..\core\protocol.h"
 
+/* Ownership signature: see the matching comment in queue\read\read.h. */
+#define YUME_WRITE_REQUEST_SIGNATURE 0x57526459u /* "YdRW" */
+
 typedef struct _YUME_WRITE_REQUEST {
     LIST_ENTRY Link;
     PSTORAGE_REQUEST_BLOCK Srb;
@@ -14,7 +17,9 @@ typedef struct _YUME_WRITE_REQUEST {
     ULONG PayloadBytes;
     ULONG NextIssueSeq;
     ULONG AckedCount;
+    ULONG Signature;
     NTSTATUS FinalStatus;
+    volatile LONG Completed;
     RTL_BITMAP AckedBitmap;
     ULONG AckedBits[1];
 } YUME_WRITE_REQUEST, *PYUME_WRITE_REQUEST;

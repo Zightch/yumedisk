@@ -2,11 +2,19 @@
 
 #include "..\..\core\protocol.h"
 
+/* Ownership signature: an object is only ever settled while it still carries
+   its own signature, and only once. Set at allocation, cleared right before the
+   object is freed, checked in DiskCompleteReadRequest. */
+#define YUME_READ_PARENT_SIGNATURE 0x50526459u /* "YdRP" */
+#define YUME_READ_REQUEST_SIGNATURE 0x51526459u /* "YdRQ" */
+
 typedef struct _YUME_READ_PARENT_REQUEST {
     PSTORAGE_REQUEST_BLOCK Srb;
     ULONG TotalDataLength;
+    ULONG Signature;
     volatile LONG FinalStatus;
     volatile LONG OutstandingFragmentCount;
+    volatile LONG Completed;
 } YUME_READ_PARENT_REQUEST, *PYUME_READ_PARENT_REQUEST;
 
 typedef struct _YUME_READ_REQUEST {
@@ -17,7 +25,9 @@ typedef struct _YUME_READ_REQUEST {
     ULONG BlockCount;
     ULONG DataLength;
     ULONG ByteOffset;
+    ULONG Signature;
     BOOLEAN SlotIssued;
+    volatile LONG Completed;
 } YUME_READ_REQUEST, *PYUME_READ_REQUEST;
 
 VOID

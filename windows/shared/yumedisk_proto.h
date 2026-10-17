@@ -24,7 +24,7 @@
 #define YUMEDISK_VERSION_MINOR(_versionBe) (((ULONG)(_versionBe) >> 16) & 0xffu)
 #define YUMEDISK_VERSION_PATCH(_versionBe) (((ULONG)(_versionBe) >> 8) & 0xffu)
 #define YUMEDISK_VERSION_BUILD(_versionBe) ((ULONG)(_versionBe) & 0xffu)
-#define YUMEDISK_COMPONENT_VERSION_BE YUMEDISK_VERSION_BE(0u, 1u, 1u, 2u)
+#define YUMEDISK_COMPONENT_VERSION_BE YUMEDISK_VERSION_BE(0u, 1u, 1u, 3u)
 
 static const GUID GUID_YUMEDISK_CONTROL = {
     0x72d587ef, 0xab50, 0x490a, { 0x9f, 0xf2, 0x90, 0x72, 0xcd, 0xe5, 0x1d, 0x42 }
@@ -273,12 +273,18 @@ typedef struct _YUMEDISK_DISK_EVENT {
    UINT64 so the layout cannot depend on the caller's pointer type. */
 #define YUMEDISK_CONTROL_ENDPOINT_VERSION 2u
 
+/* The status parameter is an NTSTATUS, spelled as LONG here: NTSTATUS is the
+   same 32-bit type on both sides, but the two include sets disagree on whether
+   the name exists. Kernel mode always has it; the AppKernel compiles its C
+   sources with WIN32_LEAN_AND_MEAN, which drops bcrypt.h, and that is the
+   header that happens to carry the user-mode typedef. Keeping the name out of
+   this file lets it compile unchanged in both. */
 typedef VOID YUMEDISK_CONTROL_COMPLETE_ROUTINE(
     UINT64 CompletionContext,
     UINT64 Token,
-    NTSTATUS Status);
+    LONG Status);
 
-typedef NTSTATUS YUMEDISK_CONTROL_SUBMIT_ROUTINE(
+typedef LONG YUMEDISK_CONTROL_SUBMIT_ROUTINE(
     UINT64 MiniportContext,
     UINT64 CompletionContext,
     PYUMEDISK_MESSAGE Message,
@@ -334,6 +340,14 @@ typedef struct _YUMEDISK_DEBUG_STATE {
     UINT64 WriteAcksApplied;
     UINT64 WriteRequestsCompleted;
     UINT64 WriteRequestsFailed;
+    /* Settles refused by the miniport ownership guard: ReadCompletionsRejected
+       and WriteCompletionsRejected count requests that no longer carried their
+       signature, ReadDuplicated and WriteDuplicated count requests whose
+       Completed flag was already set. All four are zero on a healthy path. */
+    UINT64 ReadCompletionsRejected;
+    UINT64 ReadDuplicated;
+    UINT64 WriteCompletionsRejected;
+    UINT64 WriteDuplicated;
     UINT32 PostedReadSlots;
     UINT32 PendingReads;
     UINT32 PendingReadsIssued;

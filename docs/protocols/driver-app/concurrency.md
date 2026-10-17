@@ -55,7 +55,9 @@
 
 - 入队前先写 `SRB_STATUS_PENDING`，再调用入队函数。入队函数把 SRB 发布到 pending 表后会立刻排空可用槽，结算可能在同一线程上追回来。
 - 入队函数用返回值表达所有权：返回成功表示队列接管这笔 SRB，调用方不得再完成它；返回失败表示 `SrbStatus` 上已经写好最终状态。`DiskHandleScsiCdb` 按这个约定返回 `BOOLEAN`，`DiskHandleExecuteScsi` 只按返回值决定是否向 Storport 上报，不回读 `SrbStatus`。
-- 一笔 SRB 只允许被完成一次。重复完成不会立刻崩溃，但会以非零状态落进 `disk` 提供程序的 Event 11，存储栈按控制器错误重试那笔请求。
+- 一笔 SRB 只允许被完成一次。重复完成会以非零状态落进 `disk` 提供程序的 Event 11，存储栈按控制器错误重试那笔请求，严重时在 `storport!RaidUnitCompleteRequest` 上蓝屏。
+- 因此读/写请求对象各带一个归属签名和一个完成标志：分配时写签名，释放前清签名，`DiskCompleteReadRequest` / `DiskCompleteWriteRequest` 在动 `OutstandingFragmentCount`、`AckedCount` 之前先校验签名、再用 `InterlockedExchange` 抢完成标志。任一校验失败就计数后直接返回，不走 `DiskCompleteScsiSrb`。
+- 四个计数经 `QUERY_DEBUG_STATE` 的 `ReadCompletionsRejected` / `ReadDuplicated` / `WriteCompletionsRejected` / `WriteDuplicated` 读出，在 `AKPROBE path` 行里是 `reject_read=` / `dup_read=` / `reject_write=` / `dup_write=`。`Rejected` 表示对象已经不带自己的签名（已结算并释放），`Duplicated` 表示完成标志已被占（正在被结算第二次）。正常路径四个数都必须是 0。
 
 ## YumeDiskKMDF
 
