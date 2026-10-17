@@ -125,11 +125,29 @@ typedef struct AK_DISK_OPS {
         void* out_buffer,
         UINT32* out_data_length);
 
+    /* The write slot buffer is allocated by the host, not by AppKernel, because
+       `stage_write` can take ownership of it instead of copying its payload:
+       the bytes then travel from the SRB into the slot and on into media with
+       no staging copy in between. A successful `stage_write` consumes
+       `slot_buffer` and returns a replacement in `out_replacement_buffer`; any
+       other status leaves the buffer with AppKernel. The slot hands its last
+       buffer back through `release_write_slot_buffer` when it is destroyed. */
+    void* (AK_CALL* acquire_write_slot_buffer)(
+        void* disk_ctx,
+        UINT32 capacity);
+
+    VOID (AK_CALL* release_write_slot_buffer)(
+        void* disk_ctx,
+        void* buffer,
+        UINT32 capacity);
+
     AK_STATUS(AK_CALL* stage_write)(
         void* disk_ctx,
         const AK_WRITE_OP* op,
+        void* slot_buffer,
         const void* data_buffer,
-        UINT32 data_length);
+        UINT32 data_length,
+        void** out_replacement_buffer);
 
     VOID(AK_CALL* on_event)(
         void* disk_ctx,

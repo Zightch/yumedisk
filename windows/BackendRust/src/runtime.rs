@@ -189,6 +189,13 @@ struct DiskRuntime {
     /// into it, so the runtime lock is not held during that copy. Readers wait
     /// on this instead of on the runtime write lock.
     media_copy_active: AtomicBool,
+    /// Bytes in one write-slot buffer, header included. Every buffer in
+    /// `slot_buffers` was allocated with exactly this length.
+    slot_capacity: AtomicUsize,
+    /// Write-slot buffers the miniport is not holding. `stage_write` takes the
+    /// buffer a completed write filled, so the slot needs a replacement and the
+    /// commit hands the buffer back here instead of freeing the allocation.
+    slot_buffers: Mutex<Vec<Vec<u8>>>,
 }
 
 impl DiskRuntime {
@@ -214,6 +221,8 @@ impl DiskRuntime {
             staging: StagingStore::new(),
             media_readers: AtomicUsize::new(0),
             media_copy_active: AtomicBool::new(false),
+            slot_capacity: AtomicUsize::new(0),
+            slot_buffers: Mutex::new(Vec::new()),
         }
     }
 }
@@ -1696,32 +1705,130 @@ unsafe extern "C" fn host_read_bytes(
     appkernel::AK_STATUS_SUCCESS
 }
 
+/// Hands one write-slot buffer to AppKernel. The host keeps ownership: the
+/// buffer the miniport fills comes back through `stage_write` and becomes the
+/// staging record itself, so its payload is never copied on the way to media.
+unsafe extern "C" fn host_acquire_write_slot_buffer(
+    disk_ctx: *mut c_void,
+    capacity: u32,
+) -> *mut c_void {
+    if disk_ctx.is_null() || capacity == 0 {
+        return core::ptr::null_mut();
+    }
+
+    // SAFETY: disk_ctx is the runtime pointer handed to AkCreateDisk and lives as long as the disk.
+    let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
+    let capacity = capacity as usize;
+    let guard = runtime.read().expect("disk runtime poisoned");
+    guard.slot_capacity.store(capacity, Ordering::Relaxed);
+    let mut pool = guard.slot_buffers.lock().expect("slot buffers poisoned");
+    let buffer = match pool.pop() {
+        Some(buffer) if buffer.len() == capacity => buffer,
+        _ => vec![0u8; capacity],
+    };
+    let buffer = core::mem::ManuallyDrop::new(buffer);
+    buffer.as_ptr() as *mut c_void
+}
+
+unsafe extern "C" fn host_release_write_slot_buffer(
+    disk_ctx: *mut c_void,
+    buffer: *mut c_void,
+    capacity: u32,
+) {
+    if disk_ctx.is_null() || buffer.is_null() || capacity == 0 {
+        return;
+    }
+
+    // SAFETY: the buffer came from host_acquire_write_slot_buffer, which leaked a
+    // Vec<u8> of exactly `capacity` bytes.
+    let buffer =
+        unsafe { Vec::from_raw_parts(buffer as *mut u8, capacity as usize, capacity as usize) };
+    // SAFETY: disk_ctx is the runtime pointer handed to AkCreateDisk.
+    let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
+    let guard = runtime.read().expect("disk runtime poisoned");
+    guard
+        .slot_buffers
+        .lock()
+        .expect("slot buffers poisoned")
+        .push(buffer);
+}
+
 unsafe extern "C" fn host_stage_write(
     disk_ctx: *mut c_void,
     op: *const appkernel::AkWriteOp,
+    slot_buffer: *mut c_void,
     data_buffer: *const c_void,
     data_length: u32,
+    out_replacement_buffer: *mut *mut c_void,
 ) -> appkernel::AkStatus {
-    if disk_ctx.is_null() || op.is_null() {
+    if disk_ctx.is_null()
+        || op.is_null()
+        || slot_buffer.is_null()
+        || out_replacement_buffer.is_null()
+    {
         return appkernel::AK_STATUS_INVALID_PARAMETER;
     }
 
     // SAFETY: pointers validated above and owned by AppKernel callback contract.
+    unsafe { *out_replacement_buffer = core::ptr::null_mut() };
     let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
     let op = unsafe { &*op };
-    /* 先抄一份再拿锁：1 MiB 的拷贝放在这把独占锁里，会把同一块盘上所有写和
-       读都排到它后面（实测持锁 94 µs，别人平均要等 860 µs 才拿到锁）。 */
-    let data = if data_length == 0 || data_buffer.is_null() {
-        Vec::new()
+    let payload_offset = if data_buffer.is_null() {
+        0
     } else {
-        unsafe { std::slice::from_raw_parts(data_buffer as *const u8, data_length as usize) }
-            .to_vec()
+        (data_buffer as usize).wrapping_sub(slot_buffer as usize)
     };
+
     let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
+    let capacity = runtime_guard.slot_capacity.load(Ordering::Relaxed);
+    if capacity == 0 {
+        return appkernel::AK_STATUS_INVALID_PARAMETER;
+    }
+
+    /* The slot needs a buffer for its next post before the store takes this
+       one; take it from the pool first so the exclusive lock covers only the
+       store update. */
+    let replacement = {
+        let mut pool = runtime_guard
+            .slot_buffers
+            .lock()
+            .expect("slot buffers poisoned");
+        match pool.pop() {
+            Some(buffer) if buffer.len() == capacity => buffer,
+            _ => vec![0u8; capacity],
+        }
+    };
+
+    // SAFETY: slot_buffer came from host_acquire_write_slot_buffer, which leaked
+    // a Vec<u8> of exactly `capacity` bytes.
+    let slot = unsafe { Vec::from_raw_parts(slot_buffer as *mut u8, capacity, capacity) };
+    let payload_length = data_length as usize;
+
     let disk_size_bytes = runtime_guard.metadata.disk_size_bytes;
-    runtime_guard
-        .staging
-        .stage_write_locked(op, data, disk_size_bytes)
+    match runtime_guard.staging.stage_write_locked(
+        op,
+        slot,
+        payload_offset,
+        payload_length,
+        disk_size_bytes,
+    ) {
+        Ok(()) => {
+            let replacement = core::mem::ManuallyDrop::new(replacement);
+            unsafe { *out_replacement_buffer = replacement.as_ptr() as *mut c_void };
+            appkernel::AK_STATUS_SUCCESS
+        }
+        Err((status, slot)) => {
+            /* Staging refused the write: the slot keeps its buffer and the
+               replacement goes straight back to the pool. */
+            core::mem::forget(slot);
+            runtime_guard
+                .slot_buffers
+                .lock()
+                .expect("slot buffers poisoned")
+                .push(replacement);
+            status
+        }
+    }
 }
 
 unsafe extern "C" fn host_on_disk_event(
@@ -1819,6 +1926,8 @@ unsafe extern "C" fn host_release_read_sources(disk_ctx: *mut c_void, lease_coun
 
 const AK_DISK_OPS: appkernel::AkDiskOps = appkernel::AkDiskOps {
     read_bytes: Some(host_read_bytes),
+    acquire_write_slot_buffer: Some(host_acquire_write_slot_buffer),
+    release_write_slot_buffer: Some(host_release_write_slot_buffer),
     stage_write: Some(host_stage_write),
     on_event: Some(host_on_disk_event),
     read_source: Some(host_read_source),
@@ -1908,17 +2017,18 @@ fn commit_disk_runtime_staging(runtime: &Arc<RwLock<DiskRuntime>>, event_id: u64
     let mut commit_ok = true;
     if let Some(record) = record.as_ref() {
         for fragment in record.fragments.values() {
+            let payload = fragment.payload();
             let end_offset = fragment
                 .disk_offset_bytes
-                .saturating_add(fragment.data.len() as u64);
+                .saturating_add(payload.len() as u64);
             if end_offset < fragment.disk_offset_bytes || end_offset > disk_size_bytes {
                 commit_ok = false;
                 break;
             }
 
-            if !fragment.data.is_empty()
+            if !payload.is_empty()
                 && media
-                    .write_locked(fragment.disk_offset_bytes, &fragment.data)
+                    .write_locked(fragment.disk_offset_bytes, payload)
                     .is_err()
             {
                 commit_ok = false;
@@ -1933,21 +2043,38 @@ fn commit_disk_runtime_staging(runtime: &Arc<RwLock<DiskRuntime>>, event_id: u64
         runtime_guard
             .media_copy_active
             .store(false, Ordering::Release);
-        if !commit_ok {
-            if let Some(record) = record {
+        match (commit_ok, record) {
+            (true, Some(record)) => recycle_slot_buffers_locked(&mut runtime_guard, record),
+            (false, Some(record)) => {
                 runtime_guard.staging.put_record_locked(event_id, record);
             }
+            _ => {}
         }
     }
     commit_ok
 }
 
+/// The slot buffers are the staging records, so a write only releases its 1 MiB
+/// allocation once the media copy is done with it. Handing them back to the pool
+/// keeps the next write from allocating a fresh one.
+fn recycle_slot_buffers_locked(
+    runtime_guard: &mut DiskRuntime,
+    record: crate::staging::StagedWriteRecord,
+) {
+    let mut pool = runtime_guard
+        .slot_buffers
+        .lock()
+        .expect("slot buffers poisoned");
+    for fragment in record.fragments.into_values() {
+        pool.push(fragment.buffer);
+    }
+}
+
 fn reject_disk_runtime_staging(runtime: &Arc<RwLock<DiskRuntime>>, event_id: u64) {
-    runtime
-        .write()
-        .expect("disk runtime poisoned")
-        .staging
-        .reject_locked(event_id);
+    let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
+    if let Some(record) = runtime_guard.staging.take_record_locked(event_id) {
+        recycle_slot_buffers_locked(&mut runtime_guard, record);
+    }
 }
 
 #[cfg(test)]
@@ -2245,11 +2372,10 @@ mod tests {
                 data_length: 4,
                 flags: 0,
             };
-            let status =
-                runtime_guard
-                    .staging
-                    .stage_write_locked(&op, vec![1, 2, 3, 4], disk_size_bytes);
-            assert_eq!(status, appkernel::AK_STATUS_SUCCESS);
+            let status = runtime_guard
+                .staging
+                .stage_write_locked(&op, vec![1, 2, 3, 4], 0, 4, disk_size_bytes);
+            assert!(status.is_ok());
         }
 
         let mut error = String::new();

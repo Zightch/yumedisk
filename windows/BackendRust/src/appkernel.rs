@@ -125,11 +125,25 @@ pub type AkReadBytesFn = unsafe extern "C" fn(
     out_data_length: *mut u32,
 ) -> AkStatus;
 
+/// Hands the caller a buffer for one write slot. The same buffer is later
+/// consumed by `stage_write`, so the payload travels from the SRB into the slot
+/// and on into media without a staging copy.
+pub type AkAcquireWriteSlotBufferFn =
+    unsafe extern "C" fn(disk_ctx: *mut c_void, capacity: u32) -> *mut c_void;
+
+pub type AkReleaseWriteSlotBufferFn =
+    unsafe extern "C" fn(disk_ctx: *mut c_void, buffer: *mut c_void, capacity: u32);
+
+/// Consumes `slot_buffer` on success and writes a replacement into
+/// `out_replacement_buffer`; on any other status the buffer stays with the
+/// caller.
 pub type AkStageWriteFn = unsafe extern "C" fn(
     disk_ctx: *mut c_void,
     op: *const AkWriteOp,
+    slot_buffer: *mut c_void,
     data_buffer: *const c_void,
     data_length: u32,
+    out_replacement_buffer: *mut *mut c_void,
 ) -> AkStatus;
 
 pub type AkOnDiskEventFn =
@@ -152,6 +166,8 @@ pub type AkReleaseReadSourcesFn =
 #[derive(Clone, Copy)]
 pub struct AkDiskOps {
     pub read_bytes: Option<AkReadBytesFn>,
+    pub acquire_write_slot_buffer: Option<AkAcquireWriteSlotBufferFn>,
+    pub release_write_slot_buffer: Option<AkReleaseWriteSlotBufferFn>,
     pub stage_write: Option<AkStageWriteFn>,
     pub on_event: Option<AkOnDiskEventFn>,
     pub read_source: Option<AkReadSourceFn>,

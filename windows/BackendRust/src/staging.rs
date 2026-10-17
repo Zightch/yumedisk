@@ -7,7 +7,18 @@ pub struct StagedFragment {
     pub seq: u32,
     pub disk_offset_bytes: u64,
     pub ordinal: u64,
-    pub data: Vec<u8>,
+    /// The whole write-slot buffer the miniport filled. Staging keeps the
+    /// buffer rather than copying the payload out of it, and `payload()` is the
+    /// part that belongs to this write.
+    pub buffer: Vec<u8>,
+    pub payload_offset: usize,
+    pub payload_length: usize,
+}
+
+impl StagedFragment {
+    pub fn payload(&self) -> &[u8] {
+        &self.buffer[self.payload_offset..self.payload_offset + self.payload_length]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -30,28 +41,32 @@ impl StagingStore {
         }
     }
 
-    /// `data` is already a private copy: the caller takes it before it grabs
-    /// the disk runtime lock, because copying a 1 MiB write while holding that
-    /// exclusive lock stalls every other writer and reader on the disk.
+    /// `buffer` is the whole write-slot allocation the miniport filled, which
+    /// staging takes ownership of instead of copying the payload out of it. The
+    /// caller hands the buffer back through the returned `Err` when the write
+    /// is rejected, so AppKernel can keep using it.
     pub fn stage_write_locked(
         &mut self,
         op: &appkernel::AkWriteOp,
-        data: Vec<u8>,
+        buffer: Vec<u8>,
+        payload_offset: usize,
+        payload_length: usize,
         disk_size_bytes: u64,
-    ) -> appkernel::AkStatus {
-        if data.len() != op.data_length as usize {
-            return appkernel::AK_STATUS_INVALID_PARAMETER;
+    ) -> Result<(), (appkernel::AkStatus, Vec<u8>)> {
+        match payload_offset.checked_add(payload_length) {
+            Some(end) if payload_length == op.data_length as usize && end <= buffer.len() => {}
+            _ => return Err((appkernel::AK_STATUS_INVALID_PARAMETER, buffer)),
         }
 
         let write_begin = op.offset_bytes;
         let write_end = write_begin.saturating_add(u64::from(op.data_length));
         if write_end < write_begin || write_end > disk_size_bytes {
-            return appkernel::AK_STATUS_INVALID_PARAMETER;
+            return Err((appkernel::AK_STATUS_INVALID_PARAMETER, buffer));
         }
 
         let record = self.writes.entry(op.event_id).or_default();
         if record.total_seq != 0 && record.total_seq != op.total_seq {
-            return appkernel::AK_STATUS_INVALID_PARAMETER;
+            return Err((appkernel::AK_STATUS_INVALID_PARAMETER, buffer));
         }
 
         record.total_seq = op.total_seq;
@@ -59,11 +74,13 @@ impl StagingStore {
             seq: op.seq,
             disk_offset_bytes: op.offset_bytes,
             ordinal: self.next_ordinal,
-            data,
+            buffer,
+            payload_offset,
+            payload_length,
         };
         self.next_ordinal += 1;
         record.fragments.insert(op.seq, fragment);
-        appkernel::AK_STATUS_SUCCESS
+        Ok(())
     }
 
     /// Whether any staged fragment covers a byte of `[request_begin,
@@ -79,7 +96,7 @@ impl StagingStore {
         self.writes.values().any(|entry| {
             entry.fragments.values().any(|fragment| {
                 let fragment_begin = fragment.disk_offset_bytes;
-                let fragment_end = fragment_begin.saturating_add(fragment.data.len() as u64);
+                let fragment_end = fragment_begin.saturating_add(fragment.payload_length as u64);
                 fragment_end > request_begin && fragment_begin < request_end
             })
         })
@@ -105,7 +122,7 @@ impl StagingStore {
         for staged_entry in self.writes.values() {
             for fragment in staged_entry.fragments.values() {
                 let fragment_begin = fragment.disk_offset_bytes;
-                let fragment_end = fragment_begin.saturating_add(fragment.data.len() as u64);
+                let fragment_end = fragment_begin.saturating_add(fragment.payload_length as u64);
                 if fragment_end <= request_begin || fragment_begin >= request_end {
                     continue;
                 }
@@ -121,7 +138,7 @@ impl StagingStore {
                     dest_offset: (overlap_begin - request_begin) as usize,
                     source_offset: (overlap_begin - fragment_begin) as usize,
                     length: (overlap_end - overlap_begin) as usize,
-                    data: &fragment.data,
+                    data: fragment.payload(),
                 });
             }
         }
@@ -150,10 +167,6 @@ impl StagingStore {
 
     pub fn put_record_locked(&mut self, event_id: u64, record: StagedWriteRecord) {
         self.writes.insert(event_id, record);
-    }
-
-    pub fn reject_locked(&mut self, event_id: u64) {
-        self.writes.remove(&event_id);
     }
 
     pub fn clear_locked(&mut self) {
@@ -190,6 +203,20 @@ mod tests {
         }
     }
 
+    /// Stages `payload` as the whole slot buffer, which is how the host hands
+    /// it over when the payload starts at offset 0.
+    fn stage(
+        store: &mut StagingStore,
+        op: &appkernel::AkWriteOp,
+        payload: Vec<u8>,
+    ) -> appkernel::AkStatus {
+        let payload_length = payload.len();
+        match store.stage_write_locked(op, payload, 0, payload_length, DISK_SIZE_BYTES) {
+            Ok(()) => appkernel::AK_STATUS_SUCCESS,
+            Err((status, _)) => status,
+        }
+    }
+
     #[test]
     fn overlay_read_on_empty_store_keeps_the_buffer_untouched() {
         let store = StagingStore::new();
@@ -204,15 +231,11 @@ mod tests {
     fn taken_record_hands_every_fragment_to_the_caller() {
         let mut store = StagingStore::new();
         assert_eq!(
-            store.stage_write_locked(&write_op(7, 0, 2, 4096, 4), vec![1, 2, 3, 4], DISK_SIZE_BYTES),
+            stage(&mut store, &write_op(7, 0, 2, 4096, 4), vec![1, 2, 3, 4]),
             appkernel::AK_STATUS_SUCCESS
         );
         assert_eq!(
-            store.stage_write_locked(
-                &write_op(7, 1, 2, 8192, 2),
-                vec![9, 9],
-                DISK_SIZE_BYTES
-            ),
+            stage(&mut store, &write_op(7, 1, 2, 8192, 2), vec![9, 9]),
             appkernel::AK_STATUS_SUCCESS
         );
 
@@ -222,7 +245,7 @@ mod tests {
         let written: Vec<(u64, Vec<u8>)> = record
             .fragments
             .values()
-            .map(|fragment| (fragment.disk_offset_bytes, fragment.data.clone()))
+            .map(|fragment| (fragment.disk_offset_bytes, fragment.payload().to_vec()))
             .collect();
 
         assert_eq!(written, vec![(4096u64, vec![1u8, 2, 3, 4]), (8192u64, vec![9u8, 9])]);
@@ -237,7 +260,7 @@ mod tests {
     fn a_record_put_back_after_a_failed_commit_still_feeds_overlay_reads() {
         let mut store = StagingStore::new();
         assert_eq!(
-            store.stage_write_locked(&write_op(3, 0, 1, 512, 2), vec![7, 7], DISK_SIZE_BYTES),
+            stage(&mut store, &write_op(3, 0, 1, 512, 2), vec![7, 7]),
             appkernel::AK_STATUS_SUCCESS
         );
 
@@ -256,10 +279,10 @@ mod tests {
         let mut store = StagingStore::new();
 
         assert_eq!(
-            store.stage_write_locked(
+            stage(
+                &mut store,
                 &write_op(5, 0, 1, DISK_SIZE_BYTES - 2u64, 4),
-                vec![1, 2, 3, 4],
-                DISK_SIZE_BYTES
+                vec![1, 2, 3, 4]
             ),
             appkernel::AK_STATUS_INVALID_PARAMETER
         );
@@ -273,11 +296,11 @@ mod tests {
     fn overlay_read_applies_the_newest_write_last() {
         let mut store = StagingStore::new();
         assert_eq!(
-            store.stage_write_locked(&write_op(1, 0, 1, 0, 4), vec![1, 1, 1, 1], DISK_SIZE_BYTES),
+            stage(&mut store, &write_op(1, 0, 1, 0, 4), vec![1, 1, 1, 1]),
             appkernel::AK_STATUS_SUCCESS
         );
         assert_eq!(
-            store.stage_write_locked(&write_op(2, 0, 1, 1, 2), vec![2, 2], DISK_SIZE_BYTES),
+            stage(&mut store, &write_op(2, 0, 1, 1, 2), vec![2, 2]),
             appkernel::AK_STATUS_SUCCESS
         );
 
@@ -293,7 +316,7 @@ mod tests {
         assert!(!store.overlaps_locked(0, 4096));
 
         assert_eq!(
-            store.stage_write_locked(&write_op(4, 0, 1, 1024, 512), vec![3u8; 512], DISK_SIZE_BYTES),
+            stage(&mut store, &write_op(4, 0, 1, 1024, 512), vec![3u8; 512]),
             appkernel::AK_STATUS_SUCCESS
         );
 

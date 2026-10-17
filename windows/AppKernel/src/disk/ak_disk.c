@@ -570,11 +570,13 @@ static AK_STATUS AkDiskValidateWriteSlotHeader(
 
 static AK_STATUS AkDiskStageWriteSlot(
     AK_DISK* disk,
+    AK_WRITE_SLOT_CONTEXT* slot_context,
     const YUMEDISK_WRITE_SLOT_HEADER* header)
 {
     AK_WRITE_OP write_op;
     AK_STATUS status;
     AK_STATUS existing_final_status;
+    void* replacement_buffer;
 
     if ((disk == NULL) || (header == NULL)) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -605,15 +607,30 @@ static AK_STATUS AkDiskStageWriteSlot(
     write_op.DataLength = header->DataLength;
     write_op.Flags = header->Flags;
 
+    replacement_buffer = NULL;
     status = disk->DiskOps.stage_write(
         disk->DiskCtx,
         &write_op,
+        slot_context->SlotBuffer,
         header->DataLength == 0u ? NULL : header->Data,
-        header->DataLength);
-    return status;
+        header->DataLength,
+        &replacement_buffer);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    /* The host took the buffer the miniport just filled; the slot needs a new
+       one before it can be posted again. */
+    if (replacement_buffer == NULL) {
+        return AK_STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    slot_context->SlotBuffer = (BYTE*)replacement_buffer;
+    return AK_STATUS_SUCCESS;
 }
 
 static AK_STATUS AkDiskInitializeWriteSlotContext(
+    AK_DISK* disk,
     AK_WRITE_SLOT_CONTEXT* slot_context,
     UINT32 slot_capacity)
 {
@@ -636,7 +653,12 @@ static AK_STATUS AkDiskInitializeWriteSlotContext(
         return status;
     }
 
-    slot_context->SlotBuffer = (BYTE*)AkAllocZero(slot_capacity);
+    /* The host owns these buffers: `stage_write` takes the one a completed
+       write filled and hands back a replacement, so the payload never gets
+       copied on its way to staging. */
+    slot_context->SlotBuffer = (BYTE*)disk->DiskOps.acquire_write_slot_buffer(
+        disk->DiskCtx,
+        slot_capacity);
     if (slot_context->SlotBuffer == NULL) {
         AkProtocolAsyncIoDestroy(&slot_context->AsyncIo);
         AkProtocolMessageRelease(&slot_context->RequestBuffer);
@@ -648,13 +670,19 @@ static AK_STATUS AkDiskInitializeWriteSlotContext(
 }
 
 static void AkDiskDestroyWriteSlotContext(
+    AK_DISK* disk,
     AK_WRITE_SLOT_CONTEXT* slot_context)
 {
     if (slot_context == NULL) {
         return;
     }
 
-    AkFree(slot_context->SlotBuffer);
+    if ((disk != NULL) && (slot_context->SlotBuffer != NULL)) {
+        disk->DiskOps.release_write_slot_buffer(
+            disk->DiskCtx,
+            slot_context->SlotBuffer,
+            slot_context->SlotBufferCapacity);
+    }
     slot_context->SlotBuffer = NULL;
     slot_context->SlotBufferCapacity = 0u;
     AkProtocolAsyncIoDestroy(&slot_context->AsyncIo);
@@ -1805,9 +1833,8 @@ static AK_STATUS AkDiskPostWriteSlotAsync(
     }
 
     slot_context->SlotId = slot_id;
-    if (slot_context->SlotBuffer != NULL) {
-        (void)memset(slot_context->SlotBuffer, 0, slot_context->SlotBufferCapacity);
-    }
+    /* Nothing to clear: the miniport writes the whole header and the payload
+       it was given, and nothing on this side reads a byte past DataLength. */
 
     status = AkProtocolPreparePostWriteSlot(
         &slot_context->RequestBuffer,
@@ -1880,9 +1907,11 @@ static AK_STATUS AkDiskHandleWriteSlotCompletion(
         return AK_STATUS_SUCCESS;
     }
 
-    status = AkDiskStageWriteSlot(disk, slot_header);
+    /* A successful stage hands the buffer to the host, so read what the ack
+       needs from the header before the slot lets go of it. */
     range.EventId = slot_header->EventId;
     range.SeqBase = slot_header->Seq;
+    status = AkDiskStageWriteSlot(disk, slot_context, slot_header);
     range.SeqCount = 1u;
     range.IoStatus = status;
     range.Reserved = 0u;
@@ -2163,6 +2192,7 @@ static void AkDiskCancelActiveWriteAckFlush(
 }
 
 static void AkDiskCloseWriteContexts(
+    AK_DISK* disk,
     AK_WRITE_SLOT_CONTEXT* slot_contexts,
     UINT32 slot_count)
 {
@@ -2173,7 +2203,7 @@ static void AkDiskCloseWriteContexts(
     }
 
     for (index = 0u; index < slot_count; ++index) {
-        AkDiskDestroyWriteSlotContext(&slot_contexts[index]);
+        AkDiskDestroyWriteSlotContext(disk, &slot_contexts[index]);
     }
 }
 
@@ -2281,18 +2311,18 @@ static DWORD WINAPI AkDiskWriteWorkerThreadProc(
     if ((slot_contexts == NULL) || (wait_handles == NULL)) {
         AkDiskRecordCommandFailure(disk, AK_STATUS_INSUFFICIENT_RESOURCES);
         AkDiskSetBroken(disk, AK_STATUS_INSUFFICIENT_RESOURCES);
-        AkDiskCloseWriteContexts(slot_contexts, worker->SlotCount);
+        AkDiskCloseWriteContexts(disk, slot_contexts, worker->SlotCount);
         AkFree(slot_contexts);
         AkFree(wait_handles);
         return 0u;
     }
 
     for (index = 0u; index < worker->SlotCount; ++index) {
-        status = AkDiskInitializeWriteSlotContext(&slot_contexts[index], slot_capacity);
+        status = AkDiskInitializeWriteSlotContext(disk, &slot_contexts[index], slot_capacity);
         if (status != AK_STATUS_SUCCESS) {
             AkDiskRecordCommandFailure(disk, status);
             AkDiskSetBroken(disk, status);
-            AkDiskCloseWriteContexts(slot_contexts, worker->SlotCount);
+            AkDiskCloseWriteContexts(disk, slot_contexts, worker->SlotCount);
             AkFree(slot_contexts);
             AkFree(wait_handles);
             return 0u;
@@ -2397,7 +2427,7 @@ static DWORD WINAPI AkDiskWriteWorkerThreadProc(
         }
     }
 
-    AkDiskCloseWriteContexts(slot_contexts, worker->SlotCount);
+    AkDiskCloseWriteContexts(disk, slot_contexts, worker->SlotCount);
     AkFree(slot_contexts);
     AkFree(wait_handles);
     return 0u;
