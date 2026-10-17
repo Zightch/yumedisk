@@ -12,6 +12,7 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -264,6 +265,13 @@ impl DiskRuntime {
     }
 }
 
+/// 一次待提交的写：staging 记录已经在盘 runtime 里，提交线程只差把它拷进媒体。
+struct CommitJob {
+    runtime: Arc<RwLock<DiskRuntime>>,
+    target_id: u32,
+    event_id: u64,
+}
+
 struct Inner {
     session_config: Mutex<types::SessionConfig>,
     session: Mutex<usize>,
@@ -275,6 +283,8 @@ struct Inner {
     session_notices: Mutex<VecDeque<types::ManagedSessionNotice>>,
     log_lines: Mutex<Vec<String>>,
     signal_thread: Mutex<Option<JoinHandle<()>>>,
+    commit_sender: Mutex<Option<mpsc::Sender<CommitJob>>>,
+    commit_thread: Mutex<Option<JoinHandle<()>>>,
     open_status: Mutex<appkernel::AkStatus>,
     open_win32_error: Mutex<u32>,
     open_succeeded: Mutex<bool>,
@@ -526,6 +536,8 @@ impl BackendContext {
                 session_notices: Mutex::new(VecDeque::new()),
                 log_lines: Mutex::new(Vec::new()),
                 signal_thread: Mutex::new(None),
+                commit_sender: Mutex::new(None),
+                commit_thread: Mutex::new(None),
                 open_status: Mutex::new(appkernel::AK_STATUS_SUCCESS),
                 open_win32_error: Mutex::new(win32::ERROR_SUCCESS),
                 open_succeeded: Mutex::new(false),
@@ -635,17 +647,50 @@ impl BackendContext {
         match response_record.response_type {
             appkernel::AkResponseType::DiskOnline => {}
             appkernel::AkResponseType::WriteFinalCommitted => {
-                if !commit_disk_runtime_staging(&disk_runtime, response_record.event_id) {
-                    self.append_log(format!(
-                        "[backend] commit write failed, target={}, event={}",
-                        response_record.target_id, response_record.event_id
-                    ));
-                }
+                self.enqueue_commit(disk_runtime, response_record);
             }
             appkernel::AkResponseType::WriteFinalRejected => {
                 reject_disk_runtime_staging(&disk_runtime, response_record.event_id);
             }
             appkernel::AkResponseType::DiskRemoved => {}
+        }
+    }
+
+    /* 提交不是响应分发。一次提交要把 1 MiB 从 staging 拷进媒体，量到约 200 µs；
+       放在唯一的 signal 线程上，它就把响应队列排空挡在拷贝后面（实测 util 97–99%）。
+       这里只把活交给提交线程；通道不在（未开或已关）时才退回本线程同步提交，
+       保证关闭路径上不会有响应丢了不提交。 */
+    fn enqueue_commit(
+        &self,
+        runtime: Arc<RwLock<DiskRuntime>>,
+        response_record: &appkernel::AkResponse,
+    ) {
+        let job = CommitJob {
+            runtime,
+            target_id: response_record.target_id,
+            event_id: response_record.event_id,
+        };
+        let sender = self
+            .inner
+            .commit_sender
+            .lock()
+            .expect("commit_sender poisoned");
+        let unsent = match sender.as_ref() {
+            Some(channel) => match channel.send(job) {
+                Ok(()) => None,
+                Err(mpsc::SendError(job)) => Some(job),
+            },
+            None => Some(job),
+        };
+        drop(sender);
+
+        if let Some(job) = unsent {
+            if !commit_disk_runtime_staging(&job.runtime, job.event_id) {
+                self.append_log(format!(
+                    "[backend] commit write failed, target={}, event={}",
+                    job.target_id, job.event_id
+                ));
+            }
         }
     }
 
@@ -845,6 +890,26 @@ impl BackendContext {
         }
     }
 
+    /* 唯一的提交线程：按响应到达顺序把 staging 记录拷进媒体。
+       signal 线程只负责排空响应/通知队列，两边不再互相排队。
+       通道关闭（close 里 drop sender）后把队列里剩下的提交做完再退出。 */
+    fn run_commit_loop(inner: Weak<Inner>, receiver: mpsc::Receiver<CommitJob>) {
+        while let Ok(job) = receiver.recv() {
+            if commit_disk_runtime_staging(&job.runtime, job.event_id) {
+                continue;
+            }
+            if let Some(inner) = inner.upgrade() {
+                append_log_inner(
+                    &inner,
+                    format!(
+                        "[backend] commit write failed, target={}, event={}",
+                        job.target_id, job.event_id
+                    ),
+                );
+            }
+        }
+    }
+
     fn discard_all_disk_runtime_state(&self) {
         let runtime_list = self.snapshot_disk_runtimes();
         for disk_runtime in runtime_list {
@@ -1038,6 +1103,21 @@ impl BackendContext {
             session_config.initial_session_notice_queue_capacity
         ));
 
+        let (commit_sender, commit_receiver) = mpsc::channel::<CommitJob>();
+        let commit_inner = Arc::downgrade(&self.inner);
+        let commit_thread =
+            std::thread::spawn(move || Self::run_commit_loop(commit_inner, commit_receiver));
+        *self
+            .inner
+            .commit_sender
+            .lock()
+            .expect("commit_sender poisoned") = Some(commit_sender);
+        *self
+            .inner
+            .commit_thread
+            .lock()
+            .expect("commit_thread poisoned") = Some(commit_thread);
+
         let thread_inner = Arc::clone(&self.inner);
         let thread = std::thread::spawn(move || Self::run_signal_loop(thread_inner));
         *self
@@ -1063,6 +1143,22 @@ impl BackendContext {
             .signal_thread
             .lock()
             .expect("signal_thread poisoned")
+            .take()
+        {
+            let _ = thread.join();
+        }
+
+        // signal 线程已退出，不会再有新的提交；关掉通道让提交线程把剩下的做完。
+        self.inner
+            .commit_sender
+            .lock()
+            .expect("commit_sender poisoned")
+            .take();
+        if let Some(thread) = self
+            .inner
+            .commit_thread
+            .lock()
+            .expect("commit_thread poisoned")
             .take()
         {
             let _ = thread.join();
