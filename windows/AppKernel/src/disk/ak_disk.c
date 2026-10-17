@@ -161,8 +161,12 @@ static BOOLEAN AkDiskIsRecoverableSlotStatus(
 static BOOLEAN AkDiskIsRecoverableWriteAckStatus(
     AK_STATUS status)
 {
+    /* 一批 ack 被主机暂时拒收（资源不足 / 找不到对应事件）时整批原样保留，
+       下一轮重发。把这种一次性失败当成致命错误会把整块盘置 broken，正在飞的
+       写 SRB 就永远等不到完成。 */
     return (BOOLEAN)(AkDiskIsRecoverableSlotStatus(status) ||
-                     (status == AK_STATUS_NOT_FOUND));
+                     (status == AK_STATUS_NOT_FOUND) ||
+                     (status == AK_STATUS_INSUFFICIENT_RESOURCES));
 }
 
 static BOOLEAN AkDiskIsRecoverableEventSlotStatus(

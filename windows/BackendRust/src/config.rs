@@ -53,7 +53,9 @@ pub fn validate_disk_config(disk_config: &DiskConfig) -> Result<(), BackendError
     if disk_config.write_worker_count == 0 {
         return Err(BackendError::InvalidWriteWorkerCount);
     }
-    if disk_config.ack_batch_max_ranges == 0 {
+    /* 驱动按 YUMEDISK_WRITE_ACK_MAX_RANGES 在栈上记一批 ack 的失败明细，
+       超过上限的批会被整条拒绝。 */
+    if disk_config.ack_batch_max_ranges == 0 || disk_config.ack_batch_max_ranges > 128 {
         return Err(BackendError::InvalidAckBatchMaxRanges);
     }
     Ok(())

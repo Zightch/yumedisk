@@ -281,7 +281,7 @@ DiskHandleWriteAckBatchIoctl(
     PYUME_DISK disk;
     PYUMEDISK_WRITE_ACK_BATCH batch;
     PYUMEDISK_WRITE_ACK_BATCH_RESULT result;
-    PYUMEDISK_WRITE_ACK_FAILURE failures;
+    YUMEDISK_WRITE_ACK_FAILURE failures[YUMEDISK_WRITE_ACK_MAX_RANGES];
     ULONG index;
     ULONG failureCount;
     ULONG payloadCapacity;
@@ -295,6 +295,7 @@ DiskHandleWriteAckBatchIoctl(
 
     batch = (PYUMEDISK_WRITE_ACK_BATCH)Message->Payload;
     if (batch->RangeCount == 0 ||
+        batch->RangeCount > YUMEDISK_WRITE_ACK_MAX_RANGES ||
         Message->Header.PayloadLength < (ULONG)YUMEDISK_WRITE_ACK_BATCH_SIZE(batch->RangeCount)) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -302,14 +303,7 @@ DiskHandleWriteAckBatchIoctl(
     payloadCapacity = Message->Header.Size - YUMEDISK_MESSAGE_BASE_SIZE;
     disk = &extension->Disk[Message->Header.TargetId];
     result = (PYUMEDISK_WRITE_ACK_BATCH_RESULT)Message->Payload;
-    failures = NULL;
     failureCount = 0;
-
-    failures = (PYUMEDISK_WRITE_ACK_FAILURE)DiskAlloc(
-        ((SIZE_T)batch->RangeCount) * sizeof(YUMEDISK_WRITE_ACK_FAILURE));
-    if (failures == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
 
     for (index = 0; index < batch->RangeCount; ++index) {
         PYUMEDISK_WRITE_ACK_RANGE range;
@@ -379,7 +373,6 @@ DiskHandleWriteAckBatchIoctl(
             DiskTickProgress(extension);
         } else if (!NT_SUCCESS(rangeStatus)) {
             if (YUMEDISK_WRITE_ACK_BATCH_RESULT_SIZE(failureCount + 1) > payloadCapacity) {
-                DiskFree(failures);
                 return STATUS_BUFFER_TOO_SMALL;
             }
 
@@ -403,7 +396,6 @@ DiskHandleWriteAckBatchIoctl(
             ((SIZE_T)failureCount) * sizeof(YUMEDISK_WRITE_ACK_FAILURE));
     }
 
-    DiskFree(failures);
     return STATUS_SUCCESS;
 }
 

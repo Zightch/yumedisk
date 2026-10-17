@@ -252,6 +252,11 @@ typedef struct _YUMEDISK_WRITE_ACK_BATCH {
 #define YUMEDISK_WRITE_ACK_BATCH_SIZE(_rangeCount) \
     (YUMEDISK_WRITE_ACK_BATCH_BASE_SIZE + ((_rangeCount) * sizeof(YUMEDISK_WRITE_ACK_RANGE)))
 
+/* Upper bound on one ack batch. The miniport keeps the failure entries of a
+   batch on the stack, so it never allocates non-paged pool per ack; the host's
+   AckBatchMaxRanges must not exceed this. */
+#define YUMEDISK_WRITE_ACK_MAX_RANGES 128
+
 typedef struct _YUMEDISK_WRITE_ACK_FAILURE {
     UINT32 RangeIndex;
     LONG Status;
