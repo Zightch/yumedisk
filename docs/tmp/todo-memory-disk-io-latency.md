@@ -306,6 +306,12 @@ ep2 探针实测（覆盖 114.8 万笔读，4K 与 1M 混合；数字在 session
    - **做法**：写槽缓冲改由主机分配并持有池（`acquire_write_slot_buffer` / `release_write_slot_buffer`），`stage_write` 成功时吞下槽缓冲直接成为 staging 记录并回传替换缓冲，拒绝时缓冲留在 AppKernel；`StagedFragment` 只记 `payload_offset` / `payload_length`，提交与 overlay 读都取 `payload()`；正常路径缓冲由池复用，每笔不再分配。顺带删掉每次投递的 1 MiB `memset`（驱动会写满它拿到的 header 与 payload）。
    - **结果**：相邻窗口 A/B（depth=8/workers=4/read_split=1M）1M Q8 写旧构建 737.69 MiB/s / 6.650 ms / CPU 3.35 ms/笔，新构建 1841.90 / 1.507 ms / 0.85 ms/笔，最终构建 1831.70 / 1.577 ms / 0.845 ms/笔——吞吐 ×2.50、延迟 ×4.4、CPU/笔 ×3.9。4K Q32 写 3039.31 → 7291.43 IOPS（CPU/笔 577 → 236 µs），4K Q32 读 35513.63 → 41530.20 IOPS；4K 混合在噪声内（同构建本会话内 6393–11746 IOPS），CPU 更低。四计数全 0，`disk` Event 11 自 2026-10-17 起为 0，三处 SHA-256 一致，26 项单测全过。实现与原始数据见 [`docs/progress/2026-10-17.md`](../progress/2026-10-17.md) 的「条目 6」一节，输出在 `Z:\share\perf-20261017\item20-slot-buffer-ownership.txt`。
    - **下一步**：剩下的一次大拷贝是提交把 staging 拷进媒体（单条 signal 线程，1M Q8 下 213–225 µs/笔）。按原计划评估「提交与 staging 合并」，代价是拒绝写时的回滚副本；或者把提交也做成缓冲所有权转移（媒体直接把 staging 缓冲当作提交来源之外的另一条路），需要先在 §2.2 量清提交线程还能剩多少时间。
+7. 给写路径的 staging 积压设上限，消掉「1M Q32 写卡死 + 进程内存 12 GB」（**已完成**，2026-10-17 23:00–23:50）。
+   - 现象：item20 的构建在 `-c256M -d20 -W2 -C0 -Su -L -t4 -b1M -o8 -w100`（depth=32/workers=4）下只有 1070.15 MiB/s / 25.126 ms，运行中 `AKWPROBE` 停在 `pending_writes=32 posted_slots=0`，结束后 `AKLOOP` 读到 `staged=0 pool=10731 rust_live=11787 MiB`；进程私有内存 12.8 GB，系统提交 21.9/22.8 GiB，`query=0xC000009A`。
+   - 根因：提交只在唯一 signal 线程上做（`copy_us=493–2324`，`take_lock_us`/`restore_lock_us` 均为 0～5，`util=99.7%`），写侧却没有任何上限；每个 staged 片段占一个完整 1 MiB 槽缓冲，峰值积压≈池里多出来的缓冲，提交回收后全部留在池里不收缩。内存压力再反噬拷贝速度，形成正反馈直到分配失败。
+   - 修法：`DiskRuntime` 增加 `StagingBacklog { pending, limit, Condvar }`，`limit = clamp(queue_depth × 4, 64, 256)`；`host_stage_write` 拿运行锁前等 `pending < limit`（3 s 上限），提交回收时减计数并唤醒。`slot_buffers` 池上限 64，超出直接释放。
+   - 结果：同一用例 1751.36 / 1775.13 / 1896.30 MiB/s（旧 1070.15），延迟 17.9 / 17.4 / 16.1 ms（旧 25.126），进程私有内存 1.16 GB（旧 12.8 GB）；`staged` 峰值约 136、`pool=64`、`wait_timeout=0`、`commit_fail=0`；4K Q8 写 11399.75 IOPS、4K Q32 读 39775.57 IOPS；四计数全 0，SHA-256 与 Event 11 检查通过。探针撤掉后的最终构建 `rust-cli-backpressure-final.exe`（`1f664905…2983`）复测 1686.46 MiB/s / 18.331 ms，私有内存 1156.8 MiB。实现与原始数据见 [`docs/progress/2026-10-17.md`](../progress/2026-10-17.md) 的「条目 7」一节，输出在 `Z:\share\perf-20261017\item21-write-backlog.txt`。
+   - **下一步**：signal 线程仍是 100% 忙，提交拷贝（本窗口 500–2300 µs/事件）是约 1.8–2.0 GiB/s 的硬上限。按条目 6 的后半段，把提交移出 signal 线程或并行化（先量清 denseMem 媒体写锁下的纯 memcpy），或做「提交与 staging 合并」（代价是拒绝写的回滚副本）；无论哪种，都依赖本条的积压上限，否则会回到内存爆炸。
 
 ## 4. 实现细节
 

@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::RwLockReadGuard;
@@ -23,6 +24,29 @@ use crate::media::Media;
 use crate::staging::StagingStore;
 use crate::types;
 use crate::win32;
+
+/// How many staged fragments the write path may hold before a write waits for
+/// a commit. Every fragment owns one whole write-slot buffer, so this is also
+/// the bound on staging memory: without it a commit that falls behind turns
+/// the backlog into gigabytes and the process starts thrashing instead of
+/// catching up.
+const STAGING_BACKLOG_PER_QUEUE_DEPTH: usize = 4;
+const STAGING_BACKLOG_MIN: usize = 64;
+const STAGING_BACKLOG_MAX: usize = 256;
+/// Stop waiting even if nothing commits: a commit that keeps failing leaves
+/// the backlog pinned, and a worker stuck in the callback could otherwise
+/// never observe the disk stop event.
+const STAGING_BACKLOG_WAIT: Duration = Duration::from_secs(3);
+/// Slot buffers kept for reuse. A burst legitimately needs more while its
+/// writes are staged, but once they are committed the extra buffers would
+/// otherwise stay resident for the life of the process.
+const SLOT_BUFFER_POOL_MAX: usize = 64;
+
+struct StagingBacklog {
+    pending: Mutex<usize>,
+    changed: Condvar,
+    limit: usize,
+}
 
 fn format_status_hex(status: appkernel::AkStatus) -> String {
     format!("0x{:08X}", status as u32)
@@ -196,10 +220,18 @@ struct DiskRuntime {
     /// buffer a completed write filled, so the slot needs a replacement and the
     /// commit hands the buffer back here instead of freeing the allocation.
     slot_buffers: Mutex<Vec<Vec<u8>>>,
+    /// Staged fragments that still own a slot buffer. `stage_write` waits on
+    /// this once it reaches the limit, which is what keeps a slow commit from
+    /// accumulating an unbounded amount of resident memory.
+    backlog: Arc<StagingBacklog>,
 }
 
 impl DiskRuntime {
     fn new(inner: Arc<Inner>, disk_config: &types::DiskConfig) -> Self {
+        let backlog_limit = ((disk_config.queue_depth as usize)
+            * STAGING_BACKLOG_PER_QUEUE_DEPTH)
+            .clamp(STAGING_BACKLOG_MIN, STAGING_BACKLOG_MAX);
+
         Self {
             inner,
             metadata: types::DiskMetadata {
@@ -223,6 +255,11 @@ impl DiskRuntime {
             media_copy_active: AtomicBool::new(false),
             slot_capacity: AtomicUsize::new(0),
             slot_buffers: Mutex::new(Vec::new()),
+            backlog: Arc::new(StagingBacklog {
+                pending: Mutex::new(0),
+                changed: Condvar::new(),
+                limit: backlog_limit,
+            }),
         }
     }
 }
@@ -1705,6 +1742,29 @@ unsafe extern "C" fn host_read_bytes(
     appkernel::AK_STATUS_SUCCESS
 }
 
+/// Waits until staging has room for one more fragment. The wait is the write
+/// path's backpressure: the miniport stops re-posting slots while commits are
+/// behind instead of letting staged payloads pile up in memory.
+fn wait_for_staging_space(runtime: &RwLock<DiskRuntime>) {
+    let backlog = {
+        let guard = runtime.read().expect("disk runtime poisoned");
+        Arc::clone(&guard.backlog)
+    };
+    let mut pending = backlog.pending.lock().expect("staging backlog poisoned");
+    let deadline = Instant::now() + STAGING_BACKLOG_WAIT;
+    while *pending >= backlog.limit {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (guard, _) = backlog
+            .changed
+            .wait_timeout(pending, deadline - now)
+            .expect("staging backlog poisoned");
+        pending = guard;
+    }
+}
+
 /// Hands one write-slot buffer to AppKernel. The host keeps ownership: the
 /// buffer the miniport fills comes back through `stage_write` and becomes the
 /// staging record itself, so its payload is never copied on the way to media.
@@ -1746,11 +1806,10 @@ unsafe extern "C" fn host_release_write_slot_buffer(
     // SAFETY: disk_ctx is the runtime pointer handed to AkCreateDisk.
     let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
     let guard = runtime.read().expect("disk runtime poisoned");
-    guard
-        .slot_buffers
-        .lock()
-        .expect("slot buffers poisoned")
-        .push(buffer);
+    let mut pool = guard.slot_buffers.lock().expect("slot buffers poisoned");
+    if pool.len() < SLOT_BUFFER_POOL_MAX {
+        pool.push(buffer);
+    }
 }
 
 unsafe extern "C" fn host_stage_write(
@@ -1778,6 +1837,8 @@ unsafe extern "C" fn host_stage_write(
     } else {
         (data_buffer as usize).wrapping_sub(slot_buffer as usize)
     };
+
+    wait_for_staging_space(runtime);
 
     let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
     let capacity = runtime_guard.slot_capacity.load(Ordering::Relaxed);
@@ -1815,6 +1876,11 @@ unsafe extern "C" fn host_stage_write(
         Ok(()) => {
             let replacement = core::mem::ManuallyDrop::new(replacement);
             unsafe { *out_replacement_buffer = replacement.as_ptr() as *mut c_void };
+            *runtime_guard
+                .backlog
+                .pending
+                .lock()
+                .expect("staging backlog poisoned") += 1;
             appkernel::AK_STATUS_SUCCESS
         }
         Err((status, slot)) => {
@@ -2056,17 +2122,31 @@ fn commit_disk_runtime_staging(runtime: &Arc<RwLock<DiskRuntime>>, event_id: u64
 
 /// The slot buffers are the staging records, so a write only releases its 1 MiB
 /// allocation once the media copy is done with it. Handing them back to the pool
-/// keeps the next write from allocating a fresh one.
+/// keeps the next write from allocating a fresh one; the pool is capped so a
+/// burst's peak does not stay resident after it drains.
 fn recycle_slot_buffers_locked(
     runtime_guard: &mut DiskRuntime,
     record: crate::staging::StagedWriteRecord,
 ) {
-    let mut pool = runtime_guard
-        .slot_buffers
-        .lock()
-        .expect("slot buffers poisoned");
-    for fragment in record.fragments.into_values() {
-        pool.push(fragment.buffer);
+    let recycled = record.fragments.len();
+    {
+        let mut pool = runtime_guard
+            .slot_buffers
+            .lock()
+            .expect("slot buffers poisoned");
+        for fragment in record.fragments.into_values() {
+            if pool.len() < SLOT_BUFFER_POOL_MAX {
+                pool.push(fragment.buffer);
+            }
+        }
+    }
+
+    if recycled > 0 {
+        let backlog = Arc::clone(&runtime_guard.backlog);
+        let mut pending = backlog.pending.lock().expect("staging backlog poisoned");
+        *pending = pending.saturating_sub(recycled);
+        drop(pending);
+        backlog.changed.notify_all();
     }
 }
 
