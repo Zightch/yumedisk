@@ -438,6 +438,13 @@ ControlValidateReadBatchPayload(
             continue;
         }
 
+        /* An ack that carries its own payload address (media memory the app
+           keeps stable for the duration of the call) names no offset into the
+           output buffer, so the offset bounds below do not apply to it. */
+        if (acks[index].PayloadVa != 0) {
+            continue;
+        }
+
         /* The payload area starts after the event array and must stay inside
            the output buffer. Subtraction form: the sum cannot wrap. */
         if (acks[index].PayloadOffset < eventBase ||

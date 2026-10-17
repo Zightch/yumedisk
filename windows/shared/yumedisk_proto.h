@@ -24,7 +24,7 @@
 #define YUMEDISK_VERSION_MINOR(_versionBe) (((ULONG)(_versionBe) >> 16) & 0xffu)
 #define YUMEDISK_VERSION_PATCH(_versionBe) (((ULONG)(_versionBe) >> 8) & 0xffu)
 #define YUMEDISK_VERSION_BUILD(_versionBe) ((ULONG)(_versionBe) & 0xffu)
-#define YUMEDISK_COMPONENT_VERSION_BE YUMEDISK_VERSION_BE(0u, 1u, 2u, 0u)
+#define YUMEDISK_COMPONENT_VERSION_BE YUMEDISK_VERSION_BE(0u, 1u, 3u, 0u)
 
 static const GUID GUID_YUMEDISK_CONTROL = {
     0x72d587ef, 0xab50, 0x490a, { 0x9f, 0xf2, 0x90, 0x72, 0xcd, 0xe5, 0x1d, 0x42 }
@@ -186,7 +186,15 @@ typedef struct _YUMEDISK_READ_BATCH {
 
 typedef struct _YUMEDISK_READ_BATCH_ACK {
     UINT64 EventId;
-    UINT32 PayloadOffset; /* relative to the output buffer base */
+    /* Where the bytes to copy into the read live. PayloadVa != 0 means they are
+       already at that address (the app's media buffer, which the app keeps
+       stable until the ack is settled); the miniport copies straight from it
+       and PayloadOffset is ignored. 0 means PayloadOffset into the batch output
+       buffer, which is what a read that had to be materialised uses. The
+       address is only dereferenced on the submitter's thread, the same trust
+       the output buffer's KernelVa already relies on. */
+    UINT64 PayloadVa;
+    UINT32 PayloadOffset; /* relative to the output buffer base, when PayloadVa == 0 */
     LONG IoStatus;
     UINT32 DataLength;
     UINT32 Reserved0;

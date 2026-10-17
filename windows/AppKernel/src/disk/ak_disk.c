@@ -47,6 +47,9 @@ typedef struct AK_READ_BATCH_CONTEXT {
     UINT64 BatchId;
     DWORD RetryTick;
     BOOLEAN Active;
+    /* 本批 ack 里直接指向媒体内存的笔数：每笔对应应用侧的一个租约，等这批
+       ack 真正投出去（驱动在本线程上拷完）之后再还。 */
+    UINT32 DirectAckCount;
     /* 临时测量字段：本批投出时刻。 */
     UINT64 PostTick;
 } AK_READ_BATCH_CONTEXT;
@@ -1281,6 +1284,22 @@ static AK_STATUS AkDiskReadBatchEnsureStride(
     return AK_STATUS_SUCCESS;
 }
 
+static void AkDiskBuildReadOp(
+    AK_DISK* disk,
+    const YUMEDISK_READ_SLOT_EVENT* event_record,
+    AK_READ_OP* read_op)
+{
+    (void)memset(read_op, 0, sizeof(*read_op));
+    read_op->TargetId = disk->Params.TargetId;
+    read_op->DiskRuntimeId = disk->State.DiskRuntimeId;
+    read_op->EventId = event_record->EventId;
+    read_op->Lba = event_record->Lba;
+    read_op->OffsetBytes = event_record->Lba * (UINT64)disk->Params.SectorSize;
+    read_op->BlockCount = event_record->BlockCount;
+    read_op->DataLength = event_record->DataLength;
+    read_op->Flags = 0u;
+}
+
 static AK_STATUS AkDiskCopyReadData(
     AK_DISK* disk,
     const YUMEDISK_READ_SLOT_EVENT* event_record,
@@ -1294,15 +1313,7 @@ static AK_STATUS AkDiskCopyReadData(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    (void)memset(&read_op, 0, sizeof(read_op));
-    read_op.TargetId = disk->Params.TargetId;
-    read_op.DiskRuntimeId = disk->State.DiskRuntimeId;
-    read_op.EventId = event_record->EventId;
-    read_op.Lba = event_record->Lba;
-    read_op.OffsetBytes = event_record->Lba * (UINT64)disk->Params.SectorSize;
-    read_op.BlockCount = event_record->BlockCount;
-    read_op.DataLength = event_record->DataLength;
-    read_op.Flags = 0u;
+    AkDiskBuildReadOp(disk, event_record, &read_op);
 
     if (event_record->DataLength > buffer_capacity) {
         *out_data_length = 0u;
@@ -1384,6 +1395,24 @@ static AK_STATUS AkDiskInitializeReadBatchContext(
     return AK_STATUS_SUCCESS;
 }
 
+/* 还掉本批 ack 从应用那里借来的媒体租约。只在驱动确实拷过之后调用：投递成功
+   一次就够，投不出去的 ack 继续留着租约跟着重试走。 */
+static void AkDiskReleaseReadSourceLeases(
+    AK_DISK* disk,
+    AK_READ_BATCH_CONTEXT* batch_context)
+{
+    if ((batch_context->DirectAckCount == 0u) ||
+        (disk->DiskOps.release_read_sources == NULL)) {
+        batch_context->DirectAckCount = 0u;
+        return;
+    }
+
+    disk->DiskOps.release_read_sources(
+        disk->DiskCtx,
+        batch_context->DirectAckCount);
+    batch_context->DirectAckCount = 0u;
+}
+
 static void AkDiskDestroyReadBatchContext(
     AK_READ_BATCH_CONTEXT* batch_context)
 {
@@ -1403,12 +1432,19 @@ static AK_STATUS AkDiskIssueReadBatchAsync(
     UINT64 session_id,
     AK_READ_BATCH_CONTEXT* batch_context,
     const YUMEDISK_READ_BATCH_ACK* ack_records,
-    UINT32 ack_count)
+    UINT32 ack_count,
+    UINT64* out_build_ticks,
+    UINT64* out_submit_ticks)
 {
     AK_STATUS status;
     UINT64 batch_id;
     UINT32 slot_count;
+    UINT64 block_start;
     PYUMEDISK_READ_BATCH_RESULT result;
+
+    *out_build_ticks = 0ull;
+    *out_submit_ticks = 0ull;
+    block_start = AkDiskProbeTicks();
 
     if (ack_count > (UINT32)YUMEDISK_READ_BATCH_MAX_ACKS) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -1449,6 +1485,9 @@ static AK_STATUS AkDiskIssueReadBatchAsync(
     result->AckFailureCount = 0u;
     result->AckFailureStatus = 0;
 
+    *out_build_ticks = AkDiskProbeTicks() - block_start;
+    block_start = AkDiskProbeTicks();
+
     status = AkProtocolAsyncIoBegin(
         control_file,
         batch_context->RequestBuffer.Message,
@@ -1456,6 +1495,7 @@ static AK_STATUS AkDiskIssueReadBatchAsync(
         batch_context->Buffer,
         (DWORD)batch_context->BufferCapacity,
         &batch_context->AsyncIo);
+    *out_submit_ticks = AkDiskProbeTicks() - block_start;
     if (status != AK_STATUS_SUCCESS) {
         if (AkDiskIsRecoverableSlotStatus(status)) {
             batch_context->RetryTick = AkDiskGetRetryTick();
@@ -1464,6 +1504,9 @@ static AK_STATUS AkDiskIssueReadBatchAsync(
 
         return status;
     }
+
+    /* 直连端点在这次调用里把本批 ack 全结算完了，媒体地址的租约到此为止。 */
+    AkDiskReleaseReadSourceLeases(disk, batch_context);
 
     AkDiskRecordReadSlotPost(disk);
     batch_context->BatchId = batch_id;
@@ -1502,6 +1545,7 @@ static AK_STATUS AkDiskHandleReadBatchCompletion(
 
     batch_context->Active = FALSE;
     batch_context->BatchId = 0ull;
+    batch_context->DirectAckCount = 0u;
 
     status = AkProtocolAsyncIoFinish(
         control_file,
@@ -1601,6 +1645,32 @@ static AK_STATUS AkDiskHandleReadBatchCompletion(
         if (event_status != AK_STATUS_SUCCESS) {
             ack_record->IoStatus = (LONG)event_status;
             continue;
+        }
+
+        /* 先问应用能不能直接给出媒体地址：直连端点跑在应用线程上，驱动结算
+           这条 ack 时直接从媒体拷进 SRB，应用侧这一份 1 MiB 拷贝就省了。
+           给不出来（staging 覆盖层压着这段、或媒体不暴露缓冲）才回落到拷贝。 */
+        if ((disk->DiskOps.read_source != NULL) &&
+            (events[index].DataLength != 0u)) {
+            const void* source = NULL;
+            UINT32 source_length = 0u;
+            AK_READ_OP read_op;
+
+            AkDiskBuildReadOp(disk, &events[index], &read_op);
+            event_status = disk->DiskOps.read_source(
+                disk->DiskCtx,
+                &read_op,
+                &source,
+                &source_length);
+            if ((event_status == AK_STATUS_SUCCESS) &&
+                (source != NULL) &&
+                (source_length == events[index].DataLength)) {
+                ack_record->PayloadVa = (UINT64)(ULONG_PTR)source;
+                ack_record->DataLength = source_length;
+                ack_record->IoStatus = (LONG)AK_STATUS_SUCCESS;
+                batch_context->DirectAckCount += 1u;
+                continue;
+            }
         }
 
         data_length = 0u;
@@ -2492,6 +2562,8 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
     /* 临时测量累加器：读路径分层计时用，见 docs/tmp/todo-memory-disk-io-latency.md。 */
     UINT64 probe_loop_start;
     UINT64 probe_issue_ticks;
+    UINT64 probe_build_ticks;
+    UINT64 probe_submit_ticks;
     UINT64 probe_drain_ticks;
     UINT64 probe_wait_ticks;
     UINT64 probe_wait_event_ticks;
@@ -2518,6 +2590,8 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
     wait_ms = AK_DISK_SLOT_ENGINE_POLL_MS;
     probe_loop_start = 0ull;
     probe_issue_ticks = 0ull;
+    probe_build_ticks = 0ull;
+    probe_submit_ticks = 0ull;
     probe_drain_ticks = 0ull;
     probe_wait_ticks = 0ull;
     probe_wait_event_ticks = 0ull;
@@ -2590,6 +2664,8 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
                  context_index < AK_READ_BATCH_CONTEXT_COUNT;
                  ++context_index) {
                 AK_READ_BATCH_CONTEXT* batch_context;
+                UINT64 build_ticks;
+                UINT64 submit_ticks;
 
                 batch_context = &batch_contexts[context_index];
                 if (batch_context->Active ||
@@ -2603,14 +2679,19 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
                     session_id,
                     batch_context,
                     ack_records[context_index],
-                    ack_counts[context_index]);
+                    ack_counts[context_index],
+                    &build_ticks,
+                    &submit_ticks);
                 if (status != AK_STATUS_SUCCESS) {
                     AkDiskRecordCommandFailure(disk, status);
                     AkDiskSetBroken(disk, status);
                     shutting_down = TRUE;
+                    AkDiskReleaseReadSourceLeases(disk, batch_context);
                     ack_counts[context_index] = 0u;
                 } else if (batch_context->Active) {
                     ack_counts[context_index] = 0u;
+                    probe_build_ticks += build_ticks;
+                    probe_submit_ticks += submit_ticks;
                 }
             }
         }
@@ -2669,6 +2750,7 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
                 AkDiskRecordCommandFailure(disk, status);
                 AkDiskSetBroken(disk, status);
                 shutting_down = TRUE;
+                AkDiskReleaseReadSourceLeases(disk, batch_context);
                 ack_counts[context_index] = 0u;
                 continue;
             }
@@ -2805,7 +2887,8 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
         fprintf(stderr,
             "AKPROBE read worker=%u slots=%u batches=%u served=%u fast=%u slow=%u "
             "avgbatch=%.2f maxbatch=%u drains=%u timeouts=%u flushes=%u "
-            "issue_us=%.0f drain_us=%.0f wait_idle_us=%.0f wait_event_us=%.0f "
+            "issue_us=%.0f build_us=%.0f submit_us=%.0f drain_us=%.0f "
+            "wait_idle_us=%.0f wait_event_us=%.0f "
             "rt_avg_us=%.1f wall_us=%.0f\n",
             worker->WorkerIndex,
             batch_slot_count,
@@ -2819,6 +2902,8 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
             probe_wait_timeouts,
             probe_flushes,
             (double)probe_issue_ticks * probe_scale,
+            (double)probe_build_ticks * probe_scale,
+            (double)probe_submit_ticks * probe_scale,
             (double)probe_drain_ticks * probe_scale,
             (double)probe_wait_ticks * probe_scale,
             (double)probe_wait_event_ticks * probe_scale,
@@ -2832,6 +2917,7 @@ static DWORD WINAPI AkDiskReadWorkerThreadProc(
     }
 
     for (context_index = 0u; context_index < AK_READ_BATCH_CONTEXT_COUNT; ++context_index) {
+        AkDiskReleaseReadSourceLeases(disk, &batch_contexts[context_index]);
         AkDiskDestroyReadBatchContext(&batch_contexts[context_index]);
     }
     return 0u;
@@ -3417,6 +3503,7 @@ AK_STATUS AkDiskRemove(AK_DISK* disk)
                 fprintf(stderr,
                     "AKPROBE path samples=%llu submit_q_us=%.2f irp_prep_us=%.2f "
                     "call_driver_us=%.2f completion_us=%.2f "
+                    "ack_us=%.2f ack_n=%llu register_us=%.2f register_n=%llu "
                     "pair_reg=%llu pair_srb=%llu "
                     "reject_read=%llu dup_read=%llu reject_write=%llu dup_write=%llu "
                     "raw=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
@@ -3437,6 +3524,16 @@ AK_STATUS AkDiskRemove(AK_DISK* disk)
                         ? ((double)path_probe->CompletionTicks * probe_scale) /
                             (double)path_probe->Samples
                         : 0.0,
+                    path_probe->AckApplySamples != 0u
+                        ? ((double)path_probe->AckApplyTicks * probe_scale) /
+                            (double)path_probe->AckApplySamples
+                        : 0.0,
+                    (unsigned long long)path_probe->AckApplySamples,
+                    path_probe->PairSamples != 0u
+                        ? ((double)path_probe->PairTicks * probe_scale) /
+                            (double)path_probe->PairSamples
+                        : 0.0,
+                    (unsigned long long)path_probe->PairSamples,
                     (unsigned long long)probe_state.ReadPairsAtRegister,
                     (unsigned long long)probe_state.ReadPairsAtSrb,
                     (unsigned long long)probe_state.ReadCompletionsRejected,

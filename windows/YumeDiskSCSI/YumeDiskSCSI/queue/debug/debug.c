@@ -35,6 +35,10 @@ DiskQueryDebugState(
     DebugState->WriteDuplicated = InterlockedCompareExchange64(&extension->DebugWriteDuplicated, 0, 0);
     DebugState->ReadPairsAtRegister = InterlockedCompareExchange64(&extension->DebugReadPairsAtRegister, 0, 0);
     DebugState->ReadPairsAtSrb = InterlockedCompareExchange64(&extension->DebugReadPairsAtSrb, 0, 0);
+    DebugState->PathProbe.AckApplyTicks = (UINT64)InterlockedCompareExchange64(&extension->DebugReadAckTicks, 0, 0);
+    DebugState->PathProbe.AckApplySamples = (UINT64)InterlockedCompareExchange64(&extension->DebugReadAckSamples, 0, 0);
+    DebugState->PathProbe.PairTicks = (UINT64)InterlockedCompareExchange64(&extension->DebugReadRegisterTicks, 0, 0);
+    DebugState->PathProbe.PairSamples = (UINT64)InterlockedCompareExchange64(&extension->DebugReadRegisterSamples, 0, 0);
 
     for (index = 0; index < extension->MaxTargets; ++index) {
         PYUME_DISK_QUEUE_STATE queue;

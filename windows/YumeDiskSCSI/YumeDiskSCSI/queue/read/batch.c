@@ -4,6 +4,16 @@
 #include "..\internal.h"
 #include "..\..\core\memory.h"
 
+/* Diagnostic clock for the ack/register split below. */
+static
+UINT64
+DiskReadBatchProbeTicks(
+    VOID
+)
+{
+    return (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
+}
+
 /* One read worker round trip. The acks settle the batch the worker got events
    for, the slots post the next one; both halves travel in one control request
    so the submit round trip and the completion callback are paid per batch
@@ -55,19 +65,31 @@ DiskHandleReadBatchIoctl(
     failureCount = 0;
     firstFailure = STATUS_SUCCESS;
 
+    {
+    UINT64 ackStart = DiskReadBatchProbeTicks();
+
     for (index = 0; index < request->AckCount; ++index) {
         PYUMEDISK_READ_BATCH_ACK ack;
         NTSTATUS ackStatus;
+        UINT64 payloadVa;
 
         ack = &acks[index];
         ackStatus = STATUS_SUCCESS;
+        payloadVa = 0ull;
         if (ack->EventId == 0) {
             ackStatus = STATUS_INVALID_PARAMETER;
         } else if (ack->DataLength != 0) {
-            if (ack->PayloadOffset < payloadOffsetFloor ||
+            if (ack->PayloadVa != 0ull) {
+                /* The app kept the media bytes in place for this ack; copy
+                   straight from them. Only reachable on this thread, which is
+                   the app's, so the address is as trustworthy as KernelVa. */
+                payloadVa = ack->PayloadVa;
+            } else if (ack->PayloadOffset < payloadOffsetFloor ||
                 ack->PayloadOffset > request->Capacity ||
                 ack->DataLength > request->Capacity - ack->PayloadOffset) {
                 ackStatus = STATUS_INVALID_PARAMETER;
+            } else {
+                payloadVa = request->KernelVa + ack->PayloadOffset;
             }
         }
 
@@ -78,7 +100,7 @@ DiskHandleReadBatchIoctl(
                 ack->EventId,
                 (NTSTATUS)ack->IoStatus,
                 ack->DataLength,
-                (ack->DataLength == 0) ? 0ull : (request->KernelVa + ack->PayloadOffset));
+                payloadVa);
         }
 
         if (!NT_SUCCESS(ackStatus)) {
@@ -87,6 +109,14 @@ DiskHandleReadBatchIoctl(
             }
             failureCount++;
         }
+    }
+
+    if (ackStart != 0ull) {
+        InterlockedAdd64(
+            &extension->DebugReadAckTicks,
+            (LONG64)(DiskReadBatchProbeTicks() - ackStart));
+        InterlockedIncrement64(&extension->DebugReadAckSamples);
+    }
     }
 
     result->EventCount = 0;
@@ -106,6 +136,7 @@ DiskHandleReadBatchIoctl(
     {
         PYUME_READ_BATCH batch;
         KIRQL oldIrql;
+        UINT64 registerStart = DiskReadBatchProbeTicks();
 
         batch = (PYUME_READ_BATCH)DiskAlloc(sizeof(*batch));
         if (batch == NULL) {
@@ -125,9 +156,14 @@ DiskHandleReadBatchIoctl(
         InsertTailList(&disk->Queue.PostedReadBatches, &batch->Link);
         disk->Queue.PostedReadSlotCount += batch->SlotCount;
         KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
+
+        DiskTickProgress(extension);
+        DiskDrainReadSlots(DeviceExtension, (UCHAR)Message->Header.TargetId, YumeReadPairSourceRegister);
+        InterlockedAdd64(
+            &extension->DebugReadRegisterTicks,
+            (LONG64)(DiskReadBatchProbeTicks() - registerStart));
+        InterlockedIncrement64(&extension->DebugReadRegisterSamples);
     }
 
-    DiskTickProgress(extension);
-    DiskDrainReadSlots(DeviceExtension, (UCHAR)Message->Header.TargetId, YumeReadPairSourceRegister);
     return STATUS_PENDING;
 }

@@ -158,6 +158,10 @@ DiskInitializeQueueState(
     Extension->DebugWriteAcksApplied = 0;
     Extension->DebugWriteRequestsCompleted = 0;
     Extension->DebugWriteRequestsFailed = 0;
+    Extension->DebugReadAckTicks = 0;
+    Extension->DebugReadAckSamples = 0;
+    Extension->DebugReadRegisterTicks = 0;
+    Extension->DebugReadRegisterSamples = 0;
 
     for (index = 0; index < Extension->MaxTargets; ++index) {
         DiskResetQueueTargetState(&Extension->Disk[index]);

@@ -139,4 +139,12 @@ typedef struct _DEVICE_CONTEXT {
        field back in front of Disk[]. */
     volatile LONG64 DebugReadPairsAtRegister;
     volatile LONG64 DebugReadPairsAtSrb;
+    /* Diagnostic split of one READ_BATCH submit: the ack settle (payload copy
+       plus the SRB completion it triggers) against the slot registration and
+       the drain that follows. Read through YUMEDISK_PATH_PROBE; QPC per command,
+       so this is a measurement build, not the shipped path. */
+    volatile LONG64 DebugReadAckTicks;
+    volatile LONG64 DebugReadAckSamples;
+    volatile LONG64 DebugReadRegisterTicks;
+    volatile LONG64 DebugReadRegisterSamples;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;

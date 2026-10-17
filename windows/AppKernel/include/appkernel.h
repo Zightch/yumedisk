@@ -134,6 +134,23 @@ typedef struct AK_DISK_OPS {
     VOID(AK_CALL* on_event)(
         void* disk_ctx,
         const AK_DISK_EVENT* event_record);
+
+    /* Hand back a pointer to the bytes of a read that can be served straight
+       from media, so the caller skips its own copy and the miniport copies
+       media -> SRB instead of buffer -> SRB. AK_STATUS_NOT_SUPPORTED means the
+       read has to go through read_bytes (a staging overlay covers it, or the
+       media cannot expose its buffer). Every successful call takes one lease
+       that keeps commits from touching media; release_read_sources drops the
+       leases once the command carrying those acks has been settled. */
+    AK_STATUS(AK_CALL* read_source)(
+        void* disk_ctx,
+        const AK_READ_OP* op,
+        const void** out_source,
+        UINT32* out_data_length);
+
+    VOID(AK_CALL* release_read_sources)(
+        void* disk_ctx,
+        UINT32 lease_count);
 } AK_DISK_OPS;
 
 typedef struct AK_RESPONSE {

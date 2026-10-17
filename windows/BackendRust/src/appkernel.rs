@@ -13,6 +13,7 @@ pub const AK_STATUS_NO_MORE_ENTRIES: AkStatus = 0x8000_001Au32 as i32;
 pub const AK_STATUS_INVALID_PARAMETER: AkStatus = 0xC000_000Du32 as i32;
 pub const AK_STATUS_TIMEOUT: AkStatus = 0x0000_0102;
 pub const AK_STATUS_DEVICE_NOT_READY: AkStatus = 0xC000_00A3u32 as i32;
+pub const AK_STATUS_NOT_SUPPORTED: AkStatus = 0xC000_00BBu32 as i32;
 
 #[repr(C)]
 #[allow(dead_code)]
@@ -134,12 +135,27 @@ pub type AkStageWriteFn = unsafe extern "C" fn(
 pub type AkOnDiskEventFn =
     unsafe extern "C" fn(disk_ctx: *mut c_void, event_record: *const AkDiskEvent);
 
+/// Hands back a pointer to media bytes that the miniport may copy straight into
+/// the read's SRB, taking one lease per successful call. Returns
+/// `AK_STATUS_NOT_SUPPORTED` when the caller has to copy through `read_bytes`.
+pub type AkReadSourceFn = unsafe extern "C" fn(
+    disk_ctx: *mut c_void,
+    op: *const AkReadOp,
+    out_source: *mut *const c_void,
+    out_data_length: *mut u32,
+) -> AkStatus;
+
+pub type AkReleaseReadSourcesFn =
+    unsafe extern "C" fn(disk_ctx: *mut c_void, lease_count: u32);
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AkDiskOps {
     pub read_bytes: Option<AkReadBytesFn>,
     pub stage_write: Option<AkStageWriteFn>,
     pub on_event: Option<AkOnDiskEventFn>,
+    pub read_source: Option<AkReadSourceFn>,
+    pub release_read_sources: Option<AkReleaseReadSourcesFn>,
 }
 
 #[repr(C)]

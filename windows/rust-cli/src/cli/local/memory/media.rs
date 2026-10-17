@@ -36,6 +36,19 @@ impl Media for DenseMem {
         Ok(())
     }
 
+    fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> {
+        let bytes = self.bytes.read().expect("dense mem poisoned");
+        let begin = usize::try_from(offset).ok()?;
+        let end = begin.checked_add(length)?;
+        if end > bytes.len() {
+            return None;
+        }
+        // The Vec never reallocates: denseMem is sized once at creation and only
+        // ever written in place, and the caller holds a lease that keeps commits
+        // out for as long as it reads through this pointer.
+        Some(bytes[begin..].as_ptr())
+    }
+
     fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         let mut bytes = self.bytes.write().expect("dense mem poisoned");
         let begin = usize::try_from(offset).map_err(|_| BackendError::InvalidParameter)?;

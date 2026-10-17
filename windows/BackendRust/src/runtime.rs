@@ -8,8 +8,12 @@ use std::sync::RwLock;
 use std::sync::TryLockError;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::thread;
 use std::thread::JoinHandle;
+use std::time::Duration;
+use std::time::Instant;
 
 use crate::appkernel;
 use crate::config;
@@ -176,6 +180,10 @@ struct DiskRuntime {
     lifecycle: DiskLifecycleState,
     media: DiskMediaState,
     staging: StagingStore,
+    /// Reads that handed a media pointer to the miniport and have not released
+    /// it yet. A commit waits for this to drop to zero before it writes, so the
+    /// bytes behind a handed-out pointer cannot change under the copy.
+    media_readers: AtomicUsize,
 }
 
 impl DiskRuntime {
@@ -199,6 +207,7 @@ impl DiskRuntime {
             lifecycle: DiskLifecycleState::default(),
             media: DiskMediaState { instance: None },
             staging: StagingStore::new(),
+            media_readers: AtomicUsize::new(0),
         }
     }
 }
@@ -1733,14 +1742,107 @@ unsafe extern "C" fn host_on_disk_event(
     );
 }
 
+/// Points a read's ack straight at media memory so the miniport copies from
+/// there instead of from the batch output buffer. Every success takes one lease
+/// that `host_release_read_sources` returns once the command carrying the ack
+/// has been submitted; a commit waits for the count to drain before it writes.
+unsafe extern "C" fn host_read_source(
+    disk_ctx: *mut c_void,
+    op: *const appkernel::AkReadOp,
+    out_source: *mut *const c_void,
+    out_data_length: *mut u32,
+) -> appkernel::AkStatus {
+    if disk_ctx.is_null() || op.is_null() || out_source.is_null() || out_data_length.is_null() {
+        return appkernel::AK_STATUS_INVALID_PARAMETER;
+    }
+
+    // SAFETY: pointers validated above and owned by AppKernel callback contract.
+    let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
+    let op = unsafe { &*op };
+    let length = op.data_length as usize;
+    if length == 0 {
+        return appkernel::AK_STATUS_NOT_SUPPORTED;
+    }
+
+    let request_begin = op.offset_bytes;
+    let request_end = request_begin.saturating_add(u64::from(op.data_length));
+    let runtime_guard = runtime.read().expect("disk runtime poisoned");
+    if request_end < request_begin || request_end > runtime_guard.metadata.disk_size_bytes {
+        /* Let read_bytes report the bad range; it owns that error text. */
+        return appkernel::AK_STATUS_NOT_SUPPORTED;
+    }
+
+    if runtime_guard.staging.overlaps_locked(request_begin, length) {
+        return appkernel::AK_STATUS_NOT_SUPPORTED;
+    }
+
+    let Some(media) = runtime_guard.media.instance.as_ref() else {
+        return appkernel::AK_STATUS_UNSUCCESSFUL;
+    };
+    let Some(source) = media.source_ptr(request_begin, length) else {
+        return appkernel::AK_STATUS_NOT_SUPPORTED;
+    };
+
+    runtime_guard.media_readers.fetch_add(1, Ordering::AcqRel);
+    unsafe {
+        *out_source = source as *const c_void;
+        *out_data_length = op.data_length;
+    }
+    appkernel::AK_STATUS_SUCCESS
+}
+
+unsafe extern "C" fn host_release_read_sources(disk_ctx: *mut c_void, lease_count: u32) {
+    if disk_ctx.is_null() || lease_count == 0 {
+        return;
+    }
+
+    // SAFETY: pointers validated above and owned by AppKernel callback contract.
+    let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
+    let runtime_guard = runtime.read().expect("disk runtime poisoned");
+    let _ = runtime_guard.media_readers.fetch_update(
+        Ordering::AcqRel,
+        Ordering::Acquire,
+        |count| Some(count.saturating_sub(lease_count as usize)),
+    );
+}
+
 const AK_DISK_OPS: appkernel::AkDiskOps = appkernel::AkDiskOps {
     read_bytes: Some(host_read_bytes),
     stage_write: Some(host_stage_write),
     on_event: Some(host_on_disk_event),
+    read_source: Some(host_read_source),
+    release_read_sources: Some(host_release_read_sources),
 };
 
+/// How long a commit waits for handed-out media leases before it gives up and
+/// rejects the write. Leases live only for the duration of one submitted
+/// command, so anything close to this means the endpoint stopped settling.
+const MEDIA_LEASE_WAIT: Duration = Duration::from_secs(2);
+
 fn commit_disk_runtime_staging(runtime: &Arc<RwLock<DiskRuntime>>, event_id: u64) -> bool {
-    let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
+    /* 借出去的媒体地址在提交者线程上被驱动直接拷贝，那段拷贝不在读锁内。
+       所以提交要么等租约归零，要么放弃这次提交（拒绝写比让读看到撕裂的数据好）。
+       这里用 try_write 而不是 write：还租约的一方也要拿读锁，若本线程占着写锁
+       等它，就成了死锁。拿到写锁时计数仍为 0 才说明此刻没有在途的媒体指针——
+       新租约只能在读锁下产生，而写锁把读锁挡在外面。 */
+    let deadline = Instant::now() + MEDIA_LEASE_WAIT;
+    let mut runtime_guard = loop {
+        match runtime.try_write() {
+            Ok(guard) => {
+                if guard.media_readers.load(Ordering::Acquire) == 0 {
+                    break guard;
+                }
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(_)) => panic!("disk runtime poisoned"),
+        }
+
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_micros(50));
+    };
+
     let disk_size_bytes = runtime_guard.metadata.disk_size_bytes;
     let Some(media) = runtime_guard.media.instance.take() else {
         return false;

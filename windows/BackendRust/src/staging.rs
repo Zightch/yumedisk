@@ -64,6 +64,25 @@ impl StagingStore {
         appkernel::AK_STATUS_SUCCESS
     }
 
+    /// Whether any staged fragment covers a byte of `[request_begin,
+    /// request_begin + length)`. A read that misses staging entirely can be
+    /// served straight from media; one that touches it must go through
+    /// `overlay_read_locked` so the not-yet-committed bytes win.
+    pub fn overlaps_locked(&self, request_begin: u64, length: usize) -> bool {
+        if length == 0 || self.writes.is_empty() {
+            return false;
+        }
+
+        let request_end = request_begin.saturating_add(length as u64);
+        self.writes.values().any(|entry| {
+            entry.fragments.values().any(|fragment| {
+                let fragment_begin = fragment.disk_offset_bytes;
+                let fragment_end = fragment_begin.saturating_add(fragment.data.len() as u64);
+                fragment_end > request_begin && fragment_begin < request_end
+            })
+        })
+    }
+
     pub fn overlay_read_locked(&self, request_begin: u64, buffer: &mut [u8]) {
         #[derive(Clone, Copy)]
         struct OverlaySlice<'a> {
@@ -293,6 +312,24 @@ mod tests {
         store.overlay_read_locked(0, &mut buffer);
 
         assert_eq!(buffer, [1u8, 2, 2, 1]);
+    }
+
+    #[test]
+    fn overlap_covers_only_the_ranges_staging_actually_touches() {
+        let mut store = StagingStore::new();
+        assert!(!store.overlaps_locked(0, 4096));
+
+        assert_eq!(
+            store.stage_write_locked(&write_op(4, 0, 1, 1024, 512), &[3u8; 512], DISK_SIZE_BYTES),
+            appkernel::AK_STATUS_SUCCESS
+        );
+
+        assert!(store.overlaps_locked(0, 4096));
+        assert!(store.overlaps_locked(1024, 1));
+        assert!(store.overlaps_locked(1023, 2));
+        assert!(!store.overlaps_locked(0, 1024));
+        assert!(!store.overlaps_locked(1536, 4096));
+        assert!(!store.overlaps_locked(0, 0));
     }
 
     #[test]
