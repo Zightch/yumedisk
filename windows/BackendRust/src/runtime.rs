@@ -2146,7 +2146,11 @@ fn recycle_slot_buffers_locked(
         let mut pending = backlog.pending.lock().expect("staging backlog poisoned");
         *pending = pending.saturating_sub(recycled);
         drop(pending);
-        backlog.changed.notify_all();
+        /* One freed fragment admits one stage_write; waking every waiter would
+           send the others straight back to sleep. */
+        for _ in 0..recycled {
+            backlog.changed.notify_one();
+        }
     }
 }
 
