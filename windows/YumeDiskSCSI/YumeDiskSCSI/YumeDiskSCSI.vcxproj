@@ -125,6 +125,7 @@
     <ClCompile Include="queue\event\event.c" />
     <ClCompile Include="queue\lifecycle\lifecycle.c" />
     <ClCompile Include="queue\queue.c" />
+    <ClCompile Include="queue\read\batch.c" />
     <ClCompile Include="queue\read\read.c" />
     <ClCompile Include="queue\slot\slot.c" />
     <ClCompile Include="queue\write\write.c" />
@@ -141,6 +142,7 @@
     <ClInclude Include="queue\lifecycle\lifecycle.h" />
     <ClInclude Include="queue\internal.h" />
     <ClInclude Include="queue\queue.h" />
+    <ClInclude Include="queue\read\batch.h" />
     <ClInclude Include="queue\read\read.h" />
     <ClInclude Include="queue\slot\slot.h" />
     <ClInclude Include="queue\write\write.h" />

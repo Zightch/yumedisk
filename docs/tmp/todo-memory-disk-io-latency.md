@@ -71,6 +71,8 @@ ep2 那一版的 `YumeDiskSCSI.sys`（`959E802E…`）带着 §3 条目 4 的 SR
 
 同尺寸的差距现在是 4K 随机读 Q32T1 8.0 倍、4K Q1T1 4.9 倍、1M 顺序读 Q1T1 2.3 倍、1M Q8T1 1.17 倍。`Y:` 的每笔边际 CPU（4K 随机读 3.7 µs、1M 顺序读 100 µs，加 0.0945 µs/KiB）仍然可用，`X:` 的 188 µs/笔那一组数字来自合并命令那一轮，ep2 没有重采；Q32T1 的 22733 IOPS 已经把 188 µs/笔 那条线（4 vCPU 下 21277 IOPS）越过，所以现在每笔必低于 176 µs，准确值待重采。
 
+**这张表是 1.1.4 的记录。** 1.2.0 的批量读（`READ_BATCH`）改写了读侧的固定成本：depth=32/workers=4 的 4K Q32T1 为 100627.72 IOPS / 0.195 ms，提交往返按批摊到 8.3 µs/笔、完成回投 3.0 µs/笔；但 Q1T1 与 1M 组出现回退，原因与后续改法见 §3 条目 1 第五步、第六步和 §4.3。两套数字不要混着比。
+
 一笔读在链路上付的固定动作，按 ep2 的代码逐项：
 
 | # | 动作 | 位置 | 计费线程 |
@@ -105,6 +107,31 @@ ep2 探针实测（覆盖 114.8 万笔读，4K 与 1M 混合；数字在 session
 - `windows/BackendRust/src/staging.rs`：`stage_write_locked` 仍用 `data_buffer.to_vec()` 复制一份写槽数据。调用方 `AkDiskStageWriteSlot` 传进来的是 `header->Data`，指向每槽复用、下一次投槽前会 `memset` 的 `SlotBuffer`，Rust 侧必须持有自己的副本，所以这笔拷贝在当前缓冲复用关系下无法直接删除。
 - `windows/BackendRust/src/runtime.rs`：`host_read_bytes` 取 `read()`，`host_stage_write` 和 `run_signal_loop` 的提交取 `write()`，三者共用 per-disk 的 `RwLock<DiskRuntime>`，媒体提交期间读请求会排队。`commit_disk_runtime_staging`（`runtime.rs:1743`）把 `media.instance` 取出来之后仍在这把写锁内调 `media.write_locked`。
 
+### 2.3 2026-10-17 的同机对照（条目 3）
+
+同一次开机、同一个 `rust-cli` 会话（合并命令 + ep2 + 条目 5 的 `1.1.3` 包），每个用例先 `X:` 后 `Y:`，`X:` 重建并 NTFS 4096 格式化，`Y:` 是同机的 TweakCube 内存盘：
+
+| 用例 | `X:` IOPS / MiB/s / AvgLat | `Y:` IOPS / MiB/s / AvgLat | 倍率 |
+| --- | --- | --- | ---: |
+| 4K 随机读 Q1T1 | 7245.7 / 28.3 / 0.137 ms | 38535.0 / 150.5 / 0.026 ms | 5.3 |
+| 4K 随机读 Q8T1 | 30613.3 / 119.6 / 0.107 ms | 124842.3 / 487.7 / 0.031 ms | 4.1 |
+| 4K 随机读 Q32T1 | 30799.5 / 120.3 / 0.106 ms | 185395.3 / 724.2 / 0.024 ms | 6.0 |
+| 4K 随机写 Q1T1 | 3169.1 / 12.4 / 0.314 ms | 25447.3 / 99.4 / 0.039 ms | 8.0 |
+| 4K 随机写 Q8T1 | 12385.4 / 48.4 / 0.474 ms | 114563.2 / 447.5 / 0.032 ms | 9.2 |
+| 4K 随机写 Q32T1 | 12817.6 / 50.1 / 0.495 ms | 151704.0 / 592.6 / 0.026 ms | 11.8 |
+| 1M 顺序读 Q1T1 | 2632.4 / 2632.4 / 0.379 ms | 6058.8 / 6058.8 / 0.164 ms | 2.3 |
+| 1M 顺序读 Q8T1 | 6558.7 / 6558.7 / 0.971 ms | 7222.6 / 7222.6 / 1.101 ms | 1.1 |
+| 1M 顺序读 Q32T1 | 6427.0 / 6427.0 / 1.035 ms | 7584.8 / 7584.8 / 4.202 ms | 1.2 |
+| 1M 顺序写 Q1T1 | 1386.6 / 1386.6 / 0.719 ms | 7261.3 / 7261.3 / 0.137 ms | 5.2 |
+| 1M 顺序写 Q8T1 | 1892.2 / 1892.2 / 4.166 ms | 7972.9 / 7972.9 / 0.999 ms | 4.2 |
+| 1M 顺序写 Q32T1 | 1944.2 / 1944.2 / 16.392 ms | 7401.5 / 7401.5 / 4.312 ms | 3.8 |
+
+- 读在 Q8 就到平台（30613 → 30799 IOPS，延迟 0.107 → 0.106 ms），平台 = 32.5 µs/笔。应用侧 rust-cli 每笔约 42 µs CPU（Q32 占 0.96 核），不是线程上限；与 `Y:` 的差在每笔一次的提交 + 完成回投。
+- 写完全不随深度上升：4K Q8 → Q32 为 12385 → 12818 IOPS（延迟 0.474 → 0.495 ms），1M Q8 → Q32 为 1892 → 1944 IOPS（延迟 4.166 → 16.392 ms）。延迟按深度线性涨而吞吐不动，说明写路径有一个单线程串行段，量级 78 µs/笔（4K）和 514 µs/笔（1M，约等于 1 MiB 以 2 GiB/s 单线程拷贝）。这是条目 2 的直接靶子。
+- 1M 读与 `Y:` 只差 1.1～1.2 倍，但 rust-cli 每 MiB 花 668 µs（Q32 用掉 4.4 核）：这一段是应用侧两次拷贝的 CPU（§2.1），不是驱动往返。
+- 矩阵之后同会话重测 4K Q32 读掉到 20973 IOPS / 0.139 ms，重建盘（`rm target=0` + `mem size=1024`）后恢复 31180 IOPS / 0.104 ms。同期 `AKPROBE path` 的 `call_driver_us` 从 13.00 涨到 27.53。这是相关性，不是归因：该字段是全会话累计均值，要条目 1 第四步的窗口化拆分才能定位。**（2026-10-17 补：拆分结果是结算 36～48 µs/笔、登记 0.6～0.79 µs/笔，见 §3 条目 1 第四步；同日另一次掉到 13～15k 属整机层面的窗口问题、与代码无关，见 §7。）**
+- 四个完成校验计数全 0，今天 `disk` Event 11 为 0。条件、完整数字和原始数据见 [`docs/progress/2026-10-17.md`](../progress/2026-10-17.md) 与 `Z:\share\perf-20261017\check-item3.txt`。
+
 ## 3. 工作内容
 
 1. 压每笔读的固定开销。ep2 把 work item 跳转和 `System` worker 线程上那次同步代理从每笔读的路径上去掉了（§2.2 的表），`SubmitQueueTicks` / `IrpPrepTicks` 现在恒为 0。剩下的账按实测：
@@ -113,11 +140,15 @@ ep2 探针实测（覆盖 114.8 万笔读，4K 与 1M 混合；数字在 session
    - 应用侧读 worker 有约 92% 的时间在等（§2.2），上限已经不在应用线程上，在每笔一次的这两个数上。
    - 第二步（已完成）：投槽和 ack 合成一条合并命令，一笔读一次应用↔内核往返，过程见 [`docs/progress/2026-10-16.md`](../progress/2026-10-16.md)。
    - 第三步（已完成）：直接控制端点，`SubmitRoutine` 调在提交者栈上，删掉 work item 和 `IoAllocateIrp`。两版驱动的身份与 A/B 见 §2。
-   - 第四步（下一步，测量）：(a) 配槽来源计数器（合并命令内配槽 / 读 SRB 到达时配槽）、(b) 结算与登记的拆分计时，重编 `YumeDiskSCSI` 后从 `AKPROBE path raw=` 读。**更正**：这里原本写的是复用恒为 0 的 `SubmitQueueTicks` / `IrpPrepTicks`，但这两个字段连同 `Samples` / `CallDriverTicks` / `CompletionTicks` 都被 KMDF 的 `ControlPublishPathProbe`（`YumeDiskKMDF/control/ioctl.c:179`）覆盖，微端口只能写自己那四个（`AckApplyTicks` / `AckApplySamples` / `PairTicks` / `PairSamples`）——而那四个在 §3 条目 4 的诊断构建里已经被八个失败原因计数器占满。所以两者分两次构建：先做条目 4 的判别，再做本条的配槽来源与拆分计时。两次都不需要重编 `rust-cli`。条目 4 已完成并把那批计数器撤掉，那四个字段现在空着，**本步不再受阻**。
-   - 第五步（下一步，结构）：把「一笔读一次完成回调 + 一次提交往返」摊到一批上。§4.3 的设计（每读 worker 一个挂起的 `WAIT_READ`，输出缓冲就是它的读事件数组；ack 走一条同步批量 `READ_ACK_BATCH`）在 ep2 之后比合并命令那一轮更适合：没有 work item 要拆，挂起的控制请求也不再挂住任何线程，批量大小只受正文长度封顶。预期收益是把 37.30 µs 和 45.14 µs 这两个按笔付的数除以批大小（默认 8）。
-   做完 4K 随机读的每笔固定成本目标是 100 µs 量级，即 4 vCPU 下约 40000 IOPS；达不到就按实测回改。
-2. 缩短 `RwLock<DiskRuntime>` 的独占持有时间，让数据面读写不再和媒体提交在同一把锁上互等。候选做法是把 `media.instance` 从 `DiskRuntime` 的同一把锁里拆出去，让媒体读只和媒体写互等。
-3. 判断 `YumeDiskSCSI` 与系统内存盘 `Y:` 的剩余差距来自哪里。同尺寸对照现在是 4K 随机读 Q32T1 22733 对 181232 IOPS（8.0 倍）、Q1T1 8327 对 40599（4.9 倍）、1M 顺序读 Q1T1 2956 对 6744 MiB/s（2.3 倍）、Q8T1 6783 对 7943（1.17 倍）。4K 的差距是每笔一次提交往返（45.14 µs）加一次完成回投（37.99 µs）的固定成本，1M 的差距里还有拷贝次数（§2.1 的两笔对 `Y:` 的一笔）。`Y:` 的数字是更早一轮的，要重测：把 `X:` 和 `Y:` 放进同一轮、同一个开机周期量一次。（条目 4 已完成，不再和它合并取证。）
+   - 第四步（**已完成**，2026-10-17）：(a) 配槽来源计数器（合并命令内配槽 / 读 SRB 到达时配槽）、(b) 结算与登记的拆分计时，重编 `YumeDiskSCSI` 后从 `AKPROBE path` 的 `pair_reg=` / `pair_srb=` 读。**更正**：这里原本写的是复用恒为 0 的 `SubmitQueueTicks` / `IrpPrepTicks`，但这两个字段连同 `Samples` / `CallDriverTicks` / `CompletionTicks` 都被 KMDF 的 `ControlPublishPathProbe`（`YumeDiskKMDF/control/ioctl.c:179`）覆盖，微端口只能写自己那四个（`AckApplyTicks` / `AckApplySamples` / `PairTicks` / `PairSamples`）——而那四个在 §3 条目 4 的诊断构建里已经被八个失败原因计数器占满。所以两者分两次构建。条目 4 已完成并把那批计数器撤掉，那四个字段现在空着。实测（健康窗口，1.1.4 构建，4K 随机读 Q32T1 30630.72 IOPS）：`pair_reg=2835`（0.51%）对 `pair_srb=552465`（99.49%），合计等于 12 个 worker 的 `served` 之和；带拆分计时的中间构建在另一窗口读到 `pair_reg=15` / `pair_srb=867676`（0.002% / 99.998%）、`settle_us=48.19` / `register_us=0.60`。**结论：配槽几乎全部发生在读 SRB 到达那一刻，合并命令里那次顺手配槽只在 0.5% 以内的情况才找到已经在等的读；登记 0.6～0.79 µs/笔很便宜，结算 36～48 µs/笔（受干扰窗口，按 2.06 倍折算健康窗口约 18～23 µs）是每笔读的主要内核成本，且其中包含 12 个 worker 争 `ReadQueueLock` 的排队。** 拆分计时读完即撤，现行构建只留两个来源计数器，`raw=` 后两项无人写。实现与两个窗口的原始数据见 [`docs/progress/2026-10-17.md`](../progress/2026-10-17.md)。同窗口复测表明 2026-10-17 11:28–11:50 那段「13～15k」是整机层面掉速（原基线二进制和 `C:` 同样掉、`Y:` 正常、无改动自行恢复），与代码无关，细节见 §7。
+   - 第五步（**部分完成**，2026-10-17）：把「一笔读一次完成回调 + 一次提交往返」摊到一批上。实际落地的是**一条**合并命令 `YumeDiskCommandReadBatch`(32)：正文 `{AckCount, SlotCount}` + `AckCount` 条 ack，驱动在同一次调用里先结算上一批、再挂本批的槽，一次提交一次完成（§4.3 已按实际实现改写）。批大小 `N = ceil(QueueDepth / ReadWorkerCount)`，收缩由冲刷命令带回的 `EventCount` 驱动、增长由驱动回报的 `PendingReadCount` 驱动。
+     - **Q32T1 判据满足**：depth=32/workers=4，100627.72 IOPS / 393.08 MiB/s / 0.195 ms（3 次中位，另两次 101023.42、95117.14），是 40000 目标的 2.5 倍、1.1.4 基线 22733 的 4.4 倍。探针 `avgbatch=7.95 maxbatch=8`、`call_driver_us=66.01`、`completion_us=24.06`、`pair_reg=12709` 对 `pair_srb=4473261`，四个拒绝/重复计数全 0。按批 8 摊，提交往返 66.01/8 ≈ 8.3 µs/笔、完成回投 24.06/8 ≈ 3.0 µs/笔。
+     - **Q1T1 判据不满足**：depth=1/workers=1 为 6324.05 IOPS（0.133/0.223/0.157 ms，中位 0.157），默认 96/12 为 5325.54（5 次 0.183～0.190 ms），96/1 为 6045.97，对照 1.1.4 的 8326.59 / 0.119 ms。同窗口 `Y:` 只有历史值的 0.67～0.73（4K Q1 28230.44 对 38535.0、Q32 124677.04 对 185395.3），按 0.73 折算后仍在 7295～8663 的边缘，默认配置偏低。
+     - **1M 顺序读回退**：Q1T1 1494.61 MiB/s / 0.666 ms、Q8T1 4019.97 / 1.846 ms，对照 1.1.4 的 2844.54～2956.40 / 6580.89～6783.44；按 `Y:` 的 0.67～0.69 折算后仍低 10%～25%。1M 每批的应用侧成本实测 `issue_us` 444 µs、`drain_us` 345 µs（批 1.56 笔），这段时间设备没有槽可用。
+     - **结论与结构原因**：摊销在 Q32 上兑现，但 Q1T1 与 1M 判据没兑现，不硬凑。原因是「一套上下文只有一个挂起批」把「已投出的槽数」钉死成「实际并发」：批完成时槽随 owner 一起消失，应用要跑完拷贝和下一次提交才补回来，这段串行时间里有效队列深度下降；旋转填批又要求批大小收敛到 `并发 / (worker 数 × 上下文数)`，缩批之后槽池必然等于并发，没有余量。Q1 下批退化为 1，提交往返重新回到关键路径。第六步是补槽池余量（见下），本轮不实施。完整矩阵、两次蓝屏的根因与修复、完整性结果见 [`docs/progress/2026-10-17.md`](../progress/2026-10-17.md)。
+   - 第六步（下一步，结构）：**给每个读 worker 保留多于一份的挂起批**。现在一个 worker 只有一个 `AK_READ_BATCH_CONTEXT`，批完成前不能再投；改成每 worker 两份上下文（一份在收事件、一份在槽池里当余量），启动时两份都投出去，完成一份就结算并立刻补投。目的只有一个：让「已投出的槽数」大于「实际并发」，这样批完成到下一次提交之间的应用侧拷贝/提交不再压缩设备侧有效深度。同时把填批策略从均匀轮转改成先填表头批（FIFO）——均匀轮转在总槽数大于并发时会让所有批都半满、只能靠冲刷完成；FIFO 保证表头批先满先完成，其余批只作槽池余量。验收点：Q1T1 ≥ 8326.59、1M Q1/Q8 回到 1.1.4 的 2844/6580 MiB/s 量级，同时 Q32T1 不低于本轮的 100k。改完仍按 §7 的完整性清单走一遍。
+2. 缩短 `RwLock<DiskRuntime>` 的独占持有时间，让数据面读写不再和媒体提交在同一把锁上互等。候选做法是把 `media.instance` 从 `DiskRuntime` 的同一把锁里拆出去，让媒体读只和媒体写互等。动因（2026-10-17）：写吞吐完全不随队列深度上升——4K Q8 → Q32 为 12385 → 12818 IOPS，1M Q8 → Q32 为 1892 → 1944 IOPS 而延迟 4.166 → 16.392 ms（§2.3），符合一个单线程串行段；1M 的 514 µs/笔约等于 1 MiB 以 2 GiB/s 单线程拷贝。先按条目 1 第四步的窗口化计时确认串行段在 `commit_disk_runtime_staging` 的写锁内，再拆锁。
+3. 判断 `YumeDiskSCSI` 与系统内存盘 `Y:` 的剩余差距来自哪里（**已完成**，2026-10-17）。同一次开机内 12 组同尺寸对照见 §2.3：4K 随机读 Q32T1 30799.5 对 185395.3 IOPS（6.0 倍）、Q1T1 7245.7 对 38535.0（5.3 倍）、1M 顺序读 Q1T1 2632.4 对 6058.8 MiB/s（2.3 倍）、Q8T1 6558.7 对 7222.6（1.1 倍）；写组差距更大，4K 随机写 Q32T1 12817.6 对 151704.0（11.8 倍）、1M 顺序写 Q8T1 1892.2 对 7972.9（4.2 倍）。读的差距是每笔一次提交往返加一次完成回投的固定成本（平台 32.5 µs/笔，应用侧 42 µs CPU/笔），1M 读剩下的差距是应用侧两次拷贝（668 µs/MiB）；写的差距来自完全不随队列深度上升的单线程串行段（§3 条目 2）。
 4. 定位 ep2 臂上 4K 随机读的 SRB 错误完成（**已完成**，根因是 `DiskHandleScsiCdb` 在入队之后才标 PENDING，见本条末的结论）。2026-10-16 的事件日志里 `disk` 提供程序 Event 11（控制器错误）共 2430 条：ep2 两次臂 2429 条、base 臂 1 条。ep2 的 6 组 4K 随机读每次都出现，1M 顺序组基本为零。抽样解码 12 条的 CDB 全是 `28 00 <LBA> 00 00 08 00`（READ(10)，8 块 = 4096 字节），LBA 随机且都在 DiskSpd 那个 256 MiB 文件范围内；按 IOPS 折算约 0.05%～0.23% 的 SRB 被以错误状态完成，存储栈重试后成功，所以 DiskSpd 的 `total:` 行看不出来（延迟尾部 3-nines 1.85 ms、max 24 ms 量级）。整窗口 0 条 Event 129（总线复位）、0 条 Event 153（LBA 0 重试）。当时的假设是驱动侧只有 `DiskApplyReadAck`（`queue/read/read.c:403`，`DataLength` 或 `KernelVa` 与应用侧 ack 不符）和 `DiskQueueReadSrb` 末尾的分段校验（`blockOffset != BlockCount`）两条路能把错误交给 SRB，做法是把 §3 条目 1 第四步要复用的那两个字段记成失败原因和当时的入参，重编 `YumeDiskSCSI` 后重跑 4K 随机读。**这个假设不成立**：两处失败路径在判别构建里计数全为 0，状态 6 是 `DiskHandleExecuteScsi` 把同一笔 SRB 完成了第二次才写出来的，过程见本条末的结论。§3 条目 1 第五步的结构改动因此不再被本条挡着。
 
   **进展（2026-10-16 傍晚：先收窄候选，再上判别构建）**
@@ -261,16 +292,21 @@ ep2 探针实测（覆盖 114.8 万笔读，4K 与 1M 混合；数字在 session
 
 ack 那条路的处置：应用侧 154 µs 的派发里，绝大部分是 KMDF 在应用线程里同步代理到小型端口的那一次往返。合并命令把 ack 和投槽放进同一条命令，往返只剩一次；ep2 又把它后面那次 work item 跳转删掉，小型端口在提交者栈上先把上一笔读结算掉再挂槽，这次往返实测 45.14 µs（§2.2），深度 1 的收益见 §2 的 Q1T1。
 
-### 4.3 第五步的设计：一个挂起的 `WAIT_READ` 加一条批量同步 `READ_ACK`（§3 条目 1 第五步）
+### 4.3 第五步的设计与实际落地（§3 条目 1 第五步）
 
-第五步的落脚点不是「批处理框架」，是把按笔付的两次交接（45.14 µs 的提交往返、37.99 µs 的配槽与完成回投）摊到一批上：
+第五步的落脚点不是「批处理框架」，是把按笔付的两次交接（45.14 µs 的提交往返、37.99 µs 的配槽与完成回投）摊到一批上。计划里写的是「一个挂起的 `WAIT_READ` + 一条同步批量 `READ_ACK_BATCH`」，实现时并成了一条命令，理由是两条命令会付两次提交往返和一次完成回投，而合并命令快就快在「结算上一批 + 挂回本批」在同一次调用里（§4.2）。实际落地：
 
-- 每个读 worker 只保留一次挂起的 `WAIT_READ`，它的输出缓冲就是这个 worker 的读事件数组（worker 的 8 个槽缓冲一次分配成连续区间，整段交给输出缓冲，读事件按槽序写进对应位置）。驱动在有读排队时一次填多个事件；深度 1 时没有排队可批，立即填 1 个，与今天同延迟。
-- ack 改成一条同步命令 `YumeDiskCommandReadAckBatch`：正文是 `{AckCount, Entry[]}`，每个 entry 是 `{EventId, IoStatus, DataLength}`，语义就是现在合并命令的语义（结算上一笔读 + 挂回槽）。一条命令带 N 个 entry，KMDF 和小型端口把现有正文循环 N 次即可，不新增状态。
-- 批粒度取读 worker 的槽数（默认 8）：一个 worker 一轮里收齐的 ack 正好是它自己的槽数。
-- 应用侧 `AkDiskDispatchPendingReadAcks` 从「逐个槽派发一次命令」改成「把本轮待 ack 的槽收成一批、一次派发」，完成处理按现有 `AkDiskHandleWriteAckBatchResult` 的形状写：单笔失败只影响那一笔，其余照常放槽。
-- 槽的寿命：一批里的槽在批命令返回时才放回。4.2 的交接在合并命令下已经收在同一个调用里，批量版按同样方式收，不引入新的窗口。
-- 预期账单变化：每笔一次的提交往返和每笔一次的完成回投变成每批一次，`CallDriverTicks` 与 `CompletionTicks` 的两个按笔均值除以批大小（默认 8）就是这两项的新量级；挂起的控制请求从「每个预投槽一个」变成「每个读 worker 一个」（8 × 12 个槽请求变 12 个 + 写侧预投），并且不再有线程在小型端口的调用里等待。收益能不能兑现按 Q1T1（深度 1 时无排队可批，退化为今天的延迟）和 Q32T1 两个点一起量。
+- 命令 `YumeDiskCommandReadBatch`(32)。正文 `{AckCount, SlotCount}` + `AckCount` 条 `YUMEDISK_READ_BATCH_ACK {EventId, PayloadOffset, IoStatus, DataLength}`；输出缓冲固定为 `[RESULT(16)][SlotCount × EVENT(32)][载荷区]`，事件 `i` 写在 `RESULT` 之后第 `i` 个事件位，应用侧的槽下标与事件下标一一对应。
+- 驱动先结算上一批的 ack（把 `KernelVa + PayloadOffset` 处的载荷拷进 SRB、完成 SRB），再在 `ReadQueueLock` 内把本批挂到 `PostedReadBatches` 尾部、`PostedReadSlotCount += SlotCount`，最后一次 `DiskCompleteSlot` 完成整批 owner。逐条 ack 失败只累计失败数、不影响其余条；`AckCount == 0 && SlotCount == 0` 是冲刷命令，把该 target 上所有 `NextSlot > 0` 的未满批立即完成。
+- 批大小 `N = ceil(QueueDepth / ReadWorkerCount)`，`mem`/`file` 新增 `depth=`、`workers=`（默认 96/12 不变）。`YUMEDISK_READ_BATCH_RESULT.Reserved0` 改成 `PendingReadCount`（布局仍 16 字节），驱动在批完成时报告当时还在排队、没配上槽的读数，应用只在它非零时才 `AkDiskGrowReadBatchSlots`；收缩由冲刷带回的 `EventCount` 驱动，连续三次攒不满才缩到 `max(1, EventCount)`。
+- 取消按批的 `TxId` 处理；`DiskCompleteSlot` / `DiskNotifyDirectSlot` 接收 `const YUME_SLOT_OWNER*`，批次与写槽走同一个完成出口。逐槽的 `POST_READ_SLOT`(20)、`READ_ACK_SLOT`(29)、`READ_ACK`(22) 及其三处栈一起删掉，不留两套。`YUMEDISK_COMPONENT_VERSION_BE` 升到 1.2.0。
+- 两个并发不变量是修过两次蓝屏换来的：冲刷时**逐节点**摘表（不能把表头当节点 `InsertTailList` 到临时表）；「这一格是否填满了本批」必须在 `ReadQueueLock` 内用局部 `BOOLEAN batchFull` 定案、锁外只看局部值（否则两个 worker 取同一批最后两格时会双双完成、把批释放两次）。
+
+**实测（2026-10-17 14:00–14:40，干净环境）**：4K 随机读 depth=32/workers=4 的 Q32T1 为 100627.72 IOPS / 393.08 MiB/s / 0.195 ms，`avgbatch=7.95 maxbatch=8`，`call_driver_us=66.01`（/8 ≈ 8.3 µs/笔）、`completion_us=24.06`（/8 ≈ 3.0 µs/笔），四个拒绝/重复计数全 0。摊销成立，Q32T1 判据满足。
+
+**没兑现的部分与回改**：Q1T1（depth=1 6324.05、默认 96/12 5325.54、96/1 6045.97）低于 1.1.4 的 8326.59；1M 顺序读 Q1T1 1494.61、Q8T1 4019.97 MiB/s，低于 2844.54～2956.40 / 6580.89～6783.44（同窗口 `Y:` 只有历史值的 0.67～0.73，折算后差距缩小但仍存在）。结构原因在计划里没预见到：**一个 worker 只有一个挂起批，已投出的槽数必然等于实际并发**。批一满，这些槽随 owner 完成而消失，应用要跑完 `read_bytes` 拷贝和下一次提交才补回来；这段时间设备侧有效队列深度下降。1M 每批的应用侧成本实测 `issue_us` 444 µs + `drain_us` 345 µs（批 1.56 笔），正好对上回退幅度。Q1 下批退化为 1，提交往返重新回到关键路径。旋转填批让批大小收敛到 `并发 / (worker 数 × 上下文数)`，缩批之后槽池没有余量，所以这不是调参能解决的。
+
+回改方向（§3 条目 1 第六步）：每 worker 两份挂起批上下文（一份收事件、一份当槽池余量），启动时都投出去，完成一份立刻结算并补投；填批从均匀轮转改成先填表头批（FIFO），保证表头批先满先完成、其余批只作余量。验收点：Q1T1 ≥ 8326.59、1M Q1/Q8 回到 1.1.4 量级，且 Q32T1 不低于 100k。
 
 
 
@@ -286,11 +322,12 @@ ack 那条路的处置：应用侧 154 µs 的派发里，绝大部分是 KMDF �
 - DiskSpd 只操作挂载后的文件，不直接对物理盘号下发 I/O。
 - 每次替换 `rust-cli` 都要重新初始化并格式化 `X:`，因为 denseMem 盘完全驻留内存，进程退出后内容不保留。基线和修复版都走这一步，两边条件对称。
 - 初始化、分区和格式化 `X:` 必须在管理员会话里执行（`Initialize-Disk` / `New-Partition` / `Format-Volume -Partition`）。普通会话下这三步会静默失败，磁盘停在 RAW，且不会返回可在输出里看到的中断。
-- `vm_win11` 只有 4 个 vCPU。并发测试时不要把压测进程和其他工作叠在一起跑。
+- `vm_win11` 是 8 个逻辑处理器（`Win32_ComputerSystem.NumberOfLogicalProcessors=8`，2026-10-17 核对；本节和 §1 早期写的 4 vCPU 有误，按 4 推出的「188 µs × 4 = 21277 IOPS」那条线要按 8 重算成 42554）。并发测试时不要把压测进程和其他工作叠在一起跑。
 - 本机 `cargo` 会输出 `error deleting lock file for incremental compilation session directory (os error 5)`，这是 Windows 文件锁噪声，用 `--message-format=short` 可确认源码侧零警告。
 - Q1T1 的顺序 1M 读曾经不论内存代数、不论 CPU 主频都是 60 MB/s，因为瓶颈是 15.625 ms 时钟量子，不是计算。后续遇到与该特征一致的常数，先查等待，再查拷贝。
 - 同一个 `rust-cli` 二进制跨次运行的读吞吐有约 ±12% 波动，写吞吐波动明显更小。判断读路径是否退化前，先在同一次开机内跑一次同二进制基线，不要拿上一次开机的数字对照。
 - 合并命令那一轮在深度 1 上付过一次线程跳转的代价：4K 随机读 Q1T1 比合并前慢约 13%、1M 顺序读 Q1T1 慢约 12%，队列深度 2 以上转为收益。ep2 把这次跳转删掉之后 Q1T1 是 8326.59 IOPS，高于 base 臂的 3238.70。读路径的改动都按 Q1T1（深度 1）和 Q32T1（吞吐）两个点一起量，只看其中一个会判反。
+- 批量读那一轮（2026-10-17，`READ_BATCH`）的同一个坑换了个形状：批越大 Q32 越赚（100k IOPS），但批退化为 1 时提交往返重新回到关键路径，Q1T1 只有 5325～6324；而且「已投出的槽数 = 实际并发」让 1M 读的有效深度在应用拷贝期间掉下来。**只要读路径改成「一批一次交接」，就必须同时量 Q1T1、Q32T1 和 1M Q1/Q8 三组**，并且看 `avgbatch` 确认批有没有真的攒起来；只看 Q32 会把 Q1/1M 的回退放过去。同窗口的 `Y:` 对照不能省：本轮的 `Y:` 只有历史值的 0.67～0.73，跨窗口直接比会误判成代码问题。
 - 小型端口的控制调用在目标 SRB 被完成之前不返回（`DiskHandleIoControlSrb` 对 slot 类命令返回 `SRB_STATUS_PENDING`）。ep2 之前这条等价于「每投一个槽挂住一个系统 worker 线程」，「session 持有长期 worker 批量 drain 队列」那条候选因此不可行；ep2 之后提交命令在提交者栈上直接调小型端口，没有可以配对的读时以 `STATUS_PENDING` 返回且不挂住任何线程，批量化的障碍只剩正文长度（§4.3）。
 - 换驱动用 `devtidy install|uninstall|purge --package-root <本地路径>`，不需要重启系统：提示「需要重启」只说明有进程占着设备句柄（通常是 `rust-cli`），结束那个进程再装即可当场换代码。`devtidy` 不接受 UNC 路径（`\\vmware-host\...` 会被改写成 `C:\vmware-host\...`），先把包复制到 VM 的本地路径再装。
 - 装完核对身份用服务 `ImagePath` 指向的 `C:\Windows\System32\DriverStore\FileRepository\...` 文件的 SHA-256，不要用安装包目录里的哈希。
@@ -308,7 +345,7 @@ ack 那条路的处置：应用侧 154 µs 的派发里，绝大部分是 KMDF �
 
 ### 6.2 激进更新原则和删除优先原则
 
-- 驱动侧读路径把「每笔一次合并命令加一次完成回投」替换成「每读 worker 一个挂起的 `WAIT_READ` 加一条批量同步 `READ_ACK_BATCH`」（§3 条目 1 第五步、§4.3），旧的合并命令、`POST_READ_SLOT` 挂槽和挂挂起槽的记账一起删掉，不留两套。写槽的预投路径继续走异步 slot 路径，这一轮不动。
+- 驱动侧读路径把「每笔一次合并命令加一次完成回投」替换成「每读 worker 一条挂起的 `READ_BATCH`（上一批 ack + 本批槽）」（§3 条目 1 第五步、§4.3），旧的逐槽命令 `POST_READ_SLOT` / `READ_ACK_SLOT` / `READ_ACK` 和挂挂起槽的记账一起删掉，不留两套（已完成，2026-10-17）。第六步在这个结构上只加「多余的挂起批」与 FIFO 填批，不再引入第二套传输路径。写槽的预投路径继续走异步 slot 路径，这两轮都不动。
 - 已经完成的 P0 修复（SRB 传输上限、响应循环事件驱动、`StagingStore` 提交去克隆）不保留旧行为的兼容分支和回退开关。
 - 数清每笔 1M 写的拷贝链之后再动 `stage_write_locked`：能靠改 `AppKernel` 侧写槽缓冲归属删掉的拷贝，不靠 Rust 侧再加一层缓存承接。
 
@@ -350,14 +387,22 @@ ack 那条路的处置：应用侧 154 µs 的派发里，绝大部分是 KMDF �
 
 ## 7. 测试和联调说明
 
-- 测试机：`vm_win11`（Windows 11，AMD Ryzen 7 5800H，4 vCPU，10 GiB 内存），驱动 `YumeDiskKMDF` 与 `YumeDiskSCSI` 已安装并运行。
+- 测试机：`vm_win11`（Windows 11，AMD Ryzen 7 5800H，8 个逻辑处理器，10 GiB 内存），驱动 `YumeDiskKMDF` 与 `YumeDiskSCSI` 已安装并运行。
 - 系统蓝屏或重装驱动之后重启了虚拟机：等 1 分钟让 MCP 自启恢复（8013 普通权限走 HKCU `Run`，8014 管理员权限走登录计划任务）。恢复了就继续手上的工作；1 分钟还没恢复就停下来等手动恢复，不要持续重试。虚拟机是自动登录的，登录会话由系统自己建立，不需要在控制台人工登录。
 - 运行壳：桌面 `rust-cli`，用 `mem size=1024` 建 denseMem 盘，在管理员会话里初始化并格式化 NTFS 后挂 `X:`。
 - 压测命令：`C:\Users\0\Desktop\DiskSpd\amd64\diskspd.exe -c256M -d15 -W5 -C0 -Sh -L -t1`，顺序组用 `-b1M -si`、随机组用 `-b4K -r`，队列深度用 `-o1`、`-o8` 和 `-o32`，写组加 `-w100`。目标文件固定为 `<盘>:\ds-<tag>.dat`。
+- 批量读（1.2.0 起）要按被测队列深度建盘：`mem size=1024 depth=<Diskspd -o> workers=<n> read_split=<块大小> target=0`。4K 组用 `read_split=4096`，1M 组用 `read_split=1048576`（`read_split` 只决定初始载荷步长和驱动分片，必须与被测块大小一致）。批大小 `= ceil(depth/workers)`，所以 **depth 改了就一定得 `rm target=0` 重建盘、重新初始化/格式化、重写测试文件**；workers 取 4（4K）或 12（默认）都行，Q1 组可以额外测 `depth=1 workers=1` 与默认 `96/12` 两个点。1M 组的 `read_split` 不是 1M 时每个 SRB 会被拆成几百个事件，数字不可与其他 1M 组直接比。
+- 压测中途不要 kill diskspd：会把队列弄脏，同一会话的读吞吐掉下来且不自行恢复，只能重建盘。整轮跑完再取下一个用例。
+- 一次会话混跑久了读平台会从 30.8k 掉到 21k（§2.3），`rm target=0` + `mem size=1024` + 重新格式化恢复。判断代码回退之前先看是不是这个状态。
+- **每组测量前先跑一组 4K Q32T1 确认在量级上**（1.2.0 批量读构建约 100k，1.1.4 及更早约 30k），不在就先找原因、不记数；同一开机内顺带跑一组 `Y:` 对照，用它的漂移系数折算跨窗口比较。2026-10-17 11:28–11:50 出现过整机层面的掉速：4K Q32 读只有 13～15k，而且**原基线二进制（`AD008E25…` + `8994C0FF…` + `C46506F8…`）同样只有 14905、`C:`（VMware NVMe，不经过我们的驱动）只有 Q1 8343 / Q8 13120 / Q32 13289、1M 随机读 Q4 只有 1640.63 MiB/s**，`Y:` 仍是 170k；同期 DiskSpd 自己报的总 CPU 约 78%（健康时 32%），客机 11:28 重启、12:00 前后未做任何改动自行恢复。最可能是重启后的客机后台负载（更新扫描/Defender/索引）挤掉完成线程，未取到直接证据。**那一段的所有数字都不与 11:00 的矩阵比，也不进文档**（本轮已丢弃一批）。判断顺序：先换基线二进制复测 → 再拿 `C:` 对照 → 两者同样低就停手等环境恢复，不要去改代码。
+- 已知缺陷（2026-10-17，未修）：`rm target=<id>` 之后 `exit`，下一个 `rust-cli` 进程打开会话失败（`open session failed, status=0xC0000001, win32=259`），`pnputil /restart-device ROOT\SCSIADAPTER\0000` 之后恢复。复现条件和根因都没定位，暂不影响同一会话内的 `rm` + `mem`。
 - 每组取 DiskSpd 文本输出的 `total:` 行，**MiB/s 和 IOPS 两项都记**，与该组的主量纲无关：过去 1M 组只记 MiB/s、4K 组只记 IOPS，两个量纲不能直接比，回算要靠块大小（4 KiB 下 MiB/s = IOPS ÷ 256，256 KiB 下 MiB/s = IOPS ÷ 4，1 MiB 下两者数值相等）。平均延迟和延迟标准差一并记。落盘的 `diskspd.csv` 每行给 `用例, 基线 IOPS, 基线 MiB/s, 当前 IOPS, 当前 MiB/s, 倍数`；进度文档和本 TODO 引用某一组数字时同样给两项，只留了单项的旧数字回算后标注来源。
 - 同一轮里 `X:` 和 `Y:`（系统内存盘）跑同一组参数，两个目标放同一个开机周期，不拿上一次开机的数字对照。
-- 每轮替换驱动后，用服务 `ImagePath` 指向的 `C:\Windows\System32\DriverStore\FileRepository\...` 文件核对 SHA-256（§5），再重建并格式化 `X:`，再跑测试。换驱动用 `devtidy install --package-root <VM 本地路径>`，不需要重启。
-- 驱动侧探针从 `AKPROBE path ...` 行读，测量字段与不能相减的原因见 §2.2；失败原因和配槽来源从同一行的 `raw=` 段读（§3 条目 1 第四步、条目 4）。
+- 每轮替换驱动后，用服务 `ImagePath` 指向的 `C:\Windows\System32\DriverStore\FileRepository\...` 文件核对 SHA-256（§5），再重建并格式化 `X:`，再跑测试。不需要重启：设备管理器要是提示重启，说明还有进程占着设备句柄，先结束它（MCP 自己占用的话用 `terminal_*` 关掉那个会话里跑的程序，不要杀 runner）。
+- `devtidy install --package-root <路径>` 只把包装进 DriverStore、**不重绑设备**（报 `device_kept`，服务 `ImagePath` 仍指旧目录）。要真正切到新包用 `pnputil /add-driver <inf> /install`（SCSI、KMDF 各一次，管理员会话），它会给出新的 `oemNN.inf` 并报 `installed on device`。该版本没有 `/update-driver`。要回退到更旧的包得先 `pnputil /delete-driver <oemNN.inf> /uninstall /force` 把较新的包删掉，设备才会落回旧包。
+- 内核驱动服务不能用 `Get-CimInstance Win32_Service` 查（会查不到），读 `HKLM:\SYSTEM\CurrentControlSet\Services\<name>\ImagePath`；`ImagePath` 形如 `\SystemRoot\System32\DriverStore\...`，核对哈希前把 `\SystemRoot\` 换成 `C:\Windows\`。
+- 压测文件要用 DiskSpd 自己写（`-c256M -w100 -d4 -Sh`）或真实的非零内容。`fsutil file createnew` 建出来的文件 valid data length 为 0，NTFS 直接把 4K 读按零填充完成、根本不落到盘上——实测同一组参数会给出 391581 IOPS / 0.002 ms 的假数字。
+- 驱动侧探针从 `AKPROBE path ...` 行读，测量字段与不能相减的原因见 §2.2；失败原因和配槽来源从同一行的 `raw=` 段读（§3 条目 1 第四步、条目 4）。批量读的批有没有真的攒起来看每个读 worker 的 `AKPROBE read ...` 行：`slots=`（该 worker 的批容量）、`batches=`、`avgbatch=`、`maxbatch=`；批退化时 `avgbatch` 会贴近 1，此时 Q32 再高也不说明批在起作用。`rt_avg_us` 含槽空等时间，Q1 下会被拉长到毫秒级，不能当延迟用，延迟以 DiskSpd 的 `total:` 行为准。
 - 事件日志用 `Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='disk'}` 取。Event 11 的 CDB 在 `[xml]$e.ToXml()` 的 `<EventData><Binary>` 里解（`$e.Binary` 是空的），`28 00 <LBA> 00 00 08 00` 是 4 KiB 的 READ(10)。
 - `AppKernel` 由 `windows/BackendRust/build.rs` 通过 `cc` 编进 `rust-cli`，所以它的改动和 Rust 侧改动一起构建、一起替换；需要单独归因时，临时回退其中一个改动，分别构建两个二进制，在同一次开机内各跑一遍。
 - 构建 `rust-cli` 要在 MSVC 环境里跑，否则 `cc` 起的 `cl.exe` 找不到 `windows.h`（报 `C1083`）：先 `call "C:\opt\MicrosoftVisualStudio\2026\Community\VC\Auxiliary\Build\vcvars64.bat"`，再 `cargo build --release`（在 `windows/rust-cli` 下），产物 `windows/rust-cli/target/release/rust-cli.exe`，VM 上的位置是 `C:\Users\0\Desktop\rust-cli.exe`。

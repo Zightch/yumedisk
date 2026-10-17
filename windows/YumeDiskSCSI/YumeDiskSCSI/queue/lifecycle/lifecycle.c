@@ -12,7 +12,7 @@ DiskResetQueueTargetState(
     _Inout_ PYUME_DISK Disk
 )
 {
-    InitializeListHead(&Disk->Queue.PostedReadSlots);
+    InitializeListHead(&Disk->Queue.PostedReadBatches);
     InitializeListHead(&Disk->Queue.PendingReads);
     InitializeListHead(&Disk->Queue.PostedWriteSlots);
     InitializeListHead(&Disk->Queue.PendingWrites);
@@ -45,7 +45,7 @@ DiskCompleteTargetPendingInternal(
     PDEVICE_CONTEXT extension;
     PYUME_DISK disk;
     LIST_ENTRY readRequests;
-    LIST_ENTRY readSlots;
+    LIST_ENTRY readBatches;
     LIST_ENTRY writeRequests;
     LIST_ENTRY writeSlots;
     KIRQL oldIrql;
@@ -57,7 +57,7 @@ DiskCompleteTargetPendingInternal(
 
     disk = &extension->Disk[TargetId];
     InitializeListHead(&readRequests);
-    InitializeListHead(&readSlots);
+    InitializeListHead(&readBatches);
     InitializeListHead(&writeRequests);
     InitializeListHead(&writeSlots);
 
@@ -68,11 +68,11 @@ DiskCompleteTargetPendingInternal(
         readRequests.Flink->Blink = &readRequests;
         InitializeListHead(&disk->Queue.PendingReads);
     }
-    if (!IsListEmpty(&disk->Queue.PostedReadSlots)) {
-        readSlots = disk->Queue.PostedReadSlots;
-        readSlots.Blink->Flink = &readSlots;
-        readSlots.Flink->Blink = &readSlots;
-        InitializeListHead(&disk->Queue.PostedReadSlots);
+    if (!IsListEmpty(&disk->Queue.PostedReadBatches)) {
+        readBatches = disk->Queue.PostedReadBatches;
+        readBatches.Blink->Flink = &readBatches;
+        readBatches.Flink->Blink = &readBatches;
+        InitializeListHead(&disk->Queue.PostedReadBatches);
     }
     disk->Queue.PendingReadCount = 0;
     disk->Queue.PendingReadIssuedCount = 0;
@@ -104,12 +104,15 @@ DiskCompleteTargetPendingInternal(
         DiskCompleteReadRequest(DeviceExtension, request, IoStatus);
     }
 
-    while (!IsListEmpty(&readSlots)) {
-        PYUME_POSTED_SLOT slot;
+    while (!IsListEmpty(&readBatches)) {
+        PYUME_READ_BATCH batch;
 
-        slot = CONTAINING_RECORD(RemoveHeadList(&readSlots), YUME_POSTED_SLOT, Link);
-        DiskCompleteSlot(DeviceExtension, slot, IoStatus);
-        DiskFree(slot);
+        batch = CONTAINING_RECORD(RemoveHeadList(&readBatches), YUME_READ_BATCH, Link);
+        ((PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)batch->ResultVa)->EventCount =
+            batch->NextSlot;
+        ((PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)batch->ResultVa)->PendingReadCount = 0;
+        DiskCompleteSlot(DeviceExtension, &batch->Owner, IoStatus);
+        DiskFree(batch);
     }
 
     while (!IsListEmpty(&writeRequests)) {
@@ -124,7 +127,7 @@ DiskCompleteTargetPendingInternal(
         PYUME_POSTED_SLOT slot;
 
         slot = CONTAINING_RECORD(RemoveHeadList(&writeSlots), YUME_POSTED_SLOT, Link);
-        DiskCompleteSlot(DeviceExtension, slot, IoStatus);
+        DiskCompleteSlot(DeviceExtension, &slot->Owner, IoStatus);
         DiskFree(slot);
     }
 

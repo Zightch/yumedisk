@@ -67,22 +67,6 @@ DiskQueueWriteSrb(
 );
 
 NTSTATUS
-DiskRegisterReadSlot(
-    _In_ PVOID DeviceExtension,
-    _In_ const YUME_SLOT_OWNER* Owner,
-    _In_ const YUMEDISK_SLOT_DESCRIPTOR* SlotDescriptor,
-    _In_ UINT64 SessionId,
-    _In_ UINT32 HeaderTargetId
-);
-
-NTSTATUS
-DiskHandleReadAckSlotIoctl(
-    _In_ PVOID DeviceExtension,
-    _In_ const YUME_SLOT_OWNER* Owner,
-    _Inout_ PYUMEDISK_MESSAGE Message
-);
-
-NTSTATUS
 DiskHandleSubmitSlotIoctl(
     _In_ PVOID DeviceExtension,
     _In_ const YUME_SLOT_OWNER* Owner,
@@ -93,12 +77,6 @@ NTSTATUS
 DiskHandleSubmitEventSlotIoctl(
     _In_ PVOID DeviceExtension,
     _In_ const YUME_SLOT_OWNER* Owner,
-    _Inout_ PYUMEDISK_MESSAGE Message
-);
-
-NTSTATUS
-DiskHandleReadAckIoctl(
-    _In_ PVOID DeviceExtension,
     _Inout_ PYUMEDISK_MESSAGE Message
 );
 

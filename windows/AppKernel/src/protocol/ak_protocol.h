@@ -34,11 +34,26 @@ AK_STATUS AkProtocolMessageReset(
 ULONG AkProtocolWriteAckBatchPayloadSize(
     UINT32 range_count);
 
-AK_STATUS AkProtocolPreparePostReadSlot(
+/* One read batch: the acks of the previous batch and the slots of the next one
+   in a single request body. acks == NULL is allowed only when ack_count == 0.
+   ack_count == 0 && slot_count == 0 is a flush of every partially filled batch
+   of the target. */
+AK_STATUS AkProtocolPrepareReadBatch(
     AK_PROTOCOL_MESSAGE_BUFFER* request,
     UINT64 session_id,
     UINT32 target_id,
-    UINT64 tx_id);
+    UINT64 tx_id,
+    const YUMEDISK_READ_BATCH_ACK* acks,
+    UINT32 ack_count,
+    UINT32 slot_count);
+
+/* Complete every partially filled read batch of the target. Synchronous: the
+   caller's own pending batch (if any) is completed by the miniport as part of
+   the flush, so this call returns before that request's event is signalled. */
+AK_STATUS AkProtocolFlushReadBatches(
+    HANDLE file,
+    UINT64 session_id,
+    UINT32 target_id);
 
 AK_STATUS AkProtocolPreparePostWriteSlot(
     AK_PROTOCOL_MESSAGE_BUFFER* request,
@@ -51,19 +66,6 @@ AK_STATUS AkProtocolPreparePostEventSlot(
     UINT64 session_id,
     UINT32 target_id,
     UINT64 tx_id);
-
-AK_STATUS AkProtocolPrepareReadAck(
-    AK_PROTOCOL_MESSAGE_BUFFER* request,
-    UINT64 session_id,
-    UINT32 target_id,
-    const YUMEDISK_READ_ACK* ack);
-
-AK_STATUS AkProtocolPrepareReadAckSlot(
-    AK_PROTOCOL_MESSAGE_BUFFER* request,
-    UINT64 session_id,
-    UINT32 target_id,
-    UINT64 tx_id,
-    const YUMEDISK_READ_ACK* ack);
 
 AK_STATUS AkProtocolPrepareWriteAckBatch(
     AK_PROTOCOL_MESSAGE_BUFFER* request,

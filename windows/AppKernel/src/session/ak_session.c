@@ -491,6 +491,13 @@ void AkSessionClose(AK_SESSION* session)
     }
 
     AkSessionSnapshotTransport(session, &snapshot);
+    AkSessionLog(
+        session,
+        1,
+        "AkClose: transport=%d session=%llu handle=%d",
+        (int)snapshot.TransportReady,
+        (unsigned long long)snapshot.SessionId,
+        (snapshot.ControlFile != NULL && snapshot.ControlFile != INVALID_HANDLE_VALUE) ? 1 : 0);
     if (snapshot.TransportReady && (snapshot.SessionId != 0ull) &&
         (snapshot.ControlFile != NULL) && (snapshot.ControlFile != INVALID_HANDLE_VALUE)) {
         status = AkProtocolRemoveAllDisks(
@@ -505,6 +512,8 @@ void AkSessionClose(AK_SESSION* session)
                 "AkClose: close session command failed session=%llu status=0x%08lX",
                 (unsigned long long)snapshot.SessionId,
                 (unsigned long)status);
+        } else {
+            AkSessionLog(session, 1, "AkClose: close session command sent");
         }
     }
 

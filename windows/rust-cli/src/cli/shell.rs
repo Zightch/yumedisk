@@ -22,9 +22,9 @@ const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [te
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str = "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnect=<true|false>]";
 const CREATE_MEMORY_TARGET_USAGE: &str =
-    "mem requires size=<mib>|smid=<id> [ro=<true|false>] [read_split=<bytes>] [target=<id>]";
+    "mem requires size=<mib>|smid=<id> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
 const CREATE_FILE_TARGET_USAGE: &str =
-    "file requires <path> [ro=<true|false>] [read_split=<bytes>] [target=<id>]";
+    "file requires <path> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
 
 enum LoopControl {
     Continue,
@@ -326,6 +326,8 @@ struct AuthCommand<'a> {
 struct CreateDiskOptions {
     read_only: bool,
     read_split_bytes: u32,
+    queue_depth: Option<u32>,
+    read_worker_count: Option<u16>,
     target_id: Option<u32>,
 }
 
@@ -674,11 +676,11 @@ pub fn print_runtime_help() {
     println!("  nc [compress=<true|false>]");
     println!("                                     show or update network runtime config");
     println!("  sm <size-mib>                      create one shared memory area");
-    println!("  mem size=<mib> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
+    println!("  mem size=<mib> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]");
     println!("                                     create one denseMem disk");
-    println!("  mem smid=<id> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
+    println!("  mem smid=<id> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]");
     println!("                                     create one disk from shared memory");
-    println!("  file <path> [ro=<true|false>] [read_split=<bytes>] [target=<id>]");
+    println!("  file <path> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]");
     println!("                                     create one disk from an existing raw file");
     println!("  rm target=<id>                     remove one disk target");
     println!("  rm target=all                      remove all disk targets");
@@ -773,6 +775,8 @@ fn parse_create_memory_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskRequ
         source,
         read_only: options.read_only,
         read_split_bytes: options.read_split_bytes,
+        queue_depth: options.queue_depth,
+        read_worker_count: options.read_worker_count,
         target_id: options.target_id,
     })
 }
@@ -787,6 +791,8 @@ fn parse_create_file_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskReques
         source: CreateLocalDiskSource::FilePath(path.to_string()),
         read_only: options.read_only,
         read_split_bytes: options.read_split_bytes,
+        queue_depth: options.queue_depth,
+        read_worker_count: options.read_worker_count,
         target_id: options.target_id,
     })
 }
@@ -794,9 +800,13 @@ fn parse_create_file_disk_args(args: &[&str]) -> AppResult<CreateLocalDiskReques
 fn parse_create_disk_options(args: &[&str], usage: &str) -> AppResult<CreateDiskOptions> {
     let mut read_only = false;
     let mut read_split_bytes = 0u32;
+    let mut queue_depth = None;
+    let mut read_worker_count = None;
     let mut target_id = None;
     let mut read_only_seen = false;
     let mut read_split_seen = false;
+    let mut depth_seen = false;
+    let mut workers_seen = false;
     let mut target_seen = false;
 
     for token in args {
@@ -816,6 +826,28 @@ fn parse_create_disk_options(args: &[&str], usage: &str) -> AppResult<CreateDisk
                 read_split_bytes = parse_u32_value(value, "read_split")?;
                 read_split_seen = true;
             }
+            "depth" => {
+                if depth_seen {
+                    return Err("duplicate depth".to_string());
+                }
+                let depth = parse_u32_value(value, "depth")?;
+                if depth == 0 {
+                    return Err("depth must be >= 1".to_string());
+                }
+                queue_depth = Some(depth);
+                depth_seen = true;
+            }
+            "workers" => {
+                if workers_seen {
+                    return Err("duplicate workers".to_string());
+                }
+                let workers = parse_u32_value(value, "workers")?;
+                if workers == 0 || workers > u32::from(u16::MAX) {
+                    return Err("workers must be in 1..=65535".to_string());
+                }
+                read_worker_count = Some(workers as u16);
+                workers_seen = true;
+            }
             "target" => {
                 if target_seen {
                     return Err("duplicate target".to_string());
@@ -830,6 +862,8 @@ fn parse_create_disk_options(args: &[&str], usage: &str) -> AppResult<CreateDisk
     Ok(CreateDiskOptions {
         read_only,
         read_split_bytes,
+        queue_depth,
+        read_worker_count,
         target_id,
     })
 }

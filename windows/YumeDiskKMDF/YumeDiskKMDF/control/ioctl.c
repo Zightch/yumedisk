@@ -380,40 +380,79 @@ ControlValidateCancelSlotPayload(
     return STATUS_SUCCESS;
 }
 
+/* A read batch is the only read slot command: the body carries the acks of the
+   previous batch and the slots of the next one. Bounds are checked here rather
+   than in the miniport so a malformed batch never reaches the direct endpoint:
+   the miniport would have to trust a buffer whose address it cannot validate
+   against anything. */
 static
-NTSTATUS
-ControlProxyReadAck(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ UINT64 SessionId,
-    _In_ const YUMEDISK_HEADER* Header,
-    _Inout_ PYUMEDISK_READ_ACK ReadAck,
-    _In_opt_ PUCHAR DirectBuffer
+ULONG
+ControlReadBatchEventBase(
+    _In_ const YUMEDISK_READ_BATCH* Batch
 )
 {
-    UCHAR buffer[YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_READ_ACK)];
-    PYUMEDISK_MESSAGE message;
-    PYUMEDISK_READ_ACK proxyAck;
-    ULONG bytesReturned;
-
-    RtlZeroMemory(buffer, sizeof(buffer));
-    message = (PYUMEDISK_MESSAGE)buffer;
-    message->Header.Size = sizeof(buffer);
-    message->Header.Command = YumeDiskCommandReadAck;
-    message->Header.SessionId = SessionId;
-    message->Header.TargetId = Header->TargetId;
-    message->Header.Flags = Header->Flags;
-    message->Header.PayloadLength = sizeof(YUMEDISK_READ_ACK);
-
-    proxyAck = (PYUMEDISK_READ_ACK)message->Payload;
-    *proxyAck = *ReadAck;
-    proxyAck->KernelVa = (UINT64)(ULONG_PTR)DirectBuffer;
-
-    return ControlProxyCommand(Context, buffer, sizeof(buffer), sizeof(buffer), &bytesReturned);
+    return YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
+        (Batch->SlotCount * (ULONG)sizeof(YUMEDISK_READ_SLOT_EVENT));
 }
 
 static
 NTSTATUS
-ControlHandlePostReadSlot(
+ControlValidateReadBatchPayload(
+    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
+    _In_ size_t OutputBufferLength
+)
+{
+    PYUMEDISK_READ_BATCH batch;
+    PYUMEDISK_READ_BATCH_ACK acks;
+    ULONG eventBase;
+    ULONG index;
+
+    if (InputMessage->Message->Header.PayloadLength < (ULONG)YUMEDISK_READ_BATCH_BASE_SIZE ||
+        InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    batch = (PYUMEDISK_READ_BATCH)InputMessage->Message->Payload;
+    if (batch->AckCount > YUMEDISK_READ_BATCH_MAX_ACKS ||
+        batch->SlotCount > YUMEDISK_READ_BATCH_MAX_SLOTS ||
+        InputMessage->Message->Header.PayloadLength !=
+            (ULONG)YUMEDISK_READ_BATCH_SIZE(batch->AckCount) ||
+        batch->KernelVa != 0ull ||
+        batch->Capacity != 0u ||
+        (batch->SlotCount != 0 && InputMessage->Message->Header.TxId == 0)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    eventBase = ControlReadBatchEventBase(batch);
+    if (OutputBufferLength < eventBase) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    acks = (PYUMEDISK_READ_BATCH_ACK)(batch + 1);
+    for (index = 0; index < batch->AckCount; ++index) {
+        if (acks[index].EventId == 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        if (acks[index].DataLength == 0) {
+            continue;
+        }
+
+        /* The payload area starts after the event array and must stay inside
+           the output buffer. Subtraction form: the sum cannot wrap. */
+        if (acks[index].PayloadOffset < eventBase ||
+            acks[index].PayloadOffset > OutputBufferLength ||
+            acks[index].DataLength > OutputBufferLength - acks[index].PayloadOffset) {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+ControlHandleReadBatch(
     _In_ PCTRL_FILE_CONTEXT Context,
     _In_ WDFREQUEST Request,
     _In_ const CTRL_INPUT_MESSAGE* InputMessage,
@@ -424,79 +463,22 @@ ControlHandlePostReadSlot(
     NTSTATUS status;
     PUCHAR outputBuffer;
     size_t outputSize;
+    PYUMEDISK_READ_BATCH batch;
 
-    if (InputMessage->Message->Header.PayloadLength != 0 ||
-        InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
+    batch = (PYUMEDISK_READ_BATCH)InputMessage->Message->Payload;
     outputBuffer = NULL;
     outputSize = 0;
     status = ControlGetOutputBuffer(
         Request,
         OutputBufferLength,
-        sizeof(YUMEDISK_READ_SLOT_EVENT),
+        ControlReadBatchEventBase(batch),
         &outputBuffer,
         &outputSize);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    return ControlProxySubmitSlotAsync(
-        Context,
-        Request,
-        SessionId,
-        InputMessage->Message->Header.TxId,
-        InputMessage->Message->Header.TargetId,
-        YumeDiskSlotTypeRead,
-        outputBuffer,
-        outputSize);
-}
-
-/* Merged ack + re-post: settle the previous read through this same request,
-   then queue the slot again. The ack payload lives in the payload area of the
-   output buffer and the miniport copies it from PayloadVa. */
-static
-NTSTATUS
-ControlHandleReadAckSlot(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ WDFREQUEST Request,
-    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
-    _In_ size_t OutputBufferLength,
-    _In_ UINT64 SessionId
-)
-{
-    NTSTATUS status;
-    PUCHAR outputBuffer;
-    size_t outputSize;
-    const YUMEDISK_READ_ACK_SLOT* inputAckSlot;
-
-    if (InputMessage->Message->Header.PayloadLength != sizeof(YUMEDISK_READ_ACK_SLOT) ||
-        InputMessage->Message->Header.TxId == 0 ||
-        InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    inputAckSlot = (const YUMEDISK_READ_ACK_SLOT*)InputMessage->Message->Payload;
-    if (inputAckSlot->EventId == 0 ||
-        inputAckSlot->Slot.KernelVa != 0 ||
-        inputAckSlot->PayloadVa != 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    outputBuffer = NULL;
-    outputSize = 0;
-    status = ControlGetOutputBuffer(
-        Request,
-        OutputBufferLength,
-        YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET + inputAckSlot->DataLength,
-        &outputBuffer,
-        &outputSize);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    return ControlProxyReadAckSlotAsync(
+    return ControlProxyReadBatchAsync(
         Context,
         Request,
         SessionId,
@@ -504,7 +486,7 @@ ControlHandleReadAckSlot(
         InputMessage->Message->Header.TargetId,
         outputBuffer,
         outputSize,
-        inputAckSlot);
+        batch);
 }
 
 static
@@ -590,63 +572,6 @@ ControlHandlePostEventSlot(
         outputSize);
 }
 
-static
-VOID
-ControlHandleReadAck(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ WDFREQUEST Request,
-    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
-    _In_ size_t OutputBufferLength,
-    _In_ UINT64 SessionId
-)
-{
-    NTSTATUS status;
-    PUCHAR outputBuffer;
-    size_t outputSize;
-    PYUMEDISK_READ_ACK readAck;
-
-    if (InputMessage->Message->Header.PayloadLength != sizeof(YUMEDISK_READ_ACK)) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
-    }
-
-    readAck = (PYUMEDISK_READ_ACK)InputMessage->Message->Payload;
-    if (readAck->EventId == 0 ||
-        readAck->KernelVa != 0 ||
-        InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
-    }
-
-    outputBuffer = NULL;
-    outputSize = 0;
-    if (readAck->DataLength != 0) {
-        status = ControlGetOutputBuffer(
-            Request,
-            OutputBufferLength,
-            readAck->DataLength,
-            &outputBuffer,
-            &outputSize);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
-            return;
-        }
-
-        if (readAck->DataLength > outputSize) {
-            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
-            return;
-        }
-    }
-
-    status = ControlProxyReadAck(
-        Context,
-        SessionId,
-        &InputMessage->Message->Header,
-        readAck,
-        outputBuffer);
-    WdfRequestCompleteWithInformation(Request, status, 0);
-}
-
 VOID
 ControlEvtIoDeviceControl(
     _In_ WDFQUEUE Queue,
@@ -695,7 +620,7 @@ ControlEvtIoDeviceControl(
         return;
     }
 
-    if (command == YumeDiskCommandPostReadSlot) {
+    if (command == YumeDiskCommandReadBatch) {
         sessionContext = NULL;
         status = ControlSessionAcquireSlot(fileObject, &sessionContext, &sessionId);
         if (!NT_SUCCESS(status)) {
@@ -703,7 +628,14 @@ ControlEvtIoDeviceControl(
             return;
         }
 
-        status = ControlHandlePostReadSlot(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
+        status = ControlValidateReadBatchPayload(&inputMessage, OutputBufferLength);
+        if (!NT_SUCCESS(status)) {
+            ControlSessionReleaseSlot(sessionContext);
+            WdfRequestComplete(Request, status);
+            return;
+        }
+
+        status = ControlHandleReadBatch(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
         if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
             ControlSessionReleaseSlot(sessionContext);
             WdfRequestComplete(Request, status);
@@ -720,22 +652,6 @@ ControlEvtIoDeviceControl(
         }
 
         status = ControlHandlePostWriteSlot(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
-        if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
-            ControlSessionReleaseSlot(sessionContext);
-            WdfRequestComplete(Request, status);
-        }
-        return;
-    }
-
-    if (command == YumeDiskCommandReadAckSlot) {
-        sessionContext = NULL;
-        status = ControlSessionAcquireSlot(fileObject, &sessionContext, &sessionId);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
-            return;
-        }
-
-        status = ControlHandleReadAckSlot(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
         if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
             ControlSessionReleaseSlot(sessionContext);
             WdfRequestComplete(Request, status);
@@ -863,10 +779,6 @@ ControlEvtIoDeviceControl(
         if (!NT_SUCCESS(status)) {
             WdfRequestComplete(Request, status);
         }
-        ControlSessionRelease(sessionContext);
-        return;
-    case YumeDiskCommandReadAck:
-        ControlHandleReadAck(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
         ControlSessionRelease(sessionContext);
         return;
     default:

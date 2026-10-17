@@ -101,6 +101,9 @@
     <ClCompile Include="queue\slot\slot.c">
       <Filter>Source Files\Queue\Slot</Filter>
     </ClCompile>
+    <ClCompile Include="queue\read\batch.c">
+      <Filter>Source Files\Queue\Read</Filter>
+    </ClCompile>
     <ClCompile Include="queue\read\read.c">
       <Filter>Source Files\Queue\Read</Filter>
     </ClCompile>
@@ -147,6 +150,9 @@
     </ClInclude>
     <ClInclude Include="queue\slot\slot.h">
       <Filter>Header Files\Queue\Slot</Filter>
+    </ClInclude>
+    <ClInclude Include="queue\read\batch.h">
+      <Filter>Header Files\Queue\Read</Filter>
     </ClInclude>
     <ClInclude Include="queue\read\read.h">
       <Filter>Header Files\Queue\Read</Filter>

@@ -81,6 +81,22 @@ struct AK_DISK {
     AK_WRITE_EVENT_RECORD* FinalizedWriteEventsTail;
     UINT32 FinalizedWriteEventCount;
     UINT32 PrimedReadSlotDepth;
+    /* Slots one read worker asks for per batch. Starts at
+       min(YUMEDISK_READ_BATCH_MAX_SLOTS, ceil(QueueDepth / ReadWorkerCount)) and
+       then follows AIMD: a flush that comes back with fewer events than the
+       batch had slots proves the configured batch is larger than the real
+       concurrency, so it is lowered; a batch that fills grows it back by one,
+       up to the per-worker capacity. Grow is held off for a while after a
+       shrink because probing with one extra slot costs a full 10 ms wait when
+       the concurrency is really one, which would otherwise keep Q1 bouncing
+       between one and two slots. */
+    volatile LONG ReadBatchSlotCount;
+    volatile LONG64 ReadBatchGrowTick;
+    /* QPC tick of the last read-batch flush any worker sent. One flush finishes
+       every pending batch of the target, so letting each idle worker send its
+       own only stacks synchronous control commands on the stack thread that has
+       to complete the batches. */
+    volatile LONG64 ReadFlushTick;
     BOOLEAN RegisteredInSession;
     struct AK_DISK* SessionNext;
 };

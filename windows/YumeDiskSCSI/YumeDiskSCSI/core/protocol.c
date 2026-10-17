@@ -328,7 +328,15 @@ DiskClaimSessionLocked(
     _In_ const YUMEDISK_HEADER* Header
 )
 {
-    if (Header->Command == YumeDiskCommandQueryScsiInfo) {
+    /* These carry the endpoint lifecycle, not slot traffic, and they must not
+       adopt a session. A close flag clears CurrentSessionId, and the detach
+       that follows still names the closed session: letting it claim an empty
+       slot puts that id straight back and locks the miniport until the adapter
+       is restarted. The attach adopts the session explicitly instead, so an
+       idle endpoint always accepts the next session. */
+    if (Header->Command == YumeDiskCommandQueryScsiInfo ||
+        Header->Command == YumeDiskCommandAttachControl ||
+        Header->Command == YumeDiskCommandDetachControl) {
         return STATUS_SUCCESS;
     }
 

@@ -101,6 +101,33 @@ DiskFindNextPendingReadLocked(
     return NULL;
 }
 
+/* How many reads are still waiting for a slot. Reported with every completed
+   batch so the app can tell "the batch filled" from "the queue is backed up
+   past the batch size", which is what justifies growing it. */
+static
+ULONG
+DiskCountUnissuedPendingLocked(
+    _In_ const PYUME_DISK_QUEUE_STATE Queue
+)
+{
+    PLIST_ENTRY entry;
+    ULONG count;
+
+    count = 0;
+    for (entry = Queue->PendingReads.Flink;
+         entry != &Queue->PendingReads;
+         entry = entry->Flink) {
+        PYUME_READ_REQUEST request;
+
+        request = CONTAINING_RECORD(entry, YUME_READ_REQUEST, Link);
+        if (!request->SlotIssued) {
+            count++;
+        }
+    }
+
+    return count;
+}
+
 static
 NTSTATUS
 DiskQueryReadParentFinalStatus(
@@ -234,10 +261,22 @@ DiskCompleteReadRequest(
     DiskFreeReadRequest(Request);
 }
 
+/* Fill posted batches from pending reads. A batch is taken from the head and put
+   back at the tail, so every batch gets a turn: a plain FIFO would feed the head
+   batch only and leave the other workers' batches empty forever, which would
+   serialize the media reads behind one worker. A batch completes exactly once,
+   when its last slot is filled; a partially filled one waits for the app to
+   flush or cancel it.
+
+   The event is written while the queue lock is held: the batch is out of the
+   list for that window, so a concurrent flush could otherwise complete the
+   owner while the event bytes are still in flight. The record is 32 bytes in
+   the request's non-paged output buffer, so no page fault can happen here. */
 VOID
 DiskDrainReadSlots(
     _In_ PVOID DeviceExtension,
-    _In_ UCHAR TargetId
+    _In_ UCHAR TargetId,
+    _In_ YUME_READ_PAIR_SOURCE Source
 )
 {
     PDEVICE_CONTEXT extension;
@@ -250,36 +289,135 @@ DiskDrainReadSlots(
         KIRQL oldIrql;
         PYUME_DISK_QUEUE_STATE queue;
         PYUME_READ_REQUEST request;
-        PYUME_POSTED_SLOT slot;
+        PYUME_READ_BATCH batch;
+        ULONG slotIndex;
+        ULONG pendingAfter;
+        BOOLEAN batchFull;
 
+        pendingAfter = 0;
+        batchFull = FALSE;
         queue = &disk->Queue;
         KeAcquireSpinLock(&queue->ReadQueueLock, &oldIrql);
         request = DiskFindNextPendingReadLocked(queue);
-        if (request == NULL || IsListEmpty(&queue->PostedReadSlots)) {
+        if (request == NULL || IsListEmpty(&queue->PostedReadBatches)) {
             KeReleaseSpinLock(&queue->ReadQueueLock, oldIrql);
             break;
         }
 
-        slot = CONTAINING_RECORD(RemoveHeadList(&queue->PostedReadSlots), YUME_POSTED_SLOT, Link);
+        batch = CONTAINING_RECORD(
+            RemoveHeadList(&queue->PostedReadBatches),
+            YUME_READ_BATCH,
+            Link);
+        slotIndex = batch->NextSlot;
+        batch->NextSlot++;
         queue->PostedReadSlotCount--;
         request->SlotIssued = TRUE;
         queue->PendingReadIssuedCount++;
+
+        DiskWriteReadSlotEvent(
+            (PYUMEDISK_READ_SLOT_EVENT)(ULONG_PTR)(
+                batch->ResultVa +
+                YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
+                ((UINT64)slotIndex * sizeof(YUMEDISK_READ_SLOT_EVENT))),
+            TargetId,
+            request->EventId,
+            request->Lba,
+            request->BlockCount,
+            request->DataLength);
+
+        /* Whether this slot filled the batch is decided under the lock and
+           carried out in a local: NextSlot is shared, and another drain that
+           takes the last slot of the same batch would otherwise make this one
+           believe it filled the batch too, completing and freeing it twice. */
+        if (batch->NextSlot < batch->SlotCount) {
+            InsertTailList(&queue->PostedReadBatches, &batch->Link);
+        } else {
+            pendingAfter = DiskCountUnissuedPendingLocked(queue);
+            batchFull = TRUE;
+        }
         KeReleaseSpinLock(&queue->ReadQueueLock, oldIrql);
 
-        if (NT_SUCCESS(DiskWriteReadSlotEvent(
-                request->EventId,
-                request->Lba,
-                request->BlockCount,
-                request->DataLength,
-                slot))) {
-            InterlockedIncrement64(&extension->DebugReadSlotsIssued);
-            DiskTickProgress(extension);
-            DiskCompleteSlot(DeviceExtension, slot, STATUS_SUCCESS);
+        InterlockedIncrement64(&extension->DebugReadSlotsIssued);
+        if (Source == YumeReadPairSourceSrb) {
+            InterlockedIncrement64(&extension->DebugReadPairsAtSrb);
         } else {
-            DiskCompleteSlot(DeviceExtension, slot, STATUS_BUFFER_TOO_SMALL);
+            InterlockedIncrement64(&extension->DebugReadPairsAtRegister);
         }
+        DiskTickProgress(extension);
 
-        DiskFree(slot);
+        if (batchFull) {
+            PYUMEDISK_READ_BATCH_RESULT result;
+
+            result = (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)batch->ResultVa;
+            result->EventCount = batch->SlotCount;
+            result->PendingReadCount = pendingAfter;
+            DiskCompleteSlot(DeviceExtension, &batch->Owner, STATUS_SUCCESS);
+            DiskFree(batch);
+        }
+    }
+}
+
+/* Complete every partially filled batch of the target. The app calls this when
+   it has waited long enough for a batch to fill: strictly less than SlotCount
+   events means the configured batch is larger than the real concurrency, and
+   the app shrinks it from the count that comes back. Runs outside the queue
+   lock because the owner completion calls into the KMDF.
+
+   A batch with no event yet is left posted. It has nothing to report, and
+   tearing it down would leave the target with fewer places to put an arriving
+   read until its worker re-posts it, which at one slot per worker is most of
+   the latency of a queue-depth-one load. */
+VOID
+DiskFlushReadBatches(
+    _In_ PVOID DeviceExtension,
+    _In_ UCHAR TargetId
+)
+{
+    PDEVICE_CONTEXT extension;
+    PYUME_DISK disk;
+    PYUME_DISK_QUEUE_STATE queue;
+    LIST_ENTRY pending;
+    LIST_ENTRY batches;
+    KIRQL oldIrql;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    disk = &extension->Disk[TargetId];
+    queue = &disk->Queue;
+    InitializeListHead(&pending);
+    InitializeListHead(&batches);
+
+    KeAcquireSpinLock(&queue->ReadQueueLock, &oldIrql);
+    /* Take the posted list out first so the walk below cannot revisit the
+       empty batches it puts back. Detach entry by entry on purpose: neither
+       InsertTailList nor AppendTailList splices a list head correctly when the
+       head is inserted as an entry, which leaves the target's list pointing at
+       a stack frame and fault the next read that drains it. */
+    while (!IsListEmpty(&queue->PostedReadBatches)) {
+        InsertTailList(&pending, RemoveHeadList(&queue->PostedReadBatches));
+    }
+    while (!IsListEmpty(&pending)) {
+        PYUME_READ_BATCH batch;
+
+        batch = CONTAINING_RECORD(RemoveHeadList(&pending), YUME_READ_BATCH, Link);
+        if (batch->NextSlot == 0) {
+            InsertTailList(&queue->PostedReadBatches, &batch->Link);
+            continue;
+        }
+        queue->PostedReadSlotCount -= (batch->SlotCount - batch->NextSlot);
+        InsertTailList(&batches, &batch->Link);
+    }
+    KeReleaseSpinLock(&queue->ReadQueueLock, oldIrql);
+
+    while (!IsListEmpty(&batches)) {
+        PYUME_READ_BATCH batch;
+        PYUMEDISK_READ_BATCH_RESULT result;
+
+        batch = CONTAINING_RECORD(RemoveHeadList(&batches), YUME_READ_BATCH, Link);
+        result = (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)batch->ResultVa;
+        result->EventCount = batch->NextSlot;
+        result->PendingReadCount = 0;
+        DiskCompleteSlot(DeviceExtension, &batch->Owner, STATUS_SUCCESS);
+        DiskFree(batch);
     }
 }
 
@@ -397,7 +535,7 @@ DiskQueueReadSrb(
 
     InterlockedIncrement64(&extension->DebugReadRequestsQueued);
     DiskTickProgress(extension);
-    DiskDrainReadSlots(DeviceExtension, TargetId);
+    DiskDrainReadSlots(DeviceExtension, TargetId, YumeReadPairSourceSrb);
     return STATUS_PENDING;
 }
 
@@ -486,37 +624,4 @@ DiskApplyReadAck(
     }
 
     return commandStatus;
-}
-
-NTSTATUS
-DiskHandleReadAckIoctl(
-    _In_ PVOID DeviceExtension,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
-{
-    PDEVICE_CONTEXT extension;
-    PYUMEDISK_READ_ACK readAck;
-    NTSTATUS status;
-
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    if (Message->Header.PayloadLength < sizeof(*readAck) ||
-        Message->Header.TargetId >= extension->MaxTargets ||
-        !DiskIsUsableTargetId(Message->Header.TargetId)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    readAck = (PYUMEDISK_READ_ACK)Message->Payload;
-    status = DiskApplyReadAck(
-        DeviceExtension,
-        Message->Header.TargetId,
-        readAck->EventId,
-        readAck->IoStatus,
-        readAck->DataLength,
-        readAck->KernelVa);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    DiskInitMessageStatus(Message, YumeDiskCommandReadAck, STATUS_SUCCESS, 0);
-    return status;
 }

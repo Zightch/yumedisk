@@ -22,13 +22,41 @@ typedef struct _REPORT_LUNS_DATA {
     UINT64 Entry[1];
 } REPORT_LUNS_DATA, *PREPORT_LUNS_DATA;
 
+/* Who is told when a deferred slot command finally completes. The miniport IOCTL
+   path completes the owning SRB through Storport, so Srb is set and the callback
+   fields stay clear. The direct control endpoint has no SRB and calls back into
+   the KMDF instead, with the context and token the submitter named. Command is
+   the message command to echo in the SRB status. */
+typedef struct _YUME_SLOT_OWNER {
+    PSTORAGE_REQUEST_BLOCK Srb;
+    UINT64 Token;
+    UINT64 CompletionContext;
+    UINT64 CompletionRoutine;
+    ULONG Command;
+} YUME_SLOT_OWNER, *PYUME_SLOT_OWNER;
+
+/* One pending READ_BATCH control request. The request owns the output buffer
+   named by ResultVa and completes exactly once, when its last slot is filled,
+   when the app flushes it, or when the app cancels it. NextSlot is the index of
+   the next event to write, so it doubles as the number of events filled. */
+typedef struct _YUME_READ_BATCH {
+    LIST_ENTRY Link;
+    YUME_SLOT_OWNER Owner;
+    UINT64 BatchId;      /* Header.TxId of the request that posted it */
+    UINT64 ResultVa;
+    UINT32 ResultCapacity;
+    ULONG SlotCount;
+    ULONG NextSlot;
+} YUME_READ_BATCH, *PYUME_READ_BATCH;
+
 typedef struct _YUME_DISK_QUEUE_STATE {
     KSPIN_LOCK ReadQueueLock;
     KSPIN_LOCK WriteQueueLock;
-    LIST_ENTRY PostedReadSlots;
+    LIST_ENTRY PostedReadBatches;
     LIST_ENTRY PendingReads;
     LIST_ENTRY PostedWriteSlots;
     LIST_ENTRY PendingWrites;
+    /* Slots still waiting to be filled by PostedReadBatches. */
     ULONG PostedReadSlotCount;
     ULONG PendingReadCount;
     ULONG PendingReadIssuedCount;
@@ -66,19 +94,6 @@ typedef struct _YUME_DISK {
     BOOLEAN PendingDataChangedUa;
 } YUME_DISK, *PYUME_DISK;
 
-/* Who is told when a deferred slot command finally completes. The miniport IOCTL
-   path completes the owning SRB through Storport, so Srb is set and the callback
-   fields stay clear. The direct control endpoint has no SRB and calls back into
-   the KMDF instead, with the context and token the submitter named. Command is
-   the message command to echo in the SRB status. */
-typedef struct _YUME_SLOT_OWNER {
-    PSTORAGE_REQUEST_BLOCK Srb;
-    UINT64 Token;
-    UINT64 CompletionContext;
-    UINT64 CompletionRoutine;
-    ULONG Command;
-} YUME_SLOT_OWNER, *PYUME_SLOT_OWNER;
-
 typedef struct _DEVICE_CONTEXT {
     KSPIN_LOCK SessionLock;
     /* Direct control endpoint handed over by YumeDiskKMDF, see
@@ -111,4 +126,12 @@ typedef struct _DEVICE_CONTEXT {
     volatile LONG64 DebugWriteRequestsCompleted;
     volatile LONG64 DebugWriteRequestsFailed;
     YUME_DISK Disk[YUMEDISK_MAX_TARGETS];
+    /* Where a read got its slot: inside the register call (a read was already
+       waiting) or from DiskQueueReadSrb (the slot was already posted). Kept
+       behind Disk[] on purpose: adding fields in front of the array moves the
+       queue spin locks onto a cache line shared with a per-I/O counter, and
+       that alone costs 3x throughput on the write path. Never put a counted
+       field back in front of Disk[]. */
+    volatile LONG64 DebugReadPairsAtRegister;
+    volatile LONG64 DebugReadPairsAtSrb;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;

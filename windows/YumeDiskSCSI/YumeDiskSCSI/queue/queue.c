@@ -1,101 +1,32 @@
 #include "queue.h"
 #include "internal.h"
+#include "read/batch.h"
 #include "read/read.h"
 #include "slot/slot.h"
 #include "write/write.h"
 
 #include "..\\core\\memory.h"
 
-/* Validate a read slot descriptor and queue it again. The plain re-post command
-   and the merged ack + re-post command share this path; they differ only in
-   which SRB owns the slot, and the merged command settles the previous read of
-   that slot before getting here. */
-NTSTATUS
-DiskRegisterReadSlot(
-    _In_ PVOID DeviceExtension,
-    _In_ const YUME_SLOT_OWNER* Owner,
-    _In_ const YUMEDISK_SLOT_DESCRIPTOR* SlotDescriptor,
-    _In_ UINT64 SessionId,
-    _In_ UINT32 HeaderTargetId
+static
+PYUME_READ_BATCH
+DiskRemoveReadBatchByIdLocked(
+    _Inout_ PLIST_ENTRY BatchList,
+    _In_ UINT64 BatchId
 )
 {
-    PDEVICE_CONTEXT extension;
-    PYUME_DISK disk;
-    PYUME_POSTED_SLOT postedSlot;
-    KIRQL oldIrql;
+    PLIST_ENTRY entry;
 
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    if (SlotDescriptor->SessionId != SessionId ||
-        SlotDescriptor->TargetId != HeaderTargetId ||
-        SlotDescriptor->SlotType != YumeDiskSlotTypeRead ||
-        SlotDescriptor->KernelVa == 0 ||
-        SlotDescriptor->TargetId >= extension->MaxTargets ||
-        !DiskIsUsableTargetId(SlotDescriptor->TargetId)) {
-        return STATUS_INVALID_PARAMETER;
+    for (entry = BatchList->Flink; entry != BatchList; entry = entry->Flink) {
+        PYUME_READ_BATCH batch;
+
+        batch = CONTAINING_RECORD(entry, YUME_READ_BATCH, Link);
+        if (batch->BatchId == BatchId) {
+            RemoveEntryList(&batch->Link);
+            return batch;
+        }
     }
 
-    if (SlotDescriptor->Capacity < sizeof(YUMEDISK_READ_SLOT_EVENT)) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-
-    disk = &extension->Disk[SlotDescriptor->TargetId];
-    if (!disk->Present || !disk->Configured) {
-        return STATUS_DEVICE_NOT_CONNECTED;
-    }
-
-    postedSlot = DiskAllocPostedSlot(Owner, SlotDescriptor);
-    if (postedSlot == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
-    InsertTailList(&disk->Queue.PostedReadSlots, &postedSlot->Link);
-    disk->Queue.PostedReadSlotCount++;
-    KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
-
-    DiskTickProgress(extension);
-    DiskDrainReadSlots(DeviceExtension, (UCHAR)SlotDescriptor->TargetId);
-    return STATUS_PENDING;
-}
-
-/* Merged ack + re-post: settle the previous read of this slot through this
-   request, then queue the slot again. A failed settlement (no such request, or
-   a mismatched length) is not a command failure: drop the ack and queue the
-   slot anyway, so the app never spins on retrying the same ack. */
-NTSTATUS
-DiskHandleReadAckSlotIoctl(
-    _In_ PVOID DeviceExtension,
-    _In_ const YUME_SLOT_OWNER* Owner,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
-{
-    PYUMEDISK_READ_ACK_SLOT readAckSlot;
-    NTSTATUS status;
-
-    if (Message->Header.PayloadLength < sizeof(*readAckSlot)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    readAckSlot = (PYUMEDISK_READ_ACK_SLOT)Message->Payload;
-
-    if (readAckSlot->EventId != 0) {
-        (VOID)DiskApplyReadAck(
-            DeviceExtension,
-            Message->Header.TargetId,
-            readAckSlot->EventId,
-            readAckSlot->IoStatus,
-            readAckSlot->DataLength,
-            readAckSlot->PayloadVa);
-    }
-
-    status = DiskRegisterReadSlot(
-        DeviceExtension,
-        Owner,
-        &readAckSlot->Slot,
-        Message->Header.SessionId,
-        Message->Header.TargetId);
-
-    return status;
+    return NULL;
 }
 
 NTSTATUS
@@ -133,22 +64,15 @@ DiskHandleSubmitSlotIoctl(
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
-    if (slotDescriptor->SlotType == YumeDiskSlotTypeRead) {
-        return DiskRegisterReadSlot(
-            DeviceExtension,
-            Owner,
-            slotDescriptor,
-            Message->Header.SessionId,
-            Message->Header.TargetId);
+    /* Read slots never travel singly: the batch command carries them together
+       with the acks of the previous batch, see read/batch.c. */
+    if (slotDescriptor->SlotType != YumeDiskSlotTypeWrite) {
+        return STATUS_INVALID_PARAMETER;
     }
 
-    if (slotDescriptor->SlotType == YumeDiskSlotTypeWrite) {
-        writePayloadBytes = DiskComputeWritePayloadBytes(disk->SectorSize, slotDescriptor->Capacity);
-        if (writePayloadBytes == 0) {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-    } else {
-        return STATUS_INVALID_PARAMETER;
+    writePayloadBytes = DiskComputeWritePayloadBytes(disk->SectorSize, slotDescriptor->Capacity);
+    if (writePayloadBytes == 0) {
+        return STATUS_BUFFER_TOO_SMALL;
     }
 
     postedSlot = DiskAllocPostedSlot(Owner, slotDescriptor);
@@ -185,6 +109,7 @@ DiskHandleCancelSlotIoctl(
     PYUMEDISK_CANCEL_SLOT cancelSlot;
     PYUME_DISK disk;
     PYUME_POSTED_SLOT removedSlot;
+    PYUME_READ_BATCH removedBatch;
     KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
@@ -201,35 +126,54 @@ DiskHandleCancelSlotIoctl(
 
     disk = &extension->Disk[cancelSlot->TargetId];
     removedSlot = NULL;
+    removedBatch = NULL;
 
+    /* A read slot only exists inside a batch, and the app names the batch by
+       the TxId it submitted it with. Cancelling takes the whole batch: the
+       owner request completes once with however many events it had filled. */
     if (cancelSlot->SlotType == YumeDiskSlotTypeRead) {
         KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
-        removedSlot = DiskRemovePostedSlotByIdLocked(
-            &disk->Queue.PostedReadSlots,
+        removedBatch = DiskRemoveReadBatchByIdLocked(
+            &disk->Queue.PostedReadBatches,
             cancelSlot->SlotId);
-        if (removedSlot != NULL) {
-            disk->Queue.PostedReadSlotCount--;
+        if (removedBatch != NULL) {
+            disk->Queue.PostedReadSlotCount -=
+                (removedBatch->SlotCount - removedBatch->NextSlot);
         }
         KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
-    } else if (cancelSlot->SlotType == YumeDiskSlotTypeWrite) {
-        KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
-        removedSlot = DiskRemovePostedSlotByIdLocked(
-            &disk->Queue.PostedWriteSlots,
-            cancelSlot->SlotId);
-        if (removedSlot != NULL) {
-            disk->Queue.PostedWriteSlotCount--;
-            DiskResetWriteSlotShapeLocked(&disk->Queue);
+
+        if (removedBatch == NULL) {
+            return STATUS_NOT_FOUND;
         }
-        KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
-    } else {
+
+        ((PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)removedBatch->ResultVa)->EventCount =
+            removedBatch->NextSlot;
+        ((PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)removedBatch->ResultVa)->PendingReadCount = 0;
+        DiskCompleteSlot(DeviceExtension, &removedBatch->Owner, STATUS_CANCELLED);
+        DiskFree(removedBatch);
+        DiskInitMessageStatus(Message, YumeDiskCommandCancelSlot, STATUS_SUCCESS, 0);
+        return STATUS_SUCCESS;
+    }
+
+    if (cancelSlot->SlotType != YumeDiskSlotTypeWrite) {
         return STATUS_INVALID_PARAMETER;
     }
+
+    KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
+    removedSlot = DiskRemovePostedSlotByIdLocked(
+        &disk->Queue.PostedWriteSlots,
+        cancelSlot->SlotId);
+    if (removedSlot != NULL) {
+        disk->Queue.PostedWriteSlotCount--;
+        DiskResetWriteSlotShapeLocked(&disk->Queue);
+    }
+    KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
 
     if (removedSlot == NULL) {
         return STATUS_NOT_FOUND;
     }
 
-    DiskCompleteSlot(DeviceExtension, removedSlot, STATUS_CANCELLED);
+    DiskCompleteSlot(DeviceExtension, &removedSlot->Owner, STATUS_CANCELLED);
     DiskFree(removedSlot);
     DiskInitMessageStatus(Message, YumeDiskCommandCancelSlot, STATUS_SUCCESS, 0);
     return STATUS_SUCCESS;

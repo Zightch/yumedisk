@@ -37,10 +37,19 @@ DiskCompleteReadRequest(
     _In_ NTSTATUS Status
 );
 
+/* Which call path drains posted slots into pending reads. The count per source
+   is exported as ReadPairsAtRegister / ReadPairsAtSrb; their sum is
+   ReadSlotsIssued. */
+typedef enum _YUME_READ_PAIR_SOURCE {
+    YumeReadPairSourceRegister = 0,
+    YumeReadPairSourceSrb = 1
+} YUME_READ_PAIR_SOURCE;
+
 VOID
 DiskDrainReadSlots(
     _In_ PVOID DeviceExtension,
-    _In_ UCHAR TargetId
+    _In_ UCHAR TargetId,
+    _In_ YUME_READ_PAIR_SOURCE Source
 );
 
 NTSTATUS
@@ -63,8 +72,10 @@ DiskApplyReadAck(
     _In_ UINT64 KernelVa
 );
 
-NTSTATUS
-DiskHandleReadAckIoctl(
+/* Complete every partially filled batch of the target: the app asked for it
+   because its batch has not filled within its wait window. */
+VOID
+DiskFlushReadBatches(
     _In_ PVOID DeviceExtension,
-    _Inout_ PYUMEDISK_MESSAGE Message
+    _In_ UCHAR TargetId
 );

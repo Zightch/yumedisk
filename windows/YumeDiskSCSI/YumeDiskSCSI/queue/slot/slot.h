@@ -35,13 +35,14 @@ DiskRemovePostedSlotByIdLocked(
     _In_ UINT64 SlotId
 );
 
-NTSTATUS
+VOID
 DiskWriteReadSlotEvent(
+    _Out_ PYUMEDISK_READ_SLOT_EVENT EventRecord,
+    _In_ UINT32 TargetId,
     _In_ UINT64 EventId,
     _In_ UINT64 Lba,
     _In_ ULONG BlockCount,
-    _In_ ULONG DataLength,
-    _In_ PYUME_POSTED_SLOT Slot
+    _In_ ULONG DataLength
 );
 
 NTSTATUS
@@ -62,7 +63,7 @@ DiskWriteWriteSlotPayload(
 VOID
 DiskCompleteSlot(
     _In_ PVOID DeviceExtension,
-    _In_ PYUME_POSTED_SLOT Slot,
+    _In_ const YUME_SLOT_OWNER* Owner,
     _In_ NTSTATUS Status
 );
 

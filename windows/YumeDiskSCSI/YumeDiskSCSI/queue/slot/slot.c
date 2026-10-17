@@ -91,29 +91,22 @@ DiskRemovePostedSlotByIdLocked(
     return NULL;
 }
 
-NTSTATUS
+VOID
 DiskWriteReadSlotEvent(
+    _Out_ PYUMEDISK_READ_SLOT_EVENT EventRecord,
+    _In_ UINT32 TargetId,
     _In_ UINT64 EventId,
     _In_ UINT64 Lba,
     _In_ ULONG BlockCount,
-    _In_ ULONG DataLength,
-    _In_ PYUME_POSTED_SLOT Slot
+    _In_ ULONG DataLength
 )
 {
-    PYUMEDISK_READ_SLOT_EVENT readEvent;
-
-    if (Slot->KernelVa == 0 || Slot->Capacity < sizeof(*readEvent)) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-
-    readEvent = (PYUMEDISK_READ_SLOT_EVENT)(ULONG_PTR)Slot->KernelVa;
-    readEvent->EventId = EventId;
-    readEvent->TargetId = Slot->TargetId;
-    readEvent->Reserved0 = 0;
-    readEvent->Lba = Lba;
-    readEvent->BlockCount = BlockCount;
-    readEvent->DataLength = DataLength;
-    return STATUS_SUCCESS;
+    EventRecord->EventId = EventId;
+    EventRecord->TargetId = TargetId;
+    EventRecord->Reserved0 = 0;
+    EventRecord->Lba = Lba;
+    EventRecord->BlockCount = BlockCount;
+    EventRecord->DataLength = DataLength;
 }
 
 NTSTATUS
@@ -186,23 +179,23 @@ DiskNotifyDirectSlot(
 VOID
 DiskCompleteSlot(
     _In_ PVOID DeviceExtension,
-    _In_ PYUME_POSTED_SLOT Slot,
+    _In_ const YUME_SLOT_OWNER* Owner,
     _In_ NTSTATUS Status
 )
 {
     PSRB_IO_CONTROL srbIoControl;
     PYUMEDISK_MESSAGE message;
 
-    if (Slot->Owner.Srb == NULL) {
-        DiskNotifyDirectSlot(&Slot->Owner, Status);
+    if (Owner->Srb == NULL) {
+        DiskNotifyDirectSlot(Owner, Status);
         return;
     }
 
-    srbIoControl = DiskGetIoctlControl(Slot->Owner.Srb);
-    message = DiskGetIoctlMessage(Slot->Owner.Srb);
-    DiskInitMessageStatus(message, Slot->Owner.Command, Status, 0);
-    DiskCompleteIoctlSrb(Slot->Owner.Srb, srbIoControl, Status, message->Header.Size);
-    StorPortNotification(RequestComplete, DeviceExtension, Slot->Owner.Srb);
+    srbIoControl = DiskGetIoctlControl(Owner->Srb);
+    message = DiskGetIoctlMessage(Owner->Srb);
+    DiskInitMessageStatus(message, Owner->Command, Status, 0);
+    DiskCompleteIoctlSrb(Owner->Srb, srbIoControl, Status, message->Header.Size);
+    StorPortNotification(RequestComplete, DeviceExtension, Owner->Srb);
 }
 
 VOID

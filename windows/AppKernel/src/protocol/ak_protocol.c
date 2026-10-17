@@ -3,6 +3,12 @@
 #include <setupapi.h>
 #include <string.h>
 
+static
+AK_STATUS
+AkProtocolSendMessage(
+    HANDLE file,
+    AK_PROTOCOL_MESSAGE_BUFFER* buffer);
+
 static AK_STATUS AkProtocolValidateMessageBuffer(
     const AK_PROTOCOL_MESSAGE_BUFFER* buffer,
     ULONG payload_length)
@@ -119,20 +125,90 @@ ULONG AkProtocolWriteAckBatchPayloadSize(
     return YUMEDISK_WRITE_ACK_BATCH_SIZE(range_count);
 }
 
-AK_STATUS AkProtocolPreparePostReadSlot(
+AK_STATUS AkProtocolPrepareReadBatch(
     AK_PROTOCOL_MESSAGE_BUFFER* request,
     UINT64 session_id,
     UINT32 target_id,
-    UINT64 tx_id)
+    UINT64 tx_id,
+    const YUMEDISK_READ_BATCH_ACK* acks,
+    UINT32 ack_count,
+    UINT32 slot_count)
 {
-    return AkProtocolMessageReset(
+    ULONG payload_length;
+    PYUMEDISK_READ_BATCH payload;
+    AK_STATUS status;
+
+    if ((ack_count > YUMEDISK_READ_BATCH_MAX_ACKS) ||
+        (slot_count > YUMEDISK_READ_BATCH_MAX_SLOTS) ||
+        ((ack_count != 0u) && (acks == NULL))) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    payload_length = (ULONG)YUMEDISK_READ_BATCH_SIZE(ack_count);
+    status = AkProtocolMessageReset(
         request,
-        YumeDiskCommandPostReadSlot,
-        0u,
+        YumeDiskCommandReadBatch,
+        payload_length,
         session_id,
         tx_id,
         target_id,
         0u);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    /* KernelVa and Capacity are filled in by the KMDF from the output buffer of
+       this request; the app is not allowed to know either value. */
+    payload = (PYUMEDISK_READ_BATCH)request->Message->Payload;
+    payload->KernelVa = 0ull;
+    payload->Capacity = 0u;
+    payload->AckCount = ack_count;
+    payload->SlotCount = slot_count;
+    payload->Reserved0 = 0u;
+
+    if (ack_count != 0u) {
+        (void)memcpy(
+            payload + 1,
+            acks,
+            (size_t)ack_count * sizeof(YUMEDISK_READ_BATCH_ACK));
+    }
+
+    return AK_STATUS_SUCCESS;
+}
+
+AK_STATUS AkProtocolFlushReadBatches(
+    HANDLE file,
+    UINT64 session_id,
+    UINT32 target_id)
+{
+    AK_PROTOCOL_MESSAGE_BUFFER buffer;
+    AK_STATUS status;
+
+    /* The output buffer only has to hold a RESULT record; the message buffer is
+       at least YUMEDISK_MESSAGE_BASE_SIZE bytes, which covers it. */
+    status = AkProtocolMessageAllocate(
+        YumeDiskCommandReadBatch,
+        (ULONG)YUMEDISK_READ_BATCH_BASE_SIZE,
+        (ULONG)YUMEDISK_READ_BATCH_BASE_SIZE,
+        &buffer);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    status = AkProtocolPrepareReadBatch(
+        &buffer,
+        session_id,
+        target_id,
+        0ull,
+        NULL,
+        0u,
+        0u);
+    if (status == AK_STATUS_SUCCESS) {
+        status = AkProtocolSendMessage(file, &buffer);
+    }
+
+    AkProtocolMessageRelease(&buffer);
+    return status;
 }
 
 AK_STATUS AkProtocolPreparePostWriteSlot(
@@ -165,70 +241,6 @@ AK_STATUS AkProtocolPreparePostEventSlot(
         tx_id,
         target_id,
         0u);
-}
-
-AK_STATUS AkProtocolPrepareReadAck(
-    AK_PROTOCOL_MESSAGE_BUFFER* request,
-    UINT64 session_id,
-    UINT32 target_id,
-    const YUMEDISK_READ_ACK* ack)
-{
-    YUMEDISK_READ_ACK* payload;
-    AK_STATUS status;
-
-    if (ack == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    status = AkProtocolMessageReset(
-        request,
-        YumeDiskCommandReadAck,
-        (ULONG)sizeof(YUMEDISK_READ_ACK),
-        session_id,
-        0ull,
-        target_id,
-        0u);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    payload = (YUMEDISK_READ_ACK*)request->Message->Payload;
-    *payload = *ack;
-    return AK_STATUS_SUCCESS;
-}
-
-AK_STATUS AkProtocolPrepareReadAckSlot(
-    AK_PROTOCOL_MESSAGE_BUFFER* request,
-    UINT64 session_id,
-    UINT32 target_id,
-    UINT64 tx_id,
-    const YUMEDISK_READ_ACK* ack)
-{
-    YUMEDISK_READ_ACK_SLOT* payload;
-    AK_STATUS status;
-
-    if (ack == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    status = AkProtocolMessageReset(
-        request,
-        YumeDiskCommandReadAckSlot,
-        (ULONG)sizeof(YUMEDISK_READ_ACK_SLOT),
-        session_id,
-        tx_id,
-        target_id,
-        0u);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    /* Slot 和 PayloadVa 由 KMDF 按本次请求的输出缓冲填，应用侧留零。 */
-    payload = (YUMEDISK_READ_ACK_SLOT*)request->Message->Payload;
-    payload->EventId = ack->EventId;
-    payload->IoStatus = ack->IoStatus;
-    payload->DataLength = ack->DataLength;
-    return AK_STATUS_SUCCESS;
 }
 
 AK_STATUS AkProtocolPrepareWriteAckBatch(
@@ -645,12 +657,19 @@ AK_STATUS AkProtocolOpenControlDevice(
                         &GUID_YUMEDISK_CONTROL,
                         index,
                         &interface_data)) {
-                    last_error = GetLastError();
-                    if (last_error == ERROR_NO_MORE_ITEMS) {
-                        break;
-                    }
+                    DWORD enum_error;
 
-                    last_status = AkFromWin32Error(last_error);
+                    enum_error = GetLastError();
+                    /* 枚举到底不是失败：接口打开过但失败时，保留那次 CreateFile 的
+                       错误码与状态，别让 ERROR_NO_MORE_ITEMS 把它盖掉。 */
+                    if (enum_error == ERROR_NO_MORE_ITEMS) {
+                        if (last_status == AK_STATUS_NOT_FOUND) {
+                            last_error = enum_error;
+                        }
+                    } else {
+                        last_error = enum_error;
+                        last_status = AkFromWin32Error(enum_error);
+                    }
                     break;
                 }
 

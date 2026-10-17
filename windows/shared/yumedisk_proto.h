@@ -24,7 +24,7 @@
 #define YUMEDISK_VERSION_MINOR(_versionBe) (((ULONG)(_versionBe) >> 16) & 0xffu)
 #define YUMEDISK_VERSION_PATCH(_versionBe) (((ULONG)(_versionBe) >> 8) & 0xffu)
 #define YUMEDISK_VERSION_BUILD(_versionBe) ((ULONG)(_versionBe) & 0xffu)
-#define YUMEDISK_COMPONENT_VERSION_BE YUMEDISK_VERSION_BE(0u, 1u, 1u, 3u)
+#define YUMEDISK_COMPONENT_VERSION_BE YUMEDISK_VERSION_BE(0u, 1u, 2u, 0u)
 
 static const GUID GUID_YUMEDISK_CONTROL = {
     0x72d587ef, 0xab50, 0x490a, { 0x9f, 0xf2, 0x90, 0x72, 0xcd, 0xe5, 0x1d, 0x42 }
@@ -39,18 +39,16 @@ typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandRemoveAllDisks = 5,
     YumeDiskCommandHeartbeat = 6,
     YumeDiskCommandNotifyDataChanged = 7,
-    YumeDiskCommandPostReadSlot = 20,
     YumeDiskCommandPostWriteSlot = 21,
-    YumeDiskCommandReadAck = 22,
     YumeDiskCommandWriteAckBatch = 23,
     YumeDiskCommandSubmitSlot = 24,
     YumeDiskCommandCancelSlot = 25,
     YumeDiskCommandQueryDebugState = 26,
     YumeDiskCommandPostEventSlot = 27,
     YumeDiskCommandSubmitEventSlot = 28,
-    YumeDiskCommandReadAckSlot = 29,
     YumeDiskCommandAttachControl = 30,
-    YumeDiskCommandDetachControl = 31
+    YumeDiskCommandDetachControl = 31,
+    YumeDiskCommandReadBatch = 32
 } YUMEDISK_COMMAND;
 
 typedef enum _YUMEDISK_SLOT_TYPE {
@@ -156,29 +154,54 @@ typedef struct _YUMEDISK_READ_SLOT_EVENT {
     UINT32 DataLength;
 } YUMEDISK_READ_SLOT_EVENT, *PYUMEDISK_READ_SLOT_EVENT;
 
-typedef struct _YUMEDISK_READ_ACK {
-    UINT64 EventId;
-    LONG IoStatus;
-    UINT32 DataLength;
-    UINT64 KernelVa;
-} YUMEDISK_READ_ACK, *PYUMEDISK_READ_ACK;
+/* Merged read batch: one control request carries the acks of the previous batch
+   and the slots of the next one, so a read worker pays one submit round trip
+   and one completion callback per N reads instead of per read. The miniport
+   settles every ack first and then posts the slots, which keeps the payload
+   window of each alias (app buffer -> slot -> media copy) inside one call.
 
-/* Merged ack + re-post: the app settles the previous read of this slot first,
-   then KMDF queues the slot again with the very same request. The output buffer
-   layout is fixed as [YUMEDISK_READ_SLOT_EVENT][payload], so KMDF derives the
-   payload address from the offset below. */
-typedef struct _YUMEDISK_READ_ACK_SLOT {
+   Request body: [YUMEDISK_READ_BATCH][AckCount x YUMEDISK_READ_BATCH_ACK].
+   Output buffer: [YUMEDISK_READ_BATCH_RESULT][SlotCount x READ_SLOT_EVENT][data].
+   Event i is written at ResultVa + sizeof(RESULT) + i * sizeof(EVENT), in slot
+   order. AckCount == 0 && SlotCount == 0 is a flush: every partially filled
+   batch of the target is completed right away. One batch carries one TxId, and
+   CancelSlot cancels the whole batch by it. */
+typedef struct _YUMEDISK_READ_BATCH {
+    UINT64 KernelVa;   /* Output buffer base: [RESULT][EVENT x SlotCount][data] */
+    UINT32 Capacity;   /* Bytes in the output buffer */
+    UINT32 AckCount;
+    UINT32 SlotCount;
+    UINT32 Reserved0;
+} YUMEDISK_READ_BATCH, *PYUMEDISK_READ_BATCH;
+
+#define YUMEDISK_READ_BATCH_MAX_ACKS 64u
+#define YUMEDISK_READ_BATCH_MAX_SLOTS 64u
+
+typedef struct _YUMEDISK_READ_BATCH_ACK {
     UINT64 EventId;
+    UINT32 PayloadOffset; /* relative to the output buffer base */
     LONG IoStatus;
     UINT32 DataLength;
     UINT32 Reserved0;
-    YUMEDISK_SLOT_DESCRIPTOR Slot;
-    UINT64 PayloadVa;
-} YUMEDISK_READ_ACK_SLOT, *PYUMEDISK_READ_ACK_SLOT;
+} YUMEDISK_READ_BATCH_ACK, *PYUMEDISK_READ_BATCH_ACK;
 
-#define YUMEDISK_READ_ACK_SLOT_BASE_SIZE sizeof(YUMEDISK_READ_ACK_SLOT)
-#define YUMEDISK_READ_ACK_SLOT_SIZE() YUMEDISK_READ_ACK_SLOT_BASE_SIZE
-#define YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET ((UINT32)sizeof(YUMEDISK_READ_SLOT_EVENT))
+#define YUMEDISK_READ_BATCH_BASE_SIZE sizeof(YUMEDISK_READ_BATCH)
+#define YUMEDISK_READ_BATCH_SIZE(_ackCount) \
+    (YUMEDISK_READ_BATCH_BASE_SIZE + ((_ackCount) * sizeof(YUMEDISK_READ_BATCH_ACK)))
+
+typedef struct _YUMEDISK_READ_BATCH_RESULT {
+    UINT32 EventCount;
+    UINT32 AckFailureCount;
+    LONG AckFailureStatus;
+    /* Reads still waiting for a slot when this batch was completed. Non-zero
+       means the queue is backed up past the batch size, which is the only
+       sound reason for the app to grow it: a full batch on its own proves
+       nothing at one slot, where a single read always fills it. */
+    UINT32 PendingReadCount;
+} YUMEDISK_READ_BATCH_RESULT, *PYUMEDISK_READ_BATCH_RESULT;
+
+/* Where the event array starts inside the output buffer. */
+#define YUMEDISK_READ_BATCH_EVENT_BASE_SIZE ((UINT32)sizeof(YUMEDISK_READ_BATCH_RESULT))
 
 typedef struct _YUMEDISK_WRITE_SLOT_HEADER {
     UINT64 EventId;
@@ -323,7 +346,7 @@ typedef struct _YUMEDISK_PATH_PROBE {
     UINT64 CompletionTicks;    /* Completion routine until the app request completes */
     UINT64 AckApplyTicks;      /* Miniport settles the previous read of a merged command */
     UINT64 AckApplySamples;
-    UINT64 PairTicks;          /* Miniport pairs a read to a slot and completes the app request */
+    UINT64 PairTicks;          /* Miniport registers a read slot, including any pairing it drains */
     UINT64 PairSamples;
 } YUMEDISK_PATH_PROBE, *PYUMEDISK_PATH_PROBE;
 
@@ -348,6 +371,13 @@ typedef struct _YUMEDISK_DEBUG_STATE {
     UINT64 ReadDuplicated;
     UINT64 WriteCompletionsRejected;
     UINT64 WriteDuplicated;
+    /* Where a queued read got its slot. A slot registered while a read is
+       already waiting is paired inside the register call (merged READ_ACK_SLOT
+       or plain POST_READ_SLOT); a slot already posted when the read SRB arrives
+       is paired from DiskQueueReadSrb. ReadPairsAtRegister + ReadPairsAtSrb is
+       ReadSlotsIssued. */
+    UINT64 ReadPairsAtRegister;
+    UINT64 ReadPairsAtSrb;
     UINT32 PostedReadSlots;
     UINT32 PendingReads;
     UINT32 PendingReadsIssued;

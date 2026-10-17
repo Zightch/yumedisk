@@ -53,6 +53,10 @@ pub struct CreateLocalDiskRequest {
     pub source: CreateLocalDiskSource,
     pub read_only: bool,
     pub read_split_bytes: u32,
+    /// Overrides DiskConfig::queue_depth; None keeps the default.
+    pub queue_depth: Option<u32>,
+    /// Overrides DiskConfig::read_worker_count; None keeps the default.
+    pub read_worker_count: Option<u16>,
     pub target_id: Option<u32>,
 }
 
@@ -137,8 +141,11 @@ impl CliHost {
     pub fn open() -> AppResult<Self> {
         let context = BackendContext::new();
         if !context.open() {
-            let error = context
-                .snapshot_log_lines()
+            let log_lines = context.snapshot_log_lines();
+            for line in log_lines.iter().rev().take(24).rev() {
+                eprintln!("[backend-log] {line}");
+            }
+            let error = log_lines
                 .last()
                 .cloned()
                 .unwrap_or_else(|| "open-failed".to_string());
@@ -166,6 +173,11 @@ impl CliHost {
         self.network_mounts.close_sessions();
         self.remove_all_disks_for_shutdown();
         self.context.close();
+        if std::env::var_os("YUMEDISK_DUMP_LOG").is_some() {
+            for line in self.context.snapshot_log_lines().iter().rev().take(24).rev() {
+                eprintln!("[backend-log] {line}");
+            }
+        }
         self.network_mounts.clear();
     }
 
@@ -235,6 +247,8 @@ impl CliHost {
             source,
             read_only,
             read_split_bytes,
+            queue_depth,
+            read_worker_count,
             target_id,
         } = request;
         let target_id = target_id.unwrap_or_else(|| self.context.find_first_free_target());
@@ -275,12 +289,15 @@ impl CliHost {
                 )
             }
         };
+        let defaults = DiskConfig::default();
         let disk_config = DiskConfig {
             target_id,
             disk_size_bytes,
+            queue_depth: queue_depth.unwrap_or(defaults.queue_depth),
+            read_worker_count: read_worker_count.unwrap_or(defaults.read_worker_count),
             read_only: read_only || source_read_only,
             read_split_bytes,
-            ..DiskConfig::default()
+            ..defaults
         };
 
         let mut error_text = String::new();

@@ -214,9 +214,9 @@ DiskDrainWriteSlots(
                 slot))) {
             InterlockedIncrement64(&extension->DebugWriteFragmentsIssued);
             DiskTickProgress(extension);
-            DiskCompleteSlot(DeviceExtension, slot, STATUS_SUCCESS);
+            DiskCompleteSlot(DeviceExtension, &slot->Owner, STATUS_SUCCESS);
         } else {
-            DiskCompleteSlot(DeviceExtension, slot, STATUS_BUFFER_TOO_SMALL);
+            DiskCompleteSlot(DeviceExtension, &slot->Owner, STATUS_BUFFER_TOO_SMALL);
         }
 
         DiskFree(slot);

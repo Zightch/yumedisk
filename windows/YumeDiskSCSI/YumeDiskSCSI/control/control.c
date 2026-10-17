@@ -1,5 +1,7 @@
 #include "control.h"
 
+#include "..\queue\read\batch.h"
+
 static
 NTSTATUS
 DiskHandleQueryScsiInfo(
@@ -239,7 +241,7 @@ DiskInitSlotOwnerFromSrb(
 static
 NTSTATUS
 DiskHandleAttachControl(
-    _In_ PDEVICE_CONTEXT Extension,
+    _Inout_ PDEVICE_CONTEXT Extension,
     _Inout_ PYUMEDISK_MESSAGE Message
 )
 {
@@ -271,6 +273,19 @@ DiskHandleAttachControl(
     KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
     if (!NT_SUCCESS(status)) {
         return status;
+    }
+
+    /* An idle endpoint adopts the session here. The claim path deliberately
+       ignores lifecycle commands, so this is the only place a session id is
+       taken over. Stale slot state from a client that died without its close
+       flag is not drained here: what is left of it no longer owns a live
+       request, and neither the close path on the next teardown nor the
+       endpoint's own guard needs it gone in order to make progress. */
+    if (Message->Header.SessionId != 0ull) {
+        KeAcquireSpinLock(&Extension->SessionLock, &oldIrql);
+        Extension->CurrentSessionId = Message->Header.SessionId;
+        Extension->NextEventId = 0;
+        KeReleaseSpinLock(&Extension->SessionLock, oldIrql);
     }
 
     endpoint->MiniportContext = (UINT64)(ULONG_PTR)Extension;
@@ -370,8 +385,8 @@ DiskSubmitControlCommand(
     case YumeDiskCommandSubmitEventSlot:
         status = DiskHandleSubmitEventSlotIoctl(extension, &owner, Message);
         break;
-    case YumeDiskCommandReadAckSlot:
-        status = DiskHandleReadAckSlotIoctl(extension, &owner, Message);
+    case YumeDiskCommandReadBatch:
+        status = DiskHandleReadBatchIoctl(extension, &owner, Message);
         break;
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
@@ -481,26 +496,11 @@ DiskHandleIoControlSrb(
         }
         DiskInitMessageStatus(message, message->Header.Command, status, 0);
         break;
-    case YumeDiskCommandReadAckSlot:
-        Srb->SrbStatus = SRB_STATUS_PENDING;
-        DiskInitSlotOwnerFromSrb(&slotOwner, Srb, message->Header.Command);
-        status = DiskHandleReadAckSlotIoctl(DeviceExtension, &slotOwner, message);
-        if (status == STATUS_PENDING) {
-            return TRUE;
-        }
-        DiskInitMessageStatus(message, message->Header.Command, status, 0);
-        break;
     case YumeDiskCommandAttachControl:
         status = DiskHandleAttachControl(extension, message);
         break;
     case YumeDiskCommandDetachControl:
         status = DiskHandleDetachControl(extension, message);
-        break;
-    case YumeDiskCommandReadAck:
-        status = DiskHandleReadAckIoctl(DeviceExtension, message);
-        if (!NT_SUCCESS(status)) {
-            DiskInitMessageStatus(message, message->Header.Command, status, 0);
-        }
         break;
     case YumeDiskCommandWriteAckBatch:
         status = DiskHandleWriteAckBatchIoctl(DeviceExtension, message, &deferredWriteCompletions);
