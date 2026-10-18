@@ -16,6 +16,10 @@
 #define AK_DISK_SLOT_ENGINE_IDLE_POLL_MAX_MS 200u
 #define AK_DISK_RECOVERABLE_RETRY_DELAY_MS 10u
 
+/* 混合写槽：四分之一的槽保持全尺寸，接大块写；其余只要这么大的数据区，
+   小写投递时每次映射的页数跟着实际写大小走。 */
+#define AK_DISK_SMALL_WRITE_SLOT_BYTES (64u * 1024u)
+
 /* 每个读 worker 交错使用这么多份批次上下文。发两份的设想是：一份在应用侧结算
    （拷贝载荷、组 ack）时，另一份已经在驱动里接着收新的读槽，媒体读不会因为拷贝
    而停摆；驱动侧按组内表头优先填批，所以同一组任意时刻只有一份在攒事件，另一份
@@ -616,6 +620,7 @@ static AK_STATUS AkDiskStageWriteSlot(
         disk->DiskCtx,
         &write_op,
         slot_context->SlotBuffer,
+        slot_context->SlotBufferCapacity,
         header->DataLength == 0u ? NULL : header->Data,
         header->DataLength,
         &replacement_buffer);
@@ -2286,6 +2291,8 @@ static DWORD WINAPI AkDiskWriteWorkerThreadProc(
     AK_STATUS status;
     UINT32 index;
     UINT32 slot_capacity;
+    UINT32 small_slot_capacity;
+    UINT32 large_slot_count;
     BOOLEAN shutting_down;
     BOOLEAN cancel_issued;
     HANDLE* wait_handles;
@@ -2299,6 +2306,17 @@ static DWORD WINAPI AkDiskWriteWorkerThreadProc(
     slot_contexts = NULL;
     wait_handles = NULL;
     slot_capacity = (UINT32)(YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + disk->Params.WriteSlotBytes);
+    /* 混合槽：低索引放全尺寸槽（大块写不被拆碎），其余放 64 KiB 小槽。
+       大槽只留四分之一：Q8 级的大块写每 worker 一个就够，小写才是高并发那一侧。 */
+    large_slot_count = worker->SlotCount / 4u;
+    small_slot_capacity =
+        (UINT32)(YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + AK_DISK_SMALL_WRITE_SLOT_BYTES);
+    if ((large_slot_count == 0u) ||
+        (small_slot_capacity >= slot_capacity) ||
+        ((AK_DISK_SMALL_WRITE_SLOT_BYTES % disk->Params.SectorSize) != 0u)) {
+        large_slot_count = worker->SlotCount;
+    }
+
     shutting_down = FALSE;
     cancel_issued = FALSE;
 
@@ -2322,7 +2340,10 @@ static DWORD WINAPI AkDiskWriteWorkerThreadProc(
     }
 
     for (index = 0u; index < worker->SlotCount; ++index) {
-        status = AkDiskInitializeWriteSlotContext(disk, &slot_contexts[index], slot_capacity);
+        status = AkDiskInitializeWriteSlotContext(
+            disk,
+            &slot_contexts[index],
+            (index < large_slot_count) ? slot_capacity : small_slot_capacity);
         if (status != AK_STATUS_SUCCESS) {
             AkDiskRecordCommandFailure(disk, status);
             AkDiskSetBroken(disk, status);

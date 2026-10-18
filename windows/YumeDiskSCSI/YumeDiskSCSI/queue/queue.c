@@ -81,13 +81,12 @@ DiskHandleSubmitSlotIoctl(
     }
 
     writePayloadBytes = DiskComputeWritePayloadBytes(disk->SectorSize, slotDescriptor->Capacity);
+    /* 槽可以有大有小：小槽省掉每笔投递的映射成本，大槽让大块写不被拆碎。
+       请求的拆分粒度取见过的最大槽，槽的选择在 DiskDrainWriteSlots 里按
+       「能装下这一片的最小槽」做。 */
     KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
-    if (disk->Queue.WriteSlotPayloadBytes == 0) {
+    if (disk->Queue.WriteSlotPayloadBytes < writePayloadBytes) {
         disk->Queue.WriteSlotPayloadBytes = writePayloadBytes;
-    } else if (disk->Queue.WriteSlotPayloadBytes != writePayloadBytes) {
-        KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
-        DiskFree(postedSlot);
-        return STATUS_INVALID_PARAMETER;
     }
 
     InsertTailList(&disk->Queue.PostedWriteSlots, &postedSlot->Link);

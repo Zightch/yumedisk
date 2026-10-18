@@ -170,6 +170,49 @@ DiskCompleteWriteRequest(
     DiskFree(Request);
 }
 
+/* 挑一个装得下这一片的最小已投槽：4K 写用 64K 槽，大块写才碰 1M 槽，每次投递
+   要映射的页数因此跟着实际写大小走。调用者持有 WriteQueueLock，命中时槽已摘链。 */
+static
+PYUME_POSTED_SLOT
+DiskFindSmallestPostedWriteSlotLocked(
+    _In_ PLIST_ENTRY SlotList,
+    _In_ ULONG FragmentBytes
+)
+{
+    PLIST_ENTRY entry;
+    PYUME_POSTED_SLOT best;
+    ULONG bestCapacity;
+    ULONG requiredCapacity;
+
+    if (FragmentBytes > MAXULONG - (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE) {
+        return NULL;
+    }
+
+    requiredCapacity = (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + FragmentBytes;
+    best = NULL;
+    bestCapacity = 0;
+
+    for (entry = SlotList->Flink; entry != SlotList; entry = entry->Flink) {
+        PYUME_POSTED_SLOT candidate;
+
+        candidate = CONTAINING_RECORD(entry, YUME_POSTED_SLOT, Link);
+        if (candidate->Capacity < requiredCapacity) {
+            continue;
+        }
+
+        if (best == NULL || candidate->Capacity < bestCapacity) {
+            best = candidate;
+            bestCapacity = candidate->Capacity;
+        }
+    }
+
+    if (best != NULL) {
+        RemoveEntryList(&best->Link);
+    }
+
+    return best;
+}
+
 VOID
 DiskDrainWriteSlots(
     _In_ PVOID DeviceExtension,
@@ -188,6 +231,7 @@ DiskDrainWriteSlots(
         PYUME_WRITE_REQUEST request;
         PYUME_POSTED_SLOT slot;
         ULONG seq;
+        ULONG fragmentBytes;
 
         queue = &disk->Queue;
         KeAcquireSpinLock(&queue->WriteQueueLock, &oldIrql);
@@ -197,7 +241,19 @@ DiskDrainWriteSlots(
             break;
         }
 
-        slot = CONTAINING_RECORD(RemoveHeadList(&queue->PostedWriteSlots), YUME_POSTED_SLOT, Link);
+        fragmentBytes = request->TotalBytes -
+            (ULONG)((UINT64)request->NextIssueSeq * (UINT64)request->PayloadBytes);
+        if (fragmentBytes > request->PayloadBytes) {
+            fragmentBytes = request->PayloadBytes;
+        }
+
+        slot = DiskFindSmallestPostedWriteSlotLocked(&queue->PostedWriteSlots, fragmentBytes);
+        if (slot == NULL) {
+            /* 没有装得下这一片的槽：留着请求，等下一次投槽再发。 */
+            KeReleaseSpinLock(&queue->WriteQueueLock, oldIrql);
+            break;
+        }
+
         queue->PostedWriteSlotCount--;
         seq = request->NextIssueSeq++;
         KeReleaseSpinLock(&queue->WriteQueueLock, oldIrql);

@@ -141,6 +141,7 @@ pub type AkStageWriteFn = unsafe extern "C" fn(
     disk_ctx: *mut c_void,
     op: *const AkWriteOp,
     slot_buffer: *mut c_void,
+    slot_capacity: u32,
     data_buffer: *const c_void,
     data_length: u32,
     out_replacement_buffer: *mut *mut c_void,

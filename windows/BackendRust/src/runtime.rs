@@ -214,12 +214,9 @@ struct DiskRuntime {
     /// into it, so the runtime lock is not held during that copy. Readers wait
     /// on this instead of on the runtime write lock.
     media_copy_active: AtomicBool,
-    /// Bytes in one write-slot buffer, header included. Every buffer in
-    /// `slot_buffers` was allocated with exactly this length.
-    slot_capacity: AtomicUsize,
-    /// Write-slot buffers the miniport is not holding. `stage_write` takes the
-    /// buffer a completed write filled, so the slot needs a replacement and the
-    /// commit hands the buffer back here instead of freeing the allocation.
+    /// Write-slot buffers the miniport is not holding. Slots come in a few
+    /// sizes (small slots save the per-post mapping cost on small writes), so
+    /// the pool keeps each buffer's own length and matches on it.
     slot_buffers: Mutex<Vec<Vec<u8>>>,
     /// Staged fragments that still own a slot buffer. `stage_write` waits on
     /// this once it reaches the limit, which is what keeps a slow commit from
@@ -254,7 +251,6 @@ impl DiskRuntime {
             staging: StagingStore::new(),
             media_readers: AtomicUsize::new(0),
             media_copy_active: AtomicBool::new(false),
-            slot_capacity: AtomicUsize::new(0),
             slot_buffers: Mutex::new(Vec::new()),
             backlog: Arc::new(StagingBacklog {
                 pending: Mutex::new(0),
@@ -1861,6 +1857,16 @@ fn wait_for_staging_space(runtime: &RwLock<DiskRuntime>) {
     }
 }
 
+/// Takes a pooled buffer of exactly `capacity` bytes, or allocates one. Slots
+/// come in more than one size, so the pool is searched instead of popped: a
+/// LIFO pop would drop a buffer of the wrong size on every mismatch.
+fn take_slot_buffer(pool: &mut Vec<Vec<u8>>, capacity: usize) -> Vec<u8> {
+    match pool.iter().position(|buffer| buffer.len() == capacity) {
+        Some(index) => pool.swap_remove(index),
+        None => vec![0u8; capacity],
+    }
+}
+
 /// Hands one write-slot buffer to AppKernel. The host keeps ownership: the
 /// buffer the miniport fills comes back through `stage_write` and becomes the
 /// staging record itself, so its payload is never copied on the way to media.
@@ -1876,12 +1882,8 @@ unsafe extern "C" fn host_acquire_write_slot_buffer(
     let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
     let capacity = capacity as usize;
     let guard = runtime.read().expect("disk runtime poisoned");
-    guard.slot_capacity.store(capacity, Ordering::Relaxed);
     let mut pool = guard.slot_buffers.lock().expect("slot buffers poisoned");
-    let buffer = match pool.pop() {
-        Some(buffer) if buffer.len() == capacity => buffer,
-        _ => vec![0u8; capacity],
-    };
+    let buffer = take_slot_buffer(&mut pool, capacity);
     let buffer = core::mem::ManuallyDrop::new(buffer);
     buffer.as_ptr() as *mut c_void
 }
@@ -1912,6 +1914,7 @@ unsafe extern "C" fn host_stage_write(
     disk_ctx: *mut c_void,
     op: *const appkernel::AkWriteOp,
     slot_buffer: *mut c_void,
+    slot_capacity: u32,
     data_buffer: *const c_void,
     data_length: u32,
     out_replacement_buffer: *mut *mut c_void,
@@ -1919,6 +1922,7 @@ unsafe extern "C" fn host_stage_write(
     if disk_ctx.is_null()
         || op.is_null()
         || slot_buffer.is_null()
+        || slot_capacity == 0
         || out_replacement_buffer.is_null()
     {
         return appkernel::AK_STATUS_INVALID_PARAMETER;
@@ -1937,10 +1941,7 @@ unsafe extern "C" fn host_stage_write(
     wait_for_staging_space(runtime);
 
     let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
-    let capacity = runtime_guard.slot_capacity.load(Ordering::Relaxed);
-    if capacity == 0 {
-        return appkernel::AK_STATUS_INVALID_PARAMETER;
-    }
+    let capacity = slot_capacity as usize;
 
     /* The slot needs a buffer for its next post before the store takes this
        one; take it from the pool first so the exclusive lock covers only the
@@ -1950,10 +1951,7 @@ unsafe extern "C" fn host_stage_write(
             .slot_buffers
             .lock()
             .expect("slot buffers poisoned");
-        match pool.pop() {
-            Some(buffer) if buffer.len() == capacity => buffer,
-            _ => vec![0u8; capacity],
-        }
+        take_slot_buffer(&mut pool, capacity)
     };
 
     // SAFETY: slot_buffer came from host_acquire_write_slot_buffer, which leaked

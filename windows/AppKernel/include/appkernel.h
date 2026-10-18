@@ -145,6 +145,7 @@ typedef struct AK_DISK_OPS {
         void* disk_ctx,
         const AK_WRITE_OP* op,
         void* slot_buffer,
+        UINT32 slot_capacity,
         const void* data_buffer,
         UINT32 data_length,
         void** out_replacement_buffer);

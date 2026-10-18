@@ -149,6 +149,10 @@ ep2 探针实测（覆盖 114.8 万笔读，4K 与 1M 混合；数字在 session
 
 issue 变便宜后批从约 3.2 掉到约 1.2（刷写线程一被唤醒就把队列取空），单次 flush 的 CPU 从约 196 µs 降到 60–65 µs，刷写线程占用从约 91% 降到约 36%。同窗口 DiskSpd：4K Q1 写 11.89 → 19.26 MiB/s（+62%）、1M Q1 写 2026.55 → 2724.61（+34%）、1M Q8 写 3229.93 → 3963.67（+23%），4K Q8 写持平。**4K Q8/Q32 的写吞吐不再由 ack 刷写线程限制，下一层是上游 SRB 提交/完成与写 worker 排队。** 构建身份、完整表与原始数据见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 和 `Z:\share\perf-20261018\note-wackdirect.txt`。
 
+### 2.5 2026-10-18 混合大小写槽（§3 条目 8 的下一层）
+
+写槽输出缓冲原来一律 1 MiB，每次投槽都为整块建 MDL：写 worker 探针 4K Q8 上 `post_us=31.4/笔`。全 64 KiB 槽把 `post_us` 压到 20.6、4K Q8 写 +33%，但 1M 写被拆成 16 片、Q8 掉 48%。最终改成混合槽：每 worker 四分之一槽保持全尺寸，其余 64 KiB；驱动按「装得下这一片的最小已投槽」选槽，拆分粒度取见过的最大槽 payload。同窗口 A/B（同驱动，只换槽策略）：4K Q8 写 13,336 → 15,876（+19%）、4K Q32 写 13,335–13,642 → 15,523（+15%）、1M Q8 写 3,971 → 3,966–4,014（持平）、读组不变；`post_us` 31.4 → 23.5（−25%）。干净构建 4K Q8 写 15,285/15,106、1M Q8 写 4,063。细节、构建身份与原始数据见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 和 `Z:\share\perf-20261018\note-mixslot.txt`。
+
 ## 3. 工作内容
 
 1. 压每笔读的固定开销。ep2 把 work item 跳转和 `System` worker 线程上那次同步代理从每笔读的路径上去掉了（§2.2 的表），`SubmitQueueTicks` / `IrpPrepTicks` 现在恒为 0。剩下的账按实测：
@@ -337,6 +341,8 @@ issue 变便宜后批从约 3.2 掉到约 1.2（刷写线程一被唤醒就把�
    - 做法：给 `YumeDiskCommandWriteAckBatch` 增加直接控制端点。小型端口 `DiskSubmitControlCommand` 在提交者栈上直接调 `DiskHandleWriteAckBatchIoctl`，KMDF 新增 `ControlSubmitSyncMessage` 与 `ControlHandleWriteAckBatch`，`EvtIoDeviceControl` 增加会话占用与正文校验。协议版本不变。
    - 结果：`issue_us` 158.33/158.65 → 40.91/34.07，`path ack_us` 72.68 → 20.08/35.51，刷写线程占用约 91% → 约 36%。DiskSpd 4K Q1 写 +62%、1M Q1 写 +34%、1M Q8 写 +23%，4K Q8 写持平；4K Q32 写离散大（同构建 14.6k / 14.6k / 10.7k）不下结论。
    - **下一层**：4K Q8/Q32 写现在由上游 SRB 提交/完成与写 worker 排队限制（§2.4），不是 ack 刷写线程；再往下的候选是把 `AckBatchMaxRanges` 的实际批攒起来（当前 wake 太勤，`avgranges≈1.2`），或在写 worker 侧降低每笔的 `post+drain`（本次探针 4K 写约 66 µs/笔）。实现、构建身份与原始数据见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 和 `Z:\share\perf-20261018\note-wackdirect.txt`。
+   - ack 攒批与多刷写线程都被单变量实验否掉：人为等 100 µs 让 `avgranges` 1.34 → 2.87，但 `issue_us` 涨到 143 µs/批、每笔成本不变，4K Q8 写 11,642（更差）；4 条刷写线程共享队列只有 8,861 IOPS（−27%），驱动侧 ack/完成在 `WriteQueueLock` 与 StorPort 上互斥。两条都已回滚。
+   - **写 worker 的 `post` 已降下来（混合槽，§2.5）**：每 worker 四分之一槽全尺寸、其余 64 KiB，驱动按「能装下这一片的最小槽」选，拆分粒度取最大槽 payload。单笔 `post_us` 31.4 → 23.5（−25%），4K Q8 写 +19%、Q32 写 +15%、1M Q8 写持平、读组不变。**4K 写的下一层回到每笔的 `drain`（探针 4K 写约 35 µs/笔，其中 `stage_write` 约 17 µs）与上游 SRB 提交/完成。** 实现、构建身份与原始数据见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 和 `Z:\share\perf-20261018\note-mixslot.txt`。
 
 ## 4. 实现细节
 
