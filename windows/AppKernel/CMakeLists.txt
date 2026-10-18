@@ -8,9 +8,20 @@ add_library(
     src/appkernel.c
     src/common/ak_memory.c
     src/common/ak_status.c
-    src/disk/ak_disk.c
+    src/disk/event/event.c
+    src/disk/lifecycle/lifecycle.c
+    src/disk/read/batch/batch.c
+    src/disk/read/worker/worker.c
+    src/disk/state/state.c
+    src/disk/worker/worker.c
+    src/disk/write/ack/ack.c
+    src/disk/write/slot/slot.c
+    src/disk/write/track/track.c
+    src/disk/write/worker/worker.c
     src/event/ak_event.c
-    src/protocol/ak_protocol.c
+    src/protocol/control/control.c
+    src/protocol/disk/disk.c
+    src/protocol/message/message.c
     src/session/ak_session.c
 )
 

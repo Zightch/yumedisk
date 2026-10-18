@@ -128,7 +128,8 @@
     <ClCompile Include="driver\main.c" />
     <ClCompile Include="session\session.c" />
     <ClCompile Include="transport\runtime.c" />
-    <ClCompile Include="transport\transport.c" />
+    <ClCompile Include="transport\miniport\miniport.c" />
+    <ClCompile Include="transport\slot\slot.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="control\file.h" />
@@ -140,6 +141,8 @@
     <ClInclude Include="session\session.h" />
     <ClInclude Include="transport\runtime.h" />
     <ClInclude Include="transport\transport.h" />
+    <ClInclude Include="transport\miniport\miniport.h" />
+    <ClInclude Include="transport\slot\slot.h" />
   </ItemGroup>
   <Import Project="..\..\shared\YumeDriverSelfSign.targets" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

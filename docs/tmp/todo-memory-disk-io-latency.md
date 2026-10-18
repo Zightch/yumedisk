@@ -14,6 +14,12 @@
 
 已完成部分见 [`docs/progress/2026-10-15.md`](../progress/2026-10-15.md) 的「内存盘链路读延迟修复（P0）」和 [`docs/progress/2026-10-16.md`](../progress/2026-10-16.md)。本节只列还没做的部分。
 
+> 2026-10-18：`AppKernel/src/disk/ak_disk.c`、`AppKernel/src/protocol/ak_protocol.c`、
+> `YumeDiskKMDF/transport/transport.c` 已按开发原则第 5 条拆成组件目录（见
+> [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md)「按开发原则第 5 条拆分」）。
+> 本文 §2、§3 里的旧文件名与行号是当时测量时的布局，用于对照原始探针输出；现行位置以
+> 组件目录为准，规则类引用已更新。
+
 ## 1. 目标要求
 
 - 内存盘在 `vm_win11` 的 DiskSpd 文件测试中，1M 顺序读、1M 顺序写、4K 随机读、4K 随机写四组在 Q1T1 和 Q8T1 下都随队列深度上升。
@@ -435,7 +441,7 @@ ack 那条路的处置：应用侧 154 µs 的派发里，绝大部分是 KMDF �
 
 ### 6.4 边界检查原则
 
-- `queue_depth` 与 worker 数的组合上限继续只在 `AkDiskValidateParams`（`ak_disk.c:1021`）校验，按 `MAXIMUM_WAIT_OBJECTS` 拒绝越界组合。
+- `queue_depth` 与 worker 数的组合上限继续只在 `AkDiskValidateParams`（`AppKernel/src/disk/state/state.c:199`）校验，按 `MAXIMUM_WAIT_OBJECTS` 拒绝越界组合。
 - `SectorSize`、`ReadSplitBytes`、`DataLength` 的约束在 `AkDiskCreate` 和 `DiskFindAdapter` 入口确定，核心搬运路径不再逐笔判断。
 - 驱动侧 slot 描述符的合法组合（`Capacity` 与 slot 类型、`KernelVa` 非零、`EventId` 非零）只在 `DiskHandleSubmitSlotIoctl`、`DiskHandleReadAckIoctl`，以及 KMDF 的 `ControlHandleReadAckSlot`（合并命令入口，`Slot.KernelVa` 和 `PayloadVa` 由内核填，应用侧必须留零）校验一次，下游按成立处理。
 
