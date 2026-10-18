@@ -153,6 +153,12 @@ issue 变便宜后批从约 3.2 掉到约 1.2（刷写线程一被唤醒就把�
 
 写槽输出缓冲原来一律 1 MiB，每次投槽都为整块建 MDL：写 worker 探针 4K Q8 上 `post_us=31.4/笔`。全 64 KiB 槽把 `post_us` 压到 20.6、4K Q8 写 +33%，但 1M 写被拆成 16 片、Q8 掉 48%。最终改成混合槽：每 worker 四分之一槽保持全尺寸，其余 64 KiB；驱动按「装得下这一片的最小已投槽」选槽，拆分粒度取见过的最大槽 payload。同窗口 A/B（同驱动，只换槽策略）：4K Q8 写 13,336 → 15,876（+19%）、4K Q32 写 13,335–13,642 → 15,523（+15%）、1M Q8 写 3,971 → 3,966–4,014（持平）、读组不变；`post_us` 31.4 → 23.5（−25%）。干净构建 4K Q8 写 15,285/15,106、1M Q8 写 4,063。细节、构建身份与原始数据见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 和 `Z:\share\perf-20261018\note-mixslot.txt`。
 
+### 2.6 2026-10-18 4K 写归因、drain 候选与中块槽容量（§3 条目 8 的下一层）
+
+- **4K 写单核归因**：4K Q8 写 12.5k IOPS 时 CPU0 约 99%（其中约 88% 内核），其余 7 个逻辑处理器基本空闲；ack 刷写线程约 0.60 核、约 55 µs CPU/flush、约 1.2 range/批；12 个写 worker 合计约 0.7 核，`stage_write` 约 17 µs/笔。刷写线程钉核没有收益：第二轮自由迁移 12.5k、钉 CPU3 10.4k、钉 CPU0 7.7k（第一轮 base 臂被噪声打低，两臂都约 14.2k，同样没有收益）。**结论：4K 写的上限是集中在 CPU0 的每笔固定内核成本，不是亲和性，也不是深度。**
+- **drain 的批量等待（否掉）**：把逐槽零超时 `WaitForSingleObject` 换成每轮一次 `WaitForMultipleObjects`，4K Q8/Q32 都无可测收益；紧接着 B2 重跑的 A3 回到 B2 的量级（Q8 15,280 对 15,638），说明 A/B 的差值是窗口漂移。已回退。等待系统调用不在关键路径上——4K 写每笔约 35 µs 的 `drain` 里 `stage_write` 占约 17 µs。
+- **中块高深度与大槽容量（假设否掉）**：混合槽全盘只有 24 个全尺寸槽（`large_slot_count = SlotCount / 4`），看上去会卡住 256K/1M 的 Q32。同窗口只换槽分配的 A/B（全 1 MiB 槽 vs 混合槽）：256K Q8 +2.4%、256K Q32 +3.0%（均在噪声内）、1M Q8 −0.5%、1M Q32 +7.0%、64K Q32 **+25.1%**（全大槽更差）、4K Q8 读判据同量级（19.2–21.2k 对 20.7k）。按 Little 定律，Q32 的实际在途只有约 2–3.5 笔（`吞吐 × AvgLat`），远低于 24，槽池不是容量限制；**offered depth 没有变成 in-flight depth** 才是 Q32 与 Q8 持平的原因。**决定：不改 `large_slot_count`，保留 1/4 大槽。** 同一构建在 M2 与 M3 两个时刻的 256K Q32 相差 12%，跨窗口比较不成立。实现、构建身份与原始数据见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md)。
+
 ## 3. 工作内容
 
 1. 压每笔读的固定开销。ep2 把 work item 跳转和 `System` worker 线程上那次同步代理从每笔读的路径上去掉了（§2.2 的表），`SubmitQueueTicks` / `IrpPrepTicks` 现在恒为 0。剩下的账按实测：
@@ -343,6 +349,7 @@ issue 变便宜后批从约 3.2 掉到约 1.2（刷写线程一被唤醒就把�
    - **下一层**：4K Q8/Q32 写现在由上游 SRB 提交/完成与写 worker 排队限制（§2.4），不是 ack 刷写线程；再往下的候选是把 `AckBatchMaxRanges` 的实际批攒起来（当前 wake 太勤，`avgranges≈1.2`），或在写 worker 侧降低每笔的 `post+drain`（本次探针 4K 写约 66 µs/笔）。实现、构建身份与原始数据见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 和 `Z:\share\perf-20261018\note-wackdirect.txt`。
    - ack 攒批与多刷写线程都被单变量实验否掉：人为等 100 µs 让 `avgranges` 1.34 → 2.87，但 `issue_us` 涨到 143 µs/批、每笔成本不变，4K Q8 写 11,642（更差）；4 条刷写线程共享队列只有 8,861 IOPS（−27%），驱动侧 ack/完成在 `WriteQueueLock` 与 StorPort 上互斥。两条都已回滚。
    - **写 worker 的 `post` 已降下来（混合槽，§2.5）**：每 worker 四分之一槽全尺寸、其余 64 KiB，驱动按「能装下这一片的最小槽」选，拆分粒度取最大槽 payload。单笔 `post_us` 31.4 → 23.5（−25%），4K Q8 写 +19%、Q32 写 +15%、1M Q8 写持平、读组不变。**4K 写的下一层回到每笔的 `drain`（探针 4K 写约 35 µs/笔，其中 `stage_write` 约 17 µs）与上游 SRB 提交/完成。** 实现、构建身份与原始数据见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 和 `Z:\share\perf-20261018\note-mixslot.txt`。
+   - **下一层的一次性收尾（2026-10-18）**：4K 写归因为 CPU0 上的单核固定成本（约 99%，其中约 88% 内核），刷写线程钉核更差；drain 的批量等待与「中块高深度被 24 个大槽卡住」两个候选都被单变量实验否掉（Q32 实际在途只有 2–3.5 笔）。详见 §2.6。本轮性能优化到此收工，没有代码改动。
 
 ## 4. 实现细节
 
@@ -465,9 +472,10 @@ ack 那条路的处置：应用侧 154 µs 的派发里，绝大部分是 KMDF �
 - 压测中途不要 kill diskspd：会把队列弄脏，同一会话的读吞吐掉下来且不自行恢复，只能重建盘。整轮跑完再取下一个用例。
 - 一次会话混跑久了读平台会从 30.8k 掉到 21k（§2.3），`rm target=0` + `mem size=1024` + 重新格式化恢复。判断代码回退之前先看是不是这个状态。
 - **每组测量前先跑一组 4K Q32T1 确认在量级上**（1.2.0 批量读构建约 100k，1.1.4 及更早约 30k），不在就先找原因、不记数；同一开机内顺带跑一组 `Y:` 对照，用它的漂移系数折算跨窗口比较。2026-10-17 11:28–11:50 出现过整机层面的掉速：4K Q32 读只有 13～15k，而且**原基线二进制（`AD008E25…` + `8994C0FF…` + `C46506F8…`）同样只有 14905、`C:`（VMware NVMe，不经过我们的驱动）只有 Q1 8343 / Q8 13120 / Q32 13289、1M 随机读 Q4 只有 1640.63 MiB/s**，`Y:` 仍是 170k；同期 DiskSpd 自己报的总 CPU 约 78%（健康时 32%），客机 11:28 重启、12:00 前后未做任何改动自行恢复。最可能是重启后的客机后台负载（更新扫描/Defender/索引）挤掉完成线程，未取到直接证据。**那一段的所有数字都不与 11:00 的矩阵比，也不进文档**（本轮已丢弃一批）。判断顺序：先换基线二进制复测 → 再拿 `C:` 对照 → 两者同样低就停手等环境恢复，不要去改代码。
-- 已知缺陷（2026-10-17，未修）：`rm target=<id>` 之后 `exit`，下一个 `rust-cli` 进程打开会话失败（`open session failed, status=0xC0000001, win32=259`），`pnputil /restart-device ROOT\SCSIADAPTER\0000` 之后恢复。复现条件和根因都没定位，暂不影响同一会话内的 `rm` + `mem`。
+- 已知缺陷（2026-10-17 报，已修）：`rm target=<id>` 之后 `exit`，下一个 `rust-cli` 进程打开会话失败（`open session failed, status=0xC0000001, win32=259`），`pnputil /restart-device ROOT\SCSIADAPTER\0000` 之后恢复。根因在关闭路径：`AkClose` 的 `RemoveAllDisks`（close flag）先把微端口的 `CurrentSessionId` 清零，随后 KMDF 文件清理发 `DetachControl`（仍带已关闭的会话号），而 `DiskClaimSessionLocked` 当时只为 `QueryScsiInfo` 放行，`DetachControl` 便把空槽重新认领成旧号且不再清；下一个会话的 `AttachControl` 带新号 → `STATUS_SHARING_VIOLATION`，设备打开失败，只有重启适配器能复位。`54dc5142` 让 `QueryScsiInfo` / `AttachControl` / `DetachControl` 都不参与认领，并让 attach 显式接管新会话号，缺陷已消。2026-10-18 在含该提交的构建（SCSI `7d6c74a8…`）上复核 4 次会话切换全部正常。
 - 每组取 DiskSpd 文本输出的 `total:` 行，**MiB/s 和 IOPS 两项都记**，与该组的主量纲无关：过去 1M 组只记 MiB/s、4K 组只记 IOPS，两个量纲不能直接比，回算要靠块大小（4 KiB 下 MiB/s = IOPS ÷ 256，256 KiB 下 MiB/s = IOPS ÷ 4，1 MiB 下两者数值相等）。平均延迟和延迟标准差一并记。落盘的 `diskspd.csv` 每行给 `用例, 基线 IOPS, 基线 MiB/s, 当前 IOPS, 当前 MiB/s, 倍数`；进度文档和本 TODO 引用某一组数字时同样给两项，只留了单项的旧数字回算后标注来源。
 - 同一轮里 `X:` 和 `Y:`（ImDisk 内存盘）跑同一组参数，两个目标放同一个开机周期，不拿上一次开机的数字对照。`Y:` 是手工建的 ImDisk RAM 盘，不是系统自带；2026-10-18 下午它已不在（`Get-Disk` 只剩系统盘和 YumeDisk），`ImDskSvc` 启动也不会自动重建。没有 `Y:` 时改用同会话读组做窗口判据：重建盘后先跑 4K Q1/Q8 读，和上一轮同构建的数字比，漂移在 ±15% 内才继续记写组；不要直接拿跨窗口的绝对数相减。
+- 中块（64 KiB–1 MiB）顺序写组比 4K 组更容易受窗口影响：同一构建、同一用例可以相差 12% 以上（2026-10-18 的 256K Q32：1,734.82 → 1,937.49 MiB/s，中间只隔一次重建盘）。这类组只接受同窗口内的交错或连续 A/B，并带上读判据；跨窗口的差值不要当成容量或代码结论。判断「是否被队列深度卡住」先用 DiskSpd 的 `AvgLat` 回算实际在途笔数（`IOPS × AvgLat`），offered depth 不等于 in-flight depth。
 - 每轮替换驱动后，用服务 `ImagePath` 指向的 `C:\Windows\System32\DriverStore\FileRepository\...` 文件核对 SHA-256（§5），再重建并格式化 `X:`，再跑测试。不需要重启：设备管理器要是提示重启，说明还有进程占着设备句柄，先结束它（MCP 自己占用的话用 `terminal_*` 关掉那个会话里跑的程序，不要杀 runner）。
 - `devtidy install --package-root <路径>` 只把包装进 DriverStore、**不重绑设备**（报 `device_kept`，服务 `ImagePath` 仍指旧目录）。要真正切到新包用 `pnputil /add-driver <inf> /install`（SCSI、KMDF 各一次，管理员会话），它会给出新的 `oemNN.inf` 并报 `installed on device`。该版本没有 `/update-driver`。要回退到更旧的包得先 `pnputil /delete-driver <oemNN.inf> /uninstall /force` 把较新的包删掉，设备才会落回旧包。
 - 内核驱动服务不能用 `Get-CimInstance Win32_Service` 查（会查不到），读 `HKLM:\SYSTEM\CurrentControlSet\Services\<name>\ImagePath`；`ImagePath` 形如 `\SystemRoot\System32\DriverStore\...`，核对哈希前把 `\SystemRoot\` 换成 `C:\Windows\`。
