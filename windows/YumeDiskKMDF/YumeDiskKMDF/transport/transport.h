@@ -40,6 +40,17 @@ ControlProxySubmitSlotAsync(
     _In_ size_t DirectBufferSize
 );
 
+/* Synchronous direct call: the miniport runs the command on this thread and
+   never defers it, so the caller gets the finished message back before this
+   returns. Used by commands that do not own a slot (write acks). */
+NTSTATUS
+ControlSubmitSyncMessage(
+    _In_ PCTRL_FILE_CONTEXT Context,
+    _Inout_updates_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize,
+    _Out_ ULONG* BytesReturned
+);
+
 /* One read worker round trip: Batch is the request body as the app built it
    ([YUMEDISK_READ_BATCH][acks]) with KernelVa/Capacity still zero; the proxy
    fills those in from the direct output buffer before the message is sent. A

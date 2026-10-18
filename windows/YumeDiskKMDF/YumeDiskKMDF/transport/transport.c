@@ -499,6 +499,56 @@ ControlOpenMiniportHandle(
 }
 
 NTSTATUS
+ControlSubmitSyncMessage(
+    _In_ PCTRL_FILE_CONTEXT Context,
+    _Inout_updates_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize,
+    _Out_ ULONG* BytesReturned
+)
+{
+    PYUMEDISK_CONTROL_SUBMIT_ROUTINE submit;
+    UINT64 token;
+    NTSTATUS status;
+
+    *BytesReturned = 0;
+    if (Context == NULL || Context->MiniportHandle == NULL || Message == NULL ||
+        MessageSize < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    submit = (PYUMEDISK_CONTROL_SUBMIT_ROUTINE)(ULONG_PTR)Context->ControlSubmitRoutine;
+    token = ControlTransportRuntimeNextToken(Context);
+    if (submit == NULL || token == 0ull) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    /* The message pointer doubles as the completion context: this command has
+       no deferred completion by contract, so it is only used to satisfy the
+       endpoint's non-zero check and to keep the miniport's owner bookkeeping
+       uniform with the slot messages. */
+    status = submit(
+        Context->ControlMiniportContext,
+        (UINT64)(ULONG_PTR)Message,
+        Message,
+        MessageSize,
+        token);
+    if (status == STATUS_PENDING) {
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+
+    if (NT_SUCCESS(status)) {
+        if (Message->Header.Size < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
+            Message->Header.Size > MessageSize) {
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+
+        *BytesReturned = Message->Header.Size;
+    }
+
+    return status;
+}
+
+NTSTATUS
 ControlProxyCommand(
     _In_ PCTRL_FILE_CONTEXT Context,
     _Inout_updates_bytes_(BufferCapacity) PUCHAR Buffer,

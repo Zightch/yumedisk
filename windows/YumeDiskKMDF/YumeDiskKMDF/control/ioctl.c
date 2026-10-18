@@ -498,6 +498,63 @@ ControlHandleReadBatch(
 
 static
 NTSTATUS
+ControlHandleWriteAckBatch(
+    _In_ PCTRL_FILE_CONTEXT Context,
+    _In_ WDFREQUEST Request,
+    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
+    _In_ size_t OutputBufferLength,
+    _In_ UINT64 SessionId
+)
+{
+    NTSTATUS status;
+    PUCHAR outputBuffer;
+    size_t outputSize;
+    ULONG messageSize;
+    ULONG copyLength;
+    ULONG bytesReturned;
+
+    messageSize = InputMessage->Message->Header.Size;
+    if (messageSize < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
+        messageSize < InputMessage->RequestLength) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    outputBuffer = NULL;
+    outputSize = 0;
+    status = ControlGetOutputBuffer(Request, OutputBufferLength, messageSize, &outputBuffer, &outputSize);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    copyLength = InputMessage->RequestLength;
+    if (copyLength > messageSize) {
+        copyLength = messageSize;
+    }
+
+    RtlZeroMemory(outputBuffer, messageSize);
+    RtlCopyMemory(outputBuffer, InputMessage->Buffer, copyLength);
+    ((PYUMEDISK_MESSAGE)outputBuffer)->Header.SessionId = SessionId;
+
+    bytesReturned = 0;
+    status = ControlSubmitSyncMessage(
+        Context,
+        (PYUMEDISK_MESSAGE)outputBuffer,
+        messageSize,
+        &bytesReturned);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    if (bytesReturned < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) {
+        bytesReturned = (ULONG)YUMEDISK_MESSAGE_BASE_SIZE;
+    }
+
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, bytesReturned);
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
 ControlHandlePostWriteSlot(
     _In_ PCTRL_FILE_CONTEXT Context,
     _In_ WDFREQUEST Request,
@@ -650,6 +707,31 @@ ControlEvtIoDeviceControl(
         return;
     }
 
+    if (command == YumeDiskCommandWriteAckBatch) {
+        sessionContext = NULL;
+        status = ControlSessionAcquire(fileObject, &sessionContext, &sessionId);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(Request, status);
+            return;
+        }
+
+        status = ControlValidateWriteAckBatchPayload(
+            inputMessage.Message->Payload,
+            inputMessage.Message->Header.PayloadLength);
+        if (!NT_SUCCESS(status)) {
+            ControlSessionRelease(sessionContext);
+            WdfRequestComplete(Request, status);
+            return;
+        }
+
+        status = ControlHandleWriteAckBatch(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
+        ControlSessionRelease(sessionContext);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(Request, status);
+        }
+        return;
+    }
+
     if (command == YumeDiskCommandPostWriteSlot) {
         sessionContext = NULL;
         status = ControlSessionAcquireSlot(fileObject, &sessionContext, &sessionId);
@@ -756,22 +838,6 @@ ControlEvtIoDeviceControl(
         ControlSessionRelease(sessionContext);
         return;
     }
-    case YumeDiskCommandWriteAckBatch:
-        status = ControlValidateWriteAckBatchPayload(
-            inputMessage.Message->Payload,
-            inputMessage.Message->Header.PayloadLength);
-        if (!NT_SUCCESS(status)) {
-            ControlSessionRelease(sessionContext);
-            WdfRequestComplete(Request, status);
-            return;
-        }
-
-        status = ControlProxyMessage(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId, NULL);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
-        }
-        ControlSessionRelease(sessionContext);
-        return;
     case YumeDiskCommandCancelSlot:
         status = ControlValidateCancelSlotPayload(
             inputMessage.Message->Payload,

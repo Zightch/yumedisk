@@ -388,6 +388,21 @@ DiskSubmitControlCommand(
     case YumeDiskCommandReadBatch:
         status = DiskHandleReadBatchIoctl(extension, &owner, Message);
         break;
+    case YumeDiskCommandWriteAckBatch:
+    {
+        /* Write acks are synchronous: the caller waits for this call to
+           return, so the SRBs this batch settles are completed before the
+           command reports back, exactly like the SRB_IO_CONTROL path. */
+        LIST_ENTRY deferredWriteCompletions;
+
+        InitializeListHead(&deferredWriteCompletions);
+        status = DiskHandleWriteAckBatchIoctl(extension, Message, &deferredWriteCompletions);
+        if (!NT_SUCCESS(status)) {
+            DiskInitMessageStatus(Message, Message->Header.Command, status, 0);
+        }
+        DiskCompleteDeferredWriteCompletions(extension, &deferredWriteCompletions);
+        break;
+    }
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
