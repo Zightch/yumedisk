@@ -3870,6 +3870,7 @@ dependencies = [
  "url",
  "windows-sys 0.59.0",
  "yddr",
+ "yddr-product",
 ]
 
 [[package]]
@@ -5503,6 +5504,16 @@ dependencies = [
  "sha2",
  "thiserror 2.0.18",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "yddr-product"
+version = "0.1.0"
+dependencies = [
+ "backend_rust",
+ "cache",
+ "network_core",
+ "yddr",
 ]
 
 [[package]]

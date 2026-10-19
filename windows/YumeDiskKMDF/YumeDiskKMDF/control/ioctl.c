@@ -605,15 +605,18 @@ ControlValidateWriteBatchPayload(
     PYUMEDISK_WRITE_BATCH batch;
     UINT64 required;
 
-    if (InputMessage->Message->Header.PayloadLength != (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE ||
+    if (InputMessage->Message->Header.PayloadLength < (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE ||
         InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
         return STATUS_INVALID_PARAMETER;
     }
 
     batch = (PYUMEDISK_WRITE_BATCH)InputMessage->Message->Payload;
     if (batch->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS ||
+        batch->AckCount > YUMEDISK_WRITE_BATCH_MAX_ACKS ||
         batch->KernelVa != 0ull ||
         batch->Capacity != 0u ||
+        InputMessage->Message->Header.PayloadLength !=
+            (ULONG)YUMEDISK_WRITE_BATCH_REQUEST_SIZE(batch->AckCount) ||
         (batch->SlotCount != 0 &&
          (batch->SlotCapacity < (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE ||
           InputMessage->Message->Header.TxId == 0))) {
@@ -663,7 +666,8 @@ ControlHandleWriteBatch(
         InputMessage->Message->Header.TargetId,
         outputBuffer,
         outputSize,
-        batch);
+        batch,
+        InputMessage->Message->Header.PayloadLength);
 }
 
 static

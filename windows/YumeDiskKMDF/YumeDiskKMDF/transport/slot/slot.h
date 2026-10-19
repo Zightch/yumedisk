@@ -32,9 +32,10 @@ ControlProxyReadBatchAsync(
 
 /* One write worker round trip: Batch is the request body as the app built it
    with KernelVa/Capacity still zero; the proxy fills those in from the direct
-   output buffer before the message is sent. SlotCount slots of SlotCapacity
-   bytes each follow the result record in the output buffer. A batch with
-   SlotCount == 0 is a flush and settles inline. */
+   output buffer before the message is sent. PayloadLength covers the header and
+   the Batch->AckCount acks that follow it. SlotCount slots of SlotCapacity bytes
+   each follow the result record in the output buffer. A batch with SlotCount ==
+   0 is a flush and settles inline. */
 NTSTATUS
 ControlProxyWriteBatchAsync(
     _In_ PCTRL_FILE_CONTEXT Context,
@@ -44,7 +45,8 @@ ControlProxyWriteBatchAsync(
     _In_ UINT32 TargetId,
     _In_ PUCHAR DirectBuffer,
     _In_ size_t DirectBufferSize,
-    _In_ const YUMEDISK_WRITE_BATCH* Batch
+    _In_ const YUMEDISK_WRITE_BATCH* Batch,
+    _In_ ULONG PayloadLength
 );
 
 NTSTATUS

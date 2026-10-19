@@ -37,6 +37,7 @@ use super::CACHE_QUIESCE_TIMEOUT;
 use super::DiskSessionAtIo;
 use super::InvalidationDispatch;
 use super::MediaPath;
+use super::NetworkCacheDefaults;
 use super::NetworkMedia;
 use super::default_cache_config;
 use super::map_network_error_to_backend_error;
@@ -78,7 +79,7 @@ fn default_runtime_config_handle() -> network_core::config::NetworkRuntimeConfig
 #[test]
 fn default_cache_config_uses_memory_temp_backend() {
     let temp_dir = test_temp_dir("tauri-network-media-default-config");
-    let config = default_cache_config(temp_dir.clone());
+    let config = default_cache_config(NetworkCacheDefaults::default(), temp_dir.clone());
 
     assert_eq!(config.fifo_capacity_blocks, 1536);
     assert_eq!(config.lru_capacity_blocks, 768);
@@ -166,6 +167,7 @@ fn read_locked_splits_large_requests_by_raw_limit_on_bypass_path() {
         sample_metadata(u64::from(MAX_DATA_PLANE_RAW_BYTES) + 4, true),
         false,
         true,
+        NetworkCacheDefaults::default(),
     )
     .expect("bind should succeed");
     assert!(!media.cache_enabled());
@@ -265,6 +267,7 @@ fn write_locked_flushes_cached_block_before_drop() {
         sample_metadata(block_size as u64, false),
         false,
         true,
+        NetworkCacheDefaults::default(),
     )
     .expect("bind should succeed");
     assert!(media.cache_enabled());
@@ -372,7 +375,9 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
         remote_disk_id: "A1b2C3d4E5f6G7h8".to_string(),
         disk_size_bytes: 100,
         read_only: false,
+        cache_enabled: true,
         invalidation,
+        _diagnostic_registrations: Default::default(),
         path: Some(MediaPath::CachedRw {
             session,
             cache,
@@ -407,6 +412,7 @@ fn read_locked_marks_media_invalid_when_session_is_terminal() {
         },
         false,
         false,
+        NetworkCacheDefaults::default(),
     )
     .expect("bind should succeed")
     .with_invalidation_handler({
@@ -440,6 +446,7 @@ fn configured_read_only_rejects_write_when_metadata_is_writable() {
         },
         true,
         true,
+        NetworkCacheDefaults::default(),
     )
     .expect("bind should succeed");
     assert!(!media.cache_enabled());
@@ -466,6 +473,7 @@ fn writable_media_bypasses_cache_when_cache_option_is_off() {
         },
         false,
         false,
+        NetworkCacheDefaults::default(),
     )
     .expect("bind should succeed");
 

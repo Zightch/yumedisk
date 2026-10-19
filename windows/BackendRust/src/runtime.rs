@@ -228,6 +228,13 @@ struct DiskRuntime {
     /// it yet. A commit waits for this to drop to zero before it writes, so the
     /// bytes behind a handed-out pointer cannot change under the copy.
     media_readers: AtomicUsize,
+    /// Write fragments whose media address was handed to the miniport and whose
+    /// payload it will copy when it settles the ack. While this is non-zero a
+    /// read source lease could alias a copy the driver is about to make, so
+    /// `read_source` declines and the read goes through the copy path. The
+    /// count comes back through `release_write_targets` once the post carrying
+    /// those acks has completed.
+    direct_writes: AtomicUsize,
     /// True while a commit has the media instance out of `media` and is copying
     /// into it, so the runtime lock is not held during that copy. Readers wait
     /// on this instead of on the runtime write lock.
@@ -268,6 +275,7 @@ impl DiskRuntime {
             media: DiskMediaState { instance: None },
             staging: StagingStore::new(),
             media_readers: AtomicUsize::new(0),
+            direct_writes: AtomicUsize::new(0),
             media_copy_active: AtomicBool::new(false),
             slot_buffers: Mutex::new(Vec::new()),
             backlog: Arc::new(StagingBacklog {
@@ -2157,6 +2165,17 @@ unsafe extern "C" fn host_read_source(
     };
 
     runtime_guard.media_readers.fetch_add(1, Ordering::AcqRel);
+    /* A direct write may copy into media when its ack is settled. The two sides
+       cannot both win: whoever took the counter second sees the other one and
+       backs out, so a handed-out source pointer never aliases that copy. */
+    if runtime_guard.direct_writes.load(Ordering::Acquire) != 0 {
+        let _ = runtime_guard.media_readers.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |count| Some(count.saturating_sub(1)),
+        );
+        return appkernel::AK_STATUS_NOT_SUPPORTED;
+    }
     unsafe {
         *out_source = source as *const c_void;
         *out_data_length = op.data_length;
@@ -2179,6 +2198,81 @@ unsafe extern "C" fn host_release_read_sources(disk_ctx: *mut c_void, lease_coun
     );
 }
 
+/// Write-side mirror of `host_read_source`: hands the miniport the media
+/// address for one write fragment so it copies the payload straight into media
+/// while settling the ack. Every success holds the range against new read
+/// leases; `host_release_write_targets` drops the hold once the post carrying
+/// those acks has completed.
+unsafe extern "C" fn host_write_target(
+    disk_ctx: *mut c_void,
+    op: *const appkernel::AkWriteOp,
+    out_target: *mut *mut c_void,
+) -> appkernel::AkStatus {
+    if disk_ctx.is_null() || op.is_null() || out_target.is_null() {
+        return appkernel::AK_STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: pointers validated above and owned by AppKernel callback contract.
+    unsafe { *out_target = core::ptr::null_mut() };
+
+    let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
+    let op = unsafe { &*op };
+    let length = op.data_length as usize;
+    if length == 0 {
+        return appkernel::AK_STATUS_NOT_SUPPORTED;
+    }
+
+    let begin = op.offset_bytes;
+    let end = begin.saturating_add(u64::from(op.data_length));
+    let runtime_guard = read_lock_when_media_is_ready(runtime);
+    if end < begin || end > runtime_guard.metadata.disk_size_bytes {
+        return appkernel::AK_STATUS_NOT_SUPPORTED;
+    }
+
+    /* A staged record for the same range has not reached media yet; commit wins
+       so the caller's later command observes the same order it would have. */
+    if runtime_guard.staging.overlaps_locked(begin, length) {
+        return appkernel::AK_STATUS_NOT_SUPPORTED;
+    }
+
+    let Some(media) = runtime_guard.media.instance.as_ref() else {
+        return appkernel::AK_STATUS_UNSUCCESSFUL;
+    };
+    let Some(target) = media.target_ptr(begin, length) else {
+        return appkernel::AK_STATUS_NOT_SUPPORTED;
+    };
+
+    runtime_guard.direct_writes.fetch_add(1, Ordering::AcqRel);
+    /* Same gate as `host_read_source`, from the other side: whoever took its
+       counter second sees the other one and backs out, so a handed-out source
+       pointer never aliases this copy. */
+    if runtime_guard.media_readers.load(Ordering::Acquire) != 0 {
+        let _ = runtime_guard.direct_writes.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |count| Some(count.saturating_sub(1)),
+        );
+        return appkernel::AK_STATUS_NOT_SUPPORTED;
+    }
+
+    unsafe { *out_target = target as *mut c_void };
+    appkernel::AK_STATUS_SUCCESS
+}
+
+unsafe extern "C" fn host_release_write_targets(disk_ctx: *mut c_void, target_count: u32) {
+    if disk_ctx.is_null() || target_count == 0 {
+        return;
+    }
+
+    // SAFETY: pointers validated above and owned by AppKernel callback contract.
+    let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
+    let runtime_guard = runtime.read().expect("disk runtime poisoned");
+    let _ = runtime_guard.direct_writes.fetch_update(
+        Ordering::AcqRel,
+        Ordering::Acquire,
+        |count| Some(count.saturating_sub(target_count as usize)),
+    );
+}
+
 const AK_DISK_OPS: appkernel::AkDiskOps = appkernel::AkDiskOps {
     read_bytes: Some(host_read_bytes),
     acquire_write_slot_buffer: Some(host_acquire_write_slot_buffer),
@@ -2187,6 +2281,8 @@ const AK_DISK_OPS: appkernel::AkDiskOps = appkernel::AkDiskOps {
     on_event: Some(host_on_disk_event),
     read_source: Some(host_read_source),
     release_read_sources: Some(host_release_read_sources),
+    write_target: Some(host_write_target),
+    release_write_targets: Some(host_release_write_targets),
 };
 
 /// Takes the disk runtime read lock once no commit is copying into the media.

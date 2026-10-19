@@ -7,6 +7,7 @@ use network_core::client::NetworkClientError;
 
 use crate::api_error::ApiError;
 use crate::backend::config_service;
+use crate::backend::network_media::NetworkCacheDefaults;
 use crate::backend::network_media::NetworkMedia;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::disk_runtime::RemovedDiskRuntime;
@@ -25,7 +26,7 @@ pub fn mount_network_disk(
     network_client_mutex: &Mutex<NetworkClientState>,
     local_disk_id: &str,
 ) -> Result<u32, ApiError> {
-    let (key, disk_name, configured_read_only, cache_enabled, read_split_bytes) = {
+    let (key, disk_name, configured_read_only, cache_enabled) = {
         let runtime = runtime_store
             .find_runtime(local_disk_id)
             .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
@@ -51,7 +52,6 @@ pub fn mount_network_disk(
             runtime.disk_name().to_string(),
             runtime.configured_read_only(),
             runtime.network_cache_enabled().unwrap_or(false),
-            runtime.read_split_bytes(),
         )
     };
 
@@ -99,6 +99,7 @@ pub fn mount_network_disk(
         opened_session.metadata,
         configured_read_only,
         cache_enabled,
+        NetworkCacheDefaults::default(),
     )
     .map(|media| {
         media.with_invalidation_handler({
@@ -111,7 +112,10 @@ pub fn mount_network_disk(
         sector_size: config_service::query_disk_sector_size_bytes(),
         disk_size_bytes: opened_session.metadata.disk_size_bytes,
         read_only: configured_read_only || opened_session.metadata.read_only,
-        read_split_bytes,
+        // rust-cli mounts network disks without read splitting: the network
+        // session already pipelines requests, and splitting here only adds
+        // round trips.
+        read_split_bytes: 0,
         friendly_name: disk_name,
         ..DiskConfig::default()
     };

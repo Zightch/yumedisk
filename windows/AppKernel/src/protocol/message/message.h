@@ -66,7 +66,9 @@ AK_STATUS AkProtocolPrepareWriteBatch(
     UINT64 tx_id,
     UINT32 slot_count,
     UINT32 slot_capacity,
-    UINT32 group_id);
+    UINT32 group_id,
+    const YUMEDISK_WRITE_ACK_RANGE* ack_ranges,
+    UINT32 ack_count);
 
 AK_STATUS AkProtocolFlushWriteBatches(
     HANDLE file,

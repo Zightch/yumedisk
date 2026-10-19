@@ -343,7 +343,8 @@ AK_STATUS AkDiskHandleReadBatchCompletion(
     YUMEDISK_READ_BATCH_ACK ack_records[YUMEDISK_READ_BATCH_MAX_ACKS],
     UINT32* out_ack_count,
     UINT32* out_event_count,
-    UINT32* out_pending_count)
+    UINT32* out_pending_count,
+    BOOLEAN* out_idle)
 {
     AK_STATUS status;
     AK_STATUS event_status;
@@ -359,6 +360,7 @@ AK_STATUS AkDiskHandleReadBatchCompletion(
     *out_ack_count = 0u;
     *out_event_count = 0u;
     *out_pending_count = 0u;
+    *out_idle = FALSE;
 
     batch_context->Active = FALSE;
     batch_context->BatchId = 0ull;
@@ -399,7 +401,8 @@ AK_STATUS AkDiskHandleReadBatchCompletion(
 
     *out_pending_count = result->PendingReadCount;
 
-    event_count = result->EventCount;
+    *out_idle = (BOOLEAN)((result->EventCount & YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE) != 0u);
+    event_count = result->EventCount & ~YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE;
     if (event_count > slot_count) {
         AkDiskRecordProtocolFailure(disk, AK_STATUS_UNSUCCESSFUL);
         event_count = 0u;

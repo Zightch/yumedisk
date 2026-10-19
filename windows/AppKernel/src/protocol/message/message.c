@@ -218,21 +218,25 @@ AK_STATUS AkProtocolPrepareWriteBatch(
     UINT64 tx_id,
     UINT32 slot_count,
     UINT32 slot_capacity,
-    UINT32 group_id)
+    UINT32 group_id,
+    const YUMEDISK_WRITE_ACK_RANGE* ack_ranges,
+    UINT32 ack_count)
 {
     PYUMEDISK_WRITE_BATCH payload;
     AK_STATUS status;
 
     if ((slot_count > YUMEDISK_WRITE_BATCH_MAX_SLOTS) ||
+        (ack_count > YUMEDISK_WRITE_BATCH_MAX_ACKS) ||
         ((slot_count != 0u) &&
-         (slot_capacity < (UINT32)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE))) {
+         (slot_capacity < (UINT32)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE)) ||
+        ((ack_count != 0u) && (ack_ranges == NULL))) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
     status = AkProtocolMessageReset(
         request,
         YumeDiskCommandWriteBatch,
-        (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE,
+        (ULONG)YUMEDISK_WRITE_BATCH_REQUEST_SIZE(ack_count),
         session_id,
         tx_id,
         target_id,
@@ -249,6 +253,15 @@ AK_STATUS AkProtocolPrepareWriteBatch(
     payload->SlotCount = slot_count;
     payload->SlotCapacity = slot_capacity;
     payload->GroupId = group_id;
+    payload->AckCount = ack_count;
+
+    if (ack_count != 0u) {
+        (void)memcpy(
+            payload + 1,
+            ack_ranges,
+            (size_t)ack_count * sizeof(YUMEDISK_WRITE_ACK_RANGE));
+    }
+
     return AK_STATUS_SUCCESS;
 }
 
@@ -278,6 +291,8 @@ AK_STATUS AkProtocolFlushWriteBatches(
         0ull,
         0u,
         0u,
+        0u,
+        NULL,
         0u);
     if (status == AK_STATUS_SUCCESS) {
         status = AkProtocolSendMessage(file, &buffer);

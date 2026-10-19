@@ -25,6 +25,15 @@ DiskBitmapWordCount(
 }
 
 static
+NTSTATUS
+DiskSettleWriteAckRange(
+    _In_ PDEVICE_CONTEXT Extension,
+    _In_ PYUME_DISK Disk,
+    _In_ const YUMEDISK_WRITE_ACK_RANGE* Range,
+    _Inout_ PLIST_ENTRY DeferredWriteCompletions
+);
+
+static
 PYUME_WRITE_REQUEST
 DiskAllocWriteRequest(
     _In_ PSTORAGE_REQUEST_BLOCK Srb,
@@ -225,10 +234,11 @@ DiskFindSmallestPostedWriteSlotLocked(
 }
 
 /* 挑一个装得下这一片的、容量最小的已投批，并在锁内占下一个槽（NextSlot++
-   与 InFlight++）。同容量时轮转：用过的批移到表尾，下一笔写落到下一个批上，
-   这样多个 worker 的批会一起被填满、并行完成；如果只往最前面一个批里灌，
-   低并发时其它批永远空着，高并发时又只能一个批接一个批地串行收摊。
-   批次始终留在投递表里，冲刷/取消因此能看见它。
+   与 InFlight++）。同容量时优先填已经动过的批（NextSlot 最大者），填满了才
+   换下一个：并发低于总槽数时，写集中到少数几个批里，这些批能靠「填满」自然
+   收摊，不必等应用等不及了再发冲刷；若按批轮转，几十个并发写会摊成几十个
+   半满批，每批都要等一次冲刷，延迟由冲刷窗口决定。容量不同时仍选最小容量，
+   小块写不会占掉大槽。批次始终留在投递表里，冲刷/取消因此能看见它。
    调用者持有 WriteQueueLock。命中时返回到批和槽号。 */
 static
 PYUME_WRITE_BATCH
@@ -262,7 +272,10 @@ DiskReservePostedWriteBatchLocked(
             continue;
         }
 
-        if (best == NULL || candidate->SlotCapacity < bestCapacity) {
+        if (best == NULL ||
+            candidate->SlotCapacity < bestCapacity ||
+            (candidate->SlotCapacity == bestCapacity &&
+             candidate->NextSlot > best->NextSlot)) {
             best = candidate;
             bestCapacity = candidate->SlotCapacity;
         }
@@ -552,8 +565,7 @@ DiskHandleWriteBatchIoctl(
     ULONG writePayloadBytes;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
-    if (Message->Header.PayloadLength < (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE ||
-        Message->Header.TargetId >= extension->MaxTargets ||
+    if (Message->Header.TargetId >= extension->MaxTargets ||
         !DiskIsUsableTargetId(Message->Header.TargetId)) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -561,7 +573,9 @@ DiskHandleWriteBatchIoctl(
     request = (PYUMEDISK_WRITE_BATCH)Message->Payload;
     if (request->KernelVa == 0ull ||
         request->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS ||
-        Message->Header.PayloadLength < (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE) {
+        request->AckCount > YUMEDISK_WRITE_BATCH_MAX_ACKS ||
+        Message->Header.PayloadLength <
+            (ULONG)YUMEDISK_WRITE_BATCH_REQUEST_SIZE(request->AckCount)) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -580,6 +594,44 @@ DiskHandleWriteBatchIoctl(
     result = (PYUMEDISK_WRITE_BATCH_RESULT)(ULONG_PTR)request->KernelVa;
     result->FilledCount = 0;
     result->PendingWriteCount = 0;
+    result->AckFailureCount = 0;
+    result->AckFailureStatus = 0;
+
+    /* Settle the acks this poster carried before posting its new slots, the
+       same order the read batch uses. The SRBs they complete are released
+       outside the queue lock, before the batch is inserted. */
+    if (request->AckCount != 0u) {
+        const YUMEDISK_WRITE_ACK_RANGE* ranges;
+        LIST_ENTRY deferredWriteCompletions;
+        ULONG rangeIndex;
+        UINT32 failureCount;
+        LONG failureStatus;
+
+        ranges = (const YUMEDISK_WRITE_ACK_RANGE*)(request + 1);
+        failureCount = 0u;
+        failureStatus = 0;
+
+        InitializeListHead(&deferredWriteCompletions);
+        for (rangeIndex = 0u; rangeIndex < request->AckCount; ++rangeIndex) {
+            NTSTATUS rangeStatus;
+
+            rangeStatus = DiskSettleWriteAckRange(
+                extension,
+                disk,
+                &ranges[rangeIndex],
+                &deferredWriteCompletions);
+            if (!NT_SUCCESS(rangeStatus)) {
+                if (failureCount == 0u) {
+                    failureStatus = rangeStatus;
+                }
+                failureCount += 1u;
+            }
+        }
+        DiskCompleteDeferredWriteCompletions(DeviceExtension, &deferredWriteCompletions);
+
+        result->AckFailureCount = failureCount;
+        result->AckFailureStatus = failureStatus;
+    }
 
     if (request->SlotCount == 0) {
         DiskFlushWriteBatches(DeviceExtension, (UCHAR)Message->Header.TargetId);
@@ -680,6 +732,111 @@ DiskQueueWriteSrb(
     return STATUS_PENDING;
 }
 
+/* Settle one ack range: find the write request it belongs to, mark the range
+   acked, and hand the request to the deferred list when this range completes
+   it. Returns the range status; the caller turns a failure into either a
+   per-range failure entry (standalone ack command) or an aggregate count
+   (piggybacked on a write batch). The spin lock is dropped before anything
+   completes, so this is safe on every control path. */
+static
+NTSTATUS
+DiskSettleWriteAckRange(
+    _In_ PDEVICE_CONTEXT Extension,
+    _In_ PYUME_DISK Disk,
+    _In_ const YUMEDISK_WRITE_ACK_RANGE* Range,
+    _Inout_ PLIST_ENTRY DeferredWriteCompletions
+)
+{
+    PYUME_WRITE_REQUEST completedRequest;
+    NTSTATUS rangeStatus;
+    KIRQL oldIrql;
+    UINT64 endSeq64;
+
+    completedRequest = NULL;
+    rangeStatus = STATUS_SUCCESS;
+    endSeq64 = (UINT64)Range->SeqBase + Range->SeqCount;
+
+    if (Range->EventId == 0 ||
+        Range->SeqCount == 0 ||
+        endSeq64 > MAXULONG) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* Direct ack: the app left the payload in the batch output buffer and
+       pointed MediaVa at its backing store. Copy it here, on the submitter's
+       thread and in the submitter's process context, before the SRB is
+       allowed to complete. The copy is idempotent, so doing it before the
+       bookkeeping checks below costs nothing when the ack turns out to be a
+       duplicate; the addresses are app-supplied on the same trust as the
+       batch's own KernelVa. */
+    if ((Range->Flags & YUMEDISK_WRITE_ACK_FLAG_DIRECT) != 0u &&
+        NT_SUCCESS(Range->IoStatus)) {
+        if (Range->SourceVa == 0ull ||
+            Range->MediaVa == 0ull ||
+            Range->DataLength == 0u ||
+            Range->DataLength > YUMEDISK_SCSI_MAX_TRANSFER_BYTES) {
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        RtlCopyMemory(
+            (PVOID)(ULONG_PTR)Range->MediaVa,
+            (const VOID*)(ULONG_PTR)Range->SourceVa,
+            (SIZE_T)Range->DataLength);
+    }
+
+    KeAcquireSpinLock(&Disk->Queue.WriteQueueLock, &oldIrql);
+    {
+        PYUME_WRITE_REQUEST request;
+        ULONG seq;
+
+        request = DiskFindWriteRequestByEventIdLocked(&Disk->Queue, Range->EventId);
+        if (request == NULL) {
+            rangeStatus = STATUS_NOT_FOUND;
+        } else if (!NT_SUCCESS(DiskInitializeWriteRequestLocked(request, Disk->Queue.WriteSlotPayloadBytes))) {
+            rangeStatus = STATUS_INVALID_PARAMETER;
+        } else if (endSeq64 > request->TotalSeq || endSeq64 > request->NextIssueSeq) {
+            rangeStatus = STATUS_INVALID_PARAMETER;
+        } else {
+            for (seq = Range->SeqBase; seq < (ULONG)endSeq64; ++seq) {
+                if (RtlCheckBit(&request->AckedBitmap, seq)) {
+                    rangeStatus = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+            }
+
+            if (NT_SUCCESS(rangeStatus)) {
+                for (seq = Range->SeqBase; seq < (ULONG)endSeq64; ++seq) {
+                    RtlSetBits(&request->AckedBitmap, seq, 1);
+                }
+
+                request->AckedCount += Range->SeqCount;
+                InterlockedAdd64(&Extension->DebugWriteAcksApplied, Range->SeqCount);
+
+                if (!NT_SUCCESS(Range->IoStatus)) {
+                    request->FinalStatus = Range->IoStatus;
+                    RemoveEntryList(&request->Link);
+                    Disk->Queue.PendingWriteCount--;
+                    DiskResetWriteSlotShapeLocked(&Disk->Queue);
+                    completedRequest = request;
+                } else if (request->AckedCount == request->TotalSeq) {
+                    RemoveEntryList(&request->Link);
+                    Disk->Queue.PendingWriteCount--;
+                    DiskResetWriteSlotShapeLocked(&Disk->Queue);
+                    completedRequest = request;
+                }
+            }
+        }
+    }
+    KeReleaseSpinLock(&Disk->Queue.WriteQueueLock, oldIrql);
+
+    if (NT_SUCCESS(rangeStatus) && completedRequest != NULL) {
+        InsertTailList(DeferredWriteCompletions, &completedRequest->Link);
+        DiskTickProgress(Extension);
+    }
+
+    return rangeStatus;
+}
+
 NTSTATUS
 DiskHandleWriteAckBatchIoctl(
     _In_ PVOID DeviceExtension,
@@ -716,72 +873,14 @@ DiskHandleWriteAckBatchIoctl(
     failureCount = 0;
 
     for (index = 0; index < batch->RangeCount; ++index) {
-        PYUMEDISK_WRITE_ACK_RANGE range;
-        PYUME_WRITE_REQUEST completedRequest;
         NTSTATUS rangeStatus;
-        KIRQL oldIrql;
-        UINT64 endSeq64;
 
-        range = &batch->Ranges[index];
-        completedRequest = NULL;
-        rangeStatus = STATUS_SUCCESS;
-        endSeq64 = (UINT64)range->SeqBase + range->SeqCount;
-
-        if (range->EventId == 0 ||
-            range->SeqCount == 0 ||
-            endSeq64 > MAXULONG) {
-            rangeStatus = STATUS_INVALID_PARAMETER;
-        } else {
-            KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
-            {
-                PYUME_WRITE_REQUEST request;
-                ULONG seq;
-
-                request = DiskFindWriteRequestByEventIdLocked(&disk->Queue, range->EventId);
-                if (request == NULL) {
-                    rangeStatus = STATUS_NOT_FOUND;
-                } else if (!NT_SUCCESS(DiskInitializeWriteRequestLocked(request, disk->Queue.WriteSlotPayloadBytes))) {
-                    rangeStatus = STATUS_INVALID_PARAMETER;
-                } else if (endSeq64 > request->TotalSeq || endSeq64 > request->NextIssueSeq) {
-                    rangeStatus = STATUS_INVALID_PARAMETER;
-                } else {
-                    for (seq = range->SeqBase; seq < (ULONG)endSeq64; ++seq) {
-                        if (RtlCheckBit(&request->AckedBitmap, seq)) {
-                            rangeStatus = STATUS_INVALID_PARAMETER;
-                            break;
-                        }
-                    }
-
-                    if (NT_SUCCESS(rangeStatus)) {
-                        for (seq = range->SeqBase; seq < (ULONG)endSeq64; ++seq) {
-                            RtlSetBits(&request->AckedBitmap, seq, 1);
-                        }
-
-                        request->AckedCount += range->SeqCount;
-                        InterlockedAdd64(&extension->DebugWriteAcksApplied, range->SeqCount);
-
-                        if (!NT_SUCCESS(range->IoStatus)) {
-                            request->FinalStatus = range->IoStatus;
-                            RemoveEntryList(&request->Link);
-                            disk->Queue.PendingWriteCount--;
-                            DiskResetWriteSlotShapeLocked(&disk->Queue);
-                            completedRequest = request;
-                        } else if (request->AckedCount == request->TotalSeq) {
-                            RemoveEntryList(&request->Link);
-                            disk->Queue.PendingWriteCount--;
-                            DiskResetWriteSlotShapeLocked(&disk->Queue);
-                            completedRequest = request;
-                        }
-                    }
-                }
-            }
-            KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
-        }
-
-        if (NT_SUCCESS(rangeStatus) && completedRequest != NULL) {
-            InsertTailList(DeferredWriteCompletions, &completedRequest->Link);
-            DiskTickProgress(extension);
-        } else if (!NT_SUCCESS(rangeStatus)) {
+        rangeStatus = DiskSettleWriteAckRange(
+            extension,
+            disk,
+            &batch->Ranges[index],
+            DeferredWriteCompletions);
+        if (!NT_SUCCESS(rangeStatus)) {
             if (YUMEDISK_WRITE_ACK_BATCH_RESULT_SIZE(failureCount + 1) > payloadCapacity) {
                 return STATUS_BUFFER_TOO_SMALL;
             }

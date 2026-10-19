@@ -15,6 +15,16 @@ pub trait Media: Send + Sync + 'static {
         None
     }
 
+    /// Writable counterpart of `source_ptr`: the address the miniport copies a
+    /// write payload into while it settles that write's ack. `None` means the
+    /// bytes have to travel through `stage_write` and the deferred commit.
+    /// Implementations must return a pointer that stays valid and unmoved for
+    /// the whole life of the disk; the caller keeps read leases off the range
+    /// until the copy is done.
+    fn target_ptr(&self, _offset: u64, _length: usize) -> Option<*mut u8> {
+        None
+    }
+
     fn cache_busy(&self) -> bool {
         false
     }

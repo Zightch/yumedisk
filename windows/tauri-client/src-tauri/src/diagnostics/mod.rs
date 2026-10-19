@@ -2,10 +2,18 @@
 //!
 //! The module owns the single process-wide diagnostic session manager, installs
 //! the embedded WinAPI observer plus the process observer, and exposes the
-//! start/stop/status control surface used by the settings page. It inserts no
-//! product observation points of its own.
+//! start/stop/status control surface used by the settings page. Product
+//! observation points for the network data plane are re-exported from
+//! `yddr_product` so they match the rust-cli host.
 
 mod resource;
+
+pub(crate) use yddr_product::SnapshotRegistrations;
+pub(crate) use yddr_product::record_appkernel_session_broken;
+pub(crate) use yddr_product::record_cache_failure;
+pub(crate) use yddr_product::record_network_io_failure;
+pub(crate) use yddr_product::record_terminal_drop_decision;
+pub(crate) use yddr_product::register_network_media_snapshot_providers;
 
 use std::fs;
 use std::path::PathBuf;

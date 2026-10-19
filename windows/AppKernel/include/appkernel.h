@@ -170,6 +170,24 @@ typedef struct AK_DISK_OPS {
     VOID(AK_CALL* release_read_sources)(
         void* disk_ctx,
         UINT32 lease_count);
+
+    /* The write-side mirror of read_source: hand back the media address this
+       fragment belongs at, so the miniport copies the payload straight out of
+       the batch output buffer into media when it settles the ack. The app skips
+       both its staging copy and the deferred commit. AK_STATUS_NOT_SUPPORTED
+       means the fragment has to go through stage_write (media cannot expose a
+       writable address, a staged overlay covers the range, or a read source
+       lease is out). Every success holds the range against new read leases
+       until release_write_targets drops the count once the post carrying the
+       acks has completed. */
+    AK_STATUS(AK_CALL* write_target)(
+        void* disk_ctx,
+        const AK_WRITE_OP* op,
+        void** out_target);
+
+    VOID(AK_CALL* release_write_targets)(
+        void* disk_ctx,
+        UINT32 target_count);
 } AK_DISK_OPS;
 
 typedef struct AK_RESPONSE {

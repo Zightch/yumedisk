@@ -163,6 +163,19 @@ pub type AkReadSourceFn = unsafe extern "C" fn(
 pub type AkReleaseReadSourcesFn =
     unsafe extern "C" fn(disk_ctx: *mut c_void, lease_count: u32);
 
+/// Write-side mirror of `AkReadSourceFn`: hands back the media address this
+/// fragment belongs at so the miniport can copy the payload straight into it
+/// when it settles the ack. Returns `AK_STATUS_NOT_SUPPORTED` when the caller
+/// has to go through `stage_write`.
+pub type AkWriteTargetFn = unsafe extern "C" fn(
+    disk_ctx: *mut c_void,
+    op: *const AkWriteOp,
+    out_target: *mut *mut c_void,
+) -> AkStatus;
+
+pub type AkReleaseWriteTargetsFn =
+    unsafe extern "C" fn(disk_ctx: *mut c_void, target_count: u32);
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AkDiskOps {
@@ -173,6 +186,8 @@ pub struct AkDiskOps {
     pub on_event: Option<AkOnDiskEventFn>,
     pub read_source: Option<AkReadSourceFn>,
     pub release_read_sources: Option<AkReleaseReadSourcesFn>,
+    pub write_target: Option<AkWriteTargetFn>,
+    pub release_write_targets: Option<AkReleaseWriteTargetsFn>,
 }
 
 #[repr(C)]

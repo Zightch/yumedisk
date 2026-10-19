@@ -1,12 +1,16 @@
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use backend_rust::BackendError;
 use backend_rust::Media;
-use cache::{AtIo, Cache, CacheConfig, CacheError, RightIoErrorKind, TempBackendKind};
+use cache::{
+    AtIo, Cache, CacheConfig, CacheDiagnosticHandle, CacheError, RightIoErrorKind, TempBackendKind,
+};
 use network_core::client::DiskSession;
 use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
@@ -14,7 +18,7 @@ use network_core::client::SessionMetadata;
 const CACHE_BLOCK_SIZE_BYTES: u32 = 32 * 1024;
 const CACHE_FIFO_CAPACITY_BLOCKS: usize = 1536;
 const CACHE_LRU_CAPACITY_BLOCKS: usize = 768;
-const CACHE_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(500);
+const CACHE_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(50);
 const CACHE_TEMP_SLOTS: usize = 384;
 const CACHE_TEMP_IO_PARALLELISM: usize = 64;
 const CACHE_PRE_WRITE_SLOTS: usize = 768;
@@ -22,16 +26,54 @@ const CACHE_PRE_WRITE_TTL: Duration = Duration::from_secs(3);
 const CACHE_QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_TEMP_ROOT_NAME: &str = "yumedisk-network-media";
 
+#[cfg(target_os = "windows")]
+use crate::diagnostics::SnapshotRegistrations as DiagnosticRegistrations;
+#[cfg(not(target_os = "windows"))]
+#[derive(Default)]
+struct DiagnosticRegistrations;
+
+/// Cache tuning mirrored from the rust-cli mount defaults. Keeping the same
+/// values means a network disk behaves identically regardless of which host
+/// mounts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkCacheDefaults {
+    pub fifo_capacity_blocks: usize,
+    pub lru_capacity_blocks: usize,
+    pub block_size_bytes: u32,
+    pub dirty_scan_interval: Duration,
+    pub temp_io_parallelism: usize,
+    pub temp_slots: usize,
+    pub pre_write_slots: usize,
+    pub pre_write_ttl: Duration,
+}
+
+impl Default for NetworkCacheDefaults {
+    fn default() -> Self {
+        Self {
+            fifo_capacity_blocks: CACHE_FIFO_CAPACITY_BLOCKS,
+            lru_capacity_blocks: CACHE_LRU_CAPACITY_BLOCKS,
+            block_size_bytes: CACHE_BLOCK_SIZE_BYTES,
+            dirty_scan_interval: CACHE_DIRTY_SCAN_INTERVAL,
+            temp_io_parallelism: CACHE_TEMP_IO_PARALLELISM,
+            temp_slots: CACHE_TEMP_SLOTS,
+            pre_write_slots: CACHE_PRE_WRITE_SLOTS,
+            pre_write_ttl: CACHE_PRE_WRITE_TTL,
+        }
+    }
+}
+
 pub struct NetworkMedia {
     remote_disk_id: String,
     disk_size_bytes: u64,
     read_only: bool,
+    cache_enabled: bool,
     invalidation: Arc<InvalidationDispatch>,
     path: Option<MediaPath>,
+    _diagnostic_registrations: DiagnosticRegistrations,
 }
 
 enum MediaPath {
-    Bypass {
+    Direct {
         session: DiskSession,
     },
     CachedRw {
@@ -53,6 +95,7 @@ struct DiskSessionAtIo {
 #[derive(Default)]
 struct InvalidationDispatch {
     handler: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    terminal_drop_recorded: AtomicBool,
 }
 
 impl fmt::Debug for NetworkMedia {
@@ -63,6 +106,7 @@ impl fmt::Debug for NetworkMedia {
             .field("session_id", &self.session().session_id())
             .field("disk_size_bytes", &self.disk_size_bytes)
             .field("read_only", &self.read_only)
+            .field("cache_enabled", &self.cache_enabled)
             .finish()
     }
 }
@@ -74,6 +118,7 @@ impl NetworkMedia {
         metadata: SessionMetadata,
         configured_read_only: bool,
         cache_enabled: bool,
+        cache_defaults: NetworkCacheDefaults,
     ) -> Result<Self, NetworkClientError> {
         let remote_disk_id = remote_disk_id.into();
         if remote_disk_id.is_empty() {
@@ -85,12 +130,15 @@ impl NetworkMedia {
 
         let invalidation = Arc::new(InvalidationDispatch::default());
         let read_only = configured_read_only || metadata.read_only;
-        let path = if read_only || !cache_enabled {
-            MediaPath::Bypass { session }
+        let cache_enabled = !read_only && cache_enabled;
+        let diagnostic_session = session.clone();
+        let mut cache_diagnostic = None;
+        let path = if !cache_enabled {
+            MediaPath::Direct { session }
         } else {
             let temp_dir = prepare_cache_temp_dir(&session, &remote_disk_id)
                 .map_err(|_| NetworkClientError::InvalidState("cache_temp_dir"))?;
-            let config = default_cache_config(temp_dir.clone());
+            let config = default_cache_config(cache_defaults, temp_dir.clone());
             let right = DiskSessionAtIo::new(
                 session.clone(),
                 metadata.disk_size_bytes,
@@ -99,19 +147,24 @@ impl NetworkMedia {
             )?;
             let cache =
                 Cache::new(config, right).map_err(|_| NetworkClientError::InvalidState("cache"))?;
+            cache_diagnostic = Some(cache.diagnostic_handle());
             MediaPath::CachedRw {
                 session,
                 cache,
                 temp_dir,
             }
         };
+        let diagnostic_registrations =
+            register_media_snapshot_providers(diagnostic_session, cache_diagnostic);
 
         Ok(Self {
             remote_disk_id,
             disk_size_bytes: metadata.disk_size_bytes,
             read_only,
+            cache_enabled,
             invalidation,
             path: Some(path),
+            _diagnostic_registrations: diagnostic_registrations,
         })
     }
 
@@ -122,17 +175,32 @@ impl NetworkMedia {
 
     pub fn session(&self) -> &DiskSession {
         match self.path.as_ref().expect("network media path should exist") {
-            MediaPath::Bypass { session } => session,
+            MediaPath::Direct { session } => session,
             MediaPath::CachedRw { session, .. } => session,
         }
     }
 
     #[cfg(test)]
     pub fn cache_enabled(&self) -> bool {
-        matches!(
-            self.path.as_ref().expect("network media path should exist"),
-            MediaPath::CachedRw { .. }
-        )
+        self.cache_enabled
+    }
+
+    fn read_direct(
+        &self,
+        session: &DiskSession,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<(), BackendError> {
+        read_session_bytes(session, &self.invalidation, offset, buffer)
+    }
+
+    fn write_direct(
+        &self,
+        session: &DiskSession,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), BackendError> {
+        write_session_bytes(session, &self.invalidation, offset, data)
     }
 }
 
@@ -143,13 +211,8 @@ impl Media for NetworkMedia {
 
     fn cache_busy(&self) -> bool {
         match &self.path {
-            Some(MediaPath::CachedRw { cache, .. }) => {
-                let activity = cache.activity_snapshot();
-                activity.dirty_block_count > 0
-                    || activity.active_temp_op_count > 0
-                    || activity.pre_write_count > 0
-            }
-            Some(MediaPath::Bypass { .. }) | None => false,
+            Some(MediaPath::CachedRw { cache, .. }) => cache.activity_snapshot().is_busy(),
+            Some(MediaPath::Direct { .. }) | None => false,
         }
     }
 
@@ -160,12 +223,13 @@ impl Media for NetworkMedia {
         }
 
         match &self.path {
-            Some(MediaPath::Bypass { session }) => {
-                read_session_bytes(session, &self.invalidation, offset, buffer)
+            Some(MediaPath::Direct { session }) => self.read_direct(session, offset, buffer),
+            Some(MediaPath::CachedRw { cache, .. }) => {
+                cache.read_locked(offset, buffer).map_err(|error| {
+                    record_cache_failure(cache, &error, false, offset, buffer.len());
+                    map_cache_error_to_backend_error(error)
+                })
             }
-            Some(MediaPath::CachedRw { cache, .. }) => cache
-                .read_locked(offset, buffer)
-                .map_err(map_cache_error_to_backend_error),
             None => Err(BackendError::SessionNotOpen),
         }
     }
@@ -180,12 +244,13 @@ impl Media for NetworkMedia {
         }
 
         match &self.path {
-            Some(MediaPath::Bypass { session }) => {
-                write_session_bytes(session, &self.invalidation, offset, data)
+            Some(MediaPath::Direct { session }) => self.write_direct(session, offset, data),
+            Some(MediaPath::CachedRw { cache, .. }) => {
+                cache.write_locked(offset, data).map_err(|error| {
+                    record_cache_failure(cache, &error, true, offset, data.len());
+                    map_cache_error_to_backend_error(error)
+                })
             }
-            Some(MediaPath::CachedRw { cache, .. }) => cache
-                .write_locked(offset, data)
-                .map_err(map_cache_error_to_backend_error),
             None => Err(BackendError::SessionNotOpen),
         }
     }
@@ -203,8 +268,15 @@ impl Drop for NetworkMedia {
             temp_dir,
         } = path
         {
-            let flushed = session.try_ensure_usable().is_ok()
-                && cache.flush_and_wait(CACHE_QUIESCE_TIMEOUT).is_ok();
+            let flushed = session.is_connection_alive()
+                && session.ensure_usable().is_ok()
+                && match cache.flush_and_wait(CACHE_QUIESCE_TIMEOUT) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        record_cache_failure(&cache, &error, true, 0, 0);
+                        false
+                    }
+                };
             if !flushed {
                 // A reconnecting session may leave cache workers waiting for a
                 // new binding. Explicitly close it before dropping the cache
@@ -247,6 +319,13 @@ impl InvalidationDispatch {
         // terminal session may invalidate the mounted media.
         if session.runtime().is_some() && !session.is_terminal() {
             return;
+        }
+        if self
+            .terminal_drop_recorded
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            record_terminal_drop_decision(error);
         }
         if let Some(handler) = self
             .handler
@@ -332,17 +411,17 @@ impl AtIo for DiskSessionAtIo {
     }
 }
 
-fn default_cache_config(temp_dir: PathBuf) -> CacheConfig {
+fn default_cache_config(cache_defaults: NetworkCacheDefaults, temp_dir: PathBuf) -> CacheConfig {
     CacheConfig {
-        fifo_capacity_blocks: CACHE_FIFO_CAPACITY_BLOCKS,
-        lru_capacity_blocks: CACHE_LRU_CAPACITY_BLOCKS,
-        block_size_bytes: CACHE_BLOCK_SIZE_BYTES,
-        dirty_scan_interval: CACHE_DIRTY_SCAN_INTERVAL,
-        temp_io_parallelism: CACHE_TEMP_IO_PARALLELISM,
-        pre_write_slots: CACHE_PRE_WRITE_SLOTS,
-        pre_write_ttl: CACHE_PRE_WRITE_TTL,
+        fifo_capacity_blocks: cache_defaults.fifo_capacity_blocks,
+        lru_capacity_blocks: cache_defaults.lru_capacity_blocks,
+        block_size_bytes: cache_defaults.block_size_bytes,
+        dirty_scan_interval: cache_defaults.dirty_scan_interval,
+        temp_io_parallelism: cache_defaults.temp_io_parallelism,
+        pre_write_slots: cache_defaults.pre_write_slots,
+        pre_write_ttl: cache_defaults.pre_write_ttl,
         temp_backend: TempBackendKind::Memory,
-        temp_slots: CACHE_TEMP_SLOTS,
+        temp_slots: cache_defaults.temp_slots,
         temp_dir,
     }
 }
@@ -410,6 +489,7 @@ fn read_session_bytes(
     buffer: &mut [u8],
 ) -> Result<(), BackendError> {
     if let Err(error) = session.read_at(offset, buffer) {
+        record_network_io_failure(session, &error, false, offset, buffer.len());
         invalidation.fire_if_terminal(session, &error);
         return Err(map_network_error_to_backend_error(error));
     }
@@ -423,6 +503,7 @@ fn write_session_bytes(
     data: &[u8],
 ) -> Result<(), BackendError> {
     if let Err(error) = session.write_at(offset, data) {
+        record_network_io_failure(session, &error, true, offset, data.len());
         invalidation.fire_if_terminal(session, &error);
         return Err(map_network_error_to_backend_error(error));
     }
@@ -436,6 +517,7 @@ fn read_session_bytes_for_cache(
     buffer: &mut [u8],
 ) -> Result<(), CacheError> {
     if let Err(error) = session.read_at(offset, buffer) {
+        record_network_io_failure(session, &error, false, offset, buffer.len());
         invalidation.fire_if_terminal(session, &error);
         return Err(map_network_error_to_cache_error("read_at", error));
     }
@@ -449,6 +531,7 @@ fn write_session_bytes_for_cache(
     data: &[u8],
 ) -> Result<(), CacheError> {
     if let Err(error) = session.write_at(offset, data) {
+        record_network_io_failure(session, &error, true, offset, data.len());
         invalidation.fire_if_terminal(session, &error);
         return Err(map_network_error_to_cache_error("write_at", error));
     }
@@ -532,6 +615,60 @@ fn is_terminal_media_error(error: &NetworkClientError) -> bool {
             | NetworkClientError::Transport(_)
             | NetworkClientError::Protocol(_)
     )
+}
+
+fn register_media_snapshot_providers(
+    session: DiskSession,
+    cache: Option<CacheDiagnosticHandle>,
+) -> DiagnosticRegistrations {
+    #[cfg(target_os = "windows")]
+    {
+        crate::diagnostics::register_network_media_snapshot_providers(session, cache)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (session, cache);
+        DiagnosticRegistrations
+    }
+}
+
+fn record_cache_failure(
+    cache: &Cache<DiskSessionAtIo>,
+    error: &CacheError,
+    write: bool,
+    offset: u64,
+    length: usize,
+) {
+    #[cfg(target_os = "windows")]
+    crate::diagnostics::record_cache_failure(
+        cache.diagnostic_handle(),
+        error,
+        write,
+        offset,
+        length,
+    );
+    #[cfg(not(target_os = "windows"))]
+    let _ = (cache, error, write, offset, length);
+}
+
+fn record_network_io_failure(
+    session: &DiskSession,
+    error: &NetworkClientError,
+    write: bool,
+    offset: u64,
+    length: usize,
+) {
+    #[cfg(target_os = "windows")]
+    crate::diagnostics::record_network_io_failure(session, error, write, offset, length);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (session, error, write, offset, length);
+}
+
+fn record_terminal_drop_decision(error: &NetworkClientError) {
+    #[cfg(target_os = "windows")]
+    crate::diagnostics::record_terminal_drop_decision(error);
+    #[cfg(not(target_os = "windows"))]
+    let _ = error;
 }
 
 #[cfg(test)]

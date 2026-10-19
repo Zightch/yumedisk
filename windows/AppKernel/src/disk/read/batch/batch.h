@@ -61,7 +61,8 @@ AK_STATUS AkDiskHandleReadBatchCompletion(
     YUMEDISK_READ_BATCH_ACK ack_records[YUMEDISK_READ_BATCH_MAX_ACKS],
     UINT32* out_ack_count,
     UINT32* out_event_count,
-    UINT32* out_pending_count);
+    UINT32* out_pending_count,
+    BOOLEAN* out_idle);
 
 void AkDiskShrinkReadBatchSlots(
     AK_DISK* disk,

@@ -220,6 +220,7 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
             UINT32 completed_event_count;
             UINT32 completed_pending_count;
             UINT32 inflight_slot_count;
+            BOOLEAN completed_idle;
             UINT64 probe_delta;
 
             batch_context = &batch_contexts[context_index];
@@ -234,6 +235,7 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
             completed_ack_count = 0u;
             completed_event_count = 0u;
             completed_pending_count = 0u;
+            completed_idle = FALSE;
             status = AkDiskHandleReadBatchCompletion(
                 disk,
                 control_file,
@@ -241,7 +243,8 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
                 ack_records[context_index],
                 &completed_ack_count,
                 &completed_event_count,
-                &completed_pending_count);
+                &completed_pending_count,
+                &completed_idle);
             if (status != AK_STATUS_SUCCESS) {
                 AkDiskRecordCommandFailure(disk, status);
                 AkDiskSetBroken(disk, status);
@@ -280,10 +283,14 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
 
                 if (completed_event_count < inflight_slot_count) {
                     /* 没满就回来了：这是冲刷的结果。连续几次都攒不满才收缩，
-                       躲开启动/换挡瞬间的少量在飞请求，别把批永久压到 1。 */
-                    partial_flush_streak += 1u;
-                    if (partial_flush_streak >= 3u) {
-                        AkDiskShrinkReadBatchSlots(disk, completed_event_count);
+                       躲开启动/换挡瞬间的少量在飞请求，别把批永久压到 1。
+                       驱动在队列见底时主动收的批不算：它只说明此刻恰好没有
+                       更多读，不说明批比真实并发大。 */
+                    if (!completed_idle) {
+                        partial_flush_streak += 1u;
+                        if (partial_flush_streak >= 3u) {
+                            AkDiskShrinkReadBatchSlots(disk, completed_event_count);
+                        }
                     }
                 } else {
                     partial_flush_streak = 0u;

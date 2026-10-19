@@ -49,6 +49,19 @@ impl Media for DenseMem {
         Some(bytes[begin..].as_ptr())
     }
 
+    fn target_ptr(&self, offset: u64, length: usize) -> Option<*mut u8> {
+        let bytes = self.bytes.read().expect("dense mem poisoned");
+        let begin = usize::try_from(offset).ok()?;
+        let end = begin.checked_add(length)?;
+        if end > bytes.len() {
+            return None;
+        }
+        // Same contract as `source_ptr`: the Vec is sized once and never
+        // reallocated, and the caller keeps read leases off this range until
+        // the miniport's copy is done.
+        Some(bytes[begin..].as_ptr() as *mut u8)
+    }
+
     fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         let mut bytes = self.bytes.write().expect("dense mem poisoned");
         let begin = usize::try_from(offset).map_err(|_| BackendError::InvalidParameter)?;

@@ -79,3 +79,12 @@ DiskFlushReadBatches(
     _In_ PVOID DeviceExtension,
     _In_ UCHAR TargetId
 );
+
+/* Register path: after a freshly posted batch took every queued read, complete
+   that batch now if nothing else is waiting for a slot. */
+VOID
+DiskCompleteIdleReadBatch(
+    _In_ PVOID DeviceExtension,
+    _In_ UCHAR TargetId,
+    _In_ UINT64 BatchId
+);

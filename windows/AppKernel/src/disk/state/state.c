@@ -59,6 +59,7 @@ BOOLEAN AkDiskIsRecoverableEventSlotStatus(
     return (BOOLEAN)(AkDiskIsRecoverableSlotStatus(status) ||
                      (status == AK_STATUS_NOT_FOUND));
 }
+
 /* 临时测量辅助：读路径分层计时用，见 docs/tmp/todo-memory-disk-io-latency.md。 */
 UINT64 AkDiskProbeTicks(VOID)
 {
@@ -247,6 +248,13 @@ AK_STATUS AkDiskValidateParams(
     if ((disk_ops->read_bytes == NULL) ||
         (disk_ops->stage_write == NULL) ||
         (disk_ops->on_event == NULL)) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    /* Direct write targets are optional, but a host that hands one out must
+       also take the count back. */
+    if ((disk_ops->write_target == NULL) !=
+        (disk_ops->release_write_targets == NULL)) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 

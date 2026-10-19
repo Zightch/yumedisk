@@ -24,6 +24,9 @@
 #define YUMEDISK_VERSION_MINOR(_versionBe) (((ULONG)(_versionBe) >> 16) & 0xffu)
 #define YUMEDISK_VERSION_PATCH(_versionBe) (((ULONG)(_versionBe) >> 8) & 0xffu)
 #define YUMEDISK_VERSION_BUILD(_versionBe) ((ULONG)(_versionBe) & 0xffu)
+/* The optimization line keeps every component at 0.1.2.0: app, KMDF and SCSI
+   are always built from the same tree, so protocol field changes do not bump
+   it. Keep this header ASCII-only; the KMDF project treats C4819 as an error. */
 #define YUMEDISK_COMPONENT_VERSION_BE YUMEDISK_VERSION_BE(0u, 1u, 2u, 0u)
 
 static const GUID GUID_YUMEDISK_CONTROL = {
@@ -216,6 +219,12 @@ typedef struct _YUMEDISK_READ_BATCH_RESULT {
     UINT32 PendingReadCount;
 } YUMEDISK_READ_BATCH_RESULT, *PYUMEDISK_READ_BATCH_RESULT;
 
+/* EventCount bit: the batch was completed because no read was waiting for a
+   slot, not because it filled or the app flushed it. A partial count from such
+   a completion says nothing about the batch being too large, so the app must
+   not shrink the batch size because of it. Mask it off before using the count. */
+#define YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE 0x80000000u
+
 /* Where the event array starts inside the output buffer. */
 #define YUMEDISK_READ_BATCH_EVENT_BASE_SIZE ((UINT32)sizeof(YUMEDISK_READ_BATCH_RESULT))
 
@@ -242,8 +251,15 @@ typedef struct _YUMEDISK_WRITE_SLOT_HEADER {
    this stack (see docs/progress/2026-10-19.md), so it is the only way to lift
    the random-write rows.
 
-   Request body: YUMEDISK_WRITE_BATCH only.
+   Request body: [YUMEDISK_WRITE_BATCH][AckCount x YUMEDISK_WRITE_ACK_RANGE].
    Output buffer: [YUMEDISK_WRITE_BATCH_RESULT][SlotCount slots of SlotCapacity].
+
+   The request body carries the acks of the slots this poster staged since its
+   last post, exactly like the read batch. Settling them here rather than in a
+   separate WriteAckBatch command removes a thread hop and a round trip from the
+   per-write completion chain, which is what the Q1T1 row is made of. The
+   standalone WriteAckBatch command stays supported for anyone that has acks
+   without a post to ride on.
 
    Slot i starts at KernelVa + sizeof(RESULT) + i * SlotCapacity and is written
    exactly like a single posted write slot (header plus fragment). A batch
@@ -266,9 +282,12 @@ typedef struct _YUMEDISK_WRITE_BATCH {
     UINT32 SlotCount;    /* Slots in this post; 0 is a flush */
     UINT32 SlotCapacity; /* Bytes per slot, header included */
     UINT32 GroupId;      /* Poster group; 0 = ungrouped */
+    UINT32 AckCount;     /* Acks carried after this struct; 0 = none */
+    UINT32 Reserved2;
 } YUMEDISK_WRITE_BATCH, *PYUMEDISK_WRITE_BATCH;
 
 #define YUMEDISK_WRITE_BATCH_MAX_SLOTS 32u
+#define YUMEDISK_WRITE_BATCH_MAX_ACKS 64u
 #define YUMEDISK_WRITE_BATCH_BASE_SIZE sizeof(YUMEDISK_WRITE_BATCH)
 
 typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
@@ -277,6 +296,12 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
        means the queue is backed up past the batch size, which is the only
        sound reason for the app to grow the batch. */
     UINT32 PendingWriteCount;
+    /* Ranges of this request's own ack array the miniport rejected (unknown
+       event, double ack, out of range). Non-zero is a protocol failure; the
+       first status is reported here so the app does not need a per-range
+       result array for what is a broken-stack signal. */
+    UINT32 AckFailureCount;
+    LONG AckFailureStatus;
 } YUMEDISK_WRITE_BATCH_RESULT, *PYUMEDISK_WRITE_BATCH_RESULT;
 
 /* Where the slot array starts inside the output buffer. */
@@ -286,13 +311,31 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
     ((UINT64)YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE + \
      ((UINT64)(_slotCount) * (UINT64)(_slotCapacity)))
 
+/* `Flags` bit 0 (DIRECT): the app did not copy this fragment into the backing
+   store itself. SourceVa holds the payload still sitting in the batch output
+   buffer and MediaVa the destination inside the app's media buffer; the
+   miniport copies one into the other while settling the ack, then completes
+   the SRB. That removes the app-side copy and the deferred commit from every
+   write, and it is the write-side mirror of READ_BATCH_ACK.PayloadVa.
+
+   Both addresses are only dereferenced on the submitter's thread, in the
+   submitter's process context, the same trust the output buffer's KernelVa and
+   the read ack already rely on. The app keeps the source buffer untouched until
+   the post carrying the ack completes, and keeps no read source lease out over
+   the destination range while a direct write is in flight. */
 typedef struct _YUMEDISK_WRITE_ACK_RANGE {
     UINT64 EventId;
     UINT32 SeqBase;
     UINT32 SeqCount;
     LONG IoStatus;
+    UINT32 Flags;
+    UINT64 SourceVa;   /* payload bytes, when DIRECT */
+    UINT64 MediaVa;    /* destination in the app's media, when DIRECT */
+    UINT32 DataLength; /* bytes to copy, when DIRECT */
     UINT32 Reserved;
 } YUMEDISK_WRITE_ACK_RANGE, *PYUMEDISK_WRITE_ACK_RANGE;
+
+#define YUMEDISK_WRITE_ACK_FLAG_DIRECT 0x00000001u
 
 typedef struct _YUMEDISK_WRITE_ACK_BATCH {
     UINT32 RangeCount;
@@ -303,6 +346,11 @@ typedef struct _YUMEDISK_WRITE_ACK_BATCH {
 #define YUMEDISK_WRITE_ACK_BATCH_BASE_SIZE FIELD_OFFSET(YUMEDISK_WRITE_ACK_BATCH, Ranges)
 #define YUMEDISK_WRITE_ACK_BATCH_SIZE(_rangeCount) \
     (YUMEDISK_WRITE_ACK_BATCH_BASE_SIZE + ((_rangeCount) * sizeof(YUMEDISK_WRITE_ACK_RANGE)))
+
+/* Request-body size of a write batch: the header plus its piggybacked acks.
+   Distinct from YUMEDISK_WRITE_BATCH_SIZE, which sizes the output buffer. */
+#define YUMEDISK_WRITE_BATCH_REQUEST_SIZE(_ackCount) \
+    (YUMEDISK_WRITE_BATCH_BASE_SIZE + ((_ackCount) * sizeof(YUMEDISK_WRITE_ACK_RANGE)))
 
 /* Upper bound on one ack batch. The miniport keeps the failure entries of a
    batch on the stack, so it never allocates non-paged pool per ack; the host's

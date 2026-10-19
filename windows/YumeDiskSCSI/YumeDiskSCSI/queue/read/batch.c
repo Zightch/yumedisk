@@ -159,6 +159,10 @@ DiskHandleReadBatchIoctl(
 
         DiskTickProgress(extension);
         DiskDrainReadSlots(DeviceExtension, (UCHAR)Message->Header.TargetId, YumeReadPairSourceRegister);
+        DiskCompleteIdleReadBatch(
+            DeviceExtension,
+            (UCHAR)Message->Header.TargetId,
+            Message->Header.TxId);
         InterlockedAdd64(
             &extension->DebugReadRegisterTicks,
             (LONG64)(DiskReadBatchProbeTicks() - registerStart));

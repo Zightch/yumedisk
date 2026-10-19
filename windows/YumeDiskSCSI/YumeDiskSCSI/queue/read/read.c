@@ -494,6 +494,62 @@ DiskFlushReadBatches(
     }
 }
 
+/* 应用刚投递一副读批、驱动把排队读填进去之后调用。若此刻没有更多等待
+   发槽的读，这副批已经不会再被填大：直接完成它，应用不必等到自己的冲刷
+   窗口（10 ms 起）才收回结果。只收这一副：别的 worker 的批可能马上就有
+   新读进来，统一冲刷会把它们一起提前收掉，高并发下批会越收越小。
+   空批留在投递表里继续等读。只放在注册路径：读 SRB 到达路径如果也这样
+   收，单笔到达会把每副批都立刻做成 1 格批，批化消失。 */
+VOID
+DiskCompleteIdleReadBatch(
+    _In_ PVOID DeviceExtension,
+    _In_ UCHAR TargetId,
+    _In_ UINT64 BatchId
+)
+{
+    PDEVICE_CONTEXT extension;
+    PYUME_DISK disk;
+    PYUME_READ_BATCH found;
+    PLIST_ENTRY entry;
+    KIRQL oldIrql;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    disk = &extension->Disk[TargetId];
+    found = NULL;
+
+    KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
+    if (DiskCountUnissuedPendingLocked(&disk->Queue) == 0u) {
+        for (entry = disk->Queue.PostedReadBatches.Flink;
+             entry != &disk->Queue.PostedReadBatches;
+             entry = entry->Flink) {
+            PYUME_READ_BATCH batch;
+
+            batch = CONTAINING_RECORD(entry, YUME_READ_BATCH, Link);
+            if (batch->BatchId == BatchId) {
+                found = batch;
+                break;
+            }
+        }
+        if ((found != NULL) && (found->NextSlot != 0u)) {
+            RemoveEntryList(&found->Link);
+            disk->Queue.PostedReadSlotCount -= (found->SlotCount - found->NextSlot);
+        } else {
+            found = NULL;
+        }
+    }
+    KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
+
+    if (found != NULL) {
+        PYUMEDISK_READ_BATCH_RESULT result;
+
+        result = (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)found->ResultVa;
+        result->EventCount = found->NextSlot | YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE;
+        result->PendingReadCount = 0;
+        DiskCompleteSlot(DeviceExtension, &found->Owner, STATUS_SUCCESS);
+        DiskFree(found);
+    }
+}
+
 NTSTATUS
 DiskQueueReadSrb(
     _In_ PVOID DeviceExtension,

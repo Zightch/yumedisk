@@ -168,7 +168,7 @@ issue 变便宜后批从约 3.2 掉到约 1.2（刷写线程一被唤醒就把�
 ### 2.7 2026-10-18 读批几何与 offered depth（CDM 差距的真正来源）
 
 - **先否掉 `read_split`**：`DiskQueueReadSrb` 在 `ReadSplitBytes==0` 时取 `splitBytes = DataLength`，即不拆；AppKernel 的 `PayloadStride` 起步值是扇区大小，但 `AkDiskReadBatchEnsureStride` 在拷贝前按事件 `DataLength` 放大，4K 读仍是一个 4K 事件。`read_split` 只影响**大于该值**的 SRB，4096 会把 1M 读拆成 256 个事件（SEQ1M Q1 读 1,401 → 91 MiB/s），所以 4K 及以下不要设。此前「默认 0 → 512 步长导致 4K 读只有 8k」的记录作废。
-- **真正变量是批几何**：默认 `queue_depth=96 / read_workers=12` 给出每 worker 8 槽，但 CDM Q32T1 只有 32 笔在飞，12 个组平均 2.4 笔/批，批凑不满只能等 10 ms 冲刷。`AKPROBE read` 对照：`96/12` → `avgbatch=2.38`、`rt_avg_us=808`、4K Q32 读 8,054 IOPS；`96/4` → `avgbatch=5.42`（改动前）/ `180 µs`、39,593 IOPS；`32/4` → `avgbatch=7.99`、`47 µs`、58,920–64,344 IOPS。
+- **真正变量是批几何**：默认 `queue_depth=96 / read_workers=12` 给出每 worker 8 槽，但 CDM Q32T1 只有 32 笔处理中，12 个组平均 2.4 笔/批，批凑不满只能等 10 ms 冲刷。`AKPROBE read` 对照：`96/12` → `avgbatch=2.38`、`rt_avg_us=808`、4K Q32 读 8,054 IOPS；`96/4` → `avgbatch=5.42`（改动前）/ `180 µs`、39,593 IOPS；`32/4` → `avgbatch=7.99`、`47 µs`、58,920–64,344 IOPS。
 - **改动**：默认读 worker 12 → 4；起始批大小 `min(ceil(depth/workers), 8)`，批缓冲仍按满批分配，AIMD 上限不变；回升条件由「排队读非零」收紧为「排队读 ≥ 本批已投槽数」，消除 Q32 上 8→9…24→8 的振荡（`avgbatch` 曾只有 5.7–6.1）。
 - **结果**：CDM 等价 profile 的 RND4K Q32 读 8,054 → 23,119 IOPS（31.5 → 90.3 MiB/s，×2.87），Q32 写 7,879 → 18,091（×2.30），SEQ1M Q8 读 3,208 → 6,167 MiB/s（×1.92）。RND4K Q1 读 1,853 → 1,626（−12%），profile 末尾的状态压低延迟敏感用例，standalone 同构建 Q1 为 2,937 IOPS；下一步查这条状态路径。
 - 实现与完整表见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 的「读批几何形状与 offered depth」；原始输出在 `Z:\share\perf-20261018\split-ab\cdm-w4{,b,c}\`。
@@ -191,6 +191,77 @@ issue 变便宜后批从约 3.2 掉到约 1.2（刷写线程一被唤醒就把�
 - **同窗口结果**（Q1 → Q8 → Q32）：4K 写 5,201 / 24,701 / 56,640 IOPS，对照优化前基线 5,295 / 18,870 / 18,672；Q8 优先的顺序为 26,387 / 61,924 / 5,241。1M 写 Q1 2,656 MiB/s（基线 2,569）、Q8 3,805（基线 4,477）。同构建 4K 读 5,548 / 26,969 / 69,858。
 - **收束边界**：每批往返约 520 µs = 约 250 µs 固定 + 约 15 µs/槽（批 IOCTL 完成 45～52 µs、一次 ack 约 27 µs、staging 约 5 µs、提交约 1.6 µs/槽，其余是两次线程唤醒与 SRB 往返）。Q1 写的 190 µs/笔由四次串行跳转构成，是结构下限。**与 `Y:` 的差距**：4K 写 Q1 5.2k 对 32.4k（6.2 倍）、Q8 24.7k 对 107.7k（4.4 倍）；4K 读 Q1 5.5k 对 36.1k。下一步只剩「加大每批槽数把固定部分再摊薄」或「去掉一次线程跳转」，两者都动协议往返结构，不在本轮范围。
 - 构建身份与原始数据见 [`docs/progress/2026-10-19.md`](../progress/2026-10-19.md)，输出在 `Z:\share\perf-20261018\q1-probe\{final-w,diag9-w,diag9-r,diag6-w,diag7-w,diag8-w}\`。
+
+### 2.9 2026-10-19 写 ack 合并进 WriteBatch（§3 条目 8 的下一层）
+
+§2.8 之后写 ack 仍是一条独立命令 `YumeDiskCommandWriteAckBatch`：每批写完再发一次 IOCTL、再唤醒一次刷写线程。读路径早已把 ack 挂在读批正文里（§4.3），写路径照同样形状改。
+
+- **协议**：`YUMEDISK_WRITE_BATCH` 增加 `AckCount` / `Reserved2`，正文变成 `[YUMEDISK_WRITE_BATCH][AckCount × YUMEDISK_WRITE_ACK_RANGE]`；新增 `YUMEDISK_WRITE_BATCH_REQUEST_SIZE(ackCount)` 表示请求正文大小，与表示输出缓冲的 `YUMEDISK_WRITE_BATCH_SIZE` 分开。`YUMEDISK_WRITE_BATCH_MAX_ACKS = 64`，结果增加 `AckFailureCount` / `AckFailureStatus`，组件版本 `0.1.3.0`。KMDF 校验 `PayloadLength` 必须**等于** `REQUEST_SIZE(AckCount)`，不是「不小于」——正文与头部不一致直接拒绝。
+- **应用**：每个批上下文带 `Acks[64]`。完成时把本批真正填过的槽逐个转成 ack range 存起来，下一次投递捎带；投递失败可重试时保留这批 ack，投递成功清零（驱动在挂槽之前已经结算过它们）。
+- **驱动**：`DiskHandleWriteBatchIoctl` 在挂本批槽之前先结算捎带的 ack，结算体从原 ack IOCTL 的循环里提成 `DiskSettleWriteAckRange`，两处共用；完成的 SRB 先挂 `DeferredWriteCompletions`，放锁后统一完成。失败明细写进结果记录，应用按 `AK_STATUS` 记账。
+- **结果**（最终构建，Q8 优先顺序）：4K 写 Q1 5,776 / Q8 27,553 / Q32 72,399 IOPS，1M 写 Q1 2,776 / Q8 4,144 MiB/s；Q1 → Q8 → Q32 顺序为 5,501 / 23,531 / 62,369、2,812 / 4,116。相对上一版（5,522 / 27,676 / 69,060 / 2,758 / 3,870）：Q32 +4.8%、Q1 +4.6%、1M Q8 +7%，Q8 在两种顺序下都在历史区间内。四计数全 0。
+- **探针**：`wack batches=0 full=0 ranges=0`——独立 ack 刷写线程整场一次都没被用到，它现在只为未使用的旧逐槽路径保留。写 worker `avgbatch=3.09–3.10`、`avg_rt_us 574–579`；路径探针 `call_driver_us=44.15`、`completion_us=49.10`、`ack_us=27.42`。
+- **批几何 A/B（否掉）**：把 `DEFAULT_WRITE_WORKER_COUNT` 从 4 改成 2，AIMD 在 Q32 下把每批从 8 槽长到 16 槽，即「2 × 16」对「4 × 8」。同窗口两次：4K Q1 4,690 / 4,910、Q8 27,281 / 26,733、Q32 65,160 / 68,572，全部低于 4 × 8 的 5,522 / 27,676 / 69,060；1M Q8 的 4,177 / 4,350 MiB/s 落在 4-worker 历史区间 3,697–4,641 内，不构成差异。**保留 4 × 8**，实验改动已回退。
+- **读行没有回归**：最终读 4,793 / 24,320 / 54,936 IOPS；同窗口 `Y:` 控制组 39,438 / 120,619 / 148,588（历史 36,144 / 119,965），环境不慢；而同一构建的读值历史上就有 3,587–5,548 / 15,656–26,969 / 45,455–69,858 的波动，当前值在区间中部，属样本噪声。
+- 构建身份与产物：应用 `rust-cli-ackmerge-final.exe`（`aa277cdd…8717`），驱动包 `Z:\share\perf-20261019-wbatch\pkg7\`（KMDF `e9926f9f…401a`、SCSI `f935ee8e…266d`，装为 `oem91.inf` / `oem92.inf`，服务实际加载的镜像哈希与包一致）。输出在 `Z:\share\perf-20261019-wbatch\`（`final-ackmerge-w`、`final-ackmerge-q8first`、`final-ackmerge-r`、`final-ackmerge-probe.txt`）。
+
+### 2.10 2026-10-19 写路径直连媒体（§3 条目 8 的下一层）
+
+§2.9 之后写路径是三份拷贝：SRB → 槽（驱动）、槽 → 池缓冲（应用 staging）、池缓冲 → media（提交线程）。读路径只有一份：ack 带 `PayloadVa`，微端口在结算 ack 时从 media 直接拷进 SRB。本轮把写路径改成同一形状的反向版本。
+
+- **协议**：`YUMEDISK_WRITE_ACK_RANGE` 增加 `SourceVa` / `MediaVa` / `DataLength` / `Reserved` 与 `YUMEDISK_WRITE_ACK_FLAG_DIRECT`；组件版本保持 `0.1.2.0`，整条优化主线统一用这个版本，协议字段变化不再涨版本。
+- **驱动**：`DiskSettleWriteAckRange` 在 DIRECT 且 `IoStatus` 成功时，先校验两个地址与长度（`<= 1 MiB`）再 `RtlCopyMemory(MediaVa, SourceVa, DataLength)`。拷贝跑在提交批 IOCTL 的线程上（与应用传的 `KernelVa` 同一进程上下文），先于 SRB 完成，因此 OS 看到写完成时媒体已经是新数据。同一函数里的 ack 记账与完成逻辑不变。
+- **应用**：`AK_DISK_OPS` 增加可选的 `write_target` / `release_write_targets`（成对校验）。暂存已填槽时先要媒体地址：拿到就跳过池缓冲与 `stage_write`，ack 里只带地址；拿不到就退回 staging + 提交。`Media` trait 增加 `target_ptr`（默认 `None`），`DenseMem` 返回一次性定长 `Vec<u8>` 的稳定地址。
+- **租约互斥**：读源与直写各持一个计数，各自递增后检查对方计数是否为 0，冲突即回退。两边不可能同时成功，读源指针不会与直写拷贝别名；冲突时读退回 `read_bytes`。
+- **持有与归还**：媒体范围一直持有到承载该 ack 的下一次投递完成（此时微端口已拷完）；投递失败可重试则继续持有；关闭时把已投递与未投递计数一并归还，避免计数泄漏把读路径永久挡住。
+- **结果**（Q8 优先顺序）：4K 写 Q8 28,472（+3.3%）、Q1 5,607（−2.9%）、Q32 63,751（上轮 72,399 为单次高值，本轮重复 69.7k / 64.6k，仍在 56.6k–72.4k 区间内）；1M Q1 2,901 MiB/s（+4.5%）、1M Q8 5,442（+31.3%，连测三次 5,372 / 5,060 / 5,668，均值 5,367）。Q1 → Q8 → Q32 顺序为 5,486 / 29,380 / 63,709、2,846 / 4,635。
+- **一致性**：64 MiB 随机文件写入 `X:` 再读回 SHA-256 一致；`stats` 四计数全 0；写侧探针 `stage_calls=0`、`pool_miss=0`，提交线程 `avg_us=0.2`、`busy_pct<=0.3%` 只剩空转。同窗口读 5,427 / 28,481 / 61,986 IOPS 没有回归。
+- 构建与原始数据见 [`docs/progress/2026-10-19.md`](../progress/2026-10-19.md) §7，输出在 `Z:\share\perf-20261018\q1-probe\dw-{w,q8first,r}\` 与 `Z:\share\perf-20261019-wbatch\dw-repeat\`。
+
+### 2.11 2026-10-19 读批空闲提前完成与填批顺序（§3 条目 9）
+
+读批原本只在填满或应用发冲刷命令时完成。驱动软件队列里已经没有等待发槽的读时，最后几笔读仍要等应用的冲刷窗口（10 ms 起）。这一轮在注册路径上补一次提前完成，并把微端口的选批顺序改成先填已经动过的批。
+
+- **协议**：`YUMEDISK_READ_BATCH_RESULT.EventCount` 最高位改作 `YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE`。带这一位表示「驱动因队列见底而收批」，不是填满，也不是应用冲刷。
+- **驱动**：应用投递读批、`DiskDrainReadSlots` 把排队读填进去之后，`DiskCompleteIdleReadBatch` 在锁内确认没有待发读，再把这副批从投递表摘下、按 `EventCount | FLAG_IDLE` 写结果、在锁外完成。只收这一副：统一冲刷所有半满批会让高并发下的批越来越小。空批留在投递表里继续等读。
+- **应用**：完成处理把标志位从事件数里去掉，并透传给 worker；带标志的部分完成不计入收缩连续计数。它只说明此刻没有更多读，不说明批比真实并发大。
+- **选批顺序**：`DiskReservePostedWriteBatchLocked` 在同容量候选里改成优先填 `NextSlot` 最大的批，填满再换下一副；容量不同时仍取最小容量。
+- **结果**：4K 读 4,793 / 24,320 / 54,936 IOPS → 6,754 / 35,971 / 77,779（+41% / +48% / +42%，两次取样）。4K 写 5,607 / 28,472 / 63,751 IOPS → 5,446 / 26,465 / 59,875，1M 写 Q1 2,901 → 2,759 MiB/s、Q8 5,442 → 5,561 MiB/s；写行在历史区间内。
+- **否掉的两项**：每 worker 四副批（2 小 2 大）在轮转填批下 4K Q32 写只有 19.5k IOPS，改成先填后回到 52–62k，与两副批持平，结构回退到 1 小 1 大；阻塞前自旋 50 µs 的读行 24.5 / 124.7 / 268.0 MiB/s，关掉后 25.9 / 132.4 / 277.0 MiB/s，没有收益，代码已删。
+- 实现与原始数据见 [`docs/progress/2026-10-19.md`](../progress/2026-10-19.md) §8，输出在 `Z:\share\perf-20261019-idlecomp\`。
+
+### 2.12 2026-10-19 客户端介质补齐直写指针（用户报告的 1M Q8 写回退）
+
+用户经 `tauri-client` 建的 1 GiB denseMem 盘在 CrystalDiskMark 上 SEQ1M Q8T1 写只有
+3,026.89 MB/s，而 CLI 路径能到 5–6 GB/s。原因不是驱动或批几何：客户端的
+`DenseMemoryMedia` 从未实现 `Media::source_ptr` / `Media::target_ptr`，`BackendRust`
+在两者返回 `None` 时按设计退回 staging 与单线程提交；`rust-cli` 的 `DenseMem` 从 §7
+起就有这两个钩子，所以此前所有直连写测量都只覆盖了 CLI。把 CLI 的 `target_ptr`
+临时改成 `None` 即可在同驱动、同命令下复现 2,591 MiB/s，改回后 5,642–5,767 MiB/s；
+客户端补上钩子后端到端回到 4,740 / 5,435 MiB/s（无预热单轮 4,293）。`SparseMemoryMedia`
+的页跨页不连续；§2.13 起页内范围也能直连，跨页仍回退。交付的客户端
+`Z:\share\perf-20261019-cdm\tauri-client-fixed.exe`（`a41e7229…0796b`），驱动与
+`0.1.2.0` 版本不变；实现与数据见 [`docs/progress/2026-10-19.md`](../progress/2026-10-19.md) §9。
+
+### 2.13 2026-10-19 客户端与 rust-cli 的 BackendRust/AppKernel 契约对齐
+
+逐项对照 `tauri-client` 与 `rust-cli` 对 BackendRust/AppKernel 的调用面，`open` /
+`close` / `set_session_config`、创建与移除磁盘、数据变更通知、三类轮询的接口集合与
+语义等价；实际差异集中在介质与构建配置，已按 rust-cli 对齐：
+
+- `NetworkMedia` 移植 rust-cli 实现：`NetworkCacheDefaults`（脏块扫描 500 → 50 ms）、
+  `MediaPath::Direct`、`CacheActivitySnapshot::is_busy()`、缓存/网络 I/O/终止丢盘的
+  诊断记录与快照注册；保留客户端 `configured_read_only` 与终止态防误判。
+- `SparseMemoryMedia` 增加页内范围的 `source_ptr` / `target_ptr`，跨页仍返回 `None`。
+- `network_core` 的 `test-support` 从普通依赖移到 dev-dependencies，release 不再
+  携带测试支撑代码。
+- 网络盘 `DiskConfig.read_split_bytes` 固定为 `0`。
+
+客户端专属语义（`friendly_name`、`SessionConfig` 持久化、`Broken` 后关闭 context、
+网络缓存默认关闭、`Drop` 关闭重连会话）保留并记录在 progress §10.1。
+`cargo test --release --lib` 112 passed，release 构建无警告；本地 denseMem 数据面
+未改动，§2.12 的 1M Q8 与 4K 数据继续有效。细节见
+[`docs/progress/2026-10-19.md`](../progress/2026-10-19.md) §10。
 
 ## 3. 工作内容
 
@@ -384,6 +455,13 @@ issue 变便宜后批从约 3.2 掉到约 1.2（刷写线程一被唤醒就把�
    - **写 worker 的 `post` 已降下来（混合槽，§2.5）**：每 worker 四分之一槽全尺寸、其余 64 KiB，驱动按「能装下这一片的最小槽」选，拆分粒度取最大槽 payload。单笔 `post_us` 31.4 → 23.5（−25%），4K Q8 写 +19%、Q32 写 +15%、1M Q8 写持平、读组不变。**4K 写的下一层回到每笔的 `drain`（探针 4K 写约 35 µs/笔，其中 `stage_write` 约 17 µs）与上游 SRB 提交/完成。** 实现、构建身份与原始数据见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 和 `Z:\share\perf-20261018\note-mixslot.txt`。
    - **下一层的一次性收尾（2026-10-18）**：4K 写归因为 CPU0 上的单核固定成本（约 99%，其中约 88% 内核），刷写线程钉核更差；drain 的批量等待与「中块高深度被 24 个大槽卡住」两个候选都被单变量实验否掉（Q32 实际在途只有 2–3.5 笔）。详见 §2.6。
    - **写批协议（2026-10-19）**：把每槽一次投递改成每批一次 `WRITE_BATCH`，4K Q32 写 18,672 → 56,640～61,924 IOPS、Q8 18,870 → 24,701～26,387；Q1 与之持平（5,201 对 5,295），1M Q8 略低（3,805 对 4,477 MiB/s）。每批往返约 520 µs，Q1 的四次串行跳转仍是架构下限。设计、四个修复、AIMD 与轮转填批见 §2.8，完整数据见 [`docs/progress/2026-10-19.md`](../progress/2026-10-19.md)。
+   - **写 ack 合并进 WriteBatch（2026-10-19，§2.9）**：ack 跟着下一批的正文一起下发，独立 ack 命令从热路径消失（`wack batches=0`）。4K 写 Q32 69,060 → 72,399、Q1 5,522 → 5,776、1M Q8 3,870 → 4,144 MiB/s；「2 worker × 16 槽」的批几何 A/B 全面低于 4 × 8，已回退。
+   - **写路径直连媒体（2026-10-19，§2.10）**：ack 带「源地址/媒体地址」，微端口结算时把槽载荷直接拷进媒体，应用侧 staging 与提交线程从写路径消失（`stage_calls=0`）。1M Q8 4,144 → 5,442 MiB/s（三次均值 5,367，+29.5%），4K Q8 27,553 → 28,472，Q1 与 Q32 在历史区间内。
+9. 读批在驱动队列见底时提前完成（**已完成**，2026-10-19）。应用刚投递的读批填完所有排队读、而队列里再没有等待发槽的读时，驱动直接把这一副批完成，不等应用的冲刷窗口。结果写进 `EventCount` 的 `FLAG_IDLE` 位，应用据此跳过批大小收缩；同时把写批的选批顺序改成先填已经动过的批。4K 读 4,793 / 24,320 / 54,936 → 6,754 / 35,971 / 77,779 IOPS，写行在历史区间内。每 worker 四副批与 Q1 自旋等待两项单变量实验都被实测否掉并已回退。设计、探针与原始数据见 §2.11 和 [`docs/progress/2026-10-19.md`](../progress/2026-10-19.md) §8，输出在 `Z:\share\perf-20261019-idlecomp\`。
+
+10. 客户端介质补齐直写钩子（**已完成**，2026-10-19）。用户报告客户端建的盘 SEQ1M Q8T1 写只有约 3 GB/s。定位为 `tauri-client` 的 `DenseMemoryMedia` 缺少 `source_ptr` / `target_ptr`，`BackendRust` 退回 staging 与单线程提交；同驱动 A/B 无钩子 2,591 MiB/s、有钩子 5,642–5,767 MiB/s，客户端补钩子后回到 4,740 / 5,435 MiB/s。`SparseMemoryMedia` 跨页不连续，当时保持回退；§2.13 已补页内直连。细节见 §2.12 与 [`docs/progress/2026-10-19.md`](../progress/2026-10-19.md) §9。
+
+11. 客户端与 rust-cli 的 BackendRust/AppKernel 契约对齐（**已完成**，2026-10-19）。逐项对照两边的调用面，接口集合与语义等价；差异集中在介质与构建配置，已按 rust-cli 对齐：`NetworkMedia`（缓存默认参数、50 ms 脏块扫描、诊断观测点）、`SparseMemoryMedia` 页内直连、`network_core` 测试特性归入 dev-dependencies、网络盘 `read_split_bytes=0`。客户端专属语义保留。`cargo test --release --lib` 112 passed，本地 denseMem 数据面未改。细节见 §2.13 与 [`docs/progress/2026-10-19.md`](../progress/2026-10-19.md) §10。
 
 ## 4. 实现细节
 
@@ -495,6 +573,7 @@ ack 那条路的处置：应用侧 154 µs 的派发里，绝大部分是 KMDF �
 
 - 沿用项目已有术语：slot、SRB、session、target、staging、`READ_ACK`、`POST_READ_SLOT`。
 - 进度和 TODO 的表述落到执行者、动作、对象和可观察结果，例如「驱动侧每投一个 slot 调一次 `IoQueueWorkItem`」，不写「slot 提交路径存在开销」。
+- 禁止词表见 [`docs/rules/documentation-rules.md`](../rules/documentation-rules.md)。「在飞」改写成「处理中的 X」「未完成的 X」；「钉住」这类词改写成「确定下来」「证实」「固定」等具体说法。
 
 ## 7. 测试和联调说明
 

@@ -235,6 +235,10 @@ ControlSlotMessageBufferSizeMax(
         payloadSize = (ULONG)YUMEDISK_READ_BATCH_SIZE(YUMEDISK_READ_BATCH_MAX_ACKS);
     }
 
+    if ((ULONG)YUMEDISK_WRITE_BATCH_REQUEST_SIZE(YUMEDISK_WRITE_BATCH_MAX_ACKS) > payloadSize) {
+        payloadSize = (ULONG)YUMEDISK_WRITE_BATCH_REQUEST_SIZE(YUMEDISK_WRITE_BATCH_MAX_ACKS);
+    }
+
     return (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + payloadSize);
 }
 
@@ -385,10 +389,11 @@ ControlProxyReadBatchAsync(
     return ControlSubmitSlotMessage(asyncRequest);
 }
 
-/* The app builds the batch body ([YUMEDISK_WRITE_BATCH]) in its own input
-   buffer and leaves KernelVa/Capacity zero, because only the proxy knows where
-   the direct output buffer actually lives. Everything else travels verbatim:
-   the slots are written straight into that buffer by the miniport. */
+/* The app builds the batch body ([YUMEDISK_WRITE_BATCH] plus its piggybacked
+   acks) in its own input buffer and leaves KernelVa/Capacity zero, because only
+   the proxy knows where the direct output buffer actually lives. Everything
+   else travels verbatim: the slots are written straight into that buffer by the
+   miniport. */
 NTSTATUS
 ControlProxyWriteBatchAsync(
     _In_ PCTRL_FILE_CONTEXT Context,
@@ -398,7 +403,8 @@ ControlProxyWriteBatchAsync(
     _In_ UINT32 TargetId,
     _In_ PUCHAR DirectBuffer,
     _In_ size_t DirectBufferSize,
-    _In_ const YUMEDISK_WRITE_BATCH* Batch
+    _In_ const YUMEDISK_WRITE_BATCH* Batch,
+    _In_ ULONG PayloadLength
 )
 {
     NTSTATUS status;
@@ -415,13 +421,15 @@ ControlProxyWriteBatchAsync(
         DirectBufferSize > MAXULONG ||
         Batch == NULL ||
         Batch->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS ||
+        Batch->AckCount > YUMEDISK_WRITE_BATCH_MAX_ACKS ||
+        PayloadLength != (ULONG)YUMEDISK_WRITE_BATCH_REQUEST_SIZE(Batch->AckCount) ||
         (Batch->SlotCount != 0 &&
          (Batch->SlotCapacity < (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE ||
           TxId == 0ull))) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    bufferSize = YUMEDISK_MESSAGE_BASE_SIZE + (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE;
+    bufferSize = YUMEDISK_MESSAGE_BASE_SIZE + PayloadLength;
 
     status = ControlTransportRuntimeAcquireSlotRequest(
         Context,
@@ -448,10 +456,10 @@ ControlProxyWriteBatchAsync(
     message->Header.SessionId = SessionId;
     message->Header.TxId = TxId;
     message->Header.TargetId = TargetId;
-    message->Header.PayloadLength = (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE;
+    message->Header.PayloadLength = PayloadLength;
 
     batch = (PYUMEDISK_WRITE_BATCH)message->Payload;
-    RtlCopyMemory(batch, Batch, sizeof(*Batch));
+    RtlCopyMemory(batch, Batch, PayloadLength);
     batch->KernelVa = (UINT64)(ULONG_PTR)DirectBuffer;
     batch->Capacity = (UINT32)DirectBufferSize;
 

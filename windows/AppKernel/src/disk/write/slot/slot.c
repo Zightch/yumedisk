@@ -272,11 +272,16 @@ static AK_STATUS AkDiskHandleWriteSlotCompletion(
 }
 
 /* 批里的槽不是本进程的池缓冲，而 stage_write 会拿走传进去的那块内存，
-   所以先把整槽（头 + 数据）拷进一块池缓冲再交给它，回手把它还回来的替换
-   缓冲直接放回池里：池的进出正好抵消，真正的位移只发生在 4K 级的数据上。 */
+   所以走暂存路径时先把整槽（头 + 数据）拷进一块池缓冲再交给它，回手把它
+   还回来的替换缓冲直接放回池里：池的进出正好抵消，真正的位移只发生在 4K
+   级的数据上。
+
+   宿主能直接给出媒体地址时（`write_target`）两条拷贝都省掉：槽载荷原地
+   留在批缓冲里，地址随 ack 交给微端口，由微端口在结算 ack 时拷进媒体。 */
 static AK_STATUS AkDiskStageFilledWriteSlot(
     AK_DISK* disk,
-    const YUMEDISK_WRITE_SLOT_HEADER* header)
+    const YUMEDISK_WRITE_SLOT_HEADER* header,
+    void** out_target)
 {
     AK_WRITE_OP write_op;
     AK_STATUS status;
@@ -284,6 +289,8 @@ static AK_STATUS AkDiskStageFilledWriteSlot(
     void* buffer;
     void* replacement;
     UINT32 capacity;
+
+    *out_target = NULL;
 
     status = AkDiskEnsureWriteEventTracked(
         disk,
@@ -298,13 +305,6 @@ static AK_STATUS AkDiskStageFilledWriteSlot(
         return status;
     }
 
-    capacity = (UINT32)(YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + header->DataLength);
-    buffer = disk->DiskOps.acquire_write_slot_buffer(disk->DiskCtx, capacity);
-    if (buffer == NULL) {
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
-    }
-    (void)memcpy(buffer, header, (size_t)capacity);
-
     (void)memset(&write_op, 0, sizeof(write_op));
     write_op.TargetId = disk->Params.TargetId;
     write_op.DiskRuntimeId = disk->State.DiskRuntimeId;
@@ -316,6 +316,26 @@ static AK_STATUS AkDiskStageFilledWriteSlot(
     write_op.ByteOffsetInWrite = header->ByteOffsetInWrite;
     write_op.DataLength = header->DataLength;
     write_op.Flags = header->Flags;
+
+    if (disk->DiskOps.write_target != NULL) {
+        void* target = NULL;
+
+        status = disk->DiskOps.write_target(disk->DiskCtx, &write_op, &target);
+        if ((status == AK_STATUS_SUCCESS) && (target != NULL)) {
+            *out_target = target;
+            return AK_STATUS_SUCCESS;
+        }
+        if (status != AK_STATUS_NOT_SUPPORTED) {
+            return status;
+        }
+    }
+
+    capacity = (UINT32)(YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + header->DataLength);
+    buffer = disk->DiskOps.acquire_write_slot_buffer(disk->DiskCtx, capacity);
+    if (buffer == NULL) {
+        return AK_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    (void)memcpy(buffer, header, (size_t)capacity);
 
     replacement = NULL;
     status = disk->DiskOps.stage_write(
@@ -384,10 +404,12 @@ AK_STATUS AkDiskInitializeWriteBatchContext(
     batch_context->SlotCapacity = slot_capacity;
     batch_context->GroupId = group_id;
 
+    /* The request body carries the header plus the acks piggybacked on it, so
+       the buffer is sized for the largest ack set a post can carry. */
     status = AkProtocolMessageAllocate(
         YumeDiskCommandWriteBatch,
         (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE,
-        (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE,
+        (ULONG)YUMEDISK_WRITE_BATCH_REQUEST_SIZE(YUMEDISK_WRITE_BATCH_MAX_ACKS),
         &batch_context->RequestBuffer);
     if (status != AK_STATUS_SUCCESS) {
         AkFree(batch_context->Buffer);
@@ -458,7 +480,9 @@ AK_STATUS AkDiskPostWriteBatchAsync(
         batch_id,
         slot_count,
         batch_context->SlotCapacity,
-        batch_context->GroupId);
+        batch_context->GroupId,
+        batch_context->Acks,
+        batch_context->AckCount);
     if (status != AK_STATUS_SUCCESS) {
         batch_context->BatchId = 0ull;
         return status;
@@ -475,6 +499,7 @@ AK_STATUS AkDiskPostWriteBatchAsync(
     if (status != AK_STATUS_SUCCESS) {
         batch_context->BatchId = 0ull;
         if (AkDiskIsRecoverableSlotStatus(status)) {
+            /* The acks were not delivered: keep them for the retry. */
             batch_context->RetryTick = AkDiskGetRetryTick();
             return AK_STATUS_SUCCESS;
         }
@@ -482,10 +507,46 @@ AK_STATUS AkDiskPostWriteBatchAsync(
         return status;
     }
 
+    /* Delivered: the miniport settled these acks before it posted the slots.
+       Keep the direct-copy count with the post so the media ranges stay held
+       against read source leases until this post completes. */
+    batch_context->PostedDirectCount = batch_context->AckDirectCount;
+    batch_context->AckDirectCount = 0u;
+    batch_context->AckCount = 0u;
     batch_context->Active = TRUE;
     batch_context->RetryTick = 0u;
     AkDiskRecordWriteSlotPost(disk);
     return AK_STATUS_SUCCESS;
+}
+
+/* Drops every media hold this context still owns. Used on the completion path
+   for the posted acks only (see AkDiskHandleWriteBatchCompletion); teardown
+   calls it for the whole context so a post cancelled at shutdown, or an ack
+   that never made it into a post, cannot leave a hold counted forever. */
+void AkDiskReleaseWriteBatchTargets(
+    AK_DISK* disk,
+    AK_WRITE_BATCH_CONTEXT* batch_context,
+    BOOLEAN include_staged)
+{
+    UINT32 target_count;
+
+    if ((disk == NULL) || (batch_context == NULL)) {
+        return;
+    }
+
+    target_count = batch_context->PostedDirectCount;
+    batch_context->PostedDirectCount = 0u;
+    if (include_staged) {
+        target_count += batch_context->AckDirectCount;
+        batch_context->AckDirectCount = 0u;
+    }
+    if ((target_count == 0u) ||
+        (disk->DiskOps.release_write_targets == NULL) ||
+        (disk->DiskCtx == NULL)) {
+        return;
+    }
+
+    disk->DiskOps.release_write_targets(disk->DiskCtx, target_count);
 }
 
 void AkDiskCancelActiveWriteBatch(
@@ -526,6 +587,9 @@ AK_STATUS AkDiskHandleWriteBatchCompletion(
 
     batch_context->Active = FALSE;
     batch_context->BatchId = 0ull;
+    /* Only a post that actually went out sets Active, and going out cleared the
+       acks it carried. Anything left here would be a stale duplicate. */
+    batch_context->AckCount = 0u;
 
     completion_rt = (batch_context->PostTick != 0ull)
         ? (AkDiskProbeTicks() - batch_context->PostTick)
@@ -536,6 +600,11 @@ AK_STATUS AkDiskHandleWriteBatchCompletion(
         control_file,
         &batch_context->AsyncIo,
         &bytes_transferred);
+    /* The post that carried these direct acks is done, so the miniport has
+       already copied their payloads into media (or never will). Either way the
+       ranges may take read source leases again. Acks staged after that post
+       keep their holds: their copy happens on the next post. */
+    AkDiskReleaseWriteBatchTargets(disk, batch_context, FALSE);
     if (status != AK_STATUS_SUCCESS) {
         if (AkDiskIsStopRequested(disk)) {
             return AK_STATUS_SUCCESS;
@@ -557,6 +626,11 @@ AK_STATUS AkDiskHandleWriteBatchCompletion(
         AkDiskRecordProtocolFailure(disk, AK_STATUS_INVALID_PARAMETER);
         filled_count = batch_context->PostedSlotCount;
     }
+    if (result->AckFailureCount != 0u) {
+        /* The miniport rejected a piggybacked ack; its bookkeeping and ours
+           disagree, which is a protocol break, not a write failure. */
+        AkDiskRecordProtocolFailure(disk, (AK_STATUS)result->AckFailureStatus);
+    }
 
     if (out_filled_count != NULL) {
         *out_filled_count = filled_count;
@@ -572,6 +646,7 @@ AK_STATUS AkDiskHandleWriteBatchCompletion(
         const YUMEDISK_WRITE_SLOT_HEADER* header;
         YUMEDISK_WRITE_ACK_RANGE range;
         UINT64 stage_start;
+        void* direct_target;
 
         header = (const YUMEDISK_WRITE_SLOT_HEADER*)(batch_context->Buffer +
             YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
@@ -582,27 +657,44 @@ AK_STATUS AkDiskHandleWriteBatchCompletion(
             continue;
         }
 
+        (void)memset(&range, 0, sizeof(range));
         range.EventId = header->EventId;
         range.SeqBase = header->Seq;
+        direct_target = NULL;
         stage_start = AkDiskProbeTicks();
-        status = AkDiskStageFilledWriteSlot(disk, header);
+        status = AkDiskStageFilledWriteSlot(disk, header, &direct_target);
         if (out_stage_ticks != NULL) {
             *out_stage_ticks += AkDiskProbeTicks() - stage_start;
         }
         range.SeqCount = 1u;
         range.IoStatus = status;
-        range.Reserved = 0u;
+        if ((status == AK_STATUS_SUCCESS) && (direct_target != NULL)) {
+            /* Payload stays in the batch buffer; the miniport copies it into
+               media while settling this ack, before the SRB completes. */
+            range.Flags = YUMEDISK_WRITE_ACK_FLAG_DIRECT;
+            range.SourceVa = (UINT64)(ULONG_PTR)(
+                (const BYTE*)header + YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE);
+            range.MediaVa = (UINT64)(ULONG_PTR)direct_target;
+            range.DataLength = header->DataLength;
+            batch_context->AckDirectCount += 1u;
+        }
 
-        status = AkDiskEnqueueWriteAckRange(disk, &range);
+        /* The bytes are in the backing store, so the app-side write event is
+           final for this range; the miniport only needs to learn it to release
+           the SRB, and it learns it on this context's next post. */
+        status = AkDiskApplyWriteAckResult(disk, &range, status);
         if (status != AK_STATUS_SUCCESS) {
             return status;
         }
 
-        AkDiskRecordWriteSlotCompletion(disk);
-    }
+        if (batch_context->AckCount >= (UINT32)YUMEDISK_WRITE_BATCH_MAX_ACKS) {
+            AkDiskRecordProtocolFailure(disk, AK_STATUS_INVALID_PARAMETER);
+            return AK_STATUS_INVALID_PARAMETER;
+        }
+        batch_context->Acks[batch_context->AckCount] = range;
+        batch_context->AckCount += 1u;
 
-    if (filled_count != 0u) {
-        AkDiskSignalWriteAckFlusher(disk);
+        AkDiskRecordWriteSlotCompletion(disk);
     }
 
     return AK_STATUS_SUCCESS;

@@ -4,8 +4,9 @@
 #include "disk/write/ack/ack.h"
 #include "disk/write/slot/slot.h"
 
-#define AK_WRITE_WORKER_BATCH_SMALL 0u
-#define AK_WRITE_WORKER_BATCH_LARGE 1u
+/* 每个 worker 一副小槽批 + 一副大槽批：小块写共用一次投递按槽摊薄固定成本，
+   1 MiB 写一笔一片不被拆碎。 */
+#define AK_WRITE_WORKER_SMALL_COUNT 1u
 #define AK_WRITE_WORKER_BATCH_COUNT 2u
 
 UINT32 AkDiskComputeWriteWorkerSlotCount(
@@ -67,11 +68,11 @@ DWORD WINAPI AkDiskWriteWorkerThreadProc(
     disk = worker->Disk;
     (void)memset(batch_contexts, 0, sizeof(batch_contexts));
 
-    /* 每个 worker 一副小槽批 + 一个大槽批：
+    /* 每个 worker 一副小槽批 + 一副大槽批：
        - 小槽批装 4K~64K 的写，一批 N 个槽共用一个 IOCTL，4K 随机写的
          「投递 + 完成」成本按 N 摊薄；
        - 大槽批只有 1 个槽，1 MiB 写照旧一笔一片，不因为批化被拆碎。
-       两者的槽尺寸不同，驱动按「装得下这一片的最小槽」选，所以小写永远
+       小槽与大槽尺寸不同，驱动按「装得下这一片的最小槽」选，所以小写永远
        不会占掉大槽。 */
     small_slot_capacity =
         (UINT32)(YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + AK_DISK_SMALL_WRITE_SLOT_BYTES);
@@ -102,25 +103,27 @@ DWORD WINAPI AkDiskWriteWorkerThreadProc(
         return 0u;
     }
 
-    status = AkDiskInitializeWriteBatchContext(
-        disk,
-        &batch_contexts[AK_WRITE_WORKER_BATCH_LARGE],
-        1u,
-        large_slot_capacity,
-        worker->WorkerIndex + 1u);
-    if (status == AK_STATUS_SUCCESS) {
+    status = AK_STATUS_SUCCESS;
+    for (index = 0u; index < AK_WRITE_WORKER_BATCH_COUNT; ++index) {
+        BOOLEAN large;
+
+        large = (index >= AK_WRITE_WORKER_SMALL_COUNT);
         status = AkDiskInitializeWriteBatchContext(
             disk,
-            &batch_contexts[AK_WRITE_WORKER_BATCH_SMALL],
-            max_small_slots,
-            small_slot_capacity,
+            &batch_contexts[index],
+            large ? 1u : max_small_slots,
+            large ? large_slot_capacity : small_slot_capacity,
             worker->WorkerIndex + 1u);
+        if (status != AK_STATUS_SUCCESS) {
+            break;
+        }
     }
     if (status != AK_STATUS_SUCCESS) {
         AkDiskRecordCommandFailure(disk, status);
         AkDiskSetBroken(disk, status);
-        AkDiskDestroyWriteBatchContext(&batch_contexts[AK_WRITE_WORKER_BATCH_LARGE]);
-        AkDiskDestroyWriteBatchContext(&batch_contexts[AK_WRITE_WORKER_BATCH_SMALL]);
+        for (index = 0u; index < AK_WRITE_WORKER_BATCH_COUNT; ++index) {
+            AkDiskDestroyWriteBatchContext(&batch_contexts[index]);
+        }
         return 0u;
     }
 
@@ -151,7 +154,7 @@ DWORD WINAPI AkDiskWriteWorkerThreadProc(
                     continue;
                 }
 
-                slot_count = (index == AK_WRITE_WORKER_BATCH_SMALL)
+                slot_count = (index < AK_WRITE_WORKER_SMALL_COUNT)
                     ? (UINT32)disk->WriteBatchSlotCount
                     : 1u;
                 if (slot_count == 0u) {
@@ -367,6 +370,7 @@ DWORD WINAPI AkDiskWriteWorkerThreadProc(
     }
 
     for (index = 0u; index < AK_WRITE_WORKER_BATCH_COUNT; ++index) {
+        AkDiskReleaseWriteBatchTargets(disk, &batch_contexts[index], TRUE);
         AkDiskDestroyWriteBatchContext(&batch_contexts[index]);
     }
     return 0u;
