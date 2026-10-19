@@ -17,6 +17,12 @@ AK_STATUS AkDiskEnqueueWriteAckRange(
     AK_DISK* disk,
     const YUMEDISK_WRITE_ACK_RANGE* range);
 
+/* 入队路径不再逐条唤醒刷写线程：一个批的所有槽先全部入队，再叫一次，
+   否则刷写线程会在批还没落完时被叫醒，把一批 ack 拆成好几条控制命令
+   （实测平均每条只有 3.2 个 range）。 */
+void AkDiskSignalWriteAckFlusher(
+    AK_DISK* disk);
+
 void AkDiskClearPendingWriteAcks(
     AK_DISK* disk);
 

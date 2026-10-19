@@ -109,6 +109,8 @@ DiskHandleCancelSlotIoctl(
     PYUME_DISK disk;
     PYUME_POSTED_SLOT removedSlot;
     PYUME_READ_BATCH removedBatch;
+    PYUME_WRITE_BATCH removedWriteBatch;
+    BOOLEAN deferredWriteBatch;
     KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
@@ -126,6 +128,8 @@ DiskHandleCancelSlotIoctl(
     disk = &extension->Disk[cancelSlot->TargetId];
     removedSlot = NULL;
     removedBatch = NULL;
+    removedWriteBatch = NULL;
+    deferredWriteBatch = FALSE;
 
     /* A read slot only exists inside a batch, and the app names the batch by
        the TxId it submitted it with. Cancelling takes the whole batch: the
@@ -159,14 +163,50 @@ DiskHandleCancelSlotIoctl(
     }
 
     KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
-    removedSlot = DiskRemovePostedSlotByIdLocked(
-        &disk->Queue.PostedWriteSlots,
+    /* 写槽现在以批的形式投递，批身份同样是提交时的 TxId。批在表里就按批取消，
+       表里没有再看旧式单槽，两条路径都保持可用。批里还有 payload 在写时只打
+       取消标记，由最后一个写完的排水调用收摊，不能在这里完成它。 */
+    removedWriteBatch = DiskFindWriteBatchByIdLocked(
+        &disk->Queue.PostedWriteBatches,
         cancelSlot->SlotId);
-    if (removedSlot != NULL) {
-        disk->Queue.PostedWriteSlotCount--;
-        DiskResetWriteSlotShapeLocked(&disk->Queue);
+    if (removedWriteBatch != NULL) {
+        if (removedWriteBatch->InFlight != 0) {
+            removedWriteBatch->CancelRequested = TRUE;
+            removedWriteBatch = NULL;
+            deferredWriteBatch = TRUE;
+        } else {
+            RemoveEntryList(&removedWriteBatch->Link);
+            disk->Queue.PostedWriteSlotCount -=
+                (removedWriteBatch->SlotCount - removedWriteBatch->NextSlot);
+            DiskResetWriteSlotShapeLocked(&disk->Queue);
+        }
+    } else {
+        removedSlot = DiskRemovePostedSlotByIdLocked(
+            &disk->Queue.PostedWriteSlots,
+            cancelSlot->SlotId);
+        if (removedSlot != NULL) {
+            disk->Queue.PostedWriteSlotCount--;
+            DiskResetWriteSlotShapeLocked(&disk->Queue);
+        }
     }
     KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
+
+    if (removedWriteBatch != NULL) {
+        DiskCompleteWriteBatch(
+            DeviceExtension,
+            removedWriteBatch,
+            removedWriteBatch->NextSlot,
+            0u,
+            STATUS_CANCELLED);
+        DiskInitMessageStatus(Message, YumeDiskCommandCancelSlot, STATUS_SUCCESS, 0);
+        return STATUS_SUCCESS;
+    }
+
+    if (deferredWriteBatch) {
+        /* 批还在写 payload，会在排水里带着 NextSlot 完成。 */
+        DiskInitMessageStatus(Message, YumeDiskCommandCancelSlot, STATUS_SUCCESS, 0);
+        return STATUS_SUCCESS;
+    }
 
     if (removedSlot == NULL) {
         return STATUS_NOT_FOUND;

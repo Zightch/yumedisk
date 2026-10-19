@@ -211,6 +211,82 @@ AK_STATUS AkProtocolFlushReadBatches(
     return status;
 }
 
+AK_STATUS AkProtocolPrepareWriteBatch(
+    AK_PROTOCOL_MESSAGE_BUFFER* request,
+    UINT64 session_id,
+    UINT32 target_id,
+    UINT64 tx_id,
+    UINT32 slot_count,
+    UINT32 slot_capacity,
+    UINT32 group_id)
+{
+    PYUMEDISK_WRITE_BATCH payload;
+    AK_STATUS status;
+
+    if ((slot_count > YUMEDISK_WRITE_BATCH_MAX_SLOTS) ||
+        ((slot_count != 0u) &&
+         (slot_capacity < (UINT32)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE))) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    status = AkProtocolMessageReset(
+        request,
+        YumeDiskCommandWriteBatch,
+        (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE,
+        session_id,
+        tx_id,
+        target_id,
+        0u);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    /* KernelVa and Capacity come from the output buffer of this request; the
+       app is not allowed to know either value. */
+    payload = (PYUMEDISK_WRITE_BATCH)request->Message->Payload;
+    payload->KernelVa = 0ull;
+    payload->Capacity = 0u;
+    payload->SlotCount = slot_count;
+    payload->SlotCapacity = slot_capacity;
+    payload->GroupId = group_id;
+    return AK_STATUS_SUCCESS;
+}
+
+AK_STATUS AkProtocolFlushWriteBatches(
+    HANDLE file,
+    UINT64 session_id,
+    UINT32 target_id)
+{
+    AK_PROTOCOL_MESSAGE_BUFFER buffer;
+    AK_STATUS status;
+
+    /* SlotCount == 0 is the flush; the output buffer only has to hold a RESULT
+       record, which the message buffer always does. */
+    status = AkProtocolMessageAllocate(
+        YumeDiskCommandWriteBatch,
+        (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE,
+        (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE,
+        &buffer);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    status = AkProtocolPrepareWriteBatch(
+        &buffer,
+        session_id,
+        target_id,
+        0ull,
+        0u,
+        0u,
+        0u);
+    if (status == AK_STATUS_SUCCESS) {
+        status = AkProtocolSendMessage(file, &buffer);
+    }
+
+    AkProtocolMessageRelease(&buffer);
+    return status;
+}
+
 AK_STATUS AkProtocolPreparePostWriteSlot(
     AK_PROTOCOL_MESSAGE_BUFFER* request,
     UINT64 session_id,

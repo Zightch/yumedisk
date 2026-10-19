@@ -15,6 +15,7 @@ DiskResetQueueTargetState(
     InitializeListHead(&Disk->Queue.PostedReadBatches);
     InitializeListHead(&Disk->Queue.PendingReads);
     InitializeListHead(&Disk->Queue.PostedWriteSlots);
+    InitializeListHead(&Disk->Queue.PostedWriteBatches);
     InitializeListHead(&Disk->Queue.PendingWrites);
     Disk->Queue.PostedReadSlotCount = 0;
     Disk->Queue.PendingReadCount = 0;
@@ -49,6 +50,7 @@ DiskCompleteTargetPendingInternal(
     LIST_ENTRY readBatches;
     LIST_ENTRY writeRequests;
     LIST_ENTRY writeSlots;
+    LIST_ENTRY writeBatches;
     KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
@@ -61,6 +63,7 @@ DiskCompleteTargetPendingInternal(
     InitializeListHead(&readBatches);
     InitializeListHead(&writeRequests);
     InitializeListHead(&writeSlots);
+    InitializeListHead(&writeBatches);
 
     KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
     if (!IsListEmpty(&disk->Queue.PendingReads)) {
@@ -93,6 +96,12 @@ DiskCompleteTargetPendingInternal(
         writeSlots.Flink->Blink = &writeSlots;
         InitializeListHead(&disk->Queue.PostedWriteSlots);
     }
+    if (!IsListEmpty(&disk->Queue.PostedWriteBatches)) {
+        writeBatches = disk->Queue.PostedWriteBatches;
+        writeBatches.Blink->Flink = &writeBatches;
+        writeBatches.Flink->Blink = &writeBatches;
+        InitializeListHead(&disk->Queue.PostedWriteBatches);
+    }
     disk->Queue.PendingWriteCount = 0;
     disk->Queue.PostedWriteSlotCount = 0;
     disk->Queue.WriteSlotPayloadBytes = 0;
@@ -122,6 +131,13 @@ DiskCompleteTargetPendingInternal(
         request = CONTAINING_RECORD(RemoveHeadList(&writeRequests), YUME_WRITE_REQUEST, Link);
         request->FinalStatus = IoStatus;
         DiskCompleteWriteRequest(DeviceExtension, request);
+    }
+
+    while (!IsListEmpty(&writeBatches)) {
+        PYUME_WRITE_BATCH batch;
+
+        batch = CONTAINING_RECORD(RemoveHeadList(&writeBatches), YUME_WRITE_BATCH, Link);
+        DiskCompleteWriteBatch(DeviceExtension, batch, batch->NextSlot, 0u, IoStatus);
     }
 
     while (!IsListEmpty(&writeSlots)) {

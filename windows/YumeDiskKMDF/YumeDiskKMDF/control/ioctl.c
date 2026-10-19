@@ -597,6 +597,77 @@ ControlHandlePostWriteSlot(
 
 static
 NTSTATUS
+ControlValidateWriteBatchPayload(
+    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
+    _In_ size_t OutputBufferLength
+)
+{
+    PYUMEDISK_WRITE_BATCH batch;
+    UINT64 required;
+
+    if (InputMessage->Message->Header.PayloadLength != (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE ||
+        InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    batch = (PYUMEDISK_WRITE_BATCH)InputMessage->Message->Payload;
+    if (batch->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS ||
+        batch->KernelVa != 0ull ||
+        batch->Capacity != 0u ||
+        (batch->SlotCount != 0 &&
+         (batch->SlotCapacity < (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE ||
+          InputMessage->Message->Header.TxId == 0))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* Subtraction form: the sum cannot wrap past what the app may post. */
+    required = YUMEDISK_WRITE_BATCH_SIZE(batch->SlotCount, batch->SlotCapacity);
+    if (required > (UINT64)OutputBufferLength) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+ControlHandleWriteBatch(
+    _In_ PCTRL_FILE_CONTEXT Context,
+    _In_ WDFREQUEST Request,
+    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
+    _In_ size_t OutputBufferLength,
+    _In_ UINT64 SessionId
+)
+{
+    NTSTATUS status;
+    PUCHAR outputBuffer;
+    size_t outputSize;
+    PYUMEDISK_WRITE_BATCH batch;
+    size_t required;
+
+    batch = (PYUMEDISK_WRITE_BATCH)InputMessage->Message->Payload;
+    required = (size_t)YUMEDISK_WRITE_BATCH_SIZE(batch->SlotCount, batch->SlotCapacity);
+
+    outputBuffer = NULL;
+    outputSize = 0;
+    status = ControlGetOutputBuffer(Request, OutputBufferLength, required, &outputBuffer, &outputSize);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    return ControlProxyWriteBatchAsync(
+        Context,
+        Request,
+        SessionId,
+        InputMessage->Message->Header.TxId,
+        InputMessage->Message->Header.TargetId,
+        outputBuffer,
+        outputSize,
+        batch);
+}
+
+static
+NTSTATUS
 ControlHandlePostEventSlot(
     _In_ PCTRL_FILE_CONTEXT Context,
     _In_ WDFREQUEST Request,
@@ -741,6 +812,29 @@ ControlEvtIoDeviceControl(
         }
 
         status = ControlHandlePostWriteSlot(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
+        if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
+            ControlSessionReleaseSlot(sessionContext);
+            WdfRequestComplete(Request, status);
+        }
+        return;
+    }
+
+    if (command == YumeDiskCommandWriteBatch) {
+        sessionContext = NULL;
+        status = ControlSessionAcquireSlot(fileObject, &sessionContext, &sessionId);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(Request, status);
+            return;
+        }
+
+        status = ControlValidateWriteBatchPayload(&inputMessage, OutputBufferLength);
+        if (!NT_SUCCESS(status)) {
+            ControlSessionReleaseSlot(sessionContext);
+            WdfRequestComplete(Request, status);
+            return;
+        }
+
+        status = ControlHandleWriteBatch(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
         if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
             ControlSessionReleaseSlot(sessionContext);
             WdfRequestComplete(Request, status);

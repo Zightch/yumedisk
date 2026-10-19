@@ -48,7 +48,8 @@ typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandSubmitEventSlot = 28,
     YumeDiskCommandAttachControl = 30,
     YumeDiskCommandDetachControl = 31,
-    YumeDiskCommandReadBatch = 32
+    YumeDiskCommandReadBatch = 32,
+    YumeDiskCommandWriteBatch = 33
 } YUMEDISK_COMMAND;
 
 typedef enum _YUMEDISK_SLOT_TYPE {
@@ -233,6 +234,57 @@ typedef struct _YUMEDISK_WRITE_SLOT_HEADER {
 } YUMEDISK_WRITE_SLOT_HEADER, *PYUMEDISK_WRITE_SLOT_HEADER;
 
 #define YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE FIELD_OFFSET(YUMEDISK_WRITE_SLOT_HEADER, Data)
+
+/* Merged write batch: one control request posts N write slots that share one
+   output buffer, so the submit round trip and the completion callback are paid
+   per N writes instead of per write. That is the same trade the read batch
+   makes; the per-command cost of a slot completion dominates a 4 KiB write on
+   this stack (see docs/progress/2026-10-19.md), so it is the only way to lift
+   the random-write rows.
+
+   Request body: YUMEDISK_WRITE_BATCH only.
+   Output buffer: [YUMEDISK_WRITE_BATCH_RESULT][SlotCount slots of SlotCapacity].
+
+   Slot i starts at KernelVa + sizeof(RESULT) + i * SlotCapacity and is written
+   exactly like a single posted write slot (header plus fragment). A batch
+   completes when its last slot is filled, when the app flushes it (SlotCount ==
+   0, every partially filled batch of the target comes back), or when the app
+   cancels it by TxId. RESULT.FilledCount is the number of slots that carry data
+   and is what the app walks on the way back.
+
+   SlotCapacity is carried explicitly rather than derived from Capacity because
+   the buffer is sized for the largest batch the app may post while each post
+   may use fewer slots (the app shrinks the batch to the offered depth).
+
+   GroupId names the poster (the write worker index); the miniport fills the
+   smallest posted batch that fits the fragment, and keeps that batch at the
+   front of the list until it is full, so a post is not diluted over several
+   batches. 0 means no group. */
+typedef struct _YUMEDISK_WRITE_BATCH {
+    UINT64 KernelVa;     /* Output buffer base, filled in by the proxy */
+    UINT32 Capacity;     /* Bytes in the output buffer, filled in by the proxy */
+    UINT32 SlotCount;    /* Slots in this post; 0 is a flush */
+    UINT32 SlotCapacity; /* Bytes per slot, header included */
+    UINT32 GroupId;      /* Poster group; 0 = ungrouped */
+} YUMEDISK_WRITE_BATCH, *PYUMEDISK_WRITE_BATCH;
+
+#define YUMEDISK_WRITE_BATCH_MAX_SLOTS 32u
+#define YUMEDISK_WRITE_BATCH_BASE_SIZE sizeof(YUMEDISK_WRITE_BATCH)
+
+typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
+    UINT32 FilledCount;      /* Slots that carry a fragment */
+    /* Writes still waiting for a slot when the batch was completed. Non-zero
+       means the queue is backed up past the batch size, which is the only
+       sound reason for the app to grow the batch. */
+    UINT32 PendingWriteCount;
+} YUMEDISK_WRITE_BATCH_RESULT, *PYUMEDISK_WRITE_BATCH_RESULT;
+
+/* Where the slot array starts inside the output buffer. */
+#define YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE ((UINT32)sizeof(YUMEDISK_WRITE_BATCH_RESULT))
+
+#define YUMEDISK_WRITE_BATCH_SIZE(_slotCount, _slotCapacity) \
+    ((UINT64)YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE + \
+     ((UINT64)(_slotCount) * (UINT64)(_slotCapacity)))
 
 typedef struct _YUMEDISK_WRITE_ACK_RANGE {
     UINT64 EventId;

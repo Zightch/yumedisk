@@ -36,6 +36,37 @@ DiskDrainWriteSlots(
     _In_ UCHAR TargetId
 );
 
+/* Batch ownership helpers shared by the drain, the flush, cancel and teardown
+   paths. The complete call runs outside the queue lock, because the owner
+   completion calls into the KMDF at DISPATCH_LEVEL. */
+PYUME_WRITE_BATCH
+DiskFindWriteBatchByIdLocked(
+    _In_ const LIST_ENTRY* BatchList,
+    _In_ UINT64 BatchId
+);
+
+VOID
+DiskCompleteWriteBatch(
+    _In_ PVOID DeviceExtension,
+    _Inout_ PYUME_WRITE_BATCH Batch,
+    _In_ ULONG FilledCount,
+    _In_ ULONG PendingWriteCount,
+    _In_ NTSTATUS Status
+);
+
+NTSTATUS
+DiskHandleWriteBatchIoctl(
+    _In_ PVOID DeviceExtension,
+    _In_ const YUME_SLOT_OWNER* Owner,
+    _Inout_ PYUMEDISK_MESSAGE Message
+);
+
+VOID
+DiskFlushWriteBatches(
+    _In_ PVOID DeviceExtension,
+    _In_ UCHAR TargetId
+);
+
 NTSTATUS
 DiskQueueWriteSrb(
     _In_ PVOID DeviceExtension,

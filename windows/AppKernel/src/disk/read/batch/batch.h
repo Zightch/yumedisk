@@ -69,10 +69,14 @@ void AkDiskShrinkReadBatchSlots(
 
 void AkDiskGrowReadBatchSlots(
     AK_DISK* disk,
-    LONG cap);
+    LONG cap,
+    UINT32 pending_count);
 
 BOOLEAN AkDiskTryClaimReadFlush(
     AK_DISK* disk);
 
 LONG AkDiskInitialReadBatchSlots(
+    const AK_DISK_PARAMS* params);
+
+LONG AkDiskInitialReadBatchActiveSlots(
     const AK_DISK_PARAMS* params);

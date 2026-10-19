@@ -59,6 +59,20 @@ AK_STATUS AkProtocolFlushReadBatches(
     UINT64 session_id,
     UINT32 target_id);
 
+AK_STATUS AkProtocolPrepareWriteBatch(
+    AK_PROTOCOL_MESSAGE_BUFFER* request,
+    UINT64 session_id,
+    UINT32 target_id,
+    UINT64 tx_id,
+    UINT32 slot_count,
+    UINT32 slot_capacity,
+    UINT32 group_id);
+
+AK_STATUS AkProtocolFlushWriteBatches(
+    HANDLE file,
+    UINT64 session_id,
+    UINT32 target_id);
+
 AK_STATUS AkProtocolPreparePostWriteSlot(
     AK_PROTOCOL_MESSAGE_BUFFER* request,
     UINT64 session_id,

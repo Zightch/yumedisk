@@ -50,7 +50,7 @@ depth=32 / workers=4 的同一构建：4K 随机读 Q1/Q8/Q32 为 3418.19 / 1397
 
 ### 2.1 一笔 1 MiB 读的拷贝和往返
 
-读槽的输出缓冲是一段连续区间，布局固定为 `[YUMEDISK_READ_SLOT_EVENT (32 字节)][载荷]`（`YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET` 为 32）。载荷区起步大小是 `read_split` 或扇区大小，应用在建盘到跑起来之间按事件里的 `DataLength` 增长到装得下整笔（`AkDiskEnsureReadBufferCapacity`），所以一笔 1 MiB 读只有一个读槽事件和一块 1 MiB 的载荷区，事件与载荷在同一个 buffer 里。
+读槽的输出缓冲是一段连续区间，布局固定为 `[YUMEDISK_READ_SLOT_EVENT (32 字节)][载荷]`（`YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET` 为 32）。载荷区起步大小是 `read_split` 或扇区大小，应用在每批完成时按事件里的 `DataLength` 增长到装得下整笔（`AkDiskReadBatchEnsureStride`），所以一笔 1 MiB 读只有一个读槽事件和一块 1 MiB 的载荷区，事件与载荷在同一个 buffer 里。
 
 拷贝两次：
 
@@ -164,6 +164,33 @@ issue 变便宜后批从约 3.2 掉到约 1.2（刷写线程一被唤醒就把�
 - **4K 写单核归因**：4K Q8 写 12.5k IOPS 时 CPU0 约 99%（其中约 88% 内核），其余 7 个逻辑处理器基本空闲；ack 刷写线程约 0.60 核、约 55 µs CPU/flush、约 1.2 range/批；12 个写 worker 合计约 0.7 核，`stage_write` 约 17 µs/笔。刷写线程钉核没有收益：第二轮自由迁移 12.5k、钉 CPU3 10.4k、钉 CPU0 7.7k（第一轮 base 臂被噪声打低，两臂都约 14.2k，同样没有收益）。**结论：4K 写的上限是集中在 CPU0 的每笔固定内核成本，不是亲和性，也不是深度。**
 - **drain 的批量等待（否掉）**：把逐槽零超时 `WaitForSingleObject` 换成每轮一次 `WaitForMultipleObjects`，4K Q8/Q32 都无可测收益；紧接着 B2 重跑的 A3 回到 B2 的量级（Q8 15,280 对 15,638），说明 A/B 的差值是窗口漂移。已回退。等待系统调用不在关键路径上——4K 写每笔约 35 µs 的 `drain` 里 `stage_write` 占约 17 µs。
 - **中块高深度与大槽容量（假设否掉）**：混合槽全盘只有 24 个全尺寸槽（`large_slot_count = SlotCount / 4`），看上去会卡住 256K/1M 的 Q32。同窗口只换槽分配的 A/B（全 1 MiB 槽 vs 混合槽）：256K Q8 +2.4%、256K Q32 +3.0%（均在噪声内）、1M Q8 −0.5%、1M Q32 +7.0%、64K Q32 **+25.1%**（全大槽更差）、4K Q8 读判据同量级（19.2–21.2k 对 20.7k）。按 Little 定律，Q32 的实际在途只有约 2–3.5 笔（`吞吐 × AvgLat`），远低于 24，槽池不是容量限制；**offered depth 没有变成 in-flight depth** 才是 Q32 与 Q8 持平的原因。**决定：不改 `large_slot_count`，保留 1/4 大槽。** 同一构建在 M2 与 M3 两个时刻的 256K Q32 相差 12%，跨窗口比较不成立。实现、构建身份与原始数据见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md)。
+
+### 2.7 2026-10-18 读批几何与 offered depth（CDM 差距的真正来源）
+
+- **先否掉 `read_split`**：`DiskQueueReadSrb` 在 `ReadSplitBytes==0` 时取 `splitBytes = DataLength`，即不拆；AppKernel 的 `PayloadStride` 起步值是扇区大小，但 `AkDiskReadBatchEnsureStride` 在拷贝前按事件 `DataLength` 放大，4K 读仍是一个 4K 事件。`read_split` 只影响**大于该值**的 SRB，4096 会把 1M 读拆成 256 个事件（SEQ1M Q1 读 1,401 → 91 MiB/s），所以 4K 及以下不要设。此前「默认 0 → 512 步长导致 4K 读只有 8k」的记录作废。
+- **真正变量是批几何**：默认 `queue_depth=96 / read_workers=12` 给出每 worker 8 槽，但 CDM Q32T1 只有 32 笔在飞，12 个组平均 2.4 笔/批，批凑不满只能等 10 ms 冲刷。`AKPROBE read` 对照：`96/12` → `avgbatch=2.38`、`rt_avg_us=808`、4K Q32 读 8,054 IOPS；`96/4` → `avgbatch=5.42`（改动前）/ `180 µs`、39,593 IOPS；`32/4` → `avgbatch=7.99`、`47 µs`、58,920–64,344 IOPS。
+- **改动**：默认读 worker 12 → 4；起始批大小 `min(ceil(depth/workers), 8)`，批缓冲仍按满批分配，AIMD 上限不变；回升条件由「排队读非零」收紧为「排队读 ≥ 本批已投槽数」，消除 Q32 上 8→9…24→8 的振荡（`avgbatch` 曾只有 5.7–6.1）。
+- **结果**：CDM 等价 profile 的 RND4K Q32 读 8,054 → 23,119 IOPS（31.5 → 90.3 MiB/s，×2.87），Q32 写 7,879 → 18,091（×2.30），SEQ1M Q8 读 3,208 → 6,167 MiB/s（×1.92）。RND4K Q1 读 1,853 → 1,626（−12%），profile 末尾的状态压低延迟敏感用例，standalone 同构建 Q1 为 2,937 IOPS；下一步查这条状态路径。
+- 实现与完整表见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 的「读批几何形状与 offered depth」；原始输出在 `Z:\share\perf-20261018\split-ab\cdm-w4{,b,c}\`。
+- **并发上限只有 ~16**：给 `YUMEDISK_READ_BATCH_RESULT` 临时加 `OutstandingReadCount`（未发 + 已发未完成，在 `ReadQueueLock` 内随批填满快照）后，16 个已投槽挂满时最大就是 16，后续窗口 17～25。`PendingReadCount` 不能用作并发信号：读一笔一笔到达、立刻入槽，QD32 下也常为 0。该实验字段已撤回，`RESULT` 恢复 16 字节；**协议结构一变，KMDF 与 SCSI 必须一起重编重装**（事件数组起点由 `sizeof(RESULT)` 决定，只换 SCSI 会写错偏移），并 `pnputil /restart-device` 后才加载新映像。
+- **worker 扫描**（中间构建，4K 读，MiB/s / IOPS）：Q1 随 worker 数上升（4: 10.7/2.7k、8: 16.7/4.3k、12: 21.5/5.5k、16: 23.2/5.9k、32: 26.0/6.6k），Q32 在 4 个 worker 时最好（148/37.9k），16/32 个 worker 反而掉到 91–120/23–31k：同一份 offered depth 被摊得更碎。
+- **自适应几何两次否掉**：①用 `ReadBatchPostLimit` 限制同时挂批的 worker 数会在卷枚举/分区表这种稀疏读上卡死整个存储栈（稀疏读等 10 ms 冲刷，空批不被冲刷，被限制的 worker 永远不再挂批），`Get-Disk`/`Format-Volume` 挂起 >120 s，只能 `rm target=all` 解卡——**任何方案都必须让每个 worker 始终各挂一批**；②`slots = ceil(outstanding/workers)` 会过冲（outstanding 含「加槽才放得进来」的读），槽数在 1～4 格振荡，`avgbatch=1.00`，Q32 掉到 11k IOPS。
+- **最终保留 grow-jump AIMD + workers=4**：起始批 8，批满且排队读 ≥ 本批槽数时按每 worker 积压一次补齐，连续 3 次冲刷不满才收缩，收缩不设冷却、回升有 100 ms 限流。恢复后同一窗口实测 4K 读 Q1 14.0–18.2 / Q8 61.2–84.9 / Q32 177.6–233.2 MiB/s（45.5k–59.7k IOPS），CDM 等价 profile Q32 读 170.8 MiB/s、SEQ1M Q8 读 9,439 MiB/s。早先同逻辑测到的 95.16 属另一个窗口，跨窗口只作参考。
+
+### 2.8 2026-10-19 写批协议（§3 条目 8 的下一层）
+
+上一轮结论把 4K 写的下一层指到「每笔的 `drain` 与上游 SRB 提交/完成」。本轮把写路径从「每槽一次异步投递 + 每槽一条 ack」改成「每 worker 两副批、每批一次 IOCTL」，把按笔付的往返摊到批上。
+
+- **协议**：新增 `YumeDiskCommandWriteBatch(33)`，正文 `{KernelVa, Capacity, SlotCount, SlotCapacity, GroupId}` + 槽数组，输出 `{FilledCount, PendingWriteCount}`；`SlotCount == 0` 为冲刷。KMDF/SCSI 共享头一起改，组件版本仍是 `0.1.2.0`。
+- **每个 worker 两副批**：小槽批（64 KiB 槽，装 4K～64K）用 AIMD 管槽数，大槽批（1 槽，1 MiB）承接大块写；驱动按「装得下这一片的最小槽」选槽。
+- **驱动侧不变量**：批在 payload 拷贝期间留在 `PostedWriteBatches`，用 `InFlight` 记「已占槽、未写完」；只有 `InFlight == 0` 且（装满 || `FlushRequested` || `CancelRequested`）才完成。装填时记录 `PendingAtFull` 并在完成时回报，否则完成时队列已空会让 AIMD 永远不生长。同容量批每占一槽就移到表尾（轮转），多笔并发写会同时填满多个批。
+- **AIMD**：生长目标 = `ceil(PendingWriteCount / WriteWorkerCount)`，10 ms 限流；收缩一次最多砍一半、连续 3 次没装满才动。
+- **写 ack**：一个批的全部槽入队后只唤醒一次刷写线程，刷写线程一次把队列偷空再发（此前每条入队都 SetEvent，平均每条 ack 只有 3.2 个 range）。
+- **worker 数**：4。8 个 worker 在同一构建下 4K Q32 写 61.9k → 51.8k、Q8 26.4k → 19.3k、Q1 5.24k → 4.30k，单批往返从约 520 µs 拉到约 650 µs。
+- **修掉的四个缺陷**：冲刷的 `SlotCapacity == 0` 被无条件校验拒绝（导致 `Format-Volume` 挂起、总线复位）；批在拷贝期间被移出列表导致每批只收到约 1.19 个槽；第一版重写丢了 `PendingAtFull` 导致 AIMD 不生长；旧生长规则会把批从 8 槽长到 10 槽，Q8 下永远填不满、每批都等 10 ms 冲刷（实测塌到 677 IOPS）。
+- **同窗口结果**（Q1 → Q8 → Q32）：4K 写 5,201 / 24,701 / 56,640 IOPS，对照优化前基线 5,295 / 18,870 / 18,672；Q8 优先的顺序为 26,387 / 61,924 / 5,241。1M 写 Q1 2,656 MiB/s（基线 2,569）、Q8 3,805（基线 4,477）。同构建 4K 读 5,548 / 26,969 / 69,858。
+- **收束边界**：每批往返约 520 µs = 约 250 µs 固定 + 约 15 µs/槽（批 IOCTL 完成 45～52 µs、一次 ack 约 27 µs、staging 约 5 µs、提交约 1.6 µs/槽，其余是两次线程唤醒与 SRB 往返）。Q1 写的 190 µs/笔由四次串行跳转构成，是结构下限。**与 `Y:` 的差距**：4K 写 Q1 5.2k 对 32.4k（6.2 倍）、Q8 24.7k 对 107.7k（4.4 倍）；4K 读 Q1 5.5k 对 36.1k。下一步只剩「加大每批槽数把固定部分再摊薄」或「去掉一次线程跳转」，两者都动协议往返结构，不在本轮范围。
+- 构建身份与原始数据见 [`docs/progress/2026-10-19.md`](../progress/2026-10-19.md)，输出在 `Z:\share\perf-20261018\q1-probe\{final-w,diag9-w,diag9-r,diag6-w,diag7-w,diag8-w}\`。
 
 ## 3. 工作内容
 
@@ -355,7 +382,8 @@ issue 变便宜后批从约 3.2 掉到约 1.2（刷写线程一被唤醒就把�
    - **下一层**：4K Q8/Q32 写现在由上游 SRB 提交/完成与写 worker 排队限制（§2.4），不是 ack 刷写线程；再往下的候选是把 `AckBatchMaxRanges` 的实际批攒起来（当前 wake 太勤，`avgranges≈1.2`），或在写 worker 侧降低每笔的 `post+drain`（本次探针 4K 写约 66 µs/笔）。实现、构建身份与原始数据见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 和 `Z:\share\perf-20261018\note-wackdirect.txt`。
    - ack 攒批与多刷写线程都被单变量实验否掉：人为等 100 µs 让 `avgranges` 1.34 → 2.87，但 `issue_us` 涨到 143 µs/批、每笔成本不变，4K Q8 写 11,642（更差）；4 条刷写线程共享队列只有 8,861 IOPS（−27%），驱动侧 ack/完成在 `WriteQueueLock` 与 StorPort 上互斥。两条都已回滚。
    - **写 worker 的 `post` 已降下来（混合槽，§2.5）**：每 worker 四分之一槽全尺寸、其余 64 KiB，驱动按「能装下这一片的最小槽」选，拆分粒度取最大槽 payload。单笔 `post_us` 31.4 → 23.5（−25%），4K Q8 写 +19%、Q32 写 +15%、1M Q8 写持平、读组不变。**4K 写的下一层回到每笔的 `drain`（探针 4K 写约 35 µs/笔，其中 `stage_write` 约 17 µs）与上游 SRB 提交/完成。** 实现、构建身份与原始数据见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 和 `Z:\share\perf-20261018\note-mixslot.txt`。
-   - **下一层的一次性收尾（2026-10-18）**：4K 写归因为 CPU0 上的单核固定成本（约 99%，其中约 88% 内核），刷写线程钉核更差；drain 的批量等待与「中块高深度被 24 个大槽卡住」两个候选都被单变量实验否掉（Q32 实际在途只有 2–3.5 笔）。详见 §2.6。本轮性能优化到此收工，没有代码改动。
+   - **下一层的一次性收尾（2026-10-18）**：4K 写归因为 CPU0 上的单核固定成本（约 99%，其中约 88% 内核），刷写线程钉核更差；drain 的批量等待与「中块高深度被 24 个大槽卡住」两个候选都被单变量实验否掉（Q32 实际在途只有 2–3.5 笔）。详见 §2.6。
+   - **写批协议（2026-10-19）**：把每槽一次投递改成每批一次 `WRITE_BATCH`，4K Q32 写 18,672 → 56,640～61,924 IOPS、Q8 18,870 → 24,701～26,387；Q1 与之持平（5,201 对 5,295），1M Q8 略低（3,805 对 4,477 MiB/s）。每批往返约 520 µs，Q1 的四次串行跳转仍是架构下限。设计、四个修复、AIMD 与轮转填批见 §2.8，完整数据见 [`docs/progress/2026-10-19.md`](../progress/2026-10-19.md)。
 
 ## 4. 实现细节
 
@@ -474,7 +502,7 @@ ack 那条路的处置：应用侧 154 µs 的派发里，绝大部分是 KMDF �
 - 系统蓝屏或重装驱动之后重启了虚拟机：等 1 分钟让 MCP 自启恢复（8013 普通权限走 HKCU `Run`，8014 管理员权限走登录计划任务）。恢复了就继续手上的工作；1 分钟还没恢复就停下来等手动恢复，不要持续重试。虚拟机是自动登录的，登录会话由系统自己建立，不需要在控制台人工登录。
 - 运行壳：桌面 `rust-cli`，用 `mem size=1024` 建 denseMem 盘，在管理员会话里初始化并格式化 NTFS 后挂 `X:`。
 - 压测命令：`C:\Users\0\Desktop\DiskSpd\amd64\diskspd.exe -c256M -d15 -W5 -C0 -Sh -L -t1`，顺序组用 `-b1M -si`、随机组用 `-b4K -r`，队列深度用 `-o1`、`-o8` 和 `-o32`，写组加 `-w100`。目标文件固定为 `<盘>:\ds-<tag>.dat`。
-- 批量读（1.2.0 起）要按被测队列深度建盘：`mem size=1024 depth=<Diskspd -o> workers=<n> read_split=<块大小> target=0`。4K 组用 `read_split=4096`，1M 组用 `read_split=1048576`（`read_split` 只决定初始载荷步长和驱动分片，必须与被测块大小一致）。**2026-10-18 复核**：`read_split=0` 会退化成 512 字节步长，CDM 这类混合负载的 4K 随机读只有 8.0k IOPS；改成 4096 后 4K Q32 读到 31.2k（×3.9），但顺序 Q1 读从 1,401 掉到 91 MiB/s（−93%）。固定步长无法同时服务两种负载，下一步应按 SRB 传输长度动态选步长（见进度文档的「CrystalDiskMark 结果复核」）。批大小 `= ceil(depth/workers)`，所以 **depth 改了就一定得 `rm target=0` 重建盘、重新初始化/格式化、重写测试文件**；workers 取 4（4K）或 12（默认）都行，Q1 组可以额外测 `depth=1 workers=1` 与默认 `96/12` 两个点。1M 组的 `read_split` 不是 1M 时每个 SRB 会被拆成几百个事件，数字不可与其他 1M 组直接比。
+- 批量读（1.2.0 起）要按被测队列深度建盘：`mem size=1024 depth=<Diskspd -o> workers=<n> target=0`。**2026-10-18 复核（更正）**：`read_split=0` 在 SCSI 驱动里是「不拆 SRB」（`splitBytes = DataLength`），不是 512 字节步长；AppKernel 的载荷步长会在拷贝前按事件长度放大，所以 4K 读不会被碎片化。此前「0→512 步长导致 4K 读只有 8.0k」的结论作废：那 8.0k 是跑完整套 profile 后的状态，新建盘第一轮默认参数就能到 30k；`read_split=4096` 的「提升」发生在新建盘后的第一次测量，且会让 1M 读被拆成 256 个事件（SEQ1M Q1 读 91 MiB/s）。`read_split` 只影响大于该值的 SRB，4K 及以下不要设。真正的变量是读批几何：默认 `96/12` 在 Q32 上每批只有 2.4 笔（`rt_avg_us` 808），`96/4` 是 8 笔（180），`32/4` 是 8 笔（47，4K Q32 读 59–64k IOPS）。2026-10-18 已把默认读 worker 改成 4、起始批 `min(ceil(depth/workers), 8)`、回升要求排队读 ≥ 本批槽数（见进度文档「读批几何形状与 offered depth」）。**depth/workers 改了就一定得 `rm target=0` 重建盘、重新初始化/格式化、重写测试文件**；Q1 组可以额外测 `depth=1 workers=1` 与默认两个点。
 - 压测中途不要 kill diskspd：会把队列弄脏，同一会话的读吞吐掉下来且不自行恢复，只能重建盘。整轮跑完再取下一个用例。
 - 一次会话混跑久了读平台会从 30.8k 掉到 21k（§2.3），`rm target=0` + `mem size=1024` + 重新格式化恢复。判断代码回退之前先看是不是这个状态。
 - **每组测量前先跑一组 4K Q32T1 确认在量级上**（1.2.0 批量读构建约 100k，1.1.4 及更早约 30k），不在就先找原因、不记数；同一开机内顺带跑一组 `Y:` 对照，用它的漂移系数折算跨窗口比较。2026-10-17 11:28–11:50 出现过整机层面的掉速：4K Q32 读只有 13～15k，而且**原基线二进制（`AD008E25…` + `8994C0FF…` + `C46506F8…`）同样只有 14905、`C:`（VMware NVMe，不经过我们的驱动）只有 Q1 8343 / Q8 13120 / Q32 13289、1M 随机读 Q4 只有 1640.63 MiB/s**，`Y:` 仍是 170k；同期 DiskSpd 自己报的总 CPU 约 78%（健康时 32%），客机 11:28 重启、12:00 前后未做任何改动自行恢复。最可能是重启后的客机后台负载（更新扫描/Defender/索引）挤掉完成线程，未取到直接证据。**那一段的所有数字都不与 11:00 的矩阵比，也不进文档**（本轮已丢弃一批）。判断顺序：先换基线二进制复测 → 再拿 `C:` 对照 → 两者同样低就停手等环境恢复，不要去改代码。

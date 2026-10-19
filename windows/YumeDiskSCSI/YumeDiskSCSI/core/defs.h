@@ -51,12 +51,39 @@ typedef struct _YUME_READ_BATCH {
     ULONG GroupId;
 } YUME_READ_BATCH, *PYUME_READ_BATCH;
 
+/* One pending WRITE_BATCH control request. Every slot of the batch lives in the
+   request's output buffer at ResultVa + sizeof(RESULT) + i * SlotCapacity, and
+   the request completes exactly once: when its last slot is filled, when the
+   app flushes it, or when the app cancels it. NextSlot is the index of the next
+   slot to write, so it doubles as the number of slots that carry data. */
+typedef struct _YUME_WRITE_BATCH {
+    LIST_ENTRY Link;
+    YUME_SLOT_OWNER Owner;
+    UINT64 BatchId;      /* Header.TxId of the request that posted it */
+    UINT64 ResultVa;
+    UINT32 ResultCapacity;
+    ULONG SlotCount;
+    ULONG SlotCapacity;
+    ULONG NextSlot;
+    /* 已占位、payload 还在写的槽数。批留在投递表里继续收写，只有这个计数
+       归零时才能完成，否则应用可能拿到还没落地的槽。 */
+    ULONG InFlight;
+    /* PendingWrites 在批刚填满时的快照。完成时队列多半已经被排空，用它把
+       「还有多少写等着」如实报给应用的 AIMD，否则批永远长不大。 */
+    ULONG PendingAtFull;
+    ULONG GroupId;
+    BOOLEAN FlushRequested;
+    BOOLEAN CancelRequested;
+    BOOLEAN Failed;
+} YUME_WRITE_BATCH, *PYUME_WRITE_BATCH;
+
 typedef struct _YUME_DISK_QUEUE_STATE {
     KSPIN_LOCK ReadQueueLock;
     KSPIN_LOCK WriteQueueLock;
     LIST_ENTRY PostedReadBatches;
     LIST_ENTRY PendingReads;
     LIST_ENTRY PostedWriteSlots;
+    LIST_ENTRY PostedWriteBatches;
     LIST_ENTRY PendingWrites;
     /* Slots still waiting to be filled by PostedReadBatches. */
     ULONG PostedReadSlotCount;

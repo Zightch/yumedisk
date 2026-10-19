@@ -288,10 +288,15 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
                 } else {
                     partial_flush_streak = 0u;
                     /* 「填满」本身不证明还有并发：1 格批在任何负载下都会
-                       被填满。驱动在完成批时报告了当时还在排队的读，只有
-                       这个数非零才说明批小于真实并发，才值得为它加一格。 */
-                    if (completed_pending_count != 0u) {
-                        AkDiskGrowReadBatchSlots(disk, (LONG)batch_context->SlotCount);
+                       被填满。驱动在完成批时报告了当时还在排队的读；只有排队
+                       的读够再填满一整批，才说明批大小确实小于 offered depth。
+                       只要求「非零」会让 Q32 在 8 和 9～24 之间来回：加到 9
+                       就凑不满、超时冲刷、再缩回 8，avgbatch 被拖到 6 以下。 */
+                    if (completed_pending_count >= inflight_slot_count) {
+                        AkDiskGrowReadBatchSlots(
+                            disk,
+                            (LONG)batch_context->SlotCount,
+                            completed_pending_count);
                     }
                 }
             }

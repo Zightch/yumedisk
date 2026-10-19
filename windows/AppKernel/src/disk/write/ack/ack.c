@@ -50,11 +50,15 @@ AK_STATUS AkDiskEnqueueWriteAckRange(
     disk->PendingWriteAckCount += 1u;
     ReleaseSRWLockExclusive(&disk->WriteAckLock);
 
-    if (disk->WriteAckWakeEvent != NULL) {
+    return AK_STATUS_SUCCESS;
+}
+
+void AkDiskSignalWriteAckFlusher(
+    AK_DISK* disk)
+{
+    if ((disk != NULL) && (disk->WriteAckWakeEvent != NULL)) {
         SetEvent(disk->WriteAckWakeEvent);
     }
-
-    return AK_STATUS_SUCCESS;
 }
 
 static UINT32 AkDiskStealWriteAckRanges(
@@ -348,6 +352,19 @@ DWORD WINAPI AkDiskWriteAckFlusherThreadProc(
     BOOLEAN shutting_down;
     BOOLEAN cancel_issued;
     DWORD wait_status;
+    /* 临时测量：一批 ack 的条数与整条 IOCTL 往返，以及刷写线程的空闲占比。 */
+    UINT64 probe_loop_start;
+    UINT64 probe_flush_start;
+    UINT64 probe_rt_ticks;
+    UINT64 probe_max_rt_ticks;
+    UINT64 probe_wait_ticks;
+    UINT64 probe_steal_ticks;
+    UINT64 probe_begin_ticks;
+    UINT64 probe_drain_ticks;
+    UINT64 probe_drain_active_ticks;
+    UINT32 probe_batches;
+    UINT32 probe_ranges;
+    UINT32 probe_full_batches;
 
     worker = (AK_DISK_WORKER_CONTEXT*)context;
     if ((worker == NULL) || (worker->Disk == NULL)) {
@@ -358,6 +375,18 @@ DWORD WINAPI AkDiskWriteAckFlusherThreadProc(
     (void)memset(&ack_context, 0, sizeof(ack_context));
     shutting_down = FALSE;
     cancel_issued = FALSE;
+    probe_loop_start = 0ull;
+    probe_flush_start = 0ull;
+    probe_rt_ticks = 0ull;
+    probe_max_rt_ticks = 0ull;
+    probe_wait_ticks = 0ull;
+    probe_steal_ticks = 0ull;
+    probe_begin_ticks = 0ull;
+    probe_drain_ticks = 0ull;
+    probe_drain_active_ticks = 0ull;
+    probe_batches = 0u;
+    probe_ranges = 0u;
+    probe_full_batches = 0u;
 
     status = AkSessionAcquireTransport(disk->Session, &control_file, &session_id);
     if (status != AK_STATUS_SUCCESS) {
@@ -374,26 +403,52 @@ DWORD WINAPI AkDiskWriteAckFlusherThreadProc(
     }
 
     for (;;) {
+        if (probe_loop_start == 0ull) {
+            probe_loop_start = AkDiskProbeTicks();
+        }
+
         if (!shutting_down && !AkDiskIsStopRequested(disk)) {
             if (!ack_context.Active &&
                 !ack_context.HasPayload &&
                 AkDiskIsRetryReady(ack_context.RetryTick) &&
                 (AkDiskQueryPendingWriteAckCount(disk) != 0u)) {
-                ack_context.RangeCount = AkDiskStealWriteAckRanges(
-                    disk,
-                    ack_context.Ranges,
-                    ack_context.RangeCapacity);
+                UINT64 probe_steal_start;
+
+                UINT32 stolen;
+
+                probe_steal_start = AkDiskProbeTicks();
+                ack_context.RangeCount = 0u;
+                do {
+                    stolen = AkDiskStealWriteAckRanges(
+                        disk,
+                        ack_context.Ranges + ack_context.RangeCount,
+                        ack_context.RangeCapacity - ack_context.RangeCount);
+                    ack_context.RangeCount += stolen;
+                } while ((stolen != 0u) &&
+                         (ack_context.RangeCount < ack_context.RangeCapacity));
+                probe_steal_ticks += AkDiskProbeTicks() - probe_steal_start;
                 ack_context.HasPayload = (BOOLEAN)(ack_context.RangeCount != 0u);
+                if (ack_context.RangeCount == ack_context.RangeCapacity) {
+                    probe_full_batches += 1u;
+                }
             }
 
             if (ack_context.HasPayload &&
                 !ack_context.Active &&
                 AkDiskIsRetryReady(ack_context.RetryTick)) {
+                UINT64 probe_begin_start;
+
+                probe_begin_start = AkDiskProbeTicks();
                 status = AkDiskBeginWriteAckFlushAsync(disk, control_file, session_id, &ack_context);
+                probe_begin_ticks += AkDiskProbeTicks() - probe_begin_start;
                 if (status != AK_STATUS_SUCCESS) {
                     AkDiskRecordCommandFailure(disk, status);
                     AkDiskSetBroken(disk, status);
                     shutting_down = TRUE;
+                } else if (ack_context.Active) {
+                    probe_flush_start = AkDiskProbeTicks();
+                    probe_batches += 1u;
+                    probe_ranges += ack_context.RangeCount;
                 }
             }
         } else {
@@ -408,17 +463,42 @@ DWORD WINAPI AkDiskWriteAckFlusherThreadProc(
             }
         }
 
-        status = AkDiskDrainCompletedWritePlane(
-            disk,
-            control_file,
-            NULL,
-            0u,
-            &ack_context,
-            NULL);
+        {
+            UINT64 probe_drain_start;
+            BOOLEAN probe_was_active;
+
+            probe_was_active = ack_context.Active;
+            probe_drain_start = AkDiskProbeTicks();
+            status = AkDiskDrainCompletedWritePlane(
+                disk,
+                control_file,
+                NULL,
+                0u,
+                &ack_context,
+                NULL,
+                NULL,
+                NULL,
+                NULL);
+            probe_drain_ticks += AkDiskProbeTicks() - probe_drain_start;
+            if (probe_was_active) {
+                probe_drain_active_ticks += AkDiskProbeTicks() - probe_drain_start;
+            }
+        }
         if (status != AK_STATUS_SUCCESS) {
             AkDiskRecordCommandFailure(disk, status);
             AkDiskSetBroken(disk, status);
             shutting_down = TRUE;
+        }
+
+        if ((probe_flush_start != 0ull) && !ack_context.Active) {
+            UINT64 probe_rt;
+
+            probe_rt = AkDiskProbeTicks() - probe_flush_start;
+            probe_rt_ticks += probe_rt;
+            if (probe_rt > probe_max_rt_ticks) {
+                probe_max_rt_ticks = probe_rt;
+            }
+            probe_flush_start = 0ull;
         }
 
         if (shutting_down && !ack_context.Active) {
@@ -434,7 +514,13 @@ DWORD WINAPI AkDiskWriteAckFlusherThreadProc(
                 continue;
             }
 
-            wait_status = WaitForSingleObject(wait_handle, AK_DISK_SLOT_ENGINE_POLL_MS);
+            {
+                UINT64 probe_wait_start;
+
+                probe_wait_start = AkDiskProbeTicks();
+                wait_status = WaitForSingleObject(wait_handle, AK_DISK_SLOT_ENGINE_POLL_MS);
+                probe_wait_ticks += AkDiskProbeTicks() - probe_wait_start;
+            }
             if ((wait_status == WAIT_OBJECT_0) || (wait_status == WAIT_TIMEOUT)) {
                 continue;
             }
@@ -448,9 +534,15 @@ DWORD WINAPI AkDiskWriteAckFlusherThreadProc(
             continue;
         }
 
-        wait_status = WaitForSingleObject(
-            ack_context.AsyncIo.Overlapped.hEvent,
-            AK_DISK_SLOT_ENGINE_POLL_MS);
+        {
+            UINT64 probe_wait_start;
+
+            probe_wait_start = AkDiskProbeTicks();
+            wait_status = WaitForSingleObject(
+                ack_context.AsyncIo.Overlapped.hEvent,
+                AK_DISK_SLOT_ENGINE_POLL_MS);
+            probe_wait_ticks += AkDiskProbeTicks() - probe_wait_start;
+        }
         if ((wait_status == WAIT_TIMEOUT) || (wait_status == WAIT_OBJECT_0)) {
             continue;
         }
@@ -463,6 +555,44 @@ DWORD WINAPI AkDiskWriteAckFlusherThreadProc(
                 shutting_down = TRUE;
             }
         }
+    }
+
+    {
+        double probe_scale;
+
+        probe_scale = 1000000.0 / (double)AkDiskProbeTicksPerSecond();
+        fprintf(stderr,
+            "AKPROBE wack batches=%u full=%u ranges=%u avg_batch=%.2f "
+            "rt_avg_us=%.1f rt_max_us=%.1f begin_avg_us=%.1f "
+            "drain_avg_us=%.1f drain_active_avg_us=%.1f steal_avg_us=%.1f "
+            "wait_us=%.0f wall_us=%.0f\n",
+            probe_batches,
+            probe_full_batches,
+            probe_ranges,
+            (probe_batches != 0u)
+                ? ((double)probe_ranges / (double)probe_batches)
+                : 0.0,
+            (probe_batches != 0u)
+                ? ((double)probe_rt_ticks * probe_scale) / (double)probe_batches
+                : 0.0,
+            (double)probe_max_rt_ticks * probe_scale,
+            (probe_batches != 0u)
+                ? ((double)probe_begin_ticks * probe_scale) / (double)probe_batches
+                : 0.0,
+            (probe_loop_start != 0ull)
+                ? ((double)probe_drain_ticks * probe_scale)
+                : 0.0,
+            (probe_batches != 0u)
+                ? ((double)probe_drain_active_ticks * probe_scale) / (double)probe_batches
+                : 0.0,
+            (probe_batches != 0u)
+                ? ((double)probe_steal_ticks * probe_scale) / (double)probe_batches
+                : 0.0,
+            (double)probe_wait_ticks * probe_scale,
+            probe_loop_start != 0ull
+                ? (double)(AkDiskProbeTicks() - probe_loop_start) * probe_scale
+                : 0.0);
+        fflush(stderr);
     }
 
     AkDiskClearPendingWriteAcks(disk);

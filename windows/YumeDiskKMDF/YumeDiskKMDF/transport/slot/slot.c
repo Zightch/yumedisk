@@ -14,11 +14,12 @@ ControlCompleteAsyncSlotRequest(
 
     completionInformation = 0;
     if (NT_SUCCESS(Status)) {
-        if (AsyncRequest->Command == YumeDiskCommandReadBatch) {
-            /* The batch result (RESULT and its event array) is written into the
-               output buffer itself, so the app never looks at the information
-               value; report the buffer size for symmetry with the other slot
-               commands. */
+        if (AsyncRequest->Command == YumeDiskCommandReadBatch ||
+            AsyncRequest->Command == YumeDiskCommandWriteBatch) {
+            /* The batch result (RESULT and the slots behind it) is written into
+               the output buffer itself, so the app never looks at the
+               information value; report the buffer size for symmetry with the
+               other slot commands. */
             completionInformation = AsyncRequest->DirectBufferSize;
         } else if (AsyncRequest->Command == YumeDiskCommandSubmitEventSlot) {
             if (AsyncRequest->DirectBuffer != NULL &&
@@ -91,8 +92,24 @@ ControlCompleteDirectSlot(
     asyncRequest->CompletionStatus = Status;
     ownerState = InterlockedCompareExchange(&asyncRequest->CompletionState, 2, 0);
     if (ownerState == 1) {
+        UINT64 probeTick;
+        UINT64 probeCompleteTicks;
+        UINT64 probeReleaseTicks;
+
+        /* Temporary measurement: borrow the two unused PathProbe slots to
+           split WdfRequestComplete from the slot-request release (AppKernel
+           prints them as submit_q_us / irp_prep_us over Samples). */
+        probeTick = ControlProbeQueryTicks();
         (VOID)ControlCompleteAsyncSlotRequest(asyncRequest, Status);
+        probeCompleteTicks = ControlProbeQueryTicks() - probeTick;
+        probeTick = ControlProbeQueryTicks();
         ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
+        probeReleaseTicks = ControlProbeQueryTicks() - probeTick;
+
+        if (context != NULL) {
+            InterlockedAdd64(&context->PathProbe.SubmitQueueTicks, (LONG64)probeCompleteTicks);
+            InterlockedAdd64(&context->PathProbe.IrpPrepTicks, (LONG64)probeReleaseTicks);
+        }
     }
 
     if (context != NULL) {
@@ -362,6 +379,79 @@ ControlProxyReadBatchAsync(
 
     batch = (PYUMEDISK_READ_BATCH)message->Payload;
     RtlCopyMemory(batch, Batch, payloadSize);
+    batch->KernelVa = (UINT64)(ULONG_PTR)DirectBuffer;
+    batch->Capacity = (UINT32)DirectBufferSize;
+
+    return ControlSubmitSlotMessage(asyncRequest);
+}
+
+/* The app builds the batch body ([YUMEDISK_WRITE_BATCH]) in its own input
+   buffer and leaves KernelVa/Capacity zero, because only the proxy knows where
+   the direct output buffer actually lives. Everything else travels verbatim:
+   the slots are written straight into that buffer by the miniport. */
+NTSTATUS
+ControlProxyWriteBatchAsync(
+    _In_ PCTRL_FILE_CONTEXT Context,
+    _In_ WDFREQUEST Request,
+    _In_ UINT64 SessionId,
+    _In_ UINT64 TxId,
+    _In_ UINT32 TargetId,
+    _In_ PUCHAR DirectBuffer,
+    _In_ size_t DirectBufferSize,
+    _In_ const YUMEDISK_WRITE_BATCH* Batch
+)
+{
+    NTSTATUS status;
+    PCTRL_ASYNC_SLOT_REQUEST asyncRequest;
+    ULONG bufferSize;
+    PYUMEDISK_MESSAGE message;
+    PYUMEDISK_WRITE_BATCH batch;
+
+    if (Context == NULL ||
+        Context->MiniportHandle == NULL ||
+        Context->ControlSubmitRoutine == 0ull ||
+        Request == NULL ||
+        DirectBuffer == NULL ||
+        DirectBufferSize > MAXULONG ||
+        Batch == NULL ||
+        Batch->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS ||
+        (Batch->SlotCount != 0 &&
+         (Batch->SlotCapacity < (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE ||
+          TxId == 0ull))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    bufferSize = YUMEDISK_MESSAGE_BASE_SIZE + (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE;
+
+    status = ControlTransportRuntimeAcquireSlotRequest(
+        Context,
+        ControlSlotMessageBufferSizeMax(),
+        &asyncRequest);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    asyncRequest->SessionContext = Context;
+    asyncRequest->Request = Request;
+    asyncRequest->Command = YumeDiskCommandWriteBatch;
+    asyncRequest->SlotId = TxId;
+    asyncRequest->TargetId = TargetId;
+    asyncRequest->SlotType = YumeDiskSlotTypeWrite;
+    asyncRequest->DirectBuffer = DirectBuffer;
+    asyncRequest->DirectBufferSize = DirectBufferSize;
+
+    RtlZeroMemory(asyncRequest->MessageBuffer, bufferSize);
+
+    message = (PYUMEDISK_MESSAGE)asyncRequest->MessageBuffer;
+    message->Header.Size = bufferSize;
+    message->Header.Command = YumeDiskCommandWriteBatch;
+    message->Header.SessionId = SessionId;
+    message->Header.TxId = TxId;
+    message->Header.TargetId = TargetId;
+    message->Header.PayloadLength = (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE;
+
+    batch = (PYUMEDISK_WRITE_BATCH)message->Payload;
+    RtlCopyMemory(batch, Batch, sizeof(*Batch));
     batch->KernelVa = (UINT64)(ULONG_PTR)DirectBuffer;
     batch->Capacity = (UINT32)DirectBufferSize;
 

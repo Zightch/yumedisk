@@ -1,6 +1,7 @@
 #include "control.h"
 
 #include "..\queue\read\batch.h"
+#include "..\queue\write\write.h"
 
 static
 NTSTATUS
@@ -388,6 +389,9 @@ DiskSubmitControlCommand(
     case YumeDiskCommandReadBatch:
         status = DiskHandleReadBatchIoctl(extension, &owner, Message);
         break;
+    case YumeDiskCommandWriteBatch:
+        status = DiskHandleWriteBatchIoctl(extension, &owner, Message);
+        break;
     case YumeDiskCommandWriteAckBatch:
     {
         /* Write acks are synchronous: the caller waits for this call to
@@ -522,6 +526,15 @@ DiskHandleIoControlSrb(
         if (!NT_SUCCESS(status)) {
             DiskInitMessageStatus(message, message->Header.Command, status, 0);
         }
+        break;
+    case YumeDiskCommandWriteBatch:
+        Srb->SrbStatus = SRB_STATUS_PENDING;
+        DiskInitSlotOwnerFromSrb(&slotOwner, Srb, message->Header.Command);
+        status = DiskHandleWriteBatchIoctl(DeviceExtension, &slotOwner, message);
+        if (status == STATUS_PENDING) {
+            return TRUE;
+        }
+        DiskInitMessageStatus(message, message->Header.Command, status, 0);
         break;
     case YumeDiskCommandCancelSlot:
         status = DiskHandleCancelSlotIoctl(DeviceExtension, message);

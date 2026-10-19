@@ -5,6 +5,7 @@
 #include "disk/state/state.h"
 #include "disk/worker/worker.h"
 #include "disk/write/ack/ack.h"
+#include "disk/write/slot/slot.h"
 #include "disk/write/track/track.h"
 
 static AK_STATUS AkDiskPrimeReadAvailability(
@@ -108,8 +109,11 @@ AK_STATUS AkDiskCreate(
 
     disk->Session = session;
     disk->Params = *params;
-    /* 读 worker 在建盘时按这个值分配批缓冲，之后只缩不涨。 */
-    disk->ReadBatchSlotCount = AkDiskInitialReadBatchSlots(params);
+    /* 起步批大小按常见 offered depth 取小值；worker 分配缓冲的上限仍是
+       AkDiskInitialReadBatchSlots（QueueDepth 允许的满批），AIMD 只能在这个
+       上限内回升（见 AkDiskGrowReadBatchSlots）。 */
+    disk->ReadBatchSlotCount = AkDiskInitialReadBatchActiveSlots(params);
+    disk->WriteBatchSlotCount = AkDiskInitialWriteBatchActiveSlots(params);
     disk->DiskOps = *disk_ops;
     disk->DiskCtx = disk_ctx;
     InitializeSRWLock(&disk->Lock);

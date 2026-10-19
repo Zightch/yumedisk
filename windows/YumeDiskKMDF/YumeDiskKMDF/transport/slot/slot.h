@@ -30,6 +30,23 @@ ControlProxyReadBatchAsync(
     _In_ const YUMEDISK_READ_BATCH* Batch
 );
 
+/* One write worker round trip: Batch is the request body as the app built it
+   with KernelVa/Capacity still zero; the proxy fills those in from the direct
+   output buffer before the message is sent. SlotCount slots of SlotCapacity
+   bytes each follow the result record in the output buffer. A batch with
+   SlotCount == 0 is a flush and settles inline. */
+NTSTATUS
+ControlProxyWriteBatchAsync(
+    _In_ PCTRL_FILE_CONTEXT Context,
+    _In_ WDFREQUEST Request,
+    _In_ UINT64 SessionId,
+    _In_ UINT64 TxId,
+    _In_ UINT32 TargetId,
+    _In_ PUCHAR DirectBuffer,
+    _In_ size_t DirectBufferSize,
+    _In_ const YUMEDISK_WRITE_BATCH* Batch
+);
+
 NTSTATUS
 ControlProxySubmitEventSlotAsync(
     _In_ PCTRL_FILE_CONTEXT Context,

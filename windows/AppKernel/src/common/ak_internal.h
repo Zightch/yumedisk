@@ -97,6 +97,14 @@ struct AK_DISK {
        own only stacks synchronous control commands on the stack thread that has
        to complete the batches. */
     volatile LONG64 ReadFlushTick;
+    /* Slots one write worker asks for per small-slot batch. Same AIMD as the
+       read side: a flush that comes back with fewer slots than the batch had
+       proves the batch is larger than the offered write depth, so it is
+       lowered; a full batch with writes still waiting in the driver grows it.
+       Buffer capacity is sized for the maximum, so growing never reallocates. */
+    volatile LONG WriteBatchSlotCount;
+    volatile LONG64 WriteBatchGrowTick;
+    volatile LONG64 WriteFlushTick;
     BOOLEAN RegisteredInSession;
     struct AK_DISK* SessionNext;
 };

@@ -508,14 +508,13 @@ AK_STATUS AkDiskHandleReadBatchCompletion(
 }
 
 /* 收缩由「超时冲刷带回了比本批槽数更少的事件」证明：这个配置的批比真实并发
-   大，攒不满，每笔读都在等一个永远不来的槽。缩过之后要冷却一段时间再尝试
-   回升：并发真的只有 1 时，多给一格就是一次完整的 10 ms 超时等待，立即回升
-   会让深度 1 在 1 格和 2 格之间来回跳。 */
+   大，攒不满，每笔读都在等一个永远不来的槽。收缩本身不设回升冷却——冷却放在
+   回升侧，否则每个 worker 的 10 ms 冲刷都会把冷却不断续期，稳定并发下批大小
+   会被永久卡在最后一次收缩到的值。 */
 void AkDiskShrinkReadBatchSlots(
     AK_DISK* disk,
     UINT32 observed_slot_count)
 {
-    LONG before;
     LONG desired;
     LONG current;
 
@@ -527,44 +526,70 @@ void AkDiskShrinkReadBatchSlots(
         ? (UINT32)YUMEDISK_READ_BATCH_MAX_SLOTS
         : observed_slot_count);
 
-    before = disk->ReadBatchSlotCount;
-    current = before;
+    current = disk->ReadBatchSlotCount;
     while ((current > desired) &&
            (InterlockedCompareExchange(&disk->ReadBatchSlotCount, desired, current) != current)) {
         current = disk->ReadBatchSlotCount;
     }
-
-    if (disk->ReadBatchSlotCount < before) {
-        InterlockedExchange64(
-            &disk->ReadBatchGrowTick,
-            (LONG64)(AkDiskProbeTicks() + (AkDiskProbeTicksPerSecond() / 2u)));
-    }
 }
 
-/* 批大小按 AIMD 回升：一批填满说明当前并发至少能喂满它，就往建盘时的上限加一格。
-   上限是本 worker 分配缓冲时用的最大槽数，所以回升不会改变缓冲大小和载荷布局。
-   没有这一步，开机/格式化阶段的零星读会把批永久压到 1。 */
+/* 回升跟随驱动回报的「还没发出去的排队读」：一批填满时还有 pending 笔在等，
+   说明批大小小于真实并发；按每 worker 分到的积压一次补齐，而不是每次只加一格
+   （QD64 从 1 格涨到 8 格按一格/0.5 s 要 3.5 s，10 s 的测试窗口根本走不到）。
+   pending 少于 worker 数时不回升：并发真的只有 1 时多给一格就是一次完整的
+   10 ms 超时等待，这是 Q1 在 1/2 格之间来回跳的原因。上限是本 worker 分配
+   缓冲时用的最大槽数，所以回升不会改变缓冲大小和载荷布局。 */
 void AkDiskGrowReadBatchSlots(
     AK_DISK* disk,
-    LONG cap)
+    LONG cap,
+    UINT32 pending_count)
 {
-    if (AkDiskProbeTicks() < (UINT64)disk->ReadBatchGrowTick) {
+    UINT32 workers;
+    UINT32 backlog_per_worker;
+    LONG current;
+    LONG desired;
+    LONG previous;
+    UINT64 now;
+
+    if ((cap <= 0) || (pending_count == 0u)) {
         return;
     }
 
-    for (;;) {
-        LONG current;
-        LONG previous;
+    workers = (UINT32)disk->Params.ReadWorkerCount;
+    if (workers == 0u) {
+        workers = 1u;
+    }
 
-        current = disk->ReadBatchSlotCount;
-        if ((current <= 0) || (current >= cap)) {
-            return;
-        }
+    /* 每个 worker 都能分到至少一笔排队读，才是真积压；单个瞬时多出来的读
+       不构成放大批大小的理由。 */
+    if (pending_count < workers) {
+        return;
+    }
 
-        previous = InterlockedCompareExchange(&disk->ReadBatchSlotCount, current + 1, current);
-        if (previous == current) {
-            return;
-        }
+    backlog_per_worker = (pending_count + workers - 1u) / workers;
+
+    /* 多个 worker 会同时看到同一份积压；一次补齐之后让别的 worker 在下一个
+       窗口再评估，避免各自把同一份 pending 加一遍。 */
+    now = AkDiskProbeTicks();
+    if (now < (UINT64)disk->ReadBatchGrowTick) {
+        return;
+    }
+
+    current = disk->ReadBatchSlotCount;
+    if ((current <= 0) || (current >= cap)) {
+        return;
+    }
+
+    desired = current + (LONG)backlog_per_worker;
+    if (desired > cap) {
+        desired = cap;
+    }
+
+    previous = InterlockedCompareExchange(&disk->ReadBatchSlotCount, desired, current);
+    if (previous == current) {
+        InterlockedExchange64(
+            &disk->ReadBatchGrowTick,
+            (LONG64)(now + (AkDiskProbeTicksPerSecond() / 100u)));
     }
 }
 
@@ -605,4 +630,25 @@ LONG AkDiskInitialReadBatchSlots(
     }
 
     return (LONG)slot_count;
+}
+
+/* 建盘时先按「常见并发」起步，而不是直接按 QueueDepth 配满。批大小决定一个
+   worker 一次能收几笔读：QueueDepth 是设备上限，实际 offered depth 常常只有
+   32（CrystalDiskMark 的 Q32T1 就是），按 96 配出来每批只等到 1/3 就超时冲刷，
+   往返成本按小批摊不出去。起点压到 8 之后，Q32 + 4 worker 每批正好 8 笔；
+   真到了 QD96，每批填满且驱动回报还有排队读，AIMD 会一路加回 QueueDepth 允许
+   的上限（见 AkDiskGrowReadBatchSlots）。 */
+#define AK_READ_BATCH_INITIAL_MAX_SLOTS 8u
+
+LONG AkDiskInitialReadBatchActiveSlots(
+    const AK_DISK_PARAMS* params)
+{
+    LONG capacity;
+
+    capacity = AkDiskInitialReadBatchSlots(params);
+    if (capacity > (LONG)AK_READ_BATCH_INITIAL_MAX_SLOTS) {
+        return (LONG)AK_READ_BATCH_INITIAL_MAX_SLOTS;
+    }
+
+    return capacity;
 }

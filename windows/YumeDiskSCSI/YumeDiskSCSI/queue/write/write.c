@@ -4,6 +4,17 @@
 #include "..\slot\slot.h"
 #include "..\..\core\memory.h"
 
+/* 临时测量：借用读路径的调试计数位，统计 SRB 进来到写槽填好（含完成回调）
+   的整段耗时，见 docs/tmp/todo-memory-disk-io-latency.md。 */
+static
+UINT64
+DiskWriteProbeTicks(
+    VOID
+)
+{
+    return (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
+}
+
 static
 ULONG
 DiskBitmapWordCount(
@@ -213,6 +224,100 @@ DiskFindSmallestPostedWriteSlotLocked(
     return best;
 }
 
+/* 挑一个装得下这一片的、容量最小的已投批，并在锁内占下一个槽（NextSlot++
+   与 InFlight++）。同容量时轮转：用过的批移到表尾，下一笔写落到下一个批上，
+   这样多个 worker 的批会一起被填满、并行完成；如果只往最前面一个批里灌，
+   低并发时其它批永远空着，高并发时又只能一个批接一个批地串行收摊。
+   批次始终留在投递表里，冲刷/取消因此能看见它。
+   调用者持有 WriteQueueLock。命中时返回到批和槽号。 */
+static
+PYUME_WRITE_BATCH
+DiskReservePostedWriteBatchLocked(
+    _In_ PLIST_ENTRY BatchList,
+    _In_ ULONG FragmentBytes,
+    _Out_ ULONG* OutSlotIndex
+)
+{
+    PLIST_ENTRY entry;
+    PYUME_WRITE_BATCH best;
+    ULONG bestCapacity;
+    ULONG requiredCapacity;
+
+    *OutSlotIndex = 0;
+
+    if (FragmentBytes > MAXULONG - (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE) {
+        return NULL;
+    }
+
+    requiredCapacity = (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + FragmentBytes;
+    best = NULL;
+    bestCapacity = 0;
+
+    for (entry = BatchList->Flink; entry != BatchList; entry = entry->Flink) {
+        PYUME_WRITE_BATCH candidate;
+
+        candidate = CONTAINING_RECORD(entry, YUME_WRITE_BATCH, Link);
+        if (candidate->SlotCapacity < requiredCapacity ||
+            candidate->NextSlot >= candidate->SlotCount) {
+            continue;
+        }
+
+        if (best == NULL || candidate->SlotCapacity < bestCapacity) {
+            best = candidate;
+            bestCapacity = candidate->SlotCapacity;
+        }
+    }
+
+    if (best != NULL) {
+        *OutSlotIndex = best->NextSlot++;
+        best->InFlight++;
+        RemoveEntryList(&best->Link);
+        InsertTailList(BatchList, &best->Link);
+    }
+
+    return best;
+}
+
+PYUME_WRITE_BATCH
+DiskFindWriteBatchByIdLocked(
+    _In_ const LIST_ENTRY* BatchList,
+    _In_ UINT64 BatchId
+)
+{
+    const LIST_ENTRY* entry;
+
+    for (entry = BatchList->Flink; entry != BatchList; entry = entry->Flink) {
+        PYUME_WRITE_BATCH batch;
+
+        batch = CONTAINING_RECORD(entry, YUME_WRITE_BATCH, Link);
+        if (batch->BatchId == BatchId) {
+            return batch;
+        }
+    }
+
+    return NULL;
+}
+
+/* 一批收摊：先把结果记录写进应用的输出缓冲，再完成 IOCTL。必须在队列锁外
+   调用，完成会回调进 KMDF（DISPATCH 级）。 */
+VOID
+DiskCompleteWriteBatch(
+    _In_ PVOID DeviceExtension,
+    _Inout_ PYUME_WRITE_BATCH Batch,
+    _In_ ULONG FilledCount,
+    _In_ ULONG PendingWriteCount,
+    _In_ NTSTATUS Status
+)
+{
+    PYUMEDISK_WRITE_BATCH_RESULT result;
+
+    result = (PYUMEDISK_WRITE_BATCH_RESULT)(ULONG_PTR)Batch->ResultVa;
+    result->FilledCount = FilledCount;
+    result->PendingWriteCount = PendingWriteCount;
+    DiskCompleteSlot(DeviceExtension, &Batch->Owner, Status);
+    DiskFree(Batch);
+}
+
 VOID
 DiskDrainWriteSlots(
     _In_ PVOID DeviceExtension,
@@ -230,13 +335,21 @@ DiskDrainWriteSlots(
         PYUME_DISK_QUEUE_STATE queue;
         PYUME_WRITE_REQUEST request;
         PYUME_POSTED_SLOT slot;
+        PYUME_WRITE_BATCH batch;
+        YUME_POSTED_SLOT batchSlot;
         ULONG seq;
         ULONG fragmentBytes;
+        ULONG pendingAfter;
+        ULONG slotIndex;
 
         queue = &disk->Queue;
+        slot = NULL;
+        batch = NULL;
+        pendingAfter = 0;
+
         KeAcquireSpinLock(&queue->WriteQueueLock, &oldIrql);
         request = DiskFindNextWritableRequestLocked(queue);
-        if (request == NULL || IsListEmpty(&queue->PostedWriteSlots)) {
+        if (request == NULL) {
             KeReleaseSpinLock(&queue->WriteQueueLock, oldIrql);
             break;
         }
@@ -247,16 +360,104 @@ DiskDrainWriteSlots(
             fragmentBytes = request->PayloadBytes;
         }
 
-        slot = DiskFindSmallestPostedWriteSlotLocked(&queue->PostedWriteSlots, fragmentBytes);
-        if (slot == NULL) {
-            /* 没有装得下这一片的槽：留着请求，等下一次投槽再发。 */
-            KeReleaseSpinLock(&queue->WriteQueueLock, oldIrql);
-            break;
-        }
+        /* 批优先：一个批的槽共用一次投递和一次完成，每笔写的固定成本因此按
+           批摊薄。批留在投递表里直到收摊，并发到达的写才会落进同一批；占位
+           用 InFlight 记账，payload 落地之前任何路径都不能完成它。 */
+        batch = DiskReservePostedWriteBatchLocked(
+            &queue->PostedWriteBatches,
+            fragmentBytes,
+            &slotIndex);
+        if (batch != NULL) {
+            queue->PostedWriteSlotCount--;
+            seq = request->NextIssueSeq++;
+            if (batch->NextSlot >= batch->SlotCount) {
+                batch->PendingAtFull = queue->PendingWriteCount;
+            }
 
-        queue->PostedWriteSlotCount--;
-        seq = request->NextIssueSeq++;
+            RtlZeroMemory(&batchSlot, sizeof(batchSlot));
+            batchSlot.KernelVa = batch->ResultVa +
+                YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
+                ((UINT64)slotIndex * (UINT64)batch->SlotCapacity);
+            batchSlot.Capacity = batch->SlotCapacity;
+            batchSlot.TargetId = TargetId;
+            batchSlot.SlotType = YumeDiskSlotTypeWrite;
+            batchSlot.SlotId = batch->BatchId;
+        } else {
+            slot = DiskFindSmallestPostedWriteSlotLocked(&queue->PostedWriteSlots, fragmentBytes);
+            if (slot == NULL) {
+                /* 没有装得下这一片的槽或批：留着请求，等下一次投递再发。 */
+                KeReleaseSpinLock(&queue->WriteQueueLock, oldIrql);
+                break;
+            }
+
+            queue->PostedWriteSlotCount--;
+            seq = request->NextIssueSeq++;
+        }
         KeReleaseSpinLock(&queue->WriteQueueLock, oldIrql);
+
+        if (batch != NULL) {
+            BOOLEAN written;
+            BOOLEAN complete;
+            ULONG filledAfter;
+            NTSTATUS completeStatus;
+
+            written = NT_SUCCESS(DiskWriteWriteSlotPayload(
+                request->Srb->DataBuffer,
+                request->EventId,
+                request->BaseLba,
+                request->TotalBytes,
+                request->PayloadBytes,
+                request->TotalSeq,
+                seq,
+                disk->SectorSize,
+                &batchSlot));
+            if (written) {
+                InterlockedIncrement64(&extension->DebugWriteFragmentsIssued);
+                DiskTickProgress(extension);
+            } else {
+                /* 槽容量由选择函数保证，写失败等于协议被破坏：把该槽的头部
+                   清零，应用按头校验会跳过它，批里其余槽照常交付。 */
+                RtlZeroMemory(
+                    (PVOID)(ULONG_PTR)batchSlot.KernelVa,
+                    (SIZE_T)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE);
+            }
+
+            complete = FALSE;
+            filledAfter = 0;
+            completeStatus = STATUS_SUCCESS;
+
+            KeAcquireSpinLock(&queue->WriteQueueLock, &oldIrql);
+            batch->InFlight--;
+            /* 满批、被冲刷、被取消，三者任一成立且没有在写的槽，就在这里收摊。
+               NextSlot 只增不减，所以此刻的 NextSlot 就是批里连续有效的槽数。 */
+            if ((batch->InFlight == 0) &&
+                ((batch->NextSlot >= batch->SlotCount) ||
+                 batch->FlushRequested ||
+                 batch->CancelRequested)) {
+                RemoveEntryList(&batch->Link);
+                queue->PostedWriteSlotCount -= (batch->SlotCount - batch->NextSlot);
+                filledAfter = batch->NextSlot;
+                pendingAfter = (batch->PendingAtFull != 0)
+                    ? batch->PendingAtFull
+                    : queue->PendingWriteCount;
+                if (batch->CancelRequested) {
+                    completeStatus = STATUS_CANCELLED;
+                }
+                complete = TRUE;
+            }
+            KeReleaseSpinLock(&queue->WriteQueueLock, oldIrql);
+
+            if (complete) {
+                DiskCompleteWriteBatch(
+                    DeviceExtension,
+                    batch,
+                    filledAfter,
+                    pendingAfter,
+                    completeStatus);
+            }
+
+            continue;
+        }
 
         if (NT_SUCCESS(DiskWriteWriteSlotPayload(
                 request->Srb->DataBuffer,
@@ -279,6 +480,152 @@ DiskDrainWriteSlots(
     }
 }
 
+/* 把该 target 上所有已填过数据的批提前收回：应用在窗口里等不到满批时调用。
+   一个槽都没填的批留在原地，它没有东西可报，拆掉只会让到达的写暂时无处可放。 */
+VOID
+DiskFlushWriteBatches(
+    _In_ PVOID DeviceExtension,
+    _In_ UCHAR TargetId
+)
+{
+    PDEVICE_CONTEXT extension;
+    PYUME_DISK disk;
+    PYUME_DISK_QUEUE_STATE queue;
+    LIST_ENTRY batches;
+    PLIST_ENTRY entry;
+    KIRQL oldIrql;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    disk = &extension->Disk[TargetId];
+    queue = &disk->Queue;
+    InitializeListHead(&batches);
+
+    KeAcquireSpinLock(&queue->WriteQueueLock, &oldIrql);
+    entry = queue->PostedWriteBatches.Flink;
+    while (entry != &queue->PostedWriteBatches) {
+        PLIST_ENTRY next;
+        PYUME_WRITE_BATCH batch;
+
+        next = entry->Flink;
+        batch = CONTAINING_RECORD(entry, YUME_WRITE_BATCH, Link);
+        if (batch->NextSlot != 0) {
+            if (batch->InFlight == 0) {
+                RemoveEntryList(&batch->Link);
+                queue->PostedWriteSlotCount -= (batch->SlotCount - batch->NextSlot);
+                InsertTailList(&batches, &batch->Link);
+            } else {
+                /* 还有 payload 在写：标记一下，最后一个写完的排水调用收摊。 */
+                batch->FlushRequested = TRUE;
+            }
+        }
+        entry = next;
+    }
+    KeReleaseSpinLock(&queue->WriteQueueLock, oldIrql);
+
+    while (!IsListEmpty(&batches)) {
+        PYUME_WRITE_BATCH batch;
+
+        batch = CONTAINING_RECORD(RemoveHeadList(&batches), YUME_WRITE_BATCH, Link);
+        DiskCompleteWriteBatch(
+            DeviceExtension,
+            batch,
+            batch->NextSlot,
+            0u,
+            STATUS_SUCCESS);
+    }
+}
+
+NTSTATUS
+DiskHandleWriteBatchIoctl(
+    _In_ PVOID DeviceExtension,
+    _In_ const YUME_SLOT_OWNER* Owner,
+    _Inout_ PYUMEDISK_MESSAGE Message
+)
+{
+    PDEVICE_CONTEXT extension;
+    PYUMEDISK_WRITE_BATCH request;
+    PYUME_DISK disk;
+    PYUME_WRITE_BATCH batch;
+    PYUMEDISK_WRITE_BATCH_RESULT result;
+    KIRQL oldIrql;
+    UINT64 required;
+    ULONG writePayloadBytes;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    if (Message->Header.PayloadLength < (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE ||
+        Message->Header.TargetId >= extension->MaxTargets ||
+        !DiskIsUsableTargetId(Message->Header.TargetId)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    request = (PYUMEDISK_WRITE_BATCH)Message->Payload;
+    if (request->KernelVa == 0ull ||
+        request->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS ||
+        Message->Header.PayloadLength < (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* Capacity is the output buffer the proxy handed over, not anything in the
+       message; the input side is bounded by PayloadLength above. */
+    required = YUMEDISK_WRITE_BATCH_SIZE(request->SlotCount, request->SlotCapacity);
+    if (required > (UINT64)request->Capacity) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    disk = &extension->Disk[Message->Header.TargetId];
+    if (!disk->Present || !disk->Configured) {
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    result = (PYUMEDISK_WRITE_BATCH_RESULT)(ULONG_PTR)request->KernelVa;
+    result->FilledCount = 0;
+    result->PendingWriteCount = 0;
+
+    if (request->SlotCount == 0) {
+        DiskFlushWriteBatches(DeviceExtension, (UCHAR)Message->Header.TargetId);
+        return STATUS_SUCCESS;
+    }
+
+    if (Message->Header.TxId == 0ull ||
+        request->SlotCapacity < (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    writePayloadBytes = DiskComputeWritePayloadBytes(disk->SectorSize, request->SlotCapacity);
+    if (writePayloadBytes == 0) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    batch = (PYUME_WRITE_BATCH)DiskAlloc(sizeof(*batch));
+    if (batch == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(batch, sizeof(*batch));
+    batch->Owner = *Owner;
+    batch->BatchId = Message->Header.TxId;
+    batch->ResultVa = request->KernelVa;
+    batch->ResultCapacity = request->Capacity;
+    batch->SlotCount = request->SlotCount;
+    batch->SlotCapacity = request->SlotCapacity;
+    batch->NextSlot = 0;
+    batch->GroupId = request->GroupId;
+
+    KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
+    /* 批只放大拆分粒度：请求按见过的最大槽切片，槽的选择在排水里按「装得下
+       这一片的最小槽/批」做。 */
+    if (disk->Queue.WriteSlotPayloadBytes < writePayloadBytes) {
+        disk->Queue.WriteSlotPayloadBytes = writePayloadBytes;
+    }
+    InsertTailList(&disk->Queue.PostedWriteBatches, &batch->Link);
+    disk->Queue.PostedWriteSlotCount += batch->SlotCount;
+    KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
+
+    DiskTickProgress(extension);
+    DiskDrainWriteSlots(DeviceExtension, (UCHAR)Message->Header.TargetId);
+    return STATUS_PENDING;
+}
+
 NTSTATUS
 DiskQueueWriteSrb(
     _In_ PVOID DeviceExtension,
@@ -293,6 +640,9 @@ DiskQueueWriteSrb(
     PYUME_DISK disk;
     PYUME_WRITE_REQUEST request;
     KIRQL oldIrql;
+    UINT64 probeStart;
+
+    probeStart = DiskWriteProbeTicks();
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     if (TargetId >= extension->MaxTargets || !DiskIsUsableTargetId(TargetId)) {
@@ -323,6 +673,10 @@ DiskQueueWriteSrb(
     InterlockedIncrement64(&extension->DebugWriteRequestsQueued);
     DiskTickProgress(extension);
     DiskDrainWriteSlots(DeviceExtension, TargetId);
+    InterlockedAdd64(
+        &extension->DebugReadAckTicks,
+        (LONG64)(DiskWriteProbeTicks() - probeStart));
+    InterlockedIncrement64(&extension->DebugReadAckSamples);
     return STATUS_PENDING;
 }
 
