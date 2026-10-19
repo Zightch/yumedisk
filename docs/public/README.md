@@ -4,5 +4,6 @@
 
 ## 索引
 
+- [组件版本约定](./component-version.md)
 - [img-sdk](./img-sdk.md)
 - [network-media](./network-media/README.md)

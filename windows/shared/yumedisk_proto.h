@@ -24,9 +24,6 @@
 #define YUMEDISK_VERSION_MINOR(_versionBe) (((ULONG)(_versionBe) >> 16) & 0xffu)
 #define YUMEDISK_VERSION_PATCH(_versionBe) (((ULONG)(_versionBe) >> 8) & 0xffu)
 #define YUMEDISK_VERSION_BUILD(_versionBe) ((ULONG)(_versionBe) & 0xffu)
-/* The optimization line keeps every component at 0.1.2.0: app, KMDF and SCSI
-   are always built from the same tree, so protocol field changes do not bump
-   it. Keep this header ASCII-only; the KMDF project treats C4819 as an error. */
 #define YUMEDISK_COMPONENT_VERSION_BE YUMEDISK_VERSION_BE(0u, 1u, 2u, 0u)
 
 static const GUID GUID_YUMEDISK_CONTROL = {
