@@ -48,6 +48,24 @@ Or pass -Version <value>.
     return $value
 }
 
+function Get-DriverComponentVersion {
+    # The installer compares the installed driver's component version with the
+    # version this package carries. Both come from the shared protocol header,
+    # so the check cannot drift from the drivers.
+    $protoPath = Join-Path $windowsRoot 'shared\yumedisk_proto.h'
+    if (-not (Test-Path -LiteralPath $protoPath -PathType Leaf)) {
+        throw "Shared protocol header not found: $protoPath"
+    }
+
+    $text = Get-Content -LiteralPath $protoPath -Raw
+    $pattern = 'YUMEDISK_COMPONENT_VERSION_BE\s+YUMEDISK_VERSION_BE\(\s*(\d+)u?\s*,\s*(\d+)u?\s*,\s*(\d+)u?\s*,\s*(\d+)u?\s*\)'
+    if ($text -notmatch $pattern) {
+        throw "Cannot parse YUMEDISK_COMPONENT_VERSION_BE from $protoPath"
+    }
+
+    return "$($Matches[1]).$($Matches[2]).$($Matches[3]).$($Matches[4])"
+}
+
 function Resolve-ExistingPath {
     param([string]$Path, [string]$Label)
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -240,6 +258,9 @@ function Sign-CatalogWithStoreCertificate {
 $Version = Get-SetupVersion -ExplicitVersion $Version
 Write-Host "==> Setup version: $Version"
 
+$DriverComponentVersion = Get-DriverComponentVersion
+Write-Host "==> Driver component version: $DriverComponentVersion"
+
 Write-Host '==> Preparing output directories'
 $outputRoot = Join-Path $setupRoot 'output'
 $driversRoot = Join-Path $outputRoot 'drivers'
@@ -324,6 +345,7 @@ $issPath = Join-Path $setupRoot 'YumeDisk.iss'
 Write-Host "==> Compiling Inno script $issPath"
 & $iscc `
     "/DMyAppVersion=$Version" `
+    "/DDriverComponentVersion=$DriverComponentVersion" `
     "/DTauriClientExe=$tauriExe" `
     "/DDriversRoot=$driversRoot" `
     "/DSetupHelperExe=$(Join-Path $outputRoot 'setup-helper.exe')" `

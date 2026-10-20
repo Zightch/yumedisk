@@ -1,8 +1,10 @@
 #include "product.h"
 
 #include "common.h"
+#include "driver_version.h"
 #include "workflow.h"
 
+#include <fstream>
 #include <iostream>
 #include <string>
 
@@ -17,6 +19,7 @@ void PrintUsage() {
         << "  setup-helper register-protocol --exe <tauri-client路径>\n"
         << "  setup-helper unregister-protocol\n"
         << "  setup-helper purge [--package-root <路径>]\n"
+        << "  setup-helper driver-version [--out <路径>]\n"
         << "\n"
         << "说明：\n"
         << "  preclean              安装前清理协议/驱动/证书残留（不删除应用文件）\n"
@@ -24,7 +27,8 @@ void PrintUsage() {
         << "  unconfigure           卸载驱动与证书\n"
         << "  register-protocol     按给定 exe 路径注册 yumedisk://\n"
         << "  unregister-protocol   删除本产品的 yumedisk:// 注册\n"
-        << "  purge                 强制清理设备与证书（可选 package-root）\n";
+        << "  purge                 强制清理设备与证书（可选 package-root）\n"
+        << "  driver-version        输出已安装驱动的组件版本（none/busy/unknown/a.b.c.d）\n";
 }
 
 enum class Command {
@@ -34,7 +38,8 @@ enum class Command {
     Unconfigure,
     RegisterProtocol,
     UnregisterProtocol,
-    Purge
+    Purge,
+    DriverVersion
 };
 
 }  // namespace
@@ -48,6 +53,8 @@ int wmain(int argc, wchar_t** argv) {
     setup_helper::fs::path clientExe;
     setup_helper::fs::path packageRoot;
     bool packageRootSeen = false;
+    setup_helper::fs::path outputFile;
+    bool outputFileSeen = false;
 
     for (int index = 1; index < argc; ++index) {
         const std::wstring arg = argv[index];
@@ -84,6 +91,10 @@ int wmain(int argc, wchar_t** argv) {
             command = Command::Purge;
             continue;
         }
+        if (arg == L"driver-version") {
+            command = Command::DriverVersion;
+            continue;
+        }
         if (arg == L"--app-dir") {
             const wchar_t* value = needValue(L"--app-dir");
             if (value == nullptr) {
@@ -107,6 +118,15 @@ int wmain(int argc, wchar_t** argv) {
             }
             packageRoot = value;
             packageRootSeen = true;
+            continue;
+        }
+        if (arg == L"--out") {
+            const wchar_t* value = needValue(L"--out");
+            if (value == nullptr) {
+                return 1;
+            }
+            outputFile = value;
+            outputFileSeen = true;
             continue;
         }
         if (arg == L"--help" || arg == L"-h") {
@@ -155,6 +175,27 @@ int wmain(int argc, wchar_t** argv) {
     case Command::Purge:
         ok = devtidy::RunPurge(packageRootSeen ? packageRoot : setup_helper::fs::path());
         break;
+    case Command::DriverVersion:
+    {
+        const std::wstring version = setup_helper::QueryInstalledDriverVersion();
+        if (outputFileSeen) {
+            std::ofstream out(outputFile, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                devtidy::LogError(L"无法写入驱动版本文件：" + outputFile.native());
+                return 1;
+            }
+            out << std::string(version.begin(), version.end());
+            out.close();
+            if (!out) {
+                devtidy::LogError(L"写入驱动版本文件失败：" + outputFile.native());
+                return 1;
+            }
+        } else {
+            std::wcout << version << std::endl;
+        }
+        ok = true;
+        break;
+    }
     case Command::None:
     default:
         PrintUsage();

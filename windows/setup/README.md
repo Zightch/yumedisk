@@ -58,14 +58,14 @@ output/
 
 ## 版本号
 
-版本号只写在本地 `windows/setup/version.txt`（一行，例如 `alpha5.3`），**不要**改 `build.ps1` / `YumeDisk.iss` 来改版本。
+版本号只写在本地 `windows/setup/version.txt`（一行，例如 `alpha6.0`），**不要**改 `build.ps1` / `YumeDisk.iss` 来改版本。该版本号与客户端「关于」页的 `CLIENT_VERSION`（`windows/tauri-client/src/entities/appInfo/model.ts`）是同一个发布版本，必须同步改成相同的字符串。两者都是纯字符串（如 `alpha6.0`），不按点分十进制整数存储，只有明确要求升级到某个版本时才修改。
 
 ```powershell
 Copy-Item windows\setup\version.example.txt windows\setup\version.txt
 # 编辑 version.txt
 ```
 
-也可临时覆盖：`build.ps1 -Version alpha5.4`
+也可临时覆盖：`build.ps1 -Version alpha6.1`
 
 产物文件名：`output/YumeDisk-Setup-<version>.exe`
 
@@ -87,8 +87,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\setup\build.ps1
 devtidy install --package-root windows\setup\output\drivers
 ```
 
+## 安装前检查
+
+向导创建之前（`InitializeSetup`）依次检查：
+
+1. **驱动占用**：`setup-helper driver-version` 枚举 `GUID_YUMEDISK_CONTROL` 接口并尝试
+   `CreateFile`。KMDF 的 `ControlSessionTryOpen` 是独占的，任何进程还持有控制设备时
+   打开会以 `ERROR_SHARING_VIOLATION` 失败，helper 输出 `busy`。此时弹出只有「确定」的
+   提示，确认后退出安装程序。这一条覆盖 `tauri-client`、`rust-cli` 和调试工具，不按进程名判断。
+2. **驱动版本**：同一个命令向 KMDF 控制设备发送 `YumeDiskCommandQueryKmdfInfo`，
+   读回 `VersionBe`。
+   - 没有控制接口（未装驱动）→ 直接继续。
+   - 与安装包版本一致 → 直接继续。
+   - 不一致或查询失败 → 提示已安装版本与包内版本，询问是否卸载。选「否」退出；
+     选「是」先执行 `setup-helper purge`（删设备对象、`SetupUninstallOEMInf`
+     强制删除驱动包、删本产品证书，不碰 `~/.yumedisk`），成功后才进入正式安装。
+
+包内驱动版本由 `build.ps1` 从 `windows/shared/yumedisk_proto.h` 的
+`YUMEDISK_COMPONENT_VERSION_BE` 解析后以 `/DDriverComponentVersion=...` 传给 ISCC，
+不单独维护。`driver-version` 在无接口时输出 `none`，设备被占用时输出 `busy`，
+其余失败输出 `unknown`。
+
 ## 安装 / 卸载语义摘要
 
-- 安装：预清理 →（可选）WebView2 → 释放文件 → 装证书/驱动 → 注册 `yumedisk://`（指向实际 `{app}\tauri-client.exe`）
+- 安装：进程/版本检查 → 预清理 →（可选）WebView2 → 释放文件 → 装证书/驱动 → 注册 `yumedisk://`（指向实际 `{app}\tauri-client.exe`）
 - 失败：逆序回滚；不删除 `~/.yumedisk`；不卸载 WebView2
 - 卸载：反注册协议 → 卸驱动/证书 → 删除程序目录；仍不碰 `~/.yumedisk`

@@ -9,3 +9,16 @@
 - 需要升版时，等用户明确指示，再改 `windows/shared/yumedisk_proto.h`，并同步更新文档里的版本号。
 
 当前优化主线里 app、KMDF 和 SCSI 由同一棵树构建，三者的版本号保持一致。
+
+## 客户端与安装包版本
+
+客户端「关于」页显示的版本号与安装包版本号属于同一个发布版本，当前均为 `alpha6.0`：
+
+- 客户端：`windows/tauri-client/src/entities/appInfo/model.ts` 中的 `CLIENT_VERSION`
+- 安装包：`windows/setup/version.txt`（构建时用于产物文件名和安装程序版本）
+
+两者始终同步更新：改一处时必须把另一处改成相同的字符串。版本号目前按字符串保存，
+例如 `alpha6.0`，不按点分十进制整数存储。
+
+修改条件与 `YUMEDISK_COMPONENT_VERSION_BE` 相同：没有用户明确要求升级到某个版本时，
+两处都保持当前值不变。

@@ -11,7 +11,10 @@ import {
   ElTabs,
 } from "element-plus";
 import { computed, ref, watch } from "vue";
-import type { ComponentVersionSnapshot } from "../../entities/appInfo/model";
+import {
+  CLIENT_VERSION,
+  type ComponentVersionSnapshot,
+} from "../../entities/appInfo/model";
 import DiagnosticSettingsSection from "../../features/diagnostics/DiagnosticSettingsSection.vue";
 import { queryComponentVersions } from "../../shared/api/appInfoClient";
 import type { AppTheme, ThemeColor, ThemeMode } from "../../shared/theme/theme";
@@ -46,6 +49,10 @@ const activeTab = ref<SettingsTabName>("general");
 const componentVersions = ref<ComponentVersionSnapshot | null>(null);
 
 const aboutVersionItems = computed(() => [
+  {
+    label: "客户端",
+    value: CLIENT_VERSION,
+  },
   {
     label: "AppKernel",
     value: componentVersions.value?.appkernelVersionText?.trim() || "未获取",

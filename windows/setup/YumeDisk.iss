@@ -7,6 +7,9 @@
 #ifndef HaveWebView2Installer
   #define HaveWebView2Installer "0"
 #endif
+#ifndef DriverComponentVersion
+  #define DriverComponentVersion ""
+#endif
 
 #define MyAppName "YumeDisk"
 #define MyAppPublisher "yumedisk"
@@ -53,6 +56,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 var
   CompletedDrivers: Boolean;
   CompletedProtocol: Boolean;
+  ActiveHelper: String;
 
 function QuoteArg(const Value: String): String;
 begin
@@ -92,7 +96,119 @@ end;
 function EnsureTmpHelper: Boolean;
 begin
   ExtractTemporaryFile('setup-helper.exe');
-  Result := FileExists(TmpHelper);
+  if FileExists(TmpHelper) then
+  begin
+    ActiveHelper := TmpHelper;
+    Result := True;
+    Exit;
+  end;
+  if FileExists(AppHelper) then
+  begin
+    ActiveHelper := AppHelper;
+    Result := True;
+    Exit;
+  end;
+  Result := False;
+end;
+
+function ReadTrimmedFile(const FileName: String): String;
+var
+  Contents: AnsiString;
+  Text: String;
+begin
+  Result := '';
+  if LoadStringFromFile(FileName, Contents) then
+  begin
+    Text := Contents;
+    Result := Trim(Text);
+  end;
+end;
+
+function QueryInstalledDriverVersion: String;
+var
+  ResultCode: Integer;
+  VersionPath: String;
+begin
+  Result := '';
+  if not EnsureTmpHelper then
+  begin
+    Log('setup-helper.exe unavailable; skipping the driver version check');
+    Exit;
+  end;
+
+  VersionPath := ExpandConstant('{tmp}\yumedisk-driver-version.txt');
+  DeleteFile(VersionPath);
+  if not Exec(ActiveHelper, 'driver-version --out ' + QuoteArg(VersionPath),
+              '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Log('driver-version query could not be started');
+    Exit;
+  end;
+  if ResultCode = 0 then
+    Result := ReadTrimmedFile(VersionPath);
+  DeleteFile(VersionPath);
+end;
+
+function InitializeSetup: Boolean;
+var
+  InstalledVersion: String;
+  ExpectedVersion: String;
+  InstalledText: String;
+begin
+  Result := False;
+
+  // Opening the KMDF control device is exclusive: the driver rejects the open
+  // with ERROR_SHARING_VIOLATION while any process still holds it. This covers
+  // tauri-client, rust-cli and diagnostic tools alike.
+  InstalledVersion := QueryInstalledDriverVersion;
+
+  if InstalledVersion = 'busy' then
+  begin
+    MsgBox('The YumeDisk driver is in use by another process.'#13#10 +
+           'Close the YumeDisk client or any tool using the driver, then run setup again.',
+           mbError, MB_OK);
+    Exit;
+  end;
+
+  ExpectedVersion := '{#DriverComponentVersion}';
+  if ExpectedVersion = '' then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  if (InstalledVersion = '') or (InstalledVersion = 'none') then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  if CompareText(InstalledVersion, ExpectedVersion) = 0 then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  if InstalledVersion = 'unknown' then
+    InstalledText := 'unknown (the installed driver did not answer the version query)'
+  else
+    InstalledText := InstalledVersion;
+
+  if MsgBox('Installed YumeDisk driver version: ' + InstalledText + #13#10 +
+            'Driver version in this package: ' + ExpectedVersion + #13#10#13#10 +
+            'Uninstall the installed driver version before installing this one?',
+            mbConfirmation, MB_YESNO) <> IDYES then
+    Exit;
+
+  if not RunHelperFile(ActiveHelper, 'purge', 'Uninstall of the installed driver failed') then
+  begin
+    MsgBox('Failed to uninstall the installed driver.'#13#10 +
+           'Resolve the problem and run setup again.',
+           mbError, MB_OK);
+    Exit;
+  end;
+
+  Result := True;
 end;
 
 function IsWebView2Installed: Boolean;
@@ -150,7 +266,7 @@ begin
     if FileExists(AppHelper) then
       RunHelperFile(AppHelper, 'unregister-protocol', 'Rollback: unregister-protocol failed')
     else if EnsureTmpHelper then
-      RunHelperFile(TmpHelper, 'unregister-protocol', 'Rollback: unregister-protocol failed');
+      RunHelperFile(ActiveHelper, 'unregister-protocol', 'Rollback: unregister-protocol failed');
     CompletedProtocol := False;
   end;
   if CompletedDrivers then
@@ -159,7 +275,7 @@ begin
       RunHelperFile(AppHelper, 'unconfigure --app-dir ' + QuoteArg(ExpandConstant('{app}')),
                     'Rollback: unconfigure failed')
     else if EnsureTmpHelper then
-      RunHelperFile(TmpHelper, 'unconfigure --app-dir ' + QuoteArg(ExpandConstant('{app}')),
+      RunHelperFile(ActiveHelper, 'unconfigure --app-dir ' + QuoteArg(ExpandConstant('{app}')),
                     'Rollback: unconfigure failed');
     CompletedDrivers := False;
   end;
@@ -179,7 +295,7 @@ begin
   end;
 
   // Clean residue before new files are copied.
-  if not RunHelperFile(TmpHelper, 'preclean --app-dir ' + QuoteArg(ExpandConstant('{app}')),
+  if not RunHelperFile(ActiveHelper, 'preclean --app-dir ' + QuoteArg(ExpandConstant('{app}')),
                        'preclean failed') then
     Result := 'Failed to clean previous YumeDisk residue. Resolve manually and retry.';
 end;

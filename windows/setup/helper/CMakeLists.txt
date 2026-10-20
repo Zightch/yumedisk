@@ -12,8 +12,15 @@ add_subdirectory(
 
 add_executable(
     setup-helper
+    driver_version.cpp
     main.cpp
     product.cpp
+)
+
+target_include_directories(
+    setup-helper
+    PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../shared
 )
 
 target_link_libraries(
