@@ -28,4 +28,12 @@ pub trait Media: Send + Sync + 'static {
     fn cache_busy(&self) -> bool {
         false
     }
+
+    /// Handle of a section whose pages hold this media, when the miniport can
+    /// map the same pages and serve read and write SRBs directly. `None` keeps
+    /// the disk on the batch queue. Implementations must keep the section
+    /// alive for the life of the media.
+    fn shared_memory_handle(&self) -> Option<u64> {
+        None
+    }
 }

@@ -51,6 +51,7 @@ AK_STATUS AkProtocolCreateDisk(
     payload->ReadSplitBytes = params->ReadSplitBytes;
     payload->SectorCount = params->DiskSizeBytes / params->SectorSize;
     payload->DiskSizeBytes = params->DiskSizeBytes;
+    payload->MediaSection = params->MediaSection;
     (void)memcpy(payload->FriendlyName, params->FriendlyName, sizeof(payload->FriendlyName));
     payload->FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1u] = L'\0';
 

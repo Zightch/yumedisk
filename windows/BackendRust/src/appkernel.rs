@@ -87,6 +87,7 @@ pub struct AkDiskParams {
     pub write_worker_count: u16,
     pub ack_batch_max_ranges: u32,
     pub read_only: u32,
+    pub media_section: u64,
     pub friendly_name: [u16; YUMEDISK_FRIENDLY_NAME_MAX_CHARS],
 }
 

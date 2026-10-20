@@ -3,6 +3,7 @@
 #include "..\session\session.h"
 #include "..\transport\transport.h"
 #include "..\device\friendly_name.h"
+#include "media\section.h"
 
 typedef struct _CTRL_INPUT_MESSAGE {
     PUCHAR Buffer;
@@ -885,12 +886,23 @@ ControlEvtIoDeviceControl(
     case YumeDiskCommandRemoveAllDisks:
     {
         PCTRL_DEVICE_CONTEXT deviceContext;
+        PVOID mediaSection;
         NTSTATUS commandStatus;
 
         deviceContext = ControlGetContext(WdfFileObjectGetDevice(fileObject));
         commandStatus = STATUS_UNSUCCESSFUL;
+        mediaSection = NULL;
         if (command == YumeDiskCommandCreateDisk) {
             status = ControlValidateCreateDiskRequest(&inputMessage);
+            if (!NT_SUCCESS(status)) {
+                ControlSessionRelease(sessionContext);
+                WdfRequestComplete(Request, status);
+                return;
+            }
+
+            status = ControlMediaSectionPrepare(
+                (PYUMEDISK_CREATE_DISK)inputMessage.Message->Payload,
+                &mediaSection);
             if (!NT_SUCCESS(status)) {
                 ControlSessionRelease(sessionContext);
                 WdfRequestComplete(Request, status);
@@ -925,6 +937,12 @@ ControlEvtIoDeviceControl(
             OutputBufferLength,
             sessionId,
             &commandStatus);
+        if (command == YumeDiskCommandCreateDisk) {
+            /* The create call is synchronous: the miniport has mapped the view
+               by now, and the view keeps the section alive after this
+               reference is dropped. */
+            ControlMediaSectionRelease(mediaSection);
+        }
         if (command == YumeDiskCommandCreateDisk && !NT_SUCCESS(commandStatus)) {
             ControlFriendlyNameCancelTarget(
                 deviceContext,

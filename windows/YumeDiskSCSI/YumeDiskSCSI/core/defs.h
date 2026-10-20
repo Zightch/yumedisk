@@ -109,6 +109,9 @@ typedef struct _YUME_DISK_EVENT_SLOT_STATE {
     UINT32 Flags;
 } YUME_DISK_EVENT_SLOT_STATE, *PYUME_DISK_EVENT_SLOT_STATE;
 
+/* Queue depth advertised for each virtual LUN. */
+#define YUMEDISK_MAX_QUEUE_DEPTH 64u
+
 typedef struct _YUME_DISK {
     PUCHAR Buffer;
     UINT64 Size;
@@ -118,6 +121,15 @@ typedef struct _YUME_DISK {
     UINT64 SectorCount;
     UINT32 SectorSize;
     UINT32 ReadSplitBytes;
+    /* Media section mapped into system space. When MediaBase is set, read and
+       write SRBs are served from this view instead of the batch queue. The
+       pages are locked at create time (MediaMdl), so the copy is safe in
+       HwStartIo without a worker thread. MediaRundown keeps the view alive
+       until every direct I/O has left. */
+    PVOID MediaBase;
+    PMDL MediaMdl;
+    UINT64 MediaSize;
+    EX_RUNDOWN_REF MediaRundown;
     ULONG Generation;
     BOOLEAN Configured;
     BOOLEAN Present;

@@ -87,7 +87,10 @@ pub(crate) fn build_ak_open_params(
     }
 }
 
-pub(crate) fn build_ak_disk_params(disk_config: &DiskConfig) -> appkernel::AkDiskParams {
+pub(crate) fn build_ak_disk_params(
+    disk_config: &DiskConfig,
+    media_section: u64,
+) -> appkernel::AkDiskParams {
     let mut friendly_name = [0u16; YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
     let mut name_length = 0usize;
     for character in disk_config.friendly_name.chars() {
@@ -112,6 +115,7 @@ pub(crate) fn build_ak_disk_params(disk_config: &DiskConfig) -> appkernel::AkDis
         write_worker_count: disk_config.write_worker_count,
         ack_batch_max_ranges: disk_config.ack_batch_max_ranges,
         read_only: u32::from(disk_config.read_only),
+        media_section,
         friendly_name,
     }
 }
@@ -134,7 +138,7 @@ mod tests {
         assert_eq!(config.queue_depth, 96);
         assert_eq!(config.write_slot_bytes, 1024 * 1024);
         assert_eq!(config.read_split_bytes, 0);
-        assert_eq!(config.read_worker_count, 12);
+        assert_eq!(config.read_worker_count, 4);
         assert_eq!(config.write_worker_count, 4);
         assert_eq!(config.ack_batch_max_ranges, 96);
         assert_eq!(config.friendly_name, "Zightch YumeDisk");
@@ -174,7 +178,7 @@ mod tests {
             ..DiskConfig::default()
         };
 
-        let params = build_ak_disk_params(&config);
+        let params = build_ak_disk_params(&config, 0);
         assert_eq!(
             params.friendly_name[YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1],
             0

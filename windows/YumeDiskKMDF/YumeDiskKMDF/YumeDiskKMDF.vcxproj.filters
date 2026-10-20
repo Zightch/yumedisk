@@ -49,6 +49,9 @@
     <Filter Include="Source Files\Control">
       <UniqueIdentifier>{A8DD83AC-D5C2-4C5F-BA6B-65FD0BF812A9}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Source Files\Control\Media">
+      <UniqueIdentifier>{4C7D2E90-8F6A-4B3C-9D01-5E8A2C6F7B31}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Source Files\Device">
       <UniqueIdentifier>{16F9C85B-C16B-4510-A5A9-2B797E633C2C}</UniqueIdentifier>
     </Filter>
@@ -91,6 +94,9 @@
     <Filter Include="Header Files\Control">
       <UniqueIdentifier>{E230EFD3-0CF3-481A-89E1-168535FDDE53}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Header Files\Control\Media">
+      <UniqueIdentifier>{5E9C3F01-9A7B-4C5D-8E12-6F9B3D7A8C42}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Header Files\Device">
       <UniqueIdentifier>{2B05F0AF-9B4B-4F29-8C4E-0A745E352E9D}</UniqueIdentifier>
     </Filter>
@@ -121,6 +127,9 @@
     </ClCompile>
     <ClCompile Include="control\ioctl.c">
       <Filter>Source Files\Control</Filter>
+    </ClCompile>
+    <ClCompile Include="control\media\section.c">
+      <Filter>Source Files\Control\Media</Filter>
     </ClCompile>
     <ClCompile Include="device\device.c">
       <Filter>Source Files\Device</Filter>
@@ -159,6 +168,9 @@
     </ClInclude>
     <ClInclude Include="control\ioctl.h">
       <Filter>Header Files\Control</Filter>
+    </ClInclude>
+    <ClInclude Include="control\media\section.h">
+      <Filter>Header Files\Control\Media</Filter>
     </ClInclude>
     <ClInclude Include="device\device.h">
       <Filter>Header Files\Device</Filter>

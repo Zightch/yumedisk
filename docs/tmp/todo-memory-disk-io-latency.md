@@ -14,6 +14,16 @@
 
 已完成部分见 [`docs/progress/2026-10-15.md`](../progress/2026-10-15.md) 的「内存盘链路读延迟修复（P0）」和 [`docs/progress/2026-10-16.md`](../progress/2026-10-16.md)。本节只列还没做的部分。
 
+> 2026-10-19：4K 与 1M 的直通数据面已落地（共享 section + 锁定页，读写在
+> `HwStartIo` 内完成）。denseMem 1 GiB / NTFS 4K / DiskSpd 单线程实测：
+> 4K Q1T1 读 64,856、写 59,825 IOPS；4K Q32T1 读 61,848、写 58,205；
+> 1M Q1T1 读 7,308、写 9,380 MiB/s；1M Q32T1 读 7,026、写 7,325 MiB/s。
+> 4K Q1 已从 5.5k 提升约 11 倍；Q32 单线程仍受 StorPort 每 SRB 约 15 µs 的完成
+> 成本限制（MemDiskSCSI 同样停在约 64k，4 线程可到 306k 读 / 211k 写）。
+> 细节与产物见 [`docs/progress/2026-10-19.md`](../progress/2026-10-19.md) §11；
+> 媒体接口边界（同一套 `Media`，直通是按句柄协商的可选能力，文件/网络盘仍走
+> 批处理）见同文 §11.5。
+
 > 2026-10-18：`AppKernel/src/disk/ak_disk.c`、`AppKernel/src/protocol/ak_protocol.c`、
 > `YumeDiskKMDF/transport/transport.c` 已按开发原则第 5 条拆成组件目录（见
 > [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md)「按开发原则第 5 条拆分」）。

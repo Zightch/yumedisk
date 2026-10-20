@@ -98,6 +98,12 @@ typedef struct _YUMEDISK_CREATE_DISK {
     ULONG ReadSplitBytes;
     ULONGLONG SectorCount;
     ULONGLONG DiskSizeBytes;
+    /* Media section for the direct path. The app writes its section handle
+       here; the KMDF resolves it to a referenced SECTION_OBJECT and replaces
+       the field before forwarding. The miniport maps the section into system
+       space and serves read and write SRBs from that view without a userspace
+       round trip. Zero means the disk keeps using the batch queue. */
+    ULONGLONG MediaSection;
     WCHAR FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
 } YUMEDISK_CREATE_DISK, *PYUMEDISK_CREATE_DISK;
 

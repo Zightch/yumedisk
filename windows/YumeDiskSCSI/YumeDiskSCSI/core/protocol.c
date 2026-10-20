@@ -201,13 +201,33 @@ DiskResetDiskStorage(
 )
 {
     KIRQL oldIrql;
+    PVOID mediaBase;
+    PMDL mediaMdl;
 
+    /* Clear the view before waiting: a direct I/O that has not taken the
+       rundown yet then sees no media and falls back to the queue. The wait
+       covers the copies that were already running when the view went away. */
     KeAcquireSpinLock(&Disk->BufferLock, &oldIrql);
+    mediaBase = Disk->MediaBase;
+    mediaMdl = Disk->MediaMdl;
+    Disk->MediaBase = NULL;
+    Disk->MediaMdl = NULL;
+    Disk->MediaSize = 0;
     if (Disk->Buffer != NULL) {
         DiskFree(Disk->Buffer);
         Disk->Buffer = NULL;
     }
     KeReleaseSpinLock(&Disk->BufferLock, oldIrql);
+
+    if (mediaBase != NULL) {
+        ExWaitForRundownProtectionRelease(&Disk->MediaRundown);
+        if (mediaMdl != NULL) {
+            MmUnlockPages(mediaMdl);
+            IoFreeMdl(mediaMdl);
+        }
+        MmUnmapViewInSystemSpace(mediaBase);
+        ExReInitializeRundownProtection(&Disk->MediaRundown);
+    }
 }
 
 BOOLEAN

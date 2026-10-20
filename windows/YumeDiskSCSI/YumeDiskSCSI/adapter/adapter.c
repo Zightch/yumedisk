@@ -378,6 +378,7 @@ DiskFindAdapter(
     ConfigInfo->MaximumNumberOfTargets = YUMEDISK_MAX_TARGETS;
     ConfigInfo->MaximumNumberOfLogicalUnits = 1;
     ConfigInfo->SynchronizationModel = StorSynchronizeFullDuplex;
+    ConfigInfo->TaggedQueuing = TRUE;
     ConfigInfo->CachesData = FALSE;
     ConfigInfo->SrbType = SRB_TYPE_STORAGE_REQUEST_BLOCK;
     ConfigInfo->AlignmentMask = FILE_QUAD_ALIGNMENT;
@@ -417,6 +418,7 @@ DiskInitializeAdapter(
         KeInitializeSpinLock(&extension->Disk[index].Queue.ReadQueueLock);
         KeInitializeSpinLock(&extension->Disk[index].Queue.WriteQueueLock);
         KeInitializeSpinLock(&extension->Disk[index].EventSlot.Lock);
+        ExInitializeRundownProtection(&extension->Disk[index].MediaRundown);
         extension->Disk[index].SectorSize = YUMEDISK_DEFAULT_SECTOR_SIZE;
     }
 
@@ -508,11 +510,13 @@ DiskDriverEntry(
     hwInitData.HwFreeAdapterResources = DiskFreeAdapterResources;
     hwInitData.HwResetBus = DiskResetBus;
     hwInitData.AdapterInterfaceType = Internal;
+    /* The virtual LUN has no transport head limit, so advertise tagged
+       queuing together with the per-LUN depth set on INQUIRY. */
+    hwInitData.TaggedQueuing = TRUE;
     hwInitData.MultipleRequestPerLu = TRUE;
     hwInitData.AutoRequestSense = TRUE;
     hwInitData.DeviceExtensionSize = sizeof(DEVICE_CONTEXT);
     hwInitData.SpecificLuExtensionSize = 0;
-    hwInitData.SrbExtensionSize = 0;
     hwInitData.FeatureSupport =
         STOR_FEATURE_VIRTUAL_MINIPORT |
         STOR_FEATURE_FULL_PNP_DEVICE_CAPABILITIES;

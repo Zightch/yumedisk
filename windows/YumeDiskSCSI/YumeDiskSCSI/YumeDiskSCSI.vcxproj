@@ -137,6 +137,7 @@
     <ClCompile Include="core\memory.c" />
     <ClCompile Include="core\protocol.c" />
     <ClCompile Include="driver\main.c" />
+    <ClCompile Include="media\media.c" />
     <ClCompile Include="queue\debug\debug.c" />
     <ClCompile Include="queue\event\event.c" />
     <ClCompile Include="queue\lifecycle\lifecycle.c" />
@@ -163,6 +164,7 @@
     <ClInclude Include="queue\slot\slot.h" />
     <ClInclude Include="queue\write\write.h" />
     <ClInclude Include="scsi\scsi.h" />
+    <ClInclude Include="media\media.h" />
   </ItemGroup>
   <Import Project="..\..\shared\YumeDriverSelfSign.targets" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

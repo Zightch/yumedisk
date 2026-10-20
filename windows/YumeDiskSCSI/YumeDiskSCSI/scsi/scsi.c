@@ -2,6 +2,8 @@
 
 #include <ntddscsi.h>
 
+#include "..\media\media.h"
+
 static
 UINT32
 DiskReadBigEndian32(
@@ -515,6 +517,16 @@ DiskHandleScsiCdb(
         break;
     case SCSIOP_INQUIRY:
         DiskHandleInquiry(DataBuffer, transferLength, Cdb, DataTransferLength, SrbStatus);
+        if (*SrbStatus == SRB_STATUS_SUCCESS) {
+            /* StorPort only accepts a queue depth once the LUN has answered
+               INQUIRY, so the first successful one sets the real depth. */
+            (VOID)StorPortSetDeviceQueueDepth(
+                DeviceExtension,
+                0,
+                TargetId,
+                0,
+                YUMEDISK_MAX_QUEUE_DEPTH);
+        }
         DiskRegisterTargetAsyncNotifications(DeviceExtension, TargetId);
         break;
     case SCSIOP_READ_CAPACITY:
@@ -652,6 +664,19 @@ DiskHandleScsiCdb(
             break;
         }
 
+        /* A mapped media view serves the read in place, without a userspace
+           round trip, and completes the SRB before returning. Without one the
+           SRB keeps the batch-queue path below. */
+        if (DiskMediaTryServe(
+                DeviceExtension,
+                Srb,
+                TargetId,
+                lba,
+                transferLength,
+                FALSE)) {
+            return TRUE;
+        }
+
         /* The SRB is marked pending before it is queued. DiskQueueReadSrb
            publishes it on PendingReads and then drains slots, so a read ack
            can reach DiskCompleteReadRequest and complete this SRB while the
@@ -701,6 +726,15 @@ DiskHandleScsiCdb(
             break;
         }
 
+        if (DiskMediaTryServe(
+                DeviceExtension,
+                Srb,
+                TargetId,
+                lba,
+                transferLength,
+                TRUE)) {
+            return TRUE;
+        }
         *SrbStatus = SRB_STATUS_PENDING;
         status = DiskQueueWriteSrb(DeviceExtension, Srb, TargetId, lba, blockCount, transferLength);
         if (NT_SUCCESS(status)) {

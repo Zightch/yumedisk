@@ -82,6 +82,12 @@
     <Filter Include="Header Files\Adapter">
       <UniqueIdentifier>{E4F92B59-973A-4B90-93C1-4F8636EA889D}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Source Files\Media">
+      <UniqueIdentifier>{C2F0B1B4-6A8B-4D3A-9B4A-1AC0F4E6D7A1}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Media">
+      <UniqueIdentifier>{F3A1C2D5-7B9C-4E4B-8C5B-2BD1A5F7E8B2}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <Inf Include="YumeDiskSCSI.inf">
@@ -131,6 +137,9 @@
     <ClCompile Include="driver\main.c">
       <Filter>Source Files\Driver</Filter>
     </ClCompile>
+    <ClCompile Include="media\media.c">
+      <Filter>Source Files\Media</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="core\defs.h">
@@ -177,6 +186,9 @@
     </ClInclude>
     <ClInclude Include="adapter\adapter.h">
       <Filter>Header Files\Adapter</Filter>
+    </ClInclude>
+    <ClInclude Include="media\media.h">
+      <Filter>Header Files\Media</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>

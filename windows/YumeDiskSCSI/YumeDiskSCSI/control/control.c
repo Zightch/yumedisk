@@ -108,6 +108,11 @@ DiskHandleCreateDisk(
     PYUMEDISK_CREATE_DISK request;
     PYUME_DISK disk;
     UINT64 diskSize;
+    PVOID mediaBase;
+    PMDL mediaMdl;
+    SIZE_T mediaSize;
+    NTSTATUS status;
+    KIRQL oldIrql;
 
     if (Message->Header.PayloadLength < sizeof(YUMEDISK_CREATE_DISK)) {
         return STATUS_INVALID_PARAMETER;
@@ -132,11 +137,66 @@ DiskHandleCreateDisk(
 
     DiskResetDiskStorage(disk);
     diskSize = request->SectorCount * request->SectorSize;
+
+    mediaBase = NULL;
+    mediaMdl = NULL;
+    mediaSize = 0;
+    /* An MDL describes at most 4 GiB - 1. Larger disks stay on the batch
+       path; the view would not fit in one MDL anyway. */
+    if (request->MediaSection != 0ull && diskSize <= MAXULONG) {
+        mediaSize = (SIZE_T)diskSize;
+        status = MmMapViewInSystemSpace(
+            (PVOID)(ULONG_PTR)request->MediaSection,
+            &mediaBase,
+            &mediaSize);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        if ((UINT64)mediaSize < diskSize) {
+            MmUnmapViewInSystemSpace(mediaBase);
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        /* Locking the section pages is what allows the direct copy to run in
+           HwStartIo: a pageable view would fault at raised IRQL. If the lock
+           fails the disk still works through the batch queue, so this is not
+           fatal. */
+        mediaMdl = IoAllocateMdl(mediaBase, (ULONG)diskSize, FALSE, FALSE, NULL);
+        if (mediaMdl != NULL) {
+            BOOLEAN locked;
+
+            locked = FALSE;
+            __try {
+                MmProbeAndLockPages(mediaMdl, KernelMode, IoModifyAccess);
+                locked = TRUE;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                locked = FALSE;
+            }
+
+            if (!locked) {
+                IoFreeMdl(mediaMdl);
+                mediaMdl = NULL;
+                MmUnmapViewInSystemSpace(mediaBase);
+                mediaBase = NULL;
+                mediaSize = 0;
+            }
+        } else {
+            MmUnmapViewInSystemSpace(mediaBase);
+            mediaBase = NULL;
+            mediaSize = 0;
+        }
+    }
+
     disk->SectorSize = request->SectorSize;
     disk->ReadSplitBytes = request->ReadSplitBytes;
     disk->SectorCount = request->SectorCount;
     disk->Size = diskSize;
     disk->ReadOnly = request->ReadOnly != 0u ? TRUE : FALSE;
+    KeAcquireSpinLock(&disk->BufferLock, &oldIrql);
+    disk->MediaBase = mediaBase;
+    disk->MediaMdl = mediaMdl;
+    disk->MediaSize = (UINT64)mediaSize;
+    KeReleaseSpinLock(&disk->BufferLock, oldIrql);
     disk->Configured = TRUE;
     disk->Present = TRUE;
     disk->Removing = FALSE;

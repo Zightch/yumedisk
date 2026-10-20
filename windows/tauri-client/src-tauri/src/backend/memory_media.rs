@@ -3,6 +3,7 @@ use std::sync::RwLock;
 
 use backend_rust::BackendError;
 use backend_rust::Media;
+use backend_rust::SharedMemory;
 
 const SPARSE_PAGE_BYTES: usize = 4096;
 
@@ -14,28 +15,30 @@ pub enum DenseMemoryMediaError {
 
 pub struct DenseMemoryMedia {
     size_bytes: u64,
-    buffer: RwLock<Vec<u8>>,
+    buffer: RwLock<SharedMemory>,
 }
 
 impl DenseMemoryMedia {
     pub fn new(size_bytes: u64) -> Result<Self, DenseMemoryMediaError> {
-        let length = usize::try_from(size_bytes)
+        let _ = usize::try_from(size_bytes)
             .map_err(|_| DenseMemoryMediaError::SizeExceedsProcessLimit)?;
 
-        let mut buffer = Vec::new();
-        buffer
-            .try_reserve_exact(length)
-            .map_err(|_| DenseMemoryMediaError::AllocationFailed)?;
-
-        unsafe {
-            buffer.set_len(length);
-        }
-        buffer.fill(0);
+        let buffer =
+            SharedMemory::new(size_bytes).map_err(|_| DenseMemoryMediaError::AllocationFailed)?;
 
         Ok(Self {
             size_bytes,
             buffer: RwLock::new(buffer),
         })
+    }
+
+    fn range(&self, offset: u64, length: usize) -> Result<usize, BackendError> {
+        validate_range(self.size_bytes, offset, length)?;
+        let begin = usize::try_from(offset).map_err(|_| BackendError::InvalidParameter)?;
+        begin
+            .checked_add(length)
+            .ok_or(BackendError::InvalidParameter)?;
+        Ok(begin)
     }
 }
 
@@ -45,59 +48,51 @@ impl Media for DenseMemoryMedia {
     }
 
     fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
-        validate_range(self.size_bytes, offset, buffer.len())?;
-
-        let begin = usize::try_from(offset).map_err(|_| BackendError::InvalidParameter)?;
-        let end = begin
-            .checked_add(buffer.len())
-            .ok_or(BackendError::InvalidParameter)?;
-
-        let data = self.buffer.read().expect("dense memory media poisoned");
-        buffer.copy_from_slice(&data[begin..end]);
+        let begin = self.range(offset, buffer.len())?;
+        let memory = self.buffer.read().expect("dense memory media poisoned");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                memory.as_ptr().add(begin),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+            );
+        }
         Ok(())
     }
 
     fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> {
-        validate_range(self.size_bytes, offset, length).ok()?;
-
-        let begin = usize::try_from(offset).ok()?;
-        let end = begin.checked_add(length)?;
-        let data = self.buffer.read().expect("dense memory media poisoned");
-        if end > data.len() {
-            return None;
-        }
-        // The Vec is sized once at creation and only ever written in place, so
-        // its heap allocation never moves; the caller holds a read lease that
-        // keeps commits out for as long as it reads through this pointer.
-        Some(data[begin..].as_ptr())
+        let begin = self.range(offset, length).ok()?;
+        let memory = self.buffer.read().expect("dense memory media poisoned");
+        // The mapping address never changes; the caller holds a read lease
+        // that keeps commits out for as long as it reads through this pointer.
+        Some(unsafe { memory.as_ptr().add(begin) })
     }
 
     fn target_ptr(&self, offset: u64, length: usize) -> Option<*mut u8> {
-        validate_range(self.size_bytes, offset, length).ok()?;
-
-        let begin = usize::try_from(offset).ok()?;
-        let end = begin.checked_add(length)?;
-        let data = self.buffer.read().expect("dense memory media poisoned");
-        if end > data.len() {
-            return None;
-        }
+        let begin = self.range(offset, length).ok()?;
+        let memory = self.buffer.read().expect("dense memory media poisoned");
         // Same contract as `source_ptr`: the miniport copies a write payload
         // straight into this address while settling the ack, and read leases
         // stay off the range until that copy is done.
-        Some(data[begin..].as_ptr() as *mut u8)
+        Some(unsafe { memory.as_ptr().add(begin) })
     }
 
     fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
-        validate_range(self.size_bytes, offset, data.len())?;
-
-        let begin = usize::try_from(offset).map_err(|_| BackendError::InvalidParameter)?;
-        let end = begin
-            .checked_add(data.len())
-            .ok_or(BackendError::InvalidParameter)?;
-
-        let mut buffer = self.buffer.write().expect("dense memory media poisoned");
-        buffer[begin..end].copy_from_slice(data);
+        let begin = self.range(offset, data.len())?;
+        let memory = self.buffer.read().expect("dense memory media poisoned");
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), memory.as_ptr().add(begin), data.len());
+        }
         Ok(())
+    }
+
+    fn shared_memory_handle(&self) -> Option<u64> {
+        Some(
+            self.buffer
+                .read()
+                .expect("dense memory media poisoned")
+                .handle(),
+        )
     }
 }
 
