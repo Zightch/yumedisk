@@ -1,0 +1,358 @@
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+
+use crate::appkernel;
+use crate::config;
+use crate::error::BackendError;
+use crate::types;
+use crate::win32;
+
+use super::BackendContext;
+use super::callbacks::appkernel_log_callback;
+use super::format::{
+    append_log_inner, format_status_hex, format_version_be, lifecycle_to_text,
+    make_component_version_snapshot,
+};
+use super::model::CommitJob;
+
+impl BackendContext {
+    pub fn set_session_config(
+        &self,
+        session_config: types::SessionConfig,
+    ) -> Result<(), BackendError> {
+        let session = *self.inner.session.lock().expect("session poisoned");
+        if session != 0 {
+            self.append_log("[backend] ignore session config update while open".to_string());
+            return Ok(());
+        }
+
+        *self
+            .inner
+            .session_config
+            .lock()
+            .expect("session_config poisoned") = session_config;
+        Ok(())
+    }
+
+    pub fn session_config(&self) -> types::SessionConfig {
+        self.inner
+            .session_config
+            .lock()
+            .expect("session_config poisoned")
+            .clone()
+    }
+
+    pub fn open(&self) -> bool {
+        let mut session_guard = self.inner.session.lock().expect("session poisoned");
+        if *session_guard != 0 {
+            return true;
+        }
+
+        self.inner.stop.store(false, Ordering::Relaxed);
+        *self.inner.open_status.lock().expect("open_status poisoned") =
+            appkernel::AK_STATUS_SUCCESS;
+        *self
+            .inner
+            .open_win32_error
+            .lock()
+            .expect("open_win32_error poisoned") = win32::ERROR_SUCCESS;
+        *self
+            .inner
+            .open_succeeded
+            .lock()
+            .expect("open_succeeded poisoned") = false;
+
+        let session_config = self.session_config();
+        if let Err(error) = config::validate_session_config(&session_config) {
+            *self.inner.open_status.lock().expect("open_status poisoned") =
+                appkernel::AK_STATUS_INVALID_PARAMETER;
+            *self
+                .inner
+                .open_win32_error
+                .lock()
+                .expect("open_win32_error poisoned") = win32::ERROR_INVALID_PARAMETER;
+            self.append_log(format!(
+                "[backend] invalid session config, reason={}",
+                error.as_code()
+            ));
+            return false;
+        }
+
+        // SAFETY: CreateEventW with null security and name is valid.
+        let stop_event = unsafe { win32::CreateEventW(core::ptr::null(), 1, 0, core::ptr::null()) };
+        if stop_event.is_null() {
+            *self.inner.open_status.lock().expect("open_status poisoned") =
+                appkernel::AK_STATUS_UNSUCCESSFUL;
+            *self
+                .inner
+                .open_win32_error
+                .lock()
+                .expect("open_win32_error poisoned") = unsafe { win32::GetLastError() };
+            let win32_error = *self
+                .inner
+                .open_win32_error
+                .lock()
+                .expect("open_win32_error poisoned");
+            self.append_log(format!(
+                "[backend] create stop event failed, win32={}",
+                win32_error
+            ));
+            return false;
+        }
+        *self.inner.stop_event.lock().expect("stop_event poisoned") = stop_event as usize;
+
+        let open_params = config::build_ak_open_params(
+            &session_config,
+            Some(appkernel_log_callback),
+            Arc::as_ptr(&self.inner) as *mut c_void,
+        );
+        let mut session = core::ptr::null_mut();
+        // SAFETY: AppKernel open with valid params.
+        let status = unsafe { appkernel::AkOpen(&open_params, &mut session) };
+        if status != appkernel::AK_STATUS_SUCCESS {
+            *self.inner.open_status.lock().expect("open_status poisoned") = status;
+            *self
+                .inner
+                .open_win32_error
+                .lock()
+                .expect("open_win32_error poisoned") = unsafe { win32::GetLastError() };
+            let win32_error = *self
+                .inner
+                .open_win32_error
+                .lock()
+                .expect("open_win32_error poisoned");
+            self.append_log(format!(
+                "[backend] open session failed, status={}, win32={}",
+                format_status_hex(status),
+                win32_error
+            ));
+            // SAFETY: cleanup event handle.
+            unsafe { win32::CloseHandle(stop_event) };
+            *self.inner.stop_event.lock().expect("stop_event poisoned") = 0;
+            return false;
+        }
+
+        *session_guard = session as usize;
+        *self
+            .inner
+            .open_succeeded
+            .lock()
+            .expect("open_succeeded poisoned") = true;
+
+        let mut session_state = appkernel::AkSessionState {
+            lifecycle: appkernel::AkLifecycleState::Init,
+            session_id: 0,
+            heartbeat_running: 0,
+            transport_ready: 0,
+            disk_count: 0,
+            appkernel_version_be: 0,
+            kmdf_version_be: 0,
+            scsi_version_be: 0,
+            last_error: 0,
+        };
+        // SAFETY: valid session query.
+        let query_status = unsafe { appkernel::AkQuerySessionState(session, &mut session_state) };
+        if query_status == appkernel::AK_STATUS_SUCCESS {
+            self.append_log(format!(
+                "[backend] session opened, id={}, lifecycle={}, transport={}",
+                session_state.session_id,
+                lifecycle_to_text(session_state.lifecycle),
+                if session_state.transport_ready != 0 {
+                    "ready"
+                } else {
+                    "not-ready"
+                }
+            ));
+            self.append_log(format!(
+                "[backend] appkernel={}, kmdf={}, scsi={}",
+                format_version_be(session_state.appkernel_version_be),
+                format_version_be(session_state.kmdf_version_be),
+                format_version_be(session_state.scsi_version_be)
+            ));
+        } else {
+            self.append_log("[backend] session opened".to_string());
+        }
+        self.append_log(format!(
+            "[backend] sessionConfig heartbeatIntervalMs={}, initialResponseQueueCapacity={}, initialSessionNoticeQueueCapacity={}",
+            session_config.heartbeat_interval_ms,
+            session_config.initial_response_queue_capacity,
+            session_config.initial_session_notice_queue_capacity
+        ));
+
+        let (commit_sender, commit_receiver) = mpsc::channel::<CommitJob>();
+        let commit_inner = Arc::downgrade(&self.inner);
+        let commit_thread =
+            std::thread::spawn(move || Self::run_commit_loop(commit_inner, commit_receiver));
+        *self
+            .inner
+            .commit_sender
+            .lock()
+            .expect("commit_sender poisoned") = Some(commit_sender);
+        *self
+            .inner
+            .commit_thread
+            .lock()
+            .expect("commit_thread poisoned") = Some(commit_thread);
+
+        let thread_inner = Arc::clone(&self.inner);
+        let thread = std::thread::spawn(move || Self::run_signal_loop(thread_inner));
+        *self
+            .inner
+            .signal_thread
+            .lock()
+            .expect("signal_thread poisoned") = Some(thread);
+        true
+    }
+
+    pub fn close(&self) {
+        let _ = self.remove_all_managed_disks_internal(true);
+        self.inner.stop.store(true, Ordering::Relaxed);
+
+        let stop_event = *self.inner.stop_event.lock().expect("stop_event poisoned");
+        if stop_event != 0 {
+            // SAFETY: event handle created by CreateEventW.
+            unsafe { win32::SetEvent(stop_event as win32::Handle) };
+        }
+
+        if let Some(thread) = self
+            .inner
+            .signal_thread
+            .lock()
+            .expect("signal_thread poisoned")
+            .take()
+        {
+            let _ = thread.join();
+        }
+
+        // signal 线程已退出，不会再有新的提交；关掉通道让提交线程把剩下的做完。
+        self.inner
+            .commit_sender
+            .lock()
+            .expect("commit_sender poisoned")
+            .take();
+        if let Some(thread) = self
+            .inner
+            .commit_thread
+            .lock()
+            .expect("commit_thread poisoned")
+            .take()
+        {
+            let _ = thread.join();
+        }
+
+        let mut session_guard = self.inner.session.lock().expect("session poisoned");
+        if *session_guard != 0 {
+            self.append_log("[backend] closing session".to_string());
+            // SAFETY: valid session while open.
+            unsafe { appkernel::AkClose(*session_guard as *mut appkernel::AkSession) };
+            *session_guard = 0;
+        }
+
+        self.discard_all_disk_runtime_state();
+
+        let mut stop_event_guard = self.inner.stop_event.lock().expect("stop_event poisoned");
+        if *stop_event_guard != 0 {
+            // SAFETY: valid handle.
+            unsafe { win32::CloseHandle(*stop_event_guard as win32::Handle) };
+            *stop_event_guard = 0;
+        }
+    }
+
+    pub fn append_log(&self, text: String) {
+        append_log_inner(&self.inner, text);
+    }
+
+    pub(super) fn query_open_session_state(&self) -> Result<appkernel::AkSessionState, String> {
+        let session = *self.inner.session.lock().expect("session poisoned");
+        if session == 0 {
+            return Err(String::from("closed"));
+        }
+
+        let mut session_state = appkernel::AkSessionState {
+            lifecycle: appkernel::AkLifecycleState::Init,
+            session_id: 0,
+            heartbeat_running: 0,
+            transport_ready: 0,
+            disk_count: 0,
+            appkernel_version_be: 0,
+            kmdf_version_be: 0,
+            scsi_version_be: 0,
+            last_error: 0,
+        };
+        // SAFETY: valid session query.
+        let status = unsafe {
+            appkernel::AkQuerySessionState(session as *mut appkernel::AkSession, &mut session_state)
+        };
+        if status != appkernel::AK_STATUS_SUCCESS {
+            return Err(format!("query-failed({})", format_status_hex(status)));
+        }
+
+        Ok(session_state)
+    }
+
+    pub fn query_session_state_text(&self) -> String {
+        let session = *self.inner.session.lock().expect("session poisoned");
+        if session == 0 {
+            if !*self
+                .inner
+                .open_succeeded
+                .lock()
+                .expect("open_succeeded poisoned")
+            {
+                let status = *self.inner.open_status.lock().expect("open_status poisoned");
+                return format!("open-failed({})", format_status_hex(status));
+            }
+            return String::from("closed");
+        }
+
+        let session_state = match self.query_open_session_state() {
+            Ok(session_state) => session_state,
+            Err(error_text) => return error_text,
+        };
+
+        format!(
+            "session={}, lifecycle={}, transport={}, disks={}",
+            session_state.session_id,
+            lifecycle_to_text(session_state.lifecycle),
+            if session_state.transport_ready != 0 {
+                "ready"
+            } else {
+                "not-ready"
+            },
+            session_state.disk_count
+        )
+    }
+
+    pub fn query_component_version_snapshot(&self) -> types::ComponentVersionSnapshot {
+        if let Ok(session_state) = self.query_open_session_state() {
+            return make_component_version_snapshot(
+                session_state.appkernel_version_be,
+                session_state.kmdf_version_be,
+                session_state.scsi_version_be,
+            );
+        }
+
+        let mut versions = appkernel::AkComponentVersions {
+            appkernel_version_be: 0,
+            kmdf_version_be: 0,
+            scsi_version_be: 0,
+        };
+        // SAFETY: output struct points to valid writable memory.
+        let _ = unsafe { appkernel::AkQueryComponentVersions(&mut versions) };
+        make_component_version_snapshot(
+            versions.appkernel_version_be,
+            versions.kmdf_version_be,
+            versions.scsi_version_be,
+        )
+    }
+
+    pub fn snapshot_log_lines(&self) -> Vec<String> {
+        self.inner
+            .log_lines
+            .lock()
+            .expect("log_lines poisoned")
+            .clone()
+    }
+}

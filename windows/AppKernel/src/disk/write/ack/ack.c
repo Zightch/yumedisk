@@ -469,16 +469,11 @@ DWORD WINAPI AkDiskWriteAckFlusherThreadProc(
 
             probe_was_active = ack_context.Active;
             probe_drain_start = AkDiskProbeTicks();
-            status = AkDiskDrainCompletedWritePlane(
-                disk,
-                control_file,
-                NULL,
-                0u,
-                &ack_context,
-                NULL,
-                NULL,
-                NULL,
-                NULL);
+            status = AK_STATUS_SUCCESS;
+            if (ack_context.Active &&
+                (WaitForSingleObject(ack_context.AsyncIo.Overlapped.hEvent, 0u) == WAIT_OBJECT_0)) {
+                status = AkDiskHandleWriteAckFlushCompletion(disk, control_file, &ack_context);
+            }
             probe_drain_ticks += AkDiskProbeTicks() - probe_drain_start;
             if (probe_was_active) {
                 probe_drain_active_ticks += AkDiskProbeTicks() - probe_drain_start;

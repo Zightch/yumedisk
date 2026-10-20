@@ -24,8 +24,17 @@
   - `Media` trait 抽象。
 - `src/staging.rs`
   - staged write / commit / reject 相关数据结构和状态机。
-- `src/runtime.rs`
-  - `BackendContext`、单盘 runtime 持有、事件线程、日志、快照。
+- `src/runtime/`
+  - `mod.rs`：`BackendContext`、常量、probe。
+  - `model.rs`：`Inner`、`DiskRuntime`、`CommitJob`、staging backlog 等运行时状态。
+  - `lifecycle.rs`：session 配置、`open` / `close`、日志与版本查询。
+  - `dispatch.rs`：响应/通知分发、信令线程与提交线程。
+  - `disks.rs`：盘 registry、创建/删除/分离、快照。
+  - `staging.rs`：写回压、slot buffer 池、media 租约与提交。
+  - `callbacks.rs`：AppKernel FFI 回调与 `AK_DISK_OPS`。
+  - `format.rs`：状态文本与类型映射。
+  - `diagnostics.rs`：`BackendDiagnosticHandle` 与快照填充。
+  - `runtime_test.rs`：`#[cfg(test)]` 测试，由 `mod.rs` 以 `#[path]` 引入。
 - `src/win32.rs`
   - 当前阶段自行声明的最小 Win32 FFI。
 - `build.rs`

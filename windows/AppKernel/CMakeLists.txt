@@ -15,7 +15,10 @@ add_library(
     src/disk/state/state.c
     src/disk/worker/worker.c
     src/disk/write/ack/ack.c
-    src/disk/write/slot/slot.c
+    src/disk/write/slot/batch.c
+    src/disk/write/slot/finalize.c
+    src/disk/write/slot/stage.c
+    src/disk/write/slot/tuning.c
     src/disk/write/track/track.c
     src/disk/write/worker/worker.c
     src/event/ak_event.c

@@ -16,9 +16,22 @@
 - `src/dense_mem.rs`
   - `denseMem` 介质实现。
 - `src/network/`
-  - `NetworkMedia` 到 logical session 的 BackendRust 适配。
-- `src/cli/host.rs`
-  - stdio 宿主、BackendRust target 生命周期和 network-core runtime intent 适配。
+  - `network_media.rs`：`NetworkMedia` 到 logical session 的 BackendRust 适配。
+  - `network_media_test.rs`：`#[cfg(test)]` 测试，由 `network_media.rs` 以 `#[path]` 引入。
+- `src/cli/host/`
+  - `mod.rs`：`CliHost` 定义、session 开关、查询与配置入口。
+  - `types.rs`：宿主层请求、选择器与结果 DTO。
+  - `disk.rs`：本地盘创建、网络盘挂载、删盘与 target 清理。
+  - `poll.rs`：响应/事件/notice 轮询与共享内存调试读写。
+  - `mount.rs`：`NetworkMountRegistry`、网络会话与连接清理。
+  - `media.rs`：容量换算与 raw file 介质打开。
+  - `host_test.rs`：`#[cfg(test)]` 测试，由 `mod.rs` 以 `#[path]` 引入。
+- `src/cli/shell/`
+  - `mod.rs`：交互循环与命令执行。
+  - `parse.rs`：命令解析与参数校验。
+  - `output.rs`：帮助、状态与调试输出。
+  - `reap.rs`：轮询后端响应、事件与网络盘清理。
+  - `shell_test.rs`：`#[cfg(test)]` 测试，由 `mod.rs` 以 `#[path]` 引入。
 
 ## 命名规范
 
