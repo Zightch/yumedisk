@@ -4,9 +4,15 @@ import { computed, reactive, ref, watch } from "vue";
 import type {
   CreateMemoryDiskRequest,
   MemoryCreateKind,
+  MemoryMediaKind,
 } from "../../entities/disk/model";
 import { createMemoryDisk } from "../../shared/api/diskClient";
 import { getErrorMessage } from "../../shared/api/appSessionClient";
+
+/* Mirrors MAX_DENSE_MEMORY_BYTES in
+   src-tauri/src/backend/disk_service/create.rs: "auto" picks a dense disk
+   only up to 1 GiB. */
+const MAX_DENSE_MEMORY_MIB = 1024;
 
 interface MemoryDiskFormModel {
   diskName: string;
@@ -38,6 +44,20 @@ const form = reactive<MemoryDiskFormModel>({
   requestedMemoryKind: "auto",
   autoMount: false,
 });
+
+const resolvedMemoryKind = computed<MemoryMediaKind>(() => {
+  const requested = form.requestedMemoryKind;
+  if (requested !== "auto") {
+    return requested;
+  }
+  return (form.capacityMiB ?? 0) <= MAX_DENSE_MEMORY_MIB ? "denseMem" : "sparseMem";
+});
+
+const showDenseMemoryWarning = computed(
+  () =>
+    resolvedMemoryKind.value === "denseMem" &&
+    (form.capacityMiB ?? 0) > MAX_DENSE_MEMORY_MIB,
+);
 
 watch(
   () => props.modelValue,
@@ -162,6 +182,15 @@ async function handleSubmit() {
               <el-switch v-model="form.autoMount" :disabled="interactionLocked" />
             </el-form-item>
           </el-form>
+
+          <el-alert
+            v-if="showDenseMemoryWarning"
+            class="app-dialog__alert"
+            title="稠密盘会立即占用与容量相同的物理内存；超过 1 GiB 时可能导致系统内存被本程序全部用掉，从而造成系统性能下降，或者内存盘根本无法创建。"
+            type="warning"
+            :closable="false"
+            show-icon
+          />
 
           <el-alert
             v-if="errorText"

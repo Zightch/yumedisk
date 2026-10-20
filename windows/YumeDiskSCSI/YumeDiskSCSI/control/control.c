@@ -1,5 +1,6 @@
 #include "control.h"
 
+#include "..\media\media.h"
 #include "..\queue\read\batch.h"
 #include "..\queue\write\write.h"
 
@@ -109,7 +110,8 @@ DiskHandleCreateDisk(
     PYUME_DISK disk;
     UINT64 diskSize;
     PVOID mediaBase;
-    PMDL mediaMdl;
+    PMDL* mediaMdls;
+    ULONG mediaMdlCount;
     SIZE_T mediaSize;
     NTSTATUS status;
     KIRQL oldIrql;
@@ -139,11 +141,10 @@ DiskHandleCreateDisk(
     diskSize = request->SectorCount * request->SectorSize;
 
     mediaBase = NULL;
-    mediaMdl = NULL;
+    mediaMdls = NULL;
+    mediaMdlCount = 0;
     mediaSize = 0;
-    /* An MDL describes at most 4 GiB - 1. Larger disks stay on the batch
-       path; the view would not fit in one MDL anyway. */
-    if (request->MediaSection != 0ull && diskSize <= MAXULONG) {
+    if (request->MediaSection != 0ull) {
         mediaSize = (SIZE_T)diskSize;
         status = MmMapViewInSystemSpace(
             (PVOID)(ULONG_PTR)request->MediaSection,
@@ -161,26 +162,13 @@ DiskHandleCreateDisk(
            HwStartIo: a pageable view would fault at raised IRQL. If the lock
            fails the disk still works through the batch queue, so this is not
            fatal. */
-        mediaMdl = IoAllocateMdl(mediaBase, (ULONG)diskSize, FALSE, FALSE, NULL);
-        if (mediaMdl != NULL) {
-            BOOLEAN locked;
-
-            locked = FALSE;
-            __try {
-                MmProbeAndLockPages(mediaMdl, KernelMode, IoModifyAccess);
-                locked = TRUE;
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                locked = FALSE;
-            }
-
-            if (!locked) {
-                IoFreeMdl(mediaMdl);
-                mediaMdl = NULL;
-                MmUnmapViewInSystemSpace(mediaBase);
-                mediaBase = NULL;
-                mediaSize = 0;
-            }
-        } else {
+        if (!NT_SUCCESS(DiskMediaLockView(
+                mediaBase,
+                diskSize,
+                &mediaMdls,
+                &mediaMdlCount))) {
+            mediaMdls = NULL;
+            mediaMdlCount = 0;
             MmUnmapViewInSystemSpace(mediaBase);
             mediaBase = NULL;
             mediaSize = 0;
@@ -194,8 +182,11 @@ DiskHandleCreateDisk(
     disk->ReadOnly = request->ReadOnly != 0u ? TRUE : FALSE;
     KeAcquireSpinLock(&disk->BufferLock, &oldIrql);
     disk->MediaBase = mediaBase;
-    disk->MediaMdl = mediaMdl;
-    disk->MediaSize = (UINT64)mediaSize;
+    disk->MediaMdls = mediaMdls;
+    disk->MediaMdlCount = mediaMdlCount;
+    /* The direct path bounds requests by what is actually locked, not by the
+       page-aligned size of the mapped view. */
+    disk->MediaSize = (mediaBase != NULL) ? diskSize : 0;
     KeReleaseSpinLock(&disk->BufferLock, oldIrql);
     disk->Configured = TRUE;
     disk->Present = TRUE;

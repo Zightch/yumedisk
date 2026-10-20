@@ -14,6 +14,13 @@
 
 已完成部分见 [`docs/progress/2026-10-15.md`](../progress/2026-10-15.md) 的「内存盘链路读延迟修复（P0）」和 [`docs/progress/2026-10-16.md`](../progress/2026-10-16.md)。本节只列还没做的部分。
 
+> 2026-10-20：稠密盘不再按容量回退批处理。超过 4 GiB 的盘改用分块 MDL 集合
+> （每块 1 GiB，多个 MDL 锁同一视图），`Media::shared_memory_handle()` 仍是
+> 可选能力，稀疏盘、文件盘、网络盘的路径不变。2 GiB 盘（两块）实测 4K Q1T1
+> 读 62,606 / 写 57,527 IOPS、1M Q1T1 读 7,140 / 写 9,331 MiB/s，跨块读回
+> 一致。tauri-client 与 rust-cli 在创建大于 1 GiB 的稠密盘时给出非阻塞提示。
+> 细节见 [`docs/progress/2026-10-20.md`](../progress/2026-10-20.md)。
+
 > 2026-10-19：4K 与 1M 的直通数据面已落地（共享 section + 锁定页，读写在
 > `HwStartIo` 内完成）。denseMem 1 GiB / NTFS 4K / DiskSpd 单线程实测：
 > 4K Q1T1 读 64,856、写 59,825 IOPS；4K Q32T1 读 61,848、写 58,205；

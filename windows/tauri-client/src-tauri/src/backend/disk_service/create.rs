@@ -241,7 +241,7 @@ fn ensure_unique_file_path(
     Ok(())
 }
 
-fn resolve_memory_kind(
+pub(super) fn resolve_memory_kind(
     requested_kind: RequestedMemoryMediaKind,
     capacity_bytes: u64,
 ) -> MemoryMediaKind {

@@ -25,6 +25,12 @@ const CREATE_MEMORY_TARGET_USAGE: &str =
     "mem requires size=<mib>|smid=<id> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
 const CREATE_FILE_TARGET_USAGE: &str =
     "file requires <path> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
+const DENSE_MEMORY_WARNING_MIB: u64 = 1024;
+const DENSE_MEMORY_WARNING: &str = "warning: dense memory disk larger than 1024 MiB may consume all system memory, degrade performance, or fail to create";
+
+fn dense_memory_warning(size_mib: u64) -> Option<&'static str> {
+    (size_mib > DENSE_MEMORY_WARNING_MIB).then_some(DENSE_MEMORY_WARNING)
+}
 
 enum LoopControl {
     Continue,
@@ -200,6 +206,9 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
                 return Err("sm requires <size-mib>".to_string());
             }
             let size_mib = parse_u64_value(args.first().copied(), "size mib")?;
+            if let Some(warning) = dense_memory_warning(size_mib) {
+                eprintln!("{warning}");
+            }
             let result = host.create_shared_memory(size_mib)?;
             println!(
                 "created smid={}, size_bytes={}",
@@ -209,6 +218,11 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
         }
         "mem" => {
             let request = parse_create_memory_disk_args(args)?;
+            if let CreateLocalDiskSource::SizeMib(size_mib) = &request.source {
+                if let Some(warning) = dense_memory_warning(*size_mib) {
+                    eprintln!("{warning}");
+                }
+            }
             let target_id = host.create_local_disk(request)?;
             println!("created target={}", target_id);
             Ok(LoopControl::Continue)
@@ -1148,6 +1162,7 @@ mod tests {
     use super::RemoveCommand;
     use super::RemoveSharedMemorySelector;
     use super::RemoveTargetSelector;
+    use super::dense_memory_warning;
     use super::parse_auth_args;
     use super::parse_cache_config_args;
     use super::parse_create_file_disk_args;
@@ -1258,6 +1273,12 @@ mod tests {
         assert!(!parsed.read_only);
         assert_eq!(parsed.read_split_bytes, 0);
         assert_eq!(parsed.target_id, None);
+    }
+
+    #[test]
+    fn dense_memory_warning_starts_above_one_gib() {
+        assert!(dense_memory_warning(1024).is_none());
+        assert!(dense_memory_warning(1025).is_some());
     }
 
     #[test]

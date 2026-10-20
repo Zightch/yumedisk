@@ -14,6 +14,26 @@ typedef enum _YUME_MEDIA_RESULT {
     YumeMediaOutOfRange = 2
 } YUME_MEDIA_RESULT;
 
+/* Lock every page of a mapped media view and return the descriptors that hold
+   them. One MDL describes at most 4 GiB - 1, so a larger view is split into
+   page-aligned chunks (YUMEDISK_MEDIA_MDL_CHUNK_BYTES) and each chunk is
+   locked separately. On failure every chunk locked so far is released and the
+   outputs are left NULL/0. */
+NTSTATUS
+DiskMediaLockView(
+    _In_ PVOID Base,
+    _In_ UINT64 Length,
+    _Outptr_result_maybenull_ PMDL** MediaMdls,
+    _Out_ ULONG* MediaMdlCount
+);
+
+/* Release the chunks returned by DiskMediaLockView. */
+VOID
+DiskMediaReleaseView(
+    _In_opt_ PMDL* MediaMdls,
+    _In_ ULONG MediaMdlCount
+);
+
 /* Serve a read or write SRB straight from the mapped media view. The view is
    backed by locked pages (see DiskHandleCreateDisk), so the copy is safe in
    HwStartIo and the SRB is completed before this returns. FALSE means no view

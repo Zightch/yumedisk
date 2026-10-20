@@ -11,9 +11,11 @@ use backend_rust::ManagedDiskSnapshot;
 use super::CreateFileDiskRequest;
 use super::CreateFileFormat;
 use super::CreateNewFileDiskRequest;
+use super::RequestedMemoryMediaKind;
 use super::UpdateDiskRequest;
 use super::create_file_disk;
 use super::create_new_file_disk;
+use super::create::resolve_memory_kind;
 use super::query::map_home_disk_list_item_snapshot;
 use super::update_disk;
 use crate::state::disk_runtime::DiskMediaConfig;
@@ -21,6 +23,7 @@ use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::disk_runtime::FileMediaKind;
+use crate::state::disk_runtime::MemoryMediaKind;
 
 #[test]
 fn update_disk_rejects_configured_read_only_change_when_source_is_locked() {
@@ -378,6 +381,32 @@ fn create_new_file_disk_rejects_duplicate_runtime_path() {
     .expect_err("duplicate runtime path should reject new file disk creation");
 
     assert_eq!(error.code, "file-disk-duplicate");
+}
+
+#[test]
+fn resolve_memory_kind_auto_switches_to_sparse_above_one_gib() {
+    let mib = 1024 * 1024;
+    assert_eq!(
+        resolve_memory_kind(RequestedMemoryMediaKind::Auto, 1024 * mib),
+        MemoryMediaKind::DenseMem
+    );
+    assert_eq!(
+        resolve_memory_kind(RequestedMemoryMediaKind::Auto, 1024 * mib + 1),
+        MemoryMediaKind::SparseMem
+    );
+}
+
+#[test]
+fn resolve_memory_kind_keeps_explicit_choice_above_one_gib() {
+    let mib = 1024 * 1024;
+    assert_eq!(
+        resolve_memory_kind(RequestedMemoryMediaKind::DenseMem, 4096 * mib),
+        MemoryMediaKind::DenseMem
+    );
+    assert_eq!(
+        resolve_memory_kind(RequestedMemoryMediaKind::SparseMem, 512 * mib),
+        MemoryMediaKind::SparseMem
+    );
 }
 
 fn unique_test_file_path(file_name: &str) -> PathBuf {

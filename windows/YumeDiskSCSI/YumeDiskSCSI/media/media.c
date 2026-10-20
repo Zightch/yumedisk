@@ -1,10 +1,112 @@
 #include "media.h"
 
+#include "..\core\memory.h"
 #include "..\core\protocol.h"
 
 /* The media view is mapped from the app's section, and its pages are locked
    when the disk is created. That is what lets this copy run inside HwStartIo:
    a pageable view would fault at raised IRQL, a locked one cannot. */
+
+NTSTATUS
+DiskMediaLockView(
+    _In_ PVOID Base,
+    _In_ UINT64 Length,
+    _Outptr_result_maybenull_ PMDL** MediaMdls,
+    _Out_ ULONG* MediaMdlCount
+)
+{
+    PMDL* mdls;
+    UINT64 chunkCount64;
+    ULONG chunkCount;
+    ULONG lockedCount;
+    ULONG index;
+
+    *MediaMdls = NULL;
+    *MediaMdlCount = 0;
+    if (Length == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* Count in 64 bits before narrowing: casting first would wrap a huge
+       length to a small count and lock only part of the view. */
+    chunkCount64 = Length / YUMEDISK_MEDIA_MDL_CHUNK_BYTES;
+    if ((Length % YUMEDISK_MEDIA_MDL_CHUNK_BYTES) != 0) {
+        chunkCount64++;
+    }
+    if (Length > (UINT64)(SIZE_T)-1 ||
+        chunkCount64 == 0 ||
+        chunkCount64 > (UINT64)(MAXULONG / (ULONG)sizeof(PMDL))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    chunkCount = (ULONG)chunkCount64;
+
+    mdls = (PMDL*)DiskAlloc((SIZE_T)chunkCount * sizeof(PMDL));
+    if (mdls == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    lockedCount = 0;
+    for (index = 0; index < chunkCount; ++index) {
+        UINT64 offset;
+        UINT64 remaining;
+        ULONG chunkBytes;
+        PMDL mdl;
+
+        offset = (UINT64)index * YUMEDISK_MEDIA_MDL_CHUNK_BYTES;
+        remaining = Length - offset;
+        chunkBytes = (ULONG)(remaining < YUMEDISK_MEDIA_MDL_CHUNK_BYTES
+                                 ? remaining
+                                 : YUMEDISK_MEDIA_MDL_CHUNK_BYTES);
+
+        mdl = IoAllocateMdl(
+            (PUCHAR)Base + (SIZE_T)offset,
+            chunkBytes,
+            FALSE,
+            FALSE,
+            NULL);
+        if (mdl != NULL) {
+            __try {
+                MmProbeAndLockPages(mdl, KernelMode, IoModifyAccess);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                IoFreeMdl(mdl);
+                mdl = NULL;
+            }
+        }
+        if (mdl == NULL) {
+            DiskMediaReleaseView(mdls, lockedCount);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        mdls[lockedCount] = mdl;
+        lockedCount++;
+    }
+
+    *MediaMdls = mdls;
+    *MediaMdlCount = lockedCount;
+    return STATUS_SUCCESS;
+}
+
+VOID
+DiskMediaReleaseView(
+    _In_opt_ PMDL* MediaMdls,
+    _In_ ULONG MediaMdlCount
+)
+{
+    ULONG index;
+
+    if (MediaMdls == NULL) {
+        return;
+    }
+
+    for (index = 0; index < MediaMdlCount; ++index) {
+        if (MediaMdls[index] != NULL) {
+            MmUnlockPages(MediaMdls[index]);
+            IoFreeMdl(MediaMdls[index]);
+        }
+    }
+
+    DiskFree(MediaMdls);
+}
 
 /* Copy between an SRB buffer and the mapped view. The caller already holds the
    disk rundown, so the view cannot be unmapped while this runs. */
@@ -19,7 +121,7 @@ DiskMediaTransferLocked(
 )
 {
     PUCHAR mediaBase;
-    PMDL mediaMdl;
+    ULONG mediaMdlCount;
     UINT64 mediaSize;
     UINT64 offset;
     UINT64 sectorSize;
@@ -30,12 +132,12 @@ DiskMediaTransferLocked(
 
     KeAcquireSpinLock(&Disk->BufferLock, &oldIrql);
     mediaBase = (PUCHAR)Disk->MediaBase;
-    mediaMdl = Disk->MediaMdl;
+    mediaMdlCount = Disk->MediaMdlCount;
     mediaSize = Disk->MediaSize;
     sectorSize = Disk->SectorSize;
     KeReleaseSpinLock(&Disk->BufferLock, oldIrql);
 
-    if (mediaBase != NULL && mediaMdl != NULL) {
+    if (mediaBase != NULL && mediaMdlCount != 0) {
         if (DataLength == 0u) {
             return YumeMediaServed;
         }
