@@ -141,7 +141,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\YumeDiskCert\driver\
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\setup\build.ps1
 ```
 
-产物在 `windows/setup/output/`：`drivers/` 是可直接交给 `devtidy` 的 package-root，`YumeDisk-Setup-<version>.exe` 是安装程序。版本号写在本地 `windows/setup/version.txt`（已被 gitignore，模板为 `version.example.txt`），不要改 `build.ps1` 或 `YumeDisk.iss`。
+产物在 `windows/setup/output/`：`drivers/` 是可直接交给 `devtidy` 的 package-root，`YumeDisk-Setup-<version>.exe` 是安装程序。版本号和驱动打包来源写在本地 `windows/setup/config.txt`（已被 gitignore，模板为 `config.example.txt`），不要改 `build.ps1` 或 `YumeDisk.iss`。
 
 只验证驱动包：
 

@@ -48,24 +48,36 @@ output/
 
 ## 前置条件
 
-1. 运行 `windows/YumeDiskCert/driver/New-YumeDiskDriverCert.ps1`，得到 `YumeDiskDriver.cer`，且私钥在 `CurrentUser\My`
-2. Release|x64 构建过 `YumeDiskSCSI`、`YumeDiskKMDF`（至少提供 INF 包骨架）
-3. 放入已签好的 `windows/setup/sys/YumeDiskSCSI.sys`、`YumeDiskKMDF.sys`
-4. Release 构建 `tauri-client.exe`
-5. 已安装 Windows Kits（`Inf2Cat.exe`、`signtool.exe`）
-6. （打安装包时）Inno Setup 6；可选 WebView2 离线安装器放到 `vendor/`
-7. 本地版本文件：复制 `version.example.txt` → `version.txt` 并改版本号（`version.txt` 已被 gitignore）
+1. Release|x64 构建过 `YumeDiskSCSI`、`YumeDiskKMDF`（`driver=source` 直接使用这份产物）
+2. Release 构建 `tauri-client.exe`
+3. 证书：`windows/YumeDiskCert/driver/YumeDiskDriver.cer` 始终作为信任材料打进包根；`driver=vendor` 还需要私钥在 `CurrentUser\My`（否则先跑 `New-YumeDiskDriverCert.ps1`）
+4. `driver=vendor`：放入已签好的 `windows/setup/sys/YumeDiskSCSI.sys`、`YumeDiskKMDF.sys`，并安装 Windows Kits（`Inf2Cat.exe`、`signtool.exe`）
+5. （打安装包时）Inno Setup 6；可选 WebView2 离线安装器放到 `vendor/`
+6. 本地配置：复制 `config.example.txt` → `config.txt`（`config.txt` 已被 gitignore）
 
-## 版本号
-
-版本号只写在本地 `windows/setup/version.txt`（一行，例如 `alpha6.0`），**不要**改 `build.ps1` / `YumeDisk.iss` 来改版本。该版本号与客户端「关于」页的 `CLIENT_VERSION`（`windows/tauri-client/src/entities/appInfo/model.ts`）是同一个发布版本，必须同步改成相同的字符串。两者都是纯字符串（如 `alpha6.0`），不按点分十进制整数存储，只有明确要求升级到某个版本时才修改。
+## 配置
 
 ```powershell
-Copy-Item windows\setup\version.example.txt windows\setup\version.txt
-# 编辑 version.txt
+Copy-Item windows\setup\config.example.txt windows\setup\config.txt
+# 编辑 config.txt
 ```
 
-也可临时覆盖：`build.ps1 -Version alpha6.1`
+`config.txt` 一行一个 `key=value`，`#` 开头为注释：
+
+```ini
+version=alpha6.0
+driver=source
+```
+
+- `version`：安装包版本号。它是纯字符串，直接用于产物文件名和安装程序版本。
+- `driver`：驱动打包来源开关。
+  - `source`：直接打包 `windows/YumeDiskSCSI/x64/Release/` 与
+    `windows/YumeDiskKMDF/x64/Release/` 的 INF、sys、cat，不做 Inf2Cat，也不重新签名。
+  - `vendor`：INF 仍取 Release，sys 换成 `setup/sys/` 里代签好的版本，随后
+    Inf2Cat 重新生成 cat，并用 `CurrentUser\My` 里的私钥签名。
+- 临时覆盖：`build.ps1 -Version alpha6.1 -Driver vendor`。
+
+版本号与客户端「关于」页的 `CLIENT_VERSION`（`windows/tauri-client/src/entities/appInfo/model.ts`）是同一个发布版本，必须同步改成相同的字符串，且都是纯字符串（如 `alpha6.0`）而不是点分十进制整数。只有明确要求升级到某个版本时才修改，其余时候保持当前值。
 
 产物文件名：`output/YumeDisk-Setup-<version>.exe`
 
@@ -77,9 +89,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\setup\build.ps1
 
 常用参数：
 
-- `-SkipInno`：只组装并签名 `output/drivers`，不编译安装包
+- `-SkipInno`：只组装 `output/drivers`，不编译安装包
 - `-SkipHelperBuild`：不重建 helper
-- `-Version <ver>`：覆盖 `version.txt`
+- `-Version <ver>`：覆盖 `config.txt` 的 `version`
+- `-Driver <source|vendor>`：覆盖 `config.txt` 的 `driver`
 
 单独验证驱动包：
 

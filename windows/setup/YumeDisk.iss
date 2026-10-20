@@ -1,6 +1,6 @@
 ; YumeDisk product installer (compiled by windows/setup/build.ps1)
 ; Version is supplied by build.ps1 via /DMyAppVersion=...
-; Local value lives in gitignored windows/setup/version.txt
+; Local value lives in gitignored windows/setup/config.txt (version=...)
 #ifndef MyAppVersion
   #define MyAppVersion "dev"
 #endif

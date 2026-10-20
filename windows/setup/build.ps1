@@ -3,8 +3,9 @@ param(
     [switch]$SkipHelperBuild,
     [string]$Configuration = 'Release',
     [string]$Platform = 'x64',
-    # Empty => read windows/setup/version.txt (gitignored). Explicit -Version still wins.
-    [string]$Version = ''
+    # Empty => read windows/setup/config.txt (gitignored). Explicit values still win.
+    [string]$Version = '',
+    [string]$Driver = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,39 +14,83 @@ Set-StrictMode -Version Latest
 $setupRoot = $PSScriptRoot
 $windowsRoot = Split-Path -Parent $setupRoot
 
-# Final packaging rule:
-# 1) System-store code-signing cert -> export YumeDiskDriver.cer only (private key stays in CurrentUser\My)
-# 2) Place already-trusted/vendor-signed .sys under setup/sys
-# 3) Assemble package from Release INF + signed sys, Inf2Cat, then sign .cat with the store cert
-# 4) Do NOT re-sign the vendor-signed .sys
+# Packaging mode comes from 'driver=' in config.txt:
+# - source: package the Release build output as-is (INF + sys + signed cat)
+# - vendor: take the INF from Release, swap in the vendor-signed sys from setup/sys,
+#   regenerate the cat with Inf2Cat and sign it with the store cert; never re-sign the sys
+# The package-root always carries YumeDiskDriver.cer for Root + TrustedPublisher trust.
 
-function Get-SetupVersion {
-    param([string]$ExplicitVersion)
+function Get-SetupConfig {
+    param(
+        [string]$ExplicitVersion,
+        [string]$ExplicitDriver
+    )
 
-    if (-not [string]::IsNullOrWhiteSpace($ExplicitVersion)) {
-        return $ExplicitVersion.Trim()
-    }
-
-    $versionFile = Join-Path $setupRoot 'version.txt'
-    if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) {
+    $configFile = Join-Path $setupRoot 'config.txt'
+    if (-not (Test-Path -LiteralPath $configFile -PathType Leaf)) {
         throw @"
-Version file not found: $versionFile
-Copy version.example.txt to version.txt and set the release version (gitignored).
-Or pass -Version <value>.
+Config file not found: $configFile
+Copy config.example.txt to config.txt and set version and driver (gitignored).
+Or pass -Version <value> and -Driver <source|vendor>.
 "@
     }
 
-    $lines = Get-Content -LiteralPath $versionFile | ForEach-Object { $_.Trim() } |
-        Where-Object { $_ -ne '' -and -not $_.StartsWith('#') }
-    if ($lines.Count -lt 1 -or [string]::IsNullOrWhiteSpace($lines[0])) {
-        throw "Version file is empty: $versionFile"
+    $values = @{}
+    $lineNumber = 0
+    foreach ($line in Get-Content -LiteralPath $configFile) {
+        $lineNumber++
+        $text = $line.Trim()
+        if ($text -eq '' -or $text.StartsWith('#')) {
+            continue
+        }
+        $separator = $text.IndexOf('=')
+        if ($separator -lt 1) {
+            throw "Invalid config line $lineNumber in ${configFile}: expected key=value"
+        }
+        $key = $text.Substring(0, $separator).Trim().ToLowerInvariant()
+        $value = $text.Substring($separator + 1).Trim()
+        if ($values.ContainsKey($key)) {
+            throw "Duplicate config key '$key' in $configFile"
+        }
+        $values[$key] = $value
     }
 
-    $value = [string]$lines[0]
-    if ($value -match '[\\/:*?"<>|]') {
-        throw "Version contains invalid filename characters: $value"
+    $knownKeys = @('version', 'driver')
+    foreach ($key in $values.Keys) {
+        if ($key -notin $knownKeys) {
+            throw "Unknown config key '$key' in $configFile (allowed: $($knownKeys -join ', '))"
+        }
     }
-    return $value
+
+    $version = if (-not [string]::IsNullOrWhiteSpace($ExplicitVersion)) {
+        $ExplicitVersion.Trim()
+    } else {
+        $values['version']
+    }
+    if ([string]::IsNullOrWhiteSpace($version)) {
+        throw "Config version is empty. Set 'version=<value>' in $configFile or pass -Version."
+    }
+    if ($version -match '[\\/:*?"<>|]') {
+        throw "Version contains invalid filename characters: $version"
+    }
+
+    $driver = if (-not [string]::IsNullOrWhiteSpace($ExplicitDriver)) {
+        $ExplicitDriver.Trim()
+    } else {
+        $values['driver']
+    }
+    if ([string]::IsNullOrWhiteSpace($driver)) {
+        throw "Config driver is empty. Set 'driver=source' or 'driver=vendor' in $configFile."
+    }
+    $driver = $driver.ToLowerInvariant()
+    if ($driver -notin @('source', 'vendor')) {
+        throw "Config driver must be 'source' or 'vendor', got '$driver'."
+    }
+
+    return [pscustomobject]@{
+        Version = $version
+        Driver  = $driver
+    }
 }
 
 function Get-DriverComponentVersion {
@@ -219,6 +264,36 @@ function Copy-DriverPackageSkeleton {
     }
 }
 
+function Copy-SourceDriverPackage {
+    param(
+        [string]$SourcePackageDir,
+        [string]$DestinationPackageDir,
+        [string]$PackageName
+    )
+
+    if (-not (Test-Path -LiteralPath $SourcePackageDir -PathType Container)) {
+        throw "Release package directory not found for ${PackageName}: $SourcePackageDir. Build $PackageName first."
+    }
+
+    New-Item -ItemType Directory -Force -Path $DestinationPackageDir | Out-Null
+    Copy-Item -Path (Join-Path $SourcePackageDir '*') -Destination $DestinationPackageDir -Recurse -Force
+    Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.cer' -ErrorAction SilentlyContinue |
+        Remove-Item -Force
+
+    $infFiles = @(Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.inf' -File)
+    if ($infFiles.Count -ne 1) {
+        throw "Expected exactly one .inf in $DestinationPackageDir for source mode, found $($infFiles.Count)."
+    }
+    $sysPath = Join-Path $DestinationPackageDir ($PackageName + '.sys')
+    if (-not (Test-Path -LiteralPath $sysPath -PathType Leaf)) {
+        throw "Missing $PackageName.sys in the Release output: $sysPath"
+    }
+    $catFiles = @(Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.cat' -File)
+    if ($catFiles.Count -ne 1) {
+        throw "Expected exactly one signed .cat in $DestinationPackageDir for source mode, found $($catFiles.Count)."
+    }
+}
+
 function Invoke-Inf2Cat {
     param([string]$PackageDir)
 
@@ -255,8 +330,11 @@ function Sign-CatalogWithStoreCertificate {
     }
 }
 
-$Version = Get-SetupVersion -ExplicitVersion $Version
+$config = Get-SetupConfig -ExplicitVersion $Version -ExplicitDriver $Driver
+$Version = $config.Version
+$DriverMode = $config.Driver
 Write-Host "==> Setup version: $Version"
+Write-Host "==> Driver package source: $DriverMode"
 
 $DriverComponentVersion = Get-DriverComponentVersion
 Write-Host "==> Driver component version: $DriverComponentVersion"
@@ -273,15 +351,6 @@ New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 $cerPath = Resolve-ExistingPath `
     -Path (Join-Path $windowsRoot 'YumeDiskCert\driver\YumeDiskDriver.cer') `
     -Label 'YumeDiskDriver.cer'
-$thumbprint = Get-CertificateThumbprintFromCer -CerPath $cerPath
-Assert-StorePrivateKeyPresent -Thumbprint $thumbprint
-
-$scsiSys = Resolve-ExistingPath `
-    -Path (Join-Path $setupRoot 'sys\YumeDiskSCSI.sys') `
-    -Label 'YumeDiskSCSI.sys'
-$kmdfSys = Resolve-ExistingPath `
-    -Path (Join-Path $setupRoot 'sys\YumeDiskKMDF.sys') `
-    -Label 'YumeDiskKMDF.sys'
 
 $scsiPackage = Join-Path $windowsRoot "YumeDiskSCSI\$Platform\$Configuration\YumeDiskSCSI"
 $kmdfPackage = Join-Path $windowsRoot "YumeDiskKMDF\$Platform\$Configuration\YumeDiskKMDF"
@@ -289,28 +358,56 @@ $tauriExe = Resolve-ExistingPath `
     -Path (Join-Path $windowsRoot 'tauri-client\src-tauri\target\release\tauri-client.exe') `
     -Label 'tauri-client.exe'
 
-Write-Host "==> Assembling drivers package-root at $driversRoot"
-Copy-DriverPackageSkeleton `
-    -SourcePackageDir $scsiPackage `
-    -DestinationPackageDir (Join-Path $driversRoot 'YumeDiskSCSI') `
-    -ReplacementSysPath $scsiSys `
-    -PackageName 'YumeDiskSCSI'
-Copy-DriverPackageSkeleton `
-    -SourcePackageDir $kmdfPackage `
-    -DestinationPackageDir (Join-Path $driversRoot 'YumeDiskKMDF') `
-    -ReplacementSysPath $kmdfSys `
-    -PackageName 'YumeDiskKMDF'
+$scsiDest = Join-Path $driversRoot 'YumeDiskSCSI'
+$kmdfDest = Join-Path $driversRoot 'YumeDiskKMDF'
 
-Invoke-Inf2Cat -PackageDir (Join-Path $driversRoot 'YumeDiskSCSI')
-Invoke-Inf2Cat -PackageDir (Join-Path $driversRoot 'YumeDiskKMDF')
-Sign-CatalogWithStoreCertificate -PackageDir (Join-Path $driversRoot 'YumeDiskSCSI') -Thumbprint $thumbprint
-Sign-CatalogWithStoreCertificate -PackageDir (Join-Path $driversRoot 'YumeDiskKMDF') -Thumbprint $thumbprint
+Write-Host "==> Assembling drivers package-root at $driversRoot"
+if ($DriverMode -eq 'source') {
+    Copy-SourceDriverPackage `
+        -SourcePackageDir $scsiPackage `
+        -DestinationPackageDir $scsiDest `
+        -PackageName 'YumeDiskSCSI'
+    Copy-SourceDriverPackage `
+        -SourcePackageDir $kmdfPackage `
+        -DestinationPackageDir $kmdfDest `
+        -PackageName 'YumeDiskKMDF'
+} else {
+    $thumbprint = Get-CertificateThumbprintFromCer -CerPath $cerPath
+    Assert-StorePrivateKeyPresent -Thumbprint $thumbprint
+
+    $scsiSys = Resolve-ExistingPath `
+        -Path (Join-Path $setupRoot 'sys\YumeDiskSCSI.sys') `
+        -Label 'YumeDiskSCSI.sys'
+    $kmdfSys = Resolve-ExistingPath `
+        -Path (Join-Path $setupRoot 'sys\YumeDiskKMDF.sys') `
+        -Label 'YumeDiskKMDF.sys'
+
+    Copy-DriverPackageSkeleton `
+        -SourcePackageDir $scsiPackage `
+        -DestinationPackageDir $scsiDest `
+        -ReplacementSysPath $scsiSys `
+        -PackageName 'YumeDiskSCSI'
+    Copy-DriverPackageSkeleton `
+        -SourcePackageDir $kmdfPackage `
+        -DestinationPackageDir $kmdfDest `
+        -ReplacementSysPath $kmdfSys `
+        -PackageName 'YumeDiskKMDF'
+
+    Invoke-Inf2Cat -PackageDir $scsiDest
+    Invoke-Inf2Cat -PackageDir $kmdfDest
+    Sign-CatalogWithStoreCertificate -PackageDir $scsiDest -Thumbprint $thumbprint
+    Sign-CatalogWithStoreCertificate -PackageDir $kmdfDest -Thumbprint $thumbprint
+}
 
 Copy-Item -LiteralPath $cerPath -Destination (Join-Path $driversRoot 'YumeDiskDriver.cer') -Force
 
 Write-Host "==> Drivers package ready (use with: devtidy install --package-root `"$driversRoot`")"
-Write-Host '    sys: vendor/trusted signed binaries from setup/sys (not re-signed)'
-Write-Host '    cat: regenerated by Inf2Cat, signed with CurrentUser\My store cert'
+if ($DriverMode -eq 'source') {
+    Write-Host '    sys/cat: taken from the Release build output as-is (not re-signed)'
+} else {
+    Write-Host '    sys: vendor/trusted signed binaries from setup/sys (not re-signed)'
+    Write-Host '    cat: regenerated by Inf2Cat, signed with CurrentUser\My store cert'
+}
 Write-Host '    cer: package-root trust material for Root + TrustedPublisher'
 
 if (-not $SkipHelperBuild) {
