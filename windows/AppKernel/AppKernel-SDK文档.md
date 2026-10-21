@@ -6,7 +6,7 @@
 
 - 业务宿主如何接入 `AppKernel`
 - 业务宿主需要实现哪些回调
-- 写暂存、最终提交、最终拒绝如何走通
+- 读直通、写暂存、写直写如何走通
 - `AkOpen / AkCreateDisk / AkWaitResponse / AkClose` 应该怎么用
 
 看这份文档即可。
@@ -43,10 +43,11 @@
 它只负责：
 
 - `KMDF` 控制会话打开、heartbeat、关闭。
-- 按盘维护 read worker、write worker、write ACK flush worker。
-- 预投 `POST_READ_SLOT` / `POST_WRITE_SLOT`。
-- 驱动协议推进：`READ_ACK` / `WRITE_ACK_BATCH`。
-- 将写路径确定为“先 `stage_write`，再等最终事件”。
+- 按盘维护 read worker、write worker、write ACK flush worker、event worker。
+- 投递 `READ_BATCH` 与 `WRITE_BATCH`，一条命令同时带上一批的 ack 和本批的槽。
+- 投递 `WRITE_ACK_BATCH`，把写 fragment 的 ack 交给驱动裁决。
+- 常驻投递 `POST_EVENT_SLOT`，接驱动主动上报的盘级事件。
+- 把写路径确定为“宿主给得出媒体地址就直写，给不出就 `stage_write` 暂存”。
 - 通过 session 级 response / notice 队列把最终状态回传给宿主。
 
 它不负责：
@@ -91,11 +92,15 @@
 - `MSVC`
 - `MinGW`
 
-仓内当前可参考的宿主入口有：
+仓内现有的宿主实现按语言分布：
 
-- `windows/BackendRust/src/runtime.rs`
-- `windows/rust-cli/src/main.rs`
-- `windows/cpp-cli/src/runtime.cpp`
+| 宿主 | 位置 | 说明 |
+| --- | --- | --- |
+| `BackendRust` | `windows/BackendRust/src/runtime/` | Rust 宿主，`callbacks.rs` 实现全部 `AK_DISK_OPS` |
+| `rust-cli` | `windows/rust-cli/src/cli/host/` | 通过 `BackendRust` 接入的最小宿主 |
+| `tauri-client` | `windows/tauri-client/src-tauri/` | 通过 `BackendRust` 接入的桌面客户端 |
+
+这三个宿主都使用 Rust FFI 声明（`windows/BackendRust/src/appkernel.rs`）。C/C++ 宿主可直接包含 `include/appkernel.h`。
 
 ## 3. 当前版本规则
 
@@ -104,17 +109,21 @@
 - 版本格式：`A.B.C.D`
 - 每段范围：`0-255`
 - 底层表示：大端序 `UINT32`
-- 当前版本：`0.1.1.0`
-- 当前常量：`AK_VERSION_BE == 0x00010100`
+- 当前版本：`0.1.2.0`
+- 当前常量：`AK_VERSION_BE == 0x00010200`
+
+`AK_VERSION_BE` 不是独立常量，它等于 `windows/shared/yumedisk_proto.h` 里的
+`YUMEDISK_COMPONENT_VERSION_BE`。`AppKernel`、`YumeDiskKMDF`、`YumeDiskSCSI`
+三个组件共用这一个版本值，改版本只改这一处。
 
 `AkOpen` 会在打开时做硬校验：
 
 1. 查询 `KMDF` 版本。
 2. 查询 `SCSI` 版本。
-3. 检查 `KMDF == AppKernel`。
-4. 检查 `SCSI == AppKernel`。
+3. 检查 `KMDF == YUMEDISK_COMPONENT_VERSION_BE`。
+4. 检查 `SCSI == YUMEDISK_COMPONENT_VERSION_BE`。
 
-只要上述任意一步失败，`AkOpen` 就直接失败，不允许降级继续跑。
+只要上述任意一步失败，`AkOpen` 就直接失败，不允许降级继续跑。版本不一致时日志里会同时打印期望值和实际值。
 
 固定规则：
 
@@ -122,9 +131,12 @@
 - 不再额外查询或判定 `SCSI Features`。
 - 不再维护第二套 `ProtocolVersion` / capability gate。
 
+如果宿主需要在打开 session 之前单独看三个组件的版本（例如安装程序核对、关于页），调用
+`AkQueryComponentVersions`。它不需要 `AK_SESSION*`，自己打开一次控制设备，查完即关。
+
 注意：
 
-- `AK_SESSION_STATE` 里的 `AppKernelVersionBe / KmdfVersionBe / ScsiVersionBe` 都是原始 `UINT32`。
+- `AK_SESSION_STATE` 与 `AK_COMPONENT_VERSIONS` 里的版本字段都是原始 `UINT32`。
 - `AppKernel` 不负责把它们转成点分十进制字符串。
 - 版本格式化属于业务宿主展示层职责。
 
@@ -145,6 +157,10 @@
 
 不要把事件消费做成“有空再看”的附属逻辑。对写路径来说，最终事件是决定这笔写结果的一环。
 
+`AK_DISK_OPS` 的最小可用实现是 `read_bytes` + `stage_write` + `on_event` 加一对写槽缓冲回调。
+`read_source` / `release_read_sources` 与 `write_target` / `release_write_targets` 是可选的性能路径：
+不提供时读写全部走拷贝，功能不受影响。见第 8 节。
+
 ## 5. 对外接口总览
 
 公开头文件见 [include/appkernel.h](./include/appkernel.h)。
@@ -158,6 +174,7 @@
 - session 观测
   - `AkQuerySessionState`
   - `AkQuerySessionStats`
+  - `AkQueryComponentVersions`
   - `AkWaitResponse`
   - `AkPollResponse`
   - `AkWaitSessionNotice`
@@ -165,6 +182,7 @@
 - disk 生命周期
   - `AkCreateDisk`
   - `AkRemoveDisk`
+  - `AkDetachDisk`
   - `AkNotifyDiskDataChanged`
 - disk 观测
   - `AkQueryDiskState`
@@ -249,7 +267,7 @@ typedef struct AK_OPEN_PARAMS {
   - 控制设备不存在，通常表示驱动未安装或 devnode 未创建成功。
 - `AK_STATUS_NOT_SUPPORTED`
   - 协议或能力路径当前不可用。
-  - `AkOpen` 阶段最常见含义是 `KMDF / SCSI / AppKernel` 版本不一致。
+  - `AkOpen` 阶段最常见含义是 `KMDF / SCSI` 版本与 `AK_VERSION_BE` 不一致。
 - `AK_STATUS_INSUFFICIENT_RESOURCES`
   - 本地对象、事件队列或线程资源不足。
 - 其他错误
@@ -377,14 +395,46 @@ typedef struct AK_SESSION_STATS {
 | 字段 | 含义 | 备注 |
 | --- | --- | --- |
 | `HeartbeatSent` | 已成功发送的 heartbeat 次数 | 包含 `AkOpen` 内的首次 heartbeat |
-| `CommandFailures` | 运行命令失败累计次数 | 包含控制命令、slot 投递、ACK 发送、wait/cancel 等失败 |
+| `CommandFailures` | 运行命令失败累计次数 | 包含控制命令、批投递、ACK 发送、wait/cancel 等失败 |
 | `ProtocolFailures` | 协议层约束失败累计次数 | 例如版本不匹配、事件队列保序失败、协议不支持 |
 | `ResponsesQueued` | 已成功压入 session response 队列的总数 | 不是已消费 response 数 |
 | `ResponsesDropped` | 无法保留的 response 总数 | 常见于 response 队列扩容失败等资源异常场景 |
 | `SessionNoticesQueued` | 已成功压入 session notice 队列的总数 | 当前最小流程主要是 `Broken` |
 | `SessionNoticesDropped` | 无法保留的 session notice 总数 | notice 队列扩容失败时累计 |
 
-### 6.5 `AkWaitResponse` / `AkPollResponse`
+### 6.5 `AkQueryComponentVersions`
+
+函数：
+
+```c
+AK_STATUS AK_CALL AkQueryComponentVersions(
+    AK_COMPONENT_VERSIONS* out_versions);
+
+typedef struct AK_COMPONENT_VERSIONS {
+    UINT32 AppKernelVersionBe;
+    UINT32 KmdfVersionBe;
+    UINT32 ScsiVersionBe;
+} AK_COMPONENT_VERSIONS;
+```
+
+语义：
+
+- 与 session 无关，不需要 `AK_SESSION*`。
+- 内部自己打开一次控制设备，依次查询 `KMDF` 与 `SCSI`，查完关闭。
+- `AppKernelVersionBe` 直接取本 DLL 的 `AK_VERSION_BE`，与驱动是否在位无关。
+- `KmdfVersionBe` / `ScsiVersionBe` 在查询失败时保持 `0`。
+
+返回值：
+
+- 全部查询成功返回 `AK_STATUS_SUCCESS`。
+- 控制设备打不开时返回打开失败的状态，三个字段中只有 `AppKernelVersionBe` 有效。
+- 部分查询失败时返回第一个失败状态，同时把已经查到的版本写回结构体。
+
+`BackendRust` 封装为 `BackendContext::query_component_version_snapshot()`：session 已打开时直接读
+`AK_SESSION_STATE`，否则调用 `AkQueryComponentVersions`。输出三个已格式化的 `a.b.c.d` 文本，
+查不到的版本（值为 `0`）输出空串。
+
+### 6.6 `AkWaitResponse` / `AkPollResponse`
 
 函数：
 
@@ -415,7 +465,7 @@ AK_STATUS AK_CALL AkPollResponse(
 - 最好只让一个宿主线程直接消费 `AkWaitResponse / AkPollResponse`。
 - 如果宿主需要 fan-out，请在宿主层自行转发。
 
-### 6.6 `AkWaitSessionNotice` / `AkPollSessionNotice`
+### 6.7 `AkWaitSessionNotice` / `AkPollSessionNotice`
 
 函数：
 
@@ -469,10 +519,12 @@ typedef struct AK_DISK_PARAMS {
     UINT64 DiskSizeBytes;
     UINT32 QueueDepth;
     UINT32 WriteSlotBytes;
+    UINT32 ReadSplitBytes;
     UINT16 ReadWorkerCount;
     UINT16 WriteWorkerCount;
     UINT32 AckBatchMaxRanges;
     UINT32 ReadOnly;
+    UINT64 MediaSection;
     WCHAR FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
 } AK_DISK_PARAMS;
 ```
@@ -485,14 +537,20 @@ typedef struct AK_DISK_PARAMS {
 - `DiskSizeBytes % SectorSize == 0`
 - `QueueDepth > 0`
 - `WriteSlotBytes > 0`
+- `ReadSplitBytes == 0`，或 `ReadSplitBytes >= SectorSize` 且 `ReadSplitBytes % SectorSize == 0`
 - `ReadWorkerCount > 0`
 - `WriteWorkerCount > 0`
+- `(QueueDepth + WriteWorkerCount - 1) / WriteWorkerCount <= 64`
 - `AckBatchMaxRanges > 0`
 - `ReadOnly == 0` 表示读写盘，`ReadOnly != 0` 表示只读盘
 - `FriendlyName` 最多使用 `YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1` 个 UTF-16 code unit，末尾必须保留 `NUL`
 - `disk_ops->read_bytes` 不能为空
 - `disk_ops->stage_write` 不能为空
 - `disk_ops->on_event` 不能为空
+- `disk_ops->write_target` 与 `disk_ops->release_write_targets` 必须同时提供或同时为空
+
+上面的约束在 `AkCreateDisk` 入口一次判定，任一不满足返回 `AK_STATUS_INVALID_PARAMETER`。
+`AckBatchMaxRanges` 的上限由驱动侧决定，见下面字段表。
 
 字段解释：
 
@@ -503,11 +561,26 @@ typedef struct AK_DISK_PARAMS {
 | `DiskSizeBytes` | 虚拟盘总容量，单位字节 | 必须按 `SectorSize` 对齐 |
 | `QueueDepth` | 该盘独占的队列深度 | 不与其他盘共享 |
 | `WriteSlotBytes` | 单次 slot 数据载荷最大值 | 当前同时约束 write slot 缓冲区和 read payload buffer 上限 |
+| `ReadSplitBytes` | 读 SRB 分片大小，单位字节 | `0` 表示不分片；非 `0` 时大于该值的读 SRB 被拆成该大小的多个读事件，同时作为读批缓冲区的载荷步长 |
 | `ReadWorkerCount` | 读 worker 数量 | 只用于分摊该盘 `QueueDepth`，不是拿来硬堆 QD |
 | `WriteWorkerCount` | 写 worker 数量 | 只用于分摊该盘 `QueueDepth`，不是拿来硬堆 QD |
-| `AckBatchMaxRanges` | 单次 `WRITE_ACK_BATCH` 最多携带的 ACK range 数 | 影响 ACK flush 粒度 |
+| `AckBatchMaxRanges` | 单次 `WRITE_ACK_BATCH` 最多携带的 ACK range 数 | 驱动侧上限是 `YUMEDISK_WRITE_ACK_MAX_RANGES`（`128`），超过上限的批会被整条拒绝 |
 | `ReadOnly` | 是否对系统暴露为只读盘 | `0 = 读写盘`，非 `0 = 只读盘` |
+| `MediaSection` | 介质页所在的 section 句柄 | `0` 表示介质不可被微端口访问；非 `0` 时由 `KMDF` 解析、微端口映射同一批页 |
 | `FriendlyName` | Windows 设备管理器/任务管理器使用的友好名称 | 展示元数据，最多 127 个 UTF-16 code unit；设置失败不影响建盘 |
+
+`QueueDepth` 与 `WriteWorkerCount` 的约束来自 `WaitForMultipleObjects`：写 worker 每次要等自己
+那一组全部写槽事件，一次最多等 `MAXIMUM_WAIT_OBJECTS`（`64`）个句柄，所以
+`ceil(QueueDepth / WriteWorkerCount)` 不能超过 64。读 worker 每批只等一个事件，不受这条约束。
+
+`MediaSection` 的契约：
+
+- 只有能把自己的页交给微端口的介质才需要填，典型是稠密内存盘的 pagefile-backed section。
+- 句柄值取 `BackendRust::SharedMemory::handle()`，为 `0` 时表示介质只通过回调访问。
+- 非 `0` 时 `DiskSizeBytes` 不能超过 section 的实际大小，映射失败或大小不足会让建盘失败。
+- 锁页失败不致命：微端口丢掉映射，该盘退回批处理路径。
+- 使用期间 section 的生命周期必须覆盖整块盘，`AkRemoveDisk` 返回前不能关闭。
+- 直通生效后，该盘的读写在微端口内部完成，不经过宿主回调，宿主侧该盘的 I/O 统计和 `cache_busy` 会接近 0。
 
 当前建盘顺序固定为：
 
@@ -544,18 +617,23 @@ AK_STATUS AK_CALL AkRemoveDisk(
 固定语义：
 
 1. 将该盘置为 `Removing`。
-2. 停止继续投新 slot。
+2. 通知各 worker 停止投新 slot。
 3. 向驱动发送 `REMOVE_DISK`。
 4. 利用驱动侧 `REMOVE_DISK` 清理路径释放该盘 pending read/write/event slot。
 5. 停止并回收该盘 worker。
-6. 入队 `AkResponseDiskRemoved`。
+6. 入队 `AkResponseDiskRemoved`，`Status` 是 `REMOVE_DISK` 的结果。
 7. 销毁本地 runtime。
+
+该盘已经处于 `Removing` 或 `Closed` 时直接返回 `AK_STATUS_SUCCESS`，不会重复下发。
 
 返回后保证：
 
 - 该盘的后台线程已经退出。
 - `disk_ctx` 不会再被访问。
 - 宿主可以安全释放该盘介质对象和 staged write 记录。
+
+`REMOVE_DISK` 失败时 `AkResponseDiskRemoved` 的 `Status` 带错误码，但本地 runtime
+仍然销毁，`AkRemoveDisk` 的返回值也是该错误码。宿主不要因为删盘失败就继续持有 `AK_DISK*`。
 
 ### 7.3 `AkDetachDisk`
 
@@ -675,11 +753,11 @@ typedef struct AK_DISK_STATS {
 
 | 字段 | 含义 | 备注 |
 | --- | --- | --- |
-| `ReadSlotPosts` | 已成功发出的 `POST_READ_SLOT` 次数 | 表示读 slot 预投成功次数 |
-| `ReadSlotCompletions` | 已完成返回给用户态的 read slot 次数 | 不等于系统最终读完成次数，但稳态下通常接近 |
-| `ReadAckCommands` | 已成功发出的 `READ_ACK` 次数 | 用于观测读 ACK 推进情况 |
-| `WriteSlotPosts` | 已成功发出的 `POST_WRITE_SLOT` 次数 | 表示写 slot 预投成功次数 |
-| `WriteSlotCompletions` | 已完成返回给用户态的 write slot 次数 | 表示已有多少 write fragment 到达用户态 |
+| `ReadSlotPosts` | 已成功投出的 `READ_BATCH` 批数 | 一条命令同时带上一批 ack 和本批读槽 |
+| `ReadSlotCompletions` | 已结算的 `READ_BATCH` 批数 | 包含超时冲刷时事件数为 `0` 的那一次 |
+| `ReadAckCommands` | 保留字段 | 读 ack 已并入 `READ_BATCH`，当前实现不再单独累加，恒为 `0` |
+| `WriteSlotPosts` | 已成功投出的 `WRITE_BATCH` 批数 | 表示写批预投成功次数 |
+| `WriteSlotCompletions` | 保留字段 | 当前实现不再单独累加，恒为 `0` |
 | `WriteAckFlushes` | 已成功执行的 `WRITE_ACK_BATCH` flush 次数 | 用于观测 ACK flush 频率 |
 | `WriteAckRanges` | 所有 `WRITE_ACK_BATCH` 累计提交过的 ACK range 数 | 是 range 数，不是系统写数 |
 | `WriteAckRangeFailures` | `WRITE_ACK_BATCH` 中被判定失败的 ACK range 累计数 | 包含 stale/cancelled/not found 等失败 |
@@ -705,17 +783,56 @@ typedef struct AK_DISK_OPS {
         void* out_buffer,
         UINT32* out_data_length);
 
+    void* (AK_CALL* acquire_write_slot_buffer)(
+        void* disk_ctx,
+        UINT32 capacity);
+
+    VOID (AK_CALL* release_write_slot_buffer)(
+        void* disk_ctx,
+        void* buffer,
+        UINT32 capacity);
+
     AK_STATUS(AK_CALL* stage_write)(
         void* disk_ctx,
         const AK_WRITE_OP* op,
+        void* slot_buffer,
+        UINT32 slot_capacity,
         const void* data_buffer,
-        UINT32 data_length);
+        UINT32 data_length,
+        void** out_replacement_buffer);
 
     VOID(AK_CALL* on_event)(
         void* disk_ctx,
         const AK_DISK_EVENT* event_record);
+
+    AK_STATUS(AK_CALL* read_source)(
+        void* disk_ctx,
+        const AK_READ_OP* op,
+        const void** out_source,
+        UINT32* out_data_length);
+
+    VOID(AK_CALL* release_read_sources)(
+        void* disk_ctx,
+        UINT32 lease_count);
+
+    AK_STATUS(AK_CALL* write_target)(
+        void* disk_ctx,
+        const AK_WRITE_OP* op,
+        void** out_target);
+
+    VOID(AK_CALL* release_write_targets)(
+        void* disk_ctx,
+        UINT32 target_count);
 } AK_DISK_OPS;
 ```
+
+九个回调按用途分三组：
+
+| 组 | 回调 | 是否必须 |
+| --- | --- | --- |
+| 拷贝路径 | `read_bytes`、`stage_write`、`on_event` | 必须 |
+| 写槽缓冲 | `acquire_write_slot_buffer`、`release_write_slot_buffer` | 必须；走暂存写时 `AppKernel` 会调用 |
+| 直通路径 | `read_source` + `release_read_sources`、`write_target` + `release_write_targets` | 可选；成对提供，`write_target` 与 `release_write_targets` 由建盘入口强制配对 |
 
 盘级事件记录：
 
@@ -737,16 +854,20 @@ typedef struct AK_DISK_EVENT {
 
 | 参数 | 出现位置 | 含义 | 备注 |
 | --- | --- | --- | --- |
-| `disk_ctx` | `read_bytes` / `stage_write` / `on_event` | 宿主自有介质对象指针 | 由 `AkCreateDisk` 原样透传 |
+| `disk_ctx` | 全部回调 | 宿主自有介质对象指针 | 由 `AkCreateDisk` 原样透传 |
 | `out_buffer` | `read_bytes` | 需要写入读结果的输出缓冲区 | 宿主负责填充 |
 | `out_data_length` | `read_bytes` | 需要回填的实际返回字节数 | 当前实现要求与请求长度匹配 |
-| `data_buffer` | `stage_write` | 当前 write fragment 数据载荷 | 长度由 `data_length` 指定 |
-| `data_length` | `stage_write` | 当前 write fragment 数据长度 | 应与 `AK_WRITE_OP.DataLength` 一致 |
-| `event_record` | `on_event` | 驱动主动上报的单盘事件 | 当前最小流程只保留结构和入口，不定义事件类型 |
+| `capacity` | `acquire_write_slot_buffer`、`release_write_slot_buffer` | 本次交接的缓冲容量 | 取自 `YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + Fragment.DataLength`，不是固定的 `WriteSlotBytes` |
+| `slot_buffer` | `stage_write` | `AppKernel` 交出的一块整槽缓冲（头 + 载荷） | 成功即归宿主所有，见 8.2 |
+| `slot_capacity` | `stage_write` | `slot_buffer` 的容量 | 与 `acquire_write_slot_buffer` 收到的 `capacity` 相同 |
+| `data_buffer` | `stage_write` | 当前 write fragment 数据载荷 | 一定落在 `slot_buffer` 内部 |
+| `data_length` | `stage_write` | 当前 write fragment 数据长度 | 与 `AK_WRITE_OP.DataLength` 相同 |
+| `out_replacement_buffer` | `stage_write` | 交回一块同容量替换缓冲 | `NULL` 表示宿主自行保留 |
+| `event_record` | `on_event` | 驱动主动上报的单盘事件 | 当前只保留结构和入口，不定义事件类型 |
 
-### 8.1 `read_bytes`
+### 8.1 读：`read_bytes` 与 `read_source`
 
-职责：
+`read_bytes` 职责：
 
 - 返回宿主当前“对系统可见”的读视图。
 
@@ -786,18 +907,42 @@ typedef struct AK_READ_OP {
 | `DataLength` | 本次请求要读取的字节数 | 宿主应按这个长度返回数据 |
 | `Flags` | 读请求标志位 | 当前保留，按 `0` 处理即可 |
 
-返回要求：
+`read_bytes` 返回要求：
 
 - 成功时返回 `AK_STATUS_SUCCESS`
 - 同时写出 `*out_data_length`
-- 当前实现要求返回的长度与本次请求匹配
+- 当前实现要求返回的长度与本次请求匹配，不匹配时这次读按失败结算
 
-### 8.2 `stage_write`
+`read_source` 是可选快路径，职责只有一条：告诉 `AppKernel` 这段数据已经在介质里，
+可以直接从媒体内存拷到 SRB。
 
-职责：
+```c
+AK_STATUS(AK_CALL* read_source)(
+    void* disk_ctx,
+    const AK_READ_OP* op,
+    const void** out_source,
+    UINT32* out_data_length);
+```
 
-- 只把本次 write fragment 写入宿主暂存层
-- 不直接改介质
+返回约定：
+
+| 返回值 | 含义 | `AppKernel` 的处理 |
+| --- | --- | --- |
+| `AK_STATUS_SUCCESS` | `*out_source` 指向 `DataLength` 字节可直读的媒体内存 | 把该地址写进 ack，微端口结算 ack 时从那里拷进 SRB，同时记一笔租约 |
+| `AK_STATUS_NOT_SUPPORTED` | 本次给不出地址：staging 覆盖了这段、媒体不暴露缓冲、或与直写冲突 | 回落到 `read_bytes` 拷贝 |
+| 其他状态 | 宿主侧错误 | 本次读按失败结算，不回落 |
+
+`release_read_sources(disk_ctx, lease_count)` 归还租约：
+
+- 每次成功的 `read_source` 记一笔租约。
+- `AppKernel` 在携带这些 ack 的 `READ_BATCH` 投递返回后调用一次，`lease_count` 是这批里直读的条数。
+- 租约存在期间，宿主必须保证这段媒体内存不被提交写覆盖，也不能被重新映射或释放。
+- 不能只实现 `read_source` 而不实现 `release_read_sources`；不实现时直接不要提供 `read_source`。
+
+读直通只对能稳定给出指针的介质有意义。`Media::source_ptr` 默认返回 `None`，只有背后是一段
+固定映射的介质（例如稠密内存盘）才返回真实地址；稀疏盘、文件盘、网络盘都走 `read_bytes` 拷贝。
+
+### 8.2 写：`stage_write` 与 `write_target`
 
 `AK_WRITE_OP`：
 
@@ -828,14 +973,61 @@ typedef struct AK_WRITE_OP {
 | `Lba` | 当前 fragment 的起始逻辑块地址 | 单位是逻辑块 |
 | `OffsetBytes` | 当前 fragment 相对磁盘起点的字节偏移 | 单位字节 |
 | `ByteOffsetInWrite` | 当前 fragment 在整笔系统写中的字节偏移 | 不是相对磁盘起点的偏移 |
-| `DataLength` | 当前 fragment 数据长度 | 应与 `stage_write` 的 `data_length` 一致 |
+| `DataLength` | 当前 fragment 数据长度 | 与 `stage_write` 的 `data_length` 一致 |
 | `Flags` | 写请求标志位 | 当前保留，按 `0` 处理即可 |
 
-宿主应按 `EventId` 归并这些 fragment，直到最终事件出来为止。
+`AppKernel` 对每个写 fragment 按固定顺序选一条路径：
 
-### 8.3 并发要求
+1. 宿主提供了 `write_target` 时先问它。返回 `AK_STATUS_SUCCESS` 且 `*out_target` 非空，
+   本次走直写：不调用 `stage_write`，载荷留在写批缓冲里，由微端口在结算 ack 时拷进媒体。
+2. 否则走暂存：`acquire_write_slot_buffer` 要一块缓冲，`AppKernel` 把整槽（头 + 载荷）
+   拷进去，再把 `data_buffer` 指向其中载荷位置调用 `stage_write`。
 
-这三个回调都可能与同盘其他回调并发交错。
+`stage_write` 的交接契约：
+
+- `slot_buffer` 在成功返回后归宿主所有，`AppKernel` 不再读写它。
+- 成功时同时交出 `*out_replacement_buffer`：一块容量相同、供下一笔写使用的缓冲。
+  它由 `AppKernel` 立即用 `release_write_slot_buffer` 还给宿主，池的进出正好抵消。
+- 返回非 `AK_STATUS_SUCCESS` 时 `slot_buffer` 仍归 `AppKernel`，由它调用 `release_write_slot_buffer` 归还。
+- `data_buffer` 一定落在 `slot_buffer` 内，宿主可以用 `(uintptr_t)data_buffer - (uintptr_t)slot_buffer`
+  算出载荷偏移，不必再拷贝一次。
+- `data_buffer` / `data_length` 描述的是这笔 fragment 的载荷，不含槽头。
+- 宿主是否把整槽直接当作暂存记录，由宿主自己决定；`AppKernel` 只要求 `data_length` 字节的载荷可读。
+
+`write_target(disk_ctx, op, out_target)` 的返回约定：
+
+| 返回值 | 含义 | `AppKernel` 的处理 |
+| --- | --- | --- |
+| `AK_STATUS_SUCCESS` 且 `*out_target` 非空 | 这段 fragment 可以直接写进媒体该地址 | 走直写，记一笔占用，ack 带上目标地址 |
+| `AK_STATUS_NOT_SUPPORTED` | 给不出可写地址：媒体不暴露、staged 记录覆盖该段、或与读租约冲突 | 回落到 `acquire_write_slot_buffer` + `stage_write` |
+| 其他状态 | 宿主侧错误 | 这笔 fragment 按失败结算，不回落 |
+
+`release_write_targets(disk_ctx, target_count)` 收回占用：
+
+- 每次成功的 `write_target` 占一笔，`target_count` 是本次要归还的条数。
+- 投递成功的写批在**批完成**时归还，即微端口已经拷完这批 ack 对应的载荷。
+- 投递不成功或盘在关闭中的批，在批上下文销毁时连同未投出的部分一起归还。
+- 占用存在期间，宿主不能让读租约覆盖同一段媒体内存。`BackendRust` 用
+  `media_readers` / `direct_writes` 两个计数互相退让实现这一点，可以作为参考。
+
+一笔系统写可以同时有直写 fragment 和暂存 fragment：能否走直写是按 fragment 判定的。
+
+### 8.3 `on_event`
+
+职责：
+
+- 接收驱动主动上报的单盘事件。
+
+固定要求：
+
+- 它是单盘级驱动主动上行面，不走 response，也不走 session notice。
+- `event slot` 骨架已经在 `AppKernel / KMDF / SCSI` 之间接通，这条回调只从这一条链路收事件。
+- 当前版本只保留事件结构和回调入口，不定义任何盘级事件类型，`Type` 恒为 `AkDiskEventReserved0`。
+- 宿主必须提供这条回调，即使只做日志。
+
+### 8.4 并发要求
+
+这九个回调都可能与同盘其他回调并发交错，也可能与 `release_*` 回调并发。
 
 宿主必须自己保证：
 
@@ -843,17 +1035,18 @@ typedef struct AK_WRITE_OP {
 - staged write 记录无误
 - overlay 读视图无误
 - LBA overlap 策略无误
+- 媒体指针在租约期间不被移动、重映射或释放
 - `on_event` 不和宿主自己的盘销毁/控制路径打架
 
 `AppKernel` 不帮你做这些策略层决策。
 
-### 8.4 回调内禁止事项
+### 8.5 回调内禁止事项
 
 为了避免把 `AppKernel` worker 自己卡死，宿主回调里不要做这些事：
 
-- 不要在 `read_bytes / stage_write / on_event` 里调用 `AkClose`
-- 不要在 `read_bytes / stage_write / on_event` 里调用 `AkRemoveDisk`
-- 不要在 `read_bytes / stage_write / on_event` 里调用 `AkDetachDisk`
+- 不要在任一回调里调用 `AkClose`
+- 不要在任一回调里调用 `AkRemoveDisk`
+- 不要在任一回调里调用 `AkDetachDisk`
 - 不要在回调里长时间等待宿主自己的全局控制锁
 - 不要把磁盘文件枚举、驱动安装、CLI 交互塞进回调
 
@@ -903,7 +1096,7 @@ typedef struct AK_RESPONSE {
 - `AkResponseDiskOnline`
   - 表示该盘 runtime 已启动，且 `CREATE_DISK` 已完成。
 - `AkResponseDiskRemoved`
-  - 表示该盘删除已完成。
+  - 表示该盘删除已完成；`Status` 是 `REMOVE_DISK` 的结果，可能带错误码。
 - `AkResponseWriteFinalCommitted`
   - 表示该 `EventId` 的全部 fragment 已被 `SCSI` 最终接受。
 - `AkResponseWriteFinalRejected`
@@ -958,19 +1151,27 @@ typedef struct AK_DISK_EVENT {
 
 ## 10. 写路径语义
 
-`AppKernel` 的写路径已经固定为 staging 模型：
+`AppKernel` 的写路径已经固定为两条，按 fragment 选择：
 
-1. `AppKernel` 收到 `POST_WRITE_SLOT`
-2. 调用宿主 `stage_write`
-3. 发送 `WRITE_ACK_BATCH`
-4. 等待 `SCSI` 最终裁决
-5. 通过最终事件通知宿主 `commit` 或 `discard`
+- 直写：宿主通过 `write_target` 给出媒体地址，载荷在微端口结算 ack 时直接拷进媒体。
+- 暂存：宿主通过 `stage_write` 收下载荷，等最终裁决后才落到介质。
+
+完整顺序：
+
+1. `AppKernel` 收到 `WRITE_BATCH` 里的写槽。
+2. 对该 fragment 调 `write_target`；成功就直接把目标地址放进 ack。
+3. 给不出地址时调 `stage_write`，把整槽交给宿主暂存。
+4. 发送 `WRITE_ACK_BATCH`。
+5. 等待 `SCSI` 最终裁决。
+6. 通过最终事件通知宿主 `commit` 或 `discard`。
 
 这意味着：
 
 - `stage_write` 成功，不代表系统写已经成立。
-- 只有 `AkResponseWriteFinalCommitted` 才允许落到介质。
+- 走暂存路径的 fragment，只有 `AkResponseWriteFinalCommitted` 才允许落到介质。
 - `AkResponseWriteFinalRejected` 到来前，宿主必须保留 staged 记录。
+- 走直写路径的 fragment 在 ack 结算时已经进媒体，`Rejected` 之后宿主没有可回退的暂存记录。
+  这条路径只管吞吐，不提供写失败回退。
 
 当前取消模型也固定为：
 
@@ -999,6 +1200,9 @@ typedef struct AK_DISK_EVENT {
 
 数据面线程的唯一归属已经固定在 `AppKernel` 内部。
 
+`BackendRust` 另外起了一个提交线程：`AkResponseWriteFinalCommitted` 到达后把 commit 交给它执行，
+避免 response 消费线程被介质写阻塞。这条线程属于宿主自己的选择，不是 SDK 要求。
+
 ## 12. 常用状态码
 
 当前公开的常用状态码如下：
@@ -1017,9 +1221,13 @@ typedef struct AK_DISK_EVENT {
 | `AK_STATUS_ALREADY_EXISTS` | `0xC0000035` | target 已存在 |
 | `AK_STATUS_CANCELLED` | `0xC0000120` | 请求被取消或 slot 收尾取消 |
 
+`AK_STATUS_NOT_SUPPORTED` 在 `read_source` / `write_target` 里是正常返回值，表示“这次走拷贝路径”，
+不是错误。
+
 ## 13. 最小接入示例
 
-下面给出一个简化宿主骨架，只表达接线关系，不表达业务实现。
+下面给出一个简化宿主骨架，只表达接线关系，不表达业务实现。示例只实现拷贝路径，
+直通路径在 8.1 / 8.2 里单独说明。
 
 ```c
 static AK_STATUS AK_CALL HostReadBytes(
@@ -1031,13 +1239,45 @@ static AK_STATUS AK_CALL HostReadBytes(
     return HostReadOverlay(disk_ctx, op, out_buffer, out_data_length);
 }
 
+static void* AK_CALL HostAcquireWriteSlotBuffer(
+    void* disk_ctx,
+    UINT32 capacity)
+{
+    return HostSlotBufferPoolAcquire(disk_ctx, capacity);
+}
+
+static void AK_CALL HostReleaseWriteSlotBuffer(
+    void* disk_ctx,
+    void* buffer,
+    UINT32 capacity)
+{
+    HostSlotBufferPoolRelease(disk_ctx, buffer, capacity);
+}
+
 static AK_STATUS AK_CALL HostStageWrite(
     void* disk_ctx,
     const AK_WRITE_OP* op,
+    void* slot_buffer,
+    UINT32 slot_capacity,
     const void* data_buffer,
-    UINT32 data_length)
+    UINT32 data_length,
+    void** out_replacement_buffer)
 {
-    return HostStageWriteFragment(disk_ctx, op, data_buffer, data_length);
+    return HostStageWriteFragment(
+        disk_ctx,
+        op,
+        slot_buffer,
+        slot_capacity,
+        data_buffer,
+        data_length,
+        out_replacement_buffer);
+}
+
+static void AK_CALL HostOnDiskEvent(
+    void* disk_ctx,
+    const AK_DISK_EVENT* event_record)
+{
+    HostLogDiskEvent(disk_ctx, event_record);
 }
 
 void RunHost(void)
@@ -1061,17 +1301,22 @@ void RunHost(void)
     StartEventThread(session);
 
     disk_ops.read_bytes = HostReadBytes;
+    disk_ops.acquire_write_slot_buffer = HostAcquireWriteSlotBuffer;
+    disk_ops.release_write_slot_buffer = HostReleaseWriteSlotBuffer;
     disk_ops.stage_write = HostStageWrite;
+    disk_ops.on_event = HostOnDiskEvent;
 
     disk_params.TargetId = 0;
     disk_params.SectorSize = 512;
     disk_params.DiskSizeBytes = 64ull * 1024ull * 1024ull;
     disk_params.QueueDepth = 96;
     disk_params.WriteSlotBytes = 1024u * 1024u;
-    disk_params.ReadWorkerCount = 12;
-    disk_params.WriteWorkerCount = 12;
+    disk_params.ReadSplitBytes = 0;
+    disk_params.ReadWorkerCount = 4;
+    disk_params.WriteWorkerCount = 4;
     disk_params.AckBatchMaxRanges = 96;
     disk_params.ReadOnly = 0;
+    disk_params.MediaSection = 0;
 
     if (AkCreateDisk(session, &disk_params, &disk_ops, host_disk_ctx, &disk) != AK_STATUS_SUCCESS) {
         AkClose(session);
@@ -1144,11 +1389,14 @@ for (;;) {
 - 是否先完成驱动安装/修复，再调用 `AkOpen`？
 - 是否只用一个线程直接消费 `AkWaitResponse / AkPollResponse`？
 - 是否实现了 overlay 读视图，而不是只读介质？
-- 是否把 write 先写到暂存层，而不是直接落到介质？
+- 是否提供了 `acquire_write_slot_buffer` / `release_write_slot_buffer`，并且容量按传入的 `capacity` 分配？
+- 是否把 write 先写到暂存层，而不是直接落到介质（除非自己开了 `write_target`）？
 - 是否只在 `AkResponseWriteFinalCommitted` 后提交到介质？
 - 是否在 `AkResponseWriteFinalRejected` 后丢弃 staged write？
+- 提供 `read_source` 时是否同时实现了 `release_read_sources`，并在租约期间不覆盖那段媒体内存？
+- 提供 `write_target` 时是否同时实现了 `release_write_targets`，并在占用期间拒绝同段读租约？
+- 填了 `MediaSection` 时，section 的生命周期是否覆盖整块盘？
 - 是否在 `AkSessionNoticeBroken` 时停止等待“补齐所有最终事件”？
 - 是否保证 `disk_ctx` 在 `AkRemoveDisk / AkClose` 返回前一直有效？
 - 是否避免在宿主回调里反向阻塞 `AppKernel` 控制 API？
 - 是否避免把系统设备路径枚举作为建盘成功判据？
-

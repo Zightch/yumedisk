@@ -4,16 +4,17 @@
 
 ## 1. 定位
 
-`BackendRust` 是 `windows/BackendCore/` 的 Rust 版重建实现。
+`BackendRust` 是 `AppKernel` 的 Rust 宿主库，以 `backend_rust` crate 交付。
 
 当前职责范围：
 
 - 负责：
   - `AppKernel` session 打开、关闭、状态查询
   - N 盘运行时持有
-  - staged write / commit / reject
+  - 写槽缓冲池、staged write / commit / reject
+  - 介质直通的租约计数（读地址、写目标地址）
   - 建盘、删盘、全删盘
-  - 日志、统计、调试快照
+  - 日志、统计、调试快照、诊断句柄
 - 不负责：
   - UI
   - 表单解析
@@ -31,13 +32,15 @@
 
 ## 2. 公开面
 
-当前 crate 根导出仅保留以下公开接口：
+当前 crate 根导出只有以下内容。
 
 ### 2.1 类型
 
 - `BackendContext`
+- `BackendDiagnosticHandle`
 - `BackendError`
 - `Media`
+- `SharedMemory`
 - `SessionConfig`
 - `DiskConfig`
 - `ManagedDiskResponse`
@@ -48,8 +51,12 @@
 - `ManagedDiskEventType`
 - `ManagedDiskSnapshot`
 - `BackendStatsSnapshot`
+- `BackendDiagnosticSnapshot`
+- `AkStatusCode`
 - `DebugSnapshot`
 - `ComponentVersionSnapshot`
+
+`SharedMemory` 只在 `target_os = "windows"` 下导出。
 
 ### 2.2 常量
 
@@ -66,6 +73,8 @@
 - `YUMEDISK_MIN_TARGET_ID`
 - `YUMEDISK_MAX_USABLE_TARGET_ID`
 - `YUMEDISK_MAX_TARGETS`
+
+`DEFAULT_READ_SPLIT_BYTES` 与 `DEFAULT_FRIENDLY_NAME` 在 `types` 模块内，不从 crate 根导出。
 
 ### 2.3 函数
 
@@ -90,13 +99,32 @@ pub trait Media: Send + Sync + 'static {
     fn size_bytes(&self) -> u64;
     fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError>;
     fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError>;
+
+    fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> { None }
+    fn target_ptr(&self, offset: u64, length: usize) -> Option<*mut u8> { None }
+    fn cache_busy(&self) -> bool { false }
+    fn shared_memory_handle(&self) -> Option<u64> { None }
 }
 ```
 
-- `BackendRust` 不会替宿主做介质范围扩容。
-- `read_locked` / `write_locked` 必须自行保证范围合法。
-- `Media` 必须线程安全，因为 `AppKernel` 会并发触发读写。
-- `write_locked()` 返回 `Ok(())` 表示介质实例已接受本次写入，并承担后续一致性责任。
+前三个方法是必须实现的，后四个都有默认实现。
+
+| 方法 | 语义 |
+| --- | --- |
+| `size_bytes` | 介质总容量。必须与 `DiskConfig.disk_size_bytes` 完全相等 |
+| `read_locked` | 按偏移读。`BackendRust` 不会替宿主做范围扩容 |
+| `write_locked` | 按偏移写。返回 `Ok(())` 表示介质已接受写入，并承担后续一致性责任 |
+| `source_ptr` | 读直通：返回可直读的媒体地址，调用方按租约读完后归还。`None` 表示只能拷贝 |
+| `target_ptr` | 写直通：返回可直接写入的媒体地址，微端口在结算 ack 时把载荷拷进去。`None` 表示只能 `stage_write` |
+| `cache_busy` | 该介质当前是否有未落盘的缓存。只用于快照展示 |
+| `shared_memory_handle` | 介质页所在 section 的句柄，用于建盘时把 section 交给微端口。`None` 表示该盘不能直通 |
+
+直通相关的固定约束：
+
+- `source_ptr` / `target_ptr` 返回的地址在整块盘生命周期内不能移动。实现不得在之后重映射或释放那段内存。
+- 返回 `Some` 之后的一次调用占一笔租约，直到 `BackendRust` 归还。租约期间不能有提交写覆盖同一段。
+- `source_ptr` 与 `target_ptr` 的冲突由 `BackendRust` 用两个计数互相退让处理；介质本身不需要再做这件事。
+- `shared_memory_handle` 返回非 `0` 时，section 的生命周期必须覆盖整块盘，删盘之后才能关闭。
 
 ## 4. `SessionConfig`
 
@@ -125,6 +153,7 @@ pub struct DiskConfig {
     pub disk_size_bytes: u64,
     pub queue_depth: u32,
     pub write_slot_bytes: u32,
+    pub read_split_bytes: u32,
     pub read_worker_count: u16,
     pub write_worker_count: u16,
     pub ack_batch_max_ranges: u32,
@@ -140,13 +169,23 @@ pub struct DiskConfig {
 | `disk_size_bytes` | `0` | `> 0` 且能整除 `sector_size` | 盘总大小 |
 | `queue_depth` | `96` | `> 0` | 队列深度 |
 | `write_slot_bytes` | `1048576` | `> 0` | 单写槽字节数 |
-| `read_worker_count` | `12` | `> 0` | 读 worker 数 |
-| `write_worker_count` | `12` | `> 0` | 写 worker 数 |
-| `ack_batch_max_ranges` | `96` | `> 0` | 单次 ack 最多 range 数 |
+| `read_split_bytes` | `0` | `0`，或 `>= sector_size` 且能整除 `sector_size` | 读 SRB 分片大小，`0` 表示不拆 |
+| `read_worker_count` | `4` | `> 0` | 读 worker 数 |
+| `write_worker_count` | `4` | `> 0` | 写 worker 数 |
+| `ack_batch_max_ranges` | `96` | `1..=128` | 单次 ack 最多 range 数 |
 | `read_only` | `false` | `true/false` | 是否系统级只读 |
 | `friendly_name` | `"Zightch YumeDisk"` | UTF-16 编码后最多 127 个 code unit | Windows 设备管理器/任务管理器使用的友好名称 |
 
 `disk_size_bytes` 必须和 `Media::size_bytes()` 完全相等。
+
+`read_split_bytes` 只影响大于该值的读 SRB：`4096` 会把 1 MiB 读拆成 256 个 4 KiB 读事件。
+4 KiB 及以下的负载不要设这个值。
+
+worker 数默认取 `4`：读侧受设备读并发上限约束，写侧受批往返成本约束，两者都在 4 上比 8 更快。
+每批槽数由 `AppKernel` 自己按起步值和 AIMD 决定，不靠 worker 数凑满批。
+
+`ack_batch_max_ranges` 的上限来自驱动侧 `YUMEDISK_WRITE_ACK_MAX_RANGES`（`128`），
+超过上限的批会被驱动整条拒绝，所以这里建盘前就拦掉。
 
 ## 6. `ManagedDiskSnapshot`
 
@@ -156,6 +195,7 @@ pub struct ManagedDiskSnapshot {
     pub disk_size_bytes: u64,
     pub sector_size: u32,
     pub read_only: bool,
+    pub cache_busy: bool,
     pub lifecycle_text: String,
     pub online: bool,
 }
@@ -167,14 +207,18 @@ pub struct ManagedDiskSnapshot {
 | `disk_size_bytes` | 盘总字节数 |
 | `sector_size` | 逻辑扇区大小 |
 | `read_only` | 是否只读 |
+| `cache_busy` | 该介质是否还有未落盘的缓存，取自 `Media::cache_busy()` |
 | `lifecycle_text` | `init/starting/running/removing/closing/closed/broken/unknown` |
 | `online` | 当前是否处于 `running` |
 
 快照不包含系统设备路径。宿主不应把系统盘可见性当成建盘成功判据。
 
+`cache_busy` 只在介质自己实现了这条能力时有意义。稠密内存盘的 I/O 由微端口直通完成，
+不经过介质，`cache_busy` 会一直是 `false`。
+
 ## 7. `BackendContext`
 
-`BackendContext` 是宿主的主入口对象。
+`BackendContext` 是宿主的主入口对象。它实现 `Drop`，析构时等价于调用 `close()`。
 
 | 方法 | 返回 | 说明 |
 | --- | --- | --- |
@@ -182,17 +226,19 @@ pub struct ManagedDiskSnapshot {
 | `set_session_config()` | `Result<(), BackendError>` | 仅在 `open()` 前有效 |
 | `session_config()` | `SessionConfig` | 取当前配置副本 |
 | `open()` | `bool` | 打开 session 并启动 response/notice 消费线程 |
-| `close()` | `()` | 关闭 session、消费线程和所有盘 |
+| `close()` | `()` | 关闭 session、消费线程、提交线程和所有盘 |
 | `query_session_state_text()` | `String` | 文本化 session 状态 |
-| `query_component_version_snapshot()` | `ComponentVersionSnapshot` | 查询 `AppKernel/KMDF/SCSI` 版本快照 |
-| `snapshot_log_lines()` | `Vec<String>` | 当前缓冲日志 |
+| `query_component_version_snapshot()` | `ComponentVersionSnapshot` | 查询 `AppKernel/KMDF/SCSI` 版本，已格式化为 `a.b.c.d` |
+| `append_log()` | `()` | 往宿主日志缓冲追加一行 |
+| `snapshot_log_lines()` | `Vec<String>` | 当前缓冲日志，最多 256 行 |
 | `poll_managed_disk_response()` | `Option<ManagedDiskResponse>` | 取一条盘级 response |
 | `poll_managed_disk_event()` | `Option<ManagedDiskEvent>` | 取一条盘级主动事件 |
 | `poll_managed_session_notice()` | `Option<ManagedSessionNotice>` | 取一条 session notice |
 | `snapshot_managed_disks()` | `Vec<ManagedDiskSnapshot>` | 当前所有管理盘 |
 | `query_backend_stats()` | `bool` | 查询统计，失败时写 `out_error_text` |
 | `query_debug_snapshot()` | `bool` | 查询 debug 快照 |
-| `find_first_free_target()` | `u32` | 找首个空闲 target |
+| `diagnostic_handle()` | `BackendDiagnosticHandle` | 取一个弱引用、非阻塞的诊断句柄 |
+| `find_first_free_target()` | `u32` | 找首个空闲 target，耗尽时返回 `255` |
 | `create_managed_disk()` | `bool` | 建盘 |
 | `try_create_managed_disk()` | `Result<u32, Box<dyn Media>>` | 建盘，失败时返还 media |
 | `notify_managed_disk_data_changed()` | `bool` | 对单盘同步下发 `data_changed` 通知 |
@@ -203,9 +249,11 @@ pub struct ManagedDiskSnapshot {
 
 ### 7.1 当前 `AppKernel` 事件接入约定
 
-- `BackendRust` 当前已经为每个盘向 `AppKernel` 提供非空 `AK_DISK_OPS.on_event` 回调。
-- 这条回调已经和 `AppKernel` 的 per-disk `event slot` 链接通，用来保证 `AppKernel -> BackendRust` 的盘级事件入口不分叉。
-- 当前已经走通的最小流程里，这条回调已经上浮为新的 `ManagedDiskEvent` 公开类型。
+- `BackendRust` 为每个盘向 `AppKernel` 提供全套 `AK_DISK_OPS`：读拷贝、写槽缓冲、暂存写、
+  读直通、写直通、盘级事件。
+- 盘级事件回调已经和 `AppKernel` 的 per-disk `event slot` 接通，用来保证
+  `AppKernel -> BackendRust` 的盘级事件入口不分叉。
+- 当前已走通的最小流程里，这条回调已经上浮为 `ManagedDiskEvent` 公开类型。
 - 当前宿主公开消费面固定为三条：
   - `ManagedDiskResponse`
   - `ManagedDiskEvent`
@@ -214,7 +262,8 @@ pub struct ManagedDiskSnapshot {
 固定要求：
 
 - 这是一条驱动主动上行事件，不走 response，也不走 session notice。
-- 当前已经走通的最小流程只保留 `ManagedDiskEvent` 结构和 `poll_managed_disk_event()` 入口，不定义任何盘级事件类型。
+- 当前已经走通的最小流程只保留 `ManagedDiskEvent` 结构和 `poll_managed_disk_event()` 入口，
+  不定义任何盘级事件类型。
 - 不要把 `ManagedDiskEvent` 当成当前版本业务语义去绑定自动清理动作。
 
 ### 7.2 `notify_managed_disk_data_changed()`
@@ -258,7 +307,63 @@ pub fn notify_managed_disk_data_changed(
 - 这条调用也不会修改 `BackendRust` 内部 staged write、共享组关系或额外事件队列。
 - 是否需要把一次写入 fanout 到其他盘，由更上层宿主自己决定。
 
-## 8. 推荐调用流程
+## 8. 诊断快照
+
+`BackendContext::diagnostic_handle()` 返回 `BackendDiagnosticHandle`，供 `yddr` 的宿主快照提供方
+从别的线程查询，例如 `windows/yddr/product`。
+
+固定语义：
+
+- 句柄只持 `Weak`，不会让 `BackendContext`、session 或盘 runtime 活下来。
+- `BackendDiagnosticHandle::try_snapshot()` 不阻塞：每一步都用 `try_lock`，抢不到锁就把对应的
+  `*_available` 位置 `false`，其他字段保持 `0`。
+- `BackendContext` 已经析构时返回默认快照（全部 `false` / `0`）。
+- 快照只放计数、状态码和可用位，不放盘标识、路径、载荷等用户数据。
+
+`BackendDiagnosticSnapshot` 的主要字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `captured_micros` | 快照采集时刻，微秒 |
+| `session_available` / `session_open` / `session_state` / `session_id` | session 状态 |
+| `heartbeat_running` / `transport_ready` / `session_last_error` | session 运行位与最近错误 |
+| `open_state_available` / `open_succeeded` / `open_status` / `open_win32_error` | 最近一次 `open()` 的结果 |
+| `stop_requested` | 是否已请求停止 |
+| `response_queue_available` / `response_queue_depth` | response 队列 |
+| `event_queue_available` / `event_queue_depth` | 盘级事件队列 |
+| `session_notice_queue_available` / `session_notice_queue_depth` | session notice 队列 |
+| `disk_map_available` / `disk_map_count` | 盘表规模 |
+| `disk_runtime_available_count` / `disk_runtime_unavailable_count` / `disk_running_count` | 盘 runtime 状态分布 |
+| `appkernel_stats_available` 加七个 `u64` 计数 | `AK_SESSION_STATS` 的原值 |
+
+把 `*_available` 的 `false` 当成“这次没取到”，不要当成 `0`。
+
+## 9. 共享内存
+
+`SharedMemory` 封装一块 pagefile-backed section，并把它映射在固定地址：
+
+```rust
+SharedMemory::new(size_bytes) -> io::Result<SharedMemory>
+len() -> usize
+is_empty() -> bool
+as_ptr() -> *mut u8
+handle() -> u64
+```
+
+用途：
+
+- 稠密内存盘用它承载整盘数据。
+- `handle()` 的返回值填进 `Media::shared_memory_handle()`，最终进 `AK_DISK_PARAMS.MediaSection`，
+  由微端口映射同一批页，读写不再经过用户态。
+
+约束：
+
+- 映射地址在整个对象生命周期内不变，`as_ptr()` 可以直接交给 `source_ptr` / `target_ptr`。
+- 容量必须是 `> 0` 且能放进 `usize`，否则返回 `InvalidInput`。
+- `Drop` 负责解除映射并关闭句柄；盘还在用的时候不能提前 drop。
+- 稠密盘的物理页从建盘起常驻，创建 2 GiB 稠密盘就会一直占用 2 GiB 提交。
+
+## 10. 推荐调用流程
 
 1. 创建 `BackendContext`
 2. 可选：`set_session_config()`
@@ -273,9 +378,9 @@ pub fn notify_managed_disk_data_changed(
 11. `remove_managed_disk()` 或 `remove_all_managed_disks()`
 12. `close()`
 
-## 9. 错误模型
+## 11. 错误模型
 
-`BackendError` 当前为一组错误码文本。
+`BackendError` 当前为一组错误码文本，`as_code()` 给出同名字符串。
 
 | 枚举 | `as_code()` | 说明 |
 | --- | --- | --- |
@@ -287,9 +392,10 @@ pub fn notify_managed_disk_data_changed(
 | `InvalidDiskSizeBytes` | `invalid-disk-size-bytes` | 盘大小非法 |
 | `InvalidQueueDepth` | `invalid-queue-depth` | 队列深度非法 |
 | `InvalidWriteSlotBytes` | `invalid-write-slot-bytes` | 写槽大小非法 |
+| `InvalidReadSplitBytes` | `invalid-read-split-bytes` | 读分片大小非法 |
 | `InvalidReadWorkerCount` | `invalid-read-worker-count` | 读 worker 数非法 |
 | `InvalidWriteWorkerCount` | `invalid-write-worker-count` | 写 worker 数非法 |
-| `InvalidAckBatchMaxRanges` | `invalid-ack-batch-max-ranges` | ack range 数非法 |
+| `InvalidAckBatchMaxRanges` | `invalid-ack-batch-max-ranges` | ack range 数非法或超过 `128` |
 | `InvalidMediaInstance` | `invalid-media-instance` | 介质实例为空 |
 | `MediaSizeMismatch` | `media-size-mismatch` | 介质大小不匹配 |
 | `SessionNotOpen` | `session-not-open` | session 未打开 |
@@ -298,12 +404,18 @@ pub fn notify_managed_disk_data_changed(
 | `NoFreeTarget` | `no-free-target` | 无空闲 target |
 | `InvalidParameter` | `invalid-parameter` | 一般参数非法 |
 
-## 10. 常见接入坑
+`AppKernel` 侧返回的状态码不包装成 `BackendError`，而是以十六进制文本写进
+`out_error_text`（例如 `0xC00000BB`）。
+
+## 12. 常见接入坑
 
 - `size_bytes()` 和 `DiskConfig.disk_size_bytes` 不一致会直接建盘失败。
 - `target_id == 255` 只在当前 `BackendContext` 内自动找空位，不扫描系统全局。
 - `read_only = true` 是对上层系统暴露的只读盘，不只是 UI 标记。
 - 建盘成功不代表宿主需要等待系统设备路径；当前 SDK 不提供这类路径。
 - 如果宿主直接校验内存介质，应允许 staged write 到最终 commit 之间存在短暂窗口。
+- 走 `write_target` 直写的 fragment 在 ack 结算时已经进媒体，`WriteFinalRejected` 之后没有暂存记录可回退。
+- 稠密内存盘启动直通后，该盘的 I/O 统计与 `cache_busy` 接近 0，不是丢数。
 - `notify_managed_disk_data_changed()` 只接单盘目标，不提供共享组或 sibling 批量语义。
 - 当前版本没有定义盘级主动事件；若后续补事件语义，再按实现文档决定宿主如何被动处理。
+- 诊断句柄的 `*_available == false` 表示这次没抢到锁，不是零值。

@@ -66,6 +66,8 @@
 | `RightIoErrorKind` | enum | 右侧 I/O 错误分类 |
 | `AtIo` | trait | 右侧块 I/O 抽象 |
 | `CacheActivitySnapshot` | struct | 轻量活动快照 |
+| `CacheDiagnosticHandle` | struct | 弱引用、非阻塞的诊断句柄 |
+| `CacheDiagnosticSnapshot` | struct | 诊断快照 |
 
 测试 / 观测公开面只在以下条件下暴露：
 
@@ -106,6 +108,7 @@ pub trait AtIo: Send + Sync {
 | `read_locked(offset, buffer)` | `Result<(), CacheError>` | 前台读接口 |
 | `write_locked(offset, data)` | `Result<(), CacheError>` | 前台写接口 |
 | `activity_snapshot()` | `CacheActivitySnapshot` | 返回轻量活动快照 |
+| `diagnostic_handle()` | `CacheDiagnosticHandle` | 取一个弱引用、非阻塞的诊断句柄 |
 | `wait_for_quiesce(timeout)` | `Result<(), CacheError>` | 等待自然静稳 |
 | `flush_and_wait(timeout)` | `Result<(), CacheError>` | 触发 flush 并等待静稳 |
 
@@ -120,6 +123,8 @@ pub trait AtIo: Send + Sync {
 | `temp_io_stats_snapshot()` | 取 temp I/O 统计 |
 | `wait_stats_snapshot()` | 取等待统计 |
 | `temp_concurrency_snapshot()` | 取 temp 并发统计 |
+| `heavy_io_stats_snapshot()` | 取同步重 I/O 与 gate 统计 |
+| `reset_heavy_io_stats()` | 清零同步重 I/O 统计 |
 | `reset_temp_concurrency()` | 清零 temp 并发统计 |
 
 ### 3.3 `CacheActivitySnapshot`
@@ -144,6 +149,31 @@ pub struct CacheActivitySnapshot {
   - 当前 active temp 操作数，包括 `SnapshotWrite / Flush / Delete`
 - `pre_write_count`
   - 当前 `pre_write` 元素数
+
+### 3.4 `CacheDiagnosticHandle` / `CacheDiagnosticSnapshot`
+
+`Cache::diagnostic_handle()` 返回一个只持 `Weak` 的句柄，供外部诊断线程查询，
+`windows/rust-cli` 与 `tauri-client` 的网络盘都这样接。
+
+`CacheDiagnosticHandle::try_snapshot()` 不阻塞：每一步都用 `try_lock`，抢不到就把对应的
+`*_available` 位置 `false`；cache 已经析构时返回默认快照。
+
+| 字段 | 说明 |
+| --- | --- |
+| `cache_alive` | 句柄还指着一个活着的 cache |
+| `state_available` | 本次取到了运行时状态 |
+| `dirty_block_count` / `active_temp_op_count` / `pre_write_count` | 与 `CacheActivitySnapshot` 同义 |
+| `temp_live_count` | 当前 `Alive temp` 数 |
+| `temp_flush_in_flight_count` | 当前处理中的 temp flush 数 |
+| `foreground_dirty_eviction_waiters` | 正在等 dirty 淘汰的前台请求数 |
+| `force_flush_requested` / `stop_requested` | 强制 flush 请求位与停止位 |
+| `job_queues_available` | 本次取到了队列深度 |
+| `exec_queue_depth` / `send_queue_depth` | exec / send 队列深度 |
+| `oldest_exec_job_age_micros` / `oldest_send_job_age_micros` | 最老排队任务的等待时长 |
+| `heavy_io_available` | 本次取到了重 I/O 计数 |
+| `heavy_io_global_in_flight` / `heavy_io_temp_local_in_flight` / `heavy_io_right_in_flight` | 三类重 I/O 预算的在处理数 |
+
+`*_available == false` 表示这次没抢到锁，不要当成 `0`。
 
 ## 4. 参数表
 
@@ -249,14 +279,20 @@ pub struct CacheConfig {
 
 | 错误 | 说明 |
 | --- | --- |
-| `InvalidConfig` | 配置非法 |
-| `InvalidRange` | 请求区间非法 |
+| `InvalidConfig` | 配置非法，携带原因文本 |
+| `InvalidRange` | 请求区间非法，携带 `offset` 与 `length` |
+| `BufferTooSmall` | 目标缓冲区放不下本次块数据，携带 `context`、期望值与实际值 |
 | `ArithmeticOverflow` | 区间或块计算溢出 |
-| `TempIo` | temp I/O 出错 |
-| `RightIo` | 右侧 `AtIo` 出错 |
+| `InvalidBlockDataLength` | resident 块数据长度与块大小不一致 |
+| `InvalidValidLength` | `valid_len` 超出块大小 |
+| `MisalignedRightIo` | 右侧 I/O 未按块对齐 |
+| `TempIo` | temp I/O 出错，携带 `operation`、`path`、`ErrorKind` |
+| `RightIo` | 右侧 `AtIo` 出错，携带 `operation`、`RightIoErrorKind`、`detail` |
+| `ResidentBlockAlreadyExists` | 同一个块被重复挂进 resident |
 | `TimedOut` | `flush/quiesce` 超时 |
 | `Stopped` | cache 正在停止 |
 | `InvariantViolation` | 内部状态不变量被破坏 |
+| `NotImplemented` | 当前实现未提供该能力 |
 
 ## 6. 核心逻辑
 
@@ -277,10 +313,14 @@ pub struct CacheConfig {
 - `touched/mod.rs`
 - `cache/execution.rs`
 - `cache/heavy_io_gate.rs`
+- `cache/lifecycle.rs`
+- `cache/right_io.rs`
+- `cache/diagnostics.rs`
 - `cache/state/actions.rs`
 - `cache/state/temp_catalog.rs`
 - `cache/state/waiters.rs`
 - `resident/mod.rs`
+- `resident/list.rs`
 - `pre_write/entry.rs`
 - `pre_write/catalog.rs`
 - `pre_write/ranges.rs`
@@ -289,6 +329,9 @@ pub struct CacheConfig {
 - `cache/orchestration/jobs.rs`
 - `cache/orchestration/worker.rs`
 - `cache/orchestration/transitions.rs`
+- `temp/backend.rs`
+- `temp/file.rs`
+- `temp/memory.rs`
 
 其中：
 
@@ -296,6 +339,9 @@ pub struct CacheConfig {
 - `jobs` 只负责 exec/send 队列
 - `execution` 是唯一同步重 I/O 落点
 - `transitions` 是跨 resident / pre_write / temp catalog / waiter 状态迁移的统一提交口
+- `lifecycle.rs` 只放 `wait_for_quiesce` / `flush_and_wait` 与 `Drop`
+- `right_io.rs` 只放实际 I/O 调用：块拷贝、右侧整块读写、temp 读写删，以及它们与 `HeavyIoGate` 的配合
+- `diagnostics.rs` 只放诊断句柄与快照采集
 
 对应组件文档：
 
@@ -380,9 +426,10 @@ pub struct CacheConfig {
 当前后台运行时固定拆成三类角色：
 
 1. `scheduler worker`
-   - 只做动作选择和派发
+   - 只做动作选择和派发，固定 1 个
 2. `executor workers`
    - 处理 snapshot temp write、`pre_write` drain / 物化、temp install、remote load、retired temp delete
+   - 数量固定为 `DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM`（`4`），不随配置变化
 3. `send workers`
    - 只处理 `Alive temp -> right.write_at`
    - 数量直接取 `temp_io_parallelism`
@@ -441,13 +488,13 @@ pub struct CacheConfig {
 
 | 分类 | 项 |
 | --- | --- |
-| 测试 I/O | `MemoryAtIo`、`FileBackedAtIo`、`IoLogEntry`、`IoOperation`、`IoTimings` |
-| 故障注入 | `IoFailureController`、`TempFailureController`、`TempFaultOperation` |
-| Hook | `HookPoint`、`ManualGateController`、`TestHooks` |
-| 快照 | `CacheSnapshot`、`ResidentSnapshot`、`PreWriteSnapshot`、`SpilledDirtySnapshot` |
+| 测试 I/O | `TestAtIo`、`MemoryAtIo`、`FileBackedAtIo`、`IoLogEntry`、`IoOperation`、`IoTimings` |
+| 故障注入 | `FailureRuleId`、`IoFailureController`、`TempFailureController`、`TempFaultOperation` |
+| Hook | `HookPoint`、`GateHook`、`StateDumpHook`、`ManualGateController`、`TestHooks` |
+| 快照 | `CacheSnapshot`、`ResidentSnapshot`、`ResidentBlockSnapshot`、`PreWriteSnapshot`、`SpilledDirtySnapshot`、`ActiveTempOpSnapshot` |
 | 等待辅助 | `wait_until()`、`wait_for_quiesce()`、`QuiesceTimeout` |
-| 性能统计 | `PerfScope`、`PerfReport`、`WaitKind`、`WaitStatsSnapshot` |
-| 不变量/压测 | `assert_runtime_invariants()`、`assert_quiesced_invariants()`、`ReferenceModel`、`DeterministicRng` |
+| 性能统计 | `PerfScope`、`PerfReport`、`WaitKind`、`WaitStatsSnapshot`、`TempIoStats`、`TempConcurrencySnapshot`、`HeavyIoStatsSnapshot`、`HeavyIoGateStatsSnapshot` |
+| 不变量/压测 | `assert_runtime_invariants()`、`assert_quiesced_invariants()`、`assert_snapshot_invariants()`、`assert_temp_artifacts_cleared()`、`collect_temp_artifacts()`、`ReferenceModel`、`DeterministicRng` |
 | 临时目录 | `TestTempDir` |
 
 ### 8.2 Hook 点
