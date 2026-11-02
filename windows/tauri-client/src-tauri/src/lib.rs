@@ -133,7 +133,12 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
                 .backend
                 .snapshot_managed_disks()
                 .into_iter()
-                .map(|snapshot| (snapshot.target_id, snapshot.cache_busy))
+                .map(|snapshot| {
+                    (
+                        snapshot.target_id,
+                        crate::backend::disk_service::is_write_busy(&snapshot),
+                    )
+                })
                 .collect::<BTreeMap<_, _>>();
             let cache_busy_changed = current_cache_busy_by_target != previous_cache_busy_by_target;
             previous_cache_busy_by_target = current_cache_busy_by_target;

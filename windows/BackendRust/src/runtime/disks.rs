@@ -68,6 +68,11 @@ impl BackendContext {
         disk_runtime: &Arc<RwLock<DiskRuntime>>,
     ) -> types::ManagedDiskSnapshot {
         let runtime = disk_runtime.read().expect("disk runtime poisoned");
+        let pending_write_fragments = *runtime
+            .backlog
+            .pending
+            .lock()
+            .expect("staging backlog poisoned");
         let mut snapshot = types::ManagedDiskSnapshot {
             target_id: runtime.metadata.target_id,
             disk_size_bytes: runtime.metadata.disk_size_bytes,
@@ -78,6 +83,10 @@ impl BackendContext {
                 .instance
                 .as_ref()
                 .is_some_and(|media| media.cache_busy()),
+            pending_write_fragments: u32::try_from(pending_write_fragments).unwrap_or(u32::MAX),
+            last_write_activity_ms: runtime
+                .last_write_activity_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
             lifecycle_text: String::from("unknown"),
             online: false,
         };

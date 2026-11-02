@@ -128,7 +128,14 @@ pub struct ManagedDiskSnapshot {
     pub disk_size_bytes: u64,
     pub sector_size: u32,
     pub read_only: bool,
+    /// The media's own cache still holds data for this disk.
     pub cache_busy: bool,
+    /// Write fragments staged in the backend that the commit thread has not
+    /// copied into the media yet. Ejecting with a non-zero count drops them.
+    pub pending_write_fragments: u32,
+    /// Unix milliseconds of the last accepted write fragment, zero if the disk
+    /// has not taken a write since it was created.
+    pub last_write_activity_ms: u64,
     pub lifecycle_text: String,
     pub online: bool,
 }

@@ -13,9 +13,11 @@ use super::CreateFileFormat;
 use super::CreateNewFileDiskRequest;
 use super::RequestedMemoryMediaKind;
 use super::UpdateDiskRequest;
+use super::create::resolve_memory_kind;
 use super::create_file_disk;
 use super::create_new_file_disk;
-use super::create::resolve_memory_kind;
+use super::has_unflushed_writes;
+use super::is_write_busy;
 use super::query::map_home_disk_list_item_snapshot;
 use super::update_disk;
 use crate::state::disk_runtime::DiskMediaConfig;
@@ -87,6 +89,8 @@ fn home_disk_list_snapshot_uses_managed_cache_busy_for_mounted_network_disk() {
             sector_size: 512,
             read_only: false,
             cache_busy: true,
+            pending_write_fragments: 0,
+            last_write_activity_ms: 0,
             lifecycle_text: "running".to_string(),
             online: true,
         },
@@ -99,6 +103,56 @@ fn home_disk_list_snapshot_uses_managed_cache_busy_for_mounted_network_disk() {
     assert!(item.online);
     assert_eq!(item.lifecycle_text, "running");
     assert!(matches!(item.media, DiskMediaConfig::Network { .. }));
+}
+
+fn write_activity_snapshot(
+    cache_busy: bool,
+    pending_write_fragments: u32,
+    last_write_activity_ms: u64,
+) -> ManagedDiskSnapshot {
+    ManagedDiskSnapshot {
+        target_id: 7,
+        disk_size_bytes: 4096,
+        sector_size: 512,
+        read_only: false,
+        cache_busy,
+        pending_write_fragments,
+        last_write_activity_ms,
+        lifecycle_text: "running".to_string(),
+        online: true,
+    }
+}
+
+#[test]
+fn write_activity_treats_staged_fragments_as_unflushed() {
+    let snapshot = write_activity_snapshot(false, 1, 0);
+
+    assert!(has_unflushed_writes(&snapshot));
+    assert!(is_write_busy(&snapshot));
+}
+
+#[test]
+fn write_activity_holds_the_badge_after_the_last_write() {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64;
+    let snapshot = write_activity_snapshot(false, 0, now_ms);
+
+    assert!(!has_unflushed_writes(&snapshot));
+    assert!(is_write_busy(&snapshot));
+}
+
+#[test]
+fn write_activity_goes_idle_after_the_hold_window() {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64;
+    let snapshot = write_activity_snapshot(false, 0, now_ms.saturating_sub(60_000));
+
+    assert!(!has_unflushed_writes(&snapshot));
+    assert!(!is_write_busy(&snapshot));
 }
 
 #[test]

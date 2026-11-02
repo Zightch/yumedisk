@@ -241,6 +241,12 @@ yumedisk://network?action=retry-invalid-network-disks
 `NetworkMedia` 转发实际容量范围内的 `ReadAt`/`WriteAt`。`DiskSession` 按协议上限拆片，缓存路径继续使用
 现有 cache 的尾块、flush 和 cache busy 语义。网络重连不改变这些数据语义。
 
+磁盘卡片的 `缓存中` 不等于单次 `Media::cache_busy()` 采样：稳定传输时缓存按链路速度持续刷出，
+脏块只在提交间隙短暂存在，而提交线程又会在这段时间把介质实例借出，采样经常读不到忙态。
+客户端用 `ManagedDiskSnapshot` 的 `cache_busy`、`pending_write_fragments` 和
+`last_write_activity_ms` 合成“仍在写入”状态，最后一次写入后保持 2 秒；拔出检查只看
+`cache_busy || pending_write_fragments > 0`，不带这 2 秒保持窗口。
+
 业务 transport 由单个 `yumedisk-network-io` owner 独占非阻塞 socket 与 TLS 状态，使用 `mio` readiness 同时
 推进读写。发送入队通过 waker 唤醒 owner，不允许先清空发送队列再读 socket。
 

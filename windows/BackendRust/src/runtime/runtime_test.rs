@@ -181,6 +181,28 @@ fn snapshot_managed_disks_reports_media_cache_busy() {
 }
 
 #[test]
+fn snapshot_managed_disks_reports_staged_writes_and_last_activity() {
+    let context = BackendContext::new();
+    let runtime = insert_test_runtime(&context, 7, 0);
+    {
+        let guard = runtime.read().expect("disk runtime poisoned");
+        *guard
+            .backlog
+            .pending
+            .lock()
+            .expect("staging backlog poisoned") = 3;
+        guard
+            .last_write_activity_ms
+            .store(1_700_000_000_000, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    let snapshots = context.snapshot_managed_disks();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].pending_write_fragments, 3);
+    assert_eq!(snapshots[0].last_write_activity_ms, 1_700_000_000_000);
+}
+
+#[test]
 fn notify_data_changed_requires_open_session() {
     let context = BackendContext::new();
     let mut error = String::new();

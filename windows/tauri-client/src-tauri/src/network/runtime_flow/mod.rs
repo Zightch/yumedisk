@@ -172,7 +172,7 @@ pub fn eject_network_disk(
         .snapshot_managed_disks()
         .into_iter()
         .find(|snapshot| snapshot.target_id == target_id)
-        .is_some_and(|snapshot| snapshot.cache_busy);
+        .is_some_and(|snapshot| crate::backend::disk_service::has_unflushed_writes(&snapshot));
     if should_block_eject_for_cache(cache_busy, allow_cache_busy) {
         return Err(ApiError::new(
             "disk-cache-busy",

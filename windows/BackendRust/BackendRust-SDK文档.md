@@ -196,6 +196,8 @@ pub struct ManagedDiskSnapshot {
     pub sector_size: u32,
     pub read_only: bool,
     pub cache_busy: bool,
+    pub pending_write_fragments: u32,
+    pub last_write_activity_ms: u64,
     pub lifecycle_text: String,
     pub online: bool,
 }
@@ -208,6 +210,8 @@ pub struct ManagedDiskSnapshot {
 | `sector_size` | 逻辑扇区大小 |
 | `read_only` | 是否只读 |
 | `cache_busy` | 该介质是否还有未落盘的缓存，取自 `Media::cache_busy()` |
+| `pending_write_fragments` | 已进入 staging、提交线程还没拷进介质的写片段数；非零时拔出会丢这些写 |
+| `last_write_activity_ms` | 最近一次接受写片段的 Unix 毫秒；建盘后从未写过为 `0` |
 | `lifecycle_text` | `init/starting/running/removing/closing/closed/broken/unknown` |
 | `online` | 当前是否处于 `running` |
 
@@ -215,6 +219,11 @@ pub struct ManagedDiskSnapshot {
 
 `cache_busy` 只在介质自己实现了这条能力时有意义。稠密内存盘的 I/O 由微端口直通完成，
 不经过介质，`cache_busy` 会一直是 `false`。
+
+`cache_busy` 只能说明介质缓存里此刻还有脏数据。提交线程会在一笔提交期间把介质实例
+从 runtime 借出，这段时间快照读到的 `cache_busy` 是 `false`；同时缓存按链路速度持续刷出，
+所以稳定传输时脏块只在采样间隙短暂存在。宿主需要“仍在写入”这种连续状态时，用
+`pending_write_fragments` 和 `last_write_activity_ms` 一起判断，不要只轮询 `cache_busy`。
 
 ## 7. `BackendContext`
 

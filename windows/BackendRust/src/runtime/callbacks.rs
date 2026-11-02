@@ -191,6 +191,9 @@ pub(super) unsafe extern "C" fn host_stage_write(
                 .pending
                 .lock()
                 .expect("staging backlog poisoned") += 1;
+            runtime_guard
+                .last_write_activity_ms
+                .store(super::unix_time_ms(), Ordering::Relaxed);
             appkernel::AK_STATUS_SUCCESS
         }
         Err((status, slot)) => {
