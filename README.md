@@ -66,6 +66,7 @@ Windows 侧
 | `windows/YumeDiskSCSI` | C（Storport） | 向 Windows 存储栈暴露系统磁盘 |
 | `windows/yddr` | Rust + WinAPI DLL | 诊断框架：incident、调用栈采集、会话快照 |
 | `windows/setup`、`windows/devtidy` | PowerShell、C++ | 驱动包组装、安装包与设备管理工具 |
+| `compact` | Rust + Go | 数据面压缩 codec、策略与点对点基准座子 |
 | `server` | Go | `cmd/gateway`、`cmd/storer`、认证、路由与转发 |
 | `mkfs`、`imgfmt` | C | 离线镜像格式化、镜像格式 `file` 层 |
 | `docs` | Markdown | 项目文档，入口为 [`docs/README.md`](docs/README.md) |
@@ -159,6 +160,10 @@ cargo test
 
 # 服务端
 cd server && go test ./...
+
+# 压缩模块（在仓库根目录分别执行）
+(cd compact/rust && cargo test --features bench)
+(cd compact/go && go test ./...)
 
 # mkfs / imgfmt
 cmake -S mkfs -B build/mkfs && cmake --build build/mkfs

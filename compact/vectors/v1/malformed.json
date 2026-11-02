@@ -1,0 +1,96 @@
+{
+  "cases": [
+    {
+      "body_b64": "AQID",
+      "code": 0,
+      "error": "invalid_expected_length",
+      "expected_len": 0,
+      "name": "expected-zero"
+    },
+    {
+      "body_b64": "AA==",
+      "code": 200,
+      "error": "unknown_codec",
+      "expected_len": 16,
+      "name": "unknown-code"
+    },
+    {
+      "body_b64": "AQIDBA==",
+      "code": 0,
+      "error": "length_mismatch",
+      "expected_len": 8,
+      "name": "raw-length-mismatch"
+    },
+    {
+      "body_b64": "AQI=",
+      "code": 255,
+      "error": "truncated_body",
+      "expected_len": 8,
+      "name": "solid-body-two-bytes"
+    },
+    {
+      "body_b64": "KLUv/Q==",
+      "code": 2,
+      "error": "decompress_failed",
+      "expected_len": 16,
+      "name": "zstd-truncated"
+    },
+    {
+      "body_b64": "KLUv/WAAD+0GAALIGRtwtdUBANrIIv/TYr/oOgHAo91wS7Y0qNz/7+KHKmP/WkqlhNA5mYjG1naTBEGOQ5Wx/163utON7nPnjQ8UFMMBPH3OXK08xmENxgE23rrWFPOUkOguZtlFec4M7MIuEgUoCSOh0hk5IOB1mgM4xdAzlBkqhp6hzFAx6BnKDBVDz1BmqBh6BmWGiqFnKDNUDD1DmaEtHpkrhCj0DGWGikHPUGaoGHqGMkPF0DOUWVQMPUOZIVTsgl6hzKKtUGEoFsoMbYUKQ7FQZtFWqDAUC2WGtoKoaDMyZ6AMAA==",
+      "code": 2,
+      "error": "trailing_bytes",
+      "expected_len": 4096,
+      "name": "zstd-trailing"
+    },
+    {
+      "body_b64": "AQAQ",
+      "code": 4,
+      "error": "truncated_body",
+      "expected_len": 4096,
+      "name": "chunked-short-header"
+    },
+    {
+      "body_b64": "CQAQAQA=",
+      "code": 4,
+      "error": "unsupported_chunked_version",
+      "expected_len": 4096,
+      "name": "chunked-version"
+    },
+    {
+      "body_b64": "AdIEAQA=",
+      "code": 4,
+      "error": "invalid_chunk_size",
+      "expected_len": 4096,
+      "name": "chunked-size"
+    },
+    {
+      "body_b64": "AQAQAgA=",
+      "code": 4,
+      "error": "invalid_chunk_count",
+      "expected_len": 4096,
+      "name": "chunked-count"
+    },
+    {
+      "body_b64": "AQAQAQDhAICt1jEOgkAQRuHeU3ABkv0HWBYTbmFlYxbYbTSSwJp4fCm8gOZNppxMvvKZM1/L1dZeZGfnjr1We1m3tFVbisstlmrNeU9ldG/3neqRnmNjvQ/HaSyvfVzvJ/v1U6A+CTMJMxlmMszUYKYGM7WYqcVMHWbqMJPHTB4z9Zipx0wBMwXMNGCmATNFzBQx04SZJsw0Y6YZMy2YacFMCTMlzJQxU6ZMwvpJWD8J6ydh/SSsn4T1k7B+EtZPwvpJWD8J6ydh/SSsn4T1k7B+EtZPwvpJWD8J6ydh/SSsn4T1k/7ppw8=",
+      "code": 4,
+      "error": "invalid_chunk_flags",
+      "expected_len": 4096,
+      "name": "chunked-flags"
+    },
+    {
+      "body_b64": "AQAQAQDhAACt1jEOgkAQRuHeU3ABkv0HWBYTbmFlYxbYbTSSwJp4fCm8gOZNppxMvvKZM1/L1dZeZGfnjr1We1m3tFVbisstlmrNeU9ldG/3neqRnmNjvQ/HaSyvfVzvJ/v1U6A+CTMJMxlmMszUYKYGM7WYqcVMHWbqMJPHTB4z9Zipx0wBMwXMNGCmATNFzBQx04SZJsw0Y6YZMy2YacFMCTMlzJQxU6ZMwvpJWD8J6ydh/SSsn4T1k7B+EtZPwvpJWD8J6ydh/SSsn4T1k7B+EtZPwvpJWD8J6ydh/SSsn4T1k/7ppw8A",
+      "code": 4,
+      "error": "trailing_bytes",
+      "expected_len": 4096,
+      "name": "chunked-trailing"
+    },
+    {
+      "body_b64": "AQAQAQAUAADtwAENAAAAwqD3T20PBwUAAAC8Gw==",
+      "code": 4,
+      "error": "output_too_large",
+      "expected_len": 2048,
+      "name": "chunked-output-too-large"
+    }
+  ],
+  "version": 1
+}

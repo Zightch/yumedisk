@@ -50,6 +50,10 @@
 
 ## 4. 工具
 
+- `compact`
+  - Rust 与 Go 数据面压缩模块
+  - wire format、选择策略、点对点基准座子
+  - 当前尚未接入 `network-core` 和 `server`
 - `mkfs`
   - 纯 `C` 离线镜像格式化工具
   - 不参与运行期介质面

@@ -28,6 +28,7 @@
   - `windows/tauri-client`
 - 辅助宿主与工具：
   - `windows/rust-cli`
+  - `compact/`
   - `mkfs/`
 
 ## 核心约定

@@ -1,0 +1,29 @@
+[package]
+name = "compact"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "YumeDisk data-plane payload codec and its benchmark harness"
+license = "MIT"
+
+[features]
+default = []
+bench = ["dep:base64", "dep:serde", "dep:serde_json", "dep:sha2"]
+
+[dependencies]
+base64 = { version = "0.22", optional = true }
+flate2 = "1"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+zstd = "0.13"
+
+[[bin]]
+name = "compact-bench"
+path = "src/bin/compact-bench.rs"
+required-features = ["bench"]
+
+[[bin]]
+name = "compact-vectors"
+path = "src/bin/compact-vectors.rs"
+required-features = ["bench"]

@@ -123,6 +123,7 @@ windows/YumeDiskCert/**/*.spc
 
 # go
 **/go.sum
+!compact/go/go.sum
 
 # Project-local runtime / assets
 symbol/
