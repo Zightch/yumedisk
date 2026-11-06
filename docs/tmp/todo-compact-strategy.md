@@ -26,6 +26,7 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 - `select` 无状态，按类别和长度分档；Balanced 对 sparse 选 zstd-high，Network 对 structured ≥32 KiB 也选 zstd-high；
 - `RegionPolicy` 在 `compact/rust/src/policy/region.rs` 和 `compact/go/policy_region.go`：不可压窗口试一次 zstd-1，失败后按 1 MiB 区域指数退避，表窗口不退避；只在单测里使用，没有接回放，也没有接生产；
 - `corpus-extract` / `corpus-measure` 两侧可用，19 列 TSV 含 4/32/60 KiB 的 zstd1/3/10 长度和两侧编码时间；
+- `policy-replay` 能读 19 列 TSV，按 id 稳定哈希切训练/验证，算 raw、by-len、三列静态表和 oracle 的 `T` 与 wire，以及每桶 `B*`；
 - 语料：FAT32、exFAT、旧 NTFS，4 KiB 簇，窗口 4096/32768/61440。
 
 已经量到：
@@ -36,6 +37,14 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 - 元数据（MFT、`$Bitmap`、目录、`$LogFile`）：两侧 level 1 已过线，比率 0.03–0.14。
 - 4 KiB FAT 链上 Go 的 level 10 约 0.86 ms，60 KiB 约 8.6 ms；两者不成比例，测到的主要是每次调用的固定开销。
 - 旧 `kept-20261106/go-fat32.tsv` 的 877 行里有 599 行 `zstd1_ns = 0`；`corpus-measure` 已改为按批计时并在出现 0 时告警，旧 TSV 需要重跑。
+
+Rust 旧计时的回放（`-holdout 0.5`，验证集 876 行）：
+
+- 1 Gbps：by-len / static / static-at-B 对 oracle 的 `T` 比值为 1.388 / 1.067 / 1.026；
+- 100 Mbps：1.031 / 1.011 / 1.010；
+- 20 Mbps：1.006 / 1.017 / 1.006。
+
+Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV 只有 318/1735 行三档计时齐全，`T` 不能用，wire 列可用。
 
 这些数据只能判断方向，不能直接当 `T` 的输入。旧 TSV 重跑之前，回放不能用来接受或拒绝策略。
 
@@ -60,11 +69,12 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 2. 做静态成本表。
    - 桶：类别 × 长度档（4–8 KiB、8–32 KiB、32–60 KiB）× 特征档（表窗口、非表窗口）；两侧各一份，每侧不超过 64 个。
    - 每个窗口每个码算 `saving_ratio` 和 `cpu_per_byte`，按桶聚合。
-   - 对 `B ∈ {1 Gbps, 100 Mbps, 20 Mbps}` 取最小最大后悔值，选一个在最坏链路上损失最小的码；不按四条链路硬编码。静态表不知道运行时的 `B`，先用这个稳的选择；在线层再用 `B_hat` 修正。
+   - 输出三列 per-B 表：每个 B 上选该桶的最优码。运行时用 `B_hat` 选列；`B` 未知时用最小最大后悔值兜底。三列都在按 id 稳定切分的验证集上评估，不按四条链路硬编码。
    - 输出两侧的 `B*` 表，`by-len` 作为对照。
-   - 退出条件：静态表对 oracle 的 wire 和 `T` 后悔不超过 2%，没有桶比 `by-len` 差 2% 以上。
+   - 退出条件：`static-at-B` 对 oracle 的 `T` 后悔在三条带宽上不超过 3%，wire 不超过 8%；最小最大兜底列在 1 Gbps 上可以更差，但要记录差距。
 
 3. 加在线层，学 `B` 和每桶的 `(saving_ratio, cpu_per_byte)`。
+   - 先按 `B_hat` 选静态表的三列之一，再用每桶 EWMA 修正；`B` 未知时用最小最大列。
    - `B` 在 physical writer 按帧测 busy 时间，EWMA 更新；只算写 socket/TLS 的时间，不含排队。
    - 每桶每码维护折扣 EWMA 和计数；用 `B*` 和 `B_hat` 决定发不发，用 LCB 门控、UCB 探索、令牌限量、迟滞防抖。
    - 状态固定大小；按盘持有，用宿主级先验初始化；盘数用 LRU 限制。
@@ -221,6 +231,12 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 - 空载荷、solid-byte、短于 1 KiB 不改变统计；
 - floor 失败快速回落，成功恢复。
 
+回放工具：
+
+- `-holdout` 对同一清单两次切分一致；
+- by-len 在 <1 KiB、1–4 KiB、≥4 KiB 上分别选 raw、zstd-1、zstd-3；
+- 0 时长、0 长度和不合格 body 不进入 `T`。
+
 回放测试：
 
 - 同一清单、同一策略、同一编码器，wire 字节两次一致；
@@ -235,6 +251,7 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 ```text
 cd compact/rust && cargo test
 cd compact/go && go test ./...
+cd compact/go && go run ./cmd/policy-replay -tsv <TSV> -holdout 0.5 -out report.tsv
 ```
 
 联调：

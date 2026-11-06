@@ -43,6 +43,9 @@ compact/
   go/                   # module `yumedisk/compact`，server 后续按 replace 依赖
     cmd/compact-bench/  # 读取 Rust 生成的语料，输出 Go 侧测量
     cmd/compact-vectors/# 生成 Go 侧编码向量
+    cmd/corpus-extract/ # 从镜像切窗口，写 manifest
+    cmd/corpus-measure/ # 测每个窗口的编码长度和耗时，写 19 列 TSV
+    cmd/policy-replay/  # 静态表、B* 和策略后悔
   vectors/v1/           # inputs、两侧 encodings、畸形输入
   docs/                 # wire format、策略、基准、接入
   scripts/              # 向量刷新脚本
@@ -68,6 +71,7 @@ Go 侧：
 cd compact/go
 go test ./...
 go run ./cmd/compact-bench --corpus ../rust/target/corpus --out ../rust/target/go-report.json
+go run ./cmd/policy-replay -tsv <TSV> -holdout 0.5 -out report.tsv
 ```
 
 Go runner 读取同一份语料目录。语料由 Rust 侧写出：
@@ -135,7 +139,7 @@ cargo run --release --features bench --bin compact-bench -- corpus --out target/
 
 ## 当前状态
 
-- wire format v1、Rust 与 Go 编解码、策略、矩阵与回放座子已经可用；
+- wire format v1、Rust 与 Go 编解码、策略、矩阵与回放座子、语料测量和静态表回放已经可用；
 - 新压缩码还没有接入生产协议；
 - `ZSTD_HIGH_LEVEL`、分块大小和策略阈值是第一版取值，最终以基线报告为准。
 
