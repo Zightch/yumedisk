@@ -35,9 +35,9 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 - PCM 被 `classify` 判成 incompressible：Go 的快速档过不了大部分窗口，level 10 能过；Rust 的 level 1 能过。字体不是分类问题，但 Go 上 level 1/3 的比率不如 level 10。
 - 元数据（MFT、`$Bitmap`、目录、`$LogFile`）：两侧 level 1 已过线，比率 0.03–0.14。
 - 4 KiB FAT 链上 Go 的 level 10 约 0.86 ms，60 KiB 约 8.6 ms；两者不成比例，测到的主要是每次调用的固定开销。
-- `kept-20261106/go-fat32.tsv` 的 877 行里有 599 行 `zstd1_ns = 0`。
+- 旧 `kept-20261106/go-fat32.tsv` 的 877 行里有 599 行 `zstd1_ns = 0`；`corpus-measure` 已改为按批计时并在出现 0 时告警，旧 TSV 需要重跑。
 
-这些数据只能判断方向，不能直接当 `T` 的输入。计时修好之前，回放不能用来接受或拒绝策略。
+这些数据只能判断方向，不能直接当 `T` 的输入。旧 TSV 重跑之前，回放不能用来接受或拒绝策略。
 
 生产侧缺三件事：
 
@@ -52,7 +52,7 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 1. 修测量底座，先让 `T` 可信。
    - 固定单元：32 KiB 对齐块和 60 KiB 任意偏移块分开统计，记录 `(offset, length, sha256)`，清单哈希冻住。
    - 语料从实际 Win11 镜像抽：`C:\Windows\System32`、`Program Files`、用户文件（JPEG/MP4/MP3/DOCX/ZIP）、NTFS `$MFT/$LogFile/$Bitmap`，保留现有 FAT/exFAT。
-   - 计时改成复用同一个 encoder 和输出缓冲、先 warmup、循环 N 次取中位数，固定开销和压缩分开报；Go 的 level 10 单独量一次空跑成本。
+   - 重跑 `corpus-measure`：两侧已改成先加大批量到一轮至少 2 ms，再取三轮里每轮最低的单次耗时；出现 0 时 stderr 告警。旧 TSV 不能复用；重跑前后用同一份清单哈希。
    - 预计算每窗口 × 每码 × 两侧的 `(encoded_len, encode_ns, decode_ns)`，写成 TSV；之后所有策略查表回放。
    - 个人文件字节、VHD、切片 bin 不进 git；仓库只提交清单哈希和 TSV。虚拟机磁盘保持挂载，不要删除 `C:\corpus`。
    - 退出条件：同一清单两次回放 wire 一致；Go 的时间不再大量为 0；4 KiB 和 60 KiB 的耗时与长度大致成比例。
@@ -110,6 +110,12 @@ bandwidth(bytes, busy_ns)
 ```
 
 `send` 只编码一次，返回的 body 直接发送；不过收益线时返回 `(raw, bytes)`，调用方丢掉编码结果。`recv` 只解码。`observe` 和 `bandwidth` 由发送端在发送后调用，不进入接收端。
+
+### 计时
+
+- 单次计时在本机时钟上会落成 0 或几百微秒的跳变；`corpus-measure` 先 warmup，再加大批量到一轮至少 2 ms，取三轮里每轮最低的单次耗时；连续读到 0 时最多重试 5 轮。
+- 出现 0 时写 stderr，不把 0 当免费；带 0 的行不能进 `T`。
+- 同一窗口的 wire 字节必须两次一致；计时只用于成本表，不参与 wire 判定。
 
 ### 带宽
 

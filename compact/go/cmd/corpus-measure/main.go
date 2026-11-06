@@ -97,6 +97,7 @@ func measure(dir, outPath string) error {
 
 	var builder strings.Builder
 	builder.WriteString(headerLine())
+	zeroTiming := 0
 	for _, meta := range metas {
 		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(meta.File)))
 		if err != nil {
@@ -124,6 +125,12 @@ func measure(dir, outPath string) error {
 		if err != nil {
 			return err
 		}
+		zstd1Ns := minEncodeNs(zstdFast, raw)
+		zstd3Ns := minEncodeNs(zstdDefault, raw)
+		zstdHighNs := minEncodeNs(zstdHigh, raw)
+		if zstd1Ns <= 0 || zstd3Ns <= 0 || zstdHighNs <= 0 {
+			zeroTiming++
+		}
 		line := row{
 			impl:         "go",
 			fs:           meta.FS,
@@ -141,11 +148,14 @@ func measure(dir, outPath string) error {
 			zstdHigh:     len(zstdHigh.EncodeAll(raw, nil)),
 			flate4k:      flate4k,
 			flate8k:      flate8k,
-			zstd1Ns:      medianEncodeNs(zstdFast, raw),
-			zstd3Ns:      medianEncodeNs(zstdDefault, raw),
-			zstdHighNs:   medianEncodeNs(zstdHigh, raw),
+			zstd1Ns:      zstd1Ns,
+			zstd3Ns:      zstd3Ns,
+			zstdHighNs:   zstdHighNs,
 		}
 		builder.WriteString(line.format())
+	}
+	if zeroTiming > 0 {
+		fmt.Fprintf(os.Stderr, "corpus-measure: %d/%d windows have a zero timing\n", zeroTiming, len(metas))
 	}
 	return os.WriteFile(outPath, []byte(builder.String()), 0o644)
 }
@@ -184,17 +194,53 @@ func bodyTooLargeLen(err error) (int, bool) {
 	return n, true
 }
 
-func medianEncodeNs(encoder *zstd.Encoder, raw []byte) int {
-	encoder.EncodeAll(raw, nil)
-	samples := make([]int, 5)
-	for i := range samples {
+// minEncodeNs 按批摊薄计时。单次计时在这台机器的时钟上会落成 0，
+// 同一档的相邻样本还会被抢占拉高；先加大批量到一轮至少 2 ms，
+// 再取三轮里每轮最低的单次耗时。抢占只会拉高某一轮，最低值更接近编码本身。
+func minEncodeNs(encoder *zstd.Encoder, raw []byte) int {
+	buf := make([]byte, 0, len(raw)+1024)
+	buf = encoder.EncodeAll(raw, buf[:0])
+
+	batch := 1
+	for {
 		start := time.Now()
-		encoder.EncodeAll(raw, nil)
-		samples[i] = int(time.Since(start))
+		for n := 0; n < batch; n++ {
+			buf = encoder.EncodeAll(raw, buf[:0])
+		}
+		if time.Since(start) >= minTimingWindow || batch >= maxTimingBatch {
+			break
+		}
+		batch *= 2
+		if batch > maxTimingBatch {
+			batch = maxTimingBatch
+		}
 	}
-	sort.Ints(samples)
-	return samples[len(samples)/2]
+
+	best := 0
+	const rounds = 3
+	for attempt := 0; attempt < 5 && best == 0; attempt++ {
+		for round := 0; round < rounds; round++ {
+			start := time.Now()
+			for n := 0; n < batch; n++ {
+				buf = encoder.EncodeAll(raw, buf[:0])
+			}
+			elapsed := time.Since(start).Nanoseconds()
+			if elapsed <= 0 {
+				continue
+			}
+			per := int(elapsed / int64(batch))
+			if best == 0 || per < best {
+				best = per
+			}
+		}
+	}
+	return best
 }
+
+const (
+	maxTimingBatch  = 16_384
+	minTimingWindow = 2 * time.Millisecond
+)
 
 func headerLine() string {
 	return "impl\tfs\tregion\tclass\tsize\tid\tpayload_class\tbalanced_code\tbalanced_wire\tnetwork_code\tnetwork_wire\tzstd1\tzstd3\tzstd_high\tflate4k\tflate8k\tzstd1_ns\tzstd3_ns\tzstd_high_ns\n"

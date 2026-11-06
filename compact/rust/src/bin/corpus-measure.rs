@@ -51,6 +51,7 @@ fn measure(dir: &Path, out: &Path) -> io::Result<()> {
     let mut output = String::from(
         "impl\tfs\tregion\tclass\tsize\tid\tpayload_class\tbalanced_code\tbalanced_wire\tnetwork_code\tnetwork_wire\tzstd1\tzstd3\tzstd_high\tflate4k\tflate8k\tzstd1_ns\tzstd3_ns\tzstd_high_ns\n",
     );
+    let mut zero_timing = 0usize;
     for line in manifest.lines() {
         if line.trim().is_empty() {
             continue;
@@ -83,9 +84,12 @@ fn measure(dir: &Path, out: &Path) -> io::Result<()> {
         let zstd_high = encode_len(&mut codec, Codec::ZstdHigh, &raw)?;
         let flate4k = encode_flate(&mut codec, &raw, CHUNKED_FLATE_CHUNK_SIZES[0]);
         let flate8k = encode_flate(&mut codec, &raw, CHUNKED_FLATE_CHUNK_SIZES[1]);
-        let zstd1_ns = median_encode_ns(&mut codec, Codec::Zstd1, &raw);
-        let zstd3_ns = median_encode_ns(&mut codec, Codec::Zstd3, &raw);
-        let zstd_high_ns = median_encode_ns(&mut codec, Codec::ZstdHigh, &raw);
+        let zstd1_ns = min_encode_ns(&mut codec, Codec::Zstd1, &raw);
+        let zstd3_ns = min_encode_ns(&mut codec, Codec::Zstd3, &raw);
+        let zstd_high_ns = min_encode_ns(&mut codec, Codec::ZstdHigh, &raw);
+        if zstd1_ns <= 0 || zstd3_ns <= 0 || zstd_high_ns <= 0 {
+            zero_timing += 1;
+        }
         let balanced_code = emitted_code(balanced, &raw, &balanced_body.body);
         let network_code = emitted_code(network, &raw, &network_body.body);
         output.push_str(&format!(
@@ -110,6 +114,9 @@ fn measure(dir: &Path, out: &Path) -> io::Result<()> {
             zstd_high_ns
         ));
     }
+    if zero_timing > 0 {
+        eprintln!("corpus-measure: {zero_timing} windows have a zero timing");
+    }
     let mut file = fs::File::create(out)?;
     file.write_all(output.as_bytes())
 }
@@ -122,17 +129,49 @@ fn emitted_code(selected: Codec, raw: &[u8], body: &[u8]) -> u8 {
     }
 }
 
-fn median_encode_ns(codec: &mut CodecContext, kind: Codec, raw: &[u8]) -> i64 {
+/// 按批摊薄计时。单次计时在本机时钟上会落成 0，同一档的相邻样本还会被
+/// 抢占拉高；先加大批量到一轮至少 2 ms，再取三轮里每轮最低的单次耗时。
+fn min_encode_ns(codec: &mut CodecContext, kind: Codec, raw: &[u8]) -> i64 {
     let _ = codec.encode(kind, raw);
-    let mut samples = [0i64; 5];
-    for sample in &mut samples {
+
+    let mut batch = 1u32;
+    loop {
         let start = std::time::Instant::now();
-        let _ = codec.encode(kind, raw);
-        *sample = start.elapsed().as_nanos() as i64;
+        for _ in 0..batch {
+            let _ = codec.encode(kind, raw);
+        }
+        if start.elapsed() >= MIN_TIMING_WINDOW || batch >= MAX_TIMING_BATCH {
+            break;
+        }
+        batch = (batch * 2).min(MAX_TIMING_BATCH);
     }
-    samples.sort_unstable();
-    samples[2]
+
+    let mut best = 0i64;
+    const ROUNDS: u32 = 3;
+    for _ in 0..5 {
+        if best > 0 {
+            break;
+        }
+        for _ in 0..ROUNDS {
+            let start = std::time::Instant::now();
+            for _ in 0..batch {
+                let _ = codec.encode(kind, raw);
+            }
+            let elapsed = start.elapsed().as_nanos() as i64;
+            if elapsed <= 0 {
+                continue;
+            }
+            let per = elapsed / i64::from(batch);
+            if best == 0 || per < best {
+                best = per;
+            }
+        }
+    }
+    best
 }
+
+const MAX_TIMING_BATCH: u32 = 16_384;
+const MIN_TIMING_WINDOW: std::time::Duration = std::time::Duration::from_millis(2);
 
 fn encode_len(codec: &mut CodecContext, kind: Codec, raw: &[u8]) -> io::Result<i64> {
     match codec.encode(kind, raw) {
@@ -186,4 +225,23 @@ fn json_int(line: &str, key: &str) -> Result<usize, String> {
         .trim()
         .parse()
         .map_err(|_| format!("bad integer {key}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::min_encode_ns;
+    use compact::codec::{Codec, CodecContext};
+
+    #[test]
+    fn batched_timing_is_positive() {
+        let mut codec = CodecContext::new().expect("codec");
+        let raw: Vec<u8> = (0..4096).map(|index| (index * 7) as u8).collect();
+        for kind in [Codec::Zstd1, Codec::Zstd3, Codec::ZstdHigh] {
+            assert!(
+                min_encode_ns(&mut codec, kind, &raw) > 0,
+                "codec {}",
+                kind.code()
+            );
+        }
+    }
 }
