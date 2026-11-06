@@ -27,3 +27,7 @@ required-features = ["bench"]
 name = "compact-vectors"
 path = "src/bin/compact-vectors.rs"
 required-features = ["bench"]
+
+[[bin]]
+name = "corpus-measure"
+path = "src/bin/corpus-measure.rs"

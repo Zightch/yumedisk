@@ -1,12 +1,15 @@
 //! 压缩方式选择策略。
 //!
-//! 策略只决定“先用哪个压缩码”，实际编码没有达到最小收益时由
-//! [`crate::codec::CodecContext::encode_with_fallback`] 回退到 raw。
-//! 阈值是当前假设，最终以 `compact-bench` 的矩阵结果为准。
+//! [`select`] 无状态，只决定“先用哪个压缩码”。
+//! [`RegionPolicy`] 是发送端的区域记忆：不可压窗口改试 zstd-1，
+//! 失败后按 1 MiB 区域指数退避；像分配表的失败不进入退避。
+//! 解码不读这些状态。wire format 不变。
 
 mod classify;
+mod region;
 
 pub use classify::{PayloadClass, classify};
+pub use region::{REGION_BYTES, RegionPolicy, looks_like_table};
 
 use crate::codec::Codec;
 
