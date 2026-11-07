@@ -36,7 +36,7 @@ YumeDisk 数据面压缩子项目：wire format、编码与解码、选择策略
 compact/
   rust/                 # crate `compact`，network-core 后续按 path 依赖
     src/codec/          # raw / zstd / chunked-flate / solid-byte
-    src/policy/         # 分类与档位选择
+    src/policy/         # 分类、档位与在线策略
     src/bench/          # 语料、矩阵、链路模型、回放、报告
     src/bin/            # compact-bench、compact-vectors
     tests/              # 往返、边界、畸形输入、一致性向量
@@ -141,7 +141,7 @@ cargo run --release --features bench --bin compact-bench -- corpus --out target/
 
 ## 当前状态
 
-- wire format v1、Rust 与 Go 编解码、策略、矩阵与回放座子、语料测量、静态表回放和在线策略已经可用；
+- wire format v1、Rust 与 Go 编解码、策略、矩阵与回放座子、语料测量、静态表回放和两侧在线策略已经可用；
 - 新压缩码还没有接入生产协议；
 - `ZSTD_HIGH_LEVEL`、分块大小和策略阈值是第一版取值，最终以基线报告为准。
 

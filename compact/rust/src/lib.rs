@@ -22,5 +22,6 @@ pub mod bench;
 pub use codec::{Codec, CodecContext, Encoded};
 pub use error::CompactError;
 pub use policy::{
-    PayloadClass, Profile, RegionPolicy, classify, looks_like_table, select, select_for,
+    AdaptivePolicy, BandwidthEstimator, PayloadClass, Profile, RegionPolicy, classify,
+    looks_like_table, select, select_for,
 };

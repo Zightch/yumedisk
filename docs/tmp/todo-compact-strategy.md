@@ -27,7 +27,7 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 - `RegionPolicy` 在 `compact/rust/src/policy/region.rs` 和 `compact/go/policy_region.go`：不可压窗口试一次 zstd-1，失败后按 1 MiB 区域指数退避，表窗口不退避；只在单测里使用，没有接回放，也没有接生产；
 - `corpus-extract` / `corpus-measure` 两侧可用，19 列 TSV 含 4/32/60 KiB 的 zstd1/3/10 长度和两侧编码时间；
 - `policy-replay` 能读 19 列 TSV，按 id 稳定哈希切训练/验证，算 raw、by-len、三列静态表和 oracle 的 `T` 与 wire，以及每桶 `B*`；
-- `compact/go/adaptive.go` 已有 `BandwidthEstimator` 和 `AdaptivePolicy`；`policy-replay -online` 的 holdout 初步结果：phase 对 static / oracle 为 1.007 / 1.017，bstep 为 1.009 / 1.016；
+- 两侧已有 `BandwidthEstimator` 和 `AdaptivePolicy`（`compact/go/adaptive.go`、`compact/rust/src/policy/adaptive.rs`）；`policy-replay -online` 的 holdout 初步结果：phase 对 static / oracle 为 1.007 / 1.017，bstep 为 1.009 / 1.016；
 - 语料：FAT32、exFAT、旧 NTFS，4 KiB 簇，窗口 4096/32768/61440。
 
 已经量到：
@@ -75,7 +75,7 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
    - 退出条件：`static-at-B` 对 oracle 的 `T` 后悔在三条带宽上不超过 3%，wire 不超过 8%；最小最大兜底列在 1 Gbps 上可以更差，但要记录差距。
 
 3. 加在线层，学 `B` 和每桶的 `(saving_ratio, cpu_per_byte)`。
-   - Go 侧已写在 `compact/go/adaptive.go`：`BandwidthEstimator` 管 `B`，`AdaptivePolicy` 管每桶 EWMA、LCB 门控、UCB 探索和迟滞；`policy-replay -online` 跑 `bstep` 和 `phase` 两个场景。
+   - 两侧已写：`compact/go/adaptive.go` 和 `compact/rust/src/policy/adaptive.rs`；`BandwidthEstimator` 管 `B`，`AdaptivePolicy` 管每桶 EWMA、LCB 门控、UCB 探索和迟滞；`policy-replay -online` 跑 `bstep` 和 `phase` 两个场景。
    - 先按 `B_hat` 选静态表的三列之一，再用每桶 EWMA 修正；`B` 未知时用最小最大列。
    - `B` 在 physical writer 按帧测 busy 时间，EWMA 更新；只算写 socket/TLS 的时间，不含排队。
    - 每桶每码维护折扣 EWMA 和计数；用 `B*` 和 `B_hat` 决定发不发，用 LCB 门控、UCB 探索、令牌限量、迟滞防抖。
@@ -205,7 +205,7 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 - 探索只花 CPU：收益线不过就回退 raw，wire 不会比 raw 差；探索令牌按窗口比例限量。
 - 解码耗时对发送端不可见，用静态表估值；这是本方案已知的误差来源。
 - `B_hat` 必须来自 physical writer 的 busy 时间；拿不到就先用连接已发送字节和耗时的统计，不允许拍一个固定链路。
-- Go 原型把 `BandwidthEstimator` 放在 `AdaptivePolicy` 里；接生产时改成每条连接一个估计器，按盘策略只读 `B_hat`。
+- 两侧当前都把 `BandwidthEstimator` 放在 `AdaptivePolicy` 里；接生产时改成每条连接一个估计器，按盘策略只读 `B_hat`。
 - 4 KiB 不是发送单元；不要按 4 KiB 记账来选码。
 - `Profile` 只保留给 `select` 对照；`send` 不读档位，读 `B_hat`。
 - `RegionPolicy` 的 1 MiB 区域表不作为目标；新策略接入后删除，或只保留一个 extent 位。
