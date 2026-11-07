@@ -28,6 +28,7 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 - `corpus-extract` / `corpus-measure` 两侧可用，19 列 TSV 含 4/32/60 KiB 的 zstd1/3/10 长度和两侧编码时间；
 - `policy-replay` 能读 19 列 TSV，按 id 稳定哈希切训练/验证，算 raw、by-len、三列静态表和 oracle 的 `T` 与 wire，以及每桶 `B*`；
 - 两侧已有 `BandwidthEstimator` 和 `AdaptivePolicy`（`compact/go/adaptive.go`、`compact/rust/src/policy/adaptive.rs`）；`policy-replay -online` 的 holdout 初步结果：phase 对 static / oracle 为 1.007 / 1.017，bstep 为 1.009 / 1.016；
+- `network-core` 已按 path 依赖 `compact`，`io_driver` 在一次 `write_ready` 后把带宽写进 `TransportDiagnosticSnapshot.bandwidth_kbps`；策略还没消费这个值；
 - 语料：FAT32、exFAT、旧 NTFS，4 KiB 簇，窗口 4096/32768/61440。
 
 已经量到：
@@ -77,7 +78,7 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
 3. 加在线层，学 `B` 和每桶的 `(saving_ratio, cpu_per_byte)`。
    - 两侧已写：`compact/go/adaptive.go` 和 `compact/rust/src/policy/adaptive.rs`；`BandwidthEstimator` 管 `B`，`AdaptivePolicy` 管每桶 EWMA、LCB 门控、UCB 探索和迟滞；`policy-replay -online` 跑 `bstep` 和 `phase` 两个场景。
    - 用 `B_hat` 和每桶 EWMA 的 `saving_ratio` / `cpu_per_byte` 选码；离线表只提供先验，不单独存一份运行时列。
-   - `B` 在 physical writer 按帧测 busy 时间，EWMA 更新；只算写 socket/TLS 的时间，不含排队。
+   - `B` 在 physical writer 的 `write_ready` 批上测 busy 时间，EWMA 更新；只算写 socket/TLS 的时间，不含排队。
    - 每桶每码维护折扣 EWMA 和计数；用 `B*` 和 `B_hat` 决定发不发，用 LCB 门控、UCB 探索、令牌限量、迟滞防抖。
    - 状态固定大小；按盘持有，用宿主级先验初始化；盘数用 LRU 限制。
    - 退出条件：在线表对 oracle 的 `T` 后悔不超过 3%；1 Gbps 上比最小最大兜底列更接近 oracle；20 Mbps 上比最小最大列差不超过 1%；每桶切换不超过 3 次。
@@ -138,7 +139,7 @@ B ← clamp((1-β)·B + β·(bytes·8 / busy_ns), 1 Mbps, 100 Gbps)
 启动时样本不足用 100 Mbps
 ```
 
-`busy_ns` 只统计一个 frame 的 socket/TLS 写入时间。一次 syscall 写多个 frame 时按字节比例分摊。
+`busy_ns` 统计一次 socket 写入批的时间。plaintext 计 socket 写入字节，TLS 计密文字节；当前实现是 `write_ready` 批级，不是单 frame，批里通常只有一个在途 frame。
 
 ### 桶与成本
 
@@ -210,7 +211,7 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 - `Profile` 只保留给 `select` 对照；`send` 不读档位，读 `B_hat`。
 - `RegionPolicy` 的 1 MiB 区域表不作为目标；新策略接入后删除，或只保留一个 extent 位。
 - 新码 `3`/`4` 没有能力协商不得发送。
-- 线上 `server` 和 `network-core` 在上线条件满足前不改。
+- 线上 `server` 在上线条件满足前不改；`network-core` 只加只读的 `bandwidth_kbps` 诊断，不接选码。
 - `select` 仍然是无状态对照；它和 `send` 的行为差异写进 `policy.md`。
 
 ## 开发原则

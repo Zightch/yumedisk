@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::Instant;
 
+use compact::BandwidthEstimator;
 use mio::Events;
 use mio::Interest;
 use mio::Poll;
@@ -130,6 +132,7 @@ struct IoDriver {
     decoder: FrameDecoder,
     current_write: Option<PendingFrame>,
     write_interest_enabled: bool,
+    bandwidth: BandwidthEstimator,
     diagnostics: Arc<TransportRuntimeDiagnostics>,
 }
 
@@ -161,6 +164,7 @@ impl IoDriver {
             decoder: FrameDecoder::default(),
             current_write: None,
             write_interest_enabled: false,
+            bandwidth: BandwidthEstimator::new(),
             diagnostics,
         }
     }
@@ -224,14 +228,19 @@ impl IoDriver {
     }
 
     fn write_ready(&mut self) -> Result<(), TransportError> {
+        let start = Instant::now();
         let result = match &mut self.wire {
             WireMode::Plain => Self::write_plaintext(&mut self.socket, &mut self.current_write),
             WireMode::Tls(connection) => {
                 Self::write_tls(&mut self.socket, connection, &mut self.current_write)
             }
         };
+        let written = result?;
+        let elapsed_ns = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        self.bandwidth.observe(written, elapsed_ns);
+        self.publish_bandwidth();
         self.publish_write_state();
-        result
+        Ok(())
     }
 
     fn has_tls_output(&self) -> bool {
@@ -310,10 +319,11 @@ impl IoDriver {
     fn write_plaintext(
         socket: &mut MioTcpStream,
         current_write: &mut Option<PendingFrame>,
-    ) -> Result<(), TransportError> {
+    ) -> Result<usize, TransportError> {
         let Some(frame) = current_write.as_mut() else {
-            return Ok(());
+            return Ok(0);
         };
+        let mut written_total = 0usize;
         while frame.offset < frame.bytes.len() {
             match socket.write(&frame.bytes[frame.offset..]) {
                 Ok(0) => {
@@ -321,8 +331,13 @@ impl IoDriver {
                         io::ErrorKind::WriteZero,
                     )));
                 }
-                Ok(written) => frame.offset += written,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Ok(written) => {
+                    frame.offset += written;
+                    written_total += written;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(written_total);
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(map_io_error_for_write(error)),
             }
@@ -332,14 +347,15 @@ impl IoDriver {
         {
             let _ = completion.send(());
         }
-        Ok(())
+        Ok(written_total)
     }
 
     fn write_tls(
         socket: &mut MioTcpStream,
         connection: &mut ClientConnection,
         current_write: &mut Option<PendingFrame>,
-    ) -> Result<(), TransportError> {
+    ) -> Result<usize, TransportError> {
+        let mut written_total = 0usize;
         loop {
             let mut accepted_plaintext = false;
             if let Some(frame) = current_write.as_mut()
@@ -361,8 +377,12 @@ impl IoDriver {
                 }
             }
 
-            if connection.wants_write() && !drain_tls_output(socket, connection)? {
-                return Ok(());
+            if connection.wants_write() {
+                let (progress, written) = drain_tls_output(socket, connection)?;
+                written_total += written;
+                if !progress {
+                    return Ok(written_total);
+                }
             }
 
             let frame_complete = current_write
@@ -375,12 +395,19 @@ impl IoDriver {
                 {
                     let _ = completion.send(());
                 }
-                return Ok(());
+                return Ok(written_total);
             }
             if current_write.is_none() || (!accepted_plaintext && !connection.wants_write()) {
-                return Ok(());
+                return Ok(written_total);
             }
         }
+    }
+
+    fn publish_bandwidth(&self) {
+        let kbps = (self.bandwidth.gbps() * 1_000_000.0).max(0.0) as u64;
+        self.diagnostics
+            .bandwidth_kbps
+            .store(kbps, Ordering::Release);
     }
 
     fn publish_write_state(&self) {
@@ -425,7 +452,8 @@ impl IoDriver {
 fn drain_tls_output(
     socket: &mut MioTcpStream,
     connection: &mut ClientConnection,
-) -> Result<bool, TransportError> {
+) -> Result<(bool, usize), TransportError> {
+    let mut written_total = 0usize;
     while connection.wants_write() {
         match connection.write_tls(socket) {
             Ok(0) => {
@@ -433,13 +461,15 @@ fn drain_tls_output(
                     io::ErrorKind::WriteZero,
                 )));
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Ok(written) => written_total += written,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok((false, written_total));
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(map_io_error_for_write(error)),
         }
     }
-    Ok(true)
+    Ok((true, written_total))
 }
 
 fn drain_tls_plaintext(
@@ -478,4 +508,39 @@ fn decode_and_send(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[test]
+    fn write_ready_publishes_bandwidth() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            thread::sleep(Duration::from_millis(200));
+            drop(stream);
+        });
+
+        let stream = TcpStream::connect(address).expect("connect");
+        stream.set_nonblocking(true).expect("nonblocking");
+        let socket = MioTcpStream::from_std(stream);
+        let diagnostics = Arc::new(TransportRuntimeDiagnostics::default());
+        let mut driver = IoDriver::new(socket, None, Arc::clone(&diagnostics));
+        driver.current_write = Some(PendingFrame {
+            bytes: vec![0u8; 32 * 1024],
+            offset: 0,
+            enqueued_micros: 0,
+            priority: 0,
+            completion: None,
+        });
+
+        driver.write_ready().expect("write");
+        assert!(diagnostics.bandwidth_kbps.load(Ordering::Acquire) > 0);
+        handle.join().expect("listener thread");
+    }
 }

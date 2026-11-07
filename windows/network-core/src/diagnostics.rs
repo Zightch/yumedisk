@@ -48,6 +48,7 @@ pub struct TransportDiagnosticSnapshot {
     pub current_frame_sent: u64,
     pub current_frame_age_micros: u64,
     pub tls_output_pending: bool,
+    pub bandwidth_kbps: u64,
     pub decoder_buffered_bytes: u64,
     pub inbound_pending: u64,
     pub driver_state: u8,

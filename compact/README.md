@@ -119,11 +119,9 @@ cargo run --release --features bench --bin compact-bench -- corpus --out target/
 
 ## 接入方式
 
-现在不改生产代码。模块稳定后：
+`network-core` 已按 path 依赖 `compact`，目前只用 `BandwidthEstimator` 写 `bandwidth_kbps` 诊断；编解码替换和策略接线仍未接。模块稳定后：
 
-- `windows/network-core/Cargo.toml` 增加
-  `compact = { path = "../../compact/rust" }`，替换 `protocol_client/io.rs` 里的
-  编解码函数；
+- `windows/network-core` 的 `io_driver` 已接带宽估计，编解码函数仍在 `protocol_client/io.rs` 里；
 - `server/go.mod` 增加 `require yumedisk/compact v0.0.0` 和
   `replace yumedisk/compact => ../compact/go`，替换 `internal/proto/compression.go`
   里的编解码函数；
