@@ -76,7 +76,7 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
 
 3. 加在线层，学 `B` 和每桶的 `(saving_ratio, cpu_per_byte)`。
    - 两侧已写：`compact/go/adaptive.go` 和 `compact/rust/src/policy/adaptive.rs`；`BandwidthEstimator` 管 `B`，`AdaptivePolicy` 管每桶 EWMA、LCB 门控、UCB 探索和迟滞；`policy-replay -online` 跑 `bstep` 和 `phase` 两个场景。
-   - 先按 `B_hat` 选静态表的三列之一，再用每桶 EWMA 修正；`B` 未知时用最小最大列。
+   - 用 `B_hat` 和每桶 EWMA 的 `saving_ratio` / `cpu_per_byte` 选码；离线表只提供先验，不单独存一份运行时列。
    - `B` 在 physical writer 按帧测 busy 时间，EWMA 更新；只算写 socket/TLS 的时间，不含排队。
    - 每桶每码维护折扣 EWMA 和计数；用 `B*` 和 `B_hat` 决定发不发，用 LCB 门控、UCB 探索、令牌限量、迟滞防抖。
    - 状态固定大小；按盘持有，用宿主级先验初始化；盘数用 LRU 限制。
