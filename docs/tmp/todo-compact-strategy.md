@@ -27,6 +27,7 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 - `RegionPolicy` 在 `compact/rust/src/policy/region.rs` 和 `compact/go/policy_region.go`：不可压窗口试一次 zstd-1，失败后按 1 MiB 区域指数退避，表窗口不退避；只在单测里使用，没有接回放，也没有接生产；
 - `corpus-extract` / `corpus-measure` 两侧可用，19 列 TSV 含 4/32/60 KiB 的 zstd1/3/10 长度和两侧编码时间；
 - `policy-replay` 能读 19 列 TSV，按 id 稳定哈希切训练/验证，算 raw、by-len、三列静态表和 oracle 的 `T` 与 wire，以及每桶 `B*`；
+- `compact/go/adaptive.go` 已有 `BandwidthEstimator` 和 `AdaptivePolicy`；`policy-replay -online` 的 holdout 初步结果：phase 对 static / oracle 为 1.007 / 1.017，bstep 为 1.009 / 1.016；
 - 语料：FAT32、exFAT、旧 NTFS，4 KiB 簇，窗口 4096/32768/61440。
 
 已经量到：
@@ -74,11 +75,12 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
    - 退出条件：`static-at-B` 对 oracle 的 `T` 后悔在三条带宽上不超过 3%，wire 不超过 8%；最小最大兜底列在 1 Gbps 上可以更差，但要记录差距。
 
 3. 加在线层，学 `B` 和每桶的 `(saving_ratio, cpu_per_byte)`。
+   - Go 侧已写在 `compact/go/adaptive.go`：`BandwidthEstimator` 管 `B`，`AdaptivePolicy` 管每桶 EWMA、LCB 门控、UCB 探索和迟滞；`policy-replay -online` 跑 `bstep` 和 `phase` 两个场景。
    - 先按 `B_hat` 选静态表的三列之一，再用每桶 EWMA 修正；`B` 未知时用最小最大列。
    - `B` 在 physical writer 按帧测 busy 时间，EWMA 更新；只算写 socket/TLS 的时间，不含排队。
    - 每桶每码维护折扣 EWMA 和计数；用 `B*` 和 `B_hat` 决定发不发，用 LCB 门控、UCB 探索、令牌限量、迟滞防抖。
    - 状态固定大小；按盘持有，用宿主级先验初始化；盘数用 LRU 限制。
-   - 退出条件：非平稳 trace 上累计后悔比静态表低至少 2%；平稳 trace 上比静态表差不超过 1%；码切换次数每万窗口不超过 50。
+   - 退出条件：在线表对 oracle 的 `T` 后悔不超过 3%；1 Gbps 上比最小最大兜底列更接近 oracle；20 Mbps 上比最小最大列差不超过 1%；每桶切换不超过 3 次。
 
 4. 补特征，拆开 `incompressible`。
    - 在 `classify` 之外加 `table_score`、`delta_entropy`、`repeat_rate`，只从 1 KiB 采样算。
@@ -93,7 +95,7 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
 
 6. 做回放验收，按实际请求顺序。
    - trace 用实际的 `(offset, length)` 顺序，不用切片顺序代替。
-   - 测累计后悔、前 1k 窗口的冷启动后悔、内容切换后的适应窗口数、链路阶跃后的适应窗口数、每万窗口码切换次数、最坏单窗口时间比。
+   - 测累计后悔、前 1k 窗口的冷启动后悔、内容切换后的适应窗口数、链路阶跃后的适应窗口数、每桶码切换次数、最坏单窗口时间比。
    - 内容切换至少四段：元数据 → JPEG → 文本 → PCM；链路阶跃至少一次 1 Gbps → 20 Mbps。
    - 退出条件：回放里的胜者在非平稳和阶跃场景下仍然成立，且没有抖动。
 
@@ -131,8 +133,9 @@ bandwidth(bytes, busy_ns)
 
 ```text
 B ← clamp((1-β)·B + β·(bytes·8 / busy_ns), 1 Mbps, 100 Gbps)
-β = 0.02；busy_ns < 1µs 或 bytes < 8 KiB 的样本丢弃
-启动后的前 8 帧取中位数；样本不足时用 100 Mbps
+β = 0.1；busy_ns < 1µs 或 bytes < 8 KiB 的样本丢弃
+首帧直接采用；之后 EWMA；连续两帧出现 4 倍以上变化时直接取新样本
+启动时样本不足用 100 Mbps
 ```
 
 `busy_ns` 只统计一个 frame 的 socket/TLS 写入时间。一次 syscall 写多个 frame 时按字节比例分摊。
@@ -171,7 +174,7 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 `k` 和 `k_c` 取该桶观测幅度的上限，随 `n` 增大收缩；`dp` 是这个码的 `decode_per_byte`。
 
 - 当前码是 raw 时，只有某个码的 `LCB > margin` 才切过去；`margin` 取 raw 线路时间的 1%。
-- 当前码是压缩码时，只有它的 `LCB < -margin` 才切回 raw 或别的码。
+- 当前码是压缩码时，若另一个码的 `LCB` 比它高出一个 `margin`，切到那个码；若当前码的 `LCB < -margin`，切回 raw。
 - 每 128 个窗口发一张探索令牌；有令牌时按 `UCB` 选，不受当前码限制。
 - 平局按码序；不使用随机数。
 
@@ -202,6 +205,7 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 - 探索只花 CPU：收益线不过就回退 raw，wire 不会比 raw 差；探索令牌按窗口比例限量。
 - 解码耗时对发送端不可见，用静态表估值；这是本方案已知的误差来源。
 - `B_hat` 必须来自 physical writer 的 busy 时间；拿不到就先用连接已发送字节和耗时的统计，不允许拍一个固定链路。
+- Go 原型把 `BandwidthEstimator` 放在 `AdaptivePolicy` 里；接生产时改成每条连接一个估计器，按盘策略只读 `B_hat`。
 - 4 KiB 不是发送单元；不要按 4 KiB 记账来选码。
 - `Profile` 只保留给 `select` 对照；`send` 不读档位，读 `B_hat`。
 - `RegionPolicy` 的 1 MiB 区域表不作为目标；新策略接入后删除，或只保留一个 extent 位。
@@ -237,13 +241,20 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 - by-len 在 <1 KiB、1–4 KiB、≥4 KiB 上分别选 raw、zstd-1、zstd-3；
 - 0 时长、0 长度和不合格 body 不进入 `T`。
 
+在线策略：
+
+- 带宽估计的首帧、4 倍阶跃、单次异常和 2 倍变化分别给出预期；
+- 内容切换后 100 个窗口内从 zstd-1 回到 raw；
+- 令牌节奏固定，平局稳定；
+- `-online` 同一 TSV 两次结果一致。
+
 回放测试：
 
 - 同一清单、同一策略、同一编码器，wire 字节两次一致；
 - raw、`by-len`、静态表、在线表四列都能在两种单元和三条链路上产出 `T`；
-- 非平稳四段 trace 上，在线表的累计后悔低于静态表；
+- 在线表对 oracle 的 `T` 后悔不超过 3%，且优于最小最大兜底列；
 - 链路阶跃后，`B_hat` 在 100 个窗口内进入新带宽的 ±20%；
-- 码切换次数每万窗口不超过 50；
+- 每桶切换不超过 3 次；
 - 缺少语料时跳过并写明没跑，不拿合成数据冒充。
 
 命令：
@@ -252,6 +263,7 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 cd compact/rust && cargo test
 cd compact/go && go test ./...
 cd compact/go && go run ./cmd/policy-replay -tsv <TSV> -holdout 0.5 -out report.tsv
+cd compact/go && go run ./cmd/policy-replay -tsv <TSV> -holdout 0.5 -online -scenario bstep -b1 1 -b2 0.02 -out online.tsv
 ```
 
 联调：

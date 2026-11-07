@@ -27,7 +27,7 @@ func TestEffectiveBody(t *testing.T) {
 	if got := effectiveBody(item, codeZ3); got != 4096 {
 		t.Errorf("zero body = %d, want raw 4096", got)
 	}
-	solid := row{size: 4096, class: "solid-byte"}
+	solid := row{size: 4096, payload: "solid-byte"}
 	if got := effectiveBody(solid, codeSolid); got != 1 {
 		t.Errorf("solid body = %d, want 1", got)
 	}
@@ -42,11 +42,11 @@ func TestByLenCode(t *testing.T) {
 		{row{size: 2048}, codeZ1},
 		{row{size: 4096}, codeZ2},
 		{row{size: 32768}, codeZ2},
-		{row{size: 4096, class: "solid-byte"}, codeSolid},
+		{row{size: 4096, payload: "solid-byte"}, codeSolid},
 	}
 	for _, item := range cases {
 		if got := byLenCode(item.item); got != item.want {
-			t.Errorf("byLenCode(%d, %s) = %d, want %d", item.item.size, item.item.class, got, item.want)
+			t.Errorf("byLenCode(%d, %s) = %d, want %d", item.item.size, item.item.payload, got, item.want)
 		}
 	}
 }
@@ -107,7 +107,7 @@ func TestParseRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if item.side != "rust" || item.kind != "meta" || item.class != "structured" ||
+	if item.side != "rust" || item.content != "meta" || item.payload != "structured" ||
 		item.size != 4096 || item.z1 != 2000 || item.z3ns != 35000 {
 		t.Fatalf("unexpected row: %+v", item)
 	}

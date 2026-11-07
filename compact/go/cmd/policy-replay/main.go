@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"yumedisk/compact"
 )
 
 const (
@@ -33,21 +35,21 @@ var bandwidths = []float64{1, 0.1, 0.02}
 var bandwidthLabels = []string{"1Gbps", "100Mbps", "20Mbps"}
 
 type row struct {
-	side   string
-	fs     string
-	region string
-	kind   string
-	class  string
-	id     string
-	size   int
-	z1     int
-	z2     int
-	z3     int
-	flate4 int
-	flate8 int
-	z1ns   int64
-	z2ns   int64
-	z3ns   int64
+	side    string
+	fs      string
+	region  string
+	content string
+	payload string
+	id      string
+	size    int
+	z1      int
+	z2      int
+	z3      int
+	flate4  int
+	flate8  int
+	z1ns    int64
+	z2ns    int64
+	z3ns    int64
 }
 
 type cand struct {
@@ -95,10 +97,18 @@ func main() {
 	var outPath string
 	var decodeNS int64
 	var holdout float64
+	var online bool
+	var scenario string
+	var b1 float64
+	var b2 float64
 	flag.StringVar(&tsvPaths, "tsv", "", "逗号分开的 corpus-measure TSV")
 	flag.StringVar(&outPath, "out", "", "报告 TSV 路径；空则写 stdout")
 	flag.Int64Var(&decodeNS, "decode-ns", 0, "每字节解码耗时（ns），默认 0 并标注")
 	flag.Float64Var(&holdout, "holdout", 0.5, "按 id 稳定切分的验证集比例；0 表示全量回放")
+	flag.BoolVar(&online, "online", false, "追加在线策略模拟")
+	flag.StringVar(&scenario, "scenario", "bstep", "在线场景：bstep 或 phase")
+	flag.Float64Var(&b1, "b1", 1, "在线场景的第一段带宽（Gbps）")
+	flag.Float64Var(&b2, "b2", 0.02, "在线场景的第二段带宽（Gbps）")
 	flag.Parse()
 	if tsvPaths == "" {
 		fmt.Fprintln(os.Stderr, "usage: policy-replay -tsv a.tsv,b.tsv [-out report.tsv]")
@@ -132,6 +142,9 @@ func main() {
 	sort.Strings(sides)
 
 	report := buildReport(sides, rowsBySide, decodeNS, holdout)
+	if online {
+		report += buildOnlineReport(sides, rowsBySide, decodeNS, holdout, scenario, b1, b2)
+	}
 	if outPath == "" {
 		fmt.Print(report)
 		return
@@ -313,6 +326,288 @@ func buildReport(sides []string, rowsBySide map[string][]row, decodeNS int64, ho
 	return out.String()
 }
 
+type onlineEntry struct {
+	item  row
+	phase string
+}
+
+type onlinePhase struct {
+	rows   int
+	online float64
+	static float64
+	oracle float64
+	codes  map[string]int
+}
+
+type onlineBucket struct {
+	phase  string
+	bucket string
+	rows   int
+	online float64
+	static float64
+	oracle float64
+	codes  map[string]int
+}
+
+var onlinePhases = []string{"meta", "jpg", "pcm", "ttf", "text", "large", "other"}
+
+func buildOnlineReport(sides []string, rowsBySide map[string][]row, decodeNS int64, holdout float64, scenario string, b1, b2 float64) string {
+	var out strings.Builder
+	out.WriteString("#online\n")
+	out.WriteString("side\tscenario\trows\tt_online\tt_static\tt_oracle\tt_by_len\tonline_static\tonline_oracle\tonline_by_len\twire\tencode\tfallback\tswitches\texplorations\n")
+	out.WriteString("#phase\n")
+	out.WriteString("side\tphase\trows\tt_online\tt_static\tt_oracle\n")
+	out.WriteString("#online-code\n")
+	out.WriteString("side\tphase\tcode\tcount\n")
+	out.WriteString("#online-bucket\n")
+	out.WriteString("side\tphase\tbucket\trows\tt_online\tt_static\tt_oracle\tcodes\n")
+
+	for _, side := range sides {
+		train, validate := splitRows(rowsBySide[side], holdout)
+		buckets := buildBuckets(train, decodeNS)
+		policy := compact.NewAdaptivePolicy()
+		seedAdaptivePolicy(policy, buckets)
+		ordered := orderOnlineRows(validate, scenario)
+
+		var totalOnline, totalStatic, totalOracle, totalByLen float64
+		var wire, encode, fallback, switches int
+		last := map[string]int{}
+		phaseOrder := make([]string, 0, 8)
+		phaseSeen := map[string]bool{}
+		phaseStats := map[string]*onlinePhase{}
+		bucketOrder := make([]string, 0, 64)
+		bucketStats := map[string]*onlineBucket{}
+
+		for index, entry := range ordered {
+			item := entry.item
+			trueB := b1
+			if scenario == "bstep" && index >= len(ordered)/2 {
+				trueB = b2
+			}
+			band := closestBand(trueB)
+			key := item.bucket()
+
+			code := chooseOnlineCode(policy, item, key)
+			id := int(code)
+			if !hasTiming(item, id) || !isValid(item, id) {
+				id = codeRaw
+			}
+			body := effectiveBody(item, id)
+			enc := encOf(item, id)
+			cost, ok := costNS(item, id, trueB, decodeNS)
+			if !ok {
+				id = codeRaw
+				body = item.size
+				enc = 0
+				cost, _ = costNS(item, codeRaw, trueB, decodeNS)
+			}
+			totalOnline += cost
+			wire += body
+			if id != codeRaw && id != codeSolid {
+				encode++
+			}
+			if (id == codeZ1 || id == codeZ2 || id == codeZ3) && body == item.size {
+				fallback++
+			}
+			if previous, ok := last[key]; ok && previous != id {
+				switches++
+			}
+			last[key] = id
+
+			staticCode := codeRaw
+			if b, ok := buckets[key]; ok {
+				staticCode = b.bestAt[band]
+			}
+			if !hasTiming(item, staticCode) || !isValid(item, staticCode) {
+				staticCode = codeRaw
+			}
+			staticCost, _ := costNS(item, staticCode, trueB, decodeNS)
+			totalStatic += staticCost
+
+			oracle := oracleCode(trueB, decodeNS)(item)
+			oracleCost, _ := costNS(item, oracle, trueB, decodeNS)
+			totalOracle += oracleCost
+
+			byLenID := byLenCode(item)
+			if !hasTiming(item, byLenID) || !isValid(item, byLenID) {
+				byLenID = codeRaw
+			}
+			byLenCost, _ := costNS(item, byLenID, trueB, decodeNS)
+			totalByLen += byLenCost
+
+			if item.payload != "solid-byte" {
+				policy.ObserveWrite(body, simulatedBusyNS(body, trueB, index))
+				policy.Observe(key, byte(id), item.size, body, enc)
+			}
+
+			phase := entry.phase
+			if !phaseSeen[phase] {
+				phaseSeen[phase] = true
+				phaseOrder = append(phaseOrder, phase)
+			}
+			stats := phaseStats[phase]
+			if stats == nil {
+				stats = &onlinePhase{codes: map[string]int{}}
+				phaseStats[phase] = stats
+			}
+			stats.rows++
+			stats.online += cost
+			stats.static += staticCost
+			stats.oracle += oracleCost
+			stats.codes[codeName(id)]++
+
+			bucketKey := phase + "\t" + key
+			bucketEntry := bucketStats[bucketKey]
+			if bucketEntry == nil {
+				bucketEntry = &onlineBucket{phase: phase, bucket: key, codes: map[string]int{}}
+				bucketStats[bucketKey] = bucketEntry
+				bucketOrder = append(bucketOrder, bucketKey)
+			}
+			bucketEntry.rows++
+			bucketEntry.online += cost
+			bucketEntry.static += staticCost
+			bucketEntry.oracle += oracleCost
+			bucketEntry.codes[codeName(id)]++
+		}
+
+		fmt.Fprintf(&out, "%s\t%s\t%d\t%.0f\t%.0f\t%.0f\t%.0f\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\n",
+			side, scenario, len(ordered), totalOnline, totalStatic, totalOracle, totalByLen,
+			ratio(totalOnline, totalStatic), ratio(totalOnline, totalOracle), ratio(totalOnline, totalByLen),
+			wire, encode, fallback, switches, policy.Explorations())
+
+		for _, phase := range phaseOrder {
+			stats := phaseStats[phase]
+			fmt.Fprintf(&out, "%s\t%s\t%d\t%.0f\t%.0f\t%.0f\n",
+				side, phase, stats.rows, stats.online, stats.static, stats.oracle)
+		}
+		for _, phase := range phaseOrder {
+			stats := phaseStats[phase]
+			for _, code := range []string{"raw", "zstd-1", "zstd-3", "zstd-high", "solid-byte", "flate-4k", "flate-8k"} {
+				if count := stats.codes[code]; count > 0 {
+					fmt.Fprintf(&out, "%s\t%s\t%s\t%d\n", side, phase, code, count)
+				}
+			}
+		}
+		for _, bucketKey := range bucketOrder {
+			entry := bucketStats[bucketKey]
+			fmt.Fprintf(&out, "%s\t%s\t%s\t%d\t%.0f\t%.0f\t%.0f\t%s\n",
+				side, entry.phase, entry.bucket, entry.rows,
+				entry.online, entry.static, entry.oracle, formatOnlineCodes(entry.codes))
+		}
+	}
+	return out.String()
+}
+
+func formatOnlineCodes(codes map[string]int) string {
+	order := []string{"raw", "zstd-1", "zstd-3", "zstd-high", "solid-byte", "flate-4k", "flate-8k"}
+	parts := make([]string, 0, len(codes))
+	for _, code := range order {
+		if count := codes[code]; count > 0 {
+			parts = append(parts, fmt.Sprintf("%s:%d", code, count))
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func seedAdaptivePolicy(policy *compact.AdaptivePolicy, buckets map[string]*bucket) {
+	codes := []struct {
+		code byte
+		id   int
+	}{
+		{compact.CodecZstd1, codeZ1},
+		{compact.CodecZstd3, codeZ2},
+		{compact.CodecZstdHigh, codeZ3},
+	}
+	for _, b := range buckets {
+		for _, c := range codes {
+			saving, cpu, ok := bucketStats(b, c.id)
+			if ok && cpu > 0 {
+				policy.Seed(b.key, c.code, saving, cpu, 8)
+			}
+		}
+	}
+}
+
+func orderOnlineRows(rows []row, scenario string) []onlineEntry {
+	entries := make([]onlineEntry, 0, len(rows))
+	if scenario == "phase" {
+		for _, item := range rows {
+			entries = append(entries, onlineEntry{item: item, phase: phaseLabel(item)})
+		}
+		sort.SliceStable(entries, func(i, j int) bool {
+			return phaseRank(entries[i].item) < phaseRank(entries[j].item)
+		})
+		return entries
+	}
+	half := len(rows) / 2
+	for index, item := range rows {
+		phase := "first"
+		if index >= half {
+			phase = "second"
+		}
+		entries = append(entries, onlineEntry{item: item, phase: phase})
+	}
+	return entries
+}
+
+func phaseRank(item row) int {
+	if item.content == "meta" {
+		return 0
+	}
+	switch item.content {
+	case "jpg":
+		return 1
+	case "pcm":
+		return 2
+	case "ttf":
+		return 3
+	case "text":
+		return 4
+	case "large":
+		return 5
+	}
+	return 6
+}
+
+func phaseLabel(item row) string {
+	return onlinePhases[phaseRank(item)]
+}
+
+func chooseOnlineCode(policy *compact.AdaptivePolicy, item row, key string) byte {
+	if item.payload == "solid-byte" {
+		return byte(codeSolid)
+	}
+	return policy.Choose(key, item.size)
+}
+
+func simulatedBusyNS(bytes int, gbps float64, index int) int64 {
+	if bytes <= 0 || gbps <= 0 {
+		return 1
+	}
+	modulation := 1 + 0.02*math.Sin(float64(index)*0.7)
+	ns := 8 * float64(bytes) / (gbps * modulation)
+	if ns < 1 {
+		return 1
+	}
+	return int64(ns)
+}
+
+func closestBand(gbps float64) int {
+	if gbps <= 0 {
+		return 0
+	}
+	best := 0
+	bestDiff := math.Inf(1)
+	for index, candidate := range bandwidths {
+		diff := math.Abs(math.Log(gbps / candidate))
+		if diff < bestDiff {
+			bestDiff = diff
+			best = index
+		}
+	}
+	return best
+}
+
 func buildBuckets(rows []row, decodeNS int64) map[string]*bucket {
 	buckets := map[string]*bucket{}
 	for _, item := range rows {
@@ -342,7 +637,7 @@ func isComplete(item row) bool {
 }
 
 func (r row) bucket() string {
-	return r.kind + "|" + r.class + "|" + strconv.Itoa(r.size)
+	return r.content + "|" + r.payload + "|" + strconv.Itoa(r.size)
 }
 
 func codeName(id int) string {
@@ -400,9 +695,9 @@ func hasTiming(r row, id int) bool {
 
 func isValid(r row, id int) bool {
 	if id == codeSolid {
-		return r.class == "solid-byte"
+		return r.payload == "solid-byte"
 	}
-	if r.class == "solid-byte" {
+	if r.payload == "solid-byte" {
 		return id == codeRaw
 	}
 	return true
@@ -449,7 +744,7 @@ func costNS(r row, id int, gbps float64, decodeNS int64) (float64, bool) {
 }
 
 func byLenCode(r row) int {
-	if r.class == "solid-byte" {
+	if r.payload == "solid-byte" {
 		return codeSolid
 	}
 	if r.size < 1024 {
@@ -768,21 +1063,21 @@ func parseRow(fields []string) (row, error) {
 		return row{}, fmt.Errorf("zstd_high_ns: %w", err)
 	}
 	return row{
-		side:   fields[0],
-		fs:     fields[1],
-		region: fields[2],
-		kind:   fields[3],
-		class:  fields[6],
-		id:     fields[5],
-		size:   size,
-		z1:     z1,
-		z2:     z2,
-		z3:     z3,
-		flate4: flate4,
-		flate8: flate8,
-		z1ns:   z1ns,
-		z2ns:   z2ns,
-		z3ns:   z3ns,
+		side:    fields[0],
+		fs:      fields[1],
+		region:  fields[2],
+		content: fields[3],
+		payload: fields[6],
+		id:      fields[5],
+		size:    size,
+		z1:      z1,
+		z2:      z2,
+		z3:      z3,
+		flate4:  flate4,
+		flate8:  flate8,
+		z1ns:    z1ns,
+		z2ns:    z2ns,
+		z3ns:    z3ns,
 	}, nil
 }
 
