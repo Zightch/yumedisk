@@ -8,6 +8,14 @@ use super::protocol_client::ProtocolStatusCode;
 use super::protocol_client::SessionOpenRequest;
 use super::protocol_client::SessionOpenResponse;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOpenInfo {
+    pub session_id: u64,
+    pub selected_compact_version: u16,
+    pub server_compact_versions: Vec<u16>,
+    pub warning: u8,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionOpener {
     connection: Arc<GatewayConnection>,
@@ -18,12 +26,15 @@ impl SessionOpener {
         Self { connection }
     }
 
-    pub fn open(&self, grant: &AuthGrant) -> Result<u64, NetworkClientError> {
+    pub fn open(&self, grant: &AuthGrant) -> Result<SessionOpenInfo, NetworkClientError> {
         self.connection.begin_session_open()?;
 
+        let mut compact_versions = vec![compact::VERSION_RAW];
+        compact_versions.extend_from_slice(compact::supported_versions());
         let request_id = self.connection.allocate_request_id();
         let payload = SessionOpenRequest {
             auth_id: grant.auth_id(),
+            compact_versions,
         }
         .encode_request(request_id)
         .map_err(NetworkClientError::Protocol)?;
@@ -55,7 +66,12 @@ impl SessionOpener {
         }
         self.connection.consume_auth_grant(grant.auth_id());
 
-        Ok(response.session_id)
+        Ok(SessionOpenInfo {
+            session_id: response.session_id,
+            selected_compact_version: response.selected_compact_version,
+            server_compact_versions: response.server_compact_versions,
+            warning: response.warning,
+        })
     }
 }
 
@@ -81,6 +97,9 @@ fn map_session_open_error<'a>(
         }
         ProtocolClientError::GatewayStatus(ProtocolStatusCode::ErrSessionOpenRejected) => {
             NetworkClientError::OpenRejected
+        }
+        ProtocolClientError::GatewayStatus(ProtocolStatusCode::ErrCompressionVersionMismatch) => {
+            NetworkClientError::CompressionVersionMismatch
         }
         other => NetworkClientError::Protocol(other),
     }
@@ -122,8 +141,23 @@ mod tests {
             let header =
                 crate::network::parse_request_header(&request).expect("parse session open");
             assert_eq!(header.op_code, ClientOperationCode::SessionOpen);
-            assert_eq!(&request[HEADER_SIZE..], &88u64.to_be_bytes());
+            assert_eq!(&request[HEADER_SIZE..HEADER_SIZE + 8], &88u64.to_be_bytes());
+            assert_eq!(request[HEADER_SIZE + 8], 2);
+            assert_eq!(
+                &request[HEADER_SIZE + 9..HEADER_SIZE + 11],
+                &0u16.to_be_bytes()
+            );
+            assert_eq!(
+                &request[HEADER_SIZE + 11..HEADER_SIZE + 13],
+                &1u16.to_be_bytes()
+            );
 
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u16.to_be_bytes());
+            body.push(2);
+            body.push(0);
+            body.extend_from_slice(&0u16.to_be_bytes());
+            body.extend_from_slice(&1u16.to_be_bytes());
             let response = ProtocolHeader {
                 protocol_version: PROTOCOL_VERSION,
                 header_len: HEADER_SIZE as u8,
@@ -134,7 +168,7 @@ mod tests {
                 request_id: header.request_id,
                 session_id: 77,
             }
-            .encode(&[]);
+            .encode(&body);
             write_frame(&mut stream, &response).expect("write session open response");
             thread::sleep(Duration::from_millis(20));
         });
@@ -147,8 +181,11 @@ mod tests {
             .register_auth_grant(grant.auth_id(), grant.disk_id().to_string())
             .expect("register auth grant should succeed");
 
-        let session_id = opener.open(&grant).expect("open should succeed");
-        assert_eq!(session_id, 77);
+        let open_info = opener.open(&grant).expect("open should succeed");
+        assert_eq!(open_info.session_id, 77);
+        assert_eq!(open_info.selected_compact_version, 1);
+        assert_eq!(open_info.server_compact_versions, vec![0, 1]);
+        assert_eq!(open_info.warning, 0);
         assert!(connection.is_session_active(77));
         assert_eq!(connection.phase_name(), "idle");
 

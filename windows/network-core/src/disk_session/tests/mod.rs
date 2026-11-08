@@ -149,6 +149,12 @@ fn serve_reconnect_open_with_metadata(
 
     let open = read_next_request(stream, buffer, ClientOperationCode::SessionOpen);
     let open_header = crate::network::parse_request_header(&open).expect("parse open");
+    let mut open_body = Vec::new();
+    open_body.extend_from_slice(&1u16.to_be_bytes());
+    open_body.push(2);
+    open_body.push(0);
+    open_body.extend_from_slice(&0u16.to_be_bytes());
+    open_body.extend_from_slice(&1u16.to_be_bytes());
     let open_response = ProtocolHeader {
         protocol_version: PROTOCOL_VERSION,
         header_len: HEADER_SIZE as u8,
@@ -159,7 +165,7 @@ fn serve_reconnect_open_with_metadata(
         request_id: open_header.request_id,
         session_id,
     }
-    .encode(&[]);
+    .encode(&open_body);
     write_frame(stream, &open_response).expect("write open response");
 
     let describe = read_next_request(stream, buffer, ClientOperationCode::SessionDescribe);

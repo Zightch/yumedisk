@@ -83,7 +83,7 @@ impl ReconnectSession {
             let grant = authenticator.authenticate_with_credentials(&self.credentials)?;
             let opener = SessionOpener::new(Arc::clone(connection));
             let session_id = match opener.open(&grant) {
-                Ok(session_id) => session_id,
+                Ok(open_info) => open_info.session_id,
                 Err(error) => {
                     if matches!(error, NetworkClientError::OpenRejected) {
                         connection.discard_auth_grant(grant.auth_id());

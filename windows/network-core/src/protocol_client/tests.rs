@@ -92,12 +92,25 @@ fn auth_finish_request_and_response_match_documented_layout() {
 
 #[test]
 fn session_open_request_and_response_follow_new_wire() {
-    let payload = SessionOpenRequest { auth_id: 88 }
-        .encode_request(12)
-        .expect("encode should succeed");
+    let payload = SessionOpenRequest {
+        auth_id: 88,
+        compact_versions: vec![0, 1],
+    }
+    .encode_request(12)
+    .expect("encode should succeed");
     assert_eq!(payload[2], ClientOperationCode::SessionOpen as u8);
-    assert_eq!(&payload[HEADER_SIZE..], &88u64.to_be_bytes());
+    let body = &payload[HEADER_SIZE..];
+    assert_eq!(&body[0..8], &88u64.to_be_bytes());
+    assert_eq!(body[8], 2);
+    assert_eq!(&body[9..11], &0u16.to_be_bytes());
+    assert_eq!(&body[11..13], &1u16.to_be_bytes());
 
+    let mut body = Vec::new();
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.push(2);
+    body.push(0);
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&1u16.to_be_bytes());
     let response_payload = ProtocolHeader {
         protocol_version: PROTOCOL_VERSION,
         header_len: HEADER_LEN,
@@ -108,10 +121,13 @@ fn session_open_request_and_response_follow_new_wire() {
         request_id: 12,
         session_id: 99,
     }
-    .encode(&[]);
+    .encode(&body);
     let response =
         SessionOpenResponse::decode_response(&response_payload, 12).expect("decode should succeed");
     assert_eq!(response.session_id, 99);
+    assert_eq!(response.selected_compact_version, 1);
+    assert_eq!(response.server_compact_versions, vec![0, 1]);
+    assert_eq!(response.warning, 0);
 }
 
 #[test]

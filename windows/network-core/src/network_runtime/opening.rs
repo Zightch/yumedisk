@@ -84,7 +84,8 @@ impl NetworkRuntime {
                 Arc::clone(&acquired.connection),
             );
             let grant = authenticator.authenticate_with_credentials(&request.credentials)?;
-            let session_id = SessionOpener::new(Arc::clone(&acquired.connection)).open(&grant)?;
+            let open_info = SessionOpener::new(Arc::clone(&acquired.connection)).open(&grant)?;
+            let session_id = open_info.session_id;
             let metadata = match SessionDescriber::new(Arc::clone(&acquired.connection))
                 .describe(session_id)
             {

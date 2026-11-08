@@ -1,19 +1,25 @@
 use super::error::ProtocolClientError;
 use super::wire::{
-    BACKEND_ID_BYTES, ClientOperationCode, FLAG_NOTICE, HEADER_LEN, HEADER_SIZE, PROTOCOL_VERSION,
-    ProtocolHeader, ProtocolStatusCode, SESSION_CLOSE_NOTICE_BYTES,
-    SESSION_DESCRIBE_RESPONSE_BYTES, SESSION_FLAG_READ_ONLY, decode_success_response, parse_header,
+    BACKEND_ID_BYTES, ClientOperationCode, FLAG_NOTICE, HEADER_LEN, HEADER_SIZE,
+    MAX_COMPACT_VERSIONS, PROTOCOL_VERSION, ProtocolHeader, ProtocolStatusCode,
+    SESSION_CLOSE_NOTICE_BYTES, SESSION_DESCRIBE_RESPONSE_BYTES, SESSION_FLAG_READ_ONLY,
+    SESSION_OPEN_REQUEST_HEADER_BYTES, SESSION_OPEN_RESPONSE_HEADER_BYTES,
+    SESSION_OPEN_WARNING_NO_COMMON, decode_success_response, parse_header,
     validate_non_zero_session_id,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOpenRequest {
     pub auth_id: u64,
+    pub compact_versions: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOpenResponse {
     pub session_id: u64,
+    pub selected_compact_version: u16,
+    pub server_compact_versions: Vec<u16>,
+    pub warning: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,10 +57,20 @@ impl SessionOpenRequest {
         if self.auth_id == 0 {
             return Err(ProtocolClientError::InvalidBody("auth_id"));
         }
+        if !compact::validate_versions(&self.compact_versions) {
+            return Err(ProtocolClientError::InvalidBody("compact_versions"));
+        }
 
+        let mut body =
+            Vec::with_capacity(SESSION_OPEN_REQUEST_HEADER_BYTES + self.compact_versions.len() * 2);
+        body.extend_from_slice(&self.auth_id.to_be_bytes());
+        body.push(self.compact_versions.len() as u8);
+        for version in &self.compact_versions {
+            body.extend_from_slice(&version.to_be_bytes());
+        }
         Ok(
             ProtocolHeader::new_request(ClientOperationCode::SessionOpen, request_id, 0)?
-                .encode(&self.auth_id.to_be_bytes()),
+                .encode(&body),
         )
     }
 }
@@ -76,14 +92,45 @@ impl SessionOpenResponse {
                 actual: 0,
             });
         }
-        if !body.is_empty() {
+        if body.len() < SESSION_OPEN_RESPONSE_HEADER_BYTES {
             return Err(ProtocolClientError::InvalidBody(
                 "session_open_response_body",
             ));
         }
+        let selected_compact_version = u16::from_be_bytes([body[0], body[1]]);
+        let count = body[2] as usize;
+        let warning = body[3];
+        if count == 0
+            || count > MAX_COMPACT_VERSIONS
+            || warning > SESSION_OPEN_WARNING_NO_COMMON
+            || body.len() != SESSION_OPEN_RESPONSE_HEADER_BYTES + count * 2
+        {
+            return Err(ProtocolClientError::InvalidBody(
+                "session_open_response_body",
+            ));
+        }
+        let mut server_compact_versions = Vec::with_capacity(count);
+        for index in 0..count {
+            let offset = SESSION_OPEN_RESPONSE_HEADER_BYTES + index * 2;
+            server_compact_versions.push(u16::from_be_bytes([body[offset], body[offset + 1]]));
+        }
+        if !compact::validate_versions(&server_compact_versions) {
+            return Err(ProtocolClientError::InvalidBody("compact_versions"));
+        }
+        if selected_compact_version != 0
+            && !server_compact_versions.contains(&selected_compact_version)
+        {
+            return Err(ProtocolClientError::InvalidBody("selected_compact_version"));
+        }
+        if warning == SESSION_OPEN_WARNING_NO_COMMON && selected_compact_version != 0 {
+            return Err(ProtocolClientError::InvalidBody("session_open_warning"));
+        }
 
         Ok(Self {
             session_id: header.session_id,
+            selected_compact_version,
+            server_compact_versions,
+            warning,
         })
     }
 }
