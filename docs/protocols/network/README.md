@@ -148,6 +148,8 @@ Bootstrap 规则：
 协议层的固定约定：
 
 - `SessionOpen` 只负责打开会话
+- `SessionOpen` 同时交换 `compact_versions`，选定本次 session 使用的 compact 版本；详见 [client-gateway](client-gateway.md)
+- 当前协议版本为 `3`
 - `SessionOpen` 不返回 metadata 语义
 - `SessionDescribe(session_id)` 单独返回 session 绑定 metadata
 - 当前最小 metadata 集固定为：

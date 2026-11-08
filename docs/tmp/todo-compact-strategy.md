@@ -68,7 +68,7 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
 | 特征（第 4 项） | 未开始 |
 | 变换（第 5 项） | 未开始 |
 | compact 版本 Context | v1 Context 已有（Go/Rust）；v0 原生和 v2 未接 |
-| 版本协商（第 7 项） | proto 层完成；gateway/client 未接 |
+| 版本协商（第 7 项） | 已完成：proto/server/client、v0 回退和协议版本 3 |
 | 收拢 v1（第 8 项） | 未开始；v1 仍在 server/network-core 各一份 |
 | 数据面接线 | 未开始 |
 | A/B（第 9 项） | 未开始 |

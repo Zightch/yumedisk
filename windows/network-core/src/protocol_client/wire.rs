@@ -1,6 +1,6 @@
 use super::error::ProtocolClientError;
 
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 pub const HEADER_LEN: u8 = 24;
 pub const HEADER_SIZE: usize = 24;
 pub const FLAG_RESPONSE: u8 = 1 << 0;

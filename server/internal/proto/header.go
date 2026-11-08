@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	ProtocolVersion = 2
+	ProtocolVersion = 3
 	HeaderSize      = 24
 	FlagResponse    = 1 << 0
 	FlagNotice      = 1 << 1

@@ -232,20 +232,31 @@
 
 ### 请求 body
 
-固定长度 `8` 字节：
+变长：
 
 | 偏移 | 长度 | 字段 | 类型 |
 | --- | --- | --- | --- |
 | `0` | 8 | `auth_id` | `u64` |
+| `8` | 1 | `version_count` | `u8` |
+| `9` | `2 * N` | `compact_versions` | `u16[N]` |
 
-### 成功响应
+- `compact_versions` 升序、去重、最多 `64` 个，必须包含版本 `0`
+- 缺少版本 `0`、乱序、重复或长度不符都按 `BadBody` 拒绝
 
-协议层最小成功结果固定为：
+### 成功响应 body
 
-- `status_code = OK`
-- 响应头 `session_id = new_session_id`
+变长：
 
-成功响应体允许携带附加负载，但 `docs/network` 不定义其业务语义。
+| 偏移 | 长度 | 字段 | 类型 |
+| --- | --- | --- | --- |
+| `0` | 2 | `selected_compact_version` | `u16` |
+| `2` | 1 | `server_version_count` | `u8` |
+| `3` | 1 | `warning` | `u8` |
+| `4` | `2 * M` | `server_compact_versions` | `u16[M]` |
+
+- `selected_compact_version` 是双方 `>0` 版本集的最大交集；没有时选 `0`
+- 双方都有 `>0` 版本但没有共同 `>0` 版本时，`warning = 1`；任一侧只有 `{0}` 时 `warning = 0`
+- 任一侧缺版本 `0` 返回 `StatusCompressionVersionMismatch (0x1203)`
 
 ### 失败响应
 
