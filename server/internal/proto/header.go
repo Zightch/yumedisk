@@ -27,23 +27,24 @@ const (
 )
 
 const (
-	StatusOK                   = 0x0000
-	StatusProtocolVersion      = 0x1001
-	StatusBadHeader            = 0x1002
-	StatusBadBody              = 0x1003
-	StatusInvalidRequest       = 0x1004
-	StatusUnsupportedOp        = 0x1005
-	StatusAuthFailed           = 0x1101
-	StatusAuthExpired          = 0x1102
-	StatusAuthChallengeInvalid = 0x1103
-	StatusAuthIDInvalid        = 0x1104
-	StatusAuthIDExpired        = 0x1105
-	StatusSessionUnavailable   = 0x1201
-	StatusSessionOpenRejected  = 0x1202
-	StatusIOOutOfRange         = 0x1301
-	StatusIOLarge              = 0x1302
-	StatusIOReadOnly           = 0x1303
-	StatusIOFailed             = 0x1304
+	StatusOK                         = 0x0000
+	StatusProtocolVersion            = 0x1001
+	StatusBadHeader                  = 0x1002
+	StatusBadBody                    = 0x1003
+	StatusInvalidRequest             = 0x1004
+	StatusUnsupportedOp              = 0x1005
+	StatusAuthFailed                 = 0x1101
+	StatusAuthExpired                = 0x1102
+	StatusAuthChallengeInvalid       = 0x1103
+	StatusAuthIDInvalid              = 0x1104
+	StatusAuthIDExpired              = 0x1105
+	StatusSessionUnavailable         = 0x1201
+	StatusSessionOpenRejected        = 0x1202
+	StatusCompressionVersionMismatch = 0x1203
+	StatusIOOutOfRange               = 0x1301
+	StatusIOLarge                    = 0x1302
+	StatusIOReadOnly                 = 0x1303
+	StatusIOFailed                   = 0x1304
 )
 
 var (
