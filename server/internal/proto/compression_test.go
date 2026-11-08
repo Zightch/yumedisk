@@ -2,7 +2,10 @@ package proto
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
+
+	"yumedisk/compact"
 )
 
 func TestBuildReadResponseBodyUsesSolidByteBlock(t *testing.T) {
@@ -163,4 +166,32 @@ func incompressibleTestData(length int) []byte {
 		output = append(output, byte(state))
 	}
 	return output
+}
+
+func TestVersionZeroUsesNativeRawAndSolid(t *testing.T) {
+	data := bytes.Repeat([]byte("ABCDEFGH"), 1024)
+	body, err := BuildReadResponseBodyForVersion(data, compact.VersionRaw, DefaultDataPlaneConfig())
+	if err != nil {
+		t.Fatalf("build v0 body: %v", err)
+	}
+	if body[0] != CompressRaw {
+		t.Fatalf("v0 compressible code = %d, want raw", body[0])
+	}
+
+	solid := bytes.Repeat([]byte{0xCC}, 4096)
+	body, err = BuildReadResponseBodyForVersion(solid, compact.VersionRaw, DefaultDataPlaneConfig())
+	if err != nil {
+		t.Fatalf("build v0 solid body: %v", err)
+	}
+	if body[0] != CompressSolidByte {
+		t.Fatalf("v0 solid code = %d, want solid", body[0])
+	}
+
+	writeBody := make([]byte, WriteBodyHeaderSize+len(data))
+	binary.BigEndian.PutUint64(writeBody[0:8], 0)
+	binary.BigEndian.PutUint32(writeBody[8:12], uint32(len(data)))
+	writeBody[12] = CompressZstd1
+	if _, _, _, err := ParseReadWriteBodyForVersion(writeBody, compact.VersionRaw); err == nil {
+		t.Fatal("v0 must reject zstd-1")
+	}
 }
