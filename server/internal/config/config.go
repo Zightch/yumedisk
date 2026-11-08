@@ -57,6 +57,7 @@ type NetworkConfig struct {
 type StorerConfig struct {
 	Role            StorerRole
 	StorageFilePath string
+	RamSizeMB       uint64
 	ClaimCodeRW     string
 	ClaimCodeRO     string
 	Whole           StorerWholeConfig
@@ -97,32 +98,30 @@ func ConfigPathForExecutable(exePath string) string {
 	return filepath.Join(filepath.Dir(exePath), DefaultConfigFileName)
 }
 
-func LoadOrInitStorer(path string, stdin io.Reader, stdout io.Writer) (StorerConfig, bool, error) {
-	cfg, err := LoadStorer(path)
-	if err == nil {
-		return cfg, false, nil
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
-		return StorerConfig{}, false, err
+func LoadOrInitStorer(path string, stdout io.Writer) (StorerConfig, bool, error) {
+	if _, err := os.Stat(path); err == nil {
+		cfg, loadErr := LoadStorer(path)
+		return cfg, false, loadErr
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return StorerConfig{}, false, fmt.Errorf("stat config: %w", err)
 	}
 
-	cfg, err = promptAndCreateStorer(path, stdin, stdout)
+	cfg, err := createStorerTemplate(path, stdout)
 	if err != nil {
 		return StorerConfig{}, false, err
 	}
 	return cfg, true, nil
 }
 
-func LoadOrInitGateway(path string, stdin io.Reader, stdout io.Writer) (GatewayConfig, bool, error) {
-	cfg, err := LoadGateway(path)
-	if err == nil {
-		return cfg, false, nil
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
-		return GatewayConfig{}, false, err
+func LoadOrInitGateway(path string, stdout io.Writer) (GatewayConfig, bool, error) {
+	if _, err := os.Stat(path); err == nil {
+		cfg, loadErr := LoadGateway(path)
+		return cfg, false, loadErr
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return GatewayConfig{}, false, fmt.Errorf("stat config: %w", err)
 	}
 
-	cfg, err = promptAndCreateGateway(path, stdin, stdout)
+	cfg, err := createGatewayTemplate(path, stdout)
 	if err != nil {
 		return GatewayConfig{}, false, err
 	}
@@ -139,8 +138,7 @@ func LoadStorer(path string) (StorerConfig, error) {
 		Role:            StorerRole(getString(values, "role", "")),
 		StorageFilePath: getString(values, "storage_file_path", ""),
 		ClaimCodeRW:     getString(values, "claim_code_rw", ""),
-		ClaimCodeRO:     getString(values, "claim_code_ro", ""),
-		Whole: StorerWholeConfig{
+		ClaimCodeRO:     getString(values, "claim_code_ro", ""), Whole: StorerWholeConfig{
 			ListenAddr:      getString(values, "whole.listen_addr", DefaultWholeListenAddr),
 			TLSCertFilePath: getString(values, "whole.tls_cert_file_path", ""),
 			TLSKeyFilePath:  getString(values, "whole.tls_key_file_path", ""),
@@ -152,6 +150,11 @@ func LoadStorer(path string) (StorerConfig, error) {
 			TLSKeyFilePath:  getString(values, "storer.tls_key_file_path", ""),
 		},
 		Network: DefaultNetworkConfig(),
+	}
+	if value, ok, err := getUint64(values, "ram_size"); err != nil {
+		return StorerConfig{}, err
+	} else if ok {
+		cfg.RamSizeMB = value
 	}
 	if value, ok, err := getBool(values, "network.compression_enabled"); err != nil {
 		return StorerConfig{}, err
@@ -220,10 +223,14 @@ func SaveStorer(path string, cfg StorerConfig) error {
 		return fmt.Errorf("create config directory: %w", err)
 	}
 
+	storageLine := fmt.Sprintf("storage_file_path = %q", cfg.StorageFilePath)
+	if cfg.RamSizeMB > 0 {
+		storageLine = fmt.Sprintf("ram_size = %d", cfg.RamSizeMB)
+	}
 	content := fmt.Sprintf(
-		"role = %q\nstorage_file_path = %q\nclaim_code_rw = %q\nclaim_code_ro = %q\n\n[whole]\nlisten_addr = %q\ntls_cert_file_path = %q\ntls_key_file_path = %q\n\n[storer]\ngateway_addr = %q\ngateway_token = %q\ntls_enabled = %t\ntls_cert_file_path = %q\ntls_key_file_path = %q\ntls_ca_file_paths = %s\n\n[network]\ncompression_enabled = %t\n",
+		"role = %q\n%s\nclaim_code_rw = %q\nclaim_code_ro = %q\n\n[whole]\nlisten_addr = %q\ntls_cert_file_path = %q\ntls_key_file_path = %q\n\n[storer]\ngateway_addr = %q\ngateway_token = %q\ntls_enabled = %t\ntls_cert_file_path = %q\ntls_key_file_path = %q\ntls_ca_file_paths = %s\n\n[network]\ncompression_enabled = %t\n",
 		string(cfg.Role),
-		cfg.StorageFilePath,
+		storageLine,
 		cfg.ClaimCodeRW,
 		cfg.ClaimCodeRO,
 		cfg.Whole.ListenAddr,
@@ -275,8 +282,10 @@ func (c StorerConfig) Validate() error {
 		return fmt.Errorf("invalid role: %q", c.Role)
 	}
 
-	if strings.TrimSpace(c.StorageFilePath) == "" {
-		return errors.New("storage_file_path must not be empty")
+	hasStorageFile := strings.TrimSpace(c.StorageFilePath) != ""
+	hasRAM := c.RamSizeMB > 0
+	if hasStorageFile == hasRAM {
+		return errors.New("exactly one of storage_file_path or ram_size must be configured")
 	}
 	materialRW, err := auth.ParseClaimCode(c.ClaimCodeRW)
 	if err != nil {
@@ -319,6 +328,25 @@ func (c StorerConfig) Validate() error {
 
 func (c StorerConfig) ClaimMaterialRW() (auth.Material, error) {
 	return auth.ParseClaimCode(c.ClaimCodeRW)
+}
+
+func (c StorerConfig) RamSizeBytes() (uint64, error) {
+	if c.RamSizeMB == 0 {
+		return 0, errors.New("ram_size is not configured")
+	}
+	const maxUint64 = ^uint64(0)
+	const bytesPerMB = uint64(1024 * 1024)
+	if c.RamSizeMB > maxUint64/bytesPerMB {
+		return 0, errors.New("ram_size is too large")
+	}
+	return c.RamSizeMB * bytesPerMB, nil
+}
+
+func (c StorerConfig) StorageDescription() string {
+	if c.RamSizeMB > 0 {
+		return fmt.Sprintf("ram:%dMB", c.RamSizeMB)
+	}
+	return c.StorageFilePath
 }
 
 func (c StorerConfig) ClaimMaterialRO() (auth.Material, bool, error) {
@@ -399,32 +427,20 @@ func (c NetworkConfig) CompressionEnabled() bool {
 	return c.compressionEnabled
 }
 
-func promptAndCreateStorer(path string, stdin io.Reader, stdout io.Writer) (StorerConfig, error) {
-	reader := bufio.NewReader(stdin)
-
-	roleText, err := promptLine(reader, stdout, "role", string(StorerRoleWhole))
-	if err != nil {
-		return StorerConfig{}, err
-	}
-	role := StorerRole(roleText)
-	if role != StorerRoleWhole && role != StorerRoleStorer {
-		return StorerConfig{}, fmt.Errorf("invalid role: %q", role)
-	}
-
-	storageFilePath, err := promptLine(reader, stdout, "storage_file_path", "data/disk.img")
-	if err != nil {
-		return StorerConfig{}, err
-	}
-
+func createStorerTemplate(path string, stdout io.Writer) (StorerConfig, error) {
 	claimCodeRW, err := auth.GenerateClaimCode(DefaultClaimSecretLen)
 	if err != nil {
 		return StorerConfig{}, fmt.Errorf("generate claim_code_rw: %w", err)
 	}
+	claimCodeRO, err := auth.GenerateClaimCode(DefaultClaimSecretLen)
+	if err != nil {
+		return StorerConfig{}, fmt.Errorf("generate claim_code_ro: %w", err)
+	}
 
 	cfg := StorerConfig{
-		Role:            role,
-		StorageFilePath: storageFilePath,
-		ClaimCodeRW:     claimCodeRW,
+		Role:        StorerRoleStorer,
+		ClaimCodeRW: claimCodeRW,
+		ClaimCodeRO: claimCodeRO,
 		Whole: StorerWholeConfig{
 			ListenAddr: DefaultWholeListenAddr,
 		},
@@ -433,82 +449,56 @@ func promptAndCreateStorer(path string, stdin io.Reader, stdout io.Writer) (Stor
 		},
 		Network: DefaultNetworkConfig(),
 	}
-
-	switch role {
-	case StorerRoleWhole:
-		cfg.Whole.ListenAddr, err = promptLine(reader, stdout, "whole.listen_addr", DefaultWholeListenAddr)
-		if err != nil {
-			return StorerConfig{}, err
-		}
-		cfg.Whole.TLSCertFilePath, err = promptRequiredLine(reader, stdout, "whole.tls_cert_file_path")
-		if err != nil {
-			return StorerConfig{}, err
-		}
-		cfg.Whole.TLSKeyFilePath, err = promptRequiredLine(reader, stdout, "whole.tls_key_file_path")
-		if err != nil {
-			return StorerConfig{}, err
-		}
-	case StorerRoleStorer:
-		cfg.Storer.GatewayAddr, err = promptLine(reader, stdout, "storer.gateway_addr", DefaultStorerGatewayAddr)
-		if err != nil {
-			return StorerConfig{}, err
-		}
-		cfg.Storer.GatewayToken, err = promptRequiredLine(reader, stdout, "storer.gateway_token")
-		if err != nil {
-			return StorerConfig{}, err
-		}
-	}
-
-	enableRO, err := promptYesNo(reader, stdout, "enable_read_only_export", false)
-	if err != nil {
-		return StorerConfig{}, err
-	}
-	if enableRO {
-		cfg.ClaimCodeRO, err = auth.GenerateClaimCode(DefaultClaimSecretLen)
-		if err != nil {
-			return StorerConfig{}, fmt.Errorf("generate claim_code_ro: %w", err)
-		}
-	}
-
-	if err := SaveStorer(path, cfg); err != nil {
+	if err := writeStorerTemplate(path, cfg); err != nil {
 		return StorerConfig{}, err
 	}
 	cfg.configDir = filepath.Dir(path)
 
-	fmt.Fprintf(stdout, "generated claim_code_rw = %s\n", cfg.ClaimCodeRW)
-	if strings.TrimSpace(cfg.ClaimCodeRO) != "" {
-		fmt.Fprintf(stdout, "generated claim_code_ro = %s\n", cfg.ClaimCodeRO)
-	}
+	fmt.Fprintf(stdout, "claim_code_rw = %s\nclaim_code_ro = %s\n", cfg.ClaimCodeRW, cfg.ClaimCodeRO)
+	fmt.Fprintln(stdout, "配置文件已就绪，你可以先对其进行配置，程序退出")
 	return cfg, nil
 }
 
-func promptAndCreateGateway(path string, stdin io.Reader, stdout io.Writer) (GatewayConfig, error) {
-	reader := bufio.NewReader(stdin)
+func writeStorerTemplate(path string, cfg StorerConfig) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create config directory: %w", err)
+	}
+	content := fmt.Sprintf(`role = %q                    # 运行模式: whole 或 storer
+storage_file_path = %q             # 存储文件路径（需为已初始化的非零大小文件）
+# ram_size = 1024                  # 内存盘大小，单位 MB；与 storage_file_path 互斥
+claim_code_rw = %q
+claim_code_ro = %q
 
-	clientListenAddr, err := promptLine(reader, stdout, "client.listen_addr", DefaultGatewayClientListenAddr)
-	if err != nil {
-		return GatewayConfig{}, err
+[whole]
+listen_addr = %q
+tls_cert_file_path = ""
+tls_key_file_path = ""
+
+[storer]
+gateway_addr = %q
+gateway_token = ""
+tls_enabled = false
+tls_cert_file_path = ""
+tls_key_file_path = ""
+tls_ca_file_paths = []
+
+[network]
+compression_enabled = true
+`,
+		string(cfg.Role),
+		cfg.StorageFilePath,
+		cfg.ClaimCodeRW,
+		cfg.ClaimCodeRO,
+		cfg.Whole.ListenAddr,
+		cfg.Storer.GatewayAddr,
+	)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return fmt.Errorf("write config file: %w", err)
 	}
-	storerListenAddr, err := promptLine(reader, stdout, "storer.listen_addr", DefaultGatewayStorerListenAddr)
-	if err != nil {
-		return GatewayConfig{}, err
-	}
-	clientTLSCert, err := promptRequiredLine(reader, stdout, "client.tls_cert_file_path")
-	if err != nil {
-		return GatewayConfig{}, err
-	}
-	clientTLSKey, err := promptRequiredLine(reader, stdout, "client.tls_key_file_path")
-	if err != nil {
-		return GatewayConfig{}, err
-	}
-	storerTLSCert, err := promptRequiredLine(reader, stdout, "storer.tls_cert_file_path")
-	if err != nil {
-		return GatewayConfig{}, err
-	}
-	storerTLSKey, err := promptRequiredLine(reader, stdout, "storer.tls_key_file_path")
-	if err != nil {
-		return GatewayConfig{}, err
-	}
+	return nil
+}
+
+func createGatewayTemplate(path string, stdout io.Writer) (GatewayConfig, error) {
 	gatewayToken, err := generateRandomSecret(DefaultGatewayTokenLen)
 	if err != nil {
 		return GatewayConfig{}, fmt.Errorf("generate gateway token: %w", err)
@@ -516,82 +506,48 @@ func promptAndCreateGateway(path string, stdin io.Reader, stdout io.Writer) (Gat
 
 	cfg := GatewayConfig{
 		Client: GatewayClientConfig{
-			ListenAddr:      clientListenAddr,
-			TLSCertFilePath: clientTLSCert,
-			TLSKeyFilePath:  clientTLSKey,
+			ListenAddr: DefaultGatewayClientListenAddr,
 		},
 		Storer: GatewayStorerConfig{
-			ListenAddr:      storerListenAddr,
-			GatewayToken:    gatewayToken,
-			TLSCertFilePath: storerTLSCert,
-			TLSKeyFilePath:  storerTLSKey,
+			ListenAddr:   DefaultGatewayStorerListenAddr,
+			GatewayToken: gatewayToken,
 		},
 	}
-	if err := SaveGateway(path, cfg); err != nil {
+	if err := writeGatewayTemplate(path, cfg); err != nil {
 		return GatewayConfig{}, err
 	}
 	cfg.configDir = filepath.Dir(path)
 
-	fmt.Fprintf(stdout, "generated gateway_token = %s\n", cfg.Storer.GatewayToken)
+	fmt.Fprintf(stdout, "gateway_token = %s\n", cfg.Storer.GatewayToken)
+	fmt.Fprintln(stdout, "配置文件已就绪，你可以先对其进行配置，程序退出")
 	return cfg, nil
 }
 
-func promptLine(reader *bufio.Reader, stdout io.Writer, key, fallback string) (string, error) {
-	if _, err := fmt.Fprintf(stdout, "%s [%s]: ", key, fallback); err != nil {
-		return "", err
+func writeGatewayTemplate(path string, cfg GatewayConfig) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create config directory: %w", err)
 	}
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", err
-	}
-	line = strings.TrimSpace(line)
-	if line == "" {
-		return fallback, nil
-	}
-	return line, nil
-}
+	content := fmt.Sprintf(`[client]
+listen_addr = %q
+tls_cert_file_path = ""
+tls_key_file_path = ""
 
-func promptRequiredLine(reader *bufio.Reader, stdout io.Writer, key string) (string, error) {
-	if _, err := fmt.Fprintf(stdout, "%s: ", key); err != nil {
-		return "", err
+[storer]
+listen_addr = %q
+gateway_token = %q
+tls_cert_file_path = ""
+tls_key_file_path = ""
+tls_ca_file_paths = []
+`,
+		cfg.Client.ListenAddr,
+		cfg.Storer.ListenAddr,
+		cfg.Storer.GatewayToken,
+	)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return fmt.Errorf("write config file: %w", err)
 	}
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", err
-	}
-	line = strings.TrimSpace(line)
-	if line == "" {
-		return "", fmt.Errorf("%s must not be empty", key)
-	}
-	return line, nil
+	return nil
 }
-
-func promptYesNo(reader *bufio.Reader, stdout io.Writer, key string, fallback bool) (bool, error) {
-	fallbackText := "n"
-	if fallback {
-		fallbackText = "y"
-	}
-	if _, err := fmt.Fprintf(stdout, "%s [%s]: ", key, fallbackText); err != nil {
-		return false, err
-	}
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return false, err
-	}
-	line = strings.TrimSpace(strings.ToLower(line))
-	if line == "" {
-		return fallback, nil
-	}
-	switch line {
-	case "y", "yes":
-		return true, nil
-	case "n", "no":
-		return false, nil
-	default:
-		return false, fmt.Errorf("%s must be y/yes or n/no", key)
-	}
-}
-
 func loadKeyValues(path string) (map[string]string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -707,6 +663,18 @@ func getUint32(values map[string]string, key string, fallback uint32) uint32 {
 		return fallback
 	}
 	return uint32(value)
+}
+
+func getUint64(values map[string]string, key string) (uint64, bool, error) {
+	raw, ok := values[key]
+	if !ok {
+		return 0, false, nil
+	}
+	value, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	return value, true, nil
 }
 
 func getBool(values map[string]string, key string) (bool, bool, error) {

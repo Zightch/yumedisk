@@ -30,13 +30,13 @@ type Core struct {
 }
 
 func NewCore(cfg config.StorerConfig) (*Core, error) {
-	storage, err := openSharedStorage(cfg.StorageFilePath)
+	storage, err := openSharedStorage(cfg)
 	if err != nil {
 		return nil, err
 	}
 	if storage.Size() == 0 {
 		_ = storage.Close()
-		return nil, fmt.Errorf("%w: %s", ErrEmptyStorageBackend, cfg.StorageFilePath)
+		return nil, fmt.Errorf("%w: %s", ErrEmptyStorageBackend, storage.Path())
 	}
 
 	rwMaterial, err := cfg.ClaimMaterialRW()

@@ -1,6 +1,7 @@
 package storer
 
 import (
+	"yumedisk/server/internal/config"
 	filestorage "yumedisk/server/internal/storage/file"
 )
 
@@ -8,8 +9,20 @@ type sharedStorage struct {
 	backend *filestorage.Backend
 }
 
-func openSharedStorage(path string) (*sharedStorage, error) {
-	backend, err := filestorage.Open(path, false)
+func openSharedStorage(cfg config.StorerConfig) (*sharedStorage, error) {
+	var (
+		backend *filestorage.Backend
+		err     error
+	)
+	if cfg.RamSizeMB > 0 {
+		size, sizeErr := cfg.RamSizeBytes()
+		if sizeErr != nil {
+			return nil, sizeErr
+		}
+		backend, err = filestorage.NewMemory(size)
+	} else {
+		backend, err = filestorage.Open(cfg.StorageFilePath, false)
+	}
 	if err != nil {
 		return nil, err
 	}

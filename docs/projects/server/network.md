@@ -179,6 +179,14 @@ metadata 与 `data changed` 决策来源固定在 storer/backend 侧：
 - gateway 不保存 metadata snapshot
 - gateway 不维护 backend 分组表
 
+## 本地 backend 与首次初始化
+
+- 本地 backend 的介质由 `storage_file_path` 或 `ram_size` 二选一决定，两者互斥且恰好一个：
+  - `storage_file_path`：已初始化的非零大小文件；
+  - `ram_size`：内存盘，单位 MB，不落盘。
+- 首次运行只看 `config.toml` 是否存在；不存在才生成模板，已存在则按现有配置加载，不再交互式提问。
+- `claim_code_ro` 可以删除以关闭只读导出。
+
 ## metadata 与 `backend_id` 当前约定
 
 当前项目采用单一来源原则，metadata 路径固定为：

@@ -267,3 +267,43 @@ func (n *blockingDataChangedNotifier) NotifySessionDataChanged(uint64) {
 	n.once.Do(func() { close(n.entered) })
 	<-n.release
 }
+
+func TestNewCoreUsesMemoryBackend(t *testing.T) {
+	t.Parallel()
+
+	claimCode, err := auth.GenerateClaimCode(config.DefaultClaimSecretLen)
+	if err != nil {
+		t.Fatalf("generate claim code: %v", err)
+	}
+	core, err := NewCore(config.StorerConfig{
+		Role:        config.StorerRoleWhole,
+		RamSizeMB:   1,
+		ClaimCodeRW: claimCode,
+	})
+	if err != nil {
+		t.Fatalf("new core: %v", err)
+	}
+	defer core.Close()
+
+	if core.StoragePath() != "ram:1MB" {
+		t.Fatalf("storage path = %q, want ram:1MB", core.StoragePath())
+	}
+	export, ok := core.Export(ExportIDRW)
+	if !ok {
+		t.Fatal("expected rw export")
+	}
+	session, err := export.SessionService().Open(1)
+	if err != nil {
+		t.Fatalf("open session: %v", err)
+	}
+	if err := export.SessionService().Write(session.ID, 0, []byte("RAM")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buffer, err := export.SessionService().Read(session.ID, 0, 3)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(buffer) != "RAM" {
+		t.Fatalf("read = %q, want RAM", buffer)
+	}
+}

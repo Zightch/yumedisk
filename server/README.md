@@ -30,7 +30,7 @@ YumeDisk 服务端组件，提供网络磁盘的存储与网关能力。
 
 ## 配置文件
 
-配置文件采用 TOML 格式，首次运行时会自动生成并交互式提示输入必要字段。
+配置文件采用 TOML 格式。首次运行时会自动生成 `config.toml`，打印生成的领取码/令牌，并提示先配置后退出；不再交互式提问。
 
 ### Gateway 配置
 
@@ -67,22 +67,23 @@ tls_ca_file_paths = []            # 非空时启用 storer mTLS
 
 ```toml
 role = "storer"                    # 运行模式: whole 或 storer
-storage_file_path = "disk.img"     # 存储文件路径（需为已初始化的非零大小文件）
+storage_file_path = ""             # 存储文件路径（需为已初始化的非零大小文件）
+# ram_size = 1024                  # 内存盘大小，单位 MB；与 storage_file_path 互斥
 claim_code_rw = "..."              # 读写权限领取码（自动生成）
-claim_code_ro = "..."              # 只读权限领取码（可选）
+claim_code_ro = "..."              # 只读权限领取码（自动生成；删除该行即关闭只读导出）
 
 [whole]
 listen_addr = "127.0.0.1:9736"     # whole 模式下的监听地址
-tls_cert_file_path = "certs/whole.crt"
-tls_key_file_path = "certs/whole.key"
+tls_cert_file_path = ""
+tls_key_file_path = ""
 
 [storer]
 gateway_addr = "127.0.0.1:9836"    # storer 模式下的 Gateway 地址
-gateway_token = "..."              # Gateway 认证令牌
-tls_enabled = false                 # gateway-storer TLS 的唯一开关
-tls_cert_file_path = "certs/storer-client.crt" # 可选 mTLS 身份
-tls_key_file_path = "certs/storer-client.key"
-tls_ca_file_paths = []               # 追加到系统 CA 池
+gateway_token = ""                 # Gateway 认证令牌
+tls_enabled = false                # gateway-storer TLS 的唯一开关
+tls_cert_file_path = ""            # 可选 mTLS 身份
+tls_key_file_path = ""
+tls_ca_file_paths = []              # 追加到系统 CA 池
 
 [network]
 compression_enabled = true         # 是否启用压缩
@@ -92,10 +93,11 @@ compression_enabled = true         # 是否启用压缩
 
 | 字段 | 类型 | 必填 | 默认值 | 说明 |
 |------|------|------|--------|------|
-| `role` | string | 是 | `whole` | 运行模式：`whole` 或 `storer` |
-| `storage_file_path` | string | 是 | - | 存储文件路径；当前要求指向已初始化的非零大小文件 |
+| `role` | string | 是 | `storer`（模板） | 运行模式：`whole` 或 `storer` |
+| `storage_file_path` | string | 与 `ram_size` 二选一 | - | 存储文件路径；要求指向已初始化的非零大小文件 |
+| `ram_size` | integer | 与 `storage_file_path` 二选一 | - | 内存盘大小，单位 MB；不落盘，进程退出后内容丢失 |
 | `claim_code_rw` | string | 是 | 自动生成 | 读写权限领取码，用于客户端认证 |
-| `claim_code_ro` | string | 否 | - | 只读权限领取码，启用只读导出 |
+| `claim_code_ro` | string | 否 | 自动生成 | 只读权限领取码；删除该行即关闭只读导出 |
 | `whole.listen_addr` | string | whole 模式必填 | `127.0.0.1:9736` | 客户端监听地址 |
 | `whole.tls_cert_file_path` / `whole.tls_key_file_path` | string | 否 | - | 成对配置时启用 whole listener TLS |
 | `storer.gateway_addr` | string | storer 模式必填 | `127.0.0.1:9836` | Gateway 地址 |
@@ -118,23 +120,38 @@ compression_enabled = true         # 是否启用压缩
 
 ## 快速开始
 
-### Whole 模式（单机部署）
+### 首次运行
 
 ```bash
-# 启动存储服务
 ./storer
+# 生成 config.toml，打印 claim_code_rw / claim_code_ro，然后提示：
+# 配置文件已就绪，你可以先对其进行配置，程序退出
+```
 
-# 首次运行会提示输入配置：
-# role [whole]: (回车使用默认值)
-# storage_file_path [data/disk.img]: (回车或输入路径)
-# whole.listen_addr [127.0.0.1:9736]: (回车或输入地址)
-# enable_read_only_export [n]: (y/n 选择是否启用只读)
+首次运行只生成模板，不启动服务。打开 `config.toml` 后：
+
+- `role` 按部署方式改为 `whole` 或保留 `storer`；
+- 二选一：填写 `storage_file_path`（已有非零大小镜像），或注释掉它并设置 `ram_size = 1024`；
+- 不需要只读导出时，删除 `claim_code_ro` 整行；
+- `storer` 模式下把 gateway 配置里的 `storer.gateway_token` 填进来。
+
+再次启动 `./storer` 才会校验配置并进入运行。
+
+### Whole 模式（单机部署）
+
+```toml
+role = "whole"
+storage_file_path = "disk.img"     # 或 storage_file_path = "" + ram_size = 1024
+```
+
+```bash
+./storer
 ```
 
 注意：
 
-- 当前 `storer` 启动时会校验 backend 文件大小必须大于 `0`
-- 如果路径对应的是新建空文件，运行时会直接报错退出；应先准备好实际镜像文件
+- 文件后端要求镜像文件大小大于 `0`；空文件会直接报错退出；
+- 内存后端不落盘，进程退出后内容丢失。
 
 ### Gateway + Storer 模式（分布式部署）
 
@@ -142,24 +159,26 @@ compression_enabled = true         # 是否启用压缩
 
 ```bash
 ./gateway
-
-# 首次运行会提示输入配置：
-# client.listen_addr [127.0.0.1:9736]: 0.0.0.0:9736
-# storer.listen_addr [127.0.0.1:9836]: (回车)
-# 输出: generated gateway_token = xxx...
+# 首次运行生成 config.toml，打印 gateway_token，然后退出
 ```
+
+编辑 `config.toml`（监听地址、TLS 可选），再次启动 `./gateway`。
 
 **2. 启动 Storer**
 
 ```bash
 ./storer
-
-# 首次运行会提示输入配置：
-# role [whole]: storer
-# storage_file_path [data/disk.img]: (回车或输入路径)
-# storer.gateway_addr [127.0.0.1:9836]: (输入 Gateway 地址)
-# storer.gateway_token: (输入 Gateway 生成的令牌)
+# 首次运行生成 config.toml，打印 claim_code_rw / claim_code_ro，然后退出
 ```
+
+编辑 `config.toml`：
+
+- `role = "storer"`；
+- 配置 `storage_file_path` 或 `ram_size`；
+- 把 Gateway 的 `storer.gateway_token` 填到 `[storer].gateway_token`；
+- 如需 TLS，再填写 `[storer]` 的证书和 CA 配置。
+
+再次启动 `./storer`。
 
 ## 项目结构
 
