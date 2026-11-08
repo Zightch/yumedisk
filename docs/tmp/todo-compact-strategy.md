@@ -67,18 +67,20 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
 
 2026-11-08 扩语料后的六份 TSV 回放（验证集 Go 1819 / Rust 1822）：
 
-- `static-at-B` 对 oracle 的 `T`：Go 1.0263 / 1.0144 / 1.0197，Rust 1.0372 / 1.0070 / 1.0059；
-- Go 三档都满足门槛；Rust 的 1 Gbps 是 3.72%，超出 3%；
-- 桶目前只有“区域 × 类别 × 长度”，缺计划里的“特征档”，每桶内成本分布太宽。
-  特征档进桶后再重跑一次，才能冻结静态表。
+- 特征档进桶前：`static-at-B` 对 oracle 的 `T` Go 1.0263 / 1.0144 / 1.0197，
+  Rust 1.0372 / 1.0070 / 1.0059；Rust 1 Gbps 超 3%；
+- 特征档进桶后（`content|payload|feature|size`，TSV 从 19 列变 20 列）：
+  Go 1.0177 / 1.0187 / 1.0263，Rust 1.0244 / 1.0131 / 1.0133；wire 全部 ≤ 2.87%；
+- 在线层在扩语料后回退：Go `bstep` online/oracle 1.0630、`phase` 1.0342，
+  Rust 1.0251 / 1.0559；只回放 FAT32/exFAT 时仍 ≤ 3%（Go 1.0173 / 1.0093）。
 
 ### 距离 v2 定稿
 
 | 门槛 | 状态 |
 | --- | --- |
 | 语料与计时 | FAT32/exFAT/Win11 NTFS 都已重跑；Go 0 计时 1/1/3 行，Rust 全 0 |
-| 静态表 | 扩语料后 Go 三档 `T` ≤ 2.63%、Rust 1 Gbps 3.72%（超 3%）；补特征档后冻结 |
-| 在线层 | 两侧算法和回放完成；FAT/exFAT 上 `T` 后悔 ≤ 2.72%，1 Gbps 上比单列 `static` 差 0.31%（Go）/ 1.28%（Rust）；未接数据面 |
+| 静态表 | 特征档进桶后两侧三档 `T` ≤ 2.63%、wire ≤ 2.87%，门槛满足，可以冻结 |
+| 在线层 | FAT/exFAT 上 `T` 后悔 ≤ 2.72%；扩到 Win11 后冷启动回退（Go bstep 6.30%）；未接数据面 |
 | 特征（第 4 项） | 已完成：PCM/字体从 `incompressible` 分出；JPEG 试压缩 2.8%（目标 < 1% 未达） |
 | 变换（第 5 项） | 未开始 |
 | compact 版本 Context | v0 端点原生，v1 已接数据面；v2 未 |
@@ -115,6 +117,8 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
    - 输出三列 per-B 表：每个 B 上选该桶的最优码。运行时用 `B_hat` 选列；`B` 未知时用最小最大后悔值兜底。三列都在按 id 稳定切分的验证集上评估，不按四条链路硬编码。
    - 输出两侧的 `B*` 表，`by-len` 作为对照。
    - 退出条件：`static-at-B` 对 oracle 的 `T` 后悔在三条带宽上不超过 3%，wire 不超过 8%；最小最大兜底列在 1 Gbps 上可以更差，但要记录差距。
+   - 2026-11-08：特征档已进桶（`content|payload|feature|size`），两侧三档 `T` ≤ 2.63%、
+     wire ≤ 2.87%，退出条件满足。
 
 3. 加在线层，学 `B` 和每桶的 `(saving_ratio, cpu_per_byte)`。
    - 两侧已写：`compact/go/adaptive.go` 和 `compact/rust/src/policy/adaptive.rs`；`BandwidthEstimator` 管 `B`，`AdaptivePolicy` 管每桶 EWMA、LCB 门控、UCB 探索和迟滞；`policy-replay -online` 跑 `bstep` 和 `phase` 两个场景。
@@ -125,6 +129,8 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
    - 退出条件：在线表对 oracle 的 `T` 后悔不超过 3%；1 Gbps 上比最小最大兜底列更接近 oracle；20 Mbps 上比最小最大列差不超过 1%；每桶切换不超过 3 次。
    - 2026-11-08 回放：`T` 后悔满足（Go 1.37%、Rust 1.49%），20 Mbps 差距满足（0.82% / 0.81%）；
      1 Gbps 上在线层比单列 `static` 差 0.31%（Go）/ 1.28%（Rust），这条未满足，暂记为止损点。
+   - 扩到 Win11 语料后冷启动回退：Go `bstep` online/oracle 6.30%、`phase` 3.42%，
+     Rust 2.51% / 5.59%；FAT32/exFAT 上仍 ≤ 3%。需要单独的冷启动/回退策略。
 
 4. 补特征，拆开 `incompressible`。（2026-11-08 已完成）
    - 在 `classify` 之外加 `table_score`、`delta_entropy`、`repeat_rate`，只从 1 KiB 采样算。
