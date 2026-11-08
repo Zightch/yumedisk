@@ -14,6 +14,8 @@ pub enum CompactError {
     NotSolidByte,
     /// 压缩码不在已知范围内。
     UnknownCodec(u8),
+    /// compact 组件版本不受当前构建支持。
+    UnsupportedVersion(u16),
     /// 压缩后的 body 超过协议允许的最大载荷长度。
     BodyTooLarge { len: usize },
     /// 声明的解压长度非法。
@@ -53,6 +55,9 @@ impl fmt::Display for CompactError {
             Self::EmptyInput => f.write_str("empty input cannot be encoded with this codec"),
             Self::NotSolidByte => f.write_str("input is not made of a single repeated byte"),
             Self::UnknownCodec(code) => write!(f, "unknown compression code {code}"),
+            Self::UnsupportedVersion(version) => {
+                write!(f, "unsupported compact version {version}")
+            }
             Self::BodyTooLarge { len } => {
                 write!(
                     f,
@@ -97,6 +102,7 @@ impl CompactError {
             Self::EmptyInput => "empty_input",
             Self::NotSolidByte => "not_solid_byte",
             Self::UnknownCodec(_) => "unknown_codec",
+            Self::UnsupportedVersion(_) => "unsupported_version",
             Self::BodyTooLarge { .. } => "body_too_large",
             Self::InvalidExpectedLength { .. } => "invalid_expected_length",
             Self::TruncatedBody { .. } => "truncated_body",
