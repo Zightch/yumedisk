@@ -60,7 +60,10 @@ impl SessionOpener {
                 return Err(error);
             }
         };
-        if let Err(error) = self.connection.finish_session_open(response.session_id) {
+        if let Err(error) = self.connection.finish_session_open_with_compact_version(
+            response.session_id,
+            response.selected_compact_version,
+        ) {
             self.connection.fail_session_open();
             return Err(error);
         }

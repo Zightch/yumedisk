@@ -152,6 +152,7 @@ struct ConnectionLifecycle {
     open_in_flight: bool,
     active_sessions: HashSet<u64>,
     auth_grants: HashMap<u64, String>,
+    session_compact_versions: HashMap<u64, u16>,
 }
 
 impl GatewayResponseFuture {

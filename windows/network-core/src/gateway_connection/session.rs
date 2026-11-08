@@ -81,6 +81,29 @@ impl GatewayConnection {
         Ok(())
     }
 
+    pub(crate) fn finish_session_open_with_compact_version(
+        &self,
+        session_id: u64,
+        compact_version: u16,
+    ) -> Result<(), NetworkClientError> {
+        self.finish_session_open(session_id)?;
+        self.lifecycle
+            .lock()
+            .expect("lifecycle poisoned")
+            .session_compact_versions
+            .insert(session_id, compact_version);
+        Ok(())
+    }
+
+    pub(crate) fn session_compact_version(&self, session_id: u64) -> Option<u16> {
+        self.lifecycle
+            .lock()
+            .expect("lifecycle poisoned")
+            .session_compact_versions
+            .get(&session_id)
+            .copied()
+    }
+
     pub(crate) fn register_auth_grant(
         &self,
         auth_id: u64,
@@ -190,6 +213,7 @@ impl GatewayConnection {
         lifecycle.auth_in_flight = false;
         lifecycle.open_in_flight = false;
         lifecycle.active_sessions.clear();
+        lifecycle.session_compact_versions.clear();
         lifecycle.auth_grants.clear();
     }
 }

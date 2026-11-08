@@ -101,12 +101,20 @@ impl DiskSession {
         loop {
             let binding = self.current_binding()?;
             let request_id = binding.connection.allocate_request_id();
+            let mut config = self.runtime_config.snapshot();
+            if binding
+                .connection
+                .session_compact_version(binding.session_id)
+                == Some(0)
+            {
+                config.compression_enabled = false;
+            }
             let payload = WriteAtRequest {
                 session_id: binding.session_id,
                 offset,
                 data: data.to_vec(),
             }
-            .encode_request_with_config(request_id, self.runtime_config.snapshot())
+            .encode_request_with_config(request_id, config)
             .map_err(NetworkClientError::Protocol)?;
 
             let response_payload = match binding.connection.send_request_and_wait(payload) {
