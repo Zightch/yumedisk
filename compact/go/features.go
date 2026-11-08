@@ -23,6 +23,37 @@ type Features struct {
 	TableScore float64
 }
 
+// FeatureClass 是桶里的“特征档”。分类决定压缩码，特征档只把成本差异大的
+// 窗口分开记账；两者都只看窗口本身。
+type FeatureClass string
+
+const (
+	FeatureTable  FeatureClass = "table"
+	FeatureAudio  FeatureClass = "audio"
+	FeatureRepeat FeatureClass = "repeat"
+	FeatureDense  FeatureClass = "dense"
+)
+
+// ClassifyFeature 按固定优先级给出特征档：表窗口、低差熵（PCM 类）、
+// 高频重复，其余为 dense。
+func ClassifyFeature(features Features) FeatureClass {
+	switch {
+	case features.TableScore >= incompressibleTableScore:
+		return FeatureTable
+	case features.DeltaEntropy < incompressibleDeltaEntropy:
+		return FeatureAudio
+	case features.RepeatRate >= incompressibleRepeatRate:
+		return FeatureRepeat
+	default:
+		return FeatureDense
+	}
+}
+
+// FeatureClassOf 是 Analyze 加 ClassifyFeature 的便捷入口。
+func FeatureClassOf(input []byte) FeatureClass {
+	return ClassifyFeature(Analyze(input))
+}
+
 // Analyze 计算载荷特征。16 位和 32 位各自按对齐步长采样，最多读 1 KiB /
 // 1 KiB，保证不会因为跨度采样把字拆开。
 func Analyze(input []byte) Features {

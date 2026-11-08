@@ -56,6 +56,10 @@ RegionPolicy:  上面三项 + 载荷起始偏移 + 这张盘上的历史
 这一刀把 PCM、字体和部分机器码从 `incompressible` 里分出来；它们此前会被
 `select` 直接跳过。JPEG/PNG/已压缩数据仍然判 `incompressible`。
 
+分类之外还有一个**特征档**，只用于给成本表和回放分桶，不参与 `select`：
+`table`（表项得分 ≥ 30%）、`audio`（差熵 < 13 bit）、`repeat`（重复率 ≥ 3%），
+其余为 `dense`。桶键是 `区域|类别|特征档|长度`。
+
 分类只用于选择，不改变 wire format。分类错误最多让策略选到不合适的码，随后仍会经过
 收益回退和 oracle 对比。
 

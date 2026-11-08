@@ -40,6 +40,7 @@ type row struct {
 	region  string
 	content string
 	payload string
+	feature string
 	id      string
 	size    int
 	z1      int
@@ -637,7 +638,7 @@ func isComplete(item row) bool {
 }
 
 func (r row) bucket() string {
-	return r.content + "|" + r.payload + "|" + strconv.Itoa(r.size)
+	return r.content + "|" + r.payload + "|" + r.feature + "|" + strconv.Itoa(r.size)
 }
 
 func codeName(id int) string {
@@ -1007,8 +1008,8 @@ func readTSV(path string) ([]row, error) {
 			continue
 		}
 		fields := strings.Split(line, "\t")
-		if len(fields) != 19 {
-			return nil, fmt.Errorf("%s:%d has %d columns, want 19", path, lineNo, len(fields))
+		if len(fields) != 20 {
+			return nil, fmt.Errorf("%s:%d has %d columns, want 20", path, lineNo, len(fields))
 		}
 		if fields[0] == "impl" && fields[1] == "fs" {
 			continue
@@ -1068,6 +1069,7 @@ func parseRow(fields []string) (row, error) {
 		region:  fields[2],
 		content: fields[3],
 		payload: fields[6],
+		feature: fields[19],
 		id:      fields[5],
 		size:    size,
 		z1:      z1,

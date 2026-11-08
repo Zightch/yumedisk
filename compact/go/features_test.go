@@ -83,6 +83,45 @@ func pcmBytes(length int) []byte {
 	return output
 }
 
+func TestClassifyFeatureSeparatesShapes(t *testing.T) {
+	if class := FeatureClassOf(counterBytes(32 * 1024)); class != FeatureTable {
+		t.Fatalf("counter feature class = %s", class)
+	}
+
+	ramp := make([]byte, 32*1024)
+	for index := 0; index+1 < len(ramp); index += 2 {
+		value := uint16(index / 2)
+		ramp[index] = byte(value)
+		ramp[index+1] = byte(value >> 8)
+	}
+	if class := FeatureClassOf(ramp); class != FeatureAudio {
+		t.Fatalf("ramp feature class = %s", class)
+	}
+
+	mixed := make([]byte, 1024)
+	state := uint64(0x9e3779b9)
+	for index := 0; index+3 < len(mixed); index += 4 {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		value := uint32(state)
+		if index/4%4 == 0 {
+			value = 0x9e3779b9
+		}
+		mixed[index] = byte(value)
+		mixed[index+1] = byte(value >> 8)
+		mixed[index+2] = byte(value >> 16)
+		mixed[index+3] = byte(value >> 24)
+	}
+	if class := FeatureClassOf(mixed); class != FeatureRepeat {
+		t.Fatalf("mixed feature class = %s", class)
+	}
+
+	if class := FeatureClassOf(xorshiftBytes(32*1024, 7)); class != FeatureDense {
+		t.Fatalf("noise feature class = %s", class)
+	}
+}
+
 func TestFeaturesAreBounded(t *testing.T) {
 	for _, input := range [][]byte{nil, {}, {1}, {1, 2, 3}, xorshiftBytes(1024, 7), counterBytes(1024)} {
 		features := Analyze(input)

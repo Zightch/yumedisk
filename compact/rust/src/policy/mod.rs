@@ -13,7 +13,7 @@ mod region;
 
 pub use adaptive::{AdaptivePolicy, BandwidthEstimator};
 pub use classify::{PayloadClass, classify};
-pub use features::{Features, analyze};
+pub use features::{FeatureClass, Features, analyze, classify_feature, feature_class_of};
 pub use region::{REGION_BYTES, RegionPolicy, looks_like_table};
 
 use crate::codec::Codec;

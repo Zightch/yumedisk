@@ -28,13 +28,14 @@ PCM/WAV、CAB、文本和大型文件。抽取走管理员通道读原始卷，�
 | `rust-exfat-20261108.tsv` | Rust | `corpus-measure`（批量计时） | 2026-11-08 |
 | `rust-win11-20261108.tsv` | Rust | `corpus-measure`（批量计时） | 2026-11-08 |
 
-19 列：`impl fs region class size id payload_class balanced_code balanced_wire
+20 列：`impl fs region class size id payload_class balanced_code balanced_wire
 network_code network_wire zstd1 zstd3 zstd_high flate4k flate8k zstd1_ns zstd3_ns
-zstd_high_ns`。`*_ns` 是每窗口每码的单次编码耗时，按批摊薄后取三轮最低值。
+zstd_high_ns feature`。`*_ns` 是每窗口每码的单次编码耗时，按批摊薄后取三轮最低值；
+`feature` 是 `table` / `audio` / `repeat` / `dense` 特征档。
 
-`payload_class` 已用当前的 `Classify` 重新生成（`corpus-reclass`），编码长度和
-计时列不变。如果分类规则再次变化，优先用 `corpus-reclass` 重算这一列，而不是
-重跑整份测量。
+`payload_class` 和 `feature` 已用当前的 `Classify` / `FeatureClassOf` 重新生成
+（`corpus-reclass`），编码长度和计时列不变。如果分类或特征规则再次变化，优先用
+`corpus-reclass` 重算这两列，而不是重跑整份测量。
 
 0 计时：Go FAT32 1/877、Go exFAT 1/858、Go NTFS 3/1829，都是 `zstd1_ns`；
 Rust 三份都是 0。带 0 的行由 `policy-replay` 的 `isComplete` 排除，不进 `T`。

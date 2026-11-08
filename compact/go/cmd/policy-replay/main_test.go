@@ -101,14 +101,14 @@ func TestParseRow(t *testing.T) {
 	fields := []string{
 		"rust", "fat32", "fat-span", "meta", "4096", "id-1", "structured",
 		"zstd-3", "1000", "zstd-3", "1000", "2000", "1900", "1800", "2100", "2050",
-		"14800", "16500", "35000",
+		"14800", "16500", "35000", "repeat",
 	}
 	item, err := parseRow(fields)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if item.side != "rust" || item.content != "meta" || item.payload != "structured" ||
-		item.size != 4096 || item.z1 != 2000 || item.z3ns != 35000 {
+		item.feature != "repeat" || item.size != 4096 || item.z1 != 2000 || item.z3ns != 35000 {
 		t.Fatalf("unexpected row: %+v", item)
 	}
 }

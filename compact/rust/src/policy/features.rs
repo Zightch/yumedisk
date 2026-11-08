@@ -10,6 +10,11 @@ const DWORD_LIMIT: usize = 256;
 /// `repeat_rate` 的直接映射表槽数。
 const SLOT_COUNT: usize = 128;
 
+// 与 Go 侧 `policy.go` 的 incompressible 门槛保持一致。
+const DELTA_ENTROPY_THRESHOLD: f64 = 13.0;
+const REPEAT_RATE_THRESHOLD: f64 = 0.03;
+const TABLE_SCORE_THRESHOLD: f64 = 0.30;
+
 /// 分类用的低成本特征。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Features {
@@ -22,6 +27,45 @@ pub struct Features {
     pub repeat_rate: f64,
     /// 相邻 32 位字差值落在 ±4096 内的比例，范围 0..1。
     pub table_score: f64,
+}
+
+/// 桶里的“特征档”。分类决定压缩码，特征档只把成本差异大的窗口分开记账；
+/// 两者都只看窗口本身。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureClass {
+    Table,
+    Audio,
+    Repeat,
+    Dense,
+}
+
+impl FeatureClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::Audio => "audio",
+            Self::Repeat => "repeat",
+            Self::Dense => "dense",
+        }
+    }
+}
+
+/// 按固定优先级给出特征档：表窗口、低差熵（PCM 类）、高频重复，其余为 dense。
+pub fn classify_feature(features: Features) -> FeatureClass {
+    if features.table_score >= TABLE_SCORE_THRESHOLD {
+        FeatureClass::Table
+    } else if features.delta_entropy < DELTA_ENTROPY_THRESHOLD {
+        FeatureClass::Audio
+    } else if features.repeat_rate >= REPEAT_RATE_THRESHOLD {
+        FeatureClass::Repeat
+    } else {
+        FeatureClass::Dense
+    }
+}
+
+/// `analyze` 加 `classify_feature` 的便捷入口。
+pub fn feature_class_of(input: &[u8]) -> FeatureClass {
+    classify_feature(analyze(input))
 }
 
 /// 计算载荷特征。16 位和 32 位各自按对齐步长采样，最多读 1 KiB / 1 KiB，
@@ -177,5 +221,40 @@ mod tests {
     fn empty_input_is_zero() {
         assert_eq!(analyze(&[]), Features::default());
         assert_eq!(analyze(&[1]), Features::default());
+    }
+
+    #[test]
+    fn feature_class_separates_shapes() {
+        let mut counters = Vec::with_capacity(32 * 1024);
+        for index in 0..(32 * 1024 / 4) {
+            counters.extend_from_slice(&(index as u32).to_le_bytes());
+        }
+        assert_eq!(feature_class_of(&counters), FeatureClass::Table);
+
+        let mut ramp = Vec::with_capacity(32 * 1024);
+        for index in 0..(32 * 1024 / 2) {
+            ramp.extend_from_slice(&(index as u16).to_le_bytes());
+        }
+        assert_eq!(feature_class_of(&ramp), FeatureClass::Audio);
+
+        let mut mixed = Vec::with_capacity(1024);
+        let mut state = 0x9e37_79b9u64;
+        for index in 0..(1024 / 4) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let value = if index % 4 == 0 {
+                0x9e37_79b9u32
+            } else {
+                state as u32
+            };
+            mixed.extend_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(feature_class_of(&mixed), FeatureClass::Repeat);
+
+        assert_eq!(
+            feature_class_of(&xorshift(32 * 1024, 7)),
+            FeatureClass::Dense
+        );
     }
 }

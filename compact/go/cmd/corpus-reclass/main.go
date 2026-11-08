@@ -1,5 +1,6 @@
-// corpus-reclass 按当前分类规则重写 TSV 的 payload_class 列。
-// 分类规则变化但测量不想重跑时使用；窗口内容和编码长度不变。
+// corpus-reclass 按当前分类规则重写 TSV 的 payload_class 和 feature 列。
+// 分类规则或特征档变化但测量不想重跑时使用；窗口内容和编码长度不变。
+// 19 列的旧 TSV 会在末尾补上 feature 列。
 package main
 
 import (
@@ -19,6 +20,11 @@ type sliceMeta struct {
 	File string `json:"file"`
 }
 
+type rowMeta struct {
+	class   string
+	feature string
+}
+
 func main() {
 	dir := flag.String("dir", "", "manifest.jsonl 所在目录")
 	tsvPath := flag.String("tsv", "", "要改写的 TSV")
@@ -28,7 +34,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	classes := map[string]string{}
+	rows := map[string]rowMeta{}
 	manifest, err := os.Open(filepath.Join(*dir, "manifest.jsonl"))
 	if err != nil {
 		panic(err)
@@ -44,7 +50,10 @@ func main() {
 		if err != nil {
 			panic(err)
 		}
-		classes[meta.ID] = string(compact.Classify(raw))
+		rows[meta.ID] = rowMeta{
+			class:   string(compact.Classify(raw)),
+			feature: string(compact.FeatureClassOf(raw)),
+		}
 	}
 	manifest.Close()
 
@@ -57,17 +66,39 @@ func main() {
 	scanner = bufio.NewScanner(input)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	changed := 0
+	added := 0
 	for scanner.Scan() {
 		line := scanner.Text()
 		fields := strings.Split(line, "\t")
-		if len(fields) < 7 || fields[0] == "impl" {
+		if len(fields) < 7 {
 			out.WriteString(line)
 			out.WriteByte('\n')
 			continue
 		}
-		if class, ok := classes[fields[5]]; ok && class != fields[6] {
-			fields[6] = class
+		if fields[0] == "impl" {
+			if len(fields) == 19 {
+				fields = append(fields, "feature")
+			}
+			out.WriteString(strings.Join(fields, "\t"))
+			out.WriteByte('\n')
+			continue
+		}
+		meta, ok := rows[fields[5]]
+		if !ok {
+			out.WriteString(line)
+			out.WriteByte('\n')
+			continue
+		}
+		if meta.class != fields[6] {
+			fields[6] = meta.class
 			changed++
+		}
+		switch {
+		case len(fields) == 20:
+			fields[19] = meta.feature
+		case len(fields) == 19:
+			fields = append(fields, meta.feature)
+			added++
 		}
 		out.WriteString(strings.Join(fields, "\t"))
 		out.WriteByte('\n')
@@ -78,5 +109,5 @@ func main() {
 	if err := os.WriteFile(*tsvPath, []byte(out.String()), 0o644); err != nil {
 		panic(err)
 	}
-	fmt.Printf("patched %s: %d rows changed\n", *tsvPath, changed)
+	fmt.Printf("patched %s: %d classes changed, %d feature columns added\n", *tsvPath, changed, added)
 }
