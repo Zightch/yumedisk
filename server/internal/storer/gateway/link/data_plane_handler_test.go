@@ -24,7 +24,7 @@ func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
 	core := newLinkTestCore(t)
 	handler := newDataPlaneHandler(17, core.SessionService(), nil)
 
-	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil))
+	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions())))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 	core := newLinkTestCore(t)
 	handler := newDataPlaneHandler(20, core.SessionService(), nil)
 
-	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil))
+	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions())))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
@@ -222,7 +222,7 @@ func TestLinkRuntimeHeartbeatIsNotStarvedByBlockedWriteCommitHook(t *testing.T) 
 		<-done
 	}()
 
-	if err := transport.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil)); err != nil {
+	if err := transport.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionOpen, 1, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions()))); err != nil {
 		t.Fatalf("write open request: %v", err)
 	}
 	buffer := make([]byte, transport.MaxPayloadSize)

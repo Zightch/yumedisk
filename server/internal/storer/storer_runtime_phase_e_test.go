@@ -193,7 +193,7 @@ func TestStorerRuntimeReconnectsOnlyDroppedLinkAndKeepsPeerAlive(t *testing.T) {
 	case <-time.After(80 * time.Millisecond):
 	}
 
-	openResp := mustRoundTrip(t, roEvent.conn, buildRequest(proto.OpSessionOpen, 1, 0, nil))
+	openResp := mustRoundTrip(t, roEvent.conn, buildRequest(proto.OpSessionOpen, 1, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions())))
 	openHeader := mustParseHeader(t, openResp)
 	if openHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("ro open status: %d", openHeader.StatusCode)

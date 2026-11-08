@@ -30,7 +30,7 @@ func (o *Opener) HandleSessionOpen(state ConnectionState, header proto.Header, b
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
 
-	authID, err := proto.ParseSessionOpenRequestBody(body)
+	authID, compactVersions, err := proto.ParseSessionOpenRequestBodyWithCompactVersions(body)
 	if err != nil {
 		return proto.BuildErrorResponse(header, proto.StatusBadBody), nil
 	}
@@ -55,10 +55,11 @@ func (o *Opener) HandleSessionOpen(state ConnectionState, header proto.Header, b
 		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
 	}
 
-	upstreamSessionID, err := o.sessions.Open(state.ConnectionID(), routeEntry)
+	openResult, err := o.sessions.Open(state.ConnectionID(), routeEntry, compactVersions)
 	if err != nil {
 		return o.mapSessionError(header, err), nil
 	}
+	upstreamSessionID := openResult.SessionID
 
 	gatewaySessionID := o.registry.Open(Record{
 		ClientConnectionID: state.ConnectionID(),
@@ -77,7 +78,12 @@ func (o *Opener) HandleSessionOpen(state ConnectionState, header proto.Header, b
 	}
 
 	success = true
-	return proto.BuildResponseWithSessionID(header, proto.StatusOK, gatewaySessionID, nil), nil
+	responseBody := proto.BuildSessionOpenResponseBody(
+		openResult.SelectedCompactVersion,
+		openResult.ServerCompactVersions,
+		openResult.Warning,
+	)
+	return proto.BuildResponseWithSessionID(header, proto.StatusOK, gatewaySessionID, responseBody), nil
 }
 
 func (o *Opener) HandleDescribe(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
@@ -263,6 +269,8 @@ func (o *Opener) mapSessionError(header proto.Header, err error) []byte {
 		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable)
 	case serversession.ErrSessionOpenRejected:
 		return proto.BuildErrorResponse(header, proto.StatusSessionOpenRejected)
+	case serversession.ErrCompactVersionMismatch:
+		return proto.BuildErrorResponse(header, proto.StatusCompressionVersionMismatch)
 	case serversession.ErrReadOnly:
 		return proto.BuildErrorResponse(header, proto.StatusIOReadOnly)
 	case serversession.ErrIOLimit:

@@ -41,6 +41,13 @@ func DefaultCompactVersions() []uint16 {
 	return []uint16{compact.VersionRaw, compact.VersionV1}
 }
 
+func ServerCompactVersions(config DataPlaneConfig) []uint16 {
+	if !config.CompressionEnabled {
+		return []uint16{compact.VersionRaw}
+	}
+	return DefaultCompactVersions()
+}
+
 func ParseSessionOpenRequestBody(body []byte) (uint64, error) {
 	authID, _, err := ParseSessionOpenRequestBodyWithCompactVersions(body)
 	return authID, err
@@ -241,6 +248,36 @@ func ParseReadWriteBody(body []byte) (offset uint64, length uint32, data []byte,
 	return offset, length, data, nil
 }
 
+func ParseReadWriteBodyForVersion(body []byte, version uint16) (offset uint64, length uint32, data []byte, err error) {
+	if version != compact.VersionRaw && version != compact.VersionV1 {
+		return 0, 0, nil, ErrSessionBody
+	}
+	if len(body) < WriteBodyHeaderSize {
+		return 0, 0, nil, ErrSessionBody
+	}
+	offset = binary.BigEndian.Uint64(body[0:8])
+	length = binary.BigEndian.Uint32(body[8:12])
+	data, err = decodeDataPlanePayloadForVersion(body[12], body[13:], length, version)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	return offset, length, data, nil
+}
+
+func decodeDataPlanePayloadForVersion(compress byte, payload []byte, expectedLength uint32, version uint16) ([]byte, error) {
+	allowed := false
+	switch version {
+	case compact.VersionRaw:
+		allowed = compress == CompressRaw || compress == CompressSolidByte
+	case compact.VersionV1:
+		allowed = compress == CompressRaw || compress == CompressZstd1 || compress == CompressZstd3 || compress == CompressSolidByte
+	}
+	if !allowed {
+		return nil, ErrSessionBody
+	}
+	return decodeDataPlanePayload(compress, payload, expectedLength)
+}
+
 func ParseReadBody(body []byte) (offset uint64, length uint32, err error) {
 	if len(body) != ReadBodySize {
 		return 0, 0, ErrSessionBody
@@ -261,6 +298,16 @@ func BuildReadResponseBody(data []byte) []byte {
 	return BuildReadResponseBodyWithConfig(data, DefaultDataPlaneConfig())
 }
 
+func BuildReadResponseBodyForVersion(data []byte, version uint16, config DataPlaneConfig) ([]byte, error) {
+	if version != compact.VersionRaw && version != compact.VersionV1 {
+		return nil, ErrSessionBody
+	}
+	if version == compact.VersionRaw {
+		config.CompressionEnabled = false
+	}
+	return BuildReadResponseBodyWithConfig(data, config), nil
+}
+
 func BuildReadResponseBodyWithConfig(data []byte, config DataPlaneConfig) []byte {
 	compress, payload := encodeDataPlanePayloadWithConfig(data, config)
 	body := make([]byte, ReadResponseHeaderSize+len(payload))
@@ -274,6 +321,13 @@ func ParseReadResponseBody(body []byte, expectedLength uint32) ([]byte, error) {
 		return nil, ErrSessionBody
 	}
 	return decodeDataPlanePayload(body[0], body[ReadResponseHeaderSize:], expectedLength)
+}
+
+func ParseReadResponseBodyForVersion(body []byte, expectedLength uint32, version uint16) ([]byte, error) {
+	if len(body) < ReadResponseHeaderSize {
+		return nil, ErrSessionBody
+	}
+	return decodeDataPlanePayloadForVersion(body[0], body[ReadResponseHeaderSize:], expectedLength, version)
 }
 
 func BuildReadWriteBody(offset uint64, length uint32) []byte {

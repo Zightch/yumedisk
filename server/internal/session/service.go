@@ -49,6 +49,18 @@ func (s *Service) Close(sessionID uint64) {
 	s.manager.Close(sessionID)
 }
 
+func (s *Service) SetCompactVersion(sessionID uint64, version uint16) bool {
+	return s.manager.SetCompactVersion(sessionID, version)
+}
+
+func (s *Service) CompactVersion(sessionID uint64) (uint16, error) {
+	record, ok := s.manager.Get(sessionID)
+	if !ok || record.Closing {
+		return 0, ErrSessionUnavailable
+	}
+	return record.CompactVersion, nil
+}
+
 func (s *Service) CloseConnection(connectionID uint64) {
 	s.manager.CloseConnection(connectionID)
 }

@@ -23,6 +23,10 @@ func (m *exclusiveManager) Get(id uint64) (Record, bool) {
 	return m.state.Get(id)
 }
 
+func (m *exclusiveManager) SetCompactVersion(id uint64, version uint16) bool {
+	return m.state.SetCompactVersion(id, version)
+}
+
 func (m *exclusiveManager) List() []Record {
 	return m.state.List()
 }

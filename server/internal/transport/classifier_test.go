@@ -51,7 +51,7 @@ func TestClassifyProfilesUseTheirSessionOpenBodyContract(t *testing.T) {
 	}
 
 	storerOpen, err := ClassifyFrame(
-		buildPayload(proto.OpSessionOpen, 0, 0, nil),
+		buildPayload(proto.OpSessionOpen, 0, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions())),
 		StorerLinkProfile,
 	)
 	if err != nil || storerOpen.ResponseStatus != 0 {

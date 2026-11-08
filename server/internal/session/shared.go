@@ -20,6 +20,10 @@ func (m *sharedManager) Get(id uint64) (Record, bool) {
 	return m.state.Get(id)
 }
 
+func (m *sharedManager) SetCompactVersion(id uint64, version uint16) bool {
+	return m.state.SetCompactVersion(id, version)
+}
+
 func (m *sharedManager) List() []Record {
 	return m.state.List()
 }

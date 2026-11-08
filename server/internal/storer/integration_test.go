@@ -548,7 +548,7 @@ func TestStorerRuntimeServesDataPlaneWithoutClientAuth(t *testing.T) {
 		t.Fatalf("expected auth op to be unsupported, got %d", header.StatusCode)
 	}
 
-	openResp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionOpen, 3, 0, nil))
+	openResp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionOpen, 3, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions())))
 	openHeader := mustParseHeader(t, openResp)
 	if openHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("session open status: %d", openHeader.StatusCode)

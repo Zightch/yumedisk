@@ -442,11 +442,20 @@ func (b *scopeTestBackend) LookupRoute(diskID string) (route.Entry, bool) {
 	return b.routes.LookupRoute(diskID)
 }
 
-func (b *scopeTestBackend) Open(connectionID uint64, entry route.Entry) (uint64, error) {
+func (b *scopeTestBackend) Open(connectionID uint64, entry route.Entry, compactVersions []uint16) (session.OpenResult, error) {
+	serverVersions := proto.DefaultCompactVersions()
+	selected, warning, err := proto.SelectCompactVersion(compactVersions, serverVersions)
+	if err != nil {
+		return session.OpenResult{}, session.ErrCompactVersionMismatch
+	}
 	service := b.services[entry.ConnectionID]
 	desc, err := service.Open(connectionID)
 	if err != nil {
-		return 0, err
+		return session.OpenResult{}, err
+	}
+	if !service.SetCompactVersion(desc.ID, selected) {
+		service.Close(desc.ID)
+		return session.OpenResult{}, session.ErrSessionUnavailable
 	}
 
 	b.mu.Lock()
@@ -455,7 +464,12 @@ func (b *scopeTestBackend) Open(connectionID uint64, entry route.Entry) (uint64,
 		clientConnection:  connectionID,
 	}] = desc.ID
 	b.mu.Unlock()
-	return desc.ID, nil
+	return session.OpenResult{
+		SessionID:              desc.ID,
+		SelectedCompactVersion: selected,
+		ServerCompactVersions:  serverVersions,
+		Warning:                warning,
+	}, nil
 }
 
 func (b *scopeTestBackend) CloseConnection(uint64) {}

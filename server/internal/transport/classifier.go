@@ -225,12 +225,19 @@ func validateRequestShape(profile ConnectionProfile, header proto.Header, body [
 			return proto.StatusBadBody
 		}
 	case proto.OpSessionOpen:
-		if profile == ClientFacingProfile {
-			if _, err := proto.ParseSessionOpenRequestBody(body); err != nil {
+		switch profile {
+		case ClientFacingProfile:
+			if _, _, err := proto.ParseSessionOpenRequestBodyWithCompactVersions(body); err != nil {
 				return proto.StatusBadBody
 			}
-		} else if len(body) != 0 {
-			return proto.StatusBadBody
+		case StorerLinkProfile:
+			if _, err := proto.ParseCompactVersions(body); err != nil {
+				return proto.StatusBadBody
+			}
+		default:
+			if len(body) != 0 {
+				return proto.StatusBadBody
+			}
 		}
 	case proto.OpSessionDescribe:
 		if len(body) != 0 {

@@ -23,8 +23,26 @@ func NewSessionDataPlane(sessions *session.Service, dataPlaneConfig ...proto.Dat
 	return &SessionDataPlane{sessions: sessions, dataPlaneConfig: config}
 }
 
-func (p *SessionDataPlane) Open(connectionID uint64) (session.Record, error) {
-	return p.sessions.Open(connectionID)
+func (p *SessionDataPlane) Open(connectionID uint64, compactVersions []uint16) (session.OpenResult, error) {
+	serverVersions := proto.ServerCompactVersions(p.dataPlaneConfig)
+	selected, warning, err := proto.SelectCompactVersion(compactVersions, serverVersions)
+	if err != nil {
+		return session.OpenResult{}, session.ErrCompactVersionMismatch
+	}
+	record, err := p.sessions.Open(connectionID)
+	if err != nil {
+		return session.OpenResult{}, err
+	}
+	if !p.sessions.SetCompactVersion(record.ID, selected) {
+		p.sessions.Close(record.ID)
+		return session.OpenResult{}, session.ErrSessionUnavailable
+	}
+	return session.OpenResult{
+		SessionID:              record.ID,
+		SelectedCompactVersion: selected,
+		ServerCompactVersions:  serverVersions,
+		Warning:                warning,
+	}, nil
 }
 
 func (p *SessionDataPlane) RoundTrip(sessionID uint64, opCode uint8, body []byte) (uint16, []byte) {
@@ -64,6 +82,10 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 		if err != nil {
 			return proto.StatusBadBody, nil, nil
 		}
+		compactVersion, err := p.sessions.CompactVersion(sessionID)
+		if err != nil {
+			return MapSessionErrorStatus(err), nil, nil
+		}
 		data, err := p.sessions.ReadContext(ctx, sessionID, offset, length)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -71,12 +93,20 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 			}
 			return MapSessionErrorStatus(err), nil, nil
 		}
-		return proto.StatusOK, proto.BuildReadResponseBodyWithConfig(data, p.dataPlaneConfig), nil
+		responseBody, err := proto.BuildReadResponseBodyForVersion(data, compactVersion, p.dataPlaneConfig)
+		if err != nil {
+			return proto.StatusSessionUnavailable, nil, nil
+		}
+		return proto.StatusOK, responseBody, nil
 	case proto.OpWriteAt:
 		if sessionID == 0 {
 			return proto.StatusBadHeader, nil, nil
 		}
-		offset, _, data, err := proto.ParseReadWriteBody(body)
+		compactVersion, err := p.sessions.CompactVersion(sessionID)
+		if err != nil {
+			return MapSessionErrorStatus(err), nil, nil
+		}
+		offset, _, data, err := proto.ParseReadWriteBodyForVersion(body, compactVersion)
 		if err != nil {
 			return proto.StatusBadBody, nil, nil
 		}
