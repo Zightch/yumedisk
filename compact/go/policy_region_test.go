@@ -237,9 +237,6 @@ func TestKlauspostDenseChainMissesFloorAndDoesNotBackoff(t *testing.T) {
 	}
 
 	sample := striped(32 * 1024)
-	if Classify(sample) != ClassIncompressible {
-		t.Fatalf("class %s", Classify(sample))
-	}
 	if LooksLikeTable(sample) {
 		t.Fatal("striped sample looked like a table")
 	}
@@ -250,7 +247,31 @@ func TestKlauspostDenseChainMissesFloorAndDoesNotBackoff(t *testing.T) {
 		}
 		return len(body)
 	})
-	if choice != CodecZstd1 || policy.SkipLeft(0) != 0 {
+	if choice == CodecRaw || policy.SkipLeft(0) != 0 {
 		t.Fatalf("striped=%d skip=%d", choice, policy.SkipLeft(0))
+	}
+}
+
+func TestIncompressibleNoiseBacksOff(t *testing.T) {
+	encoder, err := NewEncoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+
+	policy := NewRegionPolicy()
+	sample := xorshiftBytes(32*1024, 0x12345678)
+	if Classify(sample) != ClassIncompressible {
+		t.Fatalf("class %s", Classify(sample))
+	}
+	choice := policy.SelectWith(0, sample, ProfileBalanced, func(code byte, input []byte) int {
+		body, encodeErr := encoder.Encode(code, input)
+		if encodeErr != nil {
+			t.Fatal(encodeErr)
+		}
+		return len(body)
+	})
+	if choice != CodecRaw || policy.SkipLeft(0) != 1 {
+		t.Fatalf("noise=%d skip=%d", choice, policy.SkipLeft(0))
 	}
 }

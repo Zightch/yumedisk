@@ -74,6 +74,15 @@ func Classify(input []byte) PayloadClass {
 	case distinct <= 64 && printableRatio >= 0.80:
 		return ClassText
 	case distinct >= 200 && zeroRatio < 0.05:
+		// 高字节多样性不等于不可压：平滑的 PCM、字体和部分机器码也会落在
+		// 这里。用 1 KiB 采样上的低阶特征把它们和 JPEG/已压缩数据分开。
+		features := Analyze(input)
+		if features.DeltaEntropy < incompressibleDeltaEntropy ||
+			features.ByteEntropy < incompressibleByteEntropy ||
+			features.RepeatRate >= incompressibleRepeatRate ||
+			features.TableScore >= incompressibleTableScore {
+			return ClassStructured
+		}
 		return ClassIncompressible
 	case printableRatio >= 0.80:
 		return ClassText
@@ -81,6 +90,15 @@ func Classify(input []byte) PayloadClass {
 		return ClassStructured
 	}
 }
+
+// incompressible 分支的特征门槛。只用于把“字节分布均匀但仍有结构”的
+// PCM、字体和机器码从 JPEG/已压缩数据里分出来。
+const (
+	incompressibleDeltaEntropy = 13.0
+	incompressibleByteEntropy  = 7.0
+	incompressibleRepeatRate   = 0.03
+	incompressibleTableScore   = 0.30
+)
 
 func isPrintable(value byte) bool {
 	return (value >= 0x21 && value <= 0x7E) ||

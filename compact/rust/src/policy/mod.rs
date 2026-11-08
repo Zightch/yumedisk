@@ -8,10 +8,12 @@
 
 mod adaptive;
 mod classify;
+mod features;
 mod region;
 
 pub use adaptive::{AdaptivePolicy, BandwidthEstimator};
 pub use classify::{PayloadClass, classify};
+pub use features::{Features, analyze};
 pub use region::{REGION_BYTES, RegionPolicy, looks_like_table};
 
 use crate::codec::Codec;
