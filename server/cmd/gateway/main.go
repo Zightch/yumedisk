@@ -18,12 +18,12 @@ func main() {
 		log.Fatalf("resolve config path: %v", err)
 	}
 
-	cfg, initialized, err := config.LoadOrInitGateway(configPath, os.Stdin, os.Stdout)
+	cfg, initialized, err := config.LoadOrInitGateway(configPath, os.Stdout)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
 	if initialized {
-		log.Printf("initialized gateway config at %s", configPath)
+		return
 	}
 
 	runtime, err := gateway.NewRuntime(cfg)

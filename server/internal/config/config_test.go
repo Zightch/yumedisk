@@ -11,18 +11,14 @@ import (
 	"yumedisk/server/internal/auth"
 )
 
-func TestLoadOrInitStorerCreatesWholeConfigOnFirstRun(t *testing.T) {
+func TestLoadOrInitStorerCreatesTemplateOnFirstRun(t *testing.T) {
 	t.Parallel()
 
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, "config.toml")
 
 	var output bytes.Buffer
-	cfg, initialized, err := LoadOrInitStorer(
-		configPath,
-		strings.NewReader("\nstorage/test-disk.img\n127.0.0.1:9810\nserver.crt\nserver.key\n\n"),
-		&output,
-	)
+	cfg, initialized, err := LoadOrInitStorer(configPath, &output)
 	if err != nil {
 		t.Fatalf("LoadOrInitStorer returned error: %v", err)
 	}
@@ -30,23 +26,22 @@ func TestLoadOrInitStorerCreatesWholeConfigOnFirstRun(t *testing.T) {
 		t.Fatal("expected first run to initialize config")
 	}
 
-	if cfg.Role != StorerRoleWhole {
+	if cfg.Role != StorerRoleStorer {
 		t.Fatalf("unexpected role: %q", cfg.Role)
 	}
-	if cfg.Whole.ListenAddr != "127.0.0.1:9810" {
-		t.Fatalf("unexpected listen address: %q", cfg.Whole.ListenAddr)
+	if cfg.StorageFilePath != "" || cfg.RamSizeMB != 0 {
+		t.Fatalf("template should leave storage unselected: file=%q ram=%d", cfg.StorageFilePath, cfg.RamSizeMB)
 	}
-	if cfg.StorageFilePath != "storage/test-disk.img" {
-		t.Fatalf("unexpected storage file path: %q", cfg.StorageFilePath)
-	}
-	if got, want := cfg.ResolveTLSPath(cfg.Whole.TLSCertFilePath), filepath.Join(tempDir, "server.crt"); got != want {
-		t.Fatalf("initialized TLS path: got %q want %q", got, want)
-	}
-	if _, err := auth.ParseClaimCode(cfg.ClaimCodeRW); err != nil {
+	rwMaterial, err := auth.ParseClaimCode(cfg.ClaimCodeRW)
+	if err != nil {
 		t.Fatalf("generated claim_code_rw is invalid: %v", err)
 	}
-	if cfg.ClaimCodeRO != "" {
-		t.Fatalf("expected claim_code_ro disabled by default, got %q", cfg.ClaimCodeRO)
+	roMaterial, err := auth.ParseClaimCode(cfg.ClaimCodeRO)
+	if err != nil {
+		t.Fatalf("generated claim_code_ro is invalid: %v", err)
+	}
+	if rwMaterial.DiskID == roMaterial.DiskID {
+		t.Fatal("generated claim codes must derive different disk ids")
 	}
 
 	saved, err := os.ReadFile(configPath)
@@ -54,87 +49,94 @@ func TestLoadOrInitStorerCreatesWholeConfigOnFirstRun(t *testing.T) {
 		t.Fatalf("read generated config: %v", err)
 	}
 	savedText := string(saved)
-	if !strings.Contains(savedText, `role = "whole"`) {
-		t.Fatalf("generated config missing role: %s", savedText)
-	}
-	if !strings.Contains(savedText, `[whole]`) {
-		t.Fatalf("generated config missing [whole] section: %s", savedText)
-	}
-	if !strings.Contains(savedText, `listen_addr = "127.0.0.1:9810"`) {
-		t.Fatalf("generated config missing whole.listen_addr: %s", savedText)
-	}
-	if !strings.Contains(savedText, `[storer]`) {
-		t.Fatalf("generated config missing [storer] section: %s", savedText)
-	}
-	if !strings.Contains(savedText, `[network]`) {
-		t.Fatalf("generated config missing [network] section: %s", savedText)
-	}
-	if !strings.Contains(savedText, `compression_enabled = true`) {
-		t.Fatalf("generated config missing network.compression_enabled: %s", savedText)
-	}
-	if !strings.Contains(savedText, `storage_file_path = "storage/test-disk.img"`) {
-		t.Fatalf("generated config missing storage_file_path: %s", savedText)
-	}
-	if !strings.Contains(savedText, `claim_code_rw = "`) {
-		t.Fatalf("generated config missing claim_code_rw: %s", savedText)
-	}
-	if !strings.Contains(savedText, `claim_code_ro = ""`) {
-		t.Fatalf("generated config missing claim_code_ro: %s", savedText)
+	for _, want := range []string{
+		`role = "storer"`,
+		`storage_file_path = ""`,
+		`# ram_size = 1024`,
+		`[whole]`,
+		`[storer]`,
+		`[network]`,
+		`compression_enabled = true`,
+		`claim_code_rw = "`,
+		`claim_code_ro = "`,
+	} {
+		if !strings.Contains(savedText, want) {
+			t.Fatalf("generated config missing %q: %s", want, savedText)
+		}
 	}
 
 	printed := output.String()
-	if !strings.Contains(printed, "generated claim_code_rw = ") {
-		t.Fatalf("expected init output to print claim_code_rw once, got: %q", printed)
+	if !strings.Contains(printed, "claim_code_rw = ") || !strings.Contains(printed, "claim_code_ro = ") {
+		t.Fatalf("expected init output to print both claim codes, got: %q", printed)
 	}
-	if strings.Contains(printed, "generated claim_code_ro = ") {
-		t.Fatalf("expected no claim_code_ro output when disabled, got: %q", printed)
+	if !strings.Contains(printed, "配置文件已就绪，你可以先对其进行配置，程序退出") {
+		t.Fatalf("expected init completion message, got: %q", printed)
 	}
 }
 
-func TestLoadOrInitStorerCanGenerateReadOnlyExport(t *testing.T) {
+func TestStorerConfigRequiresExactlyOneStorageBackend(t *testing.T) {
 	t.Parallel()
 
-	tempDir := t.TempDir()
-	configPath := filepath.Join(tempDir, "config.toml")
+	claimCode, err := auth.GenerateClaimCode(DefaultClaimSecretLen)
+	if err != nil {
+		t.Fatalf("generate claim code: %v", err)
+	}
+	base := StorerConfig{
+		Role:        StorerRoleWhole,
+		ClaimCodeRW: claimCode,
+		Whole:       StorerWholeConfig{ListenAddr: DefaultWholeListenAddr},
+		Network:     DefaultNetworkConfig(),
+	}
+
+	both := base
+	both.StorageFilePath = "data/disk.img"
+	both.RamSizeMB = 64
+	if err := both.Validate(); err == nil || !strings.Contains(err.Error(), "exactly one of storage_file_path or ram_size") {
+		t.Fatalf("expected both-storage rejection, got %v", err)
+	}
+
+	neither := base
+	if err := neither.Validate(); err == nil || !strings.Contains(err.Error(), "exactly one of storage_file_path or ram_size") {
+		t.Fatalf("expected missing-storage rejection, got %v", err)
+	}
+
+	ramOnly := base
+	ramOnly.RamSizeMB = 64
+	if err := ramOnly.Validate(); err != nil {
+		t.Fatalf("ram-only config should validate: %v", err)
+	}
+	if got, err := ramOnly.RamSizeBytes(); err != nil || got != 64*1024*1024 {
+		t.Fatalf("ram bytes = %d, %v; want 64 MiB", got, err)
+	}
+	if ramOnly.StorageDescription() != "ram:64MB" {
+		t.Fatalf("storage description = %q", ramOnly.StorageDescription())
+	}
+}
+
+func TestLoadOrInitStorerDoesNotRewriteExistingInvalidConfig(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	original := []byte("role = \"storer\"\nstorage_file_path = \"\"\n")
+	if err := os.WriteFile(path, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	var output bytes.Buffer
-	cfg, initialized, err := LoadOrInitStorer(
-		configPath,
-		strings.NewReader("storer\ndata/shared.img\n127.0.0.1:9836\ngateway-token\ny\n"),
-		&output,
-	)
+	if _, initialized, err := LoadOrInitStorer(path, &output); err == nil {
+		t.Fatal("existing invalid config should fail to load, not reinitialize")
+	} else if initialized {
+		t.Fatal("existing config must not be reported as first run")
+	}
+	saved, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("LoadOrInitStorer returned error: %v", err)
+		t.Fatal(err)
 	}
-	if !initialized {
-		t.Fatal("expected first run to initialize config")
+	if !bytes.Equal(saved, original) {
+		t.Fatalf("existing config was rewritten: %s", saved)
 	}
-	if cfg.Role != StorerRoleStorer {
-		t.Fatalf("unexpected role: %q", cfg.Role)
-	}
-	if cfg.ClaimCodeRO == "" {
-		t.Fatal("expected claim_code_ro to be generated")
-	}
-	diskIDRW, err := cfg.DiskIDRW()
-	if err != nil {
-		t.Fatalf("resolve disk_id_rw: %v", err)
-	}
-	diskIDRO, ok, err := cfg.DiskIDRO()
-	if err != nil {
-		t.Fatalf("resolve disk_id_ro: %v", err)
-	}
-	if !ok {
-		t.Fatal("expected disk_id_ro")
-	}
-	if diskIDRW == diskIDRO {
-		t.Fatalf("expected distinct disk ids, got rw=%q ro=%q", diskIDRW, diskIDRO)
-	}
-	printed := output.String()
-	if !strings.Contains(printed, "generated claim_code_rw = ") {
-		t.Fatalf("expected init output to print claim_code_rw, got: %q", printed)
-	}
-	if !strings.Contains(printed, "generated claim_code_ro = ") {
-		t.Fatalf("expected init output to print claim_code_ro, got: %q", printed)
+	if output.Len() != 0 {
+		t.Fatalf("existing config should not print initialization output: %q", output.String())
 	}
 }
 
@@ -174,7 +176,7 @@ func TestLoadOrInitStorerUsesExistingConfigWithoutReprintingClaimCodes(t *testin
 	cfg.Storer.TLSCAFilePaths = []string{}
 
 	var output bytes.Buffer
-	loaded, initialized, err := LoadOrInitStorer(configPath, strings.NewReader(""), &output)
+	loaded, initialized, err := LoadOrInitStorer(configPath, &output)
 	if err != nil {
 		t.Fatalf("LoadOrInitStorer returned error: %v", err)
 	}
@@ -249,6 +251,43 @@ func TestLoadStorerParsesSectionedRoleConfigWithInlineComments(t *testing.T) {
 	}
 }
 
+func TestLoadStorerParsesRamSize(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	claimCode, err := auth.GenerateClaimCode(DefaultClaimSecretLen)
+	if err != nil {
+		t.Fatalf("generate claim code: %v", err)
+	}
+	content := strings.Join([]string{
+		`role = "storer"`,
+		`ram_size = 8`,
+		`claim_code_rw = "` + claimCode + `"`,
+		``,
+		`[storer]`,
+		`gateway_addr = "127.0.0.1:9836"`,
+		`gateway_token = "token"`,
+		`tls_enabled = false`,
+	}, "\n")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadStorer(path)
+	if err != nil {
+		t.Fatalf("LoadStorer returned error: %v", err)
+	}
+	if cfg.StorageFilePath != "" || cfg.RamSizeMB != 8 {
+		t.Fatalf("storage = %q, ram = %d; want empty file and 8 MiB", cfg.StorageFilePath, cfg.RamSizeMB)
+	}
+	if cfg.StorageDescription() != "ram:8MB" {
+		t.Fatalf("storage description = %q", cfg.StorageDescription())
+	}
+	if got, err := cfg.RamSizeBytes(); err != nil || got != 8*1024*1024 {
+		t.Fatalf("ram bytes = %d, %v", got, err)
+	}
+}
+
 func TestStorerConfigValidateRejectsDuplicateDiskIDs(t *testing.T) {
 	t.Parallel()
 
@@ -316,6 +355,33 @@ func TestSaveStorerPersistsNetworkCompressionFlag(t *testing.T) {
 	}
 }
 
+func TestSaveStorerPersistsRamSize(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	claimCode, err := auth.GenerateClaimCode(DefaultClaimSecretLen)
+	if err != nil {
+		t.Fatalf("generate claim code: %v", err)
+	}
+	cfg := StorerConfig{
+		Role:        StorerRoleWhole,
+		RamSizeMB:   4,
+		ClaimCodeRW: claimCode,
+		Whole:       StorerWholeConfig{ListenAddr: DefaultWholeListenAddr},
+		Network:     DefaultNetworkConfig(),
+	}
+	if err := SaveStorer(path, cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	loaded, err := LoadStorer(path)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if loaded.StorageFilePath != "" || loaded.RamSizeMB != 4 {
+		t.Fatalf("storage = %q, ram = %d; want empty file and 4 MiB", loaded.StorageFilePath, loaded.RamSizeMB)
+	}
+}
+
 func TestLoadOrInitGatewayCreatesConfigOnFirstRun(t *testing.T) {
 	t.Parallel()
 
@@ -323,11 +389,7 @@ func TestLoadOrInitGatewayCreatesConfigOnFirstRun(t *testing.T) {
 	configPath := filepath.Join(tempDir, "config.toml")
 
 	var output bytes.Buffer
-	cfg, initialized, err := LoadOrInitGateway(
-		configPath,
-		strings.NewReader("127.0.0.1:9737\n127.0.0.1:9837\nclient.crt\nclient.key\nstorer.crt\nstorer.key\n"),
-		&output,
-	)
+	cfg, initialized, err := LoadOrInitGateway(configPath, &output)
 	if err != nil {
 		t.Fatalf("LoadOrInitGateway returned error: %v", err)
 	}
@@ -335,17 +397,17 @@ func TestLoadOrInitGatewayCreatesConfigOnFirstRun(t *testing.T) {
 		t.Fatal("expected first run to initialize gateway config")
 	}
 
-	if cfg.Client.ListenAddr != "127.0.0.1:9737" {
+	if cfg.Client.ListenAddr != DefaultGatewayClientListenAddr {
 		t.Fatalf("unexpected client listen addr: %q", cfg.Client.ListenAddr)
 	}
-	if cfg.Storer.ListenAddr != "127.0.0.1:9837" {
+	if cfg.Storer.ListenAddr != DefaultGatewayStorerListenAddr {
 		t.Fatalf("unexpected storer listen addr: %q", cfg.Storer.ListenAddr)
 	}
 	if strings.TrimSpace(cfg.Storer.GatewayToken) == "" {
 		t.Fatal("expected generated gateway token")
 	}
-	if got, want := cfg.ResolveTLSPath(cfg.Client.TLSCertFilePath), filepath.Join(tempDir, "client.crt"); got != want {
-		t.Fatalf("initialized gateway TLS path: got %q want %q", got, want)
+	if cfg.Client.TLSCertFilePath != "" || cfg.Client.TLSKeyFilePath != "" {
+		t.Fatal("gateway TLS should start empty")
 	}
 
 	saved, err := os.ReadFile(configPath)
@@ -356,8 +418,14 @@ func TestLoadOrInitGatewayCreatesConfigOnFirstRun(t *testing.T) {
 	if !strings.Contains(savedText, `[client]`) || !strings.Contains(savedText, `[storer]`) {
 		t.Fatalf("generated gateway config missing sections: %s", savedText)
 	}
-	if !strings.Contains(output.String(), "generated gateway_token = ") {
+	if !strings.Contains(savedText, `gateway_token = "`) {
+		t.Fatalf("generated gateway config missing token: %s", savedText)
+	}
+	if !strings.Contains(output.String(), "gateway_token = ") {
 		t.Fatalf("expected init output to print gateway token once, got: %q", output.String())
+	}
+	if !strings.Contains(output.String(), "配置文件已就绪，你可以先对其进行配置，程序退出") {
+		t.Fatalf("expected init completion message, got: %q", output.String())
 	}
 }
 

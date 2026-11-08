@@ -18,12 +18,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("resolve config path: %v", err)
 	}
-	cfg, initialized, err := config.LoadOrInitStorer(configPath, os.Stdin, os.Stdout)
+	cfg, initialized, err := config.LoadOrInitStorer(configPath, os.Stdout)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
 	if initialized {
-		log.Printf("initialized storer config at %s", configPath)
+		return
 	}
 
 	diskIDRW, err := cfg.DiskIDRW()
