@@ -46,25 +46,29 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
 - PCM 被 `classify` 判成 incompressible：Go 的快速档过不了大部分窗口，level 10 能过；Rust 的 level 1 能过。字体不是分类问题，但 Go 上 level 1/3 的比率不如 level 10。
 - 元数据（MFT、`$Bitmap`、目录、`$LogFile`）：两侧 level 1 已过线，比率 0.03–0.14。
 - 4 KiB FAT 链上 Go 的 level 10 约 0.86 ms，60 KiB 约 8.6 ms；两者不成比例，测到的主要是每次调用的固定开销。
-- 旧 `kept-20261106/go-fat32.tsv` 的 877 行里有 599 行 `zstd1_ns = 0`；`corpus-measure` 已改为按批计时并在出现 0 时告警，旧 TSV 需要重跑。
+- 2026-11-08 重跑后 Go 的 0 计时从 FAT32 20 行、exFAT 9 行降到各 1 行；Rust 两盘仍是 0 行。
+  4 份 TSV、清单哈希和重跑命令见 `compact/corpus/README.md`。
+- Go 的 `zstd1` 60 KiB 中位 9.1 µs、4 KiB 4.2 µs，长度差 15 倍而时间只差 2.2 倍，固定开销占主导；
+  `zstd-high` 4 KiB 287 µs、60 KiB 5134 µs，基本成比例。Rust 的 `zstd1` 60 KiB 中位 76 µs，比 Go 慢约 9 倍。
 
-Rust 旧计时的回放（`-holdout 0.5`，验证集 876 行）：
+新计时、四份 TSV 一起回放（`-holdout 0.5 -decode-ns 1`，同一清单两次 wire 一致）：
 
-- 1 Gbps：by-len / static / static-at-B 对 oracle 的 `T` 比值为 1.388 / 1.067 / 1.026；
-- 100 Mbps：1.031 / 1.011 / 1.010；
-- 20 Mbps：1.006 / 1.017 / 1.006。
+- `static-at-B` 对 oracle 的 `T`：Go 1.0076 / 1.0132 / 1.0054（1 Gbps / 100 Mbps / 20 Mbps），
+  Rust 1.0162 / 1.0074 / 1.0061；wire 分别为 1.0217 / 1.0207 / 1.0046 和 1.0063 / 1.0062 / 1.0041；
+- 单列 `static` 在 1 Gbps 上对 oracle 是 1.1204（Go）/ 1.0398（Rust），`by-len` 是 1.8779 / 1.3114；
+- 在线层 `bstep`：Go online/static 1.0081、online/oracle 1.0137、切换 28 次；Rust 1.0082 / 1.0149、切换 31 次；
+  `phase`：Go 1.0016 / 1.0093，Rust 1.0109 / 1.0272；
+- 分阶段看 `bstep` 第一段（1 Gbps）：Go online/static 1.0031、Rust 1.0128；第二段（20 Mbps）：1.0082 / 1.0081。
 
-Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV 只有 318/1735 行三档计时齐全，`T` 不能用，wire 列可用。
-
-这些数据只能判断方向，不能直接当 `T` 的输入。旧 TSV 重跑之前，回放不能用来接受或拒绝策略。
+这些数据已经足够确认静态表方向；语料仍只有 FAT32 / exFAT，扩到 Win11 之前不冻结表。
 
 ### 距离 v2 定稿
 
 | 门槛 | 状态 |
 | --- | --- |
-| 语料与计时 | 阻塞：`C:\corpus` 在虚拟机，旧 TSV 未重跑 |
-| 静态表 | 工具完成，等语料后冻结 |
-| 在线层 | 两侧算法和回放完成；未接数据面，`B` 未按连接共享 |
+| 语料与计时 | FAT32/exFAT 已重跑（Go 0 计时各 1 行）；Win11 NTFS 和用户文件未抽取 |
+| 静态表 | FAT32/exFAT 上三档 `T` 后悔 ≤ 1.62%、wire ≤ 2.17%；语料扩到 Win11 后冻结 |
+| 在线层 | 两侧算法和回放完成；`T` 后悔 ≤ 2.72%，1 Gbps 上比单列 `static` 差 0.31%（Go）/ 1.28%（Rust）；未接数据面 |
 | 特征（第 4 项） | 未开始 |
 | 变换（第 5 项） | 未开始 |
 | compact 版本 Context | v0 端点原生，v1 已接数据面；v2 未 |
@@ -106,6 +110,8 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
    - 每桶每码维护折扣 EWMA 和计数；用 `B*` 和 `B_hat` 决定发不发，用 LCB 门控、UCB 探索、令牌限量、迟滞防抖。
    - 状态固定大小；按盘持有，用宿主级先验初始化；盘数用 LRU 限制。
    - 退出条件：在线表对 oracle 的 `T` 后悔不超过 3%；1 Gbps 上比最小最大兜底列更接近 oracle；20 Mbps 上比最小最大列差不超过 1%；每桶切换不超过 3 次。
+   - 2026-11-08 回放：`T` 后悔满足（Go 1.37%、Rust 1.49%），20 Mbps 差距满足（0.82% / 0.81%）；
+     1 Gbps 上在线层比单列 `static` 差 0.31%（Go）/ 1.28%（Rust），这条未满足，暂记为止损点。
 
 4. 补特征，拆开 `incompressible`。
    - 在 `classify` 之外加 `table_score`、`delta_entropy`、`repeat_rate`，只从 1 KiB 采样算。
