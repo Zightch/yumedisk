@@ -4,8 +4,8 @@ use super::wire::{
     MAX_COMPACT_VERSIONS, PROTOCOL_VERSION, ProtocolHeader, ProtocolStatusCode,
     SESSION_CLOSE_NOTICE_BYTES, SESSION_DESCRIBE_RESPONSE_BYTES, SESSION_FLAG_READ_ONLY,
     SESSION_OPEN_REQUEST_HEADER_BYTES, SESSION_OPEN_RESPONSE_HEADER_BYTES,
-    SESSION_OPEN_WARNING_NO_COMMON, decode_success_response, parse_header,
-    validate_non_zero_session_id,
+    SESSION_OPEN_WARNING_NO_COMMON, SESSION_OPEN_WARNING_NONE, decode_success_response,
+    parse_header, validate_non_zero_session_id,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +102,7 @@ impl SessionOpenResponse {
         let warning = body[3];
         if count == 0
             || count > MAX_COMPACT_VERSIONS
-            || warning > SESSION_OPEN_WARNING_NO_COMMON
+            || (warning != SESSION_OPEN_WARNING_NONE && warning != SESSION_OPEN_WARNING_NO_COMMON)
             || body.len() != SESSION_OPEN_RESPONSE_HEADER_BYTES + count * 2
         {
             return Err(ProtocolClientError::InvalidBody(

@@ -177,6 +177,7 @@ pub(crate) fn network_error_code(error: &NetworkClientError) -> u32 {
         NetworkClientError::Transport(_) => 12,
         NetworkClientError::Crypto(_) => 13,
         NetworkClientError::Unimplemented(_) => 14,
+        NetworkClientError::CompressionVersionMismatch => 15,
     }
 }
 

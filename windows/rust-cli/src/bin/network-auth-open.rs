@@ -134,7 +134,8 @@ impl DebugShell {
         }
 
         let opener = SessionOpener::new(self.connection.clone());
-        let session_id = opener.open(&auth).map_err(|error| error.to_string())?;
+        let open_info = opener.open(&auth).map_err(|error| error.to_string())?;
+        let session_id = open_info.session_id;
         let session = DiskSession::new(
             self.connection.clone(),
             session_id,
