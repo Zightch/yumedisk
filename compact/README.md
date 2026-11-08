@@ -54,6 +54,7 @@ compact/
     cmd/compact-vectors/# 生成 Go 侧编码向量
     cmd/corpus-extract/ # 从镜像切窗口，写 manifest
     cmd/corpus-measure/ # 测每个窗口的编码长度和耗时，写 19 列 TSV
+    cmd/corpus-reclass/ # 按当前分类规则重写 TSV 的 payload_class
     cmd/policy-replay/  # 静态表、B*、在线策略和策略后悔
   vectors/v1/           # inputs、两侧 encodings、畸形输入
   docs/                 # wire format、策略、基准、接入
