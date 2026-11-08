@@ -1,7 +1,8 @@
 //! compact 组件版本：一个版本是一整套系统，包含码表、编解码、分类和策略。
 //!
-//! 版本 `0` 只有 raw/solid；版本 `1` 是当前按长度试 zstd 的线上基线。
-//! 版本 `2` 由这一轮 compact 优化定稿后再加入，发布后不可修改。
+//! 版本 `0` 是端点原生的 raw/solid 基线，`compact` 不提供它的 Context；
+//! 版本 `1` 是当前按长度试 zstd 的线上基线。版本 `2` 定稿后再加入。
+//! `0` raw / `255` solid 全局固定，`1..254` 由每个版本各自维护。
 
 use crate::codec::{Codec, CodecContext, Encoded};
 use crate::error::CompactError;
@@ -11,9 +12,9 @@ pub const VERSION_RAW: u16 = 0;
 pub const VERSION_V1: u16 = 1;
 pub const MAX_VERSION_COUNT: usize = 64;
 
-/// 当前构建支持的版本集。版本 2 定稿后才加入。
+/// compact 实现的版本集。版本 0 由端点原生实现，不在这里。
 pub fn supported_versions() -> &'static [u16] {
-    &[VERSION_RAW, VERSION_V1]
+    &[VERSION_V1]
 }
 
 /// 版本集必须非空、最多 64 个、升序去重，并包含版本 0。
@@ -44,9 +45,8 @@ pub struct CompactContext {
 
 impl CompactContext {
     pub fn for_version(version: u16) -> Result<Self, CompactError> {
-        match version {
-            VERSION_RAW | VERSION_V1 => {}
-            other => return Err(CompactError::UnsupportedVersion(other)),
+        if version != VERSION_V1 {
+            return Err(CompactError::UnsupportedVersion(version));
         }
         Ok(Self {
             version,
@@ -58,7 +58,7 @@ impl CompactContext {
         self.version
     }
 
-    /// 按版本策略选择压缩码；版本 0 只产生 raw/solid，版本 1 按长度试 zstd。
+    /// 按版本策略选择压缩码；当前只实现版本 1 的按长度试 zstd。
     pub fn encode(&mut self, input: &[u8]) -> Result<Encoded, CompactError> {
         if input.is_empty() {
             return Ok(Encoded {
@@ -70,12 +70,6 @@ impl CompactContext {
             return Ok(Encoded {
                 code: CODEC_SOLID_BYTE,
                 body: vec![input[0]],
-            });
-        }
-        if self.version == VERSION_RAW {
-            return Ok(Encoded {
-                code: CODEC_RAW,
-                body: input.to_vec(),
             });
         }
 
@@ -93,22 +87,17 @@ impl CompactContext {
         self.codec.encode_with_fallback(codec, input)
     }
 
-    /// 只接受当前版本声明的码；版本 0 拒绝 1/2/3/4。
+    /// 只接受版本 1 声明的码；0/1/2/255，其他码判非法。
     pub fn decode(
         &mut self,
         code: u8,
         body: &[u8],
         expected_len: usize,
     ) -> Result<Vec<u8>, CompactError> {
-        let allowed = match self.version {
-            VERSION_RAW => matches!(code, CODEC_RAW | CODEC_SOLID_BYTE),
-            VERSION_V1 => matches!(
-                code,
-                CODEC_RAW | CODEC_ZSTD_1 | CODEC_ZSTD_3 | CODEC_SOLID_BYTE
-            ),
-            _ => false,
-        };
-        if !allowed {
+        if !matches!(
+            code,
+            CODEC_RAW | CODEC_ZSTD_1 | CODEC_ZSTD_3 | CODEC_SOLID_BYTE
+        ) {
             return Err(CompactError::UnknownCodec(code));
         }
         self.codec.decode(code, body, expected_len)
@@ -132,8 +121,8 @@ mod tests {
     use crate::wire::{CODEC_RAW, CODEC_SOLID_BYTE, CODEC_ZSTD_1, CODEC_ZSTD_3};
 
     #[test]
-    fn supported_versions_are_raw_and_v1() {
-        assert_eq!(supported_versions(), &[VERSION_RAW, VERSION_V1]);
+    fn supported_versions_are_v1() {
+        assert_eq!(supported_versions(), &[VERSION_V1]);
     }
 
     #[test]
@@ -156,25 +145,10 @@ mod tests {
     }
 
     #[test]
-    fn version_raw_only_emits_raw_and_solid() {
-        let mut context = CompactContext::for_version(VERSION_RAW).expect("v0");
-        let encoded = context.encode(b"hello").expect("encode");
-        assert_eq!(encoded.code, CODEC_RAW);
-        assert_eq!(encoded.body, b"hello");
-
-        let solid = vec![0xCCu8; 4096];
-        let encoded = context.encode(&solid).expect("encode solid");
-        assert_eq!(encoded.code, CODEC_SOLID_BYTE);
-        assert_eq!(encoded.body, vec![0xCC]);
-        assert_eq!(
-            context
-                .decode(CODEC_SOLID_BYTE, &[0xCC], solid.len())
-                .expect("decode solid"),
-            solid
-        );
+    fn version_raw_stays_native_on_the_endpoint() {
         assert!(matches!(
-            context.decode(CODEC_ZSTD_1, &[1, 2, 3], 4),
-            Err(CompactError::UnknownCodec(CODEC_ZSTD_1))
+            CompactContext::for_version(VERSION_RAW),
+            Err(CompactError::UnsupportedVersion(VERSION_RAW))
         ));
     }
 
@@ -200,6 +174,22 @@ mod tests {
                 .expect("decode large"),
             large
         );
+
+        let solid = vec![0xCCu8; 4096];
+        let encoded = context.encode(&solid).expect("encode solid");
+        assert_eq!(encoded.code, CODEC_SOLID_BYTE);
+        assert_eq!(encoded.body, vec![0xCC]);
+        assert_eq!(
+            context
+                .decode(CODEC_SOLID_BYTE, &[0xCC], solid.len())
+                .expect("decode solid"),
+            solid
+        );
+
+        assert!(matches!(
+            context.decode(3, &[0], large.len()),
+            Err(CompactError::UnknownCodec(3))
+        ));
     }
 
     #[test]

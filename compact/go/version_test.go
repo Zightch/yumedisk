@@ -7,8 +7,8 @@ import (
 
 func TestSupportedVersions(t *testing.T) {
 	versions := SupportedVersions()
-	if len(versions) != 2 || versions[0] != VersionRaw || versions[1] != VersionV1 {
-		t.Fatalf("supported versions = %v, want [0 1]", versions)
+	if len(versions) != 1 || versions[0] != VersionV1 {
+		t.Fatalf("supported versions = %v, want [1]", versions)
 	}
 }
 
@@ -55,36 +55,9 @@ func TestHighestCommon(t *testing.T) {
 	}
 }
 
-func TestContextVersionRaw(t *testing.T) {
-	context, err := NewContext(VersionRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer context.Close()
-
-	code, body, err := context.Encode([]byte("hello"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if code != CodecRaw || !bytes.Equal(body, []byte("hello")) {
-		t.Fatalf("raw encode = %d, %q", code, body)
-	}
-
-	solid := bytes.Repeat([]byte{0xCC}, 4096)
-	code, body, err = context.Encode(solid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if code != CodecSolidByte || !bytes.Equal(body, []byte{0xCC}) {
-		t.Fatalf("solid encode = %d, %q", code, body)
-	}
-
-	decoded, err := context.Decode(CodecSolidByte, []byte{0xCC}, len(solid))
-	if err != nil || !bytes.Equal(decoded, solid) {
-		t.Fatalf("solid decode failed: %v", err)
-	}
-	if _, err := context.Decode(CodecZstd1, []byte{1, 2, 3}, 4); err == nil {
-		t.Fatal("version 0 must reject zstd-1")
+func TestContextRejectsRawVersion(t *testing.T) {
+	if _, err := NewContext(VersionRaw); err == nil {
+		t.Fatal("version 0 must stay native on the endpoint")
 	}
 }
 
@@ -119,6 +92,9 @@ func TestContextVersionV1(t *testing.T) {
 	decoded, err = context.Decode(code, body, len(large))
 	if err != nil || !bytes.Equal(decoded, large) {
 		t.Fatalf("8 KiB roundtrip failed: %v", err)
+	}
+	if _, err := context.Decode(3, []byte{0}, len(large)); err == nil {
+		t.Fatal("version 1 must reject code 3")
 	}
 }
 
