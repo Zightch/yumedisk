@@ -11,12 +11,20 @@ YumeDisk 数据面压缩子项目：wire format、编码与解码、选择策略
 
 | 层 | 位置 | 职责 |
 | --- | --- | --- |
+| version | `rust/src/version.rs`、`go/version.go` | compact 版本集、选择算法和按版本的 `Context` |
 | wire | `rust/src/wire.rs`、`go/wire.go` | 压缩码、长度上限、分块常量 |
 | codec | `rust/src/codec/`、`go/codec.go` | 编码、解码、长度校验、分块解析 |
 | policy | `rust/src/policy/`、`go/policy.go` | 载荷分类与压缩码选择 |
 | bench | `rust/src/bench/`、`go/cmd/compact-bench/` | 语料、矩阵测量、链路时间模型、报告 |
 
-生产侧只接 codec 和 policy；bench 不进入生产依赖。
+生产侧只接 version、codec 和 policy；bench 不进入生产依赖。
+
+## 版本与代码归属
+
+- `0` raw / `255` solid 全局固定；`1..254` 由每个 compact 版本各自维护。
+- 版本 `0` 是端点原生的 raw/solid，不放进 compact。
+- 版本 `1` 的按长度试 zstd、收益线和 solid/raw 兜底只在 `CompactContext` 里；`server` 和 `network-core` 不再保留第二份规则。
+- 版本 `2` 定稿后才加入 `supported_versions`。
 
 ## 为什么同时有 Rust 和 Go
 
@@ -34,13 +42,13 @@ YumeDisk 数据面压缩子项目：wire format、编码与解码、选择策略
 
 ```text
 compact/
-  rust/                 # crate `compact`，network-core 后续按 path 依赖
+  rust/                 # crate `compact`，network-core 按 path 依赖
     src/codec/          # raw / zstd / chunked-flate / solid-byte
     src/policy/         # 分类、档位与在线策略
     src/bench/          # 语料、矩阵、链路模型、回放、报告
     src/bin/            # compact-bench、compact-vectors
     tests/              # 往返、边界、畸形输入、一致性向量
-  go/                   # module `yumedisk/compact`，server 后续按 replace 依赖
+  go/                   # module `yumedisk/compact`，server 按 replace 依赖
     adaptive.go         # 带宽估计与发送端在线策略
     cmd/compact-bench/  # 读取 Rust 生成的语料，输出 Go 侧测量
     cmd/compact-vectors/# 生成 Go 侧编码向量

@@ -26,7 +26,7 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 
 2026-11-08 确认：不做逐码能力位图，改用 compact 版本协商。`feat/compact-capabilities` 上的位图方案不合并，后续删除。
 
-编解码目前仍有两份 v1：`server/internal/proto/compression.go` 和 `network-core/src/protocol_client/io.rs`。计划把 v1 收拢到 `compact` 的版本 `1` Context，端点只保留 v0。
+v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/proto/compression.go` 和 `network-core/src/protocol_client/io.rs` 只保留协议头映射和 v0 的 raw/solid。`zstd` 在 network-core 只作为测试依赖，server 的 `klauspost` 变为 compact 的间接依赖。
 
 `compact` 已有：
 
@@ -67,10 +67,10 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
 | 在线层 | 两侧算法和回放完成；未接数据面，`B` 未按连接共享 |
 | 特征（第 4 项） | 未开始 |
 | 变换（第 5 项） | 未开始 |
-| compact 版本 Context | v1 Context 已有（Go/Rust）；v0 原生和 v2 未接 |
+| compact 版本 Context | v0 端点原生，v1 已接数据面；v2 未 |
 | 版本协商（第 7 项） | 已完成：proto/server/client、v0 回退和协议版本 3 |
-| 收拢 v1（第 8 项） | 未开始；v1 仍在 server/network-core 各一份 |
-| 数据面接线 | 未开始 |
+| 收拢 v1（第 8 项） | 已完成：v1 只在 compact；端点只留 v0 |
+| 数据面接线 | v0/v1 已接；v2 未接 |
 | A/B（第 9 项） | 未开始 |
 | v2 加入版本表（第 10 项） | 未开始 |
 
@@ -132,7 +132,7 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
    - 旧 8 字节 `SessionOpen` 拒绝；协议版本升一次，compact 版本之后独立演进。
    - 退出条件：`{0,1,2,3} ∩ {0,2,3,4}` 选 `3`；双方都有 `>0` 但无共同 `>0` 时选 `0` 且带 warning；任一侧只有 `{0}` 时选 `0` 不警告；缺 `0` 拒绝；端点 v0 原生拒绝 `1/2/3/4`。
 
-8. 收拢 v1 编解码到 compact，端点只留 v0。
+8. 收拢 v1 编解码到 compact，端点只留 v0。（已完成）
    - `compact` 的版本 `1` Context 成为 v1 的唯一实现：按长度选 zstd-1/zstd-3、收益线、solid/raw 兜底都搬进去。
    - `server/internal/proto/compression.go` 和 `network-core/src/protocol_client/io.rs` 删除重复的 zstd、savings floor 和全同字节判断，只保留协议头映射和 v0 的 raw/solid。
    - 端点版本注册 = `0`（原生）+ `compact.SupportedVersions()`；v0 不依赖 compact。
