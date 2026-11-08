@@ -635,3 +635,62 @@ fn incompressible_test_data(length: usize) -> Vec<u8> {
     }
     output
 }
+
+#[test]
+fn version_zero_write_is_native_raw_or_solid() {
+    let data = b"ABCD".repeat(512);
+    let payload = WriteAtRequest {
+        session_id: 5,
+        offset: 8,
+        data: data.clone(),
+    }
+    .encode_request_with_version(
+        32,
+        NetworkRuntimeConfig {
+            compression_enabled: true,
+        },
+        0,
+    )
+    .expect("encode should succeed");
+    assert_eq!(payload[HEADER_SIZE + 12], IO_COMPRESS_RAW);
+    assert_eq!(&payload[HEADER_SIZE + 13..], data.as_slice());
+
+    let solid = vec![0xCCu8; 2048];
+    let payload = WriteAtRequest {
+        session_id: 5,
+        offset: 8,
+        data: solid,
+    }
+    .encode_request_with_version(
+        33,
+        NetworkRuntimeConfig {
+            compression_enabled: true,
+        },
+        0,
+    )
+    .expect("encode should succeed");
+    assert_eq!(payload[HEADER_SIZE + 12], IO_COMPRESS_SOLID_BYTE);
+    assert_eq!(&payload[HEADER_SIZE + 13..], &[0xCC]);
+}
+
+#[test]
+fn version_zero_read_rejects_compressed_codes() {
+    let payload = ProtocolHeader {
+        protocol_version: PROTOCOL_VERSION,
+        header_len: HEADER_LEN,
+        op_code: ClientOperationCode::ReadAt,
+        flags: FLAG_RESPONSE,
+        status_code: ProtocolStatusCode::Ok,
+        reserved: 0,
+        request_id: 41,
+        session_id: 9,
+    }
+    .encode(&[IO_COMPRESS_ZSTD_1, 1, 2, 3, 4]);
+
+    let error = ReadAtResponse::decode_response_for_version(&payload, 41, 9, 4, 0)
+        .expect_err("v0 must reject zstd-1");
+    assert_eq!(
+        error,
+        ProtocolClientError::InvalidBody("read_response_compress")
+    );
+}

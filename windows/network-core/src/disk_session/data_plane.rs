@@ -56,11 +56,16 @@ impl DiskSession {
                 Err(error) if self.should_retry_after_disconnect(&binding, &error) => continue,
                 Err(error) => return Err(error),
             };
-            let response = match ReadAtResponse::decode_response(
+            let compact_version = binding
+                .connection
+                .session_compact_version(binding.session_id)
+                .unwrap_or(compact::VERSION_V1);
+            let response = match ReadAtResponse::decode_response_for_version(
                 &response_payload,
                 request_id,
                 binding.session_id,
                 buffer.len() as u32,
+                compact_version,
             )
             .map_err(map_request_error(self))
             {
@@ -101,20 +106,20 @@ impl DiskSession {
         loop {
             let binding = self.current_binding()?;
             let request_id = binding.connection.allocate_request_id();
-            let mut config = self.runtime_config.snapshot();
-            if binding
+            let compact_version = binding
                 .connection
                 .session_compact_version(binding.session_id)
-                == Some(0)
-            {
-                config.compression_enabled = false;
-            }
+                .unwrap_or(compact::VERSION_V1);
             let payload = WriteAtRequest {
                 session_id: binding.session_id,
                 offset,
                 data: data.to_vec(),
             }
-            .encode_request_with_config(request_id, config)
+            .encode_request_with_version(
+                request_id,
+                self.runtime_config.snapshot(),
+                compact_version,
+            )
             .map_err(NetworkClientError::Protocol)?;
 
             let response_payload = match binding.connection.send_request_and_wait(payload) {
