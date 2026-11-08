@@ -37,17 +37,20 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
 - `policy-replay` 能读 19 列 TSV，按 id 稳定哈希切训练/验证，算 raw、by-len、三列静态表和 oracle 的 `T` 与 wire，以及每桶 `B*`；
 - 两侧已有 `BandwidthEstimator` 和 `AdaptivePolicy`（`compact/go/adaptive.go`、`compact/rust/src/policy/adaptive.rs`）；`policy-replay -online` 的 holdout 初步结果：phase 对 static / oracle 为 1.007 / 1.017，bstep 为 1.009 / 1.016；
 - `network-core` 已按 path 依赖 `compact`，`io_driver` 在一次 `write_ready` 后把带宽写进 `TransportDiagnosticSnapshot.bandwidth_kbps`；策略还没消费这个值；
-- 语料：FAT32、exFAT、旧 NTFS，4 KiB 簇，窗口 4096/32768/61440。
+- `Analyze` 提供 `byte_entropy` / `delta_entropy` / `repeat_rate` / `table_score`，`Classify` 用它们把 PCM、字体和部分机器码从 `incompressible` 里分出来；
+- `corpus-reclass` 可以按当前分类规则重写已有 TSV 的 `payload_class`，不必重跑测量；
+- 语料：FAT32、exFAT、Win11 NTFS（`$MFT`/`$LogFile`/`$Bitmap`/目录索引 + 系统/用户文件），FAT 4 KiB 簇，窗口 4096/32768/61440。
 
 已经量到：
 
 - FAT 链：Go 的 level 1 和 level 3 过不了收益线，level 10 到 0.52–0.58；Rust 的 level 1 是 0.51–0.58。
 - 文本：两侧 level 1 已经过线；实际语料上比率约 0.42–0.52，level 3 没有明显更低；JPEG/PNG/MP4 维持 raw。
-- PCM 被 `classify` 判成 incompressible：Go 的快速档过不了大部分窗口，level 10 能过；Rust 的 level 1 能过。字体不是分类问题，但 Go 上 level 1/3 的比率不如 level 10。
+- PCM 过去被 `classify` 判成 incompressible：Go 的快速档过不了大部分窗口，level 10 能过；Rust 的 level 1 能过。
+  2026-11-08 后特征规则把大部分 PCM 改判 `structured`，Go 上 zstd-3 过线 46%、zstd-high 90%。
 - 元数据（MFT、`$Bitmap`、目录、`$LogFile`）：两侧 level 1 已过线，比率 0.03–0.14。
 - 4 KiB FAT 链上 Go 的 level 10 约 0.86 ms，60 KiB 约 8.6 ms；两者不成比例，测到的主要是每次调用的固定开销。
-- 2026-11-08 重跑后 Go 的 0 计时从 FAT32 20 行、exFAT 9 行降到各 1 行；Rust 两盘仍是 0 行。
-  4 份 TSV、清单哈希和重跑命令见 `compact/corpus/README.md`。
+- 2026-11-08 重跑后 Go 的 0 计时从 FAT32 20 行、exFAT 9 行降到 1 行，Win11 NTFS 是 3/1829；
+  Rust 三份都是 0。6 份 TSV、清单哈希和重跑命令见 `compact/corpus/README.md`。
 - Go 的 `zstd1` 60 KiB 中位 9.1 µs、4 KiB 4.2 µs，长度差 15 倍而时间只差 2.2 倍，固定开销占主导；
   `zstd-high` 4 KiB 287 µs、60 KiB 5134 µs，基本成比例。Rust 的 `zstd1` 60 KiB 中位 76 µs，比 Go 慢约 9 倍。
 
@@ -60,16 +63,23 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
   `phase`：Go 1.0016 / 1.0093，Rust 1.0109 / 1.0272；
 - 分阶段看 `bstep` 第一段（1 Gbps）：Go online/static 1.0031、Rust 1.0128；第二段（20 Mbps）：1.0082 / 1.0081。
 
-这些数据已经足够确认静态表方向；语料仍只有 FAT32 / exFAT，扩到 Win11 之前不冻结表。
+这些数据已经足够确认静态表方向；语料在 2026-11-08 又扩了 Win11 NTFS，见下。
+
+2026-11-08 扩语料后的六份 TSV 回放（验证集 Go 1819 / Rust 1822）：
+
+- `static-at-B` 对 oracle 的 `T`：Go 1.0263 / 1.0144 / 1.0197，Rust 1.0372 / 1.0070 / 1.0059；
+- Go 三档都满足门槛；Rust 的 1 Gbps 是 3.72%，超出 3%；
+- 桶目前只有“区域 × 类别 × 长度”，缺计划里的“特征档”，每桶内成本分布太宽。
+  特征档进桶后再重跑一次，才能冻结静态表。
 
 ### 距离 v2 定稿
 
 | 门槛 | 状态 |
 | --- | --- |
-| 语料与计时 | FAT32/exFAT 已重跑（Go 0 计时各 1 行）；Win11 NTFS 和用户文件未抽取 |
-| 静态表 | FAT32/exFAT 上三档 `T` 后悔 ≤ 1.62%、wire ≤ 2.17%；语料扩到 Win11 后冻结 |
-| 在线层 | 两侧算法和回放完成；`T` 后悔 ≤ 2.72%，1 Gbps 上比单列 `static` 差 0.31%（Go）/ 1.28%（Rust）；未接数据面 |
-| 特征（第 4 项） | 未开始 |
+| 语料与计时 | FAT32/exFAT/Win11 NTFS 都已重跑；Go 0 计时 1/1/3 行，Rust 全 0 |
+| 静态表 | 扩语料后 Go 三档 `T` ≤ 2.63%、Rust 1 Gbps 3.72%（超 3%）；补特征档后冻结 |
+| 在线层 | 两侧算法和回放完成；FAT/exFAT 上 `T` 后悔 ≤ 2.72%，1 Gbps 上比单列 `static` 差 0.31%（Go）/ 1.28%（Rust）；未接数据面 |
+| 特征（第 4 项） | 已完成：PCM/字体从 `incompressible` 分出；JPEG 试压缩 2.8%（目标 < 1% 未达） |
 | 变换（第 5 项） | 未开始 |
 | compact 版本 Context | v0 端点原生，v1 已接数据面；v2 未 |
 | 版本协商（第 7 项） | 已完成：proto/server/client、v0 回退和协议版本 3 |
@@ -95,6 +105,9 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
    - 预计算每窗口 × 每码 × 两侧的 `(encoded_len, encode_ns, decode_ns)`，写成 TSV；之后所有策略查表回放。
    - 个人文件字节、VHD、切片 bin 不进 git；仓库只提交清单哈希和 TSV。虚拟机磁盘保持挂载，不要删除 `C:\corpus`。
    - 退出条件：同一清单两次回放 wire 一致；Go 的时间不再大量为 0；4 KiB 和 60 KiB 的耗时与长度大致成比例。
+   - 2026-11-08 状态：语料、重跑和 wire 一致性已完成；Go 的 0 计时降到 1/877、1/858、3/1829。
+     比例条件只对 level 10 成立；Go 的 level 1 在 4 KiB 到 60 KiB 上只差 2.2 倍，是固定开销
+     和内存拷贝主导，已按实际值进成本表。`decode_ns` 还没有实测，回放仍用 `-decode-ns 1`。
 
 2. 做静态成本表。
    - 桶：类别 × 长度档（4–8 KiB、8–32 KiB、32–60 KiB）× 特征档（表窗口、非表窗口）；两侧各一份，每侧不超过 64 个。
@@ -113,10 +126,15 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
    - 2026-11-08 回放：`T` 后悔满足（Go 1.37%、Rust 1.49%），20 Mbps 差距满足（0.82% / 0.81%）；
      1 Gbps 上在线层比单列 `static` 差 0.31%（Go）/ 1.28%（Rust），这条未满足，暂记为止损点。
 
-4. 补特征，拆开 `incompressible`。
+4. 补特征，拆开 `incompressible`。（2026-11-08 已完成）
    - 在 `classify` 之外加 `table_score`、`delta_entropy`、`repeat_rate`，只从 1 KiB 采样算。
    - 用这三个特征把 JPEG/PNG/MP4 和 PCM/字体/机器码分开；分不开的窗口才走探索令牌。
-   - 退出条件：PCM 在 Go 上不再被直接跳过；字体在 Go 上不再只能靠 level 10；JPEG 的试压缩次数降到 1% 以下。
+   - 已实现：`go/features.go`、`rust/src/policy/features.rs`；门槛是差熵 < 13 bit、
+     字节熵 < 7 bit、重复率 ≥ 3% 或表项得分 ≥ 30% 任一成立就判 `structured`。
+   - 退出条件：PCM 在 Go 上不再被直接跳过（满足，`pcm|structured` zstd-3 过线 46%）；
+     字体在 Go 上不再只能靠 level 10（满足，`ttf|structured` zstd-1/3 过线 89% / 96%）；
+     JPEG 的试压缩次数降到 1% 以下（未满足：新改判窗口占 2.8%、其中 92% 过线；
+     加上原有 `structured` 窗口，JPEG 总试压缩比例 13.3%）。
 
 5. 试一次变换，替代 level 10 和 flate。
    - 对 `looks_like_table` 的窗口做 delta-u32，再接 zstd-1；PCM 试 16-bit delta 或 byte-shuffle。
