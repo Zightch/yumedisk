@@ -264,20 +264,6 @@ func ParseReadWriteBodyForVersion(body []byte, version uint16) (offset uint64, l
 	return offset, length, data, nil
 }
 
-func decodeDataPlanePayloadForVersion(compress byte, payload []byte, expectedLength uint32, version uint16) ([]byte, error) {
-	allowed := false
-	switch version {
-	case compact.VersionRaw:
-		allowed = compress == CompressRaw || compress == CompressSolidByte
-	case compact.VersionV1:
-		allowed = compress == CompressRaw || compress == CompressZstd1 || compress == CompressZstd3 || compress == CompressSolidByte
-	}
-	if !allowed {
-		return nil, ErrSessionBody
-	}
-	return decodeDataPlanePayload(compress, payload, expectedLength)
-}
-
 func ParseReadBody(body []byte) (offset uint64, length uint32, err error) {
 	if len(body) != ReadBodySize {
 		return 0, 0, ErrSessionBody
@@ -298,22 +284,23 @@ func BuildReadResponseBody(data []byte) []byte {
 	return BuildReadResponseBodyWithConfig(data, DefaultDataPlaneConfig())
 }
 
-func BuildReadResponseBodyForVersion(data []byte, version uint16, config DataPlaneConfig) ([]byte, error) {
-	if version != compact.VersionRaw && version != compact.VersionV1 {
-		return nil, ErrSessionBody
-	}
-	if version == compact.VersionRaw {
-		config.CompressionEnabled = false
-	}
-	return BuildReadResponseBodyWithConfig(data, config), nil
+func BuildReadResponseBodyWithConfig(data []byte, config DataPlaneConfig) []byte {
+	return buildReadResponseBody(data, compact.VersionV1, config)
 }
 
-func BuildReadResponseBodyWithConfig(data []byte, config DataPlaneConfig) []byte {
-	compress, payload := encodeDataPlanePayloadWithConfig(data, config)
+func buildReadResponseBody(data []byte, version uint16, config DataPlaneConfig) []byte {
+	compress, payload, _ := encodeDataPlanePayloadForVersion(data, version, config)
 	body := make([]byte, ReadResponseHeaderSize+len(payload))
 	body[0] = compress
 	copy(body[ReadResponseHeaderSize:], payload)
 	return body
+}
+
+func BuildReadResponseBodyForVersion(data []byte, version uint16, config DataPlaneConfig) ([]byte, error) {
+	if version != compact.VersionRaw && version != compact.VersionV1 {
+		return nil, ErrSessionBody
+	}
+	return buildReadResponseBody(data, version, config), nil
 }
 
 func ParseReadResponseBody(body []byte, expectedLength uint32) ([]byte, error) {
