@@ -8,9 +8,11 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 
 发送端按盘持有成本模型。一次调用的输入是原始字节、载荷起始偏移和这张盘的历史，输出是压缩码和 body。接收端只按码解码，不读发送端的历史。Rust 用 libzstd，Go 用 klauspost，两侧可以选出不同的码。同一侧、同一段历史、同样的编码结果必须得到同一个码。
 
-线格式不变：`compress:u8` 字段和帧边界不变，但码号的含义由选中的 compact 版本定义。版本 `0` 只有 `0/255`；版本 `1` 是 `0/1/2/255`，其中 `1`=zstd-1、`2`=zstd-3；版本 `2` 是这一轮 compact 优化定稿的系统，是独立的一套，不要求继承版本 `1` 的码表、决策或状态机。版本 `2` 可以换码表、加更多码、换策略和学习算法，完全不受 `1/2/3/4` 的限制。建议保留 `0` raw 和 `255` solid 作为所有版本的最小公共语义；如果连这两个也换，所有通用码判断都必须走版本 `Context`。
+线格式不变：`compress:u8` 字段和帧边界不变。`0` raw 和 `255` solid 全局固定，不随版本变化；`1..254` 是每个版本各自的码表，可以不同、部分重叠、改变含义或新增。版本 `0` 只有 `0/255`；版本 `1` 的 `1`=zstd-1、`2`=zstd-3；版本 `2` 是这一轮 compact 优化定稿的系统，是独立的一套，不要求继承版本 `1` 的码表、决策或状态机。
 
 压缩版本和协议版本是两条轴。协议版本管帧头、握手字段和 body 形状；compact 版本管码表、编解码、分类、策略、阈值和基准表。`SessionOpen` 交换 `compact_versions`，双方取 `>0` 的最大交集；没有 `>0` 交集时回退版本 `0`；只有双方都声明了 `>0` 版本且没有共同 `>0` 版本时才在响应里带 warning；任一侧缺版本 `0` 才判会话无效。
+
+代码归属同样按版本切开：版本 `1` 和版本 `2` 的编解码、分类、策略只在 `compact`；`server` 和 `network-core` 只保留版本 `0` 的原生 raw/solid 实现、协议映射和版本注册。版本 `0` 是唯一例外，不依赖 compact，compact 不可用时仍要能工作。
 
 收益线不变：省下的字节不少于 `max(64, 原始长度的 5%)`，body 不超过 60 KiB；空载荷发 raw，全同字节发 solid-byte。
 
@@ -23,6 +25,8 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 线上规则在 `server/internal/proto/compression.go`：空载荷 raw，全同字节 solid-byte，短于 1 KiB raw，1–4 KiB 试 zstd-1，更长试 zstd-3，不过收益线就 raw。它没有分类器、成本模型和链路输入。
 
 2026-11-08 确认：不做逐码能力位图，改用 compact 版本协商。`feat/compact-capabilities` 上的位图方案不合并，后续删除。
+
+编解码目前仍有两份 v1：`server/internal/proto/compression.go` 和 `network-core/src/protocol_client/io.rs`。计划把 v1 收拢到 `compact` 的版本 `1` Context，端点只保留 v0。
 
 `compact` 已有：
 
@@ -63,10 +67,12 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
 | 在线层 | 两侧算法和回放完成；未接数据面，`B` 未按连接共享 |
 | 特征（第 4 项） | 未开始 |
 | 变换（第 5 项） | 未开始 |
-| compact 版本 Context | 未开始，v0/v1/v2 还没有运行时上下文 |
+| compact 版本 Context | v1 Context 已有（Go/Rust）；v0 原生和 v2 未接 |
 | 版本协商（第 7 项） | 设计确认，代码未开始 |
-| 数据面接线 + A/B | 未开始 |
-| v2 加入版本表（第 9 项） | 未开始 |
+| 收拢 v1（第 8 项） | 未开始；v1 仍在 server/network-core 各一份 |
+| 数据面接线 | 未开始 |
+| A/B（第 9 项） | 未开始 |
+| v2 加入版本表（第 10 项） | 未开始 |
 
 生产侧缺三件事：
 
@@ -124,18 +130,25 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
    - 双方取 `>0` 的最大交集；没有 `>0` 交集选 `0`；只有双方都声明了 `>0` 版本且没有共同 `>0` 版本时才带 warning；任一侧缺 `0` 用 `StatusCompressionVersionMismatch` 拒绝。
    - gateway 只透传；storer 选择；gateway-storer 内部 `SessionOpen` body 带客户端集合。
    - 旧 8 字节 `SessionOpen` 拒绝；协议版本升一次，compact 版本之后独立演进。
-   - 退出条件：`{0,1,2,3} ∩ {0,2,3,4}` 选 `3`；双方都有 `>0` 但无共同 `>0` 时选 `0` 且带 warning；任一侧只有 `{0}` 时选 `0` 不警告；缺 `0` 拒绝；v0 context 拒绝 `1/2/3/4`。
+   - 退出条件：`{0,1,2,3} ∩ {0,2,3,4}` 选 `3`；双方都有 `>0` 但无共同 `>0` 时选 `0` 且带 warning；任一侧只有 `{0}` 时选 `0` 不警告；缺 `0` 拒绝；端点 v0 原生拒绝 `1/2/3/4`。
 
-8. 端到端 A/B，最后替换线上。
+8. 收拢 v1 编解码到 compact，端点只留 v0。
+   - `compact` 的版本 `1` Context 成为 v1 的唯一实现：按长度选 zstd-1/zstd-3、收益线、solid/raw 兜底都搬进去。
+   - `server/internal/proto/compression.go` 和 `network-core/src/protocol_client/io.rs` 删除重复的 zstd、savings floor 和全同字节判断，只保留协议头映射和 v0 的 raw/solid。
+   - 端点版本注册 = `0`（原生）+ `compact.SupportedVersions()`；v0 不依赖 compact。
+   - v0 的原生实现留在 server/network-core；`compact` 不提供 v0 Context。
+   - 退出条件：v1 的 wire 字节与旧实现一致；v0 在 compact 不可用时仍能解 `0/255`；代码里搜索不到第二份 v1 选码规则。
+
+9. 端到端 A/B，最后替换线上。
    - 三种负载：顺序大文件复制、4K 随机 DiskSpd、元数据密集的小文件树；缓存开和关各一次。
    - 看 wire 字节、IOPS、p50/p99、两端 CPU。
    - 接受条件：压缩类负载 wire 降 20% 以上；lan 上 IOPS 和 p99 退化不超过 2%；CPU 不超过单核的 10%。
    - 满足后按 `compact/docs/integration.md` 先接解码、再接编码、最后删除按长度试 zstd 的路径。
 
-9. 定稿 v2 并加入版本表。
+10. 定稿 v2 并加入版本表。
    - A/B 通过后，把这一轮定稿的码表、策略/状态机和默认值写成不可变版本 `2`；v2 是独立系统，不要求继承 v1。
    - v2 仍受数据面契约约束：单帧 body ≤ 60 KiB、解压长度由协议头给出、收益线、raw 兜底。
-   - 如果保留 `0` raw / `255` solid 的通用语义，通用回退和诊断更简单；否则所有码判断走 `Context`。
+   - `0`/`255` 仍全局固定；v2 只自定义 `1..254`。
    - 两侧 `SUPPORTED_VERSIONS` 加入 `2`；v2 的码是否符合旧码表不影响选择。
    - 补 v2 向量（带版本号）和回放；v1 向量保留。
    - 退出条件：v2 的向量、回放和 A/B 都有记录；版本 `0/1` 保留，旧会话仍可使用。
@@ -227,18 +240,25 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 
 版本表：
 
-| 版本 | 压缩码 | 策略 |
-| --- | --- | --- |
-| `0` | `0` / `255` | 空载荷 raw，全同字节 solid，其余 raw |
-| `1` | `0/1/2/255` | 当前按长度试 zstd 的线上基线 |
-| `2` | 由 compact 定稿 | 自定义码表、策略或状态机；不要求继承 `1` |
+| 版本 | 压缩码 | 策略 | 实现位置 |
+| --- | --- | --- | --- |
+| `0` | `0` / `255` | 空载荷 raw，全同字节 solid，其余 raw | server/network-core 原生 |
+| `1` | `0/1/2/255` | 当前按长度试 zstd 的线上基线 | `compact` 的 `Context(1)` |
+| `2` | 由 compact 定稿 | 自定义码表、策略或状态机；不要求继承 `1` | `compact` 的 `Context(2)` |
+
+### 代码归属
+
+- v1/v2 的编解码、分类、策略只在 `compact`。
+- v0 只在 server/network-core 原生；`compact` 不提供 v0 Context。
+- 端点版本注册 = `0` + `compact.SupportedVersions()`；v0 不依赖 compact。
+- 数据面按 `selected_compact_version` 选择原生 v0 或 compact Context；v1/v2 都走 compact。
 
 ### 码表属于版本
 
-- `compress:u8` 只是版本内的码号；协议层不解释具体含义。
-- v0/v1/v2 各自一份码表；v2 不要求继承 v1，同一个数字可以对应完全不同的 body 形状或算法。
-- 建议保留 `0` raw / `255` solid 作为最小公共语义；如果 v2 连这两个也换，所有通用判断必须走 `Context`。
-- 日志、向量、回放记录 `(compact_version, code)`，不能只记 code。
+- `compress:u8` 中 `0` raw、`255` solid 全局固定，协议层可以直接识别。
+- `1..254` 是每个版本各自的码表：v0 没有 `1..254`；v1 是 `1`=zstd-1、`2`=zstd-3；v2 可以完全不同，不要求与 v1 匹配、对应或部分相同。
+- 同一个数字在不同版本里含义不同是允许的；日志、向量、回放记录 `(compact_version, code)`，不能只记 code。
+- 通用 raw/solid 判断可以直接看 `0/255`；其余码必须走版本 `Context`，不能拿 v1 的码表解释 v2。
 - 发送端决策/学习可以任意有状态；接收端默认逐帧无状态。如果 v2 的解码依赖跨帧状态，必须同时定义顺序、重置和恢复；当前并发 `ReadAt`/`WriteAt` 不提供这种保证。
 
 `SessionOpen` 请求：
@@ -277,9 +297,10 @@ warning: u8        // 0 none, 1 no_common_compression_version
 - 4 KiB 不是发送单元；不要按 4 KiB 记账来选码。
 - `Profile` 只保留给 `select` 对照；`send` 不读档位，读 `B_hat`。
 - `RegionPolicy` 的 1 MiB 区域表不作为目标；新策略接入后删除，或只保留一个 extent 位。
-- 版本 `0/1` 只能发各自码表里的码；版本 `2` 的码表由 v2 定义，不要求沿用 `3/4`。
-- v2 是独立系统，不从 v1 继承；v0/v1/v2 各自解释 code，同一个数字的含义可以不同。
-- 日志和向量带 `selected_compact_version`；不要用 v1 的 `CodecLabel` 解释 v2。
+- v0 不依赖 compact；compact 不可用时 v0 仍能工作。
+- v1/v2 的编解码不得在 server/network-core 重复实现；端点只保留协议映射和 v0。
+- v2 是独立系统，不从 v1 继承；v0/v1/v2 各自维护 `1..254` 码表，`0`/`255` 全局固定。
+- 不得用 v1 的码表解释 v2 的 `1..254`；日志和向量带 `selected_compact_version`。
 - 发送端决策/学习可以有状态；接收端默认逐帧无状态。跨帧状态码必须定义顺序、重置和恢复。
 - 版本 `0` 必须在两侧集合里；缺 `0` 判会话无效，不静默降级。
 - 线上 `v1` 行为不变；版本协商、`v0`/`v1` context 和 `v2` 接线先在 `feat/compression-version-negotiation` 分支上做。
@@ -292,6 +313,7 @@ warning: u8        // 0 none, 1 no_common_compression_version
 - 最小核心：先修测量，再做表；在线层最后加。
 - 删除优先：`4` 不作为默认候选；`RegionPolicy` 的区域表在新策略接入后删除。
 - 单一来源：链路由 `B_hat` 一个来源，内容由每桶统计一个来源。
+- 单一来源：v1/v2 的编解码只在 compact；v0 原生在 server/network-core，是唯一例外。
 - 版本冻结：`0`/`1` 现在冻结；`2` 只在回放和 A/B 通过后加入版本表，加入后不可修改。
 - 文档跟随实现：`policy.md` 和 `compact/README.md` 在行为变化时同步。
 
@@ -305,7 +327,9 @@ warning: u8        // 0 none, 1 no_common_compression_version
 - 迟滞不抖动，平局结果稳定；
 - 状态大小固定，盘数超限按 LRU 淘汰；
 - 版本选择：`{0,1,2,3} ∩ {0,2,3,4}` 选 `3`；`{0,1} ∩ {0,2}` 选 `0` 且带 warning；`{0,1,2,3} ∩ {0}`、`{0} ∩ {0,2,3,4}`、`{0} ∩ {0}` 选 `0` 无 warning；缺 `0` 拒绝；乱序、重复、空、超过 64 个判 BadBody；
-- v0 context 只接受 `0/255`，v1 接受 `0/1/2/255`，v2 定稿后补；
+- `0`/`255` 在所有版本一致；v1 与 v2 的 `1..254` 可以映射到不同码表（v2 定稿后补）；
+- 端点 v0 原生只接受 `0/255`；compact v1 接受 `0/1/2/255`；v2 定稿后补；
+- v1 收拢后 wire 字节与旧实现一致；compact 不可用时 v0 仍可 roundtrip；
 - 空载荷、solid-byte、短于 1 KiB 不改变统计；
 - floor 失败快速回落，成功恢复。
 
