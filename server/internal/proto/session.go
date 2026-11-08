@@ -289,7 +289,10 @@ func BuildReadResponseBodyWithConfig(data []byte, config DataPlaneConfig) []byte
 }
 
 func buildReadResponseBody(data []byte, version uint16, config DataPlaneConfig) []byte {
-	compress, payload, _ := encodeDataPlanePayloadForVersion(data, version, config)
+	compress, payload, err := encodeDataPlanePayloadForVersion(data, version, config)
+	if err != nil {
+		compress, payload = CompressRaw, append([]byte(nil), data...)
+	}
 	body := make([]byte, ReadResponseHeaderSize+len(payload))
 	body[0] = compress
 	copy(body[ReadResponseHeaderSize:], payload)

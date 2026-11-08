@@ -155,11 +155,14 @@ func BuildWriteRequestBody(offset uint64, data []byte) []byte {
 }
 
 func BuildWriteRequestBodyWithConfig(offset uint64, data []byte, config DataPlaneConfig) []byte {
-	compress, payload, _ := encodeDataPlanePayloadForVersion(
+	compress, payload, err := encodeDataPlanePayloadForVersion(
 		data,
 		compact.VersionV1,
 		config,
 	)
+	if err != nil {
+		compress, payload = CompressRaw, bytes.Clone(data)
+	}
 	body := make([]byte, WriteBodyHeaderSize+len(payload))
 	binary.BigEndian.PutUint64(body[0:8], offset)
 	binary.BigEndian.PutUint32(body[8:12], uint32(len(data)))
