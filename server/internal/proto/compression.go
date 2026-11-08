@@ -10,8 +10,6 @@ import (
 
 const (
 	MaxDataPlaneRawBytes uint32 = 60 * 1024
-	CompressZstd1        byte   = 1
-	CompressZstd3        byte   = 2
 	CompressSolidByte    byte   = 255
 )
 

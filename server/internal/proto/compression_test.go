@@ -32,8 +32,8 @@ func TestBuildReadResponseBodyUsesZstdLevelOne(t *testing.T) {
 	data := bytes.Repeat([]byte("ABCD"), 600)
 
 	body := BuildReadResponseBody(data)
-	if body[0] != CompressZstd1 {
-		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], CompressZstd1)
+	if body[0] != compact.CodecZstd1 {
+		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], compact.CodecZstd1)
 	}
 
 	decoded, err := ParseReadResponseBody(body, uint32(len(data)))
@@ -49,8 +49,8 @@ func TestBuildReadResponseBodyUsesZstdLevelThree(t *testing.T) {
 	data := bytes.Repeat([]byte("ABCDEFGH"), 1024)
 
 	body := BuildReadResponseBody(data)
-	if body[0] != CompressZstd3 {
-		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], CompressZstd3)
+	if body[0] != compact.CodecZstd3 {
+		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], compact.CodecZstd3)
 	}
 
 	decoded, err := ParseReadResponseBody(body, uint32(len(data)))
@@ -83,8 +83,8 @@ func TestBuildWriteRequestBodyAndParseReadWriteBodyRoundTripZstd(t *testing.T) {
 	data := bytes.Repeat([]byte("ABCDEFGH"), 1024)
 
 	body := BuildWriteRequestBody(4096, data)
-	if body[12] != CompressZstd3 {
-		t.Fatalf("unexpected compress code: got=%d want=%d", body[12], CompressZstd3)
+	if body[12] != compact.CodecZstd3 {
+		t.Fatalf("unexpected compress code: got=%d want=%d", body[12], compact.CodecZstd3)
 	}
 
 	offset, length, decoded, err := ParseReadWriteBody(body)
@@ -139,7 +139,7 @@ func TestParseReadResponseBodyRejectsBadSolidByteLength(t *testing.T) {
 }
 
 func TestParseReadResponseBodyRejectsBadZstdPayload(t *testing.T) {
-	if _, err := ParseReadResponseBody([]byte{CompressZstd1, 1, 2, 3, 4}, 4); err != ErrSessionBody {
+	if _, err := ParseReadResponseBody([]byte{compact.CodecZstd1, 1, 2, 3, 4}, 4); err != ErrSessionBody {
 		t.Fatalf("expected bad zstd payload to fail with ErrSessionBody, got %v", err)
 	}
 }
@@ -147,8 +147,8 @@ func TestParseReadResponseBodyRejectsBadZstdPayload(t *testing.T) {
 func TestParseReadResponseBodyRejectsDecodedLengthMismatch(t *testing.T) {
 	data := bytes.Repeat([]byte("ABCD"), 600)
 	body := BuildReadResponseBody(data)
-	if body[0] != CompressZstd1 {
-		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], CompressZstd1)
+	if body[0] != compact.CodecZstd1 {
+		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], compact.CodecZstd1)
 	}
 
 	if _, err := ParseReadResponseBody(body, uint32(len(data)+64)); err != ErrSessionBody {
@@ -190,7 +190,7 @@ func TestVersionZeroUsesNativeRawAndSolid(t *testing.T) {
 	writeBody := make([]byte, WriteBodyHeaderSize+len(data))
 	binary.BigEndian.PutUint64(writeBody[0:8], 0)
 	binary.BigEndian.PutUint32(writeBody[8:12], uint32(len(data)))
-	writeBody[12] = CompressZstd1
+	writeBody[12] = compact.CodecZstd1
 	if _, _, _, err := ParseReadWriteBodyForVersion(writeBody, compact.VersionRaw); err == nil {
 		t.Fatal("v0 must reject zstd-1")
 	}

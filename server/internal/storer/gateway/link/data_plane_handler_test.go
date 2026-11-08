@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"yumedisk/compact"
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
@@ -115,8 +116,8 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 
 	data := bytes.Repeat([]byte("ABCDEFGH"), 256)
 	writePayload := proto.BuildWriteRequestBody(128, data)
-	if writePayload[12] != proto.CompressZstd1 {
-		t.Fatalf("unexpected write compress code: got=%d want=%d", writePayload[12], proto.CompressZstd1)
+	if writePayload[12] != compact.CodecZstd1 {
+		t.Fatalf("unexpected write compress code: got=%d want=%d", writePayload[12], compact.CodecZstd1)
 	}
 	writeResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpWriteAt, 2, openHeader.SessionID, writePayload))
 	if err != nil {
@@ -136,8 +137,8 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 	if readHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("unexpected read status: %d", readHeader.StatusCode)
 	}
-	if readResp[proto.HeaderSize] != proto.CompressZstd1 {
-		t.Fatalf("unexpected read compress code: got=%d want=%d", readResp[proto.HeaderSize], proto.CompressZstd1)
+	if readResp[proto.HeaderSize] != compact.CodecZstd1 {
+		t.Fatalf("unexpected read compress code: got=%d want=%d", readResp[proto.HeaderSize], compact.CodecZstd1)
 	}
 	decoded, err := proto.ParseReadResponseBody(readResp[proto.HeaderSize:], uint32(len(data)))
 	if err != nil {
