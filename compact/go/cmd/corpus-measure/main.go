@@ -207,7 +207,7 @@ func minEncodeNs(encoder *zstd.Encoder, raw []byte) int {
 		for n := 0; n < batch; n++ {
 			buf = encoder.EncodeAll(raw, buf[:0])
 		}
-		if time.Since(start) >= minTimingWindow || batch >= maxTimingBatch {
+		if batch >= minTimingBatch && (time.Since(start) >= minTimingWindow || batch >= maxTimingBatch) {
 			break
 		}
 		batch *= 2
@@ -238,7 +238,8 @@ func minEncodeNs(encoder *zstd.Encoder, raw []byte) int {
 }
 
 const (
-	maxTimingBatch  = 16_384
+	minTimingBatch  = 64
+	maxTimingBatch  = 512
 	minTimingWindow = 2 * time.Millisecond
 )
 
