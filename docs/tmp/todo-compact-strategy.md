@@ -8,7 +8,9 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 
 发送端按盘持有成本模型。一次调用的输入是原始字节、载荷起始偏移和这张盘的历史，输出是压缩码和 body。接收端只按码解码，不读发送端的历史。Rust 用 libzstd，Go 用 klauspost，两侧可以选出不同的码。同一侧、同一段历史、同样的编码结果必须得到同一个码。
 
-线格式不变：`0` raw、`1` zstd-1、`2` zstd-3、`3` zstd-high（level 10）、`4` chunked-flate、`255` solid-byte。默认发送只用 `0`、`1`、`2`、`255`。`3` 和 `4` 在能力协商、回放和端到端验收都通过之前不发送。
+线格式不变：`0` raw、`1` zstd-1、`2` zstd-3、`3` zstd-high（level 10）、`4` chunked-flate、`255` solid-byte。压缩行为由一个不可变的 compact 版本决定：版本 `0` 只有 `0/255`，版本 `1` 是 `0/1/2/255` 加按长度试 zstd 的基线，版本 `2` 是这一轮 compact 优化最终定稿的系统。`3`/`4` 只在会话选到版本 `2` 时发送。
+
+压缩版本和协议版本是两条轴。协议版本管帧头、握手字段和 body 形状；compact 版本管码表、编解码、分类、策略、阈值和基准表。`SessionOpen` 交换 `compact_versions`，双方取 `>0` 的最大交集；没有 `>0` 交集时回退版本 `0`；只有双方都声明了 `>0` 版本且没有共同 `>0` 版本时才在响应里带 warning；任一侧缺版本 `0` 才判会话无效。
 
 收益线不变：省下的字节不少于 `max(64, 原始长度的 5%)`，body 不超过 60 KiB；空载荷发 raw，全同字节发 solid-byte。
 
@@ -19,6 +21,8 @@ compact 是和 cache 同类的纯组件：不做磁盘、不做套接字、不�
 ## 当前现状
 
 线上规则在 `server/internal/proto/compression.go`：空载荷 raw，全同字节 solid-byte，短于 1 KiB raw，1–4 KiB 试 zstd-1，更长试 zstd-3，不过收益线就 raw。它没有分类器、成本模型和链路输入。
+
+2026-11-08 确认：不做逐码能力位图，改用 compact 版本协商。`feat/compact-capabilities` 上的位图方案不合并，后续删除。
 
 `compact` 已有：
 
@@ -50,10 +54,24 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
 
 这些数据只能判断方向，不能直接当 `T` 的输入。旧 TSV 重跑之前，回放不能用来接受或拒绝策略。
 
+### 距离 v2 定稿
+
+| 门槛 | 状态 |
+| --- | --- |
+| 语料与计时 | 阻塞：`C:\corpus` 在虚拟机，旧 TSV 未重跑 |
+| 静态表 | 工具完成，等语料后冻结 |
+| 在线层 | 两侧算法和回放完成；未接数据面，`B` 未按连接共享 |
+| 特征（第 4 项） | 未开始 |
+| 变换（第 5 项） | 未开始 |
+| compact 版本 Context | 未开始，v0/v1/v2 还没有运行时上下文 |
+| 版本协商（第 7 项） | 设计确认，代码未开始 |
+| 数据面接线 + A/B | 未开始 |
+| v2 加入版本表（第 9 项） | 未开始 |
+
 生产侧缺三件事：
 
-- `network-core` 没有带宽或 RTT 测量，策略拿不到链路输入；
-- 协议没有“对端支持码 3/4”的声明，旧端收到新码会在 `decodeDataPlanePayload` 的 `default` 分支返回 `ErrSessionBody`；
+- `network-core` 已有 `bandwidth_kbps` 诊断，但策略还没消费，也没有把每条连接的估计共享给按盘策略；
+- 协议没有 compact 版本协商；`3`/`4` 还不能发，旧端收到会在 `decodeDataPlanePayload` 的 `default` 分支返回 `ErrSessionBody`；
 - `RegionPolicy` 的区域表只增不减，1 TiB 盘最坏约 100 万条。
 
 ## 工作内容
@@ -100,16 +118,24 @@ Rust 计时仍是单次采样，绝对值和比值要在重跑后确认。Go TSV
    - 内容切换至少四段：元数据 → JPEG → 文本 → PCM；链路阶跃至少一次 1 Gbps → 20 Mbps。
    - 退出条件：回放里的胜者在非平稳和阶跃场景下仍然成立，且没有抖动。
 
-7. 加能力协商，放在新码之前。
-   - 先定协议字段，再声明支持的码；发送端只发对端声明过的码。
-   - 旧端不声明就按 `0/1/2/255` 处理。
-   - 退出条件：新旧版本互连时，新端不会向旧端发 `3`/`4`，旧端不会因为未知码失败。
+7. 加 compact 版本协商，放在新码之前。
+   - 版本表固定为 `0/1/2`：`0` = `0/255`；`1` = `0/1/2/255` 加按长度试 zstd；`2` = 这一轮 compact 定稿的系统。`0` 必须在两侧集合里。
+   - `SessionOpen` 请求：authID + `compact_versions`（`version_count u8` + `u16[]`，升序去重，最多 64 个）。响应：`selected_compact_version` + 服务端 `compact_versions` + `warning u8`。
+   - 双方取 `>0` 的最大交集；没有 `>0` 交集选 `0`；只有双方都声明了 `>0` 版本且没有共同 `>0` 版本时才带 warning；任一侧缺 `0` 用 `StatusCompressionVersionMismatch` 拒绝。
+   - gateway 只透传；storer 选择；gateway-storer 内部 `SessionOpen` body 带客户端集合。
+   - 旧 8 字节 `SessionOpen` 拒绝；协议版本升一次，compact 版本之后独立演进。
+   - 退出条件：`{0,1,2,3} ∩ {0,2,3,4}` 选 `3`；双方都有 `>0` 但无共同 `>0` 时选 `0` 且带 warning；任一侧只有 `{0}` 时选 `0` 不警告；缺 `0` 拒绝；v0 context 拒绝 `1/2/3/4`。
 
 8. 端到端 A/B，最后替换线上。
    - 三种负载：顺序大文件复制、4K 随机 DiskSpd、元数据密集的小文件树；缓存开和关各一次。
    - 看 wire 字节、IOPS、p50/p99、两端 CPU。
    - 接受条件：压缩类负载 wire 降 20% 以上；lan 上 IOPS 和 p99 退化不超过 2%；CPU 不超过单核的 10%。
    - 满足后按 `compact/docs/integration.md` 先接解码、再接编码、最后删除按长度试 zstd 的路径。
+
+9. 定稿 v2 并加入版本表。
+   - A/B 通过后，把这一轮定稿的策略、码表和默认值写成不可变版本 `2`，补向量和回放。
+   - 两侧 `SUPPORTED_VERSIONS` 加入 `2`，`3`/`4` 才允许发送。
+   - 退出条件：v2 的向量、回放和 A/B 都有记录；版本 `0/1` 保留，旧会话仍可使用。
 
 ## 实现细节
 
@@ -194,11 +220,41 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 - 报告 `T`、wire 字节、编码次数、回退次数、累计后悔、切换次数。
 - `T` 用现有定义；depth 1 的 RTT 项对所有码相同，报告里同时给出去掉 RTT 的 `T`。
 
-### 能力协商
+### compact 版本协商
 
-- 能力协商需要新的协议字段：码位图放 `SessionDescribe` 响应体，或 Hello 之后的独立查询。字段定稿前 `3`/`4` 不上线。
-- 发送端维护 `peer_codes`，`send` 只能返回其中的码。
-- 未协商时默认 `{0,1,2,255}`。
+版本表：
+
+| 版本 | 压缩码 | 策略 |
+| --- | --- | --- |
+| `0` | `0` / `255` | 空载荷 raw，全同字节 solid，其余 raw |
+| `1` | `0/1/2/255` | 当前按长度试 zstd 的线上基线 |
+| `2` | 由 compact 定稿 | 静态表 / 在线策略；允许新增 `3`/`4` |
+
+`SessionOpen` 请求：
+
+```text
+authID: u64
+version_count: u8
+compact_versions: u16[version_count]   // 升序、去重、最多 64 个，必须包含 0
+```
+
+成功响应：
+
+```text
+selected_compact_version: u16
+server_version_count: u8
+server_compact_versions: u16[server_version_count]
+warning: u8        // 0 none, 1 no_common_compression_version
+```
+
+- `selected_compact_version = max((client ∩ server) - {0})`，交集为空时取 `0`；
+- `warning = 没有共同 >0 版本 && max(client) > 0 && max(server) > 0`；
+- 对端只有 `{0}` 表示它没开压缩，属于预期配置，不警告；
+- 任一侧缺 `0` 返回 `StatusCompressionVersionMismatch`，会话失败；
+- gateway 只透传 `compact_versions`、选中版本和 warning，不解释版本内容；
+- session record / `DiskSession` 存 `selected_compact_version`，数据面只拿 `Context(selected)`；
+- v0 context 只接受 `0`/`255`，收到 `1/2/3/4` 判非法；
+- 协议版本升一次；compact 版本 `0/1/2` 之后独立演进，不再牵动协议版本。
 
 ## 问题约束
 
@@ -210,8 +266,9 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 - 4 KiB 不是发送单元；不要按 4 KiB 记账来选码。
 - `Profile` 只保留给 `select` 对照；`send` 不读档位，读 `B_hat`。
 - `RegionPolicy` 的 1 MiB 区域表不作为目标；新策略接入后删除，或只保留一个 extent 位。
-- 新码 `3`/`4` 没有能力协商不得发送。
-- 线上 `server` 在上线条件满足前不改；`network-core` 只加只读的 `bandwidth_kbps` 诊断，不接选码。
+- `3`/`4` 只在会话选到版本 `2` 时发送；版本 `0`/`1` 不得发。
+- 版本 `0` 必须在两侧集合里；缺 `0` 判会话无效，不静默降级。
+- 线上 `v1` 行为不变；版本协商、`v0`/`v1` context 和 `v2` 接线先在 `feat/compression-version-negotiation` 分支上做。
 - `select` 仍然是无状态对照；它和 `send` 的行为差异写进 `policy.md`。
 
 ## 开发原则
@@ -221,6 +278,7 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 - 最小核心：先修测量，再做表；在线层最后加。
 - 删除优先：`4` 不作为默认候选；`RegionPolicy` 的区域表在新策略接入后删除。
 - 单一来源：链路由 `B_hat` 一个来源，内容由每桶统计一个来源。
+- 版本冻结：`0`/`1` 现在冻结；`2` 只在回放和 A/B 通过后加入版本表，加入后不可修改。
 - 文档跟随实现：`policy.md` 和 `compact/README.md` 在行为变化时同步。
 
 ## 测试和联调说明
@@ -232,7 +290,8 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 - LCB/UCB 的选择结果在置信区间内，令牌节奏固定；
 - 迟滞不抖动，平局结果稳定；
 - 状态大小固定，盘数超限按 LRU 淘汰；
-- 发送端只返回 `peer_codes` 里的码；未协商时固定为 `{0,1,2,255}`；
+- 版本选择：`{0,1,2,3} ∩ {0,2,3,4}` 选 `3`；`{0,1} ∩ {0,2}` 选 `0` 且带 warning；`{0,1,2,3} ∩ {0}`、`{0} ∩ {0,2,3,4}`、`{0} ∩ {0}` 选 `0` 无 warning；缺 `0` 拒绝；乱序、重复、空、超过 64 个判 BadBody；
+- v0 context 只接受 `0/255`，v1 接受 `0/1/2/255`，v2 定稿后补；
 - 空载荷、solid-byte、短于 1 KiB 不改变统计；
 - floor 失败快速回落，成功恢复。
 
@@ -269,6 +328,7 @@ cd compact/go && go run ./cmd/policy-replay -tsv <TSV> -holdout 0.5 -online -sce
 
 联调：
 
-- 能力协商先在新旧两端跑一次互连；
+- 版本协商先跑一次 `{0,1,2,3}` / `{0,2,3,4}` 和一次无 `>0` 交集；
+- gateway 分布式和 `whole` 各跑一次；
 - vm_win11 上按三种负载做 A/B，记录 wire、IOPS、p50/p99、CPU；
 - 接受条件不满足就保留线上规则，不扩大范围。
