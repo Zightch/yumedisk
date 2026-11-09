@@ -7,8 +7,8 @@ import (
 
 func TestSupportedVersions(t *testing.T) {
 	versions := SupportedVersions()
-	if len(versions) != 1 || versions[0] != VersionV1 {
-		t.Fatalf("supported versions = %v, want [1]", versions)
+	if len(versions) != 2 || versions[0] != VersionV1 || versions[1] != VersionV2 {
+		t.Fatalf("supported versions = %v, want [1 2]", versions)
 	}
 }
 
@@ -99,7 +99,7 @@ func TestContextVersionV1(t *testing.T) {
 }
 
 func TestContextRejectsUnsupportedVersion(t *testing.T) {
-	if _, err := NewContext(2); err == nil {
-		t.Fatal("version 2 should not be supported")
+	if _, err := NewContext(3); err == nil {
+		t.Fatal("version 3 should not be supported")
 	}
 }

@@ -90,6 +90,26 @@ func (e *Encoder) Encode(code byte, input []byte) ([]byte, error) {
 			return nil, err
 		}
 		body = encoded
+	case CodecDeltaU32Zstd1:
+		transformed, err := DeltaU32(input)
+		if err != nil {
+			return nil, err
+		}
+		encoded, err := e.encodeZstd(1, transformed)
+		if err != nil {
+			return nil, err
+		}
+		body = encoded
+	case CodecShuffle16Zstd1:
+		transformed, err := Shuffle16(input)
+		if err != nil {
+			return nil, err
+		}
+		encoded, err := e.encodeZstd(1, transformed)
+		if err != nil {
+			return nil, err
+		}
+		body = encoded
 	case CodecChunkedFlate:
 		return e.EncodeChunked(input, ChunkedFlate8K)
 	case CodecSolidByte:
@@ -218,6 +238,18 @@ func (e *Encoder) Decode(code byte, body []byte, expectedLen int) ([]byte, error
 		return append([]byte(nil), body...), nil
 	case CodecZstd1, CodecZstd3, CodecZstdHigh:
 		return e.decodeZstd(body, expectedLen)
+	case CodecDeltaU32Zstd1:
+		decoded, err := e.decodeZstd(body, expectedLen)
+		if err != nil {
+			return nil, err
+		}
+		return UndeltaU32(decoded)
+	case CodecShuffle16Zstd1:
+		decoded, err := e.decodeZstd(body, expectedLen)
+		if err != nil {
+			return nil, err
+		}
+		return Unshuffle16(decoded)
 	case CodecChunkedFlate:
 		return e.decodeChunked(body, expectedLen)
 	case CodecSolidByte:

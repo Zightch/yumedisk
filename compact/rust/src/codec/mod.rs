@@ -5,10 +5,12 @@ mod zstd_codec;
 
 use crate::error::CompactError;
 use crate::wire::{
-    CHUNKED_FLATE_DEFAULT_CHUNK_SIZE, CODEC_CHUNKED_FLATE, CODEC_RAW, CODEC_SOLID_BYTE,
-    CODEC_ZSTD_1, CODEC_ZSTD_3, CODEC_ZSTD_HIGH, MAX_RAW_BYTES, ZSTD_HIGH_LEVEL, codec_label,
-    meets_savings_floor,
+    CHUNKED_FLATE_DEFAULT_CHUNK_SIZE, CODEC_CHUNKED_FLATE, CODEC_DELTA_U32_ZSTD_1, CODEC_RAW,
+    CODEC_SHUFFLE16_ZSTD_1, CODEC_SOLID_BYTE, CODEC_ZSTD_1, CODEC_ZSTD_3, CODEC_ZSTD_HIGH,
+    MAX_RAW_BYTES, ZSTD_HIGH_LEVEL, codec_label, meets_savings_floor,
 };
+
+use crate::transform::{delta_u32, shuffle16, undelta_u32, unshuffle16};
 
 use flate_codec::FlateContext;
 use zstd_codec::ZstdContext;
@@ -21,16 +23,20 @@ pub enum Codec {
     Zstd3,
     ZstdHigh,
     ChunkedFlate,
+    DeltaU32Zstd1,
+    Shuffle16Zstd1,
     SolidByte,
 }
 
 impl Codec {
-    pub const ALL: [Codec; 6] = [
+    pub const ALL: [Codec; 8] = [
         Codec::Raw,
         Codec::Zstd1,
         Codec::Zstd3,
         Codec::ZstdHigh,
         Codec::ChunkedFlate,
+        Codec::DeltaU32Zstd1,
+        Codec::Shuffle16Zstd1,
         Codec::SolidByte,
     ];
 
@@ -41,6 +47,8 @@ impl Codec {
             Self::Zstd3 => CODEC_ZSTD_3,
             Self::ZstdHigh => CODEC_ZSTD_HIGH,
             Self::ChunkedFlate => CODEC_CHUNKED_FLATE,
+            Self::DeltaU32Zstd1 => CODEC_DELTA_U32_ZSTD_1,
+            Self::Shuffle16Zstd1 => CODEC_SHUFFLE16_ZSTD_1,
             Self::SolidByte => CODEC_SOLID_BYTE,
         }
     }
@@ -52,6 +60,8 @@ impl Codec {
             CODEC_ZSTD_3 => Some(Self::Zstd3),
             CODEC_ZSTD_HIGH => Some(Self::ZstdHigh),
             CODEC_CHUNKED_FLATE => Some(Self::ChunkedFlate),
+            CODEC_DELTA_U32_ZSTD_1 => Some(Self::DeltaU32Zstd1),
+            CODEC_SHUFFLE16_ZSTD_1 => Some(Self::Shuffle16Zstd1),
             CODEC_SOLID_BYTE => Some(Self::SolidByte),
             _ => None,
         }
@@ -107,6 +117,14 @@ impl CodecContext {
             Codec::ZstdHigh => self.zstd.encode(ZSTD_HIGH_LEVEL, input)?,
             Codec::ChunkedFlate => {
                 return self.encode_chunked(input, CHUNKED_FLATE_DEFAULT_CHUNK_SIZE);
+            }
+            Codec::DeltaU32Zstd1 => {
+                let transformed = delta_u32(input)?;
+                self.zstd.encode(1, &transformed)?
+            }
+            Codec::Shuffle16Zstd1 => {
+                let transformed = shuffle16(input)?;
+                self.zstd.encode(1, &transformed)?
             }
             Codec::SolidByte => solid::encode(input)?,
         };
@@ -187,6 +205,14 @@ impl CodecContext {
             }
             CODEC_ZSTD_1 | CODEC_ZSTD_3 | CODEC_ZSTD_HIGH => self.zstd.decode(body, expected_len),
             CODEC_CHUNKED_FLATE => chunked::decode(&mut self.flate, body, expected_len),
+            CODEC_DELTA_U32_ZSTD_1 => {
+                let decoded = self.zstd.decode(body, expected_len)?;
+                undelta_u32(&decoded)
+            }
+            CODEC_SHUFFLE16_ZSTD_1 => {
+                let decoded = self.zstd.decode(body, expected_len)?;
+                unshuffle16(&decoded)
+            }
             CODEC_SOLID_BYTE => solid::decode(body, expected_len),
             other => Err(CompactError::UnknownCodec(other)),
         }

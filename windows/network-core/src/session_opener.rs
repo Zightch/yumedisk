@@ -145,7 +145,7 @@ mod tests {
                 crate::network::parse_request_header(&request).expect("parse session open");
             assert_eq!(header.op_code, ClientOperationCode::SessionOpen);
             assert_eq!(&request[HEADER_SIZE..HEADER_SIZE + 8], &88u64.to_be_bytes());
-            assert_eq!(request[HEADER_SIZE + 8], 2);
+            assert_eq!(request[HEADER_SIZE + 8], 3);
             assert_eq!(
                 &request[HEADER_SIZE + 9..HEADER_SIZE + 11],
                 &0u16.to_be_bytes()
@@ -153,6 +153,10 @@ mod tests {
             assert_eq!(
                 &request[HEADER_SIZE + 11..HEADER_SIZE + 13],
                 &1u16.to_be_bytes()
+            );
+            assert_eq!(
+                &request[HEADER_SIZE + 13..HEADER_SIZE + 15],
+                &2u16.to_be_bytes()
             );
 
             let mut body = Vec::new();

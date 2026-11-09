@@ -11,6 +11,10 @@ const (
 	CodecZstdHigh byte = 3
 	// CodecChunkedFlate 是分块 raw deflate。
 	CodecChunkedFlate byte = 4
+	// CodecDeltaU32Zstd1 是 u32 差分后再 zstd-1，只在版本 2 使用。
+	CodecDeltaU32Zstd1 byte = 5
+	// CodecShuffle16Zstd1 是 16 位字节平面重排后再 zstd-1，只在版本 2 使用。
+	CodecShuffle16Zstd1 byte = 6
 	// CodecSolidByte 表示所有字节相同，body 只有一个字节。
 	CodecSolidByte byte = 255
 )
@@ -65,6 +69,10 @@ func CodecLabel(code byte) string {
 		return "zstd-high"
 	case CodecChunkedFlate:
 		return "chunked-flate"
+	case CodecDeltaU32Zstd1:
+		return "delta-u32+zstd-1"
+	case CodecShuffle16Zstd1:
+		return "shuffle16+zstd-1"
 	case CodecSolidByte:
 		return "solid-byte"
 	default:

@@ -38,6 +38,8 @@ pub enum CompactError {
     OutputTooLarge { limit: usize },
     /// 压缩流结束后还有多余字节。
     TrailingBytes { remaining: usize },
+    /// 变换要求输入长度是某个步长的整数倍。
+    InvalidTransformLength { len: usize, stride: usize },
     /// 压缩器或解压器初始化失败。
     EncoderUnavailable,
 }
@@ -89,6 +91,9 @@ impl fmt::Display for CompactError {
             Self::TrailingBytes { remaining } => {
                 write!(f, "compressed stream has {remaining} trailing bytes")
             }
+            Self::InvalidTransformLength { len, stride } => {
+                write!(f, "transform needs a multiple of {stride} bytes, got {len}")
+            }
             Self::EncoderUnavailable => f.write_str("codec context is unavailable"),
         }
     }
@@ -114,6 +119,7 @@ impl CompactError {
             Self::LengthMismatch { .. } => "length_mismatch",
             Self::OutputTooLarge { .. } => "output_too_large",
             Self::TrailingBytes { .. } => "trailing_bytes",
+            Self::InvalidTransformLength { .. } => "invalid_transform_length",
             Self::EncoderUnavailable => "encoder_unavailable",
         }
     }

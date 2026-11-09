@@ -1,4 +1,4 @@
-use compact::{CompactContext, CompactError, VERSION_RAW, VERSION_V1};
+use compact::{CompactContext, CompactError, VERSION_RAW, VERSION_V1, VERSION_V2};
 
 use super::error::ProtocolClientError;
 use super::wire::{
@@ -163,11 +163,11 @@ fn encode_data_plane_payload_for_version(
     }
     match compact_version {
         VERSION_RAW => Ok((IO_COMPRESS_RAW, data.to_vec())),
-        VERSION_V1 => {
+        VERSION_V1 | VERSION_V2 => {
             if !config.compression_enabled {
                 return Ok((IO_COMPRESS_RAW, data.to_vec()));
             }
-            let mut context = CompactContext::for_version(VERSION_V1)
+            let mut context = CompactContext::for_version(compact_version)
                 .map_err(|_| ProtocolClientError::InvalidBody("write_compress"))?;
             let encoded = context
                 .encode(data)
@@ -205,8 +205,8 @@ fn decode_data_plane_payload_for_version(
     }
     match compact_version {
         VERSION_RAW => decode_raw_or_solid(compress, payload, expected_length, labels),
-        VERSION_V1 => {
-            let mut context = CompactContext::for_version(VERSION_V1)
+        VERSION_V1 | VERSION_V2 => {
+            let mut context = CompactContext::for_version(compact_version)
                 .map_err(|_| ProtocolClientError::InvalidBody(labels.compress))?;
             context
                 .decode(compress, payload, expected_length)

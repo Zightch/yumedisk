@@ -1,6 +1,9 @@
 package compact
 
-import "bytes"
+import (
+	"bytes"
+	"strings"
+)
 
 // 压缩组件版本。版本 1 是当前按长度试 zstd 的线上基线，版本 2 定稿后加入。
 // 版本 0 是端点原生的 raw/solid 基线，compact 不提供它的 Context；
@@ -8,13 +11,14 @@ import "bytes"
 const (
 	VersionRaw uint16 = 0
 	VersionV1  uint16 = 1
+	VersionV2  uint16 = 2
 
 	MaxVersionCount = 64
 )
 
 // SupportedVersions 返回 compact 实现的版本。版本 0 由端点原生实现，不在这里。
 func SupportedVersions() []uint16 {
-	return []uint16{VersionV1}
+	return []uint16{VersionV1, VersionV2}
 }
 
 // ValidateVersions 校验一个版本集：非空、最多 64 个、升序去重、包含版本 0。
@@ -63,7 +67,7 @@ type Context struct {
 }
 
 func NewContext(version uint16) (*Context, error) {
-	if version != VersionV1 {
+	if version != VersionV1 && version != VersionV2 {
 		return nil, newError(KindUnsupportedVersion, "unsupported compact version %d", version)
 	}
 	encoder, err := NewEncoder()
@@ -83,8 +87,12 @@ func (c *Context) Close() {
 	}
 }
 
-// Encode 按版本策略选择压缩码；当前只实现版本 1 的按长度试 zstd。
+// Encode 按版本策略选择压缩码。版本 1 按长度试 zstd；版本 2 用冻结静态表和
+// 特征档，必要时先做 delta-u32 / shuffle16 变换。
 func (c *Context) Encode(input []byte) (byte, []byte, error) {
+	if c.version == VersionV2 {
+		return c.encodeV2(input)
+	}
 	if len(input) == 0 {
 		return CodecRaw, nil, nil
 	}
@@ -113,12 +121,51 @@ func (c *Context) Encode(input []byte) (byte, []byte, error) {
 	return code, body, nil
 }
 
-// Decode 只接受版本 1 声明的码；0/1/2/255。
+func (c *Context) encodeV2(input []byte) (byte, []byte, error) {
+	if len(input) == 0 {
+		return CodecRaw, nil, nil
+	}
+	if isSolidByte(input) {
+		return CodecSolidByte, []byte{input[0]}, nil
+	}
+	payload := Classify(input)
+	feature := FeatureClassOf(input)
+	// 数据面一次只看一个窗口，没有 B_hat；用最小最大后悔列。
+	code := StaticCode(payload, feature, len(input), 0)
+	if code == CodecSolidByte {
+		return CodecSolidByte, []byte{input[0]}, nil
+	}
+	if code == CodecRaw {
+		return CodecRaw, bytes.Clone(input), nil
+	}
+	transform := byte(0)
+	switch {
+	case strings.HasPrefix(string(feature), "table-"):
+		transform = CodecDeltaU32Zstd1
+	case strings.HasPrefix(string(feature), "audio-"):
+		transform = CodecShuffle16Zstd1
+	}
+	if transform != 0 {
+		body, err := c.encoder.EncodeWithFallback(transform, input)
+		if err == nil && len(body) < len(input) {
+			return transform, body, nil
+		}
+	}
+	body, err := c.encoder.EncodeWithFallback(code, input)
+	if err != nil || len(body) == len(input) {
+		return CodecRaw, append([]byte(nil), input...), nil
+	}
+	return code, body, nil
+}
+
+// Decode 只接受该版本声明的码。版本 1 是 0/1/2/255，版本 2 另加 5/6。
 func (c *Context) Decode(code byte, body []byte, expectedLen int) ([]byte, error) {
-	switch code {
-	case CodecRaw, CodecZstd1, CodecZstd3, CodecSolidByte:
-	default:
-		return nil, newError(KindUnknownCodec, "compact version 1 does not allow code %d", code)
+	allowed := code == CodecRaw || code == CodecZstd1 || code == CodecZstd3 || code == CodecSolidByte
+	if c.version == VersionV2 {
+		allowed = allowed || code == CodecZstdHigh || code == CodecDeltaU32Zstd1 || code == CodecShuffle16Zstd1
+	}
+	if !allowed {
+		return nil, newError(KindUnknownCodec, "version %d does not allow code %d", c.version, code)
 	}
 	return c.encoder.Decode(code, body, expectedLen)
 }

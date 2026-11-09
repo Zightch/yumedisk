@@ -6,15 +6,20 @@
 
 use crate::codec::{Codec, CodecContext, Encoded};
 use crate::error::CompactError;
-use crate::wire::{CODEC_RAW, CODEC_SOLID_BYTE, CODEC_ZSTD_1, CODEC_ZSTD_3};
+use crate::policy::{classify, feature_class_of, static_code};
+use crate::wire::{
+    CODEC_DELTA_U32_ZSTD_1, CODEC_RAW, CODEC_SHUFFLE16_ZSTD_1, CODEC_SOLID_BYTE, CODEC_ZSTD_1,
+    CODEC_ZSTD_3, CODEC_ZSTD_HIGH,
+};
 
 pub const VERSION_RAW: u16 = 0;
 pub const VERSION_V1: u16 = 1;
+pub const VERSION_V2: u16 = 2;
 pub const MAX_VERSION_COUNT: usize = 64;
 
 /// compact 实现的版本集。版本 0 由端点原生实现，不在这里。
 pub fn supported_versions() -> &'static [u16] {
-    &[VERSION_V1]
+    &[VERSION_V1, VERSION_V2]
 }
 
 /// 版本集必须非空、最多 64 个、升序去重，并包含版本 0。
@@ -45,7 +50,7 @@ pub struct CompactContext {
 
 impl CompactContext {
     pub fn for_version(version: u16) -> Result<Self, CompactError> {
-        if version != VERSION_V1 {
+        if version != VERSION_V1 && version != VERSION_V2 {
             return Err(CompactError::UnsupportedVersion(version));
         }
         Ok(Self {
@@ -58,8 +63,12 @@ impl CompactContext {
         self.version
     }
 
-    /// 按版本策略选择压缩码；当前只实现版本 1 的按长度试 zstd。
+    /// 按版本策略选择压缩码。版本 1 按长度试 zstd；版本 2 用冻结静态表和
+    /// 特征档，必要时先做 delta-u32 / shuffle16 变换。
     pub fn encode(&mut self, input: &[u8]) -> Result<Encoded, CompactError> {
+        if self.version == VERSION_V2 {
+            return self.encode_v2(input);
+        }
         if input.is_empty() {
             return Ok(Encoded {
                 code: CODEC_RAW,
@@ -87,17 +96,77 @@ impl CompactContext {
         self.codec.encode_with_fallback(codec, input)
     }
 
-    /// 只接受版本 1 声明的码；0/1/2/255，其他码判非法。
+    fn encode_v2(&mut self, input: &[u8]) -> Result<Encoded, CompactError> {
+        if input.is_empty() {
+            return Ok(Encoded {
+                code: CODEC_RAW,
+                body: Vec::new(),
+            });
+        }
+        if is_solid_byte(input) {
+            return Ok(Encoded {
+                code: CODEC_SOLID_BYTE,
+                body: vec![input[0]],
+            });
+        }
+        let payload = classify(input);
+        let feature = feature_class_of(input);
+        // 数据面一次只看一个窗口，没有 B_hat；用最小最大后悔列。
+        let code = static_code(payload, feature, input.len(), None);
+        if code == Codec::SolidByte {
+            return Ok(Encoded {
+                code: CODEC_SOLID_BYTE,
+                body: vec![input[0]],
+            });
+        }
+        if code == Codec::Raw {
+            return Ok(Encoded {
+                code: CODEC_RAW,
+                body: input.to_vec(),
+            });
+        }
+        let transform = if feature.label().starts_with("table-") {
+            Some(Codec::DeltaU32Zstd1)
+        } else if feature.label().starts_with("audio-") {
+            Some(Codec::Shuffle16Zstd1)
+        } else {
+            None
+        };
+        if let Some(transform) = transform {
+            if let Ok(encoded) = self.codec.encode_with_fallback(transform, input) {
+                if encoded.body.len() < input.len() {
+                    return Ok(encoded);
+                }
+            }
+        }
+        match self.codec.encode_with_fallback(code, input) {
+            Ok(encoded) if encoded.body.len() < input.len() => Ok(encoded),
+            _ => Ok(Encoded {
+                code: CODEC_RAW,
+                body: input.to_vec(),
+            }),
+        }
+    }
+
+    /// 只接受该版本声明的码。版本 1 是 0/1/2/255，版本 2 另加 3/5/6。
     pub fn decode(
         &mut self,
         code: u8,
         body: &[u8],
         expected_len: usize,
     ) -> Result<Vec<u8>, CompactError> {
-        if !matches!(
+        let mut allowed = matches!(
             code,
             CODEC_RAW | CODEC_ZSTD_1 | CODEC_ZSTD_3 | CODEC_SOLID_BYTE
-        ) {
+        );
+        if self.version == VERSION_V2 {
+            allowed = allowed
+                || matches!(
+                    code,
+                    CODEC_ZSTD_HIGH | CODEC_DELTA_U32_ZSTD_1 | CODEC_SHUFFLE16_ZSTD_1
+                );
+        }
+        if !allowed {
             return Err(CompactError::UnknownCodec(code));
         }
         self.codec.decode(code, body, expected_len)
@@ -114,15 +183,15 @@ fn is_solid_byte(input: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CompactContext, VERSION_RAW, VERSION_V1, highest_common, supported_versions,
+        CompactContext, VERSION_RAW, VERSION_V1, VERSION_V2, highest_common, supported_versions,
         validate_versions,
     };
     use crate::CompactError;
     use crate::wire::{CODEC_RAW, CODEC_SOLID_BYTE, CODEC_ZSTD_1, CODEC_ZSTD_3};
 
     #[test]
-    fn supported_versions_are_v1() {
-        assert_eq!(supported_versions(), &[VERSION_V1]);
+    fn supported_versions_are_v1_and_v2() {
+        assert_eq!(supported_versions(), &[VERSION_V1, VERSION_V2]);
     }
 
     #[test]
@@ -193,10 +262,66 @@ mod tests {
     }
 
     #[test]
-    fn version_two_is_not_supported() {
+    fn version_two_roundtrips_payload_shapes() {
+        let mut context = CompactContext::for_version(VERSION_V2).expect("context");
+        let inputs: Vec<Vec<u8>> = vec![
+            vec![7u8; 8192],
+            (0..8192u32).flat_map(|v| v.to_le_bytes()).collect(),
+            (0..8192u16).flat_map(|v| v.to_le_bytes()).collect(),
+            xorshift_bytes(61440, 0x5eed5eed),
+            b"2026-11-09 trace replay text payload
+"
+            .repeat(200),
+        ];
+        for input in inputs {
+            let encoded = context.encode(&input).expect("encode");
+            if encoded.code != CODEC_RAW && encoded.code != CODEC_SOLID_BYTE {
+                assert!(encoded.body.len() < input.len(), "code {}", encoded.code);
+            }
+            let decoded = context
+                .decode(encoded.code, &encoded.body, input.len())
+                .expect("decode");
+            assert_eq!(decoded, input);
+        }
+    }
+
+    #[test]
+    fn version_two_rejects_chunked_flate() {
+        let mut context = CompactContext::for_version(VERSION_V2).expect("context");
         assert!(matches!(
-            CompactContext::for_version(2),
-            Err(CompactError::UnsupportedVersion(2))
+            context.decode(4, &[1, 2, 3], 4096),
+            Err(CompactError::UnknownCodec(4))
+        ));
+    }
+
+    #[test]
+    fn version_one_rejects_transform_codes() {
+        let mut context = CompactContext::for_version(VERSION_V1).expect("context");
+        for code in [5u8, 6] {
+            assert!(matches!(
+                context.decode(code, &[1, 2, 3], 4096),
+                Err(CompactError::UnknownCodec(_))
+            ));
+        }
+    }
+
+    fn xorshift_bytes(len: usize, mut state: u64) -> Vec<u8> {
+        let mut output = Vec::with_capacity(len);
+        while output.len() < len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            output.extend_from_slice(&state.to_le_bytes());
+        }
+        output.truncate(len);
+        output
+    }
+
+    #[test]
+    fn version_three_is_not_supported() {
+        assert!(matches!(
+            CompactContext::for_version(3),
+            Err(CompactError::UnsupportedVersion(3))
         ));
     }
 }

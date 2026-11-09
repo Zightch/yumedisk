@@ -24,7 +24,9 @@ YumeDisk 数据面压缩子项目：wire format、编码与解码、选择策略
 - `0` raw / `255` solid 全局固定；`1..254` 由每个 compact 版本各自维护。
 - 版本 `0` 是端点原生的 raw/solid，不放进 compact。
 - 版本 `1` 的按长度试 zstd、收益线和 solid/raw 兜底只在 `CompactContext` 里；`server` 和 `network-core` 不再保留第二份规则。
-- 版本 `2` 定稿后才加入 `supported_versions`。
+- 版本 `2` 使用冻结静态表（`payload|feature|size` 三列带宽 + 兜底列）和特征档；
+  表窗口、音频窗口优先走 `5` delta-u32 / `6` shuffle16 变换，其余用静态表给出的码。
+  版本 `2` 已加入 `supported_versions`，`0/1/2` 的码表互不继承。
 
 ## 为什么同时有 Rust 和 Go
 
