@@ -81,7 +81,7 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
 | --- | --- |
 | 语料与计时 | FAT32/exFAT/Win11 NTFS 都已重跑；Go 0 计时 1/1/3 行，Rust 全 0 |
 | 静态表 | 已冻结：生产桶键 `payload|feature|size`（每侧 49 桶），两侧三档 `T` ≤ 2.48%、wire ≤ 2.76% |
-| 在线层 | FAT/exFAT 上 `T` 后悔 ≤ 2.72%；扩到 Win11 后冷启动回退（Go bstep 6.30%）；未接数据面 |
+| 在线层 | 调参后 FAT/exFAT 上 ≤ 2.40%（Go）/ 1.85%（Rust）；Win11 上 Go 3.47% / 3.58%，Rust 1.34% / 2.57%；未接数据面 |
 | 特征（第 4 项） | 已完成：PCM/字体从 `incompressible` 分出；JPEG 试压缩 2.8%（目标 < 1% 未达） |
 | 变换（第 5 项） | 未开始 |
 | compact 版本 Context | v0 端点原生，v1 已接数据面；v2 未 |
@@ -136,6 +136,10 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
      1 Gbps 上在线层比单列 `static` 差 0.31%（Go）/ 1.28%（Rust），这条未满足，暂记为止损点。
    - 扩到 Win11 语料后冷启动回退：Go `bstep` online/oracle 6.30%、`phase` 3.42%，
      Rust 2.51% / 5.59%；FAT32/exFAT 上仍 ≤ 3%。需要单独的冷启动/回退策略。
+   - 2026-11-09：根因是 LCB 的 CPU 半径（10 ns/byte）在 1 Gbps 下把有种子收益的桶
+     压成负值。调成 saving 半径 0.25、CPU 半径 0.5、探索 256 后，FAT32/exFAT 上
+     Go 1.0148 / 1.0240、Rust 1.0101 / 1.0185，都 ≤ 3%；Win11 上 Go 1.0347 / 1.0358
+     仍略超，剩余是桶内异质性（桶内最优单一码对 oracle 也差 5.5%）。
 
 4. 补特征，拆开 `incompressible`。（2026-11-08 已完成）
    - 在 `classify` 之外加 `table_score`、`delta_entropy`、`repeat_rate`，只从 1 KiB 采样算。
@@ -257,7 +261,9 @@ LCB = 8·(sr - r)/B_hat - (cp + r_c) - dp
 
 - 当前码是 raw 时，只有某个码的 `LCB > margin` 才切过去；`margin` 取 raw 线路时间的 1%。
 - 当前码是压缩码时，若另一个码的 `LCB` 比它高出一个 `margin`，切到那个码；若当前码的 `LCB < -margin`，切回 raw。
-- 每 128 个窗口发一张探索令牌；有令牌时按 `UCB` 选，不受当前码限制。
+- 每 256 个窗口发一张探索令牌；有令牌时按 `UCB` 选，不受当前码限制。
+- 当前实现的半径常量为 saving 0.25、cpu 0.5 ns/byte，都除以 `sqrt(1+n)`；
+  2026-11-09 验证这两个值能让 1 Gbps 下的种子收益不被 LCB 误杀。
 - 平局按码序；不使用随机数。
 
 ### 桶与状态

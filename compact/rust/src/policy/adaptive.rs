@@ -7,10 +7,10 @@ use std::collections::HashMap;
 
 use crate::codec::Codec;
 
-const SAVING_RADIUS: f64 = 0.5;
-const CPU_RADIUS: f64 = 10.0;
+const SAVING_RADIUS: f64 = 0.25;
+const CPU_RADIUS: f64 = 0.5;
 const MARGIN_RATIO: f64 = 0.01;
-const EXPLORE_EVERY: u32 = 128;
+const EXPLORE_EVERY: u32 = 256;
 const DISCOUNT: f64 = 0.95;
 const ALPHA: f64 = 0.05;
 const DEFAULT_GBPS: f64 = 0.1;
@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn policy_explores_on_a_token() {
         let mut policy = AdaptivePolicy::new();
-        for _ in 0..127 {
+        for _ in 0..255 {
             assert_eq!(policy.choose("b", 32768), Codec::Raw);
         }
         assert_eq!(policy.choose("b", 32768), Codec::Zstd1);

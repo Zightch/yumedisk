@@ -130,7 +130,7 @@ func TestAdaptivePolicyUsesBandwidth(t *testing.T) {
 
 func TestAdaptivePolicyExploresOnAToken(t *testing.T) {
 	p := NewAdaptivePolicy()
-	for i := 0; i < 127; i++ {
+	for i := 0; i < 255; i++ {
 		if got := p.Choose("b", 32768); got != CodecRaw {
 			t.Fatalf("call %d = %d, want raw", i, got)
 		}

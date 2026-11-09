@@ -7,10 +7,10 @@ package compact
 import "math"
 
 const (
-	adaptiveSavingRadius  = 0.5
-	adaptiveCPURadius     = 10.0
+	adaptiveSavingRadius  = 0.25
+	adaptiveCPURadius     = 0.5
 	adaptiveMarginRatio   = 0.01
-	adaptiveExploreEvery  = 128
+	adaptiveExploreEvery  = 256
 	adaptiveDiscount      = 0.95
 	adaptiveAlpha         = 0.05
 	adaptiveDefaultGbps   = 0.1
