@@ -88,7 +88,7 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
 | 版本协商（第 7 项） | 已完成：proto/server/client、v0 回退和协议版本 3 |
 | 收拢 v1（第 8 项） | 已完成：v1 只在 compact；端点只留 v0 |
 | 数据面接线 | v0/v1 已接；v2 未接 |
-| A/B（第 9 项） | 未开始 |
+| A/B（第 9 项） | 已完成首轮：wire −48%～−93%，但 4K 随机 IOPS −9.7%、p99 +11.9%，未达 2% 门槛 |
 | v2 加入版本表（第 10 项） | 已组装并加入版本表（`{1,2}`）；一致性向量和 A/B 未完成 |
 
 生产侧缺三件事：
@@ -190,11 +190,15 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
    - v0 的原生实现留在 server/network-core；`compact` 不提供 v0 Context。
    - 退出条件：v1 的 wire 字节与旧实现一致；v0 在 compact 不可用时仍能解 `0/255`；代码里搜索不到第二份 v1 选码规则。
 
-9. 端到端 A/B，最后替换线上。
+9. 端到端 A/B，最后替换线上。（2026-11-09 首轮未通过 IOPS/p99 门槛）
    - 三种负载：顺序大文件复制、4K 随机 DiskSpd、元数据密集的小文件树；缓存开和关各一次。
    - 看 wire 字节、IOPS、p50/p99、两端 CPU。
    - 接受条件：压缩类负载 wire 降 20% 以上；lan 上 IOPS 和 p99 退化不超过 2%；CPU 不超过单核的 10%。
    - 满足后按 `compact/docs/integration.md` 先接解码、再接编码、最后删除按长度试 zstd 的路径。
+   - 2026-11-09 结果：vm_win11 + rust-cli（cache 关）+ 256 MB 内存盘；wire 顺序/随机
+     −48%～−52%，元数据 −88%～−93%；但 4K 随机 IOPS −9.7%、p99 +11.9%，顺序吞吐
+     +39%～57% 时间，未过 2% 门槛，线上规则不切换。还修了 server classifier 用 v1
+     解码 v2 写 payload 的 bug（`ValidateReadWriteHeader`）。cache 开和真实 LAN 未测。
 
 10. 定稿 v2 并加入版本表。（2026-11-09 已组装，向量和 A/B 未完成）
    - A/B 通过后，把这一轮定稿的码表、策略/状态机和默认值写成不可变版本 `2`；v2 是独立系统，不要求继承 v1。
