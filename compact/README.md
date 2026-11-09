@@ -55,7 +55,7 @@ compact/
     cmd/corpus-extract/ # 从镜像切窗口，写 manifest
     cmd/corpus-measure/ # 测每个窗口的编码长度和耗时，写 19 列 TSV
     cmd/corpus-reclass/ # 按当前分类规则重写 TSV 的 payload_class 和 feature
-    cmd/policy-replay/  # 静态表、B*、在线策略和策略后悔
+    cmd/policy-replay/  # 静态表、B*、在线策略、策略后悔和 trace 回放
     cmd/table-freeze/   # 从 TSV 生成两侧的冻结静态表常量
     cmd/corpus-transform/ # 量 delta-u32 / delta-u16 / shuffle16 后的编码长度和耗时
   vectors/v1/           # inputs、两侧 encodings、畸形输入
@@ -85,6 +85,7 @@ go test ./...
 go run ./cmd/compact-bench --corpus ../rust/target/corpus --out ../rust/target/go-report.json
 go run ./cmd/policy-replay -tsv <TSV> -holdout 0.5 -out report.tsv
 go run ./cmd/policy-replay -tsv <TSV> -holdout 0.5 -online -scenario bstep -b1 1 -b2 0.02 -out online.tsv
+go run ./cmd/policy-replay -tsv <TSV> -holdout 0.5 -trace workload-trace.tsv -out trace-report.tsv
 ```
 
 Go runner 读取同一份语料目录。语料由 Rust 侧写出：
