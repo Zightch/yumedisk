@@ -25,6 +25,8 @@ use crate::protocol_client::ProtocolStatusCode;
 use crate::reconnectable_session::ReconnectSession;
 use crate::runtime_config::NetworkRuntimeConfigHandle;
 
+use compact::CompactContext;
+
 const STATE_OPEN: u8 = 0;
 const STATE_CLOSING: u8 = 1;
 const STATE_CLOSED: u8 = 2;
@@ -36,6 +38,50 @@ pub struct DiskSession {
     pub(super) lifecycle: Arc<DiskSessionLifecycle>,
     pub(super) runtime_config: NetworkRuntimeConfigHandle,
     pub(super) reconnect: Option<Arc<ReconnectSession>>,
+    pub(super) compact_context: Arc<CompactContextCache>,
+}
+
+/// 每个会话复用一份 compact Context；按版本缓存，版本变化时重建。
+pub(super) struct CompactContextCache {
+    context: Mutex<Option<(u16, CompactContext)>>,
+}
+
+impl CompactContextCache {
+    pub(super) fn new() -> Self {
+        Self {
+            context: Mutex::new(None),
+        }
+    }
+
+    /// 用指定版本的 Context 执行一次编解码；版本变化时重建。
+    pub(super) fn with_context<R>(
+        &self,
+        version: u16,
+        run: impl FnOnce(&mut CompactContext) -> R,
+    ) -> Result<R, NetworkClientError> {
+        let mut guard = self
+            .context
+            .lock()
+            .map_err(|_| NetworkClientError::SessionUnavailable)?;
+        let needs_rebuild = match guard.as_ref() {
+            Some((cached, _)) => *cached != version,
+            None => true,
+        };
+        if needs_rebuild {
+            let context = CompactContext::for_version(version).map_err(|_| {
+                NetworkClientError::Protocol(ProtocolClientError::InvalidBody("compact_context"))
+            })?;
+            *guard = Some((version, context));
+        }
+        let context = &mut guard.as_mut().expect("context was just initialized").1;
+        Ok(run(context))
+    }
+}
+
+impl fmt::Debug for CompactContextCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CompactContextCache")
+    }
 }
 
 pub(super) struct DiskSessionLifecycle {

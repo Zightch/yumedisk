@@ -59,6 +59,40 @@ impl ReadAtResponse {
         )
     }
 
+    pub fn decode_response_with_context(
+        payload: &[u8],
+        expected_request_id: u64,
+        expected_session_id: u64,
+        expected_length: u32,
+        compact_version: u16,
+        context: &mut CompactContext,
+    ) -> Result<Self, ProtocolClientError> {
+        let (_, body) = decode_success_response(
+            payload,
+            ClientOperationCode::ReadAt,
+            expected_request_id,
+            Some(expected_session_id),
+        )?;
+        if body.len() < READ_AT_RESPONSE_HEADER_BYTES {
+            return Err(ProtocolClientError::InvalidBody("read_response_body"));
+        }
+        Ok(Self {
+            data: decode_data_plane_payload_with_context(
+                body[0],
+                &body[READ_AT_RESPONSE_HEADER_BYTES..],
+                expected_length,
+                compact_version,
+                context,
+                DataPlaneDecodeLabels {
+                    compress: "read_response_compress",
+                    payload_length: "read_response_payload_length",
+                    body_length: "read_response_length",
+                    decompress: "read_response_decompress",
+                },
+            )?,
+        })
+    }
+
     pub fn decode_response_for_version(
         payload: &[u8],
         expected_request_id: u64,
@@ -99,6 +133,31 @@ impl WriteAtRequest {
         config: NetworkRuntimeConfig,
     ) -> Result<Vec<u8>, ProtocolClientError> {
         self.encode_request_with_version(request_id, config, VERSION_V1)
+    }
+
+    pub fn encode_request_with_context(
+        &self,
+        request_id: u64,
+        config: NetworkRuntimeConfig,
+        compact_version: u16,
+        context: &mut CompactContext,
+    ) -> Result<Vec<u8>, ProtocolClientError> {
+        validate_non_zero_session_id(self.session_id)?;
+        let length = u32::try_from(self.data.len())
+            .map_err(|_| ProtocolClientError::InvalidBody("write_length"))?;
+        validate_io_length(length)?;
+        let (compress, payload) =
+            encode_data_plane_payload_with_context(&self.data, config, compact_version, context)?;
+
+        let mut body = vec![0u8; WRITE_AT_REQUEST_HEADER_BYTES + payload.len()];
+        body[0..8].copy_from_slice(&self.offset.to_be_bytes());
+        body[8..12].copy_from_slice(&length.to_be_bytes());
+        body[12] = compress;
+        body[13..].copy_from_slice(&payload);
+        Ok(
+            ProtocolHeader::new_request(ClientOperationCode::WriteAt, request_id, self.session_id)?
+                .encode(&body),
+        )
     }
 
     pub fn encode_request_with_version(
@@ -150,6 +209,33 @@ fn validate_io_length(length: u32) -> Result<(), ProtocolClientError> {
     Ok(())
 }
 
+fn encode_data_plane_payload_with_context(
+    data: &[u8],
+    config: NetworkRuntimeConfig,
+    compact_version: u16,
+    context: &mut CompactContext,
+) -> Result<(u8, Vec<u8>), ProtocolClientError> {
+    if data.is_empty() {
+        return Ok((IO_COMPRESS_RAW, Vec::new()));
+    }
+    if is_solid_byte_payload(data) {
+        return Ok((IO_COMPRESS_SOLID_BYTE, vec![data[0]]));
+    }
+    match compact_version {
+        VERSION_RAW => Ok((IO_COMPRESS_RAW, data.to_vec())),
+        VERSION_V1 | VERSION_V2 => {
+            if !config.compression_enabled {
+                return Ok((IO_COMPRESS_RAW, data.to_vec()));
+            }
+            let encoded = context
+                .encode(data)
+                .map_err(|_| ProtocolClientError::InvalidBody("write_compress"))?;
+            Ok((encoded.code, encoded.body))
+        }
+        _ => Err(ProtocolClientError::InvalidBody("compact_version")),
+    }
+}
+
 fn encode_data_plane_payload_for_version(
     data: &[u8],
     config: NetworkRuntimeConfig,
@@ -184,6 +270,32 @@ struct DataPlaneDecodeLabels {
     payload_length: &'static str,
     body_length: &'static str,
     decompress: &'static str,
+}
+
+fn decode_data_plane_payload_with_context(
+    compress: u8,
+    payload: &[u8],
+    expected_length: u32,
+    compact_version: u16,
+    context: &mut CompactContext,
+    labels: DataPlaneDecodeLabels,
+) -> Result<Vec<u8>, ProtocolClientError> {
+    validate_io_length(expected_length)
+        .map_err(|_| ProtocolClientError::InvalidBody(labels.body_length))?;
+    if payload.len() > MAX_DATA_PLANE_RAW_BYTES as usize {
+        return Err(ProtocolClientError::InvalidBody(labels.payload_length));
+    }
+    let expected_length = expected_length as usize;
+    if compress == IO_COMPRESS_SOLID_BYTE && payload.len() != 1 {
+        return Err(ProtocolClientError::InvalidBody(labels.body_length));
+    }
+    match compact_version {
+        VERSION_RAW => decode_raw_or_solid(compress, payload, expected_length, labels),
+        VERSION_V1 | VERSION_V2 => context
+            .decode(compress, payload, expected_length)
+            .map_err(|error| ProtocolClientError::InvalidBody(decode_error_label(error, labels))),
+        _ => Err(ProtocolClientError::InvalidBody(labels.compress)),
+    }
 }
 
 fn decode_data_plane_payload_for_version(

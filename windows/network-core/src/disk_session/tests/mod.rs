@@ -668,3 +668,20 @@ fn disk_session_returns_second_chunk_error_for_large_read() {
     connection.close().expect("close should succeed");
     server.join().expect("server should join");
 }
+
+#[test]
+fn compact_context_cache_reuses_and_rebuilds_by_version() {
+    let cache = super::CompactContextCache::new();
+    assert_eq!(
+        cache.with_context(1, |context| context.version()).unwrap(),
+        1
+    );
+    assert_eq!(
+        cache.with_context(1, |context| context.version()).unwrap(),
+        1
+    );
+    assert_eq!(
+        cache.with_context(2, |context| context.version()).unwrap(),
+        2
+    );
+}

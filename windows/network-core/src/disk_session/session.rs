@@ -23,6 +23,7 @@ use crate::runtime_config::NetworkRuntimeConfig;
 use crate::runtime_config::NetworkRuntimeConfigHandle;
 use crate::session_describer::SessionMetadata;
 
+use super::CompactContextCache;
 use super::DiskSession;
 use super::DiskSessionLifecycle;
 use super::STATE_CLOSED;
@@ -53,6 +54,7 @@ impl DiskSession {
             }),
             runtime_config,
             reconnect: None,
+            compact_context: Arc::new(CompactContextCache::new()),
         })
     }
 
@@ -130,6 +132,7 @@ impl DiskSession {
             }),
             runtime_config,
             reconnect: Some(reconnect),
+            compact_context: Arc::new(CompactContextCache::new()),
         })
     }
 
