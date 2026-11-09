@@ -603,12 +603,14 @@ func WriteFrame(w io.Writer, payload []byte) error {
 	var header [2]byte
 	binary.BigEndian.PutUint16(header[:], uint16(len(payload)-1))
 
+	start := time.Now()
 	if err := writeFull(w, header[:]); err != nil {
 		return err
 	}
 	if err := writeFull(w, payload); err != nil {
 		return err
 	}
+	proto.ObserveWriteBandwidth(len(payload), time.Since(start))
 	return nil
 }
 

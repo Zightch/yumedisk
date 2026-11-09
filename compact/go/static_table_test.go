@@ -36,6 +36,16 @@ func TestStaticCodeMapsSizeBands(t *testing.T) {
 	}
 }
 
+func TestStaticCodeUsesBandwidthColumn(t *testing.T) {
+	// 冻结表里 structured|audio-high|4096：1 Gbps 列是 raw，兜底列是 zstd-1。
+	if got := StaticCode(ClassStructured, FeatureAudioHigh, 4096, 1); got != CodecRaw {
+		t.Fatalf("1 Gbps code = %d, want raw", got)
+	}
+	if got := StaticCode(ClassStructured, FeatureAudioHigh, 4096, 0); got != CodecZstd1 {
+		t.Fatalf("unknown-bandwidth code = %d, want zstd-1", got)
+	}
+}
+
 func TestStaticCodeUnknownBucketIsRaw(t *testing.T) {
 	if got := StaticCode(ClassEmpty, FeatureDenseCold, 61440, 1); got != CodecRaw {
 		t.Fatalf("unknown bucket code = %d", got)

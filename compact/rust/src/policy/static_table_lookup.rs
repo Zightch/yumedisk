@@ -93,6 +93,29 @@ mod tests {
     }
 
     #[test]
+    fn bandwidth_column_changes_code() {
+        // 冻结表里 structured|audio-high|4096：1 Gbps 列是 raw，兜底列是 zstd-1。
+        assert_eq!(
+            static_code(
+                PayloadClass::Structured,
+                FeatureClass::AudioHigh,
+                4096,
+                Some(1.0)
+            ),
+            Codec::Raw
+        );
+        assert_eq!(
+            static_code(
+                PayloadClass::Structured,
+                FeatureClass::AudioHigh,
+                4096,
+                None
+            ),
+            Codec::Zstd1
+        );
+    }
+
+    #[test]
     fn unknown_bucket_is_raw() {
         assert_eq!(
             static_code(

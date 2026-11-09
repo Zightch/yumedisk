@@ -90,8 +90,13 @@ func (c *Context) Close() {
 // Encode 按版本策略选择压缩码。版本 1 按长度试 zstd；版本 2 用冻结静态表和
 // 特征档，必要时先做 delta-u32 / shuffle16 变换。
 func (c *Context) Encode(input []byte) (byte, []byte, error) {
+	return c.EncodeAt(input, 0)
+}
+
+// EncodeAt 允许发送端传入带宽估计（Gbps）；0 表示未知，版本 2 用兜底列。
+func (c *Context) EncodeAt(input []byte, gbps float64) (byte, []byte, error) {
 	if c.version == VersionV2 {
-		return c.encodeV2(input)
+		return c.encodeV2(input, gbps)
 	}
 	if len(input) == 0 {
 		return CodecRaw, nil, nil
@@ -121,7 +126,7 @@ func (c *Context) Encode(input []byte) (byte, []byte, error) {
 	return code, body, nil
 }
 
-func (c *Context) encodeV2(input []byte) (byte, []byte, error) {
+func (c *Context) encodeV2(input []byte, gbps float64) (byte, []byte, error) {
 	if len(input) == 0 {
 		return CodecRaw, nil, nil
 	}
@@ -131,7 +136,7 @@ func (c *Context) encodeV2(input []byte) (byte, []byte, error) {
 	payload := Classify(input)
 	feature := FeatureClassOf(input)
 	// 数据面一次只看一个窗口，没有 B_hat；用最小最大后悔列。
-	code := StaticCode(payload, feature, len(input), 0)
+	code := StaticCode(payload, feature, len(input), gbps)
 	if code == CodecSolidByte {
 		return CodecSolidByte, []byte{input[0]}, nil
 	}

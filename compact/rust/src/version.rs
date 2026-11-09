@@ -66,8 +66,17 @@ impl CompactContext {
     /// 按版本策略选择压缩码。版本 1 按长度试 zstd；版本 2 用冻结静态表和
     /// 特征档，必要时先做 delta-u32 / shuffle16 变换。
     pub fn encode(&mut self, input: &[u8]) -> Result<Encoded, CompactError> {
+        self.encode_with_bandwidth(input, None)
+    }
+
+    /// 版本 2 可以用发送端的带宽估计（Gbps）选静态表列；`None` 表示未知。
+    pub fn encode_with_bandwidth(
+        &mut self,
+        input: &[u8],
+        gbps: Option<f64>,
+    ) -> Result<Encoded, CompactError> {
         if self.version == VERSION_V2 {
-            return self.encode_v2(input);
+            return self.encode_v2(input, gbps);
         }
         if input.is_empty() {
             return Ok(Encoded {
@@ -96,7 +105,7 @@ impl CompactContext {
         self.codec.encode_with_fallback(codec, input)
     }
 
-    fn encode_v2(&mut self, input: &[u8]) -> Result<Encoded, CompactError> {
+    fn encode_v2(&mut self, input: &[u8], gbps: Option<f64>) -> Result<Encoded, CompactError> {
         if input.is_empty() {
             return Ok(Encoded {
                 code: CODEC_RAW,
@@ -112,7 +121,7 @@ impl CompactContext {
         let payload = classify(input);
         let feature = feature_class_of(input);
         // 数据面一次只看一个窗口，没有 B_hat；用最小最大后悔列。
-        let code = static_code(payload, feature, input.len(), None);
+        let code = static_code(payload, feature, input.len(), gbps);
         if code == Codec::SolidByte {
             return Ok(Encoded {
                 code: CODEC_SOLID_BYTE,

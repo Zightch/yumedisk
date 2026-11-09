@@ -95,7 +95,7 @@ func encodeDataPlanePayloadForVersion(
 		if err != nil {
 			return 0, nil, err
 		}
-		code, body, err := context.Encode(data)
+		code, body, err := context.EncodeAt(data, EstimatedGbps())
 		releaseCompactV2(context)
 		if err != nil {
 			return CompressRaw, bytes.Clone(data), nil

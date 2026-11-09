@@ -324,6 +324,15 @@ impl GatewayConnection {
             .expect("disconnect_observer poisoned") = observer;
     }
 
+    /// 当前连接的带宽估计（Gbps）；还没有有效样本时返回 None。
+    pub(crate) fn bandwidth_gbps(&self) -> Option<f64> {
+        let snapshot = self.transport.try_diagnostic_snapshot()?;
+        if snapshot.bandwidth_kbps == 0 {
+            return None;
+        }
+        Some(snapshot.bandwidth_kbps as f64 / 1_000_000.0)
+    }
+
     pub fn try_diagnostic_snapshot(&self) -> GatewayConnectionDiagnosticSnapshot {
         let now = monotonic_micros();
         let mut snapshot = GatewayConnectionDiagnosticSnapshot {
