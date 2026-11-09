@@ -17,7 +17,7 @@ var wireBandwidth bandwidthEstimator
 
 // 至少 8 KiB、至少 1 µs 的写批次才计入，与客户端的估计器门槛一致。
 const (
-	bandwidthSampleFloorBytes = 8 * 1024
+	bandwidthSampleFloorBytes = 4 * 1024
 	bandwidthSampleFloorNanos = 1_000
 )
 

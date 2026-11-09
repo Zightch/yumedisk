@@ -41,7 +41,7 @@ impl BandwidthEstimator {
 
     pub fn observe(&mut self, bytes: usize, busy_ns: i64) {
         self.frames = self.frames.saturating_add(1);
-        if bytes < 8 * 1024 || busy_ns < 1_000 {
+        if bytes < 4 * 1024 || busy_ns < 1_000 {
             return;
         }
         let sample = (8.0 * bytes as f64 / busy_ns as f64).clamp(0.001, 100.0);
@@ -373,10 +373,10 @@ mod tests {
     #[test]
     fn bandwidth_estimator_ignores_small_samples() {
         let mut estimator = BandwidthEstimator::new();
-        estimator.observe(8 * 1024 - 1, 1000);
-        estimator.observe(8 * 1024, 999);
+        estimator.observe(4 * 1024 - 1, 1000);
+        estimator.observe(4 * 1024, 999);
         assert!((estimator.gbps() - 0.1).abs() < 1e-9);
-        estimator.observe(8 * 1024, 1000);
+        estimator.observe(4 * 1024, 1000);
         assert!(estimator.gbps() > 1.0);
     }
 

@@ -118,6 +118,14 @@ impl CompactContext {
                 body: vec![input[0]],
             });
         }
+        // 高带宽链路上 4 KiB 窗口的编解码延迟比省下的 wire 更贵；
+        // 直接发 raw，把压缩留给 32/60 KiB 块。
+        if gbps.is_some_and(|gbps| gbps >= 1.0) && input.len() <= 8192 {
+            return Ok(Encoded {
+                code: CODEC_RAW,
+                body: input.to_vec(),
+            });
+        }
         let payload = classify(input);
         let feature = feature_class_of(input);
         // 数据面一次只看一个窗口，没有 B_hat；用最小最大后悔列。
@@ -292,6 +300,30 @@ mod tests {
                 .expect("decode");
             assert_eq!(decoded, input);
         }
+    }
+
+    #[test]
+    fn version_two_uses_raw_for_small_windows_at_high_bandwidth() {
+        let mut context = CompactContext::for_version(VERSION_V2).expect("context");
+        let small: Vec<u8> = (0..1024u32).flat_map(|v| v.to_le_bytes()).collect();
+        let encoded = context
+            .encode_with_bandwidth(&small, Some(1.0))
+            .expect("encode");
+        assert_eq!(encoded.code, CODEC_RAW);
+        assert_eq!(encoded.body.len(), small.len());
+
+        let encoded = context
+            .encode_with_bandwidth(&small, Some(0.1))
+            .expect("encode");
+        assert_ne!(encoded.code, CODEC_RAW);
+
+        let large: Vec<u8> = (0..(61440 / 4) as u32)
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let encoded = context
+            .encode_with_bandwidth(&large, Some(1.0))
+            .expect("encode");
+        assert_ne!(encoded.code, CODEC_RAW);
     }
 
     #[test]

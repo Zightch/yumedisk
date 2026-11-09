@@ -29,7 +29,7 @@ func TestBandwidthEstimatorConverges(t *testing.T) {
 
 func TestBandwidthEstimatorIgnoresSmallFrames(t *testing.T) {
 	var estimator bandwidthEstimator
-	estimator.observe(1024, 10*time.Millisecond)
+	estimator.observe(2048, 10*time.Millisecond)
 	if estimator.estimate() != 0 {
 		t.Fatal("small frames should not be sampled")
 	}

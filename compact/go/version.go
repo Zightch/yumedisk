@@ -133,6 +133,11 @@ func (c *Context) encodeV2(input []byte, gbps float64) (byte, []byte, error) {
 	if isSolidByte(input) {
 		return CodecSolidByte, []byte{input[0]}, nil
 	}
+	// 高带宽链路上 4 KiB 窗口的编解码延迟比省下的 wire 更贵；
+	// 直接发 raw，把压缩留给 32/60 KiB 块。
+	if gbps >= 1.0 && len(input) <= 8192 {
+		return CodecRaw, bytes.Clone(input), nil
+	}
 	payload := Classify(input)
 	feature := FeatureClassOf(input)
 	// 数据面一次只看一个窗口，没有 B_hat；用最小最大后悔列。

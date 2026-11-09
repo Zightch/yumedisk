@@ -51,6 +51,27 @@ func u16Ramp(length int) []byte {
 	return output
 }
 
+func TestContextV2UsesRawForSmallWindowsAtHighBandwidth(t *testing.T) {
+	context, err := NewContext(VersionV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer context.Close()
+
+	small := counterBytes(4096)
+	if code, body, err := context.EncodeAt(small, 1.0); err != nil || code != CodecRaw || len(body) != len(small) {
+		t.Fatalf("high bandwidth small window: code=%d body=%d err=%v", code, len(body), err)
+	}
+	if code, _, err := context.EncodeAt(small, 0.1); err != nil || code == CodecRaw {
+		t.Fatalf("low bandwidth small window should compress, code=%d err=%v", code, err)
+	}
+	// 大窗口不受这条规则影响：仍然走静态表（表本身可能选 raw，取决于列）。
+	large := counterBytes(61440)
+	if _, _, err := context.EncodeAt(large, 1.0); err != nil {
+		t.Fatalf("large window encode: %v", err)
+	}
+}
+
 func TestContextV2RejectsVersionOneCodes(t *testing.T) {
 	context, err := NewContext(VersionV2)
 	if err != nil {

@@ -82,12 +82,12 @@ func TestBandwidthEstimatorSmoothsSmallChanges(t *testing.T) {
 
 func TestBandwidthEstimatorIgnoresSmallSamples(t *testing.T) {
 	e := NewBandwidthEstimator()
-	e.Observe(8*1024-1, 1000)
-	e.Observe(8*1024, 999)
+	e.Observe(4*1024-1, 1000)
+	e.Observe(4*1024, 999)
 	if got := e.Gbps(); math.Abs(got-0.1) > 1e-9 {
 		t.Fatalf("small samples changed Gbps to %v", got)
 	}
-	e.Observe(8*1024, 1000)
+	e.Observe(4*1024, 1000)
 	if got := e.Gbps(); got <= 1 {
 		t.Fatalf("large sample Gbps = %v, want above 1", got)
 	}

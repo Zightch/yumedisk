@@ -18,12 +18,14 @@ const (
 	adaptiveBandwidthLag  = 0.1
 	adaptiveBandwidthJump = 4.0
 	adaptiveStaleFrames   = 4
+	// 4 KiB 块在 1 Gbps 上约 32 µs，足够测量；只过滤更小的控制帧。
+	bandwidthSampleFloorBytes = 4 * 1024
 )
 
 var adaptiveArms = [3]byte{CodecZstd1, CodecZstd3, CodecZstdHigh}
 
 // BandwidthEstimator 从一次完整 frame 的写入耗时估计链路带宽。
-// 只接受至少 8 KiB、至少 1 µs 的样本；首样本直接采用，之后按 10% 更新。
+// 只接受至少 4 KiB、至少 1 µs 的样本；首样本直接采用，之后按 10% 更新。
 // 连续两帧出现 4 倍以上变化时直接跳到新样本，避免链路切换后 EWMA 拖尾。
 type BandwidthEstimator struct {
 	gbps       float64
@@ -39,7 +41,7 @@ func NewBandwidthEstimator() *BandwidthEstimator {
 
 func (e *BandwidthEstimator) Observe(bytes int, busyNS int64) {
 	e.frames++
-	if bytes < 8*1024 || busyNS < 1_000 {
+	if bytes < bandwidthSampleFloorBytes || busyNS < 1_000 {
 		return
 	}
 	sample := 8 * float64(bytes) / float64(busyNS)
