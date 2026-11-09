@@ -36,6 +36,8 @@ pub(crate) struct ReconnectSession {
     pub(super) registration_key: u64,
     pub(super) logical_session_id: u64,
     pub(super) credentials: AuthCredentials,
+    /// 首次打开时广告的 compact 版本集；重连必须原样复用。
+    pub(super) compact_versions: Vec<u16>,
     pub(super) expected_metadata: SessionMetadata,
     pub(super) state: Mutex<ReconnectSessionState>,
     pub(super) wake: Condvar,
@@ -82,7 +84,7 @@ impl ReconnectSession {
             let authenticator = ConnectionAuthenticator::new(Arc::clone(connection));
             let grant = authenticator.authenticate_with_credentials(&self.credentials)?;
             let opener = SessionOpener::new(Arc::clone(connection));
-            let session_id = match opener.open(&grant) {
+            let session_id = match opener.open(&grant, &self.compact_versions) {
                 Ok(open_info) => open_info.session_id,
                 Err(error) => {
                     if matches!(error, NetworkClientError::OpenRejected) {

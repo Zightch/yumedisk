@@ -423,6 +423,7 @@ mod tests {
             19,
             network_core::config::NetworkRuntimeConfigHandle::default(),
             AuthCredentials::from_claim_code(CLAIM_CODE).expect("claim code should parse"),
+            network_core::client::compact_versions_for_cache(false),
             sample_metadata(),
         )
         .expect("auto reconnect session should build");

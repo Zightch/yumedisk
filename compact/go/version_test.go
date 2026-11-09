@@ -7,8 +7,8 @@ import (
 
 func TestSupportedVersions(t *testing.T) {
 	versions := SupportedVersions()
-	if len(versions) != 2 || versions[0] != VersionV1 || versions[1] != VersionV2 {
-		t.Fatalf("supported versions = %v, want [1 2]", versions)
+	if len(versions) != 3 || versions[0] != VersionV1 || versions[1] != VersionV2 || versions[2] != VersionV3 {
+		t.Fatalf("supported versions = %v, want [1 2 3]", versions)
 	}
 }
 
@@ -99,7 +99,68 @@ func TestContextVersionV1(t *testing.T) {
 }
 
 func TestContextRejectsUnsupportedVersion(t *testing.T) {
-	if _, err := NewContext(3); err == nil {
-		t.Fatal("version 3 should not be supported")
+	if _, err := NewContext(4); err == nil {
+		t.Fatal("version 4 should not be supported")
+	}
+}
+
+func TestContextVersionV3KeepsCompressingSmallWindowsAtHighBandwidth(t *testing.T) {
+	// sparse|table-cold|4096 在 1 Gbps 列是 zstd-1；v2 的 4 KiB raw 逃生口
+	// 会直接发 raw，v3 没有这个逃生口，继续按表选码。
+	input := make([]byte, 4096)
+	for index := 0; index+4 <= 2048; index += 4 {
+		value := uint32((index / 64) * 64)
+		input[index] = byte(value)
+		input[index+1] = byte(value >> 8)
+		input[index+2] = byte(value >> 16)
+		input[index+3] = byte(value >> 24)
+	}
+
+	v2, err := NewContext(VersionV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+	if code, _, err := v2.EncodeAt(input, 1.0); err != nil || code != CodecRaw {
+		t.Fatalf("v2 4K code = %d, err = %v, want raw", code, err)
+	}
+
+	v3, err := NewContext(VersionV3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v3.Close()
+	code, body, err := v3.EncodeAt(input, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code == CodecRaw || len(body) >= len(input) {
+		t.Fatalf("v3 4K code = %d body = %d, want compressed", code, len(body))
+	}
+	decoded, err := v3.Decode(code, body, len(input))
+	if err != nil || !bytes.Equal(decoded, input) {
+		t.Fatalf("v3 4K roundtrip failed: %v", err)
+	}
+}
+
+func TestContextVersionV3Roundtrip(t *testing.T) {
+	context, err := NewContext(VersionV3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer context.Close()
+	inputs := [][]byte{
+		bytes.Repeat([]byte{9}, 8192),
+		bytes.Repeat([]byte("2026-11-09 v3 trace text payload\n"), 300),
+	}
+	for _, input := range inputs {
+		code, body, err := context.Encode(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := context.Decode(code, body, len(input))
+		if err != nil || !bytes.Equal(decoded, input) {
+			t.Fatalf("v3 roundtrip failed: %v", err)
+		}
 	}
 }

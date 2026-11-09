@@ -8,6 +8,7 @@ use network_core::client::AuthCredentials;
 use network_core::client::LogicalSessionId;
 use network_core::client::NetworkSessionRequest;
 use network_core::client::ReconnectPolicy;
+use network_core::client::compact_versions_for_cache;
 use network_core::config::NetworkRuntimeConfigHandle;
 use network_core::config::ServerUrl;
 
@@ -137,6 +138,7 @@ impl CliHost {
                 ReconnectPolicy::Disabled
             },
             runtime_config: NetworkRuntimeConfigHandle::new(self.network_runtime_config),
+            compact_versions: compact_versions_for_cache(cache_enabled),
         };
         let opened = self
             .network_mounts

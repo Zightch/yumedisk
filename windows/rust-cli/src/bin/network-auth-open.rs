@@ -9,6 +9,7 @@ use network_core::client::GatewayConnection;
 use network_core::client::SessionDescriber;
 use network_core::client::SessionMetadata;
 use network_core::client::SessionOpener;
+use network_core::client::compact_versions_for_cache;
 use network_core::config::NetworkRuntimeConfigHandle;
 use network_core::config::ServerUrl;
 
@@ -134,7 +135,9 @@ impl DebugShell {
         }
 
         let opener = SessionOpener::new(self.connection.clone());
-        let open_info = opener.open(&auth).map_err(|error| error.to_string())?;
+        let open_info = opener
+            .open(&auth, &compact_versions_for_cache(false))
+            .map_err(|error| error.to_string())?;
         let session_id = open_info.session_id;
         let session = DiskSession::new(
             self.connection.clone(),

@@ -177,6 +177,7 @@ impl GatewayRuntime {
         connection: Arc<GatewayConnection>,
         session_id: u64,
         credentials: AuthCredentials,
+        compact_versions: Vec<u16>,
         expected_metadata: SessionMetadata,
     ) -> Result<Arc<ReconnectSession>, NetworkClientError> {
         self.ensure_reconnect_coordinator().register_session(
@@ -184,6 +185,7 @@ impl GatewayRuntime {
             connection,
             session_id,
             credentials,
+            compact_versions,
             expected_metadata,
         )
     }

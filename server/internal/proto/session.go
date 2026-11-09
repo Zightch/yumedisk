@@ -38,7 +38,7 @@ const (
 )
 
 func DefaultCompactVersions() []uint16 {
-	return []uint16{compact.VersionRaw, compact.VersionV1, compact.VersionV2}
+	return []uint16{compact.VersionRaw, compact.VersionV1, compact.VersionV2, compact.VersionV3}
 }
 
 func ServerCompactVersions(config DataPlaneConfig) []uint16 {
@@ -266,7 +266,7 @@ func ParseReadWriteBody(body []byte) (offset uint64, length uint32, data []byte,
 }
 
 func ParseReadWriteBodyForVersion(body []byte, version uint16) (offset uint64, length uint32, data []byte, err error) {
-	if version != compact.VersionRaw && version != compact.VersionV1 && version != compact.VersionV2 {
+	if version != compact.VersionRaw && version != compact.VersionV1 && version != compact.VersionV2 && version != compact.VersionV3 {
 		return 0, 0, nil, ErrSessionBody
 	}
 	if len(body) < WriteBodyHeaderSize {
@@ -317,7 +317,7 @@ func buildReadResponseBody(data []byte, version uint16, config DataPlaneConfig) 
 }
 
 func BuildReadResponseBodyForVersion(data []byte, version uint16, config DataPlaneConfig) ([]byte, error) {
-	if version != compact.VersionRaw && version != compact.VersionV1 && version != compact.VersionV2 {
+	if version != compact.VersionRaw && version != compact.VersionV1 && version != compact.VersionV2 && version != compact.VersionV3 {
 		return nil, ErrSessionBody
 	}
 	return buildReadResponseBody(data, version, config), nil

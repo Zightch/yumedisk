@@ -48,6 +48,7 @@ pub mod client {
     pub use crate::session_describer::{SessionDescriber, SessionMetadata};
     pub use crate::session_opener::SessionOpenInfo;
     pub use crate::session_opener::SessionOpener;
+    pub use crate::session_opener::compact_versions_for_cache;
 }
 
 pub mod config {

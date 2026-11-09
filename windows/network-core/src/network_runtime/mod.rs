@@ -43,6 +43,9 @@ pub struct NetworkSessionRequest {
     pub credentials: AuthCredentials,
     pub reconnect: ReconnectPolicy,
     pub runtime_config: NetworkRuntimeConfigHandle,
+    /// 本次会话广告的 compact 版本集；由挂载时的 cache 开关决定，
+    /// 重连时复用。
+    pub compact_versions: Vec<u16>,
 }
 
 #[derive(Debug, Clone)]

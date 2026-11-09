@@ -1,8 +1,9 @@
 //! compact 组件版本：一个版本是一整套系统，包含码表、编解码、分类和策略。
 //!
 //! 版本 `0` 是端点原生的 raw/solid 基线，`compact` 不提供它的 Context；
-//! 版本 `1` 是当前按长度试 zstd 的线上基线。版本 `2` 定稿后再加入。
-//! `0` raw / `255` solid 全局固定，`1..254` 由每个版本各自维护。
+//! 版本 `1` 是当前按长度试 zstd 的线上基线。
+//! 版本 `2` 是 cache 关闭时的套件，版本 `3` 是 cache 打开时的套件；
+//! 两者各自维护策略，不要求彼此相同。`0` raw / `255` solid 全局固定。
 
 use crate::codec::{Codec, CodecContext, Encoded};
 use crate::error::CompactError;
@@ -15,11 +16,12 @@ use crate::wire::{
 pub const VERSION_RAW: u16 = 0;
 pub const VERSION_V1: u16 = 1;
 pub const VERSION_V2: u16 = 2;
+pub const VERSION_V3: u16 = 3;
 pub const MAX_VERSION_COUNT: usize = 64;
 
 /// compact 实现的版本集。版本 0 由端点原生实现，不在这里。
 pub fn supported_versions() -> &'static [u16] {
-    &[VERSION_V1, VERSION_V2]
+    &[VERSION_V1, VERSION_V2, VERSION_V3]
 }
 
 /// 版本集必须非空、最多 64 个、升序去重，并包含版本 0。
@@ -50,7 +52,7 @@ pub struct CompactContext {
 
 impl CompactContext {
     pub fn for_version(version: u16) -> Result<Self, CompactError> {
-        if version != VERSION_V1 && version != VERSION_V2 {
+        if version != VERSION_V1 && version != VERSION_V2 && version != VERSION_V3 {
             return Err(CompactError::UnsupportedVersion(version));
         }
         Ok(Self {
@@ -75,8 +77,10 @@ impl CompactContext {
         input: &[u8],
         gbps: Option<f64>,
     ) -> Result<Encoded, CompactError> {
-        if self.version == VERSION_V2 {
-            return self.encode_v2(input, gbps);
+        match self.version {
+            VERSION_V2 => return self.encode_v2(input, gbps),
+            VERSION_V3 => return self.encode_v3(input, gbps),
+            _ => {}
         }
         if input.is_empty() {
             return Ok(Encoded {
@@ -106,6 +110,32 @@ impl CompactContext {
     }
 
     fn encode_v2(&mut self, input: &[u8], gbps: Option<f64>) -> Result<Encoded, CompactError> {
+        // cache 关的延迟保护：高带宽链路上 4 KiB 窗口直接发 raw，把压缩留给
+        // 32/60 KiB 块。空载荷和全同字节仍走全局的 raw/solid。
+        if !input.is_empty()
+            && !is_solid_byte(input)
+            && gbps.is_some_and(|gbps| gbps >= 1.0)
+            && input.len() <= 8192
+        {
+            return Ok(Encoded {
+                code: CODEC_RAW,
+                body: input.to_vec(),
+            });
+        }
+        self.encode_static_table(input, gbps)
+    }
+
+    /// cache 开的套件。初始复用 v2 的冻结表，但延迟由缓存吸收，不做 4 KiB 的
+    /// raw 逃生；独立入口，后续用 cache 开语料单独调，不动 v2。
+    fn encode_v3(&mut self, input: &[u8], gbps: Option<f64>) -> Result<Encoded, CompactError> {
+        self.encode_static_table(input, gbps)
+    }
+
+    fn encode_static_table(
+        &mut self,
+        input: &[u8],
+        gbps: Option<f64>,
+    ) -> Result<Encoded, CompactError> {
         if input.is_empty() {
             return Ok(Encoded {
                 code: CODEC_RAW,
@@ -116,14 +146,6 @@ impl CompactContext {
             return Ok(Encoded {
                 code: CODEC_SOLID_BYTE,
                 body: vec![input[0]],
-            });
-        }
-        // 高带宽链路上 4 KiB 窗口的编解码延迟比省下的 wire 更贵；
-        // 直接发 raw，把压缩留给 32/60 KiB 块。
-        if gbps.is_some_and(|gbps| gbps >= 1.0) && input.len() <= 8192 {
-            return Ok(Encoded {
-                code: CODEC_RAW,
-                body: input.to_vec(),
             });
         }
         let payload = classify(input);
@@ -176,7 +198,7 @@ impl CompactContext {
             code,
             CODEC_RAW | CODEC_ZSTD_1 | CODEC_ZSTD_3 | CODEC_SOLID_BYTE
         );
-        if self.version == VERSION_V2 {
+        if self.version == VERSION_V2 || self.version == VERSION_V3 {
             allowed = allowed
                 || matches!(
                     code,
@@ -200,15 +222,15 @@ fn is_solid_byte(input: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CompactContext, VERSION_RAW, VERSION_V1, VERSION_V2, highest_common, supported_versions,
-        validate_versions,
+        CompactContext, VERSION_RAW, VERSION_V1, VERSION_V2, VERSION_V3, highest_common,
+        supported_versions, validate_versions,
     };
     use crate::CompactError;
     use crate::wire::{CODEC_RAW, CODEC_SOLID_BYTE, CODEC_ZSTD_1, CODEC_ZSTD_3};
 
     #[test]
-    fn supported_versions_are_v1_and_v2() {
-        assert_eq!(supported_versions(), &[VERSION_V1, VERSION_V2]);
+    fn supported_versions_are_v1_v2_and_v3() {
+        assert_eq!(supported_versions(), &[VERSION_V1, VERSION_V2, VERSION_V3]);
     }
 
     #[test]
@@ -327,6 +349,56 @@ mod tests {
     }
 
     #[test]
+    fn version_three_keeps_compressing_small_windows_at_high_bandwidth() {
+        // sparse|table-cold|4096 在 1 Gbps 列是 zstd-1；v2 的 4 KiB raw 逃生口
+        // 会直接发 raw，v3 没有这个逃生口，继续按表选码。
+        let mut input = vec![0u8; 4096];
+        for index in (0..2048).step_by(4) {
+            let value = ((index / 64) * 64) as u32;
+            input[index..index + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let mut v2 = CompactContext::for_version(VERSION_V2).expect("v2");
+        let encoded = v2
+            .encode_with_bandwidth(&input, Some(1.0))
+            .expect("v2 encode");
+        assert_eq!(encoded.code, CODEC_RAW);
+
+        let mut v3 = CompactContext::for_version(VERSION_V3).expect("v3");
+        let encoded = v3
+            .encode_with_bandwidth(&input, Some(1.0))
+            .expect("v3 encode");
+        assert_ne!(encoded.code, CODEC_RAW);
+        assert!(encoded.body.len() < input.len());
+        assert_eq!(
+            v3.decode(encoded.code, &encoded.body, input.len())
+                .expect("v3 decode"),
+            input
+        );
+    }
+
+    #[test]
+    fn version_three_roundtrips_payload_shapes() {
+        let mut context = CompactContext::for_version(VERSION_V3).expect("context");
+        let inputs: Vec<Vec<u8>> = vec![
+            vec![9u8; 8192],
+            (0..8192u32).flat_map(|v| v.to_le_bytes()).collect(),
+            (0..8192u16).flat_map(|v| v.to_le_bytes()).collect(),
+            xorshift_bytes(61440, 0x5eed5eed),
+        ];
+        for input in inputs {
+            let encoded = context.encode(&input).expect("encode");
+            if encoded.code != CODEC_RAW && encoded.code != CODEC_SOLID_BYTE {
+                assert!(encoded.body.len() < input.len(), "code {}", encoded.code);
+            }
+            let decoded = context
+                .decode(encoded.code, &encoded.body, input.len())
+                .expect("decode");
+            assert_eq!(decoded, input);
+        }
+    }
+
+    #[test]
     fn version_two_handles_small_writes() {
         let mut context = CompactContext::for_version(VERSION_V2).expect("context");
         for len in [512usize, 1024, 4096, 32768, 61440] {
@@ -418,10 +490,10 @@ mod tests {
     }
 
     #[test]
-    fn version_three_is_not_supported() {
+    fn version_four_is_not_supported() {
         assert!(matches!(
-            CompactContext::for_version(3),
-            Err(CompactError::UnsupportedVersion(3))
+            CompactContext::for_version(4),
+            Err(CompactError::UnsupportedVersion(4))
         ));
     }
 }

@@ -43,6 +43,8 @@ func TestSelectCompactVersion(t *testing.T) {
 		warning        uint8
 	}{
 		{[]uint16{0, 1, 2, 3}, []uint16{0, 2, 3, 4}, 3, SessionOpenWarningNone},
+		{[]uint16{0, 1, 2, 3}, []uint16{0, 1, 2, 3}, 3, SessionOpenWarningNone},
+		{[]uint16{0, 1, 2}, []uint16{0, 1, 2, 3}, 2, SessionOpenWarningNone},
 		{[]uint16{0, 1}, []uint16{0, 2}, 0, SessionOpenWarningNoCommon},
 		{[]uint16{0, 1, 2, 3}, []uint16{0}, 0, SessionOpenWarningNone},
 		{[]uint16{0}, []uint16{0, 2, 3, 4}, 0, SessionOpenWarningNone},

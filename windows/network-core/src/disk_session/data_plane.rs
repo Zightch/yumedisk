@@ -137,11 +137,12 @@ impl DiskSession {
             } else {
                 self.compact_context
                     .with_context(compact_version, |context| {
-                        request.encode_request_with_context(
+                        request.encode_request_with_context_and_bandwidth(
                             request_id,
                             self.runtime_config.snapshot(),
                             compact_version,
                             context,
+                            binding.connection.bandwidth_gbps(),
                         )
                     })?
             }

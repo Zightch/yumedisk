@@ -53,6 +53,21 @@ func releaseCompactV2(context *compact.Context) {
 	compactV2Pool.Put(context)
 }
 
+var compactV3Pool = sync.Pool{
+	New: func() any { return nil },
+}
+
+func acquireCompactV3() (*compact.Context, error) {
+	if value := compactV3Pool.Get(); value != nil {
+		return value.(*compact.Context), nil
+	}
+	return compact.NewContext(compact.VersionV3)
+}
+
+func releaseCompactV3(context *compact.Context) {
+	compactV3Pool.Put(context)
+}
+
 func encodeDataPlanePayload(data []byte) (byte, []byte) {
 	code, body, _ := encodeDataPlanePayloadForVersion(
 		data,
@@ -97,6 +112,20 @@ func encodeDataPlanePayloadForVersion(
 		}
 		code, body, err := context.EncodeAt(data, EstimatedGbps())
 		releaseCompactV2(context)
+		if err != nil {
+			return CompressRaw, bytes.Clone(data), nil
+		}
+		return code, body, nil
+	case compact.VersionV3:
+		if !config.CompressionEnabled {
+			return CompressRaw, bytes.Clone(data), nil
+		}
+		context, err := acquireCompactV3()
+		if err != nil {
+			return 0, nil, err
+		}
+		code, body, err := context.EncodeAt(data, EstimatedGbps())
+		releaseCompactV3(context)
 		if err != nil {
 			return CompressRaw, bytes.Clone(data), nil
 		}
@@ -164,6 +193,17 @@ func decodeDataPlanePayloadForVersion(
 		}
 		decoded, err := context.Decode(compress, payload, int(expectedLength))
 		releaseCompactV2(context)
+		if err != nil {
+			return nil, ErrSessionBody
+		}
+		return decoded, nil
+	case compact.VersionV3:
+		context, err := acquireCompactV3()
+		if err != nil {
+			return nil, ErrSessionBody
+		}
+		decoded, err := context.Decode(compress, payload, int(expectedLength))
+		releaseCompactV3(context)
 		if err != nil {
 			return nil, ErrSessionBody
 		}

@@ -1,4 +1,4 @@
-use compact::{CompactContext, CompactError, VERSION_RAW, VERSION_V1, VERSION_V2};
+use compact::{CompactContext, CompactError, VERSION_RAW, VERSION_V1, VERSION_V2, VERSION_V3};
 
 use super::error::ProtocolClientError;
 use super::wire::{
@@ -260,12 +260,21 @@ fn encode_data_plane_payload_with_context(
     }
     match compact_version {
         VERSION_RAW => Ok((IO_COMPRESS_RAW, data.to_vec())),
-        VERSION_V1 | VERSION_V2 => {
+        VERSION_V1 => {
             if !config.compression_enabled {
                 return Ok((IO_COMPRESS_RAW, data.to_vec()));
             }
             let encoded = context
                 .encode(data)
+                .map_err(|_| ProtocolClientError::InvalidBody("write_compress"))?;
+            Ok((encoded.code, encoded.body))
+        }
+        VERSION_V2 | VERSION_V3 => {
+            if !config.compression_enabled {
+                return Ok((IO_COMPRESS_RAW, data.to_vec()));
+            }
+            let encoded = context
+                .encode_with_bandwidth(data, gbps)
                 .map_err(|_| ProtocolClientError::InvalidBody("write_compress"))?;
             Ok((encoded.code, encoded.body))
         }
@@ -286,7 +295,7 @@ fn encode_data_plane_payload_for_version(
     }
     match compact_version {
         VERSION_RAW => Ok((IO_COMPRESS_RAW, data.to_vec())),
-        VERSION_V1 | VERSION_V2 => {
+        VERSION_V1 => {
             if !config.compression_enabled {
                 return Ok((IO_COMPRESS_RAW, data.to_vec()));
             }
@@ -294,6 +303,17 @@ fn encode_data_plane_payload_for_version(
                 .map_err(|_| ProtocolClientError::InvalidBody("write_compress"))?;
             let encoded = context
                 .encode(data)
+                .map_err(|_| ProtocolClientError::InvalidBody("write_compress"))?;
+            Ok((encoded.code, encoded.body))
+        }
+        VERSION_V2 | VERSION_V3 => {
+            if !config.compression_enabled {
+                return Ok((IO_COMPRESS_RAW, data.to_vec()));
+            }
+            let mut context = CompactContext::for_version(compact_version)
+                .map_err(|_| ProtocolClientError::InvalidBody("write_compress"))?;
+            let encoded = context
+                .encode_with_bandwidth(data, None)
                 .map_err(|_| ProtocolClientError::InvalidBody("write_compress"))?;
             Ok((encoded.code, encoded.body))
         }
@@ -328,7 +348,7 @@ fn decode_data_plane_payload_with_context(
     }
     match compact_version {
         VERSION_RAW => decode_raw_or_solid(compress, payload, expected_length, labels),
-        VERSION_V1 | VERSION_V2 => context
+        VERSION_V1 | VERSION_V2 | VERSION_V3 => context
             .decode(compress, payload, expected_length)
             .map_err(|error| ProtocolClientError::InvalidBody(decode_error_label(error, labels))),
         _ => Err(ProtocolClientError::InvalidBody(labels.compress)),
@@ -354,7 +374,7 @@ fn decode_data_plane_payload_for_version(
     }
     match compact_version {
         VERSION_RAW => decode_raw_or_solid(compress, payload, expected_length, labels),
-        VERSION_V1 | VERSION_V2 => {
+        VERSION_V1 | VERSION_V2 | VERSION_V3 => {
             let mut context = CompactContext::for_version(compact_version)
                 .map_err(|_| ProtocolClientError::InvalidBody(labels.compress))?;
             context

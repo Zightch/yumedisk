@@ -14,6 +14,7 @@ use crate::protocol_client::ProtocolStatusCode;
 use crate::protocol_client::SESSION_CLOSE_REASON_ROUTE_LOST;
 use crate::protocol_client::SessionCloseNotice;
 use crate::protocol_client::parse_request_header;
+use crate::session_opener::compact_versions_for_cache;
 use crate::transport_client::MAX_FRAME_PAYLOAD_BYTES;
 use crate::transport_client::write_frame;
 use std::net::TcpListener;
@@ -75,6 +76,7 @@ fn route_lost_restores_only_the_affected_session_on_the_live_connection() {
                 .expect("claim code should parse"),
             reconnect: ReconnectPolicy::Auto,
             runtime_config: NetworkRuntimeConfigHandle::default(),
+            compact_versions: compact_versions_for_cache(false),
         })
         .expect("first session should open");
     let second = runtime
@@ -85,6 +87,7 @@ fn route_lost_restores_only_the_affected_session_on_the_live_connection() {
                 .expect("claim code should parse"),
             reconnect: ReconnectPolicy::Auto,
             runtime_config: NetworkRuntimeConfigHandle::default(),
+            compact_versions: compact_versions_for_cache(false),
         })
         .expect("second session should open");
     assert!(Arc::ptr_eq(
@@ -254,6 +257,7 @@ fn route_lost_retries_auth_start_failure_without_replacing_the_connection() {
                 .expect("claim code should parse"),
             reconnect: ReconnectPolicy::Auto,
             runtime_config: NetworkRuntimeConfigHandle::default(),
+            compact_versions: compact_versions_for_cache(false),
         })
         .expect("session should open");
 
@@ -368,6 +372,7 @@ fn route_lost_restore_transport_failure_escalates_to_one_endpoint_reconnect() {
                     .expect("claim code should parse"),
                 reconnect: ReconnectPolicy::Auto,
                 runtime_config: NetworkRuntimeConfigHandle::default(),
+                compact_versions: compact_versions_for_cache(false),
             })
             .expect("session should open");
     }
@@ -456,6 +461,7 @@ fn route_lost_is_terminal_for_a_session_without_auto_reconnect() {
                 .expect("claim code should parse"),
             reconnect: ReconnectPolicy::Disabled,
             runtime_config: NetworkRuntimeConfigHandle::default(),
+            compact_versions: compact_versions_for_cache(false),
         })
         .expect("session should open");
     send_notice.send(()).expect("route loss should trigger");
