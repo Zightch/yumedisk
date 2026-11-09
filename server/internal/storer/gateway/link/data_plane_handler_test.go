@@ -25,7 +25,10 @@ func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
 	core := newLinkTestCore(t)
 	handler := newDataPlaneHandler(17, core.SessionService(), nil)
 
-	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions())))
+	openResp, err := handler.HandlePayload(buildGatewayRequest(
+		proto.OpSessionOpen, 1, 0,
+		proto.BuildCompactVersionsBody([]uint16{compact.VersionRaw, compact.VersionV1}),
+	))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
@@ -105,7 +108,10 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 	core := newLinkTestCore(t)
 	handler := newDataPlaneHandler(20, core.SessionService(), nil)
 
-	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions())))
+	openResp, err := handler.HandlePayload(buildGatewayRequest(
+		proto.OpSessionOpen, 1, 0,
+		proto.BuildCompactVersionsBody([]uint16{compact.VersionRaw, compact.VersionV1}),
+	))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}

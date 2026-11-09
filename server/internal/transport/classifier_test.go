@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"encoding/binary"
 	"errors"
 	"testing"
 
@@ -28,6 +29,23 @@ func TestClassifyClientProfileValidatesShapeBeforeDispatch(t *testing.T) {
 	}
 	if heartbeat.Lane != FrameLaneHeartbeat {
 		t.Fatalf("heartbeat did not enter heartbeat lane: %+v", heartbeat)
+	}
+}
+
+func TestClassifyClientProfileAcceptsVersionTwoWritePayload(t *testing.T) {
+	t.Parallel()
+
+	body := make([]byte, 13+8)
+	binary.BigEndian.PutUint64(body[0:8], 0)
+	binary.BigEndian.PutUint32(body[8:12], 4096)
+	body[12] = 6 // v2 shuffle16+zstd-1
+	copy(body[13:], []byte("ABCDEFGH"))
+	classified, err := ClassifyFrame(buildPayload(proto.OpWriteAt, 0, 7, body), ClientFacingProfile)
+	if err != nil {
+		t.Fatalf("classify v2 write: %v", err)
+	}
+	if classified.ResponseStatus != 0 || classified.Lane != FrameLaneData {
+		t.Fatalf("v2 write should reach the data plane: %+v", classified)
 	}
 }
 

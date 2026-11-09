@@ -234,6 +234,23 @@ func ParseSessionCloseNoticeBody(body []byte) (uint16, error) {
 	return binary.BigEndian.Uint16(body[0:2]), nil
 }
 
+// ValidateReadWriteHeader 只校验写请求头部，不解码 payload。
+// payload 的压缩码属于会话的 compact 版本，必须留给数据面按版本解码。
+func ValidateReadWriteHeader(body []byte) (offset uint64, length uint32, err error) {
+	if len(body) < WriteBodyHeaderSize {
+		return 0, 0, ErrSessionBody
+	}
+	if len(body) > WriteBodyHeaderSize+int(MaxDataPlaneRawBytes) {
+		return 0, 0, ErrSessionBody
+	}
+	offset = binary.BigEndian.Uint64(body[0:8])
+	length = binary.BigEndian.Uint32(body[8:12])
+	if length == 0 || length > MaxDataPlaneRawBytes {
+		return 0, 0, ErrSessionBody
+	}
+	return offset, length, nil
+}
+
 func ParseReadWriteBody(body []byte) (offset uint64, length uint32, data []byte, err error) {
 	if len(body) < WriteBodyHeaderSize {
 		return 0, 0, nil, ErrSessionBody

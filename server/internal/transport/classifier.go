@@ -248,7 +248,7 @@ func validateRequestShape(profile ConnectionProfile, header proto.Header, body [
 			return proto.StatusBadBody
 		}
 	case proto.OpWriteAt:
-		if _, _, _, err := proto.ParseReadWriteBody(body); err != nil {
+		if _, _, err := proto.ValidateReadWriteHeader(body); err != nil {
 			return proto.StatusBadBody
 		}
 	case proto.OpConnHeartbeat:

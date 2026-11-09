@@ -286,6 +286,65 @@ mod tests {
     }
 
     #[test]
+    fn version_two_handles_small_writes() {
+        let mut context = CompactContext::for_version(VERSION_V2).expect("context");
+        for len in [512usize, 1024, 4096, 32768, 61440] {
+            let patterns: Vec<Vec<u8>> = vec![
+                vec![0u8; len],
+                (0..len).map(|i| (i * 37) as u8).collect(),
+                (0..len)
+                    .map(|i| (((i as u64).wrapping_mul(6364136223846793005u64)) >> 33) as u8)
+                    .collect(),
+                (0..len)
+                    .map(|i| if i % 8 == 0 { (i * 11) as u8 } else { 0x11 })
+                    .collect(),
+            ];
+            for input in patterns {
+                let encoded = context.encode(&input).expect("encode");
+                let decoded = context
+                    .decode(encoded.code, &encoded.body, len)
+                    .expect("decode");
+                assert_eq!(decoded, input, "len {len} code {}", encoded.code);
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_go_version_two_vectors() {
+        let mut context = CompactContext::for_version(VERSION_V2).expect("context");
+        let boot: Vec<u8> = (0..512u32)
+            .map(|i| {
+                if i == 510 {
+                    0x55
+                } else if i == 511 {
+                    0xaa
+                } else {
+                    (i.wrapping_mul(7).wrapping_add(3)) as u8
+                }
+            })
+            .collect();
+        let boot_body = hex_bytes(
+            "28b52ffd44000001750800241003111f2d3b49576573818f9dabb9c7d5e3f1ff0d1b29374553616f7d8b99a7b5c3d1dfedfb09172533414f5d6b798795a3b1bfcddbe9f70513212f3d4b59677583919fadbbc9d7e5f3010f1d2b39475563717f8d9ba9b7c5d3e1effd0b19273543515f6d7b8997a5b3c1cfddebf9071523313f4d5b69778593a1afbdcbd9e7f5550a18263442505e6c7a8896a4b2c0cedceaf8061422303e4c5a68768492a0aebccad8e6f402101e2c3a48566472808e9caab8c6d4e2f0fe0c1a28364452606e7c8a98a6b4c2d0deecfa08162432404e5c6a788694a2b0beccdae8f60412202e3c4a58667482909eacbac8d6e4f2000e1c2a38465462707e8c9aa8b6c4d2e0eefcaa02541a072a013e00f04176f1acf5",
+        );
+        let decoded = context.decode(6, &boot_body, 512).expect("boot decode");
+        assert_eq!(decoded, boot);
+
+        let counter: Vec<u8> = (0..8192u32).flat_map(|v| v.to_le_bytes()).collect();
+        let counter_body = hex_bytes("28b52ffd64007f7500002800000000010154050232f8ff01ed4a67e5");
+        let decoded = context
+            .decode(5, &counter_body, 32768)
+            .expect("counter decode");
+        assert_eq!(decoded, counter);
+    }
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    #[test]
     fn version_two_rejects_chunked_flate() {
         let mut context = CompactContext::for_version(VERSION_V2).expect("context");
         assert!(matches!(
