@@ -38,7 +38,8 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
 - 两侧已有 `BandwidthEstimator` 和 `AdaptivePolicy`（`compact/go/adaptive.go`、`compact/rust/src/policy/adaptive.rs`）；`policy-replay -online` 的 holdout 初步结果：phase 对 static / oracle 为 1.007 / 1.017，bstep 为 1.009 / 1.016；
 - `network-core` 已按 path 依赖 `compact`，`io_driver` 在一次 `write_ready` 后把带宽写进 `TransportDiagnosticSnapshot.bandwidth_kbps`；策略还没消费这个值；
 - `Analyze` 提供 `byte_entropy` / `delta_entropy` / `repeat_rate` / `table_score`，`Classify` 用它们把 PCM、字体和部分机器码从 `incompressible` 里分出来；
-- `corpus-reclass` 可以按当前分类规则重写已有 TSV 的 `payload_class`，不必重跑测量；
+- `corpus-reclass` 可以按当前分类规则重写已有 TSV 的 `payload_class` 和 `feature`，不必重跑测量；
+- 冻结静态表已生成：`payload|feature|size` 每侧 49 桶，三列带宽加兜底码；
 - 语料：FAT32、exFAT、Win11 NTFS（`$MFT`/`$LogFile`/`$Bitmap`/目录索引 + 系统/用户文件），FAT 4 KiB 簇，窗口 4096/32768/61440。
 
 已经量到：
@@ -79,7 +80,7 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
 | 门槛 | 状态 |
 | --- | --- |
 | 语料与计时 | FAT32/exFAT/Win11 NTFS 都已重跑；Go 0 计时 1/1/3 行，Rust 全 0 |
-| 静态表 | 特征档进桶后两侧三档 `T` ≤ 2.63%、wire ≤ 2.87%，门槛满足，可以冻结 |
+| 静态表 | 已冻结：生产桶键 `payload|feature|size`（每侧 49 桶），两侧三档 `T` ≤ 2.48%、wire ≤ 2.76% |
 | 在线层 | FAT/exFAT 上 `T` 后悔 ≤ 2.72%；扩到 Win11 后冷启动回退（Go bstep 6.30%）；未接数据面 |
 | 特征（第 4 项） | 已完成：PCM/字体从 `incompressible` 分出；JPEG 试压缩 2.8%（目标 < 1% 未达） |
 | 变换（第 5 项） | 未开始 |
@@ -119,6 +120,10 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
    - 退出条件：`static-at-B` 对 oracle 的 `T` 后悔在三条带宽上不超过 3%，wire 不超过 8%；最小最大兜底列在 1 Gbps 上可以更差，但要记录差距。
    - 2026-11-08：特征档已进桶（`content|payload|feature|size`），两侧三档 `T` ≤ 2.63%、
      wire ≤ 2.87%，退出条件满足。
+   - 2026-11-09：去掉生产拿不到的 `content`，特征档扩到 9 类，桶键固定为
+     `payload|feature|size`（每侧 49 桶）；两侧三档 `T` ≤ 2.48%、wire ≤ 2.76%。
+     冻结常量由 `cmd/table-freeze` 生成到 `go/static_table.go` 和
+     `rust/src/policy/static_table.rs`，运行时入口是 `StaticCode` / `static_code`。
 
 3. 加在线层，学 `B` 和每桶的 `(saving_ratio, cpu_per_byte)`。
    - 两侧已写：`compact/go/adaptive.go` 和 `compact/rust/src/policy/adaptive.rs`；`BandwidthEstimator` 管 `B`，`AdaptivePolicy` 管每桶 EWMA、LCB 门控、UCB 探索和迟滞；`policy-replay -online` 跑 `bstep` 和 `phase` 两个场景。
