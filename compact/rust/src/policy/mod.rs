@@ -10,11 +10,15 @@ mod adaptive;
 mod classify;
 mod features;
 mod region;
+mod static_table;
+mod static_table_lookup;
 
 pub use adaptive::{AdaptivePolicy, BandwidthEstimator};
 pub use classify::{PayloadClass, classify};
 pub use features::{FeatureClass, Features, analyze, classify_feature, feature_class_of};
 pub use region::{REGION_BYTES, RegionPolicy, looks_like_table};
+pub use static_table::StaticTableEntry;
+pub use static_table_lookup::static_code;
 
 use crate::codec::Codec;
 

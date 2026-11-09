@@ -84,7 +84,7 @@ func pcmBytes(length int) []byte {
 }
 
 func TestClassifyFeatureSeparatesShapes(t *testing.T) {
-	if class := FeatureClassOf(counterBytes(32 * 1024)); class != FeatureTable {
+	if class := FeatureClassOf(counterBytes(32 * 1024)); class != FeatureTableHot && class != FeatureTableCold {
 		t.Fatalf("counter feature class = %s", class)
 	}
 
@@ -94,7 +94,7 @@ func TestClassifyFeatureSeparatesShapes(t *testing.T) {
 		ramp[index] = byte(value)
 		ramp[index+1] = byte(value >> 8)
 	}
-	if class := FeatureClassOf(ramp); class != FeatureAudio {
+	if class := FeatureClassOf(ramp); class != FeatureAudioLow {
 		t.Fatalf("ramp feature class = %s", class)
 	}
 
@@ -113,11 +113,11 @@ func TestClassifyFeatureSeparatesShapes(t *testing.T) {
 		mixed[index+2] = byte(value >> 16)
 		mixed[index+3] = byte(value >> 24)
 	}
-	if class := FeatureClassOf(mixed); class != FeatureRepeat {
+	if class := FeatureClassOf(mixed); class != FeatureRepeatHigh {
 		t.Fatalf("mixed feature class = %s", class)
 	}
 
-	if class := FeatureClassOf(xorshiftBytes(32*1024, 7)); class != FeatureDense {
+	if class := FeatureClassOf(xorshiftBytes(32*1024, 7)); class != FeatureDenseVHot {
 		t.Fatalf("noise feature class = %s", class)
 	}
 }

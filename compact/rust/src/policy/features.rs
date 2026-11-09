@@ -11,9 +11,13 @@ const DWORD_LIMIT: usize = 256;
 const SLOT_COUNT: usize = 128;
 
 // 与 Go 侧 `policy.go` 的 incompressible 门槛保持一致。
+const AUDIO_LOW_THRESHOLD: f64 = 9.0;
 const DELTA_ENTROPY_THRESHOLD: f64 = 13.0;
+const REPEAT_HIGH_THRESHOLD: f64 = 0.10;
 const REPEAT_RATE_THRESHOLD: f64 = 0.03;
 const TABLE_SCORE_THRESHOLD: f64 = 0.30;
+const DENSE_VERY_HOT_THRESHOLD: f64 = 7.7;
+const DENSE_HOT_THRESHOLD: f64 = 7.4;
 
 /// 分类用的低成本特征。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -33,19 +37,29 @@ pub struct Features {
 /// 两者都只看窗口本身。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeatureClass {
-    Table,
-    Audio,
-    Repeat,
-    Dense,
+    TableHot,
+    TableCold,
+    AudioLow,
+    AudioHigh,
+    RepeatHigh,
+    RepeatLow,
+    DenseVeryHot,
+    DenseHot,
+    DenseCold,
 }
 
 impl FeatureClass {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Table => "table",
-            Self::Audio => "audio",
-            Self::Repeat => "repeat",
-            Self::Dense => "dense",
+            Self::TableHot => "table-hot",
+            Self::TableCold => "table-cold",
+            Self::AudioLow => "audio-low",
+            Self::AudioHigh => "audio-high",
+            Self::RepeatHigh => "repeat-high",
+            Self::RepeatLow => "repeat-low",
+            Self::DenseVeryHot => "dense-vhot",
+            Self::DenseHot => "dense-hot",
+            Self::DenseCold => "dense-cold",
         }
     }
 }
@@ -53,14 +67,31 @@ impl FeatureClass {
 /// 按固定优先级给出特征档：表窗口、低差熵（PCM 类）、高频重复，其余为 dense。
 pub fn classify_feature(features: Features) -> FeatureClass {
     if features.table_score >= TABLE_SCORE_THRESHOLD {
-        FeatureClass::Table
-    } else if features.delta_entropy < DELTA_ENTROPY_THRESHOLD {
-        FeatureClass::Audio
-    } else if features.repeat_rate >= REPEAT_RATE_THRESHOLD {
-        FeatureClass::Repeat
-    } else {
-        FeatureClass::Dense
+        return if features.byte_entropy >= 6.0 {
+            FeatureClass::TableHot
+        } else {
+            FeatureClass::TableCold
+        };
     }
+    if features.delta_entropy < AUDIO_LOW_THRESHOLD {
+        return FeatureClass::AudioLow;
+    }
+    if features.delta_entropy < DELTA_ENTROPY_THRESHOLD {
+        return FeatureClass::AudioHigh;
+    }
+    if features.repeat_rate >= REPEAT_HIGH_THRESHOLD {
+        return FeatureClass::RepeatHigh;
+    }
+    if features.repeat_rate >= REPEAT_RATE_THRESHOLD {
+        return FeatureClass::RepeatLow;
+    }
+    if features.byte_entropy >= DENSE_VERY_HOT_THRESHOLD {
+        return FeatureClass::DenseVeryHot;
+    }
+    if features.byte_entropy >= DENSE_HOT_THRESHOLD {
+        return FeatureClass::DenseHot;
+    }
+    FeatureClass::DenseCold
 }
 
 /// `analyze` 加 `classify_feature` 的便捷入口。
@@ -229,13 +260,16 @@ mod tests {
         for index in 0..(32 * 1024 / 4) {
             counters.extend_from_slice(&(index as u32).to_le_bytes());
         }
-        assert_eq!(feature_class_of(&counters), FeatureClass::Table);
+        assert!(matches!(
+            feature_class_of(&counters),
+            FeatureClass::TableHot | FeatureClass::TableCold
+        ));
 
         let mut ramp = Vec::with_capacity(32 * 1024);
         for index in 0..(32 * 1024 / 2) {
             ramp.extend_from_slice(&(index as u16).to_le_bytes());
         }
-        assert_eq!(feature_class_of(&ramp), FeatureClass::Audio);
+        assert_eq!(feature_class_of(&ramp), FeatureClass::AudioLow);
 
         let mut mixed = Vec::with_capacity(1024);
         let mut state = 0x9e37_79b9u64;
@@ -250,11 +284,11 @@ mod tests {
             };
             mixed.extend_from_slice(&value.to_le_bytes());
         }
-        assert_eq!(feature_class_of(&mixed), FeatureClass::Repeat);
+        assert_eq!(feature_class_of(&mixed), FeatureClass::RepeatHigh);
 
         assert_eq!(
             feature_class_of(&xorshift(32 * 1024, 7)),
-            FeatureClass::Dense
+            FeatureClass::DenseVeryHot
         );
     }
 }

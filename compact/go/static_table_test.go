@@ -1,0 +1,83 @@
+package compact
+
+import "testing"
+
+func TestStaticCodeSelectsColumnByBandwidth(t *testing.T) {
+	entry := staticTableGo[0]
+	if entry.size != 32768 {
+		t.Fatalf("fixture entry changed: %+v", entry)
+	}
+	payload, feature := entry.payload, entry.feature
+
+	if got := StaticCode(payload, feature, entry.size, 1); got != entry.code[staticColumnOneGbps] {
+		t.Fatalf("1 Gbps code = %d, want %d", got, entry.code[staticColumnOneGbps])
+	}
+	if got := StaticCode(payload, feature, entry.size, 0.1); got != entry.code[staticColumn100Mbps] {
+		t.Fatalf("100 Mbps code = %d, want %d", got, entry.code[staticColumn100Mbps])
+	}
+	if got := StaticCode(payload, feature, entry.size, 0.02); got != entry.code[staticColumn20Mbps] {
+		t.Fatalf("20 Mbps code = %d, want %d", got, entry.code[staticColumn20Mbps])
+	}
+	if got := StaticCode(payload, feature, entry.size, 0); got != entry.fallback {
+		t.Fatalf("unknown bandwidth code = %d, want fallback %d", got, entry.fallback)
+	}
+}
+
+func TestStaticCodeMapsSizeBands(t *testing.T) {
+	entry := staticTableGo[0]
+	payload, feature := entry.payload, entry.feature
+	for _, rawLen := range []int{4097, 8192, 20000, 32768} {
+		if got := StaticCode(payload, feature, rawLen, 1); got != entry.code[staticColumnOneGbps] {
+			t.Fatalf("rawLen %d code = %d, want %d", rawLen, got, entry.code[staticColumnOneGbps])
+		}
+	}
+	if got := StaticCode(payload, feature, 40000, 1); got != CodecRaw {
+		t.Fatalf("unmapped 60 KiB bucket should fall back to raw, got %d", got)
+	}
+}
+
+func TestStaticCodeUnknownBucketIsRaw(t *testing.T) {
+	if got := StaticCode(ClassEmpty, FeatureDenseCold, 61440, 1); got != CodecRaw {
+		t.Fatalf("unknown bucket code = %d", got)
+	}
+}
+
+func TestStaticColumnThresholds(t *testing.T) {
+	cases := []struct {
+		gbps float64
+		want int
+	}{
+		{1, staticColumnOneGbps},
+		{0.3162, staticColumnOneGbps},
+		{0.3161, staticColumn100Mbps},
+		{0.1, staticColumn100Mbps},
+		{0.0447, staticColumn100Mbps},
+		{0.0446, staticColumn20Mbps},
+		{0.02, staticColumn20Mbps},
+		{0, -1},
+		{-1, -1},
+	}
+	for _, item := range cases {
+		if got := staticColumn(item.gbps); got != item.want {
+			t.Fatalf("staticColumn(%v) = %d, want %d", item.gbps, got, item.want)
+		}
+	}
+}
+
+func TestFrozenTablesAreBalanced(t *testing.T) {
+	if len(staticTableGo) == 0 || len(staticTableRust) == 0 {
+		t.Fatal("empty frozen table")
+	}
+	if len(staticTableGo) > 64 || len(staticTableRust) > 64 {
+		t.Fatalf("too many buckets: go=%d rust=%d", len(staticTableGo), len(staticTableRust))
+	}
+	for _, table := range [][]staticTableEntry{staticTableGo, staticTableRust} {
+		for _, entry := range table {
+			switch entry.fallback {
+			case CodecRaw, CodecZstd1, CodecZstd3, CodecZstdHigh, CodecSolidByte:
+			default:
+				t.Fatalf("invalid fallback code %d in %+v", entry.fallback, entry)
+			}
+		}
+	}
+}

@@ -638,7 +638,7 @@ func isComplete(item row) bool {
 }
 
 func (r row) bucket() string {
-	return r.content + "|" + r.payload + "|" + r.feature + "|" + strconv.Itoa(r.size)
+	return r.payload + "|" + r.feature + "|" + strconv.Itoa(r.size)
 }
 
 func codeName(id int) string {

@@ -28,10 +28,15 @@ type Features struct {
 type FeatureClass string
 
 const (
-	FeatureTable  FeatureClass = "table"
-	FeatureAudio  FeatureClass = "audio"
-	FeatureRepeat FeatureClass = "repeat"
-	FeatureDense  FeatureClass = "dense"
+	FeatureTableHot   FeatureClass = "table-hot"
+	FeatureTableCold  FeatureClass = "table-cold"
+	FeatureAudioLow   FeatureClass = "audio-low"
+	FeatureAudioHigh  FeatureClass = "audio-high"
+	FeatureRepeatHigh FeatureClass = "repeat-high"
+	FeatureRepeatLow  FeatureClass = "repeat-low"
+	FeatureDenseVHot  FeatureClass = "dense-vhot"
+	FeatureDenseHot   FeatureClass = "dense-hot"
+	FeatureDenseCold  FeatureClass = "dense-cold"
 )
 
 // ClassifyFeature 按固定优先级给出特征档：表窗口、低差熵（PCM 类）、
@@ -39,13 +44,24 @@ const (
 func ClassifyFeature(features Features) FeatureClass {
 	switch {
 	case features.TableScore >= incompressibleTableScore:
-		return FeatureTable
+		if features.ByteEntropy >= 6.0 {
+			return FeatureTableHot
+		}
+		return FeatureTableCold
+	case features.DeltaEntropy < 9.0:
+		return FeatureAudioLow
 	case features.DeltaEntropy < incompressibleDeltaEntropy:
-		return FeatureAudio
+		return FeatureAudioHigh
+	case features.RepeatRate >= 0.10:
+		return FeatureRepeatHigh
 	case features.RepeatRate >= incompressibleRepeatRate:
-		return FeatureRepeat
+		return FeatureRepeatLow
+	case features.ByteEntropy >= 7.7:
+		return FeatureDenseVHot
+	case features.ByteEntropy >= 7.4:
+		return FeatureDenseHot
 	default:
-		return FeatureDense
+		return FeatureDenseCold
 	}
 }
 

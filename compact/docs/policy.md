@@ -56,9 +56,29 @@ RegionPolicy:  上面三项 + 载荷起始偏移 + 这张盘上的历史
 这一刀把 PCM、字体和部分机器码从 `incompressible` 里分出来；它们此前会被
 `select` 直接跳过。JPEG/PNG/已压缩数据仍然判 `incompressible`。
 
-分类之外还有一个**特征档**，只用于给成本表和回放分桶，不参与 `select`：
-`table`（表项得分 ≥ 30%）、`audio`（差熵 < 13 bit）、`repeat`（重复率 ≥ 3%），
-其余为 `dense`。桶键是 `区域|类别|特征档|长度`。
+分类之外还有一个**特征档**，只用于给成本表和回放分桶，不参与 `select`。
+按固定优先级取值：
+
+| 特征档 | 判据 |
+| --- | --- |
+| `table-hot` / `table-cold` | 表项得分 ≥ 30%，再按字节熵 ≥ 6.0 bit 分 |
+| `audio-low` / `audio-high` | 差熵 < 9 bit / < 13 bit |
+| `repeat-high` / `repeat-low` | 重复率 ≥ 10% / ≥ 3% |
+| `dense-vhot` / `dense-hot` / `dense-cold` | 字节熵 ≥ 7.7 / ≥ 7.4 / 其余 |
+
+### 冻结静态表
+
+`cmd/table-freeze` 从测量 TSV 生成两侧的常量表：
+
+- `go/static_table.go` 和 `rust/src/policy/static_table.rs`，生成后不再修改；
+- 桶键是 `payload|feature|size`，每侧 49 桶；每桶有三个带宽列
+  （1 Gbps / 100 Mbps / 20 Mbps）加一个最小最大后悔兜底码；
+- 运行时由 `StaticCode`（Go）和 `static_code`（Rust）查表：
+  长度按 ≤ 8 KiB / ≤ 32 KiB / 其余映射到 4096 / 32768 / 61440 行；
+  `B_hat ≥ 0.3162 Gbps` 用第一列，`≥ 0.0447` 用第二列，否则用第三列；
+  `B_hat` 未知用兜底码，未知桶返回 raw。
+
+解码耗时按 1 ns/byte 估值。表是版本 2 的输入，接入数据面之前不改。
 
 分类只用于选择，不改变 wire format。分类错误最多让策略选到不合适的码，随后仍会经过
 收益回退和 oracle 对比。
