@@ -238,6 +238,18 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
    - 退出条件：cache 开 5 对 5 的压缩关/开基线、v3 表回放验收和 cache 开 A/B
      都有记录；v2 行为不变。
 
+12. （待定，暂不实现）未挂载时改 cache 的会话重协商。
+   - 场景：tauri 客户端在未挂载状态也持有会话连接；用户改 cache 开关后，需要把
+     套件从 v2 切到 v3（或反向），但 close+open 会把会话判成失效，触发重连和
+     UI 状态抖动。
+   - 方向：优先做原地 `SessionRenegotiate`——同一个 session id，body 带新的
+     `compact_versions`，服务端原子地换版本并回 `selected`；不换 session id、
+     不重新 describe、不动网关路由。完整的新 session id restart 留给以后
+     “挂载中切换/换服务端绑定”的场景，协议体预留新 id 字段。
+   - 约束：挂载中仍然不允许修改 cache（维持现状）；只有未挂载、无数据面在途帧
+     时才能触发。v2/v3 目前共用冻结表，实际行为差异很小，等 v3 有自己的表
+     之后再落地。
+
 ## 实现细节
 
 ### 接口
