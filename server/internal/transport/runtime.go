@@ -90,7 +90,7 @@ func NewRuntimeWithProfile(
 	writeTimeout time.Duration,
 ) *Runtime {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Runtime{
+	runtime := &Runtime{
 		conn:          conn,
 		handler:       handler,
 		profile:       profile,
@@ -101,6 +101,9 @@ func NewRuntimeWithProfile(
 		done:          make(chan struct{}),
 		closeBarriers: make(map[uint64]*sessionCloseState),
 	}
+	// 只对 TCP 连接启动；非 TCP / 不支持的平台会在内部直接返回。
+	startCapacitySampler(ctx, conn)
+	return runtime
 }
 
 func (r *Runtime) Metrics() RuntimeMetricsSnapshot {

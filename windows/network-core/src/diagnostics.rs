@@ -49,6 +49,8 @@ pub struct TransportDiagnosticSnapshot {
     pub current_frame_age_micros: u64,
     pub tls_output_pending: bool,
     pub bandwidth_kbps: u64,
+    /// 发送方向的 cwnd/RTT 容量估计（Kbps）；0 表示还没有有效样本。
+    pub capacity_kbps: u64,
     pub decoder_buffered_bytes: u64,
     pub inbound_pending: u64,
     pub driver_state: u8,

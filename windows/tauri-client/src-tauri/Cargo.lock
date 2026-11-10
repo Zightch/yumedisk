@@ -2222,10 +2222,12 @@ name = "network_core"
 version = "0.1.0"
 dependencies = [
  "compact",
+ "libc",
  "mio",
  "rustls",
  "rustls-native-certs",
  "url",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

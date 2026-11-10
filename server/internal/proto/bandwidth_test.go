@@ -34,3 +34,36 @@ func TestBandwidthEstimatorIgnoresSmallFrames(t *testing.T) {
 		t.Fatal("small frames should not be sampled")
 	}
 }
+
+func TestCapacityEstimatorConverges(t *testing.T) {
+	var estimator capacityEstimator
+	if estimator.estimate() != 0 {
+		t.Fatal("empty capacity estimator should report unknown")
+	}
+	for i := 0; i < 40; i++ {
+		estimator.observe(2.0)
+	}
+	if got := estimator.estimate(); math.Abs(got-2.0) > 0.02 {
+		t.Fatalf("capacity estimate = %.4f, want ~2", got)
+	}
+	for i := 0; i < 60; i++ {
+		estimator.observe(0.2)
+	}
+	if got := estimator.estimate(); math.Abs(got-0.2) > 0.05 {
+		t.Fatalf("capacity estimate = %.4f, want ~0.2", got)
+	}
+}
+
+func TestSelectionGbpsPrefersCapacity(t *testing.T) {
+	wireCapacity.reset()
+	defer wireCapacity.reset()
+	ObserveCapacityGbps(5.0)
+	if got := SelectionGbps(); math.Abs(got-5.0) > 0.001 {
+		t.Fatalf("SelectionGbps = %.4f, want 5", got)
+	}
+	wireCapacity.reset()
+	// 没有容量样本时退回 busy-time；这里只验证不返回容量值。
+	if got := SelectionGbps(); got == 5.0 {
+		t.Fatalf("SelectionGbps should not keep the stale capacity value")
+	}
+}

@@ -30,6 +30,7 @@ use crate::diagnostics::TransportDiagnosticSnapshot;
 use crate::diagnostics::elapsed_micros;
 use crate::diagnostics::monotonic_micros;
 
+mod capacity;
 mod frames;
 mod io_driver;
 mod writer;
@@ -143,6 +144,7 @@ struct TransportRuntimeDiagnostics {
     current_frame_enqueued_micros: AtomicU64,
     tls_output_pending: AtomicBool,
     bandwidth_kbps: AtomicU64,
+    capacity_kbps: AtomicU64,
     decoder_buffered_bytes: AtomicU64,
     inbound_pending: AtomicU64,
     driver_state: AtomicU8,
@@ -261,7 +263,9 @@ impl TransportClient {
             return Err(TransportError::AlreadyConnected);
         }
         let (incoming_tx, incoming_rx) = mpsc::channel();
+        let capacity_stream = stream.try_clone().map_err(TransportError::Io)?;
         let (outgoing, diagnostics) = io_driver::spawn(stream, tls_connection, incoming_tx)?;
+        capacity::spawn_sampler(capacity_stream, Arc::downgrade(&diagnostics));
 
         *self
             .last_disconnect_snapshot
@@ -486,6 +490,7 @@ impl TransportRuntimeDiagnostics {
             ),
             tls_output_pending: self.tls_output_pending.load(Ordering::Acquire),
             bandwidth_kbps: self.bandwidth_kbps.load(Ordering::Acquire),
+            capacity_kbps: self.capacity_kbps.load(Ordering::Acquire),
             decoder_buffered_bytes: self.decoder_buffered_bytes.load(Ordering::Acquire),
             inbound_pending: self.inbound_pending.load(Ordering::Acquire),
             driver_state: self.driver_state.load(Ordering::Acquire),

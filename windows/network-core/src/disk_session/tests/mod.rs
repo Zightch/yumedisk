@@ -685,3 +685,45 @@ fn compact_context_cache_reuses_and_rebuilds_by_version() {
         2
     );
 }
+
+#[test]
+fn compact_context_pool_handles_concurrent_use_and_version_changes() {
+    let cache = Arc::new(super::CompactContextCache::new());
+    let mut workers = Vec::new();
+    for _ in 0..8 {
+        let cache = Arc::clone(&cache);
+        workers.push(thread::spawn(move || {
+            let input = vec![7u8; 4096];
+            for _ in 0..50 {
+                let encoded = cache
+                    .with_context(compact::VERSION_V1, |context| context.encode(&input))
+                    .expect("encode")
+                    .expect("compact encode");
+                let decoded = cache
+                    .with_context(compact::VERSION_V1, |context| {
+                        context.decode(encoded.code, &encoded.body, input.len())
+                    })
+                    .expect("decode")
+                    .expect("compact decode");
+                assert_eq!(decoded, input);
+            }
+        }));
+    }
+    for worker in workers {
+        worker.join().expect("worker should finish");
+    }
+
+    // 版本切换后旧池清空，新版本仍然可用。
+    let input = vec![9u8; 4096];
+    let encoded = cache
+        .with_context(compact::VERSION_V3, |context| context.encode(&input))
+        .expect("v3 encode")
+        .expect("compact encode");
+    let decoded = cache
+        .with_context(compact::VERSION_V3, |context| {
+            context.decode(encoded.code, &encoded.body, input.len())
+        })
+        .expect("v3 decode")
+        .expect("compact decode");
+    assert_eq!(decoded, input);
+}
