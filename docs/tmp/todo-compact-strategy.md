@@ -89,13 +89,33 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
 | 收拢 v1（第 8 项） | 已完成：v1 只在 compact；端点只留 v0 |
 | 数据面接线 | v0/v1/v2 已接；v3 未接 |
 | A/B（第 9 项） | cache 关（默认、主场景）：wire −48%～−93%；B_hat 接线后 4K 写方向已 raw，4K 随机仍 −6.5% IOPS / +2.2% p99，超 2%；cache 开 5 对 5：IOPS +13.9%、p99 −2.7%，顺序读写 +15%/+34% 时间；线上不切换 |
-| v2/v3 双套件（第 10 项） | v2 已组装并加入版本表；v3 版本边界和客户端接线已完成（`{1,2,3}`），v3 独立表未冻结；`vectors/v2` 未做 |
+| v2/v3 双套件（第 10 项） | **当前只做 cache 关的 v2**；v3 边界代码已存在但暂缓，cache 开语料/独立表未做；`vectors/v2` 未做 |
 
 生产侧缺三件事：
 
 - `network-core` 已有 `bandwidth_kbps` 诊断，但策略还没消费，也没有把每条连接的估计共享给按盘策略；
 - 协议没有 compact 版本协商；`3`/`4` 还不能发，旧端收到会在 `decodeDataPlanePayload` 的 `default` 分支返回 `ErrSessionBody`；
 - `RegionPolicy` 的区域表只增不减，1 TiB 盘最坏约 100 万条。
+
+## 当前重点（2026-11-10）
+
+只做 **cache 关的 v2**。cache 开 / v3 的调参、cache 开语料采样、会话重协商
+（第 11、12 项）全部暂缓；v3 的版本边界代码保留但不继续投入。
+
+v2 定稿前必须补回一个测量前提：客户端写压缩默认是关的
+（`NetworkRuntimeConfig::default().compression_enabled = false`），tauri 的
+draft/import 也硬编码 false，挂载时不会把磁盘的压缩开关写回已打开的会话。
+所以 A/B 的“压缩开”臂必须显式 `nc compress=true`，并同时打开服务端
+`[network] compression_enabled`；“压缩关”臂两侧都关。每轮记录 `nc` 状态，
+不能再混用。
+
+cache 关 v2 的验收：
+
+- 两个方向都真的在压缩（顺序写、4K 写、顺序读的 payload/raw 都要明显小于 1）；
+- 回环 4K 随机 IOPS/p99 的退化尽量进 2%，或明确记录接受的偏差；
+- 1 ms RTT 和 50/200 Mbps 非对称链路上不出现“压缩反而更慢/更费”的回归；
+- 客户端 + 服务端 CPU 不超过单核 10%；
+- 4 KiB raw 逃生口不能被客户端 busy-time 估计误触发（慢链路上写不能整段 raw）。
 
 ## 工作内容
 
