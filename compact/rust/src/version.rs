@@ -161,12 +161,8 @@ impl CompactContext {
                 body: vec![input[0]],
             });
         }
-        if code == Codec::Raw {
-            return Ok(Encoded {
-                code: CODEC_RAW,
-                body: input.to_vec(),
-            });
-        }
+        // 变换候选先于 raw 兜底：表按 “zstd 级别” 选的 raw 不代表
+        // delta-u32 / shuffle16 也不划算（表窗口上差几个数量级）。
         let transform = if feature.label().starts_with("table-") {
             Some(Codec::DeltaU32Zstd1)
         } else if feature.label().starts_with("audio-") {
@@ -180,6 +176,12 @@ impl CompactContext {
                     return Ok(encoded);
                 }
             }
+        }
+        if code == Codec::Raw {
+            return Ok(Encoded {
+                code: CODEC_RAW,
+                body: input.to_vec(),
+            });
         }
         match self.codec.encode_with_fallback(code, input) {
             Ok(encoded) if encoded.body.len() < input.len() => Ok(encoded),

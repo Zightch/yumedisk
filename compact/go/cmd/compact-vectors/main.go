@@ -38,6 +38,17 @@ type encodingEntry struct {
 	PlainSha256 string `json:"plain_sha256"`
 }
 
+type policyFile struct {
+	Version int           `json:"version"`
+	Entries []policyEntry `json:"entries"`
+}
+
+type policyEntry struct {
+	Input string  `json:"input"`
+	Gbps  float64 `json:"gbps"`
+	Code  byte    `json:"code"`
+}
+
 type candidate struct {
 	name      string
 	code      byte
@@ -51,7 +62,24 @@ var candidates = []candidate{
 	{name: "zstd-high", code: compact.CodecZstdHigh},
 	{name: "chunked-flate-4k", code: compact.CodecChunkedFlate, chunkSize: compact.ChunkedFlate4K},
 	{name: "chunked-flate-8k", code: compact.CodecChunkedFlate, chunkSize: compact.ChunkedFlate8K},
+	{name: "delta-u32+zstd-1", code: compact.CodecDeltaU32Zstd1},
+	{name: "shuffle16+zstd-1", code: compact.CodecShuffle16Zstd1},
 	{name: "solid-byte", code: compact.CodecSolidByte},
+}
+
+// 版本 1 的码表没有变换码；版本 2 加入 5/6。
+func candidatesForVersion(version int) []candidate {
+	if version != 1 {
+		return candidates
+	}
+	filtered := make([]candidate, 0, len(candidates))
+	for _, item := range candidates {
+		if item.code == compact.CodecDeltaU32Zstd1 || item.code == compact.CodecShuffle16Zstd1 {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	return filtered
 }
 
 func (c candidate) encode(encoder *compact.Encoder, input []byte) ([]byte, error) {
@@ -64,6 +92,7 @@ func (c candidate) encode(encoder *compact.Encoder, input []byte) ([]byte, error
 func main() {
 	vectors := flag.String("vectors", "../vectors/v1", "directory containing inputs.json")
 	out := flag.String("out", "", "output file (default <vectors>/go-encodings.json)")
+	version := flag.Int("version", 1, "vector version (1 or 2)")
 	flag.Parse()
 
 	inputPath := filepath.Join(*vectors, "inputs.json")
@@ -85,7 +114,7 @@ func main() {
 	}
 	defer encoder.Close()
 
-	result := encodingsFile{Version: 1}
+	result := encodingsFile{Version: *version}
 	for _, input := range inputs.Inputs {
 		plain, err := base64.StdEncoding.DecodeString(input.DataB64)
 		if err != nil {
@@ -95,7 +124,7 @@ func main() {
 		if len(plain) == 0 {
 			continue
 		}
-		for _, c := range candidates {
+		for _, c := range candidatesForVersion(*version) {
 			body, err := c.encode(encoder, plain)
 			if err != nil {
 				continue
@@ -125,4 +154,44 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println(outputPath)
+
+	if *version == 2 {
+		policy := policyFile{Version: 2}
+		for _, input := range inputs.Inputs {
+			plain, err := base64.StdEncoding.DecodeString(input.DataB64)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			context, err := compact.NewContext(compact.VersionV2)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			for _, gbps := range []float64{0, 1.0} {
+				code, _, err := context.EncodeAt(plain, gbps)
+				if err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
+				policy.Entries = append(policy.Entries, policyEntry{
+					Input: input.Name,
+					Gbps:  gbps,
+					Code:  code,
+				})
+			}
+			context.Close()
+		}
+		policyPath := filepath.Join(*vectors, "policy.json")
+		encoded, err := json.MarshalIndent(policy, "", "  ")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(policyPath, encoded, 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(policyPath)
+	}
 }

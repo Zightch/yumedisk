@@ -80,18 +80,25 @@ RegionPolicy:  上面三项 + 载荷起始偏移 + 这张盘上的历史
 
 解码耗时按 1 ns/byte 估值。表生成后不再修改。
 
-### 版本 2 的选码
+### 版本 2 的选码（已冻结）
 
 `CompactContext` 的版本 2 用冻结表加特征档：
 
-1. 空载荷 raw，全同字节 solid-byte；
-2. 用 `Classify` 和 `ClassifyFeature` 得到 `payload|feature`，按长度查冻结表；
-   数据面一次只看一个窗口，没有 `B_hat`，用最小最大后悔兜底列；
-3. 表给出压缩码且特征档是 `table-*` 时，先试 `5` delta-u32 + zstd-1；
-   是 `audio-*` 时先试 `6` shuffle16 + zstd-1；变换不过收益线就回退到表码；
-4. 表码也不过收益线时发 raw。
+1. 空载荷发 raw，全同字节发 solid-byte；
+2. 高带宽链路的 4 KiB 逃生口：`gbps >= 0.3162` 且长度 `<= 8192` 时直接发 raw，
+   把压缩留给 32/60 KiB 块；阈值与冻结表 1 Gbps 列的边界一致；
+3. 用 `Classify` 和 `ClassifyFeature` 得到 `payload|feature`，按长度查冻结表，
+   用发送端的 `gbps` 选列；未知带宽用最小最大后悔兜底列；
+4. 特征档是 `table-*` 时先试 `5` delta-u32 + zstd-1，是 `audio-*` 时先试
+   `6` shuffle16 + zstd-1；**变换先于 raw 兜底**（表选的 raw 不代表变换不划算），
+   变换不过收益线再回退到表码；
+5. 表码是 raw 就直接 raw；否则编码，不过收益线时发 raw。
 
-版本 1 的行为不变；版本 2 接受 `0/1/2/3/5/6/255`，拒绝 `4`。
+`gbps` 的唯一来源是发送端的“已交付字节速率”20 秒滑动窗口最大值（服务端读
+`tcpi_bytes_acked`，客户端读 `TCP_INFO_v0.BytesOut`）；busy-time 只做诊断。
+
+版本 1 的行为不变；版本 2 接受 `0/1/2/3/5/6/255`，拒绝 `4`。`vectors/v2`
+固定了码表、畸形输入和选码结果，版本 2 从这里开始冻结。
 
 分类只用于选择，不改变 wire format。分类错误最多让策略选到不合适的码，随后仍会经过
 收益回退和 oracle 对比。

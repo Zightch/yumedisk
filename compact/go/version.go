@@ -164,9 +164,8 @@ func (c *Context) encodeStaticTable(input []byte, gbps float64) (byte, []byte, e
 	if code == CodecSolidByte {
 		return CodecSolidByte, []byte{input[0]}, nil
 	}
-	if code == CodecRaw {
-		return CodecRaw, bytes.Clone(input), nil
-	}
+	// 变换候选先于 raw 兜底：表按“zstd 级别”选的 raw 并不代表
+	// delta-u32/shuffle16 也不划算（表窗口上差几个数量级）。
 	transform := byte(0)
 	switch {
 	case strings.HasPrefix(string(feature), "table-"):
@@ -179,6 +178,9 @@ func (c *Context) encodeStaticTable(input []byte, gbps float64) (byte, []byte, e
 		if err == nil && len(body) < len(input) {
 			return transform, body, nil
 		}
+	}
+	if code == CodecRaw {
+		return CodecRaw, bytes.Clone(input), nil
 	}
 	body, err := c.encoder.EncodeWithFallback(code, input)
 	if err != nil || len(body) == len(input) {

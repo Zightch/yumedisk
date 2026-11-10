@@ -20,17 +20,21 @@ pub enum Candidate {
     ZstdHigh,
     Chunked4K,
     Chunked8K,
+    DeltaU32Zstd1,
+    Shuffle16Zstd1,
     SolidByte,
 }
 
 impl Candidate {
-    pub const ALL: [Candidate; 7] = [
+    pub const ALL: [Candidate; 9] = [
         Candidate::Raw,
         Candidate::Zstd1,
         Candidate::Zstd3,
         Candidate::ZstdHigh,
         Candidate::Chunked4K,
         Candidate::Chunked8K,
+        Candidate::DeltaU32Zstd1,
+        Candidate::Shuffle16Zstd1,
         Candidate::SolidByte,
     ];
 
@@ -42,6 +46,8 @@ impl Candidate {
             Self::ZstdHigh => "zstd-high",
             Self::Chunked4K => "chunked-flate-4k",
             Self::Chunked8K => "chunked-flate-8k",
+            Self::DeltaU32Zstd1 => "delta-u32+zstd-1",
+            Self::Shuffle16Zstd1 => "shuffle16+zstd-1",
             Self::SolidByte => "solid-byte",
         }
     }
@@ -53,6 +59,8 @@ impl Candidate {
             Self::Zstd3 => Codec::Zstd3.code(),
             Self::ZstdHigh => Codec::ZstdHigh.code(),
             Self::Chunked4K | Self::Chunked8K => Codec::ChunkedFlate.code(),
+            Self::DeltaU32Zstd1 => Codec::DeltaU32Zstd1.code(),
+            Self::Shuffle16Zstd1 => Codec::Shuffle16Zstd1.code(),
             Self::SolidByte => Codec::SolidByte.code(),
         }
     }
@@ -64,6 +72,8 @@ impl Candidate {
             Codec::Zstd3 => Self::Zstd3,
             Codec::ZstdHigh => Self::ZstdHigh,
             Codec::ChunkedFlate => Self::Chunked8K,
+            Codec::DeltaU32Zstd1 => Self::DeltaU32Zstd1,
+            Codec::Shuffle16Zstd1 => Self::Shuffle16Zstd1,
             Codec::SolidByte => Self::SolidByte,
         }
     }
@@ -80,6 +90,8 @@ impl Candidate {
             Self::ZstdHigh => context.encode(Codec::ZstdHigh, input),
             Self::Chunked4K => context.encode_chunked(input, 4 * 1024),
             Self::Chunked8K => context.encode_chunked(input, 8 * 1024),
+            Self::DeltaU32Zstd1 => context.encode(Codec::DeltaU32Zstd1, input),
+            Self::Shuffle16Zstd1 => context.encode(Codec::Shuffle16Zstd1, input),
             Self::SolidByte => context.encode(Codec::SolidByte, input),
         }
     }
