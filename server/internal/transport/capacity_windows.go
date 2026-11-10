@@ -47,5 +47,5 @@ func capacityGbpsFromTCP(conn *net.TCPConn) (float64, bool) {
 	}
 	rttUs := *(*uint32)(unsafe.Pointer(&buffer[tcpInfoRttUsOffset]))
 	cwnd := *(*uint32)(unsafe.Pointer(&buffer[tcpInfoCwndOffset]))
-	return capacityFromCwndRtt(cwnd, rttUs)
+	return capacityFromCwndRtt(uint64(cwnd), rttUs)
 }

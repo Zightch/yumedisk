@@ -18,19 +18,31 @@ pub(super) fn spawn_sampler(stream: TcpStream, diagnostics: Weak<TransportRuntim
     let _ = std::thread::Builder::new()
         .name("net-capacity".to_string())
         .spawn(move || {
+            let log_enabled = std::env::var_os("YUMEDISK_CAPACITY_LOG").is_some();
+            let mut ticks = 0u32;
             loop {
                 std::thread::sleep(SAMPLE_INTERVAL);
                 let Some(diagnostics) = diagnostics.upgrade() else {
                     return;
                 };
-                if let Some(kbps) = read_capacity_kbps(&stream) {
+                let sample = read_capacity_kbps(&stream);
+                if let Some(kbps) = sample {
                     diagnostics.capacity_kbps.store(kbps, Ordering::Release);
+                }
+                ticks += 1;
+                if log_enabled && ticks % 8 == 0 {
+                    eprintln!(
+                        "capacity tick={} sample={:?} busy_kbps={}",
+                        ticks,
+                        sample,
+                        diagnostics.bandwidth_kbps.load(Ordering::Acquire)
+                    );
                 }
             }
         });
 }
 
-fn capacity_kbps_from_cwnd_rtt(cwnd: u32, rtt_us: u32) -> Option<u64> {
+fn capacity_kbps_from_cwnd_rtt(cwnd: u64, rtt_us: u32) -> Option<u64> {
     if cwnd == 0 || rtt_us == 0 {
         return None;
     }
@@ -75,7 +87,7 @@ fn read_capacity_kbps(stream: &TcpStream) -> Option<u64> {
     }
     let rtt_us = u32::from_ne_bytes(buffer[RTT_US_OFFSET..RTT_US_OFFSET + 4].try_into().ok()?);
     let cwnd = u32::from_ne_bytes(buffer[CWND_OFFSET..CWND_OFFSET + 4].try_into().ok()?);
-    capacity_kbps_from_cwnd_rtt(cwnd, rtt_us)
+    capacity_kbps_from_cwnd_rtt(cwnd as u64, rtt_us)
 }
 
 #[cfg(target_os = "linux")]
@@ -96,7 +108,9 @@ fn read_capacity_kbps(stream: &TcpStream) -> Option<u64> {
     if status != 0 {
         return None;
     }
-    capacity_kbps_from_cwnd_rtt(info.tcpi_snd_cwnd, info.tcpi_rtt)
+    // Linux 的 tcpi_snd_cwnd 是报文段数；乘以 MSS 换成字节。
+    let cwnd_bytes = info.tcpi_snd_cwnd as u64 * info.tcpi_snd_mss as u64;
+    capacity_kbps_from_cwnd_rtt(cwnd_bytes, info.tcpi_rtt)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]

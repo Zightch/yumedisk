@@ -33,5 +33,9 @@ func capacityGbpsFromTCP(conn *net.TCPConn) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
-	return capacityFromCwndRtt(info.Snd_cwnd, info.Rtt)
+	// Linux 的 tcpi_snd_cwnd 是报文段数，不是字节；乘以 MSS 才是 BDP 字节数。
+	if info.Snd_cwnd == 0 || info.Snd_mss == 0 {
+		return 0, false
+	}
+	return capacityFromCwndRtt(uint64(info.Snd_cwnd)*uint64(info.Snd_mss), info.Rtt)
 }
