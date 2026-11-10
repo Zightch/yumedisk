@@ -2,7 +2,7 @@
 
 本文档整理当前多机联调环境的机器信息、机器角色、MCP 工具、文件传输方式、抓包方式和操作约束，作为跨主机验证与故障调试的统一参考。
 
-更新时间：2026-10-14
+更新时间：2026-11-10
 
 ## 1. 机器信息
 
@@ -13,6 +13,7 @@
 | 本机 | `localhost` | `LAPTOP-ZIGHTCH` | `Microsoft Windows 11 专业工作站版` `10.0.26200` | `pwsh 7.6.5` | `192.168.86.1`, `192.168.23.1` | `C:`, `D:`, `Z:` |
 | Win10 虚拟机 | `vm_win10` | `DESKTOP-7681BD7` | `Microsoft Windows 10 专业工作站版` `10.0.19045` | `pwsh 7.6.2` | `192.168.86.129` | `C:`, `Z:` |
 | Win11 虚拟机 | `vm_win11` | `TEST` | `Microsoft Windows 11 专业工作站版` `10.0.26100` | `pwsh 7.6.2` | `192.168.86.128` | `C:`, `Z:`（VMware Shared Folders，见 4.3） |
+| Debian 虚拟机 | `vm_debian`（root：`vm_debian-root`） | `debian` | `Debian GNU/Linux 11 (bullseye)` | `bash` | `192.168.86.133`, `192.168.3.1` | `/home/user/vm-share`（VMware Shared Folders，见 4.4） |
 | PVE Win10 虚拟机 | `pve-2500k-scnc-vm_win10` | `DESKTOP-THTKJHE` | `Windows 10 专业版` | `pwsh 7.6.4` | `lp.staticplant.top`, 端口号范围 10000-10999, 80-89, 443, 8000-8999, 9736-9739, 9836-9839 | `C:` |
 | GPD Win11 实机 | `gpd_win11` | `GPD-ZIGHTCH` | `Windows 11 专业工作站版 24H2` `10.0.26100.9278` | `pwsh 7.6.5` | `gpd_pocket1` (`192.168.0.199`) | `C:` |
 | 公网 linux 服务器 | `linux_server-root` |  | linux | bash | `sxjc1.staticplant.top`, 端口号范围 10711-10719 |  |
@@ -22,6 +23,8 @@
 - 本机仓库工作目录：`C:\Users\Zightch\Desktop\driver`
 - `vm_win10` 当前默认目录：`C:\Users\0\Desktop`
 - `vm_win11` 当前默认目录：`C:\Users\0\Desktop`
+- `vm_debian` 当前用户：`user`（uid 1000），默认目录 `/home/user`；共享目录 `/home/user/vm-share`（见 4.4）。
+  Debian 11 上只有 `gcc` / `make`，没有 Go/Rust 工具链；Linux 产物在本机交叉编译后经共享目录分发，不在该机临时搭构建环境。
 - `pve-2500k-scnc-vm_win10` 当前默认目录：以首次环境探查结果为准，不在探查前假定用户目录或盘符。
 - `gpd_win11` 当前用户目录：`C:\Users\1`；桌面目录：`C:\Users\1\Desktop`。
 - 本机联调相关网卡：
@@ -68,6 +71,10 @@
   - Win11 行为验证机
   - 可承载 `gateway`、`storer`、`rust-cli`、驱动或原生测试程序
   - 适合做 Win11 对照实验
+- `vm_debian`：
+  - Linux 服务端验证机
+  - 承载 Linux 版 `storer` / `gateway`，验证 Linux 上的协议、压缩和 `TCP_INFO` 容量估计
+  - 与本机的 Windows 客户端组成跨机链路，做 Linux 服务端 / Windows 客户端对照
 - `pve-2500k-scnc-vm_win10`：
   - 新增的 Win10 联调验证机
   - 可承载 `gateway`、`storer`、`rust-cli`、驱动或原生测试程序
@@ -99,6 +106,8 @@
 | `vm_win11` | 普通权限 | Win11 虚拟机联调入口 |
 | `vm_win11-admin` | 管理员权限 | Win11 虚拟机管理员动作 |
 | `vm_win11-uia` | UI Automation | Win11 前台窗口与控件操作（见 3.5） |
+| `vm_debian` | 普通权限 | Debian 11 虚拟机联调入口（Linux 服务端对照） |
+| `vm_debian-root` | root 权限 | Debian 11 虚拟机管理员动作（抓包、内核参数、端口绑定） |
 | `linux_server-root` | root 权限 | 公网 linux 服务器任何动作 |
 | `pve-2500k-scnc-vm_win10` | 普通权限 | PVE 上新增的 Win10 联调虚拟机 |
 | `pve-2500k-scnc-vm_win10-admin` | 管理员权限 | PVE Win10 联调虚拟机管理员动作 |
@@ -359,6 +368,26 @@ Z:\share\uia_shots\m7-result.png
 C:\Users\Zightch\Desktop\VM\win11\share\uia_shots\m7-result.png
 ```
 
+### 4.4 本机 ↔ vm_debian VMware 共享文件夹
+
+2026-11-10 探测：`vm_debian` 的 VMware 共享文件夹已启用且可写（guest 侧
+`vmhgfs-fuse`，`user` uid 1000 可写）。
+
+| 端 | 路径 | 说明 |
+| --- | --- | --- |
+| 本机 | `C:\Users\Zightch\Desktop\VM\debian13\share` | 主机侧共享根目录 |
+| `vm_debian` | `/home/user/vm-share` | 虚拟机侧同一目录 |
+
+约定：
+
+- 两端指向同一共享目录；本机放入文件后，guest 侧按 `/home/user/vm-share/...` 读取。
+- Linux 产物在本机交叉编译后放入共享目录，例如：
+  `GOOS=linux GOARCH=amd64 go build -o C:/Users/Zightch/Desktop/VM/debian13/share/storer-linux ./cmd/storer`。
+  guest 侧复制到 `/home/user` 下再运行，不要直接在 `vmhgfs-fuse` 上跑常驻进程。
+- `vm_debian` 没有 Go/Rust 工具链，只有 `gcc` / `make`；不要在该机上临时搭构建环境。
+- 分发后核对文件大小和 SHA-256；共享文件夹只解决传输路径，不替代产物校验。
+- 该机同时有其他共享内容（pcap、内核/根文件系统镜像等），不要把整个共享目录当仓库工作区。
+
 ## 5. 网络与抓包
 
 ### 5.1 当前联调网络入口
@@ -366,6 +395,7 @@ C:\Users\Zightch\Desktop\VM\win11\share\uia_shots\m7-result.png
 - 本机通过 `VMnet1` 暴露主机侧地址 `192.168.86.1/24`。
 - `vm_win10` 当前地址：`192.168.86.129`
 - `vm_win11` 当前地址：`192.168.86.128`
+- `vm_debian` 当前地址：`192.168.86.133`（VMnet1）；另有 `192.168.3.1`（VMnet2）
 - `vm_win11` 与本机交换产物时优先走 4.3 的 VMware 共享文件夹；其他普通 VM 访问本机产物和目录列表时，统一走 `http://192.168.86.1:11000/`；PVE Win10 使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
 - GPD Win11 位于本机内网，使用 `gpd_pocket1` 访问，当前解析为 `192.168.0.199`；GPD 获取本机产物走 `http://192.168.0.100:11000/`。
 - `pve-2500k-scnc-vm_win10` 的主机侧统一域名为 `lp.staticplant.top`。
@@ -439,7 +469,7 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
 ## 6. 推荐工作流
 
 1. 在本机构建目标产物。
-2. 向 `vm_win11` 分发时，优先把产物放入本机 `C:\Users\Zightch\Desktop\VM\win11\share\`，虚拟机从 `Z:\share\` 读取并校验大小与 SHA-256；向 `vm_win10` 等普通 VM 分发时走 `http://192.168.86.1:11000/`；GPD 使用 `http://192.168.0.100:11000/`；向 `pve-2500k-scnc-vm_win10` 分发时使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
+2. 向 `vm_win11` 分发时，优先把产物放入本机 `C:\Users\Zightch\Desktop\VM\win11\share\`，虚拟机从 `Z:\share\` 读取并校验大小与 SHA-256；向 `vm_win10` 等普通 VM 分发时走 `http://192.168.86.1:11000/`；GPD 使用 `http://192.168.0.100:11000/`；向 `pve-2500k-scnc-vm_win10` 分发时使用 `lp.staticplant.top` 的实际可达 HTTP 端口；向 `vm_debian` 分发 Linux 产物时，本机交叉编译后放入 `C:\Users\Zightch\Desktop\VM\debian13\share\`，guest 从 `/home/user/vm-share/` 读取并校验。
 3. 如果要使用 4.2 的 rclone 共享盘，先确认使用的是文档中约定的可写目录，而不是挂载盘根目录；不要把本机 rclone 的 `Z:` 与 `vm_win11` VMware 的 `Z:\share` 混用。
 4. 在 `pve-2500k-scnc-vm_win10` 上确认并切换到 Conda `0` 环境；不要直接动 `base`。
 5. 在 `gpd_win11` 上默认使用现有 Conda `1` 环境和已分发产物，不并行运行重型环境枚举、构建和压测任务。
@@ -462,3 +492,4 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
   - rclone 共享盘同步延迟或写入限制的行为发生变化
   - `pve-2500k-scnc-vm_win10` 的 MCP 名称、Conda 环境、`lp.staticplant.top` 端口范围或可达性发生变化
   - `gpd_win11` 的 MCP 名称、内网域名、地址、Conda 环境、工具基线或 HTTP 分发路径发生变化
+- `vm_debian` 是 Debian 11（glibc 2.31），没有 Go/Rust 工具链；只运行本机交叉编译的 Linux 产物，不在 guest 上原地构建或修改仓库。
