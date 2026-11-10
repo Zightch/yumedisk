@@ -89,7 +89,7 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
 | 收拢 v1（第 8 项） | 已完成：v1 只在 compact；端点只留 v0 |
 | 数据面接线 | v0/v1/v2 已接；v3 未接 |
 | A/B（第 9 项） | cache 关（默认、主场景）：wire −48%～−93%；B_hat 接线后 4K 写方向已 raw，4K 随机仍 −6.5% IOPS / +2.2% p99，超 2%；cache 开 5 对 5：IOPS +13.9%、p99 −2.7%，顺序读写 +15%/+34% 时间；线上不切换 |
-| v2/v3 双套件（第 10 项） | **当前只做 cache 关的 v2**；v3 边界代码已存在但暂缓，cache 开语料/独立表未做；`vectors/v2` 未做 |
+| v2/v3 双套件（第 10 项） | 先定稿 cache 关的 v2；v3 边界代码已存在，是下一个大头（与 v2 同等重要）；cache 开语料/独立表未做；`vectors/v2` 未做 |
 
 生产侧缺三件事：
 
@@ -99,8 +99,9 @@ v1 编解码已收拢到 `compact` 的版本 `1` Context：`server/internal/prot
 
 ## 当前重点（2026-11-10）
 
-只做 **cache 关的 v2**。cache 开 / v3 的调参、cache 开语料采样、会话重协商
-（第 11、12 项）全部暂缓；v3 的版本边界代码保留但不继续投入。
+这一轮先把 **cache 关的 v2** 做完。cache 开与 v2 同等重要，是下一个大头：
+v3 的调参、cache 开语料采样随后做；会话重协商（第 12 项）仍待定。默认关只
+说明初次使用的路径，不改变 cache 开的主场景地位。
 
 v2 定稿前必须补回一个测量前提：客户端写压缩默认是关的
 （`NetworkRuntimeConfig::default().compression_enabled = false`），tauri 的
