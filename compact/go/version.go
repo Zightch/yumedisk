@@ -10,6 +10,8 @@ import (
 // 版本 0 是端点原生的 raw/solid 基线，compact 不提供它的 Context；
 // VersionRaw 只用于版本集协商。
 const (
+	versionV2RawGbpsThreshold = 0.3162
+
 	VersionRaw uint16 = 0
 	VersionV1  uint16 = 1
 	VersionV2  uint16 = 2
@@ -133,8 +135,10 @@ func (c *Context) EncodeAt(input []byte, gbps float64) (byte, []byte, error) {
 
 func (c *Context) encodeV2(input []byte, gbps float64) (byte, []byte, error) {
 	// cache 关的延迟保护：高带宽链路上 4 KiB 窗口直接发 raw，把压缩留给
-	// 32/60 KiB 块。空载荷和全同字节仍走全局的 raw/solid。
-	if len(input) > 0 && !isSolidByte(input) && gbps >= 1.0 && len(input) <= 8192 {
+	// 32/60 KiB 块。阈值与静态表 1 Gbps 列的边界（0.3162）对齐，避免
+	// 0.3–1 Gbps 的实测速率落进“快链路列但规则不触发”的夹缝。
+	// 空载荷和全同字节仍走全局的 raw/solid。
+	if len(input) > 0 && !isSolidByte(input) && gbps >= versionV2RawGbpsThreshold && len(input) <= 8192 {
 		return CodecRaw, bytes.Clone(input), nil
 	}
 	return c.encodeStaticTable(input, gbps)

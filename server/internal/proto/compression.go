@@ -172,6 +172,12 @@ func decodeDataPlanePayloadForVersion(
 		return nil, ErrSessionBody
 	}
 
+	// 0 raw / 255 solid 是全局固定的码，任何版本都直接走原生路径，
+	// 不经过 compact context 池（解压热路径上少一次锁）。
+	if compress == CompressRaw || compress == CompressSolidByte {
+		return decodeRawOrSolid(compress, payload, expectedLength)
+	}
+
 	switch version {
 	case compact.VersionRaw:
 		return decodeRawOrSolid(compress, payload, expectedLength)

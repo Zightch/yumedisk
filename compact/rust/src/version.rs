@@ -17,6 +17,9 @@ pub const VERSION_RAW: u16 = 0;
 pub const VERSION_V1: u16 = 1;
 pub const VERSION_V2: u16 = 2;
 pub const VERSION_V3: u16 = 3;
+
+/// 版本 2 的 4 KiB raw 门限：与静态表 1 Gbps 列的边界对齐。
+pub const V2_RAW_GBPS_THRESHOLD: f64 = 0.3162;
 pub const MAX_VERSION_COUNT: usize = 64;
 
 /// compact 实现的版本集。版本 0 由端点原生实现，不在这里。
@@ -111,10 +114,10 @@ impl CompactContext {
 
     fn encode_v2(&mut self, input: &[u8], gbps: Option<f64>) -> Result<Encoded, CompactError> {
         // cache 关的延迟保护：高带宽链路上 4 KiB 窗口直接发 raw，把压缩留给
-        // 32/60 KiB 块。空载荷和全同字节仍走全局的 raw/solid。
+        // 32/60 KiB 块。阈值与静态表 1 Gbps 列的边界（0.3162）对齐。
         if !input.is_empty()
             && !is_solid_byte(input)
-            && gbps.is_some_and(|gbps| gbps >= 1.0)
+            && gbps.is_some_and(|gbps| gbps >= V2_RAW_GBPS_THRESHOLD)
             && input.len() <= 8192
         {
             return Ok(Encoded {
@@ -333,6 +336,11 @@ mod tests {
             .expect("encode");
         assert_eq!(encoded.code, CODEC_RAW);
         assert_eq!(encoded.body.len(), small.len());
+
+        let encoded = context
+            .encode_with_bandwidth(&small, Some(0.4))
+            .expect("encode");
+        assert_eq!(encoded.code, CODEC_RAW);
 
         let encoded = context
             .encode_with_bandwidth(&small, Some(0.1))

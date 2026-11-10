@@ -346,6 +346,11 @@ fn decode_data_plane_payload_with_context(
     if compress == IO_COMPRESS_SOLID_BYTE && payload.len() != 1 {
         return Err(ProtocolClientError::InvalidBody(labels.body_length));
     }
+    // 0 raw / 255 solid 是全局固定的码，任何版本都直接走原生路径，
+    // 不从 context 池借 Context（热路径少一次锁）。
+    if compress == IO_COMPRESS_RAW || compress == IO_COMPRESS_SOLID_BYTE {
+        return decode_raw_or_solid(compress, payload, expected_length, labels);
+    }
     match compact_version {
         VERSION_RAW => decode_raw_or_solid(compress, payload, expected_length, labels),
         VERSION_V1 | VERSION_V2 | VERSION_V3 => context
@@ -371,6 +376,11 @@ fn decode_data_plane_payload_for_version(
     let expected_length = expected_length as usize;
     if compress == IO_COMPRESS_SOLID_BYTE && payload.len() != 1 {
         return Err(ProtocolClientError::InvalidBody(labels.body_length));
+    }
+    // 0 raw / 255 solid 是全局固定的码，任何版本都直接走原生路径，
+    // 不从 context 池借 Context（热路径少一次锁）。
+    if compress == IO_COMPRESS_RAW || compress == IO_COMPRESS_SOLID_BYTE {
+        return decode_raw_or_solid(compress, payload, expected_length, labels);
     }
     match compact_version {
         VERSION_RAW => decode_raw_or_solid(compress, payload, expected_length, labels),
