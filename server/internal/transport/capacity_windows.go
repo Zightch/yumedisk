@@ -14,11 +14,12 @@ const sioTCPInfo = 0xD8000027
 
 const (
 	tcpInfoV0Size      = 88
-	tcpInfoRttUsOffset = 20
-	tcpInfoCwndOffset  = 32
+	tcpInfoBytesOutOff = 48
 )
 
-func capacityGbpsFromTCP(conn *net.TCPConn) (float64, bool) {
+// deliveredBytesFromTCP 返回该连接累计发送的字节数（TCP_INFO_v0.BytesOut）。
+// 250 ms 差分得到发送方向的已交付速率；背压时发送速率≈瓶颈速率。
+func deliveredBytesFromTCP(conn *net.TCPConn) (uint64, bool) {
 	raw, err := conn.SyscallConn()
 	if err != nil {
 		return 0, false
@@ -42,10 +43,8 @@ func capacityGbpsFromTCP(conn *net.TCPConn) (float64, bool) {
 	}); err != nil {
 		return 0, false
 	}
-	if ioctlErr != nil || returned < tcpInfoCwndOffset+4 {
+	if ioctlErr != nil || returned < tcpInfoBytesOutOff+8 {
 		return 0, false
 	}
-	rttUs := *(*uint32)(unsafe.Pointer(&buffer[tcpInfoRttUsOffset]))
-	cwnd := *(*uint32)(unsafe.Pointer(&buffer[tcpInfoCwndOffset]))
-	return capacityFromCwndRtt(uint64(cwnd), rttUs)
+	return *(*uint64)(unsafe.Pointer(&buffer[tcpInfoBytesOutOff])), true
 }

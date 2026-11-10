@@ -35,35 +35,37 @@ func TestBandwidthEstimatorIgnoresSmallFrames(t *testing.T) {
 	}
 }
 
-func TestCapacityEstimatorConverges(t *testing.T) {
-	var estimator capacityEstimator
+func TestDeliveredEstimatorKeepsWindowMax(t *testing.T) {
+	var estimator deliveredEstimator
 	if estimator.estimate() != 0 {
-		t.Fatal("empty capacity estimator should report unknown")
+		t.Fatal("empty delivered estimator should report unknown")
 	}
-	for i := 0; i < 40; i++ {
-		estimator.observe(2.0)
+	estimator.observe(2.0)
+	if got := estimator.estimate(); got != 2.0 {
+		t.Fatalf("window max = %.4f, want 2", got)
 	}
-	if got := estimator.estimate(); math.Abs(got-2.0) > 0.02 {
-		t.Fatalf("capacity estimate = %.4f, want ~2", got)
+	for i := 0; i < deliveredWindowSlots-1; i++ {
+		estimator.observe(0)
 	}
-	for i := 0; i < 60; i++ {
-		estimator.observe(0.2)
+	if got := estimator.estimate(); got != 2.0 {
+		t.Fatalf("high sample should still be inside the window, got %.4f", got)
 	}
-	if got := estimator.estimate(); math.Abs(got-0.2) > 0.05 {
-		t.Fatalf("capacity estimate = %.4f, want ~0.2", got)
+	estimator.observe(0)
+	if got := estimator.estimate(); got != 0 {
+		t.Fatalf("high sample should have slid out, got %.4f", got)
 	}
 }
 
-func TestSelectionGbpsPrefersCapacity(t *testing.T) {
-	wireCapacity.reset()
-	defer wireCapacity.reset()
-	ObserveCapacityGbps(5.0)
-	if got := SelectionGbps(); math.Abs(got-5.0) > 0.001 {
-		t.Fatalf("SelectionGbps = %.4f, want 5", got)
+func TestSelectionGbpsUsesDeliveredRateOnly(t *testing.T) {
+	wireDelivered.reset()
+	defer wireDelivered.reset()
+	// busy-time 有样本也不应参与选列。
+	ObserveWriteBandwidth(16*1024, 131072*time.Nanosecond)
+	if got := SelectionGbps(); got != 0 {
+		t.Fatalf("SelectionGbps = %.4f, want 0 before any delivered sample", got)
 	}
-	wireCapacity.reset()
-	// 没有容量样本时退回 busy-time；这里只验证不返回容量值。
-	if got := SelectionGbps(); got == 5.0 {
-		t.Fatalf("SelectionGbps should not keep the stale capacity value")
+	ObserveDeliveredGbps(3.0)
+	if got := SelectionGbps(); got != 3.0 {
+		t.Fatalf("SelectionGbps = %.4f, want 3", got)
 	}
 }

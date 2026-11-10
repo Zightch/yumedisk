@@ -61,62 +61,65 @@ func EstimatedGbps() float64 {
 	return wireBandwidth.estimate()
 }
 
-// capacityEstimator 是发送端的路径容量估计：由 transport 定期读 TCP 的
-// cwnd/RTT，按 8·cwnd/RTT 折算成 Gbps。它不依赖当前队列深度，适合判断
-// “链路本身有多快”；busy-time 则会被排队/背压拖低。
-type capacityEstimator struct {
-	gbpsBits atomic.Uint64
-	samples  atomic.Uint32
+// deliveredEstimator 是发送端“已交付字节速率”的滑动窗口最大值。
+// 采样器每 100 ms 喂一次；0 表示这一拍没有新增已确认字节。
+//
+// 用交付速率而不是 cwnd/RTT：cwnd 会被队列膨胀撑大，也会在 app-limited
+// 时停在小值；交付速率是实际穿过了瓶颈的速率，对 bufferbloat 稳健。
+// 窗口取 20 秒（200 个 100 ms 槽），让顺序阶段的速率能覆盖随后的随机阶段；
+// 100 ms 的采样粒度能抓住 0.25 s 级的顺序读突发。
+const deliveredWindowSlots = 200
+
+type deliveredEstimator struct {
+	slots   [deliveredWindowSlots]atomic.Uint64
+	next    int
+	maxBits atomic.Uint64
 }
 
-var wireCapacity capacityEstimator
+var wireDelivered deliveredEstimator
 
-func (e *capacityEstimator) observe(gbps float64) {
-	if gbps <= 0 || math.IsNaN(gbps) || math.IsInf(gbps, 0) {
-		return
+func (e *deliveredEstimator) observe(gbps float64) {
+	if gbps < 0 || math.IsNaN(gbps) || math.IsInf(gbps, 0) {
+		gbps = 0
 	}
-	gbps = math.Max(0.001, math.Min(100, gbps))
-	if e.samples.Load() == 0 {
-		e.gbpsBits.Store(math.Float64bits(gbps))
-	} else {
-		for {
-			old := e.gbpsBits.Load()
-			next := 0.8*math.Float64frombits(old) + 0.2*gbps
-			if e.gbpsBits.CompareAndSwap(old, math.Float64bits(next)) {
-				break
-			}
+	gbps = math.Min(gbps, 100)
+	e.slots[e.next].Store(math.Float64bits(gbps))
+	e.next = (e.next + 1) % deliveredWindowSlots
+	best := 0.0
+	for index := range e.slots {
+		value := math.Float64frombits(e.slots[index].Load())
+		if value > best {
+			best = value
 		}
 	}
-	e.samples.Add(1)
+	e.maxBits.Store(math.Float64bits(best))
 }
 
-func (e *capacityEstimator) estimate() float64 {
-	if e.samples.Load() == 0 {
-		return 0
+func (e *deliveredEstimator) estimate() float64 {
+	return math.Float64frombits(e.maxBits.Load())
+}
+
+func (e *deliveredEstimator) reset() {
+	for index := range e.slots {
+		e.slots[index].Store(0)
 	}
-	return math.Float64frombits(e.gbpsBits.Load())
+	e.next = 0
+	e.maxBits.Store(0)
 }
 
-func (e *capacityEstimator) reset() {
-	e.gbpsBits.Store(0)
-	e.samples.Store(0)
+// ObserveDeliveredGbps 记录一次“已交付速率”采样（Gbps）；0 表示这一拍
+// 没有新增字节，用来让窗口自然老化。
+func ObserveDeliveredGbps(gbps float64) {
+	wireDelivered.observe(gbps)
 }
 
-// ObserveCapacityGbps 记录一次 cwnd/RTT 容量采样（Gbps）。
-func ObserveCapacityGbps(gbps float64) {
-	wireCapacity.observe(gbps)
+// DeliveredGbps 返回窗口内的已交付速率最大值；0 表示还没有样本。
+func DeliveredGbps() float64 {
+	return wireDelivered.estimate()
 }
 
-// CapacityGbps 返回当前容量估计；0 表示还没有有效样本。
-func CapacityGbps() float64 {
-	return wireCapacity.estimate()
-}
-
-// SelectionGbps 是压缩选列用的带宽：优先容量估计，没有容量样本时退回
-// busy-time 估计；两者都没有时返回 0，静态表走最小最大兜底列。
+// SelectionGbps 是压缩选列用的唯一链路信号：窗口化已交付速率。
+// 没有样本时返回 0，静态表走最小最大兜底列。
 func SelectionGbps() float64 {
-	if capacity := CapacityGbps(); capacity > 0 {
-		return capacity
-	}
-	return EstimatedGbps()
+	return DeliveredGbps()
 }

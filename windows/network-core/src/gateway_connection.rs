@@ -324,17 +324,14 @@ impl GatewayConnection {
             .expect("disconnect_observer poisoned") = observer;
     }
 
-    /// 当前连接的带宽估计（Gbps）。优先用 cwnd/RTT 容量估计，没有容量样本
-    /// 时退回 busy-time 吞吐；都没有返回 None。
+    /// 当前连接的链路信号（Gbps）：窗口化已交付速率。它是选列的唯一来源，
+    /// 没有样本时返回 None，静态表走最小最大兜底列。
     pub(crate) fn bandwidth_gbps(&self) -> Option<f64> {
         let snapshot = self.transport.try_diagnostic_snapshot()?;
-        if snapshot.capacity_kbps > 0 {
-            return Some(snapshot.capacity_kbps as f64 / 1_000_000.0);
-        }
-        if snapshot.bandwidth_kbps == 0 {
+        if snapshot.capacity_kbps == 0 {
             return None;
         }
-        Some(snapshot.bandwidth_kbps as f64 / 1_000_000.0)
+        Some(snapshot.capacity_kbps as f64 / 1_000_000.0)
     }
 
     pub fn try_diagnostic_snapshot(&self) -> GatewayConnectionDiagnosticSnapshot {
