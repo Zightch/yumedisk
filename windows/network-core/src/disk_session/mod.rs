@@ -43,42 +43,69 @@ pub struct DiskSession {
     pub(super) io_gate: Arc<IoGate>,
 }
 
-/// 数据面闸门：重协商期间暂停新的读写请求，Resume 后放行。
+/// 数据面闸门：重协商期间暂停新的读写请求，并把已经进入编码段的请求排空。
 #[derive(Debug)]
 pub(super) struct IoGate {
-    paused: Mutex<bool>,
+    state: Mutex<IoGateState>,
     changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct IoGateState {
+    paused: bool,
+    active: usize,
 }
 
 impl IoGate {
     pub(super) fn new() -> Self {
         Self {
-            paused: Mutex::new(false),
+            state: Mutex::new(IoGateState::default()),
             changed: Condvar::new(),
         }
     }
 
+    /// 进入编码段；暂停期间阻塞，暂停时等待 active 归零。
+    pub(super) fn enter(&self) -> Result<IoGateGuard<'_>, crate::error::NetworkClientError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::error::NetworkClientError::SessionUnavailable)?;
+        while state.paused {
+            state = self
+                .changed
+                .wait(state)
+                .map_err(|_| crate::error::NetworkClientError::SessionUnavailable)?;
+        }
+        state.active += 1;
+        Ok(IoGateGuard { gate: self })
+    }
+
     pub(super) fn pause(&self) {
-        *self.paused.lock().expect("io gate poisoned") = true;
+        let mut state = self.state.lock().expect("io gate poisoned");
+        state.paused = true;
+        while state.active > 0 {
+            state = self.changed.wait(state).expect("io gate poisoned");
+        }
     }
 
     pub(super) fn resume(&self) {
-        *self.paused.lock().expect("io gate poisoned") = false;
+        let mut state = self.state.lock().expect("io gate poisoned");
+        state.paused = false;
         self.changed.notify_all();
     }
+}
 
-    pub(super) fn wait_until_resumed(&self) -> Result<(), crate::error::NetworkClientError> {
-        let mut paused = self
-            .paused
-            .lock()
-            .map_err(|_| crate::error::NetworkClientError::SessionUnavailable)?;
-        while *paused {
-            paused = self
-                .changed
-                .wait(paused)
-                .map_err(|_| crate::error::NetworkClientError::SessionUnavailable)?;
-        }
-        Ok(())
+pub(super) struct IoGateGuard<'a> {
+    gate: &'a IoGate,
+}
+
+impl Drop for IoGateGuard<'_> {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.gate.state.lock() else {
+            return;
+        };
+        state.active = state.active.saturating_sub(1);
+        self.gate.changed.notify_all();
     }
 }
 

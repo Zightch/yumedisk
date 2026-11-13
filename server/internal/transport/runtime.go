@@ -71,6 +71,8 @@ type Runtime struct {
 
 	versionMu         sync.RWMutex
 	versionForSession func(uint64) uint16
+
+	idleRequests chan sessionIdleRequest
 }
 
 type sessionCloseState struct {
@@ -103,6 +105,7 @@ func NewRuntimeWithProfile(
 		metrics:       &runtimeMetrics{},
 		done:          make(chan struct{}),
 		closeBarriers: make(map[uint64]*sessionCloseState),
+		idleRequests:  make(chan sessionIdleRequest),
 	}
 	// 只对 TCP 连接启动；非 TCP / 不支持的平台会在内部直接返回。
 	startCapacitySampler(ctx, conn)
@@ -124,7 +127,7 @@ func (r *Runtime) Run() error {
 
 	go r.runLane(heartbeats)
 	go r.runLifecycleLane(lifecycle)
-	go r.runDataScheduler(data, dataSlots, dataCompletions, dataWorkerOne, dataWorkerTwo)
+	go r.runDataScheduler(data, dataSlots, dataCompletions, dataWorkerOne, dataWorkerTwo, r.idleRequests)
 	go r.runDataWorker(dataWorkerOne, dataCompletions)
 	go r.runDataWorker(dataWorkerTwo, dataCompletions)
 
@@ -350,6 +353,11 @@ func (r *Runtime) runLifecycleLane(payloads <-chan controlFrame) {
 	}
 }
 
+type sessionIdleRequest struct {
+	sessionID uint64
+	done      chan struct{}
+}
+
 type dataTask struct {
 	frame               Frame
 	sessionID           uint64
@@ -370,10 +378,22 @@ func (r *Runtime) runDataScheduler(
 	completions <-chan *dataTask,
 	workerOne chan<- *dataTask,
 	workerTwo chan<- *dataTask,
+	idleRequests <-chan sessionIdleRequest,
 ) {
 	queues := make(map[uint64]*dataSessionQueue)
+	idleWaiters := make(map[uint64][]chan struct{})
 	workerOneBusy := false
 	workerTwoBusy := false
+	notifyIdle := func(sessionID uint64) {
+		queue := queues[sessionID]
+		if queue != nil && (len(queue.pending) > 0 || queue.activeReads > 0 || queue.activeWrite) {
+			return
+		}
+		for _, done := range idleWaiters[sessionID] {
+			close(done)
+		}
+		delete(idleWaiters, sessionID)
+	}
 	for {
 		for r.dispatchDataTask(queues, workerOne, workerTwo, &workerOneBusy, &workerTwoBusy) {
 		}
@@ -381,6 +401,12 @@ func (r *Runtime) runDataScheduler(
 		select {
 		case <-r.done:
 			return
+		case req := <-idleRequests:
+			if queue := queues[req.sessionID]; queue == nil || (len(queue.pending) == 0 && queue.activeReads == 0 && !queue.activeWrite) {
+				close(req.done)
+			} else {
+				idleWaiters[req.sessionID] = append(idleWaiters[req.sessionID], req.done)
+			}
 		case ingress := <-payloads:
 			header := ingress.frame.Header
 			queue := queues[header.SessionID]
@@ -425,7 +451,30 @@ func (r *Runtime) runDataScheduler(
 			if len(queue.pending) == 0 && queue.activeReads == 0 && !queue.activeWrite {
 				delete(queues, task.sessionID)
 			}
+			notifyIdle(task.sessionID)
 		}
+	}
+}
+
+// WaitSessionIdle waits until every admitted data task of the session has
+// enqueued its response. Pausing uses it before acknowledging, so no frame
+// encoded with the old version can appear after the renegotiation.
+func (r *Runtime) WaitSessionIdle(sessionID uint64, timeout time.Duration) bool {
+	done := make(chan struct{})
+	select {
+	case r.idleRequests <- sessionIdleRequest{sessionID: sessionID, done: done}:
+	case <-r.done:
+		return false
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	case <-r.done:
+		return false
 	}
 }
 

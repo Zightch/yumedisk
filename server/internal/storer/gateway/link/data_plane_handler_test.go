@@ -494,3 +494,71 @@ func (c *linkTestCore) DiskID() string {
 func (c *linkTestCore) SessionService() *session.Service {
 	return c.sessions
 }
+
+func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
+	t.Parallel()
+
+	data := bytes.Repeat([]byte("ABCD"), 1024)
+	body, err := proto.BuildReadResponseBodyForVersion(data, compact.VersionV1, proto.DefaultDataPlaneConfig())
+	if err != nil {
+		t.Fatalf("build compressed body: %v", err)
+	}
+	payload := make([]byte, proto.HeaderSize+len(body))
+	proto.EncodeHeader(proto.Header{
+		ProtocolVersion: proto.ProtocolVersion,
+		HeaderLen:       proto.HeaderSize,
+		OpCode:          proto.OpReadAt,
+		Flags:           proto.FlagResponse,
+		RequestID:       1,
+		SessionID:       9,
+	}, payload)
+	copy(payload[proto.HeaderSize:], body)
+
+	rewritten := rewriteResponseFrameToRaw(payload, uint32(len(data)), compact.VersionV1)
+	if rewritten == nil {
+		t.Fatal("compressed response should be rewritten")
+	}
+	if rewritten[proto.HeaderSize] != proto.CompressRaw {
+		t.Fatalf("rewritten code = %d", rewritten[proto.HeaderSize])
+	}
+	if !bytes.Equal(rewritten[proto.HeaderSize+proto.ReadResponseHeaderSize:], data) {
+		t.Fatal("rewritten payload does not match raw data")
+	}
+
+	rawBody, err := proto.BuildReadResponseBodyForVersion(data, compact.VersionRaw, proto.DefaultDataPlaneConfig())
+	if err != nil {
+		t.Fatalf("build raw body: %v", err)
+	}
+	rawPayload := make([]byte, proto.HeaderSize+len(rawBody))
+	proto.EncodeHeader(proto.Header{
+		ProtocolVersion: proto.ProtocolVersion,
+		HeaderLen:       proto.HeaderSize,
+		OpCode:          proto.OpReadAt,
+		Flags:           proto.FlagResponse,
+		RequestID:       2,
+		SessionID:       9,
+	}, rawPayload)
+	copy(rawPayload[proto.HeaderSize:], rawBody)
+	if rewriteResponseFrameToRaw(rawPayload, uint32(len(data)), compact.VersionRaw) != nil {
+		t.Fatal("raw response should stay unchanged")
+	}
+
+	solid := bytes.Repeat([]byte{7}, 4096)
+	solidBody, err := proto.BuildReadResponseBodyForVersion(solid, compact.VersionV1, proto.DefaultDataPlaneConfig())
+	if err != nil {
+		t.Fatalf("build solid body: %v", err)
+	}
+	solidPayload := make([]byte, proto.HeaderSize+len(solidBody))
+	proto.EncodeHeader(proto.Header{
+		ProtocolVersion: proto.ProtocolVersion,
+		HeaderLen:       proto.HeaderSize,
+		OpCode:          proto.OpReadAt,
+		Flags:           proto.FlagResponse,
+		RequestID:       3,
+		SessionID:       9,
+	}, solidPayload)
+	copy(solidPayload[proto.HeaderSize:], solidBody)
+	if rewriteResponseFrameToRaw(solidPayload, uint32(len(solid)), compact.VersionV1) != nil {
+		t.Fatal("solid response should stay unchanged")
+	}
+}

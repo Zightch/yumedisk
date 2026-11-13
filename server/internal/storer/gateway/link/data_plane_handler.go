@@ -3,12 +3,15 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	storegateway "yumedisk/server/internal/storer/gateway"
 	"yumedisk/server/internal/transport"
 )
+
+const pauseDrainTimeout = 4 * time.Second
 
 type dataPlaneHandler struct {
 	connectionID uint64
@@ -171,6 +174,9 @@ func (h *dataPlaneHandler) handleSessionPause(header proto.Header) ([]byte, erro
 	}
 	if h.runtime != nil {
 		h.runtime.SetSessionPaused(header.SessionID, true)
+		if !h.runtime.WaitSessionIdle(header.SessionID, pauseDrainTimeout) {
+			return nil, fmt.Errorf("storer session %d pause drain timeout", header.SessionID)
+		}
 	}
 	return proto.BuildSuccessResponse(header, nil), nil
 }

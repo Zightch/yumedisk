@@ -40,9 +40,9 @@ impl DiskSession {
         }
 
         loop {
-            self.io_gate.wait_until_resumed()?;
             let binding = self.current_binding()?;
             let request_id = binding.connection.allocate_request_id();
+            let guard = self.io_gate.enter()?;
             let payload = ReadAtRequest {
                 session_id: binding.session_id,
                 offset,
@@ -52,7 +52,13 @@ impl DiskSession {
             .encode_request(request_id)
             .map_err(NetworkClientError::Protocol)?;
 
-            let response_payload = match binding.connection.send_request_and_wait(payload) {
+            let pending = match binding.connection.send_request(payload) {
+                Ok(pending) => pending,
+                Err(error) if self.should_retry_after_disconnect(&binding, &error) => continue,
+                Err(error) => return Err(error),
+            };
+            drop(guard);
+            let response_payload = match pending.recv() {
                 Ok(response) => response,
                 Err(error) if self.should_retry_after_disconnect(&binding, &error) => continue,
                 Err(error) => return Err(error),
@@ -118,9 +124,9 @@ impl DiskSession {
         }
 
         loop {
-            self.io_gate.wait_until_resumed()?;
             let binding = self.current_binding()?;
             let request_id = binding.connection.allocate_request_id();
+            let guard = self.io_gate.enter()?;
             let compact_version = binding
                 .connection
                 .session_compact_version(binding.session_id)
@@ -150,7 +156,13 @@ impl DiskSession {
             }
             .map_err(NetworkClientError::Protocol)?;
 
-            let response_payload = match binding.connection.send_request_and_wait(payload) {
+            let pending = match binding.connection.send_request(payload) {
+                Ok(pending) => pending,
+                Err(error) if self.should_retry_after_disconnect(&binding, &error) => continue,
+                Err(error) => return Err(error),
+            };
+            drop(guard);
+            let response_payload = match pending.recv() {
                 Ok(response) => response,
                 Err(error) if self.should_retry_after_disconnect(&binding, &error) => continue,
                 Err(error) => return Err(error),
