@@ -69,7 +69,7 @@ client                          server
 [Working(v3)]
   客户端先停数据面生产者和 cache writeback
   SessionPause ───────────────▶
-               ◀──────────────  PauseAck（服务端已排空旧版本请求）
+               ◀──────────────  PauseAck（已进入 Paused，停住 normal 队列）
   [Paused]
   CompactRenegotiate {0}      ▶
                ◀──────────────  selected=0
@@ -98,14 +98,15 @@ client                          server
    切换 context 之前。
 4. **服务端镜像**：PauseAck 也走 urgent 车道；同意暂停后服务端同样停住该会话的
    normal 响应队列，不再发送数据面响应。若随后 Renegotiate 换了版本，服务端把
-   队列里的压缩响应也解码回 raw（255 不变）。注意读响应 body 只有
-   `code + payload`，解码需要原始长度：队列项必须带上该请求的 `raw_len`
-   （或保留明文），否则无法回 raw。
-5. **已发送、未响应的帧**：服务端按旧版本处理，响应正常返回；客户端在收到
-   `PauseAck` 之前收完这些响应。服务端在 `PauseAck` 之后不再发该会话的
-   数据面响应。
-6. **PauseAck 的含义**：服务端已停住该会话的 normal 队列，且 Pause 之前收到的
-   数据面请求已排空；会话已进入 Paused。客户端收到后才发 Renegotiate。
+   队列里的读响应从旧编码解成明文，再用**新版本重新编码**（不是回 raw；
+   本来就是 0/255 的响应保持 raw/solid）。注意读响应 body 只有
+   `code + payload`，解码需要原始长度：队列项必须带上该请求的 `raw_len`。
+5. **已发送、未响应的请求**：数据面等待本来就没有超时，Pause 期间就让它们挂着；
+   服务端可以继续处理，但响应留在队列里不发。Resume 之后这些响应正常发回，
+   若中间重协商过，就是新版本编码的响应；写请求的响应只是状态帧，不涉及版本。
+6. **PauseAck 的含义**：服务端已进入 Paused 并停住该会话的 normal 队列；
+   不要求把在途请求的响应发完（它们挂到 Resume 后）。客户端收到 PauseAck
+   后才发 Renegotiate。
 7. **Renegotiate 的原子性**：服务端在回响应之前把会话版本切到 `selected`；
    客户端收到响应后重建 compact context 池；两边都不存在旧版本的在途帧。
 8. **Resume**：服务端处理 Resume 时切回 Working；客户端必须等到 `ResumeAck`
@@ -119,7 +120,7 @@ client                          server
 - **网关**：只做控制帧透传，不解释版本；会话版本仍由 storer 会话记录持有。
 - **storer**：会话版本改成可原子更新；数据面 handler 检查会话状态；控制帧
   处理 Pause/Resume/Renegotiate；context 池按版本取；重协商时把 normal 队列里
-  的压缩响应解码回 raw。
+  的读响应解码成明文并用新版本重新编码。
 - **传输 writer**：按 session id 的暂停闸门；队列项带 `raw_len`（服务端回 raw
   用）；urgent 车道承载 Pause/Ack/Resume/Renegotiate。
 - **协议**：op code 和协议版本；`SessionOpen` 去掉版本字段。
@@ -129,9 +130,11 @@ client                          server
 ## 6. 错误、超时与边界
 
 - Paused 不设时长上限：心跳正常就表示会话正常，与暂停状态无关。
-- `PauseAck` 超时（例如 5 s）视为**协议错误**，关闭会话/连接；服务端必须明确
-  同意暂停，不提供“不同意”响应。
-- `ResumeAck` 同样必须等待；Resume 超时也是协议错误。
+- `PauseAck` / `ResumeAck` 用控制请求超时（当前 `CONTROL_REQUEST_TIMEOUT` = 5 s）；
+  超时视为**协议错误**，关闭会话/连接。服务端必须明确同意暂停，不提供
+  “不同意”响应。
+- 数据面在途请求没有超时（现有 `send_request_and_wait` 本来就无超时），
+  Pause 期间挂起，Resume 后继续。
 - 重协商无 `>0` 交集：`selected=0`，保持 Paused；客户端可 Resume 到 v0。
 - 重协商请求格式错误：`BadBody`，保持 Paused。
 - 重复 Pause / 重复 Resume：按状态表判违规（Paused 不允许 Pause，Working
@@ -141,11 +144,11 @@ client                          server
 
 ## 7. 待讨论
 
-1. **初始 Paused 的代价**：每个新会话多一次 Renegotiate+Resume 往返（约 1 RTT）。
-   是否允许在 open 请求里带一个“初始期望版本”的 hint（不是协商，只是避免
-   额外 RTT）？还是接受这个成本换清晰的状态机？
-2. **PauseAck / ResumeAck 超时值**：默认 5 s 是否合适，还是跟随心跳周期。
-3. **闸门的作用域**：当前客户端是一连接一会话；如果未来一连接多会话，闸门
+1. **闸门的作用域**：当前客户端是一连接一会话；如果未来一连接多会话，闸门
    必须按 session id 过滤，不能阻塞其他会话。
-4. **服务端排队响应的 raw_len**：解码回 raw 需要原始长度，队列项要加这个字段
-   （或保留明文）；这是实现细节，确认放在传输层队列而不是数据面缓存。
+2. **服务端排队响应的 raw_len**：重新编码需要原始长度，队列项要加这个字段
+   （或保留明文）；确认放在传输层队列而不是数据面缓存。
+3. **重协商时重新编码队列响应的 CPU 成本**：只在改压缩时发生，队列长度有界，
+   预期可接受；如果要完全避免，需要改成“响应在真正写出发送时才编码”，那是
+   更大的传输层改动。
+4. **初始 open**：已决定不带任何压缩信息；初始协商走独立帧，接受多一个 RTT。
