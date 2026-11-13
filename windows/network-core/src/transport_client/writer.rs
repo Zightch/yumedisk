@@ -9,6 +9,20 @@ use crate::diagnostics::monotonic_micros;
 
 use super::*;
 
+fn payload_session_id(payload: &[u8]) -> u64 {
+    if payload.len() < crate::protocol_client::HEADER_SIZE {
+        return 0;
+    }
+    u64::from_be_bytes(payload[16..24].try_into().expect("session id bytes"))
+}
+
+fn unpaused_normal_index(state: &WriterQueueState) -> Option<usize> {
+    state
+        .normal
+        .iter()
+        .position(|frame| !state.paused_sessions.contains(&frame.session_id))
+}
+
 impl WriterQueues {
     pub(super) fn new(wake: Arc<Waker>) -> Self {
         Self {
@@ -35,6 +49,57 @@ impl WriterQueues {
         self.enqueue_until(priority, payload, None, None)
     }
 
+    pub(super) fn enqueue_data(
+        &self,
+        payload: Vec<u8>,
+        raw_len: u32,
+        version: u16,
+    ) -> Result<(), TransportError> {
+        let session_id = payload_session_id(&payload);
+        self.enqueue_until_with_meta(
+            QueuePriority::Normal,
+            payload,
+            session_id,
+            raw_len,
+            version,
+            None,
+            None,
+        )
+    }
+
+    pub(super) fn set_session_paused(&self, session_id: u64, paused: bool) {
+        let mut state = self.state.lock().expect("writer queue poisoned");
+        if paused {
+            state.paused_sessions.insert(session_id);
+        } else {
+            state.paused_sessions.remove(&session_id);
+        }
+        self.ready.notify_all();
+    }
+
+    pub(super) fn rewrite_session_normal_frames(&self, session_id: u64) -> usize {
+        let mut state = self.state.lock().expect("writer queue poisoned");
+        let mut rewritten = 0;
+        for frame in state.normal.iter_mut() {
+            if frame.session_id != session_id || frame.raw_len == 0 {
+                continue;
+            }
+            if let Some(payload) = crate::protocol_client::rewrite_write_request_to_raw(
+                &frame.payload,
+                frame.raw_len,
+                frame.version,
+            ) {
+                frame.payload = payload;
+                frame.version = 0;
+                rewritten += 1;
+            }
+        }
+        if rewritten > 0 {
+            self.ready.notify_all();
+        }
+        rewritten
+    }
+
     pub(super) fn enqueue_with_timeout(
         &self,
         priority: QueuePriority,
@@ -48,6 +113,20 @@ impl WriterQueues {
         &self,
         priority: QueuePriority,
         payload: Vec<u8>,
+        deadline: Option<Instant>,
+        completion: Option<Sender<()>>,
+    ) -> Result<(), TransportError> {
+        self.enqueue_until_with_meta(priority, payload, 0, 0, 0, deadline, completion)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enqueue_until_with_meta(
+        &self,
+        priority: QueuePriority,
+        payload: Vec<u8>,
+        session_id: u64,
+        raw_len: u32,
+        version: u16,
         deadline: Option<Instant>,
         completion: Option<Sender<()>>,
     ) -> Result<(), TransportError> {
@@ -72,6 +151,9 @@ impl WriterQueues {
                     payload,
                     enqueued_micros: monotonic_micros(),
                     completion,
+                    session_id,
+                    raw_len,
+                    version,
                 };
                 match priority {
                     QueuePriority::Heartbeat => state.heartbeat.push_back(frame),
@@ -116,7 +198,8 @@ impl WriterQueues {
                 self.ready.notify_all();
                 return Some(payload.payload);
             }
-            if let Some(payload) = state.normal.pop_front() {
+            if let Some(index) = unpaused_normal_index(&state) {
+                let payload = state.normal.remove(index).expect("normal frame index");
                 self.ready.notify_all();
                 return Some(payload.payload);
             }
@@ -140,10 +223,12 @@ impl WriterQueues {
                     .map(|frame| (frame, QueuePriority::Urgent))
             })
             .or_else(|| {
-                state
-                    .normal
-                    .pop_front()
-                    .map(|frame| (frame, QueuePriority::Normal))
+                unpaused_normal_index(&state).map(|index| {
+                    (
+                        state.normal.remove(index).expect("normal frame index"),
+                        QueuePriority::Normal,
+                    )
+                })
             });
         if frame.is_some() {
             self.ready.notify_all();

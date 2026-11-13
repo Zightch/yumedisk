@@ -9,10 +9,13 @@ mod tests;
 
 pub use self::auth::{AuthFinishRequest, AuthFinishResponse, AuthStartRequest, AuthStartResponse};
 pub use self::error::ProtocolClientError;
+pub(crate) use self::io::rewrite_write_request_to_raw;
 pub use self::io::{ReadAtRequest, ReadAtResponse, WriteAtRequest};
 pub use self::session::{
-    ConnHeartbeatRequest, ConnHeartbeatResponse, SessionCloseNotice, SessionDataChangedNotice,
-    SessionDescribeRequest, SessionDescribeResponse, SessionOpenRequest, SessionOpenResponse,
+    CompactRenegotiateRequest, CompactRenegotiateResponse, ConnHeartbeatRequest,
+    ConnHeartbeatResponse, SessionCloseNotice, SessionDataChangedNotice, SessionDescribeRequest,
+    SessionDescribeResponse, SessionOpenRequest, SessionOpenResponse, SessionPauseRequest,
+    SessionPauseResponse, SessionResumeRequest, SessionResumeResponse,
 };
 #[allow(unused_imports)]
 pub use self::wire::{

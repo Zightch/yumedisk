@@ -1,21 +1,50 @@
 use super::error::ProtocolClientError;
 use super::wire::{
-    BACKEND_ID_BYTES, ClientOperationCode, FLAG_NOTICE, HEADER_LEN, HEADER_SIZE,
-    MAX_COMPACT_VERSIONS, PROTOCOL_VERSION, ProtocolHeader, ProtocolStatusCode,
-    SESSION_CLOSE_NOTICE_BYTES, SESSION_DESCRIBE_RESPONSE_BYTES, SESSION_FLAG_READ_ONLY,
-    SESSION_OPEN_REQUEST_HEADER_BYTES, SESSION_OPEN_RESPONSE_HEADER_BYTES,
-    SESSION_OPEN_WARNING_NO_COMMON, SESSION_OPEN_WARNING_NONE, decode_success_response,
-    parse_header, validate_non_zero_session_id,
+    BACKEND_ID_BYTES, COMPACT_RENEGOTIATE_RESPONSE_HEADER_BYTES, ClientOperationCode, FLAG_NOTICE,
+    HEADER_LEN, HEADER_SIZE, MAX_COMPACT_VERSIONS, PROTOCOL_VERSION, ProtocolHeader,
+    ProtocolStatusCode, SESSION_CLOSE_NOTICE_BYTES, SESSION_DESCRIBE_RESPONSE_BYTES,
+    SESSION_FLAG_READ_ONLY, SESSION_OPEN_WARNING_NO_COMMON, SESSION_OPEN_WARNING_NONE,
+    decode_success_response, parse_header, validate_non_zero_session_id,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOpenRequest {
     pub auth_id: u64,
-    pub compact_versions: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOpenResponse {
+    pub session_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPauseRequest {
+    pub session_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPauseResponse {
+    pub session_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionResumeRequest {
+    pub session_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionResumeResponse {
+    pub session_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactRenegotiateRequest {
+    pub session_id: u64,
+    pub compact_versions: Vec<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactRenegotiateResponse {
     pub session_id: u64,
     pub selected_compact_version: u16,
     pub server_compact_versions: Vec<u16>,
@@ -57,20 +86,9 @@ impl SessionOpenRequest {
         if self.auth_id == 0 {
             return Err(ProtocolClientError::InvalidBody("auth_id"));
         }
-        if !compact::validate_versions(&self.compact_versions) {
-            return Err(ProtocolClientError::InvalidBody("compact_versions"));
-        }
-
-        let mut body =
-            Vec::with_capacity(SESSION_OPEN_REQUEST_HEADER_BYTES + self.compact_versions.len() * 2);
-        body.extend_from_slice(&self.auth_id.to_be_bytes());
-        body.push(self.compact_versions.len() as u8);
-        for version in &self.compact_versions {
-            body.extend_from_slice(&version.to_be_bytes());
-        }
         Ok(
             ProtocolHeader::new_request(ClientOperationCode::SessionOpen, request_id, 0)?
-                .encode(&body),
+                .encode(&self.auth_id.to_be_bytes()),
         )
     }
 }
@@ -92,9 +110,122 @@ impl SessionOpenResponse {
                 actual: 0,
             });
         }
-        if body.len() < SESSION_OPEN_RESPONSE_HEADER_BYTES {
+        if !body.is_empty() {
             return Err(ProtocolClientError::InvalidBody(
                 "session_open_response_body",
+            ));
+        }
+        Ok(Self {
+            session_id: header.session_id,
+        })
+    }
+}
+
+impl SessionPauseRequest {
+    pub fn encode_request(&self, request_id: u64) -> Result<Vec<u8>, ProtocolClientError> {
+        validate_non_zero_session_id(self.session_id)?;
+        Ok(ProtocolHeader::new_request(
+            ClientOperationCode::SessionPause,
+            request_id,
+            self.session_id,
+        )?
+        .encode(&[]))
+    }
+}
+
+impl SessionPauseResponse {
+    pub fn decode_response(
+        payload: &[u8],
+        expected_request_id: u64,
+        expected_session_id: u64,
+    ) -> Result<Self, ProtocolClientError> {
+        let (_, body) = decode_success_response(
+            payload,
+            ClientOperationCode::SessionPause,
+            expected_request_id,
+            Some(expected_session_id),
+        )?;
+        if !body.is_empty() {
+            return Err(ProtocolClientError::InvalidBody(
+                "session_pause_response_body",
+            ));
+        }
+        Ok(Self {
+            session_id: expected_session_id,
+        })
+    }
+}
+
+impl SessionResumeRequest {
+    pub fn encode_request(&self, request_id: u64) -> Result<Vec<u8>, ProtocolClientError> {
+        validate_non_zero_session_id(self.session_id)?;
+        Ok(ProtocolHeader::new_request(
+            ClientOperationCode::SessionResume,
+            request_id,
+            self.session_id,
+        )?
+        .encode(&[]))
+    }
+}
+
+impl SessionResumeResponse {
+    pub fn decode_response(
+        payload: &[u8],
+        expected_request_id: u64,
+        expected_session_id: u64,
+    ) -> Result<Self, ProtocolClientError> {
+        let (_, body) = decode_success_response(
+            payload,
+            ClientOperationCode::SessionResume,
+            expected_request_id,
+            Some(expected_session_id),
+        )?;
+        if !body.is_empty() {
+            return Err(ProtocolClientError::InvalidBody(
+                "session_resume_response_body",
+            ));
+        }
+        Ok(Self {
+            session_id: expected_session_id,
+        })
+    }
+}
+
+impl CompactRenegotiateRequest {
+    pub fn encode_request(&self, request_id: u64) -> Result<Vec<u8>, ProtocolClientError> {
+        validate_non_zero_session_id(self.session_id)?;
+        if !compact::validate_versions(&self.compact_versions) {
+            return Err(ProtocolClientError::InvalidBody("compact_versions"));
+        }
+        let mut body = Vec::with_capacity(1 + self.compact_versions.len() * 2);
+        body.push(self.compact_versions.len() as u8);
+        for version in &self.compact_versions {
+            body.extend_from_slice(&version.to_be_bytes());
+        }
+        Ok(ProtocolHeader::new_request(
+            ClientOperationCode::CompactRenegotiate,
+            request_id,
+            self.session_id,
+        )?
+        .encode(&body))
+    }
+}
+
+impl CompactRenegotiateResponse {
+    pub fn decode_response(
+        payload: &[u8],
+        expected_request_id: u64,
+        expected_session_id: u64,
+    ) -> Result<Self, ProtocolClientError> {
+        let (_, body) = decode_success_response(
+            payload,
+            ClientOperationCode::CompactRenegotiate,
+            expected_request_id,
+            Some(expected_session_id),
+        )?;
+        if body.len() < COMPACT_RENEGOTIATE_RESPONSE_HEADER_BYTES {
+            return Err(ProtocolClientError::InvalidBody(
+                "compact_renegotiate_response_body",
             ));
         }
         let selected_compact_version = u16::from_be_bytes([body[0], body[1]]);
@@ -103,15 +234,15 @@ impl SessionOpenResponse {
         if count == 0
             || count > MAX_COMPACT_VERSIONS
             || (warning != SESSION_OPEN_WARNING_NONE && warning != SESSION_OPEN_WARNING_NO_COMMON)
-            || body.len() != SESSION_OPEN_RESPONSE_HEADER_BYTES + count * 2
+            || body.len() != COMPACT_RENEGOTIATE_RESPONSE_HEADER_BYTES + count * 2
         {
             return Err(ProtocolClientError::InvalidBody(
-                "session_open_response_body",
+                "compact_renegotiate_response_body",
             ));
         }
         let mut server_compact_versions = Vec::with_capacity(count);
         for index in 0..count {
-            let offset = SESSION_OPEN_RESPONSE_HEADER_BYTES + index * 2;
+            let offset = COMPACT_RENEGOTIATE_RESPONSE_HEADER_BYTES + index * 2;
             server_compact_versions.push(u16::from_be_bytes([body[offset], body[offset + 1]]));
         }
         if !compact::validate_versions(&server_compact_versions) {
@@ -125,9 +256,8 @@ impl SessionOpenResponse {
         if warning == SESSION_OPEN_WARNING_NO_COMMON && selected_compact_version != 0 {
             return Err(ProtocolClientError::InvalidBody("session_open_warning"));
         }
-
         Ok(Self {
-            session_id: header.session_id,
+            session_id: expected_session_id,
             selected_compact_version,
             server_compact_versions,
             warning,

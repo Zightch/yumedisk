@@ -3,10 +3,18 @@ use std::sync::Arc;
 use super::connection_authenticator::AuthGrant;
 use super::error::NetworkClientError;
 use super::gateway_connection::GatewayConnection;
+use super::protocol_client::CompactRenegotiateRequest;
+use super::protocol_client::CompactRenegotiateResponse;
 use super::protocol_client::ProtocolClientError;
 use super::protocol_client::ProtocolStatusCode;
+use super::protocol_client::SESSION_CLOSE_REASON_NORMAL_CLOSE;
+use super::protocol_client::SessionCloseNotice;
 use super::protocol_client::SessionOpenRequest;
 use super::protocol_client::SessionOpenResponse;
+use super::protocol_client::SessionPauseRequest;
+use super::protocol_client::SessionPauseResponse;
+use super::protocol_client::SessionResumeRequest;
+use super::protocol_client::SessionResumeResponse;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOpenInfo {
@@ -39,7 +47,8 @@ impl SessionOpener {
         Self { connection }
     }
 
-    /// `compact_versions` 是本次会话要广告的集合；重连时必须复用首次的集合。
+    /// 打开会话后立刻重协商并恢复：open 本身不带压缩版本，会话在 Resume 之前
+    /// 只处于 Paused(v0)。
     pub fn open(
         &self,
         grant: &AuthGrant,
@@ -47,11 +56,9 @@ impl SessionOpener {
     ) -> Result<SessionOpenInfo, NetworkClientError> {
         self.connection.begin_session_open()?;
 
-        let compact_versions = compact_versions.to_vec();
         let request_id = self.connection.allocate_request_id();
         let payload = SessionOpenRequest {
             auth_id: grant.auth_id(),
-            compact_versions,
         }
         .encode_request(request_id)
         .map_err(NetworkClientError::Protocol)?;
@@ -77,17 +84,87 @@ impl SessionOpener {
                 return Err(error);
             }
         };
-        if let Err(error) = self.connection.finish_session_open_with_compact_version(
-            response.session_id,
-            response.selected_compact_version,
-        ) {
+        if let Err(error) = self
+            .connection
+            .finish_session_open_with_compact_version(response.session_id, compact::VERSION_RAW)
+        {
             self.connection.fail_session_open();
             return Err(error);
         }
         self.connection.consume_auth_grant(grant.auth_id());
 
+        let result = self
+            .renegotiate(response.session_id, compact_versions)
+            .and_then(|info| {
+                self.resume(response.session_id)?;
+                Ok(info)
+            });
+        if let Err(error) = result {
+            let _ = self
+                .connection
+                .send_session_close_notice_and_wait(SessionCloseNotice {
+                    session_id: response.session_id,
+                    reason_code: SESSION_CLOSE_REASON_NORMAL_CLOSE,
+                });
+            self.connection.clear_session(response.session_id);
+            return Err(error);
+        }
+        result
+    }
+
+    pub fn pause(&self, session_id: u64) -> Result<(), NetworkClientError> {
+        let request_id = self.connection.allocate_request_id();
+        let payload = SessionPauseRequest { session_id }
+            .encode_request(request_id)
+            .map_err(NetworkClientError::Protocol)?;
+        let response_payload = self
+            .connection
+            .send_urgent_control_request_and_wait(payload)?;
+        SessionPauseResponse::decode_response(&response_payload, request_id, session_id)
+            .map_err(NetworkClientError::Protocol)?;
+        Ok(())
+    }
+
+    pub fn resume(&self, session_id: u64) -> Result<(), NetworkClientError> {
+        let request_id = self.connection.allocate_request_id();
+        let payload = SessionResumeRequest { session_id }
+            .encode_request(request_id)
+            .map_err(NetworkClientError::Protocol)?;
+        let response_payload = self
+            .connection
+            .send_urgent_control_request_and_wait(payload)?;
+        SessionResumeResponse::decode_response(&response_payload, request_id, session_id)
+            .map_err(NetworkClientError::Protocol)?;
+        Ok(())
+    }
+
+    /// 只在 Paused 下调用。响应到达后客户端先更新版本，再允许 Resume。
+    pub fn renegotiate(
+        &self,
+        session_id: u64,
+        compact_versions: &[u16],
+    ) -> Result<SessionOpenInfo, NetworkClientError> {
+        let request_id = self.connection.allocate_request_id();
+        let payload = CompactRenegotiateRequest {
+            session_id,
+            compact_versions: compact_versions.to_vec(),
+        }
+        .encode_request(request_id)
+        .map_err(NetworkClientError::Protocol)?;
+        let response_payload = self
+            .connection
+            .send_urgent_control_request_and_wait(payload)?;
+        let response =
+            CompactRenegotiateResponse::decode_response(&response_payload, request_id, session_id)
+                .map_err(NetworkClientError::Protocol)?;
+        if !self
+            .connection
+            .set_session_compact_version(session_id, response.selected_compact_version)
+        {
+            return Err(NetworkClientError::InvalidState("session_id"));
+        }
         Ok(SessionOpenInfo {
-            session_id: response.session_id,
+            session_id,
             selected_compact_version: response.selected_compact_version,
             server_compact_versions: response.server_compact_versions,
             warning: response.warning,
@@ -183,26 +260,8 @@ mod tests {
                 crate::network::parse_request_header(&request).expect("parse session open");
             assert_eq!(header.op_code, ClientOperationCode::SessionOpen);
             assert_eq!(&request[HEADER_SIZE..HEADER_SIZE + 8], &88u64.to_be_bytes());
-            assert_eq!(request[HEADER_SIZE + 8], 3);
-            assert_eq!(
-                &request[HEADER_SIZE + 9..HEADER_SIZE + 11],
-                &0u16.to_be_bytes()
-            );
-            assert_eq!(
-                &request[HEADER_SIZE + 11..HEADER_SIZE + 13],
-                &1u16.to_be_bytes()
-            );
-            assert_eq!(
-                &request[HEADER_SIZE + 13..HEADER_SIZE + 15],
-                &2u16.to_be_bytes()
-            );
+            assert_eq!(request.len(), HEADER_SIZE + 8);
 
-            let mut body = Vec::new();
-            body.extend_from_slice(&1u16.to_be_bytes());
-            body.push(2);
-            body.push(0);
-            body.extend_from_slice(&0u16.to_be_bytes());
-            body.extend_from_slice(&1u16.to_be_bytes());
             let response = ProtocolHeader {
                 protocol_version: PROTOCOL_VERSION,
                 header_len: HEADER_SIZE as u8,
@@ -213,8 +272,57 @@ mod tests {
                 request_id: header.request_id,
                 session_id: 77,
             }
-            .encode(&body);
+            .encode(&[]);
             write_frame(&mut stream, &response).expect("write session open response");
+
+            let renegotiate = read_frame_into(&mut stream, &mut buffer)
+                .expect("read renegotiate should succeed")
+                .to_vec();
+            let renegotiate_header =
+                crate::network::parse_request_header(&renegotiate).expect("parse renegotiate");
+            assert_eq!(
+                renegotiate_header.op_code,
+                ClientOperationCode::CompactRenegotiate
+            );
+            assert_eq!(renegotiate_header.session_id, 77);
+            let mut renegotiate_body = Vec::new();
+            renegotiate_body.extend_from_slice(&1u16.to_be_bytes());
+            renegotiate_body.push(2);
+            renegotiate_body.push(0);
+            renegotiate_body.extend_from_slice(&0u16.to_be_bytes());
+            renegotiate_body.extend_from_slice(&1u16.to_be_bytes());
+            let renegotiate_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::CompactRenegotiate,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: renegotiate_header.request_id,
+                session_id: 77,
+            }
+            .encode(&renegotiate_body);
+            write_frame(&mut stream, &renegotiate_response).expect("write renegotiate response");
+
+            let resume = read_frame_into(&mut stream, &mut buffer)
+                .expect("read resume should succeed")
+                .to_vec();
+            let resume_header =
+                crate::network::parse_request_header(&resume).expect("parse resume");
+            assert_eq!(resume_header.op_code, ClientOperationCode::SessionResume);
+            assert_eq!(resume_header.session_id, 77);
+            let resume_response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::SessionResume,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: resume_header.request_id,
+                session_id: 77,
+            }
+            .encode(&[]);
+            write_frame(&mut stream, &resume_response).expect("write resume response");
             thread::sleep(Duration::from_millis(20));
         });
 

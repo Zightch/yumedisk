@@ -12,6 +12,7 @@ mod tests;
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
@@ -39,6 +40,46 @@ pub struct DiskSession {
     pub(super) runtime_config: NetworkRuntimeConfigHandle,
     pub(super) reconnect: Option<Arc<ReconnectSession>>,
     pub(super) compact_context: Arc<CompactContextCache>,
+    pub(super) io_gate: Arc<IoGate>,
+}
+
+/// 数据面闸门：重协商期间暂停新的读写请求，Resume 后放行。
+#[derive(Debug)]
+pub(super) struct IoGate {
+    paused: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl IoGate {
+    pub(super) fn new() -> Self {
+        Self {
+            paused: Mutex::new(false),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub(super) fn pause(&self) {
+        *self.paused.lock().expect("io gate poisoned") = true;
+    }
+
+    pub(super) fn resume(&self) {
+        *self.paused.lock().expect("io gate poisoned") = false;
+        self.changed.notify_all();
+    }
+
+    pub(super) fn wait_until_resumed(&self) -> Result<(), crate::error::NetworkClientError> {
+        let mut paused = self
+            .paused
+            .lock()
+            .map_err(|_| crate::error::NetworkClientError::SessionUnavailable)?;
+        while *paused {
+            paused = self
+                .changed
+                .wait(paused)
+                .map_err(|_| crate::error::NetworkClientError::SessionUnavailable)?;
+        }
+        Ok(())
+    }
 }
 
 /// 每个会话按版本复用的 compact Context 池。encode/decode 需要独占

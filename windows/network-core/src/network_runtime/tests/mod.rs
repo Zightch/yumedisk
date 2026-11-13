@@ -89,22 +89,57 @@ fn serve_attach(stream: &mut std::net::TcpStream, buffer: &mut [u8], session_id:
         session_open_header.op_code,
         ClientOperationCode::SessionOpen
     );
-    let mut open_body = Vec::new();
-    open_body.extend_from_slice(&1u16.to_be_bytes());
-    open_body.push(2);
-    open_body.push(0);
-    open_body.extend_from_slice(&0u16.to_be_bytes());
-    open_body.extend_from_slice(&1u16.to_be_bytes());
     write_frame(
         &mut *stream,
         &response(
             ClientOperationCode::SessionOpen,
             session_open_header.request_id,
             session_id,
-            &open_body,
+            &[],
         ),
     )
     .expect("session open response should arrive");
+
+    let renegotiate = read_frame_into(&mut *stream, buffer)
+        .expect("renegotiate should arrive")
+        .to_vec();
+    let renegotiate_header = parse_request_header(&renegotiate).expect("renegotiate should parse");
+    assert_eq!(
+        renegotiate_header.op_code,
+        ClientOperationCode::CompactRenegotiate
+    );
+    let mut renegotiate_body = Vec::new();
+    renegotiate_body.extend_from_slice(&1u16.to_be_bytes());
+    renegotiate_body.push(2);
+    renegotiate_body.push(0);
+    renegotiate_body.extend_from_slice(&0u16.to_be_bytes());
+    renegotiate_body.extend_from_slice(&1u16.to_be_bytes());
+    write_frame(
+        &mut *stream,
+        &response(
+            ClientOperationCode::CompactRenegotiate,
+            renegotiate_header.request_id,
+            session_id,
+            &renegotiate_body,
+        ),
+    )
+    .expect("renegotiate response should arrive");
+
+    let resume = read_frame_into(&mut *stream, buffer)
+        .expect("resume should arrive")
+        .to_vec();
+    let resume_header = parse_request_header(&resume).expect("resume should parse");
+    assert_eq!(resume_header.op_code, ClientOperationCode::SessionResume);
+    write_frame(
+        &mut *stream,
+        &response(
+            ClientOperationCode::SessionResume,
+            resume_header.request_id,
+            session_id,
+            &[],
+        ),
+    )
+    .expect("resume response should arrive");
 
     let describe = read_frame_into(&mut *stream, buffer)
         .expect("session describe should arrive")

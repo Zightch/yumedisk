@@ -205,6 +205,17 @@ impl NetworkMedia {
 }
 
 impl Media for NetworkMedia {
+    fn renegotiate_network_compression(&self, versions: &[u16]) -> Result<(), BackendError> {
+        let session = match &self.path {
+            Some(MediaPath::Direct { session } | MediaPath::CachedRw { session, .. }) => session,
+            None => return Ok(()),
+        };
+        session
+            .renegotiate_compact(versions)
+            .map(|_| ())
+            .map_err(map_network_error_to_backend_error)
+    }
+
     fn size_bytes(&self) -> u64 {
         self.disk_size_bytes
     }

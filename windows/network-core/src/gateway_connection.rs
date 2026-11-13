@@ -32,6 +32,7 @@ use super::hello_client::perform_client_hello_over_stream;
 use super::protocol_client::ClientOperationCode;
 use super::protocol_client::ConnHeartbeatRequest;
 use super::protocol_client::ConnHeartbeatResponse;
+use super::protocol_client::HEADER_SIZE;
 use super::protocol_client::ProtocolClientError;
 use super::protocol_client::SessionCloseNotice;
 use super::protocol_client::SessionDataChangedNotice;
@@ -437,7 +438,21 @@ impl GatewayConnection {
         let send_result = if urgent {
             self.transport.send_urgent_control(payload)
         } else {
-            self.transport.send_payload(payload)
+            let raw_len = if header.op_code == ClientOperationCode::WriteAt
+                && payload.len() >= HEADER_SIZE + 13
+            {
+                u32::from_be_bytes(
+                    payload[HEADER_SIZE + 8..HEADER_SIZE + 12]
+                        .try_into()
+                        .expect("write length bytes"),
+                )
+            } else {
+                0
+            };
+            let version = self
+                .session_compact_version(header.session_id)
+                .unwrap_or(compact::VERSION_RAW);
+            self.transport.send_data_payload(payload, raw_len, version)
         };
         if let Err(error) = send_result {
             let error = map_transport_error(error);
@@ -461,6 +476,25 @@ impl GatewayConnection {
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, NetworkClientError> {
         self.send_request(payload)?.recv()
+    }
+
+    pub(crate) fn set_session_paused(
+        &self,
+        session_id: u64,
+        paused: bool,
+    ) -> Result<(), NetworkClientError> {
+        self.transport
+            .set_session_paused(session_id, paused)
+            .map_err(map_transport_error)
+    }
+
+    pub(crate) fn rewrite_session_normal_frames(
+        &self,
+        session_id: u64,
+    ) -> Result<usize, NetworkClientError> {
+        self.transport
+            .rewrite_session_normal_frames(session_id)
+            .map_err(map_transport_error)
     }
 
     pub(crate) fn send_urgent_control_request_and_wait(

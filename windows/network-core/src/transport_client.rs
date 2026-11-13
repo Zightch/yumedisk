@@ -118,6 +118,7 @@ struct WriterQueueState {
     heartbeat: VecDeque<QueuedFrame>,
     urgent: VecDeque<QueuedFrame>,
     normal: VecDeque<QueuedFrame>,
+    paused_sessions: std::collections::HashSet<u64>,
     closed: bool,
 }
 
@@ -126,6 +127,9 @@ struct QueuedFrame {
     payload: Vec<u8>,
     enqueued_micros: u64,
     completion: Option<Sender<()>>,
+    session_id: u64,
+    raw_len: u32,
+    version: u16,
 }
 
 #[derive(Debug)]
@@ -291,6 +295,40 @@ impl TransportClient {
     pub fn send_payload(&self, payload: Vec<u8>) -> Result<(), TransportError> {
         validate_payload_size(payload.len())?;
         self.enqueue_payload(QueuePriority::Normal, payload)
+    }
+
+    /// 数据面请求带上原始长度和编码版本；暂停重协商时队列里的帧要解回 raw。
+    pub fn send_data_payload(
+        &self,
+        payload: Vec<u8>,
+        raw_len: u32,
+        version: u16,
+    ) -> Result<(), TransportError> {
+        validate_payload_size(payload.len())?;
+        let connected = self.connected_state()?;
+        connected
+            .outgoing
+            .enqueue_data(payload, raw_len, version)
+            .map_err(|error| {
+                if matches!(error, TransportError::ConnectionClosed) {
+                    self.mark_disconnected();
+                }
+                error
+            })
+    }
+
+    pub fn set_session_paused(&self, session_id: u64, paused: bool) -> Result<(), TransportError> {
+        self.connected_state()?
+            .outgoing
+            .set_session_paused(session_id, paused);
+        Ok(())
+    }
+
+    pub fn rewrite_session_normal_frames(&self, session_id: u64) -> Result<usize, TransportError> {
+        Ok(self
+            .connected_state()?
+            .outgoing
+            .rewrite_session_normal_frames(session_id))
     }
 
     pub fn send_urgent_control(&self, payload: Vec<u8>) -> Result<(), TransportError> {
@@ -548,6 +586,9 @@ fn is_urgent_control_header(op_code: ClientOperationCode, flags: u8) -> bool {
         | ClientOperationCode::AuthFinish
         | ClientOperationCode::SessionOpen
         | ClientOperationCode::SessionDescribe
+        | ClientOperationCode::SessionPause
+        | ClientOperationCode::SessionResume
+        | ClientOperationCode::CompactRenegotiate
         | ClientOperationCode::ConnHeartbeat => flags == 0 || flags == FLAG_RESPONSE,
         ClientOperationCode::SessionCloseNotice => flags == FLAG_NOTICE,
         ClientOperationCode::SessionDataChangedNotice
