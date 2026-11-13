@@ -92,7 +92,7 @@ impl ReconnectCoordinator {
             registration_key,
             logical_session_id,
             credentials,
-            compact_versions,
+            compact_versions: Mutex::new(compact_versions),
             expected_metadata,
             state: Mutex::new(ReconnectSessionState {
                 phase: RECONNECT_STATE_ONLINE,

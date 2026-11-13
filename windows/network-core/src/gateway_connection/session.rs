@@ -95,6 +95,21 @@ impl GatewayConnection {
         Ok(())
     }
 
+    pub(crate) fn set_session_compact_version(
+        &self,
+        session_id: u64,
+        compact_version: u16,
+    ) -> bool {
+        let mut lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
+        if !lifecycle.active_sessions.contains(&session_id) {
+            return false;
+        }
+        lifecycle
+            .session_compact_versions
+            .insert(session_id, compact_version);
+        true
+    }
+
     pub(crate) fn session_compact_version(&self, session_id: u64) -> Option<u16> {
         self.lifecycle
             .lock()

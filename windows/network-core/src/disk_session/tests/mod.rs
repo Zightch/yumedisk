@@ -149,12 +149,6 @@ fn serve_reconnect_open_with_metadata(
 
     let open = read_next_request(stream, buffer, ClientOperationCode::SessionOpen);
     let open_header = crate::network::parse_request_header(&open).expect("parse open");
-    let mut open_body = Vec::new();
-    open_body.extend_from_slice(&1u16.to_be_bytes());
-    open_body.push(2);
-    open_body.push(0);
-    open_body.extend_from_slice(&0u16.to_be_bytes());
-    open_body.extend_from_slice(&1u16.to_be_bytes());
     let open_response = ProtocolHeader {
         protocol_version: PROTOCOL_VERSION,
         header_len: HEADER_SIZE as u8,
@@ -165,8 +159,10 @@ fn serve_reconnect_open_with_metadata(
         request_id: open_header.request_id,
         session_id,
     }
-    .encode(&open_body);
+    .encode(&[]);
     write_frame(stream, &open_response).expect("write open response");
+
+    serve_compact_handshake(stream, buffer, session_id);
 
     let describe = read_next_request(stream, buffer, ClientOperationCode::SessionDescribe);
     let describe_header = crate::network::parse_request_header(&describe).expect("parse describe");
@@ -188,6 +184,47 @@ fn serve_reconnect_open_with_metadata(
     }
     .encode(&describe_body);
     write_frame(stream, &describe_response).expect("write describe response");
+}
+
+fn serve_compact_handshake(stream: &mut std::net::TcpStream, buffer: &mut [u8], session_id: u64) {
+    let renegotiate = read_next_request(stream, buffer, ClientOperationCode::CompactRenegotiate);
+    let renegotiate_header =
+        crate::network::parse_request_header(&renegotiate).expect("parse renegotiate");
+    assert_eq!(renegotiate_header.session_id, session_id);
+    let mut renegotiate_body = Vec::new();
+    renegotiate_body.extend_from_slice(&1u16.to_be_bytes());
+    renegotiate_body.push(2);
+    renegotiate_body.push(0);
+    renegotiate_body.extend_from_slice(&0u16.to_be_bytes());
+    renegotiate_body.extend_from_slice(&1u16.to_be_bytes());
+    let renegotiate_response = ProtocolHeader {
+        protocol_version: PROTOCOL_VERSION,
+        header_len: HEADER_SIZE as u8,
+        op_code: ClientOperationCode::CompactRenegotiate,
+        flags: FLAG_RESPONSE,
+        status_code: ProtocolStatusCode::Ok,
+        reserved: 0,
+        request_id: renegotiate_header.request_id,
+        session_id,
+    }
+    .encode(&renegotiate_body);
+    write_frame(stream, &renegotiate_response).expect("write renegotiate response");
+
+    let resume = read_next_request(stream, buffer, ClientOperationCode::SessionResume);
+    let resume_header = crate::network::parse_request_header(&resume).expect("parse resume");
+    assert_eq!(resume_header.session_id, session_id);
+    let resume_response = ProtocolHeader {
+        protocol_version: PROTOCOL_VERSION,
+        header_len: HEADER_SIZE as u8,
+        op_code: ClientOperationCode::SessionResume,
+        flags: FLAG_RESPONSE,
+        status_code: ProtocolStatusCode::Ok,
+        reserved: 0,
+        request_id: resume_header.request_id,
+        session_id,
+    }
+    .encode(&[]);
+    write_frame(stream, &resume_response).expect("write resume response");
 }
 
 fn serve_reconnect_open_rejected(stream: &mut std::net::TcpStream, buffer: &mut [u8]) {
@@ -726,4 +763,101 @@ fn compact_context_pool_handles_concurrent_use_and_version_changes() {
         .expect("v3 decode")
         .expect("compact decode");
     assert_eq!(decoded, input);
+}
+
+#[test]
+fn disk_session_renegotiates_compact_version_while_paused() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local addr should succeed");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+
+        let pause = read_next_request(&mut stream, &mut buffer, ClientOperationCode::SessionPause);
+        let pause_header = crate::network::parse_request_header(&pause).expect("parse pause");
+        assert_eq!(pause_header.session_id, 77);
+        let pause_response = ProtocolHeader {
+            protocol_version: PROTOCOL_VERSION,
+            header_len: HEADER_SIZE as u8,
+            op_code: ClientOperationCode::SessionPause,
+            flags: FLAG_RESPONSE,
+            status_code: ProtocolStatusCode::Ok,
+            reserved: 0,
+            request_id: pause_header.request_id,
+            session_id: 77,
+        }
+        .encode(&[]);
+        write_frame(&mut stream, &pause_response).expect("write pause response");
+
+        let renegotiate = read_next_request(
+            &mut stream,
+            &mut buffer,
+            ClientOperationCode::CompactRenegotiate,
+        );
+        let renegotiate_header =
+            crate::network::parse_request_header(&renegotiate).expect("parse renegotiate");
+        assert_eq!(&renegotiate[HEADER_SIZE], &3);
+        assert_eq!(
+            &renegotiate[HEADER_SIZE + 1..HEADER_SIZE + 3],
+            &0u16.to_be_bytes()
+        );
+        assert_eq!(
+            &renegotiate[HEADER_SIZE + 3..HEADER_SIZE + 5],
+            &1u16.to_be_bytes()
+        );
+        assert_eq!(
+            &renegotiate[HEADER_SIZE + 5..HEADER_SIZE + 7],
+            &2u16.to_be_bytes()
+        );
+        let mut body = Vec::new();
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.push(3);
+        body.push(0);
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&2u16.to_be_bytes());
+        let renegotiate_response = ProtocolHeader {
+            protocol_version: PROTOCOL_VERSION,
+            header_len: HEADER_SIZE as u8,
+            op_code: ClientOperationCode::CompactRenegotiate,
+            flags: FLAG_RESPONSE,
+            status_code: ProtocolStatusCode::Ok,
+            reserved: 0,
+            request_id: renegotiate_header.request_id,
+            session_id: 77,
+        }
+        .encode(&body);
+        write_frame(&mut stream, &renegotiate_response).expect("write renegotiate response");
+
+        let resume =
+            read_next_request(&mut stream, &mut buffer, ClientOperationCode::SessionResume);
+        let resume_header = crate::network::parse_request_header(&resume).expect("parse resume");
+        let resume_response = ProtocolHeader {
+            protocol_version: PROTOCOL_VERSION,
+            header_len: HEADER_SIZE as u8,
+            op_code: ClientOperationCode::SessionResume,
+            flags: FLAG_RESPONSE,
+            status_code: ProtocolStatusCode::Ok,
+            reserved: 0,
+            request_id: resume_header.request_id,
+            session_id: 77,
+        }
+        .encode(&[]);
+        write_frame(&mut stream, &resume_response).expect("write resume response");
+    });
+
+    let connection = staged_connection(&format!("zydn://{address}"), 77);
+    connection.connect().expect("connect should succeed");
+    let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+        .expect("session should build");
+
+    let selected = session
+        .renegotiate_compact(&[0, 1, 2])
+        .expect("renegotiate should succeed");
+    assert_eq!(selected, 2);
+    assert_eq!(connection.session_compact_version(77), Some(2));
+
+    connection.close().expect("close should succeed");
+    server.join().expect("server should join");
 }

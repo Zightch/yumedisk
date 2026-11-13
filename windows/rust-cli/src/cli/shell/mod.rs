@@ -293,6 +293,8 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
                         host.set_network_runtime_config(NetworkRuntimeConfig {
                             compression_enabled,
                         });
+                        host.renegotiate_network_compression(compression_enabled)
+                            .map_err(|error| error.to_string())?;
                     }
                     print_network_config("network_config_updated", host.network_runtime_config());
                 }

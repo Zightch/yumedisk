@@ -12,6 +12,7 @@ type Manager interface {
 	Close(id uint64)
 	CloseConnection(connectionID uint64)
 	SetCompactVersion(id uint64, version uint16) bool
+	SetPaused(id uint64, paused bool) bool
 	beginIO(sessionID uint64) (Record, *ioLease, error)
 }
 
@@ -71,6 +72,18 @@ func (s *managerState) SetCompactVersion(id uint64, version uint16) bool {
 	return true
 }
 
+func (s *managerState) SetPaused(id uint64, paused bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.items[id]
+	if !ok || entry.record.Closing {
+		return false
+	}
+	entry.record.Paused = paused
+	s.items[id] = entry
+	return true
+}
+
 func (s *managerState) List() []Record {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -104,6 +117,9 @@ func (s *managerState) beginIO(sessionID uint64) (Record, *ioLease, error) {
 	entry, ok := s.items[sessionID]
 	if !ok || entry.record.Closing {
 		return Record{}, nil, ErrSessionUnavailable
+	}
+	if entry.record.Paused {
+		return Record{}, nil, ErrSessionPaused
 	}
 	entry.inFlight++
 	s.items[sessionID] = entry

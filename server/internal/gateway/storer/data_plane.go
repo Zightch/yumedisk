@@ -17,21 +17,19 @@ func (r *Registry) DataPlane() gatewayclient.RouteSessionProxy {
 	return &dataPlane{links: r.links}
 }
 
-func (p *dataPlane) Open(_ uint64, entry route.Entry, compactVersions []uint16) (session.OpenResult, error) {
+func (p *dataPlane) Open(_ uint64, entry route.Entry) (session.OpenResult, error) {
 	conn, ok := p.links.Lookup(entry.ConnectionID)
 	if !ok {
 		return session.OpenResult{}, session.ErrSessionUnavailable
 	}
 
-	body := proto.BuildCompactVersionsBody(compactVersions)
-	req := make([]byte, proto.HeaderSize+len(body))
+	req := make([]byte, proto.HeaderSize)
 	proto.EncodeHeader(proto.Header{
 		ProtocolVersion: proto.ProtocolVersion,
 		HeaderLen:       proto.HeaderSize,
 		OpCode:          proto.OpSessionOpen,
 		RequestID:       1,
 	}, req)
-	copy(req[proto.HeaderSize:], body)
 
 	resp, err := conn.roundTripUrgentControl(req)
 	if err != nil {
@@ -50,19 +48,10 @@ func (p *dataPlane) Open(_ uint64, entry route.Entry, compactVersions []uint16) 
 	if header.StatusCode != proto.StatusOK {
 		return session.OpenResult{}, mapResponseStatus(header.StatusCode)
 	}
-	if len(resp) < proto.HeaderSize {
+	if header.SessionID == 0 {
 		return session.OpenResult{}, session.ErrSessionUnavailable
 	}
-	selected, serverVersions, warning, err := proto.ParseSessionOpenResponseBody(resp[proto.HeaderSize:])
-	if err != nil {
-		return session.OpenResult{}, session.ErrSessionUnavailable
-	}
-	return session.OpenResult{
-		SessionID:              header.SessionID,
-		SelectedCompactVersion: selected,
-		ServerCompactVersions:  serverVersions,
-		Warning:                warning,
-	}, nil
+	return session.OpenResult{SessionID: header.SessionID}, nil
 }
 
 func (p *dataPlane) RoundTrip(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {

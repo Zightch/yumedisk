@@ -64,27 +64,48 @@ func NewSessionDataPlane(sessions *session.Service, dataPlaneConfig ...proto.Dat
 	return &SessionDataPlane{sessions: sessions, dataPlaneConfig: config}
 }
 
-func (p *SessionDataPlane) Open(connectionID uint64, compactVersions []uint16) (session.OpenResult, error) {
-	serverVersions := proto.ServerCompactVersions(p.dataPlaneConfig)
-	selected, warning, err := proto.SelectCompactVersion(compactVersions, serverVersions)
-	log.Printf("session open: compact client=%v server=%v selected=%d warning=%d", compactVersions, serverVersions, selected, warning)
-	if err != nil {
-		return session.OpenResult{}, session.ErrCompactVersionMismatch
-	}
+func (p *SessionDataPlane) Open(connectionID uint64) (session.OpenResult, error) {
 	record, err := p.sessions.Open(connectionID)
 	if err != nil {
 		return session.OpenResult{}, err
 	}
-	if !p.sessions.SetCompactVersion(record.ID, selected) {
-		p.sessions.Close(record.ID)
-		return session.OpenResult{}, session.ErrSessionUnavailable
+	log.Printf("session open: session=%d paused v0", record.ID)
+	return session.OpenResult{SessionID: record.ID}, nil
+}
+
+// Pause stops new data-plane operations for the session. The caller also
+// stops the session's normal output queue.
+func (p *SessionDataPlane) Pause(sessionID uint64) error {
+	if err := p.sessions.Pause(sessionID); err != nil {
+		return err
 	}
-	return session.OpenResult{
-		SessionID:              record.ID,
-		SelectedCompactVersion: selected,
-		ServerCompactVersions:  serverVersions,
-		Warning:                warning,
-	}, nil
+	return nil
+}
+
+func (p *SessionDataPlane) Resume(sessionID uint64) error {
+	return p.sessions.Resume(sessionID)
+}
+
+// Renegotiate is only valid while paused. It selects the version both sides
+// share and installs it before the response is sent.
+func (p *SessionDataPlane) Renegotiate(sessionID uint64, clientVersions []uint16) (uint16, []uint16, uint8, error) {
+	paused, err := p.sessions.Paused(sessionID)
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	if !paused {
+		return 0, nil, 0, session.ErrSessionActive
+	}
+	serverVersions := proto.ServerCompactVersions(p.dataPlaneConfig)
+	selected, warning, err := proto.SelectCompactVersion(clientVersions, serverVersions)
+	if err != nil {
+		return 0, nil, 0, session.ErrCompactVersionMismatch
+	}
+	if !p.sessions.SetCompactVersion(sessionID, selected) {
+		return 0, nil, 0, session.ErrSessionUnavailable
+	}
+	log.Printf("compact renegotiate: session=%d client=%v server=%v selected=%d warning=%d", sessionID, clientVersions, serverVersions, selected, warning)
+	return selected, serverVersions, warning, nil
 }
 
 func (p *SessionDataPlane) RoundTrip(sessionID uint64, opCode uint8, body []byte) (uint16, []byte) {
@@ -97,6 +118,35 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 		return proto.StatusSessionUnavailable, nil, err
 	}
 	switch opCode {
+	case proto.OpSessionPause:
+		if sessionID == 0 || len(body) != 0 {
+			return proto.StatusBadHeader, nil, nil
+		}
+		if err := p.Pause(sessionID); err != nil {
+			return MapSessionErrorStatus(err), nil, nil
+		}
+		return proto.StatusOK, nil, nil
+	case proto.OpSessionResume:
+		if sessionID == 0 || len(body) != 0 {
+			return proto.StatusBadHeader, nil, nil
+		}
+		if err := p.Resume(sessionID); err != nil {
+			return MapSessionErrorStatus(err), nil, nil
+		}
+		return proto.StatusOK, nil, nil
+	case proto.OpCompactRenegotiate:
+		if sessionID == 0 {
+			return proto.StatusBadHeader, nil, nil
+		}
+		versions, err := proto.ParseCompactVersions(body)
+		if err != nil {
+			return proto.StatusBadBody, nil, nil
+		}
+		selected, serverVersions, warning, err := p.Renegotiate(sessionID, versions)
+		if err != nil {
+			return MapSessionErrorStatus(err), nil, nil
+		}
+		return proto.StatusOK, proto.BuildCompactRenegotiateResponseBody(selected, serverVersions, warning), nil
 	case proto.OpSessionDescribe:
 		if sessionID == 0 {
 			return proto.StatusBadHeader, nil, nil
@@ -189,6 +239,10 @@ func MapSessionErrorStatus(err error) uint16 {
 		return proto.StatusSessionUnavailable
 	case session.ErrSessionOpenRejected:
 		return proto.StatusSessionOpenRejected
+	case session.ErrSessionPaused:
+		return proto.StatusSessionPaused
+	case session.ErrSessionActive:
+		return proto.StatusSessionActive
 	case session.ErrReadOnly:
 		return proto.StatusIOReadOnly
 	case session.ErrIOLimit:

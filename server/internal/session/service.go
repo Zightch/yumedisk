@@ -11,12 +11,16 @@ import (
 var (
 	ErrSessionUnavailable     = errors.New("session unavailable")
 	ErrSessionOpenRejected    = errors.New("session open rejected")
+	ErrSessionPaused          = errors.New("session is paused")
+	ErrSessionActive          = errors.New("session is active")
 	ErrCompactVersionMismatch = errors.New("compact version mismatch")
 	ErrIOLimit                = errors.New("io limit exceeded")
 	ErrOutOfRange             = errors.New("io out of range")
 	ErrReadOnly               = errors.New("session is read only")
 	ErrIOFailed               = errors.New("io failed")
 )
+
+const compactVersionRaw uint16 = 0
 
 type Service struct {
 	manager  Manager
@@ -36,8 +40,10 @@ func NewService(manager Manager, storage *filestorage.Backend, metadata Metadata
 
 func (s *Service) Open(connectionID uint64) (Record, error) {
 	record, err := s.manager.Open(Record{
-		Connection: connectionID,
-		Metadata:   s.metadata,
+		Connection:     connectionID,
+		Paused:         true,
+		CompactVersion: compactVersionRaw,
+		Metadata:       s.metadata,
 	})
 	if err != nil {
 		return Record{}, err
@@ -51,6 +57,28 @@ func (s *Service) Close(sessionID uint64) {
 
 func (s *Service) SetCompactVersion(sessionID uint64, version uint16) bool {
 	return s.manager.SetCompactVersion(sessionID, version)
+}
+
+func (s *Service) Pause(sessionID uint64) error {
+	if !s.manager.SetPaused(sessionID, true) {
+		return ErrSessionUnavailable
+	}
+	return nil
+}
+
+func (s *Service) Resume(sessionID uint64) error {
+	if !s.manager.SetPaused(sessionID, false) {
+		return ErrSessionUnavailable
+	}
+	return nil
+}
+
+func (s *Service) Paused(sessionID uint64) (bool, error) {
+	record, ok := s.manager.Get(sessionID)
+	if !ok || record.Closing {
+		return false, ErrSessionUnavailable
+	}
+	return record.Paused, nil
 }
 
 func (s *Service) CompactVersion(sessionID uint64) (uint16, error) {

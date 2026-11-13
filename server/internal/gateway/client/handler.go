@@ -93,6 +93,8 @@ func (h *Handler) handleParsedPayload(state *ConnectionState, header proto.Heade
 		return h.sessionOpener.HandleSessionOpen(state, header, body)
 	case proto.OpSessionDescribe:
 		return h.sessionOpener.HandleDescribe(state, header, body)
+	case proto.OpSessionPause, proto.OpSessionResume, proto.OpCompactRenegotiate:
+		return h.sessionOpener.HandleSessionControl(state, header, body)
 	case proto.OpConnHeartbeat:
 		return h.sessionOpener.HandleConnHeartbeat(state, header, body)
 	case proto.OpReadAt:

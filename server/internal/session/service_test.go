@@ -40,6 +40,9 @@ func TestReadAndWriteKeepSessionOpen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
+	if err := service.Resume(desc.ID); err != nil {
+		t.Fatalf("resume session: %v", err)
+	}
 
 	if err := service.Write(desc.ID, 0, []byte("ABCD")); err != nil {
 		t.Fatalf("write: %v", err)
@@ -88,6 +91,9 @@ func TestWriteContextRunsCommitHookBeforeReturningCancellation(t *testing.T) {
 	desc, err := service.Open(1)
 	if err != nil {
 		t.Fatalf("open session: %v", err)
+	}
+	if err := service.Resume(desc.ID); err != nil {
+		t.Fatalf("resume session: %v", err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -230,6 +236,9 @@ func TestServiceCloseKeepsWriterSlotOccupiedUntilInflightIODrains(t *testing.T) 
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
+	if err := service.Resume(desc.ID); err != nil {
+		t.Fatalf("resume session: %v", err)
+	}
 
 	record, lease, err := service.Manager().beginIO(desc.ID)
 	if err != nil {
@@ -295,6 +304,9 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
+	if err := service.Resume(desc.ID); err != nil {
+		t.Fatalf("resume session: %v", err)
+	}
 
 	if _, err := service.Read(desc.ID, 0, MaxDataPlaneRawBytes); err != nil {
 		t.Fatalf("read at raw limit: %v", err)
@@ -333,6 +345,9 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerWrite(t *testing.T) {
 	desc, err := service.Open(1)
 	if err != nil {
 		t.Fatalf("open session: %v", err)
+	}
+	if err := service.Resume(desc.ID); err != nil {
+		t.Fatalf("resume session: %v", err)
 	}
 
 	if err := service.Write(desc.ID, 0, make([]byte, MaxDataPlaneRawBytes)); err != nil {

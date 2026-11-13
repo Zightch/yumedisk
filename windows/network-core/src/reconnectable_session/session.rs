@@ -36,8 +36,8 @@ pub(crate) struct ReconnectSession {
     pub(super) registration_key: u64,
     pub(super) logical_session_id: u64,
     pub(super) credentials: AuthCredentials,
-    /// 首次打开时广告的 compact 版本集；重连必须原样复用。
-    pub(super) compact_versions: Vec<u16>,
+    /// 当前要广告的 compact 版本集；重连必须复用最近一次重协商的结果。
+    pub(super) compact_versions: Mutex<Vec<u16>>,
     pub(super) expected_metadata: SessionMetadata,
     pub(super) state: Mutex<ReconnectSessionState>,
     pub(super) wake: Condvar,
@@ -57,6 +57,13 @@ pub(super) struct ReconnectSessionState {
 }
 
 impl ReconnectSession {
+    pub(crate) fn set_compact_versions(&self, versions: Vec<u16>) {
+        *self
+            .compact_versions
+            .lock()
+            .expect("reconnect compact versions poisoned") = versions;
+    }
+
     pub(super) fn restore_on(
         &self,
         connection: &Arc<GatewayConnection>,
@@ -84,7 +91,12 @@ impl ReconnectSession {
             let authenticator = ConnectionAuthenticator::new(Arc::clone(connection));
             let grant = authenticator.authenticate_with_credentials(&self.credentials)?;
             let opener = SessionOpener::new(Arc::clone(connection));
-            let session_id = match opener.open(&grant, &self.compact_versions) {
+            let compact_versions = self
+                .compact_versions
+                .lock()
+                .expect("reconnect compact versions poisoned")
+                .clone();
+            let session_id = match opener.open(&grant, &compact_versions) {
                 Ok(open_info) => open_info.session_id,
                 Err(error) => {
                     if matches!(error, NetworkClientError::OpenRejected) {

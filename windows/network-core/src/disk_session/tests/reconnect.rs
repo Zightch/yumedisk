@@ -65,12 +65,6 @@ fn reconnecting_disk_session_reauthenticates_and_retries_pending_read() {
         let open = read_next_request(&mut stream, &mut buffer, ClientOperationCode::SessionOpen);
         let open_header = crate::network::parse_request_header(&open).expect("parse open");
         assert_eq!(open_header.op_code, ClientOperationCode::SessionOpen);
-        let mut open_body = Vec::new();
-        open_body.extend_from_slice(&1u16.to_be_bytes());
-        open_body.push(2);
-        open_body.push(0);
-        open_body.extend_from_slice(&0u16.to_be_bytes());
-        open_body.extend_from_slice(&1u16.to_be_bytes());
         let open_response = ProtocolHeader {
             protocol_version: PROTOCOL_VERSION,
             header_len: HEADER_SIZE as u8,
@@ -81,8 +75,9 @@ fn reconnecting_disk_session_reauthenticates_and_retries_pending_read() {
             request_id: open_header.request_id,
             session_id: 88,
         }
-        .encode(&open_body);
+        .encode(&[]);
         write_frame(&mut stream, &open_response).expect("write open response");
+        super::serve_compact_handshake(&mut stream, &mut buffer, 88);
 
         let describe = read_next_request(
             &mut stream,

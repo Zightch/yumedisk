@@ -336,6 +336,31 @@ impl NetworkMountRegistry {
             .collect()
     }
 
+    pub(super) fn renegotiate_compact(
+        &self,
+        compression_enabled: bool,
+    ) -> Result<usize, NetworkClientError> {
+        let sessions = self
+            .state
+            .lock()
+            .expect("network_mount_state poisoned")
+            .mounted
+            .values()
+            .map(|mounted| (mounted.session.clone(), mounted.cache_enabled))
+            .collect::<Vec<_>>();
+        let mut renegotiated = 0;
+        for (session, cache_enabled) in sessions {
+            let versions = if compression_enabled {
+                network_core::client::compact_versions_for_cache(cache_enabled)
+            } else {
+                vec![network_core::client::VERSION_RAW]
+            };
+            session.renegotiate_compact(&versions)?;
+            renegotiated += 1;
+        }
+        Ok(renegotiated)
+    }
+
     pub(super) fn set_runtime_config(&self, config: NetworkRuntimeConfig) {
         let sessions = self
             .state

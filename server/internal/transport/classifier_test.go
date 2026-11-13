@@ -69,19 +69,19 @@ func TestClassifyProfilesUseTheirSessionOpenBodyContract(t *testing.T) {
 	}
 
 	storerOpen, err := ClassifyFrame(
-		buildPayload(proto.OpSessionOpen, 0, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions())),
+		buildPayload(proto.OpSessionOpen, 0, 0, nil),
 		StorerLinkProfile,
 	)
 	if err != nil || storerOpen.ResponseStatus != 0 {
 		t.Fatalf("storer session open rejected: frame=%+v err=%v", storerOpen, err)
 	}
 
-	storerAuthOpen, err := ClassifyFrame(
-		buildPayload(proto.OpSessionOpen, 0, 0, proto.BuildSessionOpenRequestBody(9)),
+	storerVersionOpen, err := ClassifyFrame(
+		buildPayload(proto.OpSessionOpen, 0, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions())),
 		StorerLinkProfile,
 	)
-	if err != nil || storerAuthOpen.ResponseStatus != proto.StatusBadBody {
-		t.Fatalf("storer auth-shaped session open status=%d err=%v", storerAuthOpen.ResponseStatus, err)
+	if err != nil || storerVersionOpen.ResponseStatus != proto.StatusBadBody {
+		t.Fatalf("storer version-shaped session open status=%d err=%v", storerVersionOpen.ResponseStatus, err)
 	}
 }
 

@@ -30,7 +30,7 @@ func (o *Opener) HandleSessionOpen(state ConnectionState, header proto.Header, b
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
 
-	authID, compactVersions, err := proto.ParseSessionOpenRequestBodyWithCompactVersions(body)
+	authID, err := proto.ParseSessionOpenRequestBody(body)
 	if err != nil {
 		return proto.BuildErrorResponse(header, proto.StatusBadBody), nil
 	}
@@ -55,7 +55,7 @@ func (o *Opener) HandleSessionOpen(state ConnectionState, header proto.Header, b
 		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
 	}
 
-	openResult, err := o.sessions.Open(state.ConnectionID(), routeEntry, compactVersions)
+	openResult, err := o.sessions.Open(state.ConnectionID(), routeEntry)
 	if err != nil {
 		return o.mapSessionError(header, err), nil
 	}
@@ -78,12 +78,7 @@ func (o *Opener) HandleSessionOpen(state ConnectionState, header proto.Header, b
 	}
 
 	success = true
-	responseBody := proto.BuildSessionOpenResponseBody(
-		openResult.SelectedCompactVersion,
-		openResult.ServerCompactVersions,
-		openResult.Warning,
-	)
-	return proto.BuildResponseWithSessionID(header, proto.StatusOK, gatewaySessionID, responseBody), nil
+	return proto.BuildResponseWithSessionID(header, proto.StatusOK, gatewaySessionID, nil), nil
 }
 
 func (o *Opener) HandleDescribe(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
@@ -138,6 +133,19 @@ func (o *Opener) HandleSessionCloseNotice(state ConnectionState, header proto.He
 		return nil, fmt.Errorf("session close notice proxy: %w", err)
 	}
 	return nil, nil
+}
+
+// HandleSessionControl proxies pause, resume and compact renegotiation to the
+// storer that owns the session state.
+func (o *Opener) HandleSessionControl(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
+	if header.SessionID == 0 {
+		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
+	}
+	record, ok := o.registry.LookupOwned(header.SessionID, state.ConnectionID())
+	if !ok {
+		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
+	}
+	return o.handleProxyRoundTrip(header, body, record), nil
 }
 
 func (o *Opener) HandleRead(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {

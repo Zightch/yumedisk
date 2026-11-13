@@ -1,6 +1,6 @@
 use super::error::ProtocolClientError;
 
-pub const PROTOCOL_VERSION: u8 = 3;
+pub const PROTOCOL_VERSION: u8 = 4;
 pub const HEADER_LEN: u8 = 24;
 pub const HEADER_SIZE: usize = 24;
 pub const FLAG_RESPONSE: u8 = 1 << 0;
@@ -14,8 +14,8 @@ pub const AUTH_CHALLENGE_TOKEN_MIN_BYTES: usize = 1;
 pub const AUTH_ALGO_VERSION_V1: u8 = 1;
 pub const AUTH_FINISH_RESPONSE_BYTES: usize = 8;
 pub const SESSION_DESCRIBE_RESPONSE_BYTES: usize = 28;
-pub const SESSION_OPEN_REQUEST_HEADER_BYTES: usize = 9;
-pub const SESSION_OPEN_RESPONSE_HEADER_BYTES: usize = 4;
+pub const SESSION_OPEN_REQUEST_HEADER_BYTES: usize = 8;
+pub const COMPACT_RENEGOTIATE_RESPONSE_HEADER_BYTES: usize = 4;
 pub const MAX_COMPACT_VERSIONS: usize = 64;
 pub const SESSION_OPEN_WARNING_NONE: u8 = 0;
 pub const SESSION_OPEN_WARNING_NO_COMMON: u8 = 1;
@@ -45,6 +45,9 @@ pub enum ClientOperationCode {
     SessionDescribe = 0x04,
     SessionCloseNotice = 0x05,
     SessionDataChangedNotice = 0x06,
+    SessionPause = 0x07,
+    SessionResume = 0x08,
+    CompactRenegotiate = 0x09,
     ReadAt = 0x10,
     WriteAt = 0x11,
     ConnHeartbeat = 0x12,
@@ -59,6 +62,9 @@ impl ClientOperationCode {
             0x04 => Ok(Self::SessionDescribe),
             0x05 => Ok(Self::SessionCloseNotice),
             0x06 => Ok(Self::SessionDataChangedNotice),
+            0x07 => Ok(Self::SessionPause),
+            0x08 => Ok(Self::SessionResume),
+            0x09 => Ok(Self::CompactRenegotiate),
             0x10 => Ok(Self::ReadAt),
             0x11 => Ok(Self::WriteAt),
             0x12 => Ok(Self::ConnHeartbeat),
@@ -86,6 +92,8 @@ pub enum ProtocolStatusCode {
     ErrSessionUnavailable,
     ErrSessionOpenRejected,
     ErrCompressionVersionMismatch,
+    ErrSessionPaused,
+    ErrSessionActive,
     ErrIoOutOfRange,
     ErrIoTooLarge,
     ErrIoReadOnly,
@@ -110,6 +118,8 @@ impl ProtocolStatusCode {
             Self::ErrSessionUnavailable => 0x1201,
             Self::ErrSessionOpenRejected => 0x1202,
             Self::ErrCompressionVersionMismatch => 0x1203,
+            Self::ErrSessionPaused => 0x1204,
+            Self::ErrSessionActive => 0x1205,
             Self::ErrIoOutOfRange => 0x1301,
             Self::ErrIoTooLarge => 0x1302,
             Self::ErrIoReadOnly => 0x1303,
@@ -134,6 +144,8 @@ impl ProtocolStatusCode {
             0x1201 => Self::ErrSessionUnavailable,
             0x1202 => Self::ErrSessionOpenRejected,
             0x1203 => Self::ErrCompressionVersionMismatch,
+            0x1204 => Self::ErrSessionPaused,
+            0x1205 => Self::ErrSessionActive,
             0x1301 => Self::ErrIoOutOfRange,
             0x1302 => Self::ErrIoTooLarge,
             0x1303 => Self::ErrIoReadOnly,

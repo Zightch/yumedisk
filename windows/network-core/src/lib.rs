@@ -49,6 +49,7 @@ pub mod client {
     pub use crate::session_opener::SessionOpenInfo;
     pub use crate::session_opener::SessionOpener;
     pub use crate::session_opener::compact_versions_for_cache;
+    pub use compact::VERSION_RAW;
 }
 
 pub mod config {

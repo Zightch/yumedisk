@@ -109,6 +109,14 @@ impl CliHost {
         self.network_mounts.set_runtime_config(config);
     }
 
+    /// 压缩开关改动后，对已挂载会话逐个执行 pause → renegotiate → resume。
+    pub fn renegotiate_network_compression(
+        &self,
+        compression_enabled: bool,
+    ) -> Result<usize, network_core::client::NetworkClientError> {
+        self.network_mounts.renegotiate_compact(compression_enabled)
+    }
+
     pub fn query_backend_stats(&self) -> AppResult<BackendStatsSnapshot> {
         let mut stats = BackendStatsSnapshot::default();
         let mut error_text = String::new();

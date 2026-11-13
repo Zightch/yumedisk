@@ -4,14 +4,15 @@ use crate::config::NetworkRuntimeConfig;
 
 use super::{
     AUTH_ALGO_VERSION_V1, AUTH_PROOF_BYTES, AUTH_SALT_BYTES, AuthFinishRequest, AuthStartRequest,
-    AuthStartResponse, BACKEND_ID_BYTES, ClientOperationCode, ConnHeartbeatRequest,
-    ConnHeartbeatResponse, FLAG_NOTICE, FLAG_RESPONSE, HEADER_LEN, HEADER_SIZE, IO_COMPRESS_RAW,
-    IO_COMPRESS_SOLID_BYTE, IO_COMPRESS_ZSTD_1, IO_COMPRESS_ZSTD_3, MAX_DATA_PLANE_RAW_BYTES,
-    PROTOCOL_VERSION, ProtocolClientError, ProtocolHeader, ProtocolStatusCode,
-    READ_AT_REQUEST_BODY_BYTES, ReadAtRequest, ReadAtResponse, SESSION_CLOSE_NOTICE_BYTES,
-    SESSION_CLOSE_REASON_NORMAL_CLOSE, SessionCloseNotice, SessionDescribeRequest,
-    SessionDescribeResponse, SessionOpenRequest, SessionOpenResponse,
-    WRITE_AT_REQUEST_HEADER_BYTES, WriteAtRequest,
+    AuthStartResponse, BACKEND_ID_BYTES, ClientOperationCode, CompactRenegotiateRequest,
+    CompactRenegotiateResponse, ConnHeartbeatRequest, ConnHeartbeatResponse, FLAG_NOTICE,
+    FLAG_RESPONSE, HEADER_LEN, HEADER_SIZE, IO_COMPRESS_RAW, IO_COMPRESS_SOLID_BYTE,
+    IO_COMPRESS_ZSTD_1, IO_COMPRESS_ZSTD_3, MAX_DATA_PLANE_RAW_BYTES, PROTOCOL_VERSION,
+    ProtocolClientError, ProtocolHeader, ProtocolStatusCode, READ_AT_REQUEST_BODY_BYTES,
+    ReadAtRequest, ReadAtResponse, SESSION_CLOSE_NOTICE_BYTES, SESSION_CLOSE_REASON_NORMAL_CLOSE,
+    SessionCloseNotice, SessionDescribeRequest, SessionDescribeResponse, SessionOpenRequest,
+    SessionOpenResponse, SessionPauseRequest, SessionPauseResponse, SessionResumeRequest,
+    SessionResumeResponse, WRITE_AT_REQUEST_HEADER_BYTES, WriteAtRequest,
 };
 
 #[test]
@@ -92,25 +93,13 @@ fn auth_finish_request_and_response_match_documented_layout() {
 
 #[test]
 fn session_open_request_and_response_follow_new_wire() {
-    let payload = SessionOpenRequest {
-        auth_id: 88,
-        compact_versions: vec![0, 1],
-    }
-    .encode_request(12)
-    .expect("encode should succeed");
+    let payload = SessionOpenRequest { auth_id: 88 }
+        .encode_request(12)
+        .expect("encode should succeed");
     assert_eq!(payload[2], ClientOperationCode::SessionOpen as u8);
-    let body = &payload[HEADER_SIZE..];
-    assert_eq!(&body[0..8], &88u64.to_be_bytes());
-    assert_eq!(body[8], 2);
-    assert_eq!(&body[9..11], &0u16.to_be_bytes());
-    assert_eq!(&body[11..13], &1u16.to_be_bytes());
+    assert_eq!(payload.len(), HEADER_SIZE + 8);
+    assert_eq!(&payload[HEADER_SIZE..], &88u64.to_be_bytes());
 
-    let mut body = Vec::new();
-    body.extend_from_slice(&1u16.to_be_bytes());
-    body.push(2);
-    body.push(0);
-    body.extend_from_slice(&0u16.to_be_bytes());
-    body.extend_from_slice(&1u16.to_be_bytes());
     let response_payload = ProtocolHeader {
         protocol_version: PROTOCOL_VERSION,
         header_len: HEADER_LEN,
@@ -121,10 +110,86 @@ fn session_open_request_and_response_follow_new_wire() {
         request_id: 12,
         session_id: 99,
     }
-    .encode(&body);
+    .encode(&[]);
     let response =
         SessionOpenResponse::decode_response(&response_payload, 12).expect("decode should succeed");
     assert_eq!(response.session_id, 99);
+}
+
+#[test]
+fn session_pause_and_resume_use_empty_bodies() {
+    let pause = SessionPauseRequest { session_id: 99 }
+        .encode_request(13)
+        .expect("encode pause");
+    assert_eq!(pause[2], ClientOperationCode::SessionPause as u8);
+    assert_eq!(&pause[16..24], &99u64.to_be_bytes());
+    assert_eq!(pause.len(), HEADER_SIZE);
+
+    let pause_response = ProtocolHeader {
+        protocol_version: PROTOCOL_VERSION,
+        header_len: HEADER_LEN,
+        op_code: ClientOperationCode::SessionPause,
+        flags: FLAG_RESPONSE,
+        status_code: ProtocolStatusCode::Ok,
+        reserved: 0,
+        request_id: 13,
+        session_id: 99,
+    }
+    .encode(&[]);
+    SessionPauseResponse::decode_response(&pause_response, 13, 99).expect("decode pause");
+
+    let resume = SessionResumeRequest { session_id: 99 }
+        .encode_request(14)
+        .expect("encode resume");
+    assert_eq!(resume[2], ClientOperationCode::SessionResume as u8);
+    assert_eq!(resume.len(), HEADER_SIZE);
+    let resume_response = ProtocolHeader {
+        protocol_version: PROTOCOL_VERSION,
+        header_len: HEADER_LEN,
+        op_code: ClientOperationCode::SessionResume,
+        flags: FLAG_RESPONSE,
+        status_code: ProtocolStatusCode::Ok,
+        reserved: 0,
+        request_id: 14,
+        session_id: 99,
+    }
+    .encode(&[]);
+    SessionResumeResponse::decode_response(&resume_response, 14, 99).expect("decode resume");
+}
+
+#[test]
+fn compact_renegotiate_request_and_response_follow_new_wire() {
+    let payload = CompactRenegotiateRequest {
+        session_id: 99,
+        compact_versions: vec![0, 1],
+    }
+    .encode_request(15)
+    .expect("encode should succeed");
+    assert_eq!(payload[2], ClientOperationCode::CompactRenegotiate as u8);
+    let body = &payload[HEADER_SIZE..];
+    assert_eq!(body[0], 2);
+    assert_eq!(&body[1..3], &0u16.to_be_bytes());
+    assert_eq!(&body[3..5], &1u16.to_be_bytes());
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.push(2);
+    body.push(0);
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&1u16.to_be_bytes());
+    let response_payload = ProtocolHeader {
+        protocol_version: PROTOCOL_VERSION,
+        header_len: HEADER_LEN,
+        op_code: ClientOperationCode::CompactRenegotiate,
+        flags: FLAG_RESPONSE,
+        status_code: ProtocolStatusCode::Ok,
+        reserved: 0,
+        request_id: 15,
+        session_id: 99,
+    }
+    .encode(&body);
+    let response = CompactRenegotiateResponse::decode_response(&response_payload, 15, 99)
+        .expect("decode should succeed");
     assert_eq!(response.selected_compact_version, 1);
     assert_eq!(response.server_compact_versions, vec![0, 1]);
     assert_eq!(response.warning, 0);

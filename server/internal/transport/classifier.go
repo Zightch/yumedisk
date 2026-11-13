@@ -173,13 +173,15 @@ func requestOpcodeAllowed(profile ConnectionProfile, opCode uint8) bool {
 		switch opCode {
 		case proto.OpAuthStart, proto.OpAuthFinish, proto.OpSessionOpen,
 			proto.OpSessionDescribe, proto.OpReadAt, proto.OpWriteAt,
-			proto.OpConnHeartbeat:
+			proto.OpConnHeartbeat, proto.OpSessionPause, proto.OpSessionResume,
+			proto.OpCompactRenegotiate:
 			return true
 		}
 	case StorerLinkProfile:
 		switch opCode {
 		case proto.OpSessionOpen, proto.OpSessionDescribe,
-			proto.OpReadAt, proto.OpWriteAt, proto.OpLinkHeartbeat:
+			proto.OpReadAt, proto.OpWriteAt, proto.OpLinkHeartbeat,
+			proto.OpSessionPause, proto.OpSessionResume, proto.OpCompactRenegotiate:
 			return true
 		}
 	case GatewayStorerProfile:
@@ -192,7 +194,8 @@ func responseOpcodeAllowed(opCode uint8) bool {
 	switch opCode {
 	case proto.OpAuthStart, proto.OpAuthFinish, proto.OpSessionOpen,
 		proto.OpSessionDescribe, proto.OpReadAt, proto.OpWriteAt,
-		proto.OpConnHeartbeat, proto.OpStorerRegister, proto.OpLinkHeartbeat:
+		proto.OpConnHeartbeat, proto.OpStorerRegister, proto.OpLinkHeartbeat,
+		proto.OpSessionPause, proto.OpSessionResume, proto.OpCompactRenegotiate:
 		return true
 	default:
 		return false
@@ -227,17 +230,21 @@ func validateRequestShape(profile ConnectionProfile, header proto.Header, body [
 	case proto.OpSessionOpen:
 		switch profile {
 		case ClientFacingProfile:
-			if _, _, err := proto.ParseSessionOpenRequestBodyWithCompactVersions(body); err != nil {
-				return proto.StatusBadBody
-			}
-		case StorerLinkProfile:
-			if _, err := proto.ParseCompactVersions(body); err != nil {
+			if _, err := proto.ParseSessionOpenRequestBody(body); err != nil {
 				return proto.StatusBadBody
 			}
 		default:
 			if len(body) != 0 {
 				return proto.StatusBadBody
 			}
+		}
+	case proto.OpSessionPause, proto.OpSessionResume:
+		if len(body) != 0 {
+			return proto.StatusBadBody
+		}
+	case proto.OpCompactRenegotiate:
+		if _, err := proto.ParseCompactVersions(body); err != nil {
+			return proto.StatusBadBody
 		}
 	case proto.OpSessionDescribe:
 		if len(body) != 0 {
@@ -292,7 +299,8 @@ func sessionIDShapeValid(flags uint8, opCode uint8, sessionID uint64) bool {
 		proto.OpConnHeartbeat, proto.OpLinkHeartbeat, proto.OpStorerRegister:
 		return sessionID == 0
 	case proto.OpSessionDescribe, proto.OpReadAt, proto.OpWriteAt,
-		proto.OpSessionCloseNotice, proto.OpSessionDataChangedNotice:
+		proto.OpSessionCloseNotice, proto.OpSessionDataChangedNotice,
+		proto.OpSessionPause, proto.OpSessionResume, proto.OpCompactRenegotiate:
 		return sessionID != 0
 	default:
 		return true

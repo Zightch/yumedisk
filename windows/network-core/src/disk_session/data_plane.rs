@@ -40,6 +40,7 @@ impl DiskSession {
         }
 
         loop {
+            self.io_gate.wait_until_resumed()?;
             let binding = self.current_binding()?;
             let request_id = binding.connection.allocate_request_id();
             let payload = ReadAtRequest {
@@ -117,6 +118,7 @@ impl DiskSession {
         }
 
         loop {
+            self.io_gate.wait_until_resumed()?;
             let binding = self.current_binding()?;
             let request_id = binding.connection.allocate_request_id();
             let compact_version = binding

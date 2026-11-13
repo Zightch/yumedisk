@@ -194,6 +194,15 @@ fn serve_harness_connection(mut stream: TcpStream, stop: Arc<AtomicBool>) {
                 next_session_id += 1;
                 Some((session_id, Vec::new()))
             }
+            ClientOperationCode::CompactRenegotiate => {
+                let mut body = Vec::new();
+                body.extend_from_slice(&0u16.to_be_bytes());
+                body.push(1);
+                body.push(0);
+                body.extend_from_slice(&0u16.to_be_bytes());
+                Some((header.session_id, body))
+            }
+            ClientOperationCode::SessionResume => Some((header.session_id, Vec::new())),
             ClientOperationCode::SessionDescribe => {
                 let mut body = Vec::new();
                 body.extend_from_slice(&4096u64.to_be_bytes());

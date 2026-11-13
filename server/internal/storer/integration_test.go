@@ -63,7 +63,9 @@ func TestWholeRuntimeMinimalClosure(t *testing.T) {
 	if sessionID == 0 {
 		t.Fatal("expected non-zero session id")
 	}
+	resumeTestSession(t, conn, sessionID, &requestID)
 	requestID++
+	resumeTestSession(t, conn, sessionID, &requestID)
 
 	describeResp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionDescribe, requestID, sessionID, nil))
 	describeHeader := mustParseHeader(t, describeResp)
@@ -167,7 +169,9 @@ func TestWholeRuntimeCloseNoticeAcceptsNonNormalReason(t *testing.T) {
 	if sessionID == 0 {
 		t.Fatal("expected non-zero session id")
 	}
+	resumeTestSession(t, conn, sessionID, &requestID)
 	requestID++
+	resumeTestSession(t, conn, sessionID, &requestID)
 
 	if err := transport.WriteFrame(conn, buildNotice(
 		proto.OpSessionCloseNotice,
@@ -235,6 +239,7 @@ func TestWholeRuntimeSecondClientOpenIsRejectedButAuthIDStaysValid(t *testing.T)
 	if openHeaderOne.StatusCode != proto.StatusOK {
 		t.Fatalf("first open status: %d", openHeaderOne.StatusCode)
 	}
+	resumeTestSession(t, connOne, openHeaderOne.SessionID, &requestIDOne)
 
 	connTwo, err := net.Dial("tcp", cfg.Whole.ListenAddr)
 	if err != nil {
@@ -288,6 +293,7 @@ func TestWholeRuntimeSecondClientOpenIsRejectedButAuthIDStaysValid(t *testing.T)
 	if retryOpenHeaderTwo.SessionID == 0 {
 		t.Fatal("expected non-zero retry session id")
 	}
+	resumeTestSession(t, connTwo, retryOpenHeaderTwo.SessionID, &requestIDTwo)
 
 	cancel()
 	select {
@@ -352,6 +358,7 @@ func TestWholeRuntimeSupportsRWAndROSessionsTogether(t *testing.T) {
 	}
 	rwSessionID := rwOpenHeader.SessionID
 	rwRequestID++
+	resumeTestSession(t, rwConn, rwSessionID, &rwRequestID)
 
 	roConnOne, err := net.Dial("tcp", cfg.Whole.ListenAddr)
 	if err != nil {
@@ -368,6 +375,7 @@ func TestWholeRuntimeSupportsRWAndROSessionsTogether(t *testing.T) {
 	}
 	roSessionIDOne := roOpenHeaderOne.SessionID
 	roRequestIDOne++
+	resumeTestSession(t, roConnOne, roSessionIDOne, &roRequestIDOne)
 
 	roConnTwo, err := net.Dial("tcp", cfg.Whole.ListenAddr)
 	if err != nil {
@@ -383,6 +391,7 @@ func TestWholeRuntimeSupportsRWAndROSessionsTogether(t *testing.T) {
 		t.Fatalf("ro open two status: %d", roOpenHeaderTwo.StatusCode)
 	}
 	roRequestIDTwo++
+	resumeTestSession(t, roConnTwo, roOpenHeaderTwo.SessionID, &roRequestIDTwo)
 
 	rwDescribeResp := mustRoundTrip(t, rwConn, buildRequest(proto.OpSessionDescribe, rwRequestID, rwSessionID, nil))
 	rwDescribeHeader := mustParseHeader(t, rwDescribeResp)
@@ -549,7 +558,7 @@ func TestStorerRuntimeServesDataPlaneWithoutClientAuth(t *testing.T) {
 		t.Fatalf("expected auth op to be unsupported, got %d", header.StatusCode)
 	}
 
-	openResp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionOpen, 3, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions())))
+	openResp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionOpen, 3, 0, nil))
 	openHeader := mustParseHeader(t, openResp)
 	if openHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("session open status: %d", openHeader.StatusCode)
@@ -558,6 +567,8 @@ func TestStorerRuntimeServesDataPlaneWithoutClientAuth(t *testing.T) {
 	if sessionID == 0 {
 		t.Fatal("expected non-zero storer session id")
 	}
+	resumeRequestID := uint64(90)
+	resumeTestSession(t, conn, sessionID, &resumeRequestID)
 
 	writePayload := append(proto.BuildReadWriteBody(16, 4), []byte("DATA")...)
 	writeResp := mustRoundTrip(t, conn, buildRequest(proto.OpWriteAt, 4, sessionID, writePayload))
@@ -664,6 +675,16 @@ func reserveLocalAddr(t *testing.T) string {
 		t.Fatalf("unexpected listener addr type: %T", listener.Addr())
 	}
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(tcpAddr.Port))
+}
+
+// resumeTestSession leaves the paused state every session opens in.
+func resumeTestSession(t *testing.T, conn net.Conn, sessionID uint64, requestID *uint64) {
+	t.Helper()
+	resp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionResume, *requestID, sessionID, nil))
+	if header := mustParseHeader(t, resp); header.StatusCode != proto.StatusOK {
+		t.Fatalf("resume status: %d", header.StatusCode)
+	}
+	*requestID++
 }
 
 func mustRoundTrip(t *testing.T, conn net.Conn, payload []byte) []byte {

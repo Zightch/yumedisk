@@ -35,26 +35,16 @@ func (b *testGatewayBackend) DisconnectRoute() {
 	b.routes.DisconnectConnection(0)
 }
 
-func (b *testGatewayBackend) Open(connectionID uint64, _ route.Entry, compactVersions []uint16) (session.OpenResult, error) {
-	serverVersions := proto.DefaultCompactVersions()
-	selected, warning, err := proto.SelectCompactVersion(compactVersions, serverVersions)
-	if err != nil {
-		return session.OpenResult{}, session.ErrCompactVersionMismatch
-	}
+func (b *testGatewayBackend) Open(connectionID uint64, _ route.Entry) (session.OpenResult, error) {
 	desc, err := b.sessions.Open(connectionID)
 	if err != nil {
 		return session.OpenResult{}, err
 	}
-	if !b.sessions.SetCompactVersion(desc.ID, selected) {
+	if err := b.sessions.Resume(desc.ID); err != nil {
 		b.sessions.Close(desc.ID)
 		return session.OpenResult{}, session.ErrSessionUnavailable
 	}
-	return session.OpenResult{
-		SessionID:              desc.ID,
-		SelectedCompactVersion: selected,
-		ServerCompactVersions:  serverVersions,
-		Warning:                warning,
-	}, nil
+	return session.OpenResult{SessionID: desc.ID}, nil
 }
 
 func (b *testGatewayBackend) CloseConnection(connectionID uint64) {

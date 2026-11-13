@@ -208,6 +208,52 @@ fn add_network_draft_item_rejects_known_backend_conflict_and_closes_session() {
         write_frame(&mut stream, &session_open_response)
             .expect("session open response should be writable");
 
+        let renegotiate = read_frame_into(&mut stream, &mut buffer)
+            .expect("renegotiate should be readable")
+            .to_vec();
+        let renegotiate_header =
+            parse_request_header(&renegotiate).expect("renegotiate header should parse");
+        assert_eq!(
+            renegotiate_header.op_code,
+            ClientOperationCode::CompactRenegotiate
+        );
+        let mut renegotiate_body = Vec::new();
+        renegotiate_body.extend_from_slice(&0u16.to_be_bytes());
+        renegotiate_body.push(1);
+        renegotiate_body.push(0);
+        renegotiate_body.extend_from_slice(&0u16.to_be_bytes());
+        let renegotiate_response = ProtocolHeader {
+            protocol_version: PROTOCOL_VERSION,
+            header_len: HEADER_SIZE as u8,
+            op_code: ClientOperationCode::CompactRenegotiate,
+            flags: FLAG_RESPONSE,
+            status_code: ProtocolStatusCode::Ok,
+            reserved: 0,
+            request_id: renegotiate_header.request_id,
+            session_id: 77,
+        }
+        .encode(&renegotiate_body);
+        write_frame(&mut stream, &renegotiate_response)
+            .expect("renegotiate response should be writable");
+
+        let resume = read_frame_into(&mut stream, &mut buffer)
+            .expect("resume should be readable")
+            .to_vec();
+        let resume_header = parse_request_header(&resume).expect("resume header should parse");
+        assert_eq!(resume_header.op_code, ClientOperationCode::SessionResume);
+        let resume_response = ProtocolHeader {
+            protocol_version: PROTOCOL_VERSION,
+            header_len: HEADER_SIZE as u8,
+            op_code: ClientOperationCode::SessionResume,
+            flags: FLAG_RESPONSE,
+            status_code: ProtocolStatusCode::Ok,
+            reserved: 0,
+            request_id: resume_header.request_id,
+            session_id: 77,
+        }
+        .encode(&[]);
+        write_frame(&mut stream, &resume_response).expect("resume response should be writable");
+
         let session_describe = read_frame_into(&mut stream, &mut buffer)
             .expect("session describe should be readable")
             .to_vec();

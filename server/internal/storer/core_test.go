@@ -231,16 +231,24 @@ func TestRWWriteDoesNotWaitForBlockedRODataChangedNotifier(t *testing.T) {
 	if !ok {
 		t.Fatal("missing ro export")
 	}
-	if _, err := rwExport.SessionService().Open(1); err != nil {
+	rwSession, err := rwExport.SessionService().Open(1)
+	if err != nil {
 		t.Fatalf("open rw session: %v", err)
 	}
-	if _, err := roExport.SessionService().Open(2); err != nil {
+	if err := rwExport.SessionService().Resume(rwSession.ID); err != nil {
+		t.Fatalf("resume rw session: %v", err)
+	}
+	roSession, err := roExport.SessionService().Open(2)
+	if err != nil {
 		t.Fatalf("open ro session: %v", err)
+	}
+	if err := roExport.SessionService().Resume(roSession.ID); err != nil {
+		t.Fatalf("resume ro session: %v", err)
 	}
 
 	writeDone := make(chan error, 1)
 	go func() {
-		writeDone <- rwExport.SessionService().Write(1, 0, []byte("YUME"))
+		writeDone <- rwExport.SessionService().Write(rwSession.ID, 0, []byte("YUME"))
 	}()
 	select {
 	case err := <-writeDone:
@@ -295,6 +303,9 @@ func TestNewCoreUsesMemoryBackend(t *testing.T) {
 	session, err := export.SessionService().Open(1)
 	if err != nil {
 		t.Fatalf("open session: %v", err)
+	}
+	if err := export.SessionService().Resume(session.ID); err != nil {
+		t.Fatalf("resume session: %v", err)
 	}
 	if err := export.SessionService().Write(session.ID, 0, []byte("RAM")); err != nil {
 		t.Fatalf("write: %v", err)

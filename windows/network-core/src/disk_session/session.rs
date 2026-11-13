@@ -26,6 +26,7 @@ use crate::session_describer::SessionMetadata;
 use super::CompactContextCache;
 use super::DiskSession;
 use super::DiskSessionLifecycle;
+use super::IoGate;
 use super::STATE_CLOSED;
 use super::STATE_CLOSING;
 use super::STATE_OPEN;
@@ -55,6 +56,7 @@ impl DiskSession {
             runtime_config,
             reconnect: None,
             compact_context: Arc::new(CompactContextCache::new()),
+            io_gate: Arc::new(IoGate::new()),
         })
     }
 
@@ -139,6 +141,7 @@ impl DiskSession {
             runtime_config,
             reconnect: Some(reconnect),
             compact_context: Arc::new(CompactContextCache::new()),
+            io_gate: Arc::new(IoGate::new()),
         })
     }
 
@@ -345,6 +348,38 @@ impl DiskSession {
             return Err(NetworkClientError::SessionUnavailable);
         }
         Ok(())
+    }
+
+    /// 暂停 → 把队列里的旧版本帧解回 raw → 重协商 → 恢复。只有 Paused 状态
+    /// 允许换版本。失败时尝试 Resume，让会话继续用旧版本工作。
+    pub fn renegotiate_compact(&self, compact_versions: &[u16]) -> Result<u16, NetworkClientError> {
+        self.ensure_usable()?;
+        let binding = self.current_binding()?;
+        let session_id = binding.session_id;
+        let opener = crate::session_opener::SessionOpener::new(binding.connection.clone());
+
+        self.io_gate.pause();
+        binding.connection.set_session_paused(session_id, true)?;
+        let result = (|| {
+            opener.pause(session_id)?;
+            binding
+                .connection
+                .rewrite_session_normal_frames(session_id)?;
+            let info = opener.renegotiate(session_id, compact_versions)?;
+            opener.resume(session_id)?;
+            Ok(info.selected_compact_version)
+        })();
+        if result.is_err() {
+            let _ = opener.resume(session_id);
+        }
+        let _ = binding.connection.set_session_paused(session_id, false);
+        self.io_gate.resume();
+
+        let selected = result?;
+        if let Some(reconnect) = &self.reconnect {
+            reconnect.set_compact_versions(compact_versions.to_vec());
+        }
+        Ok(selected)
     }
 
     pub fn close(&self) -> Result<(), NetworkClientError> {
