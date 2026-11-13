@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestMinSavings(t *testing.T) {
 	cases := []struct{ size, want int }{
@@ -101,14 +105,31 @@ func TestParseRow(t *testing.T) {
 	fields := []string{
 		"rust", "fat32", "fat-span", "meta", "4096", "id-1", "structured",
 		"zstd-3", "1000", "zstd-3", "1000", "2000", "1900", "1800", "2100", "2050",
-		"14800", "16500", "35000",
+		"14800", "16500", "35000", "repeat",
 	}
 	item, err := parseRow(fields)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if item.side != "rust" || item.content != "meta" || item.payload != "structured" ||
-		item.size != 4096 || item.z1 != 2000 || item.z3ns != 35000 {
+		item.feature != "repeat" || item.size != 4096 || item.z1 != 2000 || item.z3ns != 35000 {
 		t.Fatalf("unexpected row: %+v", item)
+	}
+}
+
+func TestReadTrace(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "trace.tsv")
+	content := "meta\tread\t0\t4096\njpg\tread\t16384\t61440\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := readTrace(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[0].phase != "meta" || entries[0].length != 4096 ||
+		entries[1].phase != "jpg" || entries[1].length != 61440 {
+		t.Fatalf("unexpected entries: %+v", entries)
 	}
 }

@@ -8,9 +8,30 @@ use super::protocol_client::ProtocolStatusCode;
 use super::protocol_client::SessionOpenRequest;
 use super::protocol_client::SessionOpenResponse;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOpenInfo {
+    pub session_id: u64,
+    pub selected_compact_version: u16,
+    pub server_compact_versions: Vec<u16>,
+    pub warning: u8,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionOpener {
     connection: Arc<GatewayConnection>,
+}
+
+/// 客户端按挂载的 cache 开关决定 compact 广告集：cache 关用版本 2，cache 开
+/// 用版本 3；两者都保留版本 1 作为旧服务端的降级，版本 0 始终在集合里。
+pub fn compact_versions_for_cache(cache_enabled: bool) -> Vec<u16> {
+    let mut versions = vec![compact::VERSION_RAW];
+    for version in compact::supported_versions() {
+        if !cache_enabled && *version > compact::VERSION_V2 {
+            continue;
+        }
+        versions.push(*version);
+    }
+    versions
 }
 
 impl SessionOpener {
@@ -18,12 +39,19 @@ impl SessionOpener {
         Self { connection }
     }
 
-    pub fn open(&self, grant: &AuthGrant) -> Result<u64, NetworkClientError> {
+    /// `compact_versions` 是本次会话要广告的集合；重连时必须复用首次的集合。
+    pub fn open(
+        &self,
+        grant: &AuthGrant,
+        compact_versions: &[u16],
+    ) -> Result<SessionOpenInfo, NetworkClientError> {
         self.connection.begin_session_open()?;
 
+        let compact_versions = compact_versions.to_vec();
         let request_id = self.connection.allocate_request_id();
         let payload = SessionOpenRequest {
             auth_id: grant.auth_id(),
+            compact_versions,
         }
         .encode_request(request_id)
         .map_err(NetworkClientError::Protocol)?;
@@ -49,13 +77,21 @@ impl SessionOpener {
                 return Err(error);
             }
         };
-        if let Err(error) = self.connection.finish_session_open(response.session_id) {
+        if let Err(error) = self.connection.finish_session_open_with_compact_version(
+            response.session_id,
+            response.selected_compact_version,
+        ) {
             self.connection.fail_session_open();
             return Err(error);
         }
         self.connection.consume_auth_grant(grant.auth_id());
 
-        Ok(response.session_id)
+        Ok(SessionOpenInfo {
+            session_id: response.session_id,
+            selected_compact_version: response.selected_compact_version,
+            server_compact_versions: response.server_compact_versions,
+            warning: response.warning,
+        })
     }
 }
 
@@ -82,6 +118,9 @@ fn map_session_open_error<'a>(
         ProtocolClientError::GatewayStatus(ProtocolStatusCode::ErrSessionOpenRejected) => {
             NetworkClientError::OpenRejected
         }
+        ProtocolClientError::GatewayStatus(ProtocolStatusCode::ErrCompressionVersionMismatch) => {
+            NetworkClientError::CompressionVersionMismatch
+        }
         other => NetworkClientError::Protocol(other),
     }
 }
@@ -106,6 +145,27 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn cache_profile_selects_compact_versions() {
+        assert_eq!(
+            super::compact_versions_for_cache(false),
+            vec![
+                compact::VERSION_RAW,
+                compact::VERSION_V1,
+                compact::VERSION_V2
+            ]
+        );
+        assert_eq!(
+            super::compact_versions_for_cache(true),
+            vec![
+                compact::VERSION_RAW,
+                compact::VERSION_V1,
+                compact::VERSION_V2,
+                compact::VERSION_V3,
+            ]
+        );
+    }
+
+    #[test]
     fn session_open_returns_session_id_after_authorization() {
         let disk_id = "A1b2C3d4E5f6G7h8";
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
@@ -122,8 +182,27 @@ mod tests {
             let header =
                 crate::network::parse_request_header(&request).expect("parse session open");
             assert_eq!(header.op_code, ClientOperationCode::SessionOpen);
-            assert_eq!(&request[HEADER_SIZE..], &88u64.to_be_bytes());
+            assert_eq!(&request[HEADER_SIZE..HEADER_SIZE + 8], &88u64.to_be_bytes());
+            assert_eq!(request[HEADER_SIZE + 8], 3);
+            assert_eq!(
+                &request[HEADER_SIZE + 9..HEADER_SIZE + 11],
+                &0u16.to_be_bytes()
+            );
+            assert_eq!(
+                &request[HEADER_SIZE + 11..HEADER_SIZE + 13],
+                &1u16.to_be_bytes()
+            );
+            assert_eq!(
+                &request[HEADER_SIZE + 13..HEADER_SIZE + 15],
+                &2u16.to_be_bytes()
+            );
 
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u16.to_be_bytes());
+            body.push(2);
+            body.push(0);
+            body.extend_from_slice(&0u16.to_be_bytes());
+            body.extend_from_slice(&1u16.to_be_bytes());
             let response = ProtocolHeader {
                 protocol_version: PROTOCOL_VERSION,
                 header_len: HEADER_SIZE as u8,
@@ -134,7 +213,7 @@ mod tests {
                 request_id: header.request_id,
                 session_id: 77,
             }
-            .encode(&[]);
+            .encode(&body);
             write_frame(&mut stream, &response).expect("write session open response");
             thread::sleep(Duration::from_millis(20));
         });
@@ -147,8 +226,13 @@ mod tests {
             .register_auth_grant(grant.auth_id(), grant.disk_id().to_string())
             .expect("register auth grant should succeed");
 
-        let session_id = opener.open(&grant).expect("open should succeed");
-        assert_eq!(session_id, 77);
+        let open_info = opener
+            .open(&grant, &super::compact_versions_for_cache(false))
+            .expect("open should succeed");
+        assert_eq!(open_info.session_id, 77);
+        assert_eq!(open_info.selected_compact_version, 1);
+        assert_eq!(open_info.server_compact_versions, vec![0, 1]);
+        assert_eq!(open_info.warning, 0);
         assert!(connection.is_session_active(77));
         assert_eq!(connection.phase_name(), "idle");
 
@@ -162,7 +246,9 @@ mod tests {
         let opener = SessionOpener::new(connection);
         let grant = AuthGrant::new("A1b2C3d4E5f6G7h8", 88).expect("grant should build");
 
-        let error = opener.open(&grant).expect_err("open should fail");
+        let error = opener
+            .open(&grant, &super::compact_versions_for_cache(false))
+            .expect_err("open should fail");
         assert_eq!(error.to_string(), "session-unavailable");
     }
 
@@ -207,7 +293,9 @@ mod tests {
             .register_auth_grant(grant.auth_id(), grant.disk_id().to_string())
             .expect("register auth grant should succeed");
 
-        let error = opener.open(&grant).expect_err("open should fail");
+        let error = opener
+            .open(&grant, &super::compact_versions_for_cache(false))
+            .expect_err("open should fail");
         assert_eq!(error.to_string(), "open-rejected");
         assert_eq!(connection.auth_grant_count(), 1);
 

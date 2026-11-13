@@ -14,8 +14,16 @@ type Metadata struct {
 }
 
 type Record struct {
-	ID         uint64
-	Connection uint64
-	Closing    bool
-	Metadata   Metadata
+	ID             uint64
+	Connection     uint64
+	Closing        bool
+	CompactVersion uint16
+	Metadata       Metadata
+}
+
+type OpenResult struct {
+	SessionID              uint64
+	SelectedCompactVersion uint16
+	ServerCompactVersions  []uint16
+	Warning                uint8
 }

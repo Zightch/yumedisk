@@ -7,16 +7,17 @@ use std::collections::HashMap;
 
 use crate::codec::Codec;
 
-const SAVING_RADIUS: f64 = 0.5;
-const CPU_RADIUS: f64 = 10.0;
+const SAVING_RADIUS: f64 = 0.25;
+const CPU_RADIUS: f64 = 0.5;
 const MARGIN_RATIO: f64 = 0.01;
-const EXPLORE_EVERY: u32 = 128;
+const EXPLORE_EVERY: u32 = 256;
 const DISCOUNT: f64 = 0.95;
 const ALPHA: f64 = 0.05;
 const DEFAULT_GBPS: f64 = 0.1;
 const MAX_BUCKETS: usize = 256;
 const BANDWIDTH_LAG: f64 = 0.1;
 const BANDWIDTH_JUMP: f64 = 4.0;
+const STALE_FRAMES: u32 = 4;
 
 const ARMS: [Codec; 3] = [Codec::Zstd1, Codec::Zstd3, Codec::ZstdHigh];
 
@@ -29,6 +30,8 @@ pub struct BandwidthEstimator {
     gbps: f64,
     samples: u32,
     large: u32,
+    frames: u32,
+    last_sample: u32,
 }
 
 impl BandwidthEstimator {
@@ -37,7 +40,8 @@ impl BandwidthEstimator {
     }
 
     pub fn observe(&mut self, bytes: usize, busy_ns: i64) {
-        if bytes < 8 * 1024 || busy_ns < 1_000 {
+        self.frames = self.frames.saturating_add(1);
+        if bytes < 4 * 1024 || busy_ns < 1_000 {
             return;
         }
         let sample = (8.0 * bytes as f64 / busy_ns as f64).clamp(0.001, 100.0);
@@ -55,6 +59,12 @@ impl BandwidthEstimator {
             self.gbps = (1.0 - BANDWIDTH_LAG) * self.gbps + BANDWIDTH_LAG * sample;
         }
         self.samples += 1;
+        self.last_sample = self.frames;
+    }
+
+    /// 最近 `threshold` 帧都没有采到有效带宽样本。
+    pub fn stale(&self, threshold: u32) -> bool {
+        self.samples == 0 || self.frames.saturating_sub(self.last_sample) > threshold
     }
 
     pub fn gbps(&self) -> f64 {
@@ -64,6 +74,52 @@ impl BandwidthEstimator {
             self.gbps
         }
     }
+}
+
+/// 带宽未知时按三条带宽列的最小最大后悔值兜底。
+fn minimax_code(b: &AdaptiveBucket) -> Option<Codec> {
+    const BANDS: [f64; 3] = [1.0, 0.1, 0.02];
+    let mut arms: Vec<(Codec, f64, f64, bool)> = vec![(Codec::Raw, 0.0, 0.0, true)];
+    for (index, code) in ARMS.iter().enumerate() {
+        let arm = &b.arms[index];
+        arms.push((*code, arm.saving, arm.cpu, arm.n > 0.0));
+    }
+    let mut best = Codec::Raw;
+    let mut best_regret = f64::INFINITY;
+    let mut found = false;
+    for &(code, saving, cpu, ok) in &arms {
+        if !ok {
+            continue;
+        }
+        if code != Codec::Raw {
+            found = true;
+        }
+        let mut worst: f64 = 0.0;
+        for band in BANDS {
+            let cost = 8.0 * (1.0 - saving) / band + cpu;
+            let mut lowest = 8.0 / band;
+            for &(_, other_saving, other_cpu, other_ok) in &arms {
+                if !other_ok {
+                    continue;
+                }
+                let value = 8.0 * (1.0 - other_saving) / band + other_cpu;
+                if value < lowest {
+                    lowest = value;
+                }
+            }
+            if lowest > 0.0 {
+                let regret = cost / lowest - 1.0;
+                if regret > worst {
+                    worst = regret;
+                }
+            }
+        }
+        if worst < best_regret {
+            best_regret = worst;
+            best = code;
+        }
+    }
+    if found { Some(best) } else { None }
 }
 
 /// 按桶维护三个压缩码的 EWMA，并按带宽估计选码。
@@ -140,12 +196,18 @@ impl AdaptivePolicy {
             return Codec::Raw;
         }
         self.calls += 1;
+        let stale = self.bandwidth.stale(STALE_FRAMES);
         let bps = self.bandwidth.gbps();
         let explore = self.calls % EXPLORE_EVERY == 0;
         let (chosen, explored) = {
             let Some(b) = self.bucket_mut(bucket) else {
                 return Codec::Raw;
             };
+            if stale {
+                if let Some(code) = minimax_code(b) {
+                    return code;
+                }
+            }
             let mut ucb = [0.0; 3];
             let mut lcb = [0.0; 3];
             for index in 0..3 {
@@ -311,10 +373,10 @@ mod tests {
     #[test]
     fn bandwidth_estimator_ignores_small_samples() {
         let mut estimator = BandwidthEstimator::new();
-        estimator.observe(8 * 1024 - 1, 1000);
-        estimator.observe(8 * 1024, 999);
+        estimator.observe(4 * 1024 - 1, 1000);
+        estimator.observe(4 * 1024, 999);
         assert!((estimator.gbps() - 0.1).abs() < 1e-9);
-        estimator.observe(8 * 1024, 1000);
+        estimator.observe(4 * 1024, 1000);
         assert!(estimator.gbps() > 1.0);
     }
 
@@ -337,6 +399,28 @@ mod tests {
     }
 
     #[test]
+    fn estimator_staleness() {
+        let mut estimator = BandwidthEstimator::new();
+        assert!(estimator.stale(4));
+        estimator.observe(16384, 131072);
+        assert!(!estimator.stale(4));
+        for _ in 0..4 {
+            estimator.observe(64, 1_000);
+        }
+        assert!(!estimator.stale(4));
+        estimator.observe(64, 1_000);
+        assert!(estimator.stale(4));
+    }
+
+    #[test]
+    fn policy_falls_back_to_minimax_when_stale() {
+        let mut policy = AdaptivePolicy::new();
+        policy.seed("b", Codec::Zstd1, 0.4, 1.0, 8.0);
+        policy.seed("b", Codec::Zstd3, 0.45, 6.0, 8.0);
+        assert_eq!(policy.choose("b", 32768), Codec::Zstd1);
+    }
+
+    #[test]
     fn policy_uses_bandwidth() {
         let mut low = new_test_policy(0.02);
         let mut high = new_test_policy(1.0);
@@ -351,7 +435,7 @@ mod tests {
     #[test]
     fn policy_explores_on_a_token() {
         let mut policy = AdaptivePolicy::new();
-        for _ in 0..127 {
+        for _ in 0..255 {
             assert_eq!(policy.choose("b", 32768), Codec::Raw);
         }
         assert_eq!(policy.choose("b", 32768), Codec::Zstd1);

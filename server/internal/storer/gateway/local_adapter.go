@@ -80,16 +80,12 @@ func (b *LocalAdapter) NotifySessionDataChanged(sessionID uint64) {
 	b.dataChangedHandler.NotifyRouteSessionDataChanged(b.roRouteConnectionID, sessionID)
 }
 
-func (b *LocalAdapter) Open(connectionID uint64, entry route.Entry) (uint64, error) {
+func (b *LocalAdapter) Open(connectionID uint64, entry route.Entry, compactVersions []uint16) (session.OpenResult, error) {
 	dataPlane, ok := b.dataPlanesByRoute[entry.ConnectionID]
 	if !ok {
-		return 0, session.ErrSessionUnavailable
+		return session.OpenResult{}, session.ErrSessionUnavailable
 	}
-	desc, err := dataPlane.Open(connectionID)
-	if err != nil {
-		return 0, err
-	}
-	return desc.ID, nil
+	return dataPlane.Open(connectionID, compactVersions)
 }
 
 func (b *LocalAdapter) RoundTrip(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {

@@ -151,6 +151,29 @@ TCP
 
 协议层只定义 open 失败这一事实，不定义统一失败业务语义。
 
+## SessionOpen
+
+### 请求 body
+
+```text
+version_count: u8
+compact_versions: u16[version_count]
+```
+
+- 由 gateway 从 client-facing `SessionOpen` 原样转发
+- 不再携带 `auth_id`；这条边的认证由 `StorerRegister` 完成
+
+### 成功响应 body
+
+```text
+selected_compact_version: u16
+server_version_count: u8
+warning: u8
+server_compact_versions: u16[server_version_count]
+```
+
+storer 负责选择版本并返回完整服务端版本集；gateway 只透传。
+
 ## Route-Facing SessionDescribe
 
 ### 请求

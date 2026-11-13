@@ -89,13 +89,19 @@ fn serve_attach(stream: &mut std::net::TcpStream, buffer: &mut [u8], session_id:
         session_open_header.op_code,
         ClientOperationCode::SessionOpen
     );
+    let mut open_body = Vec::new();
+    open_body.extend_from_slice(&1u16.to_be_bytes());
+    open_body.push(2);
+    open_body.push(0);
+    open_body.extend_from_slice(&0u16.to_be_bytes());
+    open_body.extend_from_slice(&1u16.to_be_bytes());
     write_frame(
         &mut *stream,
         &response(
             ClientOperationCode::SessionOpen,
             session_open_header.request_id,
             session_id,
-            &[],
+            &open_body,
         ),
     )
     .expect("session open response should arrive");

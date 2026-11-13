@@ -4,6 +4,7 @@ use super::*;
 use crate::matrix_runtime::ConnectionGeneration;
 use crate::matrix_runtime::MatrixEvent;
 use crate::protocol_client::SessionDataChangedNotice;
+use crate::session_opener::compact_versions_for_cache;
 use std::net::TcpListener;
 use std::thread;
 
@@ -26,6 +27,7 @@ fn open_session_runs_attach_in_core_and_publishes_matrix_binding() {
                 .expect("claim code should parse"),
             reconnect: ReconnectPolicy::Disabled,
             runtime_config: NetworkRuntimeConfigHandle::default(),
+            compact_versions: compact_versions_for_cache(false),
         })
         .expect("core attach should succeed");
 
@@ -69,6 +71,7 @@ fn auto_session_reconnect_updates_matrix_to_the_new_generation() {
                 .expect("claim code should parse"),
             reconnect: ReconnectPolicy::Auto,
             runtime_config: NetworkRuntimeConfigHandle::default(),
+            compact_versions: compact_versions_for_cache(false),
         })
         .expect("initial auto session should open");
 
@@ -200,6 +203,7 @@ fn shutdown_prevents_an_inflight_open_from_publishing_a_session() {
                 .expect("claim code should parse"),
             reconnect: ReconnectPolicy::Auto,
             runtime_config: NetworkRuntimeConfigHandle::default(),
+            compact_versions: compact_versions_for_cache(false),
         })
     });
 

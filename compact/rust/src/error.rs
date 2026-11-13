@@ -14,6 +14,8 @@ pub enum CompactError {
     NotSolidByte,
     /// 压缩码不在已知范围内。
     UnknownCodec(u8),
+    /// compact 组件版本不受当前构建支持。
+    UnsupportedVersion(u16),
     /// 压缩后的 body 超过协议允许的最大载荷长度。
     BodyTooLarge { len: usize },
     /// 声明的解压长度非法。
@@ -36,6 +38,8 @@ pub enum CompactError {
     OutputTooLarge { limit: usize },
     /// 压缩流结束后还有多余字节。
     TrailingBytes { remaining: usize },
+    /// 变换要求输入长度是某个步长的整数倍。
+    InvalidTransformLength { len: usize, stride: usize },
     /// 压缩器或解压器初始化失败。
     EncoderUnavailable,
 }
@@ -53,6 +57,9 @@ impl fmt::Display for CompactError {
             Self::EmptyInput => f.write_str("empty input cannot be encoded with this codec"),
             Self::NotSolidByte => f.write_str("input is not made of a single repeated byte"),
             Self::UnknownCodec(code) => write!(f, "unknown compression code {code}"),
+            Self::UnsupportedVersion(version) => {
+                write!(f, "unsupported compact version {version}")
+            }
             Self::BodyTooLarge { len } => {
                 write!(
                     f,
@@ -84,6 +91,9 @@ impl fmt::Display for CompactError {
             Self::TrailingBytes { remaining } => {
                 write!(f, "compressed stream has {remaining} trailing bytes")
             }
+            Self::InvalidTransformLength { len, stride } => {
+                write!(f, "transform needs a multiple of {stride} bytes, got {len}")
+            }
             Self::EncoderUnavailable => f.write_str("codec context is unavailable"),
         }
     }
@@ -97,6 +107,7 @@ impl CompactError {
             Self::EmptyInput => "empty_input",
             Self::NotSolidByte => "not_solid_byte",
             Self::UnknownCodec(_) => "unknown_codec",
+            Self::UnsupportedVersion(_) => "unsupported_version",
             Self::BodyTooLarge { .. } => "body_too_large",
             Self::InvalidExpectedLength { .. } => "invalid_expected_length",
             Self::TruncatedBody { .. } => "truncated_body",
@@ -108,6 +119,7 @@ impl CompactError {
             Self::LengthMismatch { .. } => "length_mismatch",
             Self::OutputTooLarge { .. } => "output_too_large",
             Self::TrailingBytes { .. } => "trailing_bytes",
+            Self::InvalidTransformLength { .. } => "invalid_transform_length",
             Self::EncoderUnavailable => "encoder_unavailable",
         }
     }

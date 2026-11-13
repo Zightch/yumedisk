@@ -28,14 +28,30 @@
 - 两个方向的所有编码都能解码；
 - 畸形输入的失败类别一致。
 
+## v2 向量
+
+`v2/` 固定版本 2 的码表：`0/1/2/3/4/5/6/255`（`4` 只用于验证 v2 Context 会拒绝它）。
+文件与 v1 相同，另有 `policy.json`：
+
+| 文件 | 内容 |
+| --- | --- |
+| `inputs.json` | 与 v1 相同的 18 条输入 |
+| `rust-encodings.json` / `go-encodings.json` | 每条输入 × 版本 2 候选码的 body（含 5 delta-u32、6 shuffle16） |
+| `malformed.json` | 畸形 body 与期望错误类别 |
+| `policy.json` | 每条输入在 0（未知带宽）和 1.0 Gbps 下，版本 2 Context 选出的码 |
+
+`policy.json` 由 Go 侧生成，Rust 和 Go 的测试都要求自己的版本 2 Context 复现这些码；
+任何一侧的分类、冻结表或变换顺序漂移都会被抓到。wire 向量仍只要求“能解码对方 body”。
+
 ## 重新生成
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File compact\scripts\refresh-vectors.ps1
 ```
 
-脚本先跑 Rust 生成 `inputs.json`、`rust-encodings.json`、`malformed.json`，再跑 Go
-生成 `go-encodings.json`。重新生成后必须同时跑两侧测试。
+脚本对 `v1/` 和 `v2/` 依次跑 Rust 生成 `inputs.json`、`rust-encodings.json`、
+`malformed.json`，再跑 Go 生成 `go-encodings.json`（v2 还会生成 `policy.json`）。
+重新生成后必须同时跑两侧测试：`cargo test --features bench` 和 `go test ./...`。
 
 ## 什么时候需要更新
 

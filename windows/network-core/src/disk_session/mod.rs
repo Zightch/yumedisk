@@ -25,6 +25,8 @@ use crate::protocol_client::ProtocolStatusCode;
 use crate::reconnectable_session::ReconnectSession;
 use crate::runtime_config::NetworkRuntimeConfigHandle;
 
+use compact::CompactContext;
+
 const STATE_OPEN: u8 = 0;
 const STATE_CLOSING: u8 = 1;
 const STATE_CLOSED: u8 = 2;
@@ -36,6 +38,111 @@ pub struct DiskSession {
     pub(super) lifecycle: Arc<DiskSessionLifecycle>,
     pub(super) runtime_config: NetworkRuntimeConfigHandle,
     pub(super) reconnect: Option<Arc<ReconnectSession>>,
+    pub(super) compact_context: Arc<CompactContextCache>,
+}
+
+/// 每个会话按版本复用的 compact Context 池。encode/decode 需要独占
+/// `&mut Context`，所以不能只留一个全局 Context；这里用小对象池，锁只保
+/// 护取出和放回，创建在锁外完成，避免 8 个读 worker 和写 worker 互相串行。
+pub(super) struct CompactContextCache {
+    pool: Mutex<ContextPool>,
+}
+
+const MAX_IDLE_CONTEXTS: usize = 8;
+
+struct ContextPool {
+    version: u16,
+    idle: Vec<CompactContext>,
+}
+
+impl CompactContextCache {
+    pub(super) fn new() -> Self {
+        Self {
+            pool: Mutex::new(ContextPool {
+                version: compact::VERSION_RAW,
+                idle: Vec::new(),
+            }),
+        }
+    }
+
+    /// 用指定版本的 Context 执行一次编解码；池为空时新建，版本变化时清空。
+    pub(super) fn with_context<R>(
+        &self,
+        version: u16,
+        run: impl FnOnce(&mut CompactContext) -> R,
+    ) -> Result<R, NetworkClientError> {
+        let mut pooled = self.checkout(version)?;
+        Ok(run(&mut pooled))
+    }
+
+    fn checkout(&self, version: u16) -> Result<PooledContext<'_>, NetworkClientError> {
+        {
+            let mut pool = self
+                .pool
+                .lock()
+                .map_err(|_| NetworkClientError::SessionUnavailable)?;
+            if pool.version != version {
+                pool.idle.clear();
+                pool.version = version;
+            }
+            if let Some(context) = pool.idle.pop() {
+                return Ok(PooledContext {
+                    cache: self,
+                    version,
+                    context: Some(context),
+                });
+            }
+        }
+        let context = CompactContext::for_version(version).map_err(|_| {
+            NetworkClientError::Protocol(ProtocolClientError::InvalidBody("compact_context"))
+        })?;
+        Ok(PooledContext {
+            cache: self,
+            version,
+            context: Some(context),
+        })
+    }
+}
+
+/// 从池里借出的 Context；Drop 时放回同一版本的池，池满或版本已变则丢弃。
+struct PooledContext<'a> {
+    cache: &'a CompactContextCache,
+    version: u16,
+    context: Option<CompactContext>,
+}
+
+impl std::ops::Deref for PooledContext<'_> {
+    type Target = CompactContext;
+
+    fn deref(&self) -> &Self::Target {
+        self.context.as_ref().expect("pooled compact context")
+    }
+}
+
+impl std::ops::DerefMut for PooledContext<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.context.as_mut().expect("pooled compact context")
+    }
+}
+
+impl Drop for PooledContext<'_> {
+    fn drop(&mut self) {
+        let Some(context) = self.context.take() else {
+            return;
+        };
+        let Ok(mut pool) = self.cache.pool.lock() else {
+            return;
+        };
+        if pool.version == self.version && pool.idle.len() < MAX_IDLE_CONTEXTS {
+            pool.idle.push(context);
+        }
+    }
+}
+
+impl fmt::Debug for CompactContextCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CompactContextCache")
+    }
 }
 
 pub(super) struct DiskSessionLifecycle {

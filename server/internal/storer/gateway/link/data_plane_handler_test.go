@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"yumedisk/compact"
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
@@ -24,7 +25,10 @@ func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
 	core := newLinkTestCore(t)
 	handler := newDataPlaneHandler(17, core.SessionService(), nil)
 
-	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil))
+	openResp, err := handler.HandlePayload(buildGatewayRequest(
+		proto.OpSessionOpen, 1, 0,
+		proto.BuildCompactVersionsBody([]uint16{compact.VersionRaw, compact.VersionV1}),
+	))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
@@ -104,7 +108,10 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 	core := newLinkTestCore(t)
 	handler := newDataPlaneHandler(20, core.SessionService(), nil)
 
-	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil))
+	openResp, err := handler.HandlePayload(buildGatewayRequest(
+		proto.OpSessionOpen, 1, 0,
+		proto.BuildCompactVersionsBody([]uint16{compact.VersionRaw, compact.VersionV1}),
+	))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
@@ -115,8 +122,8 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 
 	data := bytes.Repeat([]byte("ABCDEFGH"), 256)
 	writePayload := proto.BuildWriteRequestBody(128, data)
-	if writePayload[12] != proto.CompressZstd1 {
-		t.Fatalf("unexpected write compress code: got=%d want=%d", writePayload[12], proto.CompressZstd1)
+	if writePayload[12] != compact.CodecZstd1 {
+		t.Fatalf("unexpected write compress code: got=%d want=%d", writePayload[12], compact.CodecZstd1)
 	}
 	writeResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpWriteAt, 2, openHeader.SessionID, writePayload))
 	if err != nil {
@@ -136,8 +143,8 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 	if readHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("unexpected read status: %d", readHeader.StatusCode)
 	}
-	if readResp[proto.HeaderSize] != proto.CompressZstd1 {
-		t.Fatalf("unexpected read compress code: got=%d want=%d", readResp[proto.HeaderSize], proto.CompressZstd1)
+	if readResp[proto.HeaderSize] != compact.CodecZstd1 {
+		t.Fatalf("unexpected read compress code: got=%d want=%d", readResp[proto.HeaderSize], compact.CodecZstd1)
 	}
 	decoded, err := proto.ParseReadResponseBody(readResp[proto.HeaderSize:], uint32(len(data)))
 	if err != nil {
@@ -222,7 +229,7 @@ func TestLinkRuntimeHeartbeatIsNotStarvedByBlockedWriteCommitHook(t *testing.T) 
 		<-done
 	}()
 
-	if err := transport.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil)); err != nil {
+	if err := transport.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionOpen, 1, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions()))); err != nil {
 		t.Fatalf("write open request: %v", err)
 	}
 	buffer := make([]byte, transport.MaxPayloadSize)

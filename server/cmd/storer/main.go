@@ -10,6 +10,7 @@ import (
 
 	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/storer"
+	storegateway "yumedisk/server/internal/storer/gateway"
 )
 
 func main() {
@@ -26,6 +27,7 @@ func main() {
 		return
 	}
 
+	log.Printf("network compression_enabled=%t", cfg.Network.CompressionEnabled())
 	diskIDRW, err := cfg.DiskIDRW()
 	if err != nil {
 		log.Fatalf("resolve disk_id_rw: %v", err)
@@ -36,6 +38,16 @@ func main() {
 	} else if ok {
 		diskIDRO = value
 	}
+
+	stopWireStats := func() {}
+	if path := os.Getenv("YUMEDISK_WIRE_STATS"); path != "" {
+		stop, err := storegateway.StartWireStats(path)
+		if err != nil {
+			log.Fatalf("start wire stats: %v", err)
+		}
+		stopWireStats = stop
+	}
+	defer stopWireStats()
 
 	runtime, err := storer.NewRoleRuntime(cfg)
 	if err != nil {

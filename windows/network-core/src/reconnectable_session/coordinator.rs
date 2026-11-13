@@ -60,6 +60,7 @@ impl ReconnectCoordinator {
         connection: Arc<GatewayConnection>,
         session_id: u64,
         credentials: AuthCredentials,
+        compact_versions: Vec<u16>,
         expected_metadata: SessionMetadata,
     ) -> Result<Arc<ReconnectSession>, NetworkClientError> {
         let binding = {
@@ -91,6 +92,7 @@ impl ReconnectCoordinator {
             registration_key,
             logical_session_id,
             credentials,
+            compact_versions,
             expected_metadata,
             state: Mutex::new(ReconnectSessionState {
                 phase: RECONNECT_STATE_ONLINE,

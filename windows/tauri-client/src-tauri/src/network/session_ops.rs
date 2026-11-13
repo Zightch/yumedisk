@@ -81,6 +81,9 @@ fn open_session_with_mode(
         credentials,
         reconnect: ReconnectPolicy::Auto,
         runtime_config: NetworkRuntimeConfigHandle::new(runtime_config),
+        // 会话在磁盘配置确定之前打开，此时还不知道该盘最终是否开 cache；
+        // 按产品默认（cache 关）广告。开 cache 的盘会降级到版本 2。
+        compact_versions: network_core::client::compact_versions_for_cache(false),
     };
     runtime.open_session(request)
 }

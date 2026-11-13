@@ -1,0 +1,185 @@
+{
+  "version": 2,
+  "entries": [
+    {
+      "input": "empty",
+      "gbps": 0,
+      "code": 0
+    },
+    {
+      "input": "empty",
+      "gbps": 1,
+      "code": 0
+    },
+    {
+      "input": "single-byte",
+      "gbps": 0,
+      "code": 255
+    },
+    {
+      "input": "single-byte",
+      "gbps": 1,
+      "code": 255
+    },
+    {
+      "input": "zero-1k",
+      "gbps": 0,
+      "code": 255
+    },
+    {
+      "input": "zero-1k",
+      "gbps": 1,
+      "code": 255
+    },
+    {
+      "input": "solid-8k",
+      "gbps": 0,
+      "code": 255
+    },
+    {
+      "input": "solid-8k",
+      "gbps": 1,
+      "code": 255
+    },
+    {
+      "input": "counter-4k",
+      "gbps": 0,
+      "code": 5
+    },
+    {
+      "input": "counter-4k",
+      "gbps": 1,
+      "code": 0
+    },
+    {
+      "input": "counter-60k",
+      "gbps": 0,
+      "code": 5
+    },
+    {
+      "input": "counter-60k",
+      "gbps": 1,
+      "code": 5
+    },
+    {
+      "input": "bitmap-8k",
+      "gbps": 0,
+      "code": 5
+    },
+    {
+      "input": "bitmap-8k",
+      "gbps": 1,
+      "code": 0
+    },
+    {
+      "input": "dirent-4k",
+      "gbps": 0,
+      "code": 6
+    },
+    {
+      "input": "dirent-4k",
+      "gbps": 1,
+      "code": 0
+    },
+    {
+      "input": "text-1k",
+      "gbps": 0,
+      "code": 6
+    },
+    {
+      "input": "text-1k",
+      "gbps": 1,
+      "code": 0
+    },
+    {
+      "input": "text-4k",
+      "gbps": 0,
+      "code": 6
+    },
+    {
+      "input": "text-4k",
+      "gbps": 1,
+      "code": 0
+    },
+    {
+      "input": "text-8193",
+      "gbps": 0,
+      "code": 1
+    },
+    {
+      "input": "text-8193",
+      "gbps": 1,
+      "code": 1
+    },
+    {
+      "input": "text-32k",
+      "gbps": 0,
+      "code": 6
+    },
+    {
+      "input": "text-32k",
+      "gbps": 1,
+      "code": 6
+    },
+    {
+      "input": "text-60k",
+      "gbps": 0,
+      "code": 6
+    },
+    {
+      "input": "text-60k",
+      "gbps": 1,
+      "code": 6
+    },
+    {
+      "input": "json-8k",
+      "gbps": 0,
+      "code": 6
+    },
+    {
+      "input": "json-8k",
+      "gbps": 1,
+      "code": 0
+    },
+    {
+      "input": "random-8k",
+      "gbps": 0,
+      "code": 0
+    },
+    {
+      "input": "random-8k",
+      "gbps": 1,
+      "code": 0
+    },
+    {
+      "input": "random-60k",
+      "gbps": 0,
+      "code": 0
+    },
+    {
+      "input": "random-60k",
+      "gbps": 1,
+      "code": 0
+    },
+    {
+      "input": "compressed-8k",
+      "gbps": 0,
+      "code": 0
+    },
+    {
+      "input": "compressed-8k",
+      "gbps": 1,
+      "code": 0
+    },
+    {
+      "input": "sparse-32k",
+      "gbps": 0,
+      "code": 5
+    },
+    {
+      "input": "sparse-32k",
+      "gbps": 1,
+      "code": 5
+    }
+  ]
+}

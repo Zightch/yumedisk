@@ -61,18 +61,18 @@ func TestLocalAdapterDispatchesByRouteConnection(t *testing.T) {
 		t.Fatal("expected ro route")
 	}
 
-	rwSessionID, err := backend.Open(10, rwEntry)
+	rwSessionID, err := backend.Open(10, rwEntry, []uint16{0, 1})
 	if err != nil {
 		t.Fatalf("open rw session: %v", err)
 	}
-	roSessionID, err := backend.Open(20, roEntry)
+	roSessionID, err := backend.Open(20, roEntry, []uint16{0, 1})
 	if err != nil {
 		t.Fatalf("open ro session: %v", err)
 	}
 
 	writeStatus, _, err := backend.RoundTrip(
 		rwEntry.ConnectionID,
-		rwSessionID,
+		rwSessionID.SessionID,
 		proto.OpWriteAt,
 		append(proto.BuildReadWriteBody(8, 4), []byte("YUME")...),
 	)
@@ -85,7 +85,7 @@ func TestLocalAdapterDispatchesByRouteConnection(t *testing.T) {
 
 	readStatus, data, err := backend.RoundTrip(
 		roEntry.ConnectionID,
-		roSessionID,
+		roSessionID.SessionID,
 		proto.OpReadAt,
 		proto.BuildReadBody(8, 4),
 	)
@@ -101,7 +101,7 @@ func TestLocalAdapterDispatchesByRouteConnection(t *testing.T) {
 
 	roWriteStatus, _, err := backend.RoundTrip(
 		roEntry.ConnectionID,
-		roSessionID,
+		roSessionID.SessionID,
 		proto.OpWriteAt,
 		append(proto.BuildReadWriteBody(8, 4), []byte("FAIL")...),
 	)
@@ -126,19 +126,19 @@ func TestLocalAdapterSendNoticeClosesSessionWithAnyValidReason(t *testing.T) {
 	if !ok {
 		t.Fatal("expected rw route")
 	}
-	rwSessionID, err := backend.Open(10, rwEntry)
+	rwSessionID, err := backend.Open(10, rwEntry, []uint16{0, 1})
 	if err != nil {
 		t.Fatalf("open rw session: %v", err)
 	}
 
 	closeBody := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonProtocolError)
-	if err := backend.SendNotice(rwEntry.ConnectionID, rwSessionID, proto.OpSessionCloseNotice, closeBody); err != nil {
+	if err := backend.SendNotice(rwEntry.ConnectionID, rwSessionID.SessionID, proto.OpSessionCloseNotice, closeBody); err != nil {
 		t.Fatalf("send close notice: %v", err)
 	}
 
 	readStatus, _, err := backend.RoundTrip(
 		rwEntry.ConnectionID,
-		rwSessionID,
+		rwSessionID.SessionID,
 		proto.OpReadAt,
 		proto.BuildReadBody(0, 1),
 	)
@@ -163,20 +163,20 @@ func TestLocalAdapterBridgesRODataChangedByRouteSession(t *testing.T) {
 	if !ok {
 		t.Fatal("expected ro route")
 	}
-	roSessionID, err := backend.Open(20, roEntry)
+	roSessionID, err := backend.Open(20, roEntry, []uint16{0, 1})
 	if err != nil {
 		t.Fatalf("open ro session: %v", err)
 	}
 
 	handler := &recordingRouteSessionDataChangedHandler{}
 	backend.SetDataChangedHandler(handler)
-	backend.NotifySessionDataChanged(roSessionID)
+	backend.NotifySessionDataChanged(roSessionID.SessionID)
 
 	if handler.routeConnectionID != roEntry.ConnectionID {
 		t.Fatalf("unexpected route connection id: got=%d want=%d", handler.routeConnectionID, roEntry.ConnectionID)
 	}
-	if handler.upstreamSessionID != roSessionID {
-		t.Fatalf("unexpected upstream session id: got=%d want=%d", handler.upstreamSessionID, roSessionID)
+	if handler.upstreamSessionID != roSessionID.SessionID {
+		t.Fatalf("unexpected upstream session id: got=%d want=%d", handler.upstreamSessionID, roSessionID.SessionID)
 	}
 }
 

@@ -25,6 +25,7 @@ const (
 	KindOutputTooLarge            ErrorKind = "output_too_large"
 	KindTrailingBytes             ErrorKind = "trailing_bytes"
 	KindEncoderUnavailable        ErrorKind = "encoder_unavailable"
+	KindUnsupportedVersion        ErrorKind = "unsupported_version"
 )
 
 // Error 带类别，便于协议层和测试区分失败原因。

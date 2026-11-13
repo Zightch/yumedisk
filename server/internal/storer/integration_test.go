@@ -3,6 +3,7 @@ package storer
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -548,7 +549,7 @@ func TestStorerRuntimeServesDataPlaneWithoutClientAuth(t *testing.T) {
 		t.Fatalf("expected auth op to be unsupported, got %d", header.StatusCode)
 	}
 
-	openResp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionOpen, 3, 0, nil))
+	openResp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionOpen, 3, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions())))
 	openHeader := mustParseHeader(t, openResp)
 	if openHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("session open status: %d", openHeader.StatusCode)
@@ -717,4 +718,107 @@ func buildNotice(opCode uint8, sessionID uint64, body []byte) []byte {
 func mustHello(t *testing.T, conn net.Conn) net.Conn {
 	t.Helper()
 	return connectTestClientTLS(t, conn)
+}
+
+// TestWorkloadTrace 通过真实的 whole 运行时发送一段混合负载，把客户端实际
+// 发送的 (offset, length) 顺序写到 YUMEDISK_TRACE_OUT（可选）。compact 回放
+// 只消费这份顺序和阶段标签，不关心内容字节。
+func TestWorkloadTrace(t *testing.T) {
+	out := os.Getenv("YUMEDISK_TRACE_OUT")
+	if out == "" {
+		t.Skip("set YUMEDISK_TRACE_OUT to record a request trace")
+	}
+
+	claimCode, err := auth.GenerateClaimCode(64)
+	if err != nil {
+		t.Fatalf("generate claim code: %v", err)
+	}
+	material, err := auth.ParseClaimCode(claimCode)
+	if err != nil {
+		t.Fatalf("parse claim code: %v", err)
+	}
+	cfg := config.StorerConfig{
+		Role:        config.StorerRoleWhole,
+		RamSizeMB:   64,
+		ClaimCodeRW: claimCode,
+		Whole:       config.StorerWholeConfig{ListenAddr: reserveLocalAddr(t)},
+		Storer:      config.StorerRemoteConfig{GatewayAddr: config.DefaultStorerGatewayAddr},
+	}
+	runtime, err := newRoleRuntimeForTest(t, cfg)
+	if err != nil {
+		t.Fatalf("new runtime: %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- runtime.Run(ctx) }()
+	waitForTCP(t, cfg.Whole.ListenAddr)
+
+	conn, err := net.Dial("tcp", cfg.Whole.ListenAddr)
+	if err != nil {
+		t.Fatalf("dial server: %v", err)
+	}
+	defer conn.Close()
+	conn = mustHello(t, conn)
+
+	requestID := uint64(1)
+	authID := authenticateConnection(t, conn, material, &requestID)
+	openResp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionOpen, requestID, 0, proto.BuildSessionOpenRequestBody(authID)))
+	openHeader := mustParseHeader(t, openResp)
+	if openHeader.StatusCode != proto.StatusOK {
+		t.Fatalf("session open status: %d", openHeader.StatusCode)
+	}
+	sessionID := openHeader.SessionID
+	requestID++
+
+	trace, err := os.Create(out)
+	if err != nil {
+		t.Fatalf("create trace: %v", err)
+	}
+	defer trace.Close()
+
+	const diskSize = 64 << 20
+	states := map[string]uint64{"meta": 1 << 20, "jpg": 4 << 20, "text": 24 << 20, "pcm": 40 << 20}
+	phases := []struct {
+		name   string
+		length uint64
+		random bool
+		repeat int
+	}{
+		{"meta", 4096, true, 200},
+		{"jpg", 61440, false, 200},
+		{"text", 32768, false, 200},
+		{"pcm", 4096, true, 200},
+	}
+	for _, phase := range phases {
+		for index := 0; index < phase.repeat; index++ {
+			offset := states[phase.name]
+			if phase.random {
+				state := uint64(index)*6364136223846793005 + 1442695040888963407
+				offset = (state % (diskSize - phase.length)) &^ 4095
+			} else {
+				offset += uint64(index) * phase.length
+				if offset+phase.length > diskSize {
+					offset = offset % (diskSize - phase.length)
+				}
+			}
+			if _, err := fmt.Fprintf(trace, "%s\tread\t%d\t%d\n", phase.name, offset, phase.length); err != nil {
+				t.Fatalf("write trace: %v", err)
+			}
+			resp := mustRoundTrip(t, conn, buildRequest(proto.OpReadAt, requestID, sessionID, proto.BuildReadBody(offset, uint32(phase.length))))
+			if header := mustParseHeader(t, resp); header.StatusCode != proto.StatusOK {
+				t.Fatalf("%s read %d status: %d", phase.name, index, header.StatusCode)
+			}
+			requestID++
+		}
+	}
+
+	cancel()
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not stop in time")
+	}
 }

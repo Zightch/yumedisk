@@ -11,12 +11,28 @@ YumeDisk 数据面压缩子项目：wire format、编码与解码、选择策略
 
 | 层 | 位置 | 职责 |
 | --- | --- | --- |
+| version | `rust/src/version.rs`、`go/version.go` | compact 版本集、选择算法和按版本的 `Context` |
 | wire | `rust/src/wire.rs`、`go/wire.go` | 压缩码、长度上限、分块常量 |
 | codec | `rust/src/codec/`、`go/codec.go` | 编码、解码、长度校验、分块解析 |
 | policy | `rust/src/policy/`、`go/policy.go` | 载荷分类与压缩码选择 |
 | bench | `rust/src/bench/`、`go/cmd/compact-bench/` | 语料、矩阵测量、链路时间模型、报告 |
 
-生产侧只接 codec 和 policy；bench 不进入生产依赖。
+生产侧只接 version、codec 和 policy；bench 不进入生产依赖。
+
+## 版本与代码归属
+
+- `0` raw / `255` solid 全局固定；`1..254` 由每个 compact 版本各自维护。
+- 版本 `0` 是端点原生的 raw/solid，不放进 compact。
+- 版本 `1` 的按长度试 zstd、收益线和 solid/raw 兜底只在 `CompactContext` 里；`server` 和 `network-core` 不再保留第二份规则。
+- 版本 `2` 是 cache 关的套件：冻结静态表（`payload|feature|size`，三列带宽 +
+  兜底列）加 9 个特征档；表窗口/音频窗口优先 `5` delta-u32 / `6` shuffle16，
+  其余按表选码；带 4 KiB 高带宽 raw 逃生口。版本 `2` 已冻结，见
+  `vectors/v2` 和 `docs/policy.md`。
+- 版本 `3` 是 cache 开的套件：与 v2 同表、同特征、同变换，不做 4 KiB raw
+  逃生口（发送单元是 32 KiB 缓存块）；接收端接受与 v2 相同的码集。
+  后续用 cache 开语料单独调表，不影响 v2。
+- 客户端按挂载 cache 档决定广告集：cache 关 `{0,1,2}`、cache 开
+  `{0,1,2,3}`；服务端能力集是 `{0,1,2,3}`，不感知缓存档。
 
 ## 为什么同时有 Rust 和 Go
 
@@ -34,19 +50,22 @@ YumeDisk 数据面压缩子项目：wire format、编码与解码、选择策略
 
 ```text
 compact/
-  rust/                 # crate `compact`，network-core 后续按 path 依赖
+  rust/                 # crate `compact`，network-core 按 path 依赖
     src/codec/          # raw / zstd / chunked-flate / solid-byte
     src/policy/         # 分类、档位与在线策略
     src/bench/          # 语料、矩阵、链路模型、回放、报告
     src/bin/            # compact-bench、compact-vectors
     tests/              # 往返、边界、畸形输入、一致性向量
-  go/                   # module `yumedisk/compact`，server 后续按 replace 依赖
+  go/                   # module `yumedisk/compact`，server 按 replace 依赖
     adaptive.go         # 带宽估计与发送端在线策略
     cmd/compact-bench/  # 读取 Rust 生成的语料，输出 Go 侧测量
     cmd/compact-vectors/# 生成 Go 侧编码向量
     cmd/corpus-extract/ # 从镜像切窗口，写 manifest
     cmd/corpus-measure/ # 测每个窗口的编码长度和耗时，写 19 列 TSV
-    cmd/policy-replay/  # 静态表、B*、在线策略和策略后悔
+    cmd/corpus-reclass/ # 按当前分类规则重写 TSV 的 payload_class 和 feature
+    cmd/policy-replay/  # 静态表、B*、在线策略、策略后悔和 trace 回放
+    cmd/table-freeze/   # 从 TSV 生成两侧的冻结静态表常量
+    cmd/corpus-transform/ # 量 delta-u32 / delta-u16 / shuffle16 后的编码长度和耗时
   vectors/v1/           # inputs、两侧 encodings、畸形输入
   docs/                 # wire format、策略、基准、接入
   scripts/              # 向量刷新脚本
@@ -74,6 +93,7 @@ go test ./...
 go run ./cmd/compact-bench --corpus ../rust/target/corpus --out ../rust/target/go-report.json
 go run ./cmd/policy-replay -tsv <TSV> -holdout 0.5 -out report.tsv
 go run ./cmd/policy-replay -tsv <TSV> -holdout 0.5 -online -scenario bstep -b1 1 -b2 0.02 -out online.tsv
+go run ./cmd/policy-replay -tsv <TSV> -holdout 0.5 -trace workload-trace.tsv -out trace-report.tsv
 ```
 
 Go runner 读取同一份语料目录。语料由 Rust 侧写出：

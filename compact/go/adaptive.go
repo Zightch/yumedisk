@@ -7,27 +7,32 @@ package compact
 import "math"
 
 const (
-	adaptiveSavingRadius  = 0.5
-	adaptiveCPURadius     = 10.0
+	adaptiveSavingRadius  = 0.25
+	adaptiveCPURadius     = 0.5
 	adaptiveMarginRatio   = 0.01
-	adaptiveExploreEvery  = 128
+	adaptiveExploreEvery  = 256
 	adaptiveDiscount      = 0.95
 	adaptiveAlpha         = 0.05
 	adaptiveDefaultGbps   = 0.1
 	adaptiveMaxBuckets    = 256
 	adaptiveBandwidthLag  = 0.1
 	adaptiveBandwidthJump = 4.0
+	adaptiveStaleFrames   = 4
+	// 4 KiB 块在 1 Gbps 上约 32 µs，足够测量；只过滤更小的控制帧。
+	bandwidthSampleFloorBytes = 4 * 1024
 )
 
 var adaptiveArms = [3]byte{CodecZstd1, CodecZstd3, CodecZstdHigh}
 
 // BandwidthEstimator 从一次完整 frame 的写入耗时估计链路带宽。
-// 只接受至少 8 KiB、至少 1 µs 的样本；首样本直接采用，之后按 10% 更新。
+// 只接受至少 4 KiB、至少 1 µs 的样本；首样本直接采用，之后按 10% 更新。
 // 连续两帧出现 4 倍以上变化时直接跳到新样本，避免链路切换后 EWMA 拖尾。
 type BandwidthEstimator struct {
-	gbps    float64
-	samples int
-	large   int
+	gbps       float64
+	samples    int
+	large      int
+	frames     int
+	lastSample int
 }
 
 func NewBandwidthEstimator() *BandwidthEstimator {
@@ -35,7 +40,8 @@ func NewBandwidthEstimator() *BandwidthEstimator {
 }
 
 func (e *BandwidthEstimator) Observe(bytes int, busyNS int64) {
-	if bytes < 8*1024 || busyNS < 1_000 {
+	e.frames++
+	if bytes < bandwidthSampleFloorBytes || busyNS < 1_000 {
 		return
 	}
 	sample := 8 * float64(bytes) / float64(busyNS)
@@ -54,6 +60,13 @@ func (e *BandwidthEstimator) Observe(bytes int, busyNS int64) {
 		e.gbps = (1-adaptiveBandwidthLag)*e.gbps + adaptiveBandwidthLag*sample
 	}
 	e.samples++
+	e.lastSample = e.frames
+}
+
+// Stale 表示最近 threshold 帧都没有采到有效带宽样本。小帧（压缩后的元数据、
+// solid-byte）长期更新不了估计时，调用方应该退回最小最大后悔兜底。
+func (e *BandwidthEstimator) Stale(threshold int) bool {
+	return e.samples == 0 || e.frames-e.lastSample > threshold
 }
 
 func (e *BandwidthEstimator) Gbps() float64 {
@@ -129,6 +142,11 @@ func (p *AdaptivePolicy) Choose(bucket string, rawLen int) byte {
 	if b == nil {
 		return CodecRaw
 	}
+	if p.bandwidth.Stale(adaptiveStaleFrames) {
+		if code, ok := p.minimaxCode(b); ok {
+			return code
+		}
+	}
 	bps := p.bandwidth.Gbps()
 	var ucb, lcb [3]float64
 	for index := range adaptiveArms {
@@ -158,6 +176,61 @@ func (p *AdaptivePolicy) Choose(bucket string, rawLen int) byte {
 		return CodecRaw
 	}
 	return adaptiveArms[current]
+}
+
+// minimaxCode 在带宽未知时按三条带宽列的最小最大后悔值兜底。
+func (p *AdaptivePolicy) minimaxCode(b *adaptiveBucket) (byte, bool) {
+	bands := [3]float64{1, 0.1, 0.02}
+	type arm struct {
+		code   byte
+		saving float64
+		cpu    float64
+		ok     bool
+	}
+	arms := [4]arm{
+		{code: CodecRaw, ok: true},
+		{code: CodecZstd1, saving: b.arms[0].saving, cpu: b.arms[0].cpu, ok: b.arms[0].n > 0},
+		{code: CodecZstd3, saving: b.arms[1].saving, cpu: b.arms[1].cpu, ok: b.arms[1].n > 0},
+		{code: CodecZstdHigh, saving: b.arms[2].saving, cpu: b.arms[2].cpu, ok: b.arms[2].n > 0},
+	}
+	best := byte(CodecRaw)
+	bestRegret := math.Inf(1)
+	found := false
+	for _, candidate := range arms {
+		if !candidate.ok {
+			continue
+		}
+		if candidate.code != CodecRaw {
+			found = true
+		}
+		worst := 0.0
+		for _, band := range bands {
+			cost := 8*(1-candidate.saving)/band + candidate.cpu
+			lowest := 8 / band
+			for _, other := range arms {
+				if !other.ok {
+					continue
+				}
+				value := 8*(1-other.saving)/band + other.cpu
+				if value < lowest {
+					lowest = value
+				}
+			}
+			if lowest > 0 {
+				if regret := cost/lowest - 1; regret > worst {
+					worst = regret
+				}
+			}
+		}
+		if worst < bestRegret {
+			bestRegret = worst
+			best = candidate.code
+		}
+	}
+	if !found {
+		return 0, false
+	}
+	return best, true
 }
 
 // Observe 记录一次已经完成的尝试。bodyLen 是收益线回退之后的实际 body。

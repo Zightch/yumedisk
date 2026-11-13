@@ -65,6 +65,12 @@ fn reconnecting_disk_session_reauthenticates_and_retries_pending_read() {
         let open = read_next_request(&mut stream, &mut buffer, ClientOperationCode::SessionOpen);
         let open_header = crate::network::parse_request_header(&open).expect("parse open");
         assert_eq!(open_header.op_code, ClientOperationCode::SessionOpen);
+        let mut open_body = Vec::new();
+        open_body.extend_from_slice(&1u16.to_be_bytes());
+        open_body.push(2);
+        open_body.push(0);
+        open_body.extend_from_slice(&0u16.to_be_bytes());
+        open_body.extend_from_slice(&1u16.to_be_bytes());
         let open_response = ProtocolHeader {
             protocol_version: PROTOCOL_VERSION,
             header_len: HEADER_SIZE as u8,
@@ -75,7 +81,7 @@ fn reconnecting_disk_session_reauthenticates_and_retries_pending_read() {
             request_id: open_header.request_id,
             session_id: 88,
         }
-        .encode(&[]);
+        .encode(&open_body);
         write_frame(&mut stream, &open_response).expect("write open response");
 
         let describe = read_next_request(
@@ -136,6 +142,7 @@ fn reconnecting_disk_session_reauthenticates_and_retries_pending_read() {
         77,
         default_runtime_config_handle(),
         AuthCredentials::from_claim_code(claim_code).expect("credentials should parse"),
+        crate::session_opener::compact_versions_for_cache(false),
         SessionMetadata {
             disk_size_bytes: 4096,
             read_only: false,
@@ -193,6 +200,7 @@ fn reconnecting_disk_session_marks_only_itself_terminal_on_metadata_mismatch() {
         77,
         default_runtime_config_handle(),
         AuthCredentials::from_claim_code(claim_code).expect("credentials should parse"),
+        crate::session_opener::compact_versions_for_cache(false),
         SessionMetadata {
             disk_size_bytes: 4096,
             read_only: false,
@@ -253,6 +261,7 @@ fn reconnecting_disk_session_retries_temporary_open_rejection_on_same_connection
         77,
         default_runtime_config_handle(),
         AuthCredentials::from_claim_code(claim_code).expect("credentials should parse"),
+        crate::session_opener::compact_versions_for_cache(false),
         SessionMetadata {
             disk_size_bytes: 4096,
             read_only: false,
@@ -300,6 +309,7 @@ fn reconnecting_disk_session_close_wakes_blocked_io() {
         77,
         default_runtime_config_handle(),
         AuthCredentials::from_claim_code(claim_code).expect("credentials should parse"),
+        crate::session_opener::compact_versions_for_cache(false),
         SessionMetadata {
             disk_size_bytes: 4096,
             read_only: false,
@@ -390,6 +400,7 @@ fn reconnecting_disk_sessions_share_one_physical_reconnect() {
         77,
         default_runtime_config_handle(),
         AuthCredentials::from_claim_code(first_claim).expect("first credentials should parse"),
+        crate::session_opener::compact_versions_for_cache(false),
         metadata,
         runtime.clone(),
     )
@@ -399,6 +410,7 @@ fn reconnecting_disk_sessions_share_one_physical_reconnect() {
         78,
         default_runtime_config_handle(),
         AuthCredentials::from_claim_code(second_claim).expect("second credentials should parse"),
+        crate::session_opener::compact_versions_for_cache(false),
         metadata,
         runtime.clone(),
     )

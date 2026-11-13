@@ -35,11 +35,79 @@ RegionPolicy:  上面三项 + 载荷起始偏移 + 这张盘上的历史
 3. 采样中零字节占比 `>= 70%` → `sparse`。
 4. 零字节占比 `>= 20%` → `structured`。
 5. 不同字节数 `<= 64` 且可打印字符占比 `>= 80%` → `text`。
-6. 不同字节数 `>= 200` 且零字节占比 `< 5%` → `incompressible`。
+6. 不同字节数 `>= 200` 且零字节占比 `< 5%` → 再用 1 KiB 采样的特征判断：
+   - 16 位差熵 `< 13 bit`、字节熵 `< 7 bit`、32 位重复率 `>= 3%` 或
+     表项得分 `>= 30%` 之一成立 → `structured`；
+   - 否则 → `incompressible`。
 7. 可打印字符占比 `>= 80%` → `text`。
 8. 其余 → `structured`。
 
 可打印字符包括 `0x21..0x7E`、空格、`\r`、`\n`、`\t`。
+
+第 6 条的四个特征只从最多 1 KiB 的对齐采样上算，公式见
+`go/features.go` 和 `rust/src/policy/features.rs`：
+
+- 字节熵：采样字节的一阶熵；
+- 16 位差熵：相邻 16 位字差值高、低字节熵之和，平滑 PCM 和递增表项低，
+  JPEG/PNG/已压缩数据接近 16；
+- 重复率：32 位字在 128 槽直接映射表里命中的比例；
+- 表项得分：相邻 32 位字差值落在 ±4096 内的比例。
+
+这一刀把 PCM、字体和部分机器码从 `incompressible` 里分出来；它们此前会被
+`select` 直接跳过。JPEG/PNG/已压缩数据仍然判 `incompressible`。
+
+分类之外还有一个**特征档**，只用于给成本表和回放分桶，不参与 `select`。
+按固定优先级取值：
+
+| 特征档 | 判据 |
+| --- | --- |
+| `table-hot` / `table-cold` | 表项得分 ≥ 30%，再按字节熵 ≥ 6.0 bit 分 |
+| `audio-low` / `audio-high` | 差熵 < 9 bit / < 13 bit |
+| `repeat-high` / `repeat-low` | 重复率 ≥ 10% / ≥ 3% |
+| `dense-vhot` / `dense-hot` / `dense-cold` | 字节熵 ≥ 7.7 / ≥ 7.4 / 其余 |
+
+### 冻结静态表
+
+`cmd/table-freeze` 从测量 TSV 生成两侧的常量表：
+
+- `go/static_table.go` 和 `rust/src/policy/static_table.rs`，生成后不再修改；
+- 桶键是 `payload|feature|size`，每侧 49 桶；每桶有三个带宽列
+  （1 Gbps / 100 Mbps / 20 Mbps）加一个最小最大后悔兜底码；
+- 运行时由 `StaticCode`（Go）和 `static_code`（Rust）查表：
+  长度按 ≤ 8 KiB / ≤ 32 KiB / 其余映射到 4096 / 32768 / 61440 行；
+  `B_hat ≥ 0.3162 Gbps` 用第一列，`≥ 0.0447` 用第二列，否则用第三列；
+  `B_hat` 未知用兜底码，未知桶返回 raw。
+
+解码耗时按 1 ns/byte 估值。表生成后不再修改。
+
+### 版本 2 的选码（已冻结）
+
+`CompactContext` 的版本 2 用冻结表加特征档：
+
+1. 空载荷发 raw，全同字节发 solid-byte；
+2. 高带宽链路的 4 KiB 逃生口：`gbps >= 0.3162` 且长度 `<= 8192` 时直接发 raw，
+   把压缩留给 32/60 KiB 块；阈值与冻结表 1 Gbps 列的边界一致；
+3. 用 `Classify` 和 `ClassifyFeature` 得到 `payload|feature`，按长度查冻结表，
+   用发送端的 `gbps` 选列；未知带宽用最小最大后悔兜底列；
+4. 特征档是 `table-*` 时先试 `5` delta-u32 + zstd-1，是 `audio-*` 时先试
+   `6` shuffle16 + zstd-1；**变换先于 raw 兜底**（表选的 raw 不代表变换不划算），
+   变换不过收益线再回退到表码；
+5. 表码是 raw 就直接 raw；否则编码，不过收益线时发 raw。
+
+`gbps` 的唯一来源是发送端的“已交付字节速率”20 秒滑动窗口最大值（服务端读
+`tcpi_bytes_acked`，客户端读 `TCP_INFO_v0.BytesOut`）；busy-time 只做诊断。
+
+版本 1 的行为不变；版本 2 接受 `0/1/2/3/5/6/255`，拒绝 `4`。`vectors/v2`
+固定了码表、畸形输入和选码结果，版本 2 从这里开始冻结。
+
+### 版本 3 的选码（cache 开）
+
+版本 3 目前与版本 2 同表、同特征、同变换，唯一差别是不做 4 KiB 高带宽 raw
+逃生口：cache 开的发送单元是 32 KiB 缓存块，逃生口本来也不适用。版本 3 有独立
+的 `encode_v3` 入口，后续用 cache 开语料调整表或策略时不影响已冻结的 v2；
+接收端接受的码集与 v2 相同。
+
+`gbps` 的来源对两个版本一致：发送端“已交付字节速率”的 20 秒滑动窗口最大值。
 
 分类只用于选择，不改变 wire format。分类错误最多让策略选到不合适的码，随后仍会经过
 收益回退和 oracle 对比。
@@ -103,8 +171,8 @@ raw_len - encoded_len >= max(64, ceil(raw_len * 5 / 100))
 
 ## 区域试压缩
 
-`select` 把“不同字节数 ≥ 200”判成不可压并直接发 raw。真实的机器码、字形、PCM
-和平滑图像会用满字节值，但 zstd-1 仍然能压。`RegionPolicy` 只补这一刀：
+`select` 把判为 `incompressible` 的载荷直接发 raw。特征规则已经能分出 PCM、
+字体和部分机器码，但仍可能有漏网的窗口。`RegionPolicy` 只补这一刀：
 
 - 空载荷和短于 1 KiB 的载荷维持原样，不记入区域。
 - 全同字节仍发 solid-byte，并清掉该区域的退避。

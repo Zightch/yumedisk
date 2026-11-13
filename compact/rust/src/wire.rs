@@ -14,6 +14,10 @@ pub const CODEC_ZSTD_3: u8 = 2;
 pub const CODEC_ZSTD_HIGH: u8 = 3;
 /// 分块 raw deflate。body 布局见 `compact/docs/wire-format.md`。
 pub const CODEC_CHUNKED_FLATE: u8 = 4;
+/// u32 差分后再 zstd-1，只在版本 2 使用。
+pub const CODEC_DELTA_U32_ZSTD_1: u8 = 5;
+/// 16 位字节平面重排后再 zstd-1，只在版本 2 使用。
+pub const CODEC_SHUFFLE16_ZSTD_1: u8 = 6;
 /// 所有字节相同，body 只有一个字节。
 pub const CODEC_SOLID_BYTE: u8 = 255;
 
@@ -63,6 +67,8 @@ pub fn codec_label(code: u8) -> Option<&'static str> {
         CODEC_ZSTD_3 => Some("zstd-3"),
         CODEC_ZSTD_HIGH => Some("zstd-high"),
         CODEC_CHUNKED_FLATE => Some("chunked-flate"),
+        CODEC_DELTA_U32_ZSTD_1 => Some("delta-u32+zstd-1"),
+        CODEC_SHUFFLE16_ZSTD_1 => Some("shuffle16+zstd-1"),
         CODEC_SOLID_BYTE => Some("solid-byte"),
         _ => None,
     }

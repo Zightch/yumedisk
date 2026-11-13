@@ -23,6 +23,7 @@ use crate::runtime_config::NetworkRuntimeConfig;
 use crate::runtime_config::NetworkRuntimeConfigHandle;
 use crate::session_describer::SessionMetadata;
 
+use super::CompactContextCache;
 use super::DiskSession;
 use super::DiskSessionLifecycle;
 use super::STATE_CLOSED;
@@ -53,6 +54,7 @@ impl DiskSession {
             }),
             runtime_config,
             reconnect: None,
+            compact_context: Arc::new(CompactContextCache::new()),
         })
     }
 
@@ -61,6 +63,7 @@ impl DiskSession {
         session_id: u64,
         runtime_config: NetworkRuntimeConfigHandle,
         credentials: AuthCredentials,
+        compact_versions: Vec<u16>,
         expected_metadata: SessionMetadata,
     ) -> Result<Self, NetworkClientError> {
         let runtime = GatewayRuntime::new(connection.clone());
@@ -69,6 +72,7 @@ impl DiskSession {
             session_id,
             runtime_config,
             credentials,
+            compact_versions,
             expected_metadata,
             runtime,
         )
@@ -79,6 +83,7 @@ impl DiskSession {
         session_id: u64,
         runtime_config: NetworkRuntimeConfigHandle,
         credentials: AuthCredentials,
+        compact_versions: Vec<u16>,
         expected_metadata: SessionMetadata,
         runtime: GatewayRuntime,
     ) -> Result<Self, NetworkClientError> {
@@ -88,6 +93,7 @@ impl DiskSession {
             session_id,
             runtime_config,
             credentials,
+            compact_versions,
             expected_metadata,
             runtime,
         )
@@ -99,6 +105,7 @@ impl DiskSession {
         session_id: u64,
         runtime_config: NetworkRuntimeConfigHandle,
         credentials: AuthCredentials,
+        compact_versions: Vec<u16>,
         expected_metadata: SessionMetadata,
         runtime: GatewayRuntime,
     ) -> Result<Self, NetworkClientError> {
@@ -117,6 +124,7 @@ impl DiskSession {
             connection.clone(),
             session_id,
             credentials,
+            compact_versions,
             expected_metadata,
         )?;
 
@@ -130,6 +138,7 @@ impl DiskSession {
             }),
             runtime_config,
             reconnect: Some(reconnect),
+            compact_context: Arc::new(CompactContextCache::new()),
         })
     }
 

@@ -4,6 +4,7 @@ use super::*;
 use crate::hello_client::expect_client_hello;
 use crate::matrix_runtime::ConnectionGeneration;
 use crate::matrix_runtime::EndpointPhase;
+use crate::session_opener::compact_versions_for_cache;
 use crate::transport_client::MAX_FRAME_PAYLOAD_BYTES;
 use std::net::TcpListener;
 use std::sync::atomic::AtomicUsize;
@@ -38,6 +39,7 @@ fn one_shot_open_exposes_one_shot_endpoint_phase() {
                 .expect("claim code should parse"),
             reconnect: ReconnectPolicy::Auto,
             runtime_config: NetworkRuntimeConfigHandle::default(),
+            compact_versions: compact_versions_for_cache(false),
         })
     });
 
@@ -85,6 +87,7 @@ fn one_shot_open_reuses_an_online_auto_reconnect_endpoint() {
                 .expect("claim code should parse"),
             reconnect: ReconnectPolicy::Auto,
             runtime_config: NetworkRuntimeConfigHandle::default(),
+            compact_versions: compact_versions_for_cache(false),
         })
         .expect("initial session should open");
     let second = runtime
@@ -95,6 +98,7 @@ fn one_shot_open_reuses_an_online_auto_reconnect_endpoint() {
                 .expect("claim code should parse"),
             reconnect: ReconnectPolicy::Auto,
             runtime_config: NetworkRuntimeConfigHandle::default(),
+            compact_versions: compact_versions_for_cache(false),
         })
         .expect("one-shot session should reuse the endpoint");
 
@@ -179,6 +183,7 @@ fn one_shot_open_joins_an_auto_reconnect_attempt() {
                 .expect("claim code should parse"),
             reconnect: ReconnectPolicy::Auto,
             runtime_config: NetworkRuntimeConfigHandle::default(),
+            compact_versions: compact_versions_for_cache(false),
         })
         .expect("initial session should open");
     replacement_hello_rx
@@ -202,6 +207,7 @@ fn one_shot_open_joins_an_auto_reconnect_attempt() {
                 .expect("claim code should parse"),
             reconnect: ReconnectPolicy::Auto,
             runtime_config: NetworkRuntimeConfigHandle::default(),
+            compact_versions: compact_versions_for_cache(false),
         })
     });
     thread::sleep(Duration::from_millis(20));

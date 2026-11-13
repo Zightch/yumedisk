@@ -47,6 +47,7 @@ type row struct {
 	zstd1Ns      int
 	zstd3Ns      int
 	zstdHighNs   int
+	feature      string
 }
 
 func main() {
@@ -107,6 +108,7 @@ func measure(dir, outPath string) error {
 			return fmt.Errorf("%s has %d bytes, manifest says %d", meta.ID, len(raw), meta.Size)
 		}
 		class := string(compact.Classify(raw))
+		feature := string(compact.FeatureClassOf(raw))
 		balanced := compact.Select(compact.PayloadClass(class), len(raw), compact.ProfileBalanced)
 		network := compact.Select(compact.PayloadClass(class), len(raw), compact.ProfileNetwork)
 		balancedBody, err := encoder.EncodeWithFallback(balanced, raw)
@@ -139,6 +141,7 @@ func measure(dir, outPath string) error {
 			size:         meta.Size,
 			id:           meta.ID,
 			payloadClass: class,
+			feature:      feature,
 			balancedCode: compact.CodecLabel(balancedCode(balancedBody, raw, balanced)),
 			balancedWire: len(balancedBody),
 			networkCode:  compact.CodecLabel(networkCode(networkBody, raw, network)),
@@ -207,7 +210,7 @@ func minEncodeNs(encoder *zstd.Encoder, raw []byte) int {
 		for n := 0; n < batch; n++ {
 			buf = encoder.EncodeAll(raw, buf[:0])
 		}
-		if time.Since(start) >= minTimingWindow || batch >= maxTimingBatch {
+		if batch >= minTimingBatch && (time.Since(start) >= minTimingWindow || batch >= maxTimingBatch) {
 			break
 		}
 		batch *= 2
@@ -238,7 +241,8 @@ func minEncodeNs(encoder *zstd.Encoder, raw []byte) int {
 }
 
 const (
-	maxTimingBatch  = 16_384
+	minTimingBatch  = 64
+	maxTimingBatch  = 512
 	minTimingWindow = 2 * time.Millisecond
 )
 
@@ -432,7 +436,7 @@ func readRows(path string) ([]row, error) {
 			continue
 		}
 		fields := strings.Split(scanner.Text(), "\t")
-		if len(fields) != 16 && len(fields) != 19 {
+		if len(fields) != 16 && len(fields) != 19 && len(fields) != 20 {
 			return nil, fmt.Errorf("%s has %d columns", path, len(fields))
 		}
 		size, _ := strconv.Atoi(fields[4])
@@ -449,10 +453,13 @@ func readRows(path string) ([]row, error) {
 			networkCode: fields[9], networkWire: networkWire,
 			zstd1: zstd1, zstd3: zstd3, zstdHigh: zstdHigh, flate4k: flate4k, flate8k: flate8k,
 		}
-		if len(fields) == 19 {
+		if len(fields) >= 19 {
 			item.zstd1Ns, _ = strconv.Atoi(fields[16])
 			item.zstd3Ns, _ = strconv.Atoi(fields[17])
 			item.zstdHighNs, _ = strconv.Atoi(fields[18])
+		}
+		if len(fields) == 20 {
+			item.feature = fields[19]
 		}
 		rows = append(rows, item)
 	}

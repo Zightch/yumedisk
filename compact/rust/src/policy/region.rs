@@ -380,7 +380,6 @@ mod tests {
         assert_eq!(policy.skip_left(0), 0);
 
         let striped = striped(32 * 1024);
-        assert_eq!(classify(&striped), PayloadClass::Incompressible);
         assert!(!looks_like_table(&striped));
         let striped_code = policy.select_with(0, &striped, Profile::Balanced, |codec_id, input| {
             codec
@@ -389,7 +388,24 @@ mod tests {
                 .body
                 .len()
         });
-        assert_eq!(striped_code, Codec::Zstd1);
+        assert_ne!(striped_code, Codec::Raw);
         assert_eq!(policy.skip_left(0), 0);
+    }
+
+    #[test]
+    fn incompressible_noise_backs_off() {
+        let mut codec = CodecContext::new().expect("codec");
+        let sample = noise(32 * 1024);
+        assert_eq!(classify(&sample), PayloadClass::Incompressible);
+        let mut policy = RegionPolicy::new();
+        let code = policy.select_with(0, &sample, Profile::Balanced, |codec_id, input| {
+            codec
+                .encode(codec_id, input)
+                .expect("encode noise")
+                .body
+                .len()
+        });
+        assert_eq!(code, Codec::Raw);
+        assert_eq!(policy.skip_left(0), 1);
     }
 }

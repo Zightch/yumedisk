@@ -477,8 +477,15 @@ type mappingDataPlane struct {
 	lastCloseConnectionID uint64
 }
 
-func (p *mappingDataPlane) Open(uint64, route.Entry) (uint64, error) {
-	return p.openSessionID, p.openErr
+func (p *mappingDataPlane) Open(uint64, route.Entry, []uint16) (session.OpenResult, error) {
+	if p.openErr != nil {
+		return session.OpenResult{}, p.openErr
+	}
+	return session.OpenResult{
+		SessionID:              p.openSessionID,
+		SelectedCompactVersion: 1,
+		ServerCompactVersions:  proto.DefaultCompactVersions(),
+	}, nil
 }
 
 func (p *mappingDataPlane) CloseConnection(connectionID uint64) {

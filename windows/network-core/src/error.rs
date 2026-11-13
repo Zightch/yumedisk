@@ -9,6 +9,7 @@ pub enum NetworkClientError {
     InvalidState(&'static str),
     UnauthorizedDisk { disk_id: String },
     OpenRejected,
+    CompressionVersionMismatch,
     InvalidIo(&'static str),
     IoFailed,
     SessionUnavailable,
@@ -30,6 +31,7 @@ impl fmt::Display for NetworkClientError {
                 write!(formatter, "unauthorized-disk: {}", disk_id)
             }
             Self::OpenRejected => formatter.write_str("open-rejected"),
+            Self::CompressionVersionMismatch => formatter.write_str("compression-version-mismatch"),
             Self::InvalidIo(reason) => write!(formatter, "invalid-io: {}", reason),
             Self::IoFailed => formatter.write_str("io-failed"),
             Self::SessionUnavailable => formatter.write_str("session-unavailable"),

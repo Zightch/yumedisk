@@ -144,15 +144,21 @@ func (h *dataPlaneHandler) handleSessionOpen(header proto.Header, body []byte) (
 	if header.SessionID != 0 {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
-	if len(body) != 0 {
+	compactVersions, err := proto.ParseCompactVersions(body)
+	if err != nil {
 		return proto.BuildErrorResponse(header, proto.StatusBadBody), nil
 	}
 
-	desc, err := h.dataPlane.Open(h.connectionID)
+	openResult, err := h.dataPlane.Open(h.connectionID, compactVersions)
 	if err != nil {
 		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
 	}
-	return proto.BuildResponseWithSessionID(header, proto.StatusOK, desc.ID, nil), nil
+	responseBody := proto.BuildSessionOpenResponseBody(
+		openResult.SelectedCompactVersion,
+		openResult.ServerCompactVersions,
+		openResult.Warning,
+	)
+	return proto.BuildResponseWithSessionID(header, proto.StatusOK, openResult.SessionID, responseBody), nil
 }
 
 func (h *dataPlaneHandler) handleSessionDescribe(header proto.Header, body []byte) ([]byte, error) {

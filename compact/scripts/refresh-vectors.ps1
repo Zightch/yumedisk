@@ -3,22 +3,30 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $rustDir = Join-Path $root 'rust'
 $goDir = Join-Path $root 'go'
-$vectorDir = Join-Path $root 'vectors\v1'
 
-Push-Location $rustDir
-try {
-    cargo run --release --features bench --bin compact-vectors -- --out $vectorDir
-}
-finally {
-    Pop-Location
-}
+$versions = @(
+    @{ Directory = 'vectors\v1'; Version = 1 },
+    @{ Directory = 'vectors\v2'; Version = 2 }
+)
 
-Push-Location $goDir
-try {
-    go run ./cmd/compact-vectors --vectors $vectorDir
-}
-finally {
-    Pop-Location
-}
+foreach ($item in $versions) {
+    $vectorDir = Join-Path $root $item.Directory
 
-Write-Host "vectors refreshed: $vectorDir"
+    Push-Location $rustDir
+    try {
+        cargo run --release --features bench --bin compact-vectors -- --out $vectorDir --version $item.Version
+    }
+    finally {
+        Pop-Location
+    }
+
+    Push-Location $goDir
+    try {
+        go run ./cmd/compact-vectors --vectors $vectorDir --version $item.Version
+    }
+    finally {
+        Pop-Location
+    }
+
+    Write-Host "vectors refreshed: $vectorDir"
+}

@@ -22,11 +22,15 @@ u8[] payload
 | 0 | raw | 现有 | 原始字节 |
 | 1 | zstd-1 | 现有 | 一个完整 zstd 帧，level 1 |
 | 2 | zstd-3 | 现有 | 一个完整 zstd 帧，level 3 |
-| 3 | zstd-high | 新增 | 一个完整 zstd 帧，level 10 |
-| 4 | chunked-flate | 新增 | 分块 raw deflate |
+| 3 | zstd-high | 版本 2/3 | 一个完整 zstd 帧，level 10 |
+| 4 | chunked-flate | 仅 codec/bench | 分块 raw deflate |
+| 5 | delta-u32+zstd-1 | 版本 2/3 | u32 差分后一个完整 zstd 帧，level 1 |
+| 6 | shuffle16+zstd-1 | 版本 2/3 | 16 位字节平面重排后一个完整 zstd 帧，level 1 |
 | 255 | solid-byte | 现有 | 一个字节 |
 
-`3` 和 `4` 只有在收发双方都支持解码后才能发送。
+`3` 只有在 compact 版本 2/3 下才能发送；`4` 只在 codec、bench 和 wire 级向量里
+存在，版本 2/3 的 Context 会拒绝它；`5`/`6` 只属于版本 2/3，版本 1 的 Context
+会拒绝；`0`/`255` 在所有版本一致。
 
 ## 通用约束
 
@@ -64,6 +68,17 @@ payload = [value]   恰好 1 字节
 ```
 
 解码时把 `value` 重复 `length` 次。`length` 必须大于 0，payload 必须恰好 1 字节。
+
+## 变换码
+
+`5` 和 `6` 的 payload 都是“变换后的原始字节做 zstd-1”，变换本身不进 wire：
+
+- `5`：把输入按 little-endian `u32` 做一阶差分（第一个字保留，之后 `w[i]-w[i-1]`
+  按 32 位回绕），长度必须是 4 的倍数；解码先解 zstd，再做前缀和还原；
+- `6`：把输入按 16 位样本拆成低字节平面和高字节平面（低字节全部在前），长度必须
+  是 2 的倍数；解码先解 zstd，再按平面交错还原。
+
+变换后长度与原始长度相同，所以 body 的校验和长度约束与普通 zstd 码一致。
 
 ## chunked-flate
 

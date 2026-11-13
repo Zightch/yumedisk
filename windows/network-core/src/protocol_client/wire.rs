@@ -1,6 +1,6 @@
 use super::error::ProtocolClientError;
 
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 pub const HEADER_LEN: u8 = 24;
 pub const HEADER_SIZE: usize = 24;
 pub const FLAG_RESPONSE: u8 = 1 << 0;
@@ -14,6 +14,11 @@ pub const AUTH_CHALLENGE_TOKEN_MIN_BYTES: usize = 1;
 pub const AUTH_ALGO_VERSION_V1: u8 = 1;
 pub const AUTH_FINISH_RESPONSE_BYTES: usize = 8;
 pub const SESSION_DESCRIBE_RESPONSE_BYTES: usize = 28;
+pub const SESSION_OPEN_REQUEST_HEADER_BYTES: usize = 9;
+pub const SESSION_OPEN_RESPONSE_HEADER_BYTES: usize = 4;
+pub const MAX_COMPACT_VERSIONS: usize = 64;
+pub const SESSION_OPEN_WARNING_NONE: u8 = 0;
+pub const SESSION_OPEN_WARNING_NO_COMMON: u8 = 1;
 pub const SESSION_CLOSE_NOTICE_BYTES: usize = 2;
 pub const READ_AT_REQUEST_BODY_BYTES: usize = 12;
 pub const WRITE_AT_REQUEST_HEADER_BYTES: usize = 13;
@@ -80,6 +85,7 @@ pub enum ProtocolStatusCode {
     ErrAuthIdExpired,
     ErrSessionUnavailable,
     ErrSessionOpenRejected,
+    ErrCompressionVersionMismatch,
     ErrIoOutOfRange,
     ErrIoTooLarge,
     ErrIoReadOnly,
@@ -103,6 +109,7 @@ impl ProtocolStatusCode {
             Self::ErrAuthIdExpired => 0x1105,
             Self::ErrSessionUnavailable => 0x1201,
             Self::ErrSessionOpenRejected => 0x1202,
+            Self::ErrCompressionVersionMismatch => 0x1203,
             Self::ErrIoOutOfRange => 0x1301,
             Self::ErrIoTooLarge => 0x1302,
             Self::ErrIoReadOnly => 0x1303,
@@ -126,6 +133,7 @@ impl ProtocolStatusCode {
             0x1105 => Self::ErrAuthIdExpired,
             0x1201 => Self::ErrSessionUnavailable,
             0x1202 => Self::ErrSessionOpenRejected,
+            0x1203 => Self::ErrCompressionVersionMismatch,
             0x1301 => Self::ErrIoOutOfRange,
             0x1302 => Self::ErrIoTooLarge,
             0x1303 => Self::ErrIoReadOnly,

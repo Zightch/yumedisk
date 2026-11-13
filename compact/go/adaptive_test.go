@@ -82,12 +82,12 @@ func TestBandwidthEstimatorSmoothsSmallChanges(t *testing.T) {
 
 func TestBandwidthEstimatorIgnoresSmallSamples(t *testing.T) {
 	e := NewBandwidthEstimator()
-	e.Observe(8*1024-1, 1000)
-	e.Observe(8*1024, 999)
+	e.Observe(4*1024-1, 1000)
+	e.Observe(4*1024, 999)
 	if got := e.Gbps(); math.Abs(got-0.1) > 1e-9 {
 		t.Fatalf("small samples changed Gbps to %v", got)
 	}
-	e.Observe(8*1024, 1000)
+	e.Observe(4*1024, 1000)
 	if got := e.Gbps(); got <= 1 {
 		t.Fatalf("large sample Gbps = %v, want above 1", got)
 	}
@@ -130,7 +130,7 @@ func TestAdaptivePolicyUsesBandwidth(t *testing.T) {
 
 func TestAdaptivePolicyExploresOnAToken(t *testing.T) {
 	p := NewAdaptivePolicy()
-	for i := 0; i < 127; i++ {
+	for i := 0; i < 255; i++ {
 		if got := p.Choose("b", 32768); got != CodecRaw {
 			t.Fatalf("call %d = %d, want raw", i, got)
 		}
@@ -187,5 +187,35 @@ func TestAdaptivePolicyKeepsShortPayloadsRaw(t *testing.T) {
 	p := NewAdaptivePolicy()
 	if got := p.Choose("b", 512); got != CodecRaw {
 		t.Fatalf("short payload Choose = %d, want raw", got)
+	}
+}
+
+func TestBandwidthEstimatorStale(t *testing.T) {
+	estimator := NewBandwidthEstimator()
+	if !estimator.Stale(4) {
+		t.Fatal("new estimator should be stale")
+	}
+	estimator.Observe(16384, 131072) // 1 Gbps
+	if estimator.Stale(4) {
+		t.Fatal("accepted sample should clear staleness")
+	}
+	for i := 0; i < 4; i++ {
+		estimator.Observe(64, 1000) // rejected: below 8 KiB
+	}
+	if estimator.Stale(4) {
+		t.Fatal("four rejected frames should not exceed the threshold")
+	}
+	estimator.Observe(64, 1000)
+	if !estimator.Stale(4) {
+		t.Fatal("fifth rejected frame should be stale")
+	}
+}
+
+func TestAdaptivePolicyMinimaxWhenStale(t *testing.T) {
+	policy := NewAdaptivePolicy()
+	policy.Seed("b", CodecZstd1, 0.4, 1.0, 8)
+	policy.Seed("b", CodecZstd3, 0.45, 6.0, 8)
+	if got := policy.Choose("b", 32768); got != CodecZstd1 {
+		t.Fatalf("stale minimax = %d, want zstd-1", got)
 	}
 }

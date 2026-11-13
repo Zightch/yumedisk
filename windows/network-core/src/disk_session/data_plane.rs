@@ -56,14 +56,32 @@ impl DiskSession {
                 Err(error) if self.should_retry_after_disconnect(&binding, &error) => continue,
                 Err(error) => return Err(error),
             };
-            let response = match ReadAtResponse::decode_response(
-                &response_payload,
-                request_id,
-                binding.session_id,
-                buffer.len() as u32,
-            )
-            .map_err(map_request_error(self))
-            {
+            let compact_version = binding
+                .connection
+                .session_compact_version(binding.session_id)
+                .unwrap_or(compact::VERSION_V1);
+            let decoded = if compact_version == compact::VERSION_RAW {
+                ReadAtResponse::decode_response_for_version(
+                    &response_payload,
+                    request_id,
+                    binding.session_id,
+                    buffer.len() as u32,
+                    compact_version,
+                )
+            } else {
+                self.compact_context
+                    .with_context(compact_version, |context| {
+                        ReadAtResponse::decode_response_with_context(
+                            &response_payload,
+                            request_id,
+                            binding.session_id,
+                            buffer.len() as u32,
+                            compact_version,
+                            context,
+                        )
+                    })?
+            };
+            let response = match decoded.map_err(map_request_error(self)) {
                 Ok(response) => response,
                 Err(error) if self.should_retry_after_disconnect(&binding, &error) => continue,
                 Err(error) => return Err(error),
@@ -101,12 +119,33 @@ impl DiskSession {
         loop {
             let binding = self.current_binding()?;
             let request_id = binding.connection.allocate_request_id();
-            let payload = WriteAtRequest {
+            let compact_version = binding
+                .connection
+                .session_compact_version(binding.session_id)
+                .unwrap_or(compact::VERSION_V1);
+            let request = WriteAtRequest {
                 session_id: binding.session_id,
                 offset,
                 data: data.to_vec(),
+            };
+            let payload = if compact_version == compact::VERSION_RAW {
+                request.encode_request_with_version(
+                    request_id,
+                    self.runtime_config.snapshot(),
+                    compact_version,
+                )
+            } else {
+                self.compact_context
+                    .with_context(compact_version, |context| {
+                        request.encode_request_with_context_and_bandwidth(
+                            request_id,
+                            self.runtime_config.snapshot(),
+                            compact_version,
+                            context,
+                            binding.connection.bandwidth_gbps(),
+                        )
+                    })?
             }
-            .encode_request_with_config(request_id, self.runtime_config.snapshot())
             .map_err(NetworkClientError::Protocol)?;
 
             let response_payload = match binding.connection.send_request_and_wait(payload) {

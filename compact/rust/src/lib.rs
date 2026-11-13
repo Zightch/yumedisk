@@ -14,6 +14,8 @@
 pub mod codec;
 pub mod error;
 pub mod policy;
+pub mod transform;
+pub mod version;
 pub mod wire;
 
 #[cfg(feature = "bench")]
@@ -24,4 +26,8 @@ pub use error::CompactError;
 pub use policy::{
     AdaptivePolicy, BandwidthEstimator, PayloadClass, Profile, RegionPolicy, classify,
     looks_like_table, select, select_for,
+};
+pub use version::{
+    CompactContext, VERSION_RAW, VERSION_V1, VERSION_V2, VERSION_V3, highest_common,
+    supported_versions, validate_versions,
 };

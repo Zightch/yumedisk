@@ -556,7 +556,8 @@ fn map_network_error_to_cache_error(
         | NetworkClientError::Protocol(_)
         | NetworkClientError::Transport(_)
         | NetworkClientError::Crypto(_)
-        | NetworkClientError::Unimplemented(_) => RightIoErrorKind::Unavailable,
+        | NetworkClientError::Unimplemented(_)
+        | NetworkClientError::CompressionVersionMismatch => RightIoErrorKind::Unavailable,
     };
 
     CacheError::RightIo {
@@ -604,7 +605,8 @@ fn map_network_error_to_backend_error(error: NetworkClientError) -> BackendError
         | NetworkClientError::Protocol(_)
         | NetworkClientError::Transport(_)
         | NetworkClientError::Crypto(_)
-        | NetworkClientError::Unimplemented(_) => BackendError::SessionNotOpen,
+        | NetworkClientError::Unimplemented(_)
+        | NetworkClientError::CompressionVersionMismatch => BackendError::SessionNotOpen,
     }
 }
 

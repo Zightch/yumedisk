@@ -9,12 +9,13 @@ import (
 )
 
 var (
-	ErrSessionUnavailable  = errors.New("session unavailable")
-	ErrSessionOpenRejected = errors.New("session open rejected")
-	ErrIOLimit             = errors.New("io limit exceeded")
-	ErrOutOfRange          = errors.New("io out of range")
-	ErrReadOnly            = errors.New("session is read only")
-	ErrIOFailed            = errors.New("io failed")
+	ErrSessionUnavailable     = errors.New("session unavailable")
+	ErrSessionOpenRejected    = errors.New("session open rejected")
+	ErrCompactVersionMismatch = errors.New("compact version mismatch")
+	ErrIOLimit                = errors.New("io limit exceeded")
+	ErrOutOfRange             = errors.New("io out of range")
+	ErrReadOnly               = errors.New("session is read only")
+	ErrIOFailed               = errors.New("io failed")
 )
 
 type Service struct {
@@ -46,6 +47,18 @@ func (s *Service) Open(connectionID uint64) (Record, error) {
 
 func (s *Service) Close(sessionID uint64) {
 	s.manager.Close(sessionID)
+}
+
+func (s *Service) SetCompactVersion(sessionID uint64, version uint16) bool {
+	return s.manager.SetCompactVersion(sessionID, version)
+}
+
+func (s *Service) CompactVersion(sessionID uint64) (uint16, error) {
+	record, ok := s.manager.Get(sessionID)
+	if !ok || record.Closing {
+		return 0, ErrSessionUnavailable
+	}
+	return record.CompactVersion, nil
 }
 
 func (s *Service) CloseConnection(connectionID uint64) {

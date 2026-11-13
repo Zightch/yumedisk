@@ -2,7 +2,10 @@ package proto
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
+
+	"yumedisk/compact"
 )
 
 func TestBuildReadResponseBodyUsesSolidByteBlock(t *testing.T) {
@@ -29,8 +32,8 @@ func TestBuildReadResponseBodyUsesZstdLevelOne(t *testing.T) {
 	data := bytes.Repeat([]byte("ABCD"), 600)
 
 	body := BuildReadResponseBody(data)
-	if body[0] != CompressZstd1 {
-		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], CompressZstd1)
+	if body[0] != compact.CodecZstd1 {
+		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], compact.CodecZstd1)
 	}
 
 	decoded, err := ParseReadResponseBody(body, uint32(len(data)))
@@ -46,8 +49,8 @@ func TestBuildReadResponseBodyUsesZstdLevelThree(t *testing.T) {
 	data := bytes.Repeat([]byte("ABCDEFGH"), 1024)
 
 	body := BuildReadResponseBody(data)
-	if body[0] != CompressZstd3 {
-		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], CompressZstd3)
+	if body[0] != compact.CodecZstd3 {
+		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], compact.CodecZstd3)
 	}
 
 	decoded, err := ParseReadResponseBody(body, uint32(len(data)))
@@ -80,8 +83,8 @@ func TestBuildWriteRequestBodyAndParseReadWriteBodyRoundTripZstd(t *testing.T) {
 	data := bytes.Repeat([]byte("ABCDEFGH"), 1024)
 
 	body := BuildWriteRequestBody(4096, data)
-	if body[12] != CompressZstd3 {
-		t.Fatalf("unexpected compress code: got=%d want=%d", body[12], CompressZstd3)
+	if body[12] != compact.CodecZstd3 {
+		t.Fatalf("unexpected compress code: got=%d want=%d", body[12], compact.CodecZstd3)
 	}
 
 	offset, length, decoded, err := ParseReadWriteBody(body)
@@ -136,7 +139,7 @@ func TestParseReadResponseBodyRejectsBadSolidByteLength(t *testing.T) {
 }
 
 func TestParseReadResponseBodyRejectsBadZstdPayload(t *testing.T) {
-	if _, err := ParseReadResponseBody([]byte{CompressZstd1, 1, 2, 3, 4}, 4); err != ErrSessionBody {
+	if _, err := ParseReadResponseBody([]byte{compact.CodecZstd1, 1, 2, 3, 4}, 4); err != ErrSessionBody {
 		t.Fatalf("expected bad zstd payload to fail with ErrSessionBody, got %v", err)
 	}
 }
@@ -144,8 +147,8 @@ func TestParseReadResponseBodyRejectsBadZstdPayload(t *testing.T) {
 func TestParseReadResponseBodyRejectsDecodedLengthMismatch(t *testing.T) {
 	data := bytes.Repeat([]byte("ABCD"), 600)
 	body := BuildReadResponseBody(data)
-	if body[0] != CompressZstd1 {
-		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], CompressZstd1)
+	if body[0] != compact.CodecZstd1 {
+		t.Fatalf("unexpected compress code: got=%d want=%d", body[0], compact.CodecZstd1)
 	}
 
 	if _, err := ParseReadResponseBody(body, uint32(len(data)+64)); err != ErrSessionBody {
@@ -163,4 +166,70 @@ func incompressibleTestData(length int) []byte {
 		output = append(output, byte(state))
 	}
 	return output
+}
+
+func TestVersionZeroUsesNativeRawAndSolid(t *testing.T) {
+	data := bytes.Repeat([]byte("ABCDEFGH"), 1024)
+	body, err := BuildReadResponseBodyForVersion(data, compact.VersionRaw, DefaultDataPlaneConfig())
+	if err != nil {
+		t.Fatalf("build v0 body: %v", err)
+	}
+	if body[0] != CompressRaw {
+		t.Fatalf("v0 compressible code = %d, want raw", body[0])
+	}
+
+	solid := bytes.Repeat([]byte{0xCC}, 4096)
+	body, err = BuildReadResponseBodyForVersion(solid, compact.VersionRaw, DefaultDataPlaneConfig())
+	if err != nil {
+		t.Fatalf("build v0 solid body: %v", err)
+	}
+	if body[0] != CompressSolidByte {
+		t.Fatalf("v0 solid code = %d, want solid", body[0])
+	}
+
+	writeBody := make([]byte, WriteBodyHeaderSize+len(data))
+	binary.BigEndian.PutUint64(writeBody[0:8], 0)
+	binary.BigEndian.PutUint32(writeBody[8:12], uint32(len(data)))
+	writeBody[12] = compact.CodecZstd1
+	if _, _, _, err := ParseReadWriteBodyForVersion(writeBody, compact.VersionRaw); err == nil {
+		t.Fatal("v0 must reject zstd-1")
+	}
+}
+
+func TestVersionThreeRoundTripsReadAndWrite(t *testing.T) {
+	// text|audio-low|32768 在冻结表三列都是 zstd-1，估计器取哪一列都成立。
+	data := bytes.Repeat([]byte("the quick brown fox jumps over the lazy dog\n"), 200)
+
+	body, err := BuildReadResponseBodyForVersion(data, compact.VersionV3, DefaultDataPlaneConfig())
+	if err != nil {
+		t.Fatalf("build v3 read body: %v", err)
+	}
+	if body[0] == CompressRaw || body[0] == CompressSolidByte {
+		t.Fatalf("v3 read code = %d, want a compressed code", body[0])
+	}
+	decoded, err := ParseReadResponseBodyForVersion(body, uint32(len(data)), compact.VersionV3)
+	if err != nil || !bytes.Equal(decoded, data) {
+		t.Fatalf("v3 read roundtrip failed: %v", err)
+	}
+
+	compress, payload, err := encodeDataPlanePayloadForVersion(
+		data,
+		compact.VersionV3,
+		DefaultDataPlaneConfig(),
+	)
+	if err != nil {
+		t.Fatalf("encode v3 write payload: %v", err)
+	}
+	writeBody := make([]byte, WriteBodyHeaderSize+len(payload))
+	binary.BigEndian.PutUint64(writeBody[0:8], 4096)
+	binary.BigEndian.PutUint32(writeBody[8:12], uint32(len(data)))
+	writeBody[12] = compress
+	copy(writeBody[13:], payload)
+	offset, length, parsed, err := ParseReadWriteBodyForVersion(writeBody, compact.VersionV3)
+	if err != nil {
+		t.Fatalf("parse v3 write body: %v", err)
+	}
+	if offset != 4096 || length != uint32(len(data)) || !bytes.Equal(parsed, data) {
+		t.Fatalf("v3 write roundtrip mismatch: offset=%d length=%d", offset, length)
+	}
 }

@@ -53,14 +53,14 @@ func (l Fat32Layout) LCNToFat(lcn int64) (int64, error) {
 
 // ExfatLayout 是 exFAT 引导扇区里切片需要的字段。
 type ExfatLayout struct {
-	BytesPerSector     uint32
-	SectorsPerCluster  uint32
-	FatOffsetSectors   uint32
-	FatLengthSectors   uint32
-	HeapOffsetSectors  uint32
-	ClusterCount       uint32
-	RootCluster        uint32
-	NumberOfFats       uint32
+	BytesPerSector    uint32
+	SectorsPerCluster uint32
+	FatOffsetSectors  uint32
+	FatLengthSectors  uint32
+	HeapOffsetSectors uint32
+	ClusterCount      uint32
+	RootCluster       uint32
+	NumberOfFats      uint32
 }
 
 func (l ExfatLayout) ClusterSize() int {

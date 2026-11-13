@@ -99,7 +99,11 @@ fn build_inputs() -> Vec<InputEntry> {
         .collect()
 }
 
-fn build_encodings(inputs: &[InputEntry], context: &mut CodecContext) -> Vec<EncodingEntry> {
+fn build_encodings(
+    inputs: &[InputEntry],
+    context: &mut CodecContext,
+    version: u32,
+) -> Vec<EncodingEntry> {
     let mut encodings = Vec::new();
     for input in inputs {
         let data = BASE64.decode(&input.data_b64).expect("input base64");
@@ -107,6 +111,15 @@ fn build_encodings(inputs: &[InputEntry], context: &mut CodecContext) -> Vec<Enc
             continue;
         }
         for candidate in Candidate::ALL {
+            // 版本 1 的码表没有变换码；版本 2 才加入 5/6。
+            if version == 1
+                && matches!(
+                    candidate,
+                    Candidate::DeltaU32Zstd1 | Candidate::Shuffle16Zstd1
+                )
+            {
+                continue;
+            }
             let Ok(encoded) = candidate.encode(context, &data) else {
                 continue;
             };
@@ -263,12 +276,22 @@ fn build_malformed(context: &mut CodecContext) -> Vec<MalformedEntry> {
 
 fn main() {
     let mut out = None;
+    let mut version = 1u32;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--out" => out = arguments.next().map(PathBuf::from),
+            "--version" => {
+                version = arguments
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or_else(|| {
+                        eprintln!("invalid --version");
+                        std::process::exit(1);
+                    });
+            }
             "-h" | "--help" => {
-                println!("usage: compact-vectors --out <directory>");
+                println!("usage: compact-vectors --out <directory> [--version 1|2]");
                 return;
             }
             other => {
@@ -278,14 +301,18 @@ fn main() {
         }
     }
     let Some(out) = out else {
-        eprintln!("usage: compact-vectors --out <directory>");
+        eprintln!("usage: compact-vectors --out <directory> [--version 1|2]");
         std::process::exit(1);
     };
+    if version != 1 && version != 2 {
+        eprintln!("unsupported vector version {version}");
+        std::process::exit(1);
+    }
     fs::create_dir_all(&out).expect("create output directory");
 
     let inputs = build_inputs();
     let mut context = CodecContext::new().expect("codec context");
-    let encodings = build_encodings(&inputs, &mut context);
+    let encodings = build_encodings(&inputs, &mut context, version);
     let malformed = build_malformed(&mut context);
 
     let write = |name: &str, value: &serde_json::Value| {
@@ -297,20 +324,16 @@ fn main() {
 
     write(
         "inputs.json",
-        &serde_json::to_value(InputsFile { version: 1, inputs }).expect("serialize inputs"),
+        &serde_json::to_value(InputsFile { version, inputs }).expect("serialize inputs"),
     );
     write(
         "rust-encodings.json",
-        &serde_json::to_value(EncodingsFile {
-            version: 1,
-            encodings,
-        })
-        .expect("serialize encodings"),
+        &serde_json::to_value(EncodingsFile { version, encodings }).expect("serialize encodings"),
     );
     write(
         "malformed.json",
         &serde_json::to_value(MalformedFile {
-            version: 1,
+            version,
             cases: malformed,
         })
         .expect("serialize malformed"),
