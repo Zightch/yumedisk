@@ -13,6 +13,7 @@ import (
 type dataPlaneHandler struct {
 	connectionID uint64
 	dataPlane    *storegateway.SessionDataPlane
+	runtime      *transport.Runtime
 	watchdog     *linkHeartbeatWatchdog
 }
 
@@ -31,6 +32,10 @@ func newDataPlaneHandler(
 		dataPlane:    storegateway.NewSessionDataPlane(sessions, config),
 		watchdog:     watchdog,
 	}
+}
+
+func (h *dataPlaneHandler) setRuntime(runtime *transport.Runtime) {
+	h.runtime = runtime
 }
 
 func (h *dataPlaneHandler) HandlePayload(payload []byte) ([]byte, error) {
@@ -78,6 +83,12 @@ func (h *dataPlaneHandler) handleFrame(frame transport.Frame) ([]byte, error) {
 		return h.handleSessionOpen(header, body)
 	case proto.OpSessionDescribe:
 		return h.handleSessionDescribe(header, body)
+	case proto.OpSessionPause:
+		return h.handleSessionPause(header)
+	case proto.OpSessionResume:
+		return h.handleSessionResume(header)
+	case proto.OpCompactRenegotiate:
+		return h.handleCompactRenegotiate(header, body)
 	case proto.OpLinkHeartbeat:
 		return h.handleLinkHeartbeat(header, body)
 	case proto.OpReadAt:
@@ -144,21 +155,76 @@ func (h *dataPlaneHandler) handleSessionOpen(header proto.Header, body []byte) (
 	if header.SessionID != 0 {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
+	if len(body) != 0 {
+		return proto.BuildErrorResponse(header, proto.StatusBadBody), nil
+	}
+	openResult, err := h.dataPlane.Open(h.connectionID)
+	if err != nil {
+		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
+	}
+	return proto.BuildResponseWithSessionID(header, proto.StatusOK, openResult.SessionID, nil), nil
+}
+
+func (h *dataPlaneHandler) handleSessionPause(header proto.Header) ([]byte, error) {
+	if err := h.dataPlane.Pause(header.SessionID); err != nil {
+		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
+	}
+	if h.runtime != nil {
+		h.runtime.SetSessionPaused(header.SessionID, true)
+	}
+	return proto.BuildSuccessResponse(header, nil), nil
+}
+
+func (h *dataPlaneHandler) handleSessionResume(header proto.Header) ([]byte, error) {
+	if err := h.dataPlane.Resume(header.SessionID); err != nil {
+		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
+	}
+	if h.runtime != nil {
+		h.runtime.SetSessionPaused(header.SessionID, false)
+	}
+	return proto.BuildSuccessResponse(header, nil), nil
+}
+
+func (h *dataPlaneHandler) handleCompactRenegotiate(header proto.Header, body []byte) ([]byte, error) {
 	compactVersions, err := proto.ParseCompactVersions(body)
 	if err != nil {
 		return proto.BuildErrorResponse(header, proto.StatusBadBody), nil
 	}
-
-	openResult, err := h.dataPlane.Open(h.connectionID, compactVersions)
+	selected, serverVersions, warning, err := h.dataPlane.Renegotiate(header.SessionID, compactVersions)
 	if err != nil {
 		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
 	}
-	responseBody := proto.BuildSessionOpenResponseBody(
-		openResult.SelectedCompactVersion,
-		openResult.ServerCompactVersions,
-		openResult.Warning,
-	)
-	return proto.BuildResponseWithSessionID(header, proto.StatusOK, openResult.SessionID, responseBody), nil
+	if h.runtime != nil {
+		h.runtime.RewriteSessionNormalFrames(header.SessionID, rewriteResponseFrameToRaw)
+	}
+	return proto.BuildResponseWithSessionID(
+		header,
+		proto.StatusOK,
+		header.SessionID,
+		proto.BuildCompactRenegotiateResponseBody(selected, serverVersions, warning),
+	), nil
+}
+
+// rewriteResponseFrameToRaw decodes a queued compressed read response and
+// rebuilds it with code 0. raw and solid-byte frames stay unchanged.
+func rewriteResponseFrameToRaw(payload []byte, rawLen uint32, version uint16) []byte {
+	if len(payload) < proto.HeaderSize+proto.ReadResponseHeaderSize {
+		return nil
+	}
+	body := payload[proto.HeaderSize:]
+	code := body[0]
+	if code == proto.CompressRaw || code == 255 {
+		return nil
+	}
+	data, err := proto.ParseReadResponseBodyForVersion(body, rawLen, version)
+	if err != nil {
+		return nil
+	}
+	rewritten := make([]byte, proto.HeaderSize+proto.ReadResponseHeaderSize+len(data))
+	copy(rewritten, payload[:proto.HeaderSize])
+	rewritten[proto.HeaderSize] = proto.CompressRaw
+	copy(rewritten[proto.HeaderSize+proto.ReadResponseHeaderSize:], data)
+	return rewritten
 }
 
 func (h *dataPlaneHandler) handleSessionDescribe(header proto.Header, body []byte) ([]byte, error) {

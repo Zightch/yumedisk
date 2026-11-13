@@ -25,16 +25,20 @@ func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
 	core := newLinkTestCore(t)
 	handler := newDataPlaneHandler(17, core.SessionService(), nil)
 
-	openResp, err := handler.HandlePayload(buildGatewayRequest(
-		proto.OpSessionOpen, 1, 0,
-		proto.BuildCompactVersionsBody([]uint16{compact.VersionRaw, compact.VersionV1}),
-	))
+	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
 	openHeader := mustParseGatewayHeader(t, openResp)
 	if openHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("unexpected open status: %d", openHeader.StatusCode)
+	}
+	resumeResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionResume, 10, openHeader.SessionID, nil))
+	if err != nil {
+		t.Fatalf("resume session: %v", err)
+	}
+	if header := mustParseGatewayHeader(t, resumeResp); header.StatusCode != proto.StatusOK {
+		t.Fatalf("unexpected resume status: %d", header.StatusCode)
 	}
 
 	writePayload := append(proto.BuildReadWriteBody(4, 4), []byte("YUME")...)
@@ -54,8 +58,11 @@ func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
 	if readHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("unexpected read status: %d", readHeader.StatusCode)
 	}
-	if !bytes.Equal(readResp[proto.HeaderSize:], proto.BuildReadResponseBody([]byte("YUME"))) {
+	if len(readResp) != proto.HeaderSize+1+4 || readResp[proto.HeaderSize] != proto.CompressRaw {
 		t.Fatalf("unexpected read payload: %q", string(readResp[proto.HeaderSize:]))
+	}
+	if !bytes.Equal(readResp[proto.HeaderSize+1:], []byte("YUME")) {
+		t.Fatalf("unexpected read payload: %q", string(readResp[proto.HeaderSize+1:]))
 	}
 
 	closeResp, err := handler.HandlePayload(buildGatewayNotice(
@@ -108,16 +115,35 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 	core := newLinkTestCore(t)
 	handler := newDataPlaneHandler(20, core.SessionService(), nil)
 
-	openResp, err := handler.HandlePayload(buildGatewayRequest(
-		proto.OpSessionOpen, 1, 0,
-		proto.BuildCompactVersionsBody([]uint16{compact.VersionRaw, compact.VersionV1}),
-	))
+	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
 	openHeader := mustParseGatewayHeader(t, openResp)
 	if openHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("unexpected open status: %d", openHeader.StatusCode)
+	}
+	renegResp, err := handler.HandlePayload(buildGatewayRequest(
+		proto.OpCompactRenegotiate, 10, openHeader.SessionID,
+		proto.BuildCompactVersionsBody([]uint16{compact.VersionRaw, compact.VersionV1}),
+	))
+	if err != nil {
+		t.Fatalf("renegotiate: %v", err)
+	}
+	renegHeader := mustParseGatewayHeader(t, renegResp)
+	if renegHeader.StatusCode != proto.StatusOK {
+		t.Fatalf("unexpected renegotiate status: %d", renegHeader.StatusCode)
+	}
+	selected, _, _, err := proto.ParseCompactRenegotiateResponseBody(renegResp[proto.HeaderSize:])
+	if err != nil || selected != compact.VersionV1 {
+		t.Fatalf("unexpected renegotiate body: selected=%d err=%v", selected, err)
+	}
+	resumeResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionResume, 11, openHeader.SessionID, nil))
+	if err != nil {
+		t.Fatalf("resume session: %v", err)
+	}
+	if header := mustParseGatewayHeader(t, resumeResp); header.StatusCode != proto.StatusOK {
+		t.Fatalf("unexpected resume status: %d", header.StatusCode)
 	}
 
 	data := bytes.Repeat([]byte("ABCDEFGH"), 256)
@@ -229,7 +255,7 @@ func TestLinkRuntimeHeartbeatIsNotStarvedByBlockedWriteCommitHook(t *testing.T) 
 		<-done
 	}()
 
-	if err := transport.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionOpen, 1, 0, proto.BuildCompactVersionsBody(proto.DefaultCompactVersions()))); err != nil {
+	if err := transport.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil)); err != nil {
 		t.Fatalf("write open request: %v", err)
 	}
 	buffer := make([]byte, transport.MaxPayloadSize)
@@ -240,6 +266,13 @@ func TestLinkRuntimeHeartbeatIsNotStarvedByBlockedWriteCommitHook(t *testing.T) 
 	openHeader := mustParseGatewayHeader(t, openResp)
 	if openHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("unexpected open status: %d", openHeader.StatusCode)
+	}
+	if err := transport.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionResume, 4, openHeader.SessionID, nil)); err != nil {
+		t.Fatalf("write resume request: %v", err)
+	}
+	resumeBuffer := make([]byte, transport.MaxPayloadSize)
+	if _, err := transport.ReadFrameInto(clientConn, resumeBuffer); err != nil {
+		t.Fatalf("read resume response: %v", err)
 	}
 
 	writeBody := proto.BuildReadWriteBody(16, 4)

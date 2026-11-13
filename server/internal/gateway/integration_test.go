@@ -113,6 +113,7 @@ func TestGatewayAndStorerMinimalClosure(t *testing.T) {
 		t.Fatal("expected non-zero gateway session id")
 	}
 	requestID++
+	resumeGatewaySession(t, conn, sessionID, &requestID)
 
 	describeResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpSessionDescribe, requestID, sessionID, nil))
 	describeHeader := mustGatewayHeader(t, describeResp)
@@ -526,6 +527,7 @@ func TestGatewayAndStorerSupportsReadOnlyExportDataPlane(t *testing.T) {
 	}
 	rwSessionID := rwOpenHeader.SessionID
 	rwRequestID++
+	resumeGatewaySession(t, rwConn, rwSessionID, &rwRequestID)
 
 	writePayload := append(proto.BuildReadWriteBody(0, 4), []byte("BOOT")...)
 	writeResp := mustGatewayRoundTrip(t, rwConn, buildGatewayRequest(proto.OpWriteAt, rwRequestID, rwSessionID, writePayload))
@@ -562,6 +564,7 @@ func TestGatewayAndStorerSupportsReadOnlyExportDataPlane(t *testing.T) {
 	}
 	roSessionID := roOpenHeader.SessionID
 	roRequestID++
+	resumeGatewaySession(t, roConn, roSessionID, &roRequestID)
 
 	describeResp := mustGatewayRoundTrip(t, roConn, buildGatewayRequest(proto.OpSessionDescribe, roRequestID, roSessionID, nil))
 	describeHeader := mustGatewayHeader(t, describeResp)
@@ -712,6 +715,17 @@ func waitForGatewayAddr(t *testing.T, addr string) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("addr did not start listening: %s", addr)
+}
+
+// resumeGatewaySession leaves the paused state a session opens in. The tests
+// here exercise the data plane and do not renegotiate a compact version.
+func resumeGatewaySession(t *testing.T, conn net.Conn, sessionID uint64, requestID *uint64) {
+	t.Helper()
+	resp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpSessionResume, *requestID, sessionID, nil))
+	if header := mustGatewayHeader(t, resp); header.StatusCode != proto.StatusOK {
+		t.Fatalf("resume status: %d", header.StatusCode)
+	}
+	*requestID++
 }
 
 func mustGatewayRoundTrip(t *testing.T, conn net.Conn, payload []byte) []byte {

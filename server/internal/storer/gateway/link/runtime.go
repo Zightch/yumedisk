@@ -131,6 +131,14 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 		transport.StorerLinkProfile,
 		r.heartbeatTimeout,
 	)
+	handler.setRuntime(runtime)
+	runtime.SetVersionLookup(func(sessionID uint64) uint16 {
+		version, err := r.sessions.CompactVersion(sessionID)
+		if err != nil {
+			return 0
+		}
+		return version
+	})
 	r.setActiveRuntime(runtime)
 	defer r.setActiveRuntime(nil)
 	done := make(chan error, 1)

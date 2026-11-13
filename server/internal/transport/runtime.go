@@ -68,6 +68,9 @@ type Runtime struct {
 
 	barrierMu     sync.Mutex
 	closeBarriers map[uint64]*sessionCloseState
+
+	versionMu         sync.RWMutex
+	versionForSession func(uint64) uint16
 }
 
 type sessionCloseState struct {
@@ -214,6 +217,43 @@ type dataIngress struct {
 func (r *Runtime) Close() error {
 	r.stop(nil)
 	return nil
+}
+
+// SetVersionLookup lets the protocol layer report the compact version a
+// session currently encodes with, so read responses can carry it in the queue.
+func (r *Runtime) SetVersionLookup(lookup func(sessionID uint64) uint16) {
+	r.versionMu.Lock()
+	r.versionForSession = lookup
+	r.versionMu.Unlock()
+}
+
+func (r *Runtime) currentVersion(sessionID uint64) uint16 {
+	r.versionMu.RLock()
+	lookup := r.versionForSession
+	r.versionMu.RUnlock()
+	if lookup == nil {
+		return 0
+	}
+	return lookup(sessionID)
+}
+
+func (r *Runtime) SetSessionPaused(sessionID uint64, paused bool) {
+	r.mu.RLock()
+	writer := r.writer
+	r.mu.RUnlock()
+	if writer != nil {
+		writer.SetSessionPaused(sessionID, paused)
+	}
+}
+
+func (r *Runtime) RewriteSessionNormalFrames(sessionID uint64, rewrite func(payload []byte, rawLen uint32, version uint16) []byte) int {
+	r.mu.RLock()
+	writer := r.writer
+	r.mu.RUnlock()
+	if writer == nil {
+		return 0
+	}
+	return writer.RewriteSessionNormalFrames(sessionID, rewrite)
 }
 
 func (r *Runtime) WritePayload(payload []byte) error {
@@ -458,7 +498,16 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 			}
 			if response != nil && !r.isStopped() &&
 				!(task.admittedBeforeClose && r.sessionClosed(task.sessionID)) {
-				if err := r.writer.WriteResponsePayload(response); err != nil {
+				rawLen := uint32(0)
+				if task.frame.Header.OpCode == proto.OpReadAt && len(task.frame.Body) >= proto.ReadBodySize {
+					rawLen = binary.BigEndian.Uint32(task.frame.Body[8:12])
+				}
+				if err := r.writer.WriteResponsePayloadWithMetaContext(
+					context.Background(),
+					response,
+					rawLen,
+					r.currentVersion(task.sessionID),
+				); err != nil {
 					r.stop(err)
 					return
 				}

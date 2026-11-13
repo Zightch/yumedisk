@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	ProtocolVersion = 3
+	ProtocolVersion = 4
 	HeaderSize      = 24
 	FlagResponse    = 1 << 0
 	FlagNotice      = 1 << 1
@@ -19,6 +19,9 @@ const (
 	OpSessionDescribe          = 0x04
 	OpSessionCloseNotice       = 0x05
 	OpSessionDataChangedNotice = 0x06
+	OpSessionPause             = 0x07
+	OpSessionResume            = 0x08
+	OpCompactRenegotiate       = 0x09
 	OpReadAt                   = 0x10
 	OpWriteAt                  = 0x11
 	OpConnHeartbeat            = 0x12
@@ -41,6 +44,8 @@ const (
 	StatusSessionUnavailable         = 0x1201
 	StatusSessionOpenRejected        = 0x1202
 	StatusCompressionVersionMismatch = 0x1203
+	StatusSessionPaused              = 0x1204
+	StatusSessionActive              = 0x1205
 	StatusIOOutOfRange               = 0x1301
 	StatusIOLarge                    = 0x1302
 	StatusIOReadOnly                 = 0x1303

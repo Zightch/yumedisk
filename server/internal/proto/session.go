@@ -8,19 +8,19 @@ import (
 )
 
 const (
-	SessionOpenRequestHeaderSize  = 9
-	SessionOpenResponseHeaderSize = 4
-	MaxCompactVersions            = 64
-	SessionOpenWarningNone        = 0
-	SessionOpenWarningNoCommon    = 1
-	SessionDescribeResponseSize   = 28
-	SessionFlagReadOnly           = 1 << 0
-	LinkHeartbeatBodySize         = 8
-	SessionCloseNoticeSize        = 2
-	ReadBodySize                  = 12
-	WriteBodyHeaderSize           = 13
-	ReadResponseHeaderSize        = 1
-	CompressRaw                   = 0
+	SessionOpenRequestHeaderSize         = 8
+	CompactRenegotiateResponseHeaderSize = 4
+	MaxCompactVersions                   = 64
+	SessionOpenWarningNone               = 0
+	SessionOpenWarningNoCommon           = 1
+	SessionDescribeResponseSize          = 28
+	SessionFlagReadOnly                  = 1 << 0
+	LinkHeartbeatBodySize                = 8
+	SessionCloseNoticeSize               = 2
+	ReadBodySize                         = 12
+	WriteBodyHeaderSize                  = 13
+	ReadResponseHeaderSize               = 1
+	CompressRaw                          = 0
 )
 
 var (
@@ -49,33 +49,19 @@ func ServerCompactVersions(config DataPlaneConfig) []uint16 {
 }
 
 func ParseSessionOpenRequestBody(body []byte) (uint64, error) {
-	authID, _, err := ParseSessionOpenRequestBodyWithCompactVersions(body)
-	return authID, err
-}
-
-func ParseSessionOpenRequestBodyWithCompactVersions(body []byte) (uint64, []uint16, error) {
-	if len(body) < SessionOpenRequestHeaderSize {
-		return 0, nil, ErrSessionBody
+	if len(body) != SessionOpenRequestHeaderSize {
+		return 0, ErrSessionBody
 	}
 	authID := binary.BigEndian.Uint64(body[0:8])
 	if authID == 0 {
-		return 0, nil, ErrSessionBody
+		return 0, ErrSessionBody
 	}
-	versions, err := ParseCompactVersions(body[8:])
-	if err != nil {
-		return 0, nil, err
-	}
-	return authID, versions, nil
+	return authID, nil
 }
 
-func BuildSessionOpenRequestBody(authID uint64, compactVersions ...uint16) []byte {
-	if len(compactVersions) == 0 {
-		compactVersions = DefaultCompactVersions()
-	}
-	versionsBody := BuildCompactVersionsBody(compactVersions)
-	body := make([]byte, 8+len(versionsBody))
+func BuildSessionOpenRequestBody(authID uint64) []byte {
+	body := make([]byte, SessionOpenRequestHeaderSize)
 	binary.BigEndian.PutUint64(body[0:8], authID)
-	copy(body[8:], versionsBody)
 	return body
 }
 
@@ -109,19 +95,19 @@ func BuildCompactVersionsBody(compactVersions []uint16) []byte {
 	return body
 }
 
-func BuildSessionOpenResponseBody(selected uint16, serverVersions []uint16, warning uint8) []byte {
-	body := make([]byte, SessionOpenResponseHeaderSize+len(serverVersions)*2)
+func BuildCompactRenegotiateResponseBody(selected uint16, serverVersions []uint16, warning uint8) []byte {
+	body := make([]byte, CompactRenegotiateResponseHeaderSize+len(serverVersions)*2)
 	binary.BigEndian.PutUint16(body[0:2], selected)
 	body[2] = byte(len(serverVersions))
 	body[3] = warning
 	for index, version := range serverVersions {
-		binary.BigEndian.PutUint16(body[SessionOpenResponseHeaderSize+index*2:], version)
+		binary.BigEndian.PutUint16(body[CompactRenegotiateResponseHeaderSize+index*2:], version)
 	}
 	return body
 }
 
-func ParseSessionOpenResponseBody(body []byte) (uint16, []uint16, uint8, error) {
-	if len(body) < SessionOpenResponseHeaderSize {
+func ParseCompactRenegotiateResponseBody(body []byte) (uint16, []uint16, uint8, error) {
+	if len(body) < CompactRenegotiateResponseHeaderSize {
 		return 0, nil, 0, ErrSessionBody
 	}
 	selected := binary.BigEndian.Uint16(body[0:2])
@@ -130,12 +116,12 @@ func ParseSessionOpenResponseBody(body []byte) (uint16, []uint16, uint8, error) 
 	if count == 0 || count > MaxCompactVersions || warning > SessionOpenWarningNoCommon {
 		return 0, nil, 0, ErrSessionBody
 	}
-	if len(body) != SessionOpenResponseHeaderSize+count*2 {
+	if len(body) != CompactRenegotiateResponseHeaderSize+count*2 {
 		return 0, nil, 0, ErrSessionBody
 	}
 	versions := make([]uint16, count)
 	for index := range versions {
-		versions[index] = binary.BigEndian.Uint16(body[SessionOpenResponseHeaderSize+index*2:])
+		versions[index] = binary.BigEndian.Uint16(body[CompactRenegotiateResponseHeaderSize+index*2:])
 	}
 	if !compact.ValidateVersions(versions) {
 		return 0, nil, 0, ErrSessionBody

@@ -6,31 +6,25 @@ import (
 )
 
 func TestSessionOpenRequestRoundTrip(t *testing.T) {
-	body := BuildSessionOpenRequestBody(42, 0, 1)
-	authID, versions, err := ParseSessionOpenRequestBodyWithCompactVersions(body)
+	body := BuildSessionOpenRequestBody(42)
+	authID, err := ParseSessionOpenRequestBody(body)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if authID != 42 || !slices.Equal(versions, []uint16{0, 1}) {
-		t.Fatalf("roundtrip = %d, %v", authID, versions)
-	}
-	if parsedAuthID, err := ParseSessionOpenRequestBody(body); err != nil || parsedAuthID != 42 {
-		t.Fatalf("legacy parse = %d, %v", parsedAuthID, err)
+	if authID != 42 {
+		t.Fatalf("roundtrip = %d", authID)
 	}
 }
 
 func TestSessionOpenRequestRejectsInvalidSets(t *testing.T) {
-	valid := BuildSessionOpenRequestBody(42, 0, 1, 2)
+	valid := BuildSessionOpenRequestBody(42)
 	for _, body := range [][]byte{
 		nil,
-		valid[:8],
-		valid[:len(valid)-1],
-		BuildSessionOpenRequestBody(0, 0, 1),
-		BuildSessionOpenRequestBody(42, 1, 2),
-		BuildSessionOpenRequestBody(42, 0, 2, 1),
-		BuildSessionOpenRequestBody(42, 0, 0),
+		valid[:7],
+		append(append([]byte(nil), valid...), 0),
+		BuildSessionOpenRequestBody(0),
 	} {
-		if _, _, err := ParseSessionOpenRequestBodyWithCompactVersions(body); err == nil {
+		if _, err := ParseSessionOpenRequestBody(body); err == nil {
 			t.Fatalf("body %x should be rejected", body)
 		}
 	}
@@ -69,9 +63,9 @@ func TestSelectCompactVersion(t *testing.T) {
 	}
 }
 
-func TestSessionOpenResponseRoundTrip(t *testing.T) {
-	body := BuildSessionOpenResponseBody(1, []uint16{0, 1}, SessionOpenWarningNone)
-	selected, versions, warning, err := ParseSessionOpenResponseBody(body)
+func TestCompactRenegotiateResponseRoundTrip(t *testing.T) {
+	body := BuildCompactRenegotiateResponseBody(1, []uint16{0, 1}, SessionOpenWarningNone)
+	selected, versions, warning, err := ParseCompactRenegotiateResponseBody(body)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -79,8 +73,8 @@ func TestSessionOpenResponseRoundTrip(t *testing.T) {
 		t.Fatalf("roundtrip = %d, %v, %d", selected, versions, warning)
 	}
 
-	body = BuildSessionOpenResponseBody(0, []uint16{0, 1}, SessionOpenWarningNoCommon)
-	selected, _, warning, err = ParseSessionOpenResponseBody(body)
+	body = BuildCompactRenegotiateResponseBody(0, []uint16{0, 1}, SessionOpenWarningNoCommon)
+	selected, _, warning, err = ParseCompactRenegotiateResponseBody(body)
 	if err != nil || selected != 0 || warning != SessionOpenWarningNoCommon {
 		t.Fatalf("warning roundtrip = %d, %d, %v", selected, warning, err)
 	}
@@ -89,11 +83,11 @@ func TestSessionOpenResponseRoundTrip(t *testing.T) {
 		nil,
 		body[:3],
 		body[:len(body)-1],
-		BuildSessionOpenResponseBody(2, []uint16{0, 1}, SessionOpenWarningNone),
-		BuildSessionOpenResponseBody(1, []uint16{0, 1}, SessionOpenWarningNoCommon),
-		BuildSessionOpenResponseBody(1, []uint16{0, 1}, 2),
+		BuildCompactRenegotiateResponseBody(2, []uint16{0, 1}, SessionOpenWarningNone),
+		BuildCompactRenegotiateResponseBody(1, []uint16{0, 1}, SessionOpenWarningNoCommon),
+		BuildCompactRenegotiateResponseBody(1, []uint16{0, 1}, 2),
 	} {
-		if _, _, _, err := ParseSessionOpenResponseBody(invalid); err == nil {
+		if _, _, _, err := ParseCompactRenegotiateResponseBody(invalid); err == nil {
 			t.Fatalf("body %x should be rejected", invalid)
 		}
 	}

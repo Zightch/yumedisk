@@ -27,6 +27,10 @@ func (m *exclusiveManager) SetCompactVersion(id uint64, version uint16) bool {
 	return m.state.SetCompactVersion(id, version)
 }
 
+func (m *exclusiveManager) SetPaused(id uint64, paused bool) bool {
+	return m.state.SetPaused(id, paused)
+}
+
 func (m *exclusiveManager) List() []Record {
 	return m.state.List()
 }

@@ -17,13 +17,11 @@ type Record struct {
 	ID             uint64
 	Connection     uint64
 	Closing        bool
+	Paused         bool
 	CompactVersion uint16
 	Metadata       Metadata
 }
 
 type OpenResult struct {
-	SessionID              uint64
-	SelectedCompactVersion uint16
-	ServerCompactVersions  []uint16
-	Warning                uint8
+	SessionID uint64
 }
