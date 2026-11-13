@@ -9,6 +9,7 @@
 - 只有 Working 状态允许读写；只有 Paused 状态允许压缩重协商。
 - Pause / Resume / Renegotiate 只能由客户端发起；服务端发 Pause/Resume 视为
   协议错误。
+- Paused 不设时长上限；心跳正常即表示会话正常，与是否暂停无关。
 - 一次版本切换前后，不允许存在用旧版本编码、尚未被服务端消费的帧。
 - 重新协商失败时保持旧版本，会话仍可 Resume 回到工作状态。
 
@@ -18,12 +19,15 @@
 
 | 报文 | 方向 | body | 响应 |
 | --- | --- | --- | --- |
-| `SessionPause` | 客户端 → 服务端 | 空 | `PauseAck` |
-| `SessionResume` | 客户端 → 服务端 | 空 | `ResumeAck`（可选，见待定） |
+| `SessionPause` | 客户端 → 服务端 | 空 | `PauseAck`（urgent） |
+| `SessionResume` | 客户端 → 服务端 | 空 | `ResumeAck`（urgent） |
 | `CompactRenegotiate` | 客户端 → 服务端 | 版本集（编码与旧 open 的 `compact_versions` 相同） | `selected u16` + 服务端版本集 + `warning u8` |
 
-- 新 op code，协议版本升一版；旧服务端收到新 op 会拒绝，客户端需要按协议版本
-  决定是否使用新流程（或只和新服务端配对）。
+- 只实现“同意暂停”。服务端在合法状态下必须同意；不能同意（状态不合法、
+  请求格式错误）按协议错误关闭，不提供“不同意”响应。
+- Pause/Resume 的 Ack 和请求一样走 urgent 车道。
+- 新 op code，协议版本升一版；**不兼容旧客户端/旧服务端**（按开发原则的
+  激进更新，只有明确要求兼容的地方才做兼容分支）。
 - `SessionOpen` 的请求/响应去掉 compact 版本字段；服务端不再在 open 里选版本。
 - 重协商响应里的 `selected` 规则沿用原来的：`max((client ∩ server) - {0})`；
   没有 `>0` 交集选 0；双方都有 `>0` 但无交集时带 warning。
@@ -87,20 +91,26 @@ client                          server
    flush，只需停止新的 enqueue）；否则 Pause 之后还会有新帧进来。
 2. **writer 闸门**：Pause 入队时把该会话的 normal 队列标记为暂停，之后不再写入
    任何该会话的读写帧；Pause 走 urgent 车道，可以插到已排队的 normal 帧前面。
-3. **已排队但未发送的帧**：它们是在入队前就用旧版本编码好的，**不能留到
-   Resume 后再发**（会按新版本解码而失败）。两种处理：
-   - 推荐：Pause 时丢弃该会话已排队未发送的 normal 帧，给调用方返回可重试的
-     `SessionPaused`；cache/驱动在 Resume 后重试（脏块还在）。
-   - 或者：在发 Pause 之前等队列完全排空（需要额外的排空协议/等待）。
-4. **已发送、未响应的帧**：服务端按旧版本处理，响应正常返回；客户端在收到
+3. **已排队但未发送的帧**：它们是用旧版本编码好的，但 0/255 是全局码。发生
+   重协商时，把压缩帧全部解码回 raw（code 0），solid-byte（255）和 raw 保持，
+   **不重新尝试压缩**；没有重协商就保持原样、不解码。这样队列里的帧与版本
+   无关，Resume 后按当前版本直接发送。解码发生在客户端决定重协商之后、
+   切换 context 之前。
+4. **服务端镜像**：PauseAck 也走 urgent 车道；同意暂停后服务端同样停住该会话的
+   normal 响应队列，不再发送数据面响应。若随后 Renegotiate 换了版本，服务端把
+   队列里的压缩响应也解码回 raw（255 不变）。注意读响应 body 只有
+   `code + payload`，解码需要原始长度：队列项必须带上该请求的 `raw_len`
+   （或保留明文），否则无法回 raw。
+5. **已发送、未响应的帧**：服务端按旧版本处理，响应正常返回；客户端在收到
    `PauseAck` 之前收完这些响应。服务端在 `PauseAck` 之后不再发该会话的
    数据面响应。
-5. **PauseAck 的含义**：服务端已处理完 Pause 之前收到的所有数据面请求，且
-   会话已进入 Paused。客户端收到后才发 Renegotiate。
-6. **Renegotiate 的原子性**：服务端在回响应之前把会话版本切到 `selected`；
+6. **PauseAck 的含义**：服务端已停住该会话的 normal 队列，且 Pause 之前收到的
+   数据面请求已排空；会话已进入 Paused。客户端收到后才发 Renegotiate。
+7. **Renegotiate 的原子性**：服务端在回响应之前把会话版本切到 `selected`；
    客户端收到响应后重建 compact context 池；两边都不存在旧版本的在途帧。
-7. **Resume**：服务端处理 Resume 时切回 Working；由于 TCP 有序，后续数据帧
-   一定在 Resume 之后到达。客户端收到 ResumeAck 后重启生产者和 cache 写回。
+8. **Resume**：服务端处理 Resume 时切回 Working；客户端必须等到 `ResumeAck`
+   之后才能继续发送排队中的帧。由于 TCP 有序，之后的数据帧一定在 Resume
+   之后到达。
 
 ## 5. 组件改动
 
@@ -108,17 +118,22 @@ client                          server
   compact context 池按版本重建、重连流程插入 Renegotiate+Resume。
 - **网关**：只做控制帧透传，不解释版本；会话版本仍由 storer 会话记录持有。
 - **storer**：会话版本改成可原子更新；数据面 handler 检查会话状态；控制帧
-  处理 Pause/Resume/Renegotiate；context 池按版本取。
+  处理 Pause/Resume/Renegotiate；context 池按版本取；重协商时把 normal 队列里
+  的压缩响应解码回 raw。
+- **传输 writer**：按 session id 的暂停闸门；队列项带 `raw_len`（服务端回 raw
+  用）；urgent 车道承载 Pause/Ack/Resume/Renegotiate。
 - **协议**：op code 和协议版本；`SessionOpen` 去掉版本字段。
 - **日志/统计**：会话打开时记录 `v0`，重协商时记录 `old -> new`；wire 统计
   按版本分桶（可选）。
 
 ## 6. 错误、超时与边界
 
+- Paused 不设时长上限：心跳正常就表示会话正常，与暂停状态无关。
+- `PauseAck` 超时（例如 5 s）视为**协议错误**，关闭会话/连接；服务端必须明确
+  同意暂停，不提供“不同意”响应。
+- `ResumeAck` 同样必须等待；Resume 超时也是协议错误。
 - 重协商无 `>0` 交集：`selected=0`，保持 Paused；客户端可 Resume 到 v0。
 - 重协商请求格式错误：`BadBody`，保持 Paused。
-- Pause 后客户端崩溃/长时间不 Resume：建议服务端在 N 秒（例如 30 s）后关闭
-  会话，避免永久占着；具体值待定。
 - 重复 Pause / 重复 Resume：按状态表判违规（Paused 不允许 Pause，Working
   不允许 Resume）。
 - 服务端全局压缩关：重协商只能选 0；客户端按 0 继续。
@@ -129,12 +144,8 @@ client                          server
 1. **初始 Paused 的代价**：每个新会话多一次 Renegotiate+Resume 往返（约 1 RTT）。
    是否允许在 open 请求里带一个“初始期望版本”的 hint（不是协商，只是避免
    额外 RTT）？还是接受这个成本换清晰的状态机？
-2. **已排队帧的处理**：丢弃并让调用方重试，还是先排空再 Pause？前者削峰快，
-   后者实现简单。
-3. **Resume 是否需要 Ack**：TCP 有序可以保证 Resume 先于后续数据；Ack 只是
-   让客户端确认服务端已切换。我倾向要 Ack，便于错误处理。
-4. **闸门的作用域**：当前客户端是一连接一会话；如果未来一连接多会话，闸门
+2. **PauseAck / ResumeAck 超时值**：默认 5 s 是否合适，还是跟随心跳周期。
+3. **闸门的作用域**：当前客户端是一连接一会话；如果未来一连接多会话，闸门
    必须按 session id 过滤，不能阻塞其他会话。
-5. **协议版本迁移**：新 op 需要协议版本升版；旧客户端/旧服务端是否要同时
-   兼容（新服务端对旧协议保留 open 协商）？
-6. **Pause 超时**的值，以及超时后是关闭会话还是仅标记失效。
+4. **服务端排队响应的 raw_len**：解码回 raw 需要原始长度，队列项要加这个字段
+   （或保留明文）；这是实现细节，确认放在传输层队列而不是数据面缓存。
