@@ -98,12 +98,12 @@ client                          server
    切换 context 之前。
 4. **服务端镜像**：PauseAck 也走 urgent 车道；同意暂停后服务端同样停住该会话的
    normal 响应队列，不再发送数据面响应。若随后 Renegotiate 换了版本，服务端把
-   队列里的读响应从旧编码解成明文，再用**新版本重新编码**（不是回 raw；
-   本来就是 0/255 的响应保持 raw/solid）。注意读响应 body 只有
+   队列里的读响应从旧编码**解码回 raw**（0/255 保持），**不按新版本重新压缩**，
+   Resume 后直接发 raw；和客户端队列帧的处理完全一致。注意读响应 body 只有
    `code + payload`，解码需要原始长度：队列项必须带上该请求的 `raw_len`。
 5. **已发送、未响应的请求**：数据面等待本来就没有超时，Pause 期间就让它们挂着；
-   服务端可以继续处理，但响应留在队列里不发。Resume 之后这些响应正常发回，
-   若中间重协商过，就是新版本编码的响应；写请求的响应只是状态帧，不涉及版本。
+   服务端可以继续处理，但响应留在队列里不发。Resume 之后这些响应正常发回；
+   若中间重协商过，它们是 raw。写请求的响应只是状态帧，不涉及版本。
 6. **PauseAck 的含义**：服务端已进入 Paused 并停住该会话的 normal 队列；
    不要求把在途请求的响应发完（它们挂到 Resume 后）。客户端收到 PauseAck
    后才发 Renegotiate。
@@ -115,14 +115,18 @@ client                          server
 
 ## 5. 组件改动
 
-- **客户端**：会话状态机（Paused/Working）、数据面闸门、cache 暂停钩子、
-  compact context 池按版本重建、重连流程插入 Renegotiate+Resume。
-- **网关**：只做控制帧透传，不解释版本；会话版本仍由 storer 会话记录持有。
-- **storer**：会话版本改成可原子更新；数据面 handler 检查会话状态；控制帧
-  处理 Pause/Resume/Renegotiate；context 池按版本取；重协商时把 normal 队列里
-  的读响应解码成明文并用新版本重新编码。
-- **传输 writer**：按 session id 的暂停闸门；队列项带 `raw_len`（服务端回 raw
-  用）；urgent 车道承载 Pause/Ack/Resume/Renegotiate。
+- **客户端**：会话状态机（Paused/Working）、按 session id 的数据面闸门、
+  cache 暂停钩子、compact context 池按版本重建、重连流程插入
+  Renegotiate+Resume。
+- **网关**：保持透明转发，不解释版本、不维护暂停状态；Pause/Resume/
+  Renegotiate 和其它控制帧一样按 session id 路由到 storer。连接上可以有多条
+  会话，互不影响。
+- **storer**：按会话维护 Paused/Working 状态；会话版本可原子更新；数据面
+  handler 检查会话状态；控制帧处理 Pause/Resume/Renegotiate；context 池按版本
+  取；重协商时把 normal 队列里的读响应解码回 raw（不重新压缩）。
+- **传输 writer**：按 session id 的暂停闸门（一连接多会话，只停目标会话的
+  normal 帧）；队列项带 `raw_len`（服务端解码回 raw 用）；urgent 车道承载
+  Pause/Ack/Resume/Renegotiate。
 - **协议**：op code 和协议版本；`SessionOpen` 去掉版本字段。
 - **日志/统计**：会话打开时记录 `v0`，重协商时记录 `old -> new`；wire 统计
   按版本分桶（可选）。
@@ -144,11 +148,10 @@ client                          server
 
 ## 7. 待讨论
 
-1. **闸门的作用域**：当前客户端是一连接一会话；如果未来一连接多会话，闸门
-   必须按 session id 过滤，不能阻塞其他会话。
-2. **服务端排队响应的 raw_len**：重新编码需要原始长度，队列项要加这个字段
-   （或保留明文）；确认放在传输层队列而不是数据面缓存。
-3. **重协商时重新编码队列响应的 CPU 成本**：只在改压缩时发生，队列长度有界，
-   预期可接受；如果要完全避免，需要改成“响应在真正写出发送时才编码”，那是
-   更大的传输层改动。
+1. **闸门的作用域**：当前模型已经是“一连接多会话”，闸门必须按 session id
+   过滤，只停目标会话的 normal 帧，不能阻塞同连接的其他会话。这是硬要求，
+   不是可选项。
+2. **服务端排队响应的 raw_len**：解码回 raw 需要原始长度，队列项要加这个字段；
+   确认放在传输层队列而不是数据面缓存。
+3. **重协商成本**：只有解码成本，没有重新压缩成本；队列长度有界，预期可接受。
 4. **初始 open**：已决定不带任何压缩信息；初始协商走独立帧，接受多一个 RTT。
