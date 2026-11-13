@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	"yumedisk/server/internal/proto"
@@ -14,14 +15,18 @@ type Opener struct {
 	sessions RouteSessionProxy
 	grants   GrantRegistry
 	registry *registry
+
+	versionMu       sync.RWMutex
+	sessionVersions map[uint64]uint16
 }
 
 func NewOpener(routes RouteSource, sessions RouteSessionProxy, grants GrantRegistry) *Opener {
 	return &Opener{
-		routes:   routes,
-		sessions: sessions,
-		grants:   grants,
-		registry: newRegistry(),
+		routes:          routes,
+		sessions:        sessions,
+		grants:          grants,
+		registry:        newRegistry(),
+		sessionVersions: make(map[uint64]uint16),
 	}
 }
 
@@ -66,6 +71,7 @@ func (o *Opener) HandleSessionOpen(state ConnectionState, header proto.Header, b
 		RouteConnectionID:  routeEntry.ConnectionID,
 		UpstreamSessionID:  upstreamSessionID,
 	})
+	o.SetSessionVersion(gatewaySessionID, 0)
 	if consumedDiskID, ok := o.grants.ConsumeDisk(authID); !ok || consumedDiskID != routeEntry.DiskID {
 		o.registry.Close(gatewaySessionID)
 		o.closeUpstreamSession(routeEntry.ConnectionID, upstreamSessionID, proto.SessionCloseReasonNormalClose)
@@ -129,6 +135,7 @@ func (o *Opener) HandleSessionCloseNotice(state ConnectionState, header proto.He
 	}
 
 	o.registry.Close(header.SessionID)
+	o.ForgetSessionVersion(header.SessionID)
 	if err := o.sessions.SendNotice(record.RouteConnectionID, record.UpstreamSessionID, header.OpCode, body); err != nil {
 		return nil, fmt.Errorf("session close notice proxy: %w", err)
 	}
@@ -146,6 +153,28 @@ func (o *Opener) HandleSessionControl(state ConnectionState, header proto.Header
 		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
 	}
 	return o.handleProxyRoundTrip(header, body, record), nil
+}
+
+// SetSessionVersion records the compact version the upstream selected for a
+// gateway session. The gateway writer uses it to decode queued read responses
+// when a renegotiation switches versions.
+func (o *Opener) SetSessionVersion(sessionID uint64, version uint16) {
+	o.versionMu.Lock()
+	o.sessionVersions[sessionID] = version
+	o.versionMu.Unlock()
+}
+
+func (o *Opener) SessionVersion(sessionID uint64) uint16 {
+	o.versionMu.RLock()
+	version := o.sessionVersions[sessionID]
+	o.versionMu.RUnlock()
+	return version
+}
+
+func (o *Opener) ForgetSessionVersion(sessionID uint64) {
+	o.versionMu.Lock()
+	delete(o.sessionVersions, sessionID)
+	o.versionMu.Unlock()
 }
 
 func (o *Opener) HandleRead(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
@@ -200,13 +229,18 @@ func (o *Opener) CloseConnection(connectionID uint64) {
 
 func (o *Opener) CloseConnectionWithReason(connectionID uint64, reason uint16) {
 	for _, record := range o.registry.CloseConnection(connectionID) {
+		o.ForgetSessionVersion(record.ID)
 		o.closeUpstreamSession(record.RouteConnectionID, record.UpstreamSessionID, reason)
 	}
 	o.sessions.CloseConnection(connectionID)
 }
 
 func (o *Opener) CloseRouteConnection(routeConnectionID uint64) []Record {
-	return o.registry.CloseRouteConnection(routeConnectionID)
+	records := o.registry.CloseRouteConnection(routeConnectionID)
+	for _, record := range records {
+		o.ForgetSessionVersion(record.ID)
+	}
+	return records
 }
 
 func (o *Opener) LookupRouteSession(routeConnectionID uint64, upstreamSessionID uint64) (Record, bool) {

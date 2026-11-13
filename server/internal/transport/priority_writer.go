@@ -246,6 +246,29 @@ func (w *PriorityWriter) enqueueRequest(ctx context.Context, request *writeReque
 	}
 }
 
+// RewriteReadResponseToRaw decodes a queued compressed read response and
+// rebuilds it with code 0. Raw and solid-byte frames are returned unchanged
+// as nil. Both the storer link writer and the gateway writer use this.
+func RewriteReadResponseToRaw(payload []byte, rawLen uint32, version uint16) []byte {
+	if len(payload) < proto.HeaderSize+proto.ReadResponseHeaderSize {
+		return nil
+	}
+	body := payload[proto.HeaderSize:]
+	code := body[0]
+	if code == proto.CompressRaw || code == 255 {
+		return nil
+	}
+	data, err := proto.ParseReadResponseBodyForVersion(body, rawLen, version)
+	if err != nil {
+		return nil
+	}
+	rewritten := make([]byte, proto.HeaderSize+proto.ReadResponseHeaderSize+len(data))
+	copy(rewritten, payload[:proto.HeaderSize])
+	rewritten[proto.HeaderSize] = proto.CompressRaw
+	copy(rewritten[proto.HeaderSize+proto.ReadResponseHeaderSize:], data)
+	return rewritten
+}
+
 func readResponseSessionID(payload []byte) uint64 {
 	if len(payload) < proto.HeaderSize {
 		return 0

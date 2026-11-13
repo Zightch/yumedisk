@@ -26,7 +26,7 @@ pub fn mount_network_disk(
     network_client_mutex: &Mutex<NetworkClientState>,
     local_disk_id: &str,
 ) -> Result<u32, ApiError> {
-    let (key, disk_name, configured_read_only, cache_enabled) = {
+    let (key, disk_name, configured_read_only, cache_enabled, compression_enabled) = {
         let runtime = runtime_store
             .find_runtime(local_disk_id)
             .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
@@ -52,6 +52,7 @@ pub fn mount_network_disk(
             runtime.disk_name().to_string(),
             runtime.configured_read_only(),
             runtime.network_cache_enabled().unwrap_or(false),
+            runtime.network_compression_enabled().unwrap_or(false),
         )
     };
 
@@ -92,6 +93,19 @@ pub fn mount_network_disk(
             Some(NETWORK_SESSION_MISSING_REASON.to_string()),
         ));
     }
+
+    session_ops::renegotiate_compact_profile(
+        &opened_session.session,
+        cache_enabled,
+        compression_enabled,
+    )
+    .map_err(|error| {
+        ApiError::new(
+            "disk-network-renegotiate",
+            error.to_string(),
+            Some(local_disk_id.to_string()),
+        )
+    })?;
 
     let media = NetworkMedia::bind(
         key.remote_disk_id.clone(),

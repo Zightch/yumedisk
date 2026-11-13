@@ -33,23 +33,25 @@ pub(super) fn update_disk(
         },
     )?;
 
-    let previous_compression = match &updated_state.previous_snapshot.media {
+    let (previous_cache, previous_compression) = match &updated_state.previous_snapshot.media {
         DiskMediaConfig::Network {
+            cache_enabled,
             compression_enabled,
             ..
-        } => *compression_enabled,
-        _ => false,
+        } => (*cache_enabled, *compression_enabled),
+        _ => (false, false),
     };
     let live_session_update = disk_catalog
         .runtime_store()
         .find_runtime(&updated_state.previous_snapshot.local_disk_id)
         .and_then(|runtime| {
             let compression_enabled = runtime.network_compression_enabled()?;
+            let cache_enabled = runtime.network_cache_enabled().unwrap_or(false);
             Some((
                 runtime.network_key()?,
                 compression_enabled,
-                runtime.network_cache_enabled().unwrap_or(false),
-                previous_compression != compression_enabled,
+                cache_enabled,
+                previous_cache != cache_enabled || previous_compression != compression_enabled,
             ))
         });
 
@@ -87,21 +89,18 @@ pub(super) fn update_disk(
                     compression_enabled,
                 });
             if changed {
-                let versions = if compression_enabled {
-                    network_core::client::compact_versions_for_cache(cache_enabled)
-                } else {
-                    vec![network_core::client::VERSION_RAW]
-                };
-                opened_session
-                    .session
-                    .renegotiate_compact(&versions)
-                    .map_err(|error| {
-                        ApiError::new(
-                            "disk-compression-renegotiate",
-                            error.to_string(),
-                            Some(updated_state.previous_snapshot.local_disk_id.clone()),
-                        )
-                    })?;
+                crate::network::session_ops::renegotiate_compact_profile(
+                    &opened_session.session,
+                    cache_enabled,
+                    compression_enabled,
+                )
+                .map_err(|error| {
+                    ApiError::new(
+                        "disk-compression-renegotiate",
+                        error.to_string(),
+                        Some(updated_state.previous_snapshot.local_disk_id.clone()),
+                    )
+                })?;
             }
         }
     }

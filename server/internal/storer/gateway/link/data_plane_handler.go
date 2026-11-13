@@ -201,7 +201,7 @@ func (h *dataPlaneHandler) handleCompactRenegotiate(header proto.Header, body []
 		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
 	}
 	if h.runtime != nil {
-		h.runtime.RewriteSessionNormalFrames(header.SessionID, rewriteResponseFrameToRaw)
+		h.runtime.RewriteSessionNormalFrames(header.SessionID, transport.RewriteReadResponseToRaw)
 	}
 	return proto.BuildResponseWithSessionID(
 		header,
@@ -209,28 +209,6 @@ func (h *dataPlaneHandler) handleCompactRenegotiate(header proto.Header, body []
 		header.SessionID,
 		proto.BuildCompactRenegotiateResponseBody(selected, serverVersions, warning),
 	), nil
-}
-
-// rewriteResponseFrameToRaw decodes a queued compressed read response and
-// rebuilds it with code 0. raw and solid-byte frames stay unchanged.
-func rewriteResponseFrameToRaw(payload []byte, rawLen uint32, version uint16) []byte {
-	if len(payload) < proto.HeaderSize+proto.ReadResponseHeaderSize {
-		return nil
-	}
-	body := payload[proto.HeaderSize:]
-	code := body[0]
-	if code == proto.CompressRaw || code == 255 {
-		return nil
-	}
-	data, err := proto.ParseReadResponseBodyForVersion(body, rawLen, version)
-	if err != nil {
-		return nil
-	}
-	rewritten := make([]byte, proto.HeaderSize+proto.ReadResponseHeaderSize+len(data))
-	copy(rewritten, payload[:proto.HeaderSize])
-	rewritten[proto.HeaderSize] = proto.CompressRaw
-	copy(rewritten[proto.HeaderSize+proto.ReadResponseHeaderSize:], data)
-	return rewritten
 }
 
 func (h *dataPlaneHandler) handleSessionDescribe(header proto.Header, body []byte) ([]byte, error) {

@@ -514,7 +514,7 @@ func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
 	}, payload)
 	copy(payload[proto.HeaderSize:], body)
 
-	rewritten := rewriteResponseFrameToRaw(payload, uint32(len(data)), compact.VersionV1)
+	rewritten := transport.RewriteReadResponseToRaw(payload, uint32(len(data)), compact.VersionV1)
 	if rewritten == nil {
 		t.Fatal("compressed response should be rewritten")
 	}
@@ -539,7 +539,7 @@ func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
 		SessionID:       9,
 	}, rawPayload)
 	copy(rawPayload[proto.HeaderSize:], rawBody)
-	if rewriteResponseFrameToRaw(rawPayload, uint32(len(data)), compact.VersionRaw) != nil {
+	if transport.RewriteReadResponseToRaw(rawPayload, uint32(len(data)), compact.VersionRaw) != nil {
 		t.Fatal("raw response should stay unchanged")
 	}
 
@@ -558,7 +558,7 @@ func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
 		SessionID:       9,
 	}, solidPayload)
 	copy(solidPayload[proto.HeaderSize:], solidBody)
-	if rewriteResponseFrameToRaw(solidPayload, uint32(len(solid)), compact.VersionV1) != nil {
+	if transport.RewriteReadResponseToRaw(solidPayload, uint32(len(solid)), compact.VersionV1) != nil {
 		t.Fatal("solid response should stay unchanged")
 	}
 }

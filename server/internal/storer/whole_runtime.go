@@ -104,8 +104,10 @@ func (r *WholeRuntime) serveAcceptedConnection(ctx context.Context, connectionID
 			r.clientConnMu.Lock()
 			r.clientConns[state.ID] = &wholeClientConnection{runtime: runtime}
 			r.clientConnMu.Unlock()
+			r.gateway.BindRuntime(state.ID, runtime)
 		},
 		OnClosed: func(state *gatewayclient.ConnectionState) {
+			r.gateway.UnbindRuntime(state.ID)
 			r.clientConnMu.Lock()
 			delete(r.clientConns, state.ID)
 			r.clientConnMu.Unlock()

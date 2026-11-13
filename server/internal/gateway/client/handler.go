@@ -2,9 +2,11 @@ package client
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	clientauth "yumedisk/server/internal/gateway/client/auth"
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
@@ -21,6 +23,9 @@ type Handler struct {
 	noticeMu                   sync.RWMutex
 	sessionCloseNotifier       clientsession.CloseNotifier
 	sessionDataChangedNotifier clientsession.DataChangedNotifier
+
+	runtimeMu sync.RWMutex
+	runtimes  map[uint64]*transport.Runtime
 }
 
 func NewHandler(routes RouteSource, sessions RouteSessionProxy) (*Handler, error) {
@@ -40,6 +45,7 @@ func NewHandler(routes RouteSource, sessions RouteSessionProxy) (*Handler, error
 		authenticator: authenticator,
 		sessionOpener: clientsession.NewOpener(routes, sessions, grants),
 		grants:        grants,
+		runtimes:      make(map[uint64]*transport.Runtime),
 	}, nil
 }
 
@@ -94,7 +100,7 @@ func (h *Handler) handleParsedPayload(state *ConnectionState, header proto.Heade
 	case proto.OpSessionDescribe:
 		return h.sessionOpener.HandleDescribe(state, header, body)
 	case proto.OpSessionPause, proto.OpSessionResume, proto.OpCompactRenegotiate:
-		return h.sessionOpener.HandleSessionControl(state, header, body)
+		return h.handleSessionControl(state, header, body)
 	case proto.OpConnHeartbeat:
 		return h.sessionOpener.HandleConnHeartbeat(state, header, body)
 	case proto.OpReadAt:
@@ -156,6 +162,80 @@ func (h *Handler) handleFrameContext(ctx context.Context, state *ConnectionState
 		}
 		return response, nil
 	}
+}
+
+// BindRuntime gives the shared handler the per-connection transport writer.
+// Whole mode and the standalone gateway both use this path; the gate itself
+// lives once in transport.Runtime.
+func (h *Handler) BindRuntime(connectionID uint64, runtime *transport.Runtime) {
+	if runtime == nil {
+		return
+	}
+	runtime.SetVersionLookup(h.sessionOpener.SessionVersion)
+	h.runtimeMu.Lock()
+	h.runtimes[connectionID] = runtime
+	h.runtimeMu.Unlock()
+}
+
+func (h *Handler) UnbindRuntime(connectionID uint64) {
+	h.runtimeMu.Lock()
+	delete(h.runtimes, connectionID)
+	h.runtimeMu.Unlock()
+}
+
+func (h *Handler) runtimeFor(connectionID uint64) *transport.Runtime {
+	h.runtimeMu.RLock()
+	runtime := h.runtimes[connectionID]
+	h.runtimeMu.RUnlock()
+	return runtime
+}
+
+const pauseDrainTimeout = 4 * time.Second
+
+// handleSessionControl proxies pause/resume/renegotiate upstream and applies
+// the same writer gate to the client-facing connection. PauseAck is only sent
+// after this connection's admitted data tasks have enqueued their responses.
+func (h *Handler) handleSessionControl(state *ConnectionState, header proto.Header, body []byte) ([]byte, error) {
+	runtime := h.runtimeFor(state.ID)
+	if header.OpCode == proto.OpSessionPause && runtime != nil {
+		runtime.SetSessionPaused(header.SessionID, true)
+	}
+	response, err := h.sessionOpener.HandleSessionControl(state, header, body)
+	if err != nil {
+		if header.OpCode == proto.OpSessionPause && runtime != nil {
+			runtime.SetSessionPaused(header.SessionID, false)
+		}
+		return nil, err
+	}
+	if response == nil {
+		return nil, nil
+	}
+	responseHeader, parseErr := proto.ParseHeader(response)
+	if parseErr != nil || responseHeader.StatusCode != proto.StatusOK {
+		if header.OpCode == proto.OpSessionPause && runtime != nil {
+			runtime.SetSessionPaused(header.SessionID, false)
+		}
+		return response, nil
+	}
+	switch header.OpCode {
+	case proto.OpSessionPause:
+		if runtime != nil && !runtime.WaitSessionIdle(header.SessionID, pauseDrainTimeout) {
+			return nil, fmt.Errorf("gateway connection %d pause drain timeout", state.ID)
+		}
+	case proto.OpSessionResume:
+		if runtime != nil {
+			runtime.SetSessionPaused(header.SessionID, false)
+		}
+	case proto.OpCompactRenegotiate:
+		responseBody := response[proto.HeaderSize:]
+		if len(responseBody) >= 2 {
+			h.sessionOpener.SetSessionVersion(header.SessionID, binary.BigEndian.Uint16(responseBody[:2]))
+		}
+		if runtime != nil {
+			runtime.RewriteSessionNormalFrames(header.SessionID, transport.RewriteReadResponseToRaw)
+		}
+	}
+	return response, nil
 }
 
 func (h *Handler) CloseConnection(connectionID uint64) {

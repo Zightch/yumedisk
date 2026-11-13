@@ -88,6 +88,25 @@ fn open_session_with_mode(
     runtime.open_session(request)
 }
 
+/// 让已打开的会话收敛到磁盘当前的 cache/压缩档。会话打开时只按 cache 关广告，
+/// 挂载前或配置变更后用它重协商；已经是目标版本时不再多发一轮控制帧。
+pub(crate) fn renegotiate_compact_profile(
+    session: &network_core::client::DiskSession,
+    cache_enabled: bool,
+    compression_enabled: bool,
+) -> Result<(), NetworkClientError> {
+    let versions = if compression_enabled {
+        network_core::client::compact_versions_for_cache(cache_enabled)
+    } else {
+        vec![network_core::client::VERSION_RAW]
+    };
+    let target = versions.iter().copied().max().unwrap_or(0);
+    if session.session_compact_version() == Some(target) {
+        return Ok(());
+    }
+    session.renegotiate_compact(&versions).map(|_| ())
+}
+
 pub fn unregister_session(
     network_client_mutex: &Mutex<NetworkClientState>,
     logical_session_id: network_core::client::LogicalSessionId,

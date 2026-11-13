@@ -156,6 +156,11 @@ impl DiskSession {
             .or_else(|| Some(Arc::clone(&self.connection)))
     }
 
+    pub fn session_compact_version(&self) -> Option<u16> {
+        self.active_connection()
+            .and_then(|connection| connection.session_compact_version(self.session_id()))
+    }
+
     pub fn runtime(&self) -> Option<GatewayRuntime> {
         self.reconnect.as_ref().map(|reconnect| reconnect.runtime())
     }

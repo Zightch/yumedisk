@@ -843,3 +843,107 @@ func TestWorkloadTrace(t *testing.T) {
 		t.Fatal("server did not stop in time")
 	}
 }
+
+func TestWholeRuntimePausesAndRenegotiatesCompression(t *testing.T) {
+	t.Parallel()
+
+	rawPath, material := newRuntimeDisk(t)
+	cfg := config.StorerConfig{
+		Role:            config.StorerRoleWhole,
+		StorageFilePath: rawPath,
+		ClaimCodeRW:     material.ClaimCode,
+		Whole:           config.StorerWholeConfig{ListenAddr: reserveLocalAddr(t)},
+		Storer:          config.StorerRemoteConfig{GatewayAddr: config.DefaultStorerGatewayAddr},
+	}
+
+	runtime, err := newRoleRuntimeForTest(t, cfg)
+	if err != nil {
+		t.Fatalf("new runtime: %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serverDone := make(chan error, 1)
+	go func() {
+		serverDone <- runtime.Run(ctx)
+	}()
+	waitForTCP(t, cfg.Whole.ListenAddr)
+
+	conn, err := net.Dial("tcp", cfg.Whole.ListenAddr)
+	if err != nil {
+		t.Fatalf("dial server: %v", err)
+	}
+	defer conn.Close()
+	conn = mustHello(t, conn)
+
+	requestID := uint64(1)
+	authID := authenticateConnection(t, conn, material, &requestID)
+
+	openResp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionOpen, requestID, 0, proto.BuildSessionOpenRequestBody(authID)))
+	openHeader := mustParseHeader(t, openResp)
+	if openHeader.StatusCode != proto.StatusOK {
+		t.Fatalf("session open status: %d", openHeader.StatusCode)
+	}
+	sessionID := openHeader.SessionID
+	requestID++
+
+	if resp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionResume, requestID, sessionID, nil)); mustParseHeader(t, resp).StatusCode != proto.StatusOK {
+		t.Fatalf("resume status: %d", mustParseHeader(t, resp).StatusCode)
+	}
+	requestID++
+
+	payload := append(proto.BuildReadWriteBody(0, 4), []byte("PAUS")...)
+	if resp := mustRoundTrip(t, conn, buildRequest(proto.OpWriteAt, requestID, sessionID, payload)); mustParseHeader(t, resp).StatusCode != proto.StatusOK {
+		t.Fatalf("write status: %d", mustParseHeader(t, resp).StatusCode)
+	}
+	requestID++
+
+	if resp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionPause, requestID, sessionID, nil)); mustParseHeader(t, resp).StatusCode != proto.StatusOK {
+		t.Fatalf("pause status: %d", mustParseHeader(t, resp).StatusCode)
+	}
+	requestID++
+
+	renegotiateResp := mustRoundTrip(t, conn, buildRequest(
+		proto.OpCompactRenegotiate,
+		requestID,
+		sessionID,
+		proto.BuildCompactVersionsBody([]uint16{0}),
+	))
+	renegotiateHeader := mustParseHeader(t, renegotiateResp)
+	if renegotiateHeader.StatusCode != proto.StatusOK {
+		t.Fatalf("renegotiate status: %d", renegotiateHeader.StatusCode)
+	}
+	selected, _, _, err := proto.ParseCompactRenegotiateResponseBody(renegotiateResp[proto.HeaderSize:])
+	if err != nil || selected != 0 {
+		t.Fatalf("renegotiate selected=%d err=%v", selected, err)
+	}
+	requestID++
+
+	if resp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionResume, requestID, sessionID, nil)); mustParseHeader(t, resp).StatusCode != proto.StatusOK {
+		t.Fatalf("second resume status: %d", mustParseHeader(t, resp).StatusCode)
+	}
+	requestID++
+
+	readResp := mustRoundTrip(t, conn, buildRequest(proto.OpReadAt, requestID, sessionID, proto.BuildReadBody(0, 4)))
+	if header := mustParseHeader(t, readResp); header.StatusCode != proto.StatusOK {
+		t.Fatalf("read status: %d", header.StatusCode)
+	}
+	body := readResp[proto.HeaderSize:]
+	if len(body) < proto.ReadResponseHeaderSize+4 || body[0] != proto.CompressRaw {
+		t.Fatalf("expected raw read after renegotiate, code=%d", body[0])
+	}
+	if !bytes.Equal(body[proto.ReadResponseHeaderSize:], []byte("PAUS")) {
+		t.Fatalf("unexpected read payload: %q", body[proto.ReadResponseHeaderSize:])
+	}
+
+	cancel()
+	select {
+	case err := <-serverDone:
+		if err != nil {
+			t.Fatalf("server run exited with error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not stop in time")
+	}
+}
