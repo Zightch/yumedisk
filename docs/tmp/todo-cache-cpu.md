@@ -1,0 +1,115 @@
+# cache 瞬时 CPU 压力 TODO
+
+本轮一次包含全部工作，执行时连续推进，不按子步骤停下等待确认。
+
+## 1. 目标要求
+
+cache 开时，缓存回填/写回和 compact 编解码叠在同一条路径上，单流瞬时 CPU 峰值过高。
+本轮把峰值压下来，同时不牺牲前台延迟和 wire 收益。
+
+验收口径固定在 vm_win11（8 逻辑核，ram:256MB，cache 开，与历史测量同机同参数）：
+
+| 指标 | 当前 | 目标 |
+| --- | --- | --- |
+| 4K 随机，客户端进程峰值 | 104.9% of one core | ≤ 80% |
+| 4K 随机，客户端进程平均 | 62.4% | ≤ 55% |
+| 顺序写 64 MiB，客户端+storer 峰值 | 287% | ≤ 200% |
+| 4K 随机 IOPS | 基线 | ≥ 基线 95% |
+| 4K 随机 p99 | 基线 | ≤ 基线 +10% |
+| 混合负载 wire 比率 | 0.492（v3） | ≤ 0.515 |
+| 客户端 WorkingSet | 117–122 MB | ≤ 122 MB |
+
+峰值按 200 ms 采样的进程 CPU 增量折算成 `% of one core`；同时记录系统
+`% Processor Time`，两项都要报告。
+
+## 2. 当前现状
+
+已有数据（2026-11-12，text 类，15 s 4K 随机）：
+
+- CPU 秒：cache 关 + 压缩关 5.98 s，cache 关 + v2 6.06 s，cache 开 + v3 9.73 s。
+- 客户端平均/峰值：43.6/63.3%（cache 关压缩关）、39.6/67.2%（cache 关 v2）、
+  62.4/104.9%（cache 开 v3）。
+- 短阶段合计 `% of one core`：顺序写 100 / 83 / 287，顺序读 190 / 248 / 295，
+  小文件读回 21 / 4 / 31（A / B / C）。
+- 内存：cache 关客户端 64–69 MB，cache 开 117–122 MB；storer 压缩上下文另加 50–100 MB。
+- wire：混合负载 payload/raw 为 0.483（v2）/ 0.492（v3）；cache 开的 32 KiB 块放大
+  让绝对 payload 达到 0.94 GB，cache 关 + raw 是 0.61 GB。
+
+归因缺口：还没有测 **cache 开 + 压缩关**。现有增量只能说明“cache 关时压缩只增加
+约 0.08 s”，不能外推到 cache 开；峰值里 cache 和 compact 各占多少仍未知。
+
+## 3. 工作内容
+
+按顺序执行，前一项的结论决定后一项是否做。
+
+1. **归因测量**：cache 开 + 压缩关 vs cache 开 + v3，text / mixed / random 三类，
+   顺序写、顺序读、4K 15 s、1000×4K 小文件；采 200 ms 进程 CPU、系统
+   `% Processor Time`、WorkingSet。同时开环境变量门控的编解码耗时直方图，
+   直接量出 compact 在窗口里的份额。
+2. **A1 降 temp IO 并发**：`temp_io_parallelism` 64 → 16 / 24，两组都测；
+   看峰值、回填延迟、命中率和 4K IOPS。
+3. **A3/A4 写回平滑**：先测 `dirty_scan_interval` 批量合并（A3）和 cache worker
+   线程优先级（A4）哪个对峰值更有效，只做有效的那个；两项都做时分别提交、分别测。
+4. **B1 编码许可**：若第 1 步里 compact 份额 ≥ 25%，给客户端和服务端编码路径加
+   N 个许可（先 2，再 4），限制同时进行的 zstd 数量；许可只覆盖编码，不覆盖网络等待。
+5. **B2 低收益 raw**：v3 的 32 KiB 桶把收益门槛从 5% 提到 10%，不到就发 raw；
+   只改 v3，不动已冻结的 v2。若 wire 回退超过 5% 则回退该项。
+6. **复测与收口**：按第 1 步同一矩阵复跑，填验收表；没有达到目标就保留已有效项、
+   删除无效项，并在进度归档写清未达标项和原因。
+
+A2（32 KiB → 16 KiB）本轮不做：它同时改 cache 命中率和 v3 发送单元，需要和 cache
+组件单独评估，放到下一轮。B3（32 KiB 禁用 zstd-high）、C/D 层方案只在前述手段
+不足时再开启。
+
+## 4. 实现细节
+
+**测量**
+
+- 复用 `C:\ab\run-perf2.ps1` 的 200 ms 采样（进程 CPU 增量 + 系统
+  `% Processor Time` + WorkingSet），每臂至少 5 轮取中位数，记录离散范围。
+- 新增 `YUMEDISK_COMPACT_PROFILE` 门控：在客户端 `CompactContextCache::with_context`
+  和服务端 `SessionDataPlane` 编码处记录每次 encode/decode 的字节数和耗时，
+  按秒聚合。默认关闭，不影响生产路径。
+- wire 用 `YUMEDISK_WIRE_STATS` 的 `read_payload/read_raw/write_payload/write_raw`。
+
+**cache 旋钮**
+
+- `NetworkCacheDefaults` 是 `temp_io_parallelism`、`dirty_scan_interval`、
+  `pre_write_slots`、`pre_write_ttl` 的唯一来源；tauri 和 rust-cli 都从这里取默认值，
+  不在调用点写第二份。
+- 降并发先改默认值再测，确认收益后保留；回填延迟用 4K 未命中读的 p99 观察。
+- 写回优先级在 cache worker 线程创建处设置（Windows `SetThreadPriority`
+  `THREAD_PRIORITY_BELOW_NORMAL`），不改变前台线程优先级。
+
+**compact 许可**
+
+- 许可放在编码入口，客户端是 `DiskSession` 的编码路径，服务端是
+  `SessionDataPlane.RoundTripContext` 的读响应编码；许可数量是唯一常量。
+- 只用阻塞式获取，不在持锁状态等待网络；编码失败/回退 raw 时也要释放。
+- 许可数量做成配置项，默认 2，便于复测。
+
+**v3 收益门槛**
+
+- 只改 `compact` 的 v3 入口和 v3 静态表使用处；`VersionV2` 的行为和冻结向量不变。
+- 门槛作为 v3 策略常量，测试同时覆盖“达到 10% 压缩”“不到 10% 发 raw”“raw/solid
+  不受影响”三类输入。
+
+## 5. 测试工作
+
+- 单元测试：编码许可的并发上限和释放、v3 收益门槛的三类输入、配置边界
+  （`temp_io_parallelism` 为 0 时拒绝）。
+- 回归：network-core、rust-cli、tauri-client、server 全量测试；重协商和
+  pause/resume 的既有测试不能退化。
+- A/B：第 1 步矩阵在每一项改动后重跑，至少 5 轮取中位数；每组记录 CPU 秒、
+  峰值、系统利用率、WorkingSet、IOPS/p99、wire 四项。
+- 功能核对：cache 开时写入 64 MiB 并读回哈希一致；切换压缩开关后继续读写正常。
+- 收口：验收表逐项填数，未达标的项写明原因和是否回退。
+
+## 6. 开发原则
+
+- **测量先于改动**：每项改动前有基线、改动后有同口径复测；没有数据的优化不做。
+- **单一来源**：每个旋钮只有一处默认值和一个持有者，调用点不复制。
+- **删除优先**：方案没有带来可测收益就删掉，不保留“以后可能有用”的开关。
+- **边界检查**：配置值在入口校验，核心路径默认拿到合法参数。
+- **测试跟随风险**：并发许可、队列平滑、策略门槛都要有覆盖竞争和边界的测试。
+- **文档跟随实现**：默认值、验收口径和未达标项同步到 `docs/progress/`，不留在待办里。
