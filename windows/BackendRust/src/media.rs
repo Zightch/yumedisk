@@ -29,11 +29,6 @@ pub trait Media: Send + Sync + 'static {
         false
     }
 
-    /// 网络盘在运行中切换压缩版本；本地介质忽略。
-    fn renegotiate_network_compression(&self, _versions: &[u16]) -> Result<(), BackendError> {
-        Ok(())
-    }
-
     /// Handle of a section whose pages hold this media, when the miniport can
     /// map the same pages and serve read and write SRBs directly. `None` keeps
     /// the disk on the batch queue. Implementations must keep the section

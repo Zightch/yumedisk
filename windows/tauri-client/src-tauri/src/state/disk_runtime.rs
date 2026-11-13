@@ -1,4 +1,3 @@
-use backend_rust::BackendError;
 use backend_rust::Media;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,16 +301,6 @@ impl DiskRuntime {
         match &self.media_config {
             DiskMediaConfig::Network { cache_enabled, .. } => Some(*cache_enabled),
             DiskMediaConfig::Memory { .. } | DiskMediaConfig::File { .. } => None,
-        }
-    }
-
-    pub(crate) fn renegotiate_network_compression(
-        &self,
-        versions: &[u16],
-    ) -> Result<(), BackendError> {
-        match &self.media {
-            Some(media) => media.renegotiate_network_compression(versions),
-            None => Ok(()),
         }
     }
 

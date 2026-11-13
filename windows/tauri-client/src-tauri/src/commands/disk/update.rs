@@ -33,13 +33,23 @@ pub(super) fn update_disk(
         },
     )?;
 
+    let previous_compression = match &updated_state.previous_snapshot.media {
+        DiskMediaConfig::Network {
+            compression_enabled,
+            ..
+        } => *compression_enabled,
+        _ => false,
+    };
     let live_session_update = disk_catalog
         .runtime_store()
         .find_runtime(&updated_state.previous_snapshot.local_disk_id)
         .and_then(|runtime| {
+            let compression_enabled = runtime.network_compression_enabled()?;
             Some((
                 runtime.network_key()?,
-                runtime.network_compression_enabled()?,
+                compression_enabled,
+                runtime.network_cache_enabled().unwrap_or(false),
+                previous_compression != compression_enabled,
             ))
         });
 
@@ -61,7 +71,9 @@ pub(super) fn update_disk(
     }
 
     drop(disk_catalog);
-    if let Some(((server_url, remote_disk_id), compression_enabled)) = live_session_update {
+    if let Some(((server_url, remote_disk_id), compression_enabled, cache_enabled, changed)) =
+        live_session_update
+    {
         let network_client = state
             .network_client
             .lock()
@@ -74,6 +86,23 @@ pub(super) fn update_disk(
                 .set_runtime_config(NetworkRuntimeConfig {
                     compression_enabled,
                 });
+            if changed {
+                let versions = if compression_enabled {
+                    network_core::client::compact_versions_for_cache(cache_enabled)
+                } else {
+                    vec![network_core::client::VERSION_RAW]
+                };
+                opened_session
+                    .session
+                    .renegotiate_compact(&versions)
+                    .map_err(|error| {
+                        ApiError::new(
+                            "disk-compression-renegotiate",
+                            error.to_string(),
+                            Some(updated_state.previous_snapshot.local_disk_id.clone()),
+                        )
+                    })?;
+            }
         }
     }
 

@@ -69,10 +69,6 @@ pub fn update_disk(
         ));
     }
 
-    let mounted = matches!(runtime.status(), DiskRuntimeStatus::Mounted { .. });
-    let compression_changed = request
-        .compression_enabled
-        .is_some_and(|value| Some(value) != runtime.network_compression_enabled());
     let previous_snapshot = runtime.snapshot();
     runtime.set_user_config(
         disk_name.to_string(),
@@ -85,24 +81,5 @@ pub fn update_disk(
     {
         runtime.set_network_options(cache_enabled, compression_enabled);
     }
-    if mounted && compression_changed {
-        let cache_enabled = next_network_cache_enabled.unwrap_or(false);
-        let compression_enabled = next_network_compression_enabled.unwrap_or(false);
-        let versions = if compression_enabled {
-            network_core::client::compact_versions_for_cache(cache_enabled)
-        } else {
-            vec![network_core::client::VERSION_RAW]
-        };
-        runtime
-            .renegotiate_network_compression(&versions)
-            .map_err(|error| {
-                ApiError::new(
-                    "disk-compression-renegotiate",
-                    error.to_string(),
-                    Some(request.local_disk_id.clone()),
-                )
-            })?;
-    }
-
     Ok(UpdatedDiskState { previous_snapshot })
 }
