@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
@@ -61,6 +62,13 @@ pub(crate) struct JobRuntime {
     exec_changed: Condvar,
     send_queue: Mutex<VecDeque<QueuedJob>>,
     send_changed: Condvar,
+    stop_requested: AtomicBool,
+}
+
+impl JobRuntime {
+    pub(crate) fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::Release);
+    }
 }
 
 #[derive(Debug)]
@@ -98,32 +106,26 @@ impl JobRuntime {
         self.send_changed.notify_one();
     }
 
-    pub(crate) fn pop_exec_wait<F>(&self, should_stop: F) -> Option<WorkerJob>
-    where
-        F: Fn() -> bool,
-    {
+    pub(crate) fn pop_exec_wait(&self) -> Option<WorkerJob> {
         let mut queue = self.exec_queue.lock().unwrap();
         loop {
             if let Some(job) = queue.pop_front() {
                 return Some(job.job);
             }
-            if should_stop() {
+            if self.stop_requested.load(Ordering::Acquire) {
                 return None;
             }
             queue = self.exec_changed.wait(queue).unwrap();
         }
     }
 
-    pub(crate) fn pop_send_wait<F>(&self, should_stop: F) -> Option<WorkerJob>
-    where
-        F: Fn() -> bool,
-    {
+    pub(crate) fn pop_send_wait(&self) -> Option<WorkerJob> {
         let mut queue = self.send_queue.lock().unwrap();
         loop {
             if let Some(job) = queue.pop_front() {
                 return Some(job.job);
             }
-            if should_stop() {
+            if self.stop_requested.load(Ordering::Acquire) {
                 return None;
             }
             queue = self.send_changed.wait(queue).unwrap();

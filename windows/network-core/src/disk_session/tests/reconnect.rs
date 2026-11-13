@@ -179,9 +179,13 @@ fn reconnecting_disk_session_marks_only_itself_terminal_on_metadata_mismatch() {
     let address = listener
         .local_addr()
         .expect("local address should be available");
+    let (drop_first_tx, drop_first_rx) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         let (mut first, _) = listener.accept().expect("initial connection should arrive");
         expect_client_hello(&mut first);
+        drop_first_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("test should release the initial connection");
         drop(first);
 
         let (mut stream, _) = listener.accept().expect("reconnect should arrive");
@@ -208,6 +212,9 @@ fn reconnecting_disk_session_marks_only_itself_terminal_on_metadata_mismatch() {
         },
     )
     .expect("reconnecting session should build");
+    drop_first_tx
+        .send(())
+        .expect("test should release the initial connection");
 
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while !session.is_terminal() {

@@ -270,7 +270,7 @@ impl<R: AtIo + 'static> Cache<R> {
         #[cfg(any(test, feature = "test-hooks"))] heavy_io: HeavyIoRecorder,
     ) {
         loop {
-            let Some(job) = jobs.pop_exec_wait(|| Self::stop_requested(&state)) else {
+            let Some(job) = jobs.pop_exec_wait() else {
                 return;
             };
             match job {
@@ -466,7 +466,7 @@ impl<R: AtIo + 'static> Cache<R> {
         #[cfg(any(test, feature = "test-hooks"))] heavy_io: HeavyIoRecorder,
     ) {
         loop {
-            let Some(job) = jobs.pop_send_wait(|| Self::stop_requested(&state)) else {
+            let Some(job) = jobs.pop_send_wait() else {
                 return;
             };
             match job {
@@ -520,10 +520,6 @@ impl<R: AtIo + 'static> Cache<R> {
                 reply: None,
             },
         }
-    }
-
-    fn stop_requested(state: &Arc<Mutex<CacheRuntimeState>>) -> bool {
-        state.lock().unwrap().stop_requested
     }
 
     fn send_unit_reply(

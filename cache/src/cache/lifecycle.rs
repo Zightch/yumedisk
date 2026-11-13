@@ -82,6 +82,7 @@ impl<R: AtIo + 'static> Cache<R> {
 
 impl<R> Drop for Cache<R> {
     fn drop(&mut self) {
+        self.jobs.request_stop();
         match self.state.lock() {
             Ok(mut state) => {
                 state.stop_requested = true;

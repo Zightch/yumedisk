@@ -365,10 +365,11 @@ impl TransportClient {
         };
 
         connected.outgoing.close();
-        connected
-            .shutdown_stream
-            .shutdown(Shutdown::Both)
-            .map_err(TransportError::Io)
+        match connected.shutdown_stream.shutdown(Shutdown::Both) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+            Err(error) => Err(TransportError::Io(error)),
+        }
     }
 
     fn connected_state(&self) -> Result<Arc<ConnectedTransport>, TransportError> {
