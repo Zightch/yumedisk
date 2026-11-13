@@ -22,14 +22,15 @@ u8[] payload
 | 0 | raw | 现有 | 原始字节 |
 | 1 | zstd-1 | 现有 | 一个完整 zstd 帧，level 1 |
 | 2 | zstd-3 | 现有 | 一个完整 zstd 帧，level 3 |
-| 3 | zstd-high | 新增 | 一个完整 zstd 帧，level 10 |
-| 4 | chunked-flate | 新增 | 分块 raw deflate |
-| 5 | delta-u32+zstd-1 | 版本 2 | u32 差分后一个完整 zstd 帧，level 1 |
-| 6 | shuffle16+zstd-1 | 版本 2 | 16 位字节平面重排后一个完整 zstd 帧，level 1 |
+| 3 | zstd-high | 版本 2/3 | 一个完整 zstd 帧，level 10 |
+| 4 | chunked-flate | 仅 codec/bench | 分块 raw deflate |
+| 5 | delta-u32+zstd-1 | 版本 2/3 | u32 差分后一个完整 zstd 帧，level 1 |
+| 6 | shuffle16+zstd-1 | 版本 2/3 | 16 位字节平面重排后一个完整 zstd 帧，level 1 |
 | 255 | solid-byte | 现有 | 一个字节 |
 
-`3` 和 `4` 只有在收发双方都支持解码后才能发送。`5`/`6` 只属于 compact 版本 2，
-版本 1 的 Context 会拒绝这两个码；`0`/`255` 在所有版本一致。
+`3` 只有在 compact 版本 2/3 下才能发送；`4` 只在 codec、bench 和 wire 级向量里
+存在，版本 2/3 的 Context 会拒绝它；`5`/`6` 只属于版本 2/3，版本 1 的 Context
+会拒绝；`0`/`255` 在所有版本一致。
 
 ## 通用约束
 

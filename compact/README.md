@@ -24,9 +24,15 @@ YumeDisk 数据面压缩子项目：wire format、编码与解码、选择策略
 - `0` raw / `255` solid 全局固定；`1..254` 由每个 compact 版本各自维护。
 - 版本 `0` 是端点原生的 raw/solid，不放进 compact。
 - 版本 `1` 的按长度试 zstd、收益线和 solid/raw 兜底只在 `CompactContext` 里；`server` 和 `network-core` 不再保留第二份规则。
-- 版本 `2` 使用冻结静态表（`payload|feature|size` 三列带宽 + 兜底列）和特征档；
-  表窗口、音频窗口优先走 `5` delta-u32 / `6` shuffle16 变换，其余用静态表给出的码。
-  版本 `2` 已加入 `supported_versions`，`0/1/2` 的码表互不继承。
+- 版本 `2` 是 cache 关的套件：冻结静态表（`payload|feature|size`，三列带宽 +
+  兜底列）加 9 个特征档；表窗口/音频窗口优先 `5` delta-u32 / `6` shuffle16，
+  其余按表选码；带 4 KiB 高带宽 raw 逃生口。版本 `2` 已冻结，见
+  `vectors/v2` 和 `docs/policy.md`。
+- 版本 `3` 是 cache 开的套件：与 v2 同表、同特征、同变换，不做 4 KiB raw
+  逃生口（发送单元是 32 KiB 缓存块）；接收端接受与 v2 相同的码集。
+  后续用 cache 开语料单独调表，不影响 v2。
+- 客户端按挂载 cache 档决定广告集：cache 关 `{0,1,2}`、cache 开
+  `{0,1,2,3}`；服务端能力集是 `{0,1,2,3}`，不感知缓存档。
 
 ## 为什么同时有 Rust 和 Go
 
