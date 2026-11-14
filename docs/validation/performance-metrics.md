@@ -5,7 +5,7 @@
 
 ## 1. 测试负载
 
-使用 CrystalDiskMark 的 8 个测试项，每个测试项同时记录读和写的 MB/s 与 IOPS：
+使用 DiskSpd 实现 CrystalDiskMark 的 4 个测试项，每个测试项同时记录读和写的 MB/s 与 IOPS：
 
 | 测试项 | Read MB/s | Read IOPS | Write MB/s | Write IOPS |
 | --- | --- | --- | --- | --- |
@@ -16,9 +16,9 @@
 
 固定条件：
 
-- CrystalDiskMark 版本、测试次数、测试文件大小和测试盘符在每次对比中保持一致，并写入报告。
-- 测试对象是挂载后的网络盘卷，不在宿主机本地磁盘上跑 CDM。
-- 每个配置连续跑 3 轮，取 MB/s、IOPS、CPU 和内存的中位数；同时记录最小值、最大值。
+- 使用 DiskSpd 的 `-t1/-t32`、`-o1/-o32`、`-b4K/-b1M` 组合复现 Q1T1/Q32T1 和 4K/1M；测试次数、测试文件大小和测试盘符在每次对比中保持一致，并写入报告。
+- 测试对象是挂载后的网络盘卷，不在宿主机本地磁盘上跑 DiskSpd。
+- 每个配置连续跑 5 轮，取 MB/s、IOPS、CPU 和内存的中位数；同时记录最小值、最大值。
 - 整理前后使用同一台 vm_win11、同一台 vm_debian、同一镜像容量和同一 NTFS 格式化参数。
 - 对比期间不启用 `tc` 限速；压缩和 cache 档位固定并在报告中写明。整理前后必须使用相同档位。
 
@@ -65,4 +65,4 @@ CDM 子项重启。
 - vm_win11 和 vm_debian 的逻辑核数、内存大小；
 - 服务端模式（whole / gateway+storer）、`role`、`ram_size` 或镜像大小；
 - 客户端 `cache` 和 `compression` 档位；
-- CrystalDiskMark 版本、测试次数、测试文件大小、测试盘符。
+- DiskSpd 版本、线程/队列/块大小参数、测试次数、测试文件大小、测试盘符。
