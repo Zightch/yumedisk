@@ -13,7 +13,7 @@ type Manager interface {
 	CloseConnection(connectionID uint64)
 	SetCompactVersion(id uint64, version uint16) bool
 	SetPaused(id uint64, paused bool) bool
-	beginIO(sessionID uint64) (Record, *ioLease, error)
+	BeginIO(sessionID uint64) (Record, *IOLease, error)
 }
 
 type managedRecord struct {
@@ -27,7 +27,7 @@ type managerState struct {
 	items  map[uint64]managedRecord
 }
 
-type ioLease struct {
+type IOLease struct {
 	releaseFn func()
 	once      sync.Once
 }
@@ -110,7 +110,7 @@ func (s *managerState) CloseConnection(connectionID uint64) {
 	s.mu.Unlock()
 }
 
-func (s *managerState) beginIO(sessionID uint64) (Record, *ioLease, error) {
+func (s *managerState) BeginIO(sessionID uint64) (Record, *IOLease, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -123,7 +123,7 @@ func (s *managerState) beginIO(sessionID uint64) (Record, *ioLease, error) {
 	}
 	entry.inFlight++
 	s.items[sessionID] = entry
-	return entry.record, &ioLease{
+	return entry.record, &IOLease{
 		releaseFn: func() {
 			s.endIO(sessionID)
 		},
@@ -162,7 +162,7 @@ func (s *managerState) closeLocked(sessionID uint64) {
 	s.items[sessionID] = entry
 }
 
-func (l *ioLease) release() {
+func (l *IOLease) Release() {
 	if l == nil || l.releaseFn == nil {
 		return
 	}

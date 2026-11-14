@@ -60,7 +60,8 @@ CliHost
 - 一条 `heartbeat queue`
 - 一条 `urgent queue`
 - 一条 `normal queue`
-- 当前 frame 一旦开始发送就不打断；下一帧固定按 `heartbeat -> urgent -> normal` 选择
+- 当前 payload 一旦开始发送就不打断；下一帧固定按 `heartbeat -> urgent -> normal` 选择
+- 选出的完整 payload 交给 `transport_client` 的 I/O owner，由 `frame` 写长度和 payload；`transport_client` 不判断 session、pause 或压缩版本
 
 当前进入 `heartbeat` 的 client-gateway 控制帧固定为：
 

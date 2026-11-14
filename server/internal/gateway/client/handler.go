@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"time"
 
 	clientauth "yumedisk/server/internal/gateway/client/auth"
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	clientsession "yumedisk/server/internal/gateway/client/session"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/transport"
+	serversession "yumedisk/server/internal/session"
+	"yumedisk/server/internal/sessionio"
 )
 
 type Handler struct {
@@ -25,7 +25,7 @@ type Handler struct {
 	sessionDataChangedNotifier clientsession.DataChangedNotifier
 
 	runtimeMu sync.RWMutex
-	runtimes  map[uint64]*transport.Runtime
+	runtimes  map[uint64]*sessionio.Runtime
 }
 
 func NewHandler(routes RouteSource, sessions RouteSessionProxy) (*Handler, error) {
@@ -45,7 +45,7 @@ func NewHandler(routes RouteSource, sessions RouteSessionProxy) (*Handler, error
 		authenticator: authenticator,
 		sessionOpener: clientsession.NewOpener(routes, sessions, grants),
 		grants:        grants,
-		runtimes:      make(map[uint64]*transport.Runtime),
+		runtimes:      make(map[uint64]*sessionio.Runtime),
 	}, nil
 }
 
@@ -78,7 +78,7 @@ func (h *Handler) HandlePayload(state *ConnectionState, payload []byte) ([]byte,
 	return h.handleParsedPayload(state, header, body)
 }
 
-func (h *Handler) HandleFrame(state *ConnectionState, frame transport.Frame) ([]byte, error) {
+func (h *Handler) HandleFrame(state *ConnectionState, frame sessionio.Frame) ([]byte, error) {
 	return h.handleParsedPayload(state, frame.Header, frame.Body)
 }
 
@@ -130,28 +130,28 @@ func (h *Handler) HandlePayloadContext(ctx context.Context, state *ConnectionSta
 	if err := proto.ValidateRequestHeader(header); err != nil {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
-	return h.handleFrameContext(ctx, state, transport.Frame{
+	return h.handleFrameContext(ctx, state, sessionio.Frame{
 		Payload: payload,
 		Header:  header,
 		Body:    body,
 	})
 }
 
-func (h *Handler) HandleFrameContext(ctx context.Context, state *ConnectionState, frame transport.Frame) ([]byte, error) {
+func (h *Handler) HandleFrameContext(ctx context.Context, state *ConnectionState, frame sessionio.Frame) ([]byte, error) {
 	return h.handleFrameContext(ctx, state, frame)
 }
 
-func (h *Handler) handleFrameContext(ctx context.Context, state *ConnectionState, frame transport.Frame) ([]byte, error) {
+func (h *Handler) handleFrameContext(ctx context.Context, state *ConnectionState, frame sessionio.Frame) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	switch frame.Header.OpCode {
 	case proto.OpSessionDescribe:
-		return h.sessionOpener.HandleDescribeContext(ctx, state, frame.Header, frame.Body)
+		return h.sessionOpener.HandleDescribeContext(ctx, state, frame.Header, frame.Body, frame.BandwidthGbps)
 	case proto.OpReadAt:
-		return h.sessionOpener.HandleReadContext(ctx, state, frame.Header, frame.Body)
+		return h.sessionOpener.HandleReadContext(ctx, state, frame.Header, frame.Body, frame.BandwidthGbps)
 	case proto.OpWriteAt:
-		return h.sessionOpener.HandleWriteContext(ctx, state, frame.Header, frame.Body)
+		return h.sessionOpener.HandleWriteContext(ctx, state, frame.Header, frame.Body, frame.BandwidthGbps)
 	default:
 		response, err := h.handleParsedPayload(state, frame.Header, frame.Body)
 		if err != nil {
@@ -166,8 +166,8 @@ func (h *Handler) handleFrameContext(ctx context.Context, state *ConnectionState
 
 // BindRuntime gives the shared handler the per-connection transport writer.
 // Whole mode and the standalone gateway both use this path; the gate itself
-// lives once in transport.Runtime.
-func (h *Handler) BindRuntime(connectionID uint64, runtime *transport.Runtime) {
+// lives once in sessionio.Runtime.
+func (h *Handler) BindRuntime(connectionID uint64, runtime *sessionio.Runtime) {
 	if runtime == nil {
 		return
 	}
@@ -183,14 +183,12 @@ func (h *Handler) UnbindRuntime(connectionID uint64) {
 	h.runtimeMu.Unlock()
 }
 
-func (h *Handler) runtimeFor(connectionID uint64) *transport.Runtime {
+func (h *Handler) runtimeFor(connectionID uint64) *sessionio.Runtime {
 	h.runtimeMu.RLock()
 	runtime := h.runtimes[connectionID]
 	h.runtimeMu.RUnlock()
 	return runtime
 }
-
-const pauseDrainTimeout = 4 * time.Second
 
 // handleSessionControl proxies pause/resume/renegotiate upstream and applies
 // the same writer gate to the client-facing connection. PauseAck is only sent
@@ -219,7 +217,7 @@ func (h *Handler) handleSessionControl(state *ConnectionState, header proto.Head
 	}
 	switch header.OpCode {
 	case proto.OpSessionPause:
-		if runtime != nil && !runtime.WaitSessionIdle(header.SessionID, pauseDrainTimeout) {
+		if runtime != nil && !runtime.WaitSessionIdle(header.SessionID, serversession.PauseDrainTimeout) {
 			return nil, fmt.Errorf("gateway connection %d pause drain timeout", state.ID)
 		}
 	case proto.OpSessionResume:
@@ -232,7 +230,7 @@ func (h *Handler) handleSessionControl(state *ConnectionState, header proto.Head
 			h.sessionOpener.SetSessionVersion(header.SessionID, binary.BigEndian.Uint16(responseBody[:2]))
 		}
 		if runtime != nil {
-			runtime.RewriteSessionNormalFrames(header.SessionID, transport.RewriteReadResponseToRaw)
+			runtime.RewriteSessionNormalFrames(header.SessionID, sessionio.RewriteReadResponseToRaw)
 		}
 	}
 	return response, nil

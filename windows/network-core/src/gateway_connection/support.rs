@@ -158,3 +158,45 @@ pub(super) fn map_hello_error(error: HelloError) -> NetworkClientError {
         other => NetworkClientError::Transport(other.to_string()),
     }
 }
+
+pub(super) fn validate_urgent_control_payload(
+    payload: &[u8],
+) -> Result<(), crate::protocol_client::ProtocolClientError> {
+    let header = parse_header(payload)?;
+    if is_urgent_control_header(header.op_code, header.flags) {
+        return Ok(());
+    }
+    Err(
+        crate::protocol_client::ProtocolClientError::UnexpectedOpCode {
+            expected: None,
+            actual: header.op_code as u8,
+        },
+    )
+}
+
+pub(super) fn is_heartbeat_control_payload(payload: &[u8]) -> bool {
+    let Ok(header) = parse_header(payload) else {
+        return false;
+    };
+    matches!(header.op_code, ClientOperationCode::ConnHeartbeat)
+        && (header.flags == 0 || header.flags == crate::protocol_client::FLAG_RESPONSE)
+}
+
+fn is_urgent_control_header(op_code: ClientOperationCode, flags: u8) -> bool {
+    match op_code {
+        ClientOperationCode::AuthStart
+        | ClientOperationCode::AuthFinish
+        | ClientOperationCode::SessionOpen
+        | ClientOperationCode::SessionDescribe
+        | ClientOperationCode::SessionPause
+        | ClientOperationCode::SessionResume
+        | ClientOperationCode::CompactRenegotiate
+        | ClientOperationCode::ConnHeartbeat => {
+            flags == 0 || flags == crate::protocol_client::FLAG_RESPONSE
+        }
+        ClientOperationCode::SessionCloseNotice => flags == crate::protocol_client::FLAG_NOTICE,
+        ClientOperationCode::SessionDataChangedNotice
+        | ClientOperationCode::ReadAt
+        | ClientOperationCode::WriteAt => false,
+    }
+}

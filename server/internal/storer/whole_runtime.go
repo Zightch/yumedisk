@@ -12,8 +12,8 @@ import (
 	"yumedisk/server/internal/config"
 	gatewayclient "yumedisk/server/internal/gateway/client"
 	"yumedisk/server/internal/proto"
+	"yumedisk/server/internal/sessionio"
 	storegateway "yumedisk/server/internal/storer/gateway"
-	"yumedisk/server/internal/transport"
 )
 
 type WholeRuntime struct {
@@ -24,11 +24,11 @@ type WholeRuntime struct {
 	clientConnMu sync.RWMutex
 	clientConns  map[uint64]*wholeClientConnection
 	clientTLS    *bootstrap.ServerTLSRuntime
-	noticeGate   *transport.NoticeGate
+	noticeGate   *sessionio.NoticeGate
 }
 
 type wholeClientConnection struct {
-	runtime *transport.Runtime
+	runtime *sessionio.Runtime
 }
 
 func NewWholeRuntime(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.ServerTLSRuntime) (*WholeRuntime, error) {
@@ -69,7 +69,7 @@ func newWholeRuntime(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.S
 		gateway:     gatewayHandler,
 		clientConns: make(map[uint64]*wholeClientConnection),
 		clientTLS:   clientTLS,
-		noticeGate:  transport.NewNoticeGate(),
+		noticeGate:  sessionio.NewNoticeGate(),
 	}
 	gatewayHandler.SetSessionDataChangedNotifier(runtime)
 	gatewayHandler.SetSessionCloseNotifier(runtime)
@@ -100,7 +100,7 @@ func (r *WholeRuntime) serveAcceptedConnection(ctx context.Context, connectionID
 	gatewayclient.ServeAcceptedClientConnection(ctx, conn, r.gateway, connectionID, gatewayclient.ClientConnectionHooks{
 		LogPrefix:  "whole client",
 		TLSRuntime: r.clientTLS,
-		OnRuntimeReady: func(runtime *transport.Runtime, state *gatewayclient.ConnectionState) {
+		OnRuntimeReady: func(runtime *sessionio.Runtime, state *gatewayclient.ConnectionState) {
 			r.clientConnMu.Lock()
 			r.clientConns[state.ID] = &wholeClientConnection{runtime: runtime}
 			r.clientConnMu.Unlock()
@@ -118,7 +118,7 @@ func (r *WholeRuntime) serveAcceptedConnection(ctx context.Context, connectionID
 
 func (r *WholeRuntime) NotifySessionDataChanged(sessionID uint64, clientConnectionID uint64) {
 	var client *wholeClientConnection
-	err := r.noticeGate.SendDataChanged(transport.NoticeKey{
+	err := r.noticeGate.SendDataChanged(sessionio.NoticeKey{
 		ConnectionID: clientConnectionID,
 		SessionID:    sessionID,
 	}, func() error {
@@ -144,7 +144,7 @@ func (r *WholeRuntime) NotifySessionDataChanged(sessionID uint64, clientConnecti
 func (r *WholeRuntime) NotifySessionClosed(sessionID uint64, clientConnectionID uint64, body []byte) {
 	var client *wholeClientConnection
 	dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
-	err := r.noticeGate.SendClosed(transport.NoticeKey{
+	err := r.noticeGate.SendClosed(sessionio.NoticeKey{
 		ConnectionID: clientConnectionID,
 		SessionID:    sessionID,
 	}, func() error {

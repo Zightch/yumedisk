@@ -18,7 +18,7 @@ type RouteSessionProxy interface {
 }
 
 type ContextRouteSessionProxy interface {
-	RoundTripContext(ctx context.Context, routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (statusCode uint16, responseBody []byte, err error)
+	RoundTripContext(ctx context.Context, routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte, gbps float64) (statusCode uint16, responseBody []byte, err error)
 }
 
 type GrantRegistry interface {

@@ -102,6 +102,11 @@ tauri-client
 - 处理 `READ_BATCH` 携带的 ack 和 `WRITE_ACK_BATCH`
 - session close、reset、remove、cancel 时取消 slot 并失败完成 pending SRB
 
+denseMem 例外：`YumeDiskSCSI` 持有 App 共享 section 的已锁定视图，在 `HwStartIo` 的提交者线程
+直接读写媒体并完成 SRB。该路径只对 denseMem 生效；`YumeDiskSCSI` 不打开文件、不建网络连接、
+不持有介质配置，文件盘、稀疏盘和网络盘仍走 `AppKernel` 数据面。介质指针和租约仍由
+`AppKernel` 持有。见 [project-scope](../../overview/project-scope.md) 的 3.5.1。
+
 ## 设备发现
 
 ### App 到 YumeDiskKMDF

@@ -3,26 +3,24 @@ package gateway
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/session"
+	serversession "yumedisk/server/internal/session"
+	"yumedisk/server/internal/sessionio"
 	storegateway "yumedisk/server/internal/storer/gateway"
-	"yumedisk/server/internal/transport"
+	storersession "yumedisk/server/internal/storer/session"
 )
-
-const pauseDrainTimeout = 4 * time.Second
 
 type dataPlaneHandler struct {
 	connectionID uint64
 	dataPlane    *storegateway.SessionDataPlane
-	runtime      *transport.Runtime
+	runtime      *sessionio.Runtime
 	watchdog     *linkHeartbeatWatchdog
 }
 
 func newDataPlaneHandler(
 	connectionID uint64,
-	sessions *session.Service,
+	sessions *storersession.Service,
 	watchdog *linkHeartbeatWatchdog,
 	dataPlaneConfig ...proto.DataPlaneConfig,
 ) *dataPlaneHandler {
@@ -37,7 +35,7 @@ func newDataPlaneHandler(
 	}
 }
 
-func (h *dataPlaneHandler) setRuntime(runtime *transport.Runtime) {
+func (h *dataPlaneHandler) setRuntime(runtime *sessionio.Runtime) {
 	h.runtime = runtime
 }
 
@@ -53,18 +51,18 @@ func (h *dataPlaneHandler) HandlePayload(payload []byte) ([]byte, error) {
 	} else if err := proto.ValidateRequestHeader(header); err != nil {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
-	return h.handleFrame(transport.Frame{
+	return h.handleFrame(sessionio.Frame{
 		Payload: payload,
 		Header:  header,
 		Body:    payload[proto.HeaderSize:],
 	})
 }
 
-func (h *dataPlaneHandler) HandleFrame(frame transport.Frame) ([]byte, error) {
+func (h *dataPlaneHandler) HandleFrame(frame sessionio.Frame) ([]byte, error) {
 	return h.handleFrame(frame)
 }
 
-func (h *dataPlaneHandler) handleFrame(frame transport.Frame) ([]byte, error) {
+func (h *dataPlaneHandler) handleFrame(frame sessionio.Frame) ([]byte, error) {
 	header := frame.Header
 	body := frame.Body
 
@@ -118,14 +116,14 @@ func (h *dataPlaneHandler) HandlePayloadContext(ctx context.Context, payload []b
 	} else if err := proto.ValidateRequestHeader(header); err != nil {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
-	return h.HandleFrameContext(ctx, transport.Frame{
+	return h.HandleFrameContext(ctx, sessionio.Frame{
 		Payload: payload,
 		Header:  header,
 		Body:    payload[proto.HeaderSize:],
 	})
 }
 
-func (h *dataPlaneHandler) HandleFrameContext(ctx context.Context, frame transport.Frame) ([]byte, error) {
+func (h *dataPlaneHandler) HandleFrameContext(ctx context.Context, frame sessionio.Frame) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -137,7 +135,7 @@ func (h *dataPlaneHandler) HandleFrameContext(ctx context.Context, frame transpo
 	switch header.OpCode {
 	case proto.OpReadAt, proto.OpWriteAt:
 		body := frame.Body
-		status, responseBody, roundTripErr := h.dataPlane.RoundTripContext(ctx, header.SessionID, header.OpCode, body)
+		status, responseBody, roundTripErr := h.dataPlane.RoundTripContext(ctx, header.SessionID, header.OpCode, body, frame.BandwidthGbps)
 		if roundTripErr != nil {
 			return nil, roundTripErr
 		}
@@ -174,7 +172,7 @@ func (h *dataPlaneHandler) handleSessionPause(header proto.Header) ([]byte, erro
 	}
 	if h.runtime != nil {
 		h.runtime.SetSessionPaused(header.SessionID, true)
-		if !h.runtime.WaitSessionIdle(header.SessionID, pauseDrainTimeout) {
+		if !h.runtime.WaitSessionIdle(header.SessionID, serversession.PauseDrainTimeout) {
 			return nil, fmt.Errorf("storer session %d pause drain timeout", header.SessionID)
 		}
 	}
@@ -201,7 +199,7 @@ func (h *dataPlaneHandler) handleCompactRenegotiate(header proto.Header, body []
 		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
 	}
 	if h.runtime != nil {
-		h.runtime.RewriteSessionNormalFrames(header.SessionID, transport.RewriteReadResponseToRaw)
+		h.runtime.RewriteSessionNormalFrames(header.SessionID, sessionio.RewriteReadResponseToRaw)
 	}
 	return proto.BuildResponseWithSessionID(
 		header,

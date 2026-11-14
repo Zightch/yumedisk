@@ -170,7 +170,7 @@ func incompressibleTestData(length int) []byte {
 
 func TestVersionZeroUsesNativeRawAndSolid(t *testing.T) {
 	data := bytes.Repeat([]byte("ABCDEFGH"), 1024)
-	body, err := BuildReadResponseBodyForVersion(data, compact.VersionRaw, DefaultDataPlaneConfig())
+	body, err := BuildReadResponseBodyForVersion(data, compact.VersionRaw, DefaultDataPlaneConfig(), 0)
 	if err != nil {
 		t.Fatalf("build v0 body: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestVersionZeroUsesNativeRawAndSolid(t *testing.T) {
 	}
 
 	solid := bytes.Repeat([]byte{0xCC}, 4096)
-	body, err = BuildReadResponseBodyForVersion(solid, compact.VersionRaw, DefaultDataPlaneConfig())
+	body, err = BuildReadResponseBodyForVersion(solid, compact.VersionRaw, DefaultDataPlaneConfig(), 0)
 	if err != nil {
 		t.Fatalf("build v0 solid body: %v", err)
 	}
@@ -200,7 +200,7 @@ func TestVersionThreeRoundTripsReadAndWrite(t *testing.T) {
 	// text|audio-low|32768 在冻结表三列都是 zstd-1，估计器取哪一列都成立。
 	data := bytes.Repeat([]byte("the quick brown fox jumps over the lazy dog\n"), 200)
 
-	body, err := BuildReadResponseBodyForVersion(data, compact.VersionV3, DefaultDataPlaneConfig())
+	body, err := BuildReadResponseBodyForVersion(data, compact.VersionV3, DefaultDataPlaneConfig(), 0)
 	if err != nil {
 		t.Fatalf("build v3 read body: %v", err)
 	}
@@ -216,6 +216,7 @@ func TestVersionThreeRoundTripsReadAndWrite(t *testing.T) {
 		data,
 		compact.VersionV3,
 		DefaultDataPlaneConfig(),
+		0,
 	)
 	if err != nil {
 		t.Fatalf("encode v3 write payload: %v", err)

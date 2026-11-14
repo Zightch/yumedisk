@@ -9,8 +9,9 @@ import (
 	"time"
 
 	"yumedisk/server/internal/bootstrap"
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/transport"
+	"yumedisk/server/internal/sessionio"
 )
 
 var ErrProtocolViolation = errors.New("protocol violation")
@@ -25,11 +26,11 @@ type ContextParent interface {
 }
 
 type FrameParent interface {
-	HandleFrame(state *State, frame transport.Frame) ([]byte, error)
+	HandleFrame(state *State, frame sessionio.Frame) ([]byte, error)
 }
 
 type ContextFrameParent interface {
-	HandleFrameContext(ctx context.Context, state *State, frame transport.Frame) ([]byte, error)
+	HandleFrameContext(ctx context.Context, state *State, frame sessionio.Frame) ([]byte, error)
 }
 
 type Watchdog interface {
@@ -47,7 +48,7 @@ type Hooks struct {
 	LogPrefix       string
 	WriteTimeout    time.Duration
 	OnConnected     func(conn net.Conn, state *State)
-	OnRuntimeReady  func(runtime *transport.Runtime, state *State)
+	OnRuntimeReady  func(runtime *sessionio.Runtime, state *State)
 	OnClosed        func(state *State)
 	WatchdogFactory func() Watchdog
 	TLSRuntime      *bootstrap.ServerTLSRuntime
@@ -64,7 +65,7 @@ func (h *Handler) HandlePayload(payload []byte) ([]byte, error) {
 	return h.parent.HandlePayload(h.state, payload)
 }
 
-func (h *Handler) HandleFrame(frame transport.Frame) ([]byte, error) {
+func (h *Handler) HandleFrame(frame sessionio.Frame) ([]byte, error) {
 	if parent, ok := h.parent.(FrameParent); ok {
 		return parent.HandleFrame(h.state, frame)
 	}
@@ -78,7 +79,7 @@ func (h *Handler) HandlePayloadContext(ctx context.Context, payload []byte) ([]b
 	return h.parent.HandlePayload(h.state, payload)
 }
 
-func (h *Handler) HandleFrameContext(ctx context.Context, frame transport.Frame) ([]byte, error) {
+func (h *Handler) HandleFrameContext(ctx context.Context, frame sessionio.Frame) ([]byte, error) {
 	if parent, ok := h.parent.(ContextFrameParent); ok {
 		return parent.HandleFrameContext(ctx, h.state, frame)
 	}
@@ -144,10 +145,10 @@ func ServeAcceptedConnection(
 
 	// The transport runtime owns packet framing for this TCP connection; the
 	// higher-level connection state and business protocol run on top of it.
-	runtime := transport.NewRuntimeWithProfile(
+	runtime := sessionio.NewRuntimeWithProfile(
 		conn,
 		NewHandler(handler, state),
-		transport.ClientFacingProfile,
+		sessionio.ClientFacingProfile,
 		hooks.WriteTimeout,
 	)
 	if hooks.OnRuntimeReady != nil {
@@ -181,8 +182,8 @@ func ServeAcceptedConnection(
 
 func isProtocolViolation(err error) bool {
 	return errors.Is(err, ErrProtocolViolation) ||
-		errors.Is(err, transport.ErrProtocolFrame) ||
-		errors.Is(err, transport.ErrPayloadOutOfRange) ||
-		errors.Is(err, transport.ErrBufferTooSmall) ||
+		errors.Is(err, sessionio.ErrProtocolFrame) ||
+		errors.Is(err, frame.ErrPayloadOutOfRange) ||
+		errors.Is(err, frame.ErrBufferTooSmall) ||
 		errors.Is(err, proto.ErrPayloadTooSmall)
 }

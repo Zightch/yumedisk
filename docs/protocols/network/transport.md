@@ -6,11 +6,11 @@
 
 分层约定：
 
-- transport 层只定义包边界与当前帧的实际长度
-- transport 属于连接级能力，建立在 TCP 字节流之上
-- business connection 复用、request 并发和 notice 交错，都建立在 transport 提供帧边界之上
+- transport 只做帧定界：读 2 字节长度，读剩下的 payload，交给业务，然后直接开始下一轮读
+- 写方向只接收完整 payload，写长度和 payload；不检查、不改写 payload
+- transport 不认识 `proto` header、opcode、session、request_id、压缩码、pause 或版本
+- 业务连接层和会话层负责队列、优先级、请求配对、pause、版本和压缩改写
 - 业务层自己定义 `ReadAt / WriteAt`、`auth`、`notice` 等消息语义
-- transport 不参与解释业务层的长度限制、状态码或 metadata 语义
 - 以后讨论业务协议时，不应再把 transport 细节混进业务 body 语义里
 
 两条网络边共用同一套 transport：
@@ -129,10 +129,11 @@ frame = u16be payload_size_m1 + payload[payload_size_m1 + 1]
 
 transport 只负责：
 
-1. 读取长度头
+1. 读取 2 字节长度头
 2. 读取完整 payload
-3. 把完整 payload 交给上层
-4. 把上层给出的完整 payload 写回对端
+3. 把完整 payload 交给业务
+4. 立即开始下一轮读取；业务接收函数只入队并返回，不在读取循环里处理 payload
+5. 写方向接收完整 payload，写长度和 payload
 
 它不负责：
 
@@ -142,27 +143,26 @@ transport 只负责：
 - 心跳决策
 - metadata 语义
 - 多帧业务重组
+- 队列、优先级、pause、版本和压缩改写
 
 ## 并发要求
 
-transport 必须支持一条连接上的全双工并发收发：
+一条连接必须支持全双工并发收发：
 
 - 可以连续发送多个 request
 - response 允许乱序返回
 - notice 可以与 response 交错到达
 
-乱序与配对由业务层 header 处理，不由 transport 决定。
+乱序与配对由业务连接层处理，不由 transport 决定。
 
-## 发送调度要求
+## 连接层发送调度要求
 
-虽然 transport 不解释业务 body 语义，但 connection 级 transport runtime 必须给上层提供一条“不改 wire format 的控制帧优先发送”能力。
+以下规则属于业务连接层，不属于 transport：
 
-- 当前 frame 一旦开始写出，长度头和 payload 必须完整发完
+- 连接层维护 heartbeat、urgent、normal 队列，并决定下一帧发哪个队列
+- 当前 payload 一旦开始写出，长度头和 payload 必须完整发完
 - 优先级裁决只发生在下一帧选择阶段
-- 实现至少区分 `urgent control` 与 `normal` 两类本地出站序列
-- 若 `urgent control` 非空，则下一帧先发 `urgent control`，否则发 `normal`
-- 这条规则只改变本地发送顺序，不改变 frame 划分、长度编码或业务 header/body
-- 哪些业务帧被上层定义为 `urgent control`，由各接口的业务协议文档单独规定，不在本页枚举具体 op
-- 未被上层定义为控制帧的业务帧不进入 `urgent control`
-- 这条要求同时适用于主动发起的控制请求和接受侧生成的控制响应
-- 若网络已经慢到单个 `64 KiB` frame 会长时间占住发送窗口，`urgent control` 也不负责拯救该链路；实现可以直接判定这条 connection 不适合继续服务
+- 哪些业务帧进入 `urgent control`，由各接口的业务协议文档规定
+- 连接层可以在发送前暂停某个 session 的 normal 队列，或改写队列里的压缩帧；这些操作都在会话层完成
+
+transport 只接收连接层选好的完整 payload，并把它写进 socket。

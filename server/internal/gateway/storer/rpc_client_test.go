@@ -6,8 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/transport"
+	"yumedisk/server/internal/sessionio"
 )
 
 func buildPayload(opCode uint8, flags uint8, sessionID uint64, body []byte) []byte {
@@ -51,8 +52,8 @@ func TestConnectionRoundTripTimesOutWithoutResponse(t *testing.T) {
 		done <- err
 	}()
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	request, err := transport.ReadFrameInto(clientConn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	request, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read outbound request: %v", err)
 	}
@@ -89,8 +90,8 @@ func TestConnectionRoundTripContextCancellationDiscardsLateResponse(t *testing.T
 		result <- err
 	}()
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	request, err := transport.ReadFrameInto(clientConn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	request, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read outbound request: %v", err)
 	}
@@ -216,7 +217,7 @@ func TestValidateUrgentControlPayloadAcceptsConfiguredControlFrames(t *testing.T
 		buildPayload(proto.OpSessionCloseNotice, proto.FlagNotice, 77, proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose)),
 	}
 	for _, payload := range allowed {
-		if err := transport.ValidateUrgentControlPayload(payload); err != nil {
+		if err := sessionio.ValidateUrgentControlPayload(payload); err != nil {
 			t.Fatalf("expected control payload to pass gate: %v", err)
 		}
 	}
@@ -227,7 +228,7 @@ func TestValidateUrgentControlPayloadAcceptsConfiguredControlFrames(t *testing.T
 		buildPayload(proto.OpSessionDataChangedNotice, proto.FlagNotice, 77, nil),
 	}
 	for _, payload := range disallowed {
-		if err := transport.ValidateUrgentControlPayload(payload); err == nil {
+		if err := sessionio.ValidateUrgentControlPayload(payload); err == nil {
 			t.Fatal("expected business payload to fail urgent gate")
 		}
 	}

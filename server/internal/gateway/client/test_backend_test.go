@@ -5,14 +5,15 @@ import (
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
+	storersession "yumedisk/server/internal/storer/session"
 )
 
 type testGatewayBackend struct {
-	sessions *session.Service
+	sessions *storersession.Service
 	routes   *route.Registry
 }
 
-func newTestGatewayBackend(material auth.Material, sessions *session.Service, diskSize uint64, readOnly bool) *testGatewayBackend {
+func newTestGatewayBackend(material auth.Material, sessions *storersession.Service, diskSize uint64, readOnly bool) *testGatewayBackend {
 	routes := route.NewRegistry()
 	_ = routes.Register(route.Entry{
 		DiskID:       material.DiskID,

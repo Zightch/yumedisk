@@ -1,24 +1,19 @@
-package transport
+package sessionio
 
 import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"sync"
 	"time"
 
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
 )
 
 const (
-	// MaxPayloadSize is the actual payload bytes carried by one framed
-	// transport packet.
-	MaxPayloadSize = 65536
-	MinPayloadSize = 1
-
 	heartbeatLaneCapacity = 8
 	lifecycleLaneCapacity = 16
 	dataPipelineCapacity  = 8
@@ -26,9 +21,7 @@ const (
 )
 
 var (
-	ErrBufferTooSmall    = errors.New("frame buffer too small")
-	ErrPayloadOutOfRange = errors.New("payload size out of range")
-	ErrConnectionClosed  = errors.New("transport connection closed")
+	ErrConnectionClosed = errors.New("transport connection closed")
 )
 
 type Handler interface {
@@ -72,6 +65,7 @@ type Runtime struct {
 	versionMu         sync.RWMutex
 	versionForSession func(uint64) uint16
 
+	bandwidth    bandwidthEstimator
 	idleRequests chan sessionIdleRequest
 }
 
@@ -108,7 +102,7 @@ func NewRuntimeWithProfile(
 		idleRequests:  make(chan sessionIdleRequest),
 	}
 	// 只对 TCP 连接启动；非 TCP / 不支持的平台会在内部直接返回。
-	startCapacitySampler(ctx, conn)
+	runtime.startCapacitySampler(ctx, conn)
 	return runtime
 }
 
@@ -131,14 +125,14 @@ func (r *Runtime) Run() error {
 	go r.runDataWorker(dataWorkerOne, dataCompletions)
 	go r.runDataWorker(dataWorkerTwo, dataCompletions)
 
-	buffer := make([]byte, MaxPayloadSize)
+	buffer := make([]byte, frame.MaxPayloadSize)
 
 	for {
 		conn := r.currentConn()
 		if conn == nil {
 			return nil
 		}
-		payload, err := ReadFrameInto(conn, buffer)
+		payload, err := frame.ReadFrameInto(conn, buffer)
 		if err != nil {
 			if r.isStopped() {
 				return r.terminalError()
@@ -537,6 +531,7 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 					return
 				}
 			}
+			task.frame.BandwidthGbps = r.bandwidth.gbps()
 			response, err := r.handleDataPayload(task.frame)
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return
@@ -673,61 +668,4 @@ func (r *Runtime) terminalError() error {
 	err := r.err
 	r.errMu.Unlock()
 	return err
-}
-
-func ReadFrameInto(r io.Reader, buffer []byte) ([]byte, error) {
-	var header [2]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return nil, err
-	}
-
-	payloadSize := int(binary.BigEndian.Uint16(header[:])) + 1
-	if payloadSize < MinPayloadSize || payloadSize > MaxPayloadSize {
-		return nil, fmt.Errorf("%w: %d", ErrPayloadOutOfRange, payloadSize)
-	}
-	if len(buffer) < payloadSize {
-		return nil, ErrBufferTooSmall
-	}
-
-	payload := buffer[:payloadSize]
-	if _, err := io.ReadFull(r, payload); err != nil {
-		return nil, err
-	}
-	return payload, nil
-}
-
-func WriteFrame(w io.Writer, payload []byte) error {
-	if len(payload) < MinPayloadSize || len(payload) > MaxPayloadSize {
-		return fmt.Errorf("%w: %d", ErrPayloadOutOfRange, len(payload))
-	}
-
-	var header [2]byte
-	binary.BigEndian.PutUint16(header[:], uint16(len(payload)-1))
-
-	start := time.Now()
-	if err := writeFull(w, header[:]); err != nil {
-		return err
-	}
-	if err := writeFull(w, payload); err != nil {
-		return err
-	}
-	proto.ObserveWriteBandwidth(len(payload), time.Since(start))
-	return nil
-}
-
-func writeFull(w io.Writer, data []byte) error {
-	for len(data) > 0 {
-		written, err := w.Write(data)
-		if written < 0 || written > len(data) {
-			return fmt.Errorf("invalid write count %d", written)
-		}
-		data = data[written:]
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
 }

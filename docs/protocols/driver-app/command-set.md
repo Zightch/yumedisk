@@ -174,6 +174,7 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
 - `EventId` 标识原始系统 WRITE，`Seq` 标识该 WRITE 内的 fragment 序号，`TotalSeq` 是总 fragment 数
 - `EventId + Seq` 是 write fragment 的唯一定位键
 - `YUMEDISK_WRITE_ACK_RANGE.Flags` 的 `DIRECT` 位表示 App 没有把 fragment 拷进介质，驱动在结算 ack 时从 `SourceVa` 拷到 `MediaVa`
+- `DIRECT` 只用于 denseMem 直通：`MediaVa` 指向 App 的 denseMem 共享 section，SCSI 已持有该 section 的锁定视图；文件盘、稀疏盘和网络盘不走这条路径
 
 ## WRITE_ACK_BATCH
 

@@ -104,6 +104,7 @@
 - `BackendRust` 的托管队列接口对外是单元素 `poll_*`，批量语义由调用方决定。`rust-cli` 的信令循环 `BackendContext::run_signal_loop` 每轮先把响应队列和会话通知队列里的当前积压收完，只有两条队列都空时才用 `AkWaitResponse` 阻塞等待响应队列的唤醒事件，不再用固定周期的 `Sleep` 轮询。`AkResponseQueuePush` 入队时 `SetEvent`、出队到空时 `ResetEvent`，所以从收完到进入等待之间到达的响应不会丢唤醒。
 - AppKernel 的读 worker 是常驻 worker，每轮批量推进一次当前可见工作：完成一条 `READ_BATCH` 取回读事件、把收割到的读数据写进该批输出缓冲的载荷区，并在下一次投递里用 `READ_BATCH_ACK` 结算上一批读、同时投出下一批槽。结算和投槽在同一条命令里完成，应用不单独派发读 ack；启动预热阶段也使用 `READ_BATCH`，此时 `AckCount = 0`。`AkDiskDrainCompletedReadPlane` 通过 `out_drained` 报告本轮是否收割到完成；收割到就立即开始下一轮，只有确认没有新完成时才用 `WaitForMultipleObjects(..., AK_DISK_SLOT_ENGINE_POLL_MS)` 等待下一个完成事件。读数据要在它所属批的下一次投递之前写进缓冲，否则这笔读只能退回两笔往返（先单独确认再投批），每个读多付一次等待周期。读 worker 每个在途批只放一个事件句柄进等待；`AkDiskValidateParams` 在建盘前按 `MAXIMUM_WAIT_OBJECTS` 拒绝越界的 `queue_depth` 与 worker 数组合，不让它在运行期才以 `WAIT_FAILED` 暴露。
 - AppKernel 的写 worker 是常驻 worker，每轮批量推进一次当前可见工作：投出可用写槽、收割已完成的写槽。`AkDiskDrainCompletedWritePlane` 通过 `out_drained` 报告本轮是否收割到完成；收割到就立即开始下一轮，只有确认没有新完成时才用 `WaitForMultipleObjects(..., AK_DISK_SLOT_ENGINE_POLL_MS)` 等待下一个完成事件。否则刚空出来的写槽要等到下一次完成事件到达才被重新投出，在途请求数会在每个等待周期里少一份，队列深度越高缺口越明显。写槽的持久化确认由 `WRITE_ACK_BATCH` 独立承担，写 worker 不派发 ack；`AkDiskDrainCompletedWritePlane` 的 `out_drained` 只在写 worker 处取值，写 ACK 回刷线程传 `NULL`。
+- denseMem 直通是唯一允许 `YumeDiskSCSI` 直接读写介质的路径：App 创建盘时建立并锁定共享 section，SCSI 持有已锁定 MDL，在 `HwStartIo` 的提交者线程完成拷贝和 SRB。文件盘、稀疏盘和网络盘仍走 `AppKernel` 数据面；介质指针、租约和 staging 仍由 `AppKernel` 持有。
 - `rust-cli` 和 `tauri-client` 的后台同步、reaper、event reconcile 更偏“单次唤醒后处理完当前积压”。
 - YDDR 进程内只允许一个 incident coordinator，统一分配事故 ID 和固定 5 秒增强窗口；窗口内的产品、WinAPI、transport/session、cache 和 drop 触发只能加入已有主 ID。独立 `yumedisk-diagnostic-incident` worker 拥有 start/final/session-final snapshot 与 summary 写入权，普通命令和 final stop 各有有界通道，事故业务线程不执行 snapshot 回调。
 - YDDR recorder 的事件落盘容量固定分为 normal、incident、finalization 三段：默认 512 MiB session 中为 incident 单独保留 16 MiB、为最终结束保留 2 MiB。只有 `incident_id != 0` 的事件和其栈字典进入独立 incident 通道并使用 incident reserve；普通 critical 仍属于 normal 区。incident reserve 只决定容量来源，分片保护只由 collector 尚未完成的 incident `post/final` 固定快照决定；快照完成后的迟到 incident 事件不得重新建立滑动窗口淘汰屏障。collector 顺序固定为 control、incident、critical、normal，incident reserve 耗尽只关闭事故区并写独立 marker，不能挤占 session-final/complete 所需的 finalization reserve。
@@ -127,10 +128,12 @@
 - client 主动关闭 logical session 时，`SessionCloseNotice` 进入 urgent 队列，并只在同一个 1 秒总截止时间内等待当前完整控制帧交给 socket；该确认只属于 close 路径，不能进入普通控制或数据热路径，也不能打断已经开始发送的 frame。
 - `tauri-client` 网络恢复固定为“短锁收集无效盘 + recovery intent 去重 + endpoint 分组 lease + 独立 worker”。在线或 Auto 恢复中的 logical session 直接复用；无效盘才提交恢复意图，worker 按 endpoint 持有 active acquire lease 后逐个执行 Auto auth/open/renegotiate/resume/describe。连接级临时失败保留待恢复意图，不可恢复的 session 故障只影响对应盘；删除、shutdown 后的迟到结果不得重新插入或复活 session。
 - `server` 中的 writer、heartbeat、reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
-- `server/internal/transport.Runtime` 的 reader 是常驻单步 frame 推进；每个 frame 只进入一个明确 lane，heartbeat、lifecycle 和 bounded data scheduler 分别拥有自己的处理权。
-- `server/internal/transport.ClassifyFrame` 是业务连接的唯一 frame 分类入口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 校验，并把已解析的 `Frame` 交给 lane。
-- client connection、storer link 和 gateway-storer reader 共用 `ReadFrameInto`、`ClassifyFrame`、`PriorityWriter` 和统一协议错误处理；client/whole 通过现有 Gateway client runtime 装配，gateway-storer 保留 pending response 与 notice queue 的业务职责。
-- `server/internal/transport.PriorityWriter` 是常驻单步 physical writer；每轮只取一个完整 frame，按 heartbeat、urgent、normal 顺序选择，当前 frame 不可中断。
+- `server/internal/frame` 只做帧定界：`ReadFrameInto` 读 2 字节长度和 payload，`WriteFrame` 写长度和 payload；不 import `proto`、`session` 或存储。
+- `server/internal/sessionio.Runtime` 是连接级会话运行时。读循环只做 `frame.ReadFrameInto` -> `dispatcher.Dispatch(payload)` -> 下一轮读；`Dispatch` 只入队并返回。心跳、lifecycle 和 bounded data scheduler 都在 sessionio 内运行。
+- `server/internal/sessionio.ClassifyFrame` 是业务连接的唯一 frame 分类入口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 校验，并把已解析的 `Frame` 交给 lane。
+- client connection、storer link 和 gateway-storer reader 共用 `frame.ReadFrameInto`、`sessionio.ClassifyFrame`、`sessionio.PriorityWriter` 和统一协议错误处理；client/whole 通过现有 Gateway client runtime 装配，gateway-storer 保留 pending response 与 notice queue 的业务职责。
+- `server/internal/sessionio.PriorityWriter` 是常驻单步 physical writer；每轮只取一个完整 payload，交给 `frame.WriteFrame` 写入 socket。
+- pause、compact 版本和压缩队列改写都在 sessionio 的 session 状态里；transport 不读取也不修改这些状态。每条连接的带宽估计也由 sessionio 持有。
 - server 的 data admission 是有界队列语义：当前实现固定两个 data execution worker 和八个 admission 槽位；队列满时施加背压，不隐式 drain，也不允许无限扩容 payload 内存。
 - 异步 notice worker 只在锁外执行跨连接通知；notice 的非阻塞输出准入在预算耗尽时结束目标 connection，不能把外部 physical write 等待带回 reader。close 决策进入 urgent 队列前，唯一 writer owner 会淘汰尚未开始发送的同 session stale data-changed；当前 frame 仍不可中断。
 

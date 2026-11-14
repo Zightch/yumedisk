@@ -10,6 +10,7 @@ import (
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
 	filestorage "yumedisk/server/internal/storage/file"
+	storersession "yumedisk/server/internal/storer/session"
 )
 
 func TestLocalAdapterRegistersWholeRoutesForAllExports(t *testing.T) {
@@ -213,16 +214,16 @@ func newGatewayTestExports(t *testing.T) (*gatewayTestExport, *gatewayTestExport
 		ReadOnly:      true,
 	}
 	return &gatewayTestExport{
-			sessions: session.NewService(session.NewExclusiveManager(), storage, rwMetadata),
+			sessions: storersession.NewService(session.NewExclusiveManager(), storage, rwMetadata),
 			metadata: rwMetadata,
 		}, &gatewayTestExport{
-			sessions: session.NewService(session.NewSharedManager(), storage, roMetadata),
+			sessions: storersession.NewService(session.NewSharedManager(), storage, roMetadata),
 			metadata: roMetadata,
 		}
 }
 
 type gatewayTestExport struct {
-	sessions *session.Service
+	sessions *storersession.Service
 	metadata session.Metadata
 }
 
@@ -234,7 +235,7 @@ func (c *gatewayTestExport) ReadOnly() bool {
 	return c.metadata.ReadOnly
 }
 
-func (c *gatewayTestExport) SessionService() *session.Service {
+func (c *gatewayTestExport) SessionService() *storersession.Service {
 	return c.sessions
 }
 

@@ -8,7 +8,6 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Instant;
 
-use compact::BandwidthEstimator;
 use mio::Events;
 use mio::Interest;
 use mio::Poll;
@@ -18,9 +17,10 @@ use mio::net::TcpStream as MioTcpStream;
 use rustls::ClientConnection;
 
 use super::InboundEvent;
+use super::Outbound;
 use super::TransportError;
 use super::TransportRuntimeDiagnostics;
-use super::WriterQueues;
+use super::bandwidth::BandwidthEstimator;
 use super::frames::FrameDecoder;
 use super::frames::encode_frame;
 use super::map_io_error_for_read;
@@ -35,15 +35,16 @@ pub(super) fn spawn(
     stream: TcpStream,
     tls_connection: Option<ClientConnection>,
     incoming_tx: Sender<InboundEvent>,
-) -> Result<(Arc<WriterQueues>, Arc<TransportRuntimeDiagnostics>), TransportError> {
+    outbound: Arc<dyn Outbound>,
+) -> Result<Arc<TransportRuntimeDiagnostics>, TransportError> {
     let mut poll = Poll::new().map_err(TransportError::Io)?;
     let mut socket = MioTcpStream::from_std(stream);
     poll.registry()
         .register(&mut socket, SOCKET_TOKEN, Interest::READABLE)
         .map_err(TransportError::Io)?;
     let wake = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN).map_err(TransportError::Io)?);
-    let outgoing = Arc::new(WriterQueues::new(wake));
-    let worker_outgoing = Arc::clone(&outgoing);
+    outbound.attach_waker(wake);
+    let worker_outbound = Arc::clone(&outbound);
     let diagnostics = Arc::new(TransportRuntimeDiagnostics::default());
     let worker_diagnostics = Arc::clone(&diagnostics);
 
@@ -52,9 +53,14 @@ pub(super) fn spawn(
         .spawn(move || {
             worker_diagnostics.driver_state.store(1, Ordering::Release);
             let mut driver = IoDriver::new(socket, tls_connection, worker_diagnostics.clone());
-            let result = run_driver(&mut poll, &mut driver, &worker_outgoing, &incoming_tx);
-            let was_closed = worker_outgoing.is_closed();
-            worker_outgoing.close();
+            let result = run_driver(
+                &mut poll,
+                &mut driver,
+                worker_outbound.as_ref(),
+                &incoming_tx,
+            );
+            let was_closed = worker_outbound.is_closed();
+            worker_outbound.close();
             match result {
                 Ok(()) => worker_diagnostics.driver_state.store(2, Ordering::Release),
                 Err(error) => {
@@ -74,18 +80,18 @@ pub(super) fn spawn(
         })
         .map_err(TransportError::Io)?;
 
-    Ok((outgoing, diagnostics))
+    Ok(diagnostics)
 }
 
 fn run_driver(
     poll: &mut Poll,
     driver: &mut IoDriver,
-    outgoing: &WriterQueues,
+    outbound: &dyn Outbound,
     incoming_tx: &Sender<InboundEvent>,
 ) -> Result<(), TransportError> {
     let mut events = Events::with_capacity(16);
     loop {
-        if outgoing.is_closed() {
+        if outbound.is_closed() {
             return Ok(());
         }
 
@@ -93,7 +99,7 @@ fn run_driver(
         // remains writable. Drop that interest before selecting the next
         // frame, then add it back below so edge-triggered pollers are rearmed.
         driver.update_interest(poll)?;
-        driver.prepare_next_frame(outgoing)?;
+        driver.prepare_next_frame(outbound)?;
         driver.update_interest(poll)?;
 
         match poll.poll(&mut events, None) {
@@ -103,7 +109,7 @@ fn run_driver(
         }
 
         for event in events.iter() {
-            if outgoing.is_closed() {
+            if outbound.is_closed() {
                 return Ok(());
             }
 
@@ -169,18 +175,18 @@ impl IoDriver {
         }
     }
 
-    fn prepare_next_frame(&mut self, outgoing: &WriterQueues) -> Result<(), TransportError> {
+    fn prepare_next_frame(&mut self, outbound: &dyn Outbound) -> Result<(), TransportError> {
         if self.current_write.is_some() || self.has_tls_output() {
             return Ok(());
         }
-        let Some(frame) = outgoing.try_recv_next() else {
+        let Some(frame) = outbound.try_next() else {
             return Ok(());
         };
         self.current_write = Some(PendingFrame {
             bytes: encode_frame(&frame.payload)?,
             offset: 0,
             enqueued_micros: frame.enqueued_micros,
-            priority: frame.priority.diagnostic_value(),
+            priority: frame.priority,
             completion: frame.completion,
         });
         self.publish_write_state();

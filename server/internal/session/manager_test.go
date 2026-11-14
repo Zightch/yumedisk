@@ -16,7 +16,7 @@ func TestExclusiveManagerCloseWaitsForInflightIOBeforeDrain(t *testing.T) {
 		t.Fatalf("open session: %v", err)
 	}
 
-	acquired, lease, err := manager.beginIO(record.ID)
+	acquired, lease, err := manager.BeginIO(record.ID)
 	if err != nil {
 		t.Fatalf("begin io: %v", err)
 	}
@@ -37,11 +37,11 @@ func TestExclusiveManagerCloseWaitsForInflightIOBeforeDrain(t *testing.T) {
 	if _, err := manager.Open(Record{Connection: 2}); err != ErrSessionOpenRejected {
 		t.Fatalf("expected open rejected while closing session is draining, got %v", err)
 	}
-	if _, _, err := manager.beginIO(record.ID); err != ErrSessionUnavailable {
+	if _, _, err := manager.BeginIO(record.ID); err != ErrSessionUnavailable {
 		t.Fatalf("expected new io to be rejected after close, got %v", err)
 	}
 
-	lease.release()
+	lease.Release()
 
 	if _, ok := manager.Get(record.ID); ok {
 		t.Fatal("expected drained session to be removed")
@@ -69,7 +69,7 @@ func TestExclusiveManagerCloseConnectionWaitsForInflightIOBeforeDrain(t *testing
 		t.Fatalf("open session: %v", err)
 	}
 
-	_, lease, err := manager.beginIO(record.ID)
+	_, lease, err := manager.BeginIO(record.ID)
 	if err != nil {
 		t.Fatalf("begin io: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestExclusiveManagerCloseConnectionWaitsForInflightIOBeforeDrain(t *testing
 		t.Fatalf("expected open rejected while connection-close drain is in progress, got %v", err)
 	}
 
-	lease.release()
+	lease.Release()
 
 	if _, ok := manager.Get(record.ID); ok {
 		t.Fatal("expected drained connection-closed session to be removed")

@@ -11,6 +11,7 @@ import (
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	filestorage "yumedisk/server/internal/storage/file"
+	storersession "yumedisk/server/internal/storer/session"
 )
 
 func TestSessionOpenDescribeReadWriteAndClose(t *testing.T) {
@@ -256,7 +257,7 @@ func newSessionTestHandlerWithRaw(t *testing.T, readOnly bool) (*Handler, *Conne
 	}
 	t.Cleanup(func() { _ = storage.Close() })
 
-	sessions := session.NewService(session.NewExclusiveManager(), storage, session.Metadata{
+	sessions := storersession.NewService(session.NewExclusiveManager(), storage, session.Metadata{
 		DiskID:        material.DiskID,
 		DiskSizeBytes: storage.Size(),
 		ReadOnly:      storage.ReadOnly(),

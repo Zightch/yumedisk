@@ -288,11 +288,11 @@ func BuildReadResponseBody(data []byte) []byte {
 }
 
 func BuildReadResponseBodyWithConfig(data []byte, config DataPlaneConfig) []byte {
-	return buildReadResponseBody(data, compact.VersionV1, config)
+	return buildReadResponseBody(data, compact.VersionV1, config, 0)
 }
 
-func buildReadResponseBody(data []byte, version uint16, config DataPlaneConfig) []byte {
-	compress, payload, err := encodeDataPlanePayloadForVersion(data, version, config)
+func buildReadResponseBody(data []byte, version uint16, config DataPlaneConfig, gbps float64) []byte {
+	compress, payload, err := encodeDataPlanePayloadForVersion(data, version, config, gbps)
 	if err != nil {
 		compress, payload = CompressRaw, append([]byte(nil), data...)
 	}
@@ -302,11 +302,11 @@ func buildReadResponseBody(data []byte, version uint16, config DataPlaneConfig) 
 	return body
 }
 
-func BuildReadResponseBodyForVersion(data []byte, version uint16, config DataPlaneConfig) ([]byte, error) {
+func BuildReadResponseBodyForVersion(data []byte, version uint16, config DataPlaneConfig, gbps float64) ([]byte, error) {
 	if version != compact.VersionRaw && version != compact.VersionV1 && version != compact.VersionV2 && version != compact.VersionV3 {
 		return nil, ErrSessionBody
 	}
-	return buildReadResponseBody(data, version, config), nil
+	return buildReadResponseBody(data, version, config, gbps), nil
 }
 
 func ParseReadResponseBody(body []byte, expectedLength uint32) ([]byte, error) {

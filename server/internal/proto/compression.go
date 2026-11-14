@@ -73,6 +73,7 @@ func encodeDataPlanePayload(data []byte) (byte, []byte) {
 		data,
 		compact.VersionV1,
 		DefaultDataPlaneConfig(),
+		0,
 	)
 	return code, body
 }
@@ -81,6 +82,7 @@ func encodeDataPlanePayloadForVersion(
 	data []byte,
 	version uint16,
 	config DataPlaneConfig,
+	gbps float64,
 ) (byte, []byte, error) {
 	if code, body, handled := encodeRawOrSolid(data); handled {
 		return code, body, nil
@@ -110,7 +112,7 @@ func encodeDataPlanePayloadForVersion(
 		if err != nil {
 			return 0, nil, err
 		}
-		code, body, err := context.EncodeAt(data, SelectionGbps())
+		code, body, err := context.EncodeAt(data, gbps)
 		releaseCompactV2(context)
 		if err != nil {
 			return CompressRaw, bytes.Clone(data), nil
@@ -124,7 +126,7 @@ func encodeDataPlanePayloadForVersion(
 		if err != nil {
 			return 0, nil, err
 		}
-		code, body, err := context.EncodeAt(data, SelectionGbps())
+		code, body, err := context.EncodeAt(data, gbps)
 		releaseCompactV3(context)
 		if err != nil {
 			return CompressRaw, bytes.Clone(data), nil
@@ -245,6 +247,7 @@ func BuildWriteRequestBodyWithConfig(offset uint64, data []byte, config DataPlan
 		data,
 		compact.VersionV1,
 		config,
+		0,
 	)
 	if err != nil {
 		compress, payload = CompressRaw, bytes.Clone(data)

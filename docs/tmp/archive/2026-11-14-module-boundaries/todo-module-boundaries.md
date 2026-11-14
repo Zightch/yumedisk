@@ -1,6 +1,16 @@
 # 模块职责边界整理 TODO
 
-状态：执行中（2026-11-14）。
+状态：已完成（2026-11-14），归档留作追溯。
+
+执行结果：
+
+- 服务端拆成 `internal/frame`（纯帧定界）和 `internal/sessionio`（连接级会话运行时：读循环、dispatch、outbound、dataplane、pause、版本、改写）。
+- 客户端 `transport_client` 只保留 frame、socket/TLS readiness 和带宽采样；队列、pause、版本、改写移到 `gateway_connection/outbound`。
+- `internal/session` 的 `Service` 移到 `internal/storer/session`；`cmd/gateway` 不再依赖 `internal/storage/file`。
+- 带宽估计改为每条连接一个实例，`proto` 编码函数接收 `gbps`。
+- 60 KiB、pause 超时、cache 默认值各保留一处定义。
+- `NetworkMedia` 没有抽共享 crate：两份实现的宿主生命周期和诊断注册不同，保留为允许的重复，并在 `docs/public/network-media/structure.md` 写明同步要求。
+- denseMem 直通写进 `project-scope`、`driver-app/architecture`、`component-map` 和 `runtime-structure`，作为唯一允许的驱动直读介质路径。
 
 本轮把 transport 收回到“只做帧定界”，把会话状态、队列、pause、版本和压缩改写放回会话层；
 同时处理审计中发现的依赖、状态作用域和单一定义问题。denseMem 直通保留，作为允许的例外写进文档。
@@ -126,7 +136,7 @@ network-core/src/disk_session/     # pause gate、版本、normal 队列、改�
 
 ## 6. 开发原则
 
-本轮遵循 [`docs/development/development-principles.md`](../development/development-principles.md)，
+本轮遵循 [`docs/development/development-principles.md`](../../../development/development-principles.md)，
 逐条写本轮的具体约束：
 
 - **极简核心（第 1 条）**：先机械抽出 `frame`，再分连接层和会话层；每一步只做当前层需要的最小

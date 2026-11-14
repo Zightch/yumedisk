@@ -9,8 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/transport"
+	"yumedisk/server/internal/sessionio"
 )
 
 func TestDataPlaneRoundTripPassesThroughOpaqueRequestStatusAndResponse(t *testing.T) {
@@ -27,8 +28,8 @@ func TestDataPlaneRoundTripPassesThroughOpaqueRequestStatusAndResponse(t *testin
 	errCh := make(chan error, 1)
 	pumpErrCh := make(chan error, 1)
 	go func() {
-		buffer := make([]byte, transport.MaxPayloadSize)
-		payload, err := transport.ReadFrameInto(serverConn, buffer)
+		buffer := make([]byte, frame.MaxPayloadSize)
+		payload, err := frame.ReadFrameInto(serverConn, buffer)
 		if err != nil {
 			conn.closePending()
 			pumpErrCh <- fmt.Errorf("read inbound route response: %w", err)
@@ -44,8 +45,8 @@ func TestDataPlaneRoundTripPassesThroughOpaqueRequestStatusAndResponse(t *testin
 		pumpErrCh <- nil
 	}()
 	go func() {
-		buffer := make([]byte, transport.MaxPayloadSize)
-		req, err := transport.ReadFrameInto(clientConn, buffer)
+		buffer := make([]byte, frame.MaxPayloadSize)
+		req, err := frame.ReadFrameInto(clientConn, buffer)
 		if err != nil {
 			_ = clientConn.Close()
 			errCh <- fmt.Errorf("read route request: %w", err)
@@ -89,7 +90,7 @@ func TestDataPlaneRoundTripPassesThroughOpaqueRequestStatusAndResponse(t *testin
 			SessionID:       header.SessionID,
 		}, resp)
 		copy(resp[proto.HeaderSize:], responseBody)
-		if err := transport.WriteFrame(clientConn, resp); err != nil {
+		if err := frame.WriteFrame(clientConn, resp); err != nil {
 			errCh <- fmt.Errorf("write route response: %w", err)
 			return
 		}
@@ -126,8 +127,8 @@ func TestDataPlaneSendNoticePassesThroughOpaqueBody(t *testing.T) {
 	noticeBody := []byte{0xFE, 0xED, 0xFA}
 	errCh := make(chan error, 1)
 	go func() {
-		buffer := make([]byte, transport.MaxPayloadSize)
-		payload, err := transport.ReadFrameInto(clientConn, buffer)
+		buffer := make([]byte, frame.MaxPayloadSize)
+		payload, err := frame.ReadFrameInto(clientConn, buffer)
 		if err != nil {
 			errCh <- fmt.Errorf("read route notice: %w", err)
 			return
@@ -189,7 +190,7 @@ func TestDataPlaneCloseNoticeDoesNotWaitForFullUrgentQueue(t *testing.T) {
 	queueFull := false
 	for index := 0; index < 64; index++ {
 		if err := registry.DataPlane().SendNotice(9, uint64(index+1), proto.OpSessionCloseNotice, body); err != nil {
-			if !errors.Is(err, transport.ErrOutputQueueFull) {
+			if !errors.Is(err, sessionio.ErrOutputQueueFull) {
 				t.Fatalf("enqueue close notice %d: %v", index, err)
 			}
 			queueFull = true
@@ -206,7 +207,7 @@ func TestDataPlaneCloseNoticeDoesNotWaitForFullUrgentQueue(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if !errors.Is(err, transport.ErrOutputQueueFull) {
+		if !errors.Is(err, sessionio.ErrOutputQueueFull) {
 			t.Fatalf("unexpected full urgent queue error: %v", err)
 		}
 	case <-time.After(200 * time.Millisecond):
@@ -250,8 +251,8 @@ func TestDataPlaneCloseNoticeDropsQueuedDataChangedNotice(t *testing.T) {
 		t.Fatalf("current frame changed: got=%v want=%v", currentPayload, dataChanged)
 	}
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	closeNotice, err := transport.ReadFrameInto(clientConn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	closeNotice, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read close notice: %v", err)
 	}
@@ -261,7 +262,7 @@ func TestDataPlaneCloseNoticeDropsQueuedDataChangedNotice(t *testing.T) {
 	}
 
 	_ = clientConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-	if _, err := transport.ReadFrameInto(clientConn, buffer); err == nil {
+	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
 		t.Fatal("queued data-changed notice was sent after close")
 	}
 	conn.closePending()

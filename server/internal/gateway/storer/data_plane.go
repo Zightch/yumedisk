@@ -58,7 +58,7 @@ func (p *dataPlane) RoundTrip(routeConnectionID uint64, sessionID uint64, opCode
 	return p.roundTrip(context.Background(), routeConnectionID, sessionID, opCode, body)
 }
 
-func (p *dataPlane) RoundTripContext(ctx context.Context, routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
+func (p *dataPlane) RoundTripContext(ctx context.Context, routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte, _ float64) (uint16, []byte, error) {
 	return p.roundTrip(ctx, routeConnectionID, sessionID, opCode, body)
 }
 

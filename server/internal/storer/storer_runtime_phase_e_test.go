@@ -11,8 +11,8 @@ import (
 
 	"yumedisk/server/internal/auth"
 	"yumedisk/server/internal/config"
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/transport"
 )
 
 func TestStorerRuntimeRegistersRWOnlyWhenRODisabled(t *testing.T) {
@@ -347,8 +347,8 @@ func acceptRegisteredConnection(t *testing.T, listener net.Listener) registerEve
 	}
 	conn = acceptTestGatewayTLS(t, conn)
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	payload, err := transport.ReadFrameInto(conn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	payload, err := frame.ReadFrameInto(conn, buffer)
 	if err != nil {
 		conn.Close()
 		t.Fatalf("read register request: %v", err)
@@ -367,7 +367,7 @@ func acceptRegisteredConnection(t *testing.T, listener net.Listener) registerEve
 		conn.Close()
 		t.Fatalf("parse register body: %v", err)
 	}
-	if err := transport.WriteFrame(conn, proto.BuildSuccessResponse(header, nil)); err != nil {
+	if err := frame.WriteFrame(conn, proto.BuildSuccessResponse(header, nil)); err != nil {
 		conn.Close()
 		t.Fatalf("write register response: %v", err)
 	}

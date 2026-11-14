@@ -9,8 +9,8 @@ import (
 
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/session"
-	"yumedisk/server/internal/transport"
+	"yumedisk/server/internal/sessionio"
+	storersession "yumedisk/server/internal/storer/session"
 )
 
 const (
@@ -20,21 +20,21 @@ const (
 type LinkRuntime struct {
 	gatewayAddr      string
 	registerClient   *RegisterClient
-	sessions         *session.Service
+	sessions         *storersession.Service
 	heartbeatTimeout time.Duration
 	dataPlaneConfig  proto.DataPlaneConfig
 	tlsEnabled       bool
 	tlsRuntime       *bootstrap.ClientTLSRuntime
 
 	activeRuntimeMu sync.RWMutex
-	activeRuntime   *transport.Runtime
-	noticeGate      *transport.NoticeGate
+	activeRuntime   *sessionio.Runtime
+	noticeGate      *sessionio.NoticeGate
 }
 
 func NewLinkRuntime(
 	gatewayAddr string,
 	registerInfo RegisterInfo,
-	sessions *session.Service,
+	sessions *storersession.Service,
 	heartbeatTimeout time.Duration,
 	tlsEnabled bool,
 	tlsRuntime *bootstrap.ClientTLSRuntime,
@@ -62,7 +62,7 @@ func NewLinkRuntime(
 		dataPlaneConfig:  config,
 		tlsEnabled:       tlsEnabled,
 		tlsRuntime:       tlsRuntime,
-		noticeGate:       transport.NewNoticeGate(),
+		noticeGate:       sessionio.NewNoticeGate(),
 	}, nil
 }
 
@@ -125,10 +125,10 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 	watchdogErr := watchdog.Start(conn)
 	defer watchdog.Stop()
 
-	runtime := transport.NewRuntimeWithProfile(
+	runtime := sessionio.NewRuntimeWithProfile(
 		conn,
 		handler,
-		transport.StorerLinkProfile,
+		sessionio.StorerLinkProfile,
 		r.heartbeatTimeout,
 	)
 	handler.setRuntime(runtime)
@@ -161,8 +161,8 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 }
 
 func (r *LinkRuntime) NotifySessionDataChanged(sessionID uint64) {
-	var runtime *transport.Runtime
-	err := r.noticeGate.SendDataChanged(transport.NoticeKey{SessionID: sessionID}, func() error {
+	var runtime *sessionio.Runtime
+	err := r.noticeGate.SendDataChanged(sessionio.NoticeKey{SessionID: sessionID}, func() error {
 		r.activeRuntimeMu.RLock()
 		runtime = r.activeRuntime
 		r.activeRuntimeMu.RUnlock()
@@ -177,9 +177,9 @@ func (r *LinkRuntime) NotifySessionDataChanged(sessionID uint64) {
 }
 
 func (r *LinkRuntime) NotifySessionClosed(sessionID uint64, body []byte) {
-	var runtime *transport.Runtime
+	var runtime *sessionio.Runtime
 	dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
-	err := r.noticeGate.SendClosed(transport.NoticeKey{SessionID: sessionID}, func() error {
+	err := r.noticeGate.SendClosed(sessionio.NoticeKey{SessionID: sessionID}, func() error {
 		r.activeRuntimeMu.RLock()
 		runtime = r.activeRuntime
 		r.activeRuntimeMu.RUnlock()
@@ -194,7 +194,7 @@ func (r *LinkRuntime) NotifySessionClosed(sessionID uint64, body []byte) {
 	}
 }
 
-func (r *LinkRuntime) setActiveRuntime(runtime *transport.Runtime) {
+func (r *LinkRuntime) setActiveRuntime(runtime *sessionio.Runtime) {
 	r.activeRuntimeMu.Lock()
 	r.activeRuntime = runtime
 	r.activeRuntimeMu.Unlock()

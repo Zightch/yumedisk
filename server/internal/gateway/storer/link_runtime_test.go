@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/transport"
 )
 
 func TestLinkRuntimeRejectsWrongGatewayToken(t *testing.T) {
@@ -89,12 +89,12 @@ func TestLinkRuntimeRejectsWrongPhaseRequests(t *testing.T) {
 		RequestID:       1,
 	}, heartbeatReq)
 	copy(heartbeatReq[proto.HeaderSize:], proto.BuildLinkHeartbeatBody(1))
-	if err := transport.WriteFrame(clientConn, heartbeatReq); err != nil {
+	if err := frame.WriteFrame(clientConn, heartbeatReq); err != nil {
 		t.Fatalf("write pre-register heartbeat: %v", err)
 	}
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	heartbeatResp, err := transport.ReadFrameInto(clientConn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	heartbeatResp, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read pre-register heartbeat response: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestLinkRuntimeForwardsSessionCloseNotice(t *testing.T) {
 	registerAndExpectStatus(t, clientConn, "expected-token", "DISK000000000001", proto.StatusOK)
 
 	closeBody := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonGatewayShutdown)
-	if err := transport.WriteFrame(clientConn, proto.BuildNotice(proto.OpSessionCloseNotice, 99, closeBody)); err != nil {
+	if err := frame.WriteFrame(clientConn, proto.BuildNotice(proto.OpSessionCloseNotice, 99, closeBody)); err != nil {
 		t.Fatalf("write session close notice: %v", err)
 	}
 
@@ -190,8 +190,8 @@ func TestLinkRuntimeReadsResponsesWhileNoticeHandlerIsBlocked(t *testing.T) {
 		roundTripDone <- err
 	}()
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	request, err := transport.ReadFrameInto(clientConn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	request, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read heartbeat request: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestLinkRuntimeReadsResponsesWhileNoticeHandlerIsBlocked(t *testing.T) {
 	}
 
 	closeBody := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonGatewayShutdown)
-	if err := transport.WriteFrame(clientConn, proto.BuildNotice(proto.OpSessionCloseNotice, 99, closeBody)); err != nil {
+	if err := frame.WriteFrame(clientConn, proto.BuildNotice(proto.OpSessionCloseNotice, 99, closeBody)); err != nil {
 		t.Fatalf("write close notice: %v", err)
 	}
 	select {
@@ -210,7 +210,7 @@ func TestLinkRuntimeReadsResponsesWhileNoticeHandlerIsBlocked(t *testing.T) {
 		t.Fatal("notice handler did not start")
 	}
 
-	if err := transport.WriteFrame(clientConn, proto.BuildSuccessResponse(requestHeader, proto.BuildLinkHeartbeatBody(1))); err != nil {
+	if err := frame.WriteFrame(clientConn, proto.BuildSuccessResponse(requestHeader, proto.BuildLinkHeartbeatBody(1))); err != nil {
 		t.Fatalf("write heartbeat response: %v", err)
 	}
 	select {
@@ -245,12 +245,12 @@ func registerAndExpectStatus(t *testing.T, conn net.Conn, gatewayToken string, d
 		RequestID:       1,
 	}, req)
 	copy(req[proto.HeaderSize:], reqBody)
-	if err := transport.WriteFrame(conn, req); err != nil {
+	if err := frame.WriteFrame(conn, req); err != nil {
 		t.Fatalf("write register request: %v", err)
 	}
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	resp, err := transport.ReadFrameInto(conn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	resp, err := frame.ReadFrameInto(conn, buffer)
 	if err != nil {
 		t.Fatalf("read register response: %v", err)
 	}

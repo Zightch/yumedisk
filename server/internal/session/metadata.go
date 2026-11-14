@@ -1,11 +1,5 @@
 package session
 
-// MaxDataPlaneRawBytes limits the business-level raw data bytes carried by a
-// single ReadAt or WriteAt message: before encoding/compression on send, and
-// after decoding/decompression on receive. It is independent from transport
-// frame sizing.
-const MaxDataPlaneRawBytes uint32 = 60 * 1024
-
 type Metadata struct {
 	DiskID        string
 	DiskSizeBytes uint64

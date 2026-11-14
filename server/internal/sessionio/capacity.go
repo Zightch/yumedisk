@@ -1,4 +1,4 @@
-package transport
+package sessionio
 
 import (
 	"context"
@@ -7,8 +7,6 @@ import (
 	"net"
 	"os"
 	"time"
-
-	"yumedisk/server/internal/proto"
 )
 
 // capacitySampleInterval 是已交付字节的采样间隔。100 ms 一拍，proto 的
@@ -19,7 +17,7 @@ var capacityLogEnabled = os.Getenv("YUMEDISK_CAPACITY_LOG") != ""
 
 // startCapacitySampler 定期读连接的已交付/已发送字节数，算出差分速率并喂给
 // proto 的窗口估计。非 TCP 连接、TLS 取不到下层连接、或平台不支持时直接返回。
-func startCapacitySampler(ctx context.Context, conn net.Conn) {
+func (r *Runtime) startCapacitySampler(ctx context.Context, conn net.Conn) {
 	tcp := unwrapTCPConn(conn)
 	if tcp == nil {
 		return
@@ -49,14 +47,12 @@ func startCapacitySampler(ctx context.Context, conn net.Conn) {
 					}
 					lastBytes, lastAt, haveBaseline = bytes, now, true
 				}
-				proto.ObserveDeliveredGbps(rate)
+				r.bandwidth.observe(rate)
 				if capacityLogEnabled && ticks%8 == 0 {
 					log.Printf(
-						"delivered sample=%.3f window=%.3f busy=%.3f selection=%.3f",
+						"delivered sample=%.3f window=%.3f",
 						rate,
-						proto.DeliveredGbps(),
-						proto.EstimatedGbps(),
-						proto.SelectionGbps(),
+						r.bandwidth.gbps(),
 					)
 				}
 			}

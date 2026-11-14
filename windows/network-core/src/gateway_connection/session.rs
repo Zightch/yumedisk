@@ -9,9 +9,7 @@ impl GatewayConnection {
         notice: SessionCloseNotice,
     ) -> Result<(), NetworkClientError> {
         let payload = encode_session_close_notice(notice)?;
-        self.transport
-            .send_urgent_control(payload)
-            .map_err(map_transport_error)
+        self.send_urgent_control(payload)
     }
 
     pub(crate) fn send_session_close_notice_and_wait(
@@ -19,9 +17,7 @@ impl GatewayConnection {
         notice: SessionCloseNotice,
     ) -> Result<(), NetworkClientError> {
         let payload = encode_session_close_notice(notice)?;
-        self.transport
-            .send_urgent_control_and_wait(payload, SESSION_CLOSE_FLUSH_TIMEOUT)
-            .map_err(map_transport_error)
+        self.send_urgent_control_and_wait(payload, SESSION_CLOSE_FLUSH_TIMEOUT)
     }
 
     pub(crate) fn pending_request_count(&self) -> usize {

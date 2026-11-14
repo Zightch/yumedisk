@@ -44,17 +44,23 @@ use super::transport_client::TransportEndpoint;
 use super::transport_client::TransportError;
 
 mod loops;
+mod outbound;
 mod session;
 mod support;
 
+use self::outbound::OutboundQueues;
+use self::outbound::QueuePriority;
 use self::support::build_tls_client_config;
 use self::support::complete_tls_handshake;
 use self::support::decrement_saturating;
 use self::support::fill_lifecycle_snapshot;
 use self::support::fill_pending_snapshot;
+use self::support::is_heartbeat_control_payload;
 use self::support::map_hello_error;
 use self::support::map_transport_error;
 use self::support::request_range;
+use self::support::validate_urgent_control_payload;
+use crate::transport_client::Outbound;
 
 const SESSION_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 use crate::diagnostics::GatewayConnectionDiagnosticSnapshot;
@@ -77,6 +83,7 @@ const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(150);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const NOTICE_QUEUE_CAPACITY: usize = 32;
+const URGENT_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type DisconnectHandler = Arc<dyn Fn() + Send + Sync>;
 type DisconnectErrorHandler = Arc<dyn Fn(NetworkClientError) + Send + Sync>;
@@ -89,6 +96,7 @@ type SessionDataChangedHandler = Arc<dyn Fn(SessionDataChangedNotice) + Send + S
 pub struct GatewayConnection {
     server_url: ServerUrl,
     transport: TransportClient,
+    outbound: Arc<OutboundQueues>,
     next_request_id: AtomicU64,
     pending_requests: Mutex<HashMap<u64, PendingRequest>>,
     disconnect_handler: Mutex<Option<DisconnectHandler>>,
@@ -188,6 +196,7 @@ impl GatewayConnection {
         let endpoint = TransportEndpoint::new(server_url.address().to_string());
         Arc::new(Self {
             transport: TransportClient::new(endpoint),
+            outbound: Arc::new(OutboundQueues::new()),
             server_url,
             next_request_id: AtomicU64::new(1),
             pending_requests: Mutex::new(HashMap::new()),
@@ -248,7 +257,11 @@ impl GatewayConnection {
             }
             let (tls_connection, stream) = tls_stream.into_parts();
             self.transport
-                .connect_with_tls_stream(tls_connection, stream)
+                .connect_with_tls_stream(
+                    tls_connection,
+                    stream,
+                    Arc::clone(&self.outbound) as Arc<dyn Outbound>,
+                )
                 .map_err(map_transport_error)?;
         } else {
             if let Err(error) = perform_client_hello(&mut stream) {
@@ -256,7 +269,7 @@ impl GatewayConnection {
                 return Err(map_hello_error(error));
             }
             self.transport
-                .connect_with_stream(stream)
+                .connect_with_stream(stream, Arc::clone(&self.outbound) as Arc<dyn Outbound>)
                 .map_err(map_transport_error)?;
         }
         self.start_receive_loop();
@@ -358,6 +371,9 @@ impl GatewayConnection {
             transport: self.transport.try_diagnostic_snapshot(),
             ..GatewayConnectionDiagnosticSnapshot::default()
         };
+        if let Some(transport) = snapshot.transport.as_mut() {
+            self.outbound.fill_diagnostics(transport);
+        }
         snapshot.connected = snapshot
             .transport
             .as_ref()
@@ -436,7 +452,14 @@ impl GatewayConnection {
         }
 
         let send_result = if urgent {
-            self.transport.send_urgent_control(payload)
+            validate_urgent_control_payload(&payload).map_err(NetworkClientError::Protocol)?;
+            let priority = if is_heartbeat_control_payload(&payload) {
+                QueuePriority::Heartbeat
+            } else {
+                QueuePriority::Urgent
+            };
+            self.outbound
+                .enqueue_with_timeout(priority, payload, URGENT_ENQUEUE_TIMEOUT)
         } else {
             let raw_len = if header.op_code == ClientOperationCode::WriteAt
                 && payload.len() >= HEADER_SIZE + 13
@@ -452,7 +475,7 @@ impl GatewayConnection {
             let version = self
                 .session_compact_version(header.session_id)
                 .unwrap_or(compact::VERSION_RAW);
-            self.transport.send_data_payload(payload, raw_len, version)
+            self.outbound.enqueue_data(payload, raw_len, version)
         };
         if let Err(error) = send_result {
             let error = map_transport_error(error);
@@ -483,17 +506,53 @@ impl GatewayConnection {
         session_id: u64,
         paused: bool,
     ) -> Result<(), NetworkClientError> {
-        self.transport
-            .set_session_paused(session_id, paused)
-            .map_err(map_transport_error)
+        self.outbound.set_session_paused(session_id, paused);
+        Ok(())
     }
 
     pub(crate) fn rewrite_session_normal_frames(
         &self,
         session_id: u64,
     ) -> Result<usize, NetworkClientError> {
-        self.transport
-            .rewrite_session_normal_frames(session_id)
+        Ok(self.outbound.rewrite_session_normal_frames(session_id))
+    }
+
+    fn send_urgent_control_and_wait(
+        &self,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(), NetworkClientError> {
+        validate_urgent_control_payload(&payload).map_err(NetworkClientError::Protocol)?;
+        let priority = if is_heartbeat_control_payload(&payload) {
+            QueuePriority::Heartbeat
+        } else {
+            QueuePriority::Urgent
+        };
+        let (completion_tx, completion_rx) = mpsc::channel();
+        let deadline = Instant::now() + timeout;
+        self.outbound
+            .enqueue_until(priority, payload, Some(deadline), Some(completion_tx))
+            .map_err(map_transport_error)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(NetworkClientError::Transport(
+                "outbound-queue-timeout".to_string(),
+            ));
+        }
+        completion_rx
+            .recv_timeout(remaining)
+            .map_err(|_| NetworkClientError::Transport("outbound-queue-timeout".to_string()))
+    }
+
+    pub(crate) fn send_urgent_control(&self, payload: Vec<u8>) -> Result<(), NetworkClientError> {
+        validate_urgent_control_payload(&payload).map_err(NetworkClientError::Protocol)?;
+        let priority = if is_heartbeat_control_payload(&payload) {
+            QueuePriority::Heartbeat
+        } else {
+            QueuePriority::Urgent
+        };
+        self.outbound
+            .enqueue_with_timeout(priority, payload, URGENT_ENQUEUE_TIMEOUT)
             .map_err(map_transport_error)
     }
 

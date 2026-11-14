@@ -13,9 +13,10 @@ import (
 	"yumedisk/server/internal/auth"
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
+	"yumedisk/server/internal/sessionio"
 	"yumedisk/server/internal/storer"
-	"yumedisk/server/internal/transport"
 )
 
 func TestGatewayAndStorerMinimalClosure(t *testing.T) {
@@ -146,7 +147,7 @@ func TestGatewayAndStorerMinimalClosure(t *testing.T) {
 	}
 	requestID++
 
-	if err := transport.WriteFrame(conn, buildGatewayNotice(
+	if err := frame.WriteFrame(conn, buildGatewayNotice(
 		proto.OpSessionCloseNotice,
 		sessionID,
 		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
@@ -324,7 +325,7 @@ func exerciseClientContract(t *testing.T, address string, material auth.Material
 	startResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpAuthStart, requestID, 0, []byte(material.DiskID)))
 	startHeader := mustGatewayHeader(t, startResp)
 	snapshot.authStartStatus = startHeader.StatusCode
-	snapshot.authStartUrgent = transport.IsUrgentControlPayload(startResp)
+	snapshot.authStartUrgent = sessionio.IsUrgentControlPayload(startResp)
 	startBody, err := proto.ParseAuthStartResponseBody(startResp[proto.HeaderSize:])
 	if err != nil {
 		t.Fatalf("parse parity auth start: %v", err)
@@ -339,7 +340,7 @@ func exerciseClientContract(t *testing.T, address string, material auth.Material
 	))
 	finishHeader := mustGatewayHeader(t, finishResp)
 	snapshot.authFinishStatus = finishHeader.StatusCode
-	snapshot.authFinishUrgent = transport.IsUrgentControlPayload(finishResp)
+	snapshot.authFinishUrgent = sessionio.IsUrgentControlPayload(finishResp)
 	authID, err := proto.ParseAuthFinishResponseBody(finishResp[proto.HeaderSize:])
 	if err != nil {
 		t.Fatalf("parse parity auth finish: %v", err)
@@ -365,7 +366,7 @@ func exerciseClientContract(t *testing.T, address string, material auth.Material
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	snapshot.openUrgent = transport.IsUrgentControlPayload(openResp)
+	snapshot.openUrgent = sessionio.IsUrgentControlPayload(openResp)
 	openHeader := mustGatewayHeader(t, openResp)
 	sessionID := openHeader.SessionID
 	requestID++
@@ -373,7 +374,7 @@ func exerciseClientContract(t *testing.T, address string, material auth.Material
 	describeResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpSessionDescribe, requestID, sessionID, nil))
 	describeHeader := mustGatewayHeader(t, describeResp)
 	snapshot.describeStatus = describeHeader.StatusCode
-	snapshot.describeUrgent = transport.IsUrgentControlPayload(describeResp)
+	snapshot.describeUrgent = sessionio.IsUrgentControlPayload(describeResp)
 	snapshot.describeSize, snapshot.describeReadOnly, _, err = proto.ParseSessionDescribeResponseBody(describeResp[proto.HeaderSize:])
 	if err != nil {
 		t.Fatalf("parse parity describe: %v", err)
@@ -384,23 +385,23 @@ func exerciseClientContract(t *testing.T, address string, material auth.Material
 	writeResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpWriteAt, requestID, sessionID, writePayload))
 	writeHeader := mustGatewayHeader(t, writeResp)
 	snapshot.writeStatus = writeHeader.StatusCode
-	snapshot.writeUrgent = transport.IsUrgentControlPayload(writeResp)
+	snapshot.writeUrgent = sessionio.IsUrgentControlPayload(writeResp)
 	requestID++
 
 	readResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpReadAt, requestID, sessionID, proto.BuildReadBody(16, 4)))
 	readHeader := mustGatewayHeader(t, readResp)
 	snapshot.readStatus = readHeader.StatusCode
-	snapshot.readUrgent = transport.IsUrgentControlPayload(readResp)
+	snapshot.readUrgent = sessionio.IsUrgentControlPayload(readResp)
 	snapshot.readBody = append([]byte(nil), readResp[proto.HeaderSize:]...)
 	requestID++
 
 	heartbeatResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpConnHeartbeat, requestID, 0, nil))
 	heartbeatHeader := mustGatewayHeader(t, heartbeatResp)
 	snapshot.heartbeatStatus = heartbeatHeader.StatusCode
-	snapshot.heartbeatUrgent = transport.IsUrgentControlPayload(heartbeatResp)
+	snapshot.heartbeatUrgent = sessionio.IsUrgentControlPayload(heartbeatResp)
 	requestID++
 
-	if err := transport.WriteFrame(conn, buildGatewayNotice(
+	if err := frame.WriteFrame(conn, buildGatewayNotice(
 		proto.OpSessionCloseNotice,
 		sessionID,
 		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
@@ -410,7 +411,7 @@ func exerciseClientContract(t *testing.T, address string, material auth.Material
 	afterCloseResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpReadAt, requestID, sessionID, proto.BuildReadBody(0, 1)))
 	afterCloseHeader := mustGatewayHeader(t, afterCloseResp)
 	snapshot.afterCloseStatus = afterCloseHeader.StatusCode
-	snapshot.afterCloseUrgent = transport.IsUrgentControlPayload(afterCloseResp)
+	snapshot.afterCloseUrgent = sessionio.IsUrgentControlPayload(afterCloseResp)
 	return snapshot
 }
 
@@ -731,7 +732,7 @@ func resumeGatewaySession(t *testing.T, conn net.Conn, sessionID uint64, request
 func mustGatewayRoundTrip(t *testing.T, conn net.Conn, payload []byte) []byte {
 	t.Helper()
 
-	if err := transport.WriteFrame(conn, payload); err != nil {
+	if err := frame.WriteFrame(conn, payload); err != nil {
 		t.Fatalf("write frame: %v", err)
 	}
 	return mustGatewayReadFrame(t, conn)
@@ -740,8 +741,8 @@ func mustGatewayRoundTrip(t *testing.T, conn net.Conn, payload []byte) []byte {
 func mustGatewayReadFrame(t *testing.T, conn net.Conn) []byte {
 	t.Helper()
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	resp, err := transport.ReadFrameInto(conn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	resp, err := frame.ReadFrameInto(conn, buffer)
 	if err != nil {
 		t.Fatalf("read frame: %v", err)
 	}

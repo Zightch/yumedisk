@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"yumedisk/server/internal/bootstrap"
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/transport"
 )
 
 func TestServeAcceptedConnectionUsesProtocolErrorCloseReason(t *testing.T) {
@@ -34,7 +34,7 @@ func TestServeAcceptedConnectionUsesProtocolErrorCloseReason(t *testing.T) {
 	if _, err := bootstrap.ConnectClient(clientConn); err != nil {
 		t.Fatalf("hello bootstrap: %v", err)
 	}
-	if err := transport.WriteFrame(clientConn, []byte{1}); err != nil {
+	if err := frame.WriteFrame(clientConn, []byte{1}); err != nil {
 		t.Fatalf("write test payload: %v", err)
 	}
 
@@ -151,7 +151,7 @@ func TestServeAcceptedConnectionReadsHeartbeatWhileDataHandlerIsBlocked(t *testi
 	if _, err := bootstrap.ConnectClient(clientConn); err != nil {
 		t.Fatalf("hello bootstrap: %v", err)
 	}
-	if err := transport.WriteFrame(clientConn, connectionPayload(proto.OpReadAt, 1, 7)); err != nil {
+	if err := frame.WriteFrame(clientConn, connectionPayload(proto.OpReadAt, 1, 7)); err != nil {
 		t.Fatalf("write data request: %v", err)
 	}
 	select {
@@ -160,7 +160,7 @@ func TestServeAcceptedConnectionReadsHeartbeatWhileDataHandlerIsBlocked(t *testi
 		t.Fatal("data handler did not start")
 	}
 
-	if err := transport.WriteFrame(clientConn, connectionPayload(proto.OpConnHeartbeat, 2, 0)); err != nil {
+	if err := frame.WriteFrame(clientConn, connectionPayload(proto.OpConnHeartbeat, 2, 0)); err != nil {
 		t.Fatalf("write heartbeat request: %v", err)
 	}
 	select {
@@ -170,10 +170,10 @@ func TestServeAcceptedConnectionReadsHeartbeatWhileDataHandlerIsBlocked(t *testi
 	}
 
 	parent.release()
-	buffer := make([]byte, transport.MaxPayloadSize)
+	buffer := make([]byte, frame.MaxPayloadSize)
 	seenHeartbeatResponse := false
 	for index := 0; index < 2; index++ {
-		response, err := transport.ReadFrameInto(clientConn, buffer)
+		response, err := frame.ReadFrameInto(clientConn, buffer)
 		if err != nil {
 			t.Fatalf("read response %d: %v", index, err)
 		}
@@ -225,11 +225,11 @@ func TestServeAcceptedConnectionKeepsWatchdogAliveUnderThreeMbpsLoad(t *testing.
 	const dataRequestCount = 6
 	const heartbeatRequestCount = 3
 	for index := 0; index < dataRequestCount; index++ {
-		if err := transport.WriteFrame(clientConn, connectionPayload(proto.OpReadAt, uint64(index+1), uint64(index+1))); err != nil {
+		if err := frame.WriteFrame(clientConn, connectionPayload(proto.OpReadAt, uint64(index+1), uint64(index+1))); err != nil {
 			t.Fatalf("write data request %d: %v", index, err)
 		}
 		if (index+1)%2 == 0 {
-			if err := transport.WriteFrame(clientConn, connectionPayload(proto.OpConnHeartbeat, uint64(dataRequestCount+index/2+1), 0)); err != nil {
+			if err := frame.WriteFrame(clientConn, connectionPayload(proto.OpConnHeartbeat, uint64(dataRequestCount+index/2+1), 0)); err != nil {
 				t.Fatalf("write heartbeat request %d: %v", index/2, err)
 			}
 		}
@@ -240,11 +240,11 @@ func TestServeAcceptedConnectionKeepsWatchdogAliveUnderThreeMbpsLoad(t *testing.
 		t.Fatal("heartbeat handler did not run under sustained load")
 	}
 
-	buffer := make([]byte, transport.MaxPayloadSize)
+	buffer := make([]byte, frame.MaxPayloadSize)
 	dataResponses := 0
 	heartbeatResponses := 0
 	for index := 0; index < dataRequestCount+heartbeatRequestCount; index++ {
-		response, err := transport.ReadFrameInto(clientConn, buffer)
+		response, err := frame.ReadFrameInto(clientConn, buffer)
 		if err != nil {
 			t.Fatalf("read response %d under watchdog load: %v", index, err)
 		}
@@ -255,7 +255,7 @@ func TestServeAcceptedConnectionKeepsWatchdogAliveUnderThreeMbpsLoad(t *testing.
 		switch header.OpCode {
 		case proto.OpReadAt:
 			dataResponses++
-			if len(response) != transport.MaxPayloadSize {
+			if len(response) != frame.MaxPayloadSize {
 				t.Fatalf("unexpected data response size: %d", len(response))
 			}
 		case proto.OpConnHeartbeat:
@@ -310,7 +310,7 @@ func (p *bandwidthConnectionParent) HandlePayload(state *State, payload []byte) 
 			header,
 			proto.StatusOK,
 			header.SessionID,
-			bytes.Repeat([]byte{0xA5}, transport.MaxPayloadSize-proto.HeaderSize),
+			bytes.Repeat([]byte{0xA5}, frame.MaxPayloadSize-proto.HeaderSize),
 		), nil
 	case proto.OpConnHeartbeat:
 		state.MarkHeartbeat()

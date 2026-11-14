@@ -272,9 +272,10 @@ yumedisk://network?action=retry-invalid-network-disks
 业务 transport 由单个 `yumedisk-network-io` owner 独占非阻塞 socket 与 TLS 状态，使用 `mio` readiness 同时
 推进读写。发送入队通过 waker 唤醒 owner，不允许先清空发送队列再读 socket。
 
-physical writer 维护 heartbeat、urgent、normal 三个有界队列；当前 frame 不可中断，下一帧按 heartbeat、
-urgent、normal 选择。TLS I/O pump 推进 `read_tls`、TLS record、明文 frame 解码以及密文排空，不把 socket
-等待隐藏在业务读写调用内。
+连接层 outbound 维护 heartbeat、urgent、normal 三个有界队列；当前 payload 不可中断，下一帧按 heartbeat、
+urgent、normal 选择。选出的完整 payload 交给 `transport_client` 的 I/O owner，由它调用 `frame` 写长度和
+payload。TLS I/O pump 推进 `read_tls`、TLS record、明文 frame 解码以及密文排空，不把 socket 等待隐藏在
+业务读写调用内。pause、compact 版本和队列帧改写都在 `gateway_connection` / `disk_session`。
 
 ## 代码落点
 
@@ -282,8 +283,8 @@ urgent、normal 选择。TLS I/O pump 推进 `read_tls`、TLS record、明文 fr
 - `windows/network-core/src/matrix_runtime.rs`：endpoint/session/binding 状态与 generation 校验。
 - `windows/network-core/src/reconnectable_session/`：endpoint 自动重连和逻辑 session 恢复。
 - `windows/network-core/src/disk_session/`：数据面 `ReadAt`/`WriteAt` 与 session 生命周期。
-- `windows/network-core/src/transport_client/`：frame 编解码、writer 队列与 readiness 驱动。
-- `windows/network-core/src/gateway_connection/`：session/auth 状态机、心跳循环与错误映射。
+- `windows/network-core/src/transport_client/`：frame 编解码、socket/TLS readiness 驱动和带宽采样。
+- `windows/network-core/src/gateway_connection/`：outbound 队列、session/auth 状态机、心跳循环与错误映射。
 - `windows/tauri-client/src-tauri/src/state/network_client/`：session、draft、恢复意图和信号。
 - `windows/tauri-client/src-tauri/src/network/session_ops.rs`：Tauri 到 `NetworkRuntime` 的唯一 session 入口。
 - `windows/tauri-client/src-tauri/src/network/draft_flow/`：草稿 prepare、Auto 接管、commit 和 cleanup。

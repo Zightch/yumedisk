@@ -1,36 +1,26 @@
-package session
+package storersession
 
 import (
 	"context"
 	"errors"
 	"fmt"
 
+	"yumedisk/server/internal/proto"
+	serversession "yumedisk/server/internal/session"
 	filestorage "yumedisk/server/internal/storage/file"
-)
-
-var (
-	ErrSessionUnavailable     = errors.New("session unavailable")
-	ErrSessionOpenRejected    = errors.New("session open rejected")
-	ErrSessionPaused          = errors.New("session is paused")
-	ErrSessionActive          = errors.New("session is active")
-	ErrCompactVersionMismatch = errors.New("compact version mismatch")
-	ErrIOLimit                = errors.New("io limit exceeded")
-	ErrOutOfRange             = errors.New("io out of range")
-	ErrReadOnly               = errors.New("session is read only")
-	ErrIOFailed               = errors.New("io failed")
 )
 
 const compactVersionRaw uint16 = 0
 
 type Service struct {
-	manager  Manager
+	manager  serversession.Manager
 	storage  *filestorage.Backend
-	metadata Metadata
+	metadata serversession.Metadata
 
-	writeCommittedHook func(Record)
+	writeCommittedHook func(serversession.Record)
 }
 
-func NewService(manager Manager, storage *filestorage.Backend, metadata Metadata) *Service {
+func NewService(manager serversession.Manager, storage *filestorage.Backend, metadata serversession.Metadata) *Service {
 	return &Service{
 		manager:  manager,
 		storage:  storage,
@@ -38,15 +28,15 @@ func NewService(manager Manager, storage *filestorage.Backend, metadata Metadata
 	}
 }
 
-func (s *Service) Open(connectionID uint64) (Record, error) {
-	record, err := s.manager.Open(Record{
+func (s *Service) Open(connectionID uint64) (serversession.Record, error) {
+	record, err := s.manager.Open(serversession.Record{
 		Connection:     connectionID,
 		Paused:         true,
 		CompactVersion: compactVersionRaw,
 		Metadata:       s.metadata,
 	})
 	if err != nil {
-		return Record{}, err
+		return serversession.Record{}, err
 	}
 	return record, nil
 }
@@ -61,14 +51,14 @@ func (s *Service) SetCompactVersion(sessionID uint64, version uint16) bool {
 
 func (s *Service) Pause(sessionID uint64) error {
 	if !s.manager.SetPaused(sessionID, true) {
-		return ErrSessionUnavailable
+		return serversession.ErrSessionUnavailable
 	}
 	return nil
 }
 
 func (s *Service) Resume(sessionID uint64) error {
 	if !s.manager.SetPaused(sessionID, false) {
-		return ErrSessionUnavailable
+		return serversession.ErrSessionUnavailable
 	}
 	return nil
 }
@@ -76,7 +66,7 @@ func (s *Service) Resume(sessionID uint64) error {
 func (s *Service) Paused(sessionID uint64) (bool, error) {
 	record, ok := s.manager.Get(sessionID)
 	if !ok || record.Closing {
-		return false, ErrSessionUnavailable
+		return false, serversession.ErrSessionUnavailable
 	}
 	return record.Paused, nil
 }
@@ -84,7 +74,7 @@ func (s *Service) Paused(sessionID uint64) (bool, error) {
 func (s *Service) CompactVersion(sessionID uint64) (uint16, error) {
 	record, ok := s.manager.Get(sessionID)
 	if !ok || record.Closing {
-		return 0, ErrSessionUnavailable
+		return 0, serversession.ErrSessionUnavailable
 	}
 	return record.CompactVersion, nil
 }
@@ -93,15 +83,15 @@ func (s *Service) CloseConnection(connectionID uint64) {
 	s.manager.CloseConnection(connectionID)
 }
 
-func (s *Service) Describe(sessionID uint64) (Metadata, error) {
+func (s *Service) Describe(sessionID uint64) (serversession.Metadata, error) {
 	record, ok := s.manager.Get(sessionID)
 	if !ok || record.Closing {
-		return Metadata{}, ErrSessionUnavailable
+		return serversession.Metadata{}, serversession.ErrSessionUnavailable
 	}
 	return record.Metadata, nil
 }
 
-func (s *Service) Metadata() Metadata {
+func (s *Service) Metadata() serversession.Metadata {
 	return s.metadata
 }
 
@@ -117,11 +107,11 @@ func (s *Service) LiveSessionIDs() []uint64 {
 	return sessionIDs
 }
 
-func (s *Service) SetWriteCommittedHook(hook func(Record)) {
+func (s *Service) SetWriteCommittedHook(hook func(serversession.Record)) {
 	s.writeCommittedHook = hook
 }
 
-func (s *Service) Manager() Manager {
+func (s *Service) Manager() serversession.Manager {
 	return s.manager
 }
 
@@ -133,16 +123,16 @@ func (s *Service) ReadContext(ctx context.Context, sessionID uint64, offset uint
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	record, lease, err := s.manager.beginIO(sessionID)
+	record, lease, err := s.manager.BeginIO(sessionID)
 	if err != nil {
 		return nil, err
 	}
-	defer lease.release()
-	if length == 0 || length > MaxDataPlaneRawBytes {
-		return nil, ErrIOLimit
+	defer lease.Release()
+	if length == 0 || length > proto.MaxDataPlaneRawBytes {
+		return nil, serversession.ErrIOLimit
 	}
 	if offset > record.Metadata.DiskSizeBytes || uint64(length) > record.Metadata.DiskSizeBytes-offset {
-		return nil, ErrOutOfRange
+		return nil, serversession.ErrOutOfRange
 	}
 
 	data := make([]byte, length)
@@ -166,19 +156,19 @@ func (s *Service) WriteContext(ctx context.Context, sessionID uint64, offset uin
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	record, lease, err := s.manager.beginIO(sessionID)
+	record, lease, err := s.manager.BeginIO(sessionID)
 	if err != nil {
 		return err
 	}
-	defer lease.release()
+	defer lease.Release()
 	if record.Metadata.ReadOnly {
-		return ErrReadOnly
+		return serversession.ErrReadOnly
 	}
-	if len(data) == 0 || uint32(len(data)) > MaxDataPlaneRawBytes {
-		return ErrIOLimit
+	if len(data) == 0 || uint32(len(data)) > proto.MaxDataPlaneRawBytes {
+		return serversession.ErrIOLimit
 	}
 	if offset > record.Metadata.DiskSizeBytes || uint64(len(data)) > record.Metadata.DiskSizeBytes-offset {
-		return ErrOutOfRange
+		return serversession.ErrOutOfRange
 	}
 
 	if err := s.storage.WriteAtContext(ctx, offset, data); err != nil {
@@ -201,11 +191,11 @@ func mapStorageError(err error) error {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return err
 	case errors.Is(err, filestorage.ErrReadOnly):
-		return ErrReadOnly
+		return serversession.ErrReadOnly
 	case errors.Is(err, filestorage.ErrOutOfRange):
-		return ErrOutOfRange
+		return serversession.ErrOutOfRange
 	case errors.Is(err, filestorage.ErrIOFailed):
-		return ErrIOFailed
+		return serversession.ErrIOFailed
 	default:
 		return fmt.Errorf("storage error: %w", err)
 	}

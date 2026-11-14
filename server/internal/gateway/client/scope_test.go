@@ -12,6 +12,7 @@ import (
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
 	filestorage "yumedisk/server/internal/storage/file"
+	storersession "yumedisk/server/internal/storer/session"
 )
 
 const (
@@ -367,7 +368,7 @@ func openScopeSession(t *testing.T, handler *Handler, state *ConnectionState, di
 type scopeTestBackend struct {
 	routes   *route.Registry
 	storage  *filestorage.Backend
-	services map[uint64]*session.Service
+	services map[uint64]*storersession.Service
 
 	mu            sync.Mutex
 	upstreamByKey map[scopeSessionKey]uint64
@@ -422,13 +423,13 @@ func newScopeTestBackend(t *testing.T) *scopeTestBackend {
 	return &scopeTestBackend{
 		routes:  routes,
 		storage: storage,
-		services: map[uint64]*session.Service{
-			scopeTestRWRouteConnID: session.NewService(session.NewExclusiveManager(), storage, session.Metadata{
+		services: map[uint64]*storersession.Service{
+			scopeTestRWRouteConnID: storersession.NewService(session.NewExclusiveManager(), storage, session.Metadata{
 				DiskID:        scopeTestRWDiskID,
 				DiskSizeBytes: scopeTestDiskSizeBytes,
 				ReadOnly:      false,
 			}),
-			scopeTestRORouteConnID: session.NewService(session.NewSharedManager(), storage, session.Metadata{
+			scopeTestRORouteConnID: storersession.NewService(session.NewSharedManager(), storage, session.Metadata{
 				DiskID:        scopeTestRODiskID,
 				DiskSizeBytes: scopeTestDiskSizeBytes,
 				ReadOnly:      true,

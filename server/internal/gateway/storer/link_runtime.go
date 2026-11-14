@@ -11,8 +11,9 @@ import (
 	"time"
 
 	"yumedisk/server/internal/bootstrap"
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/transport"
+	"yumedisk/server/internal/sessionio"
 )
 
 const inboundHelloBootstrapTimeout = 5 * time.Second
@@ -153,11 +154,11 @@ func (r *linkRuntime) runNoticeWorker(notices <-chan routeNotice) {
 }
 
 func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
-	buffer := make([]byte, transport.MaxPayloadSize)
+	buffer := make([]byte, frame.MaxPayloadSize)
 	registered := false
 
 	for {
-		payload, err := transport.ReadFrameInto(r.connection.conn, buffer)
+		payload, err := frame.ReadFrameInto(r.connection.conn, buffer)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return nil
@@ -165,7 +166,7 @@ func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
 			return err
 		}
 
-		classified, err := transport.ClassifyFrame(payload, transport.GatewayStorerProfile)
+		classified, err := sessionio.ClassifyFrame(payload, sessionio.GatewayStorerProfile)
 		if err != nil {
 			return err
 		}

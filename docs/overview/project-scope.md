@@ -101,6 +101,18 @@ Windows storage stack
 
 不要回到 adapter 级共享数据面队列，也不要让多盘共享 App 全局 worker pool。
 
+### 3.5.1 denseMem 直通例外
+
+denseMem 的共享 section 由 App 在创建盘时建立并锁定。`YumeDiskSCSI` 持有这段已锁定视图的 MDL，在
+`HwStartIo` 的提交者线程直接读写媒体并完成 SRB。这是唯一允许驱动直接访问介质的路径。
+
+约束：
+
+- 只对 denseMem 生效；文件盘、稀疏盘和网络盘仍走 `AppKernel` 和宿主 `Media` 数据面；
+- `YumeDiskSCSI` 不打开文件、不建网络连接、不持有介质配置或介质生命周期；
+- `AppKernel` 仍是介质指针、租约和 staging 的所有者；
+- 直通不可用时回到 `READ_BATCH` / `WRITE_BATCH` 数据面。
+
 ### 3.6 驱动不做 LBA overlap 一致性
 
 读写在驱动层完全并发处理。驱动不做 LBA overlap 检测、不做读写排序；重叠区间的一致性由 App 自己负责。

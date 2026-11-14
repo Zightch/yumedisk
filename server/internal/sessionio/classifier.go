@@ -1,4 +1,4 @@
-package transport
+package sessionio
 
 import (
 	"errors"
@@ -24,9 +24,10 @@ const (
 // Frame is a complete, already framed business message. Production handlers
 // can consume the parsed header and body without reparsing the byte stream.
 type Frame struct {
-	Payload []byte
-	Header  proto.Header
-	Body    []byte
+	Payload       []byte
+	Header        proto.Header
+	Body          []byte
+	BandwidthGbps float64
 }
 
 type FrameLane uint8

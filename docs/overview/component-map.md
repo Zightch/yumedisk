@@ -13,6 +13,7 @@
   - 系统可见磁盘暴露
   - per-target read/write queue
   - READ/WRITE SRB completion
+  - denseMem 直通：持有 App 共享 section 的锁定视图，直接读写介质（唯一例外，见 project-scope 3.5.1）
 - `AppKernel`
   - 用户态数据面内核
   - per-disk workers

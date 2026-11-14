@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -6,7 +5,6 @@ use std::net::Shutdown;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
-use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::TryLockError;
 use std::sync::atomic::AtomicBool;
@@ -17,40 +15,30 @@ use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
-use std::time::Instant;
 
 use mio::Waker;
 use rustls::ClientConnection;
 
-use super::protocol_client::ClientOperationCode;
-use super::protocol_client::FLAG_NOTICE;
-use super::protocol_client::FLAG_RESPONSE;
-use super::protocol_client::parse_header;
 use crate::diagnostics::TransportDiagnosticSnapshot;
 use crate::diagnostics::elapsed_micros;
 use crate::diagnostics::monotonic_micros;
 
+mod bandwidth;
 mod capacity;
 mod frames;
 mod io_driver;
-mod writer;
 
 #[cfg(test)]
 mod tests;
 
 pub use self::frames::read_frame_into;
-use self::frames::validate_payload_size;
 pub use self::frames::write_frame;
 
 pub const FRAME_HEADER_BYTES: usize = 2;
 pub const MIN_FRAME_PAYLOAD_BYTES: usize = 1;
 // The actual payload bytes carried by one framed transport packet.
 pub const MAX_FRAME_PAYLOAD_BYTES: usize = 65_536;
-const OUTBOUND_QUEUE_CAPACITY: usize = 64;
-const URGENT_QUEUE_CAPACITY: usize = 16;
-const HEARTBEAT_QUEUE_CAPACITY: usize = 4;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const URGENT_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportEndpoint {
@@ -76,68 +64,41 @@ impl TransportEndpoint {
     }
 }
 
-#[derive(Debug)]
 pub struct TransportClient {
     endpoint: TransportEndpoint,
     state: Arc<Mutex<TransportState>>,
     last_disconnect_snapshot: Arc<Mutex<Option<TransportDiagnosticSnapshot>>>,
 }
 
-#[derive(Debug)]
 enum TransportState {
     Disconnected,
     Connected(Arc<ConnectedTransport>),
 }
 
-#[derive(Debug)]
 struct ConnectedTransport {
     shutdown_stream: Arc<TcpStream>,
-    outgoing: Arc<WriterQueues>,
+    outbound: Arc<dyn Outbound>,
     incoming_rx: Mutex<Receiver<InboundEvent>>,
     diagnostics: Arc<TransportRuntimeDiagnostics>,
 }
 
 type InboundEvent = Result<Vec<u8>, TransportError>;
 
-#[derive(Debug)]
-struct WriterQueues {
-    state: Mutex<WriterQueueState>,
-    ready: Condvar,
-    wake: QueueWake,
+/// Outbound supplies the next complete payload for the I/O driver.
+pub trait Outbound: Send + Sync {
+    fn try_next(&self) -> Option<OutboundFrame>;
+    fn is_closed(&self) -> bool;
+    fn close(&self);
+    fn attach_waker(&self, waker: Arc<Waker>);
+    fn fill_diagnostics(&self, snapshot: &mut TransportDiagnosticSnapshot);
 }
 
 #[derive(Debug)]
-enum QueueWake {
-    Driver(Arc<Waker>),
-    #[cfg(test)]
-    Test,
-}
-
-#[derive(Debug, Default)]
-struct WriterQueueState {
-    heartbeat: VecDeque<QueuedFrame>,
-    urgent: VecDeque<QueuedFrame>,
-    normal: VecDeque<QueuedFrame>,
-    paused_sessions: std::collections::HashSet<u64>,
-    closed: bool,
-}
-
-#[derive(Debug)]
-struct QueuedFrame {
-    payload: Vec<u8>,
-    enqueued_micros: u64,
-    completion: Option<Sender<()>>,
-    session_id: u64,
-    raw_len: u32,
-    version: u16,
-}
-
-#[derive(Debug)]
-struct DequeuedFrame {
-    payload: Vec<u8>,
-    enqueued_micros: u64,
-    priority: QueuePriority,
-    completion: Option<Sender<()>>,
+pub struct OutboundFrame {
+    pub payload: Vec<u8>,
+    pub enqueued_micros: u64,
+    pub priority: u8,
+    pub completion: Option<Sender<()>>,
 }
 
 #[derive(Debug, Default)]
@@ -156,13 +117,6 @@ struct TransportRuntimeDiagnostics {
     last_write_progress_micros: AtomicU64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueuePriority {
-    Urgent,
-    Normal,
-    Heartbeat,
-}
-
 #[derive(Debug)]
 pub enum TransportError {
     InvalidEndpoint,
@@ -172,7 +126,6 @@ pub enum TransportError {
     QueueTimeout,
     BufferTooSmall { provided: usize, required: usize },
     PayloadOutOfRange { size: usize },
-    InvalidUrgentPayload { reason: String },
     Io(io::Error),
 }
 
@@ -192,9 +145,6 @@ impl fmt::Display for TransportError {
                 )
             }
             Self::PayloadOutOfRange { size } => write!(formatter, "payload-out-of-range: {}", size),
-            Self::InvalidUrgentPayload { reason } => {
-                write!(formatter, "invalid-urgent-payload: {}", reason)
-            }
             Self::Io(error) => write!(formatter, "transport-io: {}", error),
         }
     }
@@ -219,9 +169,9 @@ impl TransportClient {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn connect(&self) -> Result<(), TransportError> {
+    pub fn connect(&self, outbound: Arc<dyn Outbound>) -> Result<(), TransportError> {
         let stream = self.open_stream()?;
-        self.connect_with_stream(stream)
+        self.connect_with_stream(stream, outbound)
     }
 
     pub fn open_stream(&self) -> Result<TcpStream, TransportError> {
@@ -238,22 +188,27 @@ impl TransportClient {
         Ok(stream)
     }
 
-    pub fn connect_with_stream(&self, stream: TcpStream) -> Result<(), TransportError> {
+    pub fn connect_with_stream(
+        &self,
+        stream: TcpStream,
+        outbound: Arc<dyn Outbound>,
+    ) -> Result<(), TransportError> {
         stream.set_nodelay(true).map_err(TransportError::Io)?;
         configure_stream_for_transport(&stream)?;
         let shutdown_stream = stream.try_clone().map_err(TransportError::Io)?;
-        self.connect_with_io(stream, None, shutdown_stream)
+        self.connect_with_io(stream, None, shutdown_stream, outbound)
     }
 
     pub(crate) fn connect_with_tls_stream(
         &self,
         tls_connection: ClientConnection,
         stream: TcpStream,
+        outbound: Arc<dyn Outbound>,
     ) -> Result<(), TransportError> {
         stream.set_nodelay(true).map_err(TransportError::Io)?;
         configure_stream_for_transport(&stream)?;
         let shutdown_stream = stream.try_clone().map_err(TransportError::Io)?;
-        self.connect_with_io(stream, Some(tls_connection), shutdown_stream)
+        self.connect_with_io(stream, Some(tls_connection), shutdown_stream, outbound)
     }
 
     fn connect_with_io(
@@ -261,6 +216,7 @@ impl TransportClient {
         stream: TcpStream,
         tls_connection: Option<ClientConnection>,
         shutdown_stream: TcpStream,
+        outbound: Arc<dyn Outbound>,
     ) -> Result<(), TransportError> {
         let mut state = self.state.lock().expect("transport state poisoned");
         if matches!(&*state, TransportState::Connected(_)) {
@@ -268,7 +224,8 @@ impl TransportClient {
         }
         let (incoming_tx, incoming_rx) = mpsc::channel();
         let capacity_stream = stream.try_clone().map_err(TransportError::Io)?;
-        let (outgoing, diagnostics) = io_driver::spawn(stream, tls_connection, incoming_tx)?;
+        let diagnostics =
+            io_driver::spawn(stream, tls_connection, incoming_tx, Arc::clone(&outbound))?;
         capacity::spawn_sampler(capacity_stream, Arc::downgrade(&diagnostics));
 
         *self
@@ -278,7 +235,7 @@ impl TransportClient {
 
         *state = TransportState::Connected(Arc::new(ConnectedTransport {
             shutdown_stream: Arc::new(shutdown_stream),
-            outgoing,
+            outbound,
             incoming_rx: Mutex::new(incoming_rx),
             diagnostics,
         }));
@@ -290,83 +247,6 @@ impl TransportClient {
             &*self.state.lock().expect("transport state poisoned"),
             TransportState::Connected(_)
         )
-    }
-
-    pub fn send_payload(&self, payload: Vec<u8>) -> Result<(), TransportError> {
-        validate_payload_size(payload.len())?;
-        self.enqueue_payload(QueuePriority::Normal, payload)
-    }
-
-    /// 数据面请求带上原始长度和编码版本；暂停重协商时队列里的帧要解回 raw。
-    pub fn send_data_payload(
-        &self,
-        payload: Vec<u8>,
-        raw_len: u32,
-        version: u16,
-    ) -> Result<(), TransportError> {
-        validate_payload_size(payload.len())?;
-        let connected = self.connected_state()?;
-        connected
-            .outgoing
-            .enqueue_data(payload, raw_len, version)
-            .map_err(|error| {
-                if matches!(error, TransportError::ConnectionClosed) {
-                    self.mark_disconnected();
-                }
-                error
-            })
-    }
-
-    pub fn set_session_paused(&self, session_id: u64, paused: bool) -> Result<(), TransportError> {
-        self.connected_state()?
-            .outgoing
-            .set_session_paused(session_id, paused);
-        Ok(())
-    }
-
-    pub fn rewrite_session_normal_frames(&self, session_id: u64) -> Result<usize, TransportError> {
-        Ok(self
-            .connected_state()?
-            .outgoing
-            .rewrite_session_normal_frames(session_id))
-    }
-
-    pub fn send_urgent_control(&self, payload: Vec<u8>) -> Result<(), TransportError> {
-        validate_payload_size(payload.len())?;
-        validate_urgent_control_payload(&payload)?;
-        let priority = if is_heartbeat_control_payload(&payload) {
-            QueuePriority::Heartbeat
-        } else {
-            QueuePriority::Urgent
-        };
-        self.enqueue_payload_with_timeout(priority, payload, URGENT_ENQUEUE_TIMEOUT)
-    }
-
-    pub(crate) fn send_urgent_control_and_wait(
-        &self,
-        payload: Vec<u8>,
-        timeout: Duration,
-    ) -> Result<(), TransportError> {
-        validate_payload_size(payload.len())?;
-        validate_urgent_control_payload(&payload)?;
-        let priority = if is_heartbeat_control_payload(&payload) {
-            QueuePriority::Heartbeat
-        } else {
-            QueuePriority::Urgent
-        };
-        let connected = self.connected_state()?;
-        let (completion_tx, completion_rx) = mpsc::channel();
-        let deadline = Instant::now() + timeout;
-        connected
-            .outgoing
-            .enqueue_until(priority, payload, Some(deadline), Some(completion_tx))?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(TransportError::QueueTimeout);
-        }
-        completion_rx
-            .recv_timeout(remaining)
-            .map_err(|_| TransportError::QueueTimeout)
     }
 
     pub fn recv_payload(&self) -> Result<Vec<u8>, TransportError> {
@@ -402,7 +282,7 @@ impl TransportClient {
             }
         };
 
-        connected.outgoing.close();
+        connected.outbound.close();
         match connected.shutdown_stream.shutdown(Shutdown::Both) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
@@ -457,41 +337,6 @@ impl TransportClient {
             Err(TryLockError::Poisoned(error)) => *error.into_inner(),
         }
     }
-
-    fn enqueue_payload(
-        &self,
-        priority: QueuePriority,
-        payload: Vec<u8>,
-    ) -> Result<(), TransportError> {
-        let connected = self.connected_state()?;
-        connected
-            .outgoing
-            .enqueue(priority, payload)
-            .map_err(|error| {
-                if matches!(error, TransportError::ConnectionClosed) {
-                    self.mark_disconnected();
-                }
-                error
-            })
-    }
-
-    fn enqueue_payload_with_timeout(
-        &self,
-        priority: QueuePriority,
-        payload: Vec<u8>,
-        timeout: Duration,
-    ) -> Result<(), TransportError> {
-        let connected = self.connected_state()?;
-        connected
-            .outgoing
-            .enqueue_with_timeout(priority, payload, timeout)
-            .map_err(|error| {
-                if matches!(error, TransportError::ConnectionClosed) {
-                    self.mark_disconnected();
-                }
-                error
-            })
-    }
 }
 
 pub(crate) fn configure_stream_for_transport(stream: &TcpStream) -> Result<(), TransportError> {
@@ -510,7 +355,7 @@ impl ConnectedTransport {
     fn try_diagnostic_snapshot(&self, connected: bool) -> Option<TransportDiagnosticSnapshot> {
         let now = monotonic_micros();
         let mut snapshot = self.diagnostics.snapshot(now, connected);
-        self.outgoing.try_diagnostic_snapshot(&mut snapshot);
+        self.outbound.fill_diagnostics(&mut snapshot);
         Some(snapshot)
     }
 }
@@ -554,47 +399,6 @@ fn decrement_saturating(value: &AtomicU64) {
     let _ = value.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         Some(current.saturating_sub(1))
     });
-}
-
-fn validate_urgent_control_payload(payload: &[u8]) -> Result<(), TransportError> {
-    let header = parse_header(payload).map_err(|error| TransportError::InvalidUrgentPayload {
-        reason: error.to_string(),
-    })?;
-    if is_urgent_control_header(header.op_code, header.flags) {
-        return Ok(());
-    }
-
-    Err(TransportError::InvalidUrgentPayload {
-        reason: format!(
-            "op_code={:?} flags={} is not an urgent control frame",
-            header.op_code, header.flags
-        ),
-    })
-}
-
-fn is_heartbeat_control_payload(payload: &[u8]) -> bool {
-    let Ok(header) = parse_header(payload) else {
-        return false;
-    };
-    matches!(header.op_code, ClientOperationCode::ConnHeartbeat)
-        && (header.flags == 0 || header.flags == FLAG_RESPONSE)
-}
-
-fn is_urgent_control_header(op_code: ClientOperationCode, flags: u8) -> bool {
-    match op_code {
-        ClientOperationCode::AuthStart
-        | ClientOperationCode::AuthFinish
-        | ClientOperationCode::SessionOpen
-        | ClientOperationCode::SessionDescribe
-        | ClientOperationCode::SessionPause
-        | ClientOperationCode::SessionResume
-        | ClientOperationCode::CompactRenegotiate
-        | ClientOperationCode::ConnHeartbeat => flags == 0 || flags == FLAG_RESPONSE,
-        ClientOperationCode::SessionCloseNotice => flags == FLAG_NOTICE,
-        ClientOperationCode::SessionDataChangedNotice
-        | ClientOperationCode::ReadAt
-        | ClientOperationCode::WriteAt => false,
-    }
 }
 
 fn connect_with_timeout(address: &str, timeout: Duration) -> Result<TcpStream, TransportError> {

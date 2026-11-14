@@ -1,4 +1,4 @@
-package session
+package storersession
 
 import (
 	"context"
@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"yumedisk/server/internal/proto"
+	serversession "yumedisk/server/internal/session"
 	filestorage "yumedisk/server/internal/storage/file"
 )
 
@@ -31,7 +33,7 @@ func TestReadAndWriteKeepSessionOpen(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = storage.Close() })
 
-	service := NewService(NewExclusiveManager(), storage, Metadata{
+	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
 		DiskSizeBytes: storage.Size(),
 		ReadOnly:      storage.ReadOnly(),
@@ -83,7 +85,7 @@ func TestWriteContextRunsCommitHookBeforeReturningCancellation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = storage.Close() })
 
-	service := NewService(NewExclusiveManager(), storage, Metadata{
+	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
 		DiskSizeBytes: storage.Size(),
 		ReadOnly:      storage.ReadOnly(),
@@ -99,7 +101,7 @@ func TestWriteContextRunsCommitHookBeforeReturningCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	hookCalled := make(chan struct{})
-	service.SetWriteCommittedHook(func(record Record) {
+	service.SetWriteCommittedHook(func(record serversession.Record) {
 		if record.ID != desc.ID {
 			t.Errorf("commit hook received session %d, want %d", record.ID, desc.ID)
 		}
@@ -146,7 +148,7 @@ func TestCloseMakesSessionUnavailable(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = storage.Close() })
 
-	service := NewService(NewExclusiveManager(), storage, Metadata{
+	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
 		DiskSizeBytes: storage.Size(),
 		ReadOnly:      storage.ReadOnly(),
@@ -158,7 +160,7 @@ func TestCloseMakesSessionUnavailable(t *testing.T) {
 
 	service.Close(desc.ID)
 
-	if _, err := service.Read(desc.ID, 0, 4); err != ErrSessionUnavailable {
+	if _, err := service.Read(desc.ID, 0, 4); err != serversession.ErrSessionUnavailable {
 		t.Fatalf("expected session unavailable after close, got %v", err)
 	}
 	if _, err := service.Open(2); err != nil {
@@ -187,7 +189,7 @@ func TestOpenRejectsWhileSessionIsLive(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = storage.Close() })
 
-	service := NewService(NewExclusiveManager(), storage, Metadata{
+	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
 		DiskSizeBytes: storage.Size(),
 		ReadOnly:      storage.ReadOnly(),
@@ -201,7 +203,7 @@ func TestOpenRejectsWhileSessionIsLive(t *testing.T) {
 	}
 
 	_, err = service.Open(2)
-	if err != ErrSessionOpenRejected {
+	if err != serversession.ErrSessionOpenRejected {
 		t.Fatalf("expected session open rejected, got %v", err)
 	}
 }
@@ -227,7 +229,7 @@ func TestServiceCloseKeepsWriterSlotOccupiedUntilInflightIODrains(t *testing.T) 
 	}
 	t.Cleanup(func() { _ = storage.Close() })
 
-	service := NewService(NewExclusiveManager(), storage, Metadata{
+	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
 		DiskSizeBytes: storage.Size(),
 		ReadOnly:      storage.ReadOnly(),
@@ -240,7 +242,7 @@ func TestServiceCloseKeepsWriterSlotOccupiedUntilInflightIODrains(t *testing.T) 
 		t.Fatalf("resume session: %v", err)
 	}
 
-	record, lease, err := service.Manager().beginIO(desc.ID)
+	record, lease, err := service.Manager().BeginIO(desc.ID)
 	if err != nil {
 		t.Fatalf("begin io: %v", err)
 	}
@@ -257,14 +259,14 @@ func TestServiceCloseKeepsWriterSlotOccupiedUntilInflightIODrains(t *testing.T) 
 	if !closingRecord.Closing {
 		t.Fatal("expected session to be marked closing")
 	}
-	if _, err := service.Open(2); err != ErrSessionOpenRejected {
+	if _, err := service.Open(2); err != serversession.ErrSessionOpenRejected {
 		t.Fatalf("expected open rejected during drain, got %v", err)
 	}
-	if _, err := service.Read(desc.ID, 0, 4); err != ErrSessionUnavailable {
+	if _, err := service.Read(desc.ID, 0, 4); err != serversession.ErrSessionUnavailable {
 		t.Fatalf("expected new io rejected while closing, got %v", err)
 	}
 
-	lease.release()
+	lease.Release()
 
 	if _, ok := service.Manager().Get(desc.ID); ok {
 		t.Fatal("expected session to be removed after drain")
@@ -295,7 +297,7 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerRead(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = storage.Close() })
 
-	service := NewService(NewExclusiveManager(), storage, Metadata{
+	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
 		DiskSizeBytes: storage.Size(),
 		ReadOnly:      storage.ReadOnly(),
@@ -308,11 +310,11 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerRead(t *testing.T) {
 		t.Fatalf("resume session: %v", err)
 	}
 
-	if _, err := service.Read(desc.ID, 0, MaxDataPlaneRawBytes); err != nil {
+	if _, err := service.Read(desc.ID, 0, proto.MaxDataPlaneRawBytes); err != nil {
 		t.Fatalf("read at raw limit: %v", err)
 	}
-	if _, err := service.Read(desc.ID, 0, MaxDataPlaneRawBytes+1); err != ErrIOLimit {
-		t.Fatalf("expected read above raw limit to fail with ErrIOLimit, got %v", err)
+	if _, err := service.Read(desc.ID, 0, proto.MaxDataPlaneRawBytes+1); err != serversession.ErrIOLimit {
+		t.Fatalf("expected read above raw limit to fail with serversession.ErrIOLimit, got %v", err)
 	}
 }
 
@@ -337,7 +339,7 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerWrite(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = storage.Close() })
 
-	service := NewService(NewExclusiveManager(), storage, Metadata{
+	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
 		DiskSizeBytes: storage.Size(),
 		ReadOnly:      storage.ReadOnly(),
@@ -350,10 +352,10 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerWrite(t *testing.T) {
 		t.Fatalf("resume session: %v", err)
 	}
 
-	if err := service.Write(desc.ID, 0, make([]byte, MaxDataPlaneRawBytes)); err != nil {
+	if err := service.Write(desc.ID, 0, make([]byte, proto.MaxDataPlaneRawBytes)); err != nil {
 		t.Fatalf("write at raw limit: %v", err)
 	}
-	if err := service.Write(desc.ID, 0, make([]byte, MaxDataPlaneRawBytes+1)); err != ErrIOLimit {
-		t.Fatalf("expected write above raw limit to fail with ErrIOLimit, got %v", err)
+	if err := service.Write(desc.ID, 0, make([]byte, proto.MaxDataPlaneRawBytes+1)); err != serversession.ErrIOLimit {
+		t.Fatalf("expected write above raw limit to fail with serversession.ErrIOLimit, got %v", err)
 	}
 }

@@ -32,7 +32,6 @@ use network_core::transport::MAX_FRAME_PAYLOAD_BYTES;
 use network_core::transport::read_frame_into;
 use network_core::transport::write_frame;
 
-use super::CACHE_BLOCK_SIZE_BYTES;
 use super::CACHE_QUIESCE_TIMEOUT;
 use super::DiskSessionAtIo;
 use super::InvalidationDispatch;
@@ -187,7 +186,7 @@ fn read_locked_splits_large_requests_by_raw_limit_on_bypass_path() {
 fn write_locked_flushes_cached_block_before_drop() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
     let address = listener.local_addr().expect("local addr should succeed");
-    let block_size = CACHE_BLOCK_SIZE_BYTES as usize;
+    let block_size = NetworkCacheDefaults::default().block_size_bytes as usize;
     let expected_first_block = incompressible_test_data(block_size);
     let expected_first_block_for_server = expected_first_block.clone();
 

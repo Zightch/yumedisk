@@ -1,6 +1,6 @@
 //go:build !windows && !linux
 
-package transport
+package sessionio
 
 import "net"
 

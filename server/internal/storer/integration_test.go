@@ -13,8 +13,8 @@ import (
 
 	"yumedisk/server/internal/auth"
 	"yumedisk/server/internal/config"
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/transport"
 )
 
 func TestWholeRuntimeMinimalClosure(t *testing.T) {
@@ -98,7 +98,7 @@ func TestWholeRuntimeMinimalClosure(t *testing.T) {
 	}
 	requestID++
 
-	if err := transport.WriteFrame(conn, buildNotice(
+	if err := frame.WriteFrame(conn, buildNotice(
 		proto.OpSessionCloseNotice,
 		sessionID,
 		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
@@ -173,7 +173,7 @@ func TestWholeRuntimeCloseNoticeAcceptsNonNormalReason(t *testing.T) {
 	requestID++
 	resumeTestSession(t, conn, sessionID, &requestID)
 
-	if err := transport.WriteFrame(conn, buildNotice(
+	if err := frame.WriteFrame(conn, buildNotice(
 		proto.OpSessionCloseNotice,
 		sessionID,
 		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonProtocolError),
@@ -260,7 +260,7 @@ func TestWholeRuntimeSecondClientOpenIsRejectedButAuthIDStaysValid(t *testing.T)
 	}
 	requestIDTwo++
 
-	if err := transport.WriteFrame(connOne, buildNotice(
+	if err := frame.WriteFrame(connOne, buildNotice(
 		proto.OpSessionCloseNotice,
 		openHeaderOne.SessionID,
 		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
@@ -549,7 +549,7 @@ func TestStorerRuntimeServesDataPlaneWithoutClientAuth(t *testing.T) {
 	if registerBody.AuthVerifier != material.AuthVerifier {
 		t.Fatal("unexpected register auth verifier")
 	}
-	if err := transport.WriteFrame(conn, proto.BuildSuccessResponse(registerHeader, nil)); err != nil {
+	if err := frame.WriteFrame(conn, proto.BuildSuccessResponse(registerHeader, nil)); err != nil {
 		t.Fatalf("write register response: %v", err)
 	}
 
@@ -690,7 +690,7 @@ func resumeTestSession(t *testing.T, conn net.Conn, sessionID uint64, requestID 
 func mustRoundTrip(t *testing.T, conn net.Conn, payload []byte) []byte {
 	t.Helper()
 
-	if err := transport.WriteFrame(conn, payload); err != nil {
+	if err := frame.WriteFrame(conn, payload); err != nil {
 		t.Fatalf("write frame: %v", err)
 	}
 	return mustReadFrame(t, conn)
@@ -699,8 +699,8 @@ func mustRoundTrip(t *testing.T, conn net.Conn, payload []byte) []byte {
 func mustReadFrame(t *testing.T, conn net.Conn) []byte {
 	t.Helper()
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	resp, err := transport.ReadFrameInto(conn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	resp, err := frame.ReadFrameInto(conn, buffer)
 	if err != nil {
 		t.Fatalf("read frame: %v", err)
 	}

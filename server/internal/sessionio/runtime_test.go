@@ -1,4 +1,4 @@
-package transport
+package sessionio
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
 )
 
@@ -328,12 +329,12 @@ func TestReadFrameIntoAndWriteFrame(t *testing.T) {
 
 	var stream bytes.Buffer
 	payload := []byte("hello")
-	if err := WriteFrame(&stream, payload); err != nil {
+	if err := frame.WriteFrame(&stream, payload); err != nil {
 		t.Fatalf("WriteFrame returned error: %v", err)
 	}
 
-	buffer := make([]byte, MaxPayloadSize)
-	got, err := ReadFrameInto(&stream, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	got, err := frame.ReadFrameInto(&stream, buffer)
 	if err != nil {
 		t.Fatalf("ReadFrameInto returned error: %v", err)
 	}
@@ -347,11 +348,11 @@ func TestWriteFrameCompletesShortWrites(t *testing.T) {
 
 	var stream shortWriter
 	stream.max = 1
-	if err := WriteFrame(&stream, []byte("hello")); err != nil {
+	if err := frame.WriteFrame(&stream, []byte("hello")); err != nil {
 		t.Fatalf("WriteFrame returned error: %v", err)
 	}
 
-	got, err := ReadFrameInto(&stream.Buffer, make([]byte, MaxPayloadSize))
+	got, err := frame.ReadFrameInto(&stream.Buffer, make([]byte, frame.MaxPayloadSize))
 	if err != nil {
 		t.Fatalf("ReadFrameInto returned error: %v", err)
 	}
@@ -364,13 +365,13 @@ func TestReadFrameIntoRejectsSmallBuffer(t *testing.T) {
 	t.Parallel()
 
 	var stream bytes.Buffer
-	if err := WriteFrame(&stream, []byte("hello")); err != nil {
+	if err := frame.WriteFrame(&stream, []byte("hello")); err != nil {
 		t.Fatalf("WriteFrame returned error: %v", err)
 	}
 
-	_, err := ReadFrameInto(&stream, make([]byte, 4))
-	if !errors.Is(err, ErrBufferTooSmall) {
-		t.Fatalf("expected ErrBufferTooSmall, got %v", err)
+	_, err := frame.ReadFrameInto(&stream, make([]byte, 4))
+	if !errors.Is(err, frame.ErrBufferTooSmall) {
+		t.Fatalf("expected frame.ErrBufferTooSmall, got %v", err)
 	}
 }
 
@@ -393,20 +394,20 @@ func TestRuntimeRunsAcceptedConnectionLoop(t *testing.T) {
 		done <- runtime.Run()
 	}()
 
-	if err := WriteFrame(clientConn, []byte("req-1")); err != nil {
+	if err := frame.WriteFrame(clientConn, []byte("req-1")); err != nil {
 		t.Fatalf("write request 1: %v", err)
 	}
-	buffer := make([]byte, MaxPayloadSize)
-	resp1, err := ReadFrameInto(clientConn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	resp1, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read response 1: %v", err)
 	}
 	resp1Copy := append([]byte(nil), resp1...)
 
-	if err := WriteFrame(clientConn, []byte("req-2")); err != nil {
+	if err := frame.WriteFrame(clientConn, []byte("req-2")); err != nil {
 		t.Fatalf("write request 2: %v", err)
 	}
-	resp2, err := ReadFrameInto(clientConn, buffer)
+	resp2, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read response 2: %v", err)
 	}
@@ -914,7 +915,7 @@ func TestRuntimeReadsHeartbeatAfterFullTCPDataAdmission(t *testing.T) {
 	go func() { done <- runtime.Run() }()
 
 	for index := byte(0); index < dataPipelineCapacity; index++ {
-		if err := WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, 7, []byte{index})); err != nil {
+		if err := frame.WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, 7, []byte{index})); err != nil {
 			t.Fatalf("write data frame %d: %v", index, err)
 		}
 	}
@@ -924,7 +925,7 @@ func TestRuntimeReadsHeartbeatAfterFullTCPDataAdmission(t *testing.T) {
 		t.Fatal("data handler did not start")
 	}
 
-	if err := WriteFrame(clientConn, buildPayload(proto.OpConnHeartbeat, 0, 0, nil)); err != nil {
+	if err := frame.WriteFrame(clientConn, buildPayload(proto.OpConnHeartbeat, 0, 0, nil)); err != nil {
 		t.Fatalf("write heartbeat: %v", err)
 	}
 	select {
@@ -937,9 +938,9 @@ func TestRuntimeReadsHeartbeatAfterFullTCPDataAdmission(t *testing.T) {
 	}
 
 	handler.release()
-	buffer := make([]byte, MaxPayloadSize)
+	buffer := make([]byte, frame.MaxPayloadSize)
 	for index := 0; index < dataPipelineCapacity+1; index++ {
-		if _, err := ReadFrameInto(clientConn, buffer); err != nil {
+		if _, err := frame.ReadFrameInto(clientConn, buffer); err != nil {
 			t.Fatalf("read response %d: %v", index, err)
 		}
 	}
@@ -1206,7 +1207,7 @@ func TestRuntimeKeepsHeartbeatAliveAtThreeMbps(t *testing.T) {
 		writeStarted:   make(chan struct{}),
 	}
 	handler := &bandwidthHandler{
-		dataResponse:  bytes.Repeat([]byte{0xA5}, MaxPayloadSize-proto.HeaderSize),
+		dataResponse:  bytes.Repeat([]byte{0xA5}, frame.MaxPayloadSize-proto.HeaderSize),
 		heartbeatSeen: make(chan struct{}),
 	}
 	runtime := NewRuntime(limitedConn, handler)
@@ -1216,12 +1217,12 @@ func TestRuntimeKeepsHeartbeatAliveAtThreeMbps(t *testing.T) {
 	const dataRequestCount = 6
 	const heartbeatRequestCount = 3
 	for index := 0; index < dataRequestCount; index++ {
-		if err := WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, uint64(index+1), nil)); err != nil {
+		if err := frame.WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, uint64(index+1), nil)); err != nil {
 			t.Fatalf("write data request %d: %v", index, err)
 		}
 		if (index+1)%2 == 0 {
 			requestID := uint64(dataRequestCount + (index / 2) + 1)
-			if err := WriteFrame(clientConn, buildPayload(proto.OpConnHeartbeat, 0, 0, nil)); err != nil {
+			if err := frame.WriteFrame(clientConn, buildPayload(proto.OpConnHeartbeat, 0, 0, nil)); err != nil {
 				t.Fatalf("write heartbeat request %d: %v", requestID, err)
 			}
 		}
@@ -1238,11 +1239,11 @@ func TestRuntimeKeepsHeartbeatAliveAtThreeMbps(t *testing.T) {
 		t.Fatal("heartbeat handler was starved at 3Mbps")
 	}
 
-	buffer := make([]byte, MaxPayloadSize)
+	buffer := make([]byte, frame.MaxPayloadSize)
 	dataResponses := 0
 	heartbeatResponses := 0
 	for index := 0; index < dataRequestCount+heartbeatRequestCount; index++ {
-		response, err := ReadFrameInto(clientConn, buffer)
+		response, err := frame.ReadFrameInto(clientConn, buffer)
 		if err != nil {
 			t.Fatalf("read sustained response %d: %v", index, err)
 		}
@@ -1253,7 +1254,7 @@ func TestRuntimeKeepsHeartbeatAliveAtThreeMbps(t *testing.T) {
 		switch header.OpCode {
 		case proto.OpReadAt:
 			dataResponses++
-			if len(response) != MaxPayloadSize {
+			if len(response) != frame.MaxPayloadSize {
 				t.Fatalf("unexpected large response size: %d", len(response))
 			}
 		case proto.OpConnHeartbeat:
@@ -1463,8 +1464,8 @@ func (c *scriptedConn) releaseFirstFrame() {
 func (c *scriptedConn) readWrittenPayload(t *testing.T) []byte {
 	t.Helper()
 	select {
-	case frame := <-c.writtenFrames:
-		payload, err := ReadFrameInto(bytes.NewReader(frame), make([]byte, MaxPayloadSize))
+	case written := <-c.writtenFrames:
+		payload, err := frame.ReadFrameInto(bytes.NewReader(written), make([]byte, frame.MaxPayloadSize))
 		if err != nil {
 			t.Fatalf("decode written frame: %v", err)
 		}
@@ -1476,11 +1477,11 @@ func (c *scriptedConn) readWrittenPayload(t *testing.T) []byte {
 }
 
 func takeFrame(payload []byte) []byte {
-	var frame bytes.Buffer
-	if err := WriteFrame(&frame, payload); err != nil {
+	var buffer bytes.Buffer
+	if err := frame.WriteFrame(&buffer, payload); err != nil {
 		panic(err)
 	}
-	return frame.Bytes()
+	return buffer.Bytes()
 }
 
 type shortWriter struct {

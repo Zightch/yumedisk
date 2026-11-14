@@ -1,18 +1,15 @@
 //! Transport client tests.
 
 use super::MAX_FRAME_PAYLOAD_BYTES;
-use super::OUTBOUND_QUEUE_CAPACITY;
-use super::QueuePriority;
+use super::Outbound;
+use super::OutboundFrame;
 use super::TransportClient;
 use super::TransportDiagnosticSnapshot;
 use super::TransportEndpoint;
 use super::TransportError;
-use super::URGENT_QUEUE_CAPACITY;
-use super::WriterQueues;
 use super::configure_stream_for_transport;
 use super::monotonic_micros;
 use super::read_frame_into;
-use super::validate_urgent_control_payload;
 use super::write_frame;
 use crate::network::ClientOperationCode;
 use crate::network::FLAG_NOTICE;
@@ -21,6 +18,7 @@ use crate::network::HEADER_SIZE;
 use crate::network::PROTOCOL_VERSION;
 use crate::network::ProtocolHeader;
 use crate::network::ProtocolStatusCode;
+use mio::Waker;
 use rustls::ClientConfig;
 use rustls::ClientConnection;
 use rustls::RootCertStore;
@@ -31,10 +29,14 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::pki_types::ServerName;
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -89,6 +91,62 @@ fn decode_hex(value: &str) -> Vec<u8> {
         .collect()
 }
 
+#[derive(Default)]
+struct TestOutbound {
+    queue: Mutex<VecDeque<OutboundFrame>>,
+    closed: AtomicBool,
+    waker: Mutex<Option<Arc<Waker>>>,
+}
+
+impl TestOutbound {
+    fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
+        let mut queue = self.queue.lock().expect("test outbound poisoned");
+        if queue.len() >= 64 {
+            return Err(TransportError::QueueTimeout);
+        }
+        queue.push_back(OutboundFrame {
+            payload,
+            enqueued_micros: monotonic_micros(),
+            priority: 3,
+            completion: None,
+        });
+        if let Some(waker) = self.waker.lock().expect("test waker poisoned").as_ref() {
+            let _ = waker.wake();
+        }
+        Ok(())
+    }
+
+    fn depth(&self) -> usize {
+        self.queue.lock().expect("test outbound poisoned").len()
+    }
+}
+
+impl Outbound for TestOutbound {
+    fn try_next(&self) -> Option<OutboundFrame> {
+        self.queue
+            .lock()
+            .expect("test outbound poisoned")
+            .pop_front()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    fn attach_waker(&self, waker: Arc<Waker>) {
+        *self.waker.lock().expect("test waker poisoned") = Some(waker);
+    }
+
+    fn fill_diagnostics(&self, snapshot: &mut TransportDiagnosticSnapshot) {
+        snapshot.queue_available = true;
+        snapshot.normal_queue_depth = self.depth() as u32;
+    }
+}
+
 fn test_tls_configs() -> (ClientConfig, ServerConfig) {
     let certificate = CertificateDer::from(decode_hex(TEST_CERT_DER_HEX));
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_hex(TEST_KEY_DER_HEX)));
@@ -140,141 +198,6 @@ fn read_frame_into_rejects_small_buffer() {
 }
 
 #[test]
-fn writer_queues_keep_normal_payloads_fifo() {
-    let queues = WriterQueues::new_for_test();
-    queues
-        .enqueue(QueuePriority::Normal, b"first".to_vec())
-        .expect("enqueue first");
-    queues
-        .enqueue(QueuePriority::Normal, b"second".to_vec())
-        .expect("enqueue second");
-
-    assert_eq!(queues.recv_next().expect("first payload"), b"first");
-    assert_eq!(queues.recv_next().expect("second payload"), b"second");
-}
-
-#[test]
-fn writer_queue_diagnostic_snapshot_reports_each_lane_and_contention() {
-    let queues = WriterQueues::new_for_test();
-    queues
-        .enqueue(
-            QueuePriority::Heartbeat,
-            build_payload(ClientOperationCode::ConnHeartbeat, 0),
-        )
-        .expect("enqueue heartbeat");
-    queues
-        .enqueue(
-            QueuePriority::Urgent,
-            build_payload(ClientOperationCode::SessionOpen, 0),
-        )
-        .expect("enqueue urgent");
-    queues
-        .enqueue(QueuePriority::Normal, b"normal".to_vec())
-        .expect("enqueue normal");
-
-    let mut snapshot = TransportDiagnosticSnapshot {
-        captured_micros: monotonic_micros(),
-        ..TransportDiagnosticSnapshot::default()
-    };
-    queues.try_diagnostic_snapshot(&mut snapshot);
-    assert!(snapshot.queue_available);
-    assert_eq!(snapshot.heartbeat_queue_depth, 1);
-    assert_eq!(snapshot.urgent_queue_depth, 1);
-    assert_eq!(snapshot.normal_queue_depth, 1);
-
-    let state_guard = queues
-        .state
-        .lock()
-        .expect("writer queue should not be poisoned");
-    let mut contended = TransportDiagnosticSnapshot::default();
-    queues.try_diagnostic_snapshot(&mut contended);
-    assert!(!contended.queue_available);
-    drop(state_guard);
-}
-
-#[test]
-fn writer_queues_prioritize_urgent_after_current_frame() {
-    let queues = WriterQueues::new_for_test();
-    queues
-        .enqueue(QueuePriority::Normal, b"normal-one".to_vec())
-        .expect("enqueue first normal");
-
-    assert_eq!(queues.recv_next().expect("current frame"), b"normal-one");
-
-    queues
-        .enqueue(QueuePriority::Normal, b"normal-two".to_vec())
-        .expect("enqueue second normal");
-    queues
-        .enqueue(
-            QueuePriority::Urgent,
-            build_payload(ClientOperationCode::ConnHeartbeat, 0),
-        )
-        .expect("enqueue urgent control");
-
-    let urgent = queues.recv_next().expect("urgent payload");
-    let urgent_header =
-        crate::network::parse_request_header(&urgent).expect("parse urgent control");
-    assert_eq!(urgent_header.op_code, ClientOperationCode::ConnHeartbeat);
-    assert_eq!(queues.recv_next().expect("remaining normal"), b"normal-two");
-}
-
-#[test]
-fn writer_queues_bound_urgent_enqueue_when_full() {
-    let queues = WriterQueues::new_for_test();
-    let urgent_payload = build_payload(ClientOperationCode::ConnHeartbeat, 0);
-    for _ in 0..URGENT_QUEUE_CAPACITY {
-        queues
-            .enqueue(QueuePriority::Urgent, urgent_payload.clone())
-            .expect("urgent queue should accept capacity");
-    }
-
-    let started = Instant::now();
-    let error = queues
-        .enqueue_with_timeout(
-            QueuePriority::Urgent,
-            urgent_payload,
-            Duration::from_millis(10),
-        )
-        .expect_err("full urgent queue should time out");
-
-    assert!(matches!(error, TransportError::QueueTimeout));
-    assert!(started.elapsed() < Duration::from_secs(1));
-}
-
-#[test]
-fn validate_urgent_control_payload_accepts_only_configured_control_frames() {
-    let allowed = [
-        build_payload(ClientOperationCode::AuthStart, 0),
-        build_payload(ClientOperationCode::AuthStart, FLAG_RESPONSE),
-        build_payload(ClientOperationCode::AuthFinish, 0),
-        build_payload(ClientOperationCode::AuthFinish, FLAG_RESPONSE),
-        build_payload(ClientOperationCode::SessionOpen, 0),
-        build_payload(ClientOperationCode::SessionOpen, FLAG_RESPONSE),
-        build_payload(ClientOperationCode::SessionDescribe, 0),
-        build_payload(ClientOperationCode::SessionDescribe, FLAG_RESPONSE),
-        build_payload(ClientOperationCode::ConnHeartbeat, 0),
-        build_payload(ClientOperationCode::ConnHeartbeat, FLAG_RESPONSE),
-        build_payload(ClientOperationCode::SessionCloseNotice, FLAG_NOTICE),
-    ];
-    for payload in allowed {
-        validate_urgent_control_payload(&payload).expect("control payload should pass gate");
-    }
-
-    let disallowed = [
-        build_payload(ClientOperationCode::ReadAt, 0),
-        build_payload(ClientOperationCode::WriteAt, 0),
-        build_payload(ClientOperationCode::SessionDataChangedNotice, FLAG_NOTICE),
-        build_payload(ClientOperationCode::SessionCloseNotice, FLAG_RESPONSE),
-    ];
-    for payload in disallowed {
-        match validate_urgent_control_payload(&payload) {
-            Err(TransportError::InvalidUrgentPayload { .. }) => {}
-            other => panic!("unexpected urgent gate result: {:?}", other),
-        }
-    }
-}
-
-#[test]
 fn transport_client_runs_framed_send_and_receive_loops() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
     let address = listener.local_addr().expect("local_addr should succeed");
@@ -298,23 +221,26 @@ fn transport_client_runs_framed_send_and_receive_loops() {
     });
 
     let transport = TransportClient::new(TransportEndpoint::new(address.to_string()));
-    transport.connect().expect("connect should succeed");
+    let outbound = Arc::new(TestOutbound::default());
+    transport
+        .connect(Arc::clone(&outbound) as Arc<dyn Outbound>)
+        .expect("connect should succeed");
 
     let ready = transport
         .recv_payload()
         .expect("client should receive ready");
     assert_eq!(ready, b"server-ready");
 
-    transport
-        .send_payload(b"client-one".to_vec())
+    outbound
+        .send(b"client-one".to_vec())
         .expect("client first send should succeed");
     let ack_one = transport
         .recv_payload()
         .expect("client should receive ack-one");
     assert_eq!(ack_one, b"ack-one");
 
-    transport
-        .send_payload(b"client-two".to_vec())
+    outbound
+        .send(b"client-two".to_vec())
         .expect("client second send should succeed");
     let ack_two = transport
         .recv_payload()
@@ -340,7 +266,10 @@ fn transport_client_serializes_concurrent_recv_payload_consumers() {
     let transport = Arc::new(TransportClient::new(TransportEndpoint::new(
         address.to_string(),
     )));
-    transport.connect().expect("connect should succeed");
+    let outbound = Arc::new(TestOutbound::default());
+    transport
+        .connect(Arc::clone(&outbound) as Arc<dyn Outbound>)
+        .expect("connect should succeed");
 
     let first_transport = Arc::clone(&transport);
     let first = thread::spawn(move || first_transport.recv_payload());
@@ -382,11 +311,14 @@ fn transport_client_wakes_idle_readiness_driver_for_outbound_frame() {
     });
 
     let transport = TransportClient::new(TransportEndpoint::new(address.to_string()));
-    transport.connect().expect("connect should succeed");
+    let outbound = Arc::new(TestOutbound::default());
+    transport
+        .connect(Arc::clone(&outbound) as Arc<dyn Outbound>)
+        .expect("connect should succeed");
     thread::sleep(Duration::from_millis(50));
     let started = Instant::now();
-    transport
-        .send_payload(b"late-outbound".to_vec())
+    outbound
+        .send(b"late-outbound".to_vec())
         .expect("late frame should enqueue");
     let response = transport.recv_payload().expect("late ack should arrive");
     assert_eq!(response, b"late-ack");
@@ -415,13 +347,16 @@ fn transport_client_reads_while_normal_output_is_backpressured() {
     let transport = Arc::new(TransportClient::new(TransportEndpoint::new(
         address.to_string(),
     )));
-    transport.connect().expect("connect should succeed");
+    let outbound = Arc::new(TestOutbound::default());
+    transport
+        .connect(Arc::clone(&outbound) as Arc<dyn Outbound>)
+        .expect("connect should succeed");
 
-    let producer_transport = Arc::clone(&transport);
+    let producer_outbound = Arc::clone(&outbound);
     let producer = thread::spawn(move || {
         let payload = vec![0x5a; MAX_FRAME_PAYLOAD_BYTES];
         loop {
-            if producer_transport.send_payload(payload.clone()).is_err() {
+            if producer_outbound.send(payload.clone()).is_err() {
                 return;
             }
         }
@@ -429,17 +364,8 @@ fn transport_client_reads_while_normal_output_is_backpressured() {
 
     let queue_deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let connected = transport
-            .connected_state()
-            .expect("transport should stay connected");
-        let normal_len = connected
-            .outgoing
-            .state
-            .lock()
-            .expect("writer queue poisoned")
-            .normal
-            .len();
-        if normal_len == OUTBOUND_QUEUE_CAPACITY {
+        let normal_len = outbound.depth();
+        if normal_len == 64 {
             break;
         }
         if Instant::now() >= queue_deadline {
@@ -520,16 +446,21 @@ fn transport_client_runs_idle_readiness_driver_over_tls() {
     }
 
     let transport = TransportClient::new(TransportEndpoint::new(address.to_string()));
+    let outbound = Arc::new(TestOutbound::default());
     transport
-        .connect_with_tls_stream(tls_connection, stream)
+        .connect_with_tls_stream(
+            tls_connection,
+            stream,
+            Arc::clone(&outbound) as Arc<dyn Outbound>,
+        )
         .expect("attach TLS stream");
     thread::sleep(Duration::from_millis(50));
     let started = Instant::now();
-    transport
-        .send_payload(b"late-tls-one".to_vec())
+    outbound
+        .send(b"late-tls-one".to_vec())
         .expect("first late TLS frame should enqueue");
-    transport
-        .send_payload(b"late-tls-two".to_vec())
+    outbound
+        .send(b"late-tls-two".to_vec())
         .expect("second late TLS frame should enqueue");
     let response = transport
         .recv_payload()
@@ -585,8 +516,9 @@ fn transport_client_can_attach_a_preconnected_stream() {
 
     let transport = TransportClient::new(TransportEndpoint::new(address.to_string()));
     let stream = transport.open_stream().expect("open_stream should succeed");
+    let outbound = Arc::new(TestOutbound::default());
     transport
-        .connect_with_stream(stream)
+        .connect_with_stream(stream, Arc::clone(&outbound) as Arc<dyn Outbound>)
         .expect("connect_with_stream should succeed");
 
     let payload = transport

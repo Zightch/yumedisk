@@ -43,6 +43,6 @@ func (m *exclusiveManager) CloseConnection(connectionID uint64) {
 	m.state.CloseConnection(connectionID)
 }
 
-func (m *exclusiveManager) beginIO(sessionID uint64) (Record, *ioLease, error) {
-	return m.state.beginIO(sessionID)
+func (m *exclusiveManager) BeginIO(sessionID uint64) (Record, *IOLease, error) {
+	return m.state.BeginIO(sessionID)
 }

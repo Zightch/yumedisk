@@ -13,43 +13,10 @@ use network_core::client::DiskSession;
 use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
 
-const CACHE_BLOCK_SIZE_BYTES: u32 = 32 * 1024;
-const CACHE_FIFO_CAPACITY_BLOCKS: usize = 1536;
-const CACHE_LRU_CAPACITY_BLOCKS: usize = 768;
-const CACHE_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(50);
-const CACHE_TEMP_SLOTS: usize = 384;
-const CACHE_TEMP_IO_PARALLELISM: usize = 64;
-const CACHE_PRE_WRITE_SLOTS: usize = 768;
-const CACHE_PRE_WRITE_TTL: Duration = Duration::from_secs(3);
-const CACHE_QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
-const CACHE_TEMP_ROOT_NAME: &str = "yumedisk-network-media";
+pub use cache::NetworkCacheDefaults;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NetworkCacheDefaults {
-    pub fifo_capacity_blocks: usize,
-    pub lru_capacity_blocks: usize,
-    pub block_size_bytes: u32,
-    pub dirty_scan_interval: Duration,
-    pub temp_io_parallelism: usize,
-    pub temp_slots: usize,
-    pub pre_write_slots: usize,
-    pub pre_write_ttl: Duration,
-}
-
-impl Default for NetworkCacheDefaults {
-    fn default() -> Self {
-        Self {
-            fifo_capacity_blocks: CACHE_FIFO_CAPACITY_BLOCKS,
-            lru_capacity_blocks: CACHE_LRU_CAPACITY_BLOCKS,
-            block_size_bytes: CACHE_BLOCK_SIZE_BYTES,
-            dirty_scan_interval: CACHE_DIRTY_SCAN_INTERVAL,
-            temp_io_parallelism: CACHE_TEMP_IO_PARALLELISM,
-            temp_slots: CACHE_TEMP_SLOTS,
-            pre_write_slots: CACHE_PRE_WRITE_SLOTS,
-            pre_write_ttl: CACHE_PRE_WRITE_TTL,
-        }
-    }
-}
+use cache::NETWORK_QUIESCE_TIMEOUT as CACHE_QUIESCE_TIMEOUT;
+use cache::NETWORK_TEMP_ROOT_NAME as CACHE_TEMP_ROOT_NAME;
 
 pub struct NetworkMedia {
     disk_id: String,

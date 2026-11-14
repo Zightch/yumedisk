@@ -5,6 +5,7 @@ import (
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
 	gatewaylink "yumedisk/server/internal/storer/gateway/link"
+	storersession "yumedisk/server/internal/storer/session"
 )
 
 type ExportID string
@@ -19,7 +20,7 @@ type Export struct {
 	material auth.Material
 	storage  *sharedStorage
 	metadata session.Metadata
-	sessions *session.Service
+	sessions *storersession.Service
 }
 
 func newRWExport(material auth.Material, storage *sharedStorage, backendID [16]byte) *Export {
@@ -34,7 +35,7 @@ func newRWExport(material auth.Material, storage *sharedStorage, backendID [16]b
 		material: material,
 		storage:  storage,
 		metadata: metadata,
-		sessions: session.NewService(session.NewExclusiveManager(), storage.backend, metadata),
+		sessions: storersession.NewService(session.NewExclusiveManager(), storage.backend, metadata),
 	}
 }
 
@@ -50,7 +51,7 @@ func newROExport(material auth.Material, storage *sharedStorage, backendID [16]b
 		material: material,
 		storage:  storage,
 		metadata: metadata,
-		sessions: session.NewService(session.NewSharedManager(), storage.backend, metadata),
+		sessions: storersession.NewService(session.NewSharedManager(), storage.backend, metadata),
 	}
 }
 
@@ -70,7 +71,7 @@ func (e *Export) Metadata() session.Metadata {
 	return e.metadata
 }
 
-func (e *Export) SessionService() *session.Service {
+func (e *Export) SessionService() *storersession.Service {
 	return e.sessions
 }
 

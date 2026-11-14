@@ -99,7 +99,7 @@ func (o *Opener) HandleDescribe(state ConnectionState, header proto.Header, body
 	return o.handleProxyRoundTrip(header, body, record), nil
 }
 
-func (o *Opener) HandleDescribeContext(ctx context.Context, state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
+func (o *Opener) HandleDescribeContext(ctx context.Context, state ConnectionState, header proto.Header, body []byte, gbps float64) ([]byte, error) {
 	if header.SessionID == 0 {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
@@ -107,7 +107,7 @@ func (o *Opener) HandleDescribeContext(ctx context.Context, state ConnectionStat
 	if !ok {
 		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
 	}
-	return o.handleProxyRoundTripContext(ctx, header, body, record)
+	return o.handleProxyRoundTripContext(ctx, header, body, record, gbps)
 }
 
 func (o *Opener) HandleConnHeartbeat(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
@@ -189,7 +189,7 @@ func (o *Opener) HandleRead(state ConnectionState, header proto.Header, body []b
 	return o.handleProxyRoundTrip(header, body, record), nil
 }
 
-func (o *Opener) HandleReadContext(ctx context.Context, state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
+func (o *Opener) HandleReadContext(ctx context.Context, state ConnectionState, header proto.Header, body []byte, gbps float64) ([]byte, error) {
 	if header.SessionID == 0 {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
@@ -197,7 +197,7 @@ func (o *Opener) HandleReadContext(ctx context.Context, state ConnectionState, h
 	if !ok {
 		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
 	}
-	return o.handleProxyRoundTripContext(ctx, header, body, record)
+	return o.handleProxyRoundTripContext(ctx, header, body, record, gbps)
 }
 
 func (o *Opener) HandleWrite(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
@@ -212,7 +212,7 @@ func (o *Opener) HandleWrite(state ConnectionState, header proto.Header, body []
 	return o.handleProxyRoundTrip(header, body, record), nil
 }
 
-func (o *Opener) HandleWriteContext(ctx context.Context, state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
+func (o *Opener) HandleWriteContext(ctx context.Context, state ConnectionState, header proto.Header, body []byte, gbps float64) ([]byte, error) {
 	if header.SessionID == 0 {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
@@ -220,7 +220,7 @@ func (o *Opener) HandleWriteContext(ctx context.Context, state ConnectionState, 
 	if !ok {
 		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
 	}
-	return o.handleProxyRoundTripContext(ctx, header, body, record)
+	return o.handleProxyRoundTripContext(ctx, header, body, record, gbps)
 }
 
 func (o *Opener) CloseConnection(connectionID uint64) {
@@ -268,7 +268,7 @@ func (o *Opener) handleProxyRoundTrip(header proto.Header, body []byte, record R
 	return proto.BuildResponseWithSessionID(header, status, header.SessionID, responseBody)
 }
 
-func (o *Opener) handleProxyRoundTripContext(ctx context.Context, header proto.Header, body []byte, record Record) ([]byte, error) {
+func (o *Opener) handleProxyRoundTripContext(ctx context.Context, header proto.Header, body []byte, record Record, gbps float64) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -276,7 +276,7 @@ func (o *Opener) handleProxyRoundTripContext(ctx context.Context, header proto.H
 	var responseBody []byte
 	var err error
 	if proxy, ok := o.sessions.(ContextRouteSessionProxy); ok {
-		status, responseBody, err = proxy.RoundTripContext(ctx, record.RouteConnectionID, record.UpstreamSessionID, header.OpCode, body)
+		status, responseBody, err = proxy.RoundTripContext(ctx, record.RouteConnectionID, record.UpstreamSessionID, header.OpCode, body, gbps)
 	} else {
 		status, responseBody, err = o.sessions.RoundTrip(record.RouteConnectionID, record.UpstreamSessionID, header.OpCode, body)
 	}

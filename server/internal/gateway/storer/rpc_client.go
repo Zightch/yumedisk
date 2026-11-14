@@ -9,15 +9,15 @@ import (
 	"time"
 
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/transport"
+	"yumedisk/server/internal/sessionio"
 )
 
 type connection struct {
 	id   uint64
 	conn net.Conn
 
-	writer     *transport.PriorityWriter
-	noticeGate *transport.NoticeGate
+	writer     *sessionio.PriorityWriter
+	noticeGate *sessionio.NoticeGate
 
 	nextRequestID atomic.Uint64
 	registered    atomic.Bool
@@ -38,8 +38,8 @@ func newConnectionWithWriteTimeout(id uint64, conn net.Conn, writeTimeout time.D
 	connection := &connection{
 		id:            id,
 		conn:          conn,
-		writer:        transport.NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
-		noticeGate:    transport.NewNoticeGate(),
+		writer:        sessionio.NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
+		noticeGate:    sessionio.NewNoticeGate(),
 		pending:       make(map[uint64]chan []byte),
 		heartbeatStop: make(chan struct{}),
 	}
@@ -65,7 +65,7 @@ func (c *connection) sendUrgentControl(payload []byte) error {
 }
 
 func (c *connection) sendNotice(sessionID uint64, opCode uint8, body []byte) error {
-	key := transport.NoticeKey{ConnectionID: c.id, SessionID: sessionID}
+	key := sessionio.NoticeKey{ConnectionID: c.id, SessionID: sessionID}
 	switch opCode {
 	case proto.OpSessionDataChangedNotice:
 		payload := proto.BuildNotice(opCode, sessionID, body)
@@ -113,7 +113,7 @@ func (c *connection) roundTripWithPriorityContext(ctx context.Context, payload [
 		return nil, err
 	}
 	if urgent {
-		if err := transport.ValidateUrgentControlPayload(payload); err != nil {
+		if err := sessionio.ValidateUrgentControlPayload(payload); err != nil {
 			return nil, err
 		}
 	}

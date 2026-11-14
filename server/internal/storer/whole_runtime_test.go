@@ -8,8 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/transport"
+	"yumedisk/server/internal/sessionio"
 )
 
 func TestWholeNoticeQueueDoesNotStarveHeartbeat(t *testing.T) {
@@ -22,10 +23,10 @@ func TestWholeNoticeQueueDoesNotStarveHeartbeat(t *testing.T) {
 		dataStarted:   make(chan struct{}),
 		heartbeatSeen: make(chan struct{}),
 	}
-	runtime := transport.NewRuntime(server, handler)
+	runtime := sessionio.NewRuntime(server, handler)
 	whole := &WholeRuntime{
 		clientConns: make(map[uint64]*wholeClientConnection),
-		noticeGate:  transport.NewNoticeGate(),
+		noticeGate:  sessionio.NewNoticeGate(),
 	}
 	whole.clientConns[41] = &wholeClientConnection{runtime: runtime}
 
@@ -38,7 +39,7 @@ func TestWholeNoticeQueueDoesNotStarveHeartbeat(t *testing.T) {
 		<-done
 	}()
 
-	if err := transport.WriteFrame(clientConn, wholeNoticeTestPayload(proto.OpReadAt, 1, 7)); err != nil {
+	if err := frame.WriteFrame(clientConn, wholeNoticeTestPayload(proto.OpReadAt, 1, 7)); err != nil {
 		t.Fatalf("write data request: %v", err)
 	}
 	select {
@@ -63,7 +64,7 @@ func TestWholeNoticeQueueDoesNotStarveHeartbeat(t *testing.T) {
 		t.Fatal("whole data-changed notice waited for physical writer")
 	}
 
-	if err := transport.WriteFrame(clientConn, wholeNoticeTestPayload(proto.OpConnHeartbeat, 2, 0)); err != nil {
+	if err := frame.WriteFrame(clientConn, wholeNoticeTestPayload(proto.OpConnHeartbeat, 2, 0)); err != nil {
 		t.Fatalf("write heartbeat request: %v", err)
 	}
 	select {
@@ -72,8 +73,8 @@ func TestWholeNoticeQueueDoesNotStarveHeartbeat(t *testing.T) {
 		t.Fatal("heartbeat handler was starved by whole notice forwarding")
 	}
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	dataResponse, err := transport.ReadFrameInto(clientConn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	dataResponse, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read data response: %v", err)
 	}
@@ -81,7 +82,7 @@ func TestWholeNoticeQueueDoesNotStarveHeartbeat(t *testing.T) {
 	if err != nil || dataHeader.OpCode != proto.OpReadAt {
 		t.Fatalf("unexpected data response: header=%+v err=%v", dataHeader, err)
 	}
-	heartbeatResponse, err := transport.ReadFrameInto(clientConn, buffer)
+	heartbeatResponse, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read heartbeat response: %v", err)
 	}
@@ -89,7 +90,7 @@ func TestWholeNoticeQueueDoesNotStarveHeartbeat(t *testing.T) {
 	if err != nil || heartbeatHeader.OpCode != proto.OpConnHeartbeat || heartbeatHeader.Flags != proto.FlagResponse {
 		t.Fatalf("unexpected heartbeat response: header=%+v err=%v", heartbeatHeader, err)
 	}
-	notice, err := transport.ReadFrameInto(clientConn, buffer)
+	notice, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read data-changed notice: %v", err)
 	}
@@ -103,10 +104,10 @@ func TestWholeNoticeGateDoesNotSendDataChangedAfterClose(t *testing.T) {
 	t.Parallel()
 
 	serverConn, clientConn := net.Pipe()
-	runtime := transport.NewRuntime(serverConn, &wholeNoticeTestHandler{})
+	runtime := sessionio.NewRuntime(serverConn, &wholeNoticeTestHandler{})
 	whole := &WholeRuntime{
 		clientConns: make(map[uint64]*wholeClientConnection),
-		noticeGate:  transport.NewNoticeGate(),
+		noticeGate:  sessionio.NewNoticeGate(),
 	}
 	whole.clientConns[41] = &wholeClientConnection{runtime: runtime}
 	defer func() {
@@ -123,8 +124,8 @@ func TestWholeNoticeGateDoesNotSendDataChangedAfterClose(t *testing.T) {
 	)
 	whole.NotifySessionDataChanged(7, 41)
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	first, err := transport.ReadFrameInto(clientConn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	first, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read close notice: %v", err)
 	}
@@ -134,7 +135,7 @@ func TestWholeNoticeGateDoesNotSendDataChangedAfterClose(t *testing.T) {
 	}
 
 	_ = clientConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-	if _, err := transport.ReadFrameInto(clientConn, buffer); err == nil {
+	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
 		t.Fatal("stale data-changed notice was sent after close")
 	}
 }
@@ -154,7 +155,7 @@ func (h *wholeNoticeTestHandler) HandlePayload(payload []byte) ([]byte, error) {
 	switch header.OpCode {
 	case proto.OpReadAt:
 		h.dataOnce.Do(func() { close(h.dataStarted) })
-		return proto.BuildResponseWithSessionID(header, proto.StatusOK, header.SessionID, bytes.Repeat([]byte{0xA5}, transport.MaxPayloadSize-proto.HeaderSize)), nil
+		return proto.BuildResponseWithSessionID(header, proto.StatusOK, header.SessionID, bytes.Repeat([]byte{0xA5}, frame.MaxPayloadSize-proto.HeaderSize)), nil
 	case proto.OpConnHeartbeat:
 		h.heartbeatOnce.Do(func() { close(h.heartbeatSeen) })
 		return proto.BuildSuccessResponse(header, nil), nil

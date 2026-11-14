@@ -12,11 +12,13 @@ import (
 
 	"yumedisk/compact"
 	"yumedisk/server/internal/bootstrap"
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
+	"yumedisk/server/internal/sessionio"
 	filestorage "yumedisk/server/internal/storage/file"
+	storersession "yumedisk/server/internal/storer/session"
 	"yumedisk/server/internal/testtls"
-	"yumedisk/server/internal/transport"
 )
 
 func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
@@ -239,7 +241,7 @@ func TestLinkRuntimeHeartbeatIsNotStarvedByBlockedWriteCommitHook(t *testing.T) 
 	})
 
 	serverConn, clientConn := net.Pipe()
-	runtime := transport.NewRuntime(serverConn, newDataPlaneHandler(21, core.SessionService(), nil))
+	runtime := sessionio.NewRuntime(serverConn, newDataPlaneHandler(21, core.SessionService(), nil))
 	done := make(chan error, 1)
 	released := false
 	go func() {
@@ -255,11 +257,11 @@ func TestLinkRuntimeHeartbeatIsNotStarvedByBlockedWriteCommitHook(t *testing.T) 
 		<-done
 	}()
 
-	if err := transport.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil)); err != nil {
+	if err := frame.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil)); err != nil {
 		t.Fatalf("write open request: %v", err)
 	}
-	buffer := make([]byte, transport.MaxPayloadSize)
-	openResp, err := transport.ReadFrameInto(clientConn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	openResp, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read open response: %v", err)
 	}
@@ -267,17 +269,17 @@ func TestLinkRuntimeHeartbeatIsNotStarvedByBlockedWriteCommitHook(t *testing.T) 
 	if openHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("unexpected open status: %d", openHeader.StatusCode)
 	}
-	if err := transport.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionResume, 4, openHeader.SessionID, nil)); err != nil {
+	if err := frame.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionResume, 4, openHeader.SessionID, nil)); err != nil {
 		t.Fatalf("write resume request: %v", err)
 	}
-	resumeBuffer := make([]byte, transport.MaxPayloadSize)
-	if _, err := transport.ReadFrameInto(clientConn, resumeBuffer); err != nil {
+	resumeBuffer := make([]byte, frame.MaxPayloadSize)
+	if _, err := frame.ReadFrameInto(clientConn, resumeBuffer); err != nil {
 		t.Fatalf("read resume response: %v", err)
 	}
 
 	writeBody := proto.BuildReadWriteBody(16, 4)
 	writeBody = append(writeBody, []byte("YUME")...)
-	if err := transport.WriteFrame(clientConn, buildGatewayRequest(proto.OpWriteAt, 2, openHeader.SessionID, writeBody)); err != nil {
+	if err := frame.WriteFrame(clientConn, buildGatewayRequest(proto.OpWriteAt, 2, openHeader.SessionID, writeBody)); err != nil {
 		t.Fatalf("write data request: %v", err)
 	}
 	select {
@@ -286,7 +288,7 @@ func TestLinkRuntimeHeartbeatIsNotStarvedByBlockedWriteCommitHook(t *testing.T) 
 		t.Fatal("write handler did not reach the blocking commit hook")
 	}
 
-	if err := transport.WriteFrame(clientConn, buildGatewayRequest(
+	if err := frame.WriteFrame(clientConn, buildGatewayRequest(
 		proto.OpLinkHeartbeat,
 		3,
 		0,
@@ -297,7 +299,7 @@ func TestLinkRuntimeHeartbeatIsNotStarvedByBlockedWriteCommitHook(t *testing.T) 
 	if err := clientConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatalf("set heartbeat read deadline: %v", err)
 	}
-	heartbeatResp, err := transport.ReadFrameInto(clientConn, buffer)
+	heartbeatResp, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("heartbeat was starved by blocked write hook: %v", err)
 	}
@@ -309,7 +311,7 @@ func TestLinkRuntimeHeartbeatIsNotStarvedByBlockedWriteCommitHook(t *testing.T) 
 
 	close(releaseWrite)
 	released = true
-	writeResp, err := transport.ReadFrameInto(clientConn, buffer)
+	writeResp, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read write response after releasing hook: %v", err)
 	}
@@ -337,8 +339,8 @@ func TestRegisterClientTimesOutWaitingForRegisterResponse(t *testing.T) {
 		done <- client.Register(clientConn)
 	}()
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	payload, err := transport.ReadFrameInto(serverConn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	payload, err := frame.ReadFrameInto(serverConn, buffer)
 	if err != nil {
 		t.Fatalf("read register request: %v", err)
 	}
@@ -477,13 +479,13 @@ func newLinkTestCore(t *testing.T) *linkTestCore {
 		ReadOnly:      false,
 	}
 	return &linkTestCore{
-		sessions: session.NewService(session.NewExclusiveManager(), storage, metadata),
+		sessions: storersession.NewService(session.NewExclusiveManager(), storage, metadata),
 		metadata: metadata,
 	}
 }
 
 type linkTestCore struct {
-	sessions *session.Service
+	sessions *storersession.Service
 	metadata session.Metadata
 }
 
@@ -491,7 +493,7 @@ func (c *linkTestCore) DiskID() string {
 	return c.metadata.DiskID
 }
 
-func (c *linkTestCore) SessionService() *session.Service {
+func (c *linkTestCore) SessionService() *storersession.Service {
 	return c.sessions
 }
 
@@ -499,7 +501,7 @@ func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
 	t.Parallel()
 
 	data := bytes.Repeat([]byte("ABCD"), 1024)
-	body, err := proto.BuildReadResponseBodyForVersion(data, compact.VersionV1, proto.DefaultDataPlaneConfig())
+	body, err := proto.BuildReadResponseBodyForVersion(data, compact.VersionV1, proto.DefaultDataPlaneConfig(), 0)
 	if err != nil {
 		t.Fatalf("build compressed body: %v", err)
 	}
@@ -514,7 +516,7 @@ func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
 	}, payload)
 	copy(payload[proto.HeaderSize:], body)
 
-	rewritten := transport.RewriteReadResponseToRaw(payload, uint32(len(data)), compact.VersionV1)
+	rewritten := sessionio.RewriteReadResponseToRaw(payload, uint32(len(data)), compact.VersionV1)
 	if rewritten == nil {
 		t.Fatal("compressed response should be rewritten")
 	}
@@ -525,7 +527,7 @@ func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
 		t.Fatal("rewritten payload does not match raw data")
 	}
 
-	rawBody, err := proto.BuildReadResponseBodyForVersion(data, compact.VersionRaw, proto.DefaultDataPlaneConfig())
+	rawBody, err := proto.BuildReadResponseBodyForVersion(data, compact.VersionRaw, proto.DefaultDataPlaneConfig(), 0)
 	if err != nil {
 		t.Fatalf("build raw body: %v", err)
 	}
@@ -539,12 +541,12 @@ func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
 		SessionID:       9,
 	}, rawPayload)
 	copy(rawPayload[proto.HeaderSize:], rawBody)
-	if transport.RewriteReadResponseToRaw(rawPayload, uint32(len(data)), compact.VersionRaw) != nil {
+	if sessionio.RewriteReadResponseToRaw(rawPayload, uint32(len(data)), compact.VersionRaw) != nil {
 		t.Fatal("raw response should stay unchanged")
 	}
 
 	solid := bytes.Repeat([]byte{7}, 4096)
-	solidBody, err := proto.BuildReadResponseBodyForVersion(solid, compact.VersionV1, proto.DefaultDataPlaneConfig())
+	solidBody, err := proto.BuildReadResponseBodyForVersion(solid, compact.VersionV1, proto.DefaultDataPlaneConfig(), 0)
 	if err != nil {
 		t.Fatalf("build solid body: %v", err)
 	}
@@ -558,7 +560,7 @@ func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
 		SessionID:       9,
 	}, solidPayload)
 	copy(solidPayload[proto.HeaderSize:], solidBody)
-	if transport.RewriteReadResponseToRaw(solidPayload, uint32(len(solid)), compact.VersionV1) != nil {
+	if sessionio.RewriteReadResponseToRaw(solidPayload, uint32(len(solid)), compact.VersionV1) != nil {
 		t.Fatal("solid response should stay unchanged")
 	}
 }

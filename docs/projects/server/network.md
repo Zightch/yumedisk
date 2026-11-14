@@ -356,13 +356,13 @@ TCP
 
 当前 server 侧的连接层发送调度已经统一收成“双队列 + 控制帧优先”模型：
 
-- `transport.Runtime` 与 `gateway -> storer` RPC writer 当前统一使用 `PriorityWriter`
-- 当前正在发送的 frame 不打断；writer 只在下一帧选择时先取 `urgent`，再取 `normal`
-- 这条规则只改变本地排队顺序，不改变 transport frame 颗粒或业务 payload 语义
+- `sessionio.Runtime` 与 `gateway -> storer` RPC writer 当前统一使用 `PriorityWriter`
+- 当前正在发送的 payload 不打断；writer 只在下一帧选择时先取 `urgent`，再取 `normal`
+- `sessionio` 选出完整 payload 后交给 `frame.WriteFrame`；`frame` 只写长度和 payload，不做优先级或业务判断
 
 当前 server 侧控制帧发送约定固定为：
 
-- handler 产生的控制 response 统一经 `transport.Runtime.WriteResponsePayload(...)` 写回，由 transport 层自动判定是否进入 `urgent`
+- handler 产生的控制 response 统一经 `sessionio.Runtime.WriteResponsePayload(...)` 写回，由会话层判定是否进入 `urgent`
 - `client-gateway` 边上的 `AuthStart`、`AuthFinish`、`SessionOpen`、`SessionDescribe`、`SessionPause`、`SessionResume`、`CompactRenegotiate`、`ConnHeartbeat` response，以及 `SessionCloseNotice`，当前都按 `urgent control` 发送
 - `gateway-storer` 边上的 `StorerRegister`、`SessionOpen`、`SessionDescribe`、`SessionPause`、`SessionResume`、`CompactRenegotiate`、`LinkHeartbeat` response，以及 `SessionCloseNotice`，当前都按 `urgent control` 发送
 - `gateway -> storer` 主动发起的 `StorerRegister`、`SessionOpen`、`SessionDescribe`、`SessionPause`、`SessionResume`、`CompactRenegotiate`、`LinkHeartbeat` request，当前也走 `urgent control`

@@ -10,6 +10,7 @@ import (
 
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
+	storersession "yumedisk/server/internal/storer/session"
 )
 
 var (
@@ -52,11 +53,11 @@ func StartWireStats(path string) (func(), error) {
 // SessionDataPlane owns session-level body validation, storage operations and
 // response-body semantics shared by local and remote route boundaries.
 type SessionDataPlane struct {
-	sessions        *session.Service
+	sessions        *storersession.Service
 	dataPlaneConfig proto.DataPlaneConfig
 }
 
-func NewSessionDataPlane(sessions *session.Service, dataPlaneConfig ...proto.DataPlaneConfig) *SessionDataPlane {
+func NewSessionDataPlane(sessions *storersession.Service, dataPlaneConfig ...proto.DataPlaneConfig) *SessionDataPlane {
 	config := proto.DefaultDataPlaneConfig()
 	if len(dataPlaneConfig) > 0 {
 		config = dataPlaneConfig[0]
@@ -109,11 +110,11 @@ func (p *SessionDataPlane) Renegotiate(sessionID uint64, clientVersions []uint16
 }
 
 func (p *SessionDataPlane) RoundTrip(sessionID uint64, opCode uint8, body []byte) (uint16, []byte) {
-	status, responseBody, _ := p.RoundTripContext(context.Background(), sessionID, opCode, body)
+	status, responseBody, _ := p.RoundTripContext(context.Background(), sessionID, opCode, body, 0)
 	return status, responseBody
 }
 
-func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
+func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint64, opCode uint8, body []byte, gbps float64) (uint16, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return proto.StatusSessionUnavailable, nil, err
 	}
@@ -186,7 +187,7 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 			}
 			return MapSessionErrorStatus(err), nil, nil
 		}
-		responseBody, err := proto.BuildReadResponseBodyForVersion(data, compactVersion, p.dataPlaneConfig)
+		responseBody, err := proto.BuildReadResponseBodyForVersion(data, compactVersion, p.dataPlaneConfig, gbps)
 		if err != nil {
 			log.Printf("data plane read encode failed: version=%d offset=%d length=%d err=%v", compactVersion, offset, length, err)
 			return proto.StatusSessionUnavailable, nil, nil

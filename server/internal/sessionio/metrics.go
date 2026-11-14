@@ -1,4 +1,4 @@
-package transport
+package sessionio
 
 import (
 	"sync/atomic"

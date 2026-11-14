@@ -6,8 +6,8 @@ import (
 	"net"
 	"time"
 
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/transport"
 )
 
 const defaultRegisterResponseTimeout = 5 * time.Second
@@ -65,7 +65,7 @@ func (c *RegisterClient) Register(conn net.Conn) error {
 		RequestID:       1,
 	}, registerPayload)
 	copy(registerPayload[proto.HeaderSize:], registerReq)
-	if err := transport.WriteFrame(conn, registerPayload); err != nil {
+	if err := frame.WriteFrame(conn, registerPayload); err != nil {
 		return fmt.Errorf("write register request: %w", err)
 	}
 
@@ -74,8 +74,8 @@ func (c *RegisterClient) Register(conn net.Conn) error {
 	}
 	defer conn.SetReadDeadline(time.Time{})
 
-	buffer := make([]byte, transport.MaxPayloadSize)
-	registerResp, err := transport.ReadFrameInto(conn, buffer)
+	buffer := make([]byte, frame.MaxPayloadSize)
+	registerResp, err := frame.ReadFrameInto(conn, buffer)
 	if err != nil {
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {

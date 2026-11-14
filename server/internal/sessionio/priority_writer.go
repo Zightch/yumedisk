@@ -1,4 +1,4 @@
-package transport
+package sessionio
 
 import (
 	"bytes"
@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
 )
 
@@ -383,7 +384,7 @@ func (w *PriorityWriter) run() {
 				return
 			}
 		}
-		err := WriteFrame(w.conn, request.payload)
+		err := frame.WriteFrame(w.conn, request.payload)
 		if w.writeTimeout > 0 {
 			if clearErr := w.conn.SetWriteDeadline(time.Time{}); err == nil {
 				err = clearErr
