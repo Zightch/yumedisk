@@ -167,14 +167,20 @@ func (h *dataPlaneHandler) handleSessionOpen(header proto.Header, body []byte) (
 }
 
 func (h *dataPlaneHandler) handleSessionPause(header proto.Header) ([]byte, error) {
-	if err := h.dataPlane.Pause(header.SessionID); err != nil {
-		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
-	}
 	if h.runtime != nil {
+		// Drain before dataPlane.Pause marks the session paused; otherwise
+		// admitted data tasks that have not reached beginIO yet get 0x1204.
 		h.runtime.SetSessionPaused(header.SessionID, true)
 		if !h.runtime.WaitSessionIdle(header.SessionID, serversession.PauseDrainTimeout) {
+			h.runtime.SetSessionPaused(header.SessionID, false)
 			return nil, fmt.Errorf("storer session %d pause drain timeout", header.SessionID)
 		}
+	}
+	if err := h.dataPlane.Pause(header.SessionID); err != nil {
+		if h.runtime != nil {
+			h.runtime.SetSessionPaused(header.SessionID, false)
+		}
+		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
 	}
 	return proto.BuildSuccessResponse(header, nil), nil
 }

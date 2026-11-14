@@ -196,7 +196,13 @@ func (h *Handler) runtimeFor(connectionID uint64) *sessionio.Runtime {
 func (h *Handler) handleSessionControl(state *ConnectionState, header proto.Header, body []byte) ([]byte, error) {
 	runtime := h.runtimeFor(state.ID)
 	if header.OpCode == proto.OpSessionPause && runtime != nil {
+		// Drain before the upstream marks the session paused; otherwise
+		// admitted data tasks that have not reached beginIO yet get 0x1204.
 		runtime.SetSessionPaused(header.SessionID, true)
+		if !runtime.WaitSessionIdle(header.SessionID, serversession.PauseDrainTimeout) {
+			runtime.SetSessionPaused(header.SessionID, false)
+			return nil, fmt.Errorf("gateway connection %d pause drain timeout", state.ID)
+		}
 	}
 	response, err := h.sessionOpener.HandleSessionControl(state, header, body)
 	if err != nil {
@@ -217,9 +223,6 @@ func (h *Handler) handleSessionControl(state *ConnectionState, header proto.Head
 	}
 	switch header.OpCode {
 	case proto.OpSessionPause:
-		if runtime != nil && !runtime.WaitSessionIdle(header.SessionID, serversession.PauseDrainTimeout) {
-			return nil, fmt.Errorf("gateway connection %d pause drain timeout", state.ID)
-		}
 	case proto.OpSessionResume:
 		if runtime != nil {
 			runtime.SetSessionPaused(header.SessionID, false)
