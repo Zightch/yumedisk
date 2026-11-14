@@ -25,13 +25,15 @@
   - `poll.rs`：响应/事件/notice 轮询与共享内存调试读写。
   - `mount.rs`：`NetworkMountRegistry`、网络会话与连接清理。
   - `media.rs`：容量换算与 raw file 介质打开。
-  - `host_test.rs`：`#[cfg(test)]` 测试，由 `mod.rs` 以 `#[path]` 引入。
+- `src/cli/host_test.rs`
+  - `#[cfg(test)]` 测试，由 `cli/host/mod.rs` 以 `#[path]` 引入。
 - `src/cli/shell/`
   - `mod.rs`：交互循环与命令执行。
   - `parse.rs`：命令解析与参数校验。
   - `output.rs`：帮助、状态与调试输出。
   - `reap.rs`：轮询后端响应、事件与网络盘清理。
-  - `shell_test.rs`：`#[cfg(test)]` 测试，由 `mod.rs` 以 `#[path]` 引入。
+- `src/cli/shell_test.rs`
+  - `#[cfg(test)]` 测试，由 `cli/shell/mod.rs` 以 `#[path]` 引入。
 
 ## 命名规范
 

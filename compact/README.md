@@ -105,18 +105,20 @@ cargo run --release --features bench --bin compact-bench -- corpus --out target/
 
 ## 当前压缩码
 
-| code | 名称 | body |
-| ---: | --- | --- |
-| 0 | raw | 原始字节 |
-| 1 | zstd-1 | 一个 zstd 帧，level 1 |
-| 2 | zstd-3 | 一个 zstd 帧，level 3 |
-| 3 | zstd-high | 一个 zstd 帧，level 10 |
-| 4 | chunked-flate | 分块 raw deflate，块大小写在 body 头 |
-| 255 | solid-byte | 一个字节，解码时按期望长度展开 |
+| code | 名称 | body | 允许的版本 |
+| ---: | --- | --- | --- |
+| 0 | raw | 原始字节 | 1 / 2 / 3 |
+| 1 | zstd-1 | 一个 zstd 帧，level 1 | 1 / 2 / 3 |
+| 2 | zstd-3 | 一个 zstd 帧，level 3 | 1 / 2 / 3 |
+| 3 | zstd-high | 一个 zstd 帧，level 10 | 2 / 3 |
+| 4 | chunked-flate | 分块 raw deflate，块大小写在 body 头 | 未发送；所有版本解码器拒绝 |
+| 5 | delta-u32+zstd-1 | u32 差分后一个 zstd 帧，level 1 | 2 / 3 |
+| 6 | shuffle16+zstd-1 | 16 位字节平面重排后一个 zstd 帧，level 1 | 2 / 3 |
+| 255 | solid-byte | 一个字节，解码时按期望长度展开 | 1 / 2 / 3 |
 
-`0`、`1`、`2`、`255` 与现有协议一致。`3`、`4` 是本子项目新增的码，只有在客户端和
-服务端都升级解码能力之后才允许发送。字节布局和校验规则见
-[`docs/wire-format.md`](docs/wire-format.md)。
+`0`、`1`、`2`、`255` 同时被版本 `1` 和 `2` / `3` 接受；`3`、`5`、`6` 只在版本
+`2` / `3` 下发送和接受；`4` 只在 codec、基准座子和 wire 级向量里存在，所有版本的
+`Context` 都会拒绝。字节布局和校验规则见 [`docs/wire-format.md`](docs/wire-format.md)。
 
 ## 基准座子看什么
 
@@ -139,16 +141,15 @@ cargo run --release --features bench --bin compact-bench -- corpus --out target/
 
 ## 接入方式
 
-`network-core` 已按 path 依赖 `compact`，目前只用 `BandwidthEstimator` 写 `bandwidth_kbps` 诊断；编解码替换和策略接线仍未接。模块稳定后：
+`network-core` 和 `server` 都已按同语言实现依赖 `compact`：
 
-- `windows/network-core` 的 `io_driver` 已接带宽估计，编解码函数仍在 `protocol_client/io.rs` 里；
-- `server/go.mod` 增加 `require yumedisk/compact v0.0.0` 和
-  `replace yumedisk/compact => ../compact/go`，替换 `internal/proto/compression.go`
-  里的编解码函数；
-- 每连接或每 worker 持有一个 `CodecContext` / `Encoder`，不要在每次请求里重新创建；
-- 解码错误映射为现有的 `InvalidBody`。
+- `windows/network-core/Cargo.toml` 按 path 依赖 `compact/rust`；
+- `server/go.mod` 用 `require yumedisk/compact` 和 `replace` 指向 `compact/go`；
+- 客户端按挂载 cache 档广告版本集，服务端返回能力集，`CompactRenegotiate` 选双方最大公共版本；
+- 客户端每个 session 持有一个 `CompactContext`；服务端按版本各用一个 `sync.Pool` 复用 `Context`；
+- 解码错误映射为协议层的 body 错误。
 
-具体步骤和新码的上线顺序见 [`docs/integration.md`](docs/integration.md)。
+`chunked-flate` 没有进入生产解码路径；`docs/integration.md` 记录当前接入点和版本门槛。
 
 ## 非目标
 
@@ -159,9 +160,10 @@ cargo run --release --features bench --bin compact-bench -- corpus --out target/
 
 ## 当前状态
 
-- wire format v1、Rust 与 Go 编解码、策略、矩阵与回放座子、语料测量、静态表回放和两侧在线策略已经可用；
-- 新压缩码还没有接入生产协议；
-- `ZSTD_HIGH_LEVEL`、分块大小和策略阈值是第一版取值，最终以基线报告为准。
+- wire format v1、Rust 与 Go 编解码、版本 `1` / `2` / `3`、静态表、在线策略、矩阵与回放座子、语料测量都已可用；
+- `network-core` 与 `server` 已在数据面使用版本 `1` / `2` / `3`；
+- 版本 `2` 已冻结，`vectors/v2` 固定码表、畸形输入和选码结果；
+- `ZSTD_HIGH_LEVEL`、分块大小和策略阈值以 `docs/benchmark.md` 的基线报告为准。
 
 ## 文档
 

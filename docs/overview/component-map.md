@@ -17,8 +17,8 @@
   - 用户态数据面内核
   - per-disk workers
   - slot 预投
-  - `READ_ACK`
-  - `WRITE_ACK_BATCH`
+  - `READ_BATCH`
+  - `WRITE_BATCH` / `WRITE_ACK_BATCH`
 
 ## 2. 宿主
 
@@ -26,6 +26,9 @@
   - Rust 宿主运行时
   - 直接承接 `AppKernel`
   - 管理 `Media`、`DiskRuntime` 和事件轮询
+- `network-core`
+  - 连接、认证、会话、重连和 transport
+  - 由 `rust-cli` 与 `tauri-client` 共用
 - `tauri-client`
   - 桌面客户端
   - 承接配置恢复、UI、创建/挂载/拔出/删除
@@ -48,12 +51,15 @@
   - 各组件只导出弱引用、`try_lock`、数字化的中立状态，不反向依赖 YDDR
   - `rust-cli` 负责注册 snapshot、映射 transport/session/cache/drop 触发，并保证 final snapshot 先于宿主对象销毁
 
-## 4. 工具
+## 4. 共享组件与工具
 
 - `compact`
   - Rust 与 Go 数据面压缩模块
-  - wire format、选择策略、点对点基准座子
-  - 当前尚未接入 `network-core` 和 `server`
+  - wire format、版本选择、点对点基准座子
+  - `network-core` 与 `server` 已接入版本 `1` / `2` / `3` 的编解码
+- `cache`
+  - 网络盘块缓存 crate
+  - 由 `rust-cli` 与 `tauri-client` 的 `NetworkMedia` 使用
 - `mkfs`
   - 纯 `C` 离线镜像格式化工具
   - 不参与运行期介质面

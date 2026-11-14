@@ -65,7 +65,7 @@
 ### `session_id`
 
 - `AuthStart / AuthFinish / SessionOpen / ConnHeartbeat` 固定为 `0`
-- `SessionDescribe / ReadAt / WriteAt` 必须带有效非 `0` `session_id`
+- `SessionDescribe / SessionPause / SessionResume / CompactRenegotiate / ReadAt / WriteAt` 必须带有效非 `0` `session_id`
 - `SessionOpen` 成功响应在响应头写入新分配的 `session_id`
 - `SessionDataChangedNotice` 在 notice 头中写目标 `session_id`
 - `SessionCloseNotice` 在 notice 头中写目标 `session_id`
@@ -88,7 +88,7 @@
 在这条边上，gateway 是混合模型：
 
 - 控制面
-  - `AuthStart / AuthFinish / SessionOpen / ConnHeartbeat`
+  - `AuthStart / AuthFinish / SessionOpen / SessionPause / SessionResume / CompactRenegotiate / ConnHeartbeat`
 - 共享数据面桥上的代理端点
   - `SessionDescribe / ReadAt / WriteAt`
 - 生命周期 notice 桥接端点
@@ -110,6 +110,9 @@
 | `0x04` | `SessionDescribe` | req/resp |
 | `0x05` | `SessionCloseNotice` | notice |
 | `0x06` | `SessionDataChangedNotice` | notice |
+| `0x07` | `SessionPause` | req/resp |
+| `0x08` | `SessionResume` | req/resp |
+| `0x09` | `CompactRenegotiate` | req/resp |
 | `0x10` | `ReadAt` | req/resp |
 | `0x11` | `WriteAt` | req/resp |
 | `0x12` | `ConnHeartbeat` | req/resp |
@@ -122,6 +125,9 @@
 - `AuthFinish` request/response
 - `SessionOpen` request/response
 - `SessionDescribe` request/response
+- `SessionPause` request/response
+- `SessionResume` request/response
+- `CompactRenegotiate` request/response
 - `ConnHeartbeat` request/response
 - `SessionCloseNotice`
 
@@ -165,6 +171,9 @@
 | 码值 | 含义 |
 | --- | --- |
 | `0x1201` | session 不存在、已关闭或 route 已失效 |
+| `0x1203` | compact 版本集不匹配（任一侧缺版本 `0`） |
+| `0x1204` | session 处于 Paused，拒绝 `ReadAt` / `WriteAt` |
+| `0x1205` | session 处于 Active，拒绝 `CompactRenegotiate` |
 | `0x1301` | 读写越界 |
 | `0x1302` | 超过单次 `60KiB` raw 数据上限 |
 | `0x1303` | 只读盘写入 |
@@ -232,16 +241,73 @@
 
 ### 请求 body
 
-变长：
+固定长度 `8` 字节：
 
 | 偏移 | 长度 | 字段 | 类型 |
 | --- | --- | --- | --- |
 | `0` | 8 | `auth_id` | `u64` |
-| `8` | 1 | `version_count` | `u8` |
-| `9` | `2 * N` | `compact_versions` | `u16[N]` |
+
+### 成功响应 body
+
+固定为空，`session_id` 放在响应头。
+
+- 成功后的 session 处于 Paused，compact 版本为 `0`
+- `SessionOpen` 不携带 compact 版本集，也不返回 metadata
+- 会话打开后，client 依次发送 `CompactRenegotiate` 和 `SessionResume`，再进入数据面
+
+### 失败响应
+
+协议层只定义“open 失败”这一事实，不定义：
+
+- 失败类型分类
+- 失败 body 结构
+- 某个失败码是否表示可重试
+
+这些都属于具体实现策略。
+
+## SessionPause
+
+### 请求
+
+- header `session_id` 为目标 session
+- body 固定为空
+
+### 成功响应 body
+
+固定为空。
+
+- session 已经处于 Paused 时，重复发送仍然成功
+- 成功响应到达后，该 session 的 `ReadAt` / `WriteAt` 返回 `StatusSessionPaused (0x1204)`
+- Paused 期间已经准入的数据任务由接收端执行完成后再返回响应
+
+## SessionResume
+
+### 请求
+
+- header `session_id` 为目标 session
+- body 固定为空
+
+### 成功响应 body
+
+固定为空。
+
+- session 已经处于 Active 时，重复发送仍然成功
+- 成功响应到达后，该 session 恢复执行 `ReadAt` / `WriteAt`
+
+## CompactRenegotiate
+
+### 请求 body
+
+变长：
+
+| 偏移 | 长度 | 字段 | 类型 |
+| --- | --- | --- | --- |
+| `0` | 1 | `version_count` | `u8` |
+| `1` | `2 * N` | `compact_versions` | `u16[N]` |
 
 - `compact_versions` 升序、去重、最多 `64` 个，必须包含版本 `0`
 - 缺少版本 `0`、乱序、重复或长度不符都按 `BadBody` 拒绝
+- 只在 session 处于 Paused 时成功；Active 状态返回 `StatusSessionActive (0x1205)`
 
 ### 成功响应 body
 
@@ -257,16 +323,7 @@
 - `selected_compact_version` 是双方 `>0` 版本集的最大交集；没有时选 `0`
 - 双方都有 `>0` 版本但没有共同 `>0` 版本时，`warning = 1`；任一侧只有 `{0}` 时 `warning = 0`
 - 任一侧缺版本 `0` 返回 `StatusCompressionVersionMismatch (0x1203)`
-
-### 失败响应
-
-协议层只定义“open 失败”这一事实，不定义：
-
-- 失败类型分类
-- 失败 body 结构
-- 某个失败码是否表示可重试
-
-这些都属于具体实现策略。
+- 响应成功后，该 session 后续 `ReadAt` / `WriteAt` 使用 `selected_compact_version`
 
 ## SessionDescribe
 

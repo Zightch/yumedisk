@@ -72,6 +72,9 @@ CliHost
 - `AuthFinish` request/response
 - `SessionOpen` request/response
 - `SessionDescribe` request/response
+- `SessionPause` request/response
+- `SessionResume` request/response
+- `CompactRenegotiate` request/response
 - `SessionCloseNotice`
 
 当前不进入 `heartbeat / urgent`：
@@ -121,7 +124,7 @@ CliHost
 - `DiskSession::close()` 会先把本地状态切到 `closing`，再发送 `SessionCloseNotice`
 - 一旦 session 进入 `closing`，新的同 session `ReadAt / WriteAt` 会直接本地失败
 - 物理连接断开时仅清理当前 binding；自动重连 session 进入等待，连接恢复后重新执行
-  `AuthStart -> AuthFinish -> SessionOpen -> SessionDescribe`，校验 metadata 一致后原子发布新 binding
+  `AuthStart -> AuthFinish -> SessionOpen -> CompactRenegotiate -> SessionResume -> SessionDescribe`，校验 metadata 一致后原子发布新 binding
 - 尚未发出的 I/O 可以在新 binding 上继续；已经发出但未收到回应的写请求不做无条件重复提交
 
 ### `MountedNetworkDisk`
@@ -181,7 +184,7 @@ CliHost
 - 按规范化 `EndpointKey` 复用物理连接；同一 endpoint 同时只允许一个连接推进者；
 - 分配单调递增的 `ConnectionGeneration`，并把旧 generation 的事件隔离在矩阵范围之外；
 - 注册 `LogicalSessionId`，维护 endpoint 与 logical session 的映射；
-- 在同一物理连接的 control lane 中完成初始 `AuthStart/AuthFinish -> SessionOpen -> SessionDescribe`；
+- 在同一物理连接的 control lane 中完成初始 `AuthStart/AuthFinish -> SessionOpen -> CompactRenegotiate -> SessionResume -> SessionDescribe`；
 - 为自动重连 session 创建一个 endpoint 级 `ReconnectCoordinator`，恢复时重新认证、开盘、描述并原子替换 binding；
 - 向宿主提供 endpoint/session 快照，宿主不再复制一份连接池或 generation 状态。
 
@@ -258,6 +261,8 @@ NetworkRuntime::open_session(NetworkSessionRequest)
   -> ensure/reuse endpoint and physical connection
   -> control lane: authenticate(claim_code)
   -> control lane: SessionOpen(auth_id)
+  -> control lane: CompactRenegotiate(compact_versions)
+  -> control lane: SessionResume
   -> control lane: SessionDescribe(session_id)
   -> create logical DiskSession + binding
   -> duplicate check by (server_url, remote_disk_id) and (server_url, remote_backend_id)
@@ -272,8 +277,29 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 - rust-cli 不从 `SessionOpen` 推导 metadata
 - `remote_backend_id` 只从 `SessionDescribe` 获取
 - `NetworkMedia` 一定显式记录 `disk_id`
-- `auth cache=false` 不会阻止 `SessionOpen` / `SessionDescribe`，它只影响本地 `NetworkMedia` 选哪条数据路径
+- `auth cache=false` 不会阻止 `SessionOpen` / `CompactRenegotiate` / `SessionDescribe`，它只影响本地 `NetworkMedia` 选哪条数据路径
 - 当前挂载结果里导出的 `cache_enabled` 是“实际启用状态”，不是单纯的命令输入值
+
+## 压缩版本与重协商约定
+
+挂载时 `DiskSession` 按当前 cache 和压缩档广告 compact 版本集：
+
+- 压缩关：`{0}`
+- 压缩开 + cache 关：`{0, 1, 2}`
+- 压缩开 + cache 开：`{0, 1, 2, 3}`
+
+`SessionOpen` 成功后 session 处于 Paused + 版本 `0`；打开流程随后发送 `CompactRenegotiate` 和 `SessionResume`，再执行 `SessionDescribe`。
+
+交互 shell 执行 `nc compress=` 时，`CliHost` 遍历已挂载 session 调用 `DiskSession::renegotiate_compact`：
+
+1. 停止新的数据请求进入，并设置该 session 的 writer gate；
+2. 发送 `SessionPause`；
+3. 把该 session 已排队但未发送的压缩帧改写为 raw；
+4. 发送 `CompactRenegotiate`；
+5. 发送 `SessionResume`；
+6. 恢复数据请求和 writer gate。
+
+重协商失败时客户端仍会尝试恢复 writer gate 和 `SessionResume`，并把错误返回给 shell。重协商成功后，新进入发送队列的请求使用新版本。
 
 ## 唯一性约定
 
@@ -332,11 +358,11 @@ I/O 的固定约定为：
 - server 不负责替 client 做跨请求重组
 - 共享数据面的单次 `60KiB raw 数据` 语义统一见 [data-plane](../../protocols/network/data-plane.md)
 
-### 当前 `NetworkMedia` mux 固定约定
+### 当前 `NetworkMedia` 路径选择固定约定
 
-当前 `rust-cli` 的 `NetworkMedia` `mux` 固定为：
+当前 `rust-cli` 的 `NetworkMedia` 路径选择固定为：
 
-- `mux` 先按 `SessionDescribe.disk_size_bytes` 对外层请求做越界判断
+- `NetworkMedia` 先按 `SessionDescribe.disk_size_bytes` 对外层请求做越界判断
 - 若 `SessionDescribe.read_only == true`，无论 `auth cache=<...>` 怎么传，都固定走直通 `Direct`
 - 若 `SessionDescribe.read_only == false` 且 `auth cache=false`，固定走直通 `Direct`
 - 若 `SessionDescribe.read_only == false` 且 `auth cache=true`，才进入 `CachedRw`
@@ -358,7 +384,7 @@ I/O 的固定约定为：
 `docs/protocols/network` 只定义 session / connection / route 失效事实。当前 `rust-cli` 采用的具体策略是：
 
 - session 被主动关闭时：直接卸载并清理该盘
-- 收到 `SessionCloseNotice(RouteLost)` 时：`reconnect=true` 只暂停对应 logical session，并在当前物理连接上重新执行 auth/open/describe；同 endpoint 其他盘不受影响
+- 收到 `SessionCloseNotice(RouteLost)` 时：`reconnect=true` 只暂停对应 logical session，并在当前物理连接上重新执行 auth/open/renegotiate/resume/describe；同 endpoint 其他盘不受影响
 - 收到 `SessionCloseNotice(GatewayShutdown)` 时：进入 endpoint 级自动重连
 - 收到其他终态 `SessionCloseNotice`，或 `reconnect=false` 收到 RouteLost 时：只终止并清理对应盘
 - RouteLost 恢复时，`AuthStart` 与 `AuthFinish` 返回的 `ErrAuthFailed` 都映射为可重试 `UnauthorizedDisk`；storer 恢复后继续在同一在线 connection 上完成 session binding
@@ -418,7 +444,8 @@ connection 清理工作当前只发生在 session 关闭路径。
 
 `docs/protocols/network` 不为 `SessionOpen` 失败定义统一业务语义。当前 `rust-cli` 的实现约定是：
 
-- 只认 `OK + session_id` 为成功
+- 只认 `OK + session_id` 为成功，成功响应体必须为空
+- 打开成功后依次执行 `CompactRenegotiate` 和 `SessionResume`，再继续挂载流程
 - 成功后始终再做 `SessionDescribe`
 - 当前若收到项目自定义状态 `0x1202`，则映射为 `open-rejected`
 - `open-rejected` 不会让 rust-cli 主动丢弃该 `auth_id`

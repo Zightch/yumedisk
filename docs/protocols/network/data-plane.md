@@ -16,15 +16,17 @@ client 进入数据面前必须已经完成：
 1. client-gateway bootstrap
 2. `AuthStart / AuthFinish`
 3. 得到有效 `auth_id`
-4. `SessionOpen(auth_id)` 成功
-5. 得到有效 `session_id`
-6. `SessionDescribe(session_id)` 获取 metadata
+4. `SessionOpen(auth_id)` 成功并得到有效 `session_id`，session 处于 Paused
+5. `CompactRenegotiate` 选定 compact 版本
+6. `SessionResume` 成功
+7. `SessionDescribe(session_id)` 获取 metadata
 
 固定事实：
 
 - 认证成功不等于可直接读写
 - `auth_id` 不等于 `session_id`
 - `SessionOpen` 是进入数据面的唯一入口
+- `SessionOpen` 成功后 session 不能直接读写，必须先 `SessionResume`
 - metadata 不从 `SessionOpen` 直接取得
 
 ## 共享数据面复用模型
@@ -52,20 +54,26 @@ client 进入数据面前必须已经完成：
 
 当前定义如下：
 
-| 码值 | 含义 |
-| --- | --- |
-| `0` | `raw` |
-| `1` | `zstd-1` |
-| `2` | `zstd-3` |
-| `255` | `solid-byte block` |
+| 码值 | 含义 | 允许的 compact 版本 |
+| --- | --- | --- |
+| `0` | `raw` | 0 / 1 / 2 / 3 |
+| `1` | `zstd-1` | 1 / 2 / 3 |
+| `2` | `zstd-3` | 1 / 2 / 3 |
+| `3` | `zstd-high`（level 10） | 2 / 3 |
+| `4` | `chunked-flate` | 未启用；所有版本的解码器都拒绝 |
+| `5` | `delta-u32 + zstd-1` | 2 / 3 |
+| `6` | `shuffle16 + zstd-1` | 2 / 3 |
+| `255` | `solid-byte block` | 0 / 1 / 2 / 3 |
 
 补充说明：
 
-- `3..254` 当前未分配
+- 版本 `0` 由端点自己处理，`ReadAt` / `WriteAt` 的 `compress` 只能是 `0` 或 `255`
+- 版本 `1` 只接受 `0 / 1 / 2 / 255`；版本 `2` / `3` 接受 `0 / 1 / 2 / 3 / 5 / 6 / 255`；所有版本都拒绝 `4`
+- `5` 解码时先解 zstd，再按小端 `u32` 做前缀和还原；`6` 解码时先解 zstd，再按低字节平面和高字节平面交错还原
 - `compress=255` 时，`payload` 固定长度为 `1`
 - `compress=255` 时，`payload[0]` 表示“当前块所有字节都等于这个值”
 - `compress=255` 的解码结果长度由 `length` 决定
-- 协议层只定义码表与 wire 形状，不定义发送端何时选择哪种压缩等级
+- 协议层只定义码表与 wire 形状，不定义发送端何时选择哪种压缩码
 
 ## Raw Data
 
@@ -134,7 +142,7 @@ client 进入数据面前必须已经完成：
 - `length` 必须在 `1..60KiB`
 - `payload` 字段承载对应 raw 数据的编码结果
 - `compress=0` 时，`payload` 就是原始数据，且 `N == length`
-- `compress=1/2` 时，`payload` 是对应压缩结果，且 `N <= 60KiB`
+- `compress=1/2/3/5/6` 时，`payload` 是对应压缩码的结果，且 `N <= 60KiB`
 - `compress=255` 时，`payload` 必须正好是 `1` 字节，且解码结果为重复该字节值的整块数据
 - 无论哪种形态，接收端解码后的长度都必须等于请求里的 `length`
 
@@ -160,7 +168,7 @@ client 进入数据面前必须已经完成：
 - `length` 必须在 `1..60KiB`
 - `payload` 字段承载对应 raw 数据的编码结果
 - `compress=0` 时，`payload` 必须就是原始数据，且 `N == length`
-- `compress=1/2` 时，`payload` 是对应压缩结果，且 `N <= 60KiB`，解压后长度必须等于 `length`
+- `compress=1/2/3/5/6` 时，`payload` 是对应压缩码的结果，且 `N <= 60KiB`，解压后长度必须等于 `length`
 - `compress=255` 时，`payload` 必须正好是 `1` 字节，且解码结果为重复该字节值的整块数据
 
 ### 成功响应 body

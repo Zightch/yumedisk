@@ -98,6 +98,8 @@ reserve LogicalSessionId
   -> serialize endpoint control lane
   -> AuthStart/AuthFinish
   -> SessionOpen
+  -> CompactRenegotiate
+  -> SessionResume
   -> SessionDescribe
   -> register matrix binding(generation, wire session ID)
   -> publish logical session
@@ -106,13 +108,33 @@ reserve LogicalSessionId
 任何步骤失败都撤销 pending logical session、关闭已经打开的 wire session，并只在 endpoint 真正空闲时回收
 endpoint。应用 shutdown 开始后，进行中的打开不得再发布 session。
 
+### 压缩版本与 cache 档
+
+会话在磁盘配置确定之前打开，打开时按 cache 关广告 `{0, 1, 2}`。磁盘配置和挂载确定后，宿主调用
+`renegotiate_compact_profile` 把 session 收敛到实际档位：
+
+- 压缩关：`{0}`
+- 压缩开 + cache 关：`{0, 1, 2}`
+- 压缩开 + cache 开：`{0, 1, 2, 3}`
+
+设置页切换 cache 或压缩开关、以及挂载前确认配置时，都走这一条调用：
+
+1. 停止新的数据请求进入，并设置该 session 的 writer gate；
+2. 发送 `SessionPause`；
+3. 把该 session 已排队但未发送的压缩帧改写为 raw；
+4. 发送 `CompactRenegotiate`；
+5. 发送 `SessionResume`；
+6. 恢复数据请求和 writer gate。
+
+session 当前版本已经是目标版本时不再发送控制帧。重协商成功后，新进入发送队列的请求使用新版本。
+
 ### 自动重连
 
 ```text
 endpoint offline
   -> Auto logical sessions enter waiting/retry phase
   -> one endpoint reconnect worker creates next generation
-  -> each logical session repeats auth/open/describe
+  -> each logical session repeats auth/open/renegotiate/resume/describe
   -> validate metadata and publish new binding
   -> wake blocked data I/O
 ```
@@ -122,7 +144,7 @@ gate 等待，不取消、不伪造成功、不由 Tauri 重建 target。协议�
 终止进入逻辑 session 终态，由事件 reconcile 唯一清理对应盘。
 
 gateway 下发 `SessionCloseNotice(RouteLost)` 时，只把该 wire binding 对应的 logical session 置为
-`WaitingConnection`，并在当前物理 connection 上重新执行 auth/open/describe。共享 endpoint 上其他盘的
+`WaitingConnection`，并在当前物理 connection 上重新执行 auth/open/renegotiate/resume/describe。共享 endpoint 上其他盘的
 binding、generation、挂载和 I/O 不变。只有恢复过程中确认 transport 已断开，才升级为 endpoint 级恢复；
 `GatewayShutdown` 仍直接表达 endpoint 级恢复。已关闭自动重连的 session 和其他终态 notice
 不会进入后台 session 恢复。
@@ -146,7 +168,7 @@ recovery worker
   -> 按 server_url 分组
   -> 已有 live/Auto session 直接复用
   -> 每组持有一个 endpoint acquire lease
-  -> 逐盘执行正式 Auto auth/open/describe
+  -> 逐盘执行正式 Auto auth/open/renegotiate/resume/describe
   -> 独立发布成功、继续重试或 Invalid 结果
 ```
 
@@ -166,7 +188,7 @@ lease，即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一
 ### 草稿和导入准备
 
 测试连接只做当前 endpoint 的一次连接检查。创建草稿后，添加草稿项在锁外执行 Auto
-`auth/open/describe`，成功后保存 `LogicalSessionId + DiskSession + SessionMetadata + 领盘码`。当前 attempt
+`auth/open/renegotiate/resume/describe`，成功后保存 `LogicalSessionId + DiskSession + SessionMetadata + 领盘码`。当前 attempt
 失败立即返回前台错误，不等待后台后续 attempt。endpoint 正在 Auto 恢复时，调用方固定观察进入时已经进行中
 的 attempt；该轮失败后，即使后台立即开始下一轮也不能把后续成功倒灌给本次前台操作。
 
@@ -182,7 +204,7 @@ lease，即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一
 2. 如果保存的 Auto session 仍可用，等待并复核当前 session binding、connection generation 和 endpoint
    phase；不得重复执行 auth/open。
 3. 如果保存的 session 已关闭或 terminal，先注销旧 logical session，再使用保存的领盘码执行一次 Auto
-   auth/open/describe，并校验返回的 remote disk ID 与草稿/预览一致。
+   auth/open/renegotiate/resume/describe，并校验返回的 remote disk ID 与草稿/预览一致。
 4. 在唯一校验入口检查所有待提交 session 的 matrix phase、binding generation 和 endpoint generation 仍为
    `Ready/Online`。
 5. 以复核后的 metadata 建立本地 runtime，持久化成功后登记 Auto session；已复用的 session 直接完成

@@ -66,7 +66,8 @@ Windows 侧
 | `windows/YumeDiskSCSI` | C（Storport） | 向 Windows 存储栈暴露系统磁盘 |
 | `windows/yddr` | Rust + WinAPI DLL | 诊断框架：incident、调用栈采集、会话快照 |
 | `windows/setup`、`windows/devtidy` | PowerShell、C++ | 驱动包组装、安装包与设备管理工具 |
-| `compact` | Rust + Go | 数据面压缩 codec、策略与点对点基准座子 |
+| `compact` | Rust + Go | 数据面压缩 codec、版本协商与点对点基准座子 |
+| `cache` | Rust | 网络盘块缓存 crate，供两个宿主的 `NetworkMedia` 使用 |
 | `server` | Go | `cmd/gateway`、`cmd/storer`、认证、路由与转发 |
 | `mkfs`、`imgfmt` | C | 离线镜像格式化、镜像格式 `file` 层 |
 | `docs` | Markdown | 项目文档，入口为 [`docs/README.md`](docs/README.md) |
@@ -93,7 +94,7 @@ go build -o gateway.exe ./cmd/gateway
 go build -o storer.exe ./cmd/storer
 ```
 
-首次运行会交互式提示写入 `config.toml`。两种部署方式：
+首次运行时程序生成 `config.toml`、打印领取码或 `gateway_token`，然后退出；打开配置修改后再启动才会进入监听或拨号。两种部署方式：
 
 - **单机（`whole`）**：只启动 `storer`，`role = whole`，监听 `127.0.0.1:9736` 默认端口，直接接受客户端连接。
 - **分布式**：先启动 `gateway`（客户端端口默认 `9736`，Storer 端口默认 `9836`），拿到输出的 `gateway_token`；再启动 `storer`，`role = storer`，填入 Gateway 地址和 token。

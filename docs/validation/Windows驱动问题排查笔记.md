@@ -9,7 +9,9 @@
 - 当前宿主链路：`windows/tauri-client/` + `windows/BackendRust/` + `windows/AppKernel/`
 - KMDF 控制驱动：`windows/YumeDiskKMDF/YumeDiskKMDF`
 - Storport miniport：`windows/YumeDiskSCSI/YumeDiskSCSI`
-- 当前协议：`POST_READ_SLOT`、`POST_WRITE_SLOT`、`READ_ACK`、`WRITE_ACK_BATCH`
+- 当前协议：`READ_BATCH`、`WRITE_BATCH`、`WRITE_ACK_BATCH`
+
+下文的日志片段保留了当时的命令名（例如 `POST_READ_SLOT`、`READ_ACK`），这些名称只用于对照现场，读路径当前使用 `READ_BATCH`。
 
 ## 2. 统一排查思路
 

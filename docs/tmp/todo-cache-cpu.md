@@ -89,9 +89,9 @@ A2（32 KiB → 16 KiB）本轮不做：它同时改 cache 命中率和 v3 发�
 
 **cache 旋钮**
 
-- `NetworkCacheDefaults` 是 `temp_io_parallelism`、`dirty_scan_interval`、
-  `pre_write_slots`、`pre_write_ttl` 的唯一来源；tauri 和 rust-cli 都从这里取默认值，
-  不在调用点写第二份。
+- 当前 `rust-cli` 和 `tauri-client` 各自定义一套 `CACHE_*` 常量和 `NetworkCacheDefaults`，
+  两处值相同但代码不共享。恢复本轮时先把默认值收进 `cache` crate 的单一导出，再改两处
+  调用点；在此之前修改默认值必须同时改两份。
 - 降并发先改默认值再测，确认收益后保留；回填延迟用 4K 未命中读的 p99 观察。
 - 写回优先级在 cache worker 线程创建处设置（Windows `SetThreadPriority`
   `THREAD_PRIORITY_BELOW_NORMAL`），不改变前台线程优先级。
@@ -127,8 +127,8 @@ A2（32 KiB → 16 KiB）本轮不做：它同时改 cache 命中率和 v3 发�
 
 - **极简核心（第 1 条）**：先做能单独验证的最小改动，一项改动一次测量；不提前做
   可切换的多套模式，方案无效直接删掉。
-- **单一来源（第 3 条）**：`temp_io_parallelism` 等旋钮只在 `NetworkCacheDefaults`
-  定义默认值；编码许可数量只有一个常量；v3 收益门槛只在 v3 策略里。
+- **单一来源（第 3 条）**：恢复本轮时把 `temp_io_parallelism` 等默认值收进 `cache`
+  crate 的单一导出；当前两个宿主各有一份 `NetworkCacheDefaults`，修改时必须同时改两处。
 - **边界检查（第 4 条）**：并发数、扫描间隔、许可数量在配置入口校验，核心路径
   只处理合法值。
 - **删除优先（第 6 条）**：A3/A4/B1/B2 逐项测量，没有可测收益就删除，不保留开关。

@@ -1,12 +1,16 @@
 # Compact
 
 `compact/` 是数据面压缩子项目，包含 wire format、Rust 与 Go 两套编解码、选择策略和
-点对点基准座子。生产侧尚未接入。
+点对点基准座子。`network-core` 与 `server` 已接入版本 `1` / `2` / `3` 的编解码。
 
 ## 当前范围
 
-- 压缩码：raw、zstd-1、zstd-3、zstd-high、chunked-flate、solid-byte；
-- 策略：`cpu` / `balanced` / `network` 三档，按载荷类别和长度选择；
+- 压缩码：raw、zstd-1、zstd-3、zstd-high、delta-u32、shuffle16、solid-byte；
+  chunked-flate 只保留在 codec 和基准座子里，所有版本的解码器都拒绝它；
+- 版本：`0` raw/solid；`1` 按长度试 zstd；`2` cache 关的冻结静态表；`3` cache 开
+  的静态表套件；
+- 客户端按 cache 档广告版本集：cache 关 `{0,1,2}`，cache 开 `{0,1,2,3}`；
+  服务端能力集是 `{0,1,2,3}`，不感知缓存档；
 - 座子：语料矩阵、链路时间模型、策略与 oracle 对比、固定场景回放；
 - 一致性：Rust 和 Go 共用 `compact/vectors/v1/`，双向解码由两侧测试覆盖。
 

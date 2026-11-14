@@ -38,7 +38,7 @@
 
 - 系统侧取消逻辑只追到 `SCSI`
 - 宿主不维护额外的全链路取消协议
-- late `READ_ACK` / `WRITE_ACK_BATCH` 到达后，由 `SCSI` 判断对应系统请求是否已经取消或不存在
+- late `READ_BATCH` ack / `WRITE_ACK_BATCH` 到达后，由 `SCSI` 判断对应系统请求是否已经取消或不存在
 
 ## 盘管理
 
@@ -77,32 +77,32 @@
 
 1. 系统向 `YumeDiskSCSI` 发出 READ
 2. `YumeDiskSCSI` 为该请求分配 `eventId`
-3. `YumeDiskSCSI` 消费该 target 的 posted read slot
-4. `YumeDiskKMDF` 完成 App 的 `POST_READ_SLOT`
+3. `YumeDiskSCSI` 把该请求填入一个已投出的 `READ_BATCH` 槽
+4. `YumeDiskKMDF` 完成 App 的 `READ_BATCH`
 5. 宿主读视图读取数据
-6. `AppKernel` 把数据写进该槽的载荷区，下一次投这个槽时用 `READ_ACK_SLOT(eventId, data)` 一次完成「结算这笔读 + 挂回槽」
-7. `YumeDiskSCSI` 从载荷区复制数据、完成原始 READ SRB，并把同一个槽挂回该 target 的 posted read 队列
+6. `AppKernel` 把数据写进该槽的载荷区，下一次投批时在 `READ_BATCH_ACK` 里回送这笔读
+7. `YumeDiskSCSI` 结算 ack、从载荷区复制数据、完成原始 READ SRB；同一条 `READ_BATCH` 同时投出下一批槽
 
 ## 系统写盘流程
 
 1. 系统向 `YumeDiskSCSI` 发出 WRITE
 2. `YumeDiskSCSI` 为原始 WRITE 分配 `eventId`
 3. `YumeDiskSCSI` 按 write slot capacity 拆出 `seq/totalSeq`
-4. `YumeDiskSCSI` 消费该 target 的 posted write slots
-5. `YumeDiskKMDF` 完成 App 的 `POST_WRITE_SLOT`
+4. `YumeDiskSCSI` 把 fragment 填入已投出的 `WRITE_BATCH` 槽
+5. `YumeDiskKMDF` 完成 App 的 `WRITE_BATCH`
 6. 宿主暂存当前 fragment
-7. `AppKernel` 通过独立 `WRITE_ACK_BATCH` 确认一个或多个 `eventId + seq range`
+7. `AppKernel` 在下一批 `WRITE_BATCH` 里携带 ack，或通过独立 `WRITE_ACK_BATCH` 确认一个或多个 `eventId + seq range`
 8. `YumeDiskSCSI` 用 bitmap 落账，全部 fragment 确认后完成原始 WRITE SRB
 
 ## ACK 语义
 
-- 读侧结算与投槽合成一条 `READ_ACK_SLOT`：读数据跟着槽一起回来，因为那个槽本来就要重新投出去
-- 写侧没有这个载体，`WRITE_ACK_BATCH` 仍是唯一写确认入口
+- 读侧 ack 与投槽合并在同一条 `READ_BATCH`：读数据跟着上一批的 ack 回来，本批同时投出新槽
+- 写侧 ack 可以合并在下一批 `WRITE_BATCH` 里，也可以走独立的 `WRITE_ACK_BATCH`
 - `POST_WRITE_SLOT` 输入 payload 固定为空，不再携带 ACK trailer
 - 系统侧取消只追到 `SCSI`；`App` 只需要继续按正常路径回 ACK
 - `SCSI` 在 ACK 到达时再判断对应系统请求是否仍存在
 - 单个 ACK range 找不到 `eventId` 时，返回该 range 的失败结果，例如 `STATUS_NOT_FOUND`
-- 单个 range 失败不导致整条 `WRITE_ACK_BATCH` 命令失败
+- 单个 range 失败不导致整条控制命令失败
 - 重复 ACK、越界 ACK、未投递 seq ACK 必须被显式识别，便于定位 App 侧错误或取消竞态
 
 ## 取消模型
@@ -113,13 +113,13 @@
 
 - 系统侧 `Cancel / Reset / Remove / SessionClose` 只追到 `SCSI` request completion
 - `SCSI` 负责取消或失败完成原始系统 `READ/WRITE SRB`，并清理自己的 pending / issued request 状态
-- 已经发给 App 的 posted slot 不要求同步追回；App 可以继续按正常路径返回 `READ_ACK` 或 `WRITE_ACK_BATCH`
+- 已经发给 App 的 posted slot 不要求同步追回；App 可以继续按正常路径在 `READ_BATCH` / `WRITE_BATCH` 或 `WRITE_ACK_BATCH` 里回 ACK
 - 当 App 的 ACK 晚到时，由 `SCSI` 再判断原始系统请求是否还存在
 - 如果原始请求已不存在，`SCSI` 只把这次 ACK 当作 stale、cancelled 或 not found 处理，不重新拉起系统取消链路，也不把整盘判死
 
 读路径语义：
 
-- `READ_ACK` 到达时，如果 `EventId` 已不存在，`SCSI` 可以直接返回 `STATUS_NOT_FOUND` 或 `STATUS_CANCELLED`
+- `READ_BATCH` 里的 ack 到达时，如果 `EventId` 已不存在，`SCSI` 可以直接返回 `STATUS_NOT_FOUND` 或 `STATUS_CANCELLED`
 - 这类 late read ACK 只影响该事件本身，不影响后续读
 
 写路径语义：
@@ -154,8 +154,8 @@ ClosedLocked
 SystemReadSrb
   -> AllocateEventId
   -> PendingReadsByEventId
-  -> CompletePostedReadSlotToApp
-  -> READ_ACK_SLOT (结算这笔读 + 挂回同一个槽)
+  -> CompleteReadBatchToApp
+  -> READ_BATCH_ACK (结算这笔读并投出下一批槽)
   -> CopyToSrbBuffer
   -> SrbCompleted
 ```
@@ -220,7 +220,7 @@ session close 时必须覆盖全部 target，并额外关闭 KMDF 持有的 mini
 - 不允许建盘
 - 记录错误原因并退出
 
-### READ_ACK 错误
+### READ_BATCH ack 错误
 
 - 只失败完成对应 READ SRB
 - 不把磁盘判死
@@ -237,8 +237,8 @@ session close 时必须覆盖全部 target，并额外关闭 KMDF 持有的 mini
 
 在多盘方案下，核心验证不再是旧 `WAIT_EVENT` 能否走通，而是：
 
-- `POST_READ_SLOT` / `READ_ACK` 可以完成系统 probe read 和 steady-state read
-- `POST_WRITE_SLOT` / `WRITE_ACK_BATCH` 可以完成顺序和并发 write
+- `READ_BATCH` 可以完成系统 probe read 和 steady-state read
+- `WRITE_BATCH` / `WRITE_ACK_BATCH` 可以完成顺序和并发 write
 - `Q1T1 / Q8 / Q32` 不出现 100% 无读写假死
 - `Ctrl+C`、`RemoveAllDisks`、App 退出和 heartbeat 超时都能清理 pending slot 与 pending SRB
 - 多盘并发时不出现 adapter 级全局队列串扰

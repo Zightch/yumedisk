@@ -25,10 +25,14 @@
   - `AppKernel`
 - 主要宿主：
   - `windows/BackendRust`
+  - `windows/network-core`
   - `windows/tauri-client`
+- 服务端：
+  - `server/`
 - 辅助宿主与工具：
   - `windows/rust-cli`
   - `compact/`
+  - `cache/`
   - `mkfs/`
 
 ## 核心约定
@@ -37,5 +41,5 @@
 - `AppKernel` 只打开 `YumeDiskKMDF` 自定义设备接口。
 - `YumeDiskKMDF` 负责 session/watchdog/transport。
 - `YumeDiskSCSI` 负责系统可见磁盘和 SRB completion。
-- 数据面只保留 `POST_READ_SLOT`、`POST_WRITE_SLOT`、`READ_ACK`、`WRITE_ACK_BATCH`。
+- 数据面读路径只保留 `READ_BATCH`，写路径只保留 `WRITE_BATCH` 与 `WRITE_ACK_BATCH`，另有盘级事件槽。
 - `mkfs` 是独立离线工具，不参与运行期介质面。

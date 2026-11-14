@@ -1,19 +1,8 @@
 # 接入方式
 
-模块稳定后再改 `network-core` 和 `server`。当前生产代码保持原样。
+本文记录 `network-core` 和 `server` 当前的接入位置、版本门槛和回退方法。
 
-## 顺序
-
-1. 用当前策略跑一份基线报告，提交到 `compact/rust/target/` 之外的位置或作为发布附件。
-2. 两侧先接入**解码**：能解 0、1、2、255，也能解 3、4。
-3. 两侧再接入**编码**：策略可以开始返回 3、4。
-4. 删除原来的 `encode_data_plane_payload_with_config`、
-   `try_zstd_payload`、`minimum_compression_savings` 等重复实现。
-5. 跑协议测试和端到端场景，确认 wire 字节下降且没有新增解码错误。
-
-第 2 步完成前，任何一侧都不能发送 3 或 4。
-
-## network-core
+## 依赖
 
 `windows/network-core/Cargo.toml`：
 
@@ -21,26 +10,6 @@
 [dependencies]
 compact = { path = "../../compact/rust" }
 ```
-
-`protocol_client/io.rs`：
-
-- `ReadAtResponse::decode_response` 调用
-  `context.decode(body[0], &body[1..], expected_length)`；
-- `WriteAtRequest::encode_request_with_config` 调用
-  `context.encode_with_fallback(codec, &self.data)`；
-- 解码错误统一映射为 `ProtocolClientError::InvalidBody(labels.*)`；
-- `CodecContext` 不是 `Sync`，按连接或按编解码线程持有，不要每次请求新建。
-
-压缩码选择：
-
-```rust
-let codec = compact::select_for(&data, profile);
-let encoded = context.encode_with_fallback(codec, &data)?;
-```
-
-`profile` 从运行配置读取，默认 `Balanced`。
-
-## server
 
 `server/go.mod`：
 
@@ -50,56 +19,77 @@ require yumedisk/compact v0.0.0
 replace yumedisk/compact => ../compact/go
 ```
 
-`internal/proto/compression.go`：
+## 客户端
 
-- `encodeDataPlanePayloadWithConfig` 改为调用
-  `encoder.EncodeWithFallback(compact.SelectFor(data, profile), data)`；
-- `decodeDataPlanePayload` 改为调用
-  `encoder.Decode(compress, payload, int(expectedLength))`；
-- 错误映射为现有的 `ErrSessionBody`；
-- `Encoder` 不是并发安全的。按连接持有，或用 `sync.Pool` 在 goroutine 之间复用。
+`windows/network-core` 在数据面按 session 当前版本编解码：
 
-```go
-var encoderPool = sync.Pool{
-    New: func() any {
-        encoder, _ := compact.NewEncoder()
-        return encoder
-    },
-}
+- `disk_session/data_plane.rs` 用 `CompactContext` 解码 `ReadAt` 响应，编码 `WriteAt` 请求；
+- 版本 `0` 直接处理 raw/solid，不进入 `CompactContext`；
+- 一个 session 持有一个 `CompactContext`，不按请求重建；
+- 解码失败映射为 `InvalidBody`，不把错误载荷交给上层。
 
-encoder := encoderPool.Get().(*compact.Encoder)
-defer encoderPool.Put(encoder)
-```
+客户端按挂载 cache 档和压缩开关决定广告版本集：
 
-`NewEncoder` 的错误不能在 `sync.Pool.New` 里静默吞掉。接入时在启动阶段预创建至少
-一个 encoder，确认初始化成功后，再允许 `Pool.New` 使用同一个构造路径；初始化失败
-应让进程启动失败。
+- 压缩关：`{0}`
+- 压缩开 + cache 关：`{0, 1, 2}`
+- 压缩开 + cache 开：`{0, 1, 2, 3}`
 
-## 档位配置
+`SessionOpen` 打开后 session 固定是 Paused + 版本 `0`。客户端随后发送
+`CompactRenegotiate`，把广告版本集交给服务端；收到选中版本后发送 `SessionResume`，
+再进入 `SessionDescribe` 和数据面。
 
-两侧配置项同名，取值 `cpu` / `balanced` / `network`，默认 `balanced`。
-当前客户端和服务端的 `compression_enabled` 语义保持不变：
+运行中切换 cache 或压缩开关时，客户端调用 `DiskSession::renegotiate_compact`：
 
-- 关闭压缩：直接走 raw，不调用策略；
-- 打开压缩：调用策略和收益回退。
+1. 停止新的数据请求进入；
+2. 发送 `SessionPause`；
+3. 等待 pause 响应；
+4. 把该 session 已排队但未发送的压缩帧改写为 raw；
+5. 发送 `CompactRenegotiate`；
+6. 发送 `SessionResume`；
+7. 恢复数据请求。
 
-`compression_enabled` 的默认值差异（服务端默认开、客户端默认关）在接入时一并统一，
-否则会出现单向压缩。具体默认值由产品决定，接入前先定下来。
+后续新进入队列的请求使用重协商后的版本。
+
+## 服务端
+
+服务端在两个位置接入：
+
+- `server/internal/proto/compression.go` 提供与 Go `compact` 包之间的编解码；
+- `server/internal/storer/gateway/data_plane_semantics.go` 按 session 当前版本处理
+  `ReadAt` / `WriteAt`，并处理 `CompactRenegotiate`。
+
+服务端能力集由 `proto.ServerCompactVersions` 决定：
+
+- `compression_enabled = true`：`{0, 1, 2, 3}`
+- `compression_enabled = false`：`{0}`
+
+会话打开时同样处于 Paused + 版本 `0`。服务端只在 Paused 状态接受
+`CompactRenegotiate`，选中双方最大公共 `>0` 版本；没有公共版本时选 `0`，并在双方都有
+`>0` 版本时返回 `warning = 1`。
+
+`SessionPause` 的成功响应要等该 session 已准入的数据任务完成并排空后发送。
+重协商成功后，服务端把该 session 已排队但未发送的读响应帧改写为 raw，并把新版本用于
+后续请求。
+
+## 并发与上下文
+
+`CompactContext` / `compact.Context` 不是并发安全的编解码器容器：
+
+- 客户端按 session 持有 `CompactContext`，同一 session 的请求由该对象串行取上下文；
+- 服务端按版本各用一个 `sync.Pool` 复用 `compact.Context`，`Get` / `Put` 在同一笔请求内成对出现，同一个 `Context` 不会同时被两个 goroutine 使用。
 
 ## 测试
 
 - `compact/rust`：`cargo test --features bench`
 - `compact/go`：`go test ./...`
-- `network-core`：原有协议测试中直接断言压缩码和 body 的用例需要按新策略更新；
-  断言“解码后字节一致”的用例保持不变。
-- `server`：`internal/proto/compression_test.go` 同样区分解码一致性和编码码值。
-- 端到端：至少覆盖 `random-4k-cache-off`、`random-4k-cache-32k`、
-  `sequential-1m` 三类请求，确认 wire 字节和延迟变化方向与座子一致。
+- `network-core`：协议测试断言解码后字节一致，并区分解码一致性与压缩码值；
+- `server`：`internal/proto/compression_test.go` 覆盖 code 边界和版本拒绝；
+- 端到端：覆盖 cache 关 / cache 开的 4K 随机读写与顺序读写，确认 wire 字节和延迟变化
+  方向与座子一致。
 
 ## 回退
 
-新码只在双方都支持解码后发送。需要回退时：
-
-- 把策略档位调回 `cpu`，或关闭压缩；
-- 不需要回滚 wire format，也不需要改协议版本号；
-- 已发送的 3、4 载荷仍由新解码器处理。
+- 关闭挂载 cache 后重新协商，客户端广告集退回 `{0,1,2}`；
+- 关闭压缩后服务端能力集退回 `{0}`；
+- 两种回退都不改 wire format，也不改协议版本号；
+- 已经发出的旧版本帧由接收端按该 session 的当前版本解码。

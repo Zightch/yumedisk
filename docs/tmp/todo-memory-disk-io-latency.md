@@ -46,7 +46,7 @@
 
 ## 2. 当前现状
 
-2026-10-18 的现状与优化前基线 `56d18906`（2026-10-15 18:48，性能改造开始前的最后一个提交）的对照。两边都是默认参数（`queue_depth=96` / `read_workers=12` / `write_workers=12`，源码里的 `DEFAULT_*` 逐项相同），都在同一次开机内重建盘并 NTFS 4096 格式化 `X:`，DiskSpd 参数与 §7 一致；现状构建来自工作树（写 ack 直连端点，见 §2.4）`rust-cli-wackdirect.exe`，SHA-256 `7facade4…5561`。本轮第三方 ImDisk 内存盘 `Y:` 不在（`Get-Disk` 只有系统盘与 YumeDisk），窗口健康改由读组判断：4K Q1/Q8 读比 `fc9633f` 那轮快约 13%，1M 读持平，所以写组的倍数只会被低估。
+2026-10-18 的现状与优化前基线 `56d18906`（2026-10-15 18:48，性能改造开始前的最后一个提交）的对照。两边都是当时的默认参数（`queue_depth=96` / `read_workers=12` / `write_workers=12`，与当时源码里的 `DEFAULT_*` 逐项相同；当前默认已改为 `4/4`），都在同一次开机内重建盘并 NTFS 4096 格式化 `X:`，DiskSpd 参数与 §7 一致；现状构建来自工作树（写 ack 直连端点，见 §2.4）`rust-cli-wackdirect.exe`，SHA-256 `7facade4…5561`。本轮第三方 ImDisk 内存盘 `Y:` 不在（`Get-Disk` 只有系统盘与 YumeDisk），窗口健康改由读组判断：4K Q1/Q8 读比 `fc9633f` 那轮快约 13%，1M 读持平，所以写组的倍数只会被低估。
 
 | 用例 | 优化前 MiB/s | 优化前 IOPS | 现在 MiB/s | 现在 IOPS | 倍数 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -185,7 +185,7 @@ issue 变便宜后批从约 3.2 掉到约 1.2（刷写线程一被唤醒就把�
 ### 2.7 2026-10-18 读批几何与 offered depth（CDM 差距的真正来源）
 
 - **先否掉 `read_split`**：`DiskQueueReadSrb` 在 `ReadSplitBytes==0` 时取 `splitBytes = DataLength`，即不拆；AppKernel 的 `PayloadStride` 起步值是扇区大小，但 `AkDiskReadBatchEnsureStride` 在拷贝前按事件 `DataLength` 放大，4K 读仍是一个 4K 事件。`read_split` 只影响**大于该值**的 SRB，4096 会把 1M 读拆成 256 个事件（SEQ1M Q1 读 1,401 → 91 MiB/s），所以 4K 及以下不要设。此前「默认 0 → 512 步长导致 4K 读只有 8k」的记录作废。
-- **真正变量是批几何**：默认 `queue_depth=96 / read_workers=12` 给出每 worker 8 槽，但 CDM Q32T1 只有 32 笔处理中，12 个组平均 2.4 笔/批，批凑不满只能等 10 ms 冲刷。`AKPROBE read` 对照：`96/12` → `avgbatch=2.38`、`rt_avg_us=808`、4K Q32 读 8,054 IOPS；`96/4` → `avgbatch=5.42`（改动前）/ `180 µs`、39,593 IOPS；`32/4` → `avgbatch=7.99`、`47 µs`、58,920–64,344 IOPS。
+- **真正变量是批几何**：当时默认 `queue_depth=96 / read_workers=12` 给出每 worker 8 槽，但 CDM Q32T1 只有 32 笔处理中，12 个组平均 2.4 笔/批，批凑不满只能等 10 ms 冲刷。`AKPROBE read` 对照：`96/12` → `avgbatch=2.38`、`rt_avg_us=808`、4K Q32 读 8,054 IOPS；`96/4` → `avgbatch=5.42`（改动前）/ `180 µs`、39,593 IOPS；`32/4` → `avgbatch=7.99`、`47 µs`、58,920–64,344 IOPS。
 - **改动**：默认读 worker 12 → 4；起始批大小 `min(ceil(depth/workers), 8)`，批缓冲仍按满批分配，AIMD 上限不变；回升条件由「排队读非零」收紧为「排队读 ≥ 本批已投槽数」，消除 Q32 上 8→9…24→8 的振荡（`avgbatch` 曾只有 5.7–6.1）。
 - **结果**：CDM 等价 profile 的 RND4K Q32 读 8,054 → 23,119 IOPS（31.5 → 90.3 MiB/s，×2.87），Q32 写 7,879 → 18,091（×2.30），SEQ1M Q8 读 3,208 → 6,167 MiB/s（×1.92）。RND4K Q1 读 1,853 → 1,626（−12%），profile 末尾的状态压低延迟敏感用例，standalone 同构建 Q1 为 2,937 IOPS；下一步查这条状态路径。
 - 实现与完整表见 [`docs/progress/2026-10-18.md`](../progress/2026-10-18.md) 的「读批几何形状与 offered depth」；原始输出在 `Z:\share\perf-20261018\split-ab\cdm-w4{,b,c}\`。
@@ -588,7 +588,7 @@ ack 那条路的处置：应用侧 154 µs 的派发里，绝大部分是 KMDF �
 
 ### 6.8 语言风格原则
 
-- 沿用项目已有术语：slot、SRB、session、target、staging、`READ_ACK`、`POST_READ_SLOT`。
+- 沿用项目已有术语：slot、SRB、session、target、staging、`READ_BATCH`、`WRITE_BATCH`。
 - 进度和 TODO 的表述落到执行者、动作、对象和可观察结果，例如「驱动侧每投一个 slot 调一次 `IoQueueWorkItem`」，不写「slot 提交路径存在开销」。
 - 禁止词表见 [`docs/rules/documentation-rules.md`](../rules/documentation-rules.md)。「在飞」改写成「处理中的 X」「未完成的 X」；「钉住」这类词改写成「确定下来」「证实」「固定」等具体说法。
 

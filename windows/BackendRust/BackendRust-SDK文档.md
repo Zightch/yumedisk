@@ -249,7 +249,7 @@ pub struct ManagedDiskSnapshot {
 | `diagnostic_handle()` | `BackendDiagnosticHandle` | 取一个弱引用、非阻塞的诊断句柄 |
 | `find_first_free_target()` | `u32` | 找首个空闲 target，耗尽时返回 `255` |
 | `create_managed_disk()` | `bool` | 建盘 |
-| `try_create_managed_disk()` | `Result<u32, Box<dyn Media>>` | 建盘，失败时返还 media |
+| `try_create_managed_disk(disk_config, media, out_error_text)` | `Result<u32, Box<dyn Media>>` | 建盘，失败时返还 media |
 | `notify_managed_disk_data_changed()` | `bool` | 对单盘同步下发 `data_changed` 通知 |
 | `remove_managed_disk()` | `bool` | 删单盘 |
 | `remove_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 删单盘并返还 media |

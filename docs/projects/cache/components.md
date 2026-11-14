@@ -13,7 +13,7 @@
 ```text
 BackendRust
    <-> NetworkMedia
-        ├─ mux -> DiskSession
+        ├─ 路径选择 -> DiskSession
         └─ cache
              ├─ touched
              ├─ orchestration

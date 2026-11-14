@@ -7,10 +7,10 @@
 这里只记录跨模块事实：
 
 - session 建立、保活与销毁
-- `POST_READ_SLOT`
-- `POST_WRITE_SLOT`
-- `READ_ACK`
+- `READ_BATCH`
+- `WRITE_BATCH`
 - `WRITE_ACK_BATCH`
+- `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT`
 - 磁盘暴露、移除与清理
 - 取消、late ACK、失效事实
 - 并发与锁
@@ -31,10 +31,10 @@
 ## 固定约定
 
 - 数据面只保留一条 app-owned slot queue
-- 当前数据面命令只保留 `POST_READ_SLOT`、`POST_WRITE_SLOT`、`READ_ACK`、`WRITE_ACK_BATCH`
-- `POST_WRITE_SLOT` 只提交写槽，不捎带 ACK trailer
+- 当前数据面命令只保留 `READ_BATCH`、`WRITE_BATCH`、`WRITE_ACK_BATCH` 和盘级事件槽
+- `WRITE_BATCH` 的请求可以携带上一批写 fragment 的 ack；`POST_WRITE_SLOT` 只提交写槽，不捎带 ack
 - 系统侧取消只在 `YumeDiskSCSI` 处理
-- late `READ_ACK` / `WRITE_ACK_BATCH` 由 `YumeDiskSCSI` 按 stale、cancelled、not found 处理
+- late `READ_BATCH` ack / `WRITE_ACK_BATCH` 由 `YumeDiskSCSI` 按 stale、cancelled、not found 处理
 - session close 的顺序固定为 `RemoveAllDisks | SessionClose -> drain in-flight slot I/O -> close miniport handle`
 - `YumeDiskKMDF` 只持有 session、watchdog、miniport transport
 - `YumeDiskSCSI` 只持有 per-target request、slot 和 SRB completion

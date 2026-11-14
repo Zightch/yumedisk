@@ -75,7 +75,7 @@
 - `SessionLock` 使用 `WDFWAITLOCK`，只用于 open、heartbeat、cleanup、watchdog、close miniport handle 等低频生命周期路径
 - `PendingSlotCount` 和 `InFlightRequestCount` 使用 interlocked 计数，cleanup/watchdog 用 `KEVENT` drain
 
-`SessionLock` 不得成为 `POST_READ_SLOT` / `POST_WRITE_SLOT` 的高频准入锁。数据面准入应采用原子 state/generation + pending ref：
+`SessionLock` 不得成为 `READ_BATCH` / `WRITE_BATCH` / `SUBMIT_SLOT` 的高频准入锁。数据面准入应采用原子 state/generation + pending ref：
 
 ```text
 read active state/generation
@@ -153,24 +153,23 @@ complete slot SRB
 free slot object
 ```
 
-### READ_ACK_SLOT
+### READ_BATCH ack 结算
 
 ```text
-lock ReadQueueLock
-find request by EventId
-remove request from pending list
-update counters
-unlock
+for each ack in this batch:
+    lock ReadQueueLock
+    find request by EventId
+    remove request from pending list
+    update counters
+    unlock
 
-validate data length / payload VA
-copy slot payload to original SRB
-complete original READ SRB
-free request
-
-post the same slot again
+    validate data length / payload VA
+    copy slot payload to original SRB
+    complete original READ SRB
+    free request
 ```
 
-合并命令在同一笔调用里先做上面这段结算，再把槽挂回 posted 队列。结算过程不持有 `ReadQueueLock`：这笔调用跑在提交线程的栈上，而完成原始 SRB 会走存储栈的完成路径。
+`READ_BATCH` 在同一笔调用里先做上面这段结算，再投出本批读槽。结算过程不持有 `ReadQueueLock`：这笔调用跑在提交线程的栈上，而完成原始 SRB 会走存储栈的完成路径。
 
 ### WRITE_ACK_BATCH
 

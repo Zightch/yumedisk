@@ -8,7 +8,6 @@
 
 - `NetworkMedia`
 - `DiskSession`
-- `mux`
 - `cache`
 - `AtIo`
 
@@ -17,7 +16,6 @@
 ```text
 BackendRust / host runtime
   -> NetworkMedia
-     -> mux
      -> cache
      -> AtIo
      -> DiskSession
@@ -34,6 +32,7 @@ BackendRust / host runtime
 - 实际容量范围判断
 - 只读语义承载
 - 选择直通路径或缓存路径
+- 接受任意起始字节和任意长度，不做对齐、拼接、裁剪
 - 持有 invalidation handler
 
 它不负责：
@@ -56,16 +55,6 @@ BackendRust / host runtime
 - 在发单次共享数据面请求前吸收 `60KiB` 拆片限制
 - `Close`
 
-### `mux`
-
-负责路径复用和分流。
-
-职责范围：
-
-- 接受任意起始字节和任意长度
-- 不负责对齐、拼接、裁剪
-- 不负责缓存内部策略
-
 ### `cache`
 
 负责：
@@ -86,6 +75,7 @@ BackendRust / host runtime
 - `ro` 继续直通 `DiskSession`
 - `DiskSession` 继续只是远端 I/O 通道，不感知上层缓存细节
 - `temp` 文件只归 `cache` 管
+- `rust-cli` 和 `tauri-client` 各自实现一份 `NetworkMedia`，结构一致，代码不共享；修改一处时要同步另一处
 
 ## 结构图
 

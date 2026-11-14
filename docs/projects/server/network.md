@@ -49,7 +49,7 @@
 - 打开本地介质
 - 主动连接 gateway
 - 发送 `Hello -> transport -> StorerRegister`
-- 在 route connection 上承接 `SessionOpen / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice`
+- 在 route connection 上承接 `SessionOpen / SessionPause / SessionResume / CompactRenegotiate / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice`
 - 在 `rw` 写入 committed 后，向受影响 `ro session` 发 `SessionDataChangedNotice`
 - 维护 gateway 主动喂狗的 `LinkHeartbeat` watchdog
 
@@ -284,6 +284,16 @@ gateway 当前实现策略为：
 
 也就是说，open 失败的具体业务含义属于 server 实现约定，不再写进 network 协议。
 
+## 会话暂停、恢复与压缩重协商当前约定
+
+- `SessionOpen` 成功时，gateway 和 storer 都把该 session 记为 Paused + compact 版本 `0`
+- client 的 `CompactRenegotiate` 经 gateway 转发到 storer；storer 选版本并安装，gateway 把同一版本记录到该 session 的 client-facing 连接上
+- `SessionPause` 到达时，gateway 先停止该 session 的 normal 输出，再转发给 storer
+- storer 收到 `SessionPause` 后停止接受该 session 的新数据请求，并等待已准入的数据任务完成；gateway 也等本连接已准入的数据任务把响应排入 writer，再返回 PauseAck
+- 重协商响应返回 client 前，gateway 把该 session 已排队但未发送的普通读响应帧从压缩结果改写为 raw；storer 对自己的 normal 队列做同样处理
+- 重协商成功后新进入队列的请求使用新版本
+- `SessionResume` 成功后，两端恢复该 session 的 normal 输出
+
 ## gateway-storer route 约定
 
 当前 gateway 程序对外 route 逻辑固定为：
@@ -303,7 +313,7 @@ TCP
   -> Hello/bootstrap
   -> transport
   -> StorerRegister
-  -> SessionOpen / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice
+  -> SessionOpen / SessionPause / SessionResume / CompactRenegotiate / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice
 ```
 
 当前 `role=whole` 的固定路由约定为：
@@ -353,9 +363,9 @@ TCP
 当前 server 侧控制帧发送约定固定为：
 
 - handler 产生的控制 response 统一经 `transport.Runtime.WriteResponsePayload(...)` 写回，由 transport 层自动判定是否进入 `urgent`
-- `client-gateway` 边上的 `AuthStart`、`AuthFinish`、`SessionOpen`、`SessionDescribe`、`ConnHeartbeat` response，以及 `SessionCloseNotice`，当前都按 `urgent control` 发送
-- `gateway-storer` 边上的 `StorerRegister`、`SessionOpen`、`SessionDescribe`、`LinkHeartbeat` response，以及 `SessionCloseNotice`，当前都按 `urgent control` 发送
-- `gateway -> storer` 主动发起的 `StorerRegister`、`SessionOpen`、`SessionDescribe`、`LinkHeartbeat` request，当前也走 `urgent control`
+- `client-gateway` 边上的 `AuthStart`、`AuthFinish`、`SessionOpen`、`SessionDescribe`、`SessionPause`、`SessionResume`、`CompactRenegotiate`、`ConnHeartbeat` response，以及 `SessionCloseNotice`，当前都按 `urgent control` 发送
+- `gateway-storer` 边上的 `StorerRegister`、`SessionOpen`、`SessionDescribe`、`SessionPause`、`SessionResume`、`CompactRenegotiate`、`LinkHeartbeat` response，以及 `SessionCloseNotice`，当前都按 `urgent control` 发送
+- `gateway -> storer` 主动发起的 `StorerRegister`、`SessionOpen`、`SessionDescribe`、`SessionPause`、`SessionResume`、`CompactRenegotiate`、`LinkHeartbeat` request，当前也走 `urgent control`
 - `ReadAt`、`WriteAt`、`SessionDataChangedNotice` 继续走普通发送序列
 
 当前异步 notice / 转发链的约定固定为：

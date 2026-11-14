@@ -6,7 +6,6 @@
 
 - `NetworkMedia`
 - `DiskSession`
-- `mux`
 - `cache`
 - `AtIo`
 

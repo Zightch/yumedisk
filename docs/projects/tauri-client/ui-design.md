@@ -848,7 +848,7 @@ UI 通过 Tauri command 调用宿主能力。
 启动与重试流程：
 
 - 启动链固定为“`restore_client_state -> query_home_disk_list -> open_app_session -> notify_app_session_ready -> 网络盘恢复协调器 -> 退出启动覆盖 -> 自动挂载`”。
-- 网络盘无效恢复链固定为“`retry_invalid_network_disks -> recovery intent -> endpoint 级 Auto auth/open/describe -> 按配置自动挂载`”。
+- 网络盘无效恢复链固定为“`retry_invalid_network_disks -> recovery intent -> endpoint 级 Auto auth/open/renegotiate/resume/describe -> 按配置自动挂载`”。
 - 重试不重复执行 `restore_client_state`，也不重建整个主页。
 
 ## 14. 配置持久化

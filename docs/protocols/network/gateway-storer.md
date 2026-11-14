@@ -27,7 +27,7 @@ TCP
   -> Hello/bootstrap
   -> transport
   -> StorerRegister
-  -> SessionOpen / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice
+  -> SessionOpen / CompactRenegotiate / SessionResume / SessionDescribe / ReadAt / WriteAt / SessionCloseNotice
 ```
 
 其中：
@@ -68,6 +68,9 @@ TCP
 | `0x04` | `SessionDescribe` | req/resp |
 | `0x05` | `SessionCloseNotice` | notice |
 | `0x06` | `SessionDataChangedNotice` | notice |
+| `0x07` | `SessionPause` | req/resp |
+| `0x08` | `SessionResume` | req/resp |
+| `0x09` | `CompactRenegotiate` | req/resp |
 | `0x10` | `ReadAt` | req/resp |
 | `0x11` | `WriteAt` | req/resp |
 
@@ -78,6 +81,9 @@ TCP
 - `StorerRegister` request/response
 - `SessionOpen` request/response
 - `SessionDescribe` request/response
+- `SessionPause` request/response
+- `SessionResume` request/response
+- `CompactRenegotiate` request/response
 - `LinkHeartbeat` request/response
 - `SessionCloseNotice`
 
@@ -123,7 +129,7 @@ TCP
 一旦注册成功，协议层承认以下事实：
 
 - 这条 route connection 绑定声明的 `disk_id`
-- gateway 后续可在该 route 上发 `SessionOpen / SessionDescribe / ReadAt / WriteAt`
+- gateway 后续可在该 route 上发 `SessionOpen / SessionPause / SessionResume / CompactRenegotiate / SessionDescribe / ReadAt / WriteAt`
 
 ## Route-Facing SessionOpen
 
@@ -144,35 +150,23 @@ TCP
 
 - `status_code = OK`
 - 响应头 `session_id = upstream_session_id`
+- 响应体为空
 
-成功响应体是否携带附加负载，由实现决定，协议层不解释。
+打开成功后的 upstream session 处于 Paused，compact 版本为 `0`。
 
 ### 失败响应
 
 协议层只定义 open 失败这一事实，不定义统一失败业务语义。
 
-## SessionOpen
+## Route-Facing 会话控制
 
-### 请求 body
+`SessionPause` / `SessionResume` / `CompactRenegotiate` 由 gateway 在 client 请求到达时转发到该 session 所在的 route。请求与成功响应的 body 形状与 [client-gateway](client-gateway.md) 相同：
 
-```text
-version_count: u8
-compact_versions: u16[version_count]
-```
-
-- 由 gateway 从 client-facing `SessionOpen` 原样转发
-- 不再携带 `auth_id`；这条边的认证由 `StorerRegister` 完成
-
-### 成功响应 body
-
-```text
-selected_compact_version: u16
-server_version_count: u8
-warning: u8
-server_compact_versions: u16[server_version_count]
-```
-
-storer 负责选择版本并返回完整服务端版本集；gateway 只透传。
+- `SessionPause` / `SessionResume`：请求 body 和成功响应 body 都为空
+- `CompactRenegotiate`：请求携带 client 版本集；成功响应携带 `selected_compact_version`、`warning` 和完整服务端版本集
+- 版本由 storer 选择；gateway 把选中的版本记录为这条 session 在 client-facing 连接上的当前版本
+- `SessionPause` 的成功响应在 storer 排空该 session 已准入的数据任务后返回
+- `SessionResume` 成功后，storer 恢复执行该 session 的 `ReadAt` / `WriteAt`
 
 ## Route-Facing SessionDescribe
 
@@ -197,6 +191,9 @@ metadata 由 `storer` 提供，gateway 只负责按 session 映射转发。
 注册成功后，这条边承载：
 
 - `SessionDescribe`
+- `SessionPause`
+- `SessionResume`
+- `CompactRenegotiate`
 - `ReadAt`
 - `WriteAt`
 - `SessionDataChangedNotice`
@@ -293,7 +290,7 @@ notice body 与 `reason_code` 定义见 [data-plane](data-plane.md)。
 
 - route transport 断开时，该 route 下 session 全部失效
 - `LinkHeartbeat` 失败时，该 route 可以被判定为失效
-- route 失效后，gateway 不能再把新的 `SessionOpen / SessionDescribe / ReadAt / WriteAt` 发到该 route
+- route 失效后，gateway 不能再把新的 `SessionOpen / SessionPause / SessionResume / CompactRenegotiate / SessionDescribe / ReadAt / WriteAt` 发到该 route
 - `storer` 不对 session 维护独立 TTL；session 生命周期由 `SessionCloseNotice`、route 失效和 connection 断开决定
 
 至于：

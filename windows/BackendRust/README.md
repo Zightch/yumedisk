@@ -1,6 +1,6 @@
 # BackendRust
 
-`BackendRust` 是 `BackendCore` 的 Rust 版重建项目。
+`BackendRust` 是用户态宿主运行时的 Rust 实现。
 
 ## 当前定位
 

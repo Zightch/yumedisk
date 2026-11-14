@@ -86,18 +86,18 @@ Windows storage stack
 
 最终数据面只允许 app-owned slot queue：
 
-- `POST_READ_SLOT`
-- `POST_WRITE_SLOT`
-- `READ_ACK`
+- `READ_BATCH`
+- `WRITE_BATCH`
 - `WRITE_ACK_BATCH`
+- `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT`
 
-旧 `WAIT_EVENT -> inline data -> READ_REPLY/WRITE_ACK` 模型只作为历史基线和故障排查背景，不再作为目标实现。
+旧 `WAIT_EVENT -> inline data -> READ_REPLY/WRITE_ACK` 模型和逐槽读命令只作为历史基线和故障排查背景，不再作为目标实现。
 
 ### 3.5 状态归属唯一
 
 - `YumeDiskKMDF` 只拥有 session、watchdog、miniport handle 和 App request 生命周期。
 - `YumeDiskSCSI` 最终只拥有 per-target posted slots、pending reads/writes、eventId 和 SRB completion。
-- 用户态宿主最终只拥有介质、配置和盘运行时状态；`AppKernel` 负责 per-disk workers、queue depth、READ_ACK 和 WRITE_ACK_BATCH flush。
+- 用户态宿主最终只拥有介质、配置和盘运行时状态；`AppKernel` 负责 per-disk workers、queue depth、`READ_BATCH` 和 `WRITE_BATCH` / `WRITE_ACK_BATCH` flush。
 
 不要回到 adapter 级共享数据面队列，也不要让多盘共享 App 全局 worker pool。
 
@@ -136,7 +136,7 @@ Windows storage stack
 2. `YumeDiskSCSI` 分配 `eventId`，把请求挂入该 target 的 `PendingReadsByEventId`。
 3. `YumeDiskSCSI` 消费一个 posted read slot，填写 `eventId/lba/count`，经 `YumeDiskKMDF` 完成给 App。
 4. `AppKernel` 调用宿主介质读视图读取数据。
-5. `AppKernel` 通过 `READ_ACK` 把数据回送给驱动。
+5. `AppKernel` 通过 `READ_BATCH` 把上一批的 ack 和本批读槽一起回送给驱动。
 6. `YumeDiskSCSI` 将数据复制到原始 SRB buffer 并完成 READ SRB。
 
 ### 4.4 正常写路径
@@ -145,7 +145,7 @@ Windows storage stack
 2. `YumeDiskSCSI` 分配 `eventId`，按 write slot 容量拆成 `seq/totalSeq` fragment。
 3. `YumeDiskSCSI` 消费 posted write slots，把 fragment 数据填入 App slot。
 4. `AppKernel` 调用宿主暂存写入当前 fragment。
-5. `AppKernel` 用独立 `WRITE_ACK_BATCH` 按 `eventId + seq range` 落账。
+5. `AppKernel` 在下一批 `WRITE_BATCH` 请求里携带 ack，或用独立的 `WRITE_ACK_BATCH` 落账。
 6. `YumeDiskSCSI` 用 bitmap 记录 ACK；全部 fragment 落账后完成原始 WRITE SRB。
 
 ### 4.5 退出与清理

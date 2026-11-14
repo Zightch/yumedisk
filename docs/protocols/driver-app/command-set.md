@@ -20,15 +20,18 @@
 - `CREATE_DISK`
 - `REMOVE_DISK`
 - `REMOVE_ALL_DISKS`
+- `HEARTBEAT`
+- `NOTIFY_DATA_CHANGED`
 - `QUERY_DEBUG_STATE`
 
 ### 当前数据面命令
 
-- `POST_READ_SLOT`：投一个空读槽，槽上不带待结算的读
-- `READ_ACK_SLOT`：结算该槽上一笔读，并把同一个槽挂回去，一次命令完成两件事
-- `POST_WRITE_SLOT`
-- `READ_ACK`：单笔结算通道，驱动侧保留；应用侧当前只用 `READ_ACK_SLOT`
-- `WRITE_ACK_BATCH`
+- `READ_BATCH`：一条命令同时携带上一批的 ack 和本批的读槽
+- `WRITE_BATCH`：一条命令同时携带上一批的 ack 和本批的写槽
+- `WRITE_ACK_BATCH`：单独提交写 fragment 的 ack
+- `POST_WRITE_SLOT`：单槽写预投；批量路径使用 `WRITE_BATCH`
+- `SUBMIT_SLOT` / `CANCEL_SLOT`：单槽提交与取消
+- `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT`：每盘的盘级事件槽
 
 ### 私有 miniport 控制命令
 
@@ -80,34 +83,54 @@ typedef struct _YUMEDISK_READ_SLOT_EVENT {
 规则：
 
 - `EventId` 在 session 内单调递增，不复用
-- steady-state 下，`READ_ACK.EventId` 应命中 `PendingReadsByEventId`
-- 如果系统侧该 read 已经在 `SCSI` 内被取消、reset、remove 或 session close 清掉，`READ_ACK` 允许晚到
-- late `READ_ACK` 由 `SCSI` 判断为 stale、cancelled 或 not found，而不是要求 `App` 参与整条取消回传
-- `READ_ACK.DataLength` 必须匹配 pending read，除非 `IoStatus` 为失败
+- steady-state 下，`READ_BATCH_ACK.EventId` 应命中 `PendingReadsByEventId`
+- 如果系统侧该 read 已经在 `SCSI` 内被取消、reset、remove 或 session close 清掉，`READ_BATCH_ACK` 允许晚到
+- late `READ_BATCH_ACK` 由 `SCSI` 判断为 stale、cancelled 或 not found，而不是要求 `App` 参与整条取消回传
+- `READ_BATCH_RESULT.AckFailureCount` 非零表示这批里有 ack 被拒绝，`AckFailureStatus` 给出第一个失败状态
 - READ 失败只影响对应 READ SRB
 
-## READ_ACK_SLOT
+## READ_BATCH
 
-一次控制调用做两件事：结算该槽上一次投出去的读，再把同一个槽挂回该 target 的 posted read 队列。
+一条控制调用同时做两件事：结算上一批读的 ack，再投出下一批读槽。
 
 ```c
-typedef struct _YUMEDISK_READ_ACK_SLOT {
+typedef struct _YUMEDISK_READ_BATCH {
+    UINT64 KernelVa;   /* 输出缓冲基址：[RESULT][EVENT x SlotCount][data] */
+    UINT32 Capacity;
+    UINT32 AckCount;
+    UINT32 SlotCount;
+    UINT32 GroupId;    /* 投递者分组；0 表示不分组 */
+} YUMEDISK_READ_BATCH;
+
+typedef struct _YUMEDISK_READ_BATCH_ACK {
     UINT64 EventId;
+    UINT64 PayloadVa;      /* 非 0 时直接从该地址拷入 SRB */
+    UINT32 PayloadOffset;  /* PayloadVa 为 0 时相对输出缓冲的偏移 */
     LONG IoStatus;
     UINT32 DataLength;
     UINT32 Reserved0;
-    YUMEDISK_SLOT_DESCRIPTOR Slot;
-    UINT64 PayloadVa;
-} YUMEDISK_READ_ACK_SLOT;
+} YUMEDISK_READ_BATCH_ACK;
+
+typedef struct _YUMEDISK_READ_BATCH_RESULT {
+    UINT32 EventCount;
+    UINT32 AckFailureCount;
+    LONG AckFailureStatus;
+    UINT32 PendingReadCount;
+} YUMEDISK_READ_BATCH_RESULT;
 ```
 
-应用侧缓冲的布局固定为 `[YUMEDISK_READ_SLOT_EVENT][载荷]`：驱动把挂回来的槽事件写在开头，结算要用的数据放在 `YUMEDISK_READ_ACK_SLOT_PAYLOAD_OFFSET` 之后，`PayloadVa` 由 `YumeDiskKMDF` 按这个偏移填。规则：
+固定约束：
 
-- `EventId` / `IoStatus` / `DataLength` 指向该槽上一次的读，语义与 `READ_ACK` 相同
-- `Slot` 是本次挂回的槽，`SlotId` 由 App 侧新取
-- 槽上没有待结算的读时用 `POST_READ_SLOT`，这是启动预热阶段的唯一形式
+- 请求 body 为 `[YUMEDISK_READ_BATCH][AckCount × YUMEDISK_READ_BATCH_ACK]`
+- 输出缓冲为 `[YUMEDISK_READ_BATCH_RESULT][SlotCount × YUMEDISK_READ_SLOT_EVENT][载荷区]`
+- `AckCount == 0 && SlotCount == 0` 表示冲刷：立即完成该 target 所有未填满的批
+- 一批对应一个 `TxId`，`CANCEL_SLOT` 按它取消整批
+- `EventCount` 最高位 `YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE` 表示该批因没有等待读而结束，不是填满；使用计数前先掩掉这一位
+- `GroupId` 是投递者分组（读 worker 下标），驱动按组轮转填批
 
-## WRITE Slot 事件
+## WRITE_BATCH
+
+一条控制调用同时提交上一批写 fragment 的 ack，并投出下一批写槽。槽内的 fragment 头与单槽写相同：
 
 ```c
 typedef struct _YUMEDISK_WRITE_SLOT_HEADER {
@@ -123,18 +146,38 @@ typedef struct _YUMEDISK_WRITE_SLOT_HEADER {
     UINT32 Reserved1;
     UCHAR Data[1];
 } YUMEDISK_WRITE_SLOT_HEADER;
+
+typedef struct _YUMEDISK_WRITE_BATCH {
+    UINT64 KernelVa;
+    UINT32 Capacity;
+    UINT32 SlotCount;    /* 0 表示冲刷 */
+    UINT32 SlotCapacity;
+    UINT32 GroupId;      /* 投递者分组；0 表示不分组 */
+    UINT32 AckCount;
+    UINT32 Reserved2;
+} YUMEDISK_WRITE_BATCH;
+
+typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
+    UINT32 FilledCount;
+    UINT32 PendingWriteCount;
+    UINT32 AckFailureCount;
+    LONG AckFailureStatus;
+} YUMEDISK_WRITE_BATCH_RESULT;
 ```
 
 规则：
 
-- `EventId` 标识原始系统 WRITE
-- `Seq` 标识该 WRITE 内的 fragment 序号
-- `TotalSeq` 标识该 WRITE 总 fragment 数
+- 请求 body 为 `[YUMEDISK_WRITE_BATCH][AckCount × YUMEDISK_WRITE_ACK_RANGE]`
+- 输出缓冲为 `[YUMEDISK_WRITE_BATCH_RESULT][SlotCount × SlotCapacity]`
+- `SlotCount == 0` 表示冲刷该 target 所有未填满的批
+- `FilledCount` 是回程中携带数据的槽数，App 按它遍历
+- `EventId` 标识原始系统 WRITE，`Seq` 标识该 WRITE 内的 fragment 序号，`TotalSeq` 是总 fragment 数
 - `EventId + Seq` 是 write fragment 的唯一定位键
+- `YUMEDISK_WRITE_ACK_RANGE.Flags` 的 `DIRECT` 位表示 App 没有把 fragment 拷进介质，驱动在结算 ack 时从 `SourceVa` 拷到 `MediaVa`
 
 ## WRITE_ACK_BATCH
 
-写确认走独立 batch：
+写 ack 也可以走独立 batch。`WRITE_BATCH` 携带的 ack 先结算，再投批内写槽；没有写槽可搭的 ack 使用这条命令。
 
 ```c
 typedef struct _YUMEDISK_WRITE_ACK_RANGE {
@@ -142,6 +185,10 @@ typedef struct _YUMEDISK_WRITE_ACK_RANGE {
     UINT32 SeqBase;
     UINT32 SeqCount;
     LONG IoStatus;
+    UINT32 Flags;      /* bit0: DIRECT */
+    UINT64 SourceVa;   /* DIRECT 时 fragment 数据地址 */
+    UINT64 MediaVa;    /* DIRECT 时介质内目标地址 */
+    UINT32 DataLength; /* DIRECT 时拷贝字节数 */
     UINT32 Reserved;
 } YUMEDISK_WRITE_ACK_RANGE;
 
@@ -150,14 +197,25 @@ typedef struct _YUMEDISK_WRITE_ACK_BATCH {
     UINT32 Reserved;
     YUMEDISK_WRITE_ACK_RANGE Ranges[1];
 } YUMEDISK_WRITE_ACK_BATCH;
+
+typedef struct _YUMEDISK_WRITE_ACK_FAILURE {
+    UINT32 RangeIndex;
+    LONG Status;
+} YUMEDISK_WRITE_ACK_FAILURE;
+
+typedef struct _YUMEDISK_WRITE_ACK_BATCH_RESULT {
+    UINT32 FailureCount;
+    UINT32 Reserved;
+    YUMEDISK_WRITE_ACK_FAILURE Failures[1];
+} YUMEDISK_WRITE_ACK_BATCH_RESULT;
 ```
 
 固定规则：
 
 - `POST_WRITE_SLOT` 输入 payload 固定为空，不携带 ACK trailer
-- `WRITE_ACK_BATCH` 是唯一 ACK 入口
+- 写 ack 的入口是 `WRITE_BATCH` 请求内的 ack 数组，以及独立的 `WRITE_ACK_BATCH`
 - 每个 range 独立返回失败状态；单项失败不让整条控制命令失败
-- 如果对应系统 write 已经在 `SCSI` 侧被取消、remove 或 cleanup 清掉，late `WRITE_ACK_BATCH` 由 `SCSI` 逐项判定 stale、cancelled、not found
+- 如果对应系统 write 已经在 `SCSI` 侧被取消、remove 或 cleanup 清掉，late ack 由 `SCSI` 逐项判定 stale、cancelled、not found
 - ACK 必须校验 `EventId`、`SeqCount`、整数溢出、`TotalSeq`、`NextIssueSeq` 和重复 ACK
 - 只有 `AckedCount == TotalSeq` 时才能完成原始 WRITE SRB
 
@@ -176,6 +234,7 @@ typedef struct _YUMEDISK_WRITE_ACK_BATCH {
 
 以下能力不属于当前命令集：
 
+- 旧 `POST_READ_SLOT` / `READ_ACK_SLOT` / `READ_ACK` 逐槽读路径；读路径已改为 `READ_BATCH`
 - `WAIT_EVENT` inline data
 - 旧 `READ_REPLY`
 - 旧 `WRITE_ACK` trailer

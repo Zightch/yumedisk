@@ -40,8 +40,8 @@
 
 业务宿主层不负责：
 
-- `POST_READ_SLOT` / `POST_WRITE_SLOT` 预投。
-- `READ_ACK` / `WRITE_ACK_BATCH` 协议推进。
+- `READ_BATCH` / `WRITE_BATCH` 预投。
+- `WRITE_ACK_BATCH` 协议推进。
 - per-disk 数据面线程管理。
 - `KMDF` 控制会话细节。
 
@@ -54,9 +54,9 @@
 - 短控制命令转发。
 - 为每个盘创建独立 runtime。
 - 为每个盘维护 read workers、write workers、write ACK flush worker。
-- 预投 `POST_READ_SLOT` 和 `POST_WRITE_SLOT`。
-- 收到 read slot 后调用业务宿主 `read` 介质操作，再发 `READ_ACK`。
-- 收到 write slot 后调用业务宿主 `stage_write` 写入暂存层，再发 `WRITE_ACK_BATCH`。
+- 预投 `READ_BATCH` 和 `WRITE_BATCH`。
+- 从 read batch 完成事件取到读请求后调用业务宿主 `read` 介质操作，在下一批 `READ_BATCH` 里回送 ack。
+- 收到 write slot 后调用业务宿主 `stage_write` 写入暂存层，在下一批 `WRITE_BATCH` 里回送 ack，或发独立 `WRITE_ACK_BATCH`。
 - 根据 `WRITE_ACK_BATCH` 结果聚合每笔系统写的最终状态。
 - 维护 session 级 finalize/event 队列，向业务宿主报告写最终裁决和运行结果。
 - 暴露 session/disk 的状态快照和统计快照。
@@ -536,9 +536,9 @@ typedef struct AK_DISK_STATS {
 
 严格顺序必须是：
 
-1. `AppKernel` 从 `POST_WRITE_SLOT` 收到 fragment。
+1. `AppKernel` 从 `WRITE_BATCH`（或单槽 `POST_WRITE_SLOT`）收到 fragment。
 2. `AppKernel` 先调用业务宿主 `stage_write`，把 fragment 写入暂存层。
-3. `AppKernel` 再发送 `WRITE_ACK_BATCH`。
+3. `AppKernel` 在下一批 `WRITE_BATCH` 里回送 ack，或发送 `WRITE_ACK_BATCH`。
 4. `AppKernel` 根据 batch 结果更新该 `EventId` 的内部 finalize 状态：
    - 全部 `seq` 都被 `SCSI` 接受后，入队一次 `AkResponseWriteFinalCommitted`。
    - 任一 `seq` 被最终拒绝后，入队一次 `AkResponseWriteFinalRejected`，并终止该 `EventId` 的后续 committed 可能。
@@ -561,7 +561,7 @@ typedef struct AK_DISK_STATS {
 - 系统侧取消只追到 `SCSI`。
 - `AppKernel` 不向业务宿主上浮“某个系统请求已取消”的额外协议。
 - 业务宿主继续只实现可见读视图、暂存写入、暂存提交和暂存丢弃。
-- `READ_ACK` / `WRITE_ACK_BATCH` 可以晚到。
+- `READ_BATCH` 携带的 ack / `WRITE_BATCH` 携带的 ack / `WRITE_ACK_BATCH` 可以晚到。
 - stale / cancelled / not found 仍由 `SCSI` 在 ACK 到达时最终判定。
 
 因此：

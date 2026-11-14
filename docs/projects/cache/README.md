@@ -13,7 +13,7 @@
 ```text
 BackendRust <-> NetworkMedia <-> DiskSession
                     |
-                    +-> mux
+                    +-> 路径选择
                     +-> cache
 ```
 
@@ -37,7 +37,7 @@ BackendRust
 
 这里的总体范围先收紧为一组固定约定：
 
-- `mux` 只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `60KiB` 协议拆片
+- `NetworkMedia` 的路径选择只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `60KiB` 协议拆片
 - `cache` 左侧直接接 `BackendRust`，接受任意起始字节和任意长度
 - `cache` 第一层先做触达块计算，把字节请求映射成当前配置块大小下的逻辑块列表
 - `cache/orchestration` 负责 planning、前台重判、job 排队和 completion 状态迁移提交

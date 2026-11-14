@@ -54,7 +54,7 @@ client <-> gateway <-> storer
 在这条主链上，gateway 的协议角色固定为混合模型：
 
 - 控制面
-  - `AuthStart / AuthFinish / SessionOpen / ConnHeartbeat`
+  - `AuthStart / AuthFinish / SessionOpen / SessionPause / SessionResume / CompactRenegotiate / ConnHeartbeat`
 - 共享数据面代理
   - `SessionDescribe / ReadAt / WriteAt`
 - 生命周期 notice 桥接
@@ -100,7 +100,9 @@ TCP
   -> AuthStart / AuthFinish
   -> auth_id
   -> SessionOpen(auth_id)
-  -> session_id
+  -> session_id（session 处于 Paused，compact 版本为 0）
+  -> CompactRenegotiate(compact_versions)
+  -> SessionResume
   -> SessionDescribe(session_id)
   -> ReadAt / WriteAt
   <- SessionDataChangedNotice
@@ -122,6 +124,8 @@ Bootstrap 规则：
 - 同一条 connection 可以同时持有多个已打开 session
 - 已打开 session 上的 `SessionDescribe / ReadAt / WriteAt` 允许并发
 - 已打开 session 的并发存在，不阻止该 connection 后续再次串行发起 auth/open
+- 运行中切换 compact 版本时，client 按 `SessionPause -> CompactRenegotiate -> SessionResume` 串行发送；初始打开时 session 已经是 Paused，直接发送 `CompactRenegotiate -> SessionResume`
+- `CompactRenegotiate` 只允许在 Paused 状态发起
 
 补充说明：
 
@@ -147,9 +151,9 @@ Bootstrap 规则：
 
 协议层的固定约定：
 
-- `SessionOpen` 只负责打开会话
-- `SessionOpen` 同时交换 `compact_versions`，选定本次 session 使用的 compact 版本；详见 [client-gateway](client-gateway.md)
-- 当前协议版本为 `3`
+- `SessionOpen` 只负责打开会话；成功后 session 处于 Paused，compact 版本为 `0`
+- compact 版本由 `CompactRenegotiate` 在 Paused 状态下协商；详见 [client-gateway](client-gateway.md)
+- 当前协议版本为 `4`
 - `SessionOpen` 不返回 metadata 语义
 - `SessionDescribe(session_id)` 单独返回 session 绑定 metadata
 - 当前最小 metadata 集固定为：
@@ -164,7 +168,27 @@ Bootstrap 规则：
 - 状态 `OK`
 - 响应头中的 `session_id`
 
-成功响应体可以携带附加负载，但其业务语义不由 `docs/protocols/network` 定义。
+当前 `SessionOpen` 成功响应体为空；协议层不定义附加负载。
+
+## 会话暂停、恢复与压缩重协商
+
+三个 op 只作用于已打开 session，都属于控制帧：
+
+| 码值 | 名称 | 请求 body | 成功响应 body |
+| --- | --- | --- | --- |
+| `0x07` | `SessionPause` | 空 | 空 |
+| `0x08` | `SessionResume` | 空 | 空 |
+| `0x09` | `CompactRenegotiate` | `version_count:u8` + `compact_versions:u16[N]` | `selected_compact_version:u16` + `server_version_count:u8` + `warning:u8` + `server_compact_versions:u16[M]` |
+
+固定语义：
+
+- `SessionOpen` 成功后 session 处于 Paused；Paused 期间 `ReadAt` / `WriteAt` 返回 `0x1204`
+- `SessionPause` 在已经准入的数据任务排空前不返回成功响应；成功响应到达后，该 session 不再接受新的数据面请求
+- session 已经处于 Paused 时再次 `SessionPause` 仍然成功；Active 时 `SessionResume` 仍然成功
+- `CompactRenegotiate` 只在 Paused 状态成功；Active 状态返回 `0x1205`
+- `compact_versions` 的规则与旧版本协商相同：升序、去重、最多 `64` 个、必须包含 `0`；`selected_compact_version` 取双方 `>0` 版本集的最大交集，没有交集时选 `0`；双方都有 `>0` 版本但没有交集时 `warning = 1`
+- 重协商成功后，该 session 后续 `ReadAt` / `WriteAt` 使用新版本编解码
+- `SessionResume` 成功后 session 恢复执行 `ReadAt` / `WriteAt`
 
 ## 心跳与失效事实
 
