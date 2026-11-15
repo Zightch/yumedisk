@@ -16,10 +16,10 @@ pages, and services I/O directly through the existing slot protocol:
 No large pages, AWE, cache, network, AppKernel callback, or BackendRust path is
 used.
 
-Build:
+Build with Visual Studio 2026 and WDK 10.0.28000.0:
 
 ```powershell
-& 'C:\opt\MicrosoftVisualStudio\2022\Community\MSBuild\Current\Bin\MSBuild.exe' `
+& 'C:\opt\MicrosoftVisualStudio\2026\Community\MSBuild\Current\Bin\MSBuild.exe' `
   windows\Layer2SlotProbe\Layer2SlotProbe.vcxproj `
   /t:Rebuild /p:Configuration=Release /p:Platform=x64
 ```

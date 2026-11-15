@@ -4,8 +4,10 @@ KMDF 控制/会话驱动。
 
 ## 本地开发构建
 
+需要 Visual Studio 2026 和 WDK 10.0.28000.0。
+
 ```text
-msbuild windows\YumeDiskKMDF\YumeDiskKMDF.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64
+msbuild windows\YumeDiskKMDF\YumeDiskKMDF.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:ApiValidator_Enable=false
 ```
 
 构建后 `windows/shared/YumeDriverSelfSign.*` 会用 `YumeDiskCert` 在 `CurrentUser\My` 中的证书给 `.sys` / `.cat` 签名，便于开发机自测。

@@ -11,6 +11,8 @@ backend callback participates in the data path.
 
 ## Build
 
+Requires Visual Studio 2026 and WDK 10.0.28000.0.
+
 ```powershell
 msbuild windows\MemDiskSCSI\MemDiskSCSI.vcxproj `
   /t:Rebuild /p:Configuration=Release /p:Platform=x64

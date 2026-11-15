@@ -81,7 +81,7 @@ Windows 侧
 | 构建客户端前端 | Node.js 18 或更新、pnpm |
 | 构建服务端 | Go 1.25.1 或更新（见 `server/go.mod`） |
 | 构建 `mkfs` / `imgfmt` | CMake 3.20 或更新、支持 C11 的编译器 |
-| 构建驱动 | Visual Studio 2022、WDK，x64 |
+| 构建驱动 | Visual Studio 2026、WDK 10.0.28000.0，x64 |
 | 打包安装程序 | Windows Kits（`Inf2Cat.exe`、`signtool.exe`）、Inno Setup 6；可选 WebView2 离线安装器 |
 
 ## 构建与运行
@@ -130,8 +130,8 @@ pnpm tauri build --no-bundle      # 发布构建
 驱动本体先按 `Release|x64` 构建：
 
 ```powershell
-msbuild windows\YumeDiskSCSI\YumeDiskSCSI.sln /t:Build /p:Configuration=Release /p:Platform=x64 /m
-msbuild windows\YumeDiskKMDF\YumeDiskKMDF.sln /t:Build /p:Configuration=Release /p:Platform=x64 /m
+msbuild windows\YumeDiskSCSI\YumeDiskSCSI.sln /t:Build /p:Configuration=Release /p:Platform=x64 /p:ApiValidator_Enable=false /m
+msbuild windows\YumeDiskKMDF\YumeDiskKMDF.sln /t:Build /p:Configuration=Release /p:Platform=x64 /p:ApiValidator_Enable=false /m
 ```
 
 首次打包前生成自签代码签名证书，复用时不必重复执行：

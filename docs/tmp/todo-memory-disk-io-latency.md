@@ -351,8 +351,8 @@ issue 变便宜后批从约 3.2 掉到约 1.2（刷写线程一被唤醒就把�
     这个构建里 `ack_apply_us` / `pair_us` 无意义（QPC 累加被计数器顶掉），只看这四个字段。
   - 计数器是**驱动加载期累计**，跨拆盘不清零，同一次加载里连做几轮要相减。
   - 构建与部署：`msbuild windows/YumeDiskSCSI/YumeDiskSCSI.sln -t:Rebuild -p:Configuration=Release
-    -p:Platform=x64`（用 `C:\opt\MicrosoftVisualStudio\2022\…` 的 MSBuild，2026 那套缺
-    DriverKit 17 任务），WDK 构建自带签章与 `Inf2Cat`，产出
+    -p:Platform=x64 -p:ApiValidator_Enable=false`（用 `C:\opt\MicrosoftVisualStudio\2026\…`
+    的 MSBuild，WDK 10.0.28000.0），WDK 构建自带签章与 `Inf2Cat`，产出
     `windows/YumeDiskSCSI/x64/Release/YumeDiskSCSI/{YumeDiskSCSI.sys,inf,yumediskscsi.cat}`；
     包 `Z:\share\driver-pkg-20261016-failcnt\`（KMDF 沿用 ep2），`YumeDiskSCSI.sys` sha256
     `4d56937ad6e9620fdb8d9e63931aed0484049f5bc62c540d649bddca0f628bcc`，

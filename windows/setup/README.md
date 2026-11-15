@@ -51,7 +51,7 @@ output/
 1. Release|x64 构建过 `YumeDiskSCSI`、`YumeDiskKMDF`（`driver=source` 直接使用这份产物）
 2. Release 构建 `tauri-client.exe`
 3. 证书：`windows/YumeDiskCert/driver/YumeDiskDriver.cer` 始终作为信任材料打进包根；`driver=vendor` 还需要私钥在 `CurrentUser\My`（否则先跑 `New-YumeDiskDriverCert.ps1`）
-4. `driver=vendor`：放入已签好的 `windows/setup/sys/YumeDiskSCSI.sys`、`YumeDiskKMDF.sys`，并安装 Windows Kits（`Inf2Cat.exe`、`signtool.exe`）
+4. `driver=vendor`：放入已签好的 `windows/setup/sys/YumeDiskSCSI.sys`、`YumeDiskKMDF.sys`，并安装 Windows Kits 10.0.28000.0（`Inf2Cat.exe`、`signtool.exe`）
 5. （打安装包时）Inno Setup 6；可选 WebView2 离线安装器放到 `vendor/`
 6. 本地配置：复制 `config.example.txt` → `config.txt`（`config.txt` 已被 gitignore）
 
