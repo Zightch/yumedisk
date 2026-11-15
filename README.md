@@ -90,6 +90,8 @@ Windows 侧
 
 ```bash
 cd server
+make                         # 按当前平台/架构打包到 out/
+# 或直接构建：
 go build -o gateway.exe ./cmd/gateway
 go build -o storer.exe ./cmd/storer
 ```

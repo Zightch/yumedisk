@@ -180,6 +180,43 @@ storage_file_path = "disk.img"     # 或 storage_file_path = "" + ram_size = 102
 
 再次启动 `./storer`。
 
+## 打包
+
+在 `server/` 目录执行：
+
+```bash
+make                                  # 当前平台/架构
+make PLATFORM=linux ARCH=amd64
+make PLATFORM=linux ARCH=arm64
+make PLATFORM=linux ARCH=arm_hf       # GOARCH=arm, GOARM=7
+make PLATFORM=linux ARCH=arm          # GOARCH=arm, GOARM=5
+make PLATFORM=windows ARCH=amd64
+```
+
+`PLATFORM` 和 `ARCH` 都不指定时，使用当前系统的 `GOOS/GOARCH`；当前系统是 arm 时按
+`GOARM=7` 映射到 `arm_hf`，其余映射到 `arm`。不支持的组合会直接报错。
+
+构建产物在 `server/out/`：
+
+```text
+out/
+  yumedisk-server-<platform>-<arch>.zip       # Windows
+  yumedisk-server-<platform>-<arch>.tar.gz    # Linux
+```
+
+两个压缩包的内容相同，根目录固定为：
+
+```text
+gateway/
+  gateway(.exe)
+storer/
+  storer(.exe)
+```
+
+Linux 包的每个条目权限都是 `0755`，解压后可以直接执行。`make build` 只生成
+`out/<platform>-<arch>/` 暂存目录；`make clean` 删除当前目标的暂存目录和压缩包，
+`make distclean` 删除全部受支持目标的产物。
+
 ## 项目结构
 
 ```
