@@ -17,8 +17,6 @@
 #   linux/arm_hf   (GOARCH=arm GOARM=7)
 #   linux/arm      (GOARCH=arm GOARM=5)
 
-SHELL := /bin/sh
-
 GO ?= go
 OUT ?= out
 PACKAGE ?= 0
@@ -26,6 +24,26 @@ PACKAGE ?= 0
 HOST_OS := $(shell $(GO) env GOHOSTOS)
 HOST_ARCH := $(shell $(GO) env GOHOSTARCH)
 HOST_EXE := $(if $(filter windows,$(HOST_OS)),.exe,)
+
+ifeq ($(HOST_OS),windows)
+SHELL := cmd.exe
+else
+SHELL := /bin/sh
+endif
+
+ifeq ($(HOST_OS),windows)
+MKDIR_CMD = if not exist "$(subst /,\,$(1))" mkdir "$(subst /,\,$(1))"
+RM_RF_CMD = if exist "$(subst /,\,$(1))" rmdir /s /q "$(subst /,\,$(1))"
+RM_F_CMD = if exist "$(subst /,\,$(1))" del /q "$(subst /,\,$(1))"
+RM_GLOB_CMD = if exist "$(subst /,\,$(1))" del /q "$(subst /,\,$(1))"
+else
+MKDIR_CMD = mkdir -p '$(1)'
+RM_RF_CMD = rm -rf '$(1)'
+RM_F_CMD = rm -f '$(1)'
+RM_GLOB_CMD = rm -f $(1)
+endif
+
+DIR_OF = $(patsubst %/,%,$(dir $(1)))
 
 DETECTED_ARCH := $(shell $(GO) env GOARCH)
 ifeq ($(DETECTED_ARCH),arm)
@@ -72,29 +90,31 @@ package: $(ARCHIVE)
 build: $(GATEWAY_BIN) $(STORER_BIN)
 
 help:
-	@printf '%s\n' \
-	  'make                         build the staging tree for the current platform/arch' \
-	  'make PACKAGE=1               build and package for the current platform/arch' \
-	  'make package                 same as PACKAGE=1' \
-	  'make PLATFORM=linux ARCH=amd64' \
-	  'make PLATFORM=linux ARCH=arm64' \
-	  'make PLATFORM=linux ARCH=arm_hf' \
-	  'make PLATFORM=linux ARCH=arm' \
-	  'make PLATFORM=windows ARCH=amd64' \
-	  'make build                   build staging tree only' \
-	  'make clean                   remove current target outputs' \
-	  'make distclean               remove all supported target outputs'
+	@echo make                         build the staging tree for the current platform/arch
+	@echo make PACKAGE=1               build and package for the current platform/arch
+	@echo make package                 same as PACKAGE=1
+	@echo make PLATFORM=linux ARCH=amd64
+	@echo make PLATFORM=linux ARCH=arm64
+	@echo make PLATFORM=linux ARCH=arm_hf
+	@echo make PLATFORM=linux ARCH=arm
+	@echo make PLATFORM=windows ARCH=amd64
+	@echo make build                   build staging tree only
+	@echo make clean                   remove current target outputs
+	@echo make distclean               remove all supported target outputs
 
+$(PACKAGER): export GOOS = $(HOST_OS)
+$(PACKAGER): export GOARCH = $(HOST_ARCH)
+$(PACKAGER): export GOARM =
 $(PACKAGER): tools/package/main.go
-	@mkdir -p "$(OUT)"
-	+@GOOS=$(HOST_OS) GOARCH=$(HOST_ARCH) GOARM= $(GO) build -trimpath -o "$@" ./tools/package
+	@$(call MKDIR_CMD,$(OUT))
+	+@$(GO) build -trimpath -o "$@" ./tools/package
 
 $(GATEWAY_BIN): export GOOS = $(PLATFORM)
 $(GATEWAY_BIN): export GOARCH = $(TARGET_GOARCH)
 $(GATEWAY_BIN): export GOARM = $(TARGET_GOARM)
 $(GATEWAY_BIN): export CGO_ENABLED = 0
 $(GATEWAY_BIN): cmd/gateway
-	@mkdir -p "$(dir $@)"
+	@$(call MKDIR_CMD,$(call DIR_OF,$@))
 	+@$(GO) build -trimpath -o "$@" ./cmd/gateway
 
 $(STORER_BIN): export GOOS = $(PLATFORM)
@@ -102,19 +122,25 @@ $(STORER_BIN): export GOARCH = $(TARGET_GOARCH)
 $(STORER_BIN): export GOARM = $(TARGET_GOARM)
 $(STORER_BIN): export CGO_ENABLED = 0
 $(STORER_BIN): cmd/storer
-	@mkdir -p "$(dir $@)"
+	@$(call MKDIR_CMD,$(call DIR_OF,$@))
 	+@$(GO) build -trimpath -o "$@" ./cmd/storer
 
 $(ARCHIVE): $(GATEWAY_BIN) $(STORER_BIN) $(PACKAGER)
-	@mkdir -p "$(OUT)"
+	@$(call MKDIR_CMD,$(OUT))
 	"$(PACKAGER)" -format "$(FORMAT)" -src "$(STAGE)" -out "$(ARCHIVE)"
-	@printf 'built %s\n' "$(ARCHIVE)"
+	@echo built $(ARCHIVE)
 
 clean:
-	rm -rf "$(STAGE)" "$(ARCHIVE)"
+	@$(call RM_RF_CMD,$(STAGE))
+	@$(call RM_F_CMD,$(ARCHIVE))
 
 distclean:
-	@for target in $(SUPPORTED); do \
-	  rm -rf "$(OUT)/$$target"; \
-	done
-	rm -f "$(OUT)"/yumedisk-server-*.zip "$(OUT)"/yumedisk-server-*.tar.gz "$(PACKAGER)"
+	@$(call RM_RF_CMD,$(OUT)/windows-amd64)
+	@$(call RM_RF_CMD,$(OUT)/linux-amd64)
+	@$(call RM_RF_CMD,$(OUT)/linux-arm64)
+	@$(call RM_RF_CMD,$(OUT)/linux-arm_hf)
+	@$(call RM_RF_CMD,$(OUT)/linux-arm)
+	@$(call RM_GLOB_CMD,$(OUT)/yumedisk-server-*.zip)
+	@$(call RM_GLOB_CMD,$(OUT)/yumedisk-server-*.tar.gz)
+	@$(call RM_F_CMD,$(OUT)/package)
+	@$(call RM_F_CMD,$(OUT)/package.exe)

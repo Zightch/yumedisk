@@ -14,7 +14,8 @@ YumeDisk 服务端负责网络磁盘的存储和转发，由 `gateway` 和 `stor
 
 ## 构建与打包
 
-需要 Go 1.25.1 或更新版本。在 `server/` 目录执行：
+需要 Go 1.25.1 或更新版本。Makefile 在 Windows 的 `cmd`、PowerShell 5 和 PowerShell 7 下
+都使用同一套 cmd 配方；Linux 下使用 `sh`。在 `server/` 目录执行：
 
 ```bash
 make                                  # 只生成当前平台/架构的目录和二进制
