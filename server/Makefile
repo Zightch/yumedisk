@@ -1,7 +1,9 @@
 # YumeDisk server packaging.
 #
 # Usage:
-#   make                         build and package for the current platform
+#   make                         build the staging tree only
+#   make PACKAGE=1               build and package for the current platform
+#   make package                 same as PACKAGE=1
 #   make PLATFORM=linux ARCH=amd64
 #   make PLATFORM=linux ARCH=arm_hf
 #   make build                   build the staging tree only
@@ -19,6 +21,7 @@ SHELL := /bin/sh
 
 GO ?= go
 OUT ?= out
+PACKAGE ?= 0
 
 HOST_OS := $(shell $(GO) env GOHOSTOS)
 HOST_ARCH := $(shell $(GO) env GOHOSTARCH)
@@ -59,7 +62,10 @@ PACKAGER := $(OUT)/package$(HOST_EXE)
 
 .PHONY: all package build help clean distclean $(GATEWAY_BIN) $(STORER_BIN)
 
+all: build
+ifeq ($(PACKAGE),1)
 all: package
+endif
 
 package: $(ARCHIVE)
 
@@ -67,7 +73,9 @@ build: $(GATEWAY_BIN) $(STORER_BIN)
 
 help:
 	@printf '%s\n' \
-	  'make                         package for the current platform/arch' \
+	  'make                         build the staging tree for the current platform/arch' \
+	  'make PACKAGE=1               build and package for the current platform/arch' \
+	  'make package                 same as PACKAGE=1' \
 	  'make PLATFORM=linux ARCH=amd64' \
 	  'make PLATFORM=linux ARCH=arm64' \
 	  'make PLATFORM=linux ARCH=arm_hf' \

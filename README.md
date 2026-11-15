@@ -90,7 +90,8 @@ Windows 侧
 
 ```bash
 cd server
-make                         # 按当前平台/架构打包到 out/
+make                         # 按当前平台/架构生成 out/ 下的目录和二进制
+make PACKAGE=1               # 再压缩成 zip/tar.gz
 # 或直接构建：
 go build -o gateway.exe ./cmd/gateway
 go build -o storer.exe ./cmd/storer

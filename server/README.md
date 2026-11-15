@@ -185,8 +185,10 @@ storage_file_path = "disk.img"     # 或 storage_file_path = "" + ram_size = 102
 在 `server/` 目录执行：
 
 ```bash
-make                                  # 当前平台/架构
-make PLATFORM=linux ARCH=amd64
+make                                  # 只生成当前平台/架构的目录和二进制
+make PACKAGE=1                        # 生成目录并压缩为 zip/tar.gz
+make package                          # 同 PACKAGE=1
+make PLATFORM=linux ARCH=amd64        # 指定平台/架构
 make PLATFORM=linux ARCH=arm64
 make PLATFORM=linux ARCH=arm_hf       # GOARCH=arm, GOARM=7
 make PLATFORM=linux ARCH=arm          # GOARCH=arm, GOARM=5
@@ -196,7 +198,17 @@ make PLATFORM=windows ARCH=amd64
 `PLATFORM` 和 `ARCH` 都不指定时，使用当前系统的 `GOOS/GOARCH`；当前系统是 arm 时按
 `GOARM=7` 映射到 `arm_hf`，其余映射到 `arm`。不支持的组合会直接报错。
 
-构建产物在 `server/out/`：
+不带 `PACKAGE=1` 时只生成暂存目录：
+
+```text
+out/<platform>-<arch>/
+  gateway/
+    gateway(.exe)
+  storer/
+    storer(.exe)
+```
+
+带 `PACKAGE=1` 或使用 `make package` 时，在暂存目录之上生成：
 
 ```text
 out/
@@ -204,18 +216,9 @@ out/
   yumedisk-server-<platform>-<arch>.tar.gz    # Linux
 ```
 
-两个压缩包的内容相同，根目录固定为：
-
-```text
-gateway/
-  gateway(.exe)
-storer/
-  storer(.exe)
-```
-
-Linux 包的每个条目权限都是 `0755`，解压后可以直接执行。`make build` 只生成
-`out/<platform>-<arch>/` 暂存目录；`make clean` 删除当前目标的暂存目录和压缩包，
-`make distclean` 删除全部受支持目标的产物。
+压缩包根目录固定为 `gateway/` 和 `storer/`。Linux 包的每个条目权限都是 `0755`，
+解压后可以直接执行。`make clean` 删除当前目标的暂存目录和压缩包，`make distclean`
+删除全部受支持目标的产物。
 
 ## 项目结构
 
