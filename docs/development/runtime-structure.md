@@ -129,7 +129,7 @@
 - `tauri-client` 网络恢复固定为“短锁收集无效盘 + recovery intent 去重 + endpoint 分组 lease + 独立 worker”。在线或 Auto 恢复中的 logical session 直接复用；无效盘才提交恢复意图，worker 按 endpoint 持有 active acquire lease 后逐个执行 Auto auth/open/renegotiate/resume/describe。连接级临时失败保留待恢复意图，不可恢复的 session 故障只影响对应盘；删除、shutdown 后的迟到结果不得重新插入或复活 session。
 - `server` 中的 writer、heartbeat、reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
 - `server/internal/frame` 只做帧定界：`ReadFrameInto` 读 2 字节长度和 payload，`WriteFrame` 写长度和 payload；不 import `proto`、`session` 或存储。
-- `server/internal/sessionio.Runtime` 是连接级会话运行时。读循环只做 `frame.ReadFrameInto` -> `dispatcher.Dispatch(payload)` -> 下一轮读；`Dispatch` 只入队并返回。心跳、lifecycle 和 bounded data scheduler 都在 sessionio 内运行。
+- `server/internal/sessionio.Runtime` 是连接级会话运行时。读循环只做 `frame.ReadFrameInto` -> 分类并投递到对应 lane -> 下一轮读；投递只入队并返回。心跳、lifecycle 和 bounded data scheduler 都在 sessionio 内运行。
 - `server/internal/sessionio.ClassifyFrame` 是业务连接的唯一 frame 分类入口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 校验，并把已解析的 `Frame` 交给 lane。
 - client connection、storer link 和 gateway-storer reader 共用 `frame.ReadFrameInto`、`sessionio.ClassifyFrame`、`sessionio.PriorityWriter` 和统一协议错误处理；client/whole 通过现有 Gateway client runtime 装配，gateway-storer 保留 pending response 与 notice queue 的业务职责。
 - `server/internal/sessionio.PriorityWriter` 是常驻单步 physical writer；每轮只取一个完整 payload，交给 `frame.WriteFrame` 写入 socket。

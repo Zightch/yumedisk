@@ -463,7 +463,7 @@ storage backend 是否提供可中断的 I/O 能力：
 - 普通文件 I/O 返回后，上层仍会检查 context 并丢弃已取消请求的 response。对 write 来说，如果写入已经提交完成，`writeCommittedHook` 仍然执行，不能把“response 被取消”解释成“磁盘写入未发生”。
 - 不通过额外 goroutine 包裹普通 `os.File` 来伪造取消能力。这样只能把阻塞 syscall 泄漏到后台，并且无法可靠判断写入是否已经提交。
 
-因此，transport 的取消语义固定为：停止排队、停止生成可回传的 response，并结束连接状态；storage 的提交语义由 backend 返回的实际 I/O 结果决定。
+因此，连接运行时的取消语义固定为：停止排队、停止生成可回传的 response，并结束连接状态；storage 的提交语义由 backend 返回的实际 I/O 结果决定。
 
 ## route / connection / session 清理
 
