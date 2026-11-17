@@ -16,8 +16,12 @@ import (
 const (
 	heartbeatLaneCapacity = 8
 	lifecycleLaneCapacity = 16
-	dataPipelineCapacity  = 8
-	dataWorkerCapacity    = 2
+	dataPipelineCapacity  = 64
+	// 每连接的并发数据请求上限。读之间可以完全并行；同一 session 的写仍然
+	// 串行，并且写要等本 session 已准入的读排空（见 dispatchDataTask），
+	// 所以放大的是读的窗口，不是写的顺序语义。窗口只有 2 时，单连接上
+	// 同时在取数据的请求最多两个，客户端再大的队列深度也只能排队。
+	dataWorkerCapacity = 8
 )
 
 var (
@@ -116,14 +120,15 @@ func (r *Runtime) Run() error {
 	data := make(chan dataIngress, dataPipelineCapacity)
 	dataSlots := make(chan struct{}, dataPipelineCapacity)
 	dataCompletions := make(chan *dataTask, dataWorkerCapacity)
-	dataWorkerOne := make(chan *dataTask, 1)
-	dataWorkerTwo := make(chan *dataTask, 1)
+	dataWorkers := make([]chan *dataTask, dataWorkerCapacity)
+	for index := range dataWorkers {
+		dataWorkers[index] = make(chan *dataTask, 1)
+		go r.runDataWorker(dataWorkers[index], dataCompletions)
+	}
 
 	go r.runLane(heartbeats)
 	go r.runLifecycleLane(lifecycle)
-	go r.runDataScheduler(data, dataSlots, dataCompletions, dataWorkerOne, dataWorkerTwo, r.idleRequests)
-	go r.runDataWorker(dataWorkerOne, dataCompletions)
-	go r.runDataWorker(dataWorkerTwo, dataCompletions)
+	go r.runDataScheduler(data, dataSlots, dataCompletions, dataWorkers, r.idleRequests)
 
 	buffer := make([]byte, frame.MaxPayloadSize)
 
@@ -370,14 +375,12 @@ func (r *Runtime) runDataScheduler(
 	payloads <-chan dataIngress,
 	slots chan struct{},
 	completions <-chan *dataTask,
-	workerOne chan<- *dataTask,
-	workerTwo chan<- *dataTask,
+	workers []chan *dataTask,
 	idleRequests <-chan sessionIdleRequest,
 ) {
 	queues := make(map[uint64]*dataSessionQueue)
 	idleWaiters := make(map[uint64][]chan struct{})
-	workerOneBusy := false
-	workerTwoBusy := false
+	busy := make([]bool, len(workers))
 	notifyIdle := func(sessionID uint64) {
 		queue := queues[sessionID]
 		if queue != nil && (len(queue.pending) > 0 || queue.activeReads > 0 || queue.activeWrite) {
@@ -389,7 +392,7 @@ func (r *Runtime) runDataScheduler(
 		delete(idleWaiters, sessionID)
 	}
 	for {
-		for r.dispatchDataTask(queues, workerOne, workerTwo, &workerOneBusy, &workerTwoBusy) {
+		for r.dispatchDataTask(queues, workers, busy) {
 		}
 
 		select {
@@ -415,15 +418,11 @@ func (r *Runtime) runDataScheduler(
 				admittedBeforeClose: ingress.admittedBeforeClose,
 			})
 		case task := <-completions:
-			switch task.workerID {
-			case 1:
-				workerOneBusy = false
-			case 2:
-				workerTwoBusy = false
-			default:
+			if task.workerID == 0 || int(task.workerID) > len(busy) || !busy[task.workerID-1] {
 				r.stop(errors.New("data scheduler worker accounting mismatch"))
 				return
 			}
+			busy[task.workerID-1] = false
 			queue := queues[task.sessionID]
 			if queue == nil {
 				continue
@@ -474,10 +473,8 @@ func (r *Runtime) WaitSessionIdle(sessionID uint64, timeout time.Duration) bool 
 
 func (r *Runtime) dispatchDataTask(
 	queues map[uint64]*dataSessionQueue,
-	workerOne chan<- *dataTask,
-	workerTwo chan<- *dataTask,
-	workerOneBusy *bool,
-	workerTwoBusy *bool,
+	workers []chan *dataTask,
+	busy []bool,
 ) bool {
 	for _, queue := range queues {
 		if len(queue.pending) == 0 {
@@ -495,15 +492,18 @@ func (r *Runtime) dispatchDataTask(
 			return false
 		}
 
-		if !*workerOneBusy {
-			task.workerID = 1
-			workerOne <- task
-			*workerOneBusy = true
-		} else if !*workerTwoBusy {
-			task.workerID = 2
-			workerTwo <- task
-			*workerTwoBusy = true
-		} else {
+		dispatched := false
+		for index := range workers {
+			if busy[index] {
+				continue
+			}
+			task.workerID = uint8(index + 1)
+			workers[index] <- task
+			busy[index] = true
+			dispatched = true
+			break
+		}
+		if !dispatched {
 			continue
 		}
 

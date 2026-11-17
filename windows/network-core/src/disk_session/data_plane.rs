@@ -1,5 +1,7 @@
 //! Read/write requests on top of the current session binding.
 
+use std::sync::Mutex;
+
 use crate::error::NetworkClientError;
 use crate::protocol_client::MAX_DATA_PLANE_RAW_BYTES;
 use crate::protocol_client::ReadAtRequest;
@@ -9,6 +11,12 @@ use crate::protocol_client::WriteAtRequest;
 use super::DiskSession;
 use super::map_request_error;
 
+/// 一笔大于单帧的数据面请求要拆成多个 `MAX_DATA_PLANE_RAW_BYTES` 分片。
+/// 分片互不重叠，串行发就是每片一个往返：1 MiB 是 18 个 60 KiB 帧，一次
+/// 1 MiB 读就要等 18 个 RTT，顺序吞吐被钉在 `60 KiB / RTT`。同时保持
+/// 这么多片在飞，只改变窗口深度，不改变请求语义。
+const CHUNK_PIPELINE_DEPTH: usize = 8;
+
 impl DiskSession {
     pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), NetworkClientError> {
         self.ensure_usable()?;
@@ -16,18 +24,25 @@ impl DiskSession {
             return Ok(());
         }
 
-        let mut remaining = buffer;
-        let mut chunk_offset = offset;
-        while !remaining.is_empty() {
-            let chunk_len = remaining.len().min(MAX_DATA_PLANE_RAW_BYTES as usize);
-            let (chunk, rest) = remaining.split_at_mut(chunk_len);
-            self.read_at_once(chunk_offset, chunk)?;
-            chunk_offset = chunk_offset
-                .checked_add(chunk_len as u64)
-                .ok_or(NetworkClientError::InvalidArgument("offset"))?;
-            remaining = rest;
+        let chunk_len = MAX_DATA_PLANE_RAW_BYTES as usize;
+        if buffer.len() <= chunk_len {
+            return self.read_at_once(offset, buffer);
         }
-        Ok(())
+
+        let mut chunks: Vec<(u64, &mut [u8])> =
+            Vec::with_capacity(buffer.len().div_ceil(chunk_len));
+        let mut chunk_offset = offset;
+        for chunk in buffer.chunks_mut(chunk_len) {
+            let len = chunk.len();
+            chunks.push((chunk_offset, chunk));
+            chunk_offset = chunk_offset
+                .checked_add(len as u64)
+                .ok_or(NetworkClientError::InvalidArgument("offset"))?;
+        }
+
+        run_chunks(chunks, |chunk_offset, chunk| {
+            self.read_at_once(chunk_offset, chunk)
+        })
     }
 
     pub(super) fn read_at_once(
@@ -104,18 +119,24 @@ impl DiskSession {
             return Ok(());
         }
 
-        let mut remaining = data;
-        let mut chunk_offset = offset;
-        while !remaining.is_empty() {
-            let chunk_len = remaining.len().min(MAX_DATA_PLANE_RAW_BYTES as usize);
-            let (chunk, rest) = remaining.split_at(chunk_len);
-            self.write_at_once(chunk_offset, chunk)?;
-            chunk_offset = chunk_offset
-                .checked_add(chunk_len as u64)
-                .ok_or(NetworkClientError::InvalidArgument("offset"))?;
-            remaining = rest;
+        let chunk_len = MAX_DATA_PLANE_RAW_BYTES as usize;
+        if data.len() <= chunk_len {
+            return self.write_at_once(offset, data);
         }
-        Ok(())
+
+        let mut chunks: Vec<(u64, &[u8])> = Vec::with_capacity(data.len().div_ceil(chunk_len));
+        let mut chunk_offset = offset;
+        for chunk in data.chunks(chunk_len) {
+            let len = chunk.len();
+            chunks.push((chunk_offset, chunk));
+            chunk_offset = chunk_offset
+                .checked_add(len as u64)
+                .ok_or(NetworkClientError::InvalidArgument("offset"))?;
+        }
+
+        run_chunks(chunks, |chunk_offset, chunk| {
+            self.write_at_once(chunk_offset, chunk)
+        })
     }
 
     pub(super) fn write_at_once(&self, offset: u64, data: &[u8]) -> Result<(), NetworkClientError> {
@@ -176,5 +197,55 @@ impl DiskSession {
                 Err(error) => return Err(error),
             }
         }
+    }
+}
+
+/// 让互不重叠的分片同时进入传输层。失败只记录第一条，其余分片不再取新的；
+/// 已经在飞的分片各自结算，调用方看到的是首个错误。
+fn run_chunks<T, F>(chunks: Vec<(u64, T)>, operation: F) -> Result<(), NetworkClientError>
+where
+    T: Send,
+    F: Fn(u64, T) -> Result<(), NetworkClientError> + Sync,
+{
+    let workers = CHUNK_PIPELINE_DEPTH.min(chunks.len()).max(1);
+    if workers == 1 {
+        for (offset, chunk) in chunks {
+            operation(offset, chunk)?;
+        }
+        return Ok(());
+    }
+
+    let queue = Mutex::new(chunks);
+    let failure: Mutex<Option<NetworkClientError>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if failure
+                        .lock()
+                        .expect("chunk failure mutex poisoned")
+                        .is_some()
+                    {
+                        return;
+                    }
+                    let next = queue.lock().expect("chunk queue mutex poisoned").pop();
+                    let Some((offset, chunk)) = next else {
+                        return;
+                    };
+                    if let Err(error) = operation(offset, chunk) {
+                        let mut slot = failure.lock().expect("chunk failure mutex poisoned");
+                        if slot.is_none() {
+                            *slot = Some(error);
+                        }
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    match failure.into_inner().expect("chunk failure mutex poisoned") {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }

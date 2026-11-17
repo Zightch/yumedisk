@@ -434,59 +434,50 @@ fn disk_session_splits_large_read_requests_by_raw_limit() {
         expect_client_hello(&mut stream);
         let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
 
-        let first = read_frame_into(&mut stream, &mut buffer)
-            .expect("read first request should succeed")
-            .to_vec();
-        let first_header = crate::network::parse_request_header(&first).expect("parse first");
-        assert_eq!(first_header.op_code, ClientOperationCode::ReadAt);
-        assert_eq!(&first[HEADER_SIZE..HEADER_SIZE + 8], &0u64.to_be_bytes());
-        assert_eq!(
-            &first[HEADER_SIZE + 8..HEADER_SIZE + 12],
-            &MAX_DATA_PLANE_RAW_BYTES.to_be_bytes()
-        );
+        // 分片是并行发的，到达顺序不保证：按 offset 认领，每片各自回自己的数据。
+        let mut served = 0;
+        while served < 2 {
+            let request = read_frame_into(&mut stream, &mut buffer)
+                .expect("read request should succeed")
+                .to_vec();
+            let header = crate::network::parse_request_header(&request).expect("parse request");
+            assert_eq!(header.op_code, ClientOperationCode::ReadAt);
+            let offset = u64::from_be_bytes(
+                request[HEADER_SIZE..HEADER_SIZE + 8]
+                    .try_into()
+                    .expect("offset"),
+            );
+            let length = u32::from_be_bytes(
+                request[HEADER_SIZE + 8..HEADER_SIZE + 12]
+                    .try_into()
+                    .expect("length"),
+            );
 
-        let mut first_body = Vec::with_capacity(split_len + 1);
-        first_body.push(0);
-        first_body.extend(vec![b'A'; split_len]);
-        let first_response = ProtocolHeader {
-            protocol_version: PROTOCOL_VERSION,
-            header_len: HEADER_SIZE as u8,
-            op_code: ClientOperationCode::ReadAt,
-            flags: FLAG_RESPONSE,
-            status_code: ProtocolStatusCode::Ok,
-            reserved: 0,
-            request_id: first_header.request_id,
-            session_id: first_header.session_id,
+            let body = if offset == 0 {
+                assert_eq!(length, MAX_DATA_PLANE_RAW_BYTES);
+                let mut body = Vec::with_capacity(split_len + 1);
+                body.push(0);
+                body.extend(vec![b'A'; split_len]);
+                body
+            } else {
+                assert_eq!(offset, u64::from(MAX_DATA_PLANE_RAW_BYTES));
+                assert_eq!(length, 4);
+                vec![0, b'B', b'B', b'B', b'B']
+            };
+            let response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::ReadAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: header.request_id,
+                session_id: header.session_id,
+            }
+            .encode(&body);
+            write_frame(&mut stream, &response).expect("write response");
+            served += 1;
         }
-        .encode(&first_body);
-        write_frame(&mut stream, &first_response).expect("write first response");
-
-        let second = read_frame_into(&mut stream, &mut buffer)
-            .expect("read second request should succeed")
-            .to_vec();
-        let second_header = crate::network::parse_request_header(&second).expect("parse second");
-        assert_eq!(second_header.op_code, ClientOperationCode::ReadAt);
-        assert_eq!(
-            &second[HEADER_SIZE..HEADER_SIZE + 8],
-            &u64::from(MAX_DATA_PLANE_RAW_BYTES).to_be_bytes()
-        );
-        assert_eq!(
-            &second[HEADER_SIZE + 8..HEADER_SIZE + 12],
-            &4u32.to_be_bytes()
-        );
-
-        let second_response = ProtocolHeader {
-            protocol_version: PROTOCOL_VERSION,
-            header_len: HEADER_SIZE as u8,
-            op_code: ClientOperationCode::ReadAt,
-            flags: FLAG_RESPONSE,
-            status_code: ProtocolStatusCode::Ok,
-            reserved: 0,
-            request_id: second_header.request_id,
-            session_id: second_header.session_id,
-        }
-        .encode(&[0, b'B', b'B', b'B', b'B']);
-        write_frame(&mut stream, &second_response).expect("write second response");
     });
 
     let connection = staged_connection(&format!("zydn://{address}"), 77);
@@ -519,60 +510,49 @@ fn disk_session_splits_large_write_requests_by_raw_limit() {
         expect_client_hello(&mut stream);
         let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
 
-        let first = read_frame_into(&mut stream, &mut buffer)
-            .expect("read first request should succeed")
-            .to_vec();
-        let first_header = crate::network::parse_request_header(&first).expect("parse first");
-        assert_eq!(first_header.op_code, ClientOperationCode::WriteAt);
-        assert_eq!(&first[HEADER_SIZE..HEADER_SIZE + 8], &8u64.to_be_bytes());
-        assert_eq!(
-            &first[HEADER_SIZE + 8..HEADER_SIZE + 12],
-            &MAX_DATA_PLANE_RAW_BYTES.to_be_bytes()
-        );
-        assert_eq!(first[HEADER_SIZE + 12], 0);
-        assert_eq!(&first[HEADER_SIZE + 13..], first_chunk.as_slice());
+        // 分片是并行发的，到达顺序不保证：按 offset 认领各自的载荷。
+        let mut served = 0;
+        while served < 2 {
+            let request = read_frame_into(&mut stream, &mut buffer)
+                .expect("read request should succeed")
+                .to_vec();
+            let header = crate::network::parse_request_header(&request).expect("parse request");
+            assert_eq!(header.op_code, ClientOperationCode::WriteAt);
+            let offset = u64::from_be_bytes(
+                request[HEADER_SIZE..HEADER_SIZE + 8]
+                    .try_into()
+                    .expect("offset"),
+            );
+            let length = u32::from_be_bytes(
+                request[HEADER_SIZE + 8..HEADER_SIZE + 12]
+                    .try_into()
+                    .expect("length"),
+            );
+            assert_eq!(request[HEADER_SIZE + 12], 0);
 
-        let first_response = ProtocolHeader {
-            protocol_version: PROTOCOL_VERSION,
-            header_len: HEADER_SIZE as u8,
-            op_code: ClientOperationCode::WriteAt,
-            flags: FLAG_RESPONSE,
-            status_code: ProtocolStatusCode::Ok,
-            reserved: 0,
-            request_id: first_header.request_id,
-            session_id: first_header.session_id,
+            if offset == 8 {
+                assert_eq!(length, MAX_DATA_PLANE_RAW_BYTES);
+                assert_eq!(&request[HEADER_SIZE + 13..], first_chunk.as_slice());
+            } else {
+                assert_eq!(offset, 8 + u64::from(MAX_DATA_PLANE_RAW_BYTES));
+                assert_eq!(length, 4);
+                assert_eq!(&request[HEADER_SIZE + 13..], second_chunk.as_slice());
+            }
+
+            let response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::WriteAt,
+                flags: FLAG_RESPONSE,
+                status_code: ProtocolStatusCode::Ok,
+                reserved: 0,
+                request_id: header.request_id,
+                session_id: header.session_id,
+            }
+            .encode(&[]);
+            write_frame(&mut stream, &response).expect("write response");
+            served += 1;
         }
-        .encode(&[]);
-        write_frame(&mut stream, &first_response).expect("write first response");
-
-        let second = read_frame_into(&mut stream, &mut buffer)
-            .expect("read second request should succeed")
-            .to_vec();
-        let second_header = crate::network::parse_request_header(&second).expect("parse second");
-        assert_eq!(second_header.op_code, ClientOperationCode::WriteAt);
-        assert_eq!(
-            &second[HEADER_SIZE..HEADER_SIZE + 8],
-            &(8u64 + u64::from(MAX_DATA_PLANE_RAW_BYTES)).to_be_bytes()
-        );
-        assert_eq!(
-            &second[HEADER_SIZE + 8..HEADER_SIZE + 12],
-            &4u32.to_be_bytes()
-        );
-        assert_eq!(second[HEADER_SIZE + 12], 0);
-        assert_eq!(&second[HEADER_SIZE + 13..], second_chunk.as_slice());
-
-        let second_response = ProtocolHeader {
-            protocol_version: PROTOCOL_VERSION,
-            header_len: HEADER_SIZE as u8,
-            op_code: ClientOperationCode::WriteAt,
-            flags: FLAG_RESPONSE,
-            status_code: ProtocolStatusCode::Ok,
-            reserved: 0,
-            request_id: second_header.request_id,
-            session_id: second_header.session_id,
-        }
-        .encode(&[]);
-        write_frame(&mut stream, &second_response).expect("write second response");
     });
 
     let connection = staged_connection(&format!("zydn://{address}"), 77);
@@ -649,46 +629,46 @@ fn disk_session_returns_second_chunk_error_for_large_read() {
         expect_client_hello(&mut stream);
         let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
 
-        let first = read_frame_into(&mut stream, &mut buffer)
-            .expect("read first request should succeed")
-            .to_vec();
-        let first_header = crate::network::parse_request_header(&first).expect("parse first");
-        assert_eq!(first_header.op_code, ClientOperationCode::ReadAt);
+        // 分片并行发出：第一片返回数据，第二片返回失败，与到达顺序无关。
+        let mut served = 0;
+        while served < 2 {
+            let request = read_frame_into(&mut stream, &mut buffer)
+                .expect("read request should succeed")
+                .to_vec();
+            let header = crate::network::parse_request_header(&request).expect("parse request");
+            assert_eq!(header.op_code, ClientOperationCode::ReadAt);
+            let offset = u64::from_be_bytes(
+                request[HEADER_SIZE..HEADER_SIZE + 8]
+                    .try_into()
+                    .expect("offset"),
+            );
 
-        let mut first_body = Vec::with_capacity(split_len + 1);
-        first_body.push(0);
-        first_body.extend(vec![b'A'; split_len]);
-        let first_response = ProtocolHeader {
-            protocol_version: PROTOCOL_VERSION,
-            header_len: HEADER_SIZE as u8,
-            op_code: ClientOperationCode::ReadAt,
-            flags: FLAG_RESPONSE,
-            status_code: ProtocolStatusCode::Ok,
-            reserved: 0,
-            request_id: first_header.request_id,
-            session_id: first_header.session_id,
+            let (status_code, body) = if offset == 0 {
+                let mut body = Vec::with_capacity(split_len + 1);
+                body.push(0);
+                body.extend(vec![b'A'; split_len]);
+                (ProtocolStatusCode::Ok, body)
+            } else {
+                (ProtocolStatusCode::ErrIoFailed, Vec::new())
+            };
+            let response = ProtocolHeader {
+                protocol_version: PROTOCOL_VERSION,
+                header_len: HEADER_SIZE as u8,
+                op_code: ClientOperationCode::ReadAt,
+                flags: FLAG_RESPONSE,
+                status_code,
+                reserved: 0,
+                request_id: header.request_id,
+                session_id: header.session_id,
+            }
+            .encode(&body);
+            // 失败分片先回来时客户端会立刻返回并关连接，另一片的响应可能写不
+            // 出去；这条测试只关心客户端拿到 IoFailed。
+            if write_frame(&mut stream, &response).is_err() {
+                return;
+            }
+            served += 1;
         }
-        .encode(&first_body);
-        write_frame(&mut stream, &first_response).expect("write first response");
-
-        let second = read_frame_into(&mut stream, &mut buffer)
-            .expect("read second request should succeed")
-            .to_vec();
-        let second_header = crate::network::parse_request_header(&second).expect("parse second");
-        assert_eq!(second_header.op_code, ClientOperationCode::ReadAt);
-
-        let second_response = ProtocolHeader {
-            protocol_version: PROTOCOL_VERSION,
-            header_len: HEADER_SIZE as u8,
-            op_code: ClientOperationCode::ReadAt,
-            flags: FLAG_RESPONSE,
-            status_code: ProtocolStatusCode::ErrIoFailed,
-            reserved: 0,
-            request_id: second_header.request_id,
-            session_id: second_header.session_id,
-        }
-        .encode(&[]);
-        write_frame(&mut stream, &second_response).expect("write second response");
     });
 
     let connection = staged_connection(&format!("zydn://{address}"), 77);

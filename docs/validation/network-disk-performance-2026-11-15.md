@@ -3,6 +3,10 @@
 按 [`performance-metrics.md`](performance-metrics.md) 的约定，对整理前和整理后的
 tauri-client + whole storer 做同一组 16 项指标对比。
 
+> 本文是“整理前后”的回归对比，不是能力上限。队列深度的复核见
+> [`network-disk-queue-depth-2026-11-16.md`](network-disk-queue-depth-2026-11-16.md)：
+> 4K Q32/Q1 的比例受会话冷启动和 AIMD 状态影响很大，这里的 Q32 数字不能直接当作稳态上限。
+
 ## 1. 环境
 
 | 项 | 值 |
