@@ -37,7 +37,7 @@
 
 | 项 | 判据 |
 | --- | --- |
-| 策略页 | 每个 target 出现「策略」页；切换写入缓存后 `MODE SELECT` 被驱动收到；重启后保持 |
+| 策略页 | 每个 target 出现「策略」页；“启用设备上的写入缓存”不可勾选（WCE=0）；“快速删除”为默认并保持 |
 | 安全弹出 | 写 1 GB 后经应用发起、资源管理器弹出等路径拔出，重挂载后文件哈希一致（前提是应用按自身策略把缓存交给远端） |
 | flush 范围 | 拔出流程中应用侧不出现新的网络事务；断网时 `FlushFileBuffers` 仍成功 |
 | 权限 | 物理控制台交互会话下，非管理员发起拔出成功（两条路线分别验证） |
@@ -129,11 +129,15 @@
    - `SCSIOP_SYNCHRONIZE_CACHE` 和 `SRB_FUNCTION_FLUSH` 走该函数，超时以失败完成 SRB。
    - 不新增协议命令，不在 flush 中访问网络。
 3. **caching page 与策略页**
-   - 实现 `MODE SENSE(0x08)`：报 `WriteCacheEnable = 1`、不置
-     `MODE_DSP_FUA_SUPPORTED`、可改；实现 `MODE SELECT(0x15/0x55)` 保存每个 target 的
-     WCE 状态。
-   - 按 E1 结论设置 `STOR_DEVICE_CAPABILITIES_EX`，使「策略」页和单选出现。
-   - 确认默认策略为“更好的性能”，快速删除作为显式选项。
+   - 实现 `MODE SENSE(0x08)`：报 `WriteCacheEnable = 0`、不置
+     `MODE_DSP_FUA_SUPPORTED`；`MODE SELECT(0x15/0x55)` 对 WCE=1 的请求返回
+     ILLEGAL REQUEST，设备写缓存由 SCSI 侧锁死。
+   - classpnp 在 WCE=0 时把 `WriteCacheChangeable` 置为 `WriteCacheNotChangeable`，
+     设备管理器的“启用设备上的写入缓存”不可勾选。
+   - 按 E1 结论设置 `STOR_DEVICE_CAPABILITIES_EX`，使「策略」页和单选出现；默认策略
+     定为“快速删除”，目标是把系统侧固定为无缓存写穿，用户不需要改系统设置。
+   - 系统写穿不要求应用关闭客户端缓存；两层语义互相独立，见
+     [`docs/overview/project-scope.md`](../overview/project-scope.md) §3.7。
 4. **拔出命令（两条候选路线，E2 后二选一）**
    - 路线 A（内核）：在现有控制通道（`IOCTL_YUMEDISK_APP_COMMAND`）新增
      `EjectTarget { target_id }`；KMDF 用 `IOCTL_SCSI_GET_ADDRESS` 在
@@ -180,22 +184,30 @@
 
 **caching page**
 
-- `MODE SENSE(0x08)` 返回：`PageCode = 0x08`、`PageLength`、`WriteCacheEnable = 1`、
+- `MODE SENSE(0x08)` 返回：`PageCode = 0x08`、`PageLength`、`WriteCacheEnable = 0`、
   `ReadDisableCache` 按只读状态、其余字段置 0；`MODE PARAMETER HEADER` 的
   `DeviceSpecificParameter` 不置 `MODE_DSP_FUA_SUPPORTED`。
-- `MODE SELECT(0x15/0x55)` 只接受参数头更改位（PS=0）和 caching page 的 WCE 字段，
-  其余字段忽略；每 target 保存 WCE，驱动重启后按最后一次用户选择恢复。
-- 报 WCE=1 的原因：`disk.sys` 只在 `DEV_WRITE_CACHE` 置位时才发 `SYNCHRONIZE CACHE`；
-  报 0 会让系统认为写完即落盘，flush 边界不会到达驱动。
+- `MODE SELECT(0x15/0x55)` 对 WCE=1 的请求返回 ILLEGAL REQUEST，不复用参数头更改位；
+  设备写缓存由 SCSI 侧决定，不接受用户打开。
+- WCE=0 时 classpnp 把 `WriteCacheChangeable` 置为 `WriteCacheNotChangeable`
+  （`classpnp/src/utils.c` 的 `ClasspWriteCacheProperty`），策略页的写缓存勾选框变灰。
+- 系统因此不持有脏数据。这不要求应用关闭客户端缓存：设备写缓存和控制写缓存是两层，
+  见 [`docs/overview/project-scope.md`](../overview/project-scope.md) §3.7。
+- 由于 `DEV_WRITE_CACHE` 不置位，`disk.sys` 不会在 flush 边界发 `SYNCHRONIZE CACHE`；
+  上一节的等待逻辑保留，用于策略被改成有缓存时以及其它来源的 flush 请求。
 
 **设备能力**
 
 - 只调整 `STOR_DEVICE_CAPABILITIES_EX`，不打开 `INQUIRY.RemovableMedia`。
-- E1 的结论同时决定默认 removal policy。若 `Removable` 与 `SurpriseRemovalOK` 都能
-  让单选出现，优先选不改变“固定盘”身份、又能进入有序移除的组合。
+- E1 实测：`Removable` 让 removal policy 变成有序（2）、`SafeRemovalRequired=True`；
+  `SurpriseRemovalOK` 只改 capability，不改变 policy。产品目标是默认“快速删除”，
+  对应 policy 3，需要继续实验设备实例注册表的 `RemovalPolicy` 或挂载后的
+  `IOCTL_STORAGE_SET_HOTPLUG_INFO(DeviceHotplug=1)`。
 - 策略页的“快速删除”由 classpnp 写入 `Device Parameters\Classpnp\UserRemovalPolicy`；
   classpnp 只在默认 policy 是有序或意外移除时才采纳该值（`classpnp/src/class.c` 的
   `ClasspInitializeHotplugInfo`），因此默认 policy 必须先抬到有序或意外移除。
+- 卷层没有设备可设置的“强制写穿”位，用户仍可在策略页改回“更好的性能”。要锁死这一层
+  只能加磁盘类过滤驱动，代价和风险单独评估，本轮不做。
 
 **拔出路线 A（内核）**
 
