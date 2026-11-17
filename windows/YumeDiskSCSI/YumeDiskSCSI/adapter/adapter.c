@@ -4,6 +4,73 @@
 #pragma warning(disable: 4100)
 #pragma warning(disable: 4189)
 
+/* 实验开关：通过服务 Parameters 下的 CapabilityMask 选择要上报的
+   STOR_DEVICE_CAPABILITIES_EX 位，用来确定哪个位能让 PnP 把 removal policy
+   从 NoRemoval 抬到 Orderly/Surprise。验证完成后删除。 */
+#define YUMEDISK_CAP_LOCK_SUPPORTED       0x00000001u
+#define YUMEDISK_CAP_EJECT_SUPPORTED      0x00000002u
+#define YUMEDISK_CAP_REMOVABLE            0x00000004u
+#define YUMEDISK_CAP_SURPRISE_REMOVAL_OK  0x00000008u
+#define YUMEDISK_CAP_WRITE_CACHE_DEFAULT  0x00000010u
+
+static
+ULONG
+DiskReadExperimentalCapabilityMask(
+    VOID
+)
+{
+    UNICODE_STRING keyPath;
+    UNICODE_STRING valueName;
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE key = NULL;
+    UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    ULONG resultLength = 0;
+    ULONG mask = 0;
+    NTSTATUS openStatus;
+    NTSTATUS queryStatus = STATUS_UNSUCCESSFUL;
+
+    RtlInitUnicodeString(
+        &keyPath,
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\YumeDiskSCSI\\Parameters");
+    InitializeObjectAttributes(
+        &attributes,
+        &keyPath,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        NULL,
+        NULL);
+    openStatus = ZwOpenKey(&key, KEY_READ, &attributes);
+    if (!NT_SUCCESS(openStatus)) {
+        DbgPrint("YUMEDISK_REGMASK open=%08lx\n", (unsigned long)openStatus);
+        return 0;
+    }
+
+    RtlInitUnicodeString(&valueName, L"CapabilityMask");
+    queryStatus = ZwQueryValueKey(
+        key,
+        &valueName,
+        KeyValuePartialInformation,
+        buffer,
+        sizeof(buffer),
+        &resultLength);
+    if (NT_SUCCESS(queryStatus)) {
+        PKEY_VALUE_PARTIAL_INFORMATION info;
+
+        info = (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
+        if (info->Type == REG_DWORD && info->DataLength == sizeof(ULONG)) {
+            mask = *(PULONG)info->Data;
+        }
+    }
+
+    ZwClose(key);
+    DbgPrint(
+        "YUMEDISK_REGMASK open=%08lx query=%08lx len=%lu mask=%08lx\n",
+        (unsigned long)openStatus,
+        (unsigned long)queryStatus,
+        (unsigned long)resultLength,
+        (unsigned long)mask);
+    return mask;
+}
+
 static
 VOID
 DiskFreeAdapterResources(
@@ -59,60 +126,89 @@ DiskExtractTargetId(
 }
 
 static
-BOOLEAN
+VOID
 DiskFillQueryCapabilities(
-    _Inout_ PSCSI_PNP_REQUEST_BLOCK PnpSrb
+    _In_ PDEVICE_CONTEXT Extension,
+    _In_opt_ PVOID DataBuffer,
+    _In_ ULONG DataTransferLength,
+    _Out_ UCHAR* SrbStatus
 )
 {
-    if (PnpSrb->DataBuffer == NULL ||
-        PnpSrb->DataTransferLength < sizeof(STOR_DEVICE_CAPABILITIES)) {
-        PnpSrb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        return FALSE;
+    ULONG mask;
+
+    *SrbStatus = SRB_STATUS_SUCCESS;
+    if (DataBuffer == NULL ||
+        DataTransferLength < sizeof(STOR_DEVICE_CAPABILITIES)) {
+        *SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        return;
     }
 
-    if (PnpSrb->DataTransferLength >= sizeof(STOR_DEVICE_CAPABILITIES_EX)) {
+    mask = Extension->ExperimentalCapabilityMask;
+
+    DbgPrint(
+        "YUMEDISK_CAP len=%lu mask=%08lx\n",
+        (unsigned long)DataTransferLength,
+        (unsigned long)mask);
+
+    if (DataTransferLength >= sizeof(STOR_DEVICE_CAPABILITIES_EX)) {
         PSTOR_DEVICE_CAPABILITIES_EX capabilitiesEx;
 
-        capabilitiesEx = (PSTOR_DEVICE_CAPABILITIES_EX)PnpSrb->DataBuffer;
+        capabilitiesEx = (PSTOR_DEVICE_CAPABILITIES_EX)DataBuffer;
         RtlZeroMemory(capabilitiesEx, sizeof(*capabilitiesEx));
         capabilitiesEx->Version = STOR_DEVICE_CAPABILITIES_EX_VERSION_1;
         capabilitiesEx->Size = (USHORT)sizeof(*capabilitiesEx);
         capabilitiesEx->SilentInstall = 1;
         capabilitiesEx->RawDeviceOK = 1;
-        capabilitiesEx->SurpriseRemovalOK = 0;
+        capabilitiesEx->LockSupported =
+            (mask & YUMEDISK_CAP_LOCK_SUPPORTED) ? 1 : 0;
+        capabilitiesEx->EjectSupported =
+            (mask & YUMEDISK_CAP_EJECT_SUPPORTED) ? 1 : 0;
+        capabilitiesEx->Removable =
+            (mask & YUMEDISK_CAP_REMOVABLE) ? 1 : 0;
+        capabilitiesEx->SurpriseRemovalOK =
+            (mask & YUMEDISK_CAP_SURPRISE_REMOVAL_OK) ? 1 : 0;
+        capabilitiesEx->DefaultWriteCacheEnabled =
+            (mask & YUMEDISK_CAP_WRITE_CACHE_DEFAULT) ? 1 : 0;
         capabilitiesEx->NoDisplayInUI = 0;
-        return TRUE;
+        return;
     }
 
     {
         PSTOR_DEVICE_CAPABILITIES capabilities;
 
-        capabilities = (PSTOR_DEVICE_CAPABILITIES)PnpSrb->DataBuffer;
+        capabilities = (PSTOR_DEVICE_CAPABILITIES)DataBuffer;
         RtlZeroMemory(capabilities, sizeof(*capabilities));
         capabilities->Version = STOR_DEVICE_CAPABILITIES_EX_VERSION_1;
         capabilities->SilentInstall = 1;
-        capabilities->SurpriseRemovalOK = 0;
+        capabilities->LockSupported =
+            (mask & YUMEDISK_CAP_LOCK_SUPPORTED) ? 1 : 0;
+        capabilities->EjectSupported =
+            (mask & YUMEDISK_CAP_EJECT_SUPPORTED) ? 1 : 0;
+        capabilities->Removable =
+            (mask & YUMEDISK_CAP_REMOVABLE) ? 1 : 0;
+        capabilities->SurpriseRemovalOK =
+            (mask & YUMEDISK_CAP_SURPRISE_REMOVAL_OK) ? 1 : 0;
         capabilities->NoDisplayInUI = 0;
     }
-
-    return TRUE;
 }
 
 static
 BOOLEAN
 DiskHandleAdapterPnpRequest(
     _In_ PVOID DeviceExtension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb
+    _In_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ PSRBEX_DATA_PNP Pnp
 )
 {
-    PSCSI_PNP_REQUEST_BLOCK pnpSrb;
+    Srb->SrbStatus = SRB_STATUS_SUCCESS;
 
-    pnpSrb = (PSCSI_PNP_REQUEST_BLOCK)Srb;
-    pnpSrb->SrbStatus = SRB_STATUS_SUCCESS;
-
-    switch (pnpSrb->PnPAction) {
+    switch (Pnp->PnPAction) {
     case StorQueryCapabilities:
-        (VOID)DiskFillQueryCapabilities(pnpSrb);
+        DiskFillQueryCapabilities(
+            (PDEVICE_CONTEXT)DeviceExtension,
+            Srb->DataBuffer,
+            Srb->DataTransferLength,
+            &Srb->SrbStatus);
         break;
     case StorRemoveDevice:
     case StorSurpriseRemoval:
@@ -122,7 +218,7 @@ DiskHandleAdapterPnpRequest(
     case StorFilterResourceRequirements:
         break;
     default:
-        pnpSrb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
         break;
     }
 
@@ -137,26 +233,54 @@ DiskHandlePnpRequest(
     _In_ PSTORAGE_REQUEST_BLOCK Srb
 )
 {
-    PSCSI_PNP_REQUEST_BLOCK pnpSrb;
+    PUCHAR base;
+    ULONG offset;
+    PSRBEX_DATA exData;
+    PSRBEX_DATA_PNP pnp;
+    UCHAR targetId;
 
-    pnpSrb = (PSCSI_PNP_REQUEST_BLOCK)Srb;
-    pnpSrb->SrbStatus = SRB_STATUS_SUCCESS;
+    Srb->SrbStatus = SRB_STATUS_SUCCESS;
 
-    if ((pnpSrb->SrbPnPFlags & SRB_PNP_FLAGS_ADAPTER_REQUEST) != 0) {
-        return DiskHandleAdapterPnpRequest(DeviceExtension, Srb);
-    }
-
-    if (pnpSrb->PathId != 0 ||
-        pnpSrb->Lun != 0 ||
-        !DiskIsUsableTargetId(pnpSrb->TargetId)) {
-        pnpSrb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+    if (Srb->NumSrbExData != 1 || Srb->SrbExDataOffset == NULL) {
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
         StorPortNotification(RequestComplete, DeviceExtension, Srb);
         return TRUE;
     }
 
-    switch (pnpSrb->PnPAction) {
+    base = (PUCHAR)Srb;
+    offset = Srb->SrbExDataOffset[0];
+    if (offset == 0 || offset >= Srb->SrbLength) {
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        StorPortNotification(RequestComplete, DeviceExtension, Srb);
+        return TRUE;
+    }
+
+    exData = (PSRBEX_DATA)(base + offset);
+    if (exData->Type != SrbExDataTypePnP) {
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        StorPortNotification(RequestComplete, DeviceExtension, Srb);
+        return TRUE;
+    }
+
+    pnp = (PSRBEX_DATA_PNP)exData;
+    if ((pnp->SrbPnPFlags & SRB_PNP_FLAGS_ADAPTER_REQUEST) != 0) {
+        return DiskHandleAdapterPnpRequest(DeviceExtension, Srb, pnp);
+    }
+
+    if (!DiskExtractTargetId(Srb, &targetId) ||
+        !DiskIsUsableTargetId(targetId)) {
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        StorPortNotification(RequestComplete, DeviceExtension, Srb);
+        return TRUE;
+    }
+
+    switch (pnp->PnPAction) {
     case StorQueryCapabilities:
-        (VOID)DiskFillQueryCapabilities(pnpSrb);
+        DiskFillQueryCapabilities(
+            (PDEVICE_CONTEXT)DeviceExtension,
+            Srb->DataBuffer,
+            Srb->DataTransferLength,
+            &Srb->SrbStatus);
         break;
     case StorRemoveDevice:
     case StorSurpriseRemoval:
@@ -166,7 +290,7 @@ DiskHandlePnpRequest(
     case StorFilterResourceRequirements:
         break;
     default:
-        pnpSrb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
         break;
     }
 
@@ -361,7 +485,6 @@ DiskFindAdapter(
 {
     BOOLEAN featureList[StorportFeatureMax];
 
-    UNREFERENCED_PARAMETER(DeviceExtension);
     UNREFERENCED_PARAMETER(HwContext);
     UNREFERENCED_PARAMETER(BusInformation);
     UNREFERENCED_PARAMETER(LowerDevice);
@@ -407,6 +530,9 @@ DiskInitializeAdapter(
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     RtlZeroMemory(extension, sizeof(*extension));
+
+    /* 实验开关：HwFindAdapter 里读到后会被这里清零，所以放在这里读。 */
+    extension->ExperimentalCapabilityMask = DiskReadExperimentalCapabilityMask();
 
     KeInitializeSpinLock(&extension->SessionLock);
     KeInitializeSpinLock(&extension->ControlEndpointLock);

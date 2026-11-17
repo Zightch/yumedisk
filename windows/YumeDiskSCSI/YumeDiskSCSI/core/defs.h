@@ -151,6 +151,10 @@ typedef struct _DEVICE_CONTEXT {
     KSPIN_LOCK ControlEndpointLock;
     UINT64 ControlCompletionRoutine;
     ULONG MaxTargets;
+    /* 实验开关，从服务 Parameters\CapabilityMask 读取一次（PASSIVE_LEVEL），
+       用于确定 STOR_DEVICE_CAPABILITIES_EX 哪个位能把 removal policy 抬起来。
+       验证完成后删除。 */
+    ULONG ExperimentalCapabilityMask;
     UINT64 CurrentSessionId;
     volatile LONG64 NextEventId;
     volatile LONG64 DebugProgressCounter;

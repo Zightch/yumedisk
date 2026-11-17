@@ -445,31 +445,61 @@ DiskHandleRequestSense(
     *DataTransferLength = senseLength;
 }
 
+#define YUMEDISK_MODE_PAGE_CACHING       0x08
+#define YUMEDISK_MODE_PAGE_ALL_PAGES     0x3F
+#define YUMEDISK_CACHING_PAGE_BYTES      12
+#define YUMEDISK_CACHING_PAGE_LENGTH     0x0A
+
 static
 VOID
 DiskHandleModeSense(
+    _In_ UCHAR PageCode,
     _Inout_updates_bytes_(RequiredLength) PUCHAR DataBuffer,
     _In_ ULONG TransferLength,
-    _In_ ULONG RequiredLength,
-    _In_ UCHAR LengthByteIndex,
-    _In_ UCHAR LengthValue,
+    _In_ ULONG HeaderLength,
     _In_ UCHAR DeviceSpecificParameterIndex,
     _In_ BOOLEAN ReadOnly,
     _Out_ ULONG* DataTransferLength,
     _Out_ UCHAR* SrbStatus
 )
 {
-    if (TransferLength < RequiredLength) {
+    ULONG required;
+    ULONG pageOffset;
+    BOOLEAN includeCachingPage;
+
+    includeCachingPage =
+        (PageCode == YUMEDISK_MODE_PAGE_CACHING) ||
+        (PageCode == YUMEDISK_MODE_PAGE_ALL_PAGES);
+    required = HeaderLength +
+        (includeCachingPage ? YUMEDISK_CACHING_PAGE_BYTES : 0u);
+
+    if (TransferLength < required) {
         *SrbStatus = SRB_STATUS_DATA_OVERRUN;
         return;
     }
 
-    RtlZeroMemory(DataBuffer, RequiredLength);
-    DataBuffer[LengthByteIndex] = LengthValue;
-    if (ReadOnly && DeviceSpecificParameterIndex < RequiredLength) {
+    RtlZeroMemory(DataBuffer, required);
+
+    if (HeaderLength == 4) {
+        DataBuffer[0] = (UCHAR)(required - 1);
+    } else {
+        DataBuffer[0] = 0;
+        DataBuffer[1] = (UCHAR)(required - 2);
+    }
+    if (ReadOnly && DeviceSpecificParameterIndex < required) {
         DataBuffer[DeviceSpecificParameterIndex] = 0x80;
     }
-    *DataTransferLength = RequiredLength;
+
+    if (includeCachingPage) {
+        /* 实验：报 WCE=1（设备侧缓存就是客户端缓存），不置 FUA 支持位。
+           disk.sys 看到 WCE=1 才会在 flush 边界发 SYNCHRONIZE CACHE。 */
+        pageOffset = HeaderLength;
+        DataBuffer[pageOffset + 0] = YUMEDISK_MODE_PAGE_CACHING;
+        DataBuffer[pageOffset + 1] = YUMEDISK_CACHING_PAGE_LENGTH;
+        DataBuffer[pageOffset + 2] = 0x04;
+    }
+
+    *DataTransferLength = required;
 }
 
 BOOLEAN
@@ -588,11 +618,10 @@ DiskHandleScsiCdb(
             break;
         }
         DiskHandleModeSense(
+            Cdb->MODE_SENSE.PageCode,
             DataBuffer,
             transferLength,
             4,
-            0,
-            3,
             2,
             disk->ReadOnly,
             DataTransferLength,
@@ -612,15 +641,18 @@ DiskHandleScsiCdb(
             break;
         }
         DiskHandleModeSense(
+            Cdb->MODE_SENSE10.PageCode,
             DataBuffer,
             transferLength,
             8,
-            1,
-            6,
             3,
             disk->ReadOnly,
             DataTransferLength,
             SrbStatus);
+        break;
+    case SCSIOP_MODE_SELECT:
+    case SCSIOP_MODE_SELECT10:
+        /* 实验：接受并忽略，WCE 保持 1。 */
         break;
     case SCSIOP_MEDIUM_REMOVAL:
         break;
