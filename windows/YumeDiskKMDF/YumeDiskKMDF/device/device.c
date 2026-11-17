@@ -1,4 +1,4 @@
-#include "device.h"
+﻿#include "device.h"
 
 #include "friendly_name.h"
 
@@ -40,7 +40,8 @@ ControlAddDevice(
 
     UNREFERENCED_PARAMETER(Driver);
 
-    WdfDeviceInitSetExclusive(DeviceInit, TRUE);
+    /* 实验：允许第二个观察者句柄，E2 测试用。 */
+    WdfDeviceInitSetExclusive(DeviceInit, FALSE);
     WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
 
     WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, ControlEvtFileCreate, ControlEvtFileClose, ControlEvtFileCleanup);
@@ -62,6 +63,7 @@ ControlAddDevice(
 
     context = ControlGetContext(device);
     ControlSessionInitialize(context);
+    context->TestObserverEnabled = TRUE;
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;

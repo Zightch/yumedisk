@@ -1,4 +1,5 @@
-#include "ioctl.h"
+﻿#include "ioctl.h"
+#include <ntstrsafe.h>
 
 #include "..\session\session.h"
 #include "..\transport\transport.h"
@@ -712,6 +713,158 @@ ControlHandlePostEventSlot(
         outputSize);
 }
 
+/* E2 实验：把 IoRequestDeviceEject 发起后观察到的 target device change
+   通知回给调用者。验证完成后整段删除。 */
+typedef struct _YUM_TEST_EJECT_CONTEXT {
+    KEVENT Event;
+    volatile LONG EventKind;
+    volatile LONG LastStatus;
+} YUM_TEST_EJECT_CONTEXT, *PYUM_TEST_EJECT_CONTEXT;
+
+static const GUID YumTargetDeviceQueryRemoveGuid = {
+    0xcb3a4006L, 0x46f0, 0x11d0, { 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f }
+};
+static const GUID YumTargetDeviceRemoveCancelledGuid = {
+    0xcb3a4007L, 0x46f0, 0x11d0, { 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f }
+};
+static const GUID YumTargetDeviceRemoveCompleteGuid = {
+    0xcb3a4008L, 0x46f0, 0x11d0, { 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f }
+};
+
+static
+NTSTATUS
+ControlTestEjectNotification(
+    _In_ PVOID NotificationStructure,
+    _In_ PVOID Context
+)
+{
+    PTARGET_DEVICE_CUSTOM_NOTIFICATION notification;
+    PYUM_TEST_EJECT_CONTEXT context;
+    LONG kind;
+
+    notification = (PTARGET_DEVICE_CUSTOM_NOTIFICATION)NotificationStructure;
+    context = (PYUM_TEST_EJECT_CONTEXT)Context;
+    if (notification == NULL || context == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    kind = 0;
+    if (IsEqualGUID(&notification->Event, &YumTargetDeviceQueryRemoveGuid)) {
+        kind = 1;
+    } else if (IsEqualGUID(&notification->Event, &YumTargetDeviceRemoveCompleteGuid)) {
+        kind = 2;
+    } else if (IsEqualGUID(&notification->Event, &YumTargetDeviceRemoveCancelledGuid)) {
+        kind = 3;
+    }
+    if (kind == 0) {
+        return STATUS_SUCCESS;
+    }
+
+    InterlockedExchange(&context->EventKind, kind);
+    KeSetEvent(&context->Event, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static
+VOID
+ControlHandleTestEject(
+    _In_ WDFREQUEST Request,
+    _In_ size_t InputBufferLength,
+    _In_ size_t OutputBufferLength
+)
+{
+    NTSTATUS status;
+    PYUMEDISK_TEST_EJECT_REQUEST input;
+    PYUMEDISK_TEST_EJECT_RESULT output;
+    size_t length;
+    WCHAR nameBuffer[64];
+    UNICODE_STRING deviceName;
+    PFILE_OBJECT fileObject;
+    PDEVICE_OBJECT deviceObject;
+    PVOID notificationEntry;
+    YUM_TEST_EJECT_CONTEXT context;
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER start;
+    LARGE_INTEGER end;
+    LARGE_INTEGER timeout;
+    ULONG timeoutMs;
+
+    UNREFERENCED_PARAMETER(InputBufferLength);
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+
+    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*input), (PVOID*)&input, &length);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*output), (PVOID*)&output, &length);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+
+    RtlZeroMemory(output, sizeof(*output));
+    timeoutMs = input->TimeoutMs != 0 ? input->TimeoutMs : 10000;
+
+    status = RtlStringCchPrintfW(
+        nameBuffer,
+        RTL_NUMBER_OF(nameBuffer),
+        L"\\Device\\Harddisk%lu\\DR0",
+        (unsigned long)input->DiskNumber);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+    RtlInitUnicodeString(&deviceName, nameBuffer);
+
+    fileObject = NULL;
+    deviceObject = NULL;
+    status = IoGetDeviceObjectPointer(
+        &deviceName,
+        FILE_READ_ATTRIBUTES,
+        &fileObject,
+        &deviceObject);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+
+    KeInitializeEvent(&context.Event, NotificationEvent, FALSE);
+    context.EventKind = 0;
+    context.LastStatus = 0;
+    notificationEntry = NULL;
+    status = IoRegisterPlugPlayNotification(
+        EventCategoryTargetDeviceChange,
+        0,
+        deviceObject,
+        WdfDriverWdmGetDriverObject(WdfGetDriver()),
+        ControlTestEjectNotification,
+        &context,
+        &notificationEntry);
+    if (!NT_SUCCESS(status)) {
+        ObDereferenceObject(fileObject);
+        WdfRequestComplete(Request, status);
+        return;
+    }
+
+    start = KeQueryPerformanceCounter(&frequency);
+    IoRequestDeviceEject(deviceObject);
+    timeout.QuadPart = -(LONGLONG)timeoutMs * 10000;
+    (void)KeWaitForSingleObject(&context.Event, Executive, KernelMode, FALSE, &timeout);
+    end = KeQueryPerformanceCounter(NULL);
+
+    (void)IoUnregisterPlugPlayNotification(notificationEntry);
+    ObDereferenceObject(fileObject);
+
+    output->EventKind = (ULONG)context.EventKind;
+    output->LastStatus = context.LastStatus;
+    if (frequency.QuadPart != 0) {
+        output->ElapsedMs = (ULONG)(
+            ((end.QuadPart - start.QuadPart) * 1000) / frequency.QuadPart);
+    }
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(*output));
+}
+
 VOID
 ControlEvtIoDeviceControl(
     _In_ WDFQUEUE Queue,
@@ -729,6 +882,11 @@ ControlEvtIoDeviceControl(
     ULONG command;
 
     UNREFERENCED_PARAMETER(Queue);
+
+    if (IoControlCode == IOCTL_YUMEDISK_TEST_EJECT) {
+        ControlHandleTestEject(Request, InputBufferLength, OutputBufferLength);
+        return;
+    }
 
     if (IoControlCode != IOCTL_YUMEDISK_APP_COMMAND) {
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
