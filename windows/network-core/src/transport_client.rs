@@ -391,10 +391,6 @@ impl TransportRuntimeDiagnostics {
     }
 }
 
-fn saturating_u32(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-
 fn decrement_saturating(value: &AtomicU64) {
     let _ = value.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         Some(current.saturating_sub(1))

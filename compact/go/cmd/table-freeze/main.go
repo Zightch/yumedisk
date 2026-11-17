@@ -1,4 +1,4 @@
-// table-freeze 从 20 列 TSV 生成两侧的冻结静态表：
+// table-freeze 从 20 列 TSV 生成冻结静态表：
 //
 //	go/static_table.go
 //	rust/src/policy/static_table.rs
@@ -6,6 +6,9 @@
 // 桶键是 `payload_class|feature|size`，只用发送端在运行时算得出来的字段。
 // 每桶给出 1 Gbps / 100 Mbps / 20 Mbps 三列的码和最小最大后悔兜底码。
 // 解码耗时按 1 ns/byte 估值；生成后表不可改，版本 2 定稿时直接使用。
+//
+// Go 侧同时保留两侧的表（`StaticCodeRust` 用于跨侧复算），Rust 侧没有
+// 对应入口，只写本侧的表。
 package main
 
 import (
@@ -362,7 +365,18 @@ func rustSource(sides []string, bySide map[string][]row) string {
 	out.WriteString("pub struct StaticTableEntry {\n")
 	out.WriteString("    pub payload: &'static str,\n    pub feature: &'static str,\n    pub size: usize,\n")
 	out.WriteString("    pub code: [Codec; 3],\n    pub fallback: Codec,\n}\n\n")
+	// Rust 侧没有跨侧查表入口，只写本侧的表；没有 RUST 行时退回写全部，
+	// 保证单独喂一份 TSV 也能生成可用文件。
+	emit := make([]string, 0, 1)
 	for _, side := range sides {
+		if strings.EqualFold(side, "rust") {
+			emit = append(emit, side)
+		}
+	}
+	if len(emit) == 0 {
+		emit = sides
+	}
+	for _, side := range emit {
 		entries := buildEntries(bySide[side])
 		name := "STATIC_TABLE_" + strings.ToUpper(side)
 		fmt.Fprintf(&out, "pub static %s: &[StaticTableEntry] = &[\n", name)

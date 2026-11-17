@@ -71,6 +71,8 @@ RegionPolicy:  上面三项 + 载荷起始偏移 + 这张盘上的历史
 `cmd/table-freeze` 从测量 TSV 生成两侧的常量表：
 
 - `go/static_table.go` 和 `rust/src/policy/static_table.rs`，生成后不再修改；
+  Go 侧保留 GO/RUST 两张表（`StaticCodeRust` 用于跨侧复算），Rust 侧没有对应入口，
+  只生成 `STATIC_TABLE_RUST`；
 - 桶键是 `payload|feature|size`，每侧 49 桶；每桶有三个带宽列
   （1 Gbps / 100 Mbps / 20 Mbps）加一个最小最大后悔兜底码；
 - 运行时由 `StaticCode`（Go）和 `static_code`（Rust）查表：

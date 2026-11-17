@@ -90,6 +90,7 @@ impl OutboundQueues {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue(
         &self,
         priority: QueuePriority,

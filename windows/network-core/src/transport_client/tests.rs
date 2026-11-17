@@ -11,13 +11,6 @@ use super::configure_stream_for_transport;
 use super::monotonic_micros;
 use super::read_frame_into;
 use super::write_frame;
-use crate::network::ClientOperationCode;
-use crate::network::FLAG_NOTICE;
-use crate::network::FLAG_RESPONSE;
-use crate::network::HEADER_SIZE;
-use crate::network::PROTOCOL_VERSION;
-use crate::network::ProtocolHeader;
-use crate::network::ProtocolStatusCode;
 use mio::Waker;
 use rustls::ClientConfig;
 use rustls::ClientConnection;
@@ -61,24 +54,6 @@ const TEST_KEY_DER_HEX: &str = concat!(
     "b4aa23b9e7758a62ad51382c120b58537d856a5377218d8d11ea4882bfacc24cc",
     "548e03ba9a7b6",
 );
-
-fn build_payload(op_code: ClientOperationCode, flags: u8) -> Vec<u8> {
-    ProtocolHeader {
-        protocol_version: PROTOCOL_VERSION,
-        header_len: HEADER_SIZE as u8,
-        op_code,
-        flags,
-        status_code: ProtocolStatusCode::Ok,
-        reserved: 0,
-        request_id: if flags == FLAG_NOTICE { 0 } else { 1 },
-        session_id: if op_code == ClientOperationCode::SessionCloseNotice {
-            77
-        } else {
-            0
-        },
-    }
-    .encode(&[])
-}
 
 fn decode_hex(value: &str) -> Vec<u8> {
     value

@@ -494,13 +494,6 @@ impl GatewayConnection {
         Ok(GatewayResponseFuture { response_rx })
     }
 
-    pub(crate) fn send_request_and_wait(
-        &self,
-        payload: Vec<u8>,
-    ) -> Result<Vec<u8>, NetworkClientError> {
-        self.send_request(payload)?.recv()
-    }
-
     pub(crate) fn set_session_paused(
         &self,
         session_id: u64,

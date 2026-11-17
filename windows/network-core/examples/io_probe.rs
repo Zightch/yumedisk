@@ -76,7 +76,7 @@ fn main() {
         let write = mode == "write";
         handles.push(std::thread::spawn(move || {
             let mut buffer = vec![0u8; block];
-            let mut offset = (worker as u64) * 1024 * 1024;
+            let mut offset: u64;
             let mut rng = worker as u64 * 6364136223846793005 + 1442695040888963407;
             while !stop.load(Ordering::Relaxed) {
                 rng = rng
