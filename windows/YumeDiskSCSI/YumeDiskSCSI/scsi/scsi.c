@@ -659,6 +659,7 @@ DiskHandleScsiCdb(
     case SCSIOP_START_STOP_UNIT:
         break;
     case SCSIOP_SYNCHRONIZE_CACHE:
+        DbgPrint("YUMEDISK_SYNC target=%lu\n", (unsigned long)TargetId);
         break;
     case SCSIOP_VERIFY:
     case SCSIOP_VERIFY16:
