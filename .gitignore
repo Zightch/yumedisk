@@ -129,3 +129,6 @@ windows/YumeDiskCert/**/*.spc
 symbol/
 symbol.txt
 /storage/
+
+# Windows Driver Policy backup produced by Remove-WindowsDriverPolicy.ps1
+windows/shared/WindowsDriverPolicyBackup/

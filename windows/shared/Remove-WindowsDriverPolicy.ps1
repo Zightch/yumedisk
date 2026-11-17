@@ -265,13 +265,29 @@ Write-Host '[4] 删除'
 $ok = 0
 $fail = 0
 foreach ($t in $targets) {
+    $done = $false
     try {
         Remove-Item -LiteralPath $t.Path -Force -ErrorAction Stop
+        $done = $true
+    } catch {
+        # Windows 目录下的策略文件由 TrustedInstaller 持有且阻断继承，
+        # Administrators 只有读取权限，直接删除会被拒绝，需要先接管所有权再重试。
+        Write-Host ('    直接删除被拒绝，尝试接管所有权: ' + $t.Name) -ForegroundColor DarkYellow
+        try {
+            $null = & takeown.exe /f $t.Path /a 2>&1
+            $null = & icacls.exe $t.Path /grant '*S-1-5-32-544:(F)' 2>&1
+            Remove-Item -LiteralPath $t.Path -Force -ErrorAction Stop
+            $done = $true
+        } catch {
+            Write-Host ('        ' + $_.Exception.Message) -ForegroundColor DarkRed
+        }
+    }
+
+    if ($done) {
         Write-Host ('    已删除 [' + $t.Where + '] ' + $t.Name) -ForegroundColor Green
         $ok++
-    } catch {
+    } else {
         Write-Host ('    删除失败 [' + $t.Where + '] ' + $t.Path) -ForegroundColor Red
-        Write-Host ('        ' + $_.Exception.Message) -ForegroundColor DarkRed
         $fail++
     }
 }
