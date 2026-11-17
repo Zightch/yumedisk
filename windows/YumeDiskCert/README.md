@@ -30,3 +30,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\YumeDiskCert\driver\
 
 `.cat` 里登记的是文件哈希。只替换 `.sys`、沿用旧 `.cat` 再签名，Windows 会在 `SetupCopyOEMInf` 阶段失败（目录清单与文件不一致）。  
 顺序永远是：**最终 sys 定稿 → Inf2Cat → 再签 cat**。
+
+## Windows Driver Policy（2026-04 起）
+
+自签名 `.cat` + `Root` / `TrustedPublisher` 只解决“证书是否受信任”，不解决“系统是否还允许
+旧信任链”。2026-04 更新把 WHCP 驱动策略推到强制模式后，未经 WHQL / attestation 签名
+（包括 2015 年已废弃的 cross-signing 交叉签名）的驱动会在**加载**时被拦：设备管理器
+Code 39、内核状态 `0xC000026C`、代码完整性事件 3077，而安装阶段本身是成功的。
+
+- 开发机 / 测试机临时恢复：`windows/shared/Remove-WindowsDriverPolicy.ps1`（默认演练，
+  `-Verify` 看状态，`-Apply` 备份并删除，重启生效）；同目录 `一键解除驱动安装限制.bat`
+  是自提权菜单入口。
+- 发行不能依赖这个脚本：对外分发仍要走 Partner Center 的 attestation 或 WHQL 签名，
+  否则用户机器跨过策略评估期后同样被拦截；Windows 功能更新也可能重新下发策略。
+- 完整现象、事件字段、策略 ID 和回滚步骤见
+  [Windows驱动问题排查笔记 §3.13](../../docs/validation/Windows驱动问题排查笔记.md)。

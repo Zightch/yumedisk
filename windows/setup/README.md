@@ -74,7 +74,9 @@ driver=source
   - `source`：直接打包 `windows/YumeDiskSCSI/x64/Release/` 与
     `windows/YumeDiskKMDF/x64/Release/` 的 INF、sys、cat，不做 Inf2Cat，也不重新签名。
   - `vendor`：INF 仍取 Release，sys 换成 `setup/sys/` 里代签好的版本，随后
-    Inf2Cat 重新生成 cat，并用 `CurrentUser\My` 里的私钥签名。
+    Inf2Cat 重新生成 cat，并用 `CurrentUser\My` 里的私钥签名。`setup/sys/` 里现在的
+    代签结果走的是旧 cross-signing 交叉签名（证书有效期 2013–2014），在已转入强制模式的
+    Windows Driver Policy 机器上会被拦成 Code 39，见下文「安装后设备报 Code 39」。
 - 临时覆盖：`build.ps1 -Version alpha6.1 -Driver vendor`。
 
 版本号与客户端「关于」页的 `CLIENT_VERSION`（`windows/tauri-client/src/entities/appInfo/model.ts`）是同一个发布版本，必须同步改成相同的字符串，且都是纯字符串（如 `alpha6.0`）而不是点分十进制整数。只有明确要求升级到某个版本时才修改，其余时候保持当前值。
@@ -120,6 +122,20 @@ devtidy install --package-root windows\setup\output\drivers
 `YUMEDISK_COMPONENT_VERSION_BE` 解析后以 `/DDriverComponentVersion=...` 传给 ISCC，
 不单独维护。`driver-version` 在无接口时输出 `none`，设备被占用时输出 `busy`，
 其余失败输出 `unknown`。
+
+## 安装后设备报 Code 39
+
+安装向导成功、设备实例也创建了，但设备管理器里 `YumeDiskSCSI` / `YumeDiskKMDF` 显示
+Code 39（`CM_PROB_DRIVER_FAILED_LOAD`），Kernel-PnP 事件 219 状态 `0xC000026C`，
+代码完整性日志出现 3077：这不是安装包或证书的问题，是本机 Windows Driver Policy 已转入
+强制模式，把旧交叉签名的驱动当成未签名拦截了。
+
+- 原因、事件字段和排除项见
+  [Windows驱动问题排查笔记 §3.13](../../docs/validation/Windows驱动问题排查笔记.md)。
+- 开发机 / 测试机处理：运行 `windows/shared/Remove-WindowsDriverPolicy.ps1`
+  （默认演练，`-Apply` 备份并删除，重启生效），或双击同目录
+  `一键解除驱动安装限制.bat`。
+- 对外分发必须改用 WHQL / attestation 签名；该脚本只用于本机临时恢复。
 
 ## 安装 / 卸载语义摘要
 

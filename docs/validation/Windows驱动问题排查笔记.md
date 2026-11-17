@@ -638,6 +638,66 @@ POST_READ_SLOT / POST_WRITE_SLOT
 - 不先看 UI，也不先看 `DiskDrive` 名称展示。
 - 只有 adapter 层先进入 hotplug/eject 语义，系统“手动弹出”入口才有可能真正出现。
 
+### 3.13 驱动加载被 Code 39 拦截：Windows Driver Policy（2026-04 起）
+
+现象：
+
+- 设备管理器里 `YumeDiskSCSI`（`ROOT\SCSIADAPTER\0000`）与 `YumeDiskKMDF`（`ROOT\SYSTEM\0005`）
+  都报 Code 39（`CM_PROB_DRIVER_FAILED_LOAD`），`Get-PnpDevice` 的 `Problem` 也是 `39`。
+- Kernel-PnP 事件 219 状态 `0xC000026C`。
+- 同一秒的代码完整性日志有 3004、3076、3077，其中 3077 的 Policy ID 为
+  `{8F9CB695-5D48-48D6-A329-7202B44607E3}`。
+- 安装阶段是成功的：`.cat` 校验通过、`oemXX.inf` 已入库、设备实例已创建，失败发生在
+  下一次加载驱动时。
+
+定位：
+
+1. `CiTool.exe -lp` 查看 `Microsoft Windows Driver Policy` 与
+   `Microsoft Windows Cross Certificates for Code Integrity Exceptions Policy` 是否为
+   `当前强制执行: true`；同族审计策略 ID 是 `{784C4414-79F4-4C32-A6A5-F0FB42A51D0D}`。
+2. 看 3077/3089 事件字段：本项目 vendor 包里那版旧交叉签名是
+   `PublisherName = Partner Tech(Shanghai)Co.,Ltd`、
+   `IssuerName = VeriSign Class 3 Code Signing 2010 CA`、
+   `NotValidBefore / NotValidAfter = 2013-07-29 / 2014-07-29`、
+   `ValidatedSigningLevel = 4`、`VerificationError = 21`。
+3. 策略文件在 `%windir%\System32\CodeIntegrity\CIPolicies\{Active,Reserved}\*.cip`，
+   以及 EFI 分区 `\EFI\Microsoft\Boot\CiPolicies\{Active,Reserved}\*.cip`。
+
+根因：
+
+- 2026-04 更新引入该策略。它先处于审计/评估模式，只记 3076（`allowed to load`）；系统满足
+  约 250 小时运行 + 3 次重启且零违规后自动转入强制模式，改用 3077 拦截。
+- 强制后只承认 WHCP/WHQL 或新信任链的签名；走 2015 年已废弃的 cross-signing 交叉签名的
+  驱动被视为“未签名”。与 HVCI、Secure Boot 开关无关，也不是本机证书或目录数据库损坏。
+- 同一驱动包在仍处于评估期的虚拟机、或尚未推送该策略的机器上可以正常加载。所以
+  “这台能跑、那台不行”是策略状态差异，不是安装包差异。
+
+已验证的排除项（出现同样现象时不必重复怀疑）：
+
+- `.cat` 由 `CN=YumeDisk Driver Certificate`（thumbprint
+  `FD9BD44A4E818FD6AF52A4B2A9DE5F56DEC77F14`）签名，`Get-AuthenticodeSignature` 为 `Valid`。
+- 证书同时存在于 `LocalMachine\Root` 与 `LocalMachine\TrustedPublisher`。
+- `CatRoot2\dberr.txt` 记录对应 `oemXXX.cat` 添加成功；
+  `CryptCATAdminEnumCatalogFromHash` 能查到目录已覆盖两个 `.sys`。
+
+处理（仅限开发机 / 测试机）：
+
+- 用 [`windows/shared/Remove-WindowsDriverPolicy.ps1`](../../windows/shared/Remove-WindowsDriverPolicy.ps1)
+  按微软官方步骤移除策略：默认是演练，`-Verify` 只看状态，`-Apply` 才备份并删除，
+  删除后必须重启。也可以双击同目录的 `一键解除驱动安装限制.bat`（自提权 + `1/2/3` 菜单）。
+- 脚本覆盖 Windows 与 EFI 两处存放位置，策略 ID 用微软固定值：`{784C4414-…}` 审计、
+  `{8F9CB695-…}` 强制，并兼容派生策略 `{D2BDA982-CCF6-4344-AC5B-0B44427B6816}`。
+- 备份默认写到脚本所在目录的 `WindowsDriverPolicyBackup\<时间戳>\`，含原始路径与备份路径
+  对照的 `manifest.txt`；回滚是把 `.cip` 复制回原路径（EFI 需 `mountvol <盘符> /s`
+  重新挂载）后重启。
+- 检测到 Secure Boot 开启时脚本会中止，符合官方步骤要求先关闭安全启动；确需继续加 `-Force`。
+
+边界：
+
+- 这个脚本只解除本机的内核信任限制，不改变签名合法性。对外分发仍必须走 Partner Center 的
+  attestation 或 WHQL 签名，否则用户机器跨过评估期后同样被拦截。
+- 后续 Windows 功能更新可能重新下发该策略，届时重跑一次即可。
+
 ## 4. 调试和压测注意事项
 
 ### 4.1 `diskspd` 使用注意

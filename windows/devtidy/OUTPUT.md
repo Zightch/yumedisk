@@ -50,3 +50,8 @@ devtidy purge [--package-root <路径>]
 | 已卸载驱动包 | 按硬件 ID / CatalogFile 匹配到的 `oemXX.inf`（非写死编号）从驱动存储移除 |
 | 完成：成功 / 完成：失败 | 本次命令汇总结果 |
 | 错误码 0x........ | Win32 / SetupAPI 原始错误码；无系统文案时会直接以错误码为主显示 |
+
+设备已创建、devtidy 也报“完成：成功”，但设备管理器随后显示 Code 39
+（`CM_PROB_DRIVER_FAILED_LOAD`）时，安装步骤本身没有失败：是本机 Windows Driver Policy
+把旧签名驱动拦在了加载阶段。处理见
+[Windows驱动问题排查笔记 §3.13](../../docs/validation/Windows驱动问题排查笔记.md)。

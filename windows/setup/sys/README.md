@@ -16,3 +16,11 @@
 5. 在包根放入 `YumeDiskDriver.cer`
 
 这些 `.sys` **不要提交到 git**（已由 `windows/setup/.gitignore` 忽略）。
+
+## 签名链要求（2026-04 起）
+
+这里放的文件必须是**当前 Windows 信任链认可**的签名。2026-04 更新引入的 Windows Driver
+Policy 转入强制模式后，旧的 cross-signing 交叉签名（证书有效期 2013–2014 那种）会被当成
+未签名拦截：设备管理器 Code 39、内核状态 `0xC000026C`、代码完整性事件 3077。现象、策略 ID
+和开发机临时处理见
+[Windows驱动问题排查笔记 §3.13](../../../docs/validation/Windows驱动问题排查笔记.md)。
