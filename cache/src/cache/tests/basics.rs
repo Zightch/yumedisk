@@ -214,6 +214,31 @@ fn activity_snapshot_counts_temp_backed_dirty_data_and_active_temp_ops() {
 }
 
 #[test]
+fn activity_snapshot_is_not_busy_for_temp_ops_without_dirty_data() {
+    let temp_dir = TestTempDir::with_prefix("cache-activity-temp-only");
+    let right = MockAtIo::with_len(128);
+    let mut config = test_config(32);
+    config.temp_dir = temp_dir.path().to_path_buf();
+    let cache = Cache::new(config, right).unwrap();
+
+    {
+        let mut state = cache.state.lock().unwrap();
+        state.temp_catalog.active_temp_ops.insert(
+            5,
+            ActiveTempOp {
+                kind: TempOpKind::Flush,
+                claims_new_live_slot: false,
+            },
+        );
+    }
+
+    let snapshot = cache.activity_snapshot();
+    assert_eq!(snapshot.dirty_block_count, 0);
+    assert_eq!(snapshot.active_temp_op_count, 1);
+    assert!(!snapshot.is_busy());
+}
+
+#[test]
 fn activity_snapshot_is_idle_when_no_dirty_data_or_temp_ops_exist() {
     let temp_dir = TestTempDir::with_prefix("cache-activity-idle");
     let right = MockAtIo::with_len(128);

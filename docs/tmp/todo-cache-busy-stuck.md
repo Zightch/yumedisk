@@ -15,8 +15,7 @@
 1. “缓存中”只表示：还有没写到远端的数据。
    `busy = pending_write_fragments > 0 || resident 脏块 > 0 || temp_live > 0 || pre_write > 0`，
    即 `has_unflushed_writes`。
-2. 去掉 2 秒保持窗口和 `active_temp_op_count`；cache/客户端不再按“最近写过”或
-   “有 temp 操作在飞”判定忙。
+2. busy 只由脏数据决定，不按“最近写过”或“有 temp 操作在飞”判定。
 3. 闪烁只在 UI 处理：前端可以 debounce 或设最短显示时间，后端只给当前现状。
    系统时间前后跳变不影响 busy。
 4. 常驻轻量探针能在不预先开启 YDDR 的情况下保留最近 5–10 分钟的状态轨迹，
@@ -45,14 +44,13 @@
 DiskCard.vue “缓存中”
   ← HomeDiskListItemSnapshot.cache_busy
   ← is_write_busy(ManagedDiskSnapshot)                  （tauri-client/backend/disk_service/activity.rs）
-      = cache_busy
-        || pending_write_fragments > 0
-        || (last_write_activity_ms 距今 < 2 s)
+      = cache_busy || pending_write_fragments > 0
 cache_busy
   ← NetworkMedia::cache_busy
   ← CacheActivitySnapshot::is_busy                     （cache/src/activity.rs）
-      = dirty_block_count > 0 || active_temp_op_count > 0 || pre_write_count > 0
+      = dirty_block_count > 0
 dirty_block_count = resident 脏块 + temp_live + pre_write（cache/src/cache/state/mod.rs:43）
+active_temp_op_count 只保留为诊断字段，不参与判定。
 ```
 
 **当前能造成长期忙、但需要靠现场判断的状态**
@@ -69,8 +67,6 @@ dirty_block_count = resident 脏块 + temp_live + pre_write（cache/src/cache/st
   服务端在 `admittedBeforeClose && sessionClosed` 时会丢弃已准入请求的响应
   （`windows/network-core/src/gateway_connection.rs`、
   `server/internal/sessionio/runtime.go`）。持有该请求的 flush/commit 会一直等。
-- D：2 秒保持窗口 + 墙钟回拨。`last_write_activity_ms` 是 `SystemTime` 毫秒，
-  `saturating_sub` 后时间回拨会让 badge 长亮到墙钟追上 `last + 2s`。
 
 **探针现状**
 
@@ -85,38 +81,31 @@ dirty_block_count = resident 脏块 + temp_live + pre_write（cache/src/cache/st
 
 按执行顺序排列，首项为当前优先动作。
 
-1. **简化 busy 判定**
-   - cache：`CacheActivitySnapshot::is_busy` 改为 `dirty_block_count > 0`；
-     `active_temp_op_count` 不再参与判定，只保留为诊断字段；
-     `dirty_block_count` 的分项（resident / temp_live / pre_write）单独暴露。
-   - 客户端：`is_write_busy` 直接等于 `has_unflushed_writes`；删除 2 秒保持窗口；
-     `last_write_activity_ms` 只留作诊断，并改成单调时钟（或删除，若探针已有时间戳）。
-   - 删除测试和文档里“保持 2 秒”的旧口径。
-2. **补缺失计数与 worker 心跳**
+1. **补缺失计数与 worker 心跳**
    - 缓存/后端：`pending_write_fragments` 最老记录年龄、commit 失败/重试次数、
      temp flush 失败次数、最后一次成功 flush 时间。
    - scheduler / executor / send worker 各加只增计数和最后进展时间，进入
      `CacheDiagnosticSnapshot`。
    - 这些字段同时进入 YDDR 快照和常驻探针。
-3. **常驻环形缓冲**
+2. **常驻环形缓冲**
    - 复用现有 100 ms runtime watcher 采样；`try_snapshot` 拿不到锁记 `skipped`。
    - 字段：target、单调时间戳、staging pending、resident/temp/pre-write/合计、
      active temp op、flush in-flight、exec/send 队列深度与最老年龄、网络 pending 数与
      最老年龄/op/offset/length、会话状态、last_read/last_write_progress、worker 心跳。
    - 脏块计数每次变化额外记一条转移记录。
    - 默认保留 5–10 分钟；覆盖时保留最近一段。
-4. **自动转储与导出**
+3. **自动转储与导出**
    - busy 连续超过阈值（默认 30 s）且没有网络进展（pending 年龄增长或收发字节不变）时，
      把环形缓冲 + 完整快照写盘并打 `stuck` 标记。
    - `diag stop` 或单独命令导出 JSONL/CSV；和 YDDR 会话放同一目录。
-5. **UI 呈现**
+4. **UI 呈现**
    - 卡片 tooltip 显示原始计数（staging pending、dirty 分项、网络 pending 年龄）；
    - 需要时在 UI 做 debounce / 最短显示时间，不改后端状态。
-6. **复现与定位**
+5. **复现与定位**
    - 用常驻探针复现现场；按转储判断 A/B/C（或组合）；
    - 如果出现 A：确认失败位置和触发条件；如果是 B：确认卡在哪个计数、哪个 worker；
      如果是 C：确认 pending 请求的 op/offset/length 和会话状态。
-7. **按定位结果修复**
+6. **按定位结果修复**
    - A：提交失败重试与上限，超过上限走 `WriteFinalRejected` 并上报；
      `media.instance` 为空时退回队列/延后，不直接失败。
    - B：temp flush 失败加重试退避与上限；失败后把块标记为不可写并上报；
@@ -127,11 +116,8 @@ dirty_block_count = resident 脏块 + temp_live + pre_write（cache/src/cache/st
 
 ## 4. 实现细节
 
-- **busy 谓词**：只保留一个定义点。客户端 `has_unflushed_writes` 作为唯一入口，
-  `is_write_busy` 不再叠加时间条件；cache 的 `dirty_block_count` 已经包含
-  resident + temp_live + pre_write，不需要再加 `active_temp_op`。
-- **时间戳**：`last_write_activity_ms` 改用单调时钟（`Instant` 起点 + 毫秒），
-  只用于诊断；busy 判定不读墙钟。删除 `WRITE_ACTIVITY_HOLD_MS` 及对应测试。
+- **busy 谓词**：只有一个定义点，客户端和 cache 都直接读脏数据计数；
+  `active_temp_op_count` 与 `last_write_activity_ms` 只作诊断。
 - **环形缓冲**：放在 tauri 的 runtime watcher（已有 100 ms 周期），采样时对 cache、
   网络、后端快照都用 `try_*` 接口；拿不到就记一条 `skipped` 并继续。
   缓冲结构固定容量、覆盖最旧记录，不做动态扩容。
@@ -151,7 +137,6 @@ dirty_block_count = resident 脏块 + temp_live + pre_write（cache/src/cache/st
 
 - 单元测试：
   - `is_busy` 只由 dirty 计数决定；`active_temp_op` 单独为真时不忙；
-  - 删除保持窗口后，最后一次写时间不影响 busy；单调时钟下时间跳变不影响；
   - 环形缓冲覆盖、`skipped` 记录、转移记录的前后值；
   - 自动转储触发条件（busy 持续 + 无进展）与不触发条件（有进展）；
   - worker 心跳每轮递增，停滞后诊断能看出差距。

@@ -132,7 +132,7 @@ fn write_activity_treats_staged_fragments_as_unflushed() {
 }
 
 #[test]
-fn write_activity_holds_the_badge_after_the_last_write() {
+fn write_activity_is_idle_as_soon_as_the_last_write_is_flushed() {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -140,19 +140,21 @@ fn write_activity_holds_the_badge_after_the_last_write() {
     let snapshot = write_activity_snapshot(false, 0, now_ms);
 
     assert!(!has_unflushed_writes(&snapshot));
-    assert!(is_write_busy(&snapshot));
+    assert!(!is_write_busy(&snapshot));
 }
 
 #[test]
-fn write_activity_goes_idle_after_the_hold_window() {
-    let now_ms = SystemTime::now()
+fn write_activity_ignores_the_last_write_timestamp() {
+    let old_ms = (SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
-        .as_millis() as u64;
-    let snapshot = write_activity_snapshot(false, 0, now_ms.saturating_sub(60_000));
-
-    assert!(!has_unflushed_writes(&snapshot));
+        .as_millis() as u64)
+        .saturating_sub(60_000);
+    let snapshot = write_activity_snapshot(false, 0, old_ms);
     assert!(!is_write_busy(&snapshot));
+
+    let snapshot = write_activity_snapshot(true, 0, old_ms);
+    assert!(is_write_busy(&snapshot));
 }
 
 #[test]
