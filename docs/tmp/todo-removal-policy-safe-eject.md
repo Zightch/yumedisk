@@ -115,7 +115,8 @@
    - 已确认：`INQUIRY.RemovableMedia` 是前提。报可移动介质后，系统的弹出请求
      （`IOCTL_STORAGE_EJECT_MEDIA`，资源管理器“弹出”走这条）由 classpnp 翻译成
      `START STOP UNIT`（LoEj=1）；驱动在 `SCSIOP_START_STOP_UNIT` 完成应用投递的
-     事件槽。`EjectSupported` 同时置位，设备管理器和资源管理器的弹出入口才出现。
+     事件槽。`EjectSupported` 保持 0：置位会让系统对“安全删除”走 eject 介质语义，
+     卷上有打开的文件也照常弹出，拿不到 veto。
    - 另外两条兜底：`HwUnitControl` 的 `ScsiUnitRemove` / `ScsiUnitSurpriseRemoval`
      和 unit 级 PnP `StorRemoveDevice` / `StorSurpriseRemoval` / `StorStopDevice`
      也完成同一个事件槽。
@@ -124,17 +125,26 @@
 2. **应用侧系统弹出后的状态转换（已实现）**
    - `apply_disk_event` 收到 `TargetRemoved`：按 target 找到已挂载的 runtime，
      调 `remove_managed_disk_with_media` 释放 AppKernel 的 target 和介质，再按介质
-     类型转回未挂载（内存盘恢复介质，文件盘重新探测容量）。不发 `AkRemoveDisk`
-     的第二条语义分支；释放失败时按后端丢失处理。
-3. **端到端验证（已完成三条主路径）**
-   - 系统侧 `IOCTL_STORAGE_EJECT_MEDIA`：设备消失，应用自动回未挂载。
-   - 资源管理器右键“弹出”：同上。
-   - 应用“拔出”按钮：设备消失，runtime 正确释放，随后可重新挂载（复用同一 target）。
-   - 待补：写 1 GB 后经各路径拔出，重挂载后比对哈希；“磁盘正在使用中”的拒绝路径
-     需要用带文件系统的卷重新验证（当前 64 MB raw 文件未格式化，无法构造文件占用）。
-4. **归档与文档**
-   - 结果写入 `docs/progress/`，语义边界同步到
-     `docs/protocols/driver-app/io-lifecycle.md`。
+     类型转回未挂载（内存盘恢复介质，文件盘重新探测容量）。释放失败时按后端丢失处理。
+   - `eject.rs` 的 target→设备映射改成解析设备实例 ID 的最后一段地址，
+     不再依赖需要读权限的 `IOCTL_SCSI_GET_ADDRESS`；`Error(CONFIGRET)` 不再当成成功。
+3. **拔出超时兜底（已实现）**
+   - `eject_local_disk` 在独立线程里跑 `CM_Request_Device_Eject`，5 s 没有回应就
+     直接 `AkRemoveDisk` 停用 target（冷拔语义）。
+4. **默认移除策略（已实现）**
+   - 新增 `windows/YumeDiskSCSI/YumeDiskSCSI/YumeDiskDisk.inf`：匹配磁盘子设备硬件 ID，
+     安装时写 `RemovalPolicy = 3`（策略页“快速删除”），classpnp 启动后得到
+     `DeviceHotplug = TRUE`。新磁盘设备无需人工设置即默认快速删除。
+5. **端到端验证（已完成）**
+   - 系统侧 `IOCTL_STORAGE_EJECT_MEDIA`、资源管理器“弹出”：设备消失，应用自动回未挂载。
+   - 应用“拔出”：设备消失，runtime 正确释放，可重新挂载。
+   - 慢写过程中应用发起拔出：系统 veto，磁盘保持挂载，写入不中断。
+   - 超时兜底：1 ms 测试构建下强制停用路径正常。
+   - 默认快速删除：新实例 `policy=3`、`DeviceHotplug=1`，且仍然 veto 占用中的拔出。
+6. **归档与文档**
+   - 结果已写入 `docs/progress/`；语义边界同步到
+     `docs/protocols/driver-app/io-lifecycle.md` 仍待办。
+   - 写 1 GB 后经各路径拔出的哈希比对仍待办。
 
 ## 4. 实现细节
 

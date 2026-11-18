@@ -9,6 +9,26 @@ use crate::state::disk_runtime::RemovedDiskRuntime;
 use backend_rust::BackendContext;
 use backend_rust::DiskConfig;
 use backend_rust::Media;
+use std::sync::mpsc;
+use std::time::Duration;
+
+/* 系统弹出调用（`CM_Request_Device_Eject`）的等待上限。正常情况下系统会同步
+   返回；超过这个时间说明 PnP 侧卡住，不再等，按冷拔直接停用 target。 */
+const EJECT_SYSTEM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 在独立线程里执行 `task`，超过 `timeout` 没有结果就返回 `None`。超时后线程
+/// 继续跑完，结果丢弃。
+fn run_with_timeout<T, F>(timeout: Duration, task: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(task());
+    });
+    receiver.recv_timeout(timeout).ok()
+}
 
 pub fn mount_local_disk(
     backend: &BackendContext,
@@ -110,7 +130,15 @@ pub fn eject_local_disk(
     /* 先标记为未挂载，避免事件槽把这次拔出当成一次系统弹出再做一遍清理；
        被系统拒绝时恢复挂载状态。 */
     runtime.set_unmounted();
-    match super::eject::eject_target(target_id) {
+    let outcome = run_with_timeout(EJECT_SYSTEM_TIMEOUT, move || {
+        super::eject::eject_target(target_id)
+    });
+    if outcome.is_none() {
+        /* 系统在超时内没有回应：不再等正常路径，按冷拔停用 target。数据可能
+           还没来得及交给应用，由调用方的提示文案承担。 */
+        return force_eject_local_disk(backend, runtime, target_id, local_disk_id);
+    }
+    match outcome.expect("timeout handled above") {
         super::eject::EjectOutcome::Rejected { veto, veto_name } => {
             runtime.set_mounted(target_id);
             return Err(ApiError::new(
@@ -123,11 +151,32 @@ pub fn eject_local_disk(
                 )),
             ));
         }
-        super::eject::EjectOutcome::Removed
-        | super::eject::EjectOutcome::NotFound
-        | super::eject::EjectOutcome::Error(_) => {}
+        /* 系统弹出被接受，或者设备已经不在系统里（同一时刻完成的系统弹出）：
+           剩下的 target 由应用自己释放。 */
+        super::eject::EjectOutcome::Removed | super::eject::EjectOutcome::NotFound => {}
+        /* 系统调用本身失败（不是 veto）：不能当成“可以拔出”，保留挂载状态
+           并把错误交给用户，避免绕过系统的占用检查强拆。 */
+        super::eject::EjectOutcome::Error(code) => {
+            runtime.set_mounted(target_id);
+            return Err(ApiError::new(
+                "eject-disk-failed",
+                "系统拒绝执行弹出",
+                Some(format!("CONFIGRET 0x{:08X}", code)),
+            ));
+        }
     }
 
+    release_local_target(backend, runtime, target_id, local_disk_id)
+}
+
+/* 系统侧已经放行（或设备已不在系统里）之后，把 AppKernel 里的 target 和介质
+   收回、runtime 转回未挂载。超时兜底也走这里，语义是冷拔。 */
+fn release_local_target(
+    backend: &BackendContext,
+    runtime: &mut DiskRuntime,
+    target_id: u32,
+    local_disk_id: &str,
+) -> Result<(), ApiError> {
     /* 系统把盘弹出时驱动会完成应用的事件槽，事件线程可能已经先一步释放了这个
        target。目标已经不在了就按拔出成功处理，不再报错。 */
     let mut error_text = String::new();
@@ -177,6 +226,16 @@ pub fn eject_local_disk(
     Ok(())
 }
 
+/* 系统弹出在超时内没有回应：不再走正常路径，直接停用 target。 */
+fn force_eject_local_disk(
+    backend: &BackendContext,
+    runtime: &mut DiskRuntime,
+    target_id: u32,
+    local_disk_id: &str,
+) -> Result<(), ApiError> {
+    release_local_target(backend, runtime, target_id, local_disk_id)
+}
+
 pub fn prepare_deleted_local_runtime(
     backend: &BackendContext,
     removed_runtime: &mut RemovedDiskRuntime,
@@ -224,5 +283,26 @@ fn build_disk_config(runtime: &DiskRuntime) -> DiskConfig {
         read_split_bytes: runtime.read_split_bytes(),
         friendly_name: runtime.disk_name().to_string(),
         ..DiskConfig::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_with_timeout;
+    use std::time::Duration;
+
+    #[test]
+    fn run_with_timeout_returns_the_result_before_the_deadline() {
+        let result = run_with_timeout(Duration::from_secs(5), || 7u32);
+        assert_eq!(result, Some(7));
+    }
+
+    #[test]
+    fn run_with_timeout_returns_none_after_the_deadline() {
+        let result = run_with_timeout(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_millis(400));
+            1u32
+        });
+        assert_eq!(result, None);
     }
 }

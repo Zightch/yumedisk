@@ -127,6 +127,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <Inf Include="YumeDiskSCSI.inf" />
+    <Inf Include="YumeDiskDisk.inf" />
   </ItemGroup>
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />

@@ -1,0 +1,56 @@
+;
+; YumeDiskDisk.inf
+;
+; 只做一件事：给 YumeDisk 的磁盘子设备写入默认移除策略。
+;
+; 磁盘子设备仍然由 inbox 的 disk.sys / classpnp 承载（Include=disk.inf），
+; 这里在设备安装时往设备硬件键写 RemovalPolicy=3（ExpectSurpriseRemoval，
+; 即策略页的“快速删除”）。classpnp 的 ClasspInitializeHotplugInfo 在设备启动时
+; 读这个默认值，把它变成 DeviceHotplug=TRUE，写缓存和“安全删除”提示随之关闭。
+; 不写这个值的话 StorPort 的默认为 2（有序移除），策略页默认落在“更好的性能”。
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = DiskDrive
+ClassGuid   = {4D36E967-E325-11CE-BFC1-08002BE10318}
+Provider    = %ManufacturerName%
+DriverVer   = 11/18/2026,18.30.0.0
+CatalogFile = YumeDiskDisk.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[Manufacturer]
+%ManufacturerName% = Zightch,NTamd64.10.0...16299
+
+[Zightch.NTamd64.10.0...16299]
+%YumeDiskDisk.DeviceDesc% = YumeDiskDisk_Install, SCSI\Disk_ZightchYumeDisk________
+
+[YumeDiskDisk_Install.NT]
+Include = disk.inf
+Needs = disk_install.NT
+
+; Needs 只继承安装段的指令，服务要多带一个 .Services 段，否则设备装完
+; 没有关联服务（Code 10 / 0xC0000010）。这里直接继承 disk.inf 的服务段。
+[YumeDiskDisk_Install.NT.Services]
+Include = disk.inf
+Needs = disk_install.NT.Services
+
+[YumeDiskDisk_Install.NT.HW]
+AddReg = YumeDiskDisk_HW_AddReg
+
+[YumeDiskDisk_HW_AddReg]
+; 3 = ExpectSurpriseRemoval，对应策略页“快速删除”。
+HKR,,"RemovalPolicy",0x00010001,0x3
+
+[Strings]
+ManufacturerName = "Zightch"
+DiskName = "YumeDisk Disk Installation Disk"
+YumeDiskDisk.DeviceDesc = "YumeDisk Disk"

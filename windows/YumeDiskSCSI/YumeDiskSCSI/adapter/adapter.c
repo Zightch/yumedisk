@@ -94,10 +94,12 @@ DiskFillQueryCapabilities(
         capabilitiesEx->RawDeviceOK = 1;
         capabilitiesEx->Removable = 1;
         capabilitiesEx->SurpriseRemovalOK = 0;
-        /* 声明可弹出：系统的“安全删除”会给磁盘栈下发 eject 请求，classpnp
-           再翻译成 START STOP UNIT(LoEj=1)。设备真正从系统消失由应用在
-           收到事件后释放 target 完成（BusChangeDetected）。 */
-        capabilitiesEx->EjectSupported = 1;
+        /* 不声明可弹出：声明 EjectSupported 后系统对“安全删除”走 eject 介质
+           语义（IRP_MN_EJECT），卷上还有打开的文件也照常弹出，拿不到
+           “磁盘正在使用中”的拒绝；不声明时走 query-remove + remove，由系统
+           判定占用并返回 veto。系统侧“弹出介质”命令（IOCTL_STORAGE_EJECT_MEDIA）
+           不依赖该位，驱动仍能收到 START STOP UNIT(LoEj=1)。 */
+        capabilitiesEx->EjectSupported = 0;
         capabilitiesEx->NoDisplayInUI = 0;
         return;
     }
@@ -110,7 +112,7 @@ DiskFillQueryCapabilities(
         capabilities->Version = STOR_DEVICE_CAPABILITIES_EX_VERSION_1;
         capabilities->SilentInstall = 1;
         capabilities->Removable = 1;
-        capabilities->EjectSupported = 1;
+        capabilities->EjectSupported = 0;
         capabilities->SurpriseRemovalOK = 0;
         capabilities->NoDisplayInUI = 0;
     }

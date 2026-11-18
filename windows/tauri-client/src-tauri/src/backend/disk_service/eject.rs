@@ -1,8 +1,10 @@
 //! 通过系统 PnP 把某个 target 对应的磁盘设备安全弹出。
 //!
 //! 走 `CM_Request_Device_Eject`：同步返回 CONFIGRET，拒绝时带 veto 类型和名称。
-//! target 到磁盘设备的映射用 `IOCTL_SCSI_GET_ADDRESS` + 产品名确认，不解析设备
-//! 实例 ID（实例 ID 里的数字不是 SCSI target）。
+//! target 到磁盘设备的映射直接读磁盘设备实例 ID 的最后一段地址
+//! （`...\<instance>&<path><target><lun>`，十六进制）：不用打开设备句柄，非管理员
+//! 也能用。之前用 `IOCTL_SCSI_GET_ADDRESS` 需要读权限，非提权时拿不到地址，
+//! 映射失败被当成“设备已消失”，拔出会绕过系统的占用检查直接强拆。
 
 use std::ffi::c_void;
 
@@ -13,13 +15,8 @@ const CR_NO_SUCH_DEVNODE: u32 = 0x0D;
 const DIGCF_PRESENT: u32 = 0x02;
 const DIGCF_DEVICEINTERFACE: u32 = 0x10;
 
-const IOCTL_SCSI_GET_ADDRESS: u32 = 0x0004_1010;
-const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
-
-const FILE_SHARE_READ: u32 = 0x01;
-const FILE_SHARE_WRITE: u32 = 0x02;
-const OPEN_EXISTING: u32 = 3;
-const INVALID_HANDLE_VALUE: isize = -1;
+const DISK_VENDOR_TAG: &str = "VEN_ZIGHTCH";
+const DISK_PRODUCT_TAG: &str = "PROD_YUMEDISK";
 
 const PNP_VETO_NAMES: &[(i32, &str)] = &[
     (0, "未知原因"),
@@ -52,21 +49,6 @@ struct SpDevinfoData {
     class_guid: [u8; 16],
     dev_inst: u32,
     reserved: usize,
-}
-
-#[repr(C)]
-struct ScsiAddress {
-    length: u32,
-    port_number: u8,
-    path_id: u8,
-    target_id: u8,
-    lun: u8,
-}
-
-#[repr(C)]
-struct StoragePropertyQuery {
-    property_id: u32,
-    query_type: u32,
 }
 
 #[link(name = "setupapi")]
@@ -102,30 +84,6 @@ unsafe extern "system" {
     fn SetupDiDestroyDeviceInfoList(device_info_set: *mut c_void) -> i32;
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateFileW(
-        file_name: *const u16,
-        desired_access: u32,
-        share_mode: u32,
-        security_attributes: *mut c_void,
-        creation_disposition: u32,
-        flags_and_attributes: u32,
-        template_file: *mut c_void,
-    ) -> isize;
-    fn DeviceIoControl(
-        device: isize,
-        io_control_code: u32,
-        in_buffer: *mut c_void,
-        in_buffer_size: u32,
-        out_buffer: *mut c_void,
-        out_buffer_size: u32,
-        bytes_returned: *mut u32,
-        overlapped: *mut c_void,
-    ) -> i32;
-    fn CloseHandle(object: isize) -> i32;
-}
-
 #[link(name = "cfgmgr32")]
 unsafe extern "system" {
     fn CM_Locate_DevNodeW(node: *mut u32, device_id: *const u16, flags: u32) -> u32;
@@ -150,109 +108,30 @@ const DISK_DEVICE_INTERFACE_GUID: [u8; 16] = [
 struct DiskInterface {
     instance_id: String,
     target_id: u8,
-    lun: u8,
 }
 
-unsafe fn open_device(path_wide: &[u16]) -> isize {
-    // SAFETY: path is NUL-terminated.
-    unsafe {
-        CreateFileW(
-            path_wide.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null_mut(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        )
-    }
-}
-
-unsafe fn query_scsi_address(path_wide: &[u16]) -> Option<ScsiAddress> {
-    // SAFETY: see open_device.
-    let handle = unsafe { open_device(path_wide) };
-    if handle == INVALID_HANDLE_VALUE || handle == 0 {
+/// 从磁盘设备实例 ID 解析 SCSI 地址。StorPort 给子设备的实例 ID 形如
+/// `SCSI\DISK&VEN_ZIGHTCH&PROD_YUMEDISK\1&2afd7d61&19&000100`，最后一段的
+/// 最后 6 位十六进制是 `path target lun`。
+fn parse_target_lun(instance_id: &str) -> Option<(u8, u8)> {
+    let upper = instance_id.to_ascii_uppercase();
+    if !upper.contains(DISK_VENDOR_TAG) || !upper.contains(DISK_PRODUCT_TAG) {
         return None;
     }
 
-    let mut address = ScsiAddress {
-        length: std::mem::size_of::<ScsiAddress>() as u32,
-        port_number: 0,
-        path_id: 0,
-        target_id: 0,
-        lun: 0,
-    };
-    let mut returned = 0u32;
-    // SAFETY: buffers match the sizes passed to DeviceIoControl.
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_SCSI_GET_ADDRESS,
-            std::ptr::null_mut(),
-            0,
-            &mut address as *mut _ as *mut c_void,
-            std::mem::size_of::<ScsiAddress>() as u32,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    // SAFETY: handle came from CreateFileW.
-    unsafe { CloseHandle(handle) };
-    if ok == 0 {
+    let address = instance_id.rsplit('\\').next()?.rsplit('&').next()?;
+    if address.len() != 6 || !address.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return None;
     }
-    Some(address)
-}
 
-unsafe fn is_yume_disk(path_wide: &[u16]) -> bool {
-    // SAFETY: see open_device.
-    let handle = unsafe { open_device(path_wide) };
-    if handle == INVALID_HANDLE_VALUE || handle == 0 {
-        return false;
+    let path = u8::from_str_radix(&address[0..2], 16).ok()?;
+    let target = u8::from_str_radix(&address[2..4], 16).ok()?;
+    let lun = u8::from_str_radix(&address[4..6], 16).ok()?;
+    if path != 0 {
+        return None;
     }
 
-    let query = StoragePropertyQuery {
-        property_id: 0,
-        query_type: 0,
-    };
-    let mut buffer = [0u8; 1024];
-    let mut returned = 0u32;
-    // SAFETY: buffers match the sizes passed to DeviceIoControl.
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            &query as *const _ as *mut c_void,
-            std::mem::size_of::<StoragePropertyQuery>() as u32,
-            buffer.as_mut_ptr() as *mut c_void,
-            buffer.len() as u32,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    // SAFETY: handle came from CreateFileW.
-    unsafe { CloseHandle(handle) };
-    if ok == 0 || returned < 20 {
-        return false;
-    }
-
-    let vendor_offset = u32::from_le_bytes([buffer[12], buffer[13], buffer[14], buffer[15]]) as usize;
-    let product_offset = u32::from_le_bytes([buffer[16], buffer[17], buffer[18], buffer[19]]) as usize;
-    let read_cstr = |offset: usize| -> String {
-        if offset == 0 || offset >= buffer.len() {
-            return String::new();
-        }
-        let end = buffer[offset..]
-            .iter()
-            .position(|&byte| byte == 0)
-            .map(|pos| offset + pos)
-            .unwrap_or(buffer.len());
-        String::from_utf8_lossy(&buffer[offset..end]).trim().to_string()
-    };
-
-    let vendor = read_cstr(vendor_offset);
-    let product = read_cstr(product_offset);
-    vendor.eq_ignore_ascii_case("Zightch") || product.to_ascii_lowercase().contains("yumedisk")
+    Some((target, lun))
 }
 
 fn enumerate_yume_disks() -> Vec<DiskInterface> {
@@ -325,20 +204,6 @@ fn enumerate_yume_disks() -> Vec<DiskInterface> {
                 continue;
             }
 
-            let mut path_z = detail[4..]
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                .take_while(|&unit| unit != 0)
-                .collect::<Vec<u16>>();
-            path_z.push(0);
-
-            if !is_yume_disk(&path_z) {
-                continue;
-            }
-            let Some(address) = query_scsi_address(&path_z) else {
-                continue;
-            };
-
             let mut instance = vec![0u16; 256];
             if SetupDiGetDeviceInstanceIdW(
                 info_set,
@@ -351,10 +216,16 @@ fn enumerate_yume_disks() -> Vec<DiskInterface> {
                 continue;
             }
             let end = instance.iter().position(|&unit| unit == 0).unwrap_or(0);
+            let instance_id = String::from_utf16_lossy(&instance[..end]);
+            let Some((target, lun)) = parse_target_lun(&instance_id) else {
+                continue;
+            };
+            if lun != 0 {
+                continue;
+            }
             result.push(DiskInterface {
-                instance_id: String::from_utf16_lossy(&instance[..end]),
-                target_id: address.target_id,
-                lun: address.lun,
+                instance_id,
+                target_id: target,
             });
         }
 
@@ -374,7 +245,7 @@ pub enum EjectOutcome {
 pub fn eject_target(target_id: u32) -> EjectOutcome {
     let Some(disk) = enumerate_yume_disks()
         .into_iter()
-        .find(|disk| disk.target_id as u32 == target_id && disk.lun == 0)
+        .find(|disk| disk.target_id as u32 == target_id)
     else {
         return EjectOutcome::NotFound;
     };
@@ -417,4 +288,34 @@ pub fn veto_reason_text(veto: i32) -> &'static str {
         .find(|(code, _)| *code == veto)
         .map(|(_, text)| *text)
         .unwrap_or("系统拒绝")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_target_lun;
+
+    #[test]
+    fn parses_target_and_lun_from_disk_instance_id() {
+        let id = r"SCSI\DISK&VEN_ZIGHTCH&PROD_YUMEDISK\1&2AFD7D61&19&000000";
+        assert_eq!(parse_target_lun(id), Some((0, 0)));
+
+        let id = r"SCSI\DISK&VEN_ZIGHTCH&PROD_YUMEDISK\1&2AFD7D61&19&000100";
+        assert_eq!(parse_target_lun(id), Some((1, 0)));
+
+        let id = r"SCSI\DISK&VEN_ZIGHTCH&PROD_YUMEDISK\1&2AFD7D61&19&000203";
+        assert_eq!(parse_target_lun(id), Some((2, 3)));
+    }
+
+    #[test]
+    fn rejects_other_disks_and_bad_addresses() {
+        let other = r"SCSI\DISK&VEN_NVME&PROD_VMWARE_VIRTUAL_N\5&25A13950&0&000000";
+        assert_eq!(parse_target_lun(other), None);
+
+        let short = r"SCSI\DISK&VEN_ZIGHTCH&PROD_YUMEDISK\1&2AFD7D61&19&0100";
+        assert_eq!(parse_target_lun(short), None);
+
+        let non_zero_path =
+            r"SCSI\DISK&VEN_ZIGHTCH&PROD_YUMEDISK\1&2AFD7D61&19&010000";
+        assert_eq!(parse_target_lun(non_zero_path), None);
+    }
 }
