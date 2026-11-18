@@ -287,21 +287,6 @@ impl BackendContext {
         )
     }
 
-    /// Give up the media's uncommitted data before the target is removed.
-    /// A network media uses this to abort in-flight I/O so stopping the
-    /// AppKernel workers cannot block on a dead or slow link.
-    pub fn discard_managed_disk_pending(&self, target_id: u32) -> bool {
-        let Some(runtime) = self.find_disk_runtime(target_id) else {
-            return false;
-        };
-        let guard = runtime.read().expect("disk runtime poisoned");
-        let Some(media) = guard.media.instance.as_ref() else {
-            return false;
-        };
-        media.discard_pending();
-        true
-    }
-
     pub fn remove_managed_disk_with_media(
         &self,
         target_id: u32,
