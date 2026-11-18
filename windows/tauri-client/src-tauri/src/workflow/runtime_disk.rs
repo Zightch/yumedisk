@@ -18,7 +18,38 @@ pub fn query_home_disk_list(
     network_client_mutex: &Mutex<NetworkClientState>,
 ) -> disk_service::HomeDiskListSnapshot {
     network_runtime::sync_runtime_state(backend, runtime_store, network_client_mutex);
+    reconcile_ejected_targets(backend, runtime_store);
     query_home_disk_list_without_sync(backend, runtime_store, network_client_mutex)
+}
+
+/// 系统侧（任务栏“安全删除硬件”）把磁盘移除后，驱动不会收到通知；这里按
+/// 磁盘设备是否存在做一次兜底：设备已经消失的已挂载 target 直接释放媒体并
+/// 转回未挂载。
+fn reconcile_ejected_targets(backend: &BackendContext, runtime_store: &mut DiskRuntimeStore) {
+    let mounted = runtime_store
+        .snapshots()
+        .into_iter()
+        .filter_map(|runtime| match runtime.status {
+            crate::state::disk_runtime::DiskRuntimeStatus::Mounted { target_id } => {
+                Some((runtime.local_disk_id, target_id))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    for (local_disk_id, target_id) in mounted {
+        if disk_service::is_target_present(target_id) {
+            continue;
+        }
+
+        let mut error_text = String::new();
+        if let Some(media) = backend.remove_managed_disk_with_media(target_id, Some(&mut error_text)) {
+            drop(media);
+        }
+        if let Some(runtime) = runtime_store.find_runtime_mut(&local_disk_id) {
+            runtime.set_unmounted();
+        }
+    }
 }
 
 pub fn query_home_disk_list_without_sync(

@@ -19,6 +19,7 @@ pub use self::create::create_new_file_disk;
 pub use self::create::pick_new_raw_file_path;
 pub use self::create::pick_raw_file_path;
 pub use self::dto::*;
+pub use self::eject::is_target_present;
 pub use self::mount::eject_local_disk;
 pub use self::mount::mount_local_disk;
 pub use self::mount::prepare_deleted_local_runtime;

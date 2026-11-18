@@ -107,10 +107,12 @@ pub fn eject_local_disk(
         ));
     };
 
-    /* 先让系统走 PnP 安全弹出：它会把卷缓存刷到驱动，并在设备被占用时同步
-       返回 veto。设备不存在或系统接口本身失败时保留旧的移除路径。 */
+    /* 先标记为未挂载，避免 UI 的磁盘列表轮询把这次拔出当成系统弹出再做一遍
+       清理；被系统拒绝时恢复挂载状态。 */
+    runtime.set_unmounted();
     match super::eject::eject_target(target_id) {
         super::eject::EjectOutcome::Rejected { veto, veto_name } => {
+            runtime.set_mounted(target_id);
             return Err(ApiError::new(
                 "disk-in-use",
                 "磁盘正在使用中，无法安全拔出",
