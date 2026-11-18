@@ -107,6 +107,25 @@ pub fn eject_local_disk(
         ));
     };
 
+    /* 先让系统走 PnP 安全弹出：它会把卷缓存刷到驱动，并在设备被占用时同步
+       返回 veto。设备不存在或系统接口本身失败时保留旧的移除路径。 */
+    match super::eject::eject_target(target_id) {
+        super::eject::EjectOutcome::Rejected { veto, veto_name } => {
+            return Err(ApiError::new(
+                "disk-in-use",
+                "磁盘正在使用中，无法安全拔出",
+                Some(format!(
+                    "{} ({})",
+                    super::eject::veto_reason_text(veto),
+                    veto_name
+                )),
+            ));
+        }
+        super::eject::EjectOutcome::Removed
+        | super::eject::EjectOutcome::NotFound
+        | super::eject::EjectOutcome::Error(_) => {}
+    }
+
     let mut error_text = String::new();
     let media = backend
         .remove_managed_disk_with_media(target_id, Some(&mut error_text))

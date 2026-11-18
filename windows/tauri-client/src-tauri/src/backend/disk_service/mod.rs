@@ -3,6 +3,7 @@
 mod activity;
 mod create;
 mod dto;
+mod eject;
 mod mount;
 mod query;
 mod update;
