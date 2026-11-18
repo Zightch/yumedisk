@@ -28,6 +28,12 @@ pub fn invalidate_runtime_by_key(
             continue;
         }
 
+        /* 同步中的盘停泊着待提交数据：失效清理不能把它拿走，等同步完成或
+           用户点“停止”。 */
+        if runtime.is_syncing() {
+            continue;
+        }
+
         if let Some(target_id) = runtime.mounted_target_id() {
             let mut error_text = String::new();
             if let Some(media) =
@@ -71,6 +77,9 @@ pub fn set_network_runtime_invalid(
     reason: &str,
 ) {
     if let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) {
+        if runtime.is_syncing() {
+            return;
+        }
         detach_managed_disk_if_mounted(backend, runtime);
         runtime.set_network_invalid(reason.to_string());
     }

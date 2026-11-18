@@ -32,6 +32,8 @@ pub struct NetworkMedia {
     cache_enabled: bool,
     invalidation: Arc<InvalidationDispatch>,
     path: Option<MediaPath>,
+    /* 冷拔/停止时置位：Drop 不再等待远端提交，直接丢弃 cache。 */
+    discard_pending: AtomicBool,
     _diagnostic_registrations: DiagnosticRegistrations,
 }
 
@@ -127,6 +129,7 @@ impl NetworkMedia {
             cache_enabled,
             invalidation,
             path: Some(path),
+            discard_pending: AtomicBool::new(false),
             _diagnostic_registrations: diagnostic_registrations,
         })
     }
@@ -170,6 +173,10 @@ impl NetworkMedia {
 impl Media for NetworkMedia {
     fn size_bytes(&self) -> u64 {
         self.disk_size_bytes
+    }
+
+    fn discard_pending(&self) {
+        self.discard_pending.store(true, Ordering::Release);
     }
 
     fn cache_busy(&self) -> bool {
@@ -231,6 +238,14 @@ impl Drop for NetworkMedia {
             temp_dir,
         } = path
         {
+            if self.discard_pending.load(Ordering::Acquire) {
+                /* 用户已经接受丢弃：唤醒等待网络的 worker，直接销毁 cache。 */
+                let _ = session.close();
+                drop(cache);
+                let _ = fs::remove_dir_all(temp_dir);
+                return;
+            }
+
             let flushed = session.is_connection_alive()
                 && session.ensure_usable().is_ok()
                 && match cache.flush_and_wait(CACHE_QUIESCE_TIMEOUT) {

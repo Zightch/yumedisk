@@ -80,6 +80,7 @@ fn map_home_disk_list_item_dto(
         status: match snapshot.status {
             DiskRuntimeStatus::Unmounted => DiskStatusDto::Unmounted,
             DiskRuntimeStatus::Mounted { .. } => DiskStatusDto::Mounted,
+            DiskRuntimeStatus::Syncing => DiskStatusDto::Syncing,
             DiskRuntimeStatus::Invalid { .. } => DiskStatusDto::Invalid,
         },
         invalid_reason: snapshot.invalid_reason,

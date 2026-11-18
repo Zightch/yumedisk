@@ -114,7 +114,11 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
                     disk_catalog.runtime_store_mut(),
                     &state.network_client,
                 );
-                let changed = backend_result.runtime_changed || network_changed;
+                let syncing_changed = crate::workflow::runtime_disk::finalize_syncing_runtimes(
+                    disk_catalog.runtime_store_mut(),
+                );
+                let changed =
+                    backend_result.runtime_changed || network_changed || syncing_changed;
                 if changed {
                     let _ = persistence_service::save_client_state(
                         &state.backend,
@@ -265,6 +269,7 @@ pub fn run() {
             commands::disk::create_new_file_disk,
             commands::disk::mount_disk,
             commands::disk::eject_disk,
+            commands::disk::stop_disk_sync,
             commands::disk::delete_disk,
             commands::disk::undo_delete_disk,
             commands::disk::commit_deleted_disk,

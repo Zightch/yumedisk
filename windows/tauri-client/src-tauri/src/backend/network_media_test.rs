@@ -2,6 +2,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -376,6 +377,7 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
         read_only: false,
         cache_enabled: true,
         invalidation,
+        discard_pending: AtomicBool::new(false),
         _diagnostic_registrations: Default::default(),
         path: Some(MediaPath::CachedRw {
             session,

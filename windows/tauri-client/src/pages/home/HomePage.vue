@@ -7,6 +7,7 @@ import type { HomeDiskListItem } from "../../entities/disk/model";
 import CreateFileDiskDialog from "../../features/createFileDisk/CreateFileDiskDialog.vue";
 import CreateMemoryDiskDialog from "../../features/createMemoryDisk/CreateMemoryDiskDialog.vue";
 import { useEjectDiskFlow } from "../../features/ejectDisk/useEjectDiskFlow";
+import { stopDiskSync } from "../../shared/api/diskClient";
 import EditDiskDialog from "../../features/editDisk/EditDiskDialog.vue";
 import { mapHomeDiskDisplayItems } from "../../features/homeBootstrap/homeDisplayMapper";
 import { useHomeBootstrap } from "../../features/homeBootstrap/useHomeBootstrap";
@@ -160,6 +161,20 @@ async function handleMountDisk(
   }
 }
 
+async function handleStopDiskSync(localDiskId: string) {
+  if (interactionDisabled.value) {
+    return;
+  }
+
+  try {
+    await stopDiskSync({ localDiskId });
+    ElMessage.success("已停止同步");
+    await loadHomeDiskList({ showLoading: false });
+  } catch (error) {
+    ElMessage.error(getErrorMessage(error));
+  }
+}
+
 async function handleDeleteDisk(localDiskId: string) {
   if (interactionDisabled.value) {
     return;
@@ -243,6 +258,7 @@ async function handleConfirmBrowserImportPreview() {
         @retry-invalid="handleRetryInvalidNetworkDisks"
         @mount="handleMountDisk"
         @eject="handleEjectDisk"
+        @stop-sync="handleStopDiskSync"
         @edit="handleEditDisk"
         @delete="handleDeleteDisk"
       />

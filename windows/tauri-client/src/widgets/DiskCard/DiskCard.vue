@@ -16,6 +16,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   mount: [localDiskId: string];
   eject: [localDiskId: string];
+  stopSync: [localDiskId: string];
   delete: [localDiskId: string];
   edit: [localDiskId: string];
 }>();
@@ -23,6 +24,7 @@ const emit = defineEmits<{
 const detailText = computed(() => formatDiskDetailText(props.disk));
 const summaryText = computed(() => formatDiskSummaryText(props.disk));
 const isMounted = computed(() => props.disk.status === "mounted");
+const isSyncing = computed(() => props.disk.status === "syncing");
 const isInvalid = computed(() => props.disk.status === "invalid");
 const showCacheBusy = computed(() => props.disk.media.kind === "network" && props.disk.cacheBusy);
 const showReconnecting = computed(
@@ -52,6 +54,10 @@ const statusText = computed(() => {
     return "已挂载";
   }
 
+  if (props.disk.status === "syncing") {
+    return "同步中";
+  }
+
   if (props.disk.status === "invalid") {
     return "无效";
   }
@@ -64,6 +70,10 @@ const statusClassName = computed(() => {
     return "disk-card__status--mounted";
   }
 
+  if (props.disk.status === "syncing") {
+    return "disk-card__status--syncing";
+  }
+
   if (props.disk.status === "invalid") {
     return "disk-card__status--invalid";
   }
@@ -71,13 +81,30 @@ const statusClassName = computed(() => {
   return "disk-card__status--unmounted";
 });
 
-const primaryActionText = computed(() => (isMounted.value ? "拔出" : "挂载"));
-const primaryActionClassName = computed(() =>
-  isMounted.value ? "disk-card__primary-action--eject" : "disk-card__primary-action--mount",
-);
+const primaryActionText = computed(() => {
+  if (isSyncing.value) {
+    return "停止";
+  }
+
+  return isMounted.value ? "拔出" : "挂载";
+});
+const primaryActionClassName = computed(() => {
+  if (isSyncing.value) {
+    return "disk-card__primary-action--stop";
+  }
+
+  return isMounted.value
+    ? "disk-card__primary-action--eject"
+    : "disk-card__primary-action--mount";
+});
 
 function handlePrimaryAction(): void {
   if (props.actionLoading || props.interactionDisabled) {
+    return;
+  }
+
+  if (isSyncing.value) {
+    emit("stopSync", props.disk.localDiskId);
     return;
   }
 
@@ -161,7 +188,7 @@ function handleDelete(): void {
         <el-button
           class="disk-card__icon-action"
           aria-label="编辑"
-          :disabled="actionLoading || interactionDisabled"
+          :disabled="actionLoading || interactionDisabled || isSyncing"
           @click="handleEdit"
         >
           <el-icon>
@@ -172,7 +199,7 @@ function handleDelete(): void {
         <el-button
           class="disk-card__icon-action disk-card__icon-action--danger"
           aria-label="删除"
-          :disabled="actionLoading || interactionDisabled"
+          :disabled="actionLoading || interactionDisabled || isSyncing"
           @click="handleDelete"
         >
           <el-icon>

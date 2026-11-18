@@ -29,6 +29,12 @@ pub trait Media: Send + Sync + 'static {
         false
     }
 
+    /// Give up on data that the app already acknowledged but that has not
+    /// reached the backing store yet.  Called before the media is dropped on
+    /// a forced eject: the caller has told the user that the app-side cache
+    /// is discarded, so `Drop` must not wait for any pending commit.
+    fn discard_pending(&self) {}
+
     /// Handle of a section whose pages hold this media, when the miniport can
     /// map the same pages and serve read and write SRBs directly. `None` keeps
     /// the disk on the batch queue. Implementations must keep the section

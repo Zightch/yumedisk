@@ -143,6 +143,13 @@ fn apply_target_removed(
             runtime.set_unmounted();
             true
         }
+        /* 网络盘的 cache 里还有已 ack、未写到远端的脏块：把介质停泊在
+           runtime 上，让它继续提交；磁盘进入“同步中”。 */
+        Some(media) if runtime.is_network() && media.cache_busy() => {
+            runtime.restore_media(media);
+            runtime.set_syncing();
+            true
+        }
         Some(media) => {
             drop(media);
             detach_runtime_after_backend_loss(runtime)

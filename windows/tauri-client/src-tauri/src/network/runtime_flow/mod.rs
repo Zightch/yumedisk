@@ -37,6 +37,13 @@ pub fn mount_network_disk(
                 Some(target_id.to_string()),
             ));
         }
+        if runtime.is_syncing() {
+            return Err(ApiError::new(
+                "disk-syncing",
+                "磁盘正在同步，暂不能挂载",
+                Some(local_disk_id.to_string()),
+            ));
+        }
         if let Some(reason) = runtime.invalid_reason() {
             return Err(ApiError::new(
                 "disk-invalid",
@@ -199,6 +206,8 @@ pub fn eject_network_disk(
     let media = backend
         .remove_managed_disk_with_media(target_id, Some(&mut error_text))
         .ok_or_else(|| ApiError::new("eject-disk-failed", "拔出磁盘失败", Some(error_text)))?;
+    /* 冷拔语义：不等待 cache 里的数据写回远端，直接丢弃。 */
+    media.discard_pending();
     drop(media);
 
     // Eject only detaches the Windows mount. The Auto logical session stays
