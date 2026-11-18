@@ -110,65 +110,24 @@
 
 按执行顺序排列，首项为当前优先动作。
 
-1. **实验确认（vm_win11）**
-   - E1：在 `DiskFillQueryCapabilities` 中分别打开 `Removable` / `SurpriseRemovalOK` /
-     `HotPluggable` / `EjectSupported` 的组合，记录 `DEVPKEY_Device_RemovalPolicy`、
-     `DEVPKEY_Device_SafeRemovalRequired` 和策略页单选的实际结果，确定要设置的位。
-   - E2：拒绝处理的两条路径对比。同一台 VM、同一占用场景（卷上保留打开的句柄）各跑多次：
-     - (a) 内核：KMDF 调用 `IoRequestDeviceEject`，用 `IoRegisterPlugPlayNotification`
-       观察完成/取消；
-     - (b) 应用：直接调用 `CM_Request_Device_Eject`（服务进程场景再测
-       `CM_Query_And_Remove_SubTreeW`）。
-     记录：是否稳定返回拒绝、拿到什么错误码和 veto 类型、是否需要管理员、从发起到
-     结果的耗时、是否需要额外等待和状态机。对比后只保留一条。
-   - E3：分别在任务栏“安全删除”时记录驱动收到的
-     `START STOP UNIT` / `PREVENT/ALLOW` / unit 级 PnP 动作。
-2. **flush 语义**
-   - 新增 `DiskWaitTargetWritesAcked(target)`：等到该 target 的
-     `PendingWriteCount == 0`，带超时。
-   - `SCSIOP_SYNCHRONIZE_CACHE` 和 `SRB_FUNCTION_FLUSH` 走该函数，超时以失败完成 SRB。
-   - 不新增协议命令，不在 flush 中访问网络。
-3. **caching page 与策略页**
-   - 实现 `MODE SENSE(0x08)`：报 `WriteCacheEnable = 0`、不置
-     `MODE_DSP_FUA_SUPPORTED`；`MODE SELECT(0x15/0x55)` 对 WCE=1 的请求返回
-     ILLEGAL REQUEST，设备写缓存由 SCSI 侧锁死。
-   - classpnp 在 WCE=0 时把 `WriteCacheChangeable` 置为 `WriteCacheNotChangeable`，
-     设备管理器的“启用设备上的写入缓存”不可勾选。
-   - 按 E1 结论设置 `STOR_DEVICE_CAPABILITIES_EX`，使「策略」页和单选出现；默认策略
-     定为“快速删除”，目标是把系统侧固定为无缓存写穿，用户不需要改系统设置。
-   - 系统写穿不要求应用关闭客户端缓存；两层语义互相独立，见
-     [`docs/overview/project-scope.md`](../overview/project-scope.md) §3.7。
-4. **拔出命令（E2 结论：路线 B）**
-   - 应用直接调用 `CM_Request_Device_Eject`，同步拿到 `CR_*` / `PNP_VETO_TYPE` /
-     veto name；服务进程或非控制台会话调用 `CM_Query_And_Remove_SubTreeW`。
-     实测：无 Removable 时 veto 8，有 Removable 时成功，卷上有打开句柄时 veto 6。
-   - 非管理员在物理控制台交互会话下可用；服务或非控制台会话需要
-     `SeLoadDriverPrivilege`。
-   - 路线 A（KMDF + `IoRequestDeviceEject`）实测第一次调用 bugcheck 0xA，不采用；
-     实验用的观察者打开和 `IOCTL_YUMEDISK_TEST_EJECT` 在正式实现前删除。
-   - 设备侧收尾：移除完成后把 target 标记为 inactive；收到 unit 级 `StorRemoveDevice`
-     时同样置 inactive，避免总线重扫后 LUN 再次出现。
-5. **系统弹出感知**
+1. **系统弹出感知**
    - E3 实测：任务栏“安全删除硬件”会列出本盘并把它移除，但驱动收不到
-     `START STOP UNIT` 或 `PREVENT/ALLOW`；shell 弹出走 PnP 移除。
-   - 感知路径改为：KMDF 对每个磁盘保持一个长期有效的 target device change 通知，
-     把 `GUID_TARGET_DEVICE_REMOVE_COMPLETE` 转成 `TargetEjected`；应用侧也可以
-     用磁盘列表变化兜底。
-   - 仍保留 `SCSIOP_START_STOP_UNIT`（LoEj=1）和 `PREVENT/ALLOW` 的处理，供会发这些
-     命令的工具使用；收到时同样发出 `TargetEjected`。
-   - 新增事件 `TargetEjected { target, reason }` 和 `TargetEjectRejected { target, status }`，
-     走现有 notice/event 通道。
-   - 任务栏弹出被系统拒绝时不发事件，应用状态不变。
-6. **应用侧流程重排**
-   - 拔出流程改为：调用 `CM_Request_Device_Eject` → 按结果处理：
-     正常完成走 `TargetEjected`，系统拒绝走 `TargetEjectRejected`（保持已挂载），
-     等待超时走 `TargetEjected { reason = forced }`（提示可能丢数据）。
-   - 移除完成后按自身策略把 staging 和缓存处理完，再释放 media。
-   - `AkRemoveDisk` 只在系统移除完成后调用；排队中的写不能在移除前被静默丢弃。
-   - 缓存刷远端失败时显式上报，不当作成功。
-7. **归档与文档**
-   - 完成后把语义边界、实验结论和验收结果写入 `docs/progress/`；
-     语义边界同步到 `docs/protocols/driver-app/io-lifecycle.md`。
+     `START STOP UNIT` 或 `PREVENT/ALLOW`；shell 弹出走 PnP 移除，miniport 看不到。
+   - 感知路径：KMDF 对每个磁盘保持一个长期有效的 target device change 通知，
+     收到 `GUID_TARGET_DEVICE_REMOVE_COMPLETE` 时发出 `TargetEjected`；应用侧
+     周期性检查已挂载 target 的磁盘设备是否消失，作为兜底。
+   - 仍保留 `SCSIOP_START_STOP_UNIT`（LoEj=1）和 `PREVENT/ALLOW` 的处理，供会发
+     这些命令的工具使用。
+2. **应用侧系统弹出后的状态转换**
+   - 收到 `TargetEjected` 或检测到设备消失：释放 media、按自身策略处理缓存、
+     UI 转未挂载；设备已不存在，不再调用 `AkRemoveDisk`。
+3. **端到端验证**
+   - 应用发起拔出：成功、被占用拒绝、等待超时三类结果。
+   - 任务栏弹出：应用自动回未挂载。
+   - 写 1 GB 后分别经立即拔出、等徽标消失拔出、任务栏弹出，重挂载后比对哈希。
+4. **归档与文档**
+   - 结果写入 `docs/progress/`，语义边界同步到
+     `docs/protocols/driver-app/io-lifecycle.md`。
 
 ## 4. 实现细节
 
