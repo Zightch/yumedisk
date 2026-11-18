@@ -92,8 +92,11 @@ pub fn stop_disk_sync(
     }
 
     if let Some(media) = runtime.take_media() {
-        media.discard_pending();
-        drop(media);
+        /* 后台丢弃：停止不能等 cache worker 从远端调用里退出来。 */
+        std::thread::spawn(move || {
+            media.discard_pending();
+            drop(media);
+        });
     }
 
     if runtime.is_network() {

@@ -210,9 +210,12 @@ pub fn eject_network_disk(
     let media = backend
         .remove_managed_disk_with_media(target_id, Some(&mut error_text))
         .ok_or_else(|| ApiError::new("eject-disk-failed", "拔出磁盘失败", Some(error_text)))?;
-    /* 冷拔语义：不等待 cache 里的数据写回远端，直接丢弃。 */
-    media.discard_pending();
-    drop(media);
+    /* 冷拔语义：不等待 cache 里的数据写回远端，直接丢弃。丢弃放到后台线程：
+       cache 的 worker 可能还卡在远端调用上，join 它们会让拔出命令和 UI 一起挂起。 */
+    std::thread::spawn(move || {
+        media.discard_pending();
+        drop(media);
+    });
 
     // Eject only detaches the Windows mount. The Auto logical session stays
     // resident so the card can remain Unmounted and remount without recovery.
