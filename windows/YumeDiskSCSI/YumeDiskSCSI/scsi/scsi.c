@@ -3,6 +3,7 @@
 #include <ntddscsi.h>
 
 #include "..\media\media.h"
+#include "..\queue\lifecycle\lifecycle.h"
 
 static
 UINT32
@@ -141,6 +142,70 @@ DiskFillWriteProtectedSense(
     }
 
     *SenseInfoBufferLength = senseLength;
+}
+
+static
+VOID
+DiskFillIllegalRequestSense(
+    _Inout_updates_bytes_opt_(*SenseInfoBufferLength) PUCHAR SenseInfoBuffer,
+    _Inout_ UCHAR* SenseInfoBufferLength
+)
+{
+    UCHAR senseLength;
+
+    if (SenseInfoBuffer == NULL || SenseInfoBufferLength == NULL || *SenseInfoBufferLength == 0) {
+        return;
+    }
+
+    senseLength = min(*SenseInfoBufferLength, 18u);
+    RtlZeroMemory(SenseInfoBuffer, senseLength);
+    SenseInfoBuffer[0] = 0x70;
+    if (senseLength > 2) {
+        SenseInfoBuffer[2] = SCSI_SENSE_ILLEGAL_REQUEST;
+    }
+    if (senseLength > 7) {
+        SenseInfoBuffer[7] = (UCHAR)(senseLength - 8);
+    }
+    if (senseLength > 12) {
+        SenseInfoBuffer[12] = 0x26;
+    }
+
+    *SenseInfoBufferLength = senseLength;
+}
+
+/* MODE SELECT 参数表里是否请求打开写缓存（caching page 的 WCE 位）。
+   设备把 WCE 锁死为 0，不接受用户打开。 */
+static
+BOOLEAN
+DiskModeSelectRequestsWriteCache(
+    _In_opt_ PUCHAR DataBuffer,
+    _In_ ULONG Length
+)
+{
+    ULONG offset;
+    ULONG pageLength;
+    ULONG pageEnd;
+
+    if (DataBuffer == NULL || Length < 4) {
+        return FALSE;
+    }
+
+    /* MODE SELECT(6) 的 4 字节参数头：块描述符长度在 byte3。 */
+    offset = 4u + DataBuffer[3];
+    while (offset + 2u <= Length) {
+        if ((DataBuffer[offset] & 0x3Fu) == 0x08u) {
+            pageLength = DataBuffer[offset + 1u];
+            pageEnd = min(Length, offset + 2u + pageLength);
+            if (offset + 2u < pageEnd) {
+                return (DataBuffer[offset + 2u] & 0x04u) != 0u;
+            }
+            return FALSE;
+        }
+        pageLength = DataBuffer[offset + 1u];
+        offset += 2u + pageLength;
+    }
+
+    return FALSE;
 }
 
 static
@@ -491,12 +556,13 @@ DiskHandleModeSense(
     }
 
     if (includeCachingPage) {
-        /* 实验：报 WCE=1（设备侧缓存就是客户端缓存），不置 FUA 支持位。
-           disk.sys 看到 WCE=1 才会在 flush 边界发 SYNCHRONIZE CACHE。 */
+        /* WCE=0：设备声明没有写缓存，系统不把脏数据留在自己手里；
+           classpnp 因此把写缓存标成不可改，策略页的勾选框变灰。
+           不置 FUA 支持位。 */
         pageOffset = HeaderLength;
         DataBuffer[pageOffset + 0] = YUMEDISK_MODE_PAGE_CACHING;
         DataBuffer[pageOffset + 1] = YUMEDISK_CACHING_PAGE_LENGTH;
-        DataBuffer[pageOffset + 2] = 0x04;
+        DataBuffer[pageOffset + 2] = 0x00;
     }
 
     *DataTransferLength = required;
@@ -652,14 +718,27 @@ DiskHandleScsiCdb(
         break;
     case SCSIOP_MODE_SELECT:
     case SCSIOP_MODE_SELECT10:
-        /* 实验：接受并忽略，WCE 保持 1。 */
+        if (DiskModeSelectRequestsWriteCache(DataBuffer, transferLength)) {
+            *SrbStatus = SRB_STATUS_ERROR;
+            *ScsiStatus = SCSISTAT_CHECK_CONDITION;
+            *DataTransferLength = 0;
+            DiskFillIllegalRequestSense(SenseInfoBuffer, SenseInfoBufferLength);
+            break;
+        }
         break;
     case SCSIOP_MEDIUM_REMOVAL:
         break;
     case SCSIOP_START_STOP_UNIT:
         break;
     case SCSIOP_SYNCHRONIZE_CACHE:
-        DbgPrint("YUMEDISK_SYNC target=%lu\n", (unsigned long)TargetId);
+        if (DiskQueueFlushSrb(DeviceExtension, Srb, TargetId)) {
+            *DataTransferLength = 0;
+            *SrbStatus = SRB_STATUS_PENDING;
+            return TRUE;
+        }
+        *SrbStatus = SRB_STATUS_ERROR;
+        *ScsiStatus = SCSISTAT_CHECK_CONDITION;
+        *DataTransferLength = 0;
         break;
     case SCSIOP_VERIFY:
     case SCSIOP_VERIFY16:

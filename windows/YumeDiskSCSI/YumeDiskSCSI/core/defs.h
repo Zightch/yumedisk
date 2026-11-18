@@ -144,6 +144,17 @@ typedef struct _YUME_DISK {
     BOOLEAN PendingDataChangedUa;
 } YUME_DISK, *PYUME_DISK;
 
+#define YUME_FLUSH_ALL_TARGETS 0xFFFFFFFFu
+
+/* SYNCHRONIZE CACHE / SRB_FUNCTION_FLUSH 排队项：flush 要等该 target 已接收的
+   写全部被应用 ack，不能在 HwStartIo 里阻塞，所以交给常驻 flush worker。 */
+typedef struct _YUME_FLUSH_REQUEST {
+    LIST_ENTRY Link;
+    PVOID Srb;
+    ULONG TargetId;
+    ULONG TimeoutMs;
+} YUME_FLUSH_REQUEST, *PYUME_FLUSH_REQUEST;
+
 typedef struct _DEVICE_CONTEXT {
     KSPIN_LOCK SessionLock;
     /* Direct control endpoint handed over by YumeDiskKMDF, see
@@ -151,10 +162,13 @@ typedef struct _DEVICE_CONTEXT {
     KSPIN_LOCK ControlEndpointLock;
     UINT64 ControlCompletionRoutine;
     ULONG MaxTargets;
-    /* 实验开关，从服务 Parameters\CapabilityMask 读取一次（PASSIVE_LEVEL），
-       用于确定 STOR_DEVICE_CAPABILITIES_EX 哪个位能把 removal policy 抬起来。
-       验证完成后删除。 */
-    ULONG ExperimentalCapabilityMask;
+    /* flush worker */
+    KSPIN_LOCK FlushLock;
+    LIST_ENTRY FlushList;
+    KEVENT FlushEvent;
+    HANDLE FlushThreadHandle;
+    PVOID FlushThreadObject;
+    volatile LONG FlushStop;
     UINT64 CurrentSessionId;
     volatile LONG64 NextEventId;
     volatile LONG64 DebugProgressCounter;

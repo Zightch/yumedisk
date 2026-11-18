@@ -8,6 +8,23 @@ DiskInitializeQueueState(
 );
 
 VOID
+DiskInitializeFlushWorker(
+    _In_ PDEVICE_CONTEXT Extension
+);
+
+VOID
+DiskShutdownFlushWorker(
+    _In_ PDEVICE_CONTEXT Extension
+);
+
+BOOLEAN
+DiskQueueFlushSrb(
+    _In_ PVOID DeviceExtension,
+    _In_ PVOID Srb,
+    _In_ ULONG TargetId
+);
+
+VOID
 DiskFreeQueuedState(
     _In_ PVOID DeviceExtension
 );

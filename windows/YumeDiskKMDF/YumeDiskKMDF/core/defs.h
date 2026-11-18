@@ -51,9 +51,6 @@ typedef struct _CTRL_DEVICE_CONTEXT {
     PVOID FriendlyNameNotification;
     LONG OpenCount;
     WDFFILEOBJECT OpenFileObject;
-    /* 实验开关：允许第二个观察者句柄打开控制设备，只用于 E2 的拔出测试。
-       来自服务 Parameters\TestObserverOpen，验证完成后删除。 */
-    BOOLEAN TestObserverEnabled;
     CTRL_FRIENDLY_NAME_PENDING FriendlyNames[YUMEDISK_MAX_TARGETS];
 } CTRL_DEVICE_CONTEXT, *PCTRL_DEVICE_CONTEXT;
 

@@ -1,75 +1,10 @@
-#include "adapter.h"
+﻿#include "adapter.h"
 #include <ntddstor.h>
+
+#include "..\queue\lifecycle\lifecycle.h"
 
 #pragma warning(disable: 4100)
 #pragma warning(disable: 4189)
-
-/* 实验开关：通过服务 Parameters 下的 CapabilityMask 选择要上报的
-   STOR_DEVICE_CAPABILITIES_EX 位，用来确定哪个位能让 PnP 把 removal policy
-   从 NoRemoval 抬到 Orderly/Surprise。验证完成后删除。 */
-#define YUMEDISK_CAP_LOCK_SUPPORTED       0x00000001u
-#define YUMEDISK_CAP_EJECT_SUPPORTED      0x00000002u
-#define YUMEDISK_CAP_REMOVABLE            0x00000004u
-#define YUMEDISK_CAP_SURPRISE_REMOVAL_OK  0x00000008u
-#define YUMEDISK_CAP_WRITE_CACHE_DEFAULT  0x00000010u
-
-static
-ULONG
-DiskReadExperimentalCapabilityMask(
-    VOID
-)
-{
-    UNICODE_STRING keyPath;
-    UNICODE_STRING valueName;
-    OBJECT_ATTRIBUTES attributes;
-    HANDLE key = NULL;
-    UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
-    ULONG resultLength = 0;
-    ULONG mask = 0;
-    NTSTATUS openStatus;
-    NTSTATUS queryStatus = STATUS_UNSUCCESSFUL;
-
-    RtlInitUnicodeString(
-        &keyPath,
-        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\YumeDiskSCSI\\Parameters");
-    InitializeObjectAttributes(
-        &attributes,
-        &keyPath,
-        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-        NULL,
-        NULL);
-    openStatus = ZwOpenKey(&key, KEY_READ, &attributes);
-    if (!NT_SUCCESS(openStatus)) {
-        DbgPrint("YUMEDISK_REGMASK open=%08lx\n", (unsigned long)openStatus);
-        return 0;
-    }
-
-    RtlInitUnicodeString(&valueName, L"CapabilityMask");
-    queryStatus = ZwQueryValueKey(
-        key,
-        &valueName,
-        KeyValuePartialInformation,
-        buffer,
-        sizeof(buffer),
-        &resultLength);
-    if (NT_SUCCESS(queryStatus)) {
-        PKEY_VALUE_PARTIAL_INFORMATION info;
-
-        info = (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
-        if (info->Type == REG_DWORD && info->DataLength == sizeof(ULONG)) {
-            mask = *(PULONG)info->Data;
-        }
-    }
-
-    ZwClose(key);
-    DbgPrint(
-        "YUMEDISK_REGMASK open=%08lx query=%08lx len=%lu mask=%08lx\n",
-        (unsigned long)openStatus,
-        (unsigned long)queryStatus,
-        (unsigned long)resultLength,
-        (unsigned long)mask);
-    return mask;
-}
 
 static
 VOID
@@ -81,6 +16,7 @@ DiskFreeAdapterResources(
     ULONG index;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
+    DiskShutdownFlushWorker(extension);
     DiskCompleteAllPending(DeviceExtension, STATUS_DEVICE_DOES_NOT_EXIST);
     DiskFreeQueuedState(DeviceExtension);
 
@@ -134,7 +70,7 @@ DiskFillQueryCapabilities(
     _Out_ UCHAR* SrbStatus
 )
 {
-    ULONG mask;
+    UNREFERENCED_PARAMETER(Extension);
 
     *SrbStatus = SRB_STATUS_SUCCESS;
     if (DataBuffer == NULL ||
@@ -143,13 +79,9 @@ DiskFillQueryCapabilities(
         return;
     }
 
-    mask = Extension->ExperimentalCapabilityMask;
-
-    DbgPrint(
-        "YUMEDISK_CAP len=%lu mask=%08lx\n",
-        (unsigned long)DataTransferLength,
-        (unsigned long)mask);
-
+    /* 产品固定能力：Removable 让 PnP 把 removal policy 抬到有序移除，
+       SafeRemovalRequired 随之为 True，任务栏出现“安全删除硬件”入口。
+       不打开 INQUIRY.RemovableMedia，避免软盘语义。 */
     if (DataTransferLength >= sizeof(STOR_DEVICE_CAPABILITIES_EX)) {
         PSTOR_DEVICE_CAPABILITIES_EX capabilitiesEx;
 
@@ -159,16 +91,9 @@ DiskFillQueryCapabilities(
         capabilitiesEx->Size = (USHORT)sizeof(*capabilitiesEx);
         capabilitiesEx->SilentInstall = 1;
         capabilitiesEx->RawDeviceOK = 1;
-        capabilitiesEx->LockSupported =
-            (mask & YUMEDISK_CAP_LOCK_SUPPORTED) ? 1 : 0;
-        capabilitiesEx->EjectSupported =
-            (mask & YUMEDISK_CAP_EJECT_SUPPORTED) ? 1 : 0;
-        capabilitiesEx->Removable =
-            (mask & YUMEDISK_CAP_REMOVABLE) ? 1 : 0;
-        capabilitiesEx->SurpriseRemovalOK =
-            (mask & YUMEDISK_CAP_SURPRISE_REMOVAL_OK) ? 1 : 0;
-        capabilitiesEx->DefaultWriteCacheEnabled =
-            (mask & YUMEDISK_CAP_WRITE_CACHE_DEFAULT) ? 1 : 0;
+        capabilitiesEx->Removable = 1;
+        capabilitiesEx->SurpriseRemovalOK = 0;
+        capabilitiesEx->EjectSupported = 0;
         capabilitiesEx->NoDisplayInUI = 0;
         return;
     }
@@ -180,14 +105,8 @@ DiskFillQueryCapabilities(
         RtlZeroMemory(capabilities, sizeof(*capabilities));
         capabilities->Version = STOR_DEVICE_CAPABILITIES_EX_VERSION_1;
         capabilities->SilentInstall = 1;
-        capabilities->LockSupported =
-            (mask & YUMEDISK_CAP_LOCK_SUPPORTED) ? 1 : 0;
-        capabilities->EjectSupported =
-            (mask & YUMEDISK_CAP_EJECT_SUPPORTED) ? 1 : 0;
-        capabilities->Removable =
-            (mask & YUMEDISK_CAP_REMOVABLE) ? 1 : 0;
-        capabilities->SurpriseRemovalOK =
-            (mask & YUMEDISK_CAP_SURPRISE_REMOVAL_OK) ? 1 : 0;
+        capabilities->Removable = 1;
+        capabilities->SurpriseRemovalOK = 0;
         capabilities->NoDisplayInUI = 0;
     }
 }
@@ -466,6 +385,16 @@ DiskStartStorageRequest(
         return DiskHandlePnpRequest(DeviceExtension, Srb);
     }
 
+    if (Srb->SrbFunction == SRB_FUNCTION_FLUSH) {
+        if (DiskQueueFlushSrb(DeviceExtension, Srb, YUME_FLUSH_ALL_TARGETS)) {
+            Srb->SrbStatus = SRB_STATUS_PENDING;
+            return TRUE;
+        }
+        Srb->SrbStatus = SRB_STATUS_ERROR;
+        StorPortNotification(RequestComplete, DeviceExtension, Srb);
+        return TRUE;
+    }
+
     Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
     StorPortNotification(RequestComplete, DeviceExtension, Srb);
     return TRUE;
@@ -532,7 +461,7 @@ DiskInitializeAdapter(
     RtlZeroMemory(extension, sizeof(*extension));
 
     /* 实验开关：HwFindAdapter 里读到后会被这里清零，所以放在这里读。 */
-    extension->ExperimentalCapabilityMask = DiskReadExperimentalCapabilityMask();
+    DiskInitializeFlushWorker(extension);
 
     KeInitializeSpinLock(&extension->SessionLock);
     KeInitializeSpinLock(&extension->ControlEndpointLock);

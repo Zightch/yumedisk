@@ -40,8 +40,7 @@ ControlAddDevice(
 
     UNREFERENCED_PARAMETER(Driver);
 
-    /* 实验：允许第二个观察者句柄，E2 测试用。 */
-    WdfDeviceInitSetExclusive(DeviceInit, FALSE);
+    WdfDeviceInitSetExclusive(DeviceInit, TRUE);
     WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
 
     WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, ControlEvtFileCreate, ControlEvtFileClose, ControlEvtFileCleanup);
@@ -63,7 +62,6 @@ ControlAddDevice(
 
     context = ControlGetContext(device);
     ControlSessionInitialize(context);
-    context->TestObserverEnabled = TRUE;
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;

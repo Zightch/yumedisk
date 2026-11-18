@@ -14,24 +14,6 @@
 #define IOCTL_YUMEDISK_APP_COMMAND \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x900, METHOD_OUT_DIRECT, FILE_ANY_ACCESS)
 
-/* 实验用：让 KMDF 对指定物理盘发起 IoRequestDeviceEject，并等待一个
-   target device change 通知。仅用于 E2 对比，验证完成后删除。 */
-#define IOCTL_YUMEDISK_TEST_EJECT \
-    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x9A0, METHOD_BUFFERED, FILE_ANY_ACCESS)
-
-typedef struct _YUMEDISK_TEST_EJECT_REQUEST {
-    ULONG DiskNumber;
-    ULONG TimeoutMs;
-} YUMEDISK_TEST_EJECT_REQUEST, *PYUMEDISK_TEST_EJECT_REQUEST;
-
-typedef struct _YUMEDISK_TEST_EJECT_RESULT {
-    /* 0 超时无通知，1 query-remove，2 remove complete，3 remove cancelled */
-    ULONG EventKind;
-    ULONG ElapsedMs;
-    LONG LastStatus;
-    ULONG Reserved;
-} YUMEDISK_TEST_EJECT_RESULT, *PYUMEDISK_TEST_EJECT_RESULT;
-
 #define YUMEDISK_MINIPORT_SIGNATURE "YMDISK1"
 #define YUMEDISK_VERSION_BE(_a, _b, _c, _d) \
     ((((ULONG)(_a) & 0xffu) << 24) | \
