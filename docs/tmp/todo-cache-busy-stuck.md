@@ -1,13 +1,45 @@
 # “缓存中”标志语义简化与卡住排查 TODO
 
-状态：方案已定，未开始实现（2026-11-18）。
+本轮把“缓存中”收敛为“还有没写到远端的数据”，并补一套常驻探针，用它定位“标志长期亮着、
+但没有读写/网络活动”的真实原因，再按证据修复。
 
-## 现象
+执行同时遵循：
 
-网络盘卡片上的“缓存中”一直显示，但磁盘和网卡都没有读写/网络活动；分不清是脏块刷不出去、
-被什么卡住，还是显示/状态更新问题。
+- [`docs/development/development-principles.md`](../development/development-principles.md)
+- [`docs/development/workflow.md`](../development/workflow.md)
+- [`docs/development/runtime-structure.md`](../development/runtime-structure.md)
+- [`docs/progress/README.md`](../progress/README.md)
 
-## 当前判定链
+## 1. 目标要求
+
+1. “缓存中”只表示：还有没写到远端的数据。
+   `busy = pending_write_fragments > 0 || resident 脏块 > 0 || temp_live > 0 || pre_write > 0`，
+   即 `has_unflushed_writes`。
+2. 去掉 2 秒保持窗口和 `active_temp_op_count`；cache/客户端不再按“最近写过”或
+   “有 temp 操作在飞”判定忙。
+3. 闪烁只在 UI 处理：前端可以 debounce 或设最短显示时间，后端只给当前现状。
+   系统时间前后跳变不影响 busy。
+4. 常驻轻量探针能在不预先开启 YDDR 的情况下保留最近 5–10 分钟的状态轨迹，
+   并在“忙但没进展”时自动转储。
+5. 探针能区分三类卡住：没有 worker 干活、缓存数据刷不出去、数据面请求没有响应。
+6. 根据探针抓到的现场修复对应路径，修完后同类卡住能在自动转储里直接看出来。
+
+验收：
+
+| 项 | 判据 |
+| --- | --- |
+| 状态一致 | 每次 100 ms 采样，badge 与 `has_unflushed_writes` 完全一致；最后一笔 flush 完成后下一拍恢复不忙 |
+| 时间无关 | 系统时间前后跳变一次，badge 不因此常亮或提前熄灭 |
+| 探针开销 | 常驻采样不改变 4K QD1/QD32 IOPS 与 p99（相对本轮前基线在测量噪声内） |
+| 轨迹完整 | 复现卡住后能从环形缓冲看到计数变化过程和最后一次进展；能判断卡在哪个计数 |
+| 自动转储 | 忙超过设定阈值且无网络/队列进展时自动落盘，带 `stuck` 标记，不依赖手动 `diag stop` |
+| 修复验证 | 实际卡住路径修复后，同一复现步骤不再出现长期忙；回归覆盖该路径 |
+
+不做：协议改动、YDDR 结构重做、把 UI 去抖放回后端、为未知场景预留开关。
+
+## 2. 当前现状
+
+**判定链**
 
 ```
 DiskCard.vue “缓存中”
@@ -23,137 +55,141 @@ cache_busy
 dirty_block_count = resident 脏块 + temp_live + pre_write（cache/src/cache/state/mod.rs:43）
 ```
 
-快照是实时查询的，后台 100 ms 轮询、值变化才发事件，所以“UI 不刷新”基本可以排除；
-持久显示意味着上面的计数一直为真。
+**当前能造成长期忙、但需要靠现场判断的状态**
 
-## 目标语义（已定）
+- A：`pending_write_fragments` 卡住。`run_commit_loop` 调
+  `commit_disk_runtime_staging`，返回 false 时只写日志，不重试也不丢弃记录；
+  `media.instance.take()` 得到 `None` 或等租约超时会直接失败，记录和 pending 留在原地
+  （`windows/BackendRust/src/runtime/staging.rs`、`runtime/dispatch.rs`）。
+- B：cache 侧计数卡住。temp flush 一直失败时 temp 仍是 `Alive` 并反复重试；
+  pre-write 到期但 temp 槽位不足（默认 384）；resident 脏块等待 snapshot/远端 load；
+  worker 死亡或卡在 `execute_right_write/read` 时计数不动。
+  （`cache/src/cache/orchestration/worker.rs`、`state/temp_catalog.rs`）
+- C：数据面请求没有响应。`GatewayResponseFuture::recv()` 无超时，心跳是独立请求；
+  服务端在 `admittedBeforeClose && sessionClosed` 时会丢弃已准入请求的响应
+  （`windows/network-core/src/gateway_connection.rs`、
+  `server/internal/sessionio/runtime.go`）。持有该请求的 flush/commit 会一直等。
+- D：2 秒保持窗口 + 墙钟回拨。`last_write_activity_ms` 是 `SystemTime` 毫秒，
+  `saturating_sub` 后时间回拨会让 badge 长亮到墙钟追上 `last + 2s`。
 
-**只要还有没写到远端的数据，就是“缓存中”**；不去猜“最近有没有写过”。
+**探针现状**
 
-```
-busy = pending_write_fragments > 0
-    || resident_dirty_blocks > 0
-    || temp_live_blocks > 0
-    || pre_write_blocks > 0
-```
+- YDDR 只在诊断会话期间按需抓快照，复现时间长时容易只抓到尾部；
+  `pending_write_fragments` 和 `last_write_activity_ms` 没有进任何诊断快照。
+- cache 的 `CacheDiagnosticSnapshot` 已有 dirty/active/pre-write/temp 计数、
+  队列深度与最老年龄、heavy-IO 在飞数；网络快照已有 pending 数与最老年龄，
+  但没有常驻采样和自动转储。
+- 现场还没有抓到过完整的一次卡住过程，A/B/C 哪一条是主因未确定。
 
-也就是 `has_unflushed_writes` 本身，直接作为显示值。
+## 3. 工作内容
 
-- **去掉 `last_write_activity_ms` 的 2 秒保持窗口**。它是为了压掉持续写入时脏块计数在
-  flush 间隙的闪烁，属于显示平滑，不是状态。去掉后也消除了墙钟回拨导致的长亮
-  （现在是 `saturating_sub`，时间往回调就一直是 `0 < 2000`），以及最后一次写之后多亮 2 秒。
-- **去掉 `active_temp_op_count`**。它统计的是在飞的 temp 操作，不是脏数据本身：
-  - flush 中的 temp 已由 `temp_live_blocks` 覆盖；
-  - snapshot 中的 resident 脏块已由 `resident_dirty_blocks` 覆盖；
-  - pre-write 排空期间仍计入 `pre_write_blocks`；
-  - 只有 `DeadPendingDelete` 的删除操作会单独让它为真，而那时已经没有脏数据，属于误报。
-- **`pending_write_fragments` 保留**：数据还在 staging、没进媒体，同样属于“没写到远端”；
-  eject 判定 `has_unflushed_writes` 已经把它算进去。
-- **闪烁只在 UI 处理**：cache 只给当前现状最真实的结果；前端需要的话做 debounce /
-  最短显示时间（例如 300–500 ms），不在后端状态里带时间窗。
-- `last_write_activity_ms` 保留为诊断时间戳（改为单调时钟），不再参与 busy 判定。
+按执行顺序排列，首项为当前优先动作。
 
-判定简化之后，下面 D 类“保持窗口导致的长亮”会直接消失。
+1. **简化 busy 判定**
+   - cache：`CacheActivitySnapshot::is_busy` 改为 `dirty_block_count > 0`；
+     `active_temp_op_count` 不再参与判定，只保留为诊断字段；
+     `dirty_block_count` 的分项（resident / temp_live / pre_write）单独暴露。
+   - 客户端：`is_write_busy` 直接等于 `has_unflushed_writes`；删除 2 秒保持窗口；
+     `last_write_activity_ms` 只留作诊断，并改成单调时钟（或删除，若探针已有时间戳）。
+   - 删除测试和文档里“保持 2 秒”的旧口径。
+2. **补缺失计数与 worker 心跳**
+   - 缓存/后端：`pending_write_fragments` 最老记录年龄、commit 失败/重试次数、
+     temp flush 失败次数、最后一次成功 flush 时间。
+   - scheduler / executor / send worker 各加只增计数和最后进展时间，进入
+     `CacheDiagnosticSnapshot`。
+   - 这些字段同时进入 YDDR 快照和常驻探针。
+3. **常驻环形缓冲**
+   - 复用现有 100 ms runtime watcher 采样；`try_snapshot` 拿不到锁记 `skipped`。
+   - 字段：target、单调时间戳、staging pending、resident/temp/pre-write/合计、
+     active temp op、flush in-flight、exec/send 队列深度与最老年龄、网络 pending 数与
+     最老年龄/op/offset/length、会话状态、last_read/last_write_progress、worker 心跳。
+   - 脏块计数每次变化额外记一条转移记录。
+   - 默认保留 5–10 分钟；覆盖时保留最近一段。
+4. **自动转储与导出**
+   - busy 连续超过阈值（默认 30 s）且没有网络进展（pending 年龄增长或收发字节不变）时，
+     把环形缓冲 + 完整快照写盘并打 `stuck` 标记。
+   - `diag stop` 或单独命令导出 JSONL/CSV；和 YDDR 会话放同一目录。
+5. **UI 呈现**
+   - 卡片 tooltip 显示原始计数（staging pending、dirty 分项、网络 pending 年龄）；
+   - 需要时在 UI 做 debounce / 最短显示时间，不改后端状态。
+6. **复现与定位**
+   - 用常驻探针复现现场；按转储判断 A/B/C（或组合）；
+   - 如果出现 A：确认失败位置和触发条件；如果是 B：确认卡在哪个计数、哪个 worker；
+     如果是 C：确认 pending 请求的 op/offset/length 和会话状态。
+7. **按定位结果修复**
+   - A：提交失败重试与上限，超过上限走 `WriteFinalRejected` 并上报；
+     `media.instance` 为空时退回队列/延后，不直接失败。
+   - B：temp flush 失败加重试退避与上限；失败后把块标记为不可写并上报；
+     必要时限制并暴露 temp 预算等待。
+   - C：数据面请求加超时或 pending 年龄看门狗，超时走断线/重试路径；
+     修正服务端“关闭后丢响应”与客户端 pending 清理的配合。
+   - 三条都只修探针证实的路径，不顺手扩大范围。
 
-## 仍可能导致长时间亮的状态
+## 4. 实现细节
 
-### A. `pending_write_fragments` 卡住（BackendRust 提交失败不重试）
+- **busy 谓词**：只保留一个定义点。客户端 `has_unflushed_writes` 作为唯一入口，
+  `is_write_busy` 不再叠加时间条件；cache 的 `dirty_block_count` 已经包含
+  resident + temp_live + pre_write，不需要再加 `active_temp_op`。
+- **时间戳**：`last_write_activity_ms` 改用单调时钟（`Instant` 起点 + 毫秒），
+  只用于诊断；busy 判定不读墙钟。删除 `WRITE_ACTIVITY_HOLD_MS` 及对应测试。
+- **环形缓冲**：放在 tauri 的 runtime watcher（已有 100 ms 周期），采样时对 cache、
+  网络、后端快照都用 `try_*` 接口；拿不到就记一条 `skipped` 并继续。
+  缓冲结构固定容量、覆盖最旧记录，不做动态扩容。
+- **转移记录**：只有脏块合计、staging pending、网络 pending 数变化时追加一条，
+  带前后值和单调时间戳；避免高频写入把环形缓冲冲掉。
+- **自动转储条件**：busy 为真且（网络 pending 最老年龄增长 或 收发字节不变）
+  持续超过阈值；阈值用常量，不新增配置项。转储包含环形缓冲、完整快照、
+  当前 badge 计算输入。
+- **心跳**：worker 循环每轮对计数器加一；诊断快照带计数值和最后进展时间，
+  不额外起线程。
+- **导出格式**：JSONL 一行一条，字段名与诊断快照一致；CSV 只在需要表格查看时导出。
+  文件写在与 YDDR 会话相同的诊断目录，文件名带时间戳和 `stuck` 标记。
+- **UI**：tooltip 只展示原始计数，不加解释文字；去抖参数放在前端组件内，
+  不进入后端 DTO。
 
-- `host_stage_write` 成功后 `backlog.pending += 1`（callbacks.rs:188-195）。
-- 提交线程 `run_commit_loop` 调 `commit_disk_runtime_staging`；返回 false 时只写一条日志，
-  **既不重试也不丢弃记录**（dispatch.rs 的 commit loop）。
-- `commit_disk_runtime_staging` 在两个位置会失败：
-  - 等 `media_readers` 归零超时（2 s），或 `media.instance.take()` 得到 `None`（生命周期
-    切换窗口）→ 直接 `return false`，记录和 pending 都留在原地（staging.rs:113-120）；
-  - `media.write_locked` 任意错误 / 越界 → 记录 `put_record_locked` 放回，pending 不减。
-- 之后没有任何重试路径，只有 `WriteFinalRejected` 或删除磁盘会回收。
-- 现象：网卡/磁盘完全没活动（失败的那笔提交已经结束）；cache 计数可能全为 0。
+## 5. 测试工作
 
-### B. cache 侧计数卡住
+- 单元测试：
+  - `is_busy` 只由 dirty 计数决定；`active_temp_op` 单独为真时不忙；
+  - 删除保持窗口后，最后一次写时间不影响 busy；单调时钟下时间跳变不影响；
+  - 环形缓冲覆盖、`skipped` 记录、转移记录的前后值；
+  - 自动转储触发条件（busy 持续 + 无进展）与不触发条件（有进展）；
+  - worker 心跳每轮递增，停滞后诊断能看出差距。
+- 集成测试（cache 已有 test-hooks）：
+  - 写 → flush 完成 → 下一次采样 busy 为假；
+  - 构造 commit 失败：探针能看到 pending 不降，修复后按重试/上限行为收口；
+  - 构造 temp flush 失败：探针记录失败次数与重试，退避生效；
+  - 构造数据面响应丢失：pending 年龄增长，看门狗触发后走重试/失败路径；
+  - 构造 worker 停住：队列深度增长但心跳不涨，自动转储带 `stuck`。
+- 手工验证：
+  - 用慢链路/大文件读写复现原现场，确认转储能还原完整过程；
+  - 测量常驻探针前后的 4K IOPS、p99 和内存占用；
+  - 时间跳变测试（手工改系统时间前后各复现一次）。
 
-- `temp_live_count > 0` 且 flush 一直失败：失败后 temp 仍是 `Alive`，调度线程会反复重试
-  （通常会有网络活动或错误日志）；
-- `pre_write_count > 0` 且 temp 槽位一直不够（`temp_slots` 默认 384）：TTL 到期也排不出去；
-- resident 脏块 / `pending_patches` 等待 snapshot 写或远端 load；若对应的 worker 停住，
-  计数不动；
-- `active_temp_op_count > 0`：某个 job 取了 reservation 但没完成（worker 线程死亡、卡在
-  `execute_right_write` / `execute_right_read`，或前台等待的 condvar 永远不被唤醒）。
-- 若 `send_queue_depth > 0` 且 `oldest_send_job_age_micros` 持续增长，说明 send worker
-  已经不干活（死线程或 4 个 heavy-IO permit 全被卡住的写占满）。
+## 6. 开发原则
 
-### C. 数据面请求永远没有响应
+本轮逐条遵循 [`docs/development/development-principles.md`](../development/development-principles.md)，
+每条只写落到本轮的具体约束：
 
-- `GatewayResponseFuture::recv()` 没有超时（gateway_connection.rs:160-165），
-  心跳是独立请求，连接看起来仍然健康。
-- 服务端在 `admittedBeforeClose && sessionClosed` 时会**故意丢弃**已准入请求的响应
-  （server/internal/sessionio/runtime.go 的 runDataWorker）。
-- 一旦某笔 WriteAt 的响应丢了，持有它的 cache flush / commit 就永远等下去：
-  `active_temp_op_count` / `pending` 卡住，之后没有新的网络活动。
-- 区分特征：网络诊断 `pending_request_count > 0`、`oldest_request_age_micros` 持续增长，
-  `oldest_request_operation` 是 WriteAt/ReadAt。
+- **1. 极简核心**：busy 只保留一个谓词，不新增配置项和抽象层；探针只采本轮排障需要的
+  字段，不提前做通用 telemetry 平台；UI 只加原始计数，不加解释文字。
+- **2. 激进更新**：直接替换现有 `is_write_busy` 和保持窗口，不保留旧判定开关；
+  旧的 2 秒口径与测试一并删除，不做兼容分支。
+- **3. 单一来源**：脏数据状态只由 cache 持有，客户端只读；badge 只从
+  `has_unflushed_writes` 派生；`last_write_activity_ms` 不再参与状态判断。
+- **4. 边界检查**：busy 谓词只在 cache 活动快照和客户端 activity 两处各有一个入口，
+  不散落到 UI 或后端各处；探针输入（快照字段）在采样点校验一次。
+- **5. 结构重构与层次依赖**：cache 计数留在 `cache` crate，客户端映射留在
+  `disk_service/activity.rs`，采样留在 tauri runtime watcher；不把哨兵逻辑塞进
+  cache 的状态机，也不在 UI 里复制状态。
+- **6. 删除优先**：删除保持窗口、`active_temp_op` 判定和不再使用的字段/测试；
+  探针字段如果两周内没有用于定位，就删掉，不长期保留。
+- **7. 测试覆盖**：覆盖时间跳变、计数归零边界、环形覆盖、自动转储触发/不触发、
+  commit 失败、flush 失败、响应丢失、worker 停滞；旧测试同步更新。
+- **8. 文档跟随实现**：cache SDK 文档、诊断字段说明、`activity.rs` 注释随实现同步；
+  完成项写入 `docs/progress/`，本待办不保留已完成内容。
+- **9. 语言风格**：沿用 `staging`、`pre-write`、`temp`、`dirty`、`pending` 等现有术语；
+  文档按 `docs/rules/documentation-rules.md` 检查，不写抽象形容词和复述句。
 
-### D. 2 秒保持窗口 + 墙钟回拨（显示侧，简化后消失）
-
-- 当前 `is_write_busy` 用 `SystemTime` 毫秒和 `last_write_activity_ms` 相减并
-  `saturating_sub`；时间向后跳后 `now - last = 0 < 2000`，标志会一直保持到墙钟追上
-  `last + 2s`。VM 挂起/恢复、时间同步后更容易出现。
-- 按目标语义去掉保持窗口后，这条路径不再存在。
-
-## 现场怎么抓
-
-短期（不改代码）可以先 `diag start` → 复现 → `diag stop`，看 YDDR 快照：
-
-- `CACHE`：dirty_block_count / temp_live_count / pre_write_count /
-  temp_flush_in_flight_count / exec/send 队列深度与最老年龄 / heavy_io_*_in_flight；
-- `NETWORK_DISK_SESSION`：pending_request_count / oldest_request_age_micros /
-  oldest_request_operation；
-- `BACKEND`：response/notice 队列深度、AppKernel 计数；
-- 线程栈：`cache-scheduler-worker`、`cache-executor-worker-N`、`cache-send-worker-N`。
-
-| 观测 | 结论 |
-| --- | --- |
-| cache 计数全 0、网络 pending 0、标志仍亮 | 简化后不应出现；若仍出现是别处的计数/显示问题 |
-| `pre_write_count > 0`、`temp_live_count ≥ temp_slots` | B 的 temp 预算卡住 |
-| `active_temp_op_count > 0` + `send_queue_depth/年龄` 增长 | B 的 worker 卡住/死亡 |
-| 网络 `pending_request_count > 0` 且年龄持续增长 | C 丢响应 |
-
-但复现可能持续很久、读写形态复杂，YDDR 的按需窗口容易只抓到尾巴，长期方案见下一节。
-
-## 常驻探针（已定方向，未实现）
-
-轻量环形缓冲，不只在 diag 期间开：
-
-1. **每次 100 ms 轮询采一条**：复用现有 runtime watcher；用 `try_snapshot` 拿 cache/
-   网络快照，拿不到锁就记 `skipped`，不阻塞 IO。
-2. **字段**：target、单调时间戳、staging pending、resident 脏块 / temp live / pre-write /
-   合计、active temp op、temp flush in-flight、exec/send 队列深度与最老年龄、网络 pending
-   数与最老年龄/op/offset/length、会话状态、last_read/write_progress、各 worker 进度计数。
-3. **环形缓冲**：默认保留 5–10 分钟（100 ms × 6000 = 6000 条，几百 KB），可调。
-4. **变化记录**：脏块计数每次增/减额外记一条转移，能看到卡在哪个计数上，而不只是周期采样。
-5. **自动转储**：busy 连续超过 30 s 且没有网络进展（pending 年龄在涨、或收发字节不变）时，
-   把环形缓冲 + 完整快照写盘并打 `stuck` 标记，不用等用户手动 `diag stop`。
-6. **worker 心跳**：scheduler / executor / send worker 各加只增计数（每轮 +1）和最后进展
-   时间；队列非空但计数长时间不涨即可判定 worker 卡死/死亡。
-7. **补充计数**：`pending_write_fragments` 最老记录年龄、commit 失败/重试次数、temp flush
-   失败次数、最后一次成功 flush 时间，用来区分“没在刷”和“一直刷但失败”。
-8. **导出**：`diag stop` 或单独命令导出 JSONL/CSV，和 YDDR 会话放一起；卡片 tooltip 可以
-   直接显示这几个原始计数，方便报障。
-
-## 实施清单（未开始）
-
-1. cache 活动快照：只按 `dirty_block_count > 0`（resident + temp_live + pre_write）判 busy；
-   去掉 `active_temp_op_count`；把三个分项单独暴露给诊断。
-2. 客户端 `is_write_busy` 直接等于 `has_unflushed_writes`；删除 2 秒保持窗口；
-   `last_write_activity_ms` 只留作诊断（单调时钟）。
-3. UI 侧如需防闪，加 debounce / 最短显示时间，不把平滑放回后端。
-4. 常驻环形缓冲 + 变化记录 + 自动转储 + worker 心跳 + 缺失计数。
-5. 根据探针抓到的现场，再决定具体修复：提交失败重试/上限、`media.instance` 为空时延后、
-   temp flush 退避/上限、数据面请求超时或 pending 年龄看门狗。
-
-验收口径：
-
-- 每次 100 ms 采样，badge 与 `has_unflushed_writes` 完全一致；最后一笔 flush 完成后
-  的下一拍就应该变回不忙（UI 允许自己的最短显示时间）。
-- 系统时间前后跳变不影响 badge。
-- 卡住场景下能自动导出环形缓冲，并能从心跳/队列年龄直接判断是“没人干活”还是
-  “有请求没回来”。
+本轮附加约束（不属于仓库开发原则）：不改协议、不做 YDDR 结构重做、不把 UI 去抖放回后端；
+探针常驻但必须低开销；修复范围只覆盖探针证实的卡住路径。
