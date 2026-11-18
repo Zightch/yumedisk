@@ -202,6 +202,10 @@ pub fn eject_network_disk(
         ));
     }
 
+    /* 冷拔先让介质放弃在途 I/O，否则停用 target 时 AppKernel 的 worker
+       可能还卡在网络调用上。 */
+    let _ = backend.discard_managed_disk_pending(target_id);
+
     let mut error_text = String::new();
     let media = backend
         .remove_managed_disk_with_media(target_id, Some(&mut error_text))

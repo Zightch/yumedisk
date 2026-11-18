@@ -128,6 +128,8 @@ fn release_local_target(
 ) -> Result<(), ApiError> {
     /* 系统把盘弹出时驱动会完成应用的事件槽，事件线程可能已经先一步释放了这个
        target。目标已经不在了就按拔出成功处理，不再报错。 */
+    let _ = backend.discard_managed_disk_pending(target_id);
+
     let mut error_text = String::new();
     let media = match backend.remove_managed_disk_with_media(target_id, Some(&mut error_text)) {
         Some(media) => Some(media),
