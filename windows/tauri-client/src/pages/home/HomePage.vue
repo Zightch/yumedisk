@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ElMessage } from "element-plus";
-import { computed, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import BrowserImportPreviewStack from "../../features/browserImportPreview/BrowserImportPreviewStack.vue";
 import { useBrowserImportPreviewFlow } from "../../features/browserImportPreview/useBrowserImportPreviewFlow";
 import type { HomeDiskListItem } from "../../entities/disk/model";
@@ -55,6 +55,23 @@ const displayDisks = computed(() => mapHomeDiskDisplayItems(runtimeDisks.value, 
   diskDisplayPhase: diskDisplayPhase.value,
 }));
 const interactionDisabled = computed(() => appSessionPhase.value !== "ready");
+
+/* 系统侧（任务栏“安全删除硬件”）移除磁盘后没有通知；每秒刷新一次列表，
+   让宿主侧的 reconcile 把设备已消失的 target 转回未挂载。 */
+let diskRefreshTimer: number | undefined;
+onMounted(() => {
+  diskRefreshTimer = window.setInterval(() => {
+    if (appSessionPhase.value === "ready" && !document.hidden) {
+      void loadHomeDiskList({ showLoading: false, preserveSnapshotOnError: true });
+    }
+  }, 1000);
+});
+onUnmounted(() => {
+  if (diskRefreshTimer !== undefined) {
+    window.clearInterval(diskRefreshTimer);
+    diskRefreshTimer = undefined;
+  }
+});
 const retryInvalidLoading = ref(false);
 const retryInvalidCount = computed(
   () => runtimeDisks.value.filter((disk) => disk.media.kind === "network" && disk.status === "invalid").length,
