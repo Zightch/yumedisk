@@ -60,8 +60,8 @@ BOOLEAN AkDiskIsRecoverableEventSlotStatus(
                      (status == AK_STATUS_NOT_FOUND));
 }
 
-/* 临时测量辅助：读路径分层计时用，见 docs/tmp/todo-memory-disk-io-latency.md。 */
-UINT64 AkDiskProbeTicks(VOID)
+/* 单调计时辅助（QPC），用于等待与退避的截止时间计算。 */
+UINT64 AkDiskTimerTicks(VOID)
 {
     LARGE_INTEGER value;
 
@@ -69,8 +69,8 @@ UINT64 AkDiskProbeTicks(VOID)
     return (UINT64)value.QuadPart;
 }
 
-/* 临时测量辅助：把 QPC 计数换算成微秒用，读路径计时专属。 */
-UINT64 AkDiskProbeTicksPerSecond(VOID)
+/* 把 QPC 计数换算成每秒的计数，用于换算等待时间。 */
+UINT64 AkDiskTimerTicksPerSecond(VOID)
 {
     static volatile LONG initialized = 0;
     static UINT64 ticks_per_second = 0ull;

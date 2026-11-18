@@ -55,23 +55,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
        就没有读可收，按 10 ms 轮着醒来只会让它们不停去冲刷。一旦收回了事件就
        立即复位，活跃 worker 的等待窗口始终是最短的那个。 */
     DWORD wait_ms;
-    /* 临时测量累加器：读路径分层计时用，见 docs/tmp/todo-memory-disk-io-latency.md。 */
-    UINT64 probe_loop_start;
-    UINT64 probe_issue_ticks;
-    UINT64 probe_build_ticks;
-    UINT64 probe_submit_ticks;
-    UINT64 probe_drain_ticks;
-    UINT64 probe_wait_ticks;
-    UINT64 probe_wait_event_ticks;
-    UINT64 probe_roundtrip_ticks;
-    UINT32 probe_served;
-    UINT32 probe_served_fast;
-    UINT32 probe_served_slow;
-    UINT32 probe_drain_calls;
-    UINT32 probe_batches;
-    UINT32 probe_max_batch;
-    UINT32 probe_wait_timeouts;
-    UINT32 probe_flushes;
 
     worker = (AK_DISK_WORKER_CONTEXT*)context;
     if ((worker == NULL) || (worker->Disk == NULL)) {
@@ -84,22 +67,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
     (void)memset(ack_counts, 0, sizeof(ack_counts));
     partial_flush_streak = 0u;
     wait_ms = AK_DISK_SLOT_ENGINE_POLL_MS;
-    probe_loop_start = 0ull;
-    probe_issue_ticks = 0ull;
-    probe_build_ticks = 0ull;
-    probe_submit_ticks = 0ull;
-    probe_drain_ticks = 0ull;
-    probe_wait_ticks = 0ull;
-    probe_wait_event_ticks = 0ull;
-    probe_roundtrip_ticks = 0ull;
-    probe_served = 0u;
-    probe_served_fast = 0u;
-    probe_served_slow = 0u;
-    probe_drain_calls = 0u;
-    probe_batches = 0u;
-    probe_max_batch = 0u;
-    probe_wait_timeouts = 0u;
-    probe_flushes = 0u;
 
     status = AkSessionAcquireTransport(disk->Session, &control_file, &session_id);
     if (status != AK_STATUS_SUCCESS) {
@@ -140,17 +107,11 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
     for (;;) {
         DWORD wait_status;
         BOOLEAN drained;
-        UINT64 probe_block_start;
         HANDLE wait_handles[AK_READ_BATCH_CONTEXT_COUNT];
         DWORD active_count;
 
         drained = FALSE;
 
-        if (probe_loop_start == 0ull) {
-            probe_loop_start = AkDiskProbeTicks();
-        }
-
-        probe_block_start = AkDiskProbeTicks();
         if (!shutting_down && AkDiskIsStopRequested(disk)) {
             shutting_down = TRUE;
         }
@@ -160,8 +121,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
                  context_index < AK_READ_BATCH_CONTEXT_COUNT;
                  ++context_index) {
                 AK_READ_BATCH_CONTEXT* batch_context;
-                UINT64 build_ticks;
-                UINT64 submit_ticks;
 
                 batch_context = &batch_contexts[context_index];
                 if (batch_context->Active ||
@@ -175,9 +134,7 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
                     session_id,
                     batch_context,
                     ack_records[context_index],
-                    ack_counts[context_index],
-                    &build_ticks,
-                    &submit_ticks);
+                    ack_counts[context_index]);
                 if (status != AK_STATUS_SUCCESS) {
                     AkDiskRecordCommandFailure(disk, status);
                     AkDiskSetBroken(disk, status);
@@ -186,8 +143,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
                     ack_counts[context_index] = 0u;
                 } else if (batch_context->Active) {
                     ack_counts[context_index] = 0u;
-                    probe_build_ticks += build_ticks;
-                    probe_submit_ticks += submit_ticks;
                 }
             }
         }
@@ -209,9 +164,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
             }
             cancel_issued = TRUE;
         }
-        probe_issue_ticks += AkDiskProbeTicks() - probe_block_start;
-
-        probe_block_start = AkDiskProbeTicks();
         for (context_index = 0u;
              context_index < AK_READ_BATCH_CONTEXT_COUNT;
              ++context_index) {
@@ -221,7 +173,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
             UINT32 completed_pending_count;
             UINT32 inflight_slot_count;
             BOOLEAN completed_idle;
-            UINT64 probe_delta;
 
             batch_context = &batch_contexts[context_index];
             if (!batch_context->Active ||
@@ -257,29 +208,8 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
             ack_counts[context_index] = completed_ack_count;
             drained = TRUE;
 
-            probe_delta = 0ull;
-            if (batch_context->PostTick != 0ull) {
-                probe_delta = AkDiskProbeTicks() - batch_context->PostTick;
-                batch_context->PostTick = 0ull;
-            }
-
             if (completed_event_count != 0u) {
                 wait_ms = AK_DISK_SLOT_ENGINE_POLL_MS;
-                probe_served += completed_event_count;
-                probe_batches += 1u;
-                if (completed_event_count > probe_max_batch) {
-                    probe_max_batch = completed_event_count;
-                }
-
-                /* 投批到完成的区间里，批在驱动侧空等的部分单独计，不混进
-                   平摊到每笔读的往返均值。 */
-                if (probe_delta <
-                    (50ull * 1000ull * (AkDiskProbeTicksPerSecond() / 1000000ull))) {
-                    probe_roundtrip_ticks += probe_delta;
-                    probe_served_fast += completed_event_count;
-                } else {
-                    probe_served_slow += completed_event_count;
-                }
 
                 if (completed_event_count < inflight_slot_count) {
                     /* 没满就回来了：这是冲刷的结果。连续几次都攒不满才收缩，
@@ -308,8 +238,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
                 }
             }
         }
-        probe_drain_calls += 1u;
-        probe_drain_ticks += AkDiskProbeTicks() - probe_block_start;
 
         if (drained && !shutting_down) {
             continue;
@@ -333,7 +261,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
             }
 
             Sleep(wait_ms);
-            probe_wait_ticks += AkDiskProbeTicks() - probe_block_start;
             continue;
         }
 
@@ -343,8 +270,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
             FALSE,
             wait_ms);
         if (wait_status == WAIT_TIMEOUT) {
-            probe_wait_timeouts += 1u;
-            probe_wait_ticks += AkDiskProbeTicks() - probe_block_start;
 
             if (!shutting_down) {
                 /* 这批在窗口里没攒满，别的 worker 的批也可能一样。冲刷一次就完成
@@ -356,9 +281,8 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
                         control_file,
                         session_id,
                         disk->Params.TargetId);
-                    if (status == AK_STATUS_SUCCESS) {
-                        probe_flushes += 1u;
-                    } else if (!AkDiskIsStopRequested(disk)) {
+                    if (status != AK_STATUS_SUCCESS &&
+                        !AkDiskIsStopRequested(disk)) {
                         AkDiskRecordCommandFailure(disk, status);
                     }
                 }
@@ -375,53 +299,15 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
 
         if ((wait_status >= WAIT_OBJECT_0) &&
             (wait_status < (WAIT_OBJECT_0 + active_count))) {
-            probe_wait_event_ticks += AkDiskProbeTicks() - probe_block_start;
             continue;
         }
 
-        probe_wait_ticks += AkDiskProbeTicks() - probe_block_start;
         status = AkFromWin32Error(GetLastError());
         if (!shutting_down) {
             AkDiskRecordCommandFailure(disk, status);
             AkDiskSetBroken(disk, status);
             shutting_down = TRUE;
         }
-    }
-
-    {
-        double probe_scale;
-
-        probe_scale = 1000000.0 / (double)AkDiskProbeTicksPerSecond();
-        fprintf(stderr,
-            "AKPROBE read worker=%u slots=%u batches=%u served=%u fast=%u slow=%u "
-            "avgbatch=%.2f maxbatch=%u drains=%u timeouts=%u flushes=%u "
-            "issue_us=%.0f build_us=%.0f submit_us=%.0f drain_us=%.0f "
-            "wait_idle_us=%.0f wait_event_us=%.0f "
-            "rt_avg_us=%.1f wall_us=%.0f\n",
-            worker->WorkerIndex,
-            batch_slot_count,
-            probe_batches,
-            probe_served,
-            probe_served_fast,
-            probe_served_slow,
-            (probe_batches != 0u) ? ((double)probe_served / (double)probe_batches) : 0.0,
-            probe_max_batch,
-            probe_drain_calls,
-            probe_wait_timeouts,
-            probe_flushes,
-            (double)probe_issue_ticks * probe_scale,
-            (double)probe_build_ticks * probe_scale,
-            (double)probe_submit_ticks * probe_scale,
-            (double)probe_drain_ticks * probe_scale,
-            (double)probe_wait_ticks * probe_scale,
-            (double)probe_wait_event_ticks * probe_scale,
-            probe_served_fast != 0u
-                ? ((double)probe_roundtrip_ticks * probe_scale) / (double)probe_served_fast
-                : 0.0,
-            probe_loop_start != 0ull
-                ? (double)(AkDiskProbeTicks() - probe_loop_start) * probe_scale
-                : 0.0);
-        fflush(stderr);
     }
 
     for (context_index = 0u; context_index < AK_READ_BATCH_CONTEXT_COUNT; ++context_index) {

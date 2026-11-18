@@ -2,7 +2,6 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
 
 use crate::appkernel;
 
@@ -12,10 +11,7 @@ use super::staging::{
     read_lock_when_media_is_ready, take_slot_buffer, take_slot_buffer_counted,
     wait_for_staging_space,
 };
-use super::{
-    BackendContext, PROBE_STAGE_CALLS, PROBE_STAGE_LOCK_US, PROBE_STAGE_POOL_MISS, PROBE_STAGE_US,
-    PROBE_STAGE_WAIT_US, SLOT_BUFFER_POOL_MAX, probe_add, probe_us,
-};
+use super::{BackendContext, SLOT_BUFFER_POOL_MAX};
 
 pub(super) unsafe extern "C" fn appkernel_log_callback(
     log_ctx: *mut c_void,
@@ -139,7 +135,6 @@ pub(super) unsafe extern "C" fn host_stage_write(
 
     // SAFETY: pointers validated above and owned by AppKernel callback contract.
     unsafe { *out_replacement_buffer = core::ptr::null_mut() };
-    let probe_start = Instant::now();
     let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
     let op = unsafe { &*op };
     let payload_offset = if data_buffer.is_null() {
@@ -149,26 +144,20 @@ pub(super) unsafe extern "C" fn host_stage_write(
     };
 
     wait_for_staging_space(runtime);
-    probe_add(&PROBE_STAGE_WAIT_US, probe_us(probe_start.elapsed()));
 
-    let probe_lock_start = Instant::now();
     let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
-    probe_add(&PROBE_STAGE_LOCK_US, probe_us(probe_lock_start.elapsed()));
     let capacity = slot_capacity as usize;
 
     /* The slot needs a buffer for its next post before the store takes this
     one; take it from the pool first so the exclusive lock covers only the
     store update. */
-    let (replacement, replacement_missed) = {
+    let (replacement, _replacement_missed) = {
         let mut pool = runtime_guard
             .slot_buffers
             .lock()
             .expect("slot buffers poisoned");
         take_slot_buffer_counted(&mut pool, capacity)
     };
-    if replacement_missed {
-        probe_add(&PROBE_STAGE_POOL_MISS, 1);
-    }
 
     // SAFETY: slot_buffer came from host_acquire_write_slot_buffer, which leaked
     // a Vec<u8> of exactly `capacity` bytes.
@@ -176,7 +165,7 @@ pub(super) unsafe extern "C" fn host_stage_write(
     let payload_length = data_length as usize;
 
     let disk_size_bytes = runtime_guard.metadata.disk_size_bytes;
-    let probe_status = match runtime_guard.staging.stage_write_locked(
+    match runtime_guard.staging.stage_write_locked(
         op,
         slot,
         payload_offset,
@@ -207,11 +196,7 @@ pub(super) unsafe extern "C" fn host_stage_write(
                 .push(replacement);
             status
         }
-    };
-    drop(runtime_guard);
-    probe_add(&PROBE_STAGE_CALLS, 1);
-    probe_add(&PROBE_STAGE_US, probe_us(probe_start.elapsed()));
-    probe_status
+    }
 }
 
 pub(super) unsafe extern "C" fn host_on_disk_event(

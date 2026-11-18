@@ -2,7 +2,6 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::{Arc, RwLock, Weak};
-use std::time::{Duration, Instant};
 
 use crate::appkernel;
 use crate::types;
@@ -15,10 +14,6 @@ use super::format::{
 };
 use super::model::{CommitJob, DiskRuntime, Inner};
 use super::staging::{commit_disk_runtime_staging, reject_disk_runtime_staging};
-use super::{
-    PROBE_COMMIT_ENQ_CALLS, PROBE_COMMIT_ENQ_US, PROBE_STAGE_CALLS, PROBE_STAGE_LOCK_US,
-    PROBE_STAGE_POOL_MISS, PROBE_STAGE_US, PROBE_STAGE_WAIT_US, probe_add, probe_us,
-};
 
 impl BackendContext {
     pub(super) fn handle_appkernel_response(&self, response_record: &appkernel::AkResponse) {
@@ -50,7 +45,6 @@ impl BackendContext {
             target_id: response_record.target_id,
             event_id: response_record.event_id,
         };
-        let probe_start = Instant::now();
         let sender = self
             .inner
             .commit_sender
@@ -64,8 +58,6 @@ impl BackendContext {
             None => Some(job),
         };
         drop(sender);
-        probe_add(&PROBE_COMMIT_ENQ_CALLS, 1);
-        probe_add(&PROBE_COMMIT_ENQ_US, probe_us(probe_start.elapsed()));
 
         if let Some(job) = unsent {
             if !commit_disk_runtime_staging(&job.runtime, job.event_id) {
@@ -164,12 +156,6 @@ impl BackendContext {
     不再是每轮固定付出的 100 ms 轮询。 */
     pub(super) fn run_signal_loop(inner: Arc<Inner>) {
         let context = ManuallyDrop::new(Self { inner });
-        /* 临时测量：信令线程每笔响应的轮询/分发耗时，以及写路径其它分段的累计值。 */
-        let probe_start = Instant::now();
-        let mut probe_responses = 0u64;
-        let mut probe_poll_us = 0u64;
-        let mut probe_handle_us = 0u64;
-        let mut probe_print = Instant::now();
 
         'signal: loop {
             if context.inner.stop.load(Ordering::Relaxed) {
@@ -195,41 +181,14 @@ impl BackendContext {
                 };
 
                 // SAFETY: valid session while open.
-                let probe_poll_start = Instant::now();
                 let response_status = unsafe {
                     appkernel::AkPollResponse(
                         session as *mut appkernel::AkSession,
                         &mut response_record,
                     )
                 };
-                probe_poll_us += probe_us(probe_poll_start.elapsed());
                 if response_status == appkernel::AK_STATUS_SUCCESS {
-                    let probe_handle_start = Instant::now();
                     context.handle_appkernel_response(&response_record);
-                    probe_handle_us += probe_us(probe_handle_start.elapsed());
-                    probe_responses += 1;
-                    if probe_print.elapsed() >= Duration::from_secs(2) {
-                        let wall = probe_start.elapsed().as_secs_f64();
-                        eprintln!(
-                            "AKPROBE signal responses={} poll_avg_us={:.2} handle_avg_us={:.2} \
-                             stage_calls={} stage_avg_us={:.2} stage_wait_us={} stage_lock_us={} \
-                             pool_miss={} commit_enq_calls={} commit_enq_avg_us={:.2} wall_s={:.1}",
-                            probe_responses,
-                            probe_poll_us as f64 / probe_responses as f64,
-                            probe_handle_us as f64 / probe_responses as f64,
-                            PROBE_STAGE_CALLS.load(Ordering::Relaxed),
-                            PROBE_STAGE_US.load(Ordering::Relaxed) as f64
-                                / PROBE_STAGE_CALLS.load(Ordering::Relaxed).max(1) as f64,
-                            PROBE_STAGE_WAIT_US.load(Ordering::Relaxed),
-                            PROBE_STAGE_LOCK_US.load(Ordering::Relaxed),
-                            PROBE_STAGE_POOL_MISS.load(Ordering::Relaxed),
-                            PROBE_COMMIT_ENQ_CALLS.load(Ordering::Relaxed),
-                            PROBE_COMMIT_ENQ_US.load(Ordering::Relaxed) as f64
-                                / PROBE_COMMIT_ENQ_CALLS.load(Ordering::Relaxed).max(1) as f64,
-                            wall
-                        );
-                        probe_print = Instant::now();
-                    }
                     progressed = true;
                     continue;
                 }
@@ -315,34 +274,8 @@ impl BackendContext {
     signal 线程只负责排空响应/通知队列，两边不再互相排队。
     通道关闭（close 里 drop sender）后把队列里剩下的提交做完再退出。 */
     pub(super) fn run_commit_loop(inner: Weak<Inner>, receiver: mpsc::Receiver<CommitJob>) {
-        /* 临时测量：提交线程的每笔耗时、忙占比与排队等待。 */
-        let probe_start = Instant::now();
-        let mut probe_jobs = 0u64;
-        let mut probe_busy = Duration::ZERO;
-        let mut probe_max = Duration::ZERO;
-        let mut probe_print = Instant::now();
         while let Ok(job) = receiver.recv() {
-            let probe_job_start = Instant::now();
-            let probe_ok = commit_disk_runtime_staging(&job.runtime, job.event_id);
-            let probe_elapsed = probe_job_start.elapsed();
-            probe_jobs += 1;
-            probe_busy += probe_elapsed;
-            if probe_elapsed > probe_max {
-                probe_max = probe_elapsed;
-            }
-            if probe_print.elapsed() >= Duration::from_secs(2) {
-                let wall = probe_start.elapsed();
-                eprintln!(
-                    "AKPROBE commit jobs={} avg_us={:.1} max_us={:.1} busy_pct={:.1} wall_s={:.1}",
-                    probe_jobs,
-                    probe_busy.as_secs_f64() * 1_000_000.0 / probe_jobs as f64,
-                    probe_max.as_secs_f64() * 1_000_000.0,
-                    probe_busy.as_secs_f64() * 100.0 / wall.as_secs_f64(),
-                    wall.as_secs_f64()
-                );
-                probe_print = Instant::now();
-            }
-            if probe_ok {
+            if commit_disk_runtime_staging(&job.runtime, job.event_id) {
                 continue;
             }
             if let Some(inner) = inner.upgrade() {

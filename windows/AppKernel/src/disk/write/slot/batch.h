@@ -20,7 +20,6 @@ typedef struct AK_WRITE_BATCH_CONTEXT {
     UINT64 BatchId;
     DWORD RetryTick;
     BOOLEAN Active;
-    UINT64 PostTick;
     /* Acks of the slots this context staged since its last post. They ride on
        the next WriteBatch of this context (the driver settles them before it
        posts the new slots), which keeps the ack off a separate command and a
@@ -71,6 +70,4 @@ AK_STATUS AkDiskHandleWriteBatchCompletion(
     HANDLE control_file,
     AK_WRITE_BATCH_CONTEXT* batch_context,
     UINT32* out_filled_count,
-    UINT32* out_pending_count,
-    UINT64* out_rt_ticks,
-    UINT64* out_stage_ticks);
+    UINT32* out_pending_count);
