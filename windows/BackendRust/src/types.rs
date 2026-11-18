@@ -61,6 +61,7 @@ pub struct ManagedSessionNotice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedDiskEventType {
     Reserved0,
+    TargetRemoved,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

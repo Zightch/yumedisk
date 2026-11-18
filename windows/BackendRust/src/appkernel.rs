@@ -50,6 +50,7 @@ pub enum AkSessionNoticeType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AkDiskEventType {
     Reserved0 = 0,
+    TargetRemoved = 1,
 }
 
 #[repr(C)]

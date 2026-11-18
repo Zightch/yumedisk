@@ -18,60 +18,7 @@ pub fn query_home_disk_list(
     network_client_mutex: &Mutex<NetworkClientState>,
 ) -> disk_service::HomeDiskListSnapshot {
     network_runtime::sync_runtime_state(backend, runtime_store, network_client_mutex);
-    reconcile_ejected_targets(backend, runtime_store);
     query_home_disk_list_without_sync(backend, runtime_store, network_client_mutex)
-}
-
-/// 系统侧（任务栏“安全删除硬件”）把磁盘移除后，驱动不会收到通知；这里按
-/// 磁盘设备是否存在做一次兜底。设备消失要持续一段时间才判定为弹出，
-/// 避免刚挂载、设备还没枚举出来时把 mount 撤销掉。
-static ABSENT_TRACKER: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
-> = std::sync::OnceLock::new();
-
-const ABSENT_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
-
-fn reconcile_ejected_targets(backend: &BackendContext, runtime_store: &mut DiskRuntimeStore) {
-    let mounted = runtime_store
-        .snapshots()
-        .into_iter()
-        .filter_map(|runtime| match runtime.status {
-            crate::state::disk_runtime::DiskRuntimeStatus::Mounted { target_id } => {
-                Some((runtime.local_disk_id, target_id))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-
-    let tracker = ABSENT_TRACKER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut absent = tracker.lock().expect("absent tracker poisoned");
-    let now = std::time::Instant::now();
-    let mounted_ids = mounted
-        .iter()
-        .map(|(local_disk_id, _)| local_disk_id.clone())
-        .collect::<std::collections::HashSet<_>>();
-    absent.retain(|local_disk_id, _| mounted_ids.contains(local_disk_id));
-
-    for (local_disk_id, target_id) in mounted {
-        if disk_service::is_target_present(target_id) {
-            absent.remove(&local_disk_id);
-            continue;
-        }
-
-        let first_absent = *absent.entry(local_disk_id.clone()).or_insert(now);
-        if now.duration_since(first_absent) < ABSENT_GRACE {
-            continue;
-        }
-        absent.remove(&local_disk_id);
-
-        let mut error_text = String::new();
-        if let Some(media) = backend.remove_managed_disk_with_media(target_id, Some(&mut error_text)) {
-            drop(media);
-        }
-        if let Some(runtime) = runtime_store.find_runtime_mut(&local_disk_id) {
-            runtime.set_unmounted();
-        }
-    }
 }
 
 pub fn query_home_disk_list_without_sync(

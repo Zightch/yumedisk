@@ -1,6 +1,7 @@
 ﻿#include "adapter.h"
 #include <ntddstor.h>
 
+#include "..\queue\event\event.h"
 #include "..\queue\lifecycle\lifecycle.h"
 
 #pragma warning(disable: 4100)
@@ -93,7 +94,10 @@ DiskFillQueryCapabilities(
         capabilitiesEx->RawDeviceOK = 1;
         capabilitiesEx->Removable = 1;
         capabilitiesEx->SurpriseRemovalOK = 0;
-        capabilitiesEx->EjectSupported = 0;
+        /* 声明可弹出：系统的“安全删除”会给磁盘栈下发 eject 请求，classpnp
+           再翻译成 START STOP UNIT(LoEj=1)。设备真正从系统消失由应用在
+           收到事件后释放 target 完成（BusChangeDetected）。 */
+        capabilitiesEx->EjectSupported = 1;
         capabilitiesEx->NoDisplayInUI = 0;
         return;
     }
@@ -106,6 +110,7 @@ DiskFillQueryCapabilities(
         capabilities->Version = STOR_DEVICE_CAPABILITIES_EX_VERSION_1;
         capabilities->SilentInstall = 1;
         capabilities->Removable = 1;
+        capabilities->EjectSupported = 1;
         capabilities->SurpriseRemovalOK = 0;
         capabilities->NoDisplayInUI = 0;
     }
@@ -203,8 +208,22 @@ DiskHandlePnpRequest(
         break;
     case StorRemoveDevice:
     case StorSurpriseRemoval:
-    case StorStartDevice:
     case StorStopDevice:
+    {
+        /* 系统把该 unit 移除了（任务栏“安全删除硬件”/PnP remove）：完成应用
+           投递的事件槽，让应用把盘转回未挂载。 */
+        YUMEDISK_DISK_EVENT eventRecord;
+
+        RtlZeroMemory(&eventRecord, sizeof(eventRecord));
+        eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
+        DiskCompletePendingEventSlot(
+            DeviceExtension,
+            targetId,
+            STATUS_SUCCESS,
+            &eventRecord);
+        break;
+    }
+    case StorStartDevice:
     case StorQueryResourceRequirements:
     case StorFilterResourceRequirements:
         break;
@@ -240,6 +259,46 @@ DiskUnitControl(
         if (ScsiUnitQueryBusType < list->MaxControlType) {
             list->SupportedTypeList[ScsiUnitQueryBusType] = TRUE;
         }
+        if (ScsiUnitRemove < list->MaxControlType) {
+            list->SupportedTypeList[ScsiUnitRemove] = TRUE;
+        }
+        if (ScsiUnitSurpriseRemoval < list->MaxControlType) {
+            list->SupportedTypeList[ScsiUnitSurpriseRemoval] = TRUE;
+        }
+        return ScsiUnitControlSuccess;
+    }
+    case ScsiUnitRemove:
+    case ScsiUnitSurpriseRemoval:
+    {
+        /* 系统把该 LUN 从总线上移除（任务栏“安全删除硬件”、设备管理器
+           卸载等）时 StorPort 走 HwUnitControl 通知，不走 PnP SRB。这里
+           完成应用投递的事件槽，应用据此把盘转回未挂载并释放 target。 */
+        PSTOR_ADDRESS address;
+        PSTOR_ADDR_BTL8 btl8;
+        YUMEDISK_DISK_EVENT eventRecord;
+
+        address = (PSTOR_ADDRESS)Parameters;
+        if (address == NULL ||
+            address->Type != STOR_ADDRESS_TYPE_BTL8 ||
+            address->AddressLength != STOR_ADDR_BTL8_ADDRESS_LENGTH) {
+            return ScsiUnitControlUnsuccessful;
+        }
+
+        btl8 = (PSTOR_ADDR_BTL8)address;
+        if (btl8->Path != 0 ||
+            btl8->Lun != 0 ||
+            btl8->Target >= extension->MaxTargets ||
+            !DiskIsUsableTargetId(btl8->Target)) {
+            return ScsiUnitControlUnsuccessful;
+        }
+
+        RtlZeroMemory(&eventRecord, sizeof(eventRecord));
+        eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
+        DiskCompletePendingEventSlot(
+            DeviceExtension,
+            btl8->Target,
+            STATUS_SUCCESS,
+            &eventRecord);
         return ScsiUnitControlSuccess;
     }
     case ScsiUnitQueryBusType:

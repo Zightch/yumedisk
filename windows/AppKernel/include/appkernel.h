@@ -56,7 +56,9 @@ typedef enum AK_SESSION_NOTICE_TYPE {
 } AK_SESSION_NOTICE_TYPE;
 
 typedef enum AK_DISK_EVENT_TYPE {
-    AkDiskEventReserved0 = 0
+    AkDiskEventReserved0 = 0,
+    /* 系统把该 target 的磁盘设备移除了。 */
+    AkDiskEventTargetRemoved = 1
 } AK_DISK_EVENT_TYPE;
 
 typedef VOID(AK_CALL* AK_LOG_FN)(

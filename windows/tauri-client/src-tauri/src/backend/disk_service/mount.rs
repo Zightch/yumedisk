@@ -107,8 +107,8 @@ pub fn eject_local_disk(
         ));
     };
 
-    /* 先标记为未挂载，避免 UI 的磁盘列表轮询把这次拔出当成系统弹出再做一遍
-       清理；被系统拒绝时恢复挂载状态。 */
+    /* 先标记为未挂载，避免事件槽把这次拔出当成一次系统弹出再做一遍清理；
+       被系统拒绝时恢复挂载状态。 */
     runtime.set_unmounted();
     match super::eject::eject_target(target_id) {
         super::eject::EjectOutcome::Rejected { veto, veto_name } => {
@@ -128,13 +128,31 @@ pub fn eject_local_disk(
         | super::eject::EjectOutcome::Error(_) => {}
     }
 
+    /* 系统把盘弹出时驱动会完成应用的事件槽，事件线程可能已经先一步释放了这个
+       target。目标已经不在了就按拔出成功处理，不再报错。 */
     let mut error_text = String::new();
-    let media = backend
-        .remove_managed_disk_with_media(target_id, Some(&mut error_text))
-        .ok_or_else(|| ApiError::new("eject-disk-failed", "拔出磁盘失败", Some(error_text)))?;
+    let media = match backend.remove_managed_disk_with_media(target_id, Some(&mut error_text)) {
+        Some(media) => Some(media),
+        None => {
+            let still_registered = backend
+                .snapshot_managed_disks()
+                .iter()
+                .any(|snapshot| snapshot.target_id == target_id);
+            if still_registered {
+                return Err(ApiError::new(
+                    "eject-disk-failed",
+                    "拔出磁盘失败",
+                    Some(error_text),
+                ));
+            }
+            None
+        }
+    };
 
     if runtime.is_memory() {
-        runtime.restore_media(media);
+        if let Some(media) = media {
+            runtime.restore_media(media);
+        }
         runtime.set_unmounted();
         return Ok(());
     }

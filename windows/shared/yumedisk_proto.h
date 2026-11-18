@@ -376,7 +376,9 @@ typedef struct _YUMEDISK_WRITE_ACK_BATCH_RESULT {
     (YUMEDISK_WRITE_ACK_BATCH_RESULT_BASE_SIZE + ((_failureCount) * sizeof(YUMEDISK_WRITE_ACK_FAILURE)))
 
 typedef enum _YUMEDISK_DISK_EVENT_KIND {
-    YumeDiskDiskEventReserved0 = 0
+    YumeDiskDiskEventReserved0 = 0,
+    /* 系统侧把该 target 的磁盘设备移除了（任务栏“安全删除硬件”等）。 */
+    YumeDiskDiskEventTargetRemoved = 1
 } YUMEDISK_DISK_EVENT_KIND;
 
 typedef struct _YUMEDISK_DISK_EVENT {

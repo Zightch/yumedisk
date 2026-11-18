@@ -78,6 +78,7 @@ pub(super) fn map_disk_event_type(
 ) -> types::ManagedDiskEventType {
     match event_type {
         appkernel::AkDiskEventType::Reserved0 => types::ManagedDiskEventType::Reserved0,
+        appkernel::AkDiskEventType::TargetRemoved => types::ManagedDiskEventType::TargetRemoved,
     }
 }
 

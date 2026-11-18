@@ -1,8 +1,9 @@
-#include "scsi.h"
+﻿#include "scsi.h"
 
 #include <ntddscsi.h>
 
 #include "..\media\media.h"
+#include "..\queue\event\event.h"
 #include "..\queue\lifecycle\lifecycle.h"
 
 static
@@ -372,7 +373,9 @@ DiskHandleInquiry(
         RtlZeroMemory(inquiryData, INQUIRYDATABUFFERSIZE);
         inquiryData->DeviceType = DIRECT_ACCESS_DEVICE;
         inquiryData->DeviceTypeQualifier = DEVICE_QUALIFIER_ACTIVE;
-        inquiryData->RemovableMedia = FALSE;
+        /* 报可移动介质：classpnp 只有在媒体可移动时才会把系统的 eject 请求
+           翻译成 START STOP UNIT(LoEj=1)，这是驱动感知“安全删除”的前提。 */
+        inquiryData->RemovableMedia = TRUE;
         inquiryData->CommandQueue = TRUE;
         inquiryData->Versions = 0x05;
         inquiryData->VersionDescriptors[0] = 0x0960;
@@ -729,6 +732,18 @@ DiskHandleScsiCdb(
     case SCSIOP_MEDIUM_REMOVAL:
         break;
     case SCSIOP_START_STOP_UNIT:
+        /* LoEj=1 是弹出请求：通知应用该 target 正在被移除。 */
+        if ((((PUCHAR)Cdb)[4] & 0x02u) != 0u) {
+            YUMEDISK_DISK_EVENT eventRecord;
+
+            RtlZeroMemory(&eventRecord, sizeof(eventRecord));
+            eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
+            DiskCompletePendingEventSlot(
+                DeviceExtension,
+                TargetId,
+                STATUS_SUCCESS,
+                &eventRecord);
+        }
         break;
     case SCSIOP_SYNCHRONIZE_CACHE:
         if (DiskQueueFlushSrb(DeviceExtension, Srb, TargetId)) {

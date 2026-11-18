@@ -418,10 +418,3 @@ pub fn veto_reason_text(veto: i32) -> &'static str {
         .map(|(_, text)| *text)
         .unwrap_or("系统拒绝")
 }
-
-/// 目标对应的磁盘设备当前是否存在。用于系统发起弹出后的状态转换。
-pub fn is_target_present(target_id: u32) -> bool {
-    enumerate_yume_disks()
-        .iter()
-        .any(|disk| disk.target_id as u32 == target_id && disk.lun == 0)
-}
