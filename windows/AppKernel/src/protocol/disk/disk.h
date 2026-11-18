@@ -18,11 +18,6 @@ AK_STATUS AkProtocolNotifyDataChanged(
     UINT64 session_id,
     UINT32 target_id);
 
-AK_STATUS AkProtocolQueryDebugState(
-    HANDLE file,
-    UINT64 session_id,
-    YUMEDISK_DEBUG_STATE* out_debug_state);
-
 AK_STATUS AkProtocolCancelSlot(
     HANDLE file,
     UINT64 session_id,

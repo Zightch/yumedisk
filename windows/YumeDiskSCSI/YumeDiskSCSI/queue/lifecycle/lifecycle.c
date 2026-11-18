@@ -159,25 +159,6 @@ DiskInitializeQueueState(
     ULONG index;
 
     Extension->NextEventId = 0;
-    Extension->DebugProgressCounter = 0;
-    Extension->DebugReadCompletionsRejected = 0;
-    Extension->DebugReadDuplicated = 0;
-    Extension->DebugWriteCompletionsRejected = 0;
-    Extension->DebugWriteDuplicated = 0;
-    Extension->DebugReadRequestsQueued = 0;
-    Extension->DebugReadSlotsIssued = 0;
-    Extension->DebugReadAcksApplied = 0;
-    Extension->DebugReadRequestsCompleted = 0;
-    Extension->DebugReadRequestsFailed = 0;
-    Extension->DebugWriteRequestsQueued = 0;
-    Extension->DebugWriteFragmentsIssued = 0;
-    Extension->DebugWriteAcksApplied = 0;
-    Extension->DebugWriteRequestsCompleted = 0;
-    Extension->DebugWriteRequestsFailed = 0;
-    Extension->DebugReadAckTicks = 0;
-    Extension->DebugReadAckSamples = 0;
-    Extension->DebugReadRegisterTicks = 0;
-    Extension->DebugReadRegisterSamples = 0;
 
     for (index = 0; index < Extension->MaxTargets; ++index) {
         DiskResetQueueTargetState(&Extension->Disk[index]);

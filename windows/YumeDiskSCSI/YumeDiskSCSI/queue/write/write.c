@@ -6,14 +6,6 @@
 
 /* 临时测量：借用读路径的调试计数位，统计 SRB 进来到写槽填好（含完成回调）
    的整段耗时，见 docs/tmp/todo-memory-disk-io-latency.md。 */
-static
-UINT64
-DiskWriteProbeTicks(
-    VOID
-)
-{
-    return (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
-}
 
 static
 ULONG
@@ -27,7 +19,6 @@ DiskBitmapWordCount(
 static
 NTSTATUS
 DiskSettleWriteAckRange(
-    _In_ PDEVICE_CONTEXT Extension,
     _In_ PYUME_DISK Disk,
     _In_ const YUMEDISK_WRITE_ACK_RANGE* Range,
     _Inout_ PLIST_ENTRY DeferredWriteCompletions
@@ -168,24 +159,19 @@ DiskCompleteWriteRequest(
     extension = (PDEVICE_CONTEXT)DeviceExtension;
 
     if (Request->Signature != YUME_WRITE_REQUEST_SIGNATURE) {
-        InterlockedIncrement64(&extension->DebugWriteCompletionsRejected);
         return;
     }
 
     if (InterlockedExchange(&Request->Completed, TRUE) != FALSE) {
-        InterlockedIncrement64(&extension->DebugWriteDuplicated);
         return;
     }
 
     if (NT_SUCCESS(Request->FinalStatus)) {
-        InterlockedIncrement64(&extension->DebugWriteRequestsCompleted);
         DiskCompleteScsiSrb(DeviceExtension, Request->Srb, STATUS_SUCCESS, Request->TotalBytes);
     } else {
-        InterlockedIncrement64(&extension->DebugWriteRequestsFailed);
         DiskCompleteScsiSrb(DeviceExtension, Request->Srb, Request->FinalStatus, 0);
     }
 
-    DiskTickProgress(extension);
     Request->Signature = 0u;
     DiskFree(Request);
 }
@@ -425,8 +411,6 @@ DiskDrainWriteSlots(
                 disk->SectorSize,
                 &batchSlot));
             if (written) {
-                InterlockedIncrement64(&extension->DebugWriteFragmentsIssued);
-                DiskTickProgress(extension);
             } else {
                 /* 槽容量由选择函数保证，写失败等于协议被破坏：把该槽的头部
                    清零，应用按头校验会跳过它，批里其余槽照常交付。 */
@@ -482,8 +466,6 @@ DiskDrainWriteSlots(
                 seq,
                 disk->SectorSize,
                 slot))) {
-            InterlockedIncrement64(&extension->DebugWriteFragmentsIssued);
-            DiskTickProgress(extension);
             DiskCompleteSlot(DeviceExtension, &slot->Owner, STATUS_SUCCESS);
         } else {
             DiskCompleteSlot(DeviceExtension, &slot->Owner, STATUS_BUFFER_TOO_SMALL);
@@ -616,7 +598,6 @@ DiskHandleWriteBatchIoctl(
             NTSTATUS rangeStatus;
 
             rangeStatus = DiskSettleWriteAckRange(
-                extension,
                 disk,
                 &ranges[rangeIndex],
                 &deferredWriteCompletions);
@@ -673,7 +654,6 @@ DiskHandleWriteBatchIoctl(
     disk->Queue.PostedWriteSlotCount += batch->SlotCount;
     KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
 
-    DiskTickProgress(extension);
     DiskDrainWriteSlots(DeviceExtension, (UCHAR)Message->Header.TargetId);
     return STATUS_PENDING;
 }
@@ -692,9 +672,7 @@ DiskQueueWriteSrb(
     PYUME_DISK disk;
     PYUME_WRITE_REQUEST request;
     KIRQL oldIrql;
-    UINT64 probeStart;
 
-    probeStart = DiskWriteProbeTicks();
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     if (TargetId >= extension->MaxTargets || !DiskIsUsableTargetId(TargetId)) {
@@ -722,13 +700,7 @@ DiskQueueWriteSrb(
     disk->Queue.PendingWriteCount++;
     KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
 
-    InterlockedIncrement64(&extension->DebugWriteRequestsQueued);
-    DiskTickProgress(extension);
     DiskDrainWriteSlots(DeviceExtension, TargetId);
-    InterlockedAdd64(
-        &extension->DebugReadAckTicks,
-        (LONG64)(DiskWriteProbeTicks() - probeStart));
-    InterlockedIncrement64(&extension->DebugReadAckSamples);
     return STATUS_PENDING;
 }
 
@@ -741,7 +713,6 @@ DiskQueueWriteSrb(
 static
 NTSTATUS
 DiskSettleWriteAckRange(
-    _In_ PDEVICE_CONTEXT Extension,
     _In_ PYUME_DISK Disk,
     _In_ const YUMEDISK_WRITE_ACK_RANGE* Range,
     _Inout_ PLIST_ENTRY DeferredWriteCompletions
@@ -810,8 +781,7 @@ DiskSettleWriteAckRange(
                 }
 
                 request->AckedCount += Range->SeqCount;
-                InterlockedAdd64(&Extension->DebugWriteAcksApplied, Range->SeqCount);
-
+        
                 if (!NT_SUCCESS(Range->IoStatus)) {
                     request->FinalStatus = Range->IoStatus;
                     RemoveEntryList(&request->Link);
@@ -831,7 +801,6 @@ DiskSettleWriteAckRange(
 
     if (NT_SUCCESS(rangeStatus) && completedRequest != NULL) {
         InsertTailList(DeferredWriteCompletions, &completedRequest->Link);
-        DiskTickProgress(Extension);
     }
 
     return rangeStatus;
@@ -876,7 +845,6 @@ DiskHandleWriteAckBatchIoctl(
         NTSTATUS rangeStatus;
 
         rangeStatus = DiskSettleWriteAckRange(
-            extension,
             disk,
             &batch->Ranges[index],
             DeferredWriteCompletions);

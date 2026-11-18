@@ -93,7 +93,6 @@ DiskHandleSubmitSlotIoctl(
     disk->Queue.PostedWriteSlotCount++;
     KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
 
-    DiskTickProgress(extension);
     DiskDrainWriteSlots(DeviceExtension, (UCHAR)slotDescriptor->TargetId);
     return STATUS_PENDING;
 }

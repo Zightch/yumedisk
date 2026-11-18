@@ -154,36 +154,6 @@ ControlHandleQueryKmdfInfo(
     return STATUS_SUCCESS;
 }
 
-/* Temporary measurement: fold the KMDF side path timings into the debug state
-   the miniport returned. Writes nothing when the returned length cannot hold a
-   full YUMEDISK_DEBUG_STATE. */
-static
-VOID
-ControlPublishPathProbe(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ PYUMEDISK_MESSAGE Message,
-    _In_ ULONG BytesReturned
-)
-{
-    PYUMEDISK_DEBUG_STATE debugState;
-    PYUMEDISK_PATH_PROBE probe;
-
-    if (Context == NULL ||
-        BytesReturned < (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_DEBUG_STATE)) ||
-        Message->Header.Size < (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_DEBUG_STATE)) ||
-        Message->Header.PayloadLength < (ULONG)sizeof(YUMEDISK_DEBUG_STATE)) {
-        return;
-    }
-
-    debugState = (PYUMEDISK_DEBUG_STATE)Message->Payload;
-    probe = &debugState->PathProbe;
-    probe->Samples = (UINT64)InterlockedCompareExchange64(&Context->PathProbe.SlotSamples, 0, 0);
-    probe->SubmitQueueTicks = (UINT64)InterlockedCompareExchange64(&Context->PathProbe.SubmitQueueTicks, 0, 0);
-    probe->IrpPrepTicks = (UINT64)InterlockedCompareExchange64(&Context->PathProbe.IrpPrepTicks, 0, 0);
-    probe->CallDriverTicks = (UINT64)InterlockedCompareExchange64(&Context->PathProbe.CallDriverTicks, 0, 0);
-    probe->CompletionTicks = (UINT64)InterlockedCompareExchange64(&Context->PathProbe.CompletionTicks, 0, 0);
-}
-
 static
 NTSTATUS
 ControlProxyMessage(
@@ -240,16 +210,6 @@ ControlProxyMessage(
 
     if (bytesReturned >= (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) {
         ((PYUMEDISK_MESSAGE)outputBuffer)->Header.SessionId = SessionId;
-    }
-
-    if (InputMessage->Message->Header.Command == YumeDiskCommandQueryDebugState) {
-        /* Temporary measurement: the miniport filled its fields, KMDF adds its
-           own into the same buffer. This has to happen before the request is
-           completed, because completion hands the buffer back to the app. */
-        ControlPublishPathProbe(
-            Context,
-            (PYUMEDISK_MESSAGE)outputBuffer,
-            bytesReturned);
     }
 
     WdfRequestCompleteWithInformation(Request, status, bytesReturned);
@@ -879,7 +839,6 @@ ControlEvtIoDeviceControl(
         ControlSessionRelease(sessionContext);
         return;
     case YumeDiskCommandQueryScsiInfo:
-    case YumeDiskCommandQueryDebugState:
     case YumeDiskCommandCreateDisk:
     case YumeDiskCommandNotifyDataChanged:
     case YumeDiskCommandRemoveDisk:

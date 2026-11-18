@@ -5,14 +5,6 @@
 #include "..\..\core\memory.h"
 
 /* Diagnostic clock for the ack/register split below. */
-static
-UINT64
-DiskReadBatchProbeTicks(
-    VOID
-)
-{
-    return (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
-}
 
 /* One read worker round trip. The acks settle the batch the worker got events
    for, the slots post the next one; both halves travel in one control request
@@ -66,7 +58,6 @@ DiskHandleReadBatchIoctl(
     firstFailure = STATUS_SUCCESS;
 
     {
-    UINT64 ackStart = DiskReadBatchProbeTicks();
 
     for (index = 0; index < request->AckCount; ++index) {
         PYUMEDISK_READ_BATCH_ACK ack;
@@ -111,12 +102,6 @@ DiskHandleReadBatchIoctl(
         }
     }
 
-    if (ackStart != 0ull) {
-        InterlockedAdd64(
-            &extension->DebugReadAckTicks,
-            (LONG64)(DiskReadBatchProbeTicks() - ackStart));
-        InterlockedIncrement64(&extension->DebugReadAckSamples);
-    }
     }
 
     result->EventCount = 0;
@@ -136,7 +121,6 @@ DiskHandleReadBatchIoctl(
     {
         PYUME_READ_BATCH batch;
         KIRQL oldIrql;
-        UINT64 registerStart = DiskReadBatchProbeTicks();
 
         batch = (PYUME_READ_BATCH)DiskAlloc(sizeof(*batch));
         if (batch == NULL) {
@@ -157,16 +141,11 @@ DiskHandleReadBatchIoctl(
         disk->Queue.PostedReadSlotCount += batch->SlotCount;
         KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
 
-        DiskTickProgress(extension);
         DiskDrainReadSlots(DeviceExtension, (UCHAR)Message->Header.TargetId, YumeReadPairSourceRegister);
         DiskCompleteIdleReadBatch(
             DeviceExtension,
             (UCHAR)Message->Header.TargetId,
             Message->Header.TxId);
-        InterlockedAdd64(
-            &extension->DebugReadRegisterTicks,
-            (LONG64)(DiskReadBatchProbeTicks() - registerStart));
-        InterlockedIncrement64(&extension->DebugReadRegisterSamples);
     }
 
     return STATUS_PENDING;

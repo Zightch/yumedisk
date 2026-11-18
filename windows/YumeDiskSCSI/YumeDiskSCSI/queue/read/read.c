@@ -214,12 +214,10 @@ DiskCompleteReadRequest(
     if (Request->Signature != YUME_READ_REQUEST_SIGNATURE ||
         parent == NULL ||
         parent->Signature != YUME_READ_PARENT_SIGNATURE) {
-        InterlockedIncrement64(&extension->DebugReadCompletionsRejected);
         return;
     }
 
     if (InterlockedExchange(&Request->Completed, TRUE) != FALSE) {
-        InterlockedIncrement64(&extension->DebugReadDuplicated);
         return;
     }
 
@@ -230,31 +228,26 @@ DiskCompleteReadRequest(
     remainingFragments = InterlockedDecrement(&parent->OutstandingFragmentCount);
     if (remainingFragments == 0) {
         if (parent->Signature != YUME_READ_PARENT_SIGNATURE) {
-            InterlockedIncrement64(&extension->DebugReadCompletionsRejected);
             DiskFreeReadRequest(Request);
             return;
         }
 
         if (InterlockedExchange(&parent->Completed, TRUE) != FALSE) {
-            InterlockedIncrement64(&extension->DebugReadDuplicated);
             DiskFreeReadRequest(Request);
             return;
         }
 
         finalStatus = DiskQueryReadParentFinalStatus(parent);
         if (NT_SUCCESS(finalStatus)) {
-            InterlockedIncrement64(&extension->DebugReadRequestsCompleted);
             DiskCompleteScsiSrb(
                 DeviceExtension,
                 parent->Srb,
                 STATUS_SUCCESS,
                 parent->TotalDataLength);
         } else {
-            InterlockedIncrement64(&extension->DebugReadRequestsFailed);
             DiskCompleteScsiSrb(DeviceExtension, parent->Srb, finalStatus, 0);
         }
 
-        DiskTickProgress(extension);
         DiskFreeReadParentRequest(parent);
     }
 
@@ -410,13 +403,9 @@ DiskDrainReadSlots(
         }
         KeReleaseSpinLock(&queue->ReadQueueLock, oldIrql);
 
-        InterlockedIncrement64(&extension->DebugReadSlotsIssued);
         if (Source == YumeReadPairSourceSrb) {
-            InterlockedIncrement64(&extension->DebugReadPairsAtSrb);
         } else {
-            InterlockedIncrement64(&extension->DebugReadPairsAtRegister);
         }
-        DiskTickProgress(extension);
 
         if (batchFull) {
             PYUMEDISK_READ_BATCH_RESULT result;
@@ -662,8 +651,6 @@ DiskQueueReadSrb(
     disk->Queue.PendingReadCount += fragmentCount;
     KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
 
-    InterlockedIncrement64(&extension->DebugReadRequestsQueued);
-    DiskTickProgress(extension);
     DiskDrainReadSlots(DeviceExtension, TargetId, YumeReadPairSourceSrb);
     return STATUS_PENDING;
 }
@@ -740,7 +727,6 @@ DiskApplyReadAck(
                 DataLength);
         }
 
-        InterlockedIncrement64(&extension->DebugReadAcksApplied);
     }
 
     DiskCompleteReadRequest(DeviceExtension, request, completionStatus);

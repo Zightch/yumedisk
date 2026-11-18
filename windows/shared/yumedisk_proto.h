@@ -43,7 +43,6 @@ typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandWriteAckBatch = 23,
     YumeDiskCommandSubmitSlot = 24,
     YumeDiskCommandCancelSlot = 25,
-    YumeDiskCommandQueryDebugState = 26,
     YumeDiskCommandPostEventSlot = 27,
     YumeDiskCommandSubmitEventSlot = 28,
     YumeDiskCommandAttachControl = 30,
@@ -455,61 +454,3 @@ typedef struct _YUMEDISK_CONTROL_ENDPOINT {
     UINT64 DetachRoutine;
 } YUMEDISK_CONTROL_ENDPOINT, *PYUMEDISK_CONTROL_ENDPOINT;
 
-/* Fixed per-read cost breakdown of the data path. All fields are QPC tick
-   accumulators; divide by the matching sample count for a mean. YumeDiskKMDF
-   fills the first four, YumeDiskSCSI fills the last four.
-
-   SubmitQueueTicks and IrpPrepTicks belonged to the work item and IRP that used
-   to carry a slot command, and stay zero now that slots go through the direct
-   control endpoint; CallDriverTicks is the SubmitRoutine round trip instead of
-   IoCallDriver. */
-typedef struct _YUMEDISK_PATH_PROBE {
-    UINT64 Samples;            /* Slot submissions counted into the accumulators */
-    UINT64 SubmitQueueTicks;   /* Queue stamp until the work item runs (unused) */
-    UINT64 IrpPrepTicks;       /* IoAllocateIrp until the stack is filled in (unused) */
-    UINT64 CallDriverTicks;    /* SubmitRoutine round trip */
-    UINT64 CompletionTicks;    /* Completion routine until the app request completes */
-    UINT64 AckApplyTicks;      /* Miniport settles the previous read of a merged command */
-    UINT64 AckApplySamples;
-    UINT64 PairTicks;          /* Miniport registers a read slot, including any pairing it drains */
-    UINT64 PairSamples;
-} YUMEDISK_PATH_PROBE, *PYUMEDISK_PATH_PROBE;
-
-typedef struct _YUMEDISK_DEBUG_STATE {
-    UINT64 ActiveSessionId;
-    UINT64 ProgressCounter;
-    UINT64 ReadRequestsQueued;
-    UINT64 ReadSlotsIssued;
-    UINT64 ReadAcksApplied;
-    UINT64 ReadRequestsCompleted;
-    UINT64 ReadRequestsFailed;
-    UINT64 WriteRequestsQueued;
-    UINT64 WriteFragmentsIssued;
-    UINT64 WriteAcksApplied;
-    UINT64 WriteRequestsCompleted;
-    UINT64 WriteRequestsFailed;
-    /* Settles refused by the miniport ownership guard: ReadCompletionsRejected
-       and WriteCompletionsRejected count requests that no longer carried their
-       signature, ReadDuplicated and WriteDuplicated count requests whose
-       Completed flag was already set. All four are zero on a healthy path. */
-    UINT64 ReadCompletionsRejected;
-    UINT64 ReadDuplicated;
-    UINT64 WriteCompletionsRejected;
-    UINT64 WriteDuplicated;
-    /* Where a queued read got its slot. A slot registered while a read is
-       already waiting is paired inside the register call (merged READ_ACK_SLOT
-       or plain POST_READ_SLOT); a slot already posted when the read SRB arrives
-       is paired from DiskQueueReadSrb. ReadPairsAtRegister + ReadPairsAtSrb is
-       ReadSlotsIssued. */
-    UINT64 ReadPairsAtRegister;
-    UINT64 ReadPairsAtSrb;
-    UINT32 PostedReadSlots;
-    UINT32 PendingReads;
-    UINT32 PendingReadsIssued;
-    UINT32 PostedWriteSlots;
-    UINT32 PendingWrites;
-    UINT32 PendingWriteFragmentsIssued;
-    UINT32 PendingWriteFragmentsAcked;
-    UINT32 Reserved;
-    YUMEDISK_PATH_PROBE PathProbe;
-} YUMEDISK_DEBUG_STATE, *PYUMEDISK_DEBUG_STATE;

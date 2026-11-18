@@ -176,17 +176,6 @@ DiskNotifyDirectSlot(
     complete(Owner->CompletionContext, Owner->Token, Status);
 }
 
-/* 临时测量：借用读路径的调试计数位，统计一次槽完成（含 KMDF 完成回调）
-   的耗时。 */
-static
-UINT64
-DiskSlotProbeTicks(
-    VOID
-)
-{
-    return (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
-}
-
 VOID
 DiskCompleteSlot(
     _In_ PVOID DeviceExtension,
@@ -194,22 +183,11 @@ DiskCompleteSlot(
     _In_ NTSTATUS Status
 )
 {
-    UINT64 probeStart;
-    PDEVICE_CONTEXT probeExtension;
-
-    probeStart = DiskSlotProbeTicks();
-    probeExtension = (PDEVICE_CONTEXT)DeviceExtension;
     PSRB_IO_CONTROL srbIoControl;
     PYUMEDISK_MESSAGE message;
 
     if (Owner->Srb == NULL) {
         DiskNotifyDirectSlot(Owner, Status);
-        if (probeExtension != NULL) {
-            InterlockedAdd64(
-                &probeExtension->DebugReadRegisterTicks,
-                (LONG64)(DiskSlotProbeTicks() - probeStart));
-            InterlockedIncrement64(&probeExtension->DebugReadRegisterSamples);
-        }
         return;
     }
 
@@ -218,12 +196,6 @@ DiskCompleteSlot(
     DiskInitMessageStatus(message, Owner->Command, Status, 0);
     DiskCompleteIoctlSrb(Owner->Srb, srbIoControl, Status, message->Header.Size);
     StorPortNotification(RequestComplete, DeviceExtension, Owner->Srb);
-    if (probeExtension != NULL) {
-        InterlockedAdd64(
-            &probeExtension->DebugReadRegisterTicks,
-            (LONG64)(DiskSlotProbeTicks() - probeStart));
-        InterlockedIncrement64(&probeExtension->DebugReadRegisterSamples);
-    }
 }
 
 VOID

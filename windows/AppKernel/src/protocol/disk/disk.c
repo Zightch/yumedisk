@@ -140,53 +140,6 @@ AK_STATUS AkProtocolNotifyDataChanged(
     return status;
 }
 
-AK_STATUS AkProtocolQueryDebugState(
-    HANDLE file,
-    UINT64 session_id,
-    YUMEDISK_DEBUG_STATE* out_debug_state)
-{
-    AK_PROTOCOL_MESSAGE_BUFFER buffer;
-    AK_STATUS status;
-
-    if (out_debug_state == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    status = AkProtocolMessageAllocate(
-        YumeDiskCommandQueryDebugState,
-        0u,
-        (ULONG)sizeof(YUMEDISK_DEBUG_STATE),
-        &buffer);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    status = AkProtocolMessageReset(
-        &buffer,
-        YumeDiskCommandQueryDebugState,
-        0u,
-        session_id,
-        0ull,
-        0u,
-        0u);
-    if (status != AK_STATUS_SUCCESS) {
-        AkProtocolMessageRelease(&buffer);
-        return status;
-    }
-
-    status = AkProtocolSendShortCommand(file, &buffer);
-    if (status == AK_STATUS_SUCCESS) {
-        if (buffer.Message->Header.PayloadLength < sizeof(YUMEDISK_DEBUG_STATE)) {
-            status = AK_STATUS_UNSUCCESSFUL;
-        } else {
-            *out_debug_state = *(const YUMEDISK_DEBUG_STATE*)buffer.Message->Payload;
-        }
-    }
-
-    AkProtocolMessageRelease(&buffer);
-    return status;
-}
-
 AK_STATUS AkProtocolCancelSlot(
     HANDLE file,
     UINT64 session_id,

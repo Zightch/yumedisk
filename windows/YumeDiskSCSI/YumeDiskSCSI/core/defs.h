@@ -171,43 +171,5 @@ typedef struct _DEVICE_CONTEXT {
     volatile LONG FlushStop;
     UINT64 CurrentSessionId;
     volatile LONG64 NextEventId;
-    volatile LONG64 DebugProgressCounter;
-    /* Settles refused by the ownership guard in DiskCompleteReadRequest /
-       DiskCompleteWriteRequest: *Rejected counts objects that no longer carry
-       their signature (already settled and freed), *Duplicated counts objects
-       whose Completed flag was already set. Both stay zero on a healthy path;
-       a non-zero value is the forensic trace of a path that would otherwise
-       have completed one SRB twice. See §3 条目 5 of
-       docs/tmp/todo-memory-disk-io-latency.md. */
-    volatile LONG64 DebugReadCompletionsRejected;
-    volatile LONG64 DebugReadDuplicated;
-    volatile LONG64 DebugWriteCompletionsRejected;
-    volatile LONG64 DebugWriteDuplicated;
-    volatile LONG64 DebugReadRequestsQueued;
-    volatile LONG64 DebugReadSlotsIssued;
-    volatile LONG64 DebugReadAcksApplied;
-    volatile LONG64 DebugReadRequestsCompleted;
-    volatile LONG64 DebugReadRequestsFailed;
-    volatile LONG64 DebugWriteRequestsQueued;
-    volatile LONG64 DebugWriteFragmentsIssued;
-    volatile LONG64 DebugWriteAcksApplied;
-    volatile LONG64 DebugWriteRequestsCompleted;
-    volatile LONG64 DebugWriteRequestsFailed;
     YUME_DISK Disk[YUMEDISK_MAX_TARGETS];
-    /* Where a read got its slot: inside the register call (a read was already
-       waiting) or from DiskQueueReadSrb (the slot was already posted). Kept
-       behind Disk[] on purpose: adding fields in front of the array moves the
-       queue spin locks onto a cache line shared with a per-I/O counter, and
-       that alone costs 3x throughput on the write path. Never put a counted
-       field back in front of Disk[]. */
-    volatile LONG64 DebugReadPairsAtRegister;
-    volatile LONG64 DebugReadPairsAtSrb;
-    /* Diagnostic split of one READ_BATCH submit: the ack settle (payload copy
-       plus the SRB completion it triggers) against the slot registration and
-       the drain that follows. Read through YUMEDISK_PATH_PROBE; QPC per command,
-       so this is a measurement build, not the shipped path. */
-    volatile LONG64 DebugReadAckTicks;
-    volatile LONG64 DebugReadAckSamples;
-    volatile LONG64 DebugReadRegisterTicks;
-    volatile LONG64 DebugReadRegisterSamples;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;

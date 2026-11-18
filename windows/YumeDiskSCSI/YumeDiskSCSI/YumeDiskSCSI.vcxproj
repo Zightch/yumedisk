@@ -139,7 +139,6 @@
     <ClCompile Include="core\protocol.c" />
     <ClCompile Include="driver\main.c" />
     <ClCompile Include="media\media.c" />
-    <ClCompile Include="queue\debug\debug.c" />
     <ClCompile Include="queue\event\event.c" />
     <ClCompile Include="queue\lifecycle\lifecycle.c" />
     <ClCompile Include="queue\queue.c" />
@@ -155,7 +154,6 @@
     <ClInclude Include="core\defs.h" />
     <ClInclude Include="core\memory.h" />
     <ClInclude Include="core\protocol.h" />
-    <ClInclude Include="queue\debug\debug.h" />
     <ClInclude Include="queue\event\event.h" />
     <ClInclude Include="queue\lifecycle\lifecycle.h" />
     <ClInclude Include="queue\internal.h" />

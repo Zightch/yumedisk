@@ -36,16 +36,6 @@ ZwResetEvent(
     _Out_opt_ PLONG PreviousState
 );
 
-/* Temporary measurement helper: QPC count, usable at any IRQL. The count is the
-   return value; the out parameter would receive the frequency. */
-UINT64
-ControlProbeQueryTicks(
-    VOID
-)
-{
-    return (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
-}
-
 typedef enum _CTRL_TRANSPORT_RUNTIME_STATE {
     CtrlTransportRuntimeStopped = 0,
     CtrlTransportRuntimeRunning = 1,

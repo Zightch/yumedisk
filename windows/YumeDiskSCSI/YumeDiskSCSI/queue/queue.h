@@ -98,9 +98,3 @@ DiskCompleteDeferredWriteCompletions(
     _In_ PVOID DeviceExtension,
     _Inout_ PLIST_ENTRY DeferredWriteCompletions
 );
-
-NTSTATUS
-DiskQueryDebugState(
-    _In_ PVOID DeviceExtension,
-    _Out_ PYUMEDISK_DEBUG_STATE DebugState
-);
