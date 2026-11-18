@@ -25,8 +25,9 @@
    应用 ack 即 SRB 完成，这条现有语义不变。
 3. 应用直接调用 `CM_Request_Device_Eject` 发起拔出（E2 已排除内核路线）；
    在物理控制台交互会话下不需要管理员权限。
-4. 用户在任务栏“安全删除硬件”弹出时，应用自动从“已挂载”回到“未挂载”。
-   资源管理器右键“弹出”在当前能力下不出现（mask=6 实测也没有），不要求。
+4. 用户在系统侧弹出（资源管理器右键“弹出”/`IOCTL_STORAGE_EJECT_MEDIA`）时，
+   应用自动从“已挂载”回到“未挂载”，不轮询。任务栏“安全删除硬件”在可移动介质
+   语义下会把设备置为 `CM_PROB_HELD_FOR_EJECT` 等待物理移除，不作为验收入口。
 5. 拔出被系统拒绝时（例如“磁盘正在使用中”），把系统给出的拒绝结果返回给应用；
    不自行扫描卷是否被占用。任务栏发起的弹出由系统自己拒绝，应用不做处理。
 6. 拔出等待有超时兜底，超时后不再走正常路径，直接停用 target，即现有的冷拔路径。
@@ -42,7 +43,7 @@
 | flush 范围 | 拔出流程中应用侧不出现新的网络事务；断网时 `FlushFileBuffers` 仍成功 |
 | 权限 | 物理控制台交互会话下，非管理员发起拔出成功（两条路线分别验证） |
 | 性能 | 写路径吞吐与改造前差异在测量噪声内；正常写入过程中 flush 次数为 0 |
-| 系统弹出 | 任务栏“安全删除硬件”弹出后，应用在无人工操作下回到未挂载 |
+| 系统弹出 | 资源管理器“弹出”/`IOCTL_STORAGE_EJECT_MEDIA` 后，应用在无人工操作下回到未挂载 |
 | 系统拒绝 | 卷上有打开的文件时发起拔出：返回拒绝结果，磁盘保持已挂载，应用状态不变 |
 | 超时兜底 | 拔出请求在超时内没有结果：target 被强制停用，应用按数据可能丢失处理并提示 |
 
@@ -110,21 +111,27 @@
 
 按执行顺序排列，首项为当前优先动作。
 
-1. **系统弹出感知**
-   - E3 实测：任务栏“安全删除硬件”会列出本盘并把它移除，但驱动收不到
-     `START STOP UNIT` 或 `PREVENT/ALLOW`；shell 弹出走 PnP 移除，miniport 看不到。
-   - 感知路径：KMDF 对每个磁盘保持一个长期有效的 target device change 通知，
-     收到 `GUID_TARGET_DEVICE_REMOVE_COMPLETE` 时发出 `TargetEjected`；应用侧
-     周期性检查已挂载 target 的磁盘设备是否消失，作为兜底。
-   - 仍保留 `SCSIOP_START_STOP_UNIT`（LoEj=1）和 `PREVENT/ALLOW` 的处理，供会发
-     这些命令的工具使用。
-2. **应用侧系统弹出后的状态转换**
-   - 收到 `TargetEjected` 或检测到设备消失：释放 media、按自身策略处理缓存、
-     UI 转未挂载；设备已不存在，不再调用 `AkRemoveDisk`。
-3. **端到端验证**
-   - 应用发起拔出：成功、被占用拒绝、等待超时三类结果。
-   - 任务栏弹出：应用自动回未挂载。
-   - 写 1 GB 后分别经立即拔出、等徽标消失拔出、任务栏弹出，重挂载后比对哈希。
+1. **系统弹出感知（已实现，事件驱动）**
+   - 已确认：`INQUIRY.RemovableMedia` 是前提。报可移动介质后，系统的弹出请求
+     （`IOCTL_STORAGE_EJECT_MEDIA`，资源管理器“弹出”走这条）由 classpnp 翻译成
+     `START STOP UNIT`（LoEj=1）；驱动在 `SCSIOP_START_STOP_UNIT` 完成应用投递的
+     事件槽。`EjectSupported` 同时置位，设备管理器和资源管理器的弹出入口才出现。
+   - 另外两条兜底：`HwUnitControl` 的 `ScsiUnitRemove` / `ScsiUnitSurpriseRemoval`
+     和 unit 级 PnP `StorRemoveDevice` / `StorSurpriseRemoval` / `StorStopDevice`
+     也完成同一个事件槽。
+   - 不做轮询，也不做 target device change 通知：事件走现有
+     `YUMEDISK_DISK_EVENT` 槽，AppKernel 的 `on_event` 派发后进 BackendRust 队列。
+2. **应用侧系统弹出后的状态转换（已实现）**
+   - `apply_disk_event` 收到 `TargetRemoved`：按 target 找到已挂载的 runtime，
+     调 `remove_managed_disk_with_media` 释放 AppKernel 的 target 和介质，再按介质
+     类型转回未挂载（内存盘恢复介质，文件盘重新探测容量）。不发 `AkRemoveDisk`
+     的第二条语义分支；释放失败时按后端丢失处理。
+3. **端到端验证（已完成三条主路径）**
+   - 系统侧 `IOCTL_STORAGE_EJECT_MEDIA`：设备消失，应用自动回未挂载。
+   - 资源管理器右键“弹出”：同上。
+   - 应用“拔出”按钮：设备消失，runtime 正确释放，随后可重新挂载（复用同一 target）。
+   - 待补：写 1 GB 后经各路径拔出，重挂载后比对哈希；“磁盘正在使用中”的拒绝路径
+     需要用带文件系统的卷重新验证（当前 64 MB raw 文件未格式化，无法构造文件占用）。
 4. **归档与文档**
    - 结果写入 `docs/progress/`，语义边界同步到
      `docs/protocols/driver-app/io-lifecycle.md`。
@@ -186,23 +193,29 @@
 
 **系统弹出**
 
-- E3 结论：shell 的“安全删除/弹出”走 PnP 移除，不发 SCSI 弹出命令，miniport 看不到。
-  KMDF 对每个磁盘保持长期 target device change 通知，收到
-  `GUID_TARGET_DEVICE_REMOVE_COMPLETE` 时发出 `TargetEjected`；应用侧同时用磁盘列表
-  变化兜底。
-- `SCSIOP_START_STOP_UNIT` LoEj=1（其它工具会直接发）：先等 `PendingWriteCount == 0`，
-  再把介质标记为不存在，对 `TEST UNIT READY` / `READ CAPACITY` 返回无介质，
-  并发出 `TargetEjected`。
-- `SCSIOP_PREVENT_ALLOW_MEDIUM_REMOVAL`：记录锁定状态；锁定时拒绝弹出。
-- unit 级 PnP：`StorRemoveDevice` / `StorSurpriseRemoval` / `StorStopDevice` 置 target
-  inactive，并带 reason 发出 `TargetEjected`；驱动卸载和会话关闭也会走到这里，
-  reason 要区分，应用不能一律按用户弹出处理。
+- 关键前提是 `INQUIRY.RemovableMedia = TRUE`：只有媒体可移动，classpnp 才会把系统的
+  eject 请求翻译成 `START STOP UNIT`（LoEj=1）；此前该位为 FALSE 时，弹出请求
+  （`CM_Request_Device_Eject` 或 `IOCTL_STORAGE_EJECT_MEDIA`）都不会落到 SCSI 命令上。
+  代价是系统按可移动盘语义对待该卷（资源管理器显示“可移动磁盘”）。
+- `STOR_DEVICE_CAPABILITIES_EX.EjectSupported = 1`：资源管理器和设备管理器的弹出入口
+  依赖它；不置位时 shell 会走 query-remove + remove，但实测在虚拟设备上停在
+  `CM_PROB_HELD_FOR_EJECT`，应用收不到任何通知。
+- 事件槽：驱动在下列位置完成 `YUMEDISK_DISK_EVENT`（`EventKind = TargetRemoved`）：
+  `SCSIOP_START_STOP_UNIT` 的 LoEj 位、`HwUnitControl` 的 `ScsiUnitRemove` /
+  `ScsiUnitSurpriseRemoval`、unit 级 PnP 的 `StorRemoveDevice` / `StorSurpriseRemoval` /
+  `StorStopDevice`。重复触发是安全的：槽被认领一次后即清空，AppKernel 会重新投递。
+- `ScsiUnitRemove` / `ScsiUnitSurpriseRemoval` 需要在
+  `ScsiQuerySupportedUnitControlTypes` 中声明，参数是 `PSTOR_ADDRESS`（BTL8）。
+- `SCSIOP_PREVENT_ALLOW_MEDIUM_REMOVAL` 仍只记录/放过，不做锁定拒绝。
 
 **应用侧**
 
-- 收到 `TargetEjected` 后不再调用 `AkRemoveDisk`（设备已被系统移除），直接进入
-  释放流程；释放前把 staging 记录提交进 media，并按现有策略处理客户端缓存。
-- 缓存仍为脏且刷远端失败时，保留诊断信息并提示用户，不能静默丢弃。
+- `apply_disk_event` 的 `TargetRemoved` 分支先向 AppKernel 释放 target 与介质
+  （`remove_managed_disk_with_media`），再按介质类型把 runtime 转回未挂载；释放不到
+  target 时按后端丢失处理。设备本身已由系统摘除，不需要再走
+  `CM_Request_Device_Eject`。
+- `eject_local_disk` 先把 runtime 置为未挂载再发起系统弹出，事件线程因此不会把同一次
+  拔出再处理一遍；如果事件线程已经先一步释放了 target，按拔出成功处理。
 - “缓存中”徽标的含义不变：只表示应用侧还有未完成的数据；内核 flush 只负责把
   Windows 侧脏块送到应用。
 
