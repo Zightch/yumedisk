@@ -76,7 +76,7 @@
    - `Removing` 或等价状态在读写入口统一检查；弹出排空期间拒绝新请求。
    - flush/弹出使用入队水位，而不是只看当前 `PendingWriteCount`。
    - `MODE SELECT(10)` 按 10 字节参数头解析。
-   - 删除单槽写路径、`AkProtocolPreparePostWriteSlot`、只写不读字段、无调用方函数、重复头文件声明。
+   - 删除单槽写路径（`POST_WRITE_SLOT` / `SUBMIT_SLOT` 的写分支）、`AkProtocolPreparePostWriteSlot`、`windows/shared/yumedisk_proto.h` 中对应的命令号与 `YUMEDISK_SUBMIT_SLOT` 结构、只写不读字段、无调用方函数、重复头文件声明。
    - 完成判据：两个 `.sln` Release x64 构建通过；`go`/Rust 侧不因头文件变化产生编译错误。
 
    **W3B 探针改写**（`windows/Layer2SlotProbe`、`windows/Layer3AppKernelProbe`，与 W3 并行，文件不重叠）
@@ -196,7 +196,7 @@ flowchart TD
 | --- | --- | --- |
 | W1 | `windows/BackendRust/src`；`windows/tauri-client/src-tauri/src/backend/network_media.rs`、`backend/disk_service/activity.rs`、`workflow/backend_runtime/mod.rs` | 其余 tauri 文件、`rust-cli` |
 | W2 | `windows/rust-cli/src/cli/host`、`src/cli/shell` | `rust-cli/src/network` |
-| W3 | `windows/YumeDiskSCSI`、`windows/AppKernel` | `windows/shared`、两个探针、其它 Windows 项目 |
+| W3 | `windows/YumeDiskSCSI`、`windows/AppKernel`、`windows/shared`（只删除单槽写命令与相关结构） | 两个探针、其它 Windows 项目 |
 | W3B | `windows/Layer2SlotProbe`、`windows/Layer3AppKernelProbe` | 驱动、AppKernel、`windows/shared` |
 | W4 | `cache/src`、`cache/cache-SDK文档.md` | `docs/projects/cache` |
 | W5 | `server/internal/gateway`、`server/internal/storer`、`server/internal/config` | `server/internal/sessionio` |
