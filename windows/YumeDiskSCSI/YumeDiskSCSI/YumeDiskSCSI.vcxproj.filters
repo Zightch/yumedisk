@@ -122,9 +122,6 @@
     <ClCompile Include="queue\lifecycle\lifecycle.c">
       <Filter>Source Files\Queue\Lifecycle</Filter>
     </ClCompile>
-    <ClCompile Include="queue\debug\debug.c">
-      <Filter>Source Files\Queue\Debug</Filter>
-    </ClCompile>
     <ClCompile Include="control\control.c">
       <Filter>Source Files\Control</Filter>
     </ClCompile>
@@ -174,9 +171,6 @@
     </ClInclude>
     <ClInclude Include="queue\lifecycle\lifecycle.h">
       <Filter>Header Files\Queue\Lifecycle</Filter>
-    </ClInclude>
-    <ClInclude Include="queue\debug\debug.h">
-      <Filter>Header Files\Queue\Debug</Filter>
     </ClInclude>
     <ClInclude Include="control\control.h">
       <Filter>Header Files\Control</Filter>

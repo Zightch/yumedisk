@@ -2,6 +2,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -38,6 +39,7 @@ use super::InvalidationDispatch;
 use super::MediaPath;
 use super::NetworkCacheDefaults;
 use super::NetworkMedia;
+use super::NetworkMediaInner;
 use super::default_cache_config;
 use super::map_network_error_to_backend_error;
 
@@ -371,16 +373,20 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
     )
     .expect("cache should build");
     let media = NetworkMedia {
-        remote_disk_id: "A1b2C3d4E5f6G7h8".to_string(),
-        disk_size_bytes: 100,
-        read_only: false,
-        cache_enabled: true,
-        invalidation,
-        _diagnostic_registrations: Default::default(),
-        path: Some(MediaPath::CachedRw {
-            session,
-            cache,
-            temp_dir,
+        inner: Arc::new(NetworkMediaInner {
+            remote_disk_id: "A1b2C3d4E5f6G7h8".to_string(),
+            disk_size_bytes: 100,
+            read_only: false,
+            cache_enabled: true,
+            invalidation,
+            discard_pending: AtomicBool::new(false),
+            adopted: super::AdoptedQueue::new(),
+            _diagnostic_registrations: Default::default(),
+            path: Some(MediaPath::CachedRw {
+                session,
+                cache,
+                temp_dir,
+            }),
         }),
     };
 

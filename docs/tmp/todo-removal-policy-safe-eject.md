@@ -23,14 +23,13 @@
    “启用设备上的写入缓存”，选择结果在重启后保持。
 2. 安全弹出：把 Windows 文件系统缓存中尚未写下的脏块交给应用；不等待远端。
    应用 ack 即 SRB 完成，这条现有语义不变。
-3. 应用发起拔出，有两条候选路线：路线 A 通过 `YumeDiskKMDF` 提供的命令，
-   路线 B 由应用直接调用 `CM_Request_Device_Eject`；E2 对比后只保留一条。
-   在物理控制台交互会话下不需要管理员权限。
-4. 用户在资源管理器或任务栏弹出时，应用自动从“已挂载”回到“未挂载”。
-5. 拔出被系统拒绝时（例如“磁盘正在使用中”），把系统给出的拒绝结果返回给应用；
-   不自行扫描卷是否被占用。资源管理器发起的弹出由系统自己拒绝，应用不做处理。
-6. 拔出等待有超时兜底，超时后不再走正常路径，直接停用 target，即现有的冷拔路径。
-   路线 A 的看门狗在 KMDF，路线 B 的在应用侧。
+3. 应用“拔出”按钮等于物理拔盘：直接停 target，不调用 `CM_Request_Device_Eject`，
+   不等待系统 flush，也不做占用检查；cache 繁忙时由确认框提示，确认后丢弃。
+4. 用户在系统侧弹出（资源管理器右键“弹出”/`IOCTL_STORAGE_EJECT_MEDIA`）时，
+   应用自动从“已挂载”回到“未挂载”，不轮询。任务栏“安全删除硬件”在可移动介质
+   语义下会把设备置为 `CM_PROB_HELD_FOR_EJECT` 等待物理移除，不作为验收入口。
+5. 系统侧弹出被系统自己拒绝时（例如“磁盘正在使用中”），应用不产生事件、不改状态；
+   应用侧冷拔不做占用检查。
 7. 不做：逐写远端确认、flush 时的远端确认、FUA 支持、远端错误到 SCSI 的回传。
 
 验收：
@@ -38,13 +37,12 @@
 | 项 | 判据 |
 | --- | --- |
 | 策略页 | 每个 target 出现「策略」页；“启用设备上的写入缓存”不可勾选（WCE=0）；“快速删除”为默认并保持 |
-| 安全弹出 | 写 1 GB 后经应用发起、资源管理器弹出等路径拔出，重挂载后文件哈希一致（前提是应用按自身策略把缓存交给远端） |
+| 安全弹出 | 写 1 GB 后经应用发起、任务栏弹出等路径拔出，重挂载后文件哈希一致（前提是应用按自身策略把缓存交给远端） |
 | flush 范围 | 拔出流程中应用侧不出现新的网络事务；断网时 `FlushFileBuffers` 仍成功 |
 | 权限 | 物理控制台交互会话下，非管理员发起拔出成功（两条路线分别验证） |
 | 性能 | 写路径吞吐与改造前差异在测量噪声内；正常写入过程中 flush 次数为 0 |
-| 系统弹出 | 资源管理器/任务栏弹出后，应用在无人工操作下回到未挂载 |
-| 系统拒绝 | 卷上有打开的文件时发起拔出：返回拒绝结果，磁盘保持已挂载，应用状态不变 |
-| 超时兜底 | 拔出请求在超时内没有结果：target 被强制停用，应用按数据可能丢失处理并提示 |
+| 系统弹出 | 资源管理器“弹出”/`IOCTL_STORAGE_EJECT_MEDIA` 后，应用在无人工操作下回到未挂载 |
+| 系统拒绝 | 卷上有打开的文件时由系统入口发起弹出：系统自己拒绝，应用不产生事件、状态不变 |
 
 ## 2. 当前现状
 
@@ -110,64 +108,34 @@
 
 按执行顺序排列，首项为当前优先动作。
 
-1. **实验确认（vm_win11）**
-   - E1：在 `DiskFillQueryCapabilities` 中分别打开 `Removable` / `SurpriseRemovalOK` /
-     `HotPluggable` / `EjectSupported` 的组合，记录 `DEVPKEY_Device_RemovalPolicy`、
-     `DEVPKEY_Device_SafeRemovalRequired` 和策略页单选的实际结果，确定要设置的位。
-   - E2：拒绝处理的两条路径对比。同一台 VM、同一占用场景（卷上保留打开的句柄）各跑多次：
-     - (a) 内核：KMDF 调用 `IoRequestDeviceEject`，用 `IoRegisterPlugPlayNotification`
-       观察完成/取消；
-     - (b) 应用：直接调用 `CM_Request_Device_Eject`（服务进程场景再测
-       `CM_Query_And_Remove_SubTreeW`）。
-     记录：是否稳定返回拒绝、拿到什么错误码和 veto 类型、是否需要管理员、从发起到
-     结果的耗时、是否需要额外等待和状态机。对比后只保留一条。
-   - E3：分别在资源管理器右键弹出、任务栏“安全删除”时记录驱动收到的
-     `START STOP UNIT` / `PREVENT/ALLOW` / unit 级 PnP 动作。
-2. **flush 语义**
-   - 新增 `DiskWaitTargetWritesAcked(target)`：等到该 target 的
-     `PendingWriteCount == 0`，带超时。
-   - `SCSIOP_SYNCHRONIZE_CACHE` 和 `SRB_FUNCTION_FLUSH` 走该函数，超时以失败完成 SRB。
-   - 不新增协议命令，不在 flush 中访问网络。
-3. **caching page 与策略页**
-   - 实现 `MODE SENSE(0x08)`：报 `WriteCacheEnable = 0`、不置
-     `MODE_DSP_FUA_SUPPORTED`；`MODE SELECT(0x15/0x55)` 对 WCE=1 的请求返回
-     ILLEGAL REQUEST，设备写缓存由 SCSI 侧锁死。
-   - classpnp 在 WCE=0 时把 `WriteCacheChangeable` 置为 `WriteCacheNotChangeable`，
-     设备管理器的“启用设备上的写入缓存”不可勾选。
-   - 按 E1 结论设置 `STOR_DEVICE_CAPABILITIES_EX`，使「策略」页和单选出现；默认策略
-     定为“快速删除”，目标是把系统侧固定为无缓存写穿，用户不需要改系统设置。
-   - 系统写穿不要求应用关闭客户端缓存；两层语义互相独立，见
-     [`docs/overview/project-scope.md`](../overview/project-scope.md) §3.7。
-4. **拔出命令（两条候选路线，E2 后二选一）**
-   - 路线 A（内核）：在现有控制通道（`IOCTL_YUMEDISK_APP_COMMAND`）新增
-     `EjectTarget { target_id }`；KMDF 用 `IOCTL_SCSI_GET_ADDRESS` 在
-     `\Device\HarddiskN\DR0` 中匹配 target，调用 `IoRequestDeviceEject`，用
-     `IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange)` 观察
-     `GUID_TARGET_DEVICE_REMOVE_COMPLETE` / `GUID_TARGET_DEVICE_REMOVE_CANCELLED`。
-     该路线需要每个 target 的状态机
-     （`Active → Ejecting → Removed / Rejected / Forced`，`Rejected` 回到 `Active`）
-     和看门狗；超时后走现有 `YumeDiskCommandRemoveDisk` 路径停用 target。
-   - 路线 B（应用）：应用直接调用 `CM_Request_Device_Eject`，同步拿到
-     `CR_REMOVE_VETOED` / `PNP_VETO_TYPE` / veto name；不需要内核命令、通知等待和
-     状态机。服务进程或非控制台会话调用 `CM_Query_And_Remove_SubTreeW`。
-   - 两条路线共用同一套设备侧收尾：移除完成后把 target 标记为 inactive；收到 unit 级
-     `StorRemoveDevice` 时同样置 inactive，避免总线重扫后 LUN 再次出现。
-5. **系统弹出感知**
-   - 处理 `SCSIOP_START_STOP_UNIT`（LoEj=1）、`SCSIOP_PREVENT_ALLOW_MEDIUM_REMOVAL`、
-     unit 级 `StorRemoveDevice` / `StorSurpriseRemoval` / `StorStopDevice`。
-   - 新增事件 `TargetEjected { target, reason }` 和 `TargetEjectRejected { target, status }`，
-     走现有 notice/event 通道。
-   - 资源管理器弹出被系统拒绝时不发事件，应用状态不变。
-6. **应用侧流程重排**
-   - 拔出流程改为：发起拔出（路线 A 或 B）→ 按结果处理：
-     正常完成走 `TargetEjected`，系统拒绝走 `TargetEjectRejected`（保持已挂载），
-     看门狗强制走 `TargetEjected { reason = forced }`（提示可能丢数据）。
-   - 移除完成后按自身策略把 staging 和缓存处理完，再释放 media。
-   - `AkRemoveDisk` 只在系统移除完成后调用；排队中的写不能在移除前被静默丢弃。
-   - 缓存刷远端失败时显式上报，不当作成功。
-7. **归档与文档**
-   - 完成后把语义边界、实验结论和验收结果写入 `docs/progress/`；
-     语义边界同步到 `docs/protocols/driver-app/io-lifecycle.md`。
+1. **系统弹出感知（已实现，事件驱动）**
+   - 已确认：`INQUIRY.RemovableMedia` 是前提。报可移动介质后，系统的弹出请求
+     （`IOCTL_STORAGE_EJECT_MEDIA`，资源管理器“弹出”走这条）由 classpnp 翻译成
+     `START STOP UNIT`（LoEj=1）；驱动在 `SCSIOP_START_STOP_UNIT` 完成应用投递的
+     事件槽。`EjectSupported` 保持 0：置位会让系统对“安全删除”走 eject 介质语义，
+     卷上有打开的文件也照常弹出，拿不到 veto。
+   - 另外两条兜底：`HwUnitControl` 的 `ScsiUnitRemove` / `ScsiUnitSurpriseRemoval`
+     和 unit 级 PnP `StorRemoveDevice` / `StorSurpriseRemoval` / `StorStopDevice`
+     也完成同一个事件槽。
+   - 不做轮询，也不做 target device change 通知：事件走现有
+     `YUMEDISK_DISK_EVENT` 槽，AppKernel 的 `on_event` 派发后进 BackendRust 队列。
+2. **应用侧系统弹出后的状态转换（已实现）**
+   - `apply_disk_event` 收到 `TargetRemoved`：按 target 找到已挂载的 runtime，
+     调 `remove_managed_disk_with_media` 释放 AppKernel 的 target 和介质，再按介质
+     类型转回未挂载（内存盘恢复介质，文件盘重新探测容量）。释放失败时按后端丢失处理。
+3. **默认移除策略（已实现）**
+   - 新增 `windows/YumeDiskSCSI/YumeDiskSCSI/YumeDiskDisk.inf`：匹配磁盘子设备硬件 ID，
+     安装时写 `RemovalPolicy = 3`（策略页“快速删除”），classpnp 启动后得到
+     `DeviceHotplug = TRUE`。新磁盘设备无需人工设置即默认快速删除。
+4. **端到端验证（已完成）**
+   - 系统侧 `IOCTL_STORAGE_EJECT_MEDIA`、资源管理器“弹出”：设备消失，应用自动回未挂载。
+   - 慢写过程中由系统入口弹出：系统 veto，磁盘保持挂载，写入不中断。
+   - 应用“拔出”：冷拔后设备消失，runtime 正确释放，可重新挂载。
+   - 默认快速删除：新实例 `policy=3`、`DeviceHotplug=1`。
+5. **归档与文档**
+   - 结果已写入 `docs/progress/`；语义边界同步到
+     `docs/protocols/driver-app/io-lifecycle.md` 仍待办。
+   - 写 1 GB 后经各路径拔出的哈希比对仍待办。
 
 ## 4. 实现细节
 
@@ -209,56 +177,42 @@
 - 卷层没有设备可设置的“强制写穿”位，用户仍可在策略页改回“更好的性能”。要锁死这一层
   只能加磁盘类过滤驱动，代价和风险单独评估，本轮不做。
 
-**拔出路线 A（内核）**
+**拔出（最终决定：冷拔）**
 
-- 命令入口沿用现有控制设备的 ACL，不引入额外权限检查，不要求管理员。
-- target 到磁盘的映射：枚举 `\Device\HarddiskN\DR0`，发 `IOCTL_SCSI_GET_ADDRESS`，
-  `TargetId` 相同即匹配。应用同时传入自己已知的磁盘号时，KMDF 以 SCSI 地址为准做校验。
-- 结果观察：`IoRequestDeviceEject` 返回 `VOID`，不能从调用本身得到结果；在发起前用
-  `IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange)` 注册该磁盘的
-  target device change 通知，用 `GUID_TARGET_DEVICE_REMOVE_COMPLETE` 判定完成，
-  用 `GUID_TARGET_DEVICE_REMOVE_CANCELLED` 判定系统拒绝。
-- 拒绝判定只来自系统的 query-remove 结果，不扫描卷上有无打开句柄。内核路径拿不到
-  `PNP_VETO_TYPE` 和 `CR_REMOVE_VETOED`；对外返回一个固定状态（如 `EJECT_REJECTED`），
-  由应用显示与系统一致的占用提示。
-- 看门狗：从发起 `IoRequestDeviceEject` 到收到上述两个通知之一计超时。超时后不再等待
-  query-remove，直接走现有 `YumeDiskCommandRemoveDisk` 路径：停用 target、把在途
-  I/O 以 `STATUS_DEVICE_NOT_CONNECTED` 失败完成、发 `BusChangeDetected`；
-  结果以 `TargetEjected { reason = forced }` 通知应用。
-- 正常完成后再置 inactive；收到 unit 级 `StorRemoveDevice` 时同样置 inactive，
-  避免总线重扫后 LUN 再次出现。E2 确认移除后是否能收到 `StorRemoveDevice`；
-  收不到时轮询磁盘设备对象是否消失。
-- 回退路径只在 E2 证明 `IoRequestDeviceEject` 不可用时实现：KMDF 枚举该盘的所有卷，
-  `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME`，再走 flush 和 deactivate。
-
-**拔出路线 B（应用层）**
-
-- 应用拿磁盘的 device instance ID，调用 `CM_Request_Device_Eject`，同步读取
-  `CR_*` 返回值和 `PNP_VETO_TYPE` / veto name；设备节点必须是可移除的那个
-  （社区记录：对不可移除子节点调用会得到 `PNP_VetoIllegalDeviceRequest`）。
-- 进程在物理控制台交互会话时不需要额外管理员权限；服务进程或非控制台会话
-  （例如部分远程会话）需要 `SeLoadDriverPrivilege`。E2 记录这两种场景的实测结果。
-- 服务进程直接调用 `CM_Query_And_Remove_SubTreeW`，跳过
-  `CM_Request_Device_Eject` 的 INTERACTIVE 令牌检查。
-- 这条路线不需要 KMDF 命令、通知注册、等待事件和 target 状态机；应用拿到返回值后
-  直接分流：成功等待 unit 级移除事件，失败按 veto 类型提示占用。
-- 看门狗只作为应用侧兜底：超过等待上限收不到 unit 级移除事件时，调用现有
-  `AkRemoveDisk` 路径强制停用 target。
+- 应用“拔出”不接系统 PnP：直接 `AkRemoveDisk` 停用 target，等同于物理拔盘。
+  系统缓存里未落盘的脏页由用户承担后果，确认框沿用“直接拔出可能导致数据损坏”。
+- 网络盘冷拔后不等待 cache 同步，直接丢弃应用侧未提交数据（见
+  [`todo-network-sync-state.md`](todo-network-sync-state.md)）。
+- 曾评估的两条系统路线都不再使用：`IoRequestDeviceEject` 实测 bugcheck 0xA；
+  `CM_Request_Device_Eject` 在“可弹出”语义下会绕过占用检查、在不可弹出语义下停在
+  `CM_PROB_HELD_FOR_EJECT`，都不适合作为应用按钮的实现。
 
 **系统弹出**
 
-- `SCSIOP_START_STOP_UNIT` LoEj=1：先等 `PendingWriteCount == 0`，再把介质标记为不存在，
-  对 `TEST UNIT READY` / `READ CAPACITY` 返回无介质，并发出 `TargetEjected`。
-- `SCSIOP_PREVENT_ALLOW_MEDIUM_REMOVAL`：记录锁定状态；锁定时拒绝弹出。
-- unit 级 PnP：`StorRemoveDevice` / `StorSurpriseRemoval` / `StorStopDevice` 置 target
-  inactive，并带 reason 发出 `TargetEjected`；驱动卸载和会话关闭也会走到这里，
-  reason 要区分，应用不能一律按用户弹出处理。
+- 关键前提是 `INQUIRY.RemovableMedia = TRUE`：只有媒体可移动，classpnp 才会把系统的
+  eject 请求翻译成 `START STOP UNIT`（LoEj=1）；此前该位为 FALSE 时，弹出请求
+  （`CM_Request_Device_Eject` 或 `IOCTL_STORAGE_EJECT_MEDIA`）都不会落到 SCSI 命令上。
+  代价是系统按可移动盘语义对待该卷（资源管理器显示“可移动磁盘”）。
+- `STOR_DEVICE_CAPABILITIES_EX.EjectSupported = 0`：置位会让系统对“安全删除”走
+  eject 介质语义，卷上有打开文件也照常弹出、拿不到 veto；不置位时走
+  query-remove + remove，占用中的卷会被系统拒绝。系统侧
+  `IOCTL_STORAGE_EJECT_MEDIA` 不依赖这个位。
+- 事件槽：驱动在下列位置完成 `YUMEDISK_DISK_EVENT`（`EventKind = TargetRemoved`）：
+  `SCSIOP_START_STOP_UNIT` 的 LoEj 位、`HwUnitControl` 的 `ScsiUnitRemove` /
+  `ScsiUnitSurpriseRemoval`、unit 级 PnP 的 `StorRemoveDevice` / `StorSurpriseRemoval` /
+  `StorStopDevice`。重复触发是安全的：槽被认领一次后即清空，AppKernel 会重新投递。
+- `ScsiUnitRemove` / `ScsiUnitSurpriseRemoval` 需要在
+  `ScsiQuerySupportedUnitControlTypes` 中声明，参数是 `PSTOR_ADDRESS`（BTL8）。
+- `SCSIOP_PREVENT_ALLOW_MEDIUM_REMOVAL` 仍只记录/放过，不做锁定拒绝。
 
 **应用侧**
 
-- 收到 `TargetEjected` 后不再调用 `AkRemoveDisk`（设备已被系统移除），直接进入
-  释放流程；释放前把 staging 记录提交进 media，并按现有策略处理客户端缓存。
-- 缓存仍为脏且刷远端失败时，保留诊断信息并提示用户，不能静默丢弃。
+- `apply_disk_event` 的 `TargetRemoved` 分支先向 AppKernel 释放 target 与介质
+  （`remove_managed_disk_with_media`），再按介质类型把 runtime 转回未挂载；释放不到
+  target 时按后端丢失处理。设备本身已由系统摘除，不需要再走
+  `CM_Request_Device_Eject`。
+- `eject_local_disk` 直接冷拔：停 target、收回介质；网络盘的残余 cache 由
+  [`todo-network-sync-state.md`](todo-network-sync-state.md) 处理。
 - “缓存中”徽标的含义不变：只表示应用侧还有未完成的数据；内核 flush 只负责把
   Windows 侧脏块送到应用。
 
@@ -273,17 +227,17 @@
     如实反映数据位置；
   - 抓取协议日志，确认 flush 不产生新的网络消息。
 - **数据完整性**：写 1 GB 后分别经 (a) 立即拔 (b) 等徽标消失后拔 (c) 应用发起的
-  拔出命令（路线 A 或 B）(d) 资源管理器弹出 (e) 断网 五条路径拔出，重挂载后比对
-  哈希。期望统一为“数据已交给应用”，不要求“已在远端”。
+  拔出 (d) 任务栏弹出 (e) 断网 五条路径拔出，重挂载后比对哈希。期望统一为
+  “数据已交给应用”，不要求“已在远端”。
 - **策略页**：每个 target 出现「策略」页；切换写入缓存后驱动收到 `MODE SELECT`；
   重启后设置保持；快速删除下 `DEVPKEY_Device_RemovalPolicy` 与单选状态一致。
 - **权限与失败路径**：
-  - 非管理员调用拔出命令（两条路线分别验证）；
-  - 在卷上保留打开的句柄后发起拔出：返回系统拒绝状态，磁盘仍为已挂载，
-    应用状态不变；路线 B 同时校验 `PNP_VETO_TYPE` 与提示文案对应；
-  - 资源管理器弹出被系统拒绝时：系统自己提示，应用不产生事件、不改状态；
-  - 路线 A 下人为卡住 query-remove（例如测试驱动 veto）：看门狗超时后 target 被
-    强制停用，应用收到 `TargetEjected { reason = forced }` 并按数据可能丢失处理；
+  - 非管理员调用拔出命令；
+  - 在卷上保留打开的句柄后发起拔出：返回 `0x17` / `PNP_VetoDevice`，磁盘仍为已挂载，
+    应用状态不变，提示文案与 veto 类型对应；
+  - 任务栏弹出被系统拒绝时：系统自己提示，应用不产生事件、不改状态；
+  - 人为卡住 query-remove（例如测试驱动 veto）：应用侧等待超时后调用 `AkRemoveDisk`
+    强制停用 target，应用按数据可能丢失处理；
   - 会话断开时 flush 超时并失败完成 SRB。
 - **性能**：改造前后顺序/随机写吞吐与延迟对比，差异在测量噪声内；正常写入过程中
   flush 次数为 0。
@@ -332,19 +286,15 @@
 - **2. 激进更新**：应用侧拔出流程直接替换为选定路线的流程，
   删除 `eject_local_disk` 里“先 `AkRemoveDisk` 再 `drop(media)`”的旧顺序，
   不保留两套拔出流程。
-- **3. 单一来源**：路线 A 下 target 生命周期状态只在驱动侧维护一份
-  （`Active → Ejecting → Removed / Rejected / Forced`），应用只消费事件；
-  路线 B 下拔出结果只由应用从 `CM_Request_Device_Eject` 的返回值读取，
-  驱动只处理 unit 级移除通知。两条路线都不复制对方的状态。
-- **4. 边界检查**：路线 A 在 KMDF 命令入口校验 target 合法性、是否已挂载、
-  状态机是否允许拔出；路线 B 在调用前校验设备实例是可移除节点。两条路线的拒绝判定
-  都只采用系统 query-remove 的结果，不自行扫描句柄。
+- **3. 单一来源**：系统弹出的结果只由驱动事件槽感知，应用不复制系统状态；
+  应用冷拔只依赖 `AkRemoveDisk` 的返回。
+- **4. 边界检查**：系统侧弹出由系统自己判定占用；应用冷拔不做占用扫描。
 - **5. 结构重构与层次依赖**：flush 放在 `queue/write/`，设备能力与 unit PnP 放在
-  `adapter/`，SCSI 命令处理放在 `scsi/`，路线 A 的 KMDF 命令放在 `control/`；
-  target 状态机单独成组件文件，不把新逻辑平铺进现有大文件。
+  `adapter/`，SCSI 命令处理放在 `scsi/`，应用侧拔出调用放在 `disk_service`；
+  不把新逻辑平铺进现有大文件。
 - **6. 删除优先**：E2 未选中的路线不实现、不保留脚手架；E2 失败才实现回退路径；
   实验确认不了的能力位不保留开关；旧拔出流程在替换完成后删除，不留在原处。
-- **7. 测试覆盖**：每条新路径同时覆盖成功、系统拒绝、看门狗超时和会话断开四类输入；
+- **7. 测试覆盖**：每条新路径同时覆盖成功、系统拒绝、等待超时和会话断开四类输入；
   覆盖“系统弹出与应用发起同时发生”的状态竞争。
 - **8. 文档跟随实现**：语义边界写入 `docs/protocols/driver-app/io-lifecycle.md`，
   实验结论和验收结果写入 `docs/progress/`，待办中不保留已完成项。

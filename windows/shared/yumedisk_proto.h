@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #define YUMEDISK_MAX_TARGETS 255u
 #define YUMEDISK_MIN_TARGET_ID 0u
@@ -43,13 +43,14 @@ typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandWriteAckBatch = 23,
     YumeDiskCommandSubmitSlot = 24,
     YumeDiskCommandCancelSlot = 25,
-    YumeDiskCommandQueryDebugState = 26,
     YumeDiskCommandPostEventSlot = 27,
     YumeDiskCommandSubmitEventSlot = 28,
     YumeDiskCommandAttachControl = 30,
     YumeDiskCommandDetachControl = 31,
     YumeDiskCommandReadBatch = 32,
-    YumeDiskCommandWriteBatch = 33
+    YumeDiskCommandWriteBatch = 33,
+    /* 应用 → 驱动：staging 接管完成（或失败）。弹出 SRB 在等这条命令。 */
+    YumeDiskCommandAdoptStagingAck = 34
 } YUMEDISK_COMMAND;
 
 typedef enum _YUMEDISK_SLOT_TYPE {
@@ -376,7 +377,13 @@ typedef struct _YUMEDISK_WRITE_ACK_BATCH_RESULT {
     (YUMEDISK_WRITE_ACK_BATCH_RESULT_BASE_SIZE + ((_failureCount) * sizeof(YUMEDISK_WRITE_ACK_FAILURE)))
 
 typedef enum _YUMEDISK_DISK_EVENT_KIND {
-    YumeDiskDiskEventReserved0 = 0
+    YumeDiskDiskEventReserved0 = 0,
+    /* 系统侧把该 target 的磁盘设备移除了（任务栏“安全删除硬件”等）。 */
+    YumeDiskDiskEventTargetRemoved = 1,
+    /* 系统弹出（START STOP UNIT, LoEj=1）已把该 target 的在途写排空：
+       应用要把 staging 里“已 ack、未提交”的记录接管到媒体独立缓冲，
+       然后回 YumeDiskCommandAdoptStagingAck；驱动收到 ack 才完成弹出 SRB。 */
+    YumeDiskDiskEventAdoptRequest = 2
 } YUMEDISK_DISK_EVENT_KIND;
 
 typedef struct _YUMEDISK_DISK_EVENT {
@@ -385,6 +392,20 @@ typedef struct _YUMEDISK_DISK_EVENT {
     LONG Status;
     UINT32 Reserved0;
 } YUMEDISK_DISK_EVENT, *PYUMEDISK_DISK_EVENT;
+
+/* YumeDiskCommandAdoptStagingAck payload (application -> driver).
+   TargetId travels in the message header. Status is 0 when the application
+   moved every staged record into its own buffer; any other value means the
+   adoption failed and the pending eject SRB must fail so the device stays.
+   AdoptedCount / RemainingCount are diagnostics only. */
+typedef struct _YUMEDISK_ADOPT_STAGING_ACK {
+    LONG Status;
+    UINT32 AdoptedCount;
+    UINT32 RemainingCount;
+    UINT32 Reserved;
+} YUMEDISK_ADOPT_STAGING_ACK, *PYUMEDISK_ADOPT_STAGING_ACK;
+
+#define YUMEDISK_ADOPT_STAGING_ACK_SIZE sizeof(YUMEDISK_ADOPT_STAGING_ACK)
 
 /* Direct KMDF <-> miniport control endpoint.
    Every slot command travels through the SCSI miniport IOCTL by default, and
@@ -453,61 +474,3 @@ typedef struct _YUMEDISK_CONTROL_ENDPOINT {
     UINT64 DetachRoutine;
 } YUMEDISK_CONTROL_ENDPOINT, *PYUMEDISK_CONTROL_ENDPOINT;
 
-/* Fixed per-read cost breakdown of the data path. All fields are QPC tick
-   accumulators; divide by the matching sample count for a mean. YumeDiskKMDF
-   fills the first four, YumeDiskSCSI fills the last four.
-
-   SubmitQueueTicks and IrpPrepTicks belonged to the work item and IRP that used
-   to carry a slot command, and stay zero now that slots go through the direct
-   control endpoint; CallDriverTicks is the SubmitRoutine round trip instead of
-   IoCallDriver. */
-typedef struct _YUMEDISK_PATH_PROBE {
-    UINT64 Samples;            /* Slot submissions counted into the accumulators */
-    UINT64 SubmitQueueTicks;   /* Queue stamp until the work item runs (unused) */
-    UINT64 IrpPrepTicks;       /* IoAllocateIrp until the stack is filled in (unused) */
-    UINT64 CallDriverTicks;    /* SubmitRoutine round trip */
-    UINT64 CompletionTicks;    /* Completion routine until the app request completes */
-    UINT64 AckApplyTicks;      /* Miniport settles the previous read of a merged command */
-    UINT64 AckApplySamples;
-    UINT64 PairTicks;          /* Miniport registers a read slot, including any pairing it drains */
-    UINT64 PairSamples;
-} YUMEDISK_PATH_PROBE, *PYUMEDISK_PATH_PROBE;
-
-typedef struct _YUMEDISK_DEBUG_STATE {
-    UINT64 ActiveSessionId;
-    UINT64 ProgressCounter;
-    UINT64 ReadRequestsQueued;
-    UINT64 ReadSlotsIssued;
-    UINT64 ReadAcksApplied;
-    UINT64 ReadRequestsCompleted;
-    UINT64 ReadRequestsFailed;
-    UINT64 WriteRequestsQueued;
-    UINT64 WriteFragmentsIssued;
-    UINT64 WriteAcksApplied;
-    UINT64 WriteRequestsCompleted;
-    UINT64 WriteRequestsFailed;
-    /* Settles refused by the miniport ownership guard: ReadCompletionsRejected
-       and WriteCompletionsRejected count requests that no longer carried their
-       signature, ReadDuplicated and WriteDuplicated count requests whose
-       Completed flag was already set. All four are zero on a healthy path. */
-    UINT64 ReadCompletionsRejected;
-    UINT64 ReadDuplicated;
-    UINT64 WriteCompletionsRejected;
-    UINT64 WriteDuplicated;
-    /* Where a queued read got its slot. A slot registered while a read is
-       already waiting is paired inside the register call (merged READ_ACK_SLOT
-       or plain POST_READ_SLOT); a slot already posted when the read SRB arrives
-       is paired from DiskQueueReadSrb. ReadPairsAtRegister + ReadPairsAtSrb is
-       ReadSlotsIssued. */
-    UINT64 ReadPairsAtRegister;
-    UINT64 ReadPairsAtSrb;
-    UINT32 PostedReadSlots;
-    UINT32 PendingReads;
-    UINT32 PendingReadsIssued;
-    UINT32 PostedWriteSlots;
-    UINT32 PendingWrites;
-    UINT32 PendingWriteFragmentsIssued;
-    UINT32 PendingWriteFragmentsAcked;
-    UINT32 Reserved;
-    YUMEDISK_PATH_PROBE PathProbe;
-} YUMEDISK_DEBUG_STATE, *PYUMEDISK_DEBUG_STATE;

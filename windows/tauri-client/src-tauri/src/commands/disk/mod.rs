@@ -74,6 +74,14 @@ pub fn eject_disk(
 }
 
 #[tauri::command]
+pub fn stop_disk_sync(
+    state: State<'_, ClientState>,
+    request: StopDiskSyncRequestDto,
+) -> Result<(), ApiError> {
+    runtime::stop_disk_sync(&state, request)
+}
+
+#[tauri::command]
 pub fn delete_disk(
     state: State<'_, ClientState>,
     request: DeleteDiskRequestDto,

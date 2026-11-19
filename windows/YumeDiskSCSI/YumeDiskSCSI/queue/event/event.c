@@ -2,7 +2,7 @@
 
 #include "..\\slot\\slot.h"
 
-VOID
+BOOLEAN
 DiskCompletePendingEventSlot(
     _In_ PVOID DeviceExtension,
     _In_ ULONG TargetId,
@@ -18,7 +18,7 @@ DiskCompletePendingEventSlot(
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     if (TargetId >= extension->MaxTargets) {
-        return;
+        return FALSE;
     }
 
     disk = &extension->Disk[TargetId];
@@ -42,7 +42,7 @@ DiskCompletePendingEventSlot(
     KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
 
     if (!claimed) {
-        return;
+        return FALSE;
     }
 
     DiskCompleteEventSlot(
@@ -51,6 +51,40 @@ DiskCompletePendingEventSlot(
         &pending,
         Status,
         EventRecord);
+    return TRUE;
+}
+
+/* 交付一条事件；没有挂起的 slot 时先记在 disk 上（只保留最新一条），
+   等应用下一次 SubmitEventSlot 时立即交付。AdoptRequest 不能丢，
+   否则弹出 SRB 会一直等到 3 秒超时。 */
+VOID
+DiskDeliverEventOrLatch(
+    _In_ PVOID DeviceExtension,
+    _In_ ULONG TargetId,
+    _In_ ULONG EventKind,
+    _In_ LONG EventStatus
+)
+{
+    PDEVICE_CONTEXT extension;
+    YUMEDISK_DISK_EVENT eventRecord;
+    KIRQL oldIrql;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    if (TargetId >= extension->MaxTargets) {
+        return;
+    }
+
+    RtlZeroMemory(&eventRecord, sizeof(eventRecord));
+    eventRecord.EventKind = EventKind;
+    eventRecord.Status = EventStatus;
+    if (DiskCompletePendingEventSlot(DeviceExtension, TargetId, STATUS_SUCCESS, &eventRecord)) {
+        return;
+    }
+
+    KeAcquireSpinLock(&extension->Disk[TargetId].EventSlot.Lock, &oldIrql);
+    extension->Disk[TargetId].PendingEventKind = (LONG)EventKind;
+    extension->Disk[TargetId].PendingEventStatus = EventStatus;
+    KeReleaseSpinLock(&extension->Disk[TargetId].EventSlot.Lock, oldIrql);
 }
 
 NTSTATUS
@@ -105,6 +139,32 @@ DiskHandleSubmitEventSlotIoctl(
         disk->EventSlot.Flags = slotDescriptor->Flags;
     }
     KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
+
+    if (status == STATUS_PENDING) {
+        LONG latchedKind;
+        LONG latchedStatus;
+
+        KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
+        latchedKind = disk->PendingEventKind;
+        latchedStatus = disk->PendingEventStatus;
+        if (latchedKind != 0) {
+            disk->PendingEventKind = 0;
+        }
+        KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
+
+        if (latchedKind != 0) {
+            YUMEDISK_DISK_EVENT eventRecord;
+
+            RtlZeroMemory(&eventRecord, sizeof(eventRecord));
+            eventRecord.EventKind = (UINT32)latchedKind;
+            eventRecord.Status = latchedStatus;
+            (VOID)DiskCompletePendingEventSlot(
+                DeviceExtension,
+                slotDescriptor->TargetId,
+                STATUS_SUCCESS,
+                &eventRecord);
+        }
+    }
 
     return status;
 }

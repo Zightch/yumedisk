@@ -1,5 +1,8 @@
-#include "adapter.h"
+﻿#include "adapter.h"
 #include <ntddstor.h>
+
+#include "..\queue\event\event.h"
+#include "..\queue\lifecycle\lifecycle.h"
 
 #pragma warning(disable: 4100)
 #pragma warning(disable: 4189)
@@ -14,6 +17,7 @@ DiskFreeAdapterResources(
     ULONG index;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
+    DiskShutdownFlushWorker(extension);
     DiskCompleteAllPending(DeviceExtension, STATUS_DEVICE_DOES_NOT_EXIST);
     DiskFreeQueuedState(DeviceExtension);
 
@@ -59,60 +63,78 @@ DiskExtractTargetId(
 }
 
 static
-BOOLEAN
+VOID
 DiskFillQueryCapabilities(
-    _Inout_ PSCSI_PNP_REQUEST_BLOCK PnpSrb
+    _In_ PDEVICE_CONTEXT Extension,
+    _In_opt_ PVOID DataBuffer,
+    _In_ ULONG DataTransferLength,
+    _Out_ UCHAR* SrbStatus
 )
 {
-    if (PnpSrb->DataBuffer == NULL ||
-        PnpSrb->DataTransferLength < sizeof(STOR_DEVICE_CAPABILITIES)) {
-        PnpSrb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        return FALSE;
+    UNREFERENCED_PARAMETER(Extension);
+
+    *SrbStatus = SRB_STATUS_SUCCESS;
+    if (DataBuffer == NULL ||
+        DataTransferLength < sizeof(STOR_DEVICE_CAPABILITIES)) {
+        *SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        return;
     }
 
-    if (PnpSrb->DataTransferLength >= sizeof(STOR_DEVICE_CAPABILITIES_EX)) {
+    /* 产品固定能力：Removable 让 PnP 把 removal policy 抬到有序移除，
+       SafeRemovalRequired 随之为 True，任务栏出现“安全删除硬件”入口。
+       不打开 INQUIRY.RemovableMedia，避免软盘语义。 */
+    if (DataTransferLength >= sizeof(STOR_DEVICE_CAPABILITIES_EX)) {
         PSTOR_DEVICE_CAPABILITIES_EX capabilitiesEx;
 
-        capabilitiesEx = (PSTOR_DEVICE_CAPABILITIES_EX)PnpSrb->DataBuffer;
+        capabilitiesEx = (PSTOR_DEVICE_CAPABILITIES_EX)DataBuffer;
         RtlZeroMemory(capabilitiesEx, sizeof(*capabilitiesEx));
         capabilitiesEx->Version = STOR_DEVICE_CAPABILITIES_EX_VERSION_1;
         capabilitiesEx->Size = (USHORT)sizeof(*capabilitiesEx);
         capabilitiesEx->SilentInstall = 1;
         capabilitiesEx->RawDeviceOK = 1;
+        capabilitiesEx->Removable = 1;
         capabilitiesEx->SurpriseRemovalOK = 0;
+        /* 不声明可弹出：声明 EjectSupported 后系统对“安全删除”走 eject 介质
+           语义（IRP_MN_EJECT），卷上还有打开的文件也照常弹出，拿不到
+           “磁盘正在使用中”的拒绝；不声明时走 query-remove + remove，由系统
+           判定占用并返回 veto。系统侧“弹出介质”命令（IOCTL_STORAGE_EJECT_MEDIA）
+           不依赖该位，驱动仍能收到 START STOP UNIT(LoEj=1)。 */
+        capabilitiesEx->EjectSupported = 0;
         capabilitiesEx->NoDisplayInUI = 0;
-        return TRUE;
+        return;
     }
 
     {
         PSTOR_DEVICE_CAPABILITIES capabilities;
 
-        capabilities = (PSTOR_DEVICE_CAPABILITIES)PnpSrb->DataBuffer;
+        capabilities = (PSTOR_DEVICE_CAPABILITIES)DataBuffer;
         RtlZeroMemory(capabilities, sizeof(*capabilities));
         capabilities->Version = STOR_DEVICE_CAPABILITIES_EX_VERSION_1;
         capabilities->SilentInstall = 1;
+        capabilities->Removable = 1;
+        capabilities->EjectSupported = 0;
         capabilities->SurpriseRemovalOK = 0;
         capabilities->NoDisplayInUI = 0;
     }
-
-    return TRUE;
 }
 
 static
 BOOLEAN
 DiskHandleAdapterPnpRequest(
     _In_ PVOID DeviceExtension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb
+    _In_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ PSRBEX_DATA_PNP Pnp
 )
 {
-    PSCSI_PNP_REQUEST_BLOCK pnpSrb;
+    Srb->SrbStatus = SRB_STATUS_SUCCESS;
 
-    pnpSrb = (PSCSI_PNP_REQUEST_BLOCK)Srb;
-    pnpSrb->SrbStatus = SRB_STATUS_SUCCESS;
-
-    switch (pnpSrb->PnPAction) {
+    switch (Pnp->PnPAction) {
     case StorQueryCapabilities:
-        (VOID)DiskFillQueryCapabilities(pnpSrb);
+        DiskFillQueryCapabilities(
+            (PDEVICE_CONTEXT)DeviceExtension,
+            Srb->DataBuffer,
+            Srb->DataTransferLength,
+            &Srb->SrbStatus);
         break;
     case StorRemoveDevice:
     case StorSurpriseRemoval:
@@ -122,7 +144,7 @@ DiskHandleAdapterPnpRequest(
     case StorFilterResourceRequirements:
         break;
     default:
-        pnpSrb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
         break;
     }
 
@@ -137,36 +159,78 @@ DiskHandlePnpRequest(
     _In_ PSTORAGE_REQUEST_BLOCK Srb
 )
 {
-    PSCSI_PNP_REQUEST_BLOCK pnpSrb;
+    PUCHAR base;
+    ULONG offset;
+    PSRBEX_DATA exData;
+    PSRBEX_DATA_PNP pnp;
+    UCHAR targetId;
 
-    pnpSrb = (PSCSI_PNP_REQUEST_BLOCK)Srb;
-    pnpSrb->SrbStatus = SRB_STATUS_SUCCESS;
+    Srb->SrbStatus = SRB_STATUS_SUCCESS;
 
-    if ((pnpSrb->SrbPnPFlags & SRB_PNP_FLAGS_ADAPTER_REQUEST) != 0) {
-        return DiskHandleAdapterPnpRequest(DeviceExtension, Srb);
-    }
-
-    if (pnpSrb->PathId != 0 ||
-        pnpSrb->Lun != 0 ||
-        !DiskIsUsableTargetId(pnpSrb->TargetId)) {
-        pnpSrb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+    if (Srb->NumSrbExData != 1 || Srb->SrbExDataOffset == NULL) {
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
         StorPortNotification(RequestComplete, DeviceExtension, Srb);
         return TRUE;
     }
 
-    switch (pnpSrb->PnPAction) {
+    base = (PUCHAR)Srb;
+    offset = Srb->SrbExDataOffset[0];
+    if (offset == 0 || offset >= Srb->SrbLength) {
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        StorPortNotification(RequestComplete, DeviceExtension, Srb);
+        return TRUE;
+    }
+
+    exData = (PSRBEX_DATA)(base + offset);
+    if (exData->Type != SrbExDataTypePnP) {
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        StorPortNotification(RequestComplete, DeviceExtension, Srb);
+        return TRUE;
+    }
+
+    pnp = (PSRBEX_DATA_PNP)exData;
+    if ((pnp->SrbPnPFlags & SRB_PNP_FLAGS_ADAPTER_REQUEST) != 0) {
+        return DiskHandleAdapterPnpRequest(DeviceExtension, Srb, pnp);
+    }
+
+    if (!DiskExtractTargetId(Srb, &targetId) ||
+        !DiskIsUsableTargetId(targetId)) {
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        StorPortNotification(RequestComplete, DeviceExtension, Srb);
+        return TRUE;
+    }
+
+    switch (pnp->PnPAction) {
     case StorQueryCapabilities:
-        (VOID)DiskFillQueryCapabilities(pnpSrb);
+        DiskFillQueryCapabilities(
+            (PDEVICE_CONTEXT)DeviceExtension,
+            Srb->DataBuffer,
+            Srb->DataTransferLength,
+            &Srb->SrbStatus);
         break;
     case StorRemoveDevice:
     case StorSurpriseRemoval:
-    case StorStartDevice:
     case StorStopDevice:
+    {
+        /* 系统把该 unit 移除了（任务栏“安全删除硬件”/PnP remove）：完成应用
+           投递的事件槽，让应用把盘转回未挂载。 */
+        YUMEDISK_DISK_EVENT eventRecord;
+
+        RtlZeroMemory(&eventRecord, sizeof(eventRecord));
+        eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
+        DiskCompletePendingEventSlot(
+            DeviceExtension,
+            targetId,
+            STATUS_SUCCESS,
+            &eventRecord);
+        break;
+    }
+    case StorStartDevice:
     case StorQueryResourceRequirements:
     case StorFilterResourceRequirements:
         break;
     default:
-        pnpSrb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
         break;
     }
 
@@ -197,6 +261,46 @@ DiskUnitControl(
         if (ScsiUnitQueryBusType < list->MaxControlType) {
             list->SupportedTypeList[ScsiUnitQueryBusType] = TRUE;
         }
+        if (ScsiUnitRemove < list->MaxControlType) {
+            list->SupportedTypeList[ScsiUnitRemove] = TRUE;
+        }
+        if (ScsiUnitSurpriseRemoval < list->MaxControlType) {
+            list->SupportedTypeList[ScsiUnitSurpriseRemoval] = TRUE;
+        }
+        return ScsiUnitControlSuccess;
+    }
+    case ScsiUnitRemove:
+    case ScsiUnitSurpriseRemoval:
+    {
+        /* 系统把该 LUN 从总线上移除（任务栏“安全删除硬件”、设备管理器
+           卸载等）时 StorPort 走 HwUnitControl 通知，不走 PnP SRB。这里
+           完成应用投递的事件槽，应用据此把盘转回未挂载并释放 target。 */
+        PSTOR_ADDRESS address;
+        PSTOR_ADDR_BTL8 btl8;
+        YUMEDISK_DISK_EVENT eventRecord;
+
+        address = (PSTOR_ADDRESS)Parameters;
+        if (address == NULL ||
+            address->Type != STOR_ADDRESS_TYPE_BTL8 ||
+            address->AddressLength != STOR_ADDR_BTL8_ADDRESS_LENGTH) {
+            return ScsiUnitControlUnsuccessful;
+        }
+
+        btl8 = (PSTOR_ADDR_BTL8)address;
+        if (btl8->Path != 0 ||
+            btl8->Lun != 0 ||
+            btl8->Target >= extension->MaxTargets ||
+            !DiskIsUsableTargetId(btl8->Target)) {
+            return ScsiUnitControlUnsuccessful;
+        }
+
+        RtlZeroMemory(&eventRecord, sizeof(eventRecord));
+        eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
+        DiskCompletePendingEventSlot(
+            DeviceExtension,
+            btl8->Target,
+            STATUS_SUCCESS,
+            &eventRecord);
         return ScsiUnitControlSuccess;
     }
     case ScsiUnitQueryBusType:
@@ -342,6 +446,16 @@ DiskStartStorageRequest(
         return DiskHandlePnpRequest(DeviceExtension, Srb);
     }
 
+    if (Srb->SrbFunction == SRB_FUNCTION_FLUSH) {
+        if (DiskQueueFlushSrb(DeviceExtension, Srb, YUME_FLUSH_ALL_TARGETS)) {
+            Srb->SrbStatus = SRB_STATUS_PENDING;
+            return TRUE;
+        }
+        Srb->SrbStatus = SRB_STATUS_ERROR;
+        StorPortNotification(RequestComplete, DeviceExtension, Srb);
+        return TRUE;
+    }
+
     Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
     StorPortNotification(RequestComplete, DeviceExtension, Srb);
     return TRUE;
@@ -361,7 +475,6 @@ DiskFindAdapter(
 {
     BOOLEAN featureList[StorportFeatureMax];
 
-    UNREFERENCED_PARAMETER(DeviceExtension);
     UNREFERENCED_PARAMETER(HwContext);
     UNREFERENCED_PARAMETER(BusInformation);
     UNREFERENCED_PARAMETER(LowerDevice);
@@ -407,6 +520,9 @@ DiskInitializeAdapter(
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     RtlZeroMemory(extension, sizeof(*extension));
+
+    /* 实验开关：HwFindAdapter 里读到后会被这里清零，所以放在这里读。 */
+    DiskInitializeFlushWorker(extension);
 
     KeInitializeSpinLock(&extension->SessionLock);
     KeInitializeSpinLock(&extension->ControlEndpointLock);

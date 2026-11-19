@@ -23,9 +23,9 @@ BOOLEAN AkDiskIsRecoverableWriteAckStatus(
 BOOLEAN AkDiskIsRecoverableEventSlotStatus(
     AK_STATUS status);
 
-UINT64 AkDiskProbeTicks(VOID);
+UINT64 AkDiskTimerTicks(VOID);
 
-UINT64 AkDiskProbeTicksPerSecond(VOID);
+UINT64 AkDiskTimerTicksPerSecond(VOID);
 
 void AkDiskRecordReadSlotPost(
     AK_DISK* disk);

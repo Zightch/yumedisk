@@ -34,38 +34,6 @@ DiskHandleQueryScsiInfo(
 
 static
 NTSTATUS
-DiskHandleQueryDebugState(
-    _In_ PVOID DeviceExtension,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
-{
-    NTSTATUS status;
-    PYUMEDISK_DEBUG_STATE debugState;
-
-    if (Message->Header.PayloadLength != 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (Message->Header.Size < YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_DEBUG_STATE)) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-
-    debugState = (PYUMEDISK_DEBUG_STATE)Message->Payload;
-    status = DiskQueryDebugState(DeviceExtension, debugState);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    DiskInitMessageStatus(
-        Message,
-        YumeDiskCommandQueryDebugState,
-        STATUS_SUCCESS,
-        sizeof(YUMEDISK_DEBUG_STATE));
-    return STATUS_SUCCESS;
-}
-
-static
-NTSTATUS
 DiskHandleNotifyDataChanged(
     _In_ PVOID DeviceExtension,
     _In_ PDEVICE_CONTEXT Extension,
@@ -95,6 +63,40 @@ DiskHandleNotifyDataChanged(
     }
 
     DiskInitMessageStatus(Message, YumeDiskCommandNotifyDataChanged, STATUS_SUCCESS, 0);
+    return STATUS_SUCCESS;
+}
+
+/* 应用回 AdoptStagingAck：唤醒正在等接管的弹出 SRB。
+   没有等待者时也只是把状态记在 disk 上，下一次 DiskWaitAdoptAck 会先清掉。 */
+static
+NTSTATUS
+DiskHandleAdoptStagingAck(
+    _In_ PDEVICE_CONTEXT Extension,
+    _Inout_ PYUMEDISK_MESSAGE Message
+)
+{
+    PYUMEDISK_ADOPT_STAGING_ACK ack;
+    PYUME_DISK disk;
+    ULONG targetId;
+
+    if (Message->Header.PayloadLength < sizeof(YUMEDISK_ADOPT_STAGING_ACK)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    targetId = Message->Header.TargetId;
+    if (targetId >= Extension->MaxTargets || !DiskIsUsableTargetId(targetId)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ack = (PYUMEDISK_ADOPT_STAGING_ACK)Message->Payload;
+    disk = &Extension->Disk[targetId];
+    disk->AdoptAckStatus = ack->Status;
+    disk->AdoptAckAdopted = ack->AdoptedCount;
+    disk->AdoptAckRemaining = ack->RemainingCount;
+    InterlockedExchange(&disk->AdoptAckReceived, 1);
+    KeSetEvent(&disk->AdoptAckEvent, IO_NO_INCREMENT, FALSE);
+
+    DiskInitMessageStatus(Message, YumeDiskCommandAdoptStagingAck, STATUS_SUCCESS, 0);
     return STATUS_SUCCESS;
 }
 
@@ -443,6 +445,9 @@ DiskSubmitControlCommand(
     case YumeDiskCommandWriteBatch:
         status = DiskHandleWriteBatchIoctl(extension, &owner, Message);
         break;
+    case YumeDiskCommandAdoptStagingAck:
+        status = DiskHandleAdoptStagingAck(extension, Message);
+        break;
     case YumeDiskCommandWriteAckBatch:
     {
         /* Write acks are synchronous: the caller waits for this call to
@@ -533,14 +538,14 @@ DiskHandleIoControlSrb(
     case YumeDiskCommandQueryScsiInfo:
         status = DiskHandleQueryScsiInfo(extension, message);
         break;
-    case YumeDiskCommandQueryDebugState:
-        status = DiskHandleQueryDebugState(DeviceExtension, message);
-        break;
     case YumeDiskCommandCreateDisk:
         status = DiskHandleCreateDisk(DeviceExtension, extension, message);
         break;
     case YumeDiskCommandNotifyDataChanged:
         status = DiskHandleNotifyDataChanged(DeviceExtension, extension, message);
+        break;
+    case YumeDiskCommandAdoptStagingAck:
+        status = DiskHandleAdoptStagingAck(extension, message);
         break;
     case YumeDiskCommandRemoveDisk:
         status = DiskHandleRemoveDisk(DeviceExtension, extension, message);

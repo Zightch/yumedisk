@@ -73,6 +73,12 @@
   color: var(--success);
 }
 
+.disk-card__status--syncing {
+  max-width: none;
+  color: color-mix(in srgb, var(--text-primary) 70%, var(--warning) 30%);
+  background: color-mix(in srgb, var(--warning) 14%, var(--bg-surface));
+}
+
 .disk-card__status--invalid {
   color: var(--danger);
 }
@@ -244,6 +250,21 @@
   --disk-card-loading-bg: color-mix(in srgb, #ff6b6b 38%, var(--bg-surface));
   --disk-card-loading-border: color-mix(in srgb, #ff6b6b 52%, transparent);
   --disk-card-loading-text: color-mix(in srgb, var(--text-primary) 72%, #ff6b6b 28%);
+}
+
+.disk-card__primary-action--stop.el-button {
+  --el-button-bg-color: color-mix(in srgb, var(--warning) 82%, #000 18%);
+  --el-button-border-color: color-mix(in srgb, var(--warning) 82%, #000 18%);
+  --el-button-hover-bg-color: color-mix(in srgb, var(--warning) 90%, #000 10%);
+  --el-button-hover-border-color: color-mix(in srgb, var(--warning) 90%, #000 10%);
+  --el-button-active-bg-color: color-mix(in srgb, var(--warning) 74%, #000 26%);
+  --el-button-active-border-color: color-mix(in srgb, var(--warning) 74%, #000 26%);
+  --el-button-disabled-bg-color: var(--el-disabled-bg-color);
+  --el-button-disabled-border-color: var(--el-disabled-border-color);
+  --el-button-disabled-text-color: var(--el-disabled-text-color);
+  --disk-card-loading-bg: color-mix(in srgb, var(--warning) 38%, var(--bg-surface));
+  --disk-card-loading-border: color-mix(in srgb, var(--warning) 52%, transparent);
+  --disk-card-loading-text: color-mix(in srgb, var(--text-primary) 72%, var(--warning) 28%);
 }
 
 .disk-card__icon-action.el-button {

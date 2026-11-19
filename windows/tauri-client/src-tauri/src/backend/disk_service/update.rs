@@ -58,6 +58,17 @@ pub fn update_disk(
         ));
     }
 
+    if runtime.is_syncing()
+        && (next_network_cache_enabled != runtime.network_cache_enabled()
+            || request.configured_read_only != runtime.configured_read_only)
+    {
+        return Err(ApiError::new(
+            "disk-syncing",
+            "磁盘正在同步，暂不能修改缓存选项",
+            Some(request.local_disk_id.clone()),
+        ));
+    }
+
     if matches!(runtime.status(), DiskRuntimeStatus::Mounted { .. })
         && request.configured_read_only == runtime.configured_read_only()
         && next_network_cache_enabled != runtime.network_cache_enabled()

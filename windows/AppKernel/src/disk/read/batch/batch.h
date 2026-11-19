@@ -27,8 +27,6 @@ typedef struct AK_READ_BATCH_CONTEXT {
     /* 本批 ack 里直接指向媒体内存的笔数：每笔对应应用侧的一个租约，等这批
        ack 真正投出去（驱动在本线程上拷完）之后再还。 */
     UINT32 DirectAckCount;
-    /* 临时测量字段：本批投出时刻。 */
-    UINT64 PostTick;
 } AK_READ_BATCH_CONTEXT;
 
 AK_STATUS AkDiskInitializeReadBatchContext(
@@ -50,9 +48,7 @@ AK_STATUS AkDiskIssueReadBatchAsync(
     UINT64 session_id,
     AK_READ_BATCH_CONTEXT* batch_context,
     const YUMEDISK_READ_BATCH_ACK* ack_records,
-    UINT32 ack_count,
-    UINT64* out_build_ticks,
-    UINT64* out_submit_ticks);
+    UINT32 ack_count);
 
 AK_STATUS AkDiskHandleReadBatchCompletion(
     AK_DISK* disk,

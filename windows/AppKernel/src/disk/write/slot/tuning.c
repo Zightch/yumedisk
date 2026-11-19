@@ -55,7 +55,7 @@ void AkDiskGrowWriteBatchSlots(
         workers = 1u;
     }
 
-    now = AkDiskProbeTicks();
+    now = AkDiskTimerTicks();
     if (now < (UINT64)disk->WriteBatchGrowTick) {
         return;
     }
@@ -86,7 +86,7 @@ void AkDiskGrowWriteBatchSlots(
     if (InterlockedCompareExchange(&disk->WriteBatchSlotCount, desired, current) == current) {
         InterlockedExchange64(
             &disk->WriteBatchGrowTick,
-            (LONG64)(now + (AkDiskProbeTicksPerSecond() / 100u)));
+            (LONG64)(now + (AkDiskTimerTicksPerSecond() / 100u)));
     }
 }
 
@@ -97,8 +97,8 @@ BOOLEAN AkDiskTryClaimWriteFlush(
     UINT64 interval;
     LONG64 previous;
 
-    now = AkDiskProbeTicks();
-    interval = (AkDiskProbeTicksPerSecond() / 1000u) * (UINT64)AK_DISK_SLOT_ENGINE_POLL_MS;
+    now = AkDiskTimerTicks();
+    interval = (AkDiskTimerTicksPerSecond() / 1000u) * (UINT64)AK_DISK_SLOT_ENGINE_POLL_MS;
 
     for (;;) {
         previous = disk->WriteFlushTick;

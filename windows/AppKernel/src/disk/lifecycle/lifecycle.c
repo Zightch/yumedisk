@@ -249,79 +249,6 @@ AK_STATUS AkDiskRemove(AK_DISK* disk)
 
     AkDiskStopWorkers(disk);
 
-    {
-        /* 临时测量：向驱动要一次路径探针的 QPC 累加，见
-           docs/tmp/todo-memory-disk-io-latency.md。 */
-        AK_STATUS query_status;
-
-        query_status = AK_STATUS_UNSUCCESSFUL;
-        if ((control_file != NULL) && (control_file != INVALID_HANDLE_VALUE) &&
-            (session_id != 0ull)) {
-            YUMEDISK_DEBUG_STATE probe_state;
-
-            query_status = AkProtocolQueryDebugState(control_file, session_id, &probe_state);
-            if (query_status == AK_STATUS_SUCCESS) {
-                double probe_scale;
-                const YUMEDISK_PATH_PROBE* path_probe;
-
-                probe_scale = 1000000.0 / (double)AkDiskProbeTicksPerSecond();
-                path_probe = &probe_state.PathProbe;
-                fprintf(stderr,
-                    "AKPROBE path samples=%llu submit_q_us=%.2f irp_prep_us=%.2f "
-                    "call_driver_us=%.2f completion_us=%.2f "
-                    "ack_us=%.2f ack_n=%llu register_us=%.2f register_n=%llu "
-                    "pair_reg=%llu pair_srb=%llu "
-                    "reject_read=%llu dup_read=%llu reject_write=%llu dup_write=%llu "
-                    "raw=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
-                    (unsigned long long)path_probe->Samples,
-                    path_probe->Samples != 0u
-                        ? ((double)path_probe->SubmitQueueTicks * probe_scale) /
-                            (double)path_probe->Samples
-                        : 0.0,
-                    path_probe->Samples != 0u
-                        ? ((double)path_probe->IrpPrepTicks * probe_scale) /
-                            (double)path_probe->Samples
-                        : 0.0,
-                    path_probe->Samples != 0u
-                        ? ((double)path_probe->CallDriverTicks * probe_scale) /
-                            (double)path_probe->Samples
-                        : 0.0,
-                    path_probe->Samples != 0u
-                        ? ((double)path_probe->CompletionTicks * probe_scale) /
-                            (double)path_probe->Samples
-                        : 0.0,
-                    path_probe->AckApplySamples != 0u
-                        ? ((double)path_probe->AckApplyTicks * probe_scale) /
-                            (double)path_probe->AckApplySamples
-                        : 0.0,
-                    (unsigned long long)path_probe->AckApplySamples,
-                    path_probe->PairSamples != 0u
-                        ? ((double)path_probe->PairTicks * probe_scale) /
-                            (double)path_probe->PairSamples
-                        : 0.0,
-                    (unsigned long long)path_probe->PairSamples,
-                    (unsigned long long)probe_state.ReadPairsAtRegister,
-                    (unsigned long long)probe_state.ReadPairsAtSrb,
-                    (unsigned long long)probe_state.ReadCompletionsRejected,
-                    (unsigned long long)probe_state.ReadDuplicated,
-                    (unsigned long long)probe_state.WriteCompletionsRejected,
-                    (unsigned long long)probe_state.WriteDuplicated,
-                    (unsigned long long)path_probe->SubmitQueueTicks,
-                    (unsigned long long)path_probe->IrpPrepTicks,
-                    (unsigned long long)path_probe->CallDriverTicks,
-                    (unsigned long long)path_probe->CompletionTicks,
-                    (unsigned long long)path_probe->AckApplyTicks,
-                    (unsigned long long)path_probe->PairTicks,
-                    (unsigned long long)AkDiskProbeTicksPerSecond());
-            }
-        }
-
-        fprintf(stderr,
-            "AKPROBE path status query=%u\n",
-            (unsigned)query_status);
-        fflush(stderr);
-    }
-
     if (remove_status != AK_STATUS_SUCCESS) {
         AkDiskSetLastError(disk, remove_status);
     }
@@ -396,6 +323,44 @@ AK_STATUS AkDiskNotifyDataChanged(
     if (status != AK_STATUS_SUCCESS) {
         AkDiskRecordCommandFailure(disk, status);
         return status;
+    }
+
+    return AK_STATUS_SUCCESS;
+}
+
+AK_STATUS AkDiskReportStagingAdopted(
+    AK_DISK* disk,
+    LONG status,
+    UINT32 adopted_count,
+    UINT32 remaining_count)
+{
+    AK_SESSION* session;
+    HANDLE control_file;
+    UINT64 session_id;
+    UINT32 target_id;
+    AK_STATUS command_status;
+
+    command_status = AkDiskPrepareNotifyDataChanged(disk, &session, &target_id);
+    if (command_status != AK_STATUS_SUCCESS) {
+        return command_status;
+    }
+
+    command_status = AkSessionAcquireTransport(session, &control_file, &session_id);
+    if (command_status != AK_STATUS_SUCCESS) {
+        AkDiskRecordCommandFailure(disk, command_status);
+        return command_status;
+    }
+
+    command_status = AkProtocolAdoptStagingAck(
+        control_file,
+        session_id,
+        target_id,
+        status,
+        adopted_count,
+        remaining_count);
+    if (command_status != AK_STATUS_SUCCESS) {
+        AkDiskRecordCommandFailure(disk, command_status);
+        return command_status;
     }
 
     return AK_STATUS_SUCCESS;

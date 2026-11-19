@@ -4,6 +4,7 @@ use crate::workflow::runtime_disk;
 
 use super::dto::EjectDiskRequestDto;
 use super::dto::MountDiskRequestDto;
+use super::dto::StopDiskSyncRequestDto;
 use super::dto::MountDiskResponse;
 pub(super) fn mount_disk(
     state: &ClientState,
@@ -23,6 +24,17 @@ pub(super) fn mount_disk(
     };
 
     Ok(MountDiskResponse { target_id })
+}
+
+pub(super) fn stop_disk_sync(
+    state: &ClientState,
+    request: StopDiskSyncRequestDto,
+) -> Result<(), ApiError> {
+    let mut disk_catalog = state
+        .disk_catalog
+        .lock()
+        .expect("disk catalog mutex should not be poisoned");
+    runtime_disk::stop_disk_sync(disk_catalog.runtime_store_mut(), &request.local_disk_id)
 }
 
 pub(super) fn eject_disk(

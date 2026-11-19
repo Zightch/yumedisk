@@ -113,6 +113,12 @@ pub struct EjectDiskRequestDto {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StopDiskSyncRequestDto {
+    pub local_disk_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeleteDiskRequestDto {
     pub local_disk_id: String,
 }
@@ -169,6 +175,7 @@ pub enum FileMediaKindDto {
 pub enum DiskStatusDto {
     Unmounted,
     Mounted,
+    Syncing,
     Invalid,
 }
 

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -49,23 +49,6 @@ pub(super) fn unix_time_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/* 临时测量：写路径各段的微秒累加，用来找 4K 写吞吐的串行点。 */
-static PROBE_STAGE_CALLS: AtomicU64 = AtomicU64::new(0);
-static PROBE_STAGE_US: AtomicU64 = AtomicU64::new(0);
-static PROBE_STAGE_WAIT_US: AtomicU64 = AtomicU64::new(0);
-static PROBE_STAGE_LOCK_US: AtomicU64 = AtomicU64::new(0);
-static PROBE_STAGE_POOL_MISS: AtomicU64 = AtomicU64::new(0);
-static PROBE_COMMIT_ENQ_CALLS: AtomicU64 = AtomicU64::new(0);
-static PROBE_COMMIT_ENQ_US: AtomicU64 = AtomicU64::new(0);
-
-fn probe_add(counter: &AtomicU64, value: u64) {
-    counter.fetch_add(value, Ordering::Relaxed);
-}
-
-fn probe_us(elapsed: Duration) -> u64 {
-    elapsed.as_micros() as u64
 }
 
 pub struct BackendContext {

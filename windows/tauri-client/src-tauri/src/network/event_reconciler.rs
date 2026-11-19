@@ -135,7 +135,10 @@ fn reconcile_missing_or_dead_sessions(
                 if !runtime.is_network() {
                     return None;
                 }
-                if matches!(runtime.status(), DiskRuntimeStatus::Invalid { .. }) {
+                if matches!(
+                    runtime.status(),
+                    DiskRuntimeStatus::Invalid { .. } | DiskRuntimeStatus::Syncing
+                ) {
                     return None;
                 }
                 let (server_url, remote_disk_id) = runtime.network_key()?;

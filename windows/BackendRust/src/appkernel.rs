@@ -50,6 +50,8 @@ pub enum AkSessionNoticeType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AkDiskEventType {
     Reserved0 = 0,
+    TargetRemoved = 1,
+    AdoptRequest = 2,
 }
 
 #[repr(C)]
@@ -301,5 +303,11 @@ unsafe extern "C" {
     pub fn AkRemoveDisk(disk: *mut AkDisk) -> AkStatus;
     pub fn AkDetachDisk(disk: *mut AkDisk) -> AkStatus;
     pub fn AkNotifyDiskDataChanged(disk: *mut AkDisk) -> AkStatus;
+    pub fn AkReportStagingAdopted(
+        disk: *mut AkDisk,
+        status: i32,
+        adopted_count: u32,
+        remaining_count: u32,
+    ) -> AkStatus;
     pub fn AkQueryDiskState(disk: *mut AkDisk, out_state: *mut AkDiskState) -> AkStatus;
 }

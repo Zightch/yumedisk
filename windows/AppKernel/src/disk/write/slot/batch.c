@@ -134,7 +134,6 @@ AK_STATUS AkDiskPostWriteBatchAsync(
         return status;
     }
 
-    batch_context->PostTick = AkDiskProbeTicks();
     status = AkProtocolAsyncIoBegin(
         control_file,
         batch_context->RequestBuffer.Message,
@@ -219,9 +218,7 @@ AK_STATUS AkDiskHandleWriteBatchCompletion(
     HANDLE control_file,
     AK_WRITE_BATCH_CONTEXT* batch_context,
     UINT32* out_filled_count,
-    UINT32* out_pending_count,
-    UINT64* out_rt_ticks,
-    UINT64* out_stage_ticks)
+    UINT32* out_pending_count)
 {
     AK_STATUS status;
     DWORD bytes_transferred;
@@ -229,18 +226,12 @@ AK_STATUS AkDiskHandleWriteBatchCompletion(
     UINT32 filled_count;
     UINT32 pending_count;
     UINT32 index;
-    UINT64 completion_rt;
 
     batch_context->Active = FALSE;
     batch_context->BatchId = 0ull;
     /* Only a post that actually went out sets Active, and going out cleared the
        acks it carried. Anything left here would be a stale duplicate. */
     batch_context->AckCount = 0u;
-
-    completion_rt = (batch_context->PostTick != 0ull)
-        ? (AkDiskProbeTicks() - batch_context->PostTick)
-        : 0ull;
-    batch_context->PostTick = 0ull;
 
     status = AkProtocolAsyncIoFinish(
         control_file,
@@ -284,14 +275,9 @@ AK_STATUS AkDiskHandleWriteBatchCompletion(
     if (out_pending_count != NULL) {
         *out_pending_count = pending_count;
     }
-    if ((out_rt_ticks != NULL) && (filled_count != 0u)) {
-        *out_rt_ticks += completion_rt;
-    }
-
     for (index = 0u; index < filled_count; ++index) {
         const YUMEDISK_WRITE_SLOT_HEADER* header;
         YUMEDISK_WRITE_ACK_RANGE range;
-        UINT64 stage_start;
         void* direct_target;
 
         header = (const YUMEDISK_WRITE_SLOT_HEADER*)(batch_context->Buffer +
@@ -307,11 +293,7 @@ AK_STATUS AkDiskHandleWriteBatchCompletion(
         range.EventId = header->EventId;
         range.SeqBase = header->Seq;
         direct_target = NULL;
-        stage_start = AkDiskProbeTicks();
         status = AkDiskStageFilledWriteSlot(disk, header, &direct_target);
-        if (out_stage_ticks != NULL) {
-            *out_stage_ticks += AkDiskProbeTicks() - stage_start;
-        }
         range.SeqCount = 1u;
         range.IoStatus = status;
         if ((status == AK_STATUS_SUCCESS) && (direct_target != NULL)) {

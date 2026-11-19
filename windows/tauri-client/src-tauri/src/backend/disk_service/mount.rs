@@ -33,6 +33,14 @@ pub fn mount_local_disk(
         ));
     }
 
+    if runtime.is_syncing() {
+        return Err(ApiError::new(
+            "disk-syncing",
+            "磁盘正在同步，暂不能挂载",
+            Some(local_disk_id.to_string()),
+        ));
+    }
+
     if !runtime.is_file() && runtime.invalid_reason().is_some() {
         let reason = runtime.invalid_reason().map(str::to_owned);
         return Err(ApiError::new(
@@ -107,17 +115,49 @@ pub fn eject_local_disk(
         ));
     };
 
+    release_local_target(backend, runtime, target_id, local_disk_id)
+}
+
+/* 冷拔：直接把 AppKernel 里的 target 停掉，把介质收回。网络盘不在这里等待
+   cache 同步——远端剩下的数据按“物理拔盘”语义丢弃，调用方的确认框已经提示过。 */
+fn release_local_target(
+    backend: &BackendContext,
+    runtime: &mut DiskRuntime,
+    target_id: u32,
+    local_disk_id: &str,
+) -> Result<(), ApiError> {
+    /* 系统把盘弹出时驱动会完成应用的事件槽，事件线程可能已经先一步释放了这个
+       target。目标已经不在了就按拔出成功处理，不再报错。 */
     let mut error_text = String::new();
-    let media = backend
-        .remove_managed_disk_with_media(target_id, Some(&mut error_text))
-        .ok_or_else(|| ApiError::new("eject-disk-failed", "拔出磁盘失败", Some(error_text)))?;
+    let media = match backend.remove_managed_disk_with_media(target_id, Some(&mut error_text)) {
+        Some(media) => Some(media),
+        None => {
+            let still_registered = backend
+                .snapshot_managed_disks()
+                .iter()
+                .any(|snapshot| snapshot.target_id == target_id);
+            if still_registered {
+                return Err(ApiError::new(
+                    "eject-disk-failed",
+                    "拔出磁盘失败",
+                    Some(error_text),
+                ));
+            }
+            None
+        }
+    };
 
     if runtime.is_memory() {
-        runtime.restore_media(media);
+        if let Some(media) = media {
+            runtime.restore_media(media);
+        }
         runtime.set_unmounted();
         return Ok(());
     }
 
+    if let Some(media) = media.as_ref() {
+        media.discard_pending();
+    }
     drop(media);
     runtime.media = None;
 

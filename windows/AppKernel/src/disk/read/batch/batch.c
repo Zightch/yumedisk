@@ -249,19 +249,12 @@ AK_STATUS AkDiskIssueReadBatchAsync(
     UINT64 session_id,
     AK_READ_BATCH_CONTEXT* batch_context,
     const YUMEDISK_READ_BATCH_ACK* ack_records,
-    UINT32 ack_count,
-    UINT64* out_build_ticks,
-    UINT64* out_submit_ticks)
+    UINT32 ack_count)
 {
     AK_STATUS status;
     UINT64 batch_id;
     UINT32 slot_count;
-    UINT64 block_start;
     PYUMEDISK_READ_BATCH_RESULT result;
-
-    *out_build_ticks = 0ull;
-    *out_submit_ticks = 0ull;
-    block_start = AkDiskProbeTicks();
 
     if (ack_count > (UINT32)YUMEDISK_READ_BATCH_MAX_ACKS) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -302,9 +295,6 @@ AK_STATUS AkDiskIssueReadBatchAsync(
     result->AckFailureCount = 0u;
     result->AckFailureStatus = 0;
 
-    *out_build_ticks = AkDiskProbeTicks() - block_start;
-    block_start = AkDiskProbeTicks();
-
     status = AkProtocolAsyncIoBegin(
         control_file,
         batch_context->RequestBuffer.Message,
@@ -312,7 +302,6 @@ AK_STATUS AkDiskIssueReadBatchAsync(
         batch_context->Buffer,
         (DWORD)batch_context->BufferCapacity,
         &batch_context->AsyncIo);
-    *out_submit_ticks = AkDiskProbeTicks() - block_start;
     if (status != AK_STATUS_SUCCESS) {
         if (AkDiskIsRecoverableSlotStatus(status)) {
             batch_context->RetryTick = AkDiskGetRetryTick();
@@ -328,7 +317,6 @@ AK_STATUS AkDiskIssueReadBatchAsync(
     AkDiskRecordReadSlotPost(disk);
     batch_context->BatchId = batch_id;
     batch_context->InflightSlotCount = slot_count;
-    batch_context->PostTick = AkDiskProbeTicks();
     batch_context->Active = TRUE;
     batch_context->RetryTick = 0u;
     return AK_STATUS_SUCCESS;
@@ -573,7 +561,7 @@ void AkDiskGrowReadBatchSlots(
 
     /* 多个 worker 会同时看到同一份积压；一次补齐之后让别的 worker 在下一个
        窗口再评估，避免各自把同一份 pending 加一遍。 */
-    now = AkDiskProbeTicks();
+    now = AkDiskTimerTicks();
     if (now < (UINT64)disk->ReadBatchGrowTick) {
         return;
     }
@@ -592,7 +580,7 @@ void AkDiskGrowReadBatchSlots(
     if (previous == current) {
         InterlockedExchange64(
             &disk->ReadBatchGrowTick,
-            (LONG64)(now + (AkDiskProbeTicksPerSecond() / 100u)));
+            (LONG64)(now + (AkDiskTimerTicksPerSecond() / 100u)));
     }
 }
 
@@ -605,8 +593,8 @@ BOOLEAN AkDiskTryClaimReadFlush(
     UINT64 interval;
     LONG64 previous;
 
-    now = AkDiskProbeTicks();
-    interval = (AkDiskProbeTicksPerSecond() / 1000u) * (UINT64)AK_DISK_SLOT_ENGINE_POLL_MS;
+    now = AkDiskTimerTicks();
+    interval = (AkDiskTimerTicksPerSecond() / 1000u) * (UINT64)AK_DISK_SLOT_ENGINE_POLL_MS;
 
     for (;;) {
         previous = disk->ReadFlushTick;

@@ -204,11 +204,17 @@ switch ($Action) {
             throw "Packaged driver binary not found: $packageBinaryPath"
         }
 
-        $catalogPath = Get-SinglePackageFile -DirectoryPath $PackageDir -Filter '*.cat'
-        Sign-FileWithCertificate `
-            -SignToolPath $signToolPath `
-            -Certificate $certificate `
-            -Path $catalogPath `
-            -RemoveExistingSignature $false
+        # A package can carry more than one INF; sign every catalog it produced.
+        $catalogPaths = @(Get-ChildItem -LiteralPath $PackageDir -Filter '*.cat' -File)
+        if ($catalogPaths.Count -eq 0) {
+            throw "No catalog files were found in $PackageDir"
+        }
+        foreach ($catalog in $catalogPaths) {
+            Sign-FileWithCertificate `
+                -SignToolPath $signToolPath `
+                -Certificate $certificate `
+                -Path $catalog.FullName `
+                -RemoveExistingSignature $false
+        }
     }
 }

@@ -1,8 +1,10 @@
-#include "scsi.h"
+﻿#include "scsi.h"
 
 #include <ntddscsi.h>
 
 #include "..\media\media.h"
+#include "..\queue\event\event.h"
+#include "..\queue\lifecycle\lifecycle.h"
 
 static
 UINT32
@@ -141,6 +143,70 @@ DiskFillWriteProtectedSense(
     }
 
     *SenseInfoBufferLength = senseLength;
+}
+
+static
+VOID
+DiskFillIllegalRequestSense(
+    _Inout_updates_bytes_opt_(*SenseInfoBufferLength) PUCHAR SenseInfoBuffer,
+    _Inout_ UCHAR* SenseInfoBufferLength
+)
+{
+    UCHAR senseLength;
+
+    if (SenseInfoBuffer == NULL || SenseInfoBufferLength == NULL || *SenseInfoBufferLength == 0) {
+        return;
+    }
+
+    senseLength = min(*SenseInfoBufferLength, 18u);
+    RtlZeroMemory(SenseInfoBuffer, senseLength);
+    SenseInfoBuffer[0] = 0x70;
+    if (senseLength > 2) {
+        SenseInfoBuffer[2] = SCSI_SENSE_ILLEGAL_REQUEST;
+    }
+    if (senseLength > 7) {
+        SenseInfoBuffer[7] = (UCHAR)(senseLength - 8);
+    }
+    if (senseLength > 12) {
+        SenseInfoBuffer[12] = 0x26;
+    }
+
+    *SenseInfoBufferLength = senseLength;
+}
+
+/* MODE SELECT 参数表里是否请求打开写缓存（caching page 的 WCE 位）。
+   设备把 WCE 锁死为 0，不接受用户打开。 */
+static
+BOOLEAN
+DiskModeSelectRequestsWriteCache(
+    _In_opt_ PUCHAR DataBuffer,
+    _In_ ULONG Length
+)
+{
+    ULONG offset;
+    ULONG pageLength;
+    ULONG pageEnd;
+
+    if (DataBuffer == NULL || Length < 4) {
+        return FALSE;
+    }
+
+    /* MODE SELECT(6) 的 4 字节参数头：块描述符长度在 byte3。 */
+    offset = 4u + DataBuffer[3];
+    while (offset + 2u <= Length) {
+        if ((DataBuffer[offset] & 0x3Fu) == 0x08u) {
+            pageLength = DataBuffer[offset + 1u];
+            pageEnd = min(Length, offset + 2u + pageLength);
+            if (offset + 2u < pageEnd) {
+                return (DataBuffer[offset + 2u] & 0x04u) != 0u;
+            }
+            return FALSE;
+        }
+        pageLength = DataBuffer[offset + 1u];
+        offset += 2u + pageLength;
+    }
+
+    return FALSE;
 }
 
 static
@@ -307,7 +373,9 @@ DiskHandleInquiry(
         RtlZeroMemory(inquiryData, INQUIRYDATABUFFERSIZE);
         inquiryData->DeviceType = DIRECT_ACCESS_DEVICE;
         inquiryData->DeviceTypeQualifier = DEVICE_QUALIFIER_ACTIVE;
-        inquiryData->RemovableMedia = FALSE;
+        /* 报可移动介质：classpnp 只有在媒体可移动时才会把系统的 eject 请求
+           翻译成 START STOP UNIT(LoEj=1)，这是驱动感知“安全删除”的前提。 */
+        inquiryData->RemovableMedia = TRUE;
         inquiryData->CommandQueue = TRUE;
         inquiryData->Versions = 0x05;
         inquiryData->VersionDescriptors[0] = 0x0960;
@@ -445,31 +513,62 @@ DiskHandleRequestSense(
     *DataTransferLength = senseLength;
 }
 
+#define YUMEDISK_MODE_PAGE_CACHING       0x08
+#define YUMEDISK_MODE_PAGE_ALL_PAGES     0x3F
+#define YUMEDISK_CACHING_PAGE_BYTES      12
+#define YUMEDISK_CACHING_PAGE_LENGTH     0x0A
+
 static
 VOID
 DiskHandleModeSense(
+    _In_ UCHAR PageCode,
     _Inout_updates_bytes_(RequiredLength) PUCHAR DataBuffer,
     _In_ ULONG TransferLength,
-    _In_ ULONG RequiredLength,
-    _In_ UCHAR LengthByteIndex,
-    _In_ UCHAR LengthValue,
+    _In_ ULONG HeaderLength,
     _In_ UCHAR DeviceSpecificParameterIndex,
     _In_ BOOLEAN ReadOnly,
     _Out_ ULONG* DataTransferLength,
     _Out_ UCHAR* SrbStatus
 )
 {
-    if (TransferLength < RequiredLength) {
+    ULONG required;
+    ULONG pageOffset;
+    BOOLEAN includeCachingPage;
+
+    includeCachingPage =
+        (PageCode == YUMEDISK_MODE_PAGE_CACHING) ||
+        (PageCode == YUMEDISK_MODE_PAGE_ALL_PAGES);
+    required = HeaderLength +
+        (includeCachingPage ? YUMEDISK_CACHING_PAGE_BYTES : 0u);
+
+    if (TransferLength < required) {
         *SrbStatus = SRB_STATUS_DATA_OVERRUN;
         return;
     }
 
-    RtlZeroMemory(DataBuffer, RequiredLength);
-    DataBuffer[LengthByteIndex] = LengthValue;
-    if (ReadOnly && DeviceSpecificParameterIndex < RequiredLength) {
+    RtlZeroMemory(DataBuffer, required);
+
+    if (HeaderLength == 4) {
+        DataBuffer[0] = (UCHAR)(required - 1);
+    } else {
+        DataBuffer[0] = 0;
+        DataBuffer[1] = (UCHAR)(required - 2);
+    }
+    if (ReadOnly && DeviceSpecificParameterIndex < required) {
         DataBuffer[DeviceSpecificParameterIndex] = 0x80;
     }
-    *DataTransferLength = RequiredLength;
+
+    if (includeCachingPage) {
+        /* WCE=0：设备声明没有写缓存，系统不把脏数据留在自己手里；
+           classpnp 因此把写缓存标成不可改，策略页的勾选框变灰。
+           不置 FUA 支持位。 */
+        pageOffset = HeaderLength;
+        DataBuffer[pageOffset + 0] = YUMEDISK_MODE_PAGE_CACHING;
+        DataBuffer[pageOffset + 1] = YUMEDISK_CACHING_PAGE_LENGTH;
+        DataBuffer[pageOffset + 2] = 0x00;
+    }
+
+    *DataTransferLength = required;
 }
 
 BOOLEAN
@@ -588,11 +687,10 @@ DiskHandleScsiCdb(
             break;
         }
         DiskHandleModeSense(
+            Cdb->MODE_SENSE.PageCode,
             DataBuffer,
             transferLength,
             4,
-            0,
-            3,
             2,
             disk->ReadOnly,
             DataTransferLength,
@@ -612,21 +710,52 @@ DiskHandleScsiCdb(
             break;
         }
         DiskHandleModeSense(
+            Cdb->MODE_SENSE10.PageCode,
             DataBuffer,
             transferLength,
             8,
-            1,
-            6,
             3,
             disk->ReadOnly,
             DataTransferLength,
             SrbStatus);
         break;
+    case SCSIOP_MODE_SELECT:
+    case SCSIOP_MODE_SELECT10:
+        if (DiskModeSelectRequestsWriteCache(DataBuffer, transferLength)) {
+            *SrbStatus = SRB_STATUS_ERROR;
+            *ScsiStatus = SCSISTAT_CHECK_CONDITION;
+            *DataTransferLength = 0;
+            DiskFillIllegalRequestSense(SenseInfoBuffer, SenseInfoBufferLength);
+            break;
+        }
+        break;
     case SCSIOP_MEDIUM_REMOVAL:
         break;
     case SCSIOP_START_STOP_UNIT:
+        /* LoEj=1 是系统弹出：交给 worker 先等在途写排空，再让应用把 staging
+           接管到自己的缓冲（AdoptRequest），收到 AdoptStagingAck 才完成 SRB。
+           接管失败或超时按弹出失败完成，设备保留。 */
+        if ((((PUCHAR)Cdb)[4] & 0x02u) != 0u) {
+            if (DiskQueueAdoptEjectSrb(DeviceExtension, Srb, TargetId)) {
+                *DataTransferLength = 0;
+                *SrbStatus = SRB_STATUS_PENDING;
+                return TRUE;
+            }
+
+            *SrbStatus = SRB_STATUS_ERROR;
+            *ScsiStatus = SCSISTAT_CHECK_CONDITION;
+            *DataTransferLength = 0;
+        }
         break;
     case SCSIOP_SYNCHRONIZE_CACHE:
+        if (DiskQueueFlushSrb(DeviceExtension, Srb, TargetId)) {
+            *DataTransferLength = 0;
+            *SrbStatus = SRB_STATUS_PENDING;
+            return TRUE;
+        }
+        *SrbStatus = SRB_STATUS_ERROR;
+        *ScsiStatus = SCSISTAT_CHECK_CONDITION;
+        *DataTransferLength = 0;
         break;
     case SCSIOP_VERIFY:
     case SCSIOP_VERIFY16:

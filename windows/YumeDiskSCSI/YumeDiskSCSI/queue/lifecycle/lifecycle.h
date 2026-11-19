@@ -8,6 +8,32 @@ DiskInitializeQueueState(
 );
 
 VOID
+DiskInitializeFlushWorker(
+    _In_ PDEVICE_CONTEXT Extension
+);
+
+VOID
+DiskShutdownFlushWorker(
+    _In_ PDEVICE_CONTEXT Extension
+);
+
+BOOLEAN
+DiskQueueFlushSrb(
+    _In_ PVOID DeviceExtension,
+    _In_ PVOID Srb,
+    _In_ ULONG TargetId
+);
+
+/* START STOP UNIT(LoEj=1) 的 SRB：排空在途写 → 交付 AdoptRequest →
+   等 AdoptStagingAck（上限 3 秒）→ 按结果完成。 */
+BOOLEAN
+DiskQueueAdoptEjectSrb(
+    _In_ PVOID DeviceExtension,
+    _In_ PVOID Srb,
+    _In_ ULONG TargetId
+);
+
+VOID
 DiskFreeQueuedState(
     _In_ PVOID DeviceExtension
 );

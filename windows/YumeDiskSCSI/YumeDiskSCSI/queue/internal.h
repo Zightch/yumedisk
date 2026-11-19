@@ -16,11 +16,3 @@ DiskNextEventId(
     return (UINT64)InterlockedIncrement64(&Extension->NextEventId);
 }
 
-static __forceinline
-VOID
-DiskTickProgress(
-    _Inout_ PDEVICE_CONTEXT Extension
-)
-{
-    InterlockedIncrement64(&Extension->DebugProgressCounter);
-}

@@ -26,9 +26,6 @@
 .PARAMETER Verify
     只做状态检查：策略文件是否还在、YumeDisk 设备状态、最近的 3076/3077 事件。
 
-.PARAMETER Force
-    安全启动仍开启时也继续执行。官方要求先关闭安全启动，否则重启后策略可能被重新套用。
-
 .PARAMETER BackupRoot
     备份目录。默认是脚本所在目录下的 WindowsDriverPolicyBackup\<时间戳>\
 
@@ -48,7 +45,6 @@
 param(
     [switch]$Apply,
     [switch]$Verify,
-    [switch]$Force,
     [string]$BackupRoot
 )
 
@@ -185,19 +181,6 @@ if (-not (Test-IsAdmin)) {
     exit 1
 }
 
-# 安全启动检查
-$secureBoot = $null
-try { $secureBoot = Confirm-SecureBootUEFI } catch { $secureBoot = $null }
-if ($secureBoot -eq $true) {
-    Write-Host '检测到安全启动（Secure Boot）处于开启状态。' -ForegroundColor Yellow
-    Write-Host '微软官方步骤要求先关闭安全启动，否则重启后策略可能被重新套用。' -ForegroundColor Yellow
-    if (-not $Force) {
-        Write-Host '已中止。进 UEFI 关闭安全启动后重试，或加 -Force 强制继续。' -ForegroundColor Red
-        exit 2
-    }
-    Write-Host '已指定 -Force，继续执行。' -ForegroundColor DarkYellow
-}
-
 Write-Host ''
 Write-Host ('备份目录: ' + $BackupRoot) -ForegroundColor DarkGray
 Write-Host '[1] 扫描策略文件'
@@ -301,7 +284,6 @@ if ($ok -gt 0) {
     Write-Host '接下来：' -ForegroundColor White
     Write-Host '  1. 重启计算机（策略在启动时加载，必须重启才生效）'
     Write-Host '  2. 重启后运行本脚本的 -Verify 检查设备状态，或看设备管理器'
-    Write-Host '  3. 若原本关闭了安全启动，可按需重新开启'
     Write-Host ''
     Write-Host '注意：后续 Windows 功能更新有可能重新下发该策略，届时需再跑一次。' -ForegroundColor DarkYellow
     Write-Host ('回滚：把 ' + $backupDir + ' 里的 .cip 复制回原路径（EFI 需重新挂载）并重启。') -ForegroundColor DarkGray

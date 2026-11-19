@@ -38,7 +38,9 @@ pub(super) fn map_home_disk_list_item_snapshot(
 ) -> HomeDiskListItemSnapshot {
     let target_id = match runtime.status {
         DiskRuntimeStatus::Mounted { target_id } => Some(target_id),
-        DiskRuntimeStatus::Unmounted | DiskRuntimeStatus::Invalid { .. } => None,
+        DiskRuntimeStatus::Unmounted
+        | DiskRuntimeStatus::Syncing
+        | DiskRuntimeStatus::Invalid { .. } => None,
     };
     let runtime_snapshot = target_id.and_then(|value| runtime_by_target.get(&value));
 
@@ -51,7 +53,9 @@ pub(super) fn map_home_disk_list_item_snapshot(
         cache_busy: runtime_snapshot.map(is_write_busy).unwrap_or(false),
         invalid_reason: match &runtime.status {
             DiskRuntimeStatus::Invalid { reason } => Some(reason.clone()),
-            DiskRuntimeStatus::Unmounted | DiskRuntimeStatus::Mounted { .. } => None,
+            DiskRuntimeStatus::Unmounted
+            | DiskRuntimeStatus::Mounted { .. }
+            | DiskRuntimeStatus::Syncing => None,
         },
         status: runtime.status,
         online: runtime_snapshot

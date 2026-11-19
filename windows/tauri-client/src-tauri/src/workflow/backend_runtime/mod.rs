@@ -35,7 +35,7 @@ pub fn sync_runtime_state(
     let mut result = BackendRuntimeSyncResult::default();
 
     drain_disk_responses(backend, runtime_store, &mut result);
-    drain_disk_events(backend);
+    result.runtime_changed |= drain_disk_events(backend, runtime_store);
     drain_session_notices(backend, runtime_store, &mut result);
 
     result
@@ -51,10 +51,14 @@ fn drain_disk_responses(
     }
 }
 
-fn drain_disk_events(backend: &BackendContext) {
+fn drain_disk_events(backend: &BackendContext, runtime_store: &mut DiskRuntimeStore) -> bool {
+    let mut changed = false;
+
     while let Some(event) = backend.poll_managed_disk_event() {
-        apply_disk_event(&event);
+        changed |= apply_disk_event(backend, runtime_store, &event);
     }
+
+    changed
 }
 
 fn drain_session_notices(
@@ -97,9 +101,81 @@ fn apply_disk_response(
     }
 }
 
-fn apply_disk_event(event: &ManagedDiskEvent) {
+fn apply_disk_event(
+    backend: &BackendContext,
+    runtime_store: &mut DiskRuntimeStore,
+    event: &ManagedDiskEvent,
+) -> bool {
     match event.event_type {
-        ManagedDiskEventType::Reserved0 => {}
+        ManagedDiskEventType::Reserved0 => false,
+        ManagedDiskEventType::TargetRemoved => {
+            apply_target_removed(backend, runtime_store, event.target_id, false)
+        }
+        /* 系统弹出：驱动已经等在途写排空，接管成功并回 ack 后它才完成 SRB。 */
+        ManagedDiskEventType::AdoptRequest => {
+            apply_target_removed(backend, runtime_store, event.target_id, true)
+        }
+    }
+}
+
+/* 系统侧（任务栏“安全删除硬件”/设备管理器弹出）把 target 的设备移除了。
+   系统只负责把设备摘掉，AppKernel 里的盘和介质还归应用所有：这里按正常
+   拔出的顺序把 target 释放掉，再把 runtime 转回未挂载，否则 target 槽位
+   和介质句柄会一直挂着，磁盘无法重新挂载。 */
+fn apply_target_removed(
+    backend: &BackendContext,
+    runtime_store: &mut DiskRuntimeStore,
+    target_id: u32,
+    acknowledge_adopt: bool,
+) -> bool {
+    let Some(local_disk_id) = runtime_store
+        .find_runtime_mut_by_target_id(target_id)
+        .map(|runtime| runtime.local_disk_id().to_string())
+    else {
+        return false;
+    };
+
+    /* 先把 staging 里“已 ack、未提交”的记录接管到 media 的独立缓冲。
+       接管失败时驱动会让弹出失败、设备保留，这里也不能改动应用状态。 */
+    let adopt = backend.adopt_managed_disk_staging(target_id, std::time::Duration::from_secs(3));
+    if acknowledge_adopt {
+        let (status, adopted, remaining) = match adopt {
+            Some(outcome) => (0u32, outcome.accepted, outcome.remaining),
+            None => (1u32, 0, 0),
+        };
+        let acknowledged =
+            backend.report_managed_disk_staging_adopted(target_id, status, adopted, remaining);
+        if adopt.is_none() || !acknowledged {
+            return false;
+        }
+    }
+
+    let mut error_text = String::new();
+    let media = backend.remove_managed_disk_with_media(target_id, Some(&mut error_text));
+
+    let Some(runtime) = runtime_store.find_runtime_mut(&local_disk_id) else {
+        return true;
+    };
+
+    match media {
+        Some(media) if runtime.is_memory() => {
+            runtime.restore_media(media);
+            runtime.set_unmounted();
+            true
+        }
+        /* 网络盘的 cache 里还有已 ack、未写到远端的脏块：把介质停泊在
+           runtime 上，让它继续提交；磁盘进入“同步中”。 */
+        Some(media) if runtime.is_network() && (media.cache_busy() || media.adopted_count() > 0) => {
+            runtime.restore_media(media);
+            runtime.set_syncing();
+            true
+        }
+        Some(media) => {
+            drop(media);
+            detach_runtime_after_backend_loss(runtime)
+        }
+        /* 应用这一侧已经拿不到介质了，只能按后端丢失处理。 */
+        None => detach_runtime_after_backend_loss(runtime),
     }
 }
 
@@ -159,12 +235,10 @@ mod tests {
     use std::time::SystemTime;
     use std::time::UNIX_EPOCH;
 
-    use backend_rust::ManagedDiskEventType;
     use backend_rust::ManagedDiskResponseType;
     use backend_rust::ManagedSessionNoticeType;
 
     use super::MEMORY_MEDIA_LOST_REASON;
-    use super::apply_disk_event;
     use super::apply_disk_response;
     use super::apply_session_broken;
     use super::map_session_notice_failure_text;
@@ -338,16 +412,6 @@ mod tests {
         assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
     }
 
-    #[test]
-    fn reserved_disk_event_is_noop() {
-        apply_disk_event(&backend_rust::ManagedDiskEvent {
-            event_type: ManagedDiskEventType::Reserved0,
-            target_id: 17,
-            disk_runtime_id: 19,
-            flags: 0,
-            status: 0,
-        });
-    }
 
     fn create_temp_raw_file(size_bytes: u64) -> PathBuf {
         let path = unique_temp_path("backend-runtime.raw");

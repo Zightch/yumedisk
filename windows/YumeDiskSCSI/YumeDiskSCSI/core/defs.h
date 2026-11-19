@@ -142,7 +142,32 @@ typedef struct _YUME_DISK {
     BOOLEAN Removing;
     BOOLEAN ReadOnly;
     BOOLEAN PendingDataChangedUa;
+    /* 没有挂起的 event slot 时先把事件记在这里，应用下一次投递 slot 时立刻交付。
+       只保存最新一条：AdoptRequest 与 TargetRemoved 都是“最终状态”通知。 */
+    volatile LONG PendingEventKind;
+    LONG PendingEventStatus;
+    /* START STOP UNIT(LoEj=1) 的接管等待：flush worker 排空在途写后交付
+       AdoptRequest，应用回 AdoptStagingAck 时置 AdoptAckStatus 并 SetEvent。 */
+    KEVENT AdoptAckEvent;
+    volatile LONG AdoptAckReceived;
+    LONG AdoptAckStatus;
+    ULONG AdoptAckAdopted;
+    ULONG AdoptAckRemaining;
 } YUME_DISK, *PYUME_DISK;
+
+#define YUME_FLUSH_ALL_TARGETS 0xFFFFFFFFu
+
+/* SYNCHRONIZE CACHE / SRB_FUNCTION_FLUSH 排队项：flush 要等该 target 已接收的
+   写全部被应用 ack，不能在 HwStartIo 里阻塞，所以交给常驻 flush worker。
+   Adopt 为 TRUE 时是弹出请求（START STOP UNIT, LoEj=1）：同一 worker 先等
+   在途写排空，再交付 AdoptRequest 事件并等 AdoptStagingAck，最后完成 SRB。 */
+typedef struct _YUME_FLUSH_REQUEST {
+    LIST_ENTRY Link;
+    PVOID Srb;
+    ULONG TargetId;
+    ULONG TimeoutMs;
+    BOOLEAN Adopt;
+} YUME_FLUSH_REQUEST, *PYUME_FLUSH_REQUEST;
 
 typedef struct _DEVICE_CONTEXT {
     KSPIN_LOCK SessionLock;
@@ -151,45 +176,14 @@ typedef struct _DEVICE_CONTEXT {
     KSPIN_LOCK ControlEndpointLock;
     UINT64 ControlCompletionRoutine;
     ULONG MaxTargets;
+    /* flush worker */
+    KSPIN_LOCK FlushLock;
+    LIST_ENTRY FlushList;
+    KEVENT FlushEvent;
+    HANDLE FlushThreadHandle;
+    PVOID FlushThreadObject;
+    volatile LONG FlushStop;
     UINT64 CurrentSessionId;
     volatile LONG64 NextEventId;
-    volatile LONG64 DebugProgressCounter;
-    /* Settles refused by the ownership guard in DiskCompleteReadRequest /
-       DiskCompleteWriteRequest: *Rejected counts objects that no longer carry
-       their signature (already settled and freed), *Duplicated counts objects
-       whose Completed flag was already set. Both stay zero on a healthy path;
-       a non-zero value is the forensic trace of a path that would otherwise
-       have completed one SRB twice. See §3 条目 5 of
-       docs/tmp/todo-memory-disk-io-latency.md. */
-    volatile LONG64 DebugReadCompletionsRejected;
-    volatile LONG64 DebugReadDuplicated;
-    volatile LONG64 DebugWriteCompletionsRejected;
-    volatile LONG64 DebugWriteDuplicated;
-    volatile LONG64 DebugReadRequestsQueued;
-    volatile LONG64 DebugReadSlotsIssued;
-    volatile LONG64 DebugReadAcksApplied;
-    volatile LONG64 DebugReadRequestsCompleted;
-    volatile LONG64 DebugReadRequestsFailed;
-    volatile LONG64 DebugWriteRequestsQueued;
-    volatile LONG64 DebugWriteFragmentsIssued;
-    volatile LONG64 DebugWriteAcksApplied;
-    volatile LONG64 DebugWriteRequestsCompleted;
-    volatile LONG64 DebugWriteRequestsFailed;
     YUME_DISK Disk[YUMEDISK_MAX_TARGETS];
-    /* Where a read got its slot: inside the register call (a read was already
-       waiting) or from DiskQueueReadSrb (the slot was already posted). Kept
-       behind Disk[] on purpose: adding fields in front of the array moves the
-       queue spin locks onto a cache line shared with a per-I/O counter, and
-       that alone costs 3x throughput on the write path. Never put a counted
-       field back in front of Disk[]. */
-    volatile LONG64 DebugReadPairsAtRegister;
-    volatile LONG64 DebugReadPairsAtSrb;
-    /* Diagnostic split of one READ_BATCH submit: the ack settle (payload copy
-       plus the SRB completion it triggers) against the slot registration and
-       the drain that follows. Read through YUMEDISK_PATH_PROBE; QPC per command,
-       so this is a measurement build, not the shipped path. */
-    volatile LONG64 DebugReadAckTicks;
-    volatile LONG64 DebugReadAckSamples;
-    volatile LONG64 DebugReadRegisterTicks;
-    volatile LONG64 DebugReadRegisterSamples;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;

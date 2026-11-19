@@ -19,6 +19,7 @@ use std::time::Duration;
 use crate::backend::persistence_service;
 use crate::commands::window;
 use crate::state::client_state::ClientState;
+use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::workflow::backend_runtime;
 use crate::workflow::network_recovery;
 use crate::workflow::network_runtime;
@@ -34,6 +35,69 @@ const RUNTIME_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 fn show_main_window(app: &AppHandle) {
     let _ = window::request_or_show_main_window(app);
+}
+
+#[cfg(target_os = "windows")]
+fn confirm_exit_while_syncing(app: &AppHandle) -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut c_void,
+            text: *const u16,
+            caption: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+
+    const MB_OKCANCEL: u32 = 0x0001;
+    const MB_ICONWARNING: u32 = 0x0030;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+    const IDOK: i32 = 1;
+
+    let Some(state) = app.try_state::<state::client_state::ClientState>() else {
+        return true;
+    };
+    let syncing = {
+        let disk_catalog = state
+            .disk_catalog
+            .lock()
+            .expect("disk catalog mutex should not be poisoned");
+        disk_catalog
+            .runtime_store()
+            .snapshots()
+            .into_iter()
+            .filter(|snapshot| matches!(snapshot.status, DiskRuntimeStatus::Syncing))
+            .count()
+    };
+    if syncing == 0 {
+        return true;
+    }
+
+    let text: Vec<u16> = format!(
+        "还有 {} 个磁盘正在同步，退出会丢弃尚未提交的数据。
+仍要退出吗？",
+        syncing
+    )
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
+    let caption: Vec<u16> = "YumeDisk".encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND,
+        )
+    };
+    result == IDOK
+}
+
+#[cfg(not(target_os = "windows"))]
+fn confirm_exit_while_syncing(_app: &AppHandle) -> bool {
+    true
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -61,6 +125,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     tray.on_menu_event(|app, event: MenuEvent| match event.id().as_ref() {
         TRAY_OPEN_ID => show_main_window(app),
         TRAY_EXIT_ID => {
+            if !confirm_exit_while_syncing(app) {
+                return;
+            }
             if let Some(state) = app.try_state::<state::client_state::ClientState>() {
                 state.mark_exiting();
             }
@@ -114,7 +181,11 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
                     disk_catalog.runtime_store_mut(),
                     &state.network_client,
                 );
-                let changed = backend_result.runtime_changed || network_changed;
+                let syncing_changed = crate::workflow::runtime_disk::finalize_syncing_runtimes(
+                    disk_catalog.runtime_store_mut(),
+                );
+                let changed =
+                    backend_result.runtime_changed || network_changed || syncing_changed;
                 if changed {
                     let _ = persistence_service::save_client_state(
                         &state.backend,
@@ -265,6 +336,7 @@ pub fn run() {
             commands::disk::create_new_file_disk,
             commands::disk::mount_disk,
             commands::disk::eject_disk,
+            commands::disk::stop_disk_sync,
             commands::disk::delete_disk,
             commands::disk::undo_delete_disk,
             commands::disk::commit_deleted_disk,

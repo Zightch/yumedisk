@@ -72,7 +72,6 @@ ControlCompleteDirectSlot(
 {
     PCTRL_ASYNC_SLOT_REQUEST asyncRequest;
     PCTRL_FILE_CONTEXT context;
-    UINT64 completionTick;
     LONG ownerState;
 
     asyncRequest = (PCTRL_ASYNC_SLOT_REQUEST)(ULONG_PTR)CompletionContext;
@@ -88,34 +87,11 @@ ControlCompleteDirectSlot(
     }
 
     context = asyncRequest->SessionContext;
-    completionTick = ControlProbeQueryTicks();
     asyncRequest->CompletionStatus = Status;
     ownerState = InterlockedCompareExchange(&asyncRequest->CompletionState, 2, 0);
     if (ownerState == 1) {
-        UINT64 probeTick;
-        UINT64 probeCompleteTicks;
-        UINT64 probeReleaseTicks;
-
-        /* Temporary measurement: borrow the two unused PathProbe slots to
-           split WdfRequestComplete from the slot-request release (AppKernel
-           prints them as submit_q_us / irp_prep_us over Samples). */
-        probeTick = ControlProbeQueryTicks();
         (VOID)ControlCompleteAsyncSlotRequest(asyncRequest, Status);
-        probeCompleteTicks = ControlProbeQueryTicks() - probeTick;
-        probeTick = ControlProbeQueryTicks();
         ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
-        probeReleaseTicks = ControlProbeQueryTicks() - probeTick;
-
-        if (context != NULL) {
-            InterlockedAdd64(&context->PathProbe.SubmitQueueTicks, (LONG64)probeCompleteTicks);
-            InterlockedAdd64(&context->PathProbe.IrpPrepTicks, (LONG64)probeReleaseTicks);
-        }
-    }
-
-    if (context != NULL) {
-        InterlockedAdd64(
-            &context->PathProbe.CompletionTicks,
-            (LONG64)(ControlProbeQueryTicks() - completionTick));
     }
 }
 
@@ -140,7 +116,6 @@ ControlSubmitSlotMessage(
     UINT64 token;
     NTSTATUS status;
     LONG ownerState;
-    UINT64 callTick;
 
     context = AsyncRequest->SessionContext;
     submit = (PYUMEDISK_CONTROL_SUBMIT_ROUTINE)(ULONG_PTR)context->ControlSubmitRoutine;
@@ -155,17 +130,12 @@ ControlSubmitSlotMessage(
     AsyncRequest->CompletionStatus = STATUS_UNSUCCESSFUL;
     (VOID)InterlockedExchange64(&AsyncRequest->ActiveToken, (LONG64)token);
 
-    callTick = ControlProbeQueryTicks();
     status = submit(
         context->ControlMiniportContext,
         (UINT64)(ULONG_PTR)AsyncRequest,
         (PYUMEDISK_MESSAGE)AsyncRequest->MessageBuffer,
         AsyncRequest->MessageBufferSize,
         token);
-    InterlockedAdd64(
-        &context->PathProbe.CallDriverTicks,
-        (LONG64)(ControlProbeQueryTicks() - callTick));
-    InterlockedIncrement64(&context->PathProbe.SlotSamples);
 
     ownerState = InterlockedCompareExchange(&AsyncRequest->CompletionState, 1, 0);
     if (ownerState == 2) {

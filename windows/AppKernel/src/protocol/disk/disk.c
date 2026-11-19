@@ -140,22 +140,26 @@ AK_STATUS AkProtocolNotifyDataChanged(
     return status;
 }
 
-AK_STATUS AkProtocolQueryDebugState(
+AK_STATUS AkProtocolAdoptStagingAck(
     HANDLE file,
     UINT64 session_id,
-    YUMEDISK_DEBUG_STATE* out_debug_state)
+    UINT32 target_id,
+    LONG adopt_status,
+    UINT32 adopted_count,
+    UINT32 remaining_count)
 {
     AK_PROTOCOL_MESSAGE_BUFFER buffer;
+    PYUMEDISK_ADOPT_STAGING_ACK payload;
     AK_STATUS status;
 
-    if (out_debug_state == NULL) {
+    if (target_id > YUMEDISK_MAX_USABLE_TARGET_ID) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
     status = AkProtocolMessageAllocate(
-        YumeDiskCommandQueryDebugState,
+        YumeDiskCommandAdoptStagingAck,
+        sizeof(YUMEDISK_ADOPT_STAGING_ACK),
         0u,
-        (ULONG)sizeof(YUMEDISK_DEBUG_STATE),
         &buffer);
     if (status != AK_STATUS_SUCCESS) {
         return status;
@@ -163,26 +167,24 @@ AK_STATUS AkProtocolQueryDebugState(
 
     status = AkProtocolMessageReset(
         &buffer,
-        YumeDiskCommandQueryDebugState,
-        0u,
+        YumeDiskCommandAdoptStagingAck,
+        sizeof(YUMEDISK_ADOPT_STAGING_ACK),
         session_id,
         0ull,
-        0u,
+        target_id,
         0u);
     if (status != AK_STATUS_SUCCESS) {
         AkProtocolMessageRelease(&buffer);
         return status;
     }
 
-    status = AkProtocolSendShortCommand(file, &buffer);
-    if (status == AK_STATUS_SUCCESS) {
-        if (buffer.Message->Header.PayloadLength < sizeof(YUMEDISK_DEBUG_STATE)) {
-            status = AK_STATUS_UNSUCCESSFUL;
-        } else {
-            *out_debug_state = *(const YUMEDISK_DEBUG_STATE*)buffer.Message->Payload;
-        }
-    }
+    payload = (PYUMEDISK_ADOPT_STAGING_ACK)buffer.Message->Payload;
+    payload->Status = adopt_status;
+    payload->AdoptedCount = adopted_count;
+    payload->RemainingCount = remaining_count;
+    payload->Reserved = 0u;
 
+    status = AkProtocolSendShortCommand(file, &buffer);
     AkProtocolMessageRelease(&buffer);
     return status;
 }

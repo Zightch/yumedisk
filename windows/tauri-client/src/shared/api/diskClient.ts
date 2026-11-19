@@ -13,6 +13,7 @@ import type {
   UndoDeleteDiskRequest,
   CommitDeletedDiskRequest,
   EjectDiskRequest,
+  StopDiskSyncRequest,
   HomeDiskListSnapshot,
   PickRawFilePathResponse,
   RetryInvalidNetworkDisksResponse,
@@ -65,6 +66,12 @@ export async function ejectDisk(
   request: EjectDiskRequest,
 ): Promise<void> {
   return invoke<void>("eject_disk", { request });
+}
+
+export async function stopDiskSync(
+  request: StopDiskSyncRequest,
+): Promise<void> {
+  return invoke<void>("stop_disk_sync", { request });
 }
 
 export async function deleteDisk(

@@ -54,7 +54,13 @@ static AK_STATUS AkDiskValidateDiskEvent(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    return AK_STATUS_INVALID_PARAMETER;
+    if (event_record->EventKind != (UINT32)YumeDiskDiskEventReserved0 &&
+        event_record->EventKind != (UINT32)YumeDiskDiskEventTargetRemoved &&
+        event_record->EventKind != (UINT32)YumeDiskDiskEventAdoptRequest) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    return AK_STATUS_SUCCESS;
 }
 
 static AK_STATUS AkDiskPostEventSlotAsync(
@@ -149,6 +155,21 @@ static AK_STATUS AkDiskHandleEventSlotCompletion(
         (void)memset(&slot_context->Event, 0, sizeof(slot_context->Event));
         slot_context->RetryTick = 0u;
         return AK_STATUS_SUCCESS;
+    }
+
+    if ((disk->DiskOps.on_event != NULL) &&
+        ((slot_context->Event.EventKind == (UINT32)YumeDiskDiskEventTargetRemoved) ||
+         (slot_context->Event.EventKind == (UINT32)YumeDiskDiskEventAdoptRequest) ||
+         (slot_context->Event.EventKind == (UINT32)YumeDiskDiskEventReserved0))) {
+        AK_DISK_EVENT event;
+
+        (void)memset(&event, 0, sizeof(event));
+        event.Type = (AK_DISK_EVENT_TYPE)slot_context->Event.EventKind;
+        event.TargetId = disk->Params.TargetId;
+        event.DiskRuntimeId = disk->State.DiskRuntimeId;
+        event.Flags = slot_context->Event.Flags;
+        event.Status = slot_context->Event.Status;
+        disk->DiskOps.on_event(disk->DiskCtx, &event);
     }
 
     (void)memset(&slot_context->Event, 0, sizeof(slot_context->Event));

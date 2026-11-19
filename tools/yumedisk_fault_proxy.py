@@ -162,7 +162,7 @@ def opcode_name(opcode: Optional[int]) -> str:
 class FaultConfig:
     name: str = "none"
     direction: str = "s2c"
-    opcode: Optional[int] = None
+    opcodes: tuple[int, ...] = ()
     occurrence: int = 1
     session_id: Optional[int] = None
     disk_id: Optional[str] = None
@@ -355,7 +355,7 @@ class FaultController:
             return False
         if config.direction not in {"both", direction}:
             return False
-        if config.opcode is not None and info.get("opcode_value") != config.opcode:
+        if config.opcodes and info.get("opcode_value") not in config.opcodes:
             return False
         if config.session_id is not None and info.get("session_id") != config.session_id:
             return False
@@ -737,26 +737,30 @@ class ThreadingProxyServer(socketserver.ThreadingTCPServer):
         super().__init__(address, handler_class)
 
 
-def parse_opcode(value: Optional[str]) -> Optional[int]:
+def parse_opcodes(value: Optional[str]) -> tuple[int, ...]:
     if value is None:
-        return None
-    normalized = value.lower()
-    if normalized in OPCODES:
-        return OPCODES[normalized]
-    return int(value, 0)
+        return ()
+    opcodes = []
+    for item in value.split(","):
+        normalized = item.strip().lower()
+        if not normalized:
+            raise ValueError(f"invalid opcode list: {value}")
+        opcodes.append(OPCODES[normalized] if normalized in OPCODES else int(normalized, 0))
+    return tuple(opcodes)
 
 
 def build_fault_from_args(args: argparse.Namespace) -> FaultConfig:
     name = args.fault
-    opcode = parse_opcode(args.op)
-    if name in {"session-describe-reserved", "session-describe-size"} and opcode is None:
-        opcode = OPCODES["session-describe"]
-    if name in {"auth-failed"} and opcode is None:
-        opcode = OPCODES["auth-finish"]
-    if name == "open-rejected" and opcode is None:
-        opcode = OPCODES["session-open"]
-    if name == "session-close" and opcode is None:
-        opcode = OPCODES["read-at"]
+    opcodes = parse_opcodes(args.op)
+    if not opcodes:
+        if name in {"session-describe-reserved", "session-describe-size"}:
+            opcodes = (OPCODES["session-describe"],)
+        elif name == "auth-failed":
+            opcodes = (OPCODES["auth-finish"],)
+        elif name == "open-rejected":
+            opcodes = (OPCODES["session-open"],)
+        elif name == "session-close":
+            opcodes = (OPCODES["read-at"],)
     status = args.status
     if status is not None:
         status = int(status, 0)
@@ -765,7 +769,7 @@ def build_fault_from_args(args: argparse.Namespace) -> FaultConfig:
     return FaultConfig(
         name=name,
         direction=args.direction,
-        opcode=opcode,
+        opcodes=opcodes,
         occurrence=args.occurrence,
         session_id=session_id,
         disk_id=args.disk_id,
@@ -781,7 +785,7 @@ def add_fault_arguments(parser: argparse.ArgumentParser, *, include_name: bool) 
     if include_name:
         parser.add_argument("fault", choices=sorted(FAULTS))
     parser.add_argument("--direction", choices=("c2s", "s2c", "both"), default="s2c")
-    parser.add_argument("--op", help="opcode name such as session-describe, or integer")
+    parser.add_argument("--op", help="comma separated opcode names such as read-at,write-at, or integers")
     parser.add_argument("--occurrence", type=int, default=1, help="1-based match; 0 means every match")
     parser.add_argument("--session-id", help="only match this protocol session id")
     parser.add_argument("--disk-id", help="only match this tracked 16-character disk id")

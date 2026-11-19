@@ -32,6 +32,12 @@ DiskResetQueueTargetState(
     Disk->EventSlot.KernelVa = 0ull;
     Disk->EventSlot.Capacity = 0u;
     Disk->EventSlot.Flags = 0u;
+    Disk->PendingEventKind = 0;
+    Disk->PendingEventStatus = 0;
+    Disk->AdoptAckReceived = 0;
+    Disk->AdoptAckStatus = STATUS_PENDING;
+    Disk->AdoptAckAdopted = 0u;
+    Disk->AdoptAckRemaining = 0u;
 }
 
 static
@@ -159,28 +165,13 @@ DiskInitializeQueueState(
     ULONG index;
 
     Extension->NextEventId = 0;
-    Extension->DebugProgressCounter = 0;
-    Extension->DebugReadCompletionsRejected = 0;
-    Extension->DebugReadDuplicated = 0;
-    Extension->DebugWriteCompletionsRejected = 0;
-    Extension->DebugWriteDuplicated = 0;
-    Extension->DebugReadRequestsQueued = 0;
-    Extension->DebugReadSlotsIssued = 0;
-    Extension->DebugReadAcksApplied = 0;
-    Extension->DebugReadRequestsCompleted = 0;
-    Extension->DebugReadRequestsFailed = 0;
-    Extension->DebugWriteRequestsQueued = 0;
-    Extension->DebugWriteFragmentsIssued = 0;
-    Extension->DebugWriteAcksApplied = 0;
-    Extension->DebugWriteRequestsCompleted = 0;
-    Extension->DebugWriteRequestsFailed = 0;
-    Extension->DebugReadAckTicks = 0;
-    Extension->DebugReadAckSamples = 0;
-    Extension->DebugReadRegisterTicks = 0;
-    Extension->DebugReadRegisterSamples = 0;
 
     for (index = 0; index < Extension->MaxTargets; ++index) {
         DiskResetQueueTargetState(&Extension->Disk[index]);
+        KeInitializeEvent(
+            &Extension->Disk[index].AdoptAckEvent,
+            NotificationEvent,
+            FALSE);
     }
 }
 
@@ -261,4 +252,346 @@ DiskCompleteAllPendingIo(
 )
 {
     DiskCompleteAllPending(DeviceExtension, Status);
+}
+
+/* Flush worker: SYNCHRONIZE CACHE / SRB_FUNCTION_FLUSH 要等该 target 已接收的
+   写全部被应用 ack。HwStartIo 不能阻塞，所以请求排队，由常驻线程轮询
+   PendingWriteCount 归零后完成 SRB。 */
+
+#define YUME_FLUSH_TIMEOUT_MS 30000u
+#define YUME_FLUSH_POLL_MS 1u
+/* 弹出路径：等在途写排空的预算与等应用 AdoptStagingAck 的预算分开计。 */
+#define YUME_ADOPT_DRAIN_TIMEOUT_MS 30000u
+#define YUME_ADOPT_ACK_TIMEOUT_MS 3000u
+
+static
+ULONG
+DiskReadPendingWriteCount(
+    _In_ PDEVICE_CONTEXT Extension,
+    _In_ ULONG TargetId
+)
+{
+    KIRQL oldIrql;
+    ULONG count;
+
+    if (TargetId >= Extension->MaxTargets) {
+        return 0;
+    }
+
+    KeAcquireSpinLock(&Extension->Disk[TargetId].Queue.WriteQueueLock, &oldIrql);
+    count = Extension->Disk[TargetId].Queue.PendingWriteCount;
+    KeReleaseSpinLock(&Extension->Disk[TargetId].Queue.WriteQueueLock, oldIrql);
+    return count;
+}
+
+static
+BOOLEAN
+DiskFlushTargetDrained(
+    _In_ PDEVICE_CONTEXT Extension,
+    _In_ ULONG TargetId
+)
+{
+    ULONG index;
+
+    if (TargetId != YUME_FLUSH_ALL_TARGETS) {
+        return DiskReadPendingWriteCount(Extension, TargetId) == 0;
+    }
+
+    for (index = 0; index < Extension->MaxTargets; ++index) {
+        if (DiskReadPendingWriteCount(Extension, index) != 0) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+static
+BOOLEAN
+DiskWaitFlushDrained(
+    _In_ PDEVICE_CONTEXT Extension,
+    _In_ ULONG TargetId,
+    _In_ ULONG TimeoutMs
+)
+{
+    LARGE_INTEGER interval;
+    ULONG waitedMs;
+
+    interval.QuadPart = -(LONGLONG)YUME_FLUSH_POLL_MS * 10000;
+    waitedMs = 0;
+    while (!DiskFlushTargetDrained(Extension, TargetId)) {
+        if (InterlockedCompareExchange(&Extension->FlushStop, 1, 1) == 1) {
+            return FALSE;
+        }
+        if (waitedMs >= TimeoutMs) {
+            return FALSE;
+        }
+        KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        waitedMs += YUME_FLUSH_POLL_MS;
+    }
+
+    return TRUE;
+}
+
+/* 弹出 SRB 的第二段等待：先在途写排空（DiskWaitFlushDrained），
+   再交付 AdoptRequest 让应用把 staging 接管到自己的缓冲，等它回
+   AdoptStagingAck。3 秒内没有 ack 或 ack 报错都按弹出失败处理。 */
+static
+BOOLEAN
+DiskWaitAdoptAck(
+    _In_ PDEVICE_CONTEXT Extension,
+    _In_ ULONG TargetId
+)
+{
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+    PYUME_DISK disk;
+
+    if (TargetId >= Extension->MaxTargets) {
+        return FALSE;
+    }
+
+    disk = &Extension->Disk[TargetId];
+    KeClearEvent(&disk->AdoptAckEvent);
+    InterlockedExchange(&disk->AdoptAckReceived, 0);
+    disk->AdoptAckStatus = STATUS_PENDING;
+
+    DiskDeliverEventOrLatch(
+        Extension,
+        TargetId,
+        YumeDiskDiskEventAdoptRequest,
+        STATUS_SUCCESS);
+
+    timeout.QuadPart = -(LONGLONG)YUME_ADOPT_ACK_TIMEOUT_MS * 10000;
+    status = KeWaitForSingleObject(
+        &disk->AdoptAckEvent,
+        Executive,
+        KernelMode,
+        FALSE,
+        &timeout);
+    if (status != STATUS_SUCCESS) {
+        return FALSE;
+    }
+
+    return disk->AdoptAckStatus == STATUS_SUCCESS;
+}
+
+static
+VOID
+DiskCompleteFlushRequest(
+    _In_ PDEVICE_CONTEXT Extension,
+    _In_ PYUME_FLUSH_REQUEST Request,
+    _In_ BOOLEAN Success
+)
+{
+    PSTORAGE_REQUEST_BLOCK srb;
+
+    srb = (PSTORAGE_REQUEST_BLOCK)Request->Srb;
+    if (srb != NULL) {
+        srb->SrbStatus = Success ? SRB_STATUS_SUCCESS : SRB_STATUS_ERROR;
+        StorPortNotification(RequestComplete, Extension, srb);
+    }
+}
+
+static
+VOID
+DiskCancelFlushRequests(
+    _In_ PDEVICE_CONTEXT Extension
+)
+{
+    LIST_ENTRY local;
+    PLIST_ENTRY entry;
+    KIRQL oldIrql;
+
+    InitializeListHead(&local);
+    KeAcquireSpinLock(&Extension->FlushLock, &oldIrql);
+    while (!IsListEmpty(&Extension->FlushList)) {
+        entry = RemoveHeadList(&Extension->FlushList);
+        InsertTailList(&local, entry);
+    }
+    KeReleaseSpinLock(&Extension->FlushLock, oldIrql);
+
+    while (!IsListEmpty(&local)) {
+        PYUME_FLUSH_REQUEST request;
+
+        request = CONTAINING_RECORD(RemoveHeadList(&local), YUME_FLUSH_REQUEST, Link);
+        DiskCompleteFlushRequest(Extension, request, FALSE);
+        DiskFree(request);
+    }
+}
+
+static
+VOID
+DiskFlushThread(
+    _In_ PVOID Context
+)
+{
+    PDEVICE_CONTEXT extension;
+
+    extension = (PDEVICE_CONTEXT)Context;
+    for (;;) {
+        LIST_ENTRY local;
+        BOOLEAN empty;
+        KIRQL oldIrql;
+
+        KeWaitForSingleObject(&extension->FlushEvent, Executive, KernelMode, FALSE, NULL);
+        if (InterlockedCompareExchange(&extension->FlushStop, 1, 1) == 1) {
+            break;
+        }
+
+        InitializeListHead(&local);
+        KeAcquireSpinLock(&extension->FlushLock, &oldIrql);
+        while (!IsListEmpty(&extension->FlushList)) {
+            InsertTailList(&local, RemoveHeadList(&extension->FlushList));
+        }
+        empty = IsListEmpty(&extension->FlushList);
+        if (empty) {
+            KeResetEvent(&extension->FlushEvent);
+        }
+        KeReleaseSpinLock(&extension->FlushLock, oldIrql);
+
+        while (!IsListEmpty(&local)) {
+            PYUME_FLUSH_REQUEST request;
+            BOOLEAN drained;
+
+            request = CONTAINING_RECORD(RemoveHeadList(&local), YUME_FLUSH_REQUEST, Link);
+            drained = DiskWaitFlushDrained(extension, request->TargetId, request->TimeoutMs);
+            if (drained && request->Adopt) {
+                drained = DiskWaitAdoptAck(extension, request->TargetId);
+            }
+            DiskCompleteFlushRequest(extension, request, drained);
+            DiskFree(request);
+        }
+    }
+
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+VOID
+DiskInitializeFlushWorker(
+    _In_ PDEVICE_CONTEXT Extension
+)
+{
+    NTSTATUS status;
+
+    KeInitializeSpinLock(&Extension->FlushLock);
+    InitializeListHead(&Extension->FlushList);
+    KeInitializeEvent(&Extension->FlushEvent, NotificationEvent, FALSE);
+    Extension->FlushStop = 0;
+    Extension->FlushThreadHandle = NULL;
+    Extension->FlushThreadObject = NULL;
+
+    status = PsCreateSystemThread(
+        &Extension->FlushThreadHandle,
+        THREAD_ALL_ACCESS,
+        NULL,
+        NULL,
+        NULL,
+        DiskFlushThread,
+        Extension);
+    if (!NT_SUCCESS(status)) {
+        Extension->FlushThreadHandle = NULL;
+        return;
+    }
+
+    (VOID)ObReferenceObjectByHandle(
+        Extension->FlushThreadHandle,
+        THREAD_ALL_ACCESS,
+        NULL,
+        KernelMode,
+        &Extension->FlushThreadObject,
+        NULL);
+}
+
+VOID
+DiskShutdownFlushWorker(
+    _In_ PDEVICE_CONTEXT Extension
+)
+{
+    InterlockedExchange(&Extension->FlushStop, 1);
+    KeSetEvent(&Extension->FlushEvent, IO_NO_INCREMENT, FALSE);
+
+    if (Extension->FlushThreadObject != NULL) {
+        KeWaitForSingleObject(
+            Extension->FlushThreadObject,
+            Executive,
+            KernelMode,
+            FALSE,
+            NULL);
+        ObDereferenceObject(Extension->FlushThreadObject);
+        Extension->FlushThreadObject = NULL;
+    }
+
+    if (Extension->FlushThreadHandle != NULL) {
+        ZwClose(Extension->FlushThreadHandle);
+        Extension->FlushThreadHandle = NULL;
+    }
+
+    DiskCancelFlushRequests(Extension);
+}
+
+/* START STOP UNIT(LoEj=1)：排进同一个 worker，先等排空再等接管 ack。 */
+BOOLEAN
+DiskQueueAdoptEjectSrb(
+    _In_ PVOID DeviceExtension,
+    _In_ PVOID Srb,
+    _In_ ULONG TargetId
+)
+{
+    PDEVICE_CONTEXT extension;
+    PYUME_FLUSH_REQUEST request;
+    KIRQL oldIrql;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    if (extension->FlushThreadHandle == NULL) {
+        return FALSE;
+    }
+
+    request = (PYUME_FLUSH_REQUEST)DiskAlloc(sizeof(*request));
+    if (request == NULL) {
+        return FALSE;
+    }
+    RtlZeroMemory(request, sizeof(*request));
+    request->Srb = Srb;
+    request->TargetId = TargetId;
+    request->TimeoutMs = YUME_ADOPT_DRAIN_TIMEOUT_MS;
+    request->Adopt = TRUE;
+
+    KeAcquireSpinLock(&extension->FlushLock, &oldIrql);
+    InsertTailList(&extension->FlushList, &request->Link);
+    KeReleaseSpinLock(&extension->FlushLock, oldIrql);
+    KeSetEvent(&extension->FlushEvent, IO_NO_INCREMENT, FALSE);
+    return TRUE;
+}
+
+BOOLEAN
+DiskQueueFlushSrb(
+    _In_ PVOID DeviceExtension,
+    _In_ PVOID Srb,
+    _In_ ULONG TargetId
+)
+{
+    PDEVICE_CONTEXT extension;
+    PYUME_FLUSH_REQUEST request;
+    KIRQL oldIrql;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    if (extension->FlushThreadHandle == NULL) {
+        return FALSE;
+    }
+
+    request = (PYUME_FLUSH_REQUEST)DiskAlloc(sizeof(*request));
+    if (request == NULL) {
+        return FALSE;
+    }
+    RtlZeroMemory(request, sizeof(*request));
+    request->Srb = Srb;
+    request->TargetId = TargetId;
+    request->TimeoutMs = YUME_FLUSH_TIMEOUT_MS;
+
+    KeAcquireSpinLock(&extension->FlushLock, &oldIrql);
+    InsertTailList(&extension->FlushList, &request->Link);
+    KeReleaseSpinLock(&extension->FlushLock, oldIrql);
+    KeSetEvent(&extension->FlushEvent, IO_NO_INCREMENT, FALSE);
+    return TRUE;
 }

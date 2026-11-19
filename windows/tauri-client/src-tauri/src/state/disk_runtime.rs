@@ -15,6 +15,9 @@ pub enum FileMediaKind {
 pub enum DiskRuntimeStatus {
     Unmounted,
     Mounted { target_id: u32 },
+    /// 系统弹出后，目标已经释放，但介质（网络盘 cache/队列）里还有数据没提交。
+    /// 只有网络盘会进入这个状态；挂载、编辑、删除在同步完成或用户停止之前都不可用。
+    Syncing,
     Invalid { reason: String },
 }
 
@@ -349,14 +352,22 @@ impl DiskRuntime {
     pub fn mounted_target_id(&self) -> Option<u32> {
         match self.status() {
             DiskRuntimeStatus::Mounted { target_id } => Some(*target_id),
-            DiskRuntimeStatus::Unmounted | DiskRuntimeStatus::Invalid { .. } => None,
+            DiskRuntimeStatus::Unmounted
+            | DiskRuntimeStatus::Syncing
+            | DiskRuntimeStatus::Invalid { .. } => None,
         }
+    }
+
+    pub fn is_syncing(&self) -> bool {
+        matches!(self.status(), DiskRuntimeStatus::Syncing)
     }
 
     pub fn invalid_reason(&self) -> Option<&str> {
         match self.status() {
             DiskRuntimeStatus::Invalid { reason } => Some(reason.as_str()),
-            DiskRuntimeStatus::Unmounted | DiskRuntimeStatus::Mounted { .. } => None,
+            DiskRuntimeStatus::Unmounted
+            | DiskRuntimeStatus::Mounted { .. }
+            | DiskRuntimeStatus::Syncing => None,
         }
     }
 
@@ -419,6 +430,11 @@ impl DiskRuntime {
 
     pub fn set_unmounted(&mut self) {
         self.state = DiskRuntimeStatus::Unmounted;
+    }
+
+    /// 系统弹出后还有未提交数据：目标已释放，媒体实例留在 runtime 上继续提交。
+    pub fn set_syncing(&mut self) {
+        self.state = DiskRuntimeStatus::Syncing;
     }
 
     pub fn set_memory_invalid(&mut self, reason: String) {
