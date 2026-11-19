@@ -149,6 +149,25 @@ DiskCompleteTargetPendingInternal(
 }
 
 VOID
+DiskResetTargetQueueState(
+    _In_ PVOID DeviceExtension,
+    _In_ ULONG TargetId
+)
+{
+    PDEVICE_CONTEXT extension;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    if (TargetId >= extension->MaxTargets) {
+        return;
+    }
+
+    /* A target id can be reused right after RemoveDisk. Clearing the latches
+       here keeps a late TargetRemoved for the previous instance from being
+       delivered to the new disk. */
+    DiskResetQueueTargetState(&extension->Disk[TargetId]);
+}
+
+VOID
 DiskInitializeQueueState(
     _Out_ PDEVICE_CONTEXT Extension
 )

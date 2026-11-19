@@ -8,6 +8,12 @@ DiskInitializeQueueState(
 );
 
 VOID
+DiskResetTargetQueueState(
+    _In_ PVOID DeviceExtension,
+    _In_ ULONG TargetId
+);
+
+VOID
 DiskInitializeFlushWorker(
     _In_ PDEVICE_CONTEXT Extension
 );

@@ -137,6 +137,7 @@ DiskHandleCreateDisk(
     }
 
     DiskResetDiskStorage(disk);
+    DiskResetTargetQueueState(Extension, request->TargetId);
     diskSize = request->SectorCount * request->SectorSize;
 
     mediaBase = NULL;
