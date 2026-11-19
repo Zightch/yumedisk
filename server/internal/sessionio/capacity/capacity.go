@@ -1,4 +1,4 @@
-package sessionio
+package capacity
 
 import (
 	"context"
@@ -9,21 +9,21 @@ import (
 	"time"
 )
 
-// capacitySampleInterval 是已交付字节的采样间隔。100 ms 一拍，proto 的
+// sampleInterval 是已交付字节的采样间隔。100 ms 一拍，proto 的
 // 滑动窗口取 200 拍（20 秒）的最大值。
-const capacitySampleInterval = 100 * time.Millisecond
+const sampleInterval = 100 * time.Millisecond
 
-var capacityLogEnabled = os.Getenv("YUMEDISK_CAPACITY_LOG") != ""
+var logEnabled = os.Getenv("YUMEDISK_CAPACITY_LOG") != ""
 
-// startCapacitySampler 定期读连接的已交付/已发送字节数，算出差分速率并喂给
+// StartSampler 定期读连接的已交付/已发送字节数，算出差分速率并喂给
 // proto 的窗口估计。非 TCP 连接、TLS 取不到下层连接、或平台不支持时直接返回。
-func (r *Runtime) startCapacitySampler(ctx context.Context, conn net.Conn) {
+func (e *Estimator) StartSampler(ctx context.Context, conn net.Conn) {
 	tcp := unwrapTCPConn(conn)
 	if tcp == nil {
 		return
 	}
 	go func() {
-		ticker := time.NewTicker(capacitySampleInterval)
+		ticker := time.NewTicker(sampleInterval)
 		defer ticker.Stop()
 		var lastBytes uint64
 		var lastAt time.Time
@@ -47,12 +47,12 @@ func (r *Runtime) startCapacitySampler(ctx context.Context, conn net.Conn) {
 					}
 					lastBytes, lastAt, haveBaseline = bytes, now, true
 				}
-				r.bandwidth.observe(rate)
-				if capacityLogEnabled && ticks%8 == 0 {
+				e.Observe(rate)
+				if logEnabled && ticks%8 == 0 {
 					log.Printf(
 						"delivered sample=%.3f window=%.3f",
 						rate,
-						r.bandwidth.gbps(),
+						e.Gbps(),
 					)
 				}
 			}

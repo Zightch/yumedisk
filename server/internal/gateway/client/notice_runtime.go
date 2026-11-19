@@ -7,6 +7,7 @@ import (
 	clientsession "yumedisk/server/internal/gateway/client/session"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/sessionio"
+	"yumedisk/server/internal/sessionio/writer"
 )
 
 // RuntimeIndex is the single connection-id to transport-runtime index. The
@@ -22,7 +23,7 @@ type RuntimeIndex interface {
 // used by the session close and data-changed notices.
 type NoticeRuntime struct {
 	logPrefix string
-	gate      *sessionio.NoticeGate
+	gate      *writer.NoticeGate
 
 	mu       sync.RWMutex
 	runtimes map[uint64]*sessionio.Runtime
@@ -37,7 +38,7 @@ var (
 func NewNoticeRuntime(logPrefix string) *NoticeRuntime {
 	return &NoticeRuntime{
 		logPrefix: logPrefix,
-		gate:      sessionio.NewNoticeGate(),
+		gate:      writer.NewNoticeGate(),
 		runtimes:  make(map[uint64]*sessionio.Runtime),
 	}
 }
@@ -71,7 +72,7 @@ func (n *NoticeRuntime) ResetConnection(connectionID uint64) {
 func (n *NoticeRuntime) NotifySessionClosed(sessionID uint64, clientConnectionID uint64, body []byte) {
 	var runtime *sessionio.Runtime
 	dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
-	err := n.gate.SendClosed(sessionio.NoticeKey{
+	err := n.gate.SendClosed(writer.NoticeKey{
 		ConnectionID: clientConnectionID,
 		SessionID:    sessionID,
 	}, func() error {
@@ -94,7 +95,7 @@ func (n *NoticeRuntime) NotifySessionClosed(sessionID uint64, clientConnectionID
 
 func (n *NoticeRuntime) NotifySessionDataChanged(sessionID uint64, clientConnectionID uint64) {
 	var runtime *sessionio.Runtime
-	err := n.gate.SendDataChanged(sessionio.NoticeKey{
+	err := n.gate.SendDataChanged(writer.NoticeKey{
 		ConnectionID: clientConnectionID,
 		SessionID:    sessionID,
 	}, func() error {

@@ -11,6 +11,7 @@ import (
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
+	"yumedisk/server/internal/sessionio/frameclass"
 )
 
 func TestPauseAckWaitsForAdmittedWrite(t *testing.T) {
@@ -27,7 +28,7 @@ func TestPauseAckWaitsForAdmittedWrite(t *testing.T) {
 
 	serverConn, clientConn := net.Pipe()
 	handler := newDataPlaneHandler(31, core.SessionService(), nil)
-	runtime := sessionio.NewRuntimeWithProfile(serverConn, handler, sessionio.StorerLinkProfile, 0)
+	runtime := sessionio.NewRuntimeWithProfile(serverConn, handler, frameclass.StorerLinkProfile, 0)
 	handler.setRuntime(runtime)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
@@ -117,7 +118,7 @@ func TestPauseDrainTimeoutRollsBackAndStopsConnection(t *testing.T) {
 
 	serverConn, clientConn := net.Pipe()
 	handler := newDataPlaneHandler(32, core.SessionService(), nil)
-	runtime := sessionio.NewRuntimeWithProfile(serverConn, handler, sessionio.StorerLinkProfile, 0)
+	runtime := sessionio.NewRuntimeWithProfile(serverConn, handler, frameclass.StorerLinkProfile, 0)
 	handler.setRuntime(runtime)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()

@@ -11,7 +11,7 @@ import (
 
 	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/sessionio"
+	"yumedisk/server/internal/sessionio/writer"
 )
 
 func TestDataPlaneRoundTripPassesThroughOpaqueRequestStatusAndResponse(t *testing.T) {
@@ -190,7 +190,7 @@ func TestDataPlaneCloseNoticeDoesNotWaitForFullUrgentQueue(t *testing.T) {
 	queueFull := false
 	for index := 0; index < 64; index++ {
 		if err := registry.DataPlane().SendNotice(9, uint64(index+1), proto.OpSessionCloseNotice, body); err != nil {
-			if !errors.Is(err, sessionio.ErrOutputQueueFull) {
+			if !errors.Is(err, writer.ErrOutputQueueFull) {
 				t.Fatalf("enqueue close notice %d: %v", index, err)
 			}
 			queueFull = true
@@ -207,7 +207,7 @@ func TestDataPlaneCloseNoticeDoesNotWaitForFullUrgentQueue(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if !errors.Is(err, sessionio.ErrOutputQueueFull) {
+		if !errors.Is(err, writer.ErrOutputQueueFull) {
 			t.Fatalf("unexpected full urgent queue error: %v", err)
 		}
 	case <-time.After(200 * time.Millisecond):

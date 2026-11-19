@@ -13,6 +13,8 @@ import (
 	"yumedisk/server/internal/proto"
 	serversession "yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
+	"yumedisk/server/internal/sessionio/frameclass"
+	"yumedisk/server/internal/sessionio/writer"
 )
 
 type Handler struct {
@@ -72,7 +74,7 @@ func (h *Handler) HandlePayload(state *connectionpkg.State, payload []byte) ([]b
 	return h.handleParsedPayload(state, header, body)
 }
 
-func (h *Handler) HandleFrame(state *connectionpkg.State, frame sessionio.Frame) ([]byte, error) {
+func (h *Handler) HandleFrame(state *connectionpkg.State, frame frameclass.Frame) ([]byte, error) {
 	return h.handleParsedPayload(state, frame.Header, frame.Body)
 }
 
@@ -124,18 +126,18 @@ func (h *Handler) HandlePayloadContext(ctx context.Context, state *connectionpkg
 	if err := proto.ValidateRequestHeader(header); err != nil {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
-	return h.handleFrameContext(ctx, state, sessionio.Frame{
+	return h.handleFrameContext(ctx, state, frameclass.Frame{
 		Payload: payload,
 		Header:  header,
 		Body:    body,
 	})
 }
 
-func (h *Handler) HandleFrameContext(ctx context.Context, state *connectionpkg.State, frame sessionio.Frame) ([]byte, error) {
+func (h *Handler) HandleFrameContext(ctx context.Context, state *connectionpkg.State, frame frameclass.Frame) ([]byte, error) {
 	return h.handleFrameContext(ctx, state, frame)
 }
 
-func (h *Handler) handleFrameContext(ctx context.Context, state *connectionpkg.State, frame sessionio.Frame) ([]byte, error) {
+func (h *Handler) handleFrameContext(ctx context.Context, state *connectionpkg.State, frame frameclass.Frame) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -232,7 +234,7 @@ func (h *Handler) handleSessionControl(state *connectionpkg.State, header proto.
 			h.sessionOpener.SetSessionVersion(header.SessionID, binary.BigEndian.Uint16(responseBody[:2]))
 		}
 		if runtime != nil {
-			runtime.RewriteSessionNormalFrames(header.SessionID, sessionio.RewriteReadResponseToRaw)
+			runtime.RewriteSessionNormalFrames(header.SessionID, writer.RewriteReadResponseToRaw)
 		}
 	}
 	return response, nil

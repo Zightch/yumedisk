@@ -16,6 +16,8 @@ import (
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
+	"yumedisk/server/internal/sessionio/frameclass"
+	"yumedisk/server/internal/sessionio/writer"
 	filestorage "yumedisk/server/internal/storage/file"
 	storersession "yumedisk/server/internal/storer/session"
 	"yumedisk/server/internal/testtls"
@@ -92,7 +94,7 @@ func TestDataPlaneHandlerRejectsBadOpenBodyAndAuthOps(t *testing.T) {
 	t.Parallel()
 
 	badOpen := buildGatewayRequest(proto.OpSessionOpen, 1, 0, []byte("unexpected"))
-	classified, err := sessionio.ClassifyFrame(badOpen, sessionio.StorerLinkProfile)
+	classified, err := frameclass.ClassifyFrame(badOpen, frameclass.StorerLinkProfile)
 	if err != nil {
 		t.Fatalf("classify open with body: %v", err)
 	}
@@ -101,7 +103,7 @@ func TestDataPlaneHandlerRejectsBadOpenBodyAndAuthOps(t *testing.T) {
 	}
 
 	authPayload := buildGatewayRequest(proto.OpAuthStart, 2, 0, []byte("DISK000000000001"))
-	classified, err = sessionio.ClassifyFrame(authPayload, sessionio.StorerLinkProfile)
+	classified, err = frameclass.ClassifyFrame(authPayload, frameclass.StorerLinkProfile)
 	if err != nil {
 		t.Fatalf("classify auth start: %v", err)
 	}
@@ -240,7 +242,7 @@ func TestLinkRuntimeHeartbeatIsNotStarvedByBlockedWriteCommitHook(t *testing.T) 
 	})
 
 	serverConn, clientConn := net.Pipe()
-	runtime := sessionio.NewRuntime(serverConn, newDataPlaneHandler(21, core.SessionService(), nil))
+	runtime := sessionio.NewRuntimeWithProfile(serverConn, newDataPlaneHandler(21, core.SessionService(), nil), frameclass.StorerLinkProfile, 0)
 	done := make(chan error, 1)
 	released := false
 	go func() {
@@ -515,7 +517,7 @@ func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
 	}, payload)
 	copy(payload[proto.HeaderSize:], body)
 
-	rewritten := sessionio.RewriteReadResponseToRaw(payload, uint32(len(data)), compact.VersionV1)
+	rewritten := writer.RewriteReadResponseToRaw(payload, uint32(len(data)), compact.VersionV1)
 	if rewritten == nil {
 		t.Fatal("compressed response should be rewritten")
 	}
@@ -540,7 +542,7 @@ func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
 		SessionID:       9,
 	}, rawPayload)
 	copy(rawPayload[proto.HeaderSize:], rawBody)
-	if sessionio.RewriteReadResponseToRaw(rawPayload, uint32(len(data)), compact.VersionRaw) != nil {
+	if writer.RewriteReadResponseToRaw(rawPayload, uint32(len(data)), compact.VersionRaw) != nil {
 		t.Fatal("raw response should stay unchanged")
 	}
 
@@ -559,7 +561,7 @@ func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
 		SessionID:       9,
 	}, solidPayload)
 	copy(solidPayload[proto.HeaderSize:], solidBody)
-	if sessionio.RewriteReadResponseToRaw(solidPayload, uint32(len(solid)), compact.VersionV1) != nil {
+	if writer.RewriteReadResponseToRaw(solidPayload, uint32(len(solid)), compact.VersionV1) != nil {
 		t.Fatal("solid response should stay unchanged")
 	}
 }

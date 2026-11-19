@@ -8,6 +8,7 @@ import (
 
 	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
+	"yumedisk/server/internal/sessionio/frameclass"
 )
 
 // probeHandler models a data-plane handler whose per-request cost is dominated
@@ -18,7 +19,7 @@ type probeHandler struct {
 	peak   atomic.Int32
 }
 
-func (h *probeHandler) HandlePayload(payload []byte) ([]byte, error) {
+func (h *probeHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
 	active := h.active.Add(1)
 	for {
 		peak := h.peak.Load()
@@ -29,10 +30,7 @@ func (h *probeHandler) HandlePayload(payload []byte) ([]byte, error) {
 	time.Sleep(h.cost)
 	h.active.Add(-1)
 
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+	header := frame.Header
 	response := make([]byte, proto.HeaderSize)
 	proto.EncodeHeader(proto.Header{
 		ProtocolVersion: proto.ProtocolVersion,
@@ -63,7 +61,7 @@ func runProbe(t *testing.T, opCode uint8, depth int, cost time.Duration) (float6
 	t.Helper()
 	serverConn, clientConn := net.Pipe()
 	handler := &probeHandler{cost: cost}
-	runtime := NewRuntime(serverConn, handler)
+	runtime := NewRuntimeWithProfile(serverConn, handler, frameclass.StorerLinkProfile, 0)
 	done := make(chan struct{})
 	go func() {
 		_ = runtime.Run()

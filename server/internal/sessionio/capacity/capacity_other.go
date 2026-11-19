@@ -1,6 +1,6 @@
 //go:build !windows && !linux
 
-package sessionio
+package capacity
 
 import "net"
 

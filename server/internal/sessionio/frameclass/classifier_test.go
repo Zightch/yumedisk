@@ -1,4 +1,4 @@
-package sessionio
+package frameclass
 
 import (
 	"encoding/binary"
@@ -7,6 +7,24 @@ import (
 
 	"yumedisk/server/internal/proto"
 )
+
+func buildPayload(opCode uint8, flags uint8, sessionID uint64, body []byte) []byte {
+	payload := make([]byte, proto.HeaderSize+len(body))
+	requestID := uint64(1)
+	if flags == proto.FlagNotice {
+		requestID = 0
+	}
+	proto.EncodeHeader(proto.Header{
+		ProtocolVersion: proto.ProtocolVersion,
+		HeaderLen:       proto.HeaderSize,
+		OpCode:          opCode,
+		Flags:           flags,
+		RequestID:       requestID,
+		SessionID:       sessionID,
+	}, payload)
+	copy(payload[proto.HeaderSize:], body)
+	return payload
+}
 
 func TestClassifyClientProfileValidatesShapeBeforeDispatch(t *testing.T) {
 	t.Parallel()

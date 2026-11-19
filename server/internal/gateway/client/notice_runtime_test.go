@@ -13,6 +13,7 @@ import (
 	"yumedisk/server/internal/route"
 	serversession "yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
+	"yumedisk/server/internal/sessionio/frameclass"
 )
 
 func TestNoticeRuntimeDoesNotStarveHeartbeat(t *testing.T) {
@@ -25,7 +26,7 @@ func TestNoticeRuntimeDoesNotStarveHeartbeat(t *testing.T) {
 		dataStarted:   make(chan struct{}),
 		heartbeatSeen: make(chan struct{}),
 	}
-	runtime := sessionio.NewRuntime(server, handler)
+	runtime := sessionio.NewRuntimeWithProfile(server, handler, frameclass.ClientFacingProfile, 0)
 	notices := NewNoticeRuntime("whole client")
 	notices.BindRuntime(41, runtime)
 
@@ -103,7 +104,7 @@ func TestNoticeRuntimeDoesNotSendDataChangedAfterClose(t *testing.T) {
 	t.Parallel()
 
 	serverConn, clientConn := net.Pipe()
-	runtime := sessionio.NewRuntime(serverConn, &noticeTestHandler{})
+	runtime := sessionio.NewRuntimeWithProfile(serverConn, &noticeTestHandler{}, frameclass.ClientFacingProfile, 0)
 	notices := NewNoticeRuntime("whole client")
 	notices.BindRuntime(41, runtime)
 	defer func() {
@@ -171,11 +172,8 @@ type noticeTestHandler struct {
 	heartbeatOnce sync.Once
 }
 
-func (h *noticeTestHandler) HandlePayload(payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (h *noticeTestHandler) HandleFrame(in frameclass.Frame) ([]byte, error) {
+	header := in.Header
 	switch header.OpCode {
 	case proto.OpReadAt:
 		h.dataOnce.Do(func() { close(h.dataStarted) })
@@ -189,7 +187,11 @@ func (h *noticeTestHandler) HandlePayload(payload []byte) ([]byte, error) {
 }
 
 func noticeTestPayload(opCode uint8, requestID uint64, sessionID uint64) []byte {
-	payload := make([]byte, proto.HeaderSize)
+	var body []byte
+	if opCode == proto.OpReadAt {
+		body = proto.BuildReadBody(0, 4096)
+	}
+	payload := make([]byte, proto.HeaderSize+len(body))
 	proto.EncodeHeader(proto.Header{
 		ProtocolVersion: proto.ProtocolVersion,
 		HeaderLen:       proto.HeaderSize,

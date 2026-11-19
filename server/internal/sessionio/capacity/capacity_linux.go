@@ -1,6 +1,6 @@
 //go:build linux && (amd64 || arm64)
 
-package sessionio
+package capacity
 
 import (
 	"net"
@@ -29,7 +29,7 @@ type tcpInfoLinux struct {
 const tcpInfoBytesAckedOffset = 120
 
 // deliveredBytesFromTCP 返回该连接累计被确认的字节数。
-// 250 ms 差分得到发送方向的已交付速率；app-limited 时读低（保守）。
+// 100 ms 差分得到发送方向的已交付速率；app-limited 时读低（保守）。
 func deliveredBytesFromTCP(conn *net.TCPConn) (uint64, bool) {
 	raw, err := conn.SyscallConn()
 	if err != nil {

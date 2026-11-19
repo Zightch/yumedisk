@@ -12,6 +12,8 @@ import (
 
 	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
+	"yumedisk/server/internal/sessionio/frameclass"
+	"yumedisk/server/internal/sessionio/writer"
 )
 
 type stubHandler struct {
@@ -21,12 +23,12 @@ type stubHandler struct {
 	err       error
 }
 
-func (h *stubHandler) HandlePayload(payload []byte) ([]byte, error) {
+func (h *stubHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	copied := make([]byte, len(payload))
-	copy(copied, payload)
+	copied := make([]byte, len(frame.Payload))
+	copy(copied, frame.Payload)
 	h.payloads = append(h.payloads, copied)
 
 	if h.err != nil {
@@ -58,11 +60,8 @@ type blockingLifecycleHandler struct {
 	dataOnce         sync.Once
 }
 
-func (h *blockingLifecycleHandler) HandlePayload(payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (h *blockingLifecycleHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+	header := frame.Header
 	switch header.OpCode {
 	case proto.OpSessionOpen:
 		h.lifecycleOnce.Do(func() { close(h.lifecycleStarted) })
@@ -82,11 +81,8 @@ type pipelineHandler struct {
 	secondSeenOnce sync.Once
 }
 
-func (h *pipelineHandler) HandlePayload(payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (h *pipelineHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+	header := frame.Header
 	if header.OpCode != proto.OpReadAt {
 		return nil, errors.New("unexpected test payload")
 	}
@@ -103,11 +99,8 @@ type parallelReadHandler struct {
 	release     chan struct{}
 }
 
-func (h *parallelReadHandler) HandlePayload(payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (h *parallelReadHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+	header := frame.Header
 	if header.OpCode != proto.OpReadAt {
 		return nil, errors.New("unexpected test payload")
 	}
@@ -165,15 +158,12 @@ type cancellableDataHandler struct {
 	cancel   sync.Once
 }
 
-func (h *cancellableDataHandler) HandlePayload(payload []byte) ([]byte, error) {
+func (h *cancellableDataHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
 	return nil, errors.New("unexpected non-context data handler call")
 }
 
-func (h *cancellableDataHandler) HandlePayloadContext(ctx context.Context, payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (h *cancellableDataHandler) HandleFrameContext(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
+	header := frame.Header
 	if header.OpCode != proto.OpReadAt {
 		return nil, errors.New("unexpected cancellable test opcode")
 	}
@@ -191,11 +181,8 @@ type closeDiscardHandler struct {
 	closeOnce    sync.Once
 }
 
-func (h *closeDiscardHandler) HandlePayload(payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (h *closeDiscardHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+	header := frame.Header
 	switch header.OpCode {
 	case proto.OpReadAt:
 		h.readOnce.Do(func() { close(h.readStarted) })
@@ -209,11 +196,8 @@ func (h *closeDiscardHandler) HandlePayload(payload []byte) ([]byte, error) {
 	}
 }
 
-func (h *bandwidthHandler) HandlePayload(payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (h *bandwidthHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+	header := frame.Header
 	switch header.OpCode {
 	case proto.OpReadAt:
 		return buildPayload(proto.OpReadAt, proto.FlagResponse, header.SessionID, h.dataResponse), nil
@@ -225,11 +209,8 @@ func (h *bandwidthHandler) HandlePayload(payload []byte) ([]byte, error) {
 	}
 }
 
-func (h *orderedWriteHandler) HandlePayload(payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (h *orderedWriteHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+	header := frame.Header
 	if header.OpCode != proto.OpWriteAt {
 		return nil, errors.New("unexpected test payload")
 	}
@@ -247,11 +228,8 @@ func (h *orderedWriteHandler) release() {
 	h.releaseOnce.Do(func() { close(h.releaseFirst) })
 }
 
-func (h *writeReadBarrierHandler) HandlePayload(payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (h *writeReadBarrierHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+	header := frame.Header
 	switch header.OpCode {
 	case proto.OpWriteAt:
 		h.writeOnce.Do(func() { close(h.writeStarted) })
@@ -268,11 +246,8 @@ func (h *writeReadBarrierHandler) release() {
 	h.releaseOnce.Do(func() { close(h.releaseWrite) })
 }
 
-func (h *closeBarrierHandler) HandlePayload(payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (h *closeBarrierHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+	header := frame.Header
 	switch header.OpCode {
 	case proto.OpReadAt:
 		if h.readCount.Add(1) == 1 {
@@ -301,11 +276,8 @@ func (h *closeBarrierHandler) releaseCloseHandler() {
 	h.releaseCloseOnce.Do(func() { close(h.releaseClose) })
 }
 
-func (h *blockingHandler) HandlePayload(payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (h *blockingHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+	header := frame.Header
 
 	switch header.OpCode {
 	case proto.OpReadAt:
@@ -387,14 +359,14 @@ func TestRuntimeRunsAcceptedConnectionLoop(t *testing.T) {
 			[]byte("resp-2"),
 		},
 	}
-	runtime := NewRuntime(serverConn, handler)
+	runtime := NewRuntimeWithProfile(serverConn, handler, frameclass.ClientFacingProfile, 0)
 
 	done := make(chan error, 1)
 	go func() {
 		done <- runtime.Run()
 	}()
 
-	if err := frame.WriteFrame(clientConn, []byte("req-1")); err != nil {
+	if err := frame.WriteFrame(clientConn, buildPayload(proto.OpConnHeartbeat, 0, 0, nil)); err != nil {
 		t.Fatalf("write request 1: %v", err)
 	}
 	buffer := make([]byte, frame.MaxPayloadSize)
@@ -404,7 +376,7 @@ func TestRuntimeRunsAcceptedConnectionLoop(t *testing.T) {
 	}
 	resp1Copy := append([]byte(nil), resp1...)
 
-	if err := frame.WriteFrame(clientConn, []byte("req-2")); err != nil {
+	if err := frame.WriteFrame(clientConn, buildPayload(proto.OpConnHeartbeat, 0, 0, nil)); err != nil {
 		t.Fatalf("write request 2: %v", err)
 	}
 	resp2, err := frame.ReadFrameInto(clientConn, buffer)
@@ -440,177 +412,6 @@ func TestRuntimeRunsAcceptedConnectionLoop(t *testing.T) {
 	}
 }
 
-func TestValidateUrgentControlPayloadAcceptsConfiguredControlFrames(t *testing.T) {
-	t.Parallel()
-
-	allowed := [][]byte{
-		buildPayload(proto.OpAuthStart, 0, 0, nil),
-		buildPayload(proto.OpAuthStart, proto.FlagResponse, 0, nil),
-		buildPayload(proto.OpSessionOpen, 0, 0, nil),
-		buildPayload(proto.OpSessionDescribe, proto.FlagResponse, 7, nil),
-		buildPayload(proto.OpConnHeartbeat, proto.FlagResponse, 0, nil),
-		buildPayload(proto.OpLinkHeartbeat, proto.FlagResponse, 0, proto.BuildLinkHeartbeatBody(9)),
-		buildPayload(proto.OpSessionCloseNotice, proto.FlagNotice, 7, proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose)),
-		buildPayload(proto.OpStorerRegister, proto.FlagResponse, 0, nil),
-	}
-	for _, payload := range allowed {
-		if err := ValidateUrgentControlPayload(payload); err != nil {
-			t.Fatalf("expected control payload to pass gate: %v", err)
-		}
-	}
-
-	disallowed := [][]byte{
-		buildPayload(proto.OpReadAt, 0, 7, []byte{1, 2, 3}),
-		buildPayload(proto.OpWriteAt, 0, 7, []byte{1, 2, 3}),
-		buildPayload(proto.OpSessionDataChangedNotice, proto.FlagNotice, 7, nil),
-	}
-	for _, payload := range disallowed {
-		if err := ValidateUrgentControlPayload(payload); err == nil {
-			t.Fatal("expected business payload to fail urgent gate")
-		}
-	}
-}
-
-func TestPriorityWriterPrioritizesUrgentAfterCurrentFrame(t *testing.T) {
-	t.Parallel()
-
-	conn := newScriptedConn(true)
-	defer conn.Close()
-
-	writer := NewPriorityWriter(conn)
-	defer writer.Close()
-
-	doneCh := make(chan error, 3)
-	go func() { doneCh <- writer.WritePayload([]byte("normal-one")) }()
-	conn.waitFirstFrameStarted(t)
-	go func() { doneCh <- writer.WritePayload([]byte("normal-two")) }()
-	go func() {
-		doneCh <- writer.WriteUrgentControl(buildPayload(proto.OpConnHeartbeat, proto.FlagResponse, 0, nil))
-	}()
-	time.Sleep(10 * time.Millisecond)
-	conn.releaseFirstFrame()
-
-	first := conn.readWrittenPayload(t)
-	if string(first) != "normal-one" {
-		t.Fatalf("unexpected first frame: %q", string(first))
-	}
-
-	second := conn.readWrittenPayload(t)
-	secondHeader, err := proto.ParseHeader(second)
-	if err != nil {
-		t.Fatalf("parse urgent frame: %v", err)
-	}
-	if secondHeader.OpCode != proto.OpConnHeartbeat || secondHeader.Flags != proto.FlagResponse {
-		t.Fatalf("unexpected urgent frame header: %+v", secondHeader)
-	}
-
-	third := conn.readWrittenPayload(t)
-	if string(third) != "normal-two" {
-		t.Fatalf("unexpected third frame: %q", string(third))
-	}
-
-	for i := 0; i < 3; i++ {
-		if err := <-doneCh; err != nil {
-			t.Fatalf("write %d failed: %v", i, err)
-		}
-	}
-}
-
-func TestPriorityWriterKeepsHeartbeatSlotWhenUrgentQueueIsFull(t *testing.T) {
-	t.Parallel()
-
-	conn := newScriptedConn(true)
-	defer conn.Close()
-
-	writer := NewPriorityWriter(conn)
-	defer writer.Close()
-
-	if err := writer.WritePayload([]byte("normal-one")); err != nil {
-		t.Fatalf("enqueue first normal frame: %v", err)
-	}
-	conn.waitFirstFrameStarted(t)
-
-	for index := 0; index < urgentQueueCapacity; index++ {
-		if err := writer.WriteUrgentControl(buildPayload(proto.OpAuthStart, 0, 0, nil)); err != nil {
-			t.Fatalf("enqueue urgent frame %d: %v", index, err)
-		}
-	}
-
-	heartbeatDone := make(chan error, 1)
-	go func() {
-		heartbeatDone <- writer.WriteUrgentControl(buildPayload(proto.OpConnHeartbeat, 0, 0, nil))
-	}()
-	select {
-	case err := <-heartbeatDone:
-		if err != nil {
-			t.Fatalf("enqueue heartbeat: %v", err)
-		}
-	case <-time.After(200 * time.Millisecond):
-		conn.Close()
-		t.Fatal("heartbeat enqueue was blocked by a full urgent queue")
-	}
-
-	conn.releaseFirstFrame()
-	if first := conn.readWrittenPayload(t); string(first) != "normal-one" {
-		t.Fatalf("unexpected first frame: %q", string(first))
-	}
-	second := conn.readWrittenPayload(t)
-	secondHeader, err := proto.ParseHeader(second)
-	if err != nil {
-		t.Fatalf("parse heartbeat frame: %v", err)
-	}
-	if secondHeader.OpCode != proto.OpConnHeartbeat {
-		t.Fatalf("heartbeat did not precede queued urgent controls: %+v", secondHeader)
-	}
-}
-
-func TestPriorityWriterKeepsHeartbeatProgressWhenNormalQueueIsFull(t *testing.T) {
-	t.Parallel()
-
-	conn := newScriptedConn(true)
-	defer conn.Close()
-
-	writer := NewPriorityWriter(conn)
-	defer writer.Close()
-
-	if err := writer.WritePayload([]byte("normal-current")); err != nil {
-		t.Fatalf("enqueue current normal frame: %v", err)
-	}
-	conn.waitFirstFrameStarted(t)
-	for index := 0; index < normalQueueCapacity; index++ {
-		if err := writer.WritePayload([]byte("normal-queued")); err != nil {
-			t.Fatalf("enqueue normal frame %d: %v", index, err)
-		}
-	}
-
-	heartbeatDone := make(chan error, 1)
-	go func() {
-		heartbeatDone <- writer.WriteUrgentControl(buildPayload(proto.OpConnHeartbeat, 0, 0, nil))
-	}()
-	select {
-	case err := <-heartbeatDone:
-		if err != nil {
-			t.Fatalf("enqueue heartbeat: %v", err)
-		}
-	case <-time.After(200 * time.Millisecond):
-		conn.Close()
-		t.Fatal("heartbeat enqueue was blocked by a full normal queue")
-	}
-
-	conn.releaseFirstFrame()
-	if first := conn.readWrittenPayload(t); string(first) != "normal-current" {
-		t.Fatalf("unexpected first frame: %q", string(first))
-	}
-	second := conn.readWrittenPayload(t)
-	secondHeader, err := proto.ParseHeader(second)
-	if err != nil {
-		t.Fatalf("parse heartbeat frame: %v", err)
-	}
-	if secondHeader.OpCode != proto.OpConnHeartbeat {
-		t.Fatalf("heartbeat did not precede queued normal frames: %+v", secondHeader)
-	}
-}
-
 func TestRuntimePrioritizesControlResponsesOverQueuedNormalWrites(t *testing.T) {
 	t.Parallel()
 
@@ -622,7 +423,7 @@ func TestRuntimePrioritizesControlResponsesOverQueuedNormalWrites(t *testing.T) 
 			buildPayload(proto.OpConnHeartbeat, proto.FlagResponse, 0, nil),
 		},
 	}
-	runtime := NewRuntime(conn, handler)
+	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
 
 	done := make(chan error, 1)
 	go func() {
@@ -667,7 +468,7 @@ func TestRuntimePrioritizesControlResponsesOverQueuedNormalWrites(t *testing.T) 
 	}
 	select {
 	case err := <-done:
-		if err != nil && !errors.Is(err, ErrConnectionClosed) {
+		if err != nil && !errors.Is(err, writer.ErrConnectionClosed) {
 			t.Fatalf("runtime returned error: %v", err)
 		}
 	case <-time.After(2 * time.Second):
@@ -684,11 +485,11 @@ func TestRuntimeDoesNotStarveHeartbeatBehindBlockedDataHandler(t *testing.T) {
 		releaseData:   make(chan struct{}),
 		heartbeatSeen: make(chan struct{}),
 	}
-	runtime := NewRuntime(conn, handler)
+	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{1}))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
 	select {
 	case <-handler.dataStarted:
 	case <-time.After(time.Second):
@@ -728,18 +529,18 @@ func TestRuntimeRunsDataWhileLifecycleHandlerIsBlocked(t *testing.T) {
 		releaseLifecycle: make(chan struct{}),
 		dataSeen:         make(chan struct{}),
 	}
-	runtime := NewRuntime(conn, handler)
+	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
-	conn.enqueueReadPayload(buildPayload(proto.OpSessionOpen, 0, 0, nil))
+	conn.enqueueReadPayload(buildPayload(proto.OpSessionOpen, 0, 0, proto.BuildSessionOpenRequestBody(9)))
 	select {
 	case <-handler.lifecycleStarted:
 	case <-time.After(time.Second):
 		runtime.Close()
 		t.Fatal("lifecycle handler did not start")
 	}
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, nil))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
 	select {
 	case <-handler.dataSeen:
 	case <-time.After(time.Second):
@@ -768,11 +569,11 @@ func TestRuntimeCancelsActiveDataHandlerOnClose(t *testing.T) {
 		started:  make(chan struct{}),
 		canceled: make(chan struct{}),
 	}
-	runtime := NewRuntime(conn, handler)
+	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{1}))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
 	select {
 	case <-handler.started:
 	case <-time.After(time.Second):
@@ -806,11 +607,11 @@ func TestRuntimeDropsInFlightDataResponseAfterSessionClose(t *testing.T) {
 		releaseRead:  make(chan struct{}),
 		closeStarted: make(chan struct{}),
 	}
-	runtime := NewRuntime(conn, handler)
+	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{1}))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
 	select {
 	case <-handler.readStarted:
 	case <-time.After(time.Second):
@@ -854,12 +655,12 @@ func TestRuntimeReadsHeartbeatWithBoundedDataAdmissionBacklog(t *testing.T) {
 		releaseData:   make(chan struct{}),
 		heartbeatSeen: make(chan struct{}),
 	}
-	runtime := NewRuntime(conn, handler)
+	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
 	for index := byte(0); index < dataPipelineCapacity; index++ {
-		conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{index}))
+		conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
 	}
 	select {
 	case <-handler.dataStarted:
@@ -910,12 +711,12 @@ func TestRuntimeReadsHeartbeatAfterFullTCPDataAdmission(t *testing.T) {
 		releaseData:   make(chan struct{}),
 		heartbeatSeen: make(chan struct{}),
 	}
-	runtime := NewRuntime(serverConn, handler)
+	runtime := NewRuntimeWithProfile(serverConn, handler, frameclass.ClientFacingProfile, 0)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
 	for index := byte(0); index < dataPipelineCapacity; index++ {
-		if err := frame.WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, 7, []byte{index})); err != nil {
+		if err := frame.WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096))); err != nil {
 			t.Fatalf("write data frame %d: %v", index, err)
 		}
 	}
@@ -962,13 +763,13 @@ func TestRuntimeAcceptsNextDataFrameWhilePreviousResponseIsBlocked(t *testing.T)
 	defer conn.Close()
 
 	handler := &pipelineHandler{dataSeen: make(chan struct{})}
-	runtime := NewRuntime(conn, handler)
+	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{1}))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
 	conn.waitFirstFrameStarted(t)
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{2}))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
 
 	select {
 	case <-handler.dataSeen:
@@ -995,7 +796,7 @@ func TestRuntimeAcceptsNextDataFrameWhilePreviousResponseIsBlocked(t *testing.T)
 	conn.Close()
 	select {
 	case err := <-done:
-		if err != nil && !errors.Is(err, ErrConnectionClosed) {
+		if err != nil && !errors.Is(err, writer.ErrConnectionClosed) {
 			t.Fatalf("runtime returned error: %v", err)
 		}
 	case <-time.After(time.Second):
@@ -1012,7 +813,7 @@ func TestRuntimeRunsConsecutiveReadsInParallel(t *testing.T) {
 		secondStart: make(chan struct{}),
 		release:     make(chan struct{}),
 	}
-	runtime := NewRuntime(conn, handler)
+	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 	defer func() {
@@ -1025,8 +826,8 @@ func TestRuntimeRunsConsecutiveReadsInParallel(t *testing.T) {
 		}
 	}()
 
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{1}))
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{2}))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
 	select {
 	case <-handler.started:
 	case <-time.After(time.Second):
@@ -1048,7 +849,7 @@ func TestRuntimeSerializesWritesWithinOneSession(t *testing.T) {
 		secondStarted: make(chan struct{}),
 		releaseFirst:  make(chan struct{}),
 	}
-	runtime := NewRuntime(conn, handler)
+	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 	defer func() {
@@ -1061,13 +862,13 @@ func TestRuntimeSerializesWritesWithinOneSession(t *testing.T) {
 		}
 	}()
 
-	conn.enqueueReadPayload(buildPayload(proto.OpWriteAt, 0, 7, []byte{1}))
+	conn.enqueueReadPayload(buildPayload(proto.OpWriteAt, 0, 7, append(proto.BuildReadWriteBody(0, 4), []byte{1, 2, 3, 4}...)))
 	select {
 	case <-handler.firstStarted:
 	case <-time.After(time.Second):
 		t.Fatal("first write did not start")
 	}
-	conn.enqueueReadPayload(buildPayload(proto.OpWriteAt, 0, 7, []byte{2}))
+	conn.enqueueReadPayload(buildPayload(proto.OpWriteAt, 0, 7, append(proto.BuildReadWriteBody(0, 4), []byte{1, 2, 3, 4}...)))
 	select {
 	case <-handler.secondStarted:
 		t.Fatal("second write started before first write completed")
@@ -1091,7 +892,7 @@ func TestRuntimeDoesNotRunReadBeforePreviousWriteCompletes(t *testing.T) {
 		readStarted:  make(chan struct{}),
 		releaseWrite: make(chan struct{}),
 	}
-	runtime := NewRuntime(conn, handler)
+	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 	defer func() {
@@ -1104,13 +905,13 @@ func TestRuntimeDoesNotRunReadBeforePreviousWriteCompletes(t *testing.T) {
 		}
 	}()
 
-	conn.enqueueReadPayload(buildPayload(proto.OpWriteAt, 0, 7, []byte{1}))
+	conn.enqueueReadPayload(buildPayload(proto.OpWriteAt, 0, 7, append(proto.BuildReadWriteBody(0, 4), []byte{1, 2, 3, 4}...)))
 	select {
 	case <-handler.writeStarted:
 	case <-time.After(time.Second):
 		t.Fatal("write did not start")
 	}
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{2}))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
 
 	select {
 	case <-handler.readStarted:
@@ -1137,7 +938,7 @@ func TestRuntimeHoldsDataBehindSessionCloseBarrier(t *testing.T) {
 		releaseFirstRead:  make(chan struct{}),
 		releaseClose:      make(chan struct{}),
 	}
-	runtime := NewRuntime(conn, handler)
+	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 	defer func() {
@@ -1151,7 +952,7 @@ func TestRuntimeHoldsDataBehindSessionCloseBarrier(t *testing.T) {
 		}
 	}()
 
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{1}))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
 	select {
 	case <-handler.firstReadStarted:
 	case <-time.After(time.Second):
@@ -1163,7 +964,7 @@ func TestRuntimeHoldsDataBehindSessionCloseBarrier(t *testing.T) {
 		7,
 		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
 	))
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, []byte{2}))
+	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
 	select {
 	case <-handler.closeStarted:
 	case <-time.After(time.Second):
@@ -1210,14 +1011,14 @@ func TestRuntimeKeepsHeartbeatAliveAtThreeMbps(t *testing.T) {
 		dataResponse:  bytes.Repeat([]byte{0xA5}, frame.MaxPayloadSize-proto.HeaderSize),
 		heartbeatSeen: make(chan struct{}),
 	}
-	runtime := NewRuntime(limitedConn, handler)
+	runtime := NewRuntimeWithProfile(limitedConn, handler, frameclass.ClientFacingProfile, 0)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
 	const dataRequestCount = 6
 	const heartbeatRequestCount = 3
 	for index := 0; index < dataRequestCount; index++ {
-		if err := frame.WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, uint64(index+1), nil)); err != nil {
+		if err := frame.WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, uint64(index+1), proto.BuildReadBody(0, 4096))); err != nil {
 			t.Fatalf("write data request %d: %v", index, err)
 		}
 		if (index+1)%2 == 0 {
@@ -1367,7 +1168,7 @@ func (c *scriptedConn) Read(p []byte) (int, error) {
 			return c.readBuf.Read(p)
 		}
 		if c.closed.Load() {
-			return 0, ErrConnectionClosed
+			return 0, writer.ErrConnectionClosed
 		}
 		c.readCond.Wait()
 	}

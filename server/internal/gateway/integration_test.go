@@ -15,7 +15,7 @@ import (
 	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/sessionio"
+	"yumedisk/server/internal/sessionio/writer"
 	"yumedisk/server/internal/storer"
 )
 
@@ -325,7 +325,7 @@ func exerciseClientContract(t *testing.T, address string, material auth.Material
 	startResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpAuthStart, requestID, 0, []byte(material.DiskID)))
 	startHeader := mustGatewayHeader(t, startResp)
 	snapshot.authStartStatus = startHeader.StatusCode
-	snapshot.authStartUrgent = sessionio.IsUrgentControlPayload(startResp)
+	snapshot.authStartUrgent = writer.IsUrgentControlPayload(startResp)
 	startBody, err := proto.ParseAuthStartResponseBody(startResp[proto.HeaderSize:])
 	if err != nil {
 		t.Fatalf("parse parity auth start: %v", err)
@@ -340,7 +340,7 @@ func exerciseClientContract(t *testing.T, address string, material auth.Material
 	))
 	finishHeader := mustGatewayHeader(t, finishResp)
 	snapshot.authFinishStatus = finishHeader.StatusCode
-	snapshot.authFinishUrgent = sessionio.IsUrgentControlPayload(finishResp)
+	snapshot.authFinishUrgent = writer.IsUrgentControlPayload(finishResp)
 	authID, err := proto.ParseAuthFinishResponseBody(finishResp[proto.HeaderSize:])
 	if err != nil {
 		t.Fatalf("parse parity auth finish: %v", err)
@@ -366,7 +366,7 @@ func exerciseClientContract(t *testing.T, address string, material auth.Material
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	snapshot.openUrgent = sessionio.IsUrgentControlPayload(openResp)
+	snapshot.openUrgent = writer.IsUrgentControlPayload(openResp)
 	openHeader := mustGatewayHeader(t, openResp)
 	sessionID := openHeader.SessionID
 	requestID++
@@ -374,7 +374,7 @@ func exerciseClientContract(t *testing.T, address string, material auth.Material
 	describeResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpSessionDescribe, requestID, sessionID, nil))
 	describeHeader := mustGatewayHeader(t, describeResp)
 	snapshot.describeStatus = describeHeader.StatusCode
-	snapshot.describeUrgent = sessionio.IsUrgentControlPayload(describeResp)
+	snapshot.describeUrgent = writer.IsUrgentControlPayload(describeResp)
 	snapshot.describeSize, snapshot.describeReadOnly, _, err = proto.ParseSessionDescribeResponseBody(describeResp[proto.HeaderSize:])
 	if err != nil {
 		t.Fatalf("parse parity describe: %v", err)
@@ -385,20 +385,20 @@ func exerciseClientContract(t *testing.T, address string, material auth.Material
 	writeResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpWriteAt, requestID, sessionID, writePayload))
 	writeHeader := mustGatewayHeader(t, writeResp)
 	snapshot.writeStatus = writeHeader.StatusCode
-	snapshot.writeUrgent = sessionio.IsUrgentControlPayload(writeResp)
+	snapshot.writeUrgent = writer.IsUrgentControlPayload(writeResp)
 	requestID++
 
 	readResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpReadAt, requestID, sessionID, proto.BuildReadBody(16, 4)))
 	readHeader := mustGatewayHeader(t, readResp)
 	snapshot.readStatus = readHeader.StatusCode
-	snapshot.readUrgent = sessionio.IsUrgentControlPayload(readResp)
+	snapshot.readUrgent = writer.IsUrgentControlPayload(readResp)
 	snapshot.readBody = append([]byte(nil), readResp[proto.HeaderSize:]...)
 	requestID++
 
 	heartbeatResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpConnHeartbeat, requestID, 0, nil))
 	heartbeatHeader := mustGatewayHeader(t, heartbeatResp)
 	snapshot.heartbeatStatus = heartbeatHeader.StatusCode
-	snapshot.heartbeatUrgent = sessionio.IsUrgentControlPayload(heartbeatResp)
+	snapshot.heartbeatUrgent = writer.IsUrgentControlPayload(heartbeatResp)
 	requestID++
 
 	if err := frame.WriteFrame(conn, buildGatewayNotice(
@@ -411,7 +411,7 @@ func exerciseClientContract(t *testing.T, address string, material auth.Material
 	afterCloseResp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpReadAt, requestID, sessionID, proto.BuildReadBody(0, 1)))
 	afterCloseHeader := mustGatewayHeader(t, afterCloseResp)
 	snapshot.afterCloseStatus = afterCloseHeader.StatusCode
-	snapshot.afterCloseUrgent = sessionio.IsUrgentControlPayload(afterCloseResp)
+	snapshot.afterCloseUrgent = writer.IsUrgentControlPayload(afterCloseResp)
 	return snapshot
 }
 

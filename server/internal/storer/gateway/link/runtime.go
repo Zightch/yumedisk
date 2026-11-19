@@ -10,6 +10,8 @@ import (
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/sessionio"
+	"yumedisk/server/internal/sessionio/frameclass"
+	"yumedisk/server/internal/sessionio/writer"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
@@ -28,7 +30,7 @@ type LinkRuntime struct {
 
 	activeRuntimeMu sync.RWMutex
 	activeRuntime   *sessionio.Runtime
-	noticeGate      *sessionio.NoticeGate
+	noticeGate      *writer.NoticeGate
 }
 
 func NewLinkRuntime(
@@ -62,7 +64,7 @@ func NewLinkRuntime(
 		dataPlaneConfig:  config,
 		tlsEnabled:       tlsEnabled,
 		tlsRuntime:       tlsRuntime,
-		noticeGate:       sessionio.NewNoticeGate(),
+		noticeGate:       writer.NewNoticeGate(),
 	}, nil
 }
 
@@ -128,7 +130,7 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 	runtime := sessionio.NewRuntimeWithProfile(
 		conn,
 		handler,
-		sessionio.StorerLinkProfile,
+		frameclass.StorerLinkProfile,
 		r.heartbeatTimeout,
 	)
 	handler.setRuntime(runtime)
@@ -162,7 +164,7 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 
 func (r *LinkRuntime) NotifySessionDataChanged(sessionID uint64) {
 	var runtime *sessionio.Runtime
-	err := r.noticeGate.SendDataChanged(sessionio.NoticeKey{SessionID: sessionID}, func() error {
+	err := r.noticeGate.SendDataChanged(writer.NoticeKey{SessionID: sessionID}, func() error {
 		r.activeRuntimeMu.RLock()
 		runtime = r.activeRuntime
 		r.activeRuntimeMu.RUnlock()
@@ -179,7 +181,7 @@ func (r *LinkRuntime) NotifySessionDataChanged(sessionID uint64) {
 func (r *LinkRuntime) NotifySessionClosed(sessionID uint64, body []byte) {
 	var runtime *sessionio.Runtime
 	dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
-	err := r.noticeGate.SendClosed(sessionio.NoticeKey{SessionID: sessionID}, func() error {
+	err := r.noticeGate.SendClosed(writer.NoticeKey{SessionID: sessionID}, func() error {
 		r.activeRuntimeMu.RLock()
 		runtime = r.activeRuntime
 		r.activeRuntimeMu.RUnlock()

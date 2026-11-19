@@ -1,4 +1,4 @@
-package sessionio
+package frameclass
 
 import (
 	"errors"
@@ -10,13 +10,11 @@ import (
 var ErrProtocolFrame = errors.New("business frame protocol violation")
 
 // ConnectionProfile describes the business messages accepted on one side of
-// a connection. GenericProfile intentionally keeps the transport runtime
-// useful for handlers that own their protocol validation.
+// a connection.
 type ConnectionProfile uint8
 
 const (
-	GenericProfile ConnectionProfile = iota
-	ClientFacingProfile
+	ClientFacingProfile ConnectionProfile = iota
 	StorerLinkProfile
 	GatewayStorerProfile
 )
@@ -46,18 +44,15 @@ type ClassifiedFrame struct {
 
 func ClassifyFrame(payload []byte, profile ConnectionProfile) (ClassifiedFrame, error) {
 	frame, err := classifyFrame(payload, profile)
-	if err != nil && profile != GenericProfile {
+	if err != nil {
 		return ClassifiedFrame{}, fmt.Errorf("%w: %v", ErrProtocolFrame, err)
 	}
-	return frame, err
+	return frame, nil
 }
 
 func classifyFrame(payload []byte, profile ConnectionProfile) (ClassifiedFrame, error) {
 	header, err := proto.ParseHeader(payload)
 	if err != nil {
-		if profile == GenericProfile {
-			return ClassifiedFrame{Frame: Frame{Payload: payload}, Lane: FrameLaneLifecycle}, nil
-		}
 		return ClassifiedFrame{}, err
 	}
 
@@ -69,11 +64,6 @@ func classifyFrame(payload []byte, profile ConnectionProfile) (ClassifiedFrame, 
 		},
 		Lane: FrameLaneLifecycle,
 	}
-	if profile == GenericProfile {
-		frame.Lane = laneForOpcode(header.OpCode)
-		return frame, nil
-	}
-
 	if profile == GatewayStorerProfile {
 		return classifyGatewayStorer(frame)
 	}

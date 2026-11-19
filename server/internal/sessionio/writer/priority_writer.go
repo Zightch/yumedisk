@@ -1,4 +1,4 @@
-package sessionio
+package writer
 
 import (
 	"bytes"
@@ -13,7 +13,10 @@ import (
 	"yumedisk/server/internal/proto"
 )
 
-var ErrOutputQueueFull = errors.New("transport output queue full")
+var (
+	ErrOutputQueueFull  = errors.New("transport output queue full")
+	ErrConnectionClosed = errors.New("transport connection closed")
+)
 
 const (
 	normalQueueCapacity    = 64
@@ -79,7 +82,8 @@ func (w *PriorityWriter) Done() <-chan struct{} {
 	return w.done
 }
 
-func (w *PriorityWriter) metricsSnapshot() priorityWriterMetricsSnapshot {
+// Snapshot returns the physical-writer counters for this connection.
+func (w *PriorityWriter) Snapshot() MetricsSnapshot {
 	return w.metrics.snapshot()
 }
 

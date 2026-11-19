@@ -8,6 +8,8 @@ import (
 	"yumedisk/server/internal/proto"
 	serversession "yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
+	"yumedisk/server/internal/sessionio/frameclass"
+	"yumedisk/server/internal/sessionio/writer"
 	storegateway "yumedisk/server/internal/storer/gateway"
 	storersession "yumedisk/server/internal/storer/session"
 )
@@ -45,18 +47,18 @@ func (h *dataPlaneHandler) HandlePayload(payload []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("storer connection %d parse header: %w", h.connectionID, err)
 	}
-	return h.handleFrame(sessionio.Frame{
+	return h.handleFrame(frameclass.Frame{
 		Payload: payload,
 		Header:  header,
 		Body:    payload[proto.HeaderSize:],
 	})
 }
 
-func (h *dataPlaneHandler) HandleFrame(frame sessionio.Frame) ([]byte, error) {
+func (h *dataPlaneHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
 	return h.handleFrame(frame)
 }
 
-func (h *dataPlaneHandler) handleFrame(frame sessionio.Frame) ([]byte, error) {
+func (h *dataPlaneHandler) handleFrame(frame frameclass.Frame) ([]byte, error) {
 	header := frame.Header
 	body := frame.Body
 
@@ -99,14 +101,14 @@ func (h *dataPlaneHandler) HandlePayloadContext(ctx context.Context, payload []b
 	if err != nil {
 		return nil, err
 	}
-	return h.HandleFrameContext(ctx, sessionio.Frame{
+	return h.HandleFrameContext(ctx, frameclass.Frame{
 		Payload: payload,
 		Header:  header,
 		Body:    payload[proto.HeaderSize:],
 	})
 }
 
-func (h *dataPlaneHandler) HandleFrameContext(ctx context.Context, frame sessionio.Frame) ([]byte, error) {
+func (h *dataPlaneHandler) HandleFrameContext(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -180,7 +182,7 @@ func (h *dataPlaneHandler) handleCompactRenegotiate(header proto.Header, body []
 		return proto.BuildErrorResponse(header, sessionstatus.StatusForError(err)), nil
 	}
 	if h.runtime != nil {
-		h.runtime.RewriteSessionNormalFrames(header.SessionID, sessionio.RewriteReadResponseToRaw)
+		h.runtime.RewriteSessionNormalFrames(header.SessionID, writer.RewriteReadResponseToRaw)
 	}
 	return proto.BuildResponseWithSessionID(
 		header,

@@ -8,7 +8,7 @@ import (
 
 	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/sessionio"
+	"yumedisk/server/internal/sessionio/writer"
 )
 
 func buildPayload(opCode uint8, flags uint8, sessionID uint64, body []byte) []byte {
@@ -217,7 +217,7 @@ func TestValidateUrgentControlPayloadAcceptsConfiguredControlFrames(t *testing.T
 		buildPayload(proto.OpSessionCloseNotice, proto.FlagNotice, 77, proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose)),
 	}
 	for _, payload := range allowed {
-		if err := sessionio.ValidateUrgentControlPayload(payload); err != nil {
+		if err := writer.ValidateUrgentControlPayload(payload); err != nil {
 			t.Fatalf("expected control payload to pass gate: %v", err)
 		}
 	}
@@ -228,7 +228,7 @@ func TestValidateUrgentControlPayloadAcceptsConfiguredControlFrames(t *testing.T
 		buildPayload(proto.OpSessionDataChangedNotice, proto.FlagNotice, 77, nil),
 	}
 	for _, payload := range disallowed {
-		if err := sessionio.ValidateUrgentControlPayload(payload); err == nil {
+		if err := writer.ValidateUrgentControlPayload(payload); err == nil {
 			t.Fatal("expected business payload to fail urgent gate")
 		}
 	}

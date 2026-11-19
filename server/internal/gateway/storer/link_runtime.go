@@ -13,7 +13,7 @@ import (
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/sessionio"
+	"yumedisk/server/internal/sessionio/frameclass"
 )
 
 const inboundHelloBootstrapTimeout = 5 * time.Second
@@ -165,7 +165,7 @@ func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
 			return err
 		}
 
-		classified, err := sessionio.ClassifyFrame(payload, sessionio.GatewayStorerProfile)
+		classified, err := frameclass.ClassifyFrame(payload, frameclass.GatewayStorerProfile)
 		if err != nil {
 			return err
 		}

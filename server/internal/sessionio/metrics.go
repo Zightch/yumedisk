@@ -3,6 +3,8 @@ package sessionio
 import (
 	"sync/atomic"
 	"time"
+
+	"yumedisk/server/internal/sessionio/writer"
 )
 
 // RuntimeMetricsSnapshot contains counters and worst observed stage delays for
@@ -28,31 +30,17 @@ type runtimeMetrics struct {
 	readToEnqueueMax         atomic.Int64
 }
 
-type writerMetrics struct {
-	urgentWritesStarted    atomic.Uint64
-	urgentWritesCompleted  atomic.Uint64
-	urgentQueueWaitMax     atomic.Int64
-	urgentWriteDurationMax atomic.Int64
-}
-
-type priorityWriterMetricsSnapshot struct {
-	UrgentWritesStarted    uint64
-	UrgentWritesCompleted  uint64
-	UrgentQueueWaitMax     time.Duration
-	UrgentWriteDurationMax time.Duration
-}
-
-func (m *runtimeMetrics) snapshot(writer priorityWriterMetricsSnapshot) RuntimeMetricsSnapshot {
+func (m *runtimeMetrics) snapshot(writerSnapshot writer.MetricsSnapshot) RuntimeMetricsSnapshot {
 	return RuntimeMetricsSnapshot{
 		ControlFramesRead:        m.controlFramesRead.Load(),
 		ControlHandlersStarted:   m.controlHandlersStarted.Load(),
 		ControlResponsesEnqueued: m.controlResponsesEnqueued.Load(),
 		ControlReadToHandlerMax:  time.Duration(m.readToHandlerMax.Load()),
 		ControlReadToEnqueueMax:  time.Duration(m.readToEnqueueMax.Load()),
-		UrgentWritesStarted:      writer.UrgentWritesStarted,
-		UrgentWritesCompleted:    writer.UrgentWritesCompleted,
-		UrgentQueueWaitMax:       writer.UrgentQueueWaitMax,
-		UrgentWriteDurationMax:   writer.UrgentWriteDurationMax,
+		UrgentWritesStarted:      writerSnapshot.UrgentWritesStarted,
+		UrgentWritesCompleted:    writerSnapshot.UrgentWritesCompleted,
+		UrgentQueueWaitMax:       writerSnapshot.UrgentQueueWaitMax,
+		UrgentWriteDurationMax:   writerSnapshot.UrgentWriteDurationMax,
 	}
 }
 
@@ -68,15 +56,6 @@ func (m *runtimeMetrics) observeControlHandlerStart(readAt, startedAt time.Time)
 func (m *runtimeMetrics) observeControlResponseEnqueued(readAt, enqueuedAt time.Time) {
 	m.controlResponsesEnqueued.Add(1)
 	atomicMaxDuration(&m.readToEnqueueMax, enqueuedAt.Sub(readAt))
-}
-
-func (m *writerMetrics) snapshot() priorityWriterMetricsSnapshot {
-	return priorityWriterMetricsSnapshot{
-		UrgentWritesStarted:    m.urgentWritesStarted.Load(),
-		UrgentWritesCompleted:  m.urgentWritesCompleted.Load(),
-		UrgentQueueWaitMax:     time.Duration(m.urgentQueueWaitMax.Load()),
-		UrgentWriteDurationMax: time.Duration(m.urgentWriteDurationMax.Load()),
-	}
 }
 
 func atomicMaxDuration(target *atomic.Int64, value time.Duration) {

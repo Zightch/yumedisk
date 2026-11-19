@@ -1,6 +1,6 @@
 //go:build windows
 
-package sessionio
+package capacity
 
 import (
 	"net"
@@ -18,7 +18,7 @@ const (
 )
 
 // deliveredBytesFromTCP 返回该连接累计发送的字节数（TCP_INFO_v0.BytesOut）。
-// 250 ms 差分得到发送方向的已交付速率；背压时发送速率≈瓶颈速率。
+// 100 ms 差分得到发送方向的已交付速率；背压时发送速率≈瓶颈速率。
 func deliveredBytesFromTCP(conn *net.TCPConn) (uint64, bool) {
 	raw, err := conn.SyscallConn()
 	if err != nil {

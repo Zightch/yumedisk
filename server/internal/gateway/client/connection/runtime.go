@@ -12,6 +12,7 @@ import (
 	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/sessionio"
+	"yumedisk/server/internal/sessionio/frameclass"
 )
 
 var ErrProtocolViolation = errors.New("protocol violation")
@@ -26,11 +27,11 @@ type ContextParent interface {
 }
 
 type FrameParent interface {
-	HandleFrame(state *State, frame sessionio.Frame) ([]byte, error)
+	HandleFrame(state *State, frame frameclass.Frame) ([]byte, error)
 }
 
 type ContextFrameParent interface {
-	HandleFrameContext(ctx context.Context, state *State, frame sessionio.Frame) ([]byte, error)
+	HandleFrameContext(ctx context.Context, state *State, frame frameclass.Frame) ([]byte, error)
 }
 
 type Watchdog interface {
@@ -65,7 +66,7 @@ func (h *Handler) HandlePayload(payload []byte) ([]byte, error) {
 	return h.parent.HandlePayload(h.state, payload)
 }
 
-func (h *Handler) HandleFrame(frame sessionio.Frame) ([]byte, error) {
+func (h *Handler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
 	if parent, ok := h.parent.(FrameParent); ok {
 		return parent.HandleFrame(h.state, frame)
 	}
@@ -79,7 +80,7 @@ func (h *Handler) HandlePayloadContext(ctx context.Context, payload []byte) ([]b
 	return h.parent.HandlePayload(h.state, payload)
 }
 
-func (h *Handler) HandleFrameContext(ctx context.Context, frame sessionio.Frame) ([]byte, error) {
+func (h *Handler) HandleFrameContext(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
 	if parent, ok := h.parent.(ContextFrameParent); ok {
 		return parent.HandleFrameContext(ctx, h.state, frame)
 	}
@@ -148,7 +149,7 @@ func ServeAcceptedConnection(
 	runtime := sessionio.NewRuntimeWithProfile(
 		conn,
 		NewHandler(handler, state),
-		sessionio.ClientFacingProfile,
+		frameclass.ClientFacingProfile,
 		hooks.WriteTimeout,
 	)
 	if hooks.OnRuntimeReady != nil {
@@ -182,7 +183,7 @@ func ServeAcceptedConnection(
 
 func isProtocolViolation(err error) bool {
 	return errors.Is(err, ErrProtocolViolation) ||
-		errors.Is(err, sessionio.ErrProtocolFrame) ||
+		errors.Is(err, frameclass.ErrProtocolFrame) ||
 		errors.Is(err, frame.ErrPayloadOutOfRange) ||
 		errors.Is(err, frame.ErrBufferTooSmall) ||
 		errors.Is(err, proto.ErrPayloadTooSmall)
