@@ -360,6 +360,11 @@ $tauriExe = Resolve-ExistingPath `
 
 $scsiDest = Join-Path $driversRoot 'YumeDiskSCSI'
 $kmdfDest = Join-Path $driversRoot 'YumeDiskKMDF'
+$diskDest = Join-Path $driversRoot 'YumeDiskDisk'
+# 磁盘子设备的策略 INF：只入库、不绑定设备（设备在挂载后才出现）。
+$diskInf = Resolve-ExistingPath `
+    -Path (Join-Path (Split-Path -Parent $scsiPackage) 'YumeDiskDisk.inf') `
+    -Label 'YumeDiskDisk.inf'
 
 Write-Host "==> Assembling drivers package-root at $driversRoot"
 if ($DriverMode -eq 'source') {
@@ -371,6 +376,9 @@ if ($DriverMode -eq 'source') {
         -SourcePackageDir $kmdfPackage `
         -DestinationPackageDir $kmdfDest `
         -PackageName 'YumeDiskKMDF'
+    New-Item -ItemType Directory -Path $diskDest -Force | Out-Null
+    Copy-Item -LiteralPath $diskInf -Destination $diskDest -Force
+    Copy-Item -LiteralPath (Join-Path $scsiPackage 'yumediskdisk.cat') -Destination $diskDest -Force
 } else {
     $thumbprint = Get-CertificateThumbprintFromCer -CerPath $cerPath
     Assert-StorePrivateKeyPresent -Thumbprint $thumbprint
@@ -397,6 +405,11 @@ if ($DriverMode -eq 'source') {
     Invoke-Inf2Cat -PackageDir $kmdfDest
     Sign-CatalogWithStoreCertificate -PackageDir $scsiDest -Thumbprint $thumbprint
     Sign-CatalogWithStoreCertificate -PackageDir $kmdfDest -Thumbprint $thumbprint
+
+    New-Item -ItemType Directory -Path $diskDest -Force | Out-Null
+    Copy-Item -LiteralPath $diskInf -Destination $diskDest -Force
+    Invoke-Inf2Cat -PackageDir $diskDest
+    Sign-CatalogWithStoreCertificate -PackageDir $diskDest -Thumbprint $thumbprint
 }
 
 Copy-Item -LiteralPath $cerPath -Destination (Join-Path $driversRoot 'YumeDiskDriver.cer') -Force

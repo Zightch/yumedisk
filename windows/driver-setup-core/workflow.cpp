@@ -110,6 +110,22 @@ bool RunInstall(const fs::path& packageRoot) {
         }
     }
 
+    /* 磁盘子设备的策略 INF 只入库、不绑定：它匹配的是挂载后才出现的
+       SCSI\Disk_ZightchYumeDisk________ 设备，首次枚举时由 PnP 自动选用。 */
+    const DeviceSpec diskSpec{
+        L"YumeDiskDisk",
+        L"SCSI\Disk_ZightchYumeDisk________",
+        L"DiskDrive",
+        nullptr,
+        L"YumeDiskDisk"};
+    const fs::path diskInfPath =
+        packageRoot / diskSpec.packageDirName / L"YumeDiskDisk.inf";
+    if (fs::is_regular_file(diskInfPath)) {
+        if (!EnsureDriverPackage(diskSpec, diskInfPath)) {
+            ok = false;
+        }
+    }
+
     return ok;
 }
 
