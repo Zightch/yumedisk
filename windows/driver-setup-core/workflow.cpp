@@ -124,9 +124,8 @@ bool RunInstall(const fs::path& packageRoot) {
         L"DiskDrive",
         nullptr,
         L"YumeDiskDisk"};
-    /* INF 与 YumeDiskSCSI.sys 同目录，不单独建包目录。 */
     const fs::path diskInfPath =
-        packageRoot / L"YumeDiskSCSI" / L"YumeDiskDisk.inf";
+        packageRoot / diskSpec.packageDirName / L"YumeDiskDisk.inf";
     if (fs::is_regular_file(diskInfPath)) {
         if (!EnsureDriverPackage(diskSpec, diskInfPath)) {
             ok = false;
