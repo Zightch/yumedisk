@@ -632,9 +632,12 @@ fn disk_session_returns_second_chunk_error_for_large_read() {
         // 分片并行发出：第一片返回数据，第二片返回失败，与到达顺序无关。
         let mut served = 0;
         while served < 2 {
-            let request = read_frame_into(&mut stream, &mut buffer)
-                .expect("read request should succeed")
-                .to_vec();
+            // 失败分片先回来时客户端会立刻关连接，第二片请求可能永远不到；
+            // 这条测试只关心客户端拿到 IoFailed，服务端读到关闭就结束。
+            let request = match read_frame_into(&mut stream, &mut buffer) {
+                Ok(request) => request.to_vec(),
+                Err(_) => return,
+            };
             let header = crate::network::parse_request_header(&request).expect("parse request");
             assert_eq!(header.op_code, ClientOperationCode::ReadAt);
             let offset = u64::from_be_bytes(
