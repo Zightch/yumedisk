@@ -138,6 +138,15 @@ AK_STATUS AK_CALL AkNotifyDiskDataChanged(
     return AkDiskNotifyDataChanged(disk);
 }
 
+AK_STATUS AK_CALL AkReportStagingAdopted(
+    AK_DISK* disk,
+    INT32 status,
+    UINT32 adopted_count,
+    UINT32 remaining_count)
+{
+    return AkDiskReportStagingAdopted(disk, (LONG)status, adopted_count, remaining_count);
+}
+
 AK_STATUS AK_CALL AkQueryDiskState(
     AK_DISK* disk,
     AK_DISK_STATE* out_state)

@@ -732,17 +732,19 @@ DiskHandleScsiCdb(
     case SCSIOP_MEDIUM_REMOVAL:
         break;
     case SCSIOP_START_STOP_UNIT:
-        /* LoEj=1 是弹出请求：通知应用该 target 正在被移除。 */
+        /* LoEj=1 是系统弹出：交给 worker 先等在途写排空，再让应用把 staging
+           接管到自己的缓冲（AdoptRequest），收到 AdoptStagingAck 才完成 SRB。
+           接管失败或超时按弹出失败完成，设备保留。 */
         if ((((PUCHAR)Cdb)[4] & 0x02u) != 0u) {
-            YUMEDISK_DISK_EVENT eventRecord;
+            if (DiskQueueAdoptEjectSrb(DeviceExtension, Srb, TargetId)) {
+                *DataTransferLength = 0;
+                *SrbStatus = SRB_STATUS_PENDING;
+                return TRUE;
+            }
 
-            RtlZeroMemory(&eventRecord, sizeof(eventRecord));
-            eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
-            DiskCompletePendingEventSlot(
-                DeviceExtension,
-                TargetId,
-                STATUS_SUCCESS,
-                &eventRecord);
+            *SrbStatus = SRB_STATUS_ERROR;
+            *ScsiStatus = SCSISTAT_CHECK_CONDITION;
+            *DataTransferLength = 0;
         }
         break;
     case SCSIOP_SYNCHRONIZE_CACHE:

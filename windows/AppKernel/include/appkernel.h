@@ -58,7 +58,10 @@ typedef enum AK_SESSION_NOTICE_TYPE {
 typedef enum AK_DISK_EVENT_TYPE {
     AkDiskEventReserved0 = 0,
     /* 系统把该 target 的磁盘设备移除了。 */
-    AkDiskEventTargetRemoved = 1
+    AkDiskEventTargetRemoved = 1,
+    /* 系统弹出时驱动已排在途写排空，应用应接管 staging 后回
+       AkReportStagingAdopted；否则弹出 SRB 会在 3 秒后超时失败。 */
+    AkDiskEventAdoptRequest = 2
 } AK_DISK_EVENT_TYPE;
 
 typedef VOID(AK_CALL* AK_LOG_FN)(
@@ -314,6 +317,12 @@ AK_API AK_STATUS AK_CALL AkDetachDisk(
 
 AK_API AK_STATUS AK_CALL AkNotifyDiskDataChanged(
     AK_DISK* disk);
+
+AK_API AK_STATUS AK_CALL AkReportStagingAdopted(
+    AK_DISK* disk,
+    INT32 status,
+    UINT32 adopted_count,
+    UINT32 remaining_count);
 
 AK_API AK_STATUS AK_CALL AkQueryDiskState(
     AK_DISK* disk,

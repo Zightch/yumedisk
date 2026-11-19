@@ -328,6 +328,44 @@ AK_STATUS AkDiskNotifyDataChanged(
     return AK_STATUS_SUCCESS;
 }
 
+AK_STATUS AkDiskReportStagingAdopted(
+    AK_DISK* disk,
+    LONG status,
+    UINT32 adopted_count,
+    UINT32 remaining_count)
+{
+    AK_SESSION* session;
+    HANDLE control_file;
+    UINT64 session_id;
+    UINT32 target_id;
+    AK_STATUS command_status;
+
+    command_status = AkDiskPrepareNotifyDataChanged(disk, &session, &target_id);
+    if (command_status != AK_STATUS_SUCCESS) {
+        return command_status;
+    }
+
+    command_status = AkSessionAcquireTransport(session, &control_file, &session_id);
+    if (command_status != AK_STATUS_SUCCESS) {
+        AkDiskRecordCommandFailure(disk, command_status);
+        return command_status;
+    }
+
+    command_status = AkProtocolAdoptStagingAck(
+        control_file,
+        session_id,
+        target_id,
+        status,
+        adopted_count,
+        remaining_count);
+    if (command_status != AK_STATUS_SUCCESS) {
+        AkDiskRecordCommandFailure(disk, command_status);
+        return command_status;
+    }
+
+    return AK_STATUS_SUCCESS;
+}
+
 AK_STATUS AkDiskQueryState(
     AK_DISK* disk,
     AK_DISK_STATE* out_state)

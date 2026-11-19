@@ -48,7 +48,9 @@ typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandAttachControl = 30,
     YumeDiskCommandDetachControl = 31,
     YumeDiskCommandReadBatch = 32,
-    YumeDiskCommandWriteBatch = 33
+    YumeDiskCommandWriteBatch = 33,
+    /* 应用 → 驱动：staging 接管完成（或失败）。弹出 SRB 在等这条命令。 */
+    YumeDiskCommandAdoptStagingAck = 34
 } YUMEDISK_COMMAND;
 
 typedef enum _YUMEDISK_SLOT_TYPE {
@@ -377,7 +379,11 @@ typedef struct _YUMEDISK_WRITE_ACK_BATCH_RESULT {
 typedef enum _YUMEDISK_DISK_EVENT_KIND {
     YumeDiskDiskEventReserved0 = 0,
     /* 系统侧把该 target 的磁盘设备移除了（任务栏“安全删除硬件”等）。 */
-    YumeDiskDiskEventTargetRemoved = 1
+    YumeDiskDiskEventTargetRemoved = 1,
+    /* 系统弹出（START STOP UNIT, LoEj=1）已把该 target 的在途写排空：
+       应用要把 staging 里“已 ack、未提交”的记录接管到媒体独立缓冲，
+       然后回 YumeDiskCommandAdoptStagingAck；驱动收到 ack 才完成弹出 SRB。 */
+    YumeDiskDiskEventAdoptRequest = 2
 } YUMEDISK_DISK_EVENT_KIND;
 
 typedef struct _YUMEDISK_DISK_EVENT {
@@ -386,6 +392,20 @@ typedef struct _YUMEDISK_DISK_EVENT {
     LONG Status;
     UINT32 Reserved0;
 } YUMEDISK_DISK_EVENT, *PYUMEDISK_DISK_EVENT;
+
+/* YumeDiskCommandAdoptStagingAck payload (application -> driver).
+   TargetId travels in the message header. Status is 0 when the application
+   moved every staged record into its own buffer; any other value means the
+   adoption failed and the pending eject SRB must fail so the device stays.
+   AdoptedCount / RemainingCount are diagnostics only. */
+typedef struct _YUMEDISK_ADOPT_STAGING_ACK {
+    LONG Status;
+    UINT32 AdoptedCount;
+    UINT32 RemainingCount;
+    UINT32 Reserved;
+} YUMEDISK_ADOPT_STAGING_ACK, *PYUMEDISK_ADOPT_STAGING_ACK;
+
+#define YUMEDISK_ADOPT_STAGING_ACK_SIZE sizeof(YUMEDISK_ADOPT_STAGING_ACK)
 
 /* Direct KMDF <-> miniport control endpoint.
    Every slot command travels through the SCSI miniport IOCTL by default, and

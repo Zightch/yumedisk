@@ -66,6 +66,40 @@ DiskHandleNotifyDataChanged(
     return STATUS_SUCCESS;
 }
 
+/* 应用回 AdoptStagingAck：唤醒正在等接管的弹出 SRB。
+   没有等待者时也只是把状态记在 disk 上，下一次 DiskWaitAdoptAck 会先清掉。 */
+static
+NTSTATUS
+DiskHandleAdoptStagingAck(
+    _In_ PDEVICE_CONTEXT Extension,
+    _Inout_ PYUMEDISK_MESSAGE Message
+)
+{
+    PYUMEDISK_ADOPT_STAGING_ACK ack;
+    PYUME_DISK disk;
+    ULONG targetId;
+
+    if (Message->Header.PayloadLength < sizeof(YUMEDISK_ADOPT_STAGING_ACK)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    targetId = Message->Header.TargetId;
+    if (targetId >= Extension->MaxTargets || !DiskIsUsableTargetId(targetId)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ack = (PYUMEDISK_ADOPT_STAGING_ACK)Message->Payload;
+    disk = &Extension->Disk[targetId];
+    disk->AdoptAckStatus = ack->Status;
+    disk->AdoptAckAdopted = ack->AdoptedCount;
+    disk->AdoptAckRemaining = ack->RemainingCount;
+    InterlockedExchange(&disk->AdoptAckReceived, 1);
+    KeSetEvent(&disk->AdoptAckEvent, IO_NO_INCREMENT, FALSE);
+
+    DiskInitMessageStatus(Message, YumeDiskCommandAdoptStagingAck, STATUS_SUCCESS, 0);
+    return STATUS_SUCCESS;
+}
+
 static
 NTSTATUS
 DiskHandleCreateDisk(
@@ -411,6 +445,9 @@ DiskSubmitControlCommand(
     case YumeDiskCommandWriteBatch:
         status = DiskHandleWriteBatchIoctl(extension, &owner, Message);
         break;
+    case YumeDiskCommandAdoptStagingAck:
+        status = DiskHandleAdoptStagingAck(extension, Message);
+        break;
     case YumeDiskCommandWriteAckBatch:
     {
         /* Write acks are synchronous: the caller waits for this call to
@@ -506,6 +543,9 @@ DiskHandleIoControlSrb(
         break;
     case YumeDiskCommandNotifyDataChanged:
         status = DiskHandleNotifyDataChanged(DeviceExtension, extension, message);
+        break;
+    case YumeDiskCommandAdoptStagingAck:
+        status = DiskHandleAdoptStagingAck(extension, message);
         break;
     case YumeDiskCommandRemoveDisk:
         status = DiskHandleRemoveDisk(DeviceExtension, extension, message);

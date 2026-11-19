@@ -18,6 +18,13 @@ AK_STATUS AkDiskDetach(
 AK_STATUS AkDiskNotifyDataChanged(
     AK_DISK* disk);
 
+/* 弹出路径：把 staging 接管结果回给驱动。0 表示接管成功。 */
+AK_STATUS AkDiskReportStagingAdopted(
+    AK_DISK* disk,
+    LONG status,
+    UINT32 adopted_count,
+    UINT32 remaining_count);
+
 AK_STATUS AkDiskQueryState(
     AK_DISK* disk,
     AK_DISK_STATE* out_state);

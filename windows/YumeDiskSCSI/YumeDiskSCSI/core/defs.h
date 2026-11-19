@@ -142,17 +142,31 @@ typedef struct _YUME_DISK {
     BOOLEAN Removing;
     BOOLEAN ReadOnly;
     BOOLEAN PendingDataChangedUa;
+    /* 没有挂起的 event slot 时先把事件记在这里，应用下一次投递 slot 时立刻交付。
+       只保存最新一条：AdoptRequest 与 TargetRemoved 都是“最终状态”通知。 */
+    volatile LONG PendingEventKind;
+    LONG PendingEventStatus;
+    /* START STOP UNIT(LoEj=1) 的接管等待：flush worker 排空在途写后交付
+       AdoptRequest，应用回 AdoptStagingAck 时置 AdoptAckStatus 并 SetEvent。 */
+    KEVENT AdoptAckEvent;
+    volatile LONG AdoptAckReceived;
+    LONG AdoptAckStatus;
+    ULONG AdoptAckAdopted;
+    ULONG AdoptAckRemaining;
 } YUME_DISK, *PYUME_DISK;
 
 #define YUME_FLUSH_ALL_TARGETS 0xFFFFFFFFu
 
 /* SYNCHRONIZE CACHE / SRB_FUNCTION_FLUSH 排队项：flush 要等该 target 已接收的
-   写全部被应用 ack，不能在 HwStartIo 里阻塞，所以交给常驻 flush worker。 */
+   写全部被应用 ack，不能在 HwStartIo 里阻塞，所以交给常驻 flush worker。
+   Adopt 为 TRUE 时是弹出请求（START STOP UNIT, LoEj=1）：同一 worker 先等
+   在途写排空，再交付 AdoptRequest 事件并等 AdoptStagingAck，最后完成 SRB。 */
 typedef struct _YUME_FLUSH_REQUEST {
     LIST_ENTRY Link;
     PVOID Srb;
     ULONG TargetId;
     ULONG TimeoutMs;
+    BOOLEAN Adopt;
 } YUME_FLUSH_REQUEST, *PYUME_FLUSH_REQUEST;
 
 typedef struct _DEVICE_CONTEXT {

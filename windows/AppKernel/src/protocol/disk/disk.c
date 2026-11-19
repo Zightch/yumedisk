@@ -140,6 +140,55 @@ AK_STATUS AkProtocolNotifyDataChanged(
     return status;
 }
 
+AK_STATUS AkProtocolAdoptStagingAck(
+    HANDLE file,
+    UINT64 session_id,
+    UINT32 target_id,
+    LONG adopt_status,
+    UINT32 adopted_count,
+    UINT32 remaining_count)
+{
+    AK_PROTOCOL_MESSAGE_BUFFER buffer;
+    PYUMEDISK_ADOPT_STAGING_ACK payload;
+    AK_STATUS status;
+
+    if (target_id > YUMEDISK_MAX_USABLE_TARGET_ID) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    status = AkProtocolMessageAllocate(
+        YumeDiskCommandAdoptStagingAck,
+        sizeof(YUMEDISK_ADOPT_STAGING_ACK),
+        0u,
+        &buffer);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    status = AkProtocolMessageReset(
+        &buffer,
+        YumeDiskCommandAdoptStagingAck,
+        sizeof(YUMEDISK_ADOPT_STAGING_ACK),
+        session_id,
+        0ull,
+        target_id,
+        0u);
+    if (status != AK_STATUS_SUCCESS) {
+        AkProtocolMessageRelease(&buffer);
+        return status;
+    }
+
+    payload = (PYUMEDISK_ADOPT_STAGING_ACK)buffer.Message->Payload;
+    payload->Status = adopt_status;
+    payload->AdoptedCount = adopted_count;
+    payload->RemainingCount = remaining_count;
+    payload->Reserved = 0u;
+
+    status = AkProtocolSendShortCommand(file, &buffer);
+    AkProtocolMessageRelease(&buffer);
+    return status;
+}
+
 AK_STATUS AkProtocolCancelSlot(
     HANDLE file,
     UINT64 session_id,
