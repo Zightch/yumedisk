@@ -301,7 +301,6 @@ unsafe extern "C" {
         out_disk: *mut *mut AkDisk,
     ) -> AkStatus;
     pub fn AkRemoveDisk(disk: *mut AkDisk) -> AkStatus;
-    pub fn AkDetachDisk(disk: *mut AkDisk) -> AkStatus;
     pub fn AkNotifyDiskDataChanged(disk: *mut AkDisk) -> AkStatus;
     pub fn AkReportStagingAdopted(
         disk: *mut AkDisk,

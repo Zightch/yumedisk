@@ -197,16 +197,26 @@ pub(super) fn recycle_slot_buffers_locked(
         }
     }
 
-    if recycled > 0 {
-        let backlog = Arc::clone(&runtime_guard.backlog);
-        let mut pending = backlog.pending.lock().expect("staging backlog poisoned");
-        *pending = pending.saturating_sub(recycled);
-        drop(pending);
-        /* One freed fragment admits one stage_write; waking every waiter would
-        send the others straight back to sleep. */
-        for _ in 0..recycled {
-            backlog.changed.notify_one();
-        }
+    release_backlog_locked(runtime_guard, recycled);
+}
+
+/// Drops `released` fragments from the backlog count and wakes that many
+/// writers waiting for room. Used both when a commit recycles its record and
+/// when an eject hands the staged records to the media: in the second case the
+/// slot buffers leave with the records, so only the count is released.
+pub(super) fn release_backlog_locked(runtime_guard: &mut DiskRuntime, released: usize) {
+    if released == 0 {
+        return;
+    }
+
+    let backlog = Arc::clone(&runtime_guard.backlog);
+    let mut pending = backlog.pending.lock().expect("staging backlog poisoned");
+    *pending = pending.saturating_sub(released);
+    drop(pending);
+    /* One freed fragment admits one stage_write; waking every waiter would
+    send the others straight back to sleep. */
+    for _ in 0..released {
+        backlog.changed.notify_one();
     }
 }
 

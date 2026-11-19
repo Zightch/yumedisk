@@ -139,13 +139,18 @@ fn apply_target_removed(
        接管失败时驱动会让弹出失败、设备保留，这里也不能改动应用状态。 */
     let adopt = backend.adopt_managed_disk_staging(target_id, std::time::Duration::from_secs(3));
     if acknowledge_adopt {
-        let (status, adopted, remaining) = match adopt {
-            Some(outcome) => (0u32, outcome.accepted, outcome.remaining),
-            None => (1u32, 0, 0),
+        let Some(outcome) = adopt.as_ref() else {
+            /* 接管失败：回失败 ack，target 保留给应用继续持有。 */
+            let _ = backend.report_managed_disk_staging_adopted(target_id, 1, 0, 0);
+            return false;
         };
-        let acknowledged =
-            backend.report_managed_disk_staging_adopted(target_id, status, adopted, remaining);
-        if adopt.is_none() || !acknowledged {
+        let acknowledged = backend.report_managed_disk_staging_adopted(
+            target_id,
+            0,
+            outcome.accepted,
+            outcome.remaining,
+        );
+        if !acknowledged {
             return false;
         }
     }
@@ -241,6 +246,7 @@ mod tests {
     use super::MEMORY_MEDIA_LOST_REASON;
     use super::apply_disk_response;
     use super::apply_session_broken;
+    use super::apply_target_removed;
     use super::map_session_notice_failure_text;
     use crate::state::disk_runtime::DiskRuntime;
     use crate::state::disk_runtime::DiskRuntimeStatus;
@@ -412,6 +418,37 @@ mod tests {
         assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
     }
 
+
+    #[test]
+    fn adopt_failure_keeps_the_mounted_target() {
+        let file_path = create_temp_raw_file(4096);
+        let backend = backend_rust::BackendContext::new();
+        let mut runtime_store = DiskRuntimeStore::default();
+        runtime_store.insert_runtime(DiskRuntime::new_file(
+            "disk-1".to_string(),
+            "file-disk".to_string(),
+            false,
+            false,
+            0,
+            FileMediaKind::RawFile,
+            file_path.display().to_string(),
+            4096,
+            false,
+            DiskRuntimeStatus::Mounted { target_id: 7 },
+            None,
+        ));
+
+        /* 后端里没有这个 target：接管返回 None，调用方必须回失败且不删盘。 */
+        let changed = apply_target_removed(&backend, &mut runtime_store, 7, true);
+
+        assert!(!changed);
+        let runtime = runtime_store
+            .find_runtime("disk-1")
+            .expect("runtime should exist");
+        assert_eq!(runtime.status(), &DiskRuntimeStatus::Mounted { target_id: 7 });
+
+        let _ = fs::remove_file(file_path);
+    }
 
     fn create_temp_raw_file(size_bytes: u64) -> PathBuf {
         let path = unique_temp_path("backend-runtime.raw");

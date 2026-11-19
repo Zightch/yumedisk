@@ -42,15 +42,6 @@ const SLOT_BUFFER_POOL_MAX: usize = 64;
 /// command, so anything close to this means the endpoint stopped settling.
 const MEDIA_LEASE_WAIT: Duration = Duration::from_secs(2);
 
-/// Wall-clock milliseconds since the Unix epoch, used for activity stamps that
-/// a host compares against its own clock.
-pub(super) fn unix_time_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 pub struct BackendContext {
     inner: Arc<Inner>,
 }

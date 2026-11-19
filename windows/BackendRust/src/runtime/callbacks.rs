@@ -5,7 +5,9 @@ use std::sync::{Arc, RwLock};
 
 use crate::appkernel;
 
-use super::format::{append_log_inner, format_status_hex, wide_from_text};
+use super::format::{
+    append_log_inner, disk_event_type_to_text, format_status_hex, wide_from_text,
+};
 use super::model::{DiskRuntime, Inner};
 use super::staging::{
     read_lock_when_media_is_ready, take_slot_buffer, take_slot_buffer_counted,
@@ -180,9 +182,6 @@ pub(super) unsafe extern "C" fn host_stage_write(
                 .pending
                 .lock()
                 .expect("staging backlog poisoned") += 1;
-            runtime_guard
-                .last_write_activity_ms
-                .store(super::unix_time_ms(), Ordering::Relaxed);
             appkernel::AK_STATUS_SUCCESS
         }
         Err((status, slot)) => {
@@ -221,7 +220,8 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
     append_log_inner(
         &inner,
         format!(
-            "[backend] disk event type=reserved0, target={}, status={}",
+            "[backend] disk event type={}, target={}, status={}",
+            disk_event_type_to_text(event_record.event_type),
             event_record.target_id,
             format_status_hex(event_record.status)
         ),

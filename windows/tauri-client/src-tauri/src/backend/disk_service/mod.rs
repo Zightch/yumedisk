@@ -11,7 +11,6 @@ mod update;
 mod tests;
 
 pub use self::activity::has_unflushed_writes;
-pub use self::activity::is_write_busy;
 pub use self::create::create_file_disk;
 pub use self::create::create_memory_disk;
 pub use self::create::create_new_file_disk;

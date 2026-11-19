@@ -12,7 +12,7 @@ use super::format::{
     format_status_hex, lifecycle_to_text, make_empty_disk_state, read_only_to_text,
 };
 use super::model::DiskRuntime;
-use super::staging::wait_for_media_instance;
+use super::staging::{release_backlog_locked, wait_for_media_instance};
 
 impl BackendContext {
     pub(super) fn snapshot_disk_runtimes(&self) -> Vec<Arc<RwLock<DiskRuntime>>> {
@@ -84,9 +84,6 @@ impl BackendContext {
                 .as_ref()
                 .is_some_and(|media| media.cache_busy()),
             pending_write_fragments: u32::try_from(pending_write_fragments).unwrap_or(u32::MAX),
-            last_write_activity_ms: runtime
-                .last_write_activity_ms
-                .load(std::sync::atomic::Ordering::Relaxed),
             lifecycle_text: String::from("unknown"),
             online: false,
         };
@@ -352,78 +349,9 @@ impl BackendContext {
         Some(media)
     }
 
-    pub fn detach_managed_disk_with_media(
-        &self,
-        target_id: u32,
-        out_error_text: Option<&mut String>,
-    ) -> Option<Box<dyn Media>> {
-        let session = *self.inner.session.lock().expect("session poisoned");
-        if session == 0 {
-            if let Some(out_error_text) = out_error_text {
-                *out_error_text = String::from("session-not-open");
-            }
-            return None;
-        }
-
-        let Some(runtime) = self.find_disk_runtime(target_id) else {
-            if let Some(out_error_text) = out_error_text {
-                *out_error_text = String::from("target-not-found");
-            }
-            return None;
-        };
-
-        let handle = runtime
-            .read()
-            .expect("disk runtime poisoned")
-            .lifecycle
-            .handle;
-        if handle != 0 {
-            // SAFETY: valid disk handle.
-            let status = unsafe { appkernel::AkDetachDisk(handle as *mut appkernel::AkDisk) };
-            if status != appkernel::AK_STATUS_SUCCESS {
-                if let Some(out_error_text) = out_error_text {
-                    *out_error_text = format_status_hex(status);
-                }
-                self.append_log(format!(
-                    "[backend] detach failed, target={}, status={}",
-                    target_id,
-                    format_status_hex(status)
-                ));
-                return None;
-            }
-        }
-
-        wait_for_media_instance(runtime.as_ref());
-        let media = {
-            let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
-            runtime_guard.lifecycle.handle = 0;
-            runtime_guard.staging.clear_locked();
-            runtime_guard.media.instance.take()
-        };
-        self.erase_disk_runtime(target_id);
-
-        let Some(media) = media else {
-            if let Some(out_error_text) = out_error_text {
-                *out_error_text = String::from("media-not-available");
-            }
-            self.append_log(format!(
-                "[backend] detach failed, target={}, media-not-available",
-                target_id
-            ));
-            return None;
-        };
-
-        self.append_log(format!("[backend] detached target={}", target_id));
-        Some(media)
-    }
-
     pub fn remove_managed_disk(&self, target_id: u32, out_error_text: Option<&mut String>) -> bool {
         self.remove_managed_disk_with_media(target_id, out_error_text)
             .is_some()
-    }
-
-    pub fn remove_all_managed_disks(&self) -> bool {
-        self.remove_all_managed_disks_internal(false)
     }
 
     pub(super) fn remove_all_managed_disks_internal(&self, closing: bool) -> bool {
@@ -580,7 +508,7 @@ pub struct AdoptOutcome {
 impl BackendContext {
     /// 系统弹出（START STOP UNIT, LoEj=1）路径：把 staging 里“已 ack、未提交”
     /// 的记录整体移交给 media 的独立缓冲。只做所有权转移，不碰 cache、不写远端；
-    /// 失败时记录原样放回 staging，弹出会由驱动侧按失败处理。
+    /// 失败时记录原样放回 staging 并返回 `None`，调用方按失败回 ack、不删除 target。
     pub fn adopt_managed_disk_staging(
         &self,
         target_id: u32,
@@ -609,6 +537,8 @@ impl BackendContext {
                             .store(true, std::sync::atomic::Ordering::Release);
 
                         let records = guard.staging.take_all_locked();
+                        let moved_fragments: usize =
+                            records.iter().map(|(_, record)| record.fragments.len()).sum();
                         let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
                         for (_, record) in records.iter() {
                             for fragment in record.fragments.values() {
@@ -627,16 +557,18 @@ impl BackendContext {
                             .store(false, std::sync::atomic::Ordering::Release);
 
                         return match result {
-                            Ok(accepted) => Some(AdoptOutcome {
-                                accepted: accepted as u32,
-                                remaining: remaining as u32,
-                            }),
+                            Ok(accepted) => {
+                                /* 记录已经离开 staging，计数必须同步扣减，
+                                slot 缓冲随记录一起交给 media，不再回池。 */
+                                release_backlog_locked(&mut guard, moved_fragments);
+                                Some(AdoptOutcome {
+                                    accepted: accepted as u32,
+                                    remaining: remaining as u32,
+                                })
+                            }
                             Err(_) => {
                                 guard.staging.restore_all_locked(records);
-                                Some(AdoptOutcome {
-                                    accepted: 0,
-                                    remaining: 0,
-                                })
+                                None
                             }
                         };
                     }

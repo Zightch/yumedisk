@@ -17,7 +17,6 @@ use super::create::resolve_memory_kind;
 use super::create_file_disk;
 use super::create_new_file_disk;
 use super::has_unflushed_writes;
-use super::is_write_busy;
 use super::query::map_home_disk_list_item_snapshot;
 use super::update_disk;
 use crate::state::disk_runtime::DiskMediaConfig;
@@ -90,7 +89,6 @@ fn home_disk_list_snapshot_uses_managed_cache_busy_for_mounted_network_disk() {
             read_only: false,
             cache_busy: true,
             pending_write_fragments: 0,
-            last_write_activity_ms: 0,
             lifecycle_text: "running".to_string(),
             online: true,
         },
@@ -108,7 +106,6 @@ fn home_disk_list_snapshot_uses_managed_cache_busy_for_mounted_network_disk() {
 fn write_activity_snapshot(
     cache_busy: bool,
     pending_write_fragments: u32,
-    last_write_activity_ms: u64,
 ) -> ManagedDiskSnapshot {
     ManagedDiskSnapshot {
         target_id: 7,
@@ -117,7 +114,6 @@ fn write_activity_snapshot(
         read_only: false,
         cache_busy,
         pending_write_fragments,
-        last_write_activity_ms,
         lifecycle_text: "running".to_string(),
         online: true,
     }
@@ -125,36 +121,23 @@ fn write_activity_snapshot(
 
 #[test]
 fn write_activity_treats_staged_fragments_as_unflushed() {
-    let snapshot = write_activity_snapshot(false, 1, 0);
+    let snapshot = write_activity_snapshot(false, 1);
 
     assert!(has_unflushed_writes(&snapshot));
-    assert!(is_write_busy(&snapshot));
 }
 
 #[test]
 fn write_activity_is_idle_as_soon_as_the_last_write_is_flushed() {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_millis() as u64;
-    let snapshot = write_activity_snapshot(false, 0, now_ms);
+    let snapshot = write_activity_snapshot(false, 0);
 
     assert!(!has_unflushed_writes(&snapshot));
-    assert!(!is_write_busy(&snapshot));
 }
 
 #[test]
-fn write_activity_ignores_the_last_write_timestamp() {
-    let old_ms = (SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_millis() as u64)
-        .saturating_sub(60_000);
-    let snapshot = write_activity_snapshot(false, 0, old_ms);
-    assert!(!is_write_busy(&snapshot));
+fn write_activity_treats_dirty_cache_as_unflushed() {
+    let snapshot = write_activity_snapshot(true, 0);
 
-    let snapshot = write_activity_snapshot(true, 0, old_ms);
-    assert!(is_write_busy(&snapshot));
+    assert!(has_unflushed_writes(&snapshot));
 }
 
 #[test]

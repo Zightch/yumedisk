@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -56,12 +56,6 @@ pub(super) struct DiskRuntime {
     /// this once it reaches the limit, which is what keeps a slow commit from
     /// accumulating an unbounded amount of resident memory.
     pub(super) backlog: Arc<StagingBacklog>,
-    /// Unix milliseconds of the last accepted write fragment. The media cache
-    /// drains as fast as the link allows, so during a sustained transfer the
-    /// cache itself is rarely dirty for long; this timestamp lets a host show
-    /// "writes are still in flight" without sampling the cache in a tight
-    /// window. Zero means no write has been staged since the disk was created.
-    pub(super) last_write_activity_ms: AtomicU64,
 }
 
 impl DiskRuntime {
@@ -97,7 +91,6 @@ impl DiskRuntime {
                 changed: Condvar::new(),
                 limit: backlog_limit,
             }),
-            last_write_activity_ms: AtomicU64::new(0),
         }
     }
 }

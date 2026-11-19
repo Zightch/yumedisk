@@ -1,8 +1,10 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
+use std::time::Duration;
 
 use super::BackendContext;
+use super::disks::AdoptOutcome;
 use super::model::DiskRuntime;
 use crate::appkernel;
 use crate::error::BackendError;
@@ -32,6 +34,41 @@ impl Media for DummyMedia {
 
     fn cache_busy(&self) -> bool {
         self.cache_busy
+    }
+}
+
+/// Media that records what an eject handed over, or fails the handover when
+/// `fail` is set.
+struct AdoptTestMedia {
+    size_bytes: u64,
+    fail: bool,
+    adopted: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+}
+
+impl Media for AdoptTestMedia {
+    fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    fn read_locked(&self, _offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
+        buffer.fill(0);
+        Ok(())
+    }
+
+    fn write_locked(&self, _offset: u64, _data: &[u8]) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> {
+        if self.fail {
+            return Err(BackendError::InvalidParameter);
+        }
+        let count = writes.len();
+        self.adopted
+            .lock()
+            .expect("adopted poisoned")
+            .extend(writes);
+        Ok(count)
     }
 }
 
@@ -77,6 +114,39 @@ fn insert_test_runtime(
         .handle = handle;
     context.insert_disk_runtime(Arc::clone(&runtime));
     runtime
+}
+
+fn stage_test_write(
+    runtime: &Arc<RwLock<DiskRuntime>>,
+    event_id: u64,
+    total_seq: u32,
+    seq: u32,
+    offset_bytes: u64,
+    payload: &[u8],
+) {
+    let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
+    let disk_size_bytes = runtime_guard.metadata.disk_size_bytes;
+    let op = appkernel::AkWriteOp {
+        target_id: runtime_guard.metadata.target_id,
+        disk_runtime_id: 0,
+        event_id,
+        seq,
+        total_seq,
+        lba: offset_bytes / 512,
+        offset_bytes,
+        byte_offset_in_write: 0,
+        data_length: payload.len() as u32,
+        flags: 0,
+    };
+    runtime_guard
+        .staging
+        .stage_write_locked(&op, payload.to_vec(), 0, payload.len(), disk_size_bytes)
+        .expect("stage_write should succeed");
+    *runtime_guard
+        .backlog
+        .pending
+        .lock()
+        .expect("staging backlog poisoned") += 1;
 }
 
 #[test]
@@ -181,7 +251,7 @@ fn snapshot_managed_disks_reports_media_cache_busy() {
 }
 
 #[test]
-fn snapshot_managed_disks_reports_staged_writes_and_last_activity() {
+fn snapshot_managed_disks_reports_staged_writes() {
     let context = BackendContext::new();
     let runtime = insert_test_runtime(&context, 7, 0);
     {
@@ -191,15 +261,114 @@ fn snapshot_managed_disks_reports_staged_writes_and_last_activity() {
             .pending
             .lock()
             .expect("staging backlog poisoned") = 3;
-        guard
-            .last_write_activity_ms
-            .store(1_700_000_000_000, std::sync::atomic::Ordering::Relaxed);
     }
 
     let snapshots = context.snapshot_managed_disks();
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0].pending_write_fragments, 3);
-    assert_eq!(snapshots[0].last_write_activity_ms, 1_700_000_000_000);
+}
+
+#[test]
+fn adopt_moves_staged_records_into_media_and_clears_pending() {
+    let context = BackendContext::new();
+    let runtime = insert_test_runtime(&context, 7, 0);
+    let adopted = Arc::new(Mutex::new(Vec::new()));
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .media
+        .instance = Some(Box::new(AdoptTestMedia {
+        size_bytes: 4096,
+        fail: false,
+        adopted: Arc::clone(&adopted),
+    }));
+    stage_test_write(&runtime, 5, 2, 0, 0, &[1, 2, 3, 4]);
+    stage_test_write(&runtime, 5, 2, 1, 2048, &[9, 9]);
+
+    let outcome = context
+        .adopt_managed_disk_staging(7, Duration::from_millis(200))
+        .expect("adopt should succeed");
+
+    assert_eq!(
+        outcome,
+        AdoptOutcome {
+            accepted: 2,
+            remaining: 0,
+        }
+    );
+    assert_eq!(
+        adopted.lock().expect("adopted poisoned").as_slice(),
+        &[(0u64, vec![1u8, 2, 3, 4]), (2048u64, vec![9u8, 9])]
+    );
+    assert_eq!(
+        context
+            .make_managed_disk_snapshot(&runtime)
+            .pending_write_fragments,
+        0
+    );
+    assert!(
+        !runtime
+            .read()
+            .expect("disk runtime poisoned")
+            .staging
+            .overlaps_locked(0, 4096)
+    );
+}
+
+#[test]
+fn adopt_failure_restores_records_and_keeps_pending() {
+    let context = BackendContext::new();
+    let runtime = insert_test_runtime(&context, 7, 0);
+    let adopted = Arc::new(Mutex::new(Vec::new()));
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .media
+        .instance = Some(Box::new(AdoptTestMedia {
+        size_bytes: 4096,
+        fail: true,
+        adopted: Arc::clone(&adopted),
+    }));
+    stage_test_write(&runtime, 5, 2, 0, 0, &[1, 2, 3, 4]);
+    stage_test_write(&runtime, 5, 2, 1, 2048, &[9, 9]);
+
+    let outcome = context.adopt_managed_disk_staging(7, Duration::from_millis(200));
+
+    assert!(outcome.is_none());
+    assert!(adopted.lock().expect("adopted poisoned").is_empty());
+    assert!(
+        runtime
+            .read()
+            .expect("disk runtime poisoned")
+            .staging
+            .overlaps_locked(0, 4096)
+    );
+    assert_eq!(
+        *runtime
+            .read()
+            .expect("disk runtime poisoned")
+            .backlog
+            .pending
+            .lock()
+            .expect("staging backlog poisoned"),
+        2
+    );
+}
+
+#[test]
+fn disk_event_log_uses_event_type_names() {
+    assert_eq!(
+        super::format::disk_event_type_to_text(appkernel::AkDiskEventType::TargetRemoved),
+        "TargetRemoved"
+    );
+    assert_eq!(
+        super::format::disk_event_type_to_text(appkernel::AkDiskEventType::AdoptRequest),
+        "AdoptRequest"
+    );
+    assert_eq!(
+        super::format::disk_event_type_to_text(appkernel::AkDiskEventType::Reserved0),
+        "reserved0"
+    );
 }
 
 #[test]

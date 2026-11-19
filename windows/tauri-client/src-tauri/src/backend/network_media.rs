@@ -341,14 +341,19 @@ impl NetworkMediaInner {
         writes: Vec<(u64, Vec<u8>)>,
         weak: Weak<NetworkMediaInner>,
     ) -> Result<usize, BackendError> {
+        /* 只读盘没有可移交的写；空接管必须成功，否则系统弹出会被当成失败。 */
+        if writes.is_empty() {
+            return Ok(0);
+        }
         if self.read_only {
             return Err(BackendError::InvalidParameter);
         }
         for (offset, data) in &writes {
             validate_range(self.disk_size_bytes, *offset, data.len())?;
         }
+        let count = writes.len();
         self.adopted.enqueue(writes, weak);
-        Ok(self.adopted.pending())
+        Ok(count)
     }
 
     fn adopted_count(&self) -> usize {

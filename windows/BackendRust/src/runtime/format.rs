@@ -83,6 +83,14 @@ pub(super) fn map_disk_event_type(
     }
 }
 
+pub(super) fn disk_event_type_to_text(event_type: appkernel::AkDiskEventType) -> &'static str {
+    match event_type {
+        appkernel::AkDiskEventType::Reserved0 => "reserved0",
+        appkernel::AkDiskEventType::TargetRemoved => "TargetRemoved",
+        appkernel::AkDiskEventType::AdoptRequest => "AdoptRequest",
+    }
+}
+
 pub(super) fn wide_from_multibyte(text: *const i8, code_page: u32) -> String {
     if text.is_null() {
         return String::new();

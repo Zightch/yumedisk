@@ -207,7 +207,7 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
                 .map(|snapshot| {
                     (
                         snapshot.target_id,
-                        crate::backend::disk_service::is_write_busy(&snapshot),
+                        crate::backend::disk_service::has_unflushed_writes(&snapshot),
                     )
                 })
                 .collect::<BTreeMap<_, _>>();

@@ -463,6 +463,34 @@ fn configured_read_only_rejects_write_when_metadata_is_writable() {
 }
 
 #[test]
+fn read_only_media_accepts_an_empty_adopt() {
+    let connection = stage_connection("zydn://127.0.0.1:4", 29);
+    let session = DiskSession::new(connection, 29, default_runtime_config_handle())
+        .expect("session should build");
+    let media = NetworkMedia::bind(
+        "R3a4B5c6D7e8F9g0",
+        session,
+        SessionMetadata {
+            disk_size_bytes: 4096,
+            read_only: true,
+            backend_id: [0; 16],
+        },
+        false,
+        true,
+        NetworkCacheDefaults::default(),
+    )
+    .expect("bind should succeed");
+    assert!(!media.cache_enabled());
+
+    assert_eq!(media.adopt_pending(Vec::new()), Ok(0));
+    assert_eq!(media.adopted_count(), 0);
+    assert_eq!(
+        media.adopt_pending(vec![(0, vec![1, 2, 3, 4])]),
+        Err(BackendError::InvalidParameter)
+    );
+}
+
+#[test]
 fn writable_media_bypasses_cache_when_cache_option_is_off() {
     let connection = stage_connection("zydn://127.0.0.1:3", 23);
     let session = DiskSession::new(connection, 23, default_runtime_config_handle())
