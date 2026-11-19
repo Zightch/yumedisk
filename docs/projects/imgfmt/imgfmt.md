@@ -52,7 +52,12 @@
   - 格式专项公开扩展
   - 当前主要是 `VDI` 的参数和管理接口
 
-内部实现头不进入公开目录，统一下沉在 `src/*/*.h`。
+内部实现按格式和职责收在 `src/` 下：
+
+- `src/img/`：通用文件与 I/O 封装、统一打开入口
+- `src/raw/`：RAW 格式实现
+- `src/vdi/`：VDI 头、探测、布局、读写、修复和 compact
+- 内部实现头不进入公开目录，随实现放在对应子目录。
 
 ## 3. 命名策略
 
@@ -106,7 +111,7 @@
 
 打开路径固定为：
 
-- 上层统一调用 `img_file_open(host_io, options, out_file, out_result)`
+- 上层统一调用 `img_file_open(host_io, options, out_file)`
 
 当前约定固定为：
 

@@ -57,7 +57,7 @@
 - 入队函数用返回值表达所有权：返回成功表示队列接管这笔 SRB，调用方不得再完成它；返回失败表示 `SrbStatus` 上已经写好最终状态。`DiskHandleScsiCdb` 按这个约定返回 `BOOLEAN`，`DiskHandleExecuteScsi` 只按返回值决定是否向 Storport 上报，不回读 `SrbStatus`。
 - 一笔 SRB 只允许被完成一次。重复完成会以非零状态落进 `disk` 提供程序的 Event 11，存储栈按控制器错误重试那笔请求，严重时在 `storport!RaidUnitCompleteRequest` 上蓝屏。
 - 因此读/写请求对象各带一个归属签名和一个完成标志：分配时写签名，释放前清签名，`DiskCompleteReadRequest` / `DiskCompleteWriteRequest` 在动 `OutstandingFragmentCount`、`AckedCount` 之前先校验签名、再用 `InterlockedExchange` 抢完成标志。任一校验失败就计数后直接返回，不走 `DiskCompleteScsiSrb`。
-- 四个计数经 `QUERY_DEBUG_STATE` 的 `ReadCompletionsRejected` / `ReadDuplicated` / `WriteCompletionsRejected` / `WriteDuplicated` 读出，在 `AKPROBE path` 行里是 `reject_read=` / `dup_read=` / `reject_write=` / `dup_write=`。`Rejected` 表示对象已经不带自己的签名（已结算并释放），`Duplicated` 表示完成标志已被占（正在被结算第二次）。正常路径四个数都必须是 0。
+- 当前没有独立的调试状态查询命令。归属校验和重复完成只影响该对象的结算路径，不通过额外协议命令读出。
 
 ## YumeDiskKMDF
 
@@ -75,7 +75,14 @@
 - `SessionLock` 使用 `WDFWAITLOCK`，只用于 open、heartbeat、cleanup、watchdog、close miniport handle 等低频生命周期路径
 - `PendingSlotCount` 和 `InFlightRequestCount` 使用 interlocked 计数，cleanup/watchdog 用 `KEVENT` drain
 
-`SessionLock` 不得成为 `READ_BATCH` / `WRITE_BATCH` / `SUBMIT_SLOT` 的高频准入锁。数据面准入应采用原子 state/generation + pending ref：
+数据面批量协议：
+
+- 读走 `READ_BATCH`，写走 `WRITE_BATCH`；每批对应一个 `TxId`，`CANCEL_SLOT` 按 `TxId` 取消整批。
+- 写 ack 可以跟在下一批 `WRITE_BATCH` 里，也可以走独立的 `WRITE_ACK_BATCH`；单个 range 失败只影响该 range。
+- 盘级事件槽用 `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` 投递和提交。事件按 `EventKind` 分别 latch：`AdoptRequest` 与 `TargetRemoved` 各自保存，`AdoptRequest` 先交付，`TargetRemoved` 不会覆盖正在等 ack 的弹出请求。
+- 事件槽只在每盘一个槽位上传递固定大小的 `YUMEDISK_DISK_EVENT`，不携带 payload。
+
+`SessionLock` 不得成为 `READ_BATCH` / `WRITE_BATCH` / `CANCEL_SLOT` / 事件槽命令的高频准入锁。数据面准入应采用原子 state/generation + pending ref：
 
 ```text
 read active state/generation

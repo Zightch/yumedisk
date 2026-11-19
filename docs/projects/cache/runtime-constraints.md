@@ -155,6 +155,11 @@
 - exec/send job 队列深度及各自最老 job 的排队时间；
 - `HeavyIoGate` 的 global/temp-local/right 在途许可数。
 
+计数语义固定为：
+
+- `dirty_block_count` 按 `block_index` 去重，统计 resident 脏块、`Alive temp` 块和 `pre_write` 元素的并集。同一块同时存在多种脏态时只计 1。
+- `active_temp_op_count` 只统计正在执行的 temp 操作数。它不产生新的脏数据，单独为真时不点亮 busy；`CacheActivitySnapshot::is_busy()` 只看 `dirty_block_count > 0`。
+
 主 state、job queue 和 `HeavyIoGate` 只允许 `try_lock`。锁竞争时对应 `available` 字段为 false，其余已取得字段仍可返回；诊断不得等待 condvar、执行 temp/right I/O、扫描 payload 或改变 worker 唤醒。job 入队时间只用于计算年龄，不改变现有 FIFO 顺序和消费语义。
 
 ## 一致性语义

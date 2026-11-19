@@ -59,11 +59,12 @@ host 或端口在共享 `ServerUrl` 解析阶段拒绝。重复检查集中在 `
 
 ## 磁盘主状态与连接中
 
-`DiskRuntimeStatus` 只有三种主状态：`Mounted`、`Unmounted`、`Invalid`。
+`DiskRuntimeStatus` 当前有四种主状态：`Mounted`、`Unmounted`、`Syncing`、`Invalid`。
 
 - 内存盘和文件盘在 App Session ready 后只允许 `Mounted` 与 `Unmounted`。
 - 文件盘打开失败只表示本次挂载失败，保持 `Unmounted`，不写入持久化 `Invalid`。
 - 网络盘可以处于 `Invalid`，表示尚未建立或已经终止的不可恢复逻辑 session。
+- 网络盘系统弹出后，如果介质上还有接管记录或 cache 脏块，runtime 保持 `Syncing`，卡片显示“同步中”，主操作变为“停止”。排空后自动回到 `Unmounted`；用户点击“停止”会丢弃剩余数据并直接回到 `Unmounted`。
 - “连接中”是网络盘卡片右上角辅助字段，不是第四种主状态；它覆盖启动初次连接、自动恢复和用户提交的无效盘恢复。
 - 已挂载网络盘发生可恢复断线时保持 `Mounted + 连接中`，未挂载网络盘保持 `Unmounted + 连接中`。
 - `Unmounted` 表示“逻辑 session 仍可用、尚未挂到 Windows”。主动拔出只卸下 Backend target /
@@ -263,11 +264,7 @@ yumedisk://network?action=retry-invalid-network-disks
 `NetworkMedia` 转发实际容量范围内的 `ReadAt`/`WriteAt`。`DiskSession` 按协议上限拆片，缓存路径继续使用
 现有 cache 的尾块、flush 和 cache busy 语义。网络重连不改变这些数据语义。
 
-磁盘卡片的 `缓存中` 不等于单次 `Media::cache_busy()` 采样：稳定传输时缓存按链路速度持续刷出，
-脏块只在提交间隙短暂存在，而提交线程又会在这段时间把介质实例借出，采样经常读不到忙态。
-客户端用 `ManagedDiskSnapshot` 的 `cache_busy`、`pending_write_fragments` 和
-`last_write_activity_ms` 合成“仍在写入”状态，最后一次写入后保持 2 秒；拔出检查只看
-`cache_busy || pending_write_fragments > 0`，不带这 2 秒保持窗口。
+磁盘卡片的“缓存中”只由 `ManagedDiskSnapshot.cache_busy` 和 `pending_write_fragments` 决定：`cache_busy` 表示介质缓存还有未落盘数据，`pending_write_fragments` 表示已进入 staging、提交线程还没拷进介质的写片段。稳定传输时缓存按链路速度持续刷出，提交线程又会在一笔提交期间把介质实例借出，单次 `cache_busy()` 采样经常读不到忙态，因此不能用一次采样推断整条链路空闲。拔出检查使用同一个表达式 `cache_busy || pending_write_fragments > 0`。
 
 业务 transport 由单个 `yumedisk-network-io` owner 独占非阻塞 socket 与 TLS 状态，使用 `mio` readiness 同时
 推进读写。发送入队通过 waker 唤醒 owner，不允许先清空发送队列再读 socket。
@@ -292,6 +289,7 @@ payload。TLS I/O pump 推进 `read_tls`、TLS record、明文 frame 解码以�
 - `windows/tauri-client/src-tauri/src/network/event_reconciler.rs`：terminal、data-changed、media 统一处理。
 - `windows/tauri-client/src-tauri/src/browser_import_preview/`：导入 preview prepare、Auto 接管和确认。
 - `windows/tauri-client/src-tauri/src/backend/disk_service/`：本地磁盘的创建、挂载、弹出、更新与查询。
+- `windows/host-media/src/network_media.rs`：网络盘 `Media` 实现、cache 路径选择和系统弹出接管队列；`rust-cli` 与 `tauri-client` 共用。
 - `windows/tauri-client/src/features/homeBootstrap/useHomeBootstrap.ts`：快照刷新和自动挂载。
 
 ## 验证范围

@@ -75,7 +75,8 @@ BackendRust / host runtime
 - `ro` 继续直通 `DiskSession`
 - `DiskSession` 继续只是远端 I/O 通道，不感知上层缓存细节
 - `temp` 文件只归 `cache` 管
-- `rust-cli` 和 `tauri-client` 各自实现一份 `NetworkMedia`，结构一致，代码不共享。这是当前允许的重复：两边的宿主生命周期和诊断注册不同，抽共享 crate 会把宿主差异带进公共层。修改一份时必须同步另一份，并跑两边网络盘挂载、读写和缓存开关测试
+- `NetworkMedia` 只在 `windows/host-media` 实现一份，由 `rust-cli` 与 `tauri-client` 共用。宿主差异只通过 `MediaDiagnostics` 注入，不在宿主内保留第二份 `Media` 实现
+- `NetworkMedia` 持有系统弹出接管队列：接管记录进入独立缓冲，由每盘一个 worker 写回，`adopted_count()` 与 `cache_busy()` 分开统计
 - cache 默认值、quiesce 超时和 temp 根目录名只从 `cache` crate 的 `NetworkCacheDefaults`、`NETWORK_QUIESCE_TIMEOUT`、`NETWORK_TEMP_ROOT_NAME` 获取，两个宿主不再各写一套常量
 
 ## 结构图

@@ -103,11 +103,14 @@ pub trait Media: Send + Sync + 'static {
     fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> { None }
     fn target_ptr(&self, offset: u64, length: usize) -> Option<*mut u8> { None }
     fn cache_busy(&self) -> bool { false }
+    fn discard_pending(&self) {}
+    fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> { ... }
+    fn adopted_count(&self) -> usize { 0 }
     fn shared_memory_handle(&self) -> Option<u64> { None }
 }
 ```
 
-前三个方法是必须实现的，后四个都有默认实现。
+前三个方法是必须实现的，其余都有默认实现。
 
 | 方法 | 语义 |
 | --- | --- |
@@ -117,14 +120,19 @@ pub trait Media: Send + Sync + 'static {
 | `source_ptr` | 读直通：返回可直读的媒体地址，调用方按租约读完后归还。`None` 表示只能拷贝 |
 | `target_ptr` | 写直通：返回可直接写入的媒体地址，微端口在结算 ack 时把载荷拷进去。`None` 表示只能 `stage_write` |
 | `cache_busy` | 该介质当前是否有未落盘的缓存。只用于快照展示 |
+| `discard_pending` | 应用冷拔或停止同步时调用。介质丢弃未写回的数据，`Drop` 不再等待提交 |
+| `adopt_pending` | 系统弹出时接管“已 ack、未提交”的 staging 记录。默认实现按顺序 `write_locked` 并返回条数；网络介质把记录排入自己的 worker 后立即返回 |
+| `adopted_count` | 接管缓冲里还没写到后端的记录数。它和 `cache_busy` 相互独立 |
 | `shared_memory_handle` | 介质页所在 section 的句柄，用于建盘时把 section 交给微端口。`None` 表示该盘不能直通 |
 
-直通相关的固定约束：
+直通与接管相关的固定约束：
 
 - `source_ptr` / `target_ptr` 返回的地址在整块盘生命周期内不能移动。实现不得在之后重映射或释放那段内存。
 - 返回 `Some` 之后的一次调用占一笔租约，直到 `BackendRust` 归还。租约期间不能有提交写覆盖同一段。
 - `source_ptr` 与 `target_ptr` 的冲突由 `BackendRust` 用两个计数互相退让处理；介质本身不需要再做这件事。
 - `shared_memory_handle` 返回非 `0` 时，section 的生命周期必须覆盖整块盘，删盘之后才能关闭。
+- `adopt_pending` 返回 `Err` 时，`BackendRust` 把记录原样放回 staging，并让接管失败；调用方不能删除 target。
+- `adopt_pending` 成功后记录已经离开 staging，`BackendRust` 同步扣减 `pending_write_fragments`。
 
 ## 4. `SessionConfig`
 
@@ -197,7 +205,6 @@ pub struct ManagedDiskSnapshot {
     pub read_only: bool,
     pub cache_busy: bool,
     pub pending_write_fragments: u32,
-    pub last_write_activity_ms: u64,
     pub lifecycle_text: String,
     pub online: bool,
 }
@@ -211,7 +218,6 @@ pub struct ManagedDiskSnapshot {
 | `read_only` | 是否只读 |
 | `cache_busy` | 该介质是否还有未落盘的缓存，取自 `Media::cache_busy()` |
 | `pending_write_fragments` | 已进入 staging、提交线程还没拷进介质的写片段数；非零时拔出会丢这些写 |
-| `last_write_activity_ms` | 最近一次接受写片段的 Unix 毫秒；建盘后从未写过为 `0` |
 | `lifecycle_text` | `init/starting/running/removing/closing/closed/broken/unknown` |
 | `online` | 当前是否处于 `running` |
 
@@ -222,8 +228,8 @@ pub struct ManagedDiskSnapshot {
 
 `cache_busy` 只能说明介质缓存里此刻还有脏数据。提交线程会在一笔提交期间把介质实例
 从 runtime 借出，这段时间快照读到的 `cache_busy` 是 `false`；同时缓存按链路速度持续刷出，
-所以稳定传输时脏块只在采样间隙短暂存在。宿主需要“仍在写入”这种连续状态时，用
-`pending_write_fragments` 和 `last_write_activity_ms` 一起判断，不要只轮询 `cache_busy`。
+所以稳定传输时脏块只在采样间隙短暂存在。宿主判断“是否还有未写回数据”时，使用
+`cache_busy || pending_write_fragments > 0`，不要只轮询 `cache_busy`。
 
 ## 7. `BackendContext`
 
@@ -253,27 +259,28 @@ pub struct ManagedDiskSnapshot {
 | `notify_managed_disk_data_changed()` | `bool` | 对单盘同步下发 `data_changed` 通知 |
 | `remove_managed_disk()` | `bool` | 删单盘 |
 | `remove_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 删单盘并返还 media |
-| `detach_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 被动收掉单盘并返还 media |
-| `remove_all_managed_disks()` | `bool` | 删全部宿主持有盘 |
+| `adopt_managed_disk_staging()` | `Option<AdoptOutcome>` | 系统弹出路径：把 staging 记录移交给 media |
+| `report_managed_disk_staging_adopted()` | `bool` | 把接管结果回给正在等 ack 的驱动 |
 
-### 7.1 当前 `AppKernel` 事件接入约定
+### 7.1 盘级事件与系统弹出
 
 - `BackendRust` 为每个盘向 `AppKernel` 提供全套 `AK_DISK_OPS`：读拷贝、写槽缓冲、暂存写、
   读直通、写直通、盘级事件。
 - 盘级事件回调已经和 `AppKernel` 的 per-disk `event slot` 接通，用来保证
   `AppKernel -> BackendRust` 的盘级事件入口不分叉。
-- 当前已走通的最小流程里，这条回调已经上浮为 `ManagedDiskEvent` 公开类型。
-- 当前宿主公开消费面固定为三条：
-  - `ManagedDiskResponse`
-  - `ManagedDiskEvent`
-  - `ManagedSessionNotice`
+- 当前 `ManagedDiskEventType` 有两种有效事件：
+  - `TargetRemoved`：系统移除了该 target 的设备。
+  - `AdoptRequest`：系统弹出已经排空在途写，应用必须接管 staging 并回 ack。
 
-固定要求：
+系统弹出路径固定为：
 
-- 这是一条驱动主动上行事件，不走 response，也不走 session notice。
-- 当前已经走通的最小流程只保留 `ManagedDiskEvent` 结构和 `poll_managed_disk_event()` 入口，
-  不定义任何盘级事件类型。
-- 不要把 `ManagedDiskEvent` 当成当前版本业务语义去绑定自动清理动作。
+1. 调用 `adopt_managed_disk_staging(target_id, timeout)`。它在 runtime 写锁内按记录顺序把 staging 交给 `Media::adopt_pending`。
+2. 成功返回 `Some(AdoptOutcome { accepted, remaining })`。`accepted` 是 media 接手的片段数，`remaining` 是 media 独立缓冲里还没写完的条数。staging 计数同步扣减。
+3. 失败返回 `None`。记录原样放回 staging，target 保留，调用方不得删除 target。
+4. 调用 `report_managed_disk_staging_adopted(target_id, status, adopted_count, remaining_count)`。`status == 0` 表示成功，非 0 表示失败；返回 `false` 表示 target 不存在、handle 未就绪或 `AkReportStagingAdopted` 调用失败。
+5. 只有 ack 成功后，宿主才继续释放 target。接管失败时保持原挂载状态。
+
+`adopt_managed_disk_staging` 在等待 `media_readers` 归零和提交线程归还介质实例时使用同一段超时预算。超时按接管失败处理。
 
 ### 7.2 `notify_managed_disk_data_changed()`
 
@@ -384,7 +391,7 @@ handle() -> u64
 8. 通过 `snapshot_managed_disks()` 读取 target/lifecycle/online
 9. 如需通知某块已存在盘“底层内容已被别处改动”，调用 `notify_managed_disk_data_changed()`
 10. 执行宿主侧业务
-11. `remove_managed_disk()` 或 `remove_all_managed_disks()`
+11. `remove_managed_disk()` 或 `remove_managed_disk_with_media()`
 12. `close()`
 
 ## 11. 错误模型
@@ -426,5 +433,5 @@ handle() -> u64
 - 走 `write_target` 直写的 fragment 在 ack 结算时已经进媒体，`WriteFinalRejected` 之后没有暂存记录可回退。
 - 稠密内存盘启动直通后，该盘的 I/O 统计与 `cache_busy` 接近 0，不是丢数。
 - `notify_managed_disk_data_changed()` 只接单盘目标，不提供共享组或 sibling 批量语义。
-- 当前版本没有定义盘级主动事件；若后续补事件语义，再按实现文档决定宿主如何被动处理。
+- 收到 `AdoptRequest` 后必须回 `report_managed_disk_staging_adopted()`；接管失败也要回非零 `status`，否则驱动会按 3 秒超时失败。
 - 诊断句柄的 `*_available == false` 表示这次没抢到锁，不是零值。

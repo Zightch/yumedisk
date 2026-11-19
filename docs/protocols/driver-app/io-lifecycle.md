@@ -71,7 +71,23 @@
 - 失败完成该盘 pending READ/WRITE SRB
 - 通知系统总线变化
 
-删盘按“物理热拔出”的激进策略处理，不保证文件系统优雅卸载。
+删盘按物理热拔出的激进策略处理，不等待文件系统完成卸载。
+
+### 系统弹出与 staging 接管
+
+系统侧（资源管理器“弹出”、设备管理器、`IOCTL_STORAGE_EJECT_MEDIA`）把弹出翻译成 `START STOP UNIT(LoEj=1)`。驱动按下面顺序处理：
+
+1. 标记该 target 处于弹出等待，新写请求在入口被拒绝。
+2. flush worker 按 event-id 水位排空在途写：只等 `EventId` 不大于水位的写被应用 ack；水位之后到达的写属于下一次 flush，不阻塞本次弹出。
+3. 排空后通过盘级事件槽交付 `AdoptRequest`，请求应用把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲。
+4. 应用完成接管后回 `AdoptStagingAck`；驱动最多等 3 秒。
+5. `Status == 0` 时完成弹出 SRB，系统随后移除 unit；没有 ack、超时或 `Status != 0` 时按弹出失败完成 SRB，设备保留，应用状态不变。
+
+应用侧对两种弹出路径的处理固定为：
+
+- 系统弹出成功后，应用释放对应 target。内存盘的介质收回 runtime；文件盘关闭介质并回到未挂载；网络盘把接管记录和 cache 脏块停泊在介质上，卡片进入 `Syncing`（同步中），排空后回到未挂载。
+- 应用主动“停止”或拔出属于冷拔：不等待 cache 写回远端。网络盘在 cache 有未刷写数据时先返回 `disk-cache-busy`，用户确认后才丢弃剩余数据；逻辑 session 保持，只卸载 Windows 挂载。
+- 只读网络盘没有可接管记录，空接管按成功处理，不出现接管失败。
 
 ## 系统读盘流程
 
@@ -98,7 +114,6 @@
 
 - 读侧 ack 与投槽合并在同一条 `READ_BATCH`：读数据跟着上一批的 ack 回来，本批同时投出新槽
 - 写侧 ack 可以合并在下一批 `WRITE_BATCH` 里，也可以走独立的 `WRITE_ACK_BATCH`
-- `POST_WRITE_SLOT` 输入 payload 固定为空，不再携带 ACK trailer
 - 系统侧取消只追到 `SCSI`；`App` 只需要继续按正常路径回 ACK
 - `SCSI` 在 ACK 到达时再判断对应系统请求是否仍存在
 - 单个 ACK range 找不到 `eventId` 时，返回该 range 的失败结果，例如 `STATUS_NOT_FOUND`
@@ -235,7 +250,7 @@ session close 时必须覆盖全部 target，并额外关闭 KMDF 持有的 mini
 
 ## 验证方式
 
-在多盘方案下，核心验证不再是旧 `WAIT_EVENT` 能否走通，而是：
+在多盘方案下，核心验证项固定为：
 
 - `READ_BATCH` 可以完成系统 probe read 和 steady-state read
 - `WRITE_BATCH` / `WRITE_ACK_BATCH` 可以完成顺序和并发 write

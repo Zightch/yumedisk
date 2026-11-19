@@ -58,6 +58,8 @@ POST_READ_SLOT transient failure, error=1117
 
 ## 3. 问题归档
 
+本节是历史问题归档。文中出现的 `POST_READ_SLOT` / `POST_WRITE_SLOT` 等单槽命令已在当前协议删除，当前读写走 `READ_BATCH` / `WRITE_BATCH` / `WRITE_ACK_BATCH`；这些段落只用于追溯当时的定位过程。
+
 ### 3.1 设备打开失败：`open control device failed, error=50`
 
 相关提交：
@@ -559,84 +561,39 @@ POST_READ_SLOT / POST_WRITE_SLOT
 - 这类现象优先记录为“环境扰动敏感”，不要直接据此重构驱动。
 - 真正需要修的前提仍是“不可恢复”或“无扰动也持续复现”。
 
-### 3.12 `SCSI` 盘身份从“软盘路径”收回到“固定 SSD”，但仍无系统手动弹出
+### 3.12 `SCSI` 盘身份与系统弹出（2026-11-18 实现）
 
-相关提交：
+本节旧结论“`RemovableMedia` 不应打开、项目不做系统手动弹出”已被 2026-11-18 的实现取代。当前实现如下。
 
-- `2b2c6da feat: wire system eject through scsi and backend`
-- `2c5f7be feat: refine yumedisk scsi identity`
+盘身份：
 
-现象：
+- `INQUIRY.RemovableMedia = TRUE`。这个位让 `classpnp` 把系统弹出请求翻译成 `START STOP UNIT(LoEj=1)`，是驱动感知“安全删除”的前提。
+- SSD 识别仍由 `VPD_BLOCK_DEVICE_CHARACTERISTICS (B1h)` 的 `MediumRotationRate = 0x0001` 表达，不由 `RemovableMedia` 表达。
+- 总线类型由 adapter 级和 unit 级 `BusType` 上报，当前可显示为 `NVMe`/`Virtual + SSD`。
 
-- 引入系统弹出链后，`DiskGenius` 一度把盘识别成软盘。
-- 此时顺序读取性能会明显掉下去，`64 MB` 内存盘甚至只剩几十 `KB/s`。
-- 把盘身份收回后，吞吐恢复正常。
-- 后续继续补 `VPD` 和 `BusType` 后：
-  - `DiskGenius` 能识别成固态。
-  - `Get-PhysicalDisk` 能识别成 `SSD`。
-  - `Get-Disk` / `Get-PhysicalDisk` 的 `BusType` 可以从默认 `Fibre Channel` 收成 `NVMe`/`Virtual`。
-- 但系统侧仍然没有“手动弹出”入口。
+能力位：
 
-根因分层：
+- `STOR_DEVICE_CAPABILITIES_EX` 声明 `Removable = 1`、`SurpriseRemovalOK = 0`、`EjectSupported = 0`。
+- 不声明 `EjectSupported` 时，“安全删除硬件”走 query-remove + remove，由系统判断卷是否被占用并返回 veto；声明后系统会对“安全删除”走 eject 介质语义，卷上有打开文件也照常弹出。
+- `IOCTL_STORAGE_EJECT_MEDIA` 不依赖 `EjectSupported`，驱动仍会收到 `START STOP UNIT(LoEj=1)`。
 
-第一层是 `INQUIRY.RemovableMedia = TRUE` 语义错误：
+弹出处理：
 
-- 这个位表达的是“可换介质驱动器”，更接近软盘、读卡器这类设备。
-- 它并不等于“可热插拔的固定 SSD”。
-- 在当前 Windows 存储栈下，把这个位打开后，系统会更倾向走 removable/floppy 路径，直接把盘类型和性能语义带偏。
+1. 驱动标记 target 处于弹出等待，拒绝新写。
+2. flush worker 按 event-id 水位等在途写被应用 ack。
+3. 通过盘级事件槽交付 `AdoptRequest`。
+4. 应用把 staging 里“已 ack、未提交”的记录移入介质缓冲，回 `AdoptStagingAck`；驱动最多等 3 秒。
+5. ack 成功时完成弹出 SRB，系统移除 unit；没有 ack、超时或 `Status != 0` 时弹出失败，设备保留。
 
-第二层是 SSD 识别依赖 `VPD`，不是依赖 `RemovableMedia`：
+INF 在设备硬件键写入 `RemovalPolicy=3`（`ExpectSurpriseRemoval`），任务栏出现“安全删除硬件”入口，策略页默认“快速删除”。`MODE SENSE(6)` 的 `WCE` 固定为 `0`，`MODE SELECT(6)` 置 `WCE=1` 返回 `CHECK CONDITION`。
 
-- Windows `classpnp` 会用 `Block Device Characteristics VPD page (0xB1)` 中的 `MediumRotationRate` 判断是否存在 seek penalty。
-- `MediumRotationRate = 0x0001` 表示 non-rotating media，也就是纯 SSD。
-- 因此“让系统把盘认成 SSD”的做法是补 `VPD 00h/B1h`，而不是重新打开 `RemovableMedia`。
+验证结果：
 
-第三层是总线类型和盘介质类型是两回事：
+- 卷上有打开的文件句柄时，`CM_Request_Device_Eject` 返回 `CR=23 / REMOVE_VETOED`，设备保留。
+- 无占用时，`IOCTL_STORAGE_EJECT_MEDIA` 在毫秒级成功，devnode 被移除。
+- 应用收到 `TargetRemoved` 或 `AdoptRequest` 后按当前挂载类型释放 target：内存盘收回介质，文件盘关闭介质，网络盘在 cache 或接管缓冲未排空时进入“同步中”。
 
-- 不补总线类型时，Storport 默认会把盘枚举成 `Fibre Channel`。
-- 这会让任务管理器/存储工具展示结果比较脏，即使介质层已经是 `SSD`。
-- 通过 adapter bus type 和 unit bus type 设置后，系统可以把盘统一显示为 `NVMe`/`Virtual + SSD`。
-
-第四层是“系统手动弹出”仍然没起来，问题已经不在盘身份，而在 `SCSIAdapter` 能力面：
-
-- 目标机实测中，即使盘已经是 `NVMe + SSD`，其 `DEVPKEY_Device_RemovalPolicy` 仍是 `RemovalPolicyExpectNoRemoval`。
-- `DEVPKEY_Device_SafeRemovalRequired = False`。
-- `DEVPKEY_Device_Capabilities` 也没有进入带 `EjectSupported/Removable` 的 hotplug 语义。
-- 这说明“没有手动弹出入口”不再是盘身份问题，而是 `ROOT\\SCSIADAPTER` 这一层还没有把热插拔/弹出能力交给系统。
-
-本轮 `SCSI` 侧实际修改：
-
-- 把 `INQUIRY.RemovableMedia` 收回 `FALSE`，避免再走软盘语义。
-- `SCSIOP_INQUIRY` 开始区分普通 inquiry 和 `EVPD` inquiry。
-- 新增 `VPD_SUPPORTED_PAGES (00h)`。
-- 新增 `VPD_BLOCK_DEVICE_CHARACTERISTICS (B1h)`。
-- `B1h` 中把 `MediumRotationRate` 固定为 `0x0001`，让 Windows 把介质识别成 SSD。
-- `StorQueryCapabilities` 优先填 `STOR_DEVICE_CAPABILITIES_EX`，并保留旧结构 fallback。
-- miniport 初始化从 `VIRTUAL_HW_INITIALIZATION_DATA` 收到 `HW_INITIALIZATION_DATA`。
-- 打开 `STOR_FEATURE_VIRTUAL_MINIPORT | STOR_FEATURE_FULL_PNP_DEVICE_CAPABILITIES`。
-- 新增 `HwUnitControl`，处理 `ScsiUnitQueryBusType`。
-- adapter 级 `BusType` 和 unit 级 `BusType` 都已经可以单独上报。
-
-当前结论：
-
-- `RemovableMedia = TRUE` 不应该再加回去。
-- “固定 SSD” 这条线当前已经收干净：
-  - 不再走软盘语义。
-  - 盘介质能识别成 SSD。
-  - 总线类型也可以显式设置。
-- 若后续继续做系统原生手动弹出，剩余问题会聚焦到 `SCSIAdapter` 层：
-  - 重点不是再改盘类型。
-  - 重点是把 adapter request 的 `StorQueryCapabilities`、`RemovalPolicy`、safe-removal 语义补齐。
-- 但当前项目已经确定为“不做系统手动弹出”：
-  - 只保留 `Virtual + SSD` 身份。
-  - 不再向系统声明 `Removable / EjectSupported`。
-  - `event slot` 骨架保留，但当前不定义盘级事件类型。
-
-后续排查方式：
-
-- 若未来重开这条线，再先看 `ROOT\\SCSIADAPTER\\0000` 的 `DEVPKEY_Device_Capabilities`、`DEVPKEY_Device_RemovalPolicy`、`DEVPKEY_Device_SafeRemovalRequired`。
-- 不先看 UI，也不先看 `DiskDrive` 名称展示。
-- 只有 adapter 层先进入 hotplug/eject 语义，系统“手动弹出”入口才有可能真正出现。
+后续排查仍先看 `ROOT\SCSIADAPTER\0000` 的 `DEVPKEY_Device_Capabilities`、`DEVPKEY_Device_RemovalPolicy` 和 `DEVPKEY_Device_SafeRemovalRequired`，再检查驱动是否收到 `START STOP UNIT(LoEj=1)` 和 `AdoptStagingAck`。
 
 ### 3.13 驱动加载被 Code 39 拦截：Windows Driver Policy（2026-04 起）
 

@@ -5,7 +5,16 @@
 worker runtime 位于：
 
 - `cache/src/cache/orchestration/jobs.rs`
-- `cache/src/cache/orchestration/worker.rs`
+- `cache/src/cache/orchestration/worker/`
+
+`worker/` 目录按角色拆分：
+
+- `mod.rs`：声明子模块
+- `spawn.rs`：创建 scheduler、executor 和 send 线程
+- `scheduler.rs`：选择 delete、send、producer 动作并派发
+- `executor.rs`：执行非 send job
+- `send.rs`：执行 `Alive temp -> right.write_at`
+- `jobs.rs`：worker job 词汇、reply 通道和 condvar 唤醒
 
 它是当前 cache 的后台执行层，负责把 foreground 或 scheduler 产出的 job 真正跑完。
 

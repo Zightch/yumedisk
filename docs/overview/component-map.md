@@ -30,6 +30,10 @@
 - `network-core`
   - 连接、认证、会话、重连和 transport
   - 由 `rust-cli` 与 `tauri-client` 共用
+- `host-media`
+  - `NetworkMedia` 与 `RawFileMedia` 的唯一实现
+  - cache、网络会话和宿主诊断只通过构造参数注入
+  - 由 `rust-cli` 与 `tauri-client` 共用
 - `tauri-client`
   - 桌面客户端
   - 承接配置恢复、UI、创建/挂载/拔出/删除
@@ -60,7 +64,7 @@
   - `network-core` 与 `server` 已接入版本 `1` / `2` / `3` 的编解码
 - `cache`
   - 网络盘块缓存 crate
-  - 由 `rust-cli` 与 `tauri-client` 的 `NetworkMedia` 使用
+  - 由 `rust-cli` 与 `tauri-client` 通过 `host-media` 的 `NetworkMedia` 使用
 - `mkfs`
   - 纯 `C` 离线镜像格式化工具
   - 不参与运行期介质面

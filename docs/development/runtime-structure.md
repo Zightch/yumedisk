@@ -2,7 +2,7 @@
 
 本文档定义仓库内异步循环、定时循环、后台 worker、队列消费、重试调度、清理等运行时结构的统一约定。它只约束结构，不重复具体业务策略，也不替代各子项目的接口与实现文档。
 
-更新时间：2026-06-18
+更新时间：2026-11-19
 
 ## 1. 文档目标
 
@@ -129,12 +129,16 @@
 - `tauri-client` 网络恢复固定为“短锁收集无效盘 + recovery intent 去重 + endpoint 分组 lease + 独立 worker”。在线或 Auto 恢复中的 logical session 直接复用；无效盘才提交恢复意图，worker 按 endpoint 持有 active acquire lease 后逐个执行 Auto auth/open/renegotiate/resume/describe。连接级临时失败保留待恢复意图，不可恢复的 session 故障只影响对应盘；删除、shutdown 后的迟到结果不得重新插入或复活 session。
 - `server` 中的 writer、heartbeat、reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
 - `server/internal/frame` 只做帧定界：`ReadFrameInto` 读 2 字节长度和 payload，`WriteFrame` 写长度和 payload；不 import `proto`、`session` 或存储。
-- `server/internal/sessionio.Runtime` 是连接级会话运行时。读循环只做 `frame.ReadFrameInto` -> 分类并投递到对应 lane -> 下一轮读；投递只入队并返回。心跳、lifecycle 和 bounded data scheduler 都在 sessionio 内运行。
-- `server/internal/sessionio.ClassifyFrame` 是业务连接的唯一 frame 分类入口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 校验，并把已解析的 `Frame` 交给 lane。
-- client connection、storer link 和 gateway-storer reader 共用 `frame.ReadFrameInto`、`sessionio.ClassifyFrame`、`sessionio.PriorityWriter` 和统一协议错误处理；client/whole 通过现有 Gateway client runtime 装配，gateway-storer 保留 pending response 与 notice queue 的业务职责。
-- `server/internal/sessionio.PriorityWriter` 是常驻单步 physical writer；每轮只取一个完整 payload，交给 `frame.WriteFrame` 写入 socket。
-- pause、compact 版本和压缩队列改写都在 sessionio 的 session 状态里；transport 不读取也不修改这些状态。每条连接的带宽估计也由 sessionio 持有。
-- server 的 data admission 是有界队列语义：当前实现固定两个 data execution worker 和八个 admission 槽位；队列满时施加背压，不隐式 drain，也不允许无限扩容 payload 内存。
+- `server/internal/sessionio.Runtime` 是连接级会话运行时。`read_loop.go` 的读循环只做 `frame.ReadFrameInto` -> `frameclass.ClassifyFrame` -> 投递到 heartbeat、lifecycle 或 data lane -> 下一轮读；投递只入队并返回。`runtime.go` 持有连接、writer 和生命周期状态，`heartbeat_lane.go` 与 `lifecycle_lane.go` 各自消费控制帧。
+- `server/internal/sessionio/frameclass.ClassifyFrame` 是业务连接的唯一 frame 分类入口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 校验，并把已解析的 `Frame` 交给 lane。
+- client connection、storer link 和 gateway-storer reader 共用 `frame.ReadFrameInto`、`sessionio/frameclass.ClassifyFrame`、`sessionio/writer.PriorityWriter` 和统一协议错误处理；client/whole 通过现有 Gateway client runtime 装配，gateway-storer 保留 pending response 与 notice queue 的业务职责。
+- `server/internal/sessionio/writer.PriorityWriter` 是常驻单步 physical writer；每轮只取一个完整 payload，交给 `frame.WriteFrame` 写入 socket。normal、urgent、heartbeat 三个队列容量分别为 64、16、4；urgent 连续发送 8 帧后让出一帧 normal。
+- `server/internal/sessionio/capacity.Estimator` 由 runtime 持有，按连接采样带宽；sessionio 不把带宽状态复制到 transport。
+- pause 状态有两个持有者，职责不同：`server/internal/session.Record.Paused` 是逻辑 session 的生命周期状态，由 session manager 的 `SetPaused` 写入，数据请求准入在这里拒绝；`sessionio/writer.PriorityWriter.pausedSessions` 是单条连接上的输出闸，只暂停该 session 已排队的 normal 帧，其他 session 继续发送。`Runtime.SetSessionPaused` 只把后者转发给 writer。
+- server 的 data admission 是有界队列语义：`read_loop.go` 先占用 `dataPipelineCapacity = 64` 的准入槽，再把 data 帧交给 `data_scheduler.go`；scheduler 固定启动 `dataWorkerCapacity = 8` 个 data worker。读之间可以并行；同一 session 的写保持单飞，并且要等该 session 已准入的读排空。队列满时读循环阻塞在准入槽上，不隐式 drain，也不允许无限扩容 payload 内存。
+- data scheduler 的停止条件固定为：每轮先调用 `dispatchDataTask` 直到没有可运行任务；没有任务时阻塞在 `done`、idle 请求、新 data 帧和 completion 四个来源上。`r.done` 关闭后 scheduler 返回；data worker 在 `r.done` 关闭或 handler 返回 `context.Canceled` / `context.DeadlineExceeded` 时退出。
+- close barrier 由 `close_barrier.go` 持有：读循环收到 `SessionCloseNotice` 后先登记该 session 的 barrier，data worker 在调用 handler 前等待 barrier；lifecycle lane 处理完 close 帧后关闭 barrier。close 前已准入的响应在 `sessionClosed` 之后不再写回连接。
+- `windows/network-core/src/disk_session/data_plane.rs` 的 `CHUNK_PIPELINE_DEPTH = 8` 控制大请求分片流水：一笔大于 `MAX_DATA_PLANE_RAW_BYTES` 的读写先按帧上限切成互不重叠的分片；分片数不超过 1 时串行执行，超过 1 时开 `min(8, 分片数)` 个线程从共享队列取分片并发执行。任一分片失败只记录第一条错误，其他线程不再取新分片，已经在途的分片各自结算；调用方拿到首个错误。空请求直接成功，偏移加法溢出按 `InvalidArgument` 返回。
 - 异步 notice worker 只在锁外执行跨连接通知；notice 的非阻塞输出准入在预算耗尽时结束目标 connection，不能把外部 physical write 等待带回 reader。close 决策进入 urgent 队列前，唯一 writer owner 会淘汰尚未开始发送的同 session stale data-changed；当前 frame 仍不可中断。
 
 后续如果新增与这些不同的新结构形态，必须先更新本文档，再写实现。

@@ -11,6 +11,7 @@
 - `WRITE_BATCH`
 - `WRITE_ACK_BATCH`
 - `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT`
+- `AdoptStagingAck`
 - 磁盘暴露、移除与清理
 - 取消、late ACK、失效事实
 - 并发与锁
@@ -31,8 +32,9 @@
 ## 固定约定
 
 - 数据面只保留一条 app-owned slot queue
-- 当前数据面命令只保留 `READ_BATCH`、`WRITE_BATCH`、`WRITE_ACK_BATCH` 和盘级事件槽
-- `WRITE_BATCH` 的请求可以携带上一批写 fragment 的 ack；`POST_WRITE_SLOT` 只提交写槽，不捎带 ack
+- 当前数据面命令只保留 `READ_BATCH`、`WRITE_BATCH`、`WRITE_ACK_BATCH`、盘级事件槽和 `AdoptStagingAck`
+- `WRITE_BATCH` 的请求可以携带上一批写 fragment 的 ack；独立 ack 走 `WRITE_ACK_BATCH`
+- 系统弹出先排空在途写，再由应用接管 staging 并回 `AdoptStagingAck`
 - 系统侧取消只在 `YumeDiskSCSI` 处理
 - late `READ_BATCH` ack / `WRITE_ACK_BATCH` 由 `YumeDiskSCSI` 按 stale、cancelled、not found 处理
 - session close 的顺序固定为 `RemoveAllDisks | SessionClose -> drain in-flight slot I/O -> close miniport handle`

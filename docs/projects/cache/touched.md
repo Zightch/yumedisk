@@ -36,8 +36,9 @@
 | `TouchedLayout::new(block_size_bytes)` | 创建块布局 |
 | `TouchedLayout::touched_blocks(offset, length)` | 计算 touched block 列表 |
 | `TouchedLayout::validate_right_io(offset, length)` | 校验右侧 I/O 是否按整块对齐 |
+| `TouchedBlock::block_range()` | 当前请求在逻辑块内的字节范围 |
+| `TouchedBlock::buffer_range()` | 当前请求在调用方缓冲内的字节范围 |
 | `TouchedBlock::copy_from_block(block, buffer)` | 把块内映射区间 copy 到请求缓冲区 |
-| `TouchedBlock::patch_into_block(data, block)` | 把请求缓冲区映射区间 patch 到整块数据 |
 
 ## 数据链
 
@@ -51,7 +52,7 @@
    - 请求缓冲区内对应的起始偏移
    - 本次在该块上的有效长度
 4. 后续 orchestration 逐块处理这些 `TouchedBlock`
-5. 命中整块数据后，再用 `copy_from_block()` 或 `patch_into_block()` 完成局部读写
+5. 命中整块数据后，读用 `copy_from_block()` 完成局部拷贝；写直接用 `buffer_range()` 把请求区间合并进块数据
 
 这条链里，`touched` 产出的只是映射信息，不是块状态，也不是缓存实体。
 

@@ -356,9 +356,16 @@ TCP
 
 当前 server 侧的连接层发送调度已经统一收成“双队列 + 控制帧优先”模型：
 
-- `sessionio.Runtime` 与 `gateway -> storer` RPC writer 当前统一使用 `PriorityWriter`
+- `sessionio.Runtime` 与 `gateway -> storer` RPC writer 当前统一使用 `sessionio/writer.PriorityWriter`
 - 当前正在发送的 payload 不打断；writer 只在下一帧选择时先取 `urgent`，再取 `normal`
 - `sessionio` 选出完整 payload 后交给 `frame.WriteFrame`；`frame` 只写长度和 payload，不做优先级或业务判断
+
+当前 server 侧数据面并发固定为：
+
+- 每个连接固定 8 个 data worker（`dataWorkerCapacity`）
+- data admission 队列容量为 64（`dataPipelineCapacity`）
+- 同一 session 的读可以并行；写保持单飞，并等待该 session 已准入的读排空
+- 心跳 lane 容量 8，lifecycle lane 容量 16
 
 当前 server 侧控制帧发送约定固定为：
 

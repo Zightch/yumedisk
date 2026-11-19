@@ -8,7 +8,7 @@
 
 ## 总体结构
 
-当前缓存层不是独立宿主，而是 `NetworkMedia` 内部的一个子系统：
+当前缓存层不是独立宿主，而是 `host-media` 中 `NetworkMedia` 内部的一个子系统：
 
 ```text
 BackendRust
@@ -38,7 +38,7 @@ BackendRust
 | [state.md](./state.md) | `cache/src/cache/state/` | 聚合 resident、pre_write、temp catalog、waiters 和 action 类型 |
 | [orchestration.md](./orchestration.md) | `cache/src/cache/orchestration/planning.rs` `foreground.rs` `transitions.rs` | 负责前台裁决、排队、等待、重判和 completion 提交 |
 | [execution.md](./execution.md) | `cache/src/cache/execution.rs` `cache/src/cache/heavy_io_gate.rs` | 承接 temp/right 同步重 I/O 执行和预算门控 |
-| [worker.md](./worker.md) | `cache/src/cache/orchestration/jobs.rs` `worker.rs` | 承接后台调度、exec/send 队列和 worker 角色分工 |
+| [worker.md](./worker.md) | `cache/src/cache/orchestration/jobs.rs` `cache/src/cache/orchestration/worker/` | 承接后台调度、exec/send 队列和 worker 角色分工 |
 
 ## 阅读顺序
 

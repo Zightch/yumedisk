@@ -25,10 +25,10 @@
   - completion 的统一提交口
 - `jobs.rs`
   - exec / send 队列和 job reply 通道
-- `worker.rs`
-  - 后台调度和 job 执行
+- `worker/`
+  - 后台运行时，按角色拆成 `spawn.rs`、`scheduler.rs`、`executor.rs`、`send.rs`、`jobs.rs`
 
-其中 `worker.rs` 的后台运行时细节，归到 [worker.md](./worker.md)。
+其中 `worker/` 的后台运行时细节，归到 [worker.md](./worker.md)。
 
 ## 组件职责
 

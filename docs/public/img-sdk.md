@@ -156,16 +156,10 @@ struct img_file_open_options {
     size_t format_options_size;
 };
 
-struct img_file_open_result {
-    img_format_kind resolved_format;
-    uint32_t applied_safe_repairs;
-};
-
 IMG_API img_status img_file_open(
     img_io* host_io,
     const img_file_open_options* options,
-    img_file* out_file,
-    img_file_open_result* out_result);
+    img_file* out_file);
 ```
 
 参数：
@@ -175,14 +169,6 @@ IMG_API img_status img_file_open(
 | `host_io` | 宿主 `img_io`。`read_at` / `write_at` / `fill_range` / `flush` 必须非空 |
 | `options` | 打开参数。传 `NULL` 等价于 `format = IMG_FORMAT_AUTO`、其余字段为 `0` |
 | `out_file` | 打开成功后写入的 `img_file`。由调用方提供存储，`img_file_close` 负责释放内部上下文 |
-| `out_result` | 可选。传 `NULL` 时不回写 |
-
-`out_result` 两个字段：
-
-| 字段 | 说明 |
-| --- | --- |
-| `resolved_format` | 实际使用的格式。`AUTO` 打开后这里一定是 `RAW` 或 `VDI` |
-| `applied_safe_repairs` | 本次真正修复的项，是 `imgfmt_vdi_repair_flags` 的位或；没修复过为 `0` |
 
 打开规则：
 
@@ -200,6 +186,7 @@ IMG_API img_status img_file_open(
   两处同时给出且数值不同时返回 `IMG_STATUS_INVALID_ARGUMENT`。
 - 带 `IMG_OPEN_FLAG_SAFE_REPAIR` 且解析为 `VDI` 时，打开后按
   `IMGFMT_VDI_REPAIR_ALL_SAFE` 做一次检查修复；修复失败会关闭已经打开的文件并返回错误。
+  具体修复了哪些项由独立的 `imgfmt_vdi_file_check_and_repair` 返回。
 
 返回值：
 

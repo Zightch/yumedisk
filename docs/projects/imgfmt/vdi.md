@@ -156,7 +156,7 @@ pre-header -> header -> block map -> data area
 
 当前 `VDI` safe repair 已接入统一打开路径：
 
-- `img_file_open(..., IMG_OPEN_FLAG_SAFE_REPAIR, ...)`
+- `img_file_open_options.open_flags` 设置 `IMG_OPEN_FLAG_SAFE_REPAIR`
 
 当前已确定的 safe repair 项包括：
 

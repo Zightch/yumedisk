@@ -12,7 +12,7 @@
 
 - 承接 `docs/protocols/network/` 之外的 rust-cli host 侧策略
 - 不重复定义 wire protocol、共享数据面 body 或状态码
-- stdio 命令、BackendRust target、NetworkMedia 绑定和 cleanup 收在这里
+- stdio 命令、BackendRust target、`host-media` 的 `NetworkMedia`/`RawFileMedia` 绑定和 cleanup 收在这里
 - 连接复用、认证/开盘/描述、generation、binding 和重连由共享 `network-core::NetworkRuntime` 统一处理
 - `CliHost` 不复制 connection/session 状态机，也不直接编排重连协议
 

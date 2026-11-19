@@ -76,6 +76,8 @@
 - 目标文件已存在且指定了 `--new`
 - 目标文件不存在且未指定 `--new`
 - 目标文件大小没有按 `--sector-size` 对齐
+- `NTFS` 的 `--sector-size` 不是 `512` 或 `4096`
+- `NTFS` 的 `--new` 换算后小于 `64 MiB`，或 `--new` 的 MiB 数乘 `1024 * 1024` 溢出
 
 其他打开失败、只读、随机读写失败等常见 I/O 问题，按普通错误路径返回。
 
@@ -86,7 +88,19 @@
 ```text
 mkfs/
   cmd/        命令行解析、确认逻辑、分区表与文件系统编排
-  fs/         FAT16/FAT32/exFAT/NTFS 具体格式化逻辑
+  fs/         FAT16/FAT32/exFAT 具体格式化逻辑
+    ntfs.c          `mkfs_format_ntfs` 入口，转发到 ntfs/format.c
+    ntfs/
+      format.c      `ntfs_format_volume` 编排 NTFS 格式化
+      plan.c        NTFS 布局规划
+      boot.c        启动区与备份启动区
+      mft.c         `$MFT` / `$MFTMirr`
+      record.c      MFT record 与属性
+      index.c       根目录索引
+      bitmap.c      `$Bitmap` 与 MFT bitmap
+      logfile.c     `$LogFile`
+      extents.c     extent 数据写入
+      tables.c      `$AttrDef` / `$UpCase` / 系统文件表
   partition/  GPT/MBR 分区布局、分区表维护、分区视图
   backend/
     io/
@@ -102,6 +116,7 @@ mkfs/
 - `backend/file` 当前只保留 `img_file` 统一头定义接入点。
 - `partition` 一方面维护自己的 `GPT/MBR` 元数据，另一方面也实现同样的文件级视图接口，把文件系统可操作区间映射成从 `0` 开始的子区间。
 - `fs` 只感知统一的 `img_file` 接口，不直接感知宿主平台或分区表细节。
+- NTFS 由 `fs/ntfs.c` 的 `mkfs_format_ntfs` 接收统一入口，再交给 `fs/ntfs/format.c` 的 `ntfs_format_volume`；布局、启动区、MFT、索引、位图、日志和 extent 分别由 `ntfs/` 下的子模块实现。
 - `cmd` 负责把参数解析、交互确认、host io 打开、统一 `imgfmt` 文件打开、分区布局、文件系统格式化和分区表写回编排成一条流程。
 
 当前统一 I/O 语义为：

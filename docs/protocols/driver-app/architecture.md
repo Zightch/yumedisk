@@ -53,6 +53,7 @@ tauri-client
 - `AppKernel` 预投 `READ_BATCH` 和 `WRITE_BATCH`
 - `AppKernel` 从 read batch 完成事件取到读请求后调用宿主读视图，在下一批 `READ_BATCH` 里回送 ack
 - `AppKernel` 收到 write slot 后调用宿主暂存写入，在下一批 `WRITE_BATCH` 里回送 ack，或发送 `WRITE_ACK_BATCH`
+- `AppKernel` 消费盘级事件：`TargetRemoved` 结算并移除 target；`AdoptRequest` 把 staging 接管到介质缓冲后回 `AdoptStagingAck`
 - 宿主负责 LBA overlap 下的数据一致性策略
 
 当前实现：
@@ -76,10 +77,11 @@ tauri-client
 - 枚举并验证 `YumeDiskSCSI` storageport interface
 - 持有与 App file object 同生命周期的 miniport `HANDLE + FILE_OBJECT + DEVICE_OBJECT`
 - 代理短控制命令
-- 为 `READ_BATCH` / `WRITE_BATCH` / `SUBMIT_SLOT` 发起异步 slot transport，并在 miniport 完成后完成原始 App `WDFREQUEST`
+- 为 `READ_BATCH` / `WRITE_BATCH` 发起异步 slot transport，并在 miniport 完成后完成原始 App `WDFREQUEST`
+- 转发 `AdoptStagingAck` 到正在等待系统弹出的 target
 - session close 时按固定顺序清理：`RemoveAllDisks | SessionClose -> drain in-flight slot I/O -> close miniport handle`
 
-`YumeDiskKMDF` 不拥有磁盘介质，不做数据面排队策略，也不保留旧 `WAIT_EVENT` inline payload 兼容层。
+`YumeDiskKMDF` 不拥有磁盘介质，不做数据面排队策略，也不携带大 payload。
 
 ### YumeDiskSCSI
 
@@ -100,6 +102,7 @@ tauri-client
 - 维护 `PendingWritesByEventId` 和 write ACK bitmap
 - 消费 App 预投 slots
 - 处理 `READ_BATCH` 携带的 ack 和 `WRITE_ACK_BATCH`
+- 处理 `START STOP UNIT(LoEj=1)`：先等在途写排空，再交付 `AdoptRequest` 并等 `AdoptStagingAck`
 - session close、reset、remove、cancel 时取消 slot 并失败完成 pending SRB
 
 denseMem 例外：`YumeDiskSCSI` 持有 App 共享 section 的已锁定视图，在 `HwStartIo` 的提交者线程
@@ -139,8 +142,8 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 
 打开 miniport 之后，`YumeDiskKMDF` 用 `ATTACH_CONTROL` 把 `YUMEDISK_CONTROL_ENDPOINT` 交给 `YumeDiskSCSI`，把数据面槽命令的入口注册过去：
 
-- 槽命令（`READ_BATCH` / `WRITE_BATCH` / `SUBMIT_SLOT` / `POST_EVENT_SLOT` / `CANCEL_SLOT`）走这个例程指针，`YumeDiskKMDF` 在提交者的线程栈上直接调用，不再为每笔命令分配 IRP 或排队 work item。
-- 短控制命令（`QUERY_KMDF_INFO` / `QUERY_SCSI_INFO` / `CREATE_DISK` / `REMOVE_DISK` / `QUERY_DEBUG_STATE` 等）仍走 `IOCTL_SCSI_MINIPORT`。
+- 槽命令（`READ_BATCH` / `WRITE_BATCH` / `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` / `CANCEL_SLOT` / `AdoptStagingAck`）走这个例程指针，`YumeDiskKMDF` 在提交者的线程栈上直接调用，不再为每笔命令分配 IRP 或排队 work item。
+- 短控制命令（`QUERY_KMDF_INFO` / `QUERY_SCSI_INFO` / `CREATE_DISK` / `REMOVE_DISK` 等）仍走 `IOCTL_SCSI_MINIPORT`。
 - 例程返回 `STATUS_PENDING` 表示 token 被保留、完成后由注册的完成例程回调一次；其他返回值表示命令在调用内已经结算。
 - 注册失败按 session 打开失败处理，不回落到每笔命令一条 IRP 的路径。`DETACH_CONTROL` 在 session 关闭时取回端点。
 

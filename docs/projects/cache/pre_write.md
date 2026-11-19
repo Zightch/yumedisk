@@ -20,7 +20,7 @@
 
 - 保存同一逻辑块的局部写覆盖
 - 维护 covered ranges
-- 维护 `first_write_at` / `last_update_at`
+- 维护 `first_write_at`
 - 维护生命周期和 reservation
 - 在满整块时优先尝试 `pre_write -> temp`
 - 在读物化、worker drain 或容量回收时提供 snapshot
@@ -70,7 +70,6 @@
 3. 同时记录：
    - `covered_ranges`
    - `first_write_at`
-   - `last_update_at`
    - `valid_len`
    - lifecycle
    - active reservation

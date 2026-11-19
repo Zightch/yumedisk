@@ -155,7 +155,7 @@ CliHost
 
 ### `NetworkMedia`
 
-表示真正挂到 backend 的网络盘介质视图，固定显式持有：
+实现在 `windows/host-media/src/network_media.rs`，由 `rust-cli` 与 `tauri-client` 共用。它表示真正挂到 backend 的网络盘介质视图，固定显式持有：
 
 - `disk_id`
 - `disk_size_bytes`
