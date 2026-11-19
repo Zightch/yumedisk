@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <string.h>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -20,16 +21,19 @@ static const ULONG kTargetId = 0;
 static const ULONG kSectorSize = 512;
 static const SIZE_T kBackingSize = 1ull << 30;
 static const ULONG kMaximumTransfer = 1u << 20;
-static const ULONG kReadSlotCount = 64;
-static const ULONG kWriteSlotCount = 64;
+static const ULONG kBatchSlots = 8;
+static const ULONG kReadWorkers = 4;
+static const ULONG kWriteWorkers = 4;
 static const ULONG kWorkerCount = 8;
+static const ULONG kWriteSlotCapacity =
+    YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + kMaximumTransfer;
 static const DWORD kHeartbeatIntervalMs = 2000;
+static const LONG kStatusInvalidParameter = (LONG)0xC000000DL;
 
 enum class OperationState {
-    ReadSlot,
-    WriteSlot,
-    ReadAck,
-    WriteAck
+    ReadBatch,
+    WriteBatch,
+    EventSlot
 };
 
 struct Runtime;
@@ -37,12 +41,13 @@ struct Runtime;
 struct Operation {
     OVERLAPPED Overlapped{};
     Runtime* Owner = nullptr;
-    OperationState State = OperationState::ReadSlot;
-    UINT64 SlotId = 0;
-    std::vector<unsigned char> SlotRequest;
-    std::vector<unsigned char> SlotOutput;
-    std::vector<unsigned char> AckRequest;
-    std::vector<unsigned char> AckOutput;
+    OperationState State = OperationState::ReadBatch;
+    ULONG GroupId = 0;
+    UINT32 PostedSlotCount = 0;
+    std::vector<unsigned char> Request;
+    std::vector<unsigned char> Output;
+    std::vector<YUMEDISK_READ_BATCH_ACK> ReadPending;
+    std::vector<YUMEDISK_WRITE_ACK_RANGE> WritePending;
 };
 
 struct Runtime {
@@ -51,10 +56,12 @@ struct Runtime {
     HANDLE StopEvent = NULL;
     UINT64 SessionId = 0;
     unsigned char* Backing = nullptr;
-    std::atomic<UINT64> NextSlotId{1};
-    std::atomic<UINT64> ReadCompletions{0};
-    std::atomic<UINT64> WriteCompletions{0};
-    std::atomic<UINT64> AckCompletions{0};
+    std::atomic<UINT64> NextTxId{1};
+    std::atomic<UINT64> ReadEvents{0};
+    std::atomic<UINT64> ReadBytes{0};
+    std::atomic<UINT64> WriteSlots{0};
+    std::atomic<UINT64> WriteBytes{0};
+    std::atomic<UINT64> AdoptAcks{0};
     std::atomic<UINT64> Errors{0};
     std::vector<std::unique_ptr<Operation>> Operations;
     std::vector<HANDLE> Workers;
@@ -68,14 +75,9 @@ static void BuildMessage(
     UINT64 sessionId,
     UINT64 txId,
     ULONG targetId,
-    ULONG payloadLength = 0,
-    ULONG payloadCapacity = 0)
+    ULONG payloadLength = 0)
 {
-    if (payloadCapacity < payloadLength) {
-        payloadCapacity = payloadLength;
-    }
-
-    const size_t size = YUMEDISK_MESSAGE_BASE_SIZE + payloadCapacity;
+    const size_t size = YUMEDISK_MESSAGE_BASE_SIZE + payloadLength;
     buffer.assign(size, 0);
     auto* message = reinterpret_cast<PYUMEDISK_MESSAGE>(buffer.data());
     message->Header.Size = static_cast<ULONG>(size);
@@ -84,6 +86,11 @@ static void BuildMessage(
     message->Header.TxId = txId;
     message->Header.TargetId = targetId;
     message->Header.PayloadLength = payloadLength;
+}
+
+static bool ShouldStop(Runtime* runtime)
+{
+    return WaitForSingleObject(runtime->StopEvent, 0) == WAIT_OBJECT_0;
 }
 
 static HANDLE OpenControlDevice()
@@ -163,8 +170,8 @@ static HANDLE OpenControlDevice()
     return control;
 }
 
-// The low event-handle bit prevents synchronous management commands from
-// adding packets to the slot completion port.
+// The low event-handle bit keeps a synchronous management command out of the
+// completion port that carries the batch and event completions.
 static bool SendManagementCommand(
     HANDLE control,
     std::vector<unsigned char>& message,
@@ -212,7 +219,6 @@ static bool QuerySession(HANDLE control, UINT64* sessionId)
     BuildMessage(
         message,
         YumeDiskCommandQueryKmdfInfo,
-        0,
         0,
         0,
         0,
@@ -268,142 +274,407 @@ static bool CreateDisk(Runtime* runtime)
     return reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status >= 0;
 }
 
-static bool QueryDebugState(Runtime* runtime, YUMEDISK_DEBUG_STATE* debugState)
+static bool RemoveDisk(Runtime* runtime)
 {
     std::vector<unsigned char> message;
     BuildMessage(
         message,
-        YumeDiskCommandQueryDebugState,
+        YumeDiskCommandRemoveDisk,
         runtime->SessionId,
         0,
         kTargetId,
-        0,
-        sizeof(YUMEDISK_DEBUG_STATE));
-    DWORD transferred = 0;
-    if (!SendManagementCommand(runtime->Control, message, nullptr, 0, &transferred) ||
-        transferred < YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_DEBUG_STATE)) {
+        sizeof(YUMEDISK_REMOVE_DISK));
+    auto* request = reinterpret_cast<PYUMEDISK_REMOVE_DISK>(
+        reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);
+    request->TargetId = kTargetId;
+    request->Flags = 0;
+    if (!SendManagementCommand(runtime->Control, message)) {
         return false;
     }
-
-    auto* response = reinterpret_cast<PYUMEDISK_MESSAGE>(message.data());
-    if (response->Header.Status < 0) {
-        return false;
-    }
-    *debugState = *reinterpret_cast<PYUMEDISK_DEBUG_STATE>(response->Payload);
-    return true;
+    return reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status >= 0;
 }
 
-static bool BeginIoctl(
-    Runtime* runtime,
-    Operation* operation,
-    std::vector<unsigned char>& input,
-    std::vector<unsigned char>& output)
+static bool BeginIoctl(Operation* operation)
 {
+    Runtime* runtime = operation->Owner;
     ZeroMemory(&operation->Overlapped, sizeof(operation->Overlapped));
     DWORD transferred = 0;
     BOOL ok = DeviceIoControl(
         runtime->Control,
         IOCTL_YUMEDISK_APP_COMMAND,
-        input.data(),
-        static_cast<DWORD>(input.size()),
-        output.data(),
-        static_cast<DWORD>(output.size()),
+        operation->Request.data(),
+        static_cast<DWORD>(operation->Request.size()),
+        operation->Output.data(),
+        static_cast<DWORD>(operation->Output.size()),
         &transferred,
         &operation->Overlapped);
     return ok != FALSE || GetLastError() == ERROR_IO_PENDING;
 }
 
-static bool PostSlot(Operation* operation)
+static void PrintDriverProtocolFailure(Runtime* runtime, const YUMEDISK_READ_BATCH_RESULT& result)
 {
-    Runtime* runtime = operation->Owner;
-    const bool write = operation->State == OperationState::WriteSlot ||
-                       operation->State == OperationState::WriteAck;
-    operation->State = write ? OperationState::WriteSlot : OperationState::ReadSlot;
-    operation->SlotId = runtime->NextSlotId.fetch_add(1, std::memory_order_relaxed);
-    BuildMessage(
-        operation->SlotRequest,
-        write ? YumeDiskCommandPostWriteSlot : YumeDiskCommandPostReadSlot,
-        runtime->SessionId,
-        operation->SlotId,
-        kTargetId);
-    ZeroMemory(operation->SlotOutput.data(), operation->SlotOutput.size());
-    return BeginIoctl(runtime, operation, operation->SlotRequest, operation->SlotOutput);
+    if (result.AckFailureCount == 0) {
+        return;
+    }
+
+    runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+    wprintf(
+        L"read batch rejected %lu acks status=0x%08lX\n",
+        static_cast<unsigned long>(result.AckFailureCount),
+        static_cast<unsigned long>(result.AckFailureStatus));
 }
 
-static bool BeginReadAck(Operation* operation)
+static void PrintDriverProtocolFailure(Runtime* runtime, const YUMEDISK_WRITE_BATCH_RESULT& result)
 {
-    Runtime* runtime = operation->Owner;
-    auto* eventRecord = reinterpret_cast<const YUMEDISK_READ_SLOT_EVENT*>(
-        operation->SlotOutput.data());
-    const UINT64 byteOffset = eventRecord->Lba * kSectorSize;
-    if (eventRecord->EventId == 0 ||
-        eventRecord->TargetId != kTargetId ||
-        eventRecord->DataLength > kMaximumTransfer ||
-        byteOffset > kBackingSize ||
-        eventRecord->DataLength > kBackingSize - byteOffset) {
-        SetLastError(ERROR_INVALID_DATA);
-        return false;
+    if (result.AckFailureCount == 0) {
+        return;
     }
 
-    operation->AckOutput.resize(eventRecord->DataLength == 0 ? 1 : eventRecord->DataLength);
-    if (eventRecord->DataLength != 0) {
-        memcpy(
-            operation->AckOutput.data(),
-            runtime->Backing + byteOffset,
-            eventRecord->DataLength);
-    }
-    BuildMessage(
-        operation->AckRequest,
-        YumeDiskCommandReadAck,
-        runtime->SessionId,
-        0,
-        kTargetId,
-        sizeof(YUMEDISK_READ_ACK));
-    auto* ack = reinterpret_cast<PYUMEDISK_READ_ACK>(
-        reinterpret_cast<PYUMEDISK_MESSAGE>(operation->AckRequest.data())->Payload);
-    ack->EventId = eventRecord->EventId;
-    ack->IoStatus = 0;
-    ack->DataLength = eventRecord->DataLength;
-    ack->KernelVa = 0;
-    operation->State = OperationState::ReadAck;
-    return BeginIoctl(runtime, operation, operation->AckRequest, operation->AckOutput);
+    runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+    wprintf(
+        L"write batch rejected %lu acks status=0x%08lX\n",
+        static_cast<unsigned long>(result.AckFailureCount),
+        static_cast<unsigned long>(result.AckFailureStatus));
 }
 
-static bool BeginWriteAck(Operation* operation)
+static bool PostReadBatch(Operation* operation)
 {
     Runtime* runtime = operation->Owner;
-    auto* header = reinterpret_cast<const YUMEDISK_WRITE_SLOT_HEADER*>(
-        operation->SlotOutput.data());
-    const UINT64 byteOffset = header->Lba * kSectorSize;
-    if (header->EventId == 0 ||
-        header->TargetId != kTargetId ||
-        header->DataLength > kMaximumTransfer ||
-        header->DataLength > operation->SlotOutput.size() - YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE ||
-        byteOffset > kBackingSize ||
-        header->DataLength > kBackingSize - byteOffset) {
-        SetLastError(ERROR_INVALID_DATA);
-        return false;
+    if (ShouldStop(runtime)) {
+        return true;
     }
 
-    memcpy(runtime->Backing + byteOffset, header->Data, header->DataLength);
-    const ULONG payloadLength = YUMEDISK_WRITE_ACK_BATCH_SIZE(1);
+    const UINT32 ackCount = static_cast<UINT32>(operation->ReadPending.size());
+    const ULONG payloadLength = static_cast<ULONG>(YUMEDISK_READ_BATCH_SIZE(ackCount));
     BuildMessage(
-        operation->AckRequest,
-        YumeDiskCommandWriteAckBatch,
+        operation->Request,
+        YumeDiskCommandReadBatch,
         runtime->SessionId,
-        0,
+        runtime->NextTxId.fetch_add(1, std::memory_order_relaxed),
         kTargetId,
         payloadLength);
-    auto* batch = reinterpret_cast<PYUMEDISK_WRITE_ACK_BATCH>(
-        reinterpret_cast<PYUMEDISK_MESSAGE>(operation->AckRequest.data())->Payload);
-    batch->RangeCount = 1;
-    batch->Ranges[0].EventId = header->EventId;
-    batch->Ranges[0].SeqBase = header->Seq;
-    batch->Ranges[0].SeqCount = 1;
-    batch->Ranges[0].IoStatus = 0;
-    operation->AckOutput.resize(operation->AckRequest.size());
-    operation->State = OperationState::WriteAck;
-    return BeginIoctl(runtime, operation, operation->AckRequest, operation->AckOutput);
+
+    auto* batch = reinterpret_cast<PYUMEDISK_READ_BATCH>(
+        reinterpret_cast<PYUMEDISK_MESSAGE>(operation->Request.data())->Payload);
+    batch->KernelVa = 0;
+    batch->Capacity = 0;
+    batch->AckCount = ackCount;
+    batch->SlotCount = kBatchSlots;
+    batch->GroupId = operation->GroupId;
+    if (ackCount != 0) {
+        memcpy(
+            batch + 1,
+            operation->ReadPending.data(),
+            static_cast<size_t>(ackCount) * sizeof(YUMEDISK_READ_BATCH_ACK));
+    }
+
+    auto* result = reinterpret_cast<PYUMEDISK_READ_BATCH_RESULT>(operation->Output.data());
+    result->EventCount = 0;
+    result->AckFailureCount = 0;
+    result->AckFailureStatus = 0;
+    result->PendingReadCount = 0;
+    operation->PostedSlotCount = kBatchSlots;
+
+    if (!BeginIoctl(operation)) {
+        return false;
+    }
+
+    operation->ReadPending.clear();
+    return true;
+}
+
+static bool PostWriteBatch(Operation* operation)
+{
+    Runtime* runtime = operation->Owner;
+    if (ShouldStop(runtime)) {
+        return true;
+    }
+
+    const UINT32 ackCount = static_cast<UINT32>(operation->WritePending.size());
+    const ULONG payloadLength = static_cast<ULONG>(
+        YUMEDISK_WRITE_BATCH_REQUEST_SIZE(ackCount));
+    BuildMessage(
+        operation->Request,
+        YumeDiskCommandWriteBatch,
+        runtime->SessionId,
+        runtime->NextTxId.fetch_add(1, std::memory_order_relaxed),
+        kTargetId,
+        payloadLength);
+
+    auto* batch = reinterpret_cast<PYUMEDISK_WRITE_BATCH>(
+        reinterpret_cast<PYUMEDISK_MESSAGE>(operation->Request.data())->Payload);
+    batch->KernelVa = 0;
+    batch->Capacity = 0;
+    batch->SlotCount = kBatchSlots;
+    batch->SlotCapacity = kWriteSlotCapacity;
+    batch->GroupId = operation->GroupId;
+    batch->AckCount = ackCount;
+    if (ackCount != 0) {
+        memcpy(
+            batch + 1,
+            operation->WritePending.data(),
+            static_cast<size_t>(ackCount) * sizeof(YUMEDISK_WRITE_ACK_RANGE));
+    }
+
+    auto* result = reinterpret_cast<PYUMEDISK_WRITE_BATCH_RESULT>(operation->Output.data());
+    result->FilledCount = 0;
+    result->PendingWriteCount = 0;
+    result->AckFailureCount = 0;
+    result->AckFailureStatus = 0;
+    operation->PostedSlotCount = kBatchSlots;
+
+    if (!BeginIoctl(operation)) {
+        return false;
+    }
+
+    operation->WritePending.clear();
+    return true;
+}
+
+static bool PostEventSlot(Operation* operation)
+{
+    Runtime* runtime = operation->Owner;
+    if (ShouldStop(runtime)) {
+        return true;
+    }
+
+    BuildMessage(
+        operation->Request,
+        YumeDiskCommandPostEventSlot,
+        runtime->SessionId,
+        runtime->NextTxId.fetch_add(1, std::memory_order_relaxed),
+        kTargetId,
+        0);
+    ZeroMemory(operation->Output.data(), operation->Output.size());
+    return BeginIoctl(operation);
+}
+
+static bool IsReadEventValid(
+    const YUMEDISK_READ_SLOT_EVENT& eventRecord,
+    UINT64* outOffset)
+{
+    if (eventRecord.EventId == 0 ||
+        eventRecord.TargetId != kTargetId ||
+        eventRecord.DataLength > kMaximumTransfer ||
+        (eventRecord.DataLength != 0 &&
+         (eventRecord.DataLength % kSectorSize) != 0)) {
+        return false;
+    }
+
+    if (eventRecord.BlockCount != 0 &&
+        (static_cast<UINT64>(eventRecord.BlockCount) * kSectorSize) !=
+            static_cast<UINT64>(eventRecord.DataLength)) {
+        return false;
+    }
+
+    const UINT64 byteOffset = eventRecord.Lba * kSectorSize;
+    if (byteOffset > kBackingSize ||
+        eventRecord.DataLength > kBackingSize - byteOffset) {
+        return false;
+    }
+
+    *outOffset = byteOffset;
+    return true;
+}
+
+static bool HandleReadBatchCompletion(Operation* operation)
+{
+    Runtime* runtime = operation->Owner;
+    auto* result = reinterpret_cast<PYUMEDISK_READ_BATCH_RESULT>(operation->Output.data());
+    PrintDriverProtocolFailure(runtime, *result);
+
+    UINT32 eventCount = result->EventCount & ~YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE;
+    if (eventCount > operation->PostedSlotCount ||
+        eventCount > YUMEDISK_READ_BATCH_MAX_SLOTS) {
+        runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+        eventCount = 0;
+    }
+
+    YUMEDISK_READ_SLOT_EVENT events[YUMEDISK_READ_BATCH_MAX_SLOTS];
+    if (eventCount != 0) {
+        memcpy(
+            events,
+            operation->Output.data() + YUMEDISK_READ_BATCH_EVENT_BASE_SIZE,
+            static_cast<size_t>(eventCount) * sizeof(events[0]));
+    }
+
+    operation->ReadPending.clear();
+    operation->ReadPending.reserve(eventCount);
+    for (UINT32 index = 0; index < eventCount; ++index) {
+        YUMEDISK_READ_BATCH_ACK ackRecord{};
+        UINT64 byteOffset = 0;
+
+        ackRecord.EventId = events[index].EventId;
+        if (IsReadEventValid(events[index], &byteOffset)) {
+            ackRecord.IoStatus = 0;
+            ackRecord.DataLength = events[index].DataLength;
+            if (events[index].DataLength != 0) {
+                // The backing buffer stays stable until this ack is settled,
+                // so the miniport copies straight from it into the SRB.
+                ackRecord.PayloadVa = static_cast<UINT64>(
+                    reinterpret_cast<ULONG_PTR>(runtime->Backing + byteOffset));
+            }
+            runtime->ReadEvents.fetch_add(1, std::memory_order_relaxed);
+            runtime->ReadBytes.fetch_add(events[index].DataLength, std::memory_order_relaxed);
+        } else {
+            runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+            ackRecord.IoStatus = kStatusInvalidParameter;
+            ackRecord.DataLength = 0;
+        }
+
+        operation->ReadPending.push_back(ackRecord);
+    }
+
+    return PostReadBatch(operation);
+}
+
+static bool IsWriteSlotHeaderValid(
+    const YUMEDISK_WRITE_SLOT_HEADER* header,
+    UINT64* outOffset)
+{
+    if (header->EventId == 0 ||
+        header->TargetId != kTargetId ||
+        header->TotalSeq == 0 ||
+        header->Seq >= header->TotalSeq ||
+        header->DataLength > kMaximumTransfer ||
+        (header->DataLength % kSectorSize) != 0 ||
+        (header->ByteOffsetInWrite % kSectorSize) != 0 ||
+        static_cast<UINT64>(YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE) + header->DataLength >
+            kWriteSlotCapacity) {
+        return false;
+    }
+
+    const UINT64 byteOffset = header->Lba * kSectorSize;
+    if (byteOffset > kBackingSize ||
+        header->DataLength > kBackingSize - byteOffset) {
+        return false;
+    }
+
+    *outOffset = byteOffset;
+    return true;
+}
+
+static bool HandleWriteBatchCompletion(Operation* operation)
+{
+    Runtime* runtime = operation->Owner;
+    auto* result = reinterpret_cast<PYUMEDISK_WRITE_BATCH_RESULT>(operation->Output.data());
+    PrintDriverProtocolFailure(runtime, *result);
+
+    UINT32 filledCount = result->FilledCount;
+    if (filledCount > operation->PostedSlotCount) {
+        runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+        filledCount = operation->PostedSlotCount;
+    }
+    if (filledCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS) {
+        runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+        filledCount = YUMEDISK_WRITE_BATCH_MAX_SLOTS;
+    }
+
+    operation->WritePending.clear();
+    operation->WritePending.reserve(filledCount);
+    for (UINT32 index = 0; index < filledCount; ++index) {
+        auto* header = reinterpret_cast<const YUMEDISK_WRITE_SLOT_HEADER*>(
+            operation->Output.data() + YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
+            static_cast<size_t>(index) * kWriteSlotCapacity);
+        YUMEDISK_WRITE_ACK_RANGE ackRange{};
+        UINT64 byteOffset = 0;
+
+        ackRange.EventId = header->EventId;
+        ackRange.SeqBase = header->Seq;
+        ackRange.SeqCount = 1;
+        if (IsWriteSlotHeaderValid(header, &byteOffset)) {
+            // The payload stays in the slot until the next write post settles
+            // this ack, so the miniport copies it straight into media.
+            ackRange.IoStatus = 0;
+            ackRange.Flags = YUMEDISK_WRITE_ACK_FLAG_DIRECT;
+            ackRange.SourceVa = static_cast<UINT64>(reinterpret_cast<ULONG_PTR>(
+                reinterpret_cast<const unsigned char*>(header) +
+                YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE));
+            ackRange.MediaVa = static_cast<UINT64>(
+                reinterpret_cast<ULONG_PTR>(runtime->Backing + byteOffset));
+            ackRange.DataLength = header->DataLength;
+            runtime->WriteSlots.fetch_add(1, std::memory_order_relaxed);
+            runtime->WriteBytes.fetch_add(header->DataLength, std::memory_order_relaxed);
+        } else {
+            runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+            ackRange.IoStatus = kStatusInvalidParameter;
+        }
+
+        operation->WritePending.push_back(ackRange);
+    }
+
+    return PostWriteBatch(operation);
+}
+
+static bool SendAdoptStagingAck(Runtime* runtime)
+{
+    std::vector<unsigned char> message;
+    BuildMessage(
+        message,
+        YumeDiskCommandAdoptStagingAck,
+        runtime->SessionId,
+        0,
+        kTargetId,
+        sizeof(YUMEDISK_ADOPT_STAGING_ACK));
+    auto* ack = reinterpret_cast<PYUMEDISK_ADOPT_STAGING_ACK>(
+        reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);
+    ack->Status = 0;
+    ack->AdoptedCount = 0;
+    ack->RemainingCount = 0;
+    ack->Reserved = 0;
+    if (!SendManagementCommand(runtime->Control, message)) {
+        return false;
+    }
+    return reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status >= 0;
+}
+
+static bool HandleEventSlotCompletion(Operation* operation)
+{
+    Runtime* runtime = operation->Owner;
+    auto* eventRecord = reinterpret_cast<const YUMEDISK_DISK_EVENT*>(
+        operation->Output.data());
+
+    switch (eventRecord->EventKind) {
+    case YumeDiskDiskEventAdoptRequest:
+        wprintf(
+            L"event=AdoptRequest target=%lu status=0x%08lX\n",
+            static_cast<unsigned long>(kTargetId),
+            static_cast<unsigned long>(eventRecord->Status));
+        if (SendAdoptStagingAck(runtime)) {
+            runtime->AdoptAcks.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+            fwprintf(stderr, L"adopt ack failed: %lu\n", GetLastError());
+        }
+        return PostEventSlot(operation);
+
+    case YumeDiskDiskEventTargetRemoved:
+        wprintf(L"event=TargetRemoved target=%lu\n", static_cast<unsigned long>(kTargetId));
+        fflush(stdout);
+        SetEvent(runtime->StopEvent);
+        return true;
+
+    case YumeDiskDiskEventReserved0:
+    default:
+        wprintf(
+            L"event=unknown kind=%lu\n",
+            static_cast<unsigned long>(eventRecord->EventKind));
+        return PostEventSlot(operation);
+    }
+}
+
+static bool ResumeOperation(Operation* operation)
+{
+    switch (operation->State) {
+    case OperationState::ReadBatch:
+        return PostReadBatch(operation);
+    case OperationState::WriteBatch:
+        return PostWriteBatch(operation);
+    case OperationState::EventSlot:
+        return PostEventSlot(operation);
+    }
+
+    return false;
 }
 
 static DWORD WINAPI CompletionWorker(void* context)
@@ -426,33 +697,33 @@ static DWORD WINAPI CompletionWorker(void* context)
         auto* operation = reinterpret_cast<Operation*>(
             reinterpret_cast<unsigned char*>(overlapped) - offsetof(Operation, Overlapped));
         if (!ok) {
-            if (WaitForSingleObject(runtime->StopEvent, 0) != WAIT_OBJECT_0) {
+            if (ShouldStop(runtime)) {
+                continue;
+            }
+
+            runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+            Sleep(10);
+            if (!ResumeOperation(operation)) {
                 runtime->Errors.fetch_add(1, std::memory_order_relaxed);
-                if (!PostSlot(operation)) {
-                    runtime->Errors.fetch_add(1, std::memory_order_relaxed);
-                }
+                SetEvent(runtime->StopEvent);
             }
             continue;
         }
 
         bool started = false;
         switch (operation->State) {
-        case OperationState::ReadSlot:
-            runtime->ReadCompletions.fetch_add(1, std::memory_order_relaxed);
-            started = BeginReadAck(operation);
+        case OperationState::ReadBatch:
+            started = HandleReadBatchCompletion(operation);
             break;
-        case OperationState::WriteSlot:
-            runtime->WriteCompletions.fetch_add(1, std::memory_order_relaxed);
-            started = BeginWriteAck(operation);
+        case OperationState::WriteBatch:
+            started = HandleWriteBatchCompletion(operation);
             break;
-        case OperationState::ReadAck:
-        case OperationState::WriteAck:
-            runtime->AckCompletions.fetch_add(1, std::memory_order_relaxed);
-            started = PostSlot(operation);
+        case OperationState::EventSlot:
+            started = HandleEventSlotCompletion(operation);
             break;
         }
 
-        if (!started && WaitForSingleObject(runtime->StopEvent, 0) != WAIT_OBJECT_0) {
+        if (!started && !ShouldStop(runtime)) {
             runtime->Errors.fetch_add(1, std::memory_order_relaxed);
             SetEvent(runtime->StopEvent);
         }
@@ -473,27 +744,62 @@ static BOOL WINAPI ConsoleHandler(DWORD controlType)
 static void PrintCounters(const Runtime& runtime)
 {
     wprintf(
-        L"read_slots=%llu write_slots=%llu acks=%llu errors=%llu\n",
-        static_cast<unsigned long long>(runtime.ReadCompletions.load()),
-        static_cast<unsigned long long>(runtime.WriteCompletions.load()),
-        static_cast<unsigned long long>(runtime.AckCompletions.load()),
+        L"read_events=%llu read_bytes=%llu write_slots=%llu write_bytes=%llu "
+        L"adopt_acks=%llu errors=%llu\n",
+        static_cast<unsigned long long>(runtime.ReadEvents.load()),
+        static_cast<unsigned long long>(runtime.ReadBytes.load()),
+        static_cast<unsigned long long>(runtime.WriteSlots.load()),
+        static_cast<unsigned long long>(runtime.WriteBytes.load()),
+        static_cast<unsigned long long>(runtime.AdoptAcks.load()),
         static_cast<unsigned long long>(runtime.Errors.load()));
     fflush(stdout);
 }
 
-static void PrintDebugState(const YUMEDISK_DEBUG_STATE& state)
+// Sends the acks a write worker built but could not post, one standalone
+// write-commit batch per worker. Only the shutdown path uses the standalone
+// command; the steady state carries these acks on the next write batch.
+static void FlushWriteCommit(Runtime* runtime)
 {
-    wprintf(
-        L"driver read_queued=%llu read_issued=%llu read_acked=%llu read_done=%llu "
-        L"write_queued=%llu write_issued=%llu write_acked=%llu write_done=%llu\n",
-        static_cast<unsigned long long>(state.ReadRequestsQueued),
-        static_cast<unsigned long long>(state.ReadSlotsIssued),
-        static_cast<unsigned long long>(state.ReadAcksApplied),
-        static_cast<unsigned long long>(state.ReadRequestsCompleted),
-        static_cast<unsigned long long>(state.WriteRequestsQueued),
-        static_cast<unsigned long long>(state.WriteFragmentsIssued),
-        static_cast<unsigned long long>(state.WriteAcksApplied),
-        static_cast<unsigned long long>(state.WriteRequestsCompleted));
+    for (const auto& operation : runtime->Operations) {
+        if (operation->State != OperationState::WriteBatch ||
+            operation->WritePending.empty()) {
+            continue;
+        }
+
+        size_t offset = 0;
+        while (offset < operation->WritePending.size()) {
+            const size_t chunk = (operation->WritePending.size() - offset >
+                                  YUMEDISK_WRITE_ACK_MAX_RANGES)
+                ? YUMEDISK_WRITE_ACK_MAX_RANGES
+                : operation->WritePending.size() - offset;
+            std::vector<unsigned char> message;
+            BuildMessage(
+                message,
+                YumeDiskCommandWriteAckBatch,
+                runtime->SessionId,
+                0,
+                kTargetId,
+                static_cast<ULONG>(YUMEDISK_WRITE_ACK_BATCH_SIZE(chunk)));
+            auto* batch = reinterpret_cast<PYUMEDISK_WRITE_ACK_BATCH>(
+                reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);
+            batch->RangeCount = static_cast<UINT32>(chunk);
+            batch->Reserved = 0;
+            memcpy(
+                batch->Ranges,
+                operation->WritePending.data() + offset,
+                chunk * sizeof(YUMEDISK_WRITE_ACK_RANGE));
+
+            if (!SendManagementCommand(runtime->Control, message) ||
+                reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status < 0) {
+                fwprintf(stderr, L"shutdown write flush failed: %lu\n", GetLastError());
+                break;
+            }
+
+            offset += chunk;
+        }
+
+        operation->WritePending.clear();
+    }
 }
 
 static void Cleanup(Runtime* runtime)
@@ -521,6 +827,8 @@ static void Cleanup(Runtime* runtime)
         runtime->Workers.clear();
     }
     if (runtime->Control != INVALID_HANDLE_VALUE) {
+        FlushWriteCommit(runtime);
+        RemoveDisk(runtime);
         CloseHandle(runtime->Control);
         runtime->Control = INVALID_HANDLE_VALUE;
     }
@@ -536,6 +844,20 @@ static void Cleanup(Runtime* runtime)
         CloseHandle(runtime->StopEvent);
         runtime->StopEvent = nullptr;
     }
+}
+
+static std::unique_ptr<Operation> CreateOperation(
+    Runtime* runtime,
+    OperationState state,
+    ULONG groupId,
+    SIZE_T outputSize)
+{
+    auto operation = std::make_unique<Operation>();
+    operation->Owner = runtime;
+    operation->State = state;
+    operation->GroupId = groupId;
+    operation->Output.resize(outputSize);
+    return operation;
 }
 
 int wmain(int argc, wchar_t** argv)
@@ -598,41 +920,71 @@ int wmain(int argc, wchar_t** argv)
         return 6;
     }
 
-    for (ULONG index = 0; index < kWorkerCount; ++index) {
-        HANDLE worker = CreateThread(nullptr, 0, CompletionWorker, &runtime, 0, nullptr);
-        if (worker == nullptr) {
-            fwprintf(stderr, L"create worker failed: %lu\n", GetLastError());
+    const SIZE_T readOutputSize =
+        YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
+        static_cast<SIZE_T>(kBatchSlots) * sizeof(YUMEDISK_READ_SLOT_EVENT) +
+        static_cast<SIZE_T>(kBatchSlots) * kMaximumTransfer;
+    const SIZE_T writeOutputSize =
+        YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
+        static_cast<SIZE_T>(kBatchSlots) * kWriteSlotCapacity;
+
+    runtime.Operations.reserve(kReadWorkers + kWriteWorkers + 1);
+    for (ULONG index = 0; index < kReadWorkers; ++index) {
+        auto operation = CreateOperation(
+            &runtime,
+            OperationState::ReadBatch,
+            index + 1,
+            readOutputSize);
+        if (!PostReadBatch(operation.get())) {
+            fwprintf(stderr, L"post initial read batch failed: %lu\n", GetLastError());
             Cleanup(&runtime);
             return 7;
         }
-        runtime.Workers.push_back(worker);
+        runtime.Operations.push_back(std::move(operation));
     }
-
-    runtime.Operations.reserve(kReadSlotCount + kWriteSlotCount);
-    for (ULONG index = 0; index < kReadSlotCount + kWriteSlotCount; ++index) {
-        auto operation = std::make_unique<Operation>();
-        operation->Owner = &runtime;
-        operation->State = index < kReadSlotCount
-            ? OperationState::ReadSlot
-            : OperationState::WriteSlot;
-        operation->SlotOutput.resize(index < kReadSlotCount
-            ? sizeof(YUMEDISK_READ_SLOT_EVENT)
-            : YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + kMaximumTransfer);
-        if (!PostSlot(operation.get())) {
-            fwprintf(stderr, L"post initial slot failed: %lu\n", GetLastError());
+    for (ULONG index = 0; index < kWriteWorkers; ++index) {
+        auto operation = CreateOperation(
+            &runtime,
+            OperationState::WriteBatch,
+            index + 1,
+            writeOutputSize);
+        if (!PostWriteBatch(operation.get())) {
+            fwprintf(stderr, L"post initial write batch failed: %lu\n", GetLastError());
             Cleanup(&runtime);
             return 8;
         }
         runtime.Operations.push_back(std::move(operation));
     }
+    auto eventOperation = CreateOperation(
+        &runtime,
+        OperationState::EventSlot,
+        0,
+        sizeof(YUMEDISK_DISK_EVENT));
+    if (!PostEventSlot(eventOperation.get())) {
+        fwprintf(stderr, L"post event slot failed: %lu\n", GetLastError());
+        Cleanup(&runtime);
+        return 9;
+    }
+    runtime.Operations.push_back(std::move(eventOperation));
+
+    for (ULONG index = 0; index < kWorkerCount; ++index) {
+        HANDLE worker = CreateThread(nullptr, 0, CompletionWorker, &runtime, 0, nullptr);
+        if (worker == nullptr) {
+            fwprintf(stderr, L"create worker failed: %lu\n", GetLastError());
+            Cleanup(&runtime);
+            return 10;
+        }
+        runtime.Workers.push_back(worker);
+    }
 
     gRuntime = &runtime;
     SetConsoleCtrlHandler(ConsoleHandler, TRUE);
     wprintf(
-        L"ready read_slots=%lu write_slots=%lu workers=%lu duration=%u seconds\n",
-        kReadSlotCount,
-        kWriteSlotCount,
-        kWorkerCount,
+        L"ready read_workers=%lu write_workers=%lu batch_slots=%lu workers=%lu duration=%u seconds\n",
+        static_cast<unsigned long>(kReadWorkers),
+        static_cast<unsigned long>(kWriteWorkers),
+        static_cast<unsigned long>(kBatchSlots),
+        static_cast<unsigned long>(kWorkerCount),
         durationSeconds);
     fflush(stdout);
 
@@ -643,19 +995,16 @@ int wmain(int argc, wchar_t** argv)
             runtime.Errors.fetch_add(1, std::memory_order_relaxed);
             break;
         }
+        PrintCounters(runtime);
         if (GetTickCount64() >= deadline) {
             break;
         }
     }
 
-    YUMEDISK_DEBUG_STATE debugState{};
-    if (QueryDebugState(&runtime, &debugState)) {
-        PrintDebugState(debugState);
-    }
     PrintCounters(runtime);
     const UINT64 errors = runtime.Errors.load();
     SetConsoleCtrlHandler(ConsoleHandler, FALSE);
     gRuntime = nullptr;
     Cleanup(&runtime);
-    return errors == 0 ? 0 : 9;
+    return errors == 0 ? 0 : 11;
 }

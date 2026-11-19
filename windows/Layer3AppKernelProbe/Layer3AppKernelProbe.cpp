@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <atomic>
+#include <mutex>
+#include <vector>
 
 #include "../AppKernel/include/appkernel.h"
 
@@ -18,13 +20,33 @@ static const UINT16 kReadWorkers = 8;
 static const UINT16 kWriteWorkers = 8;
 static const UINT32 kAckBatchRanges = 64;
 
+struct LeaseRange {
+    UINT64 Offset;
+    UINT32 Length;
+    bool IsWrite;
+};
+
+using AkReportStagingAdoptedFn = AK_STATUS (AK_CALL*)(AK_DISK*, INT32, UINT32, UINT32);
+
 struct ProbeContext {
     unsigned char* backing = nullptr;
-    UINT64 readCalls = 0;
-    UINT64 writeCalls = 0;
-    UINT64 readBytes = 0;
-    UINT64 writeBytes = 0;
-    UINT64 callbackErrors = 0;
+    AK_DISK* disk = nullptr;
+    AkReportStagingAdoptedFn reportStagingAdopted = nullptr;
+    std::mutex leaseLock;
+    std::vector<LeaseRange> leases;
+    std::atomic<UINT64> readCalls{0};
+    std::atomic<UINT64> writeCalls{0};
+    std::atomic<UINT64> readBytes{0};
+    std::atomic<UINT64> writeBytes{0};
+    std::atomic<UINT64> readSourceCalls{0};
+    std::atomic<UINT64> writeTargetCalls{0};
+    std::atomic<UINT64> readLeaseReleases{0};
+    std::atomic<UINT64> writeLeaseReleases{0};
+    std::atomic<UINT64> leaseConflicts{0};
+    std::atomic<UINT64> adoptRequests{0};
+    std::atomic<UINT64> adoptAcks{0};
+    std::atomic<UINT64> adoptAckFailures{0};
+    std::atomic<UINT64> callbackErrors{0};
 };
 
 struct ProbeRuntime {
@@ -56,6 +78,70 @@ static void AK_CALL ProbeLog(void*, INT level, const char* text)
     }
 }
 
+static bool RangeWithinDisk(const AK_READ_OP* operation)
+{
+    return operation->OffsetBytes <= kDiskBytes &&
+        operation->DataLength <= kDiskBytes - operation->OffsetBytes;
+}
+
+static bool RangeWithinDisk(const AK_WRITE_OP* operation)
+{
+    return operation->OffsetBytes <= kDiskBytes &&
+        operation->DataLength <= kDiskBytes - operation->OffsetBytes;
+}
+
+static bool HasOverlappingLease(
+    const ProbeContext* context,
+    UINT64 offset,
+    UINT32 length,
+    bool writeLease)
+{
+    for (const LeaseRange& lease : context->leases) {
+        if (lease.IsWrite != writeLease) {
+            continue;
+        }
+        if (offset < lease.Offset + lease.Length &&
+            lease.Offset < offset + length) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void AddLease(
+    ProbeContext* context,
+    UINT64 offset,
+    UINT32 length,
+    bool writeLease)
+{
+    LeaseRange lease{};
+    lease.Offset = offset;
+    lease.Length = length;
+    lease.IsWrite = writeLease;
+    context->leases.push_back(lease);
+}
+
+static void RemoveLeases(
+    ProbeContext* context,
+    UINT32 leaseCount,
+    bool writeLease)
+{
+    UINT32 removed = 0;
+    for (auto entry = context->leases.begin();
+         entry != context->leases.end() && removed < leaseCount;) {
+        if (entry->IsWrite == writeLease) {
+            entry = context->leases.erase(entry);
+            removed++;
+        } else {
+            ++entry;
+        }
+    }
+
+    if (removed != leaseCount) {
+        context->callbackErrors.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 static AK_STATUS AK_CALL ProbeRead(
     void* diskContext,
     const AK_READ_OP* operation,
@@ -66,8 +152,8 @@ static AK_STATUS AK_CALL ProbeRead(
     if (context == nullptr || operation == nullptr || outputBuffer == nullptr || outputLength == nullptr) {
         return AK_STATUS_INVALID_PARAMETER;
     }
-    if (operation->OffsetBytes > kDiskBytes || operation->DataLength > kDiskBytes - operation->OffsetBytes) {
-        context->callbackErrors++;
+    if (!RangeWithinDisk(operation)) {
+        context->callbackErrors.fetch_add(1, std::memory_order_relaxed);
         *outputLength = 0;
         return AK_STATUS_INVALID_PARAMETER;
     }
@@ -75,44 +161,193 @@ static AK_STATUS AK_CALL ProbeRead(
         memcpy(outputBuffer, context->backing + operation->OffsetBytes, operation->DataLength);
     }
     *outputLength = operation->DataLength;
-    context->readCalls++;
-    context->readBytes += operation->DataLength;
+    context->readCalls.fetch_add(1, std::memory_order_relaxed);
+    context->readBytes.fetch_add(operation->DataLength, std::memory_order_relaxed);
     return AK_STATUS_SUCCESS;
+}
+
+static AK_STATUS AK_CALL ProbeReadSource(
+    void* diskContext,
+    const AK_READ_OP* operation,
+    const void** outSource,
+    UINT32* outDataLength)
+{
+    auto* context = static_cast<ProbeContext*>(diskContext);
+    if (context == nullptr || operation == nullptr || outSource == nullptr || outDataLength == nullptr) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    *outSource = nullptr;
+    *outDataLength = 0;
+    if (operation->DataLength == 0 || !RangeWithinDisk(operation)) {
+        return AK_STATUS_NOT_SUPPORTED;
+    }
+
+    std::lock_guard<std::mutex> guard(context->leaseLock);
+    if (HasOverlappingLease(context, operation->OffsetBytes, operation->DataLength, true)) {
+        context->leaseConflicts.fetch_add(1, std::memory_order_relaxed);
+        return AK_STATUS_NOT_SUPPORTED;
+    }
+
+    AddLease(context, operation->OffsetBytes, operation->DataLength, false);
+    *outSource = context->backing + operation->OffsetBytes;
+    *outDataLength = operation->DataLength;
+    context->readSourceCalls.fetch_add(1, std::memory_order_relaxed);
+    return AK_STATUS_SUCCESS;
+}
+
+static VOID AK_CALL ProbeReleaseReadSources(void* diskContext, UINT32 leaseCount)
+{
+    auto* context = static_cast<ProbeContext*>(diskContext);
+    if (context == nullptr || leaseCount == 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> guard(context->leaseLock);
+    RemoveLeases(context, leaseCount, false);
+    context->readLeaseReleases.fetch_add(leaseCount, std::memory_order_relaxed);
+}
+
+static void* AK_CALL ProbeAcquireWriteSlotBuffer(void*, UINT32 capacity)
+{
+    if (capacity == 0) {
+        return nullptr;
+    }
+    return HeapAlloc(GetProcessHeap(), 0, capacity);
+}
+
+static VOID AK_CALL ProbeReleaseWriteSlotBuffer(void*, void* buffer, UINT32)
+{
+    if (buffer != nullptr) {
+        HeapFree(GetProcessHeap(), 0, buffer);
+    }
 }
 
 static AK_STATUS AK_CALL ProbeStageWrite(
     void* diskContext,
     const AK_WRITE_OP* operation,
+    void* slotBuffer,
+    UINT32 slotCapacity,
     const void* dataBuffer,
-    UINT32 dataLength)
+    UINT32 dataLength,
+    void** outReplacementBuffer)
 {
     auto* context = static_cast<ProbeContext*>(diskContext);
-    if (context == nullptr || operation == nullptr || dataBuffer == nullptr) {
+    if (context == nullptr || operation == nullptr || slotBuffer == nullptr ||
+        dataBuffer == nullptr || outReplacementBuffer == nullptr) {
         return AK_STATUS_INVALID_PARAMETER;
     }
+
+    *outReplacementBuffer = nullptr;
     if (dataLength != operation->DataLength ||
-        operation->OffsetBytes > kDiskBytes ||
-        dataLength > kDiskBytes - operation->OffsetBytes) {
-        context->callbackErrors++;
+        slotCapacity < YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + dataLength ||
+        !RangeWithinDisk(operation)) {
+        context->callbackErrors.fetch_add(1, std::memory_order_relaxed);
         return AK_STATUS_INVALID_PARAMETER;
     }
+
     if (dataLength != 0) {
         memcpy(context->backing + operation->OffsetBytes, dataBuffer, dataLength);
     }
-    context->writeCalls++;
-    context->writeBytes += dataLength;
+    context->writeCalls.fetch_add(1, std::memory_order_relaxed);
+    context->writeBytes.fetch_add(dataLength, std::memory_order_relaxed);
+    *outReplacementBuffer = slotBuffer;
     return AK_STATUS_SUCCESS;
 }
 
-static void AK_CALL ProbeDiskEvent(void*, const AK_DISK_EVENT*)
+static AK_STATUS AK_CALL ProbeWriteTarget(
+    void* diskContext,
+    const AK_WRITE_OP* operation,
+    void** outTarget)
 {
+    auto* context = static_cast<ProbeContext*>(diskContext);
+    if (context == nullptr || operation == nullptr || outTarget == nullptr) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    *outTarget = nullptr;
+    if (operation->DataLength == 0 || !RangeWithinDisk(operation)) {
+        return AK_STATUS_NOT_SUPPORTED;
+    }
+
+    std::lock_guard<std::mutex> guard(context->leaseLock);
+    if (HasOverlappingLease(context, operation->OffsetBytes, operation->DataLength, false)) {
+        context->leaseConflicts.fetch_add(1, std::memory_order_relaxed);
+        return AK_STATUS_NOT_SUPPORTED;
+    }
+
+    AddLease(context, operation->OffsetBytes, operation->DataLength, true);
+    *outTarget = context->backing + operation->OffsetBytes;
+    context->writeTargetCalls.fetch_add(1, std::memory_order_relaxed);
+    return AK_STATUS_SUCCESS;
 }
 
-static const AK_DISK_OPS kDiskOps = {
-    ProbeRead,
-    ProbeStageWrite,
-    ProbeDiskEvent
-};
+static VOID AK_CALL ProbeReleaseWriteTargets(void* diskContext, UINT32 targetCount)
+{
+    auto* context = static_cast<ProbeContext*>(diskContext);
+    if (context == nullptr || targetCount == 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> guard(context->leaseLock);
+    RemoveLeases(context, targetCount, true);
+    context->writeLeaseReleases.fetch_add(targetCount, std::memory_order_relaxed);
+}
+
+static void AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_EVENT* eventRecord)
+{
+    auto* context = static_cast<ProbeContext*>(diskContext);
+    if (context == nullptr || eventRecord == nullptr) {
+        return;
+    }
+
+    if (eventRecord->Type == AkDiskEventAdoptRequest) {
+        context->adoptRequests.fetch_add(1, std::memory_order_relaxed);
+        if (context->disk == nullptr || context->reportStagingAdopted == nullptr) {
+            context->adoptAckFailures.fetch_add(1, std::memory_order_relaxed);
+            fprintf(stderr, "[Layer3] AdoptRequest target=%u ack=no-disk\n", eventRecord->TargetId);
+            return;
+        }
+
+        /* The probe keeps no staging, so the only correct answer to the driver's
+           AdoptRequest is AkReportStagingAdopted(disk, 0, 0, 0): the driver
+           sends YumeDiskCommandAdoptStagingAck and completes the eject SRB. */
+        AK_STATUS status = context->reportStagingAdopted(context->disk, 0, 0, 0);
+        if (status == AK_STATUS_SUCCESS) {
+            context->adoptAcks.fetch_add(1, std::memory_order_relaxed);
+            fprintf(stderr, "[Layer3] AdoptRequest target=%u ack=success\n", eventRecord->TargetId);
+        } else {
+            context->adoptAckFailures.fetch_add(1, std::memory_order_relaxed);
+            fprintf(
+                stderr,
+                "[Layer3] AdoptRequest target=%u ack=0x%08lX\n",
+                eventRecord->TargetId,
+                static_cast<unsigned long>(status));
+        }
+        return;
+    }
+
+    if (eventRecord->Type == AkDiskEventTargetRemoved) {
+        fprintf(stderr, "[Layer3] TargetRemoved target=%u\n", eventRecord->TargetId);
+    }
+}
+
+static AK_DISK_OPS BuildDiskOps()
+{
+    AK_DISK_OPS ops{};
+    ops.read_bytes = ProbeRead;
+    ops.acquire_write_slot_buffer = ProbeAcquireWriteSlotBuffer;
+    ops.release_write_slot_buffer = ProbeReleaseWriteSlotBuffer;
+    ops.stage_write = ProbeStageWrite;
+    ops.on_event = ProbeDiskEvent;
+    ops.read_source = ProbeReadSource;
+    ops.release_read_sources = ProbeReleaseReadSources;
+    ops.write_target = ProbeWriteTarget;
+    ops.release_write_targets = ProbeReleaseWriteTargets;
+    return ops;
+}
+
+static AK_DISK_OPS kDiskOps = BuildDiskOps();
 
 static DWORD WINAPI ResponseWorker(void* parameter)
 {
@@ -160,7 +395,8 @@ static bool LoadApi(HMODULE module,
                     AkCreateDiskFn* create,
                     AkRemoveDiskFn* remove,
                     AkQueryDiskStatsFn* query,
-                    AkWaitResponseFn* waitResponse)
+                    AkWaitResponseFn* waitResponse,
+                    AkReportStagingAdoptedFn* reportStagingAdopted)
 {
     *open = reinterpret_cast<AkOpenFn>(GetProcAddress(module, "AkOpen"));
     *close = reinterpret_cast<AkCloseFn>(GetProcAddress(module, "AkClose"));
@@ -168,7 +404,26 @@ static bool LoadApi(HMODULE module,
     *remove = reinterpret_cast<AkRemoveDiskFn>(GetProcAddress(module, "AkRemoveDisk"));
     *query = reinterpret_cast<AkQueryDiskStatsFn>(GetProcAddress(module, "AkQueryDiskStats"));
     *waitResponse = reinterpret_cast<AkWaitResponseFn>(GetProcAddress(module, "AkWaitResponse"));
-    return *open != nullptr && *close != nullptr && *create != nullptr && *remove != nullptr && *query != nullptr && *waitResponse != nullptr;
+    *reportStagingAdopted = reinterpret_cast<AkReportStagingAdoptedFn>(
+        GetProcAddress(module, "AkReportStagingAdopted"));
+    return *open != nullptr && *close != nullptr && *create != nullptr && *remove != nullptr &&
+        *query != nullptr && *waitResponse != nullptr && *reportStagingAdopted != nullptr;
+}
+
+static void ProbeLeaseCounts(ProbeContext* context, UINT64* readLeases, UINT64* writeLeases)
+{
+    std::lock_guard<std::mutex> guard(context->leaseLock);
+    UINT64 reads = 0;
+    UINT64 writes = 0;
+    for (const LeaseRange& lease : context->leases) {
+        if (lease.IsWrite) {
+            writes++;
+        } else {
+            reads++;
+        }
+    }
+    *readLeases = reads;
+    *writeLeases = writes;
 }
 
 int wmain(int argc, wchar_t** argv)
@@ -195,12 +450,23 @@ int wmain(int argc, wchar_t** argv)
     AkRemoveDiskFn akRemoveDisk = nullptr;
     AkQueryDiskStatsFn akQueryDiskStats = nullptr;
     AkWaitResponseFn akWaitResponse = nullptr;
-    if (!LoadApi(appKernel, &akOpen, &akClose, &akCreateDisk, &akRemoveDisk, &akQueryDiskStats, &akWaitResponse)) {
+    AkReportStagingAdoptedFn akReportStagingAdopted = nullptr;
+    if (!LoadApi(
+            appKernel,
+            &akOpen,
+            &akClose,
+            &akCreateDisk,
+            &akRemoveDisk,
+            &akQueryDiskStats,
+            &akWaitResponse,
+            &akReportStagingAdopted)) {
         fwprintf(stderr, L"AppKernel exports are incomplete: %lu\n", GetLastError());
         FreeLibrary(appKernel);
         return 3;
     }
-    fprintf(stderr, "exports open=%p close=%p create=%p wait=%p\n", (void*)akOpen, (void*)akClose, (void*)akCreateDisk, (void*)akWaitResponse);
+    fprintf(stderr, "exports open=%p close=%p create=%p wait=%p adopt=%p\n",
+            (void*)akOpen, (void*)akClose, (void*)akCreateDisk, (void*)akWaitResponse,
+            (void*)akReportStagingAdopted);
 
     ProbeRuntime runtime;
     runtime.stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -254,6 +520,9 @@ int wmain(int argc, wchar_t** argv)
         return 6;
     }
 
+    runtime.context.disk = runtime.disk;
+    runtime.context.reportStagingAdopted = akReportStagingAdopted;
+
     runtime.waitResponse = akWaitResponse;
     runtime.responseThread = CreateThread(nullptr, 0, ResponseWorker, &runtime, 0, nullptr);
     if (runtime.responseThread == nullptr) {
@@ -290,16 +559,31 @@ int wmain(int argc, wchar_t** argv)
                 static_cast<unsigned long long>(stats.FinalWriteCommitted),
                 static_cast<unsigned long long>(stats.FinalWriteRejected));
     }
+    UINT64 readLeases = 0;
+    UINT64 writeLeases = 0;
+    ProbeLeaseCounts(&runtime.context, &readLeases, &writeLeases);
     wprintf(L"callbacks read_calls=%llu read_bytes=%llu write_calls=%llu write_bytes=%llu callback_errors=%llu online=%llu committed=%llu rejected=%llu response_errors=%llu\n",
-            static_cast<unsigned long long>(runtime.context.readCalls),
-            static_cast<unsigned long long>(runtime.context.readBytes),
-            static_cast<unsigned long long>(runtime.context.writeCalls),
-            static_cast<unsigned long long>(runtime.context.writeBytes),
-            static_cast<unsigned long long>(runtime.context.callbackErrors),
+            static_cast<unsigned long long>(runtime.context.readCalls.load()),
+            static_cast<unsigned long long>(runtime.context.readBytes.load()),
+            static_cast<unsigned long long>(runtime.context.writeCalls.load()),
+            static_cast<unsigned long long>(runtime.context.writeBytes.load()),
+            static_cast<unsigned long long>(runtime.context.callbackErrors.load()),
             static_cast<unsigned long long>(runtime.onlineResponses.load()),
             static_cast<unsigned long long>(runtime.writeCommitted.load()),
             static_cast<unsigned long long>(runtime.writeRejected.load()),
             static_cast<unsigned long long>(runtime.responseErrors.load()));
+    wprintf(L"direct read_sources=%llu write_targets=%llu lease_conflicts=%llu read_releases=%llu write_releases=%llu read_leases_held=%llu write_leases_held=%llu\n",
+            static_cast<unsigned long long>(runtime.context.readSourceCalls.load()),
+            static_cast<unsigned long long>(runtime.context.writeTargetCalls.load()),
+            static_cast<unsigned long long>(runtime.context.leaseConflicts.load()),
+            static_cast<unsigned long long>(runtime.context.readLeaseReleases.load()),
+            static_cast<unsigned long long>(runtime.context.writeLeaseReleases.load()),
+            static_cast<unsigned long long>(readLeases),
+            static_cast<unsigned long long>(writeLeases));
+    wprintf(L"adopt requests=%llu acks=%llu failures=%llu\n",
+            static_cast<unsigned long long>(runtime.context.adoptRequests.load()),
+            static_cast<unsigned long long>(runtime.context.adoptAcks.load()),
+            static_cast<unsigned long long>(runtime.context.adoptAckFailures.load()));
 
     SetConsoleCtrlHandler(ConsoleHandler, FALSE);
     gRuntime = nullptr;
