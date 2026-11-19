@@ -302,22 +302,6 @@ AK_STATUS AkProtocolFlushWriteBatches(
     return status;
 }
 
-AK_STATUS AkProtocolPreparePostWriteSlot(
-    AK_PROTOCOL_MESSAGE_BUFFER* request,
-    UINT64 session_id,
-    UINT32 target_id,
-    UINT64 tx_id)
-{
-    return AkProtocolMessageReset(
-        request,
-        YumeDiskCommandPostWriteSlot,
-        0u,
-        session_id,
-        tx_id,
-        target_id,
-        0u);
-}
-
 AK_STATUS AkProtocolPreparePostEventSlot(
     AK_PROTOCOL_MESSAGE_BUFFER* request,
     UINT64 session_id,

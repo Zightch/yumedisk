@@ -516,48 +516,6 @@ ControlHandleWriteAckBatch(
 
 static
 NTSTATUS
-ControlHandlePostWriteSlot(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ WDFREQUEST Request,
-    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
-    _In_ size_t OutputBufferLength,
-    _In_ UINT64 SessionId
-)
-{
-    NTSTATUS status;
-    PUCHAR outputBuffer;
-    size_t outputSize;
-
-    if (InputMessage->Message->Header.PayloadLength != 0 ||
-        InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    outputBuffer = NULL;
-    outputSize = 0;
-    status = ControlGetOutputBuffer(
-        Request,
-        OutputBufferLength,
-        YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE,
-        &outputBuffer,
-        &outputSize);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    return ControlProxySubmitSlotAsync(
-        Context,
-        Request,
-        SessionId,
-        InputMessage->Message->Header.TxId,
-        InputMessage->Message->Header.TargetId,
-        YumeDiskSlotTypeWrite,
-        outputBuffer,
-        outputSize);
-}
-
-static
-NTSTATUS
 ControlValidateWriteBatchPayload(
     _In_ const CTRL_INPUT_MESSAGE* InputMessage,
     _In_ size_t OutputBufferLength
@@ -763,22 +721,6 @@ ControlEvtIoDeviceControl(
         status = ControlHandleWriteAckBatch(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
         ControlSessionRelease(sessionContext);
         if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
-        }
-        return;
-    }
-
-    if (command == YumeDiskCommandPostWriteSlot) {
-        sessionContext = NULL;
-        status = ControlSessionAcquireSlot(fileObject, &sessionContext, &sessionId);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
-            return;
-        }
-
-        status = ControlHandlePostWriteSlot(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
-        if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
-            ControlSessionReleaseSlot(sessionContext);
             WdfRequestComplete(Request, status);
         }
         return;

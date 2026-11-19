@@ -82,7 +82,6 @@ typedef struct _YUME_DISK_QUEUE_STATE {
     KSPIN_LOCK WriteQueueLock;
     LIST_ENTRY PostedReadBatches;
     LIST_ENTRY PendingReads;
-    LIST_ENTRY PostedWriteSlots;
     LIST_ENTRY PostedWriteBatches;
     LIST_ENTRY PendingWrites;
     /* Slots still waiting to be filled by PostedReadBatches. */
@@ -106,7 +105,6 @@ typedef struct _YUME_DISK_EVENT_SLOT_STATE {
     UINT64 SlotId;
     UINT64 KernelVa;
     UINT32 Capacity;
-    UINT32 Flags;
 } YUME_DISK_EVENT_SLOT_STATE, *PYUME_DISK_EVENT_SLOT_STATE;
 
 /* Queue depth advertised for each virtual LUN. */
@@ -117,7 +115,6 @@ typedef struct _YUME_DISK_EVENT_SLOT_STATE {
 #define YUMEDISK_MEDIA_MDL_CHUNK_BYTES (1024ull * 1024ull * 1024ull)
 
 typedef struct _YUME_DISK {
-    PUCHAR Buffer;
     UINT64 Size;
     KSPIN_LOCK BufferLock;
     YUME_DISK_QUEUE_STATE Queue;
@@ -136,23 +133,24 @@ typedef struct _YUME_DISK {
     /* Bytes actually locked, which is also the bound the direct path checks. */
     UINT64 MediaSize;
     EX_RUNDOWN_REF MediaRundown;
-    ULONG Generation;
     BOOLEAN Configured;
     BOOLEAN Present;
     BOOLEAN Removing;
+    /* 弹出（START STOP UNIT, LoEj=1）已经在等待排空和接管 ack：新写在这里
+       被拒绝，排空计数因此只会减少，弹出不会被持续到达的写拖住。 */
+    volatile LONG EjectPending;
     BOOLEAN ReadOnly;
     BOOLEAN PendingDataChangedUa;
-    /* 没有挂起的 event slot 时先把事件记在这里，应用下一次投递 slot 时立刻交付。
-       只保存最新一条：AdoptRequest 与 TargetRemoved 都是“最终状态”通知。 */
-    volatile LONG PendingEventKind;
-    LONG PendingEventStatus;
+    /* 没有挂起的 event slot 时按 EventKind 分别记录，应用下一次投递 slot 时
+       先交付 AdoptRequest 再交付 TargetRemoved，两者不会互相覆盖。 */
+    volatile LONG PendingAdoptRequest;
+    LONG PendingAdoptRequestStatus;
+    volatile LONG PendingTargetRemoved;
+    LONG PendingTargetRemovedStatus;
     /* START STOP UNIT(LoEj=1) 的接管等待：flush worker 排空在途写后交付
        AdoptRequest，应用回 AdoptStagingAck 时置 AdoptAckStatus 并 SetEvent。 */
     KEVENT AdoptAckEvent;
-    volatile LONG AdoptAckReceived;
     LONG AdoptAckStatus;
-    ULONG AdoptAckAdopted;
-    ULONG AdoptAckRemaining;
 } YUME_DISK, *PYUME_DISK;
 
 #define YUME_FLUSH_ALL_TARGETS 0xFFFFFFFFu
@@ -166,6 +164,9 @@ typedef struct _YUME_FLUSH_REQUEST {
     PVOID Srb;
     ULONG TargetId;
     ULONG TimeoutMs;
+    /* 入队时 NextEventId 的水位：只等这个编号之前的写被应用 ack，之后到达
+       的新写不会拖住本次 flush。 */
+    UINT64 WatermarkEventId;
     BOOLEAN Adopt;
 } YUME_FLUSH_REQUEST, *PYUME_FLUSH_REQUEST;
 

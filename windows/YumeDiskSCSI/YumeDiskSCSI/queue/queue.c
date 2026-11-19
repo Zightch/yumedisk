@@ -30,74 +30,6 @@ DiskRemoveReadBatchByIdLocked(
 }
 
 NTSTATUS
-DiskHandleSubmitSlotIoctl(
-    _In_ PVOID DeviceExtension,
-    _In_ const YUME_SLOT_OWNER* Owner,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
-{
-    PDEVICE_CONTEXT extension;
-    PYUMEDISK_SUBMIT_SLOT submitSlot;
-    YUMEDISK_SLOT_DESCRIPTOR* slotDescriptor;
-    PYUME_DISK disk;
-    PYUME_POSTED_SLOT postedSlot;
-    KIRQL oldIrql;
-    ULONG writePayloadBytes;
-
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    if (Message->Header.PayloadLength < sizeof(*submitSlot)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    submitSlot = (PYUMEDISK_SUBMIT_SLOT)Message->Payload;
-    slotDescriptor = &submitSlot->Slot;
-    if (slotDescriptor->SessionId != Message->Header.SessionId ||
-        slotDescriptor->TargetId != Message->Header.TargetId ||
-        slotDescriptor->KernelVa == 0 ||
-        slotDescriptor->TargetId >= extension->MaxTargets ||
-        !DiskIsUsableTargetId(slotDescriptor->TargetId)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    disk = &extension->Disk[slotDescriptor->TargetId];
-    if (!disk->Present || !disk->Configured) {
-        return STATUS_DEVICE_NOT_CONNECTED;
-    }
-
-    /* Read slots never travel singly: the batch command carries them together
-       with the acks of the previous batch, see read/batch.c. */
-    if (slotDescriptor->SlotType != YumeDiskSlotTypeWrite) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    writePayloadBytes = DiskComputeWritePayloadBytes(disk->SectorSize, slotDescriptor->Capacity);
-    if (writePayloadBytes == 0) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-
-    postedSlot = DiskAllocPostedSlot(Owner, slotDescriptor);
-    if (postedSlot == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    writePayloadBytes = DiskComputeWritePayloadBytes(disk->SectorSize, slotDescriptor->Capacity);
-    /* 槽可以有大有小：小槽省掉每笔投递的映射成本，大槽让大块写不被拆碎。
-       请求的拆分粒度取见过的最大槽，槽的选择在 DiskDrainWriteSlots 里按
-       「能装下这一片的最小槽」做。 */
-    KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
-    if (disk->Queue.WriteSlotPayloadBytes < writePayloadBytes) {
-        disk->Queue.WriteSlotPayloadBytes = writePayloadBytes;
-    }
-
-    InsertTailList(&disk->Queue.PostedWriteSlots, &postedSlot->Link);
-    disk->Queue.PostedWriteSlotCount++;
-    KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
-
-    DiskDrainWriteSlots(DeviceExtension, (UCHAR)slotDescriptor->TargetId);
-    return STATUS_PENDING;
-}
-
-NTSTATUS
 DiskHandleCancelSlotIoctl(
     _In_ PVOID DeviceExtension,
     _Inout_ PYUMEDISK_MESSAGE Message
@@ -106,7 +38,6 @@ DiskHandleCancelSlotIoctl(
     PDEVICE_CONTEXT extension;
     PYUMEDISK_CANCEL_SLOT cancelSlot;
     PYUME_DISK disk;
-    PYUME_POSTED_SLOT removedSlot;
     PYUME_READ_BATCH removedBatch;
     PYUME_WRITE_BATCH removedWriteBatch;
     BOOLEAN deferredWriteBatch;
@@ -125,7 +56,6 @@ DiskHandleCancelSlotIoctl(
     }
 
     disk = &extension->Disk[cancelSlot->TargetId];
-    removedSlot = NULL;
     removedBatch = NULL;
     removedWriteBatch = NULL;
     deferredWriteBatch = FALSE;
@@ -162,9 +92,8 @@ DiskHandleCancelSlotIoctl(
     }
 
     KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
-    /* 写槽现在以批的形式投递，批身份同样是提交时的 TxId。批在表里就按批取消，
-       表里没有再看旧式单槽，两条路径都保持可用。批里还有 payload 在写时只打
-       取消标记，由最后一个写完的排水调用收摊，不能在这里完成它。 */
+    /* 写槽只以批的形式投递，批身份是提交时的 TxId。批里还有 payload 在写时
+       只打取消标记，由最后一个写完的排水调用收摊，不能在这里完成它。 */
     removedWriteBatch = DiskFindWriteBatchByIdLocked(
         &disk->Queue.PostedWriteBatches,
         cancelSlot->SlotId);
@@ -177,14 +106,6 @@ DiskHandleCancelSlotIoctl(
             RemoveEntryList(&removedWriteBatch->Link);
             disk->Queue.PostedWriteSlotCount -=
                 (removedWriteBatch->SlotCount - removedWriteBatch->NextSlot);
-            DiskResetWriteSlotShapeLocked(&disk->Queue);
-        }
-    } else {
-        removedSlot = DiskRemovePostedSlotByIdLocked(
-            &disk->Queue.PostedWriteSlots,
-            cancelSlot->SlotId);
-        if (removedSlot != NULL) {
-            disk->Queue.PostedWriteSlotCount--;
             DiskResetWriteSlotShapeLocked(&disk->Queue);
         }
     }
@@ -207,12 +128,5 @@ DiskHandleCancelSlotIoctl(
         return STATUS_SUCCESS;
     }
 
-    if (removedSlot == NULL) {
-        return STATUS_NOT_FOUND;
-    }
-
-    DiskCompleteSlot(DeviceExtension, &removedSlot->Owner, STATUS_CANCELLED);
-    DiskFree(removedSlot);
-    DiskInitMessageStatus(Message, YumeDiskCommandCancelSlot, STATUS_SUCCESS, 0);
-    return STATUS_SUCCESS;
+    return STATUS_NOT_FOUND;
 }

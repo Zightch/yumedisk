@@ -2,14 +2,12 @@
 
 #include "..\..\core\protocol.h"
 
+/* 一批写槽里单个槽的地址和容量，供 DiskWriteWriteSlotPayload 写入头部和
+   payload 使用。槽本身归应用的输出缓冲所有，驱动不持有它的生命周期。 */
 typedef struct _YUME_POSTED_SLOT {
-    LIST_ENTRY Link;
-    YUME_SLOT_OWNER Owner;
-    UINT64 SlotId;
     UINT64 KernelVa;
     ULONG Capacity;
     ULONG TargetId;
-    ULONG SlotType;
 } YUME_POSTED_SLOT, *PYUME_POSTED_SLOT;
 
 VOID
@@ -21,18 +19,6 @@ ULONG
 DiskComputeWritePayloadBytes(
     _In_ ULONG SectorSize,
     _In_ ULONG SlotCapacity
-);
-
-PYUME_POSTED_SLOT
-DiskAllocPostedSlot(
-    _In_ const YUME_SLOT_OWNER* Owner,
-    _In_ const YUMEDISK_SLOT_DESCRIPTOR* Slot
-);
-
-PYUME_POSTED_SLOT
-DiskRemovePostedSlotByIdLocked(
-    _Inout_ PLIST_ENTRY SlotList,
-    _In_ UINT64 SlotId
 );
 
 VOID

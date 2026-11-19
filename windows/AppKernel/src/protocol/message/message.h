@@ -75,12 +75,6 @@ AK_STATUS AkProtocolFlushWriteBatches(
     UINT64 session_id,
     UINT32 target_id);
 
-AK_STATUS AkProtocolPreparePostWriteSlot(
-    AK_PROTOCOL_MESSAGE_BUFFER* request,
-    UINT64 session_id,
-    UINT32 target_id,
-    UINT64 tx_id);
-
 AK_STATUS AkProtocolPreparePostEventSlot(
     AK_PROTOCOL_MESSAGE_BUFFER* request,
     UINT64 session_id,

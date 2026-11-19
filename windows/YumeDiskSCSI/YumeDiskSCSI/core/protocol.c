@@ -3,7 +3,6 @@
 #include <ntddscsi.h>
 
 #include "../media/media.h"
-#include "memory.h"
 
 static
 PSRBEX_DATA_SCSI_CDB16
@@ -217,10 +216,6 @@ DiskResetDiskStorage(
     Disk->MediaMdls = NULL;
     Disk->MediaMdlCount = 0;
     Disk->MediaSize = 0;
-    if (Disk->Buffer != NULL) {
-        DiskFree(Disk->Buffer);
-        Disk->Buffer = NULL;
-    }
     KeReleaseSpinLock(&Disk->BufferLock, oldIrql);
 
     if (mediaBase != NULL) {
@@ -252,13 +247,14 @@ DiskDeactivateTarget(
         return FALSE;
     }
 
+    /* Removing 先置位：读写入口都检查它，这样在 Present 被清掉之前到达的
+       请求也会被拒绝，不会排进一个正在拆除的队列。 */
+    disk->Removing = TRUE;
     disk->Configured = FALSE;
     disk->Present = FALSE;
-    disk->Removing = TRUE;
     disk->ReadOnly = FALSE;
     disk->PendingDataChangedUa = FALSE;
     DiskResetDiskStorage(disk);
-    disk->Generation += 1u;
     return TRUE;
 }
 

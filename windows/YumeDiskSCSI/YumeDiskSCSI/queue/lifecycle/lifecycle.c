@@ -14,7 +14,6 @@ DiskResetQueueTargetState(
 {
     InitializeListHead(&Disk->Queue.PostedReadBatches);
     InitializeListHead(&Disk->Queue.PendingReads);
-    InitializeListHead(&Disk->Queue.PostedWriteSlots);
     InitializeListHead(&Disk->Queue.PostedWriteBatches);
     InitializeListHead(&Disk->Queue.PendingWrites);
     Disk->Queue.PostedReadSlotCount = 0;
@@ -31,13 +30,12 @@ DiskResetQueueTargetState(
     Disk->EventSlot.SlotId = 0ull;
     Disk->EventSlot.KernelVa = 0ull;
     Disk->EventSlot.Capacity = 0u;
-    Disk->EventSlot.Flags = 0u;
-    Disk->PendingEventKind = 0;
-    Disk->PendingEventStatus = 0;
-    Disk->AdoptAckReceived = 0;
+    Disk->EjectPending = 0;
+    Disk->PendingAdoptRequest = 0;
+    Disk->PendingAdoptRequestStatus = 0;
+    Disk->PendingTargetRemoved = 0;
+    Disk->PendingTargetRemovedStatus = 0;
     Disk->AdoptAckStatus = STATUS_PENDING;
-    Disk->AdoptAckAdopted = 0u;
-    Disk->AdoptAckRemaining = 0u;
 }
 
 static
@@ -55,7 +53,6 @@ DiskCompleteTargetPendingInternal(
     LIST_ENTRY readRequests;
     LIST_ENTRY readBatches;
     LIST_ENTRY writeRequests;
-    LIST_ENTRY writeSlots;
     LIST_ENTRY writeBatches;
     KIRQL oldIrql;
 
@@ -68,7 +65,6 @@ DiskCompleteTargetPendingInternal(
     InitializeListHead(&readRequests);
     InitializeListHead(&readBatches);
     InitializeListHead(&writeRequests);
-    InitializeListHead(&writeSlots);
     InitializeListHead(&writeBatches);
 
     KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
@@ -95,12 +91,6 @@ DiskCompleteTargetPendingInternal(
         writeRequests.Blink->Flink = &writeRequests;
         writeRequests.Flink->Blink = &writeRequests;
         InitializeListHead(&disk->Queue.PendingWrites);
-    }
-    if (!IsListEmpty(&disk->Queue.PostedWriteSlots)) {
-        writeSlots = disk->Queue.PostedWriteSlots;
-        writeSlots.Blink->Flink = &writeSlots;
-        writeSlots.Flink->Blink = &writeSlots;
-        InitializeListHead(&disk->Queue.PostedWriteSlots);
     }
     if (!IsListEmpty(&disk->Queue.PostedWriteBatches)) {
         writeBatches = disk->Queue.PostedWriteBatches;
@@ -146,15 +136,16 @@ DiskCompleteTargetPendingInternal(
         DiskCompleteWriteBatch(DeviceExtension, batch, batch->NextSlot, 0u, IoStatus);
     }
 
-    while (!IsListEmpty(&writeSlots)) {
-        PYUME_POSTED_SLOT slot;
-
-        slot = CONTAINING_RECORD(RemoveHeadList(&writeSlots), YUME_POSTED_SLOT, Link);
-        DiskCompleteSlot(DeviceExtension, &slot->Owner, IoStatus);
-        DiskFree(slot);
+    /* 有事件记录时走 latch：没有挂起的 slot 也不会丢，等应用下一次投递。 */
+    if (EventRecord != NULL) {
+        DiskDeliverEventOrLatch(
+            DeviceExtension,
+            TargetId,
+            EventRecord->EventKind,
+            EventRecord->Status);
+    } else {
+        DiskCompletePendingEventSlot(DeviceExtension, TargetId, EventSlotStatus, NULL);
     }
-
-    DiskCompletePendingEventSlot(DeviceExtension, TargetId, EventSlotStatus, EventRecord);
 }
 
 VOID
@@ -235,25 +226,6 @@ DiskCompleteAllPending(
     }
 }
 
-VOID
-DiskCompleteTargetPendingIo(
-    _In_ PVOID DeviceExtension,
-    _In_ ULONG TargetId,
-    _In_ NTSTATUS Status
-)
-{
-    DiskCompleteTargetPending(DeviceExtension, TargetId, Status);
-}
-
-VOID
-DiskCompleteAllPendingIo(
-    _In_ PVOID DeviceExtension,
-    _In_ NTSTATUS Status
-)
-{
-    DiskCompleteAllPending(DeviceExtension, Status);
-}
-
 /* Flush worker: SYNCHRONIZE CACHE / SRB_FUNCTION_FLUSH 要等该 target 已接收的
    写全部被应用 ack。HwStartIo 不能阻塞，所以请求排队，由常驻线程轮询
    PendingWriteCount 归零后完成 SRB。 */
@@ -265,40 +237,56 @@ DiskCompleteAllPendingIo(
 #define YUME_ADOPT_ACK_TIMEOUT_MS 3000u
 
 static
-ULONG
-DiskReadPendingWriteCount(
+BOOLEAN
+DiskTargetDrainedToWatermark(
     _In_ PDEVICE_CONTEXT Extension,
-    _In_ ULONG TargetId
+    _In_ ULONG TargetId,
+    _In_ UINT64 WatermarkEventId
 )
 {
     KIRQL oldIrql;
-    ULONG count;
+    PLIST_ENTRY entry;
+    BOOLEAN drained;
 
     if (TargetId >= Extension->MaxTargets) {
-        return 0;
+        return TRUE;
     }
 
+    /* 只等编号不大于水位的写：水位之后到达的写属于下一次 flush，不能把它
+       算进本次排空，否则持续写入会让 SYNCHRONIZE CACHE 永远等下去。 */
+    drained = TRUE;
     KeAcquireSpinLock(&Extension->Disk[TargetId].Queue.WriteQueueLock, &oldIrql);
-    count = Extension->Disk[TargetId].Queue.PendingWriteCount;
+    for (entry = Extension->Disk[TargetId].Queue.PendingWrites.Flink;
+         entry != &Extension->Disk[TargetId].Queue.PendingWrites;
+         entry = entry->Flink) {
+        PYUME_WRITE_REQUEST request;
+
+        request = CONTAINING_RECORD(entry, YUME_WRITE_REQUEST, Link);
+        if (request->EventId <= WatermarkEventId) {
+            drained = FALSE;
+            break;
+        }
+    }
     KeReleaseSpinLock(&Extension->Disk[TargetId].Queue.WriteQueueLock, oldIrql);
-    return count;
+    return drained;
 }
 
 static
 BOOLEAN
 DiskFlushTargetDrained(
     _In_ PDEVICE_CONTEXT Extension,
-    _In_ ULONG TargetId
+    _In_ ULONG TargetId,
+    _In_ UINT64 WatermarkEventId
 )
 {
     ULONG index;
 
     if (TargetId != YUME_FLUSH_ALL_TARGETS) {
-        return DiskReadPendingWriteCount(Extension, TargetId) == 0;
+        return DiskTargetDrainedToWatermark(Extension, TargetId, WatermarkEventId);
     }
 
     for (index = 0; index < Extension->MaxTargets; ++index) {
-        if (DiskReadPendingWriteCount(Extension, index) != 0) {
+        if (!DiskTargetDrainedToWatermark(Extension, index, WatermarkEventId)) {
             return FALSE;
         }
     }
@@ -311,6 +299,7 @@ BOOLEAN
 DiskWaitFlushDrained(
     _In_ PDEVICE_CONTEXT Extension,
     _In_ ULONG TargetId,
+    _In_ UINT64 WatermarkEventId,
     _In_ ULONG TimeoutMs
 )
 {
@@ -319,7 +308,7 @@ DiskWaitFlushDrained(
 
     interval.QuadPart = -(LONGLONG)YUME_FLUSH_POLL_MS * 10000;
     waitedMs = 0;
-    while (!DiskFlushTargetDrained(Extension, TargetId)) {
+    while (!DiskFlushTargetDrained(Extension, TargetId, WatermarkEventId)) {
         if (InterlockedCompareExchange(&Extension->FlushStop, 1, 1) == 1) {
             return FALSE;
         }
@@ -353,7 +342,6 @@ DiskWaitAdoptAck(
 
     disk = &Extension->Disk[TargetId];
     KeClearEvent(&disk->AdoptAckEvent);
-    InterlockedExchange(&disk->AdoptAckReceived, 0);
     disk->AdoptAckStatus = STATUS_PENDING;
 
     DiskDeliverEventOrLatch(
@@ -390,6 +378,12 @@ DiskCompleteFlushRequest(
     if (srb != NULL) {
         srb->SrbStatus = Success ? SRB_STATUS_SUCCESS : SRB_STATUS_ERROR;
         StorPortNotification(RequestComplete, Extension, srb);
+    }
+
+    /* 弹出等待结束（成功或失败）后重新接受写：失败时设备保留，成功时系统
+       随后移除 unit，由移除路径继续拒绝。 */
+    if (Request->Adopt && Request->TargetId < Extension->MaxTargets) {
+        InterlockedExchange(&Extension->Disk[Request->TargetId].EjectPending, 0);
     }
 }
 
@@ -455,7 +449,11 @@ DiskFlushThread(
             BOOLEAN drained;
 
             request = CONTAINING_RECORD(RemoveHeadList(&local), YUME_FLUSH_REQUEST, Link);
-            drained = DiskWaitFlushDrained(extension, request->TargetId, request->TimeoutMs);
+            drained = DiskWaitFlushDrained(
+                extension,
+                request->TargetId,
+                request->WatermarkEventId,
+                request->TimeoutMs);
             if (drained && request->Adopt) {
                 drained = DiskWaitAdoptAck(extension, request->TargetId);
             }
@@ -543,7 +541,8 @@ DiskQueueAdoptEjectSrb(
     KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
-    if (extension->FlushThreadHandle == NULL) {
+    if (extension->FlushThreadHandle == NULL ||
+        TargetId >= extension->MaxTargets) {
         return FALSE;
     }
 
@@ -556,6 +555,13 @@ DiskQueueAdoptEjectSrb(
     request->TargetId = TargetId;
     request->TimeoutMs = YUME_ADOPT_DRAIN_TIMEOUT_MS;
     request->Adopt = TRUE;
+    /* 在写队列锁内置位并取水位：已入队的写 EventId 都不大于水位，之后
+       到达的写在 DiskQueueWriteSrb 的同一把锁下看到 EjectPending 而被拒绝。 */
+    KeAcquireSpinLock(&extension->Disk[TargetId].Queue.WriteQueueLock, &oldIrql);
+    InterlockedExchange(&extension->Disk[TargetId].EjectPending, 1);
+    request->WatermarkEventId =
+        (UINT64)InterlockedCompareExchange64(&extension->NextEventId, 0, 0);
+    KeReleaseSpinLock(&extension->Disk[TargetId].Queue.WriteQueueLock, oldIrql);
 
     KeAcquireSpinLock(&extension->FlushLock, &oldIrql);
     InsertTailList(&extension->FlushList, &request->Link);
@@ -588,6 +594,16 @@ DiskQueueFlushSrb(
     request->Srb = Srb;
     request->TargetId = TargetId;
     request->TimeoutMs = YUME_FLUSH_TIMEOUT_MS;
+    if (TargetId != YUME_FLUSH_ALL_TARGETS && TargetId < extension->MaxTargets) {
+        /* 单 target flush：在写队列锁下取水位，已入队的写都落在水位之前。 */
+        KeAcquireSpinLock(&extension->Disk[TargetId].Queue.WriteQueueLock, &oldIrql);
+        request->WatermarkEventId =
+            (UINT64)InterlockedCompareExchange64(&extension->NextEventId, 0, 0);
+        KeReleaseSpinLock(&extension->Disk[TargetId].Queue.WriteQueueLock, oldIrql);
+    } else {
+        request->WatermarkEventId =
+            (UINT64)InterlockedCompareExchange64(&extension->NextEventId, 0, 0);
+    }
 
     KeAcquireSpinLock(&extension->FlushLock, &oldIrql);
     InsertTailList(&extension->FlushList, &request->Link);

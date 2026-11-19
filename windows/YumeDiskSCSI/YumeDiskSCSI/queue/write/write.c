@@ -176,49 +176,6 @@ DiskCompleteWriteRequest(
     DiskFree(Request);
 }
 
-/* 挑一个装得下这一片的最小已投槽：4K 写用 64K 槽，大块写才碰 1M 槽，每次投递
-   要映射的页数因此跟着实际写大小走。调用者持有 WriteQueueLock，命中时槽已摘链。 */
-static
-PYUME_POSTED_SLOT
-DiskFindSmallestPostedWriteSlotLocked(
-    _In_ PLIST_ENTRY SlotList,
-    _In_ ULONG FragmentBytes
-)
-{
-    PLIST_ENTRY entry;
-    PYUME_POSTED_SLOT best;
-    ULONG bestCapacity;
-    ULONG requiredCapacity;
-
-    if (FragmentBytes > MAXULONG - (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE) {
-        return NULL;
-    }
-
-    requiredCapacity = (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + FragmentBytes;
-    best = NULL;
-    bestCapacity = 0;
-
-    for (entry = SlotList->Flink; entry != SlotList; entry = entry->Flink) {
-        PYUME_POSTED_SLOT candidate;
-
-        candidate = CONTAINING_RECORD(entry, YUME_POSTED_SLOT, Link);
-        if (candidate->Capacity < requiredCapacity) {
-            continue;
-        }
-
-        if (best == NULL || candidate->Capacity < bestCapacity) {
-            best = candidate;
-            bestCapacity = candidate->Capacity;
-        }
-    }
-
-    if (best != NULL) {
-        RemoveEntryList(&best->Link);
-    }
-
-    return best;
-}
-
 /* 挑一个装得下这一片的、容量最小的已投批，并在锁内占下一个槽（NextSlot++
    与 InFlight++）。同容量时优先填已经动过的批（NextSlot 最大者），填满了才
    换下一个：并发低于总槽数时，写集中到少数几个批里，这些批能靠「填满」自然
@@ -333,7 +290,6 @@ DiskDrainWriteSlots(
         KIRQL oldIrql;
         PYUME_DISK_QUEUE_STATE queue;
         PYUME_WRITE_REQUEST request;
-        PYUME_POSTED_SLOT slot;
         PYUME_WRITE_BATCH batch;
         YUME_POSTED_SLOT batchSlot;
         ULONG seq;
@@ -342,7 +298,6 @@ DiskDrainWriteSlots(
         ULONG slotIndex;
 
         queue = &disk->Queue;
-        slot = NULL;
         batch = NULL;
         pendingAfter = 0;
 
@@ -359,59 +314,48 @@ DiskDrainWriteSlots(
             fragmentBytes = request->PayloadBytes;
         }
 
-        /* 批优先：一个批的槽共用一次投递和一次完成，每笔写的固定成本因此按
-           批摊薄。批留在投递表里直到收摊，并发到达的写才会落进同一批；占位
-           用 InFlight 记账，payload 落地之前任何路径都不能完成它。 */
+        /* 一个批的槽共用一次投递和一次完成，每笔写的固定成本因此按批摊薄。
+           批留在投递表里直到收摊，并发到达的写才会落进同一批；占位用
+           InFlight 记账，payload 落地之前任何路径都不能完成它。 */
         batch = DiskReservePostedWriteBatchLocked(
             &queue->PostedWriteBatches,
             fragmentBytes,
             &slotIndex);
-        if (batch != NULL) {
-            queue->PostedWriteSlotCount--;
-            seq = request->NextIssueSeq++;
-            if (batch->NextSlot >= batch->SlotCount) {
-                batch->PendingAtFull = queue->PendingWriteCount;
-            }
-
-            RtlZeroMemory(&batchSlot, sizeof(batchSlot));
-            batchSlot.KernelVa = batch->ResultVa +
-                YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
-                ((UINT64)slotIndex * (UINT64)batch->SlotCapacity);
-            batchSlot.Capacity = batch->SlotCapacity;
-            batchSlot.TargetId = TargetId;
-            batchSlot.SlotType = YumeDiskSlotTypeWrite;
-            batchSlot.SlotId = batch->BatchId;
-        } else {
-            slot = DiskFindSmallestPostedWriteSlotLocked(&queue->PostedWriteSlots, fragmentBytes);
-            if (slot == NULL) {
-                /* 没有装得下这一片的槽或批：留着请求，等下一次投递再发。 */
-                KeReleaseSpinLock(&queue->WriteQueueLock, oldIrql);
-                break;
-            }
-
-            queue->PostedWriteSlotCount--;
-            seq = request->NextIssueSeq++;
+        if (batch == NULL) {
+            /* 没有装得下这一片的批：留着请求，等下一次投递再发。 */
+            KeReleaseSpinLock(&queue->WriteQueueLock, oldIrql);
+            break;
         }
+
+        queue->PostedWriteSlotCount--;
+        seq = request->NextIssueSeq++;
+        if (batch->NextSlot >= batch->SlotCount) {
+            batch->PendingAtFull = queue->PendingWriteCount;
+        }
+
+        RtlZeroMemory(&batchSlot, sizeof(batchSlot));
+        batchSlot.KernelVa = batch->ResultVa +
+            YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
+            ((UINT64)slotIndex * (UINT64)batch->SlotCapacity);
+        batchSlot.Capacity = batch->SlotCapacity;
+        batchSlot.TargetId = TargetId;
         KeReleaseSpinLock(&queue->WriteQueueLock, oldIrql);
 
-        if (batch != NULL) {
-            BOOLEAN written;
+        {
             BOOLEAN complete;
             ULONG filledAfter;
             NTSTATUS completeStatus;
 
-            written = NT_SUCCESS(DiskWriteWriteSlotPayload(
-                request->Srb->DataBuffer,
-                request->EventId,
-                request->BaseLba,
-                request->TotalBytes,
-                request->PayloadBytes,
-                request->TotalSeq,
-                seq,
-                disk->SectorSize,
-                &batchSlot));
-            if (written) {
-            } else {
+            if (!NT_SUCCESS(DiskWriteWriteSlotPayload(
+                    request->Srb->DataBuffer,
+                    request->EventId,
+                    request->BaseLba,
+                    request->TotalBytes,
+                    request->PayloadBytes,
+                    request->TotalSeq,
+                    seq,
+                    disk->SectorSize,
+                    &batchSlot))) {
                 /* 槽容量由选择函数保证，写失败等于协议被破坏：把该槽的头部
                    清零，应用按头校验会跳过它，批里其余槽照常交付。 */
                 RtlZeroMemory(
@@ -452,26 +396,7 @@ DiskDrainWriteSlots(
                     pendingAfter,
                     completeStatus);
             }
-
-            continue;
         }
-
-        if (NT_SUCCESS(DiskWriteWriteSlotPayload(
-                request->Srb->DataBuffer,
-                request->EventId,
-                request->BaseLba,
-                request->TotalBytes,
-                request->PayloadBytes,
-                request->TotalSeq,
-                seq,
-                disk->SectorSize,
-                slot))) {
-            DiskCompleteSlot(DeviceExtension, &slot->Owner, STATUS_SUCCESS);
-        } else {
-            DiskCompleteSlot(DeviceExtension, &slot->Owner, STATUS_BUFFER_TOO_SMALL);
-        }
-
-        DiskFree(slot);
     }
 }
 
@@ -680,7 +605,10 @@ DiskQueueWriteSrb(
     }
 
     disk = &extension->Disk[TargetId];
-    if (!disk->Present || !disk->Configured) {
+    /* Removing / EjectPending 在 Present 改变之前或弹出排空开始时就会置位，
+       读写入口统一在这里拒绝，请求不会排进正在拆除或等待接管的队列。 */
+    if (disk->Removing || disk->EjectPending ||
+        !disk->Present || !disk->Configured) {
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
@@ -696,6 +624,14 @@ DiskQueueWriteSrb(
     }
 
     KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
+    /* 弹出等待在写队列锁内置位：这里在同一把锁下复查，已通过入口检查但还
+       没入队的写不会落进一次已经开始的排空。 */
+    if (disk->Removing || disk->EjectPending ||
+        !disk->Present || !disk->Configured) {
+        KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
+        DiskFree(request);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
     InsertTailList(&disk->Queue.PendingWrites, &request->Link);
     disk->Queue.PendingWriteCount++;
     KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);

@@ -91,9 +91,6 @@ DiskHandleAdoptStagingAck(
     ack = (PYUMEDISK_ADOPT_STAGING_ACK)Message->Payload;
     disk = &Extension->Disk[targetId];
     disk->AdoptAckStatus = ack->Status;
-    disk->AdoptAckAdopted = ack->AdoptedCount;
-    disk->AdoptAckRemaining = ack->RemainingCount;
-    InterlockedExchange(&disk->AdoptAckReceived, 1);
     KeSetEvent(&disk->AdoptAckEvent, IO_NO_INCREMENT, FALSE);
 
     DiskInitMessageStatus(Message, YumeDiskCommandAdoptStagingAck, STATUS_SUCCESS, 0);
@@ -190,10 +187,9 @@ DiskHandleCreateDisk(
        page-aligned size of the mapped view. */
     disk->MediaSize = (mediaBase != NULL) ? diskSize : 0;
     KeReleaseSpinLock(&disk->BufferLock, oldIrql);
+    disk->Removing = FALSE;
     disk->Configured = TRUE;
     disk->Present = TRUE;
-    disk->Removing = FALSE;
-    disk->Generation++;
     disk->PendingDataChangedUa = FALSE;
 
     DiskInitMessageStatus(Message, YumeDiskCommandCreateDisk, STATUS_SUCCESS, 0);
@@ -433,9 +429,6 @@ DiskSubmitControlCommand(
     }
 
     switch (Message->Header.Command) {
-    case YumeDiskCommandSubmitSlot:
-        status = DiskHandleSubmitSlotIoctl(extension, &owner, Message);
-        break;
     case YumeDiskCommandSubmitEventSlot:
         status = DiskHandleSubmitEventSlotIoctl(extension, &owner, Message);
         break;
@@ -552,15 +545,6 @@ DiskHandleIoControlSrb(
         break;
     case YumeDiskCommandRemoveAllDisks:
         status = DiskHandleRemoveAllDisks(DeviceExtension, extension, message);
-        break;
-    case YumeDiskCommandSubmitSlot:
-        Srb->SrbStatus = SRB_STATUS_PENDING;
-        DiskInitSlotOwnerFromSrb(&slotOwner, Srb, message->Header.Command);
-        status = DiskHandleSubmitSlotIoctl(DeviceExtension, &slotOwner, message);
-        if (status == STATUS_PENDING) {
-            return TRUE;
-        }
-        DiskInitMessageStatus(message, message->Header.Command, status, 0);
         break;
     case YumeDiskCommandSubmitEventSlot:
         Srb->SrbStatus = SRB_STATUS_PENDING;

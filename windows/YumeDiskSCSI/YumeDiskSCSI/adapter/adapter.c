@@ -1,7 +1,6 @@
 ﻿#include "adapter.h"
 #include <ntddstor.h>
 
-#include "..\queue\event\event.h"
 #include "..\queue\lifecycle\lifecycle.h"
 
 #pragma warning(disable: 4100)
@@ -80,9 +79,15 @@ DiskFillQueryCapabilities(
         return;
     }
 
-    /* 产品固定能力：Removable 让 PnP 把 removal policy 抬到有序移除，
-       SafeRemovalRequired 随之为 True，任务栏出现“安全删除硬件”入口。
-       不打开 INQUIRY.RemovableMedia，避免软盘语义。 */
+    /* Removable 让 PnP 把 removal policy 抬到有序移除，SafeRemovalRequired
+       随之为 True，任务栏出现“安全删除硬件”入口。INQUIRY 里
+       RemovableMedia=TRUE 是让 classpnp 把系统弹出请求翻译成
+       START STOP UNIT(LoEj=1)。这里不声明 EjectSupported：声明后系统对
+       “安全删除”走 eject 介质语义（IRP_MN_EJECT），卷上还有打开的文件也
+       照常弹出，拿不到“磁盘正在使用中”的拒绝；不声明时走 query-remove +
+       remove，由系统判定占用并返回 veto。系统侧“弹出介质”命令
+       （IOCTL_STORAGE_EJECT_MEDIA）不依赖该位，驱动仍能收到 START STOP
+       UNIT(LoEj=1)。 */
     if (DataTransferLength >= sizeof(STOR_DEVICE_CAPABILITIES_EX)) {
         PSTOR_DEVICE_CAPABILITIES_EX capabilitiesEx;
 
@@ -212,16 +217,17 @@ DiskHandlePnpRequest(
     case StorSurpriseRemoval:
     case StorStopDevice:
     {
-        /* 系统把该 unit 移除了（任务栏“安全删除硬件”/PnP remove）：完成应用
-           投递的事件槽，让应用把盘转回未挂载。 */
+        /* 系统把该 unit 移除了（任务栏“安全删除硬件”/PnP remove）：在同一个
+           结算入口里完成在途 I/O，并交付/暂存 TargetRemoved 事件，让应用把
+           盘转回未挂载。 */
         YUMEDISK_DISK_EVENT eventRecord;
 
         RtlZeroMemory(&eventRecord, sizeof(eventRecord));
         eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
-        DiskCompletePendingEventSlot(
+        DiskCompleteTargetPendingWithEvent(
             DeviceExtension,
             targetId,
-            STATUS_SUCCESS,
+            STATUS_DEVICE_DOES_NOT_EXIST,
             &eventRecord);
         break;
     }
@@ -273,8 +279,8 @@ DiskUnitControl(
     case ScsiUnitSurpriseRemoval:
     {
         /* 系统把该 LUN 从总线上移除（任务栏“安全删除硬件”、设备管理器
-           卸载等）时 StorPort 走 HwUnitControl 通知，不走 PnP SRB。这里
-           完成应用投递的事件槽，应用据此把盘转回未挂载并释放 target。 */
+           卸载等）时 StorPort 走 HwUnitControl 通知，不走 PnP SRB。和 PnP
+           移除一样走唯一的结算入口：完成在途 I/O 并交付/暂存 TargetRemoved。 */
         PSTOR_ADDRESS address;
         PSTOR_ADDR_BTL8 btl8;
         YUMEDISK_DISK_EVENT eventRecord;
@@ -296,10 +302,10 @@ DiskUnitControl(
 
         RtlZeroMemory(&eventRecord, sizeof(eventRecord));
         eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
-        DiskCompletePendingEventSlot(
+        DiskCompleteTargetPendingWithEvent(
             DeviceExtension,
             btl8->Target,
-            STATUS_SUCCESS,
+            STATUS_DEVICE_DOES_NOT_EXIST,
             &eventRecord);
         return ScsiUnitControlSuccess;
     }

@@ -2,18 +2,6 @@
 
 #include "..\..\core\defs.h"
 
-NTSTATUS
-ControlProxySubmitSlotAsync(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ WDFREQUEST Request,
-    _In_ UINT64 SessionId,
-    _In_ UINT64 SlotId,
-    _In_ UINT32 TargetId,
-    _In_ UINT32 SlotType,
-    _In_ PUCHAR DirectBuffer,
-    _In_ size_t DirectBufferSize
-);
-
 /* One read worker round trip: Batch is the request body as the app built it
    ([YUMEDISK_READ_BATCH][acks]) with KernelVa/Capacity still zero; the proxy
    fills those in from the direct output buffer before the message is sent. A

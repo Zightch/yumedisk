@@ -47,50 +47,6 @@ DiskComputeWritePayloadBytes(
     return payloadBytes;
 }
 
-PYUME_POSTED_SLOT
-DiskAllocPostedSlot(
-    _In_ const YUME_SLOT_OWNER* Owner,
-    _In_ const YUMEDISK_SLOT_DESCRIPTOR* Slot
-)
-{
-    PYUME_POSTED_SLOT postedSlot;
-
-    postedSlot = (PYUME_POSTED_SLOT)DiskAlloc(sizeof(*postedSlot));
-    if (postedSlot == NULL) {
-        return NULL;
-    }
-
-    RtlZeroMemory(postedSlot, sizeof(*postedSlot));
-    postedSlot->Owner = *Owner;
-    postedSlot->SlotId = Slot->SlotId;
-    postedSlot->KernelVa = Slot->KernelVa;
-    postedSlot->Capacity = Slot->Capacity;
-    postedSlot->TargetId = Slot->TargetId;
-    postedSlot->SlotType = Slot->SlotType;
-    return postedSlot;
-}
-
-PYUME_POSTED_SLOT
-DiskRemovePostedSlotByIdLocked(
-    _Inout_ PLIST_ENTRY SlotList,
-    _In_ UINT64 SlotId
-)
-{
-    PLIST_ENTRY entry;
-
-    for (entry = SlotList->Flink; entry != SlotList; entry = entry->Flink) {
-        PYUME_POSTED_SLOT slot;
-
-        slot = CONTAINING_RECORD(entry, YUME_POSTED_SLOT, Link);
-        if (slot->SlotId == SlotId) {
-            RemoveEntryList(&slot->Link);
-            return slot;
-        }
-    }
-
-    return NULL;
-}
-
 VOID
 DiskWriteReadSlotEvent(
     _Out_ PYUMEDISK_READ_SLOT_EVENT EventRecord,

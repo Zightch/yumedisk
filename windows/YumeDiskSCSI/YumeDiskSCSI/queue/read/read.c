@@ -567,7 +567,9 @@ DiskQueueReadSrb(
     }
 
     disk = &extension->Disk[TargetId];
-    if (!disk->Present || !disk->Configured) {
+    /* Removing 在 Present 改变之前置位，读入口也在这里统一拒绝，避免请求
+       排进正在拆除的队列。 */
+    if (disk->Removing || !disk->Present || !disk->Configured) {
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
@@ -644,6 +646,17 @@ DiskQueueReadSrb(
     parent->OutstandingFragmentCount = (LONG)fragmentCount;
 
     KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
+    /* Removing 可能在入口检查之后置位；在队列锁下复查，避免请求落进一次
+       已经开始的拆除而永远等不到结算。 */
+    if (disk->Removing || !disk->Present || !disk->Configured) {
+        KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
+        while (!IsListEmpty(&stagedRequests)) {
+            request = CONTAINING_RECORD(RemoveHeadList(&stagedRequests), YUME_READ_REQUEST, Link);
+            DiskFreeReadRequest(request);
+        }
+        DiskFreeReadParentRequest(parent);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
     while (!IsListEmpty(&stagedRequests)) {
         request = CONTAINING_RECORD(RemoveHeadList(&stagedRequests), YUME_READ_REQUEST, Link);
         InsertTailList(&disk->Queue.PendingReads, &request->Link);

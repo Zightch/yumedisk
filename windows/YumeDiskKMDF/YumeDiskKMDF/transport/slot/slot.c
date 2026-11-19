@@ -186,8 +186,8 @@ ControlTryReservePendingEventSlot(
 /* Slot commands share one pool of async requests, and a pooled request is only
    handed out again while its message buffer can still carry the message, so
    every object in the pool is sized by the largest slot message instead of by
-   the command that happened to create it: a write slot carries its descriptor,
-   a read batch carries the largest request body of them all. */
+   the command that happened to create it: a read batch carries the largest
+   request body of them all. */
 static
 ULONG
 ControlSlotMessageBufferSizeMax(
@@ -196,11 +196,7 @@ ControlSlotMessageBufferSizeMax(
 {
     ULONG payloadSize;
 
-    payloadSize = (ULONG)YUMEDISK_SUBMIT_SLOT_SIZE();
-    if ((ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_SIZE() > payloadSize) {
-        payloadSize = (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_SIZE();
-    }
-
+    payloadSize = (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_SIZE();
     if ((ULONG)YUMEDISK_READ_BATCH_SIZE(YUMEDISK_READ_BATCH_MAX_ACKS) > payloadSize) {
         payloadSize = (ULONG)YUMEDISK_READ_BATCH_SIZE(YUMEDISK_READ_BATCH_MAX_ACKS);
     }
@@ -210,79 +206,6 @@ ControlSlotMessageBufferSizeMax(
     }
 
     return (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + payloadSize);
-}
-
-NTSTATUS
-ControlProxySubmitSlotAsync(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ WDFREQUEST Request,
-    _In_ UINT64 SessionId,
-    _In_ UINT64 SlotId,
-    _In_ UINT32 TargetId,
-    _In_ UINT32 SlotType,
-    _In_ PUCHAR DirectBuffer,
-    _In_ size_t DirectBufferSize
-)
-{
-    NTSTATUS status;
-    PCTRL_ASYNC_SLOT_REQUEST asyncRequest;
-    ULONG payloadSize;
-    ULONG bufferSize;
-    PYUMEDISK_MESSAGE message;
-    PYUMEDISK_SUBMIT_SLOT submitSlot;
-
-    if (Context == NULL ||
-        Context->MiniportHandle == NULL ||
-        Context->ControlSubmitRoutine == 0ull ||
-        Request == NULL ||
-        DirectBuffer == NULL ||
-        DirectBufferSize > MAXULONG ||
-        SlotId == 0 ||
-        (SlotType != YumeDiskSlotTypeRead && SlotType != YumeDiskSlotTypeWrite)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    payloadSize = (ULONG)YUMEDISK_SUBMIT_SLOT_SIZE();
-    bufferSize = YUMEDISK_MESSAGE_BASE_SIZE + payloadSize;
-
-    /* The pool object is sized by the pool's largest slot message, not by this
-       command's message. */
-    status = ControlTransportRuntimeAcquireSlotRequest(
-        Context,
-        ControlSlotMessageBufferSizeMax(),
-        &asyncRequest);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    asyncRequest->SessionContext = Context;
-    asyncRequest->Request = Request;
-    asyncRequest->Command = YumeDiskCommandSubmitSlot;
-    asyncRequest->SlotId = SlotId;
-    asyncRequest->TargetId = TargetId;
-    asyncRequest->SlotType = SlotType;
-    asyncRequest->DirectBuffer = DirectBuffer;
-    asyncRequest->DirectBufferSize = DirectBufferSize;
-
-    RtlZeroMemory(asyncRequest->MessageBuffer, bufferSize);
-
-    message = (PYUMEDISK_MESSAGE)asyncRequest->MessageBuffer;
-    message->Header.Size = bufferSize;
-    message->Header.Command = YumeDiskCommandSubmitSlot;
-    message->Header.SessionId = SessionId;
-    message->Header.TargetId = TargetId;
-    message->Header.PayloadLength = payloadSize;
-
-    submitSlot = (PYUMEDISK_SUBMIT_SLOT)message->Payload;
-    submitSlot->Slot.SessionId = SessionId;
-    submitSlot->Slot.SlotId = SlotId;
-    submitSlot->Slot.SlotType = SlotType;
-    submitSlot->Slot.TargetId = TargetId;
-    submitSlot->Slot.KernelVa = (UINT64)(ULONG_PTR)DirectBuffer;
-    submitSlot->Slot.Capacity = (UINT32)DirectBufferSize;
-    submitSlot->Slot.Flags = YumeDiskSlotFlagNone;
-
-    return ControlSubmitSlotMessage(asyncRequest);
 }
 
 /* The app builds the batch body ([YUMEDISK_READ_BATCH][acks]) in its own input

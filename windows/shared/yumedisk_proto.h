@@ -39,9 +39,7 @@ typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandRemoveAllDisks = 5,
     YumeDiskCommandHeartbeat = 6,
     YumeDiskCommandNotifyDataChanged = 7,
-    YumeDiskCommandPostWriteSlot = 21,
     YumeDiskCommandWriteAckBatch = 23,
-    YumeDiskCommandSubmitSlot = 24,
     YumeDiskCommandCancelSlot = 25,
     YumeDiskCommandPostEventSlot = 27,
     YumeDiskCommandSubmitEventSlot = 28,
@@ -112,23 +110,6 @@ typedef struct _YUMEDISK_REMOVE_DISK {
     ULONG TargetId;
     ULONG Flags;
 } YUMEDISK_REMOVE_DISK, *PYUMEDISK_REMOVE_DISK;
-
-typedef struct _YUMEDISK_SLOT_DESCRIPTOR {
-    UINT64 SessionId;
-    UINT64 SlotId;
-    UINT32 SlotType;
-    UINT32 TargetId;
-    UINT64 KernelVa;
-    UINT32 Capacity;
-    UINT32 Flags;
-} YUMEDISK_SLOT_DESCRIPTOR, *PYUMEDISK_SLOT_DESCRIPTOR;
-
-typedef struct _YUMEDISK_SUBMIT_SLOT {
-    YUMEDISK_SLOT_DESCRIPTOR Slot;
-} YUMEDISK_SUBMIT_SLOT, *PYUMEDISK_SUBMIT_SLOT;
-
-#define YUMEDISK_SUBMIT_SLOT_BASE_SIZE sizeof(YUMEDISK_SUBMIT_SLOT)
-#define YUMEDISK_SUBMIT_SLOT_SIZE() YUMEDISK_SUBMIT_SLOT_BASE_SIZE
 
 typedef struct _YUMEDISK_EVENT_SLOT_DESCRIPTOR {
     UINT64 SessionId;

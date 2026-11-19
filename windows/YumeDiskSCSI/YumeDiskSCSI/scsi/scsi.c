@@ -175,34 +175,48 @@ DiskFillIllegalRequestSense(
 }
 
 /* MODE SELECT 参数表里是否请求打开写缓存（caching page 的 WCE 位）。
-   设备把 WCE 锁死为 0，不接受用户打开。 */
+   设备把 WCE 锁死为 0，不接受用户打开。HeaderLength 区分 6 字节与 10 字节
+   参数头：MODE SELECT(6) 的块描述符长度在 byte3，MODE SELECT(10) 在 byte6-7。 */
 static
 BOOLEAN
 DiskModeSelectRequestsWriteCache(
     _In_opt_ PUCHAR DataBuffer,
-    _In_ ULONG Length
+    _In_ ULONG Length,
+    _In_ ULONG HeaderLength
 )
 {
+    ULONG blockDescriptorLength;
     ULONG offset;
     ULONG pageLength;
     ULONG pageEnd;
 
-    if (DataBuffer == NULL || Length < 4) {
+    if (DataBuffer == NULL || Length < HeaderLength || HeaderLength < 4u) {
         return FALSE;
     }
 
-    /* MODE SELECT(6) 的 4 字节参数头：块描述符长度在 byte3。 */
-    offset = 4u + DataBuffer[3];
+    if (HeaderLength == 8u) {
+        blockDescriptorLength = ((ULONG)DataBuffer[6] << 8) | DataBuffer[7];
+    } else {
+        blockDescriptorLength = DataBuffer[3];
+    }
+
+    if (blockDescriptorLength > Length - HeaderLength) {
+        return FALSE;
+    }
+
+    offset = HeaderLength + blockDescriptorLength;
     while (offset + 2u <= Length) {
+        pageLength = DataBuffer[offset + 1u];
         if ((DataBuffer[offset] & 0x3Fu) == 0x08u) {
-            pageLength = DataBuffer[offset + 1u];
             pageEnd = min(Length, offset + 2u + pageLength);
             if (offset + 2u < pageEnd) {
                 return (DataBuffer[offset + 2u] & 0x04u) != 0u;
             }
             return FALSE;
         }
-        pageLength = DataBuffer[offset + 1u];
+        if (pageLength == 0u) {
+            break;
+        }
         offset += 2u + pageLength;
     }
 
@@ -721,7 +735,10 @@ DiskHandleScsiCdb(
         break;
     case SCSIOP_MODE_SELECT:
     case SCSIOP_MODE_SELECT10:
-        if (DiskModeSelectRequestsWriteCache(DataBuffer, transferLength)) {
+        if (DiskModeSelectRequestsWriteCache(
+                DataBuffer,
+                transferLength,
+                (Cdb->CDB6GENERIC.OperationCode == SCSIOP_MODE_SELECT10) ? 8u : 4u)) {
             *SrbStatus = SRB_STATUS_ERROR;
             *ScsiStatus = SCSISTAT_CHECK_CONDITION;
             *DataTransferLength = 0;
