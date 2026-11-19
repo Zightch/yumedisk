@@ -19,8 +19,9 @@
 4. **staging 接管**：系统弹出时，把该 target 中“已 ack 但还没 commit 进 media”的
    staging 记录整体 move 进 media 的独立缓冲；接管成功后驱动才完成弹出命令，
    接管失败则弹出失败，宁可拒绝也不丢数据。
-5. **同步中**：网络盘专属状态。系统弹出后 media 停泊在 runtime 上继续提交；脏块与
-   独立缓冲都归零后自动回未挂载；主按钮变“停止”，期间禁止挂载/编辑/删除/cache 开关。
+5. **同步中**：网络盘专属状态。系统弹出后 media 停泊在 runtime 上继续提交；
+   `cache_busy()` 与独立缓冲计数**都**为假才算排空，自动回未挂载；主按钮变“停止”，
+   期间禁止挂载/编辑/删除/cache 开关。
 6. **停止**：丢弃 cache 与独立缓冲，回未挂载；会话与连接不动。
 7. **退出与删除**：同步中退出弹确认框；同步中删除直接拒绝，先停止。
 8. **不做**：改协议语义、staging→runtime 迁移、取消/中止机制、轮询、为“弹出必须成功”
@@ -36,7 +37,7 @@
 | 更好的性能 | 无占用时系统弹出成功，记录 flush 耗时；有占用时拒绝 |
 | staging 接管 | cache 阻塞时系统弹出：staging 全部进独立缓冲，设备移除后应用进“同步中” |
 | 接管失败 | 3 s 内接管不成：弹出失败，设备保留，staging 不丢 |
-| 同步结束 | 独立缓冲与 cache 归零后自动回未挂载；重挂载哈希一致 |
+| 同步结束 | `cache_busy() == false` 且 `adopted_count() == 0` 后自动回未挂载；重挂载哈希一致 |
 | 断网 | 同步中断网只暂停、状态不变；恢复后继续 |
 | 停止 | 立即回未挂载，会话在线，可重挂载 |
 | 冷拔 | 确认后立即停 target，不等远端 |
@@ -82,7 +83,9 @@
      默认实现按顺序 `write_locked`（文件/内存盘，本地毫秒级）；
    - `NetworkMedia` 覆盖：入 `AdoptedQueue`（`Mutex<VecDeque>` + `Condvar` + stop），
      由每个网络盘一个常驻 worker 逐条 `write_locked`；失败放回队首，等会话恢复重试；
-   - `cache_busy()` 改为 `cache 脏 || adopted 非空`；
+   - **双轨保留**：`cache_busy()` 仍然只表示 cache 自己的脏块；独立缓冲另给
+     `Media::adopted_count()`（默认 0）。两者不合并，"同步中"由 runtime 判定为
+     `cache_busy() || adopted_count() > 0`，都为假才算排空；
    - 结构改为 `Arc<NetworkMediaInner>` + `Weak` 给 worker；`Media` 实现转发。
 5. **驱动侧弹出时序**
    - `START STOP UNIT`(LoEj) 不再立即完成：先完成事件槽，再把 SRB 排进 flush worker；
@@ -91,9 +94,11 @@
    - `HwUnitControl` / unit PnP 移除没有可拒绝的返回：尽力接管，失败记诊断后继续移除。
 6. **应用侧接入**
    - `apply_target_removed`：收到事件后先 `adopt`，再 `remove_managed_disk_with_media`，
-     然后按 `cache_busy()` 决定停泊/未挂载；接管失败按现行为收尾并记诊断；
+     然后按 `cache_busy() || adopted_count() > 0` 决定停泊/未挂载；接管失败按现行为
+     收尾并记诊断；
    - 发送 `AdoptStagingAck` 给驱动；
-   - 同步中/停止/退出/互斥逻辑保持现状，只让 `cache_busy()` 覆盖独立缓冲。
+   - 同步中/停止/退出/互斥逻辑保持现状；“同步中”判定改为
+     `cache_busy() || adopted_count() > 0`，停止/冷拔同时清 cache 与独立缓冲。
 7. **文档与归档**
    - 结果写 `docs/progress/`；`docs/protocols/driver-app/io-lifecycle.md` 同步
      “弹出 = 系统 flush 边界 + 接管边界”。
@@ -112,16 +117,19 @@
   停止/冷拔/退出清空队列并停 worker（退出有界，一个 `ensure_currently_usable` 周期）。
 - **本地盘**：默认 `adopt_pending` 直接 `write_locked`（文件 fsync/内存拷贝，毫秒级），
   失败则拒绝弹出。
-- **Direct 网络盘**：同样入队，worker 直连远端慢慢写；`cache_busy()` 覆盖队列，
-  所以 Direct 盘也能进“同步中”。
-- **不新增状态**：对用户只区分“已挂载 / 同步中 / 未挂载”；诊断里可以分项显示
+- **Direct 网络盘**：同样入队，worker 直连远端慢慢写；“同步中”判定包含
+  `adopted_count()`，所以 Direct 盘也能进“同步中”。
+- **双轨判定**：cache 的忙状态与独立缓冲的计数各自独立，由 runtime/ watcher 组合出
+  “同步中”（`cache_busy() || adopted_count() > 0`）；media 内部不提供合并后的“忙”。
+- **不新增状态**：对用户只区分“已挂载 / 同步中 / 未挂载”；诊断里分项显示
   cache 脏块数与独立缓冲条数。
 
 ## 5. 测试工作
 
 - 单元测试：
   - adopt 顺序与去重、move 后 staging 为空；
-  - `AdoptedQueue` 排干后 `cache_busy=false`；停止清队列并停 worker；
+  - `AdoptedQueue` 排干后 `adopted_count() == 0`（`cache_busy()` 不受影响）；
+    停止清队列并停 worker；
   - 失败重试不丢条目、重试计数增长；
   - 本地 media 的默认 `adopt_pending` 成功/失败路径；
   - `apply_target_removed`：接管成功 → 同步中；接管失败 → 按现行为并记诊断。
@@ -141,8 +149,9 @@
 
 - **1. 极简核心**：接管只新增一条命令和 media 的一个队列，不新增线程模型（每盘一个
   worker，随 media 生命周期），不改协议语义。
-- **2. 激进更新**：`cache_busy()` 直接合并独立缓冲，不留两套“忙”判定；不需要的
-  abort/取消实验已删除，不再回补。
+- **2. 激进更新**：不保留“事件后抢锁接管”的旧路径（接管只有命令路径一个入口）；
+  abort/取消实验已删除，不再回补。**但 cache 忙与独立缓冲计数必须保持双轨**：
+  两者来源不同，只在“同步中”判定处组合，不在 media 内部合并成一个忙状态。
 - **3. 单一来源**：未提交数据只由 media 持有（cache + adopted）；驱动只认
   `AdoptStagingAck`；UI 只读状态。
 - **4. 边界检查**：接管有 3 s 上限；失败即拒绝弹出；`AdoptStagingAck` 必须匹配
