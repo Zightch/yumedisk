@@ -4,6 +4,7 @@
 #include "../backend/io/io.h"
 #include "../backend/status.h"
 #include "../fs/formatter.h"
+#include "../fs/ntfs/ntfs.h"
 #include "../partition/partition.h"
 #include "../util.h"
 
@@ -76,12 +77,20 @@ static void fill_volume_info(const mkfs_layout* layout, mkfs_volume_info* volume
     volume->start_lba = layout->partition_first_lba;
 }
 
+static mkfs_status validate_ntfs_image_size(const mkfs_options* options, uint64_t image_size_bytes) {
+    if ((options->fs_kind == MKFS_FS_NTFS) && (image_size_bytes < NTFS_MIN_IMAGE_SIZE_BYTES)) {
+        return MKFS_STATUS_LAYOUT_ERROR;
+    }
+    return MKFS_STATUS_OK;
+}
+
 static mkfs_status open_backend_file(
     img_io* host_io,
     const mkfs_options* options,
     img_file* backend_file) {
     img_file_open_options open_options;
     img_format_kind open_format;
+    uint64_t create_disk_size_bytes = 0U;
 
     if ((host_io == NULL) || (options == NULL) || (backend_file == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
@@ -95,10 +104,13 @@ static mkfs_status open_backend_file(
     open_options.format = open_format;
     open_options.open_flags = IMG_OPEN_FLAG_SAFE_REPAIR;
     if (options->has_new_size) {
+        if (!mkfs_compute_new_size_bytes(options->new_size_mib, &create_disk_size_bytes)) {
+            return MKFS_STATUS_INVALID_ARGUMENT;
+        }
         open_options.open_flags |= IMG_OPEN_FLAG_CREATE_IF_EMPTY;
-        open_options.create_disk_size_bytes = options->new_size_mib * 1024ULL * 1024ULL;
+        open_options.create_disk_size_bytes = create_disk_size_bytes;
     }
-    return img_file_open(host_io, &open_options, backend_file, NULL);
+    return img_file_open(host_io, &open_options, backend_file);
 }
 
 static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout) {
@@ -114,7 +126,9 @@ static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout
 
     memset(layout, 0, sizeof(*layout));
     if (options->has_new_size) {
-        size_bytes = options->new_size_mib * 1024ULL * 1024ULL;
+        if (!mkfs_compute_new_size_bytes(options->new_size_mib, &size_bytes)) {
+            return MKFS_STATUS_INVALID_ARGUMENT;
+        }
         return mkfs_partition_build_layout(options, size_bytes, layout);
     }
 
@@ -130,7 +144,10 @@ static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout
         return status;
     }
 
-    status = mkfs_partition_build_layout(options, backend_file.size_bytes, layout);
+    status = validate_ntfs_image_size(options, backend_file.size_bytes);
+    if (status == MKFS_STATUS_OK) {
+        status = mkfs_partition_build_layout(options, backend_file.size_bytes, layout);
+    }
     img_file_close(&backend_file);
     img_io_close(&host_io);
     return status;
@@ -163,6 +180,13 @@ static mkfs_status run_mkfs(const mkfs_options* options, mkfs_layout* layout) {
 
     status = open_backend_file(&host_io, options, &backend_file);
     if (status != MKFS_STATUS_OK) {
+        img_io_close(&host_io);
+        return status;
+    }
+
+    status = validate_ntfs_image_size(options, backend_file.size_bytes);
+    if (status != MKFS_STATUS_OK) {
+        img_file_close(&backend_file);
         img_io_close(&host_io);
         return status;
     }

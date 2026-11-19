@@ -10,7 +10,6 @@
 #include <stdint.h>
 
 typedef struct img_file_open_options img_file_open_options;
-typedef struct img_file_open_result img_file_open_result;
 typedef enum img_open_flags {
     IMG_OPEN_FLAG_NONE = 0,
     IMG_OPEN_FLAG_CREATE_IF_EMPTY = 1u << 0,
@@ -25,11 +24,6 @@ struct img_file_open_options {
     size_t format_options_size;
 };
 
-struct img_file_open_result {
-    img_format_kind resolved_format;
-    uint32_t applied_safe_repairs;
-};
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -37,8 +31,7 @@ extern "C" {
 IMG_API img_status img_file_open(
     img_io* host_io,
     const img_file_open_options* options,
-    img_file* out_file,
-    img_file_open_result* out_result);
+    img_file* out_file);
 
 #ifdef __cplusplus
 }

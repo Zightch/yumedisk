@@ -23,6 +23,134 @@ static void write_ascii_utf16le(uint8_t* dst, const char* text) {
     }
 }
 
+const char* ntfs_metadata_name_for_record(uint32_t record_number) {
+    switch (record_number) {
+    case 0U:
+        return "$MFT";
+    case 1U:
+        return "$MFTMirr";
+    case 2U:
+        return "$LogFile";
+    case 3U:
+        return "$Volume";
+    case 4U:
+        return "$AttrDef";
+    case 5U:
+        return ".";
+    case 6U:
+        return "$Bitmap";
+    case 7U:
+        return "$Boot";
+    case 8U:
+        return "$BadClus";
+    case 9U:
+        return "$Secure";
+    case 10U:
+        return "$UpCase";
+    case 11U:
+        return "$Extend";
+    case 17U:
+        return "$ObjId";
+    case 18U:
+        return "$Reparse";
+    case 19U:
+        return "$Quota";
+    default:
+        return NULL;
+    }
+}
+
+uint16_t ntfs_sequence_number_for_record(uint32_t record_number) {
+    return (record_number == 0U) ? 1U : (uint16_t)record_number;
+}
+
+uint64_t ntfs_file_reference_for_record(uint32_t record_number) {
+    return ntfs_make_file_reference(record_number, ntfs_sequence_number_for_record(record_number));
+}
+
+int ntfs_is_extend_child_record(uint32_t record_number) {
+    return (record_number >= 17U) && (record_number <= 19U);
+}
+
+int ntfs_is_reserved_gap_record(uint32_t record_number) {
+    return record_number == 16U;
+}
+
+int ntfs_is_allocated_mft_record(uint32_t record_number) {
+    return (record_number < 16U) || ntfs_is_extend_child_record(record_number);
+}
+
+int ntfs_is_view_index_record(uint32_t record_number) {
+    return (record_number == 9U) || ntfs_is_extend_child_record(record_number);
+}
+
+uint32_t ntfs_standard_information_flags_for_record(uint32_t record_number) {
+    uint32_t metadata_flags = NTFS_FILE_ATTRIBUTE_HIDDEN | NTFS_FILE_ATTRIBUTE_SYSTEM;
+
+    if ((record_number == 5U) || (record_number == 11U)) {
+        return metadata_flags | NTFS_FILE_ATTRIBUTE_DIRECTORY;
+    }
+    if (record_number == 9U) {
+        return metadata_flags | NTFS_FILE_ATTRIBUTE_VIEW_INDEX;
+    }
+    if (ntfs_is_extend_child_record(record_number)) {
+        return metadata_flags | NTFS_FILE_ATTRIBUTE_ARCHIVE | NTFS_FILE_ATTRIBUTE_VIEW_INDEX;
+    }
+    return metadata_flags;
+}
+
+uint32_t ntfs_file_name_flags_for_record(uint32_t record_number) {
+    uint32_t metadata_flags = NTFS_FILE_ATTRIBUTE_HIDDEN | NTFS_FILE_ATTRIBUTE_SYSTEM;
+
+    if ((record_number == 5U) || (record_number == 11U)) {
+        return metadata_flags | NTFS_FILE_NAME_FLAG_DIRECTORY;
+    }
+    if (record_number == 9U) {
+        return metadata_flags | NTFS_FILE_ATTRIBUTE_VIEW_INDEX;
+    }
+    if (ntfs_is_extend_child_record(record_number)) {
+        return metadata_flags | NTFS_FILE_ATTRIBUTE_ARCHIVE | NTFS_FILE_ATTRIBUTE_VIEW_INDEX;
+    }
+    return metadata_flags;
+}
+
+mkfs_status ntfs_build_file_name_payload(
+    uint64_t parent_reference,
+    uint64_t timestamp_filetime,
+    uint64_t allocated_size,
+    uint64_t data_size,
+    uint32_t file_attributes,
+    const char* name,
+    uint8_t* payload,
+    size_t payload_capacity,
+    size_t* payload_size) {
+    uint8_t name_length = ascii_length(name);
+    size_t required_size = 66U + ((size_t)name_length * 2U);
+
+    if ((name == NULL) || (payload == NULL) || (payload_size == NULL)) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+    if (payload_capacity < required_size) {
+        return MKFS_STATUS_LAYOUT_ERROR;
+    }
+
+    memset(payload, 0, payload_capacity);
+    mkfs_store_le64(payload + 0U, parent_reference);
+    mkfs_store_le64(payload + 8U, timestamp_filetime);
+    mkfs_store_le64(payload + 16U, timestamp_filetime);
+    mkfs_store_le64(payload + 24U, timestamp_filetime);
+    mkfs_store_le64(payload + 32U, timestamp_filetime);
+    mkfs_store_le64(payload + 40U, allocated_size);
+    mkfs_store_le64(payload + 48U, data_size);
+    mkfs_store_le32(payload + 56U, file_attributes);
+    mkfs_store_le32(payload + 60U, 0U);
+    payload[64] = name_length;
+    payload[65] = 3U;
+    write_ascii_utf16le(payload + 66U, name);
+    *payload_size = required_size;
+    return MKFS_STATUS_OK;
+}
+
 static mkfs_status ensure_capacity(const ntfs_record_builder* builder, uint32_t bytes_needed) {
     if ((builder == NULL) || (builder->bytes == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
@@ -263,27 +391,29 @@ mkfs_status ntfs_record_add_file_name(
     uint32_t file_attributes,
     const char* name) {
     uint8_t payload[576];
-    uint8_t name_length = ascii_length(name);
-    uint32_t payload_size = 66U + ((uint32_t)name_length * 2U);
+    size_t payload_size = 0U;
+    mkfs_status status;
 
-    if ((builder == NULL) || (name == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+    status = ntfs_build_file_name_payload(
+        parent_reference,
+        timestamp_filetime,
+        allocated_size,
+        data_size,
+        file_attributes,
+        name,
+        payload,
+        sizeof(payload),
+        &payload_size);
+    if (status != MKFS_STATUS_OK) {
+        return status;
     }
-
-    memset(payload, 0, sizeof(payload));
-    mkfs_store_le64(payload + 0U, parent_reference);
-    mkfs_store_le64(payload + 8U, timestamp_filetime);
-    mkfs_store_le64(payload + 16U, timestamp_filetime);
-    mkfs_store_le64(payload + 24U, timestamp_filetime);
-    mkfs_store_le64(payload + 32U, timestamp_filetime);
-    mkfs_store_le64(payload + 40U, allocated_size);
-    mkfs_store_le64(payload + 48U, data_size);
-    mkfs_store_le32(payload + 56U, file_attributes);
-    mkfs_store_le32(payload + 60U, 0U);
-    payload[64] = name_length;
-    payload[65] = 3U;
-    write_ascii_utf16le(payload + 66U, name);
-    return ntfs_record_add_resident(builder, NTFS_ATTR_FILE_NAME, NULL, 0U, payload, payload_size);
+    return ntfs_record_add_resident(
+        builder,
+        NTFS_ATTR_FILE_NAME,
+        NULL,
+        0U,
+        payload,
+        (uint32_t)payload_size);
 }
 
 mkfs_status ntfs_record_add_volume_name(ntfs_record_builder* builder, const char* name) {

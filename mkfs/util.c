@@ -48,6 +48,17 @@ int mkfs_is_power_of_two_u32(uint32_t value) {
     return (value != 0U) && ((value & (value - 1U)) == 0U);
 }
 
+int mkfs_compute_new_size_bytes(uint64_t new_size_mib, uint64_t* size_bytes) {
+    if (size_bytes == NULL) {
+        return 0;
+    }
+    if (new_size_mib > (UINT64_MAX / (1024ULL * 1024ULL))) {
+        return 0;
+    }
+    *size_bytes = new_size_mib * 1024ULL * 1024ULL;
+    return 1;
+}
+
 void mkfs_store_le16(uint8_t* dst, uint16_t value) {
     dst[0] = (uint8_t)(value & 0xFFU);
     dst[1] = (uint8_t)((value >> 8) & 0xFFU);

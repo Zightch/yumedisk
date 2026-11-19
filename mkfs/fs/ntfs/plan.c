@@ -68,18 +68,6 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_volume_info*
     if ((options == NULL) || (volume == NULL) || (plan == NULL)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
-    if ((options->sector_size != 512U) && (options->sector_size != 4096U)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
-    }
-    if (!mkfs_is_power_of_two_u32(options->sector_size)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
-    }
-    if (volume->size_bytes < NTFS_MIN_VOLUME_SIZE_BYTES) {
-        return MKFS_STATUS_LAYOUT_ERROR;
-    }
-    if ((4096U % options->sector_size) != 0U) {
-        return MKFS_STATUS_LAYOUT_ERROR;
-    }
 
     memset(plan, 0, sizeof(*plan));
     plan->sector_size = options->sector_size;

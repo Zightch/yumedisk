@@ -11,9 +11,9 @@ const (
 	CodecZstdHigh byte = 3
 	// CodecChunkedFlate 是分块 raw deflate。
 	CodecChunkedFlate byte = 4
-	// CodecDeltaU32Zstd1 是 u32 差分后再 zstd-1，只在版本 2 使用。
+	// CodecDeltaU32Zstd1 是 u32 差分后再 zstd-1，只在版本 2/3 使用。
 	CodecDeltaU32Zstd1 byte = 5
-	// CodecShuffle16Zstd1 是 16 位字节平面重排后再 zstd-1，只在版本 2 使用。
+	// CodecShuffle16Zstd1 是 16 位字节平面重排后再 zstd-1，只在版本 2/3 使用。
 	CodecShuffle16Zstd1 byte = 6
 	// CodecSolidByte 表示所有字节相同，body 只有一个字节。
 	CodecSolidByte byte = 255

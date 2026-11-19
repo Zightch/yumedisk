@@ -200,7 +200,7 @@ func TestBandwidthEstimatorStale(t *testing.T) {
 		t.Fatal("accepted sample should clear staleness")
 	}
 	for i := 0; i < 4; i++ {
-		estimator.Observe(64, 1000) // rejected: below 8 KiB
+		estimator.Observe(64, 1000) // rejected: below 4 KiB
 	}
 	if estimator.Stale(4) {
 		t.Fatal("four rejected frames should not exceed the threshold")

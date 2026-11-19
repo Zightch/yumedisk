@@ -10,6 +10,12 @@ add_library(
     ntfs/plan.c
     ntfs/record.c
     ntfs/tables.c
+    ntfs/bitmap.c
+    ntfs/boot.c
+    ntfs/extents.c
+    ntfs/index.c
+    ntfs/logfile.c
+    ntfs/mft.c
 )
 
 target_include_directories(

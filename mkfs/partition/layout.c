@@ -39,7 +39,6 @@ static mkfs_status build_gpt_layout(const mkfs_options* options, uint64_t file_s
     }
 
     memset(layout, 0, sizeof(*layout));
-    layout->total_bytes = file_size_bytes;
     layout->total_sectors = total_sectors;
     layout->first_usable_lba = first_usable_lba;
     layout->last_usable_lba = last_usable_lba;
@@ -77,7 +76,6 @@ static mkfs_status build_mbr_layout(const mkfs_options* options, uint64_t file_s
     }
 
     memset(layout, 0, sizeof(*layout));
-    layout->total_bytes = file_size_bytes;
     layout->total_sectors = total_sectors;
     layout->first_usable_lba = 1U;
     layout->last_usable_lba = total_sectors - 1U;

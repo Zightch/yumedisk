@@ -53,7 +53,6 @@ typedef struct mkfs_volume_info {
 } mkfs_volume_info;
 
 typedef struct mkfs_layout {
-    uint64_t total_bytes;
     uint64_t total_sectors;
     uint64_t first_usable_lba;
     uint64_t last_usable_lba;

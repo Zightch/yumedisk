@@ -186,7 +186,7 @@ img_status imgfmt_test_open_with_create_size(
     }
     if (status != IMG_STATUS_INVALID_ARGUMENT) {
         open_options.format = format_kind;
-        status = img_file_open(&session->host_io, &open_options, &session->image_file, NULL);
+        status = img_file_open(&session->host_io, &open_options, &session->image_file);
     }
     if (status != IMG_STATUS_OK) {
         img_io_close(&session->host_io);

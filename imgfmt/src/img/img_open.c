@@ -2,14 +2,11 @@
 
 #include <imgfmt/imgfmt_vdi.h>
 
-#include "raw/imgfmt_raw_open.h"
-#include "vdi/imgfmt_vdi_open.h"
+#include "../raw/imgfmt_raw_open.h"
+#include "../vdi/imgfmt_vdi_open.h"
+#include "../vdi/imgfmt_vdi_probe.h"
 
 #include <string.h>
-
-#define IMGFMT_VDI_PRE_HEADER_SIZE 72U
-#define IMGFMT_VDI_SIGNATURE_OFFSET 64U
-#define IMGFMT_VDI_SIGNATURE 0xBEDA107FU
 
 static int img_file_open_has_flag(uint32_t open_flags, uint32_t flag) {
     return (open_flags & flag) != 0U;
@@ -21,35 +18,19 @@ static int img_file_open_supports_format(img_format_kind format) {
            (format == IMG_FORMAT_VDI);
 }
 
-static uint32_t img_file_open_read_le32(const unsigned char* data) {
-    return ((uint32_t)data[0]) |
-           ((uint32_t)data[1] << 8U) |
-           ((uint32_t)data[2] << 16U) |
-           ((uint32_t)data[3] << 24U);
-}
-
 static img_status img_file_open_detect_format(img_io* host_io, img_format_kind* resolved_format) {
-    static const char vdi_pre_header_prefix[] = "<<< Oracle VirtualBox Disk Image >>>\n";
-    unsigned char pre_header[IMGFMT_VDI_PRE_HEADER_SIZE];
+    int is_vdi = 0;
     img_status status;
 
     if ((host_io == NULL) || (resolved_format == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
 
-    if (host_io->size_bytes >= IMGFMT_VDI_PRE_HEADER_SIZE) {
-        status = img_io_read_at(host_io, 0U, pre_header, sizeof(pre_header));
-        if (status != IMG_STATUS_OK) {
-            return status;
-        }
-        if ((memcmp(pre_header, vdi_pre_header_prefix, sizeof(vdi_pre_header_prefix) - 1U) == 0) &&
-            (img_file_open_read_le32(pre_header + IMGFMT_VDI_SIGNATURE_OFFSET) == IMGFMT_VDI_SIGNATURE)) {
-            *resolved_format = IMG_FORMAT_VDI;
-            return IMG_STATUS_OK;
-        }
+    status = imgfmt_vdi_probe(host_io, &is_vdi);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
-
-    *resolved_format = IMG_FORMAT_RAW;
+    *resolved_format = is_vdi ? IMG_FORMAT_VDI : IMG_FORMAT_RAW;
     return IMG_STATUS_OK;
 }
 
@@ -121,10 +102,8 @@ static img_status img_file_open_build_vdi_options(
 static img_status img_file_open_vdi(
     img_io* host_io,
     const img_file_open_options* options,
-    img_file* out_file,
-    uint32_t* applied_safe_repairs) {
+    img_file* out_file) {
     imgfmt_vdi_file_options vdi_options;
-    imgfmt_vdi_repair_result repair_result;
     img_status status;
 
     if ((host_io == NULL) || (options == NULL) || (out_file == NULL)) {
@@ -142,14 +121,10 @@ static img_status img_file_open_vdi(
     }
 
     if (img_file_open_has_flag(options->open_flags, IMG_OPEN_FLAG_SAFE_REPAIR)) {
-        memset(&repair_result, 0, sizeof(repair_result));
-        status = imgfmt_vdi_file_check_and_repair(out_file, IMGFMT_VDI_REPAIR_ALL_SAFE, &repair_result);
+        status = imgfmt_vdi_file_check_and_repair(out_file, IMGFMT_VDI_REPAIR_ALL_SAFE, NULL);
         if (status != IMG_STATUS_OK) {
             img_file_close(out_file);
             return status;
-        }
-        if (applied_safe_repairs != NULL) {
-            *applied_safe_repairs = repair_result.applied_flags;
         }
     }
 
@@ -159,11 +134,9 @@ static img_status img_file_open_vdi(
 img_status img_file_open(
     img_io* host_io,
     const img_file_open_options* options,
-    img_file* out_file,
-    img_file_open_result* out_result) {
+    img_file* out_file) {
     img_file_open_options default_options;
     img_format_kind resolved_format;
-    uint32_t applied_safe_repairs = 0U;
     img_status status;
 
     if ((host_io == NULL) || (out_file == NULL)) {
@@ -178,9 +151,6 @@ img_status img_file_open(
     }
 
     memset(out_file, 0, sizeof(*out_file));
-    if (out_result != NULL) {
-        memset(out_result, 0, sizeof(*out_result));
-    }
 
     if (options == NULL) {
         memset(&default_options, 0, sizeof(default_options));
@@ -212,7 +182,7 @@ img_status img_file_open(
             status = img_file_open_raw(host_io, options, out_file);
             break;
         case IMG_FORMAT_VDI:
-            status = img_file_open_vdi(host_io, options, out_file, &applied_safe_repairs);
+            status = img_file_open_vdi(host_io, options, out_file);
             break;
         case IMG_FORMAT_AUTO:
         case IMG_FORMAT_VMDK:
@@ -228,9 +198,5 @@ img_status img_file_open(
         return status;
     }
 
-    if (out_result != NULL) {
-        out_result->resolved_format = resolved_format;
-        out_result->applied_safe_repairs = applied_safe_repairs;
-    }
     return IMG_STATUS_OK;
 }

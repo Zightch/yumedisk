@@ -2,8 +2,8 @@ package compact
 
 import "fmt"
 
-// 变换只改变字节排列，不改压缩码和 wire format。实验阶段只在 bench、
-// 测量工具和向量里使用；是否进入版本 2 由回放决定。
+// 变换只改变字节排列，不改压缩码和 wire format。版本 2/3 的静态表策略
+// 会在特征档为 table-* 或 audio-* 时先试对应变换。
 
 // DeltaU32 对 little-endian u32 序列做一阶差分：第一个字原样保留，
 // 之后每个字减去前一个字（按 32 位回绕）。长度必须是 4 的倍数。

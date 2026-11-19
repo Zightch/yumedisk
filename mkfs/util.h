@@ -15,6 +15,7 @@ typedef struct mkfs_guid {
 uint64_t mkfs_align_up_u64(uint64_t value, uint64_t alignment);
 uint64_t mkfs_align_down_u64(uint64_t value, uint64_t alignment);
 int mkfs_is_power_of_two_u32(uint32_t value);
+int mkfs_compute_new_size_bytes(uint64_t new_size_mib, uint64_t* size_bytes);
 
 void mkfs_store_le16(uint8_t* dst, uint16_t value);
 void mkfs_store_le32(uint8_t* dst, uint32_t value);

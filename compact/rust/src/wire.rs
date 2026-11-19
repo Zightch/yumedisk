@@ -14,9 +14,9 @@ pub const CODEC_ZSTD_3: u8 = 2;
 pub const CODEC_ZSTD_HIGH: u8 = 3;
 /// 分块 raw deflate。body 布局见 `compact/docs/wire-format.md`。
 pub const CODEC_CHUNKED_FLATE: u8 = 4;
-/// u32 差分后再 zstd-1，只在版本 2 使用。
+/// u32 差分后再 zstd-1，只在版本 2/3 使用。
 pub const CODEC_DELTA_U32_ZSTD_1: u8 = 5;
-/// 16 位字节平面重排后再 zstd-1，只在版本 2 使用。
+/// 16 位字节平面重排后再 zstd-1，只在版本 2/3 使用。
 pub const CODEC_SHUFFLE16_ZSTD_1: u8 = 6;
 /// 所有字节相同，body 只有一个字节。
 pub const CODEC_SOLID_BYTE: u8 = 255;

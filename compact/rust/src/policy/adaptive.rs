@@ -18,12 +18,13 @@ const MAX_BUCKETS: usize = 256;
 const BANDWIDTH_LAG: f64 = 0.1;
 const BANDWIDTH_JUMP: f64 = 4.0;
 const STALE_FRAMES: u32 = 4;
+const MIN_SAMPLE_BYTES: usize = 4 * 1024;
 
 const ARMS: [Codec; 3] = [Codec::Zstd1, Codec::Zstd3, Codec::ZstdHigh];
 
 /// 从一次完整 frame 的写入耗时估计链路带宽。
 ///
-/// 只接受至少 8 KiB、至少 1 µs 的样本；首样本直接采用，之后按 10% 更新。
+/// 只接受至少 4 KiB、至少 1 µs 的样本；首样本直接采用，之后按 10% 更新。
 /// 连续两帧出现 4 倍以上变化时直接跳到新样本，避免链路切换后 EWMA 拖尾。
 #[derive(Debug, Default)]
 pub struct BandwidthEstimator {
@@ -41,7 +42,7 @@ impl BandwidthEstimator {
 
     pub fn observe(&mut self, bytes: usize, busy_ns: i64) {
         self.frames = self.frames.saturating_add(1);
-        if bytes < 4 * 1024 || busy_ns < 1_000 {
+        if bytes < MIN_SAMPLE_BYTES || busy_ns < 1_000 {
             return;
         }
         let sample = (8.0 * bytes as f64 / busy_ns as f64).clamp(0.001, 100.0);

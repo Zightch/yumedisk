@@ -13,6 +13,26 @@ typedef struct ntfs_record_builder {
     uint16_t sequence_number;
 } ntfs_record_builder;
 
+const char* ntfs_metadata_name_for_record(uint32_t record_number);
+uint16_t ntfs_sequence_number_for_record(uint32_t record_number);
+uint64_t ntfs_file_reference_for_record(uint32_t record_number);
+int ntfs_is_extend_child_record(uint32_t record_number);
+int ntfs_is_reserved_gap_record(uint32_t record_number);
+int ntfs_is_allocated_mft_record(uint32_t record_number);
+int ntfs_is_view_index_record(uint32_t record_number);
+uint32_t ntfs_standard_information_flags_for_record(uint32_t record_number);
+uint32_t ntfs_file_name_flags_for_record(uint32_t record_number);
+mkfs_status ntfs_build_file_name_payload(
+    uint64_t parent_reference,
+    uint64_t timestamp_filetime,
+    uint64_t allocated_size,
+    uint64_t data_size,
+    uint32_t file_attributes,
+    const char* name,
+    uint8_t* payload,
+    size_t payload_capacity,
+    size_t* payload_size);
+
 void ntfs_record_begin(
     ntfs_record_builder* builder,
     uint8_t* record_bytes,
