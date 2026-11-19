@@ -138,6 +138,12 @@ fn apply_target_removed(
     /* 先把 staging 里“已 ack、未提交”的记录接管到 media 的独立缓冲。
        接管失败时驱动会让弹出失败、设备保留，这里也不能改动应用状态。 */
     let adopt = backend.adopt_managed_disk_staging(target_id, std::time::Duration::from_secs(3));
+    {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("C:/Users/0/Desktop/adopt-debug.log") {
+            let _ = writeln!(f, "event ack={} adopt={:?}", acknowledge_adopt, adopt);
+        }
+    }
     if acknowledge_adopt {
         let (status, adopted, remaining) = match adopt {
             Some(outcome) => (0u32, outcome.accepted, outcome.remaining),
@@ -145,6 +151,12 @@ fn apply_target_removed(
         };
         let acknowledged =
             backend.report_managed_disk_staging_adopted(target_id, status, adopted, remaining);
+        {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("C:/Users/0/Desktop/adopt-debug.log") {
+                let _ = writeln!(f, "ack status={} adopted={} remaining={} sent={}", status, adopted, remaining, acknowledged);
+            }
+        }
         if adopt.is_none() || !acknowledged {
             return false;
         }

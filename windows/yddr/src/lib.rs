@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod abi;
+pub mod hold;
 pub mod process;
 pub mod runtime;
 pub mod schema;
@@ -11,6 +12,8 @@ pub mod winapi;
 pub use abi::ABI_MAJOR;
 pub use abi::ABI_MINOR;
 pub use abi::AbiVersion;
+pub use hold::hold;
+pub use hold::hold_enabled;
 pub use process::AllocationSample;
 pub use process::AllocationSampler;
 pub use process::ProcessObserver;

@@ -593,11 +593,16 @@ impl BackendContext {
             match runtime.try_write() {
                 Ok(mut guard) => {
                     if guard.media_readers.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        /* 提交线程写媒体时会把实例暂时取走（media_copy_active）。
+                           这时不能假装“接管成功”：等它回来再接管，等不到就按
+                           失败处理（驱动会让弹出失败、设备保留）。 */
                         let Some(media) = guard.media.instance.take() else {
-                            return Some(AdoptOutcome {
-                                accepted: 0,
-                                remaining: 0,
-                            });
+                            drop(guard);
+                            if std::time::Instant::now() >= deadline {
+                                return None;
+                            }
+                            std::thread::sleep(std::time::Duration::from_micros(50));
+                            continue;
                         };
                         guard
                             .media_copy_active
