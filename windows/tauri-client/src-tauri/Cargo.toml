@@ -30,6 +30,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 backend_rust = { path = "../../BackendRust" }
 cache = { path = "../../../cache" }
+host_media = { path = "../../host-media" }
 network_core = { path = "../../network-core" }
 rfd = "0.15"
 url = "2"

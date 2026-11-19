@@ -285,6 +285,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "host_media"
+version = "0.1.0"
+dependencies = [
+ "backend_rust",
+ "cache",
+ "network_core",
+]
+
+[[package]]
 name = "http"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -808,6 +817,7 @@ version = "0.1.0"
 dependencies = [
  "backend_rust",
  "cache",
+ "host_media",
  "network_core",
  "reqwest",
  "serde",

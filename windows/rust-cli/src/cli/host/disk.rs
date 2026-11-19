@@ -166,6 +166,7 @@ impl CliHost {
             disk_id.clone(),
             session.clone(),
             metadata,
+            false,
             cache_enabled,
             cache_defaults,
         )

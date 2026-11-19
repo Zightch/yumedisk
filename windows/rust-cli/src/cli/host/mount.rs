@@ -73,7 +73,13 @@ impl MountedNetworkDisk {
     }
 
     pub(super) fn shutdown(&self) {
-        let _ = self.session.close();
+        // Keep a usable session open until the media is dropped so its cache
+        // and adopted records can flush. A terminal or dead session cannot
+        // flush anything and must close first to unblock workers inside
+        // AkRemoveDisk.
+        if self.session.is_terminal() || !self.session.is_connection_alive() {
+            let _ = self.session.close();
+        }
     }
 
     pub(super) fn mount_result(&self, target_id: u32) -> NetworkMountResult {
@@ -468,5 +474,79 @@ pub(super) fn close_session_for_cleanup(session: &DiskSession) -> bool {
     match session.close() {
         Ok(()) | Err(NetworkClientError::SessionUnavailable) => true,
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::thread;
+
+    use network_core::client::DiskSession;
+    use network_core::config::NetworkRuntimeConfigHandle;
+    use network_core::test_support::clear_session;
+    use network_core::test_support::expect_client_hello;
+    use network_core::test_support::stage_connection;
+
+    use super::MountedNetworkDisk;
+
+    fn mounted(session: DiskSession) -> MountedNetworkDisk {
+        MountedNetworkDisk::new(
+            "zydn://127.0.0.1:9010".to_string(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            [0; 16],
+            session,
+            4096,
+            false,
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    fn shutdown_keeps_a_usable_session_open_for_media_release() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener
+            .local_addr()
+            .expect("listener address should exist");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("connection should be accepted");
+            expect_client_hello(&mut stream);
+            let mut byte = [0u8; 1];
+            while std::io::Read::read(&mut stream, &mut byte).unwrap_or(0) > 0 {}
+        });
+
+        let connection = stage_connection(&format!("zydn://{address}"), 31);
+        connection.connect().expect("connection should connect");
+        let session = DiskSession::new(
+            connection.clone(),
+            31,
+            NetworkRuntimeConfigHandle::default(),
+        )
+        .expect("session should build");
+        let disk = mounted(session.clone());
+
+        disk.shutdown();
+
+        assert!(!session.is_closed());
+        connection.close().expect("close should succeed");
+        server.join().expect("server should join");
+    }
+
+    #[test]
+    fn shutdown_closes_a_dead_session_to_unblock_workers() {
+        let connection = stage_connection("zydn://127.0.0.1:9011", 33);
+        let session = DiskSession::new(
+            connection,
+            33,
+            NetworkRuntimeConfigHandle::default(),
+        )
+        .expect("session should build");
+        clear_session(&session.connection(), 33);
+        let disk = mounted(session.clone());
+
+        disk.shutdown();
+
+        assert!(session.is_closed() || session.is_terminal());
     }
 }
