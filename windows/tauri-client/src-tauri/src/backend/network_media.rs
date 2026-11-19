@@ -316,7 +316,6 @@ impl NetworkMediaInner {
     fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         /* 诊断阻塞点（yddr 框架能力）：配置 YDDR_HOLD_POINT=network.write 时
            媒体写会在这里停住，用来制造 staging 积压。 */
-        yddr::hold("network.write");
         validate_range(self.disk_size_bytes, offset, data.len())?;
         if self.read_only {
             return Err(BackendError::InvalidParameter);
