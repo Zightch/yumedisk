@@ -303,3 +303,51 @@ fn close_session_for_cleanup_marks_cleared_session_as_closed() {
     assert!(session.is_closed());
     assert!(!is_session_active(&connection, 123));
 }
+
+#[test]
+fn adopt_request_adopts_staging_and_reports_success() {
+    let mut adopt_call = None;
+    let mut report_call = None;
+
+    let ack = super::poll::adopt_staging_and_ack(
+        7,
+        |target_id, timeout| {
+            adopt_call = Some((target_id, timeout));
+            Some((4, 2))
+        },
+        |target_id, status, adopted, remaining| {
+            report_call = Some((target_id, status, adopted, remaining));
+            true
+        },
+    );
+
+    assert_eq!(
+        ack,
+        super::poll::AdoptAck::Accepted {
+            adopted: 4,
+            remaining: 2,
+        }
+    );
+    assert_eq!(adopt_call, Some((7, Duration::from_secs(3))));
+    assert_eq!(report_call, Some((7, 0, 4, 2)));
+}
+
+#[test]
+fn adopt_request_failure_reports_nonzero_status() {
+    let mut report_call = None;
+
+    let ack = super::poll::adopt_staging_and_ack(
+        8,
+        |_target_id, _timeout| None,
+        |target_id, status, adopted, remaining| {
+            report_call = Some((target_id, status, adopted, remaining));
+            true
+        },
+    );
+
+    assert_eq!(ack, super::poll::AdoptAck::Rejected);
+    let (target_id, status, adopted, remaining) = report_call.expect("report should be called");
+    assert_eq!(target_id, 8);
+    assert_ne!(status, 0);
+    assert_eq!((adopted, remaining), (0, 0));
+}

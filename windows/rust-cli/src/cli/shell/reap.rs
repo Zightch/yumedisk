@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
+use crate::cli::host::AppResult;
 use crate::cli::host::CliHost;
 
 pub(super) fn reap_host_responses(host: &Arc<Mutex<CliHost>>) {
@@ -24,25 +25,40 @@ pub(super) fn reap_host_responses(host: &Arc<Mutex<CliHost>>) {
     }
 }
 
-pub(super) fn reap_host_disk_events(host: &Arc<Mutex<CliHost>>) {
+/* 事件处理器只处理一条事件；处理器内部标记的失败不结束循环。只有轮询本身
+返回错误时才停止，返回已处理条数。 */
+pub(super) fn drain_disk_events<E, P, H>(mut poll: P, mut handle: H) -> AppResult<usize>
+where
+    P: FnMut() -> AppResult<Option<E>>,
+    H: FnMut(&E),
+{
+    let mut processed = 0;
     loop {
-        let result = host
-            .lock()
-            .expect("host poisoned")
-            .poll_managed_disk_event();
-        match result {
-            Ok(Some(event)) => {
+        match poll()? {
+            Some(event) => {
+                handle(&event);
+                processed += 1;
+            }
+            None => return Ok(processed),
+        }
+    }
+}
+
+pub(super) fn reap_host_disk_events(host: &Arc<Mutex<CliHost>>) {
+    let result = {
+        let mut host = host.lock().expect("host poisoned");
+        drain_disk_events(
+            || host.poll_managed_disk_event(),
+            |event| {
                 eprintln!(
                     "notice: disk-event target={}, type={:?}",
                     event.event.target_id, event.event.event_type
                 );
-            }
-            Ok(None) => break,
-            Err(error) => {
-                eprintln!("error: host-disk-event-poll-failed: {}", error);
-                break;
-            }
-        }
+            },
+        )
+    };
+    if let Err(error) = result {
+        eprintln!("error: host-disk-event-poll-failed: {}", error);
     }
 }
 

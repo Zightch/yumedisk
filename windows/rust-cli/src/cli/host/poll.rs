@@ -1,4 +1,7 @@
+use std::time::Duration;
+
 use backend_rust::ManagedDiskEvent;
+use backend_rust::ManagedDiskEventType;
 use backend_rust::ManagedDiskResponse;
 use backend_rust::ManagedDiskResponseType;
 use backend_rust::ManagedSessionNotice;
@@ -10,6 +13,35 @@ use super::CliHost;
 use super::types::AppResult;
 use super::types::HostManagedDiskEvent;
 use super::types::NetworkMountResult;
+
+/* 驱动在系统弹出时进入 3 秒接管等待，超时按弹出失败处理。 */
+const ADOPT_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::cli) enum AdoptAck {
+    Accepted { adopted: u32, remaining: u32 },
+    Rejected,
+}
+
+/* 系统弹出路径的顺序：先把 staging 移交给 media，再回 ack；两者都成功才算
+接管完成。接管失败时回非零状态，驱动保留设备，target 继续存在。 */
+pub(in crate::cli) fn adopt_staging_and_ack<A, R>(target_id: u32, adopt: A, report: R) -> AdoptAck
+where
+    A: FnOnce(u32, Duration) -> Option<(u32, u32)>,
+    R: FnOnce(u32, u32, u32, u32) -> bool,
+{
+    let outcome = adopt(target_id, ADOPT_TIMEOUT);
+    let (status, adopted, remaining, adopted_ok) = match outcome {
+        Some((adopted, remaining)) => (0u32, adopted, remaining, true),
+        None => (1u32, 0, 0, false),
+    };
+    let acknowledged = report(target_id, status, adopted, remaining);
+    if adopted_ok && acknowledged {
+        AdoptAck::Accepted { adopted, remaining }
+    } else {
+        AdoptAck::Rejected
+    }
+}
 
 impl CliHost {
     pub fn network_mounts(&self) -> Vec<NetworkMountResult> {
@@ -129,10 +161,54 @@ impl CliHost {
         &mut self,
         event: &ManagedDiskEvent,
     ) -> AppResult<HostManagedDiskEvent> {
+        if event.event_type == ManagedDiskEventType::AdoptRequest {
+            self.handle_adopt_request(event.target_id);
+        }
         Ok(HostManagedDiskEvent {
             event: *event,
             preserved_smid: None,
         })
+    }
+
+    /* 接管失败不返回错误：事件循环要继续处理后续事件。失败只回非零 ack，
+    target 和设备保持原状。 */
+    fn handle_adopt_request(&mut self, target_id: u32) {
+        let ack = {
+            let context = &self.context;
+            adopt_staging_and_ack(
+                target_id,
+                |target_id, timeout| {
+                    context
+                        .adopt_managed_disk_staging(target_id, timeout)
+                        .map(|outcome| (outcome.accepted, outcome.remaining))
+                },
+                |target_id, status, adopted, remaining| {
+                    context
+                        .report_managed_disk_staging_adopted(target_id, status, adopted, remaining)
+                },
+            )
+        };
+
+        match ack {
+            AdoptAck::Accepted { adopted, remaining } => {
+                eprintln!(
+                    "notice: adopt-request target={}, adopted={}, remaining={}",
+                    target_id, adopted, remaining
+                );
+                if let Err(error) = self.remove_disk(target_id) {
+                    eprintln!(
+                        "error: release-target-after-adopt target={} failed: {}",
+                        target_id, error
+                    );
+                }
+            }
+            AdoptAck::Rejected => {
+                eprintln!(
+                    "error: adopt-request target={} failed, device kept",
+                    target_id
+                );
+            }
+        }
     }
 
     fn handle_host_session_notice(&mut self, notice: &ManagedSessionNotice) -> AppResult<()> {

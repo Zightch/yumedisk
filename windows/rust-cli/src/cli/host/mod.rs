@@ -11,7 +11,7 @@ use crate::diagnostics::SnapshotRegistrations;
 mod disk;
 mod media;
 mod mount;
-mod poll;
+pub(in crate::cli) mod poll;
 mod types;
 
 pub use self::types::AppResult;

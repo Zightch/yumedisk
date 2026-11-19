@@ -1,5 +1,8 @@
 use std::time::Duration;
 
+use backend_rust::ManagedDiskEvent;
+use backend_rust::ManagedDiskEventType;
+
 use super::parse::CacheConfigCommand;
 use super::parse::DebugReadCommand;
 use super::parse::DebugWriteCommand;
@@ -18,10 +21,13 @@ use super::parse::parse_diagnostic_command;
 use super::parse::parse_network_config_args;
 use super::parse::parse_remove_args;
 use super::parse::tokenize_command_line;
+use super::reap::drain_disk_events;
 use crate::NetworkCacheDefaults;
 use crate::cli::host::CreateLocalDiskSource;
 use crate::cli::host::RemoveSharedMemorySelector;
 use crate::cli::host::RemoveTargetSelector;
+use crate::cli::host::poll::AdoptAck;
+use crate::cli::host::poll::adopt_staging_and_ack;
 
 #[test]
 fn parse_auth_args_accepts_optional_target() {
@@ -365,4 +371,56 @@ fn parse_debug_write_args_decodes_hex_payload() {
             bytes: vec![0xAA, 0xBB, 0xCC, 0xDD],
         }
     );
+}
+
+#[test]
+fn disk_event_loop_continues_after_adopt_failure() {
+    let events = [
+        ManagedDiskEvent {
+            event_type: ManagedDiskEventType::AdoptRequest,
+            target_id: 3,
+            disk_runtime_id: 0,
+            flags: 0,
+            status: 0,
+        },
+        ManagedDiskEvent {
+            event_type: ManagedDiskEventType::TargetRemoved,
+            target_id: 4,
+            disk_runtime_id: 0,
+            flags: 0,
+            status: 0,
+        },
+    ];
+    let mut events = events.into_iter();
+    let mut handled = Vec::new();
+    let mut reported = Vec::new();
+
+    let processed = drain_disk_events(
+        || Ok::<_, String>(events.next()),
+        |event| {
+            handled.push(event.event_type);
+            if event.event_type == ManagedDiskEventType::AdoptRequest {
+                let ack = adopt_staging_and_ack(
+                    event.target_id,
+                    |_target_id, _timeout| None,
+                    |target_id, status, adopted, remaining| {
+                        reported.push((target_id, status, adopted, remaining));
+                        true
+                    },
+                );
+                assert_eq!(ack, AdoptAck::Rejected);
+            }
+        },
+    )
+    .expect("poll should not fail");
+
+    assert_eq!(processed, 2);
+    assert_eq!(
+        handled,
+        vec![
+            ManagedDiskEventType::AdoptRequest,
+            ManagedDiskEventType::TargetRemoved,
+        ]
+    );
+    assert_eq!(reported, vec![(3, 1, 0, 0)]);
 }
