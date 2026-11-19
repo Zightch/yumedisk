@@ -1,6 +1,6 @@
 # 网络盘安全弹出与“同步中”完整计划
 
-状态：当前轮；策略页验证未做，staging 接管未实现，其余已落地。
+状态：当前轮；策略页验证已完成（见 `docs/progress/2026-11-19.md`），staging 接管未实现，其余已落地。
 执行同时遵循：
 
 - [`docs/development/development-principles.md`](../development/development-principles.md)
@@ -49,7 +49,8 @@
   同步中的命令层互斥、`event_reconciler`/`cleanup` 跳过同步中、退出确认框、
   `YumeDiskDisk.inf`（`RemovalPolicy=3`）。
 - **已验证**：快速链路下系统弹出事件触发并正确更新状态；冷拔在阻塞场景不冻结 UI；
-  会话断开时已挂载盘保持状态。
+  会话断开时已挂载盘保持状态；策略页/默认快速删除/写缓存锁死/占用拒绝/无占用弹出
+  （见 `docs/progress/2026-11-19.md`）。
 - **未解决**：系统弹出时 staging 里的待提交记录挂在 BackendRust 的 target runtime 上，
   `AkRemoveDisk` 会连带丢弃；`apply_target_removed` 只看 `media.cache_busy()`，
   因此这类数据不会进入“同步中”。
@@ -62,12 +63,10 @@
 
 按执行顺序排列，首项为当前优先动作。
 
-1. **策略页与拒绝行为验证（先做，不改代码）**
-   - 网络盘格式化为 NTFS，准备一个保持句柄的文件；
-   - 分别设 `UserRemovalPolicy=3`（快速删除）与 `=2`（更好的性能），重启设备后确认
-     `IOCTL_STORAGE_GET_HOTPLUG_INFO.DeviceHotplug` 为 1/0；
-   - 两个入口（资源管理器“弹出”=`IOCTL_STORAGE_EJECT_MEDIA`、`CM_Request_Device_Eject`）
-     验证有/无占用、耗时、veto 返回；结果写入 `docs/progress/`。
+1. ~~**策略页与拒绝行为验证（不改代码）**~~ 已完成，结果见
+   [`docs/progress/2026-11-19.md`](../progress/2026-11-19.md)：策略页（管理员可见）、
+   默认快速删除、写缓存锁死、占用时拒绝、无占用时弹出均符合验收；`YumeDiskDisk.inf`
+   已在 VM 上以 `oem48.inf` 安装到全部实例，新实例自动写入 `RemovalPolicy=3`。
 2. **接管 ABI**
    - `shared/yumedisk_proto.h`：新增 `YumeDiskCommandAdoptStagingAck = 34`，
      载荷 `{ TargetId, Status, AdoptedCount, RemainingCount }`（应用 → 驱动）；
