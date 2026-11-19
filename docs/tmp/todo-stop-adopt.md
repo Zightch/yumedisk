@@ -80,9 +80,86 @@
 
 ## 6. 开发原则
 
-- **极简核心**：只改预算、状态码、事件名与失败处理，不新增线程模型/协议字段。
-- **单一来源**：未提交数据只由 media 持有（cache + adopted）；驱动只认
-  `AdoptStagingAck`；UI 只读状态。
-- **边界检查**：5 s 排水位、3 s ack、ack 失败即拒绝、ack 丢失即不可用。
-- **删除优先**：删除已完成的两个旧 TODO；不保留“立刻完成 STOP”的旧路径。
-- **文档跟随实现**：完成项写 `docs/progress/`，本文件只保留未完成项。
+按 [`development-principles.md`](../development/development-principles.md) 的九条，逐条写成本次改动的约束。
+
+### 1. 极简核心原则
+
+- 只改四类行为：写入口的拒绝状态码、排水位预算 30 s → 5 s、事件名
+  `AdoptRequest` → `StopPending`、ack 失败后的处置。其余代码不动。
+- 不新增协议字段：`AdoptStagingAck` 的命令号与载荷保持原样；`NO_FLUSH` / `IMMED`
+  只读 CDB 已有位，不扩 CDB，也不加 IOCTL。
+- 不新增线程和定时器：排水位与 ack 等待继续用现有 flush worker，不加新的状态机。
+- UI 不加过程文案：弹出失败用现有错误展示，不写“正在等待应用接管”之类的说明。
+
+### 2. 激进更新原则
+
+- `YumeDiskDiskEventAdoptRequest` 一次改名到 `YumeDiskDiskEventStopPending`，驱动、
+  proto、AppKernel、BackendRust、客户端、probe 同步改，不留别名与兼容分支。
+- 删除“STOP 立刻完成”的旧路径，不保留开关：排水位是唯一路径。
+- 不保留“排水位超时仍尝试接管”的分支：超时直接失败。
+
+### 3. 单一来源原则
+
+- 写拒绝的唯一依据是 `disk->EjectPending`：批量写入口 `DiskQueueWriteSrb` 与
+  media 直写入口读同一个字段，不新增“弹出中”的第二份标志。
+- 排水位与 ack 的生命周期只由 flush worker 持有的 `YUME_FLUSH_REQUEST` 推进；
+  事件 latch 只记录“要通知应用”，不记录进度。
+- 接管成功后记录只由 media 的 adopted 缓冲持有，staging 里不留副本；失败后
+  media 里不留半份。
+- “盘不可用”只有一个持有者：客户端的磁盘状态；驱动不记录，UI 不复制。
+
+### 4. 边界检查原则
+
+- 预算常量只在 `DiskQueueAdoptEjectSrb` 取（5 s + 3 s），其他位置不重复计时。
+- `EjectPending` 的拒绝判断抽成一个共享判定，批量写入口与 media 直写入口共用，
+  避免两处各写一套条件。
+- `AdoptStagingAck` 的 target、命令号、等待状态只在 `DiskHandleAdoptStagingAck`
+  校验一次；重复 ack、错误 target、不在等待时的 ack 一律不改变状态。
+- CDB 的 `NO_FLUSH` / `IMMED` 只在 `SCSIOP_START_STOP_UNIT` 分支解析一次。
+
+### 5. 结构重构与层次依赖原则
+
+- 不新建模块和目录：排水位、ack 等待留在 `queue/lifecycle`，事件投递留在
+  `queue/event`，C 文件继续按最小组件目录组织。
+- flush worker 里“排水位 → 交付事件 → 等 ack”的分段允许拆成静态函数
+  （如 `DiskDrainWrites` / `DiskWaitStopAck`），不引入中转层。
+- Rust 侧不新增 trait 或封装层，`adopt_managed_disk_staging` 保持现有签名与位置。
+- 改名覆盖 proto / AppKernel / BackendRust / 客户端 / probe，不允许某一层留着旧名
+  再在别处翻译。
+
+### 6. 删除优先原则
+
+- 删除 `YUME_ADOPT_DRAIN_TIMEOUT_MS = 30000`，只保留 5 s 的弹出预算与 3 s 的 ack 预算。
+- 删除旧事件名与描述旧语义的注释，不写“原名 AdoptRequest”的过渡说明。
+- 删除断言旧语义的测试（30 s 预算、立刻完成 STOP），改写为 5 s 与新时序。
+- 本 TODO 完成后删除对应条目，`todo-stop-adopt.md` 只保留未完成项。
+
+### 7. 测试覆盖原则
+
+- 驱动单元覆盖四个窗口：`EjectPending` 时批量写与直写都返回
+  `SRB_STATUS_ERROR` + `ABORTED COMMAND`；排水位 5 s 超时完成 SRB error 并复位；
+  ack 超时/失败完成 SRB error 且 latch 可重投；`NO_FLUSH` / `IMMED` 位表。
+- 客户端单元覆盖 ack 发送失败后磁盘进入不可用，后续不会回到可写。
+- VM 覆盖三条路径：干净弹出（接管 0 条）、yddr `hold` 堵住媒体写导致 5 s 超时、
+  ack 丢失注入。
+- 改完清掉与旧命名、旧预算相关的失效用例，不留下验证历史行为的测试。
+
+### 8. 文档跟随实现原则
+
+- [`docs/protocols/driver-app/io-lifecycle.md`](../protocols/driver-app/io-lifecycle.md)
+  的“系统弹出与 staging 接管”按新时序改写：拒绝状态码、5 s + 3 s、失败与不可用语义，
+  删除旧描述。
+- [`docs/validation/Windows驱动问题排查笔记.md`](../validation/Windows驱动问题排查笔记.md)
+  §3.12 同步事件名与时序，不保留 `AdoptRequest`。
+- 完成项写进 `docs/progress/` 当天文件，只记当前行为与验证结果。
+- 本文件只描述未完成项，不写“已改为……”的历史。
+
+### 9. 语言风格原则
+
+- 事件名统一 `StopPending`：代码、proto、日志、文档用同一个词，不再出现
+  `AdoptRequest`；保留现有术语 `staging`、`target`、`SRB`、`slot`。
+- 注释写执行者、动作、结果，例如“flush worker 在 5 s 内等到水位内的写被应用 ack，
+  再交付 `StopPending`”；不写“完成排空阶段”这类抽象名称。
+- 失败语义直接写“弹出失败，设备保留，应用状态不变”；不用“收口”“护栏”“落地”
+  一类比喻词代替具体条件。
+- 不新增垫话和段尾复述，一段只讲一件事。
