@@ -30,6 +30,11 @@ bool TryCollectInfPaths(const fs::path& packageRoot, std::vector<fs::path>* infP
     return ok;
 }
 
+bool DirectoryHasNamedInf(const fs::path& packageDir, const wchar_t* packageDirName) {
+    std::error_code ec;
+    return fs::is_regular_file(packageDir / (std::wstring(packageDirName) + L".inf"), ec);
+}
+
 bool DirectoryHasSingleInf(const fs::path& packageDir) {
     std::error_code ec;
     if (!fs::exists(packageDir, ec) || !fs::is_directory(packageDir, ec)) {
@@ -62,7 +67,8 @@ bool HasValidPackageLayout(const fs::path& packageRoot) {
     }
 
     for (const DeviceSpec& spec : kDeviceSpecs) {
-        if (!DirectoryHasSingleInf(packageRoot / spec.packageDirName)) {
+        if (!DirectoryHasNamedInf(packageRoot / spec.packageDirName, spec.packageDirName) &&
+            !DirectoryHasSingleInf(packageRoot / spec.packageDirName)) {
             return false;
         }
     }
@@ -114,12 +120,13 @@ bool RunInstall(const fs::path& packageRoot) {
        SCSI\Disk_ZightchYumeDisk________ 设备，首次枚举时由 PnP 自动选用。 */
     const DeviceSpec diskSpec{
         L"YumeDiskDisk",
-        L"SCSI\Disk_ZightchYumeDisk________",
+        L"SCSI\\Disk_ZightchYumeDisk________",
         L"DiskDrive",
         nullptr,
         L"YumeDiskDisk"};
+    /* INF 与 YumeDiskSCSI.sys 同目录，不单独建包目录。 */
     const fs::path diskInfPath =
-        packageRoot / diskSpec.packageDirName / L"YumeDiskDisk.inf";
+        packageRoot / L"YumeDiskSCSI" / L"YumeDiskDisk.inf";
     if (fs::is_regular_file(diskInfPath)) {
         if (!EnsureDriverPackage(diskSpec, diskInfPath)) {
             ok = false;

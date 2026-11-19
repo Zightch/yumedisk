@@ -64,6 +64,18 @@ bool TryFindSinglePackageFile(
     const fs::path packageDir = packageRoot / spec.packageDirName;
     std::error_code ec;
 
+    /* 共享目录里可能同时放着 YumeDiskDisk.inf（磁盘策略包），
+       优先按包名取 INF，避免“目录里必须只有一个 INF”的限制。 */
+    const fs::path namedInf =
+        packageDir / (std::wstring(spec.packageDirName) + L".inf");
+    if (fs::is_regular_file(namedInf, ec)) {
+        if (found != nullptr) {
+            *found = true;
+        }
+        *filePath = namedInf;
+        return true;
+    }
+
     if (!fs::exists(packageDir, ec) || !fs::is_directory(packageDir, ec)) {
         LogErrorDevice(spec.name, L"未找到驱动包目录：" + packageDir.native());
         return false;

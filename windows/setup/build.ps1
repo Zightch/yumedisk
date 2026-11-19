@@ -280,17 +280,18 @@ function Copy-SourceDriverPackage {
     Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.cer' -ErrorAction SilentlyContinue |
         Remove-Item -Force
 
-    $infFiles = @(Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.inf' -File)
-    if ($infFiles.Count -ne 1) {
-        throw "Expected exactly one .inf in $DestinationPackageDir for source mode, found $($infFiles.Count)."
+    # 目录里可能还带着磁盘策略包（YumeDiskDisk.inf），按包名取本驱动的 INF。
+    $packageInf = Join-Path $DestinationPackageDir ($PackageName + '.inf')
+    if (-not (Test-Path -LiteralPath $packageInf -PathType Leaf)) {
+        throw "Missing $PackageName.inf in the Release output: $packageInf"
     }
     $sysPath = Join-Path $DestinationPackageDir ($PackageName + '.sys')
     if (-not (Test-Path -LiteralPath $sysPath -PathType Leaf)) {
         throw "Missing $PackageName.sys in the Release output: $sysPath"
     }
     $catFiles = @(Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.cat' -File)
-    if ($catFiles.Count -ne 1) {
-        throw "Expected exactly one signed .cat in $DestinationPackageDir for source mode, found $($catFiles.Count)."
+    if ($catFiles.Count -lt 1) {
+        throw "Expected at least one signed .cat in $DestinationPackageDir for source mode."
     }
 }
 
@@ -360,8 +361,8 @@ $tauriExe = Resolve-ExistingPath `
 
 $scsiDest = Join-Path $driversRoot 'YumeDiskSCSI'
 $kmdfDest = Join-Path $driversRoot 'YumeDiskKMDF'
-$diskDest = Join-Path $driversRoot 'YumeDiskDisk'
-# 磁盘子设备的策略 INF：只入库、不绑定设备（设备在挂载后才出现）。
+# 磁盘子设备的策略 INF：与 YumeDiskSCSI.sys 放在同一个驱动目录里，
+# 只入库、不绑定设备（设备在挂载后才出现）。
 $diskInf = Resolve-ExistingPath `
     -Path (Join-Path (Split-Path -Parent $scsiPackage) 'YumeDiskDisk.inf') `
     -Label 'YumeDiskDisk.inf'
@@ -376,9 +377,6 @@ if ($DriverMode -eq 'source') {
         -SourcePackageDir $kmdfPackage `
         -DestinationPackageDir $kmdfDest `
         -PackageName 'YumeDiskKMDF'
-    New-Item -ItemType Directory -Path $diskDest -Force | Out-Null
-    Copy-Item -LiteralPath $diskInf -Destination $diskDest -Force
-    Copy-Item -LiteralPath (Join-Path $scsiPackage 'yumediskdisk.cat') -Destination $diskDest -Force
 } else {
     $thumbprint = Get-CertificateThumbprintFromCer -CerPath $cerPath
     Assert-StorePrivateKeyPresent -Thumbprint $thumbprint
@@ -406,10 +404,22 @@ if ($DriverMode -eq 'source') {
     Sign-CatalogWithStoreCertificate -PackageDir $scsiDest -Thumbprint $thumbprint
     Sign-CatalogWithStoreCertificate -PackageDir $kmdfDest -Thumbprint $thumbprint
 
-    New-Item -ItemType Directory -Path $diskDest -Force | Out-Null
-    Copy-Item -LiteralPath $diskInf -Destination $diskDest -Force
-    Invoke-Inf2Cat -PackageDir $diskDest
-    Sign-CatalogWithStoreCertificate -PackageDir $diskDest -Thumbprint $thumbprint
+}
+
+# 磁盘子设备的策略 INF 与 YumeDiskSCSI.sys 同目录：先按单 INF/单 CAT 组装 SCSI 包，
+# 再把磁盘包并进去（它有自己的 CAT，不并入 scsi 的目录清单）。
+if ($DriverMode -eq 'source') {
+    Copy-Item -LiteralPath $diskInf -Destination $scsiDest -Force
+    Copy-Item -LiteralPath (Join-Path $scsiPackage 'yumediskdisk.cat') -Destination $scsiDest -Force
+} else {
+    $diskTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("yumediskdisk-" + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $diskTemp -Force | Out-Null
+    Copy-Item -LiteralPath $diskInf -Destination $diskTemp -Force
+    Invoke-Inf2Cat -PackageDir $diskTemp
+    Sign-CatalogWithStoreCertificate -PackageDir $diskTemp -Thumbprint $thumbprint
+    Copy-Item -LiteralPath (Join-Path $diskTemp 'YumeDiskDisk.inf') -Destination $scsiDest -Force
+    Copy-Item -LiteralPath (Join-Path $diskTemp 'yumediskdisk.cat') -Destination $scsiDest -Force
+    Remove-Item -LiteralPath $diskTemp -Recurse -Force
 }
 
 Copy-Item -LiteralPath $cerPath -Destination (Join-Path $driversRoot 'YumeDiskDriver.cer') -Force
