@@ -1,7 +1,6 @@
-# 网络盘“同步中”状态与拔出语义 TODO（收尾验证）
+# 网络盘安全弹出与“同步中”完整计划
 
-状态：当前轮，实现已完成，剩 VM 端到端验证。
-
+状态：当前轮；策略页验证未做，staging 接管未实现，其余已落地。
 执行同时遵循：
 
 - [`docs/development/development-principles.md`](../development/development-principles.md)
@@ -11,78 +10,153 @@
 
 ## 1. 目标要求
 
-实现结果（已落地的语义，作为验证口径）：
+1. **策略页**：每个 target 出现「策略」页；设备写缓存锁死（`WCE=0`，`MODE SELECT`
+   拒绝打开）；默认“快速删除”并在重启后保持。
+2. **冷拔（保持 alpha6.1）**：停 target → 丢 cache/media → 回未挂载。不取消在途请求、
+   不关会话、不动共享连接。cache 忙时保留确认框，确认即丢系统缓存与应用缓存。
+3. **系统弹出感知**：驱动在 `START STOP UNIT`(LoEj) / `HwUnitControl` 移除 / unit PnP
+   移除三处完成事件槽；应用靠事件把状态转回未挂载，不轮询。
+4. **staging 接管**：系统弹出时，把该 target 中“已 ack 但还没 commit 进 media”的
+   staging 记录整体 move 进 media 的独立缓冲；接管成功后驱动才完成弹出命令，
+   接管失败则弹出失败，宁可拒绝也不丢数据。
+5. **同步中**：网络盘专属状态。系统弹出后 media 停泊在 runtime 上继续提交；脏块与
+   独立缓冲都归零后自动回未挂载；主按钮变“停止”，期间禁止挂载/编辑/删除/cache 开关。
+6. **停止**：丢弃 cache 与独立缓冲，回未挂载；会话与连接不动。
+7. **退出与删除**：同步中退出弹确认框；同步中删除直接拒绝，先停止。
+8. **不做**：改协议语义、staging→runtime 迁移、取消/中止机制、轮询、为“弹出必须成功”
+   挂起应用侧处理。
 
-1. 客户端“拔出”= 冷拔：直接停 target，不等待系统 flush，也不等待 cache 同步；
-   cache 繁忙时保留确认框，确认后丢弃应用侧未提交数据。
-2. 安全删除只走系统入口；系统弹出后网络盘把介质停泊在 runtime 上，进入“同步中”。
-3. “同步中”为网络盘专属状态：主按钮为“停止”，挂载/编辑/删除/cache 开关不可用。
-4. 同步自然完成（脏数据归零）后自动销毁介质回未挂载；“停止”丢弃残余数据回未挂载，
-   网络会话不动。
-5. 断网只暂停同步，不改变磁盘状态；恢复后继续。
-
-本待办剩下的验收（部分已做，见 `docs/progress/2026-11-18.md`）：
+验收：
 
 | 项 | 判据 |
 | --- | --- |
-| 慢链路系统弹出 | 写 1 GiB 后资源管理器“弹出”：设备消失，卡片进入“同步中”，完成后回未挂载；重挂载后哈希一致 |
-| 同步中断网 | 状态保持“同步中”并显示连接中，不断开磁盘；网络恢复后继续提交直至完成 |
-| 停止 | 同步中点“停止”：立即回未挂载，可重新挂载并正常读写；其它磁盘不受影响 |
-| 冷拔 | cache 忙时弹确认；确认后立即停 target，不等待远端；重挂载正常 |
-| 互斥 | 同步中挂载/编辑/删除不可用；直接调用命令返回 `disk-syncing` |
+| 策略页 | 「策略」页可选“快速删除/更好的性能”；写缓存勾选框不可选；重启后设置保持 |
+| 拒绝行为 | 卷上有打开文件时，两种策略、两个系统入口都拒绝：设备保留、应用状态不变 |
+| 快速删除 | 无占用时系统弹出成功；应用进“同步中”或直接未挂载，不出现长时间等待 |
+| 更好的性能 | 无占用时系统弹出成功，记录 flush 耗时；有占用时拒绝 |
+| staging 接管 | cache 阻塞时系统弹出：staging 全部进独立缓冲，设备移除后应用进“同步中” |
+| 接管失败 | 3 s 内接管不成：弹出失败，设备保留，staging 不丢 |
+| 同步结束 | 独立缓冲与 cache 归零后自动回未挂载；重挂载哈希一致 |
+| 断网 | 同步中断网只暂停、状态不变；恢复后继续 |
+| 停止 | 立即回未挂载，会话在线，可重挂载 |
+| 冷拔 | 确认后立即停 target，不等远端 |
 
 ## 2. 当前现状
 
-- 实现已完成并通过单元测试、驱动与前端构建；未在 VM 上跑端到端。
-- 已知既有失败：`backend::network_media::tests::read_locked_splits_large_requests_by_raw_limit_on_bypass_path`，
-  与本轮改动无关，单独运行也失败。
-- 驱动侧本轮顺带删除了临时探针（`AKPROBE`、`YUMEDISK_DEBUG_STATE`/`PATH_PROBE`、
-  miniport Debug* 计数器）；YDDR 框架未动。
+- **已落地**：事件槽（`START STOP UNIT` LoEj、`HwUnitControl`、unit PnP）、
+  `TargetRemoved` 派发、`DiskRuntimeStatus::Syncing` 与自动收尾、`stop_disk_sync`、
+  同步中的命令层互斥、`event_reconciler`/`cleanup` 跳过同步中、退出确认框、
+  `YumeDiskDisk.inf`（`RemovalPolicy=3`）。
+- **已验证**：快速链路下系统弹出事件触发并正确更新状态；冷拔在阻塞场景不冻结 UI；
+  会话断开时已挂载盘保持状态。
+- **未解决**：系统弹出时 staging 里的待提交记录挂在 BackendRust 的 target runtime 上，
+  `AkRemoveDisk` 会连带丢弃；`apply_target_removed` 只看 `media.cache_busy()`，
+  因此这类数据不会进入“同步中”。
+- 已知既有失败：`backend::network_media::tests::read_locked_splits_large_requests_by_raw_limit_on_bypass_path`
+  （与本轮无关）。
+- 验证环境：`tools/yumedisk_fault_proxy.py` 可按 opcode 延迟/丢弃帧；`tc` 对 vmnet8
+  VM 间流量不生效，逐帧 sleep 会造成心跳队头阻塞。
 
 ## 3. 工作内容
 
 按执行顺序排列，首项为当前优先动作。
 
-1. **“同步中”界面验证**：需要一个心跳不被数据帧挡住的慢链路。`tc` 对 vmnet8 的
-   VM 间流量不生效；`tools/yumedisk_fault_proxy.py` 逐帧 sleep 会因 TCP 队头阻塞
-   把心跳一起拖住，会话被判死、盘变“无效”。需要按字节速率整形或给心跳独立通道。
-2. **停止与断网**：同步中切断网络确认状态不变；恢复后继续提交；点“停止”立即回未挂载。
-3. **归档**：把验证结果写入 `docs/progress/`，本文件只保留未完成项。
+1. **策略页与拒绝行为验证（先做，不改代码）**
+   - 网络盘格式化为 NTFS，准备一个保持句柄的文件；
+   - 分别设 `UserRemovalPolicy=3`（快速删除）与 `=2`（更好的性能），重启设备后确认
+     `IOCTL_STORAGE_GET_HOTPLUG_INFO.DeviceHotplug` 为 1/0；
+   - 两个入口（资源管理器“弹出”=`IOCTL_STORAGE_EJECT_MEDIA`、`CM_Request_Device_Eject`）
+     验证有/无占用、耗时、veto 返回；结果写入 `docs/progress/`。
+2. **接管 ABI**
+   - `shared/yumedisk_proto.h`：新增 `YumeDiskCommandAdoptStagingAck = 34`，
+     载荷 `{ TargetId, Status, AdoptedCount, RemainingCount }`（应用 → 驱动）；
+   - AppKernel：`AkProtocolAdoptStagingAck(...)` 发送该命令；
+   - miniport control：处理该命令，唤醒等待中的弹出 SRB。
+3. **BackendRust 接管入口**
+   - `BackendContext::adopt_managed_disk_staging(target_id, timeout) -> AdoptOutcome`：
+     在 runtime 写锁内按 event id 顺序 `take_record_locked`，fragment 的 `(offset, Vec<u8>)`
+     move 给 media；有界 `try_write`（上限 3 s）；
+   - 返回 `{accepted, remaining, status}`；失败不改 staging（记录仍在，target 被拒绝移除）。
+4. **Media 独立缓冲**
+   - `Media` 增加 `fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<(), BackendError>`；
+     默认实现按顺序 `write_locked`（文件/内存盘，本地毫秒级）；
+   - `NetworkMedia` 覆盖：入 `AdoptedQueue`（`Mutex<VecDeque>` + `Condvar` + stop），
+     由每个网络盘一个常驻 worker 逐条 `write_locked`；失败放回队首，等会话恢复重试；
+   - `cache_busy()` 改为 `cache 脏 || adopted 非空`；
+   - 结构改为 `Arc<NetworkMediaInner>` + `Weak` 给 worker；`Media` 实现转发。
+5. **驱动侧弹出时序**
+   - `START STOP UNIT`(LoEj) 不再立即完成：先完成事件槽，再把 SRB 排进 flush worker；
+   - worker：等 `PendingWriteCount==0`（有界）→ 触发应用接管 → 等 `AdoptStagingAck`
+     （上限 3 s）→ 成功完成 SRB，失败/超时以错误完成；
+   - `HwUnitControl` / unit PnP 移除没有可拒绝的返回：尽力接管，失败记诊断后继续移除。
+6. **应用侧接入**
+   - `apply_target_removed`：收到事件后先 `adopt`，再 `remove_managed_disk_with_media`，
+     然后按 `cache_busy()` 决定停泊/未挂载；接管失败按现行为收尾并记诊断；
+   - 发送 `AdoptStagingAck` 给驱动；
+   - 同步中/停止/退出/互斥逻辑保持现状，只让 `cache_busy()` 覆盖独立缓冲。
+7. **文档与归档**
+   - 结果写 `docs/progress/`；`docs/protocols/driver-app/io-lifecycle.md` 同步
+     “弹出 = 系统 flush 边界 + 接管边界”。
 
 ## 4. 实现细节
 
-- 停泊的介质放在 `DiskRuntime.media`，与内存盘用法一致；`Syncing` 期间只有
-  “完成 / 停止 / 删除确认丢弃”能取走它。
-- 完成判定只看 `media.cache_busy()`（cache 脏块归零），由现有 100 ms runtime watcher
-  采样，不新增线程。
-- 停止复用 `Cache::drop` 的停止路径；`discard_pending()` 只置标记，`Drop` 里关闭
-  本地会话绑定唤醒等待网络的 worker。
-- 网络会话（`NetworkClientState` 里的逻辑会话）在停止、拔出、同步中都保持不动。
+- **接管只做所有权转移**：不碰 cache、不写远端；staging 记录与 slot buffer 的所有权
+  一次性 move，微秒级。
+- **顺序**：按 event id 升序取（`BTreeMap` 迭代序），与 commit 线程的响应顺序一致，
+  同一 offset 不颠倒；取记录与 commit 线程互斥，不会重复提交。
+- **flush 与接管的先后**：先等 `PendingWriteCount==0`（系统已把脏块交给应用），
+  再接管 staging；这样接管的是“系统 flush 之后仍未 commit 的残余”，语义最干净。
+- **失败语义**：3 s 内未完成接管/未收到 ack → SRB 以错误完成 → 系统弹出失败，
+  设备保留；staging 不动；应用不改变状态。
+- **接管后的数据流**：`AdoptedQueue` 跟着 media 走；`同步中` 期间 worker 继续写；
+  停止/冷拔/退出清空队列并停 worker（退出有界，一个 `ensure_currently_usable` 周期）。
+- **本地盘**：默认 `adopt_pending` 直接 `write_locked`（文件 fsync/内存拷贝，毫秒级），
+  失败则拒绝弹出。
+- **Direct 网络盘**：同样入队，worker 直连远端慢慢写；`cache_busy()` 覆盖队列，
+  所以 Direct 盘也能进“同步中”。
+- **不新增状态**：对用户只区分“已挂载 / 同步中 / 未挂载”；诊断里可以分项显示
+  cache 脏块数与独立缓冲条数。
 
 ## 5. 测试工作
 
-- 已通过：4 项单元测试；客户端 121 项中 120 通过；SCSI/KMDF 0 警告；
-  `pnpm build` 通过；VM 上冷拔（含阻塞场景，修复后不再挂起）与会话断开保持状态已确认。
-- 待做：上一节 1–3。
-- 观察点：同步中切网络后的会话状态、停止后 worker 是否及时退出、冷拔后
-  重挂载是否复用同一 target。
+- 单元测试：
+  - adopt 顺序与去重、move 后 staging 为空；
+  - `AdoptedQueue` 排干后 `cache_busy=false`；停止清队列并停 worker；
+  - 失败重试不丢条目、重试计数增长；
+  - 本地 media 的默认 `adopt_pending` 成功/失败路径；
+  - `apply_target_removed`：接管成功 → 同步中；接管失败 → 按现行为并记诊断。
+- 协议/驱动：`AdoptStagingAck` 的匹配与超时完成（VM 上验证）。
+- VM 端到端：
+  - 策略矩阵（见验收表）；
+  - 阻塞 cache（fault proxy 丢弃 `write-at` 响应）→ 系统弹出 → 同步中 → 恢复后自动完成；
+  - 同步中断网/恢复、停止、退出确认、同步中挂载/删除被拒；
+  - 冷拔、内存/文件盘弹出回归；
+  - 写 1 GiB 后经各路径拔出，重挂载哈希比对。
+- 构建回归：SCSI/KMDF 0 警告、客户端 `cargo test`、`pnpm build`。
 
 ## 6. 开发原则
 
 本轮逐条遵循 [`docs/development/development-principles.md`](../development/development-principles.md)，
 每条只写本轮的具体约束：
 
-- **1. 极简核心**：不新增线程/协议；完成判定复用 watcher 与 `cache_busy()`。
-- **2. 激进更新**：CM 拔出代码与 5 s 超时已直接删除，不保留开关。
-- **3. 单一来源**：未提交数据只看 `media.cache_busy()`；状态只由 runtime 持有。
-- **4. 边界检查**：`Syncing` 下的挂载/编辑/删除在命令层拒绝，不只靠 UI。
-- **5. 结构重构与层次依赖**：状态在 `state/disk_runtime.rs`，事件处理在
-  `workflow/backend_runtime`，完成判定在 `workflow/runtime_disk.rs`，UI 只做映射。
-- **6. 删除优先**：`eject.rs`、超时辅助、`disk-in-use` 分支已删除。
-- **7. 测试覆盖**：已覆盖停泊、收尾、停止、拒绝；端到端待补。
-- **8. 文档跟随实现**：完成项已写入 `docs/progress/2026-11-18.md`；io-lifecycle.md
-  的语义同步仍待办。
-- **9. 语言风格**：沿用 `target`、`media`、`cache`、`sync`、`pending` 等术语。
+- **1. 极简核心**：接管只新增一条命令和 media 的一个队列，不新增线程模型（每盘一个
+  worker，随 media 生命周期），不改协议语义。
+- **2. 激进更新**：`cache_busy()` 直接合并独立缓冲，不留两套“忙”判定；不需要的
+  abort/取消实验已删除，不再回补。
+- **3. 单一来源**：未提交数据只由 media 持有（cache + adopted）；驱动只认
+  `AdoptStagingAck`；UI 只读状态。
+- **4. 边界检查**：接管有 3 s 上限；失败即拒绝弹出；`AdoptStagingAck` 必须匹配
+  target 与在等 SRB，不匹配直接丢弃。
+- **5. 结构重构与层次依赖**：协议在 `shared/`，命令处理在 miniport `control/`，
+  接管在 `BackendRust/runtime`，队列在 `NetworkMedia`，事件编排在
+  `workflow/backend_runtime`；不把 cache 细节渗进驱动。
+- **6. 删除优先**：不为兼容保留旧“事件后抢锁”路径；接管只有命令路径一个入口。
+- **7. 测试覆盖**：上面列出的单测 + VM 矩阵；失败路径（接管超时、ack 超时、
+  写失败退回）都要有覆盖。
+- **8. 文档跟随实现**：完成项写 `docs/progress/`，本文件只保留未完成项；
+  io-lifecycle.md 随实现更新。
+- **9. 语言风格**：沿用 `target`、`media`、`staging`、`adopt`、`sync`、`pending`；
+  按 `docs/rules/documentation-rules.md` 检查新增段落。
 
-本轮附加约束（不属于仓库开发原则）：冷拔语义明确为“物理拔盘”，应用不承诺系统缓存
-落盘；同步中允许与会话重连共存，断网只暂停不丢数据；停止由用户承担数据丢失。
+本轮附加约束（不属于仓库开发原则）：冷拔保持 alpha6.1；同步中允许与会话重连共存；
+停止由用户承担数据丢失；接管失败优先于丢数据。
