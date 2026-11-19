@@ -1,6 +1,7 @@
 # 网络盘安全弹出与“同步中”完整计划
 
-状态：当前轮；策略页验证已完成（见 `docs/progress/2026-11-19.md`），staging 接管未实现，其余已落地。
+状态：当前轮；策略页验证与接管握手实现完成（见 `docs/progress/2026-11-19.md`），
+剩余：带 staging 积压的弹出与“同步中”排空回归、INF 接入 setup/打包。
 执行同时遵循：
 
 - [`docs/development/development-principles.md`](../development/development-principles.md)
