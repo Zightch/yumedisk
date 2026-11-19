@@ -68,7 +68,7 @@ impl<R: AtIo + 'static> Cache<R> {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn read_right_block(
         &self,
         offset: u64,
@@ -89,7 +89,7 @@ impl<R: AtIo + 'static> Cache<R> {
         )
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn write_right_block(&self, offset: u64, data: &[u8]) -> Result<(), CacheError> {
         self.layout.validate_right_io(offset, data.len())?;
         Self::execute_right_write(

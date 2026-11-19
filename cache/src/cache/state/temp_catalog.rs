@@ -59,15 +59,20 @@ impl TempCatalog {
     }
 
     pub(super) fn live_count(&self) -> usize {
+        self.alive_temp_block_indices().count()
+    }
+
+    pub(super) fn alive_temp_block_indices(&self) -> impl Iterator<Item = u64> + '_ {
         self.spilled_dirty
-            .values()
-            .filter(|spilled| spilled.lifecycle == TempLifecycle::Alive)
-            .count()
-            + self
-                .resident_temp
-                .values()
-                .filter(|temp| temp.lifecycle == TempLifecycle::Alive)
-                .count()
+            .iter()
+            .filter(|(_, spilled)| spilled.lifecycle == TempLifecycle::Alive)
+            .map(|(&block_index, _)| block_index)
+            .chain(
+                self.resident_temp
+                    .iter()
+                    .filter(|(_, temp)| temp.lifecycle == TempLifecycle::Alive)
+                    .map(|(&block_index, _)| block_index),
+            )
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

@@ -139,14 +139,16 @@ pub struct CacheActivitySnapshot {
 
 | 方法 | 说明 |
 | --- | --- |
-| `is_busy()` | 只要还有 dirty block、temp op 或 `pre_write` 元素就返回 `true` |
+| `is_busy()` | 只要 `dirty_block_count > 0` 就返回 `true`，表示还有没写到远端的脏数据 |
 
 字段语义补充：
 
 - `dirty_block_count`
-  - 当前聚合 resident dirty、`Alive temp` 和 `pre_write` 元素数
+  - 按 `block_index` 去重后的脏块数
+  - 来源是 resident dirty 块、`Alive temp` 块和 `pre_write` 元素；同一块同时出现在多个来源时只计一次
 - `active_temp_op_count`
   - 当前 active temp 操作数，包括 `SnapshotWrite / Flush / Delete`
+  - 只用于观测，不参与 `is_busy()` 判定
 - `pre_write_count`
   - 当前 `pre_write` 元素数
 
@@ -162,7 +164,9 @@ pub struct CacheActivitySnapshot {
 | --- | --- |
 | `cache_alive` | 句柄还指着一个活着的 cache |
 | `state_available` | 本次取到了运行时状态 |
-| `dirty_block_count` / `active_temp_op_count` / `pre_write_count` | 与 `CacheActivitySnapshot` 同义 |
+| `dirty_block_count` | 按 `block_index` 去重后的脏块数，与 `CacheActivitySnapshot` 同义 |
+| `active_temp_op_count` | 当前 active temp 操作数，只用于观测，不参与 busy 判定 |
+| `pre_write_count` | 当前 `pre_write` 元素数，与 `CacheActivitySnapshot` 同义 |
 | `temp_live_count` | 当前 `Alive temp` 数 |
 | `temp_flush_in_flight_count` | 当前处理中的 temp flush 数 |
 | `foreground_dirty_eviction_waiters` | 正在等 dirty 淘汰的前台请求数 |
@@ -314,7 +318,6 @@ pub struct CacheConfig {
 - `cache/execution.rs`
 - `cache/heavy_io_gate.rs`
 - `cache/lifecycle.rs`
-- `cache/right_io.rs`
 - `cache/diagnostics.rs`
 - `cache/state/actions.rs`
 - `cache/state/temp_catalog.rs`
@@ -327,7 +330,11 @@ pub struct CacheConfig {
 - `cache/orchestration/planning.rs`
 - `cache/orchestration/foreground.rs`
 - `cache/orchestration/jobs.rs`
-- `cache/orchestration/worker.rs`
+- `cache/orchestration/worker/spawn.rs`
+- `cache/orchestration/worker/scheduler.rs`
+- `cache/orchestration/worker/executor.rs`
+- `cache/orchestration/worker/send.rs`
+- `cache/orchestration/worker/jobs.rs`
 - `cache/orchestration/transitions.rs`
 - `temp/backend.rs`
 - `temp/file.rs`
@@ -336,11 +343,11 @@ pub struct CacheConfig {
 其中：
 
 - `foreground` 只负责前台循环、排队、等待和重判
-- `jobs` 只负责 exec/send 队列
+- `jobs` 只负责 exec/send 队列；`worker/jobs.rs` 只放 worker 侧的任务转换、回复与唤醒辅助
 - `execution` 是唯一同步重 I/O 落点
 - `transitions` 是跨 resident / pre_write / temp catalog / waiter 状态迁移的统一提交口
 - `lifecycle.rs` 只放 `wait_for_quiesce` / `flush_and_wait` 与 `Drop`
-- `right_io.rs` 只放实际 I/O 调用：块拷贝、右侧整块读写、temp 读写删，以及它们与 `HeavyIoGate` 的配合
+- `worker` 目录按角色拆成 spawn / scheduler / executor / send：`spawn` 创建线程，`scheduler` 只做动作选择与派发，`executor` 处理 exec job，`send` 只处理 temp flush
 - `diagnostics.rs` 只放诊断句柄与快照采集
 
 对应组件文档：

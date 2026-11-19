@@ -45,7 +45,6 @@ pub struct Cache<R> {
     resident_admission_changed: Arc<Condvar>,
     temp_budget_changed: Arc<Condvar>,
     producer_changed: Arc<Condvar>,
-    send_changed: Arc<Condvar>,
     jobs: Arc<JobRuntime>,
     heavy_io_gate: Arc<HeavyIoGate>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -118,7 +117,6 @@ impl<R: AtIo + 'static> Cache<R> {
         let resident_admission_changed = Arc::new(Condvar::new());
         let temp_budget_changed = Arc::new(Condvar::new());
         let producer_changed = Arc::new(Condvar::new());
-        let send_changed = Arc::new(Condvar::new());
         let jobs = Arc::new(JobRuntime::default());
         let heavy_io_gate = Arc::new(HeavyIoGate::new());
         let right = Arc::new(right);
@@ -131,7 +129,6 @@ impl<R: AtIo + 'static> Cache<R> {
             Arc::clone(&resident_admission_changed),
             Arc::clone(&temp_budget_changed),
             Arc::clone(&producer_changed),
-            Arc::clone(&send_changed),
             Arc::clone(&jobs),
             Arc::clone(&heavy_io_gate),
             deps.temp_clone(),
@@ -154,7 +151,6 @@ impl<R: AtIo + 'static> Cache<R> {
             resident_admission_changed,
             temp_budget_changed,
             producer_changed,
-            send_changed,
             jobs,
             heavy_io_gate,
             right,
@@ -222,18 +218,11 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     fn notify_runtime_waiters_and_workers(&self) {
         self.notify_runtime_waiters();
         self.temp_budget_changed.notify_one();
         self.producer_changed.notify_one();
-        self.send_changed.notify_all();
         self.jobs.notify_all();
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn layout(&self) -> &TouchedLayout {
-        &self.layout
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -371,7 +360,6 @@ impl<R: AtIo + 'static> Cache<R> {
         drop(state);
         self.notify_runtime_waiters();
         self.producer_changed.notify_one();
-        self.send_changed.notify_all();
         Ok(())
     }
 }

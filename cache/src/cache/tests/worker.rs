@@ -534,3 +534,76 @@ fn spilled_dirty_write_miss_installs_from_temp_without_remote_read() {
     gate.open(HookPoint::BeforeRightWrite);
     cache.wait_for_quiesce(Duration::from_secs(2)).unwrap();
 }
+
+#[test]
+fn worker_drains_expired_pre_write_without_flush_request() {
+    let temp_dir = TestTempDir::with_prefix("cache-prewrite-natural-ttl");
+    let right = MockAtIo::with_len(128);
+    let mut config = test_config(32);
+    config.dirty_scan_interval = Duration::from_millis(20);
+    config.pre_write_ttl = Duration::from_millis(100);
+    config.temp_dir = temp_dir.path().to_path_buf();
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    cache.write_locked(4, &[200, 201, 202]).unwrap();
+    {
+        let state = cache.state.lock().unwrap();
+        assert!(state.pre_write.lookup(0).is_some());
+        assert!(!state.force_flush_requested);
+    }
+
+    wait_until(Duration::from_secs(2), || {
+        let state = cache.state.lock().unwrap();
+        state.pre_write.lookup(0).is_none()
+            && state.temp_catalog.spilled_dirty.is_empty()
+            && state.temp_catalog.resident_temp.is_empty()
+    });
+
+    assert_eq!(
+        right.storage_slice(0, 8),
+        vec![0, 1, 2, 3, 200, 201, 202, 7]
+    );
+}
+
+#[test]
+fn activity_is_busy_while_failed_temp_flush_retries() {
+    let temp_dir = TestTempDir::with_prefix("cache-flush-failure-busy");
+    let failures = IoFailureController::new();
+    let rule_id =
+        failures.fail_persistently(IoOperation::Write, Some(0), CacheError::NotImplemented);
+    let right =
+        MemoryAtIo::with_failures(32, test_bytes(128), IoTimings::default(), failures.clone());
+    let mut config = test_config(32);
+    config.dirty_scan_interval = Duration::from_millis(20);
+    config.pre_write_ttl = Duration::from_millis(100);
+    config.temp_dir = temp_dir.path().to_path_buf();
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    cache.write_locked(4, &[200, 201, 202]).unwrap();
+
+    wait_until(Duration::from_secs(2), || {
+        let state = cache.state.lock().unwrap();
+        state.temp_catalog.spilled_dirty.get(&0)
+            == Some(&SpilledDirty {
+                valid_len: 32,
+                lifecycle: TempLifecycle::Alive,
+                reader_count: 0,
+            })
+    });
+
+    let snapshot = cache.activity_snapshot();
+    assert_eq!(snapshot.dirty_block_count, 1);
+    assert!(snapshot.is_busy());
+    assert_eq!(right.storage_slice(0, 8), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+    assert!(failures.clear_rule(rule_id));
+    cache.wait_for_quiesce(Duration::from_secs(2)).unwrap();
+
+    let snapshot = cache.activity_snapshot();
+    assert_eq!(snapshot.dirty_block_count, 0);
+    assert!(!snapshot.is_busy());
+    assert_eq!(
+        right.storage_slice(0, 8),
+        vec![0, 1, 2, 3, 200, 201, 202, 7]
+    );
+}

@@ -254,6 +254,38 @@ fn activity_snapshot_is_idle_when_no_dirty_data_or_temp_ops_exist() {
 }
 
 #[test]
+fn activity_snapshot_deduplicates_resident_dirty_and_resident_temp() {
+    let temp_dir = TestTempDir::with_prefix("cache-activity-dedup");
+    let right = MockAtIo::with_len(128);
+    let mut config = test_config(32);
+    config.dirty_scan_interval = Duration::from_secs(60);
+    config.temp_dir = temp_dir.path().to_path_buf();
+    let cache = Cache::new(config, right).unwrap();
+
+    {
+        let mut state = cache.state.lock().unwrap();
+        state
+            .resident
+            .insert_loading_placeholder(0, 32, LoadState::LoadingRemote)
+            .unwrap();
+        state.resident.finish_remote_load(0, vec![0u8; 32]).unwrap();
+        state.resident.mark_dirty_ranges(0, &[0..4]).unwrap();
+        state.temp_catalog.resident_temp.insert(
+            0,
+            ResidentTemp {
+                lifecycle: TempLifecycle::Alive,
+            },
+        );
+    }
+
+    let snapshot = cache.activity_snapshot();
+    assert_eq!(snapshot.dirty_block_count, 1);
+    assert_eq!(snapshot.active_temp_op_count, 0);
+    assert_eq!(snapshot.pre_write_count, 0);
+    assert!(snapshot.is_busy());
+}
+
+#[test]
 fn configured_block_size_controls_right_io_granularity() {
     let temp_dir = TestTempDir::with_prefix("cache-block-size");
     let right = MemoryAtIo::from_bytes(16, test_bytes(96));

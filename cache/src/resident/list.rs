@@ -28,10 +28,6 @@ impl IndexedList {
         self.len
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     pub(crate) fn front_value(&self) -> Option<u64> {
         self.head
             .and_then(|node| self.node(node).map(|entry| entry.value))
@@ -169,7 +165,7 @@ mod tests {
         assert_eq!(list.pop_front(), Some(2));
         assert_eq!(list.pop_front(), Some(3));
         assert_eq!(list.pop_front(), None);
-        assert!(list.is_empty());
+        assert_eq!(list.len(), 0);
     }
 
     #[test]

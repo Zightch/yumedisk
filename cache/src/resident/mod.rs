@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 mod list;
 
 use std::collections::HashMap;
@@ -64,36 +62,12 @@ impl BlockEntry {
             },
         }
     }
-
-    fn new_ready(data: Vec<u8>, queue_ref: QueueRef, valid_len: usize) -> Self {
-        Self {
-            data: data.into_boxed_slice(),
-            state: BlockState {
-                queue_ref,
-                load_state: LoadState::Ready,
-                dirty_ranges: Vec::new(),
-                pending_patches: Vec::new(),
-                valid_len,
-            },
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EvictedBlock {
     pub(crate) block_index: u64,
     pub(crate) entry: BlockEntry,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InsertResult {
-    pub(crate) evicted: Option<EvictedBlock>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BeginLoadResult {
-    Started,
-    Wait,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,16 +120,13 @@ impl TwoQueueResident {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.blocks.len()
     }
 
     pub(crate) fn get(&self, block_index: u64) -> Option<&BlockEntry> {
         self.blocks.get(&block_index)
-    }
-
-    pub(crate) fn get_mut(&mut self, block_index: u64) -> Option<&mut BlockEntry> {
-        self.blocks.get_mut(&block_index)
     }
 
     pub(crate) fn is_quiescent(&self) -> bool {
@@ -166,53 +137,11 @@ impl TwoQueueResident {
         })
     }
 
-    pub(crate) fn dirty_block_count(&self) -> usize {
-        self.blocks
-            .values()
-            .filter(|entry| {
-                !entry.state.dirty_ranges.is_empty() || !entry.state.pending_patches.is_empty()
-            })
-            .count()
-    }
-
-    pub(crate) fn insert_ready(
-        &mut self,
-        block_index: u64,
-        data: Vec<u8>,
-        valid_len: usize,
-    ) -> Result<InsertResult, CacheError> {
-        self.validate_insert(block_index, data.len(), valid_len)?;
-
-        let evicted = if self.fifo.len() == self.fifo_capacity {
-            self.evict_fifo_head()?
-        } else {
-            None
-        };
-
-        let node = self.fifo.push_back(block_index);
-        let entry = BlockEntry::new_ready(data, QueueRef::Fifo(node), valid_len);
-        let replaced = self.blocks.insert(block_index, entry);
-        debug_assert!(replaced.is_none());
-        Ok(InsertResult { evicted })
-    }
-
-    pub(crate) fn begin_remote_load(
-        &mut self,
-        block_index: u64,
-        valid_len: usize,
-    ) -> Result<BeginLoadResult, CacheError> {
-        self.validate_loading_insert(block_index, valid_len)?;
-
-        if self.fifo.len() == self.fifo_capacity {
-            if !self.can_evict_fifo_head_for_insert()? {
-                return Ok(BeginLoadResult::Wait);
-            }
-
-            let _ = self.evict_fifo_head()?;
-        }
-
-        self.insert_loading_placeholder(block_index, valid_len, LoadState::LoadingRemote)?;
-        Ok(BeginLoadResult::Started)
+    pub(crate) fn dirty_block_indices(&self) -> impl Iterator<Item = u64> + '_ {
+        self.blocks.iter().filter_map(|(&block_index, entry)| {
+            (!entry.state.dirty_ranges.is_empty() || !entry.state.pending_patches.is_empty())
+                .then_some(block_index)
+        })
     }
 
     pub(crate) fn insert_loading_placeholder(
@@ -553,26 +482,6 @@ impl TwoQueueResident {
         self.lru.values_from_head()
     }
 
-    fn validate_insert(
-        &self,
-        block_index: u64,
-        data_len: usize,
-        valid_len: usize,
-    ) -> Result<(), CacheError> {
-        if self.blocks.contains_key(&block_index) {
-            return Err(CacheError::ResidentBlockAlreadyExists { block_index });
-        }
-
-        if data_len != self.block_size {
-            return Err(CacheError::InvalidBlockDataLength {
-                expected: self.block_size,
-                actual: data_len,
-            });
-        }
-
-        self.validate_valid_len(valid_len)
-    }
-
     fn validate_loading_insert(
         &self,
         block_index: u64,
@@ -596,24 +505,6 @@ impl TwoQueueResident {
         Ok(())
     }
 
-    fn can_evict_fifo_head_for_insert(&self) -> Result<bool, CacheError> {
-        let block_index = self
-            .fifo
-            .front_value()
-            .ok_or(CacheError::InvariantViolation(
-                "fifo missing head while insert path reports full",
-            ))?;
-        let entry = self
-            .blocks
-            .get(&block_index)
-            .ok_or(CacheError::InvariantViolation(
-                "resident block missing for fifo insert victim",
-            ))?;
-        Ok(entry.state.load_state == LoadState::Ready
-            && entry.state.dirty_ranges.is_empty()
-            && entry.state.pending_patches.is_empty())
-    }
-
     fn can_evict_lru_head_for_promotion(&self) -> Result<bool, CacheError> {
         let block_index = self
             .lru
@@ -630,21 +521,6 @@ impl TwoQueueResident {
         Ok(entry.state.load_state == LoadState::Ready
             && entry.state.dirty_ranges.is_empty()
             && entry.state.pending_patches.is_empty())
-    }
-
-    fn evict_fifo_head(&mut self) -> Result<Option<EvictedBlock>, CacheError> {
-        let block_index = match self.fifo.pop_front() {
-            Some(block_index) => block_index,
-            None => return Ok(None),
-        };
-
-        let entry = self
-            .blocks
-            .remove(&block_index)
-            .ok_or(CacheError::InvariantViolation(
-                "resident block missing after fifo head eviction",
-            ))?;
-        Ok(Some(EvictedBlock { block_index, entry }))
     }
 
     fn evict_lru_head(&mut self) -> Result<Option<EvictedBlock>, CacheError> {
@@ -703,7 +579,7 @@ impl TwoQueueResident {
 
 #[cfg(test)]
 mod tests {
-    use super::{BeginLoadResult, LoadState, QueueRef, TwoQueueResident};
+    use super::{LoadState, QueueRef, TwoQueueResident};
 
     fn resident(fifo_capacity: usize, lru_capacity: usize) -> TwoQueueResident {
         TwoQueueResident::new(fifo_capacity, lru_capacity, 8).unwrap()
@@ -713,12 +589,29 @@ mod tests {
         vec![fill; 8]
     }
 
+    fn insert_ready(
+        resident: &mut TwoQueueResident,
+        block_index: u64,
+        data: Vec<u8>,
+        valid_len: usize,
+    ) {
+        resident
+            .insert_loading_placeholder(block_index, valid_len, LoadState::LoadingRemote)
+            .unwrap();
+        resident.finish_remote_load(block_index, data).unwrap();
+    }
+
+    fn begin_loading(resident: &mut TwoQueueResident, block_index: u64, valid_len: usize) {
+        resident
+            .insert_loading_placeholder(block_index, valid_len, LoadState::LoadingRemote)
+            .unwrap();
+    }
+
     #[test]
     fn insert_ready_puts_new_block_into_fifo() {
         let mut resident = resident(2, 2);
-        let result = resident.insert_ready(7, block(7), 8).unwrap();
+        insert_ready(&mut resident, 7, block(7), 8);
 
-        assert!(result.evicted.is_none());
         assert_eq!(resident.fifo_values(), vec![7]);
         assert!(resident.lru_values().is_empty());
         assert_eq!(resident.len(), 1);
@@ -734,7 +627,7 @@ mod tests {
     #[test]
     fn fifo_hit_promotes_block_to_lru() {
         let mut resident = resident(2, 2);
-        resident.insert_ready(7, block(7), 8).unwrap();
+        insert_ready(&mut resident, 7, block(7), 8);
 
         let result = resident.record_hit(7).unwrap().unwrap();
         assert!(result.evicted.is_none());
@@ -750,9 +643,9 @@ mod tests {
     #[test]
     fn lru_hit_moves_block_to_tail() {
         let mut resident = resident(2, 2);
-        resident.insert_ready(1, block(1), 8).unwrap();
+        insert_ready(&mut resident, 1, block(1), 8);
         resident.record_hit(1).unwrap();
-        resident.insert_ready(2, block(2), 8).unwrap();
+        insert_ready(&mut resident, 2, block(2), 8);
         resident.record_hit(2).unwrap();
 
         assert_eq!(resident.lru_values(), vec![1, 2]);
@@ -764,15 +657,17 @@ mod tests {
     }
 
     #[test]
-    fn insert_ready_evicts_fifo_head_when_fifo_is_full() {
+    fn inserting_after_evicting_fifo_head_reuses_capacity() {
         let mut resident = resident(2, 2);
-        resident.insert_ready(1, block(1), 8).unwrap();
-        resident.insert_ready(2, block(2), 8).unwrap();
+        insert_ready(&mut resident, 1, block(1), 8);
+        insert_ready(&mut resident, 2, block(2), 8);
 
         assert_eq!(resident.select_insert_victim(), Some(1));
-        let result = resident.insert_ready(3, block(3), 8).unwrap();
+        let evicted = resident.evict_block(1).unwrap().unwrap();
+        assert_eq!(evicted.block_index, 1);
 
-        assert_eq!(result.evicted.unwrap().block_index, 1);
+        insert_ready(&mut resident, 3, block(3), 8);
+
         assert_eq!(resident.fifo_values(), vec![2, 3]);
         assert!(resident.get(1).is_none());
         assert_eq!(resident.len(), 2);
@@ -781,9 +676,9 @@ mod tests {
     #[test]
     fn promotion_evicts_lru_head_when_lru_is_full() {
         let mut resident = resident(2, 1);
-        resident.insert_ready(1, block(1), 8).unwrap();
+        insert_ready(&mut resident, 1, block(1), 8);
         resident.record_hit(1).unwrap();
-        resident.insert_ready(2, block(2), 8).unwrap();
+        insert_ready(&mut resident, 2, block(2), 8);
 
         assert_eq!(resident.select_promotion_victim(), Some(1));
         let result = resident.record_hit(2).unwrap().unwrap();
@@ -797,10 +692,10 @@ mod tests {
     #[test]
     fn fifo_hit_does_not_evict_dirty_lru_head() {
         let mut resident = resident(2, 1);
-        resident.insert_ready(1, block(1), 8).unwrap();
+        insert_ready(&mut resident, 1, block(1), 8);
         resident.record_hit(1).unwrap();
         resident.patch_ready_block(1, 0..1, &[9]).unwrap();
-        resident.insert_ready(2, block(2), 8).unwrap();
+        insert_ready(&mut resident, 2, block(2), 8);
 
         let result = resident.record_hit(2).unwrap().unwrap();
 
@@ -817,7 +712,7 @@ mod tests {
     #[test]
     fn promotion_does_not_copy_block_data() {
         let mut resident = resident(2, 2);
-        resident.insert_ready(9, block(9), 8).unwrap();
+        insert_ready(&mut resident, 9, block(9), 8);
         let before_ptr = resident.get(9).unwrap().data.as_ptr();
 
         resident.record_hit(9).unwrap();
@@ -829,7 +724,7 @@ mod tests {
     #[test]
     fn evict_block_uses_queue_ref_without_scanning() {
         let mut resident = resident(2, 2);
-        resident.insert_ready(5, block(5), 8).unwrap();
+        insert_ready(&mut resident, 5, block(5), 8);
         resident.record_hit(5).unwrap();
 
         let evicted = resident.evict_block(5).unwrap().unwrap();
@@ -840,12 +735,11 @@ mod tests {
     }
 
     #[test]
-    fn begin_remote_load_inserts_loading_placeholder_into_fifo() {
+    fn loading_placeholder_enters_fifo() {
         let mut resident = resident(2, 2);
 
-        let result = resident.begin_remote_load(11, 8).unwrap();
+        begin_loading(&mut resident, 11, 8);
 
-        assert_eq!(result, BeginLoadResult::Started);
         assert_eq!(resident.fifo_values(), vec![11]);
         let entry = resident.get(11).unwrap();
         assert_eq!(entry.state.load_state, LoadState::LoadingRemote);
@@ -853,24 +747,9 @@ mod tests {
     }
 
     #[test]
-    fn begin_remote_load_waits_when_fifo_head_is_still_loading() {
-        let mut resident = resident(1, 2);
-        assert_eq!(
-            resident.begin_remote_load(1, 8).unwrap(),
-            BeginLoadResult::Started
-        );
-
-        let result = resident.begin_remote_load(2, 8).unwrap();
-
-        assert_eq!(result, BeginLoadResult::Wait);
-        assert_eq!(resident.fifo_values(), vec![1]);
-        assert!(resident.get(2).is_none());
-    }
-
-    #[test]
     fn finish_remote_load_marks_placeholder_ready() {
         let mut resident = resident(2, 2);
-        resident.begin_remote_load(4, 8).unwrap();
+        begin_loading(&mut resident, 4, 8);
 
         resident.finish_remote_load(4, block(4)).unwrap();
 
@@ -882,7 +761,7 @@ mod tests {
     #[test]
     fn finish_remote_load_applies_pending_patches_and_marks_dirty() {
         let mut resident = resident(2, 2);
-        resident.begin_remote_load(4, 8).unwrap();
+        begin_loading(&mut resident, 4, 8);
         resident.enqueue_pending_patch(4, 2..5, &[9, 8, 7]).unwrap();
 
         resident.finish_remote_load(4, block(4)).unwrap();
@@ -897,7 +776,7 @@ mod tests {
     #[test]
     fn patch_ready_block_updates_data_without_copying_resident() {
         let mut resident = resident(2, 2);
-        resident.insert_ready(3, block(3), 8).unwrap();
+        insert_ready(&mut resident, 3, block(3), 8);
         let before_ptr = resident.get(3).unwrap().data.as_ptr();
 
         resident.patch_ready_block(3, 1..4, &[7, 8, 9]).unwrap();
@@ -911,7 +790,7 @@ mod tests {
     #[test]
     fn abort_remote_load_removes_loading_placeholder() {
         let mut resident = resident(2, 2);
-        resident.begin_remote_load(6, 8).unwrap();
+        begin_loading(&mut resident, 6, 8);
 
         resident.abort_remote_load(6).unwrap();
 

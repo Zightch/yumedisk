@@ -2,6 +2,8 @@ mod actions;
 mod temp_catalog;
 mod waiters;
 
+use std::collections::HashSet;
+
 use crate::pre_write::PreWriteCatalog;
 
 pub(super) use actions::{
@@ -41,10 +43,13 @@ impl CacheRuntimeState {
     }
 
     pub(super) fn activity_snapshot(&self) -> CacheActivitySnapshot {
+        let mut dirty_blocks = HashSet::new();
+        dirty_blocks.extend(self.resident.dirty_block_indices());
+        dirty_blocks.extend(self.temp_catalog.alive_temp_block_indices());
+        dirty_blocks.extend(self.pre_write.block_indices());
+
         CacheActivitySnapshot {
-            dirty_block_count: self.resident.dirty_block_count()
-                + self.temp_live_count()
-                + self.pre_write.len(),
+            dirty_block_count: dirty_blocks.len(),
             active_temp_op_count: self.temp_catalog.active_op_count(),
             pre_write_count: self.pre_write.len(),
         }

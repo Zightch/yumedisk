@@ -61,6 +61,10 @@ impl PreWriteCatalog {
         self.entries.len()
     }
 
+    pub(crate) fn block_indices(&self) -> impl Iterator<Item = u64> + '_ {
+        self.entries.keys().copied()
+    }
+
     pub(crate) fn has_capacity_for_new_entry(&self) -> bool {
         self.entries.len() < self.slots
     }
@@ -96,7 +100,6 @@ impl PreWriteCatalog {
         apply_patch(&mut entry.data, patch_range.clone(), patch_slice)?;
         merge_covered_range(&mut entry.covered_ranges, patch_range);
         entry.valid_len = valid_len;
-        entry.last_update_at = now;
         let became_full_block = entry.is_full_block(self.block_size);
         entry.lifecycle = if became_full_block {
             PreWriteLifecycle::FullPendingPromote

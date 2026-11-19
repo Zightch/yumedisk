@@ -7,7 +7,6 @@ pub(crate) struct TouchedLayout {
     block_size_bytes: u32,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TouchedBlock {
     pub(crate) block_index: u64,
@@ -47,7 +46,6 @@ impl TouchedLayout {
             .ok_or(CacheError::ArithmeticOverflow("block_base"))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn touched_blocks(
         &self,
         offset: u64,
@@ -110,7 +108,6 @@ impl TouchedLayout {
         Ok(blocks)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn validate_right_io(&self, offset: u64, length: usize) -> Result<(), CacheError> {
         let block_size_u64 = self.block_size_u64();
         let block_size = self.block_size_usize()?;
@@ -126,7 +123,6 @@ impl TouchedLayout {
     }
 }
 
-#[allow(dead_code)]
 impl TouchedBlock {
     pub(crate) fn block_range(&self) -> Range<usize> {
         self.block_offset..self.block_offset + self.valid_len
@@ -160,29 +156,6 @@ impl TouchedBlock {
         }
 
         buffer[self.buffer_range()].copy_from_slice(&block[self.block_range()]);
-        Ok(())
-    }
-
-    pub(crate) fn patch_into_block(&self, data: &[u8], block: &mut [u8]) -> Result<(), CacheError> {
-        let buffer_end = self.buffer_offset + self.valid_len;
-        if data.len() < buffer_end {
-            return Err(CacheError::BufferTooSmall {
-                context: "request write buffer",
-                expected: buffer_end,
-                actual: data.len(),
-            });
-        }
-
-        let block_end = self.block_offset + self.valid_len;
-        if block.len() < block_end {
-            return Err(CacheError::BufferTooSmall {
-                context: "block write slice",
-                expected: block_end,
-                actual: block.len(),
-            });
-        }
-
-        block[self.block_range()].copy_from_slice(&data[self.buffer_range()]);
         Ok(())
     }
 }
@@ -257,16 +230,5 @@ mod tests {
 
         touched[0].copy_from_block(&block, &mut buffer).unwrap();
         assert_eq!(&buffer[..], &[3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-    }
-
-    #[test]
-    fn touched_block_patch_into_block_uses_mapped_ranges() {
-        let layout = TouchedLayout::new(16).unwrap();
-        let mut block = [0u8; 16];
-        let data = [9u8, 8, 7, 6, 5];
-        let touched = layout.touched_blocks(6, data.len()).unwrap();
-
-        touched[0].patch_into_block(&data, &mut block).unwrap();
-        assert_eq!(&block[6..11], &data);
     }
 }

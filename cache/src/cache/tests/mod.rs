@@ -14,6 +14,7 @@ pub(super) use super::Cache;
 pub(super) use super::state::{
     ActiveTempOp, ResidentTemp, SpilledDirty, TempLifecycle, TempOpKind,
 };
+pub(super) use crate::resident::LoadState;
 pub(super) use crate::test_support::{
     HookPoint, IoFailureController, IoOperation, IoTimings, ManualGateController, MemoryAtIo,
     QueueKindSnapshot, TempFailureController, TempFaultOperation, TestHooks, TestTempDir,

@@ -52,7 +52,6 @@ pub(crate) struct PreWriteLookup {
 pub(crate) struct PreWriteEntry {
     pub(crate) valid_len: usize,
     pub(crate) first_write_at: Instant,
-    pub(crate) last_update_at: Instant,
     pub(crate) lifecycle: PreWriteLifecycle,
     pub(crate) covered_ranges: Vec<Range<usize>>,
     pub(crate) data: Box<[u8]>,
@@ -64,7 +63,6 @@ impl PreWriteEntry {
         Self {
             valid_len,
             first_write_at: now,
-            last_update_at: now,
             lifecycle: PreWriteLifecycle::OpenPartial,
             covered_ranges: Vec::new(),
             data: vec![0; block_size].into_boxed_slice(),

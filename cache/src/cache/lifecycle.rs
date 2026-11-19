@@ -56,7 +56,6 @@ impl<R: AtIo + 'static> Cache<R> {
             state.force_flush_requested = true;
             self.notify_runtime_waiters();
             self.producer_changed.notify_one();
-            self.send_changed.notify_all();
             self.jobs.notify_all();
 
             let now = Instant::now();
@@ -91,7 +90,6 @@ impl<R> Drop for Cache<R> {
                 self.resident_admission_changed.notify_all();
                 self.temp_budget_changed.notify_all();
                 self.producer_changed.notify_all();
-                self.send_changed.notify_all();
                 self.jobs.notify_all();
             }
             Err(poisoned) => {
@@ -102,7 +100,6 @@ impl<R> Drop for Cache<R> {
                 self.resident_admission_changed.notify_all();
                 self.temp_budget_changed.notify_all();
                 self.producer_changed.notify_all();
-                self.send_changed.notify_all();
                 self.jobs.notify_all();
             }
         }
