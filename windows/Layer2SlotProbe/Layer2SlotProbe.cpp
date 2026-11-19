@@ -215,6 +215,10 @@ static bool SendManagementCommand(
 
 static bool QuerySession(HANDLE control, UINT64* sessionId)
 {
+    /* QueryKmdfInfo takes no request payload but writes YUMEDISK_KMDF_INFO
+       back through the same buffer, so the vector is sized for the response
+       while Header.Size stays at the base message length. */
+    const size_t responseSize = YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_KMDF_INFO);
     std::vector<unsigned char> message;
     BuildMessage(
         message,
@@ -222,7 +226,8 @@ static bool QuerySession(HANDLE control, UINT64* sessionId)
         0,
         0,
         0,
-        sizeof(YUMEDISK_KMDF_INFO));
+        0);
+    message.resize(responseSize, 0);
     DWORD transferred = 0;
     if (!SendManagementCommand(control, message, nullptr, 0, &transferred) ||
         transferred < YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_KMDF_INFO)) {
