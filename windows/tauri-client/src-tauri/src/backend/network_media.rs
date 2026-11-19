@@ -1,9 +1,13 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread;
+use std::time::Duration;
 
 use backend_rust::BackendError;
 use backend_rust::Media;
@@ -26,6 +30,10 @@ use crate::diagnostics::SnapshotRegistrations as DiagnosticRegistrations;
 struct DiagnosticRegistrations;
 
 pub struct NetworkMedia {
+    inner: Arc<NetworkMediaInner>,
+}
+
+struct NetworkMediaInner {
     remote_disk_id: String,
     disk_size_bytes: u64,
     read_only: bool,
@@ -34,7 +42,111 @@ pub struct NetworkMedia {
     path: Option<MediaPath>,
     /* 冷拔/停止时置位：Drop 不再等待远端提交，直接丢弃 cache。 */
     discard_pending: AtomicBool,
+    /* 系统弹出时从 staging 接管的记录：先排队，交给每盘一个 worker 慢慢写。 */
+    adopted: AdoptedQueue,
     _diagnostic_registrations: DiagnosticRegistrations,
+}
+
+/* 接管缓冲。只保存“已 ack、未提交”的记录；worker 逐条写回 media。
+   与 cache 的脏块各自独立：cache_busy() 不看这里，adopted_count() 也不看 cache。 */
+struct AdoptedQueue {
+    state: Arc<AdoptedQueueState>,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+struct AdoptedQueueState {
+    queue: Mutex<VecDeque<(u64, Vec<u8>)>>,
+    changed: Condvar,
+    stop: AtomicBool,
+    pending: AtomicUsize,
+}
+
+impl AdoptedQueue {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(AdoptedQueueState {
+                queue: Mutex::new(VecDeque::new()),
+                changed: Condvar::new(),
+                stop: AtomicBool::new(false),
+                pending: AtomicUsize::new(0),
+            }),
+            thread: Mutex::new(None),
+        }
+    }
+
+    fn pending(&self) -> usize {
+        self.state.pending.load(Ordering::Acquire)
+    }
+
+    fn enqueue(&self, writes: Vec<(u64, Vec<u8>)>, weak: Weak<NetworkMediaInner>) {
+        let count = writes.len();
+        {
+            let mut queue = self.state.queue.lock().expect("adopted queue poisoned");
+            queue.extend(writes);
+        }
+        if count == 0 {
+            return;
+        }
+        self.state.pending.fetch_add(count, Ordering::AcqRel);
+        self.state.changed.notify_all();
+        self.ensure_worker(weak);
+    }
+
+    fn ensure_worker(&self, weak: Weak<NetworkMediaInner>) {
+        let mut slot = self.thread.lock().expect("adopted worker poisoned");
+        if slot.is_some() {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        *slot = Some(thread::spawn(move || run_adopted_worker(state, weak)));
+    }
+
+    fn shutdown(&self) {
+        self.state.stop.store(true, Ordering::Release);
+        self.state.changed.notify_all();
+    }
+}
+
+/* worker 只持有 Weak：媒体 Drop 时强引用归零，worker 在下一轮 upgrade 失败后退出。
+   等待期间不持有 Inner（只拿队列的 Arc），否则 Drop 永远不会发生。 */
+fn run_adopted_worker(state: Arc<AdoptedQueueState>, weak: Weak<NetworkMediaInner>) {
+    loop {
+        let item = {
+            let mut queue = state.queue.lock().expect("adopted queue poisoned");
+            loop {
+                if state.stop.load(Ordering::Acquire) && queue.is_empty() {
+                    return;
+                }
+                if let Some(item) = queue.pop_front() {
+                    break Some(item);
+                }
+                let (guard, _) = state
+                    .changed
+                    .wait_timeout(queue, Duration::from_millis(500))
+                    .expect("adopted queue poisoned");
+                queue = guard;
+            }
+        };
+
+        let Some((offset, data)) = item else {
+            return;
+        };
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        match inner.write_locked(offset, &data) {
+            Ok(()) => {
+                state.pending.fetch_sub(1, Ordering::AcqRel);
+            }
+            Err(_) => {
+                /* 会话还没恢复：放回队首，等下一次唤醒重试，数据不丢。 */
+                let mut queue = state.queue.lock().expect("adopted queue poisoned");
+                queue.push_front((offset, data));
+                drop(queue);
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
 }
 
 enum MediaPath {
@@ -67,17 +179,18 @@ impl fmt::Debug for NetworkMedia {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("NetworkMedia")
-            .field("remote_disk_id", &self.remote_disk_id)
-            .field("session_id", &self.session().session_id())
-            .field("disk_size_bytes", &self.disk_size_bytes)
-            .field("read_only", &self.read_only)
-            .field("cache_enabled", &self.cache_enabled)
+            .field("remote_disk_id", &self.inner.remote_disk_id)
+            .field("session_id", &self.inner.session().session_id())
+            .field("disk_size_bytes", &self.inner.disk_size_bytes)
+            .field("read_only", &self.inner.read_only)
+            .field("cache_enabled", &self.inner.cache_enabled)
+            .field("adopted_count", &self.inner.adopted.pending())
             .finish()
     }
 }
 
-impl NetworkMedia {
-    pub fn bind(
+impl NetworkMediaInner {
+    fn bind(
         remote_disk_id: impl Into<String>,
         session: DiskSession,
         metadata: SessionMetadata,
@@ -130,16 +243,12 @@ impl NetworkMedia {
             invalidation,
             path: Some(path),
             discard_pending: AtomicBool::new(false),
+            adopted: AdoptedQueue::new(),
             _diagnostic_registrations: diagnostic_registrations,
         })
     }
 
-    pub fn with_invalidation_handler(self, handler: Arc<dyn Fn() + Send + Sync>) -> Self {
-        self.invalidation.set(handler);
-        self
-    }
-
-    pub fn session(&self) -> &DiskSession {
+    fn session(&self) -> &DiskSession {
         match self.path.as_ref().expect("network media path should exist") {
             MediaPath::Direct { session } => session,
             MediaPath::CachedRw { session, .. } => session,
@@ -147,7 +256,7 @@ impl NetworkMedia {
     }
 
     #[cfg(test)]
-    pub fn cache_enabled(&self) -> bool {
+    fn cache_enabled(&self) -> bool {
         self.cache_enabled
     }
 
@@ -170,7 +279,7 @@ impl NetworkMedia {
     }
 }
 
-impl Media for NetworkMedia {
+impl NetworkMediaInner {
     fn size_bytes(&self) -> u64 {
         self.disk_size_bytes
     }
@@ -224,10 +333,94 @@ impl Media for NetworkMedia {
             None => Err(BackendError::SessionNotOpen),
         }
     }
+
+    fn adopt_pending(
+        &self,
+        writes: Vec<(u64, Vec<u8>)>,
+        weak: Weak<NetworkMediaInner>,
+    ) -> Result<usize, BackendError> {
+        if self.read_only {
+            return Err(BackendError::InvalidParameter);
+        }
+        for (offset, data) in &writes {
+            validate_range(self.disk_size_bytes, *offset, data.len())?;
+        }
+        self.adopted.enqueue(writes, weak);
+        Ok(self.adopted.pending())
+    }
+
+    fn adopted_count(&self) -> usize {
+        self.adopted.pending()
+    }
 }
 
-impl Drop for NetworkMedia {
+impl NetworkMedia {
+    pub fn bind(
+        remote_disk_id: impl Into<String>,
+        session: DiskSession,
+        metadata: SessionMetadata,
+        configured_read_only: bool,
+        cache_enabled: bool,
+        cache_defaults: NetworkCacheDefaults,
+    ) -> Result<Self, NetworkClientError> {
+        Ok(Self {
+            inner: Arc::new(NetworkMediaInner::bind(
+                remote_disk_id,
+                session,
+                metadata,
+                configured_read_only,
+                cache_enabled,
+                cache_defaults,
+            )?),
+        })
+    }
+
+    pub fn with_invalidation_handler(mut self, handler: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("network media must be uniquely owned while configuring it");
+        inner.invalidation.set(handler);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn cache_enabled(&self) -> bool {
+        self.inner.cache_enabled()
+    }
+}
+
+impl Media for NetworkMedia {
+    fn size_bytes(&self) -> u64 {
+        self.inner.size_bytes()
+    }
+
+    fn discard_pending(&self) {
+        self.inner.discard_pending();
+    }
+
+    fn cache_busy(&self) -> bool {
+        self.inner.cache_busy()
+    }
+
+    fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
+        self.inner.read_locked(offset, buffer)
+    }
+
+    fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.inner.write_locked(offset, data)
+    }
+
+    fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> {
+        self.inner.adopt_pending(writes, Arc::downgrade(&self.inner))
+    }
+
+    fn adopted_count(&self) -> usize {
+        self.inner.adopted_count()
+    }
+}
+
+impl Drop for NetworkMediaInner {
     fn drop(&mut self) {
+        self.adopted.shutdown();
         let Some(path) = self.path.take() else {
             return;
         };

@@ -568,3 +568,122 @@ impl BackendContext {
         true
     }
 }
+
+/// 弹出接管结果。`accepted` 是已经交给 media 的片段数，`remaining` 是 media
+/// 独立缓冲里还没写完的条数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdoptOutcome {
+    pub accepted: u32,
+    pub remaining: u32,
+}
+
+impl BackendContext {
+    /// 系统弹出（START STOP UNIT, LoEj=1）路径：把 staging 里“已 ack、未提交”
+    /// 的记录整体移交给 media 的独立缓冲。只做所有权转移，不碰 cache、不写远端；
+    /// 失败时记录原样放回 staging，弹出会由驱动侧按失败处理。
+    pub fn adopt_managed_disk_staging(
+        &self,
+        target_id: u32,
+        timeout: std::time::Duration,
+    ) -> Option<AdoptOutcome> {
+        let runtime = self.find_disk_runtime(target_id)?;
+        let deadline = std::time::Instant::now() + timeout;
+
+        loop {
+            match runtime.try_write() {
+                Ok(mut guard) => {
+                    if guard.media_readers.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        let Some(media) = guard.media.instance.take() else {
+                            return Some(AdoptOutcome {
+                                accepted: 0,
+                                remaining: 0,
+                            });
+                        };
+                        guard
+                            .media_copy_active
+                            .store(true, std::sync::atomic::Ordering::Release);
+
+                        let records = guard.staging.take_all_locked();
+                        let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
+                        for (_, record) in records.iter() {
+                            for fragment in record.fragments.values() {
+                                writes.push((
+                                    fragment.disk_offset_bytes,
+                                    fragment.payload().to_vec(),
+                                ));
+                            }
+                        }
+
+                        let result = media.adopt_pending(writes);
+                        let remaining = media.adopted_count();
+                        guard.media.instance = Some(media);
+                        guard
+                            .media_copy_active
+                            .store(false, std::sync::atomic::Ordering::Release);
+
+                        return match result {
+                            Ok(accepted) => Some(AdoptOutcome {
+                                accepted: accepted as u32,
+                                remaining: remaining as u32,
+                            }),
+                            Err(_) => {
+                                guard.staging.restore_all_locked(records);
+                                Some(AdoptOutcome {
+                                    accepted: 0,
+                                    remaining: 0,
+                                })
+                            }
+                        };
+                    }
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+                Err(std::sync::TryLockError::Poisoned(_)) => panic!("disk runtime poisoned"),
+            }
+
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+    }
+
+    /// 把接管结果回给正在等 ack 的驱动。status 为 0 表示成功。
+    pub fn report_managed_disk_staging_adopted(
+        &self,
+        target_id: u32,
+        status: u32,
+        adopted_count: u32,
+        remaining_count: u32,
+    ) -> bool {
+        let Some(runtime) = self.find_disk_runtime(target_id) else {
+            return false;
+        };
+        let handle = runtime
+            .read()
+            .expect("disk runtime poisoned")
+            .lifecycle
+            .handle;
+        if handle == 0 {
+            return false;
+        }
+
+        // SAFETY: valid disk handle looked up from the runtime table.
+        let report_status = unsafe {
+            appkernel::AkReportStagingAdopted(
+                handle as *mut appkernel::AkDisk,
+                status as i32,
+                adopted_count,
+                remaining_count,
+            )
+        };
+        if report_status != appkernel::AK_STATUS_SUCCESS {
+            self.append_log(format!(
+                "[backend] adopt ack failed, target={}, status={}",
+                target_id,
+                format_status_hex(report_status)
+            ));
+            return false;
+        }
+        true
+    }
+}

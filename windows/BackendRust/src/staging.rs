@@ -165,6 +165,18 @@ impl StagingStore {
         self.writes.remove(&event_id)
     }
 
+    /// 弹出接管：按提交顺序（event id 升序）把所有记录移出 staging。
+    /// 接管失败时用 `restore_all_locked` 原样放回，数据不丢。
+    pub fn take_all_locked(&mut self) -> Vec<(u64, StagedWriteRecord)> {
+        std::mem::take(&mut self.writes).into_iter().collect()
+    }
+
+    pub fn restore_all_locked(&mut self, records: Vec<(u64, StagedWriteRecord)>) {
+        for (event_id, record) in records {
+            self.writes.insert(event_id, record);
+        }
+    }
+
     pub fn put_record_locked(&mut self, event_id: u64, record: StagedWriteRecord) {
         self.writes.insert(event_id, record);
     }
@@ -333,5 +345,30 @@ mod tests {
         let mut store = StagingStore::new();
 
         assert!(store.take_record_locked(99).is_none());
+    }
+
+    #[test]
+    fn take_all_returns_records_in_event_order_and_restore_puts_them_back() {
+        let mut store = StagingStore::new();
+
+        assert_eq!(
+            stage(&mut store, &write_op(2, 0, 1, 0, 4), vec![2u8; 4]),
+            appkernel::AK_STATUS_SUCCESS
+        );
+        assert_eq!(
+            stage(&mut store, &write_op(1, 0, 1, 8, 4), vec![1u8; 4]),
+            appkernel::AK_STATUS_SUCCESS
+        );
+
+        let records = store.take_all_locked();
+        let ids: Vec<u64> = records.iter().map(|(event_id, _)| *event_id).collect();
+        assert_eq!(ids, [1u64, 2]);
+        assert!(!store.overlaps_locked(0, 16));
+
+        store.restore_all_locked(records);
+        assert!(store.overlaps_locked(0, 4));
+        assert!(store.overlaps_locked(8, 4));
+        assert_eq!(store.take_record_locked(1).expect("record 1").total_seq, 1);
+        assert_eq!(store.take_record_locked(2).expect("record 2").total_seq, 1);
     }
 }

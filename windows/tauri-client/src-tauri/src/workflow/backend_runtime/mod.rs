@@ -109,7 +109,11 @@ fn apply_disk_event(
     match event.event_type {
         ManagedDiskEventType::Reserved0 => false,
         ManagedDiskEventType::TargetRemoved => {
-            apply_target_removed(backend, runtime_store, event.target_id)
+            apply_target_removed(backend, runtime_store, event.target_id, false)
+        }
+        /* 系统弹出：驱动已经等在途写排空，接管成功并回 ack 后它才完成 SRB。 */
+        ManagedDiskEventType::AdoptRequest => {
+            apply_target_removed(backend, runtime_store, event.target_id, true)
         }
     }
 }
@@ -122,6 +126,7 @@ fn apply_target_removed(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
     target_id: u32,
+    acknowledge_adopt: bool,
 ) -> bool {
     let Some(local_disk_id) = runtime_store
         .find_runtime_mut_by_target_id(target_id)
@@ -129,6 +134,21 @@ fn apply_target_removed(
     else {
         return false;
     };
+
+    /* 先把 staging 里“已 ack、未提交”的记录接管到 media 的独立缓冲。
+       接管失败时驱动会让弹出失败、设备保留，这里也不能改动应用状态。 */
+    let adopt = backend.adopt_managed_disk_staging(target_id, std::time::Duration::from_secs(3));
+    if acknowledge_adopt {
+        let (status, adopted, remaining) = match adopt {
+            Some(outcome) => (0u32, outcome.accepted, outcome.remaining),
+            None => (1u32, 0, 0),
+        };
+        let acknowledged =
+            backend.report_managed_disk_staging_adopted(target_id, status, adopted, remaining);
+        if adopt.is_none() || !acknowledged {
+            return false;
+        }
+    }
 
     let mut error_text = String::new();
     let media = backend.remove_managed_disk_with_media(target_id, Some(&mut error_text));
@@ -145,7 +165,7 @@ fn apply_target_removed(
         }
         /* 网络盘的 cache 里还有已 ack、未写到远端的脏块：把介质停泊在
            runtime 上，让它继续提交；磁盘进入“同步中”。 */
-        Some(media) if runtime.is_network() && media.cache_busy() => {
+        Some(media) if runtime.is_network() && (media.cache_busy() || media.adopted_count() > 0) => {
             runtime.restore_media(media);
             runtime.set_syncing();
             true

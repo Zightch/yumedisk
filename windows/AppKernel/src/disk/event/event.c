@@ -55,7 +55,8 @@ static AK_STATUS AkDiskValidateDiskEvent(
     }
 
     if (event_record->EventKind != (UINT32)YumeDiskDiskEventReserved0 &&
-        event_record->EventKind != (UINT32)YumeDiskDiskEventTargetRemoved) {
+        event_record->EventKind != (UINT32)YumeDiskDiskEventTargetRemoved &&
+        event_record->EventKind != (UINT32)YumeDiskDiskEventAdoptRequest) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 

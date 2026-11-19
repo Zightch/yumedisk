@@ -929,6 +929,20 @@ ControlEvtIoDeviceControl(
         }
         ControlSessionRelease(sessionContext);
         return;
+    case YumeDiskCommandAdoptStagingAck:
+        /* 同步转发：ack 只是把等待中的弹出 SRB 唤醒，响应里没有载荷。 */
+        status = ControlProxyMessage(
+            sessionContext,
+            Request,
+            &inputMessage,
+            OutputBufferLength,
+            sessionId,
+            NULL);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(Request, status);
+        }
+        ControlSessionRelease(sessionContext);
+        return;
     default:
         ControlSessionRelease(sessionContext);
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);

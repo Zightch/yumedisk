@@ -53,10 +53,11 @@ pub fn finalize_syncing_runtimes(runtime_store: &mut DiskRuntimeStore) -> bool {
             continue;
         }
 
+        /* 双轨判据：cache 的脏块和接管缓冲都排空才算同步结束。 */
         let drained = runtime
             .media
             .as_ref()
-            .map(|media| !media.cache_busy())
+            .map(|media| !media.cache_busy() && media.adopted_count() == 0)
             .unwrap_or(true);
         if !drained {
             continue;
