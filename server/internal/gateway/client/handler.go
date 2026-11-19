@@ -24,8 +24,7 @@ type Handler struct {
 	sessionCloseNotifier       clientsession.CloseNotifier
 	sessionDataChangedNotifier clientsession.DataChangedNotifier
 
-	runtimeMu sync.RWMutex
-	runtimes  map[uint64]*sessionio.Runtime
+	runtimeIndex RuntimeIndex
 }
 
 func NewHandler(routes RouteSource, sessions RouteSessionProxy) (*Handler, error) {
@@ -45,19 +44,14 @@ func NewHandler(routes RouteSource, sessions RouteSessionProxy) (*Handler, error
 		authenticator: authenticator,
 		sessionOpener: clientsession.NewOpener(routes, sessions, grants),
 		grants:        grants,
-		runtimes:      make(map[uint64]*sessionio.Runtime),
 	}, nil
 }
 
-func (h *Handler) NewConnectionState(id uint64) *ConnectionState {
-	return &ConnectionState{ID: id}
+func (h *Handler) NewConnectionState(id uint64) *connectionpkg.State {
+	return &connectionpkg.State{ID: id}
 }
 
-func (h *Handler) Bind(state *ConnectionState) *ConnectionHandler {
-	return newConnectionHandler(h, state)
-}
-
-func (h *Handler) HandlePayload(state *ConnectionState, payload []byte) ([]byte, error) {
+func (h *Handler) HandlePayload(state *connectionpkg.State, payload []byte) ([]byte, error) {
 	header, err := proto.ParseHeader(payload)
 	if err != nil {
 		return nil, fmt.Errorf("%w: connection %d parse header: %v", connectionpkg.ErrProtocolViolation, state.ID, err)
@@ -78,11 +72,11 @@ func (h *Handler) HandlePayload(state *ConnectionState, payload []byte) ([]byte,
 	return h.handleParsedPayload(state, header, body)
 }
 
-func (h *Handler) HandleFrame(state *ConnectionState, frame sessionio.Frame) ([]byte, error) {
+func (h *Handler) HandleFrame(state *connectionpkg.State, frame sessionio.Frame) ([]byte, error) {
 	return h.handleParsedPayload(state, frame.Header, frame.Body)
 }
 
-func (h *Handler) handleParsedPayload(state *ConnectionState, header proto.Header, body []byte) ([]byte, error) {
+func (h *Handler) handleParsedPayload(state *connectionpkg.State, header proto.Header, body []byte) ([]byte, error) {
 	if header.Flags == proto.FlagNotice {
 		if header.OpCode == proto.OpSessionCloseNotice {
 			return h.sessionOpener.HandleSessionCloseNotice(state, header, body)
@@ -112,7 +106,7 @@ func (h *Handler) handleParsedPayload(state *ConnectionState, header proto.Heade
 	}
 }
 
-func (h *Handler) HandlePayloadContext(ctx context.Context, state *ConnectionState, payload []byte) ([]byte, error) {
+func (h *Handler) HandlePayloadContext(ctx context.Context, state *connectionpkg.State, payload []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -137,11 +131,11 @@ func (h *Handler) HandlePayloadContext(ctx context.Context, state *ConnectionSta
 	})
 }
 
-func (h *Handler) HandleFrameContext(ctx context.Context, state *ConnectionState, frame sessionio.Frame) ([]byte, error) {
+func (h *Handler) HandleFrameContext(ctx context.Context, state *connectionpkg.State, frame sessionio.Frame) ([]byte, error) {
 	return h.handleFrameContext(ctx, state, frame)
 }
 
-func (h *Handler) handleFrameContext(ctx context.Context, state *ConnectionState, frame sessionio.Frame) ([]byte, error) {
+func (h *Handler) handleFrameContext(ctx context.Context, state *connectionpkg.State, frame sessionio.Frame) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -164,36 +158,41 @@ func (h *Handler) handleFrameContext(ctx context.Context, state *ConnectionState
 	}
 }
 
+// SetRuntimeIndex installs the single connection-id to runtime index. Whole
+// mode and the standalone gateway both use the same NoticeRuntime component.
+func (h *Handler) SetRuntimeIndex(index RuntimeIndex) {
+	h.runtimeIndex = index
+}
+
 // BindRuntime gives the shared handler the per-connection transport writer.
-// Whole mode and the standalone gateway both use this path; the gate itself
-// lives once in sessionio.Runtime.
+// The connection index itself lives once in the injected RuntimeIndex.
 func (h *Handler) BindRuntime(connectionID uint64, runtime *sessionio.Runtime) {
 	if runtime == nil {
 		return
 	}
 	runtime.SetVersionLookup(h.sessionOpener.SessionVersion)
-	h.runtimeMu.Lock()
-	h.runtimes[connectionID] = runtime
-	h.runtimeMu.Unlock()
+	if h.runtimeIndex != nil {
+		h.runtimeIndex.BindRuntime(connectionID, runtime)
+	}
 }
 
 func (h *Handler) UnbindRuntime(connectionID uint64) {
-	h.runtimeMu.Lock()
-	delete(h.runtimes, connectionID)
-	h.runtimeMu.Unlock()
+	if h.runtimeIndex != nil {
+		h.runtimeIndex.UnbindRuntime(connectionID)
+	}
 }
 
 func (h *Handler) runtimeFor(connectionID uint64) *sessionio.Runtime {
-	h.runtimeMu.RLock()
-	runtime := h.runtimes[connectionID]
-	h.runtimeMu.RUnlock()
-	return runtime
+	if h.runtimeIndex == nil {
+		return nil
+	}
+	return h.runtimeIndex.RuntimeFor(connectionID)
 }
 
 // handleSessionControl proxies pause/resume/renegotiate upstream and applies
 // the same writer gate to the client-facing connection. PauseAck is only sent
 // after this connection's admitted data tasks have enqueued their responses.
-func (h *Handler) handleSessionControl(state *ConnectionState, header proto.Header, body []byte) ([]byte, error) {
+func (h *Handler) handleSessionControl(state *connectionpkg.State, header proto.Header, body []byte) ([]byte, error) {
 	runtime := h.runtimeFor(state.ID)
 	if header.OpCode == proto.OpSessionPause && runtime != nil {
 		// Drain before the upstream marks the session paused; otherwise
@@ -237,10 +236,6 @@ func (h *Handler) handleSessionControl(state *ConnectionState, header proto.Head
 		}
 	}
 	return response, nil
-}
-
-func (h *Handler) CloseConnection(connectionID uint64) {
-	h.CloseConnectionWithReason(connectionID, proto.SessionCloseReasonNormalClose)
 }
 
 func (h *Handler) CloseConnectionWithReason(connectionID uint64, reason uint16) {

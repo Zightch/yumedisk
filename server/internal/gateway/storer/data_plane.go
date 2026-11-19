@@ -4,6 +4,7 @@ import (
 	"context"
 
 	gatewayclient "yumedisk/server/internal/gateway/client"
+	"yumedisk/server/internal/gateway/sessionstatus"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
@@ -46,7 +47,7 @@ func (p *dataPlane) Open(_ uint64, entry route.Entry) (session.OpenResult, error
 		return session.OpenResult{}, session.ErrSessionUnavailable
 	}
 	if header.StatusCode != proto.StatusOK {
-		return session.OpenResult{}, mapResponseStatus(header.StatusCode)
+		return session.OpenResult{}, sessionstatus.ErrorForStatus(header.StatusCode)
 	}
 	if header.SessionID == 0 {
 		return session.OpenResult{}, session.ErrSessionUnavailable
@@ -97,10 +98,6 @@ func (p *dataPlane) SendNotice(routeConnectionID uint64, sessionID uint64, opCod
 
 func (p *dataPlane) CloseConnection(uint64) {}
 
-func (p *dataPlane) roundTripData(conn *connection, opCode uint8, sessionID uint64, body []byte) ([]byte, error) {
-	return p.roundTripDataContext(context.Background(), conn, opCode, sessionID, body)
-}
-
 func (p *dataPlane) roundTripDataContext(ctx context.Context, conn *connection, opCode uint8, sessionID uint64, body []byte) ([]byte, error) {
 	req := make([]byte, proto.HeaderSize+len(body))
 	proto.EncodeHeader(proto.Header{
@@ -115,25 +112,4 @@ func (p *dataPlane) roundTripDataContext(ctx context.Context, conn *connection, 
 		return conn.roundTripUrgentControlWithContext(ctx, req)
 	}
 	return conn.roundTripWithContext(ctx, req)
-}
-
-func mapResponseStatus(status uint16) error {
-	switch status {
-	case proto.StatusIOReadOnly:
-		return session.ErrReadOnly
-	case proto.StatusIOLarge:
-		return session.ErrIOLimit
-	case proto.StatusIOOutOfRange:
-		return session.ErrOutOfRange
-	case proto.StatusIOFailed:
-		return session.ErrIOFailed
-	case proto.StatusSessionUnavailable:
-		return session.ErrSessionUnavailable
-	case proto.StatusSessionOpenRejected:
-		return session.ErrSessionOpenRejected
-	case proto.StatusCompressionVersionMismatch:
-		return session.ErrCompactVersionMismatch
-	default:
-		return session.ErrSessionUnavailable
-	}
 }

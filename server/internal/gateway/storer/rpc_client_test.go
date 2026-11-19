@@ -36,7 +36,7 @@ func TestConnectionRoundTripTimesOutWithoutResponse(t *testing.T) {
 	defer serverConn.Close()
 	defer clientConn.Close()
 
-	conn := newConnection(7, serverConn)
+	conn := newConnectionWithWriteTimeout(7, serverConn, 0)
 	payload := make([]byte, proto.HeaderSize+proto.LinkHeartbeatBodySize)
 	proto.EncodeHeader(proto.Header{
 		ProtocolVersion: proto.ProtocolVersion,
@@ -82,7 +82,7 @@ func TestConnectionRoundTripContextCancellationDiscardsLateResponse(t *testing.T
 	defer serverConn.Close()
 	defer clientConn.Close()
 
-	conn := newConnection(11, serverConn)
+	conn := newConnectionWithWriteTimeout(11, serverConn, 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
@@ -126,7 +126,7 @@ func TestConnectionClosePendingReleasesAllRoundTrips(t *testing.T) {
 	defer serverConn.Close()
 	defer clientConn.Close()
 
-	conn := newConnection(8, serverConn)
+	conn := newConnectionWithWriteTimeout(8, serverConn, 0)
 	results := make(chan error, 2)
 	go func() {
 		_, err := conn.roundTrip(buildPayload(proto.OpReadAt, 1, 77, []byte{1}))
@@ -170,7 +170,7 @@ func TestConnectionWriterFailureReleasesPendingRoundTrip(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
 
-	conn := newConnection(10, serverConn)
+	conn := newConnectionWithWriteTimeout(10, serverConn, 0)
 	result := make(chan error, 1)
 	go func() {
 		_, err := conn.roundTrip(buildPayload(proto.OpReadAt, 1, 77, []byte{1}))
@@ -241,7 +241,7 @@ func TestConnectionSendUrgentControlRejectsBusinessFrames(t *testing.T) {
 	defer serverConn.Close()
 	defer clientConn.Close()
 
-	conn := newConnection(9, serverConn)
+	conn := newConnectionWithWriteTimeout(9, serverConn, 0)
 	if err := conn.sendUrgentControl(buildPayload(proto.OpWriteAt, 0, 77, []byte{1, 2, 3})); err == nil {
 		t.Fatal("expected sendUrgentControl to reject write payload")
 	}

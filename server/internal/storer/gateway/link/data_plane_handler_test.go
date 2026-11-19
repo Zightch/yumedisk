@@ -91,23 +91,22 @@ func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
 func TestDataPlaneHandlerRejectsBadOpenBodyAndAuthOps(t *testing.T) {
 	t.Parallel()
 
-	core := newLinkTestCore(t)
-	handler := newDataPlaneHandler(18, core.SessionService(), nil)
-
-	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, []byte("unexpected")))
+	badOpen := buildGatewayRequest(proto.OpSessionOpen, 1, 0, []byte("unexpected"))
+	classified, err := sessionio.ClassifyFrame(badOpen, sessionio.StorerLinkProfile)
 	if err != nil {
-		t.Fatalf("open with body: %v", err)
+		t.Fatalf("classify open with body: %v", err)
 	}
-	if header := mustParseGatewayHeader(t, openResp); header.StatusCode != proto.StatusBadBody {
-		t.Fatalf("unexpected open-with-body status: %d", header.StatusCode)
+	if classified.ResponseStatus != proto.StatusBadBody {
+		t.Fatalf("unexpected open-with-body status: %d", classified.ResponseStatus)
 	}
 
-	authResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpAuthStart, 2, 0, []byte(core.DiskID())))
+	authPayload := buildGatewayRequest(proto.OpAuthStart, 2, 0, []byte("DISK000000000001"))
+	classified, err = sessionio.ClassifyFrame(authPayload, sessionio.StorerLinkProfile)
 	if err != nil {
-		t.Fatalf("auth start: %v", err)
+		t.Fatalf("classify auth start: %v", err)
 	}
-	if header := mustParseGatewayHeader(t, authResp); header.StatusCode != proto.StatusUnsupportedOp {
-		t.Fatalf("unexpected auth-op status: %d", header.StatusCode)
+	if classified.ResponseStatus != proto.StatusUnsupportedOp {
+		t.Fatalf("unexpected auth-op status: %d", classified.ResponseStatus)
 	}
 }
 

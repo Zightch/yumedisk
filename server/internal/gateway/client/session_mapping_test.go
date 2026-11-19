@@ -161,7 +161,7 @@ func TestGatewaySessionMappingIsReleasedOnConnectionClose(t *testing.T) {
 	}
 	openHeader := mustParseGatewayHeader(t, openResp)
 
-	handler.CloseConnection(state.ConnectionID())
+	handler.CloseConnectionWithReason(state.ConnectionID(), proto.SessionCloseReasonNormalClose)
 	if dataPlane.lastCloseSessionID != dataPlane.openSessionID {
 		t.Fatalf("close connection did not release upstream session: %d", dataPlane.lastCloseSessionID)
 	}

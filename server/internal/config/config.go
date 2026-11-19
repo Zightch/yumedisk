@@ -50,8 +50,7 @@ type StorerRemoteConfig struct {
 }
 
 type NetworkConfig struct {
-	compressionEnabled  bool
-	compressionExplicit bool
+	compressionEnabled bool
 }
 
 type StorerConfig struct {
@@ -407,23 +406,14 @@ func (c GatewayConfig) Validate() error {
 }
 
 func DefaultNetworkConfig() NetworkConfig {
-	return NetworkConfig{}
+	return NetworkConfig{compressionEnabled: true}
 }
 
 func NewNetworkConfig(compressionEnabled bool) NetworkConfig {
-	if compressionEnabled {
-		return NetworkConfig{}
-	}
-	return NetworkConfig{
-		compressionEnabled:  false,
-		compressionExplicit: true,
-	}
+	return NetworkConfig{compressionEnabled: compressionEnabled}
 }
 
 func (c NetworkConfig) CompressionEnabled() bool {
-	if !c.compressionExplicit {
-		return true
-	}
 	return c.compressionEnabled
 }
 
@@ -651,18 +641,6 @@ func getString(values map[string]string, key, fallback string) string {
 		return unquoted
 	}
 	return strings.TrimSpace(strings.Trim(raw, `"`))
-}
-
-func getUint32(values map[string]string, key string, fallback uint32) uint32 {
-	raw, ok := values[key]
-	if !ok {
-		return fallback
-	}
-	value, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 32)
-	if err != nil {
-		return fallback
-	}
-	return uint32(value)
 }
 
 func getUint64(values map[string]string, key string) (uint64, bool, error) {

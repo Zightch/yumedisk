@@ -1,4 +1,4 @@
-package storer
+package client
 
 import (
 	"bytes"
@@ -10,25 +10,24 @@ import (
 
 	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
+	"yumedisk/server/internal/route"
+	serversession "yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
 )
 
-func TestWholeNoticeQueueDoesNotStarveHeartbeat(t *testing.T) {
+func TestNoticeRuntimeDoesNotStarveHeartbeat(t *testing.T) {
 	t.Parallel()
 
 	serverConn, clientConn := net.Pipe()
 	writeStarted := make(chan struct{})
-	server := &wholeNoticeTestConn{Conn: serverConn, writeStarted: writeStarted}
-	handler := &wholeNoticeTestHandler{
+	server := &noticeTestConn{Conn: serverConn, writeStarted: writeStarted}
+	handler := &noticeTestHandler{
 		dataStarted:   make(chan struct{}),
 		heartbeatSeen: make(chan struct{}),
 	}
 	runtime := sessionio.NewRuntime(server, handler)
-	whole := &WholeRuntime{
-		clientConns: make(map[uint64]*wholeClientConnection),
-		noticeGate:  sessionio.NewNoticeGate(),
-	}
-	whole.clientConns[41] = &wholeClientConnection{runtime: runtime}
+	notices := NewNoticeRuntime("whole client")
+	notices.BindRuntime(41, runtime)
 
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
@@ -39,7 +38,7 @@ func TestWholeNoticeQueueDoesNotStarveHeartbeat(t *testing.T) {
 		<-done
 	}()
 
-	if err := frame.WriteFrame(clientConn, wholeNoticeTestPayload(proto.OpReadAt, 1, 7)); err != nil {
+	if err := frame.WriteFrame(clientConn, noticeTestPayload(proto.OpReadAt, 1, 7)); err != nil {
 		t.Fatalf("write data request: %v", err)
 	}
 	select {
@@ -55,22 +54,22 @@ func TestWholeNoticeQueueDoesNotStarveHeartbeat(t *testing.T) {
 
 	noticeDone := make(chan struct{})
 	go func() {
-		whole.NotifySessionDataChanged(7, 41)
+		notices.NotifySessionDataChanged(7, 41)
 		close(noticeDone)
 	}()
 	select {
 	case <-noticeDone:
 	case <-time.After(200 * time.Millisecond):
-		t.Fatal("whole data-changed notice waited for physical writer")
+		t.Fatal("data-changed notice waited for physical writer")
 	}
 
-	if err := frame.WriteFrame(clientConn, wholeNoticeTestPayload(proto.OpConnHeartbeat, 2, 0)); err != nil {
+	if err := frame.WriteFrame(clientConn, noticeTestPayload(proto.OpConnHeartbeat, 2, 0)); err != nil {
 		t.Fatalf("write heartbeat request: %v", err)
 	}
 	select {
 	case <-handler.heartbeatSeen:
 	case <-time.After(time.Second):
-		t.Fatal("heartbeat handler was starved by whole notice forwarding")
+		t.Fatal("heartbeat handler was starved by notice forwarding")
 	}
 
 	buffer := make([]byte, frame.MaxPayloadSize)
@@ -100,29 +99,26 @@ func TestWholeNoticeQueueDoesNotStarveHeartbeat(t *testing.T) {
 	}
 }
 
-func TestWholeNoticeGateDoesNotSendDataChangedAfterClose(t *testing.T) {
+func TestNoticeRuntimeDoesNotSendDataChangedAfterClose(t *testing.T) {
 	t.Parallel()
 
 	serverConn, clientConn := net.Pipe()
-	runtime := sessionio.NewRuntime(serverConn, &wholeNoticeTestHandler{})
-	whole := &WholeRuntime{
-		clientConns: make(map[uint64]*wholeClientConnection),
-		noticeGate:  sessionio.NewNoticeGate(),
-	}
-	whole.clientConns[41] = &wholeClientConnection{runtime: runtime}
+	runtime := sessionio.NewRuntime(serverConn, &noticeTestHandler{})
+	notices := NewNoticeRuntime("whole client")
+	notices.BindRuntime(41, runtime)
 	defer func() {
 		_ = runtime.Close()
 		_ = clientConn.Close()
 		_ = serverConn.Close()
 	}()
 
-	whole.NotifySessionDataChanged(7, 41)
-	whole.NotifySessionClosed(
+	notices.NotifySessionDataChanged(7, 41)
+	notices.NotifySessionClosed(
 		7,
 		41,
 		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonGatewayShutdown),
 	)
-	whole.NotifySessionDataChanged(7, 41)
+	notices.NotifySessionDataChanged(7, 41)
 
 	buffer := make([]byte, frame.MaxPayloadSize)
 	first, err := frame.ReadFrameInto(clientConn, buffer)
@@ -140,14 +136,42 @@ func TestWholeNoticeGateDoesNotSendDataChangedAfterClose(t *testing.T) {
 	}
 }
 
-type wholeNoticeTestHandler struct {
+func TestNoticeRuntimeIsTheOnlyConnectionIndex(t *testing.T) {
+	t.Parallel()
+
+	handler, err := NewHandler(noticeTestRoutes{}, noticeTestSessions{})
+	if err != nil {
+		t.Fatalf("new handler: %v", err)
+	}
+	notices := NewNoticeRuntime("gateway client")
+	handler.SetRuntimeIndex(notices)
+
+	runtime := &sessionio.Runtime{}
+	handler.BindRuntime(7, runtime)
+	if got := notices.RuntimeFor(7); got != runtime {
+		t.Fatalf("notice runtime index = %p, want %p", got, runtime)
+	}
+	if got := handler.runtimeFor(7); got != runtime {
+		t.Fatalf("handler runtime index = %p, want %p", got, runtime)
+	}
+
+	handler.UnbindRuntime(7)
+	if got := notices.RuntimeFor(7); got != nil {
+		t.Fatalf("runtime still indexed after unbind: %p", got)
+	}
+	if got := handler.runtimeFor(7); got != nil {
+		t.Fatalf("handler still sees runtime after unbind: %p", got)
+	}
+}
+
+type noticeTestHandler struct {
 	dataStarted   chan struct{}
 	heartbeatSeen chan struct{}
 	dataOnce      sync.Once
 	heartbeatOnce sync.Once
 }
 
-func (h *wholeNoticeTestHandler) HandlePayload(payload []byte) ([]byte, error) {
+func (h *noticeTestHandler) HandlePayload(payload []byte) ([]byte, error) {
 	header, err := proto.ParseHeader(payload)
 	if err != nil {
 		return nil, err
@@ -160,11 +184,11 @@ func (h *wholeNoticeTestHandler) HandlePayload(payload []byte) ([]byte, error) {
 		h.heartbeatOnce.Do(func() { close(h.heartbeatSeen) })
 		return proto.BuildSuccessResponse(header, nil), nil
 	default:
-		return nil, errors.New("unexpected whole notice test opcode")
+		return nil, errors.New("unexpected notice test opcode")
 	}
 }
 
-func wholeNoticeTestPayload(opCode uint8, requestID uint64, sessionID uint64) []byte {
+func noticeTestPayload(opCode uint8, requestID uint64, sessionID uint64) []byte {
 	payload := make([]byte, proto.HeaderSize)
 	proto.EncodeHeader(proto.Header{
 		ProtocolVersion: proto.ProtocolVersion,
@@ -176,13 +200,31 @@ func wholeNoticeTestPayload(opCode uint8, requestID uint64, sessionID uint64) []
 	return payload
 }
 
-type wholeNoticeTestConn struct {
+type noticeTestConn struct {
 	net.Conn
 	writeStarted chan struct{}
 	writeOnce    sync.Once
 }
 
-func (c *wholeNoticeTestConn) Write(payload []byte) (int, error) {
+func (c *noticeTestConn) Write(payload []byte) (int, error) {
 	c.writeOnce.Do(func() { close(c.writeStarted) })
 	return c.Conn.Write(payload)
 }
+
+type noticeTestRoutes struct{}
+
+func (noticeTestRoutes) LookupRoute(string) (route.Entry, bool) { return route.Entry{}, false }
+
+type noticeTestSessions struct{}
+
+func (noticeTestSessions) Open(uint64, route.Entry) (serversession.OpenResult, error) {
+	return serversession.OpenResult{}, serversession.ErrSessionUnavailable
+}
+
+func (noticeTestSessions) RoundTrip(uint64, uint64, uint8, []byte) (uint16, []byte, error) {
+	return proto.StatusSessionUnavailable, nil, nil
+}
+
+func (noticeTestSessions) SendNotice(uint64, uint64, uint8, []byte) error { return nil }
+
+func (noticeTestSessions) CloseConnection(uint64) {}

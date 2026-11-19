@@ -155,7 +155,6 @@ func (r *linkRuntime) runNoticeWorker(notices <-chan routeNotice) {
 
 func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
 	buffer := make([]byte, frame.MaxPayloadSize)
-	registered := false
 
 	for {
 		payload, err := frame.ReadFrameInto(r.connection.conn, buffer)
@@ -184,7 +183,7 @@ func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
 
 		if header.Flags&proto.FlagResponse == 0 {
 			if header.Flags == proto.FlagNotice {
-				if !registered {
+				if !r.connection.registered.Load() {
 					return fmt.Errorf("unexpected storer notice before register")
 				}
 				switch header.OpCode {
@@ -209,7 +208,7 @@ func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
 					return fmt.Errorf("unsupported storer notice op: %d", header.OpCode)
 				}
 			}
-			if registered {
+			if r.connection.registered.Load() {
 				if err := r.connection.writer.WriteResponsePayload(
 					proto.BuildErrorResponse(header, proto.StatusInvalidRequest),
 				); err != nil {
@@ -228,14 +227,13 @@ func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
 				return err
 			}
 			if accepted {
-				registered = true
-				r.connection.markRegistered()
+				r.connection.registered.Store(true)
 				r.connection.startHeartbeat(r.heartbeatInterval, r.heartbeatTimeout)
 			}
 			continue
 		}
 
-		if !registered {
+		if !r.connection.registered.Load() {
 			return fmt.Errorf("unexpected storer response before register")
 		}
 		r.connection.handleResponse(header, payload)

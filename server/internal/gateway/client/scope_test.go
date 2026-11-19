@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
@@ -40,7 +41,7 @@ func TestGatewayCloseConnectionOnlyClosesThatClientROSession(t *testing.T) {
 	roSessionOne := openScopeSession(t, handler, stateOne, scopeTestRODiskID, 1)
 	roSessionTwo := openScopeSession(t, handler, stateTwo, scopeTestRODiskID, 1)
 
-	handler.CloseConnection(stateOne.ConnectionID())
+	handler.CloseConnectionWithReason(stateOne.ConnectionID(), proto.SessionCloseReasonNormalClose)
 
 	closeCalls := backend.closeCalls()
 	if len(closeCalls) != 1 {
@@ -96,7 +97,7 @@ func TestGatewayWriterConnectionCloseReleasesWriterAndLeavesROSessionsLive(t *te
 		t.Fatalf("unexpected first writer status: %d", header.StatusCode)
 	}
 
-	handler.CloseConnection(writerStateOne.ConnectionID())
+	handler.CloseConnectionWithReason(writerStateOne.ConnectionID(), proto.SessionCloseReasonNormalClose)
 
 	readResp, err := handler.HandlePayload(roState, buildRequest(proto.OpReadAt, 2, roSession, proto.BuildReadBody(128, 4)))
 	if err != nil {
@@ -350,7 +351,7 @@ func TestGatewayOpenRejectDoesNotClearExistingROSession(t *testing.T) {
 	}
 }
 
-func openScopeSession(t *testing.T, handler *Handler, state *ConnectionState, diskID string, requestID uint64) uint64 {
+func openScopeSession(t *testing.T, handler *Handler, state *connectionpkg.State, diskID string, requestID uint64) uint64 {
 	t.Helper()
 
 	authID := handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))

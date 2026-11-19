@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"yumedisk/server/internal/gateway/sessionstatus"
 	"yumedisk/server/internal/proto"
 	serversession "yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
@@ -44,13 +45,6 @@ func (h *dataPlaneHandler) HandlePayload(payload []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("storer connection %d parse header: %w", h.connectionID, err)
 	}
-	if header.Flags == proto.FlagNotice {
-		if err := proto.ValidateNoticeHeader(header); err != nil {
-			return nil, fmt.Errorf("storer connection %d validate notice: %w", h.connectionID, err)
-		}
-	} else if err := proto.ValidateRequestHeader(header); err != nil {
-		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
-	}
 	return h.handleFrame(sessionio.Frame{
 		Payload: payload,
 		Header:  header,
@@ -73,10 +67,6 @@ func (h *dataPlaneHandler) handleFrame(frame sessionio.Frame) ([]byte, error) {
 		default:
 			return nil, fmt.Errorf("storer connection %d unsupported notice op: %d", h.connectionID, header.OpCode)
 		}
-	}
-
-	if err := proto.ValidateRequestHeader(header); err != nil {
-		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
 
 	switch header.OpCode {
@@ -108,13 +98,6 @@ func (h *dataPlaneHandler) HandlePayloadContext(ctx context.Context, payload []b
 	header, err := proto.ParseHeader(payload)
 	if err != nil {
 		return nil, err
-	}
-	if header.Flags == proto.FlagNotice {
-		if err := proto.ValidateNoticeHeader(header); err != nil {
-			return nil, err
-		}
-	} else if err := proto.ValidateRequestHeader(header); err != nil {
-		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
 	return h.HandleFrameContext(ctx, sessionio.Frame{
 		Payload: payload,
@@ -153,15 +136,9 @@ func (h *dataPlaneHandler) HandleFrameContext(ctx context.Context, frame session
 }
 
 func (h *dataPlaneHandler) handleSessionOpen(header proto.Header, body []byte) ([]byte, error) {
-	if header.SessionID != 0 {
-		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
-	}
-	if len(body) != 0 {
-		return proto.BuildErrorResponse(header, proto.StatusBadBody), nil
-	}
 	openResult, err := h.dataPlane.Open(h.connectionID)
 	if err != nil {
-		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
+		return proto.BuildErrorResponse(header, sessionstatus.StatusForError(err)), nil
 	}
 	return proto.BuildResponseWithSessionID(header, proto.StatusOK, openResult.SessionID, nil), nil
 }
@@ -180,14 +157,14 @@ func (h *dataPlaneHandler) handleSessionPause(header proto.Header) ([]byte, erro
 		if h.runtime != nil {
 			h.runtime.SetSessionPaused(header.SessionID, false)
 		}
-		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
+		return proto.BuildErrorResponse(header, sessionstatus.StatusForError(err)), nil
 	}
 	return proto.BuildSuccessResponse(header, nil), nil
 }
 
 func (h *dataPlaneHandler) handleSessionResume(header proto.Header) ([]byte, error) {
 	if err := h.dataPlane.Resume(header.SessionID); err != nil {
-		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
+		return proto.BuildErrorResponse(header, sessionstatus.StatusForError(err)), nil
 	}
 	if h.runtime != nil {
 		h.runtime.SetSessionPaused(header.SessionID, false)
@@ -196,13 +173,11 @@ func (h *dataPlaneHandler) handleSessionResume(header proto.Header) ([]byte, err
 }
 
 func (h *dataPlaneHandler) handleCompactRenegotiate(header proto.Header, body []byte) ([]byte, error) {
-	compactVersions, err := proto.ParseCompactVersions(body)
-	if err != nil {
-		return proto.BuildErrorResponse(header, proto.StatusBadBody), nil
-	}
+	// The frame classifier already validated the body; only decode it here.
+	compactVersions, _ := proto.ParseCompactVersions(body)
 	selected, serverVersions, warning, err := h.dataPlane.Renegotiate(header.SessionID, compactVersions)
 	if err != nil {
-		return proto.BuildErrorResponse(header, storegateway.MapSessionErrorStatus(err)), nil
+		return proto.BuildErrorResponse(header, sessionstatus.StatusForError(err)), nil
 	}
 	if h.runtime != nil {
 		h.runtime.RewriteSessionNormalFrames(header.SessionID, sessionio.RewriteReadResponseToRaw)

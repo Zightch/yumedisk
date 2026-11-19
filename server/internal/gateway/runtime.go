@@ -12,8 +12,8 @@ import (
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	gatewayclient "yumedisk/server/internal/gateway/client"
+	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	storerruntime "yumedisk/server/internal/gateway/storer"
-	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/sessionio"
 )
 
@@ -23,15 +23,9 @@ type Runtime struct {
 	storerRoutes  *storerruntime.Registry
 	nextConn      atomic.Uint64
 
-	clientConnMu sync.RWMutex
-	clientConns  map[uint64]*clientConnection
-	clientTLS    *bootstrap.ServerTLSRuntime
-	storerTLS    *bootstrap.ServerTLSRuntime
-	noticeGate   *sessionio.NoticeGate
-}
-
-type clientConnection struct {
-	runtime *sessionio.Runtime
+	notices   *gatewayclient.NoticeRuntime
+	clientTLS *bootstrap.ServerTLSRuntime
+	storerTLS *bootstrap.ServerTLSRuntime
 }
 
 const (
@@ -87,13 +81,13 @@ func newRuntime(cfg config.GatewayConfig, clientTLS, storerTLS *bootstrap.Server
 		cfg:           cfg,
 		clientHandler: clientHandler,
 		storerRoutes:  storerRoutes,
-		clientConns:   make(map[uint64]*clientConnection),
 		clientTLS:     clientTLS,
 		storerTLS:     storerTLS,
-		noticeGate:    sessionio.NewNoticeGate(),
+		notices:       gatewayclient.NewNoticeRuntime("gateway client"),
 	}
-	clientHandler.SetSessionCloseNotifier(runtime)
-	clientHandler.SetSessionDataChangedNotifier(runtime)
+	clientHandler.SetRuntimeIndex(runtime.notices)
+	clientHandler.SetSessionCloseNotifier(runtime.notices)
+	clientHandler.SetSessionDataChangedNotifier(runtime.notices)
 	storerRoutes.SetDisconnectHandler(clientHandler)
 	storerRoutes.SetCloseHandler(clientHandler)
 	storerRoutes.SetDataChangedHandler(clientHandler)
@@ -177,75 +171,16 @@ func (r *Runtime) StorerListenAddr() string {
 }
 
 func (r *Runtime) serveClientConnection(ctx context.Context, connectionID uint64, conn net.Conn) {
-	gatewayclient.ServeAcceptedClientConnection(ctx, conn, r.clientHandler, connectionID, gatewayclient.ClientConnectionHooks{
-		LogPrefix:  "gateway client",
-		TLSRuntime: r.clientTLS,
-		OnRuntimeReady: func(runtime *sessionio.Runtime, state *gatewayclient.ConnectionState) {
-			r.clientConnMu.Lock()
-			r.clientConns[state.ID] = &clientConnection{
-				runtime: runtime,
-			}
-			r.clientConnMu.Unlock()
+	hooks := gatewayclient.NewClientConnectionHooks(
+		"gateway client",
+		r.clientTLS,
+		func(runtime *sessionio.Runtime, state *connectionpkg.State) {
 			r.clientHandler.BindRuntime(state.ID, runtime)
 		},
-		OnClosed: func(state *gatewayclient.ConnectionState) {
+		func(state *connectionpkg.State) {
 			r.clientHandler.UnbindRuntime(state.ID)
-			r.clientConnMu.Lock()
-			delete(r.clientConns, state.ID)
-			r.clientConnMu.Unlock()
-			r.noticeGate.ResetConnection(state.ID)
+			r.notices.ResetConnection(state.ID)
 		},
-	})
-}
-
-func (r *Runtime) NotifySessionClosed(sessionID uint64, clientConnectionID uint64, body []byte) {
-	var client *clientConnection
-	dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
-	err := r.noticeGate.SendClosed(sessionio.NoticeKey{
-		ConnectionID: clientConnectionID,
-		SessionID:    sessionID,
-	}, func() error {
-		r.clientConnMu.RLock()
-		client = r.clientConns[clientConnectionID]
-		r.clientConnMu.RUnlock()
-		if client == nil {
-			return nil
-		}
-		client.runtime.DropQueuedNormalPayload(dataChanged)
-		return client.runtime.TryWriteUrgentControl(proto.BuildNotice(
-			proto.OpSessionCloseNotice,
-			sessionID,
-			body,
-		))
-	})
-	if err != nil {
-		if client != nil {
-			_ = client.runtime.Close()
-		}
-	}
-}
-
-func (r *Runtime) NotifySessionDataChanged(sessionID uint64, clientConnectionID uint64) {
-	var client *clientConnection
-	err := r.noticeGate.SendDataChanged(sessionio.NoticeKey{
-		ConnectionID: clientConnectionID,
-		SessionID:    sessionID,
-	}, func() error {
-		r.clientConnMu.RLock()
-		client = r.clientConns[clientConnectionID]
-		r.clientConnMu.RUnlock()
-		if client == nil {
-			return nil
-		}
-		return client.runtime.TryWritePayload(proto.BuildNotice(
-			proto.OpSessionDataChangedNotice,
-			sessionID,
-			nil,
-		))
-	})
-	if err != nil {
-		if client != nil {
-			_ = client.runtime.Close()
-		}
-	}
+	)
+	connectionpkg.ServeAcceptedConnection(ctx, conn, r.clientHandler, connectionID, hooks)
 }

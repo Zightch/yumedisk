@@ -21,7 +21,7 @@ func TestDataPlaneRoundTripPassesThroughOpaqueRequestStatusAndResponse(t *testin
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
 	defer clientConn.Close()
-	conn := registry.AttachConnection(7, serverConn)
+	conn := registry.AttachConnectionWithWriteTimeout(7, serverConn, 0)
 
 	requestBody := []byte{0x10, 0x20, 0x30, 0x40, 0x50}
 	responseBody := []byte{0xAA, 0xBB, 0xCC, 0xDD}
@@ -122,7 +122,7 @@ func TestDataPlaneSendNoticePassesThroughOpaqueBody(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
 	defer clientConn.Close()
-	registry.AttachConnection(8, serverConn)
+	registry.AttachConnectionWithWriteTimeout(8, serverConn, 0)
 
 	noticeBody := []byte{0xFE, 0xED, 0xFA}
 	errCh := make(chan error, 1)
@@ -172,7 +172,7 @@ func TestDataPlaneCloseNoticeDoesNotWaitForFullUrgentQueue(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
 	defer clientConn.Close()
-	conn := registry.AttachConnection(9, serverConn)
+	conn := registry.AttachConnectionWithWriteTimeout(9, serverConn, 0)
 
 	body := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose)
 	if err := conn.writer.WriteUrgentControl(proto.BuildNotice(
@@ -224,7 +224,7 @@ func TestDataPlaneCloseNoticeDropsQueuedDataChangedNotice(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
 	defer clientConn.Close()
-	conn := registry.AttachConnection(10, serverConn)
+	conn := registry.AttachConnectionWithWriteTimeout(10, serverConn, 0)
 
 	dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, 7, nil)
 	if err := conn.writer.WritePayload(dataChanged); err != nil {

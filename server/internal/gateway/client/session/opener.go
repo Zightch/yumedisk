@@ -6,8 +6,8 @@ import (
 	"sync"
 
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
+	"yumedisk/server/internal/gateway/sessionstatus"
 	"yumedisk/server/internal/proto"
-	serversession "yumedisk/server/internal/session"
 )
 
 type Opener struct {
@@ -62,7 +62,7 @@ func (o *Opener) HandleSessionOpen(state ConnectionState, header proto.Header, b
 
 	openResult, err := o.sessions.Open(state.ConnectionID(), routeEntry)
 	if err != nil {
-		return o.mapSessionError(header, err), nil
+		return proto.BuildErrorResponse(header, sessionstatus.StatusForError(err)), nil
 	}
 	upstreamSessionID := openResult.SessionID
 
@@ -303,25 +303,4 @@ func (o *Opener) closeUpstreamSession(routeConnectionID uint64, upstreamSessionI
 		proto.OpSessionCloseNotice,
 		proto.BuildSessionCloseNoticeBody(reason),
 	)
-}
-
-func (o *Opener) mapSessionError(header proto.Header, err error) []byte {
-	switch err {
-	case serversession.ErrSessionUnavailable:
-		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable)
-	case serversession.ErrSessionOpenRejected:
-		return proto.BuildErrorResponse(header, proto.StatusSessionOpenRejected)
-	case serversession.ErrCompactVersionMismatch:
-		return proto.BuildErrorResponse(header, proto.StatusCompressionVersionMismatch)
-	case serversession.ErrReadOnly:
-		return proto.BuildErrorResponse(header, proto.StatusIOReadOnly)
-	case serversession.ErrIOLimit:
-		return proto.BuildErrorResponse(header, proto.StatusIOLarge)
-	case serversession.ErrOutOfRange:
-		return proto.BuildErrorResponse(header, proto.StatusIOOutOfRange)
-	case serversession.ErrIOFailed:
-		return proto.BuildErrorResponse(header, proto.StatusIOFailed)
-	default:
-		return proto.BuildErrorResponse(header, proto.StatusIOFailed)
-	}
 }

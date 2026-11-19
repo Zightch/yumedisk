@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"yumedisk/server/internal/gateway/sessionstatus"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	storersession "yumedisk/server/internal/storer/session"
@@ -120,44 +121,27 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 	}
 	switch opCode {
 	case proto.OpSessionPause:
-		if sessionID == 0 || len(body) != 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
 		if err := p.Pause(sessionID); err != nil {
-			return MapSessionErrorStatus(err), nil, nil
+			return sessionstatus.StatusForError(err), nil, nil
 		}
 		return proto.StatusOK, nil, nil
 	case proto.OpSessionResume:
-		if sessionID == 0 || len(body) != 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
 		if err := p.Resume(sessionID); err != nil {
-			return MapSessionErrorStatus(err), nil, nil
+			return sessionstatus.StatusForError(err), nil, nil
 		}
 		return proto.StatusOK, nil, nil
 	case proto.OpCompactRenegotiate:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
-		versions, err := proto.ParseCompactVersions(body)
-		if err != nil {
-			return proto.StatusBadBody, nil, nil
-		}
+		// The frame classifier already validated the body; only decode it here.
+		versions, _ := proto.ParseCompactVersions(body)
 		selected, serverVersions, warning, err := p.Renegotiate(sessionID, versions)
 		if err != nil {
-			return MapSessionErrorStatus(err), nil, nil
+			return sessionstatus.StatusForError(err), nil, nil
 		}
 		return proto.StatusOK, proto.BuildCompactRenegotiateResponseBody(selected, serverVersions, warning), nil
 	case proto.OpSessionDescribe:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
-		if len(body) != 0 {
-			return proto.StatusBadBody, nil, nil
-		}
 		metadata, err := p.sessions.Describe(sessionID)
 		if err != nil {
-			return MapSessionErrorStatus(err), nil, nil
+			return sessionstatus.StatusForError(err), nil, nil
 		}
 		if err := ctx.Err(); err != nil {
 			return proto.StatusSessionUnavailable, nil, err
@@ -168,16 +152,13 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 			metadata.BackendID,
 		), nil
 	case proto.OpReadAt:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
 		offset, length, err := proto.ParseReadBody(body)
 		if err != nil {
 			return proto.StatusBadBody, nil, nil
 		}
 		compactVersion, err := p.sessions.CompactVersion(sessionID)
 		if err != nil {
-			return MapSessionErrorStatus(err), nil, nil
+			return sessionstatus.StatusForError(err), nil, nil
 		}
 		wireReadRaw.Add(int64(length))
 		data, err := p.sessions.ReadContext(ctx, sessionID, offset, length)
@@ -185,7 +166,7 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 			if ctx.Err() != nil {
 				return proto.StatusSessionUnavailable, nil, ctx.Err()
 			}
-			return MapSessionErrorStatus(err), nil, nil
+			return sessionstatus.StatusForError(err), nil, nil
 		}
 		responseBody, err := proto.BuildReadResponseBodyForVersion(data, compactVersion, p.dataPlaneConfig, gbps)
 		if err != nil {
@@ -195,12 +176,9 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 		wireReadPayload.Add(int64(len(responseBody)))
 		return proto.StatusOK, responseBody, nil
 	case proto.OpWriteAt:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
 		compactVersion, err := p.sessions.CompactVersion(sessionID)
 		if err != nil {
-			return MapSessionErrorStatus(err), nil, nil
+			return sessionstatus.StatusForError(err), nil, nil
 		}
 		wireWritePayload.Add(int64(len(body)))
 		offset, length, data, err := proto.ParseReadWriteBodyForVersion(body, compactVersion)
@@ -213,7 +191,7 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 			if ctx.Err() != nil {
 				return proto.StatusSessionUnavailable, nil, ctx.Err()
 			}
-			return MapSessionErrorStatus(err), nil, nil
+			return sessionstatus.StatusForError(err), nil, nil
 		}
 		return proto.StatusOK, nil, nil
 	default:
@@ -230,29 +208,4 @@ func (p *SessionDataPlane) Close(sessionID uint64, body []byte) error {
 	}
 	p.sessions.Close(sessionID)
 	return nil
-}
-
-// MapSessionErrorStatus is the shared session-to-wire status mapping used by
-// both the embedded whole backend and the remote storer link handler.
-func MapSessionErrorStatus(err error) uint16 {
-	switch err {
-	case session.ErrSessionUnavailable:
-		return proto.StatusSessionUnavailable
-	case session.ErrSessionOpenRejected:
-		return proto.StatusSessionOpenRejected
-	case session.ErrSessionPaused:
-		return proto.StatusSessionPaused
-	case session.ErrSessionActive:
-		return proto.StatusSessionActive
-	case session.ErrReadOnly:
-		return proto.StatusIOReadOnly
-	case session.ErrIOLimit:
-		return proto.StatusIOLarge
-	case session.ErrOutOfRange:
-		return proto.StatusIOOutOfRange
-	case session.ErrIOFailed:
-		return proto.StatusIOFailed
-	default:
-		return proto.StatusIOFailed
-	}
 }

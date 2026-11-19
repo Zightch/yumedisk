@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"yumedisk/server/internal/auth"
+	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	filestorage "yumedisk/server/internal/storage/file"
@@ -236,12 +237,12 @@ func TestSessionRequestValidationAndUnavailableSemantics(t *testing.T) {
 	}
 }
 
-func newSessionTestHandler(t *testing.T) (*Handler, *ConnectionState, auth.Material) {
+func newSessionTestHandler(t *testing.T) (*Handler, *connectionpkg.State, auth.Material) {
 	handler, state, material, _ := newSessionTestHandlerWithRaw(t, false)
 	return handler, state, material
 }
 
-func newSessionTestHandlerWithRaw(t *testing.T, readOnly bool) (*Handler, *ConnectionState, auth.Material, string) {
+func newSessionTestHandlerWithRaw(t *testing.T, readOnly bool) (*Handler, *connectionpkg.State, auth.Material, string) {
 	t.Helper()
 
 	material := newTestMaterial(t)
@@ -272,7 +273,7 @@ func newSessionTestHandlerWithRaw(t *testing.T, readOnly bool) (*Handler, *Conne
 	return handler, state, material, rawPath
 }
 
-func issueAuthIDForTest(t *testing.T, handler *Handler, state *ConnectionState, material auth.Material) uint64 {
+func issueAuthIDForTest(t *testing.T, handler *Handler, state *connectionpkg.State, material auth.Material) uint64 {
 	t.Helper()
 
 	startResp, err := handler.HandlePayload(state, buildRequest(proto.OpAuthStart, 10, 0, []byte(material.DiskID)))
@@ -305,7 +306,7 @@ func issueAuthIDForTest(t *testing.T, handler *Handler, state *ConnectionState, 
 	return authID
 }
 
-func openSessionForTest(t *testing.T, handler *Handler, state *ConnectionState, authID uint64) uint64 {
+func openSessionForTest(t *testing.T, handler *Handler, state *connectionpkg.State, authID uint64) uint64 {
 	t.Helper()
 
 	openResp, err := handler.HandlePayload(state, buildRequest(proto.OpSessionOpen, 99, 0, proto.BuildSessionOpenRequestBody(authID)))

@@ -58,14 +58,6 @@ func (r *Registry) LookupRoute(diskID string) (route.Entry, bool) {
 	return r.routes.LookupRoute(diskID)
 }
 
-func (r *Registry) Register(entry route.Entry) error {
-	return r.routes.Register(entry)
-}
-
-func (r *Registry) AttachConnection(connectionID uint64, conn net.Conn) *connection {
-	return r.links.Attach(connectionID, conn)
-}
-
 func (r *Registry) AttachConnectionWithWriteTimeout(connectionID uint64, conn net.Conn, writeTimeout time.Duration) *connection {
 	return r.links.AttachWithWriteTimeout(connectionID, conn, writeTimeout)
 }

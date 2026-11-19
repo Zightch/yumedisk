@@ -30,10 +30,6 @@ type connection struct {
 	heartbeatOnce sync.Once
 }
 
-func newConnection(id uint64, conn net.Conn) *connection {
-	return newConnectionWithWriteTimeout(id, conn, 0)
-}
-
 func newConnectionWithWriteTimeout(id uint64, conn net.Conn, writeTimeout time.Duration) *connection {
 	connection := &connection{
 		id:            id,
@@ -86,10 +82,6 @@ func (c *connection) sendNotice(sessionID uint64, opCode uint8, body []byte) err
 
 func (c *connection) roundTripUrgentControl(payload []byte) ([]byte, error) {
 	return c.roundTripUrgentControlWithContext(context.Background(), payload)
-}
-
-func (c *connection) roundTripWithTimeout(payload []byte, timeout time.Duration) ([]byte, error) {
-	return c.roundTripWithPriorityContext(context.Background(), payload, timeout, false)
 }
 
 func (c *connection) roundTripUrgentControlWithTimeout(payload []byte, timeout time.Duration) ([]byte, error) {
@@ -178,10 +170,6 @@ func (c *connection) handleResponse(header proto.Header, payload []byte) {
 		ch <- resp
 		close(ch)
 	}
-}
-
-func (c *connection) markRegistered() {
-	c.registered.Store(true)
 }
 
 func (c *connection) closePending() {
