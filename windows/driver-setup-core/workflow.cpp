@@ -78,6 +78,24 @@ bool HasValidPackageLayout(const fs::path& packageRoot) {
 
 }  // namespace
 
+/* 磁盘策略包不在 kDeviceSpecs 里，卸载/清理时单独按规格把已发布的 oem 包删掉。 */
+bool UninstallDiskPolicyPackage(const fs::path& packageRoot) {
+    const DeviceSpec diskSpec{
+        L"YumeDiskDisk",
+        L"SCSI\\Disk_ZightchYumeDisk________",
+        L"DiskDrive",
+        nullptr,
+        L"YumeDiskDisk"};
+    std::error_code ec;
+    fs::path infPath;
+    const fs::path candidate =
+        packageRoot / diskSpec.packageDirName / L"YumeDiskDisk.inf";
+    if (!packageRoot.empty() && fs::is_regular_file(candidate, ec)) {
+        infPath = candidate;
+    }
+    return UninstallDriverPackage(diskSpec, infPath);
+}
+
 bool RunInstall(const fs::path& packageRoot) {
     CertificateMode certificateMode = CertificateMode::Release;
     std::vector<CertificateSpec> certificates;
@@ -169,6 +187,10 @@ bool RunUninstall(const fs::path& packageRoot) {
         }
     }
 
+    if (!UninstallDiskPolicyPackage(packageRoot)) {
+        ok = false;
+    }
+
     if (haveCertificateLayout &&
         certificateMode != CertificateMode::Release &&
         !RemoveCertificates(certificates)) {
@@ -216,6 +238,10 @@ bool RunPurge(const fs::path& packageRoot) {
         if (!UninstallDriverPackage(spec, sourceInfPath)) {
             ok = false;
         }
+    }
+
+    if (!UninstallDiskPolicyPackage(packageRoot)) {
+        ok = false;
     }
 
     if (haveCer) {
