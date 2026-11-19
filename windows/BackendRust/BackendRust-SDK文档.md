@@ -270,7 +270,7 @@ pub struct ManagedDiskSnapshot {
   `AppKernel -> BackendRust` 的盘级事件入口不分叉。
 - 当前 `ManagedDiskEventType` 有两种有效事件：
   - `TargetRemoved`：系统移除了该 target 的设备。
-  - `AdoptRequest`：系统弹出已经排空在途写，应用必须接管 staging 并回 ack。
+  - `StopPending`：系统弹出已经排空在途写，应用必须接管 staging 并回 ack。
 
 系统弹出路径固定为：
 
@@ -278,7 +278,7 @@ pub struct ManagedDiskSnapshot {
 2. 成功返回 `Some(AdoptOutcome { accepted, remaining })`。`accepted` 是 media 接手的片段数，`remaining` 是 media 独立缓冲里还没写完的条数。staging 计数同步扣减。
 3. 失败返回 `None`。记录原样放回 staging，target 保留，调用方不得删除 target。
 4. 调用 `report_managed_disk_staging_adopted(target_id, status, adopted_count, remaining_count)`。`status == 0` 表示成功，非 0 表示失败；返回 `false` 表示 target 不存在、handle 未就绪或 `AkReportStagingAdopted` 调用失败。
-5. 只有 ack 成功后，宿主才继续释放 target。接管失败时保持原挂载状态。
+5. 只有 ack 成功后，宿主才继续释放 target。接管失败时保持原挂载状态。接管成功但 ack 返回 `false` 时，记录已经在 media 里，宿主必须释放 target 并停用该盘：网络盘把介质停泊在 runtime 上进入 `Syncing`，其它盘进入 `Invalid`。
 
 `adopt_managed_disk_staging` 在等待 `media_readers` 归零和提交线程归还介质实例时使用同一段超时预算。超时按接管失败处理。
 
@@ -433,5 +433,5 @@ handle() -> u64
 - 走 `write_target` 直写的 fragment 在 ack 结算时已经进媒体，`WriteFinalRejected` 之后没有暂存记录可回退。
 - 稠密内存盘启动直通后，该盘的 I/O 统计与 `cache_busy` 接近 0，不是丢数。
 - `notify_managed_disk_data_changed()` 只接单盘目标，不提供共享组或 sibling 批量语义。
-- 收到 `AdoptRequest` 后必须回 `report_managed_disk_staging_adopted()`；接管失败也要回非零 `status`，否则驱动会按 3 秒超时失败。
+- 收到 `StopPending` 后必须回 `report_managed_disk_staging_adopted()`；接管失败也要回非零 `status`，否则驱动会按 3 秒超时失败。
 - 诊断句柄的 `*_available == false` 表示这次没抢到锁，不是零值。

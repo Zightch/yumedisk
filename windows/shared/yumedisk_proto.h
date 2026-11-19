@@ -362,9 +362,10 @@ typedef enum _YUMEDISK_DISK_EVENT_KIND {
     /* 系统侧把该 target 的磁盘设备移除了（任务栏“安全删除硬件”等）。 */
     YumeDiskDiskEventTargetRemoved = 1,
     /* 系统弹出（START STOP UNIT, LoEj=1）已把该 target 的在途写排空：
-       应用要把 staging 里“已 ack、未提交”的记录接管到媒体独立缓冲，
-       然后回 YumeDiskCommandAdoptStagingAck；驱动收到 ack 才完成弹出 SRB。 */
-    YumeDiskDiskEventAdoptRequest = 2
+       应用要在 3 秒内把 staging 里“已 ack、未提交”的记录接管到媒体独立
+       缓冲，然后回 YumeDiskCommandAdoptStagingAck；驱动收到 ack 才完成
+       弹出 SRB。 */
+    YumeDiskDiskEventStopPending = 2
 } YUMEDISK_DISK_EVENT_KIND;
 
 typedef struct _YUMEDISK_DISK_EVENT {

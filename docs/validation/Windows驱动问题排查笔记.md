@@ -579,11 +579,12 @@ POST_READ_SLOT / POST_WRITE_SLOT
 
 弹出处理：
 
-1. 驱动标记 target 处于弹出等待，拒绝新写。
-2. flush worker 按 event-id 水位等在途写被应用 ack。
-3. 通过盘级事件槽交付 `AdoptRequest`。
-4. 应用把 staging 里“已 ack、未提交”的记录移入介质缓冲，回 `AdoptStagingAck`；驱动最多等 3 秒。
-5. ack 成功时完成弹出 SRB，系统移除 unit；没有 ack、超时或 `Status != 0` 时弹出失败，设备保留。
+1. 驱动标记 target 处于弹出等待，新写返回 `SRB_STATUS_ERROR` + sense `ABORTED COMMAND`。
+2. flush worker 按 event-id 水位等在途写被应用 ack，最多等 5 秒。
+3. 排空后通过盘级事件槽交付 `StopPending`。
+4. 应用把 staging 里“已 ack、未提交”的记录移入介质缓冲，3 秒内回 `AdoptStagingAck`。
+5. ack 成功时完成弹出 SRB，系统移除 unit；没有 ack、超时或 `Status != 0` 时弹出失败，设备保留，驱动撤掉未交付的 `StopPending` 并复位。
+6. 应用回 ack 失败时释放 target 并停用该盘：网络盘进入“同步中”，其它盘进入不可用。
 
 INF 在设备硬件键写入 `RemovalPolicy=3`（`ExpectSurpriseRemoval`），任务栏出现“安全删除硬件”入口，策略页默认“快速删除”。`MODE SENSE(6)` 的 `WCE` 固定为 `0`，`MODE SELECT(6)` 置 `WCE=1` 返回 `CHECK CONDITION`。
 
@@ -591,7 +592,7 @@ INF 在设备硬件键写入 `RemovalPolicy=3`（`ExpectSurpriseRemoval`），�
 
 - 卷上有打开的文件句柄时，`CM_Request_Device_Eject` 返回 `CR=23 / REMOVE_VETOED`，设备保留。
 - 无占用时，`IOCTL_STORAGE_EJECT_MEDIA` 在毫秒级成功，devnode 被移除。
-- 应用收到 `TargetRemoved` 或 `AdoptRequest` 后按当前挂载类型释放 target：内存盘收回介质，文件盘关闭介质，网络盘在 cache 或接管缓冲未排空时进入“同步中”。
+- 应用收到 `TargetRemoved` 或 `StopPending` 后按当前挂载类型释放 target：内存盘收回介质，文件盘关闭介质，网络盘在 cache 或接管缓冲未排空时进入“同步中”。
 
 后续排查仍先看 `ROOT\SCSIADAPTER\0000` 的 `DEVPKEY_Device_Capabilities`、`DEVPKEY_Device_RemovalPolicy` 和 `DEVPKEY_Device_SafeRemovalRequired`，再检查驱动是否收到 `START STOP UNIT(LoEj=1)` 和 `AdoptStagingAck`。
 

@@ -437,9 +437,14 @@ impl DiskRuntime {
         self.state = DiskRuntimeStatus::Syncing;
     }
 
-    pub fn set_memory_invalid(&mut self, reason: String) {
+    /// 数据状态无法继续信任：保留原因，介质一并丢弃。
+    pub fn set_invalid(&mut self, reason: String) {
         self.state = DiskRuntimeStatus::Invalid { reason };
         self.media = None;
+    }
+
+    pub fn set_memory_invalid(&mut self, reason: String) {
+        self.set_invalid(reason);
     }
 
     pub fn set_file_unmounted(&mut self, capacity_bytes: u64, source_read_only: bool) {
@@ -477,8 +482,7 @@ impl DiskRuntime {
     }
 
     pub fn set_network_invalid(&mut self, reason: String) {
-        self.state = DiskRuntimeStatus::Invalid { reason };
-        self.media = None;
+        self.set_invalid(reason);
     }
 
     pub fn network_key(&self) -> Option<(String, String)> {

@@ -12,6 +12,7 @@ use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
 
 const MEMORY_MEDIA_LOST_REASON: &str = "内存盘介质已丢失";
+const STOP_ACK_LOST_REASON: &str = "系统弹出确认失败，磁盘已停用";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackendRuntimeSyncResult {
@@ -112,7 +113,7 @@ fn apply_disk_event(
             apply_target_removed(backend, runtime_store, event.target_id, false)
         }
         /* 系统弹出：驱动已经等在途写排空，接管成功并回 ack 后它才完成 SRB。 */
-        ManagedDiskEventType::AdoptRequest => {
+        ManagedDiskEventType::StopPending => {
             apply_target_removed(backend, runtime_store, event.target_id, true)
         }
     }
@@ -151,7 +152,10 @@ fn apply_target_removed(
             outcome.remaining,
         );
         if !acknowledged {
-            return false;
+            /* ack 没送到驱动，但 staging 已经移进 media。驱动会按弹出失败
+               保留 target；继续挂载会让独立缓冲和后续写落到同一 offset。 */
+            eprintln!("stop-pending ack failed: target={target_id}, disk disabled");
+            return abandon_after_lost_ack(backend, runtime_store, &local_disk_id, target_id);
         }
     }
 
@@ -182,6 +186,41 @@ fn apply_target_removed(
         /* 应用这一侧已经拿不到介质了，只能按后端丢失处理。 */
         None => detach_runtime_after_backend_loss(runtime),
     }
+}
+
+/* ack 丢失后的收尾：staging 已经被移进 media，驱动却按弹出失败保留 target。
+   先释放 target，再把盘和介质标成不可用，避免后续写与独立缓冲落到同一 offset。 */
+fn abandon_after_lost_ack(
+    backend: &BackendContext,
+    runtime_store: &mut DiskRuntimeStore,
+    local_disk_id: &str,
+    target_id: u32,
+) -> bool {
+    let mut error_text = String::new();
+    let media = backend.remove_managed_disk_with_media(target_id, Some(&mut error_text));
+    let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) else {
+        return false;
+    };
+
+    mark_unusable_after_lost_ack(runtime, media);
+    true
+}
+
+fn mark_unusable_after_lost_ack(
+    runtime: &mut DiskRuntime,
+    media: Option<Box<dyn backend_rust::Media>>,
+) {
+    /* 网络盘的接管记录还在介质里，停泊后继续写回远端；其它介质没有写回
+       队列，只能停用。 */
+    if runtime.is_network() {
+        if let Some(media) = media {
+            runtime.restore_media(media);
+            runtime.set_syncing();
+            return;
+        }
+    }
+
+    runtime.set_invalid(STOP_ACK_LOST_REASON.to_string());
 }
 
 fn map_session_notice_failure_text(notice: &ManagedSessionNotice) -> Option<String> {
@@ -248,6 +287,7 @@ mod tests {
     use super::apply_session_broken;
     use super::apply_target_removed;
     use super::map_session_notice_failure_text;
+    use super::mark_unusable_after_lost_ack;
     use crate::state::disk_runtime::DiskRuntime;
     use crate::state::disk_runtime::DiskRuntimeStatus;
     use crate::state::disk_runtime::DiskRuntimeStore;
@@ -448,6 +488,79 @@ mod tests {
         assert_eq!(runtime.status(), &DiskRuntimeStatus::Mounted { target_id: 7 });
 
         let _ = fs::remove_file(file_path);
+    }
+
+    #[test]
+    fn lost_stop_ack_disables_a_file_runtime() {
+        let file_path = create_temp_raw_file(4096);
+        let mut runtime = DiskRuntime::new_file(
+            "disk-1".to_string(),
+            "file-disk".to_string(),
+            false,
+            false,
+            0,
+            FileMediaKind::RawFile,
+            file_path.display().to_string(),
+            4096,
+            false,
+            DiskRuntimeStatus::Mounted { target_id: 7 },
+            None,
+        );
+
+        mark_unusable_after_lost_ack(&mut runtime, None);
+
+        assert!(matches!(runtime.status(), DiskRuntimeStatus::Invalid { .. }));
+        assert!(runtime.media.is_none());
+
+        let _ = fs::remove_file(file_path);
+    }
+
+    #[test]
+    fn lost_stop_ack_keeps_network_media_syncing() {
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            "zydn://127.0.0.1:9001".to_string(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "claim-1".to_string(),
+            4096,
+            true,
+            false,
+            false,
+            0,
+            false,
+        );
+        runtime.set_mounted(7);
+
+        mark_unusable_after_lost_ack(&mut runtime, Some(Box::new(IdleMedia)));
+
+        assert_eq!(runtime.status(), &DiskRuntimeStatus::Syncing);
+        assert!(runtime.media.is_some());
+    }
+
+    struct IdleMedia;
+
+    impl backend_rust::Media for IdleMedia {
+        fn size_bytes(&self) -> u64 {
+            4096
+        }
+
+        fn read_locked(
+            &self,
+            _offset: u64,
+            _buffer: &mut [u8],
+        ) -> Result<(), backend_rust::BackendError> {
+            Ok(())
+        }
+
+        fn write_locked(
+            &self,
+            _offset: u64,
+            _data: &[u8],
+        ) -> Result<(), backend_rust::BackendError> {
+            Ok(())
+        }
     }
 
     fn create_temp_raw_file(size_bytes: u64) -> PathBuf {

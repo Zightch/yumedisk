@@ -31,11 +31,12 @@ DiskResetQueueTargetState(
     Disk->EventSlot.KernelVa = 0ull;
     Disk->EventSlot.Capacity = 0u;
     Disk->EjectPending = 0;
-    Disk->PendingAdoptRequest = 0;
-    Disk->PendingAdoptRequestStatus = 0;
+    Disk->PendingStopEvent = 0;
+    Disk->PendingStopEventStatus = 0;
     Disk->PendingTargetRemoved = 0;
     Disk->PendingTargetRemovedStatus = 0;
     Disk->AdoptAckStatus = STATUS_PENDING;
+    Disk->StopAckWaiting = 0;
 }
 
 static
@@ -251,9 +252,10 @@ DiskCompleteAllPending(
 
 #define YUME_FLUSH_TIMEOUT_MS 30000u
 #define YUME_FLUSH_POLL_MS 1u
-/* 弹出路径：等在途写排空的预算与等应用 AdoptStagingAck 的预算分开计。 */
-#define YUME_ADOPT_DRAIN_TIMEOUT_MS 30000u
-#define YUME_ADOPT_ACK_TIMEOUT_MS 3000u
+/* 弹出路径：在途写排空最多等 5 秒，交付 StopPending 后再等 3 秒接管 ack。
+   两段预算分开计，最坏 8 秒；classpnp 会重试失败的 STOP，用户感知可能更长。 */
+#define YUME_STOP_DRAIN_TIMEOUT_MS 5000u
+#define YUME_STOP_ACK_TIMEOUT_MS 3000u
 
 static
 BOOLEAN
@@ -342,17 +344,19 @@ DiskWaitFlushDrained(
 }
 
 /* 弹出 SRB 的第二段等待：先在途写排空（DiskWaitFlushDrained），
-   再交付 AdoptRequest 让应用把 staging 接管到自己的缓冲，等它回
-   AdoptStagingAck。3 秒内没有 ack 或 ack 报错都按弹出失败处理。 */
+   再交付 StopPending 让应用把 staging 接管到自己的缓冲，等它回
+   AdoptStagingAck。3 秒内没有 ack 或 ack 报错都按弹出失败处理：
+   撤掉还没交付的事件，设备保留，应用状态不变。 */
 static
 BOOLEAN
-DiskWaitAdoptAck(
+DiskWaitStopAck(
     _In_ PDEVICE_CONTEXT Extension,
     _In_ ULONG TargetId
 )
 {
     LARGE_INTEGER timeout;
     NTSTATUS status;
+    BOOLEAN accepted;
     PYUME_DISK disk;
 
     if (TargetId >= Extension->MaxTargets) {
@@ -362,25 +366,29 @@ DiskWaitAdoptAck(
     disk = &Extension->Disk[TargetId];
     KeClearEvent(&disk->AdoptAckEvent);
     disk->AdoptAckStatus = STATUS_PENDING;
+    InterlockedExchange(&disk->StopAckWaiting, 1);
 
     DiskDeliverEventOrLatch(
         Extension,
         TargetId,
-        YumeDiskDiskEventAdoptRequest,
+        YumeDiskDiskEventStopPending,
         STATUS_SUCCESS);
 
-    timeout.QuadPart = -(LONGLONG)YUME_ADOPT_ACK_TIMEOUT_MS * 10000;
+    timeout.QuadPart = -(LONGLONG)YUME_STOP_ACK_TIMEOUT_MS * 10000;
     status = KeWaitForSingleObject(
         &disk->AdoptAckEvent,
         Executive,
         KernelMode,
         FALSE,
         &timeout);
-    if (status != STATUS_SUCCESS) {
-        return FALSE;
-    }
+    InterlockedExchange(&disk->StopAckWaiting, 0);
 
-    return disk->AdoptAckStatus == STATUS_SUCCESS;
+    accepted = status == STATUS_SUCCESS && disk->AdoptAckStatus == STATUS_SUCCESS;
+    if (!accepted) {
+        /* 应用可能已经把记录移出 staging；驱动按失败处理，事件不能再补发。 */
+        DiskDiscardStopEvent(Extension, TargetId);
+    }
+    return accepted;
 }
 
 static
@@ -401,7 +409,7 @@ DiskCompleteFlushRequest(
 
     /* 弹出等待结束（成功或失败）后重新接受写：失败时设备保留，成功时系统
        随后移除 unit，由移除路径继续拒绝。 */
-    if (Request->Adopt && Request->TargetId < Extension->MaxTargets) {
+    if (Request->Stop && Request->TargetId < Extension->MaxTargets) {
         InterlockedExchange(&Extension->Disk[Request->TargetId].EjectPending, 0);
     }
 }
@@ -473,8 +481,8 @@ DiskFlushThread(
                 request->TargetId,
                 request->WatermarkEventId,
                 request->TimeoutMs);
-            if (drained && request->Adopt) {
-                drained = DiskWaitAdoptAck(extension, request->TargetId);
+            if (drained && request->Stop) {
+                drained = DiskWaitStopAck(extension, request->TargetId);
             }
             DiskCompleteFlushRequest(extension, request, drained);
             DiskFree(request);
@@ -572,8 +580,8 @@ DiskQueueAdoptEjectSrb(
     RtlZeroMemory(request, sizeof(*request));
     request->Srb = Srb;
     request->TargetId = TargetId;
-    request->TimeoutMs = YUME_ADOPT_DRAIN_TIMEOUT_MS;
-    request->Adopt = TRUE;
+    request->TimeoutMs = YUME_STOP_DRAIN_TIMEOUT_MS;
+    request->Stop = TRUE;
     /* 在写队列锁内置位并取水位：已入队的写 EventId 都不大于水位，之后
        到达的写在 DiskQueueWriteSrb 的同一把锁下看到 EjectPending 而被拒绝。 */
     KeAcquireSpinLock(&extension->Disk[TargetId].Queue.WriteQueueLock, &oldIrql);

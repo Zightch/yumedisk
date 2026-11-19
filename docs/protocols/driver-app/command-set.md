@@ -68,9 +68,9 @@ typedef struct _YUMEDISK_DISK_EVENT {
 `EventKind` 当前有：
 
 - `YumeDiskDiskEventTargetRemoved`：系统移除该 target 的磁盘设备
-- `YumeDiskDiskEventAdoptRequest`：系统弹出已把在途写排空，应用需要接管 staging 并回 `AdoptStagingAck`
+- `YumeDiskDiskEventStopPending`：系统弹出已把在途写排空，应用需要接管 staging 并回 `AdoptStagingAck`
 
-`AdoptRequest` 与 `TargetRemoved` 分别 latch，`AdoptRequest` 先于 `TargetRemoved` 交付，两者不会互相覆盖。
+`StopPending` 与 `TargetRemoved` 分别 latch，`StopPending` 先于 `TargetRemoved` 交付，两者不会互相覆盖。
 
 固定约束：
 
@@ -232,7 +232,7 @@ typedef struct _YUMEDISK_WRITE_ACK_BATCH_RESULT {
 
 ## AdoptStagingAck
 
-应用收到 `YumeDiskDiskEventAdoptRequest` 后，把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲。接管完成后发送：
+应用收到 `YumeDiskDiskEventStopPending` 后，把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲。接管完成后发送：
 
 ```c
 typedef struct _YUMEDISK_ADOPT_STAGING_ACK {
@@ -248,6 +248,7 @@ typedef struct _YUMEDISK_ADOPT_STAGING_ACK {
 - `TargetId` 在消息头里，不从载荷读取
 - `Status == 0` 表示接管成功；任何其他值表示接管失败
 - 接管失败时驱动按弹出失败完成 `START STOP UNIT(LoEj=1)`，设备保留
+- 驱动交付 `StopPending` 后最多等 ack 3 秒；不在等待窗口内的重复 ack 或迟到 ack 不改变状态
 - `AdoptedCount` / `RemainingCount` 只用于诊断，不参与驱动决策
 
 ## Query 信息

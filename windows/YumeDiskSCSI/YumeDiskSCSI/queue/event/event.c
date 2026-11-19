@@ -26,7 +26,7 @@ DiskClaimPendingEventSlotLocked(
     return TRUE;
 }
 
-/* 取走一格 latch。AdoptRequest 先于 TargetRemoved：前者还有 SRB 在等 ack，
+/* 取走一格 latch。StopPending 先于 TargetRemoved：前者还有 SRB 在等 ack，
    后者只是最终状态通知。调用者持有 EventSlot.Lock。 */
 static
 BOOLEAN
@@ -36,10 +36,10 @@ DiskTakeLatchedEventLocked(
     _Out_ LONG* EventStatus
 )
 {
-    if (Disk->PendingAdoptRequest != 0) {
-        *EventKind = YumeDiskDiskEventAdoptRequest;
-        *EventStatus = Disk->PendingAdoptRequestStatus;
-        Disk->PendingAdoptRequest = 0;
+    if (Disk->PendingStopEvent != 0) {
+        *EventKind = YumeDiskDiskEventStopPending;
+        *EventStatus = Disk->PendingStopEventStatus;
+        Disk->PendingStopEvent = 0;
         return TRUE;
     }
 
@@ -51,6 +51,28 @@ DiskTakeLatchedEventLocked(
     }
 
     return FALSE;
+}
+
+/* 弹出失败时撤掉还没交付的 StopPending。已经交付给应用的事件不受影响，
+   但不能在下一次 SubmitEventSlot 时补发一条过期的接管请求。 */
+VOID
+DiskDiscardStopEvent(
+    _In_ PVOID DeviceExtension,
+    _In_ ULONG TargetId
+)
+{
+    PDEVICE_CONTEXT extension;
+    KIRQL oldIrql;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    if (TargetId >= extension->MaxTargets) {
+        return;
+    }
+
+    KeAcquireSpinLock(&extension->Disk[TargetId].EventSlot.Lock, &oldIrql);
+    extension->Disk[TargetId].PendingStopEvent = 0;
+    extension->Disk[TargetId].PendingStopEventStatus = 0;
+    KeReleaseSpinLock(&extension->Disk[TargetId].EventSlot.Lock, oldIrql);
 }
 
 static
@@ -151,9 +173,9 @@ DiskDeliverEventOrLatch(
 
     KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
     switch (EventKind) {
-    case YumeDiskDiskEventAdoptRequest:
-        disk->PendingAdoptRequestStatus = EventStatus;
-        disk->PendingAdoptRequest = 1;
+    case YumeDiskDiskEventStopPending:
+        disk->PendingStopEventStatus = EventStatus;
+        disk->PendingStopEvent = 1;
         latched = TRUE;
         break;
     case YumeDiskDiskEventTargetRemoved:

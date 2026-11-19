@@ -640,9 +640,9 @@ static bool HandleEventSlotCompletion(Operation* operation)
         operation->Output.data());
 
     switch (eventRecord->EventKind) {
-    case YumeDiskDiskEventAdoptRequest:
+    case YumeDiskDiskEventStopPending:
         wprintf(
-            L"event=AdoptRequest target=%lu status=0x%08lX\n",
+            L"event=StopPending target=%lu status=0x%08lX\n",
             static_cast<unsigned long>(kTargetId),
             static_cast<unsigned long>(eventRecord->Status));
         if (SendAdoptStagingAck(runtime)) {

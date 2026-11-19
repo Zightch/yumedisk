@@ -305,7 +305,7 @@ fn close_session_for_cleanup_marks_cleared_session_as_closed() {
 }
 
 #[test]
-fn adopt_request_adopts_staging_and_reports_success() {
+fn stop_pending_adopts_staging_and_reports_success() {
     let mut adopt_call = None;
     let mut report_call = None;
 
@@ -333,7 +333,18 @@ fn adopt_request_adopts_staging_and_reports_success() {
 }
 
 #[test]
-fn adopt_request_failure_reports_nonzero_status() {
+fn stop_pending_ack_failure_reports_ack_lost() {
+    let ack = super::poll::adopt_staging_and_ack(
+        9,
+        |_target_id, _timeout| Some((3, 0)),
+        |_target_id, _status, _adopted, _remaining| false,
+    );
+
+    assert_eq!(ack, super::poll::AdoptAck::AckLost);
+}
+
+#[test]
+fn stop_pending_failure_reports_nonzero_status() {
     let mut report_call = None;
 
     let ack = super::poll::adopt_staging_and_ack(

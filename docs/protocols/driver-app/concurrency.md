@@ -79,7 +79,7 @@
 
 - 读走 `READ_BATCH`，写走 `WRITE_BATCH`；每批对应一个 `TxId`，`CANCEL_SLOT` 按 `TxId` 取消整批。
 - 写 ack 可以跟在下一批 `WRITE_BATCH` 里，也可以走独立的 `WRITE_ACK_BATCH`；单个 range 失败只影响该 range。
-- 盘级事件槽用 `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` 投递和提交。事件按 `EventKind` 分别 latch：`AdoptRequest` 与 `TargetRemoved` 各自保存，`AdoptRequest` 先交付，`TargetRemoved` 不会覆盖正在等 ack 的弹出请求。
+- 盘级事件槽用 `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` 投递和提交。事件按 `EventKind` 分别 latch：`StopPending` 与 `TargetRemoved` 各自保存，`StopPending` 先交付，`TargetRemoved` 不会覆盖正在等 ack 的弹出请求。
 - 事件槽只在每盘一个槽位上传递固定大小的 `YUMEDISK_DISK_EVENT`，不携带 payload。
 
 `SessionLock` 不得成为 `READ_BATCH` / `WRITE_BATCH` / `CANCEL_SLOT` / 事件槽命令的高频准入锁。数据面准入应采用原子 state/generation + pending ref：

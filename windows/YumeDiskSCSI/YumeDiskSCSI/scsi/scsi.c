@@ -174,6 +174,34 @@ DiskFillIllegalRequestSense(
     *SenseInfoBufferLength = senseLength;
 }
 
+/* 弹出等待期间写被拒绝：ABORTED COMMAND 让上层直接向调用者报错，
+   而不是按 NO_DEVICE 把设备摘掉后重试。 */
+static
+VOID
+DiskFillAbortedCommandSense(
+    _Inout_updates_bytes_opt_(*SenseInfoBufferLength) PUCHAR SenseInfoBuffer,
+    _Inout_ UCHAR* SenseInfoBufferLength
+)
+{
+    UCHAR senseLength;
+
+    if (SenseInfoBuffer == NULL || SenseInfoBufferLength == NULL || *SenseInfoBufferLength == 0) {
+        return;
+    }
+
+    senseLength = min(*SenseInfoBufferLength, 18u);
+    RtlZeroMemory(SenseInfoBuffer, senseLength);
+    SenseInfoBuffer[0] = 0x70;
+    if (senseLength > 2) {
+        SenseInfoBuffer[2] = SCSI_SENSE_ABORTED_COMMAND;
+    }
+    if (senseLength > 7) {
+        SenseInfoBuffer[7] = (UCHAR)(senseLength - 8);
+    }
+
+    *SenseInfoBufferLength = senseLength;
+}
+
 /* MODE SELECT 参数表里是否请求打开写缓存（caching page 的 WCE 位）。
    设备把 WCE 锁死为 0，不接受用户打开。HeaderLength 区分 6 字节与 10 字节
    参数头：MODE SELECT(6) 的块描述符长度在 byte3，MODE SELECT(10) 在 byte6-7。 */
@@ -749,21 +777,37 @@ DiskHandleScsiCdb(
     case SCSIOP_MEDIUM_REMOVAL:
         break;
     case SCSIOP_START_STOP_UNIT:
-        /* LoEj=1 是系统弹出：交给 worker 先等在途写排空，再让应用把 staging
-           接管到自己的缓冲（AdoptRequest），收到 AdoptStagingAck 才完成 SRB。
-           接管失败或超时按弹出失败完成，设备保留。 */
-        if ((((PUCHAR)Cdb)[4] & 0x02u) != 0u) {
-            if (DiskQueueAdoptEjectSrb(DeviceExtension, Srb, TargetId)) {
-                *DataTransferLength = 0;
-                *SrbStatus = SRB_STATUS_PENDING;
-                return TRUE;
-            }
+    {
+        PUCHAR cdbBytes;
 
-            *SrbStatus = SRB_STATUS_ERROR;
-            *ScsiStatus = SCSISTAT_CHECK_CONDITION;
-            *DataTransferLength = 0;
+        cdbBytes = (PUCHAR)Cdb;
+        if ((cdbBytes[4] & 0x02u) == 0u) {
+            break;
         }
+
+        /* NO_FLUSH=1 不要求先写完缓存，IMMED=1 要求立刻回状态：两种都不进入
+           排空和接管，直接成功。EjectPending 仍然置位，后续写被拒绝；系统
+           收到成功后移除 unit。 */
+        if ((cdbBytes[4] & 0x04u) != 0u || (cdbBytes[1] & 0x01u) != 0u) {
+            InterlockedExchange(&disk->EjectPending, 1);
+            *DataTransferLength = 0;
+            break;
+        }
+
+        /* LoEj=1 是系统弹出：交给 worker 先等在途写排空，再让应用把 staging
+           接管到自己的缓冲（StopPending），收到 AdoptStagingAck 才完成 SRB。
+           排空超时或接管失败按弹出失败完成，设备保留。 */
+        if (DiskQueueAdoptEjectSrb(DeviceExtension, Srb, TargetId)) {
+            *DataTransferLength = 0;
+            *SrbStatus = SRB_STATUS_PENDING;
+            return TRUE;
+        }
+
+        *SrbStatus = SRB_STATUS_ERROR;
+        *ScsiStatus = SCSISTAT_CHECK_CONDITION;
+        *DataTransferLength = 0;
         break;
+    }
     case SCSIOP_SYNCHRONIZE_CACHE:
         if (DiskQueueFlushSrb(DeviceExtension, Srb, TargetId)) {
             *DataTransferLength = 0;
@@ -845,6 +889,14 @@ DiskHandleScsiCdb(
     case SCSIOP_WRITE:
     case SCSIOP_WRITE12:
     case SCSIOP_WRITE16:
+        /* 弹出等待期间不再接收写：直写 media 的路径也在这里被挡住。 */
+        if (DiskIsEjectPending(disk)) {
+            *SrbStatus = SRB_STATUS_ERROR;
+            *ScsiStatus = SCSISTAT_CHECK_CONDITION;
+            *DataTransferLength = 0;
+            DiskFillAbortedCommandSense(SenseInfoBuffer, SenseInfoBufferLength);
+            break;
+        }
         if (DiskTryReturnPendingDataChangedUa(
             disk,
             TargetId,
@@ -885,6 +937,15 @@ DiskHandleScsiCdb(
         status = DiskQueueWriteSrb(DeviceExtension, Srb, TargetId, lba, blockCount, transferLength);
         if (NT_SUCCESS(status)) {
             return TRUE;
+        }
+
+        if (status == STATUS_CANCELLED) {
+            /* 入口检查和入队复查之间弹出了：按同样的拒绝状态返回。 */
+            *SrbStatus = SRB_STATUS_ERROR;
+            *ScsiStatus = SCSISTAT_CHECK_CONDITION;
+            *DataTransferLength = 0;
+            DiskFillAbortedCommandSense(SenseInfoBuffer, SenseInfoBufferLength);
+            break;
         }
 
         *SrbStatus = DiskMapQueueFailureToSrbStatus(status);

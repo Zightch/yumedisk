@@ -56,7 +56,7 @@ static AK_STATUS AkDiskValidateDiskEvent(
 
     if (event_record->EventKind != (UINT32)YumeDiskDiskEventReserved0 &&
         event_record->EventKind != (UINT32)YumeDiskDiskEventTargetRemoved &&
-        event_record->EventKind != (UINT32)YumeDiskDiskEventAdoptRequest) {
+        event_record->EventKind != (UINT32)YumeDiskDiskEventStopPending) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
@@ -159,7 +159,7 @@ static AK_STATUS AkDiskHandleEventSlotCompletion(
 
     if ((disk->DiskOps.on_event != NULL) &&
         ((slot_context->Event.EventKind == (UINT32)YumeDiskDiskEventTargetRemoved) ||
-         (slot_context->Event.EventKind == (UINT32)YumeDiskDiskEventAdoptRequest) ||
+         (slot_context->Event.EventKind == (UINT32)YumeDiskDiskEventStopPending) ||
          (slot_context->Event.EventKind == (UINT32)YumeDiskDiskEventReserved0))) {
         AK_DISK_EVENT event;
 

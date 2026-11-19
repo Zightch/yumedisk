@@ -362,8 +362,8 @@ fn disk_event_log_uses_event_type_names() {
         "TargetRemoved"
     );
     assert_eq!(
-        super::format::disk_event_type_to_text(appkernel::AkDiskEventType::AdoptRequest),
-        "AdoptRequest"
+        super::format::disk_event_type_to_text(appkernel::AkDiskEventType::StopPending),
+        "StopPending"
     );
     assert_eq!(
         super::format::disk_event_type_to_text(appkernel::AkDiskEventType::Reserved0),

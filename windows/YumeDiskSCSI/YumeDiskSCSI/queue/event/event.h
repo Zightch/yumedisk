@@ -19,6 +19,14 @@ DiskDeliverEventOrLatch(
     _In_ LONG EventStatus
 );
 
+/* 弹出失败时撤掉还没交付的 StopPending：事件已经交给应用的不受影响，
+   但不能在下一次 SubmitEventSlot 时补发一条过期的接管请求。 */
+VOID
+DiskDiscardStopEvent(
+    _In_ PVOID DeviceExtension,
+    _In_ ULONG TargetId
+);
+
 NTSTATUS
 DiskHandleSubmitEventSlotIoctl(
     _In_ PVOID DeviceExtension,

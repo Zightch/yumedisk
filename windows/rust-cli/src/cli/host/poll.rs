@@ -21,10 +21,12 @@ const ADOPT_TIMEOUT: Duration = Duration::from_secs(3);
 pub(in crate::cli) enum AdoptAck {
     Accepted { adopted: u32, remaining: u32 },
     Rejected,
+    AckLost,
 }
 
 /* 系统弹出路径的顺序：先把 staging 移交给 media，再回 ack；两者都成功才算
-接管完成。接管失败时回非零状态，驱动保留设备，target 继续存在。 */
+接管完成。接管失败时回非零状态，驱动保留设备，target 继续存在。接管成功
+但 ack 没送到时，记录已经在 media 里，target 不能再留。 */
 pub(in crate::cli) fn adopt_staging_and_ack<A, R>(target_id: u32, adopt: A, report: R) -> AdoptAck
 where
     A: FnOnce(u32, Duration) -> Option<(u32, u32)>,
@@ -36,10 +38,12 @@ where
         None => (1u32, 0, 0, false),
     };
     let acknowledged = report(target_id, status, adopted, remaining);
-    if adopted_ok && acknowledged {
+    if !adopted_ok {
+        AdoptAck::Rejected
+    } else if acknowledged {
         AdoptAck::Accepted { adopted, remaining }
     } else {
-        AdoptAck::Rejected
+        AdoptAck::AckLost
     }
 }
 
@@ -161,8 +165,8 @@ impl CliHost {
         &mut self,
         event: &ManagedDiskEvent,
     ) -> AppResult<HostManagedDiskEvent> {
-        if event.event_type == ManagedDiskEventType::AdoptRequest {
-            self.handle_adopt_request(event.target_id);
+        if event.event_type == ManagedDiskEventType::StopPending {
+            self.handle_stop_pending(event.target_id);
         }
         Ok(HostManagedDiskEvent {
             event: *event,
@@ -170,9 +174,10 @@ impl CliHost {
         })
     }
 
-    /* 接管失败不返回错误：事件循环要继续处理后续事件。失败只回非零 ack，
-    target 和设备保持原状。 */
-    fn handle_adopt_request(&mut self, target_id: u32) {
+    /* 接管失败不返回错误：事件循环要继续处理后续事件。接管失败时只回非零
+    ack，target 和设备保持原状；接管成功但 ack 丢失时，记录已经在 media 里，
+    target 必须释放，盘不能继续用。 */
+    fn handle_stop_pending(&mut self, target_id: u32) {
         let ack = {
             let context = &self.context;
             adopt_staging_and_ack(
@@ -192,7 +197,7 @@ impl CliHost {
         match ack {
             AdoptAck::Accepted { adopted, remaining } => {
                 eprintln!(
-                    "notice: adopt-request target={}, adopted={}, remaining={}",
+                    "notice: stop-pending target={}, adopted={}, remaining={}",
                     target_id, adopted, remaining
                 );
                 if let Err(error) = self.remove_disk(target_id) {
@@ -204,9 +209,21 @@ impl CliHost {
             }
             AdoptAck::Rejected => {
                 eprintln!(
-                    "error: adopt-request target={} failed, device kept",
+                    "error: stop-pending target={} failed, device kept",
                     target_id
                 );
+            }
+            AdoptAck::AckLost => {
+                eprintln!(
+                    "error: stop-pending target={} ack lost, releasing target",
+                    target_id
+                );
+                if let Err(error) = self.remove_disk(target_id) {
+                    eprintln!(
+                        "error: release-target-after-lost-ack target={} failed: {}",
+                        target_id, error
+                    );
+                }
             }
         }
     }

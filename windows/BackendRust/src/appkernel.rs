@@ -51,7 +51,7 @@ pub enum AkSessionNoticeType {
 pub enum AkDiskEventType {
     Reserved0 = 0,
     TargetRemoved = 1,
-    AdoptRequest = 2,
+    StopPending = 2,
 }
 
 #[repr(C)]

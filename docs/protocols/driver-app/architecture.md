@@ -53,7 +53,7 @@ tauri-client
 - `AppKernel` 预投 `READ_BATCH` 和 `WRITE_BATCH`
 - `AppKernel` 从 read batch 完成事件取到读请求后调用宿主读视图，在下一批 `READ_BATCH` 里回送 ack
 - `AppKernel` 收到 write slot 后调用宿主暂存写入，在下一批 `WRITE_BATCH` 里回送 ack，或发送 `WRITE_ACK_BATCH`
-- `AppKernel` 消费盘级事件：`TargetRemoved` 结算并移除 target；`AdoptRequest` 把 staging 接管到介质缓冲后回 `AdoptStagingAck`
+- `AppKernel` 消费盘级事件：`TargetRemoved` 结算并移除 target；`StopPending` 把 staging 接管到介质缓冲后回 `AdoptStagingAck`
 - 宿主负责 LBA overlap 下的数据一致性策略
 
 当前实现：
@@ -102,7 +102,7 @@ tauri-client
 - 维护 `PendingWritesByEventId` 和 write ACK bitmap
 - 消费 App 预投 slots
 - 处理 `READ_BATCH` 携带的 ack 和 `WRITE_ACK_BATCH`
-- 处理 `START STOP UNIT(LoEj=1)`：先等在途写排空，再交付 `AdoptRequest` 并等 `AdoptStagingAck`
+- 处理 `START STOP UNIT(LoEj=1)`：先等在途写排空（上限 5 秒），再交付 `StopPending` 并等 `AdoptStagingAck`（3 秒）
 - session close、reset、remove、cancel 时取消 slot 并失败完成 pending SRB
 
 denseMem 例外：`YumeDiskSCSI` 持有 App 共享 section 的已锁定视图，在 `HwStartIo` 的提交者线程

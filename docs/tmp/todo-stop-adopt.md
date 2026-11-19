@@ -1,6 +1,6 @@
 # STOP 握手与 staging 接管（收窄版）
 
-状态：待实现。替代已删除的 `todo-network-sync-state.md` 与 `todo-removal-policy-safe-eject.md`。
+状态：驱动与应用侧已实现，构建与单测通过；VM 干净弹出通过，排水超时与 ack 丢失用例待补。
 执行同时遵循：
 
 - [`docs/development/development-principles.md`](../development/development-principles.md)
@@ -18,8 +18,9 @@
 4. **应用接管 staging**：把“已 ack、未提交”的记录移入 media 独立缓冲，**3 s 内**回
    `AdoptStagingAck`；成功完成 SRB，失败/超时 SRB 报错、设备保留。
 5. **失败复位**：拒绝 STOP 后清 `EjectPending` 与 latch，恢复接受写；下一次弹出可重走。
-6. **ack 丢失 = 该盘不可继续用**：应用侧 ack 发送失败或超时，不能静默继续——该盘进入
-   “同步中/不可写”，由用户显式处理（避免独立缓冲与后续写对同一 offset 乱序）。
+6. **ack 丢失 = 该盘不可继续用**：应用侧 ack 发送失败或超时，不能静默继续——先释放
+   target，再把该盘标记为“同步中/不可用”，由用户显式处理（避免独立缓冲与后续写对
+   同一 offset 乱序）。
 7. **标准对齐（可选但推荐）**：读 CDB 的 `NO_FLUSH(bit2)` 与 `IMMED(bit0)`；
    `NO_FLUSH=1` 跳过排水位，`IMMED=1` 立刻完成。
 8. **保留**：media 停泊、`Syncing`、停止按钮、退出确认、同步中删除拒绝；PnP/unit 移除
@@ -44,8 +45,9 @@
    SRB error 并复位 `EjectPending`/latch。
 4. **协议改名**：`YumeDiskDiskEventAdoptRequest` → `YumeDiskDiskEventStopPending`（保持 = 2），
    同步 AppKernel/BackendRust/客户端/rust-cli 的事件名与注释。
-5. **应用 ack 失败处理**：`report_managed_disk_staging_adopted` 失败或超时 → 该盘置为
-   `Syncing` 且禁止新写/挂载，记录诊断日志；不要静默回到正常态。
+5. **应用 ack 失败处理**：`report_managed_disk_staging_adopted` 失败 → 释放 target，
+   网络盘进入 `Syncing`，其它盘进入 `Invalid`；不要静默回到正常态。rust-cli 同样
+   释放 target 并打印错误。
 6. **CDB 位解析**：`NO_FLUSH=1` 跳过排水位直接完成；`IMMED=1` 校验后立刻完成。
 7. **文档**：`io-lifecycle.md` 更新时序、状态码、失败语义与最坏耗时；progress 记录实现与验证。
 
@@ -56,8 +58,9 @@
 - **预算**：排水位 5 s + 接管 3 s，最坏 8 s；classpnp 会对失败的 STOP 重试，用户感知最坏
   可能是 3 倍，文档写明。
 - **失败语义**：排水位超时 → 弹出失败、设备保留、应用状态不变；接管失败 → 同上。
-- **接管成功但 ack 丢失**：应用已经把记录移出 staging，驱动却按失败处理，设备仍挂着；
-  应用必须把该盘视为不可用（第 5 条），否则独立缓冲与后续写会乱序。
+- **接管成功但 ack 丢失**：应用已经把记录移出 staging，驱动 3 s 等不到 ack，按失败
+  完成弹出 SRB 并保留设备；应用必须释放 target 并停用该盘，否则独立缓冲与后续写会
+  对同一 offset 乱序。
 - **事件顺序**：`StopPending` 先于 `TargetRemoved`（PnP 路径）；latch 仍然按 kind 分别记录，
   不会互相覆盖。
 - **不改的部分**：`Syncing` 的判据（`cache_busy() || adopted_count() > 0`）、卡片“缓存中”
@@ -69,13 +72,13 @@
   - `EjectPending` 时写入口返回 `ABORTED COMMAND`；
   - 排水位超时（5 s）完成 SRB error 并复位；
   - ack 超时/失败完成 SRB error 且 latch 可重投；
-  - 应用 ack 失败 → 盘置为不可用；
+  - 应用 ack 失败 → 释放 target 并置为不可用；
   - `NO_FLUSH=1` 跳过排水位、`IMMED=1` 立刻完成（CDB 位表驱动）。
 - VM：
   - 干净弹出：排水位立即完成 → `StopPending` → 接管（预期 0 条）→ 设备移除；
   - 用 yddr `hold` 堵住媒体写 → 排水位 5 s 超时 → 弹出失败、设备保留、可继续读写；
   - 接管失败注入（临时让 `adopt_pending` 返回错误）→ 弹出失败、staging 不丢；
-  - ack 丢失注入 → 该盘进入同步中/不可写。
+  - ack 丢失注入 → 驱动 3 s 超时、弹出失败；应用释放 target 并置为不可用。
 - 构建回归：SCSI/KMDF 0 警告、`cargo test`（host-media / rust-cli / tauri-client）、`pnpm build`。
 
 ## 6. 开发原则
@@ -85,7 +88,7 @@
 ### 1. 极简核心原则
 
 - 只改四类行为：写入口的拒绝状态码、排水位预算 30 s → 5 s、事件名
-  `AdoptRequest` → `StopPending`、ack 失败后的处置。其余代码不动。
+  `AdoptRequest` → `StopPending`、ack 丢失后的应用侧处置。其余代码不动。
 - 不新增协议字段：`AdoptStagingAck` 的命令号与载荷保持原样；`NO_FLUSH` / `IMMED`
   只读 CDB 已有位，不扩 CDB，也不加 IOCTL。
 - 不新增线程和定时器：排水位与 ack 等待继续用现有 flush worker，不加新的状态机。
@@ -141,7 +144,7 @@
   ack 超时/失败完成 SRB error 且 latch 可重投；`NO_FLUSH` / `IMMED` 位表。
 - 客户端单元覆盖 ack 发送失败后磁盘进入不可用，后续不会回到可写。
 - VM 覆盖三条路径：干净弹出（接管 0 条）、yddr `hold` 堵住媒体写导致 5 s 超时、
-  ack 丢失注入。
+  ack 丢失导致驱动超时失败且应用停用该盘。
 - 改完清掉与旧命名、旧预算相关的失效用例，不留下验证历史行为的测试。
 
 ### 8. 文档跟随实现原则

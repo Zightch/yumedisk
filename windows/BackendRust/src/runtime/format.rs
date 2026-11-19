@@ -79,7 +79,7 @@ pub(super) fn map_disk_event_type(
     match event_type {
         appkernel::AkDiskEventType::Reserved0 => types::ManagedDiskEventType::Reserved0,
         appkernel::AkDiskEventType::TargetRemoved => types::ManagedDiskEventType::TargetRemoved,
-        appkernel::AkDiskEventType::AdoptRequest => types::ManagedDiskEventType::AdoptRequest,
+        appkernel::AkDiskEventType::StopPending => types::ManagedDiskEventType::StopPending,
     }
 }
 
@@ -87,7 +87,7 @@ pub(super) fn disk_event_type_to_text(event_type: appkernel::AkDiskEventType) ->
     match event_type {
         appkernel::AkDiskEventType::Reserved0 => "reserved0",
         appkernel::AkDiskEventType::TargetRemoved => "TargetRemoved",
-        appkernel::AkDiskEventType::AdoptRequest => "AdoptRequest",
+        appkernel::AkDiskEventType::StopPending => "StopPending",
     }
 }
 

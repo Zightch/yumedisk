@@ -142,23 +142,35 @@ typedef struct _YUME_DISK {
     BOOLEAN ReadOnly;
     BOOLEAN PendingDataChangedUa;
     /* 没有挂起的 event slot 时按 EventKind 分别记录，应用下一次投递 slot 时
-       先交付 AdoptRequest 再交付 TargetRemoved，两者不会互相覆盖。 */
-    volatile LONG PendingAdoptRequest;
-    LONG PendingAdoptRequestStatus;
+       先交付 StopPending 再交付 TargetRemoved，两者不会互相覆盖。 */
+    volatile LONG PendingStopEvent;
+    LONG PendingStopEventStatus;
     volatile LONG PendingTargetRemoved;
     LONG PendingTargetRemovedStatus;
-    /* START STOP UNIT(LoEj=1) 的接管等待：flush worker 排空在途写后交付
-       AdoptRequest，应用回 AdoptStagingAck 时置 AdoptAckStatus 并 SetEvent。 */
+    /* START STOP UNIT(LoEj=1) 的停止等待：flush worker 排空在途写后交付
+       StopPending，应用回 AdoptStagingAck 时置 AdoptAckStatus 并 SetEvent。
+       StopAckWaiting 只在 worker 等 ack 的窗口里为 1，迟到的 ack 不会改变状态。 */
     KEVENT AdoptAckEvent;
     LONG AdoptAckStatus;
+    volatile LONG StopAckWaiting;
 } YUME_DISK, *PYUME_DISK;
+
+/* 弹出等待期间新写一律失败：批量写入口与直写入口读同一个字段。 */
+static __inline
+BOOLEAN
+DiskIsEjectPending(
+    _In_ const PYUME_DISK Disk
+)
+{
+    return Disk->EjectPending != 0;
+}
 
 #define YUME_FLUSH_ALL_TARGETS 0xFFFFFFFFu
 
 /* SYNCHRONIZE CACHE / SRB_FUNCTION_FLUSH 排队项：flush 要等该 target 已接收的
    写全部被应用 ack，不能在 HwStartIo 里阻塞，所以交给常驻 flush worker。
-   Adopt 为 TRUE 时是弹出请求（START STOP UNIT, LoEj=1）：同一 worker 先等
-   在途写排空，再交付 AdoptRequest 事件并等 AdoptStagingAck，最后完成 SRB。 */
+   Stop 为 TRUE 时是弹出请求（START STOP UNIT, LoEj=1）：同一 worker 先等
+   在途写排空，再交付 StopPending 事件并等 AdoptStagingAck，最后完成 SRB。 */
 typedef struct _YUME_FLUSH_REQUEST {
     LIST_ENTRY Link;
     PVOID Srb;
@@ -167,7 +179,7 @@ typedef struct _YUME_FLUSH_REQUEST {
     /* 入队时 NextEventId 的水位：只等这个编号之前的写被应用 ack，之后到达
        的新写不会拖住本次 flush。 */
     UINT64 WatermarkEventId;
-    BOOLEAN Adopt;
+    BOOLEAN Stop;
 } YUME_FLUSH_REQUEST, *PYUME_FLUSH_REQUEST;
 
 typedef struct _DEVICE_CONTEXT {

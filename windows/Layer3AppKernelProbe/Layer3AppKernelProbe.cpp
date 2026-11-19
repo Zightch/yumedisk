@@ -43,7 +43,7 @@ struct ProbeContext {
     std::atomic<UINT64> readLeaseReleases{0};
     std::atomic<UINT64> writeLeaseReleases{0};
     std::atomic<UINT64> leaseConflicts{0};
-    std::atomic<UINT64> adoptRequests{0};
+    std::atomic<UINT64> stopPendingEvents{0};
     std::atomic<UINT64> adoptAcks{0};
     std::atomic<UINT64> adoptAckFailures{0};
     std::atomic<UINT64> callbackErrors{0};
@@ -301,26 +301,26 @@ static void AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_EVENT* event
         return;
     }
 
-    if (eventRecord->Type == AkDiskEventAdoptRequest) {
-        context->adoptRequests.fetch_add(1, std::memory_order_relaxed);
+    if (eventRecord->Type == AkDiskEventStopPending) {
+        context->stopPendingEvents.fetch_add(1, std::memory_order_relaxed);
         if (context->disk == nullptr || context->reportStagingAdopted == nullptr) {
             context->adoptAckFailures.fetch_add(1, std::memory_order_relaxed);
-            fprintf(stderr, "[Layer3] AdoptRequest target=%u ack=no-disk\n", eventRecord->TargetId);
+            fprintf(stderr, "[Layer3] StopPending target=%u ack=no-disk\n", eventRecord->TargetId);
             return;
         }
 
         /* The probe keeps no staging, so the only correct answer to the driver's
-           AdoptRequest is AkReportStagingAdopted(disk, 0, 0, 0): the driver
+           StopPending is AkReportStagingAdopted(disk, 0, 0, 0): the driver
            sends YumeDiskCommandAdoptStagingAck and completes the eject SRB. */
         AK_STATUS status = context->reportStagingAdopted(context->disk, 0, 0, 0);
         if (status == AK_STATUS_SUCCESS) {
             context->adoptAcks.fetch_add(1, std::memory_order_relaxed);
-            fprintf(stderr, "[Layer3] AdoptRequest target=%u ack=success\n", eventRecord->TargetId);
+            fprintf(stderr, "[Layer3] StopPending target=%u ack=success\n", eventRecord->TargetId);
         } else {
             context->adoptAckFailures.fetch_add(1, std::memory_order_relaxed);
             fprintf(
                 stderr,
-                "[Layer3] AdoptRequest target=%u ack=0x%08lX\n",
+                "[Layer3] StopPending target=%u ack=0x%08lX\n",
                 eventRecord->TargetId,
                 static_cast<unsigned long>(status));
         }
@@ -581,7 +581,7 @@ int wmain(int argc, wchar_t** argv)
             static_cast<unsigned long long>(readLeases),
             static_cast<unsigned long long>(writeLeases));
     wprintf(L"adopt requests=%llu acks=%llu failures=%llu\n",
-            static_cast<unsigned long long>(runtime.context.adoptRequests.load()),
+            static_cast<unsigned long long>(runtime.context.stopPendingEvents.load()),
             static_cast<unsigned long long>(runtime.context.adoptAcks.load()),
             static_cast<unsigned long long>(runtime.context.adoptAckFailures.load()));
 

@@ -23,7 +23,7 @@ allocates a fixed 1 GiB regular committed user-mode buffer and pre-faults its
 - The standalone `WRITE_ACK_BATCH` command is used only on shutdown, for acks a
   worker built after its last post.
 - One `PostEventSlot` request carries a `YUMEDISK_DISK_EVENT` output buffer.
-  `AdoptRequest` is answered with `YumeDiskCommandAdoptStagingAck` and
+  `StopPending` is answered with `YumeDiskCommandAdoptStagingAck` and
   `YUMEDISK_ADOPT_STAGING_ACK { Status = 0, AdoptedCount = 0, RemainingCount =
   0 }`, then the event slot is posted again. The probe keeps no staging, so the
   ack reports an empty adoption. `TargetRemoved` is printed and stops the probe.

@@ -605,10 +605,13 @@ DiskQueueWriteSrb(
     }
 
     disk = &extension->Disk[TargetId];
-    /* Removing / EjectPending 在 Present 改变之前或弹出排空开始时就会置位，
-       读写入口统一在这里拒绝，请求不会排进正在拆除或等待接管的队列。 */
-    if (disk->Removing || disk->EjectPending ||
-        !disk->Present || !disk->Configured) {
+    /* 弹出等待中的写单独返回 STATUS_CANCELLED，由 SCSI 入口映射成
+       ABORTED COMMAND：上层直接报错，不会把设备摘掉后重试。
+       Removing / Present 变化的拒绝仍按设备不存在处理。 */
+    if (DiskIsEjectPending(disk)) {
+        return STATUS_CANCELLED;
+    }
+    if (disk->Removing || !disk->Present || !disk->Configured) {
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
@@ -626,8 +629,12 @@ DiskQueueWriteSrb(
     KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
     /* 弹出等待在写队列锁内置位：这里在同一把锁下复查，已通过入口检查但还
        没入队的写不会落进一次已经开始的排空。 */
-    if (disk->Removing || disk->EjectPending ||
-        !disk->Present || !disk->Configured) {
+    if (DiskIsEjectPending(disk)) {
+        KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
+        DiskFree(request);
+        return STATUS_CANCELLED;
+    }
+    if (disk->Removing || !disk->Present || !disk->Configured) {
         KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
         DiskFree(request);
         return STATUS_DEVICE_NOT_CONNECTED;

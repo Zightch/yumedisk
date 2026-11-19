@@ -67,7 +67,8 @@ DiskHandleNotifyDataChanged(
 }
 
 /* 应用回 AdoptStagingAck：唤醒正在等接管的弹出 SRB。
-   没有等待者时也只是把状态记在 disk 上，下一次 DiskWaitAdoptAck 会先清掉。 */
+   没有等待者时（重复 ack、上一次弹出超时后才到的 ack）只确认命令本身成功，
+   不改变磁盘状态；下一次 DiskWaitStopAck 会先清掉事件和状态。 */
 static
 NTSTATUS
 DiskHandleAdoptStagingAck(
@@ -90,8 +91,10 @@ DiskHandleAdoptStagingAck(
 
     ack = (PYUMEDISK_ADOPT_STAGING_ACK)Message->Payload;
     disk = &Extension->Disk[targetId];
-    disk->AdoptAckStatus = ack->Status;
-    KeSetEvent(&disk->AdoptAckEvent, IO_NO_INCREMENT, FALSE);
+    if (InterlockedCompareExchange(&disk->StopAckWaiting, 1, 1) == 1) {
+        InterlockedExchange(&disk->AdoptAckStatus, ack->Status);
+        KeSetEvent(&disk->AdoptAckEvent, IO_NO_INCREMENT, FALSE);
+    }
 
     DiskInitMessageStatus(Message, YumeDiskCommandAdoptStagingAck, STATUS_SUCCESS, 0);
     return STATUS_SUCCESS;

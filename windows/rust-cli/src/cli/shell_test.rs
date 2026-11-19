@@ -377,7 +377,7 @@ fn parse_debug_write_args_decodes_hex_payload() {
 fn disk_event_loop_continues_after_adopt_failure() {
     let events = [
         ManagedDiskEvent {
-            event_type: ManagedDiskEventType::AdoptRequest,
+            event_type: ManagedDiskEventType::StopPending,
             target_id: 3,
             disk_runtime_id: 0,
             flags: 0,
@@ -399,7 +399,7 @@ fn disk_event_loop_continues_after_adopt_failure() {
         || Ok::<_, String>(events.next()),
         |event| {
             handled.push(event.event_type);
-            if event.event_type == ManagedDiskEventType::AdoptRequest {
+            if event.event_type == ManagedDiskEventType::StopPending {
                 let ack = adopt_staging_and_ack(
                     event.target_id,
                     |_target_id, _timeout| None,
@@ -418,7 +418,7 @@ fn disk_event_loop_continues_after_adopt_failure() {
     assert_eq!(
         handled,
         vec![
-            ManagedDiskEventType::AdoptRequest,
+            ManagedDiskEventType::StopPending,
             ManagedDiskEventType::TargetRemoved,
         ]
     );

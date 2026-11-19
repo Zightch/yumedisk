@@ -26,7 +26,7 @@ heartbeat remain active.
 
 ## Eject acknowledgement
 
-`ProbeDiskEvent` receives `AkDiskEventAdoptRequest` from AppKernel's event
+`ProbeDiskEvent` receives `AkDiskEventStopPending` from AppKernel's event
 worker. The probe has no staging, so it reports an empty adoption through
 `AkReportStagingAdopted(disk, 0, 0, 0)`. That call sends
 `YumeDiskCommandAdoptStagingAck` with `Status = 0`, `AdoptedCount = 0`, and

@@ -30,7 +30,7 @@ DiskQueueFlushSrb(
     _In_ ULONG TargetId
 );
 
-/* START STOP UNIT(LoEj=1) 的 SRB：排空在途写 → 交付 AdoptRequest →
+/* START STOP UNIT(LoEj=1) 的 SRB：排空在途写 → 交付 StopPending →
    等 AdoptStagingAck（上限 3 秒）→ 按结果完成。 */
 BOOLEAN
 DiskQueueAdoptEjectSrb(
