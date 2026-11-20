@@ -9,6 +9,7 @@
 #define CTRL_SESSION_CLOSE_BUDGET_MS 5000u
 #define CTRL_SESSION_CLOSE_NORMAL 0u
 #define CTRL_SESSION_CLOSE_WATCHDOG 1u
+
 #define CTRL_SESSION_LOCKED_STATUS STATUS_FILE_LOCK_CONFLICT
 #define CTRL_SESSION_CLOSING_STATUS STATUS_DELETE_PENDING
 
@@ -268,14 +269,17 @@ ControlSessionCloseOwner(
 {
     LONGLONG deadline;
     BOOLEAN drained;
+    NTSTATUS sendStatus;
 
     deadline = ControlSessionNow() + ((LONGLONG)CTRL_SESSION_CLOSE_BUDGET_MS * 10000ll);
     drained = TRUE;
 
     ControlTransportRuntimeBeginClose(FileContext);
-    if (ControlSendSessionCleanupBounded(
-            FileContext,
-            (ULONG)ControlSessionRemainingMs(deadline)) == STATUS_TIMEOUT) {
+    sendStatus = ControlSendSessionCleanupBounded(
+        FileContext,
+        (ULONG)ControlSessionRemainingMs(deadline));
+
+    if (sendStatus == STATUS_TIMEOUT) {
         /* 关闭消息没有回来：不再尝试 detach，直接走 abandon。 */
         drained = FALSE;
     } else {

@@ -95,19 +95,17 @@ ControlCompleteDirectSlot(
         return;
     }
 
-    /* 会话正在关闭时，提交者线程可能已经被终止，不能再把完成留给它。
-       用 3 抢占 CompletionState，提交路径看到 3 就不会重复完成。 */
+    /* 提交者线程可能已经停下（例如 RemoveDisk 先停 worker 再完成 slot）。
+       会话关闭或这次完成带失败状态时，回调接管完成，避免 WDFREQUEST 永远
+       留给一个不再运行的 submitter。
+       第一次 CAS 已经把 0 改成 2；接管时把 2 抢成 3。submitter 只在能
+       把 2 抢成 3 时完成，双方只有一个能成功，不会重复移除活动表。 */
     if ((ownerState == 0 || ownerState == 2) &&
         context != NULL &&
-        (CTRL_SESSION_STATE)InterlockedCompareExchange(&context->State, 0, 0) ==
-            CtrlSessionStateClosing) {
-        LONG claimed;
-
-        claimed = InterlockedCompareExchange(
-            &asyncRequest->CompletionState,
-            3,
-            ownerState);
-        if (claimed == ownerState) {
+        (((CTRL_SESSION_STATE)InterlockedCompareExchange(&context->State, 0, 0) ==
+          CtrlSessionStateClosing) ||
+         !NT_SUCCESS(Status))) {
+        if (InterlockedCompareExchange(&asyncRequest->CompletionState, 3, 2) == 2) {
             (VOID)ControlCompleteAsyncSlotRequest(asyncRequest, Status);
             ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
         }
@@ -162,6 +160,11 @@ ControlSubmitSlotMessage(
         return STATUS_SUCCESS;
     }
     if (ownerState == 2) {
+        /* 回调先把状态置成 2、把完成留给 submitter。只有能把 2 抢成 3 的
+           一方执行完成；回调接管时这里会失败，不会再移除一次活动表。 */
+        if (InterlockedCompareExchange(&AsyncRequest->CompletionState, 3, 2) != 2) {
+            return STATUS_SUCCESS;
+        }
         (VOID)ControlCompleteAsyncSlotRequest(AsyncRequest, AsyncRequest->CompletionStatus);
         ControlTransportRuntimeReleaseSlotRequest(AsyncRequest);
         return STATUS_SUCCESS;

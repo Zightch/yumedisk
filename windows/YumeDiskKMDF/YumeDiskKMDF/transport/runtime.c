@@ -512,9 +512,24 @@ ControlTransportRuntimeAbandon(
 
     InitializeListHead(&local);
     WdfSpinLockAcquire(runtime->ActiveListLock);
-    while (!IsListEmpty(&runtime->ActiveList)) {
-        entry = RemoveHeadList(&runtime->ActiveList);
-        InsertTailList(&local, entry);
+    entry = runtime->ActiveList.Flink;
+    while (entry != &runtime->ActiveList) {
+        PLIST_ENTRY next;
+        PCTRL_ASYNC_SLOT_REQUEST slotRequest;
+        LONG completionState;
+
+        next = entry->Flink;
+        slotRequest = CONTAINING_RECORD(entry, CTRL_ASYNC_SLOT_REQUEST, PoolLink);
+        completionState = InterlockedCompareExchange(
+            &slotRequest->CompletionState,
+            0,
+            0);
+        /* 3 表示已经有人在完成：留在活动表里，由那个 owner 摘除。 */
+        if (completionState != 3) {
+            RemoveEntryList(entry);
+            InsertTailList(&local, entry);
+        }
+        entry = next;
     }
     WdfSpinLockRelease(runtime->ActiveListLock);
 

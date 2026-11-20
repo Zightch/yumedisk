@@ -583,49 +583,8 @@ ControlAbandonMiniportHandle(
 typedef struct _CTRL_CLOSE_MESSAGE {
     KEVENT DoneEvent;
     IO_STATUS_BLOCK IoStatus;
-    NTSTATUS Status;
-    volatile LONG RefCount;
     PUCHAR Buffer;
-    ULONG BufferSize;
 } CTRL_CLOSE_MESSAGE, *PCTRL_CLOSE_MESSAGE;
-
-static
-VOID
-ControlCloseMessageDeref(
-    _Inout_ PCTRL_CLOSE_MESSAGE Message
-)
-{
-    if (InterlockedDecrement(&Message->RefCount) == 0) {
-        ControlFree(Message->Buffer);
-        ControlFree(Message);
-    }
-}
-
-/* 自己建的 IRP 在完成例程里取回状态并释放；返回 MORE_PROCESSING_REQUIRED，
-   不让 I/O manager 再写调用方拥有的 IO_STATUS_BLOCK/event。 */
-static
-NTSTATUS
-ControlCloseMessageComplete(
-    _In_ PDEVICE_OBJECT DeviceObject,
-    _In_ PIRP Irp,
-    _In_opt_ PVOID Context
-)
-{
-    PCTRL_CLOSE_MESSAGE message;
-    NTSTATUS status;
-
-    UNREFERENCED_PARAMETER(DeviceObject);
-
-    message = (PCTRL_CLOSE_MESSAGE)Context;
-    status = Irp->IoStatus.Status;
-    IoFreeIrp(Irp);
-    if (message != NULL) {
-        message->Status = status;
-        KeSetEvent(&message->DoneEvent, IO_NO_INCREMENT, FALSE);
-        ControlCloseMessageDeref(message);
-    }
-    return STATUS_MORE_PROCESSING_REQUIRED;
-}
 
 NTSTATUS
 ControlSendSessionCleanupBounded(
@@ -657,8 +616,6 @@ ControlSendSessionCleanupBounded(
 
     RtlZeroMemory(message, sizeof(*message) + bufferSize);
     KeInitializeEvent(&message->DoneEvent, NotificationEvent, FALSE);
-    message->RefCount = 2; /* waiter + IRP */
-    message->BufferSize = bufferSize;
     message->Buffer = (PUCHAR)(message + 1);
 
     srbIoControl = (PSRB_IO_CONTROL)message->Buffer;
@@ -677,6 +634,8 @@ ControlSendSessionCleanupBounded(
     cleanup->Header.SessionId = Context->SessionId;
     cleanup->Header.Flags = YUMEDISK_SESSION_CLOSE_FLAG;
 
+    /* 标准生命周期：不注册完成例程，不自己释放 IRP。I/O manager 在 IRP 完成时
+       写 message->IoStatus、signal DoneEvent 并释放 IRP。 */
     irp = IoBuildDeviceIoControlRequest(
         IOCTL_SCSI_MINIPORT,
         Context->MiniportDeviceObject,
@@ -688,18 +647,9 @@ ControlSendSessionCleanupBounded(
         &message->DoneEvent,
         &message->IoStatus);
     if (irp == NULL) {
-        message->RefCount = 1;
-        ControlCloseMessageDeref(message);
+        ControlFree(message);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-
-    IoSetCompletionRoutine(
-        irp,
-        ControlCloseMessageComplete,
-        message,
-        TRUE,
-        TRUE,
-        TRUE);
 
     (VOID)IoCallDriver(Context->MiniportDeviceObject, irp);
 
@@ -716,12 +666,11 @@ ControlSendSessionCleanupBounded(
         FALSE,
         &timeout);
     if (waitStatus == STATUS_TIMEOUT) {
-        /* IRP 还没完成：上下文留给完成例程释放。 */
-        ControlCloseMessageDeref(message);
+        /* IRP 可能仍会完成并写入这块内存：这里不释放，泄漏一次有界内存。 */
         return STATUS_TIMEOUT;
     }
 
-    status = message->Status;
-    ControlCloseMessageDeref(message);
+    status = message->IoStatus.Status;
+    ControlFree(message);
     return status;
 }

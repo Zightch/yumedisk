@@ -137,6 +137,13 @@ DiskHandleReadBatchIoctl(
         batch->GroupId = request->GroupId;
 
         KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
+        /* 入口检查通过后 target 可能刚被移除：在入队锁内复查，保证要么先入队
+           被移除路径清扫，要么在这里被拒绝，不会漏在两者之间。 */
+        if (disk->Removing || !disk->Present || !disk->Configured) {
+            KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
+            DiskFree(batch);
+            return STATUS_DEVICE_NOT_CONNECTED;
+        }
         InsertTailList(&disk->Queue.PostedReadBatches, &batch->Link);
         disk->Queue.PostedReadSlotCount += batch->SlotCount;
         KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);

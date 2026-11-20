@@ -249,7 +249,11 @@ DiskHandleSubmitEventSlotIoctl(
 
     status = STATUS_PENDING;
     KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
-    if (disk->EventSlot.PendingSrb != NULL ||
+    if (disk->Removing || !disk->Present || !disk->Configured) {
+        /* 入口检查通过后 target 刚被移除：不再挂新的 event slot，避免漏在
+           移除清扫和本次提交之间。 */
+        status = STATUS_DEVICE_NOT_CONNECTED;
+    } else if (disk->EventSlot.PendingSrb != NULL ||
         disk->EventSlot.PendingCompletionRoutine != 0ull) {
         status = STATUS_DEVICE_BUSY;
     } else {

@@ -570,6 +570,12 @@ DiskHandleWriteBatchIoctl(
     batch->GroupId = request->GroupId;
 
     KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
+    /* 入口检查通过后 target 可能刚被移除：在入队锁内复查。 */
+    if (disk->Removing || !disk->Present || !disk->Configured) {
+        KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
+        DiskFree(batch);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
     /* 批只放大拆分粒度：请求按见过的最大槽切片，槽的选择在排水里按「装得下
        这一片的最小槽/批」做。 */
     if (disk->Queue.WriteSlotPayloadBytes < writePayloadBytes) {
