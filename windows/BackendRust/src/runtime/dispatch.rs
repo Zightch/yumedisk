@@ -114,6 +114,7 @@ impl BackendContext {
             target_id: event_record.target_id,
             disk_runtime_id: event_record.disk_runtime_id,
             flags: event_record.flags,
+            attempt: event_record.flags,
             status: event_record.status,
         };
         self.inner

@@ -146,7 +146,8 @@ AK_STATUS AkProtocolAdoptStagingAck(
     UINT32 target_id,
     LONG adopt_status,
     UINT32 adopted_count,
-    UINT32 remaining_count)
+    UINT32 remaining_count,
+    UINT32 attempt)
 {
     AK_PROTOCOL_MESSAGE_BUFFER buffer;
     PYUMEDISK_ADOPT_STAGING_ACK payload;
@@ -182,7 +183,7 @@ AK_STATUS AkProtocolAdoptStagingAck(
     payload->Status = adopt_status;
     payload->AdoptedCount = adopted_count;
     payload->RemainingCount = remaining_count;
-    payload->Reserved = 0u;
+    payload->Reserved = attempt;
 
     status = AkProtocolSendShortCommand(file, &buffer);
     AkProtocolMessageRelease(&buffer);

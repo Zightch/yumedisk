@@ -370,6 +370,11 @@ typedef enum _YUMEDISK_DISK_EVENT_KIND {
 
 typedef struct _YUMEDISK_DISK_EVENT {
     UINT32 EventKind;
+    /* StopPending: the driver's stop attempt number. Each START STOP UNIT
+       (LoEj=1) that reaches the staging-adoption step takes a new value, so
+       the application can tell this request from one whose 3 second window
+       already expired. TargetRemoved carries 0. The field never changes the
+       wire size. */
     UINT32 Flags;
     LONG Status;
     UINT32 Reserved0;
@@ -379,7 +384,9 @@ typedef struct _YUMEDISK_DISK_EVENT {
    TargetId travels in the message header. Status is 0 when the application
    moved every staged record into its own buffer; any other value means the
    adoption failed and the pending eject SRB must fail so the device stays.
-   AdoptedCount / RemainingCount are diagnostics only. */
+   AdoptedCount / RemainingCount are diagnostics only. Reserved echoes the
+   Flags of the StopPending event being answered; the driver accepts the ack
+   only while it is still waiting for that same attempt. */
 typedef struct _YUMEDISK_ADOPT_STAGING_ACK {
     LONG Status;
     UINT32 AdoptedCount;

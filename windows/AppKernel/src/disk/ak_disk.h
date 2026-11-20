@@ -18,12 +18,14 @@ AK_STATUS AkDiskDetach(
 AK_STATUS AkDiskNotifyDataChanged(
     AK_DISK* disk);
 
-/* 弹出路径：把 staging 接管结果回给驱动。0 表示接管成功。 */
+/* 弹出路径：把 staging 接管结果回给驱动。0 表示接管成功；attempt 来自
+   对应 StopPending 事件的 Flags，驱动只接受当前等待编号。 */
 AK_STATUS AkDiskReportStagingAdopted(
     AK_DISK* disk,
     LONG status,
     UINT32 adopted_count,
-    UINT32 remaining_count);
+    UINT32 remaining_count,
+    UINT32 attempt);
 
 AK_STATUS AkDiskQueryState(
     AK_DISK* disk,

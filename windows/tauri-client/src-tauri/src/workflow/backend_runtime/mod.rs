@@ -110,11 +110,17 @@ fn apply_disk_event(
     match event.event_type {
         ManagedDiskEventType::Reserved0 => false,
         ManagedDiskEventType::TargetRemoved => {
-            apply_target_removed(backend, runtime_store, event.target_id, false)
+            apply_target_removed(backend, runtime_store, event.target_id, false, 0)
         }
         /* 系统弹出：驱动已经等在途写排空，接管成功并回 ack 后它才完成 SRB。 */
         ManagedDiskEventType::StopPending => {
-            apply_target_removed(backend, runtime_store, event.target_id, true)
+            apply_target_removed(
+                backend,
+                runtime_store,
+                event.target_id,
+                true,
+                event.attempt,
+            )
         }
     }
 }
@@ -128,6 +134,7 @@ fn apply_target_removed(
     runtime_store: &mut DiskRuntimeStore,
     target_id: u32,
     acknowledge_adopt: bool,
+    attempt: u32,
 ) -> bool {
     let Some(local_disk_id) = runtime_store
         .find_runtime_mut_by_target_id(target_id)
@@ -142,7 +149,7 @@ fn apply_target_removed(
     if acknowledge_adopt {
         let Some(outcome) = adopt.as_ref() else {
             /* 接管失败：回失败 ack，target 保留给应用继续持有。 */
-            let _ = backend.report_managed_disk_staging_adopted(target_id, 1, 0, 0);
+            let _ = backend.report_managed_disk_staging_adopted(target_id, 1, 0, 0, attempt);
             return false;
         };
         let acknowledged = backend.report_managed_disk_staging_adopted(
@@ -150,6 +157,7 @@ fn apply_target_removed(
             0,
             outcome.accepted,
             outcome.remaining,
+            attempt,
         );
         if !acknowledged {
             /* ack 没送到驱动，但 staging 已经移进 media。驱动会按弹出失败
@@ -479,7 +487,7 @@ mod tests {
         ));
 
         /* 后端里没有这个 target：接管返回 None，调用方必须回失败且不删盘。 */
-        let changed = apply_target_removed(&backend, &mut runtime_store, 7, true);
+        let changed = apply_target_removed(&backend, &mut runtime_store, 7, true, 0);
 
         assert!(!changed);
         let runtime = runtime_store

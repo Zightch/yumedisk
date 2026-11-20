@@ -24,7 +24,8 @@ AK_STATUS AkProtocolAdoptStagingAck(
     UINT32 target_id,
     LONG adopt_status,
     UINT32 adopted_count,
-    UINT32 remaining_count);
+    UINT32 remaining_count,
+    UINT32 attempt);
 
 AK_STATUS AkProtocolCancelSlot(
     HANDLE file,

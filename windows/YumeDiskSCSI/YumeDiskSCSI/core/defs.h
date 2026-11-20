@@ -166,11 +166,20 @@ typedef struct _YUME_DISK {
     BOOLEAN ReadOnly;
     BOOLEAN PendingDataChangedUa;
     /* 没有挂起的 event slot 时按 EventKind 分别记录，应用下一次投递 slot 时
-       先交付 StopPending 再交付 TargetRemoved，两者不会互相覆盖。 */
+       先交付 StopPending 再交付 TargetRemoved，两者不会互相覆盖。
+       PendingStopEventAttempt 是这条 latch 的 StopPending attempt，交付时
+       写进 YUMEDISK_DISK_EVENT.Flags。由 EventSlot.Lock 保护。 */
     volatile LONG PendingStopEvent;
     LONG PendingStopEventStatus;
+    LONG PendingStopEventAttempt;
     volatile LONG PendingTargetRemoved;
     LONG PendingTargetRemovedStatus;
+    /* 弹出接管 attempt 号：每次 DiskWaitStopAck 开始时递增，写进
+       StopPending 的 Flags。应用回 AdoptStagingAck 时把该编号放在
+       Reserved 里；只有与当前等待的编号一致才接受，上一次超时后才到的
+       ack 不会落进新一次的 3 秒窗口。跨 target 复用单调递增，不清零。
+       由 EventSlot.Lock 保护。 */
+    volatile LONG StopAttempt;
     /* START STOP UNIT(LoEj=1) 的停止等待：flush worker 排空在途写后交付
        StopPending，应用回 AdoptStagingAck 时置 AdoptAckStatus 并 SetEvent。
        StopAckWaiting 只在 worker 等 ack 的窗口里为 1，迟到的 ack 不会改变状态。 */

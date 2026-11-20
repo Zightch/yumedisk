@@ -120,6 +120,8 @@ typedef struct AK_DISK_EVENT {
     AK_DISK_EVENT_TYPE Type;
     UINT32 TargetId;
     UINT64 DiskRuntimeId;
+    /* 驱动事件的原始 Flags。StopPending 时是本次接管的 attempt 号，宿主
+       回 AkReportStagingAdopted 时必须原样传回。 */
     UINT32 Flags;
     AK_STATUS Status;
 } AK_DISK_EVENT;
@@ -318,11 +320,14 @@ AK_API AK_STATUS AK_CALL AkDetachDisk(
 AK_API AK_STATUS AK_CALL AkNotifyDiskDataChanged(
     AK_DISK* disk);
 
+/* 回送 StopPending 的接管结果。attempt 必须来自对应 AK_DISK_EVENT.Flags；
+   驱动只接受当前等待编号的 ack。status 为 0 表示接管成功。 */
 AK_API AK_STATUS AK_CALL AkReportStagingAdopted(
     AK_DISK* disk,
     INT32 status,
     UINT32 adopted_count,
-    UINT32 remaining_count);
+    UINT32 remaining_count,
+    UINT32 attempt);
 
 AK_API AK_STATUS AK_CALL AkQueryDiskState(
     AK_DISK* disk,

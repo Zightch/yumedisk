@@ -381,6 +381,7 @@ fn disk_event_loop_continues_after_adopt_failure() {
             target_id: 3,
             disk_runtime_id: 0,
             flags: 0,
+            attempt: 0,
             status: 0,
         },
         ManagedDiskEvent {
@@ -388,6 +389,7 @@ fn disk_event_loop_continues_after_adopt_failure() {
             target_id: 4,
             disk_runtime_id: 0,
             flags: 0,
+            attempt: 0,
             status: 0,
         },
     ];

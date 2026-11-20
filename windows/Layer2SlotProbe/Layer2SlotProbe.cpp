@@ -611,7 +611,7 @@ static bool HandleWriteBatchCompletion(Operation* operation)
     return PostWriteBatch(operation);
 }
 
-static bool SendAdoptStagingAck(Runtime* runtime)
+static bool SendAdoptStagingAck(Runtime* runtime, UINT32 attempt)
 {
     std::vector<unsigned char> message;
     BuildMessage(
@@ -626,7 +626,8 @@ static bool SendAdoptStagingAck(Runtime* runtime)
     ack->Status = 0;
     ack->AdoptedCount = 0;
     ack->RemainingCount = 0;
-    ack->Reserved = 0;
+    /* 回显 StopPending 的 attempt：驱动只接受当前等待编号的 ack。 */
+    ack->Reserved = attempt;
     if (!SendManagementCommand(runtime->Control, message)) {
         return false;
     }
@@ -642,10 +643,11 @@ static bool HandleEventSlotCompletion(Operation* operation)
     switch (eventRecord->EventKind) {
     case YumeDiskDiskEventStopPending:
         wprintf(
-            L"event=StopPending target=%lu status=0x%08lX\n",
+            L"event=StopPending target=%lu attempt=%lu status=0x%08lX\n",
             static_cast<unsigned long>(kTargetId),
+            static_cast<unsigned long>(eventRecord->Flags),
             static_cast<unsigned long>(eventRecord->Status));
-        if (SendAdoptStagingAck(runtime)) {
+        if (SendAdoptStagingAck(runtime, eventRecord->Flags)) {
             runtime->AdoptAcks.fetch_add(1, std::memory_order_relaxed);
         } else {
             runtime->Errors.fetch_add(1, std::memory_order_relaxed);

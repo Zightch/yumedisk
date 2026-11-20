@@ -166,7 +166,7 @@ impl CliHost {
         event: &ManagedDiskEvent,
     ) -> AppResult<HostManagedDiskEvent> {
         if event.event_type == ManagedDiskEventType::StopPending {
-            self.handle_stop_pending(event.target_id);
+            self.handle_stop_pending(event.target_id, event.attempt);
         }
         Ok(HostManagedDiskEvent {
             event: *event,
@@ -177,7 +177,7 @@ impl CliHost {
     /* 接管失败不返回错误：事件循环要继续处理后续事件。接管失败时只回非零
     ack，target 和设备保持原状；接管成功但 ack 丢失时，记录已经在 media 里，
     target 必须释放，盘不能继续用。 */
-    fn handle_stop_pending(&mut self, target_id: u32) {
+    fn handle_stop_pending(&mut self, target_id: u32, attempt: u32) {
         let ack = {
             let context = &self.context;
             adopt_staging_and_ack(
@@ -188,8 +188,13 @@ impl CliHost {
                         .map(|outcome| (outcome.accepted, outcome.remaining))
                 },
                 |target_id, status, adopted, remaining| {
-                    context
-                        .report_managed_disk_staging_adopted(target_id, status, adopted, remaining)
+                    context.report_managed_disk_staging_adopted(
+                        target_id,
+                        status,
+                        adopted,
+                        remaining,
+                        attempt,
+                    )
                 },
             )
         };

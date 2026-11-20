@@ -72,6 +72,8 @@ pub struct ManagedDiskEvent {
     pub target_id: u32,
     pub disk_runtime_id: u64,
     pub flags: u32,
+    /// StopPending 的接管 attempt 号，来自驱动事件 Flags；回 ack 时原样传回。
+    pub attempt: u32,
     pub status: i32,
 }
 

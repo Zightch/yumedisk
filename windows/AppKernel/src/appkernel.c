@@ -142,9 +142,15 @@ AK_STATUS AK_CALL AkReportStagingAdopted(
     AK_DISK* disk,
     INT32 status,
     UINT32 adopted_count,
-    UINT32 remaining_count)
+    UINT32 remaining_count,
+    UINT32 attempt)
 {
-    return AkDiskReportStagingAdopted(disk, (LONG)status, adopted_count, remaining_count);
+    return AkDiskReportStagingAdopted(
+        disk,
+        (LONG)status,
+        adopted_count,
+        remaining_count,
+        attempt);
 }
 
 AK_STATUS AK_CALL AkQueryDiskState(

@@ -26,7 +26,7 @@ struct LeaseRange {
     bool IsWrite;
 };
 
-using AkReportStagingAdoptedFn = AK_STATUS (AK_CALL*)(AK_DISK*, INT32, UINT32, UINT32);
+using AkReportStagingAdoptedFn = AK_STATUS (AK_CALL*)(AK_DISK*, INT32, UINT32, UINT32, UINT32);
 
 struct ProbeContext {
     unsigned char* backing = nullptr;
@@ -310,9 +310,15 @@ static void AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_EVENT* event
         }
 
         /* The probe keeps no staging, so the only correct answer to the driver's
-           StopPending is AkReportStagingAdopted(disk, 0, 0, 0): the driver
-           sends YumeDiskCommandAdoptStagingAck and completes the eject SRB. */
-        AK_STATUS status = context->reportStagingAdopted(context->disk, 0, 0, 0);
+           StopPending is AkReportStagingAdopted(disk, 0, 0, 0, attempt): the
+           attempt comes from the event Flags and the driver sends
+           YumeDiskCommandAdoptStagingAck and completes the eject SRB. */
+        AK_STATUS status = context->reportStagingAdopted(
+            context->disk,
+            0,
+            0,
+            0,
+            eventRecord->Flags);
         if (status == AK_STATUS_SUCCESS) {
             context->adoptAcks.fetch_add(1, std::memory_order_relaxed);
             fprintf(stderr, "[Layer3] StopPending target=%u ack=success\n", eventRecord->TargetId);

@@ -307,6 +307,7 @@ unsafe extern "C" {
         status: i32,
         adopted_count: u32,
         remaining_count: u32,
+        attempt: u32,
     ) -> AkStatus;
     pub fn AkQueryDiskState(disk: *mut AkDisk, out_state: *mut AkDiskState) -> AkStatus;
 }

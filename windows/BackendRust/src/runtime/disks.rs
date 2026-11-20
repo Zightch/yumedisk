@@ -584,13 +584,15 @@ impl BackendContext {
         }
     }
 
-    /// 把接管结果回给正在等 ack 的驱动。status 为 0 表示成功。
+    /// 把接管结果回给正在等 ack 的驱动。status 为 0 表示成功；attempt 是
+    /// 对应 StopPending 事件的 Flags，驱动只接受当前等待编号。
     pub fn report_managed_disk_staging_adopted(
         &self,
         target_id: u32,
         status: u32,
         adopted_count: u32,
         remaining_count: u32,
+        attempt: u32,
     ) -> bool {
         let Some(runtime) = self.find_disk_runtime(target_id) else {
             return false;
@@ -611,6 +613,7 @@ impl BackendContext {
                 status as i32,
                 adopted_count,
                 remaining_count,
+                attempt,
             )
         };
         if report_status != appkernel::AK_STATUS_SUCCESS {

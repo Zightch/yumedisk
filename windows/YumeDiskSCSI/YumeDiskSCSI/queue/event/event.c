@@ -33,19 +33,24 @@ BOOLEAN
 DiskTakeLatchedEventLocked(
     _Inout_ PYUME_DISK Disk,
     _Out_ ULONG* EventKind,
-    _Out_ LONG* EventStatus
+    _Out_ LONG* EventStatus,
+    _Out_ UINT32* EventFlags
 )
 {
     if (Disk->PendingStopEvent != 0) {
         *EventKind = YumeDiskDiskEventStopPending;
         *EventStatus = Disk->PendingStopEventStatus;
+        *EventFlags = (UINT32)Disk->PendingStopEventAttempt;
         Disk->PendingStopEvent = 0;
+        Disk->PendingStopEventStatus = 0;
+        Disk->PendingStopEventAttempt = 0;
         return TRUE;
     }
 
     if (Disk->PendingTargetRemoved != 0) {
         *EventKind = YumeDiskDiskEventTargetRemoved;
         *EventStatus = Disk->PendingTargetRemovedStatus;
+        *EventFlags = 0u;
         Disk->PendingTargetRemoved = 0;
         return TRUE;
     }
@@ -83,6 +88,7 @@ DiskDiscardStopEvent(
     KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
     disk->PendingStopEvent = 0;
     disk->PendingStopEventStatus = 0;
+    disk->PendingStopEventAttempt = 0;
     KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
     KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
 }
@@ -94,13 +100,15 @@ DiskCompleteClaimedEventSlot(
     _In_ ULONG TargetId,
     _In_ const YUME_DISK_EVENT_SLOT_STATE* Pending,
     _In_ ULONG EventKind,
-    _In_ LONG EventStatus
+    _In_ LONG EventStatus,
+    _In_ UINT32 EventFlags
 )
 {
     YUMEDISK_DISK_EVENT eventRecord;
 
     RtlZeroMemory(&eventRecord, sizeof(eventRecord));
     eventRecord.EventKind = EventKind;
+    eventRecord.Flags = EventFlags;
     eventRecord.Status = EventStatus;
     DiskCompleteEventSlot(
         DeviceExtension,
@@ -170,7 +178,8 @@ DiskDeliverEventOrLatch(
     _In_ ULONG TargetId,
     _In_ UINT64 ExpectedInstance,
     _In_ ULONG EventKind,
-    _In_ LONG EventStatus
+    _In_ LONG EventStatus,
+    _In_ UINT32 EventFlags
 )
 {
     PDEVICE_CONTEXT extension;
@@ -178,6 +187,7 @@ DiskDeliverEventOrLatch(
     YUME_DISK_EVENT_SLOT_STATE pending;
     ULONG deliverKind;
     LONG deliverStatus;
+    UINT32 deliverFlags;
     BOOLEAN latched;
     BOOLEAN deliver;
     KIRQL instanceIrql;
@@ -192,6 +202,7 @@ DiskDeliverEventOrLatch(
     RtlZeroMemory(&pending, sizeof(pending));
     deliverKind = 0;
     deliverStatus = 0;
+    deliverFlags = 0;
     latched = FALSE;
     deliver = FALSE;
 
@@ -205,6 +216,7 @@ DiskDeliverEventOrLatch(
     switch (EventKind) {
     case YumeDiskDiskEventStopPending:
         disk->PendingStopEventStatus = EventStatus;
+        disk->PendingStopEventAttempt = (LONG)EventFlags;
         disk->PendingStopEvent = 1;
         latched = TRUE;
         break;
@@ -218,7 +230,11 @@ DiskDeliverEventOrLatch(
     }
 
     if (latched && DiskClaimPendingEventSlotLocked(disk, &pending)) {
-        deliver = DiskTakeLatchedEventLocked(disk, &deliverKind, &deliverStatus);
+        deliver = DiskTakeLatchedEventLocked(
+            disk,
+            &deliverKind,
+            &deliverStatus,
+            &deliverFlags);
     }
     KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
     KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
@@ -229,7 +245,8 @@ DiskDeliverEventOrLatch(
             TargetId,
             &pending,
             deliverKind,
-            deliverStatus);
+            deliverStatus,
+            deliverFlags);
     }
 }
 
@@ -247,6 +264,7 @@ DiskHandleSubmitEventSlotIoctl(
     YUME_DISK_EVENT_SLOT_STATE pending;
     ULONG latchedKind;
     LONG latchedStatus;
+    UINT32 latchedFlags;
     KIRQL oldIrql;
     NTSTATUS status;
     BOOLEAN deliver;
@@ -276,6 +294,7 @@ DiskHandleSubmitEventSlotIoctl(
     RtlZeroMemory(&pending, sizeof(pending));
     latchedKind = 0;
     latchedStatus = 0;
+    latchedFlags = 0;
     deliver = FALSE;
 
     status = STATUS_PENDING;
@@ -298,7 +317,11 @@ DiskHandleSubmitEventSlotIoctl(
 
         /* 已经 latch 的事件立刻交付；槽和事件在同一个临界区里配对，事件
            不会落在两边都以为对方会处理的空档里。 */
-        if (DiskTakeLatchedEventLocked(disk, &latchedKind, &latchedStatus)) {
+        if (DiskTakeLatchedEventLocked(
+                disk,
+                &latchedKind,
+                &latchedStatus,
+                &latchedFlags)) {
             deliver = DiskClaimPendingEventSlotLocked(disk, &pending);
         }
     }
@@ -310,7 +333,8 @@ DiskHandleSubmitEventSlotIoctl(
             slotDescriptor->TargetId,
             &pending,
             latchedKind,
-            latchedStatus);
+            latchedStatus,
+            latchedFlags);
     }
 
     return status;

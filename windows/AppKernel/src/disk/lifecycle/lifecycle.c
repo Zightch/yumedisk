@@ -332,7 +332,8 @@ AK_STATUS AkDiskReportStagingAdopted(
     AK_DISK* disk,
     LONG status,
     UINT32 adopted_count,
-    UINT32 remaining_count)
+    UINT32 remaining_count,
+    UINT32 attempt)
 {
     AK_SESSION* session;
     HANDLE control_file;
@@ -357,7 +358,8 @@ AK_STATUS AkDiskReportStagingAdopted(
         target_id,
         status,
         adopted_count,
-        remaining_count);
+        remaining_count,
+        attempt);
     if (command_status != AK_STATUS_SUCCESS) {
         AkDiskRecordCommandFailure(disk, command_status);
         return command_status;
