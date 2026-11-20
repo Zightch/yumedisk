@@ -6,7 +6,7 @@
 
 当前替代文档为：
 
-- [`docs/tmp/todo-tauri-network-disk-recovery-model.md`](../../todo-tauri-network-disk-recovery-model.md)
+- [`docs/tmp/archive/2026-10-15-tauri-network-disk-recovery-model/todo-tauri-network-disk-recovery-model.md`](../2026-10-15-tauri-network-disk-recovery-model/todo-tauri-network-disk-recovery-model.md)
 - [`docs/development/workflow.md`](../../../development/workflow.md)
 
 本轮模型的关键变化是：内存盘和文件盘在 App Session 初始化完成后只保留已挂载/未挂载语义；文件打开失败只返回本次操作错误；网络盘无效恢复通过全局“重试无效网络盘”提交恢复意图，由后台按 endpoint 去重并进入 Auto session 恢复，不再使用旧的全局重扫语义。
