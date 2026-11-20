@@ -9,11 +9,9 @@
 
 #define NTFS_BOOT_SECTOR_COUNT 16U
 #define NTFS_SYSTEM_RECORD_COUNT 20U
-/* NTFS volume floor is 64 MiB. GPT/MBR metadata and alignment take up to
- * 1 MiB from the image before the partition view starts, so the check on the
- * partition size uses the floor minus that reserve. */
-#define NTFS_MIN_VOLUME_SIZE_BYTES (64ULL * 1024ULL * 1024ULL)
-#define NTFS_PARTITION_METADATA_RESERVE_BYTES (1024ULL * 1024ULL)
+/* The 64 MiB floor applies to the whole image file, before partition table and
+ * file-system structures take their share. */
+#define NTFS_MIN_IMAGE_SIZE_BYTES (64ULL * 1024ULL * 1024ULL)
 #define NTFS_LOGFILE_DEFAULT_BYTES (1024ULL * 1024ULL)
 #define NTFS_UPCASE_TABLE_BYTES 131072U
 #define NTFS_ATTRDEF_ENTRY_BYTES 160U

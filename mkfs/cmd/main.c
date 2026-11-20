@@ -125,7 +125,7 @@ static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout
         if (status != MKFS_STATUS_OK) {
             return status;
         }
-        return mkfs_validate_ntfs_layout(options, layout);
+        return mkfs_validate_ntfs_image_size(options, size_bytes);
     }
 
     fill_io_options(options, &io_options);
@@ -142,7 +142,7 @@ static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout
 
     status = mkfs_partition_build_layout(options, backend_file.size_bytes, layout);
     if (status == MKFS_STATUS_OK) {
-        status = mkfs_validate_ntfs_layout(options, layout);
+        status = mkfs_validate_ntfs_image_size(options, backend_file.size_bytes);
     }
     img_file_close(&backend_file);
     img_io_close(&host_io);
@@ -182,7 +182,7 @@ static mkfs_status run_mkfs(const mkfs_options* options, mkfs_layout* layout) {
 
     status = mkfs_partition_build_layout(options, backend_file.size_bytes, layout);
     if (status == MKFS_STATUS_OK) {
-        status = mkfs_validate_ntfs_layout(options, layout);
+        status = mkfs_validate_ntfs_image_size(options, backend_file.size_bytes);
     }
     if (status != MKFS_STATUS_OK) {
         img_file_close(&backend_file);

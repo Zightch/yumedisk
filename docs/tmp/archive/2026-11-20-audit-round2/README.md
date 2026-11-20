@@ -10,7 +10,7 @@
 - `c4690d0` W4 server：删 payload 回退与二次校验，sessionstatus 下沉。
 - `68b632c` W5 sessionio：lane 子包，测试按职责拆分。
 - `c12b448` W6 cache：live_count 唯一，materialize helper，worker/helpers.rs。
-- `98f761d` W7 mkfs/imgfmt：分区下限校验，MFT bitmap 单一构造，文件去前缀。
+- `98f761d` W7 mkfs/imgfmt：镜像大小下限校验，MFT bitmap 单一构造，文件去前缀。
 - `5e98e0c` W8：StopPending attempt 用 `Flags`/`Reserved` 透传。
 - `7035e26` W9：BackendRust 统一 `settle_stop_pending`，宿主三态映射。
 - `daadcbd` W10：删除 `AkDetachDisk`。
@@ -19,6 +19,6 @@
 
 验证：W12 的 16 条构建与测试命令全部退出码 0；server、cache、compact、network-core、BackendRust、host-media、rust-cli、tauri、两个驱动、两个探针和 AppKernel 均通过；主文档本地链接检查 0 断链。
 
-已确定约束：`mkfs --new 64` 继续成功；NTFS 下限按分区 `64 MiB - 1 MiB` 元数据预留检查，实际卷约 63.96 MiB。
+已确定约束：`mkfs --new 64` 继续成功；NTFS 的 64 MiB 下限指整个镜像文件大小，不计分区表和文件系统的额外占用。
 
 本轮未执行：VM 实机回归（W1–W11 的驱动/宿主行为由构建门、单元测试和探针构建覆盖）。

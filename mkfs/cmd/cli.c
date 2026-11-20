@@ -111,23 +111,15 @@ static img_format_kind parse_image_format(const char* text) {
     return (img_format_kind)-1;
 }
 
-mkfs_status mkfs_validate_ntfs_layout(const mkfs_options* options, const mkfs_layout* layout) {
-    uint64_t minimum_partition_bytes;
-
+mkfs_status mkfs_validate_ntfs_image_size(const mkfs_options* options, uint64_t image_size_bytes) {
     if (options == NULL) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
     if (options->fs_kind != MKFS_FS_NTFS) {
         return MKFS_STATUS_OK;
     }
-    if ((options->sector_size != 512U) && (options->sector_size != 4096U)) {
+    if (image_size_bytes < NTFS_MIN_IMAGE_SIZE_BYTES) {
         return MKFS_STATUS_INVALID_ARGUMENT;
-    }
-    if (layout != NULL) {
-        minimum_partition_bytes = NTFS_MIN_VOLUME_SIZE_BYTES - NTFS_PARTITION_METADATA_RESERVE_BYTES;
-        if (layout->partition_size_bytes < minimum_partition_bytes) {
-            return MKFS_STATUS_INVALID_ARGUMENT;
-        }
     }
     return MKFS_STATUS_OK;
 }
@@ -140,8 +132,12 @@ static mkfs_status validate_ntfs_options(const mkfs_options* options) {
     if ((options == NULL) || (options->fs_kind != MKFS_FS_NTFS)) {
         return MKFS_STATUS_OK;
     }
+    if ((options->sector_size != 512U) && (options->sector_size != 4096U)) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
     if (!options->has_new_size) {
-        return mkfs_validate_ntfs_layout(options, NULL);
+        /* The image size is checked after the existing file is opened. */
+        return MKFS_STATUS_OK;
     }
     if (!mkfs_compute_new_size_bytes(options->new_size_mib, &new_size_bytes)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
@@ -150,7 +146,7 @@ static mkfs_status validate_ntfs_options(const mkfs_options* options) {
     if (status != MKFS_STATUS_OK) {
         return status;
     }
-    return mkfs_validate_ntfs_layout(options, &layout);
+    return mkfs_validate_ntfs_image_size(options, new_size_bytes);
 }
 
 static mkfs_status validate_options(const mkfs_options* options) {
