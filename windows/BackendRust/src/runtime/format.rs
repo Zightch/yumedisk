@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use crate::appkernel;
 use crate::types;
 use crate::win32;
@@ -141,6 +143,15 @@ pub(super) fn make_empty_disk_state() -> appkernel::AkDiskState {
     }
 }
 
+/// 调试器输出默认只在 debug 构建或显式设置 `YUMEDISK_DEBUG_LOG` 时开启。
+/// 内存日志不受影响，`YUMEDISK_DUMP_LOG` 和诊断仍然能拿到完整内容。
+fn debug_output_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(debug_assertions) || std::env::var_os("YUMEDISK_DEBUG_LOG").is_some()
+    })
+}
+
 pub(super) fn append_log_inner(inner: &Inner, text: String) {
     {
         let mut log_lines = inner.log_lines.lock().expect("log_lines poisoned");
@@ -148,6 +159,10 @@ pub(super) fn append_log_inner(inner: &Inner, text: String) {
             log_lines.remove(0);
         }
         log_lines.push(text.clone());
+    }
+
+    if !debug_output_enabled() {
+        return;
     }
 
     let mut wide_text: Vec<u16> = text.encode_utf16().collect();
