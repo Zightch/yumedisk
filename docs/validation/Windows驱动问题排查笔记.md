@@ -710,6 +710,9 @@ POST_READ_SLOT / POST_WRITE_SLOT
 - 带盘正常退出 **451 ms**，设备立即可用，无残留盘、无僵尸、无蓝屏。
 - 带盘强杀 **10.2 s** 回收（剩余时间来自系统侧清理），无残留盘、无僵尸。
 - 无盘强杀 **0.65 s**。
+- 看门狗路径：`NtSuspendProcess` 冻结宿主（句柄与 event slot 不关）超过 10 s 后，目标盘
+  从系统移除、会话进入不可用；恢复进程后 rust-cli 报 `broken`、tauri-client 显示
+  “会话失败”，重启宿主可重新建立会话。全程无 BugCheck。
 - SCSI/KMDF Release 0 错误 0 警告；AppKernel 构建通过；BackendRust 32、rust-cli 60
   测试通过。
 
