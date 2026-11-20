@@ -23,7 +23,6 @@ use crate::state::disk_runtime::DiskMediaConfig;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::disk_runtime::DiskRuntimeStore;
-use crate::state::disk_runtime::FileMediaKind;
 use crate::state::disk_runtime::MemoryMediaKind;
 
 #[test]
@@ -396,7 +395,6 @@ fn create_new_file_disk_rejects_duplicate_runtime_path() {
         false,
         false,
         0,
-        FileMediaKind::RawFile,
         duplicate_path.display().to_string(),
         0,
         false,

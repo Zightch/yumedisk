@@ -860,7 +860,7 @@ UI 通过 Tauri command 调用宿主能力。
 
 - `createDisk` 不接收 `auto` 作为最终介质类型。
 - 内存盘创建请求必须在前端 feature 或 Tauri command 入口处把自动策略解析为 `denseMem` / `sparseMem`。
-- 文件盘当前只提交 `rawFile`。
+- 文件盘当前只提交文件路径，介质固定为 `RawFileMedia`。
 - VMDK / VHD / VHDX / VDI / QCOW2 只属于 UI 占位和未来 FileMedia 扩展，不进入当前 Backend 请求。
 - `createDisk` 成功后只代表配置建立成功；内存盘会立即建立内存 `media`，文件盘只记录配置并在需要时按路径重建。
 - `mountDisk` 才是把盘真正交给 `BackendRust` 并创建系统可见盘的动作。

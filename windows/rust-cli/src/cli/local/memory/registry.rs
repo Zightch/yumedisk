@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use backend_rust::Media;
+use host_media::DenseMemoryMedia;
 
-use super::DenseMem;
 use super::LocalBindingKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,7 +15,7 @@ pub struct SharedMemorySnapshot {
 
 #[derive(Debug, Clone)]
 struct SharedMemoryEntry {
-    media: DenseMem,
+    media: DenseMemoryMedia,
     size_bytes: u64,
     bound_targets: BTreeSet<u32>,
 }
@@ -48,7 +48,7 @@ impl SharedMemoryRegistry {
     }
 
     pub fn create_shared_memory(&mut self, size_bytes: u64) -> Result<u64, String> {
-        let media = DenseMem::new(size_bytes).map_err(|error| error.to_string())?;
+        let media = DenseMemoryMedia::new(size_bytes).map_err(|error| error.to_string())?;
         let smid = self.allocate_smid()?;
         self.shared.insert(
             smid,
@@ -64,8 +64,8 @@ impl SharedMemoryRegistry {
     pub fn prepare_dedicated_media(
         &mut self,
         size_bytes: u64,
-    ) -> Result<(DenseMem, u64, LocalBindingKind), String> {
-        let media = DenseMem::new(size_bytes).map_err(|error| error.to_string())?;
+    ) -> Result<(DenseMemoryMedia, u64, LocalBindingKind), String> {
+        let media = DenseMemoryMedia::new(size_bytes).map_err(|error| error.to_string())?;
         let smid = self.allocate_smid()?;
         self.shared.insert(
             smid,
@@ -78,7 +78,7 @@ impl SharedMemoryRegistry {
         Ok((media, size_bytes, LocalBindingKind::Dedicated { smid }))
     }
 
-    pub fn prepare_shared_media(&self, smid: u64) -> Result<(DenseMem, u64), String> {
+    pub fn prepare_shared_media(&self, smid: u64) -> Result<(DenseMemoryMedia, u64), String> {
         let entry = self
             .shared
             .get(&smid)

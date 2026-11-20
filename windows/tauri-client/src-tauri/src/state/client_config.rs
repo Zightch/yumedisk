@@ -18,12 +18,6 @@ pub enum PersistedMemoryMediaKind {
     SparseMem,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PersistedFileMediaKind {
-    RawFile,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PersistedDiskMediaConfig {
@@ -34,8 +28,6 @@ pub enum PersistedDiskMediaConfig {
         capacity_bytes: u64,
     },
     File {
-        #[serde(rename = "fileKind")]
-        file_kind: PersistedFileMediaKind,
         #[serde(rename = "filePath")]
         file_path: String,
     },
@@ -239,6 +231,37 @@ mod tests {
 
     use super::PersistedClientConfig;
     use super::PersistedDiskMediaConfig;
+
+    #[test]
+    fn legacy_file_kind_is_ignored_when_restoring_file_disks() {
+        let config: PersistedClientConfig = serde_json::from_value(json!({
+            "version": 5,
+            "sessionConfig": {
+                "heartbeatIntervalMs": 1000,
+                "initialResponseQueueCapacity": 16,
+                "initialSessionNoticeQueueCapacity": 8
+            },
+            "disks": [{
+                "localDiskId": "disk-1",
+                "diskName": "file-disk",
+                "autoMount": false,
+                "configuredReadOnly": false,
+                "media": {
+                    "kind": "file",
+                    "fileKind": "rawFile",
+                    "filePath": "D:\\Images\\archive.raw"
+                }
+            }]
+        }))
+        .expect("legacy config should parse");
+
+        match &config.disks[0].media {
+            PersistedDiskMediaConfig::File { file_path } => {
+                assert_eq!(file_path, "D:\\Images\\archive.raw");
+            }
+            other => panic!("expected file config, got {other:?}"),
+        }
+    }
 
     #[test]
     fn network_disk_flags_default_to_false_when_missing_from_config() {

@@ -31,7 +31,7 @@
   - 连接、认证、会话、重连和 transport
   - 由 `rust-cli` 与 `tauri-client` 共用
 - `host-media`
-  - `NetworkMedia` 与 `RawFileMedia` 的唯一实现
+  - `NetworkMedia`、`RawFileMedia` 与 `DenseMemoryMedia` 的唯一实现
   - cache、网络会话和宿主诊断只通过构造参数注入
   - 由 `rust-cli` 与 `tauri-client` 共用
 - `tauri-client`

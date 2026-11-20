@@ -166,12 +166,6 @@ pub enum MemoryMediaKindDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum FileMediaKindDto {
-    RawFile,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub enum DiskStatusDto {
     Unmounted,
     Mounted,
@@ -189,8 +183,6 @@ pub enum HomeDiskMediaDto {
         capacity_bytes: u64,
     },
     File {
-        #[serde(rename = "fileKind")]
-        file_kind: FileMediaKindDto,
         #[serde(rename = "filePath")]
         file_path: String,
         #[serde(rename = "capacityBytes")]

@@ -10,23 +10,21 @@ use network_core::config::ServerUrl;
 
 use crate::api_error::ApiError;
 use crate::backend::config_service;
-use crate::backend::memory_media::DenseMemoryMedia;
-use crate::backend::memory_media::DenseMemoryMediaError;
-use crate::backend::memory_media::SparseMemoryMedia;
+use crate::backend::sparse_memory_media::SparseMemoryMedia;
 use crate::state::client_config;
 use crate::state::client_config::ClientConfigStoreError;
 use crate::state::client_config::PersistedClientConfig;
 use crate::state::client_config::PersistedDiskMediaConfig;
 use crate::state::client_config::PersistedDiskRecord;
-use crate::state::client_config::PersistedFileMediaKind;
 use crate::state::client_config::PersistedMemoryMediaKind;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
+use host_media::DenseMemoryMedia;
+use host_media::DenseMemoryMediaError;
 use host_media::RawFileMedia;
 use host_media::RawFileMediaError;
 
 pub(crate) const DUPLICATE_FILE_REASON: &str = "文件路径重复";
-use crate::state::disk_runtime::FileMediaKind;
 use crate::state::disk_runtime::MemoryMediaKind;
 
 pub struct RestoredClientState {
@@ -125,13 +123,7 @@ fn restore_disk_runtime(
                 media,
             ))
         }
-        PersistedDiskMediaConfig::File {
-            file_kind,
-            file_path,
-        } => {
-            let file_kind = match file_kind {
-                PersistedFileMediaKind::RawFile => FileMediaKind::RawFile,
-            };
+        PersistedDiskMediaConfig::File { file_path } => {
             let normalized_file_path = match normalize_full_file_path(&file_path) {
                 Ok(value) => value,
                 Err(_error) => {
@@ -141,7 +133,6 @@ fn restore_disk_runtime(
                         persisted_disk.auto_mount,
                         persisted_disk.configured_read_only,
                         persisted_disk.read_split_bytes,
-                        file_kind,
                         file_path,
                         0,
                         false,
@@ -158,7 +149,6 @@ fn restore_disk_runtime(
                     persisted_disk.auto_mount,
                     persisted_disk.configured_read_only,
                     persisted_disk.read_split_bytes,
-                    file_kind,
                     file_path,
                     0,
                     false,
@@ -174,7 +164,6 @@ fn restore_disk_runtime(
                     persisted_disk.auto_mount,
                     persisted_disk.configured_read_only,
                     persisted_disk.read_split_bytes,
-                    file_kind,
                     file_path,
                     probe.capacity_bytes,
                     probe.read_only,
@@ -187,7 +176,6 @@ fn restore_disk_runtime(
                     persisted_disk.auto_mount,
                     persisted_disk.configured_read_only,
                     persisted_disk.read_split_bytes,
-                    file_kind,
                     file_path,
                     0,
                     false,
@@ -258,16 +246,9 @@ fn map_persisted_disk_record(
                 },
                 capacity_bytes,
             },
-            crate::state::disk_runtime::DiskMediaConfig::File {
-                file_kind,
-                file_path,
-                ..
-            } => PersistedDiskMediaConfig::File {
-                file_kind: match file_kind {
-                    FileMediaKind::RawFile => PersistedFileMediaKind::RawFile,
-                },
-                file_path,
-            },
+            crate::state::disk_runtime::DiskMediaConfig::File { file_path, .. } => {
+                PersistedDiskMediaConfig::File { file_path }
+            }
             crate::state::disk_runtime::DiskMediaConfig::Network {
                 server_url,
                 remote_disk_id,
@@ -490,7 +471,6 @@ mod tests {
     use crate::state::client_config::PersistedClientConfig;
     use crate::state::client_config::PersistedDiskMediaConfig;
     use crate::state::client_config::PersistedDiskRecord;
-    use crate::state::client_config::PersistedFileMediaKind;
     use crate::state::disk_runtime::DiskRuntimeStatus;
 
     use super::build_restored_runtime_store;
@@ -544,7 +524,6 @@ mod tests {
                     configured_read_only: false,
                     read_split_bytes: 0,
                     media: PersistedDiskMediaConfig::File {
-                        file_kind: PersistedFileMediaKind::RawFile,
                         file_path: file_path.display().to_string(),
                     },
                 },
@@ -555,7 +534,6 @@ mod tests {
                     configured_read_only: false,
                     read_split_bytes: 0,
                     media: PersistedDiskMediaConfig::File {
-                        file_kind: PersistedFileMediaKind::RawFile,
                         file_path: duplicate_path,
                     },
                 },

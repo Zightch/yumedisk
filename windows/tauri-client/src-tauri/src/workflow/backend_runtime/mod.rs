@@ -329,7 +329,6 @@ mod tests {
     use crate::state::disk_runtime::DiskRuntime;
     use crate::state::disk_runtime::DiskRuntimeStatus;
     use crate::state::disk_runtime::DiskRuntimeStore;
-    use crate::state::disk_runtime::FileMediaKind;
 
     #[test]
     fn disk_removed_response_unmounts_mounted_file_runtime() {
@@ -341,7 +340,6 @@ mod tests {
             false,
             false,
             0,
-            FileMediaKind::RawFile,
             file_path.display().to_string(),
             4096,
             false,
@@ -383,7 +381,7 @@ mod tests {
             0,
             crate::state::disk_runtime::MemoryMediaKind::DenseMem,
             4096,
-            Box::new(crate::backend::memory_media::SparseMemoryMedia::new(4096)),
+            Box::new(crate::backend::sparse_memory_media::SparseMemoryMedia::new(4096)),
         ));
         runtime_store
             .find_runtime_mut("disk-1")
@@ -395,7 +393,6 @@ mod tests {
             false,
             false,
             0,
-            FileMediaKind::RawFile,
             file_path.display().to_string(),
             4096,
             false,
@@ -468,7 +465,6 @@ mod tests {
             false,
             false,
             0,
-            FileMediaKind::RawFile,
             missing_path.display().to_string(),
             4096,
             false,
@@ -507,7 +503,6 @@ mod tests {
             false,
             false,
             0,
-            FileMediaKind::RawFile,
             file_path.display().to_string(),
             4096,
             false,
@@ -550,7 +545,6 @@ mod tests {
             false,
             false,
             0,
-            FileMediaKind::RawFile,
             file_path.display().to_string(),
             4096,
             false,

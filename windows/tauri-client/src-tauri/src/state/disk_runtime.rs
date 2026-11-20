@@ -6,11 +6,6 @@ pub enum MemoryMediaKind {
     SparseMem,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileMediaKind {
-    RawFile,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiskRuntimeStatus {
     Unmounted,
@@ -28,7 +23,6 @@ pub enum DiskMediaConfig {
         capacity_bytes: u64,
     },
     File {
-        file_kind: FileMediaKind,
         file_path: String,
         capacity_bytes: u64,
     },
@@ -192,7 +186,6 @@ impl DiskRuntime {
         auto_mount: bool,
         configured_read_only: bool,
         read_split_bytes: u32,
-        file_kind: FileMediaKind,
         file_path: String,
         capacity_bytes: u64,
         source_read_only: bool,
@@ -212,7 +205,6 @@ impl DiskRuntime {
             source_read_only,
             state: status,
             media_config: DiskMediaConfig::File {
-                file_kind,
                 file_path,
                 capacity_bytes,
             },

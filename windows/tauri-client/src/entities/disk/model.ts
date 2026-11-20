@@ -1,5 +1,4 @@
 export type MemoryMediaKind = "denseMem" | "sparseMem";
-export type FileMediaKind = "rawFile";
 export type CreateFileFormat = "raw" | "vmdk" | "vhd" | "vhdx" | "vdi" | "qcow2";
 export type MemoryCreateKind = "auto" | MemoryMediaKind;
 export type DiskStatus = "unmounted" | "mounted" | "syncing" | "invalid";
@@ -12,7 +11,6 @@ export type HomeDiskMedia =
     }
   | {
       kind: "file";
-      fileKind: FileMediaKind;
       filePath: string;
       capacityBytes: number;
     }

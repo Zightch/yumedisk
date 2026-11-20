@@ -1,16 +1,15 @@
 //! Disk creation: memory-backed and file-backed.
 
 use crate::api_error::ApiError;
-use crate::backend::memory_media::DenseMemoryMedia;
-use crate::backend::memory_media::DenseMemoryMediaError;
-use crate::backend::memory_media::SparseMemoryMedia;
 use crate::backend::persistence_service;
+use crate::backend::sparse_memory_media::SparseMemoryMedia;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::disk_runtime::DiskRuntimeStore;
-use crate::state::disk_runtime::FileMediaKind;
 use crate::state::disk_runtime::MemoryMediaKind;
 use backend_rust::Media;
+use host_media::DenseMemoryMedia;
+use host_media::DenseMemoryMediaError;
 use rfd::FileDialog;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
@@ -102,7 +101,6 @@ pub fn create_file_disk(
             request.auto_mount,
             request.configured_read_only,
             request.read_split_bytes,
-            FileMediaKind::RawFile,
             file_path.to_string(),
             probe.capacity_bytes,
             probe.read_only,
@@ -115,7 +113,6 @@ pub fn create_file_disk(
             request.auto_mount,
             request.configured_read_only,
             request.read_split_bytes,
-            FileMediaKind::RawFile,
             file_path.to_string(),
             0,
             false,

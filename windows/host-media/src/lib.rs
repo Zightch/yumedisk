@@ -1,13 +1,16 @@
 //! Media implementations shared by the rust-cli and tauri hosts.
 //!
-//! The crate owns the only `Media` implementations for network disks and raw
-//! files. Hosts supply their diagnostic sink through `MediaDiagnostics`; they
-//! keep no adapter logic of their own.
+//! The crate owns the only `Media` implementations for network disks, raw
+//! files and dense memory. Hosts supply their diagnostic sink through
+//! `MediaDiagnostics`; they keep no adapter logic of their own.
 
+mod dense_memory_media;
 mod media_bounds;
 mod network;
 mod raw_file_media;
 
+pub use dense_memory_media::DenseMemoryMedia;
+pub use dense_memory_media::DenseMemoryMediaError;
 pub use network::MediaDiagnostics;
 pub use network::NetworkCacheDefaults;
 pub use network::NetworkMedia;

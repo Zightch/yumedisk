@@ -1,12 +1,10 @@
 use crate::backend::disk_service;
 use crate::state::disk_runtime::DiskMediaConfig;
 use crate::state::disk_runtime::DiskRuntimeStatus;
-use crate::state::disk_runtime::FileMediaKind;
 use crate::state::disk_runtime::MemoryMediaKind;
 
 use super::dto::CreateFileFormatDto;
 use super::dto::DiskStatusDto;
-use super::dto::FileMediaKindDto;
 use super::dto::HomeDiskListItemDto;
 use super::dto::HomeDiskMediaDto;
 use super::dto::ManagedDiskSnapshotDto;
@@ -40,13 +38,9 @@ fn map_home_disk_media_dto(media: DiskMediaConfig) -> HomeDiskMediaDto {
             capacity_bytes,
         },
         DiskMediaConfig::File {
-            file_kind,
             file_path,
             capacity_bytes,
         } => HomeDiskMediaDto::File {
-            file_kind: match file_kind {
-                FileMediaKind::RawFile => FileMediaKindDto::RawFile,
-            },
             file_path,
             capacity_bytes,
         },
