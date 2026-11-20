@@ -47,6 +47,10 @@
 - 最终构建上的正常退出带盘（stdin EOF）同样失败：`WaitForExit(20000)` 返回 False，
   但 `Get-Disk` 已无 YumeDisk、关闭消息的 target 移除生效。卡点在关闭后半段，
   不在关闭消息本身。
+- `rm target=0` 独立复现：BackendRust 只打印 `[remove] before AkRemoveDisk`；
+  KMDF 在 `ControlProxyMessage` 前后的 stage 30/31 都存在。说明 miniport 的
+  RemoveDisk 已完成、KMDF 转发已返回，卡点在 `AkDiskRemove` 之后的
+  `AkDiskStopWorkers`：某个 AppKernel worker 仍阻塞在内核调用上。
 
 ## 3. 工作内容（按顺序）
 
