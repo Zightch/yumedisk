@@ -52,6 +52,8 @@ typedef struct _CTRL_FILE_CONTEXT {
     volatile LONG InFlightRequestCount;
     KEVENT PendingSlotZeroEvent;
     volatile LONG PendingSlotCount;
+    /* owner 完成关闭后置位；后到的关闭入口在这里等，受同一关闭预算约束。 */
+    KEVENT CloseDoneEvent;
     volatile LONG State;
     PCTRL_TRANSPORT_RUNTIME TransportRuntime;
     PCTRL_ASYNC_SLOT_REQUEST PendingEventSlots[YUMEDISK_MAX_TARGETS];

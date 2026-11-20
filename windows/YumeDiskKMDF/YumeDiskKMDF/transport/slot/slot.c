@@ -92,6 +92,25 @@ ControlCompleteDirectSlot(
     if (ownerState == 1) {
         (VOID)ControlCompleteAsyncSlotRequest(asyncRequest, Status);
         ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
+        return;
+    }
+
+    /* 会话正在关闭时，提交者线程可能已经被终止，不能再把完成留给它。
+       用 3 抢占 CompletionState，提交路径看到 3 就不会重复完成。 */
+    if ((ownerState == 0 || ownerState == 2) &&
+        context != NULL &&
+        (CTRL_SESSION_STATE)InterlockedCompareExchange(&context->State, 0, 0) ==
+            CtrlSessionStateClosing) {
+        LONG claimed;
+
+        claimed = InterlockedCompareExchange(
+            &asyncRequest->CompletionState,
+            3,
+            ownerState);
+        if (claimed == ownerState) {
+            (VOID)ControlCompleteAsyncSlotRequest(asyncRequest, Status);
+            ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
+        }
     }
 }
 
@@ -138,6 +157,10 @@ ControlSubmitSlotMessage(
         token);
 
     ownerState = InterlockedCompareExchange(&AsyncRequest->CompletionState, 1, 0);
+    if (ownerState == 3) {
+        /* 强制收尾已经接管这个请求。 */
+        return STATUS_SUCCESS;
+    }
     if (ownerState == 2) {
         (VOID)ControlCompleteAsyncSlotRequest(AsyncRequest, AsyncRequest->CompletionStatus);
         ControlTransportRuntimeReleaseSlotRequest(AsyncRequest);
@@ -148,10 +171,39 @@ ControlSubmitSlotMessage(
         return STATUS_PENDING;
     }
 
+    ownerState = InterlockedExchange(&AsyncRequest->CompletionState, 3);
+    if (ownerState == 3) {
+        return STATUS_SUCCESS;
+    }
     (VOID)InterlockedExchange64(&AsyncRequest->ActiveToken, 0);
     (VOID)ControlCompleteAsyncSlotRequest(AsyncRequest, status);
     ControlTransportRuntimeReleaseSlotRequest(AsyncRequest);
     return STATUS_SUCCESS;
+}
+
+/* 关闭预算用完后，由 abandoned 路径调用：清 token、完成 WDFREQUEST、
+   扣会话计数。不把对象还回池，避免 miniport 的迟到回调碰到复用后的对象。 */
+VOID
+ControlForceCompleteAsyncSlotRequest(
+    _Inout_opt_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
+)
+{
+    LONG previous;
+
+    if (SlotRequest == NULL) {
+        return;
+    }
+
+    (VOID)InterlockedExchange64(&SlotRequest->ActiveToken, 0);
+    previous = InterlockedExchange(&SlotRequest->CompletionState, 3);
+    if (previous == 3) {
+        return;
+    }
+
+    if (SlotRequest->Request != NULL) {
+        (VOID)ControlCompleteAsyncSlotRequest(SlotRequest, STATUS_CANCELLED);
+        SlotRequest->Request = NULL;
+    }
 }
 
 static

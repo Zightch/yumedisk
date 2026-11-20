@@ -5,6 +5,10 @@
 #include "..\transport\transport.h"
 
 #define CTRL_SESSION_WATCHDOG_TIMEOUT_MS 10000u
+/* 一次关闭的总预算：正常、看门狗、强杀三个入口共用，不做逐段重算。 */
+#define CTRL_SESSION_CLOSE_BUDGET_MS 5000u
+#define CTRL_SESSION_CLOSE_NORMAL 0u
+#define CTRL_SESSION_CLOSE_WATCHDOG 1u
 #define CTRL_SESSION_LOCKED_STATUS STATUS_FILE_LOCK_CONFLICT
 #define CTRL_SESSION_CLOSING_STATUS STATUS_DELETE_PENDING
 
@@ -61,6 +65,7 @@ ControlSessionCreateResources(
         FileContext->InFlightRequestCount = 0;
         KeInitializeEvent(&FileContext->PendingSlotZeroEvent, NotificationEvent, TRUE);
         FileContext->PendingSlotCount = 0;
+        KeInitializeEvent(&FileContext->CloseDoneEvent, NotificationEvent, FALSE);
         RtlZeroMemory(FileContext->PendingEventSlots, sizeof(FileContext->PendingEventSlots));
         InterlockedExchange(&FileContext->State, CtrlSessionStateInvalid);
         FileContext->TransportRuntime = NULL;
@@ -151,33 +156,90 @@ ControlSessionReferencePendingSlot(
 }
 
 static
-VOID
+LONGLONG
+ControlSessionNow(
+    VOID
+)
+{
+    LARGE_INTEGER tick;
+
+    KeQuerySystemTimePrecise(&tick);
+    return tick.QuadPart;
+}
+
+static
+LONGLONG
+ControlSessionRemainingMs(
+    _In_ LONGLONG Deadline
+)
+{
+    LONGLONG remaining;
+
+    remaining = Deadline - ControlSessionNow();
+    if (remaining <= 0) {
+        return 0;
+    }
+    return remaining / 10000;
+}
+
+/* 等到计数归零或关闭预算用完。超时返回 FALSE，调用方走强制收尾。 */
+static
+BOOLEAN
 ControlSessionDrainCounter(
     _Inout_ volatile LONG* Counter,
-    _Inout_ PKEVENT ZeroEvent
+    _Inout_ PKEVENT ZeroEvent,
+    _In_ LONGLONG Deadline
 )
 {
     while (InterlockedCompareExchange((volatile LONG*)Counter, 0, 0) != 0) {
-        KeWaitForSingleObject(ZeroEvent, Executive, KernelMode, FALSE, NULL);
+        LARGE_INTEGER timeout;
+        LONGLONG remainingMs;
+        NTSTATUS waitStatus;
+
+        remainingMs = ControlSessionRemainingMs(Deadline);
+        if (remainingMs == 0) {
+            return FALSE;
+        }
+        timeout.QuadPart = -(remainingMs * 10000);
+        waitStatus = KeWaitForSingleObject(
+            ZeroEvent,
+            Executive,
+            KernelMode,
+            FALSE,
+            &timeout);
+        if (waitStatus == STATUS_TIMEOUT &&
+            InterlockedCompareExchange((volatile LONG*)Counter, 0, 0) != 0) {
+            return FALSE;
+        }
     }
+
+    return TRUE;
 }
 
 static
-VOID
+BOOLEAN
 ControlSessionDrainInFlightIo(
-    _Inout_ PCTRL_FILE_CONTEXT FileContext
+    _Inout_ PCTRL_FILE_CONTEXT FileContext,
+    _In_ LONGLONG Deadline
 )
 {
-    ControlSessionDrainCounter(&FileContext->InFlightRequestCount, &FileContext->InFlightZeroEvent);
+    return ControlSessionDrainCounter(
+        &FileContext->InFlightRequestCount,
+        &FileContext->InFlightZeroEvent,
+        Deadline);
 }
 
 static
-VOID
+BOOLEAN
 ControlSessionDrainPendingSlots(
-    _Inout_ PCTRL_FILE_CONTEXT FileContext
+    _Inout_ PCTRL_FILE_CONTEXT FileContext,
+    _In_ LONGLONG Deadline
 )
 {
-    ControlSessionDrainCounter(&FileContext->PendingSlotCount, &FileContext->PendingSlotZeroEvent);
+    return ControlSessionDrainCounter(
+        &FileContext->PendingSlotCount,
+        &FileContext->PendingSlotZeroEvent,
+        Deadline);
 }
 
 static
@@ -193,6 +255,97 @@ ControlSessionReleaseDeviceOpen(
         Context->OpenFileObject = NULL;
     }
     WdfSpinLockRelease(Context->OpenLock);
+}
+
+/* 关闭的实际执行者。只有赢得选举的调用者进来；正常退出、看门狗、强杀
+   都使用这一条路径，正常路径只是计数直接归零、不进入强制分支。 */
+static
+VOID
+ControlSessionCloseOwner(
+    _Inout_ PCTRL_FILE_CONTEXT FileContext,
+    _In_ ULONG Source
+)
+{
+    LONGLONG deadline;
+    BOOLEAN drained;
+
+    deadline = ControlSessionNow() + ((LONGLONG)CTRL_SESSION_CLOSE_BUDGET_MS * 10000ll);
+    drained = TRUE;
+
+    ControlTransportRuntimeBeginClose(FileContext);
+    ControlSendSessionCleanup(FileContext);
+
+    if (!ControlSessionDrainInFlightIo(FileContext, deadline)) {
+        drained = FALSE;
+    }
+    if (!ControlSessionDrainPendingSlots(FileContext, deadline)) {
+        drained = FALSE;
+    }
+
+    if (drained) {
+        ControlTransportRuntimeStop(FileContext);
+    } else {
+        /* 预算用完：完成活动表里的 slot，runtime 标记 abandoned。
+           池对象不释放，由文件对象结束回收；这里只保证进程能继续退出。 */
+        DbgPrintEx(
+            DPFLTR_IHVDRIVER_ID,
+            DPFLTR_ERROR_LEVEL,
+            "YumeDiskKMDF: session close %lu timed out, inFlight=%ld pendingSlot=%ld\n",
+            Source,
+            InterlockedCompareExchange(&FileContext->InFlightRequestCount, 0, 0),
+            InterlockedCompareExchange(&FileContext->PendingSlotCount, 0, 0));
+        ControlTransportRuntimeAbandon(FileContext);
+        /* miniport 可能已经不响应：不再发 detach，直接丢端点后关句柄。 */
+        FileContext->ControlSubmitRoutine = 0ull;
+        FileContext->ControlMiniportContext = 0ull;
+    }
+
+    ControlCloseMiniportHandle(FileContext);
+    FileContext->SessionId = 0;
+    FileContext->LastHeartbeatTick = 0;
+}
+
+/* 关闭入口。Active → Closing 的 CAS 决定唯一的 owner；后到的入口在
+   CloseDoneEvent 上等待，超时后直接返回，不再复制一套关闭流程。 */
+VOID
+ControlSessionClose(
+    _Inout_ PCTRL_FILE_CONTEXT FileContext,
+    _In_ ULONG Source
+)
+{
+    LONG previous;
+    LARGE_INTEGER timeout;
+
+    if (FileContext == NULL) {
+        return;
+    }
+
+    previous = InterlockedCompareExchange(
+        &FileContext->State,
+        CtrlSessionStateClosing,
+        CtrlSessionStateActive);
+    if (previous == CtrlSessionStateClosing) {
+        timeout.QuadPart = -((LONGLONG)CTRL_SESSION_CLOSE_BUDGET_MS * 10000ll);
+        (VOID)KeWaitForSingleObject(
+            &FileContext->CloseDoneEvent,
+            Executive,
+            KernelMode,
+            FALSE,
+            &timeout);
+        return;
+    }
+    if (previous == CtrlSessionStateClosed) {
+        return;
+    }
+    if (previous != CtrlSessionStateActive) {
+        /* Session never became active, or a legacy Locked state: take the
+           close ownership directly. */
+        InterlockedExchange(&FileContext->State, CtrlSessionStateClosing);
+    }
+
+    ControlSessionCloseOwner(FileContext, Source);
+    InterlockedExchange(&FileContext->State, CtrlSessionStateClosed);
+    KeSetEvent(&FileContext->CloseDoneEvent, IO_NO_INCREMENT, FALSE);
 }
 
 VOID
@@ -226,15 +379,9 @@ ControlEvtSessionWatchdogTimer(
         return;
     }
 
-    InterlockedExchange(&fileContext->State, CtrlSessionStateLocked);
     WdfWaitLockRelease(fileContext->SessionLock);
 
-    ControlTransportRuntimeBeginClose(fileContext);
-    ControlSendSessionCleanup(fileContext);
-    ControlSessionDrainInFlightIo(fileContext);
-    ControlTransportRuntimeStop(fileContext);
-    ControlSessionDrainPendingSlots(fileContext);
-    ControlCloseMiniportHandle(fileContext);
+    ControlSessionClose(fileContext, CTRL_SESSION_CLOSE_WATCHDOG);
 
     WdfTimerStop(Timer, FALSE);
 }
@@ -370,28 +517,13 @@ ControlSessionCleanup(
         ControlGetContext(WdfFileObjectGetDevice(FileObject)));
 
     if (fileContext->WatchdogTimer != NULL) {
-        WdfTimerStop(fileContext->WatchdogTimer, TRUE);
+        /* 不等待正在运行的回调：它可能正持有同一把关闭权。清理参与下面的
+           选举，等的是 CloseDoneEvent 而不是定时器本身。 */
+        WdfTimerStop(fileContext->WatchdogTimer, FALSE);
     }
 
     if (fileContext->SessionLock != NULL) {
-        WdfWaitLockAcquire(fileContext->SessionLock, NULL);
-        if (fileContext->State != CtrlSessionStateClosed) {
-            InterlockedExchange(&fileContext->State, CtrlSessionStateClosing);
-        }
-        WdfWaitLockRelease(fileContext->SessionLock);
-
-        ControlTransportRuntimeBeginClose(fileContext);
-        ControlSendSessionCleanup(fileContext);
-        ControlSessionDrainInFlightIo(fileContext);
-        ControlTransportRuntimeStop(fileContext);
-        ControlSessionDrainPendingSlots(fileContext);
-
-        WdfWaitLockAcquire(fileContext->SessionLock, NULL);
-        ControlCloseMiniportHandle(fileContext);
-        fileContext->SessionId = 0;
-        fileContext->LastHeartbeatTick = 0;
-        InterlockedExchange(&fileContext->State, CtrlSessionStateClosed);
-        WdfWaitLockRelease(fileContext->SessionLock);
+        ControlSessionClose(fileContext, CTRL_SESSION_CLOSE_NORMAL);
     }
 
     ControlSessionReleaseDeviceOpen(Context, FileObject);

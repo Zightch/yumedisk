@@ -50,6 +50,20 @@ ControlTransportRuntimeStop(
     _Inout_ PCTRL_FILE_CONTEXT Context
 );
 
+/* 关闭预算用完后使用：完成活动表里的 slot，runtime 指针置空但不释放
+   内存。miniport 可能还持有 owner 指针，这里只保证进程能继续退出。 */
+VOID
+ControlTransportRuntimeAbandon(
+    _Inout_ PCTRL_FILE_CONTEXT Context
+);
+
+/* 完成一个仍在活动表里的 slot：清 token、完成 WDFREQUEST、扣会话计数。
+   由 abandoned 路径调用，之后对象不再还回池。 */
+VOID
+ControlForceCompleteAsyncSlotRequest(
+    _Inout_opt_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
+);
+
 NTSTATUS
 ControlTransportRuntimeAcquireSlotRequest(
     _Inout_ PCTRL_FILE_CONTEXT Context,

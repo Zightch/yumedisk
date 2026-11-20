@@ -188,6 +188,9 @@ typedef struct _DEVICE_CONTEXT {
        YUMEDISK_CONTROL_ENDPOINT. Guarded by ControlEndpointLock. */
     KSPIN_LOCK ControlEndpointLock;
     UINT64 ControlCompletionRoutine;
+    /* 会话关闭已经开始：新的直接端点提交一律拒绝，已有的 owner 由
+       RemoveAllDisks(close) 完成。和 ControlCompletionRoutine 同锁保护。 */
+    volatile LONG ControlEndpointClosing;
     ULONG MaxTargets;
     /* flush worker */
     KSPIN_LOCK FlushLock;

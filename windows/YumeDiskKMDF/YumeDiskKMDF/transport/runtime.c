@@ -1,5 +1,6 @@
 #include "runtime.h"
 
+#include "slot/slot.h"
 #include "..\core\memory.h"
 
 #define CTRL_TRANSPORT_SLOT_POOL_HARD_LIMIT 1024
@@ -46,8 +47,10 @@ struct _CTRL_TRANSPORT_RUNTIME {
     PCTRL_FILE_CONTEXT SessionContext;
     WDFSPINLOCK FreeListLock;
     WDFSPINLOCK SyncFreeListLock;
+    WDFSPINLOCK ActiveListLock;
     LIST_ENTRY FreeList;
     LIST_ENTRY SyncFreeList;
+    LIST_ENTRY ActiveList;
     KEVENT ActiveZeroEvent;
     volatile LONG State;
     volatile LONG ActiveCount;
@@ -347,6 +350,11 @@ ControlTransportRuntimeDeleteLocks(
         Runtime->SyncFreeListLock = NULL;
     }
 
+    if (Runtime->ActiveListLock != NULL) {
+        WdfObjectDelete(Runtime->ActiveListLock);
+        Runtime->ActiveListLock = NULL;
+    }
+
     if (Runtime->FreeListLock != NULL) {
         WdfObjectDelete(Runtime->FreeListLock);
         Runtime->FreeListLock = NULL;
@@ -393,6 +401,7 @@ ControlTransportRuntimeStart(
     runtime->ActiveCount = 0;
     InitializeListHead(&runtime->FreeList);
     InitializeListHead(&runtime->SyncFreeList);
+    InitializeListHead(&runtime->ActiveList);
     KeInitializeEvent(&runtime->ActiveZeroEvent, NotificationEvent, TRUE);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
@@ -406,6 +415,15 @@ ControlTransportRuntimeStart(
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = FileObject;
     status = WdfSpinLockCreate(&attributes, &runtime->SyncFreeListLock);
+    if (!NT_SUCCESS(status)) {
+        ControlTransportRuntimeDeleteLocks(runtime);
+        ControlFree(runtime);
+        return status;
+    }
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = FileObject;
+    status = WdfSpinLockCreate(&attributes, &runtime->ActiveListLock);
     if (!NT_SUCCESS(status)) {
         ControlTransportRuntimeDeleteLocks(runtime);
         ControlFree(runtime);
@@ -465,6 +483,48 @@ ControlTransportRuntimeStop(
     ControlTransportRuntimeFreeSyncCommandPool(runtime);
     ControlTransportRuntimeDeleteLocks(runtime);
     ControlFree(runtime);
+}
+
+/* 关闭预算用完后使用：完成活动表里的 slot，然后把 runtime 指针置空。
+   不释放池、锁和 runtime 本身：miniport 可能仍持有 owner 指针，这些内存
+   由文件对象结束或驱动卸载回收。 */
+VOID
+ControlTransportRuntimeAbandon(
+    _Inout_ PCTRL_FILE_CONTEXT Context
+)
+{
+    PCTRL_TRANSPORT_RUNTIME runtime;
+    LIST_ENTRY local;
+    PLIST_ENTRY entry;
+
+    if (Context == NULL) {
+        return;
+    }
+
+    runtime = (PCTRL_TRANSPORT_RUNTIME)InterlockedExchangePointer(
+        (PVOID volatile*)&Context->TransportRuntime,
+        NULL);
+    if (runtime == NULL) {
+        return;
+    }
+
+    InterlockedExchange(&runtime->State, CtrlTransportRuntimeStopped);
+
+    InitializeListHead(&local);
+    WdfSpinLockAcquire(runtime->ActiveListLock);
+    while (!IsListEmpty(&runtime->ActiveList)) {
+        entry = RemoveHeadList(&runtime->ActiveList);
+        InsertTailList(&local, entry);
+    }
+    WdfSpinLockRelease(runtime->ActiveListLock);
+
+    while (!IsListEmpty(&local)) {
+        PCTRL_ASYNC_SLOT_REQUEST slotRequest;
+
+        entry = RemoveHeadList(&local);
+        slotRequest = CONTAINING_RECORD(entry, CTRL_ASYNC_SLOT_REQUEST, PoolLink);
+        ControlForceCompleteAsyncSlotRequest(slotRequest);
+    }
 }
 
 NTSTATUS
@@ -541,6 +601,9 @@ ControlTransportRuntimeAcquireSlotRequest(
 
     ControlTransportRuntimeResetSlotRequest(slotRequest);
     slotRequest->SessionContext = Context;
+    WdfSpinLockAcquire(runtime->ActiveListLock);
+    InsertTailList(&runtime->ActiveList, &slotRequest->PoolLink);
+    WdfSpinLockRelease(runtime->ActiveListLock);
     *SlotRequest = slotRequest;
     return STATUS_SUCCESS;
 }
@@ -564,6 +627,10 @@ ControlTransportRuntimeReleaseSlotRequest(
 
     ControlTransportRuntimeClearPendingEventSlot(SlotRequest);
     ControlTransportRuntimeResetSlotRequest(SlotRequest);
+
+    WdfSpinLockAcquire(runtime->ActiveListLock);
+    RemoveEntryList(&SlotRequest->PoolLink);
+    WdfSpinLockRelease(runtime->ActiveListLock);
 
     WdfSpinLockAcquire(runtime->FreeListLock);
     InsertTailList(&runtime->FreeList, &SlotRequest->PoolLink);

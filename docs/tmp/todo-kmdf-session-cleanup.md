@@ -1,6 +1,6 @@
-# KMDF 会话关闭与客户端终止
+# KMDF 会话关闭与客户端终止（收尾）
 
-状态：待实现。
+状态：主体已实现，剩余关闭消息有界化与复位验证。
 
 执行同时遵循：
 
@@ -11,213 +11,127 @@
 
 ## 1. 目标要求
 
-1. **单一关闭路线**：正常退出、看门狗超时、进程被强杀三种情况走同一个关闭函数。
-   正常退出是这条路线上的快路径，不做任何额外等待或清理。
-2. **正常退出不变慢**：健康 miniport 上 `exit` 仍然是毫秒级：关闭消息完成所有
-   slot，两个计数直接归零，不进入强制路径。
-3. **强杀可回收**：进程被终止后，KMDF 完成自己持有的请求、关闭 miniport 句柄，
-   文件对象能够关闭，系统能回收进程；不需要重启设备或 VM。
-4. **看门狗覆盖终止**：心跳超时和句柄关闭都触发同一关闭路线；看门狗不再在 drain
-   之前被停掉，也不在定时器回调里无限等待。
-5. **关闭有界**：整个关闭过程共享一个预算（建议 5 s）。超时后记录诊断、完成剩余
-   请求、标记 runtime 为 abandoned，不再等待。
-6. **无迟到回调风险**：关闭返回后 miniport 不再回调该会话的 owner；不能出现
-   KMDF 池对象释放后又被 miniport 调用。
-7. **不改协议**：不新增控制命令、不改 `YUMEDISK_MESSAGE`、不改 STOP 握手。
-8. **保留现有行为**：挂载、弹出、5 s 排水、ack 丢失处理都不变。
+1. **关闭消息有界**：`RemoveAllDisks(close)` 的同步 IOCTL 不能无限等待；预算到期后
+   放弃等待并继续关闭。
+2. **复位后干净**：正常退出或强杀后，控制设备能立即接受新会话，不留下 target 或
+   devnode；新进程能直接建盘。
+3. **正常退出不变慢**：带盘的正常退出同样在毫秒级完成关闭，不因本轮改动多等。
+4. **强杀可回收**：进程在关闭预算内被系统回收，不需要重启设备或 VM。
+5. **看门狗同路线**：心跳超时调用同一个关闭函数，不在定时器回调里无限等待。
+6. **不改协议、不改 STOP 握手**：只动会话关闭路径。
 
 ## 2. 当前现状
 
-- 进程终止关闭控制设备句柄后，`ControlEvtFileCleanup` → `ControlSessionCleanup`
-  （`session.c:360`）依次执行：停看门狗、`RemoveAllDisks(close)`、
-  `ControlSessionDrainInFlightIo`、`ControlTransportRuntimeStop`、
-  `ControlSessionDrainPendingSlots`、关 miniport 句柄。
-- `ControlSessionDrainCounter`（`session.c:155`）无超时等计数归零；
-  `ControlSendMiniportBuffer` 的 `ZwWaitForSingleObject` 也无超时。
-- 看门狗 10 s（`session.c:7`），只在文件对象还开着时运行；文件清理第一步
-  `WdfTimerStop(..., TRUE)` 把它停掉，所以强杀路径用不上看门狗。
-- 看门狗自己的收尾复制了同一套无界 drain，卡住时会把定时器线程一起占住。
-- miniport 的 `RemoveAllDisks(close)` 先完成 pending、再清
-  `ControlCompletionRoutine`（`control.c:255`）；应用并发提交的 slot 可能落在
-  清扫之后、清空之前，成为永远不会完成的 owner。
-- 直接端点的完成回调使用提交时保存的 owner 回调（`slot.c:120`），所以清空全局
-  回调字段不能撤销已提交 owner 的回调。
-- KMDF 的 slot 池只有 FreeList，没有活动请求表；无法在超时后遍历并完成所有
-  在途请求。
-- 观察到的症状：强杀后进程卡在终止态，互斥量、exe 和设备句柄不释放，只有重启
-  KMDF 设备（设备不处于待重启配置时）或重启 VM 能清掉。
+已实现并在分支 `fix/session-close` 上：
+
+- miniport 关闭契约：`ControlEndpointClosing` 拒绝新提交；
+  `RemoveAllDisks(close)` 先置关闭、清端点，再完成所有 owner，最后复位 session。
+- KMDF 统一关闭：`ControlSessionClose` 用 `State` CAS 选举一个 owner，正常退出、
+  看门狗、强杀共用；5 s 共享预算；活动 slot 表；超时后强制完成并 abandon。
+- 直接端点回调在 `Closing` 时接管完成，避免提交者线程已死、`CompletionState`
+  停在 0/2 永远不释放。
+- 看门狗改为调用统一关闭；文件清理不再在 drain 前 `WdfTimerStop(TRUE)`。
+
+实测结果：
+
+- 无盘强杀：0.6 s 消失，互斥量释放。
+- 带盘强杀：正式构建约 9.4 s，与“跳过关闭消息”的 9.97 s 基线一致；30 s 预算
+  且跳过关闭消息的强制路径在 41 s 回收进程，验证了 abandon 分支。
+- 带盘正常退出后出现过控制设备 busy（win32=170）和磁盘残留：根因是
+  `ControlSendSessionCleanup` 仍是无界同步 IOCTL，miniport 不返回时 file cleanup
+  卡住；进程对象可能已消失，但控制设备仍被占用。
 
 ## 3. 工作内容（按顺序）
 
-1. **miniport 关闭契约**：`ControlEndpointLock` 下增加 `Closing` 状态；拒绝新
-   slot 提交；`RemoveAllDisks(close)` 在锁内置位并取走回调，然后完成所有 owner，
-   最后清空端点、复位 session。关闭返回后不再有任何 owner 回调。
-2. **KMDF 统一关闭函数**：新增 `ControlSessionClose(Context, Source)`，包含关闭
-   选举、共享 deadline、关闭消息、两个 drain、关句柄、置 Closed、发
-   `CloseDoneEvent`。`ControlSessionCleanup` 和看门狗都调用它。
-3. **活动请求表**：`CTRL_TRANSPORT_RUNTIME` 增加活动 slot 请求链表；借出时插入，
-   归还时移除。超时路径遍历该表，强制完成并计数。
-4. **强制收尾**：deadline 到期后，完成活动请求、标记 runtime abandoned、不再把
-   对象还回池、不再释放池；关闭 miniport 句柄，记录诊断。正常路径不进入这里。
-5. **看门狗接入**：超时后走统一关闭函数；不再在关闭前复制一套 drain；定时器
-   回调只负责触发，不做无界等待。
-6. **正常退出验证**：确认统一路线在健康路径上仍复用原有步骤，测量 `exit` 耗时
-   没有明显变化。
-7. **文档**：`io-lifecycle.md` 的会话销毁一节补充单一关闭路线与超时语义；
-   progress 记录强杀、看门狗和正常退出的验证结果。
+1. **关闭消息有界**：为 `ControlSessionCleanup` 使用的同步 miniport 命令增加超时；
+   超时按 `STATUS_TIMEOUT` 返回，关闭 owner 直接进入 abandon 分支。
+2. **超时安全释放**：`IO_STATUS_BLOCK`、输入缓冲和 event 改为堆分配，完成或超时后
+   由完成路径释放；不能在超时返回后让 I/O manager 写回栈。
+3. **复位验证**：正常退出带盘、强杀带盘后，设备立即 open，`Get-Disk` 无残留，
+   新 CLI 建盘成功；如果 miniport 侧需要 reconfigure 才能恢复，记录触发条件。
+4. **看门狗实测**：挂起应用超过 10 s，会话被关闭，新会话可打开。
+5. **文档与归档**：更新 `io-lifecycle.md` 会话销毁一节；progress 记录本轮实测。
 
 ## 4. 实现细节
 
-### 关闭选举
-
-- `CTRL_FILE_CONTEXT.State` 是唯一选举点：
-  - `Active → Closing` 用 `InterlockedCompareExchange`，成功者是 owner；
-  - 失败时如果已经是 `Closing`，等待 `CloseDoneEvent`（受同一 deadline 约束）；
-  - `Closed` 直接返回。
-- `Source` 只用于诊断，不改变流程：`NormalClose`、`Watchdog`、`ForceClose`。
-- owner 负责到底：关闭消息、两个 drain、关句柄、置 Closed、发事件。
-- 非 owner 不重复发 `RemoveAllDisks`，也不停 runtime。
-
-### 共享预算
-
-- owner 进入时取一次 `deadline = now + 5 s`。
-- `ControlSendMiniportBuffer` 的关闭消息仍是无超时等待；它由 miniport 契约保证
-  返回。若 miniport 已失效，由外层超时后的强制路径兜底，但本轮的同步 IOCTL
-  超时改造不展开（见“不做”）。
-- `ControlSessionDrainInFlightIo`、`ControlTransportRuntimeStop`、
-  `ControlSessionDrainPendingSlots` 都只等 deadline 的剩余时间。
-- 超时后不再尝试第二轮 drain，直接强制收尾。
-
-### miniport 关闭契约
-
-- `ControlEndpointLock` 保护一个新字段 `ControlEndpointClosing`。
-- `DiskSubmitControlCommand`：锁内看到 Closing 返回 `STATUS_DELETE_PENDING`；
-  否则和现在一样快照 owner 的回调/上下文/token。
-- `DiskHandleRemoveAllDisks(close)`：
-  1. 锁内置 `ControlEndpointClosing = 1`，把 `ControlCompletionRoutine` 取到本地，
-     清空全局字段；
-  2. 解锁后 `DiskDeactivateTarget` + `DiskCompleteAllPending`，所有 owner 用本地
-     保存的回调完成；
-  3. 复位 `CurrentSessionId` 和 `NextEventId`。
-- 关闭返回后的不变量：
-  - 没有 owner 还持有该会话的回调；
-  - 新的直接提交一律失败；
-  - `PendingSlotCount` 必然能归零。
-- 删除 `DiskHandleAttachControl` 里“死掉客户端的 slot 状态无所谓”的假设，改为
-  由关闭契约负责。
-
-### KMDF 活动请求表
-
-- `CTRL_TRANSPORT_RUNTIME` 增加 `ActiveList` + `ActiveListLock`；
-- `ControlTransportRuntimeAcquireSlotRequest` 成功后插入；
-- `ControlTransportRuntimeReleaseSlotRequest` 从表中移除后再回 FreeList；
-- 强制收尾遍历 `ActiveList`：
-  - 对仍有 `WDFREQUEST` 的对象调用 `WdfRequestCompleteWithInformation(..., STATUS_CANCELLED, 0)`；
-  - 扣减 `PendingSlotCount` / `InFlightRequestCount`；
-  - 标记对象 abandoned，不回池、不释放池。
-- 池对象和 runtime 的生命周期仍挂在 `WDFFILEOBJECT` 上；abandoned 路径只泄漏
-  有界内存，不做二次释放。
-
-### 看门狗
-
-- `ControlEvtSessionWatchdogTimer` 超时后只做：
-  1. 检查 `MiniportHandle`、`SessionId`、`State`；
-  2. 调用 `ControlSessionClose(Context, Watchdog)`；
-  3. `WdfTimerStop(FALSE)`。
-- `ControlSessionClose` 内部有界，所以定时器线程不会被永久占用。
-- `ControlSessionCleanup` 不再先 `WdfTimerStop(TRUE)` 再 drain；它参与同一选举。
-- 心跳阈值仍是 10 s，关闭预算 5 s 独立计算；看门狗路径的最坏耗时是 15 s 量级，
-  正常退出路径只有关闭本身。
-
-### 不做
-
-- 不给所有 WDFREQUEST 加 `WdfRequestMarkCancelable`：本轮用 miniport 关闭契约
-  覆盖常驻 slot，改动面最小。
-- 不改同步 miniport IOCTL 的超时：`IO_STATUS_BLOCK` 和输出缓冲需要改成堆分配并
-  活到 IRP 完成，单独一轮处理。
-- 不改 STOP 握手、排水位和 ack 语义。
+- 关闭消息走新的有界发送函数，不复用当前无界的 `ControlSendMiniportBuffer`：
+  - 堆上下文包含 `IO_STATUS_BLOCK`、`SRB_IO_CONTROL + message` 缓冲和 event；
+  - `ZwDeviceIoControlFile` 返回 `STATUS_PENDING` 时等 event，带剩余预算；
+  - 超时后把上下文标记 abandoned；如果 IRP 之后再完成，完成路径负责释放；
+  - 超时返回时不 `ZwClose` 仍可能被 I/O manager 使用的 event；event 引用由 I/O
+    manager 自己保留。
+- `ControlSessionCloseOwner`：
+  1. 关闭消息返回成功 → 原有 drain；
+  2. 返回 `STATUS_TIMEOUT` → 直接把 `drained` 置 FALSE，跳过 drain；
+  3. abandon：完成活动 slot、跳过 detach、关 miniport 句柄。
+- 预算只有一个：关闭消息和两段 drain 共用进入时计算的 5 s deadline。
+- miniport 侧不改：它已保证收到命令后完成 owner；本轮只处理命令本身不返回。
+- 已实现的主体不在本文件重复；细节见 `fix/session-close` 的提交和
+  `docs/progress/2026-11-20.md`。
 
 ## 5. 测试工作
 
-- 正常退出：CLI 挂载 1 个盘后执行 `exit`，进程在 1 s 内消失；互斥量和 exe 句柄
-  释放；下一次启动立即成功；关闭耗时与改动前同一量级。
-- 强杀带盘进程：保持 event slot 挂起时强杀，进程在数秒内完全退出；不需要重启
-  设备或 VM；新进程能立即打开会话。
-- 强杀时有未完成写：写按失败完成，进程退出，盘不残留。
-- 看门狗：挂起应用超过 10 s，会话被关闭；应用后续调用失败；新会话可打开。
-- 强制路径：用临时阻塞点卡住 `RemoveAllDisks` 或 drain，确认 deadline 到期后
-  能完成剩余请求、记录诊断、进程仍可退出；没有重复完成或 bugcheck。
-- 回归：系统弹出干净路径（接管 0 条）、5 s 排水超时、ack 丢失处理。
-- 构建：SCSI/KMDF Release 0 警告；Rust 测试不新增失败。
+- 正常退出带盘：进程 1 s 内消失；设备立即 open；无残留磁盘；新 CLI 建盘成功。
+- 强杀带盘：进程在预算内回收；设备立即 open；无残留磁盘。
+- 关闭消息阻塞：临时让 miniport 的 `RemoveAllDisks` 延迟 30 s，确认 KMDF 在 5 s
+  超时后完成收尾；进程可回收；设备处于 abandoned 状态；记录恢复方式。
+- 看门狗：挂起应用 10 s 以上，会话关闭，新会话可打开。
+- 回归：STOP 干净弹出、5 s 排水超时、ack 丢失。
+- 构建：SCSI/KMDF Release 0 警告。
 
 ## 6. 开发原则
 
 按 [`development-principles.md`](../development/development-principles.md) 的九条，
-逐条写本轮约束。
+逐条写本轮剩余工作的约束。
 
 ### 1. 极简核心原则
 
-- 只改关闭路径和端点提交契约；不新增控制命令、不改协议、不加线程。
-- 只有一个关闭函数，正常退出、看门狗、强杀共用；不按来源复制分支。
-- 不引入配置开关；5 s 预算是常量，先做通再评估是否可调。
+- 只改关闭消息的等待方式和超时后的收尾；不改协议、不加线程、不加配置项。
+- 超时预算沿用现有 5 s，不新增第二个超时常量。
+- 正常路径不增加额外系统调用或等待；有界发送只在超时分支产生行为差异。
 
 ### 2. 激进更新原则
 
-- 删除看门狗里复制的一套 drain，删除 `ControlSessionCleanup` 里的重复流程，
-  全部收敛到 `ControlSessionClose`。
-- 删除 drain 前的 `WdfTimerStop(TRUE)` 旧顺序，不保留开关。
-- 不保留“死掉客户端的 slot 状态无所谓”的旧假设。
+- 关闭消息从无界发送换成有界发送，不保留旧的无界关闭调用。
+- 删除“清理必须等 miniport 返回”的假设；超时后直接 abandon。
+- 不保留只在正常退出启用的信任分支。
 
 ### 3. 单一来源原则
 
-- 关闭选举只认 `State`；关闭权只属于一个 owner。
+- 关闭选举仍只认 `State`；预算只在进入时计算一次。
 - “不再接收新提交”只认 miniport 的 `ControlEndpointClosing`。
-- 活动请求表是强制收尾的唯一遍历来源；计数器只用于诊断和等待。
-- 正常路径和强制路径共用同一个关闭函数，不各自维护一套结束状态。
+- 超时后的请求完成只走现有 `ControlForceCompleteAsyncSlotRequest`。
 
 ### 4. 边界检查原则
 
-- 关闭选举只在进入时做一次；deadline 只计算一次。
-- miniport 在 `DiskSubmitControlCommand` 一个入口拒绝新提交。
-- 请求完成只走现有 `ControlCompleteAsyncSlotRequest`；强制收尾复用同一函数，
-  不新增第二套完成逻辑。
-- 迟到回调由 token 和 Closing 状态共同挡住，两者都只在一个地方判断。
+- 关闭消息的超时只在一个发送函数里处理；其他同步命令不受影响。
+- 超时返回后不再调用任何依赖 IRP 结果的代码。
+- IO_STATUS_BLOCK/缓冲的释放只在完成路径或超时路径二选一，避免双重释放。
 
 ### 5. 结构重构与层次依赖原则
 
-- 不新建目录或模块：关闭编排留在 `session/`，活动表留在 `transport/`，
-  端点契约留在 `control/`。
-- 允许把 `ControlSessionClose` 拆成选举、关闭消息、drain、收尾几个静态函数，
-  不引入中间层。
-- 调用关系保持 `control → session → transport`，不让 transport 反向依赖 session
-  的关闭策略。
+- 有界发送放在 `transport/miniport`，关闭编排留在 `session/`；不新建模块。
+- 不把 IRP 生命周期细节泄露给 session 层，session 只看到 `STATUS_TIMEOUT`。
 
 ### 6. 删除优先原则
 
-- 删除 `ControlSessionDrainCounter` 的无超时循环，改为带 deadline 的等待。
-- 删除看门狗回调里的重复关闭代码。
-- 删除 `ControlSessionCleanup` 中“先停看门狗再 drain”的旧顺序。
-- 删除已不再成立的注释和假设，不保留“旧路径仍然可用”的双轨。
+- 删除 `ControlSessionCleanup` 对无界发送的直接依赖。
+- 删除超时后仍然等待 drain 的旧逻辑。
+- 清理失效的注释和测试用例。
 
 ### 7. 测试覆盖原则
 
-- 覆盖四个窗口：正常退出的延迟、强杀带盘、强杀带未完成写、看门狗超时。
-- 额外覆盖强制路径：deadline 到期后的完成、诊断和进程回收。
-- 回归 STOP 弹出与 5 s 排水，确认改动没有碰到握手逻辑。
-- 清理失效的旧用例和旧注释，不留下验证历史行为的测试。
+- 覆盖正常退出、强杀、关闭消息阻塞、看门狗四个入口。
+- 覆盖超时后的设备复位和新会话打开，不只验证进程消失。
+- 回归 STOP 弹出和排水超时。
 
 ### 8. 文档跟随实现原则
 
-- `docs/protocols/driver-app/io-lifecycle.md` 的会话销毁一节改写为单一关闭路线，
-  写清正常、看门狗、强杀三种入口和 5 s 预算。
-- `docs/progress/` 当天文件记录三种入口的实测结果和耗时。
-- 本 TODO 完成后删除已完成条目，只保留未完成项。
+- `io-lifecycle.md` 的会话销毁写清三种入口、5 s 预算和超时语义。
+- progress 记录本轮实测耗时和残留现象，不写未验证的结论。
 
 ### 9. 语言风格原则
 
-- 沿用现有术语：session、slot、event slot、owner、in-flight、endpoint、drain。
-- 注释写执行者、动作、结果，例如“owner 发出关闭消息，miniport 完成所有 owner
-  后才清端点”。
-- 失败语义直接写“超时后完成剩余请求并标记 abandoned”；不用“收口”“护栏”
-  一类比喻词。
-- 一段只讲一件事，不写历史过程，不复述上一句。
+- 沿用 session、slot、owner、in-flight、endpoint、abandon 等术语。
+- 注释写执行者、动作、结果，例如“关闭消息超时后 owner 直接进入 abandon”。
+- 失败语义直接写“设备保持半关闭，需要 reconfigure”；不用比喻词。

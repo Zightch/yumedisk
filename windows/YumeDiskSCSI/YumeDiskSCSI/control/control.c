@@ -245,22 +245,22 @@ DiskHandleRemoveAllDisks(
 
     closeSession = ((Message->Header.Flags & YUMEDISK_SESSION_CLOSE_FLAG) != 0);
 
+    /* 关闭从拒绝新提交开始：先置 Closing 并清掉端点，再完成已有的 owner。
+       owner 在提交时已经保存了回调，所以清扫仍然能通知它们；新提交从这一刻
+       起一律失败，不会落在清扫之后。 */
+    if (closeSession) {
+        KeAcquireSpinLock(&Extension->ControlEndpointLock, &oldIrql);
+        InterlockedExchange(&Extension->ControlEndpointClosing, 1);
+        Extension->ControlCompletionRoutine = 0ull;
+        KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
+    }
+
     for (index = YUMEDISK_MIN_TARGET_ID; index <= YUMEDISK_MAX_USABLE_TARGET_ID; ++index) {
         (VOID)DiskDeactivateTarget(Extension, index);
     }
 
     DiskCompleteAllPending(DeviceExtension, STATUS_DEVICE_NOT_CONNECTED);
     DiskFreeQueuedState(DeviceExtension);
-
-    if (closeSession) {
-        /* The slot completion above has already reported every slot the direct
-           control endpoint was waiting on, so the endpoint can be released here
-           even if the session never sends its detach. It has to happen after
-           those completions, never before. */
-        KeAcquireSpinLock(&Extension->ControlEndpointLock, &oldIrql);
-        Extension->ControlCompletionRoutine = 0ull;
-        KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
-    }
 
     if (closeSession) {
         KeAcquireSpinLock(&Extension->SessionLock, &oldIrql);
@@ -323,6 +323,7 @@ DiskHandleAttachControl(
         status = STATUS_DEVICE_BUSY;
     } else {
         Extension->ControlCompletionRoutine = endpoint->CompletionRoutine;
+        InterlockedExchange(&Extension->ControlEndpointClosing, 0);
     }
     KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
     if (!NT_SUCCESS(status)) {
@@ -373,6 +374,7 @@ DiskHandleDetachControl(
 
     KeAcquireSpinLock(&Extension->ControlEndpointLock, &oldIrql);
     Extension->ControlCompletionRoutine = 0ull;
+    InterlockedExchange(&Extension->ControlEndpointClosing, 0);
     KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
 
     endpoint->MiniportContext = (UINT64)(ULONG_PTR)Extension;
@@ -419,7 +421,13 @@ DiskSubmitControlCommand(
     owner.CompletionContext = CompletionContext;
     owner.CompletionRoutine = extension->ControlCompletionRoutine;
     owner.Command = Message->Header.Command;
-    status = (owner.CompletionRoutine == 0ull) ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+    if (extension->ControlEndpointClosing != 0) {
+        status = STATUS_DELETE_PENDING;
+    } else if (owner.CompletionRoutine == 0ull) {
+        status = STATUS_DEVICE_NOT_READY;
+    } else {
+        status = STATUS_SUCCESS;
+    }
     KeReleaseSpinLock(&extension->ControlEndpointLock, oldIrql);
     if (!NT_SUCCESS(status)) {
         return status;
