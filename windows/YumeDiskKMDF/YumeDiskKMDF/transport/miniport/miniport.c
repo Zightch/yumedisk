@@ -34,6 +34,9 @@ static const GUID ControlStoragePortGuid = {
     0x2accfe60, 0xc130, 0x11d2, { 0xb0, 0x82, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
 };
 
+/* 非关闭路径的单次等待上限，与 SRB 自己的超时一致。 */
+#define CTRL_MINIPORT_SEND_TIMEOUT_MS ((ULONG)YUMEDISK_MINIPORT_TIMEOUT_SEC * 1000u)
+
 static
 NTSTATUS
 ControlSendPreparedMiniportBuffer(
@@ -44,6 +47,7 @@ ControlSendPreparedMiniportBuffer(
     _In_ ULONG BufferCapacity,
     _Inout_updates_bytes_(IoctlBufferSize) PUCHAR IoctlBuffer,
     _In_ ULONG IoctlBufferSize,
+    _In_ ULONG TimeoutMs,
     _Out_ ULONG* BytesReturned
 )
 {
@@ -88,7 +92,14 @@ ControlSendPreparedMiniportBuffer(
         IoctlBuffer,
         IoctlBufferSize);
     if (status == STATUS_PENDING) {
-        status = ZwWaitForSingleObject(EventHandle, FALSE, NULL);
+        LARGE_INTEGER timeout;
+
+        if (TimeoutMs == 0) {
+            timeout.QuadPart = 0;
+        } else {
+            timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000ll);
+        }
+        status = ZwWaitForSingleObject(EventHandle, FALSE, &timeout);
         if (NT_SUCCESS(status)) {
             status = ioStatus.Status;
         }
@@ -126,6 +137,7 @@ ControlSendMiniportBuffer(
     _Inout_updates_bytes_(BufferCapacity) PUCHAR Buffer,
     _In_ ULONG InputLength,
     _In_ ULONG BufferCapacity,
+    _In_ ULONG TimeoutMs,
     _Out_ ULONG* BytesReturned
 )
 {
@@ -177,9 +189,15 @@ ControlSendMiniportBuffer(
         BufferCapacity,
         ioctlBuffer,
         ioctlBufferSize,
+        TimeoutMs,
         BytesReturned);
 
     ZwClose(eventHandle);
+    if (status == STATUS_TIMEOUT) {
+        /* IRP 可能还在写 ioctlBuffer：不释放它。事件对象由 IRP 持有引用，
+           关闭句柄不会提前回收。 */
+        return STATUS_TIMEOUT;
+    }
     ControlFree(ioctlBuffer);
     return status;
 }
@@ -206,6 +224,7 @@ ControlProbeMiniportHandle(
         buffer,
         YUMEDISK_MESSAGE_BASE_SIZE,
         sizeof(buffer),
+        CTRL_MINIPORT_SEND_TIMEOUT_MS,
         &bytesReturned);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -419,9 +438,15 @@ ControlProxyCommand(
         BufferCapacity,
         commandBuffer->IoctlBuffer,
         commandBuffer->IoctlBufferSize,
+        CTRL_MINIPORT_SEND_TIMEOUT_MS,
         BytesReturned);
 
-    ControlTransportRuntimeReleaseSyncCommandBuffer(commandBuffer);
+    if (status == STATUS_TIMEOUT) {
+        /* 挂起的 IRP 仍可能写入池里的 IoctlBuffer，不能把它还给池。 */
+        ControlTransportRuntimeAbandonSyncCommandBuffer(commandBuffer);
+    } else {
+        ControlTransportRuntimeReleaseSyncCommandBuffer(commandBuffer);
+    }
     return status;
 }
 /* Take the miniport's direct control endpoint for this session. The miniport
@@ -469,6 +494,7 @@ ControlAttachMiniportEndpoint(
         buffer,
         sizeof(buffer),
         sizeof(buffer),
+        CTRL_MINIPORT_SEND_TIMEOUT_MS,
         &bytesReturned);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -487,23 +513,25 @@ ControlAttachMiniportEndpoint(
     return STATUS_SUCCESS;
 }
 
-/* Drop the endpoint before the handle goes away. The session teardown has
-   already completed every slot the miniport was holding, so the routine pointer
-   can be dropped without waiting for anything. */
-VOID
+/* 把控制端点还给 miniport。TimeoutMs 是 detach 可用的剩余关闭预算；超时
+   返回 STATUS_TIMEOUT，调用方必须放弃句柄，不能在挂起 IRP 上关闭它。 */
+NTSTATUS
 ControlDetachMiniportEndpoint(
-    _Inout_ PCTRL_FILE_CONTEXT Context
+    _Inout_ PCTRL_FILE_CONTEXT Context,
+    _In_ ULONG TimeoutMs
 )
 {
     UCHAR buffer[YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_CONTROL_ENDPOINT)];
     PYUMEDISK_MESSAGE message;
     PYUMEDISK_CONTROL_ENDPOINT endpoint;
     ULONG bytesReturned;
+    NTSTATUS status;
 
     if (Context == NULL) {
-        return;
+        return STATUS_SUCCESS;
     }
 
+    status = STATUS_SUCCESS;
     /* Only a session that took the endpoint may give it back; a session whose
        attach failed must not clear the endpoint the failure reported as
        occupied. */
@@ -522,21 +550,24 @@ ControlDetachMiniportEndpoint(
         endpoint->Size = sizeof(YUMEDISK_CONTROL_ENDPOINT);
 
         bytesReturned = 0;
-        (VOID)ControlSendMiniportBuffer(
+        status = ControlSendMiniportBuffer(
             Context->MiniportHandle,
             buffer,
             sizeof(buffer),
             sizeof(buffer),
+            TimeoutMs,
             &bytesReturned);
     }
 
     Context->ControlSubmitRoutine = 0ull;
     Context->ControlMiniportContext = 0ull;
+    return status;
 }
 
 VOID
 ControlCloseMiniportHandle(
-    _Inout_ PCTRL_FILE_CONTEXT Context
+    _Inout_ PCTRL_FILE_CONTEXT Context,
+    _In_ ULONG TimeoutMs
 )
 {
     HANDLE handle;
@@ -546,7 +577,12 @@ ControlCloseMiniportHandle(
         return;
     }
 
-    ControlDetachMiniportEndpoint(Context);
+    if (ControlDetachMiniportEndpoint(Context, TimeoutMs) == STATUS_TIMEOUT) {
+        /* detach 的 IRP 还可能挂着：关闭句柄或解引用文件对象会让删除等待
+           它完成，这里只丢引用。 */
+        ControlAbandonMiniportHandle(Context);
+        return;
+    }
 
     handle = Context->MiniportHandle;
     fileObject = Context->MiniportFileObject;

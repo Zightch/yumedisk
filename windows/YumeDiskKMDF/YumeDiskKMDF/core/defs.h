@@ -11,9 +11,8 @@
 typedef enum _CTRL_SESSION_STATE {
     CtrlSessionStateInvalid = 0,
     CtrlSessionStateActive = 1,
-    CtrlSessionStateLocked = 2,
-    CtrlSessionStateClosing = 3,
-    CtrlSessionStateClosed = 4
+    CtrlSessionStateClosing = 2,
+    CtrlSessionStateClosed = 3
 } CTRL_SESSION_STATE;
 
 typedef struct _CTRL_TRANSPORT_RUNTIME CTRL_TRANSPORT_RUNTIME, *PCTRL_TRANSPORT_RUNTIME;
@@ -52,7 +51,7 @@ typedef struct _CTRL_FILE_CONTEXT {
     volatile LONG InFlightRequestCount;
     KEVENT PendingSlotZeroEvent;
     volatile LONG PendingSlotCount;
-    /* owner 完成关闭后置位；后到的关闭入口在这里等，受同一关闭预算约束。 */
+    /* owner 完成关闭后置位；后到的关闭入口在这里等待，等待使用自己的关闭预算。 */
     KEVENT CloseDoneEvent;
     volatile LONG State;
     PCTRL_TRANSPORT_RUNTIME TransportRuntime;

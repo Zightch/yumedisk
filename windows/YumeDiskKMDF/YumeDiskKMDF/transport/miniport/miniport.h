@@ -14,9 +14,12 @@ ControlAttachMiniportEndpoint(
     _Inout_ PCTRL_FILE_CONTEXT Context
 );
 
-VOID
+/* 把控制端点还给 miniport。TimeoutMs 是本次调用可用的剩余关闭预算；
+   超时返回 STATUS_TIMEOUT，调用方不得再关闭 miniport 句柄。 */
+NTSTATUS
 ControlDetachMiniportEndpoint(
-    _Inout_ PCTRL_FILE_CONTEXT Context
+    _Inout_ PCTRL_FILE_CONTEXT Context,
+    _In_ ULONG TimeoutMs
 );
 
 NTSTATUS
@@ -39,9 +42,12 @@ ControlSubmitSyncMessage(
     _Out_ ULONG* BytesReturned
 );
 
+/* 先 detach 再关闭 miniport 句柄。TimeoutMs 是 detach 可用的剩余关闭预算；
+   预算用完时调用 ControlAbandonMiniportHandle，不关闭句柄、不解引用文件对象。 */
 VOID
 ControlCloseMiniportHandle(
-    _Inout_ PCTRL_FILE_CONTEXT Context
+    _Inout_ PCTRL_FILE_CONTEXT Context,
+    _In_ ULONG TimeoutMs
 );
 
 /* 关闭消息超时后的收尾：不关闭 miniport 句柄/文件对象。挂起的 IRP 会让文件
@@ -51,8 +57,9 @@ ControlAbandonMiniportHandle(
     _Inout_ PCTRL_FILE_CONTEXT Context
 );
 
-/* 有界关闭消息：超时返回 STATUS_TIMEOUT，IRP 由完成例程释放。
-   TimeoutMs 为剩余关闭预算，0 表示只检查一次完成状态。 */
+/* 有界关闭消息：TimeoutMs 为剩余关闭预算，0 表示只检查一次完成状态。本函数
+   不注册完成例程、不释放 IRP：I/O manager 在 IRP 完成时写 IoStatus、signal
+   DoneEvent 并释放 IRP。超时返回 STATUS_TIMEOUT，消息内存留给 IRP 使用。 */
 NTSTATUS
 ControlSendSessionCleanupBounded(
     _In_ PCTRL_FILE_CONTEXT Context,

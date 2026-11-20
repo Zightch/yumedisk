@@ -53,6 +53,46 @@ ControlCompleteAsyncSlotRequest(
     return Status;
 }
 
+/* 唯一的完成所有权。0 表示还没有人认领；2 表示回调在提交线程返回前先运行、
+   把完成留给提交线程；1 表示提交线程已经带着 STATUS_PENDING 返回，由回调或
+   abandon 路径收尾。三条路径都把目标状态抢成 3，只有一个能成功。 */
+static
+BOOLEAN
+ControlTryClaimAsyncSlotCompletion(
+    _Inout_ PCTRL_ASYNC_SLOT_REQUEST AsyncRequest
+)
+{
+    if (InterlockedCompareExchange(&AsyncRequest->CompletionState, 3, 0) == 0) {
+        return TRUE;
+    }
+    if (InterlockedCompareExchange(&AsyncRequest->CompletionState, 3, 2) == 2) {
+        return TRUE;
+    }
+    return InterlockedCompareExchange(&AsyncRequest->CompletionState, 3, 1) == 1;
+}
+
+/* 早退、force、回调和提交线程共用的收尾入口。认领成功的一方完成
+   WDFREQUEST、扣会话计数，并在 ReturnToPool 为真时把对象还回池；认领失败
+   的一方直接返回，不再完成请求、不再扣计数、不再释放对象。 */
+static
+BOOLEAN
+ControlSettleAsyncSlotRequest(
+    _Inout_ PCTRL_ASYNC_SLOT_REQUEST AsyncRequest,
+    _In_ NTSTATUS Status,
+    _In_ BOOLEAN ReturnToPool
+)
+{
+    if (!ControlTryClaimAsyncSlotCompletion(AsyncRequest)) {
+        return FALSE;
+    }
+
+    (VOID)ControlCompleteAsyncSlotRequest(AsyncRequest, Status);
+    if (ReturnToPool) {
+        ControlTransportRuntimeReleaseSlotRequest(AsyncRequest);
+    }
+    return TRUE;
+}
+
 /* Completion callback of the direct control endpoint. CompletionContext is the
    request that named itself when it submitted, so the callback always speaks for
    the submission it was given rather than for the session as a whole. The
@@ -90,25 +130,21 @@ ControlCompleteDirectSlot(
     asyncRequest->CompletionStatus = Status;
     ownerState = InterlockedCompareExchange(&asyncRequest->CompletionState, 2, 0);
     if (ownerState == 1) {
-        (VOID)ControlCompleteAsyncSlotRequest(asyncRequest, Status);
-        ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
+        /* 提交线程已经带着 STATUS_PENDING 返回，没有人再替它完成。 */
+        (VOID)ControlSettleAsyncSlotRequest(asyncRequest, Status, TRUE);
         return;
     }
 
-    /* 提交者线程可能已经停下（例如 RemoveDisk 先停 worker 再完成 slot）。
+    /* 回调先于提交线程返回：把 0 改成 2，把完成留给提交线程。
        会话关闭或这次完成带失败状态时，回调接管完成，避免 WDFREQUEST 永远
-       留给一个不再运行的 submitter。
-       第一次 CAS 已经把 0 改成 2；接管时把 2 抢成 3。submitter 只在能
-       把 2 抢成 3 时完成，双方只有一个能成功，不会重复移除活动表。 */
+       留给一个不再运行的 submitter。接管同样走 CAS，force 或迟到回调只能
+       有一个完成。 */
     if ((ownerState == 0 || ownerState == 2) &&
         context != NULL &&
         (((CTRL_SESSION_STATE)InterlockedCompareExchange(&context->State, 0, 0) ==
           CtrlSessionStateClosing) ||
          !NT_SUCCESS(Status))) {
-        if (InterlockedCompareExchange(&asyncRequest->CompletionState, 3, 2) == 2) {
-            (VOID)ControlCompleteAsyncSlotRequest(asyncRequest, Status);
-            ControlTransportRuntimeReleaseSlotRequest(asyncRequest);
-        }
+        (VOID)ControlSettleAsyncSlotRequest(asyncRequest, Status, TRUE);
     }
 }
 
@@ -138,12 +174,15 @@ ControlSubmitSlotMessage(
     submit = (PYUMEDISK_CONTROL_SUBMIT_ROUTINE)(ULONG_PTR)context->ControlSubmitRoutine;
     token = ControlTransportRuntimeNextToken(context);
     if (submit == NULL || token == 0ull) {
-        (VOID)ControlCompleteAsyncSlotRequest(AsyncRequest, STATUS_DEVICE_NOT_READY);
-        ControlTransportRuntimeReleaseSlotRequest(AsyncRequest);
+        (VOID)ControlSettleAsyncSlotRequest(
+            AsyncRequest,
+            STATUS_DEVICE_NOT_READY,
+            TRUE);
         return STATUS_SUCCESS;
     }
 
-    AsyncRequest->CompletionState = 0;
+    /* CompletionState 由 AcquireSlotRequest 重置为 0；这里不再直接写，避免把
+       abandon 路径刚认领的 3 覆盖回 0。 */
     AsyncRequest->CompletionStatus = STATUS_UNSUCCESSFUL;
     (VOID)InterlockedExchange64(&AsyncRequest->ActiveToken, (LONG64)token);
 
@@ -154,59 +193,50 @@ ControlSubmitSlotMessage(
         AsyncRequest->MessageBufferSize,
         token);
 
-    ownerState = InterlockedCompareExchange(&AsyncRequest->CompletionState, 1, 0);
-    if (ownerState == 3) {
-        /* 强制收尾已经接管这个请求。 */
-        return STATUS_SUCCESS;
-    }
-    if (ownerState == 2) {
-        /* 回调先把状态置成 2、把完成留给 submitter。只有能把 2 抢成 3 的
-           一方执行完成；回调接管时这里会失败，不会再移除一次活动表。 */
-        if (InterlockedCompareExchange(&AsyncRequest->CompletionState, 3, 2) != 2) {
+    if (status == STATUS_PENDING) {
+        ownerState = InterlockedCompareExchange(&AsyncRequest->CompletionState, 1, 0);
+        if (ownerState == 2) {
+            /* 回调在提交线程返回前先运行，把完成留在这里。 */
+            (VOID)ControlSettleAsyncSlotRequest(
+                AsyncRequest,
+                AsyncRequest->CompletionStatus,
+                TRUE);
             return STATUS_SUCCESS;
         }
-        (VOID)ControlCompleteAsyncSlotRequest(AsyncRequest, AsyncRequest->CompletionStatus);
-        ControlTransportRuntimeReleaseSlotRequest(AsyncRequest);
+        if (ownerState == 0) {
+            /* 状态已经是 1，回调负责完成。 */
+            return STATUS_PENDING;
+        }
+        /* 3：force/abandon 已经完成这个请求。 */
         return STATUS_SUCCESS;
     }
 
-    if (status == STATUS_PENDING) {
-        return STATUS_PENDING;
-    }
-
-    ownerState = InterlockedExchange(&AsyncRequest->CompletionState, 3);
-    if (ownerState == 3) {
-        return STATUS_SUCCESS;
-    }
-    (VOID)InterlockedExchange64(&AsyncRequest->ActiveToken, 0);
-    (VOID)ControlCompleteAsyncSlotRequest(AsyncRequest, status);
-    ControlTransportRuntimeReleaseSlotRequest(AsyncRequest);
+    /* miniport 没有保留 token，不会再有回调；回调也可能已经在 submit 内
+       先运行并把状态留在 2。两条路径都交给同一个 CAS：状态 2 使用回调写入的
+       结果，其余使用本次 submit 的返回值。 */
+    ownerState = InterlockedCompareExchange(&AsyncRequest->CompletionState, 0, 0);
+    (VOID)ControlSettleAsyncSlotRequest(
+        AsyncRequest,
+        ownerState == 2 ? AsyncRequest->CompletionStatus : status,
+        TRUE);
     return STATUS_SUCCESS;
 }
 
-/* 关闭预算用完后，由 abandoned 路径调用：清 token、完成 WDFREQUEST、
-   扣会话计数。不把对象还回池，避免 miniport 的迟到回调碰到复用后的对象。 */
+/* 关闭预算用完后，由 abandoned 路径调用：清 token，再与正常完成竞争同一个
+   CAS。赢了才完成 WDFREQUEST、扣会话计数；输了说明另一个 owner 已经完成，
+   这里不能再碰请求或计数。abandon 不回池，避免 miniport 的迟到回调碰到复用
+   后的对象。 */
 VOID
 ControlForceCompleteAsyncSlotRequest(
     _Inout_opt_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
 )
 {
-    LONG previous;
-
     if (SlotRequest == NULL) {
         return;
     }
 
     (VOID)InterlockedExchange64(&SlotRequest->ActiveToken, 0);
-    previous = InterlockedExchange(&SlotRequest->CompletionState, 3);
-    if (previous == 3) {
-        return;
-    }
-
-    if (SlotRequest->Request != NULL) {
-        (VOID)ControlCompleteAsyncSlotRequest(SlotRequest, STATUS_CANCELLED);
-        SlotRequest->Request = NULL;
-    }
+    (VOID)ControlSettleAsyncSlotRequest(SlotRequest, STATUS_CANCELLED, FALSE);
 }
 
 static

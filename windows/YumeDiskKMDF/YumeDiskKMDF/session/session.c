@@ -5,19 +5,21 @@
 #include "..\transport\transport.h"
 
 #define CTRL_SESSION_WATCHDOG_TIMEOUT_MS 10000u
-/* 一次关闭的总预算：正常、看门狗、强杀三个入口共用，不做逐段重算。 */
+/* 一次关闭的总预算。实际入口只有 watchdog 和 EvtFileCleanup 两处；owner 在
+   清理消息、in-flight 计数、pending slot、runtime 和 detach 各阶段使用剩余
+   预算，预算用完直接 abandon。后到的关闭入口在 CloseDoneEvent 上等待，等待
+   使用自己的关闭预算。 */
 #define CTRL_SESSION_CLOSE_BUDGET_MS 5000u
 #define CTRL_SESSION_CLOSE_NORMAL 0u
 #define CTRL_SESSION_CLOSE_WATCHDOG 1u
 
-#define CTRL_SESSION_LOCKED_STATUS STATUS_FILE_LOCK_CONFLICT
 #define CTRL_SESSION_CLOSING_STATUS STATUS_DELETE_PENDING
 
 EVT_WDF_TIMER ControlEvtSessionWatchdogTimer;
 
 static
 LONGLONG
-ControlSessionQueryTick(
+ControlSessionNow(
     VOID
 )
 {
@@ -33,7 +35,7 @@ ControlGenerateSessionId(
     VOID
 )
 {
-    return ((UINT64)ControlSessionQueryTick()) ^ (UINT64)(ULONG_PTR)PsGetCurrentProcessId();
+    return ((UINT64)ControlSessionNow()) ^ (UINT64)(ULONG_PTR)PsGetCurrentProcessId();
 }
 
 static
@@ -97,8 +99,6 @@ ControlSessionMapStateStatus(
 )
 {
     switch (State) {
-    case CtrlSessionStateLocked:
-        return CTRL_SESSION_LOCKED_STATUS;
     case CtrlSessionStateClosing:
     case CtrlSessionStateClosed:
         return CTRL_SESSION_CLOSING_STATUS;
@@ -111,7 +111,7 @@ ControlSessionMapStateStatus(
 
 static
 NTSTATUS
-ControlSessionEnterLocked(
+ControlSessionTryEnter(
     _In_ PCTRL_FILE_CONTEXT FileContext,
     _Out_opt_ UINT64* SessionId
 )
@@ -154,18 +154,6 @@ ControlSessionReferencePendingSlot(
     if (InterlockedIncrement(&FileContext->PendingSlotCount) == 1) {
         KeClearEvent(&FileContext->PendingSlotZeroEvent);
     }
-}
-
-static
-LONGLONG
-ControlSessionNow(
-    VOID
-)
-{
-    LARGE_INTEGER tick;
-
-    KeQuerySystemTimePrecise(&tick);
-    return tick.QuadPart;
 }
 
 static
@@ -258,8 +246,8 @@ ControlSessionReleaseDeviceOpen(
     WdfSpinLockRelease(Context->OpenLock);
 }
 
-/* 关闭的实际执行者。只有赢得选举的调用者进来；正常退出、看门狗、强杀
-   都使用这一条路径，正常路径只是计数直接归零、不进入强制分支。 */
+/* 关闭的实际执行者。只有赢得选举的调用者进来；watchdog 和 EvtFileCleanup
+   都使用这一条路径，正常退出只是计数已经归零、不进入强制分支。 */
 static
 VOID
 ControlSessionCloseOwner(
@@ -291,12 +279,17 @@ ControlSessionCloseOwner(
         }
     }
 
-    if (drained) {
-        ControlTransportRuntimeStop(FileContext);
-        ControlCloseMiniportHandle(FileContext);
+    if (drained &&
+        ControlTransportRuntimeStop(
+            FileContext,
+            (ULONG)ControlSessionRemainingMs(deadline))) {
+        ControlCloseMiniportHandle(
+            FileContext,
+            (ULONG)ControlSessionRemainingMs(deadline));
     } else {
-        /* 预算用完：完成活动表里的 slot，runtime 标记 abandoned。
-           池对象不释放，由文件对象结束回收；这里只保证进程能继续退出。 */
+        /* 预算用完：完成活动表里的 slot。stop 超时时已经由它完成并置空
+           runtime 指针，这里的 Abandon 只会处理仍未排空的 runtime。池对象
+           不释放，由文件对象结束回收；这里只保证进程能继续退出。 */
         DbgPrintEx(
             DPFLTR_IHVDRIVER_ID,
             DPFLTR_ERROR_LEVEL,
@@ -305,8 +298,8 @@ ControlSessionCloseOwner(
             InterlockedCompareExchange(&FileContext->InFlightRequestCount, 0, 0),
             InterlockedCompareExchange(&FileContext->PendingSlotCount, 0, 0));
         ControlTransportRuntimeAbandon(FileContext);
-        /* 关闭消息的 IRP 可能还挂着：不能关 miniport 句柄或解引用文件对象，
-           否则删除会等 IRP 完成。只丢引用，保证当前线程返回。 */
+        /* 关闭消息或 detach 的 IRP 可能还挂着：不能关 miniport 句柄或解引用
+           文件对象，否则删除会等 IRP 完成。只丢引用，保证当前线程返回。 */
         ControlAbandonMiniportHandle(FileContext);
     }
 
@@ -315,7 +308,8 @@ ControlSessionCloseOwner(
 }
 
 /* 关闭入口。Active → Closing 的 CAS 决定唯一的 owner；后到的入口在
-   CloseDoneEvent 上等待，超时后直接返回，不再复制一套关闭流程。 */
+   CloseDoneEvent 上等待，等待使用自己的关闭预算，超时后直接返回，不再复制
+   一套关闭流程。 */
 VOID
 ControlSessionClose(
     _Inout_ PCTRL_FILE_CONTEXT FileContext,
@@ -347,8 +341,7 @@ ControlSessionClose(
         return;
     }
     if (previous != CtrlSessionStateActive) {
-        /* Session never became active, or a legacy Locked state: take the
-           close ownership directly. */
+        /* Session never became active: take the close ownership directly. */
         InterlockedExchange(&FileContext->State, CtrlSessionStateClosing);
     }
 
@@ -381,7 +374,7 @@ ControlEvtSessionWatchdogTimer(
         return;
     }
 
-    nowTick = ControlSessionQueryTick();
+    nowTick = ControlSessionNow();
     elapsedTick = nowTick - fileContext->LastHeartbeatTick;
     if (elapsedTick < ((LONGLONG)CTRL_SESSION_WATCHDOG_TIMEOUT_MS * 10000ll)) {
         WdfWaitLockRelease(fileContext->SessionLock);
@@ -462,14 +455,14 @@ ControlSessionTryOpen(
     fileContext->MiniportFileObject = fileObject;
     fileContext->MiniportDeviceObject = deviceObject;
     fileContext->SessionId = sessionId;
-    fileContext->LastHeartbeatTick = ControlSessionQueryTick();
+    fileContext->LastHeartbeatTick = ControlSessionNow();
     InterlockedExchange(&fileContext->State, CtrlSessionStateInvalid);
     WdfWaitLockRelease(fileContext->SessionLock);
 
     status = ControlTransportRuntimeStart(fileContext, FileObject);
     if (!NT_SUCCESS(status)) {
         WdfWaitLockAcquire(fileContext->SessionLock, NULL);
-        ControlCloseMiniportHandle(fileContext);
+        ControlCloseMiniportHandle(fileContext, CTRL_SESSION_CLOSE_BUDGET_MS);
         fileContext->SessionId = 0;
         fileContext->LastHeartbeatTick = 0;
         InterlockedExchange(&fileContext->State, CtrlSessionStateInvalid);
@@ -485,9 +478,9 @@ ControlSessionTryOpen(
        failed session rather than a session on the slow path. */
     status = ControlAttachMiniportEndpoint(fileContext);
     if (!NT_SUCCESS(status)) {
-        ControlTransportRuntimeStop(fileContext);
+        (VOID)ControlTransportRuntimeStop(fileContext, CTRL_SESSION_CLOSE_BUDGET_MS);
         WdfWaitLockAcquire(fileContext->SessionLock, NULL);
-        ControlCloseMiniportHandle(fileContext);
+        ControlCloseMiniportHandle(fileContext, CTRL_SESSION_CLOSE_BUDGET_MS);
         fileContext->SessionId = 0;
         fileContext->LastHeartbeatTick = 0;
         InterlockedExchange(&fileContext->State, CtrlSessionStateInvalid);
@@ -556,9 +549,9 @@ ControlSessionHeartbeat(
     }
 
     WdfWaitLockAcquire(fileContext->SessionLock, NULL);
-    status = ControlSessionEnterLocked(fileContext, SessionId);
+    status = ControlSessionTryEnter(fileContext, SessionId);
     if (NT_SUCCESS(status)) {
-        fileContext->LastHeartbeatTick = ControlSessionQueryTick();
+        fileContext->LastHeartbeatTick = ControlSessionNow();
         if (fileContext->WatchdogTimer != NULL) {
             WdfTimerStop(fileContext->WatchdogTimer, FALSE);
             WdfTimerStart(fileContext->WatchdogTimer, WDF_REL_TIMEOUT_IN_MS(CTRL_SESSION_WATCHDOG_TIMEOUT_MS));
@@ -593,7 +586,7 @@ ControlSessionAcquire(
     }
 
     WdfWaitLockAcquire(fileContext->SessionLock, NULL);
-    status = ControlSessionEnterLocked(fileContext, SessionId);
+    status = ControlSessionTryEnter(fileContext, SessionId);
     if (!NT_SUCCESS(status)) {
         WdfWaitLockRelease(fileContext->SessionLock);
         return status;

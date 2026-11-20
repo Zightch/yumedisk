@@ -20,7 +20,7 @@ ControlSessionCleanup(
     _In_ WDFFILEOBJECT FileObject
 );
 
-/* 唯一的关闭入口：正常退出、看门狗、强杀都从这里进入。 */
+/* 唯一的关闭入口：watchdog 和 EvtFileCleanup 都从这里进入。 */
 VOID
 ControlSessionClose(
     _Inout_ PCTRL_FILE_CONTEXT FileContext,

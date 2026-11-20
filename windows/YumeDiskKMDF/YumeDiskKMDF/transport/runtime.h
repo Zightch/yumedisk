@@ -15,10 +15,15 @@ typedef struct _CTRL_ASYNC_SLOT_REQUEST {
     size_t DirectBufferSize;
     PUCHAR MessageBuffer;
     ULONG MessageBufferSize;
+    /* TRUE while PoolLink sits in the active list. The abandon path moves the
+       entry out under ActiveListLock and clears the flag, so a racing normal
+       release never removes the same node twice. */
+    BOOLEAN ActiveListed;
     /* Handshake with the completion callback of the control endpoint: 0 = the
-       submitter still owns the request, 1 = the submitter kept it and waits for
-       the callback, 2 = the callback ran first and left the request to the
-       submitter. */
+       submitter still owns the request, 1 = the submitter returned STATUS_PENDING
+       and the callback or the abandon path finishes it, 2 = the callback ran
+       first and left the request to the submitter. 3 is the single completion
+       owner chosen by InterlockedCompareExchange. */
     volatile LONG CompletionState;
     /* Token the miniport is holding for this submission, 0 while there is none.
        The callback claims it, so a repeat or a late call finds nothing to claim. */
@@ -45,9 +50,13 @@ ControlTransportRuntimeBeginClose(
     _Inout_ PCTRL_FILE_CONTEXT Context
 );
 
-VOID
+/* 停止 runtime。TimeoutMs 是本次调用可用的剩余关闭预算：活动请求在预算内
+   归零时释放池、锁和 runtime 并返回 TRUE；预算用完则完成剩余活动 slot、
+   保留 runtime 内存并返回 FALSE。 */
+BOOLEAN
 ControlTransportRuntimeStop(
-    _Inout_ PCTRL_FILE_CONTEXT Context
+    _Inout_ PCTRL_FILE_CONTEXT Context,
+    _In_ ULONG TimeoutMs
 );
 
 /* 关闭预算用完后使用：完成活动表里的 slot，runtime 指针置空但不释放
@@ -92,5 +101,12 @@ ControlTransportRuntimeAcquireSyncCommandBuffer(
 
 VOID
 ControlTransportRuntimeReleaseSyncCommandBuffer(
+    _Inout_opt_ PCTRL_SYNC_COMMAND_BUFFER CommandBuffer
+);
+
+/* 同步命令超时后使用：IRP 可能仍会写入 IoctlBuffer，因此不回池、不释放该
+   缓冲区，只关闭事件句柄、丢弃对象并扣活动计数。 */
+VOID
+ControlTransportRuntimeAbandonSyncCommandBuffer(
     _Inout_opt_ PCTRL_SYNC_COMMAND_BUFFER CommandBuffer
 );
