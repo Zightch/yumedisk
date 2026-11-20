@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::BackendContext;
 use super::disks::AdoptOutcome;
+use super::disks::StopSettleOutcome;
 use super::model::DiskRuntime;
 use crate::appkernel;
 use crate::error::BackendError;
@@ -576,4 +577,97 @@ fn poll_managed_disk_event_returns_fifo_order() {
     assert_eq!(event.flags, 1);
     assert_eq!(event.status, appkernel::AK_STATUS_SUCCESS);
     assert!(context.poll_managed_disk_event().is_none());
+}
+
+#[test]
+fn settle_stop_pending_reports_adopted_counts_and_attempt() {
+    let mut reported = None;
+    let outcome = super::settle_stop_pending_with(
+        7,
+        42,
+        Duration::from_millis(200),
+        |target_id, timeout| {
+            assert_eq!(target_id, 7);
+            assert_eq!(timeout, Duration::from_millis(200));
+            Some(AdoptOutcome {
+                accepted: 3,
+                remaining: 1,
+            })
+        },
+        |target_id, status, adopted, remaining, attempt| {
+            reported = Some((target_id, status, adopted, remaining, attempt));
+            true
+        },
+    );
+
+    assert_eq!(
+        outcome,
+        StopSettleOutcome::Adopted {
+            accepted: 3,
+            remaining: 1,
+        }
+    );
+    assert_eq!(reported, Some((7, 0, 3, 1, 42)));
+}
+
+#[test]
+fn settle_stop_pending_failure_reports_nonzero_status_and_rejects() {
+    let mut reported = None;
+    let outcome = super::settle_stop_pending_with(
+        8,
+        11,
+        Duration::from_millis(200),
+        |_target_id, _timeout| None,
+        |target_id, status, adopted, remaining, attempt| {
+            reported = Some((target_id, status, adopted, remaining, attempt));
+            true
+        },
+    );
+
+    assert_eq!(outcome, StopSettleOutcome::Rejected);
+    assert_eq!(reported, Some((8, 1, 0, 0, 11)));
+}
+
+#[test]
+fn settle_stop_pending_ack_failure_is_ack_lost() {
+    let outcome = super::settle_stop_pending_with(
+        9,
+        5,
+        Duration::from_millis(200),
+        |_target_id, _timeout| {
+            Some(AdoptOutcome {
+                accepted: 2,
+                remaining: 0,
+            })
+        },
+        |_target_id, _status, _adopted, _remaining, _attempt| false,
+    );
+
+    assert_eq!(outcome, StopSettleOutcome::AckLost);
+}
+
+#[test]
+fn settle_stop_pending_old_attempt_is_ack_lost() {
+    /* 驱动只接受当前等待编号：用旧 attempt 回 ack 会被拒绝，宿主必须按
+       ack 丢失处理，而不是把这次接管当作完成。 */
+    const CURRENT_ATTEMPT: u32 = 7;
+    let mut reported_attempt = None;
+    let outcome = super::settle_stop_pending_with(
+        10,
+        CURRENT_ATTEMPT - 1,
+        Duration::from_millis(200),
+        |_target_id, _timeout| {
+            Some(AdoptOutcome {
+                accepted: 4,
+                remaining: 0,
+            })
+        },
+        |_target_id, _status, _adopted, _remaining, attempt| {
+            reported_attempt = Some(attempt);
+            attempt == CURRENT_ATTEMPT
+        },
+    );
+
+    assert_eq!(outcome, StopSettleOutcome::AckLost);
+    assert_eq!(reported_attempt, Some(CURRENT_ATTEMPT - 1));
 }

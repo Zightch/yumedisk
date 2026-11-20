@@ -505,7 +505,78 @@ pub struct AdoptOutcome {
     pub remaining: u32,
 }
 
+/// 驱动等系统弹出 ack 的预算。驱动侧按同一预算超时；宿主必须在预算内
+/// 完成 adopt + ack，所有宿主共用这一个常量。
+pub const STOP_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `settle_stop_pending` 的三种结果。`Adopted` 携带 media 已接受的片段数和
+/// 独立缓冲里仍未写完的条数，宿主据此决定是直接释放还是停泊继续同步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopSettleOutcome {
+    Adopted { accepted: u32, remaining: u32 },
+    Rejected,
+    AckLost,
+}
+
+/// adopt + ack 的唯一实现。宿主调用 `BackendContext::settle_stop_pending`；
+/// 这里把两个外部动作做成闭包，测试可以直接注入成功、失败和老 attempt 的
+/// 驱动行为，而不需要打开 AppKernel 会话。
+pub fn settle_stop_pending_with<A, R>(
+    target_id: u32,
+    attempt: u32,
+    timeout: std::time::Duration,
+    adopt: A,
+    report: R,
+) -> StopSettleOutcome
+where
+    A: FnOnce(u32, std::time::Duration) -> Option<AdoptOutcome>,
+    R: FnOnce(u32, u32, u32, u32, u32) -> bool,
+{
+    let Some(outcome) = adopt(target_id, timeout) else {
+        /* 接管失败也必须回 ack，驱动才能结束等待并保留 target。 */
+        let _ = report(target_id, 1, 0, 0, attempt);
+        return StopSettleOutcome::Rejected;
+    };
+
+    if report(
+        target_id,
+        0,
+        outcome.accepted,
+        outcome.remaining,
+        attempt,
+    ) {
+        StopSettleOutcome::Adopted {
+            accepted: outcome.accepted,
+            remaining: outcome.remaining,
+        }
+    } else {
+        StopSettleOutcome::AckLost
+    }
+}
+
 impl BackendContext {
+    /// 系统弹出路径的唯一收尾入口：把 staging 移交给 media，再带 attempt 回
+    /// ack，返回宿主可映射的三态结果。接管失败回非零 status；ack 没送到时
+    /// 记录已经在 media 里，调用方不能再保留 target。
+    pub fn settle_stop_pending(
+        &self,
+        target_id: u32,
+        attempt: u32,
+        timeout: std::time::Duration,
+    ) -> StopSettleOutcome {
+        settle_stop_pending_with(
+            target_id,
+            attempt,
+            timeout,
+            |target_id, timeout| self.adopt_managed_disk_staging(target_id, timeout),
+            |target_id, status, adopted, remaining, attempt| {
+                self.report_managed_disk_staging_adopted(
+                    target_id, status, adopted, remaining, attempt,
+                )
+            },
+        )
+    }
+
     /// 系统弹出（START STOP UNIT, LoEj=1）路径：把 staging 里“已 ack、未提交”
     /// 的记录整体移交给 media 的独立缓冲。只做所有权转移，不碰 cache、不写远端；
     /// 失败时记录原样放回 staging 并返回 `None`，调用方按失败回 ack、不删除 target。

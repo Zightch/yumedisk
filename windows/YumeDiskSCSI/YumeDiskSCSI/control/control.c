@@ -69,9 +69,10 @@ DiskHandleNotifyDataChanged(
 /* 应用回 AdoptStagingAck：唤醒正在等接管的弹出 SRB。
    Reserved 回显 StopPending 的 Flags（attempt）：只有与当前等待的编号一致
    才接受，上一次弹出超时后才到的 ack 不会落进新一次的 3 秒窗口。没有等待者
-   或编号不一致时只确认命令本身成功，不改变磁盘状态；下一次 DiskWaitStopAck
-   会取新编号并先清掉事件和状态。ack 本身不带实例号，等待方在唤醒后用入队时
-   保存的实例号复查 target 是否已被复用，旧实例的等待不会去清新实例的
+   或编号不一致时返回 STATUS_INVALID_PARAMETER，让宿主知道这次 ack 没有
+   落进当前窗口，同时不改变磁盘状态；下一次 DiskWaitStopAck 会取新编号并
+   先清掉事件和状态。ack 本身不带实例号，等待方在唤醒后用入队时保存的
+   实例号复查 target 是否已被复用，旧实例的等待不会去清新实例的
    EjectPending。 */
 static
 NTSTATUS
@@ -84,6 +85,7 @@ DiskHandleAdoptStagingAck(
     PYUME_DISK disk;
     ULONG targetId;
     KIRQL oldIrql;
+    BOOLEAN accepted = FALSE;
 
     if (Message->Header.PayloadLength < sizeof(YUMEDISK_ADOPT_STAGING_ACK)) {
         return STATUS_INVALID_PARAMETER;
@@ -101,8 +103,13 @@ DiskHandleAdoptStagingAck(
         (UINT32)disk->StopAttempt == ack->Reserved) {
         InterlockedExchange(&disk->AdoptAckStatus, ack->Status);
         KeSetEvent(&disk->AdoptAckEvent, IO_NO_INCREMENT, FALSE);
+        accepted = TRUE;
     }
     KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
+
+    if (!accepted) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     DiskInitMessageStatus(Message, YumeDiskCommandAdoptStagingAck, STATUS_SUCCESS, 0);
     return STATUS_SUCCESS;

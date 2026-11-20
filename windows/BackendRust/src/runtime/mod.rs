@@ -17,6 +17,10 @@ mod model;
 mod staging;
 
 pub use diagnostics::BackendDiagnosticHandle;
+pub use disks::AdoptOutcome;
+pub use disks::StopSettleOutcome;
+pub use disks::STOP_SETTLE_TIMEOUT;
+pub use disks::settle_stop_pending_with;
 
 use model::Inner;
 

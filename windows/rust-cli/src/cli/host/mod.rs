@@ -30,6 +30,8 @@ pub struct CliHost {
     network_mounts: NetworkMountRegistry,
     network_cache_defaults: NetworkCacheDefaults,
     network_runtime_config: NetworkRuntimeConfig,
+    /* ack 丢失且 target 释放失败的盘：不再参与后续流程。 */
+    disabled_targets: std::collections::BTreeSet<u32>,
     _diagnostic_registrations: SnapshotRegistrations,
 }
 
@@ -61,6 +63,7 @@ impl CliHost {
             network_mounts,
             network_cache_defaults: NetworkCacheDefaults::default(),
             network_runtime_config: NetworkRuntimeConfig::default(),
+            disabled_targets: std::collections::BTreeSet::new(),
             _diagnostic_registrations: diagnostic_registrations,
         })
     }

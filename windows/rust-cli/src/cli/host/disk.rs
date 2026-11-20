@@ -266,6 +266,7 @@ impl CliHost {
         self.network_mounts.unregister_matrix_session(target_id);
         self.network_mounts.clear_cleanup_mark(target_id);
         self.shared_memory.unbind_target(target_id, false);
+        self.disabled_targets.remove(&target_id);
 
         Ok(())
     }

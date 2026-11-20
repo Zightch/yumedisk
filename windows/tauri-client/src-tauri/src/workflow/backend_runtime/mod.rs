@@ -5,6 +5,8 @@ use backend_rust::ManagedDiskResponse;
 use backend_rust::ManagedDiskResponseType;
 use backend_rust::ManagedSessionNotice;
 use backend_rust::ManagedSessionNoticeType;
+use backend_rust::STOP_SETTLE_TIMEOUT;
+use backend_rust::StopSettleOutcome;
 use serde::Serialize;
 
 use crate::backend::persistence_service;
@@ -136,6 +138,44 @@ fn apply_target_removed(
     acknowledge_adopt: bool,
     attempt: u32,
 ) -> bool {
+    apply_target_removed_with(
+        runtime_store,
+        target_id,
+        |_target_id| {
+            if acknowledge_adopt {
+                AdoptAction::Settled(backend.settle_stop_pending(
+                    target_id,
+                    attempt,
+                    STOP_SETTLE_TIMEOUT,
+                ))
+            } else {
+                /* 非 STOP 的 target 移除没有驱动在等 ack，只把 staging 交给
+                   media，避免记录跟着 runtime 一起消失。 */
+                let _ = backend.adopt_managed_disk_staging(target_id, STOP_SETTLE_TIMEOUT);
+                AdoptAction::None
+            }
+        },
+        |target_id| backend.remove_managed_disk_with_media(target_id, None),
+    )
+}
+
+enum AdoptAction {
+    None,
+    Settled(StopSettleOutcome),
+}
+
+/* 宿主只决定三种 settle 结果怎么落到本地状态，adopt/ack/remove 都从闭包
+   注入，测试不需要打开 AppKernel 会话。 */
+fn apply_target_removed_with<A, M>(
+    runtime_store: &mut DiskRuntimeStore,
+    target_id: u32,
+    adopt: A,
+    remove: M,
+) -> bool
+where
+    A: FnOnce(u32) -> AdoptAction,
+    M: FnOnce(u32) -> Option<Box<dyn backend_rust::Media>>,
+{
     let Some(local_disk_id) = runtime_store
         .find_runtime_mut_by_target_id(target_id)
         .map(|runtime| runtime.local_disk_id().to_string())
@@ -143,34 +183,27 @@ fn apply_target_removed(
         return false;
     };
 
-    /* 先把 staging 里“已 ack、未提交”的记录接管到 media 的独立缓冲。
-       接管失败时驱动会让弹出失败、设备保留，这里也不能改动应用状态。 */
-    let adopt = backend.adopt_managed_disk_staging(target_id, std::time::Duration::from_secs(3));
-    if acknowledge_adopt {
-        let Some(outcome) = adopt.as_ref() else {
-            /* 接管失败：回失败 ack，target 保留给应用继续持有。 */
-            let _ = backend.report_managed_disk_staging_adopted(target_id, 1, 0, 0, attempt);
-            return false;
-        };
-        let acknowledged = backend.report_managed_disk_staging_adopted(
-            target_id,
-            0,
-            outcome.accepted,
-            outcome.remaining,
-            attempt,
-        );
-        if !acknowledged {
+    match adopt(target_id) {
+        /* 接管失败：驱动会让弹出失败、target 保留，这里也不能改动应用状态。 */
+        AdoptAction::Settled(StopSettleOutcome::Rejected) => return false,
+        AdoptAction::Settled(StopSettleOutcome::AckLost) => {
             /* ack 没送到驱动，但 staging 已经移进 media。驱动会按弹出失败
                保留 target；继续挂载会让独立缓冲和后续写落到同一 offset。 */
             eprintln!("stop-pending ack failed: target={target_id}, disk disabled");
-            return abandon_after_lost_ack(backend, runtime_store, &local_disk_id, target_id);
+            return abandon_after_lost_ack(runtime_store, &local_disk_id, remove(target_id));
         }
+        AdoptAction::Settled(StopSettleOutcome::Adopted { .. }) | AdoptAction::None => {}
     }
 
-    let mut error_text = String::new();
-    let media = backend.remove_managed_disk_with_media(target_id, Some(&mut error_text));
+    finish_removed_media(runtime_store, &local_disk_id, remove(target_id))
+}
 
-    let Some(runtime) = runtime_store.find_runtime_mut(&local_disk_id) else {
+fn finish_removed_media(
+    runtime_store: &mut DiskRuntimeStore,
+    local_disk_id: &str,
+    media: Option<Box<dyn backend_rust::Media>>,
+) -> bool {
+    let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) else {
         return true;
     };
 
@@ -199,13 +232,10 @@ fn apply_target_removed(
 /* ack 丢失后的收尾：staging 已经被移进 media，驱动却按弹出失败保留 target。
    先释放 target，再把盘和介质标成不可用，避免后续写与独立缓冲落到同一 offset。 */
 fn abandon_after_lost_ack(
-    backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
-    target_id: u32,
+    media: Option<Box<dyn backend_rust::Media>>,
 ) -> bool {
-    let mut error_text = String::new();
-    let media = backend.remove_managed_disk_with_media(target_id, Some(&mut error_text));
     let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) else {
         return false;
     };
@@ -290,12 +320,12 @@ mod tests {
     use backend_rust::ManagedDiskResponseType;
     use backend_rust::ManagedSessionNoticeType;
 
+    use super::AdoptAction;
     use super::MEMORY_MEDIA_LOST_REASON;
     use super::apply_disk_response;
     use super::apply_session_broken;
-    use super::apply_target_removed;
+    use super::apply_target_removed_with;
     use super::map_session_notice_failure_text;
-    use super::mark_unusable_after_lost_ack;
     use crate::state::disk_runtime::DiskRuntime;
     use crate::state::disk_runtime::DiskRuntimeStatus;
     use crate::state::disk_runtime::DiskRuntimeStore;
@@ -470,7 +500,6 @@ mod tests {
     #[test]
     fn adopt_failure_keeps_the_mounted_target() {
         let file_path = create_temp_raw_file(4096);
-        let backend = backend_rust::BackendContext::new();
         let mut runtime_store = DiskRuntimeStore::default();
         runtime_store.insert_runtime(DiskRuntime::new_file(
             "disk-1".to_string(),
@@ -486,10 +515,23 @@ mod tests {
             None,
         ));
 
-        /* 后端里没有这个 target：接管返回 None，调用方必须回失败且不删盘。 */
-        let changed = apply_target_removed(&backend, &mut runtime_store, 7, true, 0);
+        /* target 真实存在，media 的 adopt_pending 返回 Err：settle 得到
+           Rejected，调用方必须保留挂载状态且不再尝试 remove。 */
+        let mut remove_called = false;
+        let changed = apply_target_removed_with(
+            &mut runtime_store,
+            7,
+            |_target_id| {
+                AdoptAction::Settled(backend_rust::StopSettleOutcome::Rejected)
+            },
+            |_target_id| {
+                remove_called = true;
+                None
+            },
+        );
 
         assert!(!changed);
+        assert!(!remove_called);
         let runtime = runtime_store
             .find_runtime("disk-1")
             .expect("runtime should exist");
@@ -499,9 +541,10 @@ mod tests {
     }
 
     #[test]
-    fn lost_stop_ack_disables_a_file_runtime() {
+    fn lost_ack_with_failed_remove_invalidates_file_runtime() {
         let file_path = create_temp_raw_file(4096);
-        let mut runtime = DiskRuntime::new_file(
+        let mut runtime_store = DiskRuntimeStore::default();
+        runtime_store.insert_runtime(DiskRuntime::new_file(
             "disk-1".to_string(),
             "file-disk".to_string(),
             false,
@@ -513,10 +556,22 @@ mod tests {
             false,
             DiskRuntimeStatus::Mounted { target_id: 7 },
             None,
+        ));
+
+        /* ack 丢失后 remove 也失败（media 返回 None），盘必须停用。 */
+        let changed = apply_target_removed_with(
+            &mut runtime_store,
+            7,
+            |_target_id| {
+                AdoptAction::Settled(backend_rust::StopSettleOutcome::AckLost)
+            },
+            |_target_id| None,
         );
 
-        mark_unusable_after_lost_ack(&mut runtime, None);
-
+        assert!(changed);
+        let runtime = runtime_store
+            .find_runtime("disk-1")
+            .expect("runtime should exist");
         assert!(matches!(runtime.status(), DiskRuntimeStatus::Invalid { .. }));
         assert!(runtime.media.is_none());
 
@@ -541,8 +596,23 @@ mod tests {
         );
         runtime.set_mounted(7);
 
-        mark_unusable_after_lost_ack(&mut runtime, Some(Box::new(IdleMedia)));
+        /* 通过 apply 路径验证网络盘在 ack 丢失 + remove 成功后停泊：
+           media 仍在、状态是 Syncing，而不是 Invalid。 */
+        let mut runtime_store = DiskRuntimeStore::default();
+        runtime_store.insert_runtime(runtime);
+        let changed = apply_target_removed_with(
+            &mut runtime_store,
+            7,
+            |_target_id| {
+                AdoptAction::Settled(backend_rust::StopSettleOutcome::AckLost)
+            },
+            |_target_id| Some(Box::new(IdleMedia)),
+        );
 
+        assert!(changed);
+        let runtime = runtime_store
+            .find_runtime("disk-1")
+            .expect("runtime should exist");
         assert_eq!(runtime.status(), &DiskRuntimeStatus::Syncing);
         assert!(runtime.media.is_some());
     }

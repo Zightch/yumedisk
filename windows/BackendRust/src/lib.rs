@@ -16,8 +16,12 @@ pub use error::BackendError;
 pub use media::Media;
 #[cfg(target_os = "windows")]
 pub use shared_memory::SharedMemory;
+pub use runtime::AdoptOutcome;
 pub use runtime::BackendContext;
 pub use runtime::BackendDiagnosticHandle;
+pub use runtime::STOP_SETTLE_TIMEOUT;
+pub use runtime::StopSettleOutcome;
+pub use runtime::settle_stop_pending_with;
 pub use types::AkStatusCode;
 pub use types::BackendDiagnosticSnapshot;
 pub use types::BackendStatsSnapshot;
