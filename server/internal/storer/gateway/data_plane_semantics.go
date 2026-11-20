@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"yumedisk/server/internal/gateway/sessionstatus"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
+	"yumedisk/server/internal/sessionstatus"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
@@ -199,13 +199,7 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 	}
 }
 
-func (p *SessionDataPlane) Close(sessionID uint64, body []byte) error {
-	if sessionID == 0 {
-		return fmt.Errorf("session close notice requires session id")
-	}
-	if _, err := proto.ParseSessionCloseNoticeBody(body); err != nil {
-		return fmt.Errorf("session close notice body: %w", err)
-	}
+func (p *SessionDataPlane) Close(sessionID uint64) error {
 	p.sessions.Close(sessionID)
 	return nil
 }

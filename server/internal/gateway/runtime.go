@@ -73,7 +73,8 @@ func NewRuntimeForTest(cfg config.GatewayConfig, clientTLS, storerTLS *bootstrap
 
 func newRuntime(cfg config.GatewayConfig, clientTLS, storerTLS *bootstrap.ServerTLSRuntime) (*Runtime, error) {
 	storerRoutes := storerruntime.NewRegistry()
-	clientHandler, err := gatewayclient.NewHandler(storerRoutes, storerRoutes.DataPlane())
+	notices := gatewayclient.NewNoticeRuntime("gateway client")
+	clientHandler, err := gatewayclient.NewHandler(storerRoutes, storerRoutes.DataPlane(), notices)
 	if err != nil {
 		return nil, err
 	}
@@ -83,9 +84,8 @@ func newRuntime(cfg config.GatewayConfig, clientTLS, storerTLS *bootstrap.Server
 		storerRoutes:  storerRoutes,
 		clientTLS:     clientTLS,
 		storerTLS:     storerTLS,
-		notices:       gatewayclient.NewNoticeRuntime("gateway client"),
+		notices:       notices,
 	}
-	clientHandler.SetRuntimeIndex(runtime.notices)
 	clientHandler.SetSessionCloseNotifier(runtime.notices)
 	clientHandler.SetSessionDataChangedNotifier(runtime.notices)
 	storerRoutes.SetDisconnectHandler(clientHandler)

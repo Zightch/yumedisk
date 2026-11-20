@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"yumedisk/server/internal/auth"
+	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
+	"yumedisk/server/internal/sessionio/frameclass"
 	filestorage "yumedisk/server/internal/storage/file"
 	storersession "yumedisk/server/internal/storer/session"
 )
@@ -23,7 +25,7 @@ func TestAuthenticatorAuthStartAndFinishSuccess(t *testing.T) {
 	}
 
 	state := handler.NewConnectionState(42)
-	startResp, err := handler.HandlePayload(state, buildRequest(proto.OpAuthStart, 1, 0, []byte(material.DiskID)))
+	startResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthStart, 1, 0, []byte(material.DiskID)))
 	if err != nil {
 		t.Fatalf("auth start: %v", err)
 	}
@@ -38,7 +40,7 @@ func TestAuthenticatorAuthStartAndFinishSuccess(t *testing.T) {
 	}
 
 	proof := auth.ComputeProof(material.AuthVerifier, startBody.Salt[:])
-	finishResp, err := handler.HandlePayload(state, buildRequest(proto.OpAuthFinish, 2, 0, proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, proof)))
+	finishResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthFinish, 2, 0, proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, proof)))
 	if err != nil {
 		t.Fatalf("auth finish: %v", err)
 	}
@@ -95,7 +97,7 @@ func TestAuthenticatorFakeDiskUsesUnifiedFailure(t *testing.T) {
 
 	state := handler.NewConnectionState(7)
 	fakeDiskID := "ZZZZZZZZZZZZZZZZ"
-	startResp, err := handler.HandlePayload(state, buildRequest(proto.OpAuthStart, 11, 0, []byte(fakeDiskID)))
+	startResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthStart, 11, 0, []byte(fakeDiskID)))
 	if err != nil {
 		t.Fatalf("auth start: %v", err)
 	}
@@ -105,7 +107,7 @@ func TestAuthenticatorFakeDiskUsesUnifiedFailure(t *testing.T) {
 		t.Fatalf("parse auth start body: %v", err)
 	}
 
-	finishResp, err := handler.HandlePayload(state, buildRequest(proto.OpAuthFinish, 12, 0, proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, [proto.AuthProofSize]byte{})))
+	finishResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthFinish, 12, 0, proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, [proto.AuthProofSize]byte{})))
 	if err != nil {
 		t.Fatalf("auth finish: %v", err)
 	}
@@ -127,7 +129,7 @@ func TestAuthenticatorRejectsWrongPhaseRequests(t *testing.T) {
 
 	state := handler.NewConnectionState(88)
 
-	finishResp, err := handler.HandlePayload(state, buildRequest(proto.OpAuthFinish, 1, 0, proto.BuildAuthFinishRequestBody([]byte("token"), [proto.AuthProofSize]byte{})))
+	finishResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthFinish, 1, 0, proto.BuildAuthFinishRequestBody([]byte("token"), [proto.AuthProofSize]byte{})))
 	if err != nil {
 		t.Fatalf("auth finish without start: %v", err)
 	}
@@ -136,7 +138,7 @@ func TestAuthenticatorRejectsWrongPhaseRequests(t *testing.T) {
 	}
 
 	startReq := buildRequest(proto.OpAuthStart, 2, 0, []byte(material.DiskID))
-	startResp, err := handler.HandlePayload(state, startReq)
+	startResp, err := handleClassifiedFrame(t, handler, state, startReq)
 	if err != nil {
 		t.Fatalf("auth start: %v", err)
 	}
@@ -144,7 +146,7 @@ func TestAuthenticatorRejectsWrongPhaseRequests(t *testing.T) {
 		t.Fatalf("unexpected auth start status: %d", header.StatusCode)
 	}
 
-	restartResp, err := handler.HandlePayload(state, startReq)
+	restartResp, err := handleClassifiedFrame(t, handler, state, startReq)
 	if err != nil {
 		t.Fatalf("second auth start: %v", err)
 	}
@@ -157,7 +159,7 @@ func TestAuthenticatorRejectsWrongPhaseRequests(t *testing.T) {
 		t.Fatalf("parse auth start body: %v", err)
 	}
 	proof := auth.ComputeProof(material.AuthVerifier, startBody.Salt[:])
-	successFinishResp, err := handler.HandlePayload(state, buildRequest(proto.OpAuthFinish, 3, 0, proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, proof)))
+	successFinishResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthFinish, 3, 0, proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, proof)))
 	if err != nil {
 		t.Fatalf("auth finish: %v", err)
 	}
@@ -165,13 +167,33 @@ func TestAuthenticatorRejectsWrongPhaseRequests(t *testing.T) {
 		t.Fatalf("unexpected auth finish status: %d", header.StatusCode)
 	}
 
-	postAuthStartResp, err := handler.HandlePayload(state, startReq)
+	postAuthStartResp, err := handleClassifiedFrame(t, handler, state, startReq)
 	if err != nil {
 		t.Fatalf("auth start after auth finish: %v", err)
 	}
 	if header := mustParseGatewayHeader(t, postAuthStartResp); header.StatusCode != proto.StatusOK {
 		t.Fatalf("unexpected auth start after auth finish status: %d", header.StatusCode)
 	}
+}
+
+// handleClassifiedFrame runs the production classification step before the
+// handler sees the frame, so tests exercise the same shape checks as the
+// session runtime.
+func handleClassifiedFrame(
+	t *testing.T,
+	handler *Handler,
+	state *connectionpkg.State,
+	payload []byte,
+) ([]byte, error) {
+	t.Helper()
+	classified, err := frameclass.ClassifyFrame(payload, frameclass.ClientFacingProfile)
+	if err != nil {
+		return nil, err
+	}
+	if classified.ResponseStatus != 0 {
+		return proto.BuildErrorResponse(classified.Frame.Header, classified.ResponseStatus), nil
+	}
+	return handler.HandleFrame(state, classified.Frame)
 }
 
 func buildRequest(opCode uint8, requestID uint64, sessionID uint64, body []byte) []byte {
@@ -236,7 +258,7 @@ func newAuthHandler(t *testing.T, material auth.Material) (*Handler, error) {
 		ReadOnly:      storage.ReadOnly(),
 	})
 	backend := newTestGatewayBackend(material, sessions, storage.Size(), storage.ReadOnly())
-	handler, err := NewHandler(backend, backend)
+	handler, err := NewHandler(backend, backend, NewNoticeRuntime("test"))
 	if err != nil {
 		return nil, err
 	}

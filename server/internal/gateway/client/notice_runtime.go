@@ -10,15 +10,6 @@ import (
 	"yumedisk/server/internal/sessionio/writer"
 )
 
-// RuntimeIndex is the single connection-id to transport-runtime index. The
-// standalone gateway and the whole storer both bind into the same component,
-// and the handler reads runtimes through it instead of keeping a second map.
-type RuntimeIndex interface {
-	BindRuntime(connectionID uint64, runtime *sessionio.Runtime)
-	UnbindRuntime(connectionID uint64)
-	RuntimeFor(connectionID uint64) *sessionio.Runtime
-}
-
 // NoticeRuntime owns the per-connection write gate and the connection index
 // used by the session close and data-changed notices.
 type NoticeRuntime struct {
@@ -32,7 +23,6 @@ type NoticeRuntime struct {
 var (
 	_ clientsession.CloseNotifier       = (*NoticeRuntime)(nil)
 	_ clientsession.DataChangedNotifier = (*NoticeRuntime)(nil)
-	_ RuntimeIndex                      = (*NoticeRuntime)(nil)
 )
 
 func NewNoticeRuntime(logPrefix string) *NoticeRuntime {

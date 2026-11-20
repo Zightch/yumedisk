@@ -110,7 +110,7 @@ func (b *LocalAdapter) SendNotice(routeConnectionID uint64, sessionID uint64, op
 
 	switch opCode {
 	case proto.OpSessionCloseNotice:
-		return dataPlane.Close(sessionID, body)
+		return dataPlane.Close(sessionID)
 	default:
 		return fmt.Errorf("unsupported local adapter notice op: %d", opCode)
 	}

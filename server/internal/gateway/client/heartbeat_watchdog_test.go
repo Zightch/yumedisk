@@ -38,12 +38,13 @@ func TestConnHeartbeatMarksClientWatchdog(t *testing.T) {
 	handler := &Handler{
 		sessionOpener: clientsession.NewOpener(nil, nil, clientauth.NewRegistry()),
 		grants:        clientauth.NewRegistry(),
+		notices:       NewNoticeRuntime("test"),
 	}
 	state := handler.NewConnectionState(17)
 	watchdog := newClientHeartbeatWatchdog(time.Second)
 	state.SetHeartbeatMarker(watchdog)
 
-	resp, err := handler.HandlePayload(state, buildRequest(proto.OpConnHeartbeat, 1, 0, nil))
+	resp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpConnHeartbeat, 1, 0, nil))
 	if err != nil {
 		t.Fatalf("handle heartbeat: %v", err)
 	}

@@ -140,12 +140,11 @@ func TestNoticeRuntimeDoesNotSendDataChangedAfterClose(t *testing.T) {
 func TestNoticeRuntimeIsTheOnlyConnectionIndex(t *testing.T) {
 	t.Parallel()
 
-	handler, err := NewHandler(noticeTestRoutes{}, noticeTestSessions{})
+	notices := NewNoticeRuntime("gateway client")
+	handler, err := NewHandler(noticeTestRoutes{}, noticeTestSessions{}, notices)
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
-	notices := NewNoticeRuntime("gateway client")
-	handler.SetRuntimeIndex(notices)
 
 	runtime := &sessionio.Runtime{}
 	handler.BindRuntime(7, runtime)

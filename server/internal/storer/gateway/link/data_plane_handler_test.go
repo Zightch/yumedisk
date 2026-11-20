@@ -29,7 +29,7 @@ func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
 	core := newLinkTestCore(t)
 	handler := newDataPlaneHandler(17, core.SessionService(), nil)
 
-	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil))
+	openResp, err := handleLinkFrame(t, handler, buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
@@ -37,7 +37,7 @@ func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
 	if openHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("unexpected open status: %d", openHeader.StatusCode)
 	}
-	resumeResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionResume, 10, openHeader.SessionID, nil))
+	resumeResp, err := handleLinkFrame(t, handler, buildGatewayRequest(proto.OpSessionResume, 10, openHeader.SessionID, nil))
 	if err != nil {
 		t.Fatalf("resume session: %v", err)
 	}
@@ -46,7 +46,7 @@ func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
 	}
 
 	writePayload := append(proto.BuildReadWriteBody(4, 4), []byte("YUME")...)
-	writeResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpWriteAt, 2, openHeader.SessionID, writePayload))
+	writeResp, err := handleLinkFrame(t, handler, buildGatewayRequest(proto.OpWriteAt, 2, openHeader.SessionID, writePayload))
 	if err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -54,7 +54,7 @@ func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
 		t.Fatalf("unexpected write status: %d", header.StatusCode)
 	}
 
-	readResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpReadAt, 3, openHeader.SessionID, proto.BuildReadBody(4, 4)))
+	readResp, err := handleLinkFrame(t, handler, buildGatewayRequest(proto.OpReadAt, 3, openHeader.SessionID, proto.BuildReadBody(4, 4)))
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
 		t.Fatalf("unexpected read payload: %q", string(readResp[proto.HeaderSize+1:]))
 	}
 
-	closeResp, err := handler.HandlePayload(buildGatewayNotice(
+	closeResp, err := handleLinkFrame(t, handler, buildGatewayNotice(
 		proto.OpSessionCloseNotice,
 		openHeader.SessionID,
 		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
@@ -81,7 +81,7 @@ func TestDataPlaneHandlerOpenReadWriteAndClose(t *testing.T) {
 		t.Fatal("expected close notice to produce no response")
 	}
 
-	readAfterCloseResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpReadAt, 5, openHeader.SessionID, proto.BuildReadBody(4, 4)))
+	readAfterCloseResp, err := handleLinkFrame(t, handler, buildGatewayRequest(proto.OpReadAt, 5, openHeader.SessionID, proto.BuildReadBody(4, 4)))
 	if err != nil {
 		t.Fatalf("read after close: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 	core := newLinkTestCore(t)
 	handler := newDataPlaneHandler(20, core.SessionService(), nil)
 
-	openResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil))
+	openResp, err := handleLinkFrame(t, handler, buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 	if openHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("unexpected open status: %d", openHeader.StatusCode)
 	}
-	renegResp, err := handler.HandlePayload(buildGatewayRequest(
+	renegResp, err := handleLinkFrame(t, handler, buildGatewayRequest(
 		proto.OpCompactRenegotiate, 10, openHeader.SessionID,
 		proto.BuildCompactVersionsBody([]uint16{compact.VersionRaw, compact.VersionV1}),
 	))
@@ -141,7 +141,7 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 	if err != nil || selected != compact.VersionV1 {
 		t.Fatalf("unexpected renegotiate body: selected=%d err=%v", selected, err)
 	}
-	resumeResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpSessionResume, 11, openHeader.SessionID, nil))
+	resumeResp, err := handleLinkFrame(t, handler, buildGatewayRequest(proto.OpSessionResume, 11, openHeader.SessionID, nil))
 	if err != nil {
 		t.Fatalf("resume session: %v", err)
 	}
@@ -154,7 +154,7 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 	if writePayload[12] != compact.CodecZstd1 {
 		t.Fatalf("unexpected write compress code: got=%d want=%d", writePayload[12], compact.CodecZstd1)
 	}
-	writeResp, err := handler.HandlePayload(buildGatewayRequest(proto.OpWriteAt, 2, openHeader.SessionID, writePayload))
+	writeResp, err := handleLinkFrame(t, handler, buildGatewayRequest(proto.OpWriteAt, 2, openHeader.SessionID, writePayload))
 	if err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -162,7 +162,7 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 		t.Fatalf("unexpected write status: %d", header.StatusCode)
 	}
 
-	readResp, err := handler.HandlePayload(
+	readResp, err := handleLinkFrame(t, handler,
 		buildGatewayRequest(proto.OpReadAt, 3, openHeader.SessionID, proto.BuildReadBody(128, uint32(len(data)))),
 	)
 	if err != nil {
@@ -181,6 +181,48 @@ func TestDataPlaneHandlerAcceptsCompressedWriteAndReturnsCompressedRead(t *testi
 	}
 	if !bytes.Equal(decoded, data) {
 		t.Fatalf("unexpected decoded read payload")
+	}
+}
+
+func TestDataPlaneHandlerReportsCompactMismatchAsWireStatus(t *testing.T) {
+	t.Parallel()
+
+	core := newLinkTestCore(t)
+	handler := newDataPlaneHandler(22, core.SessionService(), nil)
+
+	openResp, err := handleLinkFrame(t, handler, buildGatewayRequest(proto.OpSessionOpen, 1, 0, nil))
+	if err != nil {
+		t.Fatalf("open session: %v", err)
+	}
+	openHeader := mustParseGatewayHeader(t, openResp)
+	if openHeader.StatusCode != proto.StatusOK {
+		t.Fatalf("unexpected open status: %d", openHeader.StatusCode)
+	}
+
+	// The classifier would reject a version set without version 0 before the
+	// handler runs. Call HandleFrame directly to pin the handler's own mapping
+	// of the decode failure to the wire status.
+	body := proto.BuildCompactVersionsBody([]uint16{compact.VersionV1})
+	header := proto.Header{
+		ProtocolVersion: proto.ProtocolVersion,
+		HeaderLen:       proto.HeaderSize,
+		OpCode:          proto.OpCompactRenegotiate,
+		RequestID:       10,
+		SessionID:       openHeader.SessionID,
+	}
+	resp, err := handler.HandleFrame(frameclass.Frame{Header: header, Body: body})
+	if err != nil {
+		t.Fatalf("compact renegotiate: %v", err)
+	}
+	respHeader := mustParseGatewayHeader(t, resp)
+	if respHeader.OpCode != proto.OpCompactRenegotiate || respHeader.RequestID != 10 {
+		t.Fatalf("unexpected response header: %+v", respHeader)
+	}
+	if respHeader.SessionID != openHeader.SessionID {
+		t.Fatalf("unexpected response session id: %d", respHeader.SessionID)
+	}
+	if respHeader.StatusCode != proto.StatusCompressionVersionMismatch {
+		t.Fatalf("compact mismatch status = %#x, want %#x", respHeader.StatusCode, proto.StatusCompressionVersionMismatch)
 	}
 }
 
@@ -213,7 +255,7 @@ func TestDataPlaneHandlerMarksWatchdogOnLinkHeartbeat(t *testing.T) {
 	watchdog := newLinkHeartbeatWatchdog(time.Second)
 	handler := newDataPlaneHandler(19, core.SessionService(), watchdog)
 
-	resp, err := handler.HandlePayload(buildGatewayRequest(
+	resp, err := handleLinkFrame(t, handler, buildGatewayRequest(
 		proto.OpLinkHeartbeat,
 		1,
 		0,
@@ -430,6 +472,20 @@ func newLinkTestTLSRuntime(t testing.TB) *bootstrap.ClientTLSRuntime {
 		t.Fatal(err)
 	}
 	return runtime
+}
+
+// handleLinkFrame runs the production classifier before the link handler, so
+// tests exercise the same shape checks as the session runtime.
+func handleLinkFrame(t *testing.T, handler *dataPlaneHandler, payload []byte) ([]byte, error) {
+	t.Helper()
+	classified, err := frameclass.ClassifyFrame(payload, frameclass.StorerLinkProfile)
+	if err != nil {
+		return nil, err
+	}
+	if classified.ResponseStatus != 0 {
+		return proto.BuildErrorResponse(classified.Frame.Header, classified.ResponseStatus), nil
+	}
+	return handler.HandleFrame(classified.Frame)
 }
 
 func buildGatewayRequest(opCode uint8, requestID uint64, sessionID uint64, body []byte) []byte {

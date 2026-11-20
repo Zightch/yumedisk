@@ -4,10 +4,10 @@ import (
 	"context"
 
 	gatewayclient "yumedisk/server/internal/gateway/client"
-	"yumedisk/server/internal/gateway/sessionstatus"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
+	"yumedisk/server/internal/sessionstatus"
 )
 
 type dataPlane struct {
@@ -38,9 +38,6 @@ func (p *dataPlane) Open(_ uint64, entry route.Entry) (session.OpenResult, error
 	}
 	header, err := proto.ParseHeader(resp)
 	if err != nil {
-		return session.OpenResult{}, session.ErrSessionUnavailable
-	}
-	if err := proto.ValidateResponseHeader(header); err != nil {
 		return session.OpenResult{}, session.ErrSessionUnavailable
 	}
 	if header.OpCode != proto.OpSessionOpen {
@@ -75,9 +72,6 @@ func (p *dataPlane) roundTrip(ctx context.Context, routeConnectionID uint64, ses
 	}
 	header, err := proto.ParseHeader(resp)
 	if err != nil {
-		return proto.StatusSessionUnavailable, nil, nil
-	}
-	if err := proto.ValidateResponseHeader(header); err != nil {
 		return proto.StatusSessionUnavailable, nil, nil
 	}
 	if header.OpCode != opCode {

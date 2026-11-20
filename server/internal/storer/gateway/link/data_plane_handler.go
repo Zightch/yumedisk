@@ -4,12 +4,12 @@ import (
 	"context"
 	"fmt"
 
-	"yumedisk/server/internal/gateway/sessionstatus"
 	"yumedisk/server/internal/proto"
 	serversession "yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
 	"yumedisk/server/internal/sessionio/frameclass"
 	"yumedisk/server/internal/sessionio/writer"
+	"yumedisk/server/internal/sessionstatus"
 	storegateway "yumedisk/server/internal/storer/gateway"
 	storersession "yumedisk/server/internal/storer/session"
 )
@@ -42,18 +42,6 @@ func (h *dataPlaneHandler) setRuntime(runtime *sessionio.Runtime) {
 	h.runtime = runtime
 }
 
-func (h *dataPlaneHandler) HandlePayload(payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, fmt.Errorf("storer connection %d parse header: %w", h.connectionID, err)
-	}
-	return h.handleFrame(frameclass.Frame{
-		Payload: payload,
-		Header:  header,
-		Body:    payload[proto.HeaderSize:],
-	})
-}
-
 func (h *dataPlaneHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
 	return h.handleFrame(frame)
 }
@@ -65,7 +53,7 @@ func (h *dataPlaneHandler) handleFrame(frame frameclass.Frame) ([]byte, error) {
 	if header.Flags == proto.FlagNotice {
 		switch header.OpCode {
 		case proto.OpSessionCloseNotice:
-			return h.handleSessionCloseNotice(header, body)
+			return h.handleSessionCloseNotice(header)
 		default:
 			return nil, fmt.Errorf("storer connection %d unsupported notice op: %d", h.connectionID, header.OpCode)
 		}
@@ -73,7 +61,7 @@ func (h *dataPlaneHandler) handleFrame(frame frameclass.Frame) ([]byte, error) {
 
 	switch header.OpCode {
 	case proto.OpSessionOpen:
-		return h.handleSessionOpen(header, body)
+		return h.handleSessionOpen(header)
 	case proto.OpSessionDescribe:
 		return h.handleSessionDescribe(header, body)
 	case proto.OpSessionPause:
@@ -91,21 +79,6 @@ func (h *dataPlaneHandler) handleFrame(frame frameclass.Frame) ([]byte, error) {
 	default:
 		return proto.BuildErrorResponse(header, proto.StatusUnsupportedOp), nil
 	}
-}
-
-func (h *dataPlaneHandler) HandlePayloadContext(ctx context.Context, payload []byte) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
-	return h.HandleFrameContext(ctx, frameclass.Frame{
-		Payload: payload,
-		Header:  header,
-		Body:    payload[proto.HeaderSize:],
-	})
 }
 
 func (h *dataPlaneHandler) HandleFrameContext(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
@@ -137,7 +110,7 @@ func (h *dataPlaneHandler) HandleFrameContext(ctx context.Context, frame framecl
 	return response, nil
 }
 
-func (h *dataPlaneHandler) handleSessionOpen(header proto.Header, body []byte) ([]byte, error) {
+func (h *dataPlaneHandler) handleSessionOpen(header proto.Header) ([]byte, error) {
 	openResult, err := h.dataPlane.Open(h.connectionID)
 	if err != nil {
 		return proto.BuildErrorResponse(header, sessionstatus.StatusForError(err)), nil
@@ -198,21 +171,15 @@ func (h *dataPlaneHandler) handleSessionDescribe(header proto.Header, body []byt
 }
 
 func (h *dataPlaneHandler) handleLinkHeartbeat(header proto.Header, body []byte) ([]byte, error) {
-	if header.SessionID != 0 {
-		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
-	}
-	nonce, err := proto.ParseLinkHeartbeatBody(body)
-	if err != nil {
-		return proto.BuildErrorResponse(header, proto.StatusBadBody), nil
-	}
+	nonce, _ := proto.ParseLinkHeartbeatBody(body)
 	if h.watchdog != nil {
 		h.watchdog.Mark()
 	}
 	return proto.BuildSuccessResponse(header, proto.BuildLinkHeartbeatBody(nonce)), nil
 }
 
-func (h *dataPlaneHandler) handleSessionCloseNotice(header proto.Header, body []byte) ([]byte, error) {
-	if err := h.dataPlane.Close(header.SessionID, body); err != nil {
+func (h *dataPlaneHandler) handleSessionCloseNotice(header proto.Header) ([]byte, error) {
+	if err := h.dataPlane.Close(header.SessionID); err != nil {
 		return nil, err
 	}
 	return nil, nil

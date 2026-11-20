@@ -51,7 +51,8 @@ func newWholeRuntime(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.S
 	if err != nil {
 		return nil, err
 	}
-	gatewayHandler, err := gatewayclient.NewHandler(backend, backend)
+	notices := gatewayclient.NewNoticeRuntime("whole client")
+	gatewayHandler, err := gatewayclient.NewHandler(backend, backend, notices)
 	if err != nil {
 		return nil, err
 	}
@@ -62,9 +63,8 @@ func newWholeRuntime(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.S
 		cfg:       cfg,
 		gateway:   gatewayHandler,
 		clientTLS: clientTLS,
-		notices:   gatewayclient.NewNoticeRuntime("whole client"),
+		notices:   notices,
 	}
-	gatewayHandler.SetRuntimeIndex(runtime.notices)
 	gatewayHandler.SetSessionDataChangedNotifier(runtime.notices)
 	gatewayHandler.SetSessionCloseNotifier(runtime.notices)
 	return runtime, nil

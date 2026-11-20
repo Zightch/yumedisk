@@ -13,6 +13,7 @@ import (
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
+	"yumedisk/server/internal/sessionio/frameclass"
 )
 
 func TestServeAcceptedConnectionUsesProtocolErrorCloseReason(t *testing.T) {
@@ -299,11 +300,8 @@ type bandwidthConnectionParent struct {
 	heartbeats    atomic.Int32
 }
 
-func (p *bandwidthConnectionParent) HandlePayload(state *State, payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (p *bandwidthConnectionParent) HandleFrame(state *State, in frameclass.Frame) ([]byte, error) {
+	header := in.Header
 	switch header.OpCode {
 	case proto.OpReadAt:
 		return proto.BuildResponseWithSessionID(
@@ -383,11 +381,8 @@ func (w *testConnectionWatchdog) Stop() {
 	w.stopOnce.Do(func() { close(w.stop) })
 }
 
-func (p *blockingConnectionParent) HandlePayload(_ *State, payload []byte) ([]byte, error) {
-	header, err := proto.ParseHeader(payload)
-	if err != nil {
-		return nil, err
-	}
+func (p *blockingConnectionParent) HandleFrame(_ *State, in frameclass.Frame) ([]byte, error) {
+	header := in.Header
 	switch header.OpCode {
 	case proto.OpReadAt:
 		p.dataOnce.Do(func() { close(p.dataStarted) })
@@ -424,7 +419,7 @@ func connectionPayload(opCode uint8, requestID uint64, sessionID uint64) []byte 
 	return payload
 }
 
-func (p *recordingParent) HandlePayload(*State, []byte) ([]byte, error) {
+func (p *recordingParent) HandleFrame(*State, frameclass.Frame) ([]byte, error) {
 	return nil, p.handleErr
 }
 

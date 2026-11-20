@@ -6,8 +6,8 @@ import (
 	"sync"
 
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
-	"yumedisk/server/internal/gateway/sessionstatus"
 	"yumedisk/server/internal/proto"
+	"yumedisk/server/internal/sessionstatus"
 )
 
 type Opener struct {

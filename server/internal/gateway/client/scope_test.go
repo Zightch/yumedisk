@@ -30,7 +30,7 @@ func TestGatewayCloseConnectionOnlyClosesThatClientROSession(t *testing.T) {
 	t.Parallel()
 
 	backend := newScopeTestBackend(t)
-	handler, err := NewHandler(backend, backend)
+	handler, err := NewHandler(backend, backend, NewNoticeRuntime("test"))
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
@@ -54,7 +54,7 @@ func TestGatewayCloseConnectionOnlyClosesThatClientROSession(t *testing.T) {
 		t.Fatalf("unexpected closed session id: %d", closeCalls[0].sessionID)
 	}
 
-	resp, err := handler.HandlePayload(stateOne, buildRequest(proto.OpReadAt, 2, roSessionOne, proto.BuildReadBody(64, 4)))
+	resp, err := handleClassifiedFrame(t, handler, stateOne, buildRequest(proto.OpReadAt, 2, roSessionOne, proto.BuildReadBody(64, 4)))
 	if err != nil {
 		t.Fatalf("read after close: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestGatewayCloseConnectionOnlyClosesThatClientROSession(t *testing.T) {
 		t.Fatalf("unexpected read-after-close status: %d", header.StatusCode)
 	}
 
-	resp, err = handler.HandlePayload(stateTwo, buildRequest(proto.OpReadAt, 2, roSessionTwo, proto.BuildReadBody(64, 4)))
+	resp, err = handleClassifiedFrame(t, handler, stateTwo, buildRequest(proto.OpReadAt, 2, roSessionTwo, proto.BuildReadBody(64, 4)))
 	if err != nil {
 		t.Fatalf("peer read after other connection close: %v", err)
 	}
@@ -78,7 +78,7 @@ func TestGatewayWriterConnectionCloseReleasesWriterAndLeavesROSessionsLive(t *te
 	t.Parallel()
 
 	backend := newScopeTestBackend(t)
-	handler, err := NewHandler(backend, backend)
+	handler, err := NewHandler(backend, backend, NewNoticeRuntime("test"))
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
@@ -89,7 +89,7 @@ func TestGatewayWriterConnectionCloseReleasesWriterAndLeavesROSessionsLive(t *te
 	roSession := openScopeSession(t, handler, roState, scopeTestRODiskID, 1)
 
 	writePayload := append(proto.BuildReadWriteBody(128, 4), []byte("W001")...)
-	resp, err := handler.HandlePayload(writerStateOne, buildRequest(proto.OpWriteAt, 2, rwSessionOne, writePayload))
+	resp, err := handleClassifiedFrame(t, handler, writerStateOne, buildRequest(proto.OpWriteAt, 2, rwSessionOne, writePayload))
 	if err != nil {
 		t.Fatalf("writer write: %v", err)
 	}
@@ -99,7 +99,7 @@ func TestGatewayWriterConnectionCloseReleasesWriterAndLeavesROSessionsLive(t *te
 
 	handler.CloseConnectionWithReason(writerStateOne.ConnectionID(), proto.SessionCloseReasonNormalClose)
 
-	readResp, err := handler.HandlePayload(roState, buildRequest(proto.OpReadAt, 2, roSession, proto.BuildReadBody(128, 4)))
+	readResp, err := handleClassifiedFrame(t, handler, roState, buildRequest(proto.OpReadAt, 2, roSession, proto.BuildReadBody(128, 4)))
 	if err != nil {
 		t.Fatalf("ro read after writer close: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestGatewayWriterConnectionCloseReleasesWriterAndLeavesROSessionsLive(t *te
 	writerStateTwo := handler.NewConnectionState(33)
 	rwSessionTwo := openScopeSession(t, handler, writerStateTwo, scopeTestRWDiskID, 1)
 	writePayload = append(proto.BuildReadWriteBody(132, 4), []byte("W002")...)
-	resp, err = handler.HandlePayload(writerStateTwo, buildRequest(proto.OpWriteAt, 2, rwSessionTwo, writePayload))
+	resp, err = handleClassifiedFrame(t, handler, writerStateTwo, buildRequest(proto.OpWriteAt, 2, rwSessionTwo, writePayload))
 	if err != nil {
 		t.Fatalf("second writer write: %v", err)
 	}
@@ -121,7 +121,7 @@ func TestGatewayWriterConnectionCloseReleasesWriterAndLeavesROSessionsLive(t *te
 		t.Fatalf("unexpected second writer status: %d", header.StatusCode)
 	}
 
-	readResp, err = handler.HandlePayload(roState, buildRequest(proto.OpReadAt, 3, roSession, proto.BuildReadBody(132, 4)))
+	readResp, err = handleClassifiedFrame(t, handler, roState, buildRequest(proto.OpReadAt, 3, roSession, proto.BuildReadBody(132, 4)))
 	if err != nil {
 		t.Fatalf("ro read after second writer: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestGatewayRORouteDisconnectOnlyAffectsROSessions(t *testing.T) {
 	t.Parallel()
 
 	backend := newScopeTestBackend(t)
-	handler, err := NewHandler(backend, backend)
+	handler, err := NewHandler(backend, backend, NewNoticeRuntime("test"))
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
@@ -185,7 +185,7 @@ func TestGatewayRORouteDisconnectOnlyAffectsROSessions(t *testing.T) {
 		t.Fatalf("expected rw grant to remain, ok=%v status=%d", ok, status)
 	}
 
-	resp, err := handler.HandlePayload(rwState, buildRequest(proto.OpReadAt, 2, rwSession, proto.BuildReadBody(196, 4)))
+	resp, err := handleClassifiedFrame(t, handler, rwState, buildRequest(proto.OpReadAt, 2, rwSession, proto.BuildReadBody(196, 4)))
 	if err != nil {
 		t.Fatalf("rw read after ro route disconnect: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestGatewayRORouteDisconnectOnlyAffectsROSessions(t *testing.T) {
 		t.Fatalf("unexpected rw read status: %d", header.StatusCode)
 	}
 
-	resp, err = handler.HandlePayload(roStateOne, buildRequest(proto.OpReadAt, 2, roSessionOne, proto.BuildReadBody(196, 4)))
+	resp, err = handleClassifiedFrame(t, handler, roStateOne, buildRequest(proto.OpReadAt, 2, roSessionOne, proto.BuildReadBody(196, 4)))
 	if err != nil {
 		t.Fatalf("ro read after route disconnect: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestGatewayRWRouteDisconnectOnlyAffectsRWSessions(t *testing.T) {
 	t.Parallel()
 
 	backend := newScopeTestBackend(t)
-	handler, err := NewHandler(backend, backend)
+	handler, err := NewHandler(backend, backend, NewNoticeRuntime("test"))
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
@@ -247,7 +247,7 @@ func TestGatewayRWRouteDisconnectOnlyAffectsRWSessions(t *testing.T) {
 		t.Fatalf("expected ro grant to remain, ok=%v status=%d", ok, status)
 	}
 
-	resp, err := handler.HandlePayload(roState, buildRequest(proto.OpReadAt, 2, roSession, proto.BuildReadBody(228, 4)))
+	resp, err := handleClassifiedFrame(t, handler, roState, buildRequest(proto.OpReadAt, 2, roSession, proto.BuildReadBody(228, 4)))
 	if err != nil {
 		t.Fatalf("ro read after rw route disconnect: %v", err)
 	}
@@ -255,7 +255,7 @@ func TestGatewayRWRouteDisconnectOnlyAffectsRWSessions(t *testing.T) {
 		t.Fatalf("unexpected ro read status: %d", header.StatusCode)
 	}
 
-	resp, err = handler.HandlePayload(rwState, buildRequest(proto.OpReadAt, 2, rwSession, proto.BuildReadBody(228, 4)))
+	resp, err = handleClassifiedFrame(t, handler, rwState, buildRequest(proto.OpReadAt, 2, rwSession, proto.BuildReadBody(228, 4)))
 	if err != nil {
 		t.Fatalf("rw read after route disconnect: %v", err)
 	}
@@ -268,7 +268,7 @@ func TestGatewaySessionUnavailableDoesNotEscalateToRouteFailure(t *testing.T) {
 	t.Parallel()
 
 	backend := newScopeTestBackend(t)
-	handler, err := NewHandler(backend, backend)
+	handler, err := NewHandler(backend, backend, NewNoticeRuntime("test"))
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
@@ -281,7 +281,7 @@ func TestGatewaySessionUnavailableDoesNotEscalateToRouteFailure(t *testing.T) {
 
 	backend.closeUpstream(t, scopeTestRORouteConnID, stateOne.ConnectionID())
 
-	resp, err := handler.HandlePayload(stateOne, buildRequest(proto.OpReadAt, 2, sessionOne, proto.BuildReadBody(260, 4)))
+	resp, err := handleClassifiedFrame(t, handler, stateOne, buildRequest(proto.OpReadAt, 2, sessionOne, proto.BuildReadBody(260, 4)))
 	if err != nil {
 		t.Fatalf("read failed session: %v", err)
 	}
@@ -289,7 +289,7 @@ func TestGatewaySessionUnavailableDoesNotEscalateToRouteFailure(t *testing.T) {
 		t.Fatalf("unexpected failed-session status: %d", header.StatusCode)
 	}
 
-	resp, err = handler.HandlePayload(stateTwo, buildRequest(proto.OpReadAt, 2, sessionTwo, proto.BuildReadBody(260, 4)))
+	resp, err = handleClassifiedFrame(t, handler, stateTwo, buildRequest(proto.OpReadAt, 2, sessionTwo, proto.BuildReadBody(260, 4)))
 	if err != nil {
 		t.Fatalf("read peer session: %v", err)
 	}
@@ -302,7 +302,7 @@ func TestGatewaySessionUnavailableDoesNotEscalateToRouteFailure(t *testing.T) {
 
 	stateThree := handler.NewConnectionState(63)
 	sessionThree := openScopeSession(t, handler, stateThree, scopeTestRODiskID, 1)
-	resp, err = handler.HandlePayload(stateThree, buildRequest(proto.OpReadAt, 2, sessionThree, proto.BuildReadBody(260, 4)))
+	resp, err = handleClassifiedFrame(t, handler, stateThree, buildRequest(proto.OpReadAt, 2, sessionThree, proto.BuildReadBody(260, 4)))
 	if err != nil {
 		t.Fatalf("read new peer session: %v", err)
 	}
@@ -315,7 +315,7 @@ func TestGatewayOpenRejectDoesNotClearExistingROSession(t *testing.T) {
 	t.Parallel()
 
 	backend := newScopeTestBackend(t)
-	handler, err := NewHandler(backend, backend)
+	handler, err := NewHandler(backend, backend, NewNoticeRuntime("test"))
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
@@ -328,7 +328,7 @@ func TestGatewayOpenRejectDoesNotClearExistingROSession(t *testing.T) {
 	roSession := openScopeSession(t, handler, roState, scopeTestRODiskID, 1)
 
 	authID := handler.grants.Issue(secondWriterState.ConnectionID(), scopeTestRWDiskID, time.Now().Add(time.Minute))
-	resp, err := handler.HandlePayload(secondWriterState, buildRequest(proto.OpSessionOpen, 1, 0, proto.BuildSessionOpenRequestBody(authID)))
+	resp, err := handleClassifiedFrame(t, handler, secondWriterState, buildRequest(proto.OpSessionOpen, 1, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
 		t.Fatalf("second writer open: %v", err)
 	}
@@ -336,7 +336,7 @@ func TestGatewayOpenRejectDoesNotClearExistingROSession(t *testing.T) {
 		t.Fatalf("unexpected second writer open status: %d", header.StatusCode)
 	}
 
-	resp, err = handler.HandlePayload(roState, buildRequest(proto.OpReadAt, 2, roSession, proto.BuildReadBody(292, 4)))
+	resp, err = handleClassifiedFrame(t, handler, roState, buildRequest(proto.OpReadAt, 2, roSession, proto.BuildReadBody(292, 4)))
 	if err != nil {
 		t.Fatalf("ro read after writer reject: %v", err)
 	}
@@ -355,7 +355,7 @@ func openScopeSession(t *testing.T, handler *Handler, state *connectionpkg.State
 	t.Helper()
 
 	authID := handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))
-	resp, err := handler.HandlePayload(state, buildRequest(proto.OpSessionOpen, requestID, 0, proto.BuildSessionOpenRequestBody(authID)))
+	resp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, requestID, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
 		t.Fatalf("open session for disk %s: %v", diskID, err)
 	}

@@ -22,7 +22,7 @@ func TestSessionOpenDescribeReadWriteAndClose(t *testing.T) {
 	authID := issueAuthIDForTest(t, handler, state, material)
 	sessionID := openSessionForTest(t, handler, state, authID)
 
-	describeResp, err := handler.HandlePayload(state, buildRequest(proto.OpSessionDescribe, 30, sessionID, nil))
+	describeResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionDescribe, 30, sessionID, nil))
 	if err != nil {
 		t.Fatalf("describe: %v", err)
 	}
@@ -39,7 +39,7 @@ func TestSessionOpenDescribeReadWriteAndClose(t *testing.T) {
 	}
 
 	writePayload := append(proto.BuildReadWriteBody(4, 4), []byte("ABCD")...)
-	writeResp, err := handler.HandlePayload(state, buildRequest(proto.OpWriteAt, 31, sessionID, writePayload))
+	writeResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpWriteAt, 31, sessionID, writePayload))
 	if err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -47,7 +47,7 @@ func TestSessionOpenDescribeReadWriteAndClose(t *testing.T) {
 		t.Fatalf("unexpected write status: %d", header.StatusCode)
 	}
 
-	readResp, err := handler.HandlePayload(state, buildRequest(proto.OpReadAt, 32, sessionID, proto.BuildReadBody(4, 4)))
+	readResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpReadAt, 32, sessionID, proto.BuildReadBody(4, 4)))
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestSessionOpenDescribeReadWriteAndClose(t *testing.T) {
 		t.Fatalf("unexpected raw backend content: %q", string(raw[4:8]))
 	}
 
-	closeResp, err := handler.HandlePayload(state, buildNotice(
+	closeResp, err := handleClassifiedFrame(t, handler, state, buildNotice(
 		proto.OpSessionCloseNotice,
 		sessionID,
 		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
@@ -79,7 +79,7 @@ func TestSessionOpenDescribeReadWriteAndClose(t *testing.T) {
 		t.Fatal("expected close notice to produce no response")
 	}
 
-	readAfterCloseResp, err := handler.HandlePayload(state, buildRequest(proto.OpReadAt, 34, sessionID, proto.BuildReadBody(0, 1)))
+	readAfterCloseResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpReadAt, 34, sessionID, proto.BuildReadBody(0, 1)))
 	if err != nil {
 		t.Fatalf("read after close: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestSessionOpenRejectsWhenSessionIsAlreadyLive(t *testing.T) {
 	stateTwo := handler.NewConnectionState(101)
 	authIDTwo := issueAuthIDForTest(t, handler, stateTwo, material)
 
-	secondOpenResp, err := handler.HandlePayload(stateTwo, buildRequest(proto.OpSessionOpen, 40, 0, proto.BuildSessionOpenRequestBody(authIDTwo)))
+	secondOpenResp, err := handleClassifiedFrame(t, handler, stateTwo, buildRequest(proto.OpSessionOpen, 40, 0, proto.BuildSessionOpenRequestBody(authIDTwo)))
 	if err != nil {
 		t.Fatalf("open session on second client: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestSessionOpenRejectsWhenSessionIsAlreadyLive(t *testing.T) {
 		t.Fatalf("expected rejected auth grant to stay valid, ok=%v status=%d", ok, status)
 	}
 
-	closeResp, err := handler.HandlePayload(stateOne, buildNotice(
+	closeResp, err := handleClassifiedFrame(t, handler, stateOne, buildNotice(
 		proto.OpSessionCloseNotice,
 		firstSessionID,
 		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
@@ -128,7 +128,7 @@ func TestSessionOpenRejectsWhenSessionIsAlreadyLive(t *testing.T) {
 		t.Fatal("expected close notice to produce no response")
 	}
 
-	retryOpenResp, err := handler.HandlePayload(stateTwo, buildRequest(proto.OpSessionOpen, 42, 0, proto.BuildSessionOpenRequestBody(authIDTwo)))
+	retryOpenResp, err := handleClassifiedFrame(t, handler, stateTwo, buildRequest(proto.OpSessionOpen, 42, 0, proto.BuildSessionOpenRequestBody(authIDTwo)))
 	if err != nil {
 		t.Fatalf("retry open after rejection: %v", err)
 	}
@@ -149,7 +149,7 @@ func TestSessionOpenReturnsUnavailableWhenRouteIsGone(t *testing.T) {
 	backend := handler.authenticator.RouteSource().(*testGatewayBackend)
 	backend.DisconnectRoute()
 
-	openResp, err := handler.HandlePayload(state, buildRequest(proto.OpSessionOpen, 50, 0, proto.BuildSessionOpenRequestBody(authID)))
+	openResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 50, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
 		t.Fatalf("open session without route: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestSessionRequestValidationAndUnavailableSemantics(t *testing.T) {
 
 	handler, state, material := newSessionTestHandler(t)
 
-	openWithoutAuthResp, err := handler.HandlePayload(state, buildRequest(proto.OpSessionOpen, 60, 0, proto.BuildSessionOpenRequestBody(1)))
+	openWithoutAuthResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 60, 0, proto.BuildSessionOpenRequestBody(1)))
 	if err != nil {
 		t.Fatalf("open without auth grant: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestSessionRequestValidationAndUnavailableSemantics(t *testing.T) {
 		t.Fatalf("unexpected open without auth status: %d", header.StatusCode)
 	}
 
-	startResp, err := handler.HandlePayload(state, buildRequest(proto.OpAuthStart, 61, 0, []byte(material.DiskID)))
+	startResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthStart, 61, 0, []byte(material.DiskID)))
 	if err != nil {
 		t.Fatalf("auth start: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestSessionRequestValidationAndUnavailableSemantics(t *testing.T) {
 		t.Fatalf("unexpected auth start status: %d", header.StatusCode)
 	}
 
-	openWhileAuthPendingResp, err := handler.HandlePayload(state, buildRequest(proto.OpSessionOpen, 62, 0, proto.BuildSessionOpenRequestBody(1)))
+	openWhileAuthPendingResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 62, 0, proto.BuildSessionOpenRequestBody(1)))
 	if err != nil {
 		t.Fatalf("open while auth pending: %v", err)
 	}
@@ -192,7 +192,7 @@ func TestSessionRequestValidationAndUnavailableSemantics(t *testing.T) {
 		t.Fatalf("parse auth start body: %v", err)
 	}
 	proof := auth.ComputeProof(material.AuthVerifier, startBody.Salt[:])
-	finishResp, err := handler.HandlePayload(state, buildRequest(proto.OpAuthFinish, 63, 0, proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, proof)))
+	finishResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthFinish, 63, 0, proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, proof)))
 	if err != nil {
 		t.Fatalf("auth finish: %v", err)
 	}
@@ -215,7 +215,7 @@ func TestSessionRequestValidationAndUnavailableSemantics(t *testing.T) {
 		{65, proto.OpReadAt, proto.BuildReadBody(0, 1)},
 		{66, proto.OpWriteAt, append(proto.BuildReadWriteBody(0, 1), 'X')},
 	} {
-		resp, err := handler.HandlePayload(state, buildRequest(tc.op, tc.id, wrongSessionID, tc.body))
+		resp, err := handleClassifiedFrame(t, handler, state, buildRequest(tc.op, tc.id, wrongSessionID, tc.body))
 		if err != nil {
 			t.Fatalf("op %d with wrong session: %v", tc.op, err)
 		}
@@ -224,7 +224,7 @@ func TestSessionRequestValidationAndUnavailableSemantics(t *testing.T) {
 		}
 	}
 
-	closeResp, err := handler.HandlePayload(state, buildNotice(
+	closeResp, err := handleClassifiedFrame(t, handler, state, buildNotice(
 		proto.OpSessionCloseNotice,
 		wrongSessionID,
 		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
@@ -264,7 +264,7 @@ func newSessionTestHandlerWithRaw(t *testing.T, readOnly bool) (*Handler, *conne
 		ReadOnly:      storage.ReadOnly(),
 	})
 	backend := newTestGatewayBackend(material, sessions, storage.Size(), storage.ReadOnly())
-	handler, err := NewHandler(backend, backend)
+	handler, err := NewHandler(backend, backend, NewNoticeRuntime("test"))
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
@@ -276,7 +276,7 @@ func newSessionTestHandlerWithRaw(t *testing.T, readOnly bool) (*Handler, *conne
 func issueAuthIDForTest(t *testing.T, handler *Handler, state *connectionpkg.State, material auth.Material) uint64 {
 	t.Helper()
 
-	startResp, err := handler.HandlePayload(state, buildRequest(proto.OpAuthStart, 10, 0, []byte(material.DiskID)))
+	startResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthStart, 10, 0, []byte(material.DiskID)))
 	if err != nil {
 		t.Fatalf("auth start: %v", err)
 	}
@@ -290,7 +290,7 @@ func issueAuthIDForTest(t *testing.T, handler *Handler, state *connectionpkg.Sta
 		t.Fatalf("parse auth start body: %v", err)
 	}
 	proof := auth.ComputeProof(material.AuthVerifier, startBody.Salt[:])
-	finishResp, err := handler.HandlePayload(state, buildRequest(proto.OpAuthFinish, 11, 0, proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, proof)))
+	finishResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthFinish, 11, 0, proto.BuildAuthFinishRequestBody(startBody.ChallengeToken, proof)))
 	if err != nil {
 		t.Fatalf("auth finish: %v", err)
 	}
@@ -309,7 +309,7 @@ func issueAuthIDForTest(t *testing.T, handler *Handler, state *connectionpkg.Sta
 func openSessionForTest(t *testing.T, handler *Handler, state *connectionpkg.State, authID uint64) uint64 {
 	t.Helper()
 
-	openResp, err := handler.HandlePayload(state, buildRequest(proto.OpSessionOpen, 99, 0, proto.BuildSessionOpenRequestBody(authID)))
+	openResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 99, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}

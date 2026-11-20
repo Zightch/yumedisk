@@ -18,16 +18,8 @@ import (
 var ErrProtocolViolation = errors.New("protocol violation")
 
 type Parent interface {
-	HandlePayload(state *State, payload []byte) ([]byte, error)
-	CloseConnectionWithReason(connectionID uint64, reason uint16)
-}
-
-type ContextParent interface {
-	HandlePayloadContext(ctx context.Context, state *State, payload []byte) ([]byte, error)
-}
-
-type FrameParent interface {
 	HandleFrame(state *State, frame frameclass.Frame) ([]byte, error)
+	CloseConnectionWithReason(connectionID uint64, reason uint16)
 }
 
 type ContextFrameParent interface {
@@ -62,32 +54,15 @@ func NewHandler(parent Parent, state *State) *Handler {
 	}
 }
 
-func (h *Handler) HandlePayload(payload []byte) ([]byte, error) {
-	return h.parent.HandlePayload(h.state, payload)
-}
-
 func (h *Handler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
-	if parent, ok := h.parent.(FrameParent); ok {
-		return parent.HandleFrame(h.state, frame)
-	}
-	return h.parent.HandlePayload(h.state, frame.Payload)
-}
-
-func (h *Handler) HandlePayloadContext(ctx context.Context, payload []byte) ([]byte, error) {
-	if parent, ok := h.parent.(ContextParent); ok {
-		return parent.HandlePayloadContext(ctx, h.state, payload)
-	}
-	return h.parent.HandlePayload(h.state, payload)
+	return h.parent.HandleFrame(h.state, frame)
 }
 
 func (h *Handler) HandleFrameContext(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
 	if parent, ok := h.parent.(ContextFrameParent); ok {
 		return parent.HandleFrameContext(ctx, h.state, frame)
 	}
-	if parent, ok := h.parent.(FrameParent); ok {
-		return parent.HandleFrame(h.state, frame)
-	}
-	return h.parent.HandlePayload(h.state, frame.Payload)
+	return h.parent.HandleFrame(h.state, frame)
 }
 
 func ServeAcceptedConnection(
