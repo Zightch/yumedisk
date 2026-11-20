@@ -235,6 +235,7 @@ DiskDeactivateTarget(
 )
 {
     PYUME_DISK disk;
+    KIRQL oldIrql;
 
     if (Extension == NULL ||
         TargetId >= Extension->MaxTargets ||
@@ -243,19 +244,50 @@ DiskDeactivateTarget(
     }
 
     disk = &Extension->Disk[TargetId];
+
+    /* 状态切换和实例号递增互斥：CreateDisk 在 InstanceLock 内递增实例号
+       并重置队列，这里在同一个锁内把 target 从可见状态摘掉，读写在
+       Present 清掉之前到达也会被 Removing 挡住。 */
+    KeAcquireSpinLock(&disk->InstanceLock, &oldIrql);
     if (!disk->Present) {
+        KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
         return FALSE;
     }
 
-    /* Removing 先置位：读写入口都检查它，这样在 Present 被清掉之前到达的
-       请求也会被拒绝，不会排进一个正在拆除的队列。 */
-    disk->Removing = TRUE;
+    InterlockedExchange(&disk->Removing, TRUE);
     disk->Configured = FALSE;
     disk->Present = FALSE;
     disk->ReadOnly = FALSE;
     disk->PendingDataChangedUa = FALSE;
+    /* 弹出等待属于被移除的这个实例；新实例重新从 0 开始。成功弹出后
+       EjectPending 会保留到这次移除，失败重试则在此之前已经清过。 */
+    InterlockedExchange(&disk->EjectPending, 0);
+    KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
+
     DiskResetDiskStorage(disk);
     return TRUE;
+}
+
+BOOLEAN
+DiskTryAcquireTargetLifecycle(
+    _Inout_ PYUME_DISK Disk
+)
+{
+    if (Disk == NULL) {
+        return FALSE;
+    }
+
+    return InterlockedCompareExchange(&Disk->LifecycleBusy, 1, 0) == 0;
+}
+
+VOID
+DiskReleaseTargetLifecycle(
+    _Inout_ PYUME_DISK Disk
+)
+{
+    if (Disk != NULL) {
+        InterlockedExchange(&Disk->LifecycleBusy, 0);
+    }
 }
 
 BOOLEAN

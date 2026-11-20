@@ -54,14 +54,18 @@ DiskTakeLatchedEventLocked(
 }
 
 /* 弹出失败时撤掉还没交付的 StopPending。已经交付给应用的事件不受影响，
-   但不能在下一次 SubmitEventSlot 时补发一条过期的接管请求。 */
+   但不能在下一次 SubmitEventSlot 时补发一条过期的接管请求。只撤
+   ExpectedInstance 仍然当前的 target。 */
 VOID
 DiskDiscardStopEvent(
     _In_ PVOID DeviceExtension,
-    _In_ ULONG TargetId
+    _In_ ULONG TargetId,
+    _In_ UINT64 ExpectedInstance
 )
 {
     PDEVICE_CONTEXT extension;
+    PYUME_DISK disk;
+    KIRQL instanceIrql;
     KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
@@ -69,10 +73,18 @@ DiskDiscardStopEvent(
         return;
     }
 
-    KeAcquireSpinLock(&extension->Disk[TargetId].EventSlot.Lock, &oldIrql);
-    extension->Disk[TargetId].PendingStopEvent = 0;
-    extension->Disk[TargetId].PendingStopEventStatus = 0;
-    KeReleaseSpinLock(&extension->Disk[TargetId].EventSlot.Lock, oldIrql);
+    disk = &extension->Disk[TargetId];
+    KeAcquireSpinLock(&disk->InstanceLock, &instanceIrql);
+    if (!DiskInstanceIsCurrent(disk, ExpectedInstance)) {
+        KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
+        return;
+    }
+
+    KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
+    disk->PendingStopEvent = 0;
+    disk->PendingStopEventStatus = 0;
+    KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
+    KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
 }
 
 static
@@ -102,6 +114,7 @@ BOOLEAN
 DiskCompletePendingEventSlot(
     _In_ PVOID DeviceExtension,
     _In_ ULONG TargetId,
+    _In_ UINT64 ExpectedInstance,
     _In_ NTSTATUS Status,
     _In_opt_ const YUMEDISK_DISK_EVENT* EventRecord
 )
@@ -110,6 +123,7 @@ DiskCompletePendingEventSlot(
     PYUME_DISK disk;
     YUME_DISK_EVENT_SLOT_STATE pending;
     BOOLEAN claimed;
+    KIRQL instanceIrql;
     KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
@@ -121,9 +135,16 @@ DiskCompletePendingEventSlot(
     RtlZeroMemory(&pending, sizeof(pending));
     claimed = FALSE;
 
+    KeAcquireSpinLock(&disk->InstanceLock, &instanceIrql);
+    if (!DiskInstanceIsCurrent(disk, ExpectedInstance)) {
+        KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
+        return FALSE;
+    }
+
     KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
     claimed = DiskClaimPendingEventSlotLocked(disk, &pending);
     KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
+    KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
 
     if (!claimed) {
         return FALSE;
@@ -141,11 +162,13 @@ DiskCompletePendingEventSlot(
 /* 交付一条事件。没有挂起的 slot 时按 EventKind 分开记在 disk 上，等应用
    下一次 SubmitEventSlot 时交付；两种事件各自占一格，不会互相覆盖。
    latch 和取 slot 在同一个临界区里完成，避免应用刚装好 slot、事件随后才
-   被记录，结果两边都以为对方会交付。 */
+   被记录，结果两边都以为对方会交付。ExpectedInstance 不再是当前实例时
+   整条事件丢弃：target 复用后旧实例的 TargetRemoved/StopPending 没有意义。 */
 VOID
 DiskDeliverEventOrLatch(
     _In_ PVOID DeviceExtension,
     _In_ ULONG TargetId,
+    _In_ UINT64 ExpectedInstance,
     _In_ ULONG EventKind,
     _In_ LONG EventStatus
 )
@@ -157,6 +180,7 @@ DiskDeliverEventOrLatch(
     LONG deliverStatus;
     BOOLEAN latched;
     BOOLEAN deliver;
+    KIRQL instanceIrql;
     KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
@@ -170,6 +194,12 @@ DiskDeliverEventOrLatch(
     deliverStatus = 0;
     latched = FALSE;
     deliver = FALSE;
+
+    KeAcquireSpinLock(&disk->InstanceLock, &instanceIrql);
+    if (!DiskInstanceIsCurrent(disk, ExpectedInstance)) {
+        KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
+        return;
+    }
 
     KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
     switch (EventKind) {
@@ -191,6 +221,7 @@ DiskDeliverEventOrLatch(
         deliver = DiskTakeLatchedEventLocked(disk, &deliverKind, &deliverStatus);
     }
     KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
+    KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
 
     if (deliver) {
         DiskCompleteClaimedEventSlot(

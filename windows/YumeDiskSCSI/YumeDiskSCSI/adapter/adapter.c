@@ -168,8 +168,10 @@ DiskHandlePnpRequest(
     ULONG offset;
     PSRBEX_DATA exData;
     PSRBEX_DATA_PNP pnp;
+    PDEVICE_CONTEXT extension;
     UCHAR targetId;
 
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
     Srb->SrbStatus = SRB_STATUS_SUCCESS;
 
     if (Srb->NumSrbExData != 1 || Srb->SrbExDataOffset == NULL) {
@@ -219,19 +221,44 @@ DiskHandlePnpRequest(
     {
         /* 系统把该 unit 移除了（任务栏“安全删除硬件”/PnP remove）：在同一个
            结算入口里完成在途 I/O，并交付/暂存 TargetRemoved 事件，让应用把
-           盘转回未挂载。 */
+           盘转回未挂载。与 CreateDisk 复用 target 用 LifecycleBusy 互斥；
+           拿不到栅栏说明建盘正在进行，这次通知属于旧实例，直接跳过。 */
+        PYUME_DISK disk;
+        UINT64 instance;
         YUMEDISK_DISK_EVENT eventRecord;
 
-        RtlZeroMemory(&eventRecord, sizeof(eventRecord));
-        eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
-        DiskCompleteTargetPendingWithEvent(
-            DeviceExtension,
-            targetId,
-            STATUS_DEVICE_DOES_NOT_EXIST,
-            &eventRecord);
+        disk = &extension->Disk[targetId];
+        if (DiskTryAcquireTargetLifecycle(disk)) {
+            instance = DiskSnapshotInstance(disk);
+            /* SystemConfirmed 为 0 说明新实例还没被系统枚举过：这条系统
+               移除只能属于上一个实例，跳过结算和事件，避免清掉新盘的
+               在途 I/O。 */
+            if (disk->Configured &&
+                disk->Present &&
+                InterlockedCompareExchange(&disk->SystemConfirmed, 0, 0) != 0 &&
+                DiskInstanceIsCurrent(disk, instance)) {
+                RtlZeroMemory(&eventRecord, sizeof(eventRecord));
+                eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
+                DiskCompleteTargetPendingWithEvent(
+                    DeviceExtension,
+                    targetId,
+                    instance,
+                    STATUS_DEVICE_DOES_NOT_EXIST,
+                    &eventRecord);
+            }
+            DiskReleaseTargetLifecycle(disk);
+        }
         break;
     }
     case StorStartDevice:
+        /* 系统已经为这个实例创建/启动 unit：从这里起，移除通知可能是
+           新盘的，不再按“旧实例”丢弃。 */
+        if (targetId < extension->MaxTargets) {
+            InterlockedExchange(
+                &extension->Disk[targetId].SystemConfirmed,
+                1);
+        }
+        break;
     case StorQueryResourceRequirements:
     case StorFilterResourceRequirements:
         break;
@@ -280,9 +307,12 @@ DiskUnitControl(
     {
         /* 系统把该 LUN 从总线上移除（任务栏“安全删除硬件”、设备管理器
            卸载等）时 StorPort 走 HwUnitControl 通知，不走 PnP SRB。和 PnP
-           移除一样走唯一的结算入口：完成在途 I/O 并交付/暂存 TargetRemoved。 */
+           移除一样走唯一的结算入口，并受 LifecycleBusy 保护：建盘正在进行
+           时这次通知属于旧实例，跳过结算但仍向 StorPort 报成功。 */
         PSTOR_ADDRESS address;
         PSTOR_ADDR_BTL8 btl8;
+        PYUME_DISK disk;
+        UINT64 instance;
         YUMEDISK_DISK_EVENT eventRecord;
 
         address = (PSTOR_ADDRESS)Parameters;
@@ -300,13 +330,27 @@ DiskUnitControl(
             return ScsiUnitControlUnsuccessful;
         }
 
-        RtlZeroMemory(&eventRecord, sizeof(eventRecord));
-        eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
-        DiskCompleteTargetPendingWithEvent(
-            DeviceExtension,
-            btl8->Target,
-            STATUS_DEVICE_DOES_NOT_EXIST,
-            &eventRecord);
+        disk = &extension->Disk[btl8->Target];
+        if (DiskTryAcquireTargetLifecycle(disk)) {
+            instance = DiskSnapshotInstance(disk);
+            /* SystemConfirmed 为 0 说明新实例还没被系统枚举过：这条系统
+               移除只能属于上一个实例，跳过结算和事件，避免清掉新盘的
+               在途 I/O。 */
+            if (disk->Configured &&
+                disk->Present &&
+                InterlockedCompareExchange(&disk->SystemConfirmed, 0, 0) != 0 &&
+                DiskInstanceIsCurrent(disk, instance)) {
+                RtlZeroMemory(&eventRecord, sizeof(eventRecord));
+                eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
+                DiskCompleteTargetPendingWithEvent(
+                    DeviceExtension,
+                    btl8->Target,
+                    instance,
+                    STATUS_DEVICE_DOES_NOT_EXIST,
+                    &eventRecord);
+            }
+            DiskReleaseTargetLifecycle(disk);
+        }
         return ScsiUnitControlSuccess;
     }
     case ScsiUnitQueryBusType:
@@ -414,6 +458,9 @@ DiskStartStorageRequest(
 )
 {
     UCHAR targetId;
+    PDEVICE_CONTEXT extension;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
 
     switch (Srb->SrbFunction) {
 #ifdef SRB_FUNCTION_ABORT_COMMAND
@@ -429,7 +476,18 @@ DiskStartStorageRequest(
     case SRB_FUNCTION_RESET_BUS:
 #endif
         if (DiskExtractTargetId(Srb, &targetId)) {
-            DiskCompleteTargetPending(DeviceExtension, targetId, STATUS_CANCELLED);
+            UINT64 instance;
+
+            /* 单个 target 的 abort/reset 只结算它当前这个实例；target 在
+               复位期间被复用的话，按实例号丢弃，避免清掉新盘的请求。 */
+            instance = (targetId < extension->MaxTargets)
+                ? DiskSnapshotInstance(&extension->Disk[targetId])
+                : 0ull;
+            DiskCompleteTargetPending(
+                DeviceExtension,
+                targetId,
+                instance,
+                STATUS_CANCELLED);
         } else {
             DiskCompleteAllPending(DeviceExtension, STATUS_CANCELLED);
         }
@@ -533,16 +591,19 @@ DiskInitializeAdapter(
     KeInitializeSpinLock(&extension->SessionLock);
     KeInitializeSpinLock(&extension->ControlEndpointLock);
     extension->MaxTargets = YUMEDISK_MAX_TARGETS;
-    DiskInitializeQueueState(extension);
 
     for (index = 0; index < extension->MaxTargets; ++index) {
         KeInitializeSpinLock(&extension->Disk[index].BufferLock);
+        KeInitializeSpinLock(&extension->Disk[index].InstanceLock);
         KeInitializeSpinLock(&extension->Disk[index].Queue.ReadQueueLock);
         KeInitializeSpinLock(&extension->Disk[index].Queue.WriteQueueLock);
         KeInitializeSpinLock(&extension->Disk[index].EventSlot.Lock);
         ExInitializeRundownProtection(&extension->Disk[index].MediaRundown);
         extension->Disk[index].SectorSize = YUMEDISK_DEFAULT_SECTOR_SIZE;
     }
+
+    /* 队列重置会取 per-target 锁，所以放在锁初始化之后。 */
+    DiskInitializeQueueState(extension);
 
     return TRUE;
 }

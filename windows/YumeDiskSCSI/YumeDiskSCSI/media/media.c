@@ -181,6 +181,8 @@ DiskMediaTryServe(
     YUME_MEDIA_RESULT result;
     NTSTATUS status;
     ULONG completed;
+    BOOLEAN counted;
+    KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     if (TargetId >= extension->MaxTargets ||
@@ -196,7 +198,37 @@ DiskMediaTryServe(
         return FALSE;
     }
 
+    counted = FALSE;
+    if (Write) {
+        /* 直写不进 PendingWrites，用 per-target 计数让 STOP 的水位排空也能
+           等它。置 EjectPending 和这里取计数在同一把写队列锁下：要么这次
+           直写先计数、排空会等待，要么这里看到 EjectPending 后拒绝，交给
+           批量写入口返回 ABORTED COMMAND。复制结束后在同一把锁下减计数。 */
+        KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
+        if (DiskIsEjectPending(disk) ||
+            disk->Removing ||
+            !disk->Present ||
+            !disk->Configured) {
+            KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
+            ExReleaseRundownProtection(&disk->MediaRundown);
+            return FALSE;
+        }
+        disk->Queue.DirectWriteInFlight++;
+        counted = TRUE;
+        KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
+    }
+
     result = DiskMediaTransferLocked(disk, Lba, DataLength, (PUCHAR)Srb->DataBuffer, Write);
+
+    if (counted) {
+        /* 复制结束后在同一把写队列锁下复查并减计数：若这段期间 EjectPending
+           已经置位，本次写在置位前就被接受、数据已复制，排空等的正是这个
+           计数；减到 0 后 worker 才会继续交付 StopPending。 */
+        KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
+        (VOID)DiskIsEjectPending(disk);
+        disk->Queue.DirectWriteInFlight--;
+        KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
+    }
     ExReleaseRundownProtection(&disk->MediaRundown);
 
     switch (result) {

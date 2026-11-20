@@ -91,6 +91,10 @@ typedef struct _YUME_DISK_QUEUE_STATE {
     ULONG PostedWriteSlotCount;
     ULONG PendingWriteCount;
     ULONG WriteSlotPayloadBytes;
+    /* denseMem 直写在 HwStartIo 内同步完成，不进 PendingWrites，也不分配
+       EventId。STOP/flush 的水位排空必须把它一起算进去，否则弹出会在直写
+       还在复制时就开始接管。由 WriteQueueLock 保护。 */
+    ULONG DirectWriteInFlight;
     /* Group that was last served by DiskDrainReadSlots, so the next read goes
        to a different group and every worker keeps getting its share. */
     ULONG LastReadGroup;
@@ -135,9 +139,29 @@ typedef struct _YUME_DISK {
     EX_RUNDOWN_REF MediaRundown;
     BOOLEAN Configured;
     BOOLEAN Present;
-    BOOLEAN Removing;
+    /* Target 正在被宿主拆除：读写入口看到它就拒绝新请求。由 CreateDisk
+       在复用 target 时清掉。 */
+    volatile LONG Removing;
+    /* 实例号：每次 CreateDisk 复用 target 时递增。按 TargetId 异步到达的
+       结算、事件投递和弹出清理先在 InstanceLock 下取快照/复查；旧实例的
+       迟到操作看到实例号已变，只完成自己持有的对象，不再改动新盘的队列
+       和事件。 */
+    KSPIN_LOCK InstanceLock;
+    volatile LONG64 Instance;
+    /* 生命周期忙标志：CreateDisk 与宿主的 RemoveDisk 互斥；系统移除
+       （PnP SRB / HwUnitControl）处理期间它也保持占用。CreateDisk 遇到
+       旧的移除还在进行时直接返回 STATUS_DEVICE_BUSY，不去等，避免在
+       HwStartIo 里阻塞。 */
+    volatile LONG LifecycleBusy;
+    /* 系统已经枚举到这个实例（INQUIRY / PnP start）。CreateDisk 之后、系统
+       第一次枚举之前的移除通知只能属于上一个实例：PnP 请求不带实例号，
+       用这个标记把迟到的旧移除挡在新盘之外。由 InstanceLock 串行化递增，
+       枚举/移除路径用 Interlocked 读写。 */
+    volatile LONG SystemConfirmed;
     /* 弹出（START STOP UNIT, LoEj=1）已经在等待排空和接管 ack：新写在这里
-       被拒绝，排空计数因此只会减少，弹出不会被持续到达的写拖住。 */
+       被拒绝，排空计数因此只会减少，弹出不会被持续到达的写拖住。成功后
+       保留到 target 被移除或重置；失败时在完成 SRB 之前清除，重试不会被
+       上一次完成抹掉。 */
     volatile LONG EjectPending;
     BOOLEAN ReadOnly;
     BOOLEAN PendingDataChangedUa;
@@ -151,7 +175,7 @@ typedef struct _YUME_DISK {
        StopPending，应用回 AdoptStagingAck 时置 AdoptAckStatus 并 SetEvent。
        StopAckWaiting 只在 worker 等 ack 的窗口里为 1，迟到的 ack 不会改变状态。 */
     KEVENT AdoptAckEvent;
-    LONG AdoptAckStatus;
+    volatile LONG AdoptAckStatus;
     volatile LONG StopAckWaiting;
 } YUME_DISK, *PYUME_DISK;
 
@@ -163,6 +187,32 @@ DiskIsEjectPending(
 )
 {
     return Disk->EjectPending != 0;
+}
+
+/* 零表示“不校验实例”，只用于 session close / bus reset 这类覆盖全部 target
+   的路径。CreateDisk 之后实例号从 1 开始，所以 0 不会和真实实例冲突。 */
+static __inline
+UINT64
+DiskSnapshotInstance(
+    _In_ const PYUME_DISK Disk
+)
+{
+    return (UINT64)InterlockedCompareExchange64(
+        (volatile LONG64*)&Disk->Instance, 0, 0);
+}
+
+static __inline
+BOOLEAN
+DiskInstanceIsCurrent(
+    _In_ const PYUME_DISK Disk,
+    _In_ UINT64 Instance
+)
+{
+    if (Instance == 0ull) {
+        return TRUE;
+    }
+
+    return DiskSnapshotInstance(Disk) == Instance;
 }
 
 #define YUME_FLUSH_ALL_TARGETS 0xFFFFFFFFu
@@ -179,6 +229,9 @@ typedef struct _YUME_FLUSH_REQUEST {
     /* 入队时 NextEventId 的水位：只等这个编号之前的写被应用 ack，之后到达
        的新写不会拖住本次 flush。 */
     UINT64 WatermarkEventId;
+    /* 入队时的 target 实例号：worker 异步交付 StopPending、清 EjectPending
+       之前用它复查 target 是否已经被复用。 */
+    UINT64 Instance;
     BOOLEAN Stop;
 } YUME_FLUSH_REQUEST, *PYUME_FLUSH_REQUEST;
 

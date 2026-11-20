@@ -68,7 +68,9 @@ DiskHandleNotifyDataChanged(
 
 /* 应用回 AdoptStagingAck：唤醒正在等接管的弹出 SRB。
    没有等待者时（重复 ack、上一次弹出超时后才到的 ack）只确认命令本身成功，
-   不改变磁盘状态；下一次 DiskWaitStopAck 会先清掉事件和状态。 */
+   不改变磁盘状态；下一次 DiskWaitStopAck 会先清掉事件和状态。ack 本身不带
+   实例号，等待方在唤醒后用入队时保存的实例号复查 target 是否已被复用，
+   旧实例的等待不会去清新实例的 EjectPending。 */
 static
 NTSTATUS
 DiskHandleAdoptStagingAck(
@@ -135,12 +137,19 @@ DiskHandleCreateDisk(
     }
 
     disk = &Extension->Disk[request->TargetId];
+
+    /* 复用 target 前先拿生命周期栅栏：旧的系统移除/宿主 RemoveDisk 还在
+       结算时直接返回 BUSY，不在这里等待（HwStartIo 不能阻塞）。 */
+    if (!DiskTryAcquireTargetLifecycle(disk)) {
+        return STATUS_DEVICE_BUSY;
+    }
+
     if (disk->Present) {
+        DiskReleaseTargetLifecycle(disk);
         return STATUS_OBJECT_NAME_COLLISION;
     }
 
     DiskResetDiskStorage(disk);
-    DiskResetTargetQueueState(Extension, request->TargetId);
     diskSize = request->SectorCount * request->SectorSize;
 
     mediaBase = NULL;
@@ -154,10 +163,12 @@ DiskHandleCreateDisk(
             &mediaBase,
             &mediaSize);
         if (!NT_SUCCESS(status)) {
+            DiskReleaseTargetLifecycle(disk);
             return status;
         }
         if ((UINT64)mediaSize < diskSize) {
             MmUnmapViewInSystemSpace(mediaBase);
+            DiskReleaseTargetLifecycle(disk);
             return STATUS_INVALID_PARAMETER;
         }
 
@@ -178,6 +189,10 @@ DiskHandleCreateDisk(
         }
     }
 
+    /* 递增实例号并清空旧实例的队列/latch；此后旧实例的异步结算看到实例号
+       已变，不会改动这里的新盘。 */
+    DiskBeginTargetInstance(Extension, request->TargetId);
+
     disk->SectorSize = request->SectorSize;
     disk->ReadSplitBytes = request->ReadSplitBytes;
     disk->SectorCount = request->SectorCount;
@@ -191,10 +206,17 @@ DiskHandleCreateDisk(
        page-aligned size of the mapped view. */
     disk->MediaSize = (mediaBase != NULL) ? diskSize : 0;
     KeReleaseSpinLock(&disk->BufferLock, oldIrql);
-    disk->Removing = FALSE;
+
+    /* 可见性和 Removing 在 InstanceLock 内一起切换：读写入口要么看到旧
+       实例已拆除，要么看到新实例完整可见。 */
+    KeAcquireSpinLock(&disk->InstanceLock, &oldIrql);
+    InterlockedExchange(&disk->Removing, FALSE);
     disk->Configured = TRUE;
     disk->Present = TRUE;
     disk->PendingDataChangedUa = FALSE;
+    KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
+
+    DiskReleaseTargetLifecycle(disk);
 
     DiskInitMessageStatus(Message, YumeDiskCommandCreateDisk, STATUS_SUCCESS, 0);
     StorPortNotification(BusChangeDetected, DeviceExtension, 0);
@@ -210,6 +232,8 @@ DiskHandleRemoveDisk(
 )
 {
     PYUMEDISK_REMOVE_DISK request;
+    PYUME_DISK disk;
+    UINT64 instance;
 
     if (Message->Header.PayloadLength < sizeof(YUMEDISK_REMOVE_DISK)) {
         return STATUS_INVALID_PARAMETER;
@@ -221,10 +245,25 @@ DiskHandleRemoveDisk(
         return STATUS_INVALID_PARAMETER;
     }
 
+    disk = &Extension->Disk[request->TargetId];
+    /* 和 CreateDisk 复用 target 互斥；拿不到说明建盘正在进行。 */
+    if (!DiskTryAcquireTargetLifecycle(disk)) {
+        return STATUS_DEVICE_BUSY;
+    }
+
+    /* 先取实例号再拆除：结算只摘除这个实例的请求，target 在结算期间被
+       复用也不会动到新盘的队列。 */
+    instance = DiskSnapshotInstance(disk);
     if (!DiskDeactivateTarget(Extension, request->TargetId)) {
+        DiskReleaseTargetLifecycle(disk);
         return STATUS_NOT_FOUND;
     }
-    DiskCompleteTargetPending(DeviceExtension, request->TargetId, STATUS_DEVICE_NOT_CONNECTED);
+    DiskCompleteTargetPending(
+        DeviceExtension,
+        request->TargetId,
+        instance,
+        STATUS_DEVICE_NOT_CONNECTED);
+    DiskReleaseTargetLifecycle(disk);
 
     DiskInitMessageStatus(Message, YumeDiskCommandRemoveDisk, STATUS_SUCCESS, 0);
     StorPortNotification(BusChangeDetected, DeviceExtension, 0);

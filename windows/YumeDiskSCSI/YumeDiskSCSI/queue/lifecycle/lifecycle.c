@@ -6,23 +6,19 @@
 #include "..\\write\\write.h"
 #include "..\\..\\core\\memory.h"
 
+/* 调用者持有 target 的 InstanceLock。三个队列各自用自己的锁，锁顺序固定为
+   InstanceLock -> EventSlot/ReadQueue/WriteQueue。CreateDisk 复用 target 时
+   在 InstanceLock 内调用，事件投递和 pending 结算也在同一把锁下复查实例号，
+   所以重置不会和旧实例的迟到操作交错。 */
 static
 VOID
-DiskResetQueueTargetState(
+DiskResetQueueTargetStateLocked(
     _Inout_ PYUME_DISK Disk
 )
 {
-    InitializeListHead(&Disk->Queue.PostedReadBatches);
-    InitializeListHead(&Disk->Queue.PendingReads);
-    InitializeListHead(&Disk->Queue.PostedWriteBatches);
-    InitializeListHead(&Disk->Queue.PendingWrites);
-    Disk->Queue.PostedReadSlotCount = 0;
-    Disk->Queue.PendingReadCount = 0;
-    Disk->Queue.PendingReadIssuedCount = 0;
-    Disk->Queue.PostedWriteSlotCount = 0;
-    Disk->Queue.PendingWriteCount = 0;
-    Disk->Queue.WriteSlotPayloadBytes = 0;
-    Disk->Queue.LastReadGroup = 0;
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&Disk->EventSlot.Lock, &oldIrql);
     Disk->EventSlot.PendingSrb = NULL;
     Disk->EventSlot.PendingToken = 0ull;
     Disk->EventSlot.PendingCompletionContext = 0ull;
@@ -30,13 +26,33 @@ DiskResetQueueTargetState(
     Disk->EventSlot.SlotId = 0ull;
     Disk->EventSlot.KernelVa = 0ull;
     Disk->EventSlot.Capacity = 0u;
-    Disk->EjectPending = 0;
     Disk->PendingStopEvent = 0;
     Disk->PendingStopEventStatus = 0;
     Disk->PendingTargetRemoved = 0;
     Disk->PendingTargetRemovedStatus = 0;
-    Disk->AdoptAckStatus = STATUS_PENDING;
-    Disk->StopAckWaiting = 0;
+    InterlockedExchange(&Disk->AdoptAckStatus, STATUS_PENDING);
+    InterlockedExchange(&Disk->StopAckWaiting, 0);
+    InterlockedExchange(&Disk->SystemConfirmed, 0);
+    KeReleaseSpinLock(&Disk->EventSlot.Lock, oldIrql);
+
+    KeAcquireSpinLock(&Disk->Queue.ReadQueueLock, &oldIrql);
+    InitializeListHead(&Disk->Queue.PostedReadBatches);
+    InitializeListHead(&Disk->Queue.PendingReads);
+    Disk->Queue.PostedReadSlotCount = 0;
+    Disk->Queue.PendingReadCount = 0;
+    Disk->Queue.PendingReadIssuedCount = 0;
+    Disk->Queue.LastReadGroup = 0;
+    KeReleaseSpinLock(&Disk->Queue.ReadQueueLock, oldIrql);
+
+    KeAcquireSpinLock(&Disk->Queue.WriteQueueLock, &oldIrql);
+    InitializeListHead(&Disk->Queue.PostedWriteBatches);
+    InitializeListHead(&Disk->Queue.PendingWrites);
+    Disk->Queue.PostedWriteSlotCount = 0;
+    Disk->Queue.PendingWriteCount = 0;
+    Disk->Queue.WriteSlotPayloadBytes = 0;
+    Disk->Queue.DirectWriteInFlight = 0;
+    InterlockedExchange(&Disk->EjectPending, 0);
+    KeReleaseSpinLock(&Disk->Queue.WriteQueueLock, oldIrql);
 }
 
 static
@@ -44,6 +60,7 @@ VOID
 DiskCompleteTargetPendingInternal(
     _In_ PVOID DeviceExtension,
     _In_ ULONG TargetId,
+    _In_ UINT64 ExpectedInstance,
     _In_ NTSTATUS IoStatus,
     _In_ NTSTATUS EventSlotStatus,
     _In_opt_ const YUMEDISK_DISK_EVENT* EventRecord
@@ -55,6 +72,7 @@ DiskCompleteTargetPendingInternal(
     LIST_ENTRY readBatches;
     LIST_ENTRY writeRequests;
     LIST_ENTRY writeBatches;
+    KIRQL instanceIrql;
     KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
@@ -63,6 +81,16 @@ DiskCompleteTargetPendingInternal(
     }
 
     disk = &extension->Disk[TargetId];
+
+    /* 实例号检查和列表摘除在同一把锁内完成：CreateDisk 复用 target 时也
+       在这把锁内递增实例号并重置队列，旧 PnP 移除/宿主 RemoveDisk 的结算
+       因此不会摘到新实例的请求。 */
+    KeAcquireSpinLock(&disk->InstanceLock, &instanceIrql);
+    if (!DiskInstanceIsCurrent(disk, ExpectedInstance)) {
+        KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
+        return;
+    }
+
     InitializeListHead(&readRequests);
     InitializeListHead(&readBatches);
     InitializeListHead(&writeRequests);
@@ -104,6 +132,8 @@ DiskCompleteTargetPendingInternal(
     disk->Queue.WriteSlotPayloadBytes = 0;
     KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
 
+    KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
+
     while (!IsListEmpty(&readRequests)) {
         PYUME_READ_REQUEST request;
 
@@ -137,35 +167,49 @@ DiskCompleteTargetPendingInternal(
         DiskCompleteWriteBatch(DeviceExtension, batch, batch->NextSlot, 0u, IoStatus);
     }
 
-    /* 有事件记录时走 latch：没有挂起的 slot 也不会丢，等应用下一次投递。 */
+    /* 有事件记录时走 latch：没有挂起的 slot 也不会丢，等应用下一次投递。
+       投递函数会再查一次实例号：如果 target 在结算期间被复用，旧实例的
+       TargetRemoved/StopPending 直接丢弃。 */
     if (EventRecord != NULL) {
         DiskDeliverEventOrLatch(
             DeviceExtension,
             TargetId,
+            ExpectedInstance,
             EventRecord->EventKind,
             EventRecord->Status);
     } else {
-        DiskCompletePendingEventSlot(DeviceExtension, TargetId, EventSlotStatus, NULL);
+        DiskCompletePendingEventSlot(
+            DeviceExtension,
+            TargetId,
+            ExpectedInstance,
+            EventSlotStatus,
+            NULL);
     }
 }
 
 VOID
-DiskResetTargetQueueState(
+DiskBeginTargetInstance(
     _In_ PVOID DeviceExtension,
     _In_ ULONG TargetId
 )
 {
     PDEVICE_CONTEXT extension;
+    PYUME_DISK disk;
+    KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     if (TargetId >= extension->MaxTargets) {
         return;
     }
 
-    /* A target id can be reused right after RemoveDisk. Clearing the latches
-       here keeps a late TargetRemoved for the previous instance from being
-       delivered to the new disk. */
-    DiskResetQueueTargetState(&extension->Disk[TargetId]);
+    disk = &extension->Disk[TargetId];
+
+    /* 先递增实例号再重置状态：旧的异步操作即使已经取了快照，也会在
+       InstanceLock 内发现自己不是当前实例而退出。 */
+    KeAcquireSpinLock(&disk->InstanceLock, &oldIrql);
+    (VOID)InterlockedIncrement64(&disk->Instance);
+    DiskResetQueueTargetStateLocked(disk);
+    KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
 }
 
 VOID
@@ -178,7 +222,8 @@ DiskInitializeQueueState(
     Extension->NextEventId = 0;
 
     for (index = 0; index < Extension->MaxTargets; ++index) {
-        DiskResetQueueTargetState(&Extension->Disk[index]);
+        /* 锁由 DiskInitializeAdapter 在本函数之前初始化。 */
+        DiskResetQueueTargetStateLocked(&Extension->Disk[index]);
         KeInitializeEvent(
             &Extension->Disk[index].AdoptAckEvent,
             NotificationEvent,
@@ -193,10 +238,13 @@ DiskFreeQueuedState(
 {
     PDEVICE_CONTEXT extension;
     ULONG index;
+    KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     for (index = 0; index < extension->MaxTargets; ++index) {
-        DiskResetQueueTargetState(&extension->Disk[index]);
+        KeAcquireSpinLock(&extension->Disk[index].InstanceLock, &oldIrql);
+        DiskResetQueueTargetStateLocked(&extension->Disk[index]);
+        KeReleaseSpinLock(&extension->Disk[index].InstanceLock, oldIrql);
     }
 }
 
@@ -204,12 +252,14 @@ VOID
 DiskCompleteTargetPending(
     _In_ PVOID DeviceExtension,
     _In_ ULONG TargetId,
+    _In_ UINT64 ExpectedInstance,
     _In_ NTSTATUS Status
 )
 {
     DiskCompleteTargetPendingInternal(
         DeviceExtension,
         TargetId,
+        ExpectedInstance,
         Status,
         Status,
         NULL);
@@ -219,6 +269,7 @@ VOID
 DiskCompleteTargetPendingWithEvent(
     _In_ PVOID DeviceExtension,
     _In_ ULONG TargetId,
+    _In_ UINT64 ExpectedInstance,
     _In_ NTSTATUS IoStatus,
     _In_ const YUMEDISK_DISK_EVENT* EventRecord
 )
@@ -226,6 +277,7 @@ DiskCompleteTargetPendingWithEvent(
     DiskCompleteTargetPendingInternal(
         DeviceExtension,
         TargetId,
+        ExpectedInstance,
         IoStatus,
         STATUS_SUCCESS,
         EventRecord);
@@ -242,7 +294,8 @@ DiskCompleteAllPending(
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     for (index = 0; index < extension->MaxTargets; ++index) {
-        DiskCompleteTargetPending(DeviceExtension, index, Status);
+        /* 0 表示不校验实例：session close / bus reset 覆盖所有 target。 */
+        DiskCompleteTargetPending(DeviceExtension, index, 0ull, Status);
     }
 }
 
@@ -274,18 +327,24 @@ DiskTargetDrainedToWatermark(
     }
 
     /* 只等编号不大于水位的写：水位之后到达的写属于下一次 flush，不能把它
-       算进本次排空，否则持续写入会让 SYNCHRONIZE CACHE 永远等下去。 */
+       算进本次排空，否则持续写入会让 SYNCHRONIZE CACHE 永远等下去。
+       denseMem 直写没有 EventId，只要在途就要等；EjectPending 在同一把锁
+       内置位后新的直写不再进入，所以计数只减不增。 */
     drained = TRUE;
     KeAcquireSpinLock(&Extension->Disk[TargetId].Queue.WriteQueueLock, &oldIrql);
-    for (entry = Extension->Disk[TargetId].Queue.PendingWrites.Flink;
-         entry != &Extension->Disk[TargetId].Queue.PendingWrites;
-         entry = entry->Flink) {
-        PYUME_WRITE_REQUEST request;
+    if (Extension->Disk[TargetId].Queue.DirectWriteInFlight != 0) {
+        drained = FALSE;
+    } else {
+        for (entry = Extension->Disk[TargetId].Queue.PendingWrites.Flink;
+             entry != &Extension->Disk[TargetId].Queue.PendingWrites;
+             entry = entry->Flink) {
+            PYUME_WRITE_REQUEST request;
 
-        request = CONTAINING_RECORD(entry, YUME_WRITE_REQUEST, Link);
-        if (request->EventId <= WatermarkEventId) {
-            drained = FALSE;
-            break;
+            request = CONTAINING_RECORD(entry, YUME_WRITE_REQUEST, Link);
+            if (request->EventId <= WatermarkEventId) {
+                drained = FALSE;
+                break;
+            }
         }
     }
     KeReleaseSpinLock(&Extension->Disk[TargetId].Queue.WriteQueueLock, oldIrql);
@@ -346,12 +405,14 @@ DiskWaitFlushDrained(
 /* 弹出 SRB 的第二段等待：先在途写排空（DiskWaitFlushDrained），
    再交付 StopPending 让应用把 staging 接管到自己的缓冲，等它回
    AdoptStagingAck。3 秒内没有 ack 或 ack 报错都按弹出失败处理：
-   撤掉还没交付的事件，设备保留，应用状态不变。 */
+   撤掉还没交付的事件，设备保留，应用状态不变。事件、撤事件都用入队时
+   的实例号复查，target 复用后旧实例的等待不会碰新盘。 */
 static
 BOOLEAN
 DiskWaitStopAck(
     _In_ PDEVICE_CONTEXT Extension,
-    _In_ ULONG TargetId
+    _In_ ULONG TargetId,
+    _In_ UINT64 Instance
 )
 {
     LARGE_INTEGER timeout;
@@ -364,13 +425,18 @@ DiskWaitStopAck(
     }
 
     disk = &Extension->Disk[TargetId];
+    if (!DiskInstanceIsCurrent(disk, Instance)) {
+        return FALSE;
+    }
+
     KeClearEvent(&disk->AdoptAckEvent);
-    disk->AdoptAckStatus = STATUS_PENDING;
+    InterlockedExchange(&disk->AdoptAckStatus, STATUS_PENDING);
     InterlockedExchange(&disk->StopAckWaiting, 1);
 
     DiskDeliverEventOrLatch(
         Extension,
         TargetId,
+        Instance,
         YumeDiskDiskEventStopPending,
         STATUS_SUCCESS);
 
@@ -384,9 +450,14 @@ DiskWaitStopAck(
     InterlockedExchange(&disk->StopAckWaiting, 0);
 
     accepted = status == STATUS_SUCCESS && disk->AdoptAckStatus == STATUS_SUCCESS;
+    /* 等待期间 target 可能已经被复用：旧实例的弹出不能算成功，否则会去清
+       新实例的 EjectPending。 */
+    if (!DiskInstanceIsCurrent(disk, Instance)) {
+        accepted = FALSE;
+    }
     if (!accepted) {
         /* 应用可能已经把记录移出 staging；驱动按失败处理，事件不能再补发。 */
-        DiskDiscardStopEvent(Extension, TargetId);
+        DiskDiscardStopEvent(Extension, TargetId, Instance);
     }
     return accepted;
 }
@@ -400,17 +471,30 @@ DiskCompleteFlushRequest(
 )
 {
     PSTORAGE_REQUEST_BLOCK srb;
+    KIRQL oldIrql;
+    BOOLEAN current;
 
     srb = (PSTORAGE_REQUEST_BLOCK)Request->Srb;
+
+    if (Request->Stop && Request->TargetId < Extension->MaxTargets) {
+        PYUME_DISK disk;
+
+        disk = &Extension->Disk[Request->TargetId];
+        KeAcquireSpinLock(&disk->InstanceLock, &oldIrql);
+        current = DiskInstanceIsCurrent(disk, Request->Instance);
+        if (current && !Success) {
+            /* 失败要允许下一次弹出重走：在完成 SRB 之前清 EjectPending，
+               classpnp 收到失败后重新下发的 STOP 会再次置位，不会被这里
+               的清除抹掉。成功则保留，由系统随后的 unit 移除或 target
+               重置来清。 */
+            InterlockedExchange(&disk->EjectPending, 0);
+        }
+        KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
+    }
+
     if (srb != NULL) {
         srb->SrbStatus = Success ? SRB_STATUS_SUCCESS : SRB_STATUS_ERROR;
         StorPortNotification(RequestComplete, Extension, srb);
-    }
-
-    /* 弹出等待结束（成功或失败）后重新接受写：失败时设备保留，成功时系统
-       随后移除 unit，由移除路径继续拒绝。 */
-    if (Request->Stop && Request->TargetId < Extension->MaxTargets) {
-        InterlockedExchange(&Extension->Disk[Request->TargetId].EjectPending, 0);
     }
 }
 
@@ -476,13 +560,29 @@ DiskFlushThread(
             BOOLEAN drained;
 
             request = CONTAINING_RECORD(RemoveHeadList(&local), YUME_FLUSH_REQUEST, Link);
+            /* target 在排队后已经被移除或复用：旧请求不再等这个实例的写，
+               直接按成功完成，也不能交付 StopPending 或清新实例的状态。 */
+            if (request->TargetId != YUME_FLUSH_ALL_TARGETS &&
+                request->TargetId < extension->MaxTargets &&
+                (!DiskIsTargetVisible(extension, (UCHAR)request->TargetId) ||
+                 !DiskInstanceIsCurrent(
+                     &extension->Disk[request->TargetId],
+                     request->Instance))) {
+                DiskCompleteFlushRequest(extension, request, TRUE);
+                DiskFree(request);
+                continue;
+            }
+
             drained = DiskWaitFlushDrained(
                 extension,
                 request->TargetId,
                 request->WatermarkEventId,
                 request->TimeoutMs);
             if (drained && request->Stop) {
-                drained = DiskWaitStopAck(extension, request->TargetId);
+                drained = DiskWaitStopAck(
+                    extension,
+                    request->TargetId,
+                    request->Instance);
             }
             DiskCompleteFlushRequest(extension, request, drained);
             DiskFree(request);
@@ -566,6 +666,7 @@ DiskQueueAdoptEjectSrb(
     PDEVICE_CONTEXT extension;
     PYUME_FLUSH_REQUEST request;
     KIRQL oldIrql;
+    KIRQL instanceIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     if (extension->FlushThreadHandle == NULL ||
@@ -582,13 +683,25 @@ DiskQueueAdoptEjectSrb(
     request->TargetId = TargetId;
     request->TimeoutMs = YUME_STOP_DRAIN_TIMEOUT_MS;
     request->Stop = TRUE;
-    /* 在写队列锁内置位并取水位：已入队的写 EventId 都不大于水位，之后
-       到达的写在 DiskQueueWriteSrb 的同一把锁下看到 EjectPending 而被拒绝。 */
+    /* 在 InstanceLock 下确认 target 仍是当前实例，再在写队列锁内置位并取
+       水位：已入队的写 EventId 都不大于水位，之后到达的写（批量写和
+       denseMem 直写）在同一把锁下看到 EjectPending 而被拒绝。两层锁顺序
+       固定为 InstanceLock -> WriteQueueLock。 */
+    KeAcquireSpinLock(&extension->Disk[TargetId].InstanceLock, &instanceIrql);
+    if (!DiskIsTargetVisible(extension, (UCHAR)TargetId) ||
+        extension->Disk[TargetId].Removing) {
+        KeReleaseSpinLock(&extension->Disk[TargetId].InstanceLock, instanceIrql);
+        DiskFree(request);
+        return FALSE;
+    }
+
     KeAcquireSpinLock(&extension->Disk[TargetId].Queue.WriteQueueLock, &oldIrql);
     InterlockedExchange(&extension->Disk[TargetId].EjectPending, 1);
+    request->Instance = DiskSnapshotInstance(&extension->Disk[TargetId]);
     request->WatermarkEventId =
         (UINT64)InterlockedCompareExchange64(&extension->NextEventId, 0, 0);
     KeReleaseSpinLock(&extension->Disk[TargetId].Queue.WriteQueueLock, oldIrql);
+    KeReleaseSpinLock(&extension->Disk[TargetId].InstanceLock, instanceIrql);
 
     KeAcquireSpinLock(&extension->FlushLock, &oldIrql);
     InsertTailList(&extension->FlushList, &request->Link);
@@ -624,6 +737,7 @@ DiskQueueFlushSrb(
     if (TargetId != YUME_FLUSH_ALL_TARGETS && TargetId < extension->MaxTargets) {
         /* 单 target flush：在写队列锁下取水位，已入队的写都落在水位之前。 */
         KeAcquireSpinLock(&extension->Disk[TargetId].Queue.WriteQueueLock, &oldIrql);
+        request->Instance = DiskSnapshotInstance(&extension->Disk[TargetId]);
         request->WatermarkEventId =
             (UINT64)InterlockedCompareExchange64(&extension->NextEventId, 0, 0);
         KeReleaseSpinLock(&extension->Disk[TargetId].Queue.WriteQueueLock, oldIrql);

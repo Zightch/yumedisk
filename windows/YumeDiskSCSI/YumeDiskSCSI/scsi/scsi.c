@@ -657,6 +657,8 @@ DiskHandleScsiCdb(
         DiskHandleReportLuns(DataBuffer, transferLength, DataTransferLength, SrbStatus);
         break;
     case SCSIOP_INQUIRY:
+        /* 系统开始枚举这个实例：此后到达的移除通知才可能属于新盘。 */
+        InterlockedExchange(&disk->SystemConfirmed, 1);
         DiskHandleInquiry(DataBuffer, transferLength, Cdb, DataTransferLength, SrbStatus);
         if (*SrbStatus == SRB_STATUS_SUCCESS) {
             /* StorPort only accepts a queue depth once the LUN has answered
@@ -786,17 +788,20 @@ DiskHandleScsiCdb(
         }
 
         /* NO_FLUSH=1 不要求先写完缓存，IMMED=1 要求立刻回状态：两种都不进入
-           排空和接管，直接成功。EjectPending 仍然置位，后续写被拒绝；系统
-           收到成功后移除 unit。 */
+           排空和接管，直接成功。EjectPending 置位后新写继续被拒绝，并保留到
+           系统移除 unit 或 target 被重置；这里不清，避免系统随后的移除流程
+           之间又接受写。 */
         if ((cdbBytes[4] & 0x04u) != 0u || (cdbBytes[1] & 0x01u) != 0u) {
             InterlockedExchange(&disk->EjectPending, 1);
             *DataTransferLength = 0;
             break;
         }
 
-        /* LoEj=1 是系统弹出：交给 worker 先等在途写排空，再让应用把 staging
-           接管到自己的缓冲（StopPending），收到 AdoptStagingAck 才完成 SRB。
-           排空超时或接管失败按弹出失败完成，设备保留。 */
+        /* LoEj=1 是系统弹出：交给 worker 先等在途写（含 denseMem 直写）
+           排空，再让应用把 staging 接管到自己的缓冲（StopPending），收到
+           AdoptStagingAck 才完成 SRB。排空超时或接管失败按弹出失败完成，
+           设备保留；失败路径在完成 SRB 之前清 EjectPending，重试不会被
+           上一次完成抹掉。 */
         if (DiskQueueAdoptEjectSrb(DeviceExtension, Srb, TargetId)) {
             *DataTransferLength = 0;
             *SrbStatus = SRB_STATUS_PENDING;
@@ -889,7 +894,8 @@ DiskHandleScsiCdb(
     case SCSIOP_WRITE:
     case SCSIOP_WRITE12:
     case SCSIOP_WRITE16:
-        /* 弹出等待期间不再接收写：直写 media 的路径也在这里被挡住。 */
+        /* 弹出等待期间不再接收写。这里挡批量写；DiskMediaTryServe 在写
+           队列锁内会再查一次同一字段，挡住直写。 */
         if (DiskIsEjectPending(disk)) {
             *SrbStatus = SRB_STATUS_ERROR;
             *ScsiStatus = SCSISTAT_CHECK_CONDITION;
