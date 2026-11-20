@@ -8,6 +8,15 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Windows PowerShell 5.1 launched from a shell that inherited PowerShell 7's
+# PSModulePath autoloads the wrong Microsoft.PowerShell.Security and fails with
+# a TypeData conflict, leaving Get-AuthenticodeSignature unavailable. Load the
+# module that ships with the running host instead.
+$securityModule = Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'
+if (Test-Path -LiteralPath $securityModule -PathType Leaf) {
+    Import-Module -Name $securityModule -ErrorAction Stop
+}
+
 function Get-FullPath {
     param([string]$Path)
 
