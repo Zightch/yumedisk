@@ -274,7 +274,7 @@ pub(super) unsafe extern "C" fn host_read_source(
     cannot both win: whoever took the counter second sees the other one and
     backs out, so a handed-out source pointer never aliases that copy. */
     if runtime_guard.direct_writes.load(Ordering::Acquire) != 0 {
-        let _ = runtime_guard.media_readers.fetch_update(
+        let _ = runtime_guard.media_readers.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |count| Some(count.saturating_sub(1)),
@@ -299,7 +299,7 @@ pub(super) unsafe extern "C" fn host_release_read_sources(disk_ctx: *mut c_void,
     let _ =
         runtime_guard
             .media_readers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 Some(count.saturating_sub(lease_count as usize))
             });
 }
@@ -352,7 +352,7 @@ pub(super) unsafe extern "C" fn host_write_target(
     counter second sees the other one and backs out, so a handed-out source
     pointer never aliases this copy. */
     if runtime_guard.media_readers.load(Ordering::Acquire) != 0 {
-        let _ = runtime_guard.direct_writes.fetch_update(
+        let _ = runtime_guard.direct_writes.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |count| Some(count.saturating_sub(1)),
@@ -378,7 +378,7 @@ pub(super) unsafe extern "C" fn host_release_write_targets(
     let _ =
         runtime_guard
             .direct_writes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 Some(count.saturating_sub(target_count as usize))
             });
 }

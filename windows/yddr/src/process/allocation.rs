@@ -39,7 +39,7 @@ impl AllocationSampler {
         self.counters
             .freed_bytes
             .fetch_add(bytes, Ordering::Relaxed);
-        let _ = self.counters.live_bytes.fetch_update(
+        let _ = self.counters.live_bytes.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |current| Some(current.saturating_sub(bytes)),
@@ -58,7 +58,7 @@ impl AllocationSampler {
 }
 
 fn saturating_add(target: &AtomicU64, value: u64) {
-    let _ = target.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+    let _ = target.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         Some(current.saturating_add(value))
     });
 }

@@ -449,7 +449,7 @@ impl SessionRecorder {
 
     fn reserve_final_event_bytes(&self, bytes: u64) -> bool {
         self.final_event_budget_remaining
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
                 remaining.checked_sub(bytes)
             })
             .is_ok()
@@ -457,7 +457,7 @@ impl SessionRecorder {
 
     fn reserve_incident_event_bytes(&self, bytes: u64) -> bool {
         self.incident_event_budget_remaining
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
                 remaining.checked_sub(bytes)
             })
             .is_ok()

@@ -52,7 +52,7 @@ pub(super) fn request_range(op_code: ClientOperationCode, payload: &[u8]) -> (u6
 }
 
 pub(super) fn decrement_saturating(counter: &AtomicU32) {
-    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         Some(current.saturating_sub(1))
     });
 }

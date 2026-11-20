@@ -1127,7 +1127,7 @@ impl DiagnosticProvider for BlockingStartProvider {
 
 fn consume_failure(counter: &AtomicUsize) -> bool {
     counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             current.checked_sub(1)
         })
         .is_ok()
