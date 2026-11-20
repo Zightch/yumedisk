@@ -43,7 +43,10 @@
 - 人工丢弃关闭消息的测试（SCSI 侧不回 `RemoveAllDisks(close)`）中，进程在 30 s
   后仍然卡在终止态。说明除了 slot 之外还有别的挂起请求让 KMDF 文件对象无法删除；
   最可能是 `WriteAckBatch` 这类只走 `InFlightRequestCount`、没有进入活动表的同步
-  请求。当前有界关闭和 abandon 已经实现，但这条人工无响应场景还未通过。
+  请求。
+- 最终构建上的正常退出带盘（stdin EOF）同样失败：`WaitForExit(20000)` 返回 False，
+  但 `Get-Disk` 已无 YumeDisk、关闭消息的 target 移除生效。卡点在关闭后半段，
+  不在关闭消息本身。
 
 ## 3. 工作内容（按顺序）
 
