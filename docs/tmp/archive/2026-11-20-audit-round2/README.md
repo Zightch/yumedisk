@@ -21,4 +21,4 @@
 
 已确定约束：`mkfs --new 64` 继续成功；NTFS 的 64 MiB 下限指整个镜像文件大小，不计分区表和文件系统的额外占用。
 
-本轮未执行：VM 实机回归（W1–W11 的驱动/宿主行为由构建门、单元测试和探针构建覆盖）。
+VM 回归：Layer2 target 复用 2 轮 latch_reset=verified；Layer3 弹出 `attempt=1` 成功，延迟 ack 的 `attempt=2` 被 `0xC000000D` 拒绝后 `attempt=3` 重试成功；rust-cli 正常退出与强制终止均无挂死，30 分钟内无 BugCheck 1001。
