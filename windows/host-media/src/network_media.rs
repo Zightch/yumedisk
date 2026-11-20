@@ -624,8 +624,12 @@ impl Drop for NetworkMediaInner {
         } = path
         {
             if self.discard_pending.load(Ordering::Acquire) {
-                /* 用户已经接受丢弃：唤醒等待网络的 worker，直接销毁 cache。 */
-                let _ = session.close();
+                /* 用户已经接受丢弃：唤醒等待网络的 worker，直接销毁 cache。
+                   连接仍然可用时保留逻辑 session，宿主可以在冷拔后直接重挂；
+                   只有连接已经不可用时才关闭，避免 worker 永久等待。 */
+                if !session.is_connection_alive() || session.ensure_usable().is_err() {
+                    let _ = session.close();
+                }
                 drop(cache);
                 let _ = fs::remove_dir_all(temp_dir);
                 return;
