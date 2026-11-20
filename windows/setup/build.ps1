@@ -256,6 +256,11 @@ function Copy-DriverPackageSkeleton {
         Remove-Item -Force
     Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.cer' -ErrorAction SilentlyContinue |
         Remove-Item -Force
+    # The disk policy INF ships as its own package; Inf2Cat would otherwise build a
+    # second catalog for it inside this one.
+    Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.inf' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ine ($PackageName + '.inf') } |
+        Remove-Item -Force
 
     $targetSys = Join-Path $DestinationPackageDir ($PackageName + '.sys')
     Copy-Item -LiteralPath $ReplacementSysPath -Destination $targetSys -Force
