@@ -656,6 +656,86 @@ INF 在设备硬件键写入 `RemovalPolicy=3`（`ExpectSurpriseRemoval`），�
   attestation 或 WHQL 签名，否则用户机器跨过评估期后同样被拦截。
 - 后续 Windows 功能更新可能重新下发该策略，届时重跑一次即可。
 
+### 3.14 会话关闭卡死、0x139 列表损坏与访问违例（2026-11-20）
+
+这一轮从“强杀客户端后进程卡在终止态”出发，依次查出了应用 worker 漏网请求、活动请求表
+重复摘除和关闭消息 IRP 生命周期三个问题，最后在 VM 上把 `rm`、正常退出和强杀都跑通。
+
+**现象**
+
+- 强杀挂载中的 `rust-cli`：进程从常规进程列表消失，`taskkill` 报“没有正在运行的实例”，
+  但 `Get-CimInstance Win32_Process` 仍能看到，线程和句柄都在；单实例互斥量、exe 文件
+  句柄和控制设备句柄不释放，新 CLI 一启动就退出，覆盖 exe 失败。
+- `rm target=0` 和带盘正常退出：磁盘已经消失，但 CLI 线程停在 `Wait Executive`，
+  强杀无法结束，只能重启 VM。
+- 继续测试后出现 `0x139`、`0x50`、`0x7E` 蓝屏，其中一次进入开机蓝屏循环。
+
+**排查路径**
+
+1. **KMDF 文件清理无界等待**：进程终止关闭控制设备句柄后，`ControlEvtFileCleanup`
+   → `ControlSessionCleanup` 先 `WdfTimerStop(..., TRUE)` 停看门狗，再用
+   `ControlSessionDrainCounter` 无超时等 `InFlightRequestCount` / `PendingSlotCount`
+   归零。miniport 不完成挂起 slot 时 cleanup 永不返回，文件对象关闭不结束，进程卡在
+   终止态。看门狗只覆盖“句柄还开着但心跳停了”，且自己的收尾也调用同一套无界 drain。
+2. **RemoveDisk 卡在 worker 停止**：BackendRust 只打印 `[remove] before AkRemoveDisk`；
+   KMDF 在 `ControlProxyMessage` 前后的 stage 30/31 都存在，说明 miniport 的 RemoveDisk
+   已完成、KMDF 转发已返回；AppKernel 的 worker 停止日志只有 `join-read-start`。
+   结论：`AkRemoveDisk` 卡在 `AkDiskStopWorkers` 等读 worker。
+3. **读批漏网请求**：读 worker 的 `READ_BATCH` 在入口检查通过后、target 被
+   `DiskDeactivateTarget` 之后、`DiskCompleteTargetPending` 清扫之后才入队，移除路径
+   扫不到它，worker 永远等不到完成。写批和 event slot 有同一个窗口。
+4. **活动请求表重复摘除（0x139）**：为了在关闭/移除时接管完成，活动请求表加入回调
+   接管和强制完成。回调先把 `CompletionState` 从 0 改到 2（表示留给 submitter），
+   接管分支又对 state 2 做 `CAS(3,2)` 并完成一次，submitter 也按 state 2 完成一次；
+   双方都 `RemoveEntryList`，活动表损坏，触发
+   `0x139 CORRUPT_LIST_ENTRY YumeDiskKMDF`。
+5. **关闭消息 IRP 生命周期（0x50 / 0x7E）**：有界关闭消息最初用
+   `IoBuildDeviceIoControlRequest` + 完成例程，在例程里 `IoFreeIrp` 后返回
+   `STATUS_MORE_PROCESSING_REQUIRED`；I/O manager 之后仍会访问这个 IRP，导致
+   `YumeDiskKMDF+2028` 的访问违例。同一轮还出现过 `YumeDiskSCSI+3390` 的 0x50 和
+   `srvnet` 的连带 0x139。
+
+**修复**
+
+- **slot 入队复查**：读批、写批、event slot 都在对应的队列锁内复查
+  `Removing / Present / Configured`；入口检查通过但 target 已被移除时直接返回
+  `STATUS_DEVICE_NOT_CONNECTED`，不会再漏在清扫和入队之间。
+- **完成权状态机**：`CompletionState` 固定为 0（submit 进行中）、1（submitter 等回调）、
+  2（回调先跑，完成留给 submitter）、3（完成权已认领）。回调、submitter 和强制路径
+  都用 `2 → 3` 的 CAS 竞争完成权，只有一方能完成并摘除活动表；强制路径用
+  `Exchange(3)`，abandon 跳过 state 3，由 owner 摘除。
+- **关闭消息有界**：`ControlSendSessionCleanupBounded` 用 5 s 预算等
+  `IoBuildDeviceIoControlRequest` 自带的 event；IRP 交给 I/O manager 完成、写状态、
+  signal event 和释放，不再在完成例程里 `IoFreeIrp`。超时只泄漏一次有界上下文，
+  不释放可能被 IRP 继续写入的内存。
+- **统一关闭路径**：正常退出、看门狗、强杀共用 `ControlSessionClose`，用 `State` 的
+  CAS 选举唯一 owner，共享 5 s 预算和 `CloseDoneEvent`。abandon 时只丢 miniport
+  句柄/文件对象引用，不 `ZwClose`、不 `ObDereferenceObject`，避免删除等待挂起的
+  关闭 IRP。
+
+**诊断手段**
+
+- 应用侧：在 `remove_managed_disk_with_media` 前后打印 `before/after AkRemoveDisk`；
+  在 `AkDiskStopWorkers` 的每个 join 前后写阶段文件，最后一行就是卡住的 worker。
+- 驱动侧：临时把关闭阶段和 RemoveDisk/CancelSlot 转发前后写成
+  `C:\yumedisk-stage-<N>.log`，文件存在即表示到达。
+- 蓝屏：`C:\Windows\Minidump` 复制到 VMware 共享目录，本机用
+  `cdb -z <dmp> -y "srv*C:\symbols*https://msdl.microsoft.com/download/symbols" -c "!analyze -v; q"`
+  看 `BUGCHECK_CODE`、`FAILURE_BUCKET_ID` 和 `STACK_TEXT`。
+- 内核栈：WinDbg 通过 `com_1` 管道 attach，Break 后 `.logopen` 记录命令输出；
+  符号下载慢时先等待或中断，`!process` 依赖 `nt!_EPROCESS` 符号完整。
+- 共享目录两端：VM 的 `Z:\share\yddump` 对应本机
+  `C:\Users\Zightch\Desktop\VM\win11\share\yddump`。
+
+**验收（最终干净构建）**
+
+- `rm target=0` 返回，AppKernel 的读/写/ack/event worker 全部退出，磁盘消失。
+- 带盘正常退出 **451 ms**，设备立即可用，无残留盘、无僵尸、无蓝屏。
+- 带盘强杀 **10.2 s** 回收（剩余时间来自系统侧清理），无残留盘、无僵尸。
+- 无盘强杀 **0.65 s**。
+- SCSI/KMDF Release 0 错误 0 警告；AppKernel 构建通过；BackendRust 32、rust-cli 60
+  测试通过。
+
 ## 4. 调试和压测注意事项
 
 ### 4.1 `diskspd` 使用注意
