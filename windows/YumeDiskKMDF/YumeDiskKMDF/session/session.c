@@ -273,17 +273,23 @@ ControlSessionCloseOwner(
     drained = TRUE;
 
     ControlTransportRuntimeBeginClose(FileContext);
-    ControlSendSessionCleanup(FileContext);
-
-    if (!ControlSessionDrainInFlightIo(FileContext, deadline)) {
+    if (ControlSendSessionCleanupBounded(
+            FileContext,
+            (ULONG)ControlSessionRemainingMs(deadline)) == STATUS_TIMEOUT) {
+        /* 关闭消息没有回来：不再尝试 detach，直接走 abandon。 */
         drained = FALSE;
-    }
-    if (!ControlSessionDrainPendingSlots(FileContext, deadline)) {
-        drained = FALSE;
+    } else {
+        if (!ControlSessionDrainInFlightIo(FileContext, deadline)) {
+            drained = FALSE;
+        }
+        if (!ControlSessionDrainPendingSlots(FileContext, deadline)) {
+            drained = FALSE;
+        }
     }
 
     if (drained) {
         ControlTransportRuntimeStop(FileContext);
+        ControlCloseMiniportHandle(FileContext);
     } else {
         /* 预算用完：完成活动表里的 slot，runtime 标记 abandoned。
            池对象不释放，由文件对象结束回收；这里只保证进程能继续退出。 */
@@ -295,12 +301,11 @@ ControlSessionCloseOwner(
             InterlockedCompareExchange(&FileContext->InFlightRequestCount, 0, 0),
             InterlockedCompareExchange(&FileContext->PendingSlotCount, 0, 0));
         ControlTransportRuntimeAbandon(FileContext);
-        /* miniport 可能已经不响应：不再发 detach，直接丢端点后关句柄。 */
-        FileContext->ControlSubmitRoutine = 0ull;
-        FileContext->ControlMiniportContext = 0ull;
+        /* 关闭消息的 IRP 可能还挂着：不能关 miniport 句柄或解引用文件对象，
+           否则删除会等 IRP 完成。只丢引用，保证当前线程返回。 */
+        ControlAbandonMiniportHandle(FileContext);
     }
 
-    ControlCloseMiniportHandle(FileContext);
     FileContext->SessionId = 0;
     FileContext->LastHeartbeatTick = 0;
 }

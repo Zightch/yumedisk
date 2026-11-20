@@ -38,36 +38,41 @@
 - 带盘强杀：正式构建约 9.4 s，与“跳过关闭消息”的 9.97 s 基线一致；30 s 预算
   且跳过关闭消息的强制路径在 41 s 回收进程，验证了 abandon 分支。
 - 带盘正常退出后出现过控制设备 busy（win32=170）和磁盘残留：根因是
-  `ControlSendSessionCleanup` 仍是无界同步 IOCTL，miniport 不返回时 file cleanup
-  卡住；进程对象可能已消失，但控制设备仍被占用。
+  `ControlSendSessionCleanup` 曾是无界同步 IOCTL；现已改为有界 IRP，并在超时后
+  不解引用 miniport 文件对象。
+- 人工丢弃关闭消息的测试（SCSI 侧不回 `RemoveAllDisks(close)`）中，进程在 30 s
+  后仍然卡在终止态。说明除了 slot 之外还有别的挂起请求让 KMDF 文件对象无法删除；
+  最可能是 `WriteAckBatch` 这类只走 `InFlightRequestCount`、没有进入活动表的同步
+  请求。当前有界关闭和 abandon 已经实现，但这条人工无响应场景还未通过。
 
 ## 3. 工作内容（按顺序）
 
-1. **关闭消息有界**：为 `ControlSessionCleanup` 使用的同步 miniport 命令增加超时；
-   超时按 `STATUS_TIMEOUT` 返回，关闭 owner 直接进入 abandon 分支。
-2. **超时安全释放**：`IO_STATUS_BLOCK`、输入缓冲和 event 改为堆分配，完成或超时后
-   由完成路径释放；不能在超时返回后让 I/O manager 写回栈。
-3. **复位验证**：正常退出带盘、强杀带盘后，设备立即 open，`Get-Disk` 无残留，
-   新 CLI 建盘成功；如果 miniport 侧需要 reconfigure 才能恢复，记录触发条件。
+1. **排查非 slot 的在途请求**：人工丢弃关闭消息时，确认是哪一类 `InFlightRequestCount`
+   没有归零。把 `WriteAckBatch` 等同步命令也纳入可强制完成的跟踪，或在关闭时
+   主动完成它们的 WDF 请求。
+2. **有界关闭消息的实测**：在响应正常的 miniport 上验证正常退出/强杀带盘，确认
+   设备立即 open、无残留盘。
+3. **复位验证**：人工无响应场景下，进程在预算内回收；设备处于 abandoned，
+   记录 reconfigure 或重启能否恢复。
 4. **看门狗实测**：挂起应用超过 10 s，会话被关闭，新会话可打开。
 5. **文档与归档**：更新 `io-lifecycle.md` 会话销毁一节；progress 记录本轮实测。
 
 ## 4. 实现细节
 
-- 关闭消息走新的有界发送函数，不复用当前无界的 `ControlSendMiniportBuffer`：
-  - 堆上下文包含 `IO_STATUS_BLOCK`、`SRB_IO_CONTROL + message` 缓冲和 event；
-  - `ZwDeviceIoControlFile` 返回 `STATUS_PENDING` 时等 event，带剩余预算；
-  - 超时后把上下文标记 abandoned；如果 IRP 之后再完成，完成路径负责释放；
-  - 超时返回时不 `ZwClose` 仍可能被 I/O manager 使用的 event；event 引用由 I/O
-    manager 自己保留。
-- `ControlSessionCloseOwner`：
-  1. 关闭消息返回成功 → 原有 drain；
-  2. 返回 `STATUS_TIMEOUT` → 直接把 `drained` 置 FALSE，跳过 drain；
-  3. abandon：完成活动 slot、跳过 detach、关 miniport 句柄。
-- 预算只有一个：关闭消息和两段 drain 共用进入时计算的 5 s deadline。
-- miniport 侧不改：它已保证收到命令后完成 owner；本轮只处理命令本身不返回。
-- 已实现的主体不在本文件重复；细节见 `fix/session-close` 的提交和
-  `docs/progress/2026-11-20.md`。
+- 有界关闭消息已实现：`ControlSendSessionCleanupBounded` 自行构建 IRP，完成例程
+  取状态、释放 IRP，引用计数保证超时后上下文由完成路径释放；超时返回
+  `STATUS_TIMEOUT`。
+- 超时后的 `ControlAbandonMiniportHandle` 只丢引用，不 `ZwClose`、不
+  `ObDereferenceObject`，避免文件对象删除等待挂起的关闭 IRP。
+- 下一步排查同步请求：
+  - `WriteAckBatch` 等命令走 `ControlSessionAcquire`，只有 InFlight 计数，没有
+    活动表记录；
+  - 给同步命令增加与 slot 相同的“持有中的 WDFREQUEST”登记，或让关闭路径主动
+    `WdfRequestComplete(STATUS_CANCELLED)`；
+  - 完成时同步扣减 InFlight，并避免与原来的同步完成路径重复完成。
+- 诊断：如果仍无法定位，临时把关闭各阶段的计数写到事件日志或固定文件，确认
+  InFlight 和 PendingSlot 哪一个不为零。
+- 预算仍只有一个：关闭消息和两段 drain 共用进入时的 5 s deadline。
 
 ## 5. 测试工作
 

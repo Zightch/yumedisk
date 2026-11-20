@@ -562,25 +562,166 @@ ControlCloseMiniportHandle(
     }
 }
 
+/* 关闭消息超时：miniport 可能还挂着那条 IRP，关闭句柄或释放文件对象会让
+   删除等待 IRP 完成。这里只丢引用，不关闭、不解引用，保证当前线程能返回。 */
 VOID
-ControlSendSessionCleanup(
-    _In_ PCTRL_FILE_CONTEXT Context
+ControlAbandonMiniportHandle(
+    _Inout_ PCTRL_FILE_CONTEXT Context
 )
 {
-    UCHAR buffer[YUMEDISK_MESSAGE_BASE_SIZE];
-    PYUMEDISK_MESSAGE message;
-    ULONG bytesReturned;
-
-    if (Context == NULL || Context->MiniportHandle == NULL || Context->SessionId == 0) {
+    if (Context == NULL) {
         return;
     }
 
-    RtlZeroMemory(buffer, sizeof(buffer));
-    message = (PYUMEDISK_MESSAGE)buffer;
-    message->Header.Size = sizeof(buffer);
-    message->Header.Command = YumeDiskCommandRemoveAllDisks;
-    message->Header.SessionId = Context->SessionId;
-    message->Header.Flags = YUMEDISK_SESSION_CLOSE_FLAG;
+    Context->ControlSubmitRoutine = 0ull;
+    Context->ControlMiniportContext = 0ull;
+    Context->MiniportHandle = NULL;
+    Context->MiniportFileObject = NULL;
+    Context->MiniportDeviceObject = NULL;
+}
 
-    (VOID)ControlSendMiniportBuffer(Context->MiniportHandle, buffer, sizeof(buffer), sizeof(buffer), &bytesReturned);
+typedef struct _CTRL_CLOSE_MESSAGE {
+    KEVENT DoneEvent;
+    IO_STATUS_BLOCK IoStatus;
+    NTSTATUS Status;
+    volatile LONG RefCount;
+    PUCHAR Buffer;
+    ULONG BufferSize;
+} CTRL_CLOSE_MESSAGE, *PCTRL_CLOSE_MESSAGE;
+
+static
+VOID
+ControlCloseMessageDeref(
+    _Inout_ PCTRL_CLOSE_MESSAGE Message
+)
+{
+    if (InterlockedDecrement(&Message->RefCount) == 0) {
+        ControlFree(Message->Buffer);
+        ControlFree(Message);
+    }
+}
+
+/* 自己建的 IRP 在完成例程里取回状态并释放；返回 MORE_PROCESSING_REQUIRED，
+   不让 I/O manager 再写调用方拥有的 IO_STATUS_BLOCK/event。 */
+static
+NTSTATUS
+ControlCloseMessageComplete(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP Irp,
+    _In_opt_ PVOID Context
+)
+{
+    PCTRL_CLOSE_MESSAGE message;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    message = (PCTRL_CLOSE_MESSAGE)Context;
+    status = Irp->IoStatus.Status;
+    IoFreeIrp(Irp);
+    if (message != NULL) {
+        message->Status = status;
+        KeSetEvent(&message->DoneEvent, IO_NO_INCREMENT, FALSE);
+        ControlCloseMessageDeref(message);
+    }
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+NTSTATUS
+ControlSendSessionCleanupBounded(
+    _In_ PCTRL_FILE_CONTEXT Context,
+    _In_ ULONG TimeoutMs
+)
+{
+    PCTRL_CLOSE_MESSAGE message;
+    PSRB_IO_CONTROL srbIoControl;
+    PYUMEDISK_MESSAGE cleanup;
+    PIRP irp;
+    LARGE_INTEGER timeout;
+    NTSTATUS waitStatus;
+    NTSTATUS status;
+    ULONG bufferSize;
+
+    if (Context == NULL ||
+        Context->MiniportHandle == NULL ||
+        Context->MiniportDeviceObject == NULL ||
+        Context->SessionId == 0) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    bufferSize = (ULONG)(sizeof(SRB_IO_CONTROL) + YUMEDISK_MESSAGE_BASE_SIZE);
+    message = (PCTRL_CLOSE_MESSAGE)ControlAlloc(sizeof(*message) + bufferSize);
+    if (message == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(message, sizeof(*message) + bufferSize);
+    KeInitializeEvent(&message->DoneEvent, NotificationEvent, FALSE);
+    message->RefCount = 2; /* waiter + IRP */
+    message->BufferSize = bufferSize;
+    message->Buffer = (PUCHAR)(message + 1);
+
+    srbIoControl = (PSRB_IO_CONTROL)message->Buffer;
+    srbIoControl->HeaderLength = sizeof(SRB_IO_CONTROL);
+    srbIoControl->Timeout = YUMEDISK_MINIPORT_TIMEOUT_SEC;
+    srbIoControl->ControlCode = YUMEDISK_MINIPORT_CONTROL_CODE;
+    srbIoControl->Length = YUMEDISK_MESSAGE_BASE_SIZE;
+    RtlCopyMemory(
+        srbIoControl->Signature,
+        YUMEDISK_MINIPORT_SIGNATURE,
+        sizeof(srbIoControl->Signature));
+
+    cleanup = (PYUMEDISK_MESSAGE)(srbIoControl + 1);
+    cleanup->Header.Size = YUMEDISK_MESSAGE_BASE_SIZE;
+    cleanup->Header.Command = YumeDiskCommandRemoveAllDisks;
+    cleanup->Header.SessionId = Context->SessionId;
+    cleanup->Header.Flags = YUMEDISK_SESSION_CLOSE_FLAG;
+
+    irp = IoBuildDeviceIoControlRequest(
+        IOCTL_SCSI_MINIPORT,
+        Context->MiniportDeviceObject,
+        message->Buffer,
+        bufferSize,
+        message->Buffer,
+        bufferSize,
+        FALSE,
+        &message->DoneEvent,
+        &message->IoStatus);
+    if (irp == NULL) {
+        message->RefCount = 1;
+        ControlCloseMessageDeref(message);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    IoSetCompletionRoutine(
+        irp,
+        ControlCloseMessageComplete,
+        message,
+        TRUE,
+        TRUE,
+        TRUE);
+
+    (VOID)IoCallDriver(Context->MiniportDeviceObject, irp);
+
+    if (TimeoutMs == 0) {
+        timeout.QuadPart = 0;
+    } else {
+        timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000ll);
+    }
+
+    waitStatus = KeWaitForSingleObject(
+        &message->DoneEvent,
+        Executive,
+        KernelMode,
+        FALSE,
+        &timeout);
+    if (waitStatus == STATUS_TIMEOUT) {
+        /* IRP 还没完成：上下文留给完成例程释放。 */
+        ControlCloseMessageDeref(message);
+        return STATUS_TIMEOUT;
+    }
+
+    status = message->Status;
+    ControlCloseMessageDeref(message);
+    return status;
 }

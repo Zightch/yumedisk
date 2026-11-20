@@ -44,7 +44,17 @@ ControlCloseMiniportHandle(
     _Inout_ PCTRL_FILE_CONTEXT Context
 );
 
+/* 关闭消息超时后的收尾：不关闭 miniport 句柄/文件对象。挂起的 IRP 会让文件
+   对象删除等待，直接放掉引用才能让进程退出；句柄引用泄漏到驱动卸载。 */
 VOID
-ControlSendSessionCleanup(
-    _In_ PCTRL_FILE_CONTEXT Context
+ControlAbandonMiniportHandle(
+    _Inout_ PCTRL_FILE_CONTEXT Context
+);
+
+/* 有界关闭消息：超时返回 STATUS_TIMEOUT，IRP 由完成例程释放。
+   TimeoutMs 为剩余关闭预算，0 表示只检查一次完成状态。 */
+NTSTATUS
+ControlSendSessionCleanupBounded(
+    _In_ PCTRL_FILE_CONTEXT Context,
+    _In_ ULONG TimeoutMs
 );
