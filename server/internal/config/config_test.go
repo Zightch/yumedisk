@@ -439,6 +439,35 @@ func TestConfigPathForExecutable(t *testing.T) {
 	}
 }
 
+func TestResolveConfigPathPrefersExplicitPath(t *testing.T) {
+	t.Parallel()
+
+	want := filepath.Join("data", "custom.toml")
+	got, err := ResolveConfigPath(want)
+	if err != nil {
+		t.Fatalf("ResolveConfigPath returned error: %v", err)
+	}
+	if got != want {
+		t.Fatalf("config path mismatch: got %q want %q", got, want)
+	}
+}
+
+func TestResolveConfigPathFallsBackToExecutable(t *testing.T) {
+	t.Parallel()
+
+	got, err := ResolveConfigPath("")
+	if err != nil {
+		t.Fatalf("ResolveConfigPath returned error: %v", err)
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable returned error: %v", err)
+	}
+	if want := ConfigPathForExecutable(exePath); got != want {
+		t.Fatalf("config path mismatch: got %q want %q", got, want)
+	}
+}
+
 func TestGatewayTLSConfigArrayRoundTripAndRelativeResolution(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

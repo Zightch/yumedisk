@@ -174,7 +174,7 @@ metadata 与 `data changed` 决策来源固定在 storer/backend 侧：
 - 本地 backend 的介质由 `storage_file_path` 或 `ram_size` 二选一决定，两者互斥且恰好一个：
   - `storage_file_path`：已初始化的非零大小文件；
   - `ram_size`：内存盘，单位 MB，不落盘。
-- 首次运行只看 `config.toml` 是否存在；不存在才生成模板，已存在则按现有配置加载，不再交互式提问。
+- 首次运行只看目标配置文件是否存在（默认是可执行文件同目录的 `config.toml`，可用 `-c` 指定其他路径）；不存在才生成模板，已存在则按现有配置加载，不再交互式提问。
 - `claim_code_ro` 可以删除以关闭只读导出。
 
 ## metadata 与 `backend_id` 当前约定
@@ -207,7 +207,7 @@ metadata 与 `data changed` 决策来源固定在 storer/backend 侧：
 - `HelloRequest` 与成功 `HelloResponse` body 均为空
 - listener 同时配置 cert/key 时，在 TCP 后先完成 TLS，再在 TLS 流内处理 Hello；两者都不配置时直接在 TCP 流内处理 Hello
 - 最低 TLS 1.2，同时允许 TLS 1.3
-- TLS 文件路径只来自可执行文件同目录的 `config.toml`；相对路径按该配置文件目录解析，启动时加载失败则直接退出
+- TLS 文件路径只来自选定的配置文件（默认是可执行文件同目录的 `config.toml`，可用 `-c` 指定）；相对路径按该配置文件所在目录解析，启动时加载失败则直接退出
 - gateway `[client]` 与 storer `[whole]` 固定不请求客户端证书
 - gateway `[storer].tls_ca_file_paths` 为空时使用单向 TLS；非空时只用这些配置 CA 验证 storer 客户端证书并启用 mTLS
 - storer `[storer].tls_enabled` 是拨号端唯一 TLS 开关；仅开启时才从系统 CA 池开始、追加 `tls_ca_file_paths` 并加载可选 cert/key

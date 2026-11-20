@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"log"
 	"os"
 	"os/signal"
@@ -15,7 +16,14 @@ import (
 
 func main() {
 	log.SetOutput(os.Stdout)
-	configPath, err := config.ExecutableConfigPath()
+	configPathFlag := flag.String(
+		"c",
+		"",
+		"config file path (default: config.toml beside the executable)",
+	)
+	flag.Parse()
+
+	configPath, err := config.ResolveConfigPath(*configPathFlag)
 	if err != nil {
 		log.Fatalf("resolve config path: %v", err)
 	}

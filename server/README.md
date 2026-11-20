@@ -21,6 +21,9 @@ YumeDisk 服务端负责网络磁盘的存储和转发，由 `gateway` 和 `stor
 make                                  # 只生成当前平台/架构的目录和二进制
 make PACKAGE=1                        # 生成目录并压缩为 zip/tar.gz
 make package                          # 同 PACKAGE=1
+make all                              # 生成所有支持平台/架构的目录和二进制
+make all PACKAGE=1                    # 所有平台/架构，生成目录并压缩
+make all package                      # 同 PACKAGE=1
 make PLATFORM=linux ARCH=amd64        # 指定平台/架构
 make PLATFORM=linux ARCH=arm64
 make PLATFORM=linux ARCH=arm_hf       # GOARCH=arm, GOARM=7
@@ -29,7 +32,9 @@ make PLATFORM=windows ARCH=amd64
 ```
 
 `PLATFORM` 和 `ARCH` 都不指定时使用当前系统；当前系统是 arm 时按 `GOARM=7` 映射到
-`arm_hf`。不支持的组合会直接报错。
+`arm_hf`。不支持的组合会直接报错。`make all` 不看当前系统，按 `windows/amd64`、
+`linux/amd64`、`linux/arm64`、`linux/arm_hf`、`linux/arm` 依次构建全部目标；不带
+`PACKAGE=1`（或 `package`）时只生成暂存目录，不生成压缩包。
 
 不带 `PACKAGE=1` 时只生成暂存目录：
 
@@ -52,7 +57,8 @@ out/yumedisk-server-<platform>-<arch>.tar.gz    # Linux
 
 ## 首次运行
 
-`gateway` 和 `storer` 第一次启动都会在当前目录生成 `config.toml`，打印令牌或领取码后退出：
+`gateway` 和 `storer` 第一次启动都会在可执行文件所在目录生成 `config.toml`，打印令牌或
+领取码后退出：
 
 ```bash
 ./storer
@@ -61,8 +67,16 @@ out/yumedisk-server-<platform>-<arch>.tar.gz    # Linux
 # 配置文件已就绪，你可以先对其进行配置，程序退出
 ```
 
-编辑 `config.toml` 后再次启动才会校验配置并进入监听或拨号。`storage_file_path` 必须指向
-已经初始化的非零大小镜像；也可以改用 `ram_size` 使用内存盘。
+用 `-c <路径>` 可以改用指定位置的配置文件；文件不存在时同样会在该路径生成模板：
+
+```bash
+./storer -c /etc/yumedisk/storer.toml
+./gateway -c /etc/yumedisk/gateway.toml
+```
+
+不指定 `-c` 时仍按可执行文件所在目录查找。编辑配置文件后再次启动才会校验配置并进入
+监听或拨号。`storage_file_path` 必须指向已经初始化的非零大小镜像；也可以改用 `ram_size`
+使用内存盘。配置里的相对路径按配置文件所在目录解析。
 
 ## Whole 模式
 

@@ -1,9 +1,12 @@
 # YumeDisk server packaging.
 #
 # Usage:
-#   make                         build the staging tree only
-#   make PACKAGE=1               build and package for the current platform
+#   make                         build the staging tree for the current platform/arch
+#   make PACKAGE=1               build and package for the current platform/arch
 #   make package                 same as PACKAGE=1
+#   make all                     build the staging tree for every supported target
+#   make all PACKAGE=1           build and package every supported target
+#   make all package             same as PACKAGE=1 with all
 #   make PLATFORM=linux ARCH=amd64
 #   make PLATFORM=linux ARCH=arm_hf
 #   make build                   build the staging tree only
@@ -78,14 +81,39 @@ ARCHIVE := $(OUT)/$(ARCHIVE_NAME).$(if $(filter windows,$(PLATFORM)),zip,tar.gz)
 FORMAT := $(if $(filter windows,$(PLATFORM)),zip,tar.gz)
 PACKAGER := $(OUT)/package$(HOST_EXE)
 
-.PHONY: all package build help clean distclean $(GATEWAY_BIN) $(STORER_BIN)
+ALL_BUILD_STEPS := $(addprefix all-,$(subst /,-,$(SUPPORTED)))
+ALL_PACKAGE_STEPS := $(addprefix package-,$(subst /,-,$(SUPPORTED)))
 
-all: build
+define ALL_TARGET_RULES
+all-$(subst /,-,$(1)):
+	+@$(MAKE) --no-print-directory PLATFORM=$(word 1,$(subst /, ,$(1))) ARCH=$(word 2,$(subst /, ,$(1))) build
+
+package-$(subst /,-,$(1)):
+	+@$(MAKE) --no-print-directory PLATFORM=$(word 1,$(subst /, ,$(1))) ARCH=$(word 2,$(subst /, ,$(1))) package
+endef
+$(foreach target,$(SUPPORTED),$(eval $(call ALL_TARGET_RULES,$(target))))
+
+# Build the host-side packager once before the parallel all-target packaging.
+$(ALL_PACKAGE_STEPS): | $(PACKAGER)
+
+.PHONY: all package build help clean distclean $(ALL_BUILD_STEPS) $(ALL_PACKAGE_STEPS) $(GATEWAY_BIN) $(STORER_BIN)
+
 ifeq ($(PACKAGE),1)
-all: package
+.DEFAULT_GOAL := package
+else
+.DEFAULT_GOAL := build
 endif
 
+all: $(ALL_BUILD_STEPS)
+ifeq ($(PACKAGE),1)
+all: $(ALL_PACKAGE_STEPS)
+endif
+
+ifeq ($(filter all,$(MAKECMDGOALS)),all)
+package: $(ALL_PACKAGE_STEPS)
+else
 package: $(ARCHIVE)
+endif
 
 build: $(GATEWAY_BIN) $(STORER_BIN)
 
@@ -93,6 +121,9 @@ help:
 	@echo make                         build the staging tree for the current platform/arch
 	@echo make PACKAGE=1               build and package for the current platform/arch
 	@echo make package                 same as PACKAGE=1
+	@echo make all                     build every supported platform/arch
+	@echo make all PACKAGE=1           build and package every supported platform/arch
+	@echo make all package             same as PACKAGE=1 with all
 	@echo make PLATFORM=linux ARCH=amd64
 	@echo make PLATFORM=linux ARCH=arm64
 	@echo make PLATFORM=linux ARCH=arm_hf

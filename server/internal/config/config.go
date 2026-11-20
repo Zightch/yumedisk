@@ -93,6 +93,15 @@ func ExecutableConfigPath() (string, error) {
 	return ConfigPathForExecutable(exePath), nil
 }
 
+// ResolveConfigPath returns the explicit path when one is given, otherwise the
+// config file beside the executable.
+func ResolveConfigPath(explicitPath string) (string, error) {
+	if explicitPath != "" {
+		return explicitPath, nil
+	}
+	return ExecutableConfigPath()
+}
+
 func ConfigPathForExecutable(exePath string) string {
 	return filepath.Join(filepath.Dir(exePath), DefaultConfigFileName)
 }
