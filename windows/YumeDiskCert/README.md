@@ -13,6 +13,9 @@
 
 本地日常编译 SCSI/KMDF 仍可通过 `windows/shared/YumeDriverSelfSign.*` 用同一证书给构建产物签名，便于开发机自测；**发行打包以 `windows/setup/build.ps1` 为准**。
 
+驱动组件 README 不再重复证书、Inf2Cat 和打包步骤，只保留组件差异并链接到这里与
+[`../setup/README.md`](../setup/README.md)。
+
 ## 生成
 
 ```powershell

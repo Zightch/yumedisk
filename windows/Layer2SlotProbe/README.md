@@ -31,9 +31,11 @@ allocates a fixed 1 GiB regular committed user-mode buffer and pre-faults its
   printed and stops the probe.
 - The first `StopPending` can be answered late. The default delay is 4000 ms,
   past the driver's 3 second window, so the driver discards that attempt and
-  rejects the ack; the next `START STOP UNIT` takes a new attempt and is
-  answered immediately. Pass `0` as the third argument to ack every event
-  immediately.
+  rejects the ack with `STATUS_INVALID_PARAMETER` (Win32 error 87). The next
+  `START STOP UNIT` takes a new attempt and is answered immediately. Pass `0`
+  as the third argument to ack every event immediately. A rejected late ack
+  increments `errors` and prints `adopt_ack ... sent=failed error=87`; the
+  probe keeps running and re-posts the event slot.
 - With a nonzero cycle count the probe removes and re-creates target 0. It
   pauses all batch and event posts, waits for every operation to leave the
   driver, calls `RemoveDisk`, then calls `CreateDisk` on the same target and
@@ -70,12 +72,15 @@ The argument order is `[duration-seconds] [cycles] [ack-delay-ms]
 
 Press Ctrl+C for a clean stop. The console prints `read_events`, `read_bytes`,
 `write_slots`, `write_bytes`, `adopt_acks`, `delayed_acks`, `cycles`, and
-`errors` on every heartbeat. Both byte counters and both ack counters must grow
-while the volume is under load. Each cycle prints `remove=ok operations_idle=ok`
+`errors` on every heartbeat. `adopt_acks` counts only acks the driver accepted;
+a late ack from an expired attempt leaves it unchanged and increments `errors`.
+Both byte counters and the successful ack counter must grow while the volume is
+under load. Each cycle prints `remove=ok operations_idle=ok`
 and `create=ok instance_reset=behavioral latch_reset=verified repost=ok`; a
 failed cycle increments `errors` and stops the run. Verify the delayed ack in
-the driver log: the first attempt expires after 3 seconds, the late ack is not
-accepted, and the retried eject uses a new attempt and succeeds.
+the driver log: the first attempt expires after 3 seconds, the late ack returns
+`STATUS_INVALID_PARAMETER`, and the retried eject uses a new attempt and
+succeeds.
 
 On exit the probe cancels outstanding I/O, sends the remaining write acks with
 `WRITE_ACK_BATCH`, removes target 0 through `RemoveDisk`, and closes the

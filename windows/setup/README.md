@@ -79,7 +79,7 @@ driver=source
     Windows Driver Policy 机器上会被拦成 Code 39，见下文「安装后设备报 Code 39」。
 - 临时覆盖：`build.ps1 -Version alpha6.2 -Driver vendor`。
 
-版本号与客户端「关于」页的 `CLIENT_VERSION`（`windows/tauri-client/src/entities/appInfo/model.ts`）是同一个发布版本，必须同步改成相同的字符串，且都是纯字符串（如 `alpha6.0`）而不是点分十进制整数。只有明确要求升级到某个版本时才修改，其余时候保持当前值。
+版本号与客户端「关于」页的 `CLIENT_VERSION`（`windows/tauri-client/src/entities/appInfo/model.ts`）是同一个发布版本，必须同步改成相同的字符串，且都是纯字符串（如 `alpha6.2`）而不是点分十进制整数。只有明确要求升级到某个版本时才修改，其余时候保持当前值。
 
 产物文件名：`output/YumeDisk-Setup-<version>.exe`
 

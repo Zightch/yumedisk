@@ -41,6 +41,8 @@
 - `BackendError`
 - `Media`
 - `SharedMemory`
+- `AdoptOutcome`
+- `StopSettleOutcome`
 - `SessionConfig`
 - `DiskConfig`
 - `ManagedDiskResponse`
@@ -73,6 +75,10 @@
 - `YUMEDISK_MIN_TARGET_ID`
 - `YUMEDISK_MAX_USABLE_TARGET_ID`
 - `YUMEDISK_MAX_TARGETS`
+- `STOP_SETTLE_TIMEOUT`
+
+`STOP_SETTLE_TIMEOUT` 是 `3` 秒，和驱动的 `StopPending` 等待预算相同；所有宿主必须用它
+作为 `settle_stop_pending()` 的默认超时，不要各自写一个值。
 
 `DEFAULT_READ_SPLIT_BYTES` 与 `DEFAULT_FRIENDLY_NAME` 在 `types` 模块内，不从 crate 根导出。
 
@@ -81,6 +87,11 @@
 - `validate_session_config()`
 - `validate_disk_config()`
 - `validate_create_disk_inputs()`
+- `settle_stop_pending_with()`
+
+`settle_stop_pending_with()` 是 `settle_stop_pending()` 的可注入版本：它把 adopt 和 ack
+做成闭包参数，供宿主测试和异常路径复用；生产调用使用
+`BackendContext::settle_stop_pending()`。
 
 以下内容不视为宿主公开 API：
 
@@ -259,8 +270,9 @@ pub struct ManagedDiskSnapshot {
 | `notify_managed_disk_data_changed()` | `bool` | 对单盘同步下发 `data_changed` 通知 |
 | `remove_managed_disk()` | `bool` | 删单盘 |
 | `remove_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 删单盘并返还 media |
-| `adopt_managed_disk_staging()` | `Option<AdoptOutcome>` | 系统弹出路径：把 staging 记录移交给 media |
-| `report_managed_disk_staging_adopted()` | `bool` | 把接管结果回给正在等 ack 的驱动 |
+| `settle_stop_pending(target_id, attempt, timeout)` | `StopSettleOutcome` | 系统弹出路径的唯一推荐入口：adopt + 带 attempt 回 ack |
+| `adopt_managed_disk_staging()` | `Option<AdoptOutcome>` | 低层步骤：只把 staging 记录移交给 media |
+| `report_managed_disk_staging_adopted(target_id, status, adopted_count, remaining_count, attempt)` | `bool` | 低层步骤：把接管结果回给正在等 ack 的驱动，`attempt` 来自事件 |
 
 ### 7.1 盘级事件与系统弹出
 
@@ -268,19 +280,32 @@ pub struct ManagedDiskSnapshot {
   读直通、写直通、盘级事件。
 - 盘级事件回调已经和 `AppKernel` 的 per-disk `event slot` 接通，用来保证
   `AppKernel -> BackendRust` 的盘级事件入口不分叉。
+- `ManagedDiskEvent` 同时带 `flags` 和 `attempt`。`attempt` 就是驱动事件 `Flags` 里的
+  接管编号；宿主回 ack 时必须原样传回，不能自己生成或递增。
 - 当前 `ManagedDiskEventType` 有两种有效事件：
-  - `TargetRemoved`：系统移除了该 target 的设备。
-  - `StopPending`：系统弹出已经排空在途写，应用必须接管 staging 并回 ack。
+  - `TargetRemoved`：系统移除了该 target 的设备，`attempt` 为 `0`。
+  - `StopPending`：系统弹出已经排空在途写，应用必须接管 staging 并带 attempt 回 ack。
 
 系统弹出路径固定为：
 
-1. 调用 `adopt_managed_disk_staging(target_id, timeout)`。它在 runtime 写锁内按记录顺序把 staging 交给 `Media::adopt_pending`。
-2. 成功返回 `Some(AdoptOutcome { accepted, remaining })`。`accepted` 是 media 接手的片段数，`remaining` 是 media 独立缓冲里还没写完的条数。staging 计数同步扣减。
-3. 失败返回 `None`。记录原样放回 staging，target 保留，调用方不得删除 target。
-4. 调用 `report_managed_disk_staging_adopted(target_id, status, adopted_count, remaining_count)`。`status == 0` 表示成功，非 0 表示失败；返回 `false` 表示 target 不存在、handle 未就绪或 `AkReportStagingAdopted` 调用失败。
-5. 只有 ack 成功后，宿主才继续释放 target。接管失败时保持原挂载状态。接管成功但 ack 返回 `false` 时，记录已经在 media 里，宿主必须释放 target 并停用该盘：网络盘把介质停泊在 runtime 上进入 `Syncing`，其它盘进入 `Invalid`。
+1. 调用 `settle_stop_pending(target_id, attempt, STOP_SETTLE_TIMEOUT)`。这是唯一的推荐
+   收尾入口，内部完成 adopt、ack 和 attempt 回显。
+2. 返回 `StopSettleOutcome::Adopted { accepted, remaining }`：`accepted` 是 media 接手的
+   片段数，`remaining` 是 media 独立缓冲里还没写完的条数。staging 计数同步扣减；宿主可
+   继续释放 target，网络盘按自己的策略进入同步。
+3. 返回 `StopSettleOutcome::Rejected`：接管失败，记录原样放回 staging，target 保留，
+   调用方不得删除 target。`settle_stop_pending` 会尝试用非零 status 回 ack；即使 ack
+   没有送到，目标仍然是保留设备。
+4. 返回 `StopSettleOutcome::AckLost`：记录已经在 media 里，但 ack 没有送到驱动。宿主必须
+   释放 target 并停用该盘：网络盘把介质保留在 runtime 上进入 `Syncing`，其它盘进入
+   `Invalid`。不要重试旧 attempt；驱动已经丢弃该等待窗口。
 
-`adopt_managed_disk_staging` 在等待 `media_readers` 归零和提交线程归还介质实例时使用同一段超时预算。超时按接管失败处理。
+`settle_stop_pending` 在等待 `media_readers` 归零和提交线程归还介质实例时使用同一段
+超时预算。超时按接管失败处理。
+
+只有在宿主已经拿到 `AdoptOutcome` 或需要单独重放某个步骤时，才使用低层接口
+`adopt_managed_disk_staging()` 与 `report_managed_disk_staging_adopted()`。后者必须显式
+传入事件里的 `attempt`；两者分开调用时，宿主自己保证 adopt 与 ack 仍落在驱动 3 秒预算内。
 
 ### 7.2 `notify_managed_disk_data_changed()`
 
@@ -388,11 +413,12 @@ handle() -> u64
 5. 组装 `DiskConfig`
 6. `create_managed_disk()` 或 `try_create_managed_disk()`
 7. 通过 `poll_managed_disk_response()` / `poll_managed_disk_event()` / `poll_managed_session_notice()` 持续消费当前公开事件面
-8. 通过 `snapshot_managed_disks()` 读取 target/lifecycle/online
-9. 如需通知某块已存在盘“底层内容已被别处改动”，调用 `notify_managed_disk_data_changed()`
-10. 执行宿主侧业务
-11. `remove_managed_disk()` 或 `remove_managed_disk_with_media()`
-12. `close()`
+8. 收到 `StopPending` 时用事件里的 `attempt` 调用 `settle_stop_pending()`；按 `StopSettleOutcome` 决定释放还是停用 target
+9. 通过 `snapshot_managed_disks()` 读取 target/lifecycle/online
+10. 如需通知某块已存在盘“底层内容已被别处改动”，调用 `notify_managed_disk_data_changed()`
+11. 执行宿主侧业务
+12. `remove_managed_disk()` 或 `remove_managed_disk_with_media()`
+13. `close()`
 
 ## 11. 错误模型
 
@@ -433,5 +459,5 @@ handle() -> u64
 - 走 `write_target` 直写的 fragment 在 ack 结算时已经进媒体，`WriteFinalRejected` 之后没有暂存记录可回退。
 - 稠密内存盘启动直通后，该盘的 I/O 统计与 `cache_busy` 接近 0，不是丢数。
 - `notify_managed_disk_data_changed()` 只接单盘目标，不提供共享组或 sibling 批量语义。
-- 收到 `StopPending` 后必须回 `report_managed_disk_staging_adopted()`；接管失败也要回非零 `status`，否则驱动会按 3 秒超时失败。
+- 收到 `StopPending` 后必须用事件里的 `attempt` 调用 `settle_stop_pending()`；旧 attempt 的 ack 会被驱动以 `STATUS_INVALID_PARAMETER` 拒绝，不要重试。
 - 诊断句柄的 `*_available == false` 表示这次没抢到锁，不是零值。

@@ -109,8 +109,8 @@
 - 版本格式：`A.B.C.D`
 - 每段范围：`0-255`
 - 底层表示：大端序 `UINT32`
-- 当前版本：`0.1.2.0`
-- 当前常量：`AK_VERSION_BE == 0x00010200`
+- 当前版本：`0.1.2.1`
+- 当前常量：`AK_VERSION_BE == 0x00010201`
 
 `AK_VERSION_BE` 不是独立常量，它等于 `windows/shared/yumedisk_proto.h` 里的
 `YUMEDISK_COMPONENT_VERSION_BE`。`AppKernel`、`YumeDiskKMDF`、`YumeDiskSCSI`
@@ -182,8 +182,8 @@
 - disk 生命周期
   - `AkCreateDisk`
   - `AkRemoveDisk`
-  - `AkDetachDisk`
   - `AkNotifyDiskDataChanged`
+  - `AkReportStagingAdopted`
 - disk 观测
   - `AkQueryDiskState`
   - `AkQueryDiskStats`
@@ -635,34 +635,31 @@ AK_STATUS AK_CALL AkRemoveDisk(
 `REMOVE_DISK` 失败时 `AkResponseDiskRemoved` 的 `Status` 带错误码，但本地 runtime
 仍然销毁，`AkRemoveDisk` 的返回值也是该错误码。宿主不要因为删盘失败就继续持有 `AK_DISK*`。
 
-### 7.3 `AkDetachDisk`
+### 7.3 `AkReportStagingAdopted`
 
 函数：
 
 ```c
-AK_STATUS AK_CALL AkDetachDisk(
-    AK_DISK* disk);
+AK_STATUS AK_CALL AkReportStagingAdopted(
+    AK_DISK* disk,
+    INT32 status,
+    UINT32 adopted_count,
+    UINT32 remaining_count,
+    UINT32 attempt);
 ```
 
 固定语义：
 
-1. 将该盘置为 `Removing`。
-2. 不再向驱动发送 `REMOVE_DISK`。
-3. 只停止并回收该盘 worker。
-4. 不入队 `AkResponseDiskRemoved`。
-5. 直接销毁本地 runtime。
-
-适用场景：
-
-- 目标 target 已经由驱动/系统侧先清理完成。
-- 宿主只需要被动收掉 `AppKernel` 本地盘对象。
-- 典型就是未来某条盘级主动事件之后的异步收尾。
+- 回送一次 `AkDiskEventStopPending` 的接管结果，驱动据此完成或失败正在等待的弹出 SRB。
+- `status == 0` 表示宿主已把 staging 记录接管到自己的独立缓冲；非 `0` 表示接管失败，驱动让弹出失败并保留设备。
+- `adopted_count` / `remaining_count` 只用于诊断：前者是 media 已接手的片段数，后者是 media 独立缓冲里还没写完的条数。
+- `attempt` 必须原样取自对应 `AK_DISK_EVENT.Flags`。驱动只接受当前等待编号的 ack；等待者已经超时或编号不一致时返回 `AK_STATUS_INVALID_PARAMETER`，这次 ack 不会落进新的等待窗口。
 
 返回后保证：
 
-- 该盘的后台线程已经退出。
-- `disk_ctx` 不会再被访问。
-- 不会再对下层重复发送一次主动 `REMOVE_DISK`。
+- 成功时接管结果已经下发给驱动链。
+- 失败时 `disk` 仍然有效；宿主不要因为一次 ack 失败就释放 `AK_DISK*`。
+- 当前没有等待者时调用同样返回错误；先确认收到的是最新的 `StopPending`。
 
 ### 7.4 `AkNotifyDiskDataChanged`
 
@@ -838,13 +835,16 @@ typedef struct AK_DISK_OPS {
 
 ```c
 typedef enum AK_DISK_EVENT_TYPE {
-    AkDiskEventReserved0 = 0
+    AkDiskEventReserved0 = 0,
+    AkDiskEventTargetRemoved = 1,
+    AkDiskEventStopPending = 2
 } AK_DISK_EVENT_TYPE;
 
 typedef struct AK_DISK_EVENT {
     AK_DISK_EVENT_TYPE Type;
     UINT32 TargetId;
     UINT64 DiskRuntimeId;
+    /* StopPending 时是本次接管的 attempt 号；TargetRemoved 为 0。 */
     UINT32 Flags;
     AK_STATUS Status;
 } AK_DISK_EVENT;
@@ -863,7 +863,7 @@ typedef struct AK_DISK_EVENT {
 | `data_buffer` | `stage_write` | 当前 write fragment 数据载荷 | 一定落在 `slot_buffer` 内部 |
 | `data_length` | `stage_write` | 当前 write fragment 数据长度 | 与 `AK_WRITE_OP.DataLength` 相同 |
 | `out_replacement_buffer` | `stage_write` | 交回一块同容量替换缓冲 | `NULL` 表示宿主自行保留 |
-| `event_record` | `on_event` | 驱动主动上报的单盘事件 | 当前只保留结构和入口，不定义事件类型 |
+| `event_record` | `on_event` | 驱动主动上报的单盘事件 | `TargetRemoved`、`StopPending` 或保留的 `Reserved0` |
 
 ### 8.1 读：`read_bytes` 与 `read_source`
 
@@ -1022,7 +1022,9 @@ typedef struct AK_WRITE_OP {
 
 - 它是单盘级驱动主动上行面，不走 response，也不走 session notice。
 - `event slot` 骨架已经在 `AppKernel / KMDF / SCSI` 之间接通，这条回调只从这一条链路收事件。
-- 当前版本只保留事件结构和回调入口，不定义任何盘级事件类型，`Type` 恒为 `AkDiskEventReserved0`。
+- 当前有效事件是 `AkDiskEventTargetRemoved` 与 `AkDiskEventStopPending`；`AkDiskEventReserved0` 保留。
+- `AkDiskEventTargetRemoved` 表示系统把该 target 的磁盘设备移除了，宿主按盘级移除收尾。
+- `AkDiskEventStopPending` 表示驱动已排空在途写，正在等宿主接管 staging。`Flags` 是本次接管的 attempt 号；宿主必须调用 `AkReportStagingAdopted`，并把同一个 attempt 原样传回，否则驱动会在 3 秒后按弹出失败超时。
 - 宿主必须提供这条回调，即使只做日志。
 
 ### 8.4 并发要求
@@ -1046,7 +1048,6 @@ typedef struct AK_WRITE_OP {
 
 - 不要在任一回调里调用 `AkClose`
 - 不要在任一回调里调用 `AkRemoveDisk`
-- 不要在任一回调里调用 `AkDetachDisk`
 - 不要在回调里长时间等待宿主自己的全局控制锁
 - 不要把磁盘文件枚举、驱动安装、CLI 交互塞进回调
 
@@ -1131,13 +1132,16 @@ typedef struct AK_SESSION_NOTICE {
 
 ```c
 typedef enum AK_DISK_EVENT_TYPE {
-    AkDiskEventReserved0 = 0
+    AkDiskEventReserved0 = 0,
+    AkDiskEventTargetRemoved = 1,
+    AkDiskEventStopPending = 2
 } AK_DISK_EVENT_TYPE;
 
 typedef struct AK_DISK_EVENT {
     AK_DISK_EVENT_TYPE Type;
     UINT32 TargetId;
     UINT64 DiskRuntimeId;
+    /* StopPending 时是本次接管的 attempt 号；TargetRemoved 为 0。 */
     UINT32 Flags;
     AK_STATUS Status;
 } AK_DISK_EVENT;
@@ -1147,7 +1151,9 @@ typedef struct AK_DISK_EVENT {
 
 - 它是单盘级驱动主动上行面，不走 response，也不走 session notice。
 - 当前 `event slot` 骨架已经在 `AppKernel / KMDF / SCSI` 之间接通，并且 `AK_DISK_OPS.on_event` 只从这一条链路接收盘级事件。
-- 当前最小流程只保留事件结构和回调入口，不定义任何盘级事件类型。
+- `AkDiskEventTargetRemoved` 表示系统移除了该 target 的设备。
+- `AkDiskEventStopPending` 携带本次接管 attempt（`Flags`）。宿主用 `AkReportStagingAdopted` 回送接管结果；旧 attempt 的 ack 返回 `AK_STATUS_INVALID_PARAMETER`。
+- `AkDiskEventReserved0` 只保留编号，不承载语义。
 
 ## 10. 写路径语义
 
@@ -1397,6 +1403,7 @@ for (;;) {
 - 提供 `write_target` 时是否同时实现了 `release_write_targets`，并在占用期间拒绝同段读租约？
 - 填了 `MediaSection` 时，section 的生命周期是否覆盖整块盘？
 - 是否在 `AkSessionNoticeBroken` 时停止等待“补齐所有最终事件”？
+- 收到 `AkDiskEventStopPending` 时是否用事件里的 attempt 调用 `AkReportStagingAdopted`，并把旧 attempt 返回的 `AK_STATUS_INVALID_PARAMETER` 当作正常过期而不是继续重试？
 - 是否保证 `disk_ctx` 在 `AkRemoveDisk / AkClose` 返回前一直有效？
 - 是否避免在宿主回调里反向阻塞 `AppKernel` 控制 API？
 - 是否避免把系统设备路径枚举作为建盘成功判据？

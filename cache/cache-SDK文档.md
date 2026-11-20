@@ -55,7 +55,7 @@
 
 ## 2. crate 根公开面
 
-当前 crate 根默认只公开以下类型：
+当前 crate 根默认只公开以下内容：
 
 | 名称 | 类型 | 说明 |
 | --- | --- | --- |
@@ -68,6 +68,9 @@
 | `CacheActivitySnapshot` | struct | 轻量活动快照 |
 | `CacheDiagnosticHandle` | struct | 弱引用、非阻塞的诊断句柄 |
 | `CacheDiagnosticSnapshot` | struct | 诊断快照 |
+| `NetworkCacheDefaults` | struct | 网络盘 cache 的统一起点参数 |
+| `NETWORK_QUIESCE_TIMEOUT` | const | 网络介质关闭时等待 cache 静稳的超时（`5s`） |
+| `NETWORK_TEMP_ROOT_NAME` | const | 网络 cache 在宿主 temp 根下的目录名（`yumedisk-network-media`） |
 
 测试 / 观测公开面只在以下条件下暴露：
 
@@ -231,6 +234,38 @@ pub struct CacheConfig {
 | --- | --- | --- |
 | `timeout` | `Duration` | 最大等待时间 |
 
+### 4.5 `NetworkCacheDefaults`
+
+网络盘的所有宿主使用同一组起点值，避免同一块盘在 `rust-cli` 和 `tauri-client` 上表现不同。
+
+```rust
+pub struct NetworkCacheDefaults {
+    pub fifo_capacity_blocks: usize,
+    pub lru_capacity_blocks: usize,
+    pub block_size_bytes: u32,
+    pub dirty_scan_interval: Duration,
+    pub temp_io_parallelism: usize,
+    pub temp_slots: usize,
+    pub pre_write_slots: usize,
+    pub pre_write_ttl: Duration,
+}
+```
+
+| 字段 | 默认值 |
+| --- | --- |
+| `fifo_capacity_blocks` | `1536` |
+| `lru_capacity_blocks` | `768` |
+| `block_size_bytes` | `32 KiB` |
+| `dirty_scan_interval` | `50ms` |
+| `temp_io_parallelism` | `64` |
+| `temp_slots` | `384` |
+| `pre_write_slots` | `768` |
+| `pre_write_ttl` | `3s` |
+
+`NETWORK_QUIESCE_TIMEOUT`（`5s`）用于网络介质关闭前等待 cache 静稳；
+`NETWORK_TEMP_ROOT_NAME`（`yumedisk-network-media`）是 `File` backend 在宿主 temp 根下
+使用的目录名。
+
 ## 5. 取值表
 
 ### 5.1 `TempBackendKind`
@@ -334,7 +369,7 @@ pub struct CacheConfig {
 - `cache/orchestration/worker/scheduler.rs`
 - `cache/orchestration/worker/executor.rs`
 - `cache/orchestration/worker/send.rs`
-- `cache/orchestration/worker/jobs.rs`
+- `cache/orchestration/worker/helpers.rs`
 - `cache/orchestration/transitions.rs`
 - `temp/backend.rs`
 - `temp/file.rs`
@@ -343,7 +378,7 @@ pub struct CacheConfig {
 其中：
 
 - `foreground` 只负责前台循环、排队、等待和重判
-- `jobs` 只负责 exec/send 队列；`worker/jobs.rs` 只放 worker 侧的任务转换、回复与唤醒辅助
+- `jobs` 只负责 exec/send 队列；`worker/helpers.rs` 只放 worker 侧的任务转换、回复与唤醒辅助
 - `execution` 是唯一同步重 I/O 落点
 - `transitions` 是跨 resident / pre_write / temp catalog / waiter 状态迁移的统一提交口
 - `lifecycle.rs` 只放 `wait_for_quiesce` / `flush_and_wait` 与 `Drop`

@@ -38,9 +38,12 @@ window. `AkDiskEventTargetRemoved` is printed and does not stop the probe.
 
 An optional second argument delays the first `StopPending` ack. The default is
 `0` (ack immediately). A value above 3000 deliberately misses the driver's
-window: the driver discards the attempt and ignores the late ack, and the next
-eject takes a new attempt. Because the delay runs on AppKernel's event worker,
-it also postpones the next event until the late ack is sent.
+window: the driver discards the attempt and returns
+`AK_STATUS_INVALID_PARAMETER` (`0xC000000D`) for the late ack, and the next
+eject takes a new attempt. The probe prints `ack=0xC000000D` and increments
+`failures`; it does not count a late ack in `acks` or `delayed_acks`. Because
+the delay runs on AppKernel's event worker, it also postpones the next event
+until the late ack is sent.
 
 The `AK_DISK*` handle is stored in `ProbeContext` after `AkCreateDisk` returns.
 `AkReportStagingAdopted` is resolved with `GetProcAddress` from the loaded
@@ -73,5 +76,6 @@ lease releases and leases still held), and the `stop_pending_events` counters
 (`stop_pending_events`, `acks`, `failures`, `delayed_acks`). With a formatted
 volume under load, `read_sources` and `write_targets` grow while `read_calls`
 and `write_calls` stay near zero unless a lease conflict forces the fallback.
-`acks` increments once per system eject; `delayed_acks` counts the delayed
-first ack.
+`acks` increments once per accepted system eject; `failures` counts rejected
+acks, including an old attempt; `delayed_acks` counts the delayed first ack
+only when it is accepted.

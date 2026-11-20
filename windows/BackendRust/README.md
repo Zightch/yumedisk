@@ -1,33 +1,25 @@
 # BackendRust
 
-`BackendRust` 是用户态宿主运行时的 Rust 实现。
+`BackendRust` 是用户态宿主运行时的 Rust 实现，crate 名为 `backend_rust`。
 
-## 当前定位
+它只做块设备编排核心：session / runtime / staging、`Media` 所有权、`AppKernel` FFI 接入，
+不做 UI、表单、路径选择、具体介质实现，也不枚举系统可见盘路径。
 
-- 只做块设备编排核心
-- 不做 UI、表单、路径选择、具体介质实现
-- 宿主创建 `Media`，`BackendRust` 只负责 session / runtime / staging
-- 不枚举系统设备路径，不输出系统盘路径文本
+## 构建
 
-## 公开面
+```bash
+cd windows/BackendRust
+cargo build
+cargo test
+```
 
-当前建议宿主只从 crate 根使用这些导出：
+## 入口
 
-- `BackendContext`
-- `BackendError`
-- `Media`
-- `SessionConfig`
-- `DiskConfig`
-- `ManagedDiskSnapshot`
-- `BackendStatsSnapshot`
-- `DebugSnapshot`
-- `validate_session_config()`
-- `validate_disk_config()`
-- `validate_create_disk_inputs()`
-- 默认参数常量和 target 常量
+- 宿主接入、公开面、参数和调用流程：见
+  [`BackendRust-SDK文档.md`](./BackendRust-SDK文档.md)。
+- 目录职责与开发约束：见 [`AGENTS.md`](./AGENTS.md)。
+- `AppKernel` 的 C ABI：见
+  [`../AppKernel/AppKernel-SDK文档.md`](../AppKernel/AppKernel-SDK文档.md)。
 
-其余模块当前都视为内部实现细节，不建议直接依赖。
-
-## 详细文档
-
-- SDK 详见：`windows/BackendRust/BackendRust-SDK文档.md`
+具体导出符号、类型字段和方法签名以 crate 根 `src/lib.rs` 与 SDK 文档为准；本文件不再
+重复列公开面。
