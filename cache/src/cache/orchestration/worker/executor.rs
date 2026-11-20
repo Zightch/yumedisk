@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::super::transitions;
@@ -488,6 +489,46 @@ impl<R: AtIo + 'static> Cache<R> {
         result
     }
 
+    /// 把 `pre_write` 快照还原成一个完整的块。
+    ///
+    /// 快照已覆盖整块时直接取快照数据；否则先读右块，再把覆盖区间 overlay 上去。
+    /// 只负责生成数据，不碰 state；提交和回滚由调用方各自处理。
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_pre_write_block(
+        layout: &TouchedLayout,
+        heavy_io_gate: &Arc<HeavyIoGate>,
+        right: &R,
+        block_base: u64,
+        data: &[u8],
+        covered_ranges: &[Range<usize>],
+        #[cfg(any(test, feature = "test-hooks"))] hooks: &TestHooks,
+        #[cfg(any(test, feature = "test-hooks"))] heavy_io: &HeavyIoRecorder,
+    ) -> Result<Vec<u8>, CacheError> {
+        if covered_ranges.len() == 1
+            && covered_ranges[0].start == 0
+            && covered_ranges[0].end == data.len()
+        {
+            return Ok(data.to_vec());
+        }
+
+        let mut block = vec![0u8; layout.block_size_usize()?];
+        layout.validate_right_io(block_base, block.len())?;
+        Self::execute_right_read(
+            heavy_io_gate.as_ref(),
+            right,
+            block_base,
+            &mut block,
+            #[cfg(any(test, feature = "test-hooks"))]
+            hooks,
+            #[cfg(any(test, feature = "test-hooks"))]
+            heavy_io,
+            #[cfg(any(test, feature = "test-hooks"))]
+            HeavyIoStage::Worker,
+        )?;
+        crate::pre_write::ranges::overlay_ranges(data, covered_ranges, &mut block)?;
+        Ok(block)
+    }
+
     fn materialize_pre_write_to_resident_for_read(
         layout: &TouchedLayout,
         state: &Arc<Mutex<CacheRuntimeState>>,
@@ -536,35 +577,18 @@ impl<R: AtIo + 'static> Cache<R> {
         #[cfg(any(test, feature = "test-hooks"))] hooks: &TestHooks,
         #[cfg(any(test, feature = "test-hooks"))] heavy_io: &HeavyIoRecorder,
     ) -> Result<Vec<u8>, CacheError> {
-        let materialized_result = if snapshot.covered_ranges.len() == 1
-            && snapshot.covered_ranges[0].start == 0
-            && snapshot.covered_ranges[0].end == snapshot.data.len()
-        {
-            Ok(snapshot.data.clone())
-        } else {
-            (|| -> Result<Vec<u8>, CacheError> {
-                let mut block = vec![0u8; layout.block_size_usize()?];
-                layout.validate_right_io(block_base, block.len())?;
-                Self::execute_right_read(
-                    heavy_io_gate.as_ref(),
-                    right,
-                    block_base,
-                    &mut block,
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    hooks,
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    heavy_io,
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    HeavyIoStage::Worker,
-                )?;
-                crate::pre_write::ranges::overlay_ranges(
-                    &snapshot.data,
-                    &snapshot.covered_ranges,
-                    &mut block,
-                )?;
-                Ok(block)
-            })()
-        };
+        let materialized_result = Self::materialize_pre_write_block(
+            layout,
+            heavy_io_gate,
+            right,
+            block_base,
+            &snapshot.data,
+            &snapshot.covered_ranges,
+            #[cfg(any(test, feature = "test-hooks"))]
+            hooks,
+            #[cfg(any(test, feature = "test-hooks"))]
+            heavy_io,
+        );
         let materialized_block = match materialized_result {
             Ok(block) => block,
             Err(error) => {
@@ -670,35 +694,20 @@ impl<R: AtIo + 'static> Cache<R> {
         #[cfg(any(test, feature = "test-hooks"))] heavy_io: &HeavyIoRecorder,
     ) -> Result<(), CacheError> {
         let block_base = layout.block_base(drain.reservation.block_index)?;
-        let materialized_block = if drain.snapshot.covered_ranges.len() == 1
-            && drain.snapshot.covered_ranges[0].start == 0
-            && drain.snapshot.covered_ranges[0].end == drain.snapshot.data.len()
-        {
-            drain.snapshot.data.clone()
-        } else {
-            let read_result = (|| -> Result<Vec<u8>, CacheError> {
-                let mut block = vec![0u8; layout.block_size_usize()?];
-                layout.validate_right_io(block_base, block.len())?;
-                Self::execute_right_read(
-                    heavy_io_gate.as_ref(),
-                    right,
-                    block_base,
-                    &mut block,
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    hooks,
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    heavy_io,
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    HeavyIoStage::Worker,
-                )?;
-                crate::pre_write::ranges::overlay_ranges(
-                    &drain.snapshot.data,
-                    &drain.snapshot.covered_ranges,
-                    &mut block,
-                )?;
-                Ok(block)
-            })();
-            if let Err(read_error) = read_result {
+        let materialized_block = match Self::materialize_pre_write_block(
+            layout,
+            heavy_io_gate,
+            right,
+            block_base,
+            &drain.snapshot.data,
+            &drain.snapshot.covered_ranges,
+            #[cfg(any(test, feature = "test-hooks"))]
+            hooks,
+            #[cfg(any(test, feature = "test-hooks"))]
+            heavy_io,
+        ) {
+            Ok(block) => block,
+            Err(read_error) => {
                 let mut state_guard = state.lock().unwrap();
                 let cancel_result = transitions::cancel_pre_write_temp_write(
                     &mut state_guard,
@@ -714,14 +723,12 @@ impl<R: AtIo + 'static> Cache<R> {
                 );
                 temp_budget_changed.notify_one();
                 producer_changed.notify_one();
+                cancel_result?;
                 if allow_deferred_failure {
-                    cancel_result?;
                     return Ok(());
                 }
-                cancel_result?;
                 return Err(read_error);
             }
-            read_result.expect("pre_write read result must be ok after err branch")
         };
 
         let write_result = Self::execute_temp_write(

@@ -62,17 +62,32 @@ impl TempCatalog {
         self.alive_temp_block_indices().count()
     }
 
+    /// 返回每个处于 `Alive` 的 block_index 恰好一次。
+    ///
+    /// 唯一性依赖“迁移先删后插”的前提：`move_spilled_dirty_to_resident_temp`
+    /// 先移除 `spilled_dirty` 条目再插入 `resident_temp`，因此同一 block 不会同时
+    /// 出现在两张表中。下面的过滤和 debug 断言都守住这个前提。
     pub(super) fn alive_temp_block_indices(&self) -> impl Iterator<Item = u64> + '_ {
-        self.spilled_dirty
+        debug_assert!(
+            self.spilled_dirty
+                .keys()
+                .all(|block_index| !self.resident_temp.contains_key(block_index)),
+            "temp catalog holds the same block in spilled_dirty and resident_temp"
+        );
+        let spilled_alive = self
+            .spilled_dirty
             .iter()
             .filter(|(_, spilled)| spilled.lifecycle == TempLifecycle::Alive)
-            .map(|(&block_index, _)| block_index)
-            .chain(
-                self.resident_temp
-                    .iter()
-                    .filter(|(_, temp)| temp.lifecycle == TempLifecycle::Alive)
-                    .map(|(&block_index, _)| block_index),
-            )
+            .map(|(&block_index, _)| block_index);
+        let resident_alive = self
+            .resident_temp
+            .iter()
+            .filter(|(block_index, temp)| {
+                temp.lifecycle == TempLifecycle::Alive
+                    && !self.spilled_dirty.contains_key(block_index)
+            })
+            .map(|(&block_index, _)| block_index);
+        spilled_alive.chain(resident_alive)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
