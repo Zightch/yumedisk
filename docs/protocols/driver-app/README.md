@@ -32,12 +32,12 @@
 ## 固定约定
 
 - 数据面只保留一条 app-owned slot queue
-- 当前数据面命令只保留 `READ_BATCH`、`WRITE_BATCH`、`WRITE_ACK_BATCH`、盘级事件槽和 `AdoptStagingAck`
+- 数据面命令只以 [命令与结构](./command-set.md) 为准
 - `WRITE_BATCH` 的请求可以携带上一批写 fragment 的 ack；独立 ack 走 `WRITE_ACK_BATCH`
 - 系统弹出先排空在途写，再由应用接管 staging 并回 `AdoptStagingAck`
 - 系统侧取消只在 `YumeDiskSCSI` 处理
 - late `READ_BATCH` ack / `WRITE_ACK_BATCH` 由 `YumeDiskSCSI` 按 stale、cancelled、not found 处理
-- session close 的顺序固定为 `RemoveAllDisks | SessionClose -> drain in-flight slot I/O -> close miniport handle`
+- session close 由单个 CAS owner 在锁外发送 `RemoveAllDisks | SessionClose`，同时等待 in-flight slot 与 pending slot 归零；关闭预算用完时 abandon 剩余请求，再关闭 miniport handle
 - `YumeDiskKMDF` 只持有 session、watchdog、miniport transport
 - `YumeDiskSCSI` 只持有 per-target request、slot 和 SRB completion
 - 介质状态只由用户态宿主持有

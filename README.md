@@ -4,7 +4,7 @@
 
 两台设备不在同一局域网、服务端位于 NAT 后面时，不需要配置 VPN、虚拟网卡和路由，远端容量可以直接用于分区、格式化和随机读写。
 
-> 项目处于开发阶段。功能、性能和兼容性以 `docs/progress/` 中的验证记录为准。
+> 项目处于开发阶段。功能、性能和兼容性以 `docs/` 文档主线为准。
 
 ## 它和现有方案的区别
 
@@ -61,7 +61,7 @@ Windows 侧
 | `windows/tauri-client` | Tauri 2 + Vue 3 + TypeScript，`src-tauri` 为 Rust | 桌面客户端、配置和挂载管理 |
 | `windows/BackendRust` | Rust | 用户态宿主与介质运行时 |
 | `windows/network-core` | Rust | 连接、会话矩阵与自动重连 |
-| `windows/AppKernel` | C | 用户态数据面、slot 预投、READ_ACK / WRITE_ACK_BATCH |
+| `windows/AppKernel` | C | 用户态数据面、slot 预投、READ_BATCH / WRITE_ACK_BATCH |
 | `windows/YumeDiskKMDF` | C（KMDF） | 控制会话、watchdog、驱动传输 |
 | `windows/YumeDiskSCSI` | C（Storport） | 向 Windows 存储栈暴露系统磁盘 |
 | `windows/yddr` | Rust + WinAPI DLL | 诊断框架：incident、调用栈采集、会话快照 |
@@ -180,8 +180,11 @@ cmake -S mkfs -B build/mkfs && cmake --build build/mkfs
 
 - [`docs/README.md`](docs/README.md) —— 文档体系入口
 - [`docs/overview/`](docs/overview/README.md) —— 项目范围与组件划分
+- [`docs/rules/`](docs/rules/README.md) —— 长期规范
 - [`docs/protocols/`](docs/protocols/README.md) —— 协议定义与消息时序
+- [`docs/projects/`](docs/projects/README.md) —— 子项目文档
 - [`docs/development/`](docs/development/README.md) —— 开发原则与工作流
+- [`docs/public/`](docs/public/README.md) —— 公共实现文档
 - [`docs/validation/`](docs/validation/README.md) —— 验证与排障
 - [`docs/progress/`](docs/progress/README.md) —— 进度归档（追溯用，不随正文同步）
 

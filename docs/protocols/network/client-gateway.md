@@ -32,7 +32,7 @@
 
 | 偏移 | 长度 | 字段 | 类型 | 说明 |
 | --- | --- | --- | --- | --- |
-| `0` | 1 | `protocol_version` | `u8` | 当前固定 `1` |
+| `0` | 1 | `protocol_version` | `u8` | 当前固定 `4` |
 | `1` | 1 | `header_len` | `u8` | 当前固定 `24` |
 | `2` | 1 | `op_code` | `u8` | 命令码 |
 | `3` | 1 | `flags` | `u8` | response / notice 标志 |
@@ -175,13 +175,13 @@
 | `0x1204` | session 处于 Paused，拒绝 `ReadAt` / `WriteAt` |
 | `0x1205` | session 处于 Active，拒绝 `CompactRenegotiate` |
 | `0x1301` | 读写越界 |
-| `0x1302` | 超过单次 `60KiB` raw 数据上限 |
+| `0x1302` | 超过单次 raw 数据上限（见 [data-plane](data-plane.md)） |
 | `0x1303` | 只读盘写入 |
 | `0x1304` | 远端 I/O 失败 |
 
 补充说明：
 
-- `docs/network` 不为 `SessionOpen` 定义统一失败业务语义
+- `protocols/network` 不为 `SessionOpen` 定义统一失败业务语义
 - 若某实现使用额外 session/open reject 状态码，它的业务含义由实现文档定义
 
 ## 建会话前互斥规则
@@ -357,7 +357,7 @@
 
 - 这条边上的 `SessionDescribe` body 语义与 `gateway-storer` 边上的 route-facing `SessionDescribe` 一致
 - gateway 不在这条边上生成另一份不同形状的 metadata body
-- 共享数据面的单次 `60KiB raw 数据` 语义统一见 [data-plane](data-plane.md)
+- 共享数据面的单次 raw 数据语义统一见 [data-plane](data-plane.md)
 
 ## ConnHeartbeat
 
@@ -419,14 +419,7 @@
 
 ### reason code
 
-| 码值 | 含义 |
-| --- | --- |
-| `1` | route lost |
-| `2` | gateway shutdown |
-| `3` | upstream session closed |
-| `4` | client connection replaced |
-| `5` | normal close |
-| `6` | protocol error |
+`reason_code` 码表见 [data-plane](data-plane.md#sessionclosenotice-reason)。
 
 ### 语义
 

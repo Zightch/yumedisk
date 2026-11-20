@@ -1,6 +1,6 @@
 # YumeDisk 文档
 
-本文档集按“层级 + 归属对象”重构，避免再把总览、协议、子项目规则和临时结论混写在同一层。
+本文档集按层级和归属对象组织。
 
 ## 主入口
 
@@ -23,17 +23,21 @@
   - `YumeDiskKMDF`
   - `YumeDiskSCSI`
   - `AppKernel`
-- 主要宿主：
-  - `windows/BackendRust`
-  - `windows/network-core`
-  - `windows/tauri-client`
+- 宿主：
+  - `tauri-client`
+  - `rust-cli`
+  - `BackendRust`
+  - `host-media`
+  - `network-core`
 - 服务端：
   - `server/`
-- 辅助宿主与工具：
-  - `windows/rust-cli`
+- 诊断：
+  - `yddr/`
+- 共享组件与工具：
   - `compact/`
   - `cache/`
   - `mkfs/`
+  - `imgfmt/`
 
 ## 核心约定
 
@@ -41,5 +45,5 @@
 - `AppKernel` 只打开 `YumeDiskKMDF` 自定义设备接口。
 - `YumeDiskKMDF` 负责 session/watchdog/transport。
 - `YumeDiskSCSI` 负责系统可见磁盘和 SRB completion。
-- 数据面读路径只保留 `READ_BATCH`，写路径只保留 `WRITE_BATCH` 与 `WRITE_ACK_BATCH`，另有盘级事件槽。
+- 数据面命令与结构见 [command-set](./protocols/driver-app/command-set.md)。
 - `mkfs` 是独立离线工具，不参与运行期介质面。

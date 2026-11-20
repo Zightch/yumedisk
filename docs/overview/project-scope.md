@@ -72,26 +72,13 @@ Windows storage stack
 - 重复时删除多余实例。
 - 最后只打开 `YumeDiskKMDF` 自定义设备接口。
 
-补充说明：
-
-- 这是驱动侧和宿主侧的长期目标。
-- 当前桌面主线已经具备“只打开 `YumeDiskKMDF` 控制接口”和版本校验能力。
-- 当前桌面主线尚不包含驱动包安装和 devnode 创建/去重。
-
 ### 3.3 控制入口和 SCSI 入口分离
 
 用户态宿主不直接枚举或打开 `GUID_DEVINTERFACE_STORAGEPORT`。`YumeDiskKMDF` 对外提供固定的控制入口，并在内核中通过 `QueryScsiInfo` 等私有命令确认目标 `YumeDiskSCSI` miniport；兼容性只按组件版本是否相等判定。
 
 ### 3.4 数据面只有一条链路
 
-最终数据面只允许 app-owned slot queue：
-
-- `READ_BATCH`
-- `WRITE_BATCH`
-- `WRITE_ACK_BATCH`
-- `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT`
-
-旧 `WAIT_EVENT -> inline data -> READ_REPLY/WRITE_ACK` 模型和逐槽读命令只作为历史基线和故障排查背景，不再作为目标实现。
+最终数据面只允许 app-owned slot queue。数据面命令与结构见 [command-set](../protocols/driver-app/command-set.md)。
 
 ### 3.5 状态归属唯一
 
@@ -103,15 +90,7 @@ Windows storage stack
 
 ### 3.5.1 denseMem 直通例外
 
-denseMem 的共享 section 由 App 在创建盘时建立并锁定。`YumeDiskSCSI` 持有这段已锁定视图的 MDL，在
-`HwStartIo` 的提交者线程直接读写媒体并完成 SRB。这是唯一允许驱动直接访问介质的路径。
-
-约束：
-
-- 只对 denseMem 生效；文件盘、稀疏盘和网络盘仍走 `AppKernel` 和宿主 `Media` 数据面；
-- `YumeDiskSCSI` 不打开文件、不建网络连接、不持有介质配置或介质生命周期；
-- `AppKernel` 仍是介质指针、租约和 staging 的所有者；
-- 直通不可用时回到 `READ_BATCH` / `WRITE_BATCH` 数据面。
+denseMem 是唯一允许 `YumeDiskSCSI` 直接读写介质的路径；文件盘、稀疏盘和网络盘仍走 `AppKernel` 数据面。介质指针、租约和 staging 仍由 `AppKernel` 持有，`YumeDiskSCSI` 不打开文件、不建网络连接，也不持有介质生命周期。实现细节见 [architecture](../protocols/driver-app/architecture.md) 的 denseMem 例外。
 
 ### 3.6 驱动不做 LBA overlap 一致性
 
@@ -157,53 +136,18 @@ ack；之后这些写在应用缓存、远端和物理介质上的最终结果�
 
 ## 4. 运行流程
 
-### 4.1 启动阶段
+组件链固定为：
 
-1. 宿主准备会话配置和盘运行时状态。
-2. `AppKernel` 枚举并打开 `YumeDiskKMDF` 自定义设备接口。
-3. `YumeDiskKMDF` 创建唯一 active session。
-4. `YumeDiskKMDF` 打开同会话生命周期的 `YumeDiskSCSI` miniport handle，并通过 `QueryScsiInfo` 确认目标。
-5. `AppKernel` 开始 heartbeat。
+```text
+tauri-client / rust-cli
+  -> BackendRust
+  -> AppKernel
+  -> YumeDiskKMDF
+  -> YumeDiskSCSI
+  -> Windows storage stack
+```
 
-当前桌面主线中，这条链路表现为：
-
-1. `tauri-client` 恢复 `.yumedisk/client.json`
-2. `BackendRust` 恢复 `DiskRuntimeStore`
-3. `BackendRust` 调用 `AppKernel::AkOpen`
-4. `AppKernel` 通过 `YumeDiskKMDF` 建立会话
-
-### 4.2 创建磁盘
-
-1. 宿主请求创建目标 `TargetId`。
-2. `AppKernel` 为该盘创建 runtime 并启动独立 worker 组。
-3. `YumeDiskKMDF` 将短控制命令代理给 `YumeDiskSCSI`。
-4. `YumeDiskSCSI` 标记 target present 并通知总线变化。
-5. `AppKernel` 持续预投 read/write slots。
-
-### 4.3 正常读路径
-
-1. Windows 向 `YumeDiskSCSI` 发起 READ SRB。
-2. `YumeDiskSCSI` 分配 `eventId`，把请求挂入该 target 的 `PendingReadsByEventId`。
-3. `YumeDiskSCSI` 消费一个 posted read slot，填写 `eventId/lba/count`，经 `YumeDiskKMDF` 完成给 App。
-4. `AppKernel` 调用宿主介质读视图读取数据。
-5. `AppKernel` 通过 `READ_BATCH` 把上一批的 ack 和本批读槽一起回送给驱动。
-6. `YumeDiskSCSI` 将数据复制到原始 SRB buffer 并完成 READ SRB。
-
-### 4.4 正常写路径
-
-1. Windows 向 `YumeDiskSCSI` 发起 WRITE SRB。
-2. `YumeDiskSCSI` 分配 `eventId`，按 write slot 容量拆成 `seq/totalSeq` fragment。
-3. `YumeDiskSCSI` 消费 posted write slots，把 fragment 数据填入 App slot。
-4. `AppKernel` 调用宿主暂存写入当前 fragment。
-5. `AppKernel` 在下一批 `WRITE_BATCH` 请求里携带 ack，或用独立的 `WRITE_ACK_BATCH` 落账。
-6. `YumeDiskSCSI` 用 bitmap 记录 ACK；全部 fragment 落账后完成原始 WRITE SRB。
-
-### 4.5 退出与清理
-
-1. 宿主正常关闭、异常退出、heartbeat 超时或 KMDF file cleanup 触发 session close。
-2. `YumeDiskKMDF` 向 `YumeDiskSCSI` 发送 `RemoveAllDisks | SessionClose`。
-3. `YumeDiskSCSI` 清盘，取消 pending slots，失败完成 pending SRB。
-4. `YumeDiskKMDF` drain in-flight slot transport，关闭 miniport handle，并锁定该 file object 后续 IOCTL。
+会话建立、读写路径、取消和清理的逐步流程见 [io-lifecycle](../protocols/driver-app/io-lifecycle.md)；分层、设备发现和版本兼容见 [architecture](../protocols/driver-app/architecture.md)。
 
 ## 5. 交付结果
 
@@ -214,4 +158,3 @@ ack；之后这些写在应用缓存、远端和物理介质上的最终结果�
 - 读写路径由 App-owned slot queue 主导。
 - 宿主退出后虚拟盘立即消失，pending I/O 被失败完成或取消。
 - 多盘按多 Target 方式暴露，不使用多 LUN 方案。
-- `Q1T1 / Q8 / Q32` 压测不再出现 100% 无读写假死、盘被误判死亡、会话残留或多盘全局串扰。

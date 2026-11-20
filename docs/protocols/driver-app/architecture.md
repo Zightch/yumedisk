@@ -53,14 +53,10 @@ tauri-client
 - `AppKernel` 预投 `READ_BATCH` 和 `WRITE_BATCH`
 - `AppKernel` 从 read batch 完成事件取到读请求后调用宿主读视图，在下一批 `READ_BATCH` 里回送 ack
 - `AppKernel` 收到 write slot 后调用宿主暂存写入，在下一批 `WRITE_BATCH` 里回送 ack，或发送 `WRITE_ACK_BATCH`
-- `AppKernel` 消费盘级事件：`TargetRemoved` 结算并移除 target；`StopPending` 把 staging 接管到介质缓冲后回 `AdoptStagingAck`
+- `AppKernel` 消费盘级事件：`TargetRemoved` 结算并移除 target；`StopPending` 把 staging 接管到介质缓冲后按当前弹出 attempt 回 `AdoptStagingAck`
 - 宿主负责 LBA overlap 下的数据一致性策略
 
-当前实现：
-
-- 每个磁盘不是“单线程 slot engine”
-- 当前 `AppKernel` 数据面已经收敛为“每盘少量 read worker + 少量 write worker + 一个独立 write ACK flush worker”
-- worker 数量是有上限的小常数，并发度主要由 in-flight slot depth 提供，而不是靠 `Q` 个线程硬堆出来
+数据面 worker 与批次推进结构见 [运行时结构约定](../../development/runtime-structure.md)。
 
 ### YumeDiskKMDF
 
@@ -79,7 +75,7 @@ tauri-client
 - 代理短控制命令
 - 为 `READ_BATCH` / `WRITE_BATCH` 发起异步 slot transport，并在 miniport 完成后完成原始 App `WDFREQUEST`
 - 转发 `AdoptStagingAck` 到正在等待系统弹出的 target
-- session close 时按固定顺序清理：`RemoveAllDisks | SessionClose -> drain in-flight slot I/O -> close miniport handle`
+- session close 由原子 CAS 选出的单个 owner 推进：在锁外发送 `RemoveAllDisks | SessionClose`，同时等待 in-flight slot 与 pending slot 归零；关闭预算用完时 abandon 剩余请求，仍继续关闭 miniport handle 并锁定 session
 
 `YumeDiskKMDF` 不拥有磁盘介质，不做数据面排队策略，也不携带大 payload。
 
@@ -108,7 +104,7 @@ tauri-client
 denseMem 例外：`YumeDiskSCSI` 持有 App 共享 section 的已锁定视图，在 `HwStartIo` 的提交者线程
 直接读写媒体并完成 SRB。该路径只对 denseMem 生效；`YumeDiskSCSI` 不打开文件、不建网络连接、
 不持有介质配置，文件盘、稀疏盘和网络盘仍走 `AppKernel` 数据面。介质指针和租约仍由
-`AppKernel` 持有。见 [project-scope](../../overview/project-scope.md) 的 3.5.1。
+`AppKernel` 持有。
 
 ## 设备发现
 
@@ -187,7 +183,7 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 - `SectorCount`
 - `DiskSize`
 - `TargetId`
-- `Generation`
+- `Instance`（target 实例号：`CreateDisk` 在 `InstanceLock` 内递增；PnP 移除、pending I/O 结算和事件投递都校验该实例号）
 
 `READ_CAPACITY` 和 `READ_CAPACITY16` 必须都正确实现。超过 2TB 的介质必须保证 `READ_CAPACITY16` 返回实际容量，`READ_CAPACITY` 返回 `0xFFFFFFFF` 封顶语义。
 

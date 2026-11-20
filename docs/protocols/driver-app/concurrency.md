@@ -19,7 +19,7 @@
 锁内转移状态
   -> 重新校验共享状态仍成立
   -> 从队列摘走 request / slot
-  -> 修改计数、bitmap、state、generation
+  -> 修改计数、bitmap、state、实例号
   -> 必要时把对象挂到本地 deferred list
   -> 立即解锁
 
@@ -46,7 +46,7 @@
 
 - 在锁内做链表插入/摘除
 - 在锁内做小字段赋值、计数增减、bitmap 标记
-- 在锁内读取当前 session id、state、generation
+- 在锁内读取当前 session id、state、target 实例号
 - 在锁内把需要完成的对象移动到本地 list
 
 ## SRB 状态与队列所有权
@@ -72,8 +72,8 @@
 当前锁类型：
 
 - `OpenLock` 使用 `WDFSPINLOCK`，只保护 `OpenCount/OpenFileObject`
-- `SessionLock` 使用 `WDFWAITLOCK`，只用于 open、heartbeat、cleanup、watchdog、close miniport handle 等低频生命周期路径
-- `PendingSlotCount` 和 `InFlightRequestCount` 使用 interlocked 计数，cleanup/watchdog 用 `KEVENT` drain
+- `SessionLock` 使用 `WDFWAITLOCK`，只保护低频生命周期状态读写；关闭权由原子 CAS 选出，等待 drain 不在锁内进行
+- `PendingSlotCount` 和 `InFlightRequestCount` 使用 interlocked 计数，cleanup/watchdog 用 `KEVENT` 等待归零
 
 数据面批量协议：
 
@@ -82,35 +82,38 @@
 - 盘级事件槽用 `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` 投递和提交。事件按 `EventKind` 分别 latch：`StopPending` 与 `TargetRemoved` 各自保存，`StopPending` 先交付，`TargetRemoved` 不会覆盖正在等 ack 的弹出请求。
 - 事件槽只在每盘一个槽位上传递固定大小的 `YUMEDISK_DISK_EVENT`，不携带 payload。
 
-`SessionLock` 不得成为 `READ_BATCH` / `WRITE_BATCH` / `CANCEL_SLOT` / 事件槽命令的高频准入锁。数据面准入应采用原子 state/generation + pending ref：
+`SessionLock` 不得成为 `READ_BATCH` / `WRITE_BATCH` / `CANCEL_SLOT` / 事件槽命令的高频准入锁。数据面准入应采用原子 state + pending ref：
 
 ```text
-read active state/generation
+read active state
 InterlockedIncrement(PendingSlotCount)
-read active state/generation again
+read active state again
 if changed:
     InterlockedDecrement(PendingSlotCount)
     fail request
 ```
 
-cleanup/watchdog 顺序：
+cleanup/watchdog 关闭路径：
 
 ```text
-lock SessionLock
-state = Closing
-unlock
+原子 CAS 切换 state：active -> Closing
+    CAS 失败表示已有 owner 在关闭，直接返回
 
-wake transport runtime
-send RemoveAllDisks | SessionClose
-wait PendingSlotCount == 0
+锁外发送 RemoveAllDisks | SessionClose
+同时等待 InFlightRequestCount == 0 与 PendingSlotCount == 0
+等待受同一个关闭预算约束
 
-lock SessionLock
-close miniport handle
-state = Closed/Locked
-unlock
+预算内归零：
+    关闭 miniport handle
+    state = Closed/Locked
+
+预算用完：
+    abandon 仍在途的请求，不再等待
+    关闭 miniport handle
+    state = Closed/Locked
 ```
 
-不能持有 `SessionLock` 等待 `PendingSlotZeroEvent`，否则 slot completion 和 cleanup 容易形成等待环。
+关闭 owner 只由这次 CAS 选出，不依赖 `SessionLock` 串行。不能持有 `SessionLock` 等待 `PendingSlotZeroEvent`，否则 slot completion 和 cleanup 容易形成等待环。
 
 后续 `KMDF async slot transport` 对象池也必须遵守同一规则：
 

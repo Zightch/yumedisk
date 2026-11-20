@@ -136,16 +136,9 @@ Bootstrap 规则：
   - ownership 校验
 - gateway 不重新定义第二套共享数据面 body 形状
 
-## 连接层发送调度要求
+## 连接层发送调度
 
-协议不改 transport wire format，但连接层实现必须满足以下调度要求：
-
-- 当前正在发送的 transport frame 不允许被打断
-- 控制帧只能插到“当前 frame 完成后的下一帧选择”位置
-- 控制 request、控制 response 与 `SessionCloseNotice` 必须优先于已排队的普通业务帧发送
-- `ReadAt`、`WriteAt` 与 `SessionDataChangedNotice` 继续走普通发送序列
-- 具体哪些 op 属于控制帧，见 [transport](transport.md)、[client-gateway](client-gateway.md) 与 [gateway-storer](gateway-storer.md)
-- 若网络已经慢到单个 `64 KiB` frame 的发送时间逼近 heartbeat / watchdog 窗口，则这条链路可直接被判定为不适合继续服务
+协议不改 transport wire format。各协议边上的控制帧清单见 [client-gateway](client-gateway.md) 与 [gateway-storer](gateway-storer.md)；连接层队列与发送调度属于实现策略，见 [server 网络实现](../../projects/server/network.md#当前连接层发送优先级约定)。
 
 ## 元数据范围
 

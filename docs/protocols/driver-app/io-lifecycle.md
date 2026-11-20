@@ -79,18 +79,14 @@
 
 1. 标记该 target 处于弹出等待（`EjectPending`），之后的新写一律返回 `SRB_STATUS_ERROR` + sense `ABORTED COMMAND`；不用 `NO_DEVICE` 或 `BUSY`，避免 classpnp 摘掉设备或重试。
 2. flush worker 按 event-id 水位排空在途写：只等 `EventId` 不大于水位的写被应用 ack；水位之后到达的写属于下一次 flush，不阻塞本次弹出。排水位最多等 5 秒，超时按弹出失败完成 SRB，设备保留，不进入接管。
-3. 排空后通过盘级事件槽交付 `StopPending`，请求应用把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲。
-4. 应用在 3 秒内回 `AdoptStagingAck`；应用侧接管等待上限 2 秒，留出 ack 的传输时间。
-5. `Status == 0` 时完成弹出 SRB，系统随后移除 unit；没有 ack、超时或 `Status != 0` 时按弹出失败完成 SRB，设备保留，应用状态不变。失败时驱动撤掉还没交付的 `StopPending`、清 `EjectPending`，下一次弹出可以重走。
+3. 排空后通过盘级事件槽交付 `StopPending`，请求应用把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲；事件携带当前弹出 attempt。
+4. 应用在 3 秒内回 `AdoptStagingAck`，并在 `Reserved` 中回显该 attempt；应用侧接管等待上限 2 秒，留出 ack 的传输时间。
+5. 驱动只接受当前 attempt 的 ack；旧 attempt 的迟到 ack 不改变弹出状态。
+6. `Status == 0` 时完成弹出 SRB，系统随后移除 unit；没有 ack、超时或 `Status != 0` 时按弹出失败完成 SRB，设备保留，应用状态不变。失败时驱动撤掉还没交付的 `StopPending`、清 `EjectPending`，下一次弹出可以重走。
 
 `NO_FLUSH=1`（CDB byte4 bit2）或 `IMMED=1`（byte1 bit0）时，驱动不进入排空和接管，直接成功完成 SRB；`EjectPending` 仍然置位，由系统随后的移除完成流程。
 
-应用侧对两种弹出路径的处理固定为：
-
-- 系统弹出成功后，应用释放对应 target。内存盘的介质收回 runtime；文件盘关闭介质并回到未挂载；网络盘把接管记录和 cache 脏块停泊在介质上，卡片进入 `Syncing`（同步中），排空后回到未挂载。
-- 接管成功但 ack 没送到驱动时，应用先释放 target，再把盘标成不可用：网络盘把介质停泊在 runtime 上进入 `Syncing`，其它盘进入 `Invalid`。驱动按失败处理并保留设备，新写不会落回同一 offset。
-- 应用主动“停止”或拔出属于冷拔：不等待 cache 写回远端。网络盘在 cache 有未刷写数据时先返回 `disk-cache-busy`，用户确认后才丢弃剩余数据；逻辑 session 保持，只卸载 Windows 挂载。
-- 只读网络盘没有可接管记录，空接管按成功处理，不出现接管失败。
+应用侧的 `Syncing` / `Invalid` / `disk-cache-busy` 处理见 [tauri-client 网络实现](../../projects/tauri-client/network.md) 与 [rust-cli 网络实现](../../projects/rust-cli/network.md)。
 
 ## 系统读盘流程
 
@@ -159,7 +155,7 @@ Running
   -> HeartbeatLost / FileCleanup / AppClose
 Closing
   -> RemoveAllDisks | SessionClose
-  -> DrainInFlightSlotIo
+  -> DrainInFlightSlotAndPending (受关闭预算约束；超时 abandon)
   -> CloseMiniportHandle
 ClosedLocked
 ```
@@ -250,14 +246,3 @@ session close 时必须覆盖全部 target，并额外关闭 KMDF 持有的 mini
 - 单个 range 错误记录到 batch result
 - stale / cancelled ACK 可返回 `STATUS_NOT_FOUND` 或 `STATUS_CANCELLED`
 - 不因为单个 ACK range 失败让整条控制命令失败
-
-## 验证方式
-
-在多盘方案下，核心验证项固定为：
-
-- `READ_BATCH` 可以完成系统 probe read 和 steady-state read
-- `WRITE_BATCH` / `WRITE_ACK_BATCH` 可以完成顺序和并发 write
-- `Q1T1 / Q8 / Q32` 不出现 100% 无读写假死
-- `Ctrl+C`、`RemoveAllDisks`、App 退出和 heartbeat 超时都能清理 pending slot 与 pending SRB
-- 多盘并发时不出现 adapter 级全局队列串扰
-- 热路径日志关闭后再采集吞吐和 CPU 数据

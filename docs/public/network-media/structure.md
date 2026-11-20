@@ -52,7 +52,7 @@ BackendRust / host runtime
 - `SessionDescribe`
 - `ReadAt`
 - `WriteAt`
-- 在发单次共享数据面请求前吸收 `60KiB` 拆片限制
+- 在发单次共享数据面请求前吸收 raw 数据拆片限制，见 [data-plane](../../protocols/network/data-plane.md)
 - `Close`
 
 ### `cache`

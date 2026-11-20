@@ -23,7 +23,9 @@
 - `HEARTBEAT`
 - `NOTIFY_DATA_CHANGED`
 
-### 当前数据面命令
+### 数据面命令
+
+数据面命令只在本节定义：
 
 - `READ_BATCH`：一条命令同时携带上一批的 ack 和本批的读槽
 - `WRITE_BATCH`：一条命令同时携带上一批的 ack 和本批的写槽
@@ -35,12 +37,6 @@
 ### 私有 miniport 控制命令
 
 `ATTACH_CONTROL` / `DETACH_CONTROL` 只走 `YumeDiskKMDF <-> YumeDiskSCSI`，用来把控制端点（`SubmitRoutine` 及配套完成例程、detach 例程）交给 miniport 或取回。见 [architecture.md](./architecture.md) 的「设备发现」。
-
-当前命令集不包含：
-
-- `WAIT_EVENT`
-- `READ_REPLY`
-- `WRITE_ACK` inline payload
 
 ## 盘级事件槽
 
@@ -68,7 +64,7 @@ typedef struct _YUMEDISK_DISK_EVENT {
 `EventKind` 当前有：
 
 - `YumeDiskDiskEventTargetRemoved`：系统移除该 target 的磁盘设备
-- `YumeDiskDiskEventStopPending`：系统弹出已把在途写排空，应用需要接管 staging 并回 `AdoptStagingAck`
+- `YumeDiskDiskEventStopPending`：系统弹出已把在途写排空，应用需要接管 staging 并回 `AdoptStagingAck`；事件的 `Flags` 携带当前弹出 attempt
 
 `StopPending` 与 `TargetRemoved` 分别 latch，`StopPending` 先于 `TargetRemoved` 交付，两者不会互相覆盖。
 
@@ -246,6 +242,7 @@ typedef struct _YUMEDISK_ADOPT_STAGING_ACK {
 规则：
 
 - `TargetId` 在消息头里，不从载荷读取
+- `Reserved` 原样回显 `StopPending` 事件 `Flags` 中的 attempt
 - `Status == 0` 表示接管成功；任何其他值表示接管失败
 - 接管失败时驱动按弹出失败完成 `START STOP UNIT(LoEj=1)`，设备保留
 - 驱动交付 `StopPending` 后最多等 ack 3 秒；不在等待窗口内的重复 ack 或迟到 ack 不改变状态
@@ -253,12 +250,10 @@ typedef struct _YUMEDISK_ADOPT_STAGING_ACK {
 
 ## Query 信息
 
-当前版本查询必须拆成独立来源：
+当前版本查询拆成独立来源：
 
 - `QueryKmdfInfo`
 - `QueryScsiInfo`
-
-不再保留一个 `QueryInfo` 把 `KMDF` 和 `SCSI` 的版本或身份混在一起。
 
 当前命令集没有独立的调试状态查询命令。宿主需要的运行状态由 `BackendRust` 已解析的快照和统计接口提供。
 

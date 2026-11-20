@@ -155,14 +155,6 @@ transport 只负责：
 
 乱序与配对由业务连接层处理，不由 transport 决定。
 
-## 连接层发送调度要求
+## 连接层发送调度
 
-以下规则属于业务连接层，不属于 transport：
-
-- 连接层维护 heartbeat、urgent、normal 队列，并决定下一帧发哪个队列
-- 当前 payload 一旦开始写出，长度头和 payload 必须完整发完
-- 优先级裁决只发生在下一帧选择阶段
-- 哪些业务帧进入 `urgent control`，由各接口的业务协议文档规定
-- 连接层可以在发送前暂停某个 session 的 normal 队列，或改写队列里的压缩帧；这些操作都在会话层完成
-
-transport 只接收连接层选好的完整 payload，并把它写进 socket。
+连接层队列、优先级和发送调度属于各实现的业务策略，不在 transport 定义。server 侧实现见 [server 网络实现](../../projects/server/network.md#当前连接层发送优先级约定)；各协议边的控制帧清单分别见 [client-gateway](client-gateway.md) 和 [gateway-storer](gateway-storer.md)。
