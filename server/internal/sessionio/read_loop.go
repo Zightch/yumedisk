@@ -9,11 +9,12 @@ import (
 	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/sessionio/frameclass"
+	"yumedisk/server/internal/sessionio/lane"
 )
 
 func (r *Runtime) Run() error {
-	heartbeats := make(chan controlFrame, heartbeatLaneCapacity)
-	lifecycle := make(chan controlFrame, lifecycleLaneCapacity)
+	heartbeats := make(chan lane.Frame, heartbeatLaneCapacity)
+	lifecycle := make(chan lane.Frame, lifecycleLaneCapacity)
 	data := make(chan dataIngress, dataPipelineCapacity)
 	dataSlots := make(chan struct{}, dataPipelineCapacity)
 	dataCompletions := make(chan *dataTask, dataWorkerCapacity)
@@ -23,8 +24,9 @@ func (r *Runtime) Run() error {
 		go r.runDataWorker(dataWorkers[index], dataCompletions)
 	}
 
-	go r.runLane(heartbeats)
-	go r.runLifecycleLane(lifecycle)
+	laneRuntime := laneAdapter{runtime: r}
+	go lane.RunHeartbeat(laneRuntime, heartbeats)
+	go lane.RunLifecycle(laneRuntime, lifecycle)
 	go r.runDataScheduler(data, dataSlots, dataCompletions, dataWorkers, r.idleRequests)
 
 	buffer := make([]byte, frame.MaxPayloadSize)
@@ -67,15 +69,15 @@ func (r *Runtime) Run() error {
 			classified.Frame.Header.Flags == proto.FlagNotice {
 			r.beginSessionClose(classified.Frame.Header.SessionID)
 		}
-		lane := classified.Lane
-		var target chan controlFrame
-		switch lane {
+		frameLane := classified.Lane
+		var target chan lane.Frame
+		switch frameLane {
 		case frameclass.FrameLaneHeartbeat:
 			target = heartbeats
 		case frameclass.FrameLaneLifecycle:
 			target = lifecycle
 		}
-		if lane == frameclass.FrameLaneData {
+		if frameLane == frameclass.FrameLaneData {
 			select {
 			case dataSlots <- struct{}{}:
 			case <-r.done:
@@ -94,18 +96,13 @@ func (r *Runtime) Run() error {
 		}
 
 		r.metrics.observeControlRead()
-		control := controlFrame{frame: classified.Frame, readAt: time.Now()}
+		control := lane.Frame{Frame: classified.Frame, ReadAt: time.Now()}
 		select {
 		case target <- control:
 		case <-r.done:
 			return r.terminalError()
 		}
 	}
-}
-
-type controlFrame struct {
-	frame  frameclass.Frame
-	readAt time.Time
 }
 
 type dataIngress struct {
