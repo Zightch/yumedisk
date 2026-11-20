@@ -14,5 +14,6 @@
 | [`2026-11-14-module-boundaries/`](./2026-11-14-module-boundaries/README.md) | 模块职责边界整理 TODO | 已完成 |
 | [`2026-11-19-principles-audit/`](./2026-11-19-principles-audit/README.md) | 开发原则审计整改 TODO | 代码工作包已完成，剩余项转入第二轮审计 |
 | [`2026-11-20-marketing-drafts/`](./2026-11-20-marketing-drafts/README.md) | 宣传草案、视频剧本、逐字稿与分镜图 | 暂停，非技术文档 |
+| [`2026-11-20-audit-round2/`](./2026-11-20-audit-round2/README.md) | 第二轮原则审计整改 TODO | 已完成 |
 
-当前活跃 TODO 见 [`docs/tmp/todo-audit-round2.md`](../todo-audit-round2.md)。
+当前无活跃 TODO。
