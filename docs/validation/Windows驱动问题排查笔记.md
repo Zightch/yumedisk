@@ -561,32 +561,9 @@ POST_READ_SLOT / POST_WRITE_SLOT
 - 这类现象优先记录为“环境扰动敏感”，不要直接据此重构驱动。
 - 真正需要修的前提仍是“不可恢复”或“无扰动也持续复现”。
 
-### 3.12 `SCSI` 盘身份与系统弹出（2026-11-18 实现）
+### 3.12 `SCSI` 盘身份与系统弹出（2026-11-18 实测）
 
-本节旧结论“`RemovableMedia` 不应打开、项目不做系统手动弹出”已被 2026-11-18 的实现取代。当前实现如下。
-
-盘身份：
-
-- `INQUIRY.RemovableMedia = TRUE`。这个位让 `classpnp` 把系统弹出请求翻译成 `START STOP UNIT(LoEj=1)`，是驱动感知“安全删除”的前提。
-- SSD 识别仍由 `VPD_BLOCK_DEVICE_CHARACTERISTICS (B1h)` 的 `MediumRotationRate = 0x0001` 表达，不由 `RemovableMedia` 表达。
-- 总线类型由 adapter 级和 unit 级 `BusType` 上报，当前可显示为 `NVMe`/`Virtual + SSD`。
-
-能力位：
-
-- `STOR_DEVICE_CAPABILITIES_EX` 声明 `Removable = 1`、`SurpriseRemovalOK = 0`、`EjectSupported = 0`。
-- 不声明 `EjectSupported` 时，“安全删除硬件”走 query-remove + remove，由系统判断卷是否被占用并返回 veto；声明后系统会对“安全删除”走 eject 介质语义，卷上有打开文件也照常弹出。
-- `IOCTL_STORAGE_EJECT_MEDIA` 不依赖 `EjectSupported`，驱动仍会收到 `START STOP UNIT(LoEj=1)`。
-
-弹出处理：
-
-1. 驱动标记 target 处于弹出等待，新写返回 `SRB_STATUS_ERROR` + sense `ABORTED COMMAND`。
-2. flush worker 按 event-id 水位等在途写被应用 ack，最多等 5 秒。
-3. 排空后通过盘级事件槽交付 `StopPending`。
-4. 应用把 staging 里“已 ack、未提交”的记录移入介质缓冲，3 秒内回 `AdoptStagingAck`。
-5. ack 成功时完成弹出 SRB，系统移除 unit；没有 ack、超时或 `Status != 0` 时弹出失败，设备保留，驱动撤掉未交付的 `StopPending` 并复位。
-6. 应用回 ack 失败时释放 target 并停用该盘：网络盘进入“同步中”，其它盘进入不可用。
-
-INF 在设备硬件键写入 `RemovalPolicy=3`（`ExpectSurpriseRemoval`），任务栏出现“安全删除硬件”入口，策略页默认“快速删除”。`MODE SENSE(6)` 的 `WCE` 固定为 `0`，`MODE SELECT(6)` 置 `WCE=1` 返回 `CHECK CONDITION`。
+盘身份、设备能力位、弹出顺序、`EjectPending` 与 `AdoptStagingAck` 约定统一见 [I/O 与生命周期](../protocols/driver-app/io-lifecycle.md)，本节只保留实测现象和验收结果。
 
 验证结果：
 
@@ -755,12 +732,6 @@ INF 在设备硬件键写入 `RemovalPolicy=3`（`ExpectSurpriseRemoval`），�
 - 写错误：只影响该大 write 对应的 `eventId`。
 - 任何单请求错误都不应该直接把整盘打死。
 
-## 5. 当前最重要的长期规则
+## 5. 长期实现规则
 
-1. `KMDF` 只做 session/watchdog/direct-IO transport，不做自己的数据面状态机。
-2. `SCSI` 只用 per-target 单盘队列推进请求，不回到 adapter 级共享数据面锁。
-3. `App` 只按盘并发，不共享全局数据面 worker 池。
-4. `WRITE_ACK_BATCH` 是唯一 ACK 入口，不再恢复 piggyback ACK。
-5. 热路径 print 只用于短期定位，定位完成后必须删除，否则性能数据不可信。
-6. 锁内只做状态转移，copy、complete、free、wait、`IoCallDriver` 都放到锁外。
-7. 热路径不做 per-slot alloc/free IRP/work item，优先用 session-owned 对象池和长期 worker。
+`KMDF`、`SCSI` 和 `App` 的长期实现规则统一写在 [驱动实现规则](../projects/driver/README.md)，本文不重复定义。

@@ -216,55 +216,10 @@ pre-header -> header -> block map -> data area
 - 当前无法安全推断数据意图
 - 一旦猜修，风险高于直接拒绝
 
-## 7. 当前验证结论
+## 7. 已知限制
 
-当前 `VDI` 已完成的验证结论包括：
+- `blocks_allocated` 相关 safe repair 还存在统一打开检查缺口：打开路径先经过 `load_block_map -> rebuild_allocation_state`，`blocks_allocated` 与实际块表不一致时会在进入 safe repair 之前失败。当前表现为打开前检查失败，而不是 repair 成功。
+- 父盘链、快照链、多文件等非当前范围能力仍未接入。
+- 块表项越界、多个逻辑块指向同一物理块、宿主文件截断、关键布局字段不自洽等高风险坏图直接拒绝，不做猜修。
 
-- `mkfs` 可新建并格式化 `VDI`
-- `imgfmt-tests` 可重新打开并读取 `VDI`
-- 首轮 safe repair 正样本已验证通过：
-  - `zero-image-uuid`
-  - `zero-modify-uuid`
-  - `base-linkage-dirty`
-  - `fixed-block-map-dirty`
-- 首轮高风险坏图样本已验证为拒绝打开：
-  - `dup-block-entry`
-  - `out-of-range-block-entry`
-  - `truncated-host`
-  - `offset-layout-dirty`
-- `blocks_allocated` 相关样本当前统一表现为打开前检查失败，而不是 repair 成功
-
-当前人工工具侧观察还应固定为：
-
-- `VirtualBox`
-  - 当前应视为严格消费者
-  - 对受损 `VDI` 直接打开失败
-  - 适合验证“修复后是否重新被严格消费者接受”
-- `DiskGenius`
-  - 当前疑似具备一定的内存态容错读取能力
-  - 但不能直接等价为“已对原文件完成落盘修复”
-
-因此当前验证分工固定为：
-
-- `imgfmt`
-  - 负责显式安全修复
-- `VirtualBox`
-  - 负责严格消费验证
-- `DiskGenius`
-  - 只作为容错读取观察参考
-
-## 8. 当前状态
-
-当前 `VDI` 可以按“已经走通基本流程”理解，但适用范围也要说明：
-
-- 基础创建、打开、读写、flush、UUID、discard、compact 已打通
-- dynamic/fixed 两条主路径已打通
-- safe repair 首批能力已实现
-- 高风险坏图拒绝范围已确定
-
-当前仍未完成的点主要是：
-
-- `blocks_allocated` 相关 safe repair 还存在统一打开检查缺口
-- 父盘链、快照链、多文件等非当前范围能力仍未接入
-
-在当前范围内，`VDI` 已经可以作为 `imgfmt` 第一批格式进入使用和后续增量迭代阶段。
+验证结论、样本清单和外部工具观察见 [VDI 验证记录](../../validation/imgfmt-vdi-verification.md)。

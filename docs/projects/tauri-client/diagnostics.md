@@ -56,19 +56,47 @@ YDDR 记录以下诊断信息：
 
 日志仍包含进程布局、调用栈、错误时序和资源使用等内部信息，应按故障诊断材料处理：只发送给维护人员，不上传公开论坛；对外转发前保留目录结构，不使用文本编辑器改写二进制文件。
 
-## 4. 框架装载语义
+## 4. 框架装载与启动链
 
-主实例在 Tauri Builder 启动前完成以下唯一装载链：
+Windows 发布产物将 `windows/yddr` 构建出的 `yddr-winapi.dll` 作为字节资源编入 `tauri-client.exe`。主实例通过命名 mutex 确认后、Tauri Builder 启动前，宿主按以下唯一顺序安装诊断框架：
 
-1. 从当前用户家目录解析 `~/.yumedisk/`。
-2. 比较 EXE 内嵌 DLL 与 `~/.yumedisk/yddr-winapi.dll` 的 SHA-256。
-3. hash 相同则直接复用，hash 不同或文件缺失则在同目录写临时文件、同步落盘、原子替换并复核 hash。
-4. 从固定目标加载 DLL，校验 C ABI，并安装进程唯一的 Process/WinAPI provider 和 `DiagnosticSessionManager`。
-5. manager 保持 `Stopped`；框架装载本身不创建 session，也不启动 recorder collector。
+1. 从当前用户家目录解析唯一的 `~/.yumedisk/` 根目录；`client.json`、诊断 DLL和日志根目录都从该入口派生。
+2. 比较内嵌 DLL与 `~/.yumedisk/yddr-winapi.dll` 的 SHA-256。
+3. hash 相同时直接复用目标文件，不执行写盘；文件缺失或 hash 不同时，在同目录写入临时文件、同步落盘、原子替换并再次校验。
+4. 从固定目标路径加载 DLL，完成 ABI 初始化并确认 observer 处于 `Initialized`。
+5. 以 `~/.yumedisk/log/` 为日志根目录安装进程唯一的 YDDR manager，并确认 manager 保持 `Stopped`。
 
-次实例只向主实例投递协议参数，不重复部署 DLL或安装 manager。stop 只停止当前 session；DLL 在进程内保持加载，后续 start 复用同一 observer。应用运行期间不执行 `FreeLibrary`，避免卸载仍可能被产品模块 IAT 引用的 observer。
+安装完成后 manager 仍保持 `Stopped`，不会仅因应用启动而创建诊断 session。只有设置页执行“开始生成日志”后才启动 Process/WinAPI provider并写入 `~/.yumedisk/log/<time>-<session-id>/`；次实例只向主实例投递协议参数，不部署或加载 DLL。
 
-## 5. Windows 构建与发布校验
+构建必须使用：
+
+```powershell
+pnpm tauri build --no-bundle
+```
+
+构建脚本会按 Cargo profile 构建匹配的 `yddr-winapi.dll` 并嵌入最终 EXE。联测必须重新核对 EXE 和释放后 DLL的 SHA-256，不能使用旧构建产物。
+
+## 5. 运行时与设置控制
+
+产品级诊断语义统一由 `windows/yddr/product` 提供，当前由 `rust-cli` 消费：它复用 Backend、network-core、cache 和 mount 的中立数字快照，以及 operation/request 关联、I/O span、transport/session 故障和 drop decision 映射。Tauri 宿主不链接该适配层，只做框架层装载，不复制底层现场实现。
+
+`tauri-client` 进程内只有一个诊断 runtime。它持有唯一 `DiagnosticSessionManager` 和 `~/.yumedisk/log/` 根目录，并提供三个 Tauri 命令：
+
+- `query_diagnostic_status`
+- `start_diagnostics`
+- `stop_diagnostics`
+
+设置页“诊断”Tab 只展示后端返回的状态快照，包括状态、开始时间、实际 session 目录、失败信息和当前允许执行的动作。前端不自行推导第二份诊断状态；每次重新打开设置页都重新查询后端。Starting/Stopping 和命令执行期间禁止重复操作，Failed 状态根据 `cleanupRequired` 选择重新开始或重试关闭。
+
+`tauri-client` 自身不再插入任何产品观测点。它只装载框架：Process/WinAPI observer、唯一的 `DiagnosticSessionManager` 和 session 生命周期事件都由框架自身覆盖，宿主不注入业务级 stage、incident 或 matrix 快照。`diagnostics` 模块因此只剩装载、控制与 DTO 三件事，`workflow::network_draft` 等业务路径不再出现诊断调用。停止态插点只经过统一 generation disabled 判断，不创建 session 或文件。
+
+stop 只停止当前 session；DLL 在进程内保持加载，后续 start 复用同一 observer。应用运行期间不执行 `FreeLibrary`，避免卸载仍可能被产品模块 IAT 引用的 observer。
+
+正常退出通过 Tauri `RunEvent::Exit` 执行有界 shutdown。停止先拒绝新事件，再完成已有 lease、provider final event、最终快照和 store 写入；若 cleanup 尚未完成，manager 保留可重试状态，不把未完成的 session 伪装成 complete。
+
+provider、incident、sampler 和容量规则见 [YDDR 运行时](../yddr/runtime.md) 与 [容量与聚合](../yddr/capacity.md)。
+
+## 6. Windows 构建与发布校验
 
 无 bundle 构建固定从 `windows/tauri-client` 执行：
 
