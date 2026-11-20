@@ -1,0 +1,20 @@
+//! Network-backed media assembly.
+//!
+//! The submodules own one concern each:
+//! - `diagnostics`: host sink trait, invalidation dispatch, cache failure records
+//! - `adopted`: staged write queue and its per-disk worker
+//! - `cache_io`: the `AtIo` adapter over `DiskSession` and error mapping
+//! - `media`: the `Media` object, its lifecycle and release ordering
+//!
+//! This module only wires the public surface.
+
+mod adopted;
+mod cache_io;
+mod diagnostics;
+mod media;
+
+pub use cache::NetworkCacheDefaults;
+
+pub use diagnostics::MediaDiagnostics;
+pub use diagnostics::NoMediaDiagnostics;
+pub use media::NetworkMedia;

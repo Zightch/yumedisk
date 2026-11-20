@@ -253,7 +253,7 @@ fn detach_runtime_after_backend_loss(runtime: &mut DiskRuntime) -> bool {
     }
 
     if runtime.is_memory() {
-        runtime.set_memory_invalid(MEMORY_MEDIA_LOST_REASON.to_string());
+        runtime.set_invalid(MEMORY_MEDIA_LOST_REASON.to_string());
         return true;
     }
 

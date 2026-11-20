@@ -443,10 +443,6 @@ impl DiskRuntime {
         self.media = None;
     }
 
-    pub fn set_memory_invalid(&mut self, reason: String) {
-        self.set_invalid(reason);
-    }
-
     pub fn set_file_unmounted(&mut self, capacity_bytes: u64, source_read_only: bool) {
         if let DiskMediaConfig::File {
             capacity_bytes: current_capacity_bytes,
@@ -479,10 +475,6 @@ impl DiskRuntime {
             );
         }
         self.source_read_only = source_read_only;
-    }
-
-    pub fn set_network_invalid(&mut self, reason: String) {
-        self.set_invalid(reason);
     }
 
     pub fn network_key(&self) -> Option<(String, String)> {

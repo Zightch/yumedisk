@@ -1,9 +1,8 @@
 use std::path::PathBuf;
 
 use backend_rust::DEFAULT_SECTOR_SIZE;
-
-use crate::cli::local::RawFileMedia;
-use crate::cli::local::RawFileMediaError;
+use host_media::RawFileMedia;
+use host_media::RawFileMediaError;
 
 use super::types::AppResult;
 

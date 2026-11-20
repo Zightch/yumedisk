@@ -8,6 +8,10 @@ use std::sync::Mutex;
 use backend_rust::BackendError;
 use backend_rust::Media;
 
+use crate::media_bounds::align_up_capacity_bytes;
+use crate::media_bounds::validate_range;
+use crate::media_bounds::visible_backed_length;
+
 #[derive(Debug)]
 pub enum RawFileMediaError {
     OpenFailed {
@@ -91,8 +95,8 @@ impl Media for RawFileMedia {
         }
         validate_range(self.size_bytes, offset, buffer.len())?;
 
-        let file_backed_length =
-            visible_file_backed_length(self.actual_size_bytes, offset, buffer.len());
+        let file_backed_length = visible_backed_length(self.actual_size_bytes, offset, buffer.len())
+            .ok_or(BackendError::InvalidParameter)?;
         if file_backed_length == 0 {
             buffer.fill(0);
             return Ok(());
@@ -119,8 +123,8 @@ impl Media for RawFileMedia {
             return Err(BackendError::InvalidParameter);
         }
 
-        let file_backed_length =
-            visible_file_backed_length(self.actual_size_bytes, offset, data.len());
+        let file_backed_length = visible_backed_length(self.actual_size_bytes, offset, data.len())
+            .ok_or(BackendError::InvalidParameter)?;
         if file_backed_length == 0 {
             return Ok(());
         }
@@ -132,37 +136,6 @@ impl Media for RawFileMedia {
         write_all_at(&file, offset, &data[..file_backed_length])
             .map_err(|_| BackendError::InvalidParameter)
     }
-}
-
-fn align_up_capacity_bytes(size_bytes: u64, alignment_bytes: u64) -> Option<u64> {
-    if alignment_bytes == 0 || size_bytes == 0 {
-        return Some(size_bytes);
-    }
-
-    let remainder = size_bytes % alignment_bytes;
-    if remainder == 0 {
-        return Some(size_bytes);
-    }
-
-    size_bytes.checked_add(alignment_bytes - remainder)
-}
-
-fn visible_file_backed_length(actual_size_bytes: u64, offset: u64, request_length: usize) -> usize {
-    if request_length == 0 || offset >= actual_size_bytes {
-        return 0;
-    }
-
-    (actual_size_bytes - offset).min(request_length as u64) as usize
-}
-
-fn validate_range(size_bytes: u64, offset: u64, length: usize) -> Result<(), BackendError> {
-    let end = offset
-        .checked_add(length as u64)
-        .ok_or(BackendError::InvalidParameter)?;
-    if end > size_bytes {
-        return Err(BackendError::InvalidParameter);
-    }
-    Ok(())
 }
 
 fn read_all_at(file: &File, mut offset: u64, mut buffer: &mut [u8]) -> io::Result<()> {

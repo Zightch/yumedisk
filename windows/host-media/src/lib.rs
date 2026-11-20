@@ -4,12 +4,13 @@
 //! files. Hosts supply their diagnostic sink through `MediaDiagnostics`; they
 //! keep no adapter logic of their own.
 
-mod network_media;
+mod media_bounds;
+mod network;
 mod raw_file_media;
 
-pub use network_media::MediaDiagnostics;
-pub use network_media::NetworkCacheDefaults;
-pub use network_media::NetworkMedia;
-pub use network_media::NoMediaDiagnostics;
+pub use network::MediaDiagnostics;
+pub use network::NetworkCacheDefaults;
+pub use network::NetworkMedia;
+pub use network::NoMediaDiagnostics;
 pub use raw_file_media::RawFileMedia;
 pub use raw_file_media::RawFileMediaError;

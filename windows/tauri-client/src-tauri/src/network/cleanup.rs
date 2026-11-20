@@ -42,7 +42,7 @@ pub fn invalidate_runtime_by_key(
                 drop(media);
             }
         }
-        runtime.set_network_invalid(reason.to_string());
+        runtime.set_invalid(reason.to_string());
     }
 
     if let Some(opened_session) = opened_session {
@@ -81,7 +81,7 @@ pub fn set_network_runtime_invalid(
             return;
         }
         detach_managed_disk_if_mounted(backend, runtime);
-        runtime.set_network_invalid(reason.to_string());
+        runtime.set_invalid(reason.to_string());
     }
 }
 

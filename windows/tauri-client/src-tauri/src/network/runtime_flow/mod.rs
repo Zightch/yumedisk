@@ -7,8 +7,6 @@ use network_core::client::NetworkClientError;
 
 use crate::api_error::ApiError;
 use crate::backend::config_service;
-use crate::backend::network_media::NetworkCacheDefaults;
-use crate::backend::network_media::NetworkMedia;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::disk_runtime::RemovedDiskRuntime;
 use crate::state::network_client::NetworkClientState;
@@ -19,6 +17,56 @@ use super::cleanup;
 use super::lock_network_client;
 use super::session_ops;
 use super::validation;
+
+use host_media::NetworkCacheDefaults;
+
+/// Host diagnostic sink for the network data plane.
+///
+/// The shared host-media crate owns the media object; this host only supplies
+/// the YDDR-backed sink. The Tauri client only builds on Windows, so the sink
+/// has no non-Windows fallback branch.
+#[derive(Default)]
+struct TauriMediaDiagnostics;
+
+impl host_media::MediaDiagnostics for TauriMediaDiagnostics {
+    fn register_snapshot_providers(
+        &self,
+        session: network_core::client::DiskSession,
+        cache: Option<cache::CacheDiagnosticHandle>,
+    ) -> Box<dyn Send + Sync> {
+        let registrations: crate::diagnostics::SnapshotRegistrations =
+            crate::diagnostics::register_network_media_snapshot_providers(session, cache);
+        Box::new(registrations)
+    }
+
+    fn record_cache_failure(
+        &self,
+        cache: cache::CacheDiagnosticHandle,
+        error: &cache::CacheError,
+        write: bool,
+        offset: u64,
+        length: usize,
+    ) {
+        crate::diagnostics::record_cache_failure(cache, error, write, offset, length);
+    }
+
+    fn record_network_io_failure(
+        &self,
+        session: &network_core::client::DiskSession,
+        error: &network_core::client::NetworkClientError,
+        write: bool,
+        offset: u64,
+        length: usize,
+    ) {
+        crate::diagnostics::record_network_io_failure(session, error, write, offset, length);
+    }
+
+    fn record_terminal_drop_decision(&self, error: &network_core::client::NetworkClientError) {
+        crate::diagnostics::record_terminal_drop_decision(error);
+    }
+}
+
+type NetworkMedia = host_media::NetworkMedia<TauriMediaDiagnostics>;
 
 pub fn mount_network_disk(
     backend: &BackendContext,
@@ -69,7 +117,7 @@ pub fn mount_network_disk(
     };
     let Some(opened_session) = opened_session else {
         if let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) {
-            runtime.set_network_invalid(NETWORK_SESSION_MISSING_REASON.to_string());
+            runtime.set_invalid(NETWORK_SESSION_MISSING_REASON.to_string());
         }
         return Err(ApiError::new(
             "disk-invalid",
@@ -92,7 +140,7 @@ pub fn mount_network_disk(
         }
         session_ops::unregister_session(network_client_mutex, opened_session.logical_session_id);
         if let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) {
-            runtime.set_network_invalid(NETWORK_SESSION_MISSING_REASON.to_string());
+            runtime.set_invalid(NETWORK_SESSION_MISSING_REASON.to_string());
         }
         return Err(ApiError::new(
             "disk-invalid",

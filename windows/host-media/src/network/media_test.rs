@@ -446,6 +446,7 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
             cache_enabled: true,
             invalidation,
             discard_pending: AtomicBool::new(false),
+            release_drained: AtomicBool::new(false),
             adopted: super::AdoptedQueue::new(),
             diagnostics: no_diagnostics(),
             _diagnostic_registrations: Box::new(()),

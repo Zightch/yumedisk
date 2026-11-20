@@ -13,8 +13,6 @@ use crate::backend::config_service;
 use crate::backend::memory_media::DenseMemoryMedia;
 use crate::backend::memory_media::DenseMemoryMediaError;
 use crate::backend::memory_media::SparseMemoryMedia;
-use crate::backend::raw_file_media::RawFileMedia;
-use crate::backend::raw_file_media::RawFileMediaError;
 use crate::state::client_config;
 use crate::state::client_config::ClientConfigStoreError;
 use crate::state::client_config::PersistedClientConfig;
@@ -24,6 +22,8 @@ use crate::state::client_config::PersistedFileMediaKind;
 use crate::state::client_config::PersistedMemoryMediaKind;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
+use host_media::RawFileMedia;
+use host_media::RawFileMediaError;
 
 pub(crate) const DUPLICATE_FILE_REASON: &str = "文件路径重复";
 use crate::state::disk_runtime::FileMediaKind;
