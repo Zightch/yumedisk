@@ -52,17 +52,17 @@ set(
 
 set(
     IMGFMT_SOURCES
-    src/img/img_io.c
-    src/img/img_file.c
-    src/img/img_open.c
+    src/img/io.c
+    src/img/file.c
+    src/img/open.c
     src/raw/imgfmt_raw.c
-    src/vdi/imgfmt_vdi_compact.c
-    src/vdi/imgfmt_vdi_open.c
-    src/vdi/imgfmt_vdi_header.c
-    src/vdi/imgfmt_vdi_io.c
-    src/vdi/imgfmt_vdi_layout.c
-    src/vdi/imgfmt_vdi_probe.c
-    src/vdi/imgfmt_vdi_repair.c
+    src/vdi/compact.c
+    src/vdi/open.c
+    src/vdi/header.c
+    src/vdi/io.c
+    src/vdi/layout.c
+    src/vdi/probe.c
+    src/vdi/repair.c
 )
 
 function(imgfmt_configure_target target)

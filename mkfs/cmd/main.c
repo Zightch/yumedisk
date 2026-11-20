@@ -4,7 +4,6 @@
 #include "../backend/io/io.h"
 #include "../backend/status.h"
 #include "../fs/formatter.h"
-#include "../fs/ntfs/ntfs.h"
 #include "../partition/partition.h"
 #include "../util.h"
 
@@ -77,13 +76,6 @@ static void fill_volume_info(const mkfs_layout* layout, mkfs_volume_info* volume
     volume->start_lba = layout->partition_first_lba;
 }
 
-static mkfs_status validate_ntfs_image_size(const mkfs_options* options, uint64_t image_size_bytes) {
-    if ((options->fs_kind == MKFS_FS_NTFS) && (image_size_bytes < NTFS_MIN_IMAGE_SIZE_BYTES)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
-    }
-    return MKFS_STATUS_OK;
-}
-
 static mkfs_status open_backend_file(
     img_io* host_io,
     const mkfs_options* options,
@@ -129,7 +121,11 @@ static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout
         if (!mkfs_compute_new_size_bytes(options->new_size_mib, &size_bytes)) {
             return MKFS_STATUS_INVALID_ARGUMENT;
         }
-        return mkfs_partition_build_layout(options, size_bytes, layout);
+        status = mkfs_partition_build_layout(options, size_bytes, layout);
+        if (status != MKFS_STATUS_OK) {
+            return status;
+        }
+        return mkfs_validate_ntfs_layout(options, layout);
     }
 
     fill_io_options(options, &io_options);
@@ -144,9 +140,9 @@ static mkfs_status probe_layout(const mkfs_options* options, mkfs_layout* layout
         return status;
     }
 
-    status = validate_ntfs_image_size(options, backend_file.size_bytes);
+    status = mkfs_partition_build_layout(options, backend_file.size_bytes, layout);
     if (status == MKFS_STATUS_OK) {
-        status = mkfs_partition_build_layout(options, backend_file.size_bytes, layout);
+        status = mkfs_validate_ntfs_layout(options, layout);
     }
     img_file_close(&backend_file);
     img_io_close(&host_io);
@@ -184,14 +180,10 @@ static mkfs_status run_mkfs(const mkfs_options* options, mkfs_layout* layout) {
         return status;
     }
 
-    status = validate_ntfs_image_size(options, backend_file.size_bytes);
-    if (status != MKFS_STATUS_OK) {
-        img_file_close(&backend_file);
-        img_io_close(&host_io);
-        return status;
-    }
-
     status = mkfs_partition_build_layout(options, backend_file.size_bytes, layout);
+    if (status == MKFS_STATUS_OK) {
+        status = mkfs_validate_ntfs_layout(options, layout);
+    }
     if (status != MKFS_STATUS_OK) {
         img_file_close(&backend_file);
         img_io_close(&host_io);

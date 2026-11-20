@@ -264,6 +264,9 @@ img_status imgfmt_vdi_resolve_block_write(
         block_base = imgfmt_vdi_get_block_host_base(context, entry);
         required_size = block_base + (uint64_t)context->total_block_span;
         if (required_size > context->host_io->size_bytes) {
+            if (context->host_io->resize == NULL) {
+                return IMG_STATUS_INVALID_ARGUMENT;
+            }
             status = img_io_resize(context->host_io, required_size);
             if (status != IMG_STATUS_OK) {
                 return status;
@@ -383,7 +386,6 @@ img_status imgfmt_vdi_initialize_layout(
     context->block_map_bytes = block_map_bytes;
     context->block_map_padded_bytes = block_map_padded_bytes;
     context->total_block_span = total_block_span;
-    context->data_alignment = IMGFMT_VDI_DATA_ALIGNMENT;
     context->next_block_entry =
         (image_type == IMGFMT_VDI_IMAGE_TYPE_FIXED) ? blocks_in_image : 0U;
     context->block_map = (uint32_t*)calloc((size_t)blocks_in_image, sizeof(uint32_t));

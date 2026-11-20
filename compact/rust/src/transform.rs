@@ -1,4 +1,4 @@
-//! 变换只改变字节排列，不改压缩码和 wire format。版本 2 使用
+//! 变换只改变字节排列，不改压缩码和 wire format。版本 2/3 使用
 //! `delta_u32`（表窗口）和 `shuffle16`（16 位样本）。
 
 use crate::error::CompactError;

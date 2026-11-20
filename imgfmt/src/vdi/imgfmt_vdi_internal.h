@@ -19,6 +19,8 @@
 #define IMGFMT_VDI_BLOCK_FREE UINT32_C(0xffffffff)
 #define IMGFMT_VDI_BLOCK_ZERO UINT32_C(0xfffffffe)
 
+uint32_t imgfmt_vdi_read_le32(const unsigned char* data);
+
 #define IMGFMT_VDI_HEADER_OFFSET_HEADER_SIZE 0U
 #define IMGFMT_VDI_HEADER_OFFSET_IMAGE_TYPE 4U
 #define IMGFMT_VDI_HEADER_OFFSET_IMAGE_FLAGS 8U
@@ -86,7 +88,6 @@ typedef struct imgfmt_vdi_file_context {
     uint32_t block_map_bytes;
     uint32_t block_map_padded_bytes;
     uint32_t total_block_span;
-    uint32_t data_alignment;
     uint32_t next_block_entry;
 } imgfmt_vdi_file_context;
 

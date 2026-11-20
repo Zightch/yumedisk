@@ -51,11 +51,10 @@ static mkfs_status build_mft_records(
         return MKFS_STATUS_NO_MEMORY;
     }
 
-    memset(mft_bitmap, 0, sizeof(mft_bitmap));
-    for (record_number = 0U; record_number < plan->used_mft_records; ++record_number) {
-        if (ntfs_is_allocated_mft_record(record_number)) {
-            ntfs_mark_mft_record_used(mft_bitmap, record_number);
-        }
+    status = ntfs_build_mft_bitmap(plan, mft_bitmap);
+    if (status != MKFS_STATUS_OK) {
+        free(records);
+        return status;
     }
 
     memset(root_index_bitmap, 0, sizeof(root_index_bitmap));

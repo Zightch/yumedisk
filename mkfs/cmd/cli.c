@@ -1,6 +1,7 @@
 #include "cli.h"
 
 #include "../fs/ntfs/ntfs.h"
+#include "../partition/partition.h"
 #include "../util.h"
 
 #include <img/img_format.h>
@@ -110,24 +111,46 @@ static img_format_kind parse_image_format(const char* text) {
     return (img_format_kind)-1;
 }
 
-static mkfs_status validate_ntfs_options(const mkfs_options* options) {
-    uint64_t new_size_bytes;
+mkfs_status mkfs_validate_ntfs_layout(const mkfs_options* options, const mkfs_layout* layout) {
+    uint64_t minimum_partition_bytes;
 
+    if (options == NULL) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
     if (options->fs_kind != MKFS_FS_NTFS) {
         return MKFS_STATUS_OK;
     }
     if ((options->sector_size != 512U) && (options->sector_size != 4096U)) {
         return MKFS_STATUS_INVALID_ARGUMENT;
     }
-    if (options->has_new_size) {
-        if (!mkfs_compute_new_size_bytes(options->new_size_mib, &new_size_bytes)) {
-            return MKFS_STATUS_INVALID_ARGUMENT;
-        }
-        if (new_size_bytes < NTFS_MIN_IMAGE_SIZE_BYTES) {
+    if (layout != NULL) {
+        minimum_partition_bytes = NTFS_MIN_VOLUME_SIZE_BYTES - NTFS_PARTITION_METADATA_RESERVE_BYTES;
+        if (layout->partition_size_bytes < minimum_partition_bytes) {
             return MKFS_STATUS_INVALID_ARGUMENT;
         }
     }
     return MKFS_STATUS_OK;
+}
+
+static mkfs_status validate_ntfs_options(const mkfs_options* options) {
+    mkfs_layout layout;
+    uint64_t new_size_bytes;
+    mkfs_status status;
+
+    if ((options == NULL) || (options->fs_kind != MKFS_FS_NTFS)) {
+        return MKFS_STATUS_OK;
+    }
+    if (!options->has_new_size) {
+        return mkfs_validate_ntfs_layout(options, NULL);
+    }
+    if (!mkfs_compute_new_size_bytes(options->new_size_mib, &new_size_bytes)) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
+    }
+    status = mkfs_partition_build_layout(options, new_size_bytes, &layout);
+    if (status != MKFS_STATUS_OK) {
+        return status;
+    }
+    return mkfs_validate_ntfs_layout(options, &layout);
 }
 
 static mkfs_status validate_options(const mkfs_options* options) {

@@ -1,11 +1,6 @@
 #include "imgfmt_vdi_internal.h"
-#include "imgfmt_vdi_open.h"
 
 #include <stdlib.h>
-#include <string.h>
-
-
-
 
 img_status imgfmt_vdi_file_compact(img_file* file)
 {

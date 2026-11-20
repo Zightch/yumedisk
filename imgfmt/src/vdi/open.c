@@ -4,10 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-
-
-
-
 img_status imgfmt_vdi_open_with_options(
     img_io* host_io,
     const imgfmt_vdi_file_options* options,
@@ -19,11 +15,7 @@ img_status imgfmt_vdi_open_with_options(
     if ((host_io == NULL) || (vdi_file == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    if ((host_io->read_at == NULL) ||
-        (host_io->write_at == NULL) ||
-        (host_io->fill_range == NULL) ||
-        (host_io->resize == NULL) ||
-        (host_io->flush == NULL)) {
+    if ((host_io->size_bytes == 0U) && (host_io->resize == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
 

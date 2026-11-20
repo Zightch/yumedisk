@@ -1,14 +1,6 @@
-#include "imgfmt_vdi_probe.h"
+#include "imgfmt_vdi_internal.h"
 
 #include <string.h>
-
-static uint32_t imgfmt_vdi_probe_read_le32(const unsigned char* data)
-{
-    return ((uint32_t)data[0]) |
-           ((uint32_t)data[1] << 8U) |
-           ((uint32_t)data[2] << 16U) |
-           ((uint32_t)data[3] << 24U);
-}
 
 img_status imgfmt_vdi_probe(img_io* host_io, int* is_vdi)
 {
@@ -30,7 +22,7 @@ img_status imgfmt_vdi_probe(img_io* host_io, int* is_vdi)
     }
 
     if ((memcmp(pre_header, IMGFMT_VDI_FILE_INFO, sizeof(IMGFMT_VDI_FILE_INFO) - 1U) == 0) &&
-        (imgfmt_vdi_probe_read_le32(pre_header + IMGFMT_VDI_PRE_HEADER_SIGNATURE_OFFSET) == IMGFMT_VDI_SIGNATURE)) {
+        (imgfmt_vdi_read_le32(pre_header + IMGFMT_VDI_PRE_HEADER_SIGNATURE_OFFSET) == IMGFMT_VDI_SIGNATURE)) {
         *is_vdi = 1;
     }
     return IMG_STATUS_OK;

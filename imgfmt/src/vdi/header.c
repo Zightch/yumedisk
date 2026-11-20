@@ -24,7 +24,7 @@ static void imgfmt_vdi_write_le64(unsigned char* data, uint64_t value)
     data[7] = (unsigned char)((value >> 56U) & 0xffU);
 }
 
-static uint32_t imgfmt_vdi_read_le32(const unsigned char* data)
+uint32_t imgfmt_vdi_read_le32(const unsigned char* data)
 {
     return ((uint32_t)data[0]) |
            ((uint32_t)data[1] << 8U) |
@@ -352,7 +352,6 @@ img_status imgfmt_vdi_load_header(img_io* host_io, imgfmt_vdi_file_context* cont
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    context->data_alignment = IMGFMT_VDI_DATA_ALIGNMENT;
     return IMG_STATUS_OK;
 }
 

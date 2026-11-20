@@ -4,7 +4,6 @@
 #include "tables.h"
 
 #include <stdlib.h>
-#include <string.h>
 
 mkfs_status ntfs_format_volume(img_file* volume_file, const mkfs_options* options, const mkfs_volume_info* volume) {
     ntfs_plan plan;
@@ -47,14 +46,13 @@ mkfs_status ntfs_format_volume(img_file* volume_file, const mkfs_options* option
         return MKFS_STATUS_LAYOUT_ERROR;
     }
 
-    memset(mft_bitmap_bytes, 0, (size_t)plan.mft_bitmap_size);
-    {
-        uint32_t record_number;
-        for (record_number = 0U; record_number < plan.used_mft_records; ++record_number) {
-            if (ntfs_is_allocated_mft_record(record_number)) {
-                ntfs_mark_mft_record_used(mft_bitmap_bytes, record_number);
-            }
-        }
+    status = ntfs_build_mft_bitmap(&plan, mft_bitmap_bytes);
+    if (status != MKFS_STATUS_OK) {
+        free(attrdef_bytes);
+        free(mft_bitmap_bytes);
+        free(upcase_bytes);
+        free(volume_bitmap);
+        return status;
     }
 
     status = ntfs_build_volume_bitmap(&plan, volume_bitmap);

@@ -26,6 +26,7 @@ mkfs_status ntfs_write_mft(img_file* volume_file, const ntfs_plan* plan);
 mkfs_status ntfs_write_root_index(img_file* volume_file, const ntfs_plan* plan);
 
 mkfs_status ntfs_build_volume_bitmap(const ntfs_plan* plan, uint8_t* bitmap);
+mkfs_status ntfs_build_mft_bitmap(const ntfs_plan* plan, uint8_t* bitmap);
 void ntfs_mark_mft_record_used(uint8_t* bitmap, uint32_t record_number);
 
 mkfs_status ntfs_build_root_index_root(uint8_t* data, size_t data_capacity, size_t* data_size);

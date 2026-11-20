@@ -1,11 +1,7 @@
 #include "imgfmt_vdi_internal.h"
-#include "imgfmt_vdi_open.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-
-
 
 static void imgfmt_vdi_fill_repair_result(
     const imgfmt_vdi_file_context* context,
@@ -21,8 +17,6 @@ static void imgfmt_vdi_fill_repair_result(
     result->blocks_allocated = context->header.blocks_allocated;
     result->host_size_bytes = context->host_io->size_bytes;
 }
-
-
 
 img_status imgfmt_vdi_build_reverse_block_map(
     const imgfmt_vdi_file_context* context,
@@ -260,7 +254,6 @@ img_status imgfmt_vdi_pack_allocated_entries(
 
     return IMG_STATUS_OK;
 }
-
 
 img_status imgfmt_vdi_file_check_and_repair(
     img_file* file,
