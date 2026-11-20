@@ -28,6 +28,9 @@ static const ULONG kWorkerCount = 8;
 static const ULONG kWriteSlotCapacity =
     YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + kMaximumTransfer;
 static const DWORD kHeartbeatIntervalMs = 2000;
+static const DWORD kDefaultAckDelayMs = 4000;
+static const ULONG kDefaultCycleIntervalSeconds = 20;
+static const DWORD kOperationIdleTimeoutMs = 5000;
 static const LONG kStatusInvalidParameter = (LONG)0xC000000DL;
 
 enum class OperationState {
@@ -44,6 +47,11 @@ struct Operation {
     OperationState State = OperationState::ReadBatch;
     ULONG GroupId = 0;
     UINT32 PostedSlotCount = 0;
+    /* Posted is true while the driver owns the IOCTL; Busy is true while a
+       completion worker is processing the result and may re-post. The cycle
+       path waits for both to fall before it removes the target. */
+    std::atomic<bool> Posted{false};
+    std::atomic<bool> Busy{false};
     std::vector<unsigned char> Request;
     std::vector<unsigned char> Output;
     std::vector<YUMEDISK_READ_BATCH_ACK> ReadPending;
@@ -62,7 +70,13 @@ struct Runtime {
     std::atomic<UINT64> WriteSlots{0};
     std::atomic<UINT64> WriteBytes{0};
     std::atomic<UINT64> AdoptAcks{0};
+    std::atomic<UINT64> DelayedAcks{0};
+    std::atomic<UINT64> Cycles{0};
+    std::atomic<UINT64> Events{0};
     std::atomic<UINT64> Errors{0};
+    std::atomic<bool> Paused{false};
+    std::atomic<bool> FirstStopDelayPending{true};
+    DWORD AckDelayMs = kDefaultAckDelayMs;
     std::vector<std::unique_ptr<Operation>> Operations;
     std::vector<HANDLE> Workers;
 };
@@ -91,6 +105,69 @@ static void BuildMessage(
 static bool ShouldStop(Runtime* runtime)
 {
     return WaitForSingleObject(runtime->StopEvent, 0) == WAIT_OBJECT_0;
+}
+
+/* Paused covers the target remove/create window: workers stop posting new
+   batches and leave their operations idle until the new instance is up. */
+static bool ShouldPost(Runtime* runtime)
+{
+    return !ShouldStop(runtime) &&
+        !runtime->Paused.load(std::memory_order_acquire);
+}
+
+static bool IsOperationIdle(const Operation* operation)
+{
+    return !operation->Posted.load(std::memory_order_acquire) &&
+        !operation->Busy.load(std::memory_order_acquire);
+}
+
+static bool AllOperationsIdle(Runtime* runtime)
+{
+    for (const auto& operation : runtime->Operations) {
+        if (!IsOperationIdle(operation.get())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool SendHeartbeat(Runtime* runtime);
+
+static bool WaitAllOperationsIdle(Runtime* runtime, DWORD timeoutMs)
+{
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    ULONGLONG nextHeartbeat = GetTickCount64() + kHeartbeatIntervalMs;
+    while (!AllOperationsIdle(runtime)) {
+        if (ShouldStop(runtime) || GetTickCount64() >= deadline) {
+            return false;
+        }
+        if (GetTickCount64() >= nextHeartbeat) {
+            /* The remove/create window can outlast the 10 second session
+               watchdog, so keep the session alive while waiting. */
+            if (!SendHeartbeat(runtime)) {
+                return false;
+            }
+            nextHeartbeat = GetTickCount64() + kHeartbeatIntervalMs;
+        }
+        Sleep(10);
+    }
+    return true;
+}
+
+static void WaitBeforeLateAck(Runtime* runtime, DWORD delayMs)
+{
+    const ULONGLONG deadline = GetTickCount64() + delayMs;
+    while (!ShouldStop(runtime)) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            break;
+        }
+        DWORD waitMs = static_cast<DWORD>(deadline - now);
+        if (waitMs > 100) {
+            waitMs = 100;
+        }
+        WaitForSingleObject(runtime->StopEvent, waitMs);
+    }
 }
 
 static HANDLE OpenControlDevice()
@@ -345,7 +422,7 @@ static void PrintDriverProtocolFailure(Runtime* runtime, const YUMEDISK_WRITE_BA
 static bool PostReadBatch(Operation* operation)
 {
     Runtime* runtime = operation->Owner;
-    if (ShouldStop(runtime)) {
+    if (!ShouldPost(runtime)) {
         return true;
     }
 
@@ -380,7 +457,9 @@ static bool PostReadBatch(Operation* operation)
     result->PendingReadCount = 0;
     operation->PostedSlotCount = kBatchSlots;
 
+    operation->Posted.store(true, std::memory_order_release);
     if (!BeginIoctl(operation)) {
+        operation->Posted.store(false, std::memory_order_release);
         return false;
     }
 
@@ -391,7 +470,7 @@ static bool PostReadBatch(Operation* operation)
 static bool PostWriteBatch(Operation* operation)
 {
     Runtime* runtime = operation->Owner;
-    if (ShouldStop(runtime)) {
+    if (!ShouldPost(runtime)) {
         return true;
     }
 
@@ -428,7 +507,9 @@ static bool PostWriteBatch(Operation* operation)
     result->AckFailureStatus = 0;
     operation->PostedSlotCount = kBatchSlots;
 
+    operation->Posted.store(true, std::memory_order_release);
     if (!BeginIoctl(operation)) {
+        operation->Posted.store(false, std::memory_order_release);
         return false;
     }
 
@@ -439,7 +520,7 @@ static bool PostWriteBatch(Operation* operation)
 static bool PostEventSlot(Operation* operation)
 {
     Runtime* runtime = operation->Owner;
-    if (ShouldStop(runtime)) {
+    if (!ShouldPost(runtime)) {
         return true;
     }
 
@@ -451,7 +532,13 @@ static bool PostEventSlot(Operation* operation)
         kTargetId,
         0);
     ZeroMemory(operation->Output.data(), operation->Output.size());
-    return BeginIoctl(operation);
+    operation->Posted.store(true, std::memory_order_release);
+    if (!BeginIoctl(operation)) {
+        operation->Posted.store(false, std::memory_order_release);
+        return false;
+    }
+
+    return true;
 }
 
 static bool IsReadEventValid(
@@ -639,21 +726,57 @@ static bool HandleEventSlotCompletion(Operation* operation)
     Runtime* runtime = operation->Owner;
     auto* eventRecord = reinterpret_cast<const YUMEDISK_DISK_EVENT*>(
         operation->Output.data());
+    runtime->Events.fetch_add(1, std::memory_order_relaxed);
 
     switch (eventRecord->EventKind) {
     case YumeDiskDiskEventStopPending:
+    {
+        const UINT32 attempt = eventRecord->Flags;
+        const bool delayed =
+            runtime->AckDelayMs != 0 &&
+            runtime->FirstStopDelayPending.exchange(false);
         wprintf(
-            L"event=StopPending target=%lu attempt=%lu status=0x%08lX\n",
+            L"event=StopPending target=%lu attempt=%lu status=0x%08lX delayed=%lu\n",
             static_cast<unsigned long>(kTargetId),
-            static_cast<unsigned long>(eventRecord->Flags),
-            static_cast<unsigned long>(eventRecord->Status));
-        if (SendAdoptStagingAck(runtime, eventRecord->Flags)) {
+            static_cast<unsigned long>(attempt),
+            static_cast<unsigned long>(eventRecord->Status),
+            delayed ? 1ul : 0ul);
+
+        if (delayed) {
+            /* The driver waits 3 seconds for the ack. Sleeping past that
+               window makes the driver discard the event and reject the late
+               ack; the next START STOP UNIT takes a new attempt and is
+               answered immediately. */
+            wprintf(
+                L"delayed_ack begin target=%lu attempt=%lu delay_ms=%lu "
+                L"expected_driver_timeout_ms=3000\n",
+                static_cast<unsigned long>(kTargetId),
+                static_cast<unsigned long>(attempt),
+                static_cast<unsigned long>(runtime->AckDelayMs));
+            WaitBeforeLateAck(runtime, runtime->AckDelayMs);
+        }
+
+        if (SendAdoptStagingAck(runtime, attempt)) {
             runtime->AdoptAcks.fetch_add(1, std::memory_order_relaxed);
+            if (delayed) {
+                runtime->DelayedAcks.fetch_add(1, std::memory_order_relaxed);
+            }
+            wprintf(
+                L"adopt_ack target=%lu attempt=%lu delayed=%lu sent=ok\n",
+                static_cast<unsigned long>(kTargetId),
+                static_cast<unsigned long>(attempt),
+                delayed ? 1ul : 0ul);
         } else {
             runtime->Errors.fetch_add(1, std::memory_order_relaxed);
-            fwprintf(stderr, L"adopt ack failed: %lu\n", GetLastError());
+            wprintf(
+                L"adopt_ack target=%lu attempt=%lu delayed=%lu sent=failed error=%lu\n",
+                static_cast<unsigned long>(kTargetId),
+                static_cast<unsigned long>(attempt),
+                delayed ? 1ul : 0ul,
+                static_cast<unsigned long>(GetLastError()));
         }
         return PostEventSlot(operation);
+    }
 
     case YumeDiskDiskEventTargetRemoved:
         wprintf(L"event=TargetRemoved target=%lu\n", static_cast<unsigned long>(kTargetId));
@@ -684,6 +807,99 @@ static bool ResumeOperation(Operation* operation)
     return false;
 }
 
+/* Remove and re-create the same target. The new CreateDisk increments the
+   driver's target instance and resets the event latch; the probe proves the
+   reset by draining every old operation, creating again, and re-posting the
+   event slot on the new instance. A stale latch would complete the fresh slot
+   with an old event instead of leaving it pending. */
+static bool RunCreateRemoveCycle(Runtime* runtime, UINT32 cycleIndex)
+{
+    wprintf(
+        L"cycle=%lu target=%lu remove=begin\n",
+        static_cast<unsigned long>(cycleIndex),
+        static_cast<unsigned long>(kTargetId));
+    fflush(stdout);
+    runtime->Paused.store(true, std::memory_order_release);
+
+    if (!RemoveDisk(runtime)) {
+        wprintf(
+            L"cycle=%lu target=%lu remove=failed error=%lu\n",
+            static_cast<unsigned long>(cycleIndex),
+            static_cast<unsigned long>(kTargetId),
+            static_cast<unsigned long>(GetLastError()));
+        runtime->Paused.store(false, std::memory_order_release);
+        return false;
+    }
+
+    DWORD idleTimeoutMs = kOperationIdleTimeoutMs;
+    if (runtime->AckDelayMs + 2000 > idleTimeoutMs) {
+        idleTimeoutMs = runtime->AckDelayMs + 2000;
+    }
+    if (!WaitAllOperationsIdle(runtime, idleTimeoutMs)) {
+        /* Any IOCTL the remove path did not settle is cancelled so the new
+           instance never inherits an operation that still owns its OVERLAPPED. */
+        CancelIoEx(runtime->Control, nullptr);
+        if (!WaitAllOperationsIdle(runtime, idleTimeoutMs)) {
+            wprintf(
+                L"cycle=%lu target=%lu operations_idle=timeout\n",
+                static_cast<unsigned long>(cycleIndex),
+                static_cast<unsigned long>(kTargetId));
+            return false;
+        }
+    }
+    wprintf(
+        L"cycle=%lu target=%lu remove=ok operations_idle=ok\n",
+        static_cast<unsigned long>(cycleIndex),
+        static_cast<unsigned long>(kTargetId));
+
+    if (!CreateDisk(runtime)) {
+        wprintf(
+            L"cycle=%lu target=%lu create=failed error=%lu\n",
+            static_cast<unsigned long>(cycleIndex),
+            static_cast<unsigned long>(kTargetId),
+            static_cast<unsigned long>(GetLastError()));
+        return false;
+    }
+
+    /* Acks built against the removed instance no longer refer to a live event.
+       Drop them and start the new instance with empty batches. */
+    for (const auto& operation : runtime->Operations) {
+        operation->ReadPending.clear();
+        operation->WritePending.clear();
+    }
+
+    runtime->Paused.store(false, std::memory_order_release);
+    const UINT64 eventsBefore = runtime->Events.load(std::memory_order_relaxed);
+    for (const auto& operation : runtime->Operations) {
+        if (!ResumeOperation(operation.get())) {
+            wprintf(
+                L"cycle=%lu target=%lu repost=failed error=%lu\n",
+                static_cast<unsigned long>(cycleIndex),
+                static_cast<unsigned long>(kTargetId),
+                static_cast<unsigned long>(GetLastError()));
+            return false;
+        }
+    }
+
+    /* A stale latch or an old-instance event would complete the fresh event
+       slot right away. Leave the new instance quiet for a short window and
+       check that no event arrived on its own. */
+    Sleep(250);
+    const UINT64 eventsAfter = runtime->Events.load(std::memory_order_relaxed);
+    const bool latchClean =
+        eventsAfter == eventsBefore && !ShouldStop(runtime);
+
+    runtime->Cycles.store(cycleIndex, std::memory_order_relaxed);
+    wprintf(
+        L"cycle=%lu target=%lu create=ok instance_reset=behavioral "
+        L"latch_reset=%s repost=ok\n",
+        static_cast<unsigned long>(cycleIndex),
+        static_cast<unsigned long>(kTargetId),
+        latchClean ? L"verified" : L"unexpected_event");
+    fflush(stdout);
+    return latchClean;
+}
+
 static DWORD WINAPI CompletionWorker(void* context)
 {
     auto* runtime = static_cast<Runtime*>(context);
@@ -703,8 +919,10 @@ static DWORD WINAPI CompletionWorker(void* context)
 
         auto* operation = reinterpret_cast<Operation*>(
             reinterpret_cast<unsigned char*>(overlapped) - offsetof(Operation, Overlapped));
+        operation->Posted.store(false, std::memory_order_release);
         if (!ok) {
-            if (ShouldStop(runtime)) {
+            if (ShouldStop(runtime) ||
+                runtime->Paused.load(std::memory_order_acquire)) {
                 continue;
             }
 
@@ -717,6 +935,7 @@ static DWORD WINAPI CompletionWorker(void* context)
             continue;
         }
 
+        operation->Busy.store(true, std::memory_order_release);
         bool started = false;
         switch (operation->State) {
         case OperationState::ReadBatch:
@@ -729,6 +948,7 @@ static DWORD WINAPI CompletionWorker(void* context)
             started = HandleEventSlotCompletion(operation);
             break;
         }
+        operation->Busy.store(false, std::memory_order_release);
 
         if (!started && !ShouldStop(runtime)) {
             runtime->Errors.fetch_add(1, std::memory_order_relaxed);
@@ -752,12 +972,14 @@ static void PrintCounters(const Runtime& runtime)
 {
     wprintf(
         L"read_events=%llu read_bytes=%llu write_slots=%llu write_bytes=%llu "
-        L"adopt_acks=%llu errors=%llu\n",
+        L"adopt_acks=%llu delayed_acks=%llu cycles=%llu errors=%llu\n",
         static_cast<unsigned long long>(runtime.ReadEvents.load()),
         static_cast<unsigned long long>(runtime.ReadBytes.load()),
         static_cast<unsigned long long>(runtime.WriteSlots.load()),
         static_cast<unsigned long long>(runtime.WriteBytes.load()),
         static_cast<unsigned long long>(runtime.AdoptAcks.load()),
+        static_cast<unsigned long long>(runtime.DelayedAcks.load()),
+        static_cast<unsigned long long>(runtime.Cycles.load()),
         static_cast<unsigned long long>(runtime.Errors.load()));
     fflush(stdout);
 }
@@ -870,15 +1092,38 @@ static std::unique_ptr<Operation> CreateOperation(
 int wmain(int argc, wchar_t** argv)
 {
     unsigned int durationSeconds = 900;
+    unsigned int cycles = 0;
+    unsigned int ackDelayMs = kDefaultAckDelayMs;
+    unsigned int cycleIntervalSeconds = kDefaultCycleIntervalSeconds;
     if (argc > 1) {
         durationSeconds = _wtoi(argv[1]);
         if (durationSeconds == 0) {
-            fwprintf(stderr, L"usage: Layer2SlotProbe.exe [duration-seconds]\n");
+            fwprintf(
+                stderr,
+                L"usage: Layer2SlotProbe.exe [duration-seconds] [cycles] "
+                L"[ack-delay-ms] [cycle-interval-seconds]\n");
             return 1;
         }
     }
+    if (argc > 2) {
+        cycles = _wtoi(argv[2]);
+    }
+    if (argc > 3) {
+        ackDelayMs = _wtoi(argv[3]);
+    }
+    if (argc > 4) {
+        cycleIntervalSeconds = _wtoi(argv[4]);
+    }
+    if (ackDelayMs > 60000 || (cycles != 0 && cycleIntervalSeconds == 0)) {
+        fwprintf(
+            stderr,
+            L"usage: Layer2SlotProbe.exe [duration-seconds] [cycles] "
+            L"[ack-delay-ms] [cycle-interval-seconds]\n");
+        return 1;
+    }
 
     Runtime runtime;
+    runtime.AckDelayMs = static_cast<DWORD>(ackDelayMs);
     runtime.StopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     runtime.Control = OpenControlDevice();
     if (runtime.StopEvent == nullptr || runtime.Control == INVALID_HANDLE_VALUE) {
@@ -987,15 +1232,23 @@ int wmain(int argc, wchar_t** argv)
     gRuntime = &runtime;
     SetConsoleCtrlHandler(ConsoleHandler, TRUE);
     wprintf(
-        L"ready read_workers=%lu write_workers=%lu batch_slots=%lu workers=%lu duration=%u seconds\n",
+        L"ready read_workers=%lu write_workers=%lu batch_slots=%lu workers=%lu "
+        L"duration=%u seconds cycles=%u ack_delay_ms=%u cycle_interval=%u seconds\n",
         static_cast<unsigned long>(kReadWorkers),
         static_cast<unsigned long>(kWriteWorkers),
         static_cast<unsigned long>(kBatchSlots),
         static_cast<unsigned long>(kWorkerCount),
-        durationSeconds);
+        durationSeconds,
+        cycles,
+        ackDelayMs,
+        cycleIntervalSeconds);
     fflush(stdout);
 
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(durationSeconds) * 1000;
+    const ULONGLONG cycleIntervalMs =
+        static_cast<ULONGLONG>(cycleIntervalSeconds) * 1000;
+    ULONGLONG nextCycle = GetTickCount64() + cycleIntervalMs;
+    UINT32 cyclesDone = 0;
     while (WaitForSingleObject(runtime.StopEvent, kHeartbeatIntervalMs) == WAIT_TIMEOUT) {
         if (!SendHeartbeat(&runtime)) {
             fwprintf(stderr, L"heartbeat failed: %lu\n", GetLastError());
@@ -1005,6 +1258,14 @@ int wmain(int argc, wchar_t** argv)
         PrintCounters(runtime);
         if (GetTickCount64() >= deadline) {
             break;
+        }
+        if (cyclesDone < cycles && GetTickCount64() >= nextCycle) {
+            if (!RunCreateRemoveCycle(&runtime, cyclesDone + 1)) {
+                runtime.Errors.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            cyclesDone++;
+            nextCycle = GetTickCount64() + cycleIntervalMs;
         }
     }
 

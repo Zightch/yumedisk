@@ -27,13 +27,20 @@ heartbeat remain active.
 ## Eject acknowledgement
 
 `ProbeDiskEvent` receives `AkDiskEventStopPending` from AppKernel's event
-worker. The probe has no staging, so it reports an empty adoption through
-`AkReportStagingAdopted(disk, 0, 0, 0)`. That call sends
-`YumeDiskCommandAdoptStagingAck` with `Status = 0`, `AdoptedCount = 0`, and
-`RemainingCount = 0` from the application to the driver, which completes the
-waiting eject SRB. Without this ack the system eject fails after the driver's
-3 second window. `AkDiskEventTargetRemoved` is printed and does not stop the
-probe.
+worker. `AK_DISK_EVENT.Flags` carries the driver's stop attempt. The probe has
+no staging, so it reports an empty adoption through
+`AkReportStagingAdopted(disk, 0, 0, 0, event.Flags)`. That call sends
+`YumeDiskCommandAdoptStagingAck` with `Status = 0`, `AdoptedCount = 0`,
+`RemainingCount = 0`, and `Reserved = attempt` from the application to the
+driver, which completes the waiting eject SRB only while that attempt is
+current. Without this ack the system eject fails after the driver's 3 second
+window. `AkDiskEventTargetRemoved` is printed and does not stop the probe.
+
+An optional second argument delays the first `StopPending` ack. The default is
+`0` (ack immediately). A value above 3000 deliberately misses the driver's
+window: the driver discards the attempt and ignores the late ack, and the next
+eject takes a new attempt. Because the delay runs on AppKernel's event worker,
+it also postpones the next event until the late ack is sent.
 
 The `AK_DISK*` handle is stored in `ProbeContext` after `AkCreateDisk` returns.
 `AkReportStagingAdopted` is resolved with `GetProcAddress` from the loaded
@@ -51,15 +58,20 @@ MinGW-built DLL without an MSVC import library. Place the DLL beside the EXE.
 ```powershell
 & 'C:\opt\MicrosoftVisualStudio\2026\Community\MSBuild\Current\Bin\MSBuild.exe' `
   windows\Layer3AppKernelProbe\Layer3AppKernelProbe.vcxproj `
-  /t:Rebuild /p:Configuration=Release /p:Platform=x64
+  -t:Rebuild -p:Configuration=Release -p:Platform=x64
 
+# 15 minutes, ack every StopPending immediately.
 .\Layer3AppKernelProbe.exe 900
+
+# Ack the first StopPending after 4 seconds, past the driver's window.
+.\Layer3AppKernelProbe.exe 900 4000
 ```
 
 The final report prints the AppKernel slot statistics, the callback counters,
 the direct-path counters (`read_sources`, `write_targets`, `lease_conflicts`,
-lease releases and leases still held), and the adopt counters (`requests`,
-`acks`, `failures`). With a formatted volume under load, `read_sources` and
-`write_targets` grow while `read_calls` and `write_calls` stay near zero unless
-a lease conflict forces the fallback. `adopt acks` increments once per system
-eject.
+lease releases and leases still held), and the `stop_pending_events` counters
+(`stop_pending_events`, `acks`, `failures`, `delayed_acks`). With a formatted
+volume under load, `read_sources` and `write_targets` grow while `read_calls`
+and `write_calls` stay near zero unless a lease conflict forces the fallback.
+`acks` increments once per system eject; `delayed_acks` counts the delayed
+first ack.

@@ -23,10 +23,23 @@ allocates a fixed 1 GiB regular committed user-mode buffer and pre-faults its
 - The standalone `WRITE_ACK_BATCH` command is used only on shutdown, for acks a
   worker built after its last post.
 - One `PostEventSlot` request carries a `YUMEDISK_DISK_EVENT` output buffer.
-  `StopPending` is answered with `YumeDiskCommandAdoptStagingAck` and
+  `StopPending` carries the driver's stop attempt in `Flags`. The probe prints
+  the attempt and answers with `YumeDiskCommandAdoptStagingAck` and
   `YUMEDISK_ADOPT_STAGING_ACK { Status = 0, AdoptedCount = 0, RemainingCount =
-  0 }`, then the event slot is posted again. The probe keeps no staging, so the
-  ack reports an empty adoption. `TargetRemoved` is printed and stops the probe.
+  0, Reserved = event.Flags }`, then the event slot is posted again. The probe
+  keeps no staging, so the ack reports an empty adoption. `TargetRemoved` is
+  printed and stops the probe.
+- The first `StopPending` can be answered late. The default delay is 4000 ms,
+  past the driver's 3 second window, so the driver discards that attempt and
+  rejects the ack; the next `START STOP UNIT` takes a new attempt and is
+  answered immediately. Pass `0` as the third argument to ack every event
+  immediately.
+- With a nonzero cycle count the probe removes and re-creates target 0. It
+  pauses all batch and event posts, waits for every operation to leave the
+  driver, calls `RemoveDisk`, then calls `CreateDisk` on the same target and
+  re-posts the operations. A successful second create plus a fresh event slot
+  that stays pending shows that the driver reset the target instance and its
+  event latch instead of delivering an old event.
 - Completions use one I/O completion port with 8 workers. Heartbeat and the
   console counters run every 2 seconds.
 
@@ -38,18 +51,31 @@ Build with Visual Studio 2026 and WDK 10.0.28000.0:
 ```powershell
 & 'C:\opt\MicrosoftVisualStudio\2026\Community\MSBuild\Current\Bin\MSBuild.exe' `
   windows\Layer2SlotProbe\Layer2SlotProbe.vcxproj `
-  /t:Rebuild /p:Configuration=Release /p:Platform=x64
+  -t:Rebuild -p:Configuration=Release -p:Platform=x64
 ```
 
-Run for 15 minutes (or press Ctrl+C for a clean stop):
+The argument order is `[duration-seconds] [cycles] [ack-delay-ms]
+[cycle-interval-seconds]`. Defaults are `900 0 4000 20`:
 
 ```powershell
+# Normal run: 15 minutes, no remove/re-create, first eject acked 4 s late.
 .\Layer2SlotProbe.exe 900
+
+# Three remove/create cycles 20 s apart, first StopPending acked 4 s late.
+.\Layer2SlotProbe.exe 180 3 4000 20
+
+# Ack every StopPending immediately, two cycles 30 s apart.
+.\Layer2SlotProbe.exe 120 2 0 30
 ```
 
-The console prints `read_events`, `read_bytes`, `write_slots`, `write_bytes`,
-`adopt_acks`, and `errors` on every heartbeat. Both byte counters and both
-event counters must grow while the volume is under load.
+Press Ctrl+C for a clean stop. The console prints `read_events`, `read_bytes`,
+`write_slots`, `write_bytes`, `adopt_acks`, `delayed_acks`, `cycles`, and
+`errors` on every heartbeat. Both byte counters and both ack counters must grow
+while the volume is under load. Each cycle prints `remove=ok operations_idle=ok`
+and `create=ok instance_reset=behavioral latch_reset=verified repost=ok`; a
+failed cycle increments `errors` and stops the run. Verify the delayed ack in
+the driver log: the first attempt expires after 3 seconds, the late ack is not
+accepted, and the retried eject uses a new attempt and succeeds.
 
 On exit the probe cancels outstanding I/O, sends the remaining write acks with
 `WRITE_ACK_BATCH`, removes target 0 through `RemoveDisk`, and closes the

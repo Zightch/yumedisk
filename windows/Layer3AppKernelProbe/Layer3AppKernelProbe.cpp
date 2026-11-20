@@ -32,6 +32,11 @@ struct ProbeContext {
     unsigned char* backing = nullptr;
     AK_DISK* disk = nullptr;
     AkReportStagingAdoptedFn reportStagingAdopted = nullptr;
+    HANDLE stopEvent = NULL;
+    /* Optional one-shot delay for the first StopPending ack. Zero keeps the
+       original immediate-ack behaviour. */
+    UINT32 ackDelayMs = 0;
+    volatile LONG firstStopDelayPending = 1;
     std::mutex leaseLock;
     std::vector<LeaseRange> leases;
     std::atomic<UINT64> readCalls{0};
@@ -45,6 +50,7 @@ struct ProbeContext {
     std::atomic<UINT64> leaseConflicts{0};
     std::atomic<UINT64> stopPendingEvents{0};
     std::atomic<UINT64> adoptAcks{0};
+    std::atomic<UINT64> delayedAcks{0};
     std::atomic<UINT64> adoptAckFailures{0};
     std::atomic<UINT64> callbackErrors{0};
 };
@@ -294,6 +300,23 @@ static VOID AK_CALL ProbeReleaseWriteTargets(void* diskContext, UINT32 targetCou
     context->writeLeaseReleases.fetch_add(targetCount, std::memory_order_relaxed);
 }
 
+/* Wait past the driver's 3 second adopt window without blocking shutdown.
+   AppKernel delivers the event on its worker, so this also delays the next
+   event until the late ack has been sent; that is the intended one-shot test. */
+static void DelayStopAck(const ProbeContext* context, UINT32 delayMs)
+{
+    const ULONGLONG deadline = GetTickCount64() + delayMs;
+    while (GetTickCount64() < deadline) {
+        if (context->stopEvent != NULL) {
+            if (WaitForSingleObject(context->stopEvent, 100) == WAIT_OBJECT_0) {
+                break;
+            }
+        } else {
+            Sleep(100);
+        }
+    }
+}
+
 static void AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_EVENT* eventRecord)
 {
     auto* context = static_cast<ProbeContext*>(diskContext);
@@ -302,11 +325,30 @@ static void AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_EVENT* event
     }
 
     if (eventRecord->Type == AkDiskEventStopPending) {
+        const UINT32 attempt = eventRecord->Flags;
+        const bool delayed =
+            context->ackDelayMs != 0 &&
+            InterlockedExchange(&context->firstStopDelayPending, 0) != 0;
         context->stopPendingEvents.fetch_add(1, std::memory_order_relaxed);
         if (context->disk == nullptr || context->reportStagingAdopted == nullptr) {
             context->adoptAckFailures.fetch_add(1, std::memory_order_relaxed);
-            fprintf(stderr, "[Layer3] StopPending target=%u ack=no-disk\n", eventRecord->TargetId);
+            fprintf(
+                stderr,
+                "[Layer3] stop_pending_events target=%u attempt=%u ack=no-disk\n",
+                eventRecord->TargetId,
+                attempt);
             return;
+        }
+
+        if (delayed) {
+            fprintf(
+                stderr,
+                "[Layer3] stop_pending_events target=%u attempt=%u "
+                "delayed_ack_ms=%u expected_driver_timeout_ms=3000\n",
+                eventRecord->TargetId,
+                attempt,
+                context->ackDelayMs);
+            DelayStopAck(context, context->ackDelayMs);
         }
 
         /* The probe keeps no staging, so the only correct answer to the driver's
@@ -318,17 +360,27 @@ static void AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_EVENT* event
             0,
             0,
             0,
-            eventRecord->Flags);
+            attempt);
         if (status == AK_STATUS_SUCCESS) {
             context->adoptAcks.fetch_add(1, std::memory_order_relaxed);
-            fprintf(stderr, "[Layer3] StopPending target=%u ack=success\n", eventRecord->TargetId);
+            if (delayed) {
+                context->delayedAcks.fetch_add(1, std::memory_order_relaxed);
+            }
+            fprintf(
+                stderr,
+                "[Layer3] stop_pending_events target=%u attempt=%u ack=success delayed=%u\n",
+                eventRecord->TargetId,
+                attempt,
+                delayed ? 1u : 0u);
         } else {
             context->adoptAckFailures.fetch_add(1, std::memory_order_relaxed);
             fprintf(
                 stderr,
-                "[Layer3] StopPending target=%u ack=0x%08lX\n",
+                "[Layer3] stop_pending_events target=%u attempt=%u ack=0x%08lX delayed=%u\n",
                 eventRecord->TargetId,
-                static_cast<unsigned long>(status));
+                attempt,
+                static_cast<unsigned long>(status),
+                delayed ? 1u : 0u);
         }
         return;
     }
@@ -435,10 +487,22 @@ static void ProbeLeaseCounts(ProbeContext* context, UINT64* readLeases, UINT64* 
 int wmain(int argc, wchar_t** argv)
 {
     unsigned int durationSeconds = 900;
+    unsigned int ackDelayMs = 0;
     if (argc > 1) {
         durationSeconds = _wtoi(argv[1]);
         if (durationSeconds == 0) {
-            fwprintf(stderr, L"usage: Layer3AppKernelProbe.exe [duration-seconds]\n");
+            fwprintf(
+                stderr,
+                L"usage: Layer3AppKernelProbe.exe [duration-seconds] [ack-delay-ms]\n");
+            return 1;
+        }
+    }
+    if (argc > 2) {
+        ackDelayMs = _wtoi(argv[2]);
+        if (ackDelayMs > 60000) {
+            fwprintf(
+                stderr,
+                L"usage: Layer3AppKernelProbe.exe [duration-seconds] [ack-delay-ms]\n");
             return 1;
         }
     }
@@ -488,6 +552,8 @@ int wmain(int argc, wchar_t** argv)
     for (UINT64 offset = 0; offset < kDiskBytes; offset += 4096) {
         *reinterpret_cast<volatile ULONG*>(runtime.context.backing + offset) = 0;
     }
+    runtime.context.stopEvent = runtime.stopEvent;
+    runtime.context.ackDelayMs = ackDelayMs;
 
     AK_OPEN_PARAMS openParams{};
     openParams.HeartbeatIntervalMs = 2000;
@@ -543,8 +609,8 @@ int wmain(int argc, wchar_t** argv)
 
     gRuntime = &runtime;
     SetConsoleCtrlHandler(ConsoleHandler, TRUE);
-    wprintf(L"ready target=0 size=1 GiB regular user memory queue_depth=%lu read_workers=%u write_workers=%u duration=%u seconds\n",
-            kQueueDepth, kReadWorkers, kWriteWorkers, durationSeconds);
+    wprintf(L"ready target=0 size=1 GiB regular user memory queue_depth=%lu read_workers=%u write_workers=%u duration=%u seconds ack_delay_ms=%u\n",
+            kQueueDepth, kReadWorkers, kWriteWorkers, durationSeconds, ackDelayMs);
     fflush(stdout);
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(durationSeconds) * 1000;
     while (WaitForSingleObject(runtime.stopEvent, 1000) == WAIT_TIMEOUT && GetTickCount64() < deadline) {
@@ -586,10 +652,11 @@ int wmain(int argc, wchar_t** argv)
             static_cast<unsigned long long>(runtime.context.writeLeaseReleases.load()),
             static_cast<unsigned long long>(readLeases),
             static_cast<unsigned long long>(writeLeases));
-    wprintf(L"adopt requests=%llu acks=%llu failures=%llu\n",
+    wprintf(L"stop_pending_events=%llu acks=%llu failures=%llu delayed_acks=%llu\n",
             static_cast<unsigned long long>(runtime.context.stopPendingEvents.load()),
             static_cast<unsigned long long>(runtime.context.adoptAcks.load()),
-            static_cast<unsigned long long>(runtime.context.adoptAckFailures.load()));
+            static_cast<unsigned long long>(runtime.context.adoptAckFailures.load()),
+            static_cast<unsigned long long>(runtime.context.delayedAcks.load()));
 
     SetConsoleCtrlHandler(ConsoleHandler, FALSE);
     gRuntime = nullptr;
