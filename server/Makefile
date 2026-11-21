@@ -86,10 +86,10 @@ ALL_PACKAGE_STEPS := $(addprefix package-,$(subst /,-,$(SUPPORTED)))
 
 define ALL_TARGET_RULES
 all-$(subst /,-,$(1)):
-	+@$(MAKE) --no-print-directory PLATFORM=$(word 1,$(subst /, ,$(1))) ARCH=$(word 2,$(subst /, ,$(1))) build
+	@$(MAKE) --no-print-directory PLATFORM=$(word 1,$(subst /, ,$(1))) ARCH=$(word 2,$(subst /, ,$(1))) build
 
 package-$(subst /,-,$(1)):
-	+@$(MAKE) --no-print-directory PLATFORM=$(word 1,$(subst /, ,$(1))) ARCH=$(word 2,$(subst /, ,$(1))) package
+	@$(MAKE) --no-print-directory PLATFORM=$(word 1,$(subst /, ,$(1))) ARCH=$(word 2,$(subst /, ,$(1))) package
 endef
 $(foreach target,$(SUPPORTED),$(eval $(call ALL_TARGET_RULES,$(target))))
 
@@ -138,7 +138,7 @@ $(PACKAGER): export GOARCH = $(HOST_ARCH)
 $(PACKAGER): export GOARM =
 $(PACKAGER): tools/package/main.go
 	@$(call MKDIR_CMD,$(OUT))
-	+@$(GO) build -trimpath -o "$@" ./tools/package
+	@$(GO) build -trimpath -o "$@" ./tools/package
 
 $(GATEWAY_BIN): export GOOS = $(PLATFORM)
 $(GATEWAY_BIN): export GOARCH = $(TARGET_GOARCH)
@@ -146,7 +146,7 @@ $(GATEWAY_BIN): export GOARM = $(TARGET_GOARM)
 $(GATEWAY_BIN): export CGO_ENABLED = 0
 $(GATEWAY_BIN): cmd/gateway
 	@$(call MKDIR_CMD,$(call DIR_OF,$@))
-	+@$(GO) build -trimpath -o "$@" ./cmd/gateway
+	@$(GO) build -trimpath -o "$@" ./cmd/gateway
 
 $(STORER_BIN): export GOOS = $(PLATFORM)
 $(STORER_BIN): export GOARCH = $(TARGET_GOARCH)
@@ -154,7 +154,7 @@ $(STORER_BIN): export GOARM = $(TARGET_GOARM)
 $(STORER_BIN): export CGO_ENABLED = 0
 $(STORER_BIN): cmd/storer
 	@$(call MKDIR_CMD,$(call DIR_OF,$@))
-	+@$(GO) build -trimpath -o "$@" ./cmd/storer
+	@$(GO) build -trimpath -o "$@" ./cmd/storer
 
 $(ARCHIVE): $(GATEWAY_BIN) $(STORER_BIN) $(PACKAGER)
 	@$(call MKDIR_CMD,$(OUT))
