@@ -23,7 +23,7 @@ fn reconnecting_disk_session_reauthenticates_and_retries_pending_read() {
         let auth_start =
             read_next_request(&mut stream, &mut buffer, ClientOperationCode::AuthStart);
         let auth_start_header =
-            crate::network::parse_request_header(&auth_start).expect("parse auth start");
+            crate::protocol_client::parse_request_header(&auth_start).expect("parse auth start");
         assert_eq!(auth_start_header.op_code, ClientOperationCode::AuthStart);
         let mut auth_start_body = Vec::new();
         auth_start_body.push(1);
@@ -47,7 +47,7 @@ fn reconnecting_disk_session_reauthenticates_and_retries_pending_read() {
         let auth_finish =
             read_next_request(&mut stream, &mut buffer, ClientOperationCode::AuthFinish);
         let auth_finish_header =
-            crate::network::parse_request_header(&auth_finish).expect("parse auth finish");
+            crate::protocol_client::parse_request_header(&auth_finish).expect("parse auth finish");
         assert_eq!(auth_finish_header.op_code, ClientOperationCode::AuthFinish);
         let auth_finish_response = ProtocolHeader {
             protocol_version: PROTOCOL_VERSION,
@@ -63,7 +63,7 @@ fn reconnecting_disk_session_reauthenticates_and_retries_pending_read() {
         write_frame(&mut stream, &auth_finish_response).expect("write auth finish response");
 
         let open = read_next_request(&mut stream, &mut buffer, ClientOperationCode::SessionOpen);
-        let open_header = crate::network::parse_request_header(&open).expect("parse open");
+        let open_header = crate::protocol_client::parse_request_header(&open).expect("parse open");
         assert_eq!(open_header.op_code, ClientOperationCode::SessionOpen);
         let open_response = ProtocolHeader {
             protocol_version: PROTOCOL_VERSION,
@@ -85,7 +85,7 @@ fn reconnecting_disk_session_reauthenticates_and_retries_pending_read() {
             ClientOperationCode::SessionDescribe,
         );
         let describe_header =
-            crate::network::parse_request_header(&describe).expect("parse describe");
+            crate::protocol_client::parse_request_header(&describe).expect("parse describe");
         assert_eq!(
             describe_header.op_code,
             ClientOperationCode::SessionDescribe
@@ -110,7 +110,7 @@ fn reconnecting_disk_session_reauthenticates_and_retries_pending_read() {
         write_frame(&mut stream, &describe_response).expect("write describe response");
 
         let read = read_next_request(&mut stream, &mut buffer, ClientOperationCode::ReadAt);
-        let read_header = crate::network::parse_request_header(&read).expect("parse read");
+        let read_header = crate::protocol_client::parse_request_header(&read).expect("parse read");
         assert_eq!(read_header.op_code, ClientOperationCode::ReadAt);
         assert_eq!(read_header.session_id, 88);
         let read_response = ProtocolHeader {
@@ -251,7 +251,12 @@ fn reconnecting_disk_session_retries_temporary_open_rejection_on_same_connection
         let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
         serve_reconnect_open_rejected(&mut stream, &mut buffer);
         serve_reconnect_open(&mut stream, &mut buffer, 3, 88);
-        thread::sleep(Duration::from_millis(100));
+
+        // Hold the socket until the client closes it. A fixed sleep lets a
+        // slow test runner observe the disconnect before the reconnect
+        // assertion and reset the session state underneath it.
+        let mut drain = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+        while read_frame_into(&mut stream, &mut drain).is_ok() {}
     });
 
     let connection = staged_connection(&format!("zydn://{address}"), 77);
@@ -362,7 +367,7 @@ fn reconnecting_disk_sessions_share_one_physical_reconnect() {
 
         for _ in 0..2 {
             let read = read_next_request(&mut stream, &mut buffer, ClientOperationCode::ReadAt);
-            let header = crate::network::parse_request_header(&read).expect("parse read");
+            let header = crate::protocol_client::parse_request_header(&read).expect("parse read");
             assert!(matches!(header.session_id, 88 | 89));
             let data = if header.session_id == 88 { b"A" } else { b"B" };
             let response = ProtocolHeader {
@@ -481,7 +486,8 @@ fn disk_session_close_sends_notice_and_marks_closed() {
             let payload = read_frame_into(&mut stream, &mut buffer)
                 .expect("read frame should succeed")
                 .to_vec();
-            let header = crate::network::parse_header(&payload).expect("parse frame header");
+            let header =
+                crate::protocol_client::parse_header(&payload).expect("parse frame header");
             match header.op_code {
                 ClientOperationCode::ConnHeartbeat => {
                     let response = ProtocolHeader {
@@ -499,7 +505,7 @@ fn disk_session_close_sends_notice_and_marks_closed() {
                         .expect("write heartbeat response should succeed");
                 }
                 ClientOperationCode::SessionCloseNotice => {
-                    assert_eq!(header.flags, crate::network::FLAG_NOTICE);
+                    assert_eq!(header.flags, crate::protocol_client::FLAG_NOTICE);
                     assert_eq!(header.request_id, 0);
                     assert_eq!(header.session_id, 77);
                     assert_eq!(

@@ -122,7 +122,7 @@ A2（32 KiB → 16 KiB）本轮不做：它同时改 cache 命中率和 v3 发�
 
 ## 6. 开发原则
 
-本轮遵循 [`docs/development/development-principles.md`](../development/development-principles.md)，
+本轮遵循 [`docs/development/development-principles.md`](../../../development/development-principles.md)，
 只写落到本轮的具体约束：
 
 - **极简核心（第 1 条）**：先做能单独验证的最小改动，一项改动一次测量；不提前做

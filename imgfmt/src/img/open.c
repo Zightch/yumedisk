@@ -2,9 +2,9 @@
 
 #include <imgfmt/imgfmt_vdi.h>
 
-#include "../raw/imgfmt_raw_open.h"
-#include "../vdi/imgfmt_vdi_open.h"
-#include "../vdi/imgfmt_vdi_probe.h"
+#include "../raw/open.h"
+#include "../vdi/open.h"
+#include "../vdi/probe.h"
 
 #include <string.h>
 

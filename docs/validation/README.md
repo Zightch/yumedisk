@@ -12,5 +12,4 @@
 - [Cache 性能联调观察（2026-06-22）](cache-perf-observations.md)
 - [VDI 验证记录](imgfmt-vdi-verification.md)
 - [mkfs 验证记录](mkfs-verification.md)
-- [Tauri 网络盘恢复模型 TODO（已归档）](../tmp/archive/2026-10-15-tauri-network-disk-recovery-model/todo-tauri-network-disk-recovery-model.md)
 - [进度归档](../progress/README.md)

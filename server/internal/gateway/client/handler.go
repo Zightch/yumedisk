@@ -10,6 +10,7 @@ import (
 	clientauth "yumedisk/server/internal/gateway/client/auth"
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	clientsession "yumedisk/server/internal/gateway/client/session"
+	"yumedisk/server/internal/gateway/routeapi"
 	"yumedisk/server/internal/proto"
 	serversession "yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
@@ -29,7 +30,7 @@ type Handler struct {
 	notices *NoticeRuntime
 }
 
-func NewHandler(routes RouteSource, sessions RouteSessionProxy, notices *NoticeRuntime) (*Handler, error) {
+func NewHandler(routes routeapi.RouteSource, sessions routeapi.RouteSessionProxy, notices *NoticeRuntime) (*Handler, error) {
 	if routes == nil {
 		return nil, errors.New("gateway handler requires route source")
 	}

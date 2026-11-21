@@ -82,17 +82,17 @@ fn map_session_describe_error(error: ProtocolClientError) -> NetworkClientError 
 mod tests {
     use super::SessionDescriber;
     use super::SessionMetadata;
-    use crate::network::ClientOperationCode;
-    use crate::network::FLAG_RESPONSE;
-    use crate::network::GatewayConnection;
-    use crate::network::HEADER_SIZE;
-    use crate::network::PROTOCOL_VERSION;
-    use crate::network::ProtocolHeader;
-    use crate::network::ProtocolStatusCode;
-    use crate::network::expect_client_hello;
-    use crate::network::transport_client::MAX_FRAME_PAYLOAD_BYTES;
-    use crate::network::transport_client::read_frame_into;
-    use crate::network::transport_client::write_frame;
+    use crate::gateway_connection::GatewayConnection;
+    use crate::hello_client::expect_client_hello;
+    use crate::protocol_client::ClientOperationCode;
+    use crate::protocol_client::FLAG_RESPONSE;
+    use crate::protocol_client::HEADER_SIZE;
+    use crate::protocol_client::PROTOCOL_VERSION;
+    use crate::protocol_client::ProtocolHeader;
+    use crate::protocol_client::ProtocolStatusCode;
+    use crate::transport_client::MAX_FRAME_PAYLOAD_BYTES;
+    use crate::transport_client::read_frame_into;
+    use crate::transport_client::write_frame;
     use std::net::TcpListener;
     use std::thread;
 
@@ -109,8 +109,8 @@ mod tests {
             let request = read_frame_into(&mut stream, &mut buffer)
                 .expect("read describe request should succeed")
                 .to_vec();
-            let header =
-                crate::network::parse_request_header(&request).expect("parse describe request");
+            let header = crate::protocol_client::parse_request_header(&request)
+                .expect("parse describe request");
             assert_eq!(header.op_code, ClientOperationCode::SessionDescribe);
             assert!(request[HEADER_SIZE..].is_empty());
             assert_eq!(header.session_id, 77);

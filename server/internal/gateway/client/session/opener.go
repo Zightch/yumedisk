@@ -6,13 +6,14 @@ import (
 	"sync"
 
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
+	"yumedisk/server/internal/gateway/routeapi"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/sessionstatus"
 )
 
 type Opener struct {
-	routes   RouteSource
-	sessions RouteSessionProxy
+	routes   routeapi.RouteSource
+	sessions routeapi.RouteSessionProxy
 	grants   GrantRegistry
 	registry *registry
 
@@ -20,7 +21,7 @@ type Opener struct {
 	sessionVersions map[uint64]uint16
 }
 
-func NewOpener(routes RouteSource, sessions RouteSessionProxy, grants GrantRegistry) *Opener {
+func NewOpener(routes routeapi.RouteSource, sessions routeapi.RouteSessionProxy, grants GrantRegistry) *Opener {
 	return &Opener{
 		routes:          routes,
 		sessions:        sessions,
@@ -275,7 +276,7 @@ func (o *Opener) handleProxyRoundTripContext(ctx context.Context, header proto.H
 	status := uint16(proto.StatusSessionUnavailable)
 	var responseBody []byte
 	var err error
-	if proxy, ok := o.sessions.(ContextRouteSessionProxy); ok {
+	if proxy, ok := o.sessions.(routeapi.ContextRouteSessionProxy); ok {
 		status, responseBody, err = proxy.RoundTripContext(ctx, record.RouteConnectionID, record.UpstreamSessionID, header.OpCode, body, gbps)
 	} else {
 		status, responseBody, err = o.sessions.RoundTrip(record.RouteConnectionID, record.UpstreamSessionID, header.OpCode, body)

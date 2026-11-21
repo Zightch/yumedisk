@@ -226,17 +226,17 @@ fn map_auth_error<'a>(
 #[cfg(test)]
 mod tests {
     use super::ConnectionAuthenticator;
-    use crate::network::ClientOperationCode;
-    use crate::network::FLAG_RESPONSE;
-    use crate::network::GatewayConnection;
-    use crate::network::HEADER_SIZE;
-    use crate::network::PROTOCOL_VERSION;
-    use crate::network::ProtocolHeader;
-    use crate::network::ProtocolStatusCode;
-    use crate::network::expect_client_hello;
-    use crate::network::transport_client::MAX_FRAME_PAYLOAD_BYTES;
-    use crate::network::transport_client::read_frame_into;
-    use crate::network::transport_client::write_frame;
+    use crate::gateway_connection::GatewayConnection;
+    use crate::hello_client::expect_client_hello;
+    use crate::protocol_client::ClientOperationCode;
+    use crate::protocol_client::FLAG_RESPONSE;
+    use crate::protocol_client::HEADER_SIZE;
+    use crate::protocol_client::PROTOCOL_VERSION;
+    use crate::protocol_client::ProtocolHeader;
+    use crate::protocol_client::ProtocolStatusCode;
+    use crate::transport_client::MAX_FRAME_PAYLOAD_BYTES;
+    use crate::transport_client::read_frame_into;
+    use crate::transport_client::write_frame;
     use std::net::TcpListener;
     use std::thread;
     use std::time::Duration;
@@ -256,8 +256,8 @@ mod tests {
             let auth_start = read_frame_into(&mut stream, &mut buffer)
                 .expect("read auth start should succeed")
                 .to_vec();
-            let start_header =
-                crate::network::parse_request_header(&auth_start).expect("parse auth start");
+            let start_header = crate::protocol_client::parse_request_header(&auth_start)
+                .expect("parse auth start");
             assert_eq!(start_header.op_code, ClientOperationCode::AuthStart);
             assert_eq!(&auth_start[HEADER_SIZE..], b"A1b2C3d4E5f6G7h8");
 
@@ -283,8 +283,8 @@ mod tests {
             let auth_finish = read_frame_into(&mut stream, &mut buffer)
                 .expect("read auth finish should succeed")
                 .to_vec();
-            let finish_header =
-                crate::network::parse_request_header(&auth_finish).expect("parse auth finish");
+            let finish_header = crate::protocol_client::parse_request_header(&auth_finish)
+                .expect("parse auth finish");
             assert_eq!(finish_header.op_code, ClientOperationCode::AuthFinish);
             assert_eq!(
                 &auth_finish[HEADER_SIZE..HEADER_SIZE + 2],
@@ -337,8 +337,8 @@ mod tests {
             let auth_start = read_frame_into(&mut stream, &mut buffer)
                 .expect("read auth start should succeed")
                 .to_vec();
-            let start_header =
-                crate::network::parse_request_header(&auth_start).expect("parse auth start");
+            let start_header = crate::protocol_client::parse_request_header(&auth_start)
+                .expect("parse auth start");
 
             let mut start_body = Vec::new();
             start_body.push(1);
@@ -362,8 +362,8 @@ mod tests {
             let auth_finish = read_frame_into(&mut stream, &mut buffer)
                 .expect("read auth finish should succeed")
                 .to_vec();
-            let finish_header =
-                crate::network::parse_request_header(&auth_finish).expect("parse auth finish");
+            let finish_header = crate::protocol_client::parse_request_header(&auth_finish)
+                .expect("parse auth finish");
 
             let finish_response = ProtocolHeader {
                 protocol_version: PROTOCOL_VERSION,
@@ -408,8 +408,8 @@ mod tests {
             let auth_start = read_frame_into(&mut stream, &mut buffer)
                 .expect("read auth start should succeed")
                 .to_vec();
-            let start_header =
-                crate::network::parse_request_header(&auth_start).expect("parse auth start");
+            let start_header = crate::protocol_client::parse_request_header(&auth_start)
+                .expect("parse auth start");
             let response = ProtocolHeader {
                 protocol_version: PROTOCOL_VERSION,
                 header_len: HEADER_SIZE as u8,

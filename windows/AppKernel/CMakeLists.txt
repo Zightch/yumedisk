@@ -6,8 +6,8 @@ add_library(
     AppKernel
     SHARED
     src/appkernel.c
-    src/common/ak_memory.c
-    src/common/ak_status.c
+    src/common/memory.c
+    src/common/status.c
     src/disk/event/event.c
     src/disk/lifecycle/lifecycle.c
     src/disk/read/batch/batch.c
@@ -21,11 +21,11 @@ add_library(
     src/disk/write/slot/tuning.c
     src/disk/write/track/track.c
     src/disk/write/worker/worker.c
-    src/event/ak_event.c
+    src/event/event.c
     src/protocol/control/control.c
     src/protocol/disk/disk.c
     src/protocol/message/message.c
-    src/session/ak_session.c
+    src/session/session.c
 )
 
 target_compile_features(AppKernel PRIVATE c_std_11)

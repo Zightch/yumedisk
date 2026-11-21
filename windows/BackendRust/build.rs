@@ -2,8 +2,8 @@ fn main() {
     for path in [
         "../AppKernel/include/appkernel.h",
         "../AppKernel/src/appkernel.c",
-        "../AppKernel/src/common/ak_memory.c",
-        "../AppKernel/src/common/ak_status.c",
+        "../AppKernel/src/common/memory.c",
+        "../AppKernel/src/common/status.c",
         "../AppKernel/src/disk/event/event.c",
         "../AppKernel/src/disk/lifecycle/lifecycle.c",
         "../AppKernel/src/disk/read/batch/batch.c",
@@ -22,11 +22,11 @@ fn main() {
         "../AppKernel/src/disk/write/slot/tuning.h",
         "../AppKernel/src/disk/write/track/track.c",
         "../AppKernel/src/disk/write/worker/worker.c",
-        "../AppKernel/src/event/ak_event.c",
+        "../AppKernel/src/event/event.c",
         "../AppKernel/src/protocol/control/control.c",
         "../AppKernel/src/protocol/disk/disk.c",
         "../AppKernel/src/protocol/message/message.c",
-        "../AppKernel/src/session/ak_session.c",
+        "../AppKernel/src/session/session.c",
         "../shared/yumedisk_proto.h",
     ] {
         println!("cargo:rerun-if-changed={}", path);
@@ -41,8 +41,8 @@ fn main() {
         .define("NOMINMAX", None)
         .files([
             "../AppKernel/src/appkernel.c",
-            "../AppKernel/src/common/ak_memory.c",
-            "../AppKernel/src/common/ak_status.c",
+            "../AppKernel/src/common/memory.c",
+            "../AppKernel/src/common/status.c",
             "../AppKernel/src/disk/event/event.c",
             "../AppKernel/src/disk/lifecycle/lifecycle.c",
             "../AppKernel/src/disk/read/batch/batch.c",
@@ -56,11 +56,11 @@ fn main() {
             "../AppKernel/src/disk/write/slot/tuning.c",
             "../AppKernel/src/disk/write/track/track.c",
             "../AppKernel/src/disk/write/worker/worker.c",
-            "../AppKernel/src/event/ak_event.c",
+            "../AppKernel/src/event/event.c",
             "../AppKernel/src/protocol/control/control.c",
             "../AppKernel/src/protocol/disk/disk.c",
             "../AppKernel/src/protocol/message/message.c",
-            "../AppKernel/src/session/ak_session.c",
+            "../AppKernel/src/session/session.c",
         ])
         .compile("appkernel");
 

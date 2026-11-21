@@ -400,7 +400,7 @@ typedef struct _YUMEDISK_ADOPT_STAGING_ACK {
    Every slot command travels through the SCSI miniport IOCTL by default, and
    Storport answers one such IOCTL with one contiguous bounce buffer per
    command, which dominates the kernel cost of a 4 KiB read (see
-   docs/tmp/todo-memory-disk-io-latency.md). AttachControl therefore hands the
+   docs/progress/2026-10-16.md). AttachControl therefore hands the
    KMDF a way to call the miniport directly: after AttachControl, the KMDF
    delivers slot commands with SubmitRoutine and the miniport reports the
    deferred ones back with the KMDF completion routine, so the steady state

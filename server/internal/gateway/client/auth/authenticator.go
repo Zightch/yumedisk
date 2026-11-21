@@ -7,6 +7,7 @@ import (
 	"time"
 
 	serverauth "yumedisk/server/internal/auth"
+	"yumedisk/server/internal/gateway/routeapi"
 	"yumedisk/server/internal/proto"
 )
 
@@ -17,7 +18,7 @@ const (
 )
 
 type Authenticator struct {
-	routes       RouteSource
+	routes       routeapi.RouteSource
 	grants       *Registry
 	tokenCodec   *serverauth.TokenCodec
 	challengeTTL time.Duration
@@ -25,7 +26,7 @@ type Authenticator struct {
 	randomDelay  func() time.Duration
 }
 
-func NewAuthenticator(routes RouteSource, grants *Registry) (*Authenticator, error) {
+func NewAuthenticator(routes routeapi.RouteSource, grants *Registry) (*Authenticator, error) {
 	tokenCodec, err := serverauth.NewRandomTokenCodec(32)
 	if err != nil {
 		return nil, err
@@ -116,7 +117,7 @@ func (a *Authenticator) HandleAuthFinish(state ConnectionState, header proto.Hea
 	return proto.BuildSuccessResponse(header, proto.BuildAuthFinishResponseBody(authID)), nil
 }
 
-func (a *Authenticator) RouteSource() RouteSource {
+func (a *Authenticator) RouteSource() routeapi.RouteSource {
 	return a.routes
 }
 

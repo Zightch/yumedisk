@@ -2,12 +2,12 @@ use std::time::Duration;
 
 use backend_rust::YUMEDISK_MAX_USABLE_TARGET_ID;
 
-use crate::NetworkCacheDefaults;
 use crate::cli::host::AppResult;
 use crate::cli::host::CreateLocalDiskRequest;
 use crate::cli::host::CreateLocalDiskSource;
 use crate::cli::host::RemoveSharedMemorySelector;
 use crate::cli::host::RemoveTargetSelector;
+use host_media::NetworkCacheDefaults;
 
 const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [temps=<slots>] [tempio=<n>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]";
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";

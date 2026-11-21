@@ -4,9 +4,6 @@
 #include "..\slot\slot.h"
 #include "..\..\core\memory.h"
 
-/* 临时测量：借用读路径的调试计数位，统计 SRB 进来到写槽填好（含完成回调）
-   的整段耗时，见 docs/tmp/todo-memory-disk-io-latency.md。 */
-
 static
 ULONG
 DiskBitmapWordCount(

@@ -1,15 +1,10 @@
 use std::collections::HashSet;
-use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 use std::time::Instant;
-
-use thiserror::Error;
 
 use super::CollectorFinalization;
 use super::CollectorHandle;
@@ -20,12 +15,12 @@ use super::DiagnosticProviderAvailability;
 use super::DiagnosticSessionHandle;
 use super::DiagnosticSessionInfo;
 use super::IncidentActivationRegistration;
-use super::IncidentCoordinatorStatus;
 use super::ProviderSession;
-use super::RecorderConfig;
-use super::RecorderMetricsSnapshot;
 use super::SessionGate;
 use super::create_recorder;
+use super::error::DiagnosticFailure;
+use super::error::InstallProcessManagerError;
+use super::error::SessionControlError;
 use super::metadata::capture_session_metadata;
 use super::process_hub_arc;
 use super::provider::call_provider_availability;
@@ -33,148 +28,19 @@ use super::provider::call_provider_shutdown;
 use super::provider::call_provider_start;
 use super::provider::call_provider_stop;
 use super::spawn_collector;
+use super::state::DiagnosticFailureStage;
+use super::state::DiagnosticManagerConfig;
+use super::state::DiagnosticProviderState;
+use super::state::DiagnosticProviderStatus;
+use super::state::DiagnosticState;
+use super::state::DiagnosticStatus;
+use super::state::MAX_LIFECYCLE_TIMEOUT;
 use super::transition::TransitionGate;
 use crate::ManifestProviderStatus;
 use crate::SessionConfig;
 use crate::SessionStore;
 
-const DEFAULT_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-
 static PROCESS_MANAGER: OnceLock<DiagnosticSessionManager> = OnceLock::new();
-
-#[derive(Debug, Clone)]
-pub struct DiagnosticManagerConfig {
-    root_directory: PathBuf,
-    component: String,
-    lifecycle_timeout: Duration,
-    recorder: RecorderConfig,
-}
-
-impl DiagnosticManagerConfig {
-    pub fn new(root_directory: impl Into<PathBuf>, component: impl Into<String>) -> Self {
-        Self {
-            root_directory: root_directory.into(),
-            component: component.into(),
-            lifecycle_timeout: DEFAULT_LIFECYCLE_TIMEOUT,
-            recorder: RecorderConfig::default(),
-        }
-    }
-
-    pub fn with_lifecycle_timeout(mut self, timeout: Duration) -> Self {
-        self.lifecycle_timeout = timeout;
-        self
-    }
-
-    pub fn with_recorder_config(mut self, recorder: RecorderConfig) -> Self {
-        self.recorder = recorder;
-        self
-    }
-
-    pub fn root_directory(&self) -> &Path {
-        &self.root_directory
-    }
-
-    pub fn component(&self) -> &str {
-        &self.component
-    }
-
-    pub fn lifecycle_timeout(&self) -> Duration {
-        self.lifecycle_timeout
-    }
-
-    pub fn recorder_config(&self) -> &RecorderConfig {
-        &self.recorder
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiagnosticState {
-    Stopped,
-    Starting,
-    Running,
-    Stopping,
-    Failed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiagnosticProviderState {
-    Unavailable,
-    Stopped,
-    Starting,
-    Running,
-    Stopping,
-    Failed,
-    Shutdown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiagnosticProviderStatus {
-    pub name: String,
-    pub state: DiagnosticProviderState,
-    pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiagnosticFailureStage {
-    SessionPrepare,
-    ProviderStart,
-    HubActivation,
-    ProviderStop,
-    RecorderDrain,
-    CollectorStart,
-    CollectorStop,
-    StoreFinish,
-    ProviderShutdown,
-}
-
-#[derive(Debug, Clone, Error, PartialEq, Eq)]
-#[error("YDDR {stage:?} failed: {message}")]
-pub struct DiagnosticFailure {
-    pub stage: DiagnosticFailureStage,
-    pub message: String,
-}
-
-impl DiagnosticFailure {
-    fn new(stage: DiagnosticFailureStage, message: impl Into<String>) -> Self {
-        Self {
-            stage,
-            message: message.into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiagnosticStatus {
-    pub state: DiagnosticState,
-    pub generation: u64,
-    pub session: Option<DiagnosticSessionInfo>,
-    pub providers: Vec<DiagnosticProviderStatus>,
-    pub recorder: Option<RecorderMetricsSnapshot>,
-    pub incidents: IncidentCoordinatorStatus,
-    pub failure: Option<DiagnosticFailure>,
-    pub shutdown_requested: bool,
-}
-
-#[derive(Debug, Error)]
-pub enum SessionControlError {
-    #[error("YDDR process diagnostics are shutting down")]
-    ShuttingDown,
-    #[error("YDDR lifecycle transition did not become available before its deadline")]
-    TransitionTimedOut,
-    #[error("the previous YDDR session still requires cleanup")]
-    CleanupRequired,
-    #[error(transparent)]
-    Failed(#[from] DiagnosticFailure),
-}
-
-#[derive(Debug, Error)]
-pub enum InstallProcessManagerError {
-    #[error("invalid YDDR process manager configuration: {0}")]
-    InvalidConfiguration(String),
-    #[error("the process YDDR session manager is already installed")]
-    AlreadyInstalled,
-}
 
 pub struct DiagnosticSessionManager {
     config: DiagnosticManagerConfig,

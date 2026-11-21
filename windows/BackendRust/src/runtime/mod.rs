@@ -93,5 +93,4 @@ impl BackendContext {
 }
 
 #[cfg(test)]
-#[path = "runtime_test.rs"]
 mod tests;

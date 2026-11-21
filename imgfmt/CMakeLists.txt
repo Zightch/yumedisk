@@ -55,7 +55,7 @@ set(
     src/img/io.c
     src/img/file.c
     src/img/open.c
-    src/raw/imgfmt_raw.c
+    src/raw/raw.c
     src/vdi/compact.c
     src/vdi/open.c
     src/vdi/header.c

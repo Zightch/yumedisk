@@ -26,7 +26,7 @@ pub(in crate::cli) enum AdoptAck {
 }
 
 /* 旧的闭包形态保留给 shell 测试注入驱动行为；实际逻辑仍走 BackendRust 的
-   唯一 settle 实现，宿主不再各写一份 adopt + ack。 */
+唯一 settle 实现，宿主不再各写一份 adopt + ack。 */
 #[cfg(test)]
 pub(in crate::cli) fn adopt_staging_and_ack<A, R>(target_id: u32, adopt: A, report: R) -> AdoptAck
 where
@@ -247,7 +247,7 @@ impl CliHost {
     }
 
     /* ack 丢失且 target 释放失败：记录该 target 已停用，并断开网络会话 /
-       共享内存绑定，避免后续读写继续落到已经移交给 media 独立缓冲的 offset。 */
+    共享内存绑定，避免后续读写继续落到已经移交给 media 独立缓冲的 offset。 */
     fn disable_disk(&mut self, target_id: u32) {
         self.disabled_targets.insert(target_id);
         if let Some(mounted) = self.network_mounts.take(target_id) {
@@ -280,9 +280,9 @@ mod tests {
     use network_core::config::NetworkRuntimeConfig;
 
     use super::CliHost;
-    use crate::NetworkCacheDefaults;
     use crate::cli::local::SharedMemoryRegistry;
     use crate::diagnostics::SnapshotRegistrations;
+    use host_media::NetworkCacheDefaults;
 
     fn test_host() -> CliHost {
         CliHost {

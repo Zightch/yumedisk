@@ -221,11 +221,10 @@ DiskMediaTryServe(
     result = DiskMediaTransferLocked(disk, Lba, DataLength, (PUCHAR)Srb->DataBuffer, Write);
 
     if (counted) {
-        /* 复制结束后在同一把写队列锁下复查并减计数：若这段期间 EjectPending
+        /* 复制结束后在同一把写队列锁下减计数：若这段期间 EjectPending
            已经置位，本次写在置位前就被接受、数据已复制，排空等的正是这个
            计数；减到 0 后 worker 才会继续交付 StopPending。 */
         KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
-        (VOID)DiskIsEjectPending(disk);
         disk->Queue.DirectWriteInFlight--;
         KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
     }

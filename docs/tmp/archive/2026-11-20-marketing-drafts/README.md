@@ -9,5 +9,3 @@
 
 - 宣传草案与视频素材：暂停，未纳入当前开发或验收流程。
 - 技术事实以 `docs/overview/`、`docs/projects/` 和 `docs/protocols/` 为准，不以本目录为准。
-
-当前活跃 TODO 见 [`docs/tmp/todo-audit-round2.md`](../../todo-audit-round2.md)。

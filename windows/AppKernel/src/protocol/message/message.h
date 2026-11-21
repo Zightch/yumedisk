@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common/ak_internal.h"
+#include "common/internal.h"
 
 typedef struct AK_PROTOCOL_MESSAGE_BUFFER {
     PYUMEDISK_MESSAGE Message;

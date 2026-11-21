@@ -1,4 +1,4 @@
-#include "imgfmt_vdi_internal.h"
+#include "internal.h"
 
 #include <string.h>
 

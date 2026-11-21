@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common/ak_internal.h"
+#include "common/internal.h"
 
 AK_STATUS AkProtocolOpenControlDevice(
     HANDLE* out_file);

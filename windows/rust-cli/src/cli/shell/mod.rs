@@ -321,5 +321,4 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
 }
 
 #[cfg(test)]
-#[path = "../shell_test.rs"]
 mod tests;

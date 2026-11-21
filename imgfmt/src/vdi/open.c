@@ -1,5 +1,5 @@
-#include "imgfmt_vdi_internal.h"
-#include "imgfmt_vdi_open.h"
+#include "internal.h"
+#include "open.h"
 
 #include <stdlib.h>
 #include <string.h>

@@ -9,22 +9,22 @@ use crate::client::GatewayRuntime;
 use crate::config::NetworkRuntimeConfig;
 use crate::config::NetworkRuntimeConfigHandle;
 use crate::connection_authenticator::AuthCredentials;
-use crate::network::ClientOperationCode;
-use crate::network::FLAG_RESPONSE;
-use crate::network::GatewayConnection;
-use crate::network::HEADER_SIZE;
-use crate::network::MAX_DATA_PLANE_RAW_BYTES;
-use crate::network::NetworkClientError;
-use crate::network::PROTOCOL_VERSION;
-use crate::network::ProtocolClientError;
-use crate::network::ProtocolHeader;
-use crate::network::ProtocolStatusCode;
-use crate::network::SESSION_CLOSE_REASON_NORMAL_CLOSE;
-use crate::network::expect_client_hello;
-use crate::network::transport_client::MAX_FRAME_PAYLOAD_BYTES;
-use crate::network::transport_client::read_frame_into;
-use crate::network::transport_client::write_frame;
+use crate::error::NetworkClientError;
+use crate::gateway_connection::GatewayConnection;
+use crate::hello_client::expect_client_hello;
+use crate::protocol_client::ClientOperationCode;
+use crate::protocol_client::FLAG_RESPONSE;
+use crate::protocol_client::HEADER_SIZE;
+use crate::protocol_client::MAX_DATA_PLANE_RAW_BYTES;
+use crate::protocol_client::PROTOCOL_VERSION;
+use crate::protocol_client::ProtocolClientError;
+use crate::protocol_client::ProtocolHeader;
+use crate::protocol_client::ProtocolStatusCode;
+use crate::protocol_client::SESSION_CLOSE_REASON_NORMAL_CLOSE;
 use crate::session_describer::SessionMetadata;
+use crate::transport_client::MAX_FRAME_PAYLOAD_BYTES;
+use crate::transport_client::read_frame_into;
+use crate::transport_client::write_frame;
 use std::io::Read;
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -67,7 +67,7 @@ fn read_next_request(
         let request = read_frame_into(stream, buffer)
             .expect("request should arrive")
             .to_vec();
-        let header = crate::network::parse_request_header(&request).expect("parse request");
+        let header = crate::protocol_client::parse_request_header(&request).expect("parse request");
         if header.op_code == ClientOperationCode::ConnHeartbeat {
             let response = ProtocolHeader {
                 protocol_version: PROTOCOL_VERSION,
@@ -91,7 +91,7 @@ fn read_next_request(
 fn serve_reconnect_auth(stream: &mut std::net::TcpStream, buffer: &mut [u8], auth_id: u64) {
     let auth_start = read_next_request(stream, buffer, ClientOperationCode::AuthStart);
     let auth_start_header =
-        crate::network::parse_request_header(&auth_start).expect("parse auth start");
+        crate::protocol_client::parse_request_header(&auth_start).expect("parse auth start");
     let mut auth_start_body = Vec::new();
     auth_start_body.push(1);
     auth_start_body.extend_from_slice(&30u16.to_be_bytes());
@@ -113,7 +113,7 @@ fn serve_reconnect_auth(stream: &mut std::net::TcpStream, buffer: &mut [u8], aut
 
     let auth_finish = read_next_request(stream, buffer, ClientOperationCode::AuthFinish);
     let auth_finish_header =
-        crate::network::parse_request_header(&auth_finish).expect("parse auth finish");
+        crate::protocol_client::parse_request_header(&auth_finish).expect("parse auth finish");
     let auth_finish_response = ProtocolHeader {
         protocol_version: PROTOCOL_VERSION,
         header_len: HEADER_SIZE as u8,
@@ -148,7 +148,7 @@ fn serve_reconnect_open_with_metadata(
     serve_reconnect_auth(stream, buffer, auth_id);
 
     let open = read_next_request(stream, buffer, ClientOperationCode::SessionOpen);
-    let open_header = crate::network::parse_request_header(&open).expect("parse open");
+    let open_header = crate::protocol_client::parse_request_header(&open).expect("parse open");
     let open_response = ProtocolHeader {
         protocol_version: PROTOCOL_VERSION,
         header_len: HEADER_SIZE as u8,
@@ -165,7 +165,8 @@ fn serve_reconnect_open_with_metadata(
     serve_compact_handshake(stream, buffer, session_id);
 
     let describe = read_next_request(stream, buffer, ClientOperationCode::SessionDescribe);
-    let describe_header = crate::network::parse_request_header(&describe).expect("parse describe");
+    let describe_header =
+        crate::protocol_client::parse_request_header(&describe).expect("parse describe");
     assert_eq!(describe_header.session_id, session_id);
     let mut describe_body = Vec::new();
     describe_body.extend_from_slice(&disk_size_bytes.to_be_bytes());
@@ -189,7 +190,7 @@ fn serve_reconnect_open_with_metadata(
 fn serve_compact_handshake(stream: &mut std::net::TcpStream, buffer: &mut [u8], session_id: u64) {
     let renegotiate = read_next_request(stream, buffer, ClientOperationCode::CompactRenegotiate);
     let renegotiate_header =
-        crate::network::parse_request_header(&renegotiate).expect("parse renegotiate");
+        crate::protocol_client::parse_request_header(&renegotiate).expect("parse renegotiate");
     assert_eq!(renegotiate_header.session_id, session_id);
     let mut renegotiate_body = Vec::new();
     renegotiate_body.extend_from_slice(&1u16.to_be_bytes());
@@ -211,7 +212,8 @@ fn serve_compact_handshake(stream: &mut std::net::TcpStream, buffer: &mut [u8], 
     write_frame(stream, &renegotiate_response).expect("write renegotiate response");
 
     let resume = read_next_request(stream, buffer, ClientOperationCode::SessionResume);
-    let resume_header = crate::network::parse_request_header(&resume).expect("parse resume");
+    let resume_header =
+        crate::protocol_client::parse_request_header(&resume).expect("parse resume");
     assert_eq!(resume_header.session_id, session_id);
     let resume_response = ProtocolHeader {
         protocol_version: PROTOCOL_VERSION,
@@ -230,7 +232,7 @@ fn serve_compact_handshake(stream: &mut std::net::TcpStream, buffer: &mut [u8], 
 fn serve_reconnect_open_rejected(stream: &mut std::net::TcpStream, buffer: &mut [u8]) {
     serve_reconnect_auth(stream, buffer, 2);
     let open = read_next_request(stream, buffer, ClientOperationCode::SessionOpen);
-    let open_header = crate::network::parse_request_header(&open).expect("parse open");
+    let open_header = crate::protocol_client::parse_request_header(&open).expect("parse open");
     let open_response = ProtocolHeader {
         protocol_version: PROTOCOL_VERSION,
         header_len: HEADER_SIZE as u8,
@@ -347,8 +349,8 @@ fn disk_session_uses_read_and_write_data_plane_requests() {
         let read_request = read_frame_into(&mut stream, &mut buffer)
             .expect("read request should succeed")
             .to_vec();
-        let read_header =
-            crate::network::parse_request_header(&read_request).expect("parse read request");
+        let read_header = crate::protocol_client::parse_request_header(&read_request)
+            .expect("parse read request");
         assert_eq!(read_header.op_code, ClientOperationCode::ReadAt);
         assert_eq!(
             &read_request[HEADER_SIZE..HEADER_SIZE + 8],
@@ -375,8 +377,8 @@ fn disk_session_uses_read_and_write_data_plane_requests() {
         let write_request = read_frame_into(&mut stream, &mut buffer)
             .expect("write request should succeed")
             .to_vec();
-        let write_header =
-            crate::network::parse_request_header(&write_request).expect("parse write request");
+        let write_header = crate::protocol_client::parse_request_header(&write_request)
+            .expect("parse write request");
         assert_eq!(write_header.op_code, ClientOperationCode::WriteAt);
         assert_eq!(
             &write_request[HEADER_SIZE..HEADER_SIZE + 8],
@@ -440,7 +442,8 @@ fn disk_session_splits_large_read_requests_by_raw_limit() {
             let request = read_frame_into(&mut stream, &mut buffer)
                 .expect("read request should succeed")
                 .to_vec();
-            let header = crate::network::parse_request_header(&request).expect("parse request");
+            let header =
+                crate::protocol_client::parse_request_header(&request).expect("parse request");
             assert_eq!(header.op_code, ClientOperationCode::ReadAt);
             let offset = u64::from_be_bytes(
                 request[HEADER_SIZE..HEADER_SIZE + 8]
@@ -516,7 +519,8 @@ fn disk_session_splits_large_write_requests_by_raw_limit() {
             let request = read_frame_into(&mut stream, &mut buffer)
                 .expect("read request should succeed")
                 .to_vec();
-            let header = crate::network::parse_request_header(&request).expect("parse request");
+            let header =
+                crate::protocol_client::parse_request_header(&request).expect("parse request");
             assert_eq!(header.op_code, ClientOperationCode::WriteAt);
             let offset = u64::from_be_bytes(
                 request[HEADER_SIZE..HEADER_SIZE + 8]
@@ -583,8 +587,8 @@ fn disk_session_write_honors_runtime_config_updates() {
         let write_request = read_frame_into(&mut stream, &mut buffer)
             .expect("write request should succeed")
             .to_vec();
-        let write_header =
-            crate::network::parse_request_header(&write_request).expect("parse write request");
+        let write_header = crate::protocol_client::parse_request_header(&write_request)
+            .expect("parse write request");
         assert_eq!(write_header.op_code, ClientOperationCode::WriteAt);
         assert_eq!(write_request[HEADER_SIZE + 12], 0);
         assert_eq!(&write_request[HEADER_SIZE + 13..], expected.as_slice());
@@ -638,7 +642,8 @@ fn disk_session_returns_second_chunk_error_for_large_read() {
                 Ok(request) => request.to_vec(),
                 Err(_) => return,
             };
-            let header = crate::network::parse_request_header(&request).expect("parse request");
+            let header =
+                crate::protocol_client::parse_request_header(&request).expect("parse request");
             assert_eq!(header.op_code, ClientOperationCode::ReadAt);
             let offset = u64::from_be_bytes(
                 request[HEADER_SIZE..HEADER_SIZE + 8]
@@ -758,7 +763,8 @@ fn disk_session_renegotiates_compact_version_while_paused() {
         let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
 
         let pause = read_next_request(&mut stream, &mut buffer, ClientOperationCode::SessionPause);
-        let pause_header = crate::network::parse_request_header(&pause).expect("parse pause");
+        let pause_header =
+            crate::protocol_client::parse_request_header(&pause).expect("parse pause");
         assert_eq!(pause_header.session_id, 77);
         let pause_response = ProtocolHeader {
             protocol_version: PROTOCOL_VERSION,
@@ -779,7 +785,7 @@ fn disk_session_renegotiates_compact_version_while_paused() {
             ClientOperationCode::CompactRenegotiate,
         );
         let renegotiate_header =
-            crate::network::parse_request_header(&renegotiate).expect("parse renegotiate");
+            crate::protocol_client::parse_request_header(&renegotiate).expect("parse renegotiate");
         assert_eq!(&renegotiate[HEADER_SIZE], &3);
         assert_eq!(
             &renegotiate[HEADER_SIZE + 1..HEADER_SIZE + 3],
@@ -815,7 +821,8 @@ fn disk_session_renegotiates_compact_version_while_paused() {
 
         let resume =
             read_next_request(&mut stream, &mut buffer, ClientOperationCode::SessionResume);
-        let resume_header = crate::network::parse_request_header(&resume).expect("parse resume");
+        let resume_header =
+            crate::protocol_client::parse_request_header(&resume).expect("parse resume");
         let resume_response = ProtocolHeader {
             protocol_version: PROTOCOL_VERSION,
             header_len: HEADER_SIZE as u8,
@@ -828,6 +835,11 @@ fn disk_session_renegotiates_compact_version_while_paused() {
         }
         .encode(&[]);
         write_frame(&mut stream, &resume_response).expect("write resume response");
+
+        // Keep the connection open until the client closes it. Dropping the
+        // socket here can race the assertion that reads the compact version
+        // back out of the connection lifecycle.
+        while read_frame_into(&mut stream, &mut buffer).is_ok() {}
     });
 
     let connection = staged_connection(&format!("zydn://{address}"), 77);

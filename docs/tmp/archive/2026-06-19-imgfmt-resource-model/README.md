@@ -17,5 +17,3 @@
 - [`docs/projects/imgfmt/vdi.md`](../../../projects/imgfmt/vdi.md)
 - [`docs/progress/2026-06-18.md`](../../../progress/2026-06-18.md)
 - [`docs/progress/2026-06-19.md`](../../../progress/2026-06-19.md)
-
-当前活跃 TODO 见 [`docs/tmp/todo-audit-round2.md`](../../todo-audit-round2.md)。

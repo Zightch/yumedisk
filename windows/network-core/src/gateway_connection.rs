@@ -596,5 +596,4 @@ impl Drop for InFlightGuard<'_> {
 }
 
 #[cfg(test)]
-#[path = "gateway_connection_test.rs"]
 mod tests;

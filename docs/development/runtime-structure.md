@@ -2,7 +2,7 @@
 
 本文档定义仓库内异步循环、定时循环、后台 worker、队列消费、重试调度、清理等运行时结构的统一约定。它只约束结构，不重复具体业务策略，也不替代各子项目的接口与实现文档。
 
-更新时间：2026-11-19
+更新时间：2026-11-21
 
 ## 1. 文档目标
 
@@ -122,6 +122,7 @@
 - client 主动关闭 logical session 时，`SessionCloseNotice` 进入 urgent 队列，并只在同一个 1 秒总截止时间内等待当前完整控制帧交给 socket；该确认只属于 close 路径，不能进入普通控制或数据热路径，也不能打断已经开始发送的 frame。
 - `tauri-client` 网络恢复固定为“短锁收集无效盘 + recovery intent 去重 + endpoint 分组 lease + 独立 worker”。在线或 Auto 恢复中的 logical session 直接复用；无效盘才提交恢复意图，worker 按 endpoint 持有 active acquire lease 后逐个执行 Auto auth/open/renegotiate/resume/describe。连接级临时失败保留待恢复意图，不可恢复的 session 故障只影响对应盘；删除、shutdown 后的迟到结果不得重新插入或复活 session。
 - `server` 中的 writer、heartbeat、reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
+- client 连接看门狗与 storer link 看门狗共用 `server/internal/heartbeat.Watchdog`；两处只保留各自的超时常量和错误文案，不再各持一份 ticker/stop 实现。
 - `server/internal/frame` 只做帧定界：`ReadFrameInto` 读 2 字节长度和 payload，`WriteFrame` 写长度和 payload；不 import `proto`、`session` 或存储。
 - `server/internal/sessionio.Runtime` 是连接级会话运行时。`read_loop.go` 的读循环只做 `frame.ReadFrameInto` -> `frameclass.ClassifyFrame` -> 投递到 heartbeat、lifecycle 或 data lane -> 下一轮读；投递只入队并返回。`runtime.go` 持有连接、writer 和生命周期状态，`lane/` 下的 heartbeat 与 lifecycle 通过窄接口各自消费控制帧。
 - `server/internal/sessionio/frameclass.ClassifyFrame` 是业务连接的唯一 frame 分类入口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 校验，并把已解析的 `Frame` 交给 lane。

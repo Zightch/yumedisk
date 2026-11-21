@@ -1,8 +1,8 @@
 #include "product.h"
 
-#include "common.h"
+#include "common/common.h"
 #include "driver_version.h"
-#include "workflow.h"
+#include "workflow/workflow.h"
 
 #include <fstream>
 #include <iostream>

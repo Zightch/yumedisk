@@ -1,10 +1,10 @@
 #pragma once
 
-#include "disk/ak_disk.h"
+#include "disk/disk.h"
 
-#include "event/ak_event.h"
-#include "protocol/ak_protocol.h"
-#include "session/ak_session.h"
+#include "event/event.h"
+#include "protocol/protocol.h"
+#include "session/session.h"
 
 #include <stdio.h>
 #include <string.h>

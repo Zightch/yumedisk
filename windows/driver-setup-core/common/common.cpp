@@ -1,0 +1,225 @@
+#include "common/common.h"
+
+#include <devguid.h>
+
+#include <cwctype>
+#include <iostream>
+
+namespace devtidy {
+
+const std::array<DeviceSpec, 2> kDeviceSpecs = {{
+    {
+        L"YumeDiskSCSI",
+        L"Root\\YumeDiskSCSI",
+        L"SCSIAdapter",
+        &GUID_DEVCLASS_SCSIADAPTER,
+        L"YumeDiskSCSI"
+    },
+    {
+        L"YumeDiskKMDF",
+        L"Root\\YumeDiskKMDF",
+        L"System",
+        &GUID_DEVCLASS_SYSTEM,
+        L"YumeDiskKMDF"
+    }
+}};
+
+namespace {
+
+fs::path GetExecutablePath() {
+    std::wstring buffer(MAX_PATH, L'\0');
+
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(
+            nullptr,
+            buffer.data(),
+            static_cast<DWORD>(buffer.size()));
+        if (length == 0) {
+            return {};
+        }
+        if (length < buffer.size() - 1) {
+            buffer.resize(length);
+            return fs::path(buffer);
+        }
+
+        buffer.resize(buffer.size() * 2);
+    }
+}
+
+void WriteLogLine(std::ostream& stream, const std::string& prefix, const std::wstring& message) {
+    stream << prefix << WideToUtf8(message) << std::endl;
+}
+
+}  // namespace
+
+std::string WideToUtf8(const std::wstring& value) {
+    if (value.empty()) {
+        return {};
+    }
+
+    const int size = WideCharToMultiByte(
+        CP_UTF8,
+        0,
+        value.data(),
+        static_cast<int>(value.size()),
+        nullptr,
+        0,
+        nullptr,
+        nullptr);
+    if (size <= 0) {
+        return {};
+    }
+
+    std::string result(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(
+        CP_UTF8,
+        0,
+        value.data(),
+        static_cast<int>(value.size()),
+        result.data(),
+        size,
+        nullptr,
+        nullptr);
+    return result;
+}
+
+std::string WideToUtf8(const wchar_t* value) {
+    if (value == nullptr) {
+        return {};
+    }
+
+    return WideToUtf8(std::wstring(value));
+}
+
+void LogInfo(const std::wstring& message) {
+    WriteLogLine(std::cout, "[信息] ", message);
+}
+
+void LogError(const std::wstring& message) {
+    WriteLogLine(std::cerr, "[错误] ", message);
+}
+
+void LogInfoDevice(const wchar_t* device, const std::wstring& message) {
+    const std::string prefix =
+        std::string("[信息][") + WideToUtf8(device) + "] ";
+    WriteLogLine(std::cout, prefix, message);
+}
+
+void LogErrorDevice(const wchar_t* device, const std::wstring& message) {
+    const std::string prefix =
+        std::string("[错误][") + WideToUtf8(device) + "] ";
+    WriteLogLine(std::cerr, prefix, message);
+}
+
+std::wstring GetLastErrorMessage(DWORD error) {
+    auto trimMessage = [](std::wstring message) {
+        while (!message.empty() &&
+               (message.back() == L'\r' || message.back() == L'\n' || message.back() == L' ')) {
+            message.pop_back();
+        }
+        return message;
+    };
+
+    auto formatFromModule = [&](HMODULE module) -> std::wstring {
+        wchar_t* buffer = nullptr;
+        DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+            FORMAT_MESSAGE_FROM_SYSTEM |
+            FORMAT_MESSAGE_IGNORE_INSERTS;
+        if (module != nullptr) {
+            flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                FORMAT_MESSAGE_FROM_HMODULE |
+                FORMAT_MESSAGE_IGNORE_INSERTS;
+        }
+
+        const DWORD length = FormatMessageW(
+            flags,
+            module,
+            error,
+            0,
+            reinterpret_cast<LPWSTR>(&buffer),
+            0,
+            nullptr);
+        std::wstring message;
+        if (length != 0 && buffer != nullptr) {
+            message = trimMessage(std::wstring(buffer, length));
+        }
+        if (buffer != nullptr) {
+            LocalFree(buffer);
+        }
+        return message;
+    };
+
+    std::wstring message = formatFromModule(nullptr);
+    if (message.empty()) {
+        HMODULE setupApi = LoadLibraryW(L"setupapi.dll");
+        if (setupApi != nullptr) {
+            message = formatFromModule(setupApi);
+            FreeLibrary(setupApi);
+        }
+    }
+
+    wchar_t codeBuffer[48] = {};
+    swprintf_s(
+        codeBuffer,
+        L"0x%08X (%lu)",
+        error,
+        static_cast<unsigned long>(error));
+
+    // SetupAPI / driver-store failures often have no system text; always surface the raw code.
+    if (message.empty()) {
+        return std::wstring(L"错误码 ") + codeBuffer;
+    }
+    return message + L" [错误码 " + codeBuffer + L"]";
+}
+
+fs::path GetPackageRootFromExecutable() {
+    const fs::path exePath = GetExecutablePath();
+    if (exePath.empty()) {
+        return {};
+    }
+
+    return exePath.parent_path();
+}
+
+bool EqualInsensitive(const std::wstring& left, const std::wstring& right) {
+    if (left.size() != right.size()) {
+        return false;
+    }
+
+    for (size_t index = 0; index < left.size(); ++index) {
+        if (towlower(left[index]) != towlower(right[index])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool MultiSzContains(const std::vector<wchar_t>& buffer, const std::wstring& value) {
+    size_t offset = 0;
+    while (offset < buffer.size() && buffer[offset] != L'\0') {
+        const std::wstring item(&buffer[offset]);
+        if (EqualInsensitive(item, value)) {
+            return true;
+        }
+
+        offset += item.size() + 1;
+    }
+
+    return false;
+}
+
+std::wstring BytesToHex(const BYTE* data, size_t length) {
+    static const wchar_t digits[] = L"0123456789ABCDEF";
+
+    std::wstring value;
+    value.reserve(length * 2);
+    for (size_t index = 0; index < length; ++index) {
+        value.push_back(digits[(data[index] >> 4) & 0x0F]);
+        value.push_back(digits[data[index] & 0x0F]);
+    }
+
+    return value;
+}
+
+}  // namespace devtidy

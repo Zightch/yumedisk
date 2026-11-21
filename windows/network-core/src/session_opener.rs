@@ -205,18 +205,18 @@ fn map_session_open_error<'a>(
 #[cfg(test)]
 mod tests {
     use super::SessionOpener;
-    use crate::network::AuthGrant;
-    use crate::network::ClientOperationCode;
-    use crate::network::FLAG_RESPONSE;
-    use crate::network::GatewayConnection;
-    use crate::network::HEADER_SIZE;
-    use crate::network::PROTOCOL_VERSION;
-    use crate::network::ProtocolHeader;
-    use crate::network::ProtocolStatusCode;
-    use crate::network::expect_client_hello;
-    use crate::network::transport_client::MAX_FRAME_PAYLOAD_BYTES;
-    use crate::network::transport_client::read_frame_into;
-    use crate::network::transport_client::write_frame;
+    use crate::connection_authenticator::AuthGrant;
+    use crate::gateway_connection::GatewayConnection;
+    use crate::hello_client::expect_client_hello;
+    use crate::protocol_client::ClientOperationCode;
+    use crate::protocol_client::FLAG_RESPONSE;
+    use crate::protocol_client::HEADER_SIZE;
+    use crate::protocol_client::PROTOCOL_VERSION;
+    use crate::protocol_client::ProtocolHeader;
+    use crate::protocol_client::ProtocolStatusCode;
+    use crate::transport_client::MAX_FRAME_PAYLOAD_BYTES;
+    use crate::transport_client::read_frame_into;
+    use crate::transport_client::write_frame;
     use std::net::TcpListener;
     use std::thread;
     use std::time::Duration;
@@ -257,7 +257,7 @@ mod tests {
                 .expect("read session open should succeed")
                 .to_vec();
             let header =
-                crate::network::parse_request_header(&request).expect("parse session open");
+                crate::protocol_client::parse_request_header(&request).expect("parse session open");
             assert_eq!(header.op_code, ClientOperationCode::SessionOpen);
             assert_eq!(&request[HEADER_SIZE..HEADER_SIZE + 8], &88u64.to_be_bytes());
             assert_eq!(request.len(), HEADER_SIZE + 8);
@@ -278,8 +278,8 @@ mod tests {
             let renegotiate = read_frame_into(&mut stream, &mut buffer)
                 .expect("read renegotiate should succeed")
                 .to_vec();
-            let renegotiate_header =
-                crate::network::parse_request_header(&renegotiate).expect("parse renegotiate");
+            let renegotiate_header = crate::protocol_client::parse_request_header(&renegotiate)
+                .expect("parse renegotiate");
             assert_eq!(
                 renegotiate_header.op_code,
                 ClientOperationCode::CompactRenegotiate
@@ -308,7 +308,7 @@ mod tests {
                 .expect("read resume should succeed")
                 .to_vec();
             let resume_header =
-                crate::network::parse_request_header(&resume).expect("parse resume");
+                crate::protocol_client::parse_request_header(&resume).expect("parse resume");
             assert_eq!(resume_header.op_code, ClientOperationCode::SessionResume);
             assert_eq!(resume_header.session_id, 77);
             let resume_response = ProtocolHeader {
@@ -375,7 +375,7 @@ mod tests {
                 .expect("read session open should succeed")
                 .to_vec();
             let header =
-                crate::network::parse_request_header(&request).expect("parse session open");
+                crate::protocol_client::parse_request_header(&request).expect("parse session open");
             assert_eq!(header.op_code, ClientOperationCode::SessionOpen);
 
             let response = ProtocolHeader {

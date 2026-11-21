@@ -18,5 +18,3 @@
 - [`docs/progress/2026-11-13.md`](../../../progress/2026-11-13.md)
 - [`docs/progress/2026-11-14.md`](../../../progress/2026-11-14.md)
 - [`docs/progress/2026-11-15.md`](../../../progress/2026-11-15.md)
-
-当前活跃 TODO 见 [`docs/tmp/todo-audit-round2.md`](../../todo-audit-round2.md)。

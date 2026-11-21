@@ -89,3 +89,12 @@ driver fails those SRBs during removal.
 
 The KMDF control device allows only one session. Any existing AppKernel client
 must close normally before this probe starts.
+
+## Code layout
+
+- `main.cpp`：参数解析、运行时初始化、心跳与 remove/create 循环。
+- `probe/control.cpp`：控制设备发现和所有管理命令。
+- `probe/read.cpp`、`probe/write.cpp`、`probe/event.cpp`：各自负责一条 batch/event 路径。
+- `probe/runtime.cpp`：消息构造、停止/空闲协调、`Operation` 创建。
+- `probe/lifecycle.cpp`：完成端口 worker、计数输出、remove/create 循环和清理。
+- `probe/probe.h`：共享常量、`Operation` / `Runtime` 结构体和跨文件声明。

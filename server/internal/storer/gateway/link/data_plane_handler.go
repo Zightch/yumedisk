@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"yumedisk/server/internal/heartbeat"
 	"yumedisk/server/internal/proto"
 	serversession "yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
@@ -18,13 +19,13 @@ type dataPlaneHandler struct {
 	connectionID uint64
 	dataPlane    *storegateway.SessionDataPlane
 	runtime      *sessionio.Runtime
-	watchdog     *linkHeartbeatWatchdog
+	watchdog     *heartbeat.Watchdog
 }
 
 func newDataPlaneHandler(
 	connectionID uint64,
 	sessions *storersession.Service,
-	watchdog *linkHeartbeatWatchdog,
+	watchdog *heartbeat.Watchdog,
 	dataPlaneConfig ...proto.DataPlaneConfig,
 ) *dataPlaneHandler {
 	config := proto.DefaultDataPlaneConfig()

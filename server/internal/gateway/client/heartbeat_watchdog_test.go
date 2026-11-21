@@ -51,7 +51,7 @@ func TestConnHeartbeatMarksClientWatchdog(t *testing.T) {
 	if header := mustParseGatewayHeader(t, resp); header.StatusCode != proto.StatusOK {
 		t.Fatalf("unexpected heartbeat status: %d", header.StatusCode)
 	}
-	if watchdog.deadlineUnixNano.Load() == 0 {
+	if !watchdog.Marked() {
 		t.Fatal("expected watchdog mark to be updated")
 	}
 }

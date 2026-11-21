@@ -3,6 +3,8 @@ mod concurrency;
 mod diagnostics;
 mod eviction;
 mod io_paths;
+mod perf;
+mod pressure;
 mod resident;
 mod worker;
 

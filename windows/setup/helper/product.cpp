@@ -1,7 +1,7 @@
 #include "product.h"
 
-#include "common.h"
-#include "workflow.h"
+#include "common/common.h"
+#include "workflow/workflow.h"
 
 #include <Windows.h>
 

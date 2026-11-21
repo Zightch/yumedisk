@@ -8,11 +8,11 @@ project(driver_setup_core)
 add_library(
     driver_setup_core
     STATIC
-    certificate_store.cpp
-    common.cpp
-    device_ops.cpp
-    package.cpp
-    workflow.cpp
+    certificate_store/certificate_store.cpp
+    common/common.cpp
+    device_ops/device_ops.cpp
+    package/package.cpp
+    workflow/workflow.cpp
 )
 
 target_include_directories(

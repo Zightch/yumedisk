@@ -4,8 +4,6 @@ use host_media::MediaDiagnostics;
 use network_core::client::DiskSession;
 use network_core::client::NetworkClientError;
 
-pub use host_media::NetworkCacheDefaults;
-
 /// YDDR sink for the rust-cli host. The shared media crate keeps the data plane;
 /// this type only forwards product observation points to `crate::diagnostics`.
 #[derive(Default)]
@@ -17,9 +15,7 @@ impl MediaDiagnostics for CliMediaDiagnostics {
         session: DiskSession,
         cache: Option<CacheDiagnosticHandle>,
     ) -> Box<dyn Send + Sync> {
-        Box::new(crate::diagnostics::register_network_media_snapshot_providers(
-            session, cache,
-        ))
+        Box::new(crate::diagnostics::register_network_media_snapshot_providers(session, cache))
     }
 
     fn record_cache_failure(

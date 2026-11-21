@@ -474,5 +474,4 @@ impl Drop for NetworkMediaInner {
 }
 
 #[cfg(test)]
-#[path = "media_test.rs"]
 mod tests;

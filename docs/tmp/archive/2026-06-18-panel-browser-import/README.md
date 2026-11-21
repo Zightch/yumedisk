@@ -16,5 +16,3 @@
 - [`docs/projects/tauri-client/README.md`](../../../projects/tauri-client/README.md)
 - [`docs/projects/tauri-client/network.md`](../../../projects/tauri-client/network.md)
 - [`docs/protocols/network/`](../../../protocols/network/)
-
-当前活跃 TODO 见 [`docs/tmp/todo-audit-round2.md`](../../todo-audit-round2.md)。

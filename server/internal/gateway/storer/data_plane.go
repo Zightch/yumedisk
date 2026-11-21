@@ -3,7 +3,7 @@ package storer
 import (
 	"context"
 
-	gatewayclient "yumedisk/server/internal/gateway/client"
+	"yumedisk/server/internal/gateway/routeapi"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
@@ -14,7 +14,7 @@ type dataPlane struct {
 	links *activeLinks
 }
 
-func (r *Registry) DataPlane() gatewayclient.RouteSessionProxy {
+func (r *Registry) DataPlane() routeapi.RouteSessionProxy {
 	return &dataPlane{links: r.links}
 }
 

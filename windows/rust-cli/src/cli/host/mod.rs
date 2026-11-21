@@ -4,9 +4,9 @@ use backend_rust::DebugSnapshot;
 use backend_rust::ManagedDiskSnapshot;
 use network_core::config::NetworkRuntimeConfig;
 
-use crate::NetworkCacheDefaults;
 use crate::cli::local::SharedMemoryRegistry;
 use crate::diagnostics::SnapshotRegistrations;
+use host_media::NetworkCacheDefaults;
 
 mod disk;
 mod media;
@@ -158,5 +158,4 @@ impl CliHost {
 }
 
 #[cfg(test)]
-#[path = "../host_test.rs"]
 mod tests;

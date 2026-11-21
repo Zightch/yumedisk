@@ -1,8 +1,8 @@
 use network_core::config::NetworkRuntimeConfig;
 
-use crate::NetworkCacheDefaults;
 use crate::cli::host::AppResult;
 use crate::cli::host::CliHost;
+use host_media::NetworkCacheDefaults;
 
 pub(super) fn print_cache_config(prefix: &str, defaults: NetworkCacheDefaults) {
     println!(

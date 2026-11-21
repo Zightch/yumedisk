@@ -112,31 +112,3 @@ pub mod test_support {
         connection.is_session_active(session_id)
     }
 }
-
-#[cfg(test)]
-#[allow(unused_imports)]
-mod network {
-    pub use crate::client::{
-        AuthGrant, ConnectionAuthenticator, DiskSession, GatewayConnection, NetworkClientError,
-        SessionCloseNotice, SessionDataChangedNotice, SessionDescriber, SessionMetadata,
-        SessionOpener,
-    };
-    pub(crate) use crate::hello_client::expect_client_hello;
-    pub use crate::protocol::{
-        AuthFinishRequest, AuthFinishResponse, AuthStartRequest, AuthStartResponse,
-        ClientOperationCode, ConnHeartbeatRequest, ConnHeartbeatResponse, FLAG_NOTICE,
-        FLAG_RESPONSE, HEADER_SIZE, IO_COMPRESS_RAW, IO_COMPRESS_SOLID_BYTE, IO_COMPRESS_ZSTD_1,
-        IO_COMPRESS_ZSTD_3, MAX_DATA_PLANE_RAW_BYTES, PROTOCOL_VERSION, ProtocolClientError,
-        ProtocolHeader, ProtocolStatusCode, ReadAtRequest, ReadAtResponse,
-        SESSION_CLOSE_REASON_CLIENT_CONNECTION_REPLACED, SESSION_CLOSE_REASON_GATEWAY_SHUTDOWN,
-        SESSION_CLOSE_REASON_NORMAL_CLOSE, SESSION_CLOSE_REASON_PROTOCOL_ERROR,
-        SESSION_CLOSE_REASON_ROUTE_LOST, SESSION_CLOSE_REASON_UPSTREAM_SESSION_CLOSED,
-        SessionDescribeRequest, SessionDescribeResponse, SessionOpenRequest, SessionOpenResponse,
-        WriteAtRequest, decode_gateway_status, parse_header, parse_request_header,
-    };
-    pub use crate::transport::TransportEndpoint;
-
-    pub(crate) mod transport_client {
-        pub use crate::transport_client::{MAX_FRAME_PAYLOAD_BYTES, read_frame_into, write_frame};
-    }
-}

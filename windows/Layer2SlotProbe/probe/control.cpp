@@ -1,0 +1,232 @@
+#include "probe.h"
+#include <setupapi.h>
+#include <string.h>
+
+HANDLE OpenControlDevice()
+{
+    HDEVINFO infoSet = SetupDiGetClassDevsW(
+        &kControlGuid,
+        nullptr,
+        nullptr,
+        DIGCF_DEVICEINTERFACE | DIGCF_PRESENT);
+    if (infoSet == INVALID_HANDLE_VALUE) {
+        return INVALID_HANDLE_VALUE;
+    }
+
+    HANDLE control = INVALID_HANDLE_VALUE;
+    DWORD lastError = ERROR_NOT_FOUND;
+    for (DWORD index = 0;; ++index) {
+        SP_DEVICE_INTERFACE_DATA interfaceData{};
+        interfaceData.cbSize = sizeof(interfaceData);
+        if (!SetupDiEnumDeviceInterfaces(
+                infoSet,
+                nullptr,
+                &kControlGuid,
+                index,
+                &interfaceData)) {
+            if (GetLastError() != ERROR_NO_MORE_ITEMS) {
+                lastError = GetLastError();
+            }
+            break;
+        }
+
+        DWORD required = 0;
+        SetupDiGetDeviceInterfaceDetailW(
+            infoSet,
+            &interfaceData,
+            nullptr,
+            0,
+            &required,
+            nullptr);
+        if (required == 0) {
+            lastError = GetLastError();
+            continue;
+        }
+
+        std::vector<unsigned char> detailBuffer(required);
+        auto* detail = reinterpret_cast<PSP_DEVICE_INTERFACE_DETAIL_DATA_W>(detailBuffer.data());
+        detail->cbSize = sizeof(*detail);
+        if (!SetupDiGetDeviceInterfaceDetailW(
+                infoSet,
+                &interfaceData,
+                detail,
+                required,
+                nullptr,
+                nullptr)) {
+            lastError = GetLastError();
+            continue;
+        }
+
+        control = CreateFileW(
+            detail->DevicePath,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (control != INVALID_HANDLE_VALUE) {
+            break;
+        }
+
+        lastError = GetLastError();
+    }
+
+    SetupDiDestroyDeviceInfoList(infoSet);
+    if (control == INVALID_HANDLE_VALUE) {
+        SetLastError(lastError);
+    }
+    return control;
+}
+
+// The low event-handle bit keeps a synchronous management command out of the
+// completion port that carries the batch and event completions.
+bool SendManagementCommand(
+    HANDLE control,
+    std::vector<unsigned char>& message,
+    void* outputBuffer,
+    DWORD outputLength,
+    DWORD* transferredOut)
+{
+    HANDLE eventHandle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (eventHandle == nullptr) {
+        return false;
+    }
+
+    OVERLAPPED overlapped{};
+    overlapped.hEvent = reinterpret_cast<HANDLE>(
+        reinterpret_cast<ULONG_PTR>(eventHandle) | static_cast<ULONG_PTR>(1));
+    DWORD transferred = 0;
+    if (outputBuffer == nullptr) {
+        outputBuffer = message.data();
+        outputLength = static_cast<DWORD>(message.size());
+    }
+
+    BOOL ok = DeviceIoControl(
+        control,
+        IOCTL_YUMEDISK_APP_COMMAND,
+        message.data(),
+        static_cast<DWORD>(message.size()),
+        outputBuffer,
+        outputLength,
+        &transferred,
+        &overlapped);
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        ok = GetOverlappedResult(control, &overlapped, &transferred, TRUE);
+    }
+
+    if (transferredOut != nullptr) {
+        *transferredOut = transferred;
+    }
+    CloseHandle(eventHandle);
+    return ok != FALSE;
+}
+
+bool QuerySession(HANDLE control, UINT64* sessionId)
+{
+    /* QueryKmdfInfo takes no request payload but writes YUMEDISK_KMDF_INFO
+       back through the same buffer, so the vector is sized for the response
+       while Header.Size stays at the base message length. */
+    const size_t responseSize = YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_KMDF_INFO);
+    std::vector<unsigned char> message;
+    BuildMessage(
+        message,
+        YumeDiskCommandQueryKmdfInfo,
+        0,
+        0,
+        0,
+        0);
+    message.resize(responseSize, 0);
+    DWORD transferred = 0;
+    if (!SendManagementCommand(control, message, nullptr, 0, &transferred) ||
+        transferred < YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_KMDF_INFO)) {
+        return false;
+    }
+
+    auto* response = reinterpret_cast<PYUMEDISK_MESSAGE>(message.data());
+    if (response->Header.Status < 0 || response->Header.SessionId == 0) {
+        SetLastError(ERROR_BAD_COMMAND);
+        return false;
+    }
+
+    *sessionId = response->Header.SessionId;
+    return true;
+}
+
+bool SendHeartbeat(Runtime* runtime)
+{
+    std::vector<unsigned char> message;
+    BuildMessage(message, YumeDiskCommandHeartbeat, runtime->SessionId, 0, 0);
+    if (!SendManagementCommand(runtime->Control, message)) {
+        return false;
+    }
+    return reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status >= 0;
+}
+
+bool CreateDisk(Runtime* runtime)
+{
+    std::vector<unsigned char> message;
+    BuildMessage(
+        message,
+        YumeDiskCommandCreateDisk,
+        runtime->SessionId,
+        0,
+        kTargetId,
+        sizeof(YUMEDISK_CREATE_DISK));
+    auto* request = reinterpret_cast<PYUMEDISK_CREATE_DISK>(
+        reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);
+    request->TargetId = kTargetId;
+    request->SectorSize = kSectorSize;
+    request->ReadOnly = 0;
+    request->ReadSplitBytes = kMaximumTransfer;
+    request->SectorCount = kBackingSize / kSectorSize;
+    request->DiskSizeBytes = kBackingSize;
+    wcscpy_s(request->FriendlyName, L"Layer2 SlotProbe");
+    if (!SendManagementCommand(runtime->Control, message)) {
+        return false;
+    }
+    return reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status >= 0;
+}
+
+bool RemoveDisk(Runtime* runtime)
+{
+    std::vector<unsigned char> message;
+    BuildMessage(
+        message,
+        YumeDiskCommandRemoveDisk,
+        runtime->SessionId,
+        0,
+        kTargetId,
+        sizeof(YUMEDISK_REMOVE_DISK));
+    auto* request = reinterpret_cast<PYUMEDISK_REMOVE_DISK>(
+        reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);
+    request->TargetId = kTargetId;
+    request->Flags = 0;
+    if (!SendManagementCommand(runtime->Control, message)) {
+        return false;
+    }
+    return reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status >= 0;
+}
+
+bool SendAdoptStagingAck(Runtime* runtime, UINT32 attempt)
+{
+    std::vector<unsigned char> message;
+    BuildMessage(
+        message,
+        YumeDiskCommandAdoptStagingAck,
+        runtime->SessionId,
+        0,
+        kTargetId,
+        sizeof(YUMEDISK_ADOPT_STAGING_ACK));
+    auto* ack = reinterpret_cast<PYUMEDISK_ADOPT_STAGING_ACK>(
+        reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);
+    ack->Status = 0;
+    ack->AdoptedCount = 0;
+    ack->RemainingCount = 0;
+    /* 回显 StopPending 的 attempt：驱动只接受当前等待编号的 ack。 */
+    ack->Reserved = attempt;
+    if (!SendManagementCommand(runtime->Control, message)) {
+        return false;
+    }
+    return reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status >= 0;
+}
