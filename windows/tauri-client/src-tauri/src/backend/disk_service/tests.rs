@@ -13,6 +13,7 @@ use super::CreateFileFormat;
 use super::CreateNewFileDiskRequest;
 use super::RequestedMemoryMediaKind;
 use super::UpdateDiskRequest;
+use super::cache_dirty;
 use super::create::resolve_memory_kind;
 use super::create_file_disk;
 use super::create_new_file_disk;
@@ -96,16 +97,53 @@ fn home_disk_list_snapshot_uses_managed_cache_busy_for_mounted_network_disk() {
     let item = map_home_disk_list_item_snapshot(snapshot, &runtime_by_target);
 
     assert!(item.cache_busy);
+    assert!(item.unflushed_writes);
     assert_eq!(item.target_id, Some(7));
     assert!(item.online);
     assert_eq!(item.lifecycle_text, "running");
     assert!(matches!(item.media, DiskMediaConfig::Network { .. }));
 }
 
-fn write_activity_snapshot(
-    cache_busy: bool,
-    pending_write_fragments: u32,
-) -> ManagedDiskSnapshot {
+#[test]
+fn home_disk_list_snapshot_separates_cache_dirt_from_staged_fragments() {
+    let runtime = DiskRuntime::new_network(
+        "disk-1".to_string(),
+        "network-disk".to_string(),
+        false,
+        "127.0.0.1:9001".to_string(),
+        "A1b2C3d4E5f6G7h8".to_string(),
+        "claim-1".to_string(),
+        4096,
+        false,
+        false,
+        false,
+        0,
+        false,
+    );
+    let mut snapshot = runtime.snapshot();
+    snapshot.status = DiskRuntimeStatus::Mounted { target_id: 7 };
+    let mut runtime_by_target = HashMap::new();
+    runtime_by_target.insert(
+        7,
+        ManagedDiskSnapshot {
+            target_id: 7,
+            disk_size_bytes: 4096,
+            sector_size: 512,
+            read_only: false,
+            cache_busy: false,
+            pending_write_fragments: 3,
+            lifecycle_text: "running".to_string(),
+            online: true,
+        },
+    );
+
+    let item = map_home_disk_list_item_snapshot(snapshot, &runtime_by_target);
+
+    assert!(!item.cache_busy);
+    assert!(item.unflushed_writes);
+}
+
+fn write_activity_snapshot(cache_busy: bool, pending_write_fragments: u32) -> ManagedDiskSnapshot {
     ManagedDiskSnapshot {
         target_id: 7,
         disk_size_bytes: 4096,
@@ -137,6 +175,20 @@ fn write_activity_treats_dirty_cache_as_unflushed() {
     let snapshot = write_activity_snapshot(true, 0);
 
     assert!(has_unflushed_writes(&snapshot));
+}
+
+#[test]
+fn cache_dirty_ignores_staged_fragments() {
+    let snapshot = write_activity_snapshot(false, 3);
+
+    assert!(!cache_dirty(&snapshot));
+}
+
+#[test]
+fn cache_dirty_tracks_the_media_cache() {
+    let snapshot = write_activity_snapshot(true, 0);
+
+    assert!(cache_dirty(&snapshot));
 }
 
 #[test]

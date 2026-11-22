@@ -71,6 +71,7 @@ fn map_home_disk_list_item_dto(
         configured_read_only: snapshot.configured_read_only,
         source_read_only: snapshot.source_read_only,
         cache_busy: snapshot.cache_busy,
+        unflushed_writes: snapshot.unflushed_writes,
         status: match snapshot.status {
             DiskRuntimeStatus::Unmounted => DiskStatusDto::Unmounted,
             DiskRuntimeStatus::Mounted { .. } => DiskStatusDto::Mounted,

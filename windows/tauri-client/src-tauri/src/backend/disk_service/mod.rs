@@ -10,6 +10,7 @@ mod update;
 #[cfg(test)]
 mod tests;
 
+pub use self::activity::cache_dirty;
 pub use self::activity::has_unflushed_writes;
 pub use self::create::create_file_disk;
 pub use self::create::create_memory_disk;

@@ -26,7 +26,9 @@ const summaryText = computed(() => formatDiskSummaryText(props.disk));
 const isMounted = computed(() => props.disk.status === "mounted");
 const isSyncing = computed(() => props.disk.status === "syncing");
 const isInvalid = computed(() => props.disk.status === "invalid");
-const showCacheBusy = computed(() => props.disk.media.kind === "network" && props.disk.cacheBusy);
+const showCacheBusy = computed(
+  () => props.disk.media.kind === "network" && props.disk.cacheBusy,
+);
 const showReconnecting = computed(
   () => props.disk.media.kind === "network" && props.disk.reconnecting,
 );

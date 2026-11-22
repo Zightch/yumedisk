@@ -30,6 +30,7 @@ export interface HomeDiskListItem {
   configuredReadOnly: boolean;
   sourceReadOnly: boolean;
   cacheBusy: boolean;
+  unflushedWrites: boolean;
   status: DiskStatus;
   invalidReason: string | null;
   online: boolean;

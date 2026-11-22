@@ -124,7 +124,7 @@ export function useEjectDiskFlow(options: {
       return;
     }
 
-    if (disk.cacheBusy) {
+    if (disk.unflushedWrites) {
       await confirmCachedEject(disk);
       return;
     }

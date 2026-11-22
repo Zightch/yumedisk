@@ -50,7 +50,8 @@ pub(super) fn map_home_disk_list_item_snapshot(
         auto_mount: runtime.auto_mount,
         configured_read_only: runtime.configured_read_only,
         source_read_only: runtime.source_read_only,
-        cache_busy: runtime_snapshot.map(has_unflushed_writes).unwrap_or(false),
+        cache_busy: runtime_snapshot.map(cache_dirty).unwrap_or(false),
+        unflushed_writes: runtime_snapshot.map(has_unflushed_writes).unwrap_or(false),
         invalid_reason: match &runtime.status {
             DiskRuntimeStatus::Invalid { reason } => Some(reason.clone()),
             DiskRuntimeStatus::Unmounted

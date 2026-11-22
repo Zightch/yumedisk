@@ -12,6 +12,7 @@ pub struct HomeDiskListItemSnapshot {
     pub configured_read_only: bool,
     pub source_read_only: bool,
     pub cache_busy: bool,
+    pub unflushed_writes: bool,
     pub status: DiskRuntimeStatus,
     pub invalid_reason: Option<String>,
     pub online: bool,
