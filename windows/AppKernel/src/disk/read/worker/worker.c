@@ -210,6 +210,10 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
                 continue;
             }
 
+            AkDiskRecordReadQueueDepth(
+                disk,
+                completed_pending_count,
+                disk->ReadBatchSlotCount);
             ack_counts[context_index] = completed_ack_count;
             drained = TRUE;
 

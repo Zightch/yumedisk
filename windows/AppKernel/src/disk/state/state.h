@@ -50,6 +50,11 @@ void AkDiskRecordWriteCompletion(
     AK_DISK* disk,
     UINT64 elapsed_ns);
 
+void AkDiskRecordReadQueueDepth(
+    AK_DISK* disk,
+    UINT32 pending_count,
+    LONG slot_count);
+
 void AkDiskRecordReadSlotPost(
     AK_DISK* disk);
 

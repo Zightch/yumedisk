@@ -96,6 +96,8 @@ impl BackendContext {
             write_submit_count: 0,
             write_completion_ns: 0,
             write_completion_count: 0,
+            read_pending_max: 0,
+            read_batch_slot_max: 0,
             commit_acquire_ns: runtime.commit_timing.acquire_ns.load(Ordering::Relaxed),
             commit_write_ns: runtime.commit_timing.write_ns.load(Ordering::Relaxed),
             commit_finish_ns: runtime.commit_timing.finish_ns.load(Ordering::Relaxed),
@@ -137,6 +139,8 @@ impl BackendContext {
                     snapshot.write_submit_count = disk_stats.write_submit_count;
                     snapshot.write_completion_ns = disk_stats.write_completion_ns;
                     snapshot.write_completion_count = disk_stats.write_completion_count;
+                    snapshot.read_pending_max = disk_stats.read_pending_max;
+                    snapshot.read_batch_slot_max = disk_stats.read_batch_slot_max;
                 }
             }
         }

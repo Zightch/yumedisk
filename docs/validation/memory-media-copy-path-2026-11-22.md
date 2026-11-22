@@ -305,3 +305,31 @@ NTFS 格式化，DiskSpd 参数同上：
 这也说明 locked 路径的优化不能只看一种介质：内存盘的瓶颈是批调度，文件盘的瓶颈
 更多是每笔文件 I/O 和提交往返。后续若要在文件盘上继续，需要分别测文件 I/O 与
 AppKernel 提交的占比，而不是直接套用内存盘的 worker 数。
+
+## 9. offered depth 采样（2026-11-22）
+
+在 `debug_timing` 里增加了 `read_pending_max` 和 `read_batch_slot_max`，前者记录
+AppKernel 每次读批完成时驱动回报的 `PendingReadCount` 最大值，后者记录读批槽数历史最大值。
+
+4K Q32 读、`protomem` 640 MiB：
+
+| 读 worker | IOPS | `read_batch_slots` | `read_pending_max` | `read_batch_slot_max` |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 5589 | 1 | 0 | 8 |
+| 1 | 11276 | 1 | 0 | 8 |
+
+`read_pending_max=0` 说明 AppKernel 在每次完成时都没有看到驱动侧还有排队读。批槽数曾经
+到过 8，但自适应收缩到 1 后没有回升；回升条件依赖的 `PendingReadCount` 始终是 0，
+所以不是 AppKernel 的收缩逻辑单独造成的。
+
+这把问题推到 SCSI/Storport 的 offered depth：要么 `StorPortSetDeviceQueueDepth` 没有真正
+把设备队列深度设到 64，要么 miniport 在 AppKernel 完成一个读批之前只拿到一笔读。直接
+dense 路径不受影响，是因为它在 `HwStartIo` 里同步完成 SRB，不依赖 AppKernel 的批往返。
+
+下一步应该直接查这条：
+
+1. 记录 `StorPortSetDeviceQueueDepth` 的返回值和调用时机，确认返回 TRUE；
+2. 在 `DiskQueueReadSrb`/`DiskDrainReadSlots` 里统计进入 miniport 的读请求数和
+   `PendingReadCount`，确认 Storport 是否真的把 Q32 交给了 miniport；
+3. 如果深度没有生效，优先修 SCSI 队列深度，而不是继续调 AppKernel 的 worker/批；
+4. 如果深度已生效但 miniport 仍只看到一笔读，再考虑读完成共享环或协议侧批量。

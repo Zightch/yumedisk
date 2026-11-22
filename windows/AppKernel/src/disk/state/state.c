@@ -149,6 +149,21 @@ void AkDiskRecordWriteCompletion(
     ReleaseSRWLockExclusive(&disk->Lock);
 }
 
+void AkDiskRecordReadQueueDepth(
+    AK_DISK* disk,
+    UINT32 pending_count,
+    LONG slot_count)
+{
+    AcquireSRWLockExclusive(&disk->Lock);
+    if (pending_count > disk->Stats.ReadPendingMax) {
+        disk->Stats.ReadPendingMax = pending_count;
+    }
+    if (slot_count > 0 && (UINT32)slot_count > disk->Stats.ReadBatchSlotMax) {
+        disk->Stats.ReadBatchSlotMax = (UINT32)slot_count;
+    }
+    ReleaseSRWLockExclusive(&disk->Lock);
+}
+
 void AkDiskRecordReadSlotPost(
     AK_DISK* disk)
 {

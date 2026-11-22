@@ -149,6 +149,8 @@ pub struct ManagedDiskSnapshot {
     pub write_submit_count: u64,
     pub write_completion_ns: u64,
     pub write_completion_count: u64,
+    pub read_pending_max: u32,
+    pub read_batch_slot_max: u32,
     pub commit_acquire_ns: u64,
     pub commit_write_ns: u64,
     pub commit_finish_ns: u64,

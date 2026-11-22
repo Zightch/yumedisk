@@ -274,6 +274,8 @@ typedef struct AK_DISK_STATS {
     UINT64 WriteSubmitCount;
     UINT64 WriteCompletionNs;
     UINT64 WriteCompletionCount;
+    UINT32 ReadPendingMax;
+    UINT32 ReadBatchSlotMax;
 } AK_DISK_STATS;
 
 AK_API AK_STATUS AK_CALL AkOpen(
