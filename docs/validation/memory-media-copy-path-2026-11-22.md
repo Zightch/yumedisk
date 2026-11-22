@@ -326,6 +326,10 @@ AppKernel 每次读批完成时驱动回报的 `PendingReadCount` 最大值，�
 “全部未结算读”。`read_pending_max` 只升到 1，4K Q32 读约 4869 IOPS，仍低于基线，
 说明问题不是回报口径，而是 **miniport 在每个完成点只有约 1 笔读在途**。实验驱动已回退。
 
+另外把 `ConfigInfo->MaxIOsPerLun` 设为 64、`MaxNumberOfIO` 设为 256 重新构建 SCSI
+驱动：4K Q32 读仍是 9159 IOPS，`read_pending_max` 仍为 0。实验驱动已回退。说明这两项
+`PORT_CONFIGURATION_INFORMATION` 字段没有改变实际 offered depth，或上限在别处生效。
+
 这把问题推到 SCSI/Storport 的 offered depth：要么 `StorPortSetDeviceQueueDepth` 没有真正
 把设备队列深度设到 64，要么 miniport 在 AppKernel 完成一个读批之前只拿到一笔读。直接
 dense 路径不受影响，是因为它在 `HwStartIo` 里同步完成 SRB，不依赖 AppKernel 的批往返。
