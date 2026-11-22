@@ -322,6 +322,10 @@ AppKernel 每次读批完成时驱动回报的 `PendingReadCount` 最大值，�
 到过 8，但自适应收缩到 1 后没有回升；回升条件依赖的 `PendingReadCount` 始终是 0，
 所以不是 AppKernel 的收缩逻辑单独造成的。
 
+又做了一次临时驱动实验：把 SCSI 回报的 `PendingReadCount` 从“尚未发出去的读”改成
+“全部未结算读”。`read_pending_max` 只升到 1，4K Q32 读约 4869 IOPS，仍低于基线，
+说明问题不是回报口径，而是 **miniport 在每个完成点只有约 1 笔读在途**。实验驱动已回退。
+
 这把问题推到 SCSI/Storport 的 offered depth：要么 `StorPortSetDeviceQueueDepth` 没有真正
 把设备队列深度设到 64，要么 miniport 在 AppKernel 完成一个读批之前只拿到一笔读。直接
 dense 路径不受影响，是因为它在 `HwStartIo` 里同步完成 SRB，不依赖 AppKernel 的批往返。
