@@ -15,6 +15,7 @@ use super::parse::parse_auth_args;
 use super::parse::parse_cache_config_args;
 use super::parse::parse_create_file_disk_args;
 use super::parse::parse_create_memory_disk_args;
+use super::parse::parse_create_protogenetic_memory_disk_args;
 use super::parse::parse_debug_read_args;
 use super::parse::parse_debug_write_args;
 use super::parse::parse_diagnostic_command;
@@ -127,6 +128,33 @@ fn parse_create_memory_disk_args_accepts_smid() {
     assert!(!parsed.read_only);
     assert_eq!(parsed.read_split_bytes, 0);
     assert_eq!(parsed.target_id, None);
+}
+
+#[test]
+fn parse_create_protogenetic_memory_disk_args_accepts_size_and_options() {
+    let parsed = parse_create_protogenetic_memory_disk_args(&[
+        "size=64",
+        "ro=true",
+        "read_split=65536",
+        "target=5",
+    ])
+    .expect("parse should succeed");
+    match parsed.source {
+        CreateLocalDiskSource::ProtogeneticMemorySizeMib(size_mib) => {
+            assert_eq!(size_mib, 64);
+        }
+        other => panic!("unexpected source: {:?}", other),
+    }
+    assert!(parsed.read_only);
+    assert_eq!(parsed.read_split_bytes, 65536);
+    assert_eq!(parsed.target_id, Some(5));
+}
+
+#[test]
+fn parse_create_protogenetic_memory_disk_args_rejects_other_sources() {
+    let error = parse_create_protogenetic_memory_disk_args(&["smid=7"])
+        .expect_err("smid is not a protomem source");
+    assert!(error.contains("protomem requires size=<mib>"));
 }
 
 #[test]

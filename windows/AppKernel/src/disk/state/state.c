@@ -86,6 +86,69 @@ UINT64 AkDiskTimerTicksPerSecond(VOID)
     return ticks_per_second != 0ull ? ticks_per_second : 1ull;
 }
 
+UINT64 AkDiskTimerDeltaNs(
+    UINT64 start_ticks)
+{
+    const UINT64 end_ticks = AkDiskTimerTicks();
+    const UINT64 frequency = AkDiskTimerTicksPerSecond();
+
+    if (end_ticks <= start_ticks) {
+        return 0ull;
+    }
+
+    return ((end_ticks - start_ticks) * 1000000000ull) / frequency;
+}
+
+void AkDiskRecordReadCopy(
+    AK_DISK* disk,
+    UINT64 elapsed_ns)
+{
+    AcquireSRWLockExclusive(&disk->Lock);
+    disk->Stats.ReadCopyNs += elapsed_ns;
+    disk->Stats.ReadCopyCount += 1ull;
+    ReleaseSRWLockExclusive(&disk->Lock);
+}
+
+void AkDiskRecordReadCompletion(
+    AK_DISK* disk,
+    UINT64 elapsed_ns)
+{
+    AcquireSRWLockExclusive(&disk->Lock);
+    disk->Stats.ReadCompletionNs += elapsed_ns;
+    disk->Stats.ReadCompletionCount += 1ull;
+    ReleaseSRWLockExclusive(&disk->Lock);
+}
+
+void AkDiskRecordReadSubmit(
+    AK_DISK* disk,
+    UINT64 elapsed_ns)
+{
+    AcquireSRWLockExclusive(&disk->Lock);
+    disk->Stats.ReadSubmitNs += elapsed_ns;
+    disk->Stats.ReadSubmitCount += 1ull;
+    ReleaseSRWLockExclusive(&disk->Lock);
+}
+
+void AkDiskRecordWriteSubmit(
+    AK_DISK* disk,
+    UINT64 elapsed_ns)
+{
+    AcquireSRWLockExclusive(&disk->Lock);
+    disk->Stats.WriteSubmitNs += elapsed_ns;
+    disk->Stats.WriteSubmitCount += 1ull;
+    ReleaseSRWLockExclusive(&disk->Lock);
+}
+
+void AkDiskRecordWriteCompletion(
+    AK_DISK* disk,
+    UINT64 elapsed_ns)
+{
+    AcquireSRWLockExclusive(&disk->Lock);
+    disk->Stats.WriteCompletionNs += elapsed_ns;
+    disk->Stats.WriteCompletionCount += 1ull;
+    ReleaseSRWLockExclusive(&disk->Lock);
+}
+
 void AkDiskRecordReadSlotPost(
     AK_DISK* disk)
 {

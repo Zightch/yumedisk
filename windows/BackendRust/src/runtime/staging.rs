@@ -94,6 +94,12 @@ pub(super) fn commit_disk_runtime_staging(
     runtime: &Arc<RwLock<DiskRuntime>>,
     event_id: u64,
 ) -> bool {
+    let timing = runtime
+        .read()
+        .expect("disk runtime poisoned")
+        .commit_timing
+        .clone();
+    let acquire_start = Instant::now();
     /* 借出去的媒体地址在提交者线程上被驱动直接拷贝，那段拷贝不在读锁内。
     所以提交要么等租约归零，要么放弃这次提交（拒绝写比让读看到撕裂的数据好）。
     这里用 try_write 而不是 write：还租约的一方也要拿读锁，若本线程占着写锁
@@ -136,6 +142,8 @@ pub(super) fn commit_disk_runtime_staging(
             thread::sleep(Duration::from_micros(50));
         }
     };
+    let acquire_ns = acquire_start.elapsed().as_nanos() as u64;
+    let write_start = Instant::now();
     let mut commit_ok = true;
     if let Some(record) = record.as_ref() {
         for fragment in record.fragments.values() {
@@ -159,6 +167,8 @@ pub(super) fn commit_disk_runtime_staging(
         }
     }
 
+    let write_ns = write_start.elapsed().as_nanos() as u64;
+    let finish_start = Instant::now();
     {
         let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
         runtime_guard.media.instance = Some(media);
@@ -173,6 +183,12 @@ pub(super) fn commit_disk_runtime_staging(
             _ => {}
         }
     }
+    timing.acquire_ns.fetch_add(acquire_ns, Ordering::Relaxed);
+    timing.write_ns.fetch_add(write_ns, Ordering::Relaxed);
+    timing
+        .finish_ns
+        .fetch_add(finish_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    timing.count.fetch_add(1, Ordering::Relaxed);
     commit_ok
 }
 

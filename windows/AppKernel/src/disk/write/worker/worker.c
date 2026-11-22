@@ -50,6 +50,7 @@ DWORD WINAPI AkDiskWriteWorkerThreadProc(
        就没有写可收，按 10 ms 轮着醒来只会让它们不停去冲刷。一旦收回了槽就
        立即复位，活跃 worker 的等待窗口始终是最短的那个。 */
     DWORD wait_ms;
+    UINT64 timing_start;
 
     worker = (AK_DISK_WORKER_CONTEXT*)context;
     if ((worker == NULL) || (worker->Disk == NULL) || (worker->SlotCount == 0u)) {
@@ -140,12 +141,14 @@ DWORD WINAPI AkDiskWriteWorkerThreadProc(
                     slot_count = 1u;
                 }
 
+                timing_start = AkDiskTimerTicks();
                 status = AkDiskPostWriteBatchAsync(
                     disk,
                     control_file,
                     session_id,
                     batch_context,
                     slot_count);
+                AkDiskRecordWriteSubmit(disk, AkDiskTimerDeltaNs(timing_start));
                 if (status != AK_STATUS_SUCCESS) {
                     AkDiskRecordCommandFailure(disk, status);
                     AkDiskSetBroken(disk, status);
@@ -185,12 +188,14 @@ DWORD WINAPI AkDiskWriteWorkerThreadProc(
                 posted_count = batch_context->PostedSlotCount;
                 filled_count = 0u;
                 pending_count = 0u;
+                timing_start = AkDiskTimerTicks();
                 status = AkDiskHandleWriteBatchCompletion(
                     disk,
                     control_file,
                     batch_context,
                     &filled_count,
                     &pending_count);
+                AkDiskRecordWriteCompletion(disk, AkDiskTimerDeltaNs(timing_start));
                 if (status != AK_STATUS_SUCCESS) {
                     AkDiskRecordCommandFailure(disk, status);
                     AkDiskSetBroken(disk, status);

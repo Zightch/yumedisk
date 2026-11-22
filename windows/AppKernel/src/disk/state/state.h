@@ -27,6 +27,29 @@ UINT64 AkDiskTimerTicks(VOID);
 
 UINT64 AkDiskTimerTicksPerSecond(VOID);
 
+UINT64 AkDiskTimerDeltaNs(
+    UINT64 start_ticks);
+
+void AkDiskRecordReadCopy(
+    AK_DISK* disk,
+    UINT64 elapsed_ns);
+
+void AkDiskRecordReadCompletion(
+    AK_DISK* disk,
+    UINT64 elapsed_ns);
+
+void AkDiskRecordReadSubmit(
+    AK_DISK* disk,
+    UINT64 elapsed_ns);
+
+void AkDiskRecordWriteSubmit(
+    AK_DISK* disk,
+    UINT64 elapsed_ns);
+
+void AkDiskRecordWriteCompletion(
+    AK_DISK* disk,
+    UINT64 elapsed_ns);
+
 void AkDiskRecordReadSlotPost(
     AK_DISK* disk);
 

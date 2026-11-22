@@ -13,6 +13,7 @@ const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [te
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str = "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnect=<true|false>]";
 const CREATE_MEMORY_TARGET_USAGE: &str = "mem requires size=<mib>|smid=<id> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
+const CREATE_PROTOGENETIC_MEMORY_TARGET_USAGE: &str = "protomem requires size=<mib> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
 const CREATE_FILE_TARGET_USAGE: &str = "file requires <path> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
 const DENSE_MEMORY_WARNING_MIB: u64 = 1024;
 const DENSE_MEMORY_WARNING: &str = "warning: dense memory disk larger than 1024 MiB may consume all system memory, degrade performance, or fail to create";
@@ -357,6 +358,31 @@ pub(super) fn parse_create_memory_disk_args(args: &[&str]) -> AppResult<CreateLo
         _ => return Err(CREATE_MEMORY_TARGET_USAGE.to_string()),
     };
     let options = parse_create_disk_options(&args[1..], CREATE_MEMORY_TARGET_USAGE)?;
+
+    Ok(CreateLocalDiskRequest {
+        source,
+        read_only: options.read_only,
+        read_split_bytes: options.read_split_bytes,
+        queue_depth: options.queue_depth,
+        read_worker_count: options.read_worker_count,
+        target_id: options.target_id,
+    })
+}
+
+pub(super) fn parse_create_protogenetic_memory_disk_args(
+    args: &[&str],
+) -> AppResult<CreateLocalDiskRequest> {
+    let Some(first) = args.first().copied() else {
+        return Err(CREATE_PROTOGENETIC_MEMORY_TARGET_USAGE.to_string());
+    };
+
+    let (key, value) = split_key_value(first)?;
+    if key != "size" {
+        return Err(CREATE_PROTOGENETIC_MEMORY_TARGET_USAGE.to_string());
+    }
+    let source =
+        CreateLocalDiskSource::ProtogeneticMemorySizeMib(parse_u64_value(Some(value), "size mib")?);
+    let options = parse_create_disk_options(&args[1..], CREATE_PROTOGENETIC_MEMORY_TARGET_USAGE)?;
 
     Ok(CreateLocalDiskRequest {
         source,

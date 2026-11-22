@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -26,6 +26,14 @@ pub(super) struct DiskMediaState {
     pub(super) instance: Option<Box<dyn Media>>,
 }
 
+#[derive(Default)]
+pub(super) struct CommitTiming {
+    pub(super) acquire_ns: AtomicU64,
+    pub(super) write_ns: AtomicU64,
+    pub(super) finish_ns: AtomicU64,
+    pub(super) count: AtomicU64,
+}
+
 pub(super) struct DiskRuntime {
     pub(super) inner: Arc<Inner>,
     pub(super) metadata: types::DiskMetadata,
@@ -48,6 +56,7 @@ pub(super) struct DiskRuntime {
     /// into it, so the runtime lock is not held during that copy. Readers wait
     /// on this instead of on the runtime write lock.
     pub(super) media_copy_active: AtomicBool,
+    pub(super) commit_timing: Arc<CommitTiming>,
     /// Write-slot buffers the miniport is not holding. Slots come in a few
     /// sizes (small slots save the per-post mapping cost on small writes), so
     /// the pool keeps each buffer's own length and matches on it.
@@ -85,6 +94,7 @@ impl DiskRuntime {
             media_readers: AtomicUsize::new(0),
             direct_writes: AtomicUsize::new(0),
             media_copy_active: AtomicBool::new(false),
+            commit_timing: Arc::new(CommitTiming::default()),
             slot_buffers: Mutex::new(Vec::new()),
             backlog: Arc::new(StagingBacklog {
                 pending: Mutex::new(0),
