@@ -196,7 +196,7 @@ cmake -S mkfs -B build/mkfs && cmake --build build/mkfs
 
 ## 反馈
 
-问题与建议提交到仓库的 issue 区：<https://sxjc1.staticplant.top:7443/Zightch/yumedisk/issues>
+问题与建议提交到仓库的 issue 区：<https://github.com/Zightch/yumedisk/issues>
 
 ## 界面预览
 
