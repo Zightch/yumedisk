@@ -341,3 +341,31 @@ dense 路径不受影响，是因为它在 `HwStartIo` 里同步完成 SRB，不
    `PendingReadCount`，确认 Storport 是否真的把 Q32 交给了 miniport；
 3. 如果深度没有生效，优先修 SCSI 队列深度，而不是继续调 AppKernel 的 worker/批；
 4. 如果深度已生效但 miniport 仍只看到一笔读，再考虑读完成共享环或协议侧批量。
+
+### 根因：`INQUIRY.RemovableMedia`
+
+最后做了一次决定性实验：只把 `INQUIRY` 的 `RemovableMedia` 从 TRUE 改成 FALSE，其他代码
+不变。4K Q32 读从 9607 升到 **80404 IOPS（314 MB/s）**，4K Q32 写从 7712 升到
+**67887 IOPS（265 MB/s）**，约 8–9 倍。
+
+同一组实验里：
+
+- 在每次读 SRB 进入时重复调用 `StorPortSetDeviceQueueDepth`：4K Q32 读 9130 IOPS，无改善；
+- `ConfigInfo->MaxIOsPerLun=64`、`MaxNumberOfIO=256`：9159 IOPS，无改善。
+
+所以队列深度 API 和 adapter 字段都不是根因。**classpnp 对 `RemovableMedia=TRUE` 的磁盘
+把 I/O 串行化了**；这是可移动介质语义的一部分，不是可以通过 StorPort 参数覆盖的队列深度。
+
+这带来一个明确的产品取舍：
+
+| 方案 | 4K Q32 读 | 4K Q32 写 | Windows 可移动/安全删除语义 |
+| --- | ---: | ---: | --- |
+| `RemovableMedia=TRUE`（当前基线） | 9607 | 7712 | 保留：DriveType=2、任务栏安全删除、Explorer 弹出 |
+| `RemovableMedia=FALSE` | 80404 | 67887 | 丢失：DriveType=3，`DEVPKEY_Device_Capabilities=0x100`，不再显示为可移动磁盘 |
+
+固定介质方案还需要重新评估 2026-11-18/19 做的系统安全删除链路：`INQUIRY.RemovableMedia`
+正是让 classpnp 把系统弹出翻译成 `START STOP UNIT(LoEj=1)` 的前提。如果改成固定介质，
+应用侧“拔出”仍然是冷拔，但 Explorer/任务栏的系统弹出和安全删除入口会消失或改变语义。
+
+本轮没有把这个方案留在生产代码里：实验驱动已回退，VM 上恢复为 `RemovableMedia=TRUE`
+的基线。是否接受“固定介质 + 应用侧冷拔”换取 8–9 倍性能，需要作为产品决策单独确认。
