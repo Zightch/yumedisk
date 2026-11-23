@@ -548,3 +548,48 @@ I/O 的端到端延迟还能压掉多少”。
 
 > 如果以后把 `RemovableMedia` 改成 `FALSE` 以换取固定介质并发，必须同时把
 > `read_worker_count` 调回多值（例如 4），否则单读 worker 会成为新的瓶颈。
+
+## 14. 共享完成环方向（2026-11-23 起）
+
+读 worker 降到 1 已经拿到约 1.5 倍，但每笔 4K 读仍要付一次约 85 µs 的
+`READ_BATCH` 提交往返。下一阶段试做共享完成环，目标是把“每笔一次提交”改成
+“一批一次提交 + 每笔一次轻量 ack”，不改 `RemovableMedia`、不改 `Media` trait。
+
+原型先走最小闭环：
+
+1. `READ_BATCH` 不再在填满时立刻完成，而是把已写事件数 `Produced` 暴露在
+   `READ_BATCH_RESULT` 里；AppKernel 在请求仍 pending 时轮询该计数，逐笔
+   `read_locked` 到输出缓冲，并把 ack 写回。
+2. ack 复用现有 `READ_BATCH` 命令的 `SlotCount=0` 形态（`TxId` 携带被 ack 的
+   batch id），不再新增控制命令；miniport 结算 ack 后，等本批全部 ack 完再完成
+   原请求并释放批。
+3. 批大小先保持 8 槽，AppKernel 每轮把当前 `Produced` 的事件处理完，再发一条
+   ack-only `READ_BATCH`；这样低负载时同一批可以长期复用，高负载时每 8 笔才
+   发生一次提交/完成往返。
+4. 如果原型能把 4K Q32 从约 15k 提升到 25k 以上且 1M 读不回退，再把 AppKernel
+   的轮询/ack 合并和批大小调到最终形态；否则记录失败点并回退。
+
+这一节之后的内容是探索记录，最终是否保留以代码和实测为准。
+
+### 14.1 原型结果（未保留）
+
+原型实现了：
+
+- 读批填满后不立即完成，`READ_BATCH_RESULT` 暴露 `Produced` / `Acked`；AppKernel
+  在请求 pending 时轮询 `Produced`，逐笔 `read_locked` 到输出缓冲。
+- ack 复用一个 `SlotCount=0` 的 READ_BATCH（`TxId` 为被 ack 的批 id），
+  驱动按 `PayloadOffset` 从原批输出缓冲拷回 SRB。
+- 读 worker 在无事件时先 `SwitchToThread`，空转 1 万次后退到 `Sleep(1)`，
+  避免空闲时跑满一个核。
+
+实测在 640 MiB 文件盘上能连续处理读事件，4K Q32 读约 8k–10k IOPS，
+相比 1 读 worker 基线的 4.4k–5.7k 有约 1.5–1.8 倍提升；1M 读与写路径同量级。
+但原型在 **格式化/写路径** 上没有稳定收口：轮询读完成时写 commit 的
+`runtime` 写锁会被持续读饿住，`Format-Volume`/`diskpart` 会卡住；补了
+“commit 等待时读者让路”的优先级位后仍未能把格式化跑完。加上空闲轮询、请求
+生命周期和错误路径都还需要重做，这一版不满足生产代码标准。
+
+因此本轮**回退共享环原型**，locked 分支只保留已经稳定验证的
+`DEFAULT_READ_WORKER_COUNT = 1`。共享环的结论是：方向可行，但必须先把
+读写锁调度、空闲通知和批生命周期做成独立设计，不能在当前 batch/IOCTL
+结构上直接打补丁。后续如果继续，应单独立项，而不是混在 1.5 倍收口里。
