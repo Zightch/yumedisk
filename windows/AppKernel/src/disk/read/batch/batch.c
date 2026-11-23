@@ -344,7 +344,6 @@ AK_STATUS AkDiskHandleReadBatchCompletion(
     UINT32 max_length;
     UINT32 index;
     BYTE* payload_base;
-    UINT64 copy_start;
 
     *out_ack_count = 0u;
     *out_event_count = 0u;
@@ -483,14 +482,12 @@ AK_STATUS AkDiskHandleReadBatchCompletion(
         }
 
         data_length = 0u;
-        copy_start = AkDiskTimerTicks();
         event_status = AkDiskCopyReadData(
             disk,
             &events[index],
             payload_base + ((size_t)index * batch_context->PayloadStride),
             batch_context->PayloadStride,
             &data_length);
-        AkDiskRecordReadCopy(disk, AkDiskTimerDeltaNs(copy_start));
         ack_record->IoStatus = (LONG)event_status;
         ack_record->DataLength = (event_status == AK_STATUS_SUCCESS) ? data_length : 0u;
     }

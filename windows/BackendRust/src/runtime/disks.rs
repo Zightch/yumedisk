@@ -1,5 +1,4 @@
 use std::ffi::c_void;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
 use crate::appkernel;
@@ -85,23 +84,6 @@ impl BackendContext {
                 .as_ref()
                 .is_some_and(|media| media.cache_busy()),
             pending_write_fragments: u32::try_from(pending_write_fragments).unwrap_or(u32::MAX),
-            read_copy_ns: 0,
-            read_copy_count: 0,
-            read_completion_ns: 0,
-            read_completion_count: 0,
-            read_submit_ns: 0,
-            read_submit_count: 0,
-            read_batch_slot_count: 0,
-            write_submit_ns: 0,
-            write_submit_count: 0,
-            write_completion_ns: 0,
-            write_completion_count: 0,
-            read_pending_max: 0,
-            read_batch_slot_max: 0,
-            commit_acquire_ns: runtime.commit_timing.acquire_ns.load(Ordering::Relaxed),
-            commit_write_ns: runtime.commit_timing.write_ns.load(Ordering::Relaxed),
-            commit_finish_ns: runtime.commit_timing.finish_ns.load(Ordering::Relaxed),
-            commit_count: runtime.commit_timing.count.load(Ordering::Relaxed),
             lifecycle_text: String::from("unknown"),
             online: false,
         };
@@ -119,29 +101,6 @@ impl BackendContext {
                 snapshot.online =
                     matches!(disk_state.lifecycle, appkernel::AkLifecycleState::Running);
                 snapshot.lifecycle_text = lifecycle_to_text(disk_state.lifecycle).to_string();
-                let mut disk_stats = appkernel::AkDiskStats::default();
-                // SAFETY: same valid AppKernel handle used for the state query.
-                if unsafe {
-                    appkernel::AkQueryDiskStats(
-                        runtime.lifecycle.handle as *mut appkernel::AkDisk,
-                        &mut disk_stats,
-                    )
-                } == appkernel::AK_STATUS_SUCCESS
-                {
-                    snapshot.read_copy_ns = disk_stats.read_copy_ns;
-                    snapshot.read_copy_count = disk_stats.read_copy_count;
-                    snapshot.read_completion_ns = disk_stats.read_completion_ns;
-                    snapshot.read_completion_count = disk_stats.read_completion_count;
-                    snapshot.read_submit_ns = disk_stats.read_submit_ns;
-                    snapshot.read_submit_count = disk_stats.read_submit_count;
-                    snapshot.read_batch_slot_count = disk_stats.read_batch_slot_count;
-                    snapshot.write_submit_ns = disk_stats.write_submit_ns;
-                    snapshot.write_submit_count = disk_stats.write_submit_count;
-                    snapshot.write_completion_ns = disk_stats.write_completion_ns;
-                    snapshot.write_completion_count = disk_stats.write_completion_count;
-                    snapshot.read_pending_max = disk_stats.read_pending_max;
-                    snapshot.read_batch_slot_max = disk_stats.read_batch_slot_max;
-                }
             }
         }
 
@@ -579,7 +538,13 @@ where
         return StopSettleOutcome::Rejected;
     };
 
-    if report(target_id, 0, outcome.accepted, outcome.remaining, attempt) {
+    if report(
+        target_id,
+        0,
+        outcome.accepted,
+        outcome.remaining,
+        attempt,
+    ) {
         StopSettleOutcome::Adopted {
             accepted: outcome.accepted,
             remaining: outcome.remaining,
@@ -626,14 +591,10 @@ impl BackendContext {
         loop {
             match runtime.try_write() {
                 Ok(mut guard) => {
-                    if guard
-                        .media_readers
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        == 0
-                    {
+                    if guard.media_readers.load(std::sync::atomic::Ordering::Acquire) == 0 {
                         /* 提交线程写媒体时会把实例暂时取走（media_copy_active）。
-                        这时不能假装“接管成功”：等它回来再接管，等不到就按
-                        失败处理（驱动会让弹出失败、设备保留）。 */
+                           这时不能假装“接管成功”：等它回来再接管，等不到就按
+                           失败处理（驱动会让弹出失败、设备保留）。 */
                         let Some(media) = guard.media.instance.take() else {
                             drop(guard);
                             if std::time::Instant::now() >= deadline {
@@ -647,10 +608,8 @@ impl BackendContext {
                             .store(true, std::sync::atomic::Ordering::Release);
 
                         let records = guard.staging.take_all_locked();
-                        let moved_fragments: usize = records
-                            .iter()
-                            .map(|(_, record)| record.fragments.len())
-                            .sum();
+                        let moved_fragments: usize =
+                            records.iter().map(|(_, record)| record.fragments.len()).sum();
                         let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
                         for (_, record) in records.iter() {
                             for fragment in record.fragments.values() {

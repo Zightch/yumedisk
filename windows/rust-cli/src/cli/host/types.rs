@@ -17,7 +17,6 @@ pub struct CreateLocalDiskRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateLocalDiskSource {
     SizeMib(u64),
-    ProtogeneticMemorySizeMib(u64),
     SharedMemoryId(u64),
     FilePath(String),
 }

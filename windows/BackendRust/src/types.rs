@@ -6,14 +6,14 @@ pub const DEFAULT_QUEUE_DEPTH: u32 = 96;
 pub const DEFAULT_WRITE_SLOT_BYTES: u32 = 1024 * 1024;
 pub const DEFAULT_READ_SPLIT_BYTES: u32 = 0;
 /* 读 worker 数决定低并发时有多少个线程能同时挂批。最后一轮完整 CDM 曲线（4K）：
-4 worker -> Q1 6.55 / Q32 95.16 MiB/s，8 worker -> Q1 9.41 / Q32 65.21。
-取 4：这台设备的读并发上限只有 ~16，Q32 是主战场，Q1 的差距远小于 Q32 的
-损失。每批槽数由 AppKernel 的起步值 + AIMD 自己定，不再靠 worker 数凑满批。 */
+   4 worker -> Q1 6.55 / Q32 95.16 MiB/s，8 worker -> Q1 9.41 / Q32 65.21。
+   取 4：这台设备的读并发上限只有 ~16，Q32 是主战场，Q1 的差距远小于 Q32 的
+   损失。每批槽数由 AppKernel 的起步值 + AIMD 自己定，不再靠 worker 数凑满批。 */
 pub const DEFAULT_READ_WORKER_COUNT: u16 = 4;
 /* 写批的每一轮往返有约 250 us 的固定成本，吞吐 ≈ 并发批数 × 槽数 / 往返。
-实测 4 个 worker（Q32 下 4 × 8 槽）明显优于 8 个（4 × 8 为 61.9k，
-8 × 4 为 51.8k）：批数一多，staging 锁、ack 线程和驱动完成路径的争用
-会把每批往返从 520 us 拉到 650 us，涨出来的并发被抵消。 */
+   实测 4 个 worker（Q32 下 4 × 8 槽）明显优于 8 个（4 × 8 为 61.9k，
+   8 × 4 为 51.8k）：批数一多，staging 锁、ack 线程和驱动完成路径的争用
+   会把每批往返从 520 us 拉到 650 us，涨出来的并发被抵消。 */
 pub const DEFAULT_WRITE_WORKER_COUNT: u16 = 4;
 pub const DEFAULT_FRIENDLY_NAME: &str = "Zightch YumeDisk";
 pub const DEFAULT_ACK_BATCH_MAX_RANGES: u32 = DEFAULT_QUEUE_DEPTH;
@@ -138,23 +138,6 @@ pub struct ManagedDiskSnapshot {
     /// Write fragments staged in the backend that the commit thread has not
     /// copied into the media yet. Ejecting with a non-zero count drops them.
     pub pending_write_fragments: u32,
-    pub read_copy_ns: u64,
-    pub read_copy_count: u64,
-    pub read_completion_ns: u64,
-    pub read_completion_count: u64,
-    pub read_submit_ns: u64,
-    pub read_submit_count: u64,
-    pub read_batch_slot_count: u32,
-    pub write_submit_ns: u64,
-    pub write_submit_count: u64,
-    pub write_completion_ns: u64,
-    pub write_completion_count: u64,
-    pub read_pending_max: u32,
-    pub read_batch_slot_max: u32,
-    pub commit_acquire_ns: u64,
-    pub commit_write_ns: u64,
-    pub commit_finish_ns: u64,
-    pub commit_count: u64,
     pub lifecycle_text: String,
     pub online: bool,
 }

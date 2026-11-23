@@ -163,7 +163,8 @@ pub type AkReadSourceFn = unsafe extern "C" fn(
     out_data_length: *mut u32,
 ) -> AkStatus;
 
-pub type AkReleaseReadSourcesFn = unsafe extern "C" fn(disk_ctx: *mut c_void, lease_count: u32);
+pub type AkReleaseReadSourcesFn =
+    unsafe extern "C" fn(disk_ctx: *mut c_void, lease_count: u32);
 
 /// Write-side mirror of `AkReadSourceFn`: hands back the media address this
 /// fragment belongs at so the miniport can copy the payload straight into it
@@ -175,7 +176,8 @@ pub type AkWriteTargetFn = unsafe extern "C" fn(
     out_target: *mut *mut c_void,
 ) -> AkStatus;
 
-pub type AkReleaseWriteTargetsFn = unsafe extern "C" fn(disk_ctx: *mut c_void, target_count: u32);
+pub type AkReleaseWriteTargetsFn =
+    unsafe extern "C" fn(disk_ctx: *mut c_void, target_count: u32);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -249,34 +251,6 @@ pub struct AkDiskState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct AkDiskStats {
-    pub read_slot_posts: u64,
-    pub read_slot_completions: u64,
-    pub read_ack_commands: u64,
-    pub write_slot_posts: u64,
-    pub write_slot_completions: u64,
-    pub write_ack_flushes: u64,
-    pub write_ack_ranges: u64,
-    pub write_ack_range_failures: u64,
-    pub final_write_committed: u64,
-    pub final_write_rejected: u64,
-    pub read_copy_ns: u64,
-    pub read_copy_count: u64,
-    pub read_completion_ns: u64,
-    pub read_completion_count: u64,
-    pub read_submit_ns: u64,
-    pub read_submit_count: u64,
-    pub read_batch_slot_count: u32,
-    pub write_submit_ns: u64,
-    pub write_submit_count: u64,
-    pub write_completion_ns: u64,
-    pub write_completion_count: u64,
-    pub read_pending_max: u32,
-    pub read_batch_slot_max: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
 pub struct AkSessionStats {
     pub heartbeat_sent: u64,
     pub command_failures: u64,
@@ -336,5 +310,4 @@ unsafe extern "C" {
         attempt: u32,
     ) -> AkStatus;
     pub fn AkQueryDiskState(disk: *mut AkDisk, out_state: *mut AkDiskState) -> AkStatus;
-    pub fn AkQueryDiskStats(disk: *mut AkDisk, out_stats: *mut AkDiskStats) -> AkStatus;
 }

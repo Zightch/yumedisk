@@ -67,27 +67,6 @@ pub(super) fn print_debug(host: &CliHost) -> AppResult<()> {
             disk.lifecycle_text,
             bool_to_text(disk.online)
         );
-        println!(
-            "debug_timing target={}, read_copy_ns={}, read_copy_count={}, read_completion_ns={}, read_completion_count={}, read_submit_ns={}, read_submit_count={}, read_batch_slots={}, read_pending_max={}, read_batch_slot_max={}, write_submit_ns={}, write_submit_count={}, write_completion_ns={}, write_completion_count={}, commit_acquire_ns={}, commit_write_ns={}, commit_finish_ns={}, commit_count={}",
-            disk.target_id,
-            disk.read_copy_ns,
-            disk.read_copy_count,
-            disk.read_completion_ns,
-            disk.read_completion_count,
-            disk.read_submit_ns,
-            disk.read_submit_count,
-            disk.read_batch_slot_count,
-            disk.read_pending_max,
-            disk.read_batch_slot_max,
-            disk.write_submit_ns,
-            disk.write_submit_count,
-            disk.write_completion_ns,
-            disk.write_completion_count,
-            disk.commit_acquire_ns,
-            disk.commit_write_ns,
-            disk.commit_finish_ns,
-            disk.commit_count
-        );
     }
     for mount in host.network_mounts() {
         println!(
@@ -153,10 +132,6 @@ pub(super) fn print_runtime_help() {
         "  mem smid=<id> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]"
     );
     println!("                                     create one disk from shared memory");
-    println!(
-        "  protomem size=<mib> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]"
-    );
-    println!("                                     create one locked-only dense memory disk");
     println!(
         "  file <path> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]"
     );

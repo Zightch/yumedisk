@@ -30,7 +30,6 @@ use self::parse::parse_auth_args;
 use self::parse::parse_cache_config_args;
 use self::parse::parse_create_file_disk_args;
 use self::parse::parse_create_memory_disk_args;
-use self::parse::parse_create_protogenetic_memory_disk_args;
 use self::parse::parse_debug_read_args;
 use self::parse::parse_debug_write_args;
 use self::parse::parse_diagnostic_command;
@@ -233,17 +232,6 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
         "mem" => {
             let request = parse_create_memory_disk_args(args)?;
             if let CreateLocalDiskSource::SizeMib(size_mib) = &request.source {
-                if let Some(warning) = dense_memory_warning(*size_mib) {
-                    eprintln!("{warning}");
-                }
-            }
-            let target_id = host.create_local_disk(request)?;
-            println!("created target={}", target_id);
-            Ok(LoopControl::Continue)
-        }
-        "protomem" => {
-            let request = parse_create_protogenetic_memory_disk_args(args)?;
-            if let CreateLocalDiskSource::ProtogeneticMemorySizeMib(size_mib) = &request.source {
                 if let Some(warning) = dense_memory_warning(*size_mib) {
                     eprintln!("{warning}");
                 }

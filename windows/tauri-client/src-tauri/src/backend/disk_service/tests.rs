@@ -91,7 +91,6 @@ fn home_disk_list_snapshot_uses_managed_cache_busy_for_mounted_network_disk() {
             pending_write_fragments: 0,
             lifecycle_text: "running".to_string(),
             online: true,
-            ..Default::default()
         },
     );
 
@@ -135,7 +134,6 @@ fn home_disk_list_snapshot_separates_cache_dirt_from_staged_fragments() {
             pending_write_fragments: 3,
             lifecycle_text: "running".to_string(),
             online: true,
-            ..Default::default()
         },
     );
 
@@ -155,7 +153,6 @@ fn write_activity_snapshot(cache_busy: bool, pending_write_fragments: u32) -> Ma
         pending_write_fragments,
         lifecycle_text: "running".to_string(),
         online: true,
-        ..Default::default()
     }
 }
 

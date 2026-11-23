@@ -263,19 +263,6 @@ typedef struct AK_DISK_STATS {
     UINT64 WriteAckRangeFailures;
     UINT64 FinalWriteCommitted;
     UINT64 FinalWriteRejected;
-    UINT64 ReadCopyNs;
-    UINT64 ReadCopyCount;
-    UINT64 ReadCompletionNs;
-    UINT64 ReadCompletionCount;
-    UINT64 ReadSubmitNs;
-    UINT64 ReadSubmitCount;
-    UINT32 ReadBatchSlotCount;
-    UINT64 WriteSubmitNs;
-    UINT64 WriteSubmitCount;
-    UINT64 WriteCompletionNs;
-    UINT64 WriteCompletionCount;
-    UINT32 ReadPendingMax;
-    UINT32 ReadBatchSlotMax;
 } AK_DISK_STATS;
 
 AK_API AK_STATUS AK_CALL AkOpen(

@@ -361,7 +361,5 @@ AK_STATUS AkDiskQueryStats(
     AcquireSRWLockShared(&disk->Lock);
     *out_stats = disk->Stats;
     ReleaseSRWLockShared(&disk->Lock);
-    out_stats->ReadBatchSlotCount =
-        (UINT32)InterlockedCompareExchange(&disk->ReadBatchSlotCount, 0, 0);
     return AK_STATUS_SUCCESS;
 }

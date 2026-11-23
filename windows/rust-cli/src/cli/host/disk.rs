@@ -4,7 +4,6 @@ use backend_rust::DiskConfig;
 use backend_rust::Media;
 use backend_rust::YUMEDISK_MAX_TARGETS;
 use backend_rust::YUMEDISK_MAX_USABLE_TARGET_ID;
-use host_media::ProtogeneticMemoryMedia;
 use network_core::client::AuthCredentials;
 use network_core::client::LogicalSessionId;
 use network_core::client::NetworkSessionRequest;
@@ -54,12 +53,6 @@ impl CliHost {
                     false,
                     Some(binding),
                 )
-            }
-            CreateLocalDiskSource::ProtogeneticMemorySizeMib(size_mib) => {
-                let size_bytes = mib_to_bytes(size_mib)?;
-                let media =
-                    ProtogeneticMemoryMedia::new(size_bytes).map_err(|error| error.to_string())?;
-                (Box::new(media) as Box<dyn Media>, size_bytes, false, None)
             }
             CreateLocalDiskSource::SharedMemoryId(smid) => {
                 let (media, size_bytes) = self.shared_memory.prepare_shared_media(smid)?;

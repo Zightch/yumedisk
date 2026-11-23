@@ -55,7 +55,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
        就没有读可收，按 10 ms 轮着醒来只会让它们不停去冲刷。一旦收回了事件就
        立即复位，活跃 worker 的等待窗口始终是最短的那个。 */
     DWORD wait_ms;
-    UINT64 timing_start;
 
     worker = (AK_DISK_WORKER_CONTEXT*)context;
     if ((worker == NULL) || (worker->Disk == NULL)) {
@@ -129,7 +128,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
                     continue;
                 }
 
-                timing_start = AkDiskTimerTicks();
                 status = AkDiskIssueReadBatchAsync(
                     disk,
                     control_file,
@@ -137,7 +135,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
                     batch_context,
                     ack_records[context_index],
                     ack_counts[context_index]);
-                AkDiskRecordReadSubmit(disk, AkDiskTimerDeltaNs(timing_start));
                 if (status != AK_STATUS_SUCCESS) {
                     AkDiskRecordCommandFailure(disk, status);
                     AkDiskSetBroken(disk, status);
@@ -190,7 +187,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
             completed_event_count = 0u;
             completed_pending_count = 0u;
             completed_idle = FALSE;
-            timing_start = AkDiskTimerTicks();
             status = AkDiskHandleReadBatchCompletion(
                 disk,
                 control_file,
@@ -200,7 +196,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
                 &completed_event_count,
                 &completed_pending_count,
                 &completed_idle);
-            AkDiskRecordReadCompletion(disk, AkDiskTimerDeltaNs(timing_start));
             if (status != AK_STATUS_SUCCESS) {
                 AkDiskRecordCommandFailure(disk, status);
                 AkDiskSetBroken(disk, status);
@@ -210,10 +205,6 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
                 continue;
             }
 
-            AkDiskRecordReadQueueDepth(
-                disk,
-                completed_pending_count,
-                disk->ReadBatchSlotCount);
             ack_counts[context_index] = completed_ack_count;
             drained = TRUE;
 
