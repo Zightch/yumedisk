@@ -9,6 +9,10 @@
 
 两种介质都是 1 GiB 稠密内存盘，测试由 `rust-cli` 创建并全程持有。
 
+> 2026-11-23 收口：`ProtogeneticMemoryMedia`、`protomem` 命令和
+> `bench-memory.ps1` 都是这次对比用的实验工具，已从生产代码移除；本文的吞吐和
+> 计时数据保留为历史记录。最终代码决策见第 12 节。
+
 ## 1. 环境与参数
 
 | 项 | 值 |
@@ -39,8 +43,8 @@
 - [`data/2026-11-22-memory-copy-path/rounds-dense.csv`](data/2026-11-22-memory-copy-path/rounds-dense.csv)
 - [`data/2026-11-22-memory-copy-path/timing-summary.csv`](data/2026-11-22-memory-copy-path/timing-summary.csv)
 
-复现脚本：[`windows/rust-cli/scripts/bench-memory.ps1`](../../windows/rust-cli/scripts/bench-memory.ps1)，
-参数 `-RustPid` 指向运行中的 rust-cli，`-Drive` 指向已格式化的测试卷。
+复现脚本 `windows/rust-cli/scripts/bench-memory.ps1` 已随实验介质一起移除；
+原始 CSV 和参数表保留，便于按同样参数手工复测。
 
 ## 2. 吞吐（16 项）
 
@@ -244,9 +248,8 @@ DiskSpd `-d10 -W2 -Su -L`，结果如下。
 3. `write_locked` 的 memcpy 不是 4K 的主要成本；1M 写才需要关注拷贝和 commit 的
    重叠度。
 
-计时字段通过 `rust-cli debug` 的 `debug_timing` 行输出；采样时用 `debug` 前后差值计算
-每笔平均。字段定义和记录点在 AppKernel 的 read/write worker、`AkDiskCopyReadData` 和
-BackendRust 的 `commit_disk_runtime_staging`。
+计时字段当时通过 `rust-cli debug` 的 `debug_timing` 行输出，采样时用 `debug` 前后差值
+计算每笔平均。这些字段和记录点已在 2026-11-23 收口时从热路径移除。
 
 ## 7. 调参实验（2026-11-22）
 
@@ -474,3 +477,36 @@ I/O 的端到端延迟还能压掉多少”。
 合并、SRB 直写、文件 I/O 策略），现实收益更可能在 1.2–1.5 倍；要做到接近 2 倍，
 必须上读完成共享环并接受协议复杂度和忙轮询成本。要继续往上突破，唯一的结构性开关
 仍是 `RemovableMedia=FALSE`，代价是 DriveType 和安全删除语义，需要产品决策。
+
+## 12. 代码收口与低风险优化结论（2026-11-23）
+
+本轮按“保留可移动语义、目标约 1.5 倍”的方案收口。`INQUIRY.RemovableMedia` 保持
+`TRUE`，没有引入读完成共享环，也没有改变 App↔驱动协议。探索代码和实验介质全部
+从生产路径移除：
+
+- 删除 AppKernel / BackendRust / rust-cli 的计时字段、记录点和 `debug_timing`
+  输出，包括 `read_copy_*`、`read_completion_*`、`read_submit_*`、`write_*`、
+  `commit_*`、`read_pending_max`、`read_batch_slot_max`。
+- 删除 `ProtogeneticMemoryMedia`、`protomem` CLI 命令、对应测试和
+  `windows/rust-cli/scripts/bench-memory.ps1`。本文第 1–11 节的数据保留为历史记录。
+- `RawFileMedia` 保持基线：带缓冲文件句柄 + 单把 `Mutex<File>`。曾把锁拆成
+  “读加锁、写不加锁”，同一缓存状态下 4K Q32 写只有 5672 → 5783 IOPS（约 2%），
+  属于噪声，不采纳。
+
+三类低风险改动的评估结果：
+
+| 改动 | 结论 | 原因 |
+| --- | --- | --- |
+| staging record 内合并相邻 fragment | 不实现 | 默认 `write_slot_bytes=1 MiB`，4K 和 1M 写通常各只有一个 fragment；没有可合并的相邻片段。把多个非连续 fragment 合到一次 `write_locked` 需要额外拷贝，内存介质反而更慢。 |
+| commit 多记录批量提交 | 不实现 | 计时里 4K 写 commit 的 acquire/write/finish 合计约 2.4 µs/笔，而提交/完成往返约 115 µs/笔；合并锁只省不到 2%，不足以抵消复杂度。 |
+| SRB 目标地址直写 | 不实现 | 需要把内核 SRB 数据缓冲映射进 AppKernel 进程，`Media` trait 无法在不改变契约的前提下安全表达；4K 读只省约 4 µs 的第二次拷贝，收益与风险不匹配。 |
+| 文件 I/O 无缓冲/直接 I/O | 不实现 | 需要 512/4K 对齐缓冲和额外的对齐拷贝，当前调用方缓冲不保证对齐；收益未验证，先保持带缓冲基线。 |
+
+因此，**低风险项没有达到 1.5 倍**：4K 随机路径的主要成本仍是 classpnp 串行化下的
+每笔提交/唤醒（`read_submit` 约 85 µs、`write_submit` 约 86 µs），commit 和媒体拷贝
+都不是主项。保留可移动语义时，要继续提升只能做读完成共享环（改协议，目标接近 2 倍），
+或者改 `RemovableMedia=FALSE`（8–20 倍，但丢失 DriveType=2 和安全删除语义）。这两个
+都不在本轮低风险收口范围内。
+
+验证：`cargo test`（`host-media`、`rust-cli`、`BackendRust`）通过；AppKernel 没有代码
+改动，沿用现有构建。最终分支只保留验证文档和实验数据，生产代码与 `master` 一致。

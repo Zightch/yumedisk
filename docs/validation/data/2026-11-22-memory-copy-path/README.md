@@ -19,5 +19,5 @@
 - 内存：`ws_peak_mb`、`private_peak_mb`、`ws_end_mb`
 - 运行：`wall_s`、`exit_code`
 
-测试参数见报告第 1 节；复现脚本为
-[`../../../../windows/rust-cli/scripts/bench-memory.ps1`](../../../../windows/rust-cli/scripts/bench-memory.ps1)。
+测试参数见报告第 1 节。复现脚本 `bench-memory.ps1` 和 `ProtogeneticMemoryMedia`
+已在 2026-11-23 收口时移除；原始 CSV 保留为历史记录。
