@@ -138,7 +138,7 @@ mod tests {
         assert_eq!(config.queue_depth, 96);
         assert_eq!(config.write_slot_bytes, 1024 * 1024);
         assert_eq!(config.read_split_bytes, 0);
-        assert_eq!(config.read_worker_count, 4);
+        assert_eq!(config.read_worker_count, 1);
         assert_eq!(config.write_worker_count, 4);
         assert_eq!(config.ack_batch_max_ranges, 96);
         assert_eq!(config.friendly_name, "Zightch YumeDisk");
