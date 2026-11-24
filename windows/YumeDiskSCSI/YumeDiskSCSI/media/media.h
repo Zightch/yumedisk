@@ -34,11 +34,33 @@ DiskMediaReleaseView(
     _In_ ULONG MediaMdlCount
 );
 
-/* Serve a read or write SRB straight from the mapped media view. The view is
-   backed by locked pages (see DiskHandleCreateDisk), so the copy is safe in
-   HwStartIo and the SRB is completed before this returns. FALSE means no view
-   is mapped (or the transfer is larger than the direct limit) and the caller
-   keeps the batch path. */
+/* Copy a request between an SRB buffer and the media view. The caller either
+   holds the whole view locked (inline HwStartIo path) or runs in the
+   PASSIVE_LEVEL media worker for a pageable large-file view. */
+YUME_MEDIA_RESULT
+DiskMediaTransferLocked(
+    _In_ PYUME_DISK Disk,
+    _In_ UINT64 Lba,
+    _In_ ULONG DataLength,
+    _Inout_updates_bytes_(DataLength) PUCHAR DataBuffer,
+    _In_ BOOLEAN Write
+);
+
+VOID
+DiskInitializeMediaWorker(
+    _In_ PVOID DeviceExtension
+);
+
+VOID
+DiskShutdownMediaWorker(
+    _In_ PVOID DeviceExtension
+);
+
+/* Serve a read or write SRB straight from the mapped media view. A locked
+   view is copied inline in HwStartIo; a pageable large-file view is queued to
+   the media worker and completed there. FALSE means no view is mapped (or the
+   transfer is larger than the direct limit) and the caller keeps the batch
+   path. */
 BOOLEAN
 DiskMediaTryServe(
     _In_ PVOID DeviceExtension,

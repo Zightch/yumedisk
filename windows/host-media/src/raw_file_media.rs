@@ -13,11 +13,6 @@ use crate::media_bounds::align_up_capacity_bytes;
 use crate::media_bounds::validate_range;
 use crate::media_bounds::visible_backed_length;
 
-/// The miniport locks every page of a section before it can copy directly from
-/// it. A file-backed section larger than this would fault in the whole image at
-/// disk-create time, so large images keep the section private and fall back to
-/// the locked copy path; they still benefit from the host-side mmap.
-const RAW_FILE_DIRECT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum RawFileMediaError {
@@ -204,12 +199,11 @@ impl Media for RawFileMedia {
     }
 
     fn media_section_handle(&self) -> Option<u64> {
-        /* The miniport locks the section writable for its direct copy. A
-        read-only media therefore keeps the section private and uses the
-        source-pointer path instead of the page-direct write path. Large
-        images stay private too: locking a multi-gigabyte file-backed
-        section at create time would page in the whole image. */
-        if self.read_only || self.size_bytes > RAW_FILE_DIRECT_MAX_BYTES {
+        /* A read-only section is kept private: the miniport's small-file
+           direct path locks the view writable. Large writable images share
+           the section too; the miniport leaves it pageable and copies through
+           its PASSIVE_LEVEL media worker. */
+        if self.read_only {
             return None;
         }
         self.mapping.as_ref().map(FileMapping::handle)

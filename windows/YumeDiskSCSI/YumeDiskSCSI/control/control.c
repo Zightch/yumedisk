@@ -185,20 +185,23 @@ DiskHandleCreateDisk(
             return STATUS_INVALID_PARAMETER;
         }
 
-        /* Locking the section pages is what allows the direct copy to run in
-           HwStartIo: a pageable view would fault at raised IRQL. If the lock
-           fails the disk still works through the batch queue, so this is not
-           fatal. */
-        if (!NT_SUCCESS(DiskMediaLockView(
-                mediaBase,
-                diskSize,
-                &mediaMdls,
-                &mediaMdlCount))) {
+        /* Small views are locked so the copy can run in HwStartIo. Large
+           file-backed views stay pageable and are copied by the PASSIVE media
+           worker; locking a multi-gigabyte file here would page in the whole
+           image during create. A failed lock is not fatal: the pageable worker
+           handles the view. */
+        if (diskSize <= YUMEDISK_MEDIA_LOCK_MAX_BYTES) {
+            if (!NT_SUCCESS(DiskMediaLockView(
+                    mediaBase,
+                    diskSize,
+                    &mediaMdls,
+                    &mediaMdlCount))) {
+                mediaMdls = NULL;
+                mediaMdlCount = 0;
+            }
+        } else {
             mediaMdls = NULL;
             mediaMdlCount = 0;
-            MmUnmapViewInSystemSpace(mediaBase);
-            mediaBase = NULL;
-            mediaSize = 0;
         }
     }
 

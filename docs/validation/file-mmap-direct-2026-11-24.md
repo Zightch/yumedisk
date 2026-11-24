@@ -12,16 +12,16 @@ AppKernel 批处理和文件句柄读写。本轮把文件映射成 section，�
 - `RawFileMedia` 增加 `mapping: Option<FileMapping>`：
   - `read_locked` / `write_locked` 直接 memcpy 映射视图；
   - `source_ptr` / `target_ptr` 返回映射地址，写路径由微端口直接拷到文件页；
-  - `media_section_handle` 把小文件的 section 交给 `YUMEDISK_CREATE_DISK.MediaSection`；
+  - `media_section_handle` 把 section 交给 `YUMEDISK_CREATE_DISK.MediaSection`；
   - `adopt_pending` 和 `Drop` 调用 `FlushViewOfFile` + `File::sync_all`，保证
     直接写和 mmap 写最终落盘。
 - `SharedMemory` 已从 `BackendRust` 和项目里移除；`DenseMemoryMedia` 改为持有自己的
   `Vec<u8>`，`sm` / `smid` / 共享内存注册表也一并删除。文件盘的 section 完全由
   `RawFileMedia` 创建和维护。
-- **直接交付上限 1 GiB**：微端口在 `DiskHandleCreateDisk` 会
-  `MmProbeAndLockPages` 锁住整个 section。9 GiB 文件会让创建阶段一次性
-  page-in 整盘并卡住系统，所以大于 1 GiB 的文件只保留宿主侧 mmap，不把
-  section 交给微端口，继续走 locked 拷贝路径。
+- **小文件锁页、大文件走 PASSIVE worker**：≤1 GiB 的 section 在
+  `DiskHandleCreateDisk` 里整段 `MmProbeAndLockPages`，HwStartIo 内直接拷贝；
+  更大的 section 不锁页，交给新增的 PASSIVE_LEVEL media worker 按 SRB 拷贝。
+  这样建盘不会一次性 page-in 整个文件，9 GiB 文件也能走页直连。
 - **只读文件不共享 section**：微端口的锁页按可写方式做，只读 section 会让
   创建失败；只读盘保留 `source_ptr`（AppKernel 侧直接读指针），但不走
   页直接写。
@@ -61,8 +61,9 @@ SHA-256：
 
 ## 4. 边界
 
-- **大于 1 GiB**：section 不交给微端口，避免创建时锁整盘；宿主侧仍用 mmap，
-  locked 路径的吞吐会比文件句柄路径好，但没有页直接交付。
+- **大于 1 GiB**：section 仍交给微端口，但微端口不整段锁页，而是由
+  PASSIVE_LEVEL media worker 按 SRB 拷贝。建盘不会 page-in 整个文件，
+  随机读写仍走页直连。
 - **只读文件**：source pointer 可用，target pointer 为 `None`；不会误写。
 - **非扇区对齐的文件长度**：只有 `actual_size == aligned_size` 才建 mapping；
   否则保留原来的零填充尾部语义和文件句柄路径。
@@ -72,8 +73,8 @@ SHA-256：
 
 ## 5. 大文件与只读补充
 
-- 9 GiB 文件盘（超过 1 GiB 直接交付上限）：创建不再卡住；宿主侧 mmap
-  仍生效，4K Q32 读约 7.9k IOPS、1M 写约 3.0 GB/s，高于文件句柄路径但
-  低于小文件的页直接交付。
+- 9 GiB 文件盘（pageable media worker）：创建不再卡住；4K Q32 读约 71.1k
+  IOPS、写约 73.2k IOPS，1M Q8 读约 7.64 GB/s。大文件不再需要放弃 section
+  直连。
 - 640 MiB 只读文件盘：不共享 section，`source_ptr` 仍可让 AppKernel 把
   ack 直接指向映射页；4K Q32 读约 19k IOPS，写被 SCSI 只读标志拒绝。

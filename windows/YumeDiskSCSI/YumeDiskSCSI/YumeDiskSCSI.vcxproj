@@ -139,6 +139,7 @@
     <ClCompile Include="core\protocol.c" />
     <ClCompile Include="driver\main.c" />
     <ClCompile Include="media\media.c" />
+    <ClCompile Include="media\worker.c" />
     <ClCompile Include="queue\event\event.c" />
     <ClCompile Include="queue\lifecycle\lifecycle.c" />
     <ClCompile Include="queue\queue.c" />

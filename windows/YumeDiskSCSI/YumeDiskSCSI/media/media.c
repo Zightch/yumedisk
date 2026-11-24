@@ -3,9 +3,9 @@
 #include "..\core\memory.h"
 #include "..\core\protocol.h"
 
-/* The media view is mapped from the app's section, and its pages are locked
-   when the disk is created. That is what lets this copy run inside HwStartIo:
-   a pageable view would fault at raised IRQL, a locked one cannot. */
+/* Small media views are locked at create time, so the copy can run in
+   HwStartIo. Large file-backed views stay pageable and are copied by the
+   PASSIVE_LEVEL media worker; MediaBase is the only common precondition. */
 
 NTSTATUS
 DiskMediaLockView(
@@ -110,7 +110,6 @@ DiskMediaReleaseView(
 
 /* Copy between an SRB buffer and the mapped view. The caller already holds the
    disk rundown, so the view cannot be unmapped while this runs. */
-static
 YUME_MEDIA_RESULT
 DiskMediaTransferLocked(
     _In_ PYUME_DISK Disk,
@@ -137,7 +136,7 @@ DiskMediaTransferLocked(
     sectorSize = Disk->SectorSize;
     KeReleaseSpinLock(&Disk->BufferLock, oldIrql);
 
-    if (mediaBase != NULL && mediaMdlCount != 0) {
+    if (mediaBase != NULL) {
         if (DataLength == 0u) {
             return YumeMediaServed;
         }
@@ -164,86 +163,4 @@ DiskMediaTransferLocked(
     }
 
     return result;
-}
-
-BOOLEAN
-DiskMediaTryServe(
-    _In_ PVOID DeviceExtension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ UCHAR TargetId,
-    _In_ UINT64 Lba,
-    _In_ ULONG DataLength,
-    _In_ BOOLEAN Write
-)
-{
-    PDEVICE_CONTEXT extension;
-    PYUME_DISK disk;
-    YUME_MEDIA_RESULT result;
-    NTSTATUS status;
-    ULONG completed;
-    BOOLEAN counted;
-    KIRQL oldIrql;
-
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    if (TargetId >= extension->MaxTargets ||
-        DataLength > YUMEDISK_MEDIA_DIRECT_MAX_BYTES) {
-        return FALSE;
-    }
-
-    disk = &extension->Disk[TargetId];
-    /* Take the rundown before touching the view: a reset clears MediaBase and
-       then waits for every transfer that already took it, so the mapping stays
-       valid until this copy is done. */
-    if (!ExAcquireRundownProtection(&disk->MediaRundown)) {
-        return FALSE;
-    }
-
-    counted = FALSE;
-    if (Write) {
-        /* 直写不进 PendingWrites，用 per-target 计数让 STOP 的水位排空也能
-           等它。置 EjectPending 和这里取计数在同一把写队列锁下：要么这次
-           直写先计数、排空会等待，要么这里看到 EjectPending 后拒绝，交给
-           批量写入口返回 ABORTED COMMAND。复制结束后在同一把锁下减计数。 */
-        KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
-        if (DiskIsEjectPending(disk) ||
-            disk->Removing ||
-            !disk->Present ||
-            !disk->Configured) {
-            KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
-            ExReleaseRundownProtection(&disk->MediaRundown);
-            return FALSE;
-        }
-        disk->Queue.DirectWriteInFlight++;
-        counted = TRUE;
-        KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
-    }
-
-    result = DiskMediaTransferLocked(disk, Lba, DataLength, (PUCHAR)Srb->DataBuffer, Write);
-
-    if (counted) {
-        /* 复制结束后在同一把写队列锁下减计数：若这段期间 EjectPending
-           已经置位，本次写在置位前就被接受、数据已复制，排空等的正是这个
-           计数；减到 0 后 worker 才会继续交付 StopPending。 */
-        KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
-        disk->Queue.DirectWriteInFlight--;
-        KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
-    }
-    ExReleaseRundownProtection(&disk->MediaRundown);
-
-    switch (result) {
-    case YumeMediaServed:
-        status = STATUS_SUCCESS;
-        completed = DataLength;
-        break;
-    case YumeMediaOutOfRange:
-        status = STATUS_INVALID_PARAMETER;
-        completed = 0;
-        break;
-    default:
-        /* No view: let the caller queue the SRB on the batch path. */
-        return FALSE;
-    }
-
-    DiskCompleteScsiSrb(extension, Srb, status, completed);
-    return TRUE;
 }

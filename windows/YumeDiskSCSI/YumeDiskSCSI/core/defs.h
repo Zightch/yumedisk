@@ -114,6 +114,11 @@ typedef struct _YUME_DISK_EVENT_SLOT_STATE {
 /* Queue depth advertised for each virtual LUN. */
 #define YUMEDISK_MAX_QUEUE_DEPTH 64u
 
+/* Above this section size the miniport keeps the mapping pageable and copies
+   through the media worker at PASSIVE_LEVEL instead of locking the whole file
+   at create time. */
+#define YUMEDISK_MEDIA_LOCK_MAX_BYTES (1024ull * 1024ull * 1024ull)
+
 /* One MDL describes at most 4 GiB - 1, so a larger dense view is locked as a
    set of page-aligned chunks. The copy still runs over one contiguous view. */
 #define YUMEDISK_MEDIA_MDL_CHUNK_BYTES (1024ull * 1024ull * 1024ull)
@@ -244,6 +249,20 @@ typedef struct _YUME_FLUSH_REQUEST {
     BOOLEAN Stop;
 } YUME_FLUSH_REQUEST, *PYUME_FLUSH_REQUEST;
 
+/* One direct media SRB waiting for the PASSIVE_LEVEL media worker. The view
+   is pageable for large files, so it cannot be copied in HwStartIo. */
+typedef struct _YUME_MEDIA_REQUEST {
+    LIST_ENTRY Link;
+    PVOID DeviceExtension;
+    PSTORAGE_REQUEST_BLOCK Srb;
+    UCHAR TargetId;
+    BOOLEAN Write;
+    BOOLEAN WriteCounted;
+    UINT64 Instance;
+    UINT64 Lba;
+    ULONG DataLength;
+} YUME_MEDIA_REQUEST, *PYUME_MEDIA_REQUEST;
+
 typedef struct _DEVICE_CONTEXT {
     KSPIN_LOCK SessionLock;
     /* Direct control endpoint handed over by YumeDiskKMDF, see
@@ -261,6 +280,13 @@ typedef struct _DEVICE_CONTEXT {
     HANDLE FlushThreadHandle;
     PVOID FlushThreadObject;
     volatile LONG FlushStop;
+    /* media worker: pageable large-file direct copies at PASSIVE_LEVEL */
+    KSPIN_LOCK MediaQueueLock;
+    LIST_ENTRY MediaQueue;
+    KEVENT MediaQueueEvent;
+    HANDLE MediaThreadHandle;
+    PVOID MediaThreadObject;
+    volatile LONG MediaStop;
     UINT64 CurrentSessionId;
     volatile LONG64 NextEventId;
     YUME_DISK Disk[YUMEDISK_MAX_TARGETS];
