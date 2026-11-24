@@ -3,8 +3,6 @@ mod config;
 mod error;
 mod media;
 mod runtime;
-#[cfg(target_os = "windows")]
-mod shared_memory;
 mod staging;
 mod types;
 mod win32;
@@ -14,8 +12,6 @@ pub use config::validate_disk_config;
 pub use config::validate_session_config;
 pub use error::BackendError;
 pub use media::Media;
-#[cfg(target_os = "windows")]
-pub use shared_memory::SharedMemory;
 pub use runtime::AdoptOutcome;
 pub use runtime::BackendContext;
 pub use runtime::BackendDiagnosticHandle;

@@ -3,19 +3,16 @@ use backend_rust::AdoptOutcome;
 use backend_rust::ManagedDiskEvent;
 use backend_rust::ManagedDiskEventType;
 use backend_rust::ManagedDiskResponse;
-use backend_rust::ManagedDiskResponseType;
 use backend_rust::ManagedSessionNotice;
 use backend_rust::ManagedSessionNoticeType;
-use backend_rust::STOP_SETTLE_TIMEOUT;
 use backend_rust::StopSettleOutcome;
+use backend_rust::STOP_SETTLE_TIMEOUT;
 
-use crate::cli::local::SharedMemorySnapshot;
-
-use super::CliHost;
 use super::mount::close_session_for_cleanup;
 use super::types::AppResult;
 use super::types::HostManagedDiskEvent;
 use super::types::NetworkMountResult;
+use super::CliHost;
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,64 +112,8 @@ impl CliHost {
         Ok(None)
     }
 
-    pub fn snapshot_shared_memory(&self) -> Vec<SharedMemorySnapshot> {
-        self.shared_memory.snapshots()
-    }
-
-    pub fn debug_read_target_bytes(
-        &self,
-        target_id: u32,
-        offset: u64,
-        length: usize,
-    ) -> AppResult<Vec<u8>> {
-        self.shared_memory
-            .read_bound_target_bytes(target_id, offset, length)
-    }
-
-    pub fn debug_write_target_bytes(
-        &self,
-        target_id: u32,
-        offset: u64,
-        data: &[u8],
-    ) -> AppResult<()> {
-        self.shared_memory
-            .write_bound_target_bytes(target_id, offset, data)
-    }
-
-    fn handle_host_response(&mut self, response: &ManagedDiskResponse) -> AppResult<()> {
-        match response.response_type {
-            ManagedDiskResponseType::DiskRemoved => {
-                self.shared_memory.unbind_target(response.target_id, false);
-                return Ok(());
-            }
-            ManagedDiskResponseType::WriteFinalCommitted => {}
-            _ => return Ok(()),
-        }
-        let Some((_smid, siblings)) = self.shared_memory.sibling_targets(response.target_id) else {
-            return Ok(());
-        };
-        let mut first_error = None;
-        for target_id in siblings {
-            let mut error_text = String::new();
-            if !self
-                .context
-                .notify_managed_disk_data_changed(target_id, Some(&mut error_text))
-            {
-                if error_text.is_empty() {
-                    error_text = "notify-data-changed-failed".to_string();
-                }
-                if first_error.is_none() {
-                    first_error = Some(format!(
-                        "notify sibling target={} from target={} failed: {}",
-                        target_id, response.target_id, error_text
-                    ));
-                }
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+    fn handle_host_response(&mut self, _response: &ManagedDiskResponse) -> AppResult<()> {
+        Ok(())
     }
 
     fn handle_host_disk_event(
@@ -182,10 +123,7 @@ impl CliHost {
         if event.event_type == ManagedDiskEventType::StopPending {
             self.handle_stop_pending(event.target_id, event.attempt)?;
         }
-        Ok(HostManagedDiskEvent {
-            event: *event,
-            preserved_smid: None,
-        })
+        Ok(HostManagedDiskEvent { event: *event })
     }
 
     /* 接管失败不返回错误：事件循环要继续处理后续事件。接管失败时只回非零
@@ -255,7 +193,6 @@ impl CliHost {
         }
         self.network_mounts.unregister_matrix_session(target_id);
         self.network_mounts.clear_cleanup_mark(target_id);
-        self.shared_memory.unbind_target(target_id, false);
     }
 
     #[cfg(test)]
@@ -280,14 +217,12 @@ mod tests {
     use network_core::config::NetworkRuntimeConfig;
 
     use super::CliHost;
-    use crate::cli::local::SharedMemoryRegistry;
     use crate::diagnostics::SnapshotRegistrations;
     use host_media::NetworkCacheDefaults;
 
     fn test_host() -> CliHost {
         CliHost {
             context: BackendContext::new(),
-            shared_memory: SharedMemoryRegistry::default(),
             network_mounts: super::super::mount::NetworkMountRegistry::default(),
             network_cache_defaults: NetworkCacheDefaults::default(),
             network_runtime_config: NetworkRuntimeConfig::default(),

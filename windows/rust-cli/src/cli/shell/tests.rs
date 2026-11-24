@@ -3,30 +3,25 @@ use std::time::Duration;
 use backend_rust::ManagedDiskEvent;
 use backend_rust::ManagedDiskEventType;
 
-use super::parse::CacheConfigCommand;
-use super::parse::DebugReadCommand;
-use super::parse::DebugWriteCommand;
-use super::parse::DiagnosticCommand;
-use super::parse::NetworkConfigCommand;
-use super::parse::NetworkConfigUpdate;
-use super::parse::RemoveCommand;
 use super::parse::dense_memory_warning;
 use super::parse::parse_auth_args;
 use super::parse::parse_cache_config_args;
 use super::parse::parse_create_file_disk_args;
 use super::parse::parse_create_memory_disk_args;
-use super::parse::parse_debug_read_args;
-use super::parse::parse_debug_write_args;
 use super::parse::parse_diagnostic_command;
 use super::parse::parse_network_config_args;
 use super::parse::parse_remove_args;
 use super::parse::tokenize_command_line;
+use super::parse::CacheConfigCommand;
+use super::parse::DiagnosticCommand;
+use super::parse::NetworkConfigCommand;
+use super::parse::NetworkConfigUpdate;
+use super::parse::RemoveCommand;
 use super::reap::drain_disk_events;
-use crate::cli::host::CreateLocalDiskSource;
-use crate::cli::host::RemoveSharedMemorySelector;
-use crate::cli::host::RemoveTargetSelector;
-use crate::cli::host::poll::AdoptAck;
 use crate::cli::host::poll::adopt_staging_and_ack;
+use crate::cli::host::poll::AdoptAck;
+use crate::cli::host::CreateLocalDiskSource;
+use crate::cli::host::RemoveTargetSelector;
 use host_media::NetworkCacheDefaults;
 
 #[test]
@@ -118,18 +113,6 @@ fn parse_create_memory_disk_args_accepts_size_and_target() {
 }
 
 #[test]
-fn parse_create_memory_disk_args_accepts_smid() {
-    let parsed = parse_create_memory_disk_args(&["smid=7"]).expect("parse should succeed");
-    match parsed.source {
-        CreateLocalDiskSource::SharedMemoryId(smid) => assert_eq!(smid, 7),
-        other => panic!("unexpected source: {:?}", other),
-    }
-    assert!(!parsed.read_only);
-    assert_eq!(parsed.read_split_bytes, 0);
-    assert_eq!(parsed.target_id, None);
-}
-
-#[test]
 fn dense_memory_warning_starts_above_one_gib() {
     assert!(dense_memory_warning(1024).is_none());
     assert!(dense_memory_warning(1025).is_some());
@@ -197,17 +180,17 @@ fn parse_diagnostic_command_accepts_exact_lifecycle_commands() {
 }
 
 #[test]
-fn parse_remove_args_accepts_target_and_smid_selectors() {
+fn parse_remove_args_accepts_target_selectors() {
     match parse_remove_args(&["target=all"]).expect("target=all should parse") {
         RemoveCommand::Target(RemoveTargetSelector::All) => {}
         _ => panic!("unexpected remove target selector"),
     }
 
-    match parse_remove_args(&["smid=9"]).expect("smid=9 should parse") {
-        RemoveCommand::SharedMemory(RemoveSharedMemorySelector::One(smid)) => {
-            assert_eq!(smid, 9)
+    match parse_remove_args(&["target=9"]).expect("target=9 should parse") {
+        RemoveCommand::Target(RemoveTargetSelector::One(target_id)) => {
+            assert_eq!(target_id, 9)
         }
-        _ => panic!("unexpected remove shared selector"),
+        _ => panic!("unexpected remove target selector"),
     }
 }
 
@@ -343,34 +326,6 @@ fn parse_network_config_args_rejects_duplicate_keys() {
 fn parse_network_config_args_rejects_unknown_keys() {
     let error = parse_network_config_args(&["cache=false"]).expect_err("parse should fail");
     assert_eq!(error, "nc requires [compress=<true|false>]");
-}
-
-#[test]
-fn parse_debug_read_args_accepts_target_offset_and_length() {
-    let parsed = parse_debug_read_args(&["target=4", "offset=512", "length=16"])
-        .expect("parse should succeed");
-    assert_eq!(
-        parsed,
-        DebugReadCommand {
-            target_id: 4,
-            offset: 512,
-            length: 16,
-        }
-    );
-}
-
-#[test]
-fn parse_debug_write_args_decodes_hex_payload() {
-    let parsed = parse_debug_write_args(&["target=3", "offset=8", "hex=0xAA-bb_cc:dd"])
-        .expect("parse should succeed");
-    assert_eq!(
-        parsed,
-        DebugWriteCommand {
-            target_id: 3,
-            offset: 8,
-            bytes: vec![0xAA, 0xBB, 0xCC, 0xDD],
-        }
-    );
 }
 
 #[test]

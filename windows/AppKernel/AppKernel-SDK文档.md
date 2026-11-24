@@ -575,8 +575,8 @@ typedef struct AK_DISK_PARAMS {
 
 `MediaSection` 的契约：
 
-- 只有能把自己的页交给微端口的介质才需要填，典型是稠密内存盘的 pagefile-backed section。
-- 句柄值取 `BackendRust::SharedMemory::handle()`，为 `0` 时表示介质只通过回调访问。
+- 只有能把自己的页交给微端口的介质才需要填，典型是文件盘自己创建的 file-backed section。
+- 句柄值取 `Media::media_section_handle()`，为 `0` 时表示介质只通过回调访问；`BackendRust` 不创建也不持有 section。
 - 非 `0` 时 `DiskSizeBytes` 不能超过 section 的实际大小，映射失败或大小不足会让建盘失败。
 - 锁页失败不致命：微端口丢掉映射，该盘退回批处理路径。
 - 使用期间 section 的生命周期必须覆盖整块盘，`AkRemoveDisk` 返回前不能关闭。

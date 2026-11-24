@@ -7,14 +7,17 @@ AppKernel 批处理和文件句柄读写。本轮把文件映射成 section，�
 
 ## 1. 实现
 
-- `SharedMemory::from_file()`：用 `CreateFileMappingW` 把已打开的 RAW 文件
-  建成 file-backed section，宿主侧 `MapViewOfFile` 得到同一组页。
-- `RawFileMedia` 增加 `mapping: Option<SharedMemory>`：
+- `RawFileMedia` 自己的 `FileMapping`：用 `CreateFileMappingW` 把已打开的 RAW
+  文件建成 file-backed section，宿主侧 `MapViewOfFile` 得到同一组页。
+- `RawFileMedia` 增加 `mapping: Option<FileMapping>`：
   - `read_locked` / `write_locked` 直接 memcpy 映射视图；
   - `source_ptr` / `target_ptr` 返回映射地址，写路径由微端口直接拷到文件页；
-  - `shared_memory_handle` 把小文件的 section 交给 `YUMEDISK_CREATE_DISK.MediaSection`；
+  - `media_section_handle` 把小文件的 section 交给 `YUMEDISK_CREATE_DISK.MediaSection`；
   - `adopt_pending` 和 `Drop` 调用 `FlushViewOfFile` + `File::sync_all`，保证
     直接写和 mmap 写最终落盘。
+- `SharedMemory` 已从 `BackendRust` 和项目里移除；`DenseMemoryMedia` 改为持有自己的
+  `Vec<u8>`，`sm` / `smid` / 共享内存注册表也一并删除。文件盘的 section 完全由
+  `RawFileMedia` 创建和维护。
 - **直接交付上限 1 GiB**：微端口在 `DiskHandleCreateDisk` 会
   `MmProbeAndLockPages` 锁住整个 section。9 GiB 文件会让创建阶段一次性
   page-in 整盘并卡住系统，所以大于 1 GiB 的文件只保留宿主侧 mmap，不把
@@ -39,8 +42,12 @@ AppKernel 批处理和文件句柄读写。本轮把文件映射成 section，�
 | 1M Q1 写 MB/s | 约 0.6k | 10060 |
 | 1M Q8 写 MB/s | 约 0.7k | 6902 |
 
-4K 随机读写从约 5k 提升到 **52k–60k IOPS**，已经接近 dense 内存盘的
-60k 量级；1M 顺序读写从约 0.8 GB/s 提升到 **6.3–10 GB/s**。
+4K 随机读写从约 5k 提升到 **52k–60k IOPS**；1M 顺序读写从约 0.8 GB/s
+提升到 **6.3–10 GB/s**。
+
+SharedMemory 移除后，dense 盘不再共享 section，只保留自有内存和 source/target
+指针：同一台 VM 上 4K Q32 读约 20.6k IOPS、写约 7.9k IOPS，低于旧 section
+直连的 60k，但不再需要跨进程 section。
 
 ## 3. 数据完整性
 

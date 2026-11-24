@@ -5,14 +5,13 @@ use backend_rust::YUMEDISK_MAX_USABLE_TARGET_ID;
 use crate::cli::host::AppResult;
 use crate::cli::host::CreateLocalDiskRequest;
 use crate::cli::host::CreateLocalDiskSource;
-use crate::cli::host::RemoveSharedMemorySelector;
 use crate::cli::host::RemoveTargetSelector;
 use host_media::NetworkCacheDefaults;
 
 const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [temps=<slots>] [tempio=<n>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]";
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str = "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnect=<true|false>]";
-const CREATE_MEMORY_TARGET_USAGE: &str = "mem requires size=<mib>|smid=<id> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
+const CREATE_MEMORY_TARGET_USAGE: &str = "mem requires size=<mib> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
 const CREATE_FILE_TARGET_USAGE: &str = "file requires <path> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
 const DENSE_MEMORY_WARNING_MIB: u64 = 1024;
 const DENSE_MEMORY_WARNING: &str = "warning: dense memory disk larger than 1024 MiB may consume all system memory, degrade performance, or fail to create";
@@ -23,7 +22,6 @@ pub(super) fn dense_memory_warning(size_mib: u64) -> Option<&'static str> {
 
 pub(super) enum RemoveCommand {
     Target(RemoveTargetSelector),
-    SharedMemory(RemoveSharedMemorySelector),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,20 +59,6 @@ struct CreateDiskOptions {
     pub(super) target_id: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DebugReadCommand {
-    pub(super) target_id: u32,
-    pub(super) offset: u64,
-    pub(super) length: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DebugWriteCommand {
-    pub(super) target_id: u32,
-    pub(super) offset: u64,
-    pub(super) bytes: Vec<u8>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DiagnosticCommand {
     Start,
@@ -93,10 +77,10 @@ pub(super) fn parse_diagnostic_command(args: &[&str]) -> AppResult<DiagnosticCom
 
 pub(super) fn parse_remove_args(args: &[&str]) -> AppResult<RemoveCommand> {
     if args.len() != 1 {
-        return Err("rm requires target=<id>|target=all|smid=<id>|smid=all".to_string());
+        return Err("rm requires target=<id>|target=all".to_string());
     }
     let Some(arg) = args.first().copied() else {
-        return Err("rm requires target=<id>|target=all|smid=<id>|smid=all".to_string());
+        return Err("rm requires target=<id>|target=all".to_string());
     };
     let (key, value) = split_key_value(arg)?;
     match key {
@@ -109,76 +93,8 @@ pub(super) fn parse_remove_args(args: &[&str]) -> AppResult<RemoveCommand> {
                 )))
             }
         }
-        "smid" => {
-            if value.eq_ignore_ascii_case("all") {
-                Ok(RemoveCommand::SharedMemory(RemoveSharedMemorySelector::All))
-            } else {
-                Ok(RemoveCommand::SharedMemory(
-                    RemoveSharedMemorySelector::One(parse_u64_value(Some(value), "smid")?),
-                ))
-            }
-        }
-        _ => Err("rm requires target=<id>|target=all|smid=<id>|smid=all".to_string()),
+        _ => Err("rm requires target=<id>|target=all".to_string()),
     }
-}
-
-pub(super) fn parse_debug_read_args(args: &[&str]) -> AppResult<DebugReadCommand> {
-    if args.len() != 3 {
-        return Err("dbg-read requires target=<id> offset=<bytes> length=<bytes>".to_string());
-    }
-    let mut target_id = None;
-    let mut offset = None;
-    let mut length = None;
-    for token in args {
-        let (key, value) = split_key_value(token)?;
-        match key {
-            "target" => target_id = Some(parse_target_value(value)?),
-            "offset" => offset = Some(parse_u64_value(Some(value), "offset")?),
-            "length" => length = Some(parse_length_value(value)?),
-            _ => {
-                return Err(
-                    "dbg-read requires target=<id> offset=<bytes> length=<bytes>".to_string(),
-                );
-            }
-        }
-    }
-    Ok(DebugReadCommand {
-        target_id: target_id.ok_or_else(|| {
-            "dbg-read requires target=<id> offset=<bytes> length=<bytes>".to_string()
-        })?,
-        offset: offset.ok_or_else(|| {
-            "dbg-read requires target=<id> offset=<bytes> length=<bytes>".to_string()
-        })?,
-        length: length.ok_or_else(|| {
-            "dbg-read requires target=<id> offset=<bytes> length=<bytes>".to_string()
-        })?,
-    })
-}
-
-pub(super) fn parse_debug_write_args(args: &[&str]) -> AppResult<DebugWriteCommand> {
-    if args.len() != 3 {
-        return Err("dbg-write requires target=<id> offset=<bytes> hex=<...>".to_string());
-    }
-    let mut target_id = None;
-    let mut offset = None;
-    let mut bytes = None;
-    for token in args {
-        let (key, value) = split_key_value(token)?;
-        match key {
-            "target" => target_id = Some(parse_target_value(value)?),
-            "offset" => offset = Some(parse_u64_value(Some(value), "offset")?),
-            "hex" => bytes = Some(parse_hex_bytes(value)?),
-            _ => return Err("dbg-write requires target=<id> offset=<bytes> hex=<...>".to_string()),
-        }
-    }
-    Ok(DebugWriteCommand {
-        target_id: target_id
-            .ok_or_else(|| "dbg-write requires target=<id> offset=<bytes> hex=<...>".to_string())?,
-        offset: offset
-            .ok_or_else(|| "dbg-write requires target=<id> offset=<bytes> hex=<...>".to_string())?,
-        bytes: bytes
-            .ok_or_else(|| "dbg-write requires target=<id> offset=<bytes> hex=<...>".to_string())?,
-    })
 }
 
 pub(super) fn parse_cache_config_args(
@@ -353,7 +269,6 @@ pub(super) fn parse_create_memory_disk_args(args: &[&str]) -> AppResult<CreateLo
     let (key, value) = split_key_value(first)?;
     let source = match key {
         "size" => CreateLocalDiskSource::SizeMib(parse_u64_value(Some(value), "size mib")?),
-        "smid" => CreateLocalDiskSource::SharedMemoryId(parse_u64_value(Some(value), "smid")?),
         _ => return Err(CREATE_MEMORY_TARGET_USAGE.to_string()),
     };
     let options = parse_create_disk_options(&args[1..], CREATE_MEMORY_TARGET_USAGE)?;
@@ -551,41 +466,4 @@ fn split_key_value(text: &str) -> AppResult<(&str, &str)> {
         return Err(format!("invalid argument: {}", text));
     };
     Ok((key, value))
-}
-
-fn parse_length_value(value: &str) -> AppResult<usize> {
-    let length = parse_u64_value(Some(value), "length")?;
-    usize::try_from(length).map_err(|_| "length-too-large".to_string())
-}
-
-fn parse_hex_bytes(text: &str) -> AppResult<Vec<u8>> {
-    let normalized = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .unwrap_or(text)
-        .bytes()
-        .filter(|byte| !matches!(byte, b'-' | b'_' | b':'))
-        .collect::<Vec<_>>();
-    if normalized.is_empty() {
-        return Err("hex must not be empty".to_string());
-    }
-    if normalized.len() % 2 != 0 {
-        return Err("hex length must be even".to_string());
-    }
-    let mut bytes = Vec::with_capacity(normalized.len() / 2);
-    for pair in normalized.chunks_exact(2) {
-        let high = parse_hex_nibble(pair[0])?;
-        let low = parse_hex_nibble(pair[1])?;
-        bytes.push((high << 4) | low);
-    }
-    Ok(bytes)
-}
-
-fn parse_hex_nibble(value: u8) -> AppResult<u8> {
-    match value {
-        b'0'..=b'9' => Ok(value - b'0'),
-        b'a'..=b'f' => Ok(value - b'a' + 10),
-        b'A'..=b'F' => Ok(value - b'A' + 10),
-        _ => Err(format!("invalid hex digit: {}", char::from(value))),
-    }
 }

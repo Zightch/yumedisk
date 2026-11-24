@@ -593,3 +593,7 @@ I/O 的端到端延迟还能压掉多少”。
 `DEFAULT_READ_WORKER_COUNT = 1`。共享环的结论是：方向可行，但必须先把
 读写锁调度、空闲通知和批生命周期做成独立设计，不能在当前 batch/IOCTL
 结构上直接打补丁。后续如果继续，应单独立项，而不是混在 1.5 倍收口里。
+
+> 2026-11-24 补注：`SharedMemory` 已从项目中移除，dense 盘改为自有 `Vec<u8>`，
+> 不再共享 section。第 13 节表中 dense 的 60.2k 是旧 section 直连数据；移除后
+> 同一 VM 上 dense 4K Q32 读约 20.6k IOPS、写约 7.9k IOPS。

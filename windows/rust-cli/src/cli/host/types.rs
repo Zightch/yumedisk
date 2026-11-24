@@ -17,7 +17,6 @@ pub struct CreateLocalDiskRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateLocalDiskSource {
     SizeMib(u64),
-    SharedMemoryId(u64),
     FilePath(String),
 }
 
@@ -25,18 +24,6 @@ pub enum CreateLocalDiskSource {
 pub enum RemoveTargetSelector {
     All,
     One(u32),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoveSharedMemorySelector {
-    All,
-    One(u64),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreateSharedMemoryResult {
-    pub smid: u64,
-    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,5 +41,4 @@ pub struct NetworkMountResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostManagedDiskEvent {
     pub event: ManagedDiskEvent,
-    pub preserved_smid: Option<u64>,
 }

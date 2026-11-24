@@ -5,6 +5,7 @@
 //! `MediaDiagnostics`; they keep no adapter logic of their own.
 
 mod dense_memory_media;
+mod file_mapping;
 mod media_bounds;
 mod network;
 mod raw_file_media;

@@ -80,14 +80,6 @@ pub(super) fn print_debug(host: &CliHost) -> AppResult<()> {
             network_core::protocol::MAX_DATA_PLANE_RAW_BYTES
         );
     }
-    for shared in host.snapshot_shared_memory() {
-        println!(
-            "debug_shared_memory smid={}, size_bytes={}, bound_targets={}",
-            shared.smid,
-            shared.size_bytes,
-            format_target_list(&shared.bound_targets)
-        );
-    }
     Ok(())
 }
 
@@ -123,56 +115,29 @@ pub(super) fn print_runtime_help() {
     );
     println!("  nc [compress=<true|false>]");
     println!("                                     show or update network runtime config");
-    println!("  sm <size-mib>                      create one shared memory area");
     println!(
         "  mem size=<mib> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]"
     );
     println!("                                     create one denseMem disk");
-    println!(
-        "  mem smid=<id> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]"
-    );
-    println!("                                     create one disk from shared memory");
     println!(
         "  file <path> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]"
     );
     println!("                                     create one disk from an existing raw file");
     println!("  rm target=<id>                     remove one disk target");
     println!("  rm target=all                      remove all disk targets");
-    println!("  rm smid=<id>                       remove one shared memory area");
-    println!("  rm smid=all                        remove all shared memory areas");
     println!("  ls                                 list managed targets");
     println!("  stats                              print aggregated AppKernel counters");
     println!("  debug                              print backend snapshot");
     println!("  diag start                         start YDDR diagnostic recording");
     println!("  diag status                        print YDDR and WinAPI provider status");
     println!("  diag stop                          stop and finalize diagnostic recording");
-    println!("  dbg-read target=<id> offset=<bytes> length=<bytes>");
-    println!("                                     read raw bytes from shared local backing");
-    println!("  dbg-write target=<id> offset=<bytes> hex=<...>");
-    println!("                                     write raw bytes into shared local backing");
     println!("  exit                               close session and quit");
 }
 
 pub(super) fn bool_to_text(value: bool) -> &'static str {
-    if value { "true" } else { "false" }
-}
-
-pub(super) fn encode_hex(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut text, "{:02X}", byte);
+    if value {
+        "true"
+    } else {
+        "false"
     }
-    text
-}
-
-fn format_target_list(targets: &[u32]) -> String {
-    if targets.is_empty() {
-        return "none".to_string();
-    }
-    targets
-        .iter()
-        .map(|target_id| target_id.to_string())
-        .collect::<Vec<_>>()
-        .join(",")
 }

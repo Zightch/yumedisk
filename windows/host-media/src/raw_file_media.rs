@@ -7,8 +7,8 @@ use std::sync::Mutex;
 
 use backend_rust::BackendError;
 use backend_rust::Media;
-use backend_rust::SharedMemory;
 
+use crate::file_mapping::FileMapping;
 use crate::media_bounds::align_up_capacity_bytes;
 use crate::media_bounds::validate_range;
 use crate::media_bounds::visible_backed_length;
@@ -36,7 +36,7 @@ pub struct RawFileMedia {
     /// File-backed section shared with the miniport for page-direct delivery.
     /// `None` keeps the media on the locked copy path (for example when the
     /// file length is not sector-aligned or the section cannot be created).
-    mapping: Option<SharedMemory>,
+    mapping: Option<FileMapping>,
     actual_size_bytes: u64,
     size_bytes: u64,
     read_only: bool,
@@ -85,7 +85,7 @@ impl RawFileMedia {
         path. Failure to create the section is not fatal: the disk still
         works through read_locked/write_locked. */
         let mapping = if actual_size_bytes == size_bytes {
-            SharedMemory::from_file(&file, size_bytes, !read_only).ok()
+            FileMapping::new(&file, size_bytes, !read_only).ok()
         } else {
             None
         };
@@ -203,7 +203,7 @@ impl Media for RawFileMedia {
         Some(unsafe { mapping.as_ptr().add(begin) })
     }
 
-    fn shared_memory_handle(&self) -> Option<u64> {
+    fn media_section_handle(&self) -> Option<u64> {
         /* The miniport locks the section writable for its direct copy. A
         read-only media therefore keeps the section private and uses the
         source-pointer path instead of the page-direct write path. Large
@@ -212,7 +212,7 @@ impl Media for RawFileMedia {
         if self.read_only || self.size_bytes > RAW_FILE_DIRECT_MAX_BYTES {
             return None;
         }
-        self.mapping.as_ref().map(SharedMemory::handle)
+        self.mapping.as_ref().map(FileMapping::handle)
     }
 
     fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> {
@@ -478,7 +478,7 @@ mod tests {
 
         let media =
             RawFileMedia::open(&path, false, 512).expect("open raw file media should succeed");
-        assert!(media.shared_memory_handle().is_some());
+        assert!(media.media_section_handle().is_some());
 
         let payload = vec![0xA5u8; 4096];
         let target = media
