@@ -1,0 +1,72 @@
+# 文件盘 mmap 与页直接交付（2026-11-24）
+
+`RawFileMedia` 以前只走 `read_locked` / `write_locked`，每次 I/O 都要经过
+AppKernel 批处理和文件句柄读写。本轮把文件映射成 section，交给 SCSI 微端口的
+`MediaSection` 直接映射；小文件盘的读 SRB 和写 ack 可以完全绕过 AppKernel
+的载荷拷贝。
+
+## 1. 实现
+
+- `SharedMemory::from_file()`：用 `CreateFileMappingW` 把已打开的 RAW 文件
+  建成 file-backed section，宿主侧 `MapViewOfFile` 得到同一组页。
+- `RawFileMedia` 增加 `mapping: Option<SharedMemory>`：
+  - `read_locked` / `write_locked` 直接 memcpy 映射视图；
+  - `source_ptr` / `target_ptr` 返回映射地址，写路径由微端口直接拷到文件页；
+  - `shared_memory_handle` 把小文件的 section 交给 `YUMEDISK_CREATE_DISK.MediaSection`；
+  - `adopt_pending` 和 `Drop` 调用 `FlushViewOfFile` + `File::sync_all`，保证
+    直接写和 mmap 写最终落盘。
+- **直接交付上限 1 GiB**：微端口在 `DiskHandleCreateDisk` 会
+  `MmProbeAndLockPages` 锁住整个 section。9 GiB 文件会让创建阶段一次性
+  page-in 整盘并卡住系统，所以大于 1 GiB 的文件只保留宿主侧 mmap，不把
+  section 交给微端口，继续走 locked 拷贝路径。
+- **只读文件不共享 section**：微端口的锁页按可写方式做，只读 section 会让
+  创建失败；只读盘保留 `source_ptr`（AppKernel 侧直接读指针），但不走
+  页直接写。
+
+## 2. 实测
+
+640 MiB RAW 文件盘，512 MiB 测试文件，DiskSpd 2.3.0，`-d8 -W2 -Su -L -t1`，
+每个用例 2 轮：
+
+| 用例 | locked 路径（第 13 节基线） | mmap + 页直接交付 |
+| --- | ---: | ---: |
+| 4K Q1 读 IOPS | 4.6k–5.0k | 55.4k / 59.7k |
+| 4K Q32 读 IOPS | 4.4k–5.7k | 60.1k / 52.3k |
+| 4K Q1 写 IOPS | 约 5.2k | 52.1k / 54.6k |
+| 4K Q32 写 IOPS | 约 5.3k | 53.5k / 52.4k |
+| 1M Q1 读 MB/s | 约 0.8k | 6873 |
+| 1M Q8 读 MB/s | 约 0.8k | 6294 |
+| 1M Q1 写 MB/s | 约 0.6k | 10060 |
+| 1M Q8 写 MB/s | 约 0.7k | 6902 |
+
+4K 随机读写从约 5k 提升到 **52k–60k IOPS**，已经接近 dense 内存盘的
+60k 量级；1M 顺序读写从约 0.8 GB/s 提升到 **6.3–10 GB/s**。
+
+## 3. 数据完整性
+
+在 640 MiB 盘上写入 `persist.bin`（64 MiB，末段 64 字节非零），记录
+SHA-256：
+
+`1214D9CDEEE54711B491A2BD3F00777B4B93491B2DDA313CAA2EB2B511099754`
+
+退出 rust-cli（触发 `RawFileMedia::Drop` 的 `FlushViewOfFile` + `sync_all`），
+重新用同一镜像建盘后再读，哈希一致，说明直接写和 mmap 写都能落盘。
+
+## 4. 边界
+
+- **大于 1 GiB**：section 不交给微端口，避免创建时锁整盘；宿主侧仍用 mmap，
+  locked 路径的吞吐会比文件句柄路径好，但没有页直接交付。
+- **只读文件**：source pointer 可用，target pointer 为 `None`；不会误写。
+- **非扇区对齐的文件长度**：只有 `actual_size == aligned_size` 才建 mapping；
+  否则保留原来的零填充尾部语义和文件句柄路径。
+- **写回时机**：直接写落在 file cache 的脏页里，`Drop`/`adopt_pending` 时
+  flush；不是每条 SRB 都 `FlushFileBuffers`。这和 mmap 的常规语义一致，
+  但如果要求每笔写立即落盘，需要另外加 write-through 策略。
+
+## 5. 大文件与只读补充
+
+- 9 GiB 文件盘（超过 1 GiB 直接交付上限）：创建不再卡住；宿主侧 mmap
+  仍生效，4K Q32 读约 7.9k IOPS、1M 写约 3.0 GB/s，高于文件句柄路径但
+  低于小文件的页直接交付。
+- 640 MiB 只读文件盘：不共享 section，`source_ptr` 仍可让 AppKernel 把
+  ack 直接指向映射页；4K Q32 读约 19k IOPS，写被 SCSI 只读标志拒绝。
