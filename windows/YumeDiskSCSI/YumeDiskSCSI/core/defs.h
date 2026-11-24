@@ -126,15 +126,12 @@ typedef struct _YUME_DISK {
     UINT64 SectorCount;
     UINT32 SectorSize;
     UINT32 ReadSplitBytes;
-    /* Media section mapped into system space. When MediaBase is set and at
-       least one chunk is locked, read and write SRBs are served from this view
-       instead of the batch queue. The pages are locked at create time
-       (MediaMdls), so the copy is safe in HwStartIo without a worker thread.
+    /* Media section mapped into system space. When MediaBase is set, read and
+       write SRBs are served from this view instead of the batch queue. The
+       view stays pageable; the PASSIVE_LEVEL media worker performs the copy.
        MediaRundown keeps the view alive until every direct I/O has left. */
     PVOID MediaBase;
-    PMDL* MediaMdls;
-    ULONG MediaMdlCount;
-    /* Bytes actually locked, which is also the bound the direct path checks. */
+    /* Bytes covered by the mapped view. */
     UINT64 MediaSize;
     EX_RUNDOWN_REF MediaRundown;
     BOOLEAN Configured;
@@ -244,6 +241,20 @@ typedef struct _YUME_FLUSH_REQUEST {
     BOOLEAN Stop;
 } YUME_FLUSH_REQUEST, *PYUME_FLUSH_REQUEST;
 
+/* One direct media SRB waiting for the PASSIVE_LEVEL media worker. The view
+   is pageable for large files, so it cannot be copied in HwStartIo. */
+typedef struct _YUME_MEDIA_REQUEST {
+    LIST_ENTRY Link;
+    PVOID DeviceExtension;
+    PSTORAGE_REQUEST_BLOCK Srb;
+    UCHAR TargetId;
+    BOOLEAN Write;
+    BOOLEAN WriteCounted;
+    UINT64 Instance;
+    UINT64 Lba;
+    ULONG DataLength;
+} YUME_MEDIA_REQUEST, *PYUME_MEDIA_REQUEST;
+
 typedef struct _DEVICE_CONTEXT {
     KSPIN_LOCK SessionLock;
     /* Direct control endpoint handed over by YumeDiskKMDF, see
@@ -261,6 +272,13 @@ typedef struct _DEVICE_CONTEXT {
     HANDLE FlushThreadHandle;
     PVOID FlushThreadObject;
     volatile LONG FlushStop;
+    /* media worker: pageable large-file direct copies at PASSIVE_LEVEL */
+    KSPIN_LOCK MediaQueueLock;
+    LIST_ENTRY MediaQueue;
+    KEVENT MediaQueueEvent;
+    HANDLE MediaThreadHandle;
+    PVOID MediaThreadObject;
+    volatile LONG MediaStop;
     UINT64 CurrentSessionId;
     volatile LONG64 NextEventId;
     YUME_DISK Disk[YUMEDISK_MAX_TARGETS];

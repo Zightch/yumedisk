@@ -14,29 +14,25 @@ mod parse;
 mod reap;
 
 use self::output::bool_to_text;
-use self::output::encode_hex;
 use self::output::print_cache_config;
 use self::output::print_debug;
 use self::output::print_managed_disks;
 use self::output::print_network_config;
 use self::output::print_runtime_help;
 use self::output::print_stats;
-use self::parse::CacheConfigCommand;
-use self::parse::DiagnosticCommand;
-use self::parse::NetworkConfigCommand;
-use self::parse::RemoveCommand;
 use self::parse::dense_memory_warning;
 use self::parse::parse_auth_args;
 use self::parse::parse_cache_config_args;
 use self::parse::parse_create_file_disk_args;
 use self::parse::parse_create_memory_disk_args;
-use self::parse::parse_debug_read_args;
-use self::parse::parse_debug_write_args;
 use self::parse::parse_diagnostic_command;
 use self::parse::parse_network_config_args;
 use self::parse::parse_remove_args;
-use self::parse::parse_u64_value;
 use self::parse::tokenize_command_line;
+use self::parse::CacheConfigCommand;
+use self::parse::DiagnosticCommand;
+use self::parse::NetworkConfigCommand;
+use self::parse::RemoveCommand;
 use self::reap::reap_dead_network_disks;
 use self::reap::reap_host_disk_events;
 use self::reap::reap_host_responses;
@@ -190,45 +186,6 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
             print_debug(host)?;
             Ok(LoopControl::Continue)
         }
-        "dbg-read" => {
-            let request = parse_debug_read_args(args)?;
-            let bytes =
-                host.debug_read_target_bytes(request.target_id, request.offset, request.length)?;
-            println!(
-                "dbg-read target={}, offset={}, length={}, hex={}",
-                request.target_id,
-                request.offset,
-                bytes.len(),
-                encode_hex(&bytes)
-            );
-            Ok(LoopControl::Continue)
-        }
-        "dbg-write" => {
-            let request = parse_debug_write_args(args)?;
-            host.debug_write_target_bytes(request.target_id, request.offset, &request.bytes)?;
-            println!(
-                "dbg-write target={}, offset={}, length={}",
-                request.target_id,
-                request.offset,
-                request.bytes.len()
-            );
-            Ok(LoopControl::Continue)
-        }
-        "sm" => {
-            if args.len() != 1 {
-                return Err("sm requires <size-mib>".to_string());
-            }
-            let size_mib = parse_u64_value(args.first().copied(), "size mib")?;
-            if let Some(warning) = dense_memory_warning(size_mib) {
-                eprintln!("{warning}");
-            }
-            let result = host.create_shared_memory(size_mib)?;
-            println!(
-                "created smid={}, size_bytes={}",
-                result.smid, result.size_bytes
-            );
-            Ok(LoopControl::Continue)
-        }
         "mem" => {
             let request = parse_create_memory_disk_args(args)?;
             if let CreateLocalDiskSource::SizeMib(size_mib) = &request.source {
@@ -307,10 +264,6 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
                 RemoveCommand::Target(target_selector) => {
                     let removed = host.remove_targets(target_selector)?;
                     println!("removed_targets={}", removed.len());
-                }
-                RemoveCommand::SharedMemory(smid_selector) => {
-                    let removed = host.remove_shared_memory(smid_selector)?;
-                    println!("removed_smid={}", removed.len());
                 }
             }
             Ok(LoopControl::Continue)

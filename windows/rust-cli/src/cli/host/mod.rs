@@ -4,7 +4,6 @@ use backend_rust::DebugSnapshot;
 use backend_rust::ManagedDiskSnapshot;
 use network_core::config::NetworkRuntimeConfig;
 
-use crate::cli::local::SharedMemoryRegistry;
 use crate::diagnostics::SnapshotRegistrations;
 use host_media::NetworkCacheDefaults;
 
@@ -17,16 +16,12 @@ mod types;
 pub use self::types::AppResult;
 pub use self::types::CreateLocalDiskRequest;
 pub use self::types::CreateLocalDiskSource;
-pub use self::types::RemoveSharedMemorySelector;
 pub use self::types::RemoveTargetSelector;
 
-use self::media::mib_to_bytes;
 use self::mount::NetworkMountRegistry;
-use self::types::CreateSharedMemoryResult;
 
 pub struct CliHost {
     context: BackendContext,
-    shared_memory: SharedMemoryRegistry,
     network_mounts: NetworkMountRegistry,
     network_cache_defaults: NetworkCacheDefaults,
     network_runtime_config: NetworkRuntimeConfig,
@@ -59,7 +54,6 @@ impl CliHost {
 
         Ok(Self {
             context,
-            shared_memory: SharedMemoryRegistry::default(),
             network_mounts,
             network_cache_defaults: NetworkCacheDefaults::default(),
             network_runtime_config: NetworkRuntimeConfig::default(),
@@ -148,12 +142,6 @@ impl CliHost {
             return Err(error_text);
         }
         Ok(snapshot)
-    }
-
-    pub fn create_shared_memory(&mut self, size_mib: u64) -> AppResult<CreateSharedMemoryResult> {
-        let size_bytes = mib_to_bytes(size_mib)?;
-        let smid = self.shared_memory.create_shared_memory(size_bytes)?;
-        Ok(CreateSharedMemoryResult { smid, size_bytes })
     }
 }
 

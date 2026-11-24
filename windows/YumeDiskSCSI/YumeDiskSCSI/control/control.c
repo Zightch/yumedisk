@@ -127,8 +127,6 @@ DiskHandleCreateDisk(
     PYUME_DISK disk;
     UINT64 diskSize;
     PVOID mediaBase;
-    PMDL* mediaMdls;
-    ULONG mediaMdlCount;
     SIZE_T mediaSize;
     NTSTATUS status;
     KIRQL oldIrql;
@@ -166,8 +164,6 @@ DiskHandleCreateDisk(
     diskSize = request->SectorCount * request->SectorSize;
 
     mediaBase = NULL;
-    mediaMdls = NULL;
-    mediaMdlCount = 0;
     mediaSize = 0;
     if (request->MediaSection != 0ull) {
         mediaSize = (SIZE_T)diskSize;
@@ -185,21 +181,9 @@ DiskHandleCreateDisk(
             return STATUS_INVALID_PARAMETER;
         }
 
-        /* Locking the section pages is what allows the direct copy to run in
-           HwStartIo: a pageable view would fault at raised IRQL. If the lock
-           fails the disk still works through the batch queue, so this is not
-           fatal. */
-        if (!NT_SUCCESS(DiskMediaLockView(
-                mediaBase,
-                diskSize,
-                &mediaMdls,
-                &mediaMdlCount))) {
-            mediaMdls = NULL;
-            mediaMdlCount = 0;
-            MmUnmapViewInSystemSpace(mediaBase);
-            mediaBase = NULL;
-            mediaSize = 0;
-        }
+        /* The view stays pageable for every media, file or memory. All direct
+           SRBs are copied by the PASSIVE_LEVEL media worker, so create never
+           locks the whole image. */
     }
 
     /* 递增实例号并清空旧实例的队列/latch；此后旧实例的异步结算看到实例号
@@ -213,8 +197,6 @@ DiskHandleCreateDisk(
     disk->ReadOnly = request->ReadOnly != 0u ? TRUE : FALSE;
     KeAcquireSpinLock(&disk->BufferLock, &oldIrql);
     disk->MediaBase = mediaBase;
-    disk->MediaMdls = mediaMdls;
-    disk->MediaMdlCount = mediaMdlCount;
     /* The direct path bounds requests by what is actually locked, not by the
        page-aligned size of the mapped view. */
     disk->MediaSize = (mediaBase != NULL) ? diskSize : 0;

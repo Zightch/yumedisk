@@ -59,7 +59,7 @@ pub trait Media: Send + Sync + 'static {
     /// map the same pages and serve read and write SRBs directly. `None` keeps
     /// the disk on the batch queue. Implementations must keep the section
     /// alive for the life of the media.
-    fn shared_memory_handle(&self) -> Option<u64> {
+    fn media_section_handle(&self) -> Option<u64> {
         None
     }
 }

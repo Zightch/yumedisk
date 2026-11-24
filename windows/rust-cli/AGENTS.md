@@ -18,8 +18,6 @@
 - `src/network/`
   - `mod.rs`：`host_media::NetworkMedia` 的 rust-cli 诊断适配与类型别名。
   - 网络连接、认证、会话和重连统一由 `network-core` 管理，本目录不再持有 media 实现。
-- `src/cli/local/`
-  - `memory/`：`denseMem` 介质、共享内存 registry 与快照。
 - `src/cli/host/`
   - `mod.rs`：`CliHost` 定义、session 开关、查询与配置入口。
   - `types.rs`：宿主层请求、选择器与结果 DTO。

@@ -4,28 +4,26 @@ use backend_rust::DiskConfig;
 use backend_rust::Media;
 use backend_rust::YUMEDISK_MAX_TARGETS;
 use backend_rust::YUMEDISK_MAX_USABLE_TARGET_ID;
+use network_core::client::compact_versions_for_cache;
 use network_core::client::AuthCredentials;
 use network_core::client::LogicalSessionId;
 use network_core::client::NetworkSessionRequest;
 use network_core::client::ReconnectPolicy;
-use network_core::client::compact_versions_for_cache;
 use network_core::config::NetworkRuntimeConfigHandle;
 use network_core::config::ServerUrl;
 
 use crate::NetworkMedia;
-use crate::cli::local::LocalBindingKind;
 
-use super::CliHost;
 use super::media::mib_to_bytes;
 use super::media::open_raw_file_media;
-use super::mount::MountedNetworkDisk;
 use super::mount::close_session_for_cleanup;
+use super::mount::MountedNetworkDisk;
 use super::types::AppResult;
 use super::types::CreateLocalDiskRequest;
 use super::types::CreateLocalDiskSource;
 use super::types::NetworkMountResult;
-use super::types::RemoveSharedMemorySelector;
 use super::types::RemoveTargetSelector;
+use super::CliHost;
 
 impl CliHost {
     pub fn create_local_disk(&mut self, request: CreateLocalDiskRequest) -> AppResult<u32> {
@@ -42,26 +40,12 @@ impl CliHost {
             return Err("no-free-target".to_string());
         }
 
-        let (media, disk_size_bytes, source_read_only, binding) = match source {
+        let (media, disk_size_bytes, source_read_only) = match source {
             CreateLocalDiskSource::SizeMib(size_mib) => {
                 let size_bytes = mib_to_bytes(size_mib)?;
-                let (media, prepared_size, binding) =
-                    self.shared_memory.prepare_dedicated_media(size_bytes)?;
-                (
-                    Box::new(media) as Box<dyn Media>,
-                    prepared_size,
-                    false,
-                    Some(binding),
-                )
-            }
-            CreateLocalDiskSource::SharedMemoryId(smid) => {
-                let (media, size_bytes) = self.shared_memory.prepare_shared_media(smid)?;
-                (
-                    Box::new(media) as Box<dyn Media>,
-                    size_bytes,
-                    false,
-                    Some(LocalBindingKind::Shared { smid }),
-                )
+                let media = host_media::DenseMemoryMedia::new(size_bytes)
+                    .map_err(|error| error.to_string())?;
+                (Box::new(media) as Box<dyn Media>, size_bytes, false)
             }
             CreateLocalDiskSource::FilePath(file_path) => {
                 let media = open_raw_file_media(&file_path, read_only)?;
@@ -71,7 +55,6 @@ impl CliHost {
                     Box::new(media) as Box<dyn Media>,
                     size_bytes,
                     source_read_only,
-                    None,
                 )
             }
         };
@@ -97,18 +80,6 @@ impl CliHost {
             return Err(error_text);
         }
 
-        if let Some(binding) = binding {
-            if let Err(error) = self
-                .shared_memory
-                .register_target_binding(target_id, binding)
-            {
-                let mut remove_error = String::new();
-                let _ = self
-                    .context
-                    .remove_managed_disk_with_media(target_id, Some(&mut remove_error));
-                return Err(error);
-            }
-        }
         Ok(target_id)
     }
 
@@ -265,7 +236,6 @@ impl CliHost {
         }
         self.network_mounts.unregister_matrix_session(target_id);
         self.network_mounts.clear_cleanup_mark(target_id);
-        self.shared_memory.unbind_target(target_id, false);
         self.disabled_targets.remove(&target_id);
 
         Ok(())
@@ -288,19 +258,6 @@ impl CliHost {
         Ok(target_ids)
     }
 
-    pub fn remove_shared_memory(
-        &mut self,
-        selector: RemoveSharedMemorySelector,
-    ) -> AppResult<Vec<u64>> {
-        match selector {
-            RemoveSharedMemorySelector::All => self.shared_memory.remove_all_shared_memory(),
-            RemoveSharedMemorySelector::One(smid) => {
-                self.shared_memory.remove_shared_memory(smid)?;
-                Ok(vec![smid])
-            }
-        }
-    }
-
     pub(super) fn remove_all_disks_for_shutdown(&mut self) {
         let target_ids = self
             .context
@@ -317,7 +274,6 @@ impl CliHost {
             drop(media);
             let _ = self.network_mounts.take(target_id);
             self.network_mounts.clear_cleanup_mark(target_id);
-            self.shared_memory.unbind_target(target_id, false);
         }
     }
 

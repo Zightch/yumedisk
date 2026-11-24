@@ -186,7 +186,7 @@ impl BackendContext {
             return Err(media);
         }
 
-        let media_section = media.shared_memory_handle().unwrap_or(0);
+        let media_section = media.media_section_handle().unwrap_or(0);
         let runtime = Arc::new(RwLock::new(DiskRuntime::new(
             Arc::clone(&self.inner),
             &disk_config,

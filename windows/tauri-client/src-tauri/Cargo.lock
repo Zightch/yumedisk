@@ -263,7 +263,6 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "thiserror 2.0.18",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1625,6 +1624,7 @@ dependencies = [
  "backend_rust",
  "cache",
  "network_core",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

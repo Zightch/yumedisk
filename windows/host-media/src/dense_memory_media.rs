@@ -1,10 +1,10 @@
+use std::cell::UnsafeCell;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::RwLock;
 
 use backend_rust::BackendError;
 use backend_rust::Media;
-use backend_rust::SharedMemory;
 
 use crate::media_bounds::validate_range;
 
@@ -27,16 +27,53 @@ impl fmt::Display for DenseMemoryMediaError {
 
 impl std::error::Error for DenseMemoryMediaError {}
 
-/// Dense memory disk backed by one shared section.
+/// Dense memory disk backed by one owned buffer.
 ///
-/// The section is created once at the requested size and never resized, so the
-/// mapping address stays stable for the direct-pointer path. `Clone` keeps
-/// every clone pointed at the same section; that is how `rust-cli` shares one
-/// media between sibling targets.
+/// The allocation is created once at the requested size and never resized, so
+/// its address stays stable for the direct-pointer path. `Clone` keeps every
+/// clone pointed at the same allocation; sibling targets can share the media.
 #[derive(Debug, Clone)]
 pub struct DenseMemoryMedia {
     size_bytes: u64,
-    buffer: Arc<RwLock<SharedMemory>>,
+    buffer: Arc<RwLock<DenseBuffer>>,
+}
+
+struct DenseBuffer {
+    bytes: UnsafeCell<Box<[u8]>>,
+}
+
+// All access is serialized by the media's RwLock or by the AppKernel lease
+// contract; the allocation itself never moves.
+unsafe impl Send for DenseBuffer {}
+unsafe impl Sync for DenseBuffer {}
+
+impl fmt::Debug for DenseBuffer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes: &[u8] = unsafe { &*self.bytes.get() };
+        formatter
+            .debug_struct("DenseBuffer")
+            .field("len", &bytes.len())
+            .finish()
+    }
+}
+
+impl DenseBuffer {
+    fn new(len: usize) -> Result<Self, DenseMemoryMediaError> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| DenseMemoryMediaError::AllocationFailed)?;
+        bytes.resize(len, 0u8);
+        Ok(Self {
+            bytes: UnsafeCell::new(bytes.into_boxed_slice()),
+        })
+    }
+
+    fn as_ptr(&self) -> *mut u8 {
+        // SAFETY: the allocation is fixed and callers obey the media lease
+        // contract; the RwLock is the outer synchronization point.
+        unsafe { (*self.bytes.get()).as_mut_ptr() }
+    }
 }
 
 impl DenseMemoryMedia {
@@ -44,8 +81,9 @@ impl DenseMemoryMedia {
         let _ = usize::try_from(size_bytes)
             .map_err(|_| DenseMemoryMediaError::SizeExceedsProcessLimit)?;
 
-        let buffer =
-            SharedMemory::new(size_bytes).map_err(|_| DenseMemoryMediaError::AllocationFailed)?;
+        let len = usize::try_from(size_bytes)
+            .map_err(|_| DenseMemoryMediaError::SizeExceedsProcessLimit)?;
+        let buffer = DenseBuffer::new(len)?;
 
         Ok(Self {
             size_bytes,
@@ -80,7 +118,7 @@ impl Media for DenseMemoryMedia {
     fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> {
         let begin = self.range(offset, length).ok()?;
         let memory = self.buffer.read().expect("dense memory media poisoned");
-        // The mapping address never changes; the caller holds a read lease
+        // The buffer address never changes; the caller holds a read lease
         // that keeps commits out for as long as it reads through this pointer.
         Some(unsafe { memory.as_ptr().add(begin) })
     }
@@ -98,18 +136,13 @@ impl Media for DenseMemoryMedia {
         let begin = self.range(offset, data.len())?;
         let memory = self.buffer.read().expect("dense memory media poisoned");
         unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), memory.as_ptr().add(begin), data.len());
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                memory.as_ptr().add(begin),
+                data.len(),
+            );
         }
         Ok(())
-    }
-
-    fn shared_memory_handle(&self) -> Option<u64> {
-        Some(
-            self.buffer
-                .read()
-                .expect("dense memory media poisoned")
-                .handle(),
-        )
     }
 }
 
@@ -148,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn clones_share_the_same_section() {
+    fn clones_share_the_same_buffer() {
         let media = DenseMemoryMedia::new(4096).expect("dense media should be created");
         let sibling = media.clone();
 
@@ -161,6 +194,5 @@ mod tests {
             .read_locked(16, &mut readback)
             .expect("read should succeed");
         assert_eq!(readback, [0xAA, 0xBB]);
-        assert_eq!(sibling.shared_memory_handle(), media.shared_memory_handle());
     }
 }

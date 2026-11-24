@@ -40,7 +40,6 @@
 - `BackendDiagnosticHandle`
 - `BackendError`
 - `Media`
-- `SharedMemory`
 - `AdoptOutcome`
 - `StopSettleOutcome`
 - `SessionConfig`
@@ -57,8 +56,6 @@
 - `AkStatusCode`
 - `DebugSnapshot`
 - `ComponentVersionSnapshot`
-
-`SharedMemory` 只在 `target_os = "windows"` 下导出。
 
 ### 2.2 常量
 
@@ -117,7 +114,7 @@ pub trait Media: Send + Sync + 'static {
     fn discard_pending(&self) {}
     fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> { ... }
     fn adopted_count(&self) -> usize { 0 }
-    fn shared_memory_handle(&self) -> Option<u64> { None }
+    fn media_section_handle(&self) -> Option<u64> { None }
 }
 ```
 
@@ -134,14 +131,14 @@ pub trait Media: Send + Sync + 'static {
 | `discard_pending` | 应用冷拔或停止同步时调用。介质丢弃未写回的数据，`Drop` 不再等待提交 |
 | `adopt_pending` | 系统弹出时接管“已 ack、未提交”的 staging 记录。默认实现按顺序 `write_locked` 并返回条数；网络介质把记录排入自己的 worker 后立即返回 |
 | `adopted_count` | 接管缓冲里还没写到后端的记录数。它和 `cache_busy` 相互独立 |
-| `shared_memory_handle` | 介质页所在 section 的句柄，用于建盘时把 section 交给微端口。`None` 表示该盘不能直通 |
+| `media_section_handle` | 介质自己的 section 句柄，用于建盘时把页交给微端口。`None` 表示该盘不能直通；句柄由介质自己创建和维护 |
 
 直通与接管相关的固定约束：
 
 - `source_ptr` / `target_ptr` 返回的地址在整块盘生命周期内不能移动。实现不得在之后重映射或释放那段内存。
 - 返回 `Some` 之后的一次调用占一笔租约，直到 `BackendRust` 归还。租约期间不能有提交写覆盖同一段。
 - `source_ptr` 与 `target_ptr` 的冲突由 `BackendRust` 用两个计数互相退让处理；介质本身不需要再做这件事。
-- `shared_memory_handle` 返回非 `0` 时，section 的生命周期必须覆盖整块盘，删盘之后才能关闭。
+- `media_section_handle` 返回非 `0` 时，section 的生命周期必须覆盖整块盘，删盘之后才能关闭；`BackendRust` 不创建也不持有这个 section。
 - `adopt_pending` 返回 `Err` 时，`BackendRust` 把记录原样放回 staging，并让接管失败；调用方不能删除 target。
 - `adopt_pending` 成功后记录已经离开 staging，`BackendRust` 同步扣减 `pending_write_fragments`。
 
@@ -382,31 +379,6 @@ pub fn notify_managed_disk_data_changed(
 | `appkernel_stats_available` 加七个 `u64` 计数 | `AK_SESSION_STATS` 的原值 |
 
 把 `*_available` 的 `false` 当成“这次没取到”，不要当成 `0`。
-
-## 9. 共享内存
-
-`SharedMemory` 封装一块 pagefile-backed section，并把它映射在固定地址：
-
-```rust
-SharedMemory::new(size_bytes) -> io::Result<SharedMemory>
-len() -> usize
-is_empty() -> bool
-as_ptr() -> *mut u8
-handle() -> u64
-```
-
-用途：
-
-- 稠密内存盘用它承载整盘数据。
-- `handle()` 的返回值填进 `Media::shared_memory_handle()`，最终进 `AK_DISK_PARAMS.MediaSection`，
-  由微端口映射同一批页，读写不再经过用户态。
-
-约束：
-
-- 映射地址在整个对象生命周期内不变，`as_ptr()` 可以直接交给 `source_ptr` / `target_ptr`。
-- 容量必须是 `> 0` 且能放进 `usize`，否则返回 `InvalidInput`。
-- `Drop` 负责解除映射并关闭句柄；盘还在用的时候不能提前 drop。
-- 稠密盘的物理页从建盘起常驻，创建 2 GiB 稠密盘就会一直占用 2 GiB 提交。
 
 ## 10. 推荐调用流程
 

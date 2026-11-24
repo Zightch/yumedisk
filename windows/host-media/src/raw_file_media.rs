@@ -8,9 +8,11 @@ use std::sync::Mutex;
 use backend_rust::BackendError;
 use backend_rust::Media;
 
+use crate::file_mapping::FileMapping;
 use crate::media_bounds::align_up_capacity_bytes;
 use crate::media_bounds::validate_range;
 use crate::media_bounds::visible_backed_length;
+
 
 #[derive(Debug)]
 pub enum RawFileMediaError {
@@ -26,6 +28,10 @@ pub enum RawFileMediaError {
 
 pub struct RawFileMedia {
     file: Mutex<File>,
+    /// File-backed section shared with the miniport for page-direct delivery.
+    /// `None` keeps the media on the locked copy path (for example when the
+    /// file length is not sector-aligned or the section cannot be created).
+    mapping: Option<FileMapping>,
     actual_size_bytes: u64,
     size_bytes: u64,
     read_only: bool,
@@ -67,11 +73,24 @@ impl RawFileMedia {
                 ))
             })?;
 
+        let read_only = force_read_only || source_read_only;
+        /* A file-backed section lets the miniport serve SRBs straight from the
+        same pages. Only map when the file already covers the aligned
+        capacity; otherwise keep the zero-fill tail semantics on the locked
+        path. Failure to create the section is not fatal: the disk still
+        works through read_locked/write_locked. */
+        let mapping = if actual_size_bytes == size_bytes {
+            FileMapping::new(&file, size_bytes, !read_only).ok()
+        } else {
+            None
+        };
+
         Ok(Self {
             file: Mutex::new(file),
+            mapping,
             actual_size_bytes,
             size_bytes,
-            read_only: force_read_only || source_read_only,
+            read_only,
         })
     }
 
@@ -95,10 +114,23 @@ impl Media for RawFileMedia {
         }
         validate_range(self.size_bytes, offset, buffer.len())?;
 
-        let file_backed_length = visible_backed_length(self.actual_size_bytes, offset, buffer.len())
-            .ok_or(BackendError::InvalidParameter)?;
+        let file_backed_length =
+            visible_backed_length(self.actual_size_bytes, offset, buffer.len())
+                .ok_or(BackendError::InvalidParameter)?;
         if file_backed_length == 0 {
             buffer.fill(0);
+            return Ok(());
+        }
+
+        if let Some(mapping) = &self.mapping {
+            let begin = usize::try_from(offset).map_err(|_| BackendError::InvalidParameter)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    mapping.as_ptr().add(begin),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                );
+            }
             return Ok(());
         }
 
@@ -129,12 +161,78 @@ impl Media for RawFileMedia {
             return Ok(());
         }
 
+        if let Some(mapping) = &self.mapping {
+            let begin = usize::try_from(offset).map_err(|_| BackendError::InvalidParameter)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    mapping.as_ptr().add(begin),
+                    file_backed_length,
+                );
+            }
+            return Ok(());
+        }
+
         let file = self
             .file
             .lock()
             .expect("raw file media mutex should not be poisoned");
         write_all_at(&file, offset, &data[..file_backed_length])
             .map_err(|_| BackendError::InvalidParameter)
+    }
+
+    fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> {
+        let mapping = self.mapping.as_ref()?;
+        let begin = usize::try_from(offset).ok()?;
+        validate_range(self.size_bytes, offset, length).ok()?;
+        Some(unsafe { mapping.as_ptr().add(begin) })
+    }
+
+    fn target_ptr(&self, offset: u64, length: usize) -> Option<*mut u8> {
+        if self.read_only {
+            return None;
+        }
+        let mapping = self.mapping.as_ref()?;
+        let begin = usize::try_from(offset).ok()?;
+        validate_range(self.size_bytes, offset, length).ok()?;
+        Some(unsafe { mapping.as_ptr().add(begin) })
+    }
+
+    fn media_section_handle(&self) -> Option<u64> {
+        /* A read-only file-backed section cannot be mapped by the miniport's
+           system-space path on this stack. Keep it private and use the
+           source-pointer path for reads; writable files share the section and
+           are copied by the PASSIVE_LEVEL media worker. */
+        if self.read_only {
+            return None;
+        }
+        self.mapping.as_ref().map(FileMapping::handle)
+    }
+
+    fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> {
+        let count = writes.len();
+        for (offset, data) in writes {
+            self.write_locked(offset, &data)?;
+        }
+        self.flush();
+        Ok(count)
+    }
+}
+
+impl RawFileMedia {
+    fn flush(&self) {
+        if let Some(mapping) = &self.mapping {
+            let _ = mapping.flush();
+            if let Ok(file) = self.file.lock() {
+                let _ = file.sync_all();
+            }
+        }
+    }
+}
+
+impl Drop for RawFileMedia {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -356,6 +454,51 @@ mod tests {
             RawFileMedia::open(&path, false, 4096).expect("open raw file media should succeed");
         assert_eq!(media.size_bytes(), 8192);
         drop(media);
+
+        fs::remove_file(&path).expect("remove temp raw file should succeed");
+    }
+
+    #[test]
+    fn aligned_file_exposes_stable_direct_pointers() {
+        let path = temp_file_path("raw_file_direct");
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .expect("create temp raw file should succeed");
+        file.write_all(&vec![0u8; 8192])
+            .expect("write temp raw file should succeed");
+        drop(file);
+
+        let media =
+            RawFileMedia::open(&path, false, 512).expect("open raw file media should succeed");
+        assert!(media.media_section_handle().is_some());
+
+        let payload = vec![0xA5u8; 4096];
+        let target = media
+            .target_ptr(4096, payload.len())
+            .expect("aligned file should expose a write target");
+        unsafe {
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), target, payload.len());
+        }
+
+        let source = media
+            .source_ptr(4096, payload.len())
+            .expect("aligned file should expose a read source");
+        unsafe {
+            assert_eq!(*source.add(payload.len() - 1), 0xA5);
+        }
+
+        let mut readback = vec![0u8; payload.len()];
+        media
+            .read_locked(4096, &mut readback)
+            .expect("read should succeed");
+        assert_eq!(readback, payload);
+
+        media.flush();
+        drop(media);
+        let on_disk = fs::read(&path).expect("read back temp raw file should succeed");
+        assert_eq!(on_disk[4096], 0xA5);
 
         fs::remove_file(&path).expect("remove temp raw file should succeed");
     }

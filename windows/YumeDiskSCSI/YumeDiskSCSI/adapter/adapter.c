@@ -2,6 +2,7 @@
 #include <ntddstor.h>
 
 #include "..\queue\lifecycle\lifecycle.h"
+#include "..\media\media.h"
 
 #pragma warning(disable: 4100)
 #pragma warning(disable: 4189)
@@ -16,6 +17,7 @@ DiskFreeAdapterResources(
     ULONG index;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
+    DiskShutdownMediaWorker(extension);
     DiskShutdownFlushWorker(extension);
     DiskCompleteAllPending(DeviceExtension, STATUS_DEVICE_DOES_NOT_EXIST);
     DiskFreeQueuedState(DeviceExtension);
@@ -587,6 +589,7 @@ DiskInitializeAdapter(
 
     /* 实验开关：HwFindAdapter 里读到后会被这里清零，所以放在这里读。 */
     DiskInitializeFlushWorker(extension);
+    DiskInitializeMediaWorker(extension);
 
     KeInitializeSpinLock(&extension->SessionLock);
     KeInitializeSpinLock(&extension->ControlEndpointLock);
