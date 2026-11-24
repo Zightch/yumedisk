@@ -189,7 +189,7 @@ pub struct DiskConfig {
 | `queue_depth` | `96` | `> 0` | 队列深度 |
 | `write_slot_bytes` | `1048576` | `> 0` | 单写槽字节数 |
 | `read_split_bytes` | `0` | `0`，或 `>= sector_size` 且能整除 `sector_size` | 读 SRB 分片大小，`0` 表示不拆 |
-| `read_worker_count` | `4` | `> 0` | 读 worker 数 |
+| `read_worker_count` | `1` | `> 0` | 读 worker 数 |
 | `write_worker_count` | `4` | `> 0` | 写 worker 数 |
 | `ack_batch_max_ranges` | `96` | `1..=128` | 单次 ack 最多 range 数 |
 | `read_only` | `false` | `true/false` | 是否系统级只读 |
@@ -200,7 +200,11 @@ pub struct DiskConfig {
 `read_split_bytes` 只影响大于该值的读 SRB：`4096` 会把 1 MiB 读拆成 256 个 4 KiB 读事件。
 4 KiB 及以下的负载不要设这个值。
 
-worker 数默认取 `4`：读侧受设备读并发上限约束，写侧受批往返成本约束，两者都在 4 上比 8 更快。
+读 worker 默认取 `1`：当前盘以 `INQUIRY.RemovableMedia=TRUE` 暴露，classpnp 会把
+I/O 串行化，多读 worker 只会各挂一副 1 格批并增加提交/唤醒争用。实测 4K Q32
+随机读在文件盘上 4 worker 为 3.8k–5.1k IOPS，1 worker 为 6.5k–7.2k；直接页
+交付的 dense 盘两者持平。写 worker 仍默认取 `4`，写路径的批往返成本在 4 上
+比 8 更低。若以后切换到固定介质，需要把 `read_worker_count` 调回多值。
 每批槽数由 `AppKernel` 自己按起步值和 AIMD 决定，不靠 worker 数凑满批。
 
 `ack_batch_max_ranges` 的上限来自驱动侧 `YUMEDISK_WRITE_ACK_MAX_RANGES`（`128`），

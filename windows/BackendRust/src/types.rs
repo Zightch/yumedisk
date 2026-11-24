@@ -5,11 +5,16 @@ pub const DEFAULT_SECTOR_SIZE: u32 = SECTOR_ALIGNMENT_BYTES;
 pub const DEFAULT_QUEUE_DEPTH: u32 = 96;
 pub const DEFAULT_WRITE_SLOT_BYTES: u32 = 1024 * 1024;
 pub const DEFAULT_READ_SPLIT_BYTES: u32 = 0;
-/* 读 worker 数决定低并发时有多少个线程能同时挂批。最后一轮完整 CDM 曲线（4K）：
-   4 worker -> Q1 6.55 / Q32 95.16 MiB/s，8 worker -> Q1 9.41 / Q32 65.21。
-   取 4：这台设备的读并发上限只有 ~16，Q32 是主战场，Q1 的差距远小于 Q32 的
-   损失。每批槽数由 AppKernel 的起步值 + AIMD 自己定，不再靠 worker 数凑满批。 */
-pub const DEFAULT_READ_WORKER_COUNT: u16 = 4;
+/* 当前生产盘走 `INQUIRY.RemovableMedia=TRUE`，classpnp 会对它串行化 I/O：
+   同一时刻只有一笔读 SRB，多个读 worker 并不能提高驱动侧并发，反而让每个
+   worker 各挂一副几乎总是 1 格的批，平白多出提交/唤醒和锁争用。
+   2026-11-23 在 9 GiB 冷文件盘上复核：4K Q32 读 4 worker 3.8k–5.1k IOPS，
+   1 worker 6.5k–7.2k；640 MiB 常驻文件盘 8.1k -> 15.4k；直接页交付的
+   dense 盘 1 worker 仍有约 60.2k（4 worker 60.6k，持平）。1M Q8 读两者
+   同量级（0.6–0.8 GB/s），没有回退。写 worker 仍保持 4：写的提交/完成
+   路径与读不同，4 个写 worker 的批化收益已在既有实验里确认。
+   如果以后切到 `RemovableMedia=FALSE`，要同步把读 worker 数调回多值。 */
+pub const DEFAULT_READ_WORKER_COUNT: u16 = 1;
 /* 写批的每一轮往返有约 250 us 的固定成本，吞吐 ≈ 并发批数 × 槽数 / 往返。
    实测 4 个 worker（Q32 下 4 × 8 槽）明显优于 8 个（4 × 8 为 61.9k，
    8 × 4 为 51.8k）：批数一多，staging 锁、ack 线程和驱动完成路径的争用
