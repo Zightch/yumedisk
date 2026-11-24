@@ -199,10 +199,10 @@ impl Media for RawFileMedia {
     }
 
     fn media_section_handle(&self) -> Option<u64> {
-        /* A read-only section is kept private: the miniport's small-file
-           direct path locks the view writable. Large writable images share
-           the section too; the miniport leaves it pageable and copies through
-           its PASSIVE_LEVEL media worker. */
+        /* A read-only file-backed section cannot be mapped by the miniport's
+           system-space path on this stack. Keep it private and use the
+           source-pointer path for reads; writable files share the section and
+           are copied by the PASSIVE_LEVEL media worker. */
         if self.read_only {
             return None;
         }

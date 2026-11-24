@@ -3,7 +3,7 @@
 对比同一块稠密内存介质的两种交付方式：
 
 - `ProtogeneticMemoryMedia`：只有 `read_locked` / `write_locked`，不暴露
-  `source_ptr`、`target_ptr` 或 `shared_memory_handle`，数据由 AppKernel 批处理路径拷贝。
+  `source_ptr`、`target_ptr` 或 `media_section_handle`，数据由 AppKernel 批处理路径拷贝。
   这也是 `RawFileMedia` 走的路径。
 - `DenseMemoryMedia`：暴露共享 section 和页地址，SCSI 直接读写页，不经过 AppKernel 拷贝。
 

@@ -3,11 +3,10 @@
 #include "..\\core\\memory.h"
 #include "..\\core\\protocol.h"
 
-/* A direct media SRB cannot use an unlocked file-backed view from HwStartIo:
-   touching a pageable page there would fault at DISPATCH_LEVEL. Large files
-   therefore keep the section pageable and route the copy through this
-   PASSIVE_LEVEL worker. Small files still have the whole view locked and are
-   served inline by DiskMediaTryServe below. */
+/* A direct media SRB cannot use an unlocked section from HwStartIo: touching a
+   pageable page there would fault at DISPATCH_LEVEL. Every mapped media view,
+   file or memory, therefore stays pageable and every direct SRB is copied by
+   this PASSIVE_LEVEL worker. */
 
 static
 VOID
@@ -110,7 +109,7 @@ DiskMediaWorkerThread(
                 disk->Present &&
                 disk->Configured &&
                 !disk->Removing) {
-                result = DiskMediaTransferLocked(
+                result = DiskMediaTransfer(
                     disk,
                     request->Lba,
                     request->DataLength,
@@ -149,11 +148,8 @@ DiskMediaTryServe(
 {
     PDEVICE_CONTEXT extension;
     PYUME_DISK disk;
-    YUME_MEDIA_RESULT result;
-    NTSTATUS status;
-    ULONG completed;
     BOOLEAN counted;
-    BOOLEAN pageable;
+    BOOLEAN hasMedia;
     KIRQL oldIrql;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
@@ -169,6 +165,10 @@ DiskMediaTryServe(
 
     counted = FALSE;
     if (Write) {
+        if (disk->ReadOnly) {
+            ExReleaseRundownProtection(&disk->MediaRundown);
+            return FALSE;
+        }
         KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
         if (DiskIsEjectPending(disk) ||
             disk->Removing ||
@@ -184,62 +184,32 @@ DiskMediaTryServe(
     }
 
     KeAcquireSpinLock(&disk->BufferLock, &oldIrql);
-    pageable = (disk->MediaBase != NULL && disk->MediaMdlCount == 0);
+    hasMedia = (disk->MediaBase != NULL);
     KeReleaseSpinLock(&disk->BufferLock, oldIrql);
 
-    if (pageable) {
+    if (hasMedia && (extension->MediaThreadObject != NULL)) {
         PYUME_MEDIA_REQUEST request;
 
-        if (extension->MediaThreadObject == NULL) {
-            goto fallback;
-        }
         request = (PYUME_MEDIA_REQUEST)DiskAlloc(sizeof(*request));
-        if (request == NULL) {
-            goto fallback;
+        if (request != NULL) {
+            RtlZeroMemory(request, sizeof(*request));
+            request->DeviceExtension = DeviceExtension;
+            request->Srb = Srb;
+            request->TargetId = TargetId;
+            request->Write = Write;
+            request->WriteCounted = counted;
+            request->Instance = DiskSnapshotInstance(disk);
+            request->Lba = Lba;
+            request->DataLength = DataLength;
+
+            KeAcquireSpinLock(&extension->MediaQueueLock, &oldIrql);
+            InsertTailList(&extension->MediaQueue, &request->Link);
+            KeReleaseSpinLock(&extension->MediaQueueLock, oldIrql);
+            KeSetEvent(&extension->MediaQueueEvent, IO_NO_INCREMENT, FALSE);
+            return TRUE;
         }
-        RtlZeroMemory(request, sizeof(*request));
-        request->DeviceExtension = DeviceExtension;
-        request->Srb = Srb;
-        request->TargetId = TargetId;
-        request->Write = Write;
-        request->WriteCounted = counted;
-        request->Instance = DiskSnapshotInstance(disk);
-        request->Lba = Lba;
-        request->DataLength = DataLength;
-
-        KeAcquireSpinLock(&extension->MediaQueueLock, &oldIrql);
-        InsertTailList(&extension->MediaQueue, &request->Link);
-        KeReleaseSpinLock(&extension->MediaQueueLock, oldIrql);
-        KeSetEvent(&extension->MediaQueueEvent, IO_NO_INCREMENT, FALSE);
-        return TRUE;
     }
 
-    result = DiskMediaTransferLocked(disk, Lba, DataLength, (PUCHAR)Srb->DataBuffer, Write);
-
-    if (counted) {
-        KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
-        disk->Queue.DirectWriteInFlight--;
-        KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
-    }
-    ExReleaseRundownProtection(&disk->MediaRundown);
-
-    switch (result) {
-    case YumeMediaServed:
-        status = STATUS_SUCCESS;
-        completed = DataLength;
-        break;
-    case YumeMediaOutOfRange:
-        status = STATUS_INVALID_PARAMETER;
-        completed = 0;
-        break;
-    default:
-        return FALSE;
-    }
-
-    DiskCompleteScsiSrb(extension, Srb, status, completed);
-    return TRUE;
-
-fallback:
     if (counted) {
         KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
         disk->Queue.DirectWriteInFlight--;

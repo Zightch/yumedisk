@@ -114,11 +114,6 @@ typedef struct _YUME_DISK_EVENT_SLOT_STATE {
 /* Queue depth advertised for each virtual LUN. */
 #define YUMEDISK_MAX_QUEUE_DEPTH 64u
 
-/* Above this section size the miniport keeps the mapping pageable and copies
-   through the media worker at PASSIVE_LEVEL instead of locking the whole file
-   at create time. */
-#define YUMEDISK_MEDIA_LOCK_MAX_BYTES (1024ull * 1024ull * 1024ull)
-
 /* One MDL describes at most 4 GiB - 1, so a larger dense view is locked as a
    set of page-aligned chunks. The copy still runs over one contiguous view. */
 #define YUMEDISK_MEDIA_MDL_CHUNK_BYTES (1024ull * 1024ull * 1024ull)
@@ -131,15 +126,12 @@ typedef struct _YUME_DISK {
     UINT64 SectorCount;
     UINT32 SectorSize;
     UINT32 ReadSplitBytes;
-    /* Media section mapped into system space. When MediaBase is set and at
-       least one chunk is locked, read and write SRBs are served from this view
-       instead of the batch queue. The pages are locked at create time
-       (MediaMdls), so the copy is safe in HwStartIo without a worker thread.
+    /* Media section mapped into system space. When MediaBase is set, read and
+       write SRBs are served from this view instead of the batch queue. The
+       view stays pageable; the PASSIVE_LEVEL media worker performs the copy.
        MediaRundown keeps the view alive until every direct I/O has left. */
     PVOID MediaBase;
-    PMDL* MediaMdls;
-    ULONG MediaMdlCount;
-    /* Bytes actually locked, which is also the bound the direct path checks. */
+    /* Bytes covered by the mapped view. */
     UINT64 MediaSize;
     EX_RUNDOWN_REF MediaRundown;
     BOOLEAN Configured;
