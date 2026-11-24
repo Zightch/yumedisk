@@ -18,10 +18,11 @@ AppKernel 批处理和文件句柄读写。本轮把文件映射成 section，�
 - `SharedMemory` 已从 `BackendRust` 和项目里移除；`DenseMemoryMedia` 改为持有自己的
   `Vec<u8>`，`sm` / `smid` / 共享内存注册表也一并删除。文件盘的 section 完全由
   `RawFileMedia` 创建和维护。
-- **统一按需拷贝**：所有 media section 都只做 `MmMapViewInSystemSpace`，
-  不再 `MmProbeAndLockPages` 整段锁页；每笔读写在新增的 PASSIVE_LEVEL media
-  worker 里按 SRB 拷贝。文件盘和内存盘行为一致，建盘不会 page-in 整个镜像，
-  9 GiB 文件也能走页直连。
+- **统一按需拷贝**：所有暴露 `MediaSection` 的介质都只做
+  `MmMapViewInSystemSpace`，不再 `MmProbeAndLockPages` 整段锁页；每笔读写在
+  新增的 PASSIVE_LEVEL media worker 里按 SRB 拷贝。建盘不会 page-in 整个镜像，
+  9 GiB 文件也能走页直连。dense 盘不暴露 section，只持有自有内存，其
+  source/target 走 ack 指针，本身没有锁页路径。
 - **只读文件不共享 section**：微端口的锁页按可写方式做，只读 section 会让
   创建失败；只读盘保留 `source_ptr`（AppKernel 侧直接读指针），但不走
   页直接写。
