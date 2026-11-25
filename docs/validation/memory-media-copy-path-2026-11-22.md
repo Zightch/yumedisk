@@ -1,11 +1,12 @@
 # 内存介质普通读写路径对比（2026-11-22）
 
-对比同一块稠密内存介质的两种交付方式：
+对比同一块稠密内存介质在 2026-11-22 当时的两种交付方式：
 
 - `ProtogeneticMemoryMedia`：只有 `read_locked` / `write_locked`，不暴露
   `source_ptr`、`target_ptr` 或 `media_section_handle`，数据由 AppKernel 批处理路径拷贝。
-  这也是 `RawFileMedia` 走的路径。
-- `DenseMemoryMedia`：暴露共享 section 和页地址，SCSI 直接读写页，不经过 AppKernel 拷贝。
+  当时 `RawFileMedia` 也走这条路径。
+- `DenseMemoryMedia`：当时暴露共享 section 和页地址，SCSI 直接读写页，不经过 AppKernel 拷贝
+  （2026-11-24 起 dense 盘不再共享 section，见文末补注）。
 
 两种介质都是 1 GiB 稠密内存盘，测试由 `rust-cli` 创建并全程持有。
 

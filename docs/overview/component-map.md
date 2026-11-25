@@ -13,7 +13,8 @@
   - 系统可见磁盘暴露
   - per-target read/write queue
   - READ/WRITE SRB completion
-  - denseMem 直通：唯一允许直接读写介质的路径（见 [architecture](../protocols/driver-app/architecture.md) 的 denseMem 例外）
+  - per-target 媒体队列 + 每盘 PASSIVE_LEVEL media worker：可写文件盘按 SRB 锁页拷贝
+  - dense 盘走 AppKernel 的 DIRECT ACK，由 ack 结算线程拷贝（见 [architecture](../protocols/driver-app/architecture.md) 的介质直通说明）
 - `AppKernel`
   - 用户态数据面内核
   - per-disk workers

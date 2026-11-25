@@ -94,17 +94,33 @@ tauri-client
 
 - 接收 `YumeDiskKMDF` 转发的私有 miniport 命令
 - 每个 target 独立维护 read queue 和 write queue
-- 维护 `PendingReadsByEventId`
-- 维护 `PendingWritesByEventId` 和 write ACK bitmap
+- 维护 per-target `Queue.PendingReads` 链表，按 `EventId` 查找待结算读
+- 维护 per-target `Queue.PendingWrites` 链表和 write ACK bitmap
 - 消费 App 预投 slots
 - 处理 `READ_BATCH` 携带的 ack 和 `WRITE_ACK_BATCH`
 - 处理 `START STOP UNIT(LoEj=1)`：先等在途写排空（上限 5 秒），再交付 `StopPending` 并等 `AdoptStagingAck`（3 秒）
 - session close、reset、remove、cancel 时取消 slot 并失败完成 pending SRB
 
-denseMem 例外：`YumeDiskSCSI` 持有 App 共享 section 的已锁定视图，在 `HwStartIo` 的提交者线程
-直接读写媒体并完成 SRB。该路径只对 denseMem 生效；`YumeDiskSCSI` 不打开文件、不建网络连接、
-不持有介质配置，文件盘、稀疏盘和网络盘仍走 `AppKernel` 数据面。介质指针和租约仍由
-`AppKernel` 持有。
+介质直通：`YumeDiskSCSI` 不为任何介质持有锁定的整段视图。可写文件盘的 section 视图经
+`MmMapViewInSystemSpace` 映射进系统空间后保持 pageable，建盘不 page-in 整个镜像；该 target
+自己的 PASSIVE_LEVEL media worker 按每笔 SRB 的范围 `IoAllocateMdl` +
+`MmProbeAndLockPages`，`RtlCopyMemory` 之后 `MmUnlockPages` + `IoFreeMdl`。dense 内存盘
+不提供 section，微端口只通过 AppKernel 给出的 DIRECT 指针写入。`YumeDiskSCSI` 不打开文件、
+不建网络连接、不持有介质配置；介质指针、租约和 staging 仍由 `AppKernel` 持有。
+
+唯一允许微端口直接访问介质的情形有两类：
+
+- 该 target 有映射视图（可写文件盘）：由该盘 media worker 拷贝。锁页失败（介质离线、
+  文件系统错误、section 被撤销）返回 `YumeMediaFaulted`，worker 把它映射成
+  `STATUS_IO_DEVICE_ERROR`，只失败这一笔 SRB。
+- App 在 ack 里提供了指针：dense 盘的读在 `READ_BATCH_ACK.PayloadVa` 里给出自有缓冲地址，
+  写在 `WRITE_ACK_RANGE` 里给 `DIRECT` 标志和 `SourceVa` / `MediaVa`；只读文件盘同样在
+  `READ_BATCH_ACK.PayloadVa` 里给出映射页地址；可写文件盘退回批量路径的写也走这一条，
+  `MediaVa` 指向同一个文件映射。都由结算这笔 ack 的 App 线程拷贝。
+
+没有映射视图、请求超过 adapter 最大传输长度、或者该盘 worker 还没就绪时，读写不在这条
+直通路径上服务，继续走 `AppKernel` 数据面的 slot/ack 流程；未按扇区对齐的文件、稀疏盘和
+网络盘一直走这条路径。dense 盘同样走 slot/ack 流程，只是 ack 里带上面两种指针。
 
 ## 设备发现
 

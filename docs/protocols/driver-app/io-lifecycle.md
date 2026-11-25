@@ -78,7 +78,7 @@
 系统侧（资源管理器“弹出”、设备管理器、`IOCTL_STORAGE_EJECT_MEDIA`）把弹出翻译成 `START STOP UNIT(LoEj=1)`。驱动按下面顺序处理：
 
 1. 标记该 target 处于弹出等待（`EjectPending`），之后的新写一律返回 `SRB_STATUS_ERROR` + sense `ABORTED COMMAND`；不用 `NO_DEVICE` 或 `BUSY`，避免 classpnp 摘掉设备或重试。
-2. flush worker 按 event-id 水位排空在途写：只等 `EventId` 不大于水位的写被应用 ack；水位之后到达的写属于下一次 flush，不阻塞本次弹出。排水位最多等 5 秒，超时按弹出失败完成 SRB，设备保留，不进入接管。
+2. flush worker 按编号水位排空在途写：批量写看 `EventId`，直写看 `DirectSeq`，两者来自同一个计数器 `NextEventId`；只等编号不大于水位的写结算，水位之后到达的写属于下一次 flush，不阻塞本次弹出。排水位最多等 5 秒，超时按弹出失败完成 SRB，设备保留，不进入接管。
 3. 排空后通过盘级事件槽交付 `StopPending`，请求应用把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲；事件携带当前弹出 attempt。
 4. 应用在 3 秒内回 `AdoptStagingAck`，并在 `Reserved` 中回显该 attempt；应用侧接管等待上限 2 秒，留出 ack 的传输时间。
 5. 驱动只接受当前 attempt 的 ack；旧 attempt 的迟到 ack 不改变弹出状态。
@@ -90,6 +90,8 @@
 
 ## 系统读盘流程
 
+前置分支：该 target 有映射视图（可写文件盘）且 media worker 已就绪时，READ 直接进本盘媒体队列，由 worker 从视图拷进 SRB 缓冲并完成 SRB，不经过 `AppKernel`；没有映射视图、请求超过 adapter 最大传输长度、或者 worker 还没就绪时，走下面的批量流程。这条分支不改变 ack 语义：它没有 ack 往返，SRB 在拷贝完成时结束。
+
 1. 系统向 `YumeDiskSCSI` 发出 READ
 2. `YumeDiskSCSI` 为该请求分配 `eventId`
 3. `YumeDiskSCSI` 把该请求填入一个已投出的 `READ_BATCH` 槽
@@ -100,6 +102,8 @@
 
 ## 系统写盘流程
 
+前置分支：该 target 有映射视图（可写文件盘）且 media worker 已就绪、盘不是只读、没有处在弹出等待或 reset 暂停时，WRITE 直接进本盘媒体队列，由 worker 把 SRB 缓冲拷进视图并完成 SRB，不经过 `AppKernel`；没有映射视图、请求超过 adapter 最大传输长度、或者 worker 还没就绪时，走下面的批量流程。这条分支不改变 ack 语义：它没有 ack 往返，SRB 在拷贝完成时结束。
+
 1. 系统向 `YumeDiskSCSI` 发出 WRITE
 2. `YumeDiskSCSI` 为原始 WRITE 分配 `eventId`
 3. `YumeDiskSCSI` 按 write slot capacity 拆出 `seq/totalSeq`
@@ -108,6 +112,14 @@
 6. 宿主暂存当前 fragment
 7. `AppKernel` 在下一批 `WRITE_BATCH` 里携带 ack，或通过独立 `WRITE_ACK_BATCH` 确认一个或多个 `eventId + seq range`
 8. `YumeDiskSCSI` 用 bitmap 落账，全部 fragment 确认后完成原始 WRITE SRB
+
+## flush 与落盘边界
+
+设备向系统声明 `WCE = 0`（`MODE SENSE(0x08)`），并拒绝 `MODE SELECT` 重新打开写缓存。`SYNCHRONIZE CACHE` / `SRB_FUNCTION_FLUSH` 只保证一件事：该 target 在入队水位之前接收的写全部结算——批量写等到应用 ack，直写等到 worker 把数据拷进介质视图并完成 SRB。持续写入不会把一次 flush 拖到超时，水位之后到达的写给下一次 flush。
+
+文件盘的映射页写回不发生在 flush 里。`RawFileMedia` 在宿主接管 staging（`adopt_pending`）和 `Drop`（宿主退出或删盘）时执行 `FlushViewOfFile` + `File::sync_all`。`adopt_pending` 的写回失败会向上返回错误，宿主不会回成功的 `AdoptStagingAck`，驱动按弹出失败处理、设备保留。
+
+按 [project-scope](../../overview/project-scope.md) §3.7 的分层语义，写 ack 之后这些写在应用缓存、远端和物理介质上的最终结果由应用负责；驱动不追远端，也不检查应用是否真正落盘。
 
 ## ACK 语义
 
@@ -167,7 +179,7 @@ ClosedLocked
 ```text
 SystemReadSrb
   -> AllocateEventId
-  -> PendingReadsByEventId
+  -> Queue.PendingReads
   -> CompleteReadBatchToApp
   -> READ_BATCH_ACK (结算这笔读并投出下一批槽)
   -> CopyToSrbBuffer
@@ -189,7 +201,7 @@ SystemReadSrb
 SystemWriteSrb
   -> AllocateEventId
   -> SplitIntoSeqFragments
-  -> PendingWritesByEventId
+  -> Queue.PendingWrites
   -> CompletePostedWriteSlotsToApp
   -> WRITE_ACK_BATCH ranges
   -> BitmapAcked
