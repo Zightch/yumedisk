@@ -588,7 +588,11 @@ impl BackendContext {
         let runtime = self.find_disk_runtime(target_id)?;
         let deadline = std::time::Instant::now() + timeout;
 
-        loop {
+        /* 第一阶段只在锁内做所有权转移：取走媒体实例、置 `media_copy_active`、
+           把 staging 记录整体取出。`adopt_pending` 可能要拷几百 MiB 并做
+           `FlushViewOfFile` / `sync_all`，不能放在 `DiskRuntime` 写锁里，
+           否则一次弹出会长时间挡住这块盘的所有读、写和提交。 */
+        let (media, records) = loop {
             match runtime.try_write() {
                 Ok(mut guard) => {
                     if guard.media_readers.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -608,40 +612,7 @@ impl BackendContext {
                             .store(true, std::sync::atomic::Ordering::Release);
 
                         let records = guard.staging.take_all_locked();
-                        let moved_fragments: usize =
-                            records.iter().map(|(_, record)| record.fragments.len()).sum();
-                        let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
-                        for (_, record) in records.iter() {
-                            for fragment in record.fragments.values() {
-                                writes.push((
-                                    fragment.disk_offset_bytes,
-                                    fragment.payload().to_vec(),
-                                ));
-                            }
-                        }
-
-                        let result = media.adopt_pending(writes);
-                        let remaining = media.adopted_count();
-                        guard.media.instance = Some(media);
-                        guard
-                            .media_copy_active
-                            .store(false, std::sync::atomic::Ordering::Release);
-
-                        return match result {
-                            Ok(accepted) => {
-                                /* 记录已经离开 staging，计数必须同步扣减，
-                                slot 缓冲随记录一起交给 media，不再回池。 */
-                                release_backlog_locked(&mut guard, moved_fragments);
-                                Some(AdoptOutcome {
-                                    accepted: accepted as u32,
-                                    remaining: remaining as u32,
-                                })
-                            }
-                            Err(_) => {
-                                guard.staging.restore_all_locked(records);
-                                None
-                            }
-                        };
+                        break (media, records);
                     }
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {}
@@ -652,7 +623,83 @@ impl BackendContext {
                 return None;
             }
             std::thread::sleep(std::time::Duration::from_micros(50));
+        };
+
+        let moved_fragments: usize =
+            records.iter().map(|(_, record)| record.fragments.len()).sum();
+        /* 开始写回前先看预算：驱动侧按同一预算超时，预算已经用光时再开始落盘
+           只会产生一个过期的 ack。这时记录原样放回 staging、媒体放回 runtime，
+           按接管失败返回。`adopt_pending` 是阻塞调用，进入之后无法中途取消，
+           所以完成时即使已过 deadline 也不反过来报失败：数据已经交给媒体，
+           报“失败”会让记录既不在 staging 也不可恢复；ack 仍按接管结果发出，
+           驱动按 attempt 做最终判定。 */
+        let adopt_result = if std::time::Instant::now() < deadline {
+            let writes: Vec<(u64, Vec<u8>)> = records
+                .iter()
+                .flat_map(|(_, record)| record.fragments.values())
+                .map(|fragment| (fragment.disk_offset_bytes, fragment.payload().to_vec()))
+                .collect();
+            Some(media.adopt_pending(writes))
+        } else {
+            None
+        };
+        let remaining = media.adopted_count();
+
+        /* 第二次取锁：接管期间 target 可能已被删除、session 可能已关闭，这些
+           路径会把 runtime 从 `disk_runtimes` 摘掉。只有当它仍挂在同一个
+           target 上时才允许把媒体放回去，否则等于复活一个已经被摘除的对象。 */
+        let mut guard = runtime.write().expect("disk runtime poisoned");
+        guard
+            .media_copy_active
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        if self.runtime_is_registered(target_id, &runtime) {
+            guard.media.instance = Some(media);
+            match adopt_result {
+                Some(Ok(accepted)) => {
+                    /* 记录已经离开 staging，计数必须同步扣减，
+                    slot 缓冲随记录一起交给 media，不再回池。 */
+                    release_backlog_locked(&mut guard, moved_fragments);
+                    Some(AdoptOutcome {
+                        accepted: accepted as u32,
+                        remaining: remaining as u32,
+                    })
+                }
+                Some(Err(_)) | None => {
+                    guard.staging.restore_all_locked(records);
+                    None
+                }
+            }
+        } else {
+            drop(guard);
+            /* runtime 已失效：媒体不能放回去，它随局部变量一起析构，`Drop`
+               仍做最后一次写回尝试。接管成功时如实返回接管数（records 已经
+               离开 staging，报失败会让它们不可恢复）；ack 会由调用方按已摘除
+               的 target 失败，宿主走 `AckLost` 释放路径。 */
+            match adopt_result {
+                Some(Ok(accepted)) => Some(AdoptOutcome {
+                    accepted: accepted as u32,
+                    remaining: remaining as u32,
+                }),
+                _ => None,
+            }
         }
+    }
+
+    /// 重新取锁后确认 runtime 仍然挂在同一 target 上。target 删除和 session
+    /// 清空都会把它从 `disk_runtimes` 摘掉；`target_id` 还可能被新盘复用，
+    /// 所以比较 Arc 身份而不是只看 key 存在。
+    fn runtime_is_registered(
+        &self,
+        target_id: u32,
+        runtime: &Arc<RwLock<DiskRuntime>>,
+    ) -> bool {
+        self.inner
+            .disk_runtimes
+            .lock()
+            .expect("disk map poisoned")
+            .get(&target_id)
+            .is_some_and(|registered| Arc::ptr_eq(registered, runtime))
     }
 
     /// 把接管结果回给正在等 ack 的驱动。status 为 0 表示成功；attempt 是

@@ -199,10 +199,9 @@ impl Media for RawFileMedia {
     }
 
     fn media_section_handle(&self) -> Option<u64> {
-        /* A read-only file-backed section cannot be mapped by the miniport's
-           system-space path on this stack. Keep it private and use the
-           source-pointer path for reads; writable files share the section and
-           are copied by the PASSIVE_LEVEL media worker. */
+        /* 只读盘不把 section 交给微端口：它没有可写路径，读走 source pointer
+           的 ack 指针链路就够，少一条跨进程映射。可写文件共享 section，由该盘
+           的 PASSIVE_LEVEL media worker 按 SRB 锁页拷贝。 */
         if self.read_only {
             return None;
         }
@@ -214,25 +213,49 @@ impl Media for RawFileMedia {
         for (offset, data) in writes {
             self.write_locked(offset, &data)?;
         }
-        self.flush();
+        /* `write_locked` 在映射路径上只把字节写进映射页，页回写要到这里的
+        flush 才发生。写回失败必须向上传播，否则宿主会对驱动回成功的
+        AdoptStagingAck、系统完成弹出，而数据并没有落盘。`BackendError`
+        没有携带 io 错误的 variant，这里沿用本 crate 把底层 I/O 失败映射为
+        `InvalidParameter` 的既有约定。 */
+        self.flush()
+            .map_err(|_| BackendError::InvalidParameter)?;
         Ok(count)
     }
 }
 
 impl RawFileMedia {
-    fn flush(&self) {
-        if let Some(mapping) = &self.mapping {
-            let _ = mapping.flush();
-            if let Ok(file) = self.file.lock() {
-                let _ = file.sync_all();
-            }
+    /// 把映射页和文件刷到磁盘，错误交给调用方决定怎么处理。映射刷写和
+    /// `sync_all` 都执行，用 `and` 保留第一个错误。
+    fn flush(&self) -> io::Result<()> {
+        /* 只读媒体没有任何写入路径（`write_locked` 拒绝写、`target_ptr` 返回
+           `None`），而 `FlushFileBuffers` 需要句柄带写权限；只读盘在弹出时
+           不能凭空报写回失败。 */
+        if self.read_only {
+            return Ok(());
         }
+        /* 未按扇区对齐的文件不建 mapping，`write_locked` 直接走文件句柄写；
+           这些写同样停在文件缓存里，必须 `sync_all` 才算落盘。映射页写回
+           只在有 mapping 时才需要。 */
+        let view_result = match &self.mapping {
+            Some(mapping) => mapping.flush(),
+            None => Ok(()),
+        };
+        let sync_result = match self.file.lock() {
+            Ok(file) => file.sync_all(),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::Other,
+                "raw file media mutex poisoned",
+            )),
+        };
+        view_result.and(sync_result)
     }
 }
 
 impl Drop for RawFileMedia {
     fn drop(&mut self) {
-        self.flush();
+        /* `Drop` 无法返回错误：这里允许吞掉，但保留最后一次写回尝试。 */
+        let _ = self.flush();
     }
 }
 
@@ -377,6 +400,32 @@ mod tests {
     }
 
     #[test]
+    fn read_only_media_accepts_empty_adopt() {
+        let path = temp_file_path("raw_file_read_only_adopt");
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .expect("create temp raw file should succeed");
+        file.write_all(&vec![0u8; 1024])
+            .expect("write temp raw file should succeed");
+        drop(file);
+
+        let media =
+            RawFileMedia::open(&path, true, 512).expect("open raw file media should succeed");
+        assert!(media.media_section_handle().is_none());
+        assert_eq!(
+            media
+                .adopt_pending(Vec::new())
+                .expect("empty adopt should not fail on a read-only media"),
+            0
+        );
+        drop(media);
+
+        fs::remove_file(&path).expect("remove temp raw file should succeed");
+    }
+
+    #[test]
     fn read_locked_zero_fills_bytes_past_actual_eof() {
         let path = temp_file_path("raw_file_zero_fill_read");
         let mut data = vec![0u8; 513];
@@ -495,7 +544,7 @@ mod tests {
             .expect("read should succeed");
         assert_eq!(readback, payload);
 
-        media.flush();
+        media.flush().expect("flush should succeed");
         drop(media);
         let on_disk = fs::read(&path).expect("read back temp raw file should succeed");
         assert_eq!(on_disk[4096], 0xA5);

@@ -357,6 +357,44 @@ fn adopt_failure_restores_records_and_keeps_pending() {
 }
 
 #[test]
+fn adopt_past_deadline_does_not_start_writeback_and_restores_records() {
+    let context = BackendContext::new();
+    let runtime = insert_test_runtime(&context, 7, 0);
+    let adopted = Arc::new(Mutex::new(Vec::new()));
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .media
+        .instance = Some(Box::new(AdoptTestMedia {
+        size_bytes: 4096,
+        fail: false,
+        adopted: Arc::clone(&adopted),
+    }));
+    stage_test_write(&runtime, 5, 2, 0, 0, &[1, 2, 3, 4]);
+
+    /* 预算已经用光时不能开始阻塞写回：记录要原样留在 staging，媒体要放回
+       runtime，否则会出现“驱动已判超时、宿主还在落盘”的过期 ack。 */
+    let outcome = context.adopt_managed_disk_staging(7, Duration::ZERO);
+
+    assert!(outcome.is_none());
+    assert!(adopted.lock().expect("adopted poisoned").is_empty());
+    let runtime_guard = runtime.read().expect("disk runtime poisoned");
+    assert!(runtime_guard.staging.overlaps_locked(0, 4096));
+    assert!(runtime_guard.media.instance.is_some());
+    assert!(!runtime_guard
+        .media_copy_active
+        .load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(
+        *runtime_guard
+            .backlog
+            .pending
+            .lock()
+            .expect("staging backlog poisoned"),
+        1
+    );
+}
+
+#[test]
 fn disk_event_log_uses_event_type_names() {
     assert_eq!(
         super::format::disk_event_type_to_text(appkernel::AkDiskEventType::TargetRemoved),
