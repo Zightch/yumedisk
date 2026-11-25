@@ -94,6 +94,7 @@ impl NetworkMediaInner {
         configured_read_only: bool,
         cache_enabled: bool,
         cache_defaults: NetworkCacheDefaults,
+        allow_cache_on_read_only: bool,
         diagnostics: Arc<dyn MediaDiagnostics>,
     ) -> Result<Self, NetworkClientError> {
         let remote_disk_id = remote_disk_id.into();
@@ -106,7 +107,16 @@ impl NetworkMediaInner {
 
         let invalidation = Arc::new(InvalidationDispatch::default());
         let read_only = configured_read_only || metadata.read_only;
-        let cache_enabled = !read_only && cache_enabled;
+        /* Read-only media normally stays Direct: there is no write path, so the
+        cache only stores read blocks and the default keeps behavior unchanged.
+        `allow_cache_on_read_only` is the explicit test hook for measuring a
+        read-only disk through the cached path. `write_locked` below still
+        rejects every write before the cache sees it. */
+        let cache_enabled = if read_only {
+            allow_cache_on_read_only && cache_enabled
+        } else {
+            cache_enabled
+        };
         let diagnostic_session = session.clone();
         let mut cache_diagnostic = None;
         let path = if !cache_enabled {
@@ -336,6 +346,30 @@ impl<D: MediaDiagnostics + Default> NetworkMedia<D> {
         cache_enabled: bool,
         cache_defaults: NetworkCacheDefaults,
     ) -> Result<Self, NetworkClientError> {
+        Self::bind_with_cache_policy(
+            remote_disk_id,
+            session,
+            metadata,
+            configured_read_only,
+            cache_enabled,
+            cache_defaults,
+            false,
+        )
+    }
+
+    /// Same as [`Self::bind`], with an explicit opt-in for the read-only cache
+    /// path. The default `bind` keeps read-only media on the Direct path; this
+    /// constructor exists for the joint-debugging switch that measures a
+    /// read-only disk through the cache.
+    pub fn bind_with_cache_policy(
+        remote_disk_id: impl Into<String>,
+        session: DiskSession,
+        metadata: SessionMetadata,
+        configured_read_only: bool,
+        cache_enabled: bool,
+        cache_defaults: NetworkCacheDefaults,
+        allow_cache_on_read_only: bool,
+    ) -> Result<Self, NetworkClientError> {
         let diagnostics: Arc<dyn MediaDiagnostics> = Arc::new(D::default());
         Ok(Self {
             inner: Arc::new(NetworkMediaInner::bind(
@@ -345,6 +379,7 @@ impl<D: MediaDiagnostics + Default> NetworkMedia<D> {
                 configured_read_only,
                 cache_enabled,
                 cache_defaults,
+                allow_cache_on_read_only,
                 diagnostics,
             )?),
             _media_diagnostics: PhantomData,

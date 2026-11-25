@@ -128,7 +128,7 @@
 
 - `AK_RESPONSE`：宿主主动发起流程后的结果返回，只走 session response 队列。
 - `AK_SESSION_NOTICE`：session 级异步通知，只走 session notice 队列；当前只有 `Broken`。
-- `AK_DISK_EVENT`：单盘级驱动主动事件，只从该盘的 event slot 上行，通过
+- `AK_DISK_EVENT`：单盘级驱动主动事件，只从该盘的 event slot 驱动→应用，通过
   `AK_DISK_OPS.on_event` 交给宿主。
 
 `AK_DISK_EVENT` 当前有两个有效类型：
@@ -207,7 +207,7 @@
 宿主仍按 `TargetRemoved` 事件收尾并调用 `AkRemoveDisk` 完成本地清理。
 
 `AkNotifyDiskDataChanged` 只接受仍处于 `Running` 的盘，只表达“底层内容已变”，同步下发
-`YumeDiskCommandNotifyDataChanged`，不新增上行事件，也不引入 generic change kind。
+`YumeDiskCommandNotifyDataChanged`，不新增驱动→应用事件，也不引入 generic change kind。
 
 ### 5.3 系统弹出与 staging 接管
 

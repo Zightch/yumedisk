@@ -227,6 +227,7 @@ mod tests {
             network_cache_defaults: NetworkCacheDefaults::default(),
             network_runtime_config: NetworkRuntimeConfig::default(),
             disabled_targets: std::collections::BTreeSet::new(),
+            disk_capture: std::sync::Arc::new(super::super::capture::DiskCapture::default()),
             _diagnostic_registrations: SnapshotRegistrations::default(),
         }
     }

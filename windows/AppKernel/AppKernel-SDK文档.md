@@ -596,7 +596,7 @@ typedef struct AK_DISK_PARAMS {
 - `AppKernel` 的该盘 runtime 已经跑起来。
 - 驱动侧 `CREATE_DISK` 已完成。
 - 读路径已具备 probe read 能力。
-- 该盘的 `event slot` 上行面已经开始常驻。
+- 该盘的 `event slot` 驱动→应用面已经开始常驻。
 - 如果 `ReadOnly != 0`，只读语义会由 `SCSI` 统一对系统宣告并拦截系统写请求。
 
 它不表示：
@@ -672,7 +672,7 @@ AK_STATUS AK_CALL AkNotifyDiskDataChanged(
 
 固定语义：
 
-- 这是一条 host 到驱动的显式下行通知，只表达“该盘底层内容已被别处改动”。
+- 这是一条应用→驱动的显式通知，只表达“该盘底层内容已被别处改动”。
 - 它不创建新事件，不删除盘，不重建盘，也不替代 `AkRemoveDisk`。
 - 当前版本只支持单一变化类型：`data_changed`。
 - `AppKernel` 不理解 `smid`、共享组或 sibling 集合；宿主必须先自己确定目标盘，再按盘调用这条 API。
@@ -1020,7 +1020,7 @@ typedef struct AK_WRITE_OP {
 
 固定要求：
 
-- 它是单盘级驱动主动上行面，不走 response，也不走 session notice。
+- 它是单盘级驱动→应用主动面，不走 response，也不走 session notice。
 - `event slot` 骨架已经在 `AppKernel / KMDF / SCSI` 之间接通，这条回调只从这一条链路收事件。
 - 当前有效事件是 `AkDiskEventTargetRemoved` 与 `AkDiskEventStopPending`；`AkDiskEventReserved0` 保留。
 - `AkDiskEventTargetRemoved` 表示系统把该 target 的磁盘设备移除了，宿主按盘级移除收尾。
@@ -1149,7 +1149,7 @@ typedef struct AK_DISK_EVENT {
 
 固定要求：
 
-- 它是单盘级驱动主动上行面，不走 response，也不走 session notice。
+- 它是单盘级驱动→应用主动面，不走 response，也不走 session notice。
 - 当前 `event slot` 骨架已经在 `AppKernel / KMDF / SCSI` 之间接通，并且 `AK_DISK_OPS.on_event` 只从这一条链路接收盘级事件。
 - `AkDiskEventTargetRemoved` 表示系统移除了该 target 的设备。
 - `AkDiskEventStopPending` 携带本次接管 attempt（`Flags`）。宿主用 `AkReportStagingAdopted` 回送接管结果；旧 attempt 的 ack 返回 `AK_STATUS_INVALID_PARAMETER`。

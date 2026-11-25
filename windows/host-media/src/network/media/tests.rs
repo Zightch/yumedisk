@@ -195,6 +195,37 @@ fn read_only_metadata_forces_direct_path_even_when_cache_is_requested() {
 }
 
 #[test]
+fn read_only_cache_policy_can_enable_cached_path_for_testing() {
+    let session = DiskSession::new(
+        stage_connection("zydn://127.0.0.1:9003", 10),
+        10,
+        default_runtime_config_handle(),
+    )
+    .expect("session should build");
+
+    let media = TestMedia::bind_with_cache_policy(
+        "A1b2C3d4E5f6G7h8",
+        session,
+        sample_metadata(4096, true),
+        false,
+        true,
+        NetworkCacheDefaults::default(),
+        true,
+    )
+    .expect("read-only cached bind should succeed");
+
+    assert!(media.read_only());
+    assert!(media.cache_enabled());
+    assert!(media.cache_defaults().is_some());
+    assert_eq!(
+        media
+            .write_locked(0, &[1, 2, 3, 4])
+            .expect_err("read-only cached media must reject writes"),
+        BackendError::InvalidParameter
+    );
+}
+
+#[test]
 fn read_locked_splits_large_requests_by_raw_limit_on_bypass_path() {
     let split_len = MAX_DATA_PLANE_RAW_BYTES as usize;
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");

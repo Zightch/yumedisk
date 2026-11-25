@@ -22,6 +22,7 @@
   - `mod.rs`：`CliHost` 定义、session 开关、查询与配置入口。
   - `types.rs`：宿主层请求、选择器与结果 DTO。
   - `disk.rs`：本地盘创建、网络盘挂载、删盘与 target 清理。
+  - `capture.rs`：`debug capture` 的 `.ydcap` 写入和网络盘 `TracingMedia` 装饰器。
   - `poll.rs`：响应/事件/notice 轮询、共享内存调试读写，以及 `settle_stop_pending` 的宿主映射。
   - `mount.rs`：`NetworkMountRegistry`、网络会话与连接清理。
   - `media.rs`：容量换算与 `host_media::RawFileMedia` 打开。

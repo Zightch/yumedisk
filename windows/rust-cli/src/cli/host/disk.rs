@@ -24,6 +24,7 @@ use super::types::CreateLocalDiskSource;
 use super::types::NetworkMountResult;
 use super::types::RemoveTargetSelector;
 use super::CliHost;
+use super::TracingMedia;
 
 impl CliHost {
     pub fn create_local_disk(&mut self, request: CreateLocalDiskRequest) -> AppResult<u32> {
@@ -90,6 +91,7 @@ impl CliHost {
         target_id: Option<u32>,
         cache_enabled: bool,
         reconnect_enabled: bool,
+        allow_read_only_cache: bool,
     ) -> AppResult<NetworkMountResult> {
         let server_url = ServerUrl::parse(server_url).map_err(|error| error.to_string())?;
         let target_id = target_id.unwrap_or_else(|| self.context.find_first_free_target());
@@ -133,13 +135,14 @@ impl CliHost {
             })?;
 
         let cache_defaults = self.network_cache_defaults;
-        let media = NetworkMedia::bind(
+        let media = NetworkMedia::bind_with_cache_policy(
             disk_id.clone(),
             session.clone(),
             metadata,
             false,
             cache_enabled,
             cache_defaults,
+            allow_read_only_cache,
         )
         .map_err(|error| {
             if close_session_for_cleanup(&session) {
@@ -171,7 +174,16 @@ impl CliHost {
         };
 
         let mut error_text = String::new();
-        let boxed_media: Box<dyn Media> = Box::new(media);
+        /* 只给网络盘套一层抓包装饰器：记录的是 AppKernel 交给介质的系统读
+        写请求，cache 内部的 LoadRemote、RMW 和回写不在这里出现，之后用
+        网络抓包对比。 */
+        let cached = media.cache_enabled();
+        let boxed_media: Box<dyn Media> = Box::new(TracingMedia::new(
+            media,
+            Arc::clone(&self.disk_capture),
+            target_id,
+            cached,
+        ));
         if !self
             .context
             .create_managed_disk(disk_config, boxed_media, Some(&mut error_text))

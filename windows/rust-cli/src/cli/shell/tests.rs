@@ -8,11 +8,14 @@ use super::parse::parse_auth_args;
 use super::parse::parse_cache_config_args;
 use super::parse::parse_create_file_disk_args;
 use super::parse::parse_create_memory_disk_args;
+use super::parse::parse_debug_args;
 use super::parse::parse_diagnostic_command;
 use super::parse::parse_network_config_args;
 use super::parse::parse_remove_args;
 use super::parse::tokenize_command_line;
 use super::parse::CacheConfigCommand;
+use super::parse::CaptureCommand;
+use super::parse::DebugCommand;
 use super::parse::DiagnosticCommand;
 use super::parse::NetworkConfigCommand;
 use super::parse::NetworkConfigUpdate;
@@ -35,7 +38,21 @@ fn parse_auth_args_accepts_optional_target() {
     assert_eq!(parsed.server_url, "zydn://127.0.0.1:9736");
     assert_eq!(parsed.target_id, Some(3));
     assert!(parsed.cache_enabled);
+    assert!(!parsed.read_only_cache_enabled);
     assert!(!parsed.reconnect_enabled);
+}
+
+#[test]
+fn parse_auth_args_accepts_read_only_cache_toggle() {
+    let parsed = parse_auth_args(&[
+        "zydn://127.0.0.1:9736",
+        "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab",
+        "cache=true",
+        "rocache=true",
+    ])
+    .expect("parse should succeed");
+    assert!(parsed.cache_enabled);
+    assert!(parsed.read_only_cache_enabled);
 }
 
 #[test]
@@ -94,7 +111,7 @@ fn parse_auth_args_requires_server_url_and_claim_code() {
         error,
         "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>]"
             .to_string()
-            + " [reconnect=<true|false>]"
+            + " [rocache=<true|false>] [reconnect=<true|false>]"
     );
 }
 
@@ -176,6 +193,62 @@ fn parse_diagnostic_command_accepts_exact_lifecycle_commands() {
     assert_eq!(
         parse_diagnostic_command(&["start", "extra"]).expect_err("extra argument"),
         "diag requires start|status|stop"
+    );
+}
+
+#[test]
+fn parse_debug_args_defaults_to_snapshot() {
+    assert_eq!(
+        parse_debug_args(&[]).expect("empty debug should parse"),
+        DebugCommand::Snapshot
+    );
+}
+
+#[test]
+fn parse_debug_args_accepts_capture_lifecycle_commands() {
+    assert_eq!(
+        parse_debug_args(&["capture", "start"]).expect("capture start"),
+        DebugCommand::Capture(CaptureCommand::Start { path: None })
+    );
+    assert_eq!(
+        parse_debug_args(&["capture", "start", "path=C:\\Temp\\disk.ydcap"])
+            .expect("capture start with path"),
+        DebugCommand::Capture(CaptureCommand::Start {
+            path: Some("C:\\Temp\\disk.ydcap".to_string())
+        })
+    );
+    assert_eq!(
+        parse_debug_args(&["CAPTURE", "STATUS"]).expect("capture status"),
+        DebugCommand::Capture(CaptureCommand::Status)
+    );
+    assert_eq!(
+        parse_debug_args(&["capture", "stop"]).expect("capture stop"),
+        DebugCommand::Capture(CaptureCommand::Stop)
+    );
+}
+
+#[test]
+fn parse_debug_args_rejects_unknown_capture_forms() {
+    assert_eq!(
+        parse_debug_args(&["nope"]).expect_err("unknown debug argument"),
+        "debug requires no argument or capture start|stop|status"
+    );
+    assert_eq!(
+        parse_debug_args(&["capture"]).expect_err("missing capture command"),
+        "debug capture requires start|stop|status"
+    );
+    assert_eq!(
+        parse_debug_args(&["capture", "start", "path="]).expect_err("empty path"),
+        "debug capture start path must not be empty"
+    );
+    assert_eq!(
+        parse_debug_args(&["capture", "start", "file=C:\\Temp\\disk.ydcap"])
+            .expect_err("unknown key"),
+        "debug capture start requires [path=<file>]"
+    );
+    assert_eq!(
+        parse_debug_args(&["capture", "stop", "extra"]).expect_err("extra argument"),
+        "debug capture requires start|stop|status"
     );
 }
 

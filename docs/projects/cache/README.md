@@ -1,10 +1,25 @@
 # Cache
 
+## 方向术语
+
+本子项目按客户端视角使用“上行/下行”：
+
+- 上行：客户端→服务端。
+- 下行：服务端→客户端。
+
+离开本目录的公共文档不再使用裸“上行/下行”，统一写明确的物理方向。
+
 ## 定位
 
 `docs/projects/cache` 是当前 `NetworkMedia` 缓存设计的入口。
 
-当前版本只覆盖权威侧 `rw` 缓存，`ro` 继续直通，不做缓存。
+慢链路挂载方向的首轮实测见
+[`docs/validation/cache-slow-link-direction-2026-11-25.md`](../../validation/cache-slow-link-direction-2026-11-25.md)；
+可写盘的慢因是客户端→服务端写放大；只读盘默认旁路 cache，强制开启后则是 32 KiB
+读块对分散元数据的过度读取。
+
+当前版本默认只覆盖权威侧 `rw` 缓存，`ro` 继续直通；联调可用 `rust-cli` 的
+`auth ... rocache=true` 强制只读盘走 cache 做对照，不改变产品默认行为。
 
 ![NetworkMedia 缓存结构](../../public/network-media/cache-structure.svg)
 

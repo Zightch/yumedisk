@@ -10,7 +10,7 @@ use host_media::NetworkCacheDefaults;
 
 const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [temps=<slots>] [tempio=<n>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]";
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
-const AUTH_USAGE: &str = "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnect=<true|false>]";
+const AUTH_USAGE: &str = "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]";
 const CREATE_MEMORY_TARGET_USAGE: &str = "mem requires size=<mib> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
 const CREATE_FILE_TARGET_USAGE: &str = "file requires <path> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
 const DENSE_MEMORY_WARNING_MIB: u64 = 1024;
@@ -47,6 +47,7 @@ pub(super) struct AuthCommand<'a> {
     pub(super) claim_code: &'a str,
     pub(super) target_id: Option<u32>,
     pub(super) cache_enabled: bool,
+    pub(super) read_only_cache_enabled: bool,
     pub(super) reconnect_enabled: bool,
 }
 
@@ -72,6 +73,54 @@ pub(super) fn parse_diagnostic_command(args: &[&str]) -> AppResult<DiagnosticCom
         [command] if command.eq_ignore_ascii_case("status") => Ok(DiagnosticCommand::Status),
         [command] if command.eq_ignore_ascii_case("stop") => Ok(DiagnosticCommand::Stop),
         _ => Err("diag requires start|status|stop".to_string()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CaptureCommand {
+    Start { path: Option<String> },
+    Stop,
+    Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DebugCommand {
+    Snapshot,
+    Capture(CaptureCommand),
+}
+
+pub(super) fn parse_debug_args(args: &[&str]) -> AppResult<DebugCommand> {
+    let Some(first) = args.first() else {
+        return Ok(DebugCommand::Snapshot);
+    };
+    if !first.eq_ignore_ascii_case("capture") {
+        return Err("debug requires no argument or capture start|stop|status".to_string());
+    }
+    Ok(DebugCommand::Capture(parse_capture_args(&args[1..])?))
+}
+
+pub(super) fn parse_capture_args(args: &[&str]) -> AppResult<CaptureCommand> {
+    let Some(command) = args.first() else {
+        return Err("debug capture requires start|stop|status".to_string());
+    };
+    match command.to_ascii_lowercase().as_str() {
+        "start" => {
+            let mut path = None;
+            for arg in args.iter().skip(1) {
+                let (key, value) = split_key_value(arg)?;
+                if key != "path" {
+                    return Err("debug capture start requires [path=<file>]".to_string());
+                }
+                if value.is_empty() {
+                    return Err("debug capture start path must not be empty".to_string());
+                }
+                path = Some(value.to_string());
+            }
+            Ok(CaptureCommand::Start { path })
+        }
+        "stop" if args.len() == 1 => Ok(CaptureCommand::Stop),
+        "status" if args.len() == 1 => Ok(CaptureCommand::Status),
+        _ => Err("debug capture requires start|stop|status".to_string()),
     }
 }
 
@@ -212,9 +261,11 @@ pub(super) fn parse_auth_args<'a>(args: &'a [&'a str]) -> AppResult<AuthCommand<
 
     let mut target_id = None;
     let mut cache_enabled = true;
+    let mut read_only_cache_enabled = false;
     let mut reconnect_enabled = false;
     let mut target_seen = false;
     let mut cache_seen = false;
+    let mut read_only_cache_seen = false;
     let mut reconnect_seen = false;
     for token in args.iter().skip(2).copied() {
         if let Ok((key, value)) = split_key_value(token) {
@@ -232,6 +283,13 @@ pub(super) fn parse_auth_args<'a>(args: &'a [&'a str]) -> AppResult<AuthCommand<
                     }
                     cache_enabled = parse_bool_value(value)?;
                     cache_seen = true;
+                }
+                "rocache" => {
+                    if read_only_cache_seen {
+                        return Err("duplicate rocache".to_string());
+                    }
+                    read_only_cache_enabled = parse_bool_value(value)?;
+                    read_only_cache_seen = true;
                 }
                 "reconnect" => {
                     if reconnect_seen {
@@ -257,6 +315,7 @@ pub(super) fn parse_auth_args<'a>(args: &'a [&'a str]) -> AppResult<AuthCommand<
         claim_code,
         target_id,
         cache_enabled,
+        read_only_cache_enabled,
         reconnect_enabled,
     })
 }

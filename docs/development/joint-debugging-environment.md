@@ -466,6 +466,40 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
 - flush 前后 `ro` 侧看到新字节的时机
 - 心跳包块清洗前后的协议重组结果
 
+### 5.6 磁盘抓包与离线过滤
+
+需要把“系统读写请求”和“网络 `ReadAt` / `WriteAt`”对齐时，客户端用 `rust-cli`：
+
+```text
+debug capture start path=C:\Temp\diskcap.ydcap
+debug capture stop
+debug capture status
+```
+
+- 抓包只覆盖当前进程里的网络盘，记录 `Media::read_locked` / `write_locked` 的
+  操作、偏移、长度、数据、墙钟起止时间和耗时。
+- 服务端同时在目标网卡抓 `tcp port 9736`，两边都记录开始/结束墙钟时间。
+- 抓包文件拿回仓库后，用离线分析工具过滤控制帧和心跳：
+
+```bash
+python -I tools/analyze_yumedisk_io.py --disk-cap tmp/diskcap.ydcap
+python -I tools/analyze_yumedisk_io.py --pcap tmp/server.pcap --csv tmp/io.csv
+```
+
+- pcap 解析只处理 `zydn://` 明文；`zydns://` 只能统计 TCP 字节和时序，不能直接
+  读 opcode。
+- 方向输出固定写 `C->S` / `S->C`，不写裸“上行/下行”。
+- 需要把写偏移映射到 NTFS 文件/属性时，在服务端镜像所在机器上运行：
+
+  ```bash
+  python3 tools/analyze_ntfs_writes.py \
+      --image /dev/shm/yumedisk-analysis.img \
+      --ydcap s3-cf-r1.ydcap
+  ```
+
+  工具只读打开镜像，解析 MBR 分区、`$MFT` run 和非常驻属性；不要把它指向正在被
+  storer 写入的镜像做结论，分析前先停 storer 或使用只读副本。
+
 ## 6. 推荐工作流
 
 1. 在本机构建目标产物。

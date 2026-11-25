@@ -79,14 +79,37 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 
 当前 `rust-cli shell` 的相关命令面固定为：
 
-- `auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnect=<true|false>]`
+- `auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]`
 - `cc [fifo=<n>] [lru=<n>] [temps=<n>] [tempio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]`
 - `nc [compress=<true|false>]`
+- `debug capture start [path=<file>]`
+- `debug capture stop`
+- `debug capture status`
+
+`debug capture` 只在当前 `rust-cli` 进程内生效：
+
+- `TracingMedia` 只包网络盘，记录 `Media::read_locked` / `write_locked` 收到的
+  系统读写请求；cache 内部的 `LoadRemote`、RMW 物化和 `flush_active_temp` 不在这里
+  记录，需要用服务端 pcap 对比。
+- `start` 不写 `path=` 时，默认写到系统临时目录的
+  `yumedisk-diskcap-<unix-ns>.ydcap`。
+- `.ydcap` 是二进制格式：24 字节头（`YDCAP1\0\0`、version、header size、
+  record size、flags），每条记录 72 字节头加 payload；记录包含序号、墙钟
+  起止时间、单调时钟、耗时、偏移、target、操作、介质路径、状态、逻辑长度和
+  数据内容。
+- 服务端 pcap 与 `.ydcap` 用墙钟时间对齐；离线分析入口为
+  `tools/analyze_yumedisk_io.py`，首轮结果见
+  [cache-slow-link-direction-2026-11-25.md](../../validation/cache-slow-link-direction-2026-11-25.md)。
 
 固定约定：
 
 - `auth` 里的 `cache` 开关只作用于当前这一笔挂载
 - `auth` 省略 `cache` 时，默认按 `true` 处理
+- `auth` 省略 `rocache` 时默认 `false`；只读盘继续走 Direct，不构建 cache
+- `rocache=true` 仅在远端 `read_only == true` 时生效，通过
+  `NetworkMedia::bind_with_cache_policy` 强制只读盘进入 `CachedRw` 读缓存；
+  `write_locked` 仍在入口按 `read_only` 拒绝，cache 不会接受写。这个开关只用于
+  联调对照，`tauri-client` 不暴露，产品默认行为不变
 - TLS 只由目标 `server_url` 的 scheme 决定：`zydn` 为明文，`zydns` 为 TLS before Hello
 - network-core 使用 `rustls-native-certs` 加载系统 CA 池，并按 endpoint 主机名或 IP SAN 校验证书
 - 连接池按规范化 `server_url` 隔离，`zydn` 与 `zydns` 不会静默复用同一连接
@@ -113,14 +136,16 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 当前 `rust-cli` 的 `NetworkMedia` 路径选择固定为：
 
 - `NetworkMedia` 先按 `SessionDescribe.disk_size_bytes` 对外层请求做越界判断
-- 若 `SessionDescribe.read_only == true`，无论 `auth cache=<...>` 怎么传，都固定走直通 `Direct`
+- 若 `SessionDescribe.read_only == true`，默认固定走直通 `Direct`；只有显式
+  `auth rocache=true` 时才通过 `bind_with_cache_policy` 进入只读 `CachedRw`
 - 若 `SessionDescribe.read_only == false` 且 `auth cache=false`，固定走直通 `Direct`
 - 若 `SessionDescribe.read_only == false` 且 `auth cache=true`，才进入 `CachedRw`
 - `debug_network_mount` / `mounted ...` 输出中的 `cache_enabled` 表示这次挂载最终是否真的进入 `CachedRw`
 
 `CachedRw` 路径固定约定为：
 
-- `cache` 只在 `metadata.read_only == false && auth cache=true` 时接入
+- 默认只在 `metadata.read_only == false && auth cache=true` 时接入 `cache`；
+  `auth rocache=true` 是只读盘强制接入的联调例外
 - 接入 `cache` 时使用当次 bind 时刻的 `cc` 默认参数
 - `cache` 右侧 `DiskSessionAtIo` 会把实际容量按 cache block size 视为一个向上对齐后的逻辑尾块，只用于服务最后一个不足整块的块
 - 命中最后一个不足整块的尾块时，读路径只拉取实际前缀并在本地补 `0`；写路径只推送实际前缀，超出实际 EOF 的尾部直接丢弃

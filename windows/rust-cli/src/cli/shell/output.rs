@@ -1,8 +1,20 @@
 use network_core::config::NetworkRuntimeConfig;
 
 use crate::cli::host::AppResult;
+use crate::cli::host::CaptureStatus;
 use crate::cli::host::CliHost;
 use host_media::NetworkCacheDefaults;
+
+pub(super) fn print_capture_status(prefix: &str, status: &CaptureStatus) {
+    println!(
+        "{} active={}, path={}, records={}, payload_bytes={}",
+        prefix,
+        bool_to_text(status.active),
+        status.path.as_deref().unwrap_or("-"),
+        status.records,
+        status.payload_bytes,
+    );
+}
 
 pub(super) fn print_cache_config(prefix: &str, defaults: NetworkCacheDefaults) {
     println!(
@@ -104,9 +116,12 @@ pub(super) fn print_runtime_help() {
     println!("  help                               show this help");
     println!("  query                              print AppKernel session state");
     println!(
-        "  auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [reconnect=<true|false>]"
+        "  auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]"
     );
     println!("                                     authenticate and mount one network disk");
+    println!(
+        "                                     rocache=true keeps cache on for a read-only disk (default false)"
+    );
     println!(
         "  cc [fifo=<n>] [lru=<n>] [temps=<n>] [tempio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]"
     );
@@ -128,6 +143,9 @@ pub(super) fn print_runtime_help() {
     println!("  ls                                 list managed targets");
     println!("  stats                              print aggregated AppKernel counters");
     println!("  debug                              print backend snapshot");
+    println!("  debug capture start [path=<file>]  record system read/write requests to .ydcap");
+    println!("  debug capture stop                 flush and close the current .ydcap");
+    println!("  debug capture status               print current capture state");
     println!("  diag start                         start YDDR diagnostic recording");
     println!("  diag status                        print YDDR and WinAPI provider status");
     println!("  diag stop                          stop and finalize diagnostic recording");

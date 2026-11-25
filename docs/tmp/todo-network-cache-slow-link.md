@@ -1,6 +1,6 @@
 # 慢链路下 cache 开导致挂载/识别变慢 TODO
 
-状态：方向定义和诊断计划已整理，待复测（2026-11-25）。
+状态：抓包工具与首轮矩阵已完成，结论指向客户端→服务端写放大（2026-11-25）。
 
 ## 0. 方向约定
 
@@ -71,7 +71,75 @@
 - 需要确认慢的到底是“客户端本地排队/处理”，还是“客户端→服务端链路传输”，
   不能把两个方向混在一起。
 
-## 诊断计划
+## 首轮实测结论（2026-11-25）
+
+完整环境、表格和抓包对齐见
+[cache-slow-link-direction-2026-11-25.md](../validation/cache-slow-link-direction-2026-11-25.md)。
+
+3 轮中位数的 `vol`（轮询开始到 NTFS 可见）和 `vol-disk`（磁盘出现到 NTFS 可见）：
+
+| 场景 | cache=false `vol` | cache=true `vol` | cache 差值 |
+| --- | ---: | ---: | ---: |
+| 仅限制 服务端→客户端 1 Mbps，干净 NTFS | 11.03 s | 9.65 s | −1.38 s |
+| 仅限制 客户端→服务端 1 Mbps，干净 NTFS | 7.11 s | 9.13 s | +2.02 s |
+| 双向 1 Mbps，干净 NTFS | 11.73 s | 13.26 s | +1.53 s |
+| 双向 1 Mbps，脏 NTFS | 10.03 s | 11.15 s | +1.12 s |
+
+链路字节确认了方向：
+
+- cache=true 把客户端→服务端的 `WriteAt` 从约 139 KB 放大到约 688 KB
+  （4.5–5 倍），写请求全是 32 KiB 整倍数；
+- 服务端→客户端的读字节从约 636 KB 降到约 558 KB；
+- 因此只限制服务端→客户端时 cache 仍更快，只限制客户端→服务端时 cache 变慢；
+- 系统侧 `Media::read_locked` / `write_locked` 在 cache=true 时只有约 6–10 µs，
+  等待发生在 cache worker 的块加载、RMW 物化和回写，不在系统 I/O 调用里。
+
+本轮环境里双向限速的代价是 11%–13%，不是旧记录里的约 3 倍；修复目标应按
+“客户端→服务端写粒度/RMW”收窄，不能继续把读路径当作主因。
+
+### 识别阶段写入的 NTFS 结构
+
+用 `tools/analyze_ntfs_writes.py` 把 29 笔系统写映射到镜像后：
+
+- 139,264 字节全部是 NTFS 元数据，没有用户数据；
+- `$LogFile` 17 笔 / 73,728 字节（52.9%），内容是 `RSTR` / `RCRD` 日志页；
+- `$MFT` 3 笔 / 28,672 字节（20.6%），覆盖系统记录 0–11、24–35 和 36–39；
+- `$Secure` 12,288 字节、`$Bitmap` + `$MFT:$BITMAP` 12,288 字节；
+- `System Volume Information` 的 `$INDEX_ROOT` 新增 `IndexerVolumeGuid`
+  （记录 38，76 字节 UTF-16 GUID），同目录 `WPSettings.dat` 为记录 37；
+- 7 笔 / 28,672 字节（20.6%）与格式化基线逐字节相同，是纯元数据回写；
+- 脏镜像只有 15 笔 / 65,536 字节，`$LogFile` 占 75%，没有新建文件、没有
+  `$Secure` / `$Bitmap:$DATA` 写入。
+
+因此 cache 放大的是 **4 KiB 分散元数据写**，不是文件内容；32 KiB 块回写把
+139 KiB 放成约 688 KiB。
+
+### 只读盘：默认旁路与强制 cache
+
+默认行为下只读 claim code 挂载同一镜像，双向 1 Mbit/s，各 7 轮：
+
+- `cache=false`：`vol` 中位数 7.86 s，`vol-disk` 2.48 s；
+- `cache=true`：`vol` 中位数 8.15 s，`vol-disk` 2.51 s；
+- `cache=true` 时挂载输出固定 `read_only=true, cache_enabled=false`；
+- 两组 pcap 完全一致：40 笔 `ReadAt`、352,768 逻辑字节、344,045 frame 字节、
+  0 笔 `WriteAt`。
+
+默认只读盘确实旁路 cache，`cache=true` 不会拖慢识别。
+
+新增 `auth ... rocache=true` 强制只读盘走 cache 后，同一镜像、双向 1 Mbit/s：
+
+- 旁路 8 轮：`vol` 中位数 8.67 s，`vol-disk` 2.52 s；
+- `rocache=true` 7 轮：`vol` 中位数 9.76 s，`vol-disk` 3.23 s；
+- 输出变为 `read_only=true, cache_enabled=true`，`WriteAt` 仍为 0；
+- pcap 从 41 笔小读（356,864 逻辑字节、348,166 frame 字节）变成 13 笔
+  32 KiB 读（425,984 逻辑字节、426,309 frame 字节），多取 19.4% 逻辑字节 /
+  22.4% wire 字节。
+
+结论：只读盘强制 cache 会变慢约 1.09 s（12.6%），`vol-disk` 慢 0.71 s（28.3%）；
+多出的 78 KB 在 1 Mbit/s 上约 0.62 s，和差值吻合。慢因是 32 KiB 读块对分散
+NTFS 元数据的过度读取，不是写回。
+
+## 诊断计划（已落地）
 
 ### 1. rust-cli 磁盘抓包
 
@@ -184,12 +252,13 @@ frame_time_epoch, direction, opcode, offset, length, wire_bytes, tcp_payload_byt
 
 ## 工作内容
 
-1. 先确认现场限速方向：同时记录限速方向（`服务端→客户端` / `客户端→服务端` /
+1. 已确认现场限速方向：同时记录限速方向（`服务端→客户端` / `客户端→服务端` /
    `双向`）、cache 开关和盘符出现时间。
-2. 在 `rust-cli` 增加 `debug capture` 和 `.ydcap` 记录，记录系统读写请求的
+2. 已在 `rust-cli` 增加 `debug capture` 和 `.ydcap` 记录，记录系统读写请求的
    操作、偏移、长度、数据和开始/结束时间。
-3. 同步抓服务端 pcap，按 `ReadAt` / `WriteAt` 过滤，和磁盘抓包按时间对齐。
-4. 先做初步分析，确定问题方向；在证据明确前不改 `cache` 代码。
+3. 已完成同步抓服务端 pcap、按 `ReadAt` / `WriteAt` 过滤、和磁盘抓包对齐。
+4. 已完成初步分析，确定问题方向是客户端→服务端写放大；在证据明确前没有改
+   `cache` 代码。
 5. 如果结论明确指向 cache 块大小/RMW/回写，再按下面「实现细节」选定一种修复，
    只保留该实现。
 6. 用同一套环境重跑「当前现状」的两张表，并记录新数据。

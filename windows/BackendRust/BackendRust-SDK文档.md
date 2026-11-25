@@ -320,7 +320,7 @@ pub fn notify_managed_disk_data_changed(
 
 固定语义：
 
-- 这是一条宿主显式发起的 per-disk 下行通知，只表达“该盘底层内容已被别处改动”。
+- 这是一条应用→驱动的 per-disk 显式通知，只表达“该盘底层内容已被别处改动”。
 - `BackendRust` 只负责把目标盘解析到现有 runtime / `AK_DISK*`，再同步下发给 `AppKernel`。
 - 当前版本只支持单盘 `data_changed`，不承载 `smid`、共享组、sibling 集合或批量 fanout。
 - `WriteFinalCommitted` response 消费线程仍只处理当前盘 staged write commit，不会隐式调用这条 API。

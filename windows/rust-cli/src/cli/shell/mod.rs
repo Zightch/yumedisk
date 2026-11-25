@@ -15,6 +15,7 @@ mod reap;
 
 use self::output::bool_to_text;
 use self::output::print_cache_config;
+use self::output::print_capture_status;
 use self::output::print_debug;
 use self::output::print_managed_disks;
 use self::output::print_network_config;
@@ -25,11 +26,14 @@ use self::parse::parse_auth_args;
 use self::parse::parse_cache_config_args;
 use self::parse::parse_create_file_disk_args;
 use self::parse::parse_create_memory_disk_args;
+use self::parse::parse_debug_args;
 use self::parse::parse_diagnostic_command;
 use self::parse::parse_network_config_args;
 use self::parse::parse_remove_args;
 use self::parse::tokenize_command_line;
 use self::parse::CacheConfigCommand;
+use self::parse::CaptureCommand;
+use self::parse::DebugCommand;
 use self::parse::DiagnosticCommand;
 use self::parse::NetworkConfigCommand;
 use self::parse::RemoveCommand;
@@ -183,7 +187,21 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
             Ok(LoopControl::Continue)
         }
         "debug" => {
-            print_debug(host)?;
+            match parse_debug_args(args)? {
+                DebugCommand::Snapshot => print_debug(host)?,
+                DebugCommand::Capture(CaptureCommand::Start { path }) => {
+                    let status = host.start_disk_capture(path.as_deref())?;
+                    print_capture_status("capture_started", &status);
+                }
+                DebugCommand::Capture(CaptureCommand::Stop) => {
+                    let status = host.stop_disk_capture();
+                    print_capture_status("capture_stopped", &status);
+                }
+                DebugCommand::Capture(CaptureCommand::Status) => {
+                    let status = host.disk_capture_status();
+                    print_capture_status("capture_status", &status);
+                }
+            }
             Ok(LoopControl::Continue)
         }
         "mem" => {
@@ -211,6 +229,7 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
                 auth.target_id,
                 auth.cache_enabled,
                 auth.reconnect_enabled,
+                auth.read_only_cache_enabled,
             )?;
             println!(
                 "mounted target={}, server_url={}, disk_id={}, session_id={}, disk_bytes={}, read_only={}, cache_enabled={}, reconnect_enabled={}, raw_limit_bytes={}",

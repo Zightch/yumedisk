@@ -7,12 +7,16 @@ use network_core::config::NetworkRuntimeConfig;
 use crate::diagnostics::SnapshotRegistrations;
 use host_media::NetworkCacheDefaults;
 
+mod capture;
 mod disk;
 mod media;
 mod mount;
 pub(in crate::cli) mod poll;
 mod types;
 
+pub use self::capture::CaptureStatus;
+pub use self::capture::DiskCapture;
+pub use self::capture::TracingMedia;
 pub use self::types::AppResult;
 pub use self::types::CreateLocalDiskRequest;
 pub use self::types::CreateLocalDiskSource;
@@ -27,6 +31,7 @@ pub struct CliHost {
     network_runtime_config: NetworkRuntimeConfig,
     /* ack 丢失且 target 释放失败的盘：不再参与后续流程。 */
     disabled_targets: std::collections::BTreeSet<u32>,
+    disk_capture: std::sync::Arc<DiskCapture>,
     _diagnostic_registrations: SnapshotRegistrations,
 }
 
@@ -58,11 +63,13 @@ impl CliHost {
             network_cache_defaults: NetworkCacheDefaults::default(),
             network_runtime_config: NetworkRuntimeConfig::default(),
             disabled_targets: std::collections::BTreeSet::new(),
+            disk_capture: std::sync::Arc::new(DiskCapture::default()),
             _diagnostic_registrations: diagnostic_registrations,
         })
     }
 
     pub fn shutdown(&mut self) {
+        self.stop_disk_capture();
         self.network_mounts.close_sessions();
         self.remove_all_disks_for_shutdown();
         self.context.close();

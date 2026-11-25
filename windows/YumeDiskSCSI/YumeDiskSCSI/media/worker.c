@@ -3,6 +3,17 @@
 #include "..\\core\\memory.h"
 #include "..\\core\\protocol.h"
 
+/* ZwWaitForSingleObject 只在 ntifs.h 里声明；这里只用到这一条，不把整个
+   ntifs.h 拉进 miniport 的包含链。原型与 WDK 10.0.28000.0 的声明一致。 */
+NTSYSAPI
+NTSTATUS
+NTAPI
+ZwWaitForSingleObject(
+    _In_ HANDLE Handle,
+    _In_ BOOLEAN Alertable,
+    _In_opt_ PLARGE_INTEGER Timeout
+    );
+
 /* A direct media SRB cannot use a pageable section from HwStartIo: touching a
    pageable page there would fault at DISPATCH_LEVEL. Every mapped media view,
    file or memory, therefore stays pageable and every direct SRB is copied by
