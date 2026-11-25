@@ -9,18 +9,19 @@
 
 | 项 | 值 |
 | --- | --- |
-| 客户端 | `vm_win11`，`rust-cli` SHA-256 `0a6e293e…f24c7ce` |
+| 客户端 | `vm_win11`，`rust-cli` SHA-256 `6454f96f…555426f4`（含 `rocache` 开关） |
 | 客户端驱动 | 当前 `master` 源码重新构建的 `YumeDiskSCSI.sys` / `YumeDiskKMDF.sys` |
 | 服务端 | `vm_debian`，`storer` whole 模式 |
-| 服务端介质 | `/dev/shm/yumedisk-base.img`，2 GiB MBR + NTFS，tmpfs 内存后端 |
-| 协议 | `zydn://192.168.86.133:9736` 明文，压缩关 |
+| 服务端介质 | tmpfs 挂载目录下的 `analysis.img`，2 GiB MBR + NTFS，无物理磁盘 I/O |
+| 协议 | `zydn://192.168.86.133:9736` 明文，默认压缩关；压缩对照见第 9 节 |
 | cache | 默认参数，`block_size_bytes=32768` |
 | 限速 | `ens36` egress + ingress/ifb0，各 1 Mbit/s，`tbf burst 32kbit latency 400ms` |
-| 镜像 | 干净镜像与 `fsutil dirty set` 后的脏镜像各一份；每轮恢复同一份 |
-| 轮次 | 每个场景 3 轮 |
+| 镜像 | 干净镜像与 `fsutil dirty set` 后的脏镜像各一份；读写场景每轮恢复同一份 |
+| 轮次 | 每个场景 3–8 轮，表内注明 |
 
 服务端用 tmpfs 文件后端而不是 `ram_size`，原因是需要在每轮之间恢复同一份 NTFS
-镜像；tmpfs 不产生物理磁盘 I/O，结论里不叠加服务端存储延迟。
+镜像；tmpfs 不产生物理磁盘 I/O，结论里不叠加服务端存储延迟。早期矩阵用
+`/dev/shm`，压缩对照改到独立 tmpfs 挂载，避免 `/dev/shm` 被外部清理。
 
 ## 3. 抓包与对齐
 
@@ -228,17 +229,58 @@ cache 读多取了 69,120 逻辑字节（+19.4%）和 78,143 wire 字节（+22.4
 - 因而“cache 慢”不是单一写路径问题：可写盘以写放大为主，只读强制 cache 时以
   读放大为主；两者都指向 32 KiB 固定块粒度与 4 KiB NTFS 元数据不匹配。
 
-## 9. 下一步
+## 9. 压缩对照
+
+同一 2 GiB NTFS 镜像、双向 1 Mbit/s、`cache=true`：
+
+- 读写盘：`claim_code_rw`；
+- 只读盘：`claim_code_ro` + `rocache=true`，确保 cache 真的启用；
+- 服务端 `network.compression_enabled` 在开/关之间切换，客户端对应
+  `nc compress=true|false`；
+- 打开时协商结果 `client=[0 1 2 3] server=[0 1 2 3] selected=3`。
+
+| 场景 | 压缩 | `vol` 中位数 | `vol-disk` 中位数 | `disk` 中位数 |
+| --- | --- | ---: | ---: | ---: |
+| 读写盘，cache=true | 关 | 11.61 s | 5.85 s | 5.59 s |
+| 读写盘，cache=true | 开 | 5.83 s | 0.35 s | 5.58 s |
+| 只读盘，rocache=true | 关 | 9.11 s | 2.98 s | 6.13 s |
+| 只读盘，rocache=true | 开 | 6.54 s | 0.22 s | 6.31 s |
+
+`disk` 是轮询开始到 `Get-Disk` 出现 YumeDisk 的时间，四种场景接近，说明压缩
+主要影响磁盘出现后的 NTFS 识别阶段，不影响认证、开会话和建盘。
+
+wire 字节：
+
+| 场景 | 压缩 | 读 frame 字节（服务端→客户端） | 写 frame 字节（客户端→服务端） |
+| --- | --- | ---: | ---: |
+| 读写盘，cache=true | 关 | 557,845 | 688,905 |
+| 读写盘，cache=true | 开 | 19,071 | 14,779 |
+| 只读盘，rocache=true | 关 | 426,309 | 0 |
+| 只读盘，rocache=true | 开 | 17,804 | 0 |
+
+压缩把 wire 字节压到关压缩时的约 2%–4%；对应的 `vol-disk` 也降到约 4%–7%：
+
+- 读写盘：`vol` 降低约 50%，`vol-disk` 从 5.85 s 降到 0.35 s；
+- 只读盘：`vol` 降低约 28%，`vol-disk` 从 2.98 s 降到 0.22 s。
+
+结论：在 1 Mbit/s 这类慢链路上，压缩对识别阶段的收益远大于 cache 块大小的影响。
+cache 的 32 KiB 读块仍会多取元数据，但压缩后这些块大多是 `SOLID_BYTE` 或
+zstd 小块，wire 成本很低。压缩不能替代修 cache 的写放大，但在慢链路上应作为
+默认优先项之一。
+
+## 10. 下一步
 
 修复方向应按证据收窄到 **块粒度与 RMW**，而不是只改读或只改写：
 
 - 小写不再整块读回再整块写回，只物化实际覆盖区间；
 - 慢链路上按链路容量降低块大小，使一次读块/RMW 的往返字节下降；
-- 只读 cache 至少不要按整块拉取远超请求范围的元数据；读合并只在连续命中时保留。
+- 只读 cache 至少不要按整块拉取远超请求范围的元数据；读合并只在连续命中时保留；
+- 慢链路默认开压缩：它把识别阶段 wire 压到 2%–4%，但不能消除 cache 写放大，
+  两者应同时保留。
 
 在选定一种实现前，不改 `cache` 代码；本轮只提交测量工具和结论。
 
-## 10. 复现入口
+## 11. 复现入口
 
 - 磁盘抓包：`rust-cli debug capture start|stop|status`，格式见
   [todo-network-cache-slow-link.md](../tmp/todo-network-cache-slow-link.md)。
