@@ -4,8 +4,8 @@
 
 ## 目标
 
-- 本项目是 `BackendCore` 的 Rust 版重建实现。
-- 当前阶段按现有 `BackendCore` 的职责范围重建到 Rust，并继续保留现有 C++ `BackendCore` 作为并行参考实现。
+- 本项目是用户态宿主运行时的 Rust 实现，crate 名为 `backend_rust`。
+- 仓库里没有 `BackendCore` 目录，也没有并行的 C++ 参考实现；`BackendRust` 直接承接 `AppKernel`，当前实现以本目录代码和 [`BackendRust-SDK文档.md`](./BackendRust-SDK文档.md) 为准。
 - 保持核心抽象极简，不为未来 `NetworkMedia` 提前补确认链。
 
 ## 目录组织
@@ -34,7 +34,7 @@
   - `callbacks.rs`：AppKernel FFI 回调与 `AK_DISK_OPS`。
   - `format.rs`：状态文本与类型映射。
   - `diagnostics.rs`：`BackendDiagnosticHandle` 与快照填充。
-  - `runtime_test.rs`：`#[cfg(test)]` 测试，由 `mod.rs` 以 `#[path]` 引入。
+  - `tests.rs`：`#[cfg(test)]` 测试，由 `mod.rs` 以 `mod tests;` 引入。
 - `src/win32.rs`
   - 当前阶段自行声明的最小 Win32 FFI。
 - `build.rs`

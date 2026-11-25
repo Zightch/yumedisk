@@ -80,6 +80,8 @@ Windows storage stack
 
 最终数据面只允许 app-owned slot queue。数据面命令与结构见 [command-set](../protocols/driver-app/command-set.md)。
 
+可写文件盘的 section 直通不新增第二套数据面协议：它按 SRB 服务，没有 slot、ack 或 adapter 级队列；dense 盘仍走同一条 slot/ack 链路，只是 ack 里带指针。
+
 ### 3.5 状态归属唯一
 
 - `YumeDiskKMDF` 只拥有 session、watchdog、miniport handle 和 App request 生命周期。
@@ -88,9 +90,21 @@ Windows storage stack
 
 不要回到 adapter 级共享数据面队列，也不要让多盘共享 App 全局 worker pool。
 
-### 3.5.1 denseMem 直通例外
+### 3.5.1 介质直通的两条路径
 
-denseMem 是唯一允许 `YumeDiskSCSI` 直接读写介质的路径；文件盘、稀疏盘和网络盘仍走 `AppKernel` 数据面。介质指针、租约和 staging 仍由 `AppKernel` 持有，`YumeDiskSCSI` 不打开文件、不建网络连接，也不持有介质生命周期。实现细节见 [architecture](../protocols/driver-app/architecture.md) 的 denseMem 例外。
+`YumeDiskSCSI` 不持有锁定的整段介质视图，只允许在两种情形下直接访问介质：
+
+- 可写文件盘：`RawFileMedia` 把文件建成 section，`YumeDiskSCSI` 用
+  `MmMapViewInSystemSpace` 映射成保持 pageable 的系统空间视图，由该盘的 PASSIVE_LEVEL
+  media worker 按每笔 SRB 锁页拷贝。
+- dense 内存盘：不提供 section，AppKernel 在 ack 里给出 DIRECT 指针，微端口在结算这笔
+  ack 时拷贝。
+
+只读文件盘不共享 section，读仍走 `READ_BATCH`，ack 的 `PayloadVa` 直接指向映射页，写被
+SCSI 只读标志拒绝；未按扇区对齐的文件、稀疏盘和网络盘走 `AppKernel` 数据面的批量路径。
+介质指针、租约和 staging 仍由 `AppKernel` 持有，`YumeDiskSCSI` 不打开文件、
+不建网络连接，也不持有介质生命周期。实现细节见 [architecture](../protocols/driver-app/architecture.md)
+的介质直通说明。
 
 ### 3.6 驱动不做 LBA overlap 一致性
 

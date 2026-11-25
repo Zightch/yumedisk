@@ -91,10 +91,6 @@ typedef struct _YUME_DISK_QUEUE_STATE {
     ULONG PostedWriteSlotCount;
     ULONG PendingWriteCount;
     ULONG WriteSlotPayloadBytes;
-    /* denseMem 直写在 HwStartIo 内同步完成，不进 PendingWrites，也不分配
-       EventId。STOP/flush 的水位排空必须把它一起算进去，否则弹出会在直写
-       还在复制时就开始接管。由 WriteQueueLock 保护。 */
-    ULONG DirectWriteInFlight;
     /* Group that was last served by DiskDrainReadSlots, so the next read goes
        to a different group and every worker keeps getting its share. */
     ULONG LastReadGroup;
@@ -114,22 +110,52 @@ typedef struct _YUME_DISK_EVENT_SLOT_STATE {
 /* Queue depth advertised for each virtual LUN. */
 #define YUMEDISK_MAX_QUEUE_DEPTH 64u
 
-/* One MDL describes at most 4 GiB - 1, so a larger dense view is locked as a
-   set of page-aligned chunks. The copy still runs over one contiguous view. */
-#define YUMEDISK_MEDIA_MDL_CHUNK_BYTES (1024ull * 1024ull * 1024ull)
+/* 每盘直接媒体 I/O 的队列和 worker。多盘不能共享 adapter 级数据面队列：
+   一个盘等待介质页时，其它盘的 worker 仍要继续推进。线程按需启动：建盘
+   给出 section 视图时（或第一次直写到达时）用 InterlockedCompareExchange
+   选出唯一一个排 work item 的调用者，work item 在 PASSIVE_LEVEL 建线程
+   （CreateDisk 可能跑在 HwStartIo 的 DISPATCH_LEVEL，不能直接建线程）。
+   target 复用时沿用同一个 worker，卸载时统一停止。 */
+#define YUME_MEDIA_WORKER_NONE 0
+#define YUME_MEDIA_WORKER_CREATING 1
+#define YUME_MEDIA_WORKER_READY 2
+
+typedef struct _YUME_DISK_MEDIA_WORKER {
+    PVOID DeviceExtension;
+    ULONG TargetId;
+    KSPIN_LOCK QueueLock;
+    /* worker 对队头只标记 Started 而不摘下，拷贝完成后才摘除：排空水位
+       检查因此能看到正在拷贝的那一笔。 */
+    LIST_ENTRY Queue;
+    KEVENT Event;
+    HANDLE ThreadHandle;
+    PVOID ThreadObject;
+    volatile LONG Stop;
+    /* adapter 卸载开始后置位，本代设备不再创建 worker：停止路径已经把
+       State 归零，若此时还有一笔迟到的直写进来，DiskMediaTryServe 会退回
+       批量路径，而不是重新拉起线程。 */
+    volatile LONG Shutdown;
+    volatile LONG State;
+    /* 建线程的 work item 和它的完成信号。State 停在 CREATING 时，停止
+       路径等 StartEvent，避免 work item 在 worker 停掉之后才建出线程。 */
+    WORK_QUEUE_ITEM StartWork;
+    KEVENT StartEvent;
+} YUME_DISK_MEDIA_WORKER, *PYUME_DISK_MEDIA_WORKER;
 
 typedef struct _YUME_DISK {
     UINT64 Size;
     KSPIN_LOCK BufferLock;
     YUME_DISK_QUEUE_STATE Queue;
     YUME_DISK_EVENT_SLOT_STATE EventSlot;
+    YUME_DISK_MEDIA_WORKER Media;
     UINT64 SectorCount;
     UINT32 SectorSize;
     UINT32 ReadSplitBytes;
     /* Media section mapped into system space. When MediaBase is set, read and
        write SRBs are served from this view instead of the batch queue. The
-       view stays pageable; the PASSIVE_LEVEL media worker performs the copy.
-       MediaRundown keeps the view alive until every direct I/O has left. */
+       view stays pageable; the per-disk PASSIVE_LEVEL media worker probes and
+       locks the touched pages before each copy. MediaRundown keeps the view
+       alive until every direct I/O has left. */
     PVOID MediaBase;
     /* Bytes covered by the mapped view. */
     UINT64 MediaSize;
@@ -160,6 +186,10 @@ typedef struct _YUME_DISK {
        保留到 target 被移除或重置；失败时在完成 SRB 之前清除，重试不会被
        上一次完成抹掉。 */
     volatile LONG EjectPending;
+    /* reset/abort 期间的直写暂停计数：大于 0 时新的直接媒体写不再入队，
+       已入队的由 DiskAbortTargetPending 摘除。和 EjectPending 分开，reset
+       的暂停/恢复因此不会误清一次正在进行的弹出。由 WriteQueueLock 保护。 */
+    LONG DirectWritePause;
     BOOLEAN ReadOnly;
     BOOLEAN PendingDataChangedUa;
     /* 没有挂起的 event slot 时按 EventKind 分别记录，应用下一次投递 slot 时
@@ -233,7 +263,8 @@ typedef struct _YUME_FLUSH_REQUEST {
     ULONG TargetId;
     ULONG TimeoutMs;
     /* 入队时 NextEventId 的水位：只等这个编号之前的写被应用 ack，之后到达
-       的新写不会拖住本次 flush。 */
+       的写不会拖住本次 flush。批量写用 EventId，直接媒体写用 DirectSeq，
+       两者来自同一个计数器。 */
     UINT64 WatermarkEventId;
     /* 入队时的 target 实例号：worker 异步交付 StopPending、清 EjectPending
        之前用它复查 target 是否已经被复用。 */
@@ -241,18 +272,22 @@ typedef struct _YUME_FLUSH_REQUEST {
     BOOLEAN Stop;
 } YUME_FLUSH_REQUEST, *PYUME_FLUSH_REQUEST;
 
-/* One direct media SRB waiting for the PASSIVE_LEVEL media worker. The view
-   is pageable for large files, so it cannot be copied in HwStartIo. */
+/* One direct media SRB waiting for the per-disk PASSIVE_LEVEL media worker.
+   The view is pageable, so it cannot be copied in HwStartIo. */
 typedef struct _YUME_MEDIA_REQUEST {
     LIST_ENTRY Link;
-    PVOID DeviceExtension;
     PSTORAGE_REQUEST_BLOCK Srb;
     UCHAR TargetId;
     BOOLEAN Write;
-    BOOLEAN WriteCounted;
+    /* worker 已经取走队头开始处理：reset/abort 只摘除还没开始的请求，
+       已经开始的那笔由 worker 自己结算。由 Media.QueueLock 保护。 */
+    BOOLEAN Started;
     UINT64 Instance;
     UINT64 Lba;
     ULONG DataLength;
+    /* 写请求的单调序号，和 YUME_FLUSH_REQUEST.WatermarkEventId 来自同一个
+       计数器；读请求为 0。由 Media.QueueLock 保护。 */
+    UINT64 DirectSeq;
 } YUME_MEDIA_REQUEST, *PYUME_MEDIA_REQUEST;
 
 typedef struct _DEVICE_CONTEXT {
@@ -272,13 +307,6 @@ typedef struct _DEVICE_CONTEXT {
     HANDLE FlushThreadHandle;
     PVOID FlushThreadObject;
     volatile LONG FlushStop;
-    /* media worker: pageable large-file direct copies at PASSIVE_LEVEL */
-    KSPIN_LOCK MediaQueueLock;
-    LIST_ENTRY MediaQueue;
-    KEVENT MediaQueueEvent;
-    HANDLE MediaThreadHandle;
-    PVOID MediaThreadObject;
-    volatile LONG MediaStop;
     UINT64 CurrentSessionId;
     volatile LONG64 NextEventId;
     YUME_DISK Disk[YUMEDISK_MAX_TARGETS];

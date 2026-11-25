@@ -90,7 +90,7 @@ typedef struct _YUMEDISK_READ_SLOT_EVENT {
 规则：
 
 - `EventId` 在 session 内单调递增，不复用
-- steady-state 下，`READ_BATCH_ACK.EventId` 应命中 `PendingReadsByEventId`
+- steady-state 下，`READ_BATCH_ACK.EventId` 应命中该 target 的 `Queue.PendingReads`
 - 如果系统侧该 read 已经在 `SCSI` 内被取消、reset、remove 或 session close 清掉，`READ_BATCH_ACK` 允许晚到
 - late `READ_BATCH_ACK` 由 `SCSI` 判断为 stale、cancelled 或 not found，而不是要求 `App` 参与整条取消回传
 - `READ_BATCH_RESULT.AckFailureCount` 非零表示这批里有 ack 被拒绝，`AckFailureStatus` 给出第一个失败状态
@@ -180,8 +180,9 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
 - `FilledCount` 是回程中携带数据的槽数，App 按它遍历
 - `EventId` 标识原始系统 WRITE，`Seq` 标识该 WRITE 内的 fragment 序号，`TotalSeq` 是总 fragment 数
 - `EventId + Seq` 是 write fragment 的唯一定位键
-- `YUMEDISK_WRITE_ACK_RANGE.Flags` 的 `DIRECT` 位表示 App 没有把 fragment 拷进介质，驱动在结算 ack 时从 `SourceVa` 拷到 `MediaVa`
-- `DIRECT` 只用于 denseMem 直通：`MediaVa` 指向 App 的 denseMem 共享 section，SCSI 已持有该 section 的锁定视图；文件盘、稀疏盘和网络盘不走这条路径
+- `YUMEDISK_WRITE_ACK_RANGE.Flags` 的 `DIRECT` 位表示 App 没有把 fragment 拷进介质，微端口在结算这笔 ack 时从 `SourceVa` 拷到 `MediaVa`
+- `DIRECT` 当前以 dense 内存盘为主：`MediaVa` 指向 `DenseMemoryMedia` 自己的缓冲区，AppKernel 通过 `target_ptr` 取到该地址。可写文件盘的写由它自己的 section + media worker 在 SRB 上直接完成，不经过这条 ack；只有退回批量路径（worker 未就绪、请求超过直通上限、reset 暂停）的写才可能用 `DIRECT`，此时 `MediaVa` 指向同一个文件映射
+- `DIRECT` 拷贝只在锁内确认该 range 首次结算成功之后执行；重复 ACK 或过期 ACK 在锁内被拒绝，不会修改介质
 
 ## WRITE_ACK_BATCH
 

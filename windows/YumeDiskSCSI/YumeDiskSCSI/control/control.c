@@ -186,6 +186,14 @@ DiskHandleCreateDisk(
            locks the whole image. */
     }
 
+    /* 直写 worker 按需启动：建盘拿到 section 视图后由 work item 在
+       PASSIVE_LEVEL 建线程（CreateDisk 可能跑在 HwStartIo 的
+       DISPATCH_LEVEL）。放在实例号递增之前：上一个实例遗留的直写请求会在
+       MediaBase 还是 NULL 时被 worker 处理掉，不会落到新盘上。 */
+    if (mediaBase != NULL) {
+        DiskStartMediaWorker(DeviceExtension, request->TargetId);
+    }
+
     /* 递增实例号并清空旧实例的队列/latch；此后旧实例的异步结算看到实例号
        已变，不会改动这里的新盘。 */
     DiskBeginTargetInstance(Extension, request->TargetId);

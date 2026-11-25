@@ -130,8 +130,20 @@ cleanup/watchdog 关闭路径：
 - adapter / session 状态锁：`KSPIN_LOCK`
 - 每个 target 自己的 `ReadQueueLock`：`KSPIN_LOCK`
 - 每个 target 自己的 `WriteQueueLock`：`KSPIN_LOCK`
+- 每个 target 自己的 `Media.QueueLock`：`KSPIN_LOCK`，保护该盘的媒体队列，以及队列项的 `Started` / `DirectSeq`
 - 每个 disk buffer 指针保护锁：`KSPIN_LOCK`
 - `NextEventId` 的 interlocked counter 或专用锁
+
+锁顺序固定为 `InstanceLock -> WriteQueueLock -> Media.QueueLock`；`BufferLock` 保护 `MediaBase` / `MediaSize` / `SectorSize`，每次只取几个字段，不嵌套其它锁。直写入口在 `WriteQueueLock` 内复查 `EjectPending`、`DirectWritePause`、`Removing`、`Present`、`Configured`，并在同一临界区内用 `InterlockedIncrement64(&NextEventId)` 取 `DirectSeq`、插入该盘媒体队列，所以 flush 在同一把锁下取到的水位覆盖已经接受的直写。`DirectWritePause` 由 `WriteQueueLock` 保护，reset / abort 期间累加，结束后减回。
+
+### 直接媒体 SRB 的完成归属
+
+直通 SRB 交给该盘 `Media.Queue` 之后，只允许两方完成它：
+
+- media worker：先在 `Media.QueueLock` 内把队头标记 `Started = TRUE`，再在锁外拷贝、完成 SRB。
+- `DiskCancelQueuedMediaRequests`：reset / abort 时在 `Media.QueueLock` 内摘走 `Started` 仍为 `FALSE` 的请求，在锁外按调用方给定的状态完成。
+
+两者用 `Started` 分工，同一笔 SRB 只会在其中一方完成。worker 已经标记 `Started` 的请求即使 reset 到来也由 worker 自己结算。
 
 SCSI 处在 Storport / miniport 路径上，per-target queue 继续使用 `KSPIN_LOCK`，不改成 wait lock。优化方向是缩短锁内工作、减少锁内线性查找，而不是扩大临界区或换成等待锁。
 

@@ -481,17 +481,19 @@ DiskStartStorageRequest(
             UINT64 instance;
 
             /* 单个 target 的 abort/reset 只结算它当前这个实例；target 在
-               复位期间被复用的话，按实例号丢弃，避免清掉新盘的请求。 */
+               复位期间被复用的话，按实例号丢弃，避免清掉新盘的请求。
+               直接媒体请求也在这个入口里暂停、摘除、恢复：reset 之前已经
+               入队的直写不能在 reset 返回之后继续修改介质。 */
             instance = (targetId < extension->MaxTargets)
                 ? DiskSnapshotInstance(&extension->Disk[targetId])
                 : 0ull;
-            DiskCompleteTargetPending(
+            DiskAbortTargetPending(
                 DeviceExtension,
                 targetId,
                 instance,
                 STATUS_CANCELLED);
         } else {
-            DiskCompleteAllPending(DeviceExtension, STATUS_CANCELLED);
+            DiskAbortAllPending(DeviceExtension, STATUS_CANCELLED);
         }
         Srb->SrbStatus = SRB_STATUS_SUCCESS;
         StorPortNotification(RequestComplete, DeviceExtension, Srb);
@@ -513,8 +515,11 @@ DiskStartStorageRequest(
     }
 
     if (Srb->SrbFunction == SRB_FUNCTION_FLUSH) {
+        /* 入队前先写 pending：flush worker 可能在这笔调用返回之前就完成
+           SRB，调用方不能在返回后再改它的字段。返回值表达所有权，失败时
+           worker 没有碰过这笔 SRB，由这里写最终状态。 */
+        Srb->SrbStatus = SRB_STATUS_PENDING;
         if (DiskQueueFlushSrb(DeviceExtension, Srb, YUME_FLUSH_ALL_TARGETS)) {
-            Srb->SrbStatus = SRB_STATUS_PENDING;
             return TRUE;
         }
         Srb->SrbStatus = SRB_STATUS_ERROR;
@@ -586,14 +591,13 @@ DiskInitializeAdapter(
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     RtlZeroMemory(extension, sizeof(*extension));
+    extension->MaxTargets = YUMEDISK_MAX_TARGETS;
 
     /* 实验开关：HwFindAdapter 里读到后会被这里清零，所以放在这里读。 */
     DiskInitializeFlushWorker(extension);
-    DiskInitializeMediaWorker(extension);
 
     KeInitializeSpinLock(&extension->SessionLock);
     KeInitializeSpinLock(&extension->ControlEndpointLock);
-    extension->MaxTargets = YUMEDISK_MAX_TARGETS;
 
     for (index = 0; index < extension->MaxTargets; ++index) {
         KeInitializeSpinLock(&extension->Disk[index].BufferLock);
@@ -604,6 +608,9 @@ DiskInitializeAdapter(
         ExInitializeRundownProtection(&extension->Disk[index].MediaRundown);
         extension->Disk[index].SectorSize = YUMEDISK_DEFAULT_SECTOR_SIZE;
     }
+
+    /* 每盘直写队列在这里初始化，线程等到 CreateDisk 给了 section 视图再建。 */
+    DiskInitializeMediaWorker(extension);
 
     /* 队列重置会取 per-target 锁，所以放在锁初始化之后。 */
     DiskInitializeQueueState(extension);
@@ -634,7 +641,9 @@ DiskResetBus(
     _In_ ULONG PathId
 )
 {
-    DiskCompleteAllPending(DeviceExtension, STATUS_CANCELLED);
+    /* 总线复位覆盖所有 target：先暂停各盘直写、摘除还没开始的直接媒体
+       请求，再完成批量队列，最后恢复（弹出的暂停状态保持不变）。 */
+    DiskAbortAllPending(DeviceExtension, STATUS_CANCELLED);
     UNREFERENCED_PARAMETER(PathId);
     return TRUE;
 }

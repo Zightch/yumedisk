@@ -68,3 +68,20 @@ DiskCompleteAllPending(
     _In_ PVOID DeviceExtension,
     _In_ NTSTATUS Status
 );
+
+/* abort/reset 的 target 级结算：先暂停该盘直写，摘除还没开始的直接媒体
+   请求，再完成批量队列，最后恢复直写。暂停用独立计数，不碰弹出的
+   EjectPending。 */
+VOID
+DiskAbortTargetPending(
+    _In_ PVOID DeviceExtension,
+    _In_ ULONG TargetId,
+    _In_ UINT64 ExpectedInstance,
+    _In_ NTSTATUS Status
+);
+
+VOID
+DiskAbortAllPending(
+    _In_ PVOID DeviceExtension,
+    _In_ NTSTATUS Status
+);

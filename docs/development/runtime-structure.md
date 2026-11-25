@@ -2,7 +2,7 @@
 
 本文档定义仓库内异步循环、定时循环、后台 worker、队列消费、重试调度、清理等运行时结构的统一约定。它只约束结构，不重复具体业务策略，也不替代各子项目的接口与实现文档。
 
-更新时间：2026-11-21
+更新时间：2026-11-24
 
 ## 1. 文档目标
 
@@ -104,7 +104,9 @@
 - `BackendRust` 的托管队列接口对外是单元素 `poll_*`，批量语义由调用方决定。`rust-cli` 的信令循环 `BackendContext::run_signal_loop` 每轮先把响应队列和会话通知队列里的当前积压收完，只有两条队列都空时才用 `AkWaitResponse` 阻塞等待响应队列的唤醒事件，不再用固定周期的 `Sleep` 轮询。`AkResponseQueuePush` 入队时 `SetEvent`、出队到空时 `ResetEvent`，所以从收完到进入等待之间到达的响应不会丢唤醒。
 - AppKernel 的读 worker 是常驻 worker，每轮批量推进一次当前可见工作：完成一条 `READ_BATCH` 取回读事件、把收割到的读数据写进该批输出缓冲的载荷区，并在下一次投递里用 `READ_BATCH_ACK` 结算上一批读、同时投出下一批槽。结算和投槽在同一条命令里完成，应用不单独派发读 ack；启动预热阶段也使用 `READ_BATCH`，此时 `AckCount = 0`。`AkDiskDrainCompletedReadPlane` 通过 `out_drained` 报告本轮是否收割到完成；收割到就立即开始下一轮，只有确认没有新完成时才用 `WaitForMultipleObjects(..., AK_DISK_SLOT_ENGINE_POLL_MS)` 等待下一个完成事件。读数据要在它所属批的下一次投递之前写进缓冲，否则这笔读只能退回两笔往返（先单独确认再投批），每个读多付一次等待周期。读 worker 每个在途批只放一个事件句柄进等待；`AkDiskValidateParams` 在建盘前按 `MAXIMUM_WAIT_OBJECTS` 拒绝越界的 `queue_depth` 与 worker 数组合，不让它在运行期才以 `WAIT_FAILED` 暴露。
 - AppKernel 的写 worker 是常驻 worker，每轮批量推进一次当前可见工作：投出可用写槽、收割已完成的写槽。`AkDiskDrainCompletedWritePlane` 通过 `out_drained` 报告本轮是否收割到完成；收割到就立即开始下一轮，只有确认没有新完成时才用 `WaitForMultipleObjects(..., AK_DISK_SLOT_ENGINE_POLL_MS)` 等待下一个完成事件。否则刚空出来的写槽要等到下一次完成事件到达才被重新投出，在途请求数会在每个等待周期里少一份，队列深度越高缺口越明显。写槽的持久化确认由 `WRITE_ACK_BATCH` 独立承担，写 worker 不派发 ack；`AkDiskDrainCompletedWritePlane` 的 `out_drained` 只在写 worker 处取值，写 ACK 回刷线程传 `NULL`。
-- denseMem 直通是唯一允许 `YumeDiskSCSI` 直接读写介质的路径：App 创建盘时建立并锁定共享 section，SCSI 持有已锁定 MDL，在 `HwStartIo` 的提交者线程完成拷贝和 SRB。文件盘、稀疏盘和网络盘仍走 `AppKernel` 数据面；介质指针、租约和 staging 仍由 `AppKernel` 持有。`DenseMemoryMedia` 的唯一实现在 `host-media`，由 `rust-cli` 与 `tauri-client` 共用；`SparseMemoryMedia` 只由 `tauri-client` 持有。
+- 介质直通分两条路径：可写文件盘的 section 视图由 `YumeDiskSCSI` 用 `MmMapViewInSystemSpace` 映射进系统空间并保持 pageable，建盘不 page-in 整个镜像，直通读写由该盘的 PASSIVE_LEVEL media worker 按 SRB 锁页拷贝；dense 盘不暴露 section，只通过 AppKernel 在 ack 里给出的指针写入。`DenseMemoryMedia` 的唯一实现在 `host-media`，由 `rust-cli` 与 `tauri-client` 共用；`SparseMemoryMedia` 只由 `tauri-client` 持有。
+- 每盘 media worker 是常驻 worker，队列、自旋锁、事件和线程句柄都属于 `YUME_DISK`，不挂在 `DEVICE_CONTEXT` 上。`HwInitialize` 只为 255 个 target 初始化空的 `Media.Queue` 和事件，不建线程。`CreateDisk` 拿到 section 视图时、或第一笔直写到达时，`DiskStartMediaWorker` 用 `InterlockedCompareExchange` 把 `Media.State` 从 `NONE` 换成 `CREATING`，只有选中的调用者把预置的 `WORK_QUEUE_ITEM` 排进 `CriticalWorkQueue`；work item 在 PASSIVE_LEVEL 调 `PsCreateSystemThread`，因为 `CreateDisk` 可能跑在 `HwStartIo` 的 DISPATCH_LEVEL。线程就绪之前到达的直写退回 `AppKernel` 批量路径。worker 每轮批量处理当前积压：对队头只标记 `Started` 不摘下，拷贝完成之后才摘除，所以 flush 的水位检查能看到正在拷贝的那一笔。停止路径由 adapter 卸载逐 target 触发：先置 `Media.Shutdown`（本代设备不再创建 worker，迟到的直写退回批量路径），等到停在 `CREATING` 的 work item 收尾，再置 `Stop`、唤醒线程、等线程退出，最后按 `STATUS_CANCELLED` 排空剩余请求。`DiskMediaTryServe` 按第 5 节的命名规则是单步接口：尝试接管一笔 SRB，接管成功返回 `TRUE` 并把完成责任交给 worker，否则返回 `FALSE` 让调用方继续走批量路径；worker 才是常驻循环体。
+- dense 盘 DIRECT ACK 的拷贝点在 ack 结算线程，不在 media worker：`DiskSettleWriteAckRange` 在锁内确认该 range 首次结算成功、更新计数并决定是否完成之后解锁，按 `SourceVa` / `MediaVa` 拷贝，再把需要完成的请求挂进 deferred list，SRB 完成在拷贝之后。重复或过期 ack 在锁内被拒绝，不会触发第二次拷贝。
 - `rust-cli` 和 `tauri-client` 的后台同步、reaper、event reconcile 更偏“单次唤醒后处理完当前积压”。
 - 诊断 provider 只允许有界 `try_lock`、原子读取和数字转换，不得为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。
 - 诊断 sampler 与 incident worker 必须由显式通知响应 stop；生命周期 deadline 到期时保留 worker 供下一次 stop 重试，不做无界 `join`，也不允许未清理 worker 与下一代 session 并存。

@@ -32,6 +32,12 @@ impl std::error::Error for DenseMemoryMediaError {}
 /// The allocation is created once at the requested size and never resized, so
 /// its address stays stable for the direct-pointer path. `Clone` keeps every
 /// clone pointed at the same allocation; sibling targets can share the media.
+///
+/// 互斥契约：`read_locked` / `write_locked` 由 `buffer` 的 `RwLock` 串行化，
+/// 其中 `write_locked` 是本 crate 唯一保证互斥的写入口。`source_ptr` /
+/// `target_ptr` 返回的裸指针在锁释放之后才被使用，锁只覆盖“取指针”这一
+/// 瞬间；裸指针路径的互斥由调用方的 AppKernel lease 负责（见 `Media` trait
+/// 以及 `BackendRust` 里的 `media_readers` / `direct_writes`）。
 #[derive(Debug, Clone)]
 pub struct DenseMemoryMedia {
     size_bytes: u64,
@@ -42,8 +48,9 @@ struct DenseBuffer {
     bytes: UnsafeCell<Box<[u8]>>,
 }
 
-// All access is serialized by the media's RwLock or by the AppKernel lease
-// contract; the allocation itself never moves.
+// The allocation never moves, so sharing the raw address is sound as long as
+// accesses do not alias: locked copies are serialized by the `RwLock`, while
+// direct-pointer copies are serialized by the AppKernel lease contract.
 unsafe impl Send for DenseBuffer {}
 unsafe impl Sync for DenseBuffer {}
 
@@ -118,8 +125,10 @@ impl Media for DenseMemoryMedia {
     fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> {
         let begin = self.range(offset, length).ok()?;
         let memory = self.buffer.read().expect("dense memory media poisoned");
-        // The buffer address never changes; the caller holds a read lease
-        // that keeps commits out for as long as it reads through this pointer.
+        // The buffer address never changes. This lock only guards taking the
+        // pointer; the caller's read lease is what keeps `write_locked` (and
+        // direct write targets) off the range for as long as it reads through
+        // this address.
         Some(unsafe { memory.as_ptr().add(begin) })
     }
 
@@ -127,14 +136,21 @@ impl Media for DenseMemoryMedia {
         let begin = self.range(offset, length).ok()?;
         let memory = self.buffer.read().expect("dense memory media poisoned");
         // Same contract as `source_ptr`: the miniport copies a write payload
-        // straight into this address while settling the ack, and read leases
-        // stay off the range until that copy is done.
+        // straight into this address while settling the ack. The lock only
+        // covers handing out the address; the caller's AppKernel lease
+        // (`direct_writes` in BackendRust) keeps read leases off the range
+        // until that copy is done.
         Some(unsafe { memory.as_ptr().add(begin) })
     }
 
     fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         let begin = self.range(offset, data.len())?;
-        let memory = self.buffer.read().expect("dense memory media poisoned");
+        /* 写路径必须取独占锁。`DenseBuffer` 用 `UnsafeCell` 绕过借用检查，
+        如果这里只拿 `read()`，两个 clone（或一读一写）会同时持有指向同一块
+        内存的共享引用并写入，这是可证明的未定义行为，而不只是逻辑竞争。
+        读路径继续用 `read()`；裸指针路径不经过这把锁，它的互斥由 AppKernel
+        lease 负责。 */
+        let memory = self.buffer.write().expect("dense memory media poisoned");
         unsafe {
             std::ptr::copy_nonoverlapping(
                 data.as_ptr(),

@@ -1,8 +1,10 @@
 # 文件盘 mmap 与页直接交付（2026-11-24）
 
+> 版本说明：本文第 2 节的吞吐数据是在「视图直接拷贝、未按请求锁页」的版本上测出来的。当前实现每笔 SRB 会先 `IoAllocateMdl` + `MmProbeAndLockPages` 再拷贝，用于把缺页失败收敛成单笔 SRB 的 `STATUS_IO_DEVICE_ERROR`，不让内核异常逃出 worker 线程；吞吐需要按当前代码重测。
+
 `RawFileMedia` 以前只走 `read_locked` / `write_locked`，每次 I/O 都要经过
 AppKernel 批处理和文件句柄读写。本轮把文件映射成 section，交给 SCSI 微端口的
-`MediaSection` 直接映射；小文件盘的读 SRB 和写 ack 可以完全绕过 AppKernel
+`MediaSection` 直接映射；文件盘的读 SRB 和写 ack 可以完全绕过 AppKernel
 的载荷拷贝。
 
 ## 1. 实现
@@ -19,15 +21,18 @@ AppKernel 批处理和文件句柄读写。本轮把文件映射成 section，�
   `Vec<u8>`，`sm` / `smid` / 共享内存注册表也一并删除。文件盘的 section 完全由
   `RawFileMedia` 创建和维护。
 - **统一按需拷贝**：所有暴露 `MediaSection` 的介质都只做
-  `MmMapViewInSystemSpace`，不再 `MmProbeAndLockPages` 整段锁页；每笔读写在
-  新增的 PASSIVE_LEVEL media worker 里按 SRB 拷贝。建盘不会 page-in 整个镜像，
-  9 GiB 文件也能走页直连。dense 盘不暴露 section，只持有自有内存，其
-  source/target 走 ack 指针，本身没有锁页路径。
-- **只读文件不共享 section**：微端口的锁页按可写方式做，只读 section 会让
-  创建失败；只读盘保留 `source_ptr`（AppKernel 侧直接读指针），但不走
-  页直接写。
+  `MmMapViewInSystemSpace`，视图保持 pageable，不再 `MmProbeAndLockPages` 整段锁页；
+  每笔读写在 PASSIVE_LEVEL media worker 里先按该 SRB 的范围 `IoAllocateMdl` +
+  `MmProbeAndLockPages`，`RtlCopyMemory` 之后 `MmUnlockPages` + `IoFreeMdl`。建盘不会
+  page-in 整个镜像，9 GiB 文件也能走页直连。dense 盘不暴露 section，只持有自有内存，
+  其 source/target 走 ack 指针，本身没有锁页路径。
+- **只读文件不共享 section**：`media_section_handle()` 对只读盘返回 `None`，section
+  只由宿主自己持有；读仍用 `source_ptr`，由 AppKernel 在 ack 里给出映射页地址，
+  写被 SCSI 只读标志拒绝。
 
-## 2. 实测
+## 2. 实测（视图直接拷贝版本，未按请求锁页）
+
+下表对应「视图直接拷贝、未按请求锁页」的版本；当前实现每笔 SRB 多做一次 MDL 分配和锁页/解锁。
 
 640 MiB RAW 文件盘，512 MiB 测试文件，DiskSpd 2.3.0，`-d8 -W2 -Su -L -t1`，
 每个用例 2 轮：
@@ -63,7 +68,7 @@ SHA-256：
 ## 4. 边界
 
 - **所有大小**：section 都交给微端口，但微端口不整段锁页，而是由
-  PASSIVE_LEVEL media worker 按 SRB 拷贝。建盘不会 page-in 整个文件，
+  PASSIVE_LEVEL media worker 按 SRB 锁页拷贝。建盘不会 page-in 整个文件，
   随机读写仍走页直连。
 - **只读文件**：source pointer 可用，target pointer 为 `None`；不会误写。
 - **非扇区对齐的文件长度**：只有 `actual_size == aligned_size` 才建 mapping；
@@ -72,7 +77,7 @@ SHA-256：
   flush；不是每条 SRB 都 `FlushFileBuffers`。这和 mmap 的常规语义一致，
   但如果要求每笔写立即落盘，需要另外加 write-through 策略。
 
-## 5. 大文件与只读补充
+## 5. 大文件与只读补充（同一版本，未按请求锁页）
 
 - 9 GiB 文件盘（pageable media worker）：创建不再卡住；4K Q32 读约 71.1k
   IOPS、写约 73.2k IOPS，1M Q8 读约 7.64 GB/s。
