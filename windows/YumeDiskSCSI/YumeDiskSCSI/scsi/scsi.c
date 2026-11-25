@@ -192,10 +192,11 @@ DiskHandleScsiCdb(
            排空，再让应用把 staging 接管到自己的缓冲（StopPending），收到
            AdoptStagingAck 才完成 SRB。排空超时或接管失败按弹出失败完成，
            设备保留；失败路径在完成 SRB 之前清 EjectPending，重试不会被
-           上一次完成抹掉。 */
+           上一次完成抹掉。入队前先建立 pending 状态：worker 在这笔调用返回
+           之前就可能完成 SRB，调用方不能在返回后再写它的字段。 */
+        *DataTransferLength = 0;
+        *SrbStatus = SRB_STATUS_PENDING;
         if (DiskQueueAdoptEjectSrb(DeviceExtension, Srb, TargetId)) {
-            *DataTransferLength = 0;
-            *SrbStatus = SRB_STATUS_PENDING;
             return TRUE;
         }
 
@@ -205,9 +206,10 @@ DiskHandleScsiCdb(
         break;
     }
     case SCSIOP_SYNCHRONIZE_CACHE:
+        /* 同上：flush 交给常驻 worker，入队前先写 pending。 */
+        *DataTransferLength = 0;
+        *SrbStatus = SRB_STATUS_PENDING;
         if (DiskQueueFlushSrb(DeviceExtension, Srb, TargetId)) {
-            *DataTransferLength = 0;
-            *SrbStatus = SRB_STATUS_PENDING;
             return TRUE;
         }
         *SrbStatus = SRB_STATUS_ERROR;

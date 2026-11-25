@@ -668,10 +668,12 @@ DiskSettleWriteAckRange(
     NTSTATUS rangeStatus;
     KIRQL oldIrql;
     UINT64 endSeq64;
+    BOOLEAN copyDirect;
 
     completedRequest = NULL;
     rangeStatus = STATUS_SUCCESS;
     endSeq64 = (UINT64)Range->SeqBase + Range->SeqCount;
+    copyDirect = FALSE;
 
     if (Range->EventId == 0 ||
         Range->SeqCount == 0 ||
@@ -679,26 +681,17 @@ DiskSettleWriteAckRange(
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* Direct ack: the app left the payload in the batch output buffer and
-       pointed MediaVa at its backing store. Copy it here, on the submitter's
-       thread and in the submitter's process context, before the SRB is
-       allowed to complete. The copy is idempotent, so doing it before the
-       bookkeeping checks below costs nothing when the ack turns out to be a
-       duplicate; the addresses are app-supplied on the same trust as the
-       batch's own KernelVa. */
-    if ((Range->Flags & YUMEDISK_WRITE_ACK_FLAG_DIRECT) != 0u &&
-        NT_SUCCESS(Range->IoStatus)) {
+    /* Direct ack 的地址和长度先校验。真正的拷贝要等锁内确认这是该 range 的
+       第一次结算；重复 ACK 只返回错误，不会再拷一次。 */
+    copyDirect = ((Range->Flags & YUMEDISK_WRITE_ACK_FLAG_DIRECT) != 0u &&
+        NT_SUCCESS(Range->IoStatus));
+    if (copyDirect) {
         if (Range->SourceVa == 0ull ||
             Range->MediaVa == 0ull ||
             Range->DataLength == 0u ||
             Range->DataLength > YUMEDISK_SCSI_MAX_TRANSFER_BYTES) {
             return STATUS_INVALID_PARAMETER;
         }
-
-        RtlCopyMemory(
-            (PVOID)(ULONG_PTR)Range->MediaVa,
-            (const VOID*)(ULONG_PTR)Range->SourceVa,
-            (SIZE_T)Range->DataLength);
     }
 
     KeAcquireSpinLock(&Disk->Queue.WriteQueueLock, &oldIrql);
@@ -727,7 +720,7 @@ DiskSettleWriteAckRange(
                 }
 
                 request->AckedCount += Range->SeqCount;
-        
+
                 if (!NT_SUCCESS(Range->IoStatus)) {
                     request->FinalStatus = Range->IoStatus;
                     RemoveEntryList(&request->Link);
@@ -745,7 +738,24 @@ DiskSettleWriteAckRange(
     }
     KeReleaseSpinLock(&Disk->Queue.WriteQueueLock, oldIrql);
 
-    if (NT_SUCCESS(rangeStatus) && completedRequest != NULL) {
+    if (!NT_SUCCESS(rangeStatus)) {
+        return rangeStatus;
+    }
+
+    /* Direct ack: the app left the payload in the batch output buffer and
+       pointed MediaVa at its backing store. Copy it here, on the submitter's
+       thread and in the submitter's process context, after the bookkeeping
+       above confirmed this range was settled for the first time. A duplicate
+       ack is rejected inside the lock, so it never reaches this copy, and the
+       SRB completion below is deferred until after the payload is in place. */
+    if (copyDirect) {
+        RtlCopyMemory(
+            (PVOID)(ULONG_PTR)Range->MediaVa,
+            (const VOID*)(ULONG_PTR)Range->SourceVa,
+            (SIZE_T)Range->DataLength);
+    }
+
+    if (completedRequest != NULL) {
         InsertTailList(DeferredWriteCompletions, &completedRequest->Link);
     }
 

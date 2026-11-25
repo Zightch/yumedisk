@@ -5,6 +5,7 @@
 #include "..\\slot\\slot.h"
 #include "..\\write\\write.h"
 #include "..\\..\\core\\memory.h"
+#include "..\\..\\media\\media.h"
 
 /* 调用者持有 target 的 InstanceLock。三个队列各自用自己的锁，锁顺序固定为
    InstanceLock -> EventSlot/ReadQueue/WriteQueue。CreateDisk 复用 target 时
@@ -51,7 +52,9 @@ DiskResetQueueTargetStateLocked(
     Disk->Queue.PostedWriteSlotCount = 0;
     Disk->Queue.PendingWriteCount = 0;
     Disk->Queue.WriteSlotPayloadBytes = 0;
-    Disk->Queue.DirectWriteInFlight = 0;
+    /* reset 的暂停计数必须随实例一起归零：否则一次中断的 abort 会让新实例
+       永久拒绝直接写。abort 自身仍然成对 ++/--，这里只清残留。 */
+    Disk->DirectWritePause = 0;
     InterlockedExchange(&Disk->EjectPending, 0);
     KeReleaseSpinLock(&Disk->Queue.WriteQueueLock, oldIrql);
 }
@@ -301,9 +304,59 @@ DiskCompleteAllPending(
     }
 }
 
+VOID
+DiskAbortTargetPending(
+    _In_ PVOID DeviceExtension,
+    _In_ ULONG TargetId,
+    _In_ UINT64 ExpectedInstance,
+    _In_ NTSTATUS Status
+)
+{
+    PDEVICE_CONTEXT extension;
+    PYUME_DISK disk;
+    KIRQL oldIrql;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    if (TargetId >= extension->MaxTargets) {
+        return;
+    }
+
+    disk = &extension->Disk[TargetId];
+
+    /* 先暂停该盘的直写：直写在 WriteQueueLock 内复查暂停计数并插入媒体
+       队列，所以持锁累加之后不会再有新的直接媒体请求进来，接着的摘除能
+       看到 reset 之前接受的每一笔。计数而不是布尔值，并发 reset 会各自
+       加一并各自减一。 */
+    KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
+    disk->DirectWritePause++;
+    KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
+
+    DiskCancelQueuedMediaRequests(DeviceExtension, TargetId, ExpectedInstance, Status);
+    DiskCompleteTargetPending(DeviceExtension, TargetId, ExpectedInstance, Status);
+
+    KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
+    disk->DirectWritePause--;
+    KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
+}
+
+VOID
+DiskAbortAllPending(
+    _In_ PVOID DeviceExtension,
+    _In_ NTSTATUS Status
+)
+{
+    PDEVICE_CONTEXT extension;
+    ULONG index;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+    for (index = 0; index < extension->MaxTargets; ++index) {
+        DiskAbortTargetPending(DeviceExtension, index, 0ull, Status);
+    }
+}
+
 /* Flush worker: SYNCHRONIZE CACHE / SRB_FUNCTION_FLUSH 要等该 target 已接收的
    写全部被应用 ack。HwStartIo 不能阻塞，所以请求排队，由常驻线程轮询
-   PendingWriteCount 归零后完成 SRB。 */
+   排空水位后完成 SRB。 */
 
 #define YUME_FLUSH_TIMEOUT_MS 30000u
 #define YUME_FLUSH_POLL_MS 1u
@@ -320,7 +373,9 @@ DiskTargetDrainedToWatermark(
     _In_ UINT64 WatermarkEventId
 )
 {
+    PYUME_DISK disk;
     KIRQL oldIrql;
+    KIRQL mediaIrql;
     PLIST_ENTRY entry;
     BOOLEAN drained;
 
@@ -330,26 +385,43 @@ DiskTargetDrainedToWatermark(
 
     /* 只等编号不大于水位的写：水位之后到达的写属于下一次 flush，不能把它
        算进本次排空，否则持续写入会让 SYNCHRONIZE CACHE 永远等下去。
-       denseMem 直写没有 EventId，只要在途就要等；EjectPending 在同一把锁
-       内置位后新的直写不再进入，所以计数只减不增。 */
+       批量写用 EventId，直接媒体写用 DirectSeq，两者来自同一个单调计数器。
+       直写序号在写队列锁内和插入媒体队列一起完成，所以序号不大于水位的
+       直写在这里一定能被看到。worker 对队头只标记 Started、拷贝完才摘除，
+       正在拷贝的那一笔也还留在队列里。锁顺序固定为
+       WriteQueueLock -> Media.QueueLock。 */
     drained = TRUE;
-    KeAcquireSpinLock(&Extension->Disk[TargetId].Queue.WriteQueueLock, &oldIrql);
-    if (Extension->Disk[TargetId].Queue.DirectWriteInFlight != 0) {
-        drained = FALSE;
-    } else {
-        for (entry = Extension->Disk[TargetId].Queue.PendingWrites.Flink;
-             entry != &Extension->Disk[TargetId].Queue.PendingWrites;
-             entry = entry->Flink) {
-            PYUME_WRITE_REQUEST request;
+    disk = &Extension->Disk[TargetId];
+    KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
+    for (entry = disk->Queue.PendingWrites.Flink;
+         entry != &disk->Queue.PendingWrites;
+         entry = entry->Flink) {
+        PYUME_WRITE_REQUEST request;
 
-            request = CONTAINING_RECORD(entry, YUME_WRITE_REQUEST, Link);
-            if (request->EventId <= WatermarkEventId) {
+        request = CONTAINING_RECORD(entry, YUME_WRITE_REQUEST, Link);
+        if (request->EventId <= WatermarkEventId) {
+            drained = FALSE;
+            break;
+        }
+    }
+
+    if (drained) {
+        KeAcquireSpinLock(&disk->Media.QueueLock, &mediaIrql);
+        for (entry = disk->Media.Queue.Flink;
+             entry != &disk->Media.Queue;
+             entry = entry->Flink) {
+            PYUME_MEDIA_REQUEST request;
+
+            request = CONTAINING_RECORD(entry, YUME_MEDIA_REQUEST, Link);
+            if (request->Write && request->DirectSeq <= WatermarkEventId) {
                 drained = FALSE;
                 break;
             }
         }
+        KeReleaseSpinLock(&disk->Media.QueueLock, mediaIrql);
     }
-    KeReleaseSpinLock(&Extension->Disk[TargetId].Queue.WriteQueueLock, oldIrql);
+
+    KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
     return drained;
 }
 
