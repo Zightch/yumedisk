@@ -18,16 +18,18 @@ pub(super) fn print_capture_status(prefix: &str, status: &CaptureStatus) {
 
 pub(super) fn print_cache_config(prefix: &str, defaults: NetworkCacheDefaults) {
     println!(
-        "{} fifo_blocks={}, lru_blocks={}, temps={}, tempio={}, pre_write_slots={}, block_size_bytes={}, dirty_scan_ms={}, pre_write_ttl_ms={}, temp_backend=memory, future_mounts_only=true",
+        "{} fifo_blocks={}, lru_blocks={}, flushio={}, pre_write_slots={}, block_size_bytes={}, dirty_scan_ms={}, pre_write_ttl_ms={}, readahead_bytes={}, bigread_bytes={}, bigwrite_bytes={}, future_mounts_only=true",
         prefix,
         defaults.fifo_capacity_blocks,
         defaults.lru_capacity_blocks,
-        defaults.temp_slots,
-        defaults.temp_io_parallelism,
+        defaults.flush_io_parallelism,
         defaults.pre_write_slots,
         defaults.block_size_bytes,
         defaults.dirty_scan_interval.as_millis(),
-        defaults.pre_write_ttl.as_millis()
+        defaults.pre_write_ttl.as_millis(),
+        defaults.readahead_bytes,
+        defaults.large_read_bypass_bytes,
+        defaults.large_write_bypass_bytes
     );
 }
 
@@ -123,7 +125,7 @@ pub(super) fn print_runtime_help() {
         "                                     rocache=true keeps cache on for a read-only disk (default false)"
     );
     println!(
-        "  cc [fifo=<n>] [lru=<n>] [temps=<n>] [tempio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]"
+        "  cc [fifo=<n>] [lru=<n>] [flushio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]"
     );
     println!(
         "                                     show or update default cache config for future network mounts"

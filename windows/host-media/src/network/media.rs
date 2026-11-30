@@ -1,7 +1,5 @@
 use std::fmt;
-use std::fs;
 use std::marker::PhantomData;
-use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -20,7 +18,6 @@ use crate::media_bounds::validate_range;
 use super::adopted::AdoptedQueue;
 use super::cache_io::default_cache_config;
 use super::cache_io::map_cache_error_to_backend_error;
-use super::cache_io::prepare_cache_temp_dir;
 use super::cache_io::read_session_bytes;
 use super::cache_io::write_session_bytes;
 use super::cache_io::DiskSessionAtIo;
@@ -68,7 +65,6 @@ pub(super) enum MediaPath {
     CachedRw {
         session: DiskSession,
         cache: Cache<DiskSessionAtIo>,
-        temp_dir: PathBuf,
     },
 }
 
@@ -122,9 +118,7 @@ impl NetworkMediaInner {
         let path = if !cache_enabled {
             MediaPath::Direct { session }
         } else {
-            let temp_dir = prepare_cache_temp_dir(&session, &remote_disk_id)
-                .map_err(|_| NetworkClientError::InvalidState("cache_temp_dir"))?;
-            let config = default_cache_config(cache_defaults, temp_dir.clone());
+            let config = default_cache_config(cache_defaults);
             let right = DiskSessionAtIo::new(
                 session.clone(),
                 metadata.disk_size_bytes,
@@ -135,11 +129,7 @@ impl NetworkMediaInner {
             let cache =
                 Cache::new(config, right).map_err(|_| NetworkClientError::InvalidState("cache"))?;
             cache_diagnostic = Some(cache.diagnostic_handle());
-            MediaPath::CachedRw {
-                session,
-                cache,
-                temp_dir,
-            }
+            MediaPath::CachedRw { session, cache }
         };
         let diagnostic_registrations =
             diagnostics.register_snapshot_providers(diagnostic_session, cache_diagnostic);
@@ -420,10 +410,12 @@ impl<D: MediaDiagnostics> NetworkMedia<D> {
                     lru_capacity_blocks: config.lru_capacity_blocks,
                     block_size_bytes: config.block_size_bytes,
                     dirty_scan_interval: config.dirty_scan_interval,
-                    temp_io_parallelism: config.temp_io_parallelism,
-                    temp_slots: config.temp_slots,
+                    flush_io_parallelism: config.flush_io_parallelism,
                     pre_write_slots: config.pre_write_slots,
                     pre_write_ttl: config.pre_write_ttl,
+                    readahead_bytes: config.readahead_bytes,
+                    large_read_bypass_bytes: config.large_read_bypass_bytes,
+                    large_write_bypass_bytes: config.large_write_bypass_bytes,
                 })
             }
         }
@@ -481,12 +473,7 @@ impl Drop for NetworkMediaInner {
             return;
         };
 
-        let MediaPath::CachedRw {
-            session,
-            cache,
-            temp_dir,
-        } = path
-        else {
+        let MediaPath::CachedRw { session, cache } = path else {
             return;
         };
 
@@ -504,7 +491,6 @@ impl Drop for NetworkMediaInner {
         }
 
         drop(cache);
-        let _ = fs::remove_dir_all(temp_dir);
     }
 }
 

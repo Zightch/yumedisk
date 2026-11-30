@@ -88,7 +88,6 @@ impl<R> Drop for Cache<R> {
                 self.state_changed.notify_all();
                 self.block_local_changed.notify_all();
                 self.resident_admission_changed.notify_all();
-                self.temp_budget_changed.notify_all();
                 self.producer_changed.notify_all();
                 self.jobs.notify_all();
             }
@@ -98,7 +97,6 @@ impl<R> Drop for Cache<R> {
                 self.state_changed.notify_all();
                 self.block_local_changed.notify_all();
                 self.resident_admission_changed.notify_all();
-                self.temp_budget_changed.notify_all();
                 self.producer_changed.notify_all();
                 self.jobs.notify_all();
             }

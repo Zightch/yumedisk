@@ -7,17 +7,15 @@ use std::time::Instant;
 use crate::test_support::{HeavyIoRecorder, HeavyIoStage};
 
 pub(crate) const DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM: usize = 4;
-pub(crate) const DEFAULT_TEMP_LOCAL_HEAVY_IO_PARALLELISM: usize = 4;
 pub(crate) const DEFAULT_RIGHT_HEAVY_IO_PARALLELISM: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeavyIoBudgetClass {
-    TempLocal,
     Right,
 }
 
 #[derive(Debug)]
-pub(super) struct HeavyIoGate {
+pub(crate) struct HeavyIoGate {
     limits: HeavyIoGateLimits,
     state: Mutex<HeavyIoGateState>,
     changed: Condvar,
@@ -26,21 +24,18 @@ pub(super) struct HeavyIoGate {
 #[derive(Debug, Clone, Copy)]
 struct HeavyIoGateLimits {
     global_parallelism: usize,
-    temp_local_parallelism: usize,
     right_parallelism: usize,
 }
 
 #[derive(Debug, Default)]
 struct HeavyIoGateState {
     global_in_flight: usize,
-    temp_local_in_flight: usize,
     right_in_flight: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct HeavyIoDiagnosticSnapshot {
+pub(crate) struct HeavyIoDiagnosticSnapshot {
     pub global_in_flight: u64,
-    pub temp_local_in_flight: u64,
     pub right_in_flight: u64,
 }
 
@@ -51,11 +46,10 @@ struct HeavyIoPermit<'a> {
 }
 
 impl HeavyIoGate {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             limits: HeavyIoGateLimits {
                 global_parallelism: DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM,
-                temp_local_parallelism: DEFAULT_TEMP_LOCAL_HEAVY_IO_PARALLELISM,
                 right_parallelism: DEFAULT_RIGHT_HEAVY_IO_PARALLELISM,
             },
             state: Mutex::new(HeavyIoGateState::default()),
@@ -63,7 +57,7 @@ impl HeavyIoGate {
         }
     }
 
-    pub(super) fn run<T, F>(
+    pub(crate) fn run<T, F>(
         &self,
         class: HeavyIoBudgetClass,
         #[cfg(any(test, feature = "test-hooks"))] stage: HeavyIoStage,
@@ -101,9 +95,6 @@ impl HeavyIoGate {
             {
                 waited_for_global |= state.global_in_flight >= self.limits.global_parallelism;
                 waited_for_class |= match class {
-                    HeavyIoBudgetClass::TempLocal => {
-                        state.temp_local_in_flight >= self.limits.temp_local_parallelism
-                    }
                     HeavyIoBudgetClass::Right => {
                         state.right_in_flight >= self.limits.right_parallelism
                     }
@@ -125,15 +116,10 @@ impl HeavyIoGate {
 
         state.global_in_flight += 1;
         match class {
-            HeavyIoBudgetClass::TempLocal => state.temp_local_in_flight += 1,
             HeavyIoBudgetClass::Right => state.right_in_flight += 1,
         }
         #[cfg(any(test, feature = "test-hooks"))]
-        recorder.record_gate_in_flight(
-            state.global_in_flight,
-            state.temp_local_in_flight,
-            state.right_in_flight,
-        );
+        recorder.record_gate_in_flight(state.global_in_flight, state.right_in_flight);
         drop(state);
 
         HeavyIoPermit { gate: self, class }
@@ -145,14 +131,11 @@ impl HeavyIoGate {
         }
 
         match class {
-            HeavyIoBudgetClass::TempLocal => {
-                state.temp_local_in_flight < self.limits.temp_local_parallelism
-            }
             HeavyIoBudgetClass::Right => state.right_in_flight < self.limits.right_parallelism,
         }
     }
 
-    pub(super) fn try_diagnostic_snapshot(&self) -> Option<HeavyIoDiagnosticSnapshot> {
+    pub(crate) fn try_diagnostic_snapshot(&self) -> Option<HeavyIoDiagnosticSnapshot> {
         let state = match self.state.try_lock() {
             Ok(state) => state,
             Err(TryLockError::WouldBlock) => return None,
@@ -160,7 +143,6 @@ impl HeavyIoGate {
         };
         Some(HeavyIoDiagnosticSnapshot {
             global_in_flight: saturating_u64(state.global_in_flight),
-            temp_local_in_flight: saturating_u64(state.temp_local_in_flight),
             right_in_flight: saturating_u64(state.right_in_flight),
         })
     }
@@ -175,9 +157,6 @@ impl Drop for HeavyIoPermit<'_> {
         let mut state = self.gate.state.lock().unwrap();
         state.global_in_flight = state.global_in_flight.saturating_sub(1);
         match self.class {
-            HeavyIoBudgetClass::TempLocal => {
-                state.temp_local_in_flight = state.temp_local_in_flight.saturating_sub(1);
-            }
             HeavyIoBudgetClass::Right => {
                 state.right_in_flight = state.right_in_flight.saturating_sub(1);
             }

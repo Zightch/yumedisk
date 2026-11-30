@@ -1,12 +1,9 @@
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use cache::AtIo;
 use cache::CacheConfig;
 use cache::CacheError;
 use cache::RightIoErrorKind;
-use cache::TempBackendKind;
 use network_core::client::DiskSession;
 use network_core::client::NetworkClientError;
 
@@ -17,8 +14,6 @@ use crate::media_bounds::visible_backed_length;
 use super::diagnostics::InvalidationDispatch;
 use super::diagnostics::MediaDiagnostics;
 use super::NetworkCacheDefaults;
-
-use cache::NETWORK_TEMP_ROOT_NAME as CACHE_TEMP_ROOT_NAME;
 
 pub(super) struct DiskSessionAtIo {
     session: DiskSession,
@@ -50,20 +45,7 @@ impl DiskSessionAtIo {
         })
     }
 
-    fn block_size_usize(&self) -> usize {
-        self.block_size_bytes as usize
-    }
-
     fn validate_request(&self, offset: u64, length: usize) -> Result<(), CacheError> {
-        let block_size = self.block_size_usize();
-        if offset % u64::from(self.block_size_bytes) != 0 || length != block_size {
-            return Err(CacheError::MisalignedRightIo {
-                offset,
-                length,
-                block_size,
-            });
-        }
-
         let end = range_end(offset, length).ok_or(CacheError::InvalidRange { offset, length })?;
         if end > self.logical_size_bytes {
             return Err(CacheError::InvalidRange { offset, length });
@@ -115,50 +97,19 @@ impl AtIo for DiskSessionAtIo {
     }
 }
 
-pub(super) fn default_cache_config(
-    cache_defaults: NetworkCacheDefaults,
-    temp_dir: PathBuf,
-) -> CacheConfig {
+pub(super) fn default_cache_config(cache_defaults: NetworkCacheDefaults) -> CacheConfig {
     CacheConfig {
         fifo_capacity_blocks: cache_defaults.fifo_capacity_blocks,
         lru_capacity_blocks: cache_defaults.lru_capacity_blocks,
         block_size_bytes: cache_defaults.block_size_bytes,
         dirty_scan_interval: cache_defaults.dirty_scan_interval,
-        temp_io_parallelism: cache_defaults.temp_io_parallelism,
+        flush_io_parallelism: cache_defaults.flush_io_parallelism,
         pre_write_slots: cache_defaults.pre_write_slots,
         pre_write_ttl: cache_defaults.pre_write_ttl,
-        temp_backend: TempBackendKind::Memory,
-        temp_slots: cache_defaults.temp_slots,
-        temp_dir,
+        readahead_bytes: cache_defaults.readahead_bytes,
+        large_read_bypass_bytes: cache_defaults.large_read_bypass_bytes,
+        large_write_bypass_bytes: cache_defaults.large_write_bypass_bytes,
     }
-}
-
-pub(super) fn prepare_cache_temp_dir(
-    session: &DiskSession,
-    remote_disk_id: &str,
-) -> std::io::Result<PathBuf> {
-    let server_address = sanitize_path_component(session.connection().server_url().address());
-    let remote_disk_id = sanitize_path_component(remote_disk_id);
-    let path = std::env::temp_dir()
-        .join(CACHE_TEMP_ROOT_NAME)
-        .join(server_address)
-        .join(remote_disk_id);
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path)?;
-    Ok(path)
-}
-
-fn sanitize_path_component(value: &str) -> String {
-    let mut output = String::with_capacity(value.len().max(1));
-    for ch in value.chars() {
-        let is_invalid =
-            ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
-        output.push(if is_invalid { '_' } else { ch });
-    }
-    if output.is_empty() {
-        output.push('_');
-    }
-    output
 }
 
 pub(super) fn read_session_bytes(
@@ -265,8 +216,6 @@ pub(super) fn map_cache_error_to_backend_error(
         | CacheError::ArithmeticOverflow(_)
         | CacheError::InvalidBlockDataLength { .. }
         | CacheError::InvalidValidLength { .. }
-        | CacheError::MisalignedRightIo { .. }
-        | CacheError::TempIo { .. }
         | CacheError::RightIo { .. }
         | CacheError::TimedOut { .. }
         | CacheError::ResidentBlockAlreadyExists { .. }

@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use super::entry::{
-    PreWriteDrainCause, PreWriteEntry, PreWriteLifecycle, PreWriteLookup, PreWriteReservation,
+    PreWriteEntry, PreWriteFlushCause, PreWriteLifecycle, PreWriteLookup, PreWriteReservation,
     PreWriteReservationKind, PreWriteSnapshot,
 };
 use super::ranges::{apply_patch, merge_covered_range};
@@ -134,10 +134,10 @@ impl PreWriteCatalog {
         Ok(Some((reservation, entry.snapshot(block_index))))
     }
 
-    pub(crate) fn reserve_temp_drain(
+    pub(crate) fn reserve_flush_submit(
         &mut self,
         block_index: u64,
-        cause: PreWriteDrainCause,
+        cause: PreWriteFlushCause,
     ) -> Result<Option<(PreWriteReservation, PreWriteSnapshot)>, CacheError> {
         let reservation_id = self.next_reservation_id;
         let Some(entry) = self.entries.get_mut(&block_index) else {
@@ -149,10 +149,10 @@ impl PreWriteCatalog {
         let reservation = PreWriteReservation {
             block_index,
             reservation_id,
-            kind: PreWriteReservationKind::TempDrain { cause },
+            kind: PreWriteReservationKind::FlushSubmit { cause },
         };
         self.next_reservation_id += 1;
-        entry.lifecycle = PreWriteLifecycle::ReservedForTempDrain;
+        entry.lifecycle = PreWriteLifecycle::ReservedForFlushSubmit;
         entry.active_reservation = Some(reservation);
         Ok(Some((reservation, entry.snapshot(block_index))))
     }
@@ -169,7 +169,7 @@ impl PreWriteCatalog {
         )
     }
 
-    pub(crate) fn finish_temp_drain(
+    pub(crate) fn finish_flush_submit(
         &mut self,
         block_index: u64,
         reservation_id: u64,
@@ -183,7 +183,7 @@ impl PreWriteCatalog {
         match entry.active_reservation {
             Some(PreWriteReservation {
                 reservation_id: id,
-                kind: PreWriteReservationKind::TempDrain { .. },
+                kind: PreWriteReservationKind::FlushSubmit { .. },
                 ..
             }) if id == reservation_id => {}
             _ => {

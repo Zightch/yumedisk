@@ -1,7 +1,5 @@
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
-use std::io::ErrorKind;
-use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,16 +28,6 @@ pub enum CacheError {
     InvalidValidLength {
         valid_len: usize,
         block_size: usize,
-    },
-    MisalignedRightIo {
-        offset: u64,
-        length: usize,
-        block_size: usize,
-    },
-    TempIo {
-        operation: &'static str,
-        path: PathBuf,
-        kind: ErrorKind,
     },
     RightIo {
         operation: &'static str,
@@ -86,23 +74,6 @@ impl Display for CacheError {
             } => write!(
                 f,
                 "invalid resident valid length: valid_len={valid_len}, block_size={block_size}"
-            ),
-            Self::MisalignedRightIo {
-                offset,
-                length,
-                block_size,
-            } => write!(
-                f,
-                "right-side io must be block aligned: offset={offset}, length={length}, block_size={block_size}"
-            ),
-            Self::TempIo {
-                operation,
-                path,
-                kind,
-            } => write!(
-                f,
-                "temp io failed while {operation}: path={}, kind={kind:?}",
-                path.display()
             ),
             Self::RightIo {
                 operation,

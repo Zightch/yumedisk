@@ -189,8 +189,6 @@ pub(crate) fn cache_error_code(error: &CacheError) -> u32 {
         CacheError::ArithmeticOverflow(_) => 4,
         CacheError::InvalidBlockDataLength { .. } => 5,
         CacheError::InvalidValidLength { .. } => 6,
-        CacheError::MisalignedRightIo { .. } => 7,
-        CacheError::TempIo { .. } => 8,
         CacheError::RightIo { .. } => 9,
         CacheError::TimedOut { .. } => 10,
         CacheError::ResidentBlockAlreadyExists { .. } => 11,

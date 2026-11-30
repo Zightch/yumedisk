@@ -4,10 +4,10 @@ mod config;
 mod deps;
 mod diagnostics;
 mod error;
+mod flush;
 mod io;
 mod pre_write;
 mod resident;
-mod temp;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_support;
 mod touched;
@@ -15,10 +15,7 @@ mod touched;
 pub use activity::CacheActivitySnapshot;
 pub use cache::Cache;
 pub use cache::CacheDiagnosticHandle;
-pub use config::{
-    CacheConfig, NETWORK_QUIESCE_TIMEOUT, NETWORK_TEMP_ROOT_NAME, NetworkCacheDefaults,
-    TempBackendKind,
-};
+pub use config::{CacheConfig, MAX_READAHEAD_BYTES, NETWORK_QUIESCE_TIMEOUT, NetworkCacheDefaults};
 pub use diagnostics::CacheDiagnosticSnapshot;
 pub use error::CacheError;
 pub use error::RightIoErrorKind;

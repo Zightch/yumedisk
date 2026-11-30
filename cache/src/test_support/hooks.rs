@@ -12,9 +12,7 @@ pub enum HookPoint {
     AfterRightRead,
     BeforeRightWrite,
     AfterRightWrite,
-    AfterTempRightWriteAckBeforeRetire,
-    BeforeDirtyVictimSpillTempWrite,
-    AfterDirtyVictimSpillTempWrite,
+    AfterFlushRightWrite,
 }
 
 pub trait GateHook: Send + Sync {

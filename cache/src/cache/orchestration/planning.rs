@@ -1,11 +1,9 @@
 use super::super::Cache;
 use super::super::state::{
     BlockLocalWaitReason, CacheRuntimeState, PrepareInsertResult, ReadBlockAction,
-    ResidentAdmissionWaitReason, TempBudgetWaitReason, TempWriteReservation, WaitReason,
-    WriteBlockAction,
+    ResidentAdmissionWaitReason, WaitReason, WriteBlockAction,
 };
-use super::transitions;
-use crate::pre_write::{MergeOrCreateResult, PreWriteDrainCause};
+use crate::pre_write::{MergeOrCreateResult, PreWriteFlushCause};
 use crate::resident::LoadState;
 use crate::touched::TouchedBlock;
 use crate::{AtIo, CacheError};
@@ -18,10 +16,18 @@ impl<R: AtIo + 'static> Cache<R> {
         touched: &TouchedBlock,
         buffer: &mut [u8],
         valid_len: usize,
+        read_len: usize,
     ) -> Result<ReadBlockAction, CacheError> {
-        if let Some(reason) = self.block_local_wait_reason(state, touched.block_index) {
-            return Ok(ReadBlockAction::Wait(WaitReason::BlockLocal(reason)));
+        if state
+            .pre_write
+            .lookup(touched.block_index)
+            .is_some_and(|lookup| lookup.has_reservation)
+        {
+            return Ok(ReadBlockAction::Wait(WaitReason::BlockLocal(
+                BlockLocalWaitReason::PreWriteReservationInProgress,
+            )));
         }
+
         match state
             .resident
             .get(touched.block_index)
@@ -36,21 +42,25 @@ impl<R: AtIo + 'static> Cache<R> {
                 BlockLocalWaitReason::RemoteLoadInProgress,
             ))),
             None => {
-                if self
-                    .try_begin_temp_read(state, touched.block_index)
-                    .is_some()
+                if state.pre_write.lookup(touched.block_index).is_some() {
+                    return self.try_begin_pre_write_read(state, touched.block_index, valid_len);
+                }
+                if state
+                    .flush
+                    .block_has_data(touched.block_base, self.layout.block_size_usize()?)
                 {
-                    return Ok(ReadBlockAction::LoadTemp {
+                    return Ok(ReadBlockAction::LoadFlush {
                         block_index: touched.block_index,
                     });
                 }
-                if let Some(action) =
-                    self.try_begin_pre_write_read(state, touched.block_index, valid_len)?
-                {
-                    return Ok(action);
-                }
 
-                self.prepare_read_miss(state, touched.block_index, touched.block_base, valid_len)
+                self.prepare_read_miss(
+                    state,
+                    touched.block_index,
+                    touched.block_base,
+                    valid_len,
+                    read_len,
+                )
             }
         }
     }
@@ -62,9 +72,16 @@ impl<R: AtIo + 'static> Cache<R> {
         data: &[u8],
         valid_len: usize,
     ) -> Result<WriteBlockAction, CacheError> {
-        if let Some(reason) = self.block_local_wait_reason(state, touched.block_index) {
-            return Ok(WriteBlockAction::Wait(WaitReason::BlockLocal(reason)));
+        if state
+            .pre_write
+            .lookup(touched.block_index)
+            .is_some_and(|lookup| lookup.has_reservation)
+        {
+            return Ok(WriteBlockAction::Wait(WaitReason::BlockLocal(
+                BlockLocalWaitReason::PreWriteReservationInProgress,
+            )));
         }
+
         let patch_slice = Self::patch_slice(touched, data)?;
         match state
             .resident
@@ -100,11 +117,8 @@ impl<R: AtIo + 'static> Cache<R> {
         block_index: u64,
         block_base: u64,
         valid_len: usize,
+        read_len: usize,
     ) -> Result<ReadBlockAction, CacheError> {
-        if self.try_begin_temp_read(state, block_index).is_some() {
-            return Ok(ReadBlockAction::LoadTemp { block_index });
-        }
-
         match self.prepare_resident_slot_for_insert(state)? {
             PrepareInsertResult::Reserved => {
                 state.resident.insert_loading_placeholder(
@@ -115,10 +129,11 @@ impl<R: AtIo + 'static> Cache<R> {
                 Ok(ReadBlockAction::LoadRemote {
                     block_index,
                     block_base,
+                    read_len,
                 })
             }
-            PrepareInsertResult::WriteDirtyVictimSnapshot(reservation) => {
-                Ok(ReadBlockAction::WriteDirtyVictimSnapshot(reservation))
+            PrepareInsertResult::FlushDirtyVictim { block_index } => {
+                Ok(ReadBlockAction::FlushDirtyVictim { block_index })
             }
             PrepareInsertResult::Wait(reason) => Ok(ReadBlockAction::Wait(reason)),
         }
@@ -133,73 +148,92 @@ impl<R: AtIo + 'static> Cache<R> {
         patch_slice: &[u8],
         valid_len: usize,
     ) -> Result<WriteBlockAction, CacheError> {
-        if state.is_temp_installing(block_index) {
-            return Ok(WriteBlockAction::Wait(WaitReason::BlockLocal(
-                BlockLocalWaitReason::TempInstallInProgress,
-            )));
-        }
-
-        if state.has_alive_spilled_dirty(block_index) {
-            match self.prepare_resident_slot_for_insert(state)? {
+        // flush 覆盖该块时，先把最新块装进 resident 再 patch；否则 pre_write
+        // 只会记住本次写，后续读不到 flush 里的其他字节。
+        if state.pre_write.lookup(block_index).is_none()
+            && state
+                .flush
+                .block_has_data(block_base, self.layout.block_size_usize()?)
+        {
+            return match self.prepare_resident_slot_for_insert(state)? {
                 PrepareInsertResult::Reserved => {
                     state.resident.insert_loading_placeholder(
                         block_index,
                         valid_len,
                         LoadState::LoadingRemote,
                     )?;
-                    state.resident.enqueue_pending_patch(
-                        block_index,
-                        patch_range.clone(),
-                        patch_slice,
-                    )?;
-                    let started = self.try_begin_temp_install(state, block_index);
-                    if started.is_none() {
-                        transitions::finish_remote_load_failure(state, block_index)?;
-                        return Ok(WriteBlockAction::Wait(WaitReason::BlockLocal(
-                            BlockLocalWaitReason::TempInstallInProgress,
-                        )));
-                    }
-                    return Ok(WriteBlockAction::LoadTempForInstall { block_index });
+                    state
+                        .resident
+                        .enqueue_pending_patch(block_index, patch_range, patch_slice)?;
+                    Ok(WriteBlockAction::LoadFlushForInstall { block_index })
                 }
-                PrepareInsertResult::WriteDirtyVictimSnapshot(reservation) => {
-                    return Ok(WriteBlockAction::WriteDirtyVictimSnapshot(reservation));
+                PrepareInsertResult::FlushDirtyVictim { block_index } => {
+                    Ok(WriteBlockAction::FlushDirtyVictim { block_index })
                 }
-                PrepareInsertResult::Wait(reason) => {
-                    return Ok(WriteBlockAction::Wait(reason));
-                }
-            }
+                PrepareInsertResult::Wait(reason) => Ok(WriteBlockAction::Wait(reason)),
+            };
         }
 
-        if let Some(action) = self.try_handle_pre_write_write(
-            state,
+        let merge_result = state.pre_write.merge_or_create(
             block_index,
+            valid_len,
             patch_range.clone(),
             patch_slice,
-            valid_len,
-        )? {
-            return Ok(action);
+            Instant::now(),
+        )?;
+        match merge_result {
+            MergeOrCreateResult::Merged {
+                became_full_block: false,
+                ..
+            } => return Ok(WriteBlockAction::PreWritePatched),
+            MergeOrCreateResult::Merged {
+                became_full_block: true,
+                ..
+            } => {
+                let (reservation, snapshot) = state
+                    .pre_write
+                    .reserve_flush_submit(block_index, PreWriteFlushCause::FullPromote)?
+                    .ok_or(CacheError::InvariantViolation(
+                        "pre_write full promote reservation missing after merge",
+                    ))?;
+                return Ok(WriteBlockAction::SubmitPreWrite {
+                    reservation,
+                    snapshot,
+                    retry_after: false,
+                });
+            }
+            MergeOrCreateResult::Full => {}
         }
 
-        match self.prepare_resident_slot_for_insert(state)? {
-            PrepareInsertResult::Reserved => {
-                state.resident.insert_loading_placeholder(
-                    block_index,
-                    valid_len,
-                    LoadState::LoadingRemote,
-                )?;
+        let oldest_block_index = state
+            .pre_write
+            .select_reclaim_candidates()
+            .into_iter()
+            .find(|candidate| {
                 state
-                    .resident
-                    .enqueue_pending_patch(block_index, patch_range, patch_slice)?;
-                Ok(WriteBlockAction::LoadRemote {
-                    block_index,
-                    block_base,
-                })
-            }
-            PrepareInsertResult::WriteDirtyVictimSnapshot(reservation) => {
-                Ok(WriteBlockAction::WriteDirtyVictimSnapshot(reservation))
-            }
-            PrepareInsertResult::Wait(reason) => Ok(WriteBlockAction::Wait(reason)),
-        }
+                    .pre_write
+                    .lookup(*candidate)
+                    .is_some_and(|lookup| !lookup.has_reservation)
+            });
+        let Some(oldest_block_index) = oldest_block_index else {
+            return Ok(WriteBlockAction::Wait(WaitReason::BlockLocal(
+                BlockLocalWaitReason::PreWriteReservationInProgress,
+            )));
+        };
+        let (reservation, snapshot) = state
+            .pre_write
+            .reserve_flush_submit(
+                oldest_block_index,
+                PreWriteFlushCause::ForegroundCapacityPressure,
+            )?
+            .ok_or(CacheError::InvariantViolation(
+                "pre_write reclaim reservation missing after selection",
+            ))?;
+        Ok(WriteBlockAction::SubmitPreWrite {
+            reservation,
+            snapshot,
+            retry_after: true,
+        })
     }
 
     pub(super) fn prepare_resident_slot_for_insert(
@@ -210,11 +244,6 @@ impl<R: AtIo + 'static> Cache<R> {
             Some(block_index) => block_index,
             None => return Ok(PrepareInsertResult::Reserved),
         };
-        if state.resident_admission_blocked_by_temp_op(victim_block_index) {
-            return Ok(PrepareInsertResult::Wait(WaitReason::ResidentAdmission(
-                ResidentAdmissionWaitReason::VictimTempOpInProgress,
-            )));
-        }
         let (load_state, has_dirty_ranges, has_pending_patches) =
             {
                 let entry = state.resident.get(victim_block_index).ok_or(
@@ -228,7 +257,6 @@ impl<R: AtIo + 'static> Cache<R> {
                     !entry.state.pending_patches.is_empty(),
                 )
             };
-        let has_resident_temp = state.has_resident_temp(victim_block_index);
 
         if load_state != LoadState::Ready {
             return Ok(PrepareInsertResult::Wait(WaitReason::ResidentAdmission(
@@ -241,55 +269,15 @@ impl<R: AtIo + 'static> Cache<R> {
             )));
         }
 
-        if !has_dirty_ranges && !has_resident_temp {
-            let _ = state.resident.evict_block(victim_block_index)?.ok_or(
-                CacheError::InvariantViolation(
-                    "resident clean victim missing during insert eviction",
-                ),
-            )?;
-            return Ok(PrepareInsertResult::Reserved);
-        }
-
         if has_dirty_ranges {
-            if !has_resident_temp && !state.can_reserve_new_temp_slot(self.config.temp_slots) {
-                return Ok(PrepareInsertResult::Wait(WaitReason::TempBudget(
-                    TempBudgetWaitReason::DirtyEvictionSlotsFull,
-                )));
-            }
-            let data = {
-                let entry = state.resident.get(victim_block_index).ok_or(
-                    CacheError::InvariantViolation(
-                        "resident dirty victim missing during temp spill reservation",
-                    ),
-                )?;
-                entry.data.to_vec()
-            };
-            state.reserve_snapshot_temp_write(victim_block_index, !has_resident_temp);
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                self.deps
-                    .temp_concurrency()
-                    .record_in_flight(state.temp_in_flight_count());
-                self.deps
-                    .temp_concurrency()
-                    .record_snapshot_write_in_flight(state.temp_snapshot_write_in_flight_count());
-                self.deps
-                    .temp_concurrency()
-                    .record_flush_in_flight(state.temp_flush_in_flight_count());
-                self.deps
-                    .temp_concurrency()
-                    .record_live(state.temp_live_count());
-            }
-            return Ok(PrepareInsertResult::WriteDirtyVictimSnapshot(
-                TempWriteReservation {
-                    block_index: victim_block_index,
-                    data,
-                },
-            ));
+            return Ok(PrepareInsertResult::FlushDirtyVictim {
+                block_index: victim_block_index,
+            });
         }
 
-        transitions::spill_resident_temp_victim(state, victim_block_index)?;
-
+        let _ = state.resident.evict_block(victim_block_index)?.ok_or(
+            CacheError::InvariantViolation("resident clean victim missing during insert eviction"),
+        )?;
         Ok(PrepareInsertResult::Reserved)
     }
 
@@ -298,14 +286,15 @@ impl<R: AtIo + 'static> Cache<R> {
         state: &mut CacheRuntimeState,
         block_index: u64,
         valid_len: usize,
-    ) -> Result<Option<ReadBlockAction>, CacheError> {
-        let Some(lookup) = state.pre_write.lookup(block_index) else {
-            return Ok(None);
-        };
-        if lookup.has_reservation {
-            return Ok(Some(ReadBlockAction::Wait(WaitReason::BlockLocal(
+    ) -> Result<ReadBlockAction, CacheError> {
+        if state
+            .pre_write
+            .lookup(block_index)
+            .is_some_and(|lookup| lookup.has_reservation)
+        {
+            return Ok(ReadBlockAction::Wait(WaitReason::BlockLocal(
                 BlockLocalWaitReason::PreWriteReservationInProgress,
-            ))));
+            )));
         }
         match self.prepare_resident_slot_for_insert(state)? {
             PrepareInsertResult::Reserved => {
@@ -315,191 +304,23 @@ impl<R: AtIo + 'static> Cache<R> {
                     LoadState::LoadingRemote,
                 )?;
             }
-            PrepareInsertResult::WriteDirtyVictimSnapshot(reservation) => {
-                return Ok(Some(ReadBlockAction::WriteDirtyVictimSnapshot(reservation)));
+            PrepareInsertResult::FlushDirtyVictim { block_index } => {
+                return Ok(ReadBlockAction::FlushDirtyVictim { block_index });
             }
             PrepareInsertResult::Wait(reason) => {
-                return Ok(Some(ReadBlockAction::Wait(reason)));
+                return Ok(ReadBlockAction::Wait(reason));
             }
         }
         let reserved = state.pre_write.reserve_read_materialize(block_index)?;
         let Some((reservation, snapshot)) = reserved else {
-            transitions::finish_remote_load_failure(state, block_index)?;
-            return Ok(Some(ReadBlockAction::Wait(WaitReason::BlockLocal(
+            super::transitions::finish_remote_load_failure(state, block_index)?;
+            return Ok(ReadBlockAction::Wait(WaitReason::BlockLocal(
                 BlockLocalWaitReason::PreWriteReservationInProgress,
-            ))));
+            )));
         };
-        Ok(Some(ReadBlockAction::MaterializePreWrite {
+        Ok(ReadBlockAction::MaterializePreWrite {
             reservation,
             snapshot,
-        }))
-    }
-
-    fn try_handle_pre_write_write(
-        &self,
-        state: &mut CacheRuntimeState,
-        block_index: u64,
-        patch_range: std::ops::Range<usize>,
-        patch_slice: &[u8],
-        valid_len: usize,
-    ) -> Result<Option<WriteBlockAction>, CacheError> {
-        if let Some(lookup) = state.pre_write.lookup(block_index) {
-            if lookup.has_reservation {
-                return Ok(Some(WriteBlockAction::Wait(WaitReason::BlockLocal(
-                    BlockLocalWaitReason::PreWriteReservationInProgress,
-                ))));
-            }
-        }
-
-        let merge_result = state.pre_write.merge_or_create(
-            block_index,
-            valid_len,
-            patch_range,
-            patch_slice,
-            Instant::now(),
-        )?;
-        match merge_result {
-            MergeOrCreateResult::Merged {
-                became_full_block, ..
-            } => {
-                if !became_full_block {
-                    return Ok(Some(WriteBlockAction::PreWritePatched));
-                }
-                if state.has_active_temp_op(block_index)
-                    || self.pre_write_temp_budget_wait_reason(state).is_some()
-                {
-                    return Ok(Some(WriteBlockAction::PreWritePatched));
-                }
-                state.reserve_snapshot_temp_write(block_index, true);
-                let (reservation, snapshot) = state
-                    .pre_write
-                    .reserve_temp_drain(block_index, PreWriteDrainCause::FullPromote)?
-                    .ok_or(CacheError::InvariantViolation(
-                        "pre_write full promote reservation missing after merge",
-                    ))?;
-                #[cfg(any(test, feature = "test-hooks"))]
-                {
-                    self.deps
-                        .temp_concurrency()
-                        .record_in_flight(state.temp_in_flight_count());
-                    self.deps
-                        .temp_concurrency()
-                        .record_snapshot_write_in_flight(
-                            state.temp_snapshot_write_in_flight_count(),
-                        );
-                    self.deps
-                        .temp_concurrency()
-                        .record_flush_in_flight(state.temp_flush_in_flight_count());
-                    self.deps
-                        .temp_concurrency()
-                        .record_live(state.temp_live_count());
-                }
-                Ok(Some(WriteBlockAction::PromotePreWriteToTemp {
-                    reservation,
-                    snapshot,
-                }))
-            }
-            MergeOrCreateResult::Full => {
-                let Some(wait_reason) = self.pre_write_temp_budget_wait_reason(state) else {
-                    let Some(oldest_block_index) = state
-                        .pre_write
-                        .select_reclaim_candidates()
-                        .into_iter()
-                        .find(|candidate| !state.has_active_temp_op(*candidate))
-                    else {
-                        return Ok(Some(WriteBlockAction::Wait(WaitReason::TempBudget(
-                            TempBudgetWaitReason::DirtyEvictionSlotsFull,
-                        ))));
-                    };
-                    state.reserve_snapshot_temp_write(oldest_block_index, true);
-                    let (reservation, snapshot) = state
-                        .pre_write
-                        .reserve_temp_drain(
-                            oldest_block_index,
-                            PreWriteDrainCause::ForegroundCapacityPressure,
-                        )?
-                        .ok_or(CacheError::InvariantViolation(
-                            "pre_write reclaim reservation missing after selection",
-                        ))?;
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    {
-                        self.deps
-                            .temp_concurrency()
-                            .record_in_flight(state.temp_in_flight_count());
-                        self.deps
-                            .temp_concurrency()
-                            .record_snapshot_write_in_flight(
-                                state.temp_snapshot_write_in_flight_count(),
-                            );
-                        self.deps
-                            .temp_concurrency()
-                            .record_flush_in_flight(state.temp_flush_in_flight_count());
-                        self.deps
-                            .temp_concurrency()
-                            .record_live(state.temp_live_count());
-                    }
-                    return Ok(Some(WriteBlockAction::DrainOldestPreWriteAndRetry {
-                        reservation,
-                        snapshot,
-                    }));
-                };
-                Ok(Some(WriteBlockAction::Wait(WaitReason::TempBudget(
-                    wait_reason,
-                ))))
-            }
-        }
-    }
-
-    fn pre_write_temp_budget_wait_reason(
-        &self,
-        state: &CacheRuntimeState,
-    ) -> Option<TempBudgetWaitReason> {
-        if !state.can_reserve_new_temp_slot(self.config.temp_slots) {
-            return Some(TempBudgetWaitReason::DirtyEvictionSlotsFull);
-        }
-        None
-    }
-
-    fn block_local_wait_reason(
-        &self,
-        state: &CacheRuntimeState,
-        block_index: u64,
-    ) -> Option<BlockLocalWaitReason> {
-        if state.has_snapshot_temp_write(block_index) {
-            return Some(BlockLocalWaitReason::SnapshotWriteInProgress);
-        }
-        if state
-            .pre_write
-            .lookup(block_index)
-            .is_some_and(|lookup| lookup.has_reservation)
-        {
-            return Some(BlockLocalWaitReason::PreWriteReservationInProgress);
-        }
-
-        None
-    }
-
-    fn try_begin_temp_read(
-        &self,
-        state: &mut CacheRuntimeState,
-        block_index: u64,
-    ) -> Option<usize> {
-        if state.has_snapshot_temp_write(block_index) {
-            return None;
-        }
-
-        state.try_begin_spilled_dirty_reader(block_index)
-    }
-
-    fn try_begin_temp_install(
-        &self,
-        state: &mut CacheRuntimeState,
-        block_index: u64,
-    ) -> Option<usize> {
-        if state.is_temp_installing(block_index) {
-            return None;
-        }
-
-        state.try_begin_spilled_dirty_install(block_index)
+        })
     }
 }

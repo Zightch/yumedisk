@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PreWriteDrainCause {
+pub(crate) enum PreWriteFlushCause {
     FullPromote,
     ForegroundCapacityPressure,
     WorkerExpired,
@@ -13,13 +13,13 @@ pub(crate) enum PreWriteLifecycle {
     OpenPartial,
     FullPendingPromote,
     ReservedForReadMaterialize,
-    ReservedForTempDrain,
+    ReservedForFlushSubmit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreWriteReservationKind {
     ReadMaterialize,
-    TempDrain { cause: PreWriteDrainCause },
+    FlushSubmit { cause: PreWriteFlushCause },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

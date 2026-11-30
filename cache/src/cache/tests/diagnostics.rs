@@ -1,67 +1,41 @@
-use std::time::Duration;
-
-use super::Cache;
-use super::MockAtIo;
-use super::TestTempDir;
-use super::test_config;
+use super::*;
 
 #[test]
-fn diagnostic_handle_is_bounded_and_marks_state_lock_contention() {
-    let cache =
-        Cache::new(test_config(64), MockAtIo::with_len(256)).expect("test cache should build");
-    let handle = cache.diagnostic_handle();
+fn diagnostic_snapshot_reports_pre_write_state() {
+    let (cache, _right) = cache_with(8, 64);
+    cache.write_locked(2, &[1, 2, 3]).unwrap();
 
-    let initial = handle.try_snapshot();
-    assert!(initial.cache_alive);
-    assert!(initial.state_available);
-    assert!(initial.job_queues_available);
-    assert!(initial.heavy_io_available);
-
-    let state_guard = cache
-        .state
-        .lock()
-        .expect("cache state should not be poisoned");
-    let contended = handle.try_snapshot();
-    assert!(contended.cache_alive);
-    assert!(!contended.state_available);
-    assert!(contended.job_queues_available);
-    assert!(contended.heavy_io_available);
-    drop(state_guard);
-
-    drop(cache);
-    let closed = handle.try_snapshot();
-    assert!(!closed.cache_alive);
-    assert!(!closed.job_queues_available);
-    assert!(!closed.heavy_io_available);
+    let snapshot = cache.diagnostic_handle().try_snapshot();
+    assert!(snapshot.cache_alive);
+    assert!(snapshot.state_available);
+    assert_eq!(snapshot.pre_write_count, 1);
+    assert_eq!(snapshot.dirty_block_count, 1);
+    assert_eq!(snapshot.flush_pending_range_count, 0);
+    assert_eq!(snapshot.flush_inflight_range_count, 0);
 }
 
 #[test]
-fn diagnostic_snapshot_reports_current_activity_values() {
-    let temp_dir = TestTempDir::with_prefix("cache-diagnostics-values");
-    let mut config = test_config(64);
-    config.dirty_scan_interval = Duration::from_secs(60);
-    config.temp_dir = temp_dir.path().to_path_buf();
-    let cache = Cache::new(config, MockAtIo::with_len(256)).unwrap();
-    let handle = cache.diagnostic_handle();
+fn diagnostic_snapshot_reports_inflight_flush_ranges() {
+    let gate = Arc::new(ManualGateController::new());
+    open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
+    let mut config = test_config(8);
+    config.large_write_bypass_bytes = 16;
+    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let cache = Cache::new_for_test(config, right, TestHooks::with_gate(gate.clone())).unwrap();
 
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
+    cache.write_locked(0, &[4u8; 16]).unwrap();
+    assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(1)));
 
-    let snapshot = handle.try_snapshot();
-    assert!(snapshot.cache_alive);
-    assert!(snapshot.state_available);
-    assert_eq!(snapshot.dirty_block_count, 1);
-    assert_eq!(snapshot.active_temp_op_count, 0);
-    assert_eq!(snapshot.pre_write_count, 1);
-    assert_eq!(snapshot.temp_live_count, 0);
-    assert_eq!(snapshot.temp_flush_in_flight_count, 0);
-    assert_eq!(snapshot.foreground_dirty_eviction_waiters, 0);
-    assert!(!snapshot.force_flush_requested);
-    assert!(!snapshot.stop_requested);
-    assert!(snapshot.job_queues_available);
-    assert_eq!(snapshot.exec_queue_depth, 0);
-    assert_eq!(snapshot.send_queue_depth, 0);
-    assert!(snapshot.heavy_io_available);
-    assert_eq!(snapshot.heavy_io_global_in_flight, 0);
-    assert_eq!(snapshot.heavy_io_temp_local_in_flight, 0);
-    assert_eq!(snapshot.heavy_io_right_in_flight, 0);
+    let snapshot = cache.diagnostic_handle().try_snapshot();
+    assert_eq!(snapshot.flush_inflight_range_count, 1);
+    assert_eq!(snapshot.flush_inflight_bytes, 16);
+    assert_eq!(snapshot.dirty_block_count, 2);
+
+    gate.open(HookPoint::BeforeRightWrite);
+    gate.release_all_current(HookPoint::BeforeRightWrite);
+    cache.flush_and_wait(Duration::from_secs(1)).unwrap();
+
+    let snapshot = cache.diagnostic_handle().try_snapshot();
+    assert_eq!(snapshot.flush_inflight_range_count, 0);
+    assert_eq!(snapshot.dirty_block_count, 0);
 }

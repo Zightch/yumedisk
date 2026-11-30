@@ -83,7 +83,7 @@ T_letter_to_ntfs = T_ntfs_letter - T_letter
 - 服务端：`vm_debian`，`storer` whole 模式。
 - 介质：2 GiB MBR + NTFS 镜像放独立 tmpfs；读写场景每轮恢复同一份
   `clean.img`，只读场景不恢复。
-- cache 参数：默认 `block_size_bytes=32768`，其余默认值不变。
+- cache 参数：默认 `block_size_bytes=4096`、`readahead_bytes=32768`，其余默认值不变。
 - 压缩：服务端 `network.compression_enabled` 切换，客户端 `nc compress`
   对应切换；每轮记录服务端日志的
   `compact renegotiate: ... selected=N`。

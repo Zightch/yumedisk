@@ -62,22 +62,22 @@ BackendRust / host runtime
 - 触达块计算
 - resident
 - dirty
-- temp
-- flush
+- pre_write
+- flush（range 排队、合并、远端写）
 
 ### `AtIo`
 
-负责把右侧请求收成固定块 I/O。
+负责向 `DiskSession` 提交任意 offset/length 的读写信封。
 
 ## 当前约定
 
 - `rw` 走 `cache`
 - `ro` 继续直通 `DiskSession`
 - `DiskSession` 继续只是远端 I/O 通道，不感知上层缓存细节
-- `temp` 文件只归 `cache` 管
+- flush pending/inflight 只归 `cache` 管，保存在内存
 - `NetworkMedia` 只在 `windows/host-media` 实现一份，由 `rust-cli` 与 `tauri-client` 共用。宿主差异只通过 `MediaDiagnostics` 注入，不在宿主内保留第二份 `Media` 实现
 - `NetworkMedia` 持有系统弹出接管队列：接管记录进入独立缓冲，由每盘一个 worker 写回，`adopted_count()` 与 `cache_busy()` 分开统计
-- cache 默认值、quiesce 超时和 temp 根目录名只从 `cache` crate 的 `NetworkCacheDefaults`、`NETWORK_QUIESCE_TIMEOUT`、`NETWORK_TEMP_ROOT_NAME` 获取，两个宿主不再各写一套常量
+- cache 默认值、quiesce 超时和 readahead 上限只从 `cache` crate 的 `NetworkCacheDefaults`、`NETWORK_QUIESCE_TIMEOUT`、`MAX_READAHEAD_BYTES` 获取，两个宿主不再各写一套常量
 
 ## 结构图
 

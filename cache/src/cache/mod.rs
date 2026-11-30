@@ -8,11 +8,8 @@ mod state;
 mod tests;
 
 pub use self::diagnostics::CacheDiagnosticHandle;
-#[allow(unused_imports)]
-pub(crate) use self::state::TempLifecycle;
-#[allow(unused_imports)]
-pub(crate) use self::state::TempOpKind;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -21,20 +18,20 @@ use self::heavy_io_gate::HeavyIoGate;
 use self::orchestration::JobRuntime;
 use self::state::CacheRuntimeState;
 use crate::CacheActivitySnapshot;
+use crate::MAX_READAHEAD_BYTES;
 use crate::deps::CacheDeps;
 use crate::resident::TwoQueueResident;
-#[cfg(test)]
-use crate::temp::TempStore;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{
-    ActiveTempOpSnapshot, CacheSnapshot, HeavyIoStatsSnapshot, HookPoint,
-    PreWriteSnapshot as DebugPreWriteSnapshot, SpilledDirtySnapshot, TempConcurrencySnapshot,
-    TempFailureController, TempIoLogEntry, TempIoStats, TestHooks, WaitStatsSnapshot,
+    CacheSnapshot, HeavyIoStatsSnapshot, HookPoint, PreWriteSnapshot as DebugPreWriteSnapshot,
+    TestHooks, WaitStatsSnapshot,
 };
-use crate::touched::TouchedLayout;
+use crate::touched::{TouchedBlock, TouchedLayout};
 use crate::{AtIo, CacheConfig, CacheError};
 
 pub(crate) const MIN_DIRTY_SCAN_INTERVAL: Duration = Duration::from_millis(100);
+const NO_READ_END: u64 = u64::MAX;
+
 #[derive(Debug)]
 pub struct Cache<R> {
     config: CacheConfig,
@@ -43,10 +40,11 @@ pub struct Cache<R> {
     state_changed: Arc<Condvar>,
     block_local_changed: Arc<Condvar>,
     resident_admission_changed: Arc<Condvar>,
-    temp_budget_changed: Arc<Condvar>,
     producer_changed: Arc<Condvar>,
     jobs: Arc<JobRuntime>,
     heavy_io_gate: Arc<HeavyIoGate>,
+    /// 上一次成功读请求的结束偏移；连续读据此触发 readahead。
+    last_read_end: Arc<AtomicU64>,
     #[cfg(any(test, feature = "test-hooks"))]
     deps: CacheDeps,
     right: Arc<R>,
@@ -55,7 +53,7 @@ pub struct Cache<R> {
 
 impl<R: AtIo + 'static> Cache<R> {
     pub fn new(config: CacheConfig, right: R) -> Result<Self, CacheError> {
-        let deps = CacheDeps::new(&config);
+        let deps = CacheDeps::new();
         Self::build(config, right, deps)
     }
 
@@ -65,33 +63,17 @@ impl<R: AtIo + 'static> Cache<R> {
         right: R,
         hooks: TestHooks,
     ) -> Result<Self, CacheError> {
-        let deps = CacheDeps::new(&config).with_test_hooks(hooks);
-        Self::build(config, right, deps)
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn new_for_test_with_temp_failures(
-        config: CacheConfig,
-        right: R,
-        hooks: TestHooks,
-        temp_failures: TempFailureController,
-    ) -> Result<Self, CacheError> {
-        let deps = CacheDeps::new(&config)
-            .with_test_hooks(hooks)
-            .with_temp_failures(temp_failures);
+        let deps = CacheDeps::new().with_test_hooks(hooks);
         Self::build(config, right, deps)
     }
 
     fn build(config: CacheConfig, right: R, deps: CacheDeps) -> Result<Self, CacheError> {
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = deps;
         let config = Self::normalize_config(config);
-        if config.temp_slots == 0 {
+        if config.flush_io_parallelism == 0 {
             return Err(CacheError::InvalidConfig(
-                "temp_slots must be greater than 0",
-            ));
-        }
-        if config.temp_io_parallelism == 0 {
-            return Err(CacheError::InvalidConfig(
-                "temp_io_parallelism must be greater than 0",
+                "flush_io_parallelism must be greater than 0",
             ));
         }
         if config.pre_write_slots == 0 {
@@ -115,7 +97,6 @@ impl<R: AtIo + 'static> Cache<R> {
         let state_changed = Arc::new(Condvar::new());
         let block_local_changed = Arc::new(Condvar::new());
         let resident_admission_changed = Arc::new(Condvar::new());
-        let temp_budget_changed = Arc::new(Condvar::new());
         let producer_changed = Arc::new(Condvar::new());
         let jobs = Arc::new(JobRuntime::default());
         let heavy_io_gate = Arc::new(HeavyIoGate::new());
@@ -127,16 +108,12 @@ impl<R: AtIo + 'static> Cache<R> {
             Arc::clone(&state_changed),
             Arc::clone(&block_local_changed),
             Arc::clone(&resident_admission_changed),
-            Arc::clone(&temp_budget_changed),
             Arc::clone(&producer_changed),
             Arc::clone(&jobs),
             Arc::clone(&heavy_io_gate),
-            deps.temp_clone(),
             Arc::clone(&right),
             #[cfg(any(test, feature = "test-hooks"))]
             deps.hooks().clone(),
-            #[cfg(any(test, feature = "test-hooks"))]
-            deps.temp_concurrency().clone(),
             #[cfg(any(test, feature = "test-hooks"))]
             deps.heavy_io().clone(),
         );
@@ -149,10 +126,10 @@ impl<R: AtIo + 'static> Cache<R> {
             state_changed,
             block_local_changed,
             resident_admission_changed,
-            temp_budget_changed,
             producer_changed,
             jobs,
             heavy_io_gate,
+            last_read_end: Arc::new(AtomicU64::new(NO_READ_END)),
             right,
             workers: Mutex::new(workers),
         })
@@ -164,6 +141,12 @@ impl<R: AtIo + 'static> Cache<R> {
         }
         if config.pre_write_ttl < MIN_DIRTY_SCAN_INTERVAL {
             config.pre_write_ttl = MIN_DIRTY_SCAN_INTERVAL;
+        }
+        if config.readahead_bytes > 0 {
+            config.readahead_bytes = config
+                .readahead_bytes
+                .max(config.block_size_bytes)
+                .min(MAX_READAHEAD_BYTES);
         }
         config
     }
@@ -177,30 +160,80 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     pub fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), CacheError> {
-        let touched_blocks = self.layout.touched_blocks(offset, buffer.len())?;
-        let block_size = self.layout.block_size_usize()?;
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(buffer.len() as u64)
+            .ok_or(CacheError::InvalidRange {
+                offset,
+                length: buffer.len(),
+            })?;
 
-        for touched in touched_blocks {
-            self.read_touched_block(&touched, buffer, block_size)?;
+        if self.should_bypass_read(offset, end, buffer.len())? {
+            Self::execute_right_read(
+                &self.heavy_io_gate,
+                self.right.as_ref(),
+                offset,
+                buffer,
+                #[cfg(any(test, feature = "test-hooks"))]
+                self.deps.hooks(),
+                #[cfg(any(test, feature = "test-hooks"))]
+                self.deps.heavy_io(),
+                #[cfg(any(test, feature = "test-hooks"))]
+                crate::test_support::HeavyIoStage::Foreground,
+            )?;
+            self.note_read_end(end);
+            return Ok(());
         }
 
+        let touched_blocks = self.layout.touched_blocks(offset, buffer.len())?;
+        let block_size = self.layout.block_size_usize()?;
+        let read_len = self.readahead_len(offset, buffer.len(), &touched_blocks, block_size);
+
+        for (index, touched) in touched_blocks.iter().enumerate() {
+            let block_read_len = if index == 0 { read_len } else { block_size };
+            self.read_touched_block(touched, buffer, block_size, block_read_len)?;
+        }
+
+        self.note_read_end(end);
         Ok(())
     }
 
     pub fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), CacheError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        offset
+            .checked_add(data.len() as u64)
+            .ok_or(CacheError::InvalidRange {
+                offset,
+                length: data.len(),
+            })?;
+
+        if self.config.large_write_bypass_bytes > 0
+            && data.len() >= self.config.large_write_bypass_bytes as usize
+        {
+            let state = self.state.lock().unwrap();
+            state.ensure_running()?;
+            if !Self::range_covers_left_blocks(&state, offset, data.len(), &self.layout)? {
+                let _state = self.submit_flush_ranges(state, &[(offset, data.to_vec())])?;
+                return Ok(());
+            }
+        }
+
         let touched_blocks = self.layout.touched_blocks(offset, data.len())?;
         let block_size = self.layout.block_size_usize()?;
-
         for touched in touched_blocks {
             self.write_touched_block(&touched, data, block_size)?;
         }
-
         Ok(())
     }
 
     pub fn activity_snapshot(&self) -> CacheActivitySnapshot {
+        let block_size = self.layout.block_size_u64();
         let state = self.state.lock().unwrap();
-        state.activity_snapshot()
+        state.activity_snapshot(block_size)
     }
 
     pub fn diagnostic_handle(&self) -> CacheDiagnosticHandle {
@@ -208,76 +241,92 @@ impl<R: AtIo + 'static> Cache<R> {
             Arc::downgrade(&self.state),
             Arc::downgrade(&self.jobs),
             Arc::downgrade(&self.heavy_io_gate),
+            self.layout.block_size_u64(),
         )
     }
 
-    fn notify_runtime_waiters(&self) {
+    fn note_read_end(&self, end: u64) {
+        self.last_read_end.store(end, Ordering::Release);
+    }
+
+    fn readahead_len(
+        &self,
+        offset: u64,
+        length: usize,
+        touched: &[TouchedBlock],
+        block_size: usize,
+    ) -> usize {
+        let configured = self.config.readahead_bytes as usize;
+        if configured == 0
+            || length > block_size
+            || touched.len() != 1
+            || offset != touched[0].block_base
+        {
+            return block_size;
+        }
+        if self.last_read_end.load(Ordering::Acquire) != offset {
+            return block_size;
+        }
+        configured
+    }
+
+    fn should_bypass_read(&self, offset: u64, end: u64, length: usize) -> Result<bool, CacheError> {
+        let threshold = self.config.large_read_bypass_bytes;
+        if threshold == 0 || length < threshold as usize {
+            return Ok(false);
+        }
+
+        let state = self.state.lock().unwrap();
+        state.ensure_running()?;
+        if state.flush.has_overlap(offset, end) {
+            return Ok(false);
+        }
+        for touched in self.layout.touched_blocks(offset, length)? {
+            let block_index = touched.block_index;
+            if let Some(entry) = state.resident.get(block_index) {
+                if entry.state.load_state != crate::resident::LoadState::Ready
+                    || !entry.state.dirty_ranges.is_empty()
+                    || !entry.state.pending_patches.is_empty()
+                {
+                    return Ok(false);
+                }
+            }
+            if state.pre_write.lookup(block_index).is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// large write 旁路只在请求范围不覆盖任何 resident / pre_write 块时成立。
+    fn range_covers_left_blocks(
+        state: &CacheRuntimeState,
+        offset: u64,
+        length: usize,
+        layout: &TouchedLayout,
+    ) -> Result<bool, CacheError> {
+        for touched in layout.touched_blocks(offset, length)? {
+            let block_index = touched.block_index;
+            if state.resident.get(block_index).is_some()
+                || state.pre_write.lookup(block_index).is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn notify_runtime_waiters(&self) {
         self.state_changed.notify_all();
         self.block_local_changed.notify_all();
         self.resident_admission_changed.notify_all();
-    }
-
-    #[cfg(test)]
-    fn notify_runtime_waiters_and_workers(&self) {
-        self.notify_runtime_waiters();
-        self.temp_budget_changed.notify_one();
-        self.producer_changed.notify_one();
-        self.jobs.notify_all();
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn debug_snapshot(&self) -> CacheSnapshot {
         let snapshot = {
             let state = self.state.lock().unwrap();
-            let mut resident = state.resident.debug_snapshot();
-            for block in &mut resident.blocks {
-                block.has_resident_temp = state
-                    .temp_catalog
-                    .resident_temp
-                    .contains_key(&block.block_index);
-                block.resident_temp_lifecycle = state
-                    .temp_catalog
-                    .resident_temp
-                    .get(&block.block_index)
-                    .map(|temp| temp.lifecycle);
-            }
-            let mut spilled_dirty = state
-                .temp_catalog
-                .spilled_dirty
-                .iter()
-                .map(|(&block_index, spilled)| SpilledDirtySnapshot {
-                    block_index,
-                    valid_len: spilled.valid_len,
-                    lifecycle: spilled.lifecycle,
-                    reader_count: spilled.reader_count,
-                })
-                .collect::<Vec<_>>();
-            spilled_dirty.sort_by_key(|block| block.block_index);
-
-            let mut active_temp_ops = state
-                .temp_catalog
-                .active_temp_ops
-                .iter()
-                .map(|(&block_index, op)| ActiveTempOpSnapshot {
-                    block_index,
-                    kind: op.kind.into(),
-                    claims_new_live_slot: op.claims_new_live_slot,
-                })
-                .collect::<Vec<_>>();
-            active_temp_ops.sort_by_key(|op| (op.block_index, op.kind as u8));
-            let mut active_temp_blocks = active_temp_ops
-                .iter()
-                .map(|op| op.block_index)
-                .collect::<Vec<_>>();
-            active_temp_blocks.sort_unstable();
-            active_temp_blocks.dedup();
-            let mut temp_installing_blocks = state
-                .temp_catalog
-                .temp_installing_to_resident
-                .iter()
-                .copied()
-                .collect::<Vec<_>>();
-            temp_installing_blocks.sort_unstable();
+            let resident = state.resident.debug_snapshot();
             let pre_write = state
                 .pre_write
                 .debug_snapshot()
@@ -294,11 +343,8 @@ impl<R: AtIo + 'static> Cache<R> {
             CacheSnapshot {
                 resident,
                 pre_write,
-                spilled_dirty,
-                active_temp_ops,
-                active_temp_blocks,
-                temp_installing_blocks,
-                foreground_dirty_eviction_waiters: state.waiters.foreground_dirty_eviction_waiters,
+                flush_ranges: state.flush.debug_ranges(),
+                force_flush_requested: state.force_flush_requested,
                 stop_requested: state.stop_requested,
             }
         };
@@ -309,23 +355,8 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn take_temp_io_log(&self) -> Vec<TempIoLogEntry> {
-        self.deps.temp().take_io_log()
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn temp_io_stats_snapshot(&self) -> TempIoStats {
-        self.deps.temp().io_stats_snapshot()
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
     pub fn wait_stats_snapshot(&self) -> WaitStatsSnapshot {
         self.deps.waits().snapshot()
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn temp_concurrency_snapshot(&self) -> TempConcurrencySnapshot {
-        self.deps.temp_concurrency().snapshot()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -336,16 +367,6 @@ impl<R: AtIo + 'static> Cache<R> {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn reset_heavy_io_stats(&self) {
         self.deps.heavy_io().reset();
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn reset_temp_concurrency(&self) {
-        self.deps.temp_concurrency().reset();
-    }
-
-    #[cfg(test)]
-    fn temp_store(&self) -> &TempStore {
-        self.deps.temp()
     }
 
     #[cfg(test)]

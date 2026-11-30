@@ -4,8 +4,8 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
-use super::super::state::{QueuedPreWriteDrain, QueuedTempWrite};
 use crate::CacheError;
+use crate::flush::FlushRange;
 use crate::pre_write::{PreWriteReservation, PreWriteSnapshot};
 
 pub(crate) type UnitJobReply = SyncSender<Result<(), CacheError>>;
@@ -13,36 +13,19 @@ pub(crate) type BlockJobReply = SyncSender<Result<Vec<u8>, CacheError>>;
 
 #[derive(Debug)]
 pub(crate) enum WorkerJob {
-    SnapshotTempWrite {
-        queued: QueuedTempWrite,
-        reply: Option<UnitJobReply>,
-    },
-    DeleteTemp {
-        block_index: u64,
-    },
-    DrainPreWriteToTemp {
-        drain: QueuedPreWriteDrain,
-        allow_deferred_failure: bool,
-        reply: Option<UnitJobReply>,
-    },
     LoadRemoteForForegroundRead {
         block_index: u64,
         block_base: u64,
+        read_len: usize,
         reply: BlockJobReply,
     },
-    LoadRemoteToResident {
+    LoadFlushForForegroundRead {
         block_index: u64,
-        block_base: u64,
-        reply: UnitJobReply,
-    },
-    LoadTempToResident {
-        block_index: u64,
-        reply: UnitJobReply,
-    },
-    ReadTempForForeground {
-        block_index: u64,
-        valid_len: usize,
         reply: BlockJobReply,
+    },
+    LoadFlushToResident {
+        block_index: u64,
+        reply: UnitJobReply,
     },
     MaterializePreWriteForForegroundRead {
         reservation: PreWriteReservation,
@@ -50,9 +33,8 @@ pub(crate) enum WorkerJob {
         block_base: u64,
         reply: BlockJobReply,
     },
-    FlushTempToRight {
-        block_index: u64,
-        block_base: u64,
+    FlushRange {
+        range: FlushRange,
     },
 }
 

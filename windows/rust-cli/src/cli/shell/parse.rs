@@ -8,7 +8,7 @@ use crate::cli::host::CreateLocalDiskSource;
 use crate::cli::host::RemoveTargetSelector;
 use host_media::NetworkCacheDefaults;
 
-const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [temps=<slots>] [tempio=<n>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]";
+const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [flushio=<n>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]";
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str = "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]";
 const CREATE_MEMORY_TARGET_USAGE: &str = "mem requires size=<mib> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
@@ -157,12 +157,14 @@ pub(super) fn parse_cache_config_args(
     let mut next = current;
     let mut fifo_seen = false;
     let mut lru_seen = false;
-    let mut temps_seen = false;
-    let mut tempio_seen = false;
+    let mut flushio_seen = false;
     let mut pre_seen = false;
     let mut block_seen = false;
     let mut scan_seen = false;
     let mut ttl_seen = false;
+    let mut readahead_seen = false;
+    let mut bigread_seen = false;
+    let mut bigwrite_seen = false;
 
     for token in args {
         let (key, value) = split_key_value(token)?;
@@ -181,19 +183,12 @@ pub(super) fn parse_cache_config_args(
                 next.lru_capacity_blocks = parse_nonzero_usize_value(value, "lru")?;
                 lru_seen = true;
             }
-            "temps" => {
-                if temps_seen {
-                    return Err("duplicate temps".to_string());
+            "flushio" => {
+                if flushio_seen {
+                    return Err("duplicate flushio".to_string());
                 }
-                next.temp_slots = parse_nonzero_usize_value(value, "temps")?;
-                temps_seen = true;
-            }
-            "tempio" => {
-                if tempio_seen {
-                    return Err("duplicate tempio".to_string());
-                }
-                next.temp_io_parallelism = parse_nonzero_usize_value(value, "tempio")?;
-                tempio_seen = true;
+                next.flush_io_parallelism = parse_nonzero_usize_value(value, "flushio")?;
+                flushio_seen = true;
             }
             "pre" => {
                 if pre_seen {
@@ -222,6 +217,27 @@ pub(super) fn parse_cache_config_args(
                 }
                 next.pre_write_ttl = parse_nonzero_duration_millis(value, "ttl")?;
                 ttl_seen = true;
+            }
+            "readahead" => {
+                if readahead_seen {
+                    return Err("duplicate readahead".to_string());
+                }
+                next.readahead_bytes = parse_u32_value(value, "readahead")?;
+                readahead_seen = true;
+            }
+            "bigread" => {
+                if bigread_seen {
+                    return Err("duplicate bigread".to_string());
+                }
+                next.large_read_bypass_bytes = parse_u32_value(value, "bigread")?;
+                bigread_seen = true;
+            }
+            "bigwrite" => {
+                if bigwrite_seen {
+                    return Err("duplicate bigwrite".to_string());
+                }
+                next.large_write_bypass_bytes = parse_u32_value(value, "bigwrite")?;
+                bigwrite_seen = true;
             }
             _ => return Err(CACHE_CONFIG_USAGE.to_string()),
         }
