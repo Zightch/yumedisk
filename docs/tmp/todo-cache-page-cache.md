@@ -43,6 +43,14 @@
     比 32 KiB cache 慢 4.2 倍，说明不能只缩小块。
 - 传输层目前把 64 KiB 读写拆成 `60 KiB + 4 KiB`；传输层 TODO 完成后，
   cache 可以直接把 32/64 KiB 范围交给 `AtIo`。
+- 当前冷写 512 字节的行为：
+  - `pre_write` 先接收 512 字节，不读远端，写调用立即返回；
+  - TTL、容量压力、同块读或 flush 触发物化时，`materialize_pre_write_block`
+    发现覆盖范围不是整块，读回 32 KiB、覆盖 512 字节，再写入 32 KiB temp；
+  - flush 再向远端写 32 KiB；
+  - 因此当前是延迟 RMW：远端读 32 KiB、写 32 KiB，逻辑写只有 512 字节。
+- 32 KiB 块模型下所有远端 I/O 都是整块对齐的，块内不会出现重叠范围在飞；
+  改成任意范围后，必须用页级状态和版本重新建立同样的不重叠保证。
 
 ## 工作内容
 
@@ -186,7 +194,66 @@ pre_write_pages = 768 * 8 = 6144
 - 读写接受任意长度；
 - 由 `AtIo` 负责按 `MAX_DATA_PLANE_RAW_BYTES` 拆成传输层允许的帧。
 
-### 7. 删除清单
+### 7. 读写一致性不变量
+
+任意 offset/length 本身不会自动保证一致；必须把当前“整块 temp 不重叠”的保证
+换成页级状态机和版本。建议每个页只有以下状态：
+
+```text
+Absent          页不在 cache
+Loading         正在从远端加载
+Clean           页完整且没有 dirty range
+Dirty           页可能有未加载字节 + dirty ranges + version
+Flushing        已取 dirty snapshot，等待远端 ack
+```
+
+固定不变量：
+
+1. **页锁是互斥单位**：一笔跨页请求按页索引升序加锁，所有覆盖页锁定后才读写；
+   两笔重叠请求必然在同一页锁上串行化。
+2. **读源优先级**：dirty range > resident clean page > 远端。未加载且未 dirty
+   的字节必须先从远端加载，不能读未初始化内存。
+3. **写 ack 语义**：写只更新页内 dirty range 并递增 version 后返回成功；
+   同一页的后续读必须看到这次写。
+4. **flush 版本**：flush 在页锁下取 dirty snapshot 和 version；远端 ack 后只清除
+   与 snapshot 完全匹配的 range。期间有新写则保留新 version 的 dirty range，
+   不用旧 ack 覆盖新数据。
+5. **flush 串行**：同一页或重叠 range 的远端写必须串行提交；不同线程不能把
+   v2 的写抢在 v1 前面发到同一条连接。
+6. **加载不覆盖 dirty**：页加载完成时，先把远端数据填入未 dirty 的字节，再
+   覆盖 dirty range；不能把远端旧数据盖到已确认的写上。
+7. **streaming 旁路受检**：只有请求范围没有 dirty、没有 in-flight flush、没有
+   Loading 页时，才允许 Direct 旁路；否则回到页路径。否则旁路读会绕过新写，
+   读到远端旧数据。
+8. **跨页请求全有或全无**：跨页写先锁全部页，再统一安装 dirty range；读同理。
+   不允许锁一页、改一页、再锁下一页，让另一笔读看到半笔写。
+
+证明思路：每笔请求在取得覆盖页锁后线性化；读按第 2 条组合页状态，写按第 3 条
+安装 dirty range，flush 按第 4/5 条只清除已 ack 的同一版本。任意两个重叠请求
+都在同一页锁上排序，因此每个字节只会看到该字节最后一次已 ack 的写或远端值，
+不会出现“写已返回但读仍拿到旧值”的窗口。
+
+512 字节冷写在新路径下：
+
+```text
+write(page=N, offset=512, len=512)
+  -> page N: loaded=false, dirty=[512..1024], version=v1
+  -> write_locked 返回成功
+read(page=N, full 4096)
+  -> 锁 page N
+  -> 512..1024 从 dirty 返回 v1
+  -> 其余字节从远端加载
+  -> 组合后返回，不读远端旧值覆盖 dirty
+flush
+  -> 只发送 offset=page_base+512, len=512（若网络允许任意 offset）
+  -> ack 后清除 v1；期间 v2 写入则保留 v2
+```
+
+如果网络侧仍要求 `WriteAt.offset` 4 KiB 对齐，则 `offset=page_base+512` 不能
+直接发送；只能在页锁下读回 4 KiB 页、覆盖 512、写整页。一致性仍成立，但这是
+页级 RMW，不是范围写回。这个约束必须在传输层和 cache 之间先定下来。
+
+### 8. 删除清单
 
 - `TouchedLayout` 块布局和 32 KiB 常量；
 - `ReadBlockAction::LoadRemote` 的整块加载；
