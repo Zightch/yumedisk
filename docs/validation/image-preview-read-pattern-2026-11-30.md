@@ -141,7 +141,31 @@ cache=true 时 15 个文件的覆盖率全部在 97%–100%，总读逻辑字节
 5. 块大小不能只看“平均读大小”：元数据要小页，顺序数据要大 readahead，图片
    数据本身不可压缩；三者必须分开处理。
 
-## 8. 复现物
+## 8. 4 KiB 块对照
+
+用 `cc block=4096 fifo=12288 lru=6144 pre=6144 temps=3072`（块数按 32 KiB 的
+8 倍配置，保持总容量不变）重新挂载 cache=true，对新复制的 15 张图片做同一套
+缩略图测试：
+
+| 场景 | 缩略图总耗时 | 服务端 ReadAt | 请求长度 | 读 frame 字节 |
+| --- | ---: | ---: | ---: | ---: |
+| cache=false，32 KiB 无关 | 2.98 s | 896 | 61440 / 4096 混合 | 49.2 MB |
+| cache=true，32 KiB | 4.06 s | 1,878 | 全部 32 KiB | 61.6 MB |
+| cache=true，4 KiB | 16.85 s | 15,007 | 全部 4 KiB | 61.8 MB |
+
+4 KiB 块把服务端请求数放大约 8 倍（1,878 → 15,007），总耗时从 4.06 s 增加到
+16.85 s，比 32 KiB cache 慢约 **4.2 倍**，比 direct 慢约 **5.7 倍**。读字节没
+明显增加，说明问题不是带宽，而是请求数、往返和 cache 块管理。
+
+结论：
+
+- 全局 4 KiB 块能消除小读的 8× 放大，但会破坏大顺序读；
+- 图片预览这类 64 KiB–1 MiB 读需要的是 **readahead 合并成 32/64 KiB 请求**，
+  不是每 4 KiB 发一次远端请求；
+- 方案 C 必须同时有 4 KiB 页和 32/64 KiB readahead，不能只把 block size
+  调到 4 KiB。
+
+## 9. 复现物
 
 - `thumb-bench.ps1`：调用 Shell 缩略图 API 的稳定计时脚本。
 - `preview-direct-file2.ydcap` / `preview-direct-file2.pcap`：cache=false 基线。
