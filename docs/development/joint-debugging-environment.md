@@ -153,10 +153,7 @@
     - `runner_bash.exe --port 801x`
     - `runner_pwsh.py`
     - `runner_bash.py`
-  - 还要保护承载产物下发的 `python -m http.server`。
-    - 本机当前典型例子：
-      - `python.exe -m http.server 11000`
-- `vm_win10`、`vm_win11` 如果也临时承担 HTTP 分发，同样不要把对应 `python.exe -m http.server ...` 当作普通测试残留进程清掉。
+  - 还要保护公网主机上承载 WebDAV 的 `rclone serve webdav` 进程；不要把它当作普通测试进程清掉。
   - `pve-2500k-scnc-vm_win10` 上的 MCP runner、HTTP 服务和联调常驻进程同样属于保护对象；清理时必须按会话、PID 或命令行全文精确处理。
   - `gpd_win11` 上的 `runner_pwsh.exe` 是 MCP 入口，不能在清理客户端或测试进程时一并终止。
   - 如果这些进程被清掉，对应 MCP 会直接断开，后续无法继续通过该目标执行命令。
@@ -495,7 +492,7 @@ ss -ltnp | grep 10742
 - `vm_win10` 当前地址：`192.168.86.129`
 - `vm_win11` 当前地址：`192.168.86.128`
 - `vm_debian` 当前地址：`192.168.86.133`（VMnet1）；另有 `192.168.3.1`（VMnet2）
-- `vm_win11` 与本机交换产物时优先走 4.1 的 VMware 共享文件夹；其他普通 VM 访问本机产物和目录列表时，统一走 `http://192.168.86.1:11000/`；PVE Win10 使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
+- `vm_win11` 与本机交换产物时优先走 4.1 的 VMware 共享文件夹；其他普通 VM 访问本机产物时走 4.3 的公网 WebDAV；PVE Win10 使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
 - GPD Win11 位于本机内网，使用 `gpd_pocket1` 访问，当前解析为 `192.168.0.199`；需要新产物时走 4.3 的公网 WebDAV 下载。
 - `pve-2500k-scnc-vm_win10` 的主机侧统一域名为 `lp.staticplant.top`。
 - 公网 linux 服务器统一域名 `sccd.staticplant.top`，可用端口 `10741-10749`：
@@ -606,7 +603,7 @@ python -I tools/analyze_yumedisk_io.py --pcap tmp/server.pcap --csv tmp/io.csv
 ## 6. 推荐工作流
 
 1. 在本机构建目标产物。
-2. 向 `vm_win11` 分发时，优先把产物放入本机 `C:\Users\Zightch\Desktop\VM\win11\share\`，虚拟机从 `Z:\share\` 读取并校验大小与 SHA-256；向 `vm_win10` 等普通 VM 分发时走 `http://192.168.86.1:11000/`；向 `pve-2500k-scnc-vm_win10` 分发时使用 `lp.staticplant.top` 的实际可达 HTTP 端口；向 `vm_debian` 分发 Linux 产物时，本机交叉编译后放入 `C:\Users\Zightch\Desktop\VM\debian13\share\`，guest 从 `/home/user/vm-share/` 读取并校验。
+2. 向 `vm_win11` 分发时，优先把产物放入本机 `C:\Users\Zightch\Desktop\VM\win11\share\`，虚拟机从 `Z:\share\` 读取并校验大小与 SHA-256；向 `vm_win10` 等普通 VM 分发时走 4.3 的公网 WebDAV；向 `pve-2500k-scnc-vm_win10` 分发时使用 `lp.staticplant.top` 的实际可达 HTTP 端口；向 `vm_debian` 分发 Linux 产物时，本机交叉编译后放入 `C:\Users\Zightch\Desktop\VM\debian13\share\`，guest 从 `/home/user/vm-share/` 读取并校验。
 3. 本机与公网 linux 服务器之间统一走 4.3 的 WebDAV：本机用 `curl -T` 上传，用 `curl -o` 下载，两端核对 SHA-256；公网 `storer` 和测试配置不放进 WebDAV 根目录。
 4. 在 `pve-2500k-scnc-vm_win10` 上确认并切换到 Conda `0` 环境；不要直接动 `base`。
 5. 在 `gpd_win11` 上默认使用现有 Conda `1` 环境和已分发产物，不并行运行重型环境枚举、构建和压测任务。
