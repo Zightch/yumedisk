@@ -2,23 +2,34 @@
 
 ## 目标要求
 
-cache 整体逻辑不变，只改五处：
+cache 整体逻辑不变，只改六处：
 
 1. 块大小 `32 KiB → 4 KiB`，FIFO/LRU/temp/pre-write 容量按块数 ×8。
 2. 连续读触发 32/64 KiB readahead。
 3. 超过阈值的 large read 直接走 `AtIo`，不进入缓存。
-4. temp 层重写成 flush 层，增加范围重叠检查和阻塞，向网络层推送时合并范围。
-5. pre-write TTL 到期后不再整块拉取覆盖再写回，直接把 dirty range 提交给 flush。
+4. 超过阈值的 large write 跳过 resident/pre-write，直接提交 flush。
+5. temp 层重写成 flush 层，增加范围重叠检查和阻塞，向网络层推送时合并范围。
+6. pre-write TTL 到期后不再整块拉取覆盖再写回，直接把 dirty range 提交给 flush。
 
-large read 的默认阈值：
+large I/O 阈值：
 
 ```text
-large_read_bypass_bytes = 64 * 1024
+large_read_bypass_bytes  = 64 * 1024
+large_write_bypass_bytes = 64 * 1024
 ```
 
-`length >= large_read_bypass_bytes` 且没有 dirty/pending/inflight 覆盖时，直接
-`AtIo.read_at`；不查 resident、不插入、不淘汰。阈值通过 `cc bigread=<bytes>`
-调整；`0` 表示关闭旁路。
+- `large_read_bypass_bytes`：`length >= 阈值` 且没有 dirty/pending/inflight
+  覆盖时，直接 `AtIo.read_at`；不查 resident、不插入、不淘汰。
+- `large_write_bypass_bytes`：`length >= 阈值` 且没有 resident/pre-write 覆盖时，
+  跳过 resident/pre-write，直接提交 flush；不进入块缓存。
+- 阈值通过 `cc bigread=<bytes>` / `cc bigwrite=<bytes>` 调整；`0` 表示关闭。
+
+本轮保留简单阈值绕过，不引入 streaming 页或独立准入队列：
+
+- 图片预览实测是一次性大读，块复用约 5.7%，阈值旁路直接避免 LRU 污染；
+- streaming 页需要额外状态、淘汰顺序和并发窗口，收益要等 32–63 KiB 顺序读
+  或“部分命中大读”出现后再判断；
+- 先记录 bypass 读/写字节和 cache 命中率，用数据决定是否升级。
 
 以下行为保持不变：
 
@@ -57,13 +68,18 @@ large_read_bypass_bytes = 64 * 1024
      直接 `AtIo.read_at`；
    - 不进入 resident，不触发 readahead，不改变 cache 容量；
    - 与 pre-write、flush pending/inflight 重叠时回 cache 路径，保证读到最新数据。
-4. 把 temp 层替换为 flush 层：
+4. 增加 large write 旁路：
+   - `length >= large_write_bypass_bytes` 且没有 resident/pre-write 覆盖时，
+     跳过 resident/pre-write，直接 `flush.submit`；
+   - flush 仍负责范围合并、重叠阻塞和 AtIo 写出；
+   - 与 resident/pre-write 重叠时回普通 cache 写路径，避免留下旧 clean 页。
+5. 把 temp 层替换为 flush 层：
    - dirty range 排队；
    - 提交范围与 inflight 重叠时阻塞；
    - 推送网络前合并连续/重叠范围。
-5. 改 pre-write TTL：直接提交 dirty range 给 flush，不做整块物化。
-6. 更新 diagnostics、测试和文档。
-7. 删除旧 temp 整块回写和 pre-write 整块物化路径。
+6. 改 pre-write TTL：直接提交 dirty range 给 flush，不做整块物化。
+7. 更新 diagnostics、测试和文档。
+8. 删除旧 temp 整块回写和 pre-write 整块物化路径。
 
 ## 实现细节
 
@@ -121,7 +137,31 @@ if large_read_bypass_bytes > 0
 - 阈值只作用于可写、已启用 cache 的网络盘；cache=false 本来就走 Direct。
 - `cc bigread=<bytes>` 修改阈值；`0` 关闭旁路；默认 64 KiB。
 
-### 4. Flush 层
+### 4. Large write 旁路
+
+写入口、进入 resident/pre-write 之前判断：
+
+```text
+if large_write_bypass_bytes > 0
+   and length >= large_write_bypass_bytes
+   and range 不与 resident / pre-write 重叠:
+       flush.submit(offset, data)
+       return
+```
+
+- 跳过 resident 和 pre-write，不产生块状态，不做 RMW。
+- 不直接调用 `AtIo.write_at`，而是提交给 flush：
+  - flush 仍负责 pending/inflight 重叠检查和范围合并；
+  - 所有远端写仍只有一个出口，保持单一写序。
+- 与 resident/pre-write 重叠时回普通 cache 写路径；避免留下旧 clean 页，也避免
+  pre-write 与直写交叉。
+- 与 flush pending/inflight 重叠时不需要回退；flush 自己会合并或阻塞。
+- `flush.submit` 返回后数据归 flush 所有，写调用返回成功；读从 flush pending
+  拿到新数据。若以后要求大写到远端 ack 才返回，再加 `submit_and_wait`，不改
+  普通写语义。
+- 大写入不触发任何 resident 插入或淘汰。
+
+### 5. Flush 层
 
 数据结构：
 
@@ -163,7 +203,7 @@ unlock
 - pending 内的重叠由后提交覆盖先提交。
 - 推送网络时合并连续范围，单次不超过传输层允许的最大 payload。
 
-### 5. 读路径
+### 6. 读路径
 
 读入口先判断 large read 旁路：
 
@@ -186,7 +226,7 @@ resident -> pre-write -> flush pending/inflight -> 远端
 - readahead 只用于 `length < large_read_bypass_bytes` 的连续读；large read
   本身已经是一次完整的 `AtIo` 请求，不再预取。
 
-### 6. pre-write TTL
+### 7. pre-write TTL
 
 - pre-write 的合并、容量、等待逻辑不变。
 - TTL 到期时取 covered ranges 和对应数据，调用 `flush.submit`。
@@ -194,15 +234,17 @@ resident -> pre-write -> flush pending/inflight -> 远端
 - 提交阻塞时 pre-write 条目保留，读仍可从 pre-write 取数据。
 - 提交成功后 pre-write 条目释放，读由 flush pending/inflight 提供同一数据。
 
-### 7. 一致性
+### 8. 一致性
 
 - 远端写只有一个出口：flush worker。
+- large write 只跳过 resident/pre-write，最终仍由 flush.submit 进入同一队列，
+  不产生第二个远端写出口。
 - 重叠范围不会同时在飞：`submit` 阻塞 + inflight 单批。
 - pending 合并保证后写覆盖先写。
 - 读优先左侧，inflight 数据直接返回，不读远端。
 - flush ack 只清除本批 inflight，不删除新提交的 pending。
 
-### 8. 512 字节冷写
+### 9. 512 字节冷写
 
 ```text
 写 512 字节
@@ -216,7 +258,7 @@ resident -> pre-write -> flush pending/inflight -> 远端
 校验后，flush 可以直接提交 `offset=page_base+512, length=512`，不需要读回
 4 KiB 页。只有未来主动限制 `WriteAt.offset` 对齐时，才需要退回页级 RMW。
 
-### 9. 删除清单
+### 10. 删除清单
 
 - temp 整块存储和 `flush_active_temp` 整块回写。
 - `materialize_pre_write_block` 的整块读和覆盖。
@@ -241,27 +283,34 @@ resident -> pre-write -> flush pending/inflight -> 远端
    - 与 flush inflight 重叠时不读远端旧值；
    - `cc bigread=0` 关闭旁路，全部走 cache；
    - 连续 large read 不改变 cache 命中率和 LRU 内容。
-4. flush：
+4. large write 旁路：
+   - 64 KiB 写跳过 resident/pre-write，直接进入 flush pending；
+   - 不产生 pre-write 条目、不产生 RMW；
+   - 与 resident/pre-write 重叠时回普通 cache 写路径；
+   - 与 flush pending/inflight 重叠时由 flush 合并或阻塞；
+   - `cc bigwrite=0` 关闭旁路，全部走普通 cache 写；
+   - 写返回后立刻读，读到 flush pending 中的新数据。
+5. flush：
    - 512 字节提交只写 512 字节；
    - 两笔不重叠范围合并；
    - 两笔重叠范围，后一笔在 inflight 完成前阻塞；
    - 后提交覆盖 pending 中的旧范围；
    - ack 只清除本批范围。
-5. 读一致性：
+6. 读一致性：
    - 写返回后立刻读，读到新数据；
    - inflight 范围读不访问远端；
    - 部分 pending、部分远端拼接正确；
    - pre-write 提交阻塞时读仍从 pre-write 取。
-6. pre-write：
+7. pre-write：
    - TTL 提交不产生整块读；
    - 提交后 pre-write 条目释放；
    - 容量压力时提交/阻塞。
-7. 端到端：
+8. 端到端：
    - 512 字节冷写：`.ydcap` 1 笔写，pcap 只出现 512 字节 `WriteAt`；
    - 文件系统识别；
    - 图片预览；
    - 64 KiB 单帧。
-8. 回归命令：
+9. 回归命令：
 
 ```bash
 cd cache && cargo test
@@ -272,13 +321,13 @@ cd server && go test ./...
 
 ## 开发原则
 
-1. **极简核心原则**：只做五处变化：4 KiB 块、readahead、large read 旁路、temp→flush、
-   pre-write TTL 提交；resident/pre-write 现有逻辑不重写，不引入页级状态机或第二套写队列。
+1. **极简核心原则**：只做六处变化：4 KiB 块、readahead、large read 旁路、large write 旁路、
+   temp→flush、pre-write TTL 提交；resident/pre-write 现有逻辑不重写，不引入页级状态机或第二套写队列。
    UI 部分本轮不涉及。
 2. **激进更新原则**：直接替换 32 KiB 默认值、temp 整块语义和 pre-write 整块物化；
    不保留旧块大小、旧 temp 路径或兼容开关。
-3. **单一来源原则**：块大小只由 `block_size_bytes` 持有；容量只由块数配置持有；large read 阈值只由
-   `large_read_bypass_bytes` 持有；
+3. **单一来源原则**：块大小只由 `block_size_bytes` 持有；容量只由块数配置持有；large read/write 阈值只由
+   `large_read_bypass_bytes` / `large_write_bypass_bytes` 持有；
    远端写只由 flush worker 发起；pending/inflight 数据只有 flush 持有。
 4. **边界检查原则**：块对齐在 `TouchedLayout` 入口校验；范围长度在 `AtIo` 入口
    校验；flush 只处理已合法范围，不重复判断块大小。
@@ -286,12 +335,12 @@ cd server && go test ./...
    resident/pre-write 不感知 flush 内部状态；依赖方向为 cache → flush → AtIo。
 6. **删除优先原则**：删除 temp 整块存储、`flush_active_temp`、pre-write 整块
    物化、旧默认值和旧测试；不保留旧 temp 数据结构。
-7. **测试覆盖原则**：覆盖 4 KiB 块、readahead 触发/不触发、large read 旁路、512 冷写、重叠提交、
+7. **测试覆盖原则**：覆盖 4 KiB 块、readahead 触发/不触发、large read/write 旁路、512 冷写、重叠提交、
    inflight 读、TTL 提交、容量压力和端到端单帧。
 8. **文档跟随实现原则**：同步 cache README、host-media/rust-cli 文档和默认配置；
    删除 32 KiB 块、temp 整块回写和 pre-write 整块物化的旧描述。
 9. **语言风格原则**：统一使用 `block`、`readahead`、`flush 层`、`pending`、
    `inflight`、`dirty range` 等术语；写清哪个入口做范围检查、哪个入口读哪一层。
 
-轮次级约束：本轮只做上述四处变化；帧长度、64 KiB 业务上限和 compact 上限属于
+轮次级约束：本轮只做上述六处变化；帧长度、64 KiB 业务上限和 compact 上限属于
 [传输层 TODO](./todo-transport-frame-u32.md)。
