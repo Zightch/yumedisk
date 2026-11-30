@@ -64,7 +64,20 @@ fn different_endpoints_connect_without_blocking_each_other() {
             .expect("hello release should arrive");
         std::io::Write::write_all(
             &mut stream,
-            &[b'Y', b'D', b'H', b'L', 1, 2, 0, 0, 0, 0, 0, 0],
+            &[
+                b'Y',
+                b'D',
+                b'H',
+                b'L',
+                crate::hello_client::HELLO_VERSION,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
         )
         .expect("hello response should send");
         let mut byte = [0_u8; 1];
@@ -82,7 +95,20 @@ fn different_endpoints_connect_without_blocking_each_other() {
             .expect("hello release should arrive");
         std::io::Write::write_all(
             &mut stream,
-            &[b'Y', b'D', b'H', b'L', 1, 2, 0, 0, 0, 0, 0, 0],
+            &[
+                b'Y',
+                b'D',
+                b'H',
+                b'L',
+                crate::hello_client::HELLO_VERSION,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
         )
         .expect("hello response should send");
         let mut byte = [0_u8; 1];

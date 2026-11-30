@@ -163,7 +163,20 @@ fn one_shot_open_joins_an_auto_reconnect_attempt() {
             .expect("replacement release should arrive");
         std::io::Write::write_all(
             &mut replacement,
-            &[b'Y', b'D', b'H', b'L', 1, 2, 0, 0, 0, 0, 0, 0],
+            &[
+                b'Y',
+                b'D',
+                b'H',
+                b'L',
+                crate::hello_client::HELLO_VERSION,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
         )
         .expect("replacement hello response should send");
         let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];

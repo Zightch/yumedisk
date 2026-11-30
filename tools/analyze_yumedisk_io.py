@@ -24,7 +24,7 @@ from dataclasses import field
 from pathlib import Path
 from typing import Iterable
 
-PROTO_VERSION = 4
+PROTO_VERSION = 5
 PROTO_HEADER_SIZE = 24
 OP_READ_AT = 0x10
 OP_WRITE_AT = 0x11
@@ -239,8 +239,8 @@ def parse_frames(
         body_len = struct.unpack_from("!I", data, cursor + 8)[0]
         cursor += 12 + body_len
     while cursor + 2 <= len(data):
-        frame_len = struct.unpack_from("!H", data, cursor)[0] + 1
-        begin = cursor + 2
+        frame_len = struct.unpack_from("!I", data, cursor)[0] + 1
+        begin = cursor + 4
         end = begin + frame_len
         if end > len(data):
             break

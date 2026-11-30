@@ -381,7 +381,7 @@ func (c *scriptedConn) Write(p []byte) (int, error) {
 
 	chunk := append([]byte(nil), p...)
 	c.pendingFrame = append(c.pendingFrame, chunk...)
-	isFramePayload := len(c.pendingFrame) > 2
+	isFramePayload := len(c.pendingFrame) > 4
 	blockCurrent := c.blockFirstFrame && !c.firstFrameSeen && isFramePayload
 	if blockCurrent {
 		c.firstFrameSeen = true

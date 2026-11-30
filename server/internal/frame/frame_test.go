@@ -7,7 +7,7 @@ import (
 )
 
 func TestReadWriteRoundTrip(t *testing.T) {
-	for _, size := range []int{1, 2, 255, 256, 65535, 65536} {
+	for _, size := range []int{1, 2, 255, 256, 65535, 65536, 66560} {
 		payload := bytes.Repeat([]byte{0x5a}, size)
 		var wire bytes.Buffer
 		if err := WriteFrame(&wire, payload); err != nil {

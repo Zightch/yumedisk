@@ -12,7 +12,7 @@ import (
 
 const (
 	// MaxPayloadSize is the largest payload one frame can carry.
-	MaxPayloadSize = 65536
+	MaxPayloadSize = 65536 + 1024
 	// MinPayloadSize is the smallest payload one frame can carry.
 	MinPayloadSize = 1
 )
@@ -26,16 +26,16 @@ var (
 // payload slice. The caller owns the returned slice until the next read into
 // the same buffer.
 func ReadFrameInto(r io.Reader, buffer []byte) ([]byte, error) {
-	var header [2]byte
+	var header [4]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return nil, err
 	}
 
-	payloadSize := int(binary.BigEndian.Uint16(header[:])) + 1
+	payloadSize := uint64(binary.BigEndian.Uint32(header[:])) + 1
 	if payloadSize < MinPayloadSize || payloadSize > MaxPayloadSize {
 		return nil, fmt.Errorf("%w: %d", ErrPayloadOutOfRange, payloadSize)
 	}
-	if len(buffer) < payloadSize {
+	if uint64(len(buffer)) < payloadSize {
 		return nil, ErrBufferTooSmall
 	}
 
@@ -52,8 +52,8 @@ func WriteFrame(w io.Writer, payload []byte) error {
 		return fmt.Errorf("%w: %d", ErrPayloadOutOfRange, len(payload))
 	}
 
-	var header [2]byte
-	binary.BigEndian.PutUint16(header[:], uint16(len(payload)-1))
+	var header [4]byte
+	binary.BigEndian.PutUint32(header[:], uint32(len(payload)-1))
 
 	if err := writeFull(w, header[:]); err != nil {
 		return err

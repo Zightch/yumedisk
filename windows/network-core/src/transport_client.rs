@@ -34,10 +34,10 @@ mod tests;
 pub use self::frames::read_frame_into;
 pub use self::frames::write_frame;
 
-pub const FRAME_HEADER_BYTES: usize = 2;
+pub const FRAME_HEADER_BYTES: usize = 4;
 pub const MIN_FRAME_PAYLOAD_BYTES: usize = 1;
 // The actual payload bytes carried by one framed transport packet.
-pub const MAX_FRAME_PAYLOAD_BYTES: usize = 65_536;
+pub const MAX_FRAME_PAYLOAD_BYTES: usize = 65_536 + 1_024;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -20,7 +20,7 @@ const (
 )
 
 const (
-	MaxRawBytes            = 60 * 1024
+	MaxRawBytes            = 64 * 1024
 	MinSavingsBytes        = 64
 	MinSavingsPercent      = 5
 	ChunkedFlateVersion    = 1

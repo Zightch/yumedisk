@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	HelloVersion = 1
+	HelloVersion = 2
 	HeaderSize   = 12
 	MaxBodySize  = 64 * 1024
 )

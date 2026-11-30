@@ -6,7 +6,7 @@
 
 分层约定：
 
-- transport 只做帧定界：读 2 字节长度，读剩下的 payload，交给业务，然后直接开始下一轮读
+- transport 只做帧定界：读 4 字节长度，读剩下的 payload，交给业务，然后直接开始下一轮读
 - 写方向只接收完整 payload，写长度和 payload；不检查、不改写 payload
 - transport 不认识 `proto` header、opcode、session、request_id、压缩码、pause 或版本
 - 业务连接层和会话层负责队列、优先级、请求配对、pause、版本和压缩改写
@@ -56,7 +56,7 @@ TCP
 | 偏移 | 长度 | 字段 | 类型 | 说明 |
 | --- | --- | --- | --- | --- |
 | `0` | 4 | `magic` | `bytes[4]` | 固定 `YDHL` |
-| `4` | 1 | `version` | `u8` | 当前固定 `1` |
+| `4` | 1 | `version` | `u8` | 当前固定 `2` |
 | `5` | 1 | `message_type` | `u8` | `1=request`, `2=response` |
 | `6` | 2 | `status` | `u16` | request 固定 `0` |
 | `8` | 4 | `body_len` | `u32` | body 长度，大端 |
@@ -115,21 +115,21 @@ TCP
 bootstrap 完成后进入统一 transport：
 
 ```text
-frame = u16be payload_size_m1 + payload[payload_size_m1 + 1]
+frame = u32be payload_size_m1 + payload[payload_size_m1 + 1]
 ```
 
 约束：
 
-- 长度头 `2` 字节，大端
+- 长度头 `4` 字节，大端
 - `payload_size_m1 + 1` 就是当前业务帧的实际 payload 长度
-- payload 实际长度范围为 `1..65536`
+- payload 实际长度范围为 `1..66560`
 - 不存在空 payload
 
 ## Transport 职责
 
 transport 只负责：
 
-1. 读取 2 字节长度头
+1. 读取 4 字节长度头
 2. 读取完整 payload
 3. 把完整 payload 交给业务
 4. 立即开始下一轮读取；业务接收函数只入队并返回，不在读取循环里处理 payload

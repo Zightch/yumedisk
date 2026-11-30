@@ -12,7 +12,7 @@ const (
 )
 
 // staticSizeBand 把任意窗口长度映射到三个测过的长度之一。
-// 4–8 KiB 用 4 KiB 行，8–32 KiB 用 32 KiB 行，32–60 KiB 用 60 KiB 行。
+// 4–8 KiB 用 4 KiB 行，8–32 KiB 用 32 KiB 行，32–64 KiB 用 64 KiB 行。
 func staticSizeBand(rawLen int) int {
 	switch {
 	case rawLen <= 8192:
@@ -20,7 +20,7 @@ func staticSizeBand(rawLen int) int {
 	case rawLen <= 32768:
 		return 32768
 	default:
-		return 61440
+		return 65536
 	}
 }
 

@@ -185,12 +185,32 @@ fn gateway_connection_plaintext_rejects_non_empty_hello_response() {
                 body,
             )
         };
-        assert_eq!((version, message_type, status), (1, 1, 0));
+        assert_eq!(
+            (version, message_type, status),
+            (crate::hello_client::HELLO_VERSION, 1, 0)
+        );
         assert!(body.is_empty());
         std::io::Write::write_all(
             &mut stream,
             &[
-                b'Y', b'D', b'H', b'L', 1, 2, 0, 0, 0, 0, 0, 7, b'i', b'n', b'v', b'a', b'l', b'i',
+                b'Y',
+                b'D',
+                b'H',
+                b'L',
+                crate::hello_client::HELLO_VERSION,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                7,
+                b'i',
+                b'n',
+                b'v',
+                b'a',
+                b'l',
+                b'i',
                 b'd',
             ],
         )

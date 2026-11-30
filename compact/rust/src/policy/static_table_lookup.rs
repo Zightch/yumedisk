@@ -16,7 +16,7 @@ fn size_band(raw_len: usize) -> usize {
     } else if raw_len <= 32768 {
         32768
     } else {
-        61440
+        65536
     }
 }
 
@@ -121,7 +121,7 @@ mod tests {
             static_code(
                 PayloadClass::Empty,
                 FeatureClass::DenseCold,
-                61440,
+                65536,
                 Some(1.0)
             ),
             Codec::Raw

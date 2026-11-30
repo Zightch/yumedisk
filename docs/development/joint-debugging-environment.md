@@ -561,7 +561,7 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
 - `zydn` 的 `client -> gateway` 是否呈现 `TCP -> Hello -> AuthStart / AuthFinish / SessionOpen / CompactRenegotiate / SessionResume / SessionDescribe`
 - `zydns` 的 `client -> gateway` 是否呈现 `TCP -> TLS`，握手完成后是否持续产生 TLS 应用数据记录
 - 若 `storer` 部署在另一台机器上，再观察 `storer -> gateway` 是否呈现 `TCP -> Hello -> StorerRegister -> SessionOpen / CompactRenegotiate / SessionResume / SessionDescribe`
-- `rust-cli` 挂载输出中的 `raw_limit_bytes=61440`
+- `rust-cli` 挂载输出中的 `raw_limit_bytes=65536`
 - `9736` 流量中的 `ReadAt / WriteAt` 次数、长度和顺序
 - flush 前后 `ro` 侧看到新字节的时机
 - 心跳包块清洗前后的协议重组结果

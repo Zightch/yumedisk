@@ -22,7 +22,7 @@ pub const CODEC_SHUFFLE16_ZSTD_1: u8 = 6;
 pub const CODEC_SOLID_BYTE: u8 = 255;
 
 /// 单个数据面载荷允许的最大原始长度。
-pub const MAX_RAW_BYTES: usize = 60 * 1024;
+pub const MAX_RAW_BYTES: usize = 64 * 1024;
 
 /// 压缩后至少要比原始数据小这么多才算有效。
 pub const MIN_SAVINGS_BYTES: usize = 64;

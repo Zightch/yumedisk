@@ -114,7 +114,7 @@ impl CompactContext {
 
     fn encode_v2(&mut self, input: &[u8], gbps: Option<f64>) -> Result<Encoded, CompactError> {
         // cache 关的延迟保护：高带宽链路上 4 KiB 窗口直接发 raw，把压缩留给
-        // 32/60 KiB 块。阈值与静态表 1 Gbps 列的边界（0.3162）对齐。
+        // 32/64 KiB 块。阈值与静态表 1 Gbps 列的边界（0.3162）对齐。
         if !input.is_empty()
             && !is_solid_byte(input)
             && gbps.is_some_and(|gbps| gbps >= V2_RAW_GBPS_THRESHOLD)

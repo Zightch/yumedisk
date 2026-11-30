@@ -77,7 +77,7 @@ fn zstd_roundtrip_for_every_level() {
 #[test]
 fn solid_byte_roundtrip() {
     let mut context = CodecContext::new().unwrap();
-    let data = vec![0xA5; 60 * 1024];
+    let data = vec![0xA5; 64 * 1024];
     let encoded = context.encode(Codec::SolidByte, &data).unwrap();
     assert_eq!(encoded.code, 255);
     assert_eq!(encoded.body, vec![0xA5]);
@@ -100,7 +100,7 @@ fn solid_byte_roundtrip() {
 fn chunked_flate_roundtrip_handles_partial_last_chunk() {
     let mut context = CodecContext::new().unwrap();
     for chunk_size in [4 * 1024, 8 * 1024] {
-        for len in [1, 1023, 4096, 4097, 8191, 8192, 8193, 61440] {
+        for len in [1, 1023, 4096, 4097, 8191, 8192, 8193, 61440, 65536] {
             let data = text_bytes(len);
             let encoded = context.encode_chunked(&data, chunk_size).unwrap();
             assert_eq!(encoded.code, CODEC_CHUNKED_FLATE);
@@ -116,7 +116,7 @@ fn chunked_flate_roundtrip_handles_partial_last_chunk() {
 #[test]
 fn chunked_flate_default_roundtrip() {
     let mut context = CodecContext::new().unwrap();
-    let data = counter_bytes(60 * 1024);
+    let data = counter_bytes(64 * 1024);
     let encoded = context.encode(Codec::ChunkedFlate, &data).unwrap();
     let decoded = context
         .decode(CODEC_CHUNKED_FLATE, &encoded.body, data.len())

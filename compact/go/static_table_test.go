@@ -32,7 +32,7 @@ func TestStaticCodeMapsSizeBands(t *testing.T) {
 		}
 	}
 	if got := StaticCode(payload, feature, 40000, 1); got != CodecRaw {
-		t.Fatalf("unmapped 60 KiB bucket should fall back to raw, got %d", got)
+		t.Fatalf("unmapped 64 KiB bucket should fall back to raw, got %d", got)
 	}
 }
 
@@ -47,7 +47,7 @@ func TestStaticCodeUsesBandwidthColumn(t *testing.T) {
 }
 
 func TestStaticCodeUnknownBucketIsRaw(t *testing.T) {
-	if got := StaticCode(ClassEmpty, FeatureDenseCold, 61440, 1); got != CodecRaw {
+	if got := StaticCode(ClassEmpty, FeatureDenseCold, 65536, 1); got != CodecRaw {
 		t.Fatalf("unknown bucket code = %d", got)
 	}
 }

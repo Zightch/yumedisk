@@ -19,17 +19,17 @@ pub fn read_frame_into<'buffer, R: Read>(
         .read_exact(&mut header)
         .map_err(map_io_error_for_read)?;
 
-    let payload_size = usize::from(u16::from_be_bytes(header)) + 1;
+    let payload_size = u64::from(u32::from_be_bytes(header)) + 1;
     validate_payload_size(payload_size)?;
 
-    if buffer.len() < payload_size {
+    if buffer.len() < payload_size as usize {
         return Err(TransportError::BufferTooSmall {
             provided: buffer.len(),
-            required: payload_size,
+            required: payload_size as usize,
         });
     }
 
-    let payload = &mut buffer[..payload_size];
+    let payload = &mut buffer[..payload_size as usize];
     reader.read_exact(payload).map_err(map_io_error_for_read)?;
     Ok(payload)
 }
@@ -41,8 +41,8 @@ pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), Trans
 }
 
 pub(super) fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, TransportError> {
-    validate_payload_size(payload.len())?;
-    let header = u16::try_from(payload.len() - 1)
+    validate_payload_size(payload.len() as u64)?;
+    let header = u32::try_from(payload.len() - 1)
         .expect("payload length already validated")
         .to_be_bytes();
     let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len());
@@ -64,10 +64,14 @@ impl FrameDecoder {
             if self.buffered.len() < FRAME_HEADER_BYTES {
                 break;
             }
-            let payload_size =
-                usize::from(u16::from_be_bytes([self.buffered[0], self.buffered[1]])) + 1;
+            let payload_size = u64::from(u32::from_be_bytes([
+                self.buffered[0],
+                self.buffered[1],
+                self.buffered[2],
+                self.buffered[3],
+            ])) + 1;
             validate_payload_size(payload_size)?;
-            let frame_size = FRAME_HEADER_BYTES + payload_size;
+            let frame_size = FRAME_HEADER_BYTES + payload_size as usize;
             if self.buffered.len() < frame_size {
                 break;
             }
@@ -78,9 +82,11 @@ impl FrameDecoder {
     }
 }
 
-pub(super) fn validate_payload_size(size: usize) -> Result<(), TransportError> {
-    if !(MIN_FRAME_PAYLOAD_BYTES..=MAX_FRAME_PAYLOAD_BYTES).contains(&size) {
-        return Err(TransportError::PayloadOutOfRange { size });
+pub(super) fn validate_payload_size(size: u64) -> Result<(), TransportError> {
+    if size < MIN_FRAME_PAYLOAD_BYTES as u64 || size > MAX_FRAME_PAYLOAD_BYTES as u64 {
+        return Err(TransportError::PayloadOutOfRange {
+            size: size as usize,
+        });
     }
     Ok(())
 }

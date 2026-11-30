@@ -182,7 +182,7 @@ func TestDataPlaneCloseNoticeDoesNotWaitForFullUrgentQueue(t *testing.T) {
 	)); err != nil {
 		t.Fatalf("enqueue current close notice: %v", err)
 	}
-	var frameHeader [2]byte
+	var frameHeader [4]byte
 	if _, err := io.ReadFull(clientConn, frameHeader[:]); err != nil {
 		t.Fatalf("read current frame header: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestDataPlaneCloseNoticeDropsQueuedDataChangedNotice(t *testing.T) {
 	if err := conn.writer.WritePayload(dataChanged); err != nil {
 		t.Fatalf("enqueue current data-changed notice: %v", err)
 	}
-	var frameHeader [2]byte
+	var frameHeader [4]byte
 	if _, err := io.ReadFull(clientConn, frameHeader[:]); err != nil {
 		t.Fatalf("read current frame header: %v", err)
 	}

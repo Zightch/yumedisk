@@ -86,14 +86,14 @@ client 进入数据面前必须已经完成：
 - 它不包含 `ReadAt / WriteAt` 的固定 body 头，如 `offset / length / compress`
 - 对发送端来说，看编码前的输入数据
 - 对接收端来说，看解码后的输出数据
-- 单个 `ReadAt / WriteAt` 的 raw 数据最大长度固定为 `60KiB`
+- 单个 `ReadAt / WriteAt` 的 raw 数据最大长度固定为 `64KiB`
 
 进一步约束：
 
 - `ReadAt.length` 表示本次希望读取的 raw 数据长度
 - `WriteAt.length` 表示本次希望写入的 raw 数据长度
 - `payload` 字段只承载这段 raw 数据的编码结果
-- 发送端完成压缩判优后，最终放进 `payload` 的字节串无论是 raw 还是压缩结果，都必须 `<= 60KiB`
+- 发送端完成压缩判优后，最终放进 `payload` 的字节串无论是 raw 还是压缩结果，都必须 `<= 64KiB`
 
 ## SessionDescribe
 
@@ -139,10 +139,10 @@ client 进入数据面前必须已经完成：
 
 - 请求里的 `length` 表示本次希望读取的 raw 数据长度
 - 这个 `raw` 只包含实际数据字节串，不包含通用业务头，也不包含 `ReadAt` 固定 body 头
-- `length` 必须在 `1..60KiB`
+- `length` 必须在 `1..64KiB`
 - `payload` 字段承载对应 raw 数据的编码结果
 - `compress=0` 时，`payload` 就是原始数据，且 `N == length`
-- `compress=1/2/3/5/6` 时，`payload` 是对应压缩码的结果，且 `N <= 60KiB`
+- `compress=1/2/3/5/6` 时，`payload` 是对应压缩码的结果，且 `N <= 64KiB`
 - `compress=255` 时，`payload` 必须正好是 `1` 字节，且解码结果为重复该字节值的整块数据
 - 无论哪种形态，接收端解码后的长度都必须等于请求里的 `length`
 
@@ -165,10 +165,10 @@ client 进入数据面前必须已经完成：
 
 - `length` 表示本次希望写入的 raw 数据长度
 - 这个 `raw` 只包含实际数据字节串，不包含通用业务头，也不包含 `WriteAt` 固定 body 头
-- `length` 必须在 `1..60KiB`
+- `length` 必须在 `1..64KiB`
 - `payload` 字段承载对应 raw 数据的编码结果
 - `compress=0` 时，`payload` 必须就是原始数据，且 `N == length`
-- `compress=1/2/3/5/6` 时，`payload` 是对应压缩码的结果，且 `N <= 60KiB`，解压后长度必须等于 `length`
+- `compress=1/2/3/5/6` 时，`payload` 是对应压缩码的结果，且 `N <= 64KiB`，解压后长度必须等于 `length`
 - `compress=255` 时，`payload` 必须正好是 `1` 字节，且解码结果为重复该字节值的整块数据
 
 ### 成功响应 body
@@ -226,9 +226,9 @@ client 进入数据面前必须已经完成：
 
 共享数据面固定约束：
 
-- 单个 `ReadAt / WriteAt` 的 raw 数据最大长度为 `60KiB`
+- 单个 `ReadAt / WriteAt` 的 raw 数据最大长度为 `64KiB`
 - 这个长度只计算实际数据字节串，不计算通用业务头，也不计算 `ReadAt / WriteAt` 固定 body 头
-- `ReadAt / WriteAt` 之外的消息不承载额外 `60KiB` 语义
+- `ReadAt / WriteAt` 之外的消息不承载额外 `64KiB` 语义
 - 需要大块 I/O 时，由发起端在本地协议实现层于 `ReadAt / WriteAt` 之外主动拆片
 - 对端只处理单个 request，协议本身不承担跨 request 的业务重组
 

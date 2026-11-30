@@ -12,8 +12,8 @@ use super::DiskSession;
 use super::map_request_error;
 
 /// 一笔大于单帧的数据面请求要拆成多个 `MAX_DATA_PLANE_RAW_BYTES` 分片。
-/// 分片互不重叠，串行发就是每片一个往返：1 MiB 是 18 个 60 KiB 帧，一次
-/// 1 MiB 读就要等 18 个 RTT，顺序吞吐被钉在 `60 KiB / RTT`。同时保持
+/// 分片互不重叠，串行发就是每片一个往返：1 MiB 是 16 个 64 KiB 帧，一次
+/// 1 MiB 读就要等 16 个 RTT，顺序吞吐被钉在 `64 KiB / RTT`。同时保持
 /// 这么多片在飞，只改变窗口深度，不改变请求语义。
 const CHUNK_PIPELINE_DEPTH: usize = 8;
 

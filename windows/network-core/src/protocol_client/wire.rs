@@ -1,6 +1,6 @@
 use super::error::ProtocolClientError;
 
-pub const PROTOCOL_VERSION: u8 = 4;
+pub const PROTOCOL_VERSION: u8 = 5;
 pub const HEADER_LEN: u8 = 24;
 pub const HEADER_SIZE: usize = 24;
 pub const FLAG_RESPONSE: u8 = 1 << 0;
@@ -27,7 +27,7 @@ pub const IO_COMPRESS_RAW: u8 = 0;
 pub const IO_COMPRESS_ZSTD_1: u8 = 1;
 pub const IO_COMPRESS_ZSTD_3: u8 = 2;
 pub const IO_COMPRESS_SOLID_BYTE: u8 = 255;
-pub const MAX_DATA_PLANE_RAW_BYTES: u32 = 60 * 1024;
+pub const MAX_DATA_PLANE_RAW_BYTES: u32 = 64 * 1024;
 pub const SESSION_CLOSE_REASON_ROUTE_LOST: u16 = 1;
 pub const SESSION_CLOSE_REASON_GATEWAY_SHUTDOWN: u16 = 2;
 pub const SESSION_CLOSE_REASON_UPSTREAM_SESSION_CLOSED: u16 = 3;

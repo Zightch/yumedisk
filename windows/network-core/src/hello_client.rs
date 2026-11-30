@@ -4,7 +4,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::time::Duration;
 
-pub const HELLO_VERSION: u8 = 1;
+pub const HELLO_VERSION: u8 = 2;
 const HEADER_SIZE: usize = 12;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 pub(crate) const HELLO_IO_TIMEOUT: Duration = Duration::from_secs(5);

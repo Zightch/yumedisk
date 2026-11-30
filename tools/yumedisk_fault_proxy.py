@@ -35,12 +35,12 @@ from pathlib import Path
 from typing import Optional
 
 
-FRAME_PREFIX_BYTES = 2
-MAX_PAYLOAD_BYTES = 65_536
+FRAME_PREFIX_BYTES = 4
+MAX_PAYLOAD_BYTES = 65_536 + 1_024
 HELLO_MAGIC = b"YDHL"
 HELLO_HEADER_BYTES = 12
 MAX_HELLO_BODY_BYTES = 64 * 1024
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 5
 HEADER_BYTES = 24
 FLAG_RESPONSE = 1
 FLAG_NOTICE = 2
@@ -143,7 +143,7 @@ def recv_hello(sock: socket.socket) -> Optional[bytes]:
 def encode_frame(payload: bytes) -> bytes:
     if not 1 <= len(payload) <= MAX_PAYLOAD_BYTES:
         raise ValueError(f"invalid payload size: {len(payload)}")
-    return (len(payload) - 1).to_bytes(2, "big") + payload
+    return (len(payload) - 1).to_bytes(4, "big") + payload
 
 
 def read_u64(payload: bytes, start: int) -> int:

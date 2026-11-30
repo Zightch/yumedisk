@@ -43,8 +43,8 @@ ETHERTYPE_IPV4 = 0x0800
 ETHERTYPE_IPV6 = 0x86DD
 IPPROTO_TCP = 6
 
-FRAME_HEADER_BYTES = 2
-PROTOCOL_VERSION = 2
+FRAME_HEADER_BYTES = 4
+PROTOCOL_VERSION = 5
 PROTOCOL_HEADER_LEN = 24
 FLAG_RESPONSE = 1
 OP_CONN_HEARTBEAT = 0x12
@@ -345,7 +345,7 @@ def tcp_payload_is_heartbeat_only(payload: bytes) -> bool:
     offset = 0
     saw_heartbeat = False
     while offset + FRAME_HEADER_BYTES <= len(payload):
-        frame_len = struct.unpack_from("!H", payload, offset)[0] + 1
+        frame_len = struct.unpack_from("!I", payload, offset)[0] + 1
         frame_start = offset + FRAME_HEADER_BYTES
         frame_end = frame_start + frame_len
         if frame_end > len(payload):
@@ -386,7 +386,7 @@ def heartbeat_byte_ranges(stream_payload: bytes) -> list[tuple[int, int]]:
     ranges: list[tuple[int, int]] = []
     offset = 0
     while offset + FRAME_HEADER_BYTES <= len(stream_payload):
-        frame_len = struct.unpack_from("!H", stream_payload, offset)[0] + 1
+        frame_len = struct.unpack_from("!I", stream_payload, offset)[0] + 1
         frame_start = offset + FRAME_HEADER_BYTES
         frame_end = frame_start + frame_len
         if frame_end > len(stream_payload):

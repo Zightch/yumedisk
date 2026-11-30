@@ -175,6 +175,7 @@ fn shutdown_prevents_an_inflight_open_from_publishing_a_session() {
         let mut hello = [0_u8; 12];
         std::io::Read::read_exact(&mut stream, &mut hello).expect("hello should arrive");
         assert_eq!(&hello[0..4], b"YDHL");
+        assert_eq!(hello[4], crate::hello_client::HELLO_VERSION);
         assert_eq!(hello[5], 1);
         hello_seen_sender
             .send(())
@@ -184,7 +185,20 @@ fn shutdown_prevents_an_inflight_open_from_publishing_a_session() {
             .expect("release signal should arrive");
         let _ = std::io::Write::write_all(
             &mut stream,
-            &[b'Y', b'D', b'H', b'L', 1, 2, 0, 0, 0, 0, 0, 0],
+            &[
+                b'Y',
+                b'D',
+                b'H',
+                b'L',
+                crate::hello_client::HELLO_VERSION,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
         );
         let mut byte = [0_u8; 1];
         while std::io::Read::read(&mut stream, &mut byte).unwrap_or(0) != 0 {}

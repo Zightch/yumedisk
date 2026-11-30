@@ -108,6 +108,11 @@ func readRows(path string) ([]row, error) {
 			return nil, fmt.Errorf("%s has %d columns, want 20", path, len(fields))
 		}
 		size, _ := strconv.Atoi(fields[4])
+		// 传输层把业务上限从 60 KiB 提到 64 KiB；冻结表沿用 60 KiB 语料，
+		// 但把最后一个长度档统一命名到 65536。
+		if size == 61440 {
+			size = 65536
+		}
 		z1, _ := strconv.Atoi(fields[11])
 		z2, _ := strconv.Atoi(fields[12])
 		z3, _ := strconv.Atoi(fields[13])

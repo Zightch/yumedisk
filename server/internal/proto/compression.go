@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	MaxDataPlaneRawBytes uint32 = 60 * 1024
+	MaxDataPlaneRawBytes uint32 = 64 * 1024
 	CompressSolidByte    byte   = 255
 )
 

@@ -2,14 +2,15 @@
 
 ## 目标要求
 
-cache 整体逻辑不变，只改六处：
+cache 整体逻辑不变，只改七处：
 
 1. 块大小 `32 KiB → 4 KiB`，FIFO/LRU/temp/pre-write 容量按块数 ×8。
 2. 连续读触发 32/64 KiB readahead。
 3. 超过阈值的 large read 直接走 `AtIo`，不进入缓存。
 4. 超过阈值的 large write 跳过 resident/pre-write，直接提交 flush。
 5. temp 层重写成 flush 层，增加范围重叠检查和阻塞，向网络层推送时合并范围。
-6. pre-write TTL 到期后不再整块拉取覆盖再写回，直接把 dirty range 提交给 flush。
+6. flush（原 temp）删除文件/内存介质选择，统一使用内存，删除文件暂存接口。
+7. pre-write TTL 到期后不再整块拉取覆盖再写回，直接把 dirty range 提交给 flush。
 
 large I/O 阈值：
 
@@ -77,9 +78,14 @@ large_write_bypass_bytes = 64 * 1024
    - dirty range 排队；
    - 提交范围与 inflight 重叠时阻塞；
    - 推送网络前合并连续/重叠范围。
-6. 改 pre-write TTL：直接提交 dirty range 给 flush，不做整块物化。
-7. 更新 diagnostics、测试和文档。
-8. 删除旧 temp 整块回写和 pre-write 整块物化路径。
+6. 删除 flush 的介质选择：
+   - 删除 `TempBackendKind`、`temp_backend`、`temp_dir` 等文件/内存选择；
+   - flush pending 统一保存在内存；
+   - 删除文件 temp 后端、文件临时目录准备和对应配置；
+   - 删除 `cc`/`NetworkCacheDefaults` 中的 temp backend 字段。
+7. 改 pre-write TTL：直接提交 dirty range 给 flush，不做整块物化。
+8. 更新 diagnostics、测试和文档。
+9. 删除旧 temp 整块回写和 pre-write 整块物化路径。
 
 ## 实现细节
 
@@ -162,6 +168,13 @@ if large_write_bypass_bytes > 0
 - 大写入不触发任何 resident 插入或淘汰。
 
 ### 5. Flush 层
+
+介质固定为内存：
+
+- 不保留 `TempBackendKind::File`、`temp_backend` 或 `temp_dir`；
+- flush pending 直接持有 `Vec<u8>`；
+- 删除文件 temp 后端、临时目录准备和 `prepare_cache_temp_dir` 依赖；
+- `CacheConfig`、`NetworkCacheDefaults`、`cc` 中不再出现 temp backend 选项。
 
 数据结构：
 
@@ -321,8 +334,8 @@ cd server && go test ./...
 
 ## 开发原则
 
-1. **极简核心原则**：只做六处变化：4 KiB 块、readahead、large read 旁路、large write 旁路、
-   temp→flush、pre-write TTL 提交；resident/pre-write 现有逻辑不重写，不引入页级状态机或第二套写队列。
+1. **极简核心原则**：只做七处变化：4 KiB 块、readahead、large read 旁路、large write 旁路、
+   temp→flush、flush 内存化、pre-write TTL 提交；resident/pre-write 现有逻辑不重写，不引入页级状态机或第二套写队列。
    UI 部分本轮不涉及。
 2. **激进更新原则**：直接替换 32 KiB 默认值、temp 整块语义和 pre-write 整块物化；
    不保留旧块大小、旧 temp 路径或兼容开关。
@@ -334,7 +347,7 @@ cd server && go test ./...
 5. **结构重构与层次依赖原则**：flush 层只负责范围排队、重叠判断、合并和远端写；
    resident/pre-write 不感知 flush 内部状态；依赖方向为 cache → flush → AtIo。
 6. **删除优先原则**：删除 temp 整块存储、`flush_active_temp`、pre-write 整块
-   物化、旧默认值和旧测试；不保留旧 temp 数据结构。
+   物化、文件 temp 后端、旧默认值和旧测试；不保留旧 temp 数据结构。
 7. **测试覆盖原则**：覆盖 4 KiB 块、readahead 触发/不触发、large read/write 旁路、512 冷写、重叠提交、
    inflight 读、TTL 提交、容量压力和端到端单帧。
 8. **文档跟随实现原则**：同步 cache README、host-media/rust-cli 文档和默认配置；
@@ -342,5 +355,5 @@ cd server && go test ./...
 9. **语言风格原则**：统一使用 `block`、`readahead`、`flush 层`、`pending`、
    `inflight`、`dirty range` 等术语；写清哪个入口做范围检查、哪个入口读哪一层。
 
-轮次级约束：本轮只做上述六处变化；帧长度、64 KiB 业务上限和 compact 上限属于
+轮次级约束：本轮只做上述七处变化；帧长度、64 KiB 业务上限和 compact 上限属于
 [传输层 TODO](./todo-transport-frame-u32.md)。

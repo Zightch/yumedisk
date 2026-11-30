@@ -22,7 +22,7 @@
 - `rw` 路径才接入 cache
 - `cache` 左侧继续接受任意 `offset + len`
 - `cache` 右侧只允许按当前块大小对齐的整块 `read_at / write_at`
-- `DiskSession` 内部继续吸收共享数据面单次 `60KiB` 限制
+- `DiskSession` 内部继续吸收共享数据面单次 `64KiB` 限制
 
 `cache` 组件本身不负责：
 

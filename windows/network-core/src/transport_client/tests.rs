@@ -147,12 +147,30 @@ fn test_tls_configs() -> (ClientConfig, ServerConfig) {
 fn write_frame_encodes_payload_size_minus_one() {
     let mut bytes = Vec::new();
     write_frame(&mut bytes, b"abc").expect("write_frame should succeed");
-    assert_eq!(bytes, vec![0x00, 0x02, b'a', b'b', b'c']);
+    assert_eq!(bytes, vec![0x00, 0x00, 0x00, 0x02, b'a', b'b', b'c']);
+}
+
+#[test]
+fn frame_round_trip_accepts_max_payload() {
+    let payload = vec![0x5a; MAX_FRAME_PAYLOAD_BYTES];
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &payload).expect("write max frame should succeed");
+    let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+    let decoded = read_frame_into(&mut std::io::Cursor::new(bytes), &mut buffer)
+        .expect("read max frame should succeed");
+    assert_eq!(decoded, payload.as_slice());
+}
+
+#[test]
+fn write_frame_rejects_oversized_payload() {
+    let payload = vec![0u8; MAX_FRAME_PAYLOAD_BYTES + 1];
+    let error = write_frame(&mut Vec::new(), &payload).expect_err("oversized frame should fail");
+    assert!(matches!(error, TransportError::PayloadOutOfRange { .. }));
 }
 
 #[test]
 fn read_frame_into_decodes_payload() {
-    let mut bytes = Cursor::new(vec![0x00, 0x02, b'a', b'b', b'c']);
+    let mut bytes = Cursor::new(vec![0x00, 0x00, 0x00, 0x02, b'a', b'b', b'c']);
     let mut buffer = [0u8; 16];
     let payload = read_frame_into(&mut bytes, &mut buffer).expect("read_frame_into should succeed");
     assert_eq!(payload, b"abc");
@@ -160,7 +178,7 @@ fn read_frame_into_decodes_payload() {
 
 #[test]
 fn read_frame_into_rejects_small_buffer() {
-    let mut bytes = Cursor::new(vec![0x00, 0x02, b'a', b'b', b'c']);
+    let mut bytes = Cursor::new(vec![0x00, 0x00, 0x00, 0x02, b'a', b'b', b'c']);
     let mut buffer = [0u8; 2];
     let error = read_frame_into(&mut bytes, &mut buffer).expect_err("read_frame_into should fail");
     match error {

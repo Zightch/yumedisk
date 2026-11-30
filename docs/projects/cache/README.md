@@ -55,7 +55,7 @@ BackendRust
 
 这里的总体范围先收紧为一组固定约定：
 
-- `NetworkMedia` 的路径选择只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `60KiB` 协议拆片
+- `NetworkMedia` 的路径选择只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `64KiB` 协议拆片
 - `cache` 左侧直接接 `BackendRust`，接受任意起始字节和任意长度
 - `cache` 第一层先做触达块计算，把字节请求映射成当前配置块大小下的逻辑块列表
 - `cache/orchestration` 负责 planning、前台重判、job 排队和 completion 状态迁移提交
@@ -65,7 +65,7 @@ BackendRust
 - `pre_write` 只承接 `resident miss + authoritative temp miss` 的冷写块，负责局部写覆盖合并和后续 handoff reservation
 - `temp` 位于 resident 后侧，主要承接 snapshot / spill / flush；resident miss 命中活着的 `spilled_dirty` 时，也可以临时从 `temp` 取数
 - `cache` 右侧面对 `DiskSession`，只产出按当前配置块大小对齐、固定块大小的 `read_at/write_at`
-- `DiskSession` 继续作为远端 I/O 通道，并在内部吸收共享数据面的单次 `60KiB` 限制
+- `DiskSession` 继续作为远端 I/O 通道，并在内部吸收共享数据面的单次 `64KiB` 限制
 
 ## 文档目录
 

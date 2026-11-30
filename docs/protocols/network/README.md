@@ -146,7 +146,7 @@ Bootstrap 规则：
 
 - `SessionOpen` 只负责打开会话；成功后 session 处于 Paused，compact 版本为 `0`
 - compact 版本由 `CompactRenegotiate` 在 Paused 状态下协商；详见 [client-gateway](client-gateway.md)
-- 当前协议版本为 `4`
+- 当前协议版本为 `5`
 - `SessionOpen` 不返回 metadata 语义
 - `SessionDescribe(session_id)` 单独返回 session 绑定 metadata
 - 当前最小 metadata 集固定为：
