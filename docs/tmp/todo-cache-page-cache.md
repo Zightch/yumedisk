@@ -27,8 +27,10 @@ large_read_bypass_bytes = 64 * 1024
 - 写调用仍然先进入 resident 或 pre-write，返回本地接收成功。
 - flush 左侧的数据是系统最近修改/读取的数据；读不绕过左侧直接读远端旧值。
 
-前置条件：[传输层 TODO](./todo-transport-frame-u32.md) 完成后，
-`AtIo` 支持任意 offset/length，最大 64 KiB。
+前置条件：[传输层 TODO](./todo-transport-frame-u32.md) 完成 64 KiB 业务上限。
+网络层 `DiskSession::read_at/write_at` 本身已经支持任意 offset/length；当前
+要求整块对齐的是 host-media 的 cache 适配器 `DiskSessionAtIo`，这是旧 cache
+实现自己加的约束，不是传输协议约束。
 
 ## 当前现状
 
@@ -77,6 +79,14 @@ pre_write_blocks = 768 * 8 = 6144
 
 `block_size_bytes` 保留原名，默认改为 4096。resident / pre-write 的块状态逻辑不变，
 只是块变小、块数变多。
+
+`DiskSessionAtIo` 是 host-media 的 cache 适配器，不是网络协议层：
+
+- 当前 `validate_request` 要求 `offset % block_size == 0 && length == block_size`；
+- 这个约束只服务旧 cache 的整块 I/O；
+- 改成范围写回后删除该检查，只保留范围边界校验；
+- 网络层 `DiskSession` 不需要改，它已经按请求长度拆成
+  `MAX_DATA_PLANE_RAW_BYTES` 分片。
 
 ### 2. 连续读 readahead
 
@@ -202,8 +212,9 @@ resident -> pre-write -> flush pending/inflight -> 远端
   -> 不再读 32 KiB、不再写 32 KiB
 ```
 
-如果网络侧要求 `WriteAt.offset` 4 KiB 对齐，512 字节在页内偏移 512 时只能在
-flush 层读回 4 KiB 页、覆盖、写整页；是否允许任意写偏移由传输层 TODO 决定。
+网络层 `DiskSession` 本身接受任意 offset/length；删除 `DiskSessionAtIo` 的整块
+校验后，flush 可以直接提交 `offset=page_base+512, length=512`，不需要读回
+4 KiB 页。只有未来主动限制 `WriteAt.offset` 对齐时，才需要退回页级 RMW。
 
 ### 9. 删除清单
 
