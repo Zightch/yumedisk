@@ -1,6 +1,8 @@
 # 慢链路下 cache 开导致挂载/识别变慢 TODO
 
-状态：抓包工具与首轮矩阵已完成，结论指向客户端→服务端写放大（2026-11-25）。
+状态：抓包工具与首轮矩阵已完成，结论指向客户端→服务端写放大（2026-11-25）；
+8 配置 × 5 链路的正式矩阵见
+[cache-compression-recognition-matrix-2026-11-30.md](../validation/cache-compression-recognition-matrix-2026-11-30.md)。
 
 ## 0. 方向约定
 

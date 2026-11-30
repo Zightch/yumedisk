@@ -2,7 +2,7 @@
 
 本文档整理当前多机联调环境的机器信息、机器角色、MCP 工具、文件传输方式、抓包方式和操作约束，作为跨主机验证与故障调试的统一参考。
 
-更新时间：2026-11-25
+更新时间：2026-11-30
 
 ## 1. 机器信息
 
@@ -12,18 +12,18 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | 本机 | `localhost` | `LAPTOP-ZIGHTCH` | `Microsoft Windows 11 专业工作站版` `10.0.26200` | `pwsh 7.6.5` | `192.168.86.1`, `192.168.23.1` | `C:`, `D:`, `Z:` |
 | Win10 虚拟机 | `vm_win10` | `DESKTOP-7681BD7` | `Microsoft Windows 10 专业工作站版` `10.0.19045` | `pwsh 7.6.2` | `192.168.86.129` | `C:`, `Z:` |
-| Win11 虚拟机 | `vm_win11` | `TEST` | `Microsoft Windows 11 专业工作站版` `10.0.26100` | `pwsh 7.6.2` | `192.168.86.128` | `C:`, `Z:`（VMware Shared Folders，见 4.3） |
-| Debian 虚拟机 | `vm_debian`（root：`vm_debian-root`） | `debian` | `Debian GNU/Linux 11 (bullseye)` | `bash` | `192.168.86.133`, `192.168.3.1` | `/home/user/vm-share`（VMware Shared Folders，见 4.4） |
+| Win11 虚拟机 | `vm_win11` | `TEST` | `Microsoft Windows 11 专业工作站版` `10.0.26100` | `pwsh 7.6.2` | `192.168.86.128` | `C:`, `Z:`（VMware Shared Folders，见 4.1） |
+| Debian 虚拟机 | `vm_debian`（root：`vm_debian-root`） | `debian` | `Debian GNU/Linux 11 (bullseye)` | `bash` | `192.168.86.133`, `192.168.3.1` | `/home/user/vm-share`（VMware Shared Folders，见 4.2） |
 | PVE Win10 虚拟机 | `pve-2500k-scnc-vm_win10` | `DESKTOP-THTKJHE` | `Windows 10 专业版` | `pwsh 7.6.4` | `lp.staticplant.top`, 端口号范围 10000-10999, 80-89, 443, 8000-8999, 9736-9739, 9836-9839 | `C:` |
 | GPD Win11 实机 | `gpd_win11` | `GPD-ZIGHTCH` | `Windows 11 专业工作站版 24H2` `10.0.26100.9278` | `pwsh 7.6.5` | `gpd_pocket1` (`192.168.0.199`) | `C:` |
-| 公网 linux 服务器 | `linux_server-root` |  | linux | bash | `sxjc1.staticplant.top`, 端口号范围 10711-10719 |  |
+| 公网 linux 服务器 | `linux_server-root` | `589ad0c8894d` | `Debian GNU/Linux 12 (bookworm)` `6.12.94` | bash | `sccd.staticplant.top`, 端口号范围 10741-10749 | `/srv` |
 
 ### 1.2 目录与网络补充
 
 - 本机仓库工作目录：`C:\Users\Zightch\Desktop\driver`
 - `vm_win10` 当前默认目录：`C:\Users\0\Desktop`
 - `vm_win11` 当前默认目录：`C:\Users\0\Desktop`
-- `vm_debian` 当前用户：`user`（uid 1000），默认目录 `/home/user`；共享目录 `/home/user/vm-share`（见 4.4）。
+- `vm_debian` 当前用户：`user`（uid 1000），默认目录 `/home/user`；共享目录 `/home/user/vm-share`（见 4.2）。
   Debian 11 上只有 `gcc` / `make`，没有 Go/Rust 工具链；Linux 产物在本机交叉编译后经共享目录分发，不在该机临时搭构建环境。
 - `pve-2500k-scnc-vm_win10` 当前默认目录：以首次环境探查结果为准，不在探查前假定用户目录或盘符。
 - `gpd_win11` 当前用户目录：`C:\Users\1`；桌面目录：`C:\Users\1\Desktop`。
@@ -32,6 +32,12 @@
   - `VMnet0`: `192.168.23.1/24`
 - 本机与 GPD 实机当前通过 `192.168.0.0/24` 内网互通，本机入口为 `192.168.0.100`，GPD 为 `192.168.0.199`。
 - 本机另有其他地址，例如 `172.23.80.1`、`192.168.2.141`，普通 VM 联调仍主要依赖 `VMnet1`。
+- 公网 linux 服务器（2026-11-30 探测）：
+  - Debian 12 容器，8 vCPU，约 7.8 GiB 内存，根文件系统约 234 GiB（可用约 85 GiB）。
+  - 容器内地址 `172.17.0.3`，对外统一入口 `sccd.staticplant.top`，可用端口 `10741-10749`。
+  - `/dev/shm` 只有 64 MiB，不能放 2 GiB 测试镜像；大镜像放 `/srv` 文件后端。
+  - 已装 `python3 3.11.2`、`curl`、`wget`、`unzip`；没有 `rclone`、`pip`、`python3-venv`、`apache2`、`nginx`。
+  - 容器没有可依赖的 systemd 管理界面；WebDAV 和 storer 由交互终端或 `nohup` 启动，容器重启后需要重新拉起。
 
 ### 1.3 GPD 实机资源与工具基线
 
@@ -75,6 +81,10 @@
   - Linux 服务端验证机
   - 承载 Linux 版 `storer` / `gateway`，验证 Linux 上的协议、压缩和 `TCP_INFO` 容量估计
   - 与本机的 Windows 客户端组成跨机链路，做 Linux 服务端 / Windows 客户端对照
+- 公网 linux 服务器（`linux_server-root`）：
+  - 公网侧服务端验证机，承载 `storer`
+  - WebDAV 文件交换入口，供本机上传产物、下载回传文件
+  - 用于公网慢链路和 BDP 场景，不做 `tc` 限速
 - `pve-2500k-scnc-vm_win10`：
   - 新增的 Win10 联调验证机
   - 可承载 `gateway`、`storer`、`rust-cli`、驱动或原生测试程序
@@ -244,93 +254,12 @@
 #### 3.5.3 与文件交换的配合
 
 - 前台驱动产生的归档截图、临时配置快照优先写入 `Z:\share\uia_shots\` 或 `Z:\share\` 下
-  本轮子目录；本机从 `C:\Users\Zightch\Desktop\VM\win11\share\` 读取（见 4.3）。
-- 构建与分发 `tauri-client.exe` 仍按 4.3；UIA 只负责前台操作，不替代产物 SHA-256 校验。
+  本轮子目录；本机从 `C:\Users\Zightch\Desktop\VM\win11\share\` 读取（见 4.1）。
+- 构建与分发 `tauri-client.exe` 仍按 4.1；UIA 只负责前台操作，不替代产物 SHA-256 校验。
 
 ## 4. 文件传输
 
-### 4.1 主机 HTTP 分发
-
-- 当前本机文件服务器入口：`http://192.168.86.1:11000/`
-- 当前本机文件服务器根目录：`C:\Users\Zightch\Desktop`
-- `11000` 仅表示本机当前分发服务的监听端口；实际访问入口以目标机器能连通的地址为准。
-- `pve-2500k-scnc-vm_win10` 获取本机桌面文件时，统一使用 `http://sxjc1.staticplant.top:11000/`；该入口的根目录仍是本机桌面。
-- `gpd_win11` 获取本机桌面文件时，统一使用内网入口 `http://192.168.0.100:11000/`；2026-09-04 已实测返回 HTTP 200。
-- 新增 PVE 主机可通过 `http://lp.staticplant.top:<http-port>/` 访问公开 HTTP 入口；公开 HTTP 端口范围为 `80-89`、`443` 和 `8000-8999`，具体端口必须先探测，不得假定某个端口一定承载当前目录。
-- 当前监听进程：
-  - 进程名：`python.exe`
-  - 进程路径：`C:\Users\Zightch\.conda\envs\zightch\python.exe`
-- 目标主机分发前必须先做连通性、HTTP 状态码、目录根路径和产物 SHA-256 校验；不能因为 HTTP 返回成功就默认下载的是最新构建产物。
-
-适用场景：
-
-- 从本机构建后向 VM 分发驱动、可执行文件、脚本和测试数据
-- 在 VM 中快速查看本机目录内容
-- 不共享仓库工作区时的统一下载入口
-
-在本机 `11000` 服务下，仓库中的相对路径以桌面为根。例如本项目位于桌面 `driver` 目录时，分发 URL 使用：
-
-```text
-http://192.168.86.1:11000/driver/<relative-path>
-```
-
-向 `pve-2500k-scnc-vm_win10` 分发时，若 `11000` 不在该主机可达端口范围内，应使用 `lp.staticplant.top` 上已开放的 HTTP 端口，先通过目录探查确定实际文件入口，再下载并校验。
-
-`pve-2500k-scnc-vm_win10` 回传文件时，统一在该主机的交互式终端中使用 `10402` 端口启动临时 HTTP 服务：
-
-```powershell
-python -m http.server 10402 --bind 0.0.0.0 --directory <directory>
-```
-
-本机通过 `http://sxjc1.staticplant.top:10402/<path>` 获取 PVE 回传文件。该转发链路使用 IPv4；绑定 `0.0.0.0`。临时服务必须使用交互式终端保持常驻，验证结束后关闭对应终端；回传文件仍需校验大小和 SHA-256，不能仅凭 HTTP 下载成功就认为拿到的是所需文件。
-
-`gpd_win11` 回传文件时，同样在交互式终端中启动临时 HTTP 服务：
-
-```powershell
-python -m http.server 10402 --bind 0.0.0.0 --directory <directory>
-```
-
-本机通过 `http://gpd_pocket1:10402/<path>` 获取文件。2026-09-04 已使用 GPD 桌面目录完成双向连通验证，域名解析为 `192.168.0.199` 且 HTTP 返回 200。验证结束后必须关闭对应终端；回传产物仍需核对大小和 SHA-256。
-
-### 4.2 rclone 共享盘
-
-#### 4.2.1 当前挂载
-
-| 机器 | 盘符 | 卷标 | 文件系统 |
-| --- | --- | --- | --- |
-| 本机 | `Z:` | `1panel 001` | `FUSE-rclone` |
-| `vm_win10` | `Z:` | `1panel 001` | `FUSE-rclone` |
-| `vm_win11` | （2026-10-14 探测时未挂载 rclone；`Z:` 已改作 VMware Shared Folders，见 4.3） | — | — |
-
-#### 4.2.2 已知情况
-
-- 你提供的信息是：该共享盘已经人工验证过可跨机器互通，一端写入、另一端可以读取。
-- 共享盘存在同步延迟，某一端写入后，另一端不一定会立刻看到变化，必要时要等待一小段时间并刷新目录视图。
-- 共享盘不适合直接修改已有文件；直接改写时会提示无写权限。
-- 共享盘更适合一次性写入新文件，例如手工粘贴一个完整文件。
-- 2026-06-17 本轮 MCP 快速探测只确认到以下事实：
-  - 本机与 `vm_win10` 都能看到 `Z:\joint-probe-host-20260617-074153.txt`
-  - 该文件大小为 `0`，因为本轮通过 MCP 用 `Set-Content` 直接写入时返回了 `Access denied`
-  - `vm_win11` 的 `Y:` 在本轮探测中没有看到这个同名探针文件；结合你的补充信息，更合理的解释是共享盘存在同步延迟或可见性刷新延迟
-  - 本机、`vm_win10`、`vm_win11` 三端通过 MCP 直接向挂载盘根目录写文件时，本轮都返回了 `Access denied`
-
-#### 4.2.3 当前结论
-
-- 共享盘“存在挂载”这一点是确定的。
-- 该共享盘已经有人工验证过的跨机互通能力，但跨机可见性可能不是实时的。
-- 通过命令直接改写文件不是可用的写入路径，出现“无写权限”是已知现象。
-- 更合适的使用方式是一次性写入完整新文件，而不是原地修改已有文件。
-- 在没有补充出“已知可写目录”之前，不要认为挂载盘根目录可以写入。
-
-#### 4.2.4 当前建议
-
-- 本机与 `vm_win11` 之间交换构建产物、日志和截图时，优先使用 4.3 的 VMware 共享文件夹。
-- 对 `vm_win10`、PVE、GPD 等没有本机共享文件夹映射的目标，继续使用 `http://192.168.86.1:11000/` 或对应 HTTP 入口。
-- rclone 共享盘更适合作为跨机补充通道，尤其适合一次性投放整个产物。
-- 如果 rclone 一端刚写入而另一端没立刻看到，先考虑同步延迟，等待后再刷新和复查。
-- 不要把 rclone 共享盘当作“可原地编辑”的工作目录使用。
-
-### 4.3 本机 ↔ vm_win11 VMware 共享文件夹
+### 4.1 本机 ↔ vm_win11 VMware 共享文件夹
 
 本机与 `vm_win11` 已通过 VMware 共享文件夹互通，作为双方交换构建产物、日志、截图和小型测试数据的**默认通道**。2026-10-14 已用探针文件完成主机写入、虚拟机读取的双向可见性与 SHA-256 一致性核对。
 
@@ -342,11 +271,10 @@ python -m http.server 10402 --bind 0.0.0.0 --directory <directory>
 约定：
 
 - 两端指向同一共享目录。本机写入 `C:\Users\Zightch\Desktop\VM\win11\share\...` 后，虚拟机侧按 `Z:\share\...` 读取；虚拟机写入后本机同路径可见。
-- 本机与 `vm_win11` 之间分发 `tauri-client.exe`、驱动包、日志、截图、故障代理配置和小型测试数据时，优先走本通道，不再默认走 4.1 的 HTTP `11000`。
+- 本机与 `vm_win11` 之间分发 `tauri-client.exe`、驱动包、日志、截图、故障代理配置和小型测试数据时，优先走本通道。
 - 分发后仍须核对文件大小和 SHA-256；共享文件夹只解决传输路径，不替代产物身份校验。
 - 不要把仓库工作区直接映射成共享根目录后在虚拟机里改代码；代码修改仍在本机仓库完成，再把构建产物放入共享目录。
-- 需要给 `vm_win10`、PVE、GPD 或其他没有本机 VMware 共享映射的主机分发时，仍使用 4.1 的 HTTP 入口。
-- 注意与 4.2 rclone 的盘符区分：本机 rclone 仍可能占用 `Z:`（`1panel 001`），那是另一套挂载；`vm_win11` 上的 `Z:` 专指 VMware Shared Folders，不要把两端的 `Z:` 当成同一 rclone 卷。
+- 需要给 `vm_win10`、PVE、GPD 或其他没有本机 VMware 共享映射的主机分发时，优先使用 4.3 的公网 WebDAV；PVE 也可以使用 `lp.staticplant.top` 上实际可达的 HTTP 端口。
 
 示例：
 
@@ -368,7 +296,7 @@ Z:\share\uia_shots\m7-result.png
 C:\Users\Zightch\Desktop\VM\win11\share\uia_shots\m7-result.png
 ```
 
-### 4.4 本机 ↔ vm_debian VMware 共享文件夹
+### 4.2 本机 ↔ vm_debian VMware 共享文件夹
 
 2026-11-10 探测：`vm_debian` 的 VMware 共享文件夹已启用且可写（guest 侧
 `vmhgfs-fuse`，`user` uid 1000 可写）。
@@ -388,6 +316,177 @@ C:\Users\Zightch\Desktop\VM\win11\share\uia_shots\m7-result.png
 - 分发后核对文件大小和 SHA-256；共享文件夹只解决传输路径，不替代产物校验。
 - 该机同时有其他共享内容（pcap、内核/根文件系统镜像等），不要把整个共享目录当仓库工作区。
 
+### 4.3 本机 ↔ 公网 linux 服务器（WebDAV）
+
+公网主机同时承担两件事：
+
+- 文件交换：WebDAV over HTTP + Basic Auth，端口 `10741`；
+- 公网侧 YumeDisk 服务端：`storer`，端口 `10742`。
+
+WebDAV 根目录固定为 `/srv/yume-webdav`，本次测试目录固定为
+`/srv/yume-webdav/yume-cachetest/`。`storer` 的配置和 claim code 不放在
+WebDAV 根目录下，固定放 `/srv/yume-storer/`，避免被 HTTP 下载。
+
+#### 4.3.1 首次部署 WebDAV
+
+主机没有现成的 `rclone`，用官方单文件二进制部署：
+
+```bash
+install -d -m 0755 /opt/yume-webdav/bin
+install -d -m 0755 /srv/yume-webdav/yume-cachetest
+
+curl -fsSLo /tmp/rclone.zip \
+  https://downloads.rclone.org/rclone-current-linux-amd64.zip
+unzip -j /tmp/rclone.zip '*/rclone' -d /opt/yume-webdav/bin
+chmod 0755 /opt/yume-webdav/bin/rclone
+/opt/yume-webdav/bin/rclone version
+```
+
+生成只用于本轮联调的账号密码：
+
+```bash
+WEBDAV_PASS=$(python3 -c \
+  'import secrets,string; print("".join(secrets.choice(string.ascii_letters+string.digits) for _ in range(32)))')
+printf 'WEBDAV_USER=yume\nWEBDAV_PASS=%s\n' "$WEBDAV_PASS" > /root/.yume-webdav.env
+chmod 600 /root/.yume-webdav.env
+. /root/.yume-webdav.env
+```
+
+启动：
+
+```bash
+nohup /opt/yume-webdav/bin/rclone serve webdav /srv/yume-webdav \
+  --addr 0.0.0.0:10741 \
+  --user "$WEBDAV_USER" \
+  --pass "$WEBDAV_PASS" \
+  --log-file /srv/yume-webdav/webdav.log \
+  --log-level INFO \
+  >/srv/yume-webdav/webdav.stdout 2>&1 &
+echo $! > /srv/yume-webdav/webdav.pid
+```
+
+本机侧校验：
+
+```bash
+curl --fail --show-error --netrc-file "$HOME/.netrc" \
+  -X PROPFIND -H 'Depth: 0' \
+  http://sccd.staticplant.top:10741/yume-cachetest/
+```
+
+预期返回 `207 Multi-Status`。如果本机不通：
+
+1. 先在公网主机上验证 `curl -u "$WEBDAV_USER:$WEBDAV_PASS" -X PROPFIND ... http://127.0.0.1:10741/`；
+2. 用 `ss -ltnp | grep 10741` 确认监听；
+3. 再检查 `sccd.staticplant.top:10741` 的外部端口映射。不要在外部端口未确认前
+   假定公网入口可用。
+
+#### 4.3.2 本机上传与下载
+
+本机凭据文件固定为 `$HOME/.netrc`（Windows 为 `C:\Users\Zightch\.netrc`），
+权限必须只给当前用户：
+
+```text
+machine sccd.staticplant.top
+  login yume
+  password <WEBDAV_PASS>
+```
+
+上传本机构建产物到公网：
+
+```bash
+curl --fail --show-error --netrc-file "$HOME/.netrc" \
+  -T windows/rust-cli/target/release/rust-cli.exe \
+  http://sccd.staticplant.top:10741/yume-cachetest/rust-cli.exe
+```
+
+从公网下载到本机：
+
+```bash
+curl --fail --show-error --netrc-file "$HOME/.netrc" \
+  -o /tmp/server-storer \
+  http://sccd.staticplant.top:10741/yume-cachetest/storer
+```
+
+公网主机写入/读取后用 `sha256sum` 校验，本机用 `Get-FileHash -Algorithm SHA256`
+或 `sha256sum` 校验；大小和 SHA-256 一致才算传输完成。WebDAV 只解决传输路径，
+不替代产物校验。
+
+约束：
+
+- WebDAV 目前是 HTTP + Basic Auth，口令在链路上是明文。只用于联调窗口；
+  不要把长期凭据或生产数据放进去，后续优先换 HTTPS 或限制来源地址。
+- `/root/.yume-webdav.env` 和本机 `.netrc` 不进入仓库，不写进命令历史。
+- 容器重启后 WebDAV 不会自动恢复，需要在公网主机重新执行 4.3.1 的启动命令。
+
+#### 4.3.3 公网侧 storer
+
+`storer` 二进制、配置和测试镜像放 `/srv/yume-storer/`，不放进 WebDAV 根目录：
+
+```text
+# 本机：先上传 storer
+curl --fail --show-error --netrc-file "$HOME/.netrc" \
+  -T server/out/linux-amd64/storer/storer \
+  http://sccd.staticplant.top:10741/yume-cachetest/storer
+```
+
+```bash
+# 公网主机：安装并首次生成配置
+install -d -m 0700 /srv/yume-storer
+install -m 0755 /srv/yume-webdav/yume-cachetest/storer /srv/yume-storer/storer
+cd /srv/yume-storer
+./storer                # 首次运行生成 config.toml 并打印 claim code，然后退出
+```
+
+编辑 `config.toml`：
+
+```toml
+role = "whole"
+storage_file_path = "/srv/yume-storer/disk.img"
+ram_size = 0
+claim_code_rw = "..."
+claim_code_ro = "..."
+
+[whole]
+listen_addr = "0.0.0.0:10742"
+tls_cert_file_path = ""
+tls_key_file_path = ""
+
+[network]
+compression_enabled = false
+```
+
+镜像：
+
+```bash
+truncate -s 2G /srv/yume-storer/disk.img
+```
+
+公网主机 `/dev/shm` 只有 64 MiB，不能用它放 2 GiB 镜像；公网测试固定使用
+`storage_file_path` 文件后端。文件位于容器 overlay 磁盘，但 2 GiB 镜像会进入
+页缓存；读写场景每轮用 `/srv/yume-storer/clean.img` 恢复，只读场景不恢复。
+报告里要标注“公网服务端为文件后端”，不要把服务端存储 I/O 和网络/cache 结论
+混在一起。
+
+客户端入口固定为：
+
+```text
+zydn://sccd.staticplant.top:10742
+```
+
+启动与检查：
+
+```bash
+cd /srv/yume-storer
+nohup ./storer -c /srv/yume-storer/config.toml \
+  >/srv/yume-storer/storer.log 2>&1 &
+echo $! > /srv/yume-storer/storer.pid
+ss -ltnp | grep 10742
+```
+
+公网链路不再做 `tc` 限速；公网本身提供延迟和带宽约束。测试前先记录一次
+`ping sccd.staticplant.top` 和一次 16–64 MiB HTTP 上传/下载吞吐，作为公网
+波动基线。
+
 ## 5. 网络与抓包
 
 ### 5.1 当前联调网络入口
@@ -396,9 +495,13 @@ C:\Users\Zightch\Desktop\VM\win11\share\uia_shots\m7-result.png
 - `vm_win10` 当前地址：`192.168.86.129`
 - `vm_win11` 当前地址：`192.168.86.128`
 - `vm_debian` 当前地址：`192.168.86.133`（VMnet1）；另有 `192.168.3.1`（VMnet2）
-- `vm_win11` 与本机交换产物时优先走 4.3 的 VMware 共享文件夹；其他普通 VM 访问本机产物和目录列表时，统一走 `http://192.168.86.1:11000/`；PVE Win10 使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
-- GPD Win11 位于本机内网，使用 `gpd_pocket1` 访问，当前解析为 `192.168.0.199`；GPD 获取本机产物走 `http://192.168.0.100:11000/`。
+- `vm_win11` 与本机交换产物时优先走 4.1 的 VMware 共享文件夹；其他普通 VM 访问本机产物和目录列表时，统一走 `http://192.168.86.1:11000/`；PVE Win10 使用 `lp.staticplant.top` 的实际可达 HTTP 端口。
+- GPD Win11 位于本机内网，使用 `gpd_pocket1` 访问，当前解析为 `192.168.0.199`；需要新产物时走 4.3 的公网 WebDAV 下载。
 - `pve-2500k-scnc-vm_win10` 的主机侧统一域名为 `lp.staticplant.top`。
+- 公网 linux 服务器统一域名 `sccd.staticplant.top`，可用端口 `10741-10749`：
+  - `10741`：WebDAV 文件交换；
+  - `10742`：公网侧 `storer`（`zydn://sccd.staticplant.top:10742`）；
+  - `10743-10749`：临时联调保留，使用前先确认 listener 和外部映射。
 - 该主机公开端口范围：
   - HTTP：`80-89`、`443`、`8000-8999`
   - YumeDisk server：`9736-9739`、`9836-9839`
@@ -503,8 +606,8 @@ python -I tools/analyze_yumedisk_io.py --pcap tmp/server.pcap --csv tmp/io.csv
 ## 6. 推荐工作流
 
 1. 在本机构建目标产物。
-2. 向 `vm_win11` 分发时，优先把产物放入本机 `C:\Users\Zightch\Desktop\VM\win11\share\`，虚拟机从 `Z:\share\` 读取并校验大小与 SHA-256；向 `vm_win10` 等普通 VM 分发时走 `http://192.168.86.1:11000/`；GPD 使用 `http://192.168.0.100:11000/`；向 `pve-2500k-scnc-vm_win10` 分发时使用 `lp.staticplant.top` 的实际可达 HTTP 端口；向 `vm_debian` 分发 Linux 产物时，本机交叉编译后放入 `C:\Users\Zightch\Desktop\VM\debian13\share\`，guest 从 `/home/user/vm-share/` 读取并校验。
-3. 如果要使用 4.2 的 rclone 共享盘，先确认使用的是文档中约定的可写目录，而不是挂载盘根目录；不要把本机 rclone 的 `Z:` 与 `vm_win11` VMware 的 `Z:\share` 混用。
+2. 向 `vm_win11` 分发时，优先把产物放入本机 `C:\Users\Zightch\Desktop\VM\win11\share\`，虚拟机从 `Z:\share\` 读取并校验大小与 SHA-256；向 `vm_win10` 等普通 VM 分发时走 `http://192.168.86.1:11000/`；向 `pve-2500k-scnc-vm_win10` 分发时使用 `lp.staticplant.top` 的实际可达 HTTP 端口；向 `vm_debian` 分发 Linux 产物时，本机交叉编译后放入 `C:\Users\Zightch\Desktop\VM\debian13\share\`，guest 从 `/home/user/vm-share/` 读取并校验。
+3. 本机与公网 linux 服务器之间统一走 4.3 的 WebDAV：本机用 `curl -T` 上传，用 `curl -o` 下载，两端核对 SHA-256；公网 `storer` 和测试配置不放进 WebDAV 根目录。
 4. 在 `pve-2500k-scnc-vm_win10` 上确认并切换到 Conda `0` 环境；不要直接动 `base`。
 5. 在 `gpd_win11` 上默认使用现有 Conda `1` 环境和已分发产物，不并行运行重型环境枚举、构建和压测任务。
 6. `gateway`、`storer`、`rust-cli`、fault proxy 等常驻或交互式程序用 `terminal_*` 运行；`mkfs` 这类一次性工具直接用 `execute_pwsh`。
@@ -514,7 +617,7 @@ python -I tools/analyze_yumedisk_io.py --pcap tmp/server.pcap --csv tmp/io.csv
 
 ## 7. 使用约束
 
-- 虚拟机默认不共享本机仓库工作区；本机与 `vm_win11` 仅通过 4.3 的 `share` 子目录交换产物，不把仓库根目录映射进虚拟机。
+- 虚拟机默认不共享本机仓库工作区；本机与 `vm_win11` 仅通过 4.1 的 `share` 子目录交换产物，不把仓库根目录映射进虚拟机。
 - 本文档描述的是“环境事实”和“可用入口”，不承接某一轮测试步骤或临时排障记录。
 - 如果以下任一事实发生变化，应先更新本文档，再继续依赖本文档执行联调：
   - 主机 HTTP 地址、端口或绑定方式变化
@@ -522,8 +625,7 @@ python -I tools/analyze_yumedisk_io.py --pcap tmp/server.pcap --csv tmp/io.csv
   - 本机 ↔ `vm_win11` VMware 共享文件夹路径、盘符或 DisplayRoot 变化
   - `vm_win11-uia` 的 MCP 入口、会话模型或 3.5 节操作范围发生变化
   - `Npcap` 或 Wireshark 安装状态、抓包接口名称发生变化
-  - rclone 共享盘可写目录发生变化
-  - rclone 共享盘同步延迟或写入限制的行为发生变化
+  - 公网 WebDAV 的域名、端口、根目录、账号文件或外部映射发生变化
   - `pve-2500k-scnc-vm_win10` 的 MCP 名称、Conda 环境、`lp.staticplant.top` 端口范围或可达性发生变化
-  - `gpd_win11` 的 MCP 名称、内网域名、地址、Conda 环境、工具基线或 HTTP 分发路径发生变化
+  - `gpd_win11` 的 MCP 名称、内网域名、地址、Conda 环境、工具基线或公网 WebDAV 下载路径发生变化
 - `vm_debian` 是 Debian 11（glibc 2.31），没有 Go/Rust 工具链；只运行本机交叉编译的 Linux 产物，不在 guest 上原地构建或修改仓库。

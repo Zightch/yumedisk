@@ -18,6 +18,9 @@
 可写盘的慢因是客户端→服务端写放大；只读盘默认旁路 cache，强制开启后则是 32 KiB
 读块对分散元数据的过度读取。
 
+正式矩阵计划见
+[`docs/validation/cache-compression-recognition-matrix-2026-11-30.md`](../../validation/cache-compression-recognition-matrix-2026-11-30.md)。
+
 当前版本默认只覆盖权威侧 `rw` 缓存，`ro` 继续直通；联调可用 `rust-cli` 的
 `auth ... rocache=true` 强制只读盘走 cache 做对照，不改变产品默认行为。
 
