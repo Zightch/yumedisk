@@ -28,8 +28,13 @@ BackendRust
    flush pending，与已有 pending 合并。
 2. **写 resident miss**：直接进入 flush pending，不经过 pre_write，不做整块 RMW。
 3. **读 resident miss + flush 命中**：
-   - flush 完整覆盖请求块：直接返回 flush 数据，不读远端；
-   - 部分覆盖：只对缺口读远端，flush 覆盖部分不再读。
+   - flush 对“请求块”给出权威视图：
+     - 完整覆盖：不访问远端；
+     - 部分覆盖：只对缺口读远端，flush 覆盖部分不再读；
+   - flush 返回该块的权威数据，**不决定是否安装 resident**；
+   - 前台按 touched 区间裁剪后返回左侧；
+   - resident/读策略负责是否安装、是否记录 hit、是否 admission；
+     当前保持“不安装”。
 4. **读 resident miss + flush miss**：直接按 4 KiB 块对齐读远端，并走 resident
    的读缓存策略。
 5. **容量**：flush pending 按总字节数限制；达到上限后新的 submit 阻塞，同时
@@ -64,8 +69,10 @@ BackendRust
 - 读 `resident miss + flush 命中` 走 `LoadFlushForForegroundRead` → `read_flush_block`：
   - `overlay_block` 在 state 锁内把 pending/inflight 拷入块缓冲；
   - 缺口按绝对范围逐段 `AtIo.read_at`；
-  - 返回块给前台，**不安装 resident、不记录 hit、不触发 admission**。
-  这是 resident/读策略的决定，不属于 flush；本轮保持，不把安装逻辑塞进 flush。
+  - flush 返回的是**请求块的权威视图**，不是“只返回请求字节”；前台再用
+    `touched.copy_from_block` 裁剪出本次请求区间；
+  - flush 不安装 resident、不记录 hit、不触发 admission；是否安装由
+    resident/读策略决定，当前保持“不安装”。
 - 写 `resident miss + flush 命中` 目前走 `LoadFlushForInstall`（拼块后安装
   resident 再 patch）。按第 2 点改为直接 `flush.submit` 后，这条路径和
   `LoadFlushToResident`、pending patch 安装都可以删除。
@@ -152,9 +159,10 @@ BackendRust
   - large write 且不覆盖 resident：`Immediate`；
   - 其余 partial：`Hold { flush_merge_ttl }`。
 - 读策略：
-  - flush 完整命中不安装 resident（保持当前行为，由 resident/读策略决定是否
-    以后增加 admission）；
-  - flush 部分命中只读缺口；
+  - flush 对请求块返回权威视图：完整命中不读远端，部分命中只读缺口；
+  - flush 不决定是否安装 resident；前台只把 touched 区间返回左侧；
+  - resident/读策略当前保持“flush 命中不安装、不记录 hit”，以后是否增加
+    admission 由读策略单独决定；
   - flush miss 4 KiB 对齐读并安装 resident（现有行为）。
 
 ### 4.6 诊断与测试
