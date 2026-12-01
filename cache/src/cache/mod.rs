@@ -22,7 +22,7 @@ use crate::MAX_FLUSH_MERGE_TTL;
 use crate::MAX_READAHEAD_BYTES;
 use crate::deps::CacheDeps;
 use crate::flush::FlushPolicy;
-use crate::resident::TwoQueueResident;
+use crate::resident::{LoadState, TwoQueueResident};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{
     CacheSnapshot, HeavyIoStatsSnapshot, HookPoint, TestHooks, WaitStatsSnapshot,
@@ -192,6 +192,13 @@ impl<R: AtIo + 'static> Cache<R> {
 
         let touched_blocks = self.layout.touched_blocks(offset, buffer.len())?;
         let block_size = self.layout.block_size_usize()?;
+
+        // 多块读整段下发；不适用时退回逐块路径。
+        if self.read_span_touched_blocks(&touched_blocks, buffer, block_size)? {
+            self.note_read_end(end);
+            return Ok(());
+        }
+
         let read_len = self.readahead_len(offset, buffer.len(), &touched_blocks, block_size);
 
         for (index, touched) in touched_blocks.iter().enumerate() {
@@ -201,6 +208,128 @@ impl<R: AtIo + 'static> Cache<R> {
 
         self.note_read_end(end);
         Ok(())
+    }
+
+    /// 把「缺失块所在的整段」一次性读回来。
+    ///
+    /// 适用条件：请求覆盖的块里至少有两个在 resident 和 flush 都缺失，且没有块处于
+    /// `LoadingRemote`。取最低缺失块的起点到最高缺失块的终点（本身就是 4 KiB 对齐），
+    /// 整段交给 `AtIo`，由 `DiskSession` 按 64 KiB 拆帧；数据回来后按块装 resident，
+    /// 再按 touched 区间回填调用方 buffer。
+    ///
+    /// 中间被 flush 覆盖的块也在整段里（会多读几 KiB），但落地时用 flush overlay
+    /// 覆盖，绝不用远端字节。
+    ///
+    /// 返回 `Ok(false)` 表示这次请求不适用，调用方走逐块路径。
+    fn read_span_touched_blocks(
+        &self,
+        touched_blocks: &[TouchedBlock],
+        buffer: &mut [u8],
+        block_size: usize,
+    ) -> Result<bool, CacheError> {
+        if touched_blocks.len() < 2 {
+            return Ok(false);
+        }
+        let block_size_u64 = block_size as u64;
+
+        let span = {
+            let state = self.state.lock().unwrap();
+            state.ensure_running()?;
+            let mut span: Option<(u64, u64)> = None;
+            for touched in touched_blocks {
+                match state
+                    .resident
+                    .get(touched.block_index)
+                    .map(|entry| entry.state.load_state)
+                {
+                    // 有块正在远端加载：交给逐块路径去等待。
+                    Some(LoadState::LoadingRemote) => return Ok(false),
+                    Some(LoadState::Ready) => continue,
+                    None => {}
+                }
+                if state.flush.block_has_data(touched.block_base, block_size) {
+                    continue;
+                }
+                span = Some(match span {
+                    None => (touched.block_base, touched.block_base + block_size_u64),
+                    Some((start, _)) => (start, touched.block_base + block_size_u64),
+                });
+            }
+            match span {
+                Some((start, end)) if end - start > block_size_u64 => (start, end),
+                _ => return Ok(false),
+            }
+        };
+
+        let span_len = usize::try_from(span.1 - span.0)
+            .map_err(|_| CacheError::ArithmeticOverflow("read span length"))?;
+        let mut data = vec![0u8; span_len];
+        Self::execute_right_read(
+            &self.heavy_io_gate,
+            self.right.as_ref(),
+            span.0,
+            &mut data,
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.deps.hooks(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.deps.heavy_io(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::test_support::HeavyIoStage::Foreground,
+        )?;
+
+        let mut outside = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            state.ensure_running()?;
+            for touched in touched_blocks {
+                let base = touched.block_base;
+                if base < span.0 || base >= span.1 {
+                    outside.push(touched.clone());
+                    continue;
+                }
+                let offset = usize::try_from(base - span.0)
+                    .map_err(|_| CacheError::ArithmeticOverflow("read span offset"))?;
+                let block = &data[offset..offset + block_size];
+
+                match state
+                    .resident
+                    .get(touched.block_index)
+                    .map(|entry| entry.state.load_state)
+                {
+                    Some(LoadState::Ready) => {
+                        Self::copy_ready_block(&state, touched, buffer)?;
+                    }
+                    Some(LoadState::LoadingRemote) => {
+                        // 入口已经排除，这里只做防御。
+                        outside.push(touched.clone());
+                    }
+                    None => {
+                        if state.flush.block_has_data(base, block_size) {
+                            // flush 覆盖的字节在远端是旧值，改成 overlay 之后的视图。
+                            let mut view = block.to_vec();
+                            state.flush.overlay_block(base, &mut view)?;
+                            buffer[touched.buffer_range()]
+                                .copy_from_slice(&view[touched.block_range()]);
+                        } else {
+                            // 安装是 best-effort：FIFO 满就只返回、不缓存。
+                            let _ = state.resident.try_insert_ready(
+                                touched.block_index,
+                                block.to_vec(),
+                                block_size,
+                            )?;
+                            buffer[touched.buffer_range()]
+                                .copy_from_slice(&block[touched.block_range()]);
+                        }
+                    }
+                }
+            }
+        }
+        self.notify_runtime_waiters();
+
+        for touched in &outside {
+            self.read_touched_block(touched, buffer, block_size, block_size)?;
+        }
+        Ok(true)
     }
 
     pub fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), CacheError> {

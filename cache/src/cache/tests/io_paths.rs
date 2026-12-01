@@ -22,10 +22,106 @@ fn read_spans_blocks_in_order() {
     cache.read_locked(6, &mut buffer).unwrap();
 
     assert_eq!(&buffer, &test_bytes(64)[6..26]);
-    assert_eq!(
-        read_calls(&right.take_log()),
-        vec![(0, 8), (8, 8), (16, 8), (24, 8)]
+    // 跨块读整段下发：一次块对齐的读，而不是每块一次。
+    assert_eq!(read_calls(&right.take_log()), vec![(0, 32)]);
+}
+
+fn span_config(block: u32, fifo: usize) -> CacheConfig {
+    let mut config = test_config(block);
+    config.fifo_capacity_blocks = fifo;
+    config.lru_capacity_blocks = fifo;
+    config.readahead_bytes = 0;
+    config
+}
+
+#[test]
+fn cold_multi_block_read_uses_one_remote_request() {
+    let block = 4096u32;
+    let total = 128 * 1024;
+    let right = MemoryAtIo::from_bytes(block, test_bytes(total));
+    let cache = Cache::new(span_config(block, 64), right.clone()).unwrap();
+    let mut buffer = vec![0u8; total];
+
+    cache.read_locked(0, &mut buffer).unwrap();
+
+    assert_eq!(&buffer[..], &test_bytes(total)[..]);
+    assert_eq!(read_calls(&right.take_log()), vec![(0, total)]);
+    assert_eq!(cache.debug_snapshot().resident.blocks.len(), 32);
+}
+
+#[test]
+fn unaligned_multi_block_read_is_aligned_once() {
+    let block = 4096u32;
+    let total = 256 * 1024;
+    let right = MemoryAtIo::from_bytes(block, test_bytes(total));
+    let cache = Cache::new(span_config(block, 64), right.clone()).unwrap();
+    let mut buffer = vec![0u8; 31_232];
+
+    // 1024..32256，首尾都不在块边界上。
+    cache.read_locked(1024, &mut buffer).unwrap();
+
+    assert_eq!(&buffer[..], &test_bytes(total)[1024..32256]);
+    assert_eq!(read_calls(&right.take_log()), vec![(0, 32_768)]);
+}
+
+#[test]
+fn span_read_keeps_flush_bytes_authoritative() {
+    let block = 4096u32;
+    let total = 64 * 1024;
+    let mut config = held_config(block);
+    config.fifo_capacity_blocks = 64;
+    config.lru_capacity_blocks = 64;
+    config.readahead_bytes = 0;
+    let right = MemoryAtIo::from_bytes(block, test_bytes(total));
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    // 冷写块 1，留在 flush pending 里。
+    cache.write_locked(4096, &[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+    right.take_log();
+
+    let mut buffer = vec![0u8; 32_768];
+    cache.read_locked(0, &mut buffer).unwrap();
+
+    // 中间被 flush 覆盖的块必须来自 flush，不是远端旧值。
+    assert_eq!(&buffer[4096..4100], &[0xAA, 0xBB, 0xCC, 0xDD]);
+    assert_eq!(&buffer[0..4], &test_bytes(total)[0..4]);
+    // 缺失跨度仍然是一笔。
+    assert_eq!(read_calls(&right.take_log()), vec![(0, 32_768)]);
+}
+
+#[test]
+fn span_read_survives_full_fifo() {
+    let block = 4096u32;
+    let total = 64 * 1024;
+    let right = MemoryAtIo::from_bytes(block, test_bytes(total));
+    let cache = Cache::new(span_config(block, 2), right.clone()).unwrap();
+    let mut buffer = vec![0u8; 32_768];
+
+    cache.read_locked(0, &mut buffer).unwrap();
+
+    assert_eq!(&buffer[..], &test_bytes(total)[0..32_768]);
+    assert_eq!(read_calls(&right.take_log()), vec![(0, 32_768)]);
+}
+
+#[test]
+fn failed_span_read_can_be_retried() {
+    let block = 4096u32;
+    let total = 64 * 1024;
+    let failures = IoFailureController::new();
+    failures.fail_once(IoOperation::Read, Some(0), CacheError::NotImplemented);
+    let right = MemoryAtIo::with_failures(
+        block,
+        test_bytes(total),
+        crate::test_support::IoTimings::default(),
+        failures,
     );
+    let cache = Cache::new(span_config(block, 64), right.clone()).unwrap();
+    let mut buffer = vec![0u8; 32_768];
+
+    assert!(cache.read_locked(0, &mut buffer).is_err());
+
+    cache.read_locked(0, &mut buffer).unwrap();
+    assert_eq!(&buffer[..], &test_bytes(total)[0..32_768]);
 }
 
 #[test]
