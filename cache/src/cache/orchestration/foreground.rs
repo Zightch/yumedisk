@@ -6,8 +6,7 @@ use std::time::Instant;
 use super::super::Cache;
 use super::super::state::{CacheRuntimeState, ReadBlockAction, WaitReason, WriteBlockAction};
 use super::WorkerJob;
-use crate::flush::FlushState;
-use crate::pre_write::PreWriteSnapshot;
+use crate::flush::FlushPolicy;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::WaitKind;
 use crate::touched::TouchedBlock;
@@ -45,23 +44,16 @@ impl<R: AtIo + 'static> Cache<R> {
                     touched.copy_from_block(&loaded_block, buffer)?;
                     return Ok(());
                 }
-                ReadBlockAction::MaterializePreWrite {
-                    reservation,
-                    snapshot,
-                } => {
-                    drop(state);
-                    let loaded_block = self.enqueue_pre_write_materialize_read(
-                        touched.block_base,
-                        reservation,
-                        snapshot,
-                    )?;
-                    touched.copy_from_block(&loaded_block, buffer)?;
-                    return Ok(());
-                }
                 ReadBlockAction::FlushDirtyVictim { block_index } => {
                     let block_base = self.layout.block_base(block_index)?;
                     let ranges = Self::resident_dirty_ranges(&state, block_index, block_base)?;
-                    state = self.submit_flush_ranges(state, &ranges)?;
+                    state = self.submit_flush_ranges(
+                        state,
+                        &ranges,
+                        FlushPolicy::Hold {
+                            ttl: self.config.flush_merge_ttl,
+                        },
+                    )?;
                     state.resident.clear_dirty_ranges(block_index)?;
                 }
                 ReadBlockAction::Wait(reason) => {
@@ -75,49 +67,21 @@ impl<R: AtIo + 'static> Cache<R> {
         &self,
         touched: &TouchedBlock,
         data: &[u8],
-        valid_len: usize,
     ) -> Result<(), CacheError> {
         let mut state = self.state.lock().unwrap();
         loop {
             state.ensure_running()?;
-            let action = self.plan_write_touched_block(&mut state, touched, data, valid_len)?;
+            let action = self.plan_write_touched_block(&mut state, touched, data)?;
             match action {
                 WriteBlockAction::Patched => return Ok(()),
-                WriteBlockAction::PreWritePatched => {
-                    drop(state);
-                    self.producer_changed.notify_one();
-                    return Ok(());
-                }
-                WriteBlockAction::SubmitPreWrite {
-                    reservation,
-                    snapshot,
-                    retry_after,
+                WriteBlockAction::SubmitFlush {
+                    block_base,
+                    range,
+                    policy,
                 } => {
-                    let block_base = self.layout.block_base(reservation.block_index)?;
-                    let ranges = Self::snapshot_ranges(block_base, &snapshot);
-                    state = self.submit_flush_ranges(state, &ranges)?;
-                    super::transitions::finish_pre_write_flush_submit(&mut state, &reservation)?;
-                    drop(state);
-                    self.notify_runtime_waiters();
-                    self.producer_changed.notify_one();
-                    if !retry_after {
-                        return Ok(());
-                    }
-                    state = self.state.lock().unwrap();
-                }
-                WriteBlockAction::FlushDirtyVictim { block_index } => {
-                    let block_base = self.layout.block_base(block_index)?;
-                    let ranges = Self::resident_dirty_ranges(&state, block_index, block_base)?;
-                    state = self.submit_flush_ranges(state, &ranges)?;
-                    state.resident.clear_dirty_ranges(block_index)?;
-                }
-                WriteBlockAction::LoadFlushForInstall { block_index } => {
-                    drop(state);
-                    self.enqueue_flush_install(block_index)?;
-                    let mut state = self.state.lock().unwrap();
-                    Self::record_resident_hit_locked(&mut state, block_index)?;
-                    drop(state);
-                    self.notify_runtime_waiters();
+                    let slice = Self::patch_slice(touched, data)?;
+                    let ranges = [(block_base + range.start as u64, slice.to_vec())];
+                    let _state = self.submit_flush_ranges(state, &ranges, policy)?;
                     return Ok(());
                 }
                 WriteBlockAction::Wait(reason) => {
@@ -127,38 +91,64 @@ impl<R: AtIo + 'static> Cache<R> {
         }
     }
 
-    /// 把一组 dirty range 提交给 flush 层；与 inflight 重叠时阻塞等待。
+    /// 把一组 dirty range 提交给 flush 层。
+    ///
+    /// 与 `inflight` 重叠时阻塞当前提交者；pending 字节超过上限时先让调度器
+    /// 派发最老范围，再阻塞等待容量释放。
     pub(in crate::cache) fn submit_flush_ranges<'a>(
         &self,
         state: MutexGuard<'a, CacheRuntimeState>,
         ranges: &[(u64, Vec<u8>)],
+        policy: FlushPolicy,
     ) -> Result<MutexGuard<'a, CacheRuntimeState>, CacheError> {
-        Self::submit_flush_ranges_with(&self.state_changed, &self.producer_changed, state, ranges)
+        Self::submit_flush_ranges_with(
+            &self.state_changed,
+            &self.producer_changed,
+            self.config.flush_pending_limit_bytes,
+            state,
+            ranges,
+            policy,
+        )
     }
 
     pub(in crate::cache) fn submit_flush_ranges_with<'a>(
         state_changed: &std::sync::Condvar,
         producer_changed: &std::sync::Condvar,
+        pending_limit_bytes: usize,
         mut state: MutexGuard<'a, CacheRuntimeState>,
         ranges: &[(u64, Vec<u8>)],
+        policy: FlushPolicy,
     ) -> Result<MutexGuard<'a, CacheRuntimeState>, CacheError> {
         if ranges.is_empty() {
             return Ok(state);
         }
 
-        let overlaps_inflight = |flush: &FlushState| {
-            ranges.iter().any(|(start, data)| {
-                let end = *start + data.len() as u64;
-                flush.overlaps_inflight(*start, end)
-            })
-        };
-        while overlaps_inflight(&state.flush) {
+        let new_bytes: usize = ranges.iter().map(|(_, data)| data.len()).sum();
+        loop {
             state.ensure_running()?;
-            state = state_changed.wait(state).unwrap();
+            let overlaps_inflight = ranges.iter().any(|(start, data)| {
+                let end = *start + data.len() as u64;
+                state.flush.overlaps_inflight(*start, end)
+            });
+            if overlaps_inflight {
+                state = state_changed.wait(state).unwrap();
+                continue;
+            }
+            let pending_bytes = state.flush.pending_bytes();
+            // 单个超过上限的提交在 pending 为空时直接放行，否则会永久阻塞。
+            if pending_bytes > 0
+                && pending_bytes.saturating_add(new_bytes) > pending_limit_bytes
+            {
+                producer_changed.notify_one();
+                state = state_changed.wait(state).unwrap();
+                continue;
+            }
+            break;
         }
 
+        let now = std::time::Instant::now();
         for (start, data) in ranges {
-            state.flush.submit(*start, data);
+            state.flush.submit(*start, data, policy, now);
         }
         producer_changed.notify_one();
         Ok(state)
@@ -196,22 +186,6 @@ impl<R: AtIo + 'static> Cache<R> {
             .into_iter()
             .map(|range| (block_base + range.start as u64, entry.data[range].to_vec()))
             .collect())
-    }
-
-    pub(in crate::cache) fn snapshot_ranges(
-        block_base: u64,
-        snapshot: &PreWriteSnapshot,
-    ) -> Vec<(u64, Vec<u8>)> {
-        snapshot
-            .covered_ranges
-            .iter()
-            .map(|range| {
-                (
-                    block_base + range.start as u64,
-                    snapshot.data[range.clone()].to_vec(),
-                )
-            })
-            .collect()
     }
 
     fn wait_for_state<'a>(
@@ -260,36 +234,6 @@ impl<R: AtIo + 'static> Cache<R> {
         self.jobs
             .push_exec(WorkerJob::LoadFlushForForegroundRead { block_index, reply });
         Self::recv_block_reply(receiver)
-    }
-
-    fn enqueue_flush_install(&self, block_index: u64) -> Result<(), CacheError> {
-        let (reply, receiver) = sync_channel(1);
-        self.jobs
-            .push_exec(WorkerJob::LoadFlushToResident { block_index, reply });
-        Self::recv_unit_reply(receiver)
-    }
-
-    fn enqueue_pre_write_materialize_read(
-        &self,
-        block_base: u64,
-        reservation: crate::pre_write::PreWriteReservation,
-        snapshot: crate::pre_write::PreWriteSnapshot,
-    ) -> Result<Vec<u8>, CacheError> {
-        let (reply, receiver) = sync_channel(1);
-        self.jobs
-            .push_exec(WorkerJob::MaterializePreWriteForForegroundRead {
-                reservation,
-                snapshot,
-                block_base,
-                reply,
-            });
-        Self::recv_block_reply(receiver)
-    }
-
-    fn recv_unit_reply(receiver: Receiver<Result<(), CacheError>>) -> Result<(), CacheError> {
-        receiver
-            .recv()
-            .map_err(|_| CacheError::InvariantViolation("worker unit reply channel closed"))?
     }
 
     fn recv_block_reply(

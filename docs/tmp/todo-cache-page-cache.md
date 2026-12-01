@@ -1,7 +1,7 @@
 # Cache flush 统一改造 TODO
 
-> 状态：计划（2026-12-01）。目标是用 `flush` 取代 `pre_write`，补齐 TTL、
-> 字节容量和跨请求合并；只列与当前代码的差距和需要改的地方。
+> 状态：已完成（2026-12-01）。`flush` 已取代 `pre_write`，补齐 TTL、字节容量和
+> 跨请求合并。实施记录见第 11 节。
 
 ## 1. 定位与本质
 
@@ -329,3 +329,56 @@ compact 和 UI 均不在本轮范围。
 4. 读 flush 完整命中不访问远端；部分命中只读缺口。
 5. ack 后本地权威性立刻失效，新读 miss 走远端；进行中的读返回正确数据。
 6. 识别/预览/顺序写三组回归不退化，压缩率按范围分桶不下降。
+
+## 11. 实施记录（2026-12-01）
+
+### 11.1 已落地
+
+| 项 | 结果 |
+| --- | --- |
+| `FlushRange` | 增加 `due_at`、`first_seen`、`submit_seq` |
+| `FlushPolicy` | `Immediate` / `Hold { ttl }` |
+| 合并语义 | 相邻/重叠合并；按 `submit_seq` 升序覆盖；`due_at`、`first_seen` 取最早 |
+| 字节容量 | `pending_bytes` 增量维护；`flush_pending_limit_bytes` 超限阻塞并唤醒 scheduler |
+| 派发 | `take_batch` 最老优先；`flush_batch_max_bytes` 软上限；`force` 忽略 TTL |
+| 写路径 | resident miss 直接 `SubmitFlush`；删除 `LoadFlushForInstall` / `LoadFlushToResident` |
+| pre_write | 模块、状态、动作、job、配置、测试、文档全部删除 |
+| 诊断 | 新增 `flush_pending_limit_bytes`、`flush_due_range_count`、`flush_oldest_pending_age_micros` |
+| 配置 | 新增 `flush_merge_ttl`、`flush_pending_limit_bytes`、`flush_batch_max_bytes` |
+| cli | `cc` 删 `pre=`，`ttl=` 改为合并窗口，新增 `flushlimit=` / `flushbatch=` |
+
+### 11.2 与计划不同的地方
+
+1. **没有新增 `flush_immediate_bytes`**。`Immediate` 的判定完全可以由“写覆盖整块 +
+   已有 `large_write_bypass_bytes`”表达；再加一个只在这两条路径上生效的阈值属于
+   重复配置，违反“单一来源”和“极简核心”。需要调大同一条写走 immediate 的门槛时
+   调整 `bigwrite=` 即可。
+2. **读 flush 缺口的远端读合并成一次**。`overlay_block` 返回的缺口可能有多段
+   （例如 flush 只覆盖块中间一段）。逐段读会放大往返次数，因此做法是：读
+   `[first_gap, last_gap)` 到临时缓冲，再按缺口回填块。往返从 N 次降到 1 次，
+   多读的字节不超过一个块。
+3. **`resident.pending_patches` 保留但只在测试中使用**。生产写路径对
+   `LoadingRemote` 块仍然返回等待，而不是排队 patch：远端读失败时占位块会被撤销，
+   排队的 patch 会丢，等待则可以在失败后重试。`enqueue_pending_patch` 加了
+   `#[cfg(test)]`，`mark_dirty_ranges` 随 pre_write 物化一起删除。
+4. **顺带修复：远端整块读失败不再泄漏占位块**。原先 `read_remote_window` 出错时
+   `?` 直接返回，`LoadingRemote` 占位块会永久留在 resident，后续读一直等待。
+   现在失败路径调用 `finish_remote_load_failure` 撤销占位块，并新增
+   `failed_remote_read_releases_the_placeholder` 覆盖。
+
+### 11.3 测试
+
+`cd cache && cargo test`：89 passed。新增/改写的用例覆盖：
+
+- flush 单元：TTL 不延长、`force` 忽略 TTL、容量压力先发最老、单批字节上限、
+  ack 后失效、requeue 保留 `due_at`；
+- cache 集成：相邻 4K 写合并、有洞仍多笔、整块写不等合并窗口、容量阻塞、
+  写 miss 直接进 flush、读 flush 命中不安装 resident、读失败释放占位块；
+- 回归：`randomized_reads_and_writes_match_reference_model`、
+  `quiesce_after_many_partial_writes_keeps_exact_ranges`。
+
+### 11.4 尚未执行
+
+- 端到端回归（NTFS 识别、图片预览、顺序写、压缩率分桶）需要重新部署驱动和
+  服务端，本轮未跑；验收口径第 6 条待补。
+

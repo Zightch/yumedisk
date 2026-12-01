@@ -242,6 +242,9 @@ impl TwoQueueResident {
         Ok(())
     }
 
+    /// 仅在测试里构造“远端整块读期间到达的写”；生产写路径对 `LoadingRemote`
+    /// 块返回等待，不会走到这里。
+    #[cfg(test)]
     pub(crate) fn enqueue_pending_patch(
         &mut self,
         block_index: u64,
@@ -325,29 +328,6 @@ impl TwoQueueResident {
         }
 
         entry.state.dirty_ranges.clear();
-        Ok(())
-    }
-
-    pub(crate) fn mark_dirty_ranges(
-        &mut self,
-        block_index: u64,
-        ranges: &[Range<usize>],
-    ) -> Result<(), CacheError> {
-        let entry = self
-            .blocks
-            .get_mut(&block_index)
-            .ok_or(CacheError::InvariantViolation(
-                "resident block missing during dirty range mark",
-            ))?;
-        if entry.state.load_state != LoadState::Ready {
-            return Err(CacheError::InvariantViolation(
-                "dirty range mark requires ready resident block",
-            ));
-        }
-        for range in ranges {
-            Self::validate_patch(range, range.end - range.start, entry.data.len())?;
-            entry.state.dirty_ranges.push(range.clone());
-        }
         Ok(())
     }
 

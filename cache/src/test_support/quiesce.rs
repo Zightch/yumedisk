@@ -54,7 +54,7 @@ where
 
 impl CacheSnapshot {
     pub fn is_quiescent(&self) -> bool {
-        if self.stop_requested || !self.pre_write.is_empty() || !self.flush_ranges.is_empty() {
+        if self.stop_requested || !self.flush_ranges.is_empty() {
             return false;
         }
 

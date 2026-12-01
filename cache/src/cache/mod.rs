@@ -18,13 +18,14 @@ use self::heavy_io_gate::HeavyIoGate;
 use self::orchestration::JobRuntime;
 use self::state::CacheRuntimeState;
 use crate::CacheActivitySnapshot;
+use crate::MAX_FLUSH_MERGE_TTL;
 use crate::MAX_READAHEAD_BYTES;
 use crate::deps::CacheDeps;
+use crate::flush::FlushPolicy;
 use crate::resident::TwoQueueResident;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{
-    CacheSnapshot, HeavyIoStatsSnapshot, HookPoint, PreWriteSnapshot as DebugPreWriteSnapshot,
-    TestHooks, WaitStatsSnapshot,
+    CacheSnapshot, HeavyIoStatsSnapshot, HookPoint, TestHooks, WaitStatsSnapshot,
 };
 use crate::touched::{TouchedBlock, TouchedLayout};
 use crate::{AtIo, CacheConfig, CacheError};
@@ -76,24 +77,23 @@ impl<R: AtIo + 'static> Cache<R> {
                 "flush_io_parallelism must be greater than 0",
             ));
         }
-        if config.pre_write_slots == 0 {
+        if config.flush_pending_limit_bytes == 0 {
             return Err(CacheError::InvalidConfig(
-                "pre_write_slots must be greater than 0",
+                "flush_pending_limit_bytes must be greater than 0",
+            ));
+        }
+        if config.flush_batch_max_bytes == 0 {
+            return Err(CacheError::InvalidConfig(
+                "flush_batch_max_bytes must be greater than 0",
             ));
         }
 
         let layout = TouchedLayout::new(config.block_size_bytes)?;
-        let state = Arc::new(Mutex::new(CacheRuntimeState::new(
-            TwoQueueResident::new(
-                config.fifo_capacity_blocks,
-                config.lru_capacity_blocks,
-                layout.block_size_usize()?,
-            )?,
-            crate::pre_write::PreWriteCatalog::new(
-                layout.block_size_usize()?,
-                config.pre_write_slots,
-            )?,
-        )));
+        let state = Arc::new(Mutex::new(CacheRuntimeState::new(TwoQueueResident::new(
+            config.fifo_capacity_blocks,
+            config.lru_capacity_blocks,
+            layout.block_size_usize()?,
+        )?)));
         let state_changed = Arc::new(Condvar::new());
         let block_local_changed = Arc::new(Condvar::new());
         let resident_admission_changed = Arc::new(Condvar::new());
@@ -139,8 +139,11 @@ impl<R: AtIo + 'static> Cache<R> {
         if config.dirty_scan_interval < MIN_DIRTY_SCAN_INTERVAL {
             config.dirty_scan_interval = MIN_DIRTY_SCAN_INTERVAL;
         }
-        if config.pre_write_ttl < MIN_DIRTY_SCAN_INTERVAL {
-            config.pre_write_ttl = MIN_DIRTY_SCAN_INTERVAL;
+        if config.flush_merge_ttl < MIN_DIRTY_SCAN_INTERVAL {
+            config.flush_merge_ttl = MIN_DIRTY_SCAN_INTERVAL;
+        }
+        if config.flush_merge_ttl > MAX_FLUSH_MERGE_TTL {
+            config.flush_merge_ttl = MAX_FLUSH_MERGE_TTL;
         }
         if config.readahead_bytes > 0 {
             config.readahead_bytes = config
@@ -217,15 +220,18 @@ impl<R: AtIo + 'static> Cache<R> {
             let state = self.state.lock().unwrap();
             state.ensure_running()?;
             if !Self::range_covers_left_blocks(&state, offset, data.len(), &self.layout)? {
-                let _state = self.submit_flush_ranges(state, &[(offset, data.to_vec())])?;
+                let _state = self.submit_flush_ranges(
+                    state,
+                    &[(offset, data.to_vec())],
+                    FlushPolicy::Immediate,
+                )?;
                 return Ok(());
             }
         }
 
         let touched_blocks = self.layout.touched_blocks(offset, data.len())?;
-        let block_size = self.layout.block_size_usize()?;
         for touched in touched_blocks {
-            self.write_touched_block(&touched, data, block_size)?;
+            self.write_touched_block(&touched, data)?;
         }
         Ok(())
     }
@@ -242,6 +248,7 @@ impl<R: AtIo + 'static> Cache<R> {
             Arc::downgrade(&self.jobs),
             Arc::downgrade(&self.heavy_io_gate),
             self.layout.block_size_u64(),
+            self.config.flush_pending_limit_bytes,
         )
     }
 
@@ -283,22 +290,18 @@ impl<R: AtIo + 'static> Cache<R> {
         }
         for touched in self.layout.touched_blocks(offset, length)? {
             let block_index = touched.block_index;
-            if let Some(entry) = state.resident.get(block_index) {
-                if entry.state.load_state != crate::resident::LoadState::Ready
+            if let Some(entry) = state.resident.get(block_index)
+                && (entry.state.load_state != crate::resident::LoadState::Ready
                     || !entry.state.dirty_ranges.is_empty()
-                    || !entry.state.pending_patches.is_empty()
-                {
-                    return Ok(false);
-                }
-            }
-            if state.pre_write.lookup(block_index).is_some() {
+                    || !entry.state.pending_patches.is_empty())
+            {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    /// large write 旁路只在请求范围不覆盖任何 resident / pre_write 块时成立。
+    /// large write 旁路只在请求范围不覆盖任何 resident 块时成立。
     fn range_covers_left_blocks(
         state: &CacheRuntimeState,
         offset: u64,
@@ -306,10 +309,7 @@ impl<R: AtIo + 'static> Cache<R> {
         layout: &TouchedLayout,
     ) -> Result<bool, CacheError> {
         for touched in layout.touched_blocks(offset, length)? {
-            let block_index = touched.block_index;
-            if state.resident.get(block_index).is_some()
-                || state.pre_write.lookup(block_index).is_some()
-            {
+            if state.resident.get(touched.block_index).is_some() {
                 return Ok(true);
             }
         }
@@ -326,23 +326,8 @@ impl<R: AtIo + 'static> Cache<R> {
     pub fn debug_snapshot(&self) -> CacheSnapshot {
         let snapshot = {
             let state = self.state.lock().unwrap();
-            let resident = state.resident.debug_snapshot();
-            let pre_write = state
-                .pre_write
-                .debug_snapshot()
-                .into_iter()
-                .map(|entry| DebugPreWriteSnapshot {
-                    block_index: entry.block_index,
-                    valid_len: entry.valid_len,
-                    lifecycle: entry.lifecycle.into(),
-                    is_full_block: entry.is_full_block,
-                    has_reservation: entry.has_reservation,
-                })
-                .collect::<Vec<_>>();
-
             CacheSnapshot {
-                resident,
-                pre_write,
+                resident: state.resident.debug_snapshot(),
                 flush_ranges: state.flush.debug_ranges(),
                 force_flush_requested: state.force_flush_requested,
                 stop_requested: state.stop_requested,

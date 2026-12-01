@@ -536,7 +536,7 @@ fn cache_product_snapshot(
             entry(2, snapshot.state_available),
             entry(3, snapshot.dirty_block_count),
             entry(4, snapshot.flush_pending_range_count),
-            entry(5, snapshot.pre_write_count),
+            entry(5, snapshot.flush_pending_limit_bytes),
             entry(6, snapshot.flush_pending_bytes),
             entry(7, snapshot.flush_inflight_range_count),
             entry(8, snapshot.flush_inflight_bytes),
@@ -551,6 +551,8 @@ fn cache_product_snapshot(
             entry(17, snapshot.heavy_io_global_in_flight),
             entry(18, 0u64),
             entry(19, snapshot.heavy_io_right_in_flight),
+            entry(20, snapshot.flush_due_range_count),
+            entry(21, snapshot.flush_oldest_pending_age_micros),
         ],
     )?
     .with_flags(flags))

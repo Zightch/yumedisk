@@ -88,7 +88,7 @@ fn failed_flush_range_is_requeued_and_retried() {
 }
 
 #[test]
-fn flush_and_wait_flushes_resident_and_pre_write_data() {
+fn flush_and_wait_flushes_resident_and_pending_data() {
     let (cache, right) = cache_with(8, 64);
     cache.read_locked(0, &mut [0u8; 1]).unwrap();
     cache.write_locked(1, &[10, 11]).unwrap();
@@ -100,6 +100,75 @@ fn flush_and_wait_flushes_resident_and_pre_write_data() {
     assert_eq!(&storage[..4], &[0, 10, 11, 3]);
     assert_eq!(&storage[8..11], &[20, 21, 22]);
     assert_eq!(cache.activity_snapshot().dirty_block_count, 0);
+}
+
+#[test]
+fn adjacent_partial_writes_merge_inside_the_merge_window() {
+    let mut config = test_config(8);
+    config.dirty_scan_interval = Duration::from_millis(100);
+    config.flush_merge_ttl = Duration::from_millis(300);
+    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    cache.write_locked(0, &[1, 2]).unwrap();
+    cache.write_locked(2, &[3, 4]).unwrap();
+
+    cache.flush_and_wait(Duration::from_secs(1)).unwrap();
+
+    assert_eq!(write_calls(&right.take_log()), vec![(0, 4)]);
+}
+
+#[test]
+fn non_adjacent_partial_writes_stay_separate() {
+    let mut config = test_config(8);
+    config.dirty_scan_interval = Duration::from_millis(100);
+    config.flush_merge_ttl = Duration::from_millis(300);
+    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    cache.write_locked(0, &[1]).unwrap();
+    cache.write_locked(4, &[2]).unwrap();
+
+    cache.flush_and_wait(Duration::from_secs(1)).unwrap();
+
+    let mut calls = write_calls(&right.take_log());
+    calls.sort_unstable();
+    assert_eq!(calls, vec![(0, 1), (4, 1)]);
+}
+
+#[test]
+fn multi_block_partial_write_coalesces_into_one_range() {
+    let mut config = test_config(8);
+    config.dirty_scan_interval = Duration::from_millis(100);
+    config.flush_merge_ttl = Duration::from_millis(300);
+    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    // 2..14 跨块 0 和块 1，两块都不是整块写。
+    cache.write_locked(2, &[9u8; 12]).unwrap();
+
+    cache.flush_and_wait(Duration::from_secs(1)).unwrap();
+
+    assert_eq!(write_calls(&right.take_log()), vec![(2, 12)]);
+    assert_eq!(&right.storage_slice(2, 12), &[9u8; 12]);
+}
+
+#[test]
+fn full_block_write_does_not_wait_for_the_merge_window() {
+    let mut config = test_config(8);
+    config.dirty_scan_interval = Duration::from_millis(100);
+    config.flush_merge_ttl = Duration::from_secs(30);
+    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    cache.write_locked(0, &[5u8; 8]).unwrap();
+
+    wait_until(Duration::from_secs(1), || {
+        write_calls(&right.log_snapshot()).contains(&(0, 8))
+    });
+    assert!(read_calls(&right.log_snapshot()).is_empty());
+    cache.flush_and_wait(Duration::from_secs(1)).unwrap();
+    assert_eq!(right.storage_slice(0, 8), vec![5u8; 8]);
 }
 
 #[test]

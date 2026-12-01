@@ -1,4 +1,3 @@
-use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::super::transitions;
@@ -8,7 +7,6 @@ use crate::CacheError;
 use crate::cache::Cache;
 use crate::cache::heavy_io_gate::HeavyIoGate;
 use crate::cache::state::CacheRuntimeState;
-use crate::pre_write::{PreWriteReservation, PreWriteSnapshot};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{HeavyIoRecorder, HeavyIoStage, TestHooks};
 use crate::touched::TouchedLayout;
@@ -69,47 +67,6 @@ impl<R: AtIo + 'static> Cache<R> {
                     );
                     let _ = reply.send(result);
                 }
-                WorkerJob::LoadFlushToResident { block_index, reply } => {
-                    let result = Self::load_flush_to_resident(
-                        &layout,
-                        &state,
-                        &state_changed,
-                        &block_local_changed,
-                        &resident_admission_changed,
-                        &heavy_io_gate,
-                        right.as_ref(),
-                        block_index,
-                        #[cfg(any(test, feature = "test-hooks"))]
-                        &hooks,
-                        #[cfg(any(test, feature = "test-hooks"))]
-                        &heavy_io,
-                    );
-                    let _ = reply.send(result);
-                }
-                WorkerJob::MaterializePreWriteForForegroundRead {
-                    reservation,
-                    snapshot,
-                    block_base,
-                    reply,
-                } => {
-                    let result = Self::materialize_pre_write_to_resident_for_read(
-                        &layout,
-                        &state,
-                        &state_changed,
-                        &block_local_changed,
-                        &resident_admission_changed,
-                        &heavy_io_gate,
-                        right.as_ref(),
-                        reservation,
-                        snapshot,
-                        block_base,
-                        #[cfg(any(test, feature = "test-hooks"))]
-                        &hooks,
-                        #[cfg(any(test, feature = "test-hooks"))]
-                        &heavy_io,
-                    );
-                    let _ = reply.send(result);
-                }
                 WorkerJob::FlushRange { .. } => {
                     panic!("executor worker must not receive flush job");
                 }
@@ -133,7 +90,7 @@ impl<R: AtIo + 'static> Cache<R> {
         #[cfg(any(test, feature = "test-hooks"))] heavy_io: &HeavyIoRecorder,
     ) -> Result<Vec<u8>, CacheError> {
         let block_size = layout.block_size_usize()?;
-        let (loaded_block, readahead_blocks) = Self::read_remote_window(
+        let window = Self::read_remote_window(
             layout,
             heavy_io_gate,
             right,
@@ -143,7 +100,23 @@ impl<R: AtIo + 'static> Cache<R> {
             hooks,
             #[cfg(any(test, feature = "test-hooks"))]
             heavy_io,
-        )?;
+        );
+        let (loaded_block, readahead_blocks) = match window {
+            Ok(window) => window,
+            Err(error) => {
+                // 失败必须撤销占位块，否则这块会永远停在 LoadingRemote。
+                let mut state_guard = state.lock().unwrap();
+                let _ =
+                    transitions::finish_remote_load_failure(&mut state_guard, block_index);
+                drop(state_guard);
+                Self::notify_runtime_condvars(
+                    state_changed,
+                    block_local_changed,
+                    resident_admission_changed,
+                );
+                return Err(error);
+            }
+        };
         let reply_block = loaded_block.clone();
 
         let mut state_guard = state.lock().unwrap();
@@ -154,7 +127,6 @@ impl<R: AtIo + 'static> Cache<R> {
                 let extra_index = extra_base / block_size as u64;
                 if extra_index == block_index
                     || state_guard.flush.block_has_data(extra_base, block_size)
-                    || state_guard.pre_write.lookup(extra_index).is_some()
                 {
                     continue;
                 }
@@ -197,47 +169,15 @@ impl<R: AtIo + 'static> Cache<R> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn load_flush_to_resident(
-        layout: &TouchedLayout,
-        state: &Arc<Mutex<CacheRuntimeState>>,
-        state_changed: &Arc<Condvar>,
-        block_local_changed: &Arc<Condvar>,
-        resident_admission_changed: &Arc<Condvar>,
-        heavy_io_gate: &Arc<HeavyIoGate>,
-        right: &R,
-        block_index: u64,
-        #[cfg(any(test, feature = "test-hooks"))] hooks: &TestHooks,
-        #[cfg(any(test, feature = "test-hooks"))] heavy_io: &HeavyIoRecorder,
-    ) -> Result<(), CacheError> {
-        let block_base = layout.block_base(block_index)?;
-        let block = Self::read_flush_block(
-            layout,
-            state,
-            heavy_io_gate,
-            right,
-            block_base,
-            #[cfg(any(test, feature = "test-hooks"))]
-            hooks,
-            #[cfg(any(test, feature = "test-hooks"))]
-            heavy_io,
-        )?;
-
-        let mut block = block;
-        let mut state_guard = state.lock().unwrap();
-        // 在同一个锁内重新 overlay，保证安装前把最新提交的 pending 数据合并进来。
-        state_guard.flush.overlay_block(block_base, &mut block)?;
-        let result = transitions::finish_remote_load_success(&mut state_guard, block_index, block);
-        drop(state_guard);
-        Self::notify_runtime_condvars(
-            state_changed,
-            block_local_changed,
-            resident_admission_changed,
-        );
-        result
-    }
-
-    /// 用 flush 数据 + 远端缺口拼出一个完整块。返回的块已经包含调用时刻的 pending 数据。
+    /// 用 flush 数据 + 一次远端缺口读拼出请求块的权威视图。
+    ///
+    /// flush 命中部分在 state 锁内拷贝到块缓冲，因此 ack 之后仍然有效；
+    /// 未被覆盖的字节才读远端。缺口合并成一次远端读：块内可能有多段缺口
+    /// （例如 flush 只覆盖中间一段），逐段读会放大往返次数，而整段读最多
+    /// 多读一个块的字节。
+    ///
+    /// 这里返回的是块视图，不安装 resident、不记录 hit、不做 admission；
+    /// 是否进入 resident 由 resident/读策略决定。
     fn read_flush_block(
         layout: &TouchedLayout,
         state: &Arc<Mutex<CacheRuntimeState>>,
@@ -255,16 +195,17 @@ impl<R: AtIo + 'static> Cache<R> {
             state_guard.flush.overlay_block(block_base, &mut block)?
         };
 
-        for gap in gaps {
-            let start = usize::try_from(gap.start - block_base)
-                .map_err(|_| CacheError::ArithmeticOverflow("flush gap start"))?;
-            let length = usize::try_from(gap.end - gap.start)
-                .map_err(|_| CacheError::ArithmeticOverflow("flush gap length"))?;
+        if let (Some(first), Some(last)) = (gaps.first(), gaps.last()) {
+            // 一次远端读覆盖首尾缺口，读进临时缓冲后再按缺口回填，
+            // 避免把中间 flush 已覆盖的字节冲掉。
+            let span_len = usize::try_from(last.end - first.start)
+                .map_err(|_| CacheError::ArithmeticOverflow("flush gap span"))?;
+            let mut scratch = vec![0u8; span_len];
             Self::execute_right_read(
                 heavy_io_gate.as_ref(),
                 right,
-                gap.start,
-                &mut block[start..start + length],
+                first.start,
+                &mut scratch,
                 #[cfg(any(test, feature = "test-hooks"))]
                 hooks,
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -272,6 +213,16 @@ impl<R: AtIo + 'static> Cache<R> {
                 #[cfg(any(test, feature = "test-hooks"))]
                 HeavyIoStage::Worker,
             )?;
+            for gap in &gaps {
+                let source = usize::try_from(gap.start - first.start)
+                    .map_err(|_| CacheError::ArithmeticOverflow("flush gap source"))?;
+                let target = usize::try_from(gap.start - block_base)
+                    .map_err(|_| CacheError::ArithmeticOverflow("flush gap target"))?;
+                let length = usize::try_from(gap.end - gap.start)
+                    .map_err(|_| CacheError::ArithmeticOverflow("flush gap length"))?;
+                block[target..target + length]
+                    .copy_from_slice(&scratch[source..source + length]);
+            }
         }
 
         Ok(block)
@@ -329,113 +280,5 @@ impl<R: AtIo + 'static> Cache<R> {
             offset += block_size;
         }
         Ok((loaded_block, extra_blocks))
-    }
-
-    /// 把 `pre_write` 快照还原成一个完整的块。
-    ///
-    /// 快照已覆盖整块时直接取快照数据；否则先读右块，再把覆盖区间 overlay 上去。
-    fn materialize_pre_write_block(
-        layout: &TouchedLayout,
-        heavy_io_gate: &Arc<HeavyIoGate>,
-        right: &R,
-        block_base: u64,
-        data: &[u8],
-        covered_ranges: &[Range<usize>],
-        #[cfg(any(test, feature = "test-hooks"))] hooks: &TestHooks,
-        #[cfg(any(test, feature = "test-hooks"))] heavy_io: &HeavyIoRecorder,
-    ) -> Result<Vec<u8>, CacheError> {
-        if covered_ranges.len() == 1
-            && covered_ranges[0].start == 0
-            && covered_ranges[0].end == data.len()
-        {
-            return Ok(data.to_vec());
-        }
-
-        let mut block = vec![0u8; layout.block_size_usize()?];
-        Self::execute_right_read(
-            heavy_io_gate.as_ref(),
-            right,
-            block_base,
-            &mut block,
-            #[cfg(any(test, feature = "test-hooks"))]
-            hooks,
-            #[cfg(any(test, feature = "test-hooks"))]
-            heavy_io,
-            #[cfg(any(test, feature = "test-hooks"))]
-            HeavyIoStage::Worker,
-        )?;
-        crate::pre_write::ranges::overlay_ranges(data, covered_ranges, &mut block)?;
-        Ok(block)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn materialize_pre_write_to_resident_for_read(
-        layout: &TouchedLayout,
-        state: &Arc<Mutex<CacheRuntimeState>>,
-        state_changed: &Arc<Condvar>,
-        block_local_changed: &Arc<Condvar>,
-        resident_admission_changed: &Arc<Condvar>,
-        heavy_io_gate: &Arc<HeavyIoGate>,
-        right: &R,
-        reservation: PreWriteReservation,
-        snapshot: PreWriteSnapshot,
-        block_base: u64,
-        #[cfg(any(test, feature = "test-hooks"))] hooks: &TestHooks,
-        #[cfg(any(test, feature = "test-hooks"))] heavy_io: &HeavyIoRecorder,
-    ) -> Result<Vec<u8>, CacheError> {
-        let materialized_result = Self::materialize_pre_write_block(
-            layout,
-            heavy_io_gate,
-            right,
-            block_base,
-            &snapshot.data,
-            &snapshot.covered_ranges,
-            #[cfg(any(test, feature = "test-hooks"))]
-            hooks,
-            #[cfg(any(test, feature = "test-hooks"))]
-            heavy_io,
-        );
-        let materialized_block = match materialized_result {
-            Ok(block) => block,
-            Err(error) => {
-                let mut state_guard = state.lock().unwrap();
-                let rollback_result = transitions::finish_pre_write_materialize_failure(
-                    &mut state_guard,
-                    &reservation,
-                );
-                drop(state_guard);
-                Self::notify_runtime_condvars(
-                    state_changed,
-                    block_local_changed,
-                    resident_admission_changed,
-                );
-                rollback_result?;
-                return Err(error);
-            }
-        };
-        let reply_block = materialized_block.clone();
-
-        let mut state_guard = state.lock().unwrap();
-        let result = transitions::finish_pre_write_materialize_success(
-            &mut state_guard,
-            &reservation,
-            materialized_block,
-            &snapshot.covered_ranges,
-        );
-        let final_result = if let Err(error) = result {
-            let _ =
-                transitions::finish_pre_write_materialize_failure(&mut state_guard, &reservation);
-            Err(error)
-        } else {
-            Ok(())
-        };
-        drop(state_guard);
-        Self::notify_runtime_condvars(
-            state_changed,
-            block_local_changed,
-            resident_admission_changed,
-        );
-        final_result?;
-        Ok(reply_block)
     }
 }

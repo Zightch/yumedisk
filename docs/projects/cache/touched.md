@@ -22,7 +22,7 @@
 
 它不负责：
 
-- resident / pre_write / flush 命中裁决
+- resident / flush 命中裁决
 - dirty 管理
 - 淘汰
 - flush
@@ -50,7 +50,7 @@
 
 - `Cache::read_locked()` 先调用 `touched_blocks()`。
 - `Cache::write_locked()` 先调用 `touched_blocks()`。
-- orchestration 逐个 `TouchedBlock` 做 resident / pre_write / flush / remote 裁决。
+- orchestration 逐个 `TouchedBlock` 做 resident / flush / remote 裁决。
 - right I/O 不再要求块对齐；touched 的映射只服务左侧字节语义。
 
 ## 逻辑链
@@ -80,4 +80,4 @@
 - 只负责映射。
 - 不负责缓存策略。
 - 不持有块生命周期。
-- 不吸收 flush / resident / pre_write 语义。
+- 不吸收 flush / resident 语义。

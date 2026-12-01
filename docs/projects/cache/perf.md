@@ -57,7 +57,8 @@ flush 相关观测走 `CacheDiagnosticSnapshot`：
 
 - `flush_pending_range_count` / `flush_pending_bytes`
 - `flush_inflight_range_count` / `flush_inflight_bytes`
-- `dirty_block_count` / `pre_write_count`
+- `flush_pending_limit_bytes` / `flush_due_range_count` / `flush_oldest_pending_age_micros`
+- `dirty_block_count`
 
 ## 核心指标
 
@@ -148,7 +149,7 @@ flush 相关观测走 `CacheDiagnosticSnapshot`：
 
 - 连续 4 KiB 读的 `right_read_ops` 是否按窗口收敛
 - large read 是否只产生一次 `right.read_at`
-- large write 是否不产生 resident/pre_write 状态
+- large write 是否不产生 resident 状态
 - 旁路后 cache 命中率是否保持稳定
 
 ## 回归场景

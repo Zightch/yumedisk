@@ -1,17 +1,21 @@
 use super::*;
 
 #[test]
-fn diagnostic_snapshot_reports_pre_write_state() {
-    let (cache, _right) = cache_with(8, 64);
+fn diagnostic_snapshot_reports_flush_pending_state() {
+    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let cache = Cache::new(held_config(8), right).unwrap();
     cache.write_locked(2, &[1, 2, 3]).unwrap();
 
     let snapshot = cache.diagnostic_handle().try_snapshot();
     assert!(snapshot.cache_alive);
     assert!(snapshot.state_available);
-    assert_eq!(snapshot.pre_write_count, 1);
     assert_eq!(snapshot.dirty_block_count, 1);
-    assert_eq!(snapshot.flush_pending_range_count, 0);
+    assert_eq!(snapshot.flush_pending_range_count, 1);
+    assert_eq!(snapshot.flush_pending_bytes, 3);
+    assert_eq!(snapshot.flush_pending_limit_bytes, 64 * 1024);
     assert_eq!(snapshot.flush_inflight_range_count, 0);
+    // TTL 还没到，所以有 pending 但没有到期范围。
+    assert_eq!(snapshot.flush_due_range_count, 0);
 }
 
 #[test]

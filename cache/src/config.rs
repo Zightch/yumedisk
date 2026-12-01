@@ -7,8 +7,12 @@ pub struct CacheConfig {
     pub block_size_bytes: u32,
     pub dirty_scan_interval: Duration,
     pub flush_io_parallelism: usize,
-    pub pre_write_slots: usize,
-    pub pre_write_ttl: Duration,
+    /// flush 合并窗口：`Hold` 提交在这个窗口内等待后续写合并。
+    pub flush_merge_ttl: Duration,
+    /// flush pending 的字节上限；超过后新提交阻塞，调度器先发最老范围。
+    pub flush_pending_limit_bytes: usize,
+    /// 单批派发的字节软上限；单个超大范围不拆分。
+    pub flush_batch_max_bytes: usize,
     pub readahead_bytes: u32,
     pub large_read_bypass_bytes: u32,
     pub large_write_bypass_bytes: u32,
@@ -23,8 +27,9 @@ pub struct NetworkCacheDefaults {
     pub block_size_bytes: u32,
     pub dirty_scan_interval: Duration,
     pub flush_io_parallelism: usize,
-    pub pre_write_slots: usize,
-    pub pre_write_ttl: Duration,
+    pub flush_merge_ttl: Duration,
+    pub flush_pending_limit_bytes: usize,
+    pub flush_batch_max_bytes: usize,
     pub readahead_bytes: u32,
     pub large_read_bypass_bytes: u32,
     pub large_write_bypass_bytes: u32,
@@ -38,8 +43,9 @@ impl Default for NetworkCacheDefaults {
             block_size_bytes: 4 * 1024,
             dirty_scan_interval: Duration::from_millis(50),
             flush_io_parallelism: 64,
-            pre_write_slots: 768 * 8,
-            pre_write_ttl: Duration::from_secs(3),
+            flush_merge_ttl: Duration::from_secs(3),
+            flush_pending_limit_bytes: 64 * 1024 * 1024,
+            flush_batch_max_bytes: 4 * 1024 * 1024,
             readahead_bytes: 32 * 1024,
             large_read_bypass_bytes: 64 * 1024,
             large_write_bypass_bytes: 64 * 1024,
@@ -51,3 +57,5 @@ impl Default for NetworkCacheDefaults {
 pub const NETWORK_QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for a single readahead window.
 pub const MAX_READAHEAD_BYTES: u32 = 64 * 1024;
+/// Upper bound for the flush merge window; longer holds only delay writes.
+pub const MAX_FLUSH_MERGE_TTL: Duration = Duration::from_secs(60);

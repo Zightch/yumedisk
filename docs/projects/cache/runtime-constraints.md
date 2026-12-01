@@ -7,7 +7,6 @@
 组件自身的数据链、控制链、逻辑链、阻塞链，统一放回各组件文档：
 
 - [resident.md](./resident.md)
-- [pre_write.md](./pre_write.md)
 - [flush.md](./flush.md)
 - [state.md](./state.md)
 - [orchestration.md](./orchestration.md)
@@ -37,12 +36,13 @@
 - `fifo_capacity_blocks`
 - `lru_capacity_blocks`
 - `flush_io_parallelism`
-- `pre_write_slots`
+- `flush_pending_limit_bytes`
+- `flush_batch_max_bytes`
 
-时间参数最小值归一化：
+时间参数归一化：
 
 - `dirty_scan_interval < 100ms` → `100ms`
-- `pre_write_ttl < 100ms` → `100ms`
+- `flush_merge_ttl` 夹在 `[100ms, 60s]`
 
 readahead 归一化：
 
@@ -55,6 +55,10 @@ large I/O 阈值：
 - `large_write_bypass_bytes == 0` 关闭 large write 旁路
 - 默认都是 `64 KiB`
 
+flush 派发门槛只有两条：写覆盖整块、请求达到 `large_write_bypass_bytes`，都走
+`Immediate`。这里刻意不再单设 `flush_immediate_bytes`——它只在这两条路径上生效，
+等于把同一个门槛表达两遍。要改“多大的写不再等合并窗口”，调 `bigwrite=`。
+
 ## 默认值
 
 `NetworkCacheDefaults` 当前默认：
@@ -66,8 +70,9 @@ large I/O 阈值：
 | `block_size_bytes` | `4096` |
 | `dirty_scan_interval` | `50ms` |
 | `flush_io_parallelism` | `64` |
-| `pre_write_slots` | `768 * 8` |
-| `pre_write_ttl` | `3s` |
+| `flush_merge_ttl` | `3s` |
+| `flush_pending_limit_bytes` | `64 MiB` |
+| `flush_batch_max_bytes` | `4 MiB` |
 | `readahead_bytes` | `32 KiB` |
 | `large_read_bypass_bytes` | `64 KiB` |
 | `large_write_bypass_bytes` | `64 KiB` |
@@ -78,16 +83,18 @@ large I/O 阈值：
 - pending 与 inflight 内部都保持范围互不重叠。
 - pending 与 inflight 之间也不重叠；重叠提交必须等待。
 - 与 inflight 重叠的提交在 `state_changed` 上等待，ack 后继续。
-- pending 合并采用“后提交覆盖先提交”。
-- 推送到远端前合并连续范围，单次范围不能超过传输层 `64 KiB`。
+- pending 合并采用“后提交覆盖先提交”，`due_at` 取范围内最早值，后写不延长。
+- pending 字节超过 `flush_pending_limit_bytes` 时提交阻塞，scheduler 先发最老范围。
+- 单批派发受 `flush_batch_max_bytes` 软约束；单个超大范围不拆分，
+  由传输层继续按 `64 KiB` 拆帧。
 - `flush_io_parallelism` 只表示 send worker 数。
-- `pre_write_slots` 按元素个数计；命中已有元素的 merge 不受满额影响。
-- flush 失败的范围退回 pending，下一轮重试。
+- ack 立即删除范围并释放容量；ack 之后的新读 miss 走远端。
+- flush 失败的范围退回 pending 并保留原 `due_at`，下一轮重试。
 
 ## 同步重 I/O 执行范围
 
-- 前台允许做：touched 计算、resident copy/patch、`pre_write` 内存 merge、
-  flush 内存提交、等待 / enqueue / retry。
+- 前台允许做：touched 计算、resident copy/patch、flush 内存提交、
+  等待 / enqueue / retry。
 - 所有 right 同步 I/O 都必须经过 [execution](./execution.md) 的统一执行口。
 - 所有这类 I/O 统一受 `HeavyIoGate(global / right)` 预算约束。
 
@@ -101,19 +108,19 @@ large I/O 阈值：
 ## flush / quiesce / stop 语义
 
 - `wait_for_quiesce(timeout)`
-  - 等待 resident、`pre_write`、flush 一起静稳
+  - 设置 `force_flush_requested`，忽略合并窗口
+  - 等待 resident、flush 一起静稳
 - `flush_and_wait(timeout)`
   - 设置 `force_flush_requested`
   - 唤醒 scheduler / send / job runtime
-  - 把 `pre_write` 的到龄门槛压到 `0`
-  - 把 resident dirty ranges 全部提交 flush
+  - 忽略 TTL，把 resident dirty ranges 全部提交 flush
   - 等待全局静稳
 - `Drop`
   - 设置 `stop_requested`
   - 唤醒所有等待者和 worker
   - 等 worker 退出并 `join`
 
-`Drop / stop` 不保证 resident dirty、`pre_write`、flush pending 全部写完远端。
+`Drop / stop` 不保证 resident dirty、flush pending 全部写完远端。
 
 ## 诊断只读快照
 
@@ -122,15 +129,16 @@ large I/O 阈值：
 当前快照覆盖：
 
 - cache 是否存活、主 state 是否可立即取得
-- dirty block 数、pre-write 元素数
+- dirty block 数
 - flush pending / inflight 的范围数和字节数
+- flush pending 字节上限、最老 pending 年龄、到期范围数
 - force-flush 与 stop 状态
 - exec/send 队列深度及最老 job 年龄
 - `HeavyIoGate` 的 global/right 在途许可数
 
 计数语义：
 
-- `dirty_block_count` 按 `block_index` 去重，统计 resident 脏块、flush 覆盖块和 `pre_write` 元素的并集。
+- `dirty_block_count` 按 `block_index` 去重，统计 resident 脏块和 flush 覆盖块的并集。
 - `flush_inflight_range_count` 只是发送中的范围数，不产生新脏数据，单独为真时不点亮 busy；
   `CacheActivitySnapshot::is_busy()` 只看 `dirty_block_count > 0`。
 
@@ -146,7 +154,7 @@ large I/O 阈值：
 语义：
 
 - `write_locked()` 成功只表示本地 cache 已接受。
-- resident dirty、`pre_write`、flush pending/inflight 都不是 crash-safe。
+- resident dirty、flush pending/inflight 都不是 crash-safe。
 - 远端写只有一个出口：flush send worker。
 - 与 inflight 重叠的提交不会与旧范围同时在飞。
 - 读优先左侧，pending/inflight 数据直接返回。

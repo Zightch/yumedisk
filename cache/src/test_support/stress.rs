@@ -131,15 +131,6 @@ pub fn assert_snapshot_invariants(snapshot: &CacheSnapshot, config: &CacheConfig
     inflight.sort_by_key(|range| range.start);
     assert_non_overlapping(&pending, "pending");
     assert_non_overlapping(&inflight, "inflight");
-
-    for entry in &snapshot.pre_write {
-        assert!(
-            entry.valid_len > 0 && entry.valid_len <= block_size,
-            "pre_write block {} has invalid valid_len {}",
-            entry.block_index,
-            entry.valid_len
-        );
-    }
 }
 
 fn assert_non_overlapping(ranges: &[&crate::test_support::FlushRangeSnapshot], label: &str) {

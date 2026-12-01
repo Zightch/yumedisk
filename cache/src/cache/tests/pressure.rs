@@ -11,7 +11,7 @@ fn randomized_reads_and_writes_match_reference_model() {
     let mut config = test_config(block);
     config.fifo_capacity_blocks = 8;
     config.lru_capacity_blocks = 8;
-    config.pre_write_slots = 16;
+    config.flush_pending_limit_bytes = 512;
     let right = MemoryAtIo::from_bytes(block, test_bytes(total));
     let cache = Cache::new(config.clone(), right.clone()).unwrap();
     let mut model = ReferenceModel::from_bytes(test_bytes(total));
@@ -56,7 +56,7 @@ fn quiesce_after_many_partial_writes_keeps_exact_ranges() {
     let block = 8u32;
     let total = 64usize;
     let mut config = test_config(block);
-    config.pre_write_slots = 4;
+    config.flush_pending_limit_bytes = 32;
     let right = MemoryAtIo::from_bytes(block, test_bytes(total));
     let cache = Cache::new(config.clone(), right.clone()).unwrap();
     let mut model = ReferenceModel::from_bytes(test_bytes(total));

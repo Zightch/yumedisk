@@ -24,8 +24,9 @@ pub(super) fn test_config(block_size: u32) -> CacheConfig {
         block_size_bytes: block_size,
         dirty_scan_interval: Duration::from_secs(60),
         flush_io_parallelism: 2,
-        pre_write_slots: 64,
-        pre_write_ttl: Duration::from_millis(200),
+        flush_merge_ttl: Duration::from_millis(200),
+        flush_pending_limit_bytes: 64 * 1024,
+        flush_batch_max_bytes: 16 * 1024,
         readahead_bytes: 0,
         large_read_bypass_bytes: 0,
         large_write_bypass_bytes: 0,
@@ -34,6 +35,13 @@ pub(super) fn test_config(block_size: u32) -> CacheConfig {
 
 pub(super) fn test_bytes(length: usize) -> Vec<u8> {
     (0..length).map(|index| index as u8).collect()
+}
+
+/// 合并窗口远大于测试时长，用来观察“提交后仍停在 pending”的状态。
+pub(super) fn held_config(block_size: u32) -> CacheConfig {
+    let mut config = test_config(block_size);
+    config.flush_merge_ttl = Duration::from_secs(30);
+    config
 }
 
 pub(super) fn cache_with(block_size: u32, length: usize) -> (Cache<MemoryAtIo>, MemoryAtIo) {

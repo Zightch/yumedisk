@@ -44,13 +44,24 @@ fn new_rejects_zero_flush_parallelism() {
 }
 
 #[test]
-fn new_rejects_zero_pre_write_slots() {
+fn new_rejects_zero_flush_pending_limit() {
     let mut config = test_config(8);
-    config.pre_write_slots = 0;
+    config.flush_pending_limit_bytes = 0;
     let error = Cache::new(config, MemoryAtIo::from_bytes(8, vec![0; 8])).unwrap_err();
     assert_eq!(
         error,
-        CacheError::InvalidConfig("pre_write_slots must be greater than 0")
+        CacheError::InvalidConfig("flush_pending_limit_bytes must be greater than 0")
+    );
+}
+
+#[test]
+fn new_rejects_zero_flush_batch_max() {
+    let mut config = test_config(8);
+    config.flush_batch_max_bytes = 0;
+    let error = Cache::new(config, MemoryAtIo::from_bytes(8, vec![0; 8])).unwrap_err();
+    assert_eq!(
+        error,
+        CacheError::InvalidConfig("flush_batch_max_bytes must be greater than 0")
     );
 }
 
@@ -71,7 +82,9 @@ fn network_defaults_use_4k_blocks_and_scaled_capacities() {
     assert_eq!(defaults.block_size_bytes, 4 * 1024);
     assert_eq!(defaults.fifo_capacity_blocks, 1536 * 8);
     assert_eq!(defaults.lru_capacity_blocks, 768 * 8);
-    assert_eq!(defaults.pre_write_slots, 768 * 8);
+    assert_eq!(defaults.flush_merge_ttl, Duration::from_secs(3));
+    assert_eq!(defaults.flush_pending_limit_bytes, 64 * 1024 * 1024);
+    assert_eq!(defaults.flush_batch_max_bytes, 4 * 1024 * 1024);
     assert_eq!(defaults.readahead_bytes, 32 * 1024);
     assert_eq!(defaults.large_read_bypass_bytes, 64 * 1024);
     assert_eq!(defaults.large_write_bypass_bytes, 64 * 1024);
@@ -99,30 +112,28 @@ fn zero_length_io_does_not_touch_backend() {
 }
 
 #[test]
-fn activity_snapshot_tracks_pre_write_dirty_data() {
+fn activity_snapshot_tracks_flush_dirty_data() {
     let (cache, _right) = cache_with(8, 64);
     cache.write_locked(2, &[200, 201]).unwrap();
 
     let snapshot = cache.activity_snapshot();
-    assert_eq!(snapshot.pre_write_count, 1);
     assert_eq!(snapshot.dirty_block_count, 1);
     assert!(snapshot.is_busy());
 }
 
 #[test]
-fn debug_snapshot_reports_pre_write_state() {
+fn debug_snapshot_reports_flush_pending_state() {
     let right = MemoryAtIo::from_bytes(8, test_bytes(64));
-    let cache = Cache::new_for_test(test_config(8), right, TestHooks::disabled()).unwrap();
+    let cache = Cache::new_for_test(held_config(8), right, TestHooks::disabled()).unwrap();
 
     cache.write_locked(2, &[200, 201]).unwrap();
 
     let snapshot = cache.debug_snapshot();
     assert!(snapshot.resident.blocks.is_empty());
-    assert_eq!(snapshot.pre_write.len(), 1);
-    assert!(snapshot.flush_ranges.is_empty());
-    let pre_write = &snapshot.pre_write[0];
-    assert_eq!(pre_write.block_index, 0);
-    assert_eq!(pre_write.valid_len, 8);
-    assert!(!pre_write.is_full_block);
-    assert!(!pre_write.has_reservation);
+    assert_eq!(snapshot.flush_ranges.len(), 1);
+    let range = &snapshot.flush_ranges[0];
+    assert_eq!(range.start, 2);
+    assert_eq!(range.len, 2);
+    // 部分写走 Hold：due_at 在 TTL 之后，不会立刻派发。
+    assert!(range.due > range.first_seen);
 }

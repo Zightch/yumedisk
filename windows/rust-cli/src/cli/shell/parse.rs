@@ -8,7 +8,7 @@ use crate::cli::host::CreateLocalDiskSource;
 use crate::cli::host::RemoveTargetSelector;
 use host_media::NetworkCacheDefaults;
 
-const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [flushio=<n>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]";
+const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [flushio=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [flushlimit=<bytes>] [flushbatch=<bytes>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]";
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str = "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]";
 const CREATE_MEMORY_TARGET_USAGE: &str = "mem requires size=<mib> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
@@ -158,7 +158,8 @@ pub(super) fn parse_cache_config_args(
     let mut fifo_seen = false;
     let mut lru_seen = false;
     let mut flushio_seen = false;
-    let mut pre_seen = false;
+    let mut flushlimit_seen = false;
+    let mut flushbatch_seen = false;
     let mut block_seen = false;
     let mut scan_seen = false;
     let mut ttl_seen = false;
@@ -190,12 +191,20 @@ pub(super) fn parse_cache_config_args(
                 next.flush_io_parallelism = parse_nonzero_usize_value(value, "flushio")?;
                 flushio_seen = true;
             }
-            "pre" => {
-                if pre_seen {
-                    return Err("duplicate pre".to_string());
+            "flushlimit" => {
+                if flushlimit_seen {
+                    return Err("duplicate flushlimit".to_string());
                 }
-                next.pre_write_slots = parse_nonzero_usize_value(value, "pre")?;
-                pre_seen = true;
+                next.flush_pending_limit_bytes =
+                    parse_nonzero_usize_value(value, "flushlimit")?;
+                flushlimit_seen = true;
+            }
+            "flushbatch" => {
+                if flushbatch_seen {
+                    return Err("duplicate flushbatch".to_string());
+                }
+                next.flush_batch_max_bytes = parse_nonzero_usize_value(value, "flushbatch")?;
+                flushbatch_seen = true;
             }
             "block" => {
                 if block_seen {
@@ -215,7 +224,7 @@ pub(super) fn parse_cache_config_args(
                 if ttl_seen {
                     return Err("duplicate ttl".to_string());
                 }
-                next.pre_write_ttl = parse_nonzero_duration_millis(value, "ttl")?;
+                next.flush_merge_ttl = parse_nonzero_duration_millis(value, "ttl")?;
                 ttl_seen = true;
             }
             "readahead" => {

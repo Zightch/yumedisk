@@ -16,8 +16,8 @@ pub use perf::{
 pub(crate) use perf::{HeavyIoRecorder, WaitRecorder};
 pub use quiesce::{QuiesceTimeout, wait_for_quiesce, wait_until};
 pub use snapshot::{
-    CacheSnapshot, FlushRangeSnapshot, LoadStateSnapshot, PreWriteLifecycleSnapshot,
-    PreWriteSnapshot, QueueKindSnapshot, ResidentBlockSnapshot, ResidentSnapshot,
+    CacheSnapshot, FlushRangeSnapshot, LoadStateSnapshot, QueueKindSnapshot, ResidentBlockSnapshot,
+    ResidentSnapshot,
 };
 pub use stress::{
     DeterministicRng, ReferenceModel, assert_quiesced_invariants, assert_remote_matches_model,

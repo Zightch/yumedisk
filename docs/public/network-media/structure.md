@@ -62,8 +62,7 @@ BackendRust / host runtime
 - 触达块计算
 - resident
 - dirty
-- pre_write
-- flush（range 排队、合并、远端写）
+- flush（唯一脏数据层：TTL、容量、range 排队、合并、远端写）
 
 ### `AtIo`
 

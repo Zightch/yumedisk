@@ -4,7 +4,7 @@
 
 `cache state` 位于 `cache/src/cache/state/`，是当前 cache 的状态聚合层。
 
-它把 resident、`pre_write`、flush 和 action 类型收在同一个锁内，供 orchestration 做一次性裁决。
+它把 resident、flush 和 action 类型收在同一个锁内，供 orchestration 做一次性裁决。
 
 ## 目录组成
 
@@ -15,13 +15,13 @@
 - `actions.rs`
   - 前台动作和等待原因类型
 
-旧 `temp_catalog.rs`、`waiters.rs` 已随 flush 改造删除。
+旧 `temp_catalog.rs`、`waiters.rs` 已随 flush 改造删除；`pre_write` 已整体删除。
 
 ## 组件职责
 
 当前 state 只负责：
 
-- 聚合 resident、`pre_write`、flush
+- 聚合 resident、flush
 - 暴露 quiescent 判定和 activity 统计
 - 定义 orchestration 需要的动作词汇
 
@@ -43,7 +43,6 @@
 字段本身就是协调入口：
 
 - `resident`
-- `pre_write`
 - `flush`
 - `force_flush_requested`
 - `stop_requested`
@@ -57,7 +56,7 @@
 
 ## 数据链
 
-1. resident、`pre_write`、flush 都挂在 `CacheRuntimeState` 下面。
+1. resident 和 flush 都挂在 `CacheRuntimeState` 下面。
 2. planning 锁内读 state，决定本次动作。
 3. foreground 根据动作：
    - 直接完成
@@ -69,18 +68,17 @@
 
 ## 控制链
 
-1. planning 通过 state 读取 resident / `pre_write` / flush 谓词。
+1. planning 通过 state 读取 resident / flush 谓词。
 2. foreground 通过 state 提交 dirty ranges 或登记等待。
 3. worker 通过 state 完成 remote load、flush install 和 flush ack。
-4. transitions 通过 state 提交 resident 完成态和 `pre_write` 提交完成态。
+4. transitions 通过 state 提交 resident 完成态。
 
 ## 逻辑链
 
 state 当前只聚合“需要锁内一起判定”的组合状态：
 
 - resident 块、dirty ranges、pending patches
-- `pre_write` 条目和 reservation
-- flush pending/inflight
+- flush pending/inflight、pending 字节计数、每个范围的 `due_at`
 - 强制 flush 和停止标记
 
 旧 temp 的 lifecycle、reader、install、slot 预算等状态不再存在。
@@ -91,13 +89,12 @@ state 当前只聚合“需要锁内一起判定”的组合状态：
 
 - `WaitReason::BlockLocal(...)`
   - 同块 remote load 未完成
-  - 同块 `pre_write` reservation 未完成
 - `WaitReason::ResidentAdmission(...)`
   - admission victim 还没 ready
   - admission victim 还有 pending patches
 
-flush inflight 重叠不进入 `WaitReason`：前台提交时直接阻塞在 `state_changed` 上，
-release 后继续提交。
+flush inflight 重叠和 pending 容量超限不进入 `WaitReason`：前台提交时直接阻塞在
+`state_changed` 上，inflight ack 或 scheduler 派发后继续提交。
 
 ## 职责范围
 

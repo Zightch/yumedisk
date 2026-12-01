@@ -36,7 +36,6 @@
   - orchestration
   - cache state
   - resident
-  - pre_write
   - flush
   - execution / heavy_io_gate
   - worker runtime
@@ -119,15 +118,13 @@ flush 可以提交任意范围。
 pub struct CacheActivitySnapshot {
     pub dirty_block_count: usize,
     pub flush_inflight_range_count: usize,
-    pub pre_write_count: usize,
 }
 ```
 
 | 字段 | 说明 |
 | --- | --- |
-| `dirty_block_count` | 按 `block_index` 去重的脏块数；来源是 resident dirty、flush pending/inflight 覆盖块和 `pre_write` 元素 |
+| `dirty_block_count` | 按 `block_index` 去重的脏块数；来源是 resident dirty 和 flush pending/inflight 覆盖块 |
 | `flush_inflight_range_count` | 当前正在写远端的范围数，只用于观测 |
-| `pre_write_count` | 当前 `pre_write` 元素数 |
 
 `is_busy()` 只看 `dirty_block_count > 0`。
 
@@ -141,9 +138,11 @@ pub struct CacheActivitySnapshot {
 | `cache_alive` | 句柄还指着一个活着的 cache |
 | `state_available` | 本次取到了运行时状态 |
 | `dirty_block_count` | 与 `CacheActivitySnapshot` 同义 |
-| `pre_write_count` | 当前 `pre_write` 元素数 |
 | `flush_pending_range_count` / `flush_pending_bytes` | 待发送范围数和字节数 |
 | `flush_inflight_range_count` / `flush_inflight_bytes` | 发送中范围数和字节数 |
+| `flush_pending_limit_bytes` | pending 字节上限，用来判断容量压力 |
+| `flush_due_range_count` | 已到期、等待派发的 pending 范围数 |
+| `flush_oldest_pending_age_micros` | 最老 pending 范围已等待的时长 |
 | `force_flush_requested` / `stop_requested` | 强制 flush 请求位与停止位 |
 | `job_queues_available` | 本次取到了队列深度 |
 | `exec_queue_depth` / `send_queue_depth` | exec / send 队列深度 |
@@ -164,8 +163,9 @@ pub struct CacheConfig {
     pub block_size_bytes: u32,
     pub dirty_scan_interval: Duration,
     pub flush_io_parallelism: usize,
-    pub pre_write_slots: usize,
-    pub pre_write_ttl: Duration,
+    pub flush_merge_ttl: Duration,
+    pub flush_pending_limit_bytes: usize,
+    pub flush_batch_max_bytes: usize,
     pub readahead_bytes: u32,
     pub large_read_bypass_bytes: u32,
     pub large_write_bypass_bytes: u32,
@@ -179,8 +179,9 @@ pub struct CacheConfig {
 | `block_size_bytes` | 逻辑块大小 |
 | `dirty_scan_interval` | 后台扫描间隔，最小按 `100ms` 归一化 |
 | `flush_io_parallelism` | send worker 数 |
-| `pre_write_slots` | `pre_write` 元素上限（按块元素个数） |
-| `pre_write_ttl` | `pre_write` partial 元素到龄门槛，最小按 `100ms` 归一化 |
+| `flush_merge_ttl` | flush 合并窗口，夹在 `[100ms, 60s]` |
+| `flush_pending_limit_bytes` | flush pending 字节上限；超限时提交阻塞并先发最老范围 |
+| `flush_batch_max_bytes` | 单批派发字节软上限；单个超大范围不拆分 |
 | `readahead_bytes` | 连续读预取窗口；`0` 关闭；非 0 时抬到块大小并压到 `64 KiB` |
 | `large_read_bypass_bytes` | large read 旁路阈值；`0` 关闭 |
 | `large_write_bypass_bytes` | large write 旁路阈值；`0` 关闭 |
@@ -217,8 +218,9 @@ pub struct NetworkCacheDefaults {
     pub block_size_bytes: u32,
     pub dirty_scan_interval: Duration,
     pub flush_io_parallelism: usize,
-    pub pre_write_slots: usize,
-    pub pre_write_ttl: Duration,
+    pub flush_merge_ttl: Duration,
+    pub flush_pending_limit_bytes: usize,
+    pub flush_batch_max_bytes: usize,
     pub readahead_bytes: u32,
     pub large_read_bypass_bytes: u32,
     pub large_write_bypass_bytes: u32,
@@ -232,8 +234,9 @@ pub struct NetworkCacheDefaults {
 | `block_size_bytes` | `4 KiB` |
 | `dirty_scan_interval` | `50ms` |
 | `flush_io_parallelism` | `64` |
-| `pre_write_slots` | `6144` |
-| `pre_write_ttl` | `3s` |
+| `flush_merge_ttl` | `3s` |
+| `flush_pending_limit_bytes` | `64 MiB` |
+| `flush_batch_max_bytes` | `4 MiB` |
 | `readahead_bytes` | `32 KiB` |
 | `large_read_bypass_bytes` | `64 KiB` |
 | `large_write_bypass_bytes` | `64 KiB` |
@@ -251,15 +254,15 @@ pub struct NetworkCacheDefaults {
 | `block_size_bytes` | `> 0`，宿主默认 `4096` |
 | `dirty_scan_interval` | 小于 `100ms` 按 `100ms` 归一化 |
 | `flush_io_parallelism` | `> 0` |
-| `pre_write_slots` | `> 0` |
-| `pre_write_ttl` | `>= 100ms` |
+| `flush_merge_ttl` | `[100ms, 60s]` |
+| `flush_pending_limit_bytes` | `> 0` |
+| `flush_batch_max_bytes` | `> 0` |
 | `readahead_bytes` | `0` 或 `>= block_size`，上限 `64 KiB` |
 | `large_*_bypass_bytes` | `0` 关闭；否则按请求长度判断 |
 
 ### 5.2 `flush_io_parallelism`
 
-只约束 send worker 数，也就是同时写远端的范围数；不约束 remote load、pre-write
-物化或 flush install。
+只约束 send worker 数，也就是同时写远端的范围数；不约束 remote load 或 flush 拼块。
 
 ### 5.3 `CacheError` 常见项
 
@@ -285,44 +288,45 @@ pub struct NetworkCacheDefaults {
 1. 上层传入任意字节范围。
 2. cache 计算 touched blocks。
 3. orchestration 先判断 large read / large write 旁路。
-4. 非旁路请求逐块做 resident / pre_write / flush / remote 裁决。
+4. 非旁路请求逐块做 resident / flush / remote 裁决。
 5. foreground 只做 enqueue / wait / flush submit / retry。
-6. exec job 处理 remote load、flush install、pre-write 物化。
+6. exec job 处理 remote load 和 flush 拼块。
 7. send job 只处理 flush range -> `right.write_at`。
 8. 所有 right I/O 经过 `HeavyIoGate`。
-9. transitions 回交 resident 和 `pre_write` 完成态。
+9. transitions 回交 resident 完成态。
 
 ### 6.2 读路径
 
 - resident ready -> 直接 copy。
 - resident loading -> 等待 `RemoteLoadInProgress`。
-- `pre_write` 命中 -> 远端读整块 + overlay + 安装 resident。
-- flush 命中 -> overlay pending/inflight，只对缺口读远端。
-- 都没有 -> 插入 loading placeholder，读远端块。
+- flush 命中 -> 锁内 overlay pending/inflight，缺口合并成一次远端读；
+  返回块视图但不安装 resident。
+- 都没有 -> 插入 loading placeholder，读远端块；读取失败会撤销占位块。
 - 连续单块读触发 readahead；窗口上限 `64 KiB`。
 
 ### 6.3 写路径
 
 - resident ready -> patch + `dirty_ranges`。
-- `pre_write` 命中 -> 合并覆盖。
-- `pre_write` 满整块 / TTL 到期 / 容量压力 -> 提交 covered ranges 给 flush。
-- flush 覆盖该块且需要安装 resident -> `LoadFlushForInstall`。
-- 其余 miss -> 读远端整块并安装。
+- resident miss -> 不读远端、不做 RMW，把本次写的实际字节范围直接提交 flush：
+  - 覆盖整块 -> `Immediate`
+  - 局部写 -> `Hold { flush_merge_ttl }`
+- flush 覆盖该块时不再拼块安装 resident，新写的字节只是并进 pending。
 
 ### 6.4 flush
 
 - 远端写只有一个出口：send worker。
 - pending 与 inflight 内部互不重叠，两者之间也不重叠。
-- 与 inflight 重叠的提交等待 ack。
-- pending 合并采用后写覆盖先写。
-- ack 只清除本批范围；失败范围退回 pending 重试。
+- 与 inflight 重叠的提交等待 ack；pending 字节超限时等待容量释放。
+- pending 合并采用后写覆盖先写，`due_at` 取最早，后写不延长。
+- scheduler 按 `due_at` 最老优先派发，单批受 `flush_batch_max_bytes` 软约束。
+- ack 立即删除范围并释放容量；失败范围退回 pending 重试。
 
 ## 7. 常见踩坑
 
 - `write_locked()` 成功只表示本地 cache 已接受，不表示远端已确认。
-- `flush_and_wait()` 才会把 resident dirty、`pre_write`、flush pending 全部推进；
-  `Drop` 不保证刷空。
-- large write 旁路只在请求范围完全不覆盖 resident/pre-write 时生效；命中块缓存时
+- `flush_and_wait()` / `wait_for_quiesce()` 才会忽略合并窗口，把 resident dirty 和 flush pending
+  全部推进；`Drop` 不保证刷空。
+- large write 旁路只在请求范围完全不覆盖 resident 时生效；命中块缓存时
   仍然走普通写路径。
 - large read 旁路只在左侧没有脏数据时生效；否则整笔回 cache 路径。
 - readahead 只在连续单块读时触发；随机读和 stride 读不会预取。
@@ -336,12 +340,12 @@ pub struct NetworkCacheDefaults {
 - `MemoryAtIo` / `FileBackedAtIo`：带结构化 I/O 日志的右侧介质
 - `IoFailureController`：按操作、块号、第 N 次调用注入失败
 - `TestHooks` + `ManualGateController`：在 right 读写前后挂起
-- `CacheSnapshot` / `debug_snapshot()`：resident、pre_write、flush ranges
+- `CacheSnapshot` / `debug_snapshot()`：resident、flush ranges
 - `PerfScope` / `PerfReport`：right I/O、heavy I/O、等待统计
 - `assert_snapshot_invariants(...)`：检查范围不重叠等结构不变量
 
 ## 9. 一句话结论
 
-`cache` 用 4 KiB resident 块承接字节语义，用 `pre_write` 合并冷写，
-用 range 级 flush 作为唯一远端写出口；large I/O 直通、连续读预取，
+`cache` 用 4 KiB resident 块承接字节语义，用 range 级 flush 作为唯一脏数据层
+和远端写出口；large I/O 直通、连续读预取，
 所有 right I/O 统一走 `HeavyIoGate`。

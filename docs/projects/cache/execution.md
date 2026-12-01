@@ -23,7 +23,7 @@ execution 是当前 cache 的同步重 I/O 执行层，由两处代码构成：
 
 它不负责：
 
-- resident / `pre_write` / flush 裁决
+- resident / flush 裁决
 - worker 调度
 - completion 提交
 
@@ -69,7 +69,7 @@ execution 只负责“执行一次 I/O”，不解释 I/O 结果对应什么业�
 - worker job 也允许调用 execution。
 - execution 不决定该读 / 该写。
 - execution 不登记 waiter。
-- execution 不改 resident / pre_write / flush。
+- execution 不改 resident / flush。
 
 ## 逻辑链
 

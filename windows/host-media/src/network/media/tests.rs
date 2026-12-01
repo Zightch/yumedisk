@@ -129,8 +129,9 @@ fn default_cache_config_scales_4k_blocks_and_flush_defaults() {
     assert_eq!(config.lru_capacity_blocks, 768 * 8);
     assert_eq!(config.block_size_bytes, 4 * 1024);
     assert_eq!(config.flush_io_parallelism, 64);
-    assert_eq!(config.pre_write_slots, 768 * 8);
-    assert_eq!(config.pre_write_ttl, Duration::from_secs(3));
+    assert_eq!(config.flush_merge_ttl, Duration::from_secs(3));
+    assert_eq!(config.flush_pending_limit_bytes, 64 * 1024 * 1024);
+    assert_eq!(config.flush_batch_max_bytes, 4 * 1024 * 1024);
     assert_eq!(config.readahead_bytes, 32 * 1024);
     assert_eq!(config.large_read_bypass_bytes, 64 * 1024);
     assert_eq!(config.large_write_bypass_bytes, 64 * 1024);
@@ -425,8 +426,9 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
             block_size_bytes: 32,
             dirty_scan_interval: CACHE_QUIESCE_TIMEOUT + Duration::from_secs(1),
             flush_io_parallelism: 1,
-            pre_write_slots: 1,
-            pre_write_ttl: Duration::from_secs(3),
+            flush_merge_ttl: Duration::from_secs(3),
+            flush_pending_limit_bytes: 64 * 1024,
+            flush_batch_max_bytes: 16 * 1024,
             readahead_bytes: 0,
             large_read_bypass_bytes: 0,
             large_write_bypass_bytes: 0,
@@ -688,8 +690,9 @@ fn network_media_keeps_cache_defaults_per_instance() {
         block_size_bytes: 4096,
         dirty_scan_interval: Duration::from_millis(1500),
         flush_io_parallelism: 5,
-        pre_write_slots: 24,
-        pre_write_ttl: Duration::from_secs(4),
+        flush_merge_ttl: Duration::from_secs(4),
+        flush_pending_limit_bytes: 24 * 1024 * 1024,
+        flush_batch_max_bytes: 1024 * 1024,
         readahead_bytes: 16 * 1024,
         large_read_bypass_bytes: 32 * 1024,
         large_write_bypass_bytes: 48 * 1024,
@@ -700,8 +703,9 @@ fn network_media_keeps_cache_defaults_per_instance() {
         block_size_bytes: 8192,
         dirty_scan_interval: Duration::from_secs(7),
         flush_io_parallelism: 2,
-        pre_write_slots: 11,
-        pre_write_ttl: Duration::from_secs(9),
+        flush_merge_ttl: Duration::from_secs(9),
+        flush_pending_limit_bytes: 11 * 1024 * 1024,
+        flush_batch_max_bytes: 512 * 1024,
         readahead_bytes: 0,
         large_read_bypass_bytes: 0,
         large_write_bypass_bytes: 0,

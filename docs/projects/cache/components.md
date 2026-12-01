@@ -19,7 +19,6 @@ BackendRust
              ├─ orchestration
              ├─ cache state
              ├─ resident
-             ├─ pre_write
              ├─ flush
              ├─ execution / heavy_io_gate
              └─ worker runtime
@@ -33,9 +32,8 @@ BackendRust
 | --- | --- | --- |
 | [touched.md](./touched.md) | `cache/src/touched/mod.rs` | 把任意字节请求映射成按块对齐的 touched block 列表 |
 | [resident.md](./resident.md) | `cache/src/resident/` | 承载 `2Q`、resident block、dirty ranges、pending patches |
-| [pre_write.md](./pre_write.md) | `cache/src/pre_write/` | 承接 `resident miss + flush miss` 的冷写块 |
-| [flush.md](./flush.md) | `cache/src/flush/` | 承接 flush pending/inflight 范围、重叠阻塞、合并和远端写 |
-| [state.md](./state.md) | `cache/src/cache/state/` | 聚合 resident、pre_write、flush 和 action 类型 |
+| [flush.md](./flush.md) | `cache/src/flush/` | 唯一脏数据层：TTL、字节容量、范围合并、pending/inflight 和远端写 |
+| [state.md](./state.md) | `cache/src/cache/state/` | 聚合 resident、flush 和 action 类型 |
 | [orchestration.md](./orchestration.md) | `cache/src/cache/orchestration/planning.rs` `foreground.rs` `transitions.rs` | 负责前台裁决、排队、等待、重判和 completion 提交 |
 | [execution.md](./execution.md) | `cache/src/cache/execution.rs` `cache/src/cache/heavy_io_gate.rs` | 承接 right 同步 I/O 执行和预算门控 |
 | [worker.md](./worker.md) | `cache/src/cache/orchestration/jobs.rs` `cache/src/cache/orchestration/worker/` | 承接后台调度、exec/send 队列和 worker 角色分工 |
@@ -48,7 +46,7 @@ BackendRust
 2. [usage-model.md](./usage-model.md)
 3. [touched.md](./touched.md)
 4. [orchestration.md](./orchestration.md) 和 [state.md](./state.md)
-5. [resident.md](./resident.md)、[pre_write.md](./pre_write.md)、[flush.md](./flush.md)
+5. [resident.md](./resident.md)、[flush.md](./flush.md)
 6. [execution.md](./execution.md) 和 [worker.md](./worker.md)
 7. [runtime-constraints.md](./runtime-constraints.md)
 8. [perf.md](./perf.md)
@@ -61,8 +59,7 @@ BackendRust
 
 - touched 只讲块映射，不讲热点、dirty、flush
 - resident 只讲 `2Q`、load、dirty、pending patch 和 admission
-- `pre_write` 只讲冷写聚合、物化、提交 flush 和自身阻塞
-- flush 只讲 pending / inflight 范围、阻塞、合并和 send 语义
+- flush 只讲 TTL、容量、合并、pending/inflight、ack 失效和 send 语义
 - state 只讲状态聚合和协调谓词
 - orchestration 只讲裁决、排队、等待、重判和 transition 提交
 - execution 只讲同步重 I/O 的统一执行入口

@@ -42,21 +42,22 @@ BackendRust
       -> touched
       -> orchestration（含 large read / large write 旁路判断）
       -> cache state
-      -> resident / pre_write / flush
+      -> resident / flush
       -> execution / heavy_io_gate
       -> worker runtime
    -> DiskSession / AtIo
 ```
 
-## 本轮七处变化
+## 本轮变化
 
-1. 块大小 `4 KiB`，FIFO/LRU/pre-write 容量按块数 ×8。
+1. 块大小 `4 KiB`，FIFO/LRU 容量按块数 ×8。
 2. 连续读触发 32 KiB readahead（上限 64 KiB）。
 3. large read 旁路：`length >= large_read_bypass_bytes` 且左侧无脏数据时直读远端。
-4. large write 旁路：`length >= large_write_bypass_bytes` 且不覆盖 resident/pre-write 时直接提交 flush。
-5. `temp` 层替换为 `flush` 层：dirty range 排队、inflight 重叠阻塞、推送前合并范围。
+4. large write 旁路：`length >= large_write_bypass_bytes` 且不覆盖 resident 时直接提交 flush。
+5. `temp` + `pre_write` 合并为 `flush`：唯一脏数据层，按 dirty range 排队、
+   跨请求合并、inflight 重叠阻塞。
 6. `flush` 只用内存，删除文件/内存介质选择和文件临时目录。
-7. `pre_write` TTL 到期直接把 dirty ranges 提交 flush，不再整块拉取覆盖。
+7. `flush` 自带 TTL、字节容量和最老优先派发；`pre_write` 已删除。
 
 large I/O 阈值：
 
@@ -74,9 +75,9 @@ large_write_bypass_bytes = 64 * 1024
 - `cache` 第一层先做触达块计算，把字节请求映射成当前配置块大小下的逻辑块列表。
 - `cache/orchestration` 负责 planning、前台重判、job 排队和 completion 状态迁移提交。
 - `cache/execution` 是唯一同步重 I/O 执行入口；所有远端 I/O 经过 `HeavyIoGate`。
-- `cache/state` 负责组合 resident、pre_write、flush 和 action 类型。
+- `cache/state` 负责组合 resident、flush 和 action 类型。
 - resident 只负责 `2Q`、dirty、pending patch、loading/ready 等本层状态。
-- `pre_write` 只承接 `resident miss + flush miss` 的冷写块，负责局部写覆盖合并。
+- `flush` 承接所有尚未写远端的字节：TTL 合并、字节容量、范围派发、ack 失效。
 - `flush` 是唯一远端写出口：pending 范围排队、inflight 范围发送、重叠提交阻塞、写前合并。
 - `cache` 右侧面对 `DiskSession`，可以提交任意 offset/length 的 `read_at/write_at`；
   `DiskSession` 内部吸收共享数据面单次 `64KiB` 限制。
@@ -87,7 +88,6 @@ large_write_bypass_bytes = 64 * 1024
 - [使用模型](./usage-model.md)
 - [触达层](./touched.md)
 - [resident](./resident.md)
-- [pre_write](./pre_write.md)
 - [flush](./flush.md)
 - [cache state](./state.md)
 - [orchestration](./orchestration.md)
@@ -101,15 +101,16 @@ large_write_bypass_bytes = 64 * 1024
 - 只缓存 `rw`；`ro` 继续直通
 - 块大小由 `CacheConfig.block_size_bytes` 配置，宿主默认 `4 KiB`
 - resident 使用 `2Q = FIFO + LRU`
-- `resident miss + flush miss` 的写不会立刻 remote read，而是先进入 `pre_write`
-- `pre_write` 满整块或 TTL 到期后，把 covered ranges 直接提交 flush
+- `resident miss` 的写不会立刻 remote read，而是把实际写的字节范围直接提交 `flush`
+- 局部写走 `Hold { flush_merge_ttl }` 合并窗口；整块写和 large write 旁路走 `Immediate`
+- `flush` pending 超过 `flush_pending_limit_bytes` 时提交阻塞，scheduler 先发最老范围
 - `flush` pending 保存在内存；远端写只由 send worker 发起
 - 与 inflight 重叠的提交必须等待；pending 内后写覆盖先写
 - 推送到远端前合并连续/重叠范围；单次写不超过传输层 `64 KiB`
-- 读优先 resident、pre_write、flush pending/inflight，最后才读远端
+- 读优先 resident、flush pending/inflight，最后才读远端
 - large read 与左侧脏数据重叠时回普通 cache 路径，避免读到远端旧值
-- large write 与 resident/pre-write 重叠时回普通 cache 路径，避免留下旧 clean 页
+- large write 与 resident 重叠时回普通 cache 路径，避免留下旧 clean 页
 - 单块同一时刻只有一个远端写请求；所有写序由 flush 层保证
-- `flush_and_wait()` 会强制提交 resident dirty、pre_write 和 flush pending；
+- `flush_and_wait()` / `wait_for_quiesce()` 会忽略合并窗口，强制提交 resident dirty 和 flush pending；
   `Drop` 当前不保证全部脏数据刷空
 - 后续性能回归见 [性能指标](./perf.md)

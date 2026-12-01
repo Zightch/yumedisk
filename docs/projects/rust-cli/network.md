@@ -80,7 +80,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 当前 `rust-cli shell` 的相关命令面固定为：
 
 - `auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]`
-- `cc [fifo=<n>] [lru=<n>] [flushio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]`
+- `cc [fifo=<n>] [lru=<n>] [flushio=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [flushlimit=<bytes>] [flushbatch=<bytes>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]`
 - `nc [compress=<true|false>]`
 - `debug capture start [path=<file>]`
 - `debug capture stop`
@@ -89,7 +89,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 `debug capture` 只在当前 `rust-cli` 进程内生效：
 
 - `TracingMedia` 只包网络盘，记录 `Media::read_locked` / `write_locked` 收到的
-  系统读写请求；cache 内部的 `LoadRemote`、`pre_write` 物化和 flush 范围提交不在这里
+  系统读写请求；cache 内部的 `LoadRemote`、flush 拼块和 flush 范围提交不在这里
   记录，需要用服务端 pcap 对比。
 - `start` 不写 `path=` 时，默认写到系统临时目录的
   `yumedisk-diskcap-<unix-ns>.ydcap`。
@@ -120,8 +120,9 @@ NetworkRuntime::open_session(NetworkSessionRequest)
   - `fifo=12288`
   - `lru=6144`
   - `flushio=64`
-  - `pre=6144`
   - `ttl=3000`
+  - `flushlimit=67108864`
+  - `flushbatch=4194304`
   - `block=4096`
   - `readahead=32768`
   - `bigread=65536`

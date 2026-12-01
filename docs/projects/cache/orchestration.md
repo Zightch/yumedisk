@@ -16,7 +16,7 @@
 ## 目录组成
 
 - `planning.rs`
-  - 锁内动作选择、resident admission、`pre_write` 提交准备
+  - 锁内动作选择、resident admission、flush 提交策略
 - `foreground.rs`
   - 前台循环、flush 提交、等待、reply 接收和重判
 - `transitions.rs`
@@ -35,7 +35,6 @@ large_read_bypass_bytes > 0
 and length >= 阈值
 and 请求范围不与下列任意一项重叠：
   - resident 脏块 / loading / pending patch
-  - pre_write 条目
   - flush pending / inflight
     -> 直接 right.read_at，不查 resident、不插入、不触发 readahead
 ```
@@ -45,8 +44,8 @@ and 请求范围不与下列任意一项重叠：
 ```text
 large_write_bypass_bytes > 0
 and length >= 阈值
-and 请求范围不覆盖 resident / pre_write
-    -> flush.submit(offset, data)，不产生 resident / pre_write 状态
+and 请求范围不覆盖 resident
+    -> flush.submit(offset, data, Immediate)，不产生 resident 状态
 ```
 
 两条旁路都不做“部分 direct、部分 cache”的混合拼接：
@@ -72,18 +71,13 @@ readahead 只用于 `length <= block_size`、从块起点开始、且 `offset ==
 - `Copied`
 - `LoadRemote { read_len }`
 - `LoadFlush`
-- `MaterializePreWrite`
 - `FlushDirtyVictim`
 - `Wait`
 
 写动作：
 
 - `Patched`
-- `LoadRemote`
-- `LoadFlushForInstall`
-- `PreWritePatched`
-- `SubmitPreWrite { retry_after }`
-- `FlushDirtyVictim`
+- `SubmitFlush { block_base, range, policy }`
 - `Wait`
 
 等待原因：
@@ -95,28 +89,30 @@ readahead 只用于 `length <= block_size`、从块起点开始、且 `offset ==
 
 1. `read_locked()` 先做 large read 旁路判断。
 2. `touched_blocks()` 逐块处理。
-3. 每个块按 `resident -> pre_write -> flush -> remote` 顺序裁决。
+3. 每个块按 `resident -> flush -> remote` 顺序裁决。
 4. resident ready 直接 copy；loading 等待。
-5. `pre_write` 命中走物化：远端读整块、overlay covered ranges、安装 resident。
-6. flush 覆盖该块时走 `LoadFlush`：overlay pending/inflight，只对缺口读远端。
-7. 都没有才插入 loading placeholder 并读远端。
+5. flush 覆盖该块时走 `LoadFlush`：锁内 overlay pending/inflight，缺口合并成一次远端读；
+   返回块视图但不安装 resident、不记录 hit。
+6. 都没有才插入 loading placeholder 并读远端；远端读失败会撤销占位块，后续读可以重试。
 
 ## 写路径
 
 1. `write_locked()` 先做 large write 旁路判断。
 2. resident ready 直接 patch 并记录 dirty range。
-3. resident miss：
-   - 命中 `pre_write` 则合并覆盖
-   - 满整块或容量回收时把 covered ranges 提交 flush，释放条目
-   - 不命中 `pre_write` 时新建条目
-4. flush 覆盖该块时走 `LoadFlushForInstall`：拼出最新块、安装 resident，再应用 patch。
-5. 其余情况读远端整块并安装。
+3. resident miss：不读远端、不做 RMW，把本次写的实际字节范围直接提交 flush；
+   与同块已有的 pending 范围合并。
+   - 覆盖整块 -> `Immediate`
+   - 局部写 -> `Hold { flush_merge_ttl }`
+4. flush 覆盖该块时不再拼块安装 resident：新写的字节只是并进 pending，
+   读时由 flush 统一补缺口。
+5. 写调用返回即表示“本地已接受”，远端写入是异步的。
 
 ## flush 提交
 
 - resident dirty victim 被选中时，先把它所有 dirty ranges 提交 flush，再清 dirty、再淘汰。
-- `pre_write` 满整块、TTL 到期或容量压力时，提交 covered ranges 后删除条目。
 - 提交前检查 inflight 重叠；重叠时释放 state 锁等待 `state_changed`，ack 后继续。
+- 再检查 pending 字节容量；超过 `flush_pending_limit_bytes` 时唤醒 scheduler
+  派发最老范围，并等待容量释放。
 - 提交成功后通知 scheduler；写调用本身只保证“本地已接受”。
 
 ## 数据链
@@ -133,7 +129,7 @@ readahead 只用于 `length <= block_size`、从块起点开始、且 `offset ==
 3. 命中快路径立即返回。
 4. 等待原因挂到 `block_local_changed` / `resident_admission_changed`。
 5. 需要重 I/O 时 enqueue job 并等待 reply。
-6. flush 提交可能阻塞在 `state_changed` 上等待 inflight ack。
+6. flush 提交可能阻塞在 `state_changed` 上等待 inflight ack 或 pending 容量释放。
 7. reply / ack 返回后重新锁内重判。
 
 ## 阻塞链
@@ -141,7 +137,6 @@ readahead 只用于 `length <= block_size`、从块起点开始、且 `offset ==
 块级：
 
 - `RemoteLoadInProgress`
-- `PreWriteReservationInProgress`
 
 resident admission：
 
@@ -151,11 +146,11 @@ resident admission：
 flush：
 
 - 与 inflight 重叠的提交直接等待 ack，不产生新的 `WaitReason`
+- pending 字节超过上限时同样直接等待容量，不产生新的 `WaitReason`
 
 当前前台阻塞规则：
 
 - resident hit 不因为无关 miss 被全局拖住
-- `pre_write` 命中已有元素的 merge 写不受 `pre_write_slots` 满额影响
 - large I/O 旁路不改变 cache 容量，也不触发淘汰
 
 ## 职责范围

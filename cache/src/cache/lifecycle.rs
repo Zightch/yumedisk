@@ -17,6 +17,12 @@ impl<R: AtIo + 'static> Cache<R> {
                 return Ok(());
             }
 
+            // 静默语义是“写到远端”，不是“等 TTL 到期”，所以这里也忽略合并窗口。
+            state.force_flush_requested = true;
+            self.notify_runtime_waiters();
+            self.producer_changed.notify_one();
+            self.jobs.notify_all();
+
             let now = Instant::now();
             if now >= deadline {
                 return Err(CacheError::TimedOut {

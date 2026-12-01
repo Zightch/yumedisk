@@ -43,14 +43,16 @@ fn write_hit_patches_resident_block() {
 }
 
 #[test]
-fn write_miss_enters_pre_write_without_remote_read() {
+fn write_miss_enters_flush_without_remote_read() {
     let (cache, right) = cache_with(8, 64);
 
     cache.write_locked(2, &[200, 201]).unwrap();
 
     assert!(right.take_log().is_empty());
     let snapshot = cache.debug_snapshot();
-    assert_eq!(snapshot.pre_write.len(), 1);
+    assert_eq!(snapshot.flush_ranges.len(), 1);
+    assert_eq!(snapshot.flush_ranges[0].start, 2);
+    assert_eq!(snapshot.flush_ranges[0].len, 2);
     assert!(snapshot.resident.blocks.is_empty());
 }
 
@@ -72,7 +74,7 @@ fn full_block_write_is_submitted_to_flush_without_read() {
 fn cold_partial_write_flushes_only_the_written_bytes() {
     let mut config = test_config(8);
     config.dirty_scan_interval = Duration::from_millis(100);
-    config.pre_write_ttl = Duration::from_millis(100);
+    config.flush_merge_ttl = Duration::from_millis(100);
     let right = MemoryAtIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
@@ -82,11 +84,11 @@ fn cold_partial_write_flushes_only_the_written_bytes() {
         write_calls(&right.log_snapshot()).contains(&(2, 3))
     });
     assert!(read_calls(&right.log_snapshot()).is_empty());
-    assert_eq!(cache.activity_snapshot().pre_write_count, 0);
+    assert_eq!(cache.activity_snapshot().dirty_block_count, 0);
 }
 
 #[test]
-fn read_after_partial_write_materializes_the_block() {
+fn read_after_partial_write_reads_the_block_through_flush() {
     let (cache, right) = cache_with(8, 64);
     cache.write_locked(2, &[200, 201, 202]).unwrap();
     let mut buffer = [0u8; 8];
@@ -94,25 +96,73 @@ fn read_after_partial_write_materializes_the_block() {
     cache.read_locked(0, &mut buffer).unwrap();
 
     assert_eq!(&buffer, &[0, 1, 200, 201, 202, 5, 6, 7]);
+    // 块内两端缺口合并成一次远端读，而不是逐段往返。
     assert_eq!(read_calls(&right.take_log()), vec![(0, 8)]);
+    // flush 命中只返回块视图，不安装 resident。
+    assert!(cache.debug_snapshot().resident.blocks.is_empty());
 }
 
 #[test]
-fn pre_write_capacity_pressure_drains_the_oldest_entry() {
+fn flush_capacity_pressure_blocks_the_submit_until_pending_is_dispatched() {
+    let gate = Arc::new(ManualGateController::new());
+    open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
     let mut config = test_config(8);
-    config.pre_write_slots = 1;
+    config.large_write_bypass_bytes = 8;
+    config.flush_pending_limit_bytes = 1;
     let right = MemoryAtIo::from_bytes(8, test_bytes(64));
-    let cache = Cache::new(config, right.clone()).unwrap();
+    let cache = Arc::new(
+        Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
+    );
 
-    cache.write_locked(0, &[10, 11]).unwrap();
-    cache.write_locked(8, &[20, 21]).unwrap();
+    // 第一笔进入 inflight 并被阻塞，scheduler 无法再派发 pending。
+    cache.write_locked(0, &[1u8; 8]).unwrap();
+    assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(1)));
 
-    wait_until(Duration::from_secs(1), || {
-        write_calls(&right.log_snapshot()).contains(&(0, 2))
+    // 不重叠的提交已经超过 pending 字节上限。
+    cache.write_locked(32, &[3u8; 8]).unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let worker_cache = Arc::clone(&cache);
+    let worker_done = Arc::clone(&done);
+    let worker = thread::spawn(move || {
+        worker_cache.write_locked(40, &[4u8; 8]).unwrap();
+        worker_done.store(true, Ordering::Release);
     });
-    let snapshot = cache.debug_snapshot();
-    assert_eq!(snapshot.pre_write.len(), 1);
-    assert_eq!(snapshot.pre_write[0].block_index, 1);
+
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        !done.load(Ordering::Acquire),
+        "submit must block while pending is over the byte limit"
+    );
+
+    gate.open(HookPoint::BeforeRightWrite);
+    gate.release_all_current(HookPoint::BeforeRightWrite);
+    worker.join().unwrap();
+    cache.flush_and_wait(Duration::from_secs(1)).unwrap();
+
+    assert_eq!(right.storage_slice(0, 8), vec![1u8; 8]);
+    assert_eq!(right.storage_slice(32, 8), vec![3u8; 8]);
+    assert_eq!(right.storage_slice(40, 8), vec![4u8; 8]);
+}
+
+#[test]
+fn failed_remote_read_releases_the_placeholder() {
+    let failures = IoFailureController::new();
+    failures.fail_once(IoOperation::Read, Some(0), CacheError::NotImplemented);
+    let right = MemoryAtIo::with_failures(
+        8,
+        test_bytes(64),
+        crate::test_support::IoTimings::default(),
+        failures,
+    );
+    let cache = Cache::new(test_config(8), right.clone()).unwrap();
+    let mut buffer = [0u8; 4];
+
+    assert!(cache.read_locked(0, &mut buffer).is_err());
+
+    // 失败必须撤销 LoadingRemote 占位，否则后续读会一直等待。
+    cache.read_locked(0, &mut buffer).unwrap();
+    assert_eq!(&buffer, &[0, 1, 2, 3]);
 }
 
 #[test]
@@ -131,7 +181,7 @@ fn large_read_bypass_goes_direct_without_touching_resident() {
 }
 
 #[test]
-fn large_read_bypass_falls_back_when_pre_write_covers_the_range() {
+fn large_read_bypass_falls_back_when_flush_covers_the_range() {
     let mut config = test_config(8);
     config.large_read_bypass_bytes = 16;
     let right = MemoryAtIo::from_bytes(8, test_bytes(64));
@@ -142,19 +192,20 @@ fn large_read_bypass_falls_back_when_pre_write_covers_the_range() {
     cache.read_locked(0, &mut buffer).unwrap();
 
     assert_eq!(&buffer[..8], &[0, 1, 200, 201, 4, 5, 6, 7]);
-    assert!(read_calls(&right.log_snapshot()).contains(&(0, 8)));
+    // 覆盖块走 flush 补块，第二块按普通 miss 读远端。
+    assert_eq!(read_calls(&right.take_log()), vec![(0, 8), (8, 8)]);
+    let snapshot = cache.debug_snapshot();
     assert!(
-        cache
-            .debug_snapshot()
+        snapshot
             .resident
             .blocks
             .iter()
-            .any(|block| block.block_index == 0)
+            .all(|block| block.block_index != 0)
     );
 }
 
 #[test]
-fn large_write_bypass_submits_to_flush_without_pre_write() {
+fn large_write_bypass_submits_to_flush_directly() {
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 8;
     let right = MemoryAtIo::from_bytes(8, test_bytes(64));
@@ -163,7 +214,6 @@ fn large_write_bypass_submits_to_flush_without_pre_write() {
     cache.write_locked(0, &[7u8; 8]).unwrap();
 
     let snapshot = cache.debug_snapshot();
-    assert!(snapshot.pre_write.is_empty());
     assert!(snapshot.resident.blocks.is_empty());
     assert!(!snapshot.flush_ranges.is_empty());
 
@@ -183,7 +233,6 @@ fn large_write_bypass_falls_back_when_resident_covers_the_range() {
     cache.write_locked(0, &[7u8; 8]).unwrap();
 
     let snapshot = cache.debug_snapshot();
-    assert!(snapshot.pre_write.is_empty());
     assert_eq!(snapshot.resident.blocks.len(), 1);
     assert_eq!(snapshot.resident.blocks[0].dirty_ranges, vec![0..8]);
 }
@@ -256,30 +305,19 @@ fn read_after_flush_ack_reads_remote() {
 }
 
 #[test]
-fn write_to_flush_covered_block_installs_latest_block_before_patch() {
-    let gate = Arc::new(ManualGateController::new());
-    open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
+fn writes_to_the_same_cold_block_merge_and_keep_the_latest_bytes() {
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 8;
     let right = MemoryAtIo::from_bytes(8, test_bytes(64));
-    let cache =
-        Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap();
+    let cache = Cache::new(config, right.clone()).unwrap();
 
     cache.write_locked(0, &[9u8; 8]).unwrap();
-    assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(1)));
-
     cache.write_locked(2, &[7u8, 7]).unwrap();
-    let mut buffer = [0u8; 8];
-    cache.read_locked(0, &mut buffer).unwrap();
 
-    assert_eq!(&buffer, &[9, 9, 7, 7, 9, 9, 9, 9]);
-    assert!(read_calls(&right.log_snapshot()).is_empty());
-
-    gate.open(HookPoint::BeforeRightWrite);
-    gate.release_all_current(HookPoint::BeforeRightWrite);
     cache.flush_and_wait(Duration::from_secs(1)).unwrap();
 
     assert_eq!(right.storage_slice(0, 8), vec![9, 9, 7, 7, 9, 9, 9, 9]);
+    assert!(read_calls(&right.take_log()).is_empty());
 }
 
 #[test]

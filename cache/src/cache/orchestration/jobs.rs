@@ -6,9 +6,7 @@ use std::time::Instant;
 
 use crate::CacheError;
 use crate::flush::FlushRange;
-use crate::pre_write::{PreWriteReservation, PreWriteSnapshot};
 
-pub(crate) type UnitJobReply = SyncSender<Result<(), CacheError>>;
 pub(crate) type BlockJobReply = SyncSender<Result<Vec<u8>, CacheError>>;
 
 #[derive(Debug)]
@@ -21,16 +19,6 @@ pub(crate) enum WorkerJob {
     },
     LoadFlushForForegroundRead {
         block_index: u64,
-        reply: BlockJobReply,
-    },
-    LoadFlushToResident {
-        block_index: u64,
-        reply: UnitJobReply,
-    },
-    MaterializePreWriteForForegroundRead {
-        reservation: PreWriteReservation,
-        snapshot: PreWriteSnapshot,
-        block_base: u64,
         reply: BlockJobReply,
     },
     FlushRange {

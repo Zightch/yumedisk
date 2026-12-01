@@ -1,5 +1,5 @@
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::super::{JobRuntime, WorkerJob};
 use crate::AtIo;
@@ -7,7 +7,7 @@ use crate::CacheConfig;
 use crate::CacheError;
 use crate::cache::Cache;
 use crate::cache::state::CacheRuntimeState;
-use crate::pre_write::PreWriteFlushCause;
+use crate::flush::FlushPolicy;
 use crate::touched::TouchedLayout;
 
 impl<R: AtIo + 'static> Cache<R> {
@@ -34,11 +34,19 @@ impl<R: AtIo + 'static> Cache<R> {
                 if state_guard.flush.inflight_range_count() == 0
                     && state_guard.flush.pending_range_count() > 0
                 {
-                    let batch = state_guard.flush.take_batch();
-                    for range in batch {
-                        jobs.push_send(WorkerJob::FlushRange { range });
+                    let force = state_guard.force_flush_requested;
+                    let batch = state_guard.flush.take_batch(
+                        Instant::now(),
+                        force,
+                        config.flush_pending_limit_bytes,
+                        config.flush_batch_max_bytes,
+                    );
+                    if !batch.is_empty() {
+                        for range in batch {
+                            jobs.push_send(WorkerJob::FlushRange { range });
+                        }
+                        break;
                     }
-                    break;
                 }
 
                 let mut produced = 0usize;
@@ -67,9 +75,16 @@ impl<R: AtIo + 'static> Cache<R> {
                     continue;
                 }
 
-                let wait_result = producer_changed
-                    .wait_timeout(state_guard, wait_duration)
-                    .unwrap();
+                // 有 inflight 时不需要按 TTL 唤醒：ack 会 notify 本线程。
+                let wait = if state_guard.flush.inflight_range_count() == 0 {
+                    match state_guard.flush.next_due_in(Instant::now()) {
+                        Some(due) => wait_duration.min(due),
+                        None => wait_duration,
+                    }
+                } else {
+                    wait_duration
+                };
+                let wait_result = producer_changed.wait_timeout(state_guard, wait).unwrap();
                 state_guard = wait_result.0;
                 if wait_result.1.timed_out() {
                     scan_due = true;
@@ -85,61 +100,30 @@ impl<R: AtIo + 'static> Cache<R> {
     }
 
     fn nothing_left_to_flush(state: &CacheRuntimeState) -> bool {
-        state.flush.is_idle()
-            && state.pre_write.is_quiescent()
-            && !state.resident.has_dirty_blocks()
+        state.flush.is_idle() && !state.resident.has_dirty_blocks()
     }
 
+    /// 把 resident 的脏块刷进 flush pending。
+    ///
+    /// flush 自己负责 TTL、容量和派发，这里只做 resident → flush 的搬运。
     fn run_producer_scan(
         config: &CacheConfig,
         layout: &TouchedLayout,
         state: &mut CacheRuntimeState,
     ) -> Result<usize, CacheError> {
-        let mut produced = 0usize;
-        let now = Instant::now();
-        let ttl = if state.force_flush_requested {
-            Duration::ZERO
-        } else {
-            config.pre_write_ttl
+        let policy = FlushPolicy::Hold {
+            ttl: config.flush_merge_ttl,
         };
-        let candidates = state.pre_write.select_expired_candidates(now, ttl);
-        for block_index in candidates {
-            if state
-                .pre_write
-                .lookup(block_index)
-                .is_none_or(|lookup| lookup.has_reservation)
-            {
-                continue;
-            }
-            let Some((reservation, snapshot)) = state
-                .pre_write
-                .reserve_flush_submit(block_index, PreWriteFlushCause::WorkerExpired)?
-            else {
-                continue;
-            };
-            let block_base = layout.block_base(block_index)?;
-            let ranges = Self::snapshot_ranges(block_base, &snapshot);
-            if !Self::try_submit_flush_ranges(state, &ranges) {
-                state
-                    .pre_write
-                    .cancel_reservation(reservation.block_index, reservation.reservation_id)?;
-                continue;
-            }
-            super::super::transitions::finish_pre_write_flush_submit(state, &reservation)?;
-            produced += 1;
-        }
+        let mut produced = 0usize;
 
-        loop {
-            let Some(block_index) = state.resident.select_snapshot_candidate(|_| true) else {
-                break;
-            };
+        while let Some(block_index) = state.resident.select_snapshot_candidate(|_| true) {
             let block_base = layout.block_base(block_index)?;
             let ranges = Self::resident_dirty_ranges(state, block_index, block_base)?;
             if ranges.is_empty() {
                 state.resident.clear_dirty_ranges(block_index)?;
                 continue;
             }
-            if !Self::try_submit_flush_ranges(state, &ranges) {
+            if !Self::try_submit_flush_ranges(state, &ranges, policy) {
                 break;
             }
             state.resident.clear_dirty_ranges(block_index)?;
@@ -153,6 +137,7 @@ impl<R: AtIo + 'static> Cache<R> {
     pub(in crate::cache) fn try_submit_flush_ranges(
         state: &mut CacheRuntimeState,
         ranges: &[(u64, Vec<u8>)],
+        policy: FlushPolicy,
     ) -> bool {
         let overlaps = ranges.iter().any(|(start, data)| {
             state
@@ -162,8 +147,9 @@ impl<R: AtIo + 'static> Cache<R> {
         if overlaps {
             return false;
         }
+        let now = Instant::now();
         for (start, data) in ranges {
-            state.flush.submit(*start, data);
+            state.flush.submit(*start, data, policy, now);
         }
         true
     }

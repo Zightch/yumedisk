@@ -1,4 +1,6 @@
-use crate::pre_write::{PreWriteReservation, PreWriteSnapshot};
+use std::ops::Range;
+
+use crate::flush::FlushPolicy;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReadBlockAction {
@@ -9,12 +11,9 @@ pub(crate) enum ReadBlockAction {
         /// 一次 `AtIo.read_at` 拉取的字节数；连续读时包含 readahead 窗口。
         read_len: usize,
     },
+    /// resident miss 且 flush 覆盖该块：由 flush 给出块的权威视图。
     LoadFlush {
         block_index: u64,
-    },
-    MaterializePreWrite {
-        reservation: PreWriteReservation,
-        snapshot: PreWriteSnapshot,
     },
     FlushDirtyVictim {
         block_index: u64,
@@ -25,19 +24,12 @@ pub(crate) enum ReadBlockAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WriteBlockAction {
     Patched,
-    LoadFlushForInstall {
-        block_index: u64,
-    },
-    PreWritePatched,
-    /// 把 pre-write 条目的 dirty ranges 直接提交给 flush 层。
-    SubmitPreWrite {
-        reservation: PreWriteReservation,
-        snapshot: PreWriteSnapshot,
-        retry_after: bool,
-    },
-    /// 槽位受害者仍是 dirty；先把它提交给 flush，再重试插入。
-    FlushDirtyVictim {
-        block_index: u64,
+    /// resident miss：把本次写的实际字节范围直接提交给 flush。
+    SubmitFlush {
+        block_base: u64,
+        /// 块内字节范围。
+        range: Range<usize>,
+        policy: FlushPolicy,
     },
     Wait(WaitReason),
 }
@@ -45,7 +37,6 @@ pub(crate) enum WriteBlockAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlockLocalWaitReason {
     RemoteLoadInProgress,
-    PreWriteReservationInProgress,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
