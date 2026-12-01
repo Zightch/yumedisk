@@ -387,7 +387,7 @@ compact 和 UI 均不在本轮范围。
 - C1 的读字节与改造前逐字节相同，读路径无放大；
 - 预览 cache 2.74 s（前 2.87 s）、顺序写 191 MiB/s（直通 125 MiB/s）、
   压缩率按桶不下降；
-- 512 B 冷写的端到端观察被 Windows/BackendRust staging 合并成 128 KiB commit
-  挡住，精确范围由集成测试
-  （`cold_partial_write_flushes_only_the_written_bytes`）覆盖。
+- 512 B 冷写：文件系统层会被 BackendRust staging 合并成 128 KiB commit；用管理员
+  直写卷对象（lock + dismount）绕过后，服务端只有一笔 512 B `WriteAt`；
+- L3 加测 5 轮 + CPU 绑核，抖动收紧，cache 在四个对照里都不落后于直通。
 
