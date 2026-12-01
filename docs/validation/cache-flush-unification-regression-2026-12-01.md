@@ -96,8 +96,13 @@ CPU（每轮均值，客户端 8 核 / 服务端 16 核）：
 `31232`，cache 拆成 8 笔 `4096`；识别窗口里 cache 16 笔 4 KiB、直通 2 笔 31 KB，
 14 次多余往返 ≈ 200 ms，与 +225 ms 吻合。`readahead_len` 的四条门槛决定它只服务
 「4 KiB 整块 + 块对齐 + 首尾相接」的顺序读，`length > block_size` 时直接返回块大小，
-所以跨块读恒为逐块。改造计划见
-[todo-cache-read-span.md](../tmp/todo-cache-read-span.md)。
+所以跨块读恒为逐块。
+
+改造已落地（见 [todo-cache-read-span.md](../tmp/todo-cache-read-span.md)）：缺失跨度
+按 4 KiB 对齐后一次交给 `AtIo`。线上请求数已经和直通一致（32768 + 24576 对
+2 × 31232），但 `auth→volume` 只从 +225 ms 收到 +180 ms，压缩开侧持平（2040 vs
+2054）。剩余差距的主因是**预取窗口对孤立 4 KiB 元数据读的放大**：C2 有 3 笔 4 KiB
+读实际取了 32 KiB 窗口、每笔 135 ms，直通同样的读只要 17 ms。
 
 另外排除了两个猜测：body 字节两边相同（561 vs 560 KB），不是过度读取；读并发峰值
 都只有 2 个未完成 `ReadAt`，远没碰到 `HeavyIoGate` 的 right=4。
