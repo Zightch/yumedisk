@@ -2,6 +2,9 @@
 
 > 状态：已完成（2026-12-01）。`flush` 已取代 `pre_write`，补齐 TTL、字节容量和
 > 跨请求合并。实施记录见第 11 节。
+>
+> 后续读路径改造（多块读整段下发）见
+> [todo-cache-read-span.md](./todo-cache-read-span.md)。
 
 ## 1. 定位与本质
 
