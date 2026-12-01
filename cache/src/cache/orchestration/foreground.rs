@@ -18,13 +18,11 @@ impl<R: AtIo + 'static> Cache<R> {
         touched: &TouchedBlock,
         buffer: &mut [u8],
         valid_len: usize,
-        read_len: usize,
     ) -> Result<(), CacheError> {
         let mut state = self.state.lock().unwrap();
         loop {
             state.ensure_running()?;
-            let action =
-                self.plan_read_touched_block(&mut state, touched, buffer, valid_len, read_len)?;
+            let action = self.plan_read_touched_block(&mut state, touched, buffer, valid_len)?;
             match action {
                 ReadBlockAction::Copied => return Ok(()),
                 ReadBlockAction::LoadRemote {

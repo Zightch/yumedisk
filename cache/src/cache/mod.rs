@@ -44,8 +44,10 @@ pub struct Cache<R> {
     producer_changed: Arc<Condvar>,
     jobs: Arc<JobRuntime>,
     heavy_io_gate: Arc<HeavyIoGate>,
-    /// 上一次成功读请求的结束偏移；连续读据此触发 readahead。
-    last_read_end: Arc<AtomicU64>,
+    /// 连续预取次数；窗口按 4 KiB -> 16 KiB -> 32 KiB 爬坡。
+    readahead_run: AtomicU64,
+    /// 上一次预取覆盖到的结束偏移；只有新预取正好接在这里才继续爬坡。
+    readahead_frontier: AtomicU64,
     #[cfg(any(test, feature = "test-hooks"))]
     deps: CacheDeps,
     right: Arc<R>,
@@ -129,7 +131,8 @@ impl<R: AtIo + 'static> Cache<R> {
             producer_changed,
             jobs,
             heavy_io_gate,
-            last_read_end: Arc::new(AtomicU64::new(NO_READ_END)),
+            readahead_run: AtomicU64::new(0),
+            readahead_frontier: AtomicU64::new(NO_READ_END),
             right,
             workers: Mutex::new(workers),
         })
@@ -186,7 +189,6 @@ impl<R: AtIo + 'static> Cache<R> {
                 #[cfg(any(test, feature = "test-hooks"))]
                 crate::test_support::HeavyIoStage::Foreground,
             )?;
-            self.note_read_end(end);
             return Ok(());
         }
 
@@ -195,18 +197,13 @@ impl<R: AtIo + 'static> Cache<R> {
 
         // 多块读整段下发；不适用时退回逐块路径。
         if self.read_span_touched_blocks(&touched_blocks, buffer, block_size)? {
-            self.note_read_end(end);
             return Ok(());
         }
 
-        let read_len = self.readahead_len(offset, buffer.len(), &touched_blocks, block_size);
-
-        for (index, touched) in touched_blocks.iter().enumerate() {
-            let block_read_len = if index == 0 { read_len } else { block_size };
-            self.read_touched_block(touched, buffer, block_size, block_read_len)?;
+        for touched in touched_blocks.iter() {
+            self.read_touched_block(touched, buffer, block_size)?;
         }
 
-        self.note_read_end(end);
         Ok(())
     }
 
@@ -327,7 +324,7 @@ impl<R: AtIo + 'static> Cache<R> {
         self.notify_runtime_waiters();
 
         for touched in &outside {
-            self.read_touched_block(touched, buffer, block_size, block_size)?;
+            self.read_touched_block(touched, buffer, block_size)?;
         }
         Ok(true)
     }
@@ -381,29 +378,31 @@ impl<R: AtIo + 'static> Cache<R> {
         )
     }
 
-    fn note_read_end(&self, end: u64) {
-        self.last_read_end.store(end, Ordering::Release);
-    }
-
-    fn readahead_len(
-        &self,
-        offset: u64,
-        length: usize,
-        touched: &[TouchedBlock],
-        block_size: usize,
-    ) -> usize {
+    /// 计算这次远端预取要拉多长。
+    ///
+    /// 只有「新预取正好接在上一次预取覆盖的末尾」才算连续访问，窗口按
+    /// `4 KiB -> 4 * block -> configured` 爬坡，最多到 `readahead_bytes`。
+    /// 中间被打断就回到 4 KiB，避免孤立的 4 KiB 元数据读被放大成整窗。
+    fn readahead_window(&self, block_base: u64, block_size: usize) -> usize {
         let configured = self.config.readahead_bytes as usize;
-        if configured == 0
-            || length > block_size
-            || touched.len() != 1
-            || offset != touched[0].block_base
-        {
+        if configured == 0 || configured <= block_size {
             return block_size;
         }
-        if self.last_read_end.load(Ordering::Acquire) != offset {
-            return block_size;
-        }
-        configured
+
+        let run = if self.readahead_frontier.load(Ordering::Acquire) == block_base {
+            self.readahead_run.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.readahead_run.store(1, Ordering::Release);
+            1
+        };
+        let window = match run {
+            1 => block_size,
+            2 => block_size.saturating_mul(4).min(configured),
+            _ => configured,
+        };
+        self.readahead_frontier
+            .store(block_base + window as u64, Ordering::Release);
+        window
     }
 
     fn should_bypass_read(&self, offset: u64, end: u64, length: usize) -> Result<bool, CacheError> {

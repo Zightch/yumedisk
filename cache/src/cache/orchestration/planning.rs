@@ -16,7 +16,6 @@ impl<R: AtIo + 'static> Cache<R> {
         touched: &TouchedBlock,
         buffer: &mut [u8],
         valid_len: usize,
-        read_len: usize,
     ) -> Result<ReadBlockAction, CacheError> {
         match state
             .resident
@@ -46,7 +45,6 @@ impl<R: AtIo + 'static> Cache<R> {
                     touched.block_index,
                     touched.block_base,
                     valid_len,
-                    read_len,
                 )
             }
         }
@@ -103,7 +101,6 @@ impl<R: AtIo + 'static> Cache<R> {
         block_index: u64,
         block_base: u64,
         valid_len: usize,
-        read_len: usize,
     ) -> Result<ReadBlockAction, CacheError> {
         match self.prepare_resident_slot_for_insert(state)? {
             PrepareInsertResult::Reserved => {
@@ -112,6 +109,8 @@ impl<R: AtIo + 'static> Cache<R> {
                     valid_len,
                     LoadState::LoadingRemote,
                 )?;
+                // 只有真正要发远端读时才推进预取爬坡。
+                let read_len = self.readahead_window(block_base, self.layout.block_size_usize()?);
                 Ok(ReadBlockAction::LoadRemote {
                     block_index,
                     block_base,

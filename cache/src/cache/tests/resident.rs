@@ -124,16 +124,50 @@ fn strided_reads_do_not_trigger_readahead() {
 #[test]
 fn readahead_does_not_cross_the_configured_upper_bound() {
     let mut config = test_config(4096);
-    config.readahead_bytes = 1024 * 1024;
-    config.fifo_capacity_blocks = 32;
-    let right = MemoryAtIo::from_bytes(4096, test_bytes(128 * 1024));
+    config.readahead_bytes = 1024 * 1024; // 归一化到 64 KiB
+    config.fifo_capacity_blocks = 64;
+    let right = MemoryAtIo::from_bytes(4096, test_bytes(512 * 1024));
     let cache = Cache::new(config, right.clone()).unwrap();
 
+    // 4 KiB -> 16 KiB
     cache.read_locked(0, &mut [0u8; 4096]).unwrap();
     cache.read_locked(4096, &mut [0u8; 4096]).unwrap();
-
     assert_eq!(
         read_calls(&right.take_log()),
-        vec![(0, 4096), (4096, 64 * 1024)]
+        vec![(0, 4096), (4096, 16 * 1024)]
+    );
+
+    // 接在 16 KiB 窗口末尾继续读，爬到配置上限 64 KiB
+    let next = 4096 + 16 * 1024;
+    cache.read_locked(next, &mut [0u8; 4096]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(next, 64 * 1024)]);
+
+    // 再往后停在 64 KiB
+    let next = next + 64 * 1024;
+    cache.read_locked(next, &mut [0u8; 4096]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(next, 64 * 1024)]);
+}
+
+#[test]
+fn readahead_ramp_resets_when_the_run_breaks() {
+    let mut config = test_config(4096);
+    config.readahead_bytes = 32 * 1024;
+    config.fifo_capacity_blocks = 64;
+    let right = MemoryAtIo::from_bytes(4096, test_bytes(256 * 1024));
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    // 冷读一块：窗口从 4 KiB 起步
+    cache.read_locked(0, &mut [0u8; 4096]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(0, 4096)]);
+
+    // 跳读，不接在上次预取末尾：爬坡清零，仍然只取一块
+    cache.read_locked(64 * 1024, &mut [0u8; 4096]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(64 * 1024, 4096)]);
+
+    // 紧接着读：爬到 16 KiB
+    cache.read_locked(64 * 1024 + 4096, &mut [0u8; 4096]).unwrap();
+    assert_eq!(
+        read_calls(&right.take_log()),
+        vec![(64 * 1024 + 4096, 16 * 1024)]
     );
 }
