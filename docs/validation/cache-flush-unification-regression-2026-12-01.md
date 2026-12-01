@@ -108,8 +108,10 @@ CPU（每轮均值，客户端 8 核 / 服务端 16 核）：
 1 Gbps（BDP ≈ 7.5 MB）后，10 轮 `auth→volume` 变成 C2 3162 ms 对 C4 5098 ms，
 `disk→volume` 1308 对 3036 ms，**cache 反超 1.6–2.3 倍**。
 
-所以这套数据只能用来比较“带宽受限”场景；比较请求数和 RTT 相关行为要用带延时的
-链路（L4：200 Mbps + 60 ms，BDP ≈ 3 MB），并分别统计传播时延与传输时延。
+所以这套数据只能用来比较“带宽受限”场景。带延时的链路（L4：200 Mbps + 60 ms，
+BDP ≈ 3 MB）上结论反转：`auth→volume` cache 5748 ms 对直通 9890 ms，窗口内请求数
+41 对 77、传输时延都只有 ~32 ms、利用率不到 1%。详见
+[cache-read-span-and-link-model-2026-12-01.md](./cache-read-span-and-link-model-2026-12-01.md)。
 
 另外排除了两个猜测：body 字节两边相同（561 vs 560 KB），不是过度读取；读并发峰值
 都只有 2 个未完成 `ReadAt`，远没碰到 `HeavyIoGate` 的 right=4。
