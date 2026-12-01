@@ -391,5 +391,5 @@ compact 和 UI 均不在本轮范围。
   直写卷对象（lock + dismount）绕过后，服务端只有一笔 512 B `WriteAt`；
 - L3 交替 A/B + CPU 统计：绑核对识别时间无影响（客户端平均 22% / 峰值 60%，服务端
   空闲、steal 0）；压缩开时 cache 与直通持平，压缩关的读写盘 cache 慢约 33%，
-  body 字节相同，待查 `HeavyIoGate` right=4 是否是瓶颈。
+  body 字节相同、读并发峰值两边都是 2，原因未定位。
 
