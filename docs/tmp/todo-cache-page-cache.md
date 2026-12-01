@@ -1,11 +1,31 @@
 # Cache flush 统一改造 TODO
 
-> 状态：计划（2026-12-01）。目标是用 `flush` 取代 `pre_write`，并补齐 TTL、
+> 状态：计划（2026-12-01）。目标是用 `flush` 取代 `pre_write`，补齐 TTL、
 > 字节容量和跨请求合并；只列与当前代码的差距和需要改的地方。
 
-## 1. 目标结构
+## 1. 定位与本质
 
-最终只保留一个“未写远端的脏数据层”：
+现在的 `flush` 本质上是旧 `temp` + `pre_write` 的合并优化版：
+
+- 旧 `temp` 提供：实际范围存储、范围排队、远端写出口、ack/失败重试；
+- 旧 `pre_write` 提供：冷写暂存、3 s TTL、同块局部写合并；
+- 新 `flush` 把两者收成一个脏数据层：所有尚未写远端的字节、所有跨请求合并、
+  TTL、容量、inflight 顺序和远端写都只在这里。
+
+它保证两件事：
+
+1. **读写一致性**：读优先 resident、再 flush pending/inflight、最后远端；
+   flush 是远端写唯一出口，重叠提交不能同时在飞；ack 前本地数据权威，ack 后
+   立即失效并走远端。
+2. **权威来源唯一**：一个字节在任一时刻只属于 resident dirty、flush pending、
+   flush inflight 或远端之一；不存在第二份 staging buffer、第二套写队列或
+   第二套合并逻辑。
+
+`pre_write` 删除后，这个“唯一脏数据层”才真正成立。
+
+## 2. 目标要求
+
+### 2.1 目标结构
 
 ```text
 BackendRust
@@ -18,9 +38,9 @@ BackendRust
 ```
 
 `resident` 只负责 4 KiB 块缓存、2Q、dirty ranges；`flush` 负责所有尚未写远端的
-实际字节范围、跨请求合并、TTL、容量、inflight 顺序和远端写。`pre_write` 删除。
+实际字节范围、跨请求合并、TTL、容量、inflight 顺序和远端写。
 
-## 2. flush 层 8 点要求
+### 2.2 flush 层 8 点要求
 
 0. **块模型**：resident 的块固定按 4 KiB 偏移和长度对齐；flush 处理实际字节范围，
    不要求块对齐，也不填洞。
@@ -50,7 +70,22 @@ BackendRust
    - TTL 取合并范围内最早的 `first_seen + ttl`，后写不延长；
    - `Immediate` 提交（large write、满块等）的 `due_at = now`。
 
-## 3. 当前行为与差距
+### 2.3 前置条件
+
+- 传输层 4 字节帧和 64 KiB 业务上限已完成；
+- compact 64 KiB 上限和静态表已完成；
+- cache 已完成 4 KiB 块、32 KiB readahead、large read/write 旁路；
+- `temp` 已替换为 range `flush`（pending/inflight、ack、requeue、重叠阻塞）。
+
+### 2.4 轮次范围
+
+本轮只做 `flush` 与 `pre_write` 的统一：TTL、字节容量、派发策略、写路径直提
+flush、删除 pre_write、配置/诊断/测试/文档。不修改块大小、readahead、large I/O
+旁路、compact 或 UI。
+
+## 3. 当前现状与差距
+
+### 3.1 差距表
 
 | 要求 | 当前实现 | 差距 |
 | --- | --- | --- |
@@ -64,7 +99,7 @@ BackendRust
 | 7 ack 立即失效 | **已经是**：`ack()` 立即删除 inflight 范围并释放数据；没有 reader 状态 | 已满足；补容量计数与测试 |
 | 8 TTL/最早时间/后写覆盖 | 合并与后写覆盖已有；**没有 TTL / due_at**；pending 非空且 inflight 空就立刻派发 | 需要新增 |
 
-补充说明（当前代码事实）：
+### 3.2 当前代码事实
 
 - 读 `resident miss + flush 命中` 走 `LoadFlushForForegroundRead` → `read_flush_block`：
   - `overlay_block` 在 state 锁内把 pending/inflight 拷入块缓冲；
@@ -78,10 +113,35 @@ BackendRust
   `LoadFlushToResident`、pending patch 安装都可以删除。
 - ack 当前是“直接删除”，所以第 7 点不需要 `Dropping/Droped`；需要补的是
   容量计数在 ack 时同步减少，并加并发测试证明读不会在 ack 后拿到已释放数据。
+- pending 目前无 TTL、无字节预算；scheduler 看到 `inflight == 0 && pending > 0`
+  就整批取走，跨请求合并完全取决于提交是否赶上同一个调度窗口。
 
-## 4. 工作内容（只列需要改的）
+### 3.3 本轮需要补齐的缺项
 
-### 4.1 flush 数据结构与合并
+1. `FlushRange` 的 `first_seen`/`due_at` 和 `submit_seq`；
+2. pending 字节计数、容量上限、满时阻塞和最老范围派发；
+3. 写 miss 直接提交 flush，删除 pre_write 路径；
+4. pre_write 模块、状态、动作、job、配置、测试和文档全部删除；
+5. 派发从“整批 pending”改为“到期/容量触发的最老范围 + 相邻合并”；
+6. 诊断补充 pending 字节、上限、最老年龄、到期范围数。
+
+## 4. 工作内容
+
+1. **flush 数据结构**：`first_seen`/`due_at`、`submit_seq`、`pending_bytes`、
+   `submit(Immediate | Hold { ttl })`、按最早 due/后写覆盖合并。
+2. **容量与派发**：`flush_pending_limit_bytes`、满时阻塞 submit、scheduler 选择
+   到期/最老范围、`flush_batch_max_bytes`、`flush_and_wait` 忽略 TTL。
+3. **写路径**：`prepare_write_miss` 返回 `SubmitFlush`；删除 pre_write merge、
+   满块提升、容量回收；删除 `LoadFlushForInstall` 和 `LoadFlushToResident`。
+4. **删除 pre_write**：模块、state 字段、动作、job、配置、scheduler 扫描、
+   read 物化分支、测试。
+5. **配置/诊断**：新增 flush 参数；`cc` 删除 `pre=`/`ttl=`；诊断增加容量和
+   年龄字段。
+6. **测试/文档**：见第 6、7 节。
+
+## 5. 实现细节
+
+### 5.1 flush 数据结构与合并
 
 - `FlushRange` 增加：
   - `first_seen: Instant`（或 `due_at: Instant`）；
@@ -96,7 +156,7 @@ BackendRust
   - 有洞不合并。
 - `pending_bytes` 统计；`ack`/失败 requeue/删除时同步更新。
 
-### 4.2 容量与派发
+### 5.2 容量与派发
 
 - 新增 `flush_pending_limit_bytes`（默认例如 64 MiB）。
 - `submit`：
@@ -115,13 +175,13 @@ BackendRust
   `flush_and_wait` 强制。
 - `flush_and_wait`/stop：忽略 TTL，按现有强制 flush 语义推进。
 
-### 4.3 写路径改为直接提交 flush
+### 5.3 写路径改为直接提交 flush
 
 - `planning::prepare_write_miss`：
   - 删除 `pre_write.merge_or_create`、满块提升、容量回收 pre_write；
   - resident miss（非 LoadingRemote）直接返回 `SubmitFlush` 动作：
     - partial 写提交实际 patch 范围，`Hold { ttl }`；
-    - 覆盖整块或 large write 旁路提交 `Immediate`（具体阈值见 4.5）。
+    - 覆盖整块或 large write 旁路提交 `Immediate`（具体阈值见 5.5）。
 - `foreground::write_touched_block`：
   - 处理 `SubmitFlush`：调用 `flush.submit`，必要时阻塞容量/重叠；
   - 不再有 `PreWritePatched` / `SubmitPreWrite` / `LoadFlushForInstall`。
@@ -129,7 +189,7 @@ BackendRust
   `resident` 的 `pending_patches` 仅保留给远端整块读期间的写命中。
 - 写调用返回语义不变：本地已接受，远端异步。
 
-### 4.4 删除 pre_write
+### 5.4 删除 pre_write
 
 - 删除 `cache/src/pre_write/` 整个模块。
 - `CacheRuntimeState` 删除 `pre_write` 字段。
@@ -144,7 +204,7 @@ BackendRust
   - scheduler 的 pre_write 扫描和 `PreWriteFlushCause`。
 - `touched`/resident 不感知 pre_write。
 
-### 4.5 策略与配置
+### 5.5 策略与配置
 
 - 新增：
   - `flush_merge_ttl`（默认 3 s，对齐原 pre_write TTL）；
@@ -165,27 +225,95 @@ BackendRust
     admission 由读策略单独决定；
   - flush miss 4 KiB 对齐读并安装 resident（现有行为）。
 
-### 4.6 诊断与测试
+### 5.6 诊断
 
-- 诊断快照增加：
-  - `flush_pending_bytes`（已有字段保留）、`flush_pending_limit_bytes`、
-    `flush_oldest_pending_age_micros`、`flush_due_range_count`。
-- 测试：
-  - TTL：连续两次相邻 4K 写，3 s 合并成一笔；后写不延长 due；
-  - 容量：pending 达到 limit，submit 阻塞，scheduler 推最老范围后唤醒；
-  - immediate：large write / 满块不等 TTL；
-  - 重叠：与 inflight 重叠的 submit 阻塞，不重叠的继续合并；
-  - 读：flush 完整命中不读远端、不安装 resident；部分命中只读缺口；
-  - ack：ack 后立即失效，后续读 miss 走远端；读在 ack 前开始仍返回正确数据；
-  - 有洞：两个不相邻范围保持两笔写；
-  - 删除 pre_write 后：512 B 冷写只写 512 B，不读整块；
-  - 端到端：NTFS 识别、图片预览、顺序写吞吐回归。
-- 文档：
-  - cache README/组件/状态/编排/worker/运行约束/性能指标/SDK；
-  - rust-cli `cc` 帮助和 network.md；
-  - 删除 `pre_write.md`，flush.md 补充 TTL/容量/ack 语义。
+- `CacheDiagnosticSnapshot` 增加：
+  - `flush_pending_limit_bytes`；
+  - `flush_oldest_pending_age_micros`；
+  - `flush_due_range_count`。
+- 保留已有 `flush_pending_range_count/pending_bytes/inflight_range_count/inflight_bytes`。
+- 诊断只读、`try_lock`，不等待 condvar、不改变调度。
 
-## 5. 明确不改的部分
+## 6. 测试工作
+
+### 6.1 flush 单元测试
+
+- TTL：连续两次相邻 4K 写，在 3 s 窗口内合并成一笔；后写不延长 `due_at`；
+- 重叠：后提交覆盖先提交，`submit_seq` 顺序正确；
+- 有洞：两个不相邻范围保持两笔写；
+- immediate：`Immediate` 不等待 TTL；
+- 容量：pending 达到 limit，submit 阻塞，scheduler 推最老范围后唤醒；
+- ack：ack 后范围立即删除、字节释放；失败 requeue 计数正确；
+- inflight 重叠：submit 阻塞，不重叠的 submit 继续合并。
+
+### 6.2 cache 集成测试
+
+- 写 resident miss 不再产生 pre_write；512 B 冷写在 TTL 后只有一笔 512 B `WriteAt`；
+- resident dirty victim 淘汰：一次多块写在一个 burst/窗口内合并成连续范围；
+- 读 flush 完整命中：不读远端、不安装 resident；部分命中只读缺口；
+- flush miss：4 KiB 对齐读并安装 resident；
+- ack 后新读 miss 走远端；ack 前开始的读仍返回正确数据；
+- 大读/大写旁路、readahead 行为不回归。
+
+### 6.3 端到端与回归
+
+- 512 B 冷写：`.ydcap` 一笔写，pcap 只有对应长度 `WriteAt`；
+- NTFS 识别：至少 C2/C4 在 L0 和 L3 各 3 轮，`T_recognition` 不退化；
+- 图片预览：15 张图片，cache 与 direct 差异保持 ≤ 数个百分点；
+- 顺序写：512 MiB 顺序写吞吐和写范围分布，确认 TTL/容量没有引入阻塞；
+- 压缩率：按范围分桶，4K/8K/16K 的 `body/logical` 不下降。
+
+### 6.4 回归命令
+
+```bash
+cd cache && cargo test
+cd windows/host-media && cargo test
+cd windows/rust-cli && cargo test
+cd server && go test ./...
+```
+
+## 7. 文档工作
+
+- cache：`README.md`、`components.md`、`state.md`、`orchestration.md`、
+  `worker.md`、`runtime-constraints.md`、`perf.md`、`flush.md`；
+- 删除 `pre_write.md`，所有 `pre_write` / `temp` 旧描述改为 flush；
+- `cache/cache-SDK文档.md`：公开接口、配置、诊断字段、错误；
+- `windows/rust-cli`：`cc` 帮助、`network.md` 默认值和参数；
+- 进度文档：记录实现和回归结果。
+
+## 8. 开发原则
+
+1. **极简核心原则**：只保留一个脏数据层 `flush`，不新增第二套队列、burst
+   窗口、reader 生命周期或 dropping 状态；本轮只做 TTL、字节容量、派发策略、
+   写路径直提和删除 pre_write，UI 不涉及。
+2. **激进更新原则**：直接删除 `pre_write` 的模块、状态、动作、job、配置和测试；
+   不保留兼容开关、旧 TTL 路径或“以后可能用到”的 pre_write 分支。
+3. **单一来源原则**：所有未写远端的字节只存在 `flush`；TTL、容量、范围合并、
+   inflight 顺序和远端写只由 flush 持有；resident 只持有 4 KiB 块状态；
+   不出现第二份 staging buffer 或第二个写出口。
+4. **边界检查原则**：块对齐在 `TouchedLayout` 入口校验；flush 在 `submit` 校验
+   范围长度、字节容量和策略；`AtIo` 只接受合法范围；worker 不重复判断块大小
+   或 pre_write 状态。
+5. **结构重构与层次依赖原则**：flush 只负责范围排队、合并、TTL、容量、ack 和
+   远端写；不感知 resident 2Q、块安装、admission、readahead；依赖方向固定为
+   cache → flush → AtIo，不反向引用。
+6. **删除优先原则**：删除 `pre_write` 目录、`PreWrite*` 类型、pre_write 动作和
+   job、pre_write 扫描、`pre_write_slots/pre_write_ttl`、`cc pre=/ttl=`、旧测试
+   和文档；不保留旧语义的别名。
+7. **测试覆盖原则**：覆盖 TTL 合并/不延长、后写覆盖、有洞不合并、容量阻塞、
+   最老派发、immediate、inflight 重叠、完整/部分读、ack 后失效、512 B 冷写、
+   resident 淘汰、端到端识别/预览/顺序写和压缩率分桶。
+8. **文档跟随实现原则**：同步 cache 全部相关文档、SDK、rust-cli `cc` 和
+   network.md；删除 `pre_write.md`；所有旧 `temp`/`pre_write` 描述改为 flush，
+   并写清“谁校验、谁持有、谁发送、ack 后谁失效”。
+9. **语言风格原则**：统一使用 `block`、`range`、`pending`、`inflight`、
+   `due_at`、`first_seen`、`submit_seq`、`ack`、`权威视图` 等术语；写清
+   resident、flush、前台、worker 各自负责哪一步，不用比喻或泛化描述。
+
+轮次级约束：本轮只做 flush/pre_write 统一；块大小、readahead、large I/O 旁路、
+compact 和 UI 均不在本轮范围。
+
+## 9. 明确不改的部分
 
 - resident 2Q、dirty ranges、pending patches、load/evict 逻辑不重写。
 - large read 旁路、readahead 不动。
@@ -193,7 +321,7 @@ BackendRust
 - 读 flush 命中不安装 resident，本轮不把 admission 引入 flush。
 - ack 不加 reader/dropping/droped 状态；并发安全依赖 state 锁内拷贝 + 锁内删除。
 
-## 6. 验收口径
+## 10. 验收口径
 
 1. 写 resident miss 不再产生 pre_write；512 B 冷写在 TTL 后只有一笔 512 B WriteAt。
 2. 同一 TTL 窗口内的相邻 4K 写合并成更大范围；有洞仍是多笔。
