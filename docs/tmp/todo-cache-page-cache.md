@@ -389,6 +389,7 @@ compact 和 UI 均不在本轮范围。
   压缩率按桶不下降；
 - 512 B 冷写：文件系统层会被 BackendRust staging 合并成 128 KiB commit；用管理员
   直写卷对象（lock + dismount）绕过后，服务端只有一笔 512 B `WriteAt`；
-- L3 加测 5 轮 + CPU 绑核；绑核带来的“抖动收紧”在复跑后不成立（顺序对照的时间
-  漂移），只确认了同一批次内 cache 不明显落后于直通。
+- L3 交替 A/B + CPU 统计：绑核对识别时间无影响（客户端平均 22% / 峰值 60%，服务端
+  空闲、steal 0）；压缩开时 cache 与直通持平，压缩关的读写盘 cache 慢约 33%，
+  body 字节相同，待查 `HeavyIoGate` right=4 是否是瓶颈。
 
