@@ -80,19 +80,32 @@ fn dirty_fifo_victim_is_flushed_before_eviction() {
 fn sequential_read_triggers_readahead_window() {
     let mut config = test_config(8);
     config.readahead_bytes = 32;
-    config.fifo_capacity_blocks = 8;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(128));
+    config.fifo_capacity_blocks = 16;
+    let right = MemoryAtIo::from_bytes(8, test_bytes(256));
     let cache = Cache::new(config, right.clone()).unwrap();
 
+    // 前两次连续读都只要当前块
     cache.read_locked(0, &mut [0u8; 8]).unwrap();
     cache.read_locked(8, &mut [0u8; 8]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(0, 8), (8, 8)]);
 
-    assert_eq!(read_calls(&right.take_log()), vec![(0, 8), (8, 32)]);
+    // 第三次连续才开始翻倍
+    cache.read_locked(16, &mut [0u8; 8]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(16, 16)]);
 
+    // 窗口内部的读命中，不打断链条
     let mut buffer = [0u8; 8];
     cache.read_locked(24, &mut buffer).unwrap();
-    assert_eq!(&buffer, &test_bytes(128)[24..32]);
+    assert_eq!(&buffer, &test_bytes(256)[24..32]);
     assert!(right.take_log().is_empty(), "readahead blocks should hit");
+
+    // 接在 16..32 末尾：翻倍到配置上限
+    cache.read_locked(32, &mut [0u8; 8]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(32, 32)]);
+
+    // 上限封顶
+    cache.read_locked(64, &mut [0u8; 8]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(64, 32)]);
 }
 
 #[test]
@@ -129,23 +142,24 @@ fn readahead_does_not_cross_the_configured_upper_bound() {
     let right = MemoryAtIo::from_bytes(4096, test_bytes(512 * 1024));
     let cache = Cache::new(config, right.clone()).unwrap();
 
-    // 4 KiB -> 16 KiB
-    cache.read_locked(0, &mut [0u8; 4096]).unwrap();
-    cache.read_locked(4096, &mut [0u8; 4096]).unwrap();
-    assert_eq!(
-        read_calls(&right.take_log()),
-        vec![(0, 4096), (4096, 16 * 1024)]
-    );
-
-    // 接在 16 KiB 窗口末尾继续读，爬到配置上限 64 KiB
-    let next = 4096 + 16 * 1024;
-    cache.read_locked(next, &mut [0u8; 4096]).unwrap();
-    assert_eq!(read_calls(&right.take_log()), vec![(next, 64 * 1024)]);
-
-    // 再往后停在 64 KiB
-    let next = next + 64 * 1024;
-    cache.read_locked(next, &mut [0u8; 4096]).unwrap();
-    assert_eq!(read_calls(&right.take_log()), vec![(next, 64 * 1024)]);
+    // block, block, 2x, 4x, 8x, 16x(上限), 仍然上限
+    let expected = [
+        (0u64, 4096usize),
+        (4096, 4096),
+        (8192, 8192),
+        (16384, 16384),
+        (32768, 32768),
+        (65536, 64 * 1024),
+        (131072, 64 * 1024),
+    ];
+    for (offset, window) in expected {
+        cache.read_locked(offset, &mut vec![0u8; 4096]).unwrap();
+        assert_eq!(
+            read_calls(&right.take_log()),
+            vec![(offset, window)],
+            "offset {offset}"
+        );
+    }
 }
 
 #[test]
@@ -156,18 +170,25 @@ fn readahead_ramp_resets_when_the_run_breaks() {
     let right = MemoryAtIo::from_bytes(4096, test_bytes(256 * 1024));
     let cache = Cache::new(config, right.clone()).unwrap();
 
-    // 冷读一块：窗口从 4 KiB 起步
+    // 冷读一块：窗口从当前块起步
     cache.read_locked(0, &mut [0u8; 4096]).unwrap();
     assert_eq!(read_calls(&right.take_log()), vec![(0, 4096)]);
 
-    // 跳读，不接在上次预取末尾：爬坡清零，仍然只取一块
+    // 跳读，不接在窗口末尾：爬坡清零，仍然只取一块
     cache.read_locked(64 * 1024, &mut [0u8; 4096]).unwrap();
     assert_eq!(read_calls(&right.take_log()), vec![(64 * 1024, 4096)]);
 
-    // 紧接着读：爬到 16 KiB
+    // 紧接着读：仍是第二次，还是一块
     cache.read_locked(64 * 1024 + 4096, &mut [0u8; 4096]).unwrap();
     assert_eq!(
         read_calls(&right.take_log()),
-        vec![(64 * 1024 + 4096, 16 * 1024)]
+        vec![(64 * 1024 + 4096, 4096)]
+    );
+
+    // 第三次连续：翻倍
+    cache.read_locked(64 * 1024 + 8192, &mut [0u8; 4096]).unwrap();
+    assert_eq!(
+        read_calls(&right.take_log()),
+        vec![(64 * 1024 + 8192, 8192)]
     );
 }

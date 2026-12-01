@@ -380,9 +380,15 @@ impl<R: AtIo + 'static> Cache<R> {
 
     /// 计算这次远端预取要拉多长。
     ///
-    /// 只有「新预取正好接在上一次预取覆盖的末尾」才算连续访问，窗口按
-    /// `4 KiB -> 4 * block -> configured` 爬坡，最多到 `readahead_bytes`。
-    /// 中间被打断就回到 4 KiB，避免孤立的 4 KiB 元数据读被放大成整窗。
+    /// 只有「这次远端读正好接在上一次预取覆盖的末尾」才算连续访问。窗口按
+    /// `block, block, 2x, 4x, 8x, ...` 翻倍爬坡，最多到 `readahead_bytes`：
+    ///
+    /// | 连续次数 | 1 | 2 | 3 | 4 | 5 | 6+ |
+    /// | --- | --- | --- | --- | --- | --- | --- |
+    /// | 窗口 | block | block | 2x | 4x | 8x | 上限 |
+    ///
+    /// 任何一次不连续的远端读都会把爬坡清零，回到「请求多少读多少」。命中不经过
+    /// 这里，所以窗口内部的读不会打断链条。
     fn readahead_window(&self, block_base: u64, block_size: usize) -> usize {
         let configured = self.config.readahead_bytes as usize;
         if configured == 0 || configured <= block_size {
@@ -395,11 +401,11 @@ impl<R: AtIo + 'static> Cache<R> {
             self.readahead_run.store(1, Ordering::Release);
             1
         };
-        let window = match run {
-            1 => block_size,
-            2 => block_size.saturating_mul(4).min(configured),
-            _ => configured,
-        };
+        // 前两次只要当前块，之后每次翻倍；shift 封 4 防止倍数过大。
+        let shift = run.saturating_sub(2).min(4);
+        let window = block_size
+            .saturating_mul(1usize << shift)
+            .min(configured);
         self.readahead_frontier
             .store(block_base + window as u64, Ordering::Release);
         window
