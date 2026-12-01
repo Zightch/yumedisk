@@ -368,7 +368,7 @@ compact 和 UI 均不在本轮范围。
 
 ### 11.3 测试
 
-`cd cache && cargo test`：89 passed。新增/改写的用例覆盖：
+`cd cache && cargo test`：90 passed。新增/改写的用例覆盖：
 
 - flush 单元：TTL 不延长、`force` 忽略 TTL、容量压力先发最老、单批字节上限、
   ack 后失效、requeue 保留 `due_at`；
@@ -377,8 +377,17 @@ compact 和 UI 均不在本轮范围。
 - 回归：`randomized_reads_and_writes_match_reference_model`、
   `quiesce_after_many_partial_writes_keeps_exact_ranges`。
 
-### 11.4 尚未执行
+### 11.4 端到端回归
 
-- 端到端回归（NTFS 识别、图片预览、顺序写、压缩率分桶）需要重新部署驱动和
-  服务端，本轮未跑；验收口径第 6 条待补。
+已完成，结果见
+[`cache-flush-unification-regression-2026-12-01.md`](../validation/cache-flush-unification-regression-2026-12-01.md)：
+
+- 识别矩阵 L0/L3 各 4 组 3 轮，`T_recognition` 无系统性退化；
+- 读写盘 cache 的写字节下降 36%–43%，写请求数减半（写放大消除）；
+- C1 的读字节与改造前逐字节相同，读路径无放大；
+- 预览 cache 2.74 s（前 2.87 s）、顺序写 191 MiB/s（直通 125 MiB/s）、
+  压缩率按桶不下降；
+- 512 B 冷写的端到端观察被 Windows/BackendRust staging 合并成 128 KiB commit
+  挡住，精确范围由集成测试
+  （`cold_partial_write_flushes_only_the_written_bytes`）覆盖。
 
