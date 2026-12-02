@@ -88,9 +88,9 @@ fn sequential_read_triggers_readahead_window() {
     cache.read_locked(0, &mut [0u8; 8]).unwrap();
     assert_eq!(read_calls(&right.take_log()), vec![(0, 8)]);
 
-    // 第一次连续就开始预取：窗口翻倍
+    // 第一次连续就直接放大到 4 倍（这里等于配置上限）
     cache.read_locked(8, &mut [0u8; 8]).unwrap();
-    assert_eq!(read_calls(&right.take_log()), vec![(8, 16)]);
+    assert_eq!(read_calls(&right.take_log()), vec![(8, 32)]);
 
     // 窗口内部的读命中，不打断链条
     let mut buffer = [0u8; 8];
@@ -98,13 +98,9 @@ fn sequential_read_triggers_readahead_window() {
     assert_eq!(&buffer, &test_bytes(256)[16..24]);
     assert!(right.take_log().is_empty(), "readahead blocks should hit");
 
-    // 接在 8..24 末尾：继续翻倍到配置上限
-    cache.read_locked(24, &mut [0u8; 8]).unwrap();
-    assert_eq!(read_calls(&right.take_log()), vec![(24, 32)]);
-
-    // 上限封顶
-    cache.read_locked(56, &mut [0u8; 8]).unwrap();
-    assert_eq!(read_calls(&right.take_log()), vec![(56, 32)]);
+    // 接在 8..40 末尾：继续用满窗
+    cache.read_locked(40, &mut [0u8; 8]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(40, 32)]);
 }
 
 #[test]
@@ -141,14 +137,12 @@ fn readahead_does_not_cross_the_configured_upper_bound() {
     let right = MemoryAtIo::from_bytes(4096, test_bytes(512 * 1024));
     let cache = Cache::new(config, right.clone()).unwrap();
 
-    // block, 2x, 4x, 8x, 16x(上限), 仍然上限
+    // block, 4x, 上限, 仍然上限
     let expected = [
         (0u64, 4096usize),
-        (4096, 8192),
-        (12288, 16384),
-        (28672, 32768),
-        (61440, 64 * 1024),
-        (126976, 64 * 1024),
+        (4096, 16 * 1024),
+        (20480, 64 * 1024),
+        (86016, 64 * 1024),
     ];
     for (offset, window) in expected {
         cache.read_locked(offset, &mut vec![0u8; 4096]).unwrap();
@@ -176,10 +170,10 @@ fn readahead_ramp_resets_when_the_run_breaks() {
     cache.read_locked(64 * 1024, &mut [0u8; 4096]).unwrap();
     assert_eq!(read_calls(&right.take_log()), vec![(64 * 1024, 4096)]);
 
-    // 紧接着读：第一次连续，开始预取
+    // 紧接着读：第一次连续，直接放大到 4 倍
     cache.read_locked(64 * 1024 + 4096, &mut [0u8; 4096]).unwrap();
     assert_eq!(
         read_calls(&right.take_log()),
-        vec![(64 * 1024 + 4096, 8192)]
+        vec![(64 * 1024 + 4096, 16 * 1024)]
     );
 }
