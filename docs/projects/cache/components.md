@@ -31,8 +31,8 @@ BackendRust
 | 文档 | 代码入口 | 主要职责 |
 | --- | --- | --- |
 | [touched.md](./touched.md) | `cache/src/touched/mod.rs` | 把任意字节请求映射成按块对齐的 touched block 列表 |
-| [resident.md](./resident.md) | `cache/src/resident/` | 承载 `2Q`、resident block、dirty ranges、pending patches |
-| [flush.md](./flush.md) | `cache/src/flush/` | 唯一脏数据层：TTL、字节容量、范围合并、pending/inflight 和远端写 |
+| [resident.md](./resident.md) | `cache/src/resident/` | 承载 `2Q`、resident block、load、dirty ranges |
+| [flush.md](./flush.md) | `cache/src/flush/` | 唯一脏数据层：TTL、字节容量、分段合并、失败退避、pending/inflight 和远端写 |
 | [state.md](./state.md) | `cache/src/cache/state/` | 聚合 resident、flush 和 action 类型 |
 | [orchestration.md](./orchestration.md) | `cache/src/cache/orchestration/planning.rs` `foreground.rs` `transitions.rs` | 负责前台裁决、排队、等待、重判和 completion 提交 |
 | [execution.md](./execution.md) | `cache/src/cache/execution.rs` `cache/src/cache/heavy_io_gate.rs` | 承接 right 同步 I/O 执行和预算门控 |
@@ -58,8 +58,8 @@ BackendRust
 现在的固定约定是：
 
 - touched 只讲块映射，不讲热点、dirty、flush
-- resident 只讲 `2Q`、load、dirty、pending patch 和 admission
-- flush 只讲 TTL、容量、合并、pending/inflight、ack 失效和 send 语义
+- resident 只讲 `2Q`、load、dirty 和 admission
+- flush 只讲 TTL、容量、分段合并、失败退避、pending/inflight、ack 失效和 send 语义
 - state 只讲状态聚合和协调谓词
 - orchestration 只讲裁决、排队、等待、重判和 transition 提交
 - execution 只讲同步重 I/O 的统一执行入口

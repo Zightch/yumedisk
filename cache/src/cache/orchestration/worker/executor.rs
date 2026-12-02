@@ -90,6 +90,9 @@ impl<R: AtIo + 'static> Cache<R> {
         #[cfg(any(test, feature = "test-hooks"))] heavy_io: &HeavyIoRecorder,
     ) -> Result<Vec<u8>, CacheError> {
         let block_size = layout.block_size_usize()?;
+        // 远端读发起前记录本地变更纪元：预取的附带块没有占位块保护，
+        // 读返回时若纪元变了，说明这些块在读取期间被写过/写回过，字节可能已过期。
+        let read_epoch = state.lock().unwrap().mutation_epoch();
         let window = Self::read_remote_window(
             layout,
             heavy_io_gate,
@@ -120,9 +123,12 @@ impl<R: AtIo + 'static> Cache<R> {
         let reply_block = loaded_block.clone();
 
         let mut state_guard = state.lock().unwrap();
+        // 纪元变了说明远端读在读取期间遇到过本地写提交/写回。主块照常安装，
+        // 但预取附带块没有占位块保护，旧字节不能装成 Ready 留给后续读命中。
+        let remote_still_fresh = state_guard.mutation_epoch() == read_epoch;
         let result =
             transitions::finish_remote_load_success(&mut state_guard, block_index, loaded_block);
-        if result.is_ok() {
+        if result.is_ok() && remote_still_fresh {
             for (extra_base, data) in readahead_blocks {
                 let extra_index = extra_base / block_size as u64;
                 if extra_index == block_index

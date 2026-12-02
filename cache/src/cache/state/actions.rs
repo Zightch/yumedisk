@@ -42,7 +42,6 @@ pub(crate) enum BlockLocalWaitReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResidentAdmissionWaitReason {
     VictimNotReady,
-    VictimHasPendingPatches,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

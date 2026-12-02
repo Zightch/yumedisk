@@ -1,0 +1,5 @@
+# Cargo build output
+/target/
+
+# CTest output from the native WinAPI probe
+/native/winapi/Testing/

@@ -31,48 +31,49 @@ impl<R: AtIo + 'static> Cache<R> {
                     return;
                 }
 
-                if state_guard.flush.inflight_range_count() == 0
-                    && state_guard.flush.pending_range_count() > 0
-                {
-                    let force = state_guard.force_flush_requested;
-                    let batch = state_guard.flush.take_batch(
-                        Instant::now(),
-                        force,
-                        config.flush_pending_limit_bytes,
-                        config.flush_batch_max_bytes,
-                    );
-                    if !batch.is_empty() {
-                        for range in batch {
-                            jobs.push_send(WorkerJob::FlushRange { range });
-                        }
-                        break;
-                    }
+                if Self::dispatch_flush_batch(&config, &mut state_guard, &jobs) {
+                    break;
                 }
 
-                let mut produced = 0usize;
                 if scan_due || state_guard.force_flush_requested {
-                    produced = Self::run_producer_scan(&config, &layout, &mut state_guard)
+                    let produced = Self::run_producer_scan(&config, &layout, &mut state_guard)
                         .expect("cache producer scan must preserve invariants");
                     scan_due = false;
-                    Self::notify_runtime_condvars(
-                        &state_changed,
-                        &block_local_changed,
-                        &resident_admission_changed,
-                    );
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    crate::test_support::scheduler_probe::record_scan(&producer_changed);
+                    // 扫描本身不一定改变任何状态：容量不足、全部在退避、或者根本没有
+                    // 可搬运的脏块时，无条件唤醒等待者会让“被唤醒 → 再通知调度器 →
+                    // 再扫描”形成两个本地线程之间的空转。只有真正清掉 force、并且
+                    // 已经静默时才通知，那才是等待者需要看到的状态变化。
                     if state_guard.force_flush_requested
                         && Self::nothing_left_to_flush(&state_guard)
                     {
                         state_guard.force_flush_requested = false;
-                        Self::notify_runtime_condvars(
-                            &state_changed,
-                            &block_local_changed,
-                            &resident_admission_changed,
-                        );
+                        if state_guard.is_quiescent() {
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            crate::test_support::scheduler_probe::record_notification(
+                                &producer_changed,
+                            );
+                            Self::notify_runtime_condvars(
+                                &state_changed,
+                                &block_local_changed,
+                                &resident_admission_changed,
+                            );
+                        }
+                    }
+                    if produced > 0 {
+                        // 有新数据进 pending，回到循环顶部先尝试派发。
+                        continue;
                     }
                 }
-                if produced > 0 {
-                    // 有新数据进 pending，回到循环顶部先尝试派发。
-                    continue;
+                // 扫描可能因为容量停下，而当前已经没有 inflight：立刻派发一个最老
+                // 范围。若 take_batch 因为全部范围都在失败退避中而选不出来，它会
+                // 清掉一次性的后台压力，下面按 next_due_in 正常等待，避免 force
+                // 扫描与 pressure 互相触发形成空转。
+                if state_guard.flush.has_producer_capacity_pressure()
+                    && Self::dispatch_flush_batch(&config, &mut state_guard, &jobs)
+                {
+                    break;
                 }
 
                 // 有 inflight 时不需要按 TTL 唤醒：ack 会 notify 本线程。
@@ -91,12 +92,42 @@ impl<R: AtIo + 'static> Cache<R> {
                 }
             }
             drop(state_guard);
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::test_support::scheduler_probe::record_notification(&producer_changed);
             Self::notify_runtime_condvars(
                 &state_changed,
                 &block_local_changed,
                 &resident_admission_changed,
             );
         }
+    }
+
+    /// 在 `inflight` 为空时选一批 pending 范围交给 send worker。
+    ///
+    /// 返回 `true` 表示确实派发了；调用方负责跳出内层循环。`take_batch` 在
+    /// 选不出范围时会清掉一次性的后台容量压力。
+    fn dispatch_flush_batch(
+        config: &CacheConfig,
+        state: &mut CacheRuntimeState,
+        jobs: &JobRuntime,
+    ) -> bool {
+        if state.flush.inflight_range_count() != 0 || state.flush.pending_range_count() == 0 {
+            return false;
+        }
+        let force = state.force_flush_requested;
+        let batch = state.flush.take_batch(
+            Instant::now(),
+            force,
+            config.flush_pending_limit_bytes,
+            config.flush_batch_max_bytes,
+        );
+        if batch.is_empty() {
+            return false;
+        }
+        for range in batch {
+            jobs.push_send(WorkerJob::FlushRange { range });
+        }
+        true
     }
 
     fn nothing_left_to_flush(state: &CacheRuntimeState) -> bool {
@@ -123,7 +154,12 @@ impl<R: AtIo + 'static> Cache<R> {
                 state.resident.clear_dirty_ranges(block_index)?;
                 continue;
             }
-            if !Self::try_submit_flush_ranges(state, &ranges, policy) {
+            if !Self::try_submit_flush_ranges(
+                state,
+                &ranges,
+                policy,
+                config.flush_pending_limit_bytes,
+            ) {
                 break;
             }
             state.resident.clear_dirty_ranges(block_index)?;
@@ -133,11 +169,17 @@ impl<R: AtIo + 'static> Cache<R> {
         Ok(produced)
     }
 
-    /// scheduler 侧的提交：与 inflight 重叠时直接放弃，下一轮再试。
+    /// scheduler 侧的提交：与 inflight 重叠或超出 pending 容量时直接放弃，
+    /// 下一轮再试。
+    ///
+    /// 后台扫描和前台提交遵守同一个容量上限。容量不足时扫描停止本轮，并给
+    /// 调度器留下“需要派发一个最老范围”的压力信号；否则扫描会持续把脏块
+    /// 搬进 pending，直到内存上限失效。
     pub(in crate::cache) fn try_submit_flush_ranges(
         state: &mut CacheRuntimeState,
         ranges: &[(u64, Vec<u8>)],
         policy: FlushPolicy,
+        pending_limit_bytes: usize,
     ) -> bool {
         let overlaps = ranges.iter().any(|(start, data)| {
             state
@@ -147,9 +189,20 @@ impl<R: AtIo + 'static> Cache<R> {
         if overlaps {
             return false;
         }
+        let new_bytes: usize = ranges.iter().map(|(_, data)| data.len()).sum();
+        let pending_bytes = state.flush.pending_bytes();
+        // 与前台 `flush_capacity_blocked` 一致：单个超过上限的提交在 pending
+        // 为空时放行，避免永久阻塞。
+        if pending_bytes > 0 && pending_bytes.saturating_add(new_bytes) > pending_limit_bytes {
+            state.flush.begin_producer_capacity_pressure();
+            return false;
+        }
         let now = Instant::now();
         for (start, data) in ranges {
             state.flush.submit(*start, data, policy, now);
+        }
+        if !ranges.is_empty() {
+            state.note_remote_mutation();
         }
         true
     }

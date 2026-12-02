@@ -4,6 +4,7 @@ use std::io;
 use std::os::windows::fs::FileExt;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::RwLock;
 
 use backend_rust::BackendError;
 use backend_rust::Media;
@@ -28,9 +29,17 @@ pub enum RawFileMediaError {
 
 pub struct RawFileMedia {
     file: Mutex<File>,
+    /// Serializes the copies that go through the mapped view: `read_locked`
+    /// takes this shared and `write_locked` takes it exclusively. The raw
+    /// addresses returned by `source_ptr` / `target_ptr` are used after this
+    /// lock is released; their exclusion comes from the AppKernel lease
+    /// counters (`media_readers` / `direct_writes`), not from this lock.
+    mapping_lock: RwLock<()>,
     /// File-backed section shared with the miniport for page-direct delivery.
     /// `None` keeps the media on the locked copy path (for example when the
-    /// file length is not sector-aligned or the section cannot be created).
+    /// file length is not sector-aligned, the section cannot be created, or
+    /// the media is read-only). Read-only media never map: they hand out no
+    /// section and no direct read pointer (see `source_ptr`).
     mapping: Option<FileMapping>,
     actual_size_bytes: u64,
     size_bytes: u64,
@@ -74,19 +83,25 @@ impl RawFileMedia {
             })?;
 
         let read_only = force_read_only || source_read_only;
-        /* A file-backed section lets the miniport serve SRBs straight from the
-        same pages. Only map when the file already covers the aligned
+        /* A file-backed section lets the miniport serve write SRBs straight
+        from the same pages. Only map when the file already covers the aligned
         capacity; otherwise keep the zero-fill tail semantics on the locked
-        path. Failure to create the section is not fatal: the disk still
-        works through read_locked/write_locked. */
-        let mapping = if actual_size_bytes == size_bytes {
-            FileMapping::new(&file, size_bytes, !read_only).ok()
+        path. Read-only media deliberately never map: they deliver no section,
+        and their reads must not expose a mapping address to the driver's ACK
+        path (the driver copies it with `RtlCopyMemory`, without an MDL or
+        exception handling, so a cold page whose backing read fails could not
+        be confined to the current SRB). Read-only reads use the file handle,
+        which reports I/O errors. Failure to create the section is not fatal:
+        the disk still works through read_locked/write_locked. */
+        let mapping = if !read_only && actual_size_bytes == size_bytes {
+            FileMapping::new(&file, size_bytes, true).ok()
         } else {
             None
         };
 
         Ok(Self {
             file: Mutex::new(file),
+            mapping_lock: RwLock::new(()),
             mapping,
             actual_size_bytes,
             size_bytes,
@@ -124,6 +139,12 @@ impl Media for RawFileMedia {
 
         if let Some(mapping) = &self.mapping {
             let begin = usize::try_from(offset).map_err(|_| BackendError::InvalidParameter)?;
+            /* A read copy shares the view with concurrent read copies;
+            `write_locked` takes the same lock exclusively. */
+            let _guard = self
+                .mapping_lock
+                .read()
+                .expect("raw file media mapping lock should not be poisoned");
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     mapping.as_ptr().add(begin),
@@ -163,6 +184,13 @@ impl Media for RawFileMedia {
 
         if let Some(mapping) = &self.mapping {
             let begin = usize::try_from(offset).map_err(|_| BackendError::InvalidParameter)?;
+            /* A write copy must not interleave with another mapped copy in
+            either direction; the driver's direct write target copies happen
+            under a write lease and are not covered by this lock. */
+            let _guard = self
+                .mapping_lock
+                .write()
+                .expect("raw file media mapping lock should not be poisoned");
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     data.as_ptr(),
@@ -182,6 +210,17 @@ impl Media for RawFileMedia {
     }
 
     fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> {
+        /* 只读盘绝不把映射页的裸地址交给驱动。驱动结算 ack 时直接
+           `RtlCopyMemory`，没有按 SRB 锁页，也没有异常处理；文件页在
+           内核拷贝里做调入时若底层 I/O 失败，异常既不能归属到这一笔
+           SRB，也不能安全恢复。返回 `None` 会让 `host_read_source`
+           回 `AK_STATUS_NOT_SUPPORTED`，AppKernel 于是回退到
+           `read_bytes` → `read_locked`：拷贝在宿主进程里完成，读走
+           文件句柄，I/O 错误可以作为该 SRB 的失败状态返回。只读盘
+           因此在 `open` 里也不再建映射。 */
+        if self.read_only {
+            return None;
+        }
         let mapping = self.mapping.as_ref()?;
         let begin = usize::try_from(offset).ok()?;
         validate_range(self.size_bytes, offset, length).ok()?;
@@ -199,9 +238,10 @@ impl Media for RawFileMedia {
     }
 
     fn media_section_handle(&self) -> Option<u64> {
-        /* 只读盘不把 section 交给微端口：它没有可写路径，读走 source pointer
-           的 ack 指针链路就够，少一条跨进程映射。可写文件共享 section，由该盘
-           的 PASSIVE_LEVEL media worker 按 SRB 锁页拷贝。 */
+        /* 只读盘不把 section 交给微端口：它没有可写路径，读走
+           READ_BATCH 的复制路径（`source_ptr` 对只读返回 `None`），
+           少一条跨进程映射。可写文件共享 section，由该盘
+           PASSIVE_LEVEL media worker 按 SRB 锁页拷贝。 */
         if self.read_only {
             return None;
         }
@@ -304,6 +344,8 @@ mod tests {
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::path::PathBuf;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
     use std::time::SystemTime;
     use std::time::UNIX_EPOCH;
 
@@ -313,6 +355,19 @@ mod tests {
             .expect("system clock before epoch")
             .as_nanos();
         std::env::temp_dir().join(format!("{}_{}_raw.bin", name, unique))
+    }
+
+    fn create_raw_file(name: &str, len: usize, fill: u8) -> PathBuf {
+        let path = temp_file_path(name);
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .expect("create temp raw file should succeed");
+        file.write_all(&vec![fill; len])
+            .expect("write temp raw file should succeed");
+        drop(file);
+        path
     }
 
     #[test]
@@ -549,6 +604,138 @@ mod tests {
         let on_disk = fs::read(&path).expect("read back temp raw file should succeed");
         assert_eq!(on_disk[4096], 0xA5);
 
+        fs::remove_file(&path).expect("remove temp raw file should succeed");
+    }
+
+    #[test]
+    fn read_only_media_exposes_no_direct_source() {
+        let path = create_raw_file("raw_file_read_only_source", 8192, 0xA5);
+        let media =
+            RawFileMedia::open(&path, true, 512).expect("open raw file media should succeed");
+
+        /* 只读盘既不交 section，也不交源指针：读 ACK 只能走可报错的
+           read_bytes/read_locked 复制路径。 */
+        assert!(media.mapping.is_none());
+        assert!(media.media_section_handle().is_none());
+        assert!(media.source_ptr(0, 512).is_none());
+        assert!(media.target_ptr(0, 512).is_none());
+
+        let mut buffer = vec![0u8; 4096];
+        media
+            .read_locked(0, &mut buffer)
+            .expect("read-only read should use the file handle");
+        assert!(buffer.iter().all(|byte| *byte == 0xA5));
+
+        drop(media);
+        fs::remove_file(&path).expect("remove temp raw file should succeed");
+    }
+
+    #[test]
+    fn mapped_read_and_write_wait_for_the_mapping_lock() {
+        let path = create_raw_file("raw_file_mapping_lock", 8192, 0);
+        let media =
+            RawFileMedia::open(&path, false, 512).expect("open raw file media should succeed");
+        assert!(media.mapping.is_some());
+
+        /* Hold the lock exclusively and verify that a mapped read cannot
+           finish until it is released. Without the lock this thread would
+           return while the guard is still held. */
+        std::thread::scope(|scope| {
+            let guard = media
+                .mapping_lock
+                .write()
+                .expect("raw file media mapping lock should not be poisoned");
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let media_ref = &media;
+            scope.spawn(move || {
+                started_tx.send(()).expect("send should succeed");
+                let mut buffer = vec![0u8; 512];
+                media_ref
+                    .read_locked(0, &mut buffer)
+                    .expect("mapped read should succeed");
+                done_tx.send(()).expect("send should succeed");
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reader should start");
+            assert_eq!(
+                done_rx.recv_timeout(Duration::from_millis(250)),
+                Err(RecvTimeoutError::Timeout),
+                "mapped read must wait for the mapping lock"
+            );
+            drop(guard);
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("mapped read should finish once the lock is released");
+        });
+
+        /* Same check for the write side. */
+        std::thread::scope(|scope| {
+            let guard = media
+                .mapping_lock
+                .write()
+                .expect("raw file media mapping lock should not be poisoned");
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let media_ref = &media;
+            scope.spawn(move || {
+                started_tx.send(()).expect("send should succeed");
+                let payload = vec![0x5Au8; 512];
+                media_ref
+                    .write_locked(0, &payload)
+                    .expect("mapped write should succeed");
+                done_tx.send(()).expect("send should succeed");
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("writer should start");
+            assert_eq!(
+                done_rx.recv_timeout(Duration::from_millis(250)),
+                Err(RecvTimeoutError::Timeout),
+                "mapped write must wait for the mapping lock"
+            );
+            drop(guard);
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("mapped write should finish once the lock is released");
+        });
+
+        drop(media);
+        fs::remove_file(&path).expect("remove temp raw file should succeed");
+    }
+
+    #[test]
+    fn concurrent_mapped_reads_and_writes_do_not_tear() {
+        let path = create_raw_file("raw_file_mapping_stress", 4096, 0);
+        let media =
+            RawFileMedia::open(&path, false, 512).expect("open raw file media should succeed");
+
+        std::thread::scope(|scope| {
+            let reader = &media;
+            scope.spawn(move || {
+                let mut buffer = vec![0u8; 4096];
+                for _ in 0..1000 {
+                    reader
+                        .read_locked(0, &mut buffer)
+                        .expect("mapped read should succeed");
+                    let first = buffer[0];
+                    assert!(
+                        buffer.iter().all(|byte| *byte == first),
+                        "a mapped read must not observe a half-written buffer"
+                    );
+                }
+            });
+
+            for iteration in 0..1000 {
+                let fill = if iteration % 2 == 0 { 0xAA } else { 0x55 };
+                media
+                    .write_locked(0, &vec![fill; 4096])
+                    .expect("mapped write should succeed");
+            }
+        });
+
+        drop(media);
         fs::remove_file(&path).expect("remove temp raw file should succeed");
     }
 }

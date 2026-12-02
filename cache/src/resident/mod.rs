@@ -24,17 +24,10 @@ pub(crate) enum LoadState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingPatch {
-    pub(crate) range: Range<usize>,
-    pub(crate) data: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlockState {
     pub(crate) queue_ref: QueueRef,
     pub(crate) load_state: LoadState,
     pub(crate) dirty_ranges: Vec<Range<usize>>,
-    pub(crate) pending_patches: Vec<PendingPatch>,
     pub(crate) valid_len: usize,
 }
 
@@ -57,7 +50,6 @@ impl BlockEntry {
                 queue_ref,
                 load_state,
                 dirty_ranges: Vec::new(),
-                pending_patches: Vec::new(),
                 valid_len,
             },
         }
@@ -131,23 +123,20 @@ impl TwoQueueResident {
 
     pub(crate) fn is_quiescent(&self) -> bool {
         self.blocks.values().all(|entry| {
-            entry.state.load_state == LoadState::Ready
-                && entry.state.dirty_ranges.is_empty()
-                && entry.state.pending_patches.is_empty()
+            entry.state.load_state == LoadState::Ready && entry.state.dirty_ranges.is_empty()
         })
     }
 
     pub(crate) fn dirty_block_indices(&self) -> impl Iterator<Item = u64> + '_ {
         self.blocks.iter().filter_map(|(&block_index, entry)| {
-            (!entry.state.dirty_ranges.is_empty() || !entry.state.pending_patches.is_empty())
-                .then_some(block_index)
+            (!entry.state.dirty_ranges.is_empty()).then_some(block_index)
         })
     }
 
     pub(crate) fn has_dirty_blocks(&self) -> bool {
-        self.blocks.values().any(|entry| {
-            !entry.state.dirty_ranges.is_empty() || !entry.state.pending_patches.is_empty()
-        })
+        self.blocks
+            .values()
+            .any(|entry| !entry.state.dirty_ranges.is_empty())
     }
 
     pub(crate) fn insert_loading_placeholder(
@@ -204,7 +193,6 @@ impl TwoQueueResident {
                     queue_ref: QueueRef::Fifo(node),
                     load_state: LoadState::Ready,
                     dirty_ranges: Vec::new(),
-                    pending_patches: Vec::new(),
                     valid_len,
                 },
             },
@@ -237,37 +225,7 @@ impl TwoQueueResident {
         }
 
         entry.data = data.into_boxed_slice();
-        Self::apply_pending_patches(entry)?;
         entry.state.load_state = LoadState::Ready;
-        Ok(())
-    }
-
-    /// 仅在测试里构造“远端整块读期间到达的写”；生产写路径对 `LoadingRemote`
-    /// 块返回等待，不会走到这里。
-    #[cfg(test)]
-    pub(crate) fn enqueue_pending_patch(
-        &mut self,
-        block_index: u64,
-        range: Range<usize>,
-        data: &[u8],
-    ) -> Result<(), CacheError> {
-        let entry = self
-            .blocks
-            .get_mut(&block_index)
-            .ok_or(CacheError::InvariantViolation(
-                "loading resident block missing during pending patch enqueue",
-            ))?;
-        if !matches!(entry.state.load_state, LoadState::LoadingRemote) {
-            return Err(CacheError::InvariantViolation(
-                "pending patch enqueue requires loading state",
-            ));
-        }
-
-        Self::validate_patch(&range, data.len(), entry.data.len())?;
-        entry.state.pending_patches.push(PendingPatch {
-            range,
-            data: data.to_vec(),
-        });
         Ok(())
     }
 
@@ -423,7 +381,6 @@ impl TwoQueueResident {
             .filter_map(|(&block_index, entry)| {
                 (entry.state.load_state == LoadState::Ready
                     && !entry.state.dirty_ranges.is_empty()
-                    && entry.state.pending_patches.is_empty()
                     && can_select(block_index))
                 .then_some(block_index)
             })
@@ -484,7 +441,6 @@ impl TwoQueueResident {
                 queue: QueueKindSnapshot::from(entry.state.queue_ref),
                 load_state: LoadStateSnapshot::from(entry.state.load_state),
                 dirty_ranges: entry.state.dirty_ranges.clone(),
-                pending_patch_count: entry.state.pending_patches.len(),
                 valid_len: entry.state.valid_len,
             })
             .collect::<Vec<_>>();
@@ -543,9 +499,7 @@ impl TwoQueueResident {
             .ok_or(CacheError::InvariantViolation(
                 "resident block missing for lru promotion victim",
             ))?;
-        Ok(entry.state.load_state == LoadState::Ready
-            && entry.state.dirty_ranges.is_empty()
-            && entry.state.pending_patches.is_empty())
+        Ok(entry.state.load_state == LoadState::Ready && entry.state.dirty_ranges.is_empty())
     }
 
     fn evict_lru_head(&mut self) -> Result<Option<EvictedBlock>, CacheError> {
@@ -561,14 +515,6 @@ impl TwoQueueResident {
                 "resident block missing after lru head eviction",
             ))?;
         Ok(Some(EvictedBlock { block_index, entry }))
-    }
-
-    fn apply_pending_patches(entry: &mut BlockEntry) -> Result<(), CacheError> {
-        let pending_patches = std::mem::take(&mut entry.state.pending_patches);
-        for patch in pending_patches {
-            Self::apply_patch(entry, patch.range, &patch.data)?;
-        }
-        Ok(())
     }
 
     fn apply_patch(
@@ -645,7 +591,6 @@ mod tests {
         assert_eq!(entry.state.load_state, LoadState::Ready);
         assert_eq!(entry.state.valid_len, 8);
         assert!(entry.state.dirty_ranges.is_empty());
-        assert!(entry.state.pending_patches.is_empty());
         assert!(matches!(entry.state.queue_ref, QueueRef::Fifo(_)));
     }
 
@@ -781,21 +726,6 @@ mod tests {
         let entry = resident.get(4).unwrap();
         assert_eq!(entry.state.load_state, LoadState::Ready);
         assert_eq!(&entry.data[..], &[4; 8]);
-    }
-
-    #[test]
-    fn finish_remote_load_applies_pending_patches_and_marks_dirty() {
-        let mut resident = resident(2, 2);
-        begin_loading(&mut resident, 4, 8);
-        resident.enqueue_pending_patch(4, 2..5, &[9, 8, 7]).unwrap();
-
-        resident.finish_remote_load(4, block(4)).unwrap();
-
-        let entry = resident.get(4).unwrap();
-        assert_eq!(entry.state.load_state, LoadState::Ready);
-        assert_eq!(&entry.data[..], &[4, 4, 9, 8, 7, 4, 4, 4]);
-        assert_eq!(entry.state.dirty_ranges, vec![2..5]);
-        assert!(entry.state.pending_patches.is_empty());
     }
 
     #[test]

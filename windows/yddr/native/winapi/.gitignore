@@ -1,0 +1,35 @@
+# CMake / Visual Studio build trees
+/build/
+/build-*/
+/cmake-build-*/
+/Testing/
+/x64/
+/Win32/
+/ARM64/
+
+# Local CMake configuration
+/CMakePresets.json
+/CMakeUserPresets.json
+/CMakeSettings.json
+/env.cmake
+
+# MSVC build intermediates and outputs
+*.obj
+*.pdb
+*.iobj
+*.ipdb
+*.ilk
+*.idb
+*.tlog
+*.recipe
+*.lastbuildstate
+*.FileListAbsolute.txt
+*.exp
+*.lib
+*.dll
+*.exe
+*.a
+*.map
+*.bin
+*.elf
+*.log

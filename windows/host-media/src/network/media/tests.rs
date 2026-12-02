@@ -54,18 +54,6 @@ fn sample_metadata(disk_size_bytes: u64, read_only: bool) -> SessionMetadata {
     }
 }
 
-fn incompressible_test_data(length: usize) -> Vec<u8> {
-    let mut state = 0x9E3779B97F4A7C15u64;
-    let mut output = Vec::with_capacity(length);
-    for _ in 0..length {
-        state ^= state << 7;
-        state ^= state >> 9;
-        state = state.wrapping_mul(0xA24BAED4963EE407);
-        output.push((state & 0xFF) as u8);
-    }
-    output
-}
-
 fn default_runtime_config_handle() -> NetworkRuntimeConfigHandle {
     NetworkRuntimeConfigHandle::default()
 }

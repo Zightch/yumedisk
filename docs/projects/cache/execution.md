@@ -31,10 +31,8 @@ execution 是当前 cache 的同步重 I/O 执行层，由两处代码构成：
 
 | 接口 | 说明 |
 | --- | --- |
-| `execute_right_read(...)` | 统一执行右侧读 |
-| `execute_right_write(...)` | 统一执行右侧写 |
-| `read_right_block(...)` | 测试/宿主用的前台读封装 |
-| `write_right_block(...)` | 测试/宿主用的前台写封装 |
+| `execute_right_read(...)` | 统一执行右侧读；前台旁路/span、executor 和测试都走它 |
+| `execute_right_write(...)` | 统一执行右侧写；send worker 和测试都走它 |
 
 ## HeavyIoGate
 

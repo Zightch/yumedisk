@@ -20,8 +20,9 @@
 正式矩阵计划见
 [`docs/validation/cache-compression-recognition-matrix-2026-11-30.md`](../../validation/cache-compression-recognition-matrix-2026-11-30.md)。
 
-当前版本默认只覆盖权威侧 `rw` 缓存，`ro` 继续直通；联调可用 `rust-cli` 的
-`auth ... rocache=true` 强制只读盘走 cache 做对照，不改变产品默认行为。
+当前版本默认只覆盖权威侧 `rw` 缓存，`ro` 继续直通。只读 `rocache` 仅供开发者验证，
+不是产品只读缓存；其开关说明、失效边界和 `tauri-client` 暴露范围统一见
+[rust-cli network](../rust-cli/network.md)。
 
 ![NetworkMedia 缓存结构](../../public/network-media/cache-structure.svg)
 
@@ -76,9 +77,9 @@ large_write_bypass_bytes = 64 * 1024
 - `cache/orchestration` 负责 planning、前台重判、job 排队和 completion 状态迁移提交。
 - `cache/execution` 是唯一同步重 I/O 执行入口；所有远端 I/O 经过 `HeavyIoGate`。
 - `cache/state` 负责组合 resident、flush 和 action 类型。
-- resident 只负责 `2Q`、dirty、pending patch、loading/ready 等本层状态。
-- `flush` 承接所有尚未写远端的字节：TTL 合并、字节容量、范围派发、ack 失效。
-- `flush` 是唯一远端写出口：pending 范围排队、inflight 范围发送、重叠提交阻塞、写前合并。
+- resident 只负责 `2Q`、dirty、loading/ready 等本层状态。
+- `flush` 是唯一脏数据层和唯一远端写出口：承接 TTL 合并、字节容量、范围派发与 ack。
+  组件内部细节见 [flush.md](./flush.md)。
 - `cache` 右侧面对 `DiskSession`，可以提交任意 offset/length 的 `read_at/write_at`；
   `DiskSession` 内部吸收共享数据面单次 `64KiB` 限制。
 
@@ -98,7 +99,8 @@ large_write_bypass_bytes = 64 * 1024
 
 ## 当前固定约定
 
-- 只缓存 `rw`；`ro` 继续直通
+- 默认只缓存 `rw`；`ro` 继续直通，显式 `allow_cache_on_read_only` 开发者验证例外见
+  [运行约束](./runtime-constraints.md)
 - 块大小由 `CacheConfig.block_size_bytes` 配置，宿主默认 `4 KiB`
 - resident 使用 `2Q = FIFO + LRU`
 - `resident miss` 的写不会立刻 remote read，而是把实际写的字节范围直接提交 `flush`
@@ -112,5 +114,5 @@ large_write_bypass_bytes = 64 * 1024
 - large write 与 resident 重叠时回普通 cache 路径，避免留下旧 clean 页
 - 单块同一时刻只有一个远端写请求；所有写序由 flush 层保证
 - `flush_and_wait()` / `wait_for_quiesce()` 会忽略合并窗口，强制提交 resident dirty 和 flush pending；
-  `Drop` 当前不保证全部脏数据刷空
+  `Drop` 当前不保证全部脏数据刷空（失败退避等细节见 [flush.md](./flush.md)）
 - 后续性能回归见 [性能指标](./perf.md)

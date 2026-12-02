@@ -1,0 +1,5 @@
+# Cargo build output
+/target/
+
+# Object file emitted by local size probes
+/sizes.obj

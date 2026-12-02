@@ -115,7 +115,7 @@
 
 ## flush 与落盘边界
 
-设备向系统声明 `WCE = 0`（`MODE SENSE(0x08)`），并拒绝 `MODE SELECT` 重新打开写缓存。`SYNCHRONIZE CACHE` / `SRB_FUNCTION_FLUSH` 只保证一件事：该 target 在入队水位之前接收的写全部结算——批量写等到应用 ack，直写等到 worker 把数据拷进介质视图并完成 SRB。持续写入不会把一次 flush 拖到超时，水位之后到达的写给下一次 flush。
+设备向系统声明 `WCE = 0`（`MODE SENSE(0x08)`），并拒绝 `MODE SELECT` 重新打开写缓存。`SYNCHRONIZE CACHE` / `SRB_FUNCTION_FLUSH` 只保证一件事：该 target 在入队水位之前接收的写全部结算——批量写等到应用 ack，直写等到 worker 把数据拷进介质视图并完成 SRB。持续写入不会把一次 flush 拖到超时，水位之后到达的写给下一次 flush。这里的“直写等 worker 拷贝完成”只描述 flush 水位；reset/abort 还要等已开始的 DIRECT ACK 锁外拷贝，见上面的取消模型。
 
 文件盘的映射页写回不发生在 flush 里。`RawFileMedia` 在宿主接管 staging（`adopt_pending`）和 `Drop`（宿主退出或删盘）时执行 `FlushViewOfFile` + `File::sync_all`。`adopt_pending` 的写回失败会向上返回错误，宿主不会回成功的 `AdoptStagingAck`，驱动按弹出失败处理、设备保留。
 
@@ -142,6 +142,24 @@
 - 已经发给 App 的 posted slot 不要求同步追回；App 可以继续按正常路径在 `READ_BATCH` / `WRITE_BATCH` 或 `WRITE_ACK_BATCH` 里回 ACK
 - 当 App 的 ACK 晚到时，由 `SCSI` 再判断原始系统请求是否还存在
 - 如果原始请求已不存在，`SCSI` 只把这次 ACK 当作 stale、cancelled 或 not found 处理，不重新拉起系统取消链路，也不把整盘判死
+
+reset / abort 的等待边界比“摘队列”更宽：
+
+- reset/abort 的媒体队列取消只摘除 `Started == FALSE` 的请求，由取消路径在锁外完成；
+  已 `Started` 的请求不摘除，只标 `Aborted`。worker 在锁页后、`CopyLock` 拷贝闸门内
+  复查该标志：看到 `Aborted` 就跳过介质访问，按 `STATUS_CANCELLED` 完成。取消路径
+  标完后还会再取一次 `CopyLock`，保证已经进入闸门的那一笔先结束，返回后不会再有新的
+  介质拷贝。
+- 已经开始的 DIRECT write ACK 可能在 App 提交者线程上做锁外介质拷贝。reset/abort
+  必须等这些拷贝结束，等待范围由 reset 摘除临界区内取到的写事件水位（批量写看
+  `EventId`，直写看 `DirectSeq`，共用 `NextEventId`）和 target 实例号确定：单 target
+  reset 只等旧实例，总线 reset 覆盖全部 target；编号大于水位、reset 之后新接受的写
+  不会拖住本次等待。
+- `HwStartIo` 在 DISPATCH 不能阻塞，因此等待交给 PASSIVE 的 flush worker；整次 reset
+  的所有 target 检查、每次唤醒和剩余轮询共享一个 5 秒 deadline。超时或有拷贝无法完成
+  时按 reset 失败完成，不报成功。
+
+abort/reset SRB 的入口判定比上述等待更早：除 `SRB_FUNCTION_RESET_BUS` 例外、始终按总线级处理外，其余 abort/reset 必须携带合法的 BTL8 target 地址；地址缺失或非法时按 `SRB_STATUS_INVALID_REQUEST` 完成，不取消任何 target 的排队写。“无地址”既不等于 target 0，也不等于总线 reset。
 
 读路径语义：
 

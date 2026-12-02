@@ -3,6 +3,7 @@ mod hooks;
 mod io;
 mod perf;
 mod quiesce;
+pub mod scheduler_probe;
 mod snapshot;
 mod stress;
 

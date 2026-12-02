@@ -47,6 +47,9 @@ struct NetworkMountState {
     mounted: BTreeMap<u32, MountedNetworkDisk>,
     pending_cleanup_targets: BTreeSet<u32>,
     pending_data_changed_targets: BTreeSet<u32>,
+    /* data-changed 通知可能先于 insert 到达（建盘成功到登记之间）。先按
+       (server_url, session_id) 记下来，insert 时再补标对应 target。 */
+    pending_data_changed_sessions: BTreeSet<(String, u64)>,
 }
 
 impl MountedNetworkDisk {
@@ -98,17 +101,31 @@ impl MountedNetworkDisk {
 
 impl NetworkMountRegistry {
     pub(super) fn insert(&self, target_id: u32, mounted: MountedNetworkDisk) {
-        self.state
-            .lock()
-            .expect("network_mount_state poisoned")
-            .mounted
-            .insert(target_id, mounted);
+        let session_key = (mounted.server_url.clone(), mounted.session.session_id());
+        let mut state = self.state.lock().expect("network_mount_state poisoned");
+        state.mounted.insert(target_id, mounted);
+        /* 通知比登记先到：把这条 target 补进待通知集合。session 记录保留到
+           通知被取走，同一 session 的后续 target 也会一起补标。 */
+        if state.pending_data_changed_sessions.contains(&session_key) {
+            state.pending_data_changed_targets.insert(target_id);
+        }
     }
 
     pub(super) fn take(&self, target_id: u32) -> Option<MountedNetworkDisk> {
         let mut state = self.state.lock().expect("network_mount_state poisoned");
         state.pending_data_changed_targets.remove(&target_id);
-        state.mounted.remove(&target_id)
+        let removed = state.mounted.remove(&target_id);
+        if let Some(mounted) = &removed {
+            let session_key = (mounted.server_url.clone(), mounted.session.session_id());
+            let session_still_mounted = state.mounted.values().any(|other| {
+                other.server_url == session_key.0
+                    && other.session.session_id() == session_key.1
+            });
+            if !session_still_mounted {
+                state.pending_data_changed_sessions.remove(&session_key);
+            }
+        }
+        removed
     }
 
     pub(super) fn mark_for_cleanup(&self, target_id: u32) {
@@ -166,24 +183,24 @@ impl NetworkMountRegistry {
     }
 
     pub(super) fn mark_session_data_changed(&self, server_url: &str, session_id: u64) {
-        let target_ids = {
-            let state = self.state.lock().expect("network_mount_state poisoned");
-            state
-                .mounted
-                .iter()
-                .filter_map(|(target_id, mounted)| {
-                    if mounted.server_url == server_url
-                        && mounted.session.session_id() == session_id
-                    {
-                        Some(*target_id)
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-
         let mut state = self.state.lock().expect("network_mount_state poisoned");
+        /* 只要收到 session 通知就先记下来：同 session 可能已有 target 挂载，
+           同时还有 target 在建盘、尚未 insert。先记 session，insert 时才能
+           给后到的 target 补标；通知被实际消费后再移除。 */
+        state
+            .pending_data_changed_sessions
+            .insert((server_url.to_string(), session_id));
+        let target_ids = state
+            .mounted
+            .iter()
+            .filter_map(|(target_id, mounted)| {
+                if mounted.server_url == server_url && mounted.session.session_id() == session_id {
+                    Some(*target_id)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
         for target_id in target_ids {
             state.pending_data_changed_targets.insert(target_id);
         }
@@ -285,18 +302,27 @@ impl NetworkMountRegistry {
             .remove(&target_id);
     }
 
-    pub(super) fn take_data_changed_target_ids(&self) -> Vec<u32> {
-        let mut state = self.state.lock().expect("network_mount_state poisoned");
-        let target_ids = state
+    /// 查看当前仍处于挂载状态的待通知 target，不消费任何状态。
+    pub(super) fn peek_data_changed_target_ids(&self) -> Vec<u32> {
+        let state = self.state.lock().expect("network_mount_state poisoned");
+        state
             .pending_data_changed_targets
             .iter()
             .copied()
             .filter(|target_id| state.mounted.contains_key(target_id))
-            .collect::<Vec<_>>();
-        for target_id in &target_ids {
-            state.pending_data_changed_targets.remove(target_id);
+            .collect()
+    }
+
+    /// 某 target 已经成功通知给驱动：只消费它自己的待通知记录，并在该
+    /// session 的通知实际送达后移除 pending session。失败的目标不会调用
+    /// 这里，因此下一轮仍能重试。
+    pub(super) fn consume_data_changed_target(&self, target_id: u32) {
+        let mut state = self.state.lock().expect("network_mount_state poisoned");
+        state.pending_data_changed_targets.remove(&target_id);
+        if let Some(mounted) = state.mounted.get(&target_id) {
+            let session_key = (mounted.server_url.clone(), mounted.session.session_id());
+            state.pending_data_changed_sessions.remove(&session_key);
         }
-        target_ids
     }
 
     pub(super) fn ensure_unique_mount(
@@ -405,6 +431,7 @@ impl NetworkMountRegistry {
         state.mounted.clear();
         state.pending_cleanup_targets.clear();
         state.pending_data_changed_targets.clear();
+        state.pending_data_changed_sessions.clear();
         drop(state);
         network.close_all();
     }

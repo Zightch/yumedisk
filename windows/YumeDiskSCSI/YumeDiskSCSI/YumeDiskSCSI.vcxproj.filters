@@ -122,6 +122,27 @@
     <ClCompile Include="queue\lifecycle\lifecycle.c">
       <Filter>Source Files\Queue\Lifecycle</Filter>
     </ClCompile>
+    <ClCompile Include="queue\lifecycle\target\state.c">
+      <Filter>Source Files\Queue\Lifecycle</Filter>
+    </ClCompile>
+    <ClCompile Include="queue\lifecycle\target\pending.c">
+      <Filter>Source Files\Queue\Lifecycle</Filter>
+    </ClCompile>
+    <ClCompile Include="queue\lifecycle\direct_copy\watermark.c">
+      <Filter>Source Files\Queue\Lifecycle</Filter>
+    </ClCompile>
+    <ClCompile Include="queue\lifecycle\direct_copy\barrier.c">
+      <Filter>Source Files\Queue\Lifecycle</Filter>
+    </ClCompile>
+    <ClCompile Include="queue\lifecycle\flush\drain.c">
+      <Filter>Source Files\Queue\Lifecycle</Filter>
+    </ClCompile>
+    <ClCompile Include="queue\lifecycle\flush\stop.c">
+      <Filter>Source Files\Queue\Lifecycle</Filter>
+    </ClCompile>
+    <ClCompile Include="queue\lifecycle\flush\runner.c">
+      <Filter>Source Files\Queue\Lifecycle</Filter>
+    </ClCompile>
     <ClCompile Include="control\control.c">
       <Filter>Source Files\Control</Filter>
     </ClCompile>
@@ -133,9 +154,6 @@
     </ClCompile>
     <ClCompile Include="driver\main.c">
       <Filter>Source Files\Driver</Filter>
-    </ClCompile>
-    <ClCompile Include="media\media.c">
-      <Filter>Source Files\Media</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
@@ -170,6 +188,27 @@
       <Filter>Header Files\Queue\Event</Filter>
     </ClInclude>
     <ClInclude Include="queue\lifecycle\lifecycle.h">
+      <Filter>Header Files\Queue\Lifecycle</Filter>
+    </ClInclude>
+    <ClInclude Include="queue\lifecycle\target\state.h">
+      <Filter>Header Files\Queue\Lifecycle</Filter>
+    </ClInclude>
+    <ClInclude Include="queue\lifecycle\target\pending.h">
+      <Filter>Header Files\Queue\Lifecycle</Filter>
+    </ClInclude>
+    <ClInclude Include="queue\lifecycle\direct_copy\watermark.h">
+      <Filter>Header Files\Queue\Lifecycle</Filter>
+    </ClInclude>
+    <ClInclude Include="queue\lifecycle\direct_copy\barrier.h">
+      <Filter>Header Files\Queue\Lifecycle</Filter>
+    </ClInclude>
+    <ClInclude Include="queue\lifecycle\flush\drain.h">
+      <Filter>Header Files\Queue\Lifecycle</Filter>
+    </ClInclude>
+    <ClInclude Include="queue\lifecycle\flush\stop.h">
+      <Filter>Header Files\Queue\Lifecycle</Filter>
+    </ClInclude>
+    <ClInclude Include="queue\lifecycle\flush\runner.h">
       <Filter>Header Files\Queue\Lifecycle</Filter>
     </ClInclude>
     <ClInclude Include="control\control.h">

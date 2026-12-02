@@ -61,6 +61,152 @@ DiskMediaCompleteRequest(
     DiskFree(Request);
 }
 
+/* 一次直接媒体访问拆成两段，给 reset 一个可同步的边界：
+   1. DiskPrepareMediaStaging 在 worker 的 PASSIVE 上下文锁页，并用
+      MmGetSystemAddressForMdlSafe 取得该范围在系统空间中的非分页映射；
+   2. worker 在 Media.CopyLock 内用这个系统映射做一次已锁页的拷贝。
+   reset 先把已 Started 的请求标成 Aborted（停止标志），再取一次 CopyLock：
+   第 1 段还没结束的请求在闸门内看到 Aborted，跳过拷贝；已经在拷贝的请求
+   由 reset 等它退出 CopyLock 后才返回，介质不会在 reset 之后再被改写。 */
+typedef struct _YUME_MEDIA_STAGING {
+    PMDL Mdl;
+    /* MDL 的系统映射，不是原 section 视图地址：锁页后原视图仍可能是可分页
+       地址，DISPATCH_LEVEL 下不能直接访问。 */
+    PUCHAR MediaVa;
+    PUCHAR DataVa;
+    ULONG Length;
+    BOOLEAN Write;
+} YUME_MEDIA_STAGING, *PYUME_MEDIA_STAGING;
+
+static
+YUME_MEDIA_RESULT
+DiskPrepareMediaStaging(
+    _In_ PYUME_DISK Disk,
+    _In_ UINT64 Lba,
+    _In_ ULONG DataLength,
+    _Inout_updates_bytes_(DataLength) PUCHAR DataBuffer,
+    _In_ BOOLEAN Write,
+    _Out_ PYUME_MEDIA_STAGING Staging
+)
+{
+    PUCHAR mediaBase;
+    UINT64 mediaSize;
+    UINT64 offset;
+    UINT64 sectorSize;
+    KIRQL oldIrql;
+    PMDL mdl;
+    BOOLEAN locked;
+
+    RtlZeroMemory(Staging, sizeof(*Staging));
+    Staging->DataVa = DataBuffer;
+    Staging->Write = Write;
+
+    KeAcquireSpinLock(&Disk->BufferLock, &oldIrql);
+    mediaBase = (PUCHAR)Disk->MediaBase;
+    mediaSize = Disk->MediaSize;
+    sectorSize = Disk->SectorSize;
+    KeReleaseSpinLock(&Disk->BufferLock, oldIrql);
+
+    if (mediaBase == NULL) {
+        return YumeMediaNotMapped;
+    }
+
+    if (DataLength == 0u) {
+        return YumeMediaServed;
+    }
+
+    if (sectorSize == 0u || Lba > (MAXULONGLONG / sectorSize)) {
+        return YumeMediaOutOfRange;
+    }
+
+    offset = Lba * sectorSize;
+    if (offset > mediaSize || (UINT64)DataLength > (mediaSize - offset)) {
+        return YumeMediaOutOfRange;
+    }
+
+    mdl = IoAllocateMdl(mediaBase + offset, DataLength, FALSE, FALSE, NULL);
+    if (mdl == NULL) {
+        return YumeMediaFaulted;
+    }
+
+    /* MmProbeAndLockPages 在缺页失败时抛出异常；锁失败时 MDL 由调用方直接
+       释放，不能再调 MmUnlockPages。 */
+    locked = FALSE;
+    __try {
+        MmProbeAndLockPages(
+            mdl,
+            KernelMode,
+            Write ? IoModifyAccess : IoReadAccess);
+        locked = TRUE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        locked = FALSE;
+    }
+
+    if (!locked) {
+        IoFreeMdl(mdl);
+        return YumeMediaFaulted;
+    }
+
+    Staging->Mdl = NULL;
+    /* 页锁定只保证内容不会被换出，不保证原 section 视图的虚拟地址在
+       DISPATCH_LEVEL 可用。这里仍在 worker 的 PASSIVE 上下文，先用
+       MmGetSystemAddressForMdlSafe 建好 MDL 的非分页系统映射；随后
+       CopyLock 内只用这个地址拷贝，自旋锁内不调用只能在 PASSIVE 的 API。
+       映射失败按介质故障收敛到当前 SRB；MDL 在这里就地释放，Staging->Mdl
+       保持 NULL，调用方的统一释放路径不会二次释放。 */
+    Staging->MediaVa = (PUCHAR)MmGetSystemAddressForMdlSafe(
+        mdl,
+        NormalPagePriority);
+    if (Staging->MediaVa == NULL) {
+        MmUnlockPages(mdl);
+        IoFreeMdl(mdl);
+        return YumeMediaFaulted;
+    }
+
+    Staging->Mdl = mdl;
+    Staging->Length = DataLength;
+    return YumeMediaServed;
+}
+
+/* 调用者持有 Media.CopyLock（DISPATCH_LEVEL）。页已锁，MediaVa 是
+   MmGetSystemAddressForMdlSafe 建好的系统映射，读写都不会缺页；自旋锁内不做
+   任何可能阻塞的调用。 */
+static
+VOID
+DiskCopyMediaStagingLocked(
+    _In_ PYUME_MEDIA_STAGING Staging
+)
+{
+    if (Staging->Length == 0u) {
+        return;
+    }
+
+    if (Staging->Write) {
+        RtlCopyMemory(
+            Staging->MediaVa,
+            Staging->DataVa,
+            (SIZE_T)Staging->Length);
+    } else {
+        RtlCopyMemory(
+            Staging->DataVa,
+            Staging->MediaVa,
+            (SIZE_T)Staging->Length);
+    }
+}
+
+static
+VOID
+DiskReleaseMediaStaging(
+    _Inout_ PYUME_MEDIA_STAGING Staging
+)
+{
+    if (Staging->Mdl != NULL) {
+        MmUnlockPages(Staging->Mdl);
+        IoFreeMdl(Staging->Mdl);
+        Staging->Mdl = NULL;
+    }
+}
+
 static
 VOID
 DiskDrainMediaQueue(
@@ -154,26 +300,51 @@ DiskMediaWorkerThread(
                 disk->Present &&
                 disk->Configured &&
                 !disk->Removing) {
-                result = DiskMediaTransfer(
-                    disk,
-                    request->Lba,
-                    request->DataLength,
-                    (PUCHAR)request->Srb->DataBuffer,
-                    request->Write);
-                switch (result) {
-                case YumeMediaServed:
-                    status = STATUS_SUCCESS;
-                    completed = request->DataLength;
-                    break;
-                case YumeMediaOutOfRange:
-                    status = STATUS_INVALID_PARAMETER;
-                    break;
-                case YumeMediaFaulted:
-                    status = STATUS_IO_DEVICE_ERROR;
-                    break;
-                default:
-                    status = STATUS_DEVICE_NOT_CONNECTED;
-                    break;
+                if (InterlockedCompareExchange(&request->Aborted, 0, 0) != 0) {
+                    /* reset 已经标停：连调页都不做，直接取消。 */
+                    status = STATUS_CANCELLED;
+                } else {
+                    YUME_MEDIA_STAGING staging;
+                    KIRQL copyIrql;
+                    BOOLEAN copied;
+
+                    result = DiskPrepareMediaStaging(
+                        disk,
+                        request->Lba,
+                        request->DataLength,
+                        (PUCHAR)request->Srb->DataBuffer,
+                        request->Write,
+                        &staging);
+                    copied = FALSE;
+                    switch (result) {
+                    case YumeMediaServed:
+                        /* 拷贝闸门。reset 先置 Aborted 再取 CopyLock，所以这里
+                           要么在 reset 返回前把拷贝做完，要么看到 Aborted 跳过：
+                           不存在“reset 已返回、worker 随后才改介质”的窗口。 */
+                        KeAcquireSpinLock(&worker->CopyLock, &copyIrql);
+                        if (InterlockedCompareExchange(&request->Aborted, 0, 0) == 0) {
+                            DiskCopyMediaStagingLocked(&staging);
+                            copied = TRUE;
+                        }
+                        KeReleaseSpinLock(&worker->CopyLock, copyIrql);
+                        if (copied) {
+                            status = STATUS_SUCCESS;
+                            completed = request->DataLength;
+                        } else {
+                            status = STATUS_CANCELLED;
+                        }
+                        break;
+                    case YumeMediaOutOfRange:
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    case YumeMediaFaulted:
+                        status = STATUS_IO_DEVICE_ERROR;
+                        break;
+                    default:
+                        status = STATUS_DEVICE_NOT_CONNECTED;
+                        break;
+                    }
+                    DiskReleaseMediaStaging(&staging);
                 }
             }
 
@@ -420,6 +591,10 @@ DiskInitializeMediaWorker(
 
         disk = &extension->Disk[index];
         KeInitializeSpinLock(&disk->Media.QueueLock);
+        KeInitializeSpinLock(&disk->Media.CopyLock);
+        /* 锁外 DIRECT ACK 拷贝的跟踪链。只在初始化时清空：target 复用不
+           重置它，旧实例的拷贝结束后会自己摘除条目。 */
+        InitializeListHead(&disk->Media.DirectCopyRequests);
         InitializeListHead(&disk->Media.Queue);
         KeInitializeEvent(&disk->Media.Event, NotificationEvent, FALSE);
         KeInitializeEvent(&disk->Media.StartEvent, NotificationEvent, FALSE);
@@ -519,8 +694,9 @@ DiskCancelQueuedMediaRequests(
     disk = &extension->Disk[TargetId];
     InitializeListHead(&local);
 
-    /* 只摘还没开始的请求；worker 已经标记 Started 的那一笔由 worker 自己
-       结算，这里动它会让同一笔 SRB 完成两次。 */
+    /* 还没开始的请求直接摘走、由这里完成。已经 Started 的那一笔由 worker
+       结算，这里只标 Aborted：worker 在锁页之后、拷贝之前复查该标志，看到
+       置位就跳过介质访问并按取消完成。两条路径不会完成同一笔 SRB。 */
     KeAcquireSpinLock(&disk->Media.QueueLock, &oldIrql);
     entry = disk->Media.Queue.Flink;
     while (entry != &disk->Media.Queue) {
@@ -529,14 +705,25 @@ DiskCancelQueuedMediaRequests(
 
         next = entry->Flink;
         request = CONTAINING_RECORD(entry, YUME_MEDIA_REQUEST, Link);
-        if (!request->Started &&
-            (Instance == 0ull || request->Instance == Instance)) {
-            RemoveEntryList(entry);
-            InsertTailList(&local, entry);
+        if (Instance == 0ull || request->Instance == Instance) {
+            if (!request->Started) {
+                RemoveEntryList(entry);
+                InsertTailList(&local, entry);
+            } else {
+                InterlockedExchange(&request->Aborted, 1);
+            }
         }
         entry = next;
     }
     KeReleaseSpinLock(&disk->Media.QueueLock, oldIrql);
+
+    /* 已经进入拷贝闸门的那一笔不能被标志打断，只能等它退出 CopyLock。
+       拷贝在 DISPATCH_LEVEL 持锁完成（页已锁、不阻塞），所以这里的自旋有界；
+       worker 持锁时同 CPU 不会被本路径抢占，不会自锁。取锁顺序
+       WriteQueueLock（已释放）-> Media.CopyLock，和 worker 只取 CopyLock
+       之间没有嵌套。 */
+    KeAcquireSpinLock(&disk->Media.CopyLock, &oldIrql);
+    KeReleaseSpinLock(&disk->Media.CopyLock, oldIrql);
 
     while (!IsListEmpty(&local)) {
         PYUME_MEDIA_REQUEST request;

@@ -16,18 +16,10 @@ typedef enum _YUME_MEDIA_RESULT {
     YumeMediaFaulted = 3
 } YUME_MEDIA_RESULT;
 
-/* Copy a request between an SRB buffer and the mapped media view. The caller
-   runs in the PASSIVE_LEVEL media worker. The view stays pageable: the copy
-   range is probed and locked for the duration of the copy, and a lock failure
-   is reported as YumeMediaFaulted instead of escaping as an exception. */
-YUME_MEDIA_RESULT
-DiskMediaTransfer(
-    _In_ PYUME_DISK Disk,
-    _In_ UINT64 Lba,
-    _In_ ULONG DataLength,
-    _Inout_updates_bytes_(DataLength) PUCHAR DataBuffer,
-    _In_ BOOLEAN Write
-);
+/* Copy a request between an SRB buffer and the mapped media view. The worker
+   path in worker.c locks the range in the PASSIVE media worker, takes the
+   MDL's system address, and copies under Media.CopyLock; there is no second
+   transfer entry point. */
 
 /* 初始化每个 target 的直写队列和建线程 work item；线程等到该盘拿到
    section 视图后才按需创建。 */
@@ -49,8 +41,10 @@ DiskShutdownMediaWorker(
     _In_ PVOID DeviceExtension
 );
 
-/* reset/abort：把该 target 还没开始处理的直接媒体请求从队列里摘出来，由
-   调用方在锁外按给定状态完成。Instance 为 0 时摘除所有实例的请求。 */
+/* reset/abort：还没开始的直接媒体请求从队列摘出，由调用方在锁外按给定
+   状态完成；已经 Started 的请求标成 Aborted，由 worker 在锁页之后、拷贝
+   之前看到并跳过，返回前再取一次 Media.CopyLock，保证已经在拷贝的那一笔
+   先结束。Instance 为 0 时处理所有实例的请求。 */
 VOID
 DiskCancelQueuedMediaRequests(
     _In_ PVOID DeviceExtension,

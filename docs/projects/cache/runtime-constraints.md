@@ -15,8 +15,13 @@
 
 ## 宿主接口范围
 
-- `ro` 路径不创建 cache 状态、不启动 worker。
-- `rw` 路径才接入 cache。
+- 默认 `ro` 路径走 `Direct`：不创建 cache 状态、不启动 cache worker。
+- 可写盘在 `cache_enabled=true` 时接入 cache；`cache_enabled=false` 时同样走 `Direct`。
+- 显式例外：`NetworkMedia::bind_with_cache_policy(..., allow_cache_on_read_only=true)`
+  且 `cache_enabled=true` 时，只读盘也构建 cache 并进入 `CachedRw`；`write_locked`
+  仍在入口按只读拒绝，cache 只保存读块。该路径仅用于 `rust-cli` 开发者验证，
+  `bind()` 默认不启用，产品默认只读盘仍走 `Direct`。开关说明、失效边界和
+  `tauri-client` 暴露范围见 [rust-cli network](../rust-cli/network.md)。
 - `cache` 左侧继续接受任意 `offset + len`。
 - `cache` 右侧 `DiskSession::read_at/write_at` 接受任意 offset/length；
   块对齐只存在于 resident 的块模型，不是传输协议约束。
@@ -80,21 +85,24 @@ flush 派发门槛只有两条：写覆盖整块、请求达到 `large_write_byp
 ## flush 资源语义
 
 - flush pending/inflight 只保存在内存，不落文件、不使用临时目录。
-- pending 与 inflight 内部都保持范围互不重叠。
-- pending 与 inflight 之间也不重叠；重叠提交必须等待。
+- pending 与 inflight 内部都保持范围互不重叠；两者之间也不重叠，重叠提交必须等待。
 - 与 inflight 重叠的提交在 `state_changed` 上等待，ack 后继续。
-- pending 合并采用“后提交覆盖先提交”，`due_at` 取范围内最早值，后写不延长。
-- pending 字节超过 `flush_pending_limit_bytes` 时提交阻塞，scheduler 先发最老范围。
+- 前台提交和后台扫描遵守同一个 `flush_pending_limit_bytes`；超过容量时
+  scheduler 至少派发一个最老范围，提交/扫描不能无界地把脏数据搬进 pending。
 - 单批派发受 `flush_batch_max_bytes` 软约束；单个超大范围不拆分，
   由传输层继续按 `64 KiB` 拆帧。
 - `flush_io_parallelism` 只表示 send worker 数。
 - ack 立即删除范围并释放容量；ack 之后的新读 miss 走远端。
-- flush 失败的范围退回 pending 并保留原 `due_at`，下一轮重试。
+- 远端写只由 send worker 发起。
+
+flush 组件内部的合并、计费、展平与重试细节见 [flush.md](./flush.md)。
 
 ## 同步重 I/O 执行范围
 
 - 前台允许做：touched 计算、resident copy/patch、flush 内存提交、
   等待 / enqueue / retry。
+- 前台也会同步执行远端读：large read 旁路和多块缺失的跨度读直接占用调用线程，
+  而不是 enqueue 给 exec worker；它们同样经过统一执行口并受 `HeavyIoGate` 约束。
 - 所有 right 同步 I/O 都必须经过 [execution](./execution.md) 的统一执行口。
 - 所有这类 I/O 统一受 `HeavyIoGate(global / right)` 预算约束。
 

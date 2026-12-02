@@ -1,134 +1,19 @@
-**/.idea/
-**/__pycache__/
-**/.venv/
-**/.pytest_cache/
-**/.mypy_cache/
-**/.vscode/
-**/.devcontainer/
-**/.vs/
-**/.codebuddy/
-**/.cursor/
-**/typings/
+# Root-level build, runtime and cache outputs
+/target/
+/out/
+/tmp/
+/storage/
+/symbol/
+/symbol.txt
+/.tmp-*
 
-# build artifacts
-**/build
-**/build-*
-**/build_*
-**/.build
-**/.build-*
-**/.build_*
-**/out
-**/out-*
-**/out_*
-**/.out
-**/.out-*
-**/.out_*
-**/dist
-**/dist-*
-**/dist_*
-**/.dist
-**/.dist-*
-**/.dist_*
+# Local tool state at the repository root
+/.idea/
+/.codebuddy/
+/.vscode/
+/.vs/
+/.claude/
 
-# temporary files
+# OS metadata
 **/.DS_Store
 **/Thumbs.db
-**/*.user
-**/*.suo
-**/tmp
-**/tmp-*
-**/tmp_*
-**/.tmp
-**/.tmp-*
-**/.tmp_*
-**/Temporary
-!docs/tmp
-
-# cmake, vs
-**/cmake-build-*/
-**/CMakePresets.json
-**/CMakeUserPresets.json
-**/CMakeSettings.json
-**/env.cmake
-**/x64/
-**/Win32/
-**/ARM64/
-**/ipch/
-**/*.tlog/
-*.VC.db
-*.VC.VC.opendb
-*.sdf
-*.opensdf
-*.aps
-
-# MSVC / WDK intermediates (safe outside platform dirs too)
-*.obj
-*.pdb
-*.iobj
-*.ipdb
-*.ilk
-*.idb
-*.tlog
-*.recipe
-*.lastbuildstate
-*.FileListAbsolute.txt
-*.exp
-*.sys
-*.cat
-
-# YumeDiskCert: keep generators, never commit certificate/key material
-windows/YumeDiskCert/**/*.cer
-windows/YumeDiskCert/**/*.crt
-windows/YumeDiskCert/**/*.key
-windows/YumeDiskCert/**/*.pem
-windows/YumeDiskCert/**/*.pfx
-windows/YumeDiskCert/**/*.p12
-windows/YumeDiskCert/**/*.pvk
-windows/YumeDiskCert/**/*.spc
-
-# npm, pnpm
-**/node_modules/
-
-# rust
-**/target/
-**/gen/
-**/vortex-draw/output/
-
-# tauri
-**/.tauri/
-**/.cache/
-**/.turbo/
-**/coverage/
-
-**/*.pcap
-**/*.pcapng
-**/*.elf
-**/*.map
-**/*.log
-**/*.bin
-**/*.exe
-**/*.dll
-**/*.etl
-**/*.sr
-**/*.cer
-**/*.lib
-**/*.a
-
-# lock files
-**/*.lock
-**/*-lock.*
-!**/Cargo.lock
-!**/package-lock.json
-!**/pnpm-lock.yaml
-
-# go
-**/go.sum
-!compact/go/go.sum
-
-# Project-local runtime / assets
-symbol/
-symbol.txt
-/storage/
-
-# Windows Driver Policy backup produced by Remove-WindowsDriverPolicy.ps1
-windows/shared/WindowsDriverPolicyBackup/

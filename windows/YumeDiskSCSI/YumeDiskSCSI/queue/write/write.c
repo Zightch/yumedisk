@@ -16,6 +16,7 @@ DiskBitmapWordCount(
 static
 NTSTATUS
 DiskSettleWriteAckRange(
+    _In_ PDEVICE_CONTEXT Extension,
     _In_ PYUME_DISK Disk,
     _In_ const YUMEDISK_WRITE_ACK_RANGE* Range,
     _Inout_ PLIST_ENTRY DeferredWriteCompletions
@@ -25,7 +26,6 @@ static
 PYUME_WRITE_REQUEST
 DiskAllocWriteRequest(
     _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ UINT64 EventId,
     _In_ UINT64 Lba,
     _In_ ULONG BlockCount,
     _In_ ULONG DataLength,
@@ -53,7 +53,11 @@ DiskAllocWriteRequest(
 
     RtlZeroMemory(request, allocationSize);
     request->Srb = Srb;
-    request->EventId = EventId;
+    /* EventId 不在这里取：取号必须和插入 PendingWrites 在同一把
+       WriteQueueLock 里完成（见 DiskQueueWriteSrb），否则 flush 可能取到
+       已包含这笔的水位却还看不到它。Queued 由入队路径置位。 */
+    request->EventId = 0ull;
+    request->ReferenceCount = 1;
     request->BaseLba = Lba;
     request->BlockCount = BlockCount;
     request->TotalBytes = DataLength;
@@ -144,7 +148,10 @@ DiskFindWriteRequestByEventIdLocked(
 /* Settle one write request. Same rule as DiskCompleteReadRequest: a request is
    settled at most once, and only while it still carries its own signature. A
    second settle would complete one SRB twice (disk Event 11,
-   RaidUnitCompleteRequest bugcheck), so it is counted and dropped instead. */
+   RaidUnitCompleteRequest bugcheck), so the SRB completion is skipped and only
+   the caller's reference is returned. Every caller owns one reference; this
+   routine always returns that reference, even when another path already
+   completed the SRB. */
 VOID
 DiskCompleteWriteRequest(
     _In_ PVOID DeviceExtension,
@@ -156,21 +163,33 @@ DiskCompleteWriteRequest(
     extension = (PDEVICE_CONTEXT)DeviceExtension;
 
     if (Request->Signature != YUME_WRITE_REQUEST_SIGNATURE) {
+        /* 另一条路径已经完成并清了签名。内存因调用者的引用还活着，只需
+           归还这一份引用。 */
+        DiskReleaseWriteRequest(Request);
         return;
     }
 
-    if (InterlockedExchange(&Request->Completed, TRUE) != FALSE) {
-        return;
+    if (InterlockedExchange(&Request->Completed, TRUE) == FALSE) {
+        if (NT_SUCCESS(Request->FinalStatus)) {
+            DiskCompleteScsiSrb(DeviceExtension, Request->Srb, STATUS_SUCCESS, Request->TotalBytes);
+        } else {
+            DiskCompleteScsiSrb(DeviceExtension, Request->Srb, Request->FinalStatus, 0);
+        }
+
+        Request->Signature = 0u;
     }
 
-    if (NT_SUCCESS(Request->FinalStatus)) {
-        DiskCompleteScsiSrb(DeviceExtension, Request->Srb, STATUS_SUCCESS, Request->TotalBytes);
-    } else {
-        DiskCompleteScsiSrb(DeviceExtension, Request->Srb, Request->FinalStatus, 0);
-    }
+    DiskReleaseWriteRequest(Request);
+}
 
-    Request->Signature = 0u;
-    DiskFree(Request);
+VOID
+DiskReleaseWriteRequest(
+    _In_ PYUME_WRITE_REQUEST Request
+)
+{
+    if (InterlockedDecrement(&Request->ReferenceCount) == 0) {
+        DiskFree(Request);
+    }
 }
 
 /* 挑一个装得下这一片的、容量最小的已投批，并在锁内占下一个槽（NextSlot++
@@ -520,6 +539,7 @@ DiskHandleWriteBatchIoctl(
             NTSTATUS rangeStatus;
 
             rangeStatus = DiskSettleWriteAckRange(
+                extension,
                 disk,
                 &ranges[rangeIndex],
                 &deferredWriteCompletions);
@@ -608,10 +628,11 @@ DiskQueueWriteSrb(
     }
 
     disk = &extension->Disk[TargetId];
-    /* 弹出等待中的写单独返回 STATUS_CANCELLED，由 SCSI 入口映射成
-       ABORTED COMMAND：上层直接报错，不会把设备摘掉后重试。
-       Removing / Present 变化的拒绝仍按设备不存在处理。 */
-    if (DiskIsEjectPending(disk)) {
+    /* 弹出等待或 reset 暂停期间不再接收批量写：返回 STATUS_CANCELLED，
+       由 SCSI 入口映射成 ABORTED COMMAND。入口这次读只是快速拒绝，锁内
+       还会再查一次；reset 的暂停从取水位之前开始，覆盖所有写入口，因此
+       暂停之后不会再有 EventId > 水位的写进入 PendingWrites。 */
+    if (DiskIsEjectPending(disk) || disk->DirectWritePause != 0) {
         return STATUS_CANCELLED;
     }
     if (disk->Removing || !disk->Present || !disk->Configured) {
@@ -620,7 +641,6 @@ DiskQueueWriteSrb(
 
     request = DiskAllocWriteRequest(
         Srb,
-        DiskNextEventId(extension),
         Lba,
         BlockCount,
         DataLength,
@@ -630,9 +650,11 @@ DiskQueueWriteSrb(
     }
 
     KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
-    /* 弹出等待在写队列锁内置位：这里在同一把锁下复查，已通过入口检查但还
-       没入队的写不会落进一次已经开始的排空。 */
-    if (DiskIsEjectPending(disk)) {
+    /* 弹出等待和 reset 暂停都在写队列锁内复查：入口检查通过后、真正入队
+       前，reset 可能已经暂停并取过水位；这次写不能拿着更大的 EventId 溜进
+       PendingWrites，否则它被 reset 摘除后仍可能在锁外复制，等待按水位过滤
+       会漏掉它。Removing / Present 变化的拒绝仍按设备不存在处理。 */
+    if (DiskIsEjectPending(disk) || disk->DirectWritePause != 0) {
         KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
         DiskFree(request);
         return STATUS_CANCELLED;
@@ -642,6 +664,15 @@ DiskQueueWriteSrb(
         DiskFree(request);
         return STATUS_DEVICE_NOT_CONNECTED;
     }
+    /* 取号和入队必须同处这一个临界区：flush/弹出在 WriteQueueLock 下取
+       NextEventId 水位，再在下一轮扫描 PendingWrites。若先取号、后入队，
+       水位可能已经包含这笔写而扫描还看不到它，SYNCHRONIZE CACHE 会提前
+       判定排空。直写路径（DiskMediaTryServe）也遵循同一规则。 */
+    request->EventId = DiskNextEventId(extension);
+    /* 实例号在写队列锁内取快照：DIRECT ACK 屏障按 EventId 水位加实例号
+       过滤，target 复用后旧请求仍带着入队时的实例号。 */
+    request->Instance = DiskSnapshotInstance(disk);
+    InterlockedExchange(&request->Queued, TRUE);
     InsertTailList(&disk->Queue.PendingWrites, &request->Link);
     disk->Queue.PendingWriteCount++;
     KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
@@ -655,25 +686,50 @@ DiskQueueWriteSrb(
    it. Returns the range status; the caller turns a failure into either a
    per-range failure entry (standalone ack command) or an aggregate count
    (piggybacked on a write batch). The spin lock is dropped before anything
-   completes, so this is safe on every control path. */
+   completes, so this is safe on every control path.
+
+   锁顺序/IRQL：只取 Disk->Queue.WriteQueueLock；锁外只做一次宿主映射到介质
+   的 RtlCopyMemory，不再取任何自旋锁。本函数跑在提交 ACK 的 PASSIVE 上下文，
+   减计数时才短暂把 IRQL 抬到 DISPATCH。
+   引用/计数时序：
+   - 每个 direct ACK 在锁内先 DirectCopiesPending++、多拿一份引用，再锁外
+     拷贝；拷贝结束回同一把锁 DirectCopiesPending--。请求只有在
+     AckedCount == TotalSeq 且 DirectCopiesPending == 0 时才离开
+     PendingWrites，因此先记账的拷贝结束得早不会提前完成请求，最后一片先
+     记账也不会抢在更早的拷贝前面摘除。
+   - 摘除后队列所有权引用交给 DeferredWriteCompletions；拷贝自己的引用由
+     拷贝线程归还。reset 已把请求摘走（Queued 为假）时，最后一个拷贝负责
+     按 reset 写好的 FinalStatus 完成 SRB，Completed 挡住重复完成。 */
 static
 NTSTATUS
 DiskSettleWriteAckRange(
+    _In_ PDEVICE_CONTEXT Extension,
     _In_ PYUME_DISK Disk,
     _In_ const YUMEDISK_WRITE_ACK_RANGE* Range,
     _Inout_ PLIST_ENTRY DeferredWriteCompletions
 )
 {
+    PYUME_WRITE_REQUEST request;
     PYUME_WRITE_REQUEST completedRequest;
     NTSTATUS rangeStatus;
     KIRQL oldIrql;
     UINT64 endSeq64;
     BOOLEAN copyDirect;
+    BOOLEAN copyCounted;
+    BOOLEAN removedByCopy;
+    BOOLEAN completeAborted;
+    BOOLEAN releaseQueueRef;
+    ULONG seq;
 
+    request = NULL;
     completedRequest = NULL;
     rangeStatus = STATUS_SUCCESS;
     endSeq64 = (UINT64)Range->SeqBase + Range->SeqCount;
     copyDirect = FALSE;
+    copyCounted = FALSE;
+    removedByCopy = FALSE;
+    completeAborted = FALSE;
+    releaseQueueRef = FALSE;
 
     if (Range->EventId == 0 ||
         Range->SeqCount == 0 ||
@@ -695,48 +751,85 @@ DiskSettleWriteAckRange(
     }
 
     KeAcquireSpinLock(&Disk->Queue.WriteQueueLock, &oldIrql);
-    {
-        PYUME_WRITE_REQUEST request;
-        ULONG seq;
+    request = DiskFindWriteRequestByEventIdLocked(&Disk->Queue, Range->EventId);
+    if (request == NULL) {
+        rangeStatus = STATUS_NOT_FOUND;
+    } else if (!NT_SUCCESS(DiskInitializeWriteRequestLocked(request, Disk->Queue.WriteSlotPayloadBytes))) {
+        rangeStatus = STATUS_INVALID_PARAMETER;
+    } else if (endSeq64 > request->TotalSeq || endSeq64 > request->NextIssueSeq) {
+        rangeStatus = STATUS_INVALID_PARAMETER;
+    } else {
+        for (seq = Range->SeqBase; seq < (ULONG)endSeq64; ++seq) {
+            if (RtlCheckBit(&request->AckedBitmap, seq)) {
+                rangeStatus = STATUS_INVALID_PARAMETER;
+                break;
+            }
+        }
 
-        request = DiskFindWriteRequestByEventIdLocked(&Disk->Queue, Range->EventId);
-        if (request == NULL) {
-            rangeStatus = STATUS_NOT_FOUND;
-        } else if (!NT_SUCCESS(DiskInitializeWriteRequestLocked(request, Disk->Queue.WriteSlotPayloadBytes))) {
-            rangeStatus = STATUS_INVALID_PARAMETER;
-        } else if (endSeq64 > request->TotalSeq || endSeq64 > request->NextIssueSeq) {
-            rangeStatus = STATUS_INVALID_PARAMETER;
-        } else {
+        if (NT_SUCCESS(rangeStatus)) {
             for (seq = Range->SeqBase; seq < (ULONG)endSeq64; ++seq) {
-                if (RtlCheckBit(&request->AckedBitmap, seq)) {
-                    rangeStatus = STATUS_INVALID_PARAMETER;
-                    break;
-                }
+                RtlSetBits(&request->AckedBitmap, seq, 1);
             }
 
-            if (NT_SUCCESS(rangeStatus)) {
-                for (seq = Range->SeqBase; seq < (ULONG)endSeq64; ++seq) {
-                    RtlSetBits(&request->AckedBitmap, seq, 1);
-                }
+            request->AckedCount += Range->SeqCount;
 
-                request->AckedCount += Range->SeqCount;
-
-                if (!NT_SUCCESS(Range->IoStatus)) {
-                    request->FinalStatus = Range->IoStatus;
-                    RemoveEntryList(&request->Link);
-                    Disk->Queue.PendingWriteCount--;
-                    DiskResetWriteSlotShapeLocked(&Disk->Queue);
-                    completedRequest = request;
-                } else if (request->AckedCount == request->TotalSeq) {
-                    RemoveEntryList(&request->Link);
-                    Disk->Queue.PendingWriteCount--;
-                    DiskResetWriteSlotShapeLocked(&Disk->Queue);
-                    completedRequest = request;
+            /* 先加计数再放锁：reset 的水位扫描在同一把锁下，能看到“已经
+               决定拷贝、还没开始拷”的请求。每个拷贝各拿一份引用，reset 或
+               失败路径释放队列所有权后，拷贝线程仍能安全访问请求。 */
+            if (copyDirect) {
+                request->DirectCopiesPending += 1;
+                if (!request->CopyTracked) {
+                    InsertTailList(
+                        &Disk->Media.DirectCopyRequests,
+                        &request->CopyLink);
+                    request->CopyTracked = TRUE;
                 }
+                InterlockedIncrement(&request->ReferenceCount);
+                copyCounted = TRUE;
+            }
+
+            if (!NT_SUCCESS(Range->IoStatus)) {
+                /* 失败：先写 FinalStatus 并摘队（Queued=FALSE），但不能在这里
+                   完成 SRB：更早的成功分片可能正在锁外把字节写进介质，此时
+                   向上层报失败会允许它重试，而旧拷贝随后才落盘，覆盖重试的
+                   结果。计数为 0 时把队列所有权引用交给延迟完成链；否则在
+                   锁外归还队列所有权，由最后一个拷贝走 completeAborted 按
+                   失败状态完成。每条路径各持有自己的引用，Completed 挡住
+                   重复完成。
+                   “失败分片先到、成功拷贝后结束”由最后一个拷贝完成；
+                   “成功拷贝先结束、最后失败分片到达”时计数已为 0，由本
+                   分支直接交给延迟完成链。 */
+                request->FinalStatus = Range->IoStatus;
+                RemoveEntryList(&request->Link);
+                InterlockedExchange(&request->Queued, FALSE);
+                Disk->Queue.PendingWriteCount--;
+                DiskResetWriteSlotShapeLocked(&Disk->Queue);
+                if (request->DirectCopiesPending == 0) {
+                    completedRequest = request;
+                } else {
+                    releaseQueueRef = TRUE;
+                }
+            } else if (request->AckedCount == request->TotalSeq &&
+                       request->DirectCopiesPending == 0) {
+                /* 最后一笔不是 direct（或 direct 拷贝已在别的线程结束），
+                   并且没有未完成的拷贝：现在才离开 PendingWrites。direct 的
+                   最后一笔刚加过计数，不会走到这里。 */
+                RemoveEntryList(&request->Link);
+                InterlockedExchange(&request->Queued, FALSE);
+                Disk->Queue.PendingWriteCount--;
+                DiskResetWriteSlotShapeLocked(&Disk->Queue);
+                completedRequest = request;
             }
         }
     }
     KeReleaseSpinLock(&Disk->Queue.WriteQueueLock, oldIrql);
+
+    /* 失败分片先到、成功拷贝还没结束时，队列所有权在这里归还；请求至少
+       被一个尚未结束的拷贝引用撑着，最后一个拷贝会按 FinalStatus 完成 SRB。
+       从这里起不再访问 request。 */
+    if (releaseQueueRef) {
+        DiskReleaseWriteRequest(request);
+    }
 
     if (!NT_SUCCESS(rangeStatus)) {
         return rangeStatus;
@@ -746,13 +839,51 @@ DiskSettleWriteAckRange(
        pointed MediaVa at its backing store. Copy it here, on the submitter's
        thread and in the submitter's process context, after the bookkeeping
        above confirmed this range was settled for the first time. A duplicate
-       ack is rejected inside the lock, so it never reaches this copy, and the
-       SRB completion below is deferred until after the payload is in place. */
-    if (copyDirect) {
+       ack is rejected inside the lock, so it never reaches this copy. */
+    if (copyCounted) {
         RtlCopyMemory(
             (PVOID)(ULONG_PTR)Range->MediaVa,
             (const VOID*)(ULONG_PTR)Range->SourceVa,
             (SIZE_T)Range->DataLength);
+
+        /* 介质已经写完，回锁内归还这次拷贝的计数。只有计数归零、且所有
+           分片都已 ack 才摘除；最后一个结束的拷贝负责摘除并完成。 */
+        KeAcquireSpinLock(&Disk->Queue.WriteQueueLock, &oldIrql);
+        if (request->DirectCopiesPending != 0) {
+            request->DirectCopiesPending -= 1;
+        }
+        if (request->DirectCopiesPending == 0) {
+            if (request->CopyTracked) {
+                RemoveEntryList(&request->CopyLink);
+                request->CopyTracked = FALSE;
+            }
+
+            if (InterlockedCompareExchange(&request->Queued, TRUE, TRUE) == TRUE) {
+                if (request->AckedCount == request->TotalSeq) {
+                    /* 最后一个拷贝负责摘除：队列所有权引用交给延迟完成链，
+                       本线程只归还自己的拷贝引用。 */
+                    RemoveEntryList(&request->Link);
+                    InterlockedExchange(&request->Queued, FALSE);
+                    Disk->Queue.PendingWriteCount--;
+                    DiskResetWriteSlotShapeLocked(&Disk->Queue);
+                    removedByCopy = TRUE;
+                }
+            } else {
+                /* reset/失败路径已经摘走并写好 FinalStatus：由最后一个拷贝
+                   完成 SRB，本线程的引用交给完成路径归还。 */
+                completeAborted = TRUE;
+            }
+        }
+        KeReleaseSpinLock(&Disk->Queue.WriteQueueLock, oldIrql);
+
+        if (removedByCopy) {
+            InsertTailList(DeferredWriteCompletions, &request->Link);
+            DiskReleaseWriteRequest(request);
+        } else if (completeAborted) {
+            DiskCompleteWriteRequest(Extension, request);
+        } else {
+            DiskReleaseWriteRequest(request);
+        }
     }
 
     if (completedRequest != NULL) {
@@ -801,6 +932,7 @@ DiskHandleWriteAckBatchIoctl(
         NTSTATUS rangeStatus;
 
         rangeStatus = DiskSettleWriteAckRange(
+            extension,
             disk,
             &batch->Ranges[index],
             DeferredWriteCompletions);

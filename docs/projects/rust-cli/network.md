@@ -93,6 +93,11 @@ NetworkRuntime::open_session(NetworkSessionRequest)
   记录，需要用服务端 pcap 对比。
 - `start` 不写 `path=` 时，默认写到系统临时目录的
   `yumedisk-diskcap-<unix-ns>.ydcap`。
+- `debug capture start|stop|status` 的输出固定带 `error=...`：`-` 表示没有错误；
+  非 `-` 表示采集写或收尾 flush 失败，此时输出的 `records` / `payload_bytes`
+  不代表完整落盘。
+- 已经存在活动采集时重复 `start` 返回 `capture-already-active`，不会截断当前活动
+  文件，也不会碰另一个 `path=` 指向的文件。
 - `.ydcap` 是二进制格式：24 字节头（`YDCAP1\0\0`、version、header size、
   record size、flags），每条记录 72 字节头加 payload；记录包含序号、墙钟
   起止时间、单调时钟、耗时、偏移、target、操作、介质路径、状态、逻辑长度和
@@ -108,8 +113,11 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 - `auth` 省略 `rocache` 时默认 `false`；只读盘继续走 Direct，不构建 cache
 - `rocache=true` 仅在远端 `read_only == true` 时生效，通过
   `NetworkMedia::bind_with_cache_policy` 强制只读盘进入 `CachedRw` 读缓存；
-  `write_locked` 仍在入口按 `read_only` 拒绝，cache 不会接受写。这个开关只用于
-  联调对照，`tauri-client` 不暴露，产品默认行为不变
+  `write_locked` 仍在入口按 `read_only` 拒绝，cache 不会接受写。这个开关仅用于
+  `rust-cli` 开发者验证系统读写经过 cache 后会变成什么，不是产品只读缓存；
+  `tauri-client` 不暴露，也不承诺跨盘或其他会话修改远端后本地缓存会失效，或系统
+  重读一定拿到新值。产品默认只读盘仍走 `Direct`。
+- 只读 `rocache` 的 `data-changed` 通知只转发给驱动，不做本地缓存失效
 - TLS 只由目标 `server_url` 的 scheme 决定：`zydn` 为明文，`zydns` 为 TLS before Hello
 - network-core 使用 `rustls-native-certs` 加载系统 CA 池，并按 endpoint 主机名或 IP SAN 校验证书
 - 连接池按规范化 `server_url` 隔离，`zydn` 与 `zydns` 不会静默复用同一连接
@@ -147,7 +155,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 `CachedRw` 路径固定约定为：
 
 - 默认只在 `metadata.read_only == false && auth cache=true` 时接入 `cache`；
-  `auth rocache=true` 是只读盘强制接入的联调例外
+  `auth rocache=true` 是只读盘仅供开发者验证的例外，不进入 `tauri-client`
 - 接入 `cache` 时使用当次 bind 时刻的 `cc` 默认参数
 - `cache` 右侧 `DiskSessionAtIo` 接受任意 offset/length；实际容量按 cache block size 视为一个向上对齐后的逻辑尾块，仅用于块装载和短尾读写
 - 命中最后一个不足整块的尾块时，读路径只拉取实际前缀并在本地补 `0`；写路径只推送实际前缀，超出实际 EOF 的尾部直接丢弃

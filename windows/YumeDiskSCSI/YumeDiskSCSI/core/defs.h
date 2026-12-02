@@ -124,6 +124,23 @@ typedef struct _YUME_DISK_MEDIA_WORKER {
     PVOID DeviceExtension;
     ULONG TargetId;
     KSPIN_LOCK QueueLock;
+    /* 真正访问介质视图的拷贝闸门。worker 在锁定页之后、RtlCopyMemory 之前
+       取这把锁，reset 在标完 Aborted 后也取一次：两者必有一个先拿到锁。
+       worker 先拿到时 reset 等这次拷贝结束才返回；reset 先拿到时 worker
+       醒来后在闸门内看到 Aborted，不再碰介质。锁内只做一次已锁页的拷贝，
+       不嵌套 QueueLock/WriteQueueLock，锁顺序保持独立。 */
+    KSPIN_LOCK CopyLock;
+    /* 正在锁外执行 DIRECT ACK 拷贝的写请求链，经 YUME_WRITE_REQUEST.CopyLink
+       挂入，只在请求的 DirectCopiesPending > 0 期间存在。ACK 在提交者进程
+       上下文里把宿主映射载荷写进介质，不能像 worker 拷贝那样用 CopyLock 把
+       IRQL 抬到 DISPATCH，所以 reset 不抢锁，而是等这些请求的拷贝计数归零。
+       这条链由 Disk->Queue.WriteQueueLock 保护（不是 Media.QueueLock）：
+       DirectCopiesPending 的增减、请求从 PendingWrites 的摘除、以及 reset 的
+       水位扫描都在同一把锁下，reset 不会漏掉“已决定拷贝、还没开始拷”的窗口。
+       target 复用不清这条链：旧实例的请求即使已经离开 PendingWrites，也留在
+       这里直到最后一个拷贝结束；等待端按请求的 EventId 水位过滤，复位之后才
+       被应用的写（EventId 更大）不会算进上一次等待。 */
+    LIST_ENTRY DirectCopyRequests;
     /* worker 对队头只标记 Started 而不摘下，拷贝完成后才摘除：排空水位
        检查因此能看到正在拷贝的那一笔。 */
     LIST_ENTRY Queue;
@@ -188,8 +205,10 @@ typedef struct _YUME_DISK {
     volatile LONG EjectPending;
     /* reset/abort 期间的直写暂停计数：大于 0 时新的直接媒体写不再入队，
        已入队的由 DiskAbortTargetPending 摘除。和 EjectPending 分开，reset
-       的暂停/恢复因此不会误清一次正在进行的弹出。由 WriteQueueLock 保护。 */
-    LONG DirectWritePause;
+       的暂停/恢复因此不会误清一次正在进行的弹出。由 WriteQueueLock 保护；
+       写入口在锁外做一次快速拒绝时需要读它，所以标成 volatile，
+       WriteQueueLock 内的复查仍是最终判定。 */
+    volatile LONG DirectWritePause;
     BOOLEAN ReadOnly;
     BOOLEAN PendingDataChangedUa;
     /* 没有挂起的 event slot 时按 EventKind 分别记录，应用下一次投递 slot 时
@@ -267,9 +286,20 @@ typedef struct _YUME_FLUSH_REQUEST {
        两者来自同一个计数器。 */
     UINT64 WatermarkEventId;
     /* 入队时的 target 实例号：worker 异步交付 StopPending、清 EjectPending
-       之前用它复查 target 是否已经被复用。 */
+       之前用它复查 target 是否已经被复用；DIRECT ACK 屏障也用它区分
+       “这次 reset 保护的旧实例”和复用之后新实例的拷贝。 */
     UINT64 Instance;
+    /* DIRECT ACK 屏障的写事件水位：只等 EventId 不大于该值的锁外拷贝。
+       单 target reset 在 DirectWritePause++ 的同一个 WriteQueueLock 临界区里
+       取这个水位，之后才摘除/结算；总线 reset 先暂停所有 target 再取一次
+       全局水位。之后才被接受的写（EventId 更大）不会拖住本次等待。批量写
+       和直接媒体写共用同一个 NextEventId。 */
+    UINT64 CopyWatermark;
     BOOLEAN Stop;
+    /* reset/abort 的 DIRECT ACK 拷贝屏障：flush worker 在 PASSIVE 上等该
+       target 的旧实例拷贝结束，再完成 reset SRB。超时就按失败完成，不把
+       “还会改介质”的 reset 报成成功。 */
+    BOOLEAN WaitDirectAckCopies;
 } YUME_FLUSH_REQUEST, *PYUME_FLUSH_REQUEST;
 
 /* One direct media SRB waiting for the per-disk PASSIVE_LEVEL media worker.
@@ -282,6 +312,12 @@ typedef struct _YUME_MEDIA_REQUEST {
     /* worker 已经取走队头开始处理：reset/abort 只摘除还没开始的请求，
        已经开始的那笔由 worker 自己结算。由 Media.QueueLock 保护。 */
     BOOLEAN Started;
+    /* reset 要求这笔已 Started 的请求停止：worker 在锁定页之后、真正拷贝
+       之前于 CopyLock 内复查；置位时跳过拷贝，按 STATUS_CANCELLED 完成。
+       reset 先置位再取 CopyLock，因此置位后 worker 不可能再开始新的拷贝。
+       用 Interlocked 写、CopyLock 内 Interlocked 读，避免与 worker 的闸门
+       检查之间出现可见性窗口。 */
+    volatile LONG Aborted;
     UINT64 Instance;
     UINT64 Lba;
     ULONG DataLength;

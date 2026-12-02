@@ -60,7 +60,6 @@ impl<R: AtIo + 'static> Cache<R> {
                 let blocked = state.resident.get(victim_block_index).is_none_or(|entry| {
                     entry.state.load_state != LoadState::Ready
                         || !entry.state.dirty_ranges.is_empty()
-                        || !entry.state.pending_patches.is_empty()
                 });
                 if blocked {
                     return Ok(());

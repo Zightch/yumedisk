@@ -1,0 +1,14 @@
+# Python tool caches
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.venv/
+*.pyc
+
+# Packet/map/elf artifacts produced by local probes
+*.pcap
+*.pcapng
+*.elf
+*.map
+*.bin
+*.log

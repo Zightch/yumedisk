@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::scheduler_probe::SchedulerProbe;
 
 #[test]
 fn overlapping_submission_blocks_until_inflight_ack() {
@@ -85,6 +86,147 @@ fn failed_flush_range_is_requeued_and_retried() {
     assert_eq!(writes.len(), 2);
     assert!(writes[0].result.is_err());
     assert!(writes[1].result.is_ok());
+}
+
+#[test]
+fn background_scan_respects_the_pending_limit_and_dispatches_under_pressure() {
+    let mut config = test_config(8);
+    config.fifo_capacity_blocks = 8;
+    config.lru_capacity_blocks = 8;
+    config.dirty_scan_interval = Duration::from_millis(100);
+    // TTL 远大于测试时长：只有容量压力路径会提前派发。
+    config.flush_merge_ttl = Duration::from_secs(30);
+    config.flush_pending_limit_bytes = 16;
+    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    // 把 8 个块读成 Ready，再各写 4 字节，共 32 字节脏数据 > 上限。
+    for block in 0..8u64 {
+        cache.read_locked(block * 8, &mut [0u8; 1]).unwrap();
+    }
+    for block in 0..8u64 {
+        cache.write_locked(block * 8, &[0x5A; 4]).unwrap();
+    }
+    assert!(write_calls(&right.take_log()).is_empty());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut dispatched = false;
+    while std::time::Instant::now() < deadline {
+        let snapshot = cache.debug_snapshot();
+        let pending_bytes = snapshot
+            .flush_ranges
+            .iter()
+            .filter(|range| !range.inflight)
+            .map(|range| range.len)
+            .sum::<usize>();
+        assert!(
+            pending_bytes <= 16,
+            "background scan moved more than the pending limit: {pending_bytes}"
+        );
+        if !write_calls(&right.log_snapshot()).is_empty() {
+            dispatched = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        dispatched,
+        "scheduler did not dispatch under producer capacity pressure before the TTL"
+    );
+
+    cache.flush_and_wait(Duration::from_secs(2)).unwrap();
+    for block in 0..8usize {
+        assert_eq!(right.storage_slice(block * 8, 4), vec![0x5A; 4]);
+    }
+}
+
+#[test]
+fn forced_flush_with_persistent_write_failures_times_out_without_spinning() {
+    let failures = IoFailureController::new();
+    failures.fail_persistently(IoOperation::Write, None, CacheError::NotImplemented);
+    let mut config = test_config(8);
+    config.large_write_bypass_bytes = 8;
+    config.flush_merge_ttl = Duration::from_secs(30);
+    let right = MemoryAtIo::with_failures(
+        8,
+        test_bytes(64),
+        crate::test_support::IoTimings::default(),
+        failures.clone(),
+    );
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    cache.write_locked(0, &[7u8; 8]).unwrap();
+    let started = std::time::Instant::now();
+    let error = cache
+        .flush_and_wait(Duration::from_millis(300))
+        .unwrap_err();
+    assert!(
+        matches!(error, CacheError::TimedOut { .. }),
+        "a persistently failing backend must report a timeout, got {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "flush_and_wait held the cache lock too long"
+    );
+
+    // 退避期间重试次数有界；没有退避时这里会是成千上万次。
+    let attempts = write_calls(&right.take_log()).len();
+    assert!(attempts >= 2, "expected at least one retry, got {attempts}");
+    assert!(
+        attempts <= 10,
+        "write retries were not backed off: {attempts} attempts in 300ms"
+    );
+
+    failures.clear_all();
+    cache.flush_and_wait(Duration::from_secs(1)).unwrap();
+    assert_eq!(right.storage_slice(0, 8), vec![7u8; 8]);
+}
+
+#[test]
+fn forced_flush_wait_does_not_spin_while_a_right_write_is_blocked() {
+    let gate = Arc::new(ManualGateController::new());
+    open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
+    let mut config = test_config(8);
+    // large write 旁路让这次写直接进 flush，由 send worker 写远端。
+    config.large_write_bypass_bytes = 8;
+    config.dirty_scan_interval = Duration::from_millis(100);
+    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let cache = Arc::new(
+        Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
+    );
+    let probe = SchedulerProbe::register(&cache.producer_changed);
+
+    cache.write_locked(0, &[7u8; 8]).unwrap();
+    assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(1)));
+
+    let waiter_cache = Arc::clone(&cache);
+    let waiter = thread::spawn(move || waiter_cache.flush_and_wait(Duration::from_secs(3)));
+
+    // 让 flush_and_wait 进入等待，然后在一个“远端写仍然阻塞、没有任何进展”的
+    // 窗口里统计调度器扫描和唤醒次数。修复前等待者每次醒来都会重新通知调度器，
+    // 调度器扫描后又无条件唤醒等待者，两者会持续空转。
+    thread::sleep(Duration::from_millis(150));
+    let scans_before = probe.scan_count();
+    let notifications_before = probe.notification_count();
+    thread::sleep(Duration::from_millis(250));
+    let scans_delta = probe.scan_count() - scans_before;
+    let notifications_delta = probe.notification_count() - notifications_before;
+
+    // 正常情况下调度器只按 dirty_scan_interval（100ms）周期性扫描，等待者
+    // 也不再重复唤醒；空转时这里会是成千上万次。用宽松上界避免依赖精确时间。
+    assert!(
+        scans_delta <= 6,
+        "scheduler kept scanning while the flush could not progress: {scans_delta} scans"
+    );
+    assert!(
+        notifications_delta <= 6,
+        "waiters kept waking the scheduler without progress: {notifications_delta} notifications"
+    );
+
+    gate.open(HookPoint::BeforeRightWrite);
+    gate.release_all_current(HookPoint::BeforeRightWrite);
+    waiter.join().unwrap().unwrap();
+    assert_eq!(right.storage_slice(0, 8), vec![7u8; 8]);
 }
 
 #[test]

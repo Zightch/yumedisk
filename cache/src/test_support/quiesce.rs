@@ -59,9 +59,7 @@ impl CacheSnapshot {
         }
 
         self.resident.blocks.iter().all(|block| {
-            block.load_state == LoadStateSnapshot::Ready
-                && block.dirty_ranges.is_empty()
-                && block.pending_patch_count == 0
+            block.load_state == LoadStateSnapshot::Ready && block.dirty_ranges.is_empty()
         })
     }
 }

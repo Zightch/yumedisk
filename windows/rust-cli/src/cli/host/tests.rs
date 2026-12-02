@@ -1,8 +1,12 @@
+use super::capture::DiskCapture;
 use super::mount::MountedNetworkDisk;
 use super::mount::NetworkMountRegistry;
 use super::mount::close_session_for_cleanup;
 use super::mount::collect_cleanup_target_ids;
 use super::types::NetworkMountResult;
+use super::CliHost;
+use backend_rust::BackendContext;
+use host_media::NetworkCacheDefaults;
 use network_core::client::DiskSession;
 use network_core::client::GatewayConnection;
 use network_core::config::NetworkRuntimeConfig;
@@ -30,6 +34,15 @@ impl ConnectedMountHarness {
         let _ = self.connection.close();
         let _ = self.server.join();
     }
+}
+
+/// 测试里复现生产路径：先 peek，再对每个 target 调用 consume。
+fn drain_pending_data_changed(registry: &NetworkMountRegistry) -> Vec<u32> {
+    let target_ids = registry.peek_data_changed_target_ids();
+    for target_id in &target_ids {
+        registry.consume_data_changed_target(*target_id);
+    }
+    target_ids
 }
 
 fn default_runtime_config_handle() -> NetworkRuntimeConfigHandle {
@@ -257,10 +270,189 @@ fn network_mount_registry_tracks_pending_data_changed_targets() {
     registry.insert(8, mount.mounted.clone());
 
     registry.mark_session_data_changed(&mount.mounted.server_url, 101);
-    assert_eq!(registry.take_data_changed_target_ids(), vec![8]);
-    assert!(registry.take_data_changed_target_ids().is_empty());
+    assert_eq!(drain_pending_data_changed(&registry), vec![8]);
+    assert!(drain_pending_data_changed(&registry).is_empty());
 
     mount.shutdown();
+}
+
+#[test]
+fn network_mount_registry_keeps_data_changed_notice_that_arrives_before_insert() {
+    let mount = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
+    let registry = NetworkMountRegistry::default();
+
+    /* 建盘成功但还没 insert：通知先到，target 还不存在。 */
+    registry.mark_session_data_changed(&mount.mounted.server_url, 101);
+
+    /* insert 时按 session 补标 target，通知不能丢。 */
+    registry.insert(8, mount.mounted.clone());
+    assert_eq!(drain_pending_data_changed(&registry), vec![8]);
+
+    /* 通知取走后，同 session 的新 target 不再收到这次通知。 */
+    let late = MountedNetworkDisk::new(
+        mount.mounted.server_url.clone(),
+        "B1b2C3d4E5f6G7h8".to_string(),
+        [1u8; 16],
+        mount.mounted.session.clone(),
+        4096,
+        false,
+        false,
+        false,
+    );
+    registry.insert(9, late);
+    assert!(drain_pending_data_changed(&registry).is_empty());
+
+    mount.shutdown();
+}
+
+#[test]
+fn network_mount_registry_marks_every_target_of_a_pending_session() {
+    let mount = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
+    let second = MountedNetworkDisk::new(
+        mount.mounted.server_url.clone(),
+        "B1b2C3d4E5f6G7h8".to_string(),
+        [1u8; 16],
+        mount.mounted.session.clone(),
+        4096,
+        false,
+        false,
+        false,
+    );
+    let registry = NetworkMountRegistry::default();
+
+    /* 同一 session 的 data-changed 通知先于两个 target 的登记。 */
+    registry.mark_session_data_changed(&mount.mounted.server_url, 101);
+    registry.insert(8, mount.mounted.clone());
+    registry.insert(9, second);
+
+    let mut target_ids = drain_pending_data_changed(&registry);
+    target_ids.sort_unstable();
+    assert_eq!(target_ids, vec![8, 9]);
+
+    mount.shutdown();
+}
+
+#[test]
+fn network_mount_registry_keeps_unrelated_pending_session_when_consuming_targets() {
+    let pending = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
+    let ready = connected_mount(9, "B1b2C3d4E5f6G7h8", 102);
+    let registry = NetworkMountRegistry::default();
+
+    /* session A 的通知先到，但 A 还没 insert；session B 已挂载并被标记。 */
+    registry.mark_session_data_changed(&pending.mounted.server_url, 101);
+    registry.insert(9, ready.mounted.clone());
+    registry.mark_session_data_changed(&ready.mounted.server_url, 102);
+
+    /* 取 B 的通知不能把 A 的待处理 session 一起清掉。 */
+    assert_eq!(drain_pending_data_changed(&registry), vec![9]);
+
+    registry.insert(8, pending.mounted.clone());
+    assert_eq!(drain_pending_data_changed(&registry), vec![8]);
+
+    pending.shutdown();
+    ready.shutdown();
+}
+
+#[test]
+fn network_mount_registry_does_not_replay_consumed_notice_to_late_target() {
+    let mount = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
+    let registry = NetworkMountRegistry::default();
+
+    registry.mark_session_data_changed(&mount.mounted.server_url, 101);
+    registry.insert(8, mount.mounted.clone());
+    assert_eq!(drain_pending_data_changed(&registry), vec![8]);
+
+    /* 通知已经被 target 8 消费；之后同 session 的新 target 不再收到旧通知。 */
+    let late = MountedNetworkDisk::new(
+        mount.mounted.server_url.clone(),
+        "B1b2C3d4E5f6G7h8".to_string(),
+        [1u8; 16],
+        mount.mounted.session.clone(),
+        4096,
+        false,
+        false,
+        false,
+    );
+    registry.insert(9, late);
+    assert!(drain_pending_data_changed(&registry).is_empty());
+
+    mount.shutdown();
+}
+
+#[test]
+fn network_mount_registry_marks_late_target_when_session_peer_is_already_mounted() {
+    let mount = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
+    let late = MountedNetworkDisk::new(
+        mount.mounted.server_url.clone(),
+        "B1b2C3d4E5f6G7h8".to_string(),
+        [1u8; 16],
+        mount.mounted.session.clone(),
+        4096,
+        false,
+        false,
+        false,
+    );
+    let registry = NetworkMountRegistry::default();
+    registry.insert(8, mount.mounted.clone());
+
+    /* A 已挂载、B 还没 insert 时收到 session 通知。 */
+    registry.mark_session_data_changed(&mount.mounted.server_url, 101);
+
+    registry.insert(9, late);
+    let mut target_ids = drain_pending_data_changed(&registry);
+    target_ids.sort_unstable();
+    assert_eq!(target_ids, vec![8, 9]);
+
+    mount.shutdown();
+}
+
+#[test]
+fn network_data_changed_notify_failure_keeps_failed_and_remaining_targets_pending() {
+    let first = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
+    let second = connected_mount(9, "B1b2C3d4E5f6G7h8", 102);
+    let registry = NetworkMountRegistry::default();
+    registry.insert(8, first.mounted.clone());
+    registry.insert(9, second.mounted.clone());
+    registry.mark_session_data_changed(&first.mounted.server_url, 101);
+    registry.mark_session_data_changed(&second.mounted.server_url, 102);
+
+    let mut host = CliHost {
+        context: BackendContext::new(),
+        network_mounts: registry,
+        network_cache_defaults: NetworkCacheDefaults::default(),
+        network_runtime_config: NetworkRuntimeConfig::default(),
+        disabled_targets: BTreeSet::new(),
+        disk_capture: Arc::new(DiskCapture::default()),
+        _diagnostic_registrations: crate::diagnostics::SnapshotRegistrations::default(),
+    };
+
+    /* 第一个 target 通知失败：调用返回错误，剩余 target 不能被提前消费。 */
+    let mut attempts = Vec::new();
+    let error = host
+        .apply_network_data_changed_with(|_host, target_id, error_text| {
+            attempts.push(target_id);
+            *error_text = "notify-failed".to_string();
+            false
+        })
+        .expect_err("first notification should fail");
+    assert_eq!(attempts, vec![8]);
+    assert!(error.contains("target=8"));
+    assert_eq!(host.network_mounts.peek_data_changed_target_ids(), vec![8, 9]);
+
+    /* 下一轮重试：失败的和未处理的 target 都能被成功处理。 */
+    let mut notified = Vec::new();
+    let changed = host
+        .apply_network_data_changed_with(|_host, target_id, _error_text| {
+            notified.push(target_id);
+            true
+        })
+        .expect("retry should succeed");
+    assert_eq!(notified, vec![8, 9]);
+    assert_eq!(changed, vec![8, 9]);
+    assert!(host.network_mounts.peek_data_changed_target_ids().is_empty());
+
+    first.shutdown();
+    second.shutdown();
 }
 
 #[test]

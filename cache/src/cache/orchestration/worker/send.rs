@@ -1,4 +1,5 @@
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use super::super::{JobRuntime, WorkerJob};
 use crate::AtIo;
@@ -31,11 +32,13 @@ impl<R: AtIo + 'static> Cache<R> {
 
             let start = range.start;
             let len = range.len();
+            // pending 里保存分段，真正写远端前才展平一次，避免合并时平方级复制。
+            let data = range.flatten();
             let write_result = Self::execute_right_write(
                 heavy_io_gate.as_ref(),
                 right.as_ref(),
                 start,
-                &range.data,
+                &data,
                 #[cfg(any(test, feature = "test-hooks"))]
                 &hooks,
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -48,9 +51,12 @@ impl<R: AtIo + 'static> Cache<R> {
             if write_result.is_ok() {
                 state_guard.flush.ack(start, len);
             } else {
-                // 失败保留数据，退回 pending 等下一轮重试。
-                state_guard.flush.requeue(start, len);
+                // 失败保留数据，退回 pending 并按失败次数退避，避免快速失败空转。
+                state_guard.flush.requeue(start, len, Instant::now());
             }
+            // ack/requeue 都改变了 flush 对这段字节的权威性；让并发远端读
+            // 在安装前重新裁决，避免把写前读到的旧字节当干净块落地。
+            state_guard.note_remote_mutation();
             drop(state_guard);
             Self::notify_runtime_condvars(
                 &state_changed,

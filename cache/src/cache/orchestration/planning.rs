@@ -40,12 +40,7 @@ impl<R: AtIo + 'static> Cache<R> {
                     });
                 }
 
-                self.prepare_read_miss(
-                    state,
-                    touched.block_index,
-                    touched.block_base,
-                    valid_len,
-                )
+                self.prepare_read_miss(state, touched.block_index, touched.block_base, valid_len)
             }
         }
     }
@@ -132,28 +127,19 @@ impl<R: AtIo + 'static> Cache<R> {
             Some(block_index) => block_index,
             None => return Ok(PrepareInsertResult::Reserved),
         };
-        let (load_state, has_dirty_ranges, has_pending_patches) = {
-            let entry = state
-                .resident
-                .get(victim_block_index)
-                .ok_or(CacheError::InvariantViolation(
-                    "resident victim missing during insert preparation",
-                ))?;
-            (
-                entry.state.load_state,
-                !entry.state.dirty_ranges.is_empty(),
-                !entry.state.pending_patches.is_empty(),
-            )
-        };
+        let (load_state, has_dirty_ranges) =
+            {
+                let entry = state.resident.get(victim_block_index).ok_or(
+                    CacheError::InvariantViolation(
+                        "resident victim missing during insert preparation",
+                    ),
+                )?;
+                (entry.state.load_state, !entry.state.dirty_ranges.is_empty())
+            };
 
         if load_state != LoadState::Ready {
             return Ok(PrepareInsertResult::Wait(WaitReason::ResidentAdmission(
                 ResidentAdmissionWaitReason::VictimNotReady,
-            )));
-        }
-        if has_pending_patches {
-            return Ok(PrepareInsertResult::Wait(WaitReason::ResidentAdmission(
-                ResidentAdmissionWaitReason::VictimHasPendingPatches,
             )));
         }
 

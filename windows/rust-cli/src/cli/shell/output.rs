@@ -7,12 +7,13 @@ use host_media::NetworkCacheDefaults;
 
 pub(super) fn print_capture_status(prefix: &str, status: &CaptureStatus) {
     println!(
-        "{} active={}, path={}, records={}, payload_bytes={}",
+        "{} active={}, path={}, records={}, payload_bytes={}, error={}",
         prefix,
         bool_to_text(status.active),
         status.path.as_deref().unwrap_or("-"),
         status.records,
         status.payload_bytes,
+        status.error.as_deref().unwrap_or("-"),
     );
 }
 

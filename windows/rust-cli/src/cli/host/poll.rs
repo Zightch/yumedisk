@@ -64,14 +64,29 @@ impl CliHost {
     }
 
     pub fn apply_network_data_changed(&mut self) -> AppResult<Vec<u32>> {
-        let target_ids = self.network_mounts.take_data_changed_target_ids();
+        self.apply_network_data_changed_with(|host, target_id, error_text| {
+            host.context
+                .notify_managed_disk_data_changed(target_id, Some(error_text))
+        })
+    }
+
+    /// 把网络盘 data-changed 通知转给驱动。已卸载的 target 由
+    /// `peek_data_changed_target_ids` 过滤掉；这里只负责通知，不碰缓存。
+    pub(in crate::cli) fn apply_network_data_changed_with<N>(
+        &mut self,
+        mut notify: N,
+    ) -> AppResult<Vec<u32>>
+    where
+        N: FnMut(&mut CliHost, u32, &mut String) -> bool,
+    {
+        /* 先 peek，成功通知一个才消费一个：某个 target 失败时，它和后续
+           未处理的 target 都会留在 pending，下一轮继续重试。已成功的 target
+           不再重复通知。 */
+        let target_ids = self.network_mounts.peek_data_changed_target_ids();
         let mut changed = Vec::new();
         for target_id in target_ids {
             let mut error_text = String::new();
-            if !self
-                .context
-                .notify_managed_disk_data_changed(target_id, Some(&mut error_text))
-            {
+            if !notify(self, target_id, &mut error_text) {
                 if error_text.is_empty() {
                     error_text = "notify-data-changed-failed".to_string();
                 }
@@ -80,6 +95,7 @@ impl CliHost {
                     target_id, error_text
                 ));
             }
+            self.network_mounts.consume_data_changed_target(target_id);
             changed.push(target_id);
         }
         Ok(changed)

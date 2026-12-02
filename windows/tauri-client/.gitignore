@@ -23,6 +23,9 @@ dist
 dist-ssr
 coverage
 .vite
+.cache
+.turbo
+.tauri
 *.tsbuildinfo
 
 # Local environment files
@@ -42,6 +45,7 @@ src-tauri/gen
 .DS_Store
 Thumbs.db
 *.suo
+*.user
 *.ntvs*
 *.njsproj
 *.sln

@@ -7,6 +7,7 @@ use super::super::Cache;
 use super::super::state::{CacheRuntimeState, ReadBlockAction, WaitReason, WriteBlockAction};
 use super::WorkerJob;
 use crate::flush::FlushPolicy;
+use crate::resident::LoadState;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::WaitKind;
 use crate::touched::TouchedBlock;
@@ -44,15 +45,7 @@ impl<R: AtIo + 'static> Cache<R> {
                 }
                 ReadBlockAction::FlushDirtyVictim { block_index } => {
                     let block_base = self.layout.block_base(block_index)?;
-                    let ranges = Self::resident_dirty_ranges(&state, block_index, block_base)?;
-                    state = self.submit_flush_ranges(
-                        state,
-                        &ranges,
-                        FlushPolicy::Hold {
-                            ttl: self.config.flush_merge_ttl,
-                        },
-                    )?;
-                    state.resident.clear_dirty_ranges(block_index)?;
+                    state = self.flush_dirty_victim(state, block_index, block_base)?;
                 }
                 ReadBlockAction::Wait(reason) => {
                     state = self.wait_for_state(state, reason)?;
@@ -77,9 +70,24 @@ impl<R: AtIo + 'static> Cache<R> {
                     range,
                     policy,
                 } => {
-                    let slice = Self::patch_slice(touched, data)?;
-                    let ranges = [(block_base + range.start as u64, slice.to_vec())];
-                    let _state = self.submit_flush_ranges(state, &ranges, policy)?;
+                    let slice = Self::patch_slice(touched, data)?.to_vec();
+                    let ranges = [(block_base + range.start as u64, slice)];
+                    let mut state_after_wait = Self::wait_for_flush_submission(
+                        &self.state_changed,
+                        &self.producer_changed,
+                        self.config.flush_pending_limit_bytes,
+                        state,
+                        &ranges,
+                    )?;
+                    if state_after_wait.resident.get(touched.block_index).is_some() {
+                        // 等待期间读线程把同一块装进了 resident。重新走 plan：
+                        // Ready 直接 patch，LoadingRemote 继续等待加载完成，
+                        // 绝不能在加载/安装并发时把写前的旧字节留下。
+                        state = state_after_wait;
+                        continue;
+                    }
+                    Self::submit_flush_ranges_locked(&mut state_after_wait, &ranges, policy);
+                    self.producer_changed.notify_one();
                     return Ok(());
                 }
                 WriteBlockAction::Wait(reason) => {
@@ -89,67 +97,135 @@ impl<R: AtIo + 'static> Cache<R> {
         }
     }
 
-    /// 把一组 dirty range 提交给 flush 层。
-    ///
-    /// 与 `inflight` 重叠时阻塞当前提交者；pending 字节超过上限时先让调度器
-    /// 派发最老范围，再阻塞等待容量释放。
-    pub(in crate::cache) fn submit_flush_ranges<'a>(
-        &self,
-        state: MutexGuard<'a, CacheRuntimeState>,
+    /// 把一组范围提交给 flush 层（调用方已确认可以提交，并持有 state 锁）。
+    pub(in crate::cache) fn submit_flush_ranges_locked(
+        state: &mut CacheRuntimeState,
         ranges: &[(u64, Vec<u8>)],
         policy: FlushPolicy,
-    ) -> Result<MutexGuard<'a, CacheRuntimeState>, CacheError> {
-        Self::submit_flush_ranges_with(
-            &self.state_changed,
-            &self.producer_changed,
-            self.config.flush_pending_limit_bytes,
-            state,
-            ranges,
-            policy,
-        )
+    ) {
+        let now = std::time::Instant::now();
+        for (start, data) in ranges {
+            state.flush.submit(*start, data, policy, now);
+        }
+        if !ranges.is_empty() {
+            state.note_remote_mutation();
+        }
     }
 
-    pub(in crate::cache) fn submit_flush_ranges_with<'a>(
+    /// 等 flush 能接收这批范围；返回时仍持有 state 锁。
+    ///
+    /// `ranges` 只用于判定等待条件。等待会让出锁，期间同一块可能被再次写入
+    /// 或装入 resident，所以调用方在返回后必须按锁内最新状态重新裁决
+    /// （见 `flush_dirty_victim` 与写路径的 resident 复查）。
+    pub(in crate::cache) fn wait_for_flush_submission<'a>(
         state_changed: &std::sync::Condvar,
         producer_changed: &std::sync::Condvar,
         pending_limit_bytes: usize,
         mut state: MutexGuard<'a, CacheRuntimeState>,
         ranges: &[(u64, Vec<u8>)],
-        policy: FlushPolicy,
     ) -> Result<MutexGuard<'a, CacheRuntimeState>, CacheError> {
-        if ranges.is_empty() {
-            return Ok(state);
-        }
-
-        let new_bytes: usize = ranges.iter().map(|(_, data)| data.len()).sum();
+        let mut capacity_waiter = false;
         loop {
-            state.ensure_running()?;
-            let overlaps_inflight = ranges.iter().any(|(start, data)| {
-                let end = *start + data.len() as u64;
-                state.flush.overlaps_inflight(*start, end)
-            });
-            if overlaps_inflight {
-                state = state_changed.wait(state).unwrap();
-                continue;
+            if let Err(error) = state.ensure_running() {
+                if capacity_waiter {
+                    state.flush.end_capacity_wait();
+                }
+                return Err(error);
             }
-            let pending_bytes = state.flush.pending_bytes();
-            // 单个超过上限的提交在 pending 为空时直接放行，否则会永久阻塞。
-            if pending_bytes > 0
-                && pending_bytes.saturating_add(new_bytes) > pending_limit_bytes
-            {
-                producer_changed.notify_one();
-                state = state_changed.wait(state).unwrap();
-                continue;
-            }
-            break;
-        }
 
-        let now = std::time::Instant::now();
-        for (start, data) in ranges {
-            state.flush.submit(*start, data, policy, now);
+            if Self::flush_submission_allowed(&state, ranges, pending_limit_bytes) {
+                if capacity_waiter {
+                    state.flush.end_capacity_wait();
+                }
+                return Ok(state);
+            }
+
+            let capacity_blocked =
+                Self::flush_capacity_blocked(&state, ranges, pending_limit_bytes);
+            if capacity_blocked && !capacity_waiter {
+                state.flush.begin_capacity_wait();
+                capacity_waiter = true;
+            } else if !capacity_blocked && capacity_waiter {
+                state.flush.end_capacity_wait();
+                capacity_waiter = false;
+            }
+            // 唤醒调度器重新评估 TTL/容量，尤其是 pending 正好等于上限、
+            // 按 TTL 选不出范围的时候，需要它至少派发一个最老范围。
+            producer_changed.notify_one();
+            state = state_changed.wait(state).unwrap();
         }
-        producer_changed.notify_one();
-        Ok(state)
+    }
+
+    fn flush_submission_allowed(
+        state: &CacheRuntimeState,
+        ranges: &[(u64, Vec<u8>)],
+        pending_limit_bytes: usize,
+    ) -> bool {
+        let overlaps_inflight = ranges.iter().any(|(start, data)| {
+            let end = *start + data.len() as u64;
+            state.flush.overlaps_inflight(*start, end)
+        });
+        !overlaps_inflight && !Self::flush_capacity_blocked(state, ranges, pending_limit_bytes)
+    }
+
+    fn flush_capacity_blocked(
+        state: &CacheRuntimeState,
+        ranges: &[(u64, Vec<u8>)],
+        pending_limit_bytes: usize,
+    ) -> bool {
+        let new_bytes: usize = ranges.iter().map(|(_, data)| data.len()).sum();
+        let pending_bytes = state.flush.pending_bytes();
+        // 单个超过上限的提交在 pending 为空时直接放行，否则会永久阻塞。
+        pending_bytes > 0 && pending_bytes.saturating_add(new_bytes) > pending_limit_bytes
+    }
+
+    /// 淘汰脏块前把它当前的脏范围提交给 flush，然后清掉这些标记。
+    ///
+    /// 提交可能因为 inflight 重叠或容量上限让出状态锁；等待期间同一块可能被再次
+    /// 写入（patch 成新的脏范围）。因此唤醒后必须在同一把锁内重新取脏范围再提交、
+    /// 再清除：只清除确实提交过的最新快照，绝不丢等待期间到达的新写。
+    fn flush_dirty_victim<'a>(
+        &self,
+        mut state: MutexGuard<'a, CacheRuntimeState>,
+        block_index: u64,
+        block_base: u64,
+    ) -> Result<MutexGuard<'a, CacheRuntimeState>, CacheError> {
+        let policy = FlushPolicy::Hold {
+            ttl: self.config.flush_merge_ttl,
+        };
+        loop {
+            let still_dirty = state.resident.get(block_index).is_some_and(|entry| {
+                entry.state.load_state == LoadState::Ready && !entry.state.dirty_ranges.is_empty()
+            });
+            if !still_dirty {
+                // 等待期间块已被其他路径处理（清脏/淘汰），交给调用方重新裁决。
+                return Ok(state);
+            }
+
+            let ranges = Self::resident_dirty_ranges(&state, block_index, block_base)?;
+            if ranges.is_empty() {
+                return Ok(state);
+            }
+
+            if Self::flush_submission_allowed(
+                &state,
+                &ranges,
+                self.config.flush_pending_limit_bytes,
+            ) {
+                Self::submit_flush_ranges_locked(&mut state, &ranges, policy);
+                state.resident.clear_dirty_ranges(block_index)?;
+                self.producer_changed.notify_one();
+                return Ok(state);
+            }
+
+            state = Self::wait_for_flush_submission(
+                &self.state_changed,
+                &self.producer_changed,
+                self.config.flush_pending_limit_bytes,
+                state,
+                &ranges,
+            )?;
+        }
     }
 
     pub(in crate::cache) fn resident_dirty_ranges(

@@ -1,0 +1,10 @@
+# Certificate and key material generated locally.
+# Keep the generator scripts in driver/ tracked.
+*.cer
+*.crt
+*.key
+*.pem
+*.pfx
+*.p12
+*.pvk
+*.spc

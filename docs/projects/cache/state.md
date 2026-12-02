@@ -46,6 +46,8 @@
 - `flush`
 - `force_flush_requested`
 - `stop_requested`
+- `mutation_epoch`（内部计数器）：远端读发起时捕获，落地前比对；本地写提交、写回
+  ack/回退会推进它
 
 动作词汇定义见 `actions.rs`：
 
@@ -63,7 +65,10 @@
    - 等待
    - 提交 flush
    - enqueue job
-4. worker 完成 I/O 后，通过 transitions 回写 state。
+4. worker 完成 I/O 后，通过 transitions 回写 state；单块远端读照常完成
+   `finish_remote_load_success`，跨块 span 读和 readahead 附带块在安装前比对
+   `mutation_epoch`：span 已变则放弃本次远端结果交逐块重裁；readahead 附带块已变则
+   不安装。
 5. quiesce / flush / stop 都以 state 聚合视角判断是否已经静止。
 
 ## 控制链
@@ -77,8 +82,9 @@
 
 state 当前只聚合“需要锁内一起判定”的组合状态：
 
-- resident 块、dirty ranges、pending patches
-- flush pending/inflight、pending 字节计数、每个范围的 `due_at`
+- resident 块、dirty ranges
+- flush pending/inflight、pending 字节计数、每个范围的 `due_at` / `retry_at`
+- mutation epoch：远端读开始后本地是否发生过写入/写回
 - 强制 flush 和停止标记
 
 旧 temp 的 lifecycle、reader、install、slot 预算等状态不再存在。
@@ -91,7 +97,6 @@ state 当前只聚合“需要锁内一起判定”的组合状态：
   - 同块 remote load 未完成
 - `WaitReason::ResidentAdmission(...)`
   - admission victim 还没 ready
-  - admission victim 还有 pending patches
 
 flush inflight 重叠和 pending 容量超限不进入 `WaitReason`：前台提交时直接阻塞在
 `state_changed` 上，inflight ack 或 scheduler 派发后继续提交。

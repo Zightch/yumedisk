@@ -39,7 +39,6 @@ pub struct ResidentBlockSnapshot {
     pub queue: QueueKindSnapshot,
     pub load_state: LoadStateSnapshot,
     pub dirty_ranges: Vec<Range<usize>>,
-    pub pending_patch_count: usize,
     pub valid_len: usize,
 }
 

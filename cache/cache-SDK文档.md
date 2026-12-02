@@ -287,22 +287,36 @@ pub struct NetworkCacheDefaults {
 
 1. 上层传入任意字节范围。
 2. cache 计算 touched blocks。
-3. orchestration 先判断 large read / large write 旁路。
-4. 非旁路请求逐块做 resident / flush / remote 裁决。
-5. foreground 只做 enqueue / wait / flush submit / retry。
-6. exec job 处理 remote load 和 flush 拼块。
-7. send job 只处理 flush range -> `right.write_at`。
+3. orchestration 先判断 large read / large write 旁路；large read 旁路在调用线程直接走
+   `HeavyIoGate -> right.read_at`。
+4. 非旁路读在 touched blocks 不少于两个、且至少有两个块同时缺失（resident 未 Ready
+   且 flush 无数据）时，先尝试“缺失块跨度”整段读；否则逐块裁决 resident / flush / remote。
+5. foreground 做 touched 计算、resident copy/patch、flush overlay、flush submit 和等待；
+   单块远端读只 enqueue 给 exec worker 后等回复；多块缺失跨度的远端读在调用线程同步
+   执行，调用线程会被远端 I/O 阻塞。
+6. exec worker 处理单块 remote load（含 readahead）、flush 命中块的组装，以及它们的
+   远端缺口读。
+7. send worker 只处理 flush range -> `right.write_at`。
 8. 所有 right I/O 经过 `HeavyIoGate`。
 9. transitions 回交 resident 完成态。
 
 ### 6.2 读路径
 
 - resident ready -> 直接 copy。
-- resident loading -> 等待 `RemoteLoadInProgress`。
-- flush 命中 -> 锁内 overlay pending/inflight，缺口合并成一次远端读；
-  返回块视图但不安装 resident。
-- 都没有 -> 插入 loading placeholder，读远端块；读取失败会撤销占位块。
-- 连续单块读触发 readahead；窗口上限 `64 KiB`。
+- resident loading -> 等待 `RemoteLoadInProgress`，不会另发远端读。
+- flush 命中 -> exec worker 先在 state 锁内 overlay pending/inflight，再把锁外缺口
+  合并成一次远端读；返回块视图但不安装 resident。
+- 单块缺失 -> foreground 插入 `LoadingRemote` 占位，把 `LoadRemoteForForegroundRead`
+  enqueue 给 exec worker；worker 按 readahead 窗口读远端并安装 resident（读取失败会撤销
+  占位块），foreground 等回复。
+- 多块缺失 -> 从最低缺失块起点读到最高缺失块终点，由调用线程同步执行一次远端读
+  （同时等待 `HeavyIoGate` 预算，调用线程会被阻塞）。返回后按块落地：
+  - resident 已 Ready -> 直接 copy。
+  - 被 flush 覆盖 -> 在锁内 `overlay_block` 生成视图并回填调用方 buffer，
+    **不安装 resident**，也绝不把整段读回来的远端字节当成本块数据。
+  - 其余缺失块 -> best-effort `try_insert_ready`；FIFO 满时只返回、不缓存。
+- 跨度路径不推进 readahead 爬坡；readahead 只在单块缺失读触发，窗口按
+  `block -> 4x -> 配置值` 爬坡，上限 `64 KiB`。
 
 ### 6.3 写路径
 

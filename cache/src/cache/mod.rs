@@ -229,7 +229,7 @@ impl<R: AtIo + 'static> Cache<R> {
         }
         let block_size_u64 = block_size as u64;
 
-        let span = {
+        let (span, start_epoch) = {
             let state = self.state.lock().unwrap();
             state.ensure_running()?;
             let mut span: Option<(u64, u64)> = None;
@@ -252,10 +252,12 @@ impl<R: AtIo + 'static> Cache<R> {
                     Some((start, _)) => (start, touched.block_base + block_size_u64),
                 });
             }
-            match span {
+            let span = match span {
                 Some((start, end)) if end - start > block_size_u64 => (start, end),
                 _ => return Ok(false),
-            }
+            };
+            // 记录远端读发起前的本地变更纪元；落地前比对。
+            (span, state.mutation_epoch())
         };
 
         let span_len = usize::try_from(span.1 - span.0)
@@ -278,6 +280,10 @@ impl<R: AtIo + 'static> Cache<R> {
         {
             let mut state = self.state.lock().unwrap();
             state.ensure_running()?;
+            // 远端读发起后，覆盖块可能在读取期间被本地写提交或写回完成；
+            // 这时整段远端数据里对应块的字节已经过期，不能当干净块安装，
+            // 也不能拿它的缺口字节补 flush overlay。保守起见交给逐块路径重新裁决。
+            let remote_still_fresh = state.mutation_epoch() == start_epoch;
             for touched in touched_blocks {
                 let base = touched.block_base;
                 if base < span.0 || base >= span.1 {
@@ -301,7 +307,9 @@ impl<R: AtIo + 'static> Cache<R> {
                         outside.push(touched.clone());
                     }
                     None => {
-                        if state.flush.block_has_data(base, block_size) {
+                        if !remote_still_fresh {
+                            outside.push(touched.clone());
+                        } else if state.flush.block_has_data(base, block_size) {
                             // flush 覆盖的字节在远端是旧值，改成 overlay 之后的视图。
                             let mut view = block.to_vec();
                             state.flush.overlay_block(base, &mut view)?;
@@ -343,14 +351,35 @@ impl<R: AtIo + 'static> Cache<R> {
         if self.config.large_write_bypass_bytes > 0
             && data.len() >= self.config.large_write_bypass_bytes as usize
         {
-            let state = self.state.lock().unwrap();
-            state.ensure_running()?;
-            if !Self::range_covers_left_blocks(&state, offset, data.len(), &self.layout)? {
-                let _state = self.submit_flush_ranges(
-                    state,
-                    &[(offset, data.to_vec())],
-                    FlushPolicy::Immediate,
-                )?;
+            let mut submitted = false;
+            {
+                let mut state = self.state.lock().unwrap();
+                state.ensure_running()?;
+                loop {
+                    if Self::range_covers_left_blocks(&state, offset, data.len(), &self.layout)? {
+                        // 覆盖范围里已经有 resident 块（含正在远端加载的块）：
+                        // 交给逐块路径，由 plan 决定 patch 还是等待。
+                        break;
+                    }
+                    let ranges = [(offset, data.to_vec())];
+                    state = Self::wait_for_flush_submission(
+                        &self.state_changed,
+                        &self.producer_changed,
+                        self.config.flush_pending_limit_bytes,
+                        state,
+                        &ranges,
+                    )?;
+                    if Self::range_covers_left_blocks(&state, offset, data.len(), &self.layout)? {
+                        // 等待期间读线程把覆盖块装进了 resident：重新裁决。
+                        continue;
+                    }
+                    Self::submit_flush_ranges_locked(&mut state, &ranges, FlushPolicy::Immediate);
+                    self.producer_changed.notify_one();
+                    submitted = true;
+                    break;
+                }
+            }
+            if submitted {
                 return Ok(());
             }
         }
@@ -429,8 +458,7 @@ impl<R: AtIo + 'static> Cache<R> {
             let block_index = touched.block_index;
             if let Some(entry) = state.resident.get(block_index)
                 && (entry.state.load_state != crate::resident::LoadState::Ready
-                    || !entry.state.dirty_ranges.is_empty()
-                    || !entry.state.pending_patches.is_empty())
+                    || !entry.state.dirty_ranges.is_empty())
             {
                 return Ok(false);
             }

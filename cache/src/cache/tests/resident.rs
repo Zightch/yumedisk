@@ -171,7 +171,9 @@ fn readahead_ramp_resets_when_the_run_breaks() {
     assert_eq!(read_calls(&right.take_log()), vec![(64 * 1024, 4096)]);
 
     // 紧接着读：第一次连续，直接放大到 4 倍
-    cache.read_locked(64 * 1024 + 4096, &mut [0u8; 4096]).unwrap();
+    cache
+        .read_locked(64 * 1024 + 4096, &mut [0u8; 4096])
+        .unwrap();
     assert_eq!(
         read_calls(&right.take_log()),
         vec![(64 * 1024 + 4096, 16 * 1024)]

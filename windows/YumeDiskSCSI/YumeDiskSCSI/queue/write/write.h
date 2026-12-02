@@ -20,9 +20,44 @@ typedef struct _YUME_WRITE_REQUEST {
     ULONG Signature;
     NTSTATUS FinalStatus;
     volatile LONG Completed;
+    /* 还有多少条路径持有本请求的指针。分配时计 1（PendingWrites 的队列
+       所有权）；每条 DIRECT ACK 在决定锁外拷贝时再加 1，防止 reset/拆除
+       把这笔完成并释放后，ACK 线程还在用它的指针。每个拷贝各自归还自己
+       那一份，最后一次引用归零才 DiskFree。 */
+    volatile LONG ReferenceCount;
+    /* 仍在 PendingWrites 链上。任何摘除路径在 WriteQueueLock 内用
+       InterlockedExchange 清掉；直接 ACK 拷贝完成后据此判断该由谁完成
+       SRB。reset 摘除和 ACK 结算跨不同的临界区，用 LONG + Interlocked
+       避免只靠普通 BOOLEAN 的可见性假设。 */
+    volatile LONG Queued;
+    /* 本请求尚未结束的 DIRECT ACK 锁外拷贝数。ACK 在 WriteQueueLock 内先
+       加计数并多拿一份引用，再在锁外复制，复制结束回同一把锁减计数。请求
+       只有在 AckedCount == TotalSeq 且 DirectCopiesPending == 0 时才离开
+       PendingWrites：先记账的拷贝结束但还有分片没 ack 时不能完成；最后一片
+       到达但前面的拷贝还没结束时，由最后一个结束的拷贝负责摘除。
+       计数只在 WriteQueueLock 内增减；请求离开 PendingWrites 后不会再增加，
+       只可能被最后一个拷贝减到 0。锁外判断（如 target 结算）用
+       InterlockedCompareExchange 读取，保证拿到一个完整快照。 */
+    volatile LONG DirectCopiesPending;
+    /* 本请求当前是否挂在 Disk->Media.DirectCopyRequests 上（只在
+       DirectCopiesPending > 0 时）。由 WriteQueueLock 保护。 */
+    BOOLEAN CopyTracked;
+    /* 拷贝跟踪链。不能复用 Link：请求在 PendingWrites 和延迟完成链上都要用
+       它，而拷贝跟踪可能同时存在。由 WriteQueueLock 保护。 */
+    LIST_ENTRY CopyLink;
+    /* 入队时所属的 target 实例号。reset 的 DIRECT ACK 屏障按实例过滤，
+       target 在 reset 期间被复用时，新实例的拷贝不会进入旧实例的等待。 */
+    UINT64 Instance;
     RTL_BITMAP AckedBitmap;
     ULONG AckedBits[1];
 } YUME_WRITE_REQUEST, *PYUME_WRITE_REQUEST;
+
+/* 释放一条请求引用；归零时释放内存。完成路径也走这里，所以重复完成只会
+   让 Completed 拦住第二次 SRB 完成，引用本身仍各自归还。 */
+VOID
+DiskReleaseWriteRequest(
+    _In_ PYUME_WRITE_REQUEST Request
+);
 
 VOID
 DiskCompleteWriteRequest(

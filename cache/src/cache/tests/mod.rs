@@ -1,4 +1,5 @@
 mod basics;
+mod consistency;
 mod diagnostics;
 mod flush;
 mod io_paths;

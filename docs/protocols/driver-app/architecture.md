@@ -100,6 +100,10 @@ tauri-client
 - 处理 `READ_BATCH` 携带的 ack 和 `WRITE_ACK_BATCH`
 - 处理 `START STOP UNIT(LoEj=1)`：先等在途写排空（上限 5 秒），再交付 `StopPending` 并等 `AdoptStagingAck`（3 秒）
 - session close、reset、remove、cancel 时取消 slot 并失败完成 pending SRB
+- reset/abort 不只等队列摘除：未 `Started` 的媒体请求摘除完成，已 `Started` 的标
+  `Aborted`，worker 在拷贝闸门内复查后跳过介质并按取消完成；同时还要等旧实例的
+  DIRECT ACK 锁外拷贝。等待与 5 秒 deadline 的细节见
+  [io-lifecycle](./io-lifecycle.md)
 
 介质直通：`YumeDiskSCSI` 不为任何介质持有锁定的整段视图。可写文件盘的 section 视图经
 `MmMapViewInSystemSpace` 映射进系统空间后保持 pageable，建盘不 page-in 整个镜像；该 target
@@ -114,13 +118,18 @@ tauri-client
   文件系统错误、section 被撤销）返回 `YumeMediaFaulted`，worker 把它映射成
   `STATUS_IO_DEVICE_ERROR`，只失败这一笔 SRB。
 - App 在 ack 里提供了指针：dense 盘的读在 `READ_BATCH_ACK.PayloadVa` 里给出自有缓冲地址，
-  写在 `WRITE_ACK_RANGE` 里给 `DIRECT` 标志和 `SourceVa` / `MediaVa`；只读文件盘同样在
-  `READ_BATCH_ACK.PayloadVa` 里给出映射页地址；可写文件盘退回批量路径的写也走这一条，
-  `MediaVa` 指向同一个文件映射。都由结算这笔 ack 的 App 线程拷贝。
+  写在 `WRITE_ACK_RANGE` 里给 `DIRECT` 标志和 `SourceVa` / `MediaVa`；可写文件盘退回批量
+  路径的写也走这一条，`MediaVa` 指向同一个文件映射。都由结算这笔 ack 的 App 线程拷贝。
+
+只读文件盘不在这两类直通情形内：它不建映射，既不交 section 也不提供 `source_ptr`，读走
+`READ_BATCH` 的宿主复制路径（`AkDiskCopyReadData` -> `read_bytes` -> `read_locked`
+文件句柄），ack 不带 `PayloadVa`，由 `PayloadOffset` 指向本批 payload 缓冲；写被 SCSI
+只读标志拒绝。这样文件句柄的底层 I/O 错误可以归属到当前 SRB，而不是在驱动直接
+`RtlCopyMemory` 映射页时变成无法归属的缺页失败。
 
 没有映射视图、请求超过 adapter 最大传输长度、或者该盘 worker 还没就绪时，读写不在这条
-直通路径上服务，继续走 `AppKernel` 数据面的 slot/ack 流程；未按扇区对齐的文件、稀疏盘和
-网络盘一直走这条路径。dense 盘同样走 slot/ack 流程，只是 ack 里带上面两种指针。
+直通路径上服务，继续走 `AppKernel` 数据面的 slot/ack 流程；未按扇区对齐的文件、稀疏盘、
+只读文件盘和网络盘一直走这条路径。dense 盘同样走 slot/ack 流程，只是 ack 里带上面两种指针。
 
 ## 设备发现
 

@@ -1,0 +1,12 @@
+# Local Go build and packaging outputs
+/out/
+/tmp/
+# Stray nested build tree produced by running go build from this directory
+/server/out/
+/*.exe
+
+# Preserve the existing repository rule: this module checksum is untracked
+/go.sum
+
+# Local IDE state
+/.idea/

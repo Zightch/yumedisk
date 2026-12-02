@@ -57,12 +57,16 @@ def read_pcap(path: Path) -> Iterable[TcpSegment]:
     magic = data[0:4]
     if magic == b"\xd4\xc3\xb2\xa1":
         endian = "<"
+        ts_units_per_second = 1_000_000
     elif magic == b"\xa1\xb2\xc3\xd4":
         endian = ">"
+        ts_units_per_second = 1_000_000
     elif magic == b"\x4d\x3c\xb2\xa1":
         endian = "<"  # nanosecond precision, same layout
+        ts_units_per_second = 1_000_000_000
     elif magic == b"\xa1\xb2\x3c\x4d":
         endian = ">"
+        ts_units_per_second = 1_000_000_000
     else:
         raise ValueError(f"unsupported pcap magic {magic.hex()}")
     linktype = struct.unpack_from(endian + "I", data, 20)[0]
@@ -75,7 +79,7 @@ def read_pcap(path: Path) -> Iterable[TcpSegment]:
         offset += 16
         frame = data[offset : offset + incl_len]
         offset += incl_len
-        ts = ts_sec + ts_frac / 1_000_000.0
+        ts = ts_sec + ts_frac / ts_units_per_second
         segment = parse_ethernet_ipv4_tcp(frame)
         if segment is not None:
             segment.ts = ts
@@ -238,7 +242,10 @@ def parse_frames(
     if data[cursor : cursor + 4] == b"YDHL" and len(data) >= cursor + 12:
         body_len = struct.unpack_from("!I", data, cursor + 8)[0]
         cursor += 12 + body_len
-    while cursor + 2 <= len(data):
+    # The length prefix is a 4-byte field.  Requiring four remaining bytes
+    # keeps a truncated record tail (1-3 bytes) from raising struct.error and
+    # aborting analysis of the complete frames already collected.
+    while cursor + 4 <= len(data):
         frame_len = struct.unpack_from("!I", data, cursor)[0] + 1
         begin = cursor + 4
         end = begin + frame_len

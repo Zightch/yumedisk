@@ -39,11 +39,11 @@ DiskExtractTargetId(
     PSTOR_ADDR_BTL8 btl8;
 
     *TargetId = 0;
-    if (Srb->AddressOffset == 0) {
-        return TRUE;
-    }
-
-    if (Srb->AddressOffset >= Srb->SrbLength) {
+    /* AddressOffset == 0 表示 SRB 没有携带 target 地址，不是 target 0。
+       提取函数只回答“有没有可用的 BTL8 target 地址”；无地址或地址非法都
+       返回 FALSE，由调用方按自己的边界语义决定是拒绝还是按总线级处理。 */
+    if (Srb->AddressOffset == 0 ||
+        Srb->AddressOffset >= Srb->SrbLength) {
         return FALSE;
     }
 
@@ -202,6 +202,8 @@ DiskHandlePnpRequest(
         return DiskHandleAdapterPnpRequest(DeviceExtension, Srb, pnp);
     }
 
+    /* adapter 级 PnP 已在上面按 flag 分流；走到这里的 unit 级 PnP 必须带
+       BTL8 target 地址。无地址不再隐含 target 0，按非法请求拒绝。 */
     if (!DiskExtractTargetId(Srb, &targetId) ||
         !DiskIsUsableTargetId(targetId)) {
         Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
@@ -400,6 +402,8 @@ DiskHandleExecuteScsi(
     PSRBEX_DATA_SCSI_CDB16 cdb16;
 
     Srb->SrbStatus = SRB_STATUS_SUCCESS;
+    /* EXECUTE_SCSI 必须带 BTL8 target 地址；无地址不再隐含 target 0，
+       按非法请求拒绝。 */
     if (!DiskExtractTargetId(Srb, &targetId)) {
         Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
         StorPortNotification(RequestComplete, DeviceExtension, Srb);
@@ -461,8 +465,19 @@ DiskStartStorageRequest(
 {
     UCHAR targetId;
     PDEVICE_CONTEXT extension;
+    BOOLEAN outstanding;
+    BOOLEAN busReset;
+    ULONG abortTarget;
+    UINT64 abortInstance;
+    UINT64 copyWatermark;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
+    abortInstance = 0ull;
+    copyWatermark = 0ull;
+    busReset = FALSE;
+#ifdef SRB_FUNCTION_RESET_BUS
+    busReset = (Srb->SrbFunction == SRB_FUNCTION_RESET_BUS);
+#endif
 
     switch (Srb->SrbFunction) {
 #ifdef SRB_FUNCTION_ABORT_COMMAND
@@ -477,24 +492,62 @@ DiskStartStorageRequest(
 #ifdef SRB_FUNCTION_RESET_BUS
     case SRB_FUNCTION_RESET_BUS:
 #endif
-        if (DiskExtractTargetId(Srb, &targetId)) {
-            UINT64 instance;
-
+        if (busReset) {
+            /* RESET_BUS 始终按总线级处理，不依赖 SRB 是否携带 target 地址：
+               覆盖全部 target、实例 0、一个全局水位。 */
+            abortInstance = 0ull;
+            outstanding = DiskAbortAllPending(
+                DeviceExtension,
+                STATUS_CANCELLED,
+                &copyWatermark);
+            abortTarget = YUME_FLUSH_ALL_TARGETS;
+        } else if (DiskExtractTargetId(Srb, &targetId)) {
             /* 单个 target 的 abort/reset 只结算它当前这个实例；target 在
-               复位期间被复用的话，按实例号丢弃，避免清掉新盘的请求。
-               直接媒体请求也在这个入口里暂停、摘除、恢复：reset 之前已经
-               入队的直写不能在 reset 返回之后继续修改介质。 */
-            instance = (targetId < extension->MaxTargets)
+               复位期间被复用的话，按实例号加写事件水位丢弃新实例的拷贝，
+               旧实例的拷贝仍要等完。
+               直接媒体请求也在这个入口里暂停、摘除、恢复：没开始的由取消
+               路径摘走完成，已 Started 的标 Aborted 并由 worker 在锁页之后
+               跳过；取消路径返回前还会等正在拷贝的那一笔退出 CopyLock。
+               DIRECT ACK 的锁外拷贝不能从 DISPATCH 等，返回非零时交给
+               PASSIVE flush worker 等旧实例的拷贝排空后再完成 reset SRB。 */
+            abortInstance = (targetId < extension->MaxTargets)
                 ? DiskSnapshotInstance(&extension->Disk[targetId])
                 : 0ull;
-            DiskAbortTargetPending(
+            outstanding = DiskAbortTargetPending(
                 DeviceExtension,
                 targetId,
-                instance,
-                STATUS_CANCELLED);
+                abortInstance,
+                STATUS_CANCELLED,
+                &copyWatermark);
+            abortTarget = targetId;
         } else {
-            DiskAbortAllPending(DeviceExtension, STATUS_CANCELLED);
+            /* 无地址 != target 0，也不等于总线 reset：总线复位有独立的
+               SRB_FUNCTION_RESET_BUS 入口。abort/reset 的 target 地址缺失或
+               非法时没有可断言的 target 归属，按非法请求完成，不能扩展成
+               取消所有 target 的排队写。 */
+            Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+            StorPortNotification(RequestComplete, DeviceExtension, Srb);
+            return TRUE;
         }
+
+        if (outstanding) {
+            /* HwStartIo 在 DISPATCH 不能阻塞：SRB 保持 pending，由 flush
+               worker 在 PASSIVE 等旧实例的 DIRECT ACK 拷贝结束（整次等待
+               共享一个 5 秒 deadline）后完成。等不到就按失败完成，绝不把
+               “旧写还能改介质”的 reset 报成成功。 */
+            Srb->SrbStatus = SRB_STATUS_PENDING;
+            if (!DiskQueueDirectAckBarrierSrb(
+                    DeviceExtension,
+                    Srb,
+                    abortTarget,
+                    abortInstance,
+                    copyWatermark)) {
+                Srb->SrbStatus = SRB_STATUS_ERROR;
+                StorPortNotification(RequestComplete, DeviceExtension, Srb);
+            }
+            return TRUE;
+        }
+
         Srb->SrbStatus = SRB_STATUS_SUCCESS;
         StorPortNotification(RequestComplete, DeviceExtension, Srb);
         return TRUE;
@@ -641,9 +694,35 @@ DiskResetBus(
     _In_ ULONG PathId
 )
 {
+    PDEVICE_CONTEXT extension;
+    BOOLEAN outstanding;
+    UINT64 copyWatermark;
+
+    extension = (PDEVICE_CONTEXT)DeviceExtension;
+
     /* 总线复位覆盖所有 target：先暂停各盘直写、摘除还没开始的直接媒体
-       请求，再完成批量队列，最后恢复（弹出的暂停状态保持不变）。 */
-    DiskAbortAllPending(DeviceExtension, STATUS_CANCELLED);
+       请求，再完成批量队列，最后恢复（弹出的暂停状态保持不变）。水位
+       覆盖所有 target 在复位之前接受的写，之后到达的写不拖住等待。 */
+    outstanding = DiskAbortAllPending(
+        extension,
+        STATUS_CANCELLED,
+        &copyWatermark);
+    if (outstanding) {
+        /* DIRECT ACK 的锁外拷贝在提交者进程上下文的 PASSIVE 上运行；回到
+           PASSIVE 才能等它。整次等待共享一个 5 秒 deadline；若这个回调实际
+           运行在 DISPATCH（或有拷贝超时），返回 FALSE 表示复位没有完成——
+           不能把可能还在写介质的复位报成功。 */
+        if (KeGetCurrentIrql() >= DISPATCH_LEVEL ||
+            !DiskWaitDirectAckCopiesIdle(
+                extension,
+                YUME_FLUSH_ALL_TARGETS,
+                0ull,
+                copyWatermark,
+                YUME_DIRECT_ACK_COPY_TIMEOUT_MS)) {
+            UNREFERENCED_PARAMETER(PathId);
+            return FALSE;
+        }
+    }
     UNREFERENCED_PARAMETER(PathId);
     return TRUE;
 }

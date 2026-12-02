@@ -100,8 +100,10 @@ Windows storage stack
 - dense 内存盘：不提供 section，AppKernel 在 ack 里给出 DIRECT 指针，微端口在结算这笔
   ack 时拷贝。
 
-只读文件盘不共享 section，读仍走 `READ_BATCH`，ack 的 `PayloadVa` 直接指向映射页，写被
-SCSI 只读标志拒绝；未按扇区对齐的文件、稀疏盘和网络盘走 `AppKernel` 数据面的批量路径。
+只读文件盘不共享 section，也不建文件映射、不提供 `source_ptr`；读仍走 `READ_BATCH` 的
+宿主复制路径（`AkDiskCopyReadData` -> `read_bytes` -> `read_locked` 文件句柄），
+ack 不带 `PayloadVa`，由 `PayloadOffset` 指向本批 payload 缓冲，写被 SCSI 只读标志拒绝；
+未按扇区对齐的文件、稀疏盘和网络盘同样走 `AppKernel` 数据面的批量路径。
 介质指针、租约和 staging 仍由 `AppKernel` 持有，`YumeDiskSCSI` 不打开文件、
 不建网络连接，也不持有介质生命周期。实现细节见 [architecture](../protocols/driver-app/architecture.md)
 的介质直通说明。
