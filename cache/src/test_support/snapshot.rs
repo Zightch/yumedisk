@@ -1,7 +1,6 @@
 use std::ops::Range;
+use std::time::Instant;
 
-use crate::cache::{TempLifecycle, TempOpKind};
-use crate::pre_write::PreWriteLifecycle;
 use crate::resident::{LoadState, QueueRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,8 +39,6 @@ pub struct ResidentBlockSnapshot {
     pub queue: QueueKindSnapshot,
     pub load_state: LoadStateSnapshot,
     pub dirty_ranges: Vec<Range<usize>>,
-    pub has_resident_temp: bool,
-    pub resident_temp_lifecycle: Option<TempLifecycle>,
     pub pending_patch_count: usize,
     pub valid_len: usize,
 }
@@ -53,74 +50,20 @@ pub struct ResidentSnapshot {
     pub blocks: Vec<ResidentBlockSnapshot>,
 }
 
+/// flush 层的一个范围；`inflight=true` 表示正在写远端。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpilledDirtySnapshot {
-    pub block_index: u64,
-    pub valid_len: usize,
-    pub lifecycle: TempLifecycle,
-    pub reader_count: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActiveTempOpKindSnapshot {
-    SnapshotWrite,
-    Flush,
-    Delete,
-}
-
-impl From<TempOpKind> for ActiveTempOpKindSnapshot {
-    fn from(value: TempOpKind) -> Self {
-        match value {
-            TempOpKind::SnapshotWrite => Self::SnapshotWrite,
-            TempOpKind::Flush => Self::Flush,
-            TempOpKind::Delete => Self::Delete,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreWriteLifecycleSnapshot {
-    OpenPartial,
-    FullPendingPromote,
-    ReservedForReadMaterialize,
-    ReservedForTempDrain,
-}
-
-impl From<PreWriteLifecycle> for PreWriteLifecycleSnapshot {
-    fn from(value: PreWriteLifecycle) -> Self {
-        match value {
-            PreWriteLifecycle::OpenPartial => Self::OpenPartial,
-            PreWriteLifecycle::FullPendingPromote => Self::FullPendingPromote,
-            PreWriteLifecycle::ReservedForReadMaterialize => Self::ReservedForReadMaterialize,
-            PreWriteLifecycle::ReservedForTempDrain => Self::ReservedForTempDrain,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ActiveTempOpSnapshot {
-    pub block_index: u64,
-    pub kind: ActiveTempOpKindSnapshot,
-    pub claims_new_live_slot: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PreWriteSnapshot {
-    pub block_index: u64,
-    pub valid_len: usize,
-    pub lifecycle: PreWriteLifecycleSnapshot,
-    pub is_full_block: bool,
-    pub has_reservation: bool,
+pub struct FlushRangeSnapshot {
+    pub start: u64,
+    pub len: usize,
+    pub inflight: bool,
+    pub due: Instant,
+    pub first_seen: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CacheSnapshot {
     pub resident: ResidentSnapshot,
-    pub pre_write: Vec<PreWriteSnapshot>,
-    pub spilled_dirty: Vec<SpilledDirtySnapshot>,
-    pub active_temp_ops: Vec<ActiveTempOpSnapshot>,
-    pub active_temp_blocks: Vec<u64>,
-    pub temp_installing_blocks: Vec<u64>,
-    pub foreground_dirty_eviction_waiters: usize,
+    pub flush_ranges: Vec<FlushRangeSnapshot>,
+    pub force_flush_requested: bool,
     pub stop_requested: bool,
 }

@@ -107,20 +107,6 @@ impl TouchedLayout {
         debug_assert_eq!(buffer_offset, length);
         Ok(blocks)
     }
-
-    pub(crate) fn validate_right_io(&self, offset: u64, length: usize) -> Result<(), CacheError> {
-        let block_size_u64 = self.block_size_u64();
-        let block_size = self.block_size_usize()?;
-        if offset % block_size_u64 != 0 || length != block_size {
-            return Err(CacheError::MisalignedRightIo {
-                offset,
-                length,
-                block_size,
-            });
-        }
-
-        Ok(())
-    }
 }
 
 impl TouchedBlock {

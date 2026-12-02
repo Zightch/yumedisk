@@ -15,8 +15,7 @@
 
 慢链路挂载方向的首轮实测见
 [`docs/validation/cache-slow-link-direction-2026-11-25.md`](../../validation/cache-slow-link-direction-2026-11-25.md)；
-可写盘的慢因是客户端→服务端写放大；只读盘默认旁路 cache，强制开启后则是 32 KiB
-读块对分散元数据的过度读取。
+可写盘的慢因是客户端→服务端写放大；只读盘默认旁路 cache，强制开启后则是读块对分散元数据的过度读取。
 
 正式矩阵计划见
 [`docs/validation/cache-compression-recognition-matrix-2026-11-30.md`](../../validation/cache-compression-recognition-matrix-2026-11-30.md)。
@@ -41,31 +40,47 @@ BackendRust <-> NetworkMedia <-> DiskSession
 BackendRust
    -> cache
       -> touched
-      -> orchestration
+      -> orchestration（含 large read / large write 旁路判断）
       -> cache state
-      -> resident / pre_write / temp
+      -> resident / flush
       -> execution / heavy_io_gate
       -> worker runtime
    -> DiskSession / AtIo
 ```
 
-这版文档不再单独保留“行为模型”和“阻塞模型”两张总述页。
+## 本轮变化
 
-数据链、控制链、逻辑链、阻塞链，统一拆回各组件文档归属，避免总述页和代码实际范围继续分叉。
+1. 块大小 `4 KiB`，FIFO/LRU 容量按块数 ×8。
+2. 连续读触发 32 KiB readahead（上限 64 KiB）。
+3. large read 旁路：`length >= large_read_bypass_bytes` 且左侧无脏数据时直读远端。
+4. large write 旁路：`length >= large_write_bypass_bytes` 且不覆盖 resident 时直接提交 flush。
+5. `temp` + `pre_write` 合并为 `flush`：唯一脏数据层，按 dirty range 排队、
+   跨请求合并、inflight 重叠阻塞。
+6. `flush` 只用内存，删除文件/内存介质选择和文件临时目录。
+7. `flush` 自带 TTL、字节容量和最老优先派发；`pre_write` 已删除。
 
-这里的总体范围先收紧为一组固定约定：
+large I/O 阈值：
 
-- `NetworkMedia` 的路径选择只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `64KiB` 协议拆片
-- `cache` 左侧直接接 `BackendRust`，接受任意起始字节和任意长度
-- `cache` 第一层先做触达块计算，把字节请求映射成当前配置块大小下的逻辑块列表
-- `cache/orchestration` 负责 planning、前台重判、job 排队和 completion 状态迁移提交
-- `cache/execution` 是唯一同步重 I/O 执行入口；`temp/right` I/O 一律从这里经过 `HeavyIoGate`
-- `cache/state` 负责组合 resident、pre_write、temp lifecycle catalog、waiter 和 action 类型
-- resident 只负责 `2Q`、dirty、pending patch、loading/ready 等本层状态
-- `pre_write` 只承接 `resident miss + authoritative temp miss` 的冷写块，负责局部写覆盖合并和后续 handoff reservation
-- `temp` 位于 resident 后侧，主要承接 snapshot / spill / flush；resident miss 命中活着的 `spilled_dirty` 时，也可以临时从 `temp` 取数
-- `cache` 右侧面对 `DiskSession`，只产出按当前配置块大小对齐、固定块大小的 `read_at/write_at`
-- `DiskSession` 继续作为远端 I/O 通道，并在内部吸收共享数据面的单次 `64KiB` 限制
+```text
+large_read_bypass_bytes  = 64 * 1024
+large_write_bypass_bytes = 64 * 1024
+```
+
+阈值可通过 `rust-cli` 的 `cc bigread=<bytes>` / `cc bigwrite=<bytes>` 调整；`0` 表示关闭。
+
+## 总体范围
+
+- `NetworkMedia` 的路径选择只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `64KiB` 协议拆片。
+- `cache` 左侧直接接 `BackendRust`，接受任意起始字节和任意长度。
+- `cache` 第一层先做触达块计算，把字节请求映射成当前配置块大小下的逻辑块列表。
+- `cache/orchestration` 负责 planning、前台重判、job 排队和 completion 状态迁移提交。
+- `cache/execution` 是唯一同步重 I/O 执行入口；所有远端 I/O 经过 `HeavyIoGate`。
+- `cache/state` 负责组合 resident、flush 和 action 类型。
+- resident 只负责 `2Q`、dirty、pending patch、loading/ready 等本层状态。
+- `flush` 承接所有尚未写远端的字节：TTL 合并、字节容量、范围派发、ack 失效。
+- `flush` 是唯一远端写出口：pending 范围排队、inflight 范围发送、重叠提交阻塞、写前合并。
+- `cache` 右侧面对 `DiskSession`，可以提交任意 offset/length 的 `read_at/write_at`；
+  `DiskSession` 内部吸收共享数据面单次 `64KiB` 限制。
 
 ## 文档目录
 
@@ -73,8 +88,7 @@ BackendRust
 - [使用模型](./usage-model.md)
 - [触达层](./touched.md)
 - [resident](./resident.md)
-- [pre_write](./pre_write.md)
-- [temp](./temp.md)
+- [flush](./flush.md)
 - [cache state](./state.md)
 - [orchestration](./orchestration.md)
 - [execution](./execution.md)
@@ -85,23 +99,18 @@ BackendRust
 ## 当前固定约定
 
 - 只缓存 `rw`；`ro` 继续直通
-- 块大小由 `CacheConfig.block_size_bytes` 配置；当前上层建议值可以设为 `32 KiB`
-- `temp` 当前支持 `file` 和 `memory` 两种 backend
+- 块大小由 `CacheConfig.block_size_bytes` 配置，宿主默认 `4 KiB`
 - resident 使用 `2Q = FIFO + LRU`
-- `resident miss + authoritative temp miss` 的写不会立刻 remote read，而是先进入 `pre_write`
-- `pre_write` 满整块后优先尝试 `pre_write -> temp`；temp 预算不足时继续由 `pre_write` 持有
-- `read miss` 命中 `pre_write` 时，会先物化整块并安装 resident，再服务当前读
-- dirty 数据离开 resident 前，必须先落 temp
-- 单盘 temp 根目录建议为 `<system temp>/yumedisk-network-media/<server_address>/<remote_disk_id>/`
-- 同一块同一时刻只允许一个 resident-temp flush snapshot
-- `temp_slots` 当前只约束 `Alive temp` 数，以及会新建 `Alive temp` 的 pending slot claim 数
-- `temp_io_parallelism` 当前只表达 send 并发，也就是 `Alive temp -> right.write_at` 的 worker 数
-- `DeadPendingDelete` 和 delete 收尾不占 `temp_slots`；delete 也不占 `temp_io_parallelism`
-- 前台现在只做裁决、排队、等待和重判，不再直接执行 `temp/right` 同步 I/O
-- 执行层的同步重 I/O 统一受 `HeavyIoGate(global / temp_local / right)` 预算约束
-- `pre_write_slots` 当前按元素个数控上限；`pre_write_ttl` 小于 `100ms` 会统一按 `100ms` 归一化
-- clean eviction 直接丢弃，不进入 temp
-- `spilled_dirty(Alive)` 再次被前台碰到时，允许直接从 `temp` 取数；`read miss` 不安装 resident，`write miss` 会从 `temp` 取完整块后安装 resident 再 patch
-- miss 需要 dirty eviction 且 temp 已满时，前台请求必须阻塞
-- `flush_and_wait()` 会强制推进 temp flush 和 `pre_write` drain；`Drop` 当前不保证全部脏数据刷空
+- `resident miss` 的写不会立刻 remote read，而是把实际写的字节范围直接提交 `flush`
+- 局部写走 `Hold { flush_merge_ttl }` 合并窗口；整块写和 large write 旁路走 `Immediate`
+- `flush` pending 超过 `flush_pending_limit_bytes` 时提交阻塞，scheduler 先发最老范围
+- `flush` pending 保存在内存；远端写只由 send worker 发起
+- 与 inflight 重叠的提交必须等待；pending 内后写覆盖先写
+- 推送到远端前合并连续/重叠范围；单次写不超过传输层 `64 KiB`
+- 读优先 resident、flush pending/inflight，最后才读远端
+- large read 与左侧脏数据重叠时回普通 cache 路径，避免读到远端旧值
+- large write 与 resident 重叠时回普通 cache 路径，避免留下旧 clean 页
+- 单块同一时刻只有一个远端写请求；所有写序由 flush 层保证
+- `flush_and_wait()` / `wait_for_quiesce()` 会忽略合并窗口，强制提交 resident dirty 和 flush pending；
+  `Drop` 当前不保证全部脏数据刷空
 - 后续性能回归见 [性能指标](./perf.md)

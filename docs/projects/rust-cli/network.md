@@ -80,7 +80,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 当前 `rust-cli shell` 的相关命令面固定为：
 
 - `auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]`
-- `cc [fifo=<n>] [lru=<n>] [temps=<n>] [tempio=<n>] [pre=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]`
+- `cc [fifo=<n>] [lru=<n>] [flushio=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [flushlimit=<bytes>] [flushbatch=<bytes>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]`
 - `nc [compress=<true|false>]`
 - `debug capture start [path=<file>]`
 - `debug capture stop`
@@ -89,7 +89,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 `debug capture` 只在当前 `rust-cli` 进程内生效：
 
 - `TracingMedia` 只包网络盘，记录 `Media::read_locked` / `write_locked` 收到的
-  系统读写请求；cache 内部的 `LoadRemote`、RMW 物化和 `flush_active_temp` 不在这里
+  系统读写请求；cache 内部的 `LoadRemote`、flush 拼块和 flush 范围提交不在这里
   记录，需要用服务端 pcap 对比。
 - `start` 不写 `path=` 时，默认写到系统临时目录的
   `yumedisk-diskcap-<unix-ns>.ydcap`。
@@ -117,14 +117,16 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 - 已经建好的 `NetworkMedia` 不会因为后续执行 `cc` 而重新构建或热切换 cache
 - 若当前挂载最终没有进入 cache 路径，则 `cc` 参数对该挂载不生效
 - 当前默认 cache 参数固定为：
-  - `fifo=1536`
-  - `lru=768`
-  - `temps=384`
-  - `tempio=64`
-  - `pre=768`
+  - `fifo=12288`
+  - `lru=6144`
+  - `flushio=64`
   - `ttl=3000`
-  - `block=32768`
-  - `temp_backend=memory`
+  - `flushlimit=67108864`
+  - `flushbatch=4194304`
+  - `block=4096`
+  - `readahead=32768`
+  - `bigread=65536`
+  - `bigwrite=65536`
 
 因此当前 `rust-cli` 的 cache 控制分成两层：
 
@@ -147,7 +149,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 - 默认只在 `metadata.read_only == false && auth cache=true` 时接入 `cache`；
   `auth rocache=true` 是只读盘强制接入的联调例外
 - 接入 `cache` 时使用当次 bind 时刻的 `cc` 默认参数
-- `cache` 右侧 `DiskSessionAtIo` 会把实际容量按 cache block size 视为一个向上对齐后的逻辑尾块，只用于服务最后一个不足整块的块
+- `cache` 右侧 `DiskSessionAtIo` 接受任意 offset/length；实际容量按 cache block size 视为一个向上对齐后的逻辑尾块，仅用于块装载和短尾读写
 - 命中最后一个不足整块的尾块时，读路径只拉取实际前缀并在本地补 `0`；写路径只推送实际前缀，超出实际 EOF 的尾部直接丢弃
 - `rw` 路径的 `write_locked()` 成功，只表示本地 cache 已接受写入，不再等价于远端已经确认写成功
 - 若后续 flush 失败，包括最后短尾块的实际前缀写失败，当前项目不把这个延迟失败再追到 kernel，也不额外提供解释或恢复语义

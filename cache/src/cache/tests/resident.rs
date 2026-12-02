@@ -1,116 +1,179 @@
 use super::*;
+use crate::test_support::QueueKindSnapshot;
 
 #[test]
-fn first_cache_hit_promotes_fifo_block_into_lru() {
-    let temp_dir = TestTempDir::with_prefix("cache-promote-fifo");
-    let right = MockAtIo::with_len(128);
-    let mut config = test_config(32);
-    config.temp_dir = temp_dir.path().to_path_buf();
-    let cache = Cache::new_for_test(config, right, TestHooks::default()).unwrap();
+fn first_hit_promotes_fifo_block_into_lru() {
+    let (cache, _right) = cache_with(8, 64);
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    let before = cache.debug_snapshot();
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    let after = cache.debug_snapshot();
 
-    cache.read_locked(0, &mut [0u8; 8]).unwrap();
-    let before_hit = cache.debug_snapshot();
-    cache.read_locked(0, &mut [0u8; 8]).unwrap();
-    let after_hit = cache.debug_snapshot();
-
-    assert_eq!(before_hit.resident.fifo_order, vec![0]);
-    assert!(before_hit.resident.lru_order.is_empty());
-    assert!(after_hit.resident.fifo_order.is_empty());
-    assert_eq!(after_hit.resident.lru_order, vec![0]);
-    assert_eq!(after_hit.resident.blocks[0].queue, QueueKindSnapshot::Lru);
+    assert_eq!(before.resident.fifo_order, vec![0]);
+    assert!(before.resident.lru_order.is_empty());
+    assert!(after.resident.fifo_order.is_empty());
+    assert_eq!(after.resident.lru_order, vec![0]);
+    assert_eq!(after.resident.blocks[0].queue, QueueKindSnapshot::Lru);
 }
 
 #[test]
-fn lru_hit_moves_block_to_tail_in_cache_flow() {
-    let temp_dir = TestTempDir::with_prefix("cache-lru-tail");
-    let right = MockAtIo::with_len(192);
-    let mut config = test_config(32);
-    config.temp_dir = temp_dir.path().to_path_buf();
-    let cache = Cache::new_for_test(config, right, TestHooks::default()).unwrap();
+fn lru_hit_moves_block_to_tail() {
+    let (cache, _right) = cache_with(8, 64);
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    cache.read_locked(8, &mut [0u8; 1]).unwrap();
+    cache.read_locked(8, &mut [0u8; 1]).unwrap();
+    let before = cache.debug_snapshot();
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    let after = cache.debug_snapshot();
 
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.read_locked(32, &mut [0u8; 1]).unwrap();
-    cache.read_locked(32, &mut [0u8; 1]).unwrap();
-    let before_refresh = cache.debug_snapshot();
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    let after_refresh = cache.debug_snapshot();
-
-    assert_eq!(before_refresh.resident.lru_order, vec![0, 1]);
-    assert_eq!(after_refresh.resident.lru_order, vec![1, 0]);
+    assert_eq!(before.resident.lru_order, vec![0, 1]);
+    assert_eq!(after.resident.lru_order, vec![1, 0]);
 }
 
 #[test]
-fn insert_evicts_fifo_head_before_lru_resident() {
-    let temp_dir = TestTempDir::with_prefix("cache-fifo-victim");
-    let right = MockAtIo::with_len(192);
-    let mut config = test_config(32);
+fn insert_evicts_clean_fifo_head() {
+    let mut config = test_config(8);
     config.fifo_capacity_blocks = 1;
     config.lru_capacity_blocks = 1;
-    config.temp_dir = temp_dir.path().to_path_buf();
-    let cache = Cache::new_for_test(config, right.clone(), TestHooks::default()).unwrap();
-
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.read_locked(32, &mut [0u8; 1]).unwrap();
-    cache.read_locked(64, &mut [0u8; 1]).unwrap();
-    let snapshot = cache.debug_snapshot();
-    right.take_calls();
-
-    assert_eq!(snapshot.resident.fifo_order, vec![2]);
-    assert_eq!(snapshot.resident.lru_order, vec![0]);
-    assert_eq!(
-        snapshot
-            .resident
-            .blocks
-            .iter()
-            .map(|block| block.block_index)
-            .collect::<Vec<_>>(),
-        vec![0, 2]
-    );
-
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    assert!(right.take_calls().is_empty());
-}
-
-#[test]
-fn temp_file_limit_two_allows_second_snapshot_then_stops() {
-    let temp_dir = TestTempDir::with_prefix("cache-temp-limit-two");
-    let right = MockAtIo::with_len(192);
-    let mut config = test_config(32);
-    config.fifo_capacity_blocks = 1;
-    config.lru_capacity_blocks = 1;
-    config.temp_slots = 2;
-    config.dirty_scan_interval = Duration::from_secs(60);
-    config.temp_dir = temp_dir.path().to_path_buf();
+    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right).unwrap();
 
-    cache.write_locked(4, &[200, 201, 202]).unwrap();
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    cache.read_locked(8, &mut [0u8; 1]).unwrap();
+    cache.read_locked(16, &mut [0u8; 1]).unwrap();
+
+    let snapshot = cache.debug_snapshot();
+    assert_eq!(snapshot.resident.fifo_order, vec![2]);
+    assert_eq!(snapshot.resident.lru_order, vec![0]);
+}
+
+#[test]
+fn dirty_fifo_victim_is_flushed_before_eviction() {
+    let mut config = test_config(8);
+    config.fifo_capacity_blocks = 1;
+    config.lru_capacity_blocks = 1;
+    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    cache.read_locked(8, &mut [0u8; 1]).unwrap();
+    cache.patch_resident_for_test(1, 0..2, &[200, 201]).unwrap();
+    cache.read_locked(16, &mut [0u8; 1]).unwrap();
+
+    let snapshot = cache.debug_snapshot();
+    let blocks = snapshot
+        .resident
+        .blocks
+        .iter()
+        .map(|block| block.block_index)
+        .collect::<Vec<_>>();
+    assert!(!blocks.contains(&1), "snapshot: {snapshot:?}");
+    assert!(blocks.contains(&2));
+
+    cache.flush_and_wait(Duration::from_secs(1)).unwrap();
+    assert_eq!(write_calls(&right.take_log()), vec![(8, 2)]);
+}
+
+#[test]
+fn sequential_read_triggers_readahead_window() {
+    let mut config = test_config(8);
+    config.readahead_bytes = 32;
+    config.fifo_capacity_blocks = 16;
+    let right = MemoryAtIo::from_bytes(8, test_bytes(256));
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    // 第一笔只要当前块
+    cache.read_locked(0, &mut [0u8; 8]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(0, 8)]);
+
+    // 第一次连续就直接放大到 4 倍（这里等于配置上限）
+    cache.read_locked(8, &mut [0u8; 8]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(8, 32)]);
+
+    // 窗口内部的读命中，不打断链条
+    let mut buffer = [0u8; 8];
+    cache.read_locked(16, &mut buffer).unwrap();
+    assert_eq!(&buffer, &test_bytes(256)[16..24]);
+    assert!(right.take_log().is_empty(), "readahead blocks should hit");
+
+    // 接在 8..40 末尾：继续用满窗
+    cache.read_locked(40, &mut [0u8; 8]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(40, 32)]);
+}
+
+#[test]
+fn non_sequential_read_does_not_read_ahead() {
+    let mut config = test_config(8);
+    config.readahead_bytes = 32;
+    let right = MemoryAtIo::from_bytes(8, test_bytes(128));
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    cache.read_locked(0, &mut [0u8; 8]).unwrap();
+    cache.read_locked(16, &mut [0u8; 8]).unwrap();
+
+    assert_eq!(read_calls(&right.take_log()), vec![(0, 8), (16, 8)]);
+}
+
+#[test]
+fn strided_reads_do_not_trigger_readahead() {
+    let mut config = test_config(8);
+    config.readahead_bytes = 32;
+    let right = MemoryAtIo::from_bytes(8, test_bytes(128));
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    cache.read_locked(0, &mut [0u8; 1]).unwrap();
     cache.read_locked(32, &mut [0u8; 1]).unwrap();
-    cache.write_locked(36, &[210, 211]).unwrap();
 
-    let mut state = cache.state.lock().unwrap();
-    let created = Cache::<MockAtIo>::create_snapshot_temp_locked(
-        cache.config(),
-        &mut state,
-        cache.temp_store(),
-    )
-    .unwrap();
-    assert!(created);
-    assert_eq!(state.temp_catalog.spilled_dirty.len(), 0);
-    assert!(state.temp_catalog.resident_temp.contains_key(&1));
-    assert_eq!(state.temp_live_count(), 1);
-    assert!(state.pre_write.lookup(0).is_some());
+    assert_eq!(read_calls(&right.take_log()), vec![(0, 8), (32, 8)]);
+}
 
-    let created_again = Cache::<MockAtIo>::create_snapshot_temp_locked(
-        cache.config(),
-        &mut state,
-        cache.temp_store(),
-    )
-    .unwrap();
-    let temp_live_count = state.temp_live_count();
-    drop(state);
+#[test]
+fn readahead_does_not_cross_the_configured_upper_bound() {
+    let mut config = test_config(4096);
+    config.readahead_bytes = 1024 * 1024; // 归一化到 64 KiB
+    config.fifo_capacity_blocks = 64;
+    let right = MemoryAtIo::from_bytes(4096, test_bytes(512 * 1024));
+    let cache = Cache::new(config, right.clone()).unwrap();
 
-    assert!(!created_again);
-    assert_eq!(temp_live_count, 1);
+    // block, 4x, 上限, 仍然上限
+    let expected = [
+        (0u64, 4096usize),
+        (4096, 16 * 1024),
+        (20480, 64 * 1024),
+        (86016, 64 * 1024),
+    ];
+    for (offset, window) in expected {
+        cache.read_locked(offset, &mut vec![0u8; 4096]).unwrap();
+        assert_eq!(
+            read_calls(&right.take_log()),
+            vec![(offset, window)],
+            "offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn readahead_ramp_resets_when_the_run_breaks() {
+    let mut config = test_config(4096);
+    config.readahead_bytes = 32 * 1024;
+    config.fifo_capacity_blocks = 64;
+    let right = MemoryAtIo::from_bytes(4096, test_bytes(256 * 1024));
+    let cache = Cache::new(config, right.clone()).unwrap();
+
+    // 冷读一块：窗口从当前块起步
+    cache.read_locked(0, &mut [0u8; 4096]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(0, 4096)]);
+
+    // 跳读，不接在窗口末尾：爬坡清零，仍然只取一块
+    cache.read_locked(64 * 1024, &mut [0u8; 4096]).unwrap();
+    assert_eq!(read_calls(&right.take_log()), vec![(64 * 1024, 4096)]);
+
+    // 紧接着读：第一次连续，直接放大到 4 倍
+    cache.read_locked(64 * 1024 + 4096, &mut [0u8; 4096]).unwrap();
+    assert_eq!(
+        read_calls(&right.take_log()),
+        vec![(64 * 1024 + 4096, 16 * 1024)]
+    );
 }

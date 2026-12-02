@@ -1,7 +1,5 @@
-use std::fs;
 use std::marker::PhantomData;
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -10,15 +8,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use backend_rust::BackendError;
 use backend_rust::Media;
 use cache::AtIo;
 use cache::Cache;
 use cache::CacheConfig;
-use cache::TempBackendKind;
 use network_core::client::DiskSession;
 use network_core::client::NetworkClientError;
 use network_core::client::SessionMetadata;
@@ -69,16 +64,6 @@ fn incompressible_test_data(length: usize) -> Vec<u8> {
         output.push((state & 0xFF) as u8);
     }
     output
-}
-
-fn test_temp_dir(prefix: &str) -> PathBuf {
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time should be valid")
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("{prefix}-{unique}"));
-    fs::create_dir_all(&path).expect("test temp dir should create");
-    path
 }
 
 fn default_runtime_config_handle() -> NetworkRuntimeConfigHandle {
@@ -137,19 +122,19 @@ fn request_length(request: &[u8]) -> usize {
 }
 
 #[test]
-fn default_cache_config_uses_memory_temp_backend() {
-    let temp_dir = test_temp_dir("host-media-default-config");
-    let config = default_cache_config(NetworkCacheDefaults::default(), temp_dir.clone());
+fn default_cache_config_scales_4k_blocks_and_flush_defaults() {
+    let config = default_cache_config(NetworkCacheDefaults::default());
 
-    assert_eq!(config.fifo_capacity_blocks, 1536);
-    assert_eq!(config.lru_capacity_blocks, 768);
-    assert_eq!(config.temp_backend, TempBackendKind::Memory);
-    assert_eq!(config.temp_slots, 384);
-    assert_eq!(config.temp_io_parallelism, 64);
-    assert_eq!(config.pre_write_slots, 768);
-    assert_eq!(config.pre_write_ttl, Duration::from_secs(3));
-
-    let _ = fs::remove_dir_all(temp_dir);
+    assert_eq!(config.fifo_capacity_blocks, 1536 * 8);
+    assert_eq!(config.lru_capacity_blocks, 768 * 8);
+    assert_eq!(config.block_size_bytes, 4 * 1024);
+    assert_eq!(config.flush_io_parallelism, 64);
+    assert_eq!(config.flush_merge_ttl, Duration::from_secs(3));
+    assert_eq!(config.flush_pending_limit_bytes, 64 * 1024 * 1024);
+    assert_eq!(config.flush_batch_max_bytes, 4 * 1024 * 1024);
+    assert_eq!(config.readahead_bytes, 32 * 1024);
+    assert_eq!(config.large_read_bypass_bytes, 64 * 1024);
+    assert_eq!(config.large_write_bypass_bytes, 64 * 1024);
 }
 
 #[test]
@@ -341,8 +326,6 @@ fn write_locked_flushes_cached_block_before_drop() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
     let address = listener.local_addr().expect("local addr should succeed");
     let block_size = NetworkCacheDefaults::default().block_size_bytes as usize;
-    let expected_first_block = incompressible_test_data(block_size);
-    let expected_first_block_for_server = expected_first_block.clone();
 
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept should succeed");
@@ -353,23 +336,12 @@ fn write_locked_flushes_cached_block_before_drop() {
             let offset = request_offset(&request);
             let length = request_length(&request);
             let body = match header.op_code {
-                ClientOperationCode::ReadAt => {
-                    assert_eq!(offset, 0);
-                    assert_eq!(length, block_size);
-                    let mut body = Vec::with_capacity(block_size + 1);
-                    body.push(0);
-                    body.extend_from_slice(&expected_first_block_for_server);
-                    body
-                }
                 ClientOperationCode::WriteAt => {
                     writes += 1;
-                    assert_eq!(offset, 0);
-                    assert_eq!(length, block_size);
+                    assert_eq!(offset, 4);
+                    assert_eq!(length, 4);
                     assert_eq!(request[HEADER_SIZE + 12], 0);
-                    let payload = &request[HEADER_SIZE + 13..];
-                    assert_eq!(payload.len(), block_size);
-                    assert_eq!(&payload[..4], &expected_first_block_for_server[..4]);
-                    assert_eq!(&payload[4..8], b"WXYZ");
+                    assert_eq!(&request[HEADER_SIZE + 13..], b"WXYZ");
                     Vec::new()
                 }
                 other => panic!("unexpected request {other:?}"),
@@ -419,11 +391,6 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
             let offset = request_offset(&request);
             let length = request_length(&request);
             let body = match header.op_code {
-                ClientOperationCode::ReadAt => {
-                    assert_eq!(offset, 96);
-                    assert_eq!(length, 4);
-                    vec![0, 9, 8, 7, 6]
-                }
                 ClientOperationCode::WriteAt => {
                     writes += 1;
                     assert_eq!(offset, 96);
@@ -444,7 +411,6 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
     let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
         .expect("session should build");
     let invalidation = Arc::new(InvalidationDispatch::default());
-    let temp_dir = test_temp_dir("host-media-tail-drop");
     let right = DiskSessionAtIo::new(
         session.clone(),
         100,
@@ -459,12 +425,13 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
             lru_capacity_blocks: 1,
             block_size_bytes: 32,
             dirty_scan_interval: CACHE_QUIESCE_TIMEOUT + Duration::from_secs(1),
-            temp_io_parallelism: 1,
-            pre_write_slots: 1,
-            pre_write_ttl: Duration::from_secs(3),
-            temp_backend: TempBackendKind::File,
-            temp_slots: 1,
-            temp_dir: temp_dir.clone(),
+            flush_io_parallelism: 1,
+            flush_merge_ttl: Duration::from_secs(3),
+            flush_pending_limit_bytes: 64 * 1024,
+            flush_batch_max_bytes: 16 * 1024,
+            readahead_bytes: 0,
+            large_read_bypass_bytes: 0,
+            large_write_bypass_bytes: 0,
         },
         right,
     )
@@ -481,11 +448,7 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
             adopted: super::AdoptedQueue::new(),
             diagnostics: no_diagnostics(),
             _diagnostic_registrations: Box::new(()),
-            path: Some(MediaPath::CachedRw {
-                session,
-                cache,
-                temp_dir,
-            }),
+            path: Some(MediaPath::CachedRw { session, cache }),
         }),
         _media_diagnostics: PhantomData,
     };
@@ -724,22 +687,28 @@ fn network_media_keeps_cache_defaults_per_instance() {
     let defaults_a = NetworkCacheDefaults {
         fifo_capacity_blocks: 16,
         lru_capacity_blocks: 32,
-        block_size_bytes: 48 * 1024,
+        block_size_bytes: 4096,
         dirty_scan_interval: Duration::from_millis(1500),
-        temp_io_parallelism: 5,
-        temp_slots: 8,
-        pre_write_slots: 24,
-        pre_write_ttl: Duration::from_secs(4),
+        flush_io_parallelism: 5,
+        flush_merge_ttl: Duration::from_secs(4),
+        flush_pending_limit_bytes: 24 * 1024 * 1024,
+        flush_batch_max_bytes: 1024 * 1024,
+        readahead_bytes: 16 * 1024,
+        large_read_bypass_bytes: 32 * 1024,
+        large_write_bypass_bytes: 48 * 1024,
     };
     let defaults_b = NetworkCacheDefaults {
         fifo_capacity_blocks: 4,
         lru_capacity_blocks: 12,
-        block_size_bytes: 96 * 1024,
+        block_size_bytes: 8192,
         dirty_scan_interval: Duration::from_secs(7),
-        temp_io_parallelism: 2,
-        temp_slots: 3,
-        pre_write_slots: 11,
-        pre_write_ttl: Duration::from_secs(9),
+        flush_io_parallelism: 2,
+        flush_merge_ttl: Duration::from_secs(9),
+        flush_pending_limit_bytes: 11 * 1024 * 1024,
+        flush_batch_max_bytes: 512 * 1024,
+        readahead_bytes: 0,
+        large_read_bypass_bytes: 0,
+        large_write_bypass_bytes: 0,
     };
 
     let session_a = DiskSession::new(

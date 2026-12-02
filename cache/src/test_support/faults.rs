@@ -1,4 +1,3 @@
-use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
 
 use super::io::IoOperation;
@@ -7,21 +6,9 @@ use crate::CacheError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FailureRuleId(u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TempFaultOperation {
-    Write,
-    Read,
-    Delete,
-}
-
 #[derive(Debug, Clone)]
 pub struct IoFailureController {
     inner: Arc<Mutex<RuleStore<IoOperation, CacheError>>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TempFailureController {
-    inner: Arc<Mutex<RuleStore<TempFaultOperation, ErrorKind>>>,
 }
 
 #[derive(Debug)]
@@ -93,65 +80,6 @@ impl IoFailureController {
         operation: IoOperation,
         block_index: u64,
     ) -> Option<CacheError> {
-        self.inner
-            .lock()
-            .unwrap()
-            .maybe_fail(operation, block_index)
-    }
-}
-
-impl TempFailureController {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn fail_once(
-        &self,
-        operation: TempFaultOperation,
-        block_index: Option<u64>,
-        kind: ErrorKind,
-    ) -> FailureRuleId {
-        self.fail_matching_call(operation, block_index, 1, kind)
-    }
-
-    pub fn fail_matching_call(
-        &self,
-        operation: TempFaultOperation,
-        block_index: Option<u64>,
-        matching_call: usize,
-        kind: ErrorKind,
-    ) -> FailureRuleId {
-        self.inner
-            .lock()
-            .unwrap()
-            .add_rule(operation, block_index, matching_call, false, kind)
-    }
-
-    pub fn fail_persistently(
-        &self,
-        operation: TempFaultOperation,
-        block_index: Option<u64>,
-        kind: ErrorKind,
-    ) -> FailureRuleId {
-        self.inner
-            .lock()
-            .unwrap()
-            .add_rule(operation, block_index, 1, true, kind)
-    }
-
-    pub fn clear_rule(&self, rule_id: FailureRuleId) -> bool {
-        self.inner.lock().unwrap().clear_rule(rule_id)
-    }
-
-    pub fn clear_all(&self) {
-        self.inner.lock().unwrap().clear_all();
-    }
-
-    pub(crate) fn maybe_fail(
-        &self,
-        operation: TempFaultOperation,
-        block_index: u64,
-    ) -> Option<ErrorKind> {
         self.inner
             .lock()
             .unwrap()
@@ -249,19 +177,10 @@ impl Default for IoFailureController {
     }
 }
 
-impl Default for TempFailureController {
-    fn default() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(RuleStore::default())),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::ErrorKind;
 
-    use super::{IoFailureController, TempFailureController, TempFaultOperation};
+    use super::IoFailureController;
     use crate::{CacheError, test_support::IoOperation};
 
     #[test]
@@ -275,26 +194,5 @@ mod tests {
             Some(CacheError::NotImplemented)
         );
         assert_eq!(failures.maybe_fail(IoOperation::Read, 7), None);
-    }
-
-    #[test]
-    fn temp_failure_controller_persistent_rule_can_be_cleared() {
-        let failures = TempFailureController::new();
-        let rule_id = failures.fail_persistently(
-            TempFaultOperation::Delete,
-            Some(3),
-            ErrorKind::PermissionDenied,
-        );
-
-        assert_eq!(
-            failures.maybe_fail(TempFaultOperation::Delete, 3),
-            Some(ErrorKind::PermissionDenied)
-        );
-        assert_eq!(
-            failures.maybe_fail(TempFaultOperation::Delete, 3),
-            Some(ErrorKind::PermissionDenied)
-        );
-        assert!(failures.clear_rule(rule_id));
-        assert_eq!(failures.maybe_fail(TempFaultOperation::Delete, 3), None);
     }
 }

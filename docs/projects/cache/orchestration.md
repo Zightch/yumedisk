@@ -6,169 +6,157 @@
 
 它把前台读写请求收成固定四步：
 
-1. 裁决
-2. 排队
-3. 等待
-4. 重判
+1. 旁路判断
+2. 裁决
+3. 排队 / 提交
+4. 等待与重判
 
 真正的同步重 I/O 不在 orchestration 内直接执行。
 
 ## 目录组成
 
-当前 `orchestration/` 目录固定拆成：
-
 - `planning.rs`
-  - 锁内动作选择和必要 reservation
+  - 锁内动作选择、resident admission、flush 提交策略
 - `foreground.rs`
-  - 前台循环、等待、reply 接收和重判
+  - 前台循环、flush 提交、等待、reply 接收和重判
 - `transitions.rs`
   - completion 的统一提交口
 - `jobs.rs`
   - exec / send 队列和 job reply 通道
 - `worker/`
-  - 后台运行时，按角色拆成 `spawn.rs`、`scheduler.rs`、`executor.rs`、`send.rs`、`jobs.rs`
+  - 后台运行时，见 [worker.md](./worker.md)
 
-其中 `worker/` 的后台运行时细节，归到 [worker.md](./worker.md)。
+## 旁路判断
 
-## 组件职责
+读入口先判断 large read 旁路：
 
-当前 orchestration 负责：
+```text
+large_read_bypass_bytes > 0
+and length >= 阈值
+and 请求范围不与下列任意一项重叠：
+  - resident 脏块 / loading / pending patch
+  - flush pending / inflight
+    -> 直接 right.read_at，不查 resident、不插入、不触发 readahead
+```
 
-- 逐个 touched block 做 resident / `pre_write` / temp / remote 裁决
-- 把裁决结果表达成固定动作词汇
-- 把需要重 I/O 的动作排进 exec/send 队列
-- 按等待原因挂起并重判
-- 在 worker 完成后统一提交跨层完成态
+写入口先判断 large write 旁路：
 
-它不负责：
+```text
+large_write_bypass_bytes > 0
+and length >= 阈值
+and 请求范围不覆盖 resident
+    -> flush.submit(offset, data, Immediate)，不产生 resident 状态
+```
 
-- touched 计算
-- resident / `pre_write` / temp 的底层数据结构
-- 真正的 temp/right I/O 执行
+两条旁路都不做“部分 direct、部分 cache”的混合拼接：
+只要与左侧数据重叠，整笔请求回普通 cache 路径。
+
+## 连续读 readahead
+
+readahead 只用于 `length <= block_size`、从块起点开始、且 `offset == last_read_end`
+的连续读：
+
+- 默认 `readahead_bytes = 32 KiB`，上限 `64 KiB`
+- 一次 `right.read_at` 从块起点拉整个窗口
+- 请求块安装进 resident，后续完整块通过 `try_insert_ready` 机会性插入 FIFO
+- FIFO 没有空位时只保留请求块，不驱逐其他块
+- 窗口读越界时回退为单块读
+
+单块随机读、跨块读和 stride 读不触发 readahead。
 
 ## 动作词汇
 
-当前读动作词汇固定为：
+读动作：
 
 - `Copied`
-- `LoadRemote`
-- `LoadTemp`
-- `MaterializePreWrite`
-- `WriteDirtyVictimSnapshot`
+- `LoadRemote { read_len }`
+- `LoadFlush`
+- `FlushDirtyVictim`
 - `Wait`
 
-当前写动作词汇固定为：
+写动作：
 
 - `Patched`
-- `LoadRemote`
-- `LoadTempForInstall`
-- `PreWritePatched`
-- `PromotePreWriteToTemp`
-- `DrainOldestPreWriteAndRetry`
-- `WriteDirtyVictimSnapshot`
+- `SubmitFlush { block_base, range, policy }`
 - `Wait`
 
-当前等待原因固定为三类：
+等待原因：
 
 - `BlockLocal`
 - `ResidentAdmission`
-- `TempBudget`
+
+## 读路径
+
+1. `read_locked()` 先做 large read 旁路判断。
+2. `touched_blocks()` 逐块处理。
+3. 每个块按 `resident -> flush -> remote` 顺序裁决。
+4. resident ready 直接 copy；loading 等待。
+5. flush 覆盖该块时走 `LoadFlush`：锁内 overlay pending/inflight，缺口合并成一次远端读；
+   返回块视图但不安装 resident、不记录 hit。
+6. 都没有才插入 loading placeholder 并读远端；远端读失败会撤销占位块，后续读可以重试。
+
+## 写路径
+
+1. `write_locked()` 先做 large write 旁路判断。
+2. resident ready 直接 patch 并记录 dirty range。
+3. resident miss：不读远端、不做 RMW，把本次写的实际字节范围直接提交 flush；
+   与同块已有的 pending 范围合并。
+   - 覆盖整块 -> `Immediate`
+   - 局部写 -> `Hold { flush_merge_ttl }`
+4. flush 覆盖该块时不再拼块安装 resident：新写的字节只是并进 pending，
+   读时由 flush 统一补缺口。
+5. 写调用返回即表示“本地已接受”，远端写入是异步的。
+
+## flush 提交
+
+- resident dirty victim 被选中时，先把它所有 dirty ranges 提交 flush，再清 dirty、再淘汰。
+- 提交前检查 inflight 重叠；重叠时释放 state 锁等待 `state_changed`，ack 后继续。
+- 再检查 pending 字节容量；超过 `flush_pending_limit_bytes` 时唤醒 scheduler
+  派发最老范围，并等待容量释放。
+- 提交成功后通知 scheduler；写调用本身只保证“本地已接受”。
 
 ## 数据链
 
-当前 orchestration 的数据链固定如下：
-
-1. `read_locked()` / `write_locked()` 先拿到 `TouchedBlock`
-2. planning 在锁内查看 resident、`pre_write`、temp 和 state 谓词
-3. 若是命中快路径：
-   - 直接 copy / patch / `pre_write` merge
-4. 若需要重 I/O：
-   - 只产生 action
-   - foreground 再把 action 变成 job
-5. worker 执行 job 后，把 completion 回交 transitions
-6. transitions 再把 resident、`pre_write`、temp catalog、waiter 的完成态一起提交
-7. 前台醒来后重新锁内判定，不信任旧动作结果直接复用
-
-这条链的重点是：
-
 - action 是决策结果
-- job 是执行载体
+- job / flush 提交是执行载体
 - transition 是完成提交口
+- 前台不直接执行 right I/O
 
 ## 控制链
 
-当前 orchestration 的控制链固定如下：
-
-1. 前台先锁住 state
-2. planning 只做当前块的一次性裁决
-3. 命中快路径则立即返回
-4. 遇到等待原因则挂到对应 condvar
-5. 遇到重 I/O 动作则 enqueue job，并等待 reply
-6. reply 返回后，不直接信任旧状态，而是重新回到锁内重判
-
-等待口当前固定映射为：
-
-- `BlockLocal`
-  - `block_local_changed`
-- `ResidentAdmission`
-  - `resident_admission_changed`
-- `TempBudget`
-  - `temp_budget_changed`
-
-`DirtyEvictionSlotsFull` 还有一个额外控制细节：
-
-- 前台第一次进入这个等待时，会登记 `foreground_dirty_eviction_waiter`
-- 退出等待或请求结束时，再释放该 waiter
-
-## 逻辑链
-
-当前 orchestration 的逻辑角色固定如下：
-
-- 前台只裁决、排队、等待、重判
-- 跨 resident / `pre_write` / temp 的 handoff，不允许散落在各层自己提交
-- transitions 是当前唯一 completion 提交口
-
-因此这版结构拒绝下面这些写法：
-
-- resident 直接改 temp 状态
-- `pre_write` 直接改 resident 状态
-- temp backend I/O 成功后直接越层散装改多层状态
-- 前台自己直接执行 temp/right I/O
+1. 前台锁住 state。
+2. planning 做当前块的一次性裁决。
+3. 命中快路径立即返回。
+4. 等待原因挂到 `block_local_changed` / `resident_admission_changed`。
+5. 需要重 I/O 时 enqueue job 并等待 reply。
+6. flush 提交可能阻塞在 `state_changed` 上等待 inflight ack 或 pending 容量释放。
+7. reply / ack 返回后重新锁内重判。
 
 ## 阻塞链
 
-当前前台阻塞约定固定如下。
+块级：
 
-块级阻塞：
-
-- `SnapshotWriteInProgress`
 - `RemoteLoadInProgress`
-- `TempInstallInProgress`
-- `PreWriteReservationInProgress`
 
-resident admission 阻塞：
+resident admission：
 
-- `VictimTempOpInProgress`
 - `VictimNotReady`
 - `VictimHasPendingPatches`
 
-temp 预算阻塞：
+flush：
 
-- `DirtyEvictionSlotsFull`
+- 与 inflight 重叠的提交直接等待 ack，不产生新的 `WaitReason`
+- pending 字节超过上限时同样直接等待容量，不产生新的 `WaitReason`
 
-当前前台阻塞的固定规则是：
+当前前台阻塞规则：
 
 - resident hit 不因为无关 miss 被全局拖住
-- `pre_write` 命中已有元素的 merge 写，不因为 `pre_write_slots` 满而阻塞
-- 满整块 `pre_write` 拿不到 temp 预算时，不自动变成新的全局阻塞
-- 真正需要新 temp 预算才能继续的 miss，才走 `DirtyEvictionSlotsFull`
+- large I/O 旁路不改变 cache 容量，也不触发淘汰
 
 ## 职责范围
 
-orchestration 的职责范围必须继续收紧：
-
 - 不直接做 touched 计算
-- 不直接执行 temp/right I/O
+- 不直接执行 right I/O
 - 不接管底层块表
 - 不在 completion 路径散装改多层状态
 

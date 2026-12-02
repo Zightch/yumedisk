@@ -277,7 +277,7 @@ fn parse_cache_config_args_shows_current_config_when_empty() {
 #[test]
 fn parse_cache_config_args_updates_partial_fields() {
     let parsed = parse_cache_config_args(
-        &["fifo=16", "block=65536", "pre=96", "ttl=3000"],
+        &["fifo=16", "block=65536", "flushlimit=1048576", "ttl=3000"],
         NetworkCacheDefaults::default(),
     )
     .expect("parse should succeed");
@@ -285,13 +285,15 @@ fn parse_cache_config_args_updates_partial_fields() {
     match parsed {
         CacheConfigCommand::Update(defaults) => {
             assert_eq!(defaults.fifo_capacity_blocks, 16);
-            assert_eq!(defaults.lru_capacity_blocks, 768);
-            assert_eq!(defaults.temp_slots, 384);
-            assert_eq!(defaults.temp_io_parallelism, 64);
-            assert_eq!(defaults.pre_write_slots, 96);
+            assert_eq!(defaults.lru_capacity_blocks, 768 * 8);
+            assert_eq!(defaults.flush_io_parallelism, 64);
+            assert_eq!(defaults.readahead_bytes, 32 * 1024);
+            assert_eq!(defaults.large_read_bypass_bytes, 64 * 1024);
+            assert_eq!(defaults.large_write_bypass_bytes, 64 * 1024);
+            assert_eq!(defaults.flush_pending_limit_bytes, 1048576);
             assert_eq!(defaults.block_size_bytes, 65536);
             assert_eq!(defaults.dirty_scan_interval, Duration::from_millis(50));
-            assert_eq!(defaults.pre_write_ttl, Duration::from_millis(3000));
+            assert_eq!(defaults.flush_merge_ttl, Duration::from_millis(3000));
         }
         other => panic!("unexpected cache config command: {:?}", other),
     }
@@ -305,23 +307,34 @@ fn parse_cache_config_args_updates_scan_interval() {
     match parsed {
         CacheConfigCommand::Update(defaults) => {
             assert_eq!(defaults.dirty_scan_interval, Duration::from_millis(2000));
-            assert_eq!(defaults.temp_io_parallelism, 64);
-            assert_eq!(defaults.pre_write_ttl, Duration::from_secs(3));
+            assert_eq!(defaults.flush_io_parallelism, 64);
+            assert_eq!(defaults.flush_merge_ttl, Duration::from_secs(3));
         }
         other => panic!("unexpected cache config command: {:?}", other),
     }
 }
 
 #[test]
-fn parse_cache_config_args_updates_temp_budgets() {
-    let parsed =
-        parse_cache_config_args(&["temps=96", "tempio=12"], NetworkCacheDefaults::default())
-            .expect("parse should succeed");
+fn parse_cache_config_args_updates_flush_and_bypass_settings() {
+    let parsed = parse_cache_config_args(
+        &[
+            "flushio=12",
+            "flushbatch=2097152",
+            "readahead=16384",
+            "bigread=0",
+            "bigwrite=32768",
+        ],
+        NetworkCacheDefaults::default(),
+    )
+    .expect("parse should succeed");
 
     match parsed {
         CacheConfigCommand::Update(defaults) => {
-            assert_eq!(defaults.temp_slots, 96);
-            assert_eq!(defaults.temp_io_parallelism, 12);
+            assert_eq!(defaults.flush_io_parallelism, 12);
+            assert_eq!(defaults.flush_batch_max_bytes, 2097152);
+            assert_eq!(defaults.readahead_bytes, 16384);
+            assert_eq!(defaults.large_read_bypass_bytes, 0);
+            assert_eq!(defaults.large_write_bypass_bytes, 32768);
         }
         other => panic!("unexpected cache config command: {:?}", other),
     }
@@ -329,17 +342,13 @@ fn parse_cache_config_args_updates_temp_budgets() {
 
 #[test]
 fn parse_cache_config_args_rejects_invalid_values() {
-    let error = parse_cache_config_args(&["temps=0"], NetworkCacheDefaults::default())
+    let error = parse_cache_config_args(&["flushio=0"], NetworkCacheDefaults::default())
         .expect_err("parse should fail");
-    assert_eq!(error, "temps must be greater than 0");
+    assert_eq!(error, "flushio must be greater than 0");
 
-    let error = parse_cache_config_args(&["tempio=0"], NetworkCacheDefaults::default())
+    let error = parse_cache_config_args(&["flushlimit=0"], NetworkCacheDefaults::default())
         .expect_err("parse should fail");
-    assert_eq!(error, "tempio must be greater than 0");
-
-    let error = parse_cache_config_args(&["pre=0"], NetworkCacheDefaults::default())
-        .expect_err("parse should fail");
-    assert_eq!(error, "pre must be greater than 0");
+    assert_eq!(error, "flushlimit must be greater than 0");
 
     let error = parse_cache_config_args(&["scan=0"], NetworkCacheDefaults::default())
         .expect_err("parse should fail");
@@ -356,7 +365,7 @@ fn parse_cache_config_args_rejects_unknown_keys() {
         .expect_err("parse should fail");
     assert_eq!(
         error,
-        "cc requires [fifo=<blocks>] [lru=<blocks>] [temps=<slots>] [tempio=<n>] [pre=<slots>] [block=<bytes>] [scan=<ms>] [ttl=<ms>]"
+        "cc requires [fifo=<blocks>] [lru=<blocks>] [flushio=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [flushlimit=<bytes>] [flushbatch=<bytes>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]"
     );
 }
 

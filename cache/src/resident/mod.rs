@@ -144,6 +144,12 @@ impl TwoQueueResident {
         })
     }
 
+    pub(crate) fn has_dirty_blocks(&self) -> bool {
+        self.blocks.values().any(|entry| {
+            !entry.state.dirty_ranges.is_empty() || !entry.state.pending_patches.is_empty()
+        })
+    }
+
     pub(crate) fn insert_loading_placeholder(
         &mut self,
         block_index: u64,
@@ -163,6 +169,47 @@ impl TwoQueueResident {
         let replaced = self.blocks.insert(block_index, entry);
         debug_assert!(replaced.is_none());
         Ok(())
+    }
+
+    /// 直接把一整块 clean 数据插入 FIFO，用于 readahead 顺带填充。
+    ///
+    /// 只在 FIFO 还有空位且块不存在时插入；不驱逐任何块，保持 readahead 是
+    /// 机会性预取，不改变正常准入顺序。
+    pub(crate) fn try_insert_ready(
+        &mut self,
+        block_index: u64,
+        data: Vec<u8>,
+        valid_len: usize,
+    ) -> Result<bool, CacheError> {
+        if self.blocks.contains_key(&block_index) {
+            return Ok(false);
+        }
+        if self.fifo.len() == self.fifo_capacity {
+            return Ok(false);
+        }
+        if data.len() != self.block_size {
+            return Err(CacheError::InvalidBlockDataLength {
+                expected: self.block_size,
+                actual: data.len(),
+            });
+        }
+        self.validate_valid_len(valid_len)?;
+
+        let node = self.fifo.push_back(block_index);
+        self.blocks.insert(
+            block_index,
+            BlockEntry {
+                data: data.into_boxed_slice(),
+                state: BlockState {
+                    queue_ref: QueueRef::Fifo(node),
+                    load_state: LoadState::Ready,
+                    dirty_ranges: Vec::new(),
+                    pending_patches: Vec::new(),
+                    valid_len,
+                },
+            },
+        );
+        Ok(true)
     }
 
     pub(crate) fn finish_remote_load(
@@ -195,6 +242,9 @@ impl TwoQueueResident {
         Ok(())
     }
 
+    /// 仅在测试里构造“远端整块读期间到达的写”；生产写路径对 `LoadingRemote`
+    /// 块返回等待，不会走到这里。
+    #[cfg(test)]
     pub(crate) fn enqueue_pending_patch(
         &mut self,
         block_index: u64,
@@ -278,29 +328,6 @@ impl TwoQueueResident {
         }
 
         entry.state.dirty_ranges.clear();
-        Ok(())
-    }
-
-    pub(crate) fn mark_dirty_ranges(
-        &mut self,
-        block_index: u64,
-        ranges: &[Range<usize>],
-    ) -> Result<(), CacheError> {
-        let entry = self
-            .blocks
-            .get_mut(&block_index)
-            .ok_or(CacheError::InvariantViolation(
-                "resident block missing during dirty range mark",
-            ))?;
-        if entry.state.load_state != LoadState::Ready {
-            return Err(CacheError::InvariantViolation(
-                "dirty range mark requires ready resident block",
-            ));
-        }
-        for range in ranges {
-            Self::validate_patch(range, range.end - range.start, entry.data.len())?;
-            entry.state.dirty_ranges.push(range.clone());
-        }
         Ok(())
     }
 
@@ -457,8 +484,6 @@ impl TwoQueueResident {
                 queue: QueueKindSnapshot::from(entry.state.queue_ref),
                 load_state: LoadStateSnapshot::from(entry.state.load_state),
                 dirty_ranges: entry.state.dirty_ranges.clone(),
-                has_resident_temp: false,
-                resident_temp_lifecycle: None,
                 pending_patch_count: entry.state.pending_patches.len(),
                 valid_len: entry.state.valid_len,
             })

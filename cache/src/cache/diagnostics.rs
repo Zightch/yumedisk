@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 use std::sync::TryLockError;
 use std::sync::Weak;
+use std::time::Instant;
 
 use super::heavy_io_gate::HeavyIoGate;
 use super::orchestration::JobRuntime;
@@ -12,6 +13,8 @@ pub struct CacheDiagnosticHandle {
     state: Weak<Mutex<CacheRuntimeState>>,
     jobs: Weak<JobRuntime>,
     heavy_io: Weak<HeavyIoGate>,
+    block_size: u64,
+    flush_pending_limit_bytes: u64,
 }
 
 impl CacheDiagnosticHandle {
@@ -19,11 +22,15 @@ impl CacheDiagnosticHandle {
         state: Weak<Mutex<CacheRuntimeState>>,
         jobs: Weak<JobRuntime>,
         heavy_io: Weak<HeavyIoGate>,
+        block_size: u64,
+        flush_pending_limit_bytes: usize,
     ) -> Self {
         Self {
             state,
             jobs,
             heavy_io,
+            block_size,
+            flush_pending_limit_bytes: saturating_u64(flush_pending_limit_bytes),
         }
     }
 
@@ -32,11 +39,19 @@ impl CacheDiagnosticHandle {
         if let Some(state) = self.state.upgrade() {
             snapshot.cache_alive = true;
             match state.try_lock() {
-                Ok(state) => fill_state(&mut snapshot, &state),
+                Ok(state) => fill_state(
+                    &mut snapshot,
+                    &state,
+                    self.block_size,
+                    self.flush_pending_limit_bytes,
+                ),
                 Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Poisoned(error)) => {
-                    fill_state(&mut snapshot, &error.into_inner())
-                }
+                Err(TryLockError::Poisoned(error)) => fill_state(
+                    &mut snapshot,
+                    &error.into_inner(),
+                    self.block_size,
+                    self.flush_pending_limit_bytes,
+                ),
             }
         }
         if let Some(jobs) = self.jobs.upgrade()
@@ -53,23 +68,30 @@ impl CacheDiagnosticHandle {
         {
             snapshot.heavy_io_available = true;
             snapshot.heavy_io_global_in_flight = state.global_in_flight;
-            snapshot.heavy_io_temp_local_in_flight = state.temp_local_in_flight;
             snapshot.heavy_io_right_in_flight = state.right_in_flight;
         }
         snapshot
     }
 }
 
-fn fill_state(snapshot: &mut CacheDiagnosticSnapshot, state: &CacheRuntimeState) {
-    let activity = state.activity_snapshot();
+fn fill_state(
+    snapshot: &mut CacheDiagnosticSnapshot,
+    state: &CacheRuntimeState,
+    block_size: u64,
+    flush_pending_limit_bytes: u64,
+) {
+    let activity = state.activity_snapshot(block_size);
+    let now = Instant::now();
     snapshot.state_available = true;
     snapshot.dirty_block_count = saturating_u64(activity.dirty_block_count);
-    snapshot.active_temp_op_count = saturating_u64(activity.active_temp_op_count);
-    snapshot.pre_write_count = saturating_u64(activity.pre_write_count);
-    snapshot.temp_live_count = saturating_u64(state.temp_live_count());
-    snapshot.temp_flush_in_flight_count = saturating_u64(state.temp_flush_in_flight_count());
-    snapshot.foreground_dirty_eviction_waiters =
-        saturating_u64(state.waiters.foreground_dirty_eviction_waiters);
+    snapshot.flush_pending_range_count = saturating_u64(state.flush.pending_range_count());
+    snapshot.flush_inflight_range_count = saturating_u64(state.flush.inflight_range_count());
+    snapshot.flush_pending_bytes = saturating_u64(state.flush.pending_bytes());
+    snapshot.flush_inflight_bytes = saturating_u64(state.flush.inflight_bytes());
+    snapshot.flush_pending_limit_bytes = flush_pending_limit_bytes;
+    snapshot.flush_oldest_pending_age_micros =
+        u64::try_from(state.flush.oldest_pending_age(now).as_micros()).unwrap_or(u64::MAX);
+    snapshot.flush_due_range_count = saturating_u64(state.flush.due_range_count(now));
     snapshot.force_flush_requested = state.force_flush_requested;
     snapshot.stop_requested = state.stop_requested;
 }

@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::faults::IoFailureController;
-use crate::{AtIo, CacheError};
+use crate::{AtIo, CacheError, RightIoErrorKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoOperation {
@@ -474,10 +474,10 @@ fn checked_file_range(path: &Path, offset: u64, length: usize) -> Result<(), Cac
 }
 
 fn map_file_error(operation: &'static str, path: &Path, error: std::io::Error) -> CacheError {
-    CacheError::TempIo {
+    CacheError::RightIo {
         operation,
-        path: path.to_path_buf(),
-        kind: error.kind(),
+        kind: RightIoErrorKind::InvalidInput,
+        detail: format!("{}: {error}", path.display()),
     }
 }
 
@@ -486,7 +486,17 @@ mod tests {
     use super::{FileBackedAtIo, IoLogEntry, IoOperation, IoTimings, MemoryAtIo};
     use crate::AtIo;
     use crate::CacheError;
-    use crate::test_support::{IoFailureController, TestTempDir};
+    use crate::test_support::IoFailureController;
+
+    fn test_temp_dir(prefix: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("{prefix}-{unique}"));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
 
     fn test_bytes(length: usize) -> Vec<u8> {
         (0..length).map(|index| index as u8).collect()
@@ -531,8 +541,8 @@ mod tests {
 
     #[test]
     fn file_backed_at_io_reads_writes_and_records_structured_log() {
-        let dir = TestTempDir::with_prefix("cache-file-io");
-        let path = dir.child("backing.bin");
+        let dir = test_temp_dir("cache-file-io");
+        let path = dir.join("backing.bin");
         let io = FileBackedAtIo::create(&path, 32, &test_bytes(128)).unwrap();
         let mut buffer = [0u8; 16];
 
@@ -572,6 +582,7 @@ mod tests {
             ]
         );
         assert_eq!(io.in_flight_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -623,8 +634,8 @@ mod tests {
 
     #[test]
     fn file_backed_at_io_persistent_write_failure_can_be_cleared() {
-        let dir = TestTempDir::with_prefix("cache-file-io-fault");
-        let path = dir.child("backing.bin");
+        let dir = test_temp_dir("cache-file-io-fault");
+        let path = dir.join("backing.bin");
         let failures = IoFailureController::new();
         let rule_id =
             failures.fail_persistently(IoOperation::Write, Some(2), CacheError::NotImplemented);
@@ -666,5 +677,6 @@ mod tests {
                 },
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
