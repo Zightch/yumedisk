@@ -19,7 +19,6 @@ pub(super) struct DiskSessionAtIo {
     session: DiskSession,
     disk_size_bytes: u64,
     logical_size_bytes: u64,
-    block_size_bytes: u32,
     invalidation: Arc<InvalidationDispatch>,
     diagnostics: Arc<dyn MediaDiagnostics>,
 }
@@ -39,7 +38,6 @@ impl DiskSessionAtIo {
             session,
             disk_size_bytes,
             logical_size_bytes,
-            block_size_bytes,
             invalidation,
             diagnostics,
         })
