@@ -126,8 +126,12 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <Inf Include="YumeDiskSCSI.inf" />
-    <Inf Include="YumeDiskDisk.inf" />
+    <Inf Include="YumeDiskSCSI.inf">
+      <TimeStamp>$(YumeDriverComponentVersion)</TimeStamp>
+    </Inf>
+    <Inf Include="YumeDiskDisk.inf">
+      <TimeStamp>$(YumeDriverComponentVersion)</TimeStamp>
+    </Inf>
   </ItemGroup>
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />

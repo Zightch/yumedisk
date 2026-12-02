@@ -120,7 +120,9 @@ devtidy install --package-root windows\setup\output\drivers
 
 包内驱动版本由 `build.ps1` 从 `windows/shared/yumedisk_proto.h` 的
 `YUMEDISK_COMPONENT_VERSION_BE` 解析后以 `/DDriverComponentVersion=...` 传给 ISCC，
-不单独维护。`driver-version` 在无接口时输出 `none`，设备被占用时输出 `busy`，
+不单独维护。同一个版本号也由驱动工程写进各 INF 的 `DriverVer` 版本位，因此设备
+管理器显示的“驱动程序版本”与 `VersionBe` 一致，日期位仍取构建日期。
+`driver-version` 在无接口时输出 `none`，设备被占用时输出 `busy`，
 其余失败输出 `unknown`。
 
 ## 安装后设备报 Code 39

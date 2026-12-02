@@ -5,7 +5,18 @@
     <YumeDriverCertDir Condition="'$(YumeDriverCertDir)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\YumeDiskCert\driver'))</YumeDriverCertDir>
     <YumeDriverCertPath Condition="'$(YumeDriverCertPath)' == ''">$(YumeDriverCertDir)\YumeDiskDriver.cer</YumeDriverCertPath>
     <YumeDriverSigningScript Condition="'$(YumeDriverSigningScript)' == ''">$(MSBuildThisFileDirectory)YumeDriverSelfSign.ps1</YumeDriverSigningScript>
+    <!-- The INF DriverVer version mirrors the component version in the shared protocol
+         header, so Device Manager shows the same number the drivers report over the
+         control device. StampInf rewrites DriverVer on every build; the Inf items set
+         their TimeStamp metadata to this property to keep it from stamping the clock. -->
+    <YumeDriverComponentVersion>$([System.Text.RegularExpressions.Regex]::Replace($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)yumedisk_proto.h')), '[\s\S]*YUMEDISK_COMPONENT_VERSION_BE\s+YUMEDISK_VERSION_BE\(\s*(\d+)u?\s*,\s*(\d+)u?\s*,\s*(\d+)u?\s*,\s*(\d+)u?\s*\)[\s\S]*', '$1.$2.$3.$4'))</YumeDriverComponentVersion>
   </PropertyGroup>
+
+  <Target Name="YumeValidateDriverComponentVersion" BeforeTargets="StampInf">
+    <Error
+      Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(YumeDriverComponentVersion)', '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'))"
+      Text="Cannot parse YUMEDISK_COMPONENT_VERSION_BE from windows\shared\yumedisk_proto.h (got '$(YumeDriverComponentVersion)')." />
+  </Target>
 
   <Target
     Name="YumeSignDriverBinary"

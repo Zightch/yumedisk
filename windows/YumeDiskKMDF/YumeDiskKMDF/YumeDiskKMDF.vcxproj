@@ -126,7 +126,9 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <Inf Include="YumeDiskKMDF.inf" />
+    <Inf Include="YumeDiskKMDF.inf">
+      <TimeStamp>$(YumeDriverComponentVersion)</TimeStamp>
+    </Inf>
   </ItemGroup>
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />
