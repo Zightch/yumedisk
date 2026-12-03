@@ -22,6 +22,10 @@
 8. 宿主指针的地址空间由传输路径决定：KMDF proxy 填内核 VA，直连端点是用户 VA；
    SCSI 不对 batch 指针做 `ProbeFor*`，拷贝一律在 `__try` 内完成。契约见
    [ACK 中的宿主指针](../../protocols/driver-app/io-lifecycle.md#ack-中的宿主指针)。
+9. 关闭路径不做超时兜底：debug/checked 按
+   [关闭承诺、安全不变式与审计基线](../../protocols/driver-app/close-invariants.md)
+   的 `I1`-`I9` 检查并 bugcheck；release 等到 owner 结清，失败表现为硬挂，不保留
+   请求、缓冲或句柄。
 
 ## 停机与拆盘边界
 

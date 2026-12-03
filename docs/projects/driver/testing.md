@@ -22,6 +22,28 @@
 
 卡住时用阶段文件定位：`BackendRust` 在 `AkRemoveDisk` 前后、`AkDiskStopWorkers` 每个 join 前后写阶段文件；驱动在关闭和 `RemoveDisk` / `CancelSlot` 转发前后写 `C:\yumedisk-stage-<N>.log`。蓝屏转储用 `cdb` 看 `BUGCHECK_CODE`、`FAILURE_BUCKET_ID` 和 `STACK_TEXT`。2026-11-20 的事故过程与验收数据归档在 [Windows 驱动问题排查笔记](../../tmp/archive/2026-12-03-windows-driver-troubleshooting/Windows驱动问题排查笔记.md#314-会话关闭卡死0x139-列表损坏与访问违例2026-11-20)。
 
+## 关闭路径 fail-fast 验证
+
+关闭路径的承诺、`I1`-`I9` 和失败语义以
+[关闭承诺、安全不变式与审计基线](../../protocols/driver-app/close-invariants.md) 为准。
+2026-12-03 起 abandon 已删除：debug/checked 构建违约时 bugcheck，release 构建使用
+无限等待，失败表现为硬挂。
+
+- **正常矩阵**：cache 开/关、压缩开/关各跑挂载→64 MiB 写读校验→`rm`→退出；debug
+  构建必须零误报，release 构建必须正常完成。
+- **Driver Verifier**：Special Pool、Pool Tracking、Force IRQL Checking、Deadlock
+  Detection，加 WDF Verifier；正常路径至少 200 轮挂载/卸载，每项注入至少 20 轮。
+- **故障注入（仅 debug）**：`HKLM\SYSTEM\CurrentControlSet\Services\YumeDiskKMDF\Parameters`
+  下的 `TestCloseTimeoutMs`（0 表示只轮询一次）验证 cleanup 超时；
+  `TestDropSlotRelease`（非 0）验证 owner 残差。两者都应命中
+  `0xE2, 'YDCF', reason, stage, &CTRL_CLOSE_FAULT`，dump 里能读到 stage 和计数。
+- **SCSI sweep 残留**：`0xE2, 'YDCS', target, residualMask`，mask 定义见契约文档。
+- **release 硬挂确认**：只在可丢弃/有快照的 VM 上做一次，确认控制设备打不开、App
+  退不掉、重启卡住、需要断电；不允许把它作为常规回归项。
+- dump 解码：先看 `BUGCHECK_CODE`/`FAILURE_BUCKET_ID`，再按 `CTRL_CLOSE_FAULT` 的
+  PDB 偏移读 `Reason`、`Stage`、`PendingSlotCount`、`InFlightRequestCount`、
+  `ActiveCount`。
+
 ## 现场判读
 
 先按四层定位：`App` 是否打开 `YumeDiskKMDF` 并持续预投 slot；`KMDF` 是否持有 miniport handle 并把 slot transport 到 `YumeDiskSCSI`；`SCSI` 是否把系统 SRB 挂到 per-target 队列并完成首个 probe read；系统存储栈是否把盘枚举成 `Get-Disk` 可见。

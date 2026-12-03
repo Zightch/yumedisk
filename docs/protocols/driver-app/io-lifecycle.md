@@ -233,14 +233,13 @@ Running
   -> HeartbeatLost / FileCleanup / AppClose
 Closing
   -> RemoveAllDisks | SessionClose
-  -> DrainInFlightSlotAndPending (受关闭预算约束)
-       -> 预算内归零且 detach 成功:
+  -> DrainInFlightSlotAndPending
+       -> 结清且 detach 成功:
             CloseMiniportHandle
             ClosedLocked
-       -> 预算用完或 detach 超时:
-            Abandon 剩余请求
-            丢弃 miniport handle 与文件对象引用（不关闭句柄、不解引用文件对象）
-            ClosedLocked
+       -> 结清失败（驱动 bug）:
+            debug: 填 CTRL_CLOSE_FAULT 快照并 bugcheck
+            release: 关闭线程永久阻塞（硬挂），state 停在 Closing
 ```
 
 进入 `ClosedLocked` 后，该 file object 的后续 IOCTL 直接失败，不允许用新的 heartbeat 或 slot 把 session 救活。
@@ -304,8 +303,8 @@ SystemWriteSrb
 
 session close 必须覆盖全部 target。KMDF 持有的 miniport handle 有两条出口：
 
-- 全部 target 的 in-flight slot 与 pending slot 在关闭预算内归零，detach 成功：关闭 miniport handle，并解除文件对象引用。
-- 预算用完或 detach 超时：abandon 剩余请求，只丢弃 miniport handle 与文件对象引用，不关闭句柄、不解引用文件对象。关闭或解引用会让仍在挂的 detach IRP 阻塞文件对象删除。
+- 全部 target 的 in-flight slot 与 pending slot 结清，detach 成功：关闭 miniport handle，并解除文件对象引用。
+- 结清失败：debug 构建填快照并 bugcheck；release 构建阻塞在关闭路径，表现为硬挂。不存在“放弃句柄、保留请求和缓冲”的 abandon 路径。
 
 ## 错误处理
 

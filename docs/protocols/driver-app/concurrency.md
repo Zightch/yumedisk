@@ -105,46 +105,40 @@ cleanup/watchdog 关闭路径：
 
 ```text
 原子 CAS 切换 state：active -> Closing
-    CAS 失败表示已有 owner 在关闭，直接返回
+    CAS 失败表示已有 owner 在关闭
+    release 等到 CloseDoneEvent；debug 等一个关闭预算后返回
 
 锁外发送 RemoveAllDisks | SessionClose
-同时等待 InFlightRequestCount == 0 与 PendingSlotCount == 0
-等待受同一个关闭预算约束
+等待 InFlightRequestCount == 0 与 PendingSlotCount == 0
+    debug：每个阶段有检测窗口，超时或残留即填快照并 bugcheck
+    release：没有截止时间，一直等到 owner 结清
 
-预算内归零且 detach 成功：
+结清且 detach 成功：
     关闭 miniport handle
     state = Closed/Locked
 
-预算用完或 detach 超时：
-    abandon 仍在途的请求，不再等待
-    丢弃 miniport handle 与文件对象引用，不关闭句柄、不解引用文件对象
-    state = Closed/Locked
+结清失败（只可能是驱动 bug）：
+    debug：bugcheck（0xE2, 'YDCF', reason, stage, snapshot）
+    release：阻塞在关闭路径，表现为硬挂；不泄漏、不放弃句柄
 ```
 
-预算用完时只丢引用，因为关闭消息或 detach 的 IRP 可能还挂着；关闭 miniport handle 或解引用文件对象会让删除等待 IRP 完成。只丢引用才能保证当前线程返回。
+关闭路径不持有 `SessionLock`、`InstanceLock` 或队列锁等待计数；等待只发生在其自己的
+zero 事件上，避免与 slot completion 形成等待环。release 没有超时兜底，所有阶段一直
+等到 owner 结清为止。
 
-关闭 owner 只由这次 CAS 选出，不依赖 `SessionLock` 串行。不能持有 `SessionLock` 等待 `PendingSlotZeroEvent`，否则 slot completion 和 cleanup 容易形成等待环。
+### 关闭契约
 
-### abandon 语义
+关闭路径的承诺、安全不变式 `I1`-`I9`、debug/release 失败语义、踩坑约束和审计基线
+统一写在 [关闭承诺、安全不变式与审计基线](./close-invariants.md)。这里只保留关闭状态机
+摘要：
 
-abandon 在两种情况下触发：cleanup 超时，或者 cleanup 成功但 `PendingSlotCount` 未归零。cleanup 成功时读槽和事件槽已经由 reset 结算；写路径另有在锁外写 payload 的窗口（`queue/write/batch/fill.c` 释放 `WriteQueueLock` 之后才把 SRB 数据拷进 App 的 `WRITE_BATCH` 输出缓冲），所以写槽 owner 和原始 WRITE SRB 的完成可以推迟到排水片段：
-
-- 写批用 `YUME_WRITE_BATCH.InFlight` 记账。`DiskFreeQueuedState` 在 `InstanceLock` 内摘链并重置状态（见 `queue/lifecycle/target/state.c` 的 `DiskFreeQueuedState`）：`InFlight == 0` 的批在锁外按给定状态完成；`InFlight != 0` 的批只从投递表摘掉、置 `CancelRequested`，由最后一个写完 payload 的排水片段完成。
-- 原始 WRITE SRB 用 `YUME_WRITE_REQUEST.ReferenceCount` 和 `DrainFragments` 记账。排水片段占槽时在 `WriteQueueLock` 内多拿一份引用并 `DrainFragments++`，payload 写完后回同一把锁减计数；请求只有在 `DirectCopiesPending == 0` 且 `DrainFragments == 0` 时才允许完成。cleanup 摘除时任一计数非零就只归还队列所有权引用，由最后一个拷贝或排水片段完成 SRB。
-
-两条规则都保证被推迟的 owner 有明确的最后完成者，不会留下无人负责的 slot 或 SRB。
-
-数据面 slot 请求（`READ_BATCH` / `WRITE_BATCH` / `SUBMIT_EVENT_SLOT`）的输出缓冲就是 App 的 `METHOD_OUT_DIRECT` 输出缓冲，miniport 保存了它的 `KernelVa`。abandon 按 `CompletionState` 分流：
-
-- `1`：`submit()` 已经返回 `STATUS_PENDING`，token 在 miniport 手里。只清 token，`WDFREQUEST` 连同 IRP 一起保留，不完成、不回池。I/O manager 只在 IRP 完成时释放输出缓冲的 MDL 与系统映射，所以请求保持 pending 期间 miniport 迟到的写仍落在有效内存上。token 已清，miniport 之后的完成回调是空操作。
-- `0` / `2`：提交路径仍拥有对象（`submit()` 尚未返回，或回调把结果留给提交路径）。abandon 不完成这类请求，由提交路径自己收尾：它返回 `STATUS_PENDING` 时请求同样进入保留集合，但这条竞态下 token 通常没来得及清，miniport 之后自己完成时请求会正常完成并释放缓冲——那发生在 miniport 声明该 slot 已结束之后，安全；返回失败时请求正常完成。不能替提交路径完成，因为它可能正把 token 交给 miniport。
-- `3`：另一个 owner 已经完成，abandon 不再触碰。
-
-保留集合的上限是每个 session 的异步 slot 池硬上限 `CTRL_TRANSPORT_SLOT_POOL_HARD_LIMIT`（1024）。每个保留项钉住一个 `WDFREQUEST`、一个 IRP、该 IRP 的输出缓冲（MDL 锁住的 App 页与系统映射）和它对应的一次 batch；此外，只要有保留项，KMDF file object、`CTRL_FILE_CONTEXT` 与 transport runtime 也无法删除，各泄漏一份。这同时保证 KMDF 驱动镜像不会被卸载，miniport 早先拷走的完成例程指针仍然有效。请求永远不完成，所以没有"最终释放者"：正常驱动卸载会被这些 pending file object 挡住，只有重启或系统强制拆除设备栈才回收。这是有意的取舍，不用写已释放内存换"看起来关闭成功"。
-
-App 侧对应的调用方不会在内核里被永久阻塞：batch 走 overlapped I/O，等待带超时；但这次 overlapped 操作永远不会有完成事件。`AkDiskStopWorkersBounded` 在 join 预算超时后把盘对象整体保留（`windows/AppKernel/src/common/internal.h` 的 `Abandoned`），因此该盘的输出缓冲不会被复用或释放。代价是这块盘在 App 侧也按泄漏处理，worker 线程不会退出，直到进程结束。
-
-不采用"完成请求后保留缓冲副本"的原因：`METHOD_OUT_DIRECT` 的缓冲归 IRP 所有，完成请求就由 I/O manager 收回映射；给每个数据面请求再做一份用户缓冲副本会把大块读写变成两倍拷贝，不能接受。也不在 abandon 前等待 miniport 停止写：关闭预算存在的目的就是不等待。另一种变体是在完成前把输出缓冲的 MDL 从 IRP 上摘下来、让映射继续有效，这越过 I/O manager 对 IRP 缓冲的所有权并依赖未文档化的完成路径，同样不采用。
+- 关闭开始后拒绝新提交；target 先停用，再结算 pending SRB、事件槽和 posted 批。
+- debug/checked 构建按阶段检测，违约时填 `CTRL_CLOSE_FAULT` 快照并 bugcheck
+  （`0xE2, 'YDCF', reason, stage, snapshot`）；SCSI sweep 残留用 `0xE2, 'YDCS'`。
+- release 构建使用无限等待，没有超时兜底、没有请求保留、没有自触发 bugcheck；
+  清理真的卡死时表现为硬挂（打不开、退不掉、重启卡住、只能断电）。
+- 写批的 `InFlight`、写请求的 `DirectCopiesPending` / `DrainFragments` 和 target
+  实例号规则属于 `I2`/`I5`，具体约束见契约文档的踩坑清单。
 
 后续 `KMDF async slot transport` 对象池也必须遵守同一规则：
 
@@ -311,10 +305,10 @@ notify bus change
 WRITE SRB，它们由仍在跑的那个提交线程负责完成。
 
 adapter 卸载（`DiskFreeAdapterResources`）不在 kernel 里额外等待排水排空：宿主
-关闭只有在 `InFlightRequestCount` / `PendingSlotCount` 都在关闭预算内归零后才
-关闭 miniport 句柄；预算超时就 abandon 并保留句柄，adapter 不会被释放。因此
-普通的 adapter 释放不会与仍持有 device extension 的排水线程并发。被推迟的
-completion 在宿主关预算内自然排空，预算外按 abandon 语义保留请求与缓冲。
+关闭只有在 `InFlightRequestCount` / `PendingSlotCount` 都归零后才关闭 miniport
+句柄；release 没有超时，一直等到归零；debug 超时填快照并 bugcheck。因此普通的
+adapter 释放不会与仍持有 device extension 的排水线程并发。被推迟的 completion
+在关闭路径里自然排空，不存在“预算超时后 abandon 并保留请求与缓冲”的路径。
 
 ### disk storage buffer
 
