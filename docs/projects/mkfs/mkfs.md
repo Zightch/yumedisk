@@ -104,18 +104,15 @@ mkfs/
   partition/  GPT/MBR 分区布局、分区表维护、分区视图
   backend/
     io/
-      io       宿主文件 I/O 接口与范围语义
-      stdio    基于 `FILE*` 的宿主文件实现
-    file/
-      file     统一文件级对象头
+      io.h           宿主文件 I/O 接口 `img_stdio_file_open`
+      stdio_file.c   基于 `FILE*` 的 `img_io` 实现
 ```
 
 层间职责划分固定为：
 
-- `backend/io` 对外暴露 `img_io`，只处理宿主文件对象、平台 I/O 差异、文件大小与范围内随机访问。
-- `backend/file` 当前只保留 `img_file` 统一头定义接入点。
+- `backend/io` 对外暴露 `img_stdio_file_open`，返回 `imgfmt` 的 `img_io`；这一层只处理宿主文件对象、平台 I/O 差异、文件大小与范围内随机访问。
 - `partition` 一方面维护自己的 `GPT/MBR` 元数据，另一方面也实现同样的文件级视图接口，把文件系统可操作区间映射成从 `0` 开始的子区间。
-- `fs` 只感知统一的 `img_file` 接口，不直接感知宿主平台或分区表细节。
+- `fs` 只感知 `imgfmt` 的统一 `img_file` 接口，不直接感知宿主平台或分区表细节。
 - NTFS 由 `fs/ntfs.c` 的 `mkfs_format_ntfs` 接收统一入口，再交给 `fs/ntfs/format.c` 的 `ntfs_format_volume`；布局、启动区、MFT、索引、位图、日志和 extent 分别由 `ntfs/` 下的子模块实现。
 - `cmd` 负责把参数解析、交互确认、host io 打开、统一 `imgfmt` 文件打开、分区布局、文件系统格式化和分区表写回编排成一条流程。
 

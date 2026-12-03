@@ -53,9 +53,10 @@ ControlCompleteAsyncSlotRequest(
     return Status;
 }
 
-/* 唯一的完成所有权。0 表示还没有人认领；2 表示回调在提交线程返回前先运行、
-   把完成留给提交线程；1 表示提交线程已经带着 STATUS_PENDING 返回，由回调或
-   abandon 路径收尾。三条路径都把目标状态抢成 3，只有一个能成功。 */
+/* 唯一的完成所有权。0 表示提交路径还持有对象（submit() 尚未返回）；2 表示
+   回调先运行、把完成留给提交路径；1 表示提交路径已经带着 STATUS_PENDING
+   返回，把对象交给回调或 abandon 路径收尾。三条路径都把目标状态抢成 3，
+   只有一个能成功。 */
 static
 BOOLEAN
 ControlTryClaimAsyncSlotCompletion(
@@ -73,7 +74,9 @@ ControlTryClaimAsyncSlotCompletion(
 
 /* 早退、force、回调和提交线程共用的收尾入口。认领成功的一方完成
    WDFREQUEST、扣会话计数，并在 ReturnToPool 为真时把对象还回池；认领失败
-   的一方直接返回，不再完成请求、不再扣计数、不再释放对象。 */
+   的一方直接返回，不再完成请求、不再扣计数、不再释放对象。
+   ReturnToPool 只允许由"此刻拥有对象的一方"传 TRUE：提交线程在 submit()
+   返回之后，或回调在把 0 改成 2 的 CAS 输给 1 之后。 */
 static
 BOOLEAN
 ControlSettleAsyncSlotRequest(
@@ -111,7 +114,6 @@ ControlCompleteDirectSlot(
 )
 {
     PCTRL_ASYNC_SLOT_REQUEST asyncRequest;
-    PCTRL_FILE_CONTEXT context;
     LONG ownerState;
 
     asyncRequest = (PCTRL_ASYNC_SLOT_REQUEST)(ULONG_PTR)CompletionContext;
@@ -126,24 +128,23 @@ ControlCompleteDirectSlot(
         return;
     }
 
-    context = asyncRequest->SessionContext;
     asyncRequest->CompletionStatus = Status;
+
+    /* 所有权交接只由这一次 CAS 决定：
+       0 → 2：提交线程还在 submit() 内，对象仍归它所有。回调只把结果留在
+              CompletionStatus 并标记 2，绝不在这里完成请求、绝不回池；提交
+              线程从 submit() 返回后会看到 2，用这个结果收尾。
+       1 → 回调：提交线程已经从 submit() 返回 STATUS_PENDING 并把对象交给
+              回调，此刻回调是唯一持有者，负责完成并回池。
+       2 / 3：另一个持有者已经认领，回调直接退出。
+       回调到达的前提是 miniport 保留了 token 并让 submit() 返回
+       STATUS_PENDING（见 ControlSubmitSlotMessage），所以看到 0 时提交线程
+       一定会从 submit() 返回并收尾。0 → 2 与 0 → 1 的 CAS 只有一个能成功，
+       所以完成不会重复；状态 0 时提交线程必定还会返回并收尾，所以完成也不会
+       丢失。回池最早发生在 submit() 返回之后，提交路径在 submit() 内对对象的
+       任何读写都不会落到已回池对象上。 */
     ownerState = InterlockedCompareExchange(&asyncRequest->CompletionState, 2, 0);
     if (ownerState == 1) {
-        /* 提交线程已经带着 STATUS_PENDING 返回，没有人再替它完成。 */
-        (VOID)ControlSettleAsyncSlotRequest(asyncRequest, Status, TRUE);
-        return;
-    }
-
-    /* 回调先于提交线程返回：把 0 改成 2，把完成留给提交线程。
-       会话关闭或这次完成带失败状态时，回调接管完成，避免 WDFREQUEST 永远
-       留给一个不再运行的 submitter。接管同样走 CAS，force 或迟到回调只能
-       有一个完成。 */
-    if ((ownerState == 0 || ownerState == 2) &&
-        context != NULL &&
-        (((CTRL_SESSION_STATE)InterlockedCompareExchange(&context->State, 0, 0) ==
-          CtrlSessionStateClosing) ||
-         !NT_SUCCESS(Status))) {
         (VOID)ControlSettleAsyncSlotRequest(asyncRequest, Status, TRUE);
     }
 }
@@ -194,9 +195,12 @@ ControlSubmitSlotMessage(
         token);
 
     if (status == STATUS_PENDING) {
+        /* 这次 CAS 只在 submit() 返回之后执行，它就是所有权转移点：
+           0 → 1 把对象交给回调（回调看到 1 后完成并回池）；读到 2 说明回调
+           先运行并把结果留在 CompletionStatus，由提交线程收尾；读到 3 说明
+           force/abandon 已经完成。无论哪条分支，回池都不早于 submit() 返回。 */
         ownerState = InterlockedCompareExchange(&AsyncRequest->CompletionState, 1, 0);
         if (ownerState == 2) {
-            /* 回调在提交线程返回前先运行，把完成留在这里。 */
             (VOID)ControlSettleAsyncSlotRequest(
                 AsyncRequest,
                 AsyncRequest->CompletionStatus,
@@ -204,7 +208,6 @@ ControlSubmitSlotMessage(
             return STATUS_SUCCESS;
         }
         if (ownerState == 0) {
-            /* 状态已经是 1，回调负责完成。 */
             return STATUS_PENDING;
         }
         /* 3：force/abandon 已经完成这个请求。 */

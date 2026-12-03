@@ -10,8 +10,8 @@ use super::format::{
 };
 use super::model::{DiskRuntime, Inner};
 use super::staging::{
-    read_lock_when_media_is_ready, take_slot_buffer, take_slot_buffer_counted,
-    wait_for_staging_space,
+    acquire_media_read_lease, read_lock_when_media_is_ready, take_slot_buffer,
+    take_slot_buffer_counted, wait_for_staging_space,
 };
 use super::{BackendContext, SLOT_BUFFER_POOL_MAX};
 
@@ -52,7 +52,7 @@ pub(super) unsafe extern "C" fn host_read_bytes(
     /* 读锁只覆盖“校验范围 + 拷贝媒体句柄”这一小段。`read_locked` 对网络媒体
     会在重连时进入没有 deadline 的 `wait_for_binding`，锁一旦跨过这次外部
     I/O，卸载/退出就拿不到 `runtime.write()`，读回调本身也永远不返回。 */
-    let media = {
+    let (media, direct_write_capable) = {
         let runtime_guard = read_lock_when_media_is_ready(runtime);
         if request_end < request_begin || request_end > runtime_guard.metadata.disk_size_bytes {
             unsafe { *out_data_length = 0 };
@@ -63,15 +63,34 @@ pub(super) unsafe extern "C" fn host_read_bytes(
             unsafe { *out_data_length = 0 };
             return appkernel::AK_STATUS_UNSUCCESSFUL;
         };
-        media
+        (media, runtime_guard.direct_write_capable)
     };
 
     let buffer =
         unsafe { std::slice::from_raw_parts_mut(out_buffer as *mut u8, op.data_length as usize) };
 
+    /* 本次拷贝也必须和直写互斥：`target_ptr` 把同一段媒体内存交给微端口，
+    微端口在结算 ack 时经裸指针写入；`read_locked` 若同时用 `RwLock::read`
+    读这段内存，就是同一区间的并发读写。租约只覆盖这次拷贝，网络读继续在
+    锁外进行（网络媒体没有 `target_ptr`，根本不进入这段握手）。 */
+    let read_lease = if direct_write_capable {
+        match acquire_media_read_lease(runtime) {
+            Some(lease) => Some(lease),
+            None => {
+                unsafe { *out_data_length = 0 };
+                return appkernel::AK_STATUS_UNSUCCESSFUL;
+            }
+        }
+    } else {
+        None
+    };
+
     /* 锁外读媒体。读期间发生的 commit 可能让这次读看到 commit 前的字节，
     这是并发读写允许的语义；关键是不让锁跨越外部 I/O。 */
-    if media.read_locked(request_begin, buffer).is_err() {
+    let read_result = media.read_locked(request_begin, buffer);
+    drop(read_lease);
+
+    if read_result.is_err() {
         unsafe { *out_data_length = 0 };
         return appkernel::AK_STATUS_UNSUCCESSFUL;
     }
@@ -162,6 +181,12 @@ pub(super) unsafe extern "C" fn host_stage_write(
     wait_for_staging_space(runtime);
 
     let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
+    /* close() has already stopped the commit thread down to its drain; a record
+    accepted here would never reach media. Refuse it while the slot buffer
+    stays with AppKernel, which returns it through release_write_slot_buffer. */
+    if runtime_guard.inner.closing.load(Ordering::Acquire) {
+        return appkernel::AK_STATUS_UNSUCCESSFUL;
+    }
     let capacity = slot_capacity as usize;
 
     /* The slot needs a buffer for its next post before the store takes this
@@ -283,11 +308,13 @@ pub(super) unsafe extern "C" fn host_read_source(
         return appkernel::AK_STATUS_NOT_SUPPORTED;
     };
 
-    runtime_guard.media_readers.fetch_add(1, Ordering::AcqRel);
+    runtime_guard.media_readers.fetch_add(1, Ordering::SeqCst);
     /* A direct write may copy into media when its ack is settled. The two sides
     cannot both win: whoever took the counter second sees the other one and
-    backs out, so a handed-out source pointer never aliases that copy. */
-    if runtime_guard.direct_writes.load(Ordering::Acquire) != 0 {
+    backs out, so a handed-out source pointer never aliases that copy. SeqCst on
+    both the add and the load is what makes the two-counter handshake exclude
+    both sides on every target, not just on x86. */
+    if runtime_guard.direct_writes.load(Ordering::SeqCst) != 0 {
         let _ = runtime_guard.media_readers.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
@@ -344,6 +371,13 @@ pub(super) unsafe extern "C" fn host_write_target(
     let begin = op.offset_bytes;
     let end = begin.saturating_add(u64::from(op.data_length));
     let runtime_guard = read_lock_when_media_is_ready(runtime);
+    /* Closing: no new direct write may start, or its copy could outlive the
+    media instance the close path is about to release. AppKernel falls back to
+    stage_write, which close also refuses, so the fragment fails instead of
+    being acknowledged and lost. */
+    if runtime_guard.inner.closing.load(Ordering::Acquire) {
+        return appkernel::AK_STATUS_NOT_SUPPORTED;
+    }
     if end < begin || end > runtime_guard.metadata.disk_size_bytes {
         return appkernel::AK_STATUS_NOT_SUPPORTED;
     }
@@ -361,11 +395,12 @@ pub(super) unsafe extern "C" fn host_write_target(
         return appkernel::AK_STATUS_NOT_SUPPORTED;
     };
 
-    runtime_guard.direct_writes.fetch_add(1, Ordering::AcqRel);
+    runtime_guard.direct_writes.fetch_add(1, Ordering::SeqCst);
     /* Same gate as `host_read_source`, from the other side: whoever took its
     counter second sees the other one and backs out, so a handed-out source
-    pointer never aliases this copy. */
-    if runtime_guard.media_readers.load(Ordering::Acquire) != 0 {
+    pointer never aliases this copy. See `host_read_source` for why both checks
+    are SeqCst. */
+    if runtime_guard.media_readers.load(Ordering::SeqCst) != 0 {
         let _ = runtime_guard.direct_writes.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,

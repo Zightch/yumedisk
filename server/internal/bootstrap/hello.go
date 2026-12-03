@@ -1,10 +1,13 @@
 package bootstrap
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"time"
 )
 
 const (
@@ -12,6 +15,11 @@ const (
 	HeaderSize   = 12
 	MaxBodySize  = 64 * 1024
 )
+
+// DefaultHelloTimeout bounds a plaintext Hello exchange. It reuses the TLS
+// bootstrap budget so both transport modes fail a stalled Hello at the same
+// point rather than maintaining a second timeout value.
+const DefaultHelloTimeout = DefaultTLSHandshakeTimeout
 
 const (
 	messageTypeRequest  = 1
@@ -98,6 +106,30 @@ func AcceptClient(rw io.ReadWriter) error {
 		return fmt.Errorf("write hello response: %w", err)
 	}
 	return nil
+}
+
+// AcceptClientContext performs the plaintext Hello exchange with a bounded
+// read/write deadline. The deadline is the earlier of ctx's deadline (when
+// present) and DefaultHelloTimeout, so callers with a shorter bootstrap
+// budget keep it while the default prevents a stalled peer from pinning the
+// goroutine and file descriptor forever. The deadline is cleared before
+// returning so it does not leak into the framed transport. The caller keeps
+// ownership of conn and must close it on error.
+func AcceptClientContext(ctx context.Context, conn net.Conn) error {
+	if conn == nil {
+		return errors.New("hello bootstrap requires a connection")
+	}
+	deadline := time.Now().Add(DefaultHelloTimeout)
+	if ctx != nil {
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return fmt.Errorf("set hello bootstrap deadline: %w", err)
+	}
+	defer conn.SetDeadline(time.Time{})
+	return AcceptClient(conn)
 }
 
 func ConnectClient(rw io.ReadWriter) (Response, error) {

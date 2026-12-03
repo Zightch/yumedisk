@@ -520,8 +520,9 @@ fn read_response_decodes_solid_byte_block() {
 #[test]
 fn read_response_decodes_zstd_payloads() {
     let raw = b"ABCDEFGH".repeat(1024);
-    let compressed =
-        zstd::stream::encode_all(Cursor::new(&raw), 3).expect("zstd encode should succeed");
+    // 一次性编码会把内容长度写进帧头，窗口即内容长度；流式编码器不预知长度，
+    // 帧头按压缩级别声明窗口（远大于 64 KiB），会被解码器的窗口上限拒绝。
+    let compressed = zstd::bulk::compress(&raw, 3).expect("zstd encode should succeed");
     let mut body = Vec::with_capacity(1 + compressed.len());
     body.push(IO_COMPRESS_ZSTD_3);
     body.extend_from_slice(&compressed);
@@ -588,9 +589,44 @@ fn read_response_rejects_bad_zstd_payload() {
 }
 
 #[test]
-fn read_response_rejects_decompressed_length_mismatch() {
+fn read_response_rejects_zstd_frame_with_window_over_limit() {
+    // 流式编码器不预知内容长度，帧头按压缩级别声明窗口（level 1 为 512 KiB），
+    // 越过解码器与 Go 侧对齐的 64 KiB 窗口上限。帧本身合法，裸解码器能解，
+    // 协议解码路径必须拒绝，避免按声明窗口分配大块解码缓冲。
     let compressed =
         zstd::stream::encode_all(Cursor::new(b"DATA"), 1).expect("zstd encode should succeed");
+    assert_eq!(
+        zstd::stream::decode_all(Cursor::new(&compressed)).expect("frame should be valid zstd"),
+        b"DATA".to_vec()
+    );
+    let mut body = Vec::with_capacity(1 + compressed.len());
+    body.push(IO_COMPRESS_ZSTD_1);
+    body.extend_from_slice(&compressed);
+    let payload = ProtocolHeader {
+        protocol_version: PROTOCOL_VERSION,
+        header_len: HEADER_LEN,
+        op_code: ClientOperationCode::ReadAt,
+        flags: FLAG_RESPONSE,
+        status_code: ProtocolStatusCode::Ok,
+        reserved: 0,
+        request_id: 41,
+        session_id: 9,
+    }
+    .encode(&body);
+
+    let error = ReadAtResponse::decode_response_for_version(&payload, 41, 9, 4, VERSION_V1)
+        .expect_err("decode should fail");
+    assert_eq!(
+        error,
+        ProtocolClientError::InvalidBody("read_response_decompress")
+    );
+}
+
+#[test]
+fn read_response_rejects_decompressed_length_mismatch() {
+    // 同 read_response_decodes_zstd_payloads：一次性编码声明的内容长度让窗口保持在
+    // 上限内，长度不符才是这里唯一要触发的错误。
+    let compressed = zstd::bulk::compress(b"DATA", 1).expect("zstd encode should succeed");
     let mut body = Vec::with_capacity(1 + compressed.len());
     body.push(IO_COMPRESS_ZSTD_1);
     body.extend_from_slice(&compressed);

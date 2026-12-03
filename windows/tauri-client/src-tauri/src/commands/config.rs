@@ -37,6 +37,7 @@ pub struct BackendDefaultsDto {
     pub target_id_auto: u32,
     pub target_id_min: u32,
     pub target_id_max: u32,
+    pub max_dense_memory_bytes: u64,
 }
 
 fn map_session_config_dto(config: backend_rust::SessionConfig) -> AppSessionConfigDto {
@@ -86,6 +87,7 @@ pub fn query_backend_defaults() -> BackendDefaultsDto {
         target_id_auto: snapshot.target_id_auto,
         target_id_min: snapshot.target_id_min,
         target_id_max: snapshot.target_id_max,
+        max_dense_memory_bytes: snapshot.max_dense_memory_bytes,
     }
 }
 

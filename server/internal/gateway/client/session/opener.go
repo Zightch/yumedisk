@@ -143,6 +143,14 @@ func (o *Opener) HandleSessionCloseNotice(state ConnectionState, header proto.He
 	return nil, nil
 }
 
+// OwnsSession reports whether sessionID belongs to clientConnectionID. The
+// transport consults it before recording per-session close state, so a forged
+// ID cannot allocate an entry that never has data tasks to release it.
+func (o *Opener) OwnsSession(sessionID uint64, clientConnectionID uint64) bool {
+	_, ok := o.registry.LookupOwned(sessionID, clientConnectionID)
+	return ok
+}
+
 // HandleSessionControl proxies pause, resume and compact renegotiation to the
 // storer that owns the session state.
 func (o *Opener) HandleSessionControl(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {

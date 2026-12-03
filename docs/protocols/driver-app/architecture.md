@@ -84,7 +84,7 @@ tauri-client
 - 代理短控制命令
 - 为 `READ_BATCH` / `WRITE_BATCH` 发起异步 slot transport，并在 miniport 完成后完成原始 App `WDFREQUEST`
 - 转发 `AdoptStagingAck` 到正在等待系统弹出的 target
-- session close 由原子 CAS 选出的单个 owner 推进：在锁外发送 `RemoveAllDisks | SessionClose`，同时等待 in-flight slot 与 pending slot 归零；关闭预算用完时 abandon 剩余请求，仍继续关闭 miniport handle 并锁定 session
+- session close 由原子 CAS 选出的单个 owner 推进：在锁外发送 `RemoveAllDisks | SessionClose`，同时等待 in-flight slot 与 pending slot 归零；关闭预算用完时 abandon 剩余请求，只丢弃 miniport handle 与文件对象引用、不关闭句柄、不解引用文件对象（关闭或解引用会让仍在挂的 detach IRP 阻塞文件对象删除），并锁定 session
 
 `YumeDiskKMDF` 不拥有磁盘介质，不做数据面排队策略，也不携带大 payload。
 

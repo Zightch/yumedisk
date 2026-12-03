@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Delete } from "@element-plus/icons-vue";
 import type { NetworkDraftItem } from "../../entities/disk/model";
+import { formatBytes } from "../../shared/format/formatBytes";
 
 defineProps<{
   items: NetworkDraftItem[];
@@ -13,24 +14,6 @@ defineProps<{
 const emit = defineEmits<{
   remove: [remoteDiskId: string];
 }>();
-
-function formatBytes(value: number): string {
-  if (value <= 0) {
-    return "0 B";
-  }
-
-  const units = ["B", "KB", "MB", "GB", "TB"] as const;
-  let size = value;
-  let unitIndex = 0;
-
-  while (size >= 1024 && unitIndex < units.length - 1) {
-    size /= 1024;
-    unitIndex += 1;
-  }
-
-  const text = size >= 100 || unitIndex === 0 ? size.toFixed(0) : size.toFixed(1);
-  return `${text} ${units[unitIndex]}`;
-}
 
 function formatCapacityText(value: number, readOnly: boolean): string {
   return `${formatBytes(value)} · ${readOnly ? "只读" : "读写"}`;

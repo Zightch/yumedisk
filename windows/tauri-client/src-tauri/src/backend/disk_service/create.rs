@@ -1,6 +1,7 @@
 //! Disk creation: memory-backed and file-backed.
 
 use crate::api_error::ApiError;
+use crate::backend::config_service::MAX_DENSE_MEMORY_BYTES;
 use crate::backend::persistence_service;
 use crate::backend::sparse_memory_media::SparseMemoryMedia;
 use crate::state::disk_runtime::DiskRuntime;
@@ -17,7 +18,6 @@ use std::path::PathBuf;
 use super::*;
 
 const MIB_BYTES: u64 = 1024 * 1024;
-const MAX_DENSE_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub fn create_memory_disk(
     runtime_store: &mut DiskRuntimeStore,

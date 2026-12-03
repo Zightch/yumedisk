@@ -1,9 +1,8 @@
 package sessionio
 
 type sessionCloseState struct {
-	done     chan struct{}
-	closed   bool
-	released bool
+	done   chan struct{}
+	closed bool
 }
 
 func (r *Runtime) beginSessionClose(sessionID uint64) {
@@ -50,28 +49,52 @@ func (r *Runtime) finishSessionClose(sessionID uint64) {
 			state.closed = true
 			close(state.done)
 		}
-		if state.released {
+		// A close with no admitted data tasks never reaches the scheduler
+		// release path, so drop the entry here. If tasks are still in flight,
+		// the entry stays and completeSessionDataTask removes it once the
+		// count reaches zero; their waiters keep the done channel either way.
+		if r.dataPending[sessionID] == 0 {
 			delete(r.closeBarriers, sessionID)
 		}
 	}
 	r.barrierMu.Unlock()
 }
 
-// releaseSessionClose drops the barrier once the session has no data tasks
-// left. If the close handler is still running, the entry stays so data keeps
-// waiting, and finishSessionClose removes it after closing done.
-func (r *Runtime) releaseSessionClose(sessionID uint64) {
+// admitSessionDataTask records a data frame of sessionID entering the data
+// pipeline. The count is tracked separately from closeBarriers because a
+// close notice can be read after the data frame was admitted but before the
+// scheduler has seen it.
+func (r *Runtime) admitSessionDataTask(sessionID uint64) {
 	if sessionID == 0 {
 		return
 	}
 	r.barrierMu.Lock()
-	state, ok := r.closeBarriers[sessionID]
+	r.dataPending[sessionID]++
+	r.barrierMu.Unlock()
+}
+
+// completeSessionDataTask records one admitted data task finishing. The
+// barrier is released when the last task is gone: immediately if the close
+// handler already finished, otherwise finishSessionClose removes it.
+func (r *Runtime) completeSessionDataTask(sessionID uint64) {
+	if sessionID == 0 {
+		return
+	}
+	r.barrierMu.Lock()
+	pending := r.dataPending[sessionID]
 	switch {
-	case !ok:
-	case state.closed:
-		delete(r.closeBarriers, sessionID)
-	default:
-		state.released = true
+	case pending > 1:
+		r.dataPending[sessionID] = pending - 1
+	case pending == 1:
+		delete(r.dataPending, sessionID)
+		r.releaseSessionCloseLocked(sessionID)
 	}
 	r.barrierMu.Unlock()
+}
+
+func (r *Runtime) releaseSessionCloseLocked(sessionID uint64) {
+	state, ok := r.closeBarriers[sessionID]
+	if ok && state.closed {
+		delete(r.closeBarriers, sessionID)
+	}
 }

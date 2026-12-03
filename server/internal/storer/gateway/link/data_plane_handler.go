@@ -103,7 +103,13 @@ func (h *dataPlaneHandler) HandleFrameContext(ctx context.Context, frame framecl
 		response, err = h.handleFrame(frame)
 	}
 	if err != nil {
-		return nil, err
+		if !serversession.IsSessionScoped(err) {
+			return nil, err
+		}
+		// Session-scoped failures are carried by the error response on the
+		// still-open connection; this path has no lane to interpret the
+		// marker.
+		return response, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -126,7 +132,10 @@ func (h *dataPlaneHandler) handleSessionPause(header proto.Header) ([]byte, erro
 		h.runtime.SetSessionPaused(header.SessionID, true)
 		if !h.runtime.WaitSessionIdle(header.SessionID, serversession.PauseDrainTimeout) {
 			h.runtime.SetSessionPaused(header.SessionID, false)
-			return nil, fmt.Errorf("storer session %d pause drain timeout", header.SessionID)
+			return proto.BuildErrorResponse(header, proto.StatusSessionActive), fmt.Errorf(
+				"%w: storer session %d pause drain timeout",
+				serversession.ErrSessionScoped, header.SessionID,
+			)
 		}
 	}
 	if err := h.dataPlane.Pause(header.SessionID); err != nil {

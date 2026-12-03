@@ -45,6 +45,8 @@ TCP
 
 客户端入口只接受规范化 `server_url`：`zydn` 固定走明文顺序，`zydns` 固定走 TLS 顺序。TLS 模式不通过 Hello 协商；TLS 握手和 Hello 各自使用 `5s` 超时，任一步失败都直接关闭连接，不允许降级或回退明文。
 
+明文模式同样对 Hello 读写设置 `5s` 有界 deadline（与 TLS bootstrap 共用同一个默认超时常量），超时会返回连接错误并关闭连接，不会让不发送 Hello 的连保持一个 goroutine 和一个 fd。每个 listener 同时服务的连接数有上限（默认 `1024`），达到上限后暂停 accept，多出的连接停留在内核 backlog，不会在进程内继续堆积 goroutine 和 fd。
+
 ### Hello 帧头
 
 `Hello` 不属于 transport 帧，它自带独立头部：
@@ -109,6 +111,7 @@ TCP
 - storer 使用系统 CA 加部署配置的 CA 验证 gateway，并使用 `gateway_addr` 的 host 做 endpoint identity 校验
 - gateway 是否要求客户端证书由 storer-facing listener 的 CA 配置决定；启用 TLS 后握手失败不允许降级为明文注册
 - TLS 握手默认超时为 `5s`
+- 明文注册同样受 `5s` Hello 读超时约束；gateway 的 storer listener 与 client listener 一样，同时服务的连接数上限默认 `1024`
 
 ## Framed Transport
 

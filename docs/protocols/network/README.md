@@ -138,7 +138,11 @@ Bootstrap 规则：
 
 ## 连接层发送调度
 
-协议不改 transport wire format。各协议边上的控制帧清单见 [client-gateway](client-gateway.md) 与 [gateway-storer](gateway-storer.md)；连接层队列与发送调度属于实现策略，见 [server 网络实现](../../projects/server/network.md#当前连接层发送优先级约定)。
+各协议边上的控制帧清单见 [client-gateway](client-gateway.md#连接层控制调度) 与 [gateway-storer](gateway-storer.md#连接层控制调度)。
+
+跨边规则只有一条：若连接层实现提供 `urgent control` 发送能力，控制帧应在当前 frame 发送完成后、下一帧选择时优先于普通业务帧；主动发起的控制请求与接受侧生成的控制 response 同规则。`ReadAt`、`WriteAt`、`SessionDataChangedNotice` 走普通发送序列；`SessionCloseNotice` 是终止型控制帧，不用于表达 graceful drain。
+
+协议不改 transport wire format。连接层队列与发送调度的实现策略见 [server 网络实现](../../projects/server/network.md#当前连接层发送优先级约定)。
 
 ## 元数据与暂停/恢复
 

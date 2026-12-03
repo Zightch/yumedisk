@@ -19,11 +19,17 @@ typedef struct _CTRL_ASYNC_SLOT_REQUEST {
        entry out under ActiveListLock and clears the flag, so a racing normal
        release never removes the same node twice. */
     BOOLEAN ActiveListed;
-    /* Handshake with the completion callback of the control endpoint: 0 = the
-       submitter still owns the request, 1 = the submitter returned STATUS_PENDING
-       and the callback or the abandon path finishes it, 2 = the callback ran
-       first and left the request to the submitter. 3 is the single completion
-       owner chosen by InterlockedCompareExchange. */
+    /* Handshake with the completion callback of the control endpoint:
+       0 = the submit path owns the object and is still inside submit(); the
+           callback may record its result but must not complete or pool it;
+       1 = the submit path returned STATUS_PENDING and transferred ownership to
+           the callback or the abandon path;
+       2 = the callback ran first, left its result in CompletionStatus, and
+           left the completion to the submit path;
+       3 = the single completion owner chosen by InterlockedCompareExchange.
+       A slot is returned to the pool only after submit() has returned: either
+       by the submit path itself, or by the callback after it observed state 1.
+       The 0 → 2 and 0 → 1 CASes therefore elect exactly one last owner. */
     volatile LONG CompletionState;
     /* Token the miniport is holding for this submission, 0 while there is none.
        The callback claims it, so a repeat or a late call finds nothing to claim. */

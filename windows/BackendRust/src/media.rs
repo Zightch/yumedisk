@@ -66,6 +66,19 @@ pub trait Media: Send + Sync + 'static {
     }
 }
 
+/// Whether `media.target_ptr` can hand the miniport writable media memory.
+///
+/// The host uses this once per disk to decide whether a locked read
+/// (`read_locked`) has to take a `media_readers` lease: for a media that never
+/// exposes a writable address a direct write cannot exist, so the read must not
+/// sit in that handshake (a network read would otherwise block commits for its
+/// whole round trip). Every implementation in this repository decides
+/// capability for the whole device, so probing the first byte answers for all
+/// ranges. The returned pointer is only inspected, never dereferenced.
+pub(crate) fn exposes_direct_write_target(media: &dyn Media) -> bool {
+    media.target_ptr(0, 1).is_some()
+}
+
 /// Transparent `Media` wrapper used only at the boxed ownership boundary. The
 /// runtime keeps the instance as `Arc<dyn Media>` so a read can copy the handle
 /// and call into the media after the runtime lock is released; the create

@@ -1,6 +1,7 @@
 package sessionio
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -149,5 +150,84 @@ func TestRuntimeHoldsDataBehindSessionCloseBarrier(t *testing.T) {
 	case <-handler.secondReadStarted:
 	case <-time.After(time.Second):
 		t.Fatal("data did not pass the session close barrier after close completed")
+	}
+}
+
+type blockingCloseHandler struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *blockingCloseHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+	h.once.Do(func() { close(h.started) })
+	<-h.release
+	return nil, nil
+}
+
+func waitForCloseBarriersEmpty(t *testing.T, runtime *Runtime) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		runtime.barrierMu.Lock()
+		empty := len(runtime.closeBarriers) == 0 && len(runtime.dataPending) == 0
+		runtime.barrierMu.Unlock()
+		if empty {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("close barrier entry was not released")
+}
+
+func TestRuntimeCloseBarrierTracksSessionOwnership(t *testing.T) {
+	for _, testCase := range []struct {
+		name       string
+		sessionID  uint64
+		wantDuring bool
+	}{
+		{name: "foreign session id is ignored", sessionID: 9, wantDuring: false},
+		{name: "owned session without data is released", sessionID: 7, wantDuring: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			conn := newScriptedConn(false)
+			defer conn.Close()
+			handler := &blockingCloseHandler{started: make(chan struct{}), release: make(chan struct{})}
+			runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+			runtime.SetSessionOwnershipLookup(func(sessionID uint64) bool { return sessionID == 7 })
+			done := make(chan error, 1)
+			go func() { done <- runtime.Run() }()
+
+			conn.enqueueReadPayload(buildPayload(
+				proto.OpSessionCloseNotice,
+				proto.FlagNotice,
+				testCase.sessionID,
+				proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
+			))
+			select {
+			case <-handler.started:
+			case <-time.After(time.Second):
+				t.Fatal("close handler did not start")
+			}
+
+			runtime.barrierMu.Lock()
+			_, present := runtime.closeBarriers[testCase.sessionID]
+			runtime.barrierMu.Unlock()
+			if present != testCase.wantDuring {
+				t.Fatalf("close barrier present = %v, want %v", present, testCase.wantDuring)
+			}
+
+			close(handler.release)
+			if testCase.wantDuring {
+				waitForCloseBarriersEmpty(t, runtime)
+			}
+
+			conn.Close()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("runtime did not stop after close ownership test")
+			}
+		})
 	}
 }

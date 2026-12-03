@@ -563,3 +563,59 @@ feature 的局部结构差异，不重复定义主题规则；新增全局语义
 3. 仍不够时再做局部接管。
 4. 某类接管跨多个页面反复出现时，再提炼共享视觉模式。
 5. 不回到“先写原生按钮，再用 CSS 模仿控件”的路线。
+
+---
+
+## 16. 界面解释文字
+
+界面上是否需要写解释文字，按“用户能否从当前界面自行推断”判定，而不是按“文字越少越极简”判定。
+
+### 16.1 不写解释的情况
+
+操作本身已经自解释时，不再补一句说明，否则只是复述用户已经看到的东西：
+
+- `+` 按钮表示添加磁盘；
+- 叉号表示关闭对话框；
+- 开关的开关态本身表达“已启用 / 已关闭”；
+- 按钮文案已经说明了动作（“保存”“取消”“删除”）。
+
+### 16.2 必须写解释的情况
+
+用户无法从界面推断“为什么这样做”或“这样做的后果”时，必须写一句原因：
+
+- 某个选项为什么被禁用；
+- 某份数据为什么是只读的；
+- 缓存为什么固定关闭；
+- 某个操作为什么只能在特定状态下进行。
+
+原因文字应说明约束来源，而不是重复控件状态，例如“源介质当前为只读，不能修改只读选项”，而不是“只读选项已禁用”。
+
+### 16.3 落点
+
+- 对话框内的原因提示使用共享样式 `.app-dialog__hint`（`windows/tauri-client/src/shared/styles/dialogs.css:349`）；
+- 空态说明使用 `el-empty` 的 `description`；
+- 不要用 tooltip 承载理解界面所必需的原因，tooltip 只做补充。
+
+### 16.4 约定边界
+
+这一节的判定与落点是 `windows/tauri-client` 自己的 UI 约定；通用的“读者能否自行推断”判定由 `docs/development/development-principles.md` 第 1 条给出，本文件只补项目内的具体场景与样式落点。
+
+---
+
+## 17. Element Plus 组件映射
+
+实现时遵循 [Element Plus 规则](../../rules/ui/element-plus-rules.md) 和本文第 2–4 节：能用 Element Plus 就不手写等价复杂度组件。
+
+| UI 对象 | 推荐实现 |
+|---|---|
+| 磁盘列表滚动 | `ElScrollbar` |
+| 设置页表单 | `ElForm` / `ElFormItem` |
+| 设置项选择 | `ElSegmented` / `ElRadioGroup` / `ElButtonGroup` |
+| 开关项 | `ElSwitch` |
+| 新建类型气泡 | `ElPopover` 或受控浮层 |
+| 创建 / 编辑表单 | `ElDialog` |
+| 删除确认 | `ElPopconfirm` / `ElMessageBox.confirm` |
+| Toast | `ElMessage` / `ElNotification` |
+| 图标按钮 | `ElButton` + icon |
+
+Element Plus 负责基础交互、可访问性和弹层行为；YumeDisk 的视觉统一通过全局 CSS 变量和少量 Element 变量覆盖完成。只有 Element Plus 无法表达的布局、渐变、品牌视觉，才写局部 CSS。

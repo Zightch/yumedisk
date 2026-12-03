@@ -51,9 +51,12 @@ type Runtime struct {
 
 	barrierMu     sync.Mutex
 	closeBarriers map[uint64]*sessionCloseState
+	dataPending   map[uint64]int
 
 	versionMu         sync.RWMutex
 	versionForSession func(uint64) uint16
+
+	sessionOwnership func(uint64) bool
 
 	bandwidth    *capacity.Estimator
 	idleRequests chan sessionIdleRequest
@@ -77,6 +80,7 @@ func NewRuntimeWithProfile(
 		bandwidth:     capacity.NewEstimator(),
 		done:          make(chan struct{}),
 		closeBarriers: make(map[uint64]*sessionCloseState),
+		dataPending:   make(map[uint64]int),
 		idleRequests:  make(chan sessionIdleRequest),
 	}
 	// 只对 TCP 连接启动；非 TCP / 不支持的平台会在内部直接返回。
@@ -108,6 +112,23 @@ func (r *Runtime) currentVersion(sessionID uint64) uint16 {
 		return 0
 	}
 	return lookup(sessionID)
+}
+
+// SetSessionOwnershipLookup lets the protocol layer report whether a session
+// ID belongs to this connection. Close notices for IDs that fail the lookup
+// are ignored before any per-session state is allocated. Without a lookup
+// every ID is treated as owned, which preserves transport-only runtimes.
+func (r *Runtime) SetSessionOwnershipLookup(lookup func(sessionID uint64) bool) {
+	r.mu.Lock()
+	r.sessionOwnership = lookup
+	r.mu.Unlock()
+}
+
+func (r *Runtime) sessionOwnedByConnection(sessionID uint64) bool {
+	r.mu.RLock()
+	lookup := r.sessionOwnership
+	r.mu.RUnlock()
+	return lookup == nil || lookup(sessionID)
 }
 
 func (r *Runtime) SetSessionPaused(sessionID uint64, paused bool) {
@@ -201,6 +222,7 @@ func (r *Runtime) stop(err error) {
 		r.cancel()
 		r.barrierMu.Lock()
 		clear(r.closeBarriers)
+		clear(r.dataPending)
 		r.barrierMu.Unlock()
 		r.mu.Lock()
 		conn := r.conn

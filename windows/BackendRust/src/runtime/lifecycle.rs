@@ -51,6 +51,7 @@ impl BackendContext {
         }
 
         self.inner.stop.store(false, Ordering::Relaxed);
+        self.inner.closing.store(false, Ordering::SeqCst);
         *self.inner.open_status.lock().expect("open_status poisoned") =
             appkernel::AK_STATUS_SUCCESS;
         *self
@@ -207,7 +208,15 @@ impl BackendContext {
     }
 
     pub fn close(&self) {
-        let _ = self.remove_all_managed_disks_internal(true);
+        /* 关闭顺序：先关闸、再排空、最后拆介质。
+           1. `closing` 置位后，`stage_write` / `write_target` 不再接受新写，
+              已 ack 的写不会再增加；
+           2. 停信号线程：它是唯一把 `WriteFinalCommitted` 变成提交任务的地方；
+           3. 关提交通道并 join：提交线程把通道里剩下的任务做完；
+           4. 移除盘时把仍未拿到提交回执的 staging 记录交给 media，由 media
+              的接管路径写回/排队，失败会留日志；之后才析构 media；
+           5. 最后才关闭 AppKernel session。 */
+        self.inner.closing.store(true, Ordering::SeqCst);
         self.inner.stop.store(true, Ordering::Relaxed);
 
         let stop_event = *self.inner.stop_event.lock().expect("stop_event poisoned");
@@ -241,6 +250,11 @@ impl BackendContext {
         {
             let _ = thread.join();
         }
+
+        /* 到这里没有提交线程在跑，staging 里剩下的记录都是已 ack 但没等到
+           `WriteFinalCommitted` 的写。移除盘时把它们交给 media，不能先 clear
+           掉；这也是最后一个会阻塞的媒体收尾，必须在拆 media 之前完成。 */
+        let _ = self.remove_all_managed_disks_internal(true);
 
         let mut session_guard = self.inner.session.lock().expect("session poisoned");
         if *session_guard != 0 {

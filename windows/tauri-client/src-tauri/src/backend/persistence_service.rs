@@ -56,24 +56,22 @@ pub fn save_client_state(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
 ) -> Result<(), ApiError> {
-    // Theme is owned by `save_client_theme`; carry the persisted value over so that
-    // disk-driven saves never reset the user's theme.
-    let theme = client_config::load_client_config()
-        .ok()
-        .and_then(|config| config.theme);
+    let session_config = map_session_config(backend.session_config());
+    let disks = runtime_store
+        .snapshots()
+        .into_iter()
+        .map(map_persisted_disk_record)
+        .collect();
 
-    let persisted_config = PersistedClientConfig {
-        version: client_config::CONFIG_VERSION,
-        session_config: map_session_config(backend.session_config()),
-        disks: runtime_store
-            .snapshots()
-            .into_iter()
-            .map(map_persisted_disk_record)
-            .collect(),
-        theme,
-    };
-
-    client_config::save_client_config(&persisted_config).map_err(map_client_config_error)
+    // `update_client_config` re-reads the file under the same write lock that
+    // `save_client_theme` uses, so disk-driven saves keep the persisted theme
+    // and concurrent theme saves are serialized instead of overwritten.
+    client_config::update_client_config(|persisted_config| {
+        persisted_config.session_config = session_config;
+        persisted_config.disks = disks;
+    })
+    .map(|_config| ())
+    .map_err(map_client_config_error)
 }
 
 pub fn load_client_theme() -> Result<Option<PersistedTheme>, ApiError> {
@@ -95,11 +93,13 @@ pub fn save_client_theme(mode: &str, color: &str) -> Result<(), ApiError> {
         ));
     }
 
-    let mut persisted_config =
-        client_config::load_client_config().map_err(map_client_config_error)?;
-    persisted_config.version = client_config::CONFIG_VERSION;
-    persisted_config.theme = Some(theme);
-    client_config::save_client_config(&persisted_config).map_err(map_client_config_error)
+    // Re-read under the writer lock and only replace the theme, so a concurrent
+    // disk-state save cannot be clobbered by this update.
+    client_config::update_client_config(|persisted_config| {
+        persisted_config.theme = Some(theme);
+    })
+    .map(|_config| ())
+    .map_err(map_client_config_error)
 }
 
 fn build_restored_runtime_store(

@@ -83,7 +83,7 @@ func ServeAcceptedConnection(
 	if hooks.TLSRuntime != nil {
 		activeConn, bootstrapErr = hooks.TLSRuntime.Accept(ctx, conn)
 	} else {
-		bootstrapErr = bootstrap.AcceptClient(conn)
+		bootstrapErr = bootstrap.AcceptClientContext(ctx, conn)
 	}
 	if bootstrapErr != nil {
 		if !errors.Is(bootstrapErr, io.EOF) && !errors.Is(bootstrapErr, net.ErrClosed) {

@@ -45,6 +45,11 @@ export interface HomeDiskListSnapshot {
   autoMountCount: number;
 }
 
+// query_backend_defaults 返回的后端默认值；前端当前只消费稠密盘自动选择上限。
+export interface BackendDefaultsSnapshot {
+  maxDenseMemoryBytes: number;
+}
+
 export interface RetryInvalidNetworkDisksResponse {
   accepted: boolean;
   requestedCount: number;

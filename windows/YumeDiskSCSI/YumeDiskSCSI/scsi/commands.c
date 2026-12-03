@@ -48,10 +48,12 @@ DiskHandleInquiry(
             supportedPages.DeviceType = DIRECT_ACCESS_DEVICE;
             supportedPages.DeviceTypeQualifier = DEVICE_QUALIFIER_ACTIVE;
             supportedPages.PageCode = VPD_SUPPORTED_PAGES;
+            /* Two page codes follow the 4-byte header; the buffer must hold the
+               header plus both of them before either is written. */
             supportedPages.PageLength = 2;
+            returnLength = (ULONG)(sizeof(supportedPages) + supportedPages.PageLength);
 
-            returnLength = min(TransferLength, (ULONG)(sizeof(supportedPages) + supportedPages.PageLength));
-            if (returnLength < sizeof(supportedPages)) {
+            if (TransferLength < returnLength) {
                 *SrbStatus = SRB_STATUS_DATA_OVERRUN;
                 return;
             }

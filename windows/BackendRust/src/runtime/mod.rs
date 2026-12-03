@@ -70,6 +70,7 @@ impl BackendContext {
                 session: Mutex::new(0),
                 stop_event: Mutex::new(0),
                 stop: AtomicBool::new(false),
+                closing: AtomicBool::new(false),
                 disk_runtimes: Mutex::new(BTreeMap::new()),
                 disk_responses: Mutex::new(VecDeque::new()),
                 disk_events: Mutex::new(VecDeque::new()),

@@ -607,15 +607,6 @@ DiskHandleIoControlSrb(
     case YumeDiskCommandDetachControl:
         status = DiskHandleDetachControl(extension, message);
         break;
-    case YumeDiskCommandWriteBatch:
-        Srb->SrbStatus = SRB_STATUS_PENDING;
-        DiskInitSlotOwnerFromSrb(&slotOwner, Srb, message->Header.Command);
-        status = DiskHandleWriteBatchIoctl(DeviceExtension, &slotOwner, message);
-        if (status == STATUS_PENDING) {
-            return TRUE;
-        }
-        DiskInitMessageStatus(message, message->Header.Command, status, 0);
-        break;
     case YumeDiskCommandCancelSlot:
         status = DiskHandleCancelSlotIoctl(DeviceExtension, message);
         if (!NT_SUCCESS(status)) {

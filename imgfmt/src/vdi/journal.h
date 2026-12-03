@@ -22,12 +22,29 @@
  *   move records         (move_count * 32 bytes, padded to 512)
  *   staged block copies  (move_count * align(total_block_span, 512))
  *   journal trailer      (512 bytes)
+ *   apply marker         (512 bytes, version 2 only)
+ *   journal start marker (512 bytes, version 2 only)
  *
  * The header and the trailer both carry a CRC32 over every byte of the
  * journal except the trailing trailer, with the CRC field of the journal
  * header treated as zero.  A journal is only considered committed when the
  * whole record validates; an invalid journal must make the caller refuse to
  * open the image instead of guessing.
+ *
+ * Version 2 writes the start marker first and flushes it; it records where
+ * the journal begins so recovery can find the journal even if the trailer
+ * never landed.  The apply marker is written and flushed after the journal
+ * is durable but before any block is moved.  Recovery therefore distinguishes:
+ *   - start marker with no valid trailer or apply marker: the data region was
+ *     not modified, so truncate the tail back to journal_start;
+ *   - start marker and apply marker: replay the journal (roll forward), which
+ *     is idempotent;
+ *   - no marker and no trailer, with every byte past the pre-transaction end
+ *     still zero: the tail extension was persisted before the start marker,
+ *     so it is an uncommitted extension and is truncated back to the length
+ *     the on-disk header describes;
+ *   - invalid header / CRC: refuse to open.
+ * Version 1 journals predate both markers and are always replayed.
  *
  * Every staged block copy is keyed by the destination entry it belongs to
  * and is read from the original location that held that content before the
@@ -37,7 +54,8 @@
 
 #define IMGFMT_VDI_JOURNAL_HEADER_SIZE UINT32_C(512)
 #define IMGFMT_VDI_JOURNAL_TRAILER_SIZE UINT32_C(512)
-#define IMGFMT_VDI_JOURNAL_VERSION UINT32_C(1)
+#define IMGFMT_VDI_JOURNAL_VERSION UINT32_C(2)
+#define IMGFMT_VDI_JOURNAL_VERSION_LEGACY UINT32_C(1)
 #define IMGFMT_VDI_JOURNAL_MOVE_RECORD_SIZE UINT32_C(32)
 
 typedef struct imgfmt_vdi_move_record {
@@ -84,8 +102,9 @@ img_status imgfmt_vdi_plan_pack_allocated_entries(
     imgfmt_vdi_transaction_plan* plan,
     uint32_t* reverse_block_map);
 
-/* Journal the plan and make it durable.  Must succeed before any block is
- * moved; on success plan->journal_written is set. */
+/* Journal the plan, make it durable and then record the apply marker.  No
+ * block may move before this succeeds; on success plan->journal_written is
+ * set. */
 img_status imgfmt_vdi_transaction_begin(
     struct imgfmt_vdi_file_context* context,
     imgfmt_vdi_transaction_plan* plan);

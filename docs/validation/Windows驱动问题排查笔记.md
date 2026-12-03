@@ -9,7 +9,7 @@
 - 当前宿主链路：`windows/tauri-client/` + `windows/BackendRust/` + `windows/AppKernel/`
 - KMDF 控制驱动：`windows/YumeDiskKMDF/YumeDiskKMDF`
 - Storport miniport：`windows/YumeDiskSCSI/YumeDiskSCSI`
-- 当前协议：`READ_BATCH`、`WRITE_BATCH`、`WRITE_ACK_BATCH`
+- 当前协议：`READ_BATCH`、`WRITE_BATCH`；独立 `WRITE_ACK_BATCH` 已删除，命令号 23 为空洞，写 ack 随 `WRITE_BATCH` 携带
 
 下文的日志片段保留了当时的命令名（例如 `POST_READ_SLOT`、`READ_ACK`），这些名称只用于对照现场，读路径当前使用 `READ_BATCH`。
 
@@ -58,7 +58,7 @@ POST_READ_SLOT transient failure, error=1117
 
 ## 3. 问题归档
 
-本节是历史问题归档。文中出现的 `POST_READ_SLOT` / `POST_WRITE_SLOT` 等单槽命令已在当前协议删除，当前读写走 `READ_BATCH` / `WRITE_BATCH` / `WRITE_ACK_BATCH`；这些段落只用于追溯当时的定位过程。
+本节是历史问题归档。文中出现的 `POST_READ_SLOT` / `POST_WRITE_SLOT` 等单槽命令已在当前协议删除，当前读写走 `READ_BATCH` / `WRITE_BATCH`（写 ack 随 `WRITE_BATCH` 携带）；这些段落只用于追溯当时的定位过程。
 
 ### 3.1 设备打开失败：`open control device failed, error=50`
 

@@ -233,7 +233,7 @@ pub struct NetworkCacheDefaults {
 | `lru_capacity_blocks` | `6144` |
 | `block_size_bytes` | `4 KiB` |
 | `dirty_scan_interval` | `50ms` |
-| `flush_io_parallelism` | `64` |
+| `flush_io_parallelism` | `4` |
 | `flush_merge_ttl` | `3s` |
 | `flush_pending_limit_bytes` | `64 MiB` |
 | `flush_batch_max_bytes` | `4 MiB` |

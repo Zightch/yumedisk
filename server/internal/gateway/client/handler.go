@@ -110,7 +110,13 @@ func (h *Handler) handleFrameContext(ctx context.Context, state *connectionpkg.S
 	default:
 		response, err := h.handleParsedPayload(state, frame.Header, frame.Body)
 		if err != nil {
-			return nil, err
+			if !serversession.IsSessionScoped(err) {
+				return nil, err
+			}
+			// Session-scoped failures are carried by the error response on
+			// the still-open connection; this path has no lane to interpret
+			// the marker.
+			return response, nil
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -123,6 +129,9 @@ func (h *Handler) handleFrameContext(ctx context.Context, state *connectionpkg.S
 // The connection index itself lives in the injected NoticeRuntime.
 func (h *Handler) BindRuntime(connectionID uint64, runtime *sessionio.Runtime) {
 	runtime.SetVersionLookup(h.sessionOpener.SessionVersion)
+	runtime.SetSessionOwnershipLookup(func(sessionID uint64) bool {
+		return h.sessionOpener.OwnsSession(sessionID, connectionID)
+	})
 	h.notices.BindRuntime(connectionID, runtime)
 }
 
@@ -145,7 +154,10 @@ func (h *Handler) handleSessionControl(state *connectionpkg.State, header proto.
 		runtime.SetSessionPaused(header.SessionID, true)
 		if !runtime.WaitSessionIdle(header.SessionID, serversession.PauseDrainTimeout) {
 			runtime.SetSessionPaused(header.SessionID, false)
-			return nil, fmt.Errorf("gateway connection %d pause drain timeout", state.ID)
+			return proto.BuildErrorResponse(header, proto.StatusSessionActive), fmt.Errorf(
+				"%w: gateway connection %d session %d pause drain timeout",
+				serversession.ErrSessionScoped, state.ID, header.SessionID,
+			)
 		}
 	}
 	response, err := h.sessionOpener.HandleSessionControl(state, header, body)

@@ -90,9 +90,9 @@ Windows storage stack
 
 不要回到 adapter 级共享数据面队列，也不要让多盘共享 App 全局 worker pool。
 
-### 3.5.1 介质直通的两条路径
+### 3.5.1 介质直通与批量路径的范围
 
-`YumeDiskSCSI` 不持有锁定的整段介质视图，只在两种情形下直接访问介质：可写文件盘由该盘的 PASSIVE_LEVEL media worker 从 section 视图按 SRB 锁页拷贝；dense 内存盘不提供 section，微端口在结算 ack 时从 AppKernel 给出的 DIRECT 指针拷贝。只读文件盘、未按扇区对齐的文件、稀疏盘和网络盘走 `AppKernel` 的批量 slot/ack 路径。介质指针、租约和 staging 仍由 `AppKernel` 持有。完整路径、只读盘与退回批量路径的边界见 [architecture 的介质直通说明](../protocols/driver-app/architecture.md#介质直通)。
+可写文件盘和 dense 内存盘允许 `YumeDiskSCSI` 直接访问介质；只读文件盘、未按扇区对齐的文件、稀疏盘和网络盘走 `AppKernel` 的批量 slot/ack 路径。介质指针、租约和 staging 由 `AppKernel` 持有。section 视图、media worker、DIRECT 指针拷贝等宿主内部机制见 [architecture 的介质直通说明](../protocols/driver-app/architecture.md#介质直通)。
 
 ### 3.6 驱动不做 LBA overlap 一致性
 

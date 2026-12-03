@@ -131,12 +131,7 @@
 - `ConnHeartbeat` request/response
 - `SessionCloseNotice`
 
-要求如下：
-
-- 若连接层实现提供 `urgent control` 发送能力，这些帧必须在当前 frame 发送完成后优先于普通业务帧发送
-- 主动发起的控制请求与接受侧生成的控制响应，都适用同一条优先发送规则
-- `ReadAt`、`WriteAt`、`SessionDataChangedNotice` 继续走普通发送序列
-- `SessionCloseNotice` 是终止型控制帧，不用于表达 graceful drain
+发送要求见 [连接层发送调度](README.md#连接层发送调度)。
 
 ## 核心状态码
 
@@ -372,7 +367,7 @@
 
 若实现把 `ConnHeartbeat` 超时判定为 connection 死亡，这属于允许实现策略。
 
-若连接层实现提供 `urgent control` 调度，`ConnHeartbeat` 的 request 与 response 都应走该路径。
+`ConnHeartbeat` 的 request 与 response 属于控制帧，发送要求见 [连接层发送调度](README.md#连接层发送调度)。
 
 ## SessionDataChangedNotice
 
@@ -426,7 +421,7 @@
 - `SessionCloseNotice` 是这条边上的唯一 close 语义
 - notice 一旦发出，发送方不等待回复
 - notice 一旦送达，就表示目标 session 已经失效
-- 若连接层实现提供 `urgent control` 调度，notice 应按终止型控制帧优先发送
+- `SessionCloseNotice` 是终止型控制帧，发送要求见 [连接层发送调度](README.md#连接层发送调度)
 - 若目标 session 已不存在，接收方按幂等忽略
 - `gateway -> client` 的 close 可以来自：
   - 上游 session close 的桥接

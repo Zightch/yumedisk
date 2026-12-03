@@ -19,6 +19,50 @@ const (
 	gatewayDialTimeout = 5 * time.Second
 )
 
+// connectionCloser owns the gateway connection handle shared between Run and
+// the context-cancellation goroutine. TLS replaces the raw TCP handle, so the
+// current handle lives in one place behind a mutex and is closed at most once,
+// whichever caller gets there first.
+type connectionCloser struct {
+	mu     sync.Mutex
+	conn   net.Conn
+	closed bool
+}
+
+func newConnectionCloser(conn net.Conn) *connectionCloser {
+	return &connectionCloser{conn: conn}
+}
+
+// replace points the closer at the wrapped connection. It reports false when
+// cancellation already closed the connection while the TLS handshake was in
+// flight; the wrapper then shares an already closed TCP handle and needs no
+// separate close.
+func (c *connectionCloser) replace(conn net.Conn) bool {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return false
+	}
+	c.conn = conn
+	c.mu.Unlock()
+	return true
+}
+
+func (c *connectionCloser) close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	conn := c.conn
+	c.conn = nil
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
 type LinkRuntime struct {
 	gatewayAddr      string
 	registerClient   *RegisterClient
@@ -84,14 +128,18 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 		return fmt.Errorf("dial gateway %s: %w", r.gatewayAddr, err)
 	}
 	defer r.sessions.CloseConnection(connectionID)
-	defer conn.Close()
+
+	// The cancellation goroutine only ever sees this holder, never the conn
+	// variable that is reassigned to the TLS wrapper below.
+	closer := newConnectionCloser(conn)
+	defer closer.close()
 
 	connStop := make(chan struct{})
 	defer close(connStop)
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = conn.Close()
+			closer.close()
 		case <-connStop:
 		}
 	}()
@@ -103,6 +151,11 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 				return nil
 			}
 			return newBootstrapFatalError(err)
+		}
+		if !closer.replace(secureConn) {
+			// Cancellation closed the raw TCP handle while the handshake was
+			// completing; the wrapper needs no separate close of its own.
+			return nil
 		}
 		conn = secureConn
 	} else if _, err := bootstrap.ConnectClient(conn); err != nil {
@@ -140,6 +193,14 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 			return 0
 		}
 		return version
+	})
+	// The storer's session ownership lives in the session service: Open stamps
+	// the link connection id on every record, and connections never reuse ids
+	// across reconnects. Without this lookup a close notice for an id opened on
+	// another link would allocate a close barrier entry in this connection's
+	// runtime before the handler discards it.
+	runtime.SetSessionOwnershipLookup(func(sessionID uint64) bool {
+		return r.ownsSession(connectionID, sessionID)
 	})
 	r.setActiveRuntime(runtime)
 	defer r.setActiveRuntime(nil)
@@ -200,4 +261,13 @@ func (r *LinkRuntime) setActiveRuntime(runtime *sessionio.Runtime) {
 	r.activeRuntimeMu.Lock()
 	r.activeRuntime = runtime
 	r.activeRuntimeMu.Unlock()
+}
+
+// ownsSession reports whether sessionID was opened on link connectionID. The
+// session service records the opening connection on every session, so it is
+// the storer-side ownership source; closing records stay owned while their
+// I/O drains, which keeps a duplicate close notice behind the same barrier.
+func (r *LinkRuntime) ownsSession(connectionID uint64, sessionID uint64) bool {
+	record, ok := r.sessions.Manager().Get(sessionID)
+	return ok && record.Connection == connectionID
 }

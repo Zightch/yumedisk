@@ -276,7 +276,7 @@ session close 时必须覆盖全部 target，并额外关闭 KMDF 持有的 mini
 - 删除全部盘
 - 取消全部 pending slot
 - 失败完成全部 pending SRB
-- 关闭 miniport handle
+- 丢弃 miniport handle 与文件对象引用，不关闭句柄、不解引用文件对象，保证当前线程返回
 - 锁定 session
 
 ### 启动检查失败

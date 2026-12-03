@@ -169,9 +169,11 @@ async function handleMountDisk(
 }
 
 async function handleStopDiskSync(localDiskId: string) {
-  if (interactionDisabled.value) {
+  if (interactionDisabled.value || actionLoadingDiskIds.value[localDiskId]) {
     return;
   }
+
+  startAction(localDiskId);
 
   try {
     await stopDiskSync({ localDiskId });
@@ -179,6 +181,8 @@ async function handleStopDiskSync(localDiskId: string) {
     await loadHomeDiskList({ showLoading: false });
   } catch (error) {
     ElMessage.error(getErrorMessage(error));
+  } finally {
+    finishAction(localDiskId);
   }
 }
 

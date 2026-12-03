@@ -1,18 +1,42 @@
 <script setup lang="ts">
 import { ElMessage } from "element-plus";
-import { computed, reactive, ref, watch } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import type {
   CreateMemoryDiskRequest,
   MemoryCreateKind,
   MemoryMediaKind,
 } from "../../entities/disk/model";
-import { createMemoryDisk } from "../../shared/api/diskClient";
+import {
+  createMemoryDisk,
+  queryBackendDefaults,
+} from "../../shared/api/diskClient";
 import { getErrorMessage } from "../../shared/api/appSessionClient";
+import { formatBytes } from "../../shared/format/formatBytes";
 
-/* Mirrors MAX_DENSE_MEMORY_BYTES in
-   src-tauri/src/backend/disk_service/create.rs: "auto" picks a dense disk
-   only up to 1 GiB. */
-const MAX_DENSE_MEMORY_MIB = 1024;
+/* 兜底，正常由后端 query_backend_defaults 提供；仅当查询失败或字段缺失时使用。 */
+const FALLBACK_MAX_DENSE_MEMORY_BYTES = 1024 * 1024 * 1024;
+const MIB_BYTES = 1024 * 1024;
+
+const maxDenseMemoryBytes = ref(FALLBACK_MAX_DENSE_MEMORY_BYTES);
+let backendDefaultsRequest: Promise<void> | null = null;
+
+function ensureBackendDefaultsLoaded(): void {
+  if (backendDefaultsRequest !== null) {
+    return;
+  }
+
+  backendDefaultsRequest = queryBackendDefaults()
+    .then((defaults) => {
+      const bytes = defaults.maxDenseMemoryBytes;
+      if (typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0) {
+        maxDenseMemoryBytes.value = bytes;
+      }
+    })
+    .catch(() => {
+      // 下次打开对话框时重试，期间继续使用兜底值。
+      backendDefaultsRequest = null;
+    });
+}
 
 interface MemoryDiskFormModel {
   diskName: string;
@@ -50,14 +74,20 @@ const resolvedMemoryKind = computed<MemoryMediaKind>(() => {
   if (requested !== "auto") {
     return requested;
   }
-  return (form.capacityMiB ?? 0) <= MAX_DENSE_MEMORY_MIB ? "denseMem" : "sparseMem";
+  return isWithinDenseMemoryLimit(form.capacityMiB ?? 0) ? "denseMem" : "sparseMem";
 });
 
 const showDenseMemoryWarning = computed(
   () =>
     resolvedMemoryKind.value === "denseMem" &&
-    (form.capacityMiB ?? 0) > MAX_DENSE_MEMORY_MIB,
+    !isWithinDenseMemoryLimit(form.capacityMiB ?? 0),
 );
+
+const denseMemoryLimitText = computed(() => formatBytes(maxDenseMemoryBytes.value));
+
+function isWithinDenseMemoryLimit(capacityMiB: number): boolean {
+  return capacityMiB * MIB_BYTES <= maxDenseMemoryBytes.value;
+}
 
 watch(
   () => props.modelValue,
@@ -65,9 +95,12 @@ watch(
     if (visible) {
       resetForm();
       errorText.value = null;
+      ensureBackendDefaultsLoaded();
     }
   },
 );
+
+onMounted(ensureBackendDefaultsLoaded);
 
 function resetForm() {
   form.diskName = "";
@@ -186,7 +219,7 @@ async function handleSubmit() {
           <el-alert
             v-if="showDenseMemoryWarning"
             class="app-dialog__alert"
-            title="稠密盘会立即占用与容量相同的物理内存；超过 1 GiB 时可能导致系统内存被本程序全部用掉，从而造成系统性能下降，或者内存盘根本无法创建。"
+            :title="`稠密盘会立即占用与容量相同的物理内存；超过 ${denseMemoryLimitText} 时可能导致系统内存被本程序全部用掉，从而造成系统性能下降，或者内存盘根本无法创建。`"
             type="warning"
             :closable="false"
             show-icon

@@ -18,6 +18,17 @@ var (
 	ErrIOFailed               = errors.New("io failed")
 )
 
+// ErrSessionScoped marks a handler failure that only invalidates the addressed
+// session. Lane runtimes keep the connection alive for these errors and keep
+// serving other sessions and later frames; every other handler error stays
+// fatal to the whole connection.
+var ErrSessionScoped = errors.New("session-scoped failure")
+
+// IsSessionScoped reports whether err is a session-scoped handler failure.
+func IsSessionScoped(err error) bool {
+	return errors.Is(err, ErrSessionScoped)
+}
+
 // PauseDrainTimeout bounds how long a pause acknowledgement waits for already
 // admitted data tasks to enqueue their responses.
 const PauseDrainTimeout = 4 * time.Second

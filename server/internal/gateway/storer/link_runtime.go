@@ -16,7 +16,7 @@ import (
 	"yumedisk/server/internal/sessionio/frameclass"
 )
 
-const inboundHelloBootstrapTimeout = 5 * time.Second
+const inboundHelloBootstrapTimeout = bootstrap.DefaultHelloTimeout
 const routeNoticeQueueCapacity = 32
 
 var errRouteNoticeQueueFull = errors.New("gateway storer notice queue full")
@@ -63,6 +63,8 @@ func ServeListener(
 		return fmt.Errorf("storer listener requires route registry")
 	}
 
+	listener = bootstrap.LimitListener(listener, bootstrap.DefaultMaxAcceptedConnections)
+
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -86,7 +88,7 @@ func ServeListener(
 			if tlsRuntime != nil {
 				conn, err = tlsRuntime.Accept(bootstrapCtx, rawConn)
 			} else {
-				err = bootstrap.AcceptClient(rawConn)
+				err = bootstrap.AcceptClientContext(bootstrapCtx, rawConn)
 			}
 			if err != nil {
 				if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {

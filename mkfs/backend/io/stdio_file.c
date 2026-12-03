@@ -214,7 +214,27 @@ static mkfs_status stdio_file_flush(img_io* io) {
     }
 
     context = (img_stdio_file_context*)io->context;
-    return (fflush(context->stream) == 0) ? IMG_STATUS_OK : IMG_STATUS_IO_ERROR;
+    if (fflush(context->stream) != 0) {
+        return IMG_STATUS_IO_ERROR;
+    }
+    /* img_io_flush is a persistence barrier, not just a stdio buffer flush. */
+#if defined(_WIN32)
+    {
+        intptr_t handle = _get_osfhandle(_fileno(context->stream));
+
+        if (handle == -1) {
+            return IMG_STATUS_IO_ERROR;
+        }
+        if (FlushFileBuffers((HANDLE)handle) == 0) {
+            return IMG_STATUS_IO_ERROR;
+        }
+    }
+#else
+    if (fsync(fileno(context->stream)) != 0) {
+        return IMG_STATUS_IO_ERROR;
+    }
+#endif
+    return IMG_STATUS_OK;
 }
 
 static void stdio_file_close(img_io* io) {

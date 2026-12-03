@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { Close } from "@element-plus/icons-vue";
 import type { BrowserImportPreviewStackEntry } from "../../entities/browserImportPreview/model";
-
-const CAPACITY_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"] as const;
+import { formatBytes } from "../../shared/format/formatBytes";
 
 const props = defineProps<{
   entries: BrowserImportPreviewStackEntry[];
@@ -47,19 +46,7 @@ function formatCapacityText(entry: BrowserImportPreviewStackEntry): string {
     return "获取中...";
   }
 
-  if (entry.capacityBytes <= 0) {
-    return "0 B";
-  }
-
-  let index = 0;
-  let size = entry.capacityBytes;
-  while (size >= 1024 && index < CAPACITY_UNITS.length - 1) {
-    size /= 1024;
-    index += 1;
-  }
-
-  const text = size >= 100 || index === 0 ? size.toFixed(0) : size.toFixed(1);
-  return `${text} ${CAPACITY_UNITS[index]}`;
+  return formatBytes(entry.capacityBytes);
 }
 
 function formatReadOnlyText(entry: BrowserImportPreviewStackEntry): string {

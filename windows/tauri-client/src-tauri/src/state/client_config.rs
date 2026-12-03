@@ -3,6 +3,9 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::RwLock;
+use std::sync::RwLockReadGuard;
+use std::sync::RwLockWriteGuard;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -198,7 +201,53 @@ impl fmt::Display for ClientConfigStoreError {
     }
 }
 
+/// Serializes access to `client.json` inside this process.
+///
+/// The client is a single-process host, so a process-wide lock is sufficient:
+/// every writer takes it exclusively for the whole load-modify-save cycle, and
+/// readers take it shared so they never observe a half-written file. No
+/// cross-process file lock is used; the config file has exactly one owner
+/// process.
+static CLIENT_CONFIG_LOCK: RwLock<()> = RwLock::new(());
+
+fn acquire_read_lock() -> RwLockReadGuard<'static, ()> {
+    CLIENT_CONFIG_LOCK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn acquire_write_lock() -> RwLockWriteGuard<'static, ()> {
+    CLIENT_CONFIG_LOCK
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn load_client_config() -> Result<PersistedClientConfig, ClientConfigStoreError> {
+    let _guard = acquire_read_lock();
+    load_client_config_unlocked()
+}
+
+/// Applies `update` to the latest persisted config and writes the result back
+/// while holding the process-wide write lock.
+///
+/// This is the only write entry point. Callers that own a single field (theme,
+/// disks, session config, ...) must go through it, so concurrent updates are
+/// serialized and merge instead of overwriting each other.
+///
+/// `update` runs while the write lock is held and must not call back into this
+/// module (a nested load would deadlock on the same lock).
+pub(crate) fn update_client_config(
+    update: impl FnOnce(&mut PersistedClientConfig),
+) -> Result<PersistedClientConfig, ClientConfigStoreError> {
+    let _guard = acquire_write_lock();
+    let mut config = load_client_config_unlocked()?;
+    update(&mut config);
+    config.version = CONFIG_VERSION;
+    save_client_config_unlocked(&config)?;
+    Ok(config)
+}
+
+fn load_client_config_unlocked() -> Result<PersistedClientConfig, ClientConfigStoreError> {
     let path = resolve_client_config_path()?;
     if !path.is_file() {
         return Ok(PersistedClientConfig::default());
@@ -234,7 +283,9 @@ pub fn load_client_config() -> Result<PersistedClientConfig, ClientConfigStoreEr
     }
 }
 
-pub fn save_client_config(config: &PersistedClientConfig) -> Result<(), ClientConfigStoreError> {
+fn save_client_config_unlocked(
+    config: &PersistedClientConfig,
+) -> Result<(), ClientConfigStoreError> {
     let path = resolve_client_config_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| {

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"net"
+
+	"yumedisk/server/internal/bootstrap"
 )
 
 func ServeClientListener(
@@ -15,6 +17,7 @@ func ServeClientListener(
 	nextConnectionID func() uint64,
 	serveAccepted func(context.Context, uint64, net.Conn),
 ) error {
+	listener = bootstrap.LimitListener(listener, bootstrap.DefaultMaxAcceptedConnections)
 	defer listener.Close()
 
 	go func() {

@@ -35,6 +35,13 @@ pub(super) struct DiskRuntime {
     pub(super) queue_config: types::DiskQueueConfig,
     pub(super) lifecycle: DiskLifecycleState,
     pub(super) media: DiskMediaState,
+    /// Whether this media can hand a writable address to the miniport through
+    /// `target_ptr`. Reads that copy through `read_locked` must then hold a
+    /// `media_readers` lease for the copy, otherwise the miniport could write
+    /// the same bytes through the raw pointer while the host copies them.
+    /// Network media and read-only files never expose a target, so their reads
+    /// stay out of the direct-write handshake (and out of commit's wait).
+    pub(super) direct_write_capable: bool,
     pub(super) staging: StagingStore,
     /// Reads that handed a media pointer to the miniport and have not released
     /// it yet. A commit waits for this to drop to zero before it writes, so the
@@ -84,6 +91,7 @@ impl DiskRuntime {
             },
             lifecycle: DiskLifecycleState::default(),
             media: DiskMediaState { instance: None },
+            direct_write_capable: false,
             staging: StagingStore::new(),
             media_readers: AtomicUsize::new(0),
             direct_writes: AtomicUsize::new(0),
@@ -110,6 +118,10 @@ pub(super) struct Inner {
     pub(super) session: Mutex<usize>,
     pub(super) stop_event: Mutex<usize>,
     pub(super) stop: AtomicBool,
+    /// Set before `close()` tears anything down. While it is true the disk
+    /// callbacks refuse new stage and direct-write work, so a write acked
+    /// after the commit thread has been joined cannot be lost silently.
+    pub(super) closing: AtomicBool,
     pub(super) disk_runtimes: Mutex<BTreeMap<u32, Arc<RwLock<DiskRuntime>>>>,
     pub(super) disk_responses: Mutex<VecDeque<types::ManagedDiskResponse>>,
     pub(super) disk_events: Mutex<VecDeque<types::ManagedDiskEvent>>,

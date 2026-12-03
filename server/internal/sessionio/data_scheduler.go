@@ -81,6 +81,7 @@ func (r *Runtime) runDataScheduler(
 				return
 			}
 			busy[task.workerID-1] = false
+			r.completeSessionDataTask(task.sessionID)
 			queue := queues[task.sessionID]
 			if queue == nil {
 				continue
@@ -101,7 +102,6 @@ func (r *Runtime) runDataScheduler(
 			}
 			if len(queue.pending) == 0 && queue.activeReads == 0 && !queue.activeWrite {
 				delete(queues, task.sessionID)
-				r.releaseSessionClose(task.sessionID)
 			}
 			notifyIdle(task.sessionID)
 		}

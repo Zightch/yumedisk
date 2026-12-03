@@ -114,10 +114,16 @@ struct img_io {
 | `img_io_write_at(io, offset, data, length)` | 校验范围后转发 |
 | `img_io_fill_range(io, offset, length, value)` | 校验范围后转发 |
 | `img_io_resize(io, size_bytes)` | 直接转发，不做范围校验 |
-| `img_io_flush(io)` | 直接转发 |
+| `img_io_flush(io)` | 直接转发给 `io->flush`；宿主实现必须把数据提交到持久介质 |
 | `img_io_close(io)` | 调用 `io->close`；为空时把结构体清零 |
 
 `size_bytes` 由宿主维护，`img_io_resize` 成功后必须立刻更新它。
+
+`flush` 是持久化屏障，不是用户态缓冲刷新：调用成功返回后，此前通过这个 `img_io` 写入的
+数据和 `resize` 产生的长度变更必须已经落到持久介质。只调用 `fflush` / `Flush` 一类用户态
+或内核缓冲接口不满足契约，崩溃后可能丢失。典型实现是 Windows 上的 `FlushFileBuffers`
+（或 `_commit`）与 POSIX 上的 `fsync`，并在失败时返回 `IMG_STATUS_IO_ERROR`。VDI 的压缩 /
+丢弃事务依赖这一点：journal 没真正落盘时不能开始就地搬块。
 
 ## 4. 格式枚举
 
@@ -169,7 +175,7 @@ IMG_API img_status img_file_open(
 
 | 参数 | 说明 |
 | --- | --- |
-| `host_io` | 宿主 `img_io`。`read_at` / `write_at` / `fill_range` / `flush` 必须非空 |
+| `host_io` | 宿主 `img_io`。`read_at` / `write_at` / `fill_range` / `flush` 必须非空；`flush` 必须满足第 3 节的持久化契约 |
 | `options` | 打开参数。传 `NULL` 等价于 `format = IMG_FORMAT_AUTO`、其余字段为 `0` |
 | `out_file` | 打开成功后写入的 `img_file`。由调用方提供存储，`img_file_close` 负责释放内部上下文 |
 

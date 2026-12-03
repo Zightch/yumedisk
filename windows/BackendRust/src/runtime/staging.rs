@@ -9,21 +9,29 @@ use super::{MEDIA_LEASE_WAIT, SLOT_BUFFER_POOL_MAX, STAGING_BACKLOG_WAIT};
 /// Waits until staging has room for one more fragment. The wait is the write
 /// path's backpressure: the miniport stops re-posting slots while commits are
 /// behind instead of letting staged payloads pile up in memory.
+///
+/// The wait is re-checked at least every 100 ms so a writer parked here during
+/// `close()` notices `closing` even when no commit will ever release the
+/// backlog again.
 pub(super) fn wait_for_staging_space(runtime: &RwLock<DiskRuntime>) {
-    let backlog = {
+    let (backlog, inner) = {
         let guard = runtime.read().expect("disk runtime poisoned");
-        Arc::clone(&guard.backlog)
+        (Arc::clone(&guard.backlog), Arc::clone(&guard.inner))
     };
     let mut pending = backlog.pending.lock().expect("staging backlog poisoned");
     let deadline = Instant::now() + STAGING_BACKLOG_WAIT;
     while *pending >= backlog.limit {
+        if inner.closing.load(Ordering::Acquire) {
+            break;
+        }
         let now = Instant::now();
         if now >= deadline {
             break;
         }
+        let wait = (deadline - now).min(Duration::from_millis(100));
         let (guard, _) = backlog
             .changed
-            .wait_timeout(pending, deadline - now)
+            .wait_timeout(pending, wait)
             .expect("staging backlog poisoned");
         pending = guard;
     }
@@ -87,6 +95,92 @@ pub(super) fn wait_for_media_instance(runtime: &RwLock<DiskRuntime>) {
             return;
         }
         thread::sleep(Duration::from_micros(50));
+    }
+}
+
+/// Waits for handed-out direct write targets to come back before the media is
+/// adopted from and released. `close` refuses new targets through `closing`, so
+/// once this returns no miniport copy can still be writing media memory while
+/// the host adopts staged records into it or drops it. The budget only guards
+/// against an endpoint that stopped settling; returns `false` on timeout.
+pub(super) fn wait_for_direct_write_targets(runtime: &RwLock<DiskRuntime>) -> bool {
+    let deadline = Instant::now() + MEDIA_LEASE_WAIT;
+    loop {
+        if runtime
+            .read()
+            .expect("disk runtime poisoned")
+            .direct_writes
+            .load(Ordering::SeqCst)
+            == 0
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_micros(50));
+    }
+}
+
+/// One shared-media lease covering the copy inside `read_locked`.
+///
+/// `host_write_target` hands the miniport a raw media address and holds
+/// `direct_writes` until the microport has copied the payload. A read that
+/// copies through `read_locked` must therefore hold `media_readers` for the
+/// duration of that copy, or the two copies can touch the same bytes at once.
+/// The lease is dropped as soon as the copy returns; the bytes never leave the
+/// host process, unlike `host_read_source` leases which live until the ack
+/// batch is posted.
+pub(super) struct MediaReadLease<'a> {
+    runtime: &'a RwLock<DiskRuntime>,
+}
+
+impl Drop for MediaReadLease<'_> {
+    fn drop(&mut self) {
+        let guard = self.runtime.read().expect("disk runtime poisoned");
+        let _ = guard.media_readers.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |count| Some(count.saturating_sub(1)),
+        );
+    }
+}
+
+/// Takes one `media_readers` lease, waiting out a direct write that is
+/// currently copying into the media. Returns `None` when the wait budget runs
+/// out; the caller then fails the read instead of copying bytes the miniport
+/// may still be writing.
+pub(super) fn acquire_media_read_lease(
+    runtime: &RwLock<DiskRuntime>,
+) -> Option<MediaReadLease<'_>> {
+    let deadline = Instant::now() + MEDIA_LEASE_WAIT;
+    let mut spins = 0u32;
+    loop {
+        let guard = read_lock_when_media_is_ready(runtime);
+        /* SeqCst on the add and the load, mirroring `host_write_target`: this is
+        the same two-counter handshake, so the reader and the writer cannot both
+        observe zero. */
+        guard.media_readers.fetch_add(1, Ordering::SeqCst);
+        if guard.direct_writes.load(Ordering::SeqCst) == 0 {
+            drop(guard);
+            return Some(MediaReadLease { runtime });
+        }
+        guard.media_readers.fetch_sub(1, Ordering::AcqRel);
+        drop(guard);
+
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        /* Same back-off as the commit path: spin through the short copy
+        windows, then sleep so a stuck writer cannot pin a CPU. */
+        if spins < 64 {
+            spins += 1;
+            core::hint::spin_loop();
+            thread::yield_now();
+        } else {
+            thread::sleep(Duration::from_micros(50));
+        }
     }
 }
 

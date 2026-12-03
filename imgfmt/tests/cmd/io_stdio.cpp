@@ -7,6 +7,7 @@
 #include <vector>
 
 #if defined(_WIN32)
+    #include <windows.h>
     #include <io.h>
 #else
     #include <unistd.h>
@@ -176,6 +177,24 @@ static img_status stdio_flush(img_io* io)
     if (std::fflush(context->file) != 0) {
         return IMG_STATUS_IO_ERROR;
     }
+    /* img_io_flush is a persistence barrier: flushing the C library buffer
+     * is not enough for crash safety, the data has to reach the media. */
+#if defined(_WIN32)
+    {
+        intptr_t handle = _get_osfhandle(_fileno(context->file));
+
+        if (handle == -1) {
+            return IMG_STATUS_IO_ERROR;
+        }
+        if (FlushFileBuffers(reinterpret_cast<HANDLE>(handle)) == 0) {
+            return IMG_STATUS_IO_ERROR;
+        }
+    }
+#else
+    if (fsync(fileno(context->file)) != 0) {
+        return IMG_STATUS_IO_ERROR;
+    }
+#endif
     return IMG_STATUS_OK;
 }
 

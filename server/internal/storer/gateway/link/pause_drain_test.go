@@ -2,7 +2,6 @@ package link
 
 import (
 	"net"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -104,7 +103,7 @@ func TestPauseAckWaitsForAdmittedWrite(t *testing.T) {
 	}
 }
 
-func TestPauseDrainTimeoutRollsBackAndStopsConnection(t *testing.T) {
+func TestPauseDrainTimeoutRollsBackAndKeepsConnection(t *testing.T) {
 	t.Parallel()
 
 	core := newLinkTestCore(t)
@@ -122,8 +121,11 @@ func TestPauseDrainTimeoutRollsBackAndStopsConnection(t *testing.T) {
 	handler.setRuntime(runtime)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
+	released := false
 	defer func() {
-		close(releaseWrite)
+		if !released {
+			close(releaseWrite)
+		}
 		_ = runtime.Close()
 		_ = clientConn.Close()
 		_ = serverConn.Close()
@@ -149,22 +151,57 @@ func TestPauseDrainTimeoutRollsBackAndStopsConnection(t *testing.T) {
 		t.Fatalf("write pause request: %v", err)
 	}
 
-	select {
-	case err := <-done:
-		if err == nil || !strings.Contains(err.Error(), "pause drain timeout") {
-			t.Fatalf("unexpected runtime error: %v", err)
-		}
-	case <-time.After(session.PauseDrainTimeout + 2*time.Second):
-		t.Fatal("pause drain timeout did not stop the connection")
+	buffer := make([]byte, frame.MaxPayloadSize)
+	_ = clientConn.SetReadDeadline(time.Now().Add(session.PauseDrainTimeout + 2*time.Second))
+	pauseResp, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("connection did not survive the pause drain timeout: %v", err)
 	}
+	_ = clientConn.SetReadDeadline(time.Time{})
 	if elapsed := time.Since(start); elapsed < session.PauseDrainTimeout {
 		t.Fatalf("pause ended after %s, before the %s drain timeout", elapsed, session.PauseDrainTimeout)
 	}
-
-	buffer := make([]byte, frame.MaxPayloadSize)
-	_ = clientConn.SetReadDeadline(time.Now().Add(time.Second))
-	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
+	pauseHeader := mustParseGatewayHeader(t, pauseResp)
+	if pauseHeader.OpCode != proto.OpSessionPause || pauseHeader.RequestID != 4 {
+		t.Fatalf("unexpected pause response: %+v", pauseHeader)
+	}
+	if pauseHeader.StatusCode == proto.StatusOK {
 		t.Fatal("pause was acknowledged despite the drain timeout")
+	}
+
+	select {
+	case err := <-done:
+		t.Fatalf("connection stopped after a session-scoped pause timeout: %v", err)
+	default:
+	}
+
+	// The blocked write still belongs to the same session; releasing it must
+	// deliver its response on the same connection, proving the timeout did not
+	// tear down the session or the transport.
+	close(releaseWrite)
+	released = true
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	writeResp, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read held write response after the pause timeout: %v", err)
+	}
+	_ = clientConn.SetReadDeadline(time.Time{})
+	if header := mustParseGatewayHeader(t, writeResp); header.OpCode != proto.OpWriteAt || header.StatusCode != proto.StatusOK {
+		t.Fatalf("unexpected held write response: %+v", header)
+	}
+
+	// The rejected pause was rolled back: retrying it now drains immediately.
+	if err := frame.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionPause, 5, sessionID, nil)); err != nil {
+		t.Fatalf("write pause retry: %v", err)
+	}
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	retryResp, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read pause retry response: %v", err)
+	}
+	_ = clientConn.SetReadDeadline(time.Time{})
+	if header := mustParseGatewayHeader(t, retryResp); header.OpCode != proto.OpSessionPause || header.StatusCode != proto.StatusOK {
+		t.Fatalf("pause retry was not accepted after the rollback: %+v", header)
 	}
 }
 

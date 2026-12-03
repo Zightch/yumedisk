@@ -7,6 +7,7 @@
 - [诊断日志使用与发布验证](./diagnostics.md)
 - [浏览器导入协议](./browser-import.md)
 - [网络实现](./network.md)
+- [Tauri 命令接口](./commands.md)
 - [UI 设计](./ui-design.md)
 - [UI 规范](./ui-guidelines.md)
 - [Element 覆写约束](./element-overrides.md)

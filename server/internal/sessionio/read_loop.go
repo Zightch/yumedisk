@@ -67,7 +67,17 @@ func (r *Runtime) Run() error {
 		}
 		if classified.Frame.Header.OpCode == proto.OpSessionCloseNotice &&
 			classified.Frame.Header.Flags == proto.FlagNotice {
-			r.beginSessionClose(classified.Frame.Header.SessionID)
+			sessionID := classified.Frame.Header.SessionID
+			// The write gate is per connection, so a close notice always
+			// clears the pause mark: a foreign ID never has one, and an ID
+			// closed concurrently by the upstream still gets cleaned up.
+			r.SetSessionPaused(sessionID, false)
+			// Only sessions owned by this connection can hold a close
+			// barrier. Foreign IDs are still handed to the handler (which
+			// ignores them) but must not allocate an entry here.
+			if r.sessionOwnedByConnection(sessionID) {
+				r.beginSessionClose(sessionID)
+			}
 		}
 		frameLane := classified.Lane
 		var target chan lane.Frame
@@ -78,6 +88,9 @@ func (r *Runtime) Run() error {
 			target = lifecycle
 		}
 		if frameLane == frameclass.FrameLaneData {
+			sessionID := classified.Frame.Header.SessionID
+			admittedBeforeClose := !r.sessionCloseStarted(sessionID)
+			r.admitSessionDataTask(sessionID)
 			select {
 			case dataSlots <- struct{}{}:
 			case <-r.done:
@@ -86,7 +99,7 @@ func (r *Runtime) Run() error {
 			select {
 			case data <- dataIngress{
 				frame:               classified.Frame,
-				admittedBeforeClose: !r.sessionCloseStarted(classified.Frame.Header.SessionID),
+				admittedBeforeClose: admittedBeforeClose,
 			}:
 			case <-r.done:
 				<-dataSlots

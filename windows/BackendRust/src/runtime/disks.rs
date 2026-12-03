@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 use crate::appkernel;
 use crate::config;
 use crate::media::{Media, SharedMedia};
+use crate::staging::StagedWriteRecord;
 use crate::types;
 
 use super::BackendContext;
@@ -12,7 +13,9 @@ use super::format::{
     format_status_hex, lifecycle_to_text, make_empty_disk_state, read_only_to_text,
 };
 use super::model::DiskRuntime;
-use super::staging::{release_backlog_locked, wait_for_media_instance};
+use super::staging::{
+    release_backlog_locked, wait_for_direct_write_targets, wait_for_media_instance,
+};
 
 impl BackendContext {
     pub(super) fn snapshot_disk_runtimes(&self) -> Vec<Arc<RwLock<DiskRuntime>>> {
@@ -110,10 +113,13 @@ impl BackendContext {
     pub(super) fn discard_all_disk_runtime_state(&self) {
         let runtime_list = self.snapshot_disk_runtimes();
         for disk_runtime in runtime_list {
-            let mut runtime = disk_runtime.write().expect("disk runtime poisoned");
-            runtime.lifecycle.handle = 0;
-            runtime.staging.clear_locked();
-            runtime.media.instance = None;
+            {
+                let mut runtime = disk_runtime.write().expect("disk runtime poisoned");
+                runtime.lifecycle.handle = 0;
+            }
+            /* 媒体析构必须在盘锁外：NetworkMedia 的 Drop 要排空接管队列和
+               cache，单盘最长可等十秒。这里与 remove_all 使用同一形状。 */
+            self.release_disk_media(&disk_runtime);
         }
         self.inner
             .disk_runtimes
@@ -191,12 +197,14 @@ impl BackendContext {
         lock; the boxed public boundary is restored through `SharedMedia` on
         the paths that hand the instance back to the caller. */
         let media: Arc<dyn Media> = Arc::from(media);
+        let direct_write_capable = crate::media::exposes_direct_write_target(media.as_ref());
         let runtime = Arc::new(RwLock::new(DiskRuntime::new(
             Arc::clone(&self.inner),
             &disk_config,
         )));
         {
             let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
+            runtime_guard.direct_write_capable = direct_write_capable;
             runtime_guard.media.instance = Some(media);
         }
 
@@ -399,11 +407,10 @@ impl BackendContext {
                 }
             }
 
-            {
-                let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
-                runtime_guard.staging.clear_locked();
-                runtime_guard.media.instance = None;
-            }
+            /* 锁内只做所有权转移：take 出 media 和尚未提交的记录。接管
+               （可能阻塞在本机 I/O 或网络队列）和媒体析构（NetworkMedia 的
+               Drop 最长约十秒）都在锁外做，不能挡住这块盘剩下的回调和退出。 */
+            self.release_disk_media(&runtime);
             removed_target_ids.push(target_id);
         }
 
@@ -414,6 +421,83 @@ impl BackendContext {
 
         self.append_log("[backend] removedAll=true".to_string());
         ok || closing
+    }
+
+    /// 拆一块盘的介质：锁内只 `take()` 出 `Arc` 和 staging 记录，接管与析构
+    /// 都在锁外。`close()` 在 join 提交线程之后调用，所以这里取到的记录是
+    /// “已 ack、未拿到提交回执”的写；它们必须交给 media 的接管路径（与系统
+    /// 弹出同一入口），不能先 clear 掉。接管失败会带上 target 和片段数记日志。
+    fn release_disk_media(&self, runtime: &Arc<RwLock<DiskRuntime>>) {
+        let target_id = runtime
+            .read()
+            .expect("disk runtime poisoned")
+            .metadata
+            .target_id;
+        /* 关闸之后不会再有新的直写目标；等已经在微端口手里的目标回来，接管
+           写和析构才不会撞上还在进行的裸指针拷贝。 */
+        if !wait_for_direct_write_targets(runtime) {
+            self.append_log(format!(
+                "[backend] close timed out waiting for direct writes, target={}",
+                target_id
+            ));
+        }
+
+        let (media, records) = {
+            let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
+            let records = runtime_guard.staging.take_all_locked();
+            let moved_fragments: usize = records
+                .iter()
+                .map(|(_, record)| record.fragments.len())
+                .sum();
+            release_backlog_locked(&mut runtime_guard, moved_fragments);
+            (runtime_guard.media.instance.take(), records)
+        };
+
+        self.adopt_staged_records_on_close(target_id, media.as_deref(), records);
+        /* 锁已释放：NetworkMedia 的 Drop 在这里排空 cache/adopted 队列。 */
+        drop(media);
+    }
+
+    fn adopt_staged_records_on_close(
+        &self,
+        target_id: u32,
+        media: Option<&dyn Media>,
+        records: Vec<(u64, StagedWriteRecord)>,
+    ) {
+        if records.is_empty() {
+            return;
+        }
+
+        let fragment_count: usize = records
+            .iter()
+            .map(|(_, record)| record.fragments.len())
+            .sum();
+        let writes: Vec<(u64, Vec<u8>)> = records
+            .iter()
+            .flat_map(|(_, record)| record.fragments.values())
+            .map(|fragment| (fragment.disk_offset_bytes, fragment.payload().to_vec()))
+            .collect();
+
+        let Some(media) = media else {
+            self.append_log(format!(
+                "[backend] close dropped staged writes, target={}, fragments={}, reason=media-not-available",
+                target_id, fragment_count
+            ));
+            return;
+        };
+
+        match media.adopt_pending(writes) {
+            Ok(accepted) => self.append_log(format!(
+                "[backend] close handed off staged writes, target={}, fragments={}, accepted={}",
+                target_id, fragment_count, accepted
+            )),
+            Err(error) => self.append_log(format!(
+                "[backend] close failed to hand off staged writes, target={}, fragments={}, reason={}",
+                target_id,
+                fragment_count,
+                error.as_code()
+            )),
+        }
     }
 
     pub(super) fn notify_managed_disk_data_changed_with<QueryDiskStateFn, NotifyDiskDataChangedFn>(

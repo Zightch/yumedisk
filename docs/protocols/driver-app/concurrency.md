@@ -109,9 +109,11 @@ cleanup/watchdog 关闭路径：
 
 预算用完：
     abandon 仍在途的请求，不再等待
-    关闭 miniport handle
+    丢弃 miniport handle 与文件对象引用，不关闭句柄、不解引用文件对象
     state = Closed/Locked
 ```
+
+预算用完时只丢引用，因为关闭消息或 detach 的 IRP 可能还挂着；关闭 miniport handle 或解引用文件对象会让删除等待 IRP 完成。只丢引用才能保证当前线程返回。
 
 关闭 owner 只由这次 CAS 选出，不依赖 `SessionLock` 串行。不能持有 `SessionLock` 等待 `PendingSlotZeroEvent`，否则 slot completion 和 cleanup 容易形成等待环。
 
