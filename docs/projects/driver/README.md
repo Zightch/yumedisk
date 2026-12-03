@@ -19,6 +19,9 @@
 5. 热路径 print 只用于短期定位，定位完成后删除，否则性能数据不可信。
 6. 锁内只做状态转移，copy、complete、free、wait、`IoCallDriver` 都放到锁外。
 7. 热路径不做 per-slot alloc/free IRP/work item，优先用 session-owned 对象池和长期 worker。
+8. 宿主指针的地址空间由传输路径决定：KMDF proxy 填内核 VA，直连端点是用户 VA；
+   SCSI 不对 batch 指针做 `ProbeFor*`，拷贝一律在 `__try` 内完成。契约见
+   [ACK 中的宿主指针](../../protocols/driver-app/io-lifecycle.md#ack-中的宿主指针)。
 
 ## 停机与拆盘边界
 

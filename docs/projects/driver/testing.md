@@ -15,3 +15,21 @@
 ## 回归方式
 
 回归使用 VM 手工用例，按 [Windows 驱动问题排查笔记](../../validation/Windows驱动问题排查笔记.md) §3.14 的排查路径与验收项执行。事故窗口见该节 `:660-700`，覆盖关闭卡死、0x139 列表损坏和关闭消息 IRP 生命周期；那里的复现步骤、诊断手段和验收数据就是本组件的回归依据。
+
+## 产品数据路径回归
+
+`Layer2SlotProbe` 直接对 miniport 提交用户态缓冲，验证不到 KMDF proxy 的地址替换。
+凡是改动 `READ_BATCH` / `WRITE_BATCH` 的 ack、slot 描述符或缓冲所有权，VM 回归必须
+同时覆盖产品路径，不能只跑直连端点：
+
+- 在 `vm_win11` 上通过 `AppKernel -> YumeDiskKMDF -> YumeDiskSCSI` 挂载网络盘，
+  `cache` 开、关各一次；
+- 确认 2 GiB NTFS 镜像出现分区和盘符，直接读 LBA 0 成功；
+- 写一个不小于 64 MiB 的文件并读回，SHA-256 一致；
+- 再跑一次 `Layer2SlotProbe` 作为直连端点对照。
+
+第二轮审计给 ack 指针加 `ProbeForRead` / `ProbeForWrite` 时，Layer2 的用户态地址
+能通过，但产品路径上 KMDF proxy 填入的是内核地址，所有 ack 以
+`STATUS_INVALID_USER_BUFFER` 失败，网络盘读不出分区。此后这类改动只通过一个端点
+不算验证完成。指针地址空间的契约见
+[ACK 中的宿主指针](../../protocols/driver-app/io-lifecycle.md#ack-中的宿主指针)。

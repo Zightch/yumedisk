@@ -133,6 +133,25 @@
 - 单个 range 失败不导致整条控制命令失败
 - 重复 ACK、越界 ACK、未投递 seq ACK 必须被显式识别，便于定位 App 侧错误或取消竞态
 
+### ACK 中的宿主指针
+
+`READ_BATCH_ACK` 的 `KernelVa`、`WRITE_BATCH` ack 的 `SourceVa` / `MediaVa` 不是固定
+的用户态地址，地址空间由传输路径决定：
+
+- **KMDF slot proxy 路径**：这些字段指向 METHOD_OUT_DIRECT 输出缓冲的系统映射，是
+  内核地址。应用在请求里填 0，proxy 在转发前用 `WdfRequestRetrieveOutputBuffer` 的
+  结果覆盖。
+- **直连控制端点**（如 `Layer2SlotProbe`）：同一字段是提交进程的用户态地址。
+
+因此 `YumeDiskSCSI` 不能对这些字段无条件调用 `ProbeForRead` / `ProbeForWrite`。
+`ProbeFor*` 只接受用户范围，会把 proxy 路径的内核地址判成
+`STATUS_INVALID_USER_BUFFER`，导致所有读 / 写 ack 被拒、网络盘无法枚举分区。SCSI
+侧只校验非零、长度上限和事件 / seq 范围；实际拷贝放在 `__try/__except` 中，失效
+地址按 `STATUS_INVALID_USER_BUFFER` 返回，不 bugcheck。
+
+需要用户范围校验时，由知道缓冲来源的端点（KMDF proxy 或直连端点）在替换地址之前
+完成，不能放到 ack 结算里。指针属于哪种地址空间由传输路径决定，不能靠指针值判断。
+
 ## 取消模型
 
 取消只在 `YumeDiskSCSI` 处理，不额外实现一套“系统取消一路追到 App，再由 App 回取消 ACK”的全链路复杂取消协议。
