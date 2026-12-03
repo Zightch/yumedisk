@@ -283,7 +283,7 @@ zstd 小块，wire 成本很低。压缩不能替代修 cache 的写放大，但
 ## 11. 复现入口
 
 - 磁盘抓包：`rust-cli debug capture start|stop|status`，格式见
-  [todo-network-cache-slow-link.md](../tmp/todo-network-cache-slow-link.md)。
+  [rust-cli 网络实现](../projects/rust-cli/network.md) 的 `.ydcap` 一节。
 - 离线分析：`tools/analyze_yumedisk_io.py`。
 - NTFS 结构归属：`tools/analyze_ntfs_writes.py`，需要和服务端镜像放在同一台机器：
 

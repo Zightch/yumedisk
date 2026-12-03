@@ -104,7 +104,7 @@ CPU（每轮均值，客户端 8 核 / 服务端 16 核）：
 「4 KiB 整块 + 块对齐 + 首尾相接」的顺序读，`length > block_size` 时直接返回块大小，
 所以跨块读恒为逐块。
 
-改造已落地（见 [todo-cache-read-span.md](../tmp/archive/2026-12-01-cache-read-span/todo-cache-read-span.md)）：缺失跨度
+改造已落地（`todo-cache-read-span.md`，已完成并删除）：缺失跨度
 按 4 KiB 对齐后一次交给 `AtIo`。线上请求数已经和直通一致（32768 + 24576 对
 2 × 31232），但 2 Mbps 链路上 `auth→volume` 只从 +225 ms 收到 +180 ms。
 
@@ -256,4 +256,4 @@ ts=1796121659.149 off=78336 len=512 comp=255 body=14
   两边 CPU 都没有竞争，抖动来自 2 Mbps 链路的排队。要再压抖动只能动链路或 I/O 并发，
   不是调度。
 - 压缩关的读写盘上 cache 比直通慢 +225 ms（+9%），根因是多块读被拆成每块一次
-  往返，改造见 [todo-cache-read-span.md](../tmp/archive/2026-12-01-cache-read-span/todo-cache-read-span.md)。
+  往返，改造见 `todo-cache-read-span.md`（已完成并删除）。

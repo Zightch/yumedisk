@@ -941,10 +941,10 @@ c12b448a refactor(cache): deduplicate the temp block indices and share the mater
 | `docs/validation/cache-flush-unification-regression-2026-12-01.md` | flush 统一回归、512 B 冷写、L3 交替 A/B |
 | `docs/validation/cache-read-span-and-link-model-2026-12-01.md` | 整段读、传播/传输分离、L3/L4 定义、预取梯子 |
 | `docs/validation/cache-compression-ratio-by-range-2026-12-01.md` | 按范围大小的压缩率 |
-| `docs/tmp/archive/2026-12-01-cache-page-cache/todo-cache-page-cache.md` | flush 8 点要求与实现记录 |
-| `docs/tmp/archive/2026-12-01-cache-read-span/todo-cache-read-span.md` | 整段读的规则与实现 |
-| `docs/tmp/todo-network-cache-slow-link.md` | 慢链路 TODO 的原始假设与首轮结果 |
-| `docs/tmp/archive/2026-11-30-transport-frame-u32/todo-transport-frame-u32.md` | 4 字节帧改造 |
+| `docs/tmp/archive/2026-12-01-cache-page-cache/todo-cache-page-cache.md` | flush 8 点要求与实现记录（已完成并删除） |
+| `docs/tmp/archive/2026-12-01-cache-read-span/todo-cache-read-span.md` | 整段读的规则与实现（已完成并删除） |
+| `docs/tmp/todo-network-cache-slow-link.md` | 慢链路 TODO 的原始假设与首轮结果（已删除） |
+| `docs/tmp/archive/2026-11-30-transport-frame-u32/todo-transport-frame-u32.md` | 4 字节帧改造（已完成并删除） |
 | `docs/projects/cache/` | cache 组件、flush、resident、orchestration、perf 等现行文档 |
 
 ### 12.3 测试数量变化

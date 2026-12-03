@@ -211,5 +211,6 @@ SCSI cleanup 是同步、不等待外部 I/O 的 sweep（`I7`）。如果 cleanu
   `queue/lifecycle/target/state.c`、`queue/lifecycle/target/pending.c`。
 - 引入提交：`83c9ab0a` 删除 abandon 并加入 debug fail-fast；本轮后续提交补测试钩子和
   文档。
-- 历史：`docs/tmp/2026-12-03-abnormal-close-redesign.md`（问题、A-E 方案）、
-  `docs/progress/2026-12-03/第四轮审计.md` 的 P1-3、`docs/tmp/todo-abandon-failfast.md`。
+- 历史：`docs/tmp/archive/2026-12-03-close-fail-fast/2026-12-03-abnormal-close-redesign.md`
+  （问题、A-E 方案）、`docs/progress/2026-12-03/第四轮审计.md` 的 P1-3、
+  `docs/tmp/archive/2026-12-03-close-fail-fast/todo-fail-fast后验证.md`。
