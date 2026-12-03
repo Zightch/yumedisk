@@ -99,8 +99,8 @@ SCSI 残留 mask：
 
 | 注册表值（`HKLM\SYSTEM\CurrentControlSet\Services\YumeDiskKMDF\Parameters`） | 作用 |
 | --- | --- |
-| `TestCloseTimeoutMs`（DWORD，0–60000） | 覆盖 cleanup 阶段的检测窗口；0 表示只轮询一次，用于验证 cleanup 超时路径 |
-| `TestDropSlotRelease`（DWORD，非 0） | 在文件对象创建时置位，关闭期间丢弃 owner release，用于验证 `I2` 残差检查 |
+| `TestCloseTimeoutMs`（DWORD，0–60000） | 覆盖 cleanup 阶段的检测窗口；0 表示只轮询一次。正常 cleanup 是同步 sweep，可能在内联完成，不保证超时；用于验证 cleanup 真的处于 pending 时的超时路径 |
+| `TestDropSlotRelease`（DWORD，非 0） | 在文件对象创建时置位，关闭期间丢弃 owner release，用于验证 `I2` 残差检查（已实测命中 `Residual/InFlightDrain`） |
 
 release 构建不编译读取逻辑，带这些值也不会改变行为。
 
@@ -198,7 +198,7 @@ SCSI cleanup 是同步、不等待外部 I/O 的 sweep（`I7`）。如果 cleanu
 | `I4` | Driver Verifier Deadlock Detection；关闭时并发 I/O 压测 |
 | `I5` | 并发 `CreateDisk` / `RemoveAllDisks` 压测；旧 sweep 不重置新实例 |
 | `I6` | 关闭期间发起新提交，确认返回失败而不是挂到新 target |
-| `I7` | `TestCloseTimeoutMs=0` 注入 cleanup 超时，debug 必现 bugcheck |
+| `I7` | 结构检查 cleanup 只做停用/完成/摘链/重置；`TestCloseTimeoutMs=0` 在 cleanup 处于 pending 时命中超时，同步 cleanup 不保证触发 |
 | `I8` | release 正常矩阵；一次可丢弃 VM 上的硬挂确认 |
 | `I9` | 注入 dump 的 `!analyze -v` + `CTRL_CLOSE_FAULT` 字段解析 |
 

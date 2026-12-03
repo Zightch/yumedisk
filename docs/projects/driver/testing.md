@@ -40,6 +40,9 @@
 - **SCSI sweep 残留**：`0xE2, 'YDCS', target, residualMask`，mask 定义见契约文档。
 - **release 硬挂确认**：只在可丢弃/有快照的 VM 上做一次，确认控制设备打不开、App
   退不掉、重启卡住、需要断电；不允许把它作为常规回归项。
+- bugcheck/重启后如果控制接口打不开（`0xC0000225`，但设备实例仍在），先重新用
+  `devtidy install --package-root ...` 安装驱动包，再判断；测试机的服务/控制集状态
+  不要当成驱动回归。
 - dump 解码：先看 `BUGCHECK_CODE`/`FAILURE_BUCKET_ID`，再按 `CTRL_CLOSE_FAULT` 的
   PDB 偏移读 `Reason`、`Stage`、`PendingSlotCount`、`InFlightRequestCount`、
   `ActiveCount`。
