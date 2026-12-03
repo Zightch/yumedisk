@@ -46,14 +46,14 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 | `23` | 保留空洞 | — | 原独立写 ACK 命令，已删除，不得重用 |
 | `25` | `CancelSlot` | App → KMDF → SCSI | 按 `TxId` 取消整批读写槽 |
 | `27` | `PostEventSlot` | App → KMDF | 投递盘级事件槽请求 |
-| `28` | `SubmitEventSlot` | App → KMDF → SCSI | 提交盘级事件槽描述符 |
+| `28` | `SubmitEventSlot` | KMDF → SCSI（内部） | 由 `PostEventSlot`（27）翻成的内部命令；App 不直接发送 |
 | `30` | `AttachControl` | KMDF → SCSI | 注册控制端点 |
 | `31` | `DetachControl` | KMDF → SCSI | 取回控制端点 |
 | `32` | `ReadBatch` | App → KMDF → SCSI | 上一批读 ack + 本批读槽 |
 | `33` | `WriteBatch` | App → KMDF → SCSI | 上一批写 ack + 本批写槽 |
 | `34` | `AdoptStagingAck` | App → KMDF → SCSI | staging 接管结果 |
 
-`Command = 0` 是 `YumeDiskCommandInvalid`，不是有效命令。`8`–`22`、`24`、`26`、`29` 未分配；其中 `20`（PostReadSlot）、`21`（PostWriteSlot）、`22`（ReadAck）、`24`（SubmitSlot）是已删除的旧单槽命令，不得重用。KMDF → SCSI 的槽命令（`ReadBatch` / `WriteBatch` / `PostEventSlot` / `SubmitEventSlot` / `CancelSlot` / `AdoptStagingAck`）在 `AttachControl` 成功后走控制端点 `SubmitRoutine`；短控制命令与 `AttachControl` / `DetachControl` 走 miniport IOCTL。
+`Command = 0` 是 `YumeDiskCommandInvalid`，不是有效命令。`8`–`22`、`24`、`26`、`29` 未分配；其中 `20`（PostReadSlot）、`21`（PostWriteSlot）、`22`（ReadAck）、`24`（SubmitSlot）是已删除的旧单槽命令，不得重用。KMDF → SCSI 的槽命令（`ReadBatch` / `WriteBatch` / `SubmitEventSlot` / `CancelSlot` / `AdoptStagingAck`）在 `AttachControl` 成功后走控制端点 `SubmitRoutine`；`PostEventSlot`（27）只到 KMDF，由 KMDF 应答并翻成内部的 `SubmitEventSlot`（28）。短控制命令与 `AttachControl` / `DetachControl` 走 miniport IOCTL。
 
 ### 短控制命令
 

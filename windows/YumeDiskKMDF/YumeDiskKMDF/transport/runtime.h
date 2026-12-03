@@ -62,25 +62,27 @@ ControlTransportRuntimeBeginClose(
 );
 
 /* 停止 runtime。TimeoutMs 是本次调用可用的剩余关闭预算：活动请求在预算内
-   归零时释放池、锁和 runtime 并返回 TRUE；预算用完则完成剩余活动 slot、
-   保留 runtime 内存并返回 FALSE。 */
+   归零时释放池、锁和 runtime 并返回 TRUE；预算用完则 abandon 剩余活动 slot
+   （已交给 miniport 的请求保持 pending），保留 runtime 内存并返回 FALSE。 */
 BOOLEAN
 ControlTransportRuntimeStop(
     _Inout_ PCTRL_FILE_CONTEXT Context,
     _In_ ULONG TimeoutMs
 );
 
-/* 关闭预算用完后使用：完成活动表里的 slot，runtime 指针置空但不释放
-   内存。miniport 可能还持有 owner 指针，这里只保证进程能继续退出。 */
+/* 关闭预算用完后使用：abandon 活动表里的 slot，runtime 指针置空但不释放
+   内存。已交给 miniport 的请求（CompletionState == 1）只清 token、不完成
+   WDFREQUEST，让输出缓冲随 IRP 一起有界泄漏；其余状态由提交路径收尾。 */
 VOID
 ControlTransportRuntimeAbandon(
     _Inout_ PCTRL_FILE_CONTEXT Context
 );
 
-/* 完成一个仍在活动表里的 slot：清 token、完成 WDFREQUEST、扣会话计数。
-   由 abandoned 路径调用，之后对象不再还回池。 */
+/* abandon 一个仍在活动表里的 slot。已经交给 miniport 的请求只清 token，
+   WDFREQUEST 保持 pending；提交路径尚未交出所有权的请求不在这里完成。
+   对象不还回池，之后也不再被这里引用。 */
 VOID
-ControlForceCompleteAsyncSlotRequest(
+ControlAbandonAsyncSlotRequest(
     _Inout_opt_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
 );
 

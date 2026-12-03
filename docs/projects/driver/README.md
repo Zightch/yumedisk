@@ -34,5 +34,5 @@ AppKernel 拆除磁盘时，如果 worker 超出 join 预算仍未退出，会�
 
 ## 排查与验证
 
-- 历史问题现象和实测结果见 [Windows 驱动问题排查笔记](../../validation/Windows驱动问题排查笔记.md)。
+- 历史问题现象和实测结果见 [Windows 驱动问题排查笔记](../../tmp/archive/2026-12-03-windows-driver-troubleshooting/Windows驱动问题排查笔记.md)。
 - 驱动构建、签名与打包步骤见各组件 README 和 [setup README](../../../windows/setup/README.md)。

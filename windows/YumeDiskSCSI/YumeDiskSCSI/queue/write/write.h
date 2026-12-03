@@ -21,9 +21,10 @@ typedef struct _YUME_WRITE_REQUEST {
     NTSTATUS FinalStatus;
     volatile LONG Completed;
     /* 还有多少条路径持有本请求的指针。分配时计 1（PendingWrites 的队列
-       所有权）；每条 DIRECT ACK 在决定锁外拷贝时再加 1，防止 reset/拆除
-       把这笔完成并释放后，ACK 线程还在用它的指针。每个拷贝各自归还自己
-       那一份，最后一次引用归零才 DiskFree。 */
+       所有权）；每条 DIRECT ACK 在决定锁外拷贝时加 1，每个已占写槽、payload
+       还没落地的排水片段也加 1，防止 reset/拆除把这笔完成并释放后，这些
+       路径还在用它的指针。每个持有者各自归还自己那一份，最后一次引用归零
+       才 DiskFree。 */
     volatile LONG ReferenceCount;
     /* 仍在 PendingWrites 链上。任何摘除路径在 WriteQueueLock 内用
        InterlockedExchange 清掉；直接 ACK 拷贝完成后据此判断该由谁完成
@@ -39,6 +40,14 @@ typedef struct _YUME_WRITE_REQUEST {
        只可能被最后一个拷贝减到 0。锁外判断（如 target 结算）用
        InterlockedCompareExchange 读取，保证拿到一个完整快照。 */
     volatile LONG DirectCopiesPending;
+    /* 已占写槽、payload 还没落地的排水片段数。排水在 WriteQueueLock 内先
+       DrainFragments++ 并多拿一份引用，再在锁外把 SRB 数据写进 WRITE_BATCH
+       槽；写完回同一把锁 DrainFragments--。片段在锁外读
+       Request->Srb->DataBuffer，而完成 SRB 会把它还给 StorPort，所以请求
+       只有在 DirectCopiesPending == 0 且 DrainFragments == 0 时才允许完成；
+       任一计数非零时，终止路径只归还队列所有权引用，由最后一个排水片段或
+       拷贝结束者完成。计数只在 WriteQueueLock 内增减。 */
+    volatile LONG DrainFragments;
     /* 本请求当前是否挂在 Disk->Media.DirectCopyRequests 上（只在
        DirectCopiesPending > 0 时）。由 WriteQueueLock 保护。 */
     BOOLEAN CopyTracked;

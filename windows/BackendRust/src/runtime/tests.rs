@@ -1,6 +1,9 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use super::BackendContext;
@@ -64,6 +67,66 @@ impl Media for AdoptTestMedia {
         if self.fail {
             return Err(BackendError::InvalidParameter);
         }
+        let count = writes.len();
+        self.adopted
+            .lock()
+            .expect("adopted poisoned")
+            .extend(writes);
+        Ok(count)
+    }
+}
+
+/// Media that records whether the cold-eject path discarded its pending cache.
+struct DiscardTestMedia {
+    size_bytes: u64,
+    discarded: Arc<AtomicBool>,
+}
+
+impl Media for DiscardTestMedia {
+    fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    fn read_locked(&self, _offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
+        buffer.fill(0);
+        Ok(())
+    }
+
+    fn write_locked(&self, _offset: u64, _data: &[u8]) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn discard_pending(&self) {
+        self.discarded.store(true, Ordering::Release);
+    }
+}
+
+/// Media whose `adopt_pending` blocks until the test releases it, so a second
+/// `close()` caller can be observed waiting for the owner.
+struct BlockingAdoptMedia {
+    size_bytes: u64,
+    started: Arc<Mutex<mpsc::Sender<()>>>,
+    release: Arc<Mutex<mpsc::Receiver<()>>>,
+    adopted: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+}
+
+impl Media for BlockingAdoptMedia {
+    fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    fn read_locked(&self, _offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
+        buffer.fill(0);
+        Ok(())
+    }
+
+    fn write_locked(&self, _offset: u64, _data: &[u8]) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> {
+        let _ = self.started.lock().expect("started poisoned").send(());
+        let _ = self.release.lock().expect("release poisoned").recv();
         let count = writes.len();
         self.adopted
             .lock()
@@ -395,6 +458,136 @@ fn adopt_past_deadline_does_not_start_writeback_and_restores_records() {
 }
 
 #[test]
+fn remove_managed_disk_with_media_adopts_staged_records() {
+    let context = BackendContext::new();
+    let _session = open_fake_session(&context);
+    let runtime = insert_test_runtime(&context, 7, 0);
+    let adopted = Arc::new(Mutex::new(Vec::new()));
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .media
+        .instance = Some(Arc::new(AdoptTestMedia {
+        size_bytes: 4096,
+        fail: false,
+        adopted: Arc::clone(&adopted),
+    }));
+    stage_test_write(&runtime, 5, 2, 0, 0, &[1, 2, 3, 4]);
+    stage_test_write(&runtime, 5, 2, 1, 2048, &[9, 9]);
+
+    let mut error = String::new();
+    let media = context
+        .remove_managed_disk_with_media(7, Some(&mut error))
+        .expect("removal should hand the media back");
+
+    /* 应用侧拔盘/删盘必须和 close 一样接管已 ack 未提交的记录，不能静默
+       丢掉。 */
+    assert!(error.is_empty());
+    assert_eq!(
+        adopted.lock().expect("adopted poisoned").as_slice(),
+        &[(0u64, vec![1u8, 2, 3, 4]), (2048u64, vec![9u8, 9])]
+    );
+    assert!(!context.disk_runtime_exists(7));
+    assert!(!runtime
+        .read()
+        .expect("disk runtime poisoned")
+        .staging
+        .overlaps_locked(0, 4096));
+    drop(media);
+}
+
+#[test]
+fn cold_eject_discards_staging_and_media_cache() {
+    let context = BackendContext::new();
+    let _session = open_fake_session(&context);
+    let runtime = insert_test_runtime(&context, 7, 0);
+    let discarded = Arc::new(AtomicBool::new(false));
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .media
+        .instance = Some(Arc::new(DiscardTestMedia {
+        size_bytes: 4096,
+        discarded: Arc::clone(&discarded),
+    }));
+    stage_test_write(&runtime, 5, 1, 0, 0, &[1, 2, 3, 4]);
+
+    let media = context
+        .cold_eject_managed_disk_with_media(7, None)
+        .expect("cold eject should hand the media back");
+
+    assert!(discarded.load(Ordering::Acquire));
+    assert!(!runtime
+        .read()
+        .expect("disk runtime poisoned")
+        .staging
+        .overlaps_locked(0, 4096));
+    assert!(context
+        .snapshot_log_lines()
+        .iter()
+        .any(|line| line.contains("cold eject discarded staged writes")));
+    drop(media);
+}
+
+#[test]
+fn concurrent_close_waits_for_owner_and_adopts_once() {
+    let context = Arc::new(BackendContext::new());
+    let runtime = insert_test_runtime(&context, 7, 0);
+    let adopted = Arc::new(Mutex::new(Vec::new()));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .media
+        .instance = Some(Arc::new(BlockingAdoptMedia {
+        size_bytes: 4096,
+        started: Arc::new(Mutex::new(started_tx)),
+        release: Arc::new(Mutex::new(release_rx)),
+        adopted: Arc::clone(&adopted),
+    }));
+    stage_test_write(&runtime, 5, 1, 0, 0, &[7, 8, 9, 10]);
+
+    let first = {
+        let context = Arc::clone(&context);
+        thread::spawn(move || context.close())
+    };
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first close should reach adopt");
+
+    /* 所有者卡在 adopt 里时，第二个 close 必须等它完成，不能跳过 join
+       直接推进拆除。 */
+    let (second_done_tx, second_done_rx) = mpsc::channel();
+    let second = {
+        let context = Arc::clone(&context);
+        thread::spawn(move || {
+            context.close();
+            let _ = second_done_tx.send(());
+        })
+    };
+    assert!(
+        second_done_rx
+            .recv_timeout(Duration::from_millis(150))
+            .is_err(),
+        "second close must wait for the first one"
+    );
+
+    release_tx.send(()).expect("release adopt");
+    first.join().expect("first close should not panic");
+    second.join().expect("second close should not panic");
+
+    assert_eq!(
+        adopted.lock().expect("adopted poisoned").as_slice(),
+        &[(0u64, vec![7u8, 8, 9, 10])]
+    );
+    assert!(!context
+        .snapshot_log_lines()
+        .iter()
+        .any(|line| line.contains("media-not-available")));
+}
+
+#[test]
 fn disk_event_log_uses_event_type_names() {
     assert_eq!(
         super::format::disk_event_type_to_text(appkernel::AkDiskEventType::TargetRemoved),
@@ -627,10 +820,13 @@ fn settle_stop_pending_reports_adopted_counts_and_attempt() {
         |target_id, timeout| {
             assert_eq!(target_id, 7);
             assert_eq!(timeout, Duration::from_millis(200));
-            Some(AdoptOutcome {
-                accepted: 3,
-                remaining: 1,
-            })
+            Some((
+                AdoptOutcome {
+                    accepted: 3,
+                    remaining: 1,
+                },
+                || {},
+            ))
         },
         |target_id, status, adopted, remaining, attempt| {
             reported = Some((target_id, status, adopted, remaining, attempt));
@@ -655,7 +851,7 @@ fn settle_stop_pending_failure_reports_nonzero_status_and_rejects() {
         8,
         11,
         Duration::from_millis(200),
-        |_target_id, _timeout| None,
+        |_target_id, _timeout| None::<(AdoptOutcome, fn())>,
         |target_id, status, adopted, remaining, attempt| {
             reported = Some((target_id, status, adopted, remaining, attempt));
             true
@@ -673,15 +869,59 @@ fn settle_stop_pending_ack_failure_is_ack_lost() {
         5,
         Duration::from_millis(200),
         |_target_id, _timeout| {
-            Some(AdoptOutcome {
-                accepted: 2,
-                remaining: 0,
-            })
+            Some((
+                AdoptOutcome {
+                    accepted: 2,
+                    remaining: 0,
+                },
+                || {},
+            ))
         },
         |_target_id, _status, _adopted, _remaining, _attempt| false,
     );
 
     assert_eq!(outcome, StopSettleOutcome::AckLost);
+}
+
+#[test]
+fn settle_stop_pending_acks_before_writeback() {
+    /* 刷盘（adopt_pending）可能超出驱动预算且不可取消，必须在 ack 之后
+       才执行。这里记录两个动作的先后，防止有人把刷盘挪回 ack 前面。 */
+    let acked = std::cell::Cell::new(false);
+    let writeback_after_ack = std::cell::Cell::new(false);
+
+    let outcome = super::settle_stop_pending_with(
+        11,
+        3,
+        Duration::from_millis(200),
+        |_target_id, _timeout| {
+            Some((
+                AdoptOutcome {
+                    accepted: 5,
+                    remaining: 5,
+                },
+                || writeback_after_ack.set(acked.get()),
+            ))
+        },
+        |_target_id, _status, _adopted, _remaining, _attempt| {
+            assert!(
+                !writeback_after_ack.get(),
+                "writeback must not run before ack"
+            );
+            acked.set(true);
+            true
+        },
+    );
+
+    assert!(acked.get());
+    assert!(writeback_after_ack.get());
+    assert_eq!(
+        outcome,
+        StopSettleOutcome::Adopted {
+            accepted: 5,
+            remaining: 5,
+        }
+    );
 }
 
 #[test]
@@ -695,10 +935,13 @@ fn settle_stop_pending_old_attempt_is_ack_lost() {
         CURRENT_ATTEMPT - 1,
         Duration::from_millis(200),
         |_target_id, _timeout| {
-            Some(AdoptOutcome {
-                accepted: 4,
-                remaining: 0,
-            })
+            Some((
+                AdoptOutcome {
+                    accepted: 4,
+                    remaining: 0,
+                },
+                || {},
+            ))
         },
         |_target_id, _status, _adopted, _remaining, attempt| {
             reported_attempt = Some(attempt);

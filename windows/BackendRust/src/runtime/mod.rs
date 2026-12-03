@@ -19,7 +19,8 @@ mod staging;
 pub use diagnostics::BackendDiagnosticHandle;
 pub use disks::AdoptOutcome;
 pub use disks::StopSettleOutcome;
-pub use disks::STOP_SETTLE_TIMEOUT;
+pub use disks::STOP_ACK_TIMEOUT;
+pub use disks::STOP_ADOPT_TIMEOUT;
 pub use disks::settle_stop_pending_with;
 
 use model::Inner;
@@ -71,6 +72,7 @@ impl BackendContext {
                 stop_event: Mutex::new(0),
                 stop: AtomicBool::new(false),
                 closing: AtomicBool::new(false),
+                close_gate: Default::default(),
                 disk_runtimes: Mutex::new(BTreeMap::new()),
                 disk_responses: Mutex::new(VecDeque::new()),
                 disk_events: Mutex::new(VecDeque::new()),

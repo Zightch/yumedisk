@@ -1,5 +1,7 @@
 #include "state.h"
 
+#include "pending.h"
+
 /* 调用者持有 target 的 InstanceLock。三个队列各自用自己的锁，锁顺序固定为
    InstanceLock -> EventSlot/ReadQueue/WriteQueue。CreateDisk 复用 target 时
    在 InstanceLock 内调用，事件投递和 pending 结算也在同一把锁下复查实例号，
@@ -93,9 +95,20 @@ DiskInitializeQueueState(
     }
 }
 
+/* 拆除时的队列清理。DiskCompleteAllPending 已经完成了 pending SRB 和事件
+   槽；这里负责它不碰的 posted 读/写批：在 InstanceLock 内摘链并重置状态，
+   锁外按给定状态完成 slot owner。写批还有 payload 在锁外写时只置
+   CancelRequested，由最后一个排水线程完成，不能在这里释放（否则排水会碰到
+   已释放的批）。
+
+   清理在 cleanup 路径上跑在 DISPATCH（HwStartIo 的 RemoveAllDisks），在
+   adapter 卸载路径上跑在 PASSIVE；两种情况下 completion 都在所有锁外调用，
+   IRQL 不高于 DISPATCH，符合 DiskCompleteSlot / DiskCompleteWriteBatch 的
+   要求。 */
 VOID
 DiskFreeQueuedState(
-    _In_ PVOID DeviceExtension
+    _In_ PVOID DeviceExtension,
+    _In_ NTSTATUS Status
 )
 {
     PDEVICE_CONTEXT extension;
@@ -104,8 +117,25 @@ DiskFreeQueuedState(
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     for (index = 0; index < extension->MaxTargets; ++index) {
+        LIST_ENTRY readBatches;
+        LIST_ENTRY writeBatches;
+
+        InitializeListHead(&readBatches);
+        InitializeListHead(&writeBatches);
+
         KeAcquireSpinLock(&extension->Disk[index].InstanceLock, &oldIrql);
+        DiskDetachPostedBatchesLocked(
+            &extension->Disk[index],
+            &readBatches,
+            &writeBatches);
         DiskResetQueueTargetStateLocked(&extension->Disk[index]);
         KeReleaseSpinLock(&extension->Disk[index].InstanceLock, oldIrql);
+
+        /* 完成会回调 KMDF，必须在 InstanceLock 和队列锁之外。 */
+        DiskCompleteDetachedPostedBatches(
+            DeviceExtension,
+            &readBatches,
+            &writeBatches,
+            Status);
     }
 }

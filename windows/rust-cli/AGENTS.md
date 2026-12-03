@@ -59,6 +59,6 @@
 - 优先复用 `BackendRust` 的公开面，不直接侵入其私有实现。
 - 网络盘通过 `network_core::client::NetworkRuntime` 的统一 endpoint/session 入口连接；CLI 不直接调用 auth/open/describe 编排重连。
 - 网络盘和 raw file 介质都使用 `host_media` crate：`NetworkMedia` 负责 cache、adopt 和诊断，本 crate 只提供 `MediaDiagnostics` 实现与装配。
-- 系统弹出事件统一调用 `backend_rust` 的 `settle_stop_pending(target, attempt, STOP_SETTLE_TIMEOUT)`；`poll.rs` 负责把 `StopSettleOutcome` 映射成 CLI 的释放/停用动作。
+- 系统弹出事件统一调用 `backend_rust` 的 `settle_stop_pending(target, attempt, STOP_ADOPT_TIMEOUT)`；`poll.rs` 负责把 `StopSettleOutcome` 映射成 CLI 的释放/停用动作。
 - target 与 `NetworkMedia` 绑定 logical session，不绑定某一代 `GatewayConnection`；断线期间保持 target，只有终态或主动删除才清理。
 - CLI 不枚举系统可见盘路径，不等待系统盘路径出现，不承担系统盘读写压测入口。

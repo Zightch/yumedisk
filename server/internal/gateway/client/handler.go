@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	clientauth "yumedisk/server/internal/gateway/client/auth"
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
@@ -17,6 +18,13 @@ import (
 	"yumedisk/server/internal/sessionio/frameclass"
 	"yumedisk/server/internal/sessionio/writer"
 )
+
+// controlRequestBudget mirrors the client's CONTROL_REQUEST_TIMEOUT
+// (windows/network-core/src/gateway_connection.rs:84). The client drops the
+// whole connection when a control request outlives this budget, so the
+// gateway must answer pause/resume/renegotiate inside it. The budget covers
+// both the local pause drain and the storer round trip; see handleSessionControl.
+const controlRequestBudget = 5 * time.Second
 
 type Handler struct {
 	authenticator *clientauth.Authenticator
@@ -146,13 +154,28 @@ func (h *Handler) runtimeFor(connectionID uint64) *sessionio.Runtime {
 // handleSessionControl proxies pause/resume/renegotiate upstream and applies
 // the same writer gate to the client-facing connection. PauseAck is only sent
 // after this connection's admitted data tasks have enqueued their responses.
+//
+// The client gives a control request one budget for the whole operation, so
+// the pause drain and the storer round trip share it: the deadline is created
+// before the drain and the drain may consume at most PauseDrainTimeout of it.
+// The remaining time (at most 5s minus the drain, so under 1s when the drain
+// runs to its own limit) bounds the storer round trip.
 func (h *Handler) handleSessionControl(state *connectionpkg.State, header proto.Header, body []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), controlRequestBudget)
+	defer cancel()
+
 	runtime := h.runtimeFor(state.ID)
 	if header.OpCode == proto.OpSessionPause && runtime != nil {
 		// Drain before the upstream marks the session paused; otherwise
 		// admitted data tasks that have not reached beginIO yet get 0x1204.
 		runtime.SetSessionPaused(header.SessionID, true)
-		if !runtime.WaitSessionIdle(header.SessionID, serversession.PauseDrainTimeout) {
+		drainBudget := serversession.PauseDrainTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining < drainBudget {
+				drainBudget = remaining
+			}
+		}
+		if !runtime.WaitSessionIdle(header.SessionID, drainBudget) {
 			runtime.SetSessionPaused(header.SessionID, false)
 			return proto.BuildErrorResponse(header, proto.StatusSessionActive), fmt.Errorf(
 				"%w: gateway connection %d session %d pause drain timeout",
@@ -160,7 +183,7 @@ func (h *Handler) handleSessionControl(state *connectionpkg.State, header proto.
 			)
 		}
 	}
-	response, err := h.sessionOpener.HandleSessionControl(state, header, body)
+	response, err := h.sessionOpener.HandleSessionControlContext(ctx, state, header, body)
 	if err != nil {
 		if header.OpCode == proto.OpSessionPause && runtime != nil {
 			runtime.SetSessionPaused(header.SessionID, false)

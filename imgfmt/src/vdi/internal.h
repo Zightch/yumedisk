@@ -112,6 +112,11 @@ img_status imgfmt_vdi_store_block_map(imgfmt_vdi_file_context* context);
 img_status imgfmt_vdi_sync(imgfmt_vdi_file_context* context);
 
 img_status imgfmt_vdi_rebuild_allocation_state(imgfmt_vdi_file_context* context);
+img_status imgfmt_vdi_block_map_data_end(
+    const imgfmt_vdi_file_context* context,
+    const uint32_t* block_map,
+    unsigned char* allocated_entries,
+    uint64_t* data_end);
 img_status imgfmt_vdi_calculate_layout(
     uint64_t disk_size_bytes,
     uint32_t block_size,

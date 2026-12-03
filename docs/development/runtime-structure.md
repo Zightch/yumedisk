@@ -69,11 +69,9 @@
 
 ### 7.1 代次唯一 owner
 
-- 物理连接代次由 `network_core::NetworkRuntime` 持有。endpoint acquire 不分配代次：新连接从 generation 1 起步；替换 runtime 时取旧 runtime 当前代 + 1，保证新连接不复用旧 runtime 可能仍在派发的代次。
-- runtime 内部的重连协调器是代次推进的唯一 owner；endpoint 只保存当前代并校验回调代次，迟到的旧代事件直接丢弃。
-- 同一 endpoint 的 acquire 只允许一个推进者；active acquire 使用 RAII 租约阻止 idle release。应用 shutdown 后，迟到连接、binding 和 notice 回调不得重建矩阵。
-- `SessionCloseNotice(RouteLost)` 只暂停命中的 logical session 并在当前在线 connection 上恢复；不得关闭或换代同 endpoint 的物理 connection。只有恢复期间确认 transport 断开，才升级为 endpoint 级重连。
-- binding 三份表示（创建快照 / 权威绑定 / 诊断投影）的职责见 [rust-cli 网络实现](../projects/rust-cli/network.md#connection-binding-三份表示)。
+每个带代次概念的运行时只允许一个推进者：代次由同一 owner 分配，其他组件只保存当前代并校验回调，迟到的旧代事件直接丢弃；替换实例时，新代不得复用旧实例可能仍在派发的代次。同一 endpoint 或同一逻辑对象上的 acquire 只允许一个推进者，active acquire 用 RAII 租约阻止 idle release；shutdown 后迟到的连接、binding 和 notice 回调不得重建矩阵。
+
+这条通用约定在各实现文档里落到具体对象；`network_core::NetworkRuntime` 的代次编号、替换规则和恢复边界见 [rust-cli 网络实现](../projects/rust-cli/network.md#运行时结构与批次推进)，binding 三份表示见 [同一文档](../projects/rust-cli/network.md#connection-binding-三份表示)。
 
 后续如果新增与这些不同的新结构形态，必须先更新本文档，再写实现。
 

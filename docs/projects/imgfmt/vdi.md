@@ -219,6 +219,7 @@ pre-header -> header -> block map -> data area
 ## 7. 已知限制
 
 - `blocks_allocated` 相关 safe repair 还存在统一打开检查缺口：打开路径先经过 `load_block_map -> rebuild_allocation_state`，`blocks_allocated` 与实际块表不一致时会在进入 safe repair 之前失败。当前表现为打开前检查失败，而不是 repair 成功。
+- 块表允许空洞：物理块号区间内没有被任何逻辑块引用的块是合法状态，`blocks_allocated` 只统计被引用的块数，因此 `max_entry + 1 > blocks_allocated` 本身不是坏图。数据区合法末尾按 `offset_data + (max_entry + 1) * total_block_span` 计算；宿主文件长度小于该值才按截断拒绝，打开路径也不会按 `blocks_allocated` 截断这种镜像。
 - 父盘链、快照链、多文件等非当前范围能力仍未接入。
 - 块表项越界、多个逻辑块指向同一物理块、宿主文件截断、关键布局字段不自洽等高风险坏图直接拒绝，不做猜修。
 

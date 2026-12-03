@@ -62,10 +62,10 @@ BASE = "/home/user/yume-cachetest/matrix"
 ## 4. 对之前文档的影响
 
 - `cache-l3-vs-preoptimization-2026-12-02.md` 和
-  `cache-optimization-summary-2026-12-02.md` 里的“优化前 vs 现在”识别表，用的是
+  `cache-public-vs-preoptimization-2026-12-02.md` 里的“优化前 vs 现在”识别表，用的是
   “旧客户端 + 当前 storer”对“新客户端 + 当前 storer”，两边同一服务端、每轮正常
   `/reset`，因此**那部分客户端对比是有效的**（C1 +10.7%、C2 +1.0%），与本轮结果一致；
-- 但两篇文档里“两份 storer 二进制差 27%”的说法**作废**，服务端源码和二进制行为
+- 但 `cache-l3-vs-preoptimization-2026-12-02.md` 里“两份 storer 二进制差 27%”的说法**作废**，服务端源码和二进制行为
   都没有差异；
 - 公网 P0 的识别对比同样受这条影响：只要两边都跑在同一个 storer 上并正常 `/reset`，
   数据可用；不需要再为公网单独建一套 `1e409b88` storer。

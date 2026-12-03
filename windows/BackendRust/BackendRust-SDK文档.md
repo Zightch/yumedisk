@@ -72,10 +72,13 @@
 - `YUMEDISK_MIN_TARGET_ID`
 - `YUMEDISK_MAX_USABLE_TARGET_ID`
 - `YUMEDISK_MAX_TARGETS`
-- `STOP_SETTLE_TIMEOUT`
+- `STOP_ACK_TIMEOUT`
+- `STOP_ADOPT_TIMEOUT`
 
-`STOP_SETTLE_TIMEOUT` 是 `3` 秒，和驱动的 `StopPending` 等待预算相同；所有宿主必须用它
-作为 `settle_stop_pending()` 的默认超时，不要各自写一个值。
+`STOP_ACK_TIMEOUT` 是 `3` 秒，对应驱动 `YUME_STOP_ACK_TIMEOUT_MS`；宿主不拿它做自己的
+等待上限。`STOP_ADOPT_TIMEOUT` 是 `2` 秒，是宿主侧接管 staging（把记录和介质取到调用方
+手里）的预算，必须严格小于前者，留给 100 ms 事件轮询和 ack 传输。所有宿主必须用它作为
+`settle_stop_pending()` 的超时，不要各自写一个值。
 
 `DEFAULT_READ_SPLIT_BYTES` 与 `DEFAULT_FRIENDLY_NAME` 在 `types` 模块内，不从 crate 根导出。
 
@@ -86,8 +89,9 @@
 - `validate_create_disk_inputs()`
 - `settle_stop_pending_with()`
 
-`settle_stop_pending_with()` 是 `settle_stop_pending()` 的可注入版本：它把 adopt 和 ack
-做成闭包参数，供宿主测试和异常路径复用；生产调用使用
+`settle_stop_pending_with()` 是 `settle_stop_pending()` 的可注入版本：它把 adopt（所有权
+转移，返回要回给驱动的结果和后续刷盘动作）与 ack 报错做成闭包参数，供宿主测试和异常路径
+复用；生产调用使用
 `BackendContext::settle_stop_pending()`。
 
 以下内容不视为宿主公开 API：
@@ -253,7 +257,7 @@ pub struct ManagedDiskSnapshot {
 | `set_session_config()` | `Result<(), BackendError>` | 仅在 `open()` 前有效 |
 | `session_config()` | `SessionConfig` | 取当前配置副本 |
 | `open()` | `bool` | 打开 session 并启动 response/notice 消费线程 |
-| `close()` | `()` | 关闭 session、消费线程、提交线程和所有盘 |
+| `close()` | `()` | 关闭 session、消费线程、提交线程和所有盘。由单一所有者线程调用；第二个调用者等待第一个完成后直接返回，不重复推进关闭 |
 | `query_session_state_text()` | `String` | 文本化 session 状态 |
 | `query_component_version_snapshot()` | `ComponentVersionSnapshot` | 查询 `AppKernel/KMDF/SCSI` 版本，已格式化为 `a.b.c.d` |
 | `append_log()` | `()` | 往宿主日志缓冲追加一行 |
@@ -269,8 +273,9 @@ pub struct ManagedDiskSnapshot {
 | `create_managed_disk()` | `bool` | 建盘 |
 | `try_create_managed_disk(disk_config, media, out_error_text)` | `Result<u32, Box<dyn Media>>` | 建盘，失败时返还 media |
 | `notify_managed_disk_data_changed()` | `bool` | 对单盘同步下发 `data_changed` 通知 |
-| `remove_managed_disk()` | `bool` | 删单盘 |
-| `remove_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 删单盘并返还 media |
+| `remove_managed_disk()` | `bool` | 删单盘；staging 里已 ack、未提交的记录交给 media 接管 |
+| `remove_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 删单盘并返还 media；同样先接管 staging |
+| `cold_eject_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 只给网络盘冷拔：丢弃 staging 记录与 media pending cache，不写回远端；调用方必须已经拿到用户的损坏确认 |
 | `settle_stop_pending(target_id, attempt, timeout)` | `StopSettleOutcome` | 系统弹出路径的唯一推荐入口：adopt + 带 attempt 回 ack |
 | `adopt_managed_disk_staging()` | `Option<AdoptOutcome>` | 低层步骤：只把 staging 记录移交给 media |
 | `report_managed_disk_staging_adopted(target_id, status, adopted_count, remaining_count, attempt)` | `bool` | 低层步骤：把接管结果回给正在等 ack 的驱动，`attempt` 来自事件 |
@@ -289,11 +294,15 @@ pub struct ManagedDiskSnapshot {
 
 系统弹出路径固定为：
 
-1. 调用 `settle_stop_pending(target_id, attempt, STOP_SETTLE_TIMEOUT)`。这是唯一的推荐
-   收尾入口，内部完成 adopt、ack 和 attempt 回显。
-2. 返回 `StopSettleOutcome::Adopted { accepted, remaining }`：`accepted` 是 media 接手的
-   片段数，`remaining` 是 media 独立缓冲里还没写完的条数。staging 计数同步扣减；宿主可
-   继续释放 target，网络盘按自己的策略进入同步。
+1. 调用 `settle_stop_pending(target_id, attempt, STOP_ADOPT_TIMEOUT)`。这是唯一的推荐
+   收尾入口，内部完成 staging 所有权转移、ack 和 attempt 回显；阻塞的 `adopt_pending`
+   刷盘在 ack 之后执行。
+2. 返回 `StopSettleOutcome::Adopted { accepted, remaining }`：两个字段都是**回 ack
+   时刻的采样**，不是写回结束后的结果。`accepted` 是这一刻已经交给 media 的片段数，
+   `remaining` 是这一刻还没写完的条数；ack 路径在 media 执行 `adopt_pending` 之前就
+   上报 `moved_fragments`，所以两者通常都等于接管到的片段数。post-ack 刷盘失败只记
+   日志、不能回退已经发出的成功 ack，因此这两个字段只用于诊断，不能当作写回成功的
+   确认。staging 计数同步扣减；宿主可继续释放 target，网络盘按自己的策略进入同步。
 3. 返回 `StopSettleOutcome::Rejected`：接管失败，记录原样放回 staging，target 保留，
    调用方不得删除 target。`settle_stop_pending` 会尝试用非零 status 回 ack；即使 ack
    没有送到，目标仍然是保留设备。

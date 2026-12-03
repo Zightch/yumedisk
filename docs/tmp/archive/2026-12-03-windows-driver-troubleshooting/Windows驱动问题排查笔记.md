@@ -1,17 +1,19 @@
-# Windows驱动问题排查笔记
+# Windows驱动问题排查笔记（历史归档）
 
-本文档记录当前 `YumeDiskKMDF`、`YumeDiskSCSI`、`AppKernel` 以及宿主链路在重建 App-owned media queue 过程中已经遇到过的典型问题、确认过的根因、修复方式和后续注意事项。
+> **历史状态（2026-12-03 归档）**：本文记录的是 `POST_READ_SLOT` 时代的模型，正文中的 `POST_READ_SLOT`、`READ_ACK`、`WRITE_ACK_BATCH` 等命令名和单线程 slot engine 描述不代表当前实现。当前实现以 [体系与分工](../../../protocols/driver-app/architecture.md) 和 [I/O 与生命周期](../../../protocols/driver-app/io-lifecycle.md) 为准；仍然有效的排查步骤已整理到 [驱动内核组件测试范围](../../../projects/driver/testing.md)。
+
+本文档记录 `YumeDiskKMDF`、`YumeDiskSCSI`、`AppKernel` 以及宿主链路在重建 App-owned media queue 过程中已经遇到过的典型问题、确认过的根因、修复方式和后续注意事项。内容截止 2026-11-20，只用于追溯当时的定位过程。
 
 目标不是复述协议设计，而是把踩坑过程收成一本可复用的排查笔记，方便后续重构、回归和多盘并发验证时快速对照。
 
 ## 1. 适用范围
 
-- 当前宿主链路：`windows/tauri-client/` + `windows/BackendRust/` + `windows/AppKernel/`
+- 归档时的宿主链路：`windows/tauri-client/` + `windows/BackendRust/` + `windows/AppKernel/`
 - KMDF 控制驱动：`windows/YumeDiskKMDF/YumeDiskKMDF`
 - Storport miniport：`windows/YumeDiskSCSI/YumeDiskSCSI`
-- 当前协议：`READ_BATCH`、`WRITE_BATCH`；独立 `WRITE_ACK_BATCH` 已删除，命令号 23 为空洞，写 ack 随 `WRITE_BATCH` 携带
+- 归档时的协议：`READ_BATCH`、`WRITE_BATCH`；独立 `WRITE_ACK_BATCH` 后来已删除，命令号 23 为空洞，写 ack 随 `WRITE_BATCH` 携带
 
-下文的日志片段保留了当时的命令名（例如 `POST_READ_SLOT`、`READ_ACK`），这些名称只用于对照现场，读路径当前使用 `READ_BATCH`。
+下文的日志片段保留了当时的命令名（例如 `POST_READ_SLOT`、`READ_ACK`），这些名称只用于对照现场，读路径使用 `READ_BATCH`。
 
 ## 2. 统一排查思路
 
@@ -161,7 +163,7 @@ active_read_slots=1
 
 第三类是本次最终确认的 `POST_READ_SLOT` 提交线程阻塞：
 
-- 新的 App per-disk slot engine 是单线程模型；同一个线程负责预投 read/write slot、等待 overlapped completion、执行 `READ_ACK` / `WRITE_ACK_BATCH`。
+- 新的 App per-disk slot engine 是单线程模型；同一个线程负责预投 read/write slot、等待 overlapped completion、执行 `READ_ACK` / `WRITE_ACK_BATCH`（`WRITE_ACK_BATCH` 已删除，见文首历史状态说明）。
 - 如果 `KMDF` 在处理 `POST_READ_SLOT` 的 WDF 请求线程里直接向 storage stack 调 `IoCallDriver`，这次调用在当前 miniport control 场景下可能无法及时返回到用户态。
 - 结果是用户态 `DeviceIoControl(POST_READ_SLOT)` 没有变成“已投递，等待 overlapped event”的状态，slot engine 卡在 `BeginAsyncIoControl` 内，根本进不了 `WaitForMultipleObjects`。
 - 这时 `SCSI` 日志可以看到 slot 已被完成，`KMDF` 也能打印 `finalStatus=00000000 completeInfo=32`，但 App 侧仍然是 `backend_read_slot_completions=0 / backend_read_ack_commands=0`，因为用户态线程还没机会消费 completion。
@@ -248,6 +250,8 @@ POST_READ_SLOT transient failure, error=1117
 - `CancelSlot` 不只取消“还在 posted 队列里的 slot”，还要能反查并结束“已经发出去的原始请求”。
 - `WRITE_ACK_BATCH` 成为唯一 ACK 入口，彻底移除 `POST_WRITE_SLOT` 输入里的 piggyback ACK。
 - `WRITE_ACK_BATCH` 支持逐项失败返回，stale/cancelled `eventId` 返回 `STATUS_NOT_FOUND`，而不是把整条命令打崩。
+
+以上两条是历史设计：`WRITE_ACK_BATCH` 和命令号 23 已删除，当前写 ack 随 `WRITE_BATCH` 携带。
 - reset / session close / remove 路径要 complete 全部 pending，而不是只 complete 一部分“看起来像 I/O 的对象”。
 - 保持 `drain while available`，不要退回“一次只处理一个，等下次再唤醒”的模式。
 
@@ -525,7 +529,7 @@ POST_READ_SLOT / POST_WRITE_SLOT
 - worker 批量 drain submit queue，不能一个 slot 一个 worker。
 - 高频 session 准入用原子 state + pending ref，不走 `WDFWAITLOCK`。
 - `READ_ACK` 保持小描述符 + `KernelVa`，不要把 1MB 数据塞进 `SRB_IO_CONTROL`。
-- `WRITE_ACK_BATCH` 保持独立 batch，必要时提高 batch 合并度，但不恢复 piggyback ACK。
+- （历史设计）`WRITE_ACK_BATCH` 保持独立 batch，必要时提高 batch 合并度，但不恢复 piggyback ACK；该命令已删除，当前写 ack 随 `WRITE_BATCH` 携带。
 
 注意事项：
 
@@ -563,7 +567,7 @@ POST_READ_SLOT / POST_WRITE_SLOT
 
 ### 3.12 `SCSI` 盘身份与系统弹出（2026-11-18 实测）
 
-盘身份、设备能力位、弹出顺序、`EjectPending` 与 `AdoptStagingAck` 约定统一见 [I/O 与生命周期](../protocols/driver-app/io-lifecycle.md)，本节只保留实测现象和验收结果。
+盘身份、设备能力位、弹出顺序、`EjectPending` 与 `AdoptStagingAck` 约定统一见 [I/O 与生命周期](../../../protocols/driver-app/io-lifecycle.md)，本节只保留实测现象和验收结果。
 
 验证结果：
 
@@ -617,7 +621,7 @@ POST_READ_SLOT / POST_WRITE_SLOT
 
 处理（仅限开发机 / 测试机）：
 
-- 用 [`windows/shared/Remove-WindowsDriverPolicy.ps1`](../../windows/shared/Remove-WindowsDriverPolicy.ps1)
+- 用 [`windows/shared/Remove-WindowsDriverPolicy.ps1`](../../../../windows/shared/Remove-WindowsDriverPolicy.ps1)
   按微软官方步骤移除策略：默认是演练，`-Verify` 只看状态，`-Apply` 才备份并删除，
   删除后必须重启。也可以双击同目录的 `一键解除驱动安装限制.bat`（自提权 + `1/2/3` 菜单）。
 - 脚本覆盖 Windows 与 EFI 两处存放位置，策略 ID 用微软固定值：`{784C4414-…}` 审计、
@@ -737,4 +741,4 @@ POST_READ_SLOT / POST_WRITE_SLOT
 
 ## 5. 长期实现规则
 
-`KMDF`、`SCSI` 和 `App` 的长期实现规则统一写在 [驱动实现规则](../projects/driver/README.md)，本文不重复定义。
+`KMDF`、`SCSI` 和 `App` 的长期实现规则统一写在 [驱动实现规则](../../../projects/driver/README.md)，本文不重复定义。

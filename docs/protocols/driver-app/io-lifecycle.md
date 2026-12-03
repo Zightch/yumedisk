@@ -73,6 +73,15 @@
 
 删盘按物理热拔出的激进策略处理，不等待文件系统完成卸载。
 
+写路径的收尾不一定是同步的：已经占好 `WRITE_BATCH` 槽、payload 正在锁外拷入
+App 缓冲的排水片段仍持有该写请求和批对象的引用。删除、弹出之后的
+`TargetRemoved`/移除，以及 abort，只把请求和批从队列摘走并写好最终状态，
+完成推迟到最后一个排水片段（`DiskFreeQueuedState` 和
+`DiskCompleteTargetPending` 都遵守这条规则）。`START STOP UNIT` 弹出本身不走
+这条摘队路径，它先按水位等待 ACK。因此 `RemoveDisk` 返回、甚至
+`TargetRemoved` 事件已经交付时，仍可能有少量 WRITE SRB 或写槽 owner 尚未完成；
+App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输出缓冲。
+
 ### 系统弹出与 staging 接管
 
 系统侧（资源管理器“弹出”、设备管理器、`IOCTL_STORAGE_EJECT_MEDIA`）把弹出翻译成 `START STOP UNIT(LoEj=1)`。驱动按下面顺序处理：
@@ -80,13 +89,23 @@
 1. 标记该 target 处于弹出等待（`EjectPending`），之后的新写一律返回 `SRB_STATUS_ERROR` + sense `ABORTED COMMAND`；不用 `NO_DEVICE` 或 `BUSY`，避免 classpnp 摘掉设备或重试。
 2. flush worker 按编号水位排空在途写：批量写看 `EventId`，直写看 `DirectSeq`，两者来自同一个计数器 `NextEventId`；只等编号不大于水位的写结算，水位之后到达的写属于下一次 flush，不阻塞本次弹出。排水位最多等 5 秒，超时按弹出失败完成 SRB，设备保留，不进入接管。
 3. 排空后通过盘级事件槽交付 `StopPending`，请求应用把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲；事件携带当前弹出 attempt。
-4. 应用在 3 秒内回 `AdoptStagingAck`，并在 `Reserved` 中回显该 attempt；应用侧接管等待上限 2 秒，留出 ack 的传输时间。
+4. 应用在 3 秒内回 `AdoptStagingAck`，并在 `Reserved` 中回显该 attempt；应用侧接管（把 staging 记录和介质取到自己手里）的等待上限是 2 秒，其余 1 秒留给 100 ms 事件轮询和 ack 传输。可能阻塞的写回在 ack 之后执行，不占这段预算。
 5. 驱动只接受当前 attempt 的 ack；旧 attempt 的迟到 ack 不改变弹出状态。
 6. `Status == 0` 时完成弹出 SRB，系统随后移除 unit；没有 ack、超时或 `Status != 0` 时按弹出失败完成 SRB，设备保留，应用状态不变。失败时驱动撤掉还没交付的 `StopPending`、清 `EjectPending`，下一次弹出可以重走。
 
 `NO_FLUSH=1`（CDB byte4 bit2）或 `IMMED=1`（byte1 bit0）时，驱动不进入排空和接管，直接成功完成 SRB；`EjectPending` 仍然置位，由系统随后的移除完成流程。
 
 应用侧的 `Syncing` / `Invalid` / `disk-cache-busy` 处理见 [tauri-client 网络实现](../../projects/tauri-client/network.md) 与 [rust-cli 网络实现](../../projects/rust-cli/network.md)。
+
+### 应用侧拔出与系统弹出：两个拆除入口
+
+拆除一块盘只有一套实现：在盘锁内 `take` 出介质和 staging 记录，接管与析构都在锁外。入口的区别只在 staging 里“已 ack、未提交”记录的去向：
+
+- **系统弹出 / `TargetRemoved`（接管）**：`START STOP UNIT(LoEj=1)` 走上一节的排空与 `StopPending` 流程，应用把记录交给介质的独立缓冲后回 `AdoptStagingAck`；`TargetRemoved` 没有驱动在等 ack，应用先接管再删盘。两条路径都不丢已 ack 写：接管成功后写回由介质负责，`RawFileMedia` 的接管会 `FlushViewOfFile` + `sync_all`。
+- **应用侧拔出 / 删除（默认接管）**：用户在宿主里卸载或删除本机盘时，走与关闭相同的拆除入口，先把 staging 记录交给介质再析构。本机盘不会因为宿主动作丢掉已 ack、未提交的写。
+- **网络盘冷拔（显式丢弃）**：用户拔出一块网络盘并在数据损坏确认框里确认后，宿主走显式的 cold-eject 入口。staging 里已 ack、未提交的记录和介质自己的 pending cache 一起丢弃，不再尝试写回远端；宿主记录被丢弃的片段数。这是唯一允许不接管 staging 的拆除路径，普通删盘、系统弹出和关闭都不使用它。
+
+`AdoptStagingAck` 的 `Status == 0` 只表示应用已经接管记录。接管路径先回 ack、再执行可能阻塞的 `adopt_pending` 写回；因此 ack 里的 `remaining` 是回 ack 那一刻还没写完的条数，不等于写回结束后的结果。
 
 ## 系统读盘流程
 
@@ -113,15 +132,20 @@
 7. `AppKernel` 在下一批 `WRITE_BATCH` 里携带 ack，确认一个或多个 `eventId + seq range`
 8. `YumeDiskSCSI` 用 bitmap 落账，全部 fragment 确认后完成原始 WRITE SRB
 
+排水片段在锁外把 SRB 数据拷进 App 的 WRITE_BATCH 输出缓冲，并为此持有一份
+请求引用。原始 WRITE SRB 只有在所有 fragment 都 ack、且没有任何排水片段或
+DIRECT ACK 拷贝仍在读它的缓冲之后才完成；因此正常路径下它可能在最后一次 ack
+处理完之后、由最后一个排水片段完成。
+
 ## flush 与落盘边界
 
-设备向系统声明 `WCE = 0`（`MODE SENSE(0x08)`），并拒绝 `MODE SELECT` 重新打开写缓存。`SYNCHRONIZE CACHE` / `SRB_FUNCTION_FLUSH` 只保证一件事：该 target 在入队水位之前接收的写全部结算——批量写等到应用 ack，直写等到 worker 把数据拷进介质视图并完成 SRB。持续写入不会把一次 flush 拖到超时，水位之后到达的写给下一次 flush。这里的“直写等 worker 拷贝完成”只描述 flush 水位；reset/abort 还要等已开始的 DIRECT ACK 锁外拷贝，见上面的取消模型。
+设备写缓存的声明方式与系统侧、应用侧的保证边界见 [architecture 的职责分层](./architecture.md#系统侧与应用侧的职责分层)。`SYNCHRONIZE CACHE` / `SRB_FUNCTION_FLUSH` 只保证一件事：该 target 在入队水位之前接收的写全部结算——批量写等到应用 ack，直写等到 worker 把数据拷进介质视图并完成 SRB。持续写入不会把一次 flush 拖到超时，水位之后到达的写给下一次 flush。这里的“直写等 worker 拷贝完成”只描述 flush 水位；reset/abort 还要等已开始的 DIRECT ACK 锁外拷贝，见上面的取消模型。
 
-文件盘的映射页写回不发生在 flush 里。`RawFileMedia` 在宿主接管 staging（`adopt_pending`）和 `Drop`（宿主退出或删盘）时执行 `FlushViewOfFile` + `File::sync_all`。`adopt_pending` 的写回失败会向上返回错误，宿主不会回成功的 `AdoptStagingAck`，驱动按弹出失败处理、设备保留。
+文件盘的映射页写回不发生在 flush 里。`RawFileMedia` 在宿主接管 staging（`adopt_pending`）和 `Drop`（宿主退出或删盘）时执行 `FlushViewOfFile` + `File::sync_all`。系统弹出路径先回 `AdoptStagingAck` 再执行 `adopt_pending`：写回失败只能记日志，不能把已经发出的成功 ack 改判为失败，因为记录的所有权已经转移给介质。非 ack 路径（`TargetRemoved`）同步执行接管，失败时记录原样放回 staging，随后删盘入口（`remove_managed_disk_with_media`）再接管；这条路径没有驱动在等 ack，不存在“保留设备”的语义。关闭与应用侧删盘路径在拆除前接管，失败时 runtime 即将删除，只能带上 target 和片段数记日志。
 
 按 [architecture 的职责分层](./architecture.md#系统侧与应用侧的职责分层)，写 ack 之后这些写在应用缓存、远端和物理介质上的最终结果由应用负责；驱动不追远端，也不检查应用是否真正落盘。
 
-安全删除在本项目里的定义是：系统侧把已经产生的写全部交给应用，应用对每一笔写完成 ack；之后这些写在应用缓存、远端和物理介质上的最终结果由应用决定。它不是“数据已经写到远端”的承诺，也不是跨层的持久化保证。系统的保证、应用的保证和远端存储的保证是三件事，不合并成一个跨层承诺。
+安全删除的定义与三层保证的边界见 [architecture 的职责分层](./architecture.md#系统侧与应用侧的职责分层)；本节只保留 flush 水位和落盘边界。
 
 ## ACK 语义
 
@@ -179,6 +203,9 @@ reset / abort 的等待边界比“摘队列”更宽：
 - `HwStartIo` 在 DISPATCH 不能阻塞，因此等待交给 PASSIVE 的 flush worker；整次 reset
   的所有 target 检查、每次唤醒和剩余轮询共享一个 5 秒 deadline。超时或有拷贝无法完成
   时按 reset 失败完成，不报成功。
+- 批量写槽的 payload 拷贝只写 App 的输出缓冲，不修改介质，reset/abort 不等待它。
+  已摘除的写请求和 `InFlight != 0` 的写批由最后一个排水片段按 reset 写好的
+  `FinalStatus` 完成；5 秒等待仍然只覆盖会修改介质的 DIRECT ACK 拷贝。
 
 abort/reset SRB 的入口判定比上述等待更早：除 `SRB_FUNCTION_RESET_BUS` 例外、始终按总线级处理外，其余 abort/reset 必须携带合法的 BTL8 target 地址；地址缺失或非法时按 `SRB_STATUS_INVALID_REQUEST` 完成，不取消任何 target 的排队写。“无地址”既不等于 target 0，也不等于总线 reset。
 
@@ -206,9 +233,14 @@ Running
   -> HeartbeatLost / FileCleanup / AppClose
 Closing
   -> RemoveAllDisks | SessionClose
-  -> DrainInFlightSlotAndPending (受关闭预算约束；超时 abandon)
-  -> CloseMiniportHandle
-ClosedLocked
+  -> DrainInFlightSlotAndPending (受关闭预算约束)
+       -> 预算内归零且 detach 成功:
+            CloseMiniportHandle
+            ClosedLocked
+       -> 预算用完或 detach 超时:
+            Abandon 剩余请求
+            丢弃 miniport handle 与文件对象引用（不关闭句柄、不解引用文件对象）
+            ClosedLocked
 ```
 
 进入 `ClosedLocked` 后，该 file object 的后续 IOCTL 直接失败，不允许用新的 heartbeat 或 slot 把 session 救活。
@@ -255,19 +287,25 @@ SystemWriteSrb
 - `FragmentFailure`
 - `InvalidAck`
 
-这些路径不能留下 pending SRB 或已经失效的 slot 引用。
+这些路径不能留下没有完成者的 pending SRB 或失效的 slot 引用：摘除时若还有排水
+片段或 DIRECT ACK 拷贝在使用请求，队列所有权引用转移给最后一个持有者，由它按
+摘除时写好的最终状态完成；写批在 `InFlight != 0` 时只置取消标记，由最后一个
+写完 payload 的排水片段完成。
 
 ## 热插拔与清理策略
 
 删除盘的动作顺序固定：
 
 1. 标记目标盘 `Present = FALSE`
-2. 从 per-target pending 表中摘除相关 READ/WRITE 请求
-3. 取消或完成相关 posted slots
-4. 失败完成相关 pending SRB
+2. 从 per-target pending 表中摘除相关 READ/WRITE 请求并写好最终状态
+3. 取消或完成 `InFlight == 0` 的 posted slot；`InFlight != 0` 的写批交给排水片段收摊
+4. 完成不再被排水片段或 DIRECT ACK 拷贝引用的 pending SRB，其余只转移所有权
 5. 通知 Storport 总线变化
 
-session close 时必须覆盖全部 target，并额外关闭 KMDF 持有的 miniport handle。
+session close 必须覆盖全部 target。KMDF 持有的 miniport handle 有两条出口：
+
+- 全部 target 的 in-flight slot 与 pending slot 在关闭预算内归零，detach 成功：关闭 miniport handle，并解除文件对象引用。
+- 预算用完或 detach 超时：abandon 剩余请求，只丢弃 miniport handle 与文件对象引用，不关闭句柄、不解引用文件对象。关闭或解引用会让仍在挂的 detach IRP 阻塞文件对象删除。
 
 ## 错误处理
 

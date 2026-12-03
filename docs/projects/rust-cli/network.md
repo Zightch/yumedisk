@@ -165,7 +165,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 - transport 由单个常驻 I/O owner 独占 socket 与 TLS 状态；业务连接阶段使用非阻塞 socket，由 `mio` readiness 同时推进读写，发送入队通过 `Waker` 唤醒 poll，不允许先清空发送队列再读 socket。
 - TLS 热路径使用显式 I/O pump：可读时依次推进 `read_tls`、TLS record 处理和明文 frame 解码，可写时依次推进明文写入与 `write_tls` 密文排空；不把 socket 等待隐藏在 TLS stream 包装内。
 - physical writer 每次只持有一个完整 frame，按 heartbeat、urgent、normal 选择下一帧；当前 frame 的明文与对应 TLS 密文未全部送入 socket 前不可切换。`close` 同时关闭队列、唤醒 poll 并 shutdown socket，使常驻 owner 确定退出。
-- `NetworkRuntime` 是 endpoint、connection generation、logical session 与 wire binding 矩阵的唯一 owner。同 endpoint 的 acquire 由一个推进者串行建立连接，不同 endpoint 可并行；active acquire 使用 RAII 租约阻止 idle release。代次规则见 [运行时结构约定](../../development/runtime-structure.md#71-代次唯一-owner)。
+- `NetworkRuntime` 是 endpoint、connection generation、logical session 与 wire binding 矩阵的唯一 owner。同 endpoint 的 acquire 由一个推进者串行建立连接，不同 endpoint 可并行；active acquire 使用 RAII 租约阻止 idle release。
 - `SessionCloseNotice(RouteLost)` 只暂停命中的 session，并在当前在线 connection 上重新执行 auth/open/renegotiate/resume/describe；不得关闭或换代同 endpoint 的物理 connection。恢复期间发生 transport 故障时才提升为一次 endpoint 重连。
 - session 恢复请求与 coordinator 条件变量使用同一 runtime 互斥锁发布；worker 退出标志在 session 注册使用的同一锁序中清除，避免丢唤醒和“已注册但无 worker”。关闭、terminal、旧 generation 或 metadata 不一致的结果只结束对应 logical session。
 - gateway 在 `AuthStart` 或 `AuthFinish` 返回 `ErrAuthFailed` 时统一映射为可重试的 `UnauthorizedDisk`，不能把 `AuthStart` 的同一状态遗留为通用协议错误。
@@ -188,8 +188,9 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 固定规则：
 
 - 禁止新增第四份副本；宿主、`host-media` 和 `cache` 不得再缓存一份连接或 wire session id。
-- 代次唯一推进者是 `GatewayRuntime` 内部的重连协调器；endpoint 不分配代次，只保存当前代并校验回调代次，迟到的旧代事件直接丢弃。
-- 替换 runtime 时，新代固定为旧 runtime 当前代 + 1，保证新连接不复用旧 runtime 可能仍在派发的代次。通用规则见[运行时结构约定 §7.1](../../development/runtime-structure.md#71-代次唯一-owner)。
+- 物理连接代次由 `NetworkRuntime` 持有；endpoint acquire 不分配代次，新连接从 generation 1 起步。
+- 代次唯一推进者是 `GatewayRuntime` 内部的重连协调器；endpoint 只保存当前代并校验回调代次，迟到的旧代事件直接丢弃。
+- 替换 runtime 时，新代固定为旧 runtime 当前代 + 1，保证新连接不复用旧 runtime 可能仍在派发的代次。
 
 ### 帧解码测试范围
 

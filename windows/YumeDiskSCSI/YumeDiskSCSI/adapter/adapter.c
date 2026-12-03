@@ -20,7 +20,7 @@ DiskFreeAdapterResources(
     DiskShutdownMediaWorker(extension);
     DiskShutdownFlushWorker(extension);
     DiskCompleteAllPending(DeviceExtension, STATUS_DEVICE_DOES_NOT_EXIST);
-    DiskFreeQueuedState(DeviceExtension);
+    DiskFreeQueuedState(DeviceExtension, STATUS_DEVICE_DOES_NOT_EXIST);
 
     /* 视图释放全部在 PASSIVE 收尾：先等工作项结束，再同步摘掉仍挂着的视图
        并排空待释放链。返回后该盘不会再有迟到的 unmap 碰到 extension。 */

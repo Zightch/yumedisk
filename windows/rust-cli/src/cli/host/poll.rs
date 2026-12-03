@@ -6,7 +6,7 @@ use backend_rust::ManagedDiskResponse;
 use backend_rust::ManagedSessionNotice;
 use backend_rust::ManagedSessionNoticeType;
 use backend_rust::StopSettleOutcome;
-use backend_rust::STOP_SETTLE_TIMEOUT;
+use backend_rust::STOP_ADOPT_TIMEOUT;
 
 use super::mount::close_session_for_cleanup;
 use super::types::AppResult;
@@ -33,11 +33,16 @@ where
     let outcome = backend_rust::settle_stop_pending_with(
         target_id,
         0,
-        STOP_SETTLE_TIMEOUT,
+        STOP_ADOPT_TIMEOUT,
         |target_id, timeout| {
-            adopt(target_id, timeout).map(|(accepted, remaining)| AdoptOutcome {
-                accepted,
-                remaining,
+            adopt(target_id, timeout).map(|(accepted, remaining)| {
+                (
+                    AdoptOutcome {
+                        accepted,
+                        remaining,
+                    },
+                    || {},
+                )
             })
         },
         |target_id, status, adopted, remaining, _attempt| {
@@ -148,7 +153,7 @@ impl CliHost {
     fn handle_stop_pending(&mut self, target_id: u32, attempt: u32) -> AppResult<()> {
         let outcome = self
             .context
-            .settle_stop_pending(target_id, attempt, STOP_SETTLE_TIMEOUT);
+            .settle_stop_pending(target_id, attempt, STOP_ADOPT_TIMEOUT);
         self.apply_stop_pending_outcome(target_id, outcome)
     }
 

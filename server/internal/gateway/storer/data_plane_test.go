@@ -165,6 +165,65 @@ func TestDataPlaneSendNoticePassesThroughOpaqueBody(t *testing.T) {
 	}
 }
 
+func TestDataPlaneSendsControlFramesOnUrgentQueue(t *testing.T) {
+	t.Parallel()
+
+	registry := NewRegistry()
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	conn := registry.AttachConnectionWithWriteTimeout(11, serverConn, 0)
+
+	respondErr := make(chan error, 1)
+	go func() {
+		buffer := make([]byte, frame.MaxPayloadSize)
+		for {
+			req, err := frame.ReadFrameInto(clientConn, buffer)
+			if err != nil {
+				return
+			}
+			header, err := proto.ParseHeader(req)
+			if err != nil {
+				respondErr <- fmt.Errorf("parse route request: %w", err)
+				return
+			}
+			conn.handleResponse(header, proto.BuildSuccessResponse(header, nil))
+		}
+	}()
+
+	// Every opcode the writer classifies as urgent control must leave the
+	// gateway on the urgent lane, not the normal business queue.
+	controlOps := []uint8{
+		proto.OpSessionDescribe,
+		proto.OpSessionPause,
+		proto.OpSessionResume,
+		proto.OpCompactRenegotiate,
+	}
+	for _, opCode := range controlOps {
+		before := conn.writer.Snapshot().UrgentWritesStarted
+		if _, _, err := registry.DataPlane().RoundTrip(11, 42, opCode, nil); err != nil {
+			t.Fatalf("control op %d round trip: %v", opCode, err)
+		}
+		if after := conn.writer.Snapshot().UrgentWritesStarted; after != before+1 {
+			t.Fatalf("control op %d did not use the urgent queue: urgent writes %d -> %d", opCode, before, after)
+		}
+	}
+
+	before := conn.writer.Snapshot().UrgentWritesStarted
+	if _, _, err := registry.DataPlane().RoundTrip(11, 42, proto.OpWriteAt, []byte{1, 2, 3, 4}); err != nil {
+		t.Fatalf("business round trip: %v", err)
+	}
+	if after := conn.writer.Snapshot().UrgentWritesStarted; after != before {
+		t.Fatalf("business frame used the urgent queue: urgent writes %d -> %d", before, after)
+	}
+
+	select {
+	case err := <-respondErr:
+		t.Fatal(err)
+	default:
+	}
+}
+
 func TestDataPlaneCloseNoticeDoesNotWaitForFullUrgentQueue(t *testing.T) {
 	t.Parallel()
 

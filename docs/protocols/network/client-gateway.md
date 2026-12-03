@@ -168,7 +168,7 @@
 | `0x1201` | session 不存在、已关闭或 route 已失效 |
 | `0x1203` | compact 版本集不匹配（任一侧缺版本 `0`） |
 | `0x1204` | session 处于 Paused，拒绝 `ReadAt` / `WriteAt` |
-| `0x1205` | session 处于 Active，拒绝 `CompactRenegotiate` |
+| `0x1205` | session 处于 Active 时拒绝 `CompactRenegotiate`；或 `SessionPause` 排空超时 |
 | `0x1301` | 读写越界 |
 | `0x1302` | 超过单次 raw 数据上限（见 [data-plane](data-plane.md)） |
 | `0x1303` | 只读盘写入 |
@@ -178,6 +178,7 @@
 
 - `protocols/network` 不为 `SessionOpen` 定义统一失败业务语义
 - 若某实现使用额外 session/open reject 状态码，它的业务含义由实现文档定义
+- `0x1205` 的两种含义都属于会话级错误：只拒绝当前 session 的这次请求，不关闭 connection，也不改变 session 状态。`CompactRenegotiate` 的拒绝要靠回到 Paused 后重发解决；`SessionPause` 排空超时可以直接重试
 
 ## 建会话前互斥规则
 
@@ -274,6 +275,14 @@
 - session 已经处于 Paused 时，重复发送仍然成功
 - 成功响应到达后，该 session 的 `ReadAt` / `WriteAt` 返回 `StatusSessionPaused (0x1204)`
 - Paused 期间已经准入的数据任务由接收端执行完成后再返回响应
+
+### 排空超时
+
+接收端先排空该 session 已经准入的数据任务；排空超出接收端的排空预算时返回 `StatusSessionActive (0x1205)`，不返回成功。
+
+- 这是会话级错误：只拒绝这次 `SessionPause`，connection 保持打开
+- session 状态不变；接收端回滚临时暂停标记，已经准入的数据任务继续执行并在同一 connection 上返回响应
+- client 可以重试 `SessionPause`；排空完成后重试会成功
 
 ## SessionResume
 

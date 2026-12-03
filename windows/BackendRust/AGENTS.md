@@ -29,7 +29,7 @@
   - `model.rs`：`Inner`、`DiskRuntime`、`CommitJob`、staging backlog 等运行时状态。
   - `lifecycle.rs`：session 配置、`open` / `close`、日志与版本查询。
   - `dispatch.rs`：响应/通知分发、信令线程与提交线程。
-  - `disks.rs`：盘 registry、创建/删除、快照，以及 `settle_stop_pending()` / `StopSettleOutcome` 和 `STOP_SETTLE_TIMEOUT`。
+  - `disks.rs`：盘 registry、创建/删除、快照，以及 `settle_stop_pending()` / `StopSettleOutcome` 和 `STOP_ADOPT_TIMEOUT`。
   - `staging.rs`：写回压、slot buffer 池、media 租约与提交。
   - `callbacks.rs`：AppKernel FFI 回调与 `AK_DISK_OPS`。
   - `format.rs`：状态文本与类型映射。

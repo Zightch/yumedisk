@@ -310,8 +310,15 @@ DiskHandleRemoveAllDisks(
         (VOID)DiskDeactivateTarget(Extension, index);
     }
 
-    DiskCompleteAllPending(DeviceExtension, STATUS_DEVICE_NOT_CONNECTED);
-    DiskFreeQueuedState(DeviceExtension);
+    /* 先完成 pending SRB 和事件槽，再由 DiskFreeQueuedState 摘除并完成
+       posted 读/写批。关闭会话时两者都用取消状态，KMDF 收到后按既有逻辑
+       完成对应的 WDFREQUEST。 */
+    DiskCompleteAllPending(
+        DeviceExtension,
+        closeSession ? STATUS_CANCELLED : STATUS_DEVICE_NOT_CONNECTED);
+    DiskFreeQueuedState(
+        DeviceExtension,
+        closeSession ? STATUS_CANCELLED : STATUS_DEVICE_NOT_CONNECTED);
 
     if (closeSession) {
         KeAcquireSpinLock(&Extension->SessionLock, &oldIrql);
@@ -323,24 +330,6 @@ DiskHandleRemoveAllDisks(
     DiskInitMessageStatus(Message, YumeDiskCommandRemoveAllDisks, STATUS_SUCCESS, 0);
     StorPortNotification(BusChangeDetected, DeviceExtension, 0);
     return STATUS_SUCCESS;
-}
-
-/* Slot commands arriving over the miniport IOCTL are owned by their SRB; the
-   direct control endpoint has none, so it hands the KMDF token and callback
-   here instead. Both ends then travel through the same queue handlers. */
-static
-VOID
-DiskInitSlotOwnerFromSrb(
-    _Out_ PYUME_SLOT_OWNER Owner,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ ULONG Command
-)
-{
-    Owner->Srb = Srb;
-    Owner->Token = 0ull;
-    Owner->CompletionContext = 0ull;
-    Owner->CompletionRoutine = 0ull;
-    Owner->Command = Command;
 }
 
 static
@@ -523,7 +512,6 @@ DiskHandleIoControlSrb(
     PYUMEDISK_MESSAGE message;
     NTSTATUS status;
     KIRQL oldIrql;
-    YUME_SLOT_OWNER slotOwner;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
 
@@ -591,15 +579,6 @@ DiskHandleIoControlSrb(
         break;
     case YumeDiskCommandRemoveAllDisks:
         status = DiskHandleRemoveAllDisks(DeviceExtension, extension, message);
-        break;
-    case YumeDiskCommandSubmitEventSlot:
-        Srb->SrbStatus = SRB_STATUS_PENDING;
-        DiskInitSlotOwnerFromSrb(&slotOwner, Srb, message->Header.Command);
-        status = DiskHandleSubmitEventSlotIoctl(DeviceExtension, &slotOwner, message);
-        if (status == STATUS_PENDING) {
-            return TRUE;
-        }
-        DiskInitMessageStatus(message, message->Header.Command, status, 0);
         break;
     case YumeDiskCommandAttachControl:
         status = DiskHandleAttachControl(extension, message);

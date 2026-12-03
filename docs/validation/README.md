@@ -4,7 +4,6 @@
 
 ## 索引
 
-- [Windows 驱动问题排查笔记](Windows驱动问题排查笔记.md)
 - [YDDR 诊断日志分析](YDDR诊断日志分析.md)
 - [网络盘性能测量约定](../development/performance-metrics.md)（原 `docs/validation/performance-metrics.md` 已迁移，旧路径仅保留重定向）
 - [网络盘性能对比（2026-11-15）](network-disk-performance-2026-11-15.md)
@@ -21,7 +20,6 @@
 - [Cache 配套对比：1e409b88 vs 当前（2026-12-02）](cache-ab-matched-pairs-2026-12-02.md)
 - [本地 L3：最新 cache 与优化前对比（2026-12-02）](cache-l3-vs-preoptimization-2026-12-02.md)
 - [公网链路：最新 cache 与优化前对比（2026-12-02）](cache-public-vs-preoptimization-2026-12-02.md)
-- [Cache 优化历程与性能对比（2026-12-02）](cache-optimization-summary-2026-12-02.md)
 - [VDI 验证记录](imgfmt-vdi-verification.md)
 - [mkfs 验证记录](mkfs-verification.md)
 - [进度归档](../progress/README.md)

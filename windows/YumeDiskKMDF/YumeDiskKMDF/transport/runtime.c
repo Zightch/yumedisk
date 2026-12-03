@@ -386,11 +386,12 @@ ControlTransportRuntimeDrainActive(
     return TRUE;
 }
 
-/* 关闭预算用完后，把活动表里的 slot 交给 force 收尾。对象不还回池，runtime
-   内存也不释放：miniport 可能仍持有 owner 指针，迟到回调只能在状态 3 上失败。 */
+/* 关闭预算用完后，把活动表里的 slot 交给 abandon 收尾。已经交给 miniport 的
+   请求只清 token、保持 pending，让输出缓冲随 IRP 继续有效；对象不还回池，
+   runtime 内存也不释放：miniport 可能仍持有 owner 指针。 */
 static
 VOID
-ControlTransportRuntimeForceCompleteActive(
+ControlTransportRuntimeAbandonActive(
     _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime
 )
 {
@@ -420,7 +421,7 @@ ControlTransportRuntimeForceCompleteActive(
 
         entry = RemoveHeadList(&local);
         slotRequest = CONTAINING_RECORD(entry, CTRL_ASYNC_SLOT_REQUEST, PoolLink);
-        ControlForceCompleteAsyncSlotRequest(slotRequest);
+        ControlAbandonAsyncSlotRequest(slotRequest);
     }
 }
 
@@ -531,15 +532,16 @@ ControlTransportRuntimeStop(
 
     InterlockedExchange(&runtime->State, CtrlTransportRuntimeClosing);
     if (!ControlTransportRuntimeDrainActive(runtime, TimeoutMs)) {
-        /* 剩余预算不足以等完活动请求：完成它们并保留 runtime 内存，由文件
-           对象结束或驱动卸载回收。 */
+        /* 剩余预算不足以等完活动请求：abandon 它们并保留 runtime 内存。已经
+           交给 miniport 的请求连同 IRP 一起保留，见 ControlAbandonAsyncSlotRequest。
+           这些对象由系统重启回收，不随 file object 结束。 */
         DbgPrintEx(
             DPFLTR_IHVDRIVER_ID,
             DPFLTR_ERROR_LEVEL,
             "YumeDiskKMDF: runtime stop timed out, active=%ld\n",
             InterlockedCompareExchange(&runtime->ActiveCount, 0, 0));
         InterlockedExchange(&runtime->State, CtrlTransportRuntimeStopped);
-        ControlTransportRuntimeForceCompleteActive(runtime);
+        ControlTransportRuntimeAbandonActive(runtime);
         return FALSE;
     }
 
@@ -551,9 +553,10 @@ ControlTransportRuntimeStop(
     return TRUE;
 }
 
-/* 关闭预算用完后使用：完成活动表里的 slot，然后把 runtime 指针置空。
+/* 关闭预算用完后使用：abandon 活动表里的 slot，然后把 runtime 指针置空。
    不释放池、锁和 runtime 本身：miniport 可能仍持有 owner 指针，这些内存
-   由文件对象结束或驱动卸载回收。 */
+   由系统重启回收。已交给 miniport 的请求保持 pending，输出缓冲随 IRP
+   一起有界泄漏。 */
 VOID
 ControlTransportRuntimeAbandon(
     _Inout_ PCTRL_FILE_CONTEXT Context
@@ -573,7 +576,7 @@ ControlTransportRuntimeAbandon(
     }
 
     InterlockedExchange(&runtime->State, CtrlTransportRuntimeStopped);
-    ControlTransportRuntimeForceCompleteActive(runtime);
+    ControlTransportRuntimeAbandonActive(runtime);
 }
 
 NTSTATUS

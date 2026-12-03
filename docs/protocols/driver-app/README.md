@@ -36,7 +36,7 @@
 - 系统弹出先排空在途写，再由应用接管 staging 并回 `AdoptStagingAck`
 - 系统侧取消只在 `YumeDiskSCSI` 处理
 - late `READ_BATCH` ack / `WRITE_BATCH` ack 由 `YumeDiskSCSI` 按 stale、cancelled、not found 处理
-- session close 由单个 CAS owner 在锁外发送 `RemoveAllDisks | SessionClose`，同时等待 in-flight slot 与 pending slot 归零；关闭预算用完时 abandon 剩余请求，再关闭 miniport handle
+- session close 由单个 CAS owner 在锁外发送 `RemoveAllDisks | SessionClose`，同时等待 in-flight slot 与 pending slot 归零；预算内归零且 detach 成功才关闭 miniport handle，预算用完或 detach 超时则 abandon 剩余请求，只丢弃 miniport handle 与文件对象引用，不关闭句柄、不解引用文件对象
 - `YumeDiskKMDF` 只持有 session、watchdog、miniport transport
 - `YumeDiskSCSI` 只持有 per-target request、slot 和 SRB completion
 - 介质状态只由用户态宿主持有

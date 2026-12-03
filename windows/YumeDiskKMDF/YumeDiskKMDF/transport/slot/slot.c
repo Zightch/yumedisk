@@ -225,21 +225,34 @@ ControlSubmitSlotMessage(
     return STATUS_SUCCESS;
 }
 
-/* 关闭预算用完后，由 abandoned 路径调用：清 token，再与正常完成竞争同一个
-   CAS。赢了才完成 WDFREQUEST、扣会话计数；输了说明另一个 owner 已经完成，
-   这里不能再碰请求或计数。abandon 不回池，避免 miniport 的迟到回调碰到复用
-   后的对象。 */
+/* 关闭预算用完后，由 abandon 路径调用。目标不是尽快完成请求，而是让 miniport
+   手里的输出缓冲继续有效：METHOD_OUT_DIRECT 的输出缓冲由 I/O manager 在 IRP
+   完成时释放，所以一旦完成，miniport 后续的写就落在已释放的映射上。
+   按 CompletionState 区分：
+   - 1：submit() 已返回 STATUS_PENDING，token 在 miniport 手里。只清 token，
+        WDFREQUEST 连同 IRP 一起保留，不完成、不回池。buffer 与系统映射随 IRP
+        一直有效；miniport 的迟到回调因为 token 已清而变成空操作。
+   - 0 / 2：提交路径仍拥有对象（submit() 还没返回，或回调把结果留给了提交
+        路径）。这里不碰，由提交路径自己收尾；只有它知道 miniport 是否保留了
+        token。
+   - 3：另一个 owner 已经完成，不能再动。
+   保留的请求不归还对象池，runtime 内存也不释放：miniport 可能仍持有 owner
+   指针和 KernelVa。 */
 VOID
-ControlForceCompleteAsyncSlotRequest(
+ControlAbandonAsyncSlotRequest(
     _Inout_opt_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
 )
 {
+    LONG state;
+
     if (SlotRequest == NULL) {
         return;
     }
 
-    (VOID)InterlockedExchange64(&SlotRequest->ActiveToken, 0);
-    (VOID)ControlSettleAsyncSlotRequest(SlotRequest, STATUS_CANCELLED, FALSE);
+    state = InterlockedCompareExchange(&SlotRequest->CompletionState, 0, 0);
+    if (state == 1) {
+        (VOID)InterlockedExchange64(&SlotRequest->ActiveToken, 0);
+    }
 }
 
 static

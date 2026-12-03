@@ -219,7 +219,7 @@ flowchart LR
 | mounted | `已挂载` | 成功色文本，卡片启用主题渐变 |
 | unmounted | `未挂载` | 普通弱化标签 |
 | syncing | `同步中` | 进行色标签 |
-| invalid | `无效` | 警示色标签，hover 时展示无效原因 |
+| invalid | `无效` | 警示色标签，hover 时补充展示无效原因（落点见 [解释文字](./ui-guidelines.md#163-落点)） |
 
 `运行中`、`选中` 等额外状态当前不进入主页展示。
 

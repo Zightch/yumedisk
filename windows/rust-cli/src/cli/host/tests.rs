@@ -520,7 +520,7 @@ fn stop_pending_adopts_staging_and_reports_success() {
             remaining: 2,
         }
     );
-    assert_eq!(adopt_call, Some((7, Duration::from_secs(3))));
+    assert_eq!(adopt_call, Some((7, Duration::from_secs(2))));
     assert_eq!(report_call, Some((7, 0, 4, 2)));
 }
 

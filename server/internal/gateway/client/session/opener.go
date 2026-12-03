@@ -151,9 +151,10 @@ func (o *Opener) OwnsSession(sessionID uint64, clientConnectionID uint64) bool {
 	return ok
 }
 
-// HandleSessionControl proxies pause, resume and compact renegotiation to the
-// storer that owns the session state.
-func (o *Opener) HandleSessionControl(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
+// HandleSessionControlContext proxies pause, resume and compact renegotiation
+// to the storer that owns the session state. The caller owns the deadline:
+// these control frames share the client's control request budget.
+func (o *Opener) HandleSessionControlContext(ctx context.Context, state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
 	if header.SessionID == 0 {
 		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
 	}
@@ -161,7 +162,7 @@ func (o *Opener) HandleSessionControl(state ConnectionState, header proto.Header
 	if !ok {
 		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
 	}
-	return o.handleProxyRoundTrip(header, body, record), nil
+	return o.handleProxyRoundTripContext(ctx, header, body, record, 0)
 }
 
 // SetSessionVersion records the compact version the upstream selected for a

@@ -4,11 +4,7 @@
 
 `flush` 位于 `cache/src/flush/`，是 cache 唯一的脏数据层和唯一的远端写出口。
 
-它替换了旧 `temp` 与 `pre_write`：
-
-- 旧 `temp` 提供范围存储、范围排队、远端写出口、ack/失败重试；
-- 旧 `pre_write` 提供冷写暂存、TTL 合并、局部写合并；
-- 现在 `flush` 同时承担两者，保证**读写一致性**和**数据权威来源唯一**。
+`flush` 同时承担范围存储、范围排队、远端写出口、ack/失败重试，以及冷写暂存、TTL 合并和局部写合并，保证**读写一致性**和**数据权威来源唯一**。
 
 一个字节在任一时刻只属于 resident dirty、flush pending、flush inflight 或远端
 之一，不存在第二份 staging buffer 或第二套写队列。
@@ -165,8 +161,9 @@ pending，等待合并窗口只会减少后续远端写次数；真要立刻下�
 ## 逻辑链
 
 - 远端写只有一个出口：flush send worker。
-- 重叠范围同一时刻只有一个在发送：与 inflight 重叠的提交在前台等待解除，
-  scheduler 每批只把一个范围移入 inflight。
+- 单批 inflight 内的范围互不重叠：与 inflight 重叠的提交在前台等待解除。
+  scheduler 每次 `take_batch` 按 `due_at` 最老优先选多个范围移入 inflight，累计到
+  `batch_max_bytes` 软上限；单个范围超过上限时整段发出，不拆分。
 - pending 合并保证后写覆盖先写，TTL 只取最早，后写不延长；无覆盖追加只移引用，
   裁剪片段做紧凑复制，避免小碎片保住整块旧缓冲。
 - 失败范围按 `retry_at` 有界指数退避，force 也不能提前重派。

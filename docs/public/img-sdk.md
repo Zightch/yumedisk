@@ -125,6 +125,17 @@ struct img_io {
 （或 `_commit`）与 POSIX 上的 `fsync`，并在失败时返回 `IMG_STATUS_IO_ERROR`。VDI 的压缩 /
 丢弃事务依赖这一点：journal 没真正落盘时不能开始就地搬块。
 
+journal 的 start marker 与 apply marker 是 512 字节的标记块，由 `img_io_write_at` 一次写入。
+本 SDK 不要求任意长度的 `write_at` 原子，但宿主必须让恢复路径能区分半写。该次写崩溃后，
+介质上允许留下的状态只有两种：完整的 512 字节标记；或从块首开始、内容等于合法 magic 的
+非零前缀、其余字节为零（标记槽首次使用时必须是零，这正是前缀之后全零的来源）。
+`imgfmt` 的判定与此一一对应：槽内容为合法 magic 的非零前缀且其后全部为零，或 magic 完整
+但 version / size / CRC 不符，都判为未提交的半写标记。恢复时，start marker 半写按未提交
+扩容处理，截回由块表算出的数据区末尾并打开成功；apply marker 半写按未应用处理，不重放，
+校验后截回 `journal_start`。不属于任何合法 magic 前缀的非零垃圾不会被当作半写标记，而是
+返回 `LAYOUT_ERROR`，且文件尺寸与内容保持不变。宿主如果无法保证这种前缀语义，必须改变
+写入顺序，使崩溃后要么 magic 缺失、要么标记完整，不能依赖一次 512 字节写原子。
+
 ## 4. 格式枚举
 
 ```c

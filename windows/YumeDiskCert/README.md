@@ -47,4 +47,4 @@ Code 39、内核状态 `0xC000026C`、代码完整性事件 3077，而安装阶�
 - 发行不能依赖这个脚本：对外分发仍要走 Partner Center 的 attestation 或 WHQL 签名，
   否则用户机器跨过策略评估期后同样被拦截；Windows 功能更新也可能重新下发策略。
 - 完整现象、事件字段、策略 ID 和回滚步骤见
-  [Windows驱动问题排查笔记 §3.13](../../docs/validation/Windows驱动问题排查笔记.md)。
+  [驱动内核组件测试范围 §驱动加载被 Code 39 拦截](../../docs/projects/driver/testing.md#驱动加载被-code-39-拦截)。

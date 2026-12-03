@@ -15,7 +15,22 @@ use super::format::{
     append_log_inner, format_status_hex, format_version_be, lifecycle_to_text,
     make_component_version_snapshot,
 };
-use super::model::CommitJob;
+use super::model::{ClosePhase, CommitJob};
+
+/// 关闭所有者守卫：无论 `close_inner` 正常返回还是 panic，都把关闭状态推进
+/// 到 `Closed` 并唤醒等待者，避免第二个调用者永远停在 `Closing`。
+struct CloseOwnerGuard<'a> {
+    context: &'a BackendContext,
+}
+
+impl Drop for CloseOwnerGuard<'_> {
+    fn drop(&mut self) {
+        let gate = &self.context.inner.close_gate;
+        let mut phase = gate.phase.lock().expect("close gate poisoned");
+        *phase = ClosePhase::Closed;
+        gate.finished.notify_all();
+    }
+}
 
 impl BackendContext {
     pub fn set_session_config(
@@ -52,6 +67,14 @@ impl BackendContext {
 
         self.inner.stop.store(false, Ordering::Relaxed);
         self.inner.closing.store(false, Ordering::SeqCst);
+        /* 关闭完成后允许重新 open：把关闭状态机放回 Idle，下一次 close
+           重新选一个所有者。 */
+        *self
+            .inner
+            .close_gate
+            .phase
+            .lock()
+            .expect("close gate poisoned") = ClosePhase::Idle;
         *self.inner.open_status.lock().expect("open_status poisoned") =
             appkernel::AK_STATUS_SUCCESS;
         *self
@@ -207,7 +230,31 @@ impl BackendContext {
         true
     }
 
+    /// 关闭的唯一入口。第一个调用者成为所有者并推进整条关闭流程；之后
+    /// 的调用者在 `CloseGate` 上等待所有者完成，不会重复 join 或提前删盘。
     pub fn close(&self) {
+        let gate = &self.inner.close_gate;
+        {
+            let mut phase = gate.phase.lock().expect("close gate poisoned");
+            loop {
+                match *phase {
+                    ClosePhase::Idle => {
+                        *phase = ClosePhase::Closing;
+                        break;
+                    }
+                    ClosePhase::Closing => {
+                        phase = gate.finished.wait(phase).expect("close gate poisoned");
+                    }
+                    ClosePhase::Closed => return,
+                }
+            }
+        }
+
+        let _owner = CloseOwnerGuard { context: self };
+        self.close_inner();
+    }
+
+    fn close_inner(&self) {
         /* 关闭顺序：先关闸、再排空、最后拆介质。
            1. `closing` 置位后，`stage_write` / `write_target` 不再接受新写，
               已 ack 的写不会再增加；

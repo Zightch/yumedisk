@@ -144,8 +144,8 @@ endpoint offline
 gate 等待，不取消、不伪造成功、不由 Tauri 重建 target。协议拒绝、认证失败、metadata 不匹配和 session
 终止进入逻辑 session 终态，由事件 reconcile 唯一清理对应盘。
 
-物理重连的代次由 `NetworkRuntime` 内部协调器推进：新 endpoint 从 generation 1 起步，替换 runtime 时取旧
-runtime 当前代 + 1；endpoint acquire 不分配代次，只保存当前代并校验回调代次，迟到的旧代事件直接丢弃。
+物理重连的代次由 `NetworkRuntime` 的内部协调器推进；新连接起步、runtime 替换和回调校验的规则只在
+[rust-cli 网络实现的 connection binding 三份表示](../rust-cli/network.md#connection-binding-三份表示) 维护，这里不重复。
 
 gateway 下发 `SessionCloseNotice(RouteLost)` 时，只把该 wire binding 对应的 logical session 置为
 `WaitingConnection`，并在当前物理 connection 上重新执行 auth/open/renegotiate/resume/describe。共享 endpoint 上其他盘的

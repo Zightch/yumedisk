@@ -74,12 +74,13 @@ flush 派发门槛只有两条：写覆盖整块、请求达到 `large_write_byp
 只在新建 mount 时覆盖这些默认值，语法见
 [rust-cli network](../rust-cli/network.md#runtime-命令面与缓存开关)）：
 
-| 字段 | 默认值 |
+| 字段 | 默认值 / 构造后生效值 |
 | --- | --- |
 | `fifo_capacity_blocks` | `1536 * 8` |
 | `lru_capacity_blocks` | `768 * 8` |
 | `block_size_bytes` | `4096` |
-| `dirty_scan_interval` | `100ms` |
+| `dirty_scan_interval`（结构体默认） | `50ms` |
+| `dirty_scan_interval`（构造后生效） | `100ms` |
 | `flush_io_parallelism` | `4` |
 | `flush_merge_ttl` | `3s` |
 | `flush_pending_limit_bytes` | `64 MiB` |

@@ -14,7 +14,31 @@
 
 ## 回归方式
 
-回归使用 VM 手工用例，按 [Windows 驱动问题排查笔记](../../validation/Windows驱动问题排查笔记.md) §3.14 的排查路径与验收项执行。事故窗口见该节 `:660-700`，覆盖关闭卡死、0x139 列表损坏和关闭消息 IRP 生命周期；那里的复现步骤、诊断手段和验收数据就是本组件的回归依据。
+回归使用 VM 手工用例，覆盖关闭卡死、`0x139` 列表损坏和关闭消息 IRP 生命周期。关闭与移除路径至少执行：
+
+- `rm target=0` 返回，AppKernel 的读/写/ack/event worker 全部退出，磁盘消失；
+- 带盘正常退出、带盘强杀、无盘强杀都不残留盘、不残留进程、不蓝屏；
+- 看门狗路径：`NtSuspendProcess` 冻结宿主超过 10 s 后目标盘从系统移除、会话不可用，恢复后宿主报 `broken`。
+
+卡住时用阶段文件定位：`BackendRust` 在 `AkRemoveDisk` 前后、`AkDiskStopWorkers` 每个 join 前后写阶段文件；驱动在关闭和 `RemoveDisk` / `CancelSlot` 转发前后写 `C:\yumedisk-stage-<N>.log`。蓝屏转储用 `cdb` 看 `BUGCHECK_CODE`、`FAILURE_BUCKET_ID` 和 `STACK_TEXT`。2026-11-20 的事故过程与验收数据归档在 [Windows 驱动问题排查笔记](../../tmp/archive/2026-12-03-windows-driver-troubleshooting/Windows驱动问题排查笔记.md#314-会话关闭卡死0x139-列表损坏与访问违例2026-11-20)。
+
+## 现场判读
+
+先按四层定位：`App` 是否打开 `YumeDiskKMDF` 并持续预投 slot；`KMDF` 是否持有 miniport handle 并把 slot transport 到 `YumeDiskSCSI`；`SCSI` 是否把系统 SRB 挂到 per-target 队列并完成首个 probe read；系统存储栈是否把盘枚举成 `Get-Disk` 可见。
+
+- 主要观测点：`ct` / `rm` / `debug_snapshot` / `debug_scsi`，KMDF 的 `ControlSession*` / `ControlProxySubmitSlot*` 日志，SCSI 的 `DiskQueueReadSrb` / `DiskDrainReadSlots` / `DiskQueueReadAck` 日志，以及事件查看器的 `disk 153`、`storport 129`。
+- `backend_read_slot_completions = 0` 且 `posting_read_slots` 长时间非 0：首个 probe read 没有回到系统，先查 KMDF 是否在 WDF 请求线程里同步等待下层 storage stack，不要先改 SCSI 队列。
+- `pending_reads` / `posted_read_slots` 卡住并伴随 `1117`：先看最近是否发生 reset、remove、session cleanup 或 `Ctrl+C`；这条链路上的 `1117` 通常是取消语义，不是介质错误。
+- 压力测试前先确认驱动不是调试日志版；热路径 `DbgPrint` 会让吞吐从数百 MB/s 掉到几十 MB/s。
+- `diskspd` 直接压 `\\.\PhysicalDriveN` 可能报 `Error getting file size`，优先使用 `#N` 目标，并先确认盘已经出现在 `Get-Disk`。
+
+## 系统弹出与盘属性排查
+
+盘身份、设备能力位、`EjectPending` 与 `AdoptStagingAck` 的协议约定见 [I/O 与生命周期](../../protocols/driver-app/io-lifecycle.md#系统弹出与-staging-接管)；这里只保留现场排查步骤。
+
+- 先看 `ROOT\SCSIADAPTER\0000`（`YumeDiskSCSI`）的 `DEVPKEY_Device_Capabilities`、`DEVPKEY_Device_RemovalPolicy` 和 `DEVPKEY_Device_SafeRemovalRequired`，确认系统把设备识别为可安全删除、移除策略符合预期。
+- 再确认驱动收到了 `START STOP UNIT(LoEj=1)`，以及应用是否按当前 attempt 回了 `AdoptStagingAck`；事件字段和 ack 语义以 I/O 与生命周期为准。
+- 判读基线：卷上仍有打开的文件句柄时，`CM_Request_Device_Eject` 返回 `CR=23 / REMOVE_VETOED`、设备保留；无占用时 `IOCTL_STORAGE_EJECT_MEDIA` 毫秒级成功、devnode 被移除。这两条是系统行为，不是驱动缺陷。
 
 ## 产品数据路径回归
 
@@ -28,8 +52,12 @@
 - 写一个不小于 64 MiB 的文件并读回，SHA-256 一致；
 - 再跑一次 `Layer2SlotProbe` 作为直连端点对照。
 
-第二轮审计给 ack 指针加 `ProbeForRead` / `ProbeForWrite` 时，Layer2 的用户态地址
-能通过，但产品路径上 KMDF proxy 填入的是内核地址，所有 ack 以
-`STATUS_INVALID_USER_BUFFER` 失败，网络盘读不出分区。此后这类改动只通过一个端点
-不算验证完成。指针地址空间的契约见
+历史上给 ack 指针加 `ProbeForRead` / `ProbeForWrite` 时，直连端点通过而产品路径全部以
+`STATUS_INVALID_USER_BUFFER` 失败；此后这类改动只通过一个端点不算验证完成。指针地址空间的契约见
 [ACK 中的宿主指针](../../protocols/driver-app/io-lifecycle.md#ack-中的宿主指针)。
+
+## 驱动加载被 Code 39 拦截
+
+Windows Driver Policy 进入强制模式后会把旧交叉签名驱动视为未签名：设备管理器报 Code 39（`CM_PROB_DRIVER_FAILED_LOAD`），Kernel-PnP 事件 219 状态 `0xC000026C`，代码完整性日志 3077 的 Policy ID 为 `{8F9CB695-5D48-48D6-A329-7202B44607E3}`。先用 `CiTool.exe -lp` 确认“Microsoft Windows Driver Policy”是“当前强制执行: true”。
+
+开发机/测试机运行 [`windows/shared/Remove-WindowsDriverPolicy.ps1`](../../../windows/shared/Remove-WindowsDriverPolicy.ps1)（默认演练，`-Apply` 才备份并删除，删除后重启）临时解除。脚本只解除本机内核信任限制，对外分发仍须 Partner Center attestation 或 WHQL 签名。

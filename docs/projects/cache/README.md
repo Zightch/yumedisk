@@ -49,7 +49,7 @@ BackendRust
    -> DiskSession / AtIo
 ```
 
-## 本轮变化
+## 当前行为
 
 1. 块大小、FIFO/LRU 容量等默认值统一见[运行约束](./runtime-constraints.md#默认值)，本文不重复数字。
 2. 连续读 readahead 从 `block` 起爬坡：第一次连续读从 `block` 起，第二次 `4×block`，
@@ -57,10 +57,6 @@ BackendRust
    [运行约束](./runtime-constraints.md#默认值)。
 3. large read 旁路：`length >= large_read_bypass_bytes` 且左侧无脏数据时直读远端。
 4. large write 旁路：`length >= large_write_bypass_bytes` 且不覆盖 resident 时直接提交 flush。
-5. `temp` + `pre_write` 合并为 `flush`：唯一脏数据层，按 dirty range 排队、
-   跨请求合并、inflight 重叠阻塞。
-6. `flush` 只用内存，删除文件/内存介质选择和文件临时目录。
-7. `flush` 自带 TTL、字节容量和最老优先派发；`pre_write` 已删除。
 
 large I/O 阈值通过 `rust-cli` 的 `cc bigread=<bytes>` / `cc bigwrite=<bytes>` 调整；
 `0` 表示关闭。默认值不在本文重复，唯一默认参数表见

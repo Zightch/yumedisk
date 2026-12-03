@@ -15,8 +15,6 @@
 - `actions.rs`
   - 前台动作和等待原因类型
 
-旧 `temp_catalog.rs`、`waiters.rs` 已随 flush 改造删除；`pre_write` 已整体删除。
-
 ## 组件职责
 
 当前 state 只负责：
@@ -86,8 +84,6 @@ state 当前只聚合“需要锁内一起判定”的组合状态：
 - flush pending/inflight、pending 字节计数、每个范围的 `due_at` / `retry_at`
 - mutation epoch：远端读开始后本地是否发生过写入/写回
 - 强制 flush 和停止标记
-
-旧 temp 的 lifecycle、reader、install、slot 预算等状态不再存在。
 
 ## 阻塞链
 

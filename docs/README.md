@@ -15,7 +15,7 @@
 
 ## 专项文档
 
-- [Windows驱动问题排查笔记](validation/Windows驱动问题排查笔记.md)
+- [Windows驱动问题排查笔记（历史归档）](tmp/archive/2026-12-03-windows-driver-troubleshooting/Windows驱动问题排查笔记.md)
 
 ## 当前主线
 

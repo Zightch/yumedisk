@@ -41,16 +41,6 @@
  * transaction is about to move data) and, after it, the journal start marker.
  * The start marker is written first and records where the journal begins, so
  * recovery can locate the journal even when the trailer never landed. */
-#define IMGFMT_VDI_JOURNAL_MARKER_SIZE UINT32_C(512)
-#define IMGFMT_VDI_JOURNAL_MARKER_OFFSET_MAGIC 0U
-#define IMGFMT_VDI_JOURNAL_MARKER_OFFSET_VERSION 8U
-#define IMGFMT_VDI_JOURNAL_MARKER_OFFSET_MARKER_SIZE 12U
-#define IMGFMT_VDI_JOURNAL_MARKER_OFFSET_JOURNAL_START 16U
-#define IMGFMT_VDI_JOURNAL_MARKER_OFFSET_TOTAL_LENGTH 24U
-#define IMGFMT_VDI_JOURNAL_MARKER_OFFSET_CRC32 32U
-#define IMGFMT_VDI_JOURNAL_MARKER_CRC_BYTES 32U
-#define IMGFMT_VDI_JOURNAL_MARKER_TAIL_SIZE \
-    ((uint64_t)IMGFMT_VDI_JOURNAL_MARKER_SIZE * 2U)
 
 /* Move record field offsets. */
 #define IMGFMT_VDI_JOURNAL_MOVE_OFFSET_DST 0U
@@ -1245,14 +1235,59 @@ static img_status imgfmt_vdi_journal_rollback(
     return img_io_flush(host_io);
 }
 
-/* Read one version 2 marker block at an explicit offset.  `present` stays 0
- * when the magic does not match; a matching magic with invalid fields or CRC
- * is reported as corruption. */
+/* A marker block has three observable states.  A torn one-block write can
+ * leave either the full magic with bad fields/CRC, or only a leading prefix
+ * of the magic followed by zeros; both are half-written (uncommitted) markers
+ * rather than complete records that must be rejected. */
+typedef enum imgfmt_vdi_journal_marker_state {
+    IMGFMT_VDI_JOURNAL_MARKER_ABSENT = 0,
+    IMGFMT_VDI_JOURNAL_MARKER_VALID = 1,
+    IMGFMT_VDI_JOURNAL_MARKER_PARTIAL = 2
+} imgfmt_vdi_journal_marker_state;
+
+/* A marker slot is a torn magic write when the bytes already on the medium are
+ * a non-empty prefix of the marker magic and every remaining byte is still
+ * zero.  The zero tail is what separates a write interrupted inside the magic
+ * from foreign garbage: a marker slot is zero when first used, so an
+ * interrupted one-block write can only have written a prefix.  An all-zero
+ * slot (empty prefix) is the ABSENT state, and a fully matching magic is
+ * classified by the field and CRC checks, so only shorter prefix lengths
+ * qualify here. */
+static int imgfmt_vdi_journal_slot_is_magic_prefix(
+    const unsigned char raw_marker[IMGFMT_VDI_JOURNAL_MARKER_SIZE],
+    const unsigned char magic[8])
+{
+    size_t prefix;
+    size_t index;
+
+    for (prefix = 0U; prefix < 8U; ++prefix) {
+        if (raw_marker[prefix] != magic[prefix]) {
+            break;
+        }
+    }
+    if ((prefix == 0U) || (prefix == 8U)) {
+        return 0;
+    }
+    for (index = prefix;
+         index < (size_t)IMGFMT_VDI_JOURNAL_MARKER_SIZE;
+         ++index) {
+        if (raw_marker[index] != 0U) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Read one version 2 marker block at an explicit offset.  ABSENT means the
+ * magic does not match; VALID means every field and the CRC check out;
+ * PARTIAL means the slot holds a written prefix of the marker (the magic, or
+ * only the beginning of the magic, followed by zeros) but the marker did not
+ * commit.  PARTIAL is the signature of a marker write that was interrupted. */
 static img_status imgfmt_vdi_journal_read_marker(
     img_io* host_io,
     uint64_t marker_offset,
     const unsigned char magic[8],
-    int* present,
+    imgfmt_vdi_journal_marker_state* state_out,
     uint64_t* journal_start_out,
     uint64_t* total_length_out)
 {
@@ -1264,11 +1299,11 @@ static img_status imgfmt_vdi_journal_read_marker(
     uint64_t total_length;
     img_status status;
 
-    if ((host_io == NULL) || (magic == NULL) || (present == NULL) ||
+    if ((host_io == NULL) || (magic == NULL) || (state_out == NULL) ||
         (journal_start_out == NULL) || (total_length_out == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    *present = 0;
+    *state_out = IMGFMT_VDI_JOURNAL_MARKER_ABSENT;
     status = img_io_read_at(
         host_io,
         marker_offset,
@@ -1281,30 +1316,44 @@ static img_status imgfmt_vdi_journal_read_marker(
             raw_marker + IMGFMT_VDI_JOURNAL_MARKER_OFFSET_MAGIC,
             magic,
             8U) != 0) {
+        /* The magic is not complete.  If what was written is exactly a prefix
+         * of it and the untouched rest is still zero, the one-block marker
+         * write was interrupted inside the magic: that is an uncommitted
+         * marker, not an absent one.  Any other non-zero content is foreign
+         * garbage and stays ABSENT so the caller rejects it. */
+        if (imgfmt_vdi_journal_slot_is_magic_prefix(raw_marker, magic) != 0) {
+            *state_out = IMGFMT_VDI_JOURNAL_MARKER_PARTIAL;
+        }
         return IMG_STATUS_OK;
     }
 
-    /* The magic matched, so this is meant to be our marker.  A mismatch here
-     * is corruption: refuse to guess instead of falling back to rollback. */
+    /* The magic matched.  Fields or CRC that do not validate mean the marker
+     * write did not complete, so it is not committed.  No block moves before
+     * the apply marker is durable, and the start marker is written before the
+     * journal header, so both states can be treated as "marker absent" by the
+     * caller without guessing at a half-applied transaction. */
     if ((imgfmt_vdi_read_le32(
              raw_marker + IMGFMT_VDI_JOURNAL_MARKER_OFFSET_VERSION) !=
          IMGFMT_VDI_JOURNAL_VERSION) ||
         (imgfmt_vdi_read_le32(
              raw_marker + IMGFMT_VDI_JOURNAL_MARKER_OFFSET_MARKER_SIZE) !=
          IMGFMT_VDI_JOURNAL_MARKER_SIZE)) {
-        return IMG_STATUS_LAYOUT_ERROR;
+        *state_out = IMGFMT_VDI_JOURNAL_MARKER_PARTIAL;
+        return IMG_STATUS_OK;
     }
     journal_start = imgfmt_vdi_journal_load_u64(
         raw_marker + IMGFMT_VDI_JOURNAL_MARKER_OFFSET_JOURNAL_START);
     total_length = imgfmt_vdi_journal_load_u64(
         raw_marker + IMGFMT_VDI_JOURNAL_MARKER_OFFSET_TOTAL_LENGTH);
     if (total_length > (UINT64_MAX - journal_start)) {
-        return IMG_STATUS_LAYOUT_ERROR;
+        *state_out = IMGFMT_VDI_JOURNAL_MARKER_PARTIAL;
+        return IMG_STATUS_OK;
     }
     if (total_length <
         ((uint64_t)IMGFMT_VDI_JOURNAL_HEADER_SIZE +
          (uint64_t)IMGFMT_VDI_JOURNAL_TRAILER_SIZE)) {
-        return IMG_STATUS_LAYOUT_ERROR;
+        *state_out = IMGFMT_VDI_JOURNAL_MARKER_PARTIAL;
+        return IMG_STATUS_OK;
     }
 
     stored_crc32 = imgfmt_vdi_read_le32(
@@ -1319,10 +1368,11 @@ static img_status imgfmt_vdi_journal_read_marker(
         (size_t)IMGFMT_VDI_JOURNAL_MARKER_CRC_BYTES,
         crc_table);
     if ((crc_state ^ UINT32_C(0xffffffff)) != stored_crc32) {
-        return IMG_STATUS_LAYOUT_ERROR;
+        *state_out = IMGFMT_VDI_JOURNAL_MARKER_PARTIAL;
+        return IMG_STATUS_OK;
     }
 
-    *present = 1;
+    *state_out = IMGFMT_VDI_JOURNAL_MARKER_VALID;
     *journal_start_out = journal_start;
     *total_length_out = total_length;
     return IMG_STATUS_OK;
@@ -1398,6 +1448,104 @@ static img_status imgfmt_vdi_journal_tail_is_zero(
     return IMG_STATUS_OK;
 }
 
+/* Load the block map described by the on-disk header.  Recovery runs before
+ * the normal block map load, so it needs its own read of the entries; the
+ * extent calculation itself is shared with layout.c. */
+static img_status imgfmt_vdi_journal_read_block_map_entries(
+    img_io* host_io,
+    const imgfmt_vdi_file_context* context,
+    uint32_t** block_map_out)
+{
+    unsigned char buffer[64U * 1024U];
+    uint32_t* block_map;
+    uint32_t blocks_in_image;
+    uint32_t index;
+    uint64_t offset;
+    img_status status;
+
+    if ((host_io == NULL) || (context == NULL) || (block_map_out == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    blocks_in_image = context->header.blocks_in_image;
+    if (blocks_in_image == 0U) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    block_map = (uint32_t*)calloc(
+        (size_t)blocks_in_image,
+        sizeof(uint32_t));
+    if (block_map == NULL) {
+        return IMG_STATUS_NO_MEMORY;
+    }
+
+    index = 0U;
+    offset = (uint64_t)context->header.offset_bmap;
+    while (index < blocks_in_image) {
+        uint32_t entries = blocks_in_image - index;
+        size_t bytes;
+        uint32_t entry_index;
+
+        if (entries > (uint32_t)(sizeof(buffer) / sizeof(uint32_t))) {
+            entries = (uint32_t)(sizeof(buffer) / sizeof(uint32_t));
+        }
+        bytes = (size_t)entries * sizeof(uint32_t);
+        status = img_io_read_at(host_io, offset, buffer, bytes);
+        if (status != IMG_STATUS_OK) {
+            free(block_map);
+            return status;
+        }
+        for (entry_index = 0U; entry_index < entries; ++entry_index) {
+            block_map[index + entry_index] = imgfmt_vdi_read_le32(
+                buffer + ((size_t)entry_index * sizeof(uint32_t)));
+        }
+        index += entries;
+        offset += (uint64_t)bytes;
+    }
+
+    *block_map_out = block_map;
+    return IMG_STATUS_OK;
+}
+
+static img_status imgfmt_vdi_journal_data_region_end(
+    img_io* host_io,
+    const imgfmt_vdi_file_context* context,
+    uint64_t* data_end_out)
+{
+    uint32_t* block_map = NULL;
+    unsigned char* used = NULL;
+    img_status status;
+
+    if ((host_io == NULL) || (context == NULL) || (data_end_out == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    status = imgfmt_vdi_journal_read_block_map_entries(
+        host_io,
+        context,
+        &block_map);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    /* Recovery truncates the tail based on this extent, so the block map must
+     * be fully validated first: duplicate or out-of-range entries make the
+     * image invalid and must be reported before the host file is modified.
+     * The scratch array enables the duplicate check in the shared extent
+     * routine. */
+    used = (unsigned char*)calloc(
+        (size_t)context->header.blocks_in_image,
+        sizeof(unsigned char));
+    if (used == NULL) {
+        free(block_map);
+        return IMG_STATUS_NO_MEMORY;
+    }
+    status = imgfmt_vdi_block_map_data_end(
+        context,
+        block_map,
+        used,
+        data_end_out);
+    free(used);
+    free(block_map);
+    return status;
+}
+
 img_status imgfmt_vdi_recover_journal(
     img_io* host_io,
     imgfmt_vdi_file_context* context)
@@ -1407,11 +1555,16 @@ img_status imgfmt_vdi_recover_journal(
     imgfmt_vdi_journal_layout layout;
     unsigned char* raw_map = NULL;
     unsigned char* used = NULL;
+    imgfmt_vdi_journal_marker_state start_marker_state;
+    imgfmt_vdi_journal_marker_state apply_marker_state;
     uint64_t expected_end;
     uint64_t file_size;
     uint64_t journal_start;
     uint64_t total_length;
     uint64_t final_host_size;
+    uint64_t marker_journal_start;
+    uint64_t marker_total_length;
+    uint64_t trailer_offset;
     uint32_t target_blocks_allocated;
     uint32_t move_count;
     uint32_t trailer_crc32;
@@ -1423,6 +1576,8 @@ img_status imgfmt_vdi_recover_journal(
     int roll_forward;
     int v2_journal;
     int tail_zero;
+    int has_expected_end;
+    int slot_empty;
     img_status status;
 
     if ((host_io == NULL) || (context == NULL)) {
@@ -1439,168 +1594,201 @@ img_status imgfmt_vdi_recover_journal(
         }
         return IMG_STATUS_LAYOUT_ERROR;
     }
-    if ((context->header.blocks_allocated != 0U) &&
-        ((uint64_t)context->total_block_span >
-         (UINT64_MAX - (uint64_t)context->header.offset_data) /
-             (uint64_t)context->header.blocks_allocated)) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    expected_end = (uint64_t)context->header.offset_data +
-        ((uint64_t)context->header.blocks_allocated *
-         (uint64_t)context->total_block_span);
+
     file_size = host_io->size_bytes;
-    if (file_size < expected_end) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if (file_size == expected_end) {
-        return IMG_STATUS_OK;
-    }
-    if ((file_size - expected_end) <
-        (uint64_t)IMGFMT_VDI_JOURNAL_TRAILER_SIZE) {
-        /* A tail too small to hold even a cleared marker cannot be ours; do
-         * not guess, the image layout is not what the header describes. */
+    expected_end = 0U;
+    journal_start = 0U;
+    total_length = 0U;
+    marker_journal_start = 0U;
+    marker_total_length = 0U;
+    apply_marker = 0;
+    roll_forward = 0;
+    v2_journal = 0;
+    has_expected_end = 0;
+    slot_empty = 0;
+    if (file_size < (uint64_t)context->header.offset_data) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
 
-    status = img_io_read_at(
+    /* Version 2 journals end with a start marker that records where the
+     * journal begins, even when the trailer never landed. */
+    status = imgfmt_vdi_journal_read_marker(
         host_io,
-        file_size - (uint64_t)IMGFMT_VDI_JOURNAL_TRAILER_SIZE,
-        raw_trailer,
-        sizeof(raw_trailer));
+        file_size - (uint64_t)IMGFMT_VDI_JOURNAL_MARKER_SIZE,
+        imgfmt_vdi_journal_start_magic,
+        &start_marker_state,
+        &journal_start,
+        &total_length);
     if (status != IMG_STATUS_OK) {
         return status;
     }
 
-    apply_marker = 0;
-    roll_forward = 0;
-    v2_journal = 0;
-    {
-        int start_marker = 0;
-        int apply_present = 0;
-        int slot_empty = 0;
-        uint64_t marker_journal_start = 0U;
-        uint64_t marker_total_length = 0U;
-        uint64_t trailer_offset;
-
-        /* Version 2 journals end with a start marker that records where the
-         * journal begins, even when the trailer never landed. */
-        status = imgfmt_vdi_journal_read_marker(
+    if (start_marker_state == IMGFMT_VDI_JOURNAL_MARKER_VALID) {
+        v2_journal = 1;
+        if ((journal_start < (uint64_t)context->header.offset_data) ||
+            (journal_start > file_size) ||
+            (total_length > (file_size - journal_start)) ||
+            ((file_size - journal_start - total_length) !=
+             IMGFMT_VDI_JOURNAL_MARKER_TAIL_SIZE)) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        trailer_offset = journal_start + total_length -
+            (uint64_t)IMGFMT_VDI_JOURNAL_TRAILER_SIZE;
+        status = img_io_read_at(
             host_io,
-            file_size - (uint64_t)IMGFMT_VDI_JOURNAL_MARKER_SIZE,
-            imgfmt_vdi_journal_start_magic,
-            &start_marker,
-            &journal_start,
-            &total_length);
+            trailer_offset,
+            raw_trailer,
+            sizeof(raw_trailer));
         if (status != IMG_STATUS_OK) {
             return status;
         }
+        if (memcmp(
+                raw_trailer + IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_MAGIC,
+                imgfmt_vdi_journal_cleared_magic,
+                sizeof(imgfmt_vdi_journal_cleared_magic)) == 0) {
+            /* The commit step writes the cleared trailer before dropping
+             * the header magic, so this is a completed transaction whose
+             * final truncation was interrupted.  The magic alone is the
+             * authoritative signal: the committed map/header were already
+             * flushed, and the start marker above bounds the tail. */
+            return IMG_STATUS_OK;
+        }
 
-        if (start_marker != 0) {
-            v2_journal = 1;
-            if ((journal_start < expected_end) ||
-                (journal_start > file_size) ||
-                (total_length > (file_size - journal_start)) ||
-                ((file_size - journal_start - total_length) !=
-                 IMGFMT_VDI_JOURNAL_MARKER_TAIL_SIZE)) {
+        status = imgfmt_vdi_journal_read_marker(
+            host_io,
+            journal_start + total_length,
+            imgfmt_vdi_journal_apply_magic,
+            &apply_marker_state,
+            &marker_journal_start,
+            &marker_total_length);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+        if (apply_marker_state == IMGFMT_VDI_JOURNAL_MARKER_VALID) {
+            if ((marker_journal_start != journal_start) ||
+                (marker_total_length != total_length)) {
                 return IMG_STATUS_LAYOUT_ERROR;
             }
-            trailer_offset = journal_start + total_length -
-                (uint64_t)IMGFMT_VDI_JOURNAL_TRAILER_SIZE;
-            status = img_io_read_at(
-                host_io,
-                trailer_offset,
-                raw_trailer,
-                sizeof(raw_trailer));
-            if (status != IMG_STATUS_OK) {
-                return status;
-            }
-            if (memcmp(
-                    raw_trailer + IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_MAGIC,
-                    imgfmt_vdi_journal_cleared_magic,
-                    sizeof(imgfmt_vdi_journal_cleared_magic)) == 0) {
-                /* The commit step writes the cleared trailer before dropping
-                 * the header magic, so this is a completed transaction whose
-                 * final truncation was interrupted.  The magic alone is the
-                 * authoritative signal: the committed map/header were already
-                 * flushed, and the start marker above bounds the tail. */
-                return IMG_STATUS_OK;
-            }
-
-            status = imgfmt_vdi_journal_read_marker(
+            apply_marker = 1;
+        } else if (apply_marker_state == IMGFMT_VDI_JOURNAL_MARKER_ABSENT) {
+            status = imgfmt_vdi_journal_marker_slot_is_empty(
                 host_io,
                 journal_start + total_length,
-                imgfmt_vdi_journal_apply_magic,
-                &apply_present,
-                &marker_journal_start,
-                &marker_total_length);
+                &slot_empty);
             if (status != IMG_STATUS_OK) {
                 return status;
             }
-            if (apply_present != 0) {
-                if ((marker_journal_start != journal_start) ||
-                    (marker_total_length != total_length)) {
-                    return IMG_STATUS_LAYOUT_ERROR;
-                }
-            } else {
-                status = imgfmt_vdi_journal_marker_slot_is_empty(
-                    host_io,
-                    journal_start + total_length,
-                    &slot_empty);
-                if (status != IMG_STATUS_OK) {
-                    return status;
-                }
-            }
+        }
+        /* PARTIAL apply marker: its write was interrupted before it
+         * committed, so no block moved.  Treat it as an absent marker and
+         * fall through to the validation-only rollback below. */
 
-            if (memcmp(
-                    raw_trailer + IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_MAGIC,
-                    imgfmt_vdi_journal_end_magic,
-                    sizeof(imgfmt_vdi_journal_end_magic)) != 0) {
-                /* No valid trailer: the payload or trailer write was
-                 * interrupted.  If the apply marker exists the transaction
-                 * had started, so this is corruption and must not be rolled
-                 * back.  Otherwise the start marker proves the data region is
-                 * untouched and the tail can be dropped. */
-                if ((apply_present != 0) || (slot_empty == 0)) {
-                    return IMG_STATUS_LAYOUT_ERROR;
-                }
-                return imgfmt_vdi_journal_rollback(host_io, journal_start);
-            }
-            if ((imgfmt_vdi_read_le32(
-                     raw_trailer + IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_VERSION) !=
-                 IMGFMT_VDI_JOURNAL_VERSION) ||
-                (imgfmt_vdi_read_le32(
-                     raw_trailer +
-                     IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_TRAILER_SIZE) !=
-                 IMGFMT_VDI_JOURNAL_TRAILER_SIZE) ||
-                (imgfmt_vdi_journal_load_u64(
-                     raw_trailer +
-                     IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_JOURNAL_START) !=
-                 journal_start) ||
-                (imgfmt_vdi_journal_load_u64(
-                     raw_trailer +
-                     IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_TOTAL_LENGTH) !=
-                 total_length)) {
+        if (memcmp(
+                raw_trailer + IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_MAGIC,
+                imgfmt_vdi_journal_end_magic,
+                sizeof(imgfmt_vdi_journal_end_magic)) != 0) {
+            /* No valid trailer: the payload or trailer write was
+             * interrupted.  If any apply marker (committed or torn) exists
+             * the transaction may have started, so this is corruption and
+             * must not be rolled back.  Otherwise the start marker proves the
+             * data region is untouched and the tail can be dropped. */
+            if ((apply_marker != 0) ||
+                (apply_marker_state != IMGFMT_VDI_JOURNAL_MARKER_ABSENT) ||
+                (slot_empty == 0)) {
                 return IMG_STATUS_LAYOUT_ERROR;
             }
-            if ((apply_present == 0) && (slot_empty == 0)) {
-                return IMG_STATUS_LAYOUT_ERROR;
-            }
-            trailer_version = IMGFMT_VDI_JOURNAL_VERSION;
-            apply_marker = (apply_present != 0) ? 1 : 0;
-            roll_forward = apply_marker;
-        } else if (memcmp(
-                       raw_trailer + IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_MAGIC,
-                       imgfmt_vdi_journal_cleared_magic,
-                       sizeof(imgfmt_vdi_journal_cleared_magic)) == 0) {
+            return imgfmt_vdi_journal_rollback(host_io, journal_start);
+        }
+        if ((imgfmt_vdi_read_le32(
+                 raw_trailer + IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_VERSION) !=
+             IMGFMT_VDI_JOURNAL_VERSION) ||
+            (imgfmt_vdi_read_le32(
+                 raw_trailer +
+                 IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_TRAILER_SIZE) !=
+             IMGFMT_VDI_JOURNAL_TRAILER_SIZE) ||
+            (imgfmt_vdi_journal_load_u64(
+                 raw_trailer +
+                 IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_JOURNAL_START) !=
+             journal_start) ||
+            (imgfmt_vdi_journal_load_u64(
+                 raw_trailer +
+                 IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_TOTAL_LENGTH) !=
+             total_length)) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        if ((apply_marker == 0) &&
+            (apply_marker_state == IMGFMT_VDI_JOURNAL_MARKER_ABSENT) &&
+            (slot_empty == 0)) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        trailer_version = IMGFMT_VDI_JOURNAL_VERSION;
+        roll_forward = apply_marker;
+    } else if (start_marker_state == IMGFMT_VDI_JOURNAL_MARKER_PARTIAL) {
+        /* The start marker is written before the journal header and before
+         * any block moves, so a half-written start marker (magic complete but
+         * fields/CRC bad, or only a prefix of the magic followed by zeros)
+         * proves this is an uncommitted tail extension.  Drop it back to the
+         * data end computed from the block map; a torn marker is not a
+         * complete journal record and must not make the image unopenable.
+         * The extent routine also validates the block map, so an invalid map
+         * is rejected before the file is touched. */
+        status = imgfmt_vdi_journal_data_region_end(
+            host_io,
+            context,
+            &expected_end);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+        if (file_size < expected_end) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        return imgfmt_vdi_journal_rollback(host_io, expected_end);
+    } else {
+        /* Neither a start marker nor a trailer. */
+        status = imgfmt_vdi_journal_data_region_end(
+            host_io,
+            context,
+            &expected_end);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+        has_expected_end = 1;
+        if (file_size < expected_end) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        if (file_size == expected_end) {
+            return IMG_STATUS_OK;
+        }
+        if ((file_size - expected_end) <
+            (uint64_t)IMGFMT_VDI_JOURNAL_TRAILER_SIZE) {
+            /* A tail too small to hold even a cleared marker cannot be ours;
+             * do not guess, the image layout is not what the header
+             * describes. */
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+
+        status = img_io_read_at(
+            host_io,
+            file_size - (uint64_t)IMGFMT_VDI_JOURNAL_TRAILER_SIZE,
+            raw_trailer,
+            sizeof(raw_trailer));
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+        if (memcmp(
+                raw_trailer + IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_MAGIC,
+                imgfmt_vdi_journal_cleared_magic,
+                sizeof(imgfmt_vdi_journal_cleared_magic)) == 0) {
             /* Commit completed, only the truncation to the final size was
              * interrupted.  The committed map/header are authoritative; the
              * cleared magic is the commit signal even if the rest of the
              * trailer write was torn. */
             return IMG_STATUS_OK;
-        } else if (memcmp(
-                       raw_trailer + IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_MAGIC,
-                       imgfmt_vdi_journal_end_magic,
-                       sizeof(imgfmt_vdi_journal_end_magic)) == 0) {
+        }
+        if (memcmp(
+                raw_trailer + IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_MAGIC,
+                imgfmt_vdi_journal_end_magic,
+                sizeof(imgfmt_vdi_journal_end_magic)) == 0) {
             /* Legacy version 1 journal (no markers).  Replay exactly as
              * before, so an interrupted apply still rolls forward. */
             trailer_version = imgfmt_vdi_read_le32(
@@ -1620,20 +1808,20 @@ img_status imgfmt_vdi_recover_journal(
                 raw_trailer + IMGFMT_VDI_JOURNAL_TRAILER_OFFSET_TOTAL_LENGTH);
             roll_forward = 1;
         } else {
-            /* Neither a start marker nor a trailer.  One crash window leaves
-             * exactly this state: imgfmt_vdi_journal_write() calls
-             * img_io_resize() to extend the host before it writes the start
-             * marker, so a crash after the resize became durable but before
-             * the marker flush leaves [expected_end, file_size) all zeros.
-             * The on-disk header still describes the pre-transaction end of
-             * the data region (the transaction never rewrites the header,
-             * block map or data before its journal is durable), so
-             * expected_end is a trustworthy original length, and a VDI host
-             * file never carries zero padding past its allocated data.  An
-             * all-zero tail is therefore provably the uncommitted extension
-             * and can be dropped.  Any non-zero byte (a partially written
-             * header, payload or marker, or garbage) fails the test and keeps
-             * the existing legacy-rollback / reject behaviour below. */
+            /* One crash window leaves exactly this state:
+             * imgfmt_vdi_journal_write() calls img_io_resize() to extend the
+             * host before it writes the start marker, so a crash after the
+             * resize became durable but before the marker flush leaves
+             * [expected_end, file_size) all zeros.  The on-disk header still
+             * describes the pre-transaction end of the data region (the
+             * transaction never rewrites the header, block map or data before
+             * its journal is durable), so expected_end is a trustworthy
+             * original length, and a VDI host file never carries zero padding
+             * past its allocated data.  An all-zero tail is therefore
+             * provably the uncommitted extension and can be dropped.  Any
+             * non-zero byte (a partially written header, payload or marker,
+             * or garbage) fails the test and keeps the existing
+             * legacy-rollback / reject behaviour below. */
             status = imgfmt_vdi_journal_tail_is_zero(
                 host_io,
                 expected_end,
@@ -1664,8 +1852,12 @@ img_status imgfmt_vdi_recover_journal(
             }
             header_version = imgfmt_vdi_read_le32(
                 raw_header + IMGFMT_VDI_JOURNAL_HEADER_OFFSET_VERSION);
-            if ((header_version != IMGFMT_VDI_JOURNAL_VERSION) &&
-                (header_version != IMGFMT_VDI_JOURNAL_VERSION_LEGACY)) {
+            /* Only a legacy (version 1) journal can reach this state: its
+             * header is written before any marker exists.  A version 2
+             * journal writes and flushes its start marker before the header,
+             * so a version 2 header with no valid start marker is a damaged
+             * image and must be rejected rather than rolled back. */
+            if (header_version != IMGFMT_VDI_JOURNAL_VERSION_LEGACY) {
                 return IMG_STATUS_LAYOUT_ERROR;
             }
             if ((imgfmt_vdi_read_le32(
@@ -1687,7 +1879,10 @@ img_status imgfmt_vdi_recover_journal(
         }
     }
 
-    if ((journal_start < expected_end) || (journal_start > file_size)) {
+    if (journal_start > file_size) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if ((has_expected_end != 0) && (journal_start < expected_end)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
     if (v2_journal != 0) {

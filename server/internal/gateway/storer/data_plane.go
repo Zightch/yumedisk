@@ -7,6 +7,7 @@ import (
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
+	"yumedisk/server/internal/sessionio/writer"
 	"yumedisk/server/internal/sessionstatus"
 )
 
@@ -102,7 +103,10 @@ func (p *dataPlane) roundTripDataContext(ctx context.Context, conn *connection, 
 		SessionID:       sessionID,
 	}, req)
 	copy(req[proto.HeaderSize:], body)
-	if opCode == proto.OpSessionDescribe {
+	// The control-frame list is owned by the writer; every opcode it marks as
+	// urgent must leave the gateway on the urgent lane. Business frames keep
+	// using the normal lane.
+	if writer.IsUrgentControlPayload(req) {
 		return conn.roundTripUrgentControlWithContext(ctx, req)
 	}
 	return conn.roundTripWithContext(ctx, req)

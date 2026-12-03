@@ -251,11 +251,11 @@ pub fn eject_network_disk(
     }
 
     let mut error_text = String::new();
+    /* 冷拔语义：不等待 cache 里的数据写回远端，连 staging 里已 ack 未提交
+       的记录一起丢弃。只有这条路径用 discard 入口，普通删盘/拔盘仍接管。 */
     let media = backend
-        .remove_managed_disk_with_media(target_id, Some(&mut error_text))
+        .cold_eject_managed_disk_with_media(target_id, Some(&mut error_text))
         .ok_or_else(|| ApiError::new("eject-disk-failed", "拔出磁盘失败", Some(error_text)))?;
-    /* 冷拔语义：不等待 cache 里的数据写回远端，直接丢弃。 */
-    media.discard_pending();
     drop(media);
 
     // Eject only detaches the Windows mount. The Auto logical session stays

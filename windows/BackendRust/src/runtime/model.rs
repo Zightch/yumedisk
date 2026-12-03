@@ -22,6 +22,23 @@ pub(super) struct DiskLifecycleState {
     pub(super) handle: usize,
 }
 
+/// 关闭推进的单一所有者状态机。`Idle` 时没有关闭者；`Closing` 表示有一个
+/// 调用者正在推进，后来的调用者必须等它结束；`Closed` 表示关闭已完成，
+/// 后来的调用者直接返回。`open()` 会把它重置回 `Idle`。
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ClosePhase {
+    #[default]
+    Idle,
+    Closing,
+    Closed,
+}
+
+#[derive(Default)]
+pub(super) struct CloseGate {
+    pub(super) phase: Mutex<ClosePhase>,
+    pub(super) finished: Condvar,
+}
+
 pub(super) struct DiskMediaState {
     /// Shared so a read can clone the handle under the runtime lock and call
     /// into the media after the lock is released (network reads may block in
@@ -122,6 +139,9 @@ pub(super) struct Inner {
     /// callbacks refuse new stage and direct-write work, so a write acked
     /// after the commit thread has been joined cannot be lost silently.
     pub(super) closing: AtomicBool,
+    /// Serializes `close()`: only the owner advances teardown, later callers
+    /// wait for it to finish instead of racing the commit thread.
+    pub(super) close_gate: CloseGate,
     pub(super) disk_runtimes: Mutex<BTreeMap<u32, Arc<RwLock<DiskRuntime>>>>,
     pub(super) disk_responses: Mutex<VecDeque<types::ManagedDiskResponse>>,
     pub(super) disk_events: Mutex<VecDeque<types::ManagedDiskEvent>>,

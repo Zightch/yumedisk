@@ -54,4 +54,4 @@ devtidy purge [--package-root <路径>]
 设备已创建、devtidy 也报“完成：成功”，但设备管理器随后显示 Code 39
 （`CM_PROB_DRIVER_FAILED_LOAD`）时，安装步骤本身没有失败：是本机 Windows Driver Policy
 把旧签名驱动拦在了加载阶段。处理见
-[Windows驱动问题排查笔记 §3.13](../../docs/validation/Windows驱动问题排查笔记.md)。
+[驱动内核组件测试范围 §驱动加载被 Code 39 拦截](../../docs/projects/driver/testing.md#驱动加载被-code-39-拦截)。

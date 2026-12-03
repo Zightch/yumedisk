@@ -22,13 +22,78 @@ static int imgfmt_vdi_is_power_of_two_u32(uint32_t value)
     return (value != 0U) && ((value & (value - 1U)) == 0U);
 }
 
-img_status imgfmt_vdi_rebuild_allocation_state(imgfmt_vdi_file_context* context)
+/*
+ * Compute the end of the data region from the block map.  The block map is
+ * allowed to be sparse: physical entries that no logical block references are
+ * holes and do not count towards blocks_allocated, so the end of the region is
+ * described by the highest referenced entry, not by the allocation count.  The
+ * optional allocated_entries array receives the duplicate check as a side
+ * effect; callers that only need the extent may pass NULL.
+ */
+img_status imgfmt_vdi_block_map_data_end(
+    const imgfmt_vdi_file_context* context,
+    const uint32_t* block_map,
+    unsigned char* allocated_entries,
+    uint64_t* data_end)
 {
     uint32_t block_index;
     uint32_t entry;
     uint32_t used_count;
     uint32_t max_entry;
-    uint64_t required_size;
+
+    if ((context == NULL) || (block_map == NULL) || (data_end == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (context->header.blocks_in_image == 0U) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if (context->total_block_span == 0U) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+
+    used_count = 0U;
+    max_entry = 0U;
+    for (block_index = 0U; block_index < context->header.blocks_in_image; ++block_index) {
+        entry = block_map[block_index];
+        if (imgfmt_vdi_block_is_unallocated(entry)) {
+            continue;
+        }
+        if (entry >= context->header.blocks_in_image) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        if (allocated_entries != NULL) {
+            if (allocated_entries[entry] != 0U) {
+                return IMG_STATUS_LAYOUT_ERROR;
+            }
+            allocated_entries[entry] = 1U;
+        }
+        used_count += 1U;
+        if (entry > max_entry) {
+            max_entry = entry;
+        }
+    }
+
+    if (used_count != context->header.blocks_allocated) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if (used_count == 0U) {
+        *data_end = (uint64_t)context->header.offset_data;
+        return IMG_STATUS_OK;
+    }
+    if (((uint64_t)max_entry + 1U) >
+        ((UINT64_MAX - (uint64_t)context->header.offset_data) /
+         (uint64_t)context->total_block_span)) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    *data_end = (uint64_t)context->header.offset_data +
+                (((uint64_t)max_entry + 1U) * (uint64_t)context->total_block_span);
+    return IMG_STATUS_OK;
+}
+
+img_status imgfmt_vdi_rebuild_allocation_state(imgfmt_vdi_file_context* context)
+{
+    uint64_t data_end;
+    img_status status;
 
     if (context == NULL) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -47,35 +112,16 @@ img_status imgfmt_vdi_rebuild_allocation_state(imgfmt_vdi_file_context* context)
         return IMG_STATUS_NO_MEMORY;
     }
 
-    used_count = 0U;
-    max_entry = 0U;
-    for (block_index = 0U; block_index < context->header.blocks_in_image; ++block_index) {
-        entry = context->block_map[block_index];
-        if (imgfmt_vdi_block_is_unallocated(entry)) {
-            continue;
-        }
-        if (entry >= context->header.blocks_in_image) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        if (context->allocated_entries[entry] != 0U) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        context->allocated_entries[entry] = 1U;
-        used_count += 1U;
-        if (entry > max_entry) {
-            max_entry = entry;
-        }
+    status = imgfmt_vdi_block_map_data_end(
+        context,
+        context->block_map,
+        context->allocated_entries,
+        &data_end);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
-
-    if (used_count != context->header.blocks_allocated) {
+    if (data_end > context->host_io->size_bytes) {
         return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if (used_count != 0U) {
-        required_size = (uint64_t)context->header.offset_data +
-                        (((uint64_t)max_entry + 1U) * (uint64_t)context->total_block_span);
-        if (required_size > context->host_io->size_bytes) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
     }
     context->next_block_entry = 0U;
     while ((context->next_block_entry < context->header.blocks_in_image) &&

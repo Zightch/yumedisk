@@ -526,6 +526,7 @@ cache 改造开始前，介质路径和项目规则先被整理过一遍：
 | cache=false | 2.98 s | 2.86 s | −4% |
 | cache=true，压缩关 | 4.06 s | 2.87 s | −29% |
 | cache=true，压缩开 | 5.85 s | 2.90 s | −50% |
+| direct，压缩开 | 未取得稳定值 | 未取得稳定值 | – |
 | cache 相对 direct 的耗时 | +36% | +0.3% | 惩罚消失 |
 | cache 相对 direct 的读字节 | +25% | +0.0% | 不再扩大读取范围 |
 
@@ -750,7 +751,7 @@ L4 的传播与传输分离（r1）：
 > `block, 2x, 4x, 8x` 都是历史实验，已被 2026-12-02 的代码取代。当前实现是
 > `block → 4×block → configured`（默认 `4 KiB → 16 KiB → 32 KiB`，配置上限
 > `64 KiB`），见 `cache/src/cache/mod.rs` 的 `readahead_window` 与
-> [`docs/projects/cache/orchestration.md`](../projects/cache/orchestration.md)。
+> [`docs/projects/cache/orchestration.md`](../../projects/cache/orchestration.md)。
 
 ### 8.1 三版梯子
 
@@ -833,6 +834,7 @@ L4 的传播与传输分离（r1）：
 
 ## 10. 提交与分支状态
 
+- 整体起点是 alpha6.2 的 `ed69753c`（`chore(release): bump the product to alpha6.2 and components to 0.1.2.1`）；12-02 的 A/B 总结记录从该提交到 `feature/cache-readonly-diagnostics` 共 140 个提交。
 - 当前分支：`feature/cache-readonly-diagnostics`，HEAD `b133ab2e`。
 - master 停在 `1e409b88`（传输层 u32 改造）。
 - 分支领先 master 23 个提交，87 个文件，+5209 / −9814。
@@ -900,6 +902,8 @@ c12b448a refactor(cache): deduplicate the temp block indices and share the mater
    `docs/tmp/archive/2026-11-14-cache-cpu-pressure/`，代码无改动。
 8. **`pending_patches` 在生产路径没有入口。** 当前只在测试中使用；
    如果后续要支持排队 patch，需要先解决远端读失败撤销占位块时的丢写问题。
+9. **只读盘预览（C5–C8）未测。** 预览的只读盘 4 个组合没有铺图，因为 ro 镜像
+   是共享只读的，写入需要离线改盘；需要在 ro 镜像里预置图片后再测。
 
 ---
 
@@ -923,6 +927,9 @@ c12b448a refactor(cache): deduplicate the temp block indices and share the mater
 | 12-01 | `887889c3` | 预取改成 block, block, 2x, 4x, 8x |
 | 12-01 | `0182087a` | 第一次连续就读开始预取 |
 | 12-01 | `b133ab2e` | 三种梯子在 L3/L4 上的对比记录 |
+| 12-02 | `3556953f` | 第一次连续读直接跳到 4× 窗口（当前梯子 `block → 4×block → configured`） |
+
+12-02 的 A/B 复测还覆盖了以下未列入上表的服务端与介质栈提交：`cc0fd594` / `1566b4a7` / `e30b84d5`（文件盘映射段投递、大段读走 passive worker、媒体段统一到 copy worker）、`fd6d7581`（媒体栈去掉 SharedMemory）、`658f40b5`（回写错误向上传播，adopt 移出磁盘锁）、`c4690d0e` / `2b9e8d55` / `56082266`（服务端状态包、连接索引、`-c` 配置收敛）。复测数据见 [本地 L3 对比](../../validation/cache-l3-vs-preoptimization-2026-12-02.md) 与 [公网对比](../../validation/cache-public-vs-preoptimization-2026-12-02.md)。
 
 ### 12.2 相关文档索引
 

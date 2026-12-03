@@ -16,9 +16,13 @@
      AckedCount == TotalSeq 且 DirectCopiesPending == 0 时才离开
      PendingWrites，因此先记账的拷贝结束得早不会提前完成请求，最后一片先
      记账也不会抢在更早的拷贝前面摘除。
+   - 排水片段在 fill.c 的同一把锁内 DrainFragments++ 并多拿一份引用，payload
+     写完后 DrainFragments--。请求只能在 DirectCopiesPending == 0 且
+     DrainFragments == 0 时完成 SRB：两个计数都表示锁外仍在读
+     Request->Srb->DataBuffer 的持有者。
    - 摘除后队列所有权引用交给 DeferredWriteCompletions；拷贝自己的引用由
-     拷贝线程归还。reset 已把请求摘走（Queued 为假）时，最后一个拷贝负责
-     按 reset 写好的 FinalStatus 完成 SRB，Completed 挡住重复完成。 */
+     拷贝线程归还。摘除时还有拷贝或排水片段没落地（计数非零）时，只归还
+     队列所有权引用，由最后一个持有者完成 SRB，Completed 挡住重复完成。 */
 static
 NTSTATUS
 DiskSettleWriteAckRange(
@@ -118,7 +122,7 @@ DiskSettleWriteAckRange(
                    锁外归还队列所有权，由最后一个拷贝走 completeAborted 按
                    失败状态完成。每条路径各持有自己的引用，Completed 挡住
                    重复完成。
-                   “失败分片先到、成功拷贝后结束”由最后一个拷贝完成；
+                   “失败分片先到、成功拷贝后结束”由最后一个持有者完成；
                    “成功拷贝先结束、最后失败分片到达”时计数已为 0，由本
                    分支直接交给延迟完成链。 */
                 request->FinalStatus = Range->IoStatus;
@@ -126,7 +130,12 @@ DiskSettleWriteAckRange(
                 InterlockedExchange(&request->Queued, FALSE);
                 Disk->Queue.PendingWriteCount--;
                 DiskResetWriteSlotShapeLocked(&Disk->Queue);
-                if (request->DirectCopiesPending == 0) {
+                /* 还有拷贝或排水片段在使用 request / Srb->DataBuffer 时不能
+                   完成 SRB：只归还队列所有权引用，最后一个持有者按这里写好
+                   的 FinalStatus 完成。两个计数都只在本锁内增减，读到 0 就
+                   说明不会再有新的持有者。 */
+                if ((request->DirectCopiesPending == 0) &&
+                    (request->DrainFragments == 0)) {
                     completedRequest = request;
                 } else {
                     releaseQueueRef = TRUE;
@@ -135,23 +144,23 @@ DiskSettleWriteAckRange(
                        request->DirectCopiesPending == 0) {
                 /* 最后一笔不是 direct（或 direct 拷贝已在别的线程结束），
                    并且没有未完成的拷贝：现在才离开 PendingWrites。direct 的
-                   最后一笔刚加过计数，不会走到这里。 */
+                   最后一笔刚加过计数，不会走到这里。
+                   排水片段可能刚把 payload 写完、还没在锁内减计数，此时不能
+                   完成 SRB：摘除后只归还队列所有权引用，由最后一个排水片段
+                   完成。 */
                 RemoveEntryList(&request->Link);
                 InterlockedExchange(&request->Queued, FALSE);
                 Disk->Queue.PendingWriteCount--;
                 DiskResetWriteSlotShapeLocked(&Disk->Queue);
-                completedRequest = request;
+                if (request->DrainFragments == 0) {
+                    completedRequest = request;
+                } else {
+                    releaseQueueRef = TRUE;
+                }
             }
         }
     }
     KeReleaseSpinLock(&Disk->Queue.WriteQueueLock, oldIrql);
-
-    /* 失败分片先到、成功拷贝还没结束时，队列所有权在这里归还；请求至少
-       被一个尚未结束的拷贝引用撑着，最后一个拷贝会按 FinalStatus 完成 SRB。
-       从这里起不再访问 request。 */
-    if (releaseQueueRef) {
-        DiskReleaseWriteRequest(request);
-    }
 
     if (!NT_SUCCESS(rangeStatus)) {
         return rangeStatus;
@@ -194,17 +203,26 @@ DiskSettleWriteAckRange(
             if (InterlockedCompareExchange(&request->Queued, TRUE, TRUE) == TRUE) {
                 if (request->AckedCount == request->TotalSeq) {
                     /* 最后一个拷贝负责摘除：队列所有权引用交给延迟完成链，
-                       本线程只归还自己的拷贝引用。 */
+                       本线程只归还自己的拷贝引用。排水片段还在锁外写 payload
+                       时不能完成 SRB：摘除后只归还队列所有权引用，完成权
+                       留给最后一个排水片段。 */
                     RemoveEntryList(&request->Link);
                     InterlockedExchange(&request->Queued, FALSE);
                     Disk->Queue.PendingWriteCount--;
                     DiskResetWriteSlotShapeLocked(&Disk->Queue);
-                    removedByCopy = TRUE;
+                    if (request->DrainFragments == 0) {
+                        removedByCopy = TRUE;
+                    } else {
+                        releaseQueueRef = TRUE;
+                    }
                 }
             } else {
-                /* reset/失败路径已经摘走并写好 FinalStatus：由最后一个拷贝
-                   完成 SRB，本线程的引用交给完成路径归还。 */
-                completeAborted = TRUE;
+                /* reset/失败路径已经摘走并写好 FinalStatus：没有排水片段
+                   还在用 Srb->DataBuffer 时由本线程完成 SRB；否则本线程只
+                   归还拷贝引用，完成权留给最后一个排水片段。 */
+                if (request->DrainFragments == 0) {
+                    completeAborted = TRUE;
+                }
             }
         }
         KeReleaseSpinLock(&Disk->Queue.WriteQueueLock, oldIrql);
@@ -221,6 +239,13 @@ DiskSettleWriteAckRange(
         if (!NT_SUCCESS(copyStatus)) {
             rangeStatus = copyStatus;
         }
+    }
+
+    /* 终止路径还有别的持有者（拷贝或排水片段）时，队列所有权引用在这里
+       归还；最后一个持有者在各自的锁内复查“已离开队列且两个计数归零”后
+       完成 SRB。此后不再访问 request。 */
+    if (releaseQueueRef) {
+        DiskReleaseWriteRequest(request);
     }
 
     if (completedRequest != NULL) {

@@ -39,9 +39,6 @@
 
 resident 内部始终持有一整块大小的内存缓冲区，`valid_len` 只表达有效数据范围。
 
-`pending_patches` / `PendingPatch` / `enqueue_pending_patch` / `VictimHasPendingPatches`
-已从当前实现删除；历史设计记录见 `docs/progress/2026-05-31.md`，不代表当前行为。
-
 ## 对外接口
 
 | 接口 | 说明 |

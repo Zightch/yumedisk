@@ -133,7 +133,7 @@ Code 39（`CM_PROB_DRIVER_FAILED_LOAD`），Kernel-PnP 事件 219 状态 `0xC000
 强制模式，把旧交叉签名的驱动当成未签名拦截了。
 
 - 原因、事件字段和排除项见
-  [Windows驱动问题排查笔记 §3.13](../../docs/validation/Windows驱动问题排查笔记.md)。
+  [驱动内核组件测试范围 §驱动加载被 Code 39 拦截](../../docs/projects/driver/testing.md#驱动加载被-code-39-拦截)。
 - 开发机 / 测试机处理：运行 `windows/shared/Remove-WindowsDriverPolicy.ps1`
   （默认演练，`-Apply` 备份并删除，重启生效），或双击同目录
   `一键解除驱动安装限制.bat`。

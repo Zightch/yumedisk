@@ -23,4 +23,4 @@
 Policy 转入强制模式后，旧的 cross-signing 交叉签名（证书有效期 2013–2014 那种）会被当成
 未签名拦截：设备管理器 Code 39、内核状态 `0xC000026C`、代码完整性事件 3077。现象、策略 ID
 和开发机临时处理见
-[Windows驱动问题排查笔记 §3.13](../../../docs/validation/Windows驱动问题排查笔记.md)。
+[驱动内核组件测试范围 §驱动加载被 Code 39 拦截](../../../docs/projects/driver/testing.md#驱动加载被-code-39-拦截)。

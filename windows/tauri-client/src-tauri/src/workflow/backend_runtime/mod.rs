@@ -5,7 +5,7 @@ use backend_rust::ManagedDiskResponse;
 use backend_rust::ManagedDiskResponseType;
 use backend_rust::ManagedSessionNotice;
 use backend_rust::ManagedSessionNoticeType;
-use backend_rust::STOP_SETTLE_TIMEOUT;
+use backend_rust::STOP_ADOPT_TIMEOUT;
 use backend_rust::StopSettleOutcome;
 use serde::Serialize;
 
@@ -146,15 +146,17 @@ fn apply_target_removed(
                 AdoptAction::Settled(backend.settle_stop_pending(
                     target_id,
                     attempt,
-                    STOP_SETTLE_TIMEOUT,
+                    STOP_ADOPT_TIMEOUT,
                 ))
             } else {
                 /* 非 STOP 的 target 移除没有驱动在等 ack，只把 staging 交给
                    media，避免记录跟着 runtime 一起消失。 */
-                let _ = backend.adopt_managed_disk_staging(target_id, STOP_SETTLE_TIMEOUT);
+                let _ = backend.adopt_managed_disk_staging(target_id, STOP_ADOPT_TIMEOUT);
                 AdoptAction::None
             }
         },
+        /* 删盘入口自己也接管 staging（见 `release_disk_media`）；上面已经
+           先把记录取空，所以这里拿到的是空集合，不会双 adopt。 */
         |target_id| backend.remove_managed_disk_with_media(target_id, None),
     )
 }

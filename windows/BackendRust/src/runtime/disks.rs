@@ -17,6 +17,15 @@ use super::staging::{
     release_backlog_locked, wait_for_direct_write_targets, wait_for_media_instance,
 };
 
+/// 拆除一块盘时对 staging 里“已 ack、未提交”记录的处理方式。只有用户
+/// 明确确认丢弃未同步数据的网络盘冷拔用 `Discard`；其余拆除路径一律
+/// `Adopt`，记录交给介质自己的缓冲，不静默丢弃。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagingDisposition {
+    Adopt,
+    Discard,
+}
+
 impl BackendContext {
     pub(super) fn snapshot_disk_runtimes(&self) -> Vec<Arc<RwLock<DiskRuntime>>> {
         self.inner
@@ -119,7 +128,8 @@ impl BackendContext {
             }
             /* 媒体析构必须在盘锁外：NetworkMedia 的 Drop 要排空接管队列和
                cache，单盘最长可等十秒。这里与 remove_all 使用同一形状。 */
-            self.release_disk_media(&disk_runtime);
+            let media = self.release_disk_media(&disk_runtime, StagingDisposition::Adopt);
+            drop(media);
         }
         self.inner
             .disk_runtimes
@@ -297,9 +307,33 @@ impl BackendContext {
         )
     }
 
+    /// 应用侧拔出 / 删除盘的唯一入口。拆除前把 staging 里“已 ack、未提交”
+    /// 的记录交给介质接管，和 `close()` 走同一实现；返回的介质由调用方在
+    /// 盘锁外析构。要显式丢弃数据只能用
+    /// [`Self::cold_eject_managed_disk_with_media`]。
     pub fn remove_managed_disk_with_media(
         &self,
         target_id: u32,
+        out_error_text: Option<&mut String>,
+    ) -> Option<Box<dyn Media>> {
+        self.remove_managed_disk_with(target_id, StagingDisposition::Adopt, out_error_text)
+    }
+
+    /// 网络盘冷拔：用户已在数据损坏确认框里同意丢弃未同步数据后调用。
+    /// staging 里“已 ack、未提交”的记录和介质自己的 pending cache 一起
+    /// 丢弃，不再尝试写回远端。这是唯一允许不接管 staging 的拆除入口。
+    pub fn cold_eject_managed_disk_with_media(
+        &self,
+        target_id: u32,
+        out_error_text: Option<&mut String>,
+    ) -> Option<Box<dyn Media>> {
+        self.remove_managed_disk_with(target_id, StagingDisposition::Discard, out_error_text)
+    }
+
+    fn remove_managed_disk_with(
+        &self,
+        target_id: u32,
+        disposition: StagingDisposition,
         out_error_text: Option<&mut String>,
     ) -> Option<Box<dyn Media>> {
         let session = *self.inner.session.lock().expect("session poisoned");
@@ -338,17 +372,11 @@ impl BackendContext {
             }
         }
 
-        wait_for_media_instance(runtime.as_ref());
-        let media = {
+        {
             let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
             runtime_guard.lifecycle.handle = 0;
-            runtime_guard.staging.clear_locked();
-            runtime_guard
-                .media
-                .instance
-                .take()
-                .map(|media| Box::new(SharedMedia(media)) as Box<dyn Media>)
-        };
+        }
+        let media = self.release_disk_media(&runtime, disposition);
         self.erase_disk_runtime(target_id);
 
         let Some(media) = media else {
@@ -410,7 +438,8 @@ impl BackendContext {
             /* 锁内只做所有权转移：take 出 media 和尚未提交的记录。接管
                （可能阻塞在本机 I/O 或网络队列）和媒体析构（NetworkMedia 的
                Drop 最长约十秒）都在锁外做，不能挡住这块盘剩下的回调和退出。 */
-            self.release_disk_media(&runtime);
+            let media = self.release_disk_media(&runtime, StagingDisposition::Adopt);
+            drop(media);
             removed_target_ids.push(target_id);
         }
 
@@ -423,26 +452,36 @@ impl BackendContext {
         ok || closing
     }
 
-    /// 拆一块盘的介质：锁内只 `take()` 出 `Arc` 和 staging 记录，接管与析构
-    /// 都在锁外。`close()` 在 join 提交线程之后调用，所以这里取到的记录是
-    /// “已 ack、未拿到提交回执”的写；它们必须交给 media 的接管路径（与系统
-    /// 弹出同一入口），不能先 clear 掉。接管失败会带上 target 和片段数记日志。
-    fn release_disk_media(&self, runtime: &Arc<RwLock<DiskRuntime>>) {
+    /// 拆一块盘的唯一实现：锁内只 `take()` 出 `Arc`、staging 记录和
+    /// backlog 计数，接管与析构都在锁外。`close()`、应用侧拔出/删除、
+    /// 系统弹出删盘都走这里，差别只在 [`StagingDisposition`]。
+    ///
+    /// `Adopt` 把“已 ack、未拿到提交回执”的写交给 media 的接管路径（与系统
+    /// 弹出同一入口），不能静默丢弃；`Discard` 只给用户确认过数据损坏的
+    /// 网络盘冷拔用。返回的介质不在这里析构，调用方必须在盘锁外 drop。
+    fn release_disk_media(
+        &self,
+        runtime: &Arc<RwLock<DiskRuntime>>,
+        disposition: StagingDisposition,
+    ) -> Option<Box<dyn Media>> {
         let target_id = runtime
             .read()
             .expect("disk runtime poisoned")
             .metadata
             .target_id;
+        /* 提交线程会把介质实例借出（`media_copy_active`）；等它归还，否则
+           下面取不到实例，记录会被判成 media-not-available。 */
+        wait_for_media_instance(runtime);
         /* 关闸之后不会再有新的直写目标；等已经在微端口手里的目标回来，接管
            写和析构才不会撞上还在进行的裸指针拷贝。 */
         if !wait_for_direct_write_targets(runtime) {
             self.append_log(format!(
-                "[backend] close timed out waiting for direct writes, target={}",
+                "[backend] timed out waiting for direct writes, target={}",
                 target_id
             ));
         }
 
-        let (media, records) = {
+        let (media, records, moved_fragments) = {
             let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
             let records = runtime_guard.staging.take_all_locked();
             let moved_fragments: usize = records
@@ -450,15 +489,37 @@ impl BackendContext {
                 .map(|(_, record)| record.fragments.len())
                 .sum();
             release_backlog_locked(&mut runtime_guard, moved_fragments);
-            (runtime_guard.media.instance.take(), records)
+            (
+                runtime_guard.media.instance.take(),
+                records,
+                moved_fragments,
+            )
         };
+        let media = media.map(|media| Box::new(SharedMedia(media)) as Box<dyn Media>);
 
-        self.adopt_staged_records_on_close(target_id, media.as_deref(), records);
-        /* 锁已释放：NetworkMedia 的 Drop 在这里排空 cache/adopted 队列。 */
-        drop(media);
+        match disposition {
+            StagingDisposition::Adopt => {
+                self.adopt_staged_records(target_id, media.as_deref(), records);
+            }
+            StagingDisposition::Discard => {
+                if moved_fragments != 0 {
+                    self.append_log(format!(
+                        "[backend] cold eject discarded staged writes, target={}, fragments={}",
+                        target_id, moved_fragments
+                    ));
+                }
+                if let Some(media) = media.as_ref() {
+                    media.discard_pending();
+                }
+            }
+        }
+
+        /* 锁已释放：调用方 drop 时 NetworkMedia 在这里排空/丢弃 cache 和
+           adopted 队列。 */
+        media
     }
 
-    fn adopt_staged_records_on_close(
+    fn adopt_staged_records(
         &self,
         target_id: u32,
         media: Option<&dyn Media>,
@@ -480,7 +541,7 @@ impl BackendContext {
 
         let Some(media) = media else {
             self.append_log(format!(
-                "[backend] close dropped staged writes, target={}, fragments={}, reason=media-not-available",
+                "[backend] dropped staged writes, target={}, fragments={}, reason=media-not-available",
                 target_id, fragment_count
             ));
             return;
@@ -488,11 +549,11 @@ impl BackendContext {
 
         match media.adopt_pending(writes) {
             Ok(accepted) => self.append_log(format!(
-                "[backend] close handed off staged writes, target={}, fragments={}, accepted={}",
+                "[backend] handed off staged writes, target={}, fragments={}, accepted={}",
                 target_id, fragment_count, accepted
             )),
             Err(error) => self.append_log(format!(
-                "[backend] close failed to hand off staged writes, target={}, fragments={}, reason={}",
+                "[backend] failed to hand off staged writes, target={}, fragments={}, reason={}",
                 target_id,
                 fragment_count,
                 error.as_code()
@@ -591,16 +652,28 @@ impl BackendContext {
 }
 
 /// 弹出接管结果。`accepted` 是已经交给 media 的片段数，`remaining` 是 media
-/// 独立缓冲里还没写完的条数。
+/// 独立缓冲里还没写完的条数。系统弹出路径先回 ack 再刷盘，所以 ack 里的
+/// `remaining` 是接管时刻的采样，不代表 ack 之后才开始的写回结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdoptOutcome {
     pub accepted: u32,
     pub remaining: u32,
 }
 
-/// 驱动等系统弹出 ack 的预算。驱动侧按同一预算超时；宿主必须在预算内
-/// 完成 adopt + ack，所有宿主共用这一个常量。
-pub const STOP_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// 驱动从交付 `StopPending` 起等 `AdoptStagingAck` 的总预算，对应驱动侧
+/// `YUME_STOP_ACK_TIMEOUT_MS`（`stop.c` 的 3000）。宿主不拿它当自己的
+/// 等待上限，只用它约束下面 adopt 预算的取值。
+pub const STOP_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 宿主侧接管 staging 的预算。它只覆盖“把 staging 记录和介质取到调用方
+/// 手里”这一步所有权转移；阻塞的 `adopt_pending` 刷盘在回 ack 之后才做。
+/// 取 2 秒：比驱动的 3 秒少 1 秒，留给 100 ms 的事件轮询和 ack 传输，
+/// 与 `docs/protocols/driver-app/io-lifecycle.md` 的“应用侧接管等待上限
+/// 2 秒”是同一个数。所有宿主共用这一个常量。
+pub const STOP_ADOPT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_000);
+
+/* adopt 预算必须严格小于 ack 传输预算，否则宿主可能在驱动超时之后才回 ack。 */
+const _: () = assert!(STOP_ADOPT_TIMEOUT.as_millis() < STOP_ACK_TIMEOUT.as_millis());
 
 /// `settle_stop_pending` 的三种结果。`Adopted` 携带 media 已接受的片段数和
 /// 独立缓冲里仍未写完的条数，宿主据此决定是直接释放还是停泊继续同步。
@@ -612,9 +685,13 @@ pub enum StopSettleOutcome {
 }
 
 /// adopt + ack 的唯一实现。宿主调用 `BackendContext::settle_stop_pending`；
-/// 这里把两个外部动作做成闭包，测试可以直接注入成功、失败和老 attempt 的
-/// 驱动行为，而不需要打开 AppKernel 会话。
-pub fn settle_stop_pending_with<A, R>(
+/// 这里把外部动作做成闭包，测试可以直接注入成功、失败和老 attempt 的驱动
+/// 行为，而不需要打开 AppKernel 会话。
+///
+/// `adopt` 只做所有权转移并返回要回给驱动的结果，连同刷盘动作一起返回；
+/// 这里保证先 `report` 再执行刷盘。`adopt_pending` 一旦进入不可取消，
+/// 放在 ack 之前会把 ack 顶出驱动的 3 秒预算。
+pub fn settle_stop_pending_with<A, F, R>(
     target_id: u32,
     attempt: u32,
     timeout: std::time::Duration,
@@ -622,22 +699,28 @@ pub fn settle_stop_pending_with<A, R>(
     report: R,
 ) -> StopSettleOutcome
 where
-    A: FnOnce(u32, std::time::Duration) -> Option<AdoptOutcome>,
+    A: FnOnce(u32, std::time::Duration) -> Option<(AdoptOutcome, F)>,
+    F: FnOnce(),
     R: FnOnce(u32, u32, u32, u32, u32) -> bool,
 {
-    let Some(outcome) = adopt(target_id, timeout) else {
+    let Some((outcome, writeback)) = adopt(target_id, timeout) else {
         /* 接管失败也必须回 ack，驱动才能结束等待并保留 target。 */
         let _ = report(target_id, 1, 0, 0, attempt);
         return StopSettleOutcome::Rejected;
     };
 
-    if report(
+    let acked = report(
         target_id,
         0,
         outcome.accepted,
         outcome.remaining,
         attempt,
-    ) {
+    );
+    /* 记录的所有权已经转移，ack 也已经发出；刷盘失败不能再回退成失败 ack，
+       只能记日志。 */
+    writeback();
+
+    if acked {
         StopSettleOutcome::Adopted {
             accepted: outcome.accepted,
             remaining: outcome.remaining,
@@ -648,9 +731,9 @@ where
 }
 
 impl BackendContext {
-    /// 系统弹出路径的唯一收尾入口：把 staging 移交给 media，再带 attempt 回
-    /// ack，返回宿主可映射的三态结果。接管失败回非零 status；ack 没送到时
-    /// 记录已经在 media 里，调用方不能再保留 target。
+    /// 系统弹出路径的唯一收尾入口：先在预算内把 staging 的所有权转移出来，
+    /// 带 attempt 回 ack，再在 ack 之后执行可能阻塞的刷盘。接管失败回非零
+    /// status；ack 没送到时记录已经在 media 里，调用方不能再保留 target。
     pub fn settle_stop_pending(
         &self,
         target_id: u32,
@@ -661,7 +744,16 @@ impl BackendContext {
             target_id,
             attempt,
             timeout,
-            |target_id, timeout| self.adopt_managed_disk_staging(target_id, timeout),
+            |target_id, timeout| {
+                let pending = self.take_managed_disk_staging(target_id, timeout)?;
+                let outcome = pending.outcome_before_writeback();
+                Some((
+                    outcome,
+                    move || {
+                        let _ = pending.finish(self, true);
+                    },
+                ))
+            },
             |target_id, status, adopted, remaining, attempt| {
                 self.report_managed_disk_staging_adopted(
                     target_id, status, adopted, remaining, attempt,
@@ -670,22 +762,36 @@ impl BackendContext {
         )
     }
 
-    /// 系统弹出（START STOP UNIT, LoEj=1）路径：把 staging 里“已 ack、未提交”
-    /// 的记录整体移交给 media 的独立缓冲。只做所有权转移，不碰 cache、不写远端；
-    /// 失败时记录原样放回 staging 并返回 `None`，调用方按失败回 ack、不删除 target。
+    /// 系统弹出（START STOP UNIT, LoEj=1）的非 ack 路径：把 staging 里
+    /// “已 ack、未提交”的记录整体移交给 media。同步完成刷盘，失败时记录
+    /// 原样放回 staging 并返回 `None`。需要回驱动 ack 的路径用
+    /// `settle_stop_pending`，那里 ack 先于刷盘。
     pub fn adopt_managed_disk_staging(
         &self,
         target_id: u32,
         timeout: std::time::Duration,
     ) -> Option<AdoptOutcome> {
+        let pending = self.take_managed_disk_staging(target_id, timeout)?;
+        pending.finish(self, false)
+    }
+
+    /// 接管第一阶段：只在锁内做所有权转移（取走媒体实例、置
+    /// `media_copy_active`、把 staging 记录整体取出），必须在 ack 预算内完成。
+    /// 阻塞的写回不在这里做，见 `PendingAdoption::finish`。
+    fn take_managed_disk_staging(
+        &self,
+        target_id: u32,
+        timeout: std::time::Duration,
+    ) -> Option<PendingAdoption> {
         let runtime = self.find_disk_runtime(target_id)?;
         let deadline = std::time::Instant::now() + timeout;
+        /* 事件取走时就已过预算的路径不再开始接管：驱动已经按超时判定了，
+           这时转移所有权只会制造一个过期的 ack。 */
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
 
-        /* 第一阶段只在锁内做所有权转移：取走媒体实例、置 `media_copy_active`、
-           把 staging 记录整体取出。`adopt_pending` 可能要拷几百 MiB 并做
-           `FlushViewOfFile` / `sync_all`，不能放在 `DiskRuntime` 写锁里，
-           否则一次弹出会长时间挡住这块盘的所有读、写和提交。 */
-        let (media, records) = loop {
+        loop {
             match runtime.try_write() {
                 Ok(mut guard) => {
                     if guard.media_readers.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -705,7 +811,15 @@ impl BackendContext {
                             .store(true, std::sync::atomic::Ordering::Release);
 
                         let records = guard.staging.take_all_locked();
-                        break (media, records);
+                        let moved_fragments: usize =
+                            records.iter().map(|(_, record)| record.fragments.len()).sum();
+                        return Some(PendingAdoption {
+                            target_id,
+                            runtime: Arc::clone(&runtime),
+                            media,
+                            records,
+                            moved_fragments,
+                        });
                     }
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {}
@@ -716,50 +830,74 @@ impl BackendContext {
                 return None;
             }
             std::thread::sleep(std::time::Duration::from_micros(50));
-        };
+        }
+    }
+}
 
-        let moved_fragments: usize =
-            records.iter().map(|(_, record)| record.fragments.len()).sum();
-        /* 开始写回前先看预算：驱动侧按同一预算超时，预算已经用光时再开始落盘
-           只会产生一个过期的 ack。这时记录原样放回 staging、媒体放回 runtime，
-           按接管失败返回。`adopt_pending` 是阻塞调用，进入之后无法中途取消，
-           所以完成时即使已过 deadline 也不反过来报失败：数据已经交给媒体，
-           报“失败”会让记录既不在 staging 也不可恢复；ack 仍按接管结果发出，
-           驱动按 attempt 做最终判定。 */
-        let adopt_result = if std::time::Instant::now() < deadline {
-            let writes: Vec<(u64, Vec<u8>)> = records
-                .iter()
-                .flat_map(|(_, record)| record.fragments.values())
-                .map(|fragment| (fragment.disk_offset_bytes, fragment.payload().to_vec()))
-                .collect();
-            Some(media.adopt_pending(writes))
-        } else {
-            None
-        };
-        let remaining = media.adopted_count();
+/// 接管第二阶段所需的全部状态：记录已经离开 staging，介质实例也已经被
+/// 取到调用方手里，刷盘还没开始。
+struct PendingAdoption {
+    target_id: u32,
+    runtime: Arc<RwLock<DiskRuntime>>,
+    media: Arc<dyn Media>,
+    records: Vec<(u64, StagedWriteRecord)>,
+    moved_fragments: usize,
+}
+
+impl PendingAdoption {
+    /// 回 ack 时能给出的结果：所有片段的所有权都已转移，但写回还没开始，
+    /// 所以都算“尚未写完”。
+    fn outcome_before_writeback(&self) -> AdoptOutcome {
+        AdoptOutcome {
+            accepted: self.moved_fragments as u32,
+            remaining: self.moved_fragments as u32,
+        }
+    }
+
+    /// 执行 `adopt_pending` 写回/刷盘并归还介质实例。`handoff_reported`
+    /// 表示调用方已经把“接管成功”的 ack 发给了驱动：此时失败不能再把记录
+    /// 放回 staging（target 马上会被删除），只记日志；否则按失败回滚。
+    fn finish(self, context: &BackendContext, handoff_reported: bool) -> Option<AdoptOutcome> {
+        let writes: Vec<(u64, Vec<u8>)> = self
+            .records
+            .iter()
+            .flat_map(|(_, record)| record.fragments.values())
+            .map(|fragment| (fragment.disk_offset_bytes, fragment.payload().to_vec()))
+            .collect();
+        let adopt_result = self.media.adopt_pending(writes);
+        let remaining = self.media.adopted_count();
 
         /* 第二次取锁：接管期间 target 可能已被删除、session 可能已关闭，这些
            路径会把 runtime 从 `disk_runtimes` 摘掉。只有当它仍挂在同一个
            target 上时才允许把媒体放回去，否则等于复活一个已经被摘除的对象。 */
-        let mut guard = runtime.write().expect("disk runtime poisoned");
+        let mut guard = self.runtime.write().expect("disk runtime poisoned");
         guard
             .media_copy_active
             .store(false, std::sync::atomic::Ordering::Release);
 
-        if self.runtime_is_registered(target_id, &runtime) {
-            guard.media.instance = Some(media);
+        if context.runtime_is_registered(self.target_id, &self.runtime) {
+            guard.media.instance = Some(self.media);
             match adopt_result {
-                Some(Ok(accepted)) => {
+                Ok(accepted) => {
                     /* 记录已经离开 staging，计数必须同步扣减，
                     slot 缓冲随记录一起交给 media，不再回池。 */
-                    release_backlog_locked(&mut guard, moved_fragments);
+                    release_backlog_locked(&mut guard, self.moved_fragments);
                     Some(AdoptOutcome {
                         accepted: accepted as u32,
                         remaining: remaining as u32,
                     })
                 }
-                Some(Err(_)) | None => {
-                    guard.staging.restore_all_locked(records);
+                Err(error) => {
+                    if handoff_reported {
+                        context.append_log(format!(
+                            "[backend] adopt writeback failed after ack, target={}, fragments={}, reason={}",
+                            self.target_id,
+                            self.moved_fragments,
+                            error.as_code()
+                        ));
+                    } else {
+                        guard.staging.restore_all_locked(self.records);
+                    }
                     None
                 }
             }
@@ -770,15 +908,27 @@ impl BackendContext {
                离开 staging，报失败会让它们不可恢复）；ack 会由调用方按已摘除
                的 target 失败，宿主走 `AckLost` 释放路径。 */
             match adopt_result {
-                Some(Ok(accepted)) => Some(AdoptOutcome {
+                Ok(accepted) => Some(AdoptOutcome {
                     accepted: accepted as u32,
                     remaining: remaining as u32,
                 }),
-                _ => None,
+                Err(error) => {
+                    if handoff_reported {
+                        context.append_log(format!(
+                            "[backend] adopt writeback failed after ack, target={}, fragments={}, reason={}",
+                            self.target_id,
+                            self.moved_fragments,
+                            error.as_code()
+                        ));
+                    }
+                    None
+                }
             }
         }
     }
+}
 
+impl BackendContext {
     /// 重新取锁后确认 runtime 仍然挂在同一 target 上。target 删除和 session
     /// 清空都会把它从 `disk_runtimes` 摘掉；`target_id` 还可能被新盘复用，
     /// 所以比较 Arc 身份而不是只看 key 存在。

@@ -58,6 +58,13 @@ DiskDrainWriteSlots(
             batch->PendingAtFull = queue->PendingWriteCount;
         }
 
+        /* 从这里到 payload 写完，排水片段在锁外读 request->Srb->DataBuffer。
+           同一临界区内先拿一份引用并记 DrainFragments：reset / 拆除即使把
+           请求从 PendingWrites 摘走，也只能归还队列所有权引用，必须等这个
+           片段落地后才允许完成 SRB。 */
+        InterlockedIncrement(&request->ReferenceCount);
+        request->DrainFragments++;
+
         RtlZeroMemory(&batchSlot, sizeof(batchSlot));
         batchSlot.KernelVa = batch->ResultVa +
             YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
@@ -68,6 +75,7 @@ DiskDrainWriteSlots(
 
         {
             BOOLEAN complete;
+            BOOLEAN completeRequest;
             ULONG filledAfter;
             NTSTATUS completeStatus;
 
@@ -89,11 +97,13 @@ DiskDrainWriteSlots(
             }
 
             complete = FALSE;
+            completeRequest = FALSE;
             filledAfter = 0;
             completeStatus = STATUS_SUCCESS;
 
             KeAcquireSpinLock(&queue->WriteQueueLock, &oldIrql);
             batch->InFlight--;
+            request->DrainFragments--;
             /* 满批、被冲刷、被取消，三者任一成立且没有在写的槽，就在这里收摊。
                NextSlot 只增不减，所以此刻的 NextSlot 就是批里连续有效的槽数。 */
             if ((batch->InFlight == 0) &&
@@ -110,6 +120,14 @@ DiskDrainWriteSlots(
                 }
                 complete = TRUE;
             }
+            /* 请求已被 reset / 拆除摘走，且没有别的拷贝或片段仍在使用它：
+               最后一个排水片段负责完成 SRB。否则只归还本片段自己的引用，
+               完成权留给还在跑的最后一个持有者。 */
+            if ((request->DrainFragments == 0) &&
+                !request->Queued &&
+                (request->DirectCopiesPending == 0)) {
+                completeRequest = TRUE;
+            }
             KeReleaseSpinLock(&queue->WriteQueueLock, oldIrql);
 
             if (complete) {
@@ -119,6 +137,12 @@ DiskDrainWriteSlots(
                     filledAfter,
                     pendingAfter,
                     completeStatus);
+            }
+
+            if (completeRequest) {
+                DiskCompleteWriteRequest(DeviceExtension, request);
+            } else {
+                DiskReleaseWriteRequest(request);
             }
         }
     }
