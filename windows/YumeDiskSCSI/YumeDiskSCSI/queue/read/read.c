@@ -681,7 +681,6 @@ DiskApplyReadAck(
     KIRQL oldIrql;
     NTSTATUS commandStatus;
     NTSTATUS completionStatus;
-    NTSTATUS probeStatus;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     if (TargetId >= extension->MaxTargets || !DiskIsUsableTargetId(TargetId)) {
@@ -691,17 +690,6 @@ DiskApplyReadAck(
     disk = &extension->Disk[TargetId];
     InitializeListHead(&detachedRequests);
     commandStatus = STATUS_SUCCESS;
-
-    /* The host pointer is a user-mode address of the submitting process; this
-       path runs on that process's thread. Probe before the queue bookkeeping so
-       an invalid buffer fails the request through the normal ack error path. */
-    probeStatus = STATUS_SUCCESS;
-    if (NT_SUCCESS(IoStatus) && DataLength != 0u && KernelVa != 0ull) {
-        probeStatus = DiskProbeUserRange(
-            (PVOID)(ULONG_PTR)KernelVa,
-            DataLength,
-            FALSE);
-    }
 
     KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
     request = DiskFindReadRequestByEventIdLocked(&disk->Queue, EventId);
@@ -722,9 +710,6 @@ DiskApplyReadAck(
         } else if (DataLength != 0u && KernelVa == 0ull) {
             completionStatus = STATUS_INVALID_PARAMETER;
             commandStatus = STATUS_INVALID_PARAMETER;
-        } else if (!NT_SUCCESS(probeStatus)) {
-            completionStatus = probeStatus;
-            commandStatus = probeStatus;
         }
     }
 
@@ -737,8 +722,11 @@ DiskApplyReadAck(
     if (NT_SUCCESS(completionStatus)) {
         if (NT_SUCCESS(DiskQueryReadParentFinalStatus(parent)) &&
             DataLength != 0u) {
-            /* The probe above can go stale (the host can unmap between probe
-               and copy); report it as a buffer error instead of letting the
+            /* KernelVa is the KMDF proxy's system mapping of the output
+               buffer on the slot path, or the submitter's user address on the
+               direct endpoint. Do not ProbeForRead it: kernel addresses are
+               not user ranges and would be rejected. A stale mapping faults
+               the copy; report that as a buffer error instead of letting the
                fault bugcheck the box. The parent status is set before this
                fragment is settled so the final SRB carries the failure. */
             __try {

@@ -203,42 +203,6 @@ DiskCompleteScsiSrb(
     StorPortNotification(RequestComplete, DeviceExtension, Srb);
 }
 
-NTSTATUS
-DiskProbeUserRange(
-    _In_opt_ PVOID Base,
-    _In_ SIZE_T Length,
-    _In_ BOOLEAN Write
-)
-{
-    NTSTATUS status;
-
-    if (Length == 0u) {
-        return STATUS_SUCCESS;
-    }
-
-    if (Base == NULL) {
-        return STATUS_INVALID_USER_BUFFER;
-    }
-
-    /* ProbeForRead/ProbeForWrite only validate the range; the actual copy is
-       still wrapped in __try/__except by the callers so a buffer that goes
-       away between the probe and the copy reports a status instead of
-       bugchecking. Alignment is 1: the host pointers name byte ranges, not
-       structures. */
-    status = STATUS_SUCCESS;
-    __try {
-        if (Write) {
-            ProbeForWrite(Base, Length, 1u);
-        } else {
-            ProbeForRead(Base, Length, 1u);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        status = STATUS_INVALID_USER_BUFFER;
-    }
-
-    return status;
-}
-
 PVOID
 DiskDetachDiskStorage(
     _Inout_ PYUME_DISK Disk

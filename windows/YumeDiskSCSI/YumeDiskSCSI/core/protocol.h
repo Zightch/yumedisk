@@ -43,18 +43,6 @@ DiskClaimSessionLocked(
     _In_ const YUMEDISK_HEADER* Header
 );
 
-/* Probe a caller-supplied range before the miniport touches it. The host
-   pointers (KernelVa/SourceVa/MediaVa/PayloadVa) reach the miniport through the
-   direct control endpoint and are user-mode addresses of the submitting
-   process; both the probe and the copy run on that process's thread. Returns
-   STATUS_INVALID_USER_BUFFER when the range is not a valid user buffer. */
-NTSTATUS
-DiskProbeUserRange(
-    _In_opt_ PVOID Base,
-    _In_ SIZE_T Length,
-    _In_ BOOLEAN Write
-);
-
 /* 拆视图：只清 MediaBase/MediaSize 并返回旧基址，任何 IRQL 安全。旧视图由
    DiskQueueDetachedStorage 挂链，交给每盘的 PASSIVE work item 释放。 */
 PVOID

@@ -39,7 +39,6 @@ DiskSettleWriteAckRange(
     BOOLEAN completeAborted;
     BOOLEAN releaseQueueRef;
     ULONG seq;
-    NTSTATUS probeStatus;
 
     request = NULL;
     completedRequest = NULL;
@@ -57,11 +56,11 @@ DiskSettleWriteAckRange(
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* Direct ack 的地址和长度先校验。真正的拷贝要等锁内确认这是该 range 的
-       第一次结算；重复 ACK 只返回错误，不会再拷一次。
-       SourceVa/MediaVa 是提交进程的用户态地址（直连端点就在该进程线程上），
-       先 Probe 再记账：无效缓冲不进入 ack 状态机，避免把一次坏指针记成已
-       ack 的写。 */
+    /* Direct ack 的地址和长度先做范围校验。真正的拷贝要等锁内确认这是该
+       range 的第一次结算；重复 ACK 只返回错误，不会再拷一次。
+       SourceVa/MediaVa 在 slot 路径上是 KMDF proxy 给出的系统映射，在直连
+       端点上才是提交进程的用户地址，不能按用户范围 Probe；越界或失效由
+       下面的 __try 拷贝转成状态。 */
     copyDirect = ((Range->Flags & YUMEDISK_WRITE_ACK_FLAG_DIRECT) != 0u &&
         NT_SUCCESS(Range->IoStatus));
     if (copyDirect) {
@@ -70,21 +69,6 @@ DiskSettleWriteAckRange(
             Range->DataLength == 0u ||
             Range->DataLength > YUMEDISK_SCSI_MAX_TRANSFER_BYTES) {
             return STATUS_INVALID_PARAMETER;
-        }
-
-        probeStatus = DiskProbeUserRange(
-            (PVOID)(ULONG_PTR)Range->SourceVa,
-            (SIZE_T)Range->DataLength,
-            FALSE);
-        if (!NT_SUCCESS(probeStatus)) {
-            return probeStatus;
-        }
-        probeStatus = DiskProbeUserRange(
-            (PVOID)(ULONG_PTR)Range->MediaVa,
-            (SIZE_T)Range->DataLength,
-            TRUE);
-        if (!NT_SUCCESS(probeStatus)) {
-            return probeStatus;
         }
     }
 
@@ -181,10 +165,10 @@ DiskSettleWriteAckRange(
     if (copyCounted) {
         NTSTATUS copyStatus;
 
-        /* Probe 之后宿主仍可能撤销这段映射：真正的拷贝包在 __try 里，异常
-           按 STATUS_INVALID_USER_BUFFER 上报，不把内核打到蓝屏。记账顺序
-           不变：这一 range 已经按第一次结算记进 ack 位图，失败只改变返回
-           给应用的 range 状态。 */
+        /* 这段地址可能是 KMDF proxy 的系统映射，也可能是直连端点的用户
+           地址；失效时由 __try 转成 STATUS_INVALID_USER_BUFFER 上报，
+           不把内核打到蓝屏。记账顺序不变：这一 range 已经按第一次结算
+           记进 ack 位图，失败只改变返回给应用的 range 状态。 */
         copyStatus = STATUS_SUCCESS;
         __try {
             RtlCopyMemory(
