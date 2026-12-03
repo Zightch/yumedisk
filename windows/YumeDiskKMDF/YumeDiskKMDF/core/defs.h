@@ -100,6 +100,9 @@ typedef struct _CTRL_FILE_CONTEXT {
     /* Close entry that owns the current close: normal file cleanup or the
        watchdog. Kept for the debug close-fault snapshot. */
     ULONG CloseSource;
+    /* Debug-only fault injection: close deliberately drops owner releases so
+       the verification path is exercised. Never set in release builds. */
+    BOOLEAN TestDropSlotRelease;
     PCTRL_TRANSPORT_RUNTIME TransportRuntime;
     PCTRL_ASYNC_SLOT_REQUEST PendingEventSlots[YUMEDISK_MAX_TARGETS];
     /* Filled immediately before a debug close-failure bugcheck; the bugcheck

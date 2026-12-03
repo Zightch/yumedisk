@@ -4,6 +4,7 @@
 #include "..\transport\runtime.h"
 #include "..\transport\transport.h"
 #include "close\fault.h"
+#include "close\inject.h"
 
 #define CTRL_SESSION_WATCHDOG_TIMEOUT_MS 10000u
 /* Debug builds bound each close stage and turn a timeout or a non-zero owner
@@ -79,6 +80,11 @@ ControlSessionCreateResources(
         KeInitializeEvent(&FileContext->CloseDoneEvent, NotificationEvent, FALSE);
         RtlZeroMemory(FileContext->PendingEventSlots, sizeof(FileContext->PendingEventSlots));
         RtlZeroMemory(&FileContext->CloseFault, sizeof(FileContext->CloseFault));
+#if DBG
+        /* Read the fault-injection switch once per file object, before any slot
+           is posted, so the test can observe a residual at close time. */
+        FileContext->TestDropSlotRelease = ControlCloseTestDropSlotRelease();
+#endif
         InterlockedExchange(&FileContext->State, CtrlSessionStateInvalid);
         FileContext->TransportRuntime = NULL;
         FileContext->ControlSubmitRoutine = 0ull;
@@ -268,6 +274,14 @@ ControlSessionCloseOwner(
 #if DBG
     cleanupTimeout = CTRL_SESSION_CLOSE_BUDGET_MS;
     verifyTimeout = CTRL_SESSION_CLOSE_VERIFY_MS;
+    {
+        ULONG testTimeout;
+
+        if (ControlCloseTestOverrideTimeout(&testTimeout)) {
+            cleanupTimeout = testTimeout;
+        }
+        FileContext->TestDropSlotRelease = ControlCloseTestDropSlotRelease();
+    }
 #else
     cleanupTimeout = CTRL_WAIT_INFINITE_MS;
     verifyTimeout = CTRL_WAIT_INFINITE_MS;
@@ -693,6 +707,14 @@ ControlSessionReleaseSlot(
     if (SessionContext == NULL) {
         return;
     }
+
+#if DBG
+    if (SessionContext->TestDropSlotRelease) {
+        /* Debug fault injection: keep the owner counted so the close
+           verification observes a residual instead of a clean drain. */
+        return;
+    }
+#endif
 
     if (InterlockedDecrement(&SessionContext->PendingSlotCount) == 0) {
         KeSetEvent(&SessionContext->PendingSlotZeroEvent, IO_NO_INCREMENT, FALSE);
