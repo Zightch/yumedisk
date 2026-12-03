@@ -1,8 +1,9 @@
 #ifndef YUMEDISK_MKFS_FORMATTER_H
 #define YUMEDISK_MKFS_FORMATTER_H
 
-#include "../backend/file/file.h"
 #include "../common.h"
+
+#include <img/img_file.h>
 
 typedef struct mkfs_formatter {
     mkfs_fs_kind fs_kind;

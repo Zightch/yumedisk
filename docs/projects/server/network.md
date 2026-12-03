@@ -280,6 +280,31 @@ gateway 当前实现策略为：
 - heartbeat 合并、覆盖发送或单槽位去重
 - 为极差网络保活
 
+## 运行时结构
+
+- `server` 的 writer、heartbeat 和 reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
+- client 连接看门狗与 storer link 看门狗共用 `server/internal/heartbeat.Watchdog`；两处只保留各自的超时常量和错误文案，不再各持一份 ticker/stop 实现。
+- `server/internal/frame` 只做帧定界：`ReadFrameInto` 读 4 字节长度和 payload，`WriteFrame` 写长度和 payload；不 import `proto`、`session` 或存储。
+- `server/internal/sessionio.Runtime` 是连接级会话运行时。`read_loop.go` 的读循环只做 `frame.ReadFrameInto` -> `frameclass.ClassifyFrame` -> 投递到 heartbeat、lifecycle 或 data lane -> 下一轮读；投递只入队并返回。`runtime.go` 持有连接、writer 和生命周期状态，`lane/` 下的 heartbeat 与 lifecycle 通过窄接口各自消费控制帧。
+- `server/internal/sessionio/frameclass.ClassifyFrame` 是业务连接的唯一 frame 分类入口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 校验，并把已解析的 `Frame` 交给 lane。
+- client connection、storer link 和 gateway-storer reader 共用 `frame.ReadFrameInto`、`sessionio/frameclass.ClassifyFrame`、`sessionio/writer.PriorityWriter` 和统一协议错误处理；client/whole 通过现有 Gateway client runtime 装配，gateway-storer 保留 pending response 与 notice queue 的业务职责。
+- `server/internal/sessionio/writer.PriorityWriter` 是常驻单步 physical writer；每轮只取一个完整 payload，交给 `frame.WriteFrame` 写入 socket。normal、urgent、heartbeat 三个队列容量分别为 64、16、4；urgent 连续发送 8 帧后让出一帧 normal。
+- `server/internal/sessionio/capacity.Estimator` 由 runtime 持有，按连接采样带宽；sessionio 不把带宽状态复制到 transport。
+- pause 状态有两个持有者，职责不同：`server/internal/session.Record.Paused` 是逻辑 session 的生命周期状态，由 session manager 的 `SetPaused` 写入，数据请求准入在这里拒绝；`sessionio/writer.PriorityWriter.pausedSessions` 是单条连接上的输出闸，只暂停该 session 已排队的 normal 帧，其他 session 继续发送。`Runtime.SetSessionPaused` 只把后者转发给 writer。
+- server 的 data admission 是有界队列语义：`read_loop.go` 先占用准入槽，再把 data 帧交给 `data_scheduler.go`；scheduler 启动固定数量的 data worker。读之间可以并行；同一 session 的写保持单飞，并且要等该 session 已准入的读排空。队列满时读循环阻塞在准入槽上，不隐式 drain，也不允许无限扩容 payload 内存。容量与 worker 数见 [当前连接层发送优先级约定](#当前连接层发送优先级约定)。
+- data scheduler 的停止条件固定为：每轮先调用 `dispatchDataTask` 直到没有可运行任务；没有任务时阻塞在 `done`、idle 请求、新 data 帧和 completion 四个来源上。`r.done` 关闭后 scheduler 返回；data worker 在 `r.done` 关闭或 handler 返回 `context.Canceled` / `context.DeadlineExceeded` 时退出。
+- close barrier 由 `close_barrier.go` 持有：读循环收到 `SessionCloseNotice` 后先登记该 session 的 barrier，data worker 在调用 handler 前等待 barrier；lifecycle lane 处理完 close 帧后关闭 barrier。close 前已准入的响应在 `sessionClosed` 之后不再写回连接。
+
+### 暂停/恢复测试范围
+
+`SetSessionPaused` / `PriorityWriter.pausedSessions` 当前没有直接测试（`server/internal/sessionio/**` 的 `_test.go` 零命中）；本轮不补自动化测试。这是已决定范围，不是待补缺口。
+
+回归固定为：
+
+- `cd server && go test ./...` 全绿。
+- 手工执行 pause 后流水线读超过 64 帧：client 先发 `SessionPause`，在暂停期间连续发读请求超过 64 帧，再在同一连接发 `SessionResume`。判定：暂停 session 的帧只计入自己的上限（`pausedSessionQueueCapacity`，当前 1024），不占共享 normal 的 64 配额；读循环不阻塞在准入槽；`SessionResume` 仍能被读入并恢复发送；连接不被 watchdog 断开。
+- close 路径与 `failPending` 后 `pausedSessions` 清空，暂停态没有跨连接残留。
+
 ## storage I/O 取消范围
 
 server 的数据流水线通过 `context.Context` 取消未完成请求，但取消能力取决于 storage backend 是否提供可中断的 I/O 能力：

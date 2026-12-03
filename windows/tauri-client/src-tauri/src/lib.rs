@@ -323,6 +323,8 @@ pub fn run() {
             commands::window::notify_main_window_ready,
             commands::config::query_backend_defaults,
             commands::config::query_app_session_config,
+            commands::config::load_client_theme,
+            commands::config::save_client_theme,
             commands::diagnostics::query_diagnostic_status,
             commands::diagnostics::start_diagnostics,
             commands::diagnostics::stop_diagnostics,

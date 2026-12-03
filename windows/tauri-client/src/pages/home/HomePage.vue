@@ -14,8 +14,9 @@ import { useHomeBootstrap } from "../../features/homeBootstrap/useHomeBootstrap"
 import { useRemoveDiskFlow } from "../../features/removeDisk/useRemoveDiskFlow";
 import AppSessionStatusDialog from "../../features/appSessionStatus/AppSessionStatusDialog.vue";
 import CreateNetworkDiskDialog from "../../features/createNetworkDisk/CreateNetworkDiskDialog.vue";
-import { DEFAULT_THEME, applyTheme, type AppTheme } from "../../shared/theme/theme";
+import { applyTheme, type AppTheme } from "../../shared/theme/theme";
 import { getErrorMessage } from "../../shared/api/appSessionClient";
+import { saveClientTheme } from "../../shared/api/themeClient";
 import { retryInvalidNetworkDisks } from "../../shared/api/diskClient";
 import AppHeader from "../../widgets/AppHeader/AppHeader.vue";
 import DiskListPanel from "../../widgets/DiskListPanel/DiskListPanel.vue";
@@ -27,7 +28,6 @@ const editDiskVisible = ref(false);
 const settingsVisible = ref(false);
 const appSessionStatusVisible = ref(false);
 const editingDisk = ref<HomeDiskListItem | null>(null);
-const currentTheme = ref<AppTheme>({ ...DEFAULT_THEME });
 
 const {
   actionLoadingPreviewId,
@@ -38,15 +38,18 @@ const {
 } = useBrowserImportPreviewFlow();
 
 const {
-  actionLoadingDiskId,
+  actionLoadingDiskIds,
   autoMountCount,
+  clientTheme,
   diskDisplayPhase,
   errorText,
+  finishAction,
   handleMountDisk: runMountDisk,
   loadHomeDiskList,
   loading,
   retryOpenAppSessionFlow,
   runtimeDisks,
+  startAction,
   appSessionPhase,
   appSessionStatusText,
 } = useHomeBootstrap();
@@ -65,14 +68,18 @@ const retryInvalidDisabled = computed(
   () => appSessionPhase.value !== "ready" || retryInvalidLoading.value || retryInvalidCount.value === 0,
 );
 const { removeDisk } = useRemoveDiskFlow({
-  actionLoadingDiskId,
+  actionLoadingDiskIds,
+  finishAction,
   loadHomeDiskList,
+  startAction,
 });
 const { handleEjectDisk } = useEjectDiskFlow({
-  actionLoadingDiskId,
+  actionLoadingDiskIds,
+  finishAction,
   interactionDisabled,
   loadHomeDiskList,
   runtimeDisks,
+  startAction,
 });
 
 function handleOpenMemoryCreate() {
@@ -209,9 +216,15 @@ async function handleRetryAppSession() {
   await retryOpenAppSessionFlow();
 }
 
-function handleThemeChanged(theme: AppTheme) {
-  currentTheme.value = theme;
+async function handleThemeChanged(theme: AppTheme) {
+  clientTheme.value = theme;
   applyTheme(theme);
+
+  try {
+    await saveClientTheme(theme);
+  } catch {
+    ElMessage.warning("主题已应用但未能保存");
+  }
 }
 
 async function handleDismissBrowserImportPreview() {
@@ -254,7 +267,7 @@ async function handleConfirmBrowserImportPreview() {
         :retry-invalid-disabled="retryInvalidDisabled"
         :interaction-disabled="interactionDisabled"
         :error-text="errorText"
-        :action-loading-disk-id="actionLoadingDiskId"
+        :action-loading-disk-ids="actionLoadingDiskIds"
         @retry-invalid="handleRetryInvalidNetworkDisks"
         @mount="handleMountDisk"
         @eject="handleEjectDisk"
@@ -267,7 +280,7 @@ async function handleConfirmBrowserImportPreview() {
 
   <SettingsPage
     v-model="settingsVisible"
-    :theme="currentTheme"
+    :theme="clientTheme"
     @update:theme="handleThemeChanged"
   />
   <AppSessionStatusDialog

@@ -113,16 +113,6 @@ AK_STATUS AkProtocolMessageReset(
     return AK_STATUS_SUCCESS;
 }
 
-ULONG AkProtocolWriteAckBatchPayloadSize(
-    UINT32 range_count)
-{
-    if (range_count == 0u) {
-        return 0u;
-    }
-
-    return YUMEDISK_WRITE_ACK_BATCH_SIZE(range_count);
-}
-
 AK_STATUS AkProtocolPrepareReadBatch(
     AK_PROTOCOL_MESSAGE_BUFFER* request,
     UINT64 session_id,
@@ -316,48 +306,6 @@ AK_STATUS AkProtocolPreparePostEventSlot(
         tx_id,
         target_id,
         0u);
-}
-
-AK_STATUS AkProtocolPrepareWriteAckBatch(
-    AK_PROTOCOL_MESSAGE_BUFFER* request,
-    UINT64 session_id,
-    UINT32 target_id,
-    const YUMEDISK_WRITE_ACK_RANGE* ranges,
-    UINT32 range_count)
-{
-    ULONG payload_length;
-    PYUMEDISK_WRITE_ACK_BATCH payload;
-    AK_STATUS status;
-
-    payload_length = AkProtocolWriteAckBatchPayloadSize(range_count);
-    status = AkProtocolMessageReset(
-        request,
-        YumeDiskCommandWriteAckBatch,
-        payload_length,
-        session_id,
-        0ull,
-        target_id,
-        0u);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    if (range_count == 0u) {
-        return AK_STATUS_SUCCESS;
-    }
-
-    if (ranges == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    payload = (PYUMEDISK_WRITE_ACK_BATCH)request->Message->Payload;
-    payload->RangeCount = range_count;
-    payload->Reserved = 0u;
-    (void)memcpy(
-        payload->Ranges,
-        ranges,
-        (size_t)range_count * sizeof(YUMEDISK_WRITE_ACK_RANGE));
-    return AK_STATUS_SUCCESS;
 }
 
 AK_STATUS AkProtocolAsyncIoInitialize(

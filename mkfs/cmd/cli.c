@@ -30,19 +30,19 @@ static mkfs_status parse_u32(const char* text, uint32_t* value) {
     unsigned long parsed;
 
     if ((text == NULL) || (value == NULL) || (text[0] == '\0')) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     parsed = strtoul(text, &end, 10);
     if ((end == NULL) || (*end != '\0')) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (parsed > 0xFFFFFFFFUL) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     *value = (uint32_t)parsed;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status parse_u64(const char* text, uint64_t* value) {
@@ -51,7 +51,7 @@ static mkfs_status parse_u64(const char* text, uint64_t* value) {
     unsigned __int64 parsed;
 
     if ((text == NULL) || (value == NULL) || (text[0] == '\0')) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     parsed = _strtoui64(text, &end, 10);
@@ -59,17 +59,17 @@ static mkfs_status parse_u64(const char* text, uint64_t* value) {
     unsigned long long parsed;
 
     if ((text == NULL) || (value == NULL) || (text[0] == '\0')) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     parsed = strtoull(text, &end, 10);
 #endif
     if ((end == NULL) || (*end != '\0')) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     *value = (uint64_t)parsed;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_fs_kind parse_fs_kind(const char* text) {
@@ -113,15 +113,15 @@ static img_format_kind parse_image_format(const char* text) {
 
 mkfs_status mkfs_validate_ntfs_image_size(const mkfs_options* options, uint64_t image_size_bytes) {
     if (options == NULL) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (options->fs_kind != MKFS_FS_NTFS) {
-        return MKFS_STATUS_OK;
+        return IMG_STATUS_OK;
     }
     if (image_size_bytes < NTFS_MIN_IMAGE_SIZE_BYTES) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status validate_ntfs_options(const mkfs_options* options) {
@@ -130,20 +130,20 @@ static mkfs_status validate_ntfs_options(const mkfs_options* options) {
     mkfs_status status;
 
     if ((options == NULL) || (options->fs_kind != MKFS_FS_NTFS)) {
-        return MKFS_STATUS_OK;
+        return IMG_STATUS_OK;
     }
     if ((options->sector_size != 512U) && (options->sector_size != 4096U)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (!options->has_new_size) {
         /* The image size is checked after the existing file is opened. */
-        return MKFS_STATUS_OK;
+        return IMG_STATUS_OK;
     }
     if (!mkfs_compute_new_size_bytes(options->new_size_mib, &new_size_bytes)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     status = mkfs_partition_build_layout(options, new_size_bytes, &layout);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
     return mkfs_validate_ntfs_image_size(options, new_size_bytes);
@@ -151,27 +151,27 @@ static mkfs_status validate_ntfs_options(const mkfs_options* options) {
 
 static mkfs_status validate_options(const mkfs_options* options) {
     if ((options == NULL) || (options->path == NULL) || (options->path[0] == '\0')) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (options->fs_kind == MKFS_FS_INVALID) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (options->partition_kind == MKFS_PARTITION_INVALID) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if ((options->image_format != IMG_FORMAT_AUTO) &&
         (options->image_format != IMG_FORMAT_RAW) &&
         (options->image_format != IMG_FORMAT_VDI)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if ((!is_power_of_two_u32(options->sector_size)) || (options->sector_size < 512U) || (options->sector_size > 4096U)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (options->align_sectors == 0U) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (options->has_new_size && (options->new_size_mib == 0U)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     return validate_ntfs_options(options);
 }
@@ -180,7 +180,7 @@ mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
     int index;
 
     if (options == NULL) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     memset(options, 0, sizeof(*options));
@@ -193,7 +193,7 @@ mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
         const char* argument = argv[index];
 
         if ((strcmp(argument, "--help") == 0) || (strcmp(argument, "-h") == 0)) {
-            return MKFS_STATUS_USAGE;
+            return IMG_STATUS_USAGE;
         }
         if ((strcmp(argument, "--yes") == 0) || (strcmp(argument, "-y") == 0)) {
             options->assume_yes = 1;
@@ -201,52 +201,52 @@ mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
         }
         if ((strcmp(argument, "--fs") == 0) || (strcmp(argument, "-f") == 0)) {
             if ((index + 1) >= argc) {
-                return MKFS_STATUS_INVALID_ARGUMENT;
+                return IMG_STATUS_INVALID_ARGUMENT;
             }
             options->fs_kind = parse_fs_kind(argv[++index]);
             continue;
         }
         if ((strcmp(argument, "--path") == 0) || (strcmp(argument, "-p") == 0)) {
             if ((index + 1) >= argc) {
-                return MKFS_STATUS_INVALID_ARGUMENT;
+                return IMG_STATUS_INVALID_ARGUMENT;
             }
             options->path = argv[++index];
             continue;
         }
         if ((strcmp(argument, "--format") == 0) || (strcmp(argument, "-F") == 0)) {
             if ((index + 1) >= argc) {
-                return MKFS_STATUS_INVALID_ARGUMENT;
+                return IMG_STATUS_INVALID_ARGUMENT;
             }
             options->image_format = parse_image_format(argv[++index]);
             continue;
         }
         if ((strcmp(argument, "--sector-size") == 0) || (strcmp(argument, "-s") == 0)) {
-            if (((index + 1) >= argc) || (parse_u32(argv[++index], &options->sector_size) != MKFS_STATUS_OK)) {
-                return MKFS_STATUS_INVALID_ARGUMENT;
+            if (((index + 1) >= argc) || (parse_u32(argv[++index], &options->sector_size) != IMG_STATUS_OK)) {
+                return IMG_STATUS_INVALID_ARGUMENT;
             }
             continue;
         }
         if ((strcmp(argument, "--align") == 0) || (strcmp(argument, "-a") == 0)) {
-            if (((index + 1) >= argc) || (parse_u32(argv[++index], &options->align_sectors) != MKFS_STATUS_OK)) {
-                return MKFS_STATUS_INVALID_ARGUMENT;
+            if (((index + 1) >= argc) || (parse_u32(argv[++index], &options->align_sectors) != IMG_STATUS_OK)) {
+                return IMG_STATUS_INVALID_ARGUMENT;
             }
             continue;
         }
         if ((strcmp(argument, "--partition") == 0) || (strcmp(argument, "-P") == 0)) {
             if ((index + 1) >= argc) {
-                return MKFS_STATUS_INVALID_ARGUMENT;
+                return IMG_STATUS_INVALID_ARGUMENT;
             }
             options->partition_kind = parse_partition_kind(argv[++index]);
             continue;
         }
         if ((strcmp(argument, "--new") == 0) || (strcmp(argument, "-n") == 0)) {
-            if (((index + 1) >= argc) || (parse_u64(argv[++index], &options->new_size_mib) != MKFS_STATUS_OK)) {
-                return MKFS_STATUS_INVALID_ARGUMENT;
+            if (((index + 1) >= argc) || (parse_u64(argv[++index], &options->new_size_mib) != IMG_STATUS_OK)) {
+                return IMG_STATUS_INVALID_ARGUMENT;
             }
             options->has_new_size = 1;
             continue;
         }
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     return validate_options(options);

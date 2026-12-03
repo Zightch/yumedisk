@@ -47,24 +47,24 @@ static mkfs_status query_file_size(FILE* stream, uint64_t* size_bytes) {
 
     current = tell_file(stream);
     if (current < 0) {
-        return MKFS_STATUS_IO_ERROR;
+        return IMG_STATUS_IO_ERROR;
     }
     if (seek_file(stream, 0U) != 0) {
-        return MKFS_STATUS_IO_ERROR;
+        return IMG_STATUS_IO_ERROR;
     }
     if (seek_file_end(stream) != 0) {
-        return MKFS_STATUS_IO_ERROR;
+        return IMG_STATUS_IO_ERROR;
     }
     end = tell_file(stream);
     if (end < 0) {
-        return MKFS_STATUS_IO_ERROR;
+        return IMG_STATUS_IO_ERROR;
     }
     if (seek_file(stream, (uint64_t)current) != 0) {
-        return MKFS_STATUS_IO_ERROR;
+        return IMG_STATUS_IO_ERROR;
     }
 
     *size_bytes = (uint64_t)end;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static int file_exists(const char* path) {
@@ -80,7 +80,7 @@ static mkfs_status resize_file_quick(FILE* stream, uint64_t target_size, uint64_
     static const uint8_t zero = 0U;
 
     if (target_size == current_size) {
-        return MKFS_STATUS_OK;
+        return IMG_STATUS_OK;
     }
     if (target_size == 0U) {
 #if defined(_WIN32)
@@ -88,30 +88,30 @@ static mkfs_status resize_file_quick(FILE* stream, uint64_t target_size, uint64_
         LARGE_INTEGER position;
 
         if (handle == INVALID_HANDLE_VALUE) {
-            return MKFS_STATUS_IO_ERROR;
+            return IMG_STATUS_IO_ERROR;
         }
         position.QuadPart = 0;
         if (!SetFilePointerEx(handle, position, NULL, FILE_BEGIN)) {
-            return MKFS_STATUS_IO_ERROR;
+            return IMG_STATUS_IO_ERROR;
         }
         if (!SetEndOfFile(handle)) {
-            return MKFS_STATUS_IO_ERROR;
+            return IMG_STATUS_IO_ERROR;
         }
 #else
         if (ftruncate(fileno(stream), 0) != 0) {
-            return MKFS_STATUS_IO_ERROR;
+            return IMG_STATUS_IO_ERROR;
         }
 #endif
-        return MKFS_STATUS_OK;
+        return IMG_STATUS_OK;
     }
     if (target_size > current_size) {
         if (seek_file(stream, target_size - 1U) != 0) {
-            return MKFS_STATUS_IO_ERROR;
+            return IMG_STATUS_IO_ERROR;
         }
         if (fwrite(&zero, 1U, 1U, stream) != 1U) {
-            return MKFS_STATUS_IO_ERROR;
+            return IMG_STATUS_IO_ERROR;
         }
-        return MKFS_STATUS_OK;
+        return IMG_STATUS_OK;
     }
 #if defined(_WIN32)
     {
@@ -119,56 +119,56 @@ static mkfs_status resize_file_quick(FILE* stream, uint64_t target_size, uint64_
         LARGE_INTEGER position;
 
         if (handle == INVALID_HANDLE_VALUE) {
-            return MKFS_STATUS_IO_ERROR;
+            return IMG_STATUS_IO_ERROR;
         }
         position.QuadPart = (__int64)target_size;
         if (!SetFilePointerEx(handle, position, NULL, FILE_BEGIN)) {
-            return MKFS_STATUS_IO_ERROR;
+            return IMG_STATUS_IO_ERROR;
         }
         if (!SetEndOfFile(handle)) {
-            return MKFS_STATUS_IO_ERROR;
+            return IMG_STATUS_IO_ERROR;
         }
     }
 #else
     if (ftruncate(fileno(stream), (off_t)target_size) != 0) {
-        return MKFS_STATUS_IO_ERROR;
+        return IMG_STATUS_IO_ERROR;
     }
 #endif
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status stdio_file_read_at(img_io* io, uint64_t offset, void* data, size_t length) {
     img_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     context = (img_stdio_file_context*)io->context;
     if (seek_file(context->stream, offset) != 0) {
-        return MKFS_STATUS_IO_ERROR;
+        return IMG_STATUS_IO_ERROR;
     }
     if (fread(data, 1U, length, context->stream) != length) {
-        return MKFS_STATUS_IO_ERROR;
+        return IMG_STATUS_IO_ERROR;
     }
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status stdio_file_write_at(img_io* io, uint64_t offset, const void* data, size_t length) {
     img_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     context = (img_stdio_file_context*)io->context;
     if (seek_file(context->stream, offset) != 0) {
-        return MKFS_STATUS_IO_ERROR;
+        return IMG_STATUS_IO_ERROR;
     }
     if (fwrite(data, 1U, length, context->stream) != length) {
-        return MKFS_STATUS_IO_ERROR;
+        return IMG_STATUS_IO_ERROR;
     }
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status stdio_file_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8_t value) {
@@ -179,42 +179,42 @@ static mkfs_status stdio_file_fill_range(img_io* io, uint64_t offset, uint64_t l
     while (length > 0U) {
         size_t chunk = (length > (uint64_t)sizeof(buffer)) ? sizeof(buffer) : (size_t)length;
         status = stdio_file_write_at(io, offset, buffer, chunk);
-        if (status != MKFS_STATUS_OK) {
+        if (status != IMG_STATUS_OK) {
             return status;
         }
         offset += (uint64_t)chunk;
         length -= (uint64_t)chunk;
     }
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status stdio_file_resize(img_io* io, uint64_t size_bytes) {
     img_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (size_bytes == io->size_bytes) {
-        return MKFS_STATUS_OK;
+        return IMG_STATUS_OK;
     }
 
     context = (img_stdio_file_context*)io->context;
-    if (resize_file_quick(context->stream, size_bytes, io->size_bytes) != MKFS_STATUS_OK) {
-        return MKFS_STATUS_IO_ERROR;
+    if (resize_file_quick(context->stream, size_bytes, io->size_bytes) != IMG_STATUS_OK) {
+        return IMG_STATUS_IO_ERROR;
     }
     io->size_bytes = size_bytes;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status stdio_file_flush(img_io* io) {
     img_stdio_file_context* context;
 
     if ((io == NULL) || (io->context == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     context = (img_stdio_file_context*)io->context;
-    return (fflush(context->stream) == 0) ? MKFS_STATUS_OK : MKFS_STATUS_IO_ERROR;
+    return (fflush(context->stream) == 0) ? IMG_STATUS_OK : IMG_STATUS_IO_ERROR;
 }
 
 static void stdio_file_close(img_io* io) {
@@ -239,7 +239,7 @@ mkfs_status img_stdio_file_open(const img_stdio_file_open_options* options, img_
     int exists;
 
     if ((options == NULL) || (options->path == NULL) || (io == NULL) || (options->sector_size == 0U)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     memset(io, 0, sizeof(*io));
@@ -247,21 +247,21 @@ mkfs_status img_stdio_file_open(const img_stdio_file_open_options* options, img_
 
     context = (img_stdio_file_context*)calloc(1U, sizeof(*context));
     if (context == NULL) {
-        return MKFS_STATUS_NO_MEMORY;
+        return IMG_STATUS_NO_MEMORY;
     }
 
     if (exists) {
         if (options->fail_if_exists) {
             free(context);
-            return MKFS_STATUS_ALREADY_EXISTS;
+            return IMG_STATUS_ALREADY_EXISTS;
         }
         context->stream = fopen(options->path, "rb+");
         if (context->stream == NULL) {
             free(context);
-            return MKFS_STATUS_IO_ERROR;
+            return IMG_STATUS_IO_ERROR;
         }
         status = query_file_size(context->stream, &io->size_bytes);
-        if (status != MKFS_STATUS_OK) {
+        if (status != IMG_STATUS_OK) {
             fclose(context->stream);
             free(context);
             return status;
@@ -269,12 +269,12 @@ mkfs_status img_stdio_file_open(const img_stdio_file_open_options* options, img_
     } else {
         if (!options->create_if_missing) {
             free(context);
-            return MKFS_STATUS_NOT_FOUND;
+            return IMG_STATUS_NOT_FOUND;
         }
         context->stream = fopen(options->path, "wb+");
         if (context->stream == NULL) {
             free(context);
-            return MKFS_STATUS_IO_ERROR;
+            return IMG_STATUS_IO_ERROR;
         }
         io->size_bytes = 0U;
     }
@@ -283,7 +283,7 @@ mkfs_status img_stdio_file_open(const img_stdio_file_open_options* options, img_
         fclose(context->stream);
         free(context);
         memset(io, 0, sizeof(*io));
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     io->context = context;
@@ -293,5 +293,5 @@ mkfs_status img_stdio_file_open(const img_stdio_file_open_options* options, img_
     io->resize = stdio_file_resize;
     io->flush = stdio_file_flush;
     io->close = stdio_file_close;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }

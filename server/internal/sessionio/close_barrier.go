@@ -1,8 +1,9 @@
 package sessionio
 
 type sessionCloseState struct {
-	done   chan struct{}
-	closed bool
+	done     chan struct{}
+	closed   bool
+	released bool
 }
 
 func (r *Runtime) beginSessionClose(sessionID uint64) {
@@ -44,9 +45,33 @@ func (r *Runtime) sessionClosed(sessionID uint64) bool {
 func (r *Runtime) finishSessionClose(sessionID uint64) {
 	r.barrierMu.Lock()
 	state, ok := r.closeBarriers[sessionID]
-	if ok && !state.closed {
-		state.closed = true
-		close(state.done)
+	if ok {
+		if !state.closed {
+			state.closed = true
+			close(state.done)
+		}
+		if state.released {
+			delete(r.closeBarriers, sessionID)
+		}
+	}
+	r.barrierMu.Unlock()
+}
+
+// releaseSessionClose drops the barrier once the session has no data tasks
+// left. If the close handler is still running, the entry stays so data keeps
+// waiting, and finishSessionClose removes it after closing done.
+func (r *Runtime) releaseSessionClose(sessionID uint64) {
+	if sessionID == 0 {
+		return
+	}
+	r.barrierMu.Lock()
+	state, ok := r.closeBarriers[sessionID]
+	switch {
+	case !ok:
+	case state.closed:
+		delete(r.closeBarriers, sessionID)
+	default:
+		state.released = true
 	}
 	r.barrierMu.Unlock()
 }

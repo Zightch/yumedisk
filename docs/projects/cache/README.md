@@ -17,7 +17,7 @@
 [`docs/validation/cache-slow-link-direction-2026-11-25.md`](../../validation/cache-slow-link-direction-2026-11-25.md)；
 可写盘的慢因是客户端→服务端写放大；只读盘默认旁路 cache，强制开启后则是读块对分散元数据的过度读取。
 
-正式矩阵计划见
+已执行的压缩/识别矩阵见
 [`docs/validation/cache-compression-recognition-matrix-2026-11-30.md`](../../validation/cache-compression-recognition-matrix-2026-11-30.md)。
 
 当前版本默认只覆盖权威侧 `rw` 缓存，`ro` 继续直通。只读 `rocache` 仅供开发者验证，
@@ -51,8 +51,10 @@ BackendRust
 
 ## 本轮变化
 
-1. 块大小 `4 KiB`，FIFO/LRU 容量按块数 ×8。
-2. 连续读触发 32 KiB readahead（上限 64 KiB）。
+1. 块大小、FIFO/LRU 容量等默认值统一见[运行约束](./runtime-constraints.md#默认值)，本文不重复数字。
+2. 连续读 readahead 从 `block` 起爬坡：第一次连续读从 `block` 起，第二次 `4×block`，
+   第三次到 `configured` 上限；任何一次不连续读都清零。默认值同样见
+   [运行约束](./runtime-constraints.md#默认值)。
 3. large read 旁路：`length >= large_read_bypass_bytes` 且左侧无脏数据时直读远端。
 4. large write 旁路：`length >= large_write_bypass_bytes` 且不覆盖 resident 时直接提交 flush。
 5. `temp` + `pre_write` 合并为 `flush`：唯一脏数据层，按 dirty range 排队、
@@ -60,14 +62,10 @@ BackendRust
 6. `flush` 只用内存，删除文件/内存介质选择和文件临时目录。
 7. `flush` 自带 TTL、字节容量和最老优先派发；`pre_write` 已删除。
 
-large I/O 阈值：
-
-```text
-large_read_bypass_bytes  = 64 * 1024
-large_write_bypass_bytes = 64 * 1024
-```
-
-阈值可通过 `rust-cli` 的 `cc bigread=<bytes>` / `cc bigwrite=<bytes>` 调整；`0` 表示关闭。
+large I/O 阈值通过 `rust-cli` 的 `cc bigread=<bytes>` / `cc bigwrite=<bytes>` 调整；
+`0` 表示关闭。默认值不在本文重复，唯一默认参数表见
+[运行约束](./runtime-constraints.md#默认值)，`cc` 完整语法见
+[rust-cli network](../rust-cli/network.md#runtime-命令面与缓存开关)。
 
 ## 总体范围
 
@@ -101,7 +99,7 @@ large_write_bypass_bytes = 64 * 1024
 
 - 默认只缓存 `rw`；`ro` 继续直通，显式 `allow_cache_on_read_only` 开发者验证例外见
   [运行约束](./runtime-constraints.md)
-- 块大小由 `CacheConfig.block_size_bytes` 配置，宿主默认 `4 KiB`
+- 块大小由 `CacheConfig.block_size_bytes` 配置，宿主默认值见[运行约束](./runtime-constraints.md#默认值)
 - resident 使用 `2Q = FIFO + LRU`
 - `resident miss` 的写不会立刻 remote read，而是把实际写的字节范围直接提交 `flush`
 - 局部写走 `Hold { flush_merge_ttl }` 合并窗口；整块写和 large write 旁路走 `Immediate`

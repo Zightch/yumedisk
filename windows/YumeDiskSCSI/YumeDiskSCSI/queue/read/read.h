@@ -37,19 +37,10 @@ DiskCompleteReadRequest(
     _In_ NTSTATUS Status
 );
 
-/* Which call path drains posted slots into pending reads. The count per source
-   is exported as ReadPairsAtRegister / ReadPairsAtSrb; their sum is
-   ReadSlotsIssued. */
-typedef enum _YUME_READ_PAIR_SOURCE {
-    YumeReadPairSourceRegister = 0,
-    YumeReadPairSourceSrb = 1
-} YUME_READ_PAIR_SOURCE;
-
 VOID
 DiskDrainReadSlots(
     _In_ PVOID DeviceExtension,
-    _In_ UCHAR TargetId,
-    _In_ YUME_READ_PAIR_SOURCE Source
+    _In_ UCHAR TargetId
 );
 
 NTSTATUS

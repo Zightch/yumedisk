@@ -3,6 +3,14 @@
 #include <ntddscsi.h>
 
 #include "../media/media.h"
+#include "memory.h"
+
+/* 一个已从 target 摘下、等待 PASSIVE work item 释放的系统视图。
+   LIST_ENTRY 由 Disk->PendingMediaLock 保护，MediaBase 在挂链后不再变化。 */
+typedef struct _YUME_PENDING_MEDIA_VIEW {
+    LIST_ENTRY Link;
+    PVOID MediaBase;
+} YUME_PENDING_MEDIA_VIEW, *PYUME_PENDING_MEDIA_VIEW;
 
 static
 PSRBEX_DATA_SCSI_CDB16
@@ -195,28 +203,246 @@ DiskCompleteScsiSrb(
     StorPortNotification(RequestComplete, DeviceExtension, Srb);
 }
 
-VOID
-DiskResetDiskStorage(
+NTSTATUS
+DiskProbeUserRange(
+    _In_opt_ PVOID Base,
+    _In_ SIZE_T Length,
+    _In_ BOOLEAN Write
+)
+{
+    NTSTATUS status;
+
+    if (Length == 0u) {
+        return STATUS_SUCCESS;
+    }
+
+    if (Base == NULL) {
+        return STATUS_INVALID_USER_BUFFER;
+    }
+
+    /* ProbeForRead/ProbeForWrite only validate the range; the actual copy is
+       still wrapped in __try/__except by the callers so a buffer that goes
+       away between the probe and the copy reports a status instead of
+       bugchecking. Alignment is 1: the host pointers name byte ranges, not
+       structures. */
+    status = STATUS_SUCCESS;
+    __try {
+        if (Write) {
+            ProbeForWrite(Base, Length, 1u);
+        } else {
+            ProbeForRead(Base, Length, 1u);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = STATUS_INVALID_USER_BUFFER;
+    }
+
+    return status;
+}
+
+PVOID
+DiskDetachDiskStorage(
     _Inout_ PYUME_DISK Disk
 )
 {
     KIRQL oldIrql;
     PVOID mediaBase;
 
-    /* Clear the view before waiting: a direct I/O that has not taken the
-       rundown yet then sees no media and falls back to the queue. The wait
-       covers the copies that were already running when the view went away. */
+    /* IRQL-safe: clear the view before waiting. A direct I/O that has not taken
+       the rundown yet then sees no media and falls back to the queue. The wait
+       and the unmap happen later, on PASSIVE. */
     KeAcquireSpinLock(&Disk->BufferLock, &oldIrql);
     mediaBase = Disk->MediaBase;
     Disk->MediaBase = NULL;
     Disk->MediaSize = 0;
     KeReleaseSpinLock(&Disk->BufferLock, oldIrql);
 
-    if (mediaBase != NULL) {
-        ExWaitForRundownProtectionRelease(&Disk->MediaRundown);
-        MmUnmapViewInSystemSpace(mediaBase);
-        ExReInitializeRundownProtection(&Disk->MediaRundown);
+    return mediaBase;
+}
+
+static
+VOID
+DiskReleaseDetachedStorage(
+    _In_ PDEVICE_CONTEXT Extension,
+    _Inout_ PYUME_DISK Disk,
+    _In_opt_ PVOID MediaBase
+)
+{
+    UNREFERENCED_PARAMETER(Extension);
+
+    if (MediaBase == NULL) {
+        return;
     }
+
+    /* PASSIVE only. The wait covers every direct I/O that already took the
+       rundown for this view; while the rundown is being released and until
+       ExReInitializeRundownProtection, new acquisitions fail and fall back to
+       the batch path. That fallback is expected, not an error: it is the
+       price of never blocking HwStartIo. */
+    ExWaitForRundownProtectionRelease(&Disk->MediaRundown);
+    MmUnmapViewInSystemSpace(MediaBase);
+    ExReInitializeRundownProtection(&Disk->MediaRundown);
+}
+
+static
+VOID
+DiskDrainDetachedStorage(
+    _In_ PDEVICE_CONTEXT Extension,
+    _Inout_ PYUME_DISK Disk
+)
+{
+    for (;;) {
+        KIRQL oldIrql;
+        PLIST_ENTRY entry;
+        PYUME_PENDING_MEDIA_VIEW view;
+
+        KeAcquireSpinLock(&Disk->PendingMediaLock, &oldIrql);
+        if (IsListEmpty(&Disk->PendingMediaViews)) {
+            KeReleaseSpinLock(&Disk->PendingMediaLock, oldIrql);
+            break;
+        }
+        entry = RemoveHeadList(&Disk->PendingMediaViews);
+        KeReleaseSpinLock(&Disk->PendingMediaLock, oldIrql);
+
+        view = CONTAINING_RECORD(entry, YUME_PENDING_MEDIA_VIEW, Link);
+        DiskReleaseDetachedStorage(Extension, Disk, view->MediaBase);
+        DiskFree(view);
+    }
+}
+
+static
+VOID
+DiskStorageReleaseWorkRoutine(
+    _In_ PVOID Context
+)
+{
+    PYUME_DISK disk;
+    PDEVICE_CONTEXT extension;
+    KIRQL oldIrql;
+
+    disk = CONTAINING_RECORD(Context, YUME_DISK, StorageReleaseWork);
+    extension = (PDEVICE_CONTEXT)disk->DeviceExtension;
+
+    DiskDrainDetachedStorage(extension, disk);
+
+    KeAcquireSpinLock(&disk->PendingMediaLock, &oldIrql);
+    /* 清零和 signal 在同一把锁内完成：DiskShutdownTargetStorage 也在锁内
+       读 Queued，看到 0 时 work item 已经不会再访问这块盘（锁外只剩释放
+       自旋锁和返回），extension 可以安全释放。 */
+    InterlockedExchange(&disk->StorageReleaseQueued, 0);
+    KeSetEvent(&disk->StorageReleaseEvent, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&disk->PendingMediaLock, oldIrql);
+}
+
+VOID
+DiskQueueDetachedStorage(
+    _In_ PDEVICE_CONTEXT Extension,
+    _Inout_ PYUME_DISK Disk,
+    _In_opt_ PVOID MediaBase
+)
+{
+    PYUME_PENDING_MEDIA_VIEW view;
+    KIRQL oldIrql;
+    BOOLEAN queue;
+
+    UNREFERENCED_PARAMETER(Extension);
+
+    if (MediaBase == NULL) {
+        return;
+    }
+
+    /* 非分页池分配在 DISPATCH 也合法。分配失败时既不能在这里等 rundown，
+       也不能 unmap：旧视图的地址只能有意泄漏（MediaBase 已清空，之后不会
+       再被访问），保证拆除路径不会因为缺少簿记而阻塞或访问已失效的视图。 */
+    view = (PYUME_PENDING_MEDIA_VIEW)DiskAlloc(sizeof(*view));
+    if (view == NULL) {
+        return;
+    }
+
+    view->MediaBase = MediaBase;
+
+    KeAcquireSpinLock(&Disk->PendingMediaLock, &oldIrql);
+    InsertTailList(&Disk->PendingMediaViews, &view->Link);
+    if (Disk->StorageReleaseShutdown != 0) {
+        /* adapter 卸载中：不再排 work item，残留节点由
+           DiskShutdownTargetStorage 在 PASSIVE 同步排空。 */
+        queue = FALSE;
+    } else {
+        queue = (InterlockedCompareExchange(
+            &Disk->StorageReleaseQueued,
+            1,
+            0) == 0);
+    }
+    KeReleaseSpinLock(&Disk->PendingMediaLock, oldIrql);
+
+    if (queue) {
+        ExQueueWorkItem(&Disk->StorageReleaseWork, CriticalWorkQueue);
+    }
+}
+
+VOID
+DiskInitializeStorageRelease(
+    _In_ PDEVICE_CONTEXT Extension,
+    _Inout_ PYUME_DISK Disk
+)
+{
+    Disk->DeviceExtension = Extension;
+    KeInitializeSpinLock(&Disk->PendingMediaLock);
+    InitializeListHead(&Disk->PendingMediaViews);
+    KeInitializeEvent(&Disk->StorageReleaseEvent, NotificationEvent, FALSE);
+    InterlockedExchange(&Disk->StorageReleaseQueued, 0);
+    InterlockedExchange(&Disk->StorageReleaseShutdown, 0);
+    ExInitializeWorkItem(
+        &Disk->StorageReleaseWork,
+        DiskStorageReleaseWorkRoutine,
+        &Disk->StorageReleaseWork);
+}
+
+VOID
+DiskShutdownTargetStorage(
+    _In_ PDEVICE_CONTEXT Extension,
+    _Inout_ PYUME_DISK Disk
+)
+{
+    KIRQL oldIrql;
+    PVOID mediaBase;
+
+    /* PASSIVE（HwFreeAdapterResources）。先从入口挡住新的 work item，再把
+       可能还在运行的最后一个等完。signal 在 PendingMediaLock 内发出、
+       clear 也在这把锁内做，因此不会丢掉“Queued 刚归零”的唤醒。 */
+    KeAcquireSpinLock(&Disk->PendingMediaLock, &oldIrql);
+    InterlockedExchange(&Disk->StorageReleaseShutdown, 1);
+    KeReleaseSpinLock(&Disk->PendingMediaLock, oldIrql);
+
+    for (;;) {
+        LONG queued;
+
+        KeAcquireSpinLock(&Disk->PendingMediaLock, &oldIrql);
+        queued = InterlockedCompareExchange(
+            &Disk->StorageReleaseQueued,
+            0,
+            0);
+        if (queued != 0) {
+            KeClearEvent(&Disk->StorageReleaseEvent);
+        }
+        KeReleaseSpinLock(&Disk->PendingMediaLock, oldIrql);
+
+        if (queued == 0) {
+            break;
+        }
+
+        KeWaitForSingleObject(
+            &Disk->StorageReleaseEvent,
+            Executive,
+            KernelMode,
+            FALSE,
+            NULL);
+    }
+
+    /* target 在卸载前没被 deactivate 过时视图还挂着：同步摘掉，再排空卸载
+       开始时已经挂上链（Shutdown 之后只挂链、不排队）的节点。 */
+    mediaBase = DiskDetachDiskStorage(Disk);
+    DiskReleaseDetachedStorage(Extension, Disk, mediaBase);
+    DiskDrainDetachedStorage(Extension, Disk);
 }
 
 BOOLEAN
@@ -255,7 +481,12 @@ DiskDeactivateTarget(
     InterlockedExchange(&disk->EjectPending, 0);
     KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
 
-    DiskResetDiskStorage(disk);
+    /* HwStartIo 可能在 DISPATCH：这里只摘视图，等待与 unmap 交给 PASSIVE
+       work item。 */
+    DiskQueueDetachedStorage(
+        Extension,
+        disk,
+        DiskDetachDiskStorage(disk));
     return TRUE;
 }
 

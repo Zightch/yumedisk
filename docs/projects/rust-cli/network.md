@@ -124,17 +124,9 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 - `cc` 只修改“后续新建 network mount”使用的默认 cache 参数
 - 已经建好的 `NetworkMedia` 不会因为后续执行 `cc` 而重新构建或热切换 cache
 - 若当前挂载最终没有进入 cache 路径，则 `cc` 参数对该挂载不生效
-- 当前默认 cache 参数固定为：
-  - `fifo=12288`
-  - `lru=6144`
-  - `flushio=64`
-  - `ttl=3000`
-  - `flushlimit=67108864`
-  - `flushbatch=4194304`
-  - `block=4096`
-  - `readahead=32768`
-  - `bigread=65536`
-  - `bigwrite=65536`
+- 默认 cache 参数不在本文重复，唯一默认参数表见
+  [cache 运行约束](../cache/runtime-constraints.md#默认值)；`cc` 的完整字段语法见上文
+  runtime 命令面。
 
 因此当前 `rust-cli` 的 cache 控制分成两层：
 
@@ -163,6 +155,58 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 - 若后续 flush 失败，包括最后短尾块的实际前缀写失败，当前项目不把这个延迟失败再追到 kernel，也不额外提供解释或恢复语义
 
 `NetworkMedia` 的 I/O 越界检查、单次共享数据面长度限制和拆片见 [data-plane](../../protocols/network/data-plane.md)；宿主只使用 `windows/host-media` 暴露的 `NetworkMedia` 接口。
+
+## 运行时结构与批次推进
+
+`BackendRust` 的托管队列对外是单元素 `poll_*`，批量语义由调用方拥有。`BackendContext::run_signal_loop` 每轮先把响应队列和会话通知队列的当前积压收完；两条队列都空时才用 `AkWaitResponse` 阻塞等待响应队列事件，不用固定周期 `Sleep` 轮询。`AkResponseQueuePush` 入队时 `SetEvent`、出队到空时 `ResetEvent`，从收完到进入等待之间到达的响应不会丢唤醒。
+
+`rust-cli` 和 `tauri-client` 共享的 `network_core` 运行时结构固定为：
+
+- transport 由单个常驻 I/O owner 独占 socket 与 TLS 状态；业务连接阶段使用非阻塞 socket，由 `mio` readiness 同时推进读写，发送入队通过 `Waker` 唤醒 poll，不允许先清空发送队列再读 socket。
+- TLS 热路径使用显式 I/O pump：可读时依次推进 `read_tls`、TLS record 处理和明文 frame 解码，可写时依次推进明文写入与 `write_tls` 密文排空；不把 socket 等待隐藏在 TLS stream 包装内。
+- physical writer 每次只持有一个完整 frame，按 heartbeat、urgent、normal 选择下一帧；当前 frame 的明文与对应 TLS 密文未全部送入 socket 前不可切换。`close` 同时关闭队列、唤醒 poll 并 shutdown socket，使常驻 owner 确定退出。
+- `NetworkRuntime` 是 endpoint、connection generation、logical session 与 wire binding 矩阵的唯一 owner。同 endpoint 的 acquire 由一个推进者串行建立连接，不同 endpoint 可并行；active acquire 使用 RAII 租约阻止 idle release。代次规则见 [运行时结构约定](../../development/runtime-structure.md#71-代次唯一-owner)。
+- `SessionCloseNotice(RouteLost)` 只暂停命中的 session，并在当前在线 connection 上重新执行 auth/open/renegotiate/resume/describe；不得关闭或换代同 endpoint 的物理 connection。恢复期间发生 transport 故障时才提升为一次 endpoint 重连。
+- session 恢复请求与 coordinator 条件变量使用同一 runtime 互斥锁发布；worker 退出标志在 session 注册使用的同一锁序中清除，避免丢唤醒和“已注册但无 worker”。关闭、terminal、旧 generation 或 metadata 不一致的结果只结束对应 logical session。
+- gateway 在 `AuthStart` 或 `AuthFinish` 返回 `ErrAuthFailed` 时统一映射为可重试的 `UnauthorizedDisk`，不能把 `AuthStart` 的同一状态遗留为通用协议错误。
+- client 主动关闭 logical session 时，`SessionCloseNotice` 进入 urgent 队列，并只在同一个 1 秒总截止时间内等待当前完整控制帧交给 socket；该确认只属于 close 路径。
+- 异步 notice worker 只在锁外执行跨连接通知；notice 的非阻塞输出准入在预算耗尽时结束目标 connection。close 决策进入 urgent 队列前，唯一 writer owner 会淘汰尚未开始发送的同 session stale data-changed；当前 frame 不可中断。
+- `host-media` 的 `NetworkMedia` 由 `network/{media,adopted,cache_io,diagnostics}.rs` 装配，`mod.rs` 只装配；释放路径只保留一层 flush，外层 `Drop` 等 adopted 与 cache 完成后，内层只销毁资源。
+
+`rust-cli` 的后台同步、reaper 和 event reconcile 都是“单次唤醒后处理完当前积压”。诊断 provider 只允许有界 `try_lock`、原子读取和数字转换，不得为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。诊断 sampler 与 incident worker 必须由显式通知响应 stop；生命周期 deadline 到期时保留 worker 供下一次 stop 重试，不做无界 `join`，也不允许未清理 worker 与下一代 session 并存。`rust-cli` 退出时先停止 YDDR，再销毁 `CliHost` 持有的 Backend、network 和 cache，这样 final snapshot 在 provider registration 与业务对象仍存活时完成；诊断停止不得持有 `CliHost` 业务互斥锁。
+
+### connection binding 三份表示
+
+同一个 logical session 的连接信息只能有下面三份表示，职责固定：
+
+| 表示 | 职责 | 约束 |
+| --- | --- | --- |
+| `DiskSession.initial_connection` / `initial_session_id` | 创建时的连接与会话快照 | 只有静态（非 auto-reconnect）会话把它当唯一连接来源；auto-reconnect 会话只把它当创建初值，**读路径不得回退到它** |
+| `GatewayRuntime` 的 current 绑定（`RuntimeBinding { connection, generation }`） | auto-reconnect 会话的**权威**连接；一个 runtime 只持有一个物理连接代次 | `DiskSession::active_connection()` 只读它，并用 `is_connected()` 过滤；失效时返回 `None`，等 coordinator 建立新代，不回退初值 |
+| `MatrixRuntime.SessionState.binding`（`SessionBinding { generation, wire_session_id }`） | 面向矩阵与诊断的**投影**，按代次和 wire session 定位逻辑 session | 只读投影，不参与连接决策，不作为数据路径或恢复来源 |
+
+固定规则：
+
+- 禁止新增第四份副本；宿主、`host-media` 和 `cache` 不得再缓存一份连接或 wire session id。
+- 代次唯一推进者是 `GatewayRuntime` 内部的重连协调器；endpoint 不分配代次，只保存当前代并校验回调代次，迟到的旧代事件直接丢弃。
+- 替换 runtime 时，新代固定为旧 runtime 当前代 + 1，保证新连接不复用旧 runtime 可能仍在派发的代次。通用规则见[运行时结构约定 §7.1](../../development/runtime-structure.md#71-代次唯一-owner)。
+
+### 帧解码测试范围
+
+`FrameDecoder::push`（`windows/network-core/src/transport_client/frames.rs`）当前没有直接测试；本轮不补自动化测试，回归靠联调与手工验证。这是已决定范围，不是待补缺口。
+
+必须覆盖的边界，后续补测或手工验证都按这份清单判定：
+
+| 边界 | 输入 | 预期 |
+| --- | --- | --- |
+| 半帧 | 一次 `push` 只给长度头，或不足一整帧 | 返回空帧列表，字节留在缓冲，不报错 |
+| 粘帧 | 一次 `push` 含两个及以上完整帧 | 按序返回全部 payload，缓冲推进到最后一帧之后 |
+| 跨帧残留 | 前一帧尾部与后一帧头部在同一次 `push` | 前一帧完整取出，后一帧的剩余字节留待下次 `push` 补齐 |
+| 非法长度 | 声明的 payload 长度小于 1 或大于 66560 | 返回 `PayloadOutOfRange`，不产出帧 |
+| 帧尾不足 4 字节 | 剩余 1 到 3 字节，不足以构成下一帧头 | 不消费、不报错，等下一次 `push` |
+
+- 上述边界只作为回归清单；本轮不派发补测试任务，也不按测试覆盖原则检查该函数。
+- 联调侧至少验证真实连接上的连续收发、心跳与业务帧交错时不丢帧、不串帧。
 
 ## 故障与清理
 
@@ -198,6 +242,19 @@ connection 清理工作当前只发生在 session 关闭路径。固定规则：
 - 不是任意错误路径只要发现“当前没 session”就直接关
 - 没有独立后台 idle sweeper
 - 关闭判断入口固定在 session close / remove 路径
+
+### 数据面超时边界
+
+数据面读写不做超时：`DiskSession::read_at` / `write_at` 只检查会话可用性（等待绑定、读内重试），不构造单笔 I/O 的 deadline，也不设绑定等待预算。`ensure_currently_usable(timeout)` 只服务于显式要求“此刻可用”的调用方，不属于数据路径。
+
+固定边界：
+
+- **数据面不做超时。** 慢链路的大读可能耗时很长且无法预估；每一笔 I/O 最终会完成，或者随会话关闭失败返回。给数据路径加超时只会把正常的慢 I/O 误判为故障，增加系统不稳定性。
+- **链路活性由心跳 / 保活证明**，不由单笔读写耗时推断。heartbeat 超时才意味着连接代次失效，读写耗时长本身不是故障信号。
+- **会话关闭会让在途 I/O 失败并返回**，所以资源回收依赖“关闭会话”，而不是“单笔读超时”。关闭路径负责清理 binding、唤醒等待者并让剩余请求带错误返回。
+- 读内重试只在连接断开 / 会话不可用时继续等待新的 binding；不因为等待时间长而返回失败。写路径与读路径共享同一套无期限语义。
+
+AppKernel 在拆盘 / 停机时等待宿主回调排空同样是无期限的，说明见 [驱动与 AppKernel 的停机与拆盘边界](../driver/README.md#停机与拆盘边界)。
 
 ## 诊断观测
 

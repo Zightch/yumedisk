@@ -12,6 +12,9 @@ pub const DEFAULT_INCIDENT_EVENT_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_FINAL_EVENT_RESERVE_BYTES: u64 = 2 * 1024 * 1024;
 pub const DEFAULT_DICTIONARY_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_DICTIONARY_MAX_ENTRIES: u64 = 100_000;
+pub const DEFAULT_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_SNAPSHOT_MAX_COUNT: u64 = 16;
+pub const DEFAULT_SNAPSHOT_TOTAL_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStoreLimits {
@@ -21,6 +24,24 @@ pub struct SessionStoreLimits {
     pub final_event_reserve_bytes: u64,
     pub dictionary_max_bytes: u64,
     pub dictionary_max_entries: u64,
+    #[serde(default = "default_snapshot_max_bytes")]
+    pub snapshot_max_bytes: u64,
+    #[serde(default = "default_snapshot_max_count")]
+    pub snapshot_max_count: u64,
+    #[serde(default = "default_snapshot_total_max_bytes")]
+    pub snapshot_total_max_bytes: u64,
+}
+
+const fn default_snapshot_max_bytes() -> u64 {
+    DEFAULT_SNAPSHOT_MAX_BYTES
+}
+
+const fn default_snapshot_max_count() -> u64 {
+    DEFAULT_SNAPSHOT_MAX_COUNT
+}
+
+const fn default_snapshot_total_max_bytes() -> u64 {
+    DEFAULT_SNAPSHOT_TOTAL_MAX_BYTES
 }
 
 impl SessionStoreLimits {
@@ -39,6 +60,9 @@ impl SessionStoreLimits {
             final_event_reserve_bytes,
             dictionary_max_bytes,
             dictionary_max_entries,
+            snapshot_max_bytes: DEFAULT_SNAPSHOT_MAX_BYTES,
+            snapshot_max_count: DEFAULT_SNAPSHOT_MAX_COUNT,
+            snapshot_total_max_bytes: DEFAULT_SNAPSHOT_TOTAL_MAX_BYTES,
         }
     }
 
@@ -66,6 +90,15 @@ impl SessionStoreLimits {
         {
             return Err("dictionary limits must fit its header and at least one entry".to_string());
         }
+        if self.snapshot_max_bytes == 0 {
+            return Err("snapshot_max_bytes must be non-zero".to_string());
+        }
+        if self.snapshot_max_count == 0 {
+            return Err("snapshot_max_count must be non-zero".to_string());
+        }
+        if self.snapshot_total_max_bytes < self.snapshot_max_bytes {
+            return Err("snapshot_total_max_bytes must be at least snapshot_max_bytes".to_string());
+        }
         Ok(())
     }
 }
@@ -79,6 +112,9 @@ impl Default for SessionStoreLimits {
             final_event_reserve_bytes: DEFAULT_FINAL_EVENT_RESERVE_BYTES,
             dictionary_max_bytes: DEFAULT_DICTIONARY_MAX_BYTES,
             dictionary_max_entries: DEFAULT_DICTIONARY_MAX_ENTRIES,
+            snapshot_max_bytes: DEFAULT_SNAPSHOT_MAX_BYTES,
+            snapshot_max_count: DEFAULT_SNAPSHOT_MAX_COUNT,
+            snapshot_total_max_bytes: DEFAULT_SNAPSHOT_TOTAL_MAX_BYTES,
         }
     }
 }

@@ -22,6 +22,8 @@ import {
   restoreClientState,
 } from "../../shared/api/appSessionClient";
 import type { HomeDiskDisplayPhase } from "./homeDisplayMapper";
+import { DEFAULT_THEME, applyTheme, type AppTheme } from "../../shared/theme/theme";
+import { loadClientTheme } from "../../shared/api/themeClient";
 
 export interface HomeBootstrapState {
   runtimeDisks: HomeDiskListItem[];
@@ -43,8 +45,9 @@ export function useHomeBootstrap() {
   const appSessionStatusText = ref<string | null>("正在恢复配置");
   const diskDisplayPhase = ref<HomeDiskDisplayPhase>("startup");
   const appSessionSnapshot = ref<AppSessionSnapshot | null>(null);
+  const clientTheme = ref<AppTheme>({ ...DEFAULT_THEME });
   const pendingInitialAutoMountDiskIds = new Set<string>();
-  const actionLoadingDiskId = ref<string | null>(null);
+  const actionLoadingDiskIds = ref<Record<string, true>>({});
   let stopNetworkRuntimeListener: (() => void) | null = null;
   let stopAppSessionRuntimeListener: (() => void) | null = null;
   let mainWindowReadyNotified = false;
@@ -131,11 +134,42 @@ export function useHomeBootstrap() {
     }
   }
 
+  function setAppSessionState(phase: AppSessionPhase, statusText: string | null): void {
+    appSessionPhase.value = phase;
+    appSessionStatusText.value = statusText;
+  }
+
+  function startAction(localDiskId: string): void {
+    actionLoadingDiskIds.value = { ...actionLoadingDiskIds.value, [localDiskId]: true };
+  }
+
+  function finishAction(localDiskId: string): void {
+    if (!actionLoadingDiskIds.value[localDiskId]) {
+      return;
+    }
+
+    const next: Record<string, true> = { ...actionLoadingDiskIds.value };
+    delete next[localDiskId];
+    actionLoadingDiskIds.value = next;
+  }
+
+  async function restoreClientTheme(): Promise<void> {
+    try {
+      const theme = await loadClientTheme();
+      if (theme !== null) {
+        clientTheme.value = theme;
+        applyTheme(theme);
+      }
+    } catch {
+      // Theme persistence is best effort; keep the default theme when it cannot be read.
+    }
+  }
+
   async function handleMountDisk(
     localDiskId: string,
     options: { silentSuccess?: boolean } = {},
   ): Promise<{ ok: boolean; errorText: string | null }> {
-    actionLoadingDiskId.value = localDiskId;
+    startAction(localDiskId);
 
     try {
       await mountDisk({ localDiskId });
@@ -149,7 +183,7 @@ export function useHomeBootstrap() {
           : getErrorMessage(error),
       };
     } finally {
-      actionLoadingDiskId.value = null;
+      finishAction(localDiskId);
     }
   }
 
@@ -212,8 +246,7 @@ export function useHomeBootstrap() {
   }
 
   function setAppSessionFailureState(text: string): void {
-    appSessionPhase.value = "failed";
-    appSessionStatusText.value = text;
+    setAppSessionState("failed", text);
     diskDisplayPhase.value = "startup";
   }
 
@@ -223,8 +256,7 @@ export function useHomeBootstrap() {
 
   function handleAppSessionRuntimeEvent(payload: AppSessionRuntimeEvent) {
     appSessionSnapshot.value = null;
-    appSessionPhase.value = payload.phase;
-    appSessionStatusText.value = payload.statusText;
+    setAppSessionState(payload.phase, payload.statusText);
     diskDisplayPhase.value = "startup";
   }
 
@@ -239,14 +271,15 @@ export function useHomeBootstrap() {
   }
 
   async function runOpenAppSessionFlow(): Promise<boolean> {
+    const openingStatusText = "正在打开 Backend 会话";
+
     errorText.value = null;
-    appSessionPhase.value = "initializing";
+    setAppSessionState("initializing", openingStatusText);
     diskDisplayPhase.value = "startup";
-    appSessionStatusText.value = "正在打开 Backend 会话";
 
     try {
       appSessionSnapshot.value = await openAppSession();
-      appSessionPhase.value = "ready";
+      setAppSessionState("ready", openingStatusText);
       await ensureAppSessionReady();
 
       const initialSnapshot = await loadHomeDiskList({
@@ -261,9 +294,9 @@ export function useHomeBootstrap() {
       diskDisplayPhase.value = "normal";
       await nextTick();
 
-      appSessionStatusText.value = "正在执行自动挂载";
+      setAppSessionState("ready", "正在执行自动挂载");
       await runInitialAutoMount(initialSnapshot);
-      appSessionStatusText.value = appSessionSnapshot.value.stateText;
+      setAppSessionState("ready", appSessionSnapshot.value.stateText);
       return true;
     } catch (error) {
       appSessionSnapshot.value = null;
@@ -289,10 +322,9 @@ export function useHomeBootstrap() {
   async function bootstrapHomePage() {
     loading.value = true;
     errorText.value = null;
-    actionLoadingDiskId.value = null;
+    actionLoadingDiskIds.value = {};
     appSessionSnapshot.value = null;
-    appSessionPhase.value = "initializing";
-    appSessionStatusText.value = "正在恢复配置";
+    setAppSessionState("initializing", "正在恢复配置");
     diskDisplayPhase.value = "startup";
     pendingInitialAutoMountDiskIds.clear();
     initialAutoMountInitialized = false;
@@ -302,8 +334,9 @@ export function useHomeBootstrap() {
 
     try {
       await restoreClientState();
+      await restoreClientTheme();
 
-      appSessionStatusText.value = "正在加载磁盘配置";
+      setAppSessionState("initializing", "正在加载磁盘配置");
       const snapshot = await loadHomeDiskList({ showLoading: false });
       if (snapshot === null) {
         setAppSessionFailureState(errorText.value ?? "加载磁盘配置失败");
@@ -330,7 +363,7 @@ export function useHomeBootstrap() {
     pendingInitialAutoMountDiskIds.clear();
     initialAutoMountInitialized = false;
     initialAutoMountDrainQueued = false;
-    actionLoadingDiskId.value = null;
+    actionLoadingDiskIds.value = {};
     return runOpenAppSessionFlow();
   }
 
@@ -357,15 +390,18 @@ export function useHomeBootstrap() {
   });
 
   return {
-    actionLoadingDiskId,
+    actionLoadingDiskIds,
     autoMountCount,
+    clientTheme,
     diskDisplayPhase,
     errorText,
+    finishAction,
     handleMountDisk,
     loadHomeDiskList,
     loading,
     retryOpenAppSessionFlow,
     runtimeDisks,
+    startAction,
     appSessionPhase,
     appSessionSnapshot,
     appSessionStatusText,

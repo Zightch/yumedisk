@@ -2,46 +2,40 @@ package compact
 
 import (
 	"bytes"
-	"compress/flate"
-	"encoding/binary"
 	"io"
 
 	"github.com/klauspost/compress/zstd"
 )
 
-// Encoder 复用 zstd 和 deflate 上下文。单线程使用。
+// Encoder 复用 zstd 上下文。单线程使用。
 type Encoder struct {
 	zstdEncoders map[int]*zstd.Encoder
-	zstdDecoder  *zstd.Decoder
-	flateWriter  *flate.Writer
-	flateBuffer  bytes.Buffer
-	flateReader  io.ReadCloser
+	// zstdDecoder 是流式解码器：每次解码先 Reset 再按 expectedLen 限量读取，
+	// 内存和窗口上限都固定为 MaxRawBytes，避免帧内声明的大输出先被全量解压。
+	zstdDecoder *zstd.Decoder
 }
 
 // NewEncoder 创建可复用的编解码上下文。
 func NewEncoder() (*Encoder, error) {
-	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	decoder, err := zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(1),
+		// 关闭 Reset 对 bytes.Buffer/bytes.Reader 的同步全量解码捷径，
+		// 保证 decodeZstd 的 LimitReader 真正限制解压输出。
+		zstd.WithDecodeBuffersBelow(0),
+		zstd.WithDecoderMaxMemory(uint64(MaxRawBytes)),
+		zstd.WithDecoderMaxWindow(uint64(MaxRawBytes)),
+	)
 	if err != nil {
 		return nil, newError(KindEncoderUnavailable, "create zstd decoder: %v", err)
-	}
-	var buffer bytes.Buffer
-	writer, err := flate.NewWriter(&buffer, flate.BestCompression)
-	if err != nil {
-		decoder.Close()
-		return nil, newError(KindEncoderUnavailable, "create flate writer: %v", err)
 	}
 	return &Encoder{
 		zstdEncoders: make(map[int]*zstd.Encoder, 3),
 		zstdDecoder:  decoder,
-		flateWriter:  writer,
 	}, nil
 }
 
 // Close 释放底层上下文。
 func (e *Encoder) Close() {
-	if e.flateWriter != nil {
-		_ = e.flateWriter.Close()
-	}
 	for _, encoder := range e.zstdEncoders {
 		_ = encoder.Close()
 	}
@@ -110,8 +104,6 @@ func (e *Encoder) Encode(code byte, input []byte) ([]byte, error) {
 			return nil, err
 		}
 		body = encoded
-	case CodecChunkedFlate:
-		return e.EncodeChunked(input, ChunkedFlate8K)
 	case CodecSolidByte:
 		if len(input) == 0 {
 			return nil, newError(KindEmptyInput, "empty input cannot be encoded as solid-byte")
@@ -162,65 +154,6 @@ func (e *Encoder) EncodeWithFallback(code byte, input []byte) ([]byte, error) {
 	return body, nil
 }
 
-// EncodeChunked 编码一个分块 raw deflate body。
-func (e *Encoder) EncodeChunked(input []byte, chunkSize int) ([]byte, error) {
-	if len(input) == 0 {
-		return nil, newError(KindEmptyInput, "empty input cannot be encoded as chunked-flate")
-	}
-	if len(input) > MaxRawBytes {
-		return nil, newError(KindRawTooLarge, "raw payload is %d bytes, limit is %d", len(input), MaxRawBytes)
-	}
-	if !ValidChunkSize(chunkSize) {
-		return nil, newError(KindInvalidChunkSize, "invalid chunk size %d", chunkSize)
-	}
-
-	count := divCeil(len(input), chunkSize)
-	body := make([]byte, 0, len(input)+count*ChunkedChunkHeaderSize+ChunkedFlateHeaderSize)
-	body = append(body, ChunkedFlateVersion)
-	body = binary.LittleEndian.AppendUint16(body, uint16(chunkSize))
-	body = binary.LittleEndian.AppendUint16(body, uint16(count))
-
-	for start := 0; start < len(input); start += chunkSize {
-		end := start + chunkSize
-		if end > len(input) {
-			end = len(input)
-		}
-		chunk := input[start:end]
-		compressed, err := e.compressChunk(chunk)
-		if err != nil {
-			return nil, err
-		}
-		payload := compressed
-		var flags byte
-		if len(compressed) >= len(chunk) {
-			payload = chunk
-			flags = ChunkFlagStored
-		}
-		body = binary.LittleEndian.AppendUint16(body, uint16(len(payload)))
-		body = append(body, flags)
-		body = append(body, payload...)
-	}
-
-	if len(body) > MaxRawBytes {
-		return nil, newError(KindBodyTooLarge, "encoded body is %d bytes, limit is %d", len(body), MaxRawBytes)
-	}
-	return body, nil
-}
-
-func (e *Encoder) compressChunk(input []byte) ([]byte, error) {
-	e.flateBuffer.Reset()
-	e.flateWriter.Reset(&e.flateBuffer)
-	if _, err := e.flateWriter.Write(input); err != nil {
-		return nil, newError(KindEncoderUnavailable, "deflate write: %v", err)
-	}
-	if err := e.flateWriter.Close(); err != nil {
-		return nil, newError(KindEncoderUnavailable, "deflate close: %v", err)
-	}
-	output := make([]byte, e.flateBuffer.Len())
-	copy(output, e.flateBuffer.Bytes())
-	return output, nil
-}
-
 // Decode 解码一帧数据面载荷。
 func (e *Encoder) Decode(code byte, body []byte, expectedLen int) ([]byte, error) {
 	if expectedLen <= 0 || expectedLen > MaxRawBytes {
@@ -250,8 +183,6 @@ func (e *Encoder) Decode(code byte, body []byte, expectedLen int) ([]byte, error
 			return nil, err
 		}
 		return Unshuffle16(decoded)
-	case CodecChunkedFlate:
-		return e.decodeChunked(body, expectedLen)
 	case CodecSolidByte:
 		if len(body) != 1 {
 			return nil, newError(KindTruncatedBody, "body needs 1 byte, got %d", len(body))
@@ -273,38 +204,18 @@ func (e *Encoder) decodeZstd(body []byte, expectedLen int) ([]byte, error) {
 	if frameLen != len(body) {
 		return nil, newError(KindTrailingBytes, "compressed stream has %d trailing bytes", len(body)-frameLen)
 	}
-	decoded, err := e.zstdDecoder.DecodeAll(body, nil)
+	if err := e.zstdDecoder.Reset(bytes.NewReader(body)); err != nil {
+		return nil, newError(KindDecompressFailed, "zstd reset: %v", err)
+	}
+	decoded, err := io.ReadAll(io.LimitReader(e.zstdDecoder, int64(expectedLen)+1))
 	if err != nil {
 		return nil, newError(KindDecompressFailed, "zstd decode: %v", err)
+	}
+	if len(decoded) > expectedLen {
+		return nil, newError(KindOutputTooLarge, "decoded output exceeds %d bytes", expectedLen)
 	}
 	if len(decoded) != expectedLen {
 		return nil, newError(KindLengthMismatch, "decoded length is %d, expected %d", len(decoded), expectedLen)
 	}
 	return decoded, nil
-}
-
-func (e *Encoder) decompressChunk(input []byte, expectedLen int) ([]byte, error) {
-	source := bytes.NewReader(input)
-	if e.flateReader == nil {
-		e.flateReader = flate.NewReader(source)
-	} else {
-		resetter, ok := e.flateReader.(flate.Resetter)
-		if !ok {
-			return nil, newError(KindEncoderUnavailable, "flate reader cannot be reset")
-		}
-		if err := resetter.Reset(source, nil); err != nil {
-			return nil, newError(KindDecompressFailed, "flate reset: %v", err)
-		}
-	}
-	output, err := io.ReadAll(io.LimitReader(e.flateReader, int64(expectedLen)+1))
-	if err != nil {
-		return nil, newError(KindDecompressFailed, "flate decode: %v", err)
-	}
-	if len(output) > expectedLen {
-		return nil, newError(KindOutputTooLarge, "decoded output exceeds %d bytes", expectedLen)
-	}
-	if len(output) != expectedLen {
-		return nil, newError(KindLengthMismatch, "decoded length is %d, expected %d", len(output), expectedLen)
-	}
-	return output, nil
 }

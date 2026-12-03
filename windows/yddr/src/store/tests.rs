@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -117,19 +118,40 @@ fn store_captures_a_fixed_incident_snapshot_of_the_current_window() {
     let root = TestRoot::new("incident-snapshot");
     let limits = SessionStoreLimits::new(1_000, 5_000, 200, 200, 1_000, 10);
     let mut store = create_store(&root, 100, limits);
+    let directory = store.directory().to_path_buf();
     store
         .write_events(&[event(100, 1, 100)], StoreWriteMode::Normal)
         .expect("write snapshot event");
 
-    let snapshot = store
+    let submitted = store
         .snapshot_window(0x55, "pre")
-        .expect("capture incident snapshot");
+        .expect("submit incident snapshot");
+    assert!(submitted, "snapshot job must be queued");
+    let snapshot = snapshot_directory(&directory, 0x55, "pre");
+    wait_for_snapshot(&snapshot);
     assert!(snapshot.join("events-0001.bin").exists());
     assert!(snapshot.join("dictionary.bin").exists());
     assert!(snapshot.join("snapshot-manifest.json").exists());
     assert!(snapshot.join("summary.txt").exists());
     assert!(snapshot.join("complete.marker").exists());
     assert!(store.snapshot_window(0, "pre").is_err());
+}
+
+fn snapshot_directory(directory: &Path, incident_id: u64, phase: &str) -> PathBuf {
+    directory
+        .join("snapshots")
+        .join(format!("incident-{incident_id:016x}-{phase}"))
+}
+
+fn wait_for_snapshot(snapshot: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if snapshot.join("complete.marker").exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("snapshot was not completed: {}", snapshot.display());
 }
 
 #[test]

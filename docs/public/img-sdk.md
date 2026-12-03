@@ -42,7 +42,7 @@
 | 头文件 | 内容 |
 | --- | --- |
 | `img_api.h` | `IMG_API` 链接宏，由 `IMGFMT_SHARED_BUILD` / `IMGFMT_SHARED_USE` 决定导入导出 |
-| `img_status.h` | `img_status` 返回码 |
+| `img_status.h` | `img_status` 返回码与 `img_status_string` |
 | `img_format.h` | `img_format_kind` 格式枚举 |
 | `img_io.h` | `img_io` 结构体与六个自由函数 |
 | `img_file.h` | `img_file` 结构体与五个自由函数 |
@@ -52,6 +52,9 @@
 
 - [imgfmt 总览](../projects/imgfmt/imgfmt.md)
 - [VDI](../projects/imgfmt/vdi.md)
+
+SDK 面（结构体、自由函数、打开参数、返回码和状态文本）统一由本文维护；`imgfmt` 项目文档只保留
+VDI 专项行为、实现约束和到本文的链接。
 
 ## 2. 左侧 `img_file`
 
@@ -265,6 +268,16 @@ typedef enum img_status {
 | `IMG_STATUS_NOT_IMPLEMENTED` | 预留返回码，当前没有路径返回它 |
 | `IMG_STATUS_ABORTED` | 操作被上层中止，`mkfs` 在交互取消时使用 |
 
+SDK 同时提供状态文本查询：
+
+```c
+IMG_API const char* img_status_string(img_status status);
+```
+
+返回稳定的小写 ASCII 文本：`ok`、`usage`、`invalid-argument`、`not-found`、`already-exists`、
+`io-error`、`unsupported`、`layout-error`、`no-memory`、`not-implemented`、`aborted`；未知值返回
+`unknown`。该文本用于日志和命令行提示，不替代返回码做分支判断。
+
 SDK 层只使用这些枚举值，不额外定义错误文本。`mkfs` 用 `mkfs_status` 做同值别名，
 不引入第二套错误码。
 
@@ -344,7 +357,7 @@ SDK 层只使用这些枚举值，不额外定义错误文本。`mkfs` 用 `mkfs
 
 1. 程序创建自己的 `img_io` 实现对象并填好六个函数指针与 `size_bytes`
 2. 组装 `img_file_open_options`，给出 `format`、`open_flags`、`create_disk_size_bytes`
-3. 调用 `img_file_open(host_io, &options, &file, &result)`
+3. 调用 `img_file_open(host_io, &options, &file)`
 4. 按范围语义发起读写 / 填充
 5. 完成后调用 `img_file_flush`
 6. 最后调用 `img_file_close`，再释放 `img_io`

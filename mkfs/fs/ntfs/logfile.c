@@ -78,16 +78,16 @@ mkfs_status ntfs_write_logfile(
     mkfs_status status;
 
     status = ntfs_write_extent_contents(volume_file, plan, &plan->logfile_extent, NULL, 0U);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
     if (plan->logfile_extent.data_size < (2ULL * (uint64_t)page_size)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     build_logfile_restart_page(options, plan, page, page_size, 0xB001U);
     status = img_file_write_at(volume_file, logfile_offset, page, page_size);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 

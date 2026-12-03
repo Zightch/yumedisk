@@ -38,7 +38,7 @@ static mkfs_status write_mbr_partition_table(
     uint32_t sector_count = (uint32_t)layout->partition_sector_count;
 
     if ((options->sector_size > sizeof(sector)) || (layout->partition_first_lba > 0xFFFFFFFFULL) || (layout->partition_sector_count > 0xFFFFFFFFULL)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     memset(sector, 0, sizeof(sector));
@@ -62,7 +62,7 @@ static mkfs_status write_protective_mbr(
     uint32_t max_count;
 
     if (options->sector_size > sizeof(sector)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     memset(sector, 0, sizeof(sector));
@@ -137,13 +137,13 @@ static mkfs_status write_gpt_partition_table(
     mkfs_status status;
 
     if (options->sector_size > sizeof(header)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     entries_size = (size_t)layout->gpt_entry_count * (size_t)layout->gpt_entry_size;
     entries = (uint8_t*)calloc(entries_size, 1U);
     if (entries == NULL) {
-        return MKFS_STATUS_NO_MEMORY;
+        return IMG_STATUS_NO_MEMORY;
     }
 
     mkfs_fill_random_bytes(disk_guid.bytes, sizeof(disk_guid.bytes));
@@ -152,7 +152,7 @@ static mkfs_status write_gpt_partition_table(
     entries_crc32 = mkfs_crc32(entries, entries_size);
 
     status = write_protective_mbr(backend_file, options, layout);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         free(entries);
         return status;
     }
@@ -163,7 +163,7 @@ static mkfs_status write_gpt_partition_table(
         entries,
         entries_size
     );
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         free(entries);
         return status;
     }
@@ -174,7 +174,7 @@ static mkfs_status write_gpt_partition_table(
         entries,
         entries_size
     );
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         free(entries);
         return status;
     }
@@ -195,7 +195,7 @@ static mkfs_status write_gpt_partition_table(
         header,
         options->sector_size
     );
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         free(entries);
         return status;
     }
@@ -226,7 +226,7 @@ mkfs_status mkfs_partition_write_table(
     const mkfs_layout* layout,
     const mkfs_partition_type* partition_type) {
     if ((backend_file == NULL) || (options == NULL) || (layout == NULL) || (partition_type == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (options->partition_kind == MKFS_PARTITION_MBR) {
         return write_mbr_partition_table(backend_file, options, layout, partition_type);
@@ -234,5 +234,5 @@ mkfs_status mkfs_partition_write_table(
     if (options->partition_kind == MKFS_PARTITION_GPT) {
         return write_gpt_partition_table(backend_file, options, layout);
     }
-    return MKFS_STATUS_INVALID_ARGUMENT;
+    return IMG_STATUS_INVALID_ARGUMENT;
 }

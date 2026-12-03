@@ -12,13 +12,14 @@ const props = defineProps<{
   retryInvalidDisabled: boolean;
   interactionDisabled: boolean;
   errorText: string | null;
-  actionLoadingDiskId: string | null;
+  actionLoadingDiskIds: Record<string, true>;
 }>();
 
 const emit = defineEmits<{
   retryInvalid: [];
   mount: [localDiskId: string];
   eject: [localDiskId: string];
+  stopSync: [localDiskId: string];
   delete: [localDiskId: string];
   edit: [localDiskId: string];
 }>();
@@ -66,10 +67,11 @@ const diskCount = computed(() => props.disks.length);
               v-for="disk in disks"
               :key="disk.localDiskId"
               :disk="disk"
-              :action-loading="actionLoadingDiskId === disk.localDiskId"
+              :action-loading="!!actionLoadingDiskIds[disk.localDiskId]"
               :interaction-disabled="interactionDisabled"
               @mount="emit('mount', $event)"
               @eject="emit('eject', $event)"
+              @stop-sync="emit('stopSync', $event)"
               @edit="emit('edit', $event)"
               @delete="emit('delete', $event)"
             />

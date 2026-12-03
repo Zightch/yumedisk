@@ -38,9 +38,9 @@
 | zstd-1 | 1 | level 1 |
 | zstd-3 | 2 | level 3 |
 | zstd-high | 3 | level 10 |
-| chunked-flate-4k | 4 | 4 KiB 分块，raw deflate best |
-| chunked-flate-8k | 4 | 8 KiB 分块 |
 | solid-byte | 255 | 仅全同字节载荷可用 |
+
+压缩码 `4` 原为 `chunked-flate`，实现已删除，保留空号；对应候选不再参与基准。
 
 每个候选先 warmup，再按 `runs × iters` 计时。小于 4 KiB 的载荷按 16 次一批计时，
 减少时钟开销占比。编解码器在整轮矩阵中复用，避免把初始化成本算进每次请求。

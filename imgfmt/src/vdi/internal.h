@@ -7,6 +7,7 @@
 #include <imgfmt/imgfmt_vdi.h>
 
 #include "probe.h"
+#include "journal.h"
 
 #include <stdint.h>
 
@@ -89,6 +90,11 @@ typedef struct imgfmt_vdi_file_context {
     uint32_t block_map_padded_bytes;
     uint32_t total_block_span;
     uint32_t next_block_entry;
+    /* Set when a transaction failed after its journal became durable but
+     * before it was cleared.  The in-memory view no longer matches the disk
+     * image; further I/O must be refused until the image is reopened and the
+     * journal is replayed. */
+    int recovery_required;
 } imgfmt_vdi_file_context;
 
 int imgfmt_vdi_block_is_unallocated(uint32_t block_entry);
@@ -155,12 +161,5 @@ img_status imgfmt_vdi_block_data_is_zero(
     const imgfmt_vdi_file_context* context,
     uint32_t block_entry,
     int* is_zero);
-img_status imgfmt_vdi_discard_block_with_reverse_map(
-    imgfmt_vdi_file_context* context,
-    uint32_t logical_block_index,
-    uint32_t* reverse_block_map);
-img_status imgfmt_vdi_pack_allocated_entries(
-    imgfmt_vdi_file_context* context,
-    uint32_t* reverse_block_map);
 
 #endif

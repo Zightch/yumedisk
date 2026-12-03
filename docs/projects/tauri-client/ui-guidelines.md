@@ -464,12 +464,19 @@ UI 层必须消费后端给出的状态，而不是自行推断。
 
 ### 12.3 页面与功能样式
 
+跨页面共享的页面/功能样式放 `windows/tauri-client/src/shared/styles/`：
+
 - `windows/tauri-client/src/shared/styles/layout.css:1`
 - `windows/tauri-client/src/shared/styles/header.css:1`
 - `windows/tauri-client/src/shared/styles/listPanel.css:1`
 - `windows/tauri-client/src/shared/styles/diskCard.css:1`
 - `windows/tauri-client/src/shared/styles/dialogs.css:1`
 - `windows/tauri-client/src/shared/styles/settingsPage.css:1`
+
+feature 自有对话框可以把局部结构样式写在组件 `<style scoped>` 内，例如
+`src/features/createNetworkDisk/NetworkDraftForm.vue` 和 `NetworkDraftList.vue`。这类样式只处理该
+feature 的局部结构差异，不重复定义主题规则；新增全局语义（颜色、尺寸、主题值）先加
+`src/shared/styles/tokens.css`，再由共享样式或 scoped 样式引用。
 
 ### 12.4 组件与功能代码
 

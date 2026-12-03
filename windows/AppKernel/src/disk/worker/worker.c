@@ -2,7 +2,7 @@
 
 #include "disk/event/event.h"
 #include "disk/read/worker/worker.h"
-#include "disk/write/ack/ack.h"
+#include "disk/state/state.h"
 #include "disk/write/worker/worker.h"
 
 static void AkDiskFreeWorkerArrays(
@@ -141,23 +141,101 @@ AK_STATUS AkDiskStartEventWorker(
     return AK_STATUS_SUCCESS;
 }
 
-static void AkDiskJoinWorkerArray(
+/* 单调时钟的截止点：从当前时刻起再给 budget_ms 毫秒。QPC 换算成毫秒时向上
+   取整，避免 <1 ms 的剩余被当成已超时。 */
+static UINT64 AkDiskDeadlineAfterMs(
+    UINT64 budget_ms)
+{
+    UINT64 per_second;
+    UINT64 budget_ticks;
+
+    per_second = AkDiskTimerTicksPerSecond();
+    budget_ticks = ((budget_ms * per_second) + 999ull) / 1000ull;
+
+    return AkDiskTimerTicks() + budget_ticks;
+}
+
+static UINT64 AkDiskStopDeadline(
+    void)
+{
+    return AkDiskDeadlineAfterMs((UINT64)AK_DISK_STOP_JOIN_BUDGET_MS);
+}
+
+/* 返回 TRUE 表示还有剩余预算，*out_ms 是给 WaitForSingleObject 用的毫秒数。 */
+static BOOLEAN AkDiskRemainingStopMs(
+    UINT64 deadline,
+    DWORD* out_ms)
+{
+    UINT64 now;
+    UINT64 per_second;
+    UINT64 remaining;
+    UINT64 ms;
+
+    now = AkDiskTimerTicks();
+    if (now >= deadline) {
+        *out_ms = 0u;
+        return FALSE;
+    }
+
+    per_second = AkDiskTimerTicksPerSecond();
+    remaining = deadline - now;
+    ms = ((remaining * 1000ull) + per_second - 1ull) / per_second;
+    if (ms == 0ull) {
+        ms = 1ull;
+    }
+    if (ms > (UINT64)MAXDWORD) {
+        ms = (UINT64)MAXDWORD;
+    }
+
+    *out_ms = (DWORD)ms;
+    return TRUE;
+}
+
+/* 逐个 join；预算耗尽时立即失败。已经退出的线程句柄会被关闭并置空，所以
+   失败后再次调用只会继续等待剩下的线程。 */
+static BOOLEAN AkDiskJoinThreadBounded(
+    HANDLE* thread,
+    UINT64 deadline)
+{
+    DWORD remaining_ms;
+
+    if ((thread == NULL) || (*thread == NULL)) {
+        return TRUE;
+    }
+
+    if (!AkDiskRemainingStopMs(deadline, &remaining_ms)) {
+        return FALSE;
+    }
+
+    if (WaitForSingleObject(*thread, remaining_ms) != WAIT_OBJECT_0) {
+        return FALSE;
+    }
+
+    CloseHandle(*thread);
+    *thread = NULL;
+    return TRUE;
+}
+
+static BOOLEAN AkDiskJoinWorkerArrayBounded(
     HANDLE* threads,
-    UINT32 worker_count)
+    UINT32 worker_count,
+    UINT64 deadline)
 {
     UINT32 index;
+    BOOLEAN all_stopped;
 
     if (threads == NULL) {
-        return;
+        return TRUE;
     }
 
+    all_stopped = TRUE;
     for (index = 0u; index < worker_count; ++index) {
-        if (threads[index] != NULL) {
-            (void)WaitForSingleObject(threads[index], INFINITE);
-            CloseHandle(threads[index]);
-            threads[index] = NULL;
+        if (!AkDiskJoinThreadBounded(&threads[index], deadline)) {
+            all_stopped = FALSE;
         }
     }
+
+    return all_stopped;
 }
 
 AK_STATUS AkDiskStartWorkers(
@@ -192,34 +270,9 @@ AK_STATUS AkDiskStartWorkers(
         return status;
     }
 
-    disk->WriteAckWakeEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (disk->WriteAckWakeEvent == NULL) {
-        status = AkFromWin32Error(GetLastError());
-        AkDiskStopWorkers(disk);
-        return status;
-    }
-
-    disk->AckFlusherContext.Disk = disk;
-    disk->AckFlusherContext.WorkerIndex = 0u;
-    disk->AckFlusherContext.WorkerKind = AK_DISK_WORKER_KIND_ACK;
-    disk->AckFlusherContext.SlotCount = 0u;
-    disk->AckFlusherThread = CreateThread(
-        NULL,
-        0u,
-        AkDiskWriteAckFlusherThreadProc,
-        &disk->AckFlusherContext,
-        0u,
-        NULL);
-    if (disk->AckFlusherThread == NULL) {
-        status = AkFromWin32Error(GetLastError());
-        AkDiskStopWorkers(disk);
-        return status;
-    }
-
     AcquireSRWLockExclusive(&disk->Lock);
     disk->State.ReadWorkersRunning = TRUE;
     disk->State.WriteWorkersRunning = TRUE;
-    disk->State.AckFlusherRunning = TRUE;
     ReleaseSRWLockExclusive(&disk->Lock);
 
     return AK_STATUS_SUCCESS;
@@ -235,34 +288,88 @@ void AkDiskSignalWorkerStop(
     if (disk->StopEvent != NULL) {
         SetEvent(disk->StopEvent);
     }
-    if (disk->WriteAckWakeEvent != NULL) {
-        SetEvent(disk->WriteAckWakeEvent);
-    }
 }
 
 void AkDiskStopWorkers(
     AK_DISK* disk)
 {
+    (void)AkDiskStopWorkersBounded(disk);
+}
+
+static BOOLEAN AkDiskJoinAllWorkers(
+    AK_DISK* disk,
+    UINT64 deadline)
+{
+    BOOLEAN all_stopped;
+
+    all_stopped = TRUE;
+    if (!AkDiskJoinWorkerArrayBounded(
+            disk->ReadWorkerThreads,
+            disk->Params.ReadWorkerCount,
+            deadline)) {
+        all_stopped = FALSE;
+    }
+    if (!AkDiskJoinWorkerArrayBounded(
+            disk->WriteWorkerThreads,
+            disk->Params.WriteWorkerCount,
+            deadline)) {
+        all_stopped = FALSE;
+    }
+
+    /* 即使前面的线程没停，也要给 event 线程发出完成机会；它同样依赖
+       CancelIoEx 把 hEvent 唤醒。 */
+    if (!AkDiskJoinThreadBounded(&disk->EventWorkerThread, deadline)) {
+        all_stopped = FALSE;
+    }
+
+    return all_stopped;
+}
+
+BOOLEAN AkDiskStopWorkersBounded(
+    AK_DISK* disk)
+{
+    UINT64 deadline;
+    BOOLEAN all_stopped;
+
+    if (disk == NULL) {
+        return TRUE;
+    }
+
     AkDiskSignalWorkerStop(disk);
 
-    AkDiskJoinWorkerArray(disk->ReadWorkerThreads, disk->Params.ReadWorkerCount);
-    AkDiskJoinWorkerArray(disk->WriteWorkerThreads, disk->Params.WriteWorkerCount);
+    /* 所有 worker 都从同一个截止点算预算：它们在停机时是并行退出的，串行地
+       给每个线程 5 秒会让最坏停机时间随 worker 数线性增长。 */
+    deadline = AkDiskStopDeadline();
+    all_stopped = AkDiskJoinAllWorkers(disk, deadline);
 
-    if (disk->AckFlusherThread != NULL) {
-        (void)WaitForSingleObject(disk->AckFlusherThread, INFINITE);
-        CloseHandle(disk->AckFlusherThread);
-        disk->AckFlusherThread = NULL;
-    }
+    if (!all_stopped) {
+        /* 有线程还在跑，不能释放 worker 上下文/事件句柄/盘对象。先把宿主回调
+           闸门关掉，保证不会再有新的回调进入宿主；已经在回调里的线程可能在
+           回调返回后继续访问 disk_ctx，所以这里必须等它们全部返回——宿主把
+           "AkRemoveDisk 返回"当作可以释放 runtime 的信号（A5 的读路径在锁外
+           做网络 I/O，返回后会重新取 DiskRuntime 锁）。回调卡住时宁可把停机
+           等到它返回，也不能让宿主先释放 runtime。
+           闸门关闭后迟到的 I/O 完成不会再调用宿主（完成路径先看 stop 标志）。 */
+        AkDiskBlockHostCallbacks(disk);
+        /* 排空不设期限：慢链路的大读本来就可能耗时很久，但每一笔 I/O 最终
+           都会完成，或者随会话关闭失败返回。把仍在执行的回调当成"泄漏对象"
+           并用超时跳过它，只会让迟到的回调在宿主释放 runtime 后解引用它。
+           所以这里只等，不判断健康与否；链路活性由心跳保活证明，不由单笔
+           读写耗时推断。 */
+        while (!AkDiskHostCallbacksIdle(disk)) {
+            Sleep(AK_DISK_SLOT_ENGINE_POLL_MS);
+        }
 
-    if (disk->EventWorkerThread != NULL) {
-        (void)WaitForSingleObject(disk->EventWorkerThread, INFINITE);
-        CloseHandle(disk->EventWorkerThread);
-        disk->EventWorkerThread = NULL;
-    }
-
-    if (disk->WriteAckWakeEvent != NULL) {
-        CloseHandle(disk->WriteAckWakeEvent);
-        disk->WriteAckWakeEvent = NULL;
+        /* 回调已返回，worker 应该很快走到退出点；再给一个完整预算 join。
+           仍收不干净说明 CancelIoEx 对已失效句柄没有送达完成，此时只能
+           保留盘对象（连同 worker 数组、事件、线程句柄）作为有意的泄漏，
+           换取绝不 UAF。 */
+        deadline = AkDiskStopDeadline();
+        all_stopped = AkDiskJoinAllWorkers(disk, deadline);
+        if (!all_stopped) {
+            (void)InterlockedExchange(&disk->Abandoned, 1);
+            return FALSE;
+        }
     }
 
     AkDiskFreeWorkerArrays(disk);
@@ -270,6 +377,7 @@ void AkDiskStopWorkers(
     AcquireSRWLockExclusive(&disk->Lock);
     disk->State.ReadWorkersRunning = FALSE;
     disk->State.WriteWorkersRunning = FALSE;
-    disk->State.AckFlusherRunning = FALSE;
     ReleaseSRWLockExclusive(&disk->Lock);
+
+    return TRUE;
 }

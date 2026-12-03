@@ -339,8 +339,7 @@ DiskSelectReadBatchLocked(
 VOID
 DiskDrainReadSlots(
     _In_ PVOID DeviceExtension,
-    _In_ UCHAR TargetId,
-    _In_ YUME_READ_PAIR_SOURCE Source
+    _In_ UCHAR TargetId
 )
 {
     PDEVICE_CONTEXT extension;
@@ -373,9 +372,7 @@ DiskDrainReadSlots(
         queue->LastReadGroup = batch->GroupId;
         slotIndex = batch->NextSlot;
         batch->NextSlot++;
-        queue->PostedReadSlotCount--;
         request->SlotIssued = TRUE;
-        queue->PendingReadIssuedCount++;
 
         DiskWriteReadSlotEvent(
             (PYUMEDISK_READ_SLOT_EVENT)(ULONG_PTR)(
@@ -402,10 +399,6 @@ DiskDrainReadSlots(
             batchFull = TRUE;
         }
         KeReleaseSpinLock(&queue->ReadQueueLock, oldIrql);
-
-        if (Source == YumeReadPairSourceSrb) {
-        } else {
-        }
 
         if (batchFull) {
             PYUMEDISK_READ_BATCH_RESULT result;
@@ -465,7 +458,6 @@ DiskFlushReadBatches(
             InsertTailList(&queue->PostedReadBatches, &batch->Link);
             continue;
         }
-        queue->PostedReadSlotCount -= (batch->SlotCount - batch->NextSlot);
         InsertTailList(&batches, &batch->Link);
     }
     KeReleaseSpinLock(&queue->ReadQueueLock, oldIrql);
@@ -521,7 +513,6 @@ DiskCompleteIdleReadBatch(
         }
         if ((found != NULL) && (found->NextSlot != 0u)) {
             RemoveEntryList(&found->Link);
-            disk->Queue.PostedReadSlotCount -= (found->SlotCount - found->NextSlot);
         } else {
             found = NULL;
         }
@@ -664,7 +655,7 @@ DiskQueueReadSrb(
     disk->Queue.PendingReadCount += fragmentCount;
     KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
 
-    DiskDrainReadSlots(DeviceExtension, TargetId, YumeReadPairSourceSrb);
+    DiskDrainReadSlots(DeviceExtension, TargetId);
     return STATUS_PENDING;
 }
 
@@ -690,6 +681,7 @@ DiskApplyReadAck(
     KIRQL oldIrql;
     NTSTATUS commandStatus;
     NTSTATUS completionStatus;
+    NTSTATUS probeStatus;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
     if (TargetId >= extension->MaxTargets || !DiskIsUsableTargetId(TargetId)) {
@@ -699,6 +691,17 @@ DiskApplyReadAck(
     disk = &extension->Disk[TargetId];
     InitializeListHead(&detachedRequests);
     commandStatus = STATUS_SUCCESS;
+
+    /* The host pointer is a user-mode address of the submitting process; this
+       path runs on that process's thread. Probe before the queue bookkeeping so
+       an invalid buffer fails the request through the normal ack error path. */
+    probeStatus = STATUS_SUCCESS;
+    if (NT_SUCCESS(IoStatus) && DataLength != 0u && KernelVa != 0ull) {
+        probeStatus = DiskProbeUserRange(
+            (PVOID)(ULONG_PTR)KernelVa,
+            DataLength,
+            FALSE);
+    }
 
     KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
     request = DiskFindReadRequestByEventIdLocked(&disk->Queue, EventId);
@@ -710,9 +713,6 @@ DiskApplyReadAck(
     parent = request->Parent;
     RemoveEntryList(&request->Link);
     disk->Queue.PendingReadCount--;
-    if (request->SlotIssued && disk->Queue.PendingReadIssuedCount != 0) {
-        disk->Queue.PendingReadIssuedCount--;
-    }
 
     completionStatus = IoStatus;
     if (NT_SUCCESS(completionStatus)) {
@@ -722,6 +722,9 @@ DiskApplyReadAck(
         } else if (DataLength != 0u && KernelVa == 0ull) {
             completionStatus = STATUS_INVALID_PARAMETER;
             commandStatus = STATUS_INVALID_PARAMETER;
+        } else if (!NT_SUCCESS(probeStatus)) {
+            completionStatus = probeStatus;
+            commandStatus = probeStatus;
         }
     }
 
@@ -734,10 +737,23 @@ DiskApplyReadAck(
     if (NT_SUCCESS(completionStatus)) {
         if (NT_SUCCESS(DiskQueryReadParentFinalStatus(parent)) &&
             DataLength != 0u) {
-            RtlCopyMemory(
-                (PUCHAR)parent->Srb->DataBuffer + request->ByteOffset,
-                (PVOID)(ULONG_PTR)KernelVa,
-                DataLength);
+            /* The probe above can go stale (the host can unmap between probe
+               and copy); report it as a buffer error instead of letting the
+               fault bugcheck the box. The parent status is set before this
+               fragment is settled so the final SRB carries the failure. */
+            __try {
+                RtlCopyMemory(
+                    (PUCHAR)parent->Srb->DataBuffer + request->ByteOffset,
+                    (PVOID)(ULONG_PTR)KernelVa,
+                    DataLength);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                completionStatus = STATUS_INVALID_USER_BUFFER;
+                commandStatus = STATUS_INVALID_USER_BUFFER;
+                (VOID)InterlockedCompareExchange(
+                    &parent->FinalStatus,
+                    completionStatus,
+                    STATUS_SUCCESS);
+            }
         }
 
     }

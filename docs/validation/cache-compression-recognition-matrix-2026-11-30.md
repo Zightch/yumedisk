@@ -2,6 +2,11 @@
 
 状态：已执行（2026-12-01），本地 L0–L3 与公网 P0 结果见第 8 节。
 
+> 链路口径：本文所有裸写 `L3` 均指 **L3a（双向 1 Mbps，两个 flow 共享 2 Mbps，
+> 2026-11-30 定义、2026-12-01 执行）**；规范链路表见
+> [`docs/development/performance-metrics.md`](../development/performance-metrics.md#7-规范链路表)。
+> L1/L2 的 1 Mbps 方向口径也只适用于本文轮次。
+
 ## 1. 目的
 
 系统化测量 cache 和压缩对“磁盘出现后，系统完成文件系统识别并显示盘符”这段
@@ -12,31 +17,13 @@
 
 ## 2. 指标
 
-主指标：
+指标定义（`T_recognition`、`T_disk`、`T_ntfs_letter`、`T_auth_to_disk`、
+`T_disk_to_letter`、`T_letter_to_ntfs`）已统一到
+[`docs/development/performance-metrics.md`](../development/performance-metrics.md#6-识别类指标定义)。
 
-```text
-T_recognition = T_ntfs_letter - T_disk
-```
-
-- `T_disk`：`Get-Disk` 第一次看到 2 GiB `YumeDisk` 的时间。
-- `T_ntfs_letter`：该盘已有盘符，且 `Get-Volume -DriveLetter <letter>` 返回
-  `FileSystem=NTFS` 的时间。
-- `T_recognition` 是“磁盘出现 → 文件系统识别完成并显示盘符”的耗时。
-
-辅助阶段：
-
-```text
-T_auth_to_disk   = T_disk - T_auth_sent
-T_disk_to_letter = T_letter - T_disk
-T_letter_to_ntfs = T_ntfs_letter - T_letter
-```
-
-- `T_letter` 只表示盘符出现，不要求文件系统已经是 NTFS。
-- Windows 可能先短暂识别成 FAT16，再切换到 NTFS；主指标必须等 NTFS。
-- 轮询间隔 50–100 ms，沿用 `watch-mount.ps1` 的 `watch_start` / `disk` /
-  `partition` / `volume` 记录。
-- 每个单元格先跑 3 轮；如果 `max(T_recognition) - min(T_recognition)` 超过
-  中位数的 50%，补到 5 轮。
+本轮执行口径：每个单元格先跑 3 轮；如果 `max(T_recognition) - min(T_recognition)`
+超过中位数的 50%，补到 5 轮。轮询间隔 50–100 ms，沿用 `watch-mount.ps1` 的
+`watch_start` / `disk` / `partition` / `volume` 记录；主指标必须等到 NTFS。
 
 ## 3. 测试矩阵
 
@@ -60,12 +47,16 @@ T_letter_to_ntfs = T_ntfs_letter - T_letter
 
 本地侧（`vm_win11` → `vm_debian`）：
 
+本节定义于 2026-11-30、执行于 2026-12-01；下表 `L3` 即规范表中的
+**L3a（双向 1 Mbps，2026-11-30 口径）**，规范链路表见
+[`docs/development/performance-metrics.md`](../development/performance-metrics.md#7-规范链路表)。
+
 | 链路 | 配置 |
 | --- | --- |
 | L0 | 双向不限速 |
-| L1 | 仅限制 服务端→客户端 1 Mbps |
-| L2 | 仅限制 客户端→服务端 1 Mbps |
-| L3 | 双向 1 Mbps |
+| L1 | 仅限制 服务端→客户端 1 Mbps（2026-11-30 口径） |
+| L2 | 仅限制 客户端→服务端 1 Mbps（2026-11-30 口径） |
+| L3 | 双向 1 Mbps（即 L3a；两个 flow 共享 2 Mbps，单流约 1 Mbps） |
 
 公网侧（`vm_win11` → `sccd.staticplant.top`）：
 
@@ -107,7 +98,8 @@ T_letter_to_ntfs = T_ntfs_letter - T_letter
 - 服务端：`vm_debian` 上两个 `storer`（`9736`/`9737`），各自使用
   `/dev/shm/baseA.img`、`/dev/shm/baseB.img`；读写盘每轮从
   `matrix/clean.img` 恢复，只读盘不恢复。
-- 本地 L1–L3：两个 flow 共享同一条 `ens36` qdisc，因此限速值取 **2 Mbps**，
+- 本地 L1–L3（`L3` 即 L3a，见
+  [规范链路表](../development/performance-metrics.md#7-规范链路表)）：两个 flow 共享同一条 `ens36` qdisc，因此限速值取 **2 Mbps**，
   使每个 flow 平均约 1 Mbps；L0 不限速。该口径与单流 1 Mbps 不完全等价，
   L1–L3 的数字按“双流共享 2 Mbps”解读。
 - 公网 P0：`sccd.staticplant.top` 上两个 `storer`（`10742`/`10743`），镜像放
@@ -128,7 +120,7 @@ T_letter_to_ntfs = T_ntfs_letter - T_letter
    - 读写场景：恢复 `clean.img`，重启 `storer`；
    - 只读场景：保持同一份镜像，不重启也可以；
    - 按配置设置 `compression_enabled` 并重启 `storer`（同一压缩分组内只重启一次）。
-2. 设置链路：本地按 L0–L3 执行 `tcctl.sh clear|sc|cs|both`；公网不做 `tc`。
+2. 设置链路：本地按 L0–L3 执行 `tcctl.sh clear|sc|cs|both`（`L3` 即 L3a）；公网不做 `tc`。
 3. 重启 `rust-cli`，确认没有残留 target。
 4. 启动本轮采集：
    - 客户端磁盘抓包：
@@ -174,7 +166,7 @@ recognition_ms,ydcap_path,pcap_path,image_before,image_after,notes
 字段约定：
 
 - `server_kind`：`local` / `public`。
-- `link_profile`：`L0`–`L3` / `P0`。
+- `link_profile`：`L0`–`L3`（`L3` 即 L3a） / `P0`。
 - `rw_mode`：`rw` / `ro`。
 - `cache_enabled_actual`：以 `mounted ... cache_enabled=` 输出为准。
 - `compression_selected`：服务端日志的 `selected=N`。
@@ -308,7 +300,7 @@ python3 tools/analyze_ntfs_writes.py \
 
 磁盘抓包和 pcap 本身会改变时序，正式矩阵前先做一组开销标定：
 
-- 选 C2/L3（读写、cache 开、压缩关）和 C6/L3（只读、cache 开、压缩关）；
+- 选 C2/L3a（读写、cache 开、压缩关）和 C6/L3a（只读、cache 开、压缩关）；
 - 每个场景各跑 3 轮 capture=on 和 3 轮 capture=off；
 - 记录 `T_recognition` 中位数差；
 - 如果差超过 10%，报告中单列抓包开销；矩阵内所有单元格保持 capture=on，
@@ -330,7 +322,9 @@ python3 tools/analyze_ntfs_writes.py \
 ## 8. 结果
 
 数据采集于 2026-12-01。每格为 3 轮中位数（括号内 min–max），单位 ms。
-L1–L3 为“两个 flow 共享 2 Mbps”，公网 P0 不做限速；口径见 4.3。
+L1–L3 为“两个 flow 共享 2 Mbps”，其中 `L3` 即规范链路表的 **L3a（双向 1 Mbps，
+2026-11-30 口径）**；公网 P0 不做限速，口径见 4.3。规范链路表见
+[`docs/development/performance-metrics.md`](../development/performance-metrics.md#7-规范链路表)。
 
 ### 8.1 `T_recognition`（本地）
 
@@ -415,6 +409,9 @@ C4/C8 的第三次采样在原始批次里遇到一次公网会话握手停滞�
 - P0 使用 overlay 文件后端，绝对值不能与本地 tmpfs 直接横比。
 
 ## 9. 分析结论
+
+本节 `L3` 均指 **L3a（双向 1 Mbps，2026-11-30 口径）**，规范链路表见
+[`docs/development/performance-metrics.md`](../development/performance-metrics.md#7-规范链路表)。
 
 1. **压缩是本地限速链路上的主导因素。** 未压缩时单轮识别要传 535–564 KB
    读 wire；压缩后只有 33–42 KB。L1 下 C2（cache 开、压缩关）640 ms，

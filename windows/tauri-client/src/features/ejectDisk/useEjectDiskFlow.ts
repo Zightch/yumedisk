@@ -12,7 +12,9 @@ const CACHE_BUSY_ERROR_CODE = "disk-cache-busy";
 const CACHE_CONFIRM_DELAY_MS = 3000;
 
 export function useEjectDiskFlow(options: {
-  actionLoadingDiskId: { value: string | null };
+  actionLoadingDiskIds: { value: Record<string, true> };
+  startAction: (localDiskId: string) => void;
+  finishAction: (localDiskId: string) => void;
   interactionDisabled: { value: boolean };
   runtimeDisks: { value: HomeDiskListItem[] };
   loadHomeDiskList: (options?: { showLoading?: boolean }) => Promise<unknown>;
@@ -80,11 +82,11 @@ export function useEjectDiskFlow(options: {
   }
 
   async function executeEject(localDiskId: string, allowCacheBusy: boolean): Promise<void> {
-    if (options.actionLoadingDiskId.value !== null) {
+    if (options.actionLoadingDiskIds.value[localDiskId]) {
       return;
     }
 
-    options.actionLoadingDiskId.value = localDiskId;
+    options.startAction(localDiskId);
 
     try {
       await ejectDisk({ localDiskId, allowCacheBusy });
@@ -96,7 +98,7 @@ export function useEjectDiskFlow(options: {
           (item) => item.localDiskId === localDiskId,
         );
         if (disk) {
-          options.actionLoadingDiskId.value = null;
+          options.finishAction(localDiskId);
           await confirmCachedEject(disk);
           return;
         }
@@ -104,14 +106,14 @@ export function useEjectDiskFlow(options: {
 
       ElMessage.error(getErrorMessage(error));
     } finally {
-      options.actionLoadingDiskId.value = null;
+      options.finishAction(localDiskId);
     }
   }
 
   async function handleEjectDisk(localDiskId: string): Promise<void> {
     if (
       options.interactionDisabled.value ||
-      options.actionLoadingDiskId.value !== null
+      options.actionLoadingDiskIds.value[localDiskId]
     ) {
       return;
     }

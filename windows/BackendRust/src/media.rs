@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::error::BackendError;
 
 pub trait Media: Send + Sync + 'static {
@@ -61,5 +63,56 @@ pub trait Media: Send + Sync + 'static {
     /// alive for the life of the media.
     fn media_section_handle(&self) -> Option<u64> {
         None
+    }
+}
+
+/// Transparent `Media` wrapper used only at the boxed ownership boundary. The
+/// runtime keeps the instance as `Arc<dyn Media>` so a read can copy the handle
+/// and call into the media after the runtime lock is released; the create
+/// failure path and `remove_managed_disk_with_media` still hand the instance
+/// back to their callers as `Box<dyn Media>`. Boxing this wrapper keeps that
+/// public shape without giving up the shared ownership: the box owns the
+/// wrapper, and dropping it only drops that one `Arc` reference.
+pub(crate) struct SharedMedia(pub(crate) Arc<dyn Media>);
+
+impl Media for SharedMedia {
+    fn size_bytes(&self) -> u64 {
+        self.0.size_bytes()
+    }
+
+    fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
+        self.0.read_locked(offset, buffer)
+    }
+
+    fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.0.write_locked(offset, data)
+    }
+
+    fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> {
+        self.0.source_ptr(offset, length)
+    }
+
+    fn target_ptr(&self, offset: u64, length: usize) -> Option<*mut u8> {
+        self.0.target_ptr(offset, length)
+    }
+
+    fn cache_busy(&self) -> bool {
+        self.0.cache_busy()
+    }
+
+    fn discard_pending(&self) {
+        self.0.discard_pending()
+    }
+
+    fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> {
+        self.0.adopt_pending(writes)
+    }
+
+    fn adopted_count(&self) -> usize {
+        self.0.adopted_count()
+    }
+
+    fn media_section_handle(&self) -> Option<u64> {
+        self.0.media_section_handle()
     }
 }

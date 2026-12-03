@@ -128,7 +128,10 @@ func (s *Service) ReadContext(ctx context.Context, sessionID uint64, offset uint
 		return nil, err
 	}
 	defer lease.Release()
-	if length == 0 || length > proto.MaxDataPlaneRawBytes {
+	if length == 0 {
+		return nil, serversession.ErrBadBody
+	}
+	if length > proto.MaxDataPlaneRawBytes {
 		return nil, serversession.ErrIOLimit
 	}
 	if offset > record.Metadata.DiskSizeBytes || uint64(length) > record.Metadata.DiskSizeBytes-offset {

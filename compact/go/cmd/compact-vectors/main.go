@@ -50,9 +50,8 @@ type policyEntry struct {
 }
 
 type candidate struct {
-	name      string
-	code      byte
-	chunkSize int
+	name string
+	code byte
 }
 
 var candidates = []candidate{
@@ -60,8 +59,6 @@ var candidates = []candidate{
 	{name: "zstd-1", code: compact.CodecZstd1},
 	{name: "zstd-3", code: compact.CodecZstd3},
 	{name: "zstd-high", code: compact.CodecZstdHigh},
-	{name: "chunked-flate-4k", code: compact.CodecChunkedFlate, chunkSize: compact.ChunkedFlate4K},
-	{name: "chunked-flate-8k", code: compact.CodecChunkedFlate, chunkSize: compact.ChunkedFlate8K},
 	{name: "delta-u32+zstd-1", code: compact.CodecDeltaU32Zstd1},
 	{name: "shuffle16+zstd-1", code: compact.CodecShuffle16Zstd1},
 	{name: "solid-byte", code: compact.CodecSolidByte},
@@ -83,9 +80,6 @@ func candidatesForVersion(version int) []candidate {
 }
 
 func (c candidate) encode(encoder *compact.Encoder, input []byte) ([]byte, error) {
-	if c.chunkSize > 0 {
-		return encoder.EncodeChunked(input, c.chunkSize)
-	}
 	return encoder.Encode(c.code, input)
 }
 

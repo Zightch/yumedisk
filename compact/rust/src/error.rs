@@ -22,14 +22,6 @@ pub enum CompactError {
     InvalidExpectedLength { len: usize },
     /// body 长度不足以容纳头部。
     TruncatedBody { need: usize, actual: usize },
-    /// 分块格式版本不受支持。
-    UnsupportedChunkedVersion(u8),
-    /// 分块大小不受支持。
-    InvalidChunkSize(u16),
-    /// 分块数量与期望长度不一致。
-    InvalidChunkCount { declared: u16, expected: u16 },
-    /// 分块标志位包含未知位。
-    InvalidChunkFlags(u8),
     /// 压缩流损坏或无法解码。
     DecompressFailed,
     /// 解压结果的字节数不符合预期。
@@ -73,14 +65,6 @@ impl fmt::Display for CompactError {
             Self::TruncatedBody { need, actual } => {
                 write!(f, "body needs {need} bytes, got {actual}")
             }
-            Self::UnsupportedChunkedVersion(version) => {
-                write!(f, "unsupported chunked-flate version {version}")
-            }
-            Self::InvalidChunkSize(size) => write!(f, "invalid chunk size {size}"),
-            Self::InvalidChunkCount { declared, expected } => {
-                write!(f, "chunk count is {declared}, expected {expected}")
-            }
-            Self::InvalidChunkFlags(flags) => write!(f, "invalid chunk flags 0x{flags:02x}"),
             Self::DecompressFailed => f.write_str("decompression failed"),
             Self::LengthMismatch { expected, actual } => {
                 write!(f, "decoded length is {actual}, expected {expected}")
@@ -111,10 +95,6 @@ impl CompactError {
             Self::BodyTooLarge { .. } => "body_too_large",
             Self::InvalidExpectedLength { .. } => "invalid_expected_length",
             Self::TruncatedBody { .. } => "truncated_body",
-            Self::UnsupportedChunkedVersion(_) => "unsupported_chunked_version",
-            Self::InvalidChunkSize(_) => "invalid_chunk_size",
-            Self::InvalidChunkCount { .. } => "invalid_chunk_count",
-            Self::InvalidChunkFlags(_) => "invalid_chunk_flags",
             Self::DecompressFailed => "decompress_failed",
             Self::LengthMismatch { .. } => "length_mismatch",
             Self::OutputTooLarge { .. } => "output_too_large",

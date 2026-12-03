@@ -219,7 +219,7 @@ void Cleanup(Runtime* runtime)
         runtime->Workers.clear();
     }
     if (runtime->Control != INVALID_HANDLE_VALUE) {
-        FlushWriteCommit(runtime);
+        FlushWriteAcks(runtime);
         RemoveDisk(runtime);
         CloseHandle(runtime->Control);
         runtime->Control = INVALID_HANDLE_VALUE;

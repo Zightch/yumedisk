@@ -548,7 +548,7 @@ cache 改造开始前，介质路径和项目规则先被整理过一遍：
 
 ### 6.2 flush 的 8 点要求
 
-写进 `docs/tmp/todo-cache-page-cache.md` 第 2.2 节：
+写进 `docs/tmp/archive/2026-12-01-cache-page-cache/todo-cache-page-cache.md` 第 2.2 节：
 
 0. `resident` 固定按 4 KiB 偏移和长度对齐；`flush` 处理实际字节范围，不要求块对齐，
    也不填洞。
@@ -658,7 +658,7 @@ cache 改造开始前，介质路径和项目规则先被整理过一遍：
 
 ### 7.2 设计与拍板
 
-你确定的规则（`docs/tmp/todo-cache-read-span.md` 第 4 节）：
+你确定的规则（`docs/tmp/archive/2026-12-01-cache-read-span/todo-cache-read-span.md` 第 4 节）：
 
 1. 只在整笔请求覆盖的块在 resident 和 flush 都缺失时走整段，不做投机读。
 2. 部分命中时回退块裁决，但缺失部分从最低缺失块 `base` 到最高缺失块 `end`
@@ -746,6 +746,12 @@ L4 的传播与传输分离（r1）：
 
 ## 8. 第六阶段：预取梯子（12-01 下午）
 
+> **现状注记（2026-12-03）**：本节记录的 `block, block, 2x, 4x, 8x` 和
+> `block, 2x, 4x, 8x` 都是历史实验，已被 2026-12-02 的代码取代。当前实现是
+> `block → 4×block → configured`（默认 `4 KiB → 16 KiB → 32 KiB`，配置上限
+> `64 KiB`），见 `cache/src/cache/mod.rs` 的 `readahead_window` 与
+> [`docs/projects/cache/orchestration.md`](../projects/cache/orchestration.md)。
+
 ### 8.1 三版梯子
 
 | 版本 | 提交 | 梯子 |
@@ -788,7 +794,8 @@ L4 的传播与传输分离（r1）：
 - L3 上两种梯子差 20 ms（0.2%），没有区别：访问以零散 4 KiB 元数据读为主，
   爬坡很少连起来。
 - 结论是预取应偏激进，`block, 4x, configured` 在 L4 最好、L3 等价。
-- 当前代码仍是第三版 `block, 2x, 4x, 8x`，没有切回 `block, 4x, configured`。
+- 当前代码仍是第三版 `block, 2x, 4x, 8x`，没有切回 `block, 4x, configured`
+  （历史记录；2026-12-02 起代码已改为 `block, 4x, configured`）。
 - 更长期的做法是让窗口跟随实测 RTT 与吞吐（BDP）自适应，而不是固定梯子。
 
 ---
@@ -881,8 +888,8 @@ c12b448a refactor(cache): deduplicate the temp block indices and share the mater
    用最新 cache 在真实公网跑 8 项识别矩阵与图片预览，并与 cache 优化前
    （`1e409b88`）对比。会话结束时正在构建 `rust-cli-pre.exe`（基于 `78d46a39^`）、
    准备 L3 梯子复测与 P0 A/B，结果没有形成提交。
-2. **预取梯子没有切回。** 数据指向 `block, 4x, configured`，当前代码仍是
-   `block, 2x, 4x, 8x`。
+2. **预取梯子没有切回（历史记录；2026-12-02 代码已改为 `block, 4x, configured`）。**
+   当时数据指向 `block, 4x, configured`，当前代码仍是 `block, 2x, 4x, 8x`。
 3. **L3 压缩关仍有 +180 ms 差距。** 已定位到预取窗口对孤立 4 KiB 读的放大，
    预取本轮按约定没有动。
 4. **图片预览 cache/direct 相对差距在 flush 回归后变成 +5.6%。**
@@ -927,10 +934,10 @@ c12b448a refactor(cache): deduplicate the temp block indices and share the mater
 | `docs/validation/cache-flush-unification-regression-2026-12-01.md` | flush 统一回归、512 B 冷写、L3 交替 A/B |
 | `docs/validation/cache-read-span-and-link-model-2026-12-01.md` | 整段读、传播/传输分离、L3/L4 定义、预取梯子 |
 | `docs/validation/cache-compression-ratio-by-range-2026-12-01.md` | 按范围大小的压缩率 |
-| `docs/tmp/todo-cache-page-cache.md` | flush 8 点要求与实现记录 |
-| `docs/tmp/todo-cache-read-span.md` | 整段读的规则与实现 |
+| `docs/tmp/archive/2026-12-01-cache-page-cache/todo-cache-page-cache.md` | flush 8 点要求与实现记录 |
+| `docs/tmp/archive/2026-12-01-cache-read-span/todo-cache-read-span.md` | 整段读的规则与实现 |
 | `docs/tmp/todo-network-cache-slow-link.md` | 慢链路 TODO 的原始假设与首轮结果 |
-| `docs/tmp/todo-transport-frame-u32.md` | 4 字节帧改造 |
+| `docs/tmp/archive/2026-11-30-transport-frame-u32/todo-transport-frame-u32.md` | 4 字节帧改造 |
 | `docs/projects/cache/` | cache 组件、flush、resident、orchestration、perf 等现行文档 |
 
 ### 12.3 测试数量变化

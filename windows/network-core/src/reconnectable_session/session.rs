@@ -8,6 +8,7 @@ use std::sync::TryLockError;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use crate::connection_authenticator::AuthCredentials;
 use crate::connection_authenticator::ConnectionAuthenticator;
@@ -324,7 +325,7 @@ impl ReconnectSession {
         &self,
         timeout: Duration,
     ) -> Result<SessionBinding, NetworkClientError> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         let runtime = self.coordinator.runtime.clone();
         let (observed_endpoint_attempt, observed_endpoint_attempt_active) =
             runtime.connection_attempt_state();
@@ -369,61 +370,66 @@ impl ReconnectSession {
             self.coordinator.request_reconnect(generation);
         }
 
-        state = self.state.lock().expect("reconnect state poisoned");
         loop {
-            if state.closing {
-                return Err(NetworkClientError::SessionUnavailable);
+            /* 会话状态检查只在持有会话锁时做，检查完就释放。runtime 的
+            `connection_attempt_failure_after` 和 `next_work` 的
+            `session.is_closed()` 分别取 runtime 锁与会话锁；若在持有会话
+            锁时去取 runtime 锁，会和重连 worker 形成 ABBA 死锁。 */
+            {
+                let state = self.state.lock().expect("reconnect state poisoned");
+                if state.closing {
+                    return Err(NetworkClientError::SessionUnavailable);
+                }
+                if let Some(error) = state.terminal_error.clone() {
+                    return Err(error);
+                }
+                if let Some(binding) = state.current.clone()
+                    && binding.connection.is_connected()
+                    && binding.connection.is_session_active(binding.session_id)
+                {
+                    return Ok(binding);
+                }
+                let failed_current_attempt =
+                    state
+                        .last_restore_failure
+                        .as_ref()
+                        .is_some_and(|(attempt, _)| {
+                            if waiting_for_active_attempt {
+                                *attempt == expected_attempt
+                            } else {
+                                *attempt >= expected_attempt && *attempt > observed_attempt
+                            }
+                        });
+                if failed_current_attempt {
+                    return Err(state
+                        .last_restore_failure
+                        .as_ref()
+                        .expect("restore failure should exist")
+                        .1
+                        .clone());
+                }
             }
-            if let Some(error) = state.terminal_error.clone() {
-                return Err(error);
-            }
+
             if let Some(error) = runtime.connection_attempt_failure_after(
                 observed_endpoint_attempt,
                 observed_endpoint_attempt_active,
             ) {
                 return Err(error);
             }
-            if let Some(binding) = state.current.clone()
-                && binding.connection.is_connected()
-                && binding.connection.is_session_active(binding.session_id)
-            {
-                return Ok(binding);
-            }
-            let failed_current_attempt =
-                state
-                    .last_restore_failure
-                    .as_ref()
-                    .is_some_and(|(attempt, _)| {
-                        if waiting_for_active_attempt {
-                            *attempt == expected_attempt
-                        } else {
-                            *attempt >= expected_attempt && *attempt > observed_attempt
-                        }
-                    });
-            if failed_current_attempt {
-                return Err(state
-                    .last_restore_failure
-                    .as_ref()
-                    .expect("restore failure should exist")
-                    .1
-                    .clone());
-            }
 
+            let state = self.state.lock().expect("reconnect state poisoned");
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 return Err(NetworkClientError::SessionUnavailable);
             }
             let wait_duration = remaining.min(Duration::from_millis(25));
-            let (next_state, wait_result) = self
+            let (_state, wait_result) = self
                 .wake
                 .wait_timeout(state, wait_duration)
                 .expect("reconnect state poisoned");
-            if wait_result.timed_out() {
-                if wait_duration >= remaining {
-                    return Err(NetworkClientError::SessionUnavailable);
-                }
+            if wait_result.timed_out() && wait_duration >= remaining {
+                return Err(NetworkClientError::SessionUnavailable);
             }
-            state = next_state;
         }
     }
 

@@ -41,9 +41,6 @@ AK_STATUS AkProtocolMessageReset(
     ULONG target_id,
     ULONG flags);
 
-ULONG AkProtocolWriteAckBatchPayloadSize(
-    UINT32 range_count);
-
 AK_STATUS AkProtocolPrepareReadBatch(
     AK_PROTOCOL_MESSAGE_BUFFER* request,
     UINT64 session_id,
@@ -80,13 +77,6 @@ AK_STATUS AkProtocolPreparePostEventSlot(
     UINT64 session_id,
     UINT32 target_id,
     UINT64 tx_id);
-
-AK_STATUS AkProtocolPrepareWriteAckBatch(
-    AK_PROTOCOL_MESSAGE_BUFFER* request,
-    UINT64 session_id,
-    UINT32 target_id,
-    const YUMEDISK_WRITE_ACK_RANGE* ranges,
-    UINT32 range_count);
 
 AK_STATUS AkProtocolAsyncIoInitialize(
     AK_PROTOCOL_ASYNC_IO* async_io);

@@ -13,7 +13,7 @@ static mkfs_status partition_view_read_at(img_file* file, uint64_t offset, void*
     mkfs_partition_view_context* context;
 
     if ((file == NULL) || (file->context == NULL) || (data == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     context = (mkfs_partition_view_context*)file->context;
@@ -24,7 +24,7 @@ static mkfs_status partition_view_write_at(img_file* file, uint64_t offset, cons
     mkfs_partition_view_context* context;
 
     if ((file == NULL) || (file->context == NULL) || (data == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     context = (mkfs_partition_view_context*)file->context;
@@ -35,7 +35,7 @@ static mkfs_status partition_view_fill_range(img_file* file, uint64_t offset, ui
     mkfs_partition_view_context* context;
 
     if ((file == NULL) || (file->context == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     context = (mkfs_partition_view_context*)file->context;
@@ -46,7 +46,7 @@ static mkfs_status partition_view_flush(img_file* file) {
     mkfs_partition_view_context* context;
 
     if ((file == NULL) || (file->context == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     context = (mkfs_partition_view_context*)file->context;
@@ -71,15 +71,15 @@ mkfs_status mkfs_partition_open_volume(img_file* backend_file, const mkfs_layout
     mkfs_partition_view_context* context;
 
     if ((backend_file == NULL) || (layout == NULL) || (volume_file == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if ((layout->partition_offset_bytes + layout->partition_size_bytes) > backend_file->size_bytes) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     context = (mkfs_partition_view_context*)calloc(1U, sizeof(*context));
     if (context == NULL) {
-        return MKFS_STATUS_NO_MEMORY;
+        return IMG_STATUS_NO_MEMORY;
     }
     context->backend_file = backend_file;
     context->base_offset = layout->partition_offset_bytes;
@@ -93,5 +93,5 @@ mkfs_status mkfs_partition_open_volume(img_file* backend_file, const mkfs_layout
     volume_file->fill_range = partition_view_fill_range;
     volume_file->flush = partition_view_flush;
     volume_file->close = partition_view_close;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }

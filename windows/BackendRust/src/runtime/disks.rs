@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::appkernel;
 use crate::config;
-use crate::media::Media;
+use crate::media::{Media, SharedMedia};
 use crate::types;
 
 use super::BackendContext;
@@ -187,6 +187,10 @@ impl BackendContext {
         }
 
         let media_section = media.media_section_handle().unwrap_or(0);
+        /* The runtime holds the media by Arc so reads can outlive the runtime
+        lock; the boxed public boundary is restored through `SharedMedia` on
+        the paths that hand the instance back to the caller. */
+        let media: Arc<dyn Media> = Arc::from(media);
         let runtime = Arc::new(RwLock::new(DiskRuntime::new(
             Arc::clone(&self.inner),
             &disk_config,
@@ -219,6 +223,7 @@ impl BackendContext {
                     .media
                     .instance
                     .take()
+                    .map(|media| Box::new(SharedMedia(media)) as Box<dyn Media>)
                     .expect("runtime media should exist on create failure")
             };
             if let Some(out_error_text) = out_error_text {
@@ -330,7 +335,11 @@ impl BackendContext {
             let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
             runtime_guard.lifecycle.handle = 0;
             runtime_guard.staging.clear_locked();
-            runtime_guard.media.instance.take()
+            runtime_guard
+                .media
+                .instance
+                .take()
+                .map(|media| Box::new(SharedMedia(media)) as Box<dyn Media>)
         };
         self.erase_disk_runtime(target_id);
 

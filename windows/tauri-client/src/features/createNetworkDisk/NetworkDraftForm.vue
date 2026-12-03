@@ -166,8 +166,8 @@ const claimCodeModel = computed({
 }
 
 .network-dialog__status-badge--idle {
-  background: rgba(255, 255, 255, 0.08);
-  color: rgba(255, 255, 255, 0.84);
+  background: var(--bg-surface-selected);
+  color: var(--text-regular);
 }
 
 .network-dialog__status-badge--testing {
@@ -201,7 +201,7 @@ const claimCodeModel = computed({
   --el-button-active-bg-color: color-mix(in srgb, var(--accent-soft) 72%, var(--accent) 28%);
   --el-button-active-border-color: color-mix(in srgb, var(--accent-border) 76%, white 12%);
   --el-button-active-text-color: var(--text-primary);
-  --el-button-disabled-bg-color: rgba(255, 255, 255, 0.05);
+  --el-button-disabled-bg-color: var(--bg-surface-selected);
   --el-button-disabled-border-color: var(--border-soft);
   --el-button-disabled-text-color: var(--text-muted);
 }

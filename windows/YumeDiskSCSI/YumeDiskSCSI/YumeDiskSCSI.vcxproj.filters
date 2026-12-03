@@ -37,6 +37,15 @@
     <Filter Include="Source Files\Queue\Write">
       <UniqueIdentifier>{5883A657-E59B-47D9-A59C-7E2831433F4F}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Source Files\Queue\Write\Request">
+      <UniqueIdentifier>{A1D4E7B2-6C3F-4E08-9B51-2F7C8D0A4E11}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\Queue\Write\Batch">
+      <UniqueIdentifier>{B2E5F8C3-7D40-4F19-AC62-3A8D9E1B5F22}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\Queue\Write\Ack">
+      <UniqueIdentifier>{C3F609D4-8E51-402A-BD73-4B9EAF2C6033}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Source Files\Control">
       <UniqueIdentifier>{42D45FB8-0348-4347-B421-7DDAA6C13E68}</UniqueIdentifier>
     </Filter>
@@ -116,6 +125,21 @@
     <ClCompile Include="queue\write\write.c">
       <Filter>Source Files\Queue\Write</Filter>
     </ClCompile>
+    <ClCompile Include="queue\write\request\request.c">
+      <Filter>Source Files\Queue\Write\Request</Filter>
+    </ClCompile>
+    <ClCompile Include="queue\write\batch\posted.c">
+      <Filter>Source Files\Queue\Write\Batch</Filter>
+    </ClCompile>
+    <ClCompile Include="queue\write\batch\fill.c">
+      <Filter>Source Files\Queue\Write\Batch</Filter>
+    </ClCompile>
+    <ClCompile Include="queue\write\batch\flush.c">
+      <Filter>Source Files\Queue\Write\Batch</Filter>
+    </ClCompile>
+    <ClCompile Include="queue\write\ack\settle.c">
+      <Filter>Source Files\Queue\Write\Ack</Filter>
+    </ClCompile>
     <ClCompile Include="queue\event\event.c">
       <Filter>Source Files\Queue\Event</Filter>
     </ClCompile>
@@ -182,6 +206,9 @@
       <Filter>Header Files\Queue\Read</Filter>
     </ClInclude>
     <ClInclude Include="queue\write\write.h">
+      <Filter>Header Files\Queue\Write</Filter>
+    </ClInclude>
+    <ClInclude Include="queue\write\internal.h">
       <Filter>Header Files\Queue\Write</Filter>
     </ClInclude>
     <ClInclude Include="queue\event\event.h">

@@ -20,7 +20,6 @@ use super::NetworkRuntime;
 pub(super) struct EndpointEntry {
     pub(super) state: Mutex<EndpointState>,
     pub(super) changed: Condvar,
-    pub(super) next_generation: Mutex<u64>,
     pub(super) attempts: Mutex<EndpointAttemptTracker>,
     pub(super) active_acquires: AtomicUsize,
 }
@@ -323,13 +322,4 @@ impl NetworkRuntime {
                 attempt: ConnectionAttemptId::new(attempt),
             });
     }
-}
-
-pub(super) fn allocate_generation(entry: &EndpointEntry) -> ConnectionGeneration {
-    let mut next = entry
-        .next_generation
-        .lock()
-        .expect("network endpoint generation poisoned");
-    *next = next.saturating_add(1).max(1);
-    ConnectionGeneration::new(*next)
 }

@@ -19,8 +19,8 @@ RegionPolicy:  上面三项 + 载荷起始偏移 + 这张盘上的历史
 ## 档位
 
 档位是配置项，不是运行时自动探测结果。自动选择需要可靠的链路测量，当前不做。
-`cpu`、`balanced`、`network` 只影响按长度和载荷类别选择 zstd 码；默认三档都不选
-`chunked-flate`，原因见下面的“分档”和“首轮基线观察”。
+`cpu`、`balanced`、`network` 只影响按长度和载荷类别选择 zstd 码。压缩码 `4`
+原为 `chunked-flate`，实现已删除并从候选/座子移除，保留空号。
 
 ## 载荷分类
 
@@ -124,10 +124,9 @@ solid 检测扫描整段输入，其余分类最多读取 4096 个等距采样�
 | `structured`，`>= 32768` | zstd-1 | zstd-3 | zstd-high |
 | `text`，`>= 4096` | zstd-1 | zstd-3 | zstd-3 |
 
-`chunked-flate` 已经实现并进入座子矩阵，但默认策略不选它。当前实现使用
-`Compression::best`，60 KiB 结构化载荷的编码时间是 zstd 的几十倍；在 5 Mbps 链路上
-省下的传输时间也常常不足以抵消这部分 CPU。下一步先在座子里比较 4/6/9 级 flate，
-再决定是否把它加入分档。
+压缩码 `4` 原为 `chunked-flate`，该实现已删除，不再进入候选、分档或座子。
+历史结论保留如下：`Compression::best` 下 60 KiB 结构化载荷的编码时间是 zstd 的
+几十倍；在 5 Mbps 链路上省下的传输时间不足以抵消这部分 CPU。
 
 ## 收益回退
 
@@ -157,10 +156,10 @@ raw_len - encoded_len >= max(64, ceil(raw_len * 5 / 100))
 - `bitmap` 这类 sparse 载荷用 zstd-high 明显更好：32 KiB 时 zstd-3 输出 486 B、
   编码约 21 µs，zstd-high 输出 42 B、编码约 9 µs。平衡档和网络档因此对 sparse
   固定选 zstd-high。
-- chunked-flate 使用 `Compression::best` 时编码成本过高：60 KiB counter 从
-  zstd-3 的 36.5 KiB 降到 21.5 KiB，但编码从约 0.1 ms 涨到约 4.4 ms。
-  dirent 同样属于 structured，chunked-flate 反而更大。当前没有便宜的特征能区分
-  counter 和 dirent，所以默认策略不选 chunked-flate。
+- `chunked-flate`（已删除，压缩码 `4` 保留空号）使用 `Compression::best` 时编码
+  成本过高：60 KiB counter 从 zstd-3 的 36.5 KiB 降到 21.5 KiB，但编码从约 0.1 ms
+  涨到约 4.4 ms。dirent 同样属于 structured，chunked-flate 反而更大。这条只作
+  历史记录，不再影响当前分档。
 - `text` 在 60 KiB 时 zstd-3 是 949 B，zstd-high 是 1069 B；`json` 在 60 KiB 时
   zstd-1 是 2317 B，zstd-3 是 2788 B。两类目前都归到 text，下一步应按内容再分，
   而不是继续提高 zstd 级别。

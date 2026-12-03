@@ -53,6 +53,10 @@ readahead 归一化：
 
 - `readahead_bytes > 0` 时，先抬到 `block_size_bytes`，再压到 `64 KiB`
 - `readahead_bytes == 0` 关闭 readahead
+- 连续读窗口按 `block → 4×block → configured` 爬坡：第一次从 `block` 起，第二次
+  `4×block`，第三次到 `configured` 上限；默认 `4 KiB → 16 KiB → 32 KiB`，`configured`
+  上限 `64 KiB`。任何一次不连续读都把爬坡清零，回到请求多少读多少
+  （代码见 `cache/src/cache/mod.rs` 的 `readahead_window`）。
 
 large I/O 阈值：
 
@@ -66,7 +70,9 @@ flush 派发门槛只有两条：写覆盖整块、请求达到 `large_write_byp
 
 ## 默认值
 
-`NetworkCacheDefaults` 当前默认：
+`NetworkCacheDefaults` 当前默认（本表是默认参数的唯一来源；`rust-cli` 的 `cc`
+只在新建 mount 时覆盖这些默认值，语法见
+[rust-cli network](../rust-cli/network.md#runtime-命令面与缓存开关)）：
 
 | 字段 | 默认值 |
 | --- | --- |
@@ -74,7 +80,7 @@ flush 派发门槛只有两条：写覆盖整块、请求达到 `large_write_byp
 | `lru_capacity_blocks` | `768 * 8` |
 | `block_size_bytes` | `4096` |
 | `dirty_scan_interval` | `50ms` |
-| `flush_io_parallelism` | `64` |
+| `flush_io_parallelism` | `4` |
 | `flush_merge_ttl` | `3s` |
 | `flush_pending_limit_bytes` | `64 MiB` |
 | `flush_batch_max_bytes` | `4 MiB` |
@@ -164,7 +170,8 @@ flush 组件内部的合并、计费、展平与重试细节见 [flush.md](./flu
 - `write_locked()` 成功只表示本地 cache 已接受。
 - resident dirty、flush pending/inflight 都不是 crash-safe。
 - 远端写只有一个出口：flush send worker。
-- 与 inflight 重叠的提交不会与旧范围同时在飞。
+- 与 inflight 范围重叠的提交在前台等待；该范围 ack 或被 requeue 后提交才继续，
+  同一时刻不会有两个重叠范围都在发送。
 - 读优先左侧，pending/inflight 数据直接返回。
 - 接入方不能一边走 `Cache`，一边绕过 cache 直接改右侧介质。
 

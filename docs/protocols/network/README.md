@@ -140,48 +140,19 @@ Bootstrap 规则：
 
 协议不改 transport wire format。各协议边上的控制帧清单见 [client-gateway](client-gateway.md) 与 [gateway-storer](gateway-storer.md)；连接层队列与发送调度属于实现策略，见 [server 网络实现](../../projects/server/network.md#当前连接层发送优先级约定)。
 
-## 元数据范围
+## 元数据与暂停/恢复
 
-协议层的固定约定：
+以下语义只在对应协议边文档展开，本节只留索引：
 
-- `SessionOpen` 只负责打开会话；成功后 session 处于 Paused，compact 版本为 `0`
-- compact 版本由 `CompactRenegotiate` 在 Paused 状态下协商；详见 [client-gateway](client-gateway.md)
-- 当前协议版本为 `5`
-- `SessionOpen` 不返回 metadata 语义
-- `SessionDescribe(session_id)` 单独返回 session 绑定 metadata
-- 当前最小 metadata 集固定为：
-  - `disk_size_bytes`
-  - `read_only`
-  - `backend_id`
+- 当前协议版本 `5`、wire header 与操作码表：见 [client-gateway](client-gateway.md) 的「操作码」
+- `SessionOpen` 成功后的初始状态（Paused、compact 版本 `0`）：见 [client-gateway](client-gateway.md#sessionopen)
+- `SessionPause` / `SessionResume` / `CompactRenegotiate` 的请求/响应 body、状态码与版本选择规则：见 [client-gateway](client-gateway.md#sessionpause)、[SessionResume](client-gateway.md#sessionresume)、[CompactRenegotiate](client-gateway.md#compactrenegotiate)
+- `SessionDescribe` 返回的最小 metadata 集与 `backend_id` 语义：见 [data-plane](data-plane.md#sessiondescribe)
 
-其中 `backend_id` 是 session 可见 backend 身份，只用于等值比较，不保证跨重启后保持不变。
+跨边固定事实只有两条：
 
-`SessionOpen` 成功时的最小协议结果为：
-
-- 状态 `OK`
-- 响应头中的 `session_id`
-
-当前 `SessionOpen` 成功响应体为空；协议层不定义附加负载。
-
-## 会话暂停、恢复与压缩重协商
-
-三个 op 只作用于已打开 session，都属于控制帧：
-
-| 码值 | 名称 | 请求 body | 成功响应 body |
-| --- | --- | --- | --- |
-| `0x07` | `SessionPause` | 空 | 空 |
-| `0x08` | `SessionResume` | 空 | 空 |
-| `0x09` | `CompactRenegotiate` | `version_count:u8` + `compact_versions:u16[N]` | `selected_compact_version:u16` + `server_version_count:u8` + `warning:u8` + `server_compact_versions:u16[M]` |
-
-固定语义：
-
-- `SessionOpen` 成功后 session 处于 Paused；Paused 期间 `ReadAt` / `WriteAt` 返回 `0x1204`
-- `SessionPause` 在已经准入的数据任务排空前不返回成功响应；成功响应到达后，该 session 不再接受新的数据面请求
-- session 已经处于 Paused 时再次 `SessionPause` 仍然成功；Active 时 `SessionResume` 仍然成功
-- `CompactRenegotiate` 只在 Paused 状态成功；Active 状态返回 `0x1205`
-- `compact_versions` 的规则与旧版本协商相同：升序、去重、最多 `64` 个、必须包含 `0`；`selected_compact_version` 取双方 `>0` 版本集的最大交集，没有交集时选 `0`；双方都有 `>0` 版本但没有交集时 `warning = 1`
-- 重协商成功后，该 session 后续 `ReadAt` / `WriteAt` 使用新版本编解码
-- `SessionResume` 成功后 session 恢复执行 `ReadAt` / `WriteAt`
+- `SessionOpen` 只负责打开会话，不返回 metadata；metadata 一律由 `SessionDescribe` 单独返回
+- `CompactRenegotiate` 只在 Paused 状态发起
 
 ## 心跳与失效事实
 

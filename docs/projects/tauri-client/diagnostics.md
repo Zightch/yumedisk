@@ -40,7 +40,8 @@ Starting、Stopping 或命令执行期间按钮会禁用。关闭操作发现 pr
 - `summary.txt` 是便于快速核对 session 数据与 dropped counter 的文本摘要。
 - `complete.marker` 只会在所有 provider 停止、collector 排空并完成最终 flush 后生成。没有该文件的目录属于未完成的现场，仍应原样保留并发送，不能手工补 marker。
 
-默认单 session 的事件容量上限为 512 MiB，字典容量上限为 64 MiB，其中事件区为晚发生事故独立保留 16 MiB，并为停止阶段的 coverage、session-final 和 complete 事件保留 2 MiB。普通区或事故区达到各自容量后只停止接收对应内容并累计独立 dropped/capacity 状态，不会互相挤占，也不会无限占满磁盘。应用不会自动上传日志，也不会自动删除旧 session；问题确认结束后可由用户删除不再需要的旧目录。
+默认单 session 的事件容量、字典容量、事故保留区、finalization reserve 和 dropped/capacity 规则见
+[YDDR 容量与聚合](../yddr/capacity.md)。应用不会自动上传日志，也不会自动删除旧 session；问题确认结束后可由用户删除不再需要的旧目录。
 
 ## 3. 记录内容与隐私范围
 

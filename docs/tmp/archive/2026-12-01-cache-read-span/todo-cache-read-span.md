@@ -288,7 +288,7 @@ L3 压缩关 r10，同一段元数据（磁盘偏移 1601536 起）：
   「传播时延 20–50 ms + BDP 数 MB」的组合，只有那时请求数、窗口大小和并发才主导。
 
 完整分析见
-[`cache-read-span-and-link-model-2026-12-01.md`](../validation/cache-read-span-and-link-model-2026-12-01.md)。
+[`cache-read-span-and-link-model-2026-12-01.md`](../../../validation/cache-read-span-and-link-model-2026-12-01.md)。
 
 给链路加上 30 ms 单向延时、带宽提到 1 Gbps（BDP ≈ 7.5 MB）后，结论直接反转：
 

@@ -219,20 +219,39 @@ static void AkSessionDestroy(
 {
     AK_DISK* disk;
     AK_DISK* next_disk;
+    BOOLEAN all_stopped;
 
     if (session == NULL) {
         return;
     }
 
+    all_stopped = TRUE;
     disk = session->DiskListHead;
-    session->DiskListHead = NULL;
     while (disk != NULL) {
         next_disk = disk->SessionNext;
-        disk->SessionNext = NULL;
-        disk->RegisteredInSession = FALSE;
-        AkDiskDestroyDetached(disk);
+        if (!AkDiskStopWorkersBounded(disk)) {
+            /* worker 没在预算内退出：它仍引用 disk->Session（记录失败、取
+               transport）。保留这块盘，下面连同 session 一起保留。 */
+            all_stopped = FALSE;
+        } else {
+            /* 让 AkDiskDestroy 走正常注销（它会从链表里摘掉这块盘），不能先
+               把 SessionNext 置空，否则后续节点会从链表里丢掉。 */
+            AkDiskDestroyDetached(disk);
+        }
         disk = next_disk;
     }
+
+    if (!all_stopped) {
+        /* 泄漏兜底：迟到的 worker 仍会解引用 session 的锁/响应队列和控制句柄，
+           释放 session 就把悬垂指针交给它们。这里保留整个会话对象，只记日志。 */
+        AkSessionLog(
+            session,
+            3,
+            "AkSessionDestroy: workers did not stop within budget; session retained");
+        return;
+    }
+
+    session->DiskListHead = NULL;
 
     if (session->HeartbeatThread != NULL) {
         CloseHandle(session->HeartbeatThread);
@@ -530,7 +549,13 @@ void AkSessionClose(AK_SESSION* session)
 AK_STATUS AkSessionRemoveAllDisks(AK_SESSION* session)
 {
     AK_SESSION_TRANSPORT_SNAPSHOT snapshot;
+    AK_DISK** disks;
+    AK_DISK* disk;
     AK_STATUS status;
+    UINT32 capacity;
+    UINT32 count;
+    UINT32 index;
+    BOOLEAN abandoned;
 
     if (session == NULL) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -544,10 +569,54 @@ AK_STATUS AkSessionRemoveAllDisks(AK_SESSION* session)
 
     status = AkProtocolRemoveAllDisks(snapshot.ControlFile, snapshot.SessionId, 0u);
     if (status != AK_STATUS_SUCCESS) {
+        /* 驱动侧没说成功，本地链表保持原样：下次还能按真实状态重试。 */
         AkSessionRecordCommandFailure(session, status);
+        return status;
     }
 
-    return status;
+    /* 驱动侧已经清空。按会话盘链表的快照逐个走与 AkDiskRemove 相同的 teardown，
+       让 DiskListHead / DiskCount / 盘生命周期保持一致。锁只包住快照，拆除
+       过程会取/放锁、join worker，不能持锁做。 */
+    AcquireSRWLockShared(&session->Lock);
+    capacity = session->State.DiskCount;
+    ReleaseSRWLockShared(&session->Lock);
+
+    if (capacity == 0u) {
+        return AK_STATUS_SUCCESS;
+    }
+
+    disks = (AK_DISK**)AkAllocZero((size_t)capacity * sizeof(*disks));
+    if (disks == NULL) {
+        AkSessionRecordCommandFailure(session, AK_STATUS_INSUFFICIENT_RESOURCES);
+        return AK_STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    AcquireSRWLockShared(&session->Lock);
+    count = 0u;
+    disk = session->DiskListHead;
+    while ((disk != NULL) && (count < capacity)) {
+        disks[count] = disk;
+        count += 1u;
+        disk = disk->SessionNext;
+    }
+    ReleaseSRWLockShared(&session->Lock);
+
+    abandoned = FALSE;
+    for (index = 0u; index < count; ++index) {
+        if (!AkDiskTeardown(disks[index], AK_STATUS_SUCCESS)) {
+            /* 这块盘留在会话链表里，等会话关闭时再试；其余盘继续拆。 */
+            abandoned = TRUE;
+        }
+    }
+
+    AkFree(disks);
+
+    if (abandoned) {
+        AkSessionRecordCommandFailure(session, AK_STATUS_TIMEOUT);
+        return AK_STATUS_TIMEOUT;
+    }
+
+    return AK_STATUS_SUCCESS;
 }
 
 AK_STATUS AkSessionQueryState(
@@ -558,7 +627,9 @@ AK_STATUS AkSessionQueryState(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
+    AcquireSRWLockShared(&session->Lock);
     *out_state = session->State;
+    ReleaseSRWLockShared(&session->Lock);
     return AK_STATUS_SUCCESS;
 }
 
@@ -570,7 +641,9 @@ AK_STATUS AkSessionQueryStats(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
+    AcquireSRWLockShared(&session->Lock);
     *out_stats = session->Stats;
+    ReleaseSRWLockShared(&session->Lock);
     return AK_STATUS_SUCCESS;
 }
 

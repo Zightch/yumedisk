@@ -43,6 +43,24 @@ img_status imgfmt_vdi_open_with_options(
             free(context);
             return status;
         }
+        status = imgfmt_vdi_recover_journal(host_io, context);
+        if (status != IMG_STATUS_OK) {
+            /* An invalid journal means the image may be half transformed;
+             * refuse to open instead of guessing at the intended state. */
+            free(context->allocated_entries);
+            free(context->block_map);
+            free(context);
+            return status;
+        }
+        /* A replayed journal rewrites the block map and header, so reload
+         * what the image now describes. */
+        status = imgfmt_vdi_load_header(host_io, context);
+        if (status != IMG_STATUS_OK) {
+            free(context->allocated_entries);
+            free(context->block_map);
+            free(context);
+            return status;
+        }
         status = imgfmt_vdi_load_block_map(host_io, context);
         if (status != IMG_STATUS_OK) {
             free(context->allocated_entries);

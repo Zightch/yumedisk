@@ -46,8 +46,8 @@ impl DiskSession {
         }
 
         Ok(Self {
-            connection,
-            session_id,
+            initial_connection: connection,
+            initial_session_id: session_id,
             lifecycle: Arc::new(DiskSessionLifecycle {
                 terminal_error: Mutex::new(None),
                 state: AtomicU8::new(STATE_OPEN),
@@ -131,8 +131,8 @@ impl DiskSession {
         )?;
 
         Ok(Self {
-            connection,
-            session_id,
+            initial_connection: connection,
+            initial_session_id: session_id,
             lifecycle: Arc::new(DiskSessionLifecycle {
                 terminal_error: Mutex::new(None),
                 state: AtomicU8::new(STATE_OPEN),
@@ -146,14 +146,18 @@ impl DiskSession {
     }
 
     pub fn connection(&self) -> &Arc<GatewayConnection> {
-        &self.connection
+        &self.initial_connection
     }
 
+    /// 当前可用的连接。静态会话返回构造时的连接；auto-reconnect 会话只返回
+    /// ReconnectSessionState 当前绑定且仍然连通的连接，重连窗口内不回落初值。
     pub fn active_connection(&self) -> Option<Arc<GatewayConnection>> {
-        self.reconnect
-            .as_ref()
-            .and_then(|reconnect| reconnect.current_connection())
-            .or_else(|| Some(Arc::clone(&self.connection)))
+        match &self.reconnect {
+            Some(reconnect) => reconnect
+                .current_connection()
+                .filter(|connection| connection.is_connected()),
+            None => Some(Arc::clone(&self.initial_connection)),
+        }
     }
 
     pub fn session_compact_version(&self) -> Option<u16> {
@@ -169,7 +173,7 @@ impl DiskSession {
         self.reconnect
             .as_ref()
             .and_then(|reconnect| reconnect.session_id())
-            .unwrap_or(self.session_id)
+            .unwrap_or(self.initial_session_id)
     }
 
     pub fn runtime_config(&self) -> NetworkRuntimeConfig {
@@ -202,7 +206,7 @@ impl DiskSession {
         self.reconnect
             .as_ref()
             .map(|reconnect| reconnect.is_connection_alive())
-            .unwrap_or_else(|| self.connection.is_connected())
+            .unwrap_or_else(|| self.initial_connection.is_connected())
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -242,12 +246,12 @@ impl DiskSession {
                     .connection
                     .as_ref()
                     .map(|binding| binding.connection.try_diagnostic_snapshot())
-                    .unwrap_or_else(|| self.connection.try_diagnostic_snapshot());
+                    .unwrap_or_else(|| self.initial_connection.try_diagnostic_snapshot());
                 (snapshot.session_id, connection, Some(snapshot))
             }
             None => (
-                self.session_id,
-                self.connection.try_diagnostic_snapshot(),
+                self.initial_session_id,
+                self.initial_connection.try_diagnostic_snapshot(),
                 None,
             ),
         };
@@ -293,7 +297,10 @@ impl DiskSession {
                 fill_terminal_snapshot(&mut snapshot, error.into_inner().as_ref())
             }
         }
-        if let Some(active) = self.connection.try_is_session_active(self.session_id) {
+        if let Some(active) = self
+            .initial_connection
+            .try_is_session_active(self.initial_session_id)
+        {
             snapshot.session_active_available = true;
             snapshot.session_active = active;
         }
@@ -306,7 +313,8 @@ impl DiskSession {
             return;
         }
         self.lifecycle.state.store(STATE_CLOSED, Ordering::Release);
-        self.connection.clear_session(self.session_id);
+        self.initial_connection
+            .clear_session(self.initial_session_id);
     }
 
     pub fn ensure_usable(&self) -> Result<(), NetworkClientError> {
@@ -348,7 +356,11 @@ impl DiskSession {
             return Err(NetworkClientError::SessionUnavailable);
         }
 
-        if !self.is_connection_alive() || !self.connection.is_session_active(self.session_id) {
+        if !self.is_connection_alive()
+            || !self
+                .initial_connection
+                .is_session_active(self.initial_session_id)
+        {
             self.mark_terminal(NetworkClientError::SessionUnavailable);
             return Err(NetworkClientError::SessionUnavailable);
         }
@@ -407,12 +419,12 @@ impl DiskSession {
         }
 
         if self.can_send_close_notice() {
-            let _ = self
-                .connection
-                .send_session_close_notice_and_wait(SessionCloseNotice {
-                    session_id: self.session_id,
-                    reason_code: SESSION_CLOSE_REASON_NORMAL_CLOSE,
-                });
+            let _ =
+                self.initial_connection
+                    .send_session_close_notice_and_wait(SessionCloseNotice {
+                        session_id: self.initial_session_id,
+                        reason_code: SESSION_CLOSE_REASON_NORMAL_CLOSE,
+                    });
         }
 
         self.mark_closed();
@@ -426,8 +438,8 @@ impl DiskSession {
             .unwrap_or_else(|| {
                 self.ensure_static_usable()?;
                 Ok(SessionBinding {
-                    connection: Arc::clone(&self.connection),
-                    session_id: self.session_id,
+                    connection: Arc::clone(&self.initial_connection),
+                    session_id: self.initial_session_id,
                     generation: 0,
                 })
             })
@@ -472,7 +484,8 @@ impl DiskSession {
                 false
             }
         };
-        self.connection.clear_session(self.session_id);
+        self.initial_connection
+            .clear_session(self.initial_session_id);
         if should_notify {
             let handler = self
                 .lifecycle
@@ -493,6 +506,8 @@ impl DiskSession {
             .expect("disk session terminal_error poisoned")
             .is_none()
             && self.is_connection_alive()
-            && self.connection.is_session_active(self.session_id)
+            && self
+                .initial_connection
+                .is_session_active(self.initial_session_id)
     }
 }

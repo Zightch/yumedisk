@@ -1,9 +1,9 @@
 #ifndef YUMEDISK_MKFS_PARTITION_H
 #define YUMEDISK_MKFS_PARTITION_H
 
-#include "../backend/file/file.h"
 #include "../common.h"
 
+#include <img/img_file.h>
 #include <stdint.h>
 
 typedef struct mkfs_partition_type {

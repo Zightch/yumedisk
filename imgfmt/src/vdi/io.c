@@ -35,6 +35,9 @@ img_status imgfmt_vdi_get_context(img_file* file, imgfmt_vdi_file_context** cont
     }
 
     *context = (imgfmt_vdi_file_context*)file->context;
+    if ((*context)->recovery_required != 0) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
     return IMG_STATUS_OK;
 }
 
@@ -53,6 +56,9 @@ img_status vdi_file_read_at(img_file* file, uint64_t offset, void* data, size_t 
     }
 
     context = (imgfmt_vdi_file_context*)file->context;
+    if (context->recovery_required != 0) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
     output = (unsigned char*)data;
     remaining = (uint64_t)length;
     current_offset = offset;
@@ -114,6 +120,9 @@ img_status vdi_file_write_at(img_file* file, uint64_t offset, const void* data, 
     }
 
     context = (imgfmt_vdi_file_context*)file->context;
+    if (context->recovery_required != 0) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
     input = (const unsigned char*)data;
     remaining = (uint64_t)length;
     current_offset = offset;
@@ -171,6 +180,9 @@ img_status vdi_file_fill_range(img_file* file, uint64_t offset, uint64_t length,
     }
 
     context = (imgfmt_vdi_file_context*)file->context;
+    if (context->recovery_required != 0) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
     remaining = length;
     current_offset = offset;
 
@@ -220,6 +232,9 @@ img_status vdi_file_flush(img_file* file)
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     context = (imgfmt_vdi_file_context*)file->context;
+    if (context->recovery_required != 0) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
     return imgfmt_vdi_sync(context);
 }
 

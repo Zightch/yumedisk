@@ -84,11 +84,7 @@ typedef struct _YUME_DISK_QUEUE_STATE {
     LIST_ENTRY PendingReads;
     LIST_ENTRY PostedWriteBatches;
     LIST_ENTRY PendingWrites;
-    /* Slots still waiting to be filled by PostedReadBatches. */
-    ULONG PostedReadSlotCount;
     ULONG PendingReadCount;
-    ULONG PendingReadIssuedCount;
-    ULONG PostedWriteSlotCount;
     ULONG PendingWriteCount;
     ULONG WriteSlotPayloadBytes;
     /* Group that was last served by DiskDrainReadSlots, so the next read goes
@@ -177,6 +173,32 @@ typedef struct _YUME_DISK {
     /* Bytes covered by the mapped view. */
     UINT64 MediaSize;
     EX_RUNDOWN_REF MediaRundown;
+    /* 视图拆除拆成两段：DiskDetachDiskStorage 只清 MediaBase/MediaSize 并
+       返回旧基址，任何 IRQL 都安全；等 rundown 排空、MmUnmapViewInSystemSpace
+       和 ExReInitializeRundownProtection 都要求 PASSIVE，由下面这个每盘
+       work item 完成。HwStartIo 跑在 DISPATCH，调用链里不能再出现那两个
+       PASSIVE-only API。
+
+       已摘下、还没释放的视图按 detach 顺序挂在 PendingMediaViews 上，由
+       PendingMediaLock 保护；同一盘最多只有一个 work item 在排队或运行
+       （StorageReleaseQueued），其余 detach 只挂链，由它顺序排空。
+       StorageReleaseShutdown 在 adapter 卸载时置位：此后新 detach 只挂链、
+       不再排 work item，残留视图由 DiskShutdownTargetStorage 在 PASSIVE
+       同步排空。
+
+       锁顺序：Detach 只取 BufferLock；挂链/取基址只取 PendingMediaLock；
+       真正等待 rundown 时两把锁都不持有。释放 work item 的信号在
+       PendingMediaLock 内发出，卸载等待方在同一把锁内观察 Queued，因此
+       不会丢掉“work item 正在收尾”的唤醒。 */
+    WORK_QUEUE_ITEM StorageReleaseWork;
+    KEVENT StorageReleaseEvent;
+    LIST_ENTRY PendingMediaViews;
+    KSPIN_LOCK PendingMediaLock;
+    volatile LONG StorageReleaseQueued;
+    volatile LONG StorageReleaseShutdown;
+    /* work item 回调反查 adapter 上下文：YUME_DISK 嵌在
+       DEVICE_CONTEXT.Disk[] 里，没有现成的反向指针。 */
+    PVOID DeviceExtension;
     BOOLEAN Configured;
     BOOLEAN Present;
     /* Target 正在被宿主拆除：读写入口看到它就拒绝新请求。由 CreateDisk

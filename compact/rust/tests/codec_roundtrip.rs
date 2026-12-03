@@ -1,9 +1,7 @@
 use compact::codec::{Codec, CodecContext};
 use compact::error::CompactError;
 use compact::policy::{PayloadClass, Profile, classify, select, select_for};
-use compact::wire::{
-    CHUNKED_FLATE_VERSION, CODEC_CHUNKED_FLATE, MAX_RAW_BYTES, meets_savings_floor, minimum_savings,
-};
+use compact::wire::{MAX_RAW_BYTES, meets_savings_floor, minimum_savings};
 
 fn xorshift_bytes(len: usize, mut state: u64) -> Vec<u8> {
     let mut output = Vec::with_capacity(len);
@@ -97,34 +95,6 @@ fn solid_byte_roundtrip() {
 }
 
 #[test]
-fn chunked_flate_roundtrip_handles_partial_last_chunk() {
-    let mut context = CodecContext::new().unwrap();
-    for chunk_size in [4 * 1024, 8 * 1024] {
-        for len in [1, 1023, 4096, 4097, 8191, 8192, 8193, 61440, 65536] {
-            let data = text_bytes(len);
-            let encoded = context.encode_chunked(&data, chunk_size).unwrap();
-            assert_eq!(encoded.code, CODEC_CHUNKED_FLATE);
-            assert_eq!(encoded.body[0], CHUNKED_FLATE_VERSION);
-            let decoded = context
-                .decode(CODEC_CHUNKED_FLATE, &encoded.body, data.len())
-                .unwrap();
-            assert_eq!(decoded, data, "len={len} chunk={chunk_size}");
-        }
-    }
-}
-
-#[test]
-fn chunked_flate_default_roundtrip() {
-    let mut context = CodecContext::new().unwrap();
-    let data = counter_bytes(64 * 1024);
-    let encoded = context.encode(Codec::ChunkedFlate, &data).unwrap();
-    let decoded = context
-        .decode(CODEC_CHUNKED_FLATE, &encoded.body, data.len())
-        .unwrap();
-    assert_eq!(decoded, data);
-}
-
-#[test]
 fn encode_rejects_oversized_raw_input() {
     let mut context = CodecContext::new().unwrap();
     let data = vec![0u8; MAX_RAW_BYTES + 1];
@@ -151,60 +121,6 @@ fn compression_floor_matches_protocol_rule() {
     assert_eq!(minimum_savings(4096), 205);
     assert!(meets_savings_floor(4096, 3888));
     assert!(!meets_savings_floor(4096, 3900));
-}
-
-#[test]
-fn truncated_and_malformed_chunked_bodies_are_rejected() {
-    let mut context = CodecContext::new().unwrap();
-    let data = text_bytes(8192);
-    let encoded = context.encode_chunked(&data, 8192).unwrap();
-    let body = encoded.body;
-
-    assert!(matches!(
-        context.decode(CODEC_CHUNKED_FLATE, &body[..3], data.len()),
-        Err(CompactError::TruncatedBody { .. })
-    ));
-
-    let mut wrong_version = body.clone();
-    wrong_version[0] = 9;
-    assert_eq!(
-        context
-            .decode(CODEC_CHUNKED_FLATE, &wrong_version, data.len())
-            .unwrap_err(),
-        CompactError::UnsupportedChunkedVersion(9)
-    );
-
-    let mut wrong_chunk_size = body.clone();
-    wrong_chunk_size[1..3].copy_from_slice(&1234u16.to_le_bytes());
-    assert_eq!(
-        context
-            .decode(CODEC_CHUNKED_FLATE, &wrong_chunk_size, data.len())
-            .unwrap_err(),
-        CompactError::InvalidChunkSize(1234)
-    );
-
-    let mut wrong_count = body.clone();
-    wrong_count[3..5].copy_from_slice(&7u16.to_le_bytes());
-    assert!(matches!(
-        context.decode(CODEC_CHUNKED_FLATE, &wrong_count, data.len()),
-        Err(CompactError::InvalidChunkCount { .. })
-    ));
-
-    let mut bad_flags = body.clone();
-    bad_flags[7] = 0x80;
-    assert_eq!(
-        context
-            .decode(CODEC_CHUNKED_FLATE, &bad_flags, data.len())
-            .unwrap_err(),
-        CompactError::InvalidChunkFlags(0x80)
-    );
-
-    let mut trailing = body.clone();
-    trailing.push(0);
-    assert!(matches!(
-        context.decode(CODEC_CHUNKED_FLATE, &trailing, data.len()),
-        Err(CompactError::TrailingBytes { .. })
-    ));
 }
 
 #[test]

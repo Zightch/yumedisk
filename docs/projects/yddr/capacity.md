@@ -40,8 +40,10 @@ YDDR 对高频 wait/sync、readiness 和文件 I/O 采用固定容量聚合，�
 
 ## 2. 事件容量分区
 
-默认 512 MiB session 事件空间按固定划分分为三段：normal 区、16 MiB incident reserve 和 2 MiB finalization reserve。normal 与普通 critical 共用 normal 区；只有 envelope 中 `incident_id != 0` 的事故起止、窗口事件、snapshot、summary 及其栈字典进入独立 incident 通道。session-final snapshot、coverage 最终完成、停止状态和 complete 所需事件只使用 finalization reserve。
+默认单 session 的事件容量上限为 512 MiB，字典容量上限为 64 MiB。事件空间按固定划分分为三段：normal 区、16 MiB incident reserve 和 2 MiB finalization reserve。normal 与普通 critical 共用 normal 区；只有 envelope 中 `incident_id != 0` 的事故起止、窗口事件、snapshot、summary 及其栈字典进入独立 incident 通道。session-final snapshot、coverage 最终完成、停止状态和 complete 所需事件只使用 finalization reserve。
 
 普通区耗尽时，manifest/summary 中 `event_capacity_reached=true`，并保留 `event_capacity_reached` core marker；后续非事故事件计入 `dropped_capacity`，但晚发生事故仍可写入。incident reserve 耗尽时，`incident_capacity_reached=true`，并保留 `incident_capacity_reached` core marker；拒绝量进入 `incident_dropped_capacity`，finalization reserve 仍可完成 session。`incident_enqueued`、`incident_dropped_full` 和 `incident_max_depth` 用于判断事故专用通道是否发生瞬时反压。
 
 容量判断不能只看 `EventPriority::Critical`：普通 critical 不得借用 incident reserve，事故窗口内即使优先级为 normal，只要已有非零 incident ID 就必须进入事故区。离线分析应先检查两类 capacity marker 和各自 dropped 统计，再判断事故链缺失是“未发生”还是“对应独立容量已耗尽”。
+
+普通区或事故区达到各自容量后只停止接收对应内容并累计独立 dropped/capacity 状态，不会互相挤占，也不会无限占满磁盘。应用不会自动上传日志，也不会自动删除旧 session；问题确认结束后可由用户删除不再需要的旧目录。

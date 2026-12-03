@@ -65,15 +65,7 @@ const newFileForm = reactive<NewFileDiskFormModel>({
 const createFileFormats: Array<{
   label: string;
   value: CreateFileFormat;
-  disabled: boolean;
-}> = [
-  { label: "RAW", value: "raw", disabled: false },
-  { label: "VMDK", value: "vmdk", disabled: true },
-  { label: "VHD", value: "vhd", disabled: true },
-  { label: "VHDX", value: "vhdx", disabled: true },
-  { label: "VDI", value: "vdi", disabled: true },
-  { label: "QCOW2", value: "qcow2", disabled: true },
-];
+}> = [{ label: "RAW", value: "raw" }];
 
 const isPickExistingTab = computed(() => activeTab.value === "pickExisting");
 
@@ -374,7 +366,6 @@ async function handleCreateNewFileSubmit() {
                   v-for="item in createFileFormats"
                   :key="item.value"
                   :value="item.value"
-                  :disabled="item.disabled"
                 >
                   {{ item.label }}
                 </el-radio-button>

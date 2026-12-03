@@ -128,10 +128,10 @@ mkfs_status ntfs_build_file_name_payload(
     size_t required_size = 66U + ((size_t)name_length * 2U);
 
     if ((name == NULL) || (payload == NULL) || (payload_size == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (payload_capacity < required_size) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     memset(payload, 0, payload_capacity);
@@ -148,17 +148,17 @@ mkfs_status ntfs_build_file_name_payload(
     payload[65] = 3U;
     write_ascii_utf16le(payload + 66U, name);
     *payload_size = required_size;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status ensure_capacity(const ntfs_record_builder* builder, uint32_t bytes_needed) {
     if ((builder == NULL) || (builder->bytes == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if ((uint32_t)builder->attribute_offset + bytes_needed + 8U > builder->record_size) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static uint8_t unsigned_width_u64(uint64_t value) {
@@ -276,7 +276,7 @@ mkfs_status ntfs_record_add_resident(
     mkfs_status status = ensure_capacity(builder, attribute_length);
     uint8_t* attribute;
 
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
@@ -303,7 +303,7 @@ mkfs_status ntfs_record_add_resident(
 
     builder->attribute_offset = (uint16_t)(builder->attribute_offset + attribute_length);
     ++builder->next_attribute_id;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 mkfs_status ntfs_record_add_nonresident_single_run(
@@ -323,7 +323,7 @@ mkfs_status ntfs_record_add_nonresident_single_run(
     uint8_t* attribute;
 
     if ((builder == NULL) || (plan == NULL) || (extent == NULL) || (extent->cluster_count == 0U)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     name_length = ascii_length(attribute_name);
@@ -331,11 +331,11 @@ mkfs_status ntfs_record_add_nonresident_single_run(
     run_offset = align_up_u16((uint16_t)(64U + ((uint16_t)name_length * 2U)), 8U);
     runlist_size = encode_single_run(runlist, sizeof(runlist), extent->lcn, extent->cluster_count);
     if (runlist_size == 0U) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
     attribute_length = (uint32_t)align_up_u16((uint16_t)(run_offset + (uint16_t)runlist_size), 8U);
     status = ensure_capacity(builder, attribute_length);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
@@ -364,7 +364,7 @@ mkfs_status ntfs_record_add_nonresident_single_run(
 
     builder->attribute_offset = (uint16_t)(builder->attribute_offset + attribute_length);
     ++builder->next_attribute_id;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 mkfs_status ntfs_record_add_standard_information(
@@ -404,7 +404,7 @@ mkfs_status ntfs_record_add_file_name(
         payload,
         sizeof(payload),
         &payload_size);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
     return ntfs_record_add_resident(
@@ -450,7 +450,7 @@ mkfs_status ntfs_build_empty_index_root(
     size_t data_capacity,
     size_t* data_size) {
     if ((plan == NULL) || (data == NULL) || (data_size == NULL) || (data_capacity < 48U)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     memset(data, 0, data_capacity);
@@ -470,7 +470,7 @@ mkfs_status ntfs_build_empty_index_root(
     mkfs_store_le16(data + 46U, 0U);
 
     *data_size = 48U;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 void ntfs_record_end(

@@ -4,12 +4,22 @@ use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::BufReader;
 use std::io::BufWriter;
+use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::thread::JoinHandle;
 use std::time::Duration;
+use std::time::UNIX_EPOCH;
 
+use crossbeam_channel::Receiver;
+use crossbeam_channel::Sender;
+use crossbeam_channel::TrySendError;
 use thiserror::Error;
 
 use super::ClockCalibration;
@@ -49,6 +59,8 @@ const SUMMARY_FILE_NAME: &str = "summary.txt";
 const COMPLETE_MARKER_FILE_NAME: &str = "complete.marker";
 const COMPLETE_MARKER: &[u8] = b"YDDR-COMPLETE 1\n";
 const MAX_DIRECTORY_NAME_BYTES: usize = 128;
+const SNAPSHOT_DIRECTORY_PREFIX: &str = "incident-";
+const SNAPSHOT_QUEUE_DEPTH: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
@@ -117,6 +129,7 @@ pub struct SessionStore {
     event_capacity_reached: bool,
     incident_capacity_reached: bool,
     dictionary_capacity_reached: bool,
+    snapshot: SnapshotWorker,
 }
 
 impl SessionStore {
@@ -184,6 +197,8 @@ impl SessionStore {
         dictionary_writer.flush()?;
         dictionary_writer.get_ref().get_ref().sync_all()?;
 
+        let snapshot = SnapshotWorker::spawn(directory.join("snapshots"), config.limits)?;
+
         Ok(Self {
             directory,
             manifest,
@@ -207,6 +222,7 @@ impl SessionStore {
             event_capacity_reached: false,
             incident_capacity_reached: false,
             dictionary_capacity_reached: false,
+            snapshot,
         })
     }
 
@@ -214,11 +230,16 @@ impl SessionStore {
         &self.directory
     }
 
+    /// Submits a snapshot of the retained window to the snapshot worker.
+    ///
+    /// The flush and sync happen here so the captured file lengths are stable, but the copies
+    /// run on the independent snapshot thread. Returns `Ok(true)` when the job was queued and
+    /// `Ok(false)` when the bounded queue was full (the submission is recorded as skipped).
     pub(crate) fn snapshot_window(
         &mut self,
         incident_id: u64,
         phase: &str,
-    ) -> Result<PathBuf, StoreError> {
+    ) -> Result<bool, StoreError> {
         if incident_id == 0 {
             return Err(StoreError::InvalidSnapshot(
                 "incident id must be non-zero".to_string(),
@@ -233,65 +254,50 @@ impl SessionStore {
         self.event_writer.get_ref().get_ref().sync_all()?;
         self.dictionary_writer.get_ref().get_ref().sync_all()?;
 
-        let snapshot_root = self.directory.join("snapshots");
-        fs::create_dir_all(&snapshot_root)?;
-        let snapshot_directory = snapshot_root.join(format!("incident-{incident_id:016x}-{phase}"));
-        fs::create_dir(&snapshot_directory)?;
-
+        let mut event_files = Vec::with_capacity(self.manifest.event_files.len());
         for file_name in &self.manifest.event_files {
-            fs::copy(
-                self.directory.join(file_name),
-                snapshot_directory.join(file_name),
-            )?;
-        }
-        fs::copy(
-            self.directory.join(&self.manifest.dictionary_file),
-            snapshot_directory.join(&self.manifest.dictionary_file),
-        )?;
-
-        let captured_ticks = crate::runtime::current_monotonic_ticks();
-        let (coverage_start_ticks, coverage_end_ticks) = self.retained_coverage();
-        let mut files = Vec::new();
-        for file_name in &self.manifest.event_files {
-            files.push(SnapshotFile {
+            event_files.push(SnapshotSourceFile {
                 name: file_name.clone(),
-                bytes: fs::metadata(snapshot_directory.join(file_name))?.len(),
+                bytes: fs::metadata(self.directory.join(file_name))?.len(),
             });
         }
-        files.push(SnapshotFile {
-            name: self.manifest.dictionary_file.clone(),
-            bytes: fs::metadata(snapshot_directory.join(&self.manifest.dictionary_file))?.len(),
-        });
-        let snapshot_manifest = SnapshotManifest {
-            recorder: "yddr".to_string(),
-            source_session_id: self.manifest.session_id.clone(),
-            source_session_generation: self.manifest.session_generation,
+        let dictionary_file = self.manifest.dictionary_file.clone();
+        let dictionary_bytes = fs::metadata(self.directory.join(&dictionary_file))?.len();
+        let (coverage_start_ticks, coverage_end_ticks) = self.retained_coverage();
+        let job = SnapshotJob {
             incident_id,
             phase: phase.to_string(),
-            captured_monotonic_ticks: captured_ticks,
+            source_directory: self.directory.clone(),
+            event_files,
+            dictionary: SnapshotSourceFile {
+                name: dictionary_file.clone(),
+                bytes: dictionary_bytes,
+            },
+            dictionary_file,
+            summary: render_summary(&self.manifest, false),
+            source_session_id: self.manifest.session_id.clone(),
+            source_session_generation: self.manifest.session_generation,
+            captured_monotonic_ticks: crate::runtime::current_monotonic_ticks(),
             coverage_start_ticks,
             coverage_end_ticks,
             retained_event_count: self.events_written,
             retained_event_bytes: self.event_bytes_written,
             event_rate_per_second: self.observed_rate(false),
             byte_rate_per_second: self.observed_rate(true),
-            files,
-            dictionary_file: self.manifest.dictionary_file.clone(),
-            complete: true,
         };
-        let manifest_bytes = serde_json::to_vec_pretty(&snapshot_manifest)?;
-        write_new_bytes(
-            &snapshot_directory.join("snapshot-manifest.json"),
-            &manifest_bytes,
-        )?;
-        let summary = render_summary(&self.manifest, false);
-        write_new_bytes(&snapshot_directory.join("summary.txt"), summary.as_bytes())?;
-        write_new_bytes(
-            &snapshot_directory.join(COMPLETE_MARKER_FILE_NAME),
-            COMPLETE_MARKER,
-        )?;
-        sync_directory(&snapshot_directory)?;
-        Ok(snapshot_directory)
+        Ok(self.snapshot.submit(job))
+    }
+
+    pub fn snapshot_skipped(&self) -> u64 {
+        self.snapshot.skipped()
+    }
+
+    pub fn snapshot_failed(&self) -> u64 {
+        self.snapshot.failed()
+    }
+
+    pub fn snapshot_completed(&self) -> u64 {
+        self.snapshot.completed()
     }
 
     fn observed_rate(&self, bytes: bool) -> u64 {
@@ -498,7 +504,7 @@ impl SessionStore {
             COMPLETE_MARKER,
         )?;
         sync_directory(&self.directory)?;
-        Ok(self.directory)
+        Ok(self.directory.clone())
     }
 
     fn rotate_event_file(&mut self) -> Result<(), StoreError> {
@@ -554,6 +560,326 @@ impl SessionStore {
         replace_manifest(&self.directory, &self.manifest)?;
         Ok(())
     }
+}
+
+impl Drop for SessionStore {
+    fn drop(&mut self) {
+        self.snapshot.shutdown();
+    }
+}
+
+struct SnapshotJob {
+    incident_id: u64,
+    phase: String,
+    source_directory: PathBuf,
+    event_files: Vec<SnapshotSourceFile>,
+    dictionary: SnapshotSourceFile,
+    dictionary_file: String,
+    summary: String,
+    source_session_id: String,
+    source_session_generation: u64,
+    captured_monotonic_ticks: u64,
+    coverage_start_ticks: u64,
+    coverage_end_ticks: u64,
+    retained_event_count: u64,
+    retained_event_bytes: u64,
+    event_rate_per_second: u64,
+    byte_rate_per_second: u64,
+}
+
+struct SnapshotSourceFile {
+    name: String,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct SnapshotWorkerState {
+    skipped: AtomicU64,
+    completed: AtomicU64,
+    failed: AtomicU64,
+}
+
+struct SnapshotWorker {
+    sender: Option<Sender<SnapshotJob>>,
+    join: Option<JoinHandle<()>>,
+    state: Arc<SnapshotWorkerState>,
+}
+
+impl SnapshotWorker {
+    fn spawn(snapshot_root: PathBuf, limits: SessionStoreLimits) -> Result<Self, StoreError> {
+        let (sender, receiver) = crossbeam_channel::bounded(SNAPSHOT_QUEUE_DEPTH);
+        let state = Arc::new(SnapshotWorkerState::default());
+        let worker_state = Arc::clone(&state);
+        let join = thread::Builder::new()
+            .name("yumedisk-diagnostic-snapshot".to_string())
+            .spawn(move || run_snapshot_worker(receiver, &snapshot_root, limits, &worker_state))
+            .map_err(StoreError::Io)?;
+        Ok(Self {
+            sender: Some(sender),
+            join: Some(join),
+            state,
+        })
+    }
+
+    fn submit(&self, job: SnapshotJob) -> bool {
+        let Some(sender) = self.sender.as_ref() else {
+            self.state.skipped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        match sender.try_send(job) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.state.skipped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.state.failed.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn skipped(&self) -> u64 {
+        self.state.skipped.load(Ordering::Relaxed)
+    }
+
+    fn failed(&self) -> u64 {
+        self.state.failed.load(Ordering::Relaxed)
+    }
+
+    fn completed(&self) -> u64 {
+        self.state.completed.load(Ordering::Relaxed)
+    }
+
+    fn shutdown(&mut self) {
+        // Closing the sender lets the worker drain the bounded queue and exit. The queue depth is
+        // small, so this joins within a bounded number of file copies; jobs that fail are counted
+        // as failed snapshots instead of blocking the session close indefinitely.
+        drop(self.sender.take());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn run_snapshot_worker(
+    receiver: Receiver<SnapshotJob>,
+    snapshot_root: &Path,
+    limits: SessionStoreLimits,
+    state: &SnapshotWorkerState,
+) {
+    while let Ok(job) = receiver.recv() {
+        let destination = snapshot_directory(snapshot_root, job.incident_id, &job.phase);
+        if destination.exists() {
+            // Never overwrite or delete an earlier snapshot for the same incident and phase.
+            state.failed.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_snapshot(&destination, &job, limits.snapshot_max_bytes)
+        }));
+        match outcome {
+            Ok(Ok(())) => {
+                state.completed.fetch_add(1, Ordering::Relaxed);
+                prune_snapshots(snapshot_root, &destination, limits);
+            }
+            Ok(Err(_)) | Err(_) => {
+                let _ = fs::remove_dir_all(&destination);
+                state.failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn snapshot_directory(root: &Path, incident_id: u64, phase: &str) -> PathBuf {
+    root.join(format!(
+        "{SNAPSHOT_DIRECTORY_PREFIX}{incident_id:016x}-{phase}"
+    ))
+}
+
+fn write_snapshot(destination: &Path, job: &SnapshotJob, max_bytes: u64) -> Result<(), StoreError> {
+    let Some(snapshot_root) = destination.parent() else {
+        return Err(StoreError::InvalidSnapshot(
+            "snapshot directory has no parent".to_string(),
+        ));
+    };
+    fs::create_dir_all(snapshot_root)?;
+    fs::create_dir(destination)?;
+
+    let mut copied_bytes = 0u64;
+    let mut truncated = false;
+    let mut dictionary_copied = false;
+
+    // The dictionary is small and required to decode every event file, so it is copied first.
+    if copied_bytes.saturating_add(job.dictionary.bytes) > max_bytes {
+        truncated = true;
+    } else {
+        copy_captured_file(
+            &job.source_directory.join(&job.dictionary.name),
+            &destination.join(&job.dictionary.name),
+            job.dictionary.bytes,
+        )?;
+        copied_bytes = copied_bytes.saturating_add(job.dictionary.bytes);
+        dictionary_copied = true;
+    }
+
+    // Newest shards carry the incident under investigation, so fill the byte budget from the
+    // newest end of the retained window. Files that do not fit are skipped and the snapshot is
+    // marked truncated instead of silently dropping the current shard.
+    let mut copied_events = HashSet::new();
+    for source in job.event_files.iter().rev() {
+        if copied_bytes.saturating_add(source.bytes) > max_bytes {
+            truncated = true;
+            continue;
+        }
+        copy_captured_file(
+            &job.source_directory.join(&source.name),
+            &destination.join(&source.name),
+            source.bytes,
+        )?;
+        copied_bytes = copied_bytes.saturating_add(source.bytes);
+        copied_events.insert(source.name.clone());
+    }
+
+    let mut files = Vec::with_capacity(copied_events.len() + 1);
+    for source in &job.event_files {
+        if copied_events.contains(&source.name) {
+            files.push(SnapshotFile {
+                name: source.name.clone(),
+                bytes: source.bytes,
+            });
+        }
+    }
+    if dictionary_copied {
+        files.push(SnapshotFile {
+            name: job.dictionary.name.clone(),
+            bytes: job.dictionary.bytes,
+        });
+    }
+
+    let snapshot_manifest = SnapshotManifest {
+        recorder: "yddr".to_string(),
+        source_session_id: job.source_session_id.clone(),
+        source_session_generation: job.source_session_generation,
+        incident_id: job.incident_id,
+        phase: job.phase.clone(),
+        captured_monotonic_ticks: job.captured_monotonic_ticks,
+        coverage_start_ticks: job.coverage_start_ticks,
+        coverage_end_ticks: job.coverage_end_ticks,
+        retained_event_count: job.retained_event_count,
+        retained_event_bytes: job.retained_event_bytes,
+        event_rate_per_second: job.event_rate_per_second,
+        byte_rate_per_second: job.byte_rate_per_second,
+        files,
+        dictionary_file: if dictionary_copied {
+            job.dictionary_file.clone()
+        } else {
+            String::new()
+        },
+        complete: true,
+    };
+    let mut manifest_value = serde_json::to_value(&snapshot_manifest)?;
+    manifest_value["truncated"] = serde_json::Value::Bool(truncated);
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest_value)?;
+    write_new_bytes(&destination.join("snapshot-manifest.json"), &manifest_bytes)?;
+    write_new_bytes(&destination.join("summary.txt"), job.summary.as_bytes())?;
+    write_new_bytes(
+        &destination.join(COMPLETE_MARKER_FILE_NAME),
+        COMPLETE_MARKER,
+    )?;
+    sync_directory(destination)?;
+    Ok(())
+}
+
+fn copy_captured_file(source: &Path, destination: &Path, bytes: u64) -> Result<(), StoreError> {
+    let reader = File::open(source)?;
+    let mut limited = reader.take(bytes);
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let copied = std::io::copy(&mut limited, &mut writer)?;
+    if copied != bytes {
+        return Err(StoreError::InvalidSnapshot(format!(
+            "{} contained {copied} of {bytes} captured bytes",
+            source.display()
+        )));
+    }
+    writer.flush()?;
+    writer.sync_all()?;
+    Ok(())
+}
+
+fn prune_snapshots(snapshot_root: &Path, keep: &Path, limits: SessionStoreLimits) {
+    let Ok(entries) = fs::read_dir(snapshot_root) else {
+        return;
+    };
+    let mut directories = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(SNAPSHOT_DIRECTORY_PREFIX) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .unwrap_or(UNIX_EPOCH);
+        let bytes = directory_bytes(&entry.path()).unwrap_or(0);
+        directories.push(SnapshotDirectory {
+            path: entry.path(),
+            modified,
+            name,
+            bytes,
+        });
+    }
+    directories.sort_by(|left, right| {
+        left.modified
+            .cmp(&right.modified)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    let mut count = directories.len() as u64;
+    let mut total_bytes: u64 = directories.iter().map(|directory| directory.bytes).sum();
+    for directory in &directories {
+        if count <= limits.snapshot_max_count && total_bytes <= limits.snapshot_total_max_bytes {
+            break;
+        }
+        if directory.path == keep {
+            continue;
+        }
+        if fs::remove_dir_all(&directory.path).is_ok() {
+            count = count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(directory.bytes);
+        }
+    }
+}
+
+struct SnapshotDirectory {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    name: String,
+    bytes: u64,
+}
+
+fn directory_bytes(directory: &Path) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        let bytes = if metadata.is_dir() {
+            directory_bytes(&entry.path())?
+        } else {
+            metadata.len()
+        };
+        total = total.saturating_add(bytes);
+    }
+    Ok(total)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -245,7 +245,6 @@ pub struct AkDiskState {
     pub disk_runtime_id: u64,
     pub read_workers_running: u8,
     pub write_workers_running: u8,
-    pub ack_flusher_running: u8,
     pub last_error: AkStatus,
 }
 

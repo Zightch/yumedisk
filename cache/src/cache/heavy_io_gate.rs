@@ -7,7 +7,6 @@ use std::time::Instant;
 use crate::test_support::{HeavyIoRecorder, HeavyIoStage};
 
 pub(crate) const DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM: usize = 4;
-pub(crate) const DEFAULT_RIGHT_HEAVY_IO_PARALLELISM: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeavyIoBudgetClass {
@@ -46,11 +45,14 @@ struct HeavyIoPermit<'a> {
 }
 
 impl HeavyIoGate {
-    pub(crate) fn new() -> Self {
+    /// `right_parallelism` is the configured flush worker count
+    /// (`CacheConfig::flush_io_parallelism`), so the class limit and the number
+    /// of send workers share one budget. The global limit stays fixed.
+    pub(crate) fn new(right_parallelism: usize) -> Self {
         Self {
             limits: HeavyIoGateLimits {
                 global_parallelism: DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM,
-                right_parallelism: DEFAULT_RIGHT_HEAVY_IO_PARALLELISM,
+                right_parallelism,
             },
             state: Mutex::new(HeavyIoGateState::default()),
             changed: Condvar::new(),

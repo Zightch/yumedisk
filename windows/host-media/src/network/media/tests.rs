@@ -116,7 +116,8 @@ fn default_cache_config_scales_4k_blocks_and_flush_defaults() {
     assert_eq!(config.fifo_capacity_blocks, 1536 * 8);
     assert_eq!(config.lru_capacity_blocks, 768 * 8);
     assert_eq!(config.block_size_bytes, 4 * 1024);
-    assert_eq!(config.flush_io_parallelism, 64);
+    // 与 cache::DEFAULT_FLUSH_IO_PARALLELISM 保持一致。
+    assert_eq!(config.flush_io_parallelism, 4);
     assert_eq!(config.flush_merge_ttl, Duration::from_secs(3));
     assert_eq!(config.flush_pending_limit_bytes, 64 * 1024 * 1024);
     assert_eq!(config.flush_batch_max_bytes, 4 * 1024 * 1024);

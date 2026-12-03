@@ -804,6 +804,7 @@ ControlTransportRuntimeAcquireSyncCommandBuffer(
     }
 
     RtlZeroMemory(commandBuffer->IoctlBuffer, commandBuffer->IoctlBufferSize);
+    RtlZeroMemory(&commandBuffer->IoStatus, sizeof(commandBuffer->IoStatus));
     (VOID)ZwResetEvent(commandBuffer->EventHandle, NULL);
     *CommandBuffer = commandBuffer;
     return STATUS_SUCCESS;
@@ -838,20 +839,25 @@ ControlTransportRuntimeAbandonSyncCommandBuffer(
     _Inout_opt_ PCTRL_SYNC_COMMAND_BUFFER CommandBuffer
 )
 {
+    PCTRL_TRANSPORT_RUNTIME runtime;
+
     if (CommandBuffer == NULL) {
         return;
     }
 
-    /* IoctlBuffer 不释放也不回池：挂起的 IRP 仍可能写入它。事件对象由 IRP
-       自己持有引用，关闭句柄不会提前回收。 */
+    /* IoctlBuffer 与这个对象本身都不释放也不回池：挂起的 IRP 完成时还会写入
+       IoctlBuffer 和对象里的 IoStatus。事件对象由 IRP 自己持有引用，关闭句柄
+       不会提前回收。泄漏是有界的：只有超时路径会走到这里，每个对象只泄漏一次。 */
     if (CommandBuffer->EventHandle != NULL) {
         ZwClose(CommandBuffer->EventHandle);
         CommandBuffer->EventHandle = NULL;
     }
     CommandBuffer->IoctlBuffer = NULL;
 
-    if (CommandBuffer->Runtime != NULL) {
-        ControlTransportRuntimeDereferenceActive(CommandBuffer->Runtime);
+    runtime = CommandBuffer->Runtime;
+    CommandBuffer->Runtime = NULL;
+    if (runtime != NULL) {
+        ControlTransportRuntimeDereferenceActive(runtime);
     }
-    ControlFree(CommandBuffer);
+    /* 故意不 ControlFree(CommandBuffer)：IRP 完成时写入 CommandBuffer->IoStatus。 */
 }

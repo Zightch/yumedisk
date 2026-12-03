@@ -244,7 +244,6 @@ impl NetworkRuntime {
                 Arc::new(EndpointEntry {
                     state: Mutex::new(EndpointState::Empty),
                     changed: Condvar::new(),
-                    next_generation: Mutex::new(0),
                     attempts: Mutex::new(EndpointAttemptTracker::default()),
                     active_acquires: AtomicUsize::new(0),
                 })
@@ -289,7 +288,9 @@ impl NetworkRuntime {
             }
             match &*state {
                 EndpointState::Empty => {
-                    let generation = allocate_generation(&entry);
+                    // 新连接从 generation 1 起步；之后唯一推进者是 runtime
+                    // 内部的重连协调器，endpoint 不再单独维护计数器。
+                    let generation = ConnectionGeneration::new(1);
                     let connection = GatewayConnection::new(server_url.clone());
                     let runtime = GatewayRuntime::new_with_generation(
                         Arc::clone(&connection),
@@ -375,7 +376,11 @@ impl NetworkRuntime {
                     }
 
                     let old_runtime = binding.runtime.clone();
-                    let generation = allocate_generation(&entry);
+                    // 替换 runtime 时从旧 runtime 当前代 +1 派生，保证新连接不会
+                    // 复用旧 runtime 可能仍在派发的 generation，stale 事件可被过滤。
+                    let generation = ConnectionGeneration::new(
+                        old_runtime.current_generation().saturating_add(1),
+                    );
                     let connection = GatewayConnection::new(server_url.clone());
                     let runtime = GatewayRuntime::new_with_generation(
                         Arc::clone(&connection),

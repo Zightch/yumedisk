@@ -43,8 +43,10 @@
 7. flush 命中时在锁内 overlay pending/inflight，缺口合并成一次远端读；
    返回块视图但不安装 resident。
 8. 都没有时才向 `DiskSession` 读远端块并安装 resident。
-9. 连续读触发 readahead，一次拉取 32 KiB（上限 64 KiB），并把后续完整块机会性插入
-   resident；span 路径不触发 readahead。
+9. 连续读触发 readahead，并按 `block → 4×block → configured` 爬坡（默认
+   `4 KiB → 16 KiB → 32 KiB`，上限 `64 KiB`：第一次只取当前块，第二次 `4×block`，
+   第三次起用满 `configured`），把后续完整块机会性插入 resident；span 路径不触发
+   readahead。
 
 固定规则：
 

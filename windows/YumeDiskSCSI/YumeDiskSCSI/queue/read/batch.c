@@ -145,10 +145,9 @@ DiskHandleReadBatchIoctl(
             return STATUS_DEVICE_NOT_CONNECTED;
         }
         InsertTailList(&disk->Queue.PostedReadBatches, &batch->Link);
-        disk->Queue.PostedReadSlotCount += batch->SlotCount;
         KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
 
-        DiskDrainReadSlots(DeviceExtension, (UCHAR)Message->Header.TargetId, YumeReadPairSourceRegister);
+        DiskDrainReadSlots(DeviceExtension, (UCHAR)Message->Header.TargetId);
         DiskCompleteIdleReadBatch(
             DeviceExtension,
             (UCHAR)Message->Header.TargetId,

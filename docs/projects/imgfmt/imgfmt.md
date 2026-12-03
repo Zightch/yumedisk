@@ -100,20 +100,8 @@
 
 ## 5. 对上接口
 
-`imgfmt` 对上提供盘语义接口，固定方向包括：
-
-- 任意偏移读
-- 任意偏移写
-- 任意范围填充
-- flush
-- 关闭
-- 查询逻辑大小
-
-打开路径固定为：
-
-- 上层统一调用 `img_file_open(host_io, options, out_file)`
-
-当前约定固定为：
+SDK 面的完整定义统一见 [img-sdk](../../public/img-sdk.md)：`img_file` 五个自由函数、`img_file_open`
+参数与打开规则、`img_status` / `img_status_string`。本节只保留 `imgfmt` 的固定约定：
 
 - `img_file_open(...)` 是唯一公开打开入口
 - 上层不再自己分发 `raw/vdi/...`
@@ -121,33 +109,20 @@
 - `format_options` 用来承载格式专项创建参数
   - 例如 `IMG_FORMAT_VDI` 时使用 `imgfmt_vdi_file_options`
 
-`VDI` 的专项公开接口只处理已经打开后的管理能力，例如：
-
-- `imgfmt_vdi_file_get_info`
-- `imgfmt_vdi_file_get_uuids`
-- `imgfmt_vdi_file_set_uuids`
-- `imgfmt_vdi_file_regenerate_uuids`
-- `imgfmt_vdi_file_check_and_repair`
-- `imgfmt_vdi_file_discard_range`
-- `imgfmt_vdi_file_compact`
+VDI 专项能力（镜像信息、UUID、检查修复、discard、compact）的行为见 [VDI](./vdi.md)；
+函数签名、结构体字段和管理函数索引见 [img-sdk §6](../../public/img-sdk.md#6-vdi-专项接口)。
 
 ## 6. 对右侧 io 契约
 
-`imgfmt` 右侧只消费程序传入的 `img_io` 契约。
+`imgfmt` 右侧只消费程序传入的 `img_io`。`img_io` 结构体和六个自由函数的完整契约
+（`read_at` / `write_at` / `fill_range` / `resize` / `flush` / `close`）见
+[img-sdk §3](../../public/img-sdk.md#3-右侧-img_io)。
 
-需要的能力包括：
-
-- 任意偏移读
-- 任意偏移写
-- 任意范围填充
-- 尾部 `resize`
-- flush
-
-固定约束：
+`imgfmt` 自身固定：
 
 - 越界读写直接失败
-- `imgfmt` 不替上层偷偷扩容
-- `imgfmt` 不负责默认宿主 `io` 实现
+- 不替上层偷偷扩容
+- 不提供默认宿主 `io` 实现
 
 ## 7. 当前打开与修复约定
 

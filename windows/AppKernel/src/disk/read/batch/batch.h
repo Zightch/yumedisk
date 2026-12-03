@@ -18,8 +18,8 @@ typedef struct AK_READ_BATCH_CONTEXT {
     UINT32 SlotCount;
     /* 当前在飞请求申请的槽数，写完 ack 之前一直按它算载荷偏移。 */
     UINT32 InflightSlotCount;
-    /* 投递组 = 本 worker 的下标 + 1（0 留给「不分组」）。驱动按组轮转填批，
-       所以同一 worker 的两份上下文有同一组号，但只有表头那份在攒事件。 */
+    /* 投递组 = 本 worker 的下标 + 1（0 留给「不分组」）。驱动按组轮转填批；
+       每个 worker 只持有一份上下文，所以一个组号恰好对应一份上下文。 */
     UINT32 GroupId;
     UINT64 BatchId;
     DWORD RetryTick;

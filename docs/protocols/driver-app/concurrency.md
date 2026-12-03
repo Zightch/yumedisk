@@ -78,7 +78,7 @@
 数据面批量协议：
 
 - 读走 `READ_BATCH`，写走 `WRITE_BATCH`；每批对应一个 `TxId`，`CANCEL_SLOT` 按 `TxId` 取消整批。
-- 写 ack 可以跟在下一批 `WRITE_BATCH` 里，也可以走独立的 `WRITE_ACK_BATCH`；单个 range 失败只影响该 range。
+- 写 ack 只随下一批 `WRITE_BATCH` 携带；独立 `WRITE_ACK_BATCH` 命令已删除。单个 range 失败只影响该 range。
 - 盘级事件槽用 `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` 投递和提交。事件按 `EventKind` 分别 latch：`StopPending` 与 `TargetRemoved` 各自保存，`StopPending` 先交付，`TargetRemoved` 不会覆盖正在等 ack 的弹出请求。
 - 事件槽只在每盘一个槽位上传递固定大小的 `YUMEDISK_DISK_EVENT`，不携带 payload。
 
@@ -193,7 +193,7 @@ for each ack in this batch:
 
 `READ_BATCH` 在同一笔调用里先做上面这段结算，再投出本批读槽。结算过程不持有 `ReadQueueLock`：这笔调用跑在提交线程的栈上，而完成原始 SRB 会走存储栈的完成路径。
 
-### WRITE_ACK_BATCH
+### 写 ACK 结算
 
 ```text
 for each range:
@@ -207,7 +207,7 @@ for each range:
     unlock
 
 write batch result outside lock
-complete WRITE_ACK_BATCH ioctl SRB outside lock
+complete WRITE_BATCH ioctl SRB outside lock
 complete deferred original WRITE SRB outside lock
 ```
 

@@ -160,7 +160,8 @@ static AK_STATUS AkDiskHandleEventSlotCompletion(
     if ((disk->DiskOps.on_event != NULL) &&
         ((slot_context->Event.EventKind == (UINT32)YumeDiskDiskEventTargetRemoved) ||
          (slot_context->Event.EventKind == (UINT32)YumeDiskDiskEventStopPending) ||
-         (slot_context->Event.EventKind == (UINT32)YumeDiskDiskEventReserved0))) {
+         (slot_context->Event.EventKind == (UINT32)YumeDiskDiskEventReserved0)) &&
+        AkDiskEnterHostCallback(disk)) {
         AK_DISK_EVENT event;
 
         (void)memset(&event, 0, sizeof(event));
@@ -170,6 +171,7 @@ static AK_STATUS AkDiskHandleEventSlotCompletion(
         event.Flags = slot_context->Event.Flags;
         event.Status = slot_context->Event.Status;
         disk->DiskOps.on_event(disk->DiskCtx, &event);
+        AkDiskLeaveHostCallback(disk);
     }
 
     (void)memset(&slot_context->Event, 0, sizeof(slot_context->Event));
@@ -186,6 +188,7 @@ DWORD WINAPI AkDiskEventWorkerThreadProc(
     AK_STATUS status;
     AK_EVENT_SLOT_CONTEXT slot_context;
     BOOLEAN shutting_down;
+    BOOLEAN cancel_issued;
     DWORD wait_status;
 
     worker = (AK_DISK_WORKER_CONTEXT*)context;
@@ -196,6 +199,7 @@ DWORD WINAPI AkDiskEventWorkerThreadProc(
     disk = worker->Disk;
     (void)memset(&slot_context, 0, sizeof(slot_context));
     shutting_down = FALSE;
+    cancel_issued = FALSE;
 
     status = AkSessionAcquireTransport(disk->Session, &control_file, &session_id);
     if (status != AK_STATUS_SUCCESS) {
@@ -227,6 +231,16 @@ DWORD WINAPI AkDiskEventWorkerThreadProc(
             }
         } else {
             shutting_down = TRUE;
+        }
+
+        if (shutting_down && slot_context.Active && !cancel_issued) {
+            /* 停机时不靠 REMOVE_DISK 去完成事件槽：transport 可能已经拿不到，
+               驱动侧那条 PostEventSlot 会一直挂着。OS 级 CancelIoEx 保证在飞
+               IOCTL 以 aborted 完成并 signal hEvent；控制句柄已关闭/失效时
+               CancelIoEx 可能失败或完成不送达，那种情况由
+               AkDiskStopWorkersBounded 的 5 秒预算兜底（保留盘对象，不 UAF）。 */
+            (void)AkProtocolAsyncIoCancel(control_file, &slot_context.AsyncIo);
+            cancel_issued = TRUE;
         }
 
         if (slot_context.Active &&

@@ -86,27 +86,13 @@ Windows storage stack
 
 - `YumeDiskKMDF` 只拥有 session、watchdog、miniport handle 和 App request 生命周期。
 - `YumeDiskSCSI` 最终只拥有 per-target posted slots、pending reads/writes、eventId 和 SRB completion。
-- 用户态宿主最终只拥有介质、配置和盘运行时状态；`AppKernel` 负责 per-disk workers、queue depth、`READ_BATCH` 和 `WRITE_BATCH` / `WRITE_ACK_BATCH` flush。
+- 用户态宿主最终只拥有介质、配置和盘运行时状态；`AppKernel` 负责 per-disk workers、queue depth、`READ_BATCH` 和携带写 ack 的 `WRITE_BATCH`。
 
 不要回到 adapter 级共享数据面队列，也不要让多盘共享 App 全局 worker pool。
 
 ### 3.5.1 介质直通的两条路径
 
-`YumeDiskSCSI` 不持有锁定的整段介质视图，只允许在两种情形下直接访问介质：
-
-- 可写文件盘：`RawFileMedia` 把文件建成 section，`YumeDiskSCSI` 用
-  `MmMapViewInSystemSpace` 映射成保持 pageable 的系统空间视图，由该盘的 PASSIVE_LEVEL
-  media worker 按每笔 SRB 锁页拷贝。
-- dense 内存盘：不提供 section，AppKernel 在 ack 里给出 DIRECT 指针，微端口在结算这笔
-  ack 时拷贝。
-
-只读文件盘不共享 section，也不建文件映射、不提供 `source_ptr`；读仍走 `READ_BATCH` 的
-宿主复制路径（`AkDiskCopyReadData` -> `read_bytes` -> `read_locked` 文件句柄），
-ack 不带 `PayloadVa`，由 `PayloadOffset` 指向本批 payload 缓冲，写被 SCSI 只读标志拒绝；
-未按扇区对齐的文件、稀疏盘和网络盘同样走 `AppKernel` 数据面的批量路径。
-介质指针、租约和 staging 仍由 `AppKernel` 持有，`YumeDiskSCSI` 不打开文件、
-不建网络连接，也不持有介质生命周期。实现细节见 [architecture](../protocols/driver-app/architecture.md)
-的介质直通说明。
+`YumeDiskSCSI` 不持有锁定的整段介质视图，只在两种情形下直接访问介质：可写文件盘由该盘的 PASSIVE_LEVEL media worker 从 section 视图按 SRB 锁页拷贝；dense 内存盘不提供 section，微端口在结算 ack 时从 AppKernel 给出的 DIRECT 指针拷贝。只读文件盘、未按扇区对齐的文件、稀疏盘和网络盘走 `AppKernel` 的批量 slot/ack 路径。介质指针、租约和 staging 仍由 `AppKernel` 持有。完整路径、只读盘与退回批量路径的边界见 [architecture 的介质直通说明](../protocols/driver-app/architecture.md#介质直通)。
 
 ### 3.6 驱动不做 LBA overlap 一致性
 
@@ -114,27 +100,7 @@ ack 不带 `PayloadVa`，由 `PayloadOffset` 指向本批 payload 缓冲，写�
 
 ### 3.7 系统侧与应用侧的职责分层
 
-系统侧（Windows 存储栈和 `YumeDiskSCSI` / `YumeDiskKMDF` / `AppKernel` 数据面）只保证一件事：
-系统自己持有的脏数据尽快交给应用。系统不负责远端持久化，也不负责应用缓存的落盘。
-
-应用侧拥有介质、客户端缓存、写回、重试和诊断。两层的语义互相独立：
-
-- 设备向系统声明没有写缓存（`MODE SENSE(0x08)` 报 `WCE = 0`，并拒绝 `MODE SELECT`
-  重新打开）时，系统不会把写留在自己手里。这不要求应用关闭自己的缓存：设备写缓存和
-  应用缓存是两层的配置。
-- 快速删除和安全删除表达的是同一个意思：系统侧不留脏数据、写入尽快交给应用；
-  拔出时不需要额外 flush。应用是否要 flush 自己的缓存，由应用决定。
-- `WRITE` SRB 在应用接受并回 ack 时完成，驱动不追远端，也不检查应用是否真正落盘；
-  ack 之后的写入结果完全由应用负责。
-
-安全删除在本项目里的定义是：系统侧把已经产生的写全部交给应用，应用对每一笔写完成
-ack；之后这些写在应用缓存、远端和物理介质上的最终结果由应用决定。它不是“数据已经
-写到远端”的承诺，也不是跨层的持久化保证。
-
-判断一个行为属于哪一层是讨论的前提。系统的保证、应用的保证和远端存储的保证是三件事，
-不合并成一个跨层承诺，也不要求一层去同步另一层的状态。
-
-这条原则是 §1 的 app-owned media 架构在缓存和生命周期上的直接推论。
+系统侧只保证系统自己持有的脏数据尽快交给应用；应用侧拥有介质、客户端缓存、写回、重试和诊断。写 ack 之后的最终结果、安全删除和两层缓存的边界见 [architecture 的职责分层](../protocols/driver-app/architecture.md#系统侧与应用侧的职责分层) 与 [io-lifecycle 的 flush 与落盘边界](../protocols/driver-app/io-lifecycle.md#flush-与落盘边界)。
 
 ### 3.8 事件/通知/请求驱动，不靠轮询
 

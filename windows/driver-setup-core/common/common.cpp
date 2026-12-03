@@ -2,6 +2,7 @@
 
 #include <devguid.h>
 
+#include <climits>
 #include <cwctype>
 #include <iostream>
 
@@ -89,6 +90,39 @@ std::string WideToUtf8(const wchar_t* value) {
     }
 
     return WideToUtf8(std::wstring(value));
+}
+
+std::wstring AnsiToWide(const std::string& value) {
+    if (value.empty()) {
+        return {};
+    }
+    if (value.size() > static_cast<size_t>(INT_MAX)) {
+        return {};
+    }
+
+    const int length = static_cast<int>(value.size());
+    const int size = MultiByteToWideChar(
+        CP_ACP,
+        0,
+        value.data(),
+        length,
+        nullptr,
+        0);
+    if (size <= 0) {
+        return {};
+    }
+
+    std::wstring result(static_cast<size_t>(size), L'\0');
+    if (MultiByteToWideChar(
+            CP_ACP,
+            0,
+            value.data(),
+            length,
+            result.data(),
+            size) != size) {
+        return {};
+    }
+    return result;
 }
 
 void LogInfo(const std::wstring& message) {

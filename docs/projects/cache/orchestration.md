@@ -56,8 +56,11 @@ and 请求范围不覆盖 resident
 
 readahead 只在单块缺失的远端读路径触发：
 
-- 默认 `readahead_bytes = 32 KiB`，上限 `64 KiB`
+- 连续读按 `block → 4×block → configured` 爬坡：第一次只取当前块，第二次放大到
+  `4×block`，第三次起用满 `readahead_bytes` 上限；默认 `4 KiB → 16 KiB → 32 KiB`，
+  `configured` 上限 `64 KiB`（默认值表见 [运行约束](./runtime-constraints.md)）
 - 一次 `right.read_at` 从块起点拉整个窗口
+- 任何一次不连续的远端读都会把爬坡清零，回到单块读；命中不经过爬坡计数
 - 请求块安装进 resident，后续完整块通过 `try_insert_ready` 机会性插入 FIFO
 - FIFO 没有空位时只保留请求块，不驱逐其他块
 - 窗口读越界时回退为单块读

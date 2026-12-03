@@ -16,7 +16,10 @@
 
 - 客户端 `vm_win11`（192.168.86.128），新建 `rust-cli.exe`（含新 cache）；
   服务端 `vm_debian`（192.168.86.133）两个 storer（9736/9737）+ 控制服务（9750）。
-- 本地链路 L0 不限速；L3 用 `tc` 双向限速 2 Mbps（两流共享，单流约 1 Mbps）。
+- 本地链路 L0 不限速；`L3` 用 `tc` 双向限速 2 Mbps（两流共享，单流约 1 Mbps）。
+  本文的 `L3` 是 2026-12-01 口径，即规范链路表的 **L3b（双向 2 Mbps、无附加延时）**；
+  规范链路表见
+  [`docs/development/performance-metrics.md`](../development/performance-metrics.md#7-规范链路表)。
 - 每轮从 `clean.img` 恢复读写盘；只读盘固定为同一份镜像。
 - 每格 3 轮，取中位数。
 
@@ -44,10 +47,13 @@
 
 - **L0 全部变快，包括直通**（C3 −25%、C4 −32%、C7 −40%）。直通不受 cache 影响，
   所以这是整机/链路环境的差异，不能算成 cache 收益。
-- L3 这一档的抖动很大（见 3.1.1 的交替 A/B 复测），3 轮中位数不足以判断相对关系。
+- L3b 这一档的抖动很大（见 3.1.1 的交替 A/B 复测），3 轮中位数不足以判断相对关系。
 - `auth->NTFS` 总量（含挂载期 I/O）与上面同向，未出现系统性退化。
 
 ### 3.1.1 L3 复测：交替 A/B + CPU 统计
+
+本节 `L3` 仍指 **L3b（双向 2 Mbps、无附加延时，2026-12-01 口径）**；规范链路表见
+[`docs/development/performance-metrics.md`](../development/performance-metrics.md#7-规范链路表)。
 
 前两次 L3 复测用的是顺序对照（先跑绑核、再跑不绑核），结果被时间漂移污染。这一轮改成
 **交替**：
@@ -98,7 +104,7 @@ CPU（每轮均值，客户端 8 核 / 服务端 16 核）：
 「4 KiB 整块 + 块对齐 + 首尾相接」的顺序读，`length > block_size` 时直接返回块大小，
 所以跨块读恒为逐块。
 
-改造已落地（见 [todo-cache-read-span.md](../tmp/todo-cache-read-span.md)）：缺失跨度
+改造已落地（见 [todo-cache-read-span.md](../tmp/archive/2026-12-01-cache-read-span/todo-cache-read-span.md)）：缺失跨度
 按 4 KiB 对齐后一次交给 `AtIo`。线上请求数已经和直通一致（32768 + 24576 对
 2 × 31232），但 2 Mbps 链路上 `auth→volume` 只从 +225 ms 收到 +180 ms。
 
@@ -117,6 +123,9 @@ BDP ≈ 3 MB）上结论反转：`auth→volume` cache 5748 ms 对直通 9890 ms
 都只有 2 个未完成 `ReadAt`，远没碰到 `HeavyIoGate` 的 right=4。
 
 ### 3.2 线上字节（每格 3 轮合计，side A）
+
+表中 `L3` 指 **L3b（双向 2 Mbps、无附加延时，2026-12-01 口径）**；规范链路表见
+[`docs/development/performance-metrics.md`](../development/performance-metrics.md#7-规范链路表)。
 
 | 单元 | 读请求 | 读逻辑字节 | 读 wire | 写请求 | 写逻辑字节 | 写 wire |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -223,6 +232,9 @@ ts=1796121659.149 off=78336 len=512 comp=255 body=14
 
 ## 4. 总结
 
+本节 `L3` 均指 **L3b（双向 2 Mbps、无附加延时，2026-12-01 口径）**；规范链路表见
+[`docs/development/performance-metrics.md`](../development/performance-metrics.md#7-规范链路表)。
+
 1. 写放大已消除：读写盘 cache 的写字节下降 36%–43%，写请求数减半；
    管理员直写卷对象的 512 B 冷写只有一笔 512 B `WriteAt`。
 2. 读路径没有放大：C1 的读字节与改造前逐字节相同，预览的读逻辑字节不多于直通。
@@ -240,7 +252,8 @@ ts=1796121659.149 off=78336 len=512 comp=255 body=14
 - 文件系统层的 512 B 写仍然会被 BackendRust staging 合并成 128 KiB commit；要观察
   子块写只能像 3.3 节那样直写卷对象。这不影响 cache 的行为，但意味着“用户态 512 B
   写”在产品路径上并不存在，写合并发生在上层。
-- 绑核在 L3 上没有作用（3.1.1 的交替 A/B）：两边 CPU 都没有竞争，抖动来自 2 Mbps
-  链路的排队。要再压抖动只能动链路或 I/O 并发，不是调度。
+- 绑核在 L3b（双向 2 Mbps、无附加延时，2026-12-01 口径）上没有作用（3.1.1 的交替 A/B）：
+  两边 CPU 都没有竞争，抖动来自 2 Mbps 链路的排队。要再压抖动只能动链路或 I/O 并发，
+  不是调度。
 - 压缩关的读写盘上 cache 比直通慢 +225 ms（+9%），根因是多块读被拆成每块一次
-  往返，改造见 [todo-cache-read-span.md](../tmp/todo-cache-read-span.md)。
+  往返，改造见 [todo-cache-read-span.md](../tmp/archive/2026-12-01-cache-read-span/todo-cache-read-span.md)。

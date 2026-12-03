@@ -23,14 +23,14 @@ u8[] payload
 | 1 | zstd-1 | 现有 | 一个完整 zstd 帧，level 1 |
 | 2 | zstd-3 | 现有 | 一个完整 zstd 帧，level 3 |
 | 3 | zstd-high | 版本 2/3 | 一个完整 zstd 帧，level 10 |
-| 4 | chunked-flate | 仅 codec/bench | 分块 raw deflate |
+| 4 | 保留未使用 | 无实现 | – |
 | 5 | delta-u32+zstd-1 | 版本 2/3 | u32 差分后一个完整 zstd 帧，level 1 |
 | 6 | shuffle16+zstd-1 | 版本 2/3 | 16 位字节平面重排后一个完整 zstd 帧，level 1 |
 | 255 | solid-byte | 现有 | 一个字节 |
 
-`3` 只有在 compact 版本 2/3 下才能发送；`4` 只在 codec、bench 和 wire 级向量里
-存在，版本 2/3 的 Context 会拒绝它；`5`/`6` 只属于版本 2/3，版本 1 的 Context
-会拒绝；`0`/`255` 在所有版本一致。
+`3` 只有在 compact 版本 2/3 下才能发送；`4` 是保留码，当前 Go/Rust 两侧都没有
+编码或解码实现，任何版本的 Context 都拒绝它；`5`/`6` 只属于版本 2/3，版本 1 的
+Context 会拒绝；`0`/`255` 在所有版本一致。
 
 ## 通用约束
 
@@ -80,76 +80,21 @@ payload = [value]   恰好 1 字节
 
 变换后长度与原始长度相同，所以 body 的校验和长度约束与普通 zstd 码一致。
 
-## chunked-flate
+## code 4（保留未使用）
 
-### 头部
-
-```text
-偏移  长度  字段
-0     1     format_version = 1
-1     2     chunk_size，小端 u16，只允许 4096 或 8192
-3     2     chunk_count，小端 u16
-5     ...   chunk_count 个分块
-```
-
-`chunk_count` 必须等于 `ceil(length / chunk_size)`。解码器不根据字节流自行推断数量。
-
-### 分块
-
-```text
-偏移  长度  字段
-0     2     payload_len，小端 u16
-2     1     flags
-3     ...   payload_len 字节的 payload
-```
-
-`flags` 当前只使用 bit0：
-
-| flags | 含义 | payload |
-| ---: | --- | --- |
-| 0 | 该块经过 raw deflate 压缩 | 一个独立的 raw deflate 流 |
-| 1 | 该块按原始字节保存 | 该块的原始字节 |
-
-其余位必须为 0。
-
-每个分块的原始长度由块大小和 `length` 计算：除最后一块外都是 `chunk_size`，
-最后一块是 `length % chunk_size`，整除时等于 `chunk_size`。
-
-### 分块校验
-
-- `format_version` 不是 1：拒绝。
-- `chunk_size` 不是 4096 或 8192：拒绝。
-- `chunk_count` 与 `ceil(length / chunk_size)` 不一致：拒绝。
-- `flags` 含 bit0 之外的位：拒绝。
-- flags 为 1 时，`payload_len` 必须等于该块原始长度。
-- flags 为 0 时，`payload_len` 不得超过该块原始长度，解压结果必须恰好等于该块长度。
-- 所有分块处理完后必须正好用完 payload，多余字节拒绝。
-
-`payload_len` 让解码器可以跳过不压缩的块，也避免依赖 deflate 实现是否暴露
-“本次流消耗了多少输入字节”。
-
-### 示例
-
-`length = 8193`、`chunk_size = 4096`：
-
-```text
-chunk_count = 3
-chunk 0: 4096 字节
-chunk 1: 4096 字节
-chunk 2: 1 字节
-```
-
-如果第 2 块压缩后反而更大，编码器写 `flags = 1`、`payload_len = 1`、一个原始字节。
+`4` 原为 `chunked-flate`。该实现已从 Go/Rust codec 和基准座子删除，当前没有任何
+收发路径会生成 `4`；解码器遇到 `4` 按无效 body 拒绝。保留该码值只为避免复用，
+后续若要重新启用必须走“先具备双侧解码能力、再发送”的上线顺序。
 
 ## 兼容与上线顺序
 
 - 现有客户端和服务端已经能解码 0、1、2、255。
-- 新解码能力必须先于新编码能力上线：先让两侧都能解 3 和 4，再让任意一侧开始发送。
+- 新解码能力必须先于新编码能力上线：先让两侧都能解 `3`，再让任意一侧开始发送。
+  `4` 不在上线集合内，保留未使用。
 - `compress` 是逐载荷字段，不需要修改协议版本号；未知码仍按现有规则返回无效 body。
 
 ## 安全边界
 
 - 所有解码路径都以协议头的 `length` 作为输出上限。
-- 分块解码逐块限制输出，累计输出不得超过 `length`。
-- zstd 和 deflate 都拒绝流结束后的多余字节。
+- zstd 拒绝流结束后的多余字节。
 - 畸形输入返回稳定类别，测试向量见 `vectors/v1/malformed.json`。

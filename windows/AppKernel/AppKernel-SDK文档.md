@@ -43,9 +43,10 @@
 它只负责：
 
 - `KMDF` 控制会话打开、heartbeat、关闭。
-- 按盘维护 read worker、write worker、write ACK flush worker、event worker。
+- 按盘维护 read worker、write worker、event worker。
 - 投递 `READ_BATCH` 与 `WRITE_BATCH`，一条命令同时带上一批的 ack 和本批的槽。
-- 投递 `WRITE_ACK_BATCH`，把写 fragment 的 ack 交给驱动裁决。
+- 写 ack 只随 `WRITE_BATCH` 的请求体携带；零槽（`SlotCount == 0`）的
+  `WRITE_BATCH` 用来冲刷未满写批。
 - 常驻投递 `POST_EVENT_SLOT`，接驱动主动上报的盘级事件。
 - 把写路径确定为“宿主给得出媒体地址就直写，给不出就 `stage_write` 暂存”。
 - 通过 session 级 response / notice 队列把最终状态回传给宿主。
@@ -564,7 +565,7 @@ typedef struct AK_DISK_PARAMS {
 | `ReadSplitBytes` | 读 SRB 分片大小，单位字节 | `0` 表示不分片；非 `0` 时大于该值的读 SRB 被拆成该大小的多个读事件，同时作为读批缓冲区的载荷步长 |
 | `ReadWorkerCount` | 读 worker 数量 | 只用于分摊该盘 `QueueDepth`，不是拿来硬堆 QD |
 | `WriteWorkerCount` | 写 worker 数量 | 只用于分摊该盘 `QueueDepth`，不是拿来硬堆 QD |
-| `AckBatchMaxRanges` | 单次 `WRITE_ACK_BATCH` 最多携带的 ACK range 数 | 驱动侧上限是 `YUMEDISK_WRITE_ACK_MAX_RANGES`（`128`），超过上限的批会被整条拒绝 |
+| `AckBatchMaxRanges` | 保留的建盘参数 | `AppKernel` 只要求非 `0`；写 ack 已并入 `WRITE_BATCH`，驱动每批最多接受 `YUMEDISK_WRITE_BATCH_MAX_ACKS`（`64`）个 range |
 | `ReadOnly` | 是否对系统暴露为只读盘 | `0 = 读写盘`，非 `0 = 只读盘` |
 | `MediaSection` | 介质页所在的 section 句柄 | `0` 表示介质不可被微端口访问；非 `0` 时由 `KMDF` 解析、微端口映射同一批页 |
 | `FriendlyName` | Windows 设备管理器/任务管理器使用的友好名称 | 展示元数据，最多 127 个 UTF-16 code unit；设置失败不影响建盘 |
@@ -585,7 +586,7 @@ typedef struct AK_DISK_PARAMS {
 当前建盘顺序固定为：
 
 1. 创建 disk runtime。
-2. 启动 read/write/ack worker。
+2. 启动 read/write worker。
 3. 先让 read slot availability 就绪。
 4. 再发送 `CREATE_DISK`。
 5. 启动该盘专属 event worker，并常驻预投 `event slot`。
@@ -712,7 +713,6 @@ typedef struct AK_DISK_STATE {
     UINT64 DiskRuntimeId;
     BOOLEAN ReadWorkersRunning;
     BOOLEAN WriteWorkersRunning;
-    BOOLEAN AckFlusherRunning;
     AK_STATUS LastError;
 } AK_DISK_STATE;
 ```
@@ -726,7 +726,6 @@ typedef struct AK_DISK_STATE {
 | `DiskRuntimeId` | `AppKernel` 为该盘分配的 session 内运行时唯一编号 | 不是 target 的别名 |
 | `ReadWorkersRunning` | read worker 线程组是否已经启动并保持运行 | `FALSE` 时该盘读路径不可再视为稳态可用 |
 | `WriteWorkersRunning` | write worker 线程组是否已经启动并保持运行 | `FALSE` 时该盘写路径不可再视为稳态可用 |
-| `AckFlusherRunning` | write ACK flush worker 是否已经启动并保持运行 | `FALSE` 时写最终裁决无法继续推进 |
 | `LastError` | 最近一次盘级错误状态 | 常用于盘级 `Broken` 排查 |
 
 `AK_DISK_STATS`：
@@ -754,10 +753,10 @@ typedef struct AK_DISK_STATS {
 | `ReadSlotCompletions` | 已结算的 `READ_BATCH` 批数 | 包含超时冲刷时事件数为 `0` 的那一次 |
 | `ReadAckCommands` | 保留字段 | 读 ack 已并入 `READ_BATCH`，当前实现不再单独累加，恒为 `0` |
 | `WriteSlotPosts` | 已成功投出的 `WRITE_BATCH` 批数 | 表示写批预投成功次数 |
-| `WriteSlotCompletions` | 保留字段 | 当前实现不再单独累加，恒为 `0` |
-| `WriteAckFlushes` | 已成功执行的 `WRITE_ACK_BATCH` flush 次数 | 用于观测 ACK flush 频率 |
-| `WriteAckRanges` | 所有 `WRITE_ACK_BATCH` 累计提交过的 ACK range 数 | 是 range 数，不是系统写数 |
-| `WriteAckRangeFailures` | `WRITE_ACK_BATCH` 中被判定失败的 ACK range 累计数 | 包含 stale/cancelled/not found 等失败 |
+| `WriteSlotCompletions` | 已结算的写槽数 | 每个填充槽累加一次，不是批数 |
+| `WriteAckFlushes` | 保留字段 | 写 ack 已并入 `WRITE_BATCH`，当前实现不再累加，恒为 `0` |
+| `WriteAckRanges` | 保留字段 | 写 ack 已并入 `WRITE_BATCH`，当前实现不再累加，恒为 `0` |
+| `WriteAckRangeFailures` | 保留字段 | 写 ack 已并入 `WRITE_BATCH`，当前实现不再累加，恒为 `0` |
 | `FinalWriteCommitted` | 已生成 `AkResponseWriteFinalCommitted` 的系统写总数 | 粒度是整笔系统写 |
 | `FinalWriteRejected` | 已生成 `AkResponseWriteFinalRejected` 的系统写总数 | 粒度是整笔系统写 |
 
@@ -1167,9 +1166,11 @@ typedef struct AK_DISK_EVENT {
 1. `AppKernel` 收到 `WRITE_BATCH` 里的写槽。
 2. 对该 fragment 调 `write_target`；成功就直接把目标地址放进 ack。
 3. 给不出地址时调 `stage_write`，把整槽交给宿主暂存。
-4. 发送 `WRITE_ACK_BATCH`。
-5. 等待 `SCSI` 最终裁决。
-6. 通过最终事件通知宿主 `commit` 或 `discard`。
+4. 把该 fragment 的 ack 放进该 worker 下一批 `WRITE_BATCH` 的请求体（`AckCount` 非 `0`）。
+5. 微端口在投递该批写槽前先结算这些 ack；`WRITE_BATCH_RESULT.AckFailureCount` /
+   `AckFailureStatus` 反馈被拒的 ack。
+6. 等待 `SCSI` 最终裁决。
+7. 通过最终事件通知宿主 `commit` 或 `discard`。
 
 这意味着：
 

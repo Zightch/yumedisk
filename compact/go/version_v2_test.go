@@ -78,8 +78,9 @@ func TestContextV2RejectsVersionOneCodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer context.Close()
-	if _, err := context.Decode(CodecChunkedFlate, []byte{1, 2, 3}, 4096); err == nil {
-		t.Fatal("version 2 should reject chunked-flate")
+	// 压缩码 4 是已删除实现留下的空号，v2 仍必须拒绝。
+	if _, err := context.Decode(4, []byte{1, 2, 3}, 4096); err == nil {
+		t.Fatal("version 2 should reject reserved code 4")
 	}
 }
 

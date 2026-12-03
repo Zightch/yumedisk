@@ -34,8 +34,11 @@ const STATE_CLOSED: u8 = 2;
 
 #[derive(Debug, Clone)]
 pub struct DiskSession {
-    pub(super) connection: Arc<GatewayConnection>,
-    pub(super) session_id: u64,
+    // 构造时的连接与会话 ID：仅静态会话（无 auto-reconnect）以它们为权威。
+    // auto-reconnect 会话以 ReconnectSessionState 为权威，MatrixRuntime binding
+    // 只是诊断投影；这里的初值不参与重连后的活动连接判定。
+    pub(super) initial_connection: Arc<GatewayConnection>,
+    pub(super) initial_session_id: u64,
     pub(super) lifecycle: Arc<DiskSessionLifecycle>,
     pub(super) runtime_config: NetworkRuntimeConfigHandle,
     pub(super) reconnect: Option<Arc<ReconnectSession>>,

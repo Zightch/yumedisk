@@ -48,15 +48,24 @@ tauri-client
 - 业务宿主持有实际存储介质、配置状态和宿主级运行时状态
 - `AppKernel` 打开 `YumeDiskKMDF`，建立唯一控制会话
 - `AppKernel` 周期性 heartbeat
-- `AppKernel` 为每个磁盘维护独立 read workers、write workers 和 `WRITE_ACK_BATCH` flush worker
+- `AppKernel` 为每个磁盘维护独立 read workers 和 write workers；写 ack 只随 `WRITE_BATCH` 携带，没有独立 ack flush worker
 - 每个磁盘独立解释自己的 queue depth，不与其他磁盘共享数据面调度
 - `AppKernel` 预投 `READ_BATCH` 和 `WRITE_BATCH`
 - `AppKernel` 从 read batch 完成事件取到读请求后调用宿主读视图，在下一批 `READ_BATCH` 里回送 ack
-- `AppKernel` 收到 write slot 后调用宿主暂存写入，在下一批 `WRITE_BATCH` 里回送 ack，或发送 `WRITE_ACK_BATCH`
+- `AppKernel` 收到 write slot 后调用宿主暂存写入，在下一批 `WRITE_BATCH` 里回送 ack
 - `AppKernel` 消费盘级事件：`TargetRemoved` 结算并移除 target；`StopPending` 把 staging 接管到介质缓冲后按当前弹出 attempt 回 `AdoptStagingAck`
 - 宿主负责 LBA overlap 下的数据一致性策略
 
-数据面 worker 与批次推进结构见 [运行时结构约定](../../development/runtime-structure.md)。
+数据面 worker、批次推进和自适应批槽见本文档的 [AppKernel 数据面 worker 与批次推进](#appkernel-数据面-worker-与批次推进)。
+
+### AppKernel 数据面 worker 与批次推进
+
+- 每个读 worker 固定一份批次上下文；每轮先投一批（上一批 ack + 本批读槽），完成就由 `AkDiskHandleReadBatchCompletion` 收割：逐笔把读数据写进该批输出缓冲的载荷区并组装 ack。收割到完成立即进入下一轮，没有新完成才等待；等待超时由该 target 的唯一 owner 发起一次冲刷。
+- 读批槽数自适应：连续 3 次冲刷都攒不满才收缩；`READ_BATCH_RESULT.PendingReadCount` 够按 worker 分到积压时才回升，上限是该 worker 初始化时分配的最大槽数。`YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE` 只表示批因没有等待读而结束，不参与收缩判断。
+- 每个写 worker 持有两套批次上下文：一套多槽小批装 4K~64K 写，一套单槽大批装 1 MiB 写，一笔写按“装得下这一片的最小槽”选择。`AkDiskHandleWriteBatchCompletion` 收割已完成批并组装下一批要携带的 ack；写 ack 只随 `WRITE_BATCH` 携带，worker 不派发独立 ack 命令，也没有单独的 ack 回刷线程。
+- 读写 worker 都在收割到完成时立即开始下一轮，只有确认没有新完成才阻塞等待；写批槽数按与读侧相同的收缩/回升规则自适应。
+- `GroupId` 固定为 worker 下标 + 1；微端口按组轮转，保证一个 worker 的读落进它正等待的那一批。
+- 读 worker 每批只等一个完成事件；写 worker 一次等它所有在途写批的事件。建盘前 `AkDiskValidateParams` 校验 worker 数与 `queue_depth`，避免运行期才因超出 `WaitForMultipleObjects` 上限而失败。
 
 ### YumeDiskKMDF
 
@@ -97,7 +106,7 @@ tauri-client
 - 维护 per-target `Queue.PendingReads` 链表，按 `EventId` 查找待结算读
 - 维护 per-target `Queue.PendingWrites` 链表和 write ACK bitmap
 - 消费 App 预投 slots
-- 处理 `READ_BATCH` 携带的 ack 和 `WRITE_ACK_BATCH`
+- 处理 `READ_BATCH` 和 `WRITE_BATCH` 携带的 ack
 - 处理 `START STOP UNIT(LoEj=1)`：先等在途写排空（上限 5 秒），再交付 `StopPending` 并等 `AdoptStagingAck`（3 秒）
 - session close、reset、remove、cancel 时取消 slot 并失败完成 pending SRB
 - reset/abort 不只等队列摘除：未 `Started` 的媒体请求摘除完成，已 `Started` 的标
@@ -105,7 +114,9 @@ tauri-client
   DIRECT ACK 锁外拷贝。等待与 5 秒 deadline 的细节见
   [io-lifecycle](./io-lifecycle.md)
 
-介质直通：`YumeDiskSCSI` 不为任何介质持有锁定的整段视图。可写文件盘的 section 视图经
+### 介质直通
+
+`YumeDiskSCSI` 不为任何介质持有锁定的整段视图。可写文件盘的 section 视图经
 `MmMapViewInSystemSpace` 映射进系统空间后保持 pageable，建盘不 page-in 整个镜像；该 target
 自己的 PASSIVE_LEVEL media worker 按每笔 SRB 的范围 `IoAllocateMdl` +
 `MmProbeAndLockPages`，`RtlCopyMemory` 之后 `MmUnlockPages` + `IoFreeMdl`。dense 内存盘
@@ -130,6 +141,39 @@ tauri-client
 没有映射视图、请求超过 adapter 最大传输长度、或者该盘 worker 还没就绪时，读写不在这条
 直通路径上服务，继续走 `AppKernel` 数据面的 slot/ack 流程；未按扇区对齐的文件、稀疏盘、
 只读文件盘和网络盘一直走这条路径。dense 盘同样走 slot/ack 流程，只是 ack 里带上面两种指针。
+
+每盘 media worker 是常驻 worker：队列、自旋锁、事件和线程句柄都属于 `YUME_DISK`，不挂在
+`DEVICE_CONTEXT` 上。`HwInitialize` 只为 255 个 target 初始化空的 `Media.Queue` 和事件，不建线程。
+`CreateDisk` 拿到 section 视图时、或第一笔直写到达时，`DiskStartMediaWorker` 用
+`InterlockedCompareExchange` 把 `Media.State` 从 `NONE` 换成 `CREATING`，只有选中的调用者把预置的
+`WORK_QUEUE_ITEM` 排进 `CriticalWorkQueue`；work item 在 PASSIVE_LEVEL 调 `PsCreateSystemThread`，
+因为 `CreateDisk` 可能跑在 `HwStartIo` 的 DISPATCH_LEVEL。线程就绪之前到达的直写退回 `AppKernel`
+批量路径。worker 每轮批量处理当前积压：对队头只标记 `Started` 不摘下，拷贝完成之后才摘除，所以
+flush 的水位检查能看到正在拷贝的那一笔。停止路径由 adapter 卸载逐 target 触发：先置
+`Media.Shutdown`（本代设备不再创建 worker，迟到的直写退回批量路径），等到停在 `CREATING` 的
+work item 收尾，再置 `Stop`、唤醒线程、等线程退出，最后按 `STATUS_CANCELLED` 排空剩余请求。
+`DiskMediaTryServe` 是单步接口：尝试接管一笔 SRB，接管成功返回 `TRUE` 并把完成责任交给 worker，
+否则返回 `FALSE` 让调用方继续走批量路径；worker 才是常驻循环体。
+
+dense 盘 DIRECT ACK 的拷贝点在 ack 结算线程，不在 media worker：`DiskSettleWriteAckRange` 在锁内
+确认该 range 首次结算成功、更新计数并决定是否完成之后解锁，按 `SourceVa` / `MediaVa` 拷贝，再把
+需要完成的请求挂进 deferred list，SRB 完成在拷贝之后。重复或过期 ack 在锁内被拒绝，不会触发
+第二次拷贝。`DenseMemoryMedia` 的唯一实现在 `host-media`，由 `rust-cli` 与 `tauri-client` 共用；
+`SparseMemoryMedia` 只由 `tauri-client` 持有。
+
+## 系统侧与应用侧的职责分层
+
+系统侧（Windows 存储栈和 `YumeDiskSCSI` / `YumeDiskKMDF` / `AppKernel` 数据面）只保证一件事：系统自己持有的脏数据尽快交给应用。系统不负责远端持久化，也不负责应用缓存的落盘。
+
+应用侧拥有介质、客户端缓存、写回、重试和诊断。两层的语义互相独立：
+
+- 设备向系统声明没有写缓存（`MODE SENSE(0x08)` 报 `WCE = 0`，并拒绝 `MODE SELECT` 重新打开）时，系统不会把写留在自己手里。这不要求应用关闭自己的缓存：设备写缓存和应用缓存是两层的配置。
+- 快速删除和安全删除表达的是同一个意思：系统侧不留脏数据、写入尽快交给应用；拔出时不需要额外 flush。应用是否要 flush 自己的缓存，由应用决定。
+- `WRITE` SRB 在应用接受并回 ack 时完成，驱动不追远端，也不检查应用是否真正落盘；ack 之后的写入结果完全由应用负责。
+
+安全删除在本项目里的定义是：系统侧把已经产生的写全部交给应用，应用对每一笔写完成 ack；之后这些写在应用缓存、远端和物理介质上的最终结果由应用决定。它不是“数据已经写到远端”的承诺，也不是跨层的持久化保证。
+
+判断一个行为属于哪一层是讨论的前提。系统的保证、应用的保证和远端存储的保证是三件事，不合并成一个跨层承诺，也不要求一层去同步另一层的状态。这条原则是 app-owned media 架构在缓存和生命周期上的直接推论；具体 flush 水位与落盘边界见 [io-lifecycle](./io-lifecycle.md#flush-与落盘边界)。
 
 ## 设备发现
 

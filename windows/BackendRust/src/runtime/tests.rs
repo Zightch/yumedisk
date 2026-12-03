@@ -241,7 +241,7 @@ fn snapshot_managed_disks_reports_media_cache_busy() {
         .write()
         .expect("disk runtime poisoned")
         .media
-        .instance = Some(Box::new(DummyMedia {
+        .instance = Some(Arc::new(DummyMedia {
         size_bytes: 4096,
         cache_busy: true,
     }));
@@ -278,7 +278,7 @@ fn adopt_moves_staged_records_into_media_and_clears_pending() {
         .write()
         .expect("disk runtime poisoned")
         .media
-        .instance = Some(Box::new(AdoptTestMedia {
+        .instance = Some(Arc::new(AdoptTestMedia {
         size_bytes: 4096,
         fail: false,
         adopted: Arc::clone(&adopted),
@@ -325,7 +325,7 @@ fn adopt_failure_restores_records_and_keeps_pending() {
         .write()
         .expect("disk runtime poisoned")
         .media
-        .instance = Some(Box::new(AdoptTestMedia {
+        .instance = Some(Arc::new(AdoptTestMedia {
         size_bytes: 4096,
         fail: true,
         adopted: Arc::clone(&adopted),
@@ -365,7 +365,7 @@ fn adopt_past_deadline_does_not_start_writeback_and_restores_records() {
         .write()
         .expect("disk runtime poisoned")
         .media
-        .instance = Some(Box::new(AdoptTestMedia {
+        .instance = Some(Arc::new(AdoptTestMedia {
         size_bytes: 4096,
         fail: false,
         adopted: Arc::clone(&adopted),

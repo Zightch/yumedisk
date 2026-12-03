@@ -2,69 +2,27 @@
 
 本文档定义仓库内异步循环、定时循环、后台 worker、队列消费、重试调度、清理等运行时结构的统一约定。它只约束结构，不重复具体业务策略，也不替代各子项目的接口与实现文档。
 
-更新时间：2026-11-24
+更新时间：2026-12-03
 
-## 1. 文档目标
+## 1. 文档目标与适用范围
 
-- 固定当前仓库允许使用的运行时结构形态。
-- 防止“接口是单步、调用方默认批量”或“底层已批量、上层仍按单步心智书写”的结构漂移。
-- 为后续新增异步/定时/后台机制提供统一规则和命名。
+本文档固定当前仓库允许使用的运行时结构形态，覆盖异步回调循环、定时器/轮询器/watchdog/reaper/reconciler、队列/缓冲区/待办集/待删除集/待清理集的消费，以及重试、重连、回收、关闭、退出和 drain 路径。它防止“接口是单步、调用方默认批量”或“底层已批量、上层仍按单步心智书写”的结构漂移，为后续新增异步/定时/后台机制提供统一规则和命名；只约束结构，不重复具体业务策略。
 
-## 2. 适用范围
+## 2. 运行时结构分类
 
-- 异步回调触发的处理循环。
-- 定时器、轮询器、watchdog、reaper、reconciler。
-- 队列、缓冲区、待办集、待删除集、待清理集的消费。
-- 重试、重连、回收、关闭、退出和 drain 路径。
+### 2.1 单步推进
 
-## 3. 运行时结构分类
+一次调度只推进一个元素或一个最小动作，然后立即返回。适用于需要严格串行化、必须显式声明公平性或背压、外部动作代价高的场景。接口语义必须固定为“单元素”或“单动作”；调用方要批量必须在上层显式写循环，不能靠底层偷偷扩义。
 
-### 3.1 单步推进
+### 2.2 批量处理
 
-一次调度只推进一个元素，或推进一个最小动作，然后立即返回。
+一次调度持续处理当前可见积压，直到处理为空或达到明确停止点后返回。适用于该层职责本来就是“把当前积压处理干净”的场景，例如快照、待办集或一次性待清理列表。接口名或调用名必须体现批量语义，停止条件必须写清楚，不能做“处理一部分就停”的隐式半批量。
 
-适用场景：
+### 2.3 常驻 worker
 
-- 需要严格串行化。
-- 需要显式声明公平性或背压要求。
-- 外部动作代价高，不适合在一次调度内连续吞吐多个元素。
+线程、goroutine 或后台任务长期存活，在循环体内等待、唤醒、重试或推进工作。适用于持续串行消费队列、持续做 heartbeat/retry/reconnect/watchdog，或需要自己持有等待和停止条件的场景。必须写明停止条件、退出路径和资源释放动作，以及每一轮是“单步推进”还是“批量处理”，不能把两种语义混在一个循环体里靠分支临时决定。
 
-固定要求：
-
-- 接口语义必须固定为“单元素”或“单动作”。
-- 调用方如果要批量处理，必须显式在上层写循环，不能靠底层偷偷扩义。
-
-### 3.2 批量处理
-
-一次调度会持续处理当前可见积压，直到处理为空，或达到停止点后再返回。
-
-适用场景：
-
-- 该层职责本来就是“把当前积压处理干净”。
-- 该层面对的是快照、待办集或一次性待清理列表。
-- 批量处理比多次调度更直接。
-
-固定要求：
-
-- 必须在接口名或调用名上体现批量语义。
-- 停止条件必须清楚，不能在没有说明的情况下做“处理一部分就停”的隐式半批量。
-
-### 3.3 常驻 worker
-
-线程、goroutine 或后台任务长期存活，在循环体内等待、唤醒、重试或推进工作。
-
-适用场景：
-
-- 持续串行消费队列。
-- 持续做 heartbeat、retry、reconnect、watchdog。
-- 需要自己持有等待条件和停止条件。
-
-固定要求：
-
-- 必须写明停止条件、退出路径和资源释放动作。
-- 必须写明每一轮是“单步推进”还是“批量处理”，不能把两种语义混在一个循环体里靠分支临时决定。
-
-## 4. 层次选择规则
+## 3. 层次选择规则
 
 - 同一层职责必须先选定一种主模型，不允许一半单步、一半隐式批量。
 - 底层如果暴露 `poll`、`pop`、`take` 这类单步接口，上层要做批量时必须显式写循环，由上层拥有批量语义。
@@ -72,7 +30,7 @@
 - 如果同一类数据既要支持单步，又要支持批量，拆成两个名字和职责都分得开的入口，而不是复用同一个入口承载两套语义。
 - 不允许同类职责在一个模块里写成单步，在另一个模块里写成底层隐式 drain，却没有文档说明。
 
-## 5. 命名规则
+## 4. 命名规则
 
 - `poll_*`、`pop_*`、`take_*`：表示单元素或单快照提取，不默认批量。
 - `drain_*`、`reap_*`、`sync_*`：表示处理完当前积压、当前集合或当前状态。
@@ -80,7 +38,7 @@
 - `tick_*`、`retry_*`、`reconnect_*`：表示按节拍或失败后重复推进的动作。
 - 如果名字和行为不一致，优先改名，不靠注释硬撑。
 
-## 6. 职责划分规则
+## 5. 职责划分规则
 
 - 队列所有者负责自身锁和一致性，不把外部 I/O、外部回调、阻塞等待长期放在共享锁内。
 - 批量处理前如果需要在锁内读取状态，优先在锁内完成快照，然后释放锁，再执行外部处理。
@@ -88,7 +46,7 @@
 - 定时循环只保证“按节拍再次尝试”，不保证每个 tick 处理固定数量，也不保证天然公平分片；如果需要这些性质，必须在结构上显式设计出来。
 - 需要顺序、优先级、去重或幂等语义时，只允许一个决策点，不能分散在多个循环体里各自补一部分。
 
-## 7. 禁止写法
+## 6. 禁止写法
 
 - 底层接口名看起来是单步，实际内部偷偷把当前队列 drain 完。
 - 底层接口名看起来是批量，实际只处理一个元素却不在名字或文档里说明。
@@ -97,56 +55,35 @@
 - 后台 worker 没有 stop 路径，只能靠进程退出回收。
 - 一个职责需要顺序保证，却同时由多个循环体共享推进权。
 
-## 8. 当前仓库基线
+## 7. 当前仓库的子系统入口
 
-当前仓库已经存在以下合法模式，这些模式本身不冲突，但各自职责必须保持清楚：
+当前仓库已经存在以下子系统。本文只保留通用运行模型和入口索引；具体结构、批次推进和清理顺序由各实现文档定义：
 
-- `BackendRust` 的托管队列接口对外是单元素 `poll_*`，批量语义由调用方决定。`rust-cli` 的信令循环 `BackendContext::run_signal_loop` 每轮先把响应队列和会话通知队列里的当前积压收完，只有两条队列都空时才用 `AkWaitResponse` 阻塞等待响应队列的唤醒事件，不再用固定周期的 `Sleep` 轮询。`AkResponseQueuePush` 入队时 `SetEvent`、出队到空时 `ResetEvent`，所以从收完到进入等待之间到达的响应不会丢唤醒。
-- AppKernel 的读 worker 是常驻 worker，每轮批量推进一次当前可见工作：完成一条 `READ_BATCH` 取回读事件、把收割到的读数据写进该批输出缓冲的载荷区，并在下一次投递里用 `READ_BATCH_ACK` 结算上一批读、同时投出下一批槽。结算和投槽在同一条命令里完成，应用不单独派发读 ack；启动预热阶段也使用 `READ_BATCH`，此时 `AckCount = 0`。`AkDiskDrainCompletedReadPlane` 通过 `out_drained` 报告本轮是否收割到完成；收割到就立即开始下一轮，只有确认没有新完成时才用 `WaitForMultipleObjects(..., AK_DISK_SLOT_ENGINE_POLL_MS)` 等待下一个完成事件。读数据要在它所属批的下一次投递之前写进缓冲，否则这笔读只能退回两笔往返（先单独确认再投批），每个读多付一次等待周期。读 worker 每个在途批只放一个事件句柄进等待；`AkDiskValidateParams` 在建盘前按 `MAXIMUM_WAIT_OBJECTS` 拒绝越界的 `queue_depth` 与 worker 数组合，不让它在运行期才以 `WAIT_FAILED` 暴露。
-- AppKernel 的写 worker 是常驻 worker，每轮批量推进一次当前可见工作：投出可用写槽、收割已完成的写槽。`AkDiskDrainCompletedWritePlane` 通过 `out_drained` 报告本轮是否收割到完成；收割到就立即开始下一轮，只有确认没有新完成时才用 `WaitForMultipleObjects(..., AK_DISK_SLOT_ENGINE_POLL_MS)` 等待下一个完成事件。否则刚空出来的写槽要等到下一次完成事件到达才被重新投出，在途请求数会在每个等待周期里少一份，队列深度越高缺口越明显。写槽的持久化确认由 `WRITE_ACK_BATCH` 独立承担，写 worker 不派发 ack；`AkDiskDrainCompletedWritePlane` 的 `out_drained` 只在写 worker 处取值，写 ACK 回刷线程传 `NULL`。
-- 介质直通分两条路径：可写文件盘的 section 视图由 `YumeDiskSCSI` 用 `MmMapViewInSystemSpace` 映射进系统空间并保持 pageable，建盘不 page-in 整个镜像，直通读写由该盘的 PASSIVE_LEVEL media worker 按 SRB 锁页拷贝；dense 盘不暴露 section，只通过 AppKernel 在 ack 里给出的指针写入。`DenseMemoryMedia` 的唯一实现在 `host-media`，由 `rust-cli` 与 `tauri-client` 共用；`SparseMemoryMedia` 只由 `tauri-client` 持有。
-- 每盘 media worker 是常驻 worker，队列、自旋锁、事件和线程句柄都属于 `YUME_DISK`，不挂在 `DEVICE_CONTEXT` 上。`HwInitialize` 只为 255 个 target 初始化空的 `Media.Queue` 和事件，不建线程。`CreateDisk` 拿到 section 视图时、或第一笔直写到达时，`DiskStartMediaWorker` 用 `InterlockedCompareExchange` 把 `Media.State` 从 `NONE` 换成 `CREATING`，只有选中的调用者把预置的 `WORK_QUEUE_ITEM` 排进 `CriticalWorkQueue`；work item 在 PASSIVE_LEVEL 调 `PsCreateSystemThread`，因为 `CreateDisk` 可能跑在 `HwStartIo` 的 DISPATCH_LEVEL。线程就绪之前到达的直写退回 `AppKernel` 批量路径。worker 每轮批量处理当前积压：对队头只标记 `Started` 不摘下，拷贝完成之后才摘除，所以 flush 的水位检查能看到正在拷贝的那一笔。停止路径由 adapter 卸载逐 target 触发：先置 `Media.Shutdown`（本代设备不再创建 worker，迟到的直写退回批量路径），等到停在 `CREATING` 的 work item 收尾，再置 `Stop`、唤醒线程、等线程退出，最后按 `STATUS_CANCELLED` 排空剩余请求。`DiskMediaTryServe` 按第 5 节的命名规则是单步接口：尝试接管一笔 SRB，接管成功返回 `TRUE` 并把完成责任交给 worker，否则返回 `FALSE` 让调用方继续走批量路径；worker 才是常驻循环体。
-- dense 盘 DIRECT ACK 的拷贝点在 ack 结算线程，不在 media worker：`DiskSettleWriteAckRange` 在锁内确认该 range 首次结算成功、更新计数并决定是否完成之后解锁，按 `SourceVa` / `MediaVa` 拷贝，再把需要完成的请求挂进 deferred list，SRB 完成在拷贝之后。重复或过期 ack 在锁内被拒绝，不会触发第二次拷贝。
-- `rust-cli` 和 `tauri-client` 的后台同步、reaper、event reconcile 更偏“单次唤醒后处理完当前积压”。
-- 诊断 provider 只允许有界 `try_lock`、原子读取和数字转换，不得为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。
-- 诊断 sampler 与 incident worker 必须由显式通知响应 stop；生命周期 deadline 到期时保留 worker 供下一次 stop 重试，不做无界 `join`，也不允许未清理 worker 与下一代 session 并存。
-- YDDR 的 incident coordinator、recorder 分片、snapshot provider、ProcessObserver、WinAPI hook 聚合、pending table、provider 停止顺序和 DLL 部署都属于 YDDR 子系统实现，见 [YDDR 项目文档](../projects/yddr/README.md)。
-- `rust-cli` 退出时先停止 YDDR，再销毁 `CliHost` 持有的 Backend、network 和 cache；这样 final snapshot 在 provider registration 与业务对象仍存活时完成。诊断停止不得持有 `CliHost` 业务互斥锁。
-- `rust-cli` 和 `tauri-client` 共享的 `network_core` transport 由单个常驻 I/O owner 独占 socket 与 TLS 状态；业务连接阶段固定使用非阻塞 socket，由 `mio` readiness 同时推进读写，发送入队通过 `Waker` 唤醒 poll，不允许先清空发送队列再读 socket。
-- `host-media` 的 `NetworkMedia` 由 `network/{media,adopted,cache_io,diagnostics}.rs` 装配，`mod.rs` 只装配；释放路径只保留一层 flush，外层 `Drop` 等 adopted 与 cache 完成后，内层只销毁资源。结构见 [network-media 结构](../public/network-media/structure.md)。
-- `cache` 的后台执行层由 scheduler、executor 和 send worker 组成；共用 helper 位于 `worker/helpers.rs`，与 `orchestration/jobs.rs` 不重名。结构见 [cache worker 文档](../projects/cache/worker.md)。
-- `network_core` 的 TLS 业务热路径固定使用显式 I/O pump：可读时依次推进 `read_tls`、TLS record 处理和明文 frame 解码，可写时依次推进明文写入与 `write_tls` 密文排空；不使用会把 socket 等待隐藏在业务读写调用内的 TLS stream 包装。
-- `network_core` 的 physical writer 每次只持有一个完整 frame，按 heartbeat、urgent、normal 选择下一帧；当前 frame 的明文与对应 TLS 密文未全部送入 socket 前不可切换。`close` 同时关闭队列、唤醒 poll 并 shutdown socket，使常驻 owner 确定退出。
-- `network_core::NetworkRuntime` 是 client endpoint、connection generation、logical session 与 wire binding 矩阵的唯一 owner。同 endpoint 的 acquire 由一个推进者串行建立连接，不同 endpoint 可并行；active acquire 使用 RAII 租约阻止 idle release。应用 shutdown 后，迟到连接、binding 和 notice 回调不得重建矩阵。
-- `SessionCloseNotice(RouteLost)` 是 logical session binding 丢失事件，只允许暂停命中的 session，并在当前在线 connection 上重新执行 auth/open/renegotiate/resume/describe；不得关闭或换代同 endpoint 的物理 connection。恢复期间发生 transport 故障时才提升为一次 endpoint 重连，由同一个 coordinator 在新 generation 上恢复全部仍存活的 Auto session。
-- session 恢复请求必须与 coordinator 条件变量使用同一 runtime 互斥锁发布，worker 退出标志必须在 session 注册使用的同一锁序中清除，避免丢唤醒和“已注册但无 worker”。关闭、terminal、旧 generation 或 metadata 不一致的结果只结束对应 logical session，不能复活已注销对象。
-- gateway 在 route 暂不可用时可能于 `AuthStart` 或 `AuthFinish` 返回 `ErrAuthFailed`；两个认证阶段必须统一映射为 session 恢复可重试的 `UnauthorizedDisk`。不能把 AuthStart 的同一状态遗留为通用协议错误，否则 storer 短暂离线会错误终止 logical session。
-- client 主动关闭 logical session 时，`SessionCloseNotice` 进入 urgent 队列，并只在同一个 1 秒总截止时间内等待当前完整控制帧交给 socket；该确认只属于 close 路径，不能进入普通控制或数据热路径，也不能打断已经开始发送的 frame。
-- `tauri-client` 网络恢复固定为“短锁收集无效盘 + recovery intent 去重 + endpoint 分组 lease + 独立 worker”。在线或 Auto 恢复中的 logical session 直接复用；无效盘才提交恢复意图，worker 按 endpoint 持有 active acquire lease 后逐个执行 Auto auth/open/renegotiate/resume/describe。连接级临时失败保留待恢复意图，不可恢复的 session 故障只影响对应盘；删除、shutdown 后的迟到结果不得重新插入或复活 session。
-- `server` 中的 writer、heartbeat、reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
-- client 连接看门狗与 storer link 看门狗共用 `server/internal/heartbeat.Watchdog`；两处只保留各自的超时常量和错误文案，不再各持一份 ticker/stop 实现。
-- `server/internal/frame` 只做帧定界：`ReadFrameInto` 读 4 字节长度和 payload，`WriteFrame` 写长度和 payload；不 import `proto`、`session` 或存储。
-- `server/internal/sessionio.Runtime` 是连接级会话运行时。`read_loop.go` 的读循环只做 `frame.ReadFrameInto` -> `frameclass.ClassifyFrame` -> 投递到 heartbeat、lifecycle 或 data lane -> 下一轮读；投递只入队并返回。`runtime.go` 持有连接、writer 和生命周期状态，`lane/` 下的 heartbeat 与 lifecycle 通过窄接口各自消费控制帧。
-- `server/internal/sessionio/frameclass.ClassifyFrame` 是业务连接的唯一 frame 分类入口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 校验，并把已解析的 `Frame` 交给 lane。
-- client connection、storer link 和 gateway-storer reader 共用 `frame.ReadFrameInto`、`sessionio/frameclass.ClassifyFrame`、`sessionio/writer.PriorityWriter` 和统一协议错误处理；client/whole 通过现有 Gateway client runtime 装配，gateway-storer 保留 pending response 与 notice queue 的业务职责。
-- `server/internal/sessionio/writer.PriorityWriter` 是常驻单步 physical writer；每轮只取一个完整 payload，交给 `frame.WriteFrame` 写入 socket。normal、urgent、heartbeat 三个队列容量分别为 64、16、4；urgent 连续发送 8 帧后让出一帧 normal。
-- `server/internal/sessionio/capacity.Estimator` 由 runtime 持有，按连接采样带宽；sessionio 不把带宽状态复制到 transport。
-- pause 状态有两个持有者，职责不同：`server/internal/session.Record.Paused` 是逻辑 session 的生命周期状态，由 session manager 的 `SetPaused` 写入，数据请求准入在这里拒绝；`sessionio/writer.PriorityWriter.pausedSessions` 是单条连接上的输出闸，只暂停该 session 已排队的 normal 帧，其他 session 继续发送。`Runtime.SetSessionPaused` 只把后者转发给 writer。
-- server 的 data admission 是有界队列语义：`read_loop.go` 先占用准入槽，再把 data 帧交给 `data_scheduler.go`；scheduler 启动固定数量的 data worker。读之间可以并行；同一 session 的写保持单飞，并且要等该 session 已准入的读排空。队列满时读循环阻塞在准入槽上，不隐式 drain，也不允许无限扩容 payload 内存。容量与 worker 数见 [server 网络实现](../projects/server/network.md#当前连接层发送优先级约定)。
-- data scheduler 的停止条件固定为：每轮先调用 `dispatchDataTask` 直到没有可运行任务；没有任务时阻塞在 `done`、idle 请求、新 data 帧和 completion 四个来源上。`r.done` 关闭后 scheduler 返回；data worker 在 `r.done` 关闭或 handler 返回 `context.Canceled` / `context.DeadlineExceeded` 时退出。
-- close barrier 由 `close_barrier.go` 持有：读循环收到 `SessionCloseNotice` 后先登记该 session 的 barrier，data worker 在调用 handler 前等待 barrier；lifecycle lane 处理完 close 帧后关闭 barrier。close 前已准入的响应在 `sessionClosed` 之后不再写回连接。
-- `windows/network-core/src/disk_session/data_plane.rs` 的大请求分片流水按帧上限切成互不重叠的分片；分片数不超过 1 时串行执行，超过 1 时用固定上限的线程并发执行。任一分片失败只记录第一条错误，其他线程不再取新分片，已经在途的分片各自结算；调用方拿到首个错误。空请求直接成功，偏移加法溢出按 `InvalidArgument` 返回。容量与并发细节见 [tauri-client 网络实现](../projects/tauri-client/network.md) 的 `network-core` 结构。
-- 异步 notice worker 只在锁外执行跨连接通知；notice 的非阻塞输出准入在预算耗尽时结束目标 connection，不能把外部 physical write 等待带回 reader。close 决策进入 urgent 队列前，唯一 writer owner 会淘汰尚未开始发送的同 session stale data-changed；当前 frame 仍不可中断。
+- AppKernel 数据面 worker、批次推进、自适应批槽和 `YumeDiskSCSI` 介质直通：见 [driver-app 体系与分工](../protocols/driver-app/architecture.md#appkernel-数据面-worker-与批次推进) 与 [介质直通](../protocols/driver-app/architecture.md#介质直通)。
+- 驱动 session 生命周期、ACK、取消和 flush 边界：见 [driver-app I/O 与生命周期](../protocols/driver-app/io-lifecycle.md)。
+- rust-cli 与共享 network-core：见 [rust-cli 网络实现](../projects/rust-cli/network.md#运行时结构与批次推进)。
+- tauri-client 网络恢复与数据面拆片：见 [tauri-client 网络实现](../projects/tauri-client/network.md)。
+- server：见 [server 网络实现](../projects/server/network.md#运行时结构)。
+- cache 后台执行层：由 scheduler、executor 和 send worker 组成，见 [cache worker 文档](../projects/cache/worker.md) 与 [cache orchestration 文档](../projects/cache/orchestration.md)。
+- YDDR：见 [YDDR 项目文档](../projects/yddr/README.md) 与 [YDDR 运行时](../projects/yddr/runtime.md)。
+
+### 7.1 代次唯一 owner
+
+- 物理连接代次由 `network_core::NetworkRuntime` 持有。endpoint acquire 不分配代次：新连接从 generation 1 起步；替换 runtime 时取旧 runtime 当前代 + 1，保证新连接不复用旧 runtime 可能仍在派发的代次。
+- runtime 内部的重连协调器是代次推进的唯一 owner；endpoint 只保存当前代并校验回调代次，迟到的旧代事件直接丢弃。
+- 同一 endpoint 的 acquire 只允许一个推进者；active acquire 使用 RAII 租约阻止 idle release。应用 shutdown 后，迟到连接、binding 和 notice 回调不得重建矩阵。
+- `SessionCloseNotice(RouteLost)` 只暂停命中的 logical session 并在当前在线 connection 上恢复；不得关闭或换代同 endpoint 的物理 connection。只有恢复期间确认 transport 断开，才升级为 endpoint 级重连。
+- binding 三份表示（创建快照 / 权威绑定 / 诊断投影）的职责见 [rust-cli 网络实现](../projects/rust-cli/network.md#connection-binding-三份表示)。
 
 后续如果新增与这些不同的新结构形态，必须先更新本文档，再写实现。
 
-## 9. 变更要求
+## 8. 变更要求
 
 - 只要新增或修改了异步循环、定时循环、后台 worker、队列消费语义、退出语义，就要同步检查本文档是否仍然成立。
 - 如果代码行为已经改变，而本文档还保留旧语义，视为文档错误，必须立即修正。
 - `docs/tmp/` 可以讨论候选方案，但定稿后以本文档的当前约定为准。
 
-## 10. 开发自检清单
+## 9. 开发自检清单
 
 - 这个运行时职责的主模型是否只有一个？
 - 接口名是否直接反映单步或批量语义？

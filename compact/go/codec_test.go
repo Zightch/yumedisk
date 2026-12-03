@@ -221,23 +221,6 @@ func TestRoundTrip(t *testing.T) {
 			}
 		}
 	}
-
-	for _, chunkSize := range []int{ChunkedFlate4K, ChunkedFlate8K} {
-		for _, length := range []int{1, 1023, 4096, 4097, 8193, MaxRawBytes} {
-			input := textBytes(length)
-			body, err := encoder.EncodeChunked(input, chunkSize)
-			if err != nil {
-				t.Fatalf("chunked %d/%d encode: %v", chunkSize, length, err)
-			}
-			decoded, err := encoder.Decode(CodecChunkedFlate, body, len(input))
-			if err != nil {
-				t.Fatalf("chunked %d/%d decode: %v", chunkSize, length, err)
-			}
-			if string(decoded) != string(input) {
-				t.Fatalf("chunked %d/%d roundtrip mismatch", chunkSize, length)
-			}
-		}
-	}
 }
 
 func bytesOf(value byte, length int) []byte {

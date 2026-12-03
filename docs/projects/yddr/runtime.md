@@ -36,3 +36,11 @@ YDDR 的 session 生命周期、provider、incident、snapshot、sampler 和覆�
 - `diag_process` 行单独输出 sampler 生命周期、采集/写入/未变化计数、资源和模块失败、load/unload 与当前活动模块数。
 - 诊断生命周期不持有宿主业务互斥锁。停止和日志结束期间，磁盘事件、网络响应、session notice 和掉盘回收链不会因为 shell 命令分发锁而被暂停。
 - 进程退出时必须先停止 YDDR、采集仍存活的 Backend/network/cache final snapshot，再执行宿主 shutdown；反向顺序会让最终现场退化为对象已销毁后的 unavailable。
+
+## 5. 诊断挂起点（hold）保留规则
+
+`windows/yddr/src/hold.rs` 提供 `yddr::hold(point)`：首次调用时读取并缓存 `YDDR_HOLD_POINT`、`YDDR_HOLD_MS`、`YDDR_HOLD_COUNT`，点名字匹配配置值时在当前线程睡眠指定毫秒数，达到次数上限后不再睡眠；未配置或名字不匹配时只做一次静态判断就返回。
+
+- `yddr::hold` 是待命诊断能力。复现提交积压、弹出与在途写交错、慢链路重连这类时序问题时，在候选路径插入一个调用点就能制造停顿，不改构建配置，也不引入依赖。
+- 全仓零调用是预期状态：调用点在联调结束后随临时探针一起拆除，能力本身留在框架里。后续审计不得按 0 引用删除 `hold.rs` 或 `lib.rs` 的 `hold`/`hold_enabled` 导出；确需删除时，在计划里单独论证，并写明替代的时序注入手段。
+- 新增调用点按诊断框架规则评审：放在可拆除的诊断位置；不设置环境变量时行为与未插入调用点时一致；不记录 payload、路径、disk ID 或认证材料；不把挂起结果返回成业务错误；落在业务线程上的调用点要写明挂起窗口和背压影响，联调结束后拆除。

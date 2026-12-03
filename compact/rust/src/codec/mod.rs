@@ -1,40 +1,37 @@
-mod chunked;
-mod flate_codec;
 pub(crate) mod solid;
 mod zstd_codec;
 
 use crate::error::CompactError;
 use crate::wire::{
-    CHUNKED_FLATE_DEFAULT_CHUNK_SIZE, CODEC_CHUNKED_FLATE, CODEC_DELTA_U32_ZSTD_1, CODEC_RAW,
-    CODEC_SHUFFLE16_ZSTD_1, CODEC_SOLID_BYTE, CODEC_ZSTD_1, CODEC_ZSTD_3, CODEC_ZSTD_HIGH,
-    MAX_RAW_BYTES, ZSTD_HIGH_LEVEL, codec_label, meets_savings_floor,
+    CODEC_DELTA_U32_ZSTD_1, CODEC_RAW, CODEC_SHUFFLE16_ZSTD_1, CODEC_SOLID_BYTE, CODEC_ZSTD_1,
+    CODEC_ZSTD_3, CODEC_ZSTD_HIGH, MAX_RAW_BYTES, ZSTD_HIGH_LEVEL, codec_label,
+    meets_savings_floor,
 };
 
 use crate::transform::{delta_u32, shuffle16, undelta_u32, unshuffle16};
 
-use flate_codec::FlateContext;
 use zstd_codec::ZstdContext;
 
 /// 数据面可选的压缩方式。
+///
+/// 压缩码 `4` 曾是分块 raw deflate，已删除并保留为空号；不要重新分配。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Codec {
     Raw,
     Zstd1,
     Zstd3,
     ZstdHigh,
-    ChunkedFlate,
     DeltaU32Zstd1,
     Shuffle16Zstd1,
     SolidByte,
 }
 
 impl Codec {
-    pub const ALL: [Codec; 8] = [
+    pub const ALL: [Codec; 7] = [
         Codec::Raw,
         Codec::Zstd1,
         Codec::Zstd3,
         Codec::ZstdHigh,
-        Codec::ChunkedFlate,
         Codec::DeltaU32Zstd1,
         Codec::Shuffle16Zstd1,
         Codec::SolidByte,
@@ -46,7 +43,6 @@ impl Codec {
             Self::Zstd1 => CODEC_ZSTD_1,
             Self::Zstd3 => CODEC_ZSTD_3,
             Self::ZstdHigh => CODEC_ZSTD_HIGH,
-            Self::ChunkedFlate => CODEC_CHUNKED_FLATE,
             Self::DeltaU32Zstd1 => CODEC_DELTA_U32_ZSTD_1,
             Self::Shuffle16Zstd1 => CODEC_SHUFFLE16_ZSTD_1,
             Self::SolidByte => CODEC_SOLID_BYTE,
@@ -59,7 +55,6 @@ impl Codec {
             CODEC_ZSTD_1 => Some(Self::Zstd1),
             CODEC_ZSTD_3 => Some(Self::Zstd3),
             CODEC_ZSTD_HIGH => Some(Self::ZstdHigh),
-            CODEC_CHUNKED_FLATE => Some(Self::ChunkedFlate),
             CODEC_DELTA_U32_ZSTD_1 => Some(Self::DeltaU32Zstd1),
             CODEC_SHUFFLE16_ZSTD_1 => Some(Self::Shuffle16Zstd1),
             CODEC_SOLID_BYTE => Some(Self::SolidByte),
@@ -87,18 +82,16 @@ impl Encoded {
 
 /// 可复用的编解码上下文。
 ///
-/// 内部持有 zstd 压缩器和 deflate 流状态。单线程使用；并发场景按线程或按连接
+/// 内部持有 zstd 压缩器和解压器。单线程使用；并发场景按线程或按连接
 /// 各持有一个，避免每次请求重新初始化压缩器。
 pub struct CodecContext {
     zstd: ZstdContext,
-    flate: FlateContext,
 }
 
 impl CodecContext {
     pub fn new() -> Result<Self, CompactError> {
         Ok(Self {
             zstd: ZstdContext::new()?,
-            flate: FlateContext::new(),
         })
     }
 
@@ -115,9 +108,6 @@ impl CodecContext {
             Codec::Zstd1 => self.zstd.encode(1, input)?,
             Codec::Zstd3 => self.zstd.encode(3, input)?,
             Codec::ZstdHigh => self.zstd.encode(ZSTD_HIGH_LEVEL, input)?,
-            Codec::ChunkedFlate => {
-                return self.encode_chunked(input, CHUNKED_FLATE_DEFAULT_CHUNK_SIZE);
-            }
             Codec::DeltaU32Zstd1 => {
                 let transformed = delta_u32(input)?;
                 self.zstd.encode(1, &transformed)?
@@ -129,19 +119,6 @@ impl CodecContext {
             Codec::SolidByte => solid::encode(input)?,
         };
         self.finish_encoded(codec, body)
-    }
-
-    /// 按指定的块大小编码 chunked-flate。
-    pub fn encode_chunked(
-        &mut self,
-        input: &[u8],
-        chunk_size: usize,
-    ) -> Result<Encoded, CompactError> {
-        if input.len() > MAX_RAW_BYTES {
-            return Err(CompactError::RawTooLarge { len: input.len() });
-        }
-        let body = chunked::encode(&mut self.flate, input, chunk_size)?;
-        self.finish_encoded(Codec::ChunkedFlate, body)
     }
 
     fn finish_encoded(&self, codec: Codec, body: Vec<u8>) -> Result<Encoded, CompactError> {
@@ -204,7 +181,6 @@ impl CodecContext {
                 Ok(body.to_vec())
             }
             CODEC_ZSTD_1 | CODEC_ZSTD_3 | CODEC_ZSTD_HIGH => self.zstd.decode(body, expected_len),
-            CODEC_CHUNKED_FLATE => chunked::decode(&mut self.flate, body, expected_len),
             CODEC_DELTA_U32_ZSTD_1 => {
                 let decoded = self.zstd.decode(body, expected_len)?;
                 undelta_u32(&decoded)

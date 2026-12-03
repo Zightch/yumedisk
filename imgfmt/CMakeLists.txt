@@ -55,11 +55,13 @@ set(
     src/img/io.c
     src/img/file.c
     src/img/open.c
+    src/img/status.c
     src/raw/raw.c
     src/vdi/compact.c
     src/vdi/open.c
     src/vdi/header.c
     src/vdi/io.c
+    src/vdi/journal.c
     src/vdi/layout.c
     src/vdi/probe.c
     src/vdi/repair.c

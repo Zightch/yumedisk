@@ -157,6 +157,11 @@
     <ClCompile Include="queue\read\read.c" />
     <ClCompile Include="queue\slot\slot.c" />
     <ClCompile Include="queue\write\write.c" />
+    <ClCompile Include="queue\write\request\request.c" />
+    <ClCompile Include="queue\write\batch\posted.c" />
+    <ClCompile Include="queue\write\batch\fill.c" />
+    <ClCompile Include="queue\write\batch\flush.c" />
+    <ClCompile Include="queue\write\ack\settle.c" />
     <ClCompile Include="scsi\commands.c" />
     <ClCompile Include="scsi\helpers.c" />
     <ClCompile Include="scsi\scsi.c" />
@@ -183,6 +188,7 @@
     <ClInclude Include="queue\read\read.h" />
     <ClInclude Include="queue\slot\slot.h" />
     <ClInclude Include="queue\write\write.h" />
+    <ClInclude Include="queue\write\internal.h" />
     <ClInclude Include="scsi\internal.h" />
     <ClInclude Include="scsi\scsi.h" />
     <ClInclude Include="media\media.h" />

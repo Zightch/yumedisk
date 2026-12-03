@@ -232,7 +232,6 @@ typedef struct AK_DISK_STATE {
     UINT64 DiskRuntimeId;
     BOOLEAN ReadWorkersRunning;
     BOOLEAN WriteWorkersRunning;
-    BOOLEAN AckFlusherRunning;
     AK_STATUS LastError;
 } AK_DISK_STATE;
 

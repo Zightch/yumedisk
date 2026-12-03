@@ -316,9 +316,14 @@ impl NetworkRuntime {
     ) {
         let weak_inner = Arc::downgrade(&self.inner);
         let endpoint_key = endpoint.clone();
-        let entry_for_online = Arc::clone(entry);
+        // handler 持有 entry 的弱引用，避免 entry → runtime → handler → entry 的环
+        // 让 idle endpoint 无法释放。
+        let weak_entry = Arc::downgrade(entry);
         runtime.set_connection_online_handler(Some(Arc::new(move |generation| {
-            entry_for_online
+            let Some(entry) = weak_entry.upgrade() else {
+                return;
+            };
+            entry
                 .attempts
                 .lock()
                 .expect("network endpoint attempts poisoned")
@@ -327,14 +332,17 @@ impl NetworkRuntime {
                 NetworkRuntime { inner }
                     .mark_online(&endpoint_key, ConnectionGeneration::new(generation));
             }
-            entry_for_online.changed.notify_all();
+            entry.changed.notify_all();
         })));
 
         let weak_inner = Arc::downgrade(&self.inner);
         let endpoint_key = endpoint.clone();
-        let entry_for_offline = Arc::clone(entry);
+        let weak_entry = Arc::downgrade(entry);
         runtime.set_connection_offline_handler(Some(Arc::new(move |generation| {
-            entry_for_offline
+            let Some(entry) = weak_entry.upgrade() else {
+                return;
+            };
+            entry
                 .attempts
                 .lock()
                 .expect("network endpoint attempts poisoned")
@@ -343,14 +351,17 @@ impl NetworkRuntime {
                 NetworkRuntime { inner }
                     .mark_offline(&endpoint_key, ConnectionGeneration::new(generation));
             }
-            entry_for_offline.changed.notify_all();
+            entry.changed.notify_all();
         })));
 
         let weak_inner = Arc::downgrade(&self.inner);
         let endpoint_key = endpoint.clone();
-        let entry_for_recovering = Arc::clone(entry);
+        let weak_entry = Arc::downgrade(entry);
         runtime.set_connection_recovering_handler(Some(Arc::new(move |generation, attempt| {
-            entry_for_recovering
+            let Some(entry) = weak_entry.upgrade() else {
+                return;
+            };
+            entry
                 .attempts
                 .lock()
                 .expect("network endpoint attempts poisoned")
@@ -362,7 +373,7 @@ impl NetworkRuntime {
                     attempt,
                 );
             }
-            entry_for_recovering.changed.notify_all();
+            entry.changed.notify_all();
         })));
 
         let weak_inner = Arc::downgrade(&self.inner);

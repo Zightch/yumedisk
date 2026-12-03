@@ -49,27 +49,41 @@ pub(super) unsafe extern "C" fn host_read_bytes(
 
     let request_begin = op.offset_bytes;
     let request_end = request_begin.saturating_add(u64::from(op.data_length));
-    let runtime_guard = read_lock_when_media_is_ready(runtime);
-    if request_end < request_begin || request_end > runtime_guard.metadata.disk_size_bytes {
-        unsafe { *out_data_length = 0 };
-        return appkernel::AK_STATUS_INVALID_PARAMETER;
-    }
+    /* 读锁只覆盖“校验范围 + 拷贝媒体句柄”这一小段。`read_locked` 对网络媒体
+    会在重连时进入没有 deadline 的 `wait_for_binding`，锁一旦跨过这次外部
+    I/O，卸载/退出就拿不到 `runtime.write()`，读回调本身也永远不返回。 */
+    let media = {
+        let runtime_guard = read_lock_when_media_is_ready(runtime);
+        if request_end < request_begin || request_end > runtime_guard.metadata.disk_size_bytes {
+            unsafe { *out_data_length = 0 };
+            return appkernel::AK_STATUS_INVALID_PARAMETER;
+        }
+
+        let Some(media) = runtime_guard.media.instance.clone() else {
+            unsafe { *out_data_length = 0 };
+            return appkernel::AK_STATUS_UNSUCCESSFUL;
+        };
+        media
+    };
 
     let buffer =
         unsafe { std::slice::from_raw_parts_mut(out_buffer as *mut u8, op.data_length as usize) };
-    let Some(media) = runtime_guard.media.instance.as_ref() else {
-        unsafe { *out_data_length = 0 };
-        return appkernel::AK_STATUS_UNSUCCESSFUL;
-    };
 
+    /* 锁外读媒体。读期间发生的 commit 可能让这次读看到 commit 前的字节，
+    这是并发读写允许的语义；关键是不让锁跨越外部 I/O。 */
     if media.read_locked(request_begin, buffer).is_err() {
         unsafe { *out_data_length = 0 };
         return appkernel::AK_STATUS_UNSUCCESSFUL;
     }
 
-    runtime_guard
-        .staging
-        .overlay_read_locked(request_begin, buffer);
+    /* 读完成后重新取锁应用 staging overlay：读期间新 stage 的写（以及还没
+    提交的旧写）仍要覆盖媒体字节，顺序与提交线程的 take_record 保持一致。 */
+    {
+        let runtime_guard = read_lock_when_media_is_ready(runtime);
+        runtime_guard
+            .staging
+            .overlay_read_locked(request_begin, buffer);
+    }
     unsafe { *out_data_length = op.data_length };
     appkernel::AK_STATUS_SUCCESS
 }

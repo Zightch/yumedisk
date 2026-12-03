@@ -53,6 +53,9 @@ extern const std::array<DeviceSpec, 2> kDeviceSpecs;
 std::string WideToUtf8(const std::wstring& value);
 std::string WideToUtf8(const wchar_t* value);
 
+// 默认 ANSI 代码页（CP_ACP）的窄字符串转宽字符；空串或转换失败时返回空串。
+std::wstring AnsiToWide(const std::string& value);
+
 void LogInfo(const std::wstring& message);
 void LogError(const std::wstring& message);
 void LogInfoDevice(const wchar_t* device, const std::wstring& message);

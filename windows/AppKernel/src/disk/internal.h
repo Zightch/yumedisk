@@ -11,7 +11,6 @@
 
 #define AK_DISK_WORKER_KIND_READ 1u
 #define AK_DISK_WORKER_KIND_WRITE 2u
-#define AK_DISK_WORKER_KIND_ACK 3u
 #define AK_DISK_WORKER_KIND_EVENT 4u
 
 /* 混合写槽：四分之一的槽保持全尺寸，接大块写；其余只要这么大的数据区，

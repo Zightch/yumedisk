@@ -14,7 +14,6 @@ add_library(
     src/disk/read/worker/worker.c
     src/disk/state/state.c
     src/disk/worker/worker.c
-    src/disk/write/ack/ack.c
     src/disk/write/slot/batch.c
     src/disk/write/slot/finalize.c
     src/disk/write/slot/stage.c

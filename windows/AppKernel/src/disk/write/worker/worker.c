@@ -1,7 +1,6 @@
 #include "disk/write/worker/worker.h"
 
 #include "disk/state/state.h"
-#include "disk/write/ack/ack.h"
 #include "disk/write/slot/slot.h"
 
 /* 每个 worker 一副小槽批 + 一副大槽批：小块写共用一次投递按槽摊薄固定成本，

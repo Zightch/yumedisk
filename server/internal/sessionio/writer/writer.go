@@ -19,10 +19,16 @@ var (
 )
 
 const (
-	normalQueueCapacity    = 64
-	urgentQueueCapacity    = 16
-	heartbeatQueueCapacity = 4
-	urgentBurstLimit       = 8
+	normalQueueCapacity = 64
+	// pausedSessionQueueCapacity bounds how many normal frames one paused
+	// session may hold. A paused session cannot drain until SessionResume is
+	// read, so the pause window deliberately allows more than the shared
+	// normalQueueCapacity; overflowing this cap fails the connection instead
+	// of blocking the connection's data workers on the queue condition.
+	pausedSessionQueueCapacity = 1024
+	urgentQueueCapacity        = 16
+	heartbeatQueueCapacity     = 4
+	urgentBurstLimit           = 8
 )
 
 type writePriority uint8
@@ -233,7 +239,7 @@ func (w *PriorityWriter) enqueueRequest(ctx context.Context, request *writeReque
 			w.mu.Unlock()
 			return ErrConnectionClosed
 		}
-		queueLen, capacity := w.queueState(priority)
+		queueLen, capacity, paused := w.queueState(priority, request.sessionID)
 		if queueLen < capacity {
 			switch priority {
 			case priorityHeartbeat:
@@ -246,6 +252,15 @@ func (w *PriorityWriter) enqueueRequest(ctx context.Context, request *writeReque
 			w.ready.Broadcast()
 			w.mu.Unlock()
 			return nil
+		}
+		if paused {
+			// A paused session's frames cannot leave the queue before
+			// SessionResume is processed, so waiting for room here would park
+			// every data worker on this condition variable while the resume
+			// frame still needs a worker to be read. Fail fast instead: the
+			// caller turns ErrOutputQueueFull into a bounded connection close.
+			w.mu.Unlock()
+			return ErrOutputQueueFull
 		}
 		w.ready.Wait()
 	}
@@ -338,7 +353,7 @@ func (w *PriorityWriter) tryEnqueue(payload []byte, priority writePriority) erro
 	if w.closed {
 		return ErrConnectionClosed
 	}
-	queueLen, capacity := w.queueState(priority)
+	queueLen, capacity, _ := w.queueState(priority, request.sessionID)
 	if queueLen >= capacity {
 		return ErrOutputQueueFull
 	}
@@ -358,15 +373,47 @@ func (w *PriorityWriter) appendRequest(request *writeRequest, priority writePrio
 	}
 }
 
-func (w *PriorityWriter) queueState(priority writePriority) (int, int) {
+// queueState reports the usage and limit that govern whether one more frame of
+// the given priority may be enqueued. Urgent lanes are connection-wide; normal
+// frames are accounted per session because paused sessions have their own
+// budget (see normalQueueStateLocked).
+func (w *PriorityWriter) queueState(priority writePriority, sessionID uint64) (count, capacity int, paused bool) {
 	switch priority {
 	case priorityHeartbeat:
-		return len(w.heartbeat), heartbeatQueueCapacity
+		return len(w.heartbeat), heartbeatQueueCapacity, false
 	case priorityUrgent:
-		return len(w.urgent), urgentQueueCapacity
+		return len(w.urgent), urgentQueueCapacity, false
 	default:
-		return len(w.normal), normalQueueCapacity
+		return w.normalQueueStateLocked(sessionID)
 	}
+}
+
+// normalQueueStateLocked reports the normal output budget that applies to a
+// frame of sessionID.
+//
+// A paused session's frames are counted only against that session, with
+// pausedSessionQueueCapacity as the limit: they cannot drain until
+// SessionResume arrives, so letting them consume the shared 64-slot budget
+// would stall unpaused sessions and, worse, block the data workers whose
+// reads are needed to deliver the resume. Unpaused frames are counted without
+// paused sessions' frames, so the pause window imposes no backpressure on the
+// rest of the connection. Once a paused session reaches its own cap, the
+// caller must fail instead of waiting (see enqueueRequest).
+func (w *PriorityWriter) normalQueueStateLocked(sessionID uint64) (count, capacity int, paused bool) {
+	if w.pausedSessions[sessionID] {
+		for _, request := range w.normal {
+			if request.sessionID == sessionID {
+				count++
+			}
+		}
+		return count, pausedSessionQueueCapacity, true
+	}
+	for _, request := range w.normal {
+		if !w.pausedSessions[request.sessionID] {
+			count++
+		}
+	}
+	return count, normalQueueCapacity, false
 }
 
 func (w *PriorityWriter) run() {
@@ -450,6 +497,7 @@ func (w *PriorityWriter) failPending() {
 	w.heartbeat = nil
 	w.urgent = nil
 	w.normal = nil
+	clear(w.pausedSessions)
 	w.ready.Broadcast()
 	close(w.done)
 	w.mu.Unlock()

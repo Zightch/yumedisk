@@ -25,11 +25,11 @@ mkfs_status ntfs_write_extent_contents(
     size_t data_size) {
     mkfs_status status = zero_extent(volume_file, plan, extent);
 
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
     if ((data == NULL) || (data_size == 0U)) {
-        return MKFS_STATUS_OK;
+        return IMG_STATUS_OK;
     }
     return img_file_write_at(volume_file, ntfs_extent_offset_bytes(plan, extent), data, data_size);
 }

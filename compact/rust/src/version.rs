@@ -2,8 +2,10 @@
 //!
 //! 版本 `0` 是端点原生的 raw/solid 基线，`compact` 不提供它的 Context；
 //! 版本 `1` 是当前按长度试 zstd 的线上基线。
-//! 版本 `2` 是 cache 关闭时的套件，版本 `3` 是 cache 打开时的套件；
-//! 两者各自维护策略，不要求彼此相同。`0` raw / `255` solid 全局固定。
+//! 版本 `2` 是 cache 关闭时的套件，版本 `3` 是 cache 打开时的套件；两版
+//! 解码完全等价，线上 body 格式相同，唯一差异是发送端是否应用 4 KiB raw
+//! 策略。协商号 2、3 必须保留：仍宣告这些版本的旧端点依赖它们，删除协商号
+//! 属于协议升级，必须单独进行。`0` raw / `255` solid 全局固定。
 
 use crate::codec::{Codec, CodecContext, Encoded};
 use crate::error::CompactError;
@@ -68,8 +70,8 @@ impl CompactContext {
         self.version
     }
 
-    /// 按版本策略选择压缩码。版本 1 按长度试 zstd；版本 2 用冻结静态表和
-    /// 特征档，必要时先做 delta-u32 / shuffle16 变换。
+    /// 按版本策略选择压缩码。版本 1 按长度试 zstd；版本 2/3 用冻结静态表
+    /// 和特征档，必要时先做 delta-u32 / shuffle16 变换。
     pub fn encode(&mut self, input: &[u8]) -> Result<Encoded, CompactError> {
         self.encode_with_bandwidth(input, None)
     }
@@ -81,8 +83,8 @@ impl CompactContext {
         gbps: Option<f64>,
     ) -> Result<Encoded, CompactError> {
         match self.version {
-            VERSION_V2 => return self.encode_v2(input, gbps),
-            VERSION_V3 => return self.encode_v3(input, gbps),
+            VERSION_V2 => return self.encode_static_table(input, gbps, true),
+            VERSION_V3 => return self.encode_static_table(input, gbps, false),
             _ => {}
         }
         if input.is_empty() {
@@ -112,10 +114,22 @@ impl CompactContext {
         self.codec.encode_with_fallback(codec, input)
     }
 
-    fn encode_v2(&mut self, input: &[u8], gbps: Option<f64>) -> Result<Encoded, CompactError> {
+    /// 版本 2/3 的共同实现。
+    ///
+    /// `raw_escape` 为 true 时启用 cache 关的 4 KiB raw 策略（版本 2）；
+    /// 为 false 时由缓存吸收延迟，完全按冻结静态表选码（版本 3）。两版解码
+    /// 等价，差异只在发送端，所以协商号 2、3 都必须保留；删除协商号属于
+    /// 协议升级，需单独进行。
+    fn encode_static_table(
+        &mut self,
+        input: &[u8],
+        gbps: Option<f64>,
+        raw_escape: bool,
+    ) -> Result<Encoded, CompactError> {
         // cache 关的延迟保护：高带宽链路上 4 KiB 窗口直接发 raw，把压缩留给
         // 32/64 KiB 块。阈值与静态表 1 Gbps 列的边界（0.3162）对齐。
-        if !input.is_empty()
+        if raw_escape
+            && !input.is_empty()
             && !is_solid_byte(input)
             && gbps.is_some_and(|gbps| gbps >= V2_RAW_GBPS_THRESHOLD)
             && input.len() <= 8192
@@ -125,20 +139,6 @@ impl CompactContext {
                 body: input.to_vec(),
             });
         }
-        self.encode_static_table(input, gbps)
-    }
-
-    /// cache 开的套件。初始复用 v2 的冻结表，但延迟由缓存吸收，不做 4 KiB 的
-    /// raw 逃生；独立入口，后续用 cache 开语料单独调，不动 v2。
-    fn encode_v3(&mut self, input: &[u8], gbps: Option<f64>) -> Result<Encoded, CompactError> {
-        self.encode_static_table(input, gbps)
-    }
-
-    fn encode_static_table(
-        &mut self,
-        input: &[u8],
-        gbps: Option<f64>,
-    ) -> Result<Encoded, CompactError> {
         if input.is_empty() {
             return Ok(Encoded {
                 code: CODEC_RAW,
@@ -468,7 +468,8 @@ mod tests {
     }
 
     #[test]
-    fn version_two_rejects_chunked_flate() {
+    fn version_two_rejects_reserved_code_four() {
+        // 压缩码 4 是已删除实现留下的空号，v2 仍必须拒绝。
         let mut context = CompactContext::for_version(VERSION_V2).expect("context");
         assert!(matches!(
             context.decode(4, &[1, 2, 3], 4096),

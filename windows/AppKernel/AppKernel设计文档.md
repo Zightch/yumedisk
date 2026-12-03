@@ -47,7 +47,7 @@
 业务宿主层不负责：
 
 - `READ_BATCH` / `WRITE_BATCH` 预投。
-- `WRITE_ACK_BATCH` 协议推进。
+- `WRITE_BATCH` piggyback 写 ack 的携带与回送。
 - per-disk 数据面线程管理。
 - `KMDF` 控制会话细节。
 
@@ -59,13 +59,15 @@
 - heartbeat。
 - 短控制命令转发。
 - 为每个盘创建独立 runtime。
-- 为每个盘维护 read workers、write workers、write ACK flush worker 和 event worker。
+- 为每个盘维护 read workers、write workers 和 event worker。
 - 预投 `READ_BATCH` 和 `WRITE_BATCH`。
 - 从 read batch 完成事件取到读请求后调用业务宿主 `read_bytes` 或 `read_source`，
   在下一批 `READ_BATCH` 里回送 ack。
 - 收到 write slot 后按 fragment 选择 `write_target` 直写或 `stage_write` 暂存，
-  在下一批 `WRITE_BATCH` 里回送 ack，或发独立 `WRITE_ACK_BATCH`。
-- 根据 `WRITE_ACK_BATCH` 结果聚合每笔系统写的最终状态。
+  把 ack 放进该 worker 下一批 `WRITE_BATCH` 的请求体回送；写批空闲时发零槽
+  `WRITE_BATCH` 冲刷未满批。
+- 根据 `WRITE_BATCH_RESULT` 的 `AckFailureCount` / `AckFailureStatus` 识别 ack
+  协议失败；每笔系统写的最终状态由 `SCSI` 的最终裁决给出。
 - 维护 session 级 finalize/event 队列，向业务宿主报告写最终裁决和运行结果。
 - 转发驱动盘级事件，并把 `StopPending` 的 attempt 原样交给宿主。
 - 暴露 session/disk 的状态快照和统计快照。
@@ -94,7 +96,7 @@
 状态归属固定如下：
 
 - `KMDF session` 生命周期：只在 `AppKernel session` 内。
-- per-disk worker、slot、ACK flush 运行态：只在 `AppKernel disk runtime` 内。
+- per-disk worker、slot 运行态：只在 `AppKernel disk runtime` 内。
 - 介质、暂存层、叠加读视图和介质锁：只在业务宿主 disk object 内。
 - 设备实例收敛：只在业务宿主控制层内。
 - 系统请求取消最终判定：只在 `YumeDiskSCSI` 内。
@@ -174,7 +176,8 @@
 - `ReadWorkerCount` / `WriteWorkerCount` 只用于分摊该盘 `QueueDepth`。写 worker 一次
   要等自己那一组写槽事件，所以 `ceil(QueueDepth / WriteWorkerCount)` 不能超过
   `MAXIMUM_WAIT_OBJECTS`（`64`）；读 worker 每批只等一个事件，不受这条约束。
-- `AckBatchMaxRanges` 受驱动侧 `YUMEDISK_WRITE_ACK_MAX_RANGES`（`128`）约束。
+- `AckBatchMaxRanges` 只要求非 `0`；`AppKernel` 不用它给写 ack 批定界。写 ack 随
+  `WRITE_BATCH` 的请求体携带，驱动每批最多接受 `YUMEDISK_WRITE_BATCH_MAX_ACKS`（`64`）个 range。
 - `ReadOnly` 是建盘静态属性，由 `SCSI` 统一对系统宣告并拦截写请求。
 - `MediaSection` 是介质页所在 section 的句柄。`0` 表示介质只通过回调访问；非 `0` 时
   由 `KMDF` 解析、微端口映射同一批页，`DiskSizeBytes` 不能超过 section 实际大小。
@@ -187,7 +190,7 @@
 建盘顺序固定为：
 
 1. 创建 disk runtime。
-2. 启动 read/write/ack worker。
+2. 启动 read/write worker。
 3. 先让 read slot availability 就绪。
 4. 再发送 `CREATE_DISK`。
 5. 启动该盘专属 event worker，并常驻预投 event slot。
@@ -249,7 +252,7 @@
 固定规则：
 
 - session 状态包含 session 生命周期、session id、heartbeat/transport 运行位、盘数和最近错误。
-- disk 状态包含 disk 生命周期、target、runtime id、三类 worker 运行位和最近错误。
+- disk 状态包含 disk 生命周期、target、runtime id、两类 worker 运行位和最近错误。
 - session/disk 统计分别累计 heartbeat、命令失败、协议失败、队列增减、slot 和最终写裁决。
 - state 里不放累计 counter，stats 里不放生命周期字段。
 - 业务宿主拿 state 做决策，拿 stats 做观测和调试。
@@ -267,8 +270,8 @@
 1. `AppKernel` 从 `WRITE_BATCH` 收到写槽。
 2. 对该 fragment 调 `write_target`；成功就直接把目标地址放进 ack。
 3. 给不出地址时调 `stage_write`，把整槽交给宿主暂存。
-4. 发送 `WRITE_ACK_BATCH`。
-5. 等待 `SCSI` 最终裁决。
+4. 把 ack 放进该 worker 下一批 `WRITE_BATCH` 的请求体。
+5. 微端口在投递该批写槽前先结算这些 ack，并等待 `SCSI` 最终裁决。
 6. 通过最终事件通知宿主 `commit` 或 `discard`。
 
 固定语义：
@@ -286,7 +289,7 @@
 - 系统侧取消只追到 `SCSI`。
 - `AppKernel` 不向业务宿主上浮“某个系统请求已取消”的额外协议。
 - 业务宿主继续只实现可见读视图、暂存写入、暂存提交和暂存丢弃。
-- `READ_BATCH` 携带的 ack、`WRITE_BATCH` 携带的 ack 和 `WRITE_ACK_BATCH` 可以晚到。
+- `READ_BATCH` 携带的 ack 和 `WRITE_BATCH` 携带的 ack 可以晚到。
 - stale / cancelled / not found 仍由 `SCSI` 在 ACK 到达时最终判定。
 
 因此：
@@ -302,7 +305,6 @@
 
 - per-disk read workers。
 - per-disk write workers。
-- per-disk write ACK flush worker。
 - per-disk event worker，常驻一个 event slot。
 - session 级 heartbeat 线程。
 - session 级 response 队列。

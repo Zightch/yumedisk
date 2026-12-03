@@ -18,6 +18,11 @@ pub struct CacheConfig {
     pub large_write_bypass_bytes: u32,
 }
 
+/// Default number of concurrent flush (send) workers. This is also the upper
+/// bound the heavy-I/O gate allows for `HeavyIoBudgetClass::Right`; both values
+/// must stay in sync, otherwise extra workers only park on the gate.
+pub const DEFAULT_FLUSH_IO_PARALLELISM: usize = 4;
+
 /// Default tuning for a network-disk cache. Both hosts use these values so a
 /// network disk behaves the same regardless of which host mounts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +47,7 @@ impl Default for NetworkCacheDefaults {
             lru_capacity_blocks: 768 * 8,
             block_size_bytes: 4 * 1024,
             dirty_scan_interval: Duration::from_millis(50),
-            flush_io_parallelism: 64,
+            flush_io_parallelism: DEFAULT_FLUSH_IO_PARALLELISM,
             flush_merge_ttl: Duration::from_secs(3),
             flush_pending_limit_bytes: 64 * 1024 * 1024,
             flush_batch_max_bytes: 4 * 1024 * 1024,

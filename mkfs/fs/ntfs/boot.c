@@ -43,17 +43,17 @@ mkfs_status ntfs_write_boot_regions(
     mkfs_status status;
 
     if (options->sector_size > sizeof(sector)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     build_boot_sector(options, volume, plan, sector);
 
     status = img_file_fill_range(volume_file, 0U, plan->boot_extent.data_size, 0U);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
     status = img_file_write_at(volume_file, 0U, sector, options->sector_size);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
@@ -63,7 +63,7 @@ mkfs_status ntfs_write_boot_regions(
         (uint64_t)options->sector_size,
         0U
     );
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 

@@ -101,6 +101,7 @@ func (r *Runtime) runDataScheduler(
 			}
 			if len(queue.pending) == 0 && queue.activeReads == 0 && !queue.activeWrite {
 				delete(queues, task.sessionID)
+				r.releaseSessionClose(task.sessionID)
 			}
 			notifyIdle(task.sessionID)
 		}

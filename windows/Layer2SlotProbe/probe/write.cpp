@@ -143,10 +143,11 @@ bool HandleWriteBatchCompletion(Operation* operation)
     return PostWriteBatch(operation);
 }
 
-// Sends the acks a write worker built but could not post, one standalone
-// write-commit batch per worker. Only the shutdown path uses the standalone
-// command; the steady state carries these acks on the next write batch.
-void FlushWriteCommit(Runtime* runtime)
+// Sends the acks a write worker built but could not post before shutdown.
+// Write acks only travel in the WRITE_BATCH request body, so the flush is a
+// zero-slot WRITE_BATCH that carries them and also completes any partially
+// filled write batch of the target. The result still reports rejected acks.
+void FlushWriteAcks(Runtime* runtime)
 {
     for (const auto& operation : runtime->Operations) {
         if (operation->State != OperationState::WriteBatch ||
@@ -157,29 +158,55 @@ void FlushWriteCommit(Runtime* runtime)
         size_t offset = 0;
         while (offset < operation->WritePending.size()) {
             const size_t chunk = (operation->WritePending.size() - offset >
-                                  YUMEDISK_WRITE_ACK_MAX_RANGES)
-                ? YUMEDISK_WRITE_ACK_MAX_RANGES
+                                  YUMEDISK_WRITE_BATCH_MAX_ACKS)
+                ? YUMEDISK_WRITE_BATCH_MAX_ACKS
                 : operation->WritePending.size() - offset;
             std::vector<unsigned char> message;
             BuildMessage(
                 message,
-                YumeDiskCommandWriteAckBatch,
+                YumeDiskCommandWriteBatch,
                 runtime->SessionId,
                 0,
                 kTargetId,
-                static_cast<ULONG>(YUMEDISK_WRITE_ACK_BATCH_SIZE(chunk)));
-            auto* batch = reinterpret_cast<PYUMEDISK_WRITE_ACK_BATCH>(
+                static_cast<ULONG>(YUMEDISK_WRITE_BATCH_REQUEST_SIZE(chunk)));
+            auto* batch = reinterpret_cast<PYUMEDISK_WRITE_BATCH>(
                 reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);
-            batch->RangeCount = static_cast<UINT32>(chunk);
-            batch->Reserved = 0;
+            batch->KernelVa = 0;
+            batch->Capacity = 0;
+            batch->SlotCount = 0;
+            batch->SlotCapacity = 0;
+            batch->GroupId = 0;
+            batch->AckCount = static_cast<UINT32>(chunk);
             memcpy(
-                batch->Ranges,
+                batch + 1,
                 operation->WritePending.data() + offset,
                 chunk * sizeof(YUMEDISK_WRITE_ACK_RANGE));
 
-            if (!SendManagementCommand(runtime->Control, message) ||
-                reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status < 0) {
-                fwprintf(stderr, L"shutdown write flush failed: %lu\n", GetLastError());
+            std::vector<unsigned char> output(sizeof(YUMEDISK_WRITE_BATCH_RESULT));
+            auto* result = reinterpret_cast<PYUMEDISK_WRITE_BATCH_RESULT>(output.data());
+            result->AckFailureCount = 0;
+            result->AckFailureStatus = 0;
+
+            const bool sent = SendManagementCommand(
+                runtime->Control,
+                message,
+                output.data(),
+                static_cast<DWORD>(output.size()));
+            if (!sent) {
+                runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+                fwprintf(
+                    stderr,
+                    L"shutdown write ack flush send failed: %lu\n",
+                    static_cast<unsigned long>(GetLastError()));
+                break;
+            }
+            if (result->AckFailureCount != 0) {
+                runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+                fwprintf(
+                    stderr,
+                    L"shutdown write ack flush rejected %lu acks status=0x%08lX\n",
+                    static_cast<unsigned long>(result->AckFailureCount),
+                    static_cast<unsigned long>(result->AckFailureStatus));
                 break;
             }
 

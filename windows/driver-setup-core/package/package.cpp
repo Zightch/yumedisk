@@ -86,7 +86,7 @@ bool TryFindSinglePackageFile(
         LogErrorDevice(
             spec.name,
             L"扫描驱动包目录失败：" + packageDir.native() + L" — " +
-                std::wstring(ec.message().begin(), ec.message().end()));
+                AnsiToWide(ec.message()));
         return false;
     }
 
@@ -132,7 +132,7 @@ bool TryFindOptionalRootCertificatePath(
     if (!CollectFilesWithExtension(packageRoot, L".cer", &files, &ec)) {
         LogError(
             L"扫描驱动包根目录失败：" + packageRoot.native() + L" — " +
-            std::wstring(ec.message().begin(), ec.message().end()));
+            AnsiToWide(ec.message()));
         return false;
     }
 

@@ -20,7 +20,7 @@
   - per-disk workers
   - slot 预投
   - `READ_BATCH`
-  - `WRITE_BATCH` / `WRITE_ACK_BATCH`
+  - `WRITE_BATCH`（携带 ack 的唯一写 ACK 入口）
 
 ## 2. 宿主
 

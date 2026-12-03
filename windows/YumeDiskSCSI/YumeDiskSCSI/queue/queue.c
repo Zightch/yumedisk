@@ -68,10 +68,6 @@ DiskHandleCancelSlotIoctl(
         removedBatch = DiskRemoveReadBatchByIdLocked(
             &disk->Queue.PostedReadBatches,
             cancelSlot->SlotId);
-        if (removedBatch != NULL) {
-            disk->Queue.PostedReadSlotCount -=
-                (removedBatch->SlotCount - removedBatch->NextSlot);
-        }
         KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
 
         if (removedBatch == NULL) {
@@ -104,8 +100,6 @@ DiskHandleCancelSlotIoctl(
             deferredWriteBatch = TRUE;
         } else {
             RemoveEntryList(&removedWriteBatch->Link);
-            disk->Queue.PostedWriteSlotCount -=
-                (removedWriteBatch->SlotCount - removedWriteBatch->NextSlot);
             DiskResetWriteSlotShapeLocked(&disk->Queue);
         }
     }

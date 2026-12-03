@@ -55,12 +55,12 @@ static mkfs_status build_upcase_table(uint8_t** table_bytes, uint64_t* table_len
     const size_t capacity = 262144U;
 
     if ((table_bytes == NULL) || (table_length_bytes == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     bytes = (uint8_t*)malloc(capacity);
     if (bytes == NULL) {
-        return MKFS_STATUS_NO_MEMORY;
+        return IMG_STATUS_NO_MEMORY;
     }
 
     while (codepoint <= 0xFFFFU) {
@@ -91,7 +91,7 @@ static mkfs_status build_upcase_table(uint8_t** table_bytes, uint64_t* table_len
 
             if ((byte_offset + 4U) > capacity) {
                 free(bytes);
-                return MKFS_STATUS_NO_MEMORY;
+                return IMG_STATUS_NO_MEMORY;
             }
             mkfs_store_le16(bytes + byte_offset, 0xFFFFU);
             mkfs_store_le16(bytes + byte_offset + 2U, (uint16_t)run);
@@ -100,7 +100,7 @@ static mkfs_status build_upcase_table(uint8_t** table_bytes, uint64_t* table_len
         } else {
             if ((byte_offset + 2U) > capacity) {
                 free(bytes);
-                return MKFS_STATUS_NO_MEMORY;
+                return IMG_STATUS_NO_MEMORY;
             }
             mkfs_store_le16(bytes + byte_offset, (uint16_t)mapped);
             byte_offset += 2U;
@@ -110,7 +110,7 @@ static mkfs_status build_upcase_table(uint8_t** table_bytes, uint64_t* table_len
 
     *table_bytes = bytes;
     *table_length_bytes = (uint64_t)byte_offset;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status choose_exfat_plan(
@@ -125,7 +125,7 @@ static mkfs_status choose_exfat_plan(
     uint8_t shift;
 
     if ((volume->total_sectors > 0xFFFFFFFFULL) || !mkfs_is_power_of_two_u32(options->sector_size)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     total_sectors = (uint32_t)volume->total_sectors;
@@ -210,7 +210,7 @@ static mkfs_status choose_exfat_plan(
 
             if (candidate.cluster_count <= 0x00FFFFFEUL) {
                 *plan = candidate;
-                return MKFS_STATUS_OK;
+                return IMG_STATUS_OK;
             }
             if (!have_fallback) {
                 fallback = candidate;
@@ -222,9 +222,9 @@ static mkfs_status choose_exfat_plan(
 
     if (have_fallback) {
         *plan = fallback;
-        return MKFS_STATUS_OK;
+        return IMG_STATUS_OK;
     }
-    return MKFS_STATUS_LAYOUT_ERROR;
+    return IMG_STATUS_LAYOUT_ERROR;
 }
 
 static void build_boot_sector(
@@ -301,16 +301,16 @@ mkfs_status mkfs_format_exfat(img_file* volume_file, const mkfs_options* options
     mkfs_status status;
 
     if (options->sector_size < 512U) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     status = build_upcase_table(&upcase_table, &upcase_length);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
     status = choose_exfat_plan(options, volume, upcase_length, &plan);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         free(upcase_table);
         return status;
     }
@@ -326,7 +326,7 @@ mkfs_status mkfs_format_exfat(img_file* volume_file, const mkfs_options* options
         free(bitmap);
         free(root_dir);
         free(fat_prefix);
-        return MKFS_STATUS_NO_MEMORY;
+        return IMG_STATUS_NO_MEMORY;
     }
 
     build_boot_sector(options, volume, &plan, boot_region + (0U * options->sector_size));
@@ -368,7 +368,7 @@ mkfs_status mkfs_format_exfat(img_file* volume_file, const mkfs_options* options
     mkfs_store_le64(root_dir + 56U, upcase_length);
 
     status = img_file_write_at(volume_file, 0U, boot_region, 24U * (size_t)options->sector_size);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         goto cleanup;
     }
 
@@ -378,7 +378,7 @@ mkfs_status mkfs_format_exfat(img_file* volume_file, const mkfs_options* options
         (uint64_t)plan.fat_length * (uint64_t)options->sector_size,
         0U
     );
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         goto cleanup;
     }
 
@@ -388,7 +388,7 @@ mkfs_status mkfs_format_exfat(img_file* volume_file, const mkfs_options* options
         fat_prefix,
         (size_t)mkfs_align_up_u64(((uint64_t)plan.root_first_cluster + 1ULL) * 4ULL, (uint64_t)options->sector_size)
     );
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         goto cleanup;
     }
 
@@ -400,25 +400,25 @@ mkfs_status mkfs_format_exfat(img_file* volume_file, const mkfs_options* options
         + ((uint64_t)(plan.root_first_cluster - 2U) * cluster_bytes);
 
     status = img_file_fill_range(volume_file, bitmap_offset, (uint64_t)plan.bitmap_cluster_count * cluster_bytes, 0U);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         goto cleanup;
     }
     status = img_file_write_at(volume_file, bitmap_offset, bitmap, (size_t)mkfs_align_up_u64(plan.bitmap_length_bytes, cluster_bytes));
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         goto cleanup;
     }
 
     status = img_file_fill_range(volume_file, upcase_offset, (uint64_t)plan.upcase_cluster_count * cluster_bytes, 0U);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         goto cleanup;
     }
     status = img_file_write_at(volume_file, upcase_offset, upcase_table, (size_t)upcase_length);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         goto cleanup;
     }
 
     status = img_file_fill_range(volume_file, root_offset, cluster_bytes, 0U);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         goto cleanup;
     }
     status = img_file_write_at(volume_file, root_offset, root_dir, (size_t)cluster_bytes);

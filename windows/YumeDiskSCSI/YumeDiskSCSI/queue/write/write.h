@@ -112,13 +112,6 @@ DiskQueueWriteSrb(
     _In_ ULONG DataLength
 );
 
-NTSTATUS
-DiskHandleWriteAckBatchIoctl(
-    _In_ PVOID DeviceExtension,
-    _Inout_ PYUMEDISK_MESSAGE Message,
-    _Inout_ PLIST_ENTRY DeferredWriteCompletions
-);
-
 VOID
 DiskCompleteDeferredWriteCompletions(
     _In_ PVOID DeviceExtension,

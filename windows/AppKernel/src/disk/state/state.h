@@ -17,9 +17,6 @@ BOOLEAN AkDiskIsStopRequested(
 BOOLEAN AkDiskIsRecoverableSlotStatus(
     AK_STATUS status);
 
-BOOLEAN AkDiskIsRecoverableWriteAckStatus(
-    AK_STATUS status);
-
 BOOLEAN AkDiskIsRecoverableEventSlotStatus(
     AK_STATUS status);
 
@@ -38,14 +35,6 @@ void AkDiskRecordWriteSlotPost(
 
 void AkDiskRecordWriteSlotCompletion(
     AK_DISK* disk);
-
-void AkDiskRecordWriteAckFlush(
-    AK_DISK* disk,
-    UINT32 range_count);
-
-void AkDiskRecordWriteAckRangeFailures(
-    AK_DISK* disk,
-    UINT32 failure_count);
 
 void AkDiskRecordFinalWriteCommitted(
     AK_DISK* disk);

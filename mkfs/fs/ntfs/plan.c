@@ -66,7 +66,7 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_volume_info*
     uint64_t mirror_lcn;
 
     if ((options == NULL) || (volume == NULL) || (plan == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     memset(plan, 0, sizeof(*plan));
@@ -74,7 +74,7 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_volume_info*
     plan->sectors_per_cluster = (options->sector_size < 4096U) ? (4096U / options->sector_size) : 1U;
     plan->cluster_size = plan->sectors_per_cluster * plan->sector_size;
     if (volume->total_sectors <= 1U) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     plan->record_size = (options->sector_size > 1024U) ? options->sector_size : 1024U;
@@ -82,7 +82,7 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_volume_info*
     plan->record_size_code = encode_size_code(plan->record_size, plan->cluster_size);
     plan->index_size_code = encode_size_code(plan->index_size, plan->cluster_size);
     if ((plan->record_size_code == 0) || (plan->index_size_code == 0)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     plan->mft_record_count = (plan->record_size == 1024U) ? 64U : 16U;
@@ -93,7 +93,7 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_volume_info*
     plan->total_sectors = volume->total_sectors - 1ULL;
     plan->total_clusters = plan->total_sectors / (uint64_t)plan->sectors_per_cluster;
     if (plan->total_clusters < 1024ULL) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     plan->boot_extent.lcn = 0U;
@@ -149,10 +149,10 @@ mkfs_status ntfs_build_plan(const mkfs_options* options, const mkfs_volume_info*
         mirror_lcn = current_lcn;
     }
     if ((mirror_lcn + (uint64_t)plan->mftmirr_extent.cluster_count) > plan->total_clusters) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
     plan->mftmirr_extent.lcn = mirror_lcn;
     plan->volume_serial = ((uint64_t)mkfs_make_volume_serial() << 32U) | (uint64_t)mkfs_make_volume_serial();
     plan->timestamp_filetime = make_filetime_now();
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }

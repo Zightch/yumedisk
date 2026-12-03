@@ -40,7 +40,7 @@ static mkfs_status choose_fat_plan(
     size_t spc_index;
 
     if ((volume->total_sectors > 0xFFFFFFFFULL) || (volume->start_lba > 0xFFFFFFFFULL)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     for (spc_index = 0U; spc_index < MKFS_ARRAY_COUNT(candidate_sectors_per_cluster); ++spc_index) {
@@ -107,7 +107,7 @@ static mkfs_status choose_fat_plan(
                     plan->cluster_count = cluster_count;
                     plan->hidden_sectors = hidden_sectors;
                     plan->data_first_sector = data_first_sector;
-                    return MKFS_STATUS_OK;
+                    return IMG_STATUS_OK;
                 }
             } else {
                 if (cluster_count >= 65525U) {
@@ -123,13 +123,13 @@ static mkfs_status choose_fat_plan(
                     plan->cluster_count = cluster_count;
                     plan->hidden_sectors = hidden_sectors;
                     plan->data_first_sector = data_first_sector;
-                    return MKFS_STATUS_OK;
+                    return IMG_STATUS_OK;
                 }
             }
         }
     }
 
-    return MKFS_STATUS_LAYOUT_ERROR;
+    return IMG_STATUS_LAYOUT_ERROR;
 }
 
 static void build_common_boot_sector(
@@ -174,11 +174,11 @@ static mkfs_status format_fat16(img_file* volume_file, const mkfs_options* optio
     mkfs_status status;
 
     if (options->sector_size > sizeof(sector)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     status = choose_fat_plan(options, volume, 16, &plan);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
@@ -195,23 +195,23 @@ static mkfs_status format_fat16(img_file* volume_file, const mkfs_options* optio
     mkfs_store_le16(fat_head + 2U, 0xFFFFU);
 
     status = img_file_fill_range(volume_file, 0U, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size, 0U);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
     status = write_sector(volume_file, options, 0U, sector);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
     fat0_lba = plan.reserved_sectors;
     fat1_lba = fat0_lba + plan.fat_sectors;
     status = write_sector(volume_file, options, fat0_lba, fat_head);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
     status = write_sector(volume_file, options, fat1_lba, fat_head);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
@@ -242,11 +242,11 @@ static mkfs_status format_fat32(img_file* volume_file, const mkfs_options* optio
     mkfs_status status;
 
     if (options->sector_size > sizeof(boot_sector)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     status = choose_fat_plan(options, volume, 32, &plan);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
@@ -272,35 +272,35 @@ static mkfs_status format_fat32(img_file* volume_file, const mkfs_options* optio
     mkfs_store_le32(fat_head + 8U, 0x0FFFFFFFUL);
 
     status = img_file_fill_range(volume_file, 0U, (uint64_t)plan.data_first_sector * (uint64_t)options->sector_size, 0U);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
     status = write_sector(volume_file, options, 0U, boot_sector);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
     status = write_sector(volume_file, options, 1U, info_sector);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
     status = write_sector(volume_file, options, 6U, boot_sector);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
     status = write_sector(volume_file, options, 7U, info_sector);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
     fat0_lba = plan.reserved_sectors;
     fat1_lba = fat0_lba + plan.fat_sectors;
     status = write_sector(volume_file, options, fat0_lba, fat_head);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
     status = write_sector(volume_file, options, fat1_lba, fat_head);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 

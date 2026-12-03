@@ -33,16 +33,13 @@ DiskResetQueueTargetStateLocked(
     KeAcquireSpinLock(&Disk->Queue.ReadQueueLock, &oldIrql);
     InitializeListHead(&Disk->Queue.PostedReadBatches);
     InitializeListHead(&Disk->Queue.PendingReads);
-    Disk->Queue.PostedReadSlotCount = 0;
     Disk->Queue.PendingReadCount = 0;
-    Disk->Queue.PendingReadIssuedCount = 0;
     Disk->Queue.LastReadGroup = 0;
     KeReleaseSpinLock(&Disk->Queue.ReadQueueLock, oldIrql);
 
     KeAcquireSpinLock(&Disk->Queue.WriteQueueLock, &oldIrql);
     InitializeListHead(&Disk->Queue.PostedWriteBatches);
     InitializeListHead(&Disk->Queue.PendingWrites);
-    Disk->Queue.PostedWriteSlotCount = 0;
     Disk->Queue.PendingWriteCount = 0;
     Disk->Queue.WriteSlotPayloadBytes = 0;
     /* reset 的暂停计数必须随实例一起归零：否则一次中断的 abort 会让新实例

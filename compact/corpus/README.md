@@ -13,7 +13,7 @@
 
 FAT32 / exFAT 是 4 KiB 簇，窗口 4096 / 32768 / 61440 字节。
 
-NTFS 语料从 `vm_win11` 的 `C:\corpus\win11-src` 抽取（`corpus-extract -limit 4`），
+NTFS 语料从 `vm_win11` 的 `C:\corpus\win11-src` 抽取（`cmd/corpus/extract -limit 4`），
 覆盖 NTFS `$MFT`、`$LogFile`、`$Bitmap`、目录索引，以及 DLL/EXE/SYS、字体、JPEG、
 PCM/WAV、CAB、文本和大型文件。抽取走管理员通道读原始卷，只读。
 
@@ -34,15 +34,26 @@ zstd_high_ns feature`。`*_ns` 是每窗口每码的单次编码耗时，按批�
 `feature` 是 `table` / `audio` / `repeat` / `dense` 特征档。
 
 `payload_class` 和 `feature` 已用当前的 `Classify` / `FeatureClassOf` 重新生成
-（`corpus-reclass`），编码长度和计时列不变。如果分类或特征规则再次变化，优先用
-`corpus-reclass` 重算这两列，而不是重跑整份测量。
+（`cmd/corpus/reclass`），编码长度和计时列不变。如果分类或特征规则再次变化，优先用
+`cmd/corpus/reclass` 重算这两列，而不是重跑整份测量。
 
 0 计时：Go FAT32 1/877、Go exFAT 1/858、Go NTFS 3/1829，都是 `zstd1_ns`；
 Rust 三份都是 0。带 0 的行由 `policy-replay` 的 `isComplete` 排除，不进 `T`。
 
 ## 重跑
 
-在 `vm_win11` 上：
+工具源码在 `compact/go/cmd/corpus/{extract,measure,reclass,transform}`。在
+`compact/go` 下可以直接运行，也可以先构建成 exe：
+
+```powershell
+cd compact\go
+go run ./cmd/corpus/measure -dir C:\corpus\slices\fat32 -out C:\corpus\slices\go-fat32.tsv
+go run ./cmd/corpus/extract -volume C -fs ntfs -root C:\corpus\win11-src -out C:\corpus\slices\win11 -limit 4
+go run ./cmd/corpus/reclass -dir C:\corpus\slices\fat32 -tsv C:\corpus\slices\go-fat32.tsv
+go run ./cmd/corpus/transform -dir C:\corpus\slices\fat32 -out C:\corpus\slices\transform.tsv
+```
+
+在 `vm_win11` 上重跑测量：
 
 ```powershell
 C:\corpus\corpus-measure-go.exe -dir C:\corpus\slices\fat32 -out C:\corpus\slices\go-fat32.tsv

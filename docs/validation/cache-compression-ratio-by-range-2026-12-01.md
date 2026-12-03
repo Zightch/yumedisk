@@ -9,7 +9,10 @@
 - `wire/logical`：frame 字节（含 4 字节长度头和协议头）/ 请求逻辑字节；
 - comp-on / comp-off 两组。
 
-数据来自 2026-12-01 矩阵的 L0/L3 轮次和图片预览复测，每格为 3 轮合计。
+数据来自 2026-12-01 矩阵的 L0/L3a 轮次和图片预览复测，每格为 3 轮合计。本文 `L3a`
+是 2026-11-30 定义的“双向 1 Mbps（两个 flow 共享 2 Mbps）”口径，与 2026-12-01 之后
+的 `L3b` / `L3` 不同；规范链路表见
+[`docs/development/performance-metrics.md`](../development/performance-metrics.md#7-规范链路表)。
 
 ## 2. 方法
 

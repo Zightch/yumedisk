@@ -138,7 +138,6 @@ pub(super) fn make_empty_disk_state() -> appkernel::AkDiskState {
         disk_runtime_id: 0,
         read_workers_running: 0,
         write_workers_running: 0,
-        ack_flusher_running: 0,
         last_error: 0,
     }
 }

@@ -11,6 +11,7 @@ var (
 	ErrSessionPaused          = errors.New("session is paused")
 	ErrSessionActive          = errors.New("session is active")
 	ErrCompactVersionMismatch = errors.New("compact version mismatch")
+	ErrBadBody                = errors.New("session body malformed")
 	ErrIOLimit                = errors.New("io limit exceeded")
 	ErrOutOfRange             = errors.New("io out of range")
 	ErrReadOnly               = errors.New("session is read only")

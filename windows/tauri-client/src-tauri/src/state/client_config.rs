@@ -10,6 +10,15 @@ use serde_json::Value;
 
 pub const CONFIG_VERSION: u32 = 5;
 const CONFIG_FILE_NAME: &str = "client.json";
+pub const THEME_MODES: [&str; 2] = ["dark", "light"];
+pub const THEME_COLORS: [&str; 6] = [
+    "higanRed",
+    "coralOrange",
+    "sunsetGold",
+    "mintGreen",
+    "moonlightBlue",
+    "twilightPurple",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,10 +80,36 @@ pub struct PersistedAppSessionConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PersistedTheme {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub color: String,
+}
+
+impl PersistedTheme {
+    pub fn is_supported(&self) -> bool {
+        THEME_MODES.iter().any(|mode| *mode == self.mode)
+            && THEME_COLORS.iter().any(|color| *color == self.color)
+    }
+
+    pub fn validated(self) -> Option<Self> {
+        if self.is_supported() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PersistedClientConfig {
     pub version: u32,
     pub session_config: PersistedAppSessionConfig,
     pub disks: Vec<PersistedDiskRecord>,
+    #[serde(default)]
+    pub theme: Option<PersistedTheme>,
 }
 
 impl Default for PersistedClientConfig {
@@ -89,6 +124,7 @@ impl Default for PersistedClientConfig {
                     .initial_session_notice_queue_capacity,
             },
             disks: Vec::new(),
+            theme: None,
         }
     }
 }

@@ -6,7 +6,7 @@
 
 mkfs_status ntfs_build_root_index_root(uint8_t* data, size_t data_capacity, size_t* data_size) {
     if ((data == NULL) || (data_size == NULL) || (data_capacity < 56U)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     memset(data, 0, data_capacity);
@@ -24,7 +24,7 @@ mkfs_status ntfs_build_root_index_root(uint8_t* data, size_t data_capacity, size
     mkfs_store_le16(data + 46U, 0U);
     mkfs_store_le64(data + 48U, 0U);
     *data_size = 56U;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status append_leaf_index_entry(
@@ -37,12 +37,12 @@ static mkfs_status append_leaf_index_entry(
     size_t entry_length;
 
     if ((buffer == NULL) || (entry_offset == NULL) || (key == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     entry_length = mkfs_align_up_u64(16U + key_size, 8U);
     if ((*entry_offset + entry_length) > buffer_capacity) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     mkfs_store_le64(buffer + *entry_offset + 0U, file_reference);
@@ -52,7 +52,7 @@ static mkfs_status append_leaf_index_entry(
     mkfs_store_le16(buffer + *entry_offset + 14U, 0U);
     memcpy(buffer + *entry_offset + 16U, key, key_size);
     *entry_offset += entry_length;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status append_view_index_entry(
@@ -69,14 +69,14 @@ static mkfs_status append_view_index_entry(
     size_t entry_length;
 
     if ((buffer == NULL) || (entry_offset == NULL) || (key == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     entry_start = *entry_offset;
     data_offset = 16U + key_size;
     entry_length = mkfs_align_up_u64(data_offset + data_size, 8U);
     if ((entry_start + entry_length) > buffer_capacity) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     memset(buffer + entry_start, 0, entry_length);
@@ -94,7 +94,7 @@ static mkfs_status append_view_index_entry(
     if (entry_start_out != NULL) {
         *entry_start_out = entry_start;
     }
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status begin_resident_index_root(
@@ -105,7 +105,7 @@ static mkfs_status begin_resident_index_root(
     size_t data_capacity,
     size_t* entry_offset) {
     if ((plan == NULL) || (data == NULL) || (entry_offset == NULL) || (data_capacity < 48U)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     memset(data, 0, data_capacity);
@@ -115,7 +115,7 @@ static mkfs_status begin_resident_index_root(
     data[12] = (uint8_t)(plan->index_size / plan->cluster_size);
     mkfs_store_le32(data + 16U, 16U);
     *entry_offset = 32U;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static mkfs_status finish_resident_index_root(
@@ -126,11 +126,11 @@ static mkfs_status finish_resident_index_root(
     size_t entry_start;
 
     if ((data == NULL) || (entry_offset == NULL) || (data_size == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     entry_start = *entry_offset;
     if ((entry_start + 16U) > data_capacity) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     memset(data + entry_start, 0, 16U);
@@ -144,7 +144,7 @@ static mkfs_status finish_resident_index_root(
     mkfs_store_le32(data + 24U, (uint32_t)(*entry_offset - 16U));
     mkfs_store_le32(data + 28U, 0U);
     *data_size = *entry_offset;
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 static void build_builtin_admin_sid(uint8_t* sid) {
@@ -163,7 +163,7 @@ mkfs_status ntfs_build_extend_index_root(const ntfs_plan* plan, uint8_t* data, s
     mkfs_status status;
 
     status = begin_resident_index_root(plan, NTFS_ATTR_FILE_NAME, NTFS_COLLATION_FILE_NAME, data, data_capacity, &entry_offset);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
@@ -183,7 +183,7 @@ mkfs_status ntfs_build_extend_index_root(const ntfs_plan* plan, uint8_t* data, s
             sizeof(key),
             &key_size
         );
-        if (status != MKFS_STATUS_OK) {
+        if (status != IMG_STATUS_OK) {
             return status;
         }
         status = append_leaf_index_entry(
@@ -194,7 +194,7 @@ mkfs_status ntfs_build_extend_index_root(const ntfs_plan* plan, uint8_t* data, s
             key,
             key_size
         );
-        if (status != MKFS_STATUS_OK) {
+        if (status != IMG_STATUS_OK) {
             return status;
         }
     }
@@ -210,7 +210,7 @@ mkfs_status ntfs_build_quota_q_index_root(const ntfs_plan* plan, uint8_t* data, 
     mkfs_status status;
 
     status = begin_resident_index_root(plan, 0U, NTFS_COLLATION_ULONG, data, data_capacity, &entry_offset);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
@@ -224,7 +224,7 @@ mkfs_status ntfs_build_quota_q_index_root(const ntfs_plan* plan, uint8_t* data, 
     mkfs_store_le64(quota_defaults + 40U, 0U);
     mkfs_store_le32(key, 0x01U);
     status = append_view_index_entry(data, data_capacity, &entry_offset, key, sizeof(key), quota_defaults, sizeof(quota_defaults), NULL);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
@@ -239,7 +239,7 @@ mkfs_status ntfs_build_quota_q_index_root(const ntfs_plan* plan, uint8_t* data, 
     build_builtin_admin_sid(quota_admins + 48U);
     mkfs_store_le32(key, 0x100U);
     status = append_view_index_entry(data, data_capacity, &entry_offset, key, sizeof(key), quota_admins, sizeof(quota_admins), NULL);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
@@ -254,14 +254,14 @@ mkfs_status ntfs_build_quota_o_index_root(const ntfs_plan* plan, uint8_t* data, 
     mkfs_status status;
 
     status = begin_resident_index_root(plan, 0U, NTFS_COLLATION_SID, data, data_capacity, &entry_offset);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
 
     build_builtin_admin_sid(sid);
     mkfs_store_le32(owner_id, 0x100U);
     status = append_view_index_entry(data, data_capacity, &entry_offset, sid, sizeof(sid), owner_id, sizeof(owner_id), &entry_start);
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
     mkfs_store_le32(data + entry_start + 36U, 32U);
@@ -275,7 +275,7 @@ static mkfs_status build_root_index_buffer(const ntfs_plan* plan, uint8_t* buffe
     uint8_t key[128];
 
     if ((plan == NULL) || (buffer == NULL) || (buffer_capacity < 4096U)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     memset(buffer, 0, buffer_capacity);
@@ -336,7 +336,7 @@ static mkfs_status build_root_index_buffer(const ntfs_plan* plan, uint8_t* buffe
             sizeof(key),
             &key_size
         );
-        if (status != MKFS_STATUS_OK) {
+        if (status != IMG_STATUS_OK) {
             return status;
         }
         status = append_leaf_index_entry(
@@ -347,13 +347,13 @@ static mkfs_status build_root_index_buffer(const ntfs_plan* plan, uint8_t* buffe
             key,
             key_size
         );
-        if (status != MKFS_STATUS_OK) {
+        if (status != IMG_STATUS_OK) {
             return status;
         }
     }
 
     if ((entry_offset + 16U) > buffer_capacity) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
     mkfs_store_le64(buffer + entry_offset + 0U, 0U);
     mkfs_store_le16(buffer + entry_offset + 8U, 16U);
@@ -366,7 +366,7 @@ static mkfs_status build_root_index_buffer(const ntfs_plan* plan, uint8_t* buffe
     mkfs_store_le32(buffer + 32U, 4096U - 24U);
     mkfs_store_le32(buffer + 36U, 0U);
     ntfs_apply_fixup(buffer, 4096U, plan->sector_size, 40U, 0xB100U);
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 mkfs_status ntfs_write_root_index(
@@ -376,11 +376,11 @@ mkfs_status ntfs_write_root_index(
     mkfs_status status;
 
     if (plan->index_size > sizeof(buffer)) {
-        return MKFS_STATUS_LAYOUT_ERROR;
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     status = build_root_index_buffer(plan, buffer, sizeof(buffer));
-    if (status != MKFS_STATUS_OK) {
+    if (status != IMG_STATUS_OK) {
         return status;
     }
     return ntfs_write_extent_contents(volume_file, plan, &plan->root_index_extent, buffer, plan->index_size);

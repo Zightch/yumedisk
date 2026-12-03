@@ -353,6 +353,8 @@ impl Collector {
     fn start_snapshot(&mut self, notice: IncidentActivationNotice) -> Result<(), String> {
         if let Some(previous) = self.pending_post_snapshot.take() {
             self.flush_events()?;
+            // Snapshot submission is asynchronous: the store queues a bounded job and copies on
+            // its own thread, so the collector never blocks on the retained-window file set.
             self.store
                 .snapshot_window(previous.incident_id, "final")
                 .map_err(|error| format!("previous incident final snapshot failed: {error}"))?;

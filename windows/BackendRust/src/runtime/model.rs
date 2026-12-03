@@ -23,7 +23,10 @@ pub(super) struct DiskLifecycleState {
 }
 
 pub(super) struct DiskMediaState {
-    pub(super) instance: Option<Box<dyn Media>>,
+    /// Shared so a read can clone the handle under the runtime lock and call
+    /// into the media after the lock is released (network reads may block in
+    /// `read_locked` while reconnecting).
+    pub(super) instance: Option<Arc<dyn Media>>,
 }
 
 pub(super) struct DiskRuntime {

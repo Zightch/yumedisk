@@ -9,8 +9,8 @@ const (
 	CodecZstd3 byte = 2
 	// CodecZstdHigh 是 zstd level 10。
 	CodecZstdHigh byte = 3
-	// CodecChunkedFlate 是分块 raw deflate。
-	CodecChunkedFlate byte = 4
+	// 压缩码 4 曾是分块 raw deflate，已删除。
+	// 4 保留为空号，不得重新分配给其他压缩方式。
 	// CodecDeltaU32Zstd1 是 u32 差分后再 zstd-1，只在版本 2/3 使用。
 	CodecDeltaU32Zstd1 byte = 5
 	// CodecShuffle16Zstd1 是 16 位字节平面重排后再 zstd-1，只在版本 2/3 使用。
@@ -20,16 +20,10 @@ const (
 )
 
 const (
-	MaxRawBytes            = 64 * 1024
-	MinSavingsBytes        = 64
-	MinSavingsPercent      = 5
-	ChunkedFlateVersion    = 1
-	ChunkedFlate4K         = 4 * 1024
-	ChunkedFlate8K         = 8 * 1024
-	ChunkedFlateHeaderSize = 5
-	ChunkedChunkHeaderSize = 3
-	ChunkFlagStored        = 0x01
-	ZstdHighLevel          = 10
+	MaxRawBytes       = 64 * 1024
+	MinSavingsBytes   = 64
+	MinSavingsPercent = 5
+	ZstdHighLevel     = 10
 )
 
 // MinimumSavings 复现现有协议的最小收益规则：max(64 B, 原始长度的 5%)。
@@ -51,11 +45,6 @@ func divCeil(value, divisor int) int {
 	return (value + divisor - 1) / divisor
 }
 
-// ValidChunkSize 判断块大小是否受支持。
-func ValidChunkSize(size int) bool {
-	return size == ChunkedFlate4K || size == ChunkedFlate8K
-}
-
 // CodecLabel 返回压缩码的稳定名称。
 func CodecLabel(code byte) string {
 	switch code {
@@ -67,8 +56,6 @@ func CodecLabel(code byte) string {
 		return "zstd-3"
 	case CodecZstdHigh:
 		return "zstd-high"
-	case CodecChunkedFlate:
-		return "chunked-flate"
 	case CodecDeltaU32Zstd1:
 		return "delta-u32+zstd-1"
 	case CodecShuffle16Zstd1:

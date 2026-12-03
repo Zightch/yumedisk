@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::hello_client::expect_client_hello;
+use crate::matrix_runtime::ConnectionGeneration;
 use crate::matrix_runtime::EndpointPhase;
 use std::net::TcpListener;
-use std::sync::Condvar;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -36,6 +36,8 @@ fn concurrent_acquire_uses_one_endpoint_connection() {
         .expect("first acquire should join")
         .expect("first acquire should succeed");
     assert!(Arc::ptr_eq(&first.connection, &second.connection));
+    assert_eq!(first.generation, ConnectionGeneration::new(1));
+    assert_eq!(second.generation, ConnectionGeneration::new(1));
     assert_eq!(accepted.load(Ordering::Acquire), 1);
     runtime.close_all();
     server.join().expect("server should join");
@@ -155,19 +157,6 @@ fn different_endpoints_connect_without_blocking_each_other() {
     runtime.close_all();
     first_server.join().expect("server should join");
     second_server.join().expect("server should join");
-}
-
-#[test]
-fn endpoint_generation_allocator_is_monotonic() {
-    let entry = Arc::new(EndpointEntry {
-        state: Mutex::new(EndpointState::Empty),
-        changed: Condvar::new(),
-        next_generation: Mutex::new(0),
-        attempts: Mutex::new(EndpointAttemptTracker::default()),
-        active_acquires: AtomicUsize::new(0),
-    });
-    assert_eq!(allocate_generation(&entry).get(), 1);
-    assert_eq!(allocate_generation(&entry).get(), 2);
 }
 
 #[test]

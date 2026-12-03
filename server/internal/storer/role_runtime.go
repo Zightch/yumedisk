@@ -13,7 +13,7 @@ import (
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/proto"
-	storegatewaylink "yumedisk/server/internal/storer/gateway/link"
+	"yumedisk/server/internal/storer/gateway/link"
 )
 
 type Runtime interface {
@@ -41,9 +41,9 @@ func NewStorerRuntime(cfg config.StorerConfig, core *Core, tlsRuntime *bootstrap
 	if !ok {
 		return nil, fmt.Errorf("storer runtime requires rw export")
 	}
-	dataPlaneConfig := storegatewaylinkProtoConfig(cfg)
+	dataPlaneConfig := linkProtoConfig(cfg)
 
-	rwLinkRuntime, err := storegatewaylink.NewLinkRuntime(
+	rwLinkRuntime, err := link.NewLinkRuntime(
 		cfg.Storer.GatewayAddr,
 		rwExport.GatewayRegisterInfo(cfg.Storer.GatewayToken),
 		rwExport.SessionService(),
@@ -61,7 +61,7 @@ func NewStorerRuntime(cfg config.StorerConfig, core *Core, tlsRuntime *bootstrap
 	}
 
 	if roExport, ok := core.Export(ExportIDRO); ok {
-		roLinkRuntime, err := storegatewaylink.NewLinkRuntime(
+		roLinkRuntime, err := link.NewLinkRuntime(
 			cfg.Storer.GatewayAddr,
 			roExport.GatewayRegisterInfo(cfg.Storer.GatewayToken),
 			roExport.SessionService(),
@@ -232,7 +232,7 @@ func resolveStorerTLSPaths(cfg config.StorerConfig, paths []string) []string {
 	return resolved
 }
 
-func storegatewaylinkProtoConfig(cfg config.StorerConfig) proto.DataPlaneConfig {
+func linkProtoConfig(cfg config.StorerConfig) proto.DataPlaneConfig {
 	return proto.DataPlaneConfig{
 		CompressionEnabled: cfg.Network.CompressionEnabled(),
 	}
@@ -240,13 +240,13 @@ func storegatewaylinkProtoConfig(cfg config.StorerConfig) proto.DataPlaneConfig 
 
 type storerLinkWorker struct {
 	label           string
-	linkRuntime     *storegatewaylink.LinkRuntime
+	linkRuntime     *link.LinkRuntime
 	retryInterval   time.Duration
 	logf            func(format string, args ...any)
 	reconnectingLog bool
 }
 
-func newStorerLinkWorker(label string, linkRuntime *storegatewaylink.LinkRuntime) *storerLinkWorker {
+func newStorerLinkWorker(label string, linkRuntime *link.LinkRuntime) *storerLinkWorker {
 	return &storerLinkWorker{
 		label:         label,
 		linkRuntime:   linkRuntime,
@@ -272,7 +272,7 @@ func (w *storerLinkWorker) Run(ctx context.Context, nextConn *atomic.Uint64) err
 				w.reconnectingLog = false
 			}
 		})
-		if err != nil && storegatewaylink.IsBootstrapFatal(err) {
+		if err != nil && link.IsBootstrapFatal(err) {
 			return fmt.Errorf("%w: %s bootstrap failed: %v", ErrStorerBootstrapFatal, w.label, err)
 		}
 		if ctx.Err() != nil {

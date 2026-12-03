@@ -61,8 +61,6 @@ DiskCompleteTargetPendingInternal(
         InitializeListHead(&disk->Queue.PostedReadBatches);
     }
     disk->Queue.PendingReadCount = 0;
-    disk->Queue.PendingReadIssuedCount = 0;
-    disk->Queue.PostedReadSlotCount = 0;
     KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
 
     KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
@@ -93,7 +91,6 @@ DiskCompleteTargetPendingInternal(
         InitializeListHead(&disk->Queue.PostedWriteBatches);
     }
     disk->Queue.PendingWriteCount = 0;
-    disk->Queue.PostedWriteSlotCount = 0;
     disk->Queue.WriteSlotPayloadBytes = 0;
     KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
 

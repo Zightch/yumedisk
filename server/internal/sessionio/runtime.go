@@ -199,6 +199,9 @@ func (r *Runtime) stop(err error) {
 	r.stopOnce.Do(func() {
 		close(r.done)
 		r.cancel()
+		r.barrierMu.Lock()
+		clear(r.closeBarriers)
+		r.barrierMu.Unlock()
 		r.mu.Lock()
 		conn := r.conn
 		r.conn = nil

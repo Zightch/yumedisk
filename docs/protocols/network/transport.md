@@ -125,6 +125,8 @@ frame = u32be payload_size_m1 + payload[payload_size_m1 + 1]
 - payload 实际长度范围为 `1..66560`
 - 不存在空 payload
 
+`FrameDecoder::push` 的半帧、粘帧和非法长度等测试边界见 [rust-cli 网络实现 - 帧解码测试范围](../../projects/rust-cli/network.md#帧解码测试范围)。
+
 ## Transport 职责
 
 transport 只负责：

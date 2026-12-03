@@ -20,8 +20,10 @@ allocates a fixed 1 GiB regular committed user-mode buffer and pre-faults its
   `YUMEDISK_WRITE_ACK_FLAG_DIRECT`: `SourceVa` is the fragment inside the batch
   output buffer, `MediaVa` is `backing + OffsetBytes`, `DataLength` is the slot
   length. The acks ride the next `WRITE_BATCH`.
-- The standalone `WRITE_ACK_BATCH` command is used only on shutdown, for acks a
-  worker built after its last post.
+- A shutdown flush is a zero-slot `WRITE_BATCH` (`SlotCount = 0`) that carries
+  the acks a worker built after its last post and completes the driver's
+  partially filled write batches. Its `AckFailureCount` / `AckFailureStatus`
+  are checked like a normal batch.
 - One `PostEventSlot` request carries a `YUMEDISK_DISK_EVENT` output buffer.
   `StopPending` carries the driver's stop attempt in `Flags`. The probe prints
   the attempt and answers with `YumeDiskCommandAdoptStagingAck` and
@@ -82,10 +84,11 @@ the driver log: the first attempt expires after 3 seconds, the late ack returns
 `STATUS_INVALID_PARAMETER`, and the retried eject uses a new attempt and
 succeeds.
 
-On exit the probe cancels outstanding I/O, sends the remaining write acks with
-`WRITE_ACK_BATCH`, removes target 0 through `RemoveDisk`, and closes the
-session. Read acks that were never posted are dropped with the disk; the
-driver fails those SRBs during removal.
+On exit the probe cancels outstanding I/O, sends each worker's remaining write
+acks in a zero-slot `WRITE_BATCH` and checks the returned `AckFailureCount`,
+removes target 0 through `RemoveDisk`, and closes the session. Read acks that
+were never posted are dropped with the disk; the driver fails those SRBs during
+removal.
 
 The KMDF control device allows only one session. Any existing AppKernel client
 must close normally before this probe starts.

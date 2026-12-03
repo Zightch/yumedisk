@@ -20,12 +20,43 @@ DiskGetIoctlMessage(
     return (PYUMEDISK_MESSAGE)(DiskGetIoctlControl(Srb) + 1);
 }
 
+/* 已投递批里还没被占用的槽数。改为从链表实时求和，删掉手抄计数器：
+   批入链/离链就是计数本身，任何路径都不可能漏减或重复减。
+   调用者必须持有 Disk->Queue.WriteQueueLock（遍历 PostedWriteBatches，
+   且与 DiskResetWriteSlotShapeLocked 的全部现有调用点一致）。 */
+static
+ULONG
+DiskCountPostedWriteSlotsLocked(
+    _In_ PYUME_DISK_QUEUE_STATE Queue
+)
+{
+    PLIST_ENTRY entry;
+    ULONG count;
+
+    count = 0;
+    for (entry = Queue->PostedWriteBatches.Flink;
+         entry != &Queue->PostedWriteBatches;
+         entry = entry->Flink) {
+        PYUME_WRITE_BATCH batch;
+
+        batch = CONTAINING_RECORD(entry, YUME_WRITE_BATCH, Link);
+        if (batch->SlotCount > batch->NextSlot) {
+            count += batch->SlotCount - batch->NextSlot;
+        }
+    }
+
+    return count;
+}
+
+/* 调用者必须持有 Disk->Queue.WriteQueueLock：本函数遍历 PostedWriteBatches
+   并读取 PendingWriteCount。 */
 VOID
 DiskResetWriteSlotShapeLocked(
     _Inout_ PYUME_DISK_QUEUE_STATE Queue
 )
 {
-    if (Queue->PostedWriteSlotCount == 0 && Queue->PendingWriteCount == 0) {
+    if (Queue->PendingWriteCount == 0 &&
+        DiskCountPostedWriteSlotsLocked(Queue) == 0) {
         Queue->WriteSlotPayloadBytes = 0;
     }
 }

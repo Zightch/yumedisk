@@ -6,5 +6,6 @@
 
 - [开发原则](./development-principles.md)
 - [运行时结构约定](./runtime-structure.md)
+- [性能指标与测量约定](./performance-metrics.md)
 - [执行工作流](./workflow.md)
 - [联调环境](./joint-debugging-environment.md)

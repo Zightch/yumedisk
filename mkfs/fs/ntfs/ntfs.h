@@ -1,9 +1,9 @@
 #ifndef YUMEDISK_MKFS_NTFS_H
 #define YUMEDISK_MKFS_NTFS_H
 
-#include "../../backend/file/file.h"
 #include "../../common.h"
 
+#include <img/img_file.h>
 #include <stddef.h>
 #include <stdint.h>
 

@@ -14,7 +14,7 @@
 `inputs.json` 是两侧共同的输入来源。`rust-encodings.json` 和 `go-encodings.json`
 使用同一套字段，因此 Rust 测试可以解码 Go 的 body，Go 测试可以解码 Rust 的 body。
 
-编码字节不要求两侧相同。zstd 和 deflate 的不同实现会产出不同的合法流，测试只校验
+编码字节不要求两侧相同。zstd 的不同实现会产出不同的合法流，测试只校验
 “解码后明文字节和 SHA-256 一致”。
 
 ## 测试怎么用
@@ -30,7 +30,8 @@
 
 ## v2 向量
 
-`v2/` 固定版本 2 的码表：`0/1/2/3/4/5/6/255`（`4` 只用于验证 v2 Context 会拒绝它）。
+`v2/` 固定版本 2 的码表：`0/1/2/3/4/5/6/255`。`4` 是已删除实现留下的空号，
+只用于验证 v2 Context 会拒绝它；不得重新分配。
 文件与 v1 相同，另有 `policy.json`：
 
 | 文件 | 内容 |
@@ -57,5 +58,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File compact\scripts\refresh-vect
 
 - 新增压缩码或修改 body 布局：提升目录版本，例如新建 `v2/`，不要原地改 `v1/`；
 - 只调整策略阈值：不需要更新向量，策略由单元测试固定；
-- 只调整 zstd 级别或分块大小：需要更新 `rust-encodings.json` 和 `go-encodings.json`，
+- 只调整 zstd 级别：需要更新 `rust-encodings.json` 和 `go-encodings.json`，
   `inputs.json` 和 `malformed.json` 通常不变。

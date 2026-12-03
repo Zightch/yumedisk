@@ -6,7 +6,13 @@ import (
 )
 
 // 压缩组件版本。版本 1 是当前按长度试 zstd 的线上基线；版本 2 是 cache 关的
-// 套件，版本 3 是 cache 开的套件，两者各自维护策略、互不要求相同。
+// 套件，版本 3 是 cache 开的套件。
+//
+// 版本 2 和 3 的解码完全等价，线上 body 格式相同；两版唯一的差异是发送端是否
+// 应用 4 KiB raw 策略。协商号 2、3 必须保留：仍宣告这些版本的旧端点依赖它们。
+// 删除协商号会让这些端点协商失败，属于协议升级，必须单独进行，不能随实现合并
+// 一起做。
+//
 // 版本 0 是端点原生的 raw/solid 基线，compact 不提供它的 Context；
 // VersionRaw 只用于版本集协商。
 const (
@@ -91,19 +97,20 @@ func (c *Context) Close() {
 	}
 }
 
-// Encode 按版本策略选择压缩码。版本 1 按长度试 zstd；版本 2 用冻结静态表和
-// 特征档，必要时先做 delta-u32 / shuffle16 变换。
+// Encode 按版本策略选择压缩码。版本 1 按长度试 zstd；版本 2/3 用冻结静态表
+// 和特征档，必要时先做 delta-u32 / shuffle16 变换。
 func (c *Context) Encode(input []byte) (byte, []byte, error) {
 	return c.EncodeAt(input, 0)
 }
 
 // EncodeAt 允许发送端传入带宽估计（Gbps）；0 表示未知，版本 2/3 用兜底列。
+// 版本 2 和 3 只有 raw_escape 一个参数不同，解码路径完全一致。
 func (c *Context) EncodeAt(input []byte, gbps float64) (byte, []byte, error) {
 	switch c.version {
 	case VersionV2:
-		return c.encodeV2(input, gbps)
+		return c.encodeStaticTable(input, gbps, true)
 	case VersionV3:
-		return c.encodeV3(input, gbps)
+		return c.encodeStaticTable(input, gbps, false)
 	}
 	if len(input) == 0 {
 		return CodecRaw, nil, nil
@@ -133,24 +140,19 @@ func (c *Context) EncodeAt(input []byte, gbps float64) (byte, []byte, error) {
 	return code, body, nil
 }
 
-func (c *Context) encodeV2(input []byte, gbps float64) (byte, []byte, error) {
+// encodeStaticTable 是版本 2/3 的共同实现。
+//
+// rawEscape 为 true 时启用 cache 关的 4 KiB raw 策略（版本 2）；为 false 时
+// 由缓存吸收延迟，完全按冻结静态表选码（版本 3）。两版解码等价，差异只在
+// 发送端，所以协商号 2、3 都必须保留；删除协商号属于协议升级，需单独进行。
+func (c *Context) encodeStaticTable(input []byte, gbps float64, rawEscape bool) (byte, []byte, error) {
 	// cache 关的延迟保护：高带宽链路上 4 KiB 窗口直接发 raw，把压缩留给
 	// 32/64 KiB 块。阈值与静态表 1 Gbps 列的边界（0.3162）对齐，避免
 	// 0.3–1 Gbps 的实测速率落进“快链路列但规则不触发”的夹缝。
 	// 空载荷和全同字节仍走全局的 raw/solid。
-	if len(input) > 0 && !isSolidByte(input) && gbps >= versionV2RawGbpsThreshold && len(input) <= 8192 {
+	if rawEscape && len(input) > 0 && !isSolidByte(input) && gbps >= versionV2RawGbpsThreshold && len(input) <= 8192 {
 		return CodecRaw, bytes.Clone(input), nil
 	}
-	return c.encodeStaticTable(input, gbps)
-}
-
-// encodeV3 是 cache 开的套件。初始复用 v2 的冻结表，但延迟由缓存吸收，
-// 不做 4 KiB 的 raw 逃生；独立入口，后续用 cache 开语料单独调，不动 v2。
-func (c *Context) encodeV3(input []byte, gbps float64) (byte, []byte, error) {
-	return c.encodeStaticTable(input, gbps)
-}
-
-func (c *Context) encodeStaticTable(input []byte, gbps float64) (byte, []byte, error) {
 	if len(input) == 0 {
 		return CodecRaw, nil, nil
 	}

@@ -2,8 +2,6 @@
 
 #include "disk/internal.h"
 
-#include "disk/write/ack/ack.h"
-
 /* One merged write batch: the output buffer is [RESULT][SlotCount slots of
    SlotCapacity], and one post covers up to SlotCount fragments. SlotCount is
    the buffer capacity; the slots actually posted are sized per round by the

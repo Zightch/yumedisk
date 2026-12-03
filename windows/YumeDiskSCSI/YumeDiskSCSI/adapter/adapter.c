@@ -22,8 +22,10 @@ DiskFreeAdapterResources(
     DiskCompleteAllPending(DeviceExtension, STATUS_DEVICE_DOES_NOT_EXIST);
     DiskFreeQueuedState(DeviceExtension);
 
+    /* 视图释放全部在 PASSIVE 收尾：先等工作项结束，再同步摘掉仍挂着的视图
+       并排空待释放链。返回后该盘不会再有迟到的 unmap 碰到 extension。 */
     for (index = 0; index < extension->MaxTargets; ++index) {
-        DiskResetDiskStorage(&extension->Disk[index]);
+        DiskShutdownTargetStorage(extension, &extension->Disk[index]);
     }
 }
 
@@ -101,11 +103,6 @@ DiskFillQueryCapabilities(
         capabilitiesEx->RawDeviceOK = 1;
         capabilitiesEx->Removable = 1;
         capabilitiesEx->SurpriseRemovalOK = 0;
-        /* 不声明可弹出：声明 EjectSupported 后系统对“安全删除”走 eject 介质
-           语义（IRP_MN_EJECT），卷上还有打开的文件也照常弹出，拿不到
-           “磁盘正在使用中”的拒绝；不声明时走 query-remove + remove，由系统
-           判定占用并返回 veto。系统侧“弹出介质”命令（IOCTL_STORAGE_EJECT_MEDIA）
-           不依赖该位，驱动仍能收到 START STOP UNIT(LoEj=1)。 */
         capabilitiesEx->EjectSupported = 0;
         capabilitiesEx->NoDisplayInUI = 0;
         return;
@@ -659,6 +656,7 @@ DiskInitializeAdapter(
         KeInitializeSpinLock(&extension->Disk[index].Queue.WriteQueueLock);
         KeInitializeSpinLock(&extension->Disk[index].EventSlot.Lock);
         ExInitializeRundownProtection(&extension->Disk[index].MediaRundown);
+        DiskInitializeStorageRelease(extension, &extension->Disk[index]);
         extension->Disk[index].SectorSize = YUMEDISK_DEFAULT_SECTOR_SIZE;
     }
 

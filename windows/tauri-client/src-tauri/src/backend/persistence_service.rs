@@ -17,6 +17,7 @@ use crate::state::client_config::PersistedClientConfig;
 use crate::state::client_config::PersistedDiskMediaConfig;
 use crate::state::client_config::PersistedDiskRecord;
 use crate::state::client_config::PersistedMemoryMediaKind;
+use crate::state::client_config::PersistedTheme;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use host_media::DenseMemoryMedia;
@@ -55,6 +56,12 @@ pub fn save_client_state(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
 ) -> Result<(), ApiError> {
+    // Theme is owned by `save_client_theme`; carry the persisted value over so that
+    // disk-driven saves never reset the user's theme.
+    let theme = client_config::load_client_config()
+        .ok()
+        .and_then(|config| config.theme);
+
     let persisted_config = PersistedClientConfig {
         version: client_config::CONFIG_VERSION,
         session_config: map_session_config(backend.session_config()),
@@ -63,8 +70,35 @@ pub fn save_client_state(
             .into_iter()
             .map(map_persisted_disk_record)
             .collect(),
+        theme,
     };
 
+    client_config::save_client_config(&persisted_config).map_err(map_client_config_error)
+}
+
+pub fn load_client_theme() -> Result<Option<PersistedTheme>, ApiError> {
+    let persisted_config = client_config::load_client_config().map_err(map_client_config_error)?;
+
+    Ok(persisted_config.theme.and_then(PersistedTheme::validated))
+}
+
+pub fn save_client_theme(mode: &str, color: &str) -> Result<(), ApiError> {
+    let theme = PersistedTheme {
+        mode: mode.to_string(),
+        color: color.to_string(),
+    };
+    if !theme.is_supported() {
+        return Err(ApiError::new(
+            "client-theme-invalid",
+            "不支持的主题配置",
+            Some(format!("mode={} color={}", mode, color)),
+        ));
+    }
+
+    let mut persisted_config =
+        client_config::load_client_config().map_err(map_client_config_error)?;
+    persisted_config.version = client_config::CONFIG_VERSION;
+    persisted_config.theme = Some(theme);
     client_config::save_client_config(&persisted_config).map_err(map_client_config_error)
 }
 
@@ -516,6 +550,7 @@ mod tests {
                 initial_response_queue_capacity: 16,
                 initial_session_notice_queue_capacity: 8,
             },
+            theme: None,
             disks: vec![
                 PersistedDiskRecord {
                     local_disk_id: "disk-1".to_string(),
@@ -560,6 +595,7 @@ mod tests {
                 initial_response_queue_capacity: 16,
                 initial_session_notice_queue_capacity: 8,
             },
+            theme: None,
             disks: vec![PersistedDiskRecord {
                 local_disk_id: "disk-1".to_string(),
                 disk_name: "network-disk".to_string(),

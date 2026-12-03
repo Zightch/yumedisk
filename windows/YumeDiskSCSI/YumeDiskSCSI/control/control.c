@@ -160,7 +160,13 @@ DiskHandleCreateDisk(
         return STATUS_OBJECT_NAME_COLLISION;
     }
 
-    DiskResetDiskStorage(disk);
+    /* 复用 target：旧视图只摘不释放。CreateDisk 可能跑在 HwStartIo 的
+       DISPATCH，等 rundown 和 unmap 由该盘的 PASSIVE release work item
+       完成；新视图随后映射。 */
+    DiskQueueDetachedStorage(
+        Extension,
+        disk,
+        DiskDetachDiskStorage(disk));
     diskSize = request->SectorCount * request->SectorSize;
 
     mediaBase = NULL;
@@ -176,7 +182,10 @@ DiskHandleCreateDisk(
             return status;
         }
         if ((UINT64)mediaSize < diskSize) {
-            MmUnmapViewInSystemSpace(mediaBase);
+            /* 映射成功但容量不够。CreateDisk 可能在 DISPATCH，不能在这里
+               unmap：把这个还没挂进 MediaBase 的新视图直接交给 PASSIVE
+               释放链。 */
+            DiskQueueDetachedStorage(Extension, disk, mediaBase);
             DiskReleaseTargetLifecycle(disk);
             return STATUS_INVALID_PARAMETER;
         }
@@ -495,21 +504,6 @@ DiskSubmitControlCommand(
     case YumeDiskCommandAdoptStagingAck:
         status = DiskHandleAdoptStagingAck(extension, Message);
         break;
-    case YumeDiskCommandWriteAckBatch:
-    {
-        /* Write acks are synchronous: the caller waits for this call to
-           return, so the SRBs this batch settles are completed before the
-           command reports back, exactly like the SRB_IO_CONTROL path. */
-        LIST_ENTRY deferredWriteCompletions;
-
-        InitializeListHead(&deferredWriteCompletions);
-        status = DiskHandleWriteAckBatchIoctl(extension, Message, &deferredWriteCompletions);
-        if (!NT_SUCCESS(status)) {
-            DiskInitMessageStatus(Message, Message->Header.Command, status, 0);
-        }
-        DiskCompleteDeferredWriteCompletions(extension, &deferredWriteCompletions);
-        break;
-    }
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -530,10 +524,8 @@ DiskHandleIoControlSrb(
     NTSTATUS status;
     KIRQL oldIrql;
     YUME_SLOT_OWNER slotOwner;
-    LIST_ENTRY deferredWriteCompletions;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
-    InitializeListHead(&deferredWriteCompletions);
 
     if (Srb->DataBuffer == NULL ||
         Srb->DataTransferLength < (ULONG)(sizeof(SRB_IO_CONTROL) + YUMEDISK_MESSAGE_BASE_SIZE)) {
@@ -615,12 +607,6 @@ DiskHandleIoControlSrb(
     case YumeDiskCommandDetachControl:
         status = DiskHandleDetachControl(extension, message);
         break;
-    case YumeDiskCommandWriteAckBatch:
-        status = DiskHandleWriteAckBatchIoctl(DeviceExtension, message, &deferredWriteCompletions);
-        if (!NT_SUCCESS(status)) {
-            DiskInitMessageStatus(message, message->Header.Command, status, 0);
-        }
-        break;
     case YumeDiskCommandWriteBatch:
         Srb->SrbStatus = SRB_STATUS_PENDING;
         DiskInitSlotOwnerFromSrb(&slotOwner, Srb, message->Header.Command);
@@ -644,6 +630,5 @@ DiskHandleIoControlSrb(
 
     DiskCompleteIoctlSrb(Srb, srbIoControl, status, message->Header.Size);
     StorPortNotification(RequestComplete, DeviceExtension, Srb);
-    DiskCompleteDeferredWriteCompletions(DeviceExtension, &deferredWriteCompletions);
     return TRUE;
 }

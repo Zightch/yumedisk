@@ -18,6 +18,7 @@ var table = []entry{
 	{session.ErrSessionPaused, proto.StatusSessionPaused},
 	{session.ErrSessionActive, proto.StatusSessionActive},
 	{session.ErrCompactVersionMismatch, proto.StatusCompressionVersionMismatch},
+	{session.ErrBadBody, proto.StatusBadBody},
 	{session.ErrReadOnly, proto.StatusIOReadOnly},
 	{session.ErrIOLimit, proto.StatusIOLarge},
 	{session.ErrOutOfRange, proto.StatusIOOutOfRange},

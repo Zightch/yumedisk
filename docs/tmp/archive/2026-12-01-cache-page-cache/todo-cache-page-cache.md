@@ -4,7 +4,7 @@
 > 跨请求合并。实施记录见第 11 节。
 >
 > 后续读路径改造（多块读整段下发）见
-> [todo-cache-read-span.md](./todo-cache-read-span.md)。
+> [todo-cache-read-span.md](../2026-12-01-cache-read-span/todo-cache-read-span.md)。
 
 ## 1. 定位与本质
 
@@ -383,7 +383,7 @@ compact 和 UI 均不在本轮范围。
 ### 11.4 端到端回归
 
 已完成，结果见
-[`cache-flush-unification-regression-2026-12-01.md`](../validation/cache-flush-unification-regression-2026-12-01.md)：
+[`cache-flush-unification-regression-2026-12-01.md`](../../../validation/cache-flush-unification-regression-2026-12-01.md)：
 
 - 识别矩阵 L0/L3 各 4 组 3 轮，`T_recognition` 无系统性退化；
 - 读写盘 cache 的写字节下降 36%–43%，写请求数减半（写放大消除）；

@@ -101,7 +101,7 @@ impl<R: AtIo + 'static> Cache<R> {
         let resident_admission_changed = Arc::new(Condvar::new());
         let producer_changed = Arc::new(Condvar::new());
         let jobs = Arc::new(JobRuntime::default());
-        let heavy_io_gate = Arc::new(HeavyIoGate::new());
+        let heavy_io_gate = Arc::new(HeavyIoGate::new(config.flush_io_parallelism.max(1)));
         let right = Arc::new(right);
         let workers = Self::spawn_workers(
             config.clone(),

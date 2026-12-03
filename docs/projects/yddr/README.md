@@ -54,7 +54,7 @@ ProcessObserver
 
 pending/completion 必须成对理解：pending 表示提交已被系统接受但尚未终结，不是致命错误；completion 通过 overlapped/correlation ID 回到提交事件。997、996、10035 等值必须同时检查 API、flags、raw error、last error、WSA error 和后续 completion，不能脱离调用语义只按数字判定掉线。
 
-`DeviceIoControl/NtDeviceIoControlFile` 的 `control_code=0x222402` 表示 YumeDisk 应用命令。带 `DEVICE_COMMAND` flag 时，`device_command` 保存 48 字节固定输入头偏移 4 的原始命令号：heartbeat=`6`、WriteAckBatch=`23`、CancelSlot=`25`、PostEventSlot=`27`、SubmitEventSlot=`28`、AttachControl=`30`、DetachControl=`31`、ReadBatch=`32`、WriteBatch=`33`、AdoptStagingAck=`34`；未知命令保留原始数字。没有该 flag 表示输入不是目标 IOCTL、长度不足或指针不可安全读取，不能把 `device_command=0` 擅自解释为命令 0。submission 与已关联的 wait/IOCP completion 必须携带相同命令号。
+`DeviceIoControl/NtDeviceIoControlFile` 的 `control_code=0x222402` 表示 YumeDisk 应用命令。带 `DEVICE_COMMAND` flag 时，`device_command` 保存 48 字节固定输入头偏移 4 的原始命令号；完整枚举见 [命令号](../../protocols/driver-app/command-set.md#命令号)，未知命令保留原始数字。没有该 flag 表示输入不是目标 IOCTL、长度不足或指针不可安全读取，不能把 `device_command=0` 擅自解释为命令 0。submission 与已关联的 wait/IOCP completion 必须携带相同命令号。
 
 旧单槽命令号 `20`（PostReadSlot）、`21`（PostWriteSlot）、`22`（ReadAck）和 `24`（SubmitSlot）已从协议删除，历史 session 中出现这些数字时只按旧版本现场处理，不对应当前命令。
 

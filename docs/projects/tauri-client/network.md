@@ -144,6 +144,9 @@ endpoint offline
 gate 等待，不取消、不伪造成功、不由 Tauri 重建 target。协议拒绝、认证失败、metadata 不匹配和 session
 终止进入逻辑 session 终态，由事件 reconcile 唯一清理对应盘。
 
+物理重连的代次由 `NetworkRuntime` 内部协调器推进：新 endpoint 从 generation 1 起步，替换 runtime 时取旧
+runtime 当前代 + 1；endpoint acquire 不分配代次，只保存当前代并校验回调代次，迟到的旧代事件直接丢弃。
+
 gateway 下发 `SessionCloseNotice(RouteLost)` 时，只把该 wire binding 对应的 logical session 置为
 `WaitingConnection`，并在当前物理 connection 上重新执行 auth/open/renegotiate/resume/describe。共享 endpoint 上其他盘的
 binding、generation、挂载和 I/O 不变。只有恢复过程中确认 transport 已断开，才升级为 endpoint 级恢复；
@@ -169,7 +172,7 @@ recovery worker
   -> 按 server_url 分组
   -> 已有 live/Auto session 直接复用
   -> 每组持有一个 endpoint acquire lease
-  -> 逐盘执行正式 Auto auth/open/renegotiate/resume/describe
+  -> 逐盘按 Auto 策略执行 auth/open/renegotiate/resume/describe
   -> 独立发布成功、继续重试或 Invalid 结果
 ```
 
@@ -224,6 +227,7 @@ lease，即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一
 `NetworkRuntime` 只向 Tauri 上报带 logical identity 的 `SessionTerminal` 和 `SessionDataChanged`。事件
 reconcile 负责：
 
+- 后台同步、reaper 和事件 reconcile 都是“单次唤醒后处理完当前积压”，不按固定周期轮询。
 - 可恢复 connection 变化只刷新卡片，不拔盘。
 - terminal 网络盘 session 只清理匹配的 `DiskRuntime`、Backend target 和 opened session；terminal 草稿项只注销
   失效运行时 session，保留草稿项和领盘码等待提交时重建。
@@ -245,7 +249,7 @@ restore_client_state
   -> query_home_disk_list
   -> open_app_session
   -> notify_app_session_ready
-  -> recovery coordinator 注册正式网络盘 Auto session
+  -> recovery coordinator 为已保存的网络盘注册 Auto session
   -> 前端按快照执行本地/网络自动挂载
 ```
 
@@ -265,6 +269,10 @@ yumedisk://network?action=retry-invalid-network-disks
 
 `NetworkMedia` 转发实际容量范围内的 `ReadAt`/`WriteAt`。`DiskSession` 按协议上限拆片，缓存路径继续使用
 现有 cache 的尾块、flush 和 cache busy 语义。网络重连不改变这些数据语义。
+
+`disk_session/data_plane.rs` 的大请求分片流水按帧上限切成互不重叠的分片：分片数不超过 1 时串行执行，
+超过 1 时用固定上限的线程并发执行。任一分片失败只记录第一条错误，其他线程不再取新分片，已经在途的分片
+各自结算；调用方拿到首个错误。空请求直接成功，偏移加法溢出按 `InvalidArgument` 返回。
 
 磁盘卡片的“缓存中”只由 `ManagedDiskSnapshot.cache_busy` 和 `pending_write_fragments` 决定：`cache_busy` 表示介质缓存还有未落盘数据，`pending_write_fragments` 表示已进入 staging、提交线程还没拷进介质的写片段。稳定传输时缓存按链路速度持续刷出，提交线程又会在一笔提交期间把介质实例借出，单次 `cache_busy()` 采样经常读不到忙态，因此不能用一次采样推断整条链路空闲。拔出检查使用同一个表达式 `cache_busy || pending_write_fragments > 0`。
 

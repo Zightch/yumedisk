@@ -8,8 +8,7 @@
 
 - session 建立、保活与销毁
 - `READ_BATCH`
-- `WRITE_BATCH`
-- `WRITE_ACK_BATCH`
+- `WRITE_BATCH`（写 ack 随它携带）
 - `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT`
 - `AdoptStagingAck`
 - 磁盘暴露、移除与清理
@@ -33,10 +32,10 @@
 
 - 数据面只保留一条 app-owned slot queue
 - 数据面命令只以 [命令与结构](./command-set.md) 为准
-- `WRITE_BATCH` 的请求可以携带上一批写 fragment 的 ack；独立 ack 走 `WRITE_ACK_BATCH`
+- `WRITE_BATCH` 的请求携带上一批写 fragment 的 ack；独立 `WRITE_ACK_BATCH` 已删除（命令号 23 保留为空洞）
 - 系统弹出先排空在途写，再由应用接管 staging 并回 `AdoptStagingAck`
 - 系统侧取消只在 `YumeDiskSCSI` 处理
-- late `READ_BATCH` ack / `WRITE_ACK_BATCH` 由 `YumeDiskSCSI` 按 stale、cancelled、not found 处理
+- late `READ_BATCH` ack / `WRITE_BATCH` ack 由 `YumeDiskSCSI` 按 stale、cancelled、not found 处理
 - session close 由单个 CAS owner 在锁外发送 `RemoveAllDisks | SessionClose`，同时等待 in-flight slot 与 pending slot 归零；关闭预算用完时 abandon 剩余请求，再关闭 miniport handle
 - `YumeDiskKMDF` 只持有 session、watchdog、miniport transport
 - `YumeDiskSCSI` 只持有 per-target request、slot 和 SRB completion

@@ -9,7 +9,7 @@
 | 主题令牌与全局桥 | 主题变量、基础面 | `src/shared/styles/tokens.css`、`src/shared/styles/element.css` | 全局桥只做变量映射和少量基础面修正 |
 | 页面骨架 | `el-container` / `el-header` / `el-main` | `src/shared/styles/layout.css` | 强制覆盖只用于统一页面壳 |
 | 顶部栏与会话状态 | `el-button` / `el-icon` / `el-dialog` | `src/shared/styles/header.css` | 保留按钮语义，局部样式实现状态 pill |
-| 磁盘列表 | `el-card` / `el-scrollbar` / `el-skeleton` / `el-alert` / `el-empty` | `src/shared/styles/listPanel.css` | 滚动问题在布局层解决 |
+| 磁盘列表 | `section` / `div` / `el-scrollbar` / `el-skeleton` / `el-alert` / `el-empty` | `src/shared/styles/listPanel.css` | 列表容器由原生 `section` / `div` 承载，滚动问题在布局层解决 |
 | 磁盘卡片 | `el-button` | `src/shared/styles/diskCard.css` | 挂载 / 拔出 / loading / invalid 按业务语义接管 |
 | 对话框 | `el-dialog` / `el-tabs` / `el-form` | `src/shared/styles/dialogs.css` | Tabs 接管局限在 `app-dialog-tabs` |
 | 设置页 | `ElCard` / `ElScrollbar` / `ElRadioGroup` / `ElRadioButton` | `src/shared/styles/settingsPage.css` | Chip 单选只在局部组 class 内接管 |

@@ -13,6 +13,7 @@ use super::abi::RESULT_ABI_MISMATCH;
 use super::abi::RESULT_INVALID_ARGUMENT;
 use super::abi::RESULT_INVALID_STATE;
 use super::abi::RESULT_OK;
+use super::abi::RESULT_SYSTEM_ERROR;
 use crate::DictionaryRecord;
 use crate::EventHeader;
 use crate::EventPriority;
@@ -341,17 +342,25 @@ pub(crate) unsafe extern "C" fn record_event_callback(
     {
         return RESULT_ABI_MISMATCH;
     }
-    let mut session = bridge
-        .session
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(session) = session.as_mut() else {
-        return RESULT_INVALID_STATE;
-    };
-    match session.record(native) {
-        RecordOutcome::Queued { .. } => RESULT_OK,
-        RecordOutcome::StaleGeneration => RESULT_ABI_MISMATCH,
-        _ => RESULT_INVALID_STATE,
+    // A panic must never unwind across the FFI boundary: report it as a system error instead.
+    // `AssertUnwindSafe` is sound here because the bridge state is internally synchronized and
+    // a panicking record leaves the session in at worst a dropped-record state.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut session = bridge
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(session) = session.as_mut() else {
+            return RESULT_INVALID_STATE;
+        };
+        match session.record(native) {
+            RecordOutcome::Queued { .. } => RESULT_OK,
+            RecordOutcome::StaleGeneration => RESULT_ABI_MISMATCH,
+            _ => RESULT_INVALID_STATE,
+        }
+    })) {
+        Ok(result) => result,
+        Err(_) => RESULT_SYSTEM_ERROR,
     }
 }
 

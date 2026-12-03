@@ -38,7 +38,7 @@
 
 - 系统侧取消逻辑只追到 `SCSI`
 - 宿主不维护额外的全链路取消协议
-- late `READ_BATCH` ack / `WRITE_ACK_BATCH` 到达后，由 `SCSI` 判断对应系统请求是否已经取消或不存在
+- late `READ_BATCH` ack / `WRITE_BATCH` ack 到达后，由 `SCSI` 判断对应系统请求是否已经取消或不存在
 
 ## 盘管理
 
@@ -110,7 +110,7 @@
 4. `YumeDiskSCSI` 把 fragment 填入已投出的 `WRITE_BATCH` 槽
 5. `YumeDiskKMDF` 完成 App 的 `WRITE_BATCH`
 6. 宿主暂存当前 fragment
-7. `AppKernel` 在下一批 `WRITE_BATCH` 里携带 ack，或通过独立 `WRITE_ACK_BATCH` 确认一个或多个 `eventId + seq range`
+7. `AppKernel` 在下一批 `WRITE_BATCH` 里携带 ack，确认一个或多个 `eventId + seq range`
 8. `YumeDiskSCSI` 用 bitmap 落账，全部 fragment 确认后完成原始 WRITE SRB
 
 ## flush 与落盘边界
@@ -119,15 +119,17 @@
 
 文件盘的映射页写回不发生在 flush 里。`RawFileMedia` 在宿主接管 staging（`adopt_pending`）和 `Drop`（宿主退出或删盘）时执行 `FlushViewOfFile` + `File::sync_all`。`adopt_pending` 的写回失败会向上返回错误，宿主不会回成功的 `AdoptStagingAck`，驱动按弹出失败处理、设备保留。
 
-按 [project-scope](../../overview/project-scope.md) §3.7 的分层语义，写 ack 之后这些写在应用缓存、远端和物理介质上的最终结果由应用负责；驱动不追远端，也不检查应用是否真正落盘。
+按 [architecture 的职责分层](./architecture.md#系统侧与应用侧的职责分层)，写 ack 之后这些写在应用缓存、远端和物理介质上的最终结果由应用负责；驱动不追远端，也不检查应用是否真正落盘。
+
+安全删除在本项目里的定义是：系统侧把已经产生的写全部交给应用，应用对每一笔写完成 ack；之后这些写在应用缓存、远端和物理介质上的最终结果由应用决定。它不是“数据已经写到远端”的承诺，也不是跨层的持久化保证。系统的保证、应用的保证和远端存储的保证是三件事，不合并成一个跨层承诺。
 
 ## ACK 语义
 
 - 读侧 ack 与投槽合并在同一条 `READ_BATCH`：读数据跟着上一批的 ack 回来，本批同时投出新槽
-- 写侧 ack 可以合并在下一批 `WRITE_BATCH` 里，也可以走独立的 `WRITE_ACK_BATCH`
+- 写侧 ack 合并在下一批 `WRITE_BATCH` 里；独立的 `WRITE_ACK_BATCH` 命令已删除
 - 系统侧取消只追到 `SCSI`；`App` 只需要继续按正常路径回 ACK
 - `SCSI` 在 ACK 到达时再判断对应系统请求是否仍存在
-- 单个 ACK range 找不到 `eventId` 时，返回该 range 的失败结果，例如 `STATUS_NOT_FOUND`
+- 单条 ack 找不到 `eventId` 时，该 ack 被拒绝，`AckFailureStatus` 给出第一条失败状态，例如 `STATUS_NOT_FOUND`
 - 单个 range 失败不导致整条控制命令失败
 - 重复 ACK、越界 ACK、未投递 seq ACK 必须被显式识别，便于定位 App 侧错误或取消竞态
 
@@ -139,7 +141,7 @@
 
 - 系统侧 `Cancel / Reset / Remove / SessionClose` 只追到 `SCSI` request completion
 - `SCSI` 负责取消或失败完成原始系统 `READ/WRITE SRB`，并清理自己的 pending / issued request 状态
-- 已经发给 App 的 posted slot 不要求同步追回；App 可以继续按正常路径在 `READ_BATCH` / `WRITE_BATCH` 或 `WRITE_ACK_BATCH` 里回 ACK
+- 已经发给 App 的 posted slot 不要求同步追回；App 可以继续按正常路径在 `READ_BATCH` / `WRITE_BATCH` 里回 ACK
 - 当 App 的 ACK 晚到时，由 `SCSI` 再判断原始系统请求是否还存在
 - 如果原始请求已不存在，`SCSI` 只把这次 ACK 当作 stale、cancelled 或 not found 处理，不重新拉起系统取消链路，也不把整盘判死
 
@@ -168,7 +170,7 @@ abort/reset SRB 的入口判定比上述等待更早：除 `SRB_FUNCTION_RESET_B
 
 写路径语义：
 
-- `WRITE_ACK_BATCH` 到达时，`SCSI` 对每个 range 独立判断是否仍然有效
+- `WRITE_BATCH` 携带的 ack 到达时，`SCSI` 对每个 range 独立判断是否仍然有效
 - stale / cancelled range 只在 batch result 中逐项返回失败，不让整条 batch 控制命令崩掉
 - 写错误或取消只影响对应原始 write，不直接把盘判死，也不阻断后续写
 
@@ -221,7 +223,7 @@ SystemWriteSrb
   -> SplitIntoSeqFragments
   -> Queue.PendingWrites
   -> CompletePostedWriteSlotsToApp
-  -> WRITE_ACK_BATCH ranges
+  -> WRITE_BATCH ack ranges
   -> BitmapAcked
   -> SrbCompleted when all seq acked
 ```
@@ -271,8 +273,8 @@ session close 时必须覆盖全部 target，并额外关闭 KMDF 持有的 mini
 - 不影响后续独立 READ
 - 如果系统侧该 read 已经不存在，允许返回 `STATUS_NOT_FOUND` 或 `STATUS_CANCELLED`
 
-### WRITE_ACK_BATCH 错误
+### 写 ACK range 错误
 
-- 单个 range 错误记录到 batch result
+- 被拒绝的 ack 数量与第一条失败状态记录到 `WRITE_BATCH` result
 - stale / cancelled ACK 可返回 `STATUS_NOT_FOUND` 或 `STATUS_CANCELLED`
 - 不因为单个 ACK range 失败让整条控制命令失败

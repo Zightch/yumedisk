@@ -37,6 +37,11 @@ typedef struct _CTRL_SYNC_COMMAND_BUFFER {
     HANDLE EventHandle;
     PUCHAR IoctlBuffer;
     ULONG IoctlBufferSize;
+    /* Owns the IO_STATUS_BLOCK handed to the possibly-pending IRP. It lives in
+       this pooled object (and in the abandoned object, which is never freed)
+       because the I/O manager writes it when the IRP completes, which may be
+       after the waiter has timed out. */
+    IO_STATUS_BLOCK IoStatus;
 } CTRL_SYNC_COMMAND_BUFFER, *PCTRL_SYNC_COMMAND_BUFFER;
 
 NTSTATUS
@@ -104,8 +109,9 @@ ControlTransportRuntimeReleaseSyncCommandBuffer(
     _Inout_opt_ PCTRL_SYNC_COMMAND_BUFFER CommandBuffer
 );
 
-/* 同步命令超时后使用：IRP 可能仍会写入 IoctlBuffer，因此不回池、不释放该
-   缓冲区，只关闭事件句柄、丢弃对象并扣活动计数。 */
+/* 同步命令超时后使用：IRP 可能仍会写入 IoctlBuffer 和对象内的 IoStatus，因此
+   不回池、不释放缓冲区，也不释放这个对象，只关闭事件句柄、丢弃引用并扣活动
+   计数。泄漏是有界的：每个超时命令泄漏一次。 */
 VOID
 ControlTransportRuntimeAbandonSyncCommandBuffer(
     _Inout_opt_ PCTRL_SYNC_COMMAND_BUFFER CommandBuffer

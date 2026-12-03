@@ -10,7 +10,9 @@ use std::path::Path;
 use compact::codec::{Codec, CodecContext};
 use compact::error::CompactError;
 use compact::policy::{Profile, classify, select};
-use compact::wire::{CHUNKED_FLATE_CHUNK_SIZES, codec_label};
+use compact::wire::codec_label;
+use flate2::Compression;
+use flate2::write::DeflateEncoder;
 
 struct SliceMeta {
     fs: String,
@@ -82,8 +84,8 @@ fn measure(dir: &Path, out: &Path) -> io::Result<()> {
         let zstd1 = encode_len(&mut codec, Codec::Zstd1, &raw)?;
         let zstd3 = encode_len(&mut codec, Codec::Zstd3, &raw)?;
         let zstd_high = encode_len(&mut codec, Codec::ZstdHigh, &raw)?;
-        let flate4k = encode_flate(&mut codec, &raw, CHUNKED_FLATE_CHUNK_SIZES[0]);
-        let flate8k = encode_flate(&mut codec, &raw, CHUNKED_FLATE_CHUNK_SIZES[1]);
+        let flate4k = flate_wire_len(&raw, FLATE_CHUNK_4K);
+        let flate8k = flate_wire_len(&raw, FLATE_CHUNK_8K);
         let zstd1_ns = min_encode_ns(&mut codec, Codec::Zstd1, &raw);
         let zstd3_ns = min_encode_ns(&mut codec, Codec::Zstd3, &raw);
         let zstd_high_ns = min_encode_ns(&mut codec, Codec::ZstdHigh, &raw);
@@ -181,12 +183,29 @@ fn encode_len(codec: &mut CodecContext, kind: Codec, raw: &[u8]) -> io::Result<i
     }
 }
 
-fn encode_flate(codec: &mut CodecContext, raw: &[u8], chunk: usize) -> i64 {
-    match codec.encode_chunked(raw, chunk) {
-        Ok(encoded) => encoded.body.len() as i64,
-        Err(CompactError::BodyTooLarge { len }) => len as i64,
-        Err(_) => -1,
+// flate4k / flate8k 是历史 TSV 里的测量列，用来对齐旧语料。压缩码 4 已从
+// compact 删除，这里只量同口径的 body 长度，不再提供 wire 编解码实现。
+const FLATE_CHUNK_4K: usize = 4 * 1024;
+const FLATE_CHUNK_8K: usize = 8 * 1024;
+const FLATE_BODY_HEADER_BYTES: usize = 5;
+const FLATE_CHUNK_HEADER_BYTES: usize = 3;
+
+/// 返回分块 raw deflate body 的总长度：固定头 + 每块头 + 压缩或原样保存的
+/// payload。与旧编码器一致：压缩后没有变小的块按原字节保存。
+fn flate_wire_len(raw: &[u8], chunk_size: usize) -> i64 {
+    let count = raw.len().div_ceil(chunk_size);
+    let mut total = FLATE_BODY_HEADER_BYTES + count * FLATE_CHUNK_HEADER_BYTES;
+    for chunk in raw.chunks(chunk_size) {
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+        if encoder.write_all(chunk).is_err() {
+            return -1;
+        }
+        let Ok(compressed) = encoder.finish() else {
+            return -1;
+        };
+        total += compressed.len().min(chunk.len());
     }
+    total as i64
 }
 
 fn parse_meta(line: &str) -> Result<SliceMeta, String> {

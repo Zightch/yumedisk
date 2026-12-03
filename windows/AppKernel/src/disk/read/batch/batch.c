@@ -141,11 +141,17 @@ static AK_STATUS AkDiskCopyReadData(
     {
         AK_STATUS status;
 
+        if (!AkDiskEnterHostCallback(disk)) {
+            *out_data_length = 0u;
+            return AK_STATUS_DEVICE_NOT_READY;
+        }
+
         status = disk->DiskOps.read_bytes(
             disk->DiskCtx,
             &read_op,
             buffer,
             out_data_length);
+        AkDiskLeaveHostCallback(disk);
         if ((status == AK_STATUS_SUCCESS) &&
             (*out_data_length != event_record->DataLength)) {
             *out_data_length = 0u;
@@ -218,8 +224,14 @@ void AkDiskReleaseReadSourceLeases(
     AK_DISK* disk,
     AK_READ_BATCH_CONTEXT* batch_context)
 {
-    if ((batch_context->DirectAckCount == 0u) ||
-        (disk->DiskOps.release_read_sources == NULL)) {
+    if (disk->DiskOps.release_read_sources == NULL) {
+        batch_context->DirectAckCount = 0u;
+        return;
+    }
+
+    if (!AkDiskEnterHostCallback(disk)) {
+        /* 停机闸门已关：宿主可能已经在 AkRemoveDisk 返回后释放 disk_ctx，
+           这里不能再回调。放弃这批租约（宿主拆除运行时会整体清掉）。 */
         batch_context->DirectAckCount = 0u;
         return;
     }
@@ -227,6 +239,7 @@ void AkDiskReleaseReadSourceLeases(
     disk->DiskOps.release_read_sources(
         disk->DiskCtx,
         batch_context->DirectAckCount);
+    AkDiskLeaveHostCallback(disk);
     batch_context->DirectAckCount = 0u;
 }
 
@@ -339,6 +352,8 @@ AK_STATUS AkDiskHandleReadBatchCompletion(
     DWORD bytes_transferred;
     PYUMEDISK_READ_BATCH_RESULT result;
     YUMEDISK_READ_SLOT_EVENT events[YUMEDISK_READ_BATCH_MAX_SLOTS];
+    /* 第一轮校验的结果直接缓存，第二轮不再重复校验同一条事件。 */
+    AK_STATUS event_statuses[YUMEDISK_READ_BATCH_MAX_SLOTS];
     UINT32 slot_count;
     UINT32 event_count;
     UINT32 max_length;
@@ -373,6 +388,13 @@ AK_STATUS AkDiskHandleReadBatchCompletion(
 
     (void)bytes_transferred;
 
+    if (AkDiskIsStopRequested(disk)) {
+        /* 停机后到达的完成整批丢弃：不进宿主回调、不组 ack。盘即将（或已经）
+           交给宿主销毁，宿主可能在 AkRemoveDisk 返回后释放 disk_ctx；驱动侧
+           拆 target 时会把没结算的读一起收掉。 */
+        return AK_STATUS_SUCCESS;
+    }
+
     slot_count = batch_context->InflightSlotCount;
     if ((slot_count == 0u) || (slot_count > (UINT32)YUMEDISK_READ_BATCH_MAX_SLOTS)) {
         return AK_STATUS_UNSUCCESSFUL;
@@ -405,9 +427,9 @@ AK_STATUS AkDiskHandleReadBatchCompletion(
 
     max_length = 0u;
     for (index = 0u; index < event_count; ++index) {
-        status = AkDiskValidateReadSlotEvent(disk, &events[index]);
-        if (status != AK_STATUS_SUCCESS) {
-            AkDiskRecordProtocolFailure(disk, status);
+        event_statuses[index] = AkDiskValidateReadSlotEvent(disk, &events[index]);
+        if (event_statuses[index] != AK_STATUS_SUCCESS) {
+            AkDiskRecordProtocolFailure(disk, event_statuses[index]);
             continue;
         }
 
@@ -449,7 +471,7 @@ AK_STATUS AkDiskHandleReadBatchCompletion(
             (index * batch_context->PayloadStride);
         ack_record->IoStatus = (LONG)AK_STATUS_SUCCESS;
 
-        event_status = AkDiskValidateReadSlotEvent(disk, &events[index]);
+        event_status = event_statuses[index];
         if (event_status != AK_STATUS_SUCCESS) {
             ack_record->IoStatus = (LONG)event_status;
             continue;
@@ -465,11 +487,17 @@ AK_STATUS AkDiskHandleReadBatchCompletion(
             AK_READ_OP read_op;
 
             AkDiskBuildReadOp(disk, &events[index], &read_op);
-            event_status = disk->DiskOps.read_source(
-                disk->DiskCtx,
-                &read_op,
-                &source,
-                &source_length);
+            if (AkDiskEnterHostCallback(disk)) {
+                event_status = disk->DiskOps.read_source(
+                    disk->DiskCtx,
+                    &read_op,
+                    &source,
+                    &source_length);
+                AkDiskLeaveHostCallback(disk);
+            } else {
+                /* 停机闸门已关：当作不支持直连，走（同样受闸门约束的）拷贝。 */
+                event_status = AK_STATUS_NOT_SUPPORTED;
+            }
             if ((event_status == AK_STATUS_SUCCESS) &&
                 (source != NULL) &&
                 (source_length == events[index].DataLength)) {

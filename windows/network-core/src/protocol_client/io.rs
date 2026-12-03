@@ -45,21 +45,6 @@ impl ReadAtRequest {
 }
 
 impl ReadAtResponse {
-    pub fn decode_response(
-        payload: &[u8],
-        expected_request_id: u64,
-        expected_session_id: u64,
-        expected_length: u32,
-    ) -> Result<Self, ProtocolClientError> {
-        Self::decode_response_for_version(
-            payload,
-            expected_request_id,
-            expected_session_id,
-            expected_length,
-            VERSION_V1,
-        )
-    }
-
     pub fn decode_response_with_context(
         payload: &[u8],
         expected_request_id: u64,
@@ -128,14 +113,6 @@ impl ReadAtResponse {
 }
 
 impl WriteAtRequest {
-    pub fn encode_request_with_config(
-        &self,
-        request_id: u64,
-        config: NetworkRuntimeConfig,
-    ) -> Result<Vec<u8>, ProtocolClientError> {
-        self.encode_request_with_version(request_id, config, VERSION_V1)
-    }
-
     pub fn encode_request_with_context_and_bandwidth(
         &self,
         request_id: u64,
@@ -154,36 +131,6 @@ impl WriteAtRequest {
             compact_version,
             context,
             gbps,
-        )?;
-
-        let mut body = vec![0u8; WRITE_AT_REQUEST_HEADER_BYTES + payload.len()];
-        body[0..8].copy_from_slice(&self.offset.to_be_bytes());
-        body[8..12].copy_from_slice(&length.to_be_bytes());
-        body[12] = compress;
-        body[13..].copy_from_slice(&payload);
-        Ok(
-            ProtocolHeader::new_request(ClientOperationCode::WriteAt, request_id, self.session_id)?
-                .encode(&body),
-        )
-    }
-
-    pub fn encode_request_with_context(
-        &self,
-        request_id: u64,
-        config: NetworkRuntimeConfig,
-        compact_version: u16,
-        context: &mut CompactContext,
-    ) -> Result<Vec<u8>, ProtocolClientError> {
-        validate_non_zero_session_id(self.session_id)?;
-        let length = u32::try_from(self.data.len())
-            .map_err(|_| ProtocolClientError::InvalidBody("write_length"))?;
-        validate_io_length(length)?;
-        let (compress, payload) = encode_data_plane_payload_with_context(
-            &self.data,
-            config,
-            compact_version,
-            context,
-            None,
         )?;
 
         let mut body = vec![0u8; WRITE_AT_REQUEST_HEADER_BYTES + payload.len()];

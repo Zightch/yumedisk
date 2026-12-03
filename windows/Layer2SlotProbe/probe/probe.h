@@ -124,5 +124,5 @@ bool RunCreateRemoveCycle(Runtime* runtime, UINT32 cycleIndex);
 DWORD WINAPI CompletionWorker(void* context);
 BOOL WINAPI ConsoleHandler(DWORD controlType);
 void PrintCounters(const Runtime& runtime);
-void FlushWriteCommit(Runtime* runtime);
+void FlushWriteAcks(Runtime* runtime);
 void Cleanup(Runtime* runtime);

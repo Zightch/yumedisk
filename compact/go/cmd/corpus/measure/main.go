@@ -2,8 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/flate"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -80,6 +81,11 @@ func measure(dir, outPath string) error {
 		return err
 	}
 	defer encoder.Close()
+	flateMeasure, err := newFlateCounter()
+	if err != nil {
+		return err
+	}
+	defer flateMeasure.close()
 	zstdFast, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(1)))
 	if err != nil {
 		return err
@@ -119,11 +125,11 @@ func measure(dir, outPath string) error {
 		if err != nil {
 			return err
 		}
-		flate4k, err := encodeLen(encoder, raw, compact.ChunkedFlate4K)
+		flate4k, err := flateMeasure.wireLen(raw, flateChunk4K)
 		if err != nil {
 			return err
 		}
-		flate8k, err := encodeLen(encoder, raw, compact.ChunkedFlate8K)
+		flate8k, err := flateMeasure.wireLen(raw, flateChunk8K)
 		if err != nil {
 			return err
 		}
@@ -174,27 +180,63 @@ func networkCode(body, raw []byte, selected byte) byte {
 	return balancedCode(body, raw, selected)
 }
 
-func encodeLen(encoder *compact.Encoder, raw []byte, chunk int) (int, error) {
-	body, err := encoder.EncodeChunked(raw, chunk)
-	if err != nil {
-		if n, ok := bodyTooLargeLen(err); ok {
-			return n, nil
-		}
-		return 0, err
-	}
-	return len(body), nil
+// flate4k / flate8k 是历史 TSV 里的测量列，用来对齐旧语料。压缩码 4 已从
+// compact 删除，这里只量同口径的 body 长度，不再提供 wire 编解码实现。
+const (
+	flateChunk4K = 4 * 1024
+	flateChunk8K = 8 * 1024
+
+	flateBodyHeaderBytes  = 5
+	flateChunkHeaderBytes = 3
+)
+
+type flateCounter struct {
+	buffer bytes.Buffer
+	writer *flate.Writer
 }
 
-func bodyTooLargeLen(err error) (int, bool) {
-	var target *compact.Error
-	if !errors.As(err, &target) || target.Kind != compact.KindBodyTooLarge {
-		return 0, false
+func newFlateCounter() (*flateCounter, error) {
+	counter := &flateCounter{}
+	writer, err := flate.NewWriter(&counter.buffer, flate.BestCompression)
+	if err != nil {
+		return nil, err
 	}
-	var n, limit int
-	if _, scanErr := fmt.Sscanf(target.Message, "encoded body is %d bytes, limit is %d", &n, &limit); scanErr != nil || n <= 0 {
-		return -1, true
+	counter.writer = writer
+	return counter, nil
+}
+
+func (f *flateCounter) close() {
+	if f.writer != nil {
+		_ = f.writer.Close()
 	}
-	return n, true
+}
+
+// wireLen 返回分块 raw deflate body 的总长度：固定头 + 每块头 + 压缩或
+// 原样保存的 payload。与旧编码器一致：压缩后没有变小的块按原字节保存。
+func (f *flateCounter) wireLen(raw []byte, chunkSize int) (int, error) {
+	count := (len(raw) + chunkSize - 1) / chunkSize
+	total := flateBodyHeaderBytes + count*flateChunkHeaderBytes
+	for start := 0; start < len(raw); start += chunkSize {
+		end := start + chunkSize
+		if end > len(raw) {
+			end = len(raw)
+		}
+		chunk := raw[start:end]
+		f.buffer.Reset()
+		f.writer.Reset(&f.buffer)
+		if _, err := f.writer.Write(chunk); err != nil {
+			return 0, err
+		}
+		if err := f.writer.Close(); err != nil {
+			return 0, err
+		}
+		if f.buffer.Len() < len(chunk) {
+			total += f.buffer.Len()
+		} else {
+			total += len(chunk)
+		}
+	}
+	return total, nil
 }
 
 // minEncodeNs 按批摊薄计时。单次计时在这台机器的时钟上会落成 0，

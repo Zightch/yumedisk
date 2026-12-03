@@ -2,6 +2,58 @@
 
 #define AK_DISK_RECOVERABLE_RETRY_DELAY_MS 10u
 
+/* 先登记再复查闸门：停机侧关闸后，任何"登记时闸门还开着"的线程都必须在
+   真正调用宿主前看到闸门已关并退出。两个方向都用 Interlocked，避免编译器
+   把复查提升到登记之前。 */
+BOOLEAN AkDiskEnterHostCallback(
+    AK_DISK* disk)
+{
+    if (disk == NULL) {
+        return FALSE;
+    }
+
+    (void)InterlockedIncrement(&disk->HostCallbacksActive);
+    if (InterlockedCompareExchange(&disk->HostCallbacksBlocked, 0, 0) != 0) {
+        (void)InterlockedDecrement(&disk->HostCallbacksActive);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+void AkDiskLeaveHostCallback(
+    AK_DISK* disk)
+{
+    if (disk == NULL) {
+        return;
+    }
+
+    (void)InterlockedDecrement(&disk->HostCallbacksActive);
+}
+
+void AkDiskBlockHostCallbacks(
+    AK_DISK* disk)
+{
+    if (disk == NULL) {
+        return;
+    }
+
+    (void)InterlockedExchange(&disk->HostCallbacksBlocked, 1);
+}
+
+BOOLEAN AkDiskHostCallbacksIdle(
+    AK_DISK* disk)
+{
+    if (disk == NULL) {
+        return TRUE;
+    }
+
+    return (BOOLEAN)(InterlockedCompareExchange(
+        &disk->HostCallbacksActive,
+        0,
+        0) == 0);
+}
+
 DWORD AkDiskGetRetryTick(void)
 {
     return GetTickCount() + AK_DISK_RECOVERABLE_RETRY_DELAY_MS;
@@ -40,17 +92,6 @@ BOOLEAN AkDiskIsRecoverableSlotStatus(
 {
     return (BOOLEAN)((status == AK_STATUS_DEVICE_NOT_READY) ||
                      (status == AK_STATUS_CANCELLED));
-}
-
-BOOLEAN AkDiskIsRecoverableWriteAckStatus(
-    AK_STATUS status)
-{
-    /* 一批 ack 被主机暂时拒收（资源不足 / 找不到对应事件）时整批原样保留，
-       下一轮重发。把这种一次性失败当成致命错误会把整块盘置 broken，正在飞的
-       写 SRB 就永远等不到完成。 */
-    return (BOOLEAN)(AkDiskIsRecoverableSlotStatus(status) ||
-                     (status == AK_STATUS_NOT_FOUND) ||
-                     (status == AK_STATUS_INSUFFICIENT_RESOURCES));
 }
 
 BOOLEAN AkDiskIsRecoverableEventSlotStatus(
@@ -115,25 +156,6 @@ void AkDiskRecordWriteSlotCompletion(
 {
     AcquireSRWLockExclusive(&disk->Lock);
     disk->Stats.WriteSlotCompletions += 1ull;
-    ReleaseSRWLockExclusive(&disk->Lock);
-}
-
-void AkDiskRecordWriteAckFlush(
-    AK_DISK* disk,
-    UINT32 range_count)
-{
-    AcquireSRWLockExclusive(&disk->Lock);
-    disk->Stats.WriteAckFlushes += 1ull;
-    disk->Stats.WriteAckRanges += (UINT64)range_count;
-    ReleaseSRWLockExclusive(&disk->Lock);
-}
-
-void AkDiskRecordWriteAckRangeFailures(
-    AK_DISK* disk,
-    UINT32 failure_count)
-{
-    AcquireSRWLockExclusive(&disk->Lock);
-    disk->Stats.WriteAckRangeFailures += (UINT64)failure_count;
     ReleaseSRWLockExclusive(&disk->Lock);
 }
 
@@ -258,6 +280,14 @@ AK_STATUS AkDiskValidateParams(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
+    /* The write slot buffer pair is mandatory: stage_write takes ownership of
+       the slot and the slot always hands its last buffer back. A missing half
+       would either leak every slot or crash on teardown, so reject it here. */
+    if ((disk_ops->acquire_write_slot_buffer == NULL) ||
+        (disk_ops->release_write_slot_buffer == NULL)) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
     return AK_STATUS_SUCCESS;
 }
 
@@ -269,7 +299,6 @@ void AkDiskInitializeState(
     disk->State.DiskRuntimeId = 0ull;
     disk->State.ReadWorkersRunning = FALSE;
     disk->State.WriteWorkersRunning = FALSE;
-    disk->State.AckFlusherRunning = FALSE;
     disk->State.LastError = AK_STATUS_SUCCESS;
 }
 

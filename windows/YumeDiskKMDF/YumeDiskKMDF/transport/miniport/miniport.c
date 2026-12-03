@@ -48,11 +48,11 @@ ControlSendPreparedMiniportBuffer(
     _Inout_updates_bytes_(IoctlBufferSize) PUCHAR IoctlBuffer,
     _In_ ULONG IoctlBufferSize,
     _In_ ULONG TimeoutMs,
+    _Out_ PIO_STATUS_BLOCK IoStatus,
     _Out_ ULONG* BytesReturned
 )
 {
     PSRB_IO_CONTROL srbIoControl;
-    IO_STATUS_BLOCK ioStatus;
     NTSTATUS status;
     ULONG transferLength;
     PYUMEDISK_MESSAGE message;
@@ -63,6 +63,7 @@ ControlSendPreparedMiniportBuffer(
         EventHandle == NULL ||
         Buffer == NULL ||
         IoctlBuffer == NULL ||
+        IoStatus == NULL ||
         BufferCapacity < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
         BufferCapacity > MAXULONG - sizeof(SRB_IO_CONTROL) ||
         IoctlBufferSize < sizeof(SRB_IO_CONTROL) + BufferCapacity ||
@@ -72,6 +73,7 @@ ControlSendPreparedMiniportBuffer(
     }
 
     RtlZeroMemory(IoctlBuffer, IoctlBufferSize);
+    RtlZeroMemory(IoStatus, sizeof(*IoStatus));
     srbIoControl = (PSRB_IO_CONTROL)IoctlBuffer;
     srbIoControl->HeaderLength = sizeof(SRB_IO_CONTROL);
     srbIoControl->Timeout = YUMEDISK_MINIPORT_TIMEOUT_SEC;
@@ -85,7 +87,7 @@ ControlSendPreparedMiniportBuffer(
         EventHandle,
         NULL,
         NULL,
-        &ioStatus,
+        IoStatus,
         IOCTL_SCSI_MINIPORT,
         IoctlBuffer,
         IoctlBufferSize,
@@ -101,18 +103,18 @@ ControlSendPreparedMiniportBuffer(
         }
         status = ZwWaitForSingleObject(EventHandle, FALSE, &timeout);
         if (NT_SUCCESS(status)) {
-            status = ioStatus.Status;
+            status = IoStatus->Status;
         }
     } else if (NT_SUCCESS(status)) {
-        status = ioStatus.Status;
+        status = IoStatus->Status;
     }
 
     if (NT_SUCCESS(status)) {
-        if (ioStatus.Information < sizeof(SRB_IO_CONTROL) + YUMEDISK_MESSAGE_BASE_SIZE) {
+        if (IoStatus->Information < sizeof(SRB_IO_CONTROL) + YUMEDISK_MESSAGE_BASE_SIZE) {
             status = STATUS_DEVICE_PROTOCOL_ERROR;
         } else {
             transferLength = (ULONG)min(
-                (ULONG_PTR)(ioStatus.Information - sizeof(SRB_IO_CONTROL)),
+                (ULONG_PTR)(IoStatus->Information - sizeof(SRB_IO_CONTROL)),
                 (ULONG_PTR)BufferCapacity);
             RtlCopyMemory(Buffer, srbIoControl + 1, transferLength);
             *BytesReturned = transferLength;
@@ -143,6 +145,7 @@ ControlSendMiniportBuffer(
 {
     ULONG ioctlBufferSize;
     PUCHAR ioctlBuffer;
+    PIO_STATUS_BLOCK statusBlock;
     OBJECT_ATTRIBUTES eventAttributes;
     HANDLE eventHandle;
     NTSTATUS status;
@@ -164,6 +167,14 @@ ControlSendMiniportBuffer(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    /* 用池内存而不是栈：这条 IRP 可能挂起，超时返回后 I/O manager 仍会在完成时
+       写入 IO_STATUS_BLOCK。 */
+    statusBlock = (PIO_STATUS_BLOCK)ControlAlloc(sizeof(*statusBlock));
+    if (statusBlock == NULL) {
+        ControlFree(ioctlBuffer);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
     InitializeObjectAttributes(
         &eventAttributes,
         NULL,
@@ -177,6 +188,7 @@ ControlSendMiniportBuffer(
         NotificationEvent,
         FALSE);
     if (!NT_SUCCESS(status)) {
+        ControlFree(statusBlock);
         ControlFree(ioctlBuffer);
         return status;
     }
@@ -190,14 +202,16 @@ ControlSendMiniportBuffer(
         ioctlBuffer,
         ioctlBufferSize,
         TimeoutMs,
+        statusBlock,
         BytesReturned);
 
     ZwClose(eventHandle);
     if (status == STATUS_TIMEOUT) {
-        /* IRP 可能还在写 ioctlBuffer：不释放它。事件对象由 IRP 持有引用，
-           关闭句柄不会提前回收。 */
+        /* IRP 可能还在写 ioctlBuffer 和 statusBlock：两者都不释放。事件对象由
+           IRP 持有引用，关闭句柄不会提前回收。 */
         return STATUS_TIMEOUT;
     }
+    ControlFree(statusBlock);
     ControlFree(ioctlBuffer);
     return status;
 }
@@ -279,7 +293,7 @@ ControlOpenMiniportHandle(
     while (*current != UNICODE_NULL) {
         UNICODE_STRING deviceName;
         OBJECT_ATTRIBUTES attributes;
-        IO_STATUS_BLOCK ioStatus;
+        IO_STATUS_BLOCK createStatus;
         HANDLE handle;
         PFILE_OBJECT fileObject;
         PDEVICE_OBJECT deviceObject;
@@ -297,7 +311,7 @@ ControlOpenMiniportHandle(
             &handle,
             GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
             &attributes,
-            &ioStatus,
+            &createStatus,
             NULL,
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -439,10 +453,12 @@ ControlProxyCommand(
         commandBuffer->IoctlBuffer,
         commandBuffer->IoctlBufferSize,
         CTRL_MINIPORT_SEND_TIMEOUT_MS,
+        &commandBuffer->IoStatus,
         BytesReturned);
 
     if (status == STATUS_TIMEOUT) {
-        /* 挂起的 IRP 仍可能写入池里的 IoctlBuffer，不能把它还给池。 */
+        /* 挂起的 IRP 仍可能写入池里的 IoctlBuffer 和 IoStatus，不能把对象
+           还给池；Abandon 会连同对象一起保留。 */
         ControlTransportRuntimeAbandonSyncCommandBuffer(commandBuffer);
     } else {
         ControlTransportRuntimeReleaseSyncCommandBuffer(commandBuffer);

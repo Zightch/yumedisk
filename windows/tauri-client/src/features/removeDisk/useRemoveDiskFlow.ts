@@ -23,7 +23,9 @@ interface PendingDeleteNotice {
 }
 
 export function useRemoveDiskFlow(options: {
-  actionLoadingDiskId: { value: string | null };
+  actionLoadingDiskIds: { value: Record<string, true> };
+  startAction: (localDiskId: string) => void;
+  finishAction: (localDiskId: string) => void;
   loadHomeDiskList: (options?: { showLoading?: boolean }) => Promise<unknown>;
 }) {
   const pendingNotices = new Map<string, PendingDeleteNotice>();
@@ -117,6 +119,10 @@ export function useRemoveDiskFlow(options: {
   }
 
   async function removeDisk(disk: HomeDiskListItem): Promise<void> {
+    if (options.actionLoadingDiskIds.value[disk.localDiskId]) {
+      return;
+    }
+
     try {
       await ElMessageBox.confirm(
         `确认删除 ${disk.diskName}？删除后可以在左下角通知中撤销。`,
@@ -137,7 +143,7 @@ export function useRemoveDiskFlow(options: {
       throw error;
     }
 
-    options.actionLoadingDiskId.value = disk.localDiskId;
+    options.startAction(disk.localDiskId);
 
     try {
       const response = await deleteDisk({ localDiskId: disk.localDiskId });
@@ -152,7 +158,7 @@ export function useRemoveDiskFlow(options: {
     } catch (error) {
       ElMessage.error(getErrorMessage(error));
     } finally {
-      options.actionLoadingDiskId.value = null;
+      options.finishAction(disk.localDiskId);
     }
   }
 

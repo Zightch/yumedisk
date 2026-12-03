@@ -286,7 +286,8 @@ fn parse_cache_config_args_updates_partial_fields() {
         CacheConfigCommand::Update(defaults) => {
             assert_eq!(defaults.fifo_capacity_blocks, 16);
             assert_eq!(defaults.lru_capacity_blocks, 768 * 8);
-            assert_eq!(defaults.flush_io_parallelism, 64);
+            // 与 cache::DEFAULT_FLUSH_IO_PARALLELISM 保持一致。
+            assert_eq!(defaults.flush_io_parallelism, 4);
             assert_eq!(defaults.readahead_bytes, 32 * 1024);
             assert_eq!(defaults.large_read_bypass_bytes, 64 * 1024);
             assert_eq!(defaults.large_write_bypass_bytes, 64 * 1024);
@@ -307,7 +308,8 @@ fn parse_cache_config_args_updates_scan_interval() {
     match parsed {
         CacheConfigCommand::Update(defaults) => {
             assert_eq!(defaults.dirty_scan_interval, Duration::from_millis(2000));
-            assert_eq!(defaults.flush_io_parallelism, 64);
+            // 与 cache::DEFAULT_FLUSH_IO_PARALLELISM 保持一致。
+            assert_eq!(defaults.flush_io_parallelism, 4);
             assert_eq!(defaults.flush_merge_ttl, Duration::from_secs(3));
         }
         other => panic!("unexpected cache config command: {:?}", other),

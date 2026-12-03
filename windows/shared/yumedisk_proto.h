@@ -39,7 +39,8 @@ typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandRemoveAllDisks = 5,
     YumeDiskCommandHeartbeat = 6,
     YumeDiskCommandNotifyDataChanged = 7,
-    YumeDiskCommandWriteAckBatch = 23,
+    /* 23 曾是独立的写 ack 命令，已删除；写 ack 只随 WRITE_BATCH 携带。
+       命令号 23 保留为空洞，不得重用。 */
     YumeDiskCommandCancelSlot = 25,
     YumeDiskCommandPostEventSlot = 27,
     YumeDiskCommandSubmitEventSlot = 28,
@@ -241,10 +242,10 @@ typedef struct _YUMEDISK_WRITE_SLOT_HEADER {
 
    The request body carries the acks of the slots this poster staged since its
    last post, exactly like the read batch. Settling them here rather than in a
-   separate WriteAckBatch command removes a thread hop and a round trip from the
-   per-write completion chain, which is what the Q1T1 row is made of. The
-   standalone WriteAckBatch command stays supported for anyone that has acks
-   without a post to ride on.
+   separate command removes a thread hop and a round trip from the per-write
+   completion chain, which is what the Q1T1 row is made of. This piggyback is
+   the only write-ack entry: the standalone write-ack command is gone and its
+   command number stays reserved.
 
    Slot i starts at KernelVa + sizeof(RESULT) + i * SlotCapacity and is written
    exactly like a single posted write slot (header plus fragment). A batch
@@ -322,40 +323,15 @@ typedef struct _YUMEDISK_WRITE_ACK_RANGE {
 
 #define YUMEDISK_WRITE_ACK_FLAG_DIRECT 0x00000001u
 
-typedef struct _YUMEDISK_WRITE_ACK_BATCH {
-    UINT32 RangeCount;
-    UINT32 Reserved;
-    YUMEDISK_WRITE_ACK_RANGE Ranges[1];
-} YUMEDISK_WRITE_ACK_BATCH, *PYUMEDISK_WRITE_ACK_BATCH;
-
-#define YUMEDISK_WRITE_ACK_BATCH_BASE_SIZE FIELD_OFFSET(YUMEDISK_WRITE_ACK_BATCH, Ranges)
-#define YUMEDISK_WRITE_ACK_BATCH_SIZE(_rangeCount) \
-    (YUMEDISK_WRITE_ACK_BATCH_BASE_SIZE + ((_rangeCount) * sizeof(YUMEDISK_WRITE_ACK_RANGE)))
-
 /* Request-body size of a write batch: the header plus its piggybacked acks.
    Distinct from YUMEDISK_WRITE_BATCH_SIZE, which sizes the output buffer. */
 #define YUMEDISK_WRITE_BATCH_REQUEST_SIZE(_ackCount) \
     (YUMEDISK_WRITE_BATCH_BASE_SIZE + ((_ackCount) * sizeof(YUMEDISK_WRITE_ACK_RANGE)))
 
-/* Upper bound on one ack batch. The miniport keeps the failure entries of a
-   batch on the stack, so it never allocates non-paged pool per ack; the host's
-   AckBatchMaxRanges must not exceed this. */
+/* Upper bound on one write-ack batch in the legacy host configuration. The
+   standalone command that consumed the per-range failure list is gone; the
+   limit remains because AckBatchMaxRanges is still validated against it. */
 #define YUMEDISK_WRITE_ACK_MAX_RANGES 128
-
-typedef struct _YUMEDISK_WRITE_ACK_FAILURE {
-    UINT32 RangeIndex;
-    LONG Status;
-} YUMEDISK_WRITE_ACK_FAILURE, *PYUMEDISK_WRITE_ACK_FAILURE;
-
-typedef struct _YUMEDISK_WRITE_ACK_BATCH_RESULT {
-    UINT32 FailureCount;
-    UINT32 Reserved;
-    YUMEDISK_WRITE_ACK_FAILURE Failures[1];
-} YUMEDISK_WRITE_ACK_BATCH_RESULT, *PYUMEDISK_WRITE_ACK_BATCH_RESULT;
-
-#define YUMEDISK_WRITE_ACK_BATCH_RESULT_BASE_SIZE FIELD_OFFSET(YUMEDISK_WRITE_ACK_BATCH_RESULT, Failures)
-#define YUMEDISK_WRITE_ACK_BATCH_RESULT_SIZE(_failureCount) \
-    (YUMEDISK_WRITE_ACK_BATCH_RESULT_BASE_SIZE + ((_failureCount) * sizeof(YUMEDISK_WRITE_ACK_FAILURE)))
 
 typedef enum _YUMEDISK_DISK_EVENT_KIND {
     YumeDiskDiskEventReserved0 = 0,

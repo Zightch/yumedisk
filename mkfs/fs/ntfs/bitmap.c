@@ -18,7 +18,7 @@ mkfs_status ntfs_build_volume_bitmap(const ntfs_plan* plan, uint8_t* bitmap) {
     uint64_t bitmap_bits;
 
     if ((plan == NULL) || (bitmap == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     memset(bitmap, 0, (size_t)plan->volume_bitmap_size);
@@ -35,14 +35,14 @@ mkfs_status ntfs_build_volume_bitmap(const ntfs_plan* plan, uint8_t* bitmap) {
     if (bitmap_bits > plan->total_clusters) {
         set_bitmap_range(bitmap, plan->total_clusters, (uint32_t)(bitmap_bits - plan->total_clusters));
     }
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 mkfs_status ntfs_build_mft_bitmap(const ntfs_plan* plan, uint8_t* bitmap) {
     uint32_t record_number;
 
     if ((plan == NULL) || (bitmap == NULL)) {
-        return MKFS_STATUS_INVALID_ARGUMENT;
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     memset(bitmap, 0, (size_t)plan->mft_bitmap_size);
@@ -51,7 +51,7 @@ mkfs_status ntfs_build_mft_bitmap(const ntfs_plan* plan, uint8_t* bitmap) {
             ntfs_mark_mft_record_used(bitmap, record_number);
         }
     }
-    return MKFS_STATUS_OK;
+    return IMG_STATUS_OK;
 }
 
 void ntfs_mark_mft_record_used(uint8_t* bitmap, uint32_t record_number) {

@@ -13,6 +13,48 @@
 
 用户态协议可以与 miniport 私有协议保持同构，但应保留清楚的结构划分。
 
+## 消息头
+
+所有命令共用一个固定 48 字节头：
+
+| 偏移 | 长度 | 字段 | 说明 |
+| --- | --- | --- | --- |
+| `0` | 4 | `Size` | 整条消息字节数（头 + payload） |
+| `4` | 4 | `Command` | 命令号 |
+| `8` | 4 | `Status` | 命令状态 |
+| `12` | 4 | `Reserved0` | 保留 |
+| `16` | 8 | `SessionId` | 控制会话标识 |
+| `24` | 8 | `TxId` | 批次标识；`CANCEL_SLOT` 按它取消整批 |
+| `32` | 4 | `TargetId` | 目标盘 |
+| `36` | 4 | `Flags` | 命令标志 |
+| `40` | 4 | `PayloadLength` | payload 字节数 |
+| `44` | 4 | `Reserved1` | 保留 |
+
+payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明的 payload。命令号固定位于头偏移 4（`Command`）；例如 `heartbeat=6`、`AdoptStagingAck=34`。
+
+## 命令号
+
+| 值 | 命令 | 入口 | 说明 |
+| --- | --- | --- | --- |
+| `1` | `QueryKmdfInfo` | App → KMDF | KMDF 版本查询，KMDF 本地应答 |
+| `2` | `QueryScsiInfo` | App → KMDF → SCSI | SCSI 签名与版本查询 |
+| `3` | `CreateDisk` | App → KMDF → SCSI | 建盘；携带 section 与读分片参数 |
+| `4` | `RemoveDisk` | App → KMDF → SCSI | 删除指定 target |
+| `5` | `RemoveAllDisks` | App → KMDF → SCSI | 删除全部盘 |
+| `6` | `Heartbeat` | App → KMDF | 会话保活，不转发给 SCSI |
+| `7` | `NotifyDataChanged` | App → KMDF → SCSI | 通知总线数据变化 |
+| `23` | 保留空洞 | — | 原独立写 ACK 命令，已删除，不得重用 |
+| `25` | `CancelSlot` | App → KMDF → SCSI | 按 `TxId` 取消整批读写槽 |
+| `27` | `PostEventSlot` | App → KMDF | 投递盘级事件槽请求 |
+| `28` | `SubmitEventSlot` | App → KMDF → SCSI | 提交盘级事件槽描述符 |
+| `30` | `AttachControl` | KMDF → SCSI | 注册控制端点 |
+| `31` | `DetachControl` | KMDF → SCSI | 取回控制端点 |
+| `32` | `ReadBatch` | App → KMDF → SCSI | 上一批读 ack + 本批读槽 |
+| `33` | `WriteBatch` | App → KMDF → SCSI | 上一批写 ack + 本批写槽 |
+| `34` | `AdoptStagingAck` | App → KMDF → SCSI | staging 接管结果 |
+
+`Command = 0` 是 `YumeDiskCommandInvalid`，不是有效命令。`8`–`22`、`24`、`26`、`29` 未分配；其中 `20`（PostReadSlot）、`21`（PostWriteSlot）、`22`（ReadAck）、`24`（SubmitSlot）是已删除的旧单槽命令，不得重用。KMDF → SCSI 的槽命令（`ReadBatch` / `WriteBatch` / `PostEventSlot` / `SubmitEventSlot` / `CancelSlot` / `AdoptStagingAck`）在 `AttachControl` 成功后走控制端点 `SubmitRoutine`；短控制命令与 `AttachControl` / `DetachControl` 走 miniport IOCTL。
+
 ### 短控制命令
 
 - `QUERY_KMDF_INFO`
@@ -28,15 +70,23 @@
 数据面命令只在本节定义：
 
 - `READ_BATCH`：一条命令同时携带上一批的 ack 和本批的读槽
-- `WRITE_BATCH`：一条命令同时携带上一批的 ack 和本批的写槽
-- `WRITE_ACK_BATCH`：单独提交写 fragment 的 ack
+- `WRITE_BATCH`：一条命令同时携带上一批的 ack 和本批的写槽；写 ack 只从这里进入
 - `CANCEL_SLOT`：按 `TxId` 取消整批读写槽
 - `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT`：每盘的盘级事件槽
 - `AdoptStagingAck`：应用把系统弹出要接管的 staging 记录移入自己的缓冲后，回给驱动的结果
 
+独立的 `WRITE_ACK_BATCH` 命令已删除；命令号 23 保留为空洞，写 ack 只随 `WRITE_BATCH` 携带。
+
 ### 私有 miniport 控制命令
 
 `ATTACH_CONTROL` / `DETACH_CONTROL` 只走 `YumeDiskKMDF <-> YumeDiskSCSI`，用来把控制端点（`SubmitRoutine` 及配套完成例程、detach 例程）交给 miniport 或取回。见 [architecture.md](./architecture.md) 的「设备发现」。
+
+## CREATE_DISK
+
+`CREATE_DISK` 的 payload 为 `YUMEDISK_CREATE_DISK`。除 `TargetId`、`SectorSize`、`ReadOnly`、`SectorCount`、`DiskSizeBytes` 和 `FriendlyName` 这些盘参数外，两个字段决定数据面走哪条路径：
+
+- `ReadSplitBytes`：读分片上限。`0` 表示不按该值拆分，一笔 READ 作为单个 fragment；非 `0` 时必须不小于 `SectorSize` 且按扇区对齐。`YumeDiskSCSI` 按它把一笔 READ 拆成多个 fragment，`AppKernel` 用同一个值作为每个读批载荷槽的 stride。
+- `MediaSection`：可写文件盘的 section 句柄。应用填入自己打开的 section handle；`YumeDiskKMDF` 校验对象类型并引用后，把字段替换为 `SECTION_OBJECT` 指针再转发；`YumeDiskSCSI` 把 section 映射进系统空间并从该视图直接服务读写 SRB。`0` 表示该盘继续走批量 slot/ack 路径。
 
 ## 盘级事件槽
 
@@ -184,9 +234,9 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
 - `DIRECT` 当前以 dense 内存盘为主：`MediaVa` 指向 `DenseMemoryMedia` 自己的缓冲区，AppKernel 通过 `target_ptr` 取到该地址。可写文件盘的写由它自己的 section + media worker 在 SRB 上直接完成，不经过这条 ack；只有退回批量路径（worker 未就绪、请求超过直通上限、reset 暂停）的写才可能用 `DIRECT`，此时 `MediaVa` 指向同一个文件映射
 - `DIRECT` 拷贝只在锁内确认该 range 首次结算成功之后执行；重复 ACK 或过期 ACK 在锁内被拒绝，不会修改介质
 
-## WRITE_ACK_BATCH
+## 写 ACK range
 
-写 ack 也可以走独立 batch。`WRITE_BATCH` 携带的 ack 先结算，再投批内写槽；没有写槽可搭的 ack 使用这条命令。
+写 ack 的唯一入口是 `WRITE_BATCH` 请求内的 ack 数组；独立的 `WRITE_ACK_BATCH` 命令已删除，命令号 23 保留为空洞。每个 range 的结构固定为：
 
 ```c
 typedef struct _YUMEDISK_WRITE_ACK_RANGE {
@@ -200,30 +250,13 @@ typedef struct _YUMEDISK_WRITE_ACK_RANGE {
     UINT32 DataLength; /* DIRECT 时拷贝字节数 */
     UINT32 Reserved;
 } YUMEDISK_WRITE_ACK_RANGE;
-
-typedef struct _YUMEDISK_WRITE_ACK_BATCH {
-    UINT32 RangeCount;
-    UINT32 Reserved;
-    YUMEDISK_WRITE_ACK_RANGE Ranges[1];
-} YUMEDISK_WRITE_ACK_BATCH;
-
-typedef struct _YUMEDISK_WRITE_ACK_FAILURE {
-    UINT32 RangeIndex;
-    LONG Status;
-} YUMEDISK_WRITE_ACK_FAILURE;
-
-typedef struct _YUMEDISK_WRITE_ACK_BATCH_RESULT {
-    UINT32 FailureCount;
-    UINT32 Reserved;
-    YUMEDISK_WRITE_ACK_FAILURE Failures[1];
-} YUMEDISK_WRITE_ACK_BATCH_RESULT;
 ```
 
 固定规则：
 
-- 写 ack 的入口是 `WRITE_BATCH` 请求内的 ack 数组，以及独立的 `WRITE_ACK_BATCH`
-- 每个 range 独立返回失败状态；单项失败不让整条控制命令失败
-- 如果对应系统 write 已经在 `SCSI` 侧被取消、remove 或 cleanup 清掉，late ack 由 `SCSI` 逐项判定 stale、cancelled、not found
+- `WRITE_BATCH` 先结算请求内的 ack，再投本批写槽
+- 微端口把本请求内被拒绝的 ack 数量与第一条失败状态写入 `YUMEDISK_WRITE_BATCH_RESULT.AckFailureCount` / `AckFailureStatus`；单项失败不让整条控制命令失败
+- 如果对应系统 write 已经在 `SCSI` 侧被取消、remove 或 cleanup 清掉，late ack 由 `SCSI` 判定 stale、cancelled、not found
 - ACK 必须校验 `EventId`、`SeqCount`、整数溢出、`TotalSeq`、`NextIssueSeq` 和重复 ACK
 - 只有 `AckedCount == TotalSeq` 时才能完成原始 WRITE SRB
 

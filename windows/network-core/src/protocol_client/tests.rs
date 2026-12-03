@@ -1,5 +1,7 @@
 use std::io::Cursor;
 
+use compact::VERSION_V1;
+
 use crate::config::NetworkRuntimeConfig;
 
 use super::{
@@ -275,11 +277,12 @@ fn read_and_write_requests_match_server_body_layout() {
         offset: 8,
         data: b"ABCD".to_vec(),
     }
-    .encode_request_with_config(
+    .encode_request_with_version(
         32,
         NetworkRuntimeConfig {
             compression_enabled: true,
         },
+        VERSION_V1,
     )
     .expect("write encode should succeed");
     assert_eq!(&write[HEADER_SIZE..HEADER_SIZE + 8], &8u64.to_be_bytes());
@@ -307,11 +310,12 @@ fn data_plane_raw_length_limit_matches_60kib_semantics() {
         offset: 8,
         data: incompressible_test_data(MAX_DATA_PLANE_RAW_BYTES as usize),
     }
-    .encode_request_with_config(
+    .encode_request_with_version(
         32,
         NetworkRuntimeConfig {
             compression_enabled: true,
         },
+        VERSION_V1,
     )
     .expect("write encode should succeed");
     assert_eq!(
@@ -333,11 +337,12 @@ fn data_plane_raw_length_limit_matches_60kib_semantics() {
         offset: 8,
         data: vec![0u8; MAX_DATA_PLANE_RAW_BYTES as usize + 1],
     }
-    .encode_request_with_config(
+    .encode_request_with_version(
         32,
         NetworkRuntimeConfig {
             compression_enabled: true,
         },
+        VERSION_V1,
     )
     .expect_err("write encode should fail");
     assert_eq!(write_error, ProtocolClientError::InvalidBody("io_length"));
@@ -357,8 +362,8 @@ fn read_response_rejects_unknown_compress_code() {
     }
     .encode(&[9, b'D', b'A', b'T', b'A']);
 
-    let error =
-        ReadAtResponse::decode_response(&payload, 41, 9, 4).expect_err("decode should fail");
+    let error = ReadAtResponse::decode_response_for_version(&payload, 41, 9, 4, VERSION_V1)
+        .expect_err("decode should fail");
     assert_eq!(
         error,
         ProtocolClientError::InvalidBody("read_response_compress")
@@ -372,11 +377,12 @@ fn write_request_uses_solid_byte_block_for_repeated_payload() {
         offset: 8,
         data: vec![0xCC; 2048],
     }
-    .encode_request_with_config(
+    .encode_request_with_version(
         32,
         NetworkRuntimeConfig {
             compression_enabled: true,
         },
+        VERSION_V1,
     )
     .expect("write encode should succeed");
 
@@ -392,11 +398,12 @@ fn write_request_uses_zstd_level_one_for_mid_sized_compressible_payload() {
         offset: 8,
         data: data.clone(),
     }
-    .encode_request_with_config(
+    .encode_request_with_version(
         32,
         NetworkRuntimeConfig {
             compression_enabled: true,
         },
+        VERSION_V1,
     )
     .expect("write encode should succeed");
 
@@ -414,11 +421,12 @@ fn write_request_uses_zstd_level_three_for_large_compressible_payload() {
         offset: 8,
         data: data.clone(),
     }
-    .encode_request_with_config(
+    .encode_request_with_version(
         32,
         NetworkRuntimeConfig {
             compression_enabled: true,
         },
+        VERSION_V1,
     )
     .expect("write encode should succeed");
 
@@ -436,11 +444,12 @@ fn write_request_falls_back_to_raw_when_compression_is_not_beneficial() {
         offset: 8,
         data: data.clone(),
     }
-    .encode_request_with_config(
+    .encode_request_with_version(
         32,
         NetworkRuntimeConfig {
             compression_enabled: true,
         },
+        VERSION_V1,
     )
     .expect("write encode should succeed");
 
@@ -456,11 +465,12 @@ fn write_request_disables_zstd_when_runtime_compression_is_off() {
         offset: 8,
         data: data.clone(),
     }
-    .encode_request_with_config(
+    .encode_request_with_version(
         32,
         NetworkRuntimeConfig {
             compression_enabled: false,
         },
+        VERSION_V1,
     )
     .expect("write encode should succeed");
 
@@ -475,11 +485,12 @@ fn write_request_keeps_solid_byte_when_runtime_compression_is_off() {
         offset: 8,
         data: vec![0xCC; 2048],
     }
-    .encode_request_with_config(
+    .encode_request_with_version(
         32,
         NetworkRuntimeConfig {
             compression_enabled: false,
         },
+        VERSION_V1,
     )
     .expect("write encode should succeed");
 
@@ -501,8 +512,8 @@ fn read_response_decodes_solid_byte_block() {
     }
     .encode(&[IO_COMPRESS_SOLID_BYTE, b'Q']);
 
-    let response =
-        ReadAtResponse::decode_response(&payload, 41, 9, 4096).expect("decode should work");
+    let response = ReadAtResponse::decode_response_for_version(&payload, 41, 9, 4096, VERSION_V1)
+        .expect("decode should work");
     assert_eq!(response.data, vec![b'Q'; 4096]);
 }
 
@@ -526,8 +537,9 @@ fn read_response_decodes_zstd_payloads() {
     }
     .encode(&body);
 
-    let response = ReadAtResponse::decode_response(&payload, 41, 9, raw.len() as u32)
-        .expect("decode should work");
+    let response =
+        ReadAtResponse::decode_response_for_version(&payload, 41, 9, raw.len() as u32, VERSION_V1)
+            .expect("decode should work");
     assert_eq!(response.data, raw);
 }
 
@@ -545,8 +557,8 @@ fn read_response_rejects_bad_solid_byte_length() {
     }
     .encode(&[IO_COMPRESS_SOLID_BYTE, b'A', b'B']);
 
-    let error =
-        ReadAtResponse::decode_response(&payload, 41, 9, 4).expect_err("decode should fail");
+    let error = ReadAtResponse::decode_response_for_version(&payload, 41, 9, 4, VERSION_V1)
+        .expect_err("decode should fail");
     assert_eq!(
         error,
         ProtocolClientError::InvalidBody("read_response_length")
@@ -567,8 +579,8 @@ fn read_response_rejects_bad_zstd_payload() {
     }
     .encode(&[IO_COMPRESS_ZSTD_1, 1, 2, 3, 4]);
 
-    let error =
-        ReadAtResponse::decode_response(&payload, 41, 9, 4).expect_err("decode should fail");
+    let error = ReadAtResponse::decode_response_for_version(&payload, 41, 9, 4, VERSION_V1)
+        .expect_err("decode should fail");
     assert_eq!(
         error,
         ProtocolClientError::InvalidBody("read_response_decompress")
@@ -594,8 +606,8 @@ fn read_response_rejects_decompressed_length_mismatch() {
     }
     .encode(&body);
 
-    let error =
-        ReadAtResponse::decode_response(&payload, 41, 9, 8).expect_err("decode should fail");
+    let error = ReadAtResponse::decode_response_for_version(&payload, 41, 9, 8, VERSION_V1)
+        .expect_err("decode should fail");
     assert_eq!(
         error,
         ProtocolClientError::InvalidBody("read_response_length")
@@ -681,8 +693,8 @@ fn gateway_error_status_is_mapped_without_body_guessing() {
     }
     .encode(&[]);
 
-    let error =
-        ReadAtResponse::decode_response(&payload, 41, 9, 16).expect_err("decode should fail");
+    let error = ReadAtResponse::decode_response_for_version(&payload, 41, 9, 16, VERSION_V1)
+        .expect_err("decode should fail");
     assert_eq!(
         error,
         ProtocolClientError::GatewayStatus(ProtocolStatusCode::ErrIoOutOfRange)

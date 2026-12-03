@@ -122,7 +122,7 @@ function formatCapacityText(value: number, readOnly: boolean): string {
   min-width: 28px;
   padding: 4px 8px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--bg-surface-selected);
   font-size: 12px;
 }
 
@@ -146,8 +146,8 @@ function formatCapacityText(value: number, readOnly: boolean): string {
   gap: 8px;
   padding: 14px 18px;
   border-radius: 18px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-soft);
 }
 
 .network-draft-card__main {
@@ -169,7 +169,7 @@ function formatCapacityText(value: number, readOnly: boolean): string {
 
 .network-draft-card__disk-id {
   margin: 10px 0 0;
-  color: rgba(255, 255, 255, 0.88);
+  color: var(--text-regular);
   font-size: 14px;
   line-height: 1.3;
   word-break: break-all;
@@ -184,7 +184,7 @@ function formatCapacityText(value: number, readOnly: boolean): string {
 
 .network-draft-card__error {
   margin: 0;
-  color: #fca5a5;
+  color: var(--danger);
   font-size: 12px;
   line-height: 1.4;
 }
@@ -195,25 +195,25 @@ function formatCapacityText(value: number, readOnly: boolean): string {
   height: 32px;
   padding: 0;
   border-radius: 8px;
-  border-color: rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.04);
-  color: rgba(255, 255, 255, 0.72);
+  border-color: var(--border-soft);
+  background: var(--bg-surface-selected);
+  color: var(--text-secondary);
   box-shadow: none;
 }
 
 .network-draft-card__remove.el-button:hover:not(.is-disabled),
 .network-draft-card__remove.el-button:focus-visible:not(.is-disabled) {
-  border-color: rgba(248, 113, 113, 0.42);
-  background: rgba(248, 113, 113, 0.12);
-  color: #fca5a5;
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
 }
 
 .network-draft-card__remove.el-button.is-loading,
 .network-draft-card__remove.el-button.is-loading:hover,
 .network-draft-card__remove.el-button.is-loading:focus-visible {
-  border-color: rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.04);
-  color: rgba(255, 255, 255, 0.72);
+  border-color: var(--border-soft);
+  background: var(--bg-surface-selected);
+  color: var(--text-secondary);
 }
 
 .network-draft-card__remove .el-icon {
