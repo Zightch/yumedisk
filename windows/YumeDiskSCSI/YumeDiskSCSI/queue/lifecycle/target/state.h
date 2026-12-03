@@ -23,3 +23,14 @@ DiskFreeQueuedState(
     _In_ PVOID DeviceExtension,
     _In_ NTSTATUS Status
 );
+
+/* Cleanup 用：ExpectedInstances 非 NULL 时只处理实例号仍匹配的 target。
+   DiskHandleRemoveAllDisks 在 deactivate 前给每个 target 取快照，之后如果
+   并发 CreateDisk 复用了该 target，旧 sweep 不得摘除或重置新实例的队列。
+   NULL 表示不校验实例，供 adapter 卸载路径使用。 */
+VOID
+DiskFreeQueuedStateForInstances(
+    _In_ PVOID DeviceExtension,
+    _In_opt_ const UINT64* ExpectedInstances,
+    _In_ NTSTATUS Status
+);

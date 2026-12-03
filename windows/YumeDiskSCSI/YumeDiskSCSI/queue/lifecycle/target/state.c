@@ -105,9 +105,58 @@ DiskInitializeQueueState(
    adapter 卸载路径上跑在 PASSIVE；两种情况下 completion 都在所有锁外调用，
    IRQL 不高于 DISPATCH，符合 DiskCompleteSlot / DiskCompleteWriteBatch 的
    要求。 */
+#if DBG
+#define YUMEDISK_CLOSE_SWEEP_BUGCHECK_CODE 0xE2u
+#define YUMEDISK_CLOSE_SWEEP_SIGNATURE 'YDCS'
+
+/* Debug-only sweep audit. Called with InstanceLock held, after the posted
+   batches were detached and before the queues are reset. Every queue must be
+   empty and every pending count zero; a residual means the cleanup path lost
+   an owner and the driver would otherwise reset the evidence away. Queue locks
+   are taken in the normal InstanceLock -> queue order. */
+static
+ULONG
+DiskCheckSweepResidualLocked(
+    _In_ PYUME_DISK Disk
+)
+{
+    ULONG residual;
+    KIRQL oldIrql;
+
+    residual = 0u;
+
+    KeAcquireSpinLock(&Disk->Queue.ReadQueueLock, &oldIrql);
+    if (!IsListEmpty(&Disk->Queue.PostedReadBatches)) {
+        residual |= 0x01u;
+    }
+    if (!IsListEmpty(&Disk->Queue.PendingReads)) {
+        residual |= 0x02u;
+    }
+    if (Disk->Queue.PendingReadCount != 0) {
+        residual |= 0x04u;
+    }
+    KeReleaseSpinLock(&Disk->Queue.ReadQueueLock, oldIrql);
+
+    KeAcquireSpinLock(&Disk->Queue.WriteQueueLock, &oldIrql);
+    if (!IsListEmpty(&Disk->Queue.PostedWriteBatches)) {
+        residual |= 0x10u;
+    }
+    if (!IsListEmpty(&Disk->Queue.PendingWrites)) {
+        residual |= 0x20u;
+    }
+    if (Disk->Queue.PendingWriteCount != 0) {
+        residual |= 0x40u;
+    }
+    KeReleaseSpinLock(&Disk->Queue.WriteQueueLock, oldIrql);
+
+    return residual;
+}
+#endif
+
 VOID
-DiskFreeQueuedState(
+DiskFreeQueuedStateForInstances(
     _In_ PVOID DeviceExtension,
+    _In_opt_ const UINT64* ExpectedInstances,
     _In_ NTSTATUS Status
 )
 {
@@ -119,23 +168,58 @@ DiskFreeQueuedState(
     for (index = 0; index < extension->MaxTargets; ++index) {
         LIST_ENTRY readBatches;
         LIST_ENTRY writeBatches;
+        UINT64 expectedInstance;
+        BOOLEAN touched;
 
         InitializeListHead(&readBatches);
         InitializeListHead(&writeBatches);
+        expectedInstance = (ExpectedInstances != NULL) ? ExpectedInstances[index] : 0ull;
+        touched = FALSE;
 
         KeAcquireSpinLock(&extension->Disk[index].InstanceLock, &oldIrql);
-        DiskDetachPostedBatchesLocked(
-            &extension->Disk[index],
-            &readBatches,
-            &writeBatches);
-        DiskResetQueueTargetStateLocked(&extension->Disk[index]);
+        if (DiskInstanceIsCurrent(&extension->Disk[index], expectedInstance)) {
+            DiskDetachPostedBatchesLocked(
+                &extension->Disk[index],
+                &readBatches,
+                &writeBatches);
+#if DBG
+            {
+                ULONG residual = DiskCheckSweepResidualLocked(&extension->Disk[index]);
+
+                if (residual != 0u) {
+                    /* Keep the queues intact in the dump: this is the state the
+                       sweep should have emptied. Parameter 2 is the target,
+                       parameter 3 the residual bitmask. */
+                    KeBugCheckEx(
+                        YUMEDISK_CLOSE_SWEEP_BUGCHECK_CODE,
+                        (ULONG_PTR)YUMEDISK_CLOSE_SWEEP_SIGNATURE,
+                        (ULONG_PTR)index,
+                        (ULONG_PTR)residual,
+                        0);
+                }
+            }
+#endif
+            DiskResetQueueTargetStateLocked(&extension->Disk[index]);
+            touched = TRUE;
+        }
         KeReleaseSpinLock(&extension->Disk[index].InstanceLock, oldIrql);
 
-        /* 完成会回调 KMDF，必须在 InstanceLock 和队列锁之外。 */
-        DiskCompleteDetachedPostedBatches(
-            DeviceExtension,
-            &readBatches,
-            &writeBatches,
-            Status);
+        if (touched) {
+            /* 完成会回调 KMDF，必须在 InstanceLock 和队列锁之外。 */
+            DiskCompleteDetachedPostedBatches(
+                DeviceExtension,
+                &readBatches,
+                &writeBatches,
+                Status);
+        }
     }
+}
+
+VOID
+DiskFreeQueuedState(
+    _In_ PVOID DeviceExtension,
+    _In_ NTSTATUS Status
+)
+{
+    DiskFreeQueuedStateForInstances(DeviceExtension, NULL, Status);
 }

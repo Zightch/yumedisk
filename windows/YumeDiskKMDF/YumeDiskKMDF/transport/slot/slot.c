@@ -55,8 +55,7 @@ ControlCompleteAsyncSlotRequest(
 
 /* 唯一的完成所有权。0 表示提交路径还持有对象（submit() 尚未返回）；2 表示
    回调先运行、把完成留给提交路径；1 表示提交路径已经带着 STATUS_PENDING
-   返回，把对象交给回调或 abandon 路径收尾。三条路径都把目标状态抢成 3，
-   只有一个能成功。 */
+   返回，把对象交给回调收尾。三条路径都把目标状态抢成 3，只有一个能成功。 */
 static
 BOOLEAN
 ControlTryClaimAsyncSlotCompletion(
@@ -183,7 +182,7 @@ ControlSubmitSlotMessage(
     }
 
     /* CompletionState 由 AcquireSlotRequest 重置为 0；这里不再直接写，避免把
-       abandon 路径刚认领的 3 覆盖回 0。 */
+       已经认领完成的 3 覆盖回 0。 */
     AsyncRequest->CompletionStatus = STATUS_UNSUCCESSFUL;
     (VOID)InterlockedExchange64(&AsyncRequest->ActiveToken, (LONG64)token);
 
@@ -198,7 +197,7 @@ ControlSubmitSlotMessage(
         /* 这次 CAS 只在 submit() 返回之后执行，它就是所有权转移点：
            0 → 1 把对象交给回调（回调看到 1 后完成并回池）；读到 2 说明回调
            先运行并把结果留在 CompletionStatus，由提交线程收尾；读到 3 说明
-           force/abandon 已经完成。无论哪条分支，回池都不早于 submit() 返回。 */
+           另一个 owner 已经完成。无论哪条分支，回池都不早于 submit() 返回。 */
         ownerState = InterlockedCompareExchange(&AsyncRequest->CompletionState, 1, 0);
         if (ownerState == 2) {
             (VOID)ControlSettleAsyncSlotRequest(
@@ -210,7 +209,7 @@ ControlSubmitSlotMessage(
         if (ownerState == 0) {
             return STATUS_PENDING;
         }
-        /* 3：force/abandon 已经完成这个请求。 */
+        /* 3：另一个 owner 已经完成这个请求。 */
         return STATUS_SUCCESS;
     }
 
@@ -223,36 +222,6 @@ ControlSubmitSlotMessage(
         ownerState == 2 ? AsyncRequest->CompletionStatus : status,
         TRUE);
     return STATUS_SUCCESS;
-}
-
-/* 关闭预算用完后，由 abandon 路径调用。目标不是尽快完成请求，而是让 miniport
-   手里的输出缓冲继续有效：METHOD_OUT_DIRECT 的输出缓冲由 I/O manager 在 IRP
-   完成时释放，所以一旦完成，miniport 后续的写就落在已释放的映射上。
-   按 CompletionState 区分：
-   - 1：submit() 已返回 STATUS_PENDING，token 在 miniport 手里。只清 token，
-        WDFREQUEST 连同 IRP 一起保留，不完成、不回池。buffer 与系统映射随 IRP
-        一直有效；miniport 的迟到回调因为 token 已清而变成空操作。
-   - 0 / 2：提交路径仍拥有对象（submit() 还没返回，或回调把结果留给了提交
-        路径）。这里不碰，由提交路径自己收尾；只有它知道 miniport 是否保留了
-        token。
-   - 3：另一个 owner 已经完成，不能再动。
-   保留的请求不归还对象池，runtime 内存也不释放：miniport 可能仍持有 owner
-   指针和 KernelVa。 */
-VOID
-ControlAbandonAsyncSlotRequest(
-    _Inout_opt_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
-)
-{
-    LONG state;
-
-    if (SlotRequest == NULL) {
-        return;
-    }
-
-    state = InterlockedCompareExchange(&SlotRequest->CompletionState, 0, 0);
-    if (state == 1) {
-        (VOID)InterlockedExchange64(&SlotRequest->ActiveToken, 0);
-    }
 }
 
 static

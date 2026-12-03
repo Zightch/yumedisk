@@ -2,6 +2,7 @@
 
 #include "slot/slot.h"
 #include "..\core\memory.h"
+#include "..\session\close\fault.h"
 
 #define CTRL_TRANSPORT_SLOT_POOL_HARD_LIMIT 1024
 #define CTRL_TRANSPORT_SYNC_POOL_HARD_LIMIT 256
@@ -351,8 +352,9 @@ ControlTransportRuntimeDeleteLocks(
     }
 }
 
-/* 等待活动请求归零，最多等 TimeoutMs。ActiveZeroEvent 是通知事件，计数只在
-   关闭开始后单调下降，所以一次有界等待就足以判断。 */
+/* 等待活动请求归零。TimeoutMs 是 debug 阶段的检测窗口；release 传
+   CTRL_WAIT_INFINITE_MS，表示没有截止时间。返回 FALSE 只会在 debug 的真实
+   超时发生。 */
 static
 BOOLEAN
 ControlTransportRuntimeDrainActive(
@@ -361,68 +363,34 @@ ControlTransportRuntimeDrainActive(
 )
 {
     LARGE_INTEGER timeout;
+    PLARGE_INTEGER timeoutPtr;
     NTSTATUS waitStatus;
 
     if (InterlockedCompareExchange(&Runtime->ActiveCount, 0, 0) == 0) {
         return TRUE;
     }
 
-    if (TimeoutMs == 0) {
+    if (TimeoutMs == CTRL_WAIT_INFINITE_MS) {
+        timeoutPtr = NULL;
+    } else if (TimeoutMs == 0) {
         timeout.QuadPart = 0;
+        timeoutPtr = &timeout;
     } else {
         timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000ll);
+        timeoutPtr = &timeout;
     }
     waitStatus = KeWaitForSingleObject(
         &Runtime->ActiveZeroEvent,
         Executive,
         KernelMode,
         FALSE,
-        &timeout);
+        timeoutPtr);
     if (waitStatus == STATUS_TIMEOUT &&
         InterlockedCompareExchange(&Runtime->ActiveCount, 0, 0) != 0) {
         return FALSE;
     }
 
     return TRUE;
-}
-
-/* 关闭预算用完后，把活动表里的 slot 交给 abandon 收尾。已经交给 miniport 的
-   请求只清 token、保持 pending，让输出缓冲随 IRP 继续有效；对象不还回池，
-   runtime 内存也不释放：miniport 可能仍持有 owner 指针。 */
-static
-VOID
-ControlTransportRuntimeAbandonActive(
-    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime
-)
-{
-    LIST_ENTRY local;
-    PLIST_ENTRY entry;
-
-    InitializeListHead(&local);
-    WdfSpinLockAcquire(Runtime->ActiveListLock);
-    entry = Runtime->ActiveList.Flink;
-    while (entry != &Runtime->ActiveList) {
-        PLIST_ENTRY next;
-        PCTRL_ASYNC_SLOT_REQUEST slotRequest;
-
-        next = entry->Flink;
-        slotRequest = CONTAINING_RECORD(entry, CTRL_ASYNC_SLOT_REQUEST, PoolLink);
-        RemoveEntryList(entry);
-        /* 与正常释放共享 ActiveListed：双方都只在把节点移出活动表后清标志，
-           竞争的一方看到 FALSE 就不会再移除同一个节点。 */
-        slotRequest->ActiveListed = FALSE;
-        InsertTailList(&local, entry);
-        entry = next;
-    }
-    WdfSpinLockRelease(Runtime->ActiveListLock);
-
-    while (!IsListEmpty(&local)) {
-        PCTRL_ASYNC_SLOT_REQUEST slotRequest;
-
-        entry = RemoveHeadList(&local);
-        slotRequest = CONTAINING_RECORD(entry, CTRL_ASYNC_SLOT_REQUEST, PoolLink);
-        ControlAbandonAsyncSlotRequest(slotRequest);
-    }
 }
 
 NTSTATUS
@@ -511,7 +479,7 @@ ControlTransportRuntimeBeginClose(
     InterlockedExchange(&runtime->State, CtrlTransportRuntimeClosing);
 }
 
-BOOLEAN
+VOID
 ControlTransportRuntimeStop(
     _Inout_ PCTRL_FILE_CONTEXT Context,
     _In_ ULONG TimeoutMs
@@ -520,29 +488,28 @@ ControlTransportRuntimeStop(
     PCTRL_TRANSPORT_RUNTIME runtime;
 
     if (Context == NULL) {
-        return TRUE;
+        return;
     }
 
     runtime = (PCTRL_TRANSPORT_RUNTIME)InterlockedExchangePointer(
         (PVOID volatile*)&Context->TransportRuntime,
         NULL);
     if (runtime == NULL) {
-        return TRUE;
+        return;
     }
 
     InterlockedExchange(&runtime->State, CtrlTransportRuntimeClosing);
     if (!ControlTransportRuntimeDrainActive(runtime, TimeoutMs)) {
-        /* 剩余预算不足以等完活动请求：abandon 它们并保留 runtime 内存。已经
-           交给 miniport 的请求连同 IRP 一起保留，见 ControlAbandonAsyncSlotRequest。
-           这些对象由系统重启回收，不随 file object 结束。 */
-        DbgPrintEx(
-            DPFLTR_IHVDRIVER_ID,
-            DPFLTR_ERROR_LEVEL,
-            "YumeDiskKMDF: runtime stop timed out, active=%ld\n",
+        /* Debug: the active table did not settle inside the detection window.
+           Release: TimeoutMs is infinite, so this is unreachable unless the
+           owner accounting itself is broken; the fault handler blocks instead
+           of leaking the runtime. */
+        ControlCloseFaultRecord(
+            Context,
+            CtrlCloseFaultTimeout,
+            CtrlCloseStageRuntimeStop,
+            STATUS_TIMEOUT,
             InterlockedCompareExchange(&runtime->ActiveCount, 0, 0));
-        InterlockedExchange(&runtime->State, CtrlTransportRuntimeStopped);
-        ControlTransportRuntimeAbandonActive(runtime);
-        return FALSE;
     }
 
     InterlockedExchange(&runtime->State, CtrlTransportRuntimeStopped);
@@ -550,33 +517,6 @@ ControlTransportRuntimeStop(
     ControlTransportRuntimeFreeSyncCommandPool(runtime);
     ControlTransportRuntimeDeleteLocks(runtime);
     ControlFree(runtime);
-    return TRUE;
-}
-
-/* 关闭预算用完后使用：abandon 活动表里的 slot，然后把 runtime 指针置空。
-   不释放池、锁和 runtime 本身：miniport 可能仍持有 owner 指针，这些内存
-   由系统重启回收。已交给 miniport 的请求保持 pending，输出缓冲随 IRP
-   一起有界泄漏。 */
-VOID
-ControlTransportRuntimeAbandon(
-    _Inout_ PCTRL_FILE_CONTEXT Context
-)
-{
-    PCTRL_TRANSPORT_RUNTIME runtime;
-
-    if (Context == NULL) {
-        return;
-    }
-
-    runtime = (PCTRL_TRANSPORT_RUNTIME)InterlockedExchangePointer(
-        (PVOID volatile*)&Context->TransportRuntime,
-        NULL);
-    if (runtime == NULL) {
-        return;
-    }
-
-    InterlockedExchange(&runtime->State, CtrlTransportRuntimeStopped);
-    ControlTransportRuntimeAbandonActive(runtime);
 }
 
 NTSTATUS

@@ -5,6 +5,7 @@
 #include "..\..\core\memory.h"
 #include "..\runtime.h"
 #include "..\slot\slot.h"
+#include "..\..\session\close\fault.h"
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSYSAPI
@@ -95,13 +96,19 @@ ControlSendPreparedMiniportBuffer(
         IoctlBufferSize);
     if (status == STATUS_PENDING) {
         LARGE_INTEGER timeout;
+        PLARGE_INTEGER timeoutPtr;
 
-        if (TimeoutMs == 0) {
-            timeout.QuadPart = 0;
+        if (TimeoutMs == CTRL_WAIT_INFINITE_MS) {
+            timeoutPtr = NULL;
         } else {
-            timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000ll);
+            if (TimeoutMs == 0) {
+                timeout.QuadPart = 0;
+            } else {
+                timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000ll);
+            }
+            timeoutPtr = &timeout;
         }
-        status = ZwWaitForSingleObject(EventHandle, FALSE, &timeout);
+        status = ZwWaitForSingleObject(EventHandle, FALSE, timeoutPtr);
         if (NT_SUCCESS(status)) {
             status = IoStatus->Status;
         }
@@ -588,16 +595,23 @@ ControlCloseMiniportHandle(
 {
     HANDLE handle;
     PFILE_OBJECT fileObject;
+    NTSTATUS detachStatus;
 
     if (Context == NULL) {
         return;
     }
 
-    if (ControlDetachMiniportEndpoint(Context, TimeoutMs) == STATUS_TIMEOUT) {
-        /* detach 的 IRP 还可能挂着：关闭句柄或解引用文件对象会让删除等待
-           它完成，这里只丢引用。 */
-        ControlAbandonMiniportHandle(Context);
-        return;
+    detachStatus = ControlDetachMiniportEndpoint(Context, TimeoutMs);
+    if (detachStatus == STATUS_TIMEOUT) {
+        /* Debug: detach did not return inside the detection window. Release:
+           TimeoutMs is infinite and this branch is unreachable unless the
+           miniport stopped answering, which is the documented hard hang. */
+        ControlCloseFaultRecord(
+            Context,
+            CtrlCloseFaultTimeout,
+            CtrlCloseStageDetachHandle,
+            detachStatus,
+            0);
     }
 
     handle = Context->MiniportHandle;
@@ -612,24 +626,6 @@ ControlCloseMiniportHandle(
     if (fileObject != NULL) {
         ObDereferenceObject(fileObject);
     }
-}
-
-/* 关闭消息超时：miniport 可能还挂着那条 IRP，关闭句柄或释放文件对象会让
-   删除等待 IRP 完成。这里只丢引用，不关闭、不解引用，保证当前线程能返回。 */
-VOID
-ControlAbandonMiniportHandle(
-    _Inout_ PCTRL_FILE_CONTEXT Context
-)
-{
-    if (Context == NULL) {
-        return;
-    }
-
-    Context->ControlSubmitRoutine = 0ull;
-    Context->ControlMiniportContext = 0ull;
-    Context->MiniportHandle = NULL;
-    Context->MiniportFileObject = NULL;
-    Context->MiniportDeviceObject = NULL;
 }
 
 typedef struct _CTRL_CLOSE_MESSAGE {
@@ -705,20 +701,29 @@ ControlSendSessionCleanupBounded(
 
     (VOID)IoCallDriver(Context->MiniportDeviceObject, irp);
 
-    if (TimeoutMs == 0) {
-        timeout.QuadPart = 0;
+    if (TimeoutMs == CTRL_WAIT_INFINITE_MS) {
+        waitStatus = KeWaitForSingleObject(
+            &message->DoneEvent,
+            Executive,
+            KernelMode,
+            FALSE,
+            NULL);
     } else {
-        timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000ll);
+        if (TimeoutMs == 0) {
+            timeout.QuadPart = 0;
+        } else {
+            timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000ll);
+        }
+        waitStatus = KeWaitForSingleObject(
+            &message->DoneEvent,
+            Executive,
+            KernelMode,
+            FALSE,
+            &timeout);
     }
-
-    waitStatus = KeWaitForSingleObject(
-        &message->DoneEvent,
-        Executive,
-        KernelMode,
-        FALSE,
-        &timeout);
     if (waitStatus == STATUS_TIMEOUT) {
-        /* IRP 可能仍会完成并写入这块内存：这里不释放，泄漏一次有界内存。 */
+        /* IRP 可能仍会完成并写入这块内存：这里不释放。debug 调用方随后
+           bugcheck；release 使用无限等待，不会走到这里。 */
         return STATUS_TIMEOUT;
     }
 

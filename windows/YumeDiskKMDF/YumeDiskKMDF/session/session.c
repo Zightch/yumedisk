@@ -3,13 +3,21 @@
 #include "..\device\friendly_name.h"
 #include "..\transport\runtime.h"
 #include "..\transport\transport.h"
+#include "close\fault.h"
 
 #define CTRL_SESSION_WATCHDOG_TIMEOUT_MS 10000u
-/* 一次关闭的总预算。实际入口只有 watchdog 和 EvtFileCleanup 两处；owner 在
-   清理消息、in-flight 计数、pending slot、runtime 和 detach 各阶段使用剩余
-   预算，预算用完直接 abandon。后到的关闭入口在 CloseDoneEvent 上等待，等待
-   使用自己的关闭预算。 */
+/* Debug builds bound each close stage and turn a timeout or a non-zero owner
+   count into a bugcheck with a snapshot. Release builds use
+   CTRL_WAIT_INFINITE_MS instead: the close path waits until the owner account
+   is settled, with no timeout, no abandon and no self-bugcheck. A genuine
+   close bug therefore shows up as the documented hard hang. */
 #define CTRL_SESSION_CLOSE_BUDGET_MS 5000u
+#define CTRL_SESSION_CLOSE_VERIFY_MS 1000u
+#if DBG
+#define CTRL_SESSION_CLOSE_STAGE_TIMEOUT_MS CTRL_SESSION_CLOSE_VERIFY_MS
+#else
+#define CTRL_SESSION_CLOSE_STAGE_TIMEOUT_MS CTRL_WAIT_INFINITE_MS
+#endif
 #define CTRL_SESSION_CLOSE_NORMAL 0u
 #define CTRL_SESSION_CLOSE_WATCHDOG 1u
 
@@ -70,6 +78,7 @@ ControlSessionCreateResources(
         FileContext->PendingSlotCount = 0;
         KeInitializeEvent(&FileContext->CloseDoneEvent, NotificationEvent, FALSE);
         RtlZeroMemory(FileContext->PendingEventSlots, sizeof(FileContext->PendingEventSlots));
+        RtlZeroMemory(&FileContext->CloseFault, sizeof(FileContext->CloseFault));
         InterlockedExchange(&FileContext->State, CtrlSessionStateInvalid);
         FileContext->TransportRuntime = NULL;
         FileContext->ControlSubmitRoutine = 0ull;
@@ -156,46 +165,39 @@ ControlSessionReferencePendingSlot(
     }
 }
 
-static
-LONGLONG
-ControlSessionRemainingMs(
-    _In_ LONGLONG Deadline
-)
-{
-    LONGLONG remaining;
-
-    remaining = Deadline - ControlSessionNow();
-    if (remaining <= 0) {
-        return 0;
-    }
-    return remaining / 10000;
-}
-
-/* 等到计数归零或关闭预算用完。超时返回 FALSE，调用方走强制收尾。 */
+/* 等到计数归零。TimeoutMs 是 debug 阶段的检测窗口；release 传
+   CTRL_WAIT_INFINITE_MS，表示没有截止时间，等到 owner 结清为止。返回 FALSE
+   只会在 debug 的真实超时发生；release 没有超时路径。 */
 static
 BOOLEAN
 ControlSessionDrainCounter(
     _Inout_ volatile LONG* Counter,
     _Inout_ PKEVENT ZeroEvent,
-    _In_ LONGLONG Deadline
+    _In_ ULONG TimeoutMs
 )
 {
+    LARGE_INTEGER timeout;
+    PLARGE_INTEGER timeoutPtr;
+
+    if (TimeoutMs == CTRL_WAIT_INFINITE_MS) {
+        timeoutPtr = NULL;
+    } else if (TimeoutMs == 0) {
+        timeout.QuadPart = 0;
+        timeoutPtr = &timeout;
+    } else {
+        timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000ll);
+        timeoutPtr = &timeout;
+    }
+
     while (InterlockedCompareExchange((volatile LONG*)Counter, 0, 0) != 0) {
-        LARGE_INTEGER timeout;
-        LONGLONG remainingMs;
         NTSTATUS waitStatus;
 
-        remainingMs = ControlSessionRemainingMs(Deadline);
-        if (remainingMs == 0) {
-            return FALSE;
-        }
-        timeout.QuadPart = -(remainingMs * 10000);
         waitStatus = KeWaitForSingleObject(
             ZeroEvent,
             Executive,
             KernelMode,
             FALSE,
-            &timeout);
+            timeoutPtr);
         if (waitStatus == STATUS_TIMEOUT &&
             InterlockedCompareExchange((volatile LONG*)Counter, 0, 0) != 0) {
             return FALSE;
@@ -209,26 +211,26 @@ static
 BOOLEAN
 ControlSessionDrainInFlightIo(
     _Inout_ PCTRL_FILE_CONTEXT FileContext,
-    _In_ LONGLONG Deadline
+    _In_ ULONG TimeoutMs
 )
 {
     return ControlSessionDrainCounter(
         &FileContext->InFlightRequestCount,
         &FileContext->InFlightZeroEvent,
-        Deadline);
+        TimeoutMs);
 }
 
 static
 BOOLEAN
 ControlSessionDrainPendingSlots(
     _Inout_ PCTRL_FILE_CONTEXT FileContext,
-    _In_ LONGLONG Deadline
+    _In_ ULONG TimeoutMs
 )
 {
     return ControlSessionDrainCounter(
         &FileContext->PendingSlotCount,
         &FileContext->PendingSlotZeroEvent,
-        Deadline);
+        TimeoutMs);
 }
 
 static
@@ -247,7 +249,9 @@ ControlSessionReleaseDeviceOpen(
 }
 
 /* 关闭的实际执行者。只有赢得选举的调用者进来；watchdog 和 EvtFileCleanup
-   都使用这一条路径，正常退出只是计数已经归零、不进入强制分支。 */
+   都使用这一条路径。debug 构建给每个阶段一个检测窗口，超时或计数不归零就
+   留下快照并 bugcheck；release 构建没有任何超时和 abandon，等到 owner 结清
+   才继续，清理真的卡死时关闭线程永久阻塞，表现为硬挂。 */
 static
 VOID
 ControlSessionCloseOwner(
@@ -255,53 +259,50 @@ ControlSessionCloseOwner(
     _In_ ULONG Source
 )
 {
-    LONGLONG deadline;
-    BOOLEAN drained;
+    ULONG cleanupTimeout;
+    ULONG verifyTimeout;
     NTSTATUS sendStatus;
 
-    deadline = ControlSessionNow() + ((LONGLONG)CTRL_SESSION_CLOSE_BUDGET_MS * 10000ll);
-    drained = TRUE;
+    FileContext->CloseSource = Source;
+
+#if DBG
+    cleanupTimeout = CTRL_SESSION_CLOSE_BUDGET_MS;
+    verifyTimeout = CTRL_SESSION_CLOSE_VERIFY_MS;
+#else
+    cleanupTimeout = CTRL_WAIT_INFINITE_MS;
+    verifyTimeout = CTRL_WAIT_INFINITE_MS;
+#endif
 
     ControlTransportRuntimeBeginClose(FileContext);
-    sendStatus = ControlSendSessionCleanupBounded(
-        FileContext,
-        (ULONG)ControlSessionRemainingMs(deadline));
-
+    sendStatus = ControlSendSessionCleanupBounded(FileContext, cleanupTimeout);
     if (sendStatus == STATUS_TIMEOUT) {
-        /* 关闭消息没有回来：不再尝试 detach，直接走 abandon。 */
-        drained = FALSE;
-    } else {
-        if (!ControlSessionDrainInFlightIo(FileContext, deadline)) {
-            drained = FALSE;
-        }
-        if (!ControlSessionDrainPendingSlots(FileContext, deadline)) {
-            drained = FALSE;
-        }
+        ControlCloseFaultRecord(
+            FileContext,
+            CtrlCloseFaultTimeout,
+            CtrlCloseStageCleanupSend,
+            sendStatus,
+            0);
     }
 
-    if (drained &&
-        ControlTransportRuntimeStop(
+    if (!ControlSessionDrainInFlightIo(FileContext, verifyTimeout)) {
+        ControlCloseFaultRecord(
             FileContext,
-            (ULONG)ControlSessionRemainingMs(deadline))) {
-        ControlCloseMiniportHandle(
-            FileContext,
-            (ULONG)ControlSessionRemainingMs(deadline));
-    } else {
-        /* 预算用完：完成活动表里的 slot。stop 超时时已经由它完成并置空
-           runtime 指针，这里的 Abandon 只会处理仍未排空的 runtime。池对象
-           不释放，由文件对象结束回收；这里只保证进程能继续退出。 */
-        DbgPrintEx(
-            DPFLTR_IHVDRIVER_ID,
-            DPFLTR_ERROR_LEVEL,
-            "YumeDiskKMDF: session close %lu timed out, inFlight=%ld pendingSlot=%ld\n",
-            Source,
-            InterlockedCompareExchange(&FileContext->InFlightRequestCount, 0, 0),
-            InterlockedCompareExchange(&FileContext->PendingSlotCount, 0, 0));
-        ControlTransportRuntimeAbandon(FileContext);
-        /* 关闭消息或 detach 的 IRP 可能还挂着：不能关 miniport 句柄或解引用
-           文件对象，否则删除会等 IRP 完成。只丢引用，保证当前线程返回。 */
-        ControlAbandonMiniportHandle(FileContext);
+            CtrlCloseFaultResidual,
+            CtrlCloseStageInFlightDrain,
+            STATUS_TIMEOUT,
+            0);
     }
+    if (!ControlSessionDrainPendingSlots(FileContext, verifyTimeout)) {
+        ControlCloseFaultRecord(
+            FileContext,
+            CtrlCloseFaultResidual,
+            CtrlCloseStageSlotDrain,
+            STATUS_TIMEOUT,
+            0);
+    }
+
+    ControlTransportRuntimeStop(FileContext, verifyTimeout);
+    ControlCloseMiniportHandle(FileContext, verifyTimeout);
 
     FileContext->SessionId = 0;
     FileContext->LastHeartbeatTick = 0;
@@ -317,7 +318,9 @@ ControlSessionClose(
 )
 {
     LONG previous;
+#if DBG
     LARGE_INTEGER timeout;
+#endif
 
     if (FileContext == NULL) {
         return;
@@ -328,6 +331,10 @@ ControlSessionClose(
         CtrlSessionStateClosing,
         CtrlSessionStateActive);
     if (previous == CtrlSessionStateClosing) {
+        /* The owner is already closing. Debug waits one close budget and then
+           returns; a real stall in the owner is reported by the owner's own
+           stage check. Release waits until the owner signals completion. */
+#if DBG
         timeout.QuadPart = -((LONGLONG)CTRL_SESSION_CLOSE_BUDGET_MS * 10000ll);
         (VOID)KeWaitForSingleObject(
             &FileContext->CloseDoneEvent,
@@ -335,6 +342,14 @@ ControlSessionClose(
             KernelMode,
             FALSE,
             &timeout);
+#else
+        (VOID)KeWaitForSingleObject(
+            &FileContext->CloseDoneEvent,
+            Executive,
+            KernelMode,
+            FALSE,
+            NULL);
+#endif
         return;
     }
     if (previous == CtrlSessionStateClosed) {
@@ -462,7 +477,9 @@ ControlSessionTryOpen(
     status = ControlTransportRuntimeStart(fileContext, FileObject);
     if (!NT_SUCCESS(status)) {
         WdfWaitLockAcquire(fileContext->SessionLock, NULL);
-        ControlCloseMiniportHandle(fileContext, CTRL_SESSION_CLOSE_BUDGET_MS);
+        ControlCloseMiniportHandle(
+            fileContext,
+            CTRL_SESSION_CLOSE_STAGE_TIMEOUT_MS);
         fileContext->SessionId = 0;
         fileContext->LastHeartbeatTick = 0;
         InterlockedExchange(&fileContext->State, CtrlSessionStateInvalid);
@@ -478,9 +495,13 @@ ControlSessionTryOpen(
        failed session rather than a session on the slow path. */
     status = ControlAttachMiniportEndpoint(fileContext);
     if (!NT_SUCCESS(status)) {
-        (VOID)ControlTransportRuntimeStop(fileContext, CTRL_SESSION_CLOSE_BUDGET_MS);
+        (VOID)ControlTransportRuntimeStop(
+            fileContext,
+            CTRL_SESSION_CLOSE_STAGE_TIMEOUT_MS);
         WdfWaitLockAcquire(fileContext->SessionLock, NULL);
-        ControlCloseMiniportHandle(fileContext, CTRL_SESSION_CLOSE_BUDGET_MS);
+        ControlCloseMiniportHandle(
+            fileContext,
+            CTRL_SESSION_CLOSE_STAGE_TIMEOUT_MS);
         fileContext->SessionId = 0;
         fileContext->LastHeartbeatTick = 0;
         InterlockedExchange(&fileContext->State, CtrlSessionStateInvalid);

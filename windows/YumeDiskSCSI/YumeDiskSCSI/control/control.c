@@ -293,6 +293,7 @@ DiskHandleRemoveAllDisks(
     ULONG index;
     BOOLEAN closeSession;
     KIRQL oldIrql;
+    UINT64 instances[YUMEDISK_MAX_TARGETS];
 
     closeSession = ((Message->Header.Flags & YUMEDISK_SESSION_CLOSE_FLAG) != 0);
 
@@ -306,18 +307,33 @@ DiskHandleRemoveAllDisks(
         KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
     }
 
+    /* Snapshot each target instance before it is deactivated. A concurrent
+       CreateDisk can only reuse a target once Present is cleared, so a snapshot
+       taken here identifies exactly the instance this sweep owns. If CreateDisk
+       wins the race after deactivate, the instance check below makes the old
+       sweep skip the new queues instead of resetting them. */
+    RtlZeroMemory(instances, sizeof(instances));
+    for (index = 0; index < Extension->MaxTargets; ++index) {
+        instances[index] = DiskSnapshotInstance(&Extension->Disk[index]);
+    }
     for (index = YUMEDISK_MIN_TARGET_ID; index <= YUMEDISK_MAX_USABLE_TARGET_ID; ++index) {
         (VOID)DiskDeactivateTarget(Extension, index);
     }
 
     /* 先完成 pending SRB 和事件槽，再由 DiskFreeQueuedState 摘除并完成
        posted 读/写批。关闭会话时两者都用取消状态，KMDF 收到后按既有逻辑
-       完成对应的 WDFREQUEST。 */
-    DiskCompleteAllPending(
+       完成对应的 WDFREQUEST。每个 target 都带自己的实例快照，旧 sweep 不会
+       作用到复用后的新实例。 */
+    for (index = 0; index < Extension->MaxTargets; ++index) {
+        DiskCompleteTargetPending(
+            DeviceExtension,
+            index,
+            instances[index],
+            closeSession ? STATUS_CANCELLED : STATUS_DEVICE_NOT_CONNECTED);
+    }
+    DiskFreeQueuedStateForInstances(
         DeviceExtension,
-        closeSession ? STATUS_CANCELLED : STATUS_DEVICE_NOT_CONNECTED);
-    DiskFreeQueuedState(
-        DeviceExtension,
+        instances,
         closeSession ? STATUS_CANCELLED : STATUS_DEVICE_NOT_CONNECTED);
 
     if (closeSession) {

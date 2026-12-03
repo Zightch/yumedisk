@@ -81,6 +81,9 @@
     <ClCompile>
       <!-- 源文件按 UTF-8 保存（注释里带中文），别让编译器按系统代码页解读。 -->
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <!-- ExQueueWorkItem / ExInitializeWorkItem are used on purpose; the WDK
+           deprecation warning would otherwise fail the checked build. -->
+      <DisableSpecificWarnings>4996;%(DisableSpecificWarnings)</DisableSpecificWarnings>
     </ClCompile>
     <DriverSign>
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
@@ -117,6 +120,9 @@
     <ClCompile>
       <!-- 源文件按 UTF-8 保存（注释里带中文），别让编译器按系统代码页解读。 -->
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <!-- ExQueueWorkItem / ExInitializeWorkItem are used on purpose; the WDK
+           deprecation warning would otherwise fail the checked build. -->
+      <DisableSpecificWarnings>4996;%(DisableSpecificWarnings)</DisableSpecificWarnings>
     </ClCompile>
     <DriverSign>
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
