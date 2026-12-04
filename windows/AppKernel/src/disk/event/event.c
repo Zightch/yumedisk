@@ -237,8 +237,8 @@ DWORD WINAPI AkDiskEventWorkerThreadProc(
             /* 停机时不靠 REMOVE_DISK 去完成事件槽：transport 可能已经拿不到，
                驱动侧那条 PostEventSlot 会一直挂着。OS 级 CancelIoEx 保证在飞
                IOCTL 以 aborted 完成并 signal hEvent；控制句柄已关闭/失效时
-               CancelIoEx 可能失败或完成不送达，那种情况由
-               AkDiskStopWorkersBounded 的 5 秒预算兜底（保留盘对象，不 UAF）。 */
+               CancelIoEx 可能失败或完成不送达，那种情况由停机路径兜底：worker
+               不退出就不返回，绝不释放仍被引用的盘对象。 */
             (void)AkProtocolAsyncIoCancel(control_file, &slot_context.AsyncIo);
             cancel_issued = TRUE;
         }

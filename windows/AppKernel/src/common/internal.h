@@ -7,6 +7,11 @@
 #include "appkernel.h"
 #include "yumedisk_proto.h"
 
+/* 驱动在消息头里返回的原始 NTSTATUS。AkProtocolSendShortCommand 直接把它
+   当作 AK_STATUS 交回，所以重试判断按这些值比较，不经过 Win32 映射。 */
+#define AK_STATUS_DELETE_PENDING ((AK_STATUS)0xC0000056L)
+#define AK_STATUS_SHARING_VIOLATION ((AK_STATUS)0xC0000043L)
+
 typedef struct AK_RESPONSE_QUEUE {
     UINT32 InitialCapacity;
     AK_RESPONSE* Items;
@@ -98,16 +103,14 @@ struct AK_DISK {
     volatile LONG64 WriteBatchGrowTick;
     volatile LONG64 WriteFlushTick;
     /* 停机闸门：worker 在调用宿主回调（read_bytes / read_source /
-       release_read_sources / on_event）前先登记，返回后注销。停 worker 超出
-       预算时先关闸，等已经进入的回调返回，之后才把盘交回宿主。宿主因此可以
-       在 AkRemoveDisk 返回（即使返回超时）之后释放 disk_ctx，而迟到的 I/O
-       完成不会再解引用它。 */
+       release_read_sources / on_event / write_target / stage_write /
+       acquire_write_slot_buffer）前先登记，返回后注销。归还类回调
+       （release_write_slot_buffer / release_write_targets）走必须执行入口，
+       闸门关闭后仍然执行，只登记计数。停 worker 超出预算时先关闸，等已经
+       进入的回调返回，之后才把盘交回宿主。宿主因此可以在 AkRemoveDisk 返回
+       之后释放 disk_ctx，而迟到的 I/O 完成不会再解引用它。 */
     volatile LONG HostCallbacksActive;
     volatile LONG HostCallbacksBlocked;
-    /* 停机预算超时、盘对象被有意保留（泄漏）时置位。之后的 AkDiskRemove
-       不能再因为 Lifecycle==Closed 就直接返回成功——否则宿主会以为盘已经
-       拆干净并释放 runtime，而滞后的 worker 还会引用它。 */
-    volatile LONG Abandoned;
     BOOLEAN RegisteredInSession;
     struct AK_DISK* SessionNext;
 };
@@ -122,23 +125,29 @@ void* AkAllocZero(size_t size);
 void AkFree(void* ptr);
 AK_STATUS AkFromWin32Error(DWORD error);
 
-/* 与 AkDiskStopWorkers 相同，但返回 FALSE 表示有 worker 没在预算内退出；
-   此时本函数不释放 worker 数组、不关闭事件、不置 running 标志，调用方必须
-   保留盘对象。AkDiskStopWorkers 保留原签名，内部转调本函数并忽略结果。 */
-BOOLEAN AkDiskStopWorkersBounded(
+/* 停机只有两个结果：全部 worker 已退出，或者本函数不返回。debug 构建给
+   每个阶段一个预算，超预算先关宿主回调闸门、等已进入的回调返回，再给一次
+   join 预算，仍收不干净就记录后触发调试断点；release 构建没有预算，join
+   一直等到 worker 退出，收不干净时停住不返回。调用方不需要再判断返回，
+   也不存在“保留盘对象”的分支。 */
+VOID AkDiskStopWorkers(
     AK_DISK* disk);
 
-/* 拆盘共用路径：置 AkStateClosed、停 worker、从会话注销、销毁。
-   AkDiskRemove 与 AkSessionRemoveAllDisks 都用它，避免两条 teardown 分叉。
-   返回 FALSE 表示 worker 未退出、盘对象被保留（仍留在会话链表里，供会话
-   关闭时重试）。 */
-BOOLEAN AkDiskTeardown(
+/* 拆盘共用路径：置 AkStateClosed、停 worker、从会话注销、销毁。AkDiskRemove
+   与 AkSessionRemoveAllDisks 都用它，避免两条 teardown 分叉。停机没有失败
+   返回：worker 停不下来时本函数不返回，不会把仍被引用的对象交回宿主。 */
+VOID AkDiskTeardown(
     AK_DISK* disk,
     AK_STATUS remove_status);
 
 /* 宿主回调闸门。Enter 返回 FALSE 表示停机闸门已关闭，调用方必须跳过宿主
    回调（按失败/不支持处理）。登记成功必须配对调用 Leave。 */
 BOOLEAN AkDiskEnterHostCallback(
+    AK_DISK* disk);
+
+/* 必须执行入口：闸门关闭时仍然进入宿主，用于归还缓冲和媒体租约。调用方
+   必须配对 AkDiskLeaveHostCallback。 */
+BOOLEAN AkDiskEnterHostCallbackMustRun(
     AK_DISK* disk);
 
 void AkDiskLeaveHostCallback(

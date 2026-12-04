@@ -219,36 +219,21 @@ static void AkSessionDestroy(
 {
     AK_DISK* disk;
     AK_DISK* next_disk;
-    BOOLEAN all_stopped;
 
     if (session == NULL) {
         return;
     }
 
-    all_stopped = TRUE;
+    /* 每个盘都要停到 worker 全部退出后才释放；停不下来时
+       AkDiskDestroyDetached 不返回，所以这里不会出现“部分盘释放、部分盘
+       保留、session 也留着”的中间态。 */
     disk = session->DiskListHead;
     while (disk != NULL) {
         next_disk = disk->SessionNext;
-        if (!AkDiskStopWorkersBounded(disk)) {
-            /* worker 没在预算内退出：它仍引用 disk->Session（记录失败、取
-               transport）。保留这块盘，下面连同 session 一起保留。 */
-            all_stopped = FALSE;
-        } else {
-            /* 让 AkDiskDestroy 走正常注销（它会从链表里摘掉这块盘），不能先
-               把 SessionNext 置空，否则后续节点会从链表里丢掉。 */
-            AkDiskDestroyDetached(disk);
-        }
+        /* AkDiskDestroy 会走正常注销，从链表里摘掉这块盘；不能先把
+           SessionNext 置空，否则后续节点会从链表里丢掉。 */
+        AkDiskDestroyDetached(disk);
         disk = next_disk;
-    }
-
-    if (!all_stopped) {
-        /* 泄漏兜底：迟到的 worker 仍会解引用 session 的锁/响应队列和控制句柄，
-           释放 session 就把悬垂指针交给它们。这里保留整个会话对象，只记日志。 */
-        AkSessionLog(
-            session,
-            3,
-            "AkSessionDestroy: workers did not stop within budget; session retained");
-        return;
     }
 
     session->DiskListHead = NULL;
@@ -555,7 +540,6 @@ AK_STATUS AkSessionRemoveAllDisks(AK_SESSION* session)
     UINT32 capacity;
     UINT32 count;
     UINT32 index;
-    BOOLEAN abandoned;
 
     if (session == NULL) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -601,20 +585,14 @@ AK_STATUS AkSessionRemoveAllDisks(AK_SESSION* session)
     }
     ReleaseSRWLockShared(&session->Lock);
 
-    abandoned = FALSE;
+    /* 驱动侧已经清空，本地链表逐块走同一条 teardown。teardown 没有失败
+       返回：worker 停不下来时它不返回，因此不会出现“部分盘留在链表里、
+       调用方拿到超时”的状态。 */
     for (index = 0u; index < count; ++index) {
-        if (!AkDiskTeardown(disks[index], AK_STATUS_SUCCESS)) {
-            /* 这块盘留在会话链表里，等会话关闭时再试；其余盘继续拆。 */
-            abandoned = TRUE;
-        }
+        AkDiskTeardown(disks[index], AK_STATUS_SUCCESS);
     }
 
     AkFree(disks);
-
-    if (abandoned) {
-        AkSessionRecordCommandFailure(session, AK_STATUS_TIMEOUT);
-        return AK_STATUS_TIMEOUT;
-    }
 
     return AK_STATUS_SUCCESS;
 }
@@ -667,6 +645,27 @@ AK_STATUS AkSessionAcquireTransport(
     *out_session_id = session->State.SessionId;
     ReleaseSRWLockShared(&session->Lock);
     return AK_STATUS_SUCCESS;
+}
+
+BOOLEAN AkSessionIsTransportAvailable(
+    AK_SESSION* session)
+{
+    BOOLEAN available;
+
+    if (session == NULL) {
+        return FALSE;
+    }
+
+    AcquireSRWLockShared(&session->Lock);
+    available = (BOOLEAN)(
+        session->State.TransportReady &&
+        (session->ControlFile != NULL) &&
+        (session->ControlFile != INVALID_HANDLE_VALUE) &&
+        (session->State.SessionId != 0ull) &&
+        (session->State.Lifecycle != AkStateClosing) &&
+        (session->State.Lifecycle != AkStateClosed));
+    ReleaseSRWLockShared(&session->Lock);
+    return available;
 }
 
 UINT64 AkSessionAllocateTxId(

@@ -191,7 +191,14 @@ void AkDiskReleaseWriteBatchTargets(
         return;
     }
 
+    /* 媒体租约的归还不受停机闸门限制：拆盘时跳过会让 miniport 的直写计数
+       永远回不到零。 */
+    if (!AkDiskEnterHostCallbackMustRun(disk)) {
+        return;
+    }
+
     disk->DiskOps.release_write_targets(disk->DiskCtx, target_count);
+    AkDiskLeaveHostCallback(disk);
 }
 
 void AkDiskCancelActiveWriteBatch(

@@ -254,6 +254,56 @@ ControlSessionReleaseDeviceOpen(
     WdfSpinLockRelease(Context->OpenLock);
 }
 
+/* 清扫命令可能因为 SCSI 的 target 生命周期栅栏被建盘或单盘移除占着而返回
+   BUSY。BUSY 不改变任何状态，原样重发即可：debug 在关闭预算内重试，预算
+   用完仍 BUSY 说明另一个生命周期入口卡住了，交给调用方记录故障快照；
+   release 无限重试，不能把 BUSY 当成清扫成功继续拆句柄。 */
+static
+NTSTATUS
+ControlSendSessionCleanup(
+    _Inout_ PCTRL_FILE_CONTEXT FileContext,
+    _In_ ULONG TimeoutMs)
+{
+    LARGE_INTEGER delay;
+    ULONGLONG deadline;
+    ULONGLONG now;
+    ULONG waitMs;
+    NTSTATUS status;
+    BOOLEAN infinite;
+
+    infinite = (BOOLEAN)(TimeoutMs == CTRL_WAIT_INFINITE_MS);
+    deadline = infinite ? 0ull :
+        (KeQueryInterruptTime() + ((ULONGLONG)TimeoutMs * 10000ull));
+
+    for (;;) {
+        waitMs = CTRL_WAIT_INFINITE_MS;
+        if (!infinite) {
+            now = KeQueryInterruptTime();
+            if (now < deadline) {
+                waitMs = (ULONG)((deadline - now) / 10000ull);
+                if (waitMs == 0u) {
+                    waitMs = 1u;
+                }
+            } else {
+                /* 预算已用完，再给它一次机会；BUSY 立即返回，不会挂住。 */
+                waitMs = 1u;
+            }
+        }
+
+        status = ControlSendSessionCleanupBounded(FileContext, waitMs);
+        if (status != STATUS_DEVICE_BUSY) {
+            return status;
+        }
+
+        if (!infinite && (KeQueryInterruptTime() >= deadline)) {
+            return STATUS_DEVICE_BUSY;
+        }
+
+        delay.QuadPart = -((LONGLONG)10 * 10000ll);
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+}
+
 /* 关闭的实际执行者。只有赢得选举的调用者进来；watchdog 和 EvtFileCleanup
    都使用这一条路径。debug 构建给每个阶段一个检测窗口，超时或计数不归零就
    留下快照并 bugcheck；release 构建没有任何超时和 abandon，等到 owner 结清
@@ -288,8 +338,8 @@ ControlSessionCloseOwner(
 #endif
 
     ControlTransportRuntimeBeginClose(FileContext);
-    sendStatus = ControlSendSessionCleanupBounded(FileContext, cleanupTimeout);
-    if (sendStatus == STATUS_TIMEOUT) {
+    sendStatus = ControlSendSessionCleanup(FileContext, cleanupTimeout);
+    if ((sendStatus == STATUS_TIMEOUT) || (sendStatus == STATUS_DEVICE_BUSY)) {
         ControlCloseFaultRecord(
             FileContext,
             CtrlCloseFaultTimeout,

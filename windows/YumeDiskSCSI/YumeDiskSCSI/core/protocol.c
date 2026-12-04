@@ -477,6 +477,55 @@ DiskReleaseTargetLifecycle(
 }
 
 BOOLEAN
+DiskTryAcquireAllTargetLifecycles(
+    _Inout_ PDEVICE_CONTEXT Extension
+)
+{
+    ULONG index;
+
+    if (Extension == NULL) {
+        return FALSE;
+    }
+
+    /* 清扫要与建盘、单盘移除、系统移除互斥，必须一次拿住全部可用 target。
+       任一个失败就反向释放已经拿到的，调用方按 BUSY 重试；部分持有会让
+       清扫和另一个入口同时改同一批 target。 */
+    for (index = YUMEDISK_MIN_TARGET_ID;
+         index <= YUMEDISK_MAX_USABLE_TARGET_ID;
+         ++index) {
+        if (!DiskTryAcquireTargetLifecycle(&Extension->Disk[index])) {
+            while (index > YUMEDISK_MIN_TARGET_ID) {
+                --index;
+                DiskReleaseTargetLifecycle(&Extension->Disk[index]);
+            }
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+VOID
+DiskReleaseAllTargetLifecycles(
+    _Inout_ PDEVICE_CONTEXT Extension
+)
+{
+    ULONG index;
+
+    if (Extension == NULL) {
+        return;
+    }
+
+    /* 只在整个清扫持有全部栅栏时调用；此时全部可用 target 都归清扫所有，
+       逐个释放不会碰到其他入口的栅栏。 */
+    for (index = YUMEDISK_MIN_TARGET_ID;
+         index <= YUMEDISK_MAX_USABLE_TARGET_ID;
+         ++index) {
+        DiskReleaseTargetLifecycle(&Extension->Disk[index]);
+    }
+}
+
+BOOLEAN
 DiskTryMarkPendingDataChangedUa(
     _Inout_ PYUME_DISK Disk
 )
@@ -582,8 +631,10 @@ DiskClaimSessionLocked(
     }
 
     if (Extension->CurrentSessionId == 0) {
-        Extension->CurrentSessionId = Header->SessionId;
-        return STATUS_SUCCESS;
+        /* 关闭会话会清空会话号，之后只有 AttachControl 可以重新建立会话；
+           它走上面的生命周期分支，在处理函数里显式认领。迟到的 CreateDisk
+           和数据命令不能把已关闭的会话号装回来。 */
+        return STATUS_DEVICE_NOT_READY;
     }
 
     if (Extension->CurrentSessionId != Header->SessionId) {

@@ -35,6 +35,16 @@ AK_STATUS AkFromWin32Error(
     case WAIT_TIMEOUT:
         return AK_STATUS_TIMEOUT;
 
+    case ERROR_BUSY:
+        return AK_STATUS_DEVICE_BUSY;
+
+    case ERROR_DELETE_PENDING:
+        return AK_STATUS_DELETE_PENDING;
+
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+        return AK_STATUS_SHARING_VIOLATION;
+
     case ERROR_CANCELLED:
     case ERROR_OPERATION_ABORTED:
         return AK_STATUS_CANCELLED;

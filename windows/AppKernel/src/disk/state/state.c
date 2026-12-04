@@ -21,6 +21,21 @@ BOOLEAN AkDiskEnterHostCallback(
     return TRUE;
 }
 
+/* 必须执行入口：归还类回调（release_write_slot_buffer、release_write_targets）
+   即使闸门已关也要进入宿主。它们只归还借出的缓冲/媒体租约，不再发起新工作；
+   跳过会让宿主的计数永远回不到零。登记同样计入 HostCallbacksActive，所以停机
+   侧的等待会等到归还完成。 */
+BOOLEAN AkDiskEnterHostCallbackMustRun(
+    AK_DISK* disk)
+{
+    if (disk == NULL) {
+        return FALSE;
+    }
+
+    (void)InterlockedIncrement(&disk->HostCallbacksActive);
+    return TRUE;
+}
+
 void AkDiskLeaveHostCallback(
     AK_DISK* disk)
 {

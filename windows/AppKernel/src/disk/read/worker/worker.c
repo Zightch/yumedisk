@@ -126,8 +126,8 @@ DWORD WINAPI AkDiskReadWorkerThreadProc(
         if (shutting_down && !cancel_issued) {
             /* 先做 OS 级取消：它不依赖驱动响应，能保证在飞 IOCTL 以 aborted
                完成并 signal hEvent，等待才不会永久空等。控制句柄失效时
-               CancelIoEx 可能不送达，交给 AkDiskStopWorkersBounded 的 5 秒
-               预算兜底。 */
+               CancelIoEx 可能不送达，交给停机路径兜底：worker 不退出就不
+               返回，不会释放仍被引用的对象。 */
             if (batch_context.Active) {
                 (void)AkProtocolAsyncIoCancel(
                     control_file,

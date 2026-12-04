@@ -16,32 +16,20 @@ static AK_STATUS AkDiskPrimeReadAvailability(
     return AK_STATUS_SUCCESS;
 }
 
-static BOOLEAN AkDiskIsAbandoned(
-    AK_DISK* disk)
-{
-    return (BOOLEAN)(InterlockedCompareExchange(
-        &disk->Abandoned,
-        0,
-        0) != 0);
-}
-
-static BOOLEAN AkDiskDestroy(
+static void AkDiskDestroy(
     AK_DISK* disk)
 {
     AK_WRITE_EVENT_RECORD* active_events;
     AK_WRITE_EVENT_RECORD* finalized_events;
 
     if (disk == NULL) {
-        return TRUE;
+        return;
     }
 
     /* 先停 worker 再摘链表：worker 停机过程中还会访问 disk->Session（记录失败、
-       取 transport），会话与链表必须保持有效。停不下来时整盘保留，仍挂在会话
-       链表里，会话关闭时可以再试一次。 */
-    AkDiskSignalWorkerStop(disk);
-    if (!AkDiskStopWorkersBounded(disk)) {
-        return FALSE;
-    }
+       取 transport），会话与链表必须保持有效。停机没有失败返回：worker 停不
+       下来时 AkDiskStopWorkers 不返回，不会把对象释放给仍在运行的线程。 */
+    AkDiskStopWorkers(disk);
 
     if (disk->RegisteredInSession && (disk->Session != NULL)) {
         AkSessionUnregisterDisk(disk->Session, disk);
@@ -64,25 +52,24 @@ static BOOLEAN AkDiskDestroy(
         disk->StopEvent = NULL;
     }
     AkFree(disk);
-    return TRUE;
 }
 
 void AkDiskDestroyDetached(
     AK_DISK* disk)
 {
-    (void)AkDiskDestroy(disk);
+    AkDiskDestroy(disk);
 }
 
-/* 拆盘共用路径。调用方只负责"驱动侧已经确认这块盘不存在"这个前提；本地状态
-   的置位、worker 停机、注销和销毁都在这里，AkDiskRemove 与
-   AkSessionRemoveAllDisks 走同一条路径。
-   返回 FALSE 时盘对象被保留（仍注册在会话里），调用方不得再解引用或释放它。 */
-BOOLEAN AkDiskTeardown(
+/* 拆盘共用路径。调用方只负责"驱动侧已经确认这块盘不存在或不可达"这个前提；
+   本地状态的置位、worker 停机、注销和销毁都在这里，AkDiskRemove 与
+   AkSessionRemoveAllDisks 走同一条路径。函数没有失败返回：worker 停不下来
+   时它不返回，调用方不需要（也不能）保留盘对象。 */
+void AkDiskTeardown(
     AK_DISK* disk,
     AK_STATUS remove_status)
 {
     if (disk == NULL) {
-        return TRUE;
+        return;
     }
 
     AcquireSRWLockExclusive(&disk->Lock);
@@ -92,17 +79,7 @@ BOOLEAN AkDiskTeardown(
     }
     ReleaseSRWLockExclusive(&disk->Lock);
 
-    AkDiskSignalWorkerStop(disk);
-
-    if (!AkDiskStopWorkersBounded(disk)) {
-        /* worker 还在预算外等待：保留对象，标记错误给状态查询。 */
-        AcquireSRWLockExclusive(&disk->Lock);
-        disk->State.LastError = AK_STATUS_TIMEOUT;
-        ReleaseSRWLockExclusive(&disk->Lock);
-        return FALSE;
-    }
-
-    return AkDiskDestroy(disk);
+    AkDiskDestroy(disk);
 }
 
 static AK_STATUS AkDiskEmitLifecycleEvent(
@@ -248,86 +225,109 @@ AK_STATUS AkDiskCreate(
     return AK_STATUS_SUCCESS;
 }
 
+/* 删除重试间隔。BUSY 通常是另一个生命周期入口正好在跑，DELETE_PENDING 是
+   会话关闭清扫正在进行；两者都只需要短暂退避。重试不设上限，直到拿到确定
+   结果，或者会话已经不可用、再试也不会成功。 */
+#define AK_DISK_REMOVE_RETRY_DELAY_MS 10u
+
+static BOOLEAN AkDiskRemoveStatusIsRetryable(
+    AK_STATUS status)
+{
+    return (BOOLEAN)(
+        (status == AK_STATUS_DEVICE_BUSY) ||
+        (status == AK_STATUS_DELETE_PENDING) ||
+        (status == AK_STATUS_TIMEOUT) ||
+        (status == AK_STATUS_CANCELLED) ||
+        (status == AK_STATUS_UNSUCCESSFUL));
+}
+
+/* 宿主参数错误：同一个 target 或会话号被拆盘命令用错，重试不会变好。
+   debug 记下快照并触发调试断点；release 继续按“target 不可达”收口，让
+   会话关闭清扫兜住可能残留的驱动侧 target。 */
+static void AkDiskRemoveFatal(
+    AK_DISK* disk,
+    AK_STATUS status)
+{
+    AkDiskSetLastError(disk, status);
+
+#ifndef NDEBUG
+    DebugBreak();
+#endif
+}
+
 AK_STATUS AkDiskRemove(AK_DISK* disk)
 {
     HANDLE control_file;
     UINT64 session_id;
     AK_STATUS status;
     AK_STATUS remove_status;
-    BOOLEAN already_closed;
 
     if (disk == NULL) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
     AcquireSRWLockExclusive(&disk->Lock);
-    already_closed = (BOOLEAN)((disk->State.Lifecycle == AkStateClosed) ||
-                               (disk->State.Lifecycle == AkStateRemoving));
-    if (!already_closed) {
-        disk->State.Lifecycle = AkStateRemoving;
-        disk->State.LastError = AK_STATUS_SUCCESS;
+    if ((disk->State.Lifecycle == AkStateRemoving) ||
+        (disk->State.Lifecycle == AkStateClosed)) {
+        /* 拆除权已经在另一个调用者手里，本次不碰对象；状态由它推进。 */
+        ReleaseSRWLockExclusive(&disk->Lock);
+        return AK_STATUS_DEVICE_BUSY;
     }
+    disk->State.Lifecycle = AkStateRemoving;
+    disk->State.LastError = AK_STATUS_SUCCESS;
     ReleaseSRWLockExclusive(&disk->Lock);
 
-    if (already_closed) {
-        if (!AkDiskIsAbandoned(disk)) {
-            return AK_STATUS_SUCCESS;
-        }
+    /* 先只发停止信号，不在这里 join：REMOVE_DISK 要先把 worker 已经提交的批
+       走完，target 才会被拆除；先 join worker 会和 SCSI 的 target 拆除互等。 */
+    AkDiskSignalWorkerStop(disk);
 
-        /* 上一次拆盘停机超时、盘对象被有意保留（仍注册在会话里）。这次重试
-           拆除；只有真正收干净才把成功交回宿主，否则宿主可能释放 runtime
-           而滞后的 worker 仍引用它。 */
-        if (!AkDiskTeardown(disk, AK_STATUS_TIMEOUT)) {
-            return AK_STATUS_TIMEOUT;
-        }
-        return AK_STATUS_SUCCESS;
-    }
-
-    /* transport 不可用时不再尝试发 REMOVE_DISK，但停机照常执行：worker 可能在
-       会话变 broken 之前已经挂上了在飞命令，必须靠 CancelIoEx 把它们收回来。
-       没发出去的命令按 DEVICE_NOT_READY 上报，不再伪装成成功。 */
+    control_file = NULL;
+    session_id = 0ull;
     status = AkSessionAcquireTransport(disk->Session, &control_file, &session_id);
     if (status != AK_STATUS_SUCCESS) {
-        AkDiskSetLastError(disk, status);
-        control_file = NULL;
-        session_id = 0ull;
+        /* 会话已经不可用：target 对宿主不再可达，这是确定结果。事件里保留
+           诊断状态，盘对象仍然释放。 */
         remove_status = status;
     } else {
         remove_status = AK_STATUS_SUCCESS;
-    }
+        for (;;) {
+            status = AkProtocolRemoveDisk(
+                control_file,
+                session_id,
+                disk->Params.TargetId,
+                0u);
+            if ((status == AK_STATUS_SUCCESS) || (status == AK_STATUS_NOT_FOUND)) {
+                /* target 已不存在，或本来就不存在。 */
+                remove_status = AK_STATUS_SUCCESS;
+                break;
+            }
 
-    AkDiskSignalWorkerStop(disk);
+            if ((status == AK_STATUS_INVALID_PARAMETER) ||
+                (status == AK_STATUS_SHARING_VIOLATION)) {
+                AkDiskRemoveFatal(disk, status);
+                remove_status = status;
+                break;
+            }
 
-    if ((control_file != NULL) && (control_file != INVALID_HANDLE_VALUE) && (session_id != 0ull)) {
-        remove_status = AkProtocolRemoveDisk(control_file, session_id, disk->Params.TargetId, 0u);
-    }
+            if (!AkDiskRemoveStatusIsRetryable(status) ||
+                !AkSessionIsTransportAvailable(disk->Session)) {
+                remove_status = status;
+                break;
+            }
 
-    if (!AkDiskStopWorkersBounded(disk)) {
-        /* 有 worker 没在预算内退出。它们仍引用 disk / worker 上下文，销毁就是
-           UAF；保留整盘（仍留在会话链表里，会话关闭时会再尝试一次），事件按
-           超时失败上报。 */
-        AcquireSRWLockExclusive(&disk->Lock);
-        disk->State.Lifecycle = AkStateClosed;
-        disk->State.LastError = AK_STATUS_TIMEOUT;
-        ReleaseSRWLockExclusive(&disk->Lock);
-        (void)AkDiskEmitLifecycleEvent(disk, AkResponseDiskRemoved, AK_STATUS_TIMEOUT);
-        return AK_STATUS_TIMEOUT;
+            Sleep(AK_DISK_REMOVE_RETRY_DELAY_MS);
+        }
     }
 
     if (remove_status != AK_STATUS_SUCCESS) {
         AkDiskSetLastError(disk, remove_status);
     }
 
-    status = AkDiskEmitLifecycleEvent(disk, AkResponseDiskRemoved, remove_status);
-    if (status != AK_STATUS_SUCCESS) {
-        AkDiskSetLastError(disk, status);
-    }
+    /* Status 只作诊断：宿主收到事件时盘对象已经被释放，不能据此保留 handle。 */
+    (void)AkDiskEmitLifecycleEvent(disk, AkResponseDiskRemoved, remove_status);
 
-    if (!AkDiskTeardown(disk, remove_status)) {
-        return AK_STATUS_TIMEOUT;
-    }
-
-    return remove_status;
+    AkDiskTeardown(disk, remove_status);
+    return AK_STATUS_SUCCESS;
 }
 
 AK_STATUS AkDiskNotifyDataChanged(

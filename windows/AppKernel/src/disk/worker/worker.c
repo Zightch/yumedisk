@@ -8,6 +8,23 @@
 static void AkDiskFreeWorkerArrays(
     AK_DISK* disk);
 
+#ifndef NDEBUG
+static BOOLEAN AkDiskJoinAllWorkers(
+    AK_DISK* disk,
+    UINT64 deadline);
+
+#endif
+
+#ifdef NDEBUG
+static void AkDiskJoinAllWorkersInfinite(
+    AK_DISK* disk);
+#endif
+
+#ifndef NDEBUG
+static void AkDiskStopWorkersFatal(
+    AK_DISK* disk);
+#endif
+
 static AK_STATUS AkDiskAllocateWorkerArrays(
     AK_DISK* disk)
 {
@@ -143,6 +160,8 @@ AK_STATUS AkDiskStartEventWorker(
 
 /* 单调时钟的截止点：从当前时刻起再给 budget_ms 毫秒。QPC 换算成毫秒时向上
    取整，避免 <1 ms 的剩余被当成已超时。 */
+/* 预算与有界 join 只在 debug 构建使用；release 的停机没有期限。 */
+#ifndef NDEBUG
 static UINT64 AkDiskDeadlineAfterMs(
     UINT64 budget_ms)
 {
@@ -237,6 +256,7 @@ static BOOLEAN AkDiskJoinWorkerArrayBounded(
 
     return all_stopped;
 }
+#endif
 
 AK_STATUS AkDiskStartWorkers(
     AK_DISK* disk)
@@ -293,9 +313,47 @@ void AkDiskSignalWorkerStop(
 void AkDiskStopWorkers(
     AK_DISK* disk)
 {
-    (void)AkDiskStopWorkersBounded(disk);
+#ifndef NDEBUG
+    UINT64 deadline;
+#endif
+
+    if (disk == NULL) {
+        return;
+    }
+
+    AkDiskSignalWorkerStop(disk);
+
+#ifdef NDEBUG
+    /* release：停机没有预算，join 一直等到全部 worker 退出。收不干净时
+       停在下面，不把仍被 worker 引用的对象交回宿主。 */
+    AkDiskJoinAllWorkersInfinite(disk);
+#else
+    /* debug：先给一个总预算；收不干净就关宿主回调闸门，等已经进入的回调
+       返回，再给一次预算。仍收不干净说明停机路径本身有问题，记录后触发
+       调试断点，由调用方之外的调试器接管。 */
+    deadline = AkDiskStopDeadline();
+    if (!AkDiskJoinAllWorkers(disk, deadline)) {
+        AkDiskBlockHostCallbacks(disk);
+        while (!AkDiskHostCallbacksIdle(disk)) {
+            Sleep(AK_DISK_SLOT_ENGINE_POLL_MS);
+        }
+
+        deadline = AkDiskStopDeadline();
+        if (!AkDiskJoinAllWorkers(disk, deadline)) {
+            AkDiskStopWorkersFatal(disk);
+        }
+    }
+#endif
+
+    AkDiskFreeWorkerArrays(disk);
+
+    AcquireSRWLockExclusive(&disk->Lock);
+    disk->State.ReadWorkersRunning = FALSE;
+    disk->State.WriteWorkersRunning = FALSE;
+    ReleaseSRWLockExclusive(&disk->Lock);
 }
 
+#ifndef NDEBUG
 static BOOLEAN AkDiskJoinAllWorkers(
     AK_DISK* disk,
     UINT64 deadline)
@@ -324,60 +382,73 @@ static BOOLEAN AkDiskJoinAllWorkers(
 
     return all_stopped;
 }
+#endif
 
-BOOLEAN AkDiskStopWorkersBounded(
+#ifdef NDEBUG
+static void AkDiskJoinWorkerArrayInfinite(
+    HANDLE* threads,
+    UINT32 worker_count)
+{
+    UINT32 index;
+
+    if (threads == NULL) {
+        return;
+    }
+
+    for (index = 0u; index < worker_count; ++index) {
+        if (threads[index] == NULL) {
+            continue;
+        }
+
+        (void)WaitForSingleObject(threads[index], INFINITE);
+        CloseHandle(threads[index]);
+        threads[index] = NULL;
+    }
+}
+
+static void AkDiskJoinAllWorkersInfinite(
     AK_DISK* disk)
 {
-    UINT64 deadline;
-    BOOLEAN all_stopped;
+    AkDiskJoinWorkerArrayInfinite(
+        disk->ReadWorkerThreads,
+        disk->Params.ReadWorkerCount);
+    AkDiskJoinWorkerArrayInfinite(
+        disk->WriteWorkerThreads,
+        disk->Params.WriteWorkerCount);
 
-    if (disk == NULL) {
-        return TRUE;
+    if (disk->EventWorkerThread != NULL) {
+        (void)WaitForSingleObject(disk->EventWorkerThread, INFINITE);
+        CloseHandle(disk->EventWorkerThread);
+        disk->EventWorkerThread = NULL;
     }
+}
+#endif
 
-    AkDiskSignalWorkerStop(disk);
-
-    /* 所有 worker 都从同一个截止点算预算：它们在停机时是并行退出的，串行地
-       给每个线程 5 秒会让最坏停机时间随 worker 数线性增长。 */
-    deadline = AkDiskStopDeadline();
-    all_stopped = AkDiskJoinAllWorkers(disk, deadline);
-
-    if (!all_stopped) {
-        /* 有线程还在跑，不能释放 worker 上下文/事件句柄/盘对象。先把宿主回调
-           闸门关掉，保证不会再有新的回调进入宿主；已经在回调里的线程可能在
-           回调返回后继续访问 disk_ctx，所以这里必须等它们全部返回——宿主把
-           "AkRemoveDisk 返回"当作可以释放 runtime 的信号（A5 的读路径在锁外
-           做网络 I/O，返回后会重新取 DiskRuntime 锁）。回调卡住时宁可把停机
-           等到它返回，也不能让宿主先释放 runtime。
-           闸门关闭后迟到的 I/O 完成不会再调用宿主（完成路径先看 stop 标志）。 */
-        AkDiskBlockHostCallbacks(disk);
-        /* 排空不设期限：慢链路的大读本来就可能耗时很久，但每一笔 I/O 最终
-           都会完成，或者随会话关闭失败返回。把仍在执行的回调当成"泄漏对象"
-           并用超时跳过它，只会让迟到的回调在宿主释放 runtime 后解引用它。
-           所以这里只等，不判断健康与否；链路活性由心跳保活证明，不由单笔
-           读写耗时推断。 */
-        while (!AkDiskHostCallbacksIdle(disk)) {
-            Sleep(AK_DISK_SLOT_ENGINE_POLL_MS);
-        }
-
-        /* 回调已返回，worker 应该很快走到退出点；再给一个完整预算 join。
-           仍收不干净说明 CancelIoEx 对已失效句柄没有送达完成，此时只能
-           保留盘对象（连同 worker 数组、事件、线程句柄）作为有意的泄漏，
-           换取绝不 UAF。 */
-        deadline = AkDiskStopDeadline();
-        all_stopped = AkDiskJoinAllWorkers(disk, deadline);
-        if (!all_stopped) {
-            (void)InterlockedExchange(&disk->Abandoned, 1);
-            return FALSE;
-        }
-    }
-
-    AkDiskFreeWorkerArrays(disk);
+#ifndef NDEBUG
+/* 停机收不干净：debug 记录后触发调试断点，release 停在这里不再返回。
+   两种构建都不释放仍被 worker 引用的对象。 */
+static void AkDiskStopWorkersFatal(
+    AK_DISK* disk)
+{
+    HANDLE never;
 
     AcquireSRWLockExclusive(&disk->Lock);
-    disk->State.ReadWorkersRunning = FALSE;
-    disk->State.WriteWorkersRunning = FALSE;
+    disk->State.LastError = AK_STATUS_TIMEOUT;
     ReleaseSRWLockExclusive(&disk->Lock);
 
-    return TRUE;
+#ifndef NDEBUG
+    DebugBreak();
+#endif
+
+    /* 调试器继续执行时仍然不能把对象交出去。事件句柄有意不关闭，进程
+       退出时由系统回收。 */
+    never = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (never != NULL) {
+        (void)WaitForSingleObject(never, INFINITE);
+    }
+
+    for (;;) {
+        Sleep(60000u);
+    }
 }
+#endif

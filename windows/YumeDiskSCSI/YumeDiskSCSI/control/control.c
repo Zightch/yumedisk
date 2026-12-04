@@ -297,6 +297,14 @@ DiskHandleRemoveAllDisks(
 
     closeSession = ((Message->Header.Flags & YUMEDISK_SESSION_CLOSE_FLAG) != 0);
 
+    /* 清扫和建盘、单盘移除、系统移除共用 per-target 栅栏，这里一次取全部：
+       任何一个 target 正在被另一个入口改动就整体返回 BUSY，由 KMDF 关闭
+       owner 重试。拿到全部栅栏后，清扫期间实例号不会变，旧 owner 不会被
+       新盘重置丢掉。 */
+    if (!DiskTryAcquireAllTargetLifecycles(Extension)) {
+        return STATUS_DEVICE_BUSY;
+    }
+
     /* 关闭从拒绝新提交开始：先置 Closing 并清掉端点，再完成已有的 owner。
        owner 在提交时已经保存了回调，所以清扫仍然能通知它们；新提交从这一刻
        起一律失败，不会落在清扫之后。 */
@@ -342,6 +350,8 @@ DiskHandleRemoveAllDisks(
         Extension->NextEventId = 0;
         KeReleaseSpinLock(&Extension->SessionLock, oldIrql);
     }
+
+    DiskReleaseAllTargetLifecycles(Extension);
 
     DiskInitMessageStatus(Message, YumeDiskCommandRemoveAllDisks, STATUS_SUCCESS, 0);
     StorPortNotification(BusChangeDetected, DeviceExtension, 0);
@@ -564,6 +574,26 @@ DiskHandleIoControlSrb(
         DiskCompleteIoctlSrb(Srb, srbIoControl, STATUS_REVISION_MISMATCH, message->Header.Size);
         StorPortNotification(RequestComplete, DeviceExtension, Srb);
         return TRUE;
+    }
+
+    /* 关闭会话后端点只接受生命周期命令和幂等的清扫。CreateDisk 等命令
+       从这里进来的话，会在 CurrentSessionId 已清空后重新认领会话号，把
+       已经关闭的会话装回去；AttachControl、DetachControl、只读的
+       QueryScsiInfo 和重复的 RemoveAllDisks 仍然放行。 */
+    if (extension->ControlEndpointClosing != 0) {
+        switch (message->Header.Command) {
+        case YumeDiskCommandAttachControl:
+        case YumeDiskCommandDetachControl:
+        case YumeDiskCommandQueryScsiInfo:
+        case YumeDiskCommandRemoveAllDisks:
+            break;
+        default:
+            status = STATUS_DELETE_PENDING;
+            DiskInitMessageStatus(message, message->Header.Command, status, 0);
+            DiskCompleteIoctlSrb(Srb, srbIoControl, status, message->Header.Size);
+            StorPortNotification(RequestComplete, DeviceExtension, Srb);
+            return TRUE;
+        }
     }
 
     KeAcquireSpinLock(&extension->SessionLock, &oldIrql);

@@ -285,15 +285,15 @@ VOID AK_CALL AkClose(
 
 语义：
 
-- 同步关闭。
+- 同步关闭，且是全有或全无：返回即表示所有盘 worker 已退出、所有 `AK_DISK` 已释放；有一个盘停不下来就不返回。
 - 会停止 heartbeat。
 - 会销毁 session 下残留的 disk runtime。
-- 返回后不再有任何 `AppKernel` 后台线程访问你的 `disk_ctx`。
 
 宿主侧固定要求：
 
 - `AkClose` 返回前，所有 `disk_ctx`、介质对象、暂存记录都必须继续有效。
 - `AkClose` 返回后，宿主才可以安全释放这些资源。
+- 进程退出路径不要调用 `AkClose`：退出应按 Discard 直接结束，由进程终止回收；`AkClose` 只用于显式关闭会话。
 
 ### 6.3 `AkRemoveAllDisks`
 
@@ -618,14 +618,17 @@ AK_STATUS AK_CALL AkRemoveDisk(
 固定语义：
 
 1. 将该盘置为 `Removing`。
-2. 通知各 worker 停止投新 slot。
-3. 向驱动发送 `REMOVE_DISK`。
-4. 利用驱动侧 `REMOVE_DISK` 清理路径释放该盘 pending read/write/event slot。
-5. 停止并回收该盘 worker。
-6. 入队 `AkResponseDiskRemoved`，`Status` 是 `REMOVE_DISK` 的结果。
-7. 销毁本地 runtime。
+2. 向各 worker 发停止信号，但先不 join：`REMOVE_DISK` 需要 worker 把已经提交的批走完，提前 join 会和驱动侧 target 拆除互等。
+3. 向驱动发送 `REMOVE_DISK`，并按结果重试到确定：
+   - `SUCCESS` / `NOT_FOUND`：target 已不存在，完成；
+   - `DEVICE_BUSY`、`DELETE_PENDING`、超时、取消、协议错误：退避后重试；
+   - 会话已经不可用：target 对宿主不可达，按确定结果完成；
+   - `INVALID_PARAMETER` / `SHARING_VIOLATION`：宿主参数错误，debug 触发 fail-fast，release 记录后按不可达收口。
+4. 停止并回收该盘 worker。停不下来时 `AkRemoveDisk` 不返回，不会释放仍被线程引用的对象。
+5. 入队 `AkResponseDiskRemoved`，`Status` 只作诊断。
+6. 销毁本地 runtime，返回 `AK_STATUS_SUCCESS`。
 
-该盘已经处于 `Removing` 或 `Closed` 时直接返回 `AK_STATUS_SUCCESS`，不会重复下发。
+该盘已经处于 `Removing` 或 `Closed` 时返回 `AK_STATUS_DEVICE_BUSY`：拆除权在另一个调用者手里，本次不得释放任何对象。
 
 返回后保证：
 
@@ -633,8 +636,7 @@ AK_STATUS AK_CALL AkRemoveDisk(
 - `disk_ctx` 不会再被访问。
 - 宿主可以安全释放该盘介质对象和 staged write 记录。
 
-`REMOVE_DISK` 失败时 `AkResponseDiskRemoved` 的 `Status` 带错误码，但本地 runtime
-仍然销毁，`AkRemoveDisk` 的返回值也是该错误码。宿主不要因为删盘失败就继续持有 `AK_DISK*`。
+`AkRemoveDisk` 返回成功即代表盘对象已经释放；驱动侧的错误只出现在 `AkResponseDiskRemoved` 的 `Status` 里，宿主不要按它保留 `AK_DISK*`，也不要释放第二次。
 
 ### 7.3 `AkReportStagingAdopted`
 

@@ -92,6 +92,18 @@ DiskReleaseTargetLifecycle(
     _Inout_ PYUME_DISK Disk
 );
 
+/* 清扫专用：一次取全部可用 target 的生命周期栅栏，all-or-nothing。返回
+   FALSE 表示没有取到，已经取得的栅栏已全部释放，调用方按 BUSY 重试。 */
+BOOLEAN
+DiskTryAcquireAllTargetLifecycles(
+    _Inout_ PDEVICE_CONTEXT Extension
+);
+
+VOID
+DiskReleaseAllTargetLifecycles(
+    _Inout_ PDEVICE_CONTEXT Extension
+);
+
 BOOLEAN
 DiskTryMarkPendingDataChangedUa(
     _Inout_ PYUME_DISK Disk
