@@ -160,15 +160,11 @@ TCP
 - `SessionPause` / `SessionResume`：请求 body 和成功响应 body 都为空
 - `CompactRenegotiate`：请求携带 client 版本集；成功响应携带 `selected_compact_version`、`warning` 和完整服务端版本集
 - 版本由 storer 选择；gateway 把选中的版本记录为这条 session 在 client-facing 连接上的当前版本
-- `SessionPause` 的成功响应在 storer 排空该 session 已准入的数据任务后返回
-- `SessionPause` 排空超时返回 `StatusSessionActive (0x1205)`，不返回成功：storer 不改变 session 状态，route connection 保持，gateway 可以把重试转发到同一条 route
-- `SessionResume` 成功后，storer 恢复执行该 session 的 `ReadAt` / `WriteAt`
-
-`SessionPause` 的排空预算与 client 控制预算共用一份时间：
-
-- client 从发出 `SessionPause` 到收到响应只有 5 秒
-- gateway 转发前先在本连接排空该 session 的数据任务，最多 4 秒；这 4 秒占用的是同一个 5 秒预算，不是在它之外再加一次，所以 route 往返只剩不到 1 秒
-- gateway 的排空已经在等这些数据任务的响应，storer 收到 `SessionPause` 时对应数据任务已经结束，storer 侧的排空不需要重新花掉 4 秒
+- `SessionPause` 的成功响应不等待 storer 侧已准入的数据任务完成：storer 在读到 Pause 之前准入的请求继续执行，它们的响应可以被扣住到 `SessionResume` 之后
+- Pause 之后才到达的 `ReadAt` / `WriteAt` 返回 `StatusSessionPaused (0x1204)`；Pause 之前已经发出的请求不会因此失败
+- `SessionPause` 没有排空预算，也不返回 `StatusSessionActive (0x1205)`
+- `SessionResume` 成功后，storer 恢复发送该 session 的读写响应
+- client 从发出 `SessionPause` 到收到响应仍然只有 5 秒控制预算；这份预算只覆盖两跳转发，不包含排空时间
 
 ## Route-Facing SessionDescribe
 

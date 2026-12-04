@@ -274,7 +274,7 @@ yumedisk://network?action=retry-invalid-network-disks
 超过 1 时用固定上限的线程并发执行。任一分片失败只记录第一条错误，其他线程不再取新分片，已经在途的分片
 各自结算；调用方拿到首个错误。空请求直接成功，偏移加法溢出按 `InvalidArgument` 返回。
 
-磁盘卡片的“缓存中”只由 `ManagedDiskSnapshot.cache_busy` 和 `pending_write_fragments` 决定：`cache_busy` 表示介质缓存还有未落盘数据，`pending_write_fragments` 表示已进入 staging、提交线程还没拷进介质的写片段。稳定传输时缓存按链路速度持续刷出，提交线程又会在一笔提交期间把介质实例借出，单次 `cache_busy()` 采样经常读不到忙态，因此不能用一次采样推断整条链路空闲。拔出检查使用同一个表达式 `cache_busy || pending_write_fragments > 0`。
+磁盘卡片的“缓存中”徽标只由 `ManagedDiskSnapshot.cache_busy` 决定，表示介质缓存里还有未落盘数据；staged 但还没进介质的写不算缓存。拔出和退出确认使用 `has_unflushed_writes(snapshot)`，即 `cache_busy || pending_write_fragments > 0`，覆盖介质缓存和已进入 staging、提交线程还没拷进介质的写片段。稳定传输时缓存按链路速度持续刷出，提交线程又会在一笔提交期间把介质实例借出，单次 `cache_busy()` 采样经常读不到忙态，因此不能用一次采样推断整条链路空闲。
 
 业务 transport 由单个 `yumedisk-network-io` owner 独占非阻塞 socket 与 TLS 状态，使用 `mio` readiness 同时
 推进读写。发送入队通过 waker 唤醒 owner，不允许先清空发送队列再读 socket。
@@ -283,6 +283,8 @@ yumedisk://network?action=retry-invalid-network-disks
 urgent、normal 选择。选出的完整 payload 交给 `transport_client` 的 I/O owner，由它调用 `frame` 写长度和
 payload。TLS I/O pump 推进 `read_tls`、TLS record、明文 frame 解码以及密文排空，不把 socket 等待隐藏在
 业务读写调用内。pause、compact 版本和队列帧改写都在 `gateway_connection` / `disk_session`。
+
+`SessionPause` 在客户端只做两件事：停止发新的 `ReadAt` / `WriteAt`，把 Pause 帧放进 urgent 控制队列。它不等待已经发出的读写完成；这些请求的响应可以早于 pauseack，也可以被扣到 resume 之后。Pause 成功响应到达后，逻辑 session 进入 Paused，之后到达的 data 响应由 writer 的 per-session gate 扣住。`CompactRenegotiate` 之前把已经排队的写请求改回 raw，跨 pause 的帧仍按旧版本处理。
 
 ## 代码落点
 

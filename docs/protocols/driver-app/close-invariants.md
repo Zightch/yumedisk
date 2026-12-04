@@ -9,8 +9,9 @@
   请求何时可以完成，也就是缓冲何时可以还给 I/O manager。
 - **SCSI miniport** 拥有磁盘侧的读/写 SRB、target 队列、事件槽和 media 视图。它负责
   在关闭时停用 target、结算队列并完成 owner。
-- **App** 拥有业务缓存和 worker。App 的关闭预算决定 worker 没退出时是否保留盘对象；
-  它不参与内核的 claim、owner 计数或缓冲生命周期判断。
+- **App** 拥有业务缓存和 worker。App 的 worker 停机只有“全部退出”和“不返回”两种结果：
+  debug 构建超预算后留下快照并触发调试断点，release 构建无限等待；不存在保留盘对象
+  让宿主导出的状态。它不参与内核的 claim、owner 计数或缓冲生命周期判断。
 - **系统存储栈** 拥有物理/虚拟磁盘的 SRB 生命周期。物理拔出语义覆盖的是这一层，
   不覆盖 KMDF 与 SCSI 之间的 slot 控制请求。
 - **关闭入口** 只有两条：App 关闭会话句柄触发的 file cleanup，以及心跳超时后的
@@ -41,8 +42,8 @@
 | `I2` | cleanup 返回后，所有交出的 owner 已结清，或被明确记录为仍由 miniport 持有 | SCSI sweep 完成 pending SRB、事件槽和 posted 批；KMDF 验证 `PendingSlotCount`、`InFlightRequestCount` 归零 |
 | `I3` | 每个 owner 只完成一次 | `CTRL_ASYNC_SLOT_REQUEST.CompletionState` 的唯一 CAS，以及写路径的 `Completed` 和引用计数 |
 | `I4` | 等待 owner 时不持有完成回调会获取的锁 | 关闭流程只在自己的事件上等待；`SessionLock`、`InstanceLock` 和队列锁都不跨等待 |
-| `I5` | sweep 只作用于已停用的目标实例 | `RemoveAllDisks` 在 deactivate 前快照 `Instance`，结算和 sweep 都按快照复查；并发 `CreateDisk` 复用后旧 sweep 跳过 |
-| `I6` | 关闭开始后不接收新 I/O | `RemoveAllDisks` 先置 `ControlEndpointClosing`/`Closing`，再停用 target；新提交返回失败 |
+| `I5` | sweep 只作用于已停用的目标实例 | `RemoveAllDisks` 先 all-or-nothing 取全部 per-target 生命周期栅栏，再快照 `Instance`；结算和 sweep 都按快照复查，并发 `CreateDisk` 复用后旧 sweep 跳过 |
+| `I6` | 关闭开始后不接收新 I/O | `RemoveAllDisks` 取到全部栅栏后先置 `ControlEndpointClosing`，再停用 target；此后新提交返回失败。栅栏获取前已经提交的请求由本次 sweep 结算 |
 | `I7` | SCSI cleanup 不等待外部 I/O，不返回就是驱动 bug | `DiskHandleRemoveAllDisks` 只做停用、完成、摘链和重置；media unmap 交给 PASSIVE work item，不在 sweep 内等待 |
 | `I8` | release 不静默泄漏、不自触发崩溃 | release 使用 `CTRL_WAIT_INFINITE_MS`；没有 abandon、没有 debug 检查、没有测试钩子；清理卡死时关闭线程永久阻塞 |
 | `I9` | debug 构建在 `I1`-`I7` 被破坏时留下快照并 bugcheck | `ControlCloseFaultRecord` 填 `CTRL_CLOSE_FAULT` 后 `KeBugCheckEx(0xE2, 'YDCF', reason, stage, &fault)`；SCSI sweep 残留用 `0xE2, 'YDCS'` |

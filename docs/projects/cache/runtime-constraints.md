@@ -79,8 +79,7 @@ flush 派发门槛只有两条：写覆盖整块、请求达到 `large_write_byp
 | `fifo_capacity_blocks` | `1536 * 8` |
 | `lru_capacity_blocks` | `768 * 8` |
 | `block_size_bytes` | `4096` |
-| `dirty_scan_interval`（结构体默认） | `50ms` |
-| `dirty_scan_interval`（构造后生效） | `100ms` |
+| `dirty_scan_interval` | `100ms`（小于 `100ms` 按 `100ms` 生效） |
 | `flush_io_parallelism` | `4` |
 | `flush_merge_ttl` | `3s` |
 | `flush_pending_limit_bytes` | `64 MiB` |

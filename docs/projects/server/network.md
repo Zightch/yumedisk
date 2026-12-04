@@ -290,14 +290,22 @@ gateway 当前实现策略为：
 - client connection、storer link 和 gateway-storer reader 共用 `frame.ReadFrameInto`、`sessionio/frameclass.ClassifyFrame`、`sessionio/writer.PriorityWriter` 和统一协议错误处理；client/whole 通过现有 Gateway client runtime 装配，gateway-storer 保留 pending response 与 notice queue 的业务职责。
 - `server/internal/sessionio/writer.PriorityWriter` 是常驻单步 physical writer；每轮只取一个完整 payload，交给 `frame.WriteFrame` 写入 socket。normal、urgent、heartbeat 三个队列容量分别为 64、16、4；urgent 连续发送 8 帧后让出一帧 normal。
 - `server/internal/sessionio/capacity.Estimator` 由 runtime 持有，按连接采样带宽；sessionio 不把带宽状态复制到 transport。
-- pause 状态有两个持有者，职责不同：`server/internal/session.Record.Paused` 是逻辑 session 的生命周期状态，由 session manager 的 `SetPaused` 写入，数据请求准入在这里拒绝；`sessionio/writer.PriorityWriter.pausedSessions` 是单条连接上的输出闸，只暂停该 session 已排队的 normal 帧，其他 session 继续发送。`Runtime.SetSessionPaused` 只把后者转发给 writer。
+- pause 状态分三个职责点，互不等待：
+  - `server/internal/session.Record.Paused` 是逻辑 session 的生命周期状态，由 session manager 的 `SetPaused` 写入；`BeginIO` 只用它拒绝 Pause 之后才到达的 data 请求。
+  - 读循环的 `pauseSeen` 标记按帧的读入顺序产生；Pause 之前读到的 data 帧带 `Frame.AdmittedBeforePause`，即使 `Record.Paused` 已经置位也继续执行。Pause 之后读到的帧不带这个标记，`BeginIO` 返回 `ErrSessionPaused`。
+  - `sessionio/writer.PriorityWriter.pausedSessions` 是单条连接上的输出闸，只扣住该 session 已排队的 normal 帧，其他 session 继续发送。`Runtime.SetSessionPaused` 只把后者转发给 writer，不参与准入判断。
+- Pause 不再等待调度器空闲：没有 `WaitSessionIdle`、没有排空预算，也没有 `0x1205` 排空超时。Pause 成功响应到达后，预暂停请求的响应可以早于 pauseack，也可以扣到 resume 之后。
 - server 的 data admission 是有界队列语义：`read_loop.go` 先占用准入槽，再把 data 帧交给 `data_scheduler.go`；scheduler 启动固定数量的 data worker。读之间可以并行；同一 session 的写保持单飞，并且要等该 session 已准入的读排空。队列满时读循环阻塞在准入槽上，不隐式 drain，也不允许无限扩容 payload 内存。容量与 worker 数见 [当前连接层发送优先级约定](#当前连接层发送优先级约定)。
-- data scheduler 的停止条件固定为：每轮先调用 `dispatchDataTask` 直到没有可运行任务；没有任务时阻塞在 `done`、idle 请求、新 data 帧和 completion 四个来源上。`r.done` 关闭后 scheduler 返回；data worker 在 `r.done` 关闭或 handler 返回 `context.Canceled` / `context.DeadlineExceeded` 时退出。
+- data scheduler 的停止条件固定为：每轮先调用 `dispatchDataTask` 直到没有可运行任务；没有任务时阻塞在 `done`、新 data 帧和 completion 三个来源上。`r.done` 关闭后 scheduler 返回；data worker 在 `r.done` 关闭或 handler 返回 `context.Canceled` / `context.DeadlineExceeded` 时退出。
 - close barrier 由 `close_barrier.go` 持有：读循环收到 `SessionCloseNotice` 后先登记该 session 的 barrier，data worker 在调用 handler 前等待 barrier；lifecycle lane 处理完 close 帧后关闭 barrier。close 前已准入的响应在 `sessionClosed` 之后不再写回连接。
 
 ### 暂停/恢复测试范围
 
-`SetSessionPaused` / `PriorityWriter.pausedSessions` 当前没有直接测试（`server/internal/sessionio/**` 的 `_test.go` 零命中）；本轮不补自动化测试。这是已决定范围，不是待补缺口。
+自动化覆盖：
+
+- `server/internal/session/manager_test.go`：`BeginIO` 在 Paused 时拒绝未标记“暂停前准入”的请求，放行已准入的请求；resume 后恢复正常。
+- `server/internal/gateway/client/pause_drain_test.go`：pause ack 不等已准入的写；写的响应被扣到 resume 之后。
+- `server/internal/storer/gateway/link/pause_drain_test.go`：同一规则在 gateway→storer 跳上成立。
 
 回归固定为：
 

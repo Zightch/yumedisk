@@ -71,7 +71,7 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 
 - `READ_BATCH`：一条命令同时携带上一批的 ack 和本批的读槽
 - `WRITE_BATCH`：一条命令同时携带上一批的 ack 和本批的写槽；写 ack 只从这里进入
-- `CANCEL_SLOT`：按 `TxId` 取消整批读写槽
+- `CANCEL_SLOT`：按 `TxId` retire 整批读写槽的 owner，不完成已经发给系统的 SRB；系统 SRB 由后续 ack 或 remove/close sweep 结算
 - `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT`：每盘的盘级事件槽
 - `AdoptStagingAck`：应用把系统弹出要接管的 staging 记录移入自己的缓冲后，回给驱动的结果
 
