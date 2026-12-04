@@ -1,23 +1,81 @@
 # 关闭、暂停与生命周期收口（当前待办）
 
+第五轮审计条目的映射见 [`第五轮审计工作.md`](./第五轮审计工作.md)。
+
 ## 目标要求
 
-- 关闭和删盘路径不再出现“下层保留对象、上层继续释放”的 use-after-free。
-- 建盘、删盘、系统移除和关闭清扫共用同一套 per-target 生命周期栅栏；清扫一次取全部 target 的栅栏，取不到就释放已取的并返回 BUSY 或重试，不带着半套栅栏执行。
-- 写路径的宿主回调全部纳入停机闸门；归还资源的回调必须执行并计入活动数，不能因为闸门关闭而跳过。
-- 网络盘的数据处置只分两类：**安全删除**（文件资源管理器弹出、Windows 托盘“安全删除硬件”）走 `StopPending` / `AdoptStagingAck`；**非安全删除**（应用“拔出”按钮、意外拔出、失效清理、确认后的退出）一律按 Discard 处理。本地盘没有远端接管，不使用这两个口径。
-- 退出确认同时统计缓存中的盘和同步中的盘，不再只统计 `Syncing`。
-- 暂停协议只定义两个方向在什么时候停止发送、什么时候恢复；不把排空预算和队列实现写进协议边。实现上预暂停请求继续执行并扣住 ack，删除不准确的 `WaitSessionIdle`。
+- 从驱动到介质的每一层只回答一个问题：**我返回时，我拥有的资源是否已经确定不会再被使用？不能确定就不返回。**
+- 写路径的宿主回调全部进入停机闸门；`AkRemoveDisk` 返回后，宿主不会再收到任何使用 `disk_ctx` 的回调。
+- `AkRemoveDisk` 只在 target 确定不存在或不可达后释放 `AK_DISK` 并返回；不能确定就重试或交给会话关闭 sweep，不返回 TIMEOUT 保留态。
+- `AkClose` 只用于受控关闭：要么回收全部盘后返回，要么不返回；不再出现“部分盘释放、部分盘保留、宿主不知道”的状态。进程退出路径不调用 `AkClose`，按 Discard 直接结束。
+- SCSI 的建盘、删盘、系统移除和关闭清扫共用 per-target 生命周期栅栏；清扫一次取全部栅栏，all-or-nothing。
+- BackendRust 只保留一个拆除 owner；`AkRemoveDisk` 返回后无条件释放 media 和 runtime，不再按 `closing`、`handle` 或返回值做二次判断。
+- 网络盘的数据处置只分两类：**安全删除**（文件资源管理器弹出、Windows 托盘“安全删除硬件”）走 `StopPending` / `AdoptStagingAck`；**非安全删除**（应用“拔出”按钮、意外拔出、失效清理、确认后的退出）一律 Discard。
+- 退出确认同时统计缓存中的盘和同步中的盘。
+- 暂停协议只定义两个方向在什么时候停止发送、什么时候恢复；实现上预暂停请求继续执行并扣住 ack，删除不准确的 `WaitSessionIdle`。
 - 缓存默认值只保留一个来源，`dirty_scan_interval` 的生效值统一为 100ms。
 - 本轮不处理 VDI 日志恢复；该问题已归档到 `docs/tmp/archive/2026-12-04-vdi-journal-recovery/`。
+
+### 从驱动到介质的归属链
+
+单盘删除：
+
+```text
+BackendRust:
+  原子取走 handle，标记 runtime 正在拆除，拒绝新写
+  -> AkRemoveDisk
+
+AppKernel:
+  标记 Removing
+  通知 worker 停止（只发停止信号，不在这里 join）
+  重试 REMOVE_DISK 直到拿到确定结果
+  等 worker 全部退出（debug 预算，release 无限）
+  发 DiskRemoved 事件，Status 只作诊断
+  释放 AK_DISK，返回
+
+BackendRust:
+  无条件释放 media、清 runtime
+```
+
+会话关闭（受控关闭，不是进程退出）：
+
+```text
+BackendRust:
+  closing 置位，停新写、停提交线程
+  按退出/关闭口径拆除所有盘（Discard）
+  -> AkClose
+
+KMDF:
+  Active -> Closing，拒绝新命令
+  等在途控制命令归零、等 slot 归零
+  发 RemoveAllDisks（close flag）
+
+SCSI:
+  取全部 target 栅栏
+  停所有 target、完成 pending、清 session
+  all-or-nothing，取不到就重试
+
+AppKernel:
+  等所有 worker 退出，释放所有 AK_DISK
+  不能全部释放就不返回
+
+BackendRust:
+  释放剩余 media/runtime
+```
+
+安全删除和非安全删除不走这条单盘 `AkRemoveDisk` 链：安全删除走 `StopPending` / `AdoptStagingAck` 后进入 `Syncing` 排空；非安全删除走 Discard。
 
 ## 当前现状
 
 - `YumeDiskSCSI` 的 `DiskHandleRemoveAllDisks` 不取 `LifecycleBusy`；`CreateDisk`、`RemoveDisk` 和系统 PnP/LUN 移除各自取 per-target 栅栏。`adapter.c` 使用 `StorSynchronizeFullDuplex`，`HwStartIo` 不是串行的，清扫和建盘可以交错。
-- `DiskDeactivateTarget` 会清掉 `EjectPending`；flush worker 发现 target 已不可见时，会把正在等待的弹出 SRB 直接按成功完成，不交付 `StopPending`，也不等 `AdoptStagingAck`。
+- SCSI 的 `DiskHandleRemoveDisk` 只有提交前错误：`STATUS_DEVICE_BUSY`（栅栏被占）、`STATUS_NOT_FOUND`（target 已不 `Present`）、`STATUS_INVALID_PARAMETER`（参数非法）。一旦 `DiskDeactivateTarget` 成功，后续强制完成 pending 并返回成功，没有“删到一半失败”的路径。
+- `AkRemoveDisk` 在 `REMOVE_DISK` 返回任意非 TIMEOUT 错误时，仍会停 worker、发事件、执行 `AkDiskTeardown` 并释放盘对象；宿主随后释放 media。如果错误是 `STATUS_DEVICE_BUSY`，SCSI 的 target 仍然存在，本地对象和驱动 target 脱节。
+- `AkRemoveDisk` 的 `REMOVE_DISK` 超时或协议错误可能意味着命令已经执行、也可能没有执行；当前没有 per-target 状态查询，AppKernel 无法区分，却仍然按“本地删除完成”继续。
+- `AkDiskStopWorkersBounded` 在 join 超时后置 `Abandoned` 并保留盘对象；`AkSessionDestroy` 会遍历残留盘，前面几块停了就释放、后面一块没停就保留整个 session，`AkClose` 返回时宿主不知道哪些 handle 已经被释放。
+- `BackendRust` 的 `remove_managed_disk_with` 在 `AkRemoveDisk` 非成功时保留 handle；`remove_all_managed_disks_internal(closing=true)` 在非成功时仍然释放 media、删除 runtime；`discard_all_disk_runtime_state` 再按 `handle != 0` 判断哪些盘“保留”。
 - `AppKernel` 的读路径和事件路径调用 `AkDiskEnterHostCallback`，写路径的 `write_target`、`stage_write`、`acquire_write_slot_buffer`、`release_write_slot_buffer`、`release_write_targets` 都没有登记。
-- `AkDiskStopWorkersBounded` 在 join 超时后置 `Abandoned` 并保留盘对象；`BackendRust` 的 `remove_all_managed_disks_internal(closing=true)` 在 `AkRemoveDisk` 非成功时仍然释放 media、删除 runtime。
 - `TargetRemoved` 的清理路径使用 `remove_managed_disk_with_media`（Adopt）；安全删除走 `START STOP UNIT(LoEj=1)` → `StopPending` → `AdoptStagingAck`；应用“拔出”按钮使用冷拔 Discard。退出确认只统计 `DiskRuntimeStatus::Syncing`，没有统计 `cache_busy` 和 `pending_write_fragments`。
+- `NetworkMedia::drain_for_release` 在会话不可用时不再等待 cache，只检查 `adopted.pending()==0` 就判排空，Adopt 路径实际上没有排空。
 - 服务端 `SessionPause` 先 `SetSessionPaused`，再 `WaitSessionIdle`，最后 `dataPlane.Pause`。`WaitSessionIdle` 只看调度器的 `pending` / `activeReads` / `activeWrite`，不统计读循环已经准入、还在 `data` 通道里的帧；这些帧随后走到 `BeginIO` 会被 `record.Paused` 拒绝为 0x1204。
 - 协议文档 `client-gateway.md#sessionpause` 和 `gateway-storer.md` 把“接收端先排空、排空预算、0x1205 排空超时”写成了协议规则。
 - `NetworkCacheDefaults::default()` 的 `dirty_scan_interval` 是 50ms，`Cache::new` 的 `normalize_config` 把它抬到 100ms；`cache-SDK文档.md` 的默认值表仍写 50ms。
@@ -37,25 +95,36 @@
    - 必须执行入口：`release_write_slot_buffer`、`release_write_targets` 即使闸门关闭也执行，但登记 `HostCallbacksActive`，让停机等待能等到它们。
    - 停机的等待顺序保持“发停止信号 → 第一次 join → 关闸门 → 等回调归零 → 第二次 join”。
 
-2. **把 SCSI 清扫改成取全部 per-target 栅栏。**
+2. **收口 SCSI 的 per-target 生命周期栅栏和 `RemoveDisk` 语义。**
    - 新增 all-or-nothing 的取全部栅栏：按 target 逐个 TryAcquire，任一失败就释放已经取得的全部栅栏并返回 BUSY。
    - `DiskHandleRemoveAllDisks` 在快照实例、停 target、完成 pending、清队列的整个过程中持有全部栅栏。
-   - 不新增全局作业槽；`CreateDisk`、`RemoveDisk`、系统 PnP/LUN 移除继续只取各自的 per-target 栅栏。
-   - KMDF 关闭 owner 在清扫返回 BUSY 时重试，不能把 BUSY 当成功继续拆句柄。debug 重试受关闭预算约束，release 无限重试。
+   - KMDF 关闭 owner 在清扫返回 BUSY 时重试：debug 受关闭预算约束，超时留下快照并 bugcheck；release 无限重试，不能把 BUSY 当成功继续拆句柄。
+   - `DiskHandleRemoveDisk` 保持“提交前检查、提交后必成功”：`BUSY`、`NOT_FOUND`、`INVALID_PARAMETER` 都不改变 target 状态；一旦 deactivate 成功，强制完成 pending 并返回成功。
+   - 不再新增全局作业槽；`CreateDisk`、`RemoveDisk`、系统 PnP/LUN 移除继续只取各自的 per-target 栅栏。
 
-3. **收口 BackendRust 关闭路径的释放语义。**
-   - `remove_all_managed_disks_internal(closing=true)` 在 `AkRemoveDisk` 非成功时不再调用 `release_disk_media`，不再从 runtime 表里删除该盘。
-   - 保留 `AkRemoveDisk` 的超时路径：下层保留盘对象，上层也保留 runtime 和 media，留到进程退出回收。
-   - `close_inner` 末尾的 `discard_all_disk_runtime_state` 不能把上面保留的盘又释放掉；它只清理已经成功移除的 runtime。
-   - 安全删除路径使用 Adopt；非安全删除路径统一使用 Discard。不再使用“正常删盘”“正常拔出”这类会把应用“拔出”按钮混进 Adopt 的说法。
+3. **把 `AkRemoveDisk` 和 `AkClose` 改成确定性返回。**
+   - `AkRemoveDisk` 只在拿到确定结果后释放盘对象：`SUCCESS` / `NOT_FOUND` 表示 target 已不存在；`BUSY` 重试；`DELETE_PENDING` / `DEVICE_NOT_READY` 交给会话关闭 sweep；超时、协议错误、IOCTL 取消按幂等重试。
+   - worker 停机只有“全部退出”和“不返回”两种结果；debug 用预算并触发 fail-fast（记录快照后终止进程或调试断点），release 无限等待。
+   - 删除 `Abandoned`、`AkDiskIsAbandoned`、`already_closed + Abandoned` 重试分支，以及 `AkDiskTeardown`、`AkDiskDestroy` 的 FALSE 返回；两者都改成“停 worker 成功就释放，停不下来就不返回”。
+   - `AkClose` 改成 all-or-nothing：要么所有 worker 退出、所有盘释放后返回，要么不返回。
 
-4. **统一数据处置路径。**
-   - `TargetRemoved` 清理遇到 `Syncing` 继续保留并排空；其他状态的 `TargetRemoved` 改成冷拔 Discard。
-   - `detach_managed_disk_if_mounted` 和 `invalidate_runtime_by_key` 使用同一个 Discard 入口，不再在失效清理里尝试 Adopt。
-   - 非安全删除里的应用“拔出”按钮保持冷拔 Discard；安全删除的 `StopPending` / `AdoptStagingAck` 保持不变。
-   - 退出确认统计所有管理的盘的 `has_unflushed_writes`（`cache_busy || pending_write_fragments > 0`）；确认后退出路径使用 Discard。
+4. **把 BackendRust 收成一个拆除 owner。**
+   - 每个 runtime 增加“正在拆除”状态；`remove_managed_disk_with` 在锁内原子取走 handle，只有取到 handle 的调用者推进拆除。
+   - `try_create_managed_disk` 的选 target、存在检查、插表使用同一把 map 锁或 entry API；失败方按 Arc 身份删除，不再按 `target_id` 反向删除。
+   - `remove_managed_disk_with` 和 `remove_all_managed_disks_internal` 合并成同一个实现，只保留 disposition 差异。
+   - `AkRemoveDisk` 返回后无条件清 handle、释放 media、删除 runtime；不再有 `closing=true` 的特殊分支。
+   - 删除 `discard_all_disk_runtime_state` 的保留分支和 `ok || closing`。
+   - 单盘拆除开始时置 runtime 的 removing 标志，`stage_write` / `write_target` 拒绝新写。
+   - `BackendContext::Drop` 不再调用受控 `close()`；增加进程退出路径，只置 Discard、停止提交线程、放弃未提交数据，不等待 `AkClose`，也不析构仍可能被 worker 引用的 media，由进程终止回收。受控 `close()` 只由显式关闭命令调用。
 
-5. **重写暂停协议并同步实现。**
+5. **统一数据处置路径。**
+   - 安全删除保持 `StopPending` / `AdoptStagingAck`；`TargetRemoved` 清理遇到 `Syncing` 继续保留并排空，其他状态改成冷拔 Discard。
+   - 应用“拔出”按钮保持冷拔 Discard。
+   - 退出确认统计所有管理的盘的 `has_unflushed_writes`；确认后退出路径使用 Discard。
+   - `NetworkMedia::drain_for_release` 删除“会话不可用也算排空”的 fallback：Adopt 必须有可用会话并真正排空；Discard 明确丢弃。
+   - 同步修正 `BackendRust-SDK文档.md` 和 `types.rs` 注释：只有冷拔、应用拔出和确认后的退出是 Discard；安全删除是 Adopt。
+
+6. **重写暂停协议并同步实现。**
    - 协议边只写规则：客户端发出 `SessionPause` 后不再发新的读写；服务端发出成功响应后不再发读写 ack；成功响应到达即 S→C 已暂停；pause 之前发出的读写不会被 pause 失败，响应可以早于 pauseack，也可以扣到 resume 之后；`0x1204` 只用于 pause 之后才到达的读写。
    - 删除 `SessionPause` 的排空预算和 `0x1205` 排空超时；`0x1205` 只保留 `CompactRenegotiate` 在 Active 状态的含义。
    - 服务端读循环在分类到 pause 帧时置“pause 已见”，之后的 data 帧才拒绝；之前的帧带 `admittedBeforePause` 继续执行。`Paused` 不再让 `BeginIO` 拒绝已准入的预暂停任务。
@@ -63,9 +132,9 @@
    - gateway → storer 那一跳按同一规则处理：gateway 对 client 是服务端，对 storer 是客户端，两个方向都要有准入标记和 writer gate。
    - 实现细节写回 `docs/projects/server/network.md` 和 `docs/projects/tauri-client/network.md`，协议边只留规则和索引。
 
-6. **缓存默认值收成一个来源。**
+7. **缓存默认值收成一个来源。**
    - `NetworkCacheDefaults::default()` 的 `dirty_scan_interval` 改成 100ms。
-   - 保留 `normalize_config` 的 100ms 下限，因为 CLI 的 `scan` 参数仍允许传入更小值；它属于边界约束，不是第二个默认值。
+   - 保留 `normalize_config` 的 100ms 下限，因为 CLI 的 `scan` 参数仍允许传入更小值。
    - `cache-SDK文档.md` 和 `docs/projects/cache/runtime-constraints.md` 只保留一张默认值表，写“默认 100ms，小于 100ms 按 100ms”。
 
 ## 实现细节
@@ -78,7 +147,7 @@
   - `release_write_slot_buffer` 使用必须执行入口。
 - `windows/AppKernel/src/disk/write/slot/batch.c`：`release_write_targets` 使用必须执行入口。
 - `AkDiskHostCallbacksIdle` 不需要改；必须执行入口也会增减 `HostCallbacksActive`，所以停机会等到归还动作完成。
-- `AkDiskStopWorkersBounded` 保持现有顺序和预算；本项不改上层释放逻辑。
+- `AkDiskStopWorkersBounded` 改成“停机只有成功或不返回”：debug 超时记录快照并触发 fail-fast（AppKernel 是用户态，不能 bugcheck），release 无限等待。`AkRemoveDisk` 只在 `REMOVE_DISK` 拿到确定结果后才调用它；不能在 target 还在时先 join worker，否则 worker 等 SCSI 完成、SCSI 等 target 拆除，双方互相等。
 
 ### SCSI 生命周期栅栏
 
@@ -93,19 +162,47 @@
   4. 逐个 `DiskCompleteTargetPending`；
   5. `DiskFreeQueuedStateForInstances`；
   6. 释放全部栅栏。
+- `DiskHandleRemoveDisk` 保持提交前检查：栅栏拿不到返回 `STATUS_DEVICE_BUSY`，target 不可见返回 `STATUS_NOT_FOUND`，参数非法返回 `STATUS_INVALID_PARAMETER`；`DiskDeactivateTarget` 成功后不再返回错误。
+- KMDF `ControlSendSessionCleanupBounded` 外层增加 BUSY 重试：`STATUS_DEVICE_BUSY` 时在关闭预算内重发；debug 超过 `CTRL_SESSION_CLOSE_BUDGET_MS` 记录故障快照并 bugcheck，release 无限重试。
 - 清扫期间系统 PnP/LUN 移除拿不到栅栏时会跳过结算并返回成功；清扫会结算这些 target，关闭场景下不补发 `TargetRemoved`。如果清扫在 `EjectPending` 的 target 上 `DiskDeactivateTarget`，flush worker 按现有逻辑直接把弹出 SRB 按成功完成，应用显示未挂载；这是用户已确认接受的数据丢失语义，本轮不改。
-- KMDF `ControlSendSessionCleanupBounded` 外层增加重试：`STATUS_DEVICE_BUSY` 时在关闭预算内重发；debug 超过 `CTRL_SESSION_CLOSE_BUDGET_MS` 记录 `CtrlCloseFaultTimeout / CtrlCloseStageCleanupSend`，release 继续等待。
 
-### BackendRust 关闭释放
+### `AkRemoveDisk` / `AkClose`
 
-- `windows/BackendRust/src/runtime/disks.rs` 的 `remove_all_managed_disks_internal`：
-  - `AkRemoveDisk` 非成功且 `closing` 时记录日志并继续处理下一块盘，但当前这块盘不 `release_disk_media`、不加入 `removed_target_ids`。
-  - `ok` 保持 false；函数返回值不再用 `ok || closing` 把失败伪装成成功。
-- `discard_all_disk_runtime_state`：
-  - 只对 `lifecycle.handle == 0`（已经成功移除）的 runtime 清表和释放 media。
-  - `lifecycle.handle != 0` 的盘保持 runtime 和 media，不 take、不 drop；进程退出交给系统回收。
-  - 退出时只对这些保留的 media 调用 `discard_pending()`，让阻塞在网络上的 worker 醒来，但不提前释放 media 和 runtime。
-  - `disk_responses`、`disk_events`、`session_notices` 等纯宿主队列可以清空，它们不持有下层对象。
+- `AkDiskRemove` 的目标流程：
+  1. 锁内置 `Removing`；已经是 `Removing` 时返回 `AK_STATUS_DEVICE_BUSY`，表示另一个调用者正在拆。删除 `already_closed` 直接返回成功的分支。只有真正完成拆除的返回才释放 handle；`BUSY` 表示拆除权在别人手里，宿主等待或重试，不得释放。
+  2. 通知 worker 停止（只发停止信号，不在这里 join；target 还在时必须先让 REMOVE_DISK 完成 pending，worker 才可能退出）。
+  3. 取 transport：失败时如果 session 正在关闭，等 close sweep；否则按会话不可用处理，由宿主关闭会话后收口。
+  4. 循环调用 `AkProtocolRemoveDisk`：
+     - `SUCCESS`：完成；
+     - `NOT_FOUND`：按成功完成；
+     - `DEVICE_BUSY`：短暂退避后重试；
+     - `DELETE_PENDING`：session 正在关闭，等 close sweep 完成后完成；
+     - `DEVICE_NOT_READY`：session 已不可用；由宿主关闭会话，close sweep 收口后再完成；
+     - `TIMEOUT`、`PROTOCOL_ERROR`、IOCTL 取消：按幂等重试；
+     - `INVALID_PARAMETER` / `SHARING_VIOLATION`：按宿主 bug 处理，debug 触发 fail-fast；release 记录并交给会话关闭 sweep，不直接释放。
+  5. 发 `DiskRemoved` 事件，`Status` 只作诊断。
+  6. 走 `AkDiskTeardown`：停 worker（debug 预算，release 无限），成功停 worker 后释放盘对象并返回。
+- 删除 `AkDiskIsAbandoned`、`Abandoned` 字段、`already_closed + Abandoned` 分支。
+- `AkDiskTeardown` 和 `AkDiskDestroy` 都改成“停 worker 成功就释放，停不下来就不返回”：删除 FALSE 返回、`Abandoned` 置位和保留盘对象的分支。`AkDiskCreate` 的失败路径也遵守同一规则。
+- `AkSessionDestroy` 改成 all-or-nothing：先对所有残留盘完成停机，再统一释放；任何一个停不下来就 debug 触发 fail-fast、release 挂起，不在循环里先释放前面的盘、再保留 session。
+- `AkSessionRemoveAllDisks` 同步删除 `abandoned` 标志；所有盘 teardown 完成后返回成功，不再把部分残留当超时上报。
+- `AkClose` 保持 `void`，但契约改成“返回即所有盘已回收；不能回收就不返回”。同步更新 `windows/AppKernel/AppKernel-SDK文档.md` 的 `AkRemoveDisk` / `AkClose` 后置条件。
+
+### BackendRust 单一拆除
+
+- `windows/BackendRust/src/runtime/model.rs`：
+  - `DiskLifecycleState` 增加 `removing: bool` 或等价状态；
+  - `stage_write` / `write_target` 在该 runtime 的 `removing` 为真时拒绝新写。
+- `windows/BackendRust/src/runtime/disks.rs`：
+  - `try_create_managed_disk` 的选 target、存在检查、插表在同一把 `disk_runtimes` 锁内完成；失败方只删除自己插入的 `Arc`，不按 `target_id` 反向删除。
+  - `remove_managed_disk_with` 在 runtime 写锁内原子取走 `lifecycle.handle`；取不到说明另一个调用者已经在拆，返回“拆除中”或等待，不重复调用 `AkRemoveDisk`。
+  - `remove_all_managed_disks_internal` 只做快照，然后逐个调用同一个 `remove_managed_disk_with`；不再单独维护 `removed_target_ids` 和 `ok || closing`。
+  - `AkRemoveDisk` 返回后无条件清 handle、`release_disk_media(disposition)`、`erase_disk_runtime`。
+  - 删除 `discard_all_disk_runtime_state` 的 `handle != 0` 保留分支；`close_inner` 在 `AkClose` 返回后只清宿主侧队列。
+- `windows/BackendRust/src/runtime/lifecycle.rs`：
+  - 受控关闭的 `close_inner` 对所有盘使用 Discard（关闭口径），然后调用 `AkClose`；
+  - 进程退出路径不调用 `AkClose`，只置 Discard、停止提交线程并让进程结束；
+  - `open()` 进入 `CloseGate` 检查 `Closing` / `Closed`，不能把 phase 无条件写回 `Idle`。
 
 ### 数据处置
 
@@ -116,7 +213,9 @@
 - `windows/tauri-client/src-tauri/src/lib.rs` 的退出确认：
   - 用 `has_unflushed_writes(&snapshot)` 统计所有管理的盘；
   - 文案同时说明“缓存中”和“同步中”的盘会被丢弃。
-- 非安全删除里的应用“拔出”按钮（`eject_network_disk`）保持冷拔；安全删除的 `StopPending` 路径不改。
+- `windows/host-media/src/network/media.rs` 的 `drain_for_release`：
+  - `Discard` 直接标记排空并销毁 cache；
+  - `Adopt` 必须有可用会话并真正 `flush_and_wait`；会话不可用时返回未排空，不能把 `adopted.pending()==0` 当排空成功。
 
 ### 暂停协议与实现
 
@@ -152,14 +251,21 @@
 - **写路径闸门**：
   - 用慢介质或测试钩子让 `stage_write` / `write_target` 停在宿主回调里，触发 `AkRemoveDisk`；确认停机等待会等到回调返回，`HostCallbacksActive` 归零，`release_write_targets` 的 `direct_writes` 回到 0。
   - debug 构建下重复拆盘/挂载，确认不再出现写路径的 UAF 或残留计数。
-- **SCSI 清扫**：
-  - 并发执行 `CreateDisk` 和 `RemoveAllDisks` 压测，多个 target 交错；确认清扫要么拿到全部栅栏，要么返回 BUSY 后重试成功；结束后所有 pending 计数为 0，没有 target 被新盘清掉旧 owner。
-  - 清扫期间触发 PnP remove / surprise removal，确认系统侧返回成功、驱动不挂死、应用侧状态符合“关闭即放弃”。
-  - 清扫期间触发安全删除，确认 Windows 看到弹出成功、应用显示未挂载，关闭不被弹出 ack 卡住。
-- **BackendRust 关闭释放**：
-  - 用慢宿主回调或测试钩子卡住写 worker，制造 `AkRemoveDisk` 的 join 超时；确认关闭路径不释放该盘的 media/runtime，`discard_all_disk_runtime_state` 也不会把它提前释放。
-  - 进程退出时确认保留盘的 media 收到 `discard_pending()`，阻塞中的 worker 能退出，进程可以结束。
-  - 正常关闭路径确认 `remove_all_managed_disks_internal` 不再把非成功当成功。
+- **SCSI 栅栏与 RemoveDisk**：
+  - 并发执行 `CreateDisk` 和 `RemoveAllDisks` 压测，多个 target 交错；确认清扫要么拿到全部栅栏，要么返回 BUSY 后重试成功；结束后所有 pending 计数为 0。
+  - 让一个 target 的栅栏被 CreateDisk 或 PnP 占据，再发 `RemoveDisk`；确认返回 BUSY、不改变 target、不释放本地对象；重试后成功。
+  - 对已不存在的 target 发 `RemoveDisk`，确认返回 NOT_FOUND 并当作成功处理。
+  - 在关闭会话期间发 `RemoveDisk`，确认 DELETE_PENDING 后由 close sweep 收口，不提前释放。
+- **`AkRemoveDisk` / `AkClose`**：
+  - 用测试钩子卡住写 worker，制造 worker 停不下来；debug 构建确认 fail-fast 快照/终止，release 构建确认挂起而不是 UAF 或提前释放。
+  - 注入 `REMOVE_DISK` 超时/协议错误，确认 `AkRemoveDisk` 幂等重试，直到 target 确定不存在或由 close sweep 收口。
+  - 关闭会话时让部分 worker 停不下来，确认 `AkClose` 不返回、不出现“部分盘释放、部分盘保留”。
+- **BackendRust 单一拆除**：
+  - 并发 `remove_managed_disk` 和 `close`；确认只有一个调用者取到 handle，第二个返回“拆除中”或等待，不重复调用 `AkRemoveDisk`。
+  - 并发 `try_create_managed_disk` 同一 target；确认失败方不会删除成功方插入的 runtime。
+  - `AkRemoveDisk` 返回后确认 handle 清零、media 释放、runtime 删除；没有 `closing=true` 特殊分支。
+  - 进程退出时确认所有未完成拆除的盘按 Discard 处理，不等待网络；`BackendContext::Drop` 不调用受控 `close()`，worker 卡住时进程仍能结束。
+  - 受控关闭时确认 `AkClose` 全有或全无：部分 worker 停不下来就不返回，不出现部分盘释放、部分盘保留。
 - **数据处置**：
   - 安全删除：确认走 `StopPending` / `AdoptStagingAck`，runtime 进入 `Syncing` 并排空。
   - 非安全删除（应用“拔出”、意外拔出、失效清理、确认后的退出）：确认走 Discard，不等待远端。
@@ -178,12 +284,12 @@
 
 ## 开发原则
 
-1. **极简核心原则**：不新增全局作业槽、不新增第二套生命周期状态机；清扫直接复用现有 per-target 栅栏。暂停实现不新增队列或等待机制，只补准入标记。本轮不引入新的抽象层。
-2. **激进更新原则**：直接删除 `WaitSessionIdle`、`0x1205` 的排空含义和重复的缓存默认值表；不为旧协议或旧实现保留兼容分支。协议边改写后，项目文档同步切换到新说法。
-3. **单一来源原则**：生命周期同步只保留 per-target 栅栏一个持有者；暂停状态只保留“读循环准入”和“writer 输出”两个职责明确的点，`BeginIO` 不再拒绝已准入的预暂停任务；缓存默认值只在 `NetworkCacheDefaults` 定义一次。
-4. **边界检查原则**：生命周期栅栏在 SCSI 命令入口集中检查；暂停的准入判断放在读循环入口，不在调度器或 handler 里重复兜底；退出确认在退出入口统一统计。
-5. **结构重构与层次依赖原则**：改动留在现有 `session`、`control`、`write/slot`、`cleanup` 组件内，不新增中转层；协议规则归 `protocols/network`，实现策略归 `projects/server` 和 `projects/tauri-client`。
-6. **删除优先原则**：删除 `WaitSessionIdle`、`0x1205` 的排空分支、`cleanup` 里的 Adopt 兜底和 SDK 文档的旧默认值表。每增加一个判断，先确认不能用删除旧分支解决。
-7. **测试覆盖原则**：本轮修改涉及并发、超时、故障恢复和协议时序，测试必须覆盖清扫与建盘交错、写回调停机、`AkRemoveDisk` 超时、安全删除与关闭交错、暂停前后帧和跨重协商。只跑 happy path 不算完成。
-8. **文档跟随实现原则**：协议文档、项目文档和缓存文档与代码同一次提交更新；不保留“旧排空语义”或“结构体 50ms / 生效 100ms”的过渡说法。
+1. **极简核心原则**：不新增全局作业槽、不新增第二套生命周期状态机；SCSI 只保留 per-target 栅栏，BackendRust 只保留一个拆除 owner。删除 `Abandoned`、`discard_all_disk_runtime_state` 的保留分支和 `ok || closing`，不靠上层再加一层判断。
+2. **激进更新原则**：直接删除 `AkRemoveDisk` 的 TIMEOUT 保留态、`AkClose` 的部分释放、`closing=true` 特殊分支、`WaitSessionIdle`、`0x1205` 的排空含义和重复的缓存默认值表；不为旧行为保留兼容分支。
+3. **单一来源原则**：target 生命周期只在 SCSI 的 per-target 栅栏；`AK_DISK` 只在 AppKernel 释放；media/runtime 只在 BackendRust 释放；关闭只有一个 owner；暂停只保留“读循环准入”和“writer 输出”两个职责点。
+4. **边界检查原则**：SCSI 在命令入口检查栅栏和参数；暂停在读循环入口判断准入；BackendRust 在 runtime 锁内原子取 handle；退出确认在退出入口统一统计。
+5. **结构重构与层次依赖原则**：改动留在现有 `session`、`control`、`write/slot`、`cleanup`、`runtime` 组件内，不新增中转层；协议规则归 `protocols/network`，实现策略归 `projects/server` 和 `projects/tauri-client`。
+6. **删除优先原则**：删除 `Abandoned`、`AkDiskIsAbandoned`、`AkDiskTeardown` 的 FALSE 返回、`discard_all_disk_runtime_state` 的 handle 判断、`remove_all` 的 `ok || closing`、`drain_for_release` 的会话不可用 fallback。每增加一个判断，先确认不能用删除旧分支解决。
+7. **测试覆盖原则**：本轮修改涉及并发、超时、故障恢复和协议时序，测试必须覆盖栅栏被占、REMOVE_DISK 超时、worker 停不下来、并发 remove/close、AkClose 部分残留、写回调停机、安全删除与关闭交错、暂停前后帧和跨重协商。只跑 happy path 不算完成。
+8. **文档跟随实现原则**：`AppKernel-SDK文档.md` 的 `AkRemoveDisk` / `AkClose` 后置条件、`close-invariants.md`、协议文档、项目文档和缓存文档与代码同一次提交更新；不保留“失败保留”“部分释放”“旧排空语义”的过渡说法。
 9. **语言风格原则**：文档和注释沿用现有术语（per-target 栅栏、准入、扣住、清扫、冷拔）；每条写清执行者、动作和可观察结果，不用比喻词替代具体流程。协议边只写方向和时序，不写队列实现。
