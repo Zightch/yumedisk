@@ -94,7 +94,14 @@ func (h *dataPlaneHandler) HandleFrameContext(ctx context.Context, frame framecl
 	switch header.OpCode {
 	case proto.OpReadAt, proto.OpWriteAt:
 		body := frame.Body
-		status, responseBody, roundTripErr := h.dataPlane.RoundTripContext(ctx, header.SessionID, header.OpCode, body, frame.BandwidthGbps)
+		status, responseBody, roundTripErr := h.dataPlane.RoundTripContext(
+			ctx,
+			header.SessionID,
+			header.OpCode,
+			body,
+			frame.BandwidthGbps,
+			frame.AdmittedBeforePause,
+		)
 		if roundTripErr != nil {
 			return nil, roundTripErr
 		}
@@ -127,16 +134,9 @@ func (h *dataPlaneHandler) handleSessionOpen(header proto.Header) ([]byte, error
 
 func (h *dataPlaneHandler) handleSessionPause(header proto.Header) ([]byte, error) {
 	if h.runtime != nil {
-		// Drain before dataPlane.Pause marks the session paused; otherwise
-		// admitted data tasks that have not reached beginIO yet get 0x1204.
+		/* 只扣住该 session 的 data ack。预暂停的 data 帧由读循环的准入标记
+		   放行，不再等调度器排空。 */
 		h.runtime.SetSessionPaused(header.SessionID, true)
-		if !h.runtime.WaitSessionIdle(header.SessionID, serversession.PauseDrainTimeout) {
-			h.runtime.SetSessionPaused(header.SessionID, false)
-			return proto.BuildErrorResponse(header, proto.StatusSessionActive), fmt.Errorf(
-				"%w: storer session %d pause drain timeout",
-				serversession.ErrSessionScoped, header.SessionID,
-			)
-		}
 	}
 	if err := h.dataPlane.Pause(header.SessionID); err != nil {
 		if h.runtime != nil {

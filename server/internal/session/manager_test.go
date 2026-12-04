@@ -16,7 +16,7 @@ func TestExclusiveManagerCloseWaitsForInflightIOBeforeDrain(t *testing.T) {
 		t.Fatalf("open session: %v", err)
 	}
 
-	acquired, lease, err := manager.BeginIO(record.ID)
+	acquired, lease, err := manager.BeginIO(record.ID, false)
 	if err != nil {
 		t.Fatalf("begin io: %v", err)
 	}
@@ -37,7 +37,7 @@ func TestExclusiveManagerCloseWaitsForInflightIOBeforeDrain(t *testing.T) {
 	if _, err := manager.Open(Record{Connection: 2}); err != ErrSessionOpenRejected {
 		t.Fatalf("expected open rejected while closing session is draining, got %v", err)
 	}
-	if _, _, err := manager.BeginIO(record.ID); err != ErrSessionUnavailable {
+	if _, _, err := manager.BeginIO(record.ID, false); err != ErrSessionUnavailable {
 		t.Fatalf("expected new io to be rejected after close, got %v", err)
 	}
 
@@ -69,7 +69,7 @@ func TestExclusiveManagerCloseConnectionWaitsForInflightIOBeforeDrain(t *testing
 		t.Fatalf("open session: %v", err)
 	}
 
-	_, lease, err := manager.BeginIO(record.ID)
+	_, lease, err := manager.BeginIO(record.ID, false)
 	if err != nil {
 		t.Fatalf("begin io: %v", err)
 	}
@@ -204,5 +204,41 @@ func TestSharedManagerCloseConnectionOnlyAffectsMatchingSessions(t *testing.T) {
 	}
 	if _, ok := manager.Get(third.ID); !ok {
 		t.Fatal("expected third session to remain open")
+	}
+}
+
+func TestBeginIOAllowsOnlyAdmittedBeforePause(t *testing.T) {
+	manager := NewExclusiveManager()
+
+	record, err := manager.Open(Record{
+		Connection: 3,
+		Metadata: Metadata{
+			DiskID:        "A1b2C3d4E5f6G7h8",
+			DiskSizeBytes: 4096,
+		},
+	})
+	if err != nil {
+		t.Fatalf("open session: %v", err)
+	}
+
+	if !manager.SetPaused(record.ID, true) {
+		t.Fatal("pause existing session")
+	}
+	if _, _, err := manager.BeginIO(record.ID, false); err != ErrSessionPaused {
+		t.Fatalf("post-pause io should be rejected, got %v", err)
+	}
+	_, lease, err := manager.BeginIO(record.ID, true)
+	if err != nil {
+		t.Fatalf("pre-pause admitted io should run while paused, got %v", err)
+	}
+	lease.Release()
+
+	if !manager.SetPaused(record.ID, false) {
+		t.Fatal("resume existing session")
+	}
+	if _, lease, err := manager.BeginIO(record.ID, false); err != nil {
+		t.Fatalf("io after resume should be accepted, got %v", err)
+	} else {
+		lease.Release()
 	}
 }

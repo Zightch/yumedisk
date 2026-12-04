@@ -109,7 +109,7 @@ func TestWriteContextRunsCommitHookBeforeReturningCancellation(t *testing.T) {
 		cancel()
 	})
 
-	if err := service.WriteContext(ctx, desc.ID, 16, []byte("YUME")); !errors.Is(err, context.Canceled) {
+	if err := service.WriteContext(ctx, desc.ID, 16, []byte("YUME"), false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation after committed write, got %v", err)
 	}
 	select {
@@ -242,7 +242,7 @@ func TestServiceCloseKeepsWriterSlotOccupiedUntilInflightIODrains(t *testing.T) 
 		t.Fatalf("resume session: %v", err)
 	}
 
-	record, lease, err := service.Manager().BeginIO(desc.ID)
+	record, lease, err := service.Manager().BeginIO(desc.ID, false)
 	if err != nil {
 		t.Fatalf("begin io: %v", err)
 	}

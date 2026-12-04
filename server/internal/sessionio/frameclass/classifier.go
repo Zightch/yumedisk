@@ -26,6 +26,11 @@ type Frame struct {
 	Header        proto.Header
 	Body          []byte
 	BandwidthGbps float64
+	// AdmittedBeforePause is set by the transport runtime for data frames that
+	// were read before a SessionPause for the same session reached the read
+	// loop. Handlers execute these even while the session pause flag is set;
+	// frames read after the pause are rejected with StatusSessionPaused.
+	AdmittedBeforePause bool
 }
 
 type FrameLane uint8

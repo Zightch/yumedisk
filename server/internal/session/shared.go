@@ -40,6 +40,6 @@ func (m *sharedManager) CloseConnection(connectionID uint64) {
 	m.state.CloseConnection(connectionID)
 }
 
-func (m *sharedManager) BeginIO(sessionID uint64) (Record, *IOLease, error) {
-	return m.state.BeginIO(sessionID)
+func (m *sharedManager) BeginIO(sessionID uint64, admittedBeforePause bool) (Record, *IOLease, error) {
+	return m.state.BeginIO(sessionID, admittedBeforePause)
 }

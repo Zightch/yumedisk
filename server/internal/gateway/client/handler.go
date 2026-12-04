@@ -22,8 +22,9 @@ import (
 // controlRequestBudget mirrors the client's CONTROL_REQUEST_TIMEOUT
 // (windows/network-core/src/gateway_connection.rs:84). The client drops the
 // whole connection when a control request outlives this budget, so the
-// gateway must answer pause/resume/renegotiate inside it. The budget covers
-// both the local pause drain and the storer round trip; see handleSessionControl.
+// gateway must answer pause/resume/renegotiate inside it. Pause no longer
+// drains locally: the read loop classifies frames as before/after pause, so
+// the budget only covers the storer round trip.
 const controlRequestBudget = 5 * time.Second
 
 type Handler struct {
@@ -108,6 +109,9 @@ func (h *Handler) handleFrameContext(ctx context.Context, state *connectionpkg.S
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	/* 预暂停准入标记只在本地代理路径上有意义；真正跨网关→storer 链路时，
+	   接收端读循环会按自己的读入顺序重新标记。 */
+	ctx = serversession.WithAdmittedBeforePause(ctx, frame.AdmittedBeforePause)
 	switch frame.Header.OpCode {
 	case proto.OpSessionDescribe:
 		return h.sessionOpener.HandleDescribeContext(ctx, state, frame.Header, frame.Body, frame.BandwidthGbps)
@@ -152,36 +156,20 @@ func (h *Handler) runtimeFor(connectionID uint64) *sessionio.Runtime {
 }
 
 // handleSessionControl proxies pause/resume/renegotiate upstream and applies
-// the same writer gate to the client-facing connection. PauseAck is only sent
-// after this connection's admitted data tasks have enqueued their responses.
-//
-// The client gives a control request one budget for the whole operation, so
-// the pause drain and the storer round trip share it: the deadline is created
-// before the drain and the drain may consume at most PauseDrainTimeout of it.
-// The remaining time (at most 5s minus the drain, so under 1s when the drain
-// runs to its own limit) bounds the storer round trip.
+// the same writer gate to the client-facing connection. The gate holds the
+// session's queued data acks from the moment pause is requested; it does not
+// wait for the data scheduler to go idle. Requests admitted before the pause
+// frame are still executed; their acks may arrive before the pause ack or be
+// held until resume.
 func (h *Handler) handleSessionControl(state *connectionpkg.State, header proto.Header, body []byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), controlRequestBudget)
 	defer cancel()
 
 	runtime := h.runtimeFor(state.ID)
 	if header.OpCode == proto.OpSessionPause && runtime != nil {
-		// Drain before the upstream marks the session paused; otherwise
-		// admitted data tasks that have not reached beginIO yet get 0x1204.
+		/* 扣住该 session 之后要发的 data ack。预暂停请求继续执行，不需要等
+		   调度器排空；pause 失败时下面会复位。 */
 		runtime.SetSessionPaused(header.SessionID, true)
-		drainBudget := serversession.PauseDrainTimeout
-		if deadline, ok := ctx.Deadline(); ok {
-			if remaining := time.Until(deadline); remaining < drainBudget {
-				drainBudget = remaining
-			}
-		}
-		if !runtime.WaitSessionIdle(header.SessionID, drainBudget) {
-			runtime.SetSessionPaused(header.SessionID, false)
-			return proto.BuildErrorResponse(header, proto.StatusSessionActive), fmt.Errorf(
-				"%w: gateway connection %d session %d pause drain timeout",
-				serversession.ErrSessionScoped, state.ID, header.SessionID,
-			)
-		}
 	}
 	response, err := h.sessionOpener.HandleSessionControlContext(ctx, state, header, body)
 	if err != nil {

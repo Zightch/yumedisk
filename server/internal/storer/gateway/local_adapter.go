@@ -99,7 +99,14 @@ func (b *LocalAdapter) RoundTripContext(ctx context.Context, routeConnectionID u
 	if !ok {
 		return proto.StatusSessionUnavailable, nil, nil
 	}
-	return dataPlane.RoundTripContext(ctx, sessionID, opCode, body, gbps)
+	return dataPlane.RoundTripContext(
+		ctx,
+		sessionID,
+		opCode,
+		body,
+		gbps,
+		session.AdmittedBeforePause(ctx),
+	)
 }
 
 func (b *LocalAdapter) SendNotice(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) error {

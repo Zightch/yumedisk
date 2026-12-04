@@ -52,14 +52,14 @@ type Runtime struct {
 	barrierMu     sync.Mutex
 	closeBarriers map[uint64]*sessionCloseState
 	dataPending   map[uint64]int
+	pauseSeen     map[uint64]bool
 
 	versionMu         sync.RWMutex
 	versionForSession func(uint64) uint16
 
 	sessionOwnership func(uint64) bool
 
-	bandwidth    *capacity.Estimator
-	idleRequests chan sessionIdleRequest
+	bandwidth *capacity.Estimator
 }
 
 func NewRuntimeWithProfile(
@@ -81,7 +81,7 @@ func NewRuntimeWithProfile(
 		done:          make(chan struct{}),
 		closeBarriers: make(map[uint64]*sessionCloseState),
 		dataPending:   make(map[uint64]int),
-		idleRequests:  make(chan sessionIdleRequest),
+		pauseSeen:     make(map[uint64]bool),
 	}
 	// 只对 TCP 连接启动；非 TCP / 不支持的平台会在内部直接返回。
 	runtime.bandwidth.StartSampler(ctx, conn)
@@ -223,6 +223,7 @@ func (r *Runtime) stop(err error) {
 		r.barrierMu.Lock()
 		clear(r.closeBarriers)
 		clear(r.dataPending)
+		clear(r.pauseSeen)
 		r.barrierMu.Unlock()
 		r.mu.Lock()
 		conn := r.conn

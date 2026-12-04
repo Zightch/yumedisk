@@ -111,11 +111,11 @@ func (p *SessionDataPlane) Renegotiate(sessionID uint64, clientVersions []uint16
 }
 
 func (p *SessionDataPlane) RoundTrip(sessionID uint64, opCode uint8, body []byte) (uint16, []byte) {
-	status, responseBody, _ := p.RoundTripContext(context.Background(), sessionID, opCode, body, 0)
+	status, responseBody, _ := p.RoundTripContext(context.Background(), sessionID, opCode, body, 0, false)
 	return status, responseBody
 }
 
-func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint64, opCode uint8, body []byte, gbps float64) (uint16, []byte, error) {
+func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint64, opCode uint8, body []byte, gbps float64, admittedBeforePause bool) (uint16, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return proto.StatusSessionUnavailable, nil, err
 	}
@@ -161,7 +161,7 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 			return sessionstatus.StatusForError(err), nil, nil
 		}
 		wireReadRaw.Add(int64(length))
-		data, err := p.sessions.ReadContext(ctx, sessionID, offset, length)
+		data, err := p.sessions.ReadContext(ctx, sessionID, offset, length, admittedBeforePause)
 		if err != nil {
 			if ctx.Err() != nil {
 				return proto.StatusSessionUnavailable, nil, ctx.Err()
@@ -187,7 +187,7 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 			return proto.StatusBadBody, nil, nil
 		}
 		wireWriteRaw.Add(int64(length))
-		if err := p.sessions.WriteContext(ctx, sessionID, offset, data); err != nil {
+		if err := p.sessions.WriteContext(ctx, sessionID, offset, data, admittedBeforePause); err != nil {
 			if ctx.Err() != nil {
 				return proto.StatusSessionUnavailable, nil, ctx.Err()
 			}

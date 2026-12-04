@@ -27,7 +27,7 @@ func (r *Runtime) Run() error {
 	laneRuntime := laneAdapter{runtime: r}
 	go lane.RunHeartbeat(laneRuntime, heartbeats)
 	go lane.RunLifecycle(laneRuntime, lifecycle)
-	go r.runDataScheduler(data, dataSlots, dataCompletions, dataWorkers, r.idleRequests)
+	go r.runDataScheduler(data, dataSlots, dataCompletions, dataWorkers)
 
 	buffer := make([]byte, frame.MaxPayloadSize)
 
@@ -72,11 +72,23 @@ func (r *Runtime) Run() error {
 			// clears the pause mark: a foreign ID never has one, and an ID
 			// closed concurrently by the upstream still gets cleaned up.
 			r.SetSessionPaused(sessionID, false)
+			r.markSessionPauseSeen(sessionID, false)
 			// Only sessions owned by this connection can hold a close
 			// barrier. Foreign IDs are still handed to the handler (which
 			// ignores them) but must not allocate an entry here.
 			if r.sessionOwnedByConnection(sessionID) {
 				r.beginSessionClose(sessionID)
+			}
+		}
+		/* Pause 的准入标记只看读循环：这里看到 Pause 之前读到的 data 帧都是
+		   “暂停前已准入”，之后读到的才是暂停后到达。Resume 清除标记，下一次
+		   Pause 重新开始。 */
+		if classified.Frame.Header.Flags == 0 {
+			switch classified.Frame.Header.OpCode {
+			case proto.OpSessionPause:
+				r.markSessionPauseSeen(classified.Frame.Header.SessionID, true)
+			case proto.OpSessionResume:
+				r.markSessionPauseSeen(classified.Frame.Header.SessionID, false)
 			}
 		}
 		frameLane := classified.Lane
@@ -90,6 +102,8 @@ func (r *Runtime) Run() error {
 		if frameLane == frameclass.FrameLaneData {
 			sessionID := classified.Frame.Header.SessionID
 			admittedBeforeClose := !r.sessionCloseStarted(sessionID)
+			admittedBeforePause := !r.sessionPauseSeen(sessionID)
+			classified.Frame.AdmittedBeforePause = admittedBeforePause
 			r.admitSessionDataTask(sessionID)
 			select {
 			case dataSlots <- struct{}{}:

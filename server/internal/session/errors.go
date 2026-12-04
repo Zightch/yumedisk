@@ -2,7 +2,6 @@ package session
 
 import (
 	"errors"
-	"time"
 )
 
 var (
@@ -28,7 +27,3 @@ var ErrSessionScoped = errors.New("session-scoped failure")
 func IsSessionScoped(err error) bool {
 	return errors.Is(err, ErrSessionScoped)
 }
-
-// PauseDrainTimeout bounds how long a pause acknowledgement waits for already
-// admitted data tasks to enqueue their responses.
-const PauseDrainTimeout = 4 * time.Second

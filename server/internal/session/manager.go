@@ -13,7 +13,7 @@ type Manager interface {
 	CloseConnection(connectionID uint64)
 	SetCompactVersion(id uint64, version uint16) bool
 	SetPaused(id uint64, paused bool) bool
-	BeginIO(sessionID uint64) (Record, *IOLease, error)
+	BeginIO(sessionID uint64, admittedBeforePause bool) (Record, *IOLease, error)
 }
 
 type managedRecord struct {
@@ -110,7 +110,7 @@ func (s *managerState) CloseConnection(connectionID uint64) {
 	s.mu.Unlock()
 }
 
-func (s *managerState) BeginIO(sessionID uint64) (Record, *IOLease, error) {
+func (s *managerState) BeginIO(sessionID uint64, admittedBeforePause bool) (Record, *IOLease, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -118,7 +118,10 @@ func (s *managerState) BeginIO(sessionID uint64) (Record, *IOLease, error) {
 	if !ok || entry.record.Closing {
 		return Record{}, nil, ErrSessionUnavailable
 	}
-	if entry.record.Paused {
+	/* 暂停前已经准入的请求继续执行；只有暂停之后才到达的请求被 0x1204
+	   拒绝。暂停标记在读循环里按帧的读入顺序产生，所以这个例外不会放行
+	   暂停后发来的请求。 */
+	if entry.record.Paused && !admittedBeforePause {
 		return Record{}, nil, ErrSessionPaused
 	}
 	entry.inFlight++

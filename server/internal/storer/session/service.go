@@ -116,14 +116,14 @@ func (s *Service) Manager() serversession.Manager {
 }
 
 func (s *Service) Read(sessionID uint64, offset uint64, length uint32) ([]byte, error) {
-	return s.ReadContext(context.Background(), sessionID, offset, length)
+	return s.ReadContext(context.Background(), sessionID, offset, length, false)
 }
 
-func (s *Service) ReadContext(ctx context.Context, sessionID uint64, offset uint64, length uint32) ([]byte, error) {
+func (s *Service) ReadContext(ctx context.Context, sessionID uint64, offset uint64, length uint32, admittedBeforePause bool) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	record, lease, err := s.manager.BeginIO(sessionID)
+	record, lease, err := s.manager.BeginIO(sessionID, admittedBeforePause)
 	if err != nil {
 		return nil, err
 	}
@@ -152,14 +152,14 @@ func (s *Service) ReadContext(ctx context.Context, sessionID uint64, offset uint
 }
 
 func (s *Service) Write(sessionID uint64, offset uint64, data []byte) error {
-	return s.WriteContext(context.Background(), sessionID, offset, data)
+	return s.WriteContext(context.Background(), sessionID, offset, data, false)
 }
 
-func (s *Service) WriteContext(ctx context.Context, sessionID uint64, offset uint64, data []byte) error {
+func (s *Service) WriteContext(ctx context.Context, sessionID uint64, offset uint64, data []byte, admittedBeforePause bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	record, lease, err := s.manager.BeginIO(sessionID)
+	record, lease, err := s.manager.BeginIO(sessionID, admittedBeforePause)
 	if err != nil {
 		return err
 	}

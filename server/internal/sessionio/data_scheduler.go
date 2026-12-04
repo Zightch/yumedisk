@@ -4,16 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"time"
 
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/sessionio/frameclass"
 )
-
-type sessionIdleRequest struct {
-	sessionID uint64
-	done      chan struct{}
-}
 
 type dataTask struct {
 	frame               frameclass.Frame
@@ -34,21 +28,9 @@ func (r *Runtime) runDataScheduler(
 	slots chan struct{},
 	completions <-chan *dataTask,
 	workers []chan *dataTask,
-	idleRequests <-chan sessionIdleRequest,
 ) {
 	queues := make(map[uint64]*dataSessionQueue)
-	idleWaiters := make(map[uint64][]chan struct{})
 	busy := make([]bool, len(workers))
-	notifyIdle := func(sessionID uint64) {
-		queue := queues[sessionID]
-		if queue != nil && (len(queue.pending) > 0 || queue.activeReads > 0 || queue.activeWrite) {
-			return
-		}
-		for _, done := range idleWaiters[sessionID] {
-			close(done)
-		}
-		delete(idleWaiters, sessionID)
-	}
 	for {
 		for r.dispatchDataTask(queues, workers, busy) {
 		}
@@ -56,12 +38,6 @@ func (r *Runtime) runDataScheduler(
 		select {
 		case <-r.done:
 			return
-		case req := <-idleRequests:
-			if queue := queues[req.sessionID]; queue == nil || (len(queue.pending) == 0 && queue.activeReads == 0 && !queue.activeWrite) {
-				close(req.done)
-			} else {
-				idleWaiters[req.sessionID] = append(idleWaiters[req.sessionID], req.done)
-			}
 		case ingress := <-payloads:
 			header := ingress.frame.Header
 			queue := queues[header.SessionID]
@@ -103,30 +79,7 @@ func (r *Runtime) runDataScheduler(
 			if len(queue.pending) == 0 && queue.activeReads == 0 && !queue.activeWrite {
 				delete(queues, task.sessionID)
 			}
-			notifyIdle(task.sessionID)
 		}
-	}
-}
-
-// WaitSessionIdle waits until every admitted data task of the session has
-// enqueued its response. Pausing uses it before acknowledging, so no frame
-// encoded with the old version can appear after the renegotiation.
-func (r *Runtime) WaitSessionIdle(sessionID uint64, timeout time.Duration) bool {
-	done := make(chan struct{})
-	select {
-	case r.idleRequests <- sessionIdleRequest{sessionID: sessionID, done: done}:
-	case <-r.done:
-		return false
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return true
-	case <-timer.C:
-		return false
-	case <-r.done:
-		return false
 	}
 }
 
