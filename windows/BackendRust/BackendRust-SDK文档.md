@@ -233,7 +233,7 @@ pub struct ManagedDiskSnapshot {
 | `sector_size` | 逻辑扇区大小 |
 | `read_only` | 是否只读 |
 | `cache_busy` | 该介质是否还有未落盘的缓存，取自 `Media::cache_busy()` |
-| `pending_write_fragments` | 已进入 staging、提交线程还没拷进介质的写片段数；非零时拔出会丢这些写 |
+| `pending_write_fragments` | 已进入 staging、提交线程还没拷进介质的写片段数；安全删除会先把它们交给介质接管，应用拔出、失效清理和确认后的退出按 Discard 丢弃 |
 | `lifecycle_text` | `init/starting/running/removing/closing/closed/broken/unknown` |
 | `online` | 当前是否处于 `running` |
 
@@ -249,7 +249,7 @@ pub struct ManagedDiskSnapshot {
 
 ## 7. `BackendContext`
 
-`BackendContext` 是宿主的主入口对象。它实现 `Drop`，析构时等价于调用 `close()`。
+`BackendContext` 是宿主的主入口对象。`Drop` 走进程退出路径：不调用受控 `close()`，只停止接收新写、停信号线程并放弃未提交数据，由进程终止回收。受控关闭只由显式 `close()` 调用。
 
 | 方法 | 返回 | 说明 |
 | --- | --- | --- |
@@ -257,7 +257,7 @@ pub struct ManagedDiskSnapshot {
 | `set_session_config()` | `Result<(), BackendError>` | 仅在 `open()` 前有效 |
 | `session_config()` | `SessionConfig` | 取当前配置副本 |
 | `open()` | `bool` | 打开 session 并启动 response/notice 消费线程 |
-| `close()` | `()` | 关闭 session、消费线程、提交线程和所有盘。由单一所有者线程调用；第二个调用者等待第一个完成后直接返回，不重复推进关闭 |
+| `close()` | `()` | 受控关闭：停消费线程和提交线程，按 Discard 拆除所有盘，再关闭 session。由单一所有者线程调用；第二个调用者等待第一个完成后直接返回。`AkClose` 全有或全无，返回即所有盘已释放 |
 | `query_session_state_text()` | `String` | 文本化 session 状态 |
 | `query_component_version_snapshot()` | `ComponentVersionSnapshot` | 查询 `AppKernel/KMDF/SCSI` 版本，已格式化为 `a.b.c.d` |
 | `append_log()` | `()` | 往宿主日志缓冲追加一行 |
@@ -273,9 +273,9 @@ pub struct ManagedDiskSnapshot {
 | `create_managed_disk()` | `bool` | 建盘 |
 | `try_create_managed_disk(disk_config, media, out_error_text)` | `Result<u32, Box<dyn Media>>` | 建盘，失败时返还 media |
 | `notify_managed_disk_data_changed()` | `bool` | 对单盘同步下发 `data_changed` 通知 |
-| `remove_managed_disk()` | `bool` | 删单盘；staging 里已 ack、未提交的记录交给 media 接管 |
-| `remove_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 删单盘并返还 media；同样先接管 staging |
-| `cold_eject_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 只给网络盘冷拔：丢弃 staging 记录与 media pending cache，不写回远端；调用方必须已经拿到用户的损坏确认 |
+| `remove_managed_disk()` | `bool` | 删单盘；staging 里已 ack、未提交的记录交给 media 接管（安全删除口径） |
+| `remove_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 删单盘并返还 media；同样先接管 staging，用于安全删除 |
+| `cold_eject_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 非安全删除（应用拔出、失效清理、确认后的退出）：丢弃 staging 记录与 media pending cache，不写回远端 |
 | `settle_stop_pending(target_id, attempt, timeout)` | `StopSettleOutcome` | 系统弹出路径的唯一推荐入口：adopt + 带 attempt 回 ack |
 | `adopt_managed_disk_staging()` | `Option<AdoptOutcome>` | 低层步骤：只把 staging 记录移交给 media |
 | `report_managed_disk_staging_adopted(target_id, status, adopted_count, remaining_count, attempt)` | `bool` | 低层步骤：把接管结果回给正在等 ack 的驱动，`attempt` 来自事件 |

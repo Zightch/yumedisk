@@ -59,7 +59,12 @@ impl Default for BackendContext {
 
 impl Drop for BackendContext {
     fn drop(&mut self) {
-        self.close();
+        /* 进程退出路径不调用受控 close：显式关闭命令才走 `close()`。
+           这里只停提交链并按 Discard 放弃未提交数据。 */
+        self.shutdown_for_process_exit();
+        /* 有意的进程级泄漏：提交线程或仍被 AppKernel 引用的媒体可能还在
+           使用 Inner，不能在 Drop 里析构。进程终止时由系统回收。 */
+        std::mem::forget(Arc::clone(&self.inner));
     }
 }
 
@@ -73,6 +78,7 @@ impl BackendContext {
                 stop: AtomicBool::new(false),
                 closing: AtomicBool::new(false),
                 close_gate: Default::default(),
+                create_gate: Mutex::new(()),
                 disk_runtimes: Mutex::new(BTreeMap::new()),
                 disk_responses: Mutex::new(VecDeque::new()),
                 disk_events: Mutex::new(VecDeque::new()),

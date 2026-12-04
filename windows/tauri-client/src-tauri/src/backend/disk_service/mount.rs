@@ -118,8 +118,9 @@ pub fn eject_local_disk(
     release_local_target(backend, runtime, target_id, local_disk_id)
 }
 
-/* 冷拔：直接把 AppKernel 里的 target 停掉，把介质收回。网络盘不在这里等待
-   cache 同步——远端剩下的数据按“物理拔盘”语义丢弃，调用方的确认框已经提示过。 */
+/* 非安全删除：应用“拔出”按钮和删除磁盘都直接按 Discard 收口，staging
+   记录和 media pending cache 一起丢弃；安全删除只走系统弹出处（资源管理器
+   弹出 / 托盘安全删除硬件）。 */
 fn release_local_target(
     backend: &BackendContext,
     runtime: &mut DiskRuntime,
@@ -129,7 +130,7 @@ fn release_local_target(
     /* 系统把盘弹出时驱动会完成应用的事件槽，事件线程可能已经先一步释放了这个
        target。目标已经不在了就按拔出成功处理，不再报错。 */
     let mut error_text = String::new();
-    let media = match backend.remove_managed_disk_with_media(target_id, Some(&mut error_text)) {
+    let media = match backend.cold_eject_managed_disk_with_media(target_id, Some(&mut error_text)) {
         Some(media) => Some(media),
         None => {
             let still_registered = backend
@@ -155,9 +156,6 @@ fn release_local_target(
         return Ok(());
     }
 
-    if let Some(media) = media.as_ref() {
-        media.discard_pending();
-    }
     drop(media);
     runtime.media = None;
 
@@ -185,7 +183,7 @@ pub fn prepare_deleted_local_runtime(
     if let Some(target_id) = removed_runtime.runtime.mounted_target_id() {
         let mut error_text = String::new();
         let media = backend
-            .remove_managed_disk_with_media(target_id, Some(&mut error_text))
+            .cold_eject_managed_disk_with_media(target_id, Some(&mut error_text))
             .ok_or_else(|| ApiError::new("delete-disk-failed", "删除磁盘失败", Some(error_text)))?;
 
         if removed_runtime.runtime.is_memory() {

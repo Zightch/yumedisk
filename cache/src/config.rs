@@ -46,7 +46,7 @@ impl Default for NetworkCacheDefaults {
             fifo_capacity_blocks: 1536 * 8,
             lru_capacity_blocks: 768 * 8,
             block_size_bytes: 4 * 1024,
-            dirty_scan_interval: Duration::from_millis(50),
+            dirty_scan_interval: Duration::from_millis(100),
             flush_io_parallelism: DEFAULT_FLUSH_IO_PARALLELISM,
             flush_merge_ttl: Duration::from_secs(3),
             flush_pending_limit_bytes: 64 * 1024 * 1024,

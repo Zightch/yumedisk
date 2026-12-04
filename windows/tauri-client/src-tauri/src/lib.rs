@@ -59,6 +59,15 @@ fn confirm_exit_while_syncing(app: &AppHandle) -> bool {
     let Some(state) = app.try_state::<state::client_state::ClientState>() else {
         return true;
     };
+    /* 退出确认必须覆盖所有可能丢数据的盘：后端还持有未刷新的 cache 或
+       staged fragment，或者运行态仍在 Syncing。只数 Syncing 会漏掉缓存里
+       有脏数据、但还没进入同步状态的盘。 */
+    let unflushed = state
+        .backend
+        .snapshot_managed_disks()
+        .iter()
+        .filter(|snapshot| crate::backend::disk_service::has_unflushed_writes(snapshot))
+        .count();
     let syncing = {
         let disk_catalog = state
             .disk_catalog
@@ -71,14 +80,14 @@ fn confirm_exit_while_syncing(app: &AppHandle) -> bool {
             .filter(|snapshot| matches!(snapshot.status, DiskRuntimeStatus::Syncing))
             .count()
     };
-    if syncing == 0 {
+    if unflushed == 0 && syncing == 0 {
         return true;
     }
 
     let text: Vec<u16> = format!(
-        "还有 {} 个磁盘正在同步，退出会丢弃尚未提交的数据。
+        "还有 {} 个磁盘有未提交的写，{} 个磁盘正在同步。退出会丢弃尚未提交的数据。
 仍要退出吗？",
-        syncing
+        unflushed, syncing
     )
     .encode_utf16()
     .chain(std::iter::once(0))

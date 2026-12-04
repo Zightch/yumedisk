@@ -183,8 +183,12 @@ pub(super) unsafe extern "C" fn host_stage_write(
     let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
     /* close() has already stopped the commit thread down to its drain; a record
     accepted here would never reach media. Refuse it while the slot buffer
-    stays with AppKernel, which returns it through release_write_slot_buffer. */
-    if runtime_guard.inner.closing.load(Ordering::Acquire) {
+    stays with AppKernel, which returns it through release_write_slot_buffer.
+    A disk that is being removed refuses new writes for the same reason: its
+    media is about to be released. */
+    if runtime_guard.inner.closing.load(Ordering::Acquire)
+        || runtime_guard.lifecycle.removing
+    {
         return appkernel::AK_STATUS_UNSUCCESSFUL;
     }
     let capacity = slot_capacity as usize;
@@ -371,11 +375,13 @@ pub(super) unsafe extern "C" fn host_write_target(
     let begin = op.offset_bytes;
     let end = begin.saturating_add(u64::from(op.data_length));
     let runtime_guard = read_lock_when_media_is_ready(runtime);
-    /* Closing: no new direct write may start, or its copy could outlive the
-    media instance the close path is about to release. AppKernel falls back to
-    stage_write, which close also refuses, so the fragment fails instead of
-    being acknowledged and lost. */
-    if runtime_guard.inner.closing.load(Ordering::Acquire) {
+    /* Closing or removing: no new direct write may start, or its copy could
+    outlive the media instance the teardown path is about to release. AppKernel
+    falls back to stage_write, which the same state also refuses, so the
+    fragment fails instead of being acknowledged and lost. */
+    if runtime_guard.inner.closing.load(Ordering::Acquire)
+        || runtime_guard.lifecycle.removing
+    {
         return appkernel::AK_STATUS_NOT_SUPPORTED;
     }
     if end < begin || end > runtime_guard.metadata.disk_size_bytes {

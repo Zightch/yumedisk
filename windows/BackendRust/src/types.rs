@@ -141,7 +141,8 @@ pub struct ManagedDiskSnapshot {
     /// The media's own cache still holds data for this disk.
     pub cache_busy: bool,
     /// Write fragments staged in the backend that the commit thread has not
-    /// copied into the media yet. Ejecting with a non-zero count drops them.
+    /// copied into the media yet. Safe removal hands them to the media; an
+    /// application eject, invalidation or confirmed exit discards them.
     pub pending_write_fragments: u32,
     pub lifecycle_text: String,
     pub online: bool,

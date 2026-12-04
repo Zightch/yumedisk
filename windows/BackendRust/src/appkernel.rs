@@ -13,6 +13,7 @@ pub const AK_STATUS_NO_MORE_ENTRIES: AkStatus = 0x8000_001Au32 as i32;
 pub const AK_STATUS_INVALID_PARAMETER: AkStatus = 0xC000_000Du32 as i32;
 pub const AK_STATUS_TIMEOUT: AkStatus = 0x0000_0102;
 pub const AK_STATUS_DEVICE_NOT_READY: AkStatus = 0xC000_00A3u32 as i32;
+pub const AK_STATUS_DEVICE_BUSY: AkStatus = 0x8000_0011u32 as i32;
 pub const AK_STATUS_NOT_SUPPORTED: AkStatus = 0xC000_00BBu32 as i32;
 
 #[repr(C)]

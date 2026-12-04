@@ -209,6 +209,7 @@ impl CliHost {
         // Stop network callbacks before asking AppKernel to join disk workers.
         // The workers can be inside Media::read_bytes/stage_write, so waiting
         // for AkRemoveDisk first would make a disconnected session stall exit.
+        // 应用侧删除/拔出与 tauri 同口径：非安全删除，按 Discard 收口。
         let mounted = self.network_mounts.take(target_id);
         if let Some(mounted) = &mounted {
             mounted.shutdown();
@@ -217,7 +218,7 @@ impl CliHost {
         let mut error_text = String::new();
         let media = self
             .context
-            .remove_managed_disk_with_media(target_id, Some(&mut error_text));
+            .cold_eject_managed_disk_with_media(target_id, Some(&mut error_text));
         let Some(media) = media else {
             if let Some(mounted) = mounted {
                 let active_connection = mounted
@@ -282,7 +283,7 @@ impl CliHost {
             let mut error_text = String::new();
             let media = self
                 .context
-                .remove_managed_disk_with_media(target_id, Some(&mut error_text));
+                .cold_eject_managed_disk_with_media(target_id, Some(&mut error_text));
             drop(media);
             let _ = self.network_mounts.take(target_id);
             self.network_mounts.clear_cleanup_mark(target_id);

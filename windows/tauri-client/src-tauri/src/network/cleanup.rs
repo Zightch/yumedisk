@@ -36,8 +36,10 @@ pub fn invalidate_runtime_by_key(
 
         if let Some(target_id) = runtime.mounted_target_id() {
             let mut error_text = String::new();
-            if let Some(media) =
-                backend.remove_managed_disk_with_media(target_id, Some(&mut error_text))
+            /* 失效清理属于非安全删除：会话已经不可用，不能假装接管成功，
+               直接按 Discard 收口。 */
+            if let Some(media) = backend
+                .cold_eject_managed_disk_with_media(target_id, Some(&mut error_text))
             {
                 drop(media);
             }
@@ -109,7 +111,9 @@ fn detach_managed_disk_if_mounted(
     };
 
     let mut error_text = String::new();
-    if let Some(media) = backend.remove_managed_disk_with_media(target_id, Some(&mut error_text)) {
+    /* 失效清理不接管 staging：按冷拔 Discard 收口。 */
+    if let Some(media) = backend.cold_eject_managed_disk_with_media(target_id, Some(&mut error_text))
+    {
         drop(media);
     }
 }

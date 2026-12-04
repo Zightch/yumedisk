@@ -65,16 +65,32 @@ impl BackendContext {
             return true;
         }
 
+        /* 关闭进行中不能再 open：关闭 owner 正在拆这个 session 下的盘和
+           提交线程，新 session 会把两代状态混在一起。关闭完成后 phase 是
+           `Closed`，允许重新 open，这里把它放回 `Idle`。 */
+        {
+            let mut phase = self
+                .inner
+                .close_gate
+                .phase
+                .lock()
+                .expect("close gate poisoned");
+            if *phase == ClosePhase::Closing {
+                *self.inner.open_status.lock().expect("open_status poisoned") =
+                    appkernel::AK_STATUS_DEVICE_BUSY;
+                *self
+                    .inner
+                    .open_win32_error
+                    .lock()
+                    .expect("open_win32_error poisoned") = win32::ERROR_BUSY;
+                self.append_log("[backend] open rejected: close in progress".to_string());
+                return false;
+            }
+            *phase = ClosePhase::Idle;
+        }
+
         self.inner.stop.store(false, Ordering::Relaxed);
         self.inner.closing.store(false, Ordering::SeqCst);
-        /* 关闭完成后允许重新 open：把关闭状态机放回 Idle，下一次 close
-           重新选一个所有者。 */
-        *self
-            .inner
-            .close_gate
-            .phase
-            .lock()
-            .expect("close gate poisoned") = ClosePhase::Idle;
         *self.inner.open_status.lock().expect("open_status poisoned") =
             appkernel::AK_STATUS_SUCCESS;
         *self
@@ -230,6 +246,47 @@ impl BackendContext {
         true
     }
 
+    /// 进程退出路径。受控关闭只由显式关闭命令调用；Drop 时网络通常已经
+    /// 不可用，再等 `AkClose` 只会卡在关闭队列上，因此这里只：
+    /// - 置 `closing`，拒绝新的 stage/write；
+    /// - 停信号线程，关掉提交通道，放弃未提交数据；
+    /// - 不 join 提交线程，不调用 `AkClose`，也不析构仍可能被 worker 引用
+    ///   的 media；进程终止时由系统回收。
+    pub(super) fn shutdown_for_process_exit(&self) {
+        self.inner.closing.store(true, Ordering::SeqCst);
+        self.inner.stop.store(true, Ordering::Relaxed);
+
+        let stop_event = *self.inner.stop_event.lock().expect("stop_event poisoned");
+        if stop_event != 0 {
+            // SAFETY: event handle created by CreateEventW.
+            unsafe { win32::SetEvent(stop_event as win32::Handle) };
+        }
+
+        if let Some(thread) = self
+            .inner
+            .signal_thread
+            .lock()
+            .expect("signal_thread poisoned")
+            .take()
+        {
+            let _ = thread.join();
+        }
+
+        self.inner
+            .commit_sender
+            .lock()
+            .expect("commit_sender poisoned")
+            .take();
+        /* 提交线程可能停在慢链路 I/O 上；不 join，句柄交给进程退出回收。 */
+        self.inner
+            .commit_thread
+            .lock()
+            .expect("commit_thread poisoned")
+            .take();
+
+        self.append_log("[backend] process exit path: close skipped".to_string());
+    }
+
     /// 关闭的唯一入口。第一个调用者成为所有者并推进整条关闭流程；之后
     /// 的调用者在 `CloseGate` 上等待所有者完成，不会重复 join 或提前删盘。
     pub fn close(&self) {
@@ -266,6 +323,13 @@ impl BackendContext {
         self.inner.closing.store(true, Ordering::SeqCst);
         self.inner.stop.store(true, Ordering::Relaxed);
 
+        /* 等正在进行的建盘收尾，并阻止关闭期间再插入没有 handle 的 runtime。 */
+        let _create_guard = self
+            .inner
+            .create_gate
+            .lock()
+            .expect("create gate poisoned");
+
         let stop_event = *self.inner.stop_event.lock().expect("stop_event poisoned");
         if stop_event != 0 {
             // SAFETY: event handle created by CreateEventW.
@@ -299,9 +363,9 @@ impl BackendContext {
         }
 
         /* 到这里没有提交线程在跑，staging 里剩下的记录都是已 ack 但没等到
-           `WriteFinalCommitted` 的写。移除盘时把它们交给 media，不能先 clear
-           掉；这也是最后一个会阻塞的媒体收尾，必须在拆 media 之前完成。 */
-        let _ = self.remove_all_managed_disks_internal(true);
+           `WriteFinalCommitted` 的写。受控关闭按 Discard 收口，逐盘走同一个
+           拆除实现；media 在盘锁外析构。 */
+        self.remove_all_managed_disks_internal();
 
         let mut session_guard = self.inner.session.lock().expect("session poisoned");
         if *session_guard != 0 {

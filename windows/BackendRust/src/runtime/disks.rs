@@ -46,6 +46,7 @@ impl BackendContext {
             .cloned()
     }
 
+    #[cfg(test)]
     pub(super) fn insert_disk_runtime(&self, disk_runtime: Arc<RwLock<DiskRuntime>>) {
         let target_id = disk_runtime
             .read()
@@ -59,20 +60,29 @@ impl BackendContext {
             .insert(target_id, disk_runtime);
     }
 
-    pub(super) fn erase_disk_runtime(&self, target_id: u32) {
-        self.inner
-            .disk_runtimes
-            .lock()
-            .expect("disk map poisoned")
-            .remove(&target_id);
-    }
-
+    #[cfg(test)]
     pub(super) fn disk_runtime_exists(&self, target_id: u32) -> bool {
         self.inner
             .disk_runtimes
             .lock()
             .expect("disk map poisoned")
             .contains_key(&target_id)
+    }
+
+    /// 按 Arc 身份摘除：target 可能已经被新的 runtime 复用，只有当前登记的
+    /// 仍然是调用者拆的那一个时才删除。
+    pub(super) fn erase_disk_runtime_if_same(
+        &self,
+        target_id: u32,
+        runtime: &Arc<RwLock<DiskRuntime>>,
+    ) {
+        let mut disk_runtimes = self.inner.disk_runtimes.lock().expect("disk map poisoned");
+        if disk_runtimes
+            .get(&target_id)
+            .is_some_and(|registered| Arc::ptr_eq(registered, runtime))
+        {
+            disk_runtimes.remove(&target_id);
+        }
     }
 
     pub(super) fn make_managed_disk_snapshot(
@@ -100,7 +110,7 @@ impl BackendContext {
             online: false,
         };
 
-        if runtime.lifecycle.handle != 0 {
+        if runtime.lifecycle.handle != 0 && !runtime.lifecycle.removing {
             let mut disk_state = make_empty_disk_state();
             // SAFETY: valid AppKernel handle while runtime exists.
             let status = unsafe {
@@ -127,8 +137,10 @@ impl BackendContext {
                 runtime.lifecycle.handle = 0;
             }
             /* 媒体析构必须在盘锁外：NetworkMedia 的 Drop 要排空接管队列和
-               cache，单盘最长可等十秒。这里与 remove_all 使用同一形状。 */
-            let media = self.release_disk_media(&disk_runtime, StagingDisposition::Adopt);
+               cache，单盘最长可等十秒。关闭口径是 Discard：这张表正常情况下
+               已经被 `remove_all_managed_disks_internal` 清空，这里只兜住
+               关闭期间新出现的 runtime。 */
+            let media = self.release_disk_media(&disk_runtime, StagingDisposition::Discard);
             drop(media);
         }
         self.inner
@@ -177,14 +189,21 @@ impl BackendContext {
             return Err(media);
         }
 
-        if disk_config.target_id == types::YUMEDISK_MAX_TARGETS {
-            disk_config.target_id = self.find_first_free_target();
-            if disk_config.target_id >= types::YUMEDISK_MAX_TARGETS {
-                if let Some(out_error_text) = out_error_text {
-                    *out_error_text = String::from("no-free-target");
-                }
-                return Err(media);
+        /* 与受控关闭串行：建盘从选 target 到 `AkCreateDisk` 完成都持有这把
+           门，close 在置 closing 之后、快照盘表之前取同一把门。这样 close
+           不会看到“已插表但还没有 handle”的 runtime，也不会在 sweep 之后又
+           让建盘把 target 建回来。 */
+        let _create_guard = self
+            .inner
+            .create_gate
+            .lock()
+            .expect("create gate poisoned");
+
+        if self.inner.closing.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(out_error_text) = out_error_text {
+                *out_error_text = String::from("session-closing");
             }
+            return Err(media);
         }
 
         if let Err(error) = config::validate_create_disk_inputs(&disk_config, Some(media.as_ref()))
@@ -195,17 +214,10 @@ impl BackendContext {
             return Err(media);
         }
 
-        if self.disk_runtime_exists(disk_config.target_id) {
-            if let Some(out_error_text) = out_error_text {
-                *out_error_text = String::from("target-already-exists");
-            }
-            return Err(media);
-        }
-
+        /* 选 target、存在检查和插表必须在同一把 map 锁内完成。否则两个并发
+           建盘可能选中同一个 target，失败方再按 target_id 反向删除，就会把
+           成功方的 runtime 一起删掉。 */
         let media_section = media.media_section_handle().unwrap_or(0);
-        /* The runtime holds the media by Arc so reads can outlive the runtime
-        lock; the boxed public boundary is restored through `SharedMedia` on
-        the paths that hand the instance back to the caller. */
         let media: Arc<dyn Media> = Arc::from(media);
         let direct_write_capable = crate::media::exposes_direct_write_target(media.as_ref());
         let runtime = Arc::new(RwLock::new(DiskRuntime::new(
@@ -218,7 +230,43 @@ impl BackendContext {
             runtime_guard.media.instance = Some(media);
         }
 
-        self.insert_disk_runtime(Arc::clone(&runtime));
+        {
+            let mut disk_runtimes = self
+                .inner
+                .disk_runtimes
+                .lock()
+                .expect("disk map poisoned");
+
+            if disk_config.target_id == types::YUMEDISK_MAX_TARGETS {
+                let mut selected = types::YUMEDISK_MAX_TARGETS;
+                for target_id in
+                    types::YUMEDISK_MIN_TARGET_ID..=types::YUMEDISK_MAX_USABLE_TARGET_ID
+                {
+                    if !disk_runtimes.contains_key(&target_id) {
+                        selected = target_id;
+                        break;
+                    }
+                }
+                if selected >= types::YUMEDISK_MAX_TARGETS {
+                    drop(disk_runtimes);
+                    if let Some(out_error_text) = out_error_text {
+                        *out_error_text = String::from("no-free-target");
+                    }
+                    return Err(Self::take_runtime_media(runtime));
+                }
+                disk_config.target_id = selected;
+            }
+
+            if disk_runtimes.contains_key(&disk_config.target_id) {
+                drop(disk_runtimes);
+                if let Some(out_error_text) = out_error_text {
+                    *out_error_text = String::from("target-already-exists");
+                }
+                return Err(Self::take_runtime_media(runtime));
+            }
+
+            disk_runtimes.insert(disk_config.target_id, Arc::clone(&runtime));
+        }
 
         let params = config::build_ak_disk_params(&disk_config, media_section);
         let mut handle = core::ptr::null_mut();
@@ -233,17 +281,10 @@ impl BackendContext {
             )
         };
         if status != appkernel::AK_STATUS_SUCCESS {
-            self.erase_disk_runtime(disk_config.target_id);
-            let media = {
-                let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
-                runtime_guard.staging.clear_locked();
-                runtime_guard
-                    .media
-                    .instance
-                    .take()
-                    .map(|media| Box::new(SharedMedia(media)) as Box<dyn Media>)
-                    .expect("runtime media should exist on create failure")
-            };
+            /* 只摘自己插入的那个 Arc；同一 target 在这期间可能已被新的建盘
+               复用，按 target_id 或 key 盲删会误伤。 */
+            self.erase_disk_runtime_if_same(disk_config.target_id, &runtime);
+            let media = Self::take_runtime_media(runtime);
             if let Some(out_error_text) = out_error_text {
                 *out_error_text = format_status_hex(status);
             }
@@ -276,6 +317,20 @@ impl BackendContext {
         drop(runtime_guard);
 
         Ok(disk_config.target_id)
+    }
+
+    /// 建盘失败：把还没有交给 AppKernel 的运行时拆开，取回介质实例并清掉
+    /// 未提交记录。只在 runtime 从未注册进 map（或已经按 Arc 身份摘除）时
+    /// 调用。
+    fn take_runtime_media(runtime: Arc<RwLock<DiskRuntime>>) -> Box<dyn Media> {
+        let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
+        runtime_guard.staging.clear_locked();
+        runtime_guard
+            .media
+            .instance
+            .take()
+            .map(|media| Box::new(SharedMedia(media)) as Box<dyn Media>)
+            .expect("runtime media should exist on create failure")
     }
 
     pub fn create_managed_disk(
@@ -344,6 +399,13 @@ impl BackendContext {
             return None;
         }
 
+        if self.inner.closing.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(out_error_text) = out_error_text {
+                *out_error_text = String::from("session-closing");
+            }
+            return None;
+        }
+
         let Some(runtime) = self.find_disk_runtime(target_id) else {
             if let Some(out_error_text) = out_error_text {
                 *out_error_text = String::from("target-not-found");
@@ -351,33 +413,91 @@ impl BackendContext {
             return None;
         };
 
-        let handle = runtime
-            .read()
-            .expect("disk runtime poisoned")
-            .lifecycle
-            .handle;
-        if handle != 0 {
-            // SAFETY: valid disk handle.
-            let status = unsafe { appkernel::AkRemoveDisk(handle as *mut appkernel::AkDisk) };
-            if status != appkernel::AK_STATUS_SUCCESS {
-                if let Some(out_error_text) = out_error_text {
-                    *out_error_text = format_status_hex(status);
+        self.remove_disk_runtime(&runtime, target_id, session, disposition, out_error_text)
+    }
+
+    pub fn remove_managed_disk(&self, target_id: u32, out_error_text: Option<&mut String>) -> bool {
+        self.remove_managed_disk_with_media(target_id, out_error_text)
+            .is_some()
+    }
+
+    /// 单盘拆除的唯一实现。`Removing` 标记在 runtime 锁内原子置位，只有置位
+    /// 成功的调用者取走 handle 并推进拆除；第二个调用者等到标记复位后再按
+    /// 当前 handle 判断，不会重复调用 `AkRemoveDisk` 或提前释放 media。
+    ///
+    /// `AkRemoveDisk` 的新契约是“返回即对象已释放”，所以成功返回后这里无条件
+    /// 清 handle、释放 media、按 Arc 身份摘除 runtime，不再按返回码保留对象。
+    fn remove_disk_runtime(
+        &self,
+        runtime: &Arc<RwLock<DiskRuntime>>,
+        target_id: u32,
+        session: usize,
+        disposition: StagingDisposition,
+        out_error_text: Option<&mut String>,
+    ) -> Option<Box<dyn Media>> {
+        let handle = loop {
+            let mut guard = runtime.write().expect("disk runtime poisoned");
+            if guard.lifecycle.removing {
+                /* 另一个调用者正在拆这块盘。等它收尾：成功会清 handle 并复位
+                   removing，失败也会复位。控制面才走这里，短睡足够。 */
+                drop(guard);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            if guard.lifecycle.handle == 0 {
+                /* 生产路径：handle 还没建好，拆盘会和建盘抢同一个 runtime。 */
+                #[cfg(not(test))]
+                {
+                    if let Some(out_error_text) = out_error_text {
+                        *out_error_text = String::from("disk-handle-not-ready");
+                    }
+                    return None;
                 }
-                self.append_log(format!(
-                    "[backend] remove failed, target={}, status={}",
-                    target_id,
-                    format_status_hex(status)
-                ));
+            }
+            if session == 0 {
+                if let Some(out_error_text) = out_error_text {
+                    *out_error_text = String::from("session-not-open");
+                }
                 return None;
             }
+            guard.lifecycle.removing = true;
+            break guard.lifecycle.handle;
+        };
+
+        // SAFETY: valid disk handle taken from the runtime under its lock.
+        // 单元测试用假 runtime（没有 AppKernel），不调用 FFI。
+        #[cfg(not(test))]
+        let status = unsafe { appkernel::AkRemoveDisk(handle as *mut appkernel::AkDisk) };
+        #[cfg(test)]
+        let status = {
+            let _ = handle;
+            appkernel::AK_STATUS_SUCCESS
+        };
+        if status != appkernel::AK_STATUS_SUCCESS {
+            /* 新契约下成功是常态；能到这里只剩“拆除权在别处”或宿主参数错误。
+               放开标记，让下一个调用者有机会重试。 */
+            {
+                let mut guard = runtime.write().expect("disk runtime poisoned");
+                guard.lifecycle.removing = false;
+            }
+            if let Some(out_error_text) = out_error_text {
+                *out_error_text = format_status_hex(status);
+            }
+            self.append_log(format!(
+                "[backend] remove failed, target={}, status={}",
+                target_id,
+                format_status_hex(status)
+            ));
+            return None;
         }
 
         {
-            let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
-            runtime_guard.lifecycle.handle = 0;
+            let mut guard = runtime.write().expect("disk runtime poisoned");
+            guard.lifecycle.handle = 0;
+            guard.lifecycle.removing = false;
         }
-        let media = self.release_disk_media(&runtime, disposition);
-        self.erase_disk_runtime(target_id);
+        let media = self.release_disk_media(runtime, disposition);
+        self.erase_disk_runtime_if_same(target_id, runtime);
 
         let Some(media) = media else {
             if let Some(out_error_text) = out_error_text {
@@ -394,16 +514,12 @@ impl BackendContext {
         Some(media)
     }
 
-    pub fn remove_managed_disk(&self, target_id: u32, out_error_text: Option<&mut String>) -> bool {
-        self.remove_managed_disk_with_media(target_id, out_error_text)
-            .is_some()
-    }
-
-    pub(super) fn remove_all_managed_disks_internal(&self, closing: bool) -> bool {
+    /// 拆除会话下的全部盘。逐盘走同一个 `remove_disk_runtime`，不再维护
+    /// “哪些盘被保留、哪些已删”的第二套分支；每块盘都按 Discard 收口，
+    /// media 在锁外析构。
+    pub(super) fn remove_all_managed_disks_internal(&self) {
         let runtime_list = self.snapshot_disk_runtimes();
         let session = *self.inner.session.lock().expect("session poisoned");
-        let mut removed_target_ids = Vec::new();
-        let mut ok = true;
 
         for runtime in runtime_list {
             let target_id = runtime
@@ -411,45 +527,17 @@ impl BackendContext {
                 .expect("disk runtime poisoned")
                 .metadata
                 .target_id;
-            let handle = runtime
-                .read()
-                .expect("disk runtime poisoned")
-                .lifecycle
-                .handle;
-
-            if handle != 0 && session != 0 {
-                // SAFETY: valid disk handle.
-                let status = unsafe { appkernel::AkRemoveDisk(handle as *mut appkernel::AkDisk) };
-                if status != appkernel::AK_STATUS_SUCCESS {
-                    self.append_log(format!("[backend] remove all failed, target={}", target_id));
-                    ok = false;
-                    if !closing {
-                        continue;
-                    }
-                } else {
-                    runtime
-                        .write()
-                        .expect("disk runtime poisoned")
-                        .lifecycle
-                        .handle = 0;
-                }
-            }
-
-            /* 锁内只做所有权转移：take 出 media 和尚未提交的记录。接管
-               （可能阻塞在本机 I/O 或网络队列）和媒体析构（NetworkMedia 的
-               Drop 最长约十秒）都在锁外做，不能挡住这块盘剩下的回调和退出。 */
-            let media = self.release_disk_media(&runtime, StagingDisposition::Adopt);
+            let media = self.remove_disk_runtime(
+                &runtime,
+                target_id,
+                session,
+                StagingDisposition::Discard,
+                None,
+            );
             drop(media);
-            removed_target_ids.push(target_id);
-        }
-
-        let mut disk_runtimes = self.inner.disk_runtimes.lock().expect("disk map poisoned");
-        for target_id in removed_target_ids {
-            disk_runtimes.remove(&target_id);
         }
 
         self.append_log("[backend] removedAll=true".to_string());
-        ok || closing
     }
 
     /// 拆一块盘的唯一实现：锁内只 `take()` 出 `Arc`、staging 记录和
@@ -589,7 +677,7 @@ impl BackendContext {
         };
 
         let runtime_guard = runtime.read().expect("disk runtime poisoned");
-        if runtime_guard.lifecycle.handle == 0 {
+        if runtime_guard.lifecycle.handle == 0 || runtime_guard.lifecycle.removing {
             if let Some(out_error_text) = out_error_text {
                 *out_error_text = String::from("disk-handle-not-ready");
             }
@@ -958,16 +1046,15 @@ impl BackendContext {
         let Some(runtime) = self.find_disk_runtime(target_id) else {
             return false;
         };
-        let handle = runtime
-            .read()
-            .expect("disk runtime poisoned")
-            .lifecycle
-            .handle;
-        if handle == 0 {
+        let runtime_guard = runtime.read().expect("disk runtime poisoned");
+        let handle = runtime_guard.lifecycle.handle;
+        if handle == 0 || runtime_guard.lifecycle.removing {
             return false;
         }
 
-        // SAFETY: valid disk handle looked up from the runtime table.
+        // SAFETY: valid disk handle looked up from the runtime table. The read
+        // guard stays alive across the call so a concurrent remove cannot free
+        // the handle underneath it.
         let report_status = unsafe {
             appkernel::AkReportStagingAdopted(
                 handle as *mut appkernel::AkDisk,

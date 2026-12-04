@@ -281,9 +281,8 @@ impl NetworkMediaInner {
     }
 
     /* 释放前同步等待接管队列和 cache 排空。这是唯一的排空入口；内层 Drop
-       不再重复 flush。返回 false 表示在有限时间内没有排空，内层会关闭会话
-       唤醒等待中的 worker。会话已经不可用时不再等待，因为 worker 无法把
-       接管记录写到远端。 */
+       不再重复 flush。Discard 在上面直接返回；Adopt 必须有可用会话并真正
+       排空，会话不可用时返回 false，不能只因为接管队列恰好为空就宣称成功。 */
     fn drain_for_release(&self, timeout: Duration) -> bool {
         if self.discard_pending.load(Ordering::Acquire) {
             self.release_drained.store(true, Ordering::Release);
@@ -298,9 +297,8 @@ impl NetworkMediaInner {
             None => false,
         };
         if !session_usable {
-            let drained = self.adopted.pending() == 0;
-            self.release_drained.store(drained, Ordering::Release);
-            return drained;
+            self.release_drained.store(false, Ordering::Release);
+            return false;
         }
 
         let deadline = Instant::now() + timeout;

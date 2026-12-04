@@ -8,6 +8,7 @@ pub const CP_ACP: u32 = 0;
 
 pub const ERROR_SUCCESS: u32 = 0;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
+pub const ERROR_BUSY: u32 = 170;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {

@@ -293,7 +293,7 @@ fn parse_cache_config_args_updates_partial_fields() {
             assert_eq!(defaults.large_write_bypass_bytes, 64 * 1024);
             assert_eq!(defaults.flush_pending_limit_bytes, 1048576);
             assert_eq!(defaults.block_size_bytes, 65536);
-            assert_eq!(defaults.dirty_scan_interval, Duration::from_millis(50));
+            assert_eq!(defaults.dirty_scan_interval, Duration::from_millis(100));
             assert_eq!(defaults.flush_merge_ttl, Duration::from_millis(3000));
         }
         other => panic!("unexpected cache config command: {:?}", other),

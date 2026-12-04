@@ -20,6 +20,9 @@ pub(super) struct StagingBacklog {
 #[derive(Default)]
 pub(super) struct DiskLifecycleState {
     pub(super) handle: usize,
+    /// 单盘拆除的所有权标记。置位后新的 `stage_write` / `write_target`
+    /// 一律拒绝；只有把 handle 取出来的调用者可以推进拆除。
+    pub(super) removing: bool,
 }
 
 /// 关闭推进的单一所有者状态机。`Idle` 时没有关闭者；`Closing` 表示有一个
@@ -142,6 +145,10 @@ pub(super) struct Inner {
     /// Serializes `close()`: only the owner advances teardown, later callers
     /// wait for it to finish instead of racing the commit thread.
     pub(super) close_gate: CloseGate,
+    /// Serializes disk creation against controlled close. A create holds this
+    /// from the target/insert decision through `AkCreateDisk`, so close cannot
+    /// snapshot the disk map while a runtime is inserted without a handle.
+    pub(super) create_gate: Mutex<()>,
     pub(super) disk_runtimes: Mutex<BTreeMap<u32, Arc<RwLock<DiskRuntime>>>>,
     pub(super) disk_responses: Mutex<VecDeque<types::ManagedDiskResponse>>,
     pub(super) disk_events: Mutex<VecDeque<types::ManagedDiskEvent>>,

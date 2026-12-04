@@ -232,7 +232,7 @@ pub struct NetworkCacheDefaults {
 | `fifo_capacity_blocks` | `12288` |
 | `lru_capacity_blocks` | `6144` |
 | `block_size_bytes` | `4 KiB` |
-| `dirty_scan_interval` | `50ms` |
+| `dirty_scan_interval` | `100ms`（小于 `100ms` 按 `100ms` 生效） |
 | `flush_io_parallelism` | `4` |
 | `flush_merge_ttl` | `3s` |
 | `flush_pending_limit_bytes` | `64 MiB` |

@@ -136,20 +136,33 @@ impl NetworkMountRegistry {
             .insert(target_id);
     }
 
-    pub(super) fn mark_session_for_cleanup(&self, server_url: &str, session_id: u64) {
+    pub(super) fn mark_session_for_cleanup(
+        &self,
+        server_url: &str,
+        session_id: u64,
+        reason_code: u16,
+    ) {
         let target_ids = {
             let state = self.state.lock().expect("network_mount_state poisoned");
             state
                 .mounted
                 .iter()
                 .filter_map(|(target_id, mounted)| {
-                    if mounted.server_url == server_url
-                        && mounted.session.session_id() == session_id
+                    if mounted.server_url != server_url
+                        || mounted.session.session_id() != session_id
                     {
-                        Some(*target_id)
-                    } else {
-                        None
+                        return None;
                     }
+                    /* RouteLost 且启用了自动重连时，network-core 会自己恢复
+                       session；这时拔盘会丢掉 cache 和 staging，违反重连契约。
+                       只有终态关闭才把 target 交给 reaper。 */
+                    if mounted.reconnect_enabled
+                        && reason_code
+                            == network_core::protocol::SESSION_CLOSE_REASON_ROUTE_LOST
+                    {
+                        return None;
+                    }
+                    Some(*target_id)
                 })
                 .collect::<Vec<_>>()
         };
@@ -246,7 +259,11 @@ impl NetworkMountRegistry {
             if notice.reason_code != SESSION_CLOSE_REASON_NORMAL_CLOSE {
                 crate::diagnostics::record_remote_session_close(notice.reason_code);
             }
-            notice_registry.mark_session_for_cleanup(&notice_server_url, notice.session_id);
+            notice_registry.mark_session_for_cleanup(
+                &notice_server_url,
+                notice.session_id,
+                notice.reason_code,
+            );
         })));
         let data_changed_registry = self.clone();
         let data_changed_server_url = runtime.server_url().to_string();

@@ -70,9 +70,9 @@ impl CliHost {
 
     pub fn shutdown(&mut self) {
         self.stop_disk_capture();
+        /* 退出与 tauri 同口径：非安全删除，按 Discard 收口，不等待 cache 或
+           flush，也不依赖网络会话。关会话与拆盘的先后不影响结果。 */
         self.network_mounts.close_sessions();
-        /* 删盘入口自己会接管 staging 里“已 ack、未提交”的记录，所以这里
-           不需要先 `close()`；`close()` 的 adopt 仍覆盖删盘失败后残留的盘。 */
         self.remove_all_disks_for_shutdown();
         self.context.close();
         if std::env::var_os("YUMEDISK_DUMP_LOG").is_some() {

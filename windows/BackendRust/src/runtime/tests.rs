@@ -101,16 +101,17 @@ impl Media for DiscardTestMedia {
     }
 }
 
-/// Media whose `adopt_pending` blocks until the test releases it, so a second
-/// `close()` caller can be observed waiting for the owner.
-struct BlockingAdoptMedia {
+/// Media whose `discard_pending` blocks until the test releases it, so a
+/// second `close()` caller can be observed waiting for the owner. Close is a
+/// discard path, not an adopt path.
+struct BlockingDiscardMedia {
     size_bytes: u64,
     started: Arc<Mutex<mpsc::Sender<()>>>,
     release: Arc<Mutex<mpsc::Receiver<()>>>,
-    adopted: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+    discarded: Arc<AtomicBool>,
 }
 
-impl Media for BlockingAdoptMedia {
+impl Media for BlockingDiscardMedia {
     fn size_bytes(&self) -> u64 {
         self.size_bytes
     }
@@ -124,15 +125,10 @@ impl Media for BlockingAdoptMedia {
         Ok(())
     }
 
-    fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> {
+    fn discard_pending(&self) {
         let _ = self.started.lock().expect("started poisoned").send(());
         let _ = self.release.lock().expect("release poisoned").recv();
-        let count = writes.len();
-        self.adopted
-            .lock()
-            .expect("adopted poisoned")
-            .extend(writes);
-        Ok(count)
+        self.discarded.store(true, Ordering::Release);
     }
 }
 
@@ -264,16 +260,6 @@ fn diagnostic_snapshot_marks_contended_state_unavailable() {
     assert_eq!(snapshot.disk_map_count, 1);
     assert_eq!(snapshot.disk_runtime_available_count, 0);
     assert_eq!(snapshot.disk_runtime_unavailable_count, 1);
-}
-
-#[test]
-fn diagnostic_handle_does_not_keep_backend_alive() {
-    let handle = {
-        let context = BackendContext::new();
-        context.diagnostic_handle()
-    };
-
-    assert_eq!(handle.try_snapshot(), Default::default());
 }
 
 #[test]
@@ -530,21 +516,21 @@ fn cold_eject_discards_staging_and_media_cache() {
 }
 
 #[test]
-fn concurrent_close_waits_for_owner_and_adopts_once() {
+fn concurrent_close_waits_for_owner_and_discards_once() {
     let context = Arc::new(BackendContext::new());
     let runtime = insert_test_runtime(&context, 7, 0);
-    let adopted = Arc::new(Mutex::new(Vec::new()));
+    let discarded = Arc::new(AtomicBool::new(false));
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     runtime
         .write()
         .expect("disk runtime poisoned")
         .media
-        .instance = Some(Arc::new(BlockingAdoptMedia {
+        .instance = Some(Arc::new(BlockingDiscardMedia {
         size_bytes: 4096,
         started: Arc::new(Mutex::new(started_tx)),
         release: Arc::new(Mutex::new(release_rx)),
-        adopted: Arc::clone(&adopted),
+        discarded: Arc::clone(&discarded),
     }));
     stage_test_write(&runtime, 5, 1, 0, 0, &[7, 8, 9, 10]);
 
@@ -554,10 +540,10 @@ fn concurrent_close_waits_for_owner_and_adopts_once() {
     };
     started_rx
         .recv_timeout(Duration::from_secs(2))
-        .expect("first close should reach adopt");
+        .expect("first close should reach discard");
 
-    /* 所有者卡在 adopt 里时，第二个 close 必须等它完成，不能跳过 join
-       直接推进拆除。 */
+    /* 所有者卡在 media 的 Discard 里时，第二个 close 必须等它完成，不能跳过
+       join 直接推进拆除。 */
     let (second_done_tx, second_done_rx) = mpsc::channel();
     let second = {
         let context = Arc::clone(&context);
@@ -573,14 +559,11 @@ fn concurrent_close_waits_for_owner_and_adopts_once() {
         "second close must wait for the first one"
     );
 
-    release_tx.send(()).expect("release adopt");
+    release_tx.send(()).expect("release discard");
     first.join().expect("first close should not panic");
     second.join().expect("second close should not panic");
 
-    assert_eq!(
-        adopted.lock().expect("adopted poisoned").as_slice(),
-        &[(0u64, vec![7u8, 8, 9, 10])]
-    );
+    assert!(discarded.load(Ordering::Acquire));
     assert!(!context
         .snapshot_log_lines()
         .iter()
