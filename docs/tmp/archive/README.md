@@ -12,6 +12,7 @@
 | [`2026-11-20-marketing-drafts/`](./2026-11-20-marketing-drafts/README.md) | 宣传草案、视频剧本、逐字稿与分镜图 | 暂停，非技术文档 |
 | [`2026-12-03-windows-driver-troubleshooting/`](./2026-12-03-windows-driver-troubleshooting/README.md) | `POST_READ_SLOT` 时代的驱动排查笔记 | 已归档；有效步骤见 [`projects/driver/testing.md`](../../projects/driver/testing.md) |
 | [`2026-12-03-close-fail-fast/`](./2026-12-03-close-fail-fast/README.md) | 关闭路径 fail-fast 设计草案与验证 TODO | 实现已落地；剩余验证项保留，契约见 [`close-invariants.md`](../../protocols/driver-app/close-invariants.md) |
+| [`2026-12-04-vdi-journal-recovery/`](./2026-12-04-vdi-journal-recovery/README.md) | VDI 日志恢复的四个问题与坏日志处理方向 | 暂缓；本轮不改代码 |
 
 当前没有活跃 TODO。`docs/tmp/` 下除本目录外只保留当前轮未完成工作；已完成的
 TODO 直接删除，不归档。
