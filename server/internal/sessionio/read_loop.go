@@ -104,6 +104,7 @@ func (r *Runtime) Run() error {
 			admittedBeforeClose := !r.sessionCloseStarted(sessionID)
 			admittedBeforePause := !r.sessionPauseSeen(sessionID)
 			classified.Frame.AdmittedBeforePause = admittedBeforePause
+			r.notifyDataAdmitted(sessionID, admittedBeforePause)
 			r.admitSessionDataTask(sessionID)
 			select {
 			case dataSlots <- struct{}{}:

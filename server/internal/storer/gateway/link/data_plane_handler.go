@@ -160,6 +160,14 @@ func (h *dataPlaneHandler) handleSessionResume(header proto.Header) ([]byte, err
 func (h *dataPlaneHandler) handleCompactRenegotiate(header proto.Header, body []byte) ([]byte, error) {
 	// The frame classifier already validated the body; only decode it here.
 	compactVersions, _ := proto.ParseCompactVersions(body)
+	/* A renegotiated version may only be installed once every request admitted
+	   for this session has its response enqueued. The client's 5s control budget
+	   is the escape: if it drops the connection, the runtime stops and this wait
+	   returns false. Reads and writes share the counter; no read-time version
+	   capture is needed. */
+	if h.runtime != nil && !h.runtime.WaitSessionDataIdle(header.SessionID) {
+		return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
+	}
 	selected, serverVersions, warning, err := h.dataPlane.Renegotiate(header.SessionID, compactVersions)
 	if err != nil {
 		return proto.BuildErrorResponse(header, sessionstatus.StatusForError(err)), nil

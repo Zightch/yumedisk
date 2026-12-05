@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -458,6 +459,139 @@ func TestLinkRuntimeFailsBootstrapOnInvalidHelloResponse(t *testing.T) {
 	}
 	if acceptErr := <-acceptDone; acceptErr != nil {
 		t.Fatalf("accept invalid hello server: %v", acceptErr)
+	}
+}
+
+/*
+Renegotiation installs the selected version only after every data request
+
+	admitted for the session has its response enqueued. A pre-pause write held
+	in the commit hook keeps dataPending non-zero, so the renegotiate response
+	must stay blocked until the write finishes.
+*/
+func TestCompactRenegotiateWaitsForSessionDataIdle(t *testing.T) {
+	t.Parallel()
+
+	core := newLinkTestCore(t)
+	writeEntered := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var enteredOnce sync.Once
+	core.SessionService().SetWriteCommittedHook(func(session.Record) {
+		enteredOnce.Do(func() { close(writeEntered) })
+		<-releaseWrite
+	})
+
+	serverConn, clientConn := net.Pipe()
+	handler := newDataPlaneHandler(41, core.SessionService(), nil)
+	runtime := sessionio.NewRuntimeWithProfile(serverConn, handler, frameclass.StorerLinkProfile, 0)
+	handler.setRuntime(runtime)
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run() }()
+	released := false
+	defer func() {
+		if !released {
+			close(releaseWrite)
+		}
+		_ = runtime.Close()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	}()
+
+	sessionID := openResumedSession(t, clientConn)
+
+	if err := frame.WriteFrame(clientConn, buildGatewayRequest(
+		proto.OpWriteAt,
+		3,
+		sessionID,
+		append(proto.BuildReadWriteBody(16, 4), []byte("YUME")...),
+	)); err != nil {
+		t.Fatalf("write data request: %v", err)
+	}
+	select {
+	case <-writeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("write handler did not reach the commit hook")
+	}
+
+	if err := frame.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionPause, 4, sessionID, nil)); err != nil {
+		t.Fatalf("write pause request: %v", err)
+	}
+	buffer := make([]byte, frame.MaxPayloadSize)
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	pauseResp, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read pause response: %v", err)
+	}
+	_ = clientConn.SetReadDeadline(time.Time{})
+	if header := mustParseGatewayHeader(t, pauseResp); header.OpCode != proto.OpSessionPause || header.StatusCode != proto.StatusOK {
+		t.Fatalf("unexpected pause response: %+v", header)
+	}
+
+	if err := frame.WriteFrame(clientConn, buildGatewayRequest(
+		proto.OpCompactRenegotiate,
+		5,
+		sessionID,
+		proto.BuildCompactVersionsBody([]uint16{compact.VersionRaw, compact.VersionV1}),
+	)); err != nil {
+		t.Fatalf("write renegotiate request: %v", err)
+	}
+	/* The admitted write still holds dataPending, so renegotiate must not
+	   install or answer yet. */
+	_ = clientConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
+		t.Fatal("renegotiate answered before the admitted write drained")
+	}
+	_ = clientConn.SetReadDeadline(time.Time{})
+	if version, err := core.SessionService().CompactVersion(sessionID); err != nil || version != compact.VersionRaw {
+		t.Fatalf("version installed before data idle: version=%d err=%v", version, err)
+	}
+
+	close(releaseWrite)
+	released = true
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	renegResp, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read renegotiate response: %v", err)
+	}
+	_ = clientConn.SetReadDeadline(time.Time{})
+	renegHeader := mustParseGatewayHeader(t, renegResp)
+	if renegHeader.OpCode != proto.OpCompactRenegotiate || renegHeader.StatusCode != proto.StatusOK {
+		t.Fatalf("unexpected renegotiate response: %+v", renegHeader)
+	}
+	selected, _, _, err := proto.ParseCompactRenegotiateResponseBody(renegResp[proto.HeaderSize:])
+	if err != nil || selected != compact.VersionV1 {
+		t.Fatalf("unexpected renegotiate body: selected=%d err=%v", selected, err)
+	}
+	if version, err := core.SessionService().CompactVersion(sessionID); err != nil || version != compact.VersionV1 {
+		t.Fatalf("selected version not installed: version=%d err=%v", version, err)
+	}
+
+	/* The held write response is rewritten to raw and released by resume. */
+	if err := frame.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionResume, 6, sessionID, nil)); err != nil {
+		t.Fatalf("write resume request: %v", err)
+	}
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	seen := map[uint8]bool{}
+	for index := 0; index < 2; index++ {
+		resp, err := frame.ReadFrameInto(clientConn, buffer)
+		if err != nil {
+			t.Fatalf("read frame %d after resume: %v", index, err)
+		}
+		header := mustParseGatewayHeader(t, resp)
+		if header.StatusCode != proto.StatusOK {
+			t.Fatalf("unexpected frame %d after resume: %+v", index, header)
+		}
+		seen[header.OpCode] = true
+	}
+	_ = clientConn.SetReadDeadline(time.Time{})
+	if !seen[proto.OpSessionResume] || !seen[proto.OpWriteAt] {
+		t.Fatalf("resume and held write response were not both delivered: %v", seen)
+	}
+
+	select {
+	case err := <-done:
+		t.Fatalf("connection stopped during renegotiate: %v", err)
+	default:
 	}
 }
 

@@ -176,7 +176,7 @@ fn apply_target_removed_with<A, M>(
 ) -> bool
 where
     A: FnOnce(u32) -> AdoptAction,
-    M: FnOnce(u32) -> Option<Box<dyn backend_rust::Media>>,
+    M: FnOnce(u32) -> Result<Option<Box<dyn backend_rust::Media>>, backend_rust::RemoveError>,
 {
     let Some(local_disk_id) = runtime_store
         .find_runtime_mut_by_target_id(target_id)
@@ -192,12 +192,32 @@ where
             /* ack 没送到驱动，但 staging 已经移进 media。驱动会按弹出失败
                保留 target；继续挂载会让独立缓冲和后续写落到同一 offset。 */
             eprintln!("stop-pending ack failed: target={target_id}, disk disabled");
-            return abandon_after_lost_ack(runtime_store, &local_disk_id, remove(target_id));
+            let media = removed_media_or_log(target_id, remove(target_id));
+            return abandon_after_lost_ack(runtime_store, &local_disk_id, media);
         }
         AdoptAction::Settled(StopSettleOutcome::Adopted { .. }) | AdoptAction::None => {}
     }
 
-    finish_removed_media(runtime_store, &local_disk_id, remove(target_id))
+    let media = removed_media_or_log(target_id, remove(target_id));
+    finish_removed_media(runtime_store, &local_disk_id, media)
+}
+
+/// 拆除失败时没有介质可归还，按旧口径当作后端丢失处理；这里只补一行日志。
+/// `Ok(None)`（目标已不存在/介质已被接管走）同样按没有介质处理。
+fn removed_media_or_log(
+    target_id: u32,
+    result: Result<Option<Box<dyn backend_rust::Media>>, backend_rust::RemoveError>,
+) -> Option<Box<dyn backend_rust::Media>> {
+    match result {
+        Ok(media) => media,
+        Err(error) => {
+            eprintln!(
+                "remove target failed: target={target_id}, reason={}",
+                error.as_code()
+            );
+            None
+        }
+    }
 }
 
 fn finish_removed_media(
@@ -523,7 +543,7 @@ mod tests {
             },
             |_target_id| {
                 remove_called = true;
-                None
+                Ok(None)
             },
         );
 
@@ -561,7 +581,7 @@ mod tests {
             |_target_id| {
                 AdoptAction::Settled(backend_rust::StopSettleOutcome::AckLost)
             },
-            |_target_id| None,
+            |_target_id| Ok(None),
         );
 
         assert!(changed);
@@ -602,7 +622,7 @@ mod tests {
             |_target_id| {
                 AdoptAction::Settled(backend_rust::StopSettleOutcome::AckLost)
             },
-            |_target_id| Some(Box::new(IdleMedia)),
+            |_target_id| Ok(Some(Box::new(IdleMedia))),
         );
 
         assert!(changed);

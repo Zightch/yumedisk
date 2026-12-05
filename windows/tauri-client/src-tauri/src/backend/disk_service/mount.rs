@@ -131,20 +131,16 @@ fn release_local_target(
        target。目标已经不在了就按拔出成功处理，不再报错。 */
     let mut error_text = String::new();
     let media = match backend.cold_eject_managed_disk_with_media(target_id, Some(&mut error_text)) {
-        Some(media) => Some(media),
-        None => {
-            let still_registered = backend
-                .snapshot_managed_disks()
-                .iter()
-                .any(|snapshot| snapshot.target_id == target_id);
-            if still_registered {
-                return Err(ApiError::new(
-                    "eject-disk-failed",
-                    "拔出磁盘失败",
-                    Some(error_text),
-                ));
+        Ok(media) => media,
+        Err(error) => {
+            if error_text.is_empty() {
+                error_text = error.as_code();
             }
-            None
+            return Err(ApiError::new(
+                "eject-disk-failed",
+                "拔出磁盘失败",
+                Some(error_text),
+            ));
         }
     };
 
@@ -182,12 +178,25 @@ pub fn prepare_deleted_local_runtime(
 ) -> Result<(), ApiError> {
     if let Some(target_id) = removed_runtime.runtime.mounted_target_id() {
         let mut error_text = String::new();
-        let media = backend
-            .cold_eject_managed_disk_with_media(target_id, Some(&mut error_text))
-            .ok_or_else(|| ApiError::new("delete-disk-failed", "删除磁盘失败", Some(error_text)))?;
+        let media = match backend.cold_eject_managed_disk_with_media(target_id, Some(&mut error_text))
+        {
+            Ok(media) => media,
+            Err(error) => {
+                if error_text.is_empty() {
+                    error_text = error.as_code();
+                }
+                return Err(ApiError::new(
+                    "delete-disk-failed",
+                    "删除磁盘失败",
+                    Some(error_text),
+                ));
+            }
+        };
 
         if removed_runtime.runtime.is_memory() {
-            removed_runtime.runtime.restore_media(media);
+            if let Some(media) = media {
+                removed_runtime.runtime.restore_media(media);
+            }
             removed_runtime.runtime.set_unmounted();
             return Ok(());
         }

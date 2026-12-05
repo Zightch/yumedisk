@@ -289,6 +289,10 @@ func (o *Opener) handleProxyRoundTripContext(ctx context.Context, header proto.H
 		status, responseBody, err = proxy.RoundTripContext(ctx, record.RouteConnectionID, record.UpstreamSessionID, header.OpCode, body, gbps)
 	} else {
 		status, responseBody, err = o.sessions.RoundTrip(record.RouteConnectionID, record.UpstreamSessionID, header.OpCode, body)
+		// A synchronous proxy has no separate writer queue; completion of the
+		// call is the strongest enqueue signal available. Remote and embedded
+		// production proxies report earlier through the context observer.
+		routeapi.NotifyRequestEnqueued(ctx)
 	}
 	if err != nil {
 		if ctx.Err() != nil {

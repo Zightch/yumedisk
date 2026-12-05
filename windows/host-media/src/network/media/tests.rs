@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -79,18 +80,47 @@ fn read_next_data_request(
 }
 
 fn write_ok_response(stream: &mut std::net::TcpStream, request: &ProtocolHeader, body: &[u8]) {
+    write_status_response(stream, request, ProtocolStatusCode::Ok, body);
+}
+
+fn write_status_response(
+    stream: &mut std::net::TcpStream,
+    request: &ProtocolHeader,
+    status_code: ProtocolStatusCode,
+    body: &[u8],
+) {
     let response = ProtocolHeader {
         protocol_version: PROTOCOL_VERSION,
         header_len: HEADER_SIZE as u8,
         op_code: request.op_code,
         flags: FLAG_RESPONSE,
-        status_code: ProtocolStatusCode::Ok,
+        status_code,
         reserved: 0,
         request_id: request.request_id,
         session_id: request.session_id,
     }
     .encode(body);
     write_frame(stream, &response).expect("write response");
+}
+
+fn write_zero_filled_read_response(
+    stream: &mut std::net::TcpStream,
+    request: &ProtocolHeader,
+    length: usize,
+) {
+    let body = vec![0u8; length + 1];
+    write_ok_response(stream, request, &body);
+}
+
+fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(condition(), "condition not met within {timeout:?}");
 }
 
 fn request_offset(request: &[u8]) -> u64 {
@@ -435,6 +465,7 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
             discard_pending: AtomicBool::new(false),
             release_drained: AtomicBool::new(false),
             adopted: super::AdoptedQueue::new(),
+            sync_gate: super::SyncGate::new(),
             diagnostics: no_diagnostics(),
             _diagnostic_registrations: Box::new(()),
             path: Some(MediaPath::CachedRw { session, cache }),
@@ -825,4 +856,411 @@ fn network_media_calls_invalidation_handler_on_session_loss() {
         .expect_err("read should fail");
     assert_eq!(error, BackendError::SessionNotOpen);
     assert_eq!(invalidations.load(Ordering::SeqCst), 1);
+}
+
+fn cache_defaults_holding_dirty_blocks() -> NetworkCacheDefaults {
+    NetworkCacheDefaults {
+        dirty_scan_interval: Duration::from_secs(30),
+        flush_merge_ttl: Duration::from_secs(30),
+        ..NetworkCacheDefaults::default()
+    }
+}
+
+#[test]
+fn adopted_write_bypasses_cache_on_cached_path() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local addr should succeed");
+    let (written_tx, written_rx) = mpsc::channel();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+        while let Some((header, request)) = read_next_data_request(&mut stream, &mut buffer) {
+            assert_eq!(header.op_code, ClientOperationCode::WriteAt);
+            assert_eq!(request_offset(&request), 4);
+            assert_eq!(request_length(&request), 4);
+            assert_eq!(&request[HEADER_SIZE + 13..], b"WXYZ");
+            write_ok_response(&mut stream, &header, &[]);
+            let _ = written_tx.send(());
+        }
+    });
+
+    let connection = stage_connection(&format!("zydn://{address}"), 77);
+    connection.connect().expect("connect should succeed");
+    let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+        .expect("session should build");
+    let media = TestMedia::bind(
+        "A1b2C3d4E5f6G7h8",
+        session,
+        sample_metadata(4096, false),
+        false,
+        true,
+        cache_defaults_holding_dirty_blocks(),
+    )
+    .expect("bind should succeed");
+    assert!(media.cache_enabled());
+
+    assert_eq!(media.adopt_pending(vec![(4, b"WXYZ".to_vec())]), Ok(1));
+    written_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("adopted write should reach the remote directly instead of entering the cache");
+    wait_until(Duration::from_secs(1), || media.adopted_count() == 0);
+    assert!(
+        !media.cache_busy(),
+        "staging records must not become cache dirty blocks"
+    );
+
+    drop(media);
+    connection.close().expect("close should succeed");
+    server.join().expect("server should join");
+}
+
+#[test]
+fn cache_flush_precedes_adopted_write() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local addr should succeed");
+    let (order_tx, order_rx) = mpsc::channel();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+        while let Some((header, request)) = read_next_data_request(&mut stream, &mut buffer) {
+            match header.op_code {
+                ClientOperationCode::ReadAt => {
+                    write_zero_filled_read_response(
+                        &mut stream,
+                        &header,
+                        request_length(&request),
+                    );
+                }
+                ClientOperationCode::WriteAt => {
+                    write_ok_response(&mut stream, &header, &[]);
+                    let _ = order_tx.send(request_offset(&request));
+                }
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+    });
+
+    let connection = stage_connection(&format!("zydn://{address}"), 77);
+    connection.connect().expect("connect should succeed");
+    let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+        .expect("session should build");
+    let media = TestMedia::bind(
+        "A1b2C3d4E5f6G7h8",
+        session,
+        sample_metadata(8192, false),
+        false,
+        true,
+        cache_defaults_holding_dirty_blocks(),
+    )
+    .expect("bind should succeed");
+
+    media
+        .write_locked(4, b"CACH")
+        .expect("partial write should stay dirty in the cache");
+    assert!(media.cache_busy());
+    assert_eq!(
+        media.adopt_pending(vec![(4096, b"ADPT".to_vec())]),
+        Ok(1)
+    );
+
+    assert_eq!(
+        order_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cache dirty block should flush first"),
+        4
+    );
+    assert_eq!(
+        order_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("adopted record should follow the cache flush"),
+        4096
+    );
+    wait_until(Duration::from_secs(1), || media.adopted_count() == 0);
+    assert!(!media.cache_busy());
+
+    drop(media);
+    connection.close().expect("close should succeed");
+    server.join().expect("server should join");
+}
+
+#[test]
+fn adopted_write_failure_preserves_queue_order_and_pending() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local addr should succeed");
+    let (attempt_tx, attempt_rx) = mpsc::channel();
+    let (written_tx, written_rx) = mpsc::channel();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept should succeed");
+        expect_client_hello(&mut stream);
+        let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+        let mut fail_first = true;
+        while let Some((header, request)) = read_next_data_request(&mut stream, &mut buffer) {
+            assert_eq!(header.op_code, ClientOperationCode::WriteAt);
+            let offset = request_offset(&request);
+            if offset == 4 && fail_first {
+                fail_first = false;
+                write_status_response(
+                    &mut stream,
+                    &header,
+                    ProtocolStatusCode::ErrIoFailed,
+                    &[],
+                );
+                let _ = attempt_tx.send(offset);
+                continue;
+            }
+            write_ok_response(&mut stream, &header, &[]);
+            let _ = written_tx.send(offset);
+        }
+    });
+
+    let connection = stage_connection(&format!("zydn://{address}"), 77);
+    connection.connect().expect("connect should succeed");
+    let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+        .expect("session should build");
+    let media = TestMedia::bind(
+        "A1b2C3d4E5f6G7h8",
+        session,
+        sample_metadata(4096, false),
+        false,
+        false,
+        NetworkCacheDefaults::default(),
+    )
+    .expect("bind should succeed");
+
+    assert_eq!(
+        media.adopt_pending(vec![
+            (4, b"AAAA".to_vec()),
+            (8, b"BBBB".to_vec()),
+        ]),
+        Ok(2)
+    );
+    assert_eq!(
+        attempt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first adopted write should be attempted"),
+        4
+    );
+    assert_eq!(
+        media.adopted_count(),
+        2,
+        "a failed direct write must stay queued and keep the pending count"
+    );
+
+    assert_eq!(
+        written_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("failed record should be retried at the front"),
+        4
+    );
+    assert_eq!(
+        written_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("second record should follow in queue order"),
+        8
+    );
+    wait_until(Duration::from_secs(1), || media.adopted_count() == 0);
+
+    drop(media);
+    connection.close().expect("close should succeed");
+    server.join().expect("server should join");
+}
+
+#[test]
+fn discard_release_bypasses_cache_flush_and_adopted_queue() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local addr should succeed");
+    let writes = Arc::new(AtomicUsize::new(0));
+
+    let server = thread::spawn({
+        let writes = Arc::clone(&writes);
+        move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+            while let Some((header, request)) = read_next_data_request(&mut stream, &mut buffer) {
+                match header.op_code {
+                    ClientOperationCode::ReadAt => {
+                        write_zero_filled_read_response(
+                            &mut stream,
+                            &header,
+                            request_length(&request),
+                        );
+                    }
+                    ClientOperationCode::WriteAt => {
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        write_ok_response(&mut stream, &header, &[]);
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                }
+            }
+        }
+    });
+
+    let connection = stage_connection(&format!("zydn://{address}"), 77);
+    connection.connect().expect("connect should succeed");
+    let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+        .expect("session should build");
+    let media = TestMedia::bind(
+        "A1b2C3d4E5f6G7h8",
+        session,
+        sample_metadata(8192, false),
+        false,
+        true,
+        cache_defaults_holding_dirty_blocks(),
+    )
+    .expect("bind should succeed");
+
+    media
+        .write_locked(4, b"CACH")
+        .expect("partial write should stay dirty in the cache");
+    assert!(media.cache_busy());
+
+    media.discard_pending();
+    assert_eq!(
+        media.adopt_pending(vec![(4096, b"ADPT".to_vec())]),
+        Ok(1)
+    );
+    let started = Instant::now();
+    assert!(
+        media
+            .inner
+            .drain_for_release(Duration::from_millis(0)),
+        "discard must report success immediately"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "discard must not wait for cache flush or adopted writes"
+    );
+    assert_eq!(
+        media.adopted_count(),
+        1,
+        "discard must not wait for the adopted queue to drain"
+    );
+
+    drop(media);
+    connection.close().expect("close should succeed");
+    server.join().expect("server should join");
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        0,
+        "discard must not flush the cache or write staging records"
+    );
+}
+
+#[test]
+fn cache_flush_failure_keeps_adopted_records_queued() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local addr should succeed");
+    let fail = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+
+    let server = thread::spawn({
+        let fail = Arc::clone(&fail);
+        let attempts = Arc::clone(&attempts);
+        move || {
+            let (mut stream, _) = listener.accept().expect("accept should succeed");
+            expect_client_hello(&mut stream);
+            let mut buffer = vec![0u8; MAX_FRAME_PAYLOAD_BYTES];
+            while let Some((header, request)) = read_next_data_request(&mut stream, &mut buffer) {
+                match header.op_code {
+                    ClientOperationCode::ReadAt => {
+                        write_zero_filled_read_response(
+                            &mut stream,
+                            &header,
+                            request_length(&request),
+                        );
+                    }
+                    ClientOperationCode::WriteAt => {
+                        let offset = request_offset(&request);
+                        attempts.lock().expect("attempts poisoned").push(offset);
+                        if fail.load(Ordering::SeqCst) {
+                            write_status_response(
+                                &mut stream,
+                                &header,
+                                ProtocolStatusCode::ErrIoFailed,
+                                &[],
+                            );
+                        } else {
+                            write_ok_response(&mut stream, &header, &[]);
+                        }
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                }
+            }
+        }
+    });
+
+    let connection = stage_connection(&format!("zydn://{address}"), 77);
+    connection.connect().expect("connect should succeed");
+    let session = DiskSession::new(connection.clone(), 77, default_runtime_config_handle())
+        .expect("session should build");
+    let media = TestMedia::bind(
+        "A1b2C3d4E5f6G7h8",
+        session,
+        sample_metadata(8192, false),
+        false,
+        true,
+        cache_defaults_holding_dirty_blocks(),
+    )
+    .expect("bind should succeed");
+
+    media
+        .write_locked(4, b"CACH")
+        .expect("partial write should stay dirty in the cache");
+    assert!(media.cache_busy());
+
+    fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        media.adopt_pending(vec![(4100, b"ADPT".to_vec())]),
+        Ok(1)
+    );
+    wait_until(Duration::from_secs(1), || {
+        !attempts.lock().expect("attempts poisoned").is_empty()
+    });
+
+    assert!(
+        !media
+            .inner
+            .drain_for_release(Duration::from_millis(150)),
+        "release must fail while the cache is still dirty"
+    );
+    assert_eq!(
+        media.adopted_count(),
+        1,
+        "adopted records must stay queued when the cache flush fails"
+    );
+    assert!(
+        attempts
+            .lock()
+            .expect("attempts poisoned")
+            .iter()
+            .all(|offset| *offset == 4),
+        "staging must not be written before the cache is clean"
+    );
+
+    fail.store(false, Ordering::SeqCst);
+    wait_until(Duration::from_secs(5), || media.adopted_count() == 0);
+
+    let attempts = attempts.lock().expect("attempts poisoned").clone();
+    assert_eq!(
+        attempts.last().copied(),
+        Some(4100),
+        "adopted write should follow the successful cache flush"
+    );
+    assert!(
+        attempts[..attempts.len() - 1]
+            .iter()
+            .all(|offset| *offset == 4),
+        "no staging write may precede the cache flush"
+    );
+    assert!(!media.cache_busy());
+
+    drop(media);
+    connection.close().expect("close should succeed");
+    server.join().expect("server should join");
 }

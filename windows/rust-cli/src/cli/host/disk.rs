@@ -216,25 +216,29 @@ impl CliHost {
         }
 
         let mut error_text = String::new();
-        let media = self
+        match self
             .context
-            .cold_eject_managed_disk_with_media(target_id, Some(&mut error_text));
-        let Some(media) = media else {
-            if let Some(mounted) = mounted {
-                let active_connection = mounted
-                    .session
-                    .active_connection()
-                    .unwrap_or_else(|| Arc::clone(mounted.session.connection()));
-                self.network_mounts
-                    .release_connection_after_session_close(&active_connection);
-                self.network_mounts.unregister_matrix_session(target_id);
+            .cold_eject_managed_disk_with_media(target_id, Some(&mut error_text))
+        {
+            Ok(Some(media)) => drop(media),
+            /* 目标已经不存在（例如系统先一步拆掉）也是删除成功。 */
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(mounted) = mounted {
+                    let active_connection = mounted
+                        .session
+                        .active_connection()
+                        .unwrap_or_else(|| Arc::clone(mounted.session.connection()));
+                    self.network_mounts
+                        .release_connection_after_session_close(&active_connection);
+                    self.network_mounts.unregister_matrix_session(target_id);
+                }
+                if error_text.is_empty() {
+                    error_text = error.as_code();
+                }
+                return Err(error_text);
             }
-            if error_text.is_empty() {
-                error_text = "remove-failed".to_string();
-            }
-            return Err(error_text);
-        };
-        drop(media);
+        }
 
         if let Some(mounted) = mounted {
             let active_connection = mounted
@@ -280,11 +284,12 @@ impl CliHost {
             .collect::<Vec<_>>();
 
         for target_id in target_ids {
-            let mut error_text = String::new();
-            let media = self
+            if let Ok(media) = self
                 .context
-                .cold_eject_managed_disk_with_media(target_id, Some(&mut error_text));
-            drop(media);
+                .cold_eject_managed_disk_with_media(target_id, None)
+            {
+                drop(media);
+            }
             let _ = self.network_mounts.take(target_id);
             self.network_mounts.clear_cleanup_mark(target_id);
         }

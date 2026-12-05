@@ -88,8 +88,16 @@ func (r *Runtime) completeSessionDataTask(sessionID uint64) {
 	case pending == 1:
 		delete(r.dataPending, sessionID)
 		r.releaseSessionCloseLocked(sessionID)
+		r.releaseDataIdleLocked(sessionID)
 	}
 	r.barrierMu.Unlock()
+}
+
+func (r *Runtime) releaseDataIdleLocked(sessionID uint64) {
+	if idle, ok := r.dataIdleWaiters[sessionID]; ok {
+		close(idle)
+		delete(r.dataIdleWaiters, sessionID)
+	}
 }
 
 func (r *Runtime) releaseSessionCloseLocked(sessionID uint64) {

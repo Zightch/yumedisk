@@ -25,10 +25,9 @@ use rustls::StreamOwned;
 use rustls::pki_types::ServerName;
 
 use super::error::NetworkClientError;
-use super::hello_client::HELLO_IO_TIMEOUT;
 use super::hello_client::HelloError;
-use super::hello_client::perform_client_hello;
 use super::hello_client::perform_client_hello_over_stream;
+use super::hello_client::perform_client_hello_with_timeout;
 use super::protocol_client::ClientOperationCode;
 use super::protocol_client::ConnHeartbeatRequest;
 use super::protocol_client::ConnHeartbeatResponse;
@@ -50,6 +49,7 @@ mod support;
 
 use self::outbound::OutboundQueues;
 use self::outbound::QueuePriority;
+use self::support::BootstrapBudget;
 use self::support::build_tls_client_config;
 use self::support::complete_tls_handshake;
 use self::support::decrement_saturating;
@@ -59,6 +59,7 @@ use self::support::is_heartbeat_control_payload;
 use self::support::map_hello_error;
 use self::support::map_transport_error;
 use self::support::request_range;
+use self::support::tls_handshake_timeout_error;
 use self::support::validate_urgent_control_payload;
 use crate::transport_client::Outbound;
 
@@ -80,7 +81,7 @@ const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const CONN_HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(150);
 
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const NOTICE_QUEUE_CAPACITY: usize = 32;
 const URGENT_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -90,6 +91,10 @@ type DisconnectErrorHandler = Arc<dyn Fn(NetworkClientError) + Send + Sync>;
 type DisconnectObserver = Arc<dyn Fn(NetworkDisconnectDiagnostic) + Send + Sync>;
 type SessionNoticeHandler = Arc<dyn Fn(SessionCloseNotice) + Send + Sync>;
 type SessionDataChangedHandler = Arc<dyn Fn(SessionDataChangedNotice) + Send + Sync>;
+
+fn hello_timeout_error() -> NetworkClientError {
+    map_hello_error(HelloError::Timeout)
+}
 
 // GatewayConnection is the business-level connection that multiplexes requests,
 // responses, and notices on top of one framed transport session.
@@ -236,6 +241,14 @@ impl GatewayConnection {
     }
 
     pub fn connect(self: &Arc<Self>) -> Result<(), NetworkClientError> {
+        self.connect_with_bootstrap_timeout(BOOTSTRAP_TIMEOUT)
+    }
+
+    fn connect_with_bootstrap_timeout(
+        self: &Arc<Self>,
+        bootstrap_timeout: Duration,
+    ) -> Result<(), NetworkClientError> {
+        let budget = BootstrapBudget::new(bootstrap_timeout);
         let mut stream = self.transport.open_stream().map_err(map_transport_error)?;
         if self.server_url.tls_enabled() {
             let server_name = self.server_url.server_name();
@@ -245,12 +258,15 @@ impl GatewayConnection {
             })?;
             let mut tls_connection = ClientConnection::new(Arc::new(tls_config), server_name)
                 .map_err(|error| NetworkClientError::Transport(format!("tls-config: {error}")))?;
-            complete_tls_handshake(&mut tls_connection, &mut stream, TLS_HANDSHAKE_TIMEOUT)?;
+            budget.run(tls_handshake_timeout_error, |remaining| {
+                complete_tls_handshake(&mut tls_connection, &mut stream, remaining)
+            })?;
             let mut tls_stream = StreamOwned::new(tls_connection, stream);
+            let hello_timeout = budget.remaining(hello_timeout_error)?;
             tls_stream
                 .sock
-                .set_read_timeout(Some(HELLO_IO_TIMEOUT))
-                .and_then(|_| tls_stream.sock.set_write_timeout(Some(HELLO_IO_TIMEOUT)))
+                .set_read_timeout(Some(hello_timeout))
+                .and_then(|_| tls_stream.sock.set_write_timeout(Some(hello_timeout)))
                 .map_err(|error| NetworkClientError::Transport(error.to_string()))?;
             if let Err(error) = perform_client_hello_over_stream(&mut tls_stream) {
                 return Err(map_hello_error(error));
@@ -264,9 +280,11 @@ impl GatewayConnection {
                 )
                 .map_err(map_transport_error)?;
         } else {
-            if let Err(error) = perform_client_hello(&mut stream) {
+            if let Err(error) = budget.run(hello_timeout_error, |remaining| {
+                perform_client_hello_with_timeout(&mut stream, remaining).map_err(map_hello_error)
+            }) {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
-                return Err(map_hello_error(error));
+                return Err(error);
             }
             self.transport
                 .connect_with_stream(stream, Arc::clone(&self.outbound) as Arc<dyn Outbound>)

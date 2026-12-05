@@ -148,9 +148,21 @@ pub struct ManagedDiskSnapshot {
     pub online: bool,
 }
 
+/// Non-blocking view of one disk's current invariant-wait stage. Diagnostic
+/// only; never used to drive recovery.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ManagedDiskWaitSnapshot {
+    pub target_id: u32,
+    pub stage: u32,
+    pub generation: u32,
+    pub elapsed_ms: u64,
+    pub host_callbacks_active: u32,
+    pub workers_total: u32,
+    pub workers_remaining: u32,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BackendStatsSnapshot {
-    pub heartbeat_sent: u64,
+pub struct BackendStatsSnapshot {    pub heartbeat_sent: u64,
     pub command_failures: u64,
     pub protocol_failures: u64,
     pub responses_queued: u64,

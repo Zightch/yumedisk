@@ -18,6 +18,7 @@ mod staging;
 
 pub use diagnostics::BackendDiagnosticHandle;
 pub use disks::AdoptOutcome;
+pub use disks::RemoveError;
 pub use disks::StopSettleOutcome;
 pub use disks::STOP_ACK_TIMEOUT;
 pub use disks::STOP_ADOPT_TIMEOUT;

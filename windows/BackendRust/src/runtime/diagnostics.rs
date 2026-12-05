@@ -117,6 +117,57 @@ impl BackendDiagnosticHandle {
         fill_backend_queues_and_disks(&inner, &mut snapshot);
         snapshot
     }
+
+    /// Worst (longest-running) invariant-wait stage across registered disks.
+    /// Diagnostic only: try-locks only, returns None when the map or a runtime
+    /// is busy, and never waits behind a hung teardown.
+    pub fn try_worst_disk_wait_state(&self) -> Option<types::ManagedDiskWaitSnapshot> {
+        let inner = self.inner.upgrade()?;
+        let runtimes = match inner.disk_runtimes.try_lock() {
+            Ok(runtimes) => runtimes,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+
+        let mut worst: Option<types::ManagedDiskWaitSnapshot> = None;
+        for runtime in runtimes.values() {
+            let runtime = match runtime.try_read() {
+                Ok(runtime) => runtime,
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            };
+            if runtime.lifecycle.handle == 0 {
+                continue;
+            }
+
+            let mut state = appkernel::AkDiskWaitState::default();
+            // SAFETY: the runtime read guard keeps the registered handle valid
+            // for the duration of this non-blocking query.
+            let status = unsafe {
+                appkernel::AkQueryDiskWaitState(
+                    runtime.lifecycle.handle as *mut appkernel::AkDisk,
+                    &mut state,
+                )
+            };
+            if status != appkernel::AK_STATUS_SUCCESS || state.stage == 0 {
+                continue;
+            }
+
+            let snapshot = types::ManagedDiskWaitSnapshot {
+                target_id: state.target_id,
+                stage: state.stage,
+                generation: state.generation,
+                elapsed_ms: state.stage_elapsed_ms,
+                host_callbacks_active: state.host_callbacks_active,
+                workers_total: state.workers_total,
+                workers_remaining: state.workers_remaining,
+            };
+            if worst.is_none_or(|current| snapshot.elapsed_ms > current.elapsed_ms) {
+                worst = Some(snapshot);
+            }
+        }
+        worst
+    }
 }
 
 pub(super) fn fill_backend_queues_and_disks(

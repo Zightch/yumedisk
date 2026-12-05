@@ -122,14 +122,34 @@ func TestNoticeRuntimeDoesNotSendDataChangedAfterClose(t *testing.T) {
 	notices.NotifySessionDataChanged(7, 41)
 
 	buffer := make([]byte, frame.MaxPayloadSize)
-	first, err := frame.ReadFrameInto(clientConn, buffer)
-	if err != nil {
-		t.Fatalf("read close notice: %v", err)
+	/* A data-changed notice already selected by the writer before close is
+	   enqueued may legitimately land first; the requirement is that no
+	   data-changed notice follows the close notice. */
+	seenClose := false
+	deadline := time.Now().Add(2 * time.Second)
+	for !seenClose {
+		_ = clientConn.SetReadDeadline(deadline)
+		next, err := frame.ReadFrameInto(clientConn, buffer)
+		if err != nil {
+			t.Fatalf("read close notice: %v", err)
+		}
+		header, err := proto.ParseHeader(next)
+		if err != nil {
+			t.Fatalf("parse notice: %v", err)
+		}
+		switch header.OpCode {
+		case proto.OpSessionCloseNotice:
+			if header.Flags != proto.FlagNotice {
+				t.Fatalf("unexpected close notice flags: %+v", header)
+			}
+			seenClose = true
+		case proto.OpSessionDataChangedNotice:
+			/* Allowed only before the close notice. */
+		default:
+			t.Fatalf("unexpected first notice: header=%+v", header)
+		}
 	}
-	firstHeader, err := proto.ParseHeader(first)
-	if err != nil || firstHeader.OpCode != proto.OpSessionCloseNotice || firstHeader.Flags != proto.FlagNotice {
-		t.Fatalf("unexpected first notice: header=%+v err=%v", firstHeader, err)
-	}
+	_ = clientConn.SetReadDeadline(time.Time{})
 
 	_ = clientConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {

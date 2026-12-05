@@ -25,6 +25,55 @@ static void AkDiskStopWorkersFatal(
     AK_DISK* disk);
 #endif
 
+/* 停机探针的 worker 计数：以实际创建成功的线程句柄为准。slot 数为 0 的
+   worker 不建线程，不能算进 total。计数只在停机入口重置、每次 join 成功
+   后减一，属于阶段转换而非每轮轮询。 */
+static UINT32 AkDiskCountLiveWorkers(
+    const AK_DISK* disk)
+{
+    UINT32 count;
+    UINT32 index;
+
+    count = 0u;
+    if (disk->ReadWorkerThreads != NULL) {
+        for (index = 0u; index < disk->Params.ReadWorkerCount; ++index) {
+            if (disk->ReadWorkerThreads[index] != NULL) {
+                count += 1u;
+            }
+        }
+    }
+    if (disk->WriteWorkerThreads != NULL) {
+        for (index = 0u; index < disk->Params.WriteWorkerCount; ++index) {
+            if (disk->WriteWorkerThreads[index] != NULL) {
+                count += 1u;
+            }
+        }
+    }
+    if (disk->EventWorkerThread != NULL) {
+        count += 1u;
+    }
+
+    return count;
+}
+
+static void AkDiskResetWaitWorkerCounts(
+    AK_DISK* disk)
+{
+    LONG total;
+
+    total = (LONG)AkDiskCountLiveWorkers(disk);
+    (void)InterlockedExchange(&disk->WaitWorkersTotal, total);
+    (void)InterlockedExchange(&disk->WaitWorkersRemaining, total);
+}
+
+static void AkDiskNoteWorkerJoined(
+    AK_DISK* disk)
+{
+    if (InterlockedCompareExchange(&disk->WaitWorkersRemaining, 0, 0) > 0) {
+        (void)InterlockedDecrement(&disk->WaitWorkersRemaining);
+    }
+}
+
 static AK_STATUS AkDiskAllocateWorkerArrays(
     AK_DISK* disk)
 {
@@ -213,6 +262,7 @@ static BOOLEAN AkDiskRemainingStopMs(
 /* 逐个 join；预算耗尽时立即失败。已经退出的线程句柄会被关闭并置空，所以
    失败后再次调用只会继续等待剩下的线程。 */
 static BOOLEAN AkDiskJoinThreadBounded(
+    AK_DISK* disk,
     HANDLE* thread,
     UINT64 deadline)
 {
@@ -232,10 +282,12 @@ static BOOLEAN AkDiskJoinThreadBounded(
 
     CloseHandle(*thread);
     *thread = NULL;
+    AkDiskNoteWorkerJoined(disk);
     return TRUE;
 }
 
 static BOOLEAN AkDiskJoinWorkerArrayBounded(
+    AK_DISK* disk,
     HANDLE* threads,
     UINT32 worker_count,
     UINT64 deadline)
@@ -249,7 +301,7 @@ static BOOLEAN AkDiskJoinWorkerArrayBounded(
 
     all_stopped = TRUE;
     for (index = 0u; index < worker_count; ++index) {
-        if (!AkDiskJoinThreadBounded(&threads[index], deadline)) {
+        if (!AkDiskJoinThreadBounded(disk, &threads[index], deadline)) {
             all_stopped = FALSE;
         }
     }
@@ -322,27 +374,36 @@ void AkDiskStopWorkers(
     }
 
     AkDiskSignalWorkerStop(disk);
+    AkDiskResetWaitWorkerCounts(disk);
 
 #ifdef NDEBUG
     /* release：停机没有预算，join 一直等到全部 worker 退出。收不干净时
        停在下面，不把仍被 worker 引用的对象交回宿主。 */
+    AkDiskWaitEnter(disk, AkDiskWaitStageStopWorkersJoin);
     AkDiskJoinAllWorkersInfinite(disk);
+    AkDiskWaitLeave(disk);
 #else
     /* debug：先给一个总预算；收不干净就关宿主回调闸门，等已经进入的回调
        返回，再给一次预算。仍收不干净说明停机路径本身有问题，记录后触发
        调试断点，由调用方之外的调试器接管。 */
+    AkDiskWaitEnter(disk, AkDiskWaitStageStopWorkersJoin);
     deadline = AkDiskStopDeadline();
     if (!AkDiskJoinAllWorkers(disk, deadline)) {
+        AkDiskWaitTransition(disk, AkDiskWaitStageHostCallbackDrain);
         AkDiskBlockHostCallbacks(disk);
         while (!AkDiskHostCallbacksIdle(disk)) {
             Sleep(AK_DISK_SLOT_ENGINE_POLL_MS);
         }
 
+        AkDiskWaitTransition(disk, AkDiskWaitStageStopWorkersRejoin);
         deadline = AkDiskStopDeadline();
         if (!AkDiskJoinAllWorkers(disk, deadline)) {
+            /* 停在不再返回的路径上，Rejoin 阶段保持可见。 */
             AkDiskStopWorkersFatal(disk);
         }
     }
+
+    AkDiskWaitLeave(disk);
 #endif
 
     AkDiskFreeWorkerArrays(disk);
@@ -362,12 +423,14 @@ static BOOLEAN AkDiskJoinAllWorkers(
 
     all_stopped = TRUE;
     if (!AkDiskJoinWorkerArrayBounded(
+            disk,
             disk->ReadWorkerThreads,
             disk->Params.ReadWorkerCount,
             deadline)) {
         all_stopped = FALSE;
     }
     if (!AkDiskJoinWorkerArrayBounded(
+            disk,
             disk->WriteWorkerThreads,
             disk->Params.WriteWorkerCount,
             deadline)) {
@@ -376,7 +439,7 @@ static BOOLEAN AkDiskJoinAllWorkers(
 
     /* 即使前面的线程没停，也要给 event 线程发出完成机会；它同样依赖
        CancelIoEx 把 hEvent 唤醒。 */
-    if (!AkDiskJoinThreadBounded(&disk->EventWorkerThread, deadline)) {
+    if (!AkDiskJoinThreadBounded(disk, &disk->EventWorkerThread, deadline)) {
         all_stopped = FALSE;
     }
 
@@ -386,6 +449,7 @@ static BOOLEAN AkDiskJoinAllWorkers(
 
 #ifdef NDEBUG
 static void AkDiskJoinWorkerArrayInfinite(
+    AK_DISK* disk,
     HANDLE* threads,
     UINT32 worker_count)
 {
@@ -403,6 +467,7 @@ static void AkDiskJoinWorkerArrayInfinite(
         (void)WaitForSingleObject(threads[index], INFINITE);
         CloseHandle(threads[index]);
         threads[index] = NULL;
+        AkDiskNoteWorkerJoined(disk);
     }
 }
 
@@ -410,9 +475,11 @@ static void AkDiskJoinAllWorkersInfinite(
     AK_DISK* disk)
 {
     AkDiskJoinWorkerArrayInfinite(
+        disk,
         disk->ReadWorkerThreads,
         disk->Params.ReadWorkerCount);
     AkDiskJoinWorkerArrayInfinite(
+        disk,
         disk->WriteWorkerThreads,
         disk->Params.WriteWorkerCount);
 
@@ -420,6 +487,7 @@ static void AkDiskJoinAllWorkersInfinite(
         (void)WaitForSingleObject(disk->EventWorkerThread, INFINITE);
         CloseHandle(disk->EventWorkerThread);
         disk->EventWorkerThread = NULL;
+        AkDiskNoteWorkerJoined(disk);
     }
 }
 #endif

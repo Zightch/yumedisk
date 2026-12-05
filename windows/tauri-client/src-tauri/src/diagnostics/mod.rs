@@ -13,6 +13,7 @@ pub(crate) use yddr_product::record_appkernel_session_broken;
 pub(crate) use yddr_product::record_cache_failure;
 pub(crate) use yddr_product::record_network_io_failure;
 pub(crate) use yddr_product::record_terminal_drop_decision;
+pub(crate) use yddr_product::register_appkernel_budget_probe;
 pub(crate) use yddr_product::register_network_media_snapshot_providers;
 
 use std::fs;

@@ -10,8 +10,11 @@
 - **SCSI miniport** 拥有磁盘侧的读/写 SRB、target 队列、事件槽和 media 视图。它负责
   在关闭时停用 target、结算队列并完成 owner。
 - **App** 拥有业务缓存和 worker。App 的 worker 停机只有“全部退出”和“不返回”两种结果：
-  debug 构建超预算后留下快照并触发调试断点，release 构建无限等待；不存在保留盘对象
-  让宿主导出的状态。它不参与内核的 claim、owner 计数或缓冲生命周期判断。
+  debug 构建第一次 join 超时只关闸并等回调归零，第二次仍超时才留下快照并触发调试断点，
+  release 构建无限等待；不存在保留盘对象让宿主导出的状态。App 侧单盘删除、会话级
+  `RemoveAllDisks` 和会话销毁共用一把拆卸锁，`AkClose` 会等待已经在进行的删除收尾；
+  调用方仍不得并发发起 `AkClose` 与 `AkRemoveDisk`。它不参与内核的 claim、owner 计数
+  或缓冲生命周期判断。
 - **系统存储栈** 拥有物理/虚拟磁盘的 SRB 生命周期。物理拔出语义覆盖的是这一层，
   不覆盖 KMDF 与 SCSI 之间的 slot 控制请求。
 - **关闭入口** 只有两条：App 关闭会话句柄触发的 file cleanup，以及心跳超时后的

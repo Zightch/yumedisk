@@ -173,7 +173,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 - 异步 notice worker 只在锁外执行跨连接通知；notice 的非阻塞输出准入在预算耗尽时结束目标 connection。close 决策进入 urgent 队列前，唯一 writer owner 会淘汰尚未开始发送的同 session stale data-changed；当前 frame 不可中断。
 - `host-media` 的 `NetworkMedia` 由 `network/{media,adopted,cache_io,diagnostics}.rs` 装配，`mod.rs` 只装配；释放路径只保留一层 flush，外层 `Drop` 等 adopted 与 cache 完成后，内层只销毁资源。
 
-`rust-cli` 的后台同步、reaper 和 event reconcile 都是“单次唤醒后处理完当前积压”。诊断 provider 只允许有界 `try_lock`、原子读取和数字转换，不得为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。诊断 sampler 与 incident worker 必须由显式通知响应 stop；生命周期 deadline 到期时保留 worker 供下一次 stop 重试，不做无界 `join`，也不允许未清理 worker 与下一代 session 并存。`rust-cli` 退出时先停止 YDDR，再销毁 `CliHost` 持有的 Backend、network 和 cache，这样 final snapshot 在 provider registration 与业务对象仍存活时完成；诊断停止不得持有 `CliHost` 业务互斥锁。
+`rust-cli` 的后台同步、reaper 和 event reconcile 都是“单次唤醒后处理完当前积压”。诊断 provider 只允许有界 `try_lock`、原子读取和数字转换，不得为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。诊断 sampler 与 incident worker 必须由显式通知响应 stop；生命周期 deadline 到期时保留 worker 供下一次 stop 重试，不做无界 `join`，也不允许未清理 worker 与下一代 session 并存。`rust-cli` 退出与 tauri 同口径：确认后所有盘按 Discard 拆除，不等待 cache/flush，也不依赖网络会话；删盘、reaper 和退出都走冷拔入口。`rust-cli` 退出时先停止 YDDR，再销毁 `CliHost` 持有的 Backend、network 和 cache，这样 final snapshot 在 provider registration 与业务对象仍存活时完成；诊断停止不得持有 `CliHost` 业务互斥锁。
 
 ### connection binding 三份表示
 

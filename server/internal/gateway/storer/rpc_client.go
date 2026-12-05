@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"yumedisk/server/internal/gateway/routeapi"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/sessionio/writer"
 )
@@ -122,6 +123,10 @@ func (c *connection) roundTripWithPriorityContext(ctx context.Context, payload [
 	} else {
 		err = c.writer.WritePayloadContext(ctx, payload)
 	}
+	// The gateway pause barrier counts pre-pause data requests until they are
+	// behind this writer. Report the enqueue attempt even on failure so the
+	// barrier cannot hang when the link is going away.
+	routeapi.NotifyRequestEnqueued(ctx)
 	if err != nil {
 		c.pendingMu.Lock()
 		delete(c.pending, header.RequestID)

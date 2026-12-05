@@ -20,9 +20,16 @@ pub(super) struct StagingBacklog {
 #[derive(Default)]
 pub(super) struct DiskLifecycleState {
     pub(super) handle: usize,
+    /// 已插入盘表、但 `AkCreateDisk` 还没返回。快照显示 `creating`，删除
+    /// 拒绝这个窗口；创建由 `create_gate` 与会话关闭串行。
+    pub(super) creating: bool,
     /// 单盘拆除的所有权标记。置位后新的 `stage_write` / `write_target`
     /// 一律拒绝；只有把 handle 取出来的调用者可以推进拆除。
     pub(super) removing: bool,
+    /// `AkRemoveDisk` 已成功、handle 已清零。拆除方还要在锁外接管 staging、
+    /// 析构 media 并摘表；这期间另一个拆除调用者看到 `removed` 必须按
+    /// “已经拆掉”返回 `Ok(None)`，不能把 handle==0 误判成建盘窗口。
+    pub(super) removed: bool,
 }
 
 /// 关闭推进的单一所有者状态机。`Idle` 时没有关闭者；`Closing` 表示有一个

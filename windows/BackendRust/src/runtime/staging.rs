@@ -83,15 +83,20 @@ pub(super) fn read_lock_when_media_is_ready(
 /// Waits out a commit that currently has the media instance out of the runtime.
 /// Removal and detach need the instance itself, and `None` in the copy window
 /// is only temporary.
+///
+/// The removal/release path has no deadline: a commit that took the media out
+/// must eventually put it back or finish the teardown itself, and timing out
+/// would hand the caller an `Ok(None)` that looks like "already gone" while the
+/// media is still in use. Matching the release no-return rule, this blocks
+/// until `media_copy_active` clears.
 pub(super) fn wait_for_media_instance(runtime: &RwLock<DiskRuntime>) {
-    let deadline = Instant::now() + MEDIA_LEASE_WAIT;
-    while runtime
-        .read()
-        .expect("disk runtime poisoned")
-        .media_copy_active
-        .load(Ordering::Acquire)
-    {
-        if Instant::now() >= deadline {
+    loop {
+        if !runtime
+            .read()
+            .expect("disk runtime poisoned")
+            .media_copy_active
+            .load(Ordering::Acquire)
+        {
             return;
         }
         thread::sleep(Duration::from_micros(50));
@@ -101,10 +106,12 @@ pub(super) fn wait_for_media_instance(runtime: &RwLock<DiskRuntime>) {
 /// Waits for handed-out direct write targets to come back before the media is
 /// adopted from and released. `close` refuses new targets through `closing`, so
 /// once this returns no miniport copy can still be writing media memory while
-/// the host adopts staged records into it or drops it. The budget only guards
-/// against an endpoint that stopped settling; returns `false` on timeout.
-pub(super) fn wait_for_direct_write_targets(runtime: &RwLock<DiskRuntime>) -> bool {
-    let deadline = Instant::now() + MEDIA_LEASE_WAIT;
+/// the host adopts staged records into it or drops it.
+///
+/// Like [`wait_for_media_instance`], this has no deadline: release may hang and
+/// the direct-write count must reach zero before the media can be adopted or
+/// freed. There is deliberately no timeout fallback.
+pub(super) fn wait_for_direct_write_targets(runtime: &RwLock<DiskRuntime>) {
     loop {
         if runtime
             .read()
@@ -113,10 +120,7 @@ pub(super) fn wait_for_direct_write_targets(runtime: &RwLock<DiskRuntime>) -> bo
             .load(Ordering::SeqCst)
             == 0
         {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
+            return;
         }
         thread::sleep(Duration::from_micros(50));
     }

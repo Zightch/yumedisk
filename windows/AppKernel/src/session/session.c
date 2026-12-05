@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#define AK_SESSION_REMOVE_ALL_RETRY_DELAY_MS 10u
+
 typedef struct AK_SESSION_TRANSPORT_SNAPSHOT {
     HANDLE ControlFile;
     UINT64 SessionId;
@@ -214,15 +216,13 @@ static DWORD WINAPI AkSessionHeartbeatThreadProc(
     return 0u;
 }
 
-static void AkSessionDestroy(
+/* 调用方必须持有 TeardownLock。会话对象本身不在这里释放：锁要等所有盘和
+   控制句柄收完之后才能放，释放锁之后再 AkFree。 */
+static void AkSessionDestroyLocked(
     AK_SESSION* session)
 {
     AK_DISK* disk;
     AK_DISK* next_disk;
-
-    if (session == NULL) {
-        return;
-    }
 
     /* 每个盘都要停到 worker 全部退出后才释放；停不下来时
        AkDiskDestroyDetached 不返回，所以这里不会出现“部分盘释放、部分盘
@@ -230,6 +230,9 @@ static void AkSessionDestroy(
     disk = session->DiskListHead;
     while (disk != NULL) {
         next_disk = disk->SessionNext;
+        /* 会话销毁也经过同一套停机路径；先标 SessionSweep，让探针在进入
+           join 之前就能看到这是会话级清扫而不是单盘删除。 */
+        AkDiskWaitEnter(disk, AkDiskWaitStageSessionSweep);
         /* AkDiskDestroy 会走正常注销，从链表里摘掉这块盘；不能先把
            SessionNext 置空，否则后续节点会从链表里丢掉。 */
         AkDiskDestroyDetached(disk);
@@ -255,7 +258,18 @@ static void AkSessionDestroy(
         CloseHandle(session->ControlFile);
         session->ControlFile = NULL;
     }
+}
 
+static void AkSessionDestroy(
+    AK_SESSION* session)
+{
+    if (session == NULL) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&session->TeardownLock);
+    AkSessionDestroyLocked(session);
+    ReleaseSRWLockExclusive(&session->TeardownLock);
     AkFree(session);
 }
 
@@ -326,6 +340,7 @@ AK_STATUS AkSessionOpen(
     session->ResponseQueue.InitialCapacity = params->InitialResponseQueueCapacity;
     session->SessionNoticeQueue.InitialCapacity = params->InitialSessionNoticeQueueCapacity;
     InitializeSRWLock(&session->Lock);
+    InitializeSRWLock(&session->TeardownLock);
     session->ControlFile = NULL;
     session->StopEvent = NULL;
     session->HeartbeatThread = NULL;
@@ -467,6 +482,54 @@ AK_STATUS AkSessionOpen(
     return AK_STATUS_SUCCESS;
 }
 
+static BOOLEAN AkSessionRemoveAllStatusIsRetryable(
+    AK_STATUS status)
+{    return (BOOLEAN)(
+        (status == AK_STATUS_DEVICE_BUSY) ||
+        (status == AK_STATUS_DELETE_PENDING) ||
+        (status == AK_STATUS_TIMEOUT) ||
+        (status == AK_STATUS_CANCELLED) ||
+        (status == AK_STATUS_UNSUCCESSFUL));
+}
+
+static BOOLEAN AkSessionTransportStillReady(
+    AK_SESSION* session)
+{
+    AK_SESSION_TRANSPORT_SNAPSHOT snapshot;
+
+    AkSessionSnapshotTransport(session, &snapshot);
+    return (BOOLEAN)(
+        snapshot.TransportReady &&
+        (snapshot.SessionId != 0ull) &&
+        (snapshot.ControlFile != NULL) &&
+        (snapshot.ControlFile != INVALID_HANDLE_VALUE));
+}
+
+/* REMOVE_ALL 与单盘 REMOVE_DISK 一样按确定结果收口：BUSY/DELETE_PENDING/
+   超时/取消/协议错误在 transport 仍可用时退避重试，直到成功或确定失败。
+   会话已经不可用时返回最后一次错误，由 KMDF 关闭句柄触发的 file-cleanup
+   sweep 兜底。 */
+static AK_STATUS AkSessionRemoveAllDisksWithRetry(
+    AK_SESSION* session,
+    HANDLE control_file,
+    UINT64 session_id,
+    ULONG flags)
+{
+    AK_STATUS status;
+
+    for (;;) {
+        status = AkProtocolRemoveAllDisks(control_file, session_id, flags);
+        if ((status == AK_STATUS_SUCCESS) || (status == AK_STATUS_NOT_FOUND)) {
+            return AK_STATUS_SUCCESS;
+        }
+        if (!AkSessionRemoveAllStatusIsRetryable(status) ||
+            !AkSessionTransportStillReady(session)) {
+            return status;
+        }
+        Sleep(AK_SESSION_REMOVE_ALL_RETRY_DELAY_MS);
+    }
+}
+
 void AkSessionClose(AK_SESSION* session)
 {
     AK_SESSION_TRANSPORT_SNAPSHOT snapshot;
@@ -475,6 +538,11 @@ void AkSessionClose(AK_SESSION* session)
     if (session == NULL) {
         return;
     }
+
+    /* 受控关闭与单盘删除共用拆卸锁：先等在拆的盘收尾，再发 REMOVE_ALL、
+       销毁本地盘。这样 sweep 不会释放另一个线程正在重试 REMOVE_DISK 的
+       AK_DISK。 */
+    AcquireSRWLockExclusive(&session->TeardownLock);
 
     AkSessionLog(session, 1, "AkClose: begin");
 
@@ -504,7 +572,8 @@ void AkSessionClose(AK_SESSION* session)
         (snapshot.ControlFile != NULL && snapshot.ControlFile != INVALID_HANDLE_VALUE) ? 1 : 0);
     if (snapshot.TransportReady && (snapshot.SessionId != 0ull) &&
         (snapshot.ControlFile != NULL) && (snapshot.ControlFile != INVALID_HANDLE_VALUE)) {
-        status = AkProtocolRemoveAllDisks(
+        status = AkSessionRemoveAllDisksWithRetry(
+            session,
             snapshot.ControlFile,
             snapshot.SessionId,
             YUMEDISK_SESSION_CLOSE_FLAG);
@@ -528,7 +597,9 @@ void AkSessionClose(AK_SESSION* session)
     ReleaseSRWLockExclusive(&session->Lock);
 
     AkSessionLog(session, 1, "AkClose: finish");
-    AkSessionDestroy(session);
+    AkSessionDestroyLocked(session);
+    ReleaseSRWLockExclusive(&session->TeardownLock);
+    AkFree(session);
 }
 
 AK_STATUS AkSessionRemoveAllDisks(AK_SESSION* session)
@@ -545,16 +616,25 @@ AK_STATUS AkSessionRemoveAllDisks(AK_SESSION* session)
         return AK_STATUS_INVALID_PARAMETER;
     }
 
+    /* 与单盘删除、AkSessionDestroy 串行。 */
+    AcquireSRWLockExclusive(&session->TeardownLock);
+
     AkSessionSnapshotTransport(session, &snapshot);
     if (!snapshot.TransportReady || (snapshot.SessionId == 0ull) ||
         (snapshot.ControlFile == NULL) || (snapshot.ControlFile == INVALID_HANDLE_VALUE)) {
+        ReleaseSRWLockExclusive(&session->TeardownLock);
         return AK_STATUS_DEVICE_NOT_READY;
     }
 
-    status = AkProtocolRemoveAllDisks(snapshot.ControlFile, snapshot.SessionId, 0u);
+    status = AkSessionRemoveAllDisksWithRetry(
+        session,
+        snapshot.ControlFile,
+        snapshot.SessionId,
+        0u);
     if (status != AK_STATUS_SUCCESS) {
         /* 驱动侧没说成功，本地链表保持原样：下次还能按真实状态重试。 */
         AkSessionRecordCommandFailure(session, status);
+        ReleaseSRWLockExclusive(&session->TeardownLock);
         return status;
     }
 
@@ -566,12 +646,14 @@ AK_STATUS AkSessionRemoveAllDisks(AK_SESSION* session)
     ReleaseSRWLockShared(&session->Lock);
 
     if (capacity == 0u) {
+        ReleaseSRWLockExclusive(&session->TeardownLock);
         return AK_STATUS_SUCCESS;
     }
 
     disks = (AK_DISK**)AkAllocZero((size_t)capacity * sizeof(*disks));
     if (disks == NULL) {
         AkSessionRecordCommandFailure(session, AK_STATUS_INSUFFICIENT_RESOURCES);
+        ReleaseSRWLockExclusive(&session->TeardownLock);
         return AK_STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -589,11 +671,15 @@ AK_STATUS AkSessionRemoveAllDisks(AK_SESSION* session)
        返回：worker 停不下来时它不返回，因此不会出现“部分盘留在链表里、
        调用方拿到超时”的状态。 */
     for (index = 0u; index < count; ++index) {
-        AkDiskTeardown(disks[index], AK_STATUS_SUCCESS);
+        AkDiskTeardownWithStage(
+            disks[index],
+            AK_STATUS_SUCCESS,
+            AkDiskWaitStageSessionSweep);
     }
 
     AkFree(disks);
 
+    ReleaseSRWLockExclusive(&session->TeardownLock);
     return AK_STATUS_SUCCESS;
 }
 

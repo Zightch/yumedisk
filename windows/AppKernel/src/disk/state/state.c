@@ -69,6 +69,93 @@ BOOLEAN AkDiskHostCallbacksIdle(
         0) == 0);
 }
 
+/* 等待阶段探针只写诊断字段，不改变任何同步语义。先写目标/起始 tick，推进
+   Generation，最后切 Stage：查询侧看到新 Stage 时，配套的起始信息已经就绪。 */
+static void AkDiskWaitMark(
+    AK_DISK* disk,
+    AK_DISK_WAIT_STAGE stage)
+{
+    (void)InterlockedExchange(&disk->WaitTargetId, (LONG)disk->Params.TargetId);
+    (void)InterlockedExchange64(
+        &disk->WaitStartTick,
+        (LONG64)GetTickCount64());
+    (void)InterlockedIncrement(&disk->WaitGeneration);
+    (void)InterlockedExchange(&disk->WaitStage, (LONG)stage);
+}
+
+void AkDiskWaitEnter(
+    AK_DISK* disk,
+    AK_DISK_WAIT_STAGE stage)
+{
+    LONG previous;
+    LONG64 previous_tick;
+    LONG depth;
+
+    if (disk == NULL) {
+        return;
+    }
+
+    /* 先保存外层阶段和起始 tick，再写新阶段；查询侧不会看到“新阶段 +
+       旧起始 tick”的瞬间（Mark 内部最后才切 Stage）。固定深度栈覆盖
+       RemoveRetry -> Teardown -> StopWorkers join 这类嵌套。 */
+    previous = InterlockedCompareExchange(&disk->WaitStage, 0, 0);
+    previous_tick = InterlockedCompareExchange64(&disk->WaitStartTick, 0, 0);
+    depth = InterlockedCompareExchange(&disk->WaitDepth, 0, 0);
+    if (depth >= 0 && depth < (LONG)AK_DISK_WAIT_STACK_DEPTH) {
+        (void)InterlockedExchange(&disk->WaitStageStack[depth], previous);
+        (void)InterlockedExchange64(&disk->WaitTickStack[depth], previous_tick);
+        (void)InterlockedIncrement(&disk->WaitDepth);
+    }
+    AkDiskWaitMark(disk, stage);
+}
+
+void AkDiskWaitTransition(
+    AK_DISK* disk,
+    AK_DISK_WAIT_STAGE stage)
+{
+    if (disk == NULL) {
+        return;
+    }
+
+    /* 同一层内换阶段，不碰外层保存值。 */
+    AkDiskWaitMark(disk, stage);
+}
+
+void AkDiskWaitLeave(
+    AK_DISK* disk)
+{
+    LONG depth;
+    LONG restored_stage;
+    LONG64 restored_tick;
+
+    if (disk == NULL) {
+        return;
+    }
+
+    depth = InterlockedCompareExchange(&disk->WaitDepth, 0, 0);
+    if (depth > 0 && depth <= (LONG)AK_DISK_WAIT_STACK_DEPTH) {
+        (void)InterlockedDecrement(&disk->WaitDepth);
+        depth--;
+        restored_stage = InterlockedCompareExchange(
+            &disk->WaitStageStack[depth],
+            (LONG)AkDiskWaitStageIdle,
+            (LONG)AkDiskWaitStageIdle);
+        restored_tick = InterlockedCompareExchange64(
+            &disk->WaitTickStack[depth],
+            0,
+            0);
+        (void)InterlockedIncrement(&disk->WaitGeneration);
+        if (restored_stage != (LONG)AkDiskWaitStageIdle) {
+            (void)InterlockedExchange64(&disk->WaitStartTick, restored_tick);
+        }
+        (void)InterlockedExchange(&disk->WaitStage, restored_stage);
+        return;
+    }
+
+    (void)InterlockedIncrement(&disk->WaitGeneration);
+    (void)InterlockedExchange(&disk->WaitStage, (LONG)AkDiskWaitStageIdle);
+}
+
 DWORD AkDiskGetRetryTick(void)
 {
     return GetTickCount() + AK_DISK_RECOVERABLE_RETRY_DELAY_MS;

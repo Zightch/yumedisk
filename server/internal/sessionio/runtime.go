@@ -49,10 +49,13 @@ type Runtime struct {
 	errMu    sync.Mutex
 	err      error
 
-	barrierMu     sync.Mutex
-	closeBarriers map[uint64]*sessionCloseState
-	dataPending   map[uint64]int
-	pauseSeen     map[uint64]bool
+	barrierMu       sync.Mutex
+	closeBarriers   map[uint64]*sessionCloseState
+	dataPending     map[uint64]int
+	dataIdleWaiters map[uint64]chan struct{}
+	pauseSeen       map[uint64]bool
+
+	dataAdmissionObserver func(sessionID uint64, admittedBeforePause bool)
 
 	versionMu         sync.RWMutex
 	versionForSession func(uint64) uint16
@@ -70,18 +73,19 @@ func NewRuntimeWithProfile(
 ) *Runtime {
 	ctx, cancel := context.WithCancel(context.Background())
 	runtime := &Runtime{
-		conn:          conn,
-		handler:       handler,
-		profile:       profile,
-		ctx:           ctx,
-		cancel:        cancel,
-		writer:        writer.NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
-		metrics:       &runtimeMetrics{},
-		bandwidth:     capacity.NewEstimator(),
-		done:          make(chan struct{}),
-		closeBarriers: make(map[uint64]*sessionCloseState),
-		dataPending:   make(map[uint64]int),
-		pauseSeen:     make(map[uint64]bool),
+		conn:            conn,
+		handler:         handler,
+		profile:         profile,
+		ctx:             ctx,
+		cancel:          cancel,
+		writer:          writer.NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
+		metrics:         &runtimeMetrics{},
+		bandwidth:       capacity.NewEstimator(),
+		done:            make(chan struct{}),
+		closeBarriers:   make(map[uint64]*sessionCloseState),
+		dataPending:     make(map[uint64]int),
+		dataIdleWaiters: make(map[uint64]chan struct{}),
+		pauseSeen:       make(map[uint64]bool),
 	}
 	// 只对 TCP 连接启动；非 TCP / 不支持的平台会在内部直接返回。
 	runtime.bandwidth.StartSampler(ctx, conn)
@@ -199,6 +203,58 @@ func (r *Runtime) handleDataPayload(frame frameclass.Frame) ([]byte, error) {
 	return r.handler.HandleFrame(frame)
 }
 
+// SetDataAdmissionObserver installs a callback invoked by the read loop for
+// every admitted data frame, before the frame enters the scheduler. The
+// admittedBeforePause flag is the read-loop ordering marker; the gateway uses
+// it to count pre-pause requests that still have to reach its storer writer.
+func (r *Runtime) SetDataAdmissionObserver(observer func(sessionID uint64, admittedBeforePause bool)) {
+	r.mu.Lock()
+	r.dataAdmissionObserver = observer
+	r.mu.Unlock()
+}
+
+func (r *Runtime) notifyDataAdmitted(sessionID uint64, admittedBeforePause bool) {
+	r.mu.RLock()
+	observer := r.dataAdmissionObserver
+	r.mu.RUnlock()
+	if observer != nil {
+		observer(sessionID, admittedBeforePause)
+	}
+}
+
+// WaitSessionDataIdle blocks until the session has no admitted data tasks left
+// (request read until response enqueued). It returns false when the runtime is
+// stopped first, which is the escape hatch for callers that hold a lifecycle
+// frame while a client-side control budget is still running.
+func (r *Runtime) WaitSessionDataIdle(sessionID uint64) bool {
+	if sessionID == 0 {
+		return true
+	}
+	select {
+	case <-r.done:
+		return false
+	default:
+	}
+	r.barrierMu.Lock()
+	if r.dataPending[sessionID] == 0 {
+		r.barrierMu.Unlock()
+		return true
+	}
+	idle := r.dataIdleWaiters[sessionID]
+	if idle == nil {
+		idle = make(chan struct{})
+		r.dataIdleWaiters[sessionID] = idle
+	}
+	r.barrierMu.Unlock()
+
+	select {
+	case <-idle:
+		return true
+	case <-r.done:
+		return false
+	}
+}
+
 func (r *Runtime) isStopped() bool {
 	select {
 	case <-r.done:
@@ -223,6 +279,7 @@ func (r *Runtime) stop(err error) {
 		r.barrierMu.Lock()
 		clear(r.closeBarriers)
 		clear(r.dataPending)
+		clear(r.dataIdleWaiters)
 		clear(r.pauseSeen)
 		r.barrierMu.Unlock()
 		r.mu.Lock()

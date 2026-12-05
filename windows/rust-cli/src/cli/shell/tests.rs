@@ -317,6 +317,20 @@ fn parse_cache_config_args_updates_scan_interval() {
 }
 
 #[test]
+fn parse_cache_config_args_clamps_intervals_to_effective_minimum() {
+    let parsed = parse_cache_config_args(&["scan=20", "ttl=20"], NetworkCacheDefaults::default())
+        .expect("parse should succeed");
+
+    match parsed {
+        CacheConfigCommand::Update(defaults) => {
+            assert_eq!(defaults.dirty_scan_interval, Duration::from_millis(100));
+            assert_eq!(defaults.flush_merge_ttl, Duration::from_millis(100));
+        }
+        other => panic!("unexpected cache config command: {:?}", other),
+    }
+}
+
+#[test]
 fn parse_cache_config_args_updates_flush_and_bypass_settings() {
     let parsed = parse_cache_config_args(
         &[

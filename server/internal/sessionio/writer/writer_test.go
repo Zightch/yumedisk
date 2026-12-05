@@ -96,7 +96,7 @@ func TestPriorityWriterDropsOnlyQueuedMatchingNormalPayloads(t *testing.T) {
 	}
 }
 
-func TestPriorityWriterAllowsNormalProgressDuringUrgentBurst(t *testing.T) {
+func TestPriorityWriterUrgentNeverYieldsToNormal(t *testing.T) {
 	t.Parallel()
 
 	conn := newScriptedConn(true)
@@ -109,10 +109,11 @@ func TestPriorityWriterAllowsNormalProgressDuringUrgentBurst(t *testing.T) {
 		t.Fatalf("enqueue current normal frame: %v", err)
 	}
 	conn.waitFirstFrameStarted(t)
-	if err := writer.WritePayload([]byte("normal-after-burst")); err != nil {
+	if err := writer.WritePayload([]byte("normal-after-urgent")); err != nil {
 		t.Fatalf("enqueue normal frame: %v", err)
 	}
-	for index := 0; index < urgentBurstLimit+1; index++ {
+	const urgentFrames = 12
+	for index := 0; index < urgentFrames; index++ {
 		if err := writer.WriteUrgentControl(buildPayload(proto.OpAuthStart, 0, 0, nil)); err != nil {
 			t.Fatalf("enqueue urgent frame %d: %v", index, err)
 		}
@@ -122,7 +123,7 @@ func TestPriorityWriterAllowsNormalProgressDuringUrgentBurst(t *testing.T) {
 	if got := string(conn.readWrittenPayload(t)); got != "normal-current" {
 		t.Fatalf("unexpected current frame: %q", got)
 	}
-	for index := 0; index < urgentBurstLimit; index++ {
+	for index := 0; index < urgentFrames; index++ {
 		payload := conn.readWrittenPayload(t)
 		header, err := proto.ParseHeader(payload)
 		if err != nil {
@@ -132,11 +133,41 @@ func TestPriorityWriterAllowsNormalProgressDuringUrgentBurst(t *testing.T) {
 			t.Fatalf("unexpected urgent frame %d: %+v", index, header)
 		}
 	}
-	if got := string(conn.readWrittenPayload(t)); got != "normal-after-burst" {
-		t.Fatalf("normal frame did not get a fair turn: %q", got)
+	if got := string(conn.readWrittenPayload(t)); got != "normal-after-urgent" {
+		t.Fatalf("normal frame was sent before the urgent queue drained: %q", got)
 	}
-	if payload := conn.readWrittenPayload(t); len(payload) < proto.HeaderSize {
-		t.Fatal("remaining urgent frame was not written")
+}
+
+func TestPriorityWriterPausedSessionQueueBlocksInsteadOfFailing(t *testing.T) {
+	t.Parallel()
+
+	conn := newScriptedConn(false)
+	writer := NewPriorityWriter(conn)
+
+	writer.SetSessionPaused(7, true)
+	response := buildPayload(proto.OpReadAt, proto.FlagResponse, 7, nil)
+	for index := 0; index < pausedSessionQueueCapacity; index++ {
+		if err := writer.WriteResponsePayload(response); err != nil {
+			t.Fatalf("enqueue paused payload %d: %v", index, err)
+		}
+	}
+
+	result := make(chan error, 1)
+	go func() { result <- writer.WriteResponsePayload(response) }()
+	select {
+	case err := <-result:
+		t.Fatalf("full paused queue returned instead of blocking: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	writer.Close()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrConnectionClosed) {
+			t.Fatalf("blocked paused enqueue returned %v, want ErrConnectionClosed", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked paused enqueue did not wake on close")
 	}
 }
 

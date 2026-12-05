@@ -728,6 +728,18 @@ ControlSendSessionCleanupBounded(
     }
 
     status = message->IoStatus.Status;
+    if (NT_SUCCESS(status)) {
+        /* miniport 把命令结果写在 SRB_IO_CONTROL.ReturnCode，SRB 状态仍可能是
+           SUCCESS。BUSY 必须从这里读出来，否则关闭 owner 会把 BUSY 当成
+           清扫成功继续拆句柄。 */
+        if (message->IoStatus.Information <
+            (ULONG_PTR)(sizeof(SRB_IO_CONTROL) + YUMEDISK_MESSAGE_BASE_SIZE)) {
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+        } else {
+            PSRB_IO_CONTROL completed = (PSRB_IO_CONTROL)message->Buffer;
+            status = (NTSTATUS)completed->ReturnCode;
+        }
+    }
     ControlFree(message);
     return status;
 }

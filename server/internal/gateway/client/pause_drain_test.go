@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"net"
 	"sync"
 	"testing"
@@ -13,17 +14,25 @@ import (
 	"yumedisk/server/internal/sessionio/frameclass"
 )
 
-// blockingWriteBackend holds one WriteAt inside the storer proxy so the
-// gateway-side pause drain has an admitted data task to wait for.
+// blockingWriteBackend holds one WriteAt inside the storer proxy until the
+// test releases it, and records the order in which the gateway forwards
+// requests upstream.
 type blockingWriteBackend struct {
 	*scopeTestBackend
 
 	writeEntered chan struct{}
 	releaseWrite chan struct{}
 	writeOnce    sync.Once
+
+	mu            sync.Mutex
+	upstreamOrder []uint8
 }
 
 func (b *blockingWriteBackend) RoundTrip(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
+	b.mu.Lock()
+	b.upstreamOrder = append(b.upstreamOrder, opCode)
+	b.mu.Unlock()
+
 	switch opCode {
 	case proto.OpSessionPause, proto.OpSessionResume:
 		return proto.StatusOK, nil, nil
@@ -34,9 +43,19 @@ func (b *blockingWriteBackend) RoundTrip(routeConnectionID uint64, sessionID uin
 	return b.scopeTestBackend.RoundTrip(routeConnectionID, sessionID, opCode, body)
 }
 
-/* 暂停不再等调度器排空：pause ack 必须立刻返回，预暂停已准入的写继续执行，
-   它的 ack 可以被 writer gate 扣到 resume 之后。 */
-func TestGatewayPauseAcknowledgesWithoutWaitingForAdmittedWrite(t *testing.T) {
+func (b *blockingWriteBackend) order() []uint8 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]uint8(nil), b.upstreamOrder...)
+}
+
+/*
+Pause now waits for every pre-pause data request admitted at the
+
+	client-facing read loop to be handed to the storer proxy before it forwards
+	the pause upstream. It still does not wait for the request to complete.
+*/
+func TestGatewayPauseWaitsForAdmittedWriteEnqueue(t *testing.T) {
 	t.Parallel()
 
 	backend := &blockingWriteBackend{
@@ -100,19 +119,28 @@ func TestGatewayPauseAcknowledgesWithoutWaitingForAdmittedWrite(t *testing.T) {
 		t.Fatal("write did not reach the storer proxy")
 	}
 
-	start := time.Now()
 	if err := frame.WriteFrame(clientConn, buildRequest(proto.OpSessionPause, 3, sessionID, nil)); err != nil {
 		t.Fatalf("write pause request: %v", err)
 	}
+	/* The admitted write has not reached the writer yet, so pause must still be
+	   held. No response may arrive and pause must not reach the proxy. */
+	_ = clientConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
+		t.Fatal("pause acknowledged before the admitted write was enqueued")
+	}
+	_ = clientConn.SetReadDeadline(time.Time{})
+	if order := backend.order(); len(order) != 1 || order[0] != proto.OpWriteAt {
+		t.Fatalf("pause reached the proxy before the admitted write: %v", order)
+	}
+
+	close(backend.releaseWrite)
+	released = true
 	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	pauseResp, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read pause response: %v", err)
 	}
 	_ = clientConn.SetReadDeadline(time.Time{})
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("pause waited %s for the admitted write; it must not drain", elapsed)
-	}
 	pauseHeader := mustParseGatewayHeader(t, pauseResp)
 	if pauseHeader.OpCode != proto.OpSessionPause || pauseHeader.RequestID != 3 {
 		t.Fatalf("unexpected pause response: %+v", pauseHeader)
@@ -120,11 +148,12 @@ func TestGatewayPauseAcknowledgesWithoutWaitingForAdmittedWrite(t *testing.T) {
 	if pauseHeader.StatusCode != proto.StatusOK {
 		t.Fatalf("pause returned %#x, want StatusOK", pauseHeader.StatusCode)
 	}
+	if order := backend.order(); len(order) != 2 || order[0] != proto.OpWriteAt || order[1] != proto.OpSessionPause {
+		t.Fatalf("pause was not forwarded after the admitted write: %v", order)
+	}
 
-	/* 预暂停的写继续执行；它的 ack 属于被暂停的会话，由 writer gate 扣住。 */
-	close(backend.releaseWrite)
-	released = true
-	_ = clientConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	/* The pre-pause write response is held by the writer gate until resume. */
+	_ = clientConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
 		t.Fatal("write response arrived while the session was paused")
 	}
@@ -155,5 +184,21 @@ func TestGatewayPauseAcknowledgesWithoutWaitingForAdmittedWrite(t *testing.T) {
 	case err := <-done:
 		t.Fatalf("connection stopped during pause/resume: %v", err)
 	default:
+	}
+}
+
+func TestEnqueueBarrierWaitTimesOutWithContext(t *testing.T) {
+	t.Parallel()
+
+	barrier := newEnqueueBarrier()
+	barrier.Admit(9)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if barrier.Wait(ctx, 9) {
+		t.Fatal("barrier reported idle while a request was still pending")
+	}
+	barrier.complete(9)
+	if !barrier.Wait(context.Background(), 9) {
+		t.Fatal("barrier did not report idle after the request completed")
 	}
 }

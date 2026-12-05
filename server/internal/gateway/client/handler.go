@@ -32,6 +32,9 @@ type Handler struct {
 	sessionOpener *clientsession.Opener
 	grants        *clientauth.Registry
 
+	barrierMu sync.Mutex
+	barriers  map[uint64]*enqueueBarrier
+
 	noticeMu                   sync.RWMutex
 	sessionCloseNotifier       clientsession.CloseNotifier
 	sessionDataChangedNotifier clientsession.DataChangedNotifier
@@ -59,12 +62,26 @@ func NewHandler(routes routeapi.RouteSource, sessions routeapi.RouteSessionProxy
 		authenticator: authenticator,
 		sessionOpener: clientsession.NewOpener(routes, sessions, grants),
 		grants:        grants,
+		barriers:      make(map[uint64]*enqueueBarrier),
 		notices:       notices,
 	}, nil
 }
 
 func (h *Handler) NewConnectionState(id uint64) *connectionpkg.State {
+	h.barrierMu.Lock()
+	if h.barriers == nil {
+		h.barriers = make(map[uint64]*enqueueBarrier)
+	}
+	h.barriers[id] = newEnqueueBarrier()
+	h.barrierMu.Unlock()
 	return &connectionpkg.State{ID: id}
+}
+
+func (h *Handler) barrierFor(connectionID uint64) *enqueueBarrier {
+	h.barrierMu.Lock()
+	barrier := h.barriers[connectionID]
+	h.barrierMu.Unlock()
+	return barrier
 }
 
 func (h *Handler) HandleFrame(state *connectionpkg.State, frame frameclass.Frame) ([]byte, error) {
@@ -106,12 +123,23 @@ func (h *Handler) HandleFrameContext(ctx context.Context, state *connectionpkg.S
 }
 
 func (h *Handler) handleFrameContext(ctx context.Context, state *connectionpkg.State, frame frameclass.Frame) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	/* 预暂停准入标记只在本地代理路径上有意义；真正跨网关→storer 链路时，
 	   接收端读循环会按自己的读入顺序重新标记。 */
 	ctx = serversession.WithAdmittedBeforePause(ctx, frame.AdmittedBeforePause)
+	/* 读循环已按读入顺序为预暂停 data 帧计数。这里把同一个计数票据挂到
+	   ctx 上，由 storer RPC writer（或本地 adapter）在请求入队后销账；若请求
+	   根本没走到下一跳，defer 负责兜底销账，避免 pause 屏障泄漏。 */
+	if frame.AdmittedBeforePause &&
+		(frame.Header.OpCode == proto.OpReadAt || frame.Header.OpCode == proto.OpWriteAt) {
+		if barrier := h.barrierFor(state.ID); barrier != nil {
+			ticket := &enqueueTicket{barrier: barrier, sessionID: frame.Header.SessionID}
+			ctx = routeapi.WithEnqueueObserver(ctx, ticket)
+			defer ticket.RequestEnqueued()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	switch frame.Header.OpCode {
 	case proto.OpSessionDescribe:
 		return h.sessionOpener.HandleDescribeContext(ctx, state, frame.Header, frame.Body, frame.BandwidthGbps)
@@ -140,6 +168,13 @@ func (h *Handler) handleFrameContext(ctx context.Context, state *connectionpkg.S
 // BindRuntime gives the shared handler the per-connection transport writer.
 // The connection index itself lives in the injected NoticeRuntime.
 func (h *Handler) BindRuntime(connectionID uint64, runtime *sessionio.Runtime) {
+	if barrier := h.barrierFor(connectionID); barrier != nil {
+		runtime.SetDataAdmissionObserver(func(sessionID uint64, admittedBeforePause bool) {
+			if admittedBeforePause {
+				barrier.Admit(sessionID)
+			}
+		})
+	}
 	runtime.SetVersionLookup(h.sessionOpener.SessionVersion)
 	runtime.SetSessionOwnershipLookup(func(sessionID uint64) bool {
 		return h.sessionOpener.OwnsSession(sessionID, connectionID)
@@ -148,6 +183,9 @@ func (h *Handler) BindRuntime(connectionID uint64, runtime *sessionio.Runtime) {
 }
 
 func (h *Handler) UnbindRuntime(connectionID uint64) {
+	h.barrierMu.Lock()
+	delete(h.barriers, connectionID)
+	h.barrierMu.Unlock()
 	h.notices.UnbindRuntime(connectionID)
 }
 
@@ -156,20 +194,29 @@ func (h *Handler) runtimeFor(connectionID uint64) *sessionio.Runtime {
 }
 
 // handleSessionControl proxies pause/resume/renegotiate upstream and applies
-// the same writer gate to the client-facing connection. The gate holds the
-// session's queued data acks from the moment pause is requested; it does not
-// wait for the data scheduler to go idle. Requests admitted before the pause
-// frame are still executed; their acks may arrive before the pause ack or be
-// held until resume.
+// the same writer gate to the client-facing connection. For pause, the gateway
+// first waits until every data request admitted before the pause has been
+// enqueued on the gateway->storer writer; the pause itself then travels on the
+// normal (FIFO) lane, so it is written after those requests. It does not wait
+// for their responses, and it does not wait for the data scheduler to go idle.
 func (h *Handler) handleSessionControl(state *connectionpkg.State, header proto.Header, body []byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), controlRequestBudget)
 	defer cancel()
 
 	runtime := h.runtimeFor(state.ID)
-	if header.OpCode == proto.OpSessionPause && runtime != nil {
-		/* 扣住该 session 之后要发的 data ack。预暂停请求继续执行，不需要等
-		   调度器排空；pause 失败时下面会复位。 */
-		runtime.SetSessionPaused(header.SessionID, true)
+	if header.OpCode == proto.OpSessionPause {
+		/* 先扣住该 session 之后要发的 data ack，再等预暂停 data 请求全部进入
+		   gateway→storer writer。屏障只看入队顺序，不等响应；超过 5 秒控制
+		   预算就按 session 级失败返回，不关闭连接。 */
+		if runtime != nil {
+			runtime.SetSessionPaused(header.SessionID, true)
+		}
+		if barrier := h.barrierFor(state.ID); barrier != nil && !barrier.Wait(ctx, header.SessionID) {
+			if runtime != nil {
+				runtime.SetSessionPaused(header.SessionID, false)
+			}
+			return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
+		}
 	}
 	response, err := h.sessionOpener.HandleSessionControlContext(ctx, state, header, body)
 	if err != nil {

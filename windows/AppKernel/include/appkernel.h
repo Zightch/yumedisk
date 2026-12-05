@@ -236,6 +236,41 @@ typedef struct AK_DISK_STATE {
     AK_STATUS LastError;
 } AK_DISK_STATE;
 
+/* 只读诊断：盘当前停在哪一个“本应完成的等待”里。数值稳定，不随版本重排；
+   宿主只用于观察/记录，不能据此驱动恢复、重试或拆除决策。 */
+typedef enum AK_DISK_WAIT_STAGE {
+    AkDiskWaitStageIdle = 0,
+    /* AkRemoveDisk 的 REMOVE_DISK 退避重试循环。 */
+    AkDiskWaitStageRemoveDiskRetry = 1,
+    /* 停机第一次 join 全部 worker（debug 有预算，release 无限等待）。 */
+    AkDiskWaitStageStopWorkersJoin = 2,
+    /* debug 停机超预算后关闭宿主回调闸门，等待已进入的回调返回。 */
+    AkDiskWaitStageHostCallbackDrain = 3,
+    /* 宿主回调清空后的第二次 join。 */
+    AkDiskWaitStageStopWorkersRejoin = 4,
+    /* 会话级 RemoveAllDisks / 会话销毁正在逐盘 teardown。 */
+    AkDiskWaitStageSessionSweep = 5,
+    /* AkRemoveDisk 或会话清扫进入单盘 teardown。 */
+    AkDiskWaitStageTeardown = 6
+} AK_DISK_WAIT_STAGE;
+
+/* 一次非阻塞快照。字段是分别原子读取的，跨字段不保证属于同一瞬间；
+   Generation 变化表示等待阶段发生过切换，可用来判断快照是否仍然连贯。 */
+typedef struct AK_DISK_WAIT_STATE {
+    AK_DISK_WAIT_STAGE Stage;
+    UINT32 TargetId;
+    UINT32 Generation;
+    /* 当前阶段开始时的 GetTickCount64()，单位毫秒。Idle 时保留上次值。 */
+    UINT64 StageStartTick;
+    /* 查询时计算的 Stage 已持续时间，单位毫秒；Idle 时为 0。 */
+    UINT64 StageElapsedMs;
+    /* 已登记、尚未返回的宿主回调数（包含归还类回调）。 */
+    UINT32 HostCallbacksActive;
+    /* 进入停机 join 时仍然存活的 worker 线程数，以及其中尚未 join 的数。 */
+    UINT32 WorkersTotal;
+    UINT32 WorkersRemaining;
+} AK_DISK_WAIT_STATE;
+
 typedef struct AK_SESSION_STATS {
     UINT64 HeartbeatSent;
     UINT64 CommandFailures;
@@ -333,6 +368,15 @@ AK_API AK_STATUS AK_CALL AkQueryDiskState(
 AK_API AK_STATUS AK_CALL AkQueryDiskStats(
     AK_DISK* disk,
     AK_DISK_STATS* out_stats);
+
+/* 只读诊断查询：非阻塞快照该盘当前等待阶段与相关计数。只对仍然注册在
+   session 里的盘句柄调用；对象释放后句柄不再有效，本函数不负责保活。
+   取共享锁失败（teardown 正持锁）时返回 AK_STATUS_DEVICE_NOT_READY，
+   盘已经解除注册（teardown 收尾）时返回 AK_STATUS_NOT_FOUND。
+   不得用于驱动恢复流程。 */
+AK_API AK_STATUS AK_CALL AkQueryDiskWaitState(
+    AK_DISK* disk,
+    AK_DISK_WAIT_STATE* out_state);
 
 #ifdef __cplusplus
 }

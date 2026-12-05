@@ -103,6 +103,13 @@ func (p *dataPlane) roundTripDataContext(ctx context.Context, conn *connection, 
 		SessionID:       sessionID,
 	}, req)
 	copy(req[proto.HeaderSize:], body)
+	// SessionPause must travel on the normal (FIFO) lane so the storer reads it
+	// after every data request admitted before the pause. Resume and compact
+	// renegotiation stay urgent: the client serializes controls, so the earlier
+	// pause (and its data) is already on the wire before they are sent.
+	if opCode == proto.OpSessionPause {
+		return conn.roundTripWithContext(ctx, req)
+	}
 	// The control-frame list is owned by the writer; every opcode it marks as
 	// urgent must leave the gateway on the urgent lane. Business frames keep
 	// using the normal lane.

@@ -188,6 +188,7 @@
 - disk 观测
   - `AkQueryDiskState`
   - `AkQueryDiskStats`
+  - `AkQueryDiskWaitState`
 
 如果后续代码与本文档出现冲突，以 [include/appkernel.h](./include/appkernel.h) 为准；如果头文件变化，本文档也必须同步更新。
 
@@ -293,6 +294,9 @@ VOID AK_CALL AkClose(
 
 - `AkClose` 返回前，所有 `disk_ctx`、介质对象、暂存记录都必须继续有效。
 - `AkClose` 返回后，宿主才可以安全释放这些资源。
+- `AkClose` 不得与 `AkRemoveDisk` / `AkRemoveAllDisks` 并发。关闭应先完成所有单盘删除；
+  AppKernel 的拆卸锁只保证 `AkClose` 会等待已经在进行的删除收尾，如果 `AkClose` 先取得
+  锁并释放了盘对象，之后再触碰同一个 `AK_DISK*` 属于调用方违约。
 - 进程退出路径不要调用 `AkClose`：退出应按 Discard 直接结束，由进程终止回收；`AkClose` 只用于显式关闭会话。
 
 ### 6.3 `AkRemoveAllDisks`
@@ -630,6 +634,10 @@ AK_STATUS AK_CALL AkRemoveDisk(
 
 该盘已经处于 `Removing` 或 `Closed` 时返回 `AK_STATUS_DEVICE_BUSY`：拆除权在另一个调用者手里，本次不得释放任何对象。
 
+会话不可用时按 target 不可达收口，但 SCSI 里的 target 可能仍然存在；关闭会话句柄时
+KMDF 的 file-cleanup 会向 SCSI 发 `RemoveAllDisks`，由它清理残留 target。宿主不要因为
+`AkRemoveDisk` 返回成功就重试同一个 `AK_DISK*`，对象已经释放。
+
 返回后保证：
 
 - 该盘的后台线程已经退出。
@@ -768,6 +776,90 @@ typedef struct AK_DISK_STATS {
 - 挂死定位
 - ACK 路径排查
 - 验证 worker 是否真的在跑
+
+### 7.6 `AkQueryDiskWaitState`
+
+函数：
+
+```c
+AK_STATUS AK_CALL AkQueryDiskWaitState(
+    AK_DISK* disk,
+    AK_DISK_WAIT_STATE* out_state);
+```
+
+用途：当 `AppKernel` 停在一个“按设计应当完成”的等待里（`REMOVE_DISK` 退避重试、
+worker join、宿主回调排空、会话清扫），另一个线程可以用这个只读探针读出当前
+阶段与相关计数。它不参与任何控制流，也不会改变等待/拆除语义。
+
+这是**诊断接口**：结果只能用于观察、日志和问题定位，**不得用于驱动恢复、重试、
+拆除或任何自动决策**。恢复策略必须继续由既有的生命周期入口和错误返回值决定。
+
+`AK_DISK_WAIT_STAGE`：
+
+```c
+typedef enum AK_DISK_WAIT_STAGE {
+    AkDiskWaitStageIdle = 0,
+    AkDiskWaitStageRemoveDiskRetry = 1,
+    AkDiskWaitStageStopWorkersJoin = 2,
+    AkDiskWaitStageHostCallbackDrain = 3,
+    AkDiskWaitStageStopWorkersRejoin = 4,
+    AkDiskWaitStageSessionSweep = 5,
+    AkDiskWaitStageTeardown = 6
+} AK_DISK_WAIT_STAGE;
+```
+
+| 数值 | 阶段 | 含义 |
+| --- | --- | --- |
+| 0 | `AkDiskWaitStageIdle` | 当前没有等待阶段的盘级记录 |
+| 1 | `AkDiskWaitStageRemoveDiskRetry` | `AkRemoveDisk` 正在重试 `REMOVE_DISK`（BUSY / DELETE_PENDING / 超时 / 取消等） |
+| 2 | `AkDiskWaitStageStopWorkersJoin` | 停机第一次 join 全部 worker；debug 有 5 秒总预算，release 无期限 |
+| 3 | `AkDiskWaitStageHostCallbackDrain` | debug 停机超预算后已关闭宿主回调闸门，正在等已登记回调返回 |
+| 4 | `AkDiskWaitStageStopWorkersRejoin` | 回调排空后的第二次 join |
+| 5 | `AkDiskWaitStageSessionSweep` | 会话级 `AkRemoveAllDisks` / `AkClose` 正在逐盘 teardown |
+| 6 | `AkDiskWaitStageTeardown` | 单盘 `AkRemoveDisk` 已进入 `AkDiskTeardown` |
+
+阶段数值稳定，宿主可以按数值做映射或记录；不要依赖枚举的内存布局重新编号。
+
+`AK_DISK_WAIT_STATE`：
+
+```c
+typedef struct AK_DISK_WAIT_STATE {
+    AK_DISK_WAIT_STAGE Stage;
+    UINT32 TargetId;
+    UINT32 Generation;
+    UINT64 StageStartTick;
+    UINT64 StageElapsedMs;
+    UINT32 HostCallbacksActive;
+    UINT32 WorkersTotal;
+    UINT32 WorkersRemaining;
+} AK_DISK_WAIT_STATE;
+```
+
+| 字段 | 含义 | 备注 |
+| --- | --- | --- |
+| `Stage` | 查询瞬间的阶段 | `Idle` 表示没有进行中的盘级等待 |
+| `TargetId` | 该阶段记录的 target 编号 | 与该盘 `AK_DISK_PARAMS.TargetId` 一致 |
+| `Generation` | 阶段切换序号 | 每次进入/离开等待都会递增；用于判断两次快照之间是否发生过切换 |
+| `StageStartTick` | 当前阶段开始时的 `GetTickCount64()` | 单位毫秒；`Idle` 时保留上一次的值 |
+| `StageElapsedMs` | 查询时计算的阶段已持续时间 | 单位毫秒；`Idle` 时为 `0` |
+| `HostCallbacksActive` | 已登记但尚未返回的宿主回调数 | 包含必须执行的归还类回调 |
+| `WorkersTotal` | 进入停机 join 时实际存活的 worker 线程数 | 不包含因 slot 数为 0 而未创建的 worker |
+| `WorkersRemaining` | 其中尚未 join 成功的 worker 数 | 每次 join 成功递减 |
+
+调用约束与返回：
+
+- 只对仍然注册在 session 里的盘句柄调用。对象一旦释放，句柄不再有效；本函数
+  不负责保活，也不会解引用已经释放的盘。
+- 共享锁使用 try-lock：如果 teardown 恰好持有盘锁，查询立即返回
+  `AK_STATUS_DEVICE_NOT_READY`，不会排在可能挂死的拆除流程后面。
+- 盘已经解除注册（`AkDiskDestroy` 收尾，随后对象即释放）时返回
+  `AK_STATUS_NOT_FOUND`。注意 teardown 会先把生命周期置为 `AkStateClosed`
+  再停 worker；在这段仍注册的窗口里查询照常返回阶段，便于观察卡住的 join。
+- 参数为空返回 `AK_STATUS_INVALID_PARAMETER`。
+- 各字段分别原子读取，跨字段不保证属于同一瞬间；`Generation` 变化说明快照
+  期间发生过阶段切换，必要时重新读取。
+- 该接口不会输出日志，也不会在等待循环里逐次写日志；写入只发生在等待入口、
+  阶段切换和 worker join 完成时。
 
 ## 8. 宿主必须实现的 `AK_DISK_OPS`
 
@@ -1229,6 +1321,7 @@ typedef struct AK_DISK_EVENT {
 | `AK_STATUS_DEVICE_NOT_READY` | `0xC00000A3` | session 或 transport 未准备好 |
 | `AK_STATUS_ALREADY_EXISTS` | `0xC0000035` | target 已存在 |
 | `AK_STATUS_CANCELLED` | `0xC0000120` | 请求被取消或 slot 收尾取消 |
+| `AK_STATUS_DEVICE_BUSY` | `0x80000011` | 拆除权在另一个调用者手里，或 target 生命周期栅栏被占用 |
 
 `AK_STATUS_NOT_SUPPORTED` 在 `read_source` / `write_target` 里是正常返回值，表示“这次走拷贝路径”，
 不是错误。

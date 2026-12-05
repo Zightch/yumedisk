@@ -1,6 +1,9 @@
+mod budget;
 mod operation;
 mod snapshot;
 
+pub use budget::APP_KERNEL_DISK_WAIT_BUDGET;
+pub use budget::register_appkernel_budget_probe;
 pub use operation::application_action;
 pub use operation::connection_action;
 pub use operation::diagnostics_session_action;

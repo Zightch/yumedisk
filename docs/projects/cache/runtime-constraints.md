@@ -70,26 +70,13 @@ flush 派发门槛只有两条：写覆盖整块、请求达到 `large_write_byp
 
 ## 默认值
 
-`NetworkCacheDefaults` 当前默认（本表是默认参数的唯一来源；`rust-cli` 的 `cc`
-只在新建 mount 时覆盖这些默认值，语法见
-[rust-cli network](../rust-cli/network.md#runtime-命令面与缓存开关)）：
+`NetworkCacheDefaults` 的默认值只在 [`cache-SDK文档.md`](../../../cache/cache-SDK文档.md#4-参数表)
+维护一张表，本节不再重复。`rust-cli` 的 `cc` 只在新建 mount 时覆盖这些默认值，语法见
+[rust-cli network](../rust-cli/network.md#runtime-命令面与缓存开关)。
 
-| 字段 | 默认值 / 构造后生效值 |
-| --- | --- |
-| `fifo_capacity_blocks` | `1536 * 8` |
-| `lru_capacity_blocks` | `768 * 8` |
-| `block_size_bytes` | `4096` |
-| `dirty_scan_interval` | `100ms`（小于 `100ms` 按 `100ms` 生效） |
-| `flush_io_parallelism` | `4` |
-| `flush_merge_ttl` | `3s` |
-| `flush_pending_limit_bytes` | `64 MiB` |
-| `flush_batch_max_bytes` | `4 MiB` |
-| `readahead_bytes` | `32 KiB` |
-| `large_read_bypass_bytes` | `64 KiB` |
-| `large_write_bypass_bytes` | `64 KiB` |
-
-`dirty_scan_interval` 在 `Cache::new` 里按 `MIN_DIRTY_SCAN_INTERVAL`（`100ms`）归一化：
-小于 `100ms` 的配置会被抬到 `100ms`，因此实际构造值不低于 `100ms`。
+这里只保留约束：`dirty_scan_interval` 在 `Cache::new` 里按
+`MIN_DIRTY_SCAN_INTERVAL`（`100ms`）归一化，小于 `100ms` 的配置会被抬到 `100ms`，
+因此实际构造值不低于 `100ms`。
 
 ## flush 资源语义
 

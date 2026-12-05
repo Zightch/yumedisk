@@ -129,6 +129,7 @@ impl Sampler {
     }
 
     fn tick(&mut self) {
+        crate::runtime::check_budget_probes();
         if Instant::now() >= self.next_module_scan {
             self.scan_modules();
         }

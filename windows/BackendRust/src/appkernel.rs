@@ -251,6 +251,19 @@ pub struct AkDiskState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub struct AkDiskWaitState {
+    pub stage: u32,
+    pub target_id: u32,
+    pub generation: u32,
+    pub stage_start_tick: u64,
+    pub stage_elapsed_ms: u64,
+    pub host_callbacks_active: u32,
+    pub workers_total: u32,
+    pub workers_remaining: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct AkSessionStats {
     pub heartbeat_sent: u64,
     pub command_failures: u64,
@@ -310,4 +323,8 @@ unsafe extern "C" {
         attempt: u32,
     ) -> AkStatus;
     pub fn AkQueryDiskState(disk: *mut AkDisk, out_state: *mut AkDiskState) -> AkStatus;
+    pub fn AkQueryDiskWaitState(
+        disk: *mut AkDisk,
+        out_state: *mut AkDiskWaitState,
+    ) -> AkStatus;
 }

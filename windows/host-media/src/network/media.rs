@@ -16,6 +16,7 @@ use network_core::client::SessionMetadata;
 use crate::media_bounds::validate_range;
 
 use super::adopted::AdoptedQueue;
+use super::adopted::SyncGate;
 use super::cache_io::default_cache_config;
 use super::cache_io::map_cache_error_to_backend_error;
 use super::cache_io::read_session_bytes;
@@ -54,6 +55,8 @@ pub(super) struct NetworkMediaInner {
     release_drained: AtomicBool,
     /* 系统弹出时从 staging 接管的记录：先排队，交给每盘一个 worker 慢慢写。 */
     adopted: AdoptedQueue,
+    /* 安全删除的顺序闸门：cache clean 之前不允许写 staging。 */
+    pub(super) sync_gate: SyncGate,
     diagnostics: Arc<dyn MediaDiagnostics>,
     _diagnostic_registrations: Box<dyn Send + Sync>,
 }
@@ -144,6 +147,7 @@ impl NetworkMediaInner {
             discard_pending: AtomicBool::new(false),
             release_drained: AtomicBool::new(false),
             adopted: AdoptedQueue::new(),
+            sync_gate: SyncGate::new(),
             diagnostics,
             _diagnostic_registrations: diagnostic_registrations,
         })
@@ -194,6 +198,10 @@ impl NetworkMediaInner {
 
     fn discard_pending(&self) {
         self.discard_pending.store(true, Ordering::Release);
+    }
+
+    pub(super) fn discard_requested(&self) -> bool {
+        self.discard_pending.load(Ordering::Acquire)
     }
 
     fn cache_busy(&self) -> bool {
@@ -256,6 +264,40 @@ impl NetworkMediaInner {
         }
     }
 
+    /* staging 直写入口：无论介质是否启用 cache，都直接写远端，不经过 cache。
+       安全删除要求接管记录按队列顺序写回，cache 只负责自己已有的脏块。 */
+    pub(super) fn write_adopted_direct(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        validate_range(self.disk_size_bytes, offset, data.len())?;
+        if self.read_only {
+            return Err(BackendError::InvalidParameter);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        match &self.path {
+            Some(MediaPath::Direct { session }) | Some(MediaPath::CachedRw { session, .. }) => {
+                self.write_direct(session, offset, data)
+            }
+            None => Err(BackendError::SessionNotOpen),
+        }
+    }
+
+    /* 同步第一步：把 cache 脏块写到远端并等到 clean。Direct 路径没有 cache，
+       直接视为 clean。失败时记录诊断并返回 false；调用方不得继续写 staging。 */
+    pub(super) fn flush_cache_for_sync(&self, timeout: Duration) -> bool {
+        match &self.path {
+            Some(MediaPath::CachedRw { cache, .. }) => match cache.flush_and_wait(timeout) {
+                Ok(()) => true,
+                Err(error) => {
+                    record_cache_failure(cache, self.diagnostics.as_ref(), &error, true, 0, 0);
+                    false
+                }
+            },
+            Some(MediaPath::Direct { .. }) | None => true,
+        }
+    }
+
     fn adopt_pending(
         &self,
         writes: Vec<(u64, Vec<u8>)>,
@@ -281,8 +323,9 @@ impl NetworkMediaInner {
     }
 
     /* 释放前同步等待接管队列和 cache 排空。这是唯一的排空入口；内层 Drop
-       不再重复 flush。Discard 在上面直接返回；Adopt 必须有可用会话并真正
-       排空，会话不可用时返回 false，不能只因为接管队列恰好为空就宣称成功。 */
+       不再重复 flush。Discard 在上面直接返回；Adopt 必须严格按“先 cache、
+       后 staging”的顺序排空，会话不可用时返回 false，不能只因为接管队列恰好
+       为空就宣称成功。 */
     fn drain_for_release(&self, timeout: Duration) -> bool {
         if self.discard_pending.load(Ordering::Acquire) {
             self.release_drained.store(true, Ordering::Release);
@@ -302,6 +345,22 @@ impl NetworkMediaInner {
         }
 
         let deadline = Instant::now() + timeout;
+
+        /* 与 adopted worker 共用顺序闸门：先把 cache 排到 clean，再放行
+           staging 直写。拿不到闸门（worker 卡在远端写）就按失败处理，避免
+           Drop 无限等待。 */
+        let Some(guard) = self.sync_gate.lock_until(deadline) else {
+            self.release_drained.store(false, Ordering::Release);
+            return false;
+        };
+        let flush_timeout = deadline.saturating_duration_since(Instant::now());
+        let flushed = self.flush_cache_for_sync(flush_timeout);
+        drop(guard);
+        if !flushed {
+            self.release_drained.store(false, Ordering::Release);
+            return false;
+        }
+
         while self.adopted.pending() > 0 {
             if Instant::now() >= deadline {
                 self.release_drained.store(false, Ordering::Release);
@@ -310,18 +369,8 @@ impl NetworkMediaInner {
             thread::sleep(Duration::from_millis(10));
         }
 
-        let drained = match &self.path {
-            Some(MediaPath::CachedRw { cache, .. }) => match cache.flush_and_wait(timeout) {
-                Ok(()) => true,
-                Err(error) => {
-                    record_cache_failure(cache, self.diagnostics.as_ref(), &error, true, 0, 0);
-                    false
-                }
-            },
-            Some(MediaPath::Direct { .. }) | None => true,
-        };
-        self.release_drained.store(drained, Ordering::Release);
-        drained
+        self.release_drained.store(true, Ordering::Release);
+        true
     }
 }
 

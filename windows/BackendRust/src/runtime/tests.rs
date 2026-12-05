@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::Barrier;
 use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 use super::BackendContext;
 use super::disks::AdoptOutcome;
+use super::disks::RemoveError;
 use super::disks::StopSettleOutcome;
 use super::model::DiskRuntime;
 use crate::appkernel;
@@ -263,6 +265,26 @@ fn diagnostic_snapshot_marks_contended_state_unavailable() {
 }
 
 #[test]
+fn snapshot_reports_a_disk_that_is_still_creating() {
+    let context = BackendContext::new();
+    let runtime = insert_test_runtime(&context, 9, 0);
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .lifecycle
+        .creating = true;
+
+    let snapshot = context
+        .snapshot_managed_disks()
+        .into_iter()
+        .find(|snapshot| snapshot.target_id == 9)
+        .expect("creating disk should be visible");
+
+    assert_eq!(snapshot.lifecycle_text, "creating");
+    assert!(!snapshot.online);
+}
+
+#[test]
 fn create_disk_requires_open_session() {
     let context = BackendContext::new();
     let disk_config = DiskConfig {
@@ -464,6 +486,7 @@ fn remove_managed_disk_with_media_adopts_staged_records() {
     let mut error = String::new();
     let media = context
         .remove_managed_disk_with_media(7, Some(&mut error))
+        .expect("removal should succeed")
         .expect("removal should hand the media back");
 
     /* 应用侧拔盘/删盘必须和 close 一样接管已 ack 未提交的记录，不能静默
@@ -500,6 +523,7 @@ fn cold_eject_discards_staging_and_media_cache() {
 
     let media = context
         .cold_eject_managed_disk_with_media(7, None)
+        .expect("cold eject should succeed")
         .expect("cold eject should hand the media back");
 
     assert!(discarded.load(Ordering::Acquire));
@@ -513,6 +537,213 @@ fn cold_eject_discards_staging_and_media_cache() {
         .iter()
         .any(|line| line.contains("cold eject discarded staged writes")));
     drop(media);
+}
+
+#[test]
+fn remove_missing_target_is_ok_none() {
+    let context = BackendContext::new();
+    let _session = open_fake_session(&context);
+    let mut error = String::new();
+
+    let result = context.remove_managed_disk_with_media(42, Some(&mut error));
+
+    assert!(matches!(result, Ok(None)));
+    assert!(error.is_empty(), "already-gone target must not set an error");
+}
+
+#[test]
+fn remove_disk_creating_returns_error() {
+    let context = BackendContext::new();
+    let _session = open_fake_session(&context);
+    let runtime = insert_test_runtime(&context, 9, 0x1000);
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .lifecycle
+        .creating = true;
+
+    let mut error = String::new();
+    let result = context.remove_managed_disk_with_media(9, Some(&mut error));
+
+    assert_eq!(result.err(), Some(RemoveError::DiskCreating));
+    assert_eq!(error, "disk-creating");
+    assert!(context.disk_runtime_exists(9));
+}
+
+#[test]
+fn remove_without_open_session_returns_error() {
+    let context = BackendContext::new();
+    let mut error = String::new();
+
+    let result = context.remove_managed_disk_with_media(7, Some(&mut error));
+
+    assert_eq!(result.err(), Some(RemoveError::SessionNotOpen));
+    assert_eq!(error, "session-not-open");
+}
+
+#[test]
+fn remove_returns_ok_none_when_media_was_already_adopted_away() {
+    let context = BackendContext::new();
+    let _session = open_fake_session(&context);
+    /* 介质实例已经被别的路径取走：拆除本身仍然成功，不能再报
+       media-not-available。 */
+    insert_test_runtime(&context, 7, 0x2000);
+
+    let mut error = String::new();
+    let result = context.remove_managed_disk_with_media(7, Some(&mut error));
+
+    assert!(matches!(result, Ok(None)));
+    assert!(error.is_empty());
+    assert!(!context.disk_runtime_exists(7));
+    assert!(context
+        .snapshot_log_lines()
+        .iter()
+        .any(|line| line.contains("media=already-gone")));
+}
+
+#[test]
+fn remove_all_treats_already_gone_disk_as_done() {
+    let context = BackendContext::new();
+    let _session = open_fake_session(&context);
+    insert_test_runtime(&context, 7, 0x3000);
+
+    context.remove_all_managed_disks_internal();
+
+    assert!(!context.disk_runtime_exists(7));
+    assert!(context
+        .snapshot_log_lines()
+        .iter()
+        .any(|line| line.contains("media=already-gone")));
+    assert!(context
+        .snapshot_log_lines()
+        .iter()
+        .any(|line| line.contains("removedAll=true")));
+}
+
+#[test]
+fn remove_all_clears_handle_when_removal_fails() {
+    let context = BackendContext::new();
+    /* 没有打开会话时逐盘拆除返回 SessionNotOpen；关闭路径必须记录失败，
+       且不能把非零 handle 留在表里。 */
+    let runtime = insert_test_runtime(&context, 11, 0x4000);
+
+    context.remove_all_managed_disks_internal();
+
+    assert!(context.disk_runtime_exists(11));
+    assert_eq!(
+        runtime
+            .read()
+            .expect("disk runtime poisoned")
+            .lifecycle
+            .handle,
+        0
+    );
+    assert!(context
+        .snapshot_log_lines()
+        .iter()
+        .any(|line| line.contains("removeAll failed") && line.contains("session-not-open")));
+}
+
+#[test]
+fn concurrent_removals_hand_out_media_exactly_once() {
+    let context = BackendContext::new();
+    let _session = open_fake_session(&context);
+    let runtime = insert_test_runtime(&context, 7, 0x5000);
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .media
+        .instance = Some(Arc::new(DummyMedia {
+        size_bytes: 4096,
+        cache_busy: false,
+    }));
+
+    let barrier = Barrier::new(2);
+    let results = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            handles.push(scope.spawn(|| {
+                barrier.wait();
+                context.remove_managed_disk_with_media(7, None)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("removal thread should not panic"))
+            .collect::<Vec<_>>()
+    });
+
+    let handed_out = results
+        .iter()
+        .filter(|result| matches!(result, Ok(Some(_))))
+        .count();
+    let already_gone = results
+        .iter()
+        .filter(|result| matches!(result, Ok(None)))
+        .count();
+
+    /* 只有一个调用者能拿到介质；另一个等到拆除完成后按 Ok(None) 收口，
+       不会重复调用 AkRemoveDisk，也不会重复释放 media。 */
+    assert_eq!(handed_out, 1);
+    assert_eq!(already_gone, 1);
+    assert!(!context.disk_runtime_exists(7));
+}
+
+#[test]
+fn remove_waits_for_in_flight_media_copy_and_direct_writes() {
+    let context = BackendContext::new();
+    let _session = open_fake_session(&context);
+    let runtime = insert_test_runtime(&context, 7, 0x6000);
+    {
+        let mut guard = runtime.write().expect("disk runtime poisoned");
+        guard.media.instance = Some(Arc::new(DummyMedia {
+            size_bytes: 4096,
+            cache_busy: false,
+        }));
+        /* 模拟提交线程借出 media 和微端口仍持有直写目标。 */
+        guard.media_copy_active.store(true, Ordering::Release);
+        guard.direct_writes.store(1, Ordering::SeqCst);
+    }
+
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = context.remove_managed_disk_with_media(7, None);
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "removal must wait for the in-flight media copy"
+        );
+
+        runtime
+            .write()
+            .expect("disk runtime poisoned")
+            .media_copy_active
+            .store(false, Ordering::Release);
+
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "removal must wait for handed-out direct write targets"
+        );
+
+        runtime
+            .write()
+            .expect("disk runtime poisoned")
+            .direct_writes
+            .store(0, Ordering::SeqCst);
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("removal must finish once ownership returns");
+    });
+
+    assert!(!context.disk_runtime_exists(7));
 }
 
 #[test]

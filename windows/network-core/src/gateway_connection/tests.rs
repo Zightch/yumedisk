@@ -1,7 +1,10 @@
+use super::BOOTSTRAP_TIMEOUT;
+use super::BootstrapBudget;
 use super::GatewayConnection;
 use super::PendingRequest;
-use super::TLS_HANDSHAKE_TIMEOUT;
 use super::complete_tls_handshake;
+use super::hello_timeout_error;
+use super::tls_handshake_timeout_error;
 use crate::config::ServerUrl;
 use crate::diagnostics::monotonic_micros;
 use crate::error::NetworkClientError;
@@ -135,8 +138,8 @@ fn gateway_connection_uses_plaintext_server_url() {
 }
 
 #[test]
-fn tls_handshake_uses_five_second_default_and_honors_timeout() {
-    assert_eq!(TLS_HANDSHAKE_TIMEOUT, Duration::from_secs(5));
+fn bootstrap_uses_one_five_second_deadline_for_tls_and_hello() {
+    assert_eq!(BOOTSTRAP_TIMEOUT, Duration::from_secs(5));
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
     let address = listener.local_addr().expect("local addr should succeed");
@@ -162,6 +165,108 @@ fn tls_handshake_uses_five_second_default_and_honors_timeout() {
         .expect_err("stalled TLS handshake should time out");
     assert!(error.to_string().contains("tls-handshake-timeout"));
     assert!(started.elapsed() < Duration::from_millis(500));
+
+    server.join().expect("server should join");
+}
+
+#[test]
+fn shared_bootstrap_budget_shrinks_after_each_slow_step() {
+    let budget = BootstrapBudget::new(Duration::from_millis(200));
+    let first = budget
+        .run(tls_handshake_timeout_error, |remaining| {
+            thread::sleep(Duration::from_millis(120));
+            Ok(remaining)
+        })
+        .expect("simulated TLS step should complete");
+    let second = budget
+        .remaining(hello_timeout_error)
+        .expect("budget should still have time for Hello");
+
+    assert!(first <= Duration::from_millis(200));
+    assert!(second < first);
+    assert!(second <= Duration::from_millis(120));
+}
+
+#[test]
+fn exhausted_bootstrap_budget_uses_existing_timeout_errors() {
+    let budget = BootstrapBudget::new(Duration::from_millis(20));
+    thread::sleep(Duration::from_millis(40));
+
+    let mut tls_step_ran = false;
+    let tls_error = budget
+        .run(tls_handshake_timeout_error, |_| {
+            tls_step_ran = true;
+            Ok::<(), NetworkClientError>(())
+        })
+        .expect_err("TLS should not run on an exhausted budget");
+    assert!(!tls_step_ran);
+    assert!(tls_error.to_string().contains("tls-handshake-timeout"));
+
+    let hello_error = budget
+        .run(hello_timeout_error, |_| Ok::<(), NetworkClientError>(()))
+        .expect_err("Hello should not run on an exhausted budget");
+    assert_eq!(hello_error, NetworkClientError::SessionUnavailable);
+}
+
+#[test]
+fn slow_tls_consumes_the_shared_bootstrap_budget_before_hello() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local addr should succeed");
+    let server = thread::spawn(move || {
+        let (_stream, _) = listener.accept().expect("accept should succeed");
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let config = ClientConfig::builder_with_protocol_versions(&[
+        &rustls::version::TLS13,
+        &rustls::version::TLS12,
+    ])
+    .with_root_certificates(RootCertStore::empty())
+    .with_no_client_auth();
+    let server_name =
+        ServerName::try_from("localhost".to_string()).expect("server name should be valid");
+    let mut tls_connection =
+        ClientConnection::new(Arc::new(config), server_name).expect("TLS client should build");
+    let mut stream = TcpStream::connect(address).expect("connect should succeed");
+
+    let budget = BootstrapBudget::new(Duration::from_millis(40));
+    let started = Instant::now();
+    let tls_error = budget
+        .run(tls_handshake_timeout_error, |remaining| {
+            complete_tls_handshake(&mut tls_connection, &mut stream, remaining)
+        })
+        .expect_err("stalled TLS handshake should exhaust the budget");
+    assert!(tls_error.to_string().contains("tls-handshake-timeout"));
+
+    // TLS spent the whole budget, so Hello must not receive a fresh window.
+    // Allow the clock to move past the deadline by the timeout granularity.
+    thread::sleep(Duration::from_millis(5));
+    let hello_error = budget
+        .run(hello_timeout_error, |_| Ok::<(), NetworkClientError>(()))
+        .expect_err("Hello must not start a second timeout");
+    assert_eq!(hello_error, NetworkClientError::SessionUnavailable);
+    assert!(started.elapsed() < Duration::from_millis(500));
+
+    server.join().expect("server should join");
+}
+
+#[test]
+fn plaintext_hello_uses_the_remaining_bootstrap_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
+    let address = listener.local_addr().expect("local addr should succeed");
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept should succeed");
+        thread::sleep(Duration::from_millis(300));
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    });
+
+    let connection = GatewayConnection::new_test_plaintext(&format!("zydn://{address}"));
+    let started = Instant::now();
+    let error = connection
+        .connect_with_bootstrap_timeout(Duration::from_millis(40))
+        .expect_err("a stalled plaintext Hello must respect the bootstrap budget");
+    assert_eq!(error, NetworkClientError::SessionUnavailable);
+    assert!(started.elapsed() < Duration::from_millis(250));
 
     server.join().expect("server should join");
 }

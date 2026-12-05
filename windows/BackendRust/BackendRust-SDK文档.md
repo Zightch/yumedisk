@@ -234,7 +234,7 @@ pub struct ManagedDiskSnapshot {
 | `read_only` | 是否只读 |
 | `cache_busy` | 该介质是否还有未落盘的缓存，取自 `Media::cache_busy()` |
 | `pending_write_fragments` | 已进入 staging、提交线程还没拷进介质的写片段数；安全删除会先把它们交给介质接管，应用拔出、失效清理和确认后的退出按 Discard 丢弃 |
-| `lifecycle_text` | `init/starting/running/removing/closing/closed/broken/unknown` |
+| `lifecycle_text` | `creating/init/starting/running/removing/closing/closed/broken/unknown`；`creating` 表示已插入盘表、`AkCreateDisk` 还没返回 |
 | `online` | 当前是否处于 `running` |
 
 快照不包含系统设备路径。宿主不应把系统盘可见性当成建盘成功判据。
@@ -273,14 +273,40 @@ pub struct ManagedDiskSnapshot {
 | `create_managed_disk()` | `bool` | 建盘 |
 | `try_create_managed_disk(disk_config, media, out_error_text)` | `Result<u32, Box<dyn Media>>` | 建盘，失败时返还 media |
 | `notify_managed_disk_data_changed()` | `bool` | 对单盘同步下发 `data_changed` 通知 |
-| `remove_managed_disk()` | `bool` | 删单盘；staging 里已 ack、未提交的记录交给 media 接管（安全删除口径） |
-| `remove_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 删单盘并返还 media；同样先接管 staging，用于安全删除 |
-| `cold_eject_managed_disk_with_media()` | `Option<Box<dyn Media>>` | 非安全删除（应用拔出、失效清理、确认后的退出）：丢弃 staging 记录与 media pending cache，不写回远端 |
+| `remove_managed_disk()` | `bool` | 删单盘；`Ok(Some)`/`Ok(None)` 都算成功，只有 `Err` 返回 `false` 并写 `out_error_text` |
+| `remove_managed_disk_with_media()` | `Result<Option<Box<dyn Media>>, RemoveError>` | 删单盘并返还 media；`Ok(Some)` 本次拆除并交回介质，`Ok(None)` 目标已不存在/已拆除/介质已被接管，按成功 no-op；同样先接管 staging |
+| `cold_eject_managed_disk_with_media()` | `Result<Option<Box<dyn Media>>, RemoveError>` | 非安全删除（应用拔出、失效清理、确认后的退出）：丢弃 staging 记录与 media pending cache，不写回远端；三态结果同上 |
 | `settle_stop_pending(target_id, attempt, timeout)` | `StopSettleOutcome` | 系统弹出路径的唯一推荐入口：adopt + 带 attempt 回 ack |
 | `adopt_managed_disk_staging()` | `Option<AdoptOutcome>` | 低层步骤：只把 staging 记录移交给 media |
 | `report_managed_disk_staging_adopted(target_id, status, adopted_count, remaining_count, attempt)` | `bool` | 低层步骤：把接管结果回给正在等 ack 的驱动，`attempt` 来自事件 |
 
-### 7.1 盘级事件与系统弹出
+### 7.1 删除结果与媒体争用
+
+`remove_managed_disk_with_media()` 与 `cold_eject_managed_disk_with_media()` 返回
+`Result<Option<Box<dyn Media>>, RemoveError>`，三种结果必须分开处理：
+
+| 结果 | 含义 | 调用方处理 |
+| --- | --- | --- |
+| `Ok(Some(media))` | 本次调用完成了拆除，并交回介质 | 在盘锁外析构，或用它继续写回/停泊 |
+| `Ok(None)` | 目标已经不存在、已经被别的调用者拆掉，或介质已经被接管走 | 按成功/no-op 处理，不能报错 |
+| `Err(RemoveError)` | 会话未打开/正在关闭、盘正在创建、handle 未就绪，或 `AkRemoveDisk` 失败 | 映射为用户可见错误 |
+
+`RemoveError::as_code()` 的稳定文本：
+
+| 枚举 | `as_code()` |
+| --- | --- |
+| `SessionNotOpen` | `session-not-open` |
+| `SessionClosing` | `session-closing` |
+| `DiskCreating` | `disk-creating` |
+| `DiskHandleNotReady` | `disk-handle-not-ready` |
+| `RemoveFailed(status)` | `remove-failed(0x...)` |
+
+媒体争用规则：拆除/释放路径会**无限等待**在途媒体拷贝（`media_copy_active`）和
+直写目标（`direct_writes`）归还，没有超时，也不会因为等不到而返回 `Ok(None)`。
+等待之后介质实例仍为空，才按“已经不存在”返回 `Ok(None)`。读租约、提交和
+staging backlog 的等待仍各自保留原有预算。
+
+### 7.2 盘级事件与系统弹出
 
 - `BackendRust` 为每个盘向 `AppKernel` 提供全套 `AK_DISK_OPS`：读拷贝、写槽缓冲、暂存写、
   读直通、写直通、盘级事件。
@@ -317,7 +343,7 @@ pub struct ManagedDiskSnapshot {
 `adopt_managed_disk_staging()` 与 `report_managed_disk_staging_adopted()`。后者必须显式
 传入事件里的 `attempt`；两者分开调用时，宿主自己保证 adopt 与 ack 仍落在驱动 3 秒预算内。
 
-### 7.2 `notify_managed_disk_data_changed()`
+### 7.3 `notify_managed_disk_data_changed()`
 
 ```rust
 pub fn notify_managed_disk_data_changed(
@@ -369,6 +395,9 @@ pub fn notify_managed_disk_data_changed(
 - `BackendDiagnosticHandle::try_snapshot()` 不阻塞：每一步都用 `try_lock`，抢不到锁就把对应的
   `*_available` 位置 `false`，其他字段保持 `0`。
 - `BackendContext` 已经析构时返回默认快照（全部 `false` / `0`）。
+- `BackendDiagnosticHandle::try_worst_disk_wait_state()` 返回当前等待时间最长的盘级
+  WaitStage（`ManagedDiskWaitSnapshot`）；只做 `try_lock`，盘表或 runtime 忙时返回 `None`。
+  它只用于 YDDR 的预算诊断，不驱动恢复。
 - 快照只放计数、状态码和可用位，不放盘标识、路径、载荷等用户数据。
 
 `BackendDiagnosticSnapshot` 的主要字段：
@@ -402,12 +431,14 @@ pub fn notify_managed_disk_data_changed(
 9. 通过 `snapshot_managed_disks()` 读取 target/lifecycle/online
 10. 如需通知某块已存在盘“底层内容已被别处改动”，调用 `notify_managed_disk_data_changed()`
 11. 执行宿主侧业务
-12. `remove_managed_disk()` 或 `remove_managed_disk_with_media()`
+12. `remove_managed_disk()` 或 `remove_managed_disk_with_media()`；按 `Ok(Some)` / `Ok(None)` / `Err` 分别处理
 13. `close()`
 
 ## 11. 错误模型
 
-`BackendError` 当前为一组错误码文本，`as_code()` 给出同名字符串。
+`BackendError` 当前为一组错误码文本，`as_code()` 给出同名字符串。删除入口单独返回
+`RemoveError`（见 7.1），它的 `as_code()` 同样是稳定文本；`RemoveFailed` 携带
+`AkRemoveDisk` 的十六进制状态。
 
 | 枚举 | `as_code()` | 说明 |
 | --- | --- | --- |

@@ -179,6 +179,7 @@
 - `protocols/network` 不为 `SessionOpen` 定义统一失败业务语义
 - 若某实现使用额外 session/open reject 状态码，它的业务含义由实现文档定义
 - `0x1205` 只表示 `CompactRenegotiate` 在 Active 状态被拒绝：属于会话级错误，只拒绝当前 session 的这次请求，不关闭 connection，也不改变 session 状态；回到 Paused 后重发即可
+- `0x1201` 也用于 gateway 的 Pause 入队 barrier 在 5 秒控制预算内未归零：这是 session 级失败，不关闭 connection，也不复用 `0x1205`
 
 ## 建会话前互斥规则
 
@@ -275,13 +276,15 @@
 ### 时序规则
 
 - client 发出 `SessionPause` 后不再发送新的 `ReadAt` / `WriteAt`；Pause 之前已经发出的请求继续有效。
-- 接收端对 Pause 之前读到的读写继续执行并完成，不因为 Pause 失败它们。它们的响应可以早于 pauseack，也可以被扣住直到 `SessionResume` 之后。
+- gateway 对每个 session 保持透明、按序转发：读循环按读入顺序标记 Pause 之前准入的 data 帧。客户侧 Pause 到达后，gateway 先等待这些已准入 data 请求全部进入 gateway→storer writer 的 normal 队列，再把 Pause 转发到 storer。该 barrier 只看入队顺序，不等响应，也不新增 wire 字段或 ack。
+- gateway→storer 跳上的 `SessionPause` 使用 normal（有序）通道，因此会写在该 session 之前所有 data 帧之后；`SessionResume` / `CompactRenegotiate` 仍使用 urgent 通道。client 串行发送控制请求，所以控制帧之间的顺序仍然安全。
+- 接收端对 Pause 之前读到的读写继续执行并完成，不因为 Pause 失败它们。它们的响应可以早于 pauseack，也可以被扣住直到 `SessionResume` 之后；barrier 不等待这些响应。
 - 成功响应到达即表示 S→C 方向已经暂停：接收端不再为该 session 发送新的读写响应，直到 resume。
 - `StatusSessionPaused (0x1204)` 只用于 Pause 之后才到达的 `ReadAt` / `WriteAt`，不用于 Pause 之前已经发出的请求。
 - session 已经处于 Paused 时，重复发送仍然成功。
-- 同一规则同时适用于 client→gateway 和 gateway→storer 两跳。
+- 同一暂停语义同时适用于 client→gateway 和 gateway→storer 两跳；gateway 的入队 barrier 只存在于 client→gateway→storer 的转发路径。
 
-Pause 不要求接收端等待已准入的数据任务全部完成，也没有排空预算或排空超时。
+Pause 不要求接收端等待已准入的数据任务全部完成，也没有 storer 侧排空预算或排空超时。client 的 5 秒控制预算覆盖 gateway 的入队 barrier 和两跳转发；barrier 在预算内没有归零时，gateway 按 session 级失败返回 `StatusSessionUnavailable (0x1201)`，不发明新状态码，也不复用 `StatusSessionActive (0x1205)`。
 
 ## SessionResume
 

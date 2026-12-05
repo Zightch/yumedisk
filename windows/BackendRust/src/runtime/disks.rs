@@ -26,6 +26,48 @@ enum StagingDisposition {
     Discard,
 }
 
+/// 拆除操作的真实失败。拆除的结果是三态：
+///
+/// - `Ok(Some(media))`：本次调用完成了拆除，并把介质交还给调用方；
+/// - `Ok(None)`：目标已经不存在、已经被别的调用者拆掉，或介质已经被接管
+///   走；调用方按成功/no-op 处理；
+/// - `Err(RemoveError)`：会话/建盘窗口/handle/`AkRemoveDisk` 等真实失败。
+///
+/// 介质释放路径（等待接管和直写归还）没有超时，所以这里不会出现
+/// “等待超时”之类的错误变体。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveError {
+    SessionNotOpen,
+    SessionClosing,
+    DiskCreating,
+    DiskHandleNotReady,
+    RemoveFailed(appkernel::AkStatus),
+}
+
+impl RemoveError {
+    /// 稳定的用户可见错误码。`RemoveFailed` 带 `AkRemoveDisk` 的十六进制
+    /// 状态，其余与既有文本保持一致。
+    pub fn as_code(&self) -> String {
+        match self {
+            Self::SessionNotOpen => String::from("session-not-open"),
+            Self::SessionClosing => String::from("session-closing"),
+            Self::DiskCreating => String::from("disk-creating"),
+            Self::DiskHandleNotReady => String::from("disk-handle-not-ready"),
+            Self::RemoveFailed(status) => {
+                format!("remove-failed({})", format_status_hex(*status))
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for RemoveError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.as_code())
+    }
+}
+
+impl std::error::Error for RemoveError {}
+
 impl BackendContext {
     pub(super) fn snapshot_disk_runtimes(&self) -> Vec<Arc<RwLock<DiskRuntime>>> {
         self.inner
@@ -110,7 +152,9 @@ impl BackendContext {
             online: false,
         };
 
-        if runtime.lifecycle.handle != 0 && !runtime.lifecycle.removing {
+        if runtime.lifecycle.creating {
+            snapshot.lifecycle_text = String::from("creating");
+        } else if runtime.lifecycle.handle != 0 && !runtime.lifecycle.removing {
             let mut disk_state = make_empty_disk_state();
             // SAFETY: valid AppKernel handle while runtime exists.
             let status = unsafe {
@@ -228,6 +272,7 @@ impl BackendContext {
             let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
             runtime_guard.direct_write_capable = direct_write_capable;
             runtime_guard.media.instance = Some(media);
+            runtime_guard.lifecycle.creating = true;
         }
 
         {
@@ -299,6 +344,7 @@ impl BackendContext {
         {
             let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
             runtime_guard.lifecycle.handle = handle as usize;
+            runtime_guard.lifecycle.creating = false;
         }
 
         let runtime_guard = runtime.read().expect("disk runtime poisoned");
@@ -366,99 +412,117 @@ impl BackendContext {
     /// 的记录交给介质接管，和 `close()` 走同一实现；返回的介质由调用方在
     /// 盘锁外析构。要显式丢弃数据只能用
     /// [`Self::cold_eject_managed_disk_with_media`]。
+    ///
+    /// 返回 `Ok(Some(media))` 表示本次调用完成了拆除；`Ok(None)` 表示目标
+    /// 已经不存在、已被别的调用者拆掉，或介质已经被接管走，调用方按成功
+    /// no-op 处理；`Err` 才是真实失败。拆除会无限等待在途媒体拷贝和直写
+    /// 目标归还，没有等待超时。
     pub fn remove_managed_disk_with_media(
         &self,
         target_id: u32,
         out_error_text: Option<&mut String>,
-    ) -> Option<Box<dyn Media>> {
-        self.remove_managed_disk_with(target_id, StagingDisposition::Adopt, out_error_text)
+    ) -> Result<Option<Box<dyn Media>>, RemoveError> {
+        let result = self.remove_managed_disk_with(target_id, StagingDisposition::Adopt);
+        Self::fill_remove_error_text(&result, out_error_text);
+        result
     }
 
     /// 网络盘冷拔：用户已在数据损坏确认框里同意丢弃未同步数据后调用。
     /// staging 里“已 ack、未提交”的记录和介质自己的 pending cache 一起
     /// 丢弃，不再尝试写回远端。这是唯一允许不接管 staging 的拆除入口。
+    /// 三态结果与 [`Self::remove_managed_disk_with_media`] 相同。
     pub fn cold_eject_managed_disk_with_media(
         &self,
         target_id: u32,
         out_error_text: Option<&mut String>,
-    ) -> Option<Box<dyn Media>> {
-        self.remove_managed_disk_with(target_id, StagingDisposition::Discard, out_error_text)
+    ) -> Result<Option<Box<dyn Media>>, RemoveError> {
+        let result = self.remove_managed_disk_with(target_id, StagingDisposition::Discard);
+        Self::fill_remove_error_text(&result, out_error_text);
+        result
+    }
+
+    fn fill_remove_error_text(
+        result: &Result<Option<Box<dyn Media>>, RemoveError>,
+        out_error_text: Option<&mut String>,
+    ) {
+        if let Err(error) = result {
+            if let Some(out_error_text) = out_error_text {
+                *out_error_text = error.as_code();
+            }
+        }
     }
 
     fn remove_managed_disk_with(
         &self,
         target_id: u32,
         disposition: StagingDisposition,
-        out_error_text: Option<&mut String>,
-    ) -> Option<Box<dyn Media>> {
+    ) -> Result<Option<Box<dyn Media>>, RemoveError> {
         let session = *self.inner.session.lock().expect("session poisoned");
         if session == 0 {
-            if let Some(out_error_text) = out_error_text {
-                *out_error_text = String::from("session-not-open");
-            }
-            return None;
+            return Err(RemoveError::SessionNotOpen);
         }
 
         if self.inner.closing.load(std::sync::atomic::Ordering::Acquire) {
-            if let Some(out_error_text) = out_error_text {
-                *out_error_text = String::from("session-closing");
-            }
-            return None;
+            return Err(RemoveError::SessionClosing);
         }
 
+        /* 目标已经不在表里：拆除是幂等的，按“已经不存在”成功返回。 */
         let Some(runtime) = self.find_disk_runtime(target_id) else {
-            if let Some(out_error_text) = out_error_text {
-                *out_error_text = String::from("target-not-found");
-            }
-            return None;
+            return Ok(None);
         };
 
-        self.remove_disk_runtime(&runtime, target_id, session, disposition, out_error_text)
+        self.remove_disk_runtime(&runtime, target_id, session, disposition)
     }
 
+    /// `Ok(Some)` 和 `Ok(None)` 都算成功；只有 `Err` 返回 `false`。
     pub fn remove_managed_disk(&self, target_id: u32, out_error_text: Option<&mut String>) -> bool {
         self.remove_managed_disk_with_media(target_id, out_error_text)
-            .is_some()
+            .is_ok()
     }
 
     /// 单盘拆除的唯一实现。`Removing` 标记在 runtime 锁内原子置位，只有置位
     /// 成功的调用者取走 handle 并推进拆除；第二个调用者等到标记复位后再按
-    /// 当前 handle 判断，不会重复调用 `AkRemoveDisk` 或提前释放 media。
+    /// `removed` / 当前 handle 判断：前者已经拆掉就返回 `Ok(None)`，不会重复
+    /// 调用 `AkRemoveDisk` 或提前释放 media。
     ///
     /// `AkRemoveDisk` 的新契约是“返回即对象已释放”，所以成功返回后这里无条件
     /// 清 handle、释放 media、按 Arc 身份摘除 runtime，不再按返回码保留对象。
+    /// 介质已经被接管走（实例为空）也属于成功拆除，返回 `Ok(None)`。
     fn remove_disk_runtime(
         &self,
         runtime: &Arc<RwLock<DiskRuntime>>,
         target_id: u32,
         session: usize,
         disposition: StagingDisposition,
-        out_error_text: Option<&mut String>,
-    ) -> Option<Box<dyn Media>> {
+    ) -> Result<Option<Box<dyn Media>>, RemoveError> {
         let handle = loop {
             let mut guard = runtime.write().expect("disk runtime poisoned");
             if guard.lifecycle.removing {
-                /* 另一个调用者正在拆这块盘。等它收尾：成功会清 handle 并复位
-                   removing，失败也会复位。控制面才走这里，短睡足够。 */
+                /* 另一个调用者正在拆这块盘。等它收尾：成功会清 handle、置
+                   `removed`，并在 release 完成后复位 removing；失败也会复位。
+                   控制面才走这里，短睡足够。 */
                 drop(guard);
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 continue;
             }
+            if guard.lifecycle.removed {
+                /* 另一个调用者已经完成了 `AkRemoveDisk`，正在锁外接管 staging
+                   或析构 media；这块盘对本次调用而言已经不存在。 */
+                return Ok(None);
+            }
+            if guard.lifecycle.creating {
+                return Err(RemoveError::DiskCreating);
+            }
             if guard.lifecycle.handle == 0 {
-                /* 生产路径：handle 还没建好，拆盘会和建盘抢同一个 runtime。 */
+                /* 生产路径：handle 还没建好，拆盘会和建盘抢同一个 runtime。
+                   建盘窗口由 `creating` 覆盖；这里只剩真正的未就绪状态。 */
                 #[cfg(not(test))]
                 {
-                    if let Some(out_error_text) = out_error_text {
-                        *out_error_text = String::from("disk-handle-not-ready");
-                    }
-                    return None;
+                    return Err(RemoveError::DiskHandleNotReady);
                 }
             }
             if session == 0 {
-                if let Some(out_error_text) = out_error_text {
-                    *out_error_text = String::from("session-not-open");
-                }
-                return None;
+                return Err(RemoveError::SessionNotOpen);
             }
             guard.lifecycle.removing = true;
             break guard.lifecycle.handle;
@@ -480,43 +544,53 @@ impl BackendContext {
                 let mut guard = runtime.write().expect("disk runtime poisoned");
                 guard.lifecycle.removing = false;
             }
-            if let Some(out_error_text) = out_error_text {
-                *out_error_text = format_status_hex(status);
-            }
             self.append_log(format!(
                 "[backend] remove failed, target={}, status={}",
                 target_id,
                 format_status_hex(status)
             ));
-            return None;
+            return Err(RemoveError::RemoveFailed(status));
         }
 
         {
             let mut guard = runtime.write().expect("disk runtime poisoned");
             guard.lifecycle.handle = 0;
-            guard.lifecycle.removing = false;
+            /* 拆除闸门保持到 release 结束：`removing` 一开，新的
+               `stage_write` / `write_target` 就会重新被接受，而这些记录/直写
+               会撞上正在取走 media、接管 staging 的拆除方。 */
+            guard.lifecycle.removed = true;
         }
         let media = self.release_disk_media(runtime, disposition);
         self.erase_disk_runtime_if_same(target_id, runtime);
+        runtime
+            .write()
+            .expect("disk runtime poisoned")
+            .lifecycle
+            .removing = false;
 
-        let Some(media) = media else {
-            if let Some(out_error_text) = out_error_text {
-                *out_error_text = String::from("media-not-available");
+        match media {
+            Some(media) => {
+                self.append_log(format!("[backend] removed target={}", target_id));
+                Ok(Some(media))
             }
-            self.append_log(format!(
-                "[backend] remove failed, target={}, media-not-available",
-                target_id
-            ));
-            return None;
-        };
-
-        self.append_log(format!("[backend] removed target={}", target_id));
-        Some(media)
+            /* 介质已经被接管走（例如另一个路径先取走了实例）：拆除本身已经
+               完成，按“已经不存在”成功收口。 */
+            None => {
+                self.append_log(format!(
+                    "[backend] removed target={}, media=already-gone",
+                    target_id
+                ));
+                Ok(None)
+            }
+        }
     }
 
     /// 拆除会话下的全部盘。逐盘走同一个 `remove_disk_runtime`，不再维护
     /// “哪些盘被保留、哪些已删”的第二套分支；每块盘都按 Discard 收口，
     /// media 在锁外析构。
+    ///
+    /// `Ok(None)` 按已经拆除处理；`Err` 记日志并把 handle 清零，关闭结束后
+    /// 表里不能留下一个非零句柄。
     pub(super) fn remove_all_managed_disks_internal(&self) {
         let runtime_list = self.snapshot_disk_runtimes();
         let session = *self.inner.session.lock().expect("session poisoned");
@@ -527,14 +601,27 @@ impl BackendContext {
                 .expect("disk runtime poisoned")
                 .metadata
                 .target_id;
-            let media = self.remove_disk_runtime(
+            match self.remove_disk_runtime(
                 &runtime,
                 target_id,
                 session,
                 StagingDisposition::Discard,
-                None,
-            );
-            drop(media);
+            ) {
+                Ok(Some(media)) => drop(media),
+                Ok(None) => {}
+                Err(error) => {
+                    self.append_log(format!(
+                        "[backend] removeAll failed, target={}, reason={}",
+                        target_id,
+                        error.as_code()
+                    ));
+                    runtime
+                        .write()
+                        .expect("disk runtime poisoned")
+                        .lifecycle
+                        .handle = 0;
+                }
+            }
         }
 
         self.append_log("[backend] removedAll=true".to_string());
@@ -547,6 +634,10 @@ impl BackendContext {
     /// `Adopt` 把“已 ack、未拿到提交回执”的写交给 media 的接管路径（与系统
     /// 弹出同一入口），不能静默丢弃；`Discard` 只给用户确认过数据损坏的
     /// 网络盘冷拔用。返回的介质不在这里析构，调用方必须在盘锁外 drop。
+    ///
+    /// 两个等待都没有超时：提交线程必须归还介质实例，微端口必须归还直写
+    /// 目标，否则接管写或析构会撞上仍在进行的裸指针拷贝。介质实例在等待
+    /// 之后仍为空，说明它已经被别的路径接管走，按“已经不存在”返回 `None`。
     fn release_disk_media(
         &self,
         runtime: &Arc<RwLock<DiskRuntime>>,
@@ -557,16 +648,23 @@ impl BackendContext {
             .expect("disk runtime poisoned")
             .metadata
             .target_id;
-        /* 提交线程会把介质实例借出（`media_copy_active`）；等它归还，否则
-           下面取不到实例，记录会被判成 media-not-available。 */
+        /* 提交线程会把介质实例借出（`media_copy_active`）；无限等它归还，
+           否则下面会把“正在拷贝”误判成介质已经不存在。 */
         wait_for_media_instance(runtime);
         /* 关闸之后不会再有新的直写目标；等已经在微端口手里的目标回来，接管
            写和析构才不会撞上还在进行的裸指针拷贝。 */
-        if !wait_for_direct_write_targets(runtime) {
+        if runtime
+            .read()
+            .expect("disk runtime poisoned")
+            .direct_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != 0
+        {
             self.append_log(format!(
-                "[backend] timed out waiting for direct writes, target={}",
+                "[backend] waiting for direct writes, target={}",
                 target_id
             ));
+            wait_for_direct_write_targets(runtime);
         }
 
         let (media, records, moved_fragments) = {

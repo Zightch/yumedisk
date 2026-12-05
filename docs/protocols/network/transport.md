@@ -43,9 +43,9 @@ TCP
   -> client-gateway business protocol
 ```
 
-客户端入口只接受规范化 `server_url`：`zydn` 固定走明文顺序，`zydns` 固定走 TLS 顺序。TLS 模式不通过 Hello 协商；TLS 握手和 Hello 各自使用 `5s` 超时，任一步失败都直接关闭连接，不允许降级或回退明文。
+客户端入口只接受规范化 `server_url`：`zydn` 固定走明文顺序，`zydns` 固定走 TLS 顺序。TLS 模式不通过 Hello 协商；TCP 连接、TLS 握手和 Hello 共用同一个 `5s` bootstrap deadline（从连接建立开始计时），每一步只使用剩余时间，不允许各步骤重新获得一个新的 `5s`。任一步失败或总预算耗尽都直接关闭连接，不允许降级或回退明文。
 
-明文模式同样对 Hello 读写设置 `5s` 有界 deadline（与 TLS bootstrap 共用同一个默认超时常量），超时会返回连接错误并关闭连接，不会让不发送 Hello 的连保持一个 goroutine 和一个 fd。每个 listener 同时服务的连接数有上限（默认 `1024`），达到上限后暂停 accept，多出的连接停留在内核 backlog，不会在进程内继续堆积 goroutine 和 fd。
+明文模式同样受这个共享 `5s` bootstrap budget 约束：Hello 的读/写 timeout 设置为该步骤开始时的剩余时间，而不是固定的 `5s`。超时会返回连接错误并关闭连接，不会让不发送 Hello 的连接保持一个 goroutine 和一个 fd。每个 listener 同时服务的连接数有上限（默认 `1024`），达到上限后暂停 accept，多出的连接停留在内核 backlog，不会在进程内继续堆积 goroutine 和 fd。
 
 ### Hello 帧头
 

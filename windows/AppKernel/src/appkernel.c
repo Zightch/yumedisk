@@ -160,3 +160,10 @@ AK_STATUS AK_CALL AkQueryDiskStats(
 {
     return AkDiskQueryStats(disk, out_stats);
 }
+
+AK_STATUS AK_CALL AkQueryDiskWaitState(
+    AK_DISK* disk,
+    AK_DISK_WAIT_STATE* out_state)
+{
+    return AkDiskQueryWaitState(disk, out_state);
+}

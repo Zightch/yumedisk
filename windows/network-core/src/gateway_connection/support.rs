@@ -61,6 +61,43 @@ pub(super) fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
+/// One absolute deadline shared by every connection bootstrap step (TCP connect,
+/// TLS handshake and Hello). Steps must consume the remaining time instead of
+/// starting a fresh timeout of their own.
+pub(super) struct BootstrapBudget {
+    deadline: Instant,
+}
+
+impl BootstrapBudget {
+    pub(super) fn new(timeout: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + timeout,
+        }
+    }
+
+    /// Returns the time left before the deadline, or the caller's existing
+    /// timeout error once the budget is exhausted.
+    pub(super) fn remaining(
+        &self,
+        timeout_error: impl FnOnce() -> NetworkClientError,
+    ) -> Result<Duration, NetworkClientError> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_error());
+        }
+        Ok(remaining)
+    }
+
+    /// Runs one bootstrap step with the remaining budget.
+    pub(super) fn run<T>(
+        &self,
+        timeout_error: impl FnOnce() -> NetworkClientError,
+        step: impl FnOnce(Duration) -> Result<T, NetworkClientError>,
+    ) -> Result<T, NetworkClientError> {
+        step(self.remaining(timeout_error)?)
+    }
+}
+
 pub(super) fn build_tls_client_config() -> Result<ClientConfig, NetworkClientError> {
     let native = rustls_native_certs::load_native_certs();
     let mut roots = RootCertStore::empty();

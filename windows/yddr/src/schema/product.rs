@@ -49,6 +49,7 @@ pub mod incident_kind {
     pub const SESSION_UNAVAILABLE: u32 = 5;
     pub const DROP_DECISION: u32 = 6;
     pub const CACHE_FAILURE: u32 = 7;
+    pub const BUDGET_EXCEEDED: u32 = 8;
 }
 
 pub mod incident_flag {

@@ -32,5 +32,9 @@ AK_STATUS AkDiskQueryStats(
     AK_DISK* disk,
     AK_DISK_STATS* out_stats);
 
+AK_STATUS AkDiskQueryWaitState(
+    AK_DISK* disk,
+    AK_DISK_WAIT_STATE* out_state);
+
 void AkDiskDestroyDetached(
     AK_DISK* disk);

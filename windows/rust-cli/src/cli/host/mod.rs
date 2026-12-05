@@ -38,8 +38,9 @@ pub struct CliHost {
 impl CliHost {
     pub fn open() -> AppResult<Self> {
         let context = BackendContext::new();
-        if !context.open() {
-            let log_lines = context.snapshot_log_lines();
+        let _appkernel_budget_probe =
+            crate::diagnostics::register_appkernel_budget_probe(context.diagnostic_handle());
+        if !context.open() {            let log_lines = context.snapshot_log_lines();
             for line in log_lines.iter().rev().take(24).rev() {
                 eprintln!("[backend-log] {line}");
             }

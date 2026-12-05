@@ -6,10 +6,12 @@
 
 2026-05 的历史 progress 保留当时用词，后续审计不按新规则回溯。
 
-最新归档：[2026-12-04](./2026-12-04.md)。
+最新归档：[2026-12-05](./2026-12-05.md)。
 
 ## 近期归档
 
+- [2026-12-05](./2026-12-05.md)：评审定夺落地（gateway 按序屏障、renegotiate 等待、
+  typed remove outcome、media 无期限等待、两步同步、YDDR 预算诊断、C5 共用 bootstrap）
 - [2026-12-04](./2026-12-04.md)：关闭、暂停与生命周期收口（写路径闸门、SCSI 全栅栏、
   `AkRemoveDisk`/`AkClose` 确定返回、BackendRust 单一拆除 owner、Discard 口径、
   pause 准入标记、cache 默认 100ms）

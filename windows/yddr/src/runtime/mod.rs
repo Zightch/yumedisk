@@ -1,3 +1,4 @@
+mod budget;
 mod error;
 mod hub;
 mod identity;
@@ -11,6 +12,10 @@ mod session;
 mod state;
 mod transition;
 
+pub use budget::BudgetProbeExpired;
+pub use budget::BudgetProbeRegistration;
+pub use budget::BudgetProbeState;
+pub use budget::register_budget_probe;
 pub use error::DiagnosticFailure;
 pub use error::InstallProcessManagerError;
 pub use error::SessionControlError;
@@ -65,6 +70,14 @@ pub(crate) use recorder::SessionRecorder;
 pub(crate) use recorder::create_recorder;
 pub(crate) use recorder::spawn_collector;
 pub(crate) use session::SessionGate;
+
+/// Called by the low-frequency process sampler. Probes are only run while a
+/// diagnostic session is active; when YDDR is off this is a single atomic load.
+pub(crate) fn check_budget_probes() {
+    if hub::diagnostic_hub().active_generation().is_some() {
+        budget::global().check();
+    }
+}
 
 #[cfg(test)]
 mod tests;

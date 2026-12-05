@@ -7,7 +7,6 @@ use std::time::Duration;
 pub const HELLO_VERSION: u8 = 2;
 const HEADER_SIZE: usize = 12;
 const MAX_BODY_BYTES: usize = 64 * 1024;
-pub(crate) const HELLO_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MESSAGE_TYPE_REQUEST: u8 = 1;
 const MESSAGE_TYPE_RESPONSE: u8 = 2;
@@ -47,10 +46,6 @@ impl fmt::Display for HelloError {
     }
 }
 
-pub fn perform_client_hello(stream: &mut TcpStream) -> Result<HelloResponse, HelloError> {
-    perform_client_hello_with_timeout(stream, HELLO_IO_TIMEOUT)
-}
-
 pub fn perform_client_hello_over_stream<S>(stream: &mut S) -> Result<HelloResponse, HelloError>
 where
     S: Read + Write,
@@ -58,7 +53,7 @@ where
     perform_client_hello_inner(stream)
 }
 
-fn perform_client_hello_with_timeout(
+pub(crate) fn perform_client_hello_with_timeout(
     stream: &mut TcpStream,
     timeout: Duration,
 ) -> Result<HelloResponse, HelloError> {
@@ -196,7 +191,6 @@ fn map_io_error(error: std::io::Error) -> HelloError {
 mod tests {
     use super::HELLO_VERSION;
     use super::HelloError;
-    use super::perform_client_hello;
     use super::perform_client_hello_with_timeout;
     use std::io::Read;
     use std::io::Write;
@@ -225,7 +219,8 @@ mod tests {
         });
 
         let mut stream = std::net::TcpStream::connect(address).expect("connect should succeed");
-        let response = perform_client_hello(&mut stream).expect("hello should succeed");
+        let response = perform_client_hello_with_timeout(&mut stream, Duration::from_secs(1))
+            .expect("hello should succeed");
         assert_eq!(response, super::HelloResponse);
 
         server.join().expect("server should join");

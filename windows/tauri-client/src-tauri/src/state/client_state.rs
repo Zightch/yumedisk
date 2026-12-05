@@ -66,8 +66,11 @@ pub struct ClientState {
 
 impl Default for ClientState {
     fn default() -> Self {
+        let backend = BackendContext::new();
+        let _appkernel_budget_probe =
+            crate::diagnostics::register_appkernel_budget_probe(backend.diagnostic_handle());
         Self {
-            backend: BackendContext::new(),
+            backend,
             disk_catalog: Mutex::new(DiskCatalogState::default()),
             network_client: Mutex::new(NetworkClientState::default()),
             browser_import_preview: Mutex::new(BrowserImportPreviewState::default()),

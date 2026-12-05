@@ -23,12 +23,13 @@ const (
 	// pausedSessionQueueCapacity bounds how many normal frames one paused
 	// session may hold. A paused session cannot drain until SessionResume is
 	// read, so the pause window deliberately allows more than the shared
-	// normalQueueCapacity; overflowing this cap fails the connection instead
-	// of blocking the connection's data workers on the queue condition.
+	// normalQueueCapacity. The data pipeline admits at most dataPipelineCapacity
+	// (64) frames per connection, so normal paths never reach this cap; if a
+	// paused session somehow does, the enqueue blocks on the writer condition
+	// instead of failing the connection.
 	pausedSessionQueueCapacity = 1024
 	urgentQueueCapacity        = 16
 	heartbeatQueueCapacity     = 4
-	urgentBurstLimit           = 8
 )
 
 type writePriority uint8
@@ -55,15 +56,14 @@ type PriorityWriter struct {
 	writeTimeout time.Duration
 	metrics      *writerMetrics
 
-	mu                sync.Mutex
-	ready             *sync.Cond
-	done              chan struct{}
-	heartbeat         []*writeRequest
-	urgent            []*writeRequest
-	normal            []*writeRequest
-	urgentSinceNormal int
-	pausedSessions    map[uint64]bool
-	closed            bool
+	mu             sync.Mutex
+	ready          *sync.Cond
+	done           chan struct{}
+	heartbeat      []*writeRequest
+	urgent         []*writeRequest
+	normal         []*writeRequest
+	pausedSessions map[uint64]bool
+	closed         bool
 }
 
 func NewPriorityWriter(conn net.Conn) *PriorityWriter {
@@ -239,7 +239,7 @@ func (w *PriorityWriter) enqueueRequest(ctx context.Context, request *writeReque
 			w.mu.Unlock()
 			return ErrConnectionClosed
 		}
-		queueLen, capacity, paused := w.queueState(priority, request.sessionID)
+		queueLen, capacity, _ := w.queueState(priority, request.sessionID)
 		if queueLen < capacity {
 			switch priority {
 			case priorityHeartbeat:
@@ -253,15 +253,10 @@ func (w *PriorityWriter) enqueueRequest(ctx context.Context, request *writeReque
 			w.mu.Unlock()
 			return nil
 		}
-		if paused {
-			// A paused session's frames cannot leave the queue before
-			// SessionResume is processed, so waiting for room here would park
-			// every data worker on this condition variable while the resume
-			// frame still needs a worker to be read. Fail fast instead: the
-			// caller turns ErrOutputQueueFull into a bounded connection close.
-			w.mu.Unlock()
-			return ErrOutputQueueFull
-		}
+		// A full paused-session queue blocks here instead of failing the
+		// connection. The read loop still consumes SessionResume on the
+		// lifecycle lane, and the queue cap is far above the 64-frame pipeline,
+		// so this wait is only a safety valve.
 		w.ready.Wait()
 	}
 }
@@ -398,7 +393,7 @@ func (w *PriorityWriter) queueState(priority writePriority, sessionID uint64) (c
 // reads are needed to deliver the resume. Unpaused frames are counted without
 // paused sessions' frames, so the pause window imposes no backpressure on the
 // rest of the connection. Once a paused session reaches its own cap, the
-// caller must fail instead of waiting (see enqueueRequest).
+// enqueue waits on the writer condition (see enqueueRequest).
 func (w *PriorityWriter) normalQueueStateLocked(sessionID uint64) (count, capacity int, paused bool) {
 	if w.pausedSessions[sessionID] {
 		for _, request := range w.normal {
@@ -465,18 +460,14 @@ func (w *PriorityWriter) nextRequest() *writeRequest {
 			return request
 		}
 		if len(w.urgent) > 0 {
-			if len(w.normal) == 0 || w.urgentSinceNormal < urgentBurstLimit {
-				request := w.urgent[0]
-				w.urgent = w.urgent[1:]
-				w.urgentSinceNormal++
-				w.ready.Broadcast()
-				return request
-			}
+			request := w.urgent[0]
+			w.urgent = w.urgent[1:]
+			w.ready.Broadcast()
+			return request
 		}
 		if index := w.unpausedNormalIndexLocked(); index >= 0 {
 			request := w.normal[index]
 			w.normal = append(w.normal[:index], w.normal[index+1:]...)
-			w.urgentSinceNormal = 0
 			w.ready.Broadcast()
 			return request
 		}

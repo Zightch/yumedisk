@@ -51,6 +51,7 @@ static void AkDiskDestroy(
         CloseHandle(disk->StopEvent);
         disk->StopEvent = NULL;
     }
+    AkDiskWaitLeave(disk);
     AkFree(disk);
 }
 
@@ -64,13 +65,18 @@ void AkDiskDestroyDetached(
    本地状态的置位、worker 停机、注销和销毁都在这里，AkDiskRemove 与
    AkSessionRemoveAllDisks 走同一条路径。函数没有失败返回：worker 停不下来
    时它不返回，调用方不需要（也不能）保留盘对象。 */
-void AkDiskTeardown(
+void AkDiskTeardownWithStage(
     AK_DISK* disk,
-    AK_STATUS remove_status)
+    AK_STATUS remove_status,
+    AK_DISK_WAIT_STAGE stage)
 {
     if (disk == NULL) {
         return;
     }
+
+    /* 只在置 Closed 到进入 worker 停机之间可见；StopWorkers 会把阶段细化成
+       Join/Drain/Rejoin，结束后恢复本阶段，销毁收尾时再清回 Idle。 */
+    AkDiskWaitEnter(disk, stage);
 
     AcquireSRWLockExclusive(&disk->Lock);
     disk->State.Lifecycle = AkStateClosed;
@@ -80,6 +86,13 @@ void AkDiskTeardown(
     ReleaseSRWLockExclusive(&disk->Lock);
 
     AkDiskDestroy(disk);
+}
+
+void AkDiskTeardown(
+    AK_DISK* disk,
+    AK_STATUS remove_status)
+{
+    AkDiskTeardownWithStage(disk, remove_status, AkDiskWaitStageTeardown);
 }
 
 static AK_STATUS AkDiskEmitLifecycleEvent(
@@ -261,16 +274,28 @@ AK_STATUS AkDiskRemove(AK_DISK* disk)
     UINT64 session_id;
     AK_STATUS status;
     AK_STATUS remove_status;
+    AK_SESSION* session;
 
     if (disk == NULL) {
         return AK_STATUS_INVALID_PARAMETER;
     }
+
+    /* 拆盘会释放 disk，拆卸锁必须通过提前保存的 session 指针释放。 */
+    session = disk->Session;
+    if (session == NULL) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    /* 与会话 sweep / AkSessionDestroy 共用拆卸锁：sweep 不能释放一个还在
+       重试 REMOVE_DISK 的盘，单盘拆除也不会与 REMOVE_ALL 交错。 */
+    AcquireSRWLockExclusive(&session->TeardownLock);
 
     AcquireSRWLockExclusive(&disk->Lock);
     if ((disk->State.Lifecycle == AkStateRemoving) ||
         (disk->State.Lifecycle == AkStateClosed)) {
         /* 拆除权已经在另一个调用者手里，本次不碰对象；状态由它推进。 */
         ReleaseSRWLockExclusive(&disk->Lock);
+        ReleaseSRWLockExclusive(&session->TeardownLock);
         return AK_STATUS_DEVICE_BUSY;
     }
     disk->State.Lifecycle = AkStateRemoving;
@@ -290,6 +315,7 @@ AK_STATUS AkDiskRemove(AK_DISK* disk)
         remove_status = status;
     } else {
         remove_status = AK_STATUS_SUCCESS;
+        AkDiskWaitEnter(disk, AkDiskWaitStageRemoveDiskRetry);
         for (;;) {
             status = AkProtocolRemoveDisk(
                 control_file,
@@ -317,6 +343,7 @@ AK_STATUS AkDiskRemove(AK_DISK* disk)
 
             Sleep(AK_DISK_REMOVE_RETRY_DELAY_MS);
         }
+        AkDiskWaitLeave(disk);
     }
 
     if (remove_status != AK_STATUS_SUCCESS) {
@@ -327,6 +354,7 @@ AK_STATUS AkDiskRemove(AK_DISK* disk)
     (void)AkDiskEmitLifecycleEvent(disk, AkResponseDiskRemoved, remove_status);
 
     AkDiskTeardown(disk, remove_status);
+    ReleaseSRWLockExclusive(&session->TeardownLock);
     return AK_STATUS_SUCCESS;
 }
 
@@ -424,5 +452,74 @@ AK_STATUS AkDiskQueryStats(
     AcquireSRWLockShared(&disk->Lock);
     *out_stats = disk->Stats;
     ReleaseSRWLockShared(&disk->Lock);
+    return AK_STATUS_SUCCESS;
+}
+
+/* 只读等待探针。共享锁用 TryAcquire：teardown 即使正持排他锁（只可能是在
+   很短的区间里），查询也立即返回 DEVICE_NOT_READY，不会排在挂死的拆除流程
+   后面。等待阶段字段本身都是 Interlocked 读写，锁只用来确认对象生命周期。
+   判定"仍可用"看 RegisteredInSession 而不是 Lifecycle：teardown 会先把
+   Lifecycle 置 Closed 再停 worker，若按 Closed 返回 NOT_FOUND，就正好看不到
+   卡在 join 的阶段；真正不可用是 AkDiskDestroy 注销之后。调用方约定只对仍
+   注册的句柄查询，本函数不负责在注销后保活对象。 */
+AK_STATUS AkDiskQueryWaitState(
+    AK_DISK* disk,
+    AK_DISK_WAIT_STATE* out_state)
+{
+    BOOLEAN registered;
+    UINT64 now;
+
+    if ((disk == NULL) || (out_state == NULL)) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    (void)memset(out_state, 0, sizeof(*out_state));
+
+    if (!TryAcquireSRWLockShared(&disk->Lock)) {
+        return AK_STATUS_DEVICE_NOT_READY;
+    }
+    registered = disk->RegisteredInSession;
+    ReleaseSRWLockShared(&disk->Lock);
+
+    if (!registered) {
+        return AK_STATUS_NOT_FOUND;
+    }
+
+    out_state->Stage = (AK_DISK_WAIT_STAGE)InterlockedCompareExchange(
+        &disk->WaitStage,
+        0,
+        0);
+    out_state->TargetId = (UINT32)InterlockedCompareExchange(
+        &disk->WaitTargetId,
+        0,
+        0);
+    out_state->Generation = (UINT32)InterlockedCompareExchange(
+        &disk->WaitGeneration,
+        0,
+        0);
+    out_state->StageStartTick = (UINT64)InterlockedCompareExchange64(
+        &disk->WaitStartTick,
+        0,
+        0);
+    out_state->HostCallbacksActive = (UINT32)InterlockedCompareExchange(
+        &disk->HostCallbacksActive,
+        0,
+        0);
+    out_state->WorkersTotal = (UINT32)InterlockedCompareExchange(
+        &disk->WaitWorkersTotal,
+        0,
+        0);
+    out_state->WorkersRemaining = (UINT32)InterlockedCompareExchange(
+        &disk->WaitWorkersRemaining,
+        0,
+        0);
+
+    now = GetTickCount64();
+    if ((out_state->Stage != AkDiskWaitStageIdle) &&
+        (out_state->StageStartTick != 0ull) &&
+        (now >= out_state->StageStartTick)) {
+        out_state->StageElapsedMs = now - out_state->StageStartTick;
+    }
+
     return AK_STATUS_SUCCESS;
 }

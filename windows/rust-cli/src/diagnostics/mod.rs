@@ -9,6 +9,7 @@ pub(crate) use yddr_product::record_network_disconnect;
 pub(crate) use yddr_product::record_network_io_failure;
 pub(crate) use yddr_product::record_remote_session_close;
 pub(crate) use yddr_product::record_terminal_drop_decision;
+pub(crate) use yddr_product::register_appkernel_budget_probe;
 pub(crate) use yddr_product::register_host_snapshot_providers;
 pub(crate) use yddr_product::register_network_media_snapshot_providers;
 

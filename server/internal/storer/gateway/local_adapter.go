@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"yumedisk/server/internal/gateway/routeapi"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
@@ -99,7 +100,7 @@ func (b *LocalAdapter) RoundTripContext(ctx context.Context, routeConnectionID u
 	if !ok {
 		return proto.StatusSessionUnavailable, nil, nil
 	}
-	return dataPlane.RoundTripContext(
+	status, responseBody, err := dataPlane.RoundTripContext(
 		ctx,
 		sessionID,
 		opCode,
@@ -107,6 +108,11 @@ func (b *LocalAdapter) RoundTripContext(ctx context.Context, routeConnectionID u
 		gbps,
 		session.AdmittedBeforePause(ctx),
 	)
+	// The embedded route has no separate writer queue, so the local round trip
+	// is the closest equivalent of "enqueued on the next hop". Report it for
+	// the gateway pause barrier; no-op for requests without an observer.
+	routeapi.NotifyRequestEnqueued(ctx)
+	return status, responseBody, err
 }
 
 func (b *LocalAdapter) SendNotice(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) error {

@@ -47,6 +47,10 @@ struct AK_SESSION {
     AK_RESPONSE_QUEUE ResponseQueue;
     AK_SESSION_NOTICE_QUEUE SessionNoticeQueue;
     SRWLOCK Lock;
+    /* 串行化“拆除这块会话下的盘”的所有入口：单盘 AkDiskRemove、会话级
+       RemoveAllDisks、AkSessionDestroy。没有它，会话 sweep 可能释放另一个
+       线程正在重试 REMOVE_DISK 的 AK_DISK。 */
+    SRWLOCK TeardownLock;
     HANDLE ControlFile;
     HANDLE StopEvent;
     HANDLE HeartbeatThread;
@@ -111,6 +115,20 @@ struct AK_DISK {
        之后释放 disk_ctx，而迟到的 I/O 完成不会再解引用它。 */
     volatile LONG HostCallbacksActive;
     volatile LONG HostCallbacksBlocked;
+    /* 只读等待探针。写入只发生在进入等待、阶段切换和 worker 退出时，
+       不在重试循环里逐次记录；AkQueryDiskWaitState 只做非阻塞快照。
+       嵌套等待（RemoveRetry -> Teardown -> StopWorkers join）用固定深度
+       栈保存外层阶段及其起始 tick，离开内层后恢复外层而不是清成 Idle。 */
+#define AK_DISK_WAIT_STACK_DEPTH 8u
+    volatile LONG WaitStage;
+    volatile LONG WaitDepth;
+    volatile LONG WaitStageStack[AK_DISK_WAIT_STACK_DEPTH];
+    volatile LONG64 WaitTickStack[AK_DISK_WAIT_STACK_DEPTH];
+    volatile LONG WaitGeneration;
+    volatile LONG WaitTargetId;
+    volatile LONG WaitWorkersRemaining;
+    volatile LONG WaitWorkersTotal;
+    volatile LONG64 WaitStartTick;
     BOOLEAN RegisteredInSession;
     struct AK_DISK* SessionNext;
 };
@@ -135,10 +153,30 @@ VOID AkDiskStopWorkers(
 
 /* 拆盘共用路径：置 AkStateClosed、停 worker、从会话注销、销毁。AkDiskRemove
    与 AkSessionRemoveAllDisks 都用它，避免两条 teardown 分叉。停机没有失败
-   返回：worker 停不下来时本函数不返回，不会把仍被引用的对象交回宿主。 */
+   返回：worker 停不下来时本函数不返回，不会把仍被引用的对象交回宿主。
+   WithStage 版本让会话级清扫在探针里显示为 SessionSweep，而不是单盘 Teardown。 */
 VOID AkDiskTeardown(
     AK_DISK* disk,
     AK_STATUS remove_status);
+
+VOID AkDiskTeardownWithStage(
+    AK_DISK* disk,
+    AK_STATUS remove_status,
+    AK_DISK_WAIT_STAGE stage);
+
+/* 等待阶段探针入口。Enter 压入当前阶段并记录目标/起始 tick；Leave 弹出并
+   恢复外层阶段（最外层恢复为 Idle）。Transition 在同一层内换阶段（例如
+   Join -> HostCallbackDrain -> Rejoin），不改变外层。都不参与控制流。 */
+void AkDiskWaitEnter(
+    AK_DISK* disk,
+    AK_DISK_WAIT_STAGE stage);
+
+void AkDiskWaitTransition(
+    AK_DISK* disk,
+    AK_DISK_WAIT_STAGE stage);
+
+void AkDiskWaitLeave(
+    AK_DISK* disk);
 
 /* 宿主回调闸门。Enter 返回 FALSE 表示停机闸门已关闭，调用方必须跳过宿主
    回调（按失败/不支持处理）。登记成功必须配对调用 Leave。 */

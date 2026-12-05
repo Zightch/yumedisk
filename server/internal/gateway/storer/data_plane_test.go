@@ -192,10 +192,11 @@ func TestDataPlaneSendsControlFramesOnUrgentQueue(t *testing.T) {
 	}()
 
 	// Every opcode the writer classifies as urgent control must leave the
-	// gateway on the urgent lane, not the normal business queue.
+	// gateway on the urgent lane, not the normal business queue. SessionPause is
+	// deliberately excluded: it travels on the normal FIFO lane so it is written
+	// after every earlier data frame.
 	controlOps := []uint8{
 		proto.OpSessionDescribe,
-		proto.OpSessionPause,
 		proto.OpSessionResume,
 		proto.OpCompactRenegotiate,
 	}
@@ -210,6 +211,14 @@ func TestDataPlaneSendsControlFramesOnUrgentQueue(t *testing.T) {
 	}
 
 	before := conn.writer.Snapshot().UrgentWritesStarted
+	if _, _, err := registry.DataPlane().RoundTrip(11, 42, proto.OpSessionPause, nil); err != nil {
+		t.Fatalf("pause round trip: %v", err)
+	}
+	if after := conn.writer.Snapshot().UrgentWritesStarted; after != before {
+		t.Fatalf("pause used the urgent queue: urgent writes %d -> %d", before, after)
+	}
+
+	before = conn.writer.Snapshot().UrgentWritesStarted
 	if _, _, err := registry.DataPlane().RoundTrip(11, 42, proto.OpWriteAt, []byte{1, 2, 3, 4}); err != nil {
 		t.Fatalf("business round trip: %v", err)
 	}
@@ -221,6 +230,62 @@ func TestDataPlaneSendsControlFramesOnUrgentQueue(t *testing.T) {
 	case err := <-respondErr:
 		t.Fatal(err)
 	default:
+	}
+}
+
+func TestDataPlaneSendsPauseAfterEarlierNormalFrames(t *testing.T) {
+	t.Parallel()
+
+	registry := NewRegistry()
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	conn := registry.AttachConnectionWithWriteTimeout(12, serverConn, 0)
+
+	first := buildPayload(proto.OpWriteAt, 0, 42, []byte{1})
+	second := buildPayload(proto.OpWriteAt, 0, 42, []byte{2})
+	if err := conn.writer.WritePayload(first); err != nil {
+		t.Fatalf("enqueue first normal frame: %v", err)
+	}
+	if err := conn.writer.WritePayload(second); err != nil {
+		t.Fatalf("enqueue second normal frame: %v", err)
+	}
+
+	pauseDone := make(chan error, 1)
+	go func() {
+		_, _, err := registry.DataPlane().RoundTrip(12, 42, proto.OpSessionPause, nil)
+		pauseDone <- err
+	}()
+
+	buffer := make([]byte, frame.MaxPayloadSize)
+	for index, want := range [][]byte{first, second} {
+		payload, err := frame.ReadFrameInto(clientConn, buffer)
+		if err != nil {
+			t.Fatalf("read normal frame %d: %v", index, err)
+		}
+		if !bytes.Equal(payload, want) {
+			t.Fatalf("normal frame %d reordered: got=%v want=%v", index, payload, want)
+		}
+	}
+	pausePayload, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("read pause frame: %v", err)
+	}
+	pauseHeader, err := proto.ParseHeader(pausePayload)
+	if err != nil {
+		t.Fatalf("parse pause frame: %v", err)
+	}
+	if pauseHeader.OpCode != proto.OpSessionPause {
+		t.Fatalf("pause overtook earlier normal frames: op=%d", pauseHeader.OpCode)
+	}
+	conn.handleResponse(pauseHeader, proto.BuildSuccessResponse(pauseHeader, nil))
+	select {
+	case err := <-pauseDone:
+		if err != nil {
+			t.Fatalf("pause round trip: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pause round trip did not complete")
 	}
 }
 
