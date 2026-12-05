@@ -89,11 +89,20 @@ DiskCompleteWriteBatch(
 )
 {
     PYUMEDISK_WRITE_BATCH_RESULT result;
+    NTSTATUS resultStatus;
 
+    /* 结果头写在应用的输出缓冲里：直连端点上它是提交进程的用户地址，
+       失效时按缓冲错误完成，不让缺页进蓝屏。批已经离开所有队列，这里
+       只需要给出确定状态。 */
+    resultStatus = Status;
     result = (PYUMEDISK_WRITE_BATCH_RESULT)(ULONG_PTR)Batch->ResultVa;
-    result->FilledCount = FilledCount;
-    result->PendingWriteCount = PendingWriteCount;
-    DiskCompleteSlot(DeviceExtension, &Batch->Owner, Status);
+    __try {
+        result->FilledCount = FilledCount;
+        result->PendingWriteCount = PendingWriteCount;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        resultStatus = STATUS_INVALID_USER_BUFFER;
+    }
+    DiskCompleteSlot(DeviceExtension, &Batch->Owner, resultStatus);
     DiskFree(Batch);
 }
 
@@ -140,7 +149,7 @@ DiskPostWriteBatch(
 
     KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
     /* 入口检查通过后 target 可能刚被移除：在入队锁内复查。 */
-    if (disk->Removing || !disk->Present || !disk->Configured) {
+    if (DiskIsRemoving(disk) || !DiskIsPresent(disk) || !disk->Configured) {
         KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
         DiskFree(batch);
         return STATUS_DEVICE_NOT_CONNECTED;

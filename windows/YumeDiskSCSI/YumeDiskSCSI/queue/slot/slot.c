@@ -78,7 +78,9 @@ DiskComputeWritePayloadBytes(
     return payloadBytes;
 }
 
-VOID
+/* 事件记录写进应用读批的输出缓冲。直连端点上那是提交进程的用户地址，
+   失效时由 __try 转成 FALSE 上报，不让缺页把内核打蓝屏。 */
+BOOLEAN
 DiskWriteReadSlotEvent(
     _Out_ PYUMEDISK_READ_SLOT_EVENT EventRecord,
     _In_ UINT32 TargetId,
@@ -88,12 +90,18 @@ DiskWriteReadSlotEvent(
     _In_ ULONG DataLength
 )
 {
-    EventRecord->EventId = EventId;
-    EventRecord->TargetId = TargetId;
-    EventRecord->Reserved0 = 0;
-    EventRecord->Lba = Lba;
-    EventRecord->BlockCount = BlockCount;
-    EventRecord->DataLength = DataLength;
+    __try {
+        EventRecord->EventId = EventId;
+        EventRecord->TargetId = TargetId;
+        EventRecord->Reserved0 = 0;
+        EventRecord->Lba = Lba;
+        EventRecord->BlockCount = BlockCount;
+        EventRecord->DataLength = DataLength;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return FALSE;
+    }
+
+    return TRUE;
 }
 
 NTSTATUS
@@ -126,20 +134,31 @@ DiskWriteWriteSlotPayload(
     }
 
     header = (PYUMEDISK_WRITE_SLOT_HEADER)(ULONG_PTR)Slot->KernelVa;
-    header->EventId = EventId;
-    header->Seq = Seq;
-    header->TotalSeq = TotalSeq;
-    header->TargetId = Slot->TargetId;
-    header->Reserved0 = 0;
-    header->Lba = BaseLba + (byteOffset / SectorSize);
-    header->ByteOffsetInWrite = byteOffset;
-    header->DataLength = fragmentBytes;
-    header->Flags = 0;
-    header->Reserved1 = 0;
-    RtlCopyMemory(
-        header->Data,
-        (const PUCHAR)SourceBuffer + byteOffset,
-        fragmentBytes);
+    /* 槽缓冲在直连端点上就是提交进程的用户地址，任何一次写入都可能因为
+       映射失效而抛异常。顺序固定为「先清槽头 → 再拷数据 → 最后写字段」：
+       中途失效时槽头仍是 0，应用按 EventId == 0 跳过这一格，不会看到
+       “头有效、数据残缺”的槽。异常在这里转成状态，调用方按确定错误完成
+       那条写出请求（见 fill.c）。 */
+    __try {
+        RtlZeroMemory(header, (SIZE_T)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE);
+        RtlCopyMemory(
+            header->Data,
+            (const PUCHAR)SourceBuffer + byteOffset,
+            fragmentBytes);
+        header->EventId = EventId;
+        header->Seq = Seq;
+        header->TotalSeq = TotalSeq;
+        header->TargetId = Slot->TargetId;
+        header->Reserved0 = 0;
+        header->Lba = BaseLba + (byteOffset / SectorSize);
+        header->ByteOffsetInWrite = byteOffset;
+        header->DataLength = fragmentBytes;
+        header->Flags = 0;
+        header->Reserved1 = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_USER_BUFFER;
+    }
+
     return STATUS_SUCCESS;
 }
 

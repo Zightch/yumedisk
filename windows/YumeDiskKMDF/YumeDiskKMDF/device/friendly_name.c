@@ -299,7 +299,10 @@ ControlFriendlyNameUnregister(
     WdfSpinLockRelease(Context->FriendlyNameLock);
 
     if (notification != NULL) {
-        IoUnregisterPlugPlayNotification(notification);
+        /* WDK: IoUnregisterPlugPlayNotification 不同步，回调可能在它返回之后
+           仍在运行，那样 device context 被删除后回调就会踩到已释放内存。
+           Ex 版本保证返回后不再有回调，清理依赖的正是这条保证。 */
+        (VOID)IoUnregisterPlugPlayNotificationEx(notification);
     }
 }
 

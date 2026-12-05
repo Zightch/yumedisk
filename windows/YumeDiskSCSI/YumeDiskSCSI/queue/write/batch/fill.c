@@ -78,23 +78,23 @@ DiskDrainWriteSlots(
             BOOLEAN completeRequest;
             ULONG filledAfter;
             NTSTATUS completeStatus;
+            NTSTATUS payloadStatus;
 
-            if (!NT_SUCCESS(DiskWriteWriteSlotPayload(
-                    request->Srb->DataBuffer,
-                    request->EventId,
-                    request->BaseLba,
-                    request->TotalBytes,
-                    request->PayloadBytes,
-                    request->TotalSeq,
-                    seq,
-                    disk->SectorSize,
-                    &batchSlot))) {
-                /* 槽容量由选择函数保证，写失败等于协议被破坏：把该槽的头部
-                   清零，应用按头校验会跳过它，批里其余槽照常交付。 */
-                RtlZeroMemory(
-                    (PVOID)(ULONG_PTR)batchSlot.KernelVa,
-                    (SIZE_T)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE);
-            }
+            /* 写槽失败（包括提交者缓冲在写的时候失效）由驱动自己收口：
+               payload 写函数已经先把槽头清零，应用会跳过这个空槽；但请求
+               本身不能留在这里——它的 NextIssueSeq 已经前进，AckedCount 永远
+               到不了 TotalSeq，等一个永远凑不齐的 ack 会让同盘的 flush 每次
+               拖满预算。下面在队列锁内把它按确定错误摘出并完成。 */
+            payloadStatus = DiskWriteWriteSlotPayload(
+                request->Srb->DataBuffer,
+                request->EventId,
+                request->BaseLba,
+                request->TotalBytes,
+                request->PayloadBytes,
+                request->TotalSeq,
+                seq,
+                disk->SectorSize,
+                &batchSlot);
 
             complete = FALSE;
             completeRequest = FALSE;
@@ -104,6 +104,17 @@ DiskDrainWriteSlots(
             KeAcquireSpinLock(&queue->WriteQueueLock, &oldIrql);
             batch->InFlight--;
             request->DrainFragments--;
+            if (!NT_SUCCESS(payloadStatus) && request->Queued) {
+                /* 驱动自己的投递失败，当场给结果：写 FinalStatus、摘出
+                   PendingWrites、清 Queued。之后的完成规则不变——还有拷贝
+                   或排水片段持有时由最后一个持有者按这个状态完成 SRB。 */
+                request->FinalStatus = payloadStatus;
+                RemoveEntryList(&request->Link);
+                InterlockedExchange(&request->Queued, FALSE);
+                queue->PendingWriteCount--;
+                DiskResetWriteSlotShapeLocked(queue);
+                DiskSignalFlushProgress(extension);
+            }
             /* 满批、被冲刷、被取消，三者任一成立且没有在写的槽，就在这里收摊。
                NextSlot 只增不减，所以此刻的 NextSlot 就是批里连续有效的槽数。 */
             if ((batch->InFlight == 0) &&

@@ -226,9 +226,12 @@ DiskDrainMediaQueue(
             break;
         }
         entry = RemoveHeadList(&Disk->Media.Queue);
+        request = CONTAINING_RECORD(entry, YUME_MEDIA_REQUEST, Link);
+        if (request->Write) {
+            DiskSignalFlushProgress(Extension);
+        }
         KeReleaseSpinLock(&Disk->Media.QueueLock, oldIrql);
 
-        request = CONTAINING_RECORD(entry, YUME_MEDIA_REQUEST, Link);
         DiskMediaCompleteRequest(Extension, request, Status, 0u);
     }
 }
@@ -297,9 +300,9 @@ DiskMediaWorkerThread(
             status = STATUS_DEVICE_NOT_CONNECTED;
             completed = 0u;
             if (DiskInstanceIsCurrent(disk, request->Instance) &&
-                disk->Present &&
+                DiskIsPresent(disk) &&
                 disk->Configured &&
-                !disk->Removing) {
+                !DiskIsRemoving(disk)) {
                 if (InterlockedCompareExchange(&request->Aborted, 0, 0) != 0) {
                     /* reset 已经标停：连调页都不做，直接取消。 */
                     status = STATUS_CANCELLED;
@@ -350,6 +353,10 @@ DiskMediaWorkerThread(
 
             KeAcquireSpinLock(&worker->QueueLock, &oldIrql);
             RemoveEntryList(&request->Link);
+            /* 写请求离开媒体队列：等排空水位的一方据此醒来复查。 */
+            if (request->Write) {
+                DiskSignalFlushProgress(extension);
+            }
             KeReleaseSpinLock(&worker->QueueLock, oldIrql);
 
             DiskMediaCompleteRequest(extension, request, status, completed);
@@ -445,8 +452,8 @@ DiskMediaTryServe(
         KeAcquireSpinLock(&disk->Queue.WriteQueueLock, &oldIrql);
         if (DiskIsEjectPending(disk) ||
             disk->DirectWritePause != 0 ||
-            disk->Removing ||
-            !disk->Present ||
+            DiskIsRemoving(disk) ||
+            !DiskIsPresent(disk) ||
             !disk->Configured) {
             KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
             DiskFree(request);
@@ -561,6 +568,14 @@ DiskStartMediaWorker(
     if (InterlockedCompareExchange(&disk->Media.Shutdown, 0, 0) != 0) {
         return;
     }
+
+    /* 先清事件再抢占 CREATING：这次创建不能继承上一次创建留下的置位状态，
+       否则停止路径的“清事件 → 重读状态 → 等待”会立刻返回、再读 CREATING、
+       再立刻返回，在 work item 真正跑起来之前空转。work item 先写 State
+       再 SetEvent，所以停止路径清除之后看到的 CREATING 一定还会等到一次
+       新的置位；抢不到 CREATING 的调用者清掉的信号也不会被任何等待者依赖
+       （它们醒来会重读状态）。 */
+    KeClearEvent(&disk->Media.StartEvent);
     if (InterlockedCompareExchange(
             &disk->Media.State,
             YUME_MEDIA_WORKER_CREATING,
@@ -570,7 +585,6 @@ DiskStartMediaWorker(
 
     /* 调用者可能跑在 HwStartIo 的 DISPATCH_LEVEL，建线程交给 work item。
        这一笔直写会先回落到批量路径，worker 就绪后的下一笔再走直写。 */
-    KeClearEvent(&disk->Media.StartEvent);
     ExQueueWorkItem(&disk->Media.StartWork, CriticalWorkQueue);
 }
 
@@ -635,9 +649,17 @@ DiskShutdownMediaWorker(
         InterlockedExchange(&worker->Shutdown, 1);
 
         /* 先等还没跑完的建线程 work item 收尾，否则它可能在下面停完线程
-           之后才把新线程建出来。 */
+           之后才把新线程建出来。
+           握手按「清事件 → 重读状态 → 再等」的顺序：work item 总是先写
+           State 再 SetEvent，所以清完之后读到的 CREATING 一定对应一次还没
+           发生的置位；上一次创建遗留的置位不会让这里空转。 */
         state = InterlockedCompareExchange(&worker->State, 0, 0);
         while (state == YUME_MEDIA_WORKER_CREATING) {
+            KeClearEvent(&worker->StartEvent);
+            state = InterlockedCompareExchange(&worker->State, 0, 0);
+            if (state != YUME_MEDIA_WORKER_CREATING) {
+                break;
+            }
             KeWaitForSingleObject(
                 &worker->StartEvent,
                 Executive,
@@ -653,6 +675,11 @@ DiskShutdownMediaWorker(
         InterlockedExchange(&worker->Stop, 1);
         KeSetEvent(&worker->Event, IO_NO_INCREMENT, FALSE);
 
+        /* 边界（C1/C3，接受）：被 join 的线程可能在 DiskPrepareMediaStaging
+           的 MmProbeAndLockPages 里等可分页视图的页，而那页来自宿主介质。
+           内层等介质是合法的 D 类边界，卸载路径接受“可能被介质拖住”，
+           不为它加超时；StorageRelease 的 rundown 排空也顺着这条链等，
+           同样不另加出口。 */
         KeWaitForSingleObject(
             worker->ThreadObject,
             Executive,
@@ -708,6 +735,9 @@ DiskCancelQueuedMediaRequests(
         if (Instance == 0ull || request->Instance == Instance) {
             if (!request->Started) {
                 RemoveEntryList(entry);
+                if (request->Write) {
+                    DiskSignalFlushProgress(extension);
+                }
                 InsertTailList(&local, entry);
             } else {
                 InterlockedExchange(&request->Aborted, 1);

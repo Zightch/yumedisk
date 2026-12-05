@@ -107,6 +107,9 @@
     <ClCompile Include="core\memory.c">
       <Filter>Source Files\Core</Filter>
     </ClCompile>
+    <ClCompile Include="core\job.c">
+      <Filter>Source Files\Core</Filter>
+    </ClCompile>
     <ClCompile Include="core\protocol.c">
       <Filter>Source Files\Core</Filter>
     </ClCompile>
@@ -185,6 +188,9 @@
       <Filter>Header Files\Core</Filter>
     </ClInclude>
     <ClInclude Include="core\memory.h">
+      <Filter>Header Files\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\job.h">
       <Filter>Header Files\Core</Filter>
     </ClInclude>
     <ClInclude Include="core\protocol.h">

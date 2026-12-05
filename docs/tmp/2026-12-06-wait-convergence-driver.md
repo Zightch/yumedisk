@@ -122,7 +122,8 @@ SCSI flush worker DiskWaitStopAck 等 AdoptAckEvent
 
 - 当前打破方式：`YUME_STOP_ACK_TIMEOUT_MS = 3000`；超时按弹出失败完成 SRB，不清除 app 侧状态以外的任何 owner。
 - 位置：`windows/YumeDiskSCSI/YumeDiskSCSI/queue/lifecycle/flush/stop.c` 的 `DiskWaitStopAck`；`windows/AppKernel/src/disk/event/event.c` 的 `AkDiskEventWorkerThreadProc`。
-- 结论：不是收束环，是**超时打破**的环。属于 C；若把超时删掉就会变成硬环。
+- 结论：不是收束环，是**超时打破**的环。
+- 2026-12-06 归类修正：SCSI 无法强制宿主开口（应用可能已退出或卡住），按"等待方能不能强制"的判据，发起方必须给自己一个确定结果，归 D，不再作为欠账追究。判据见[开发原则 · 极简核心](../../development/development-principles.md)。
 
 ### X-6 SCSI 媒体 worker 缺页 ↔ rundown / 线程 join（仍然存在）
 

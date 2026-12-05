@@ -5,7 +5,6 @@
 #include "..\..\core\memory.h"
 #include "..\runtime.h"
 #include "..\slot\slot.h"
-#include "..\..\session\close\fault.h"
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSYSAPI
@@ -35,8 +34,11 @@ static const GUID ControlStoragePortGuid = {
     0x2accfe60, 0xc130, 0x11d2, { 0xb0, 0x82, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
 };
 
-/* 非关闭路径的单次等待上限，与 SRB 自己的超时一致。 */
-#define CTRL_MINIPORT_SEND_TIMEOUT_MS ((ULONG)YUMEDISK_MINIPORT_TIMEOUT_SEC * 1000u)
+/* 控制命令没有等待上限，所有构建一致。这条路只走控制命令（探询、建/删/
+   清扫/通知、端点挂接与摘除），miniport 在 HwStartIo 里同步完成它们，不挂起
+   SRB；读写走直连控制端点，根本不经过这里。给它配一个"万一不回话"的上限，
+   等于把内部的一个猜测固化成行为：真正不回话是 miniport 的缺陷，该由平台层
+   的 reset 处理，不该由每条业务命令自己等一个数字。 */
 
 static
 NTSTATUS
@@ -48,7 +50,6 @@ ControlSendPreparedMiniportBuffer(
     _In_ ULONG BufferCapacity,
     _Inout_updates_bytes_(IoctlBufferSize) PUCHAR IoctlBuffer,
     _In_ ULONG IoctlBufferSize,
-    _In_ ULONG TimeoutMs,
     _Out_ PIO_STATUS_BLOCK IoStatus,
     _Out_ ULONG* BytesReturned
 )
@@ -77,6 +78,8 @@ ControlSendPreparedMiniportBuffer(
     RtlZeroMemory(IoStatus, sizeof(*IoStatus));
     srbIoControl = (PSRB_IO_CONTROL)IoctlBuffer;
     srbIoControl->HeaderLength = sizeof(SRB_IO_CONTROL);
+    /* 生命周期命令的 SRB 会挂起（作业槽），这个超时因此真的生效；它是
+       平台侧兜底，不是驱动的活性判断。 */
     srbIoControl->Timeout = YUMEDISK_MINIPORT_TIMEOUT_SEC;
     srbIoControl->ControlCode = YUMEDISK_MINIPORT_CONTROL_CODE;
     srbIoControl->Length = BufferCapacity;
@@ -95,20 +98,7 @@ ControlSendPreparedMiniportBuffer(
         IoctlBuffer,
         IoctlBufferSize);
     if (status == STATUS_PENDING) {
-        LARGE_INTEGER timeout;
-        PLARGE_INTEGER timeoutPtr;
-
-        if (TimeoutMs == CTRL_WAIT_INFINITE_MS) {
-            timeoutPtr = NULL;
-        } else {
-            if (TimeoutMs == 0) {
-                timeout.QuadPart = 0;
-            } else {
-                timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000ll);
-            }
-            timeoutPtr = &timeout;
-        }
-        status = ZwWaitForSingleObject(EventHandle, FALSE, timeoutPtr);
+        status = ZwWaitForSingleObject(EventHandle, FALSE, NULL);
         if (NT_SUCCESS(status)) {
             status = IoStatus->Status;
         }
@@ -146,7 +136,6 @@ ControlSendMiniportBuffer(
     _Inout_updates_bytes_(BufferCapacity) PUCHAR Buffer,
     _In_ ULONG InputLength,
     _In_ ULONG BufferCapacity,
-    _In_ ULONG TimeoutMs,
     _Out_ ULONG* BytesReturned
 )
 {
@@ -174,8 +163,8 @@ ControlSendMiniportBuffer(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* 用池内存而不是栈：这条 IRP 可能挂起，超时返回后 I/O manager 仍会在完成时
-       写入 IO_STATUS_BLOCK。 */
+    /* 用池内存而不是栈：这条 IRP 可能挂起，I/O manager 在它完成时才写
+       IO_STATUS_BLOCK，期间调用线程在等事件。 */
     statusBlock = (PIO_STATUS_BLOCK)ControlAlloc(sizeof(*statusBlock));
     if (statusBlock == NULL) {
         ControlFree(ioctlBuffer);
@@ -208,16 +197,10 @@ ControlSendMiniportBuffer(
         BufferCapacity,
         ioctlBuffer,
         ioctlBufferSize,
-        TimeoutMs,
         statusBlock,
         BytesReturned);
 
     ZwClose(eventHandle);
-    if (status == STATUS_TIMEOUT) {
-        /* IRP 可能还在写 ioctlBuffer 和 statusBlock：两者都不释放。事件对象由
-           IRP 持有引用，关闭句柄不会提前回收。 */
-        return STATUS_TIMEOUT;
-    }
     ControlFree(statusBlock);
     ControlFree(ioctlBuffer);
     return status;
@@ -245,7 +228,6 @@ ControlProbeMiniportHandle(
         buffer,
         YUMEDISK_MESSAGE_BASE_SIZE,
         sizeof(buffer),
-        CTRL_MINIPORT_SEND_TIMEOUT_MS,
         &bytesReturned);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -374,56 +356,6 @@ ControlOpenMiniportHandle(
 }
 
 NTSTATUS
-ControlSubmitSyncMessage(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _Inout_updates_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
-    _In_ ULONG MessageSize,
-    _Out_ ULONG* BytesReturned
-)
-{
-    PYUMEDISK_CONTROL_SUBMIT_ROUTINE submit;
-    UINT64 token;
-    NTSTATUS status;
-
-    *BytesReturned = 0;
-    if (Context == NULL || Context->MiniportHandle == NULL || Message == NULL ||
-        MessageSize < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    submit = (PYUMEDISK_CONTROL_SUBMIT_ROUTINE)(ULONG_PTR)Context->ControlSubmitRoutine;
-    token = ControlTransportRuntimeNextToken(Context);
-    if (submit == NULL || token == 0ull) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    /* The message pointer doubles as the completion context: this command has
-       no deferred completion by contract, so it is only used to satisfy the
-       endpoint's non-zero check and to keep the miniport's owner bookkeeping
-       uniform with the slot messages. */
-    status = submit(
-        Context->ControlMiniportContext,
-        (UINT64)(ULONG_PTR)Message,
-        Message,
-        MessageSize,
-        token);
-    if (status == STATUS_PENDING) {
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-    }
-
-    if (NT_SUCCESS(status)) {
-        if (Message->Header.Size < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
-            Message->Header.Size > MessageSize) {
-            return STATUS_DEVICE_PROTOCOL_ERROR;
-        }
-
-        *BytesReturned = Message->Header.Size;
-    }
-
-    return status;
-}
-
-NTSTATUS
 ControlProxyCommand(
     _In_ PCTRL_FILE_CONTEXT Context,
     _Inout_updates_bytes_(BufferCapacity) PUCHAR Buffer,
@@ -459,17 +391,10 @@ ControlProxyCommand(
         BufferCapacity,
         commandBuffer->IoctlBuffer,
         commandBuffer->IoctlBufferSize,
-        CTRL_MINIPORT_SEND_TIMEOUT_MS,
         &commandBuffer->IoStatus,
         BytesReturned);
 
-    if (status == STATUS_TIMEOUT) {
-        /* 挂起的 IRP 仍可能写入池里的 IoctlBuffer 和 IoStatus，不能把对象
-           还给池；Abandon 会连同对象一起保留。 */
-        ControlTransportRuntimeAbandonSyncCommandBuffer(commandBuffer);
-    } else {
-        ControlTransportRuntimeReleaseSyncCommandBuffer(commandBuffer);
-    }
+    ControlTransportRuntimeReleaseSyncCommandBuffer(commandBuffer);
     return status;
 }
 /* Take the miniport's direct control endpoint for this session. The miniport
@@ -517,7 +442,6 @@ ControlAttachMiniportEndpoint(
         buffer,
         sizeof(buffer),
         sizeof(buffer),
-        CTRL_MINIPORT_SEND_TIMEOUT_MS,
         &bytesReturned);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -536,12 +460,13 @@ ControlAttachMiniportEndpoint(
     return STATUS_SUCCESS;
 }
 
-/* 把控制端点还给 miniport。TimeoutMs 是 detach 可用的剩余关闭预算；超时
-   返回 STATUS_TIMEOUT，调用方必须放弃句柄，不能在挂起 IRP 上关闭它。 */
+/* 把控制端点还给 miniport。命令没有等待上限，返回 detach 的确定结果：非
+   STATUS_SUCCESS 表示 miniport 可能仍持有会话端点，调用方不得把它当成
+   detach 成功。端点字段无论如何都会清掉，因为句柄马上关闭，不能留下指向
+   已关闭句柄的指针。 */
 NTSTATUS
 ControlDetachMiniportEndpoint(
-    _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ ULONG TimeoutMs
+    _Inout_ PCTRL_FILE_CONTEXT Context
 )
 {
     UCHAR buffer[YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_CONTROL_ENDPOINT)];
@@ -578,7 +503,6 @@ ControlDetachMiniportEndpoint(
             buffer,
             sizeof(buffer),
             sizeof(buffer),
-            TimeoutMs,
             &bytesReturned);
     }
 
@@ -587,10 +511,11 @@ ControlDetachMiniportEndpoint(
     return status;
 }
 
-VOID
+/* 先 detach 再关闭 miniport 句柄。返回 detach 的状态：失败表示 miniport
+   可能仍持有会话端点，调用方必须把它当作确定结果，不能当成成功。 */
+NTSTATUS
 ControlCloseMiniportHandle(
-    _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ ULONG TimeoutMs
+    _Inout_ PCTRL_FILE_CONTEXT Context
 )
 {
     HANDLE handle;
@@ -598,21 +523,10 @@ ControlCloseMiniportHandle(
     NTSTATUS detachStatus;
 
     if (Context == NULL) {
-        return;
+        return STATUS_INVALID_PARAMETER;
     }
 
-    detachStatus = ControlDetachMiniportEndpoint(Context, TimeoutMs);
-    if (detachStatus == STATUS_TIMEOUT) {
-        /* Debug: detach did not return inside the detection window. Release:
-           TimeoutMs is infinite and this branch is unreachable unless the
-           miniport stopped answering, which is the documented hard hang. */
-        ControlCloseFaultRecord(
-            Context,
-            CtrlCloseFaultTimeout,
-            CtrlCloseStageDetachHandle,
-            detachStatus,
-            0);
-    }
+    detachStatus = ControlDetachMiniportEndpoint(Context);
 
     handle = Context->MiniportHandle;
     fileObject = Context->MiniportFileObject;
@@ -626,6 +540,8 @@ ControlCloseMiniportHandle(
     if (fileObject != NULL) {
         ObDereferenceObject(fileObject);
     }
+
+    return detachStatus;
 }
 
 typedef struct _CTRL_CLOSE_MESSAGE {
@@ -634,18 +550,18 @@ typedef struct _CTRL_CLOSE_MESSAGE {
     PUCHAR Buffer;
 } CTRL_CLOSE_MESSAGE, *PCTRL_CLOSE_MESSAGE;
 
+/* 清扫只发一次：SCSI 的 RemoveAllDisks 已经是作业槽里的同步 sweep，不存在
+   “栅栏被其它生命周期入口占着、稍后重试”的 BUSY 结果，所以这里不重发。
+   命令和其它控制命令一样无限等完成，返回 miniport 的确定结果。 */
 NTSTATUS
-ControlSendSessionCleanupBounded(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ ULONG TimeoutMs
+ControlSendSessionCleanup(
+    _In_ PCTRL_FILE_CONTEXT Context
 )
 {
     PCTRL_CLOSE_MESSAGE message;
     PSRB_IO_CONTROL srbIoControl;
     PYUMEDISK_MESSAGE cleanup;
     PIRP irp;
-    LARGE_INTEGER timeout;
-    NTSTATUS waitStatus;
     NTSTATUS status;
     ULONG bufferSize;
 
@@ -668,6 +584,7 @@ ControlSendSessionCleanupBounded(
 
     srbIoControl = (PSRB_IO_CONTROL)message->Buffer;
     srbIoControl->HeaderLength = sizeof(SRB_IO_CONTROL);
+    /* 同 ControlSendPreparedMiniportBuffer：清扫命令同步完成，字段不生效。 */
     srbIoControl->Timeout = YUMEDISK_MINIPORT_TIMEOUT_SEC;
     srbIoControl->ControlCode = YUMEDISK_MINIPORT_CONTROL_CODE;
     srbIoControl->Length = YUMEDISK_MESSAGE_BASE_SIZE;
@@ -699,39 +616,25 @@ ControlSendSessionCleanupBounded(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    (VOID)IoCallDriver(Context->MiniportDeviceObject, irp);
-
-    if (TimeoutMs == CTRL_WAIT_INFINITE_MS) {
-        waitStatus = KeWaitForSingleObject(
+    status = IoCallDriver(Context->MiniportDeviceObject, irp);
+    /* STATUS_PENDING is the only value that leaves this IRP running: wait for
+       the completion. Any other value means IoCallDriver already completed the
+       IRP (or never queued it), so the event will not carry a result and the
+       returned status is the command's result. Dropping that status and waiting
+       anyway would turn a lower-layer failure into a permanent close hang. */
+    if (status == STATUS_PENDING) {
+        (VOID)KeWaitForSingleObject(
             &message->DoneEvent,
             Executive,
             KernelMode,
             FALSE,
             NULL);
-    } else {
-        if (TimeoutMs == 0) {
-            timeout.QuadPart = 0;
-        } else {
-            timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000ll);
-        }
-        waitStatus = KeWaitForSingleObject(
-            &message->DoneEvent,
-            Executive,
-            KernelMode,
-            FALSE,
-            &timeout);
-    }
-    if (waitStatus == STATUS_TIMEOUT) {
-        /* IRP 可能仍会完成并写入这块内存：这里不释放。debug 调用方随后
-           bugcheck；release 使用无限等待，不会走到这里。 */
-        return STATUS_TIMEOUT;
+        status = message->IoStatus.Status;
     }
 
-    status = message->IoStatus.Status;
     if (NT_SUCCESS(status)) {
         /* miniport 把命令结果写在 SRB_IO_CONTROL.ReturnCode，SRB 状态仍可能是
-           SUCCESS。BUSY 必须从这里读出来，否则关闭 owner 会把 BUSY 当成
-           清扫成功继续拆句柄。 */
+           SUCCESS。 */
         if (message->IoStatus.Information <
             (ULONG_PTR)(sizeof(SRB_IO_CONTROL) + YUMEDISK_MESSAGE_BASE_SIZE)) {
             status = STATUS_DEVICE_PROTOCOL_ERROR;

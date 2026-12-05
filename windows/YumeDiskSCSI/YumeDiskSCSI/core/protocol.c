@@ -140,7 +140,8 @@ DiskIsTargetVisible(
         return FALSE;
     }
 
-    return Extension->Disk[TargetId].Configured && Extension->Disk[TargetId].Present;
+    return Extension->Disk[TargetId].Configured &&
+           DiskIsPresent(&Extension->Disk[TargetId]);
 }
 
 VOID
@@ -372,7 +373,10 @@ DiskShutdownTargetStorage(
 
     /* PASSIVE（HwFreeAdapterResources）。先从入口挡住新的 work item，再把
        可能还在运行的最后一个等完。signal 在 PendingMediaLock 内发出、
-       clear 也在这把锁内做，因此不会丢掉“Queued 刚归零”的唤醒。 */
+       clear 也在这把锁内做，因此不会丢掉“Queued 刚归零”的唤醒。
+       边界（C3，接受）：这里等的是驱动自己的 work item，但它排空 rundown 时
+       可能等 media worker 手里的一次锁页拷贝，最终落在宿主介质上（C1）。
+       卸载接受这条链可能被介质拖住，不另加超时。 */
     KeAcquireSpinLock(&Disk->PendingMediaLock, &oldIrql);
     InterlockedExchange(&Disk->StorageReleaseShutdown, 1);
     KeReleaseSpinLock(&Disk->PendingMediaLock, oldIrql);
@@ -427,17 +431,16 @@ DiskDeactivateTarget(
     disk = &Extension->Disk[TargetId];
 
     /* 状态切换和实例号递增互斥：CreateDisk 在 InstanceLock 内递增实例号
-       并重置队列，这里在同一个锁内把 target 从可见状态摘掉，读写在
-       Present 清掉之前到达也会被 Removing 挡住。 */
+       并重置队列，这里在同一个锁内把 target 从 Ready 切到 Removing，读写
+       在 Ready 清掉之前到达也会被 Removing 挡住。 */
     KeAcquireSpinLock(&disk->InstanceLock, &oldIrql);
-    if (!disk->Present) {
+    if (disk->State != YumeTargetReady) {
         KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
         return FALSE;
     }
 
-    InterlockedExchange(&disk->Removing, TRUE);
+    InterlockedExchange(&disk->State, YumeTargetRemoving);
     disk->Configured = FALSE;
-    disk->Present = FALSE;
     disk->ReadOnly = FALSE;
     disk->PendingDataChangedUa = FALSE;
     /* 弹出等待属于被移除的这个实例；新实例重新从 0 开始。成功弹出后
@@ -452,77 +455,6 @@ DiskDeactivateTarget(
         disk,
         DiskDetachDiskStorage(disk));
     return TRUE;
-}
-
-BOOLEAN
-DiskTryAcquireTargetLifecycle(
-    _Inout_ PYUME_DISK Disk
-)
-{
-    if (Disk == NULL) {
-        return FALSE;
-    }
-
-    return InterlockedCompareExchange(&Disk->LifecycleBusy, 1, 0) == 0;
-}
-
-VOID
-DiskReleaseTargetLifecycle(
-    _Inout_ PYUME_DISK Disk
-)
-{
-    if (Disk != NULL) {
-        InterlockedExchange(&Disk->LifecycleBusy, 0);
-    }
-}
-
-BOOLEAN
-DiskTryAcquireAllTargetLifecycles(
-    _Inout_ PDEVICE_CONTEXT Extension
-)
-{
-    ULONG index;
-
-    if (Extension == NULL) {
-        return FALSE;
-    }
-
-    /* 清扫要与建盘、单盘移除、系统移除互斥，必须一次拿住全部可用 target。
-       任一个失败就反向释放已经拿到的，调用方按 BUSY 重试；部分持有会让
-       清扫和另一个入口同时改同一批 target。 */
-    for (index = YUMEDISK_MIN_TARGET_ID;
-         index <= YUMEDISK_MAX_USABLE_TARGET_ID;
-         ++index) {
-        if (!DiskTryAcquireTargetLifecycle(&Extension->Disk[index])) {
-            while (index > YUMEDISK_MIN_TARGET_ID) {
-                --index;
-                DiskReleaseTargetLifecycle(&Extension->Disk[index]);
-            }
-            return FALSE;
-        }
-    }
-
-    return TRUE;
-}
-
-VOID
-DiskReleaseAllTargetLifecycles(
-    _Inout_ PDEVICE_CONTEXT Extension
-)
-{
-    ULONG index;
-
-    if (Extension == NULL) {
-        return;
-    }
-
-    /* 只在整个清扫持有全部栅栏时调用；此时全部可用 target 都归清扫所有，
-       逐个释放不会碰到其他入口的栅栏。 */
-    for (index = YUMEDISK_MIN_TARGET_ID;
-         index <= YUMEDISK_MAX_USABLE_TARGET_ID;
-         ++index) {
-        DiskReleaseTargetLifecycle(&Extension->Disk[index]);
-    }
 }
 
 BOOLEAN

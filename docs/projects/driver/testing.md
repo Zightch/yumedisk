@@ -26,26 +26,22 @@
 
 关闭路径的承诺、`I1`-`I9` 和失败语义以
 [关闭承诺、安全不变式与审计基线](../../protocols/driver-app/close-invariants.md) 为准。
-2026-12-03 起 abandon 已删除：debug/checked 构建违约时 bugcheck，release 构建使用
-无限等待，失败表现为硬挂。
+2026-12-03 起 abandon 已删除；2026-12-06 起 debug 预算、关闭故障快照和故障注入也一并
+删除。现在**所有构建的关闭语义一致**：等到 owner 结清，失败表现为硬挂。唯一的
+debug-only 检查是 SCSI sweep 的残留断言（`0xE2, 'YDCS'`）。
 
-- **正常矩阵**：cache 开/关、压缩开/关各跑挂载→64 MiB 写读校验→`rm`→退出；debug
-  构建必须零误报，release 构建必须正常完成。
+- **正常矩阵**：cache 开/关、压缩开/关各跑挂载→64 MiB 写读校验→`rm`→退出。
 - **Driver Verifier**：Special Pool、Pool Tracking、Force IRQL Checking、Deadlock
   Detection，加 WDF Verifier；正常路径至少 200 轮挂载/卸载，每项注入至少 20 轮。
-- **故障注入（仅 debug）**：`HKLM\SYSTEM\CurrentControlSet\Services\YumeDiskKMDF\Parameters`
-  下的 `TestCloseTimeoutMs`（0 表示只轮询一次）验证 cleanup 超时；
-  `TestDropSlotRelease`（非 0）验证 owner 残差。两者都应命中
-  `0xE2, 'YDCF', reason, stage, &CTRL_CLOSE_FAULT`，dump 里能读到 stage 和计数。
 - **SCSI sweep 残留**：`0xE2, 'YDCS', target, residualMask`，mask 定义见契约文档。
+  这是唯一的 debug-only 断言；没有故障注入开关，构造残留需要临时改动或调试器。
 - **release 硬挂确认**：只在可丢弃/有快照的 VM 上做一次，确认控制设备打不开、App
   退不掉、重启卡住、需要断电；不允许把它作为常规回归项。
 - bugcheck/重启后如果控制接口打不开（`0xC0000225`，但设备实例仍在），先重新用
   `devtidy install --package-root ...` 安装驱动包，再判断；测试机的服务/控制集状态
   不要当成驱动回归。
-- dump 解码：先看 `BUGCHECK_CODE`/`FAILURE_BUCKET_ID`，再按 `CTRL_CLOSE_FAULT` 的
-  PDB 偏移读 `Reason`、`Stage`、`PendingSlotCount`、`InFlightRequestCount`、
-  `ActiveCount`。
+- dump 解码：先看 `BUGCHECK_CODE`/`FAILURE_BUCKET_ID`；`0xE2` 且第二参数为 `'YDCS'`
+  时，第三参数是 target，第四参数是残留 mask。
 
 ## 现场判读
 

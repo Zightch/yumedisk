@@ -374,16 +374,31 @@ DiskDrainReadSlots(
         batch->NextSlot++;
         request->SlotIssued = TRUE;
 
-        DiskWriteReadSlotEvent(
-            (PYUMEDISK_READ_SLOT_EVENT)(ULONG_PTR)(
-                batch->ResultVa +
-                YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
-                ((UINT64)slotIndex * sizeof(YUMEDISK_READ_SLOT_EVENT))),
-            TargetId,
-            request->EventId,
-            request->Lba,
-            request->BlockCount,
-            request->DataLength);
+        if (!DiskWriteReadSlotEvent(
+                (PYUMEDISK_READ_SLOT_EVENT)(ULONG_PTR)(
+                    batch->ResultVa +
+                    YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
+                    ((UINT64)slotIndex * sizeof(YUMEDISK_READ_SLOT_EVENT))),
+                TargetId,
+                request->EventId,
+                request->Lba,
+                request->BlockCount,
+                request->DataLength)) {
+            /* 应用缓冲在写事件时失效（直连端点上它是提交进程的用户地址）。
+               这一格作废：读请求回到“还没发槽”，批已经摘在手上、没有别的
+               路径能完成它，按缓冲错误收口，然后停止向这个 target 继续发槽
+               ——同一个缓冲后面几格也会同样失败。 */
+            request->SlotIssued = FALSE;
+            batch->NextSlot--;
+            KeReleaseSpinLock(&queue->ReadQueueLock, oldIrql);
+
+            DiskCompleteSlot(
+                DeviceExtension,
+                &batch->Owner,
+                STATUS_INVALID_USER_BUFFER);
+            DiskFree(batch);
+            break;
+        }
 
         /* Whether this slot filled the batch is decided under the lock and
            carried out in a local: NextSlot is shared, and another drain that
@@ -402,11 +417,19 @@ DiskDrainReadSlots(
 
         if (batchFull) {
             PYUMEDISK_READ_BATCH_RESULT result;
+            NTSTATUS resultStatus;
 
+            /* 结果头也写在应用的输出缓冲里：直连端点上那是提交进程的用户
+               地址，失效按缓冲错误完成，不让缺页进蓝屏。 */
+            resultStatus = STATUS_SUCCESS;
             result = (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)batch->ResultVa;
-            result->EventCount = batch->SlotCount;
-            result->PendingReadCount = pendingAfter;
-            DiskCompleteSlot(DeviceExtension, &batch->Owner, STATUS_SUCCESS);
+            __try {
+                result->EventCount = batch->SlotCount;
+                result->PendingReadCount = pendingAfter;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                resultStatus = STATUS_INVALID_USER_BUFFER;
+            }
+            DiskCompleteSlot(DeviceExtension, &batch->Owner, resultStatus);
             DiskFree(batch);
         }
     }
@@ -465,12 +488,18 @@ DiskFlushReadBatches(
     while (!IsListEmpty(&batches)) {
         PYUME_READ_BATCH batch;
         PYUMEDISK_READ_BATCH_RESULT result;
+        NTSTATUS resultStatus;
 
         batch = CONTAINING_RECORD(RemoveHeadList(&batches), YUME_READ_BATCH, Link);
+        resultStatus = STATUS_SUCCESS;
         result = (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)batch->ResultVa;
-        result->EventCount = batch->NextSlot;
-        result->PendingReadCount = 0;
-        DiskCompleteSlot(DeviceExtension, &batch->Owner, STATUS_SUCCESS);
+        __try {
+            result->EventCount = batch->NextSlot;
+            result->PendingReadCount = 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            resultStatus = STATUS_INVALID_USER_BUFFER;
+        }
+        DiskCompleteSlot(DeviceExtension, &batch->Owner, resultStatus);
         DiskFree(batch);
     }
 }
@@ -521,11 +550,17 @@ DiskCompleteIdleReadBatch(
 
     if (found != NULL) {
         PYUMEDISK_READ_BATCH_RESULT result;
+        NTSTATUS resultStatus;
 
+        resultStatus = STATUS_SUCCESS;
         result = (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)found->ResultVa;
-        result->EventCount = found->NextSlot | YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE;
-        result->PendingReadCount = 0;
-        DiskCompleteSlot(DeviceExtension, &found->Owner, STATUS_SUCCESS);
+        __try {
+            result->EventCount = found->NextSlot | YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE;
+            result->PendingReadCount = 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            resultStatus = STATUS_INVALID_USER_BUFFER;
+        }
+        DiskCompleteSlot(DeviceExtension, &found->Owner, resultStatus);
         DiskFree(found);
     }
 }
@@ -558,9 +593,9 @@ DiskQueueReadSrb(
     }
 
     disk = &extension->Disk[TargetId];
-    /* Removing 在 Present 改变之前置位，读入口也在这里统一拒绝，避免请求
-       排进正在拆除的队列。 */
-    if (disk->Removing || !disk->Present || !disk->Configured) {
+    /* Ready 切到 Removing 在 InstanceLock 内完成；读入口在这里按状态统一
+       拒绝，避免请求排进正在拆除的队列。 */
+    if (DiskIsRemoving(disk) || !DiskIsPresent(disk) || !disk->Configured) {
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
@@ -637,9 +672,9 @@ DiskQueueReadSrb(
     parent->OutstandingFragmentCount = (LONG)fragmentCount;
 
     KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
-    /* Removing 可能在入口检查之后置位；在队列锁下复查，避免请求落进一次
-       已经开始的拆除而永远等不到结算。 */
-    if (disk->Removing || !disk->Present || !disk->Configured) {
+    /* target 可能在入口检查之后进入 Removing；在队列锁下复查，避免请求落进
+       一次已经开始的拆除而永远等不到结算。 */
+    if (DiskIsRemoving(disk) || !DiskIsPresent(disk) || !disk->Configured) {
         KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
         while (!IsListEmpty(&stagedRequests)) {
             request = CONTAINING_RECORD(RemoveHeadList(&stagedRequests), YUME_READ_REQUEST, Link);

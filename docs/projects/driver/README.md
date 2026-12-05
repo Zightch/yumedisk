@@ -8,6 +8,7 @@
 - [SCSI README](../../../windows/YumeDiskSCSI/README.md)
 - [AppKernel SDK](../../../windows/AppKernel/AppKernel-SDK文档.md)
 - [AppKernel 设计](../../../windows/AppKernel/AppKernel设计文档.md)
+- [生命周期保证与设计取舍](./lifecycle-guarantees.md)
 - [内核组件测试范围](./testing.md)
 
 ## 长期实现规则
@@ -22,10 +23,18 @@
 8. 宿主指针的地址空间由传输路径决定：KMDF proxy 填内核 VA，直连端点是用户 VA；
    SCSI 不对 batch 指针做 `ProbeFor*`，拷贝一律在 `__try` 内完成。契约见
    [ACK 中的宿主指针](../../protocols/driver-app/io-lifecycle.md#ack-中的宿主指针)。
-9. 关闭路径不做超时兜底：debug/checked 按
-   [关闭承诺、安全不变式与审计基线](../../protocols/driver-app/close-invariants.md)
-   的 `I1`-`I9` 检查并 bugcheck；release 等到 owner 结清，失败表现为硬挂，不保留
-   请求、缓冲或句柄。
+9. 关闭路径不做超时兜底，**所有构建一致**：等到 owner 结清，失败表现为硬挂，不保留
+   请求、缓冲或句柄；唯一的 debug-only 检查是 SCSI sweep 的残留断言。契约见
+   [关闭承诺、安全不变式与审计基线](../../protocols/driver-app/close-invariants.md) 的 `I1`-`I9`。
+10. `SCSI` 的生命周期操作（建盘、拆盘、清扫、系统移除）一律排进每 adapter 一个的
+    作业槽，由 PASSIVE worker 串行执行；不再有 per-target 生命周期栅栏，也不再
+    返回"稍后重试"式的 `DEVICE_BUSY`。等待方等的是自己的作业，不是别人释放的锁。
+    契约见 [生命周期保证](./lifecycle-guarantees.md)。
+11. 控制命令不设驱动自造的超时：`HwStartIo` 里不等待，生命周期 SRB 交给 worker
+    完成后 `RequestComplete`；`SRB_IO_CONTROL.Timeout` 是端口驱动的兜底，不是驱动
+    的活性判断。
+12. 读写 SRB 允许无限：它等的是宿主媒体，属于跨不可控边界；活性靠心跳，回收靠
+    关闭会话。驱动不发明时间。
 
 ## 停机与拆盘边界
 

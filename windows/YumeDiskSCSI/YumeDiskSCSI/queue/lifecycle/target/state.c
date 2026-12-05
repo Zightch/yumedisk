@@ -29,8 +29,14 @@ DiskResetQueueTargetStateLocked(
     Disk->PendingTargetRemovedStatus = 0;
     InterlockedExchange(&Disk->AdoptAckStatus, STATUS_PENDING);
     InterlockedExchange(&Disk->StopAckWaiting, 0);
-    InterlockedExchange(&Disk->SystemConfirmed, 0);
     KeReleaseSpinLock(&Disk->EventSlot.Lock, oldIrql);
+
+    /* SystemConfirmed 属于实例级状态，不放在 EventSlot.Lock 里：它和所有
+       置位路径（INQUIRY / PnP start）一样只由 InstanceLock 串行化，复位与
+       置位因此是同一把锁下的顺序，不会出现两者交错的中间态。归属判断本身
+       仍是 defs.h 里写下的 PnP 契约（通知不带实例号）。调用者已经持有
+       InstanceLock。 */
+    InterlockedExchange(&Disk->SystemConfirmed, 0);
 
     KeAcquireSpinLock(&Disk->Queue.ReadQueueLock, &oldIrql);
     InitializeListHead(&Disk->Queue.PostedReadBatches);

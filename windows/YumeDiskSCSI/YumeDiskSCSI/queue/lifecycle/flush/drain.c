@@ -3,8 +3,6 @@
 #include "..\\..\\write\\write.h"
 #include "..\\..\\..\\media\\media.h"
 
-#define YUME_FLUSH_POLL_MS 1u
-
 static
 BOOLEAN
 DiskTargetDrainedToWatermark(
@@ -88,6 +86,16 @@ DiskFlushTargetDrained(
     return TRUE;
 }
 
+/* 等水位之前的写被应用的 ack 结算。30 秒 / 5 秒是发给应用的协议预算：
+   推进这一段的最后一环是宿主回 ack，驱动无法替它 ack，所以发起方必须给
+   自己一个确定结果，到点按失败完成。预算之内的推进不再轮询：
+   - 应用 ack 到达后，结算点（DiskSettleWriteAckRange、媒体 worker 的
+     完成路径、target 结算）在持有队列锁时 SetEvent(FlushProgressEvent)；
+   - 等待方先清事件、再检查谓词、再按剩余预算等待。若检查时仍有写没排空，
+     它离开队列时的 SetEvent 一定排在这次清除之后，不会丢掉唤醒；
+   - FlushStop 由停止路径在 FlushLock 内置位并同时 SetEvent，因此卸载不必
+     等满一个预算窗口。
+   TimeoutMs 保留：到点是确定结果，不是对下游的猜测。 */
 BOOLEAN
 DiskWaitFlushDrained(
     _In_ PDEVICE_CONTEXT Extension,
@@ -96,21 +104,33 @@ DiskWaitFlushDrained(
     _In_ ULONG TimeoutMs
 )
 {
-    LARGE_INTEGER interval;
-    ULONG waitedMs;
+    LONGLONG deadline;
 
-    interval.QuadPart = -(LONGLONG)YUME_FLUSH_POLL_MS * 10000;
-    waitedMs = 0;
-    while (!DiskFlushTargetDrained(Extension, TargetId, WatermarkEventId)) {
+    deadline = (LONGLONG)KeQueryInterruptTime() +
+        ((LONGLONG)TimeoutMs * 10000);
+
+    for (;;) {
+        LARGE_INTEGER timeout;
+        LONGLONG remaining;
+
+        KeClearEvent(&Extension->FlushProgressEvent);
+        if (DiskFlushTargetDrained(Extension, TargetId, WatermarkEventId)) {
+            return TRUE;
+        }
         if (InterlockedCompareExchange(&Extension->FlushStop, 1, 1) == 1) {
             return FALSE;
         }
-        if (waitedMs >= TimeoutMs) {
+
+        remaining = deadline - (LONGLONG)KeQueryInterruptTime();
+        if (remaining <= 0) {
             return FALSE;
         }
-        KeDelayExecutionThread(KernelMode, FALSE, &interval);
-        waitedMs += YUME_FLUSH_POLL_MS;
+        timeout.QuadPart = -remaining;
+        (VOID)KeWaitForSingleObject(
+            &Extension->FlushProgressEvent,
+            Executive,
+            KernelMode,
+            FALSE,
+            &timeout);
     }
-
-    return TRUE;
 }

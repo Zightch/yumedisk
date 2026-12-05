@@ -48,8 +48,17 @@ DiskHandleScsiCdb(
         DiskHandleReportLuns(DataBuffer, transferLength, DataTransferLength, SrbStatus);
         break;
     case SCSIOP_INQUIRY:
-        /* 系统开始枚举这个实例：此后到达的移除通知才可能属于新盘。 */
+    {
+        KIRQL oldIrql;
+
+        /* 系统开始枚举这个实例：此后到达的移除通知才可能属于新盘。
+           PnP / SCSI 请求都不带实例号，这条契约是 SystemConfirmed 归属
+           判断的唯一依据；置位与 CreateDisk 的复位（在 InstanceLock 内清 0）
+           用同一把锁串行，读方也在同一把锁内连同实例号一起取快照。 */
+        KeAcquireSpinLock(&disk->InstanceLock, &oldIrql);
         InterlockedExchange(&disk->SystemConfirmed, 1);
+        KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
+
         DiskHandleInquiry(DataBuffer, transferLength, Cdb, DataTransferLength, SrbStatus);
         if (*SrbStatus == SRB_STATUS_SUCCESS) {
             /* StorPort only accepts a queue depth once the LUN has answered
@@ -63,6 +72,7 @@ DiskHandleScsiCdb(
         }
         DiskRegisterTargetAsyncNotifications(DeviceExtension, TargetId);
         break;
+    }
     case SCSIOP_READ_CAPACITY:
         if (DiskTryReturnPendingDataChangedUa(
             disk,

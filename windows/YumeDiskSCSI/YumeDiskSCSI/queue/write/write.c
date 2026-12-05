@@ -38,15 +38,22 @@ DiskHandleWriteBatchIoctl(
     }
 
     disk = &extension->Disk[Message->Header.TargetId];
-    if (!disk->Present || !disk->Configured) {
+    if (!DiskIsPresent(disk) || !disk->Configured) {
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
+    /* 结果头写在应用的输出缓冲里：直连端点上 KernelVa 是提交进程的用户
+       地址，失效时按缓冲错误返回，不让缺页进蓝屏。这一步在结算 ACK 之前，
+       失败时这次提交没有改动任何队列状态。 */
     result = (PYUMEDISK_WRITE_BATCH_RESULT)(ULONG_PTR)request->KernelVa;
-    result->FilledCount = 0;
-    result->PendingWriteCount = 0;
-    result->AckFailureCount = 0;
-    result->AckFailureStatus = 0;
+    __try {
+        result->FilledCount = 0;
+        result->PendingWriteCount = 0;
+        result->AckFailureCount = 0;
+        result->AckFailureStatus = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_USER_BUFFER;
+    }
 
     /* Settle the acks this poster carried before posting its new slots, the
        same order the read batch uses. The SRBs they complete are released
@@ -108,7 +115,7 @@ DiskQueueWriteSrb(
     if (DiskIsEjectPending(disk) || disk->DirectWritePause != 0) {
         return STATUS_CANCELLED;
     }
-    if (disk->Removing || !disk->Present || !disk->Configured) {
+    if (DiskIsRemoving(disk) || !DiskIsPresent(disk) || !disk->Configured) {
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
@@ -126,13 +133,13 @@ DiskQueueWriteSrb(
     /* 弹出等待和 reset 暂停都在写队列锁内复查：入口检查通过后、真正入队
        前，reset 可能已经暂停并取过水位；这次写不能拿着更大的 EventId 溜进
        PendingWrites，否则它被 reset 摘除后仍可能在锁外复制，等待按水位过滤
-       会漏掉它。Removing / Present 变化的拒绝仍按设备不存在处理。 */
+       会漏掉它。生命周期状态变化的拒绝仍按设备不存在处理。 */
     if (DiskIsEjectPending(disk) || disk->DirectWritePause != 0) {
         KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
         DiskFree(request);
         return STATUS_CANCELLED;
     }
-    if (disk->Removing || !disk->Present || !disk->Configured) {
+    if (DiskIsRemoving(disk) || !DiskIsPresent(disk) || !disk->Configured) {
         KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
         DiskFree(request);
         return STATUS_DEVICE_NOT_CONNECTED;

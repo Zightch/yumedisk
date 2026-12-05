@@ -20,7 +20,8 @@
 - **系统存储栈** 拥有物理/虚拟磁盘的 SRB 生命周期。物理拔出语义覆盖的是这一层，
   不覆盖 KMDF 与 SCSI 之间的 slot 控制请求。
 - **关闭入口** 只有两条：App 关闭会话句柄触发的 file cleanup，以及心跳超时后的
-  watchdog。两者走同一条关闭流程，只是 `Source` 不同。
+  watchdog。两者走同一条 `ControlSessionClose` 流程，**不再区分来源**：关闭流程里没有
+  `Source` 字段，也没有按来源分叉的预算。
 
 ## 2. 承诺
 
@@ -32,9 +33,11 @@
 4. 每个 owner 只完成一次；完成权由单一的 CAS / 引用计数决定。
 5. 关闭等待 owner 时不持有完成回调需要获取的锁，不形成等待环。
 6. SCSI cleanup 是同步 sweep，不等待外部 I/O；它不返回就是驱动 bug。
-7. 生产（release）构建不因内部不变量失败而自触发崩溃，也不静默泄漏；失败表现为
-   可见的硬挂。
-8. 调试（debug/checked）构建在安全不变式被破坏或关闭阶段超时时留下快照并 bugcheck。
+7. **所有构建**都不因内部不变量失败而给出失败返回，也不静默泄漏；owner 未结清时
+   关闭线程一直等到结清，失败表现为可见的硬挂。
+8. 唯一的 debug-only 检查是 SCSI sweep 的残留断言：sweep 末尾发现队列未清空时
+   `KeBugCheckEx(0xE2, 'YDCS', target, residualMask)`。它只做检查，正常路径行为与
+   release 完全一致；没有关闭阶段预算、没有超时后的 abandon、没有故障注入。
 9. 任何改变以上承诺、失败语义或不变式的提交，必须同时更新本文和审计索引。
 
 ## 3. 安全不变式
@@ -47,40 +50,30 @@
 | `I2` | cleanup 返回后，所有交出的 owner 已结清，或被明确记录为仍由 miniport 持有 | SCSI sweep 完成 pending SRB、事件槽和 posted 批；KMDF 验证 `PendingSlotCount`、`InFlightRequestCount` 归零 |
 | `I3` | 每个 owner 只完成一次 | `CTRL_ASYNC_SLOT_REQUEST.CompletionState` 的唯一 CAS，以及写路径的 `Completed` 和引用计数 |
 | `I4` | 等待 owner 时不持有完成回调会获取的锁 | 关闭流程只在自己的事件上等待；`SessionLock`、`InstanceLock` 和队列锁都不跨等待 |
-| `I5` | sweep 只作用于已停用的目标实例 | `RemoveAllDisks` 先 all-or-nothing 取全部 per-target 生命周期栅栏，再快照 `Instance`；结算和 sweep 都按快照复查，并发 `CreateDisk` 复用后旧 sweep 跳过 |
-| `I6` | 关闭开始后不接收新 I/O | `RemoveAllDisks` 取到全部栅栏后先置 `ControlEndpointClosing`，再停用 target；此后新提交返回失败。栅栏获取前已经提交的请求由本次 sweep 结算 |
-| `I7` | SCSI cleanup 不等待外部 I/O，不返回就是驱动 bug | `DiskHandleRemoveAllDisks` 只做停用、完成、摘链和重置；media unmap 交给 PASSIVE work item，不在 sweep 内等待 |
-| `I8` | release 不静默泄漏、不自触发崩溃 | release 使用 `CTRL_WAIT_INFINITE_MS`；没有 abandon、没有 debug 检查、没有测试钩子；清理卡死时关闭线程永久阻塞 |
-| `I9` | debug 构建在 `I1`-`I7` 被破坏时留下快照并 bugcheck | `ControlCloseFaultRecord` 填 `CTRL_CLOSE_FAULT` 后 `KeBugCheckEx(0xE2, 'YDCF', reason, stage, &fault)`；SCSI sweep 残留用 `0xE2, 'YDCS'` |
+| `I5` | sweep 只作用于已停用的目标实例 | `RemoveAllDisks` 现在是作业槽里的一个作业；`DiskDeactivateTarget` 在同一把 `InstanceLock` 内把 target 从 `Ready` 切到 `Removing`，sweep 按快照的实例号结算，并发 `CreateDisk` 复用后旧 sweep 跳过 |
+| `I6` | 关闭开始后不接收新 I/O | 关闭路径先置 `ControlEndpointClosing` 并清端点，再排清扫作业；此后新提交返回失败 |
+| `I7` | SCSI cleanup 不等待外部 I/O，不返回就是驱动 bug | `DiskExecuteRemoveAllJob` 只做停用、完成、摘链和重置；media unmap 交给 PASSIVE work item，不在 sweep 内等待 |
+| `I8` | 所有构建都不静默泄漏、不自触发崩溃 | 等待全部是 `KeWaitForSingleObject(..., NULL)`；没有 abandon、没有阶段预算、没有测试钩子；owner 未结清时关闭线程永久阻塞 |
+| `I9` | debug 构建在 sweep 收尾发现残差时 bugcheck | `DiskCheckSweepResidualLocked` 在 `#if DBG` 内检查队列与计数，残差非 0 时 `KeBugCheckEx(0xE2, 'YDCS', target, residualMask)`；没有对应的 release 行为 |
 
-## 4. 失败语义与构建分流
+## 4. 失败语义
 
-### 4.1 debug / checked 构建
+### 4.1 所有构建一致
 
-| 阶段 | 检测窗口 | 违约处理 |
-| --- | --- | --- |
-| 发 cleanup | 5 秒 | `reason=Timeout, stage=CleanupSend` bugcheck |
-| in-flight 排空 | 1 秒 | `reason=Residual, stage=InFlightDrain` bugcheck |
-| slot 排空 | 1 秒 | `reason=Residual, stage=SlotDrain` bugcheck |
-| runtime stop | 1 秒 | `reason=Timeout, stage=RuntimeStop` bugcheck |
-| miniport detach | 1 秒 | `reason=Timeout, stage=DetachHandle` bugcheck |
-| SCSI sweep 残留 | sweep 末尾 | `0xE2, 'YDCS', target, residualMask` bugcheck |
+- 清理命令只发一次，结果原样返回；对 `STATUS_DEVICE_BUSY` 不再重发（SCSI 的清扫已经是
+  作业槽里的作业，不再返回 BUSY）。
+- 计数排空、runtime stop、miniport detach 都无限等待，没有截止时间；`IoCallDriver` 的
+  失败返回值原样上抛，不会被丢弃。
+- 没有 abandon：不保留请求、不保留 runtime、不放弃 miniport 句柄，也没有“超时后泄漏
+  一部分”的中间态。
+- 清理真的卡死时，关闭线程永久阻塞；控制设备保持独占（打不开）、App 的 `CloseHandle`
+  阻塞（退不掉）、系统关机等待该文件对象（重启卡住），只能断电。这是有意保留的 bug
+  暴露方式，不是支持状态。
 
-`CTRL_CLOSE_FAULT` 固定字段：
+### 4.2 唯一的 debug-only 检查
 
-| 字段 | 含义 |
-| --- | --- |
-| `Signature` / `Version` | `'YDCF'` / 1 |
-| `Reason` | `Timeout` / `Residual` / `UnsafeFailure` |
-| `Stage` | `CleanupSend` / `InFlightDrain` / `SlotDrain` / `RuntimeStop` / `DetachHandle` / `OwnerWait` |
-| `Source` | `EvtFileCleanup` 或 watchdog |
-| `TargetId` | 关闭覆盖全部 target 时为 `0xFFFFFFFF` |
-| `SessionId` | 失败会话 |
-| `PendingSlotCount` / `InFlightRequestCount` / `ActiveCount` | 失败时的计数快照 |
-| `LastStatus` | 最后一个阶段返回的 NTSTATUS |
-| `Tick` | 故障时间，`KeQuerySystemTimePrecise` |
-
-SCSI 残留 mask：
+SCSI sweep 末尾的残留断言。它不改变任何等待语义，只在 sweep 结束后核对“应该被清空的
+队列是否真的空了”。
 
 | 位 | 含义 |
 | --- | --- |
@@ -91,30 +84,13 @@ SCSI 残留 mask：
 | `0x20` | `PendingWrites` 非空 |
 | `0x40` | `PendingWriteCount != 0` |
 
-### 4.2 release 构建
-
-- 不编译 `CTRL_CLOSE_FAULT` 快照、bugcheck 和测试钩子。
-- 清理发送、计数排空、runtime stop、miniport detach 都使用
-  `CTRL_WAIT_INFINITE_MS`，没有截止时间。
-- 没有 abandon：不保留请求、不保留 runtime、不放弃 miniport 句柄。
-- 清理真的卡死时，关闭线程永久阻塞；控制设备保持独占（打不开）、App 的
-  `CloseHandle` 阻塞（退不掉）、系统关机等待该文件对象（重启卡住），只能断电。
-  这是有意保留的 bug 暴露方式，不是支持状态。
-
-### 4.3 测试钩子（仅 debug）
-
-| 注册表值（`HKLM\SYSTEM\CurrentControlSet\Services\YumeDiskKMDF\Parameters`） | 作用 |
-| --- | --- |
-| `TestCloseTimeoutMs`（DWORD，0–60000） | 覆盖 cleanup 阶段的检测窗口；0 表示只轮询一次。正常 cleanup 是同步 sweep，可能在内联完成，不保证超时；用于验证 cleanup 真的处于 pending 时的超时路径 |
-| `TestDropSlotRelease`（DWORD，非 0） | 在文件对象创建时置位，关闭期间丢弃 owner release，用于验证 `I2` 残差检查（已实测命中 `Residual/InFlightDrain`） |
-
-release 构建不编译读取逻辑，带这些值也不会改变行为。
+KMDF 侧不再有任何 `#if DBG` 分支。
 
 ## 5. 踩坑约束
 
 改动关闭路径时必须守住以下规则；每条都来自已经发生过的缺陷或审计结论。
 
-1. **不要用超时 + 宽松收尾掩盖 owner 未结清。** 5 秒预算 + abandon 曾让
+1. **不要用超时 + 宽松收尾掩盖 owner 未结清。** 曾经的 5 秒预算 + abandon 让
    `PendingSlotCount` 不归零的账本 bug 表现为“关闭成功、请求和缓冲泄漏”。
 2. **重置队列前必须完成或明确转移 owner。** `DiskFreeQueuedState` 只重置
    `PostedReadBatches` / `PostedWriteBatches` 而不完成 owner，会让计数永远不归零。
@@ -124,10 +100,10 @@ release 构建不编译读取逻辑，带这些值也不会改变行为。
    其中一个会把仍在锁外拷贝的请求释放掉。
 5. **`RemoveAllDisks` 必须按实例快照 sweep。** 缺少实例检查时，旧 sweep 会把并发
    `CreateDisk` 复用后的新队列重置掉。
-6. **`TimeoutMs == 0` 是立即轮询，不是无限等待。** release 的无限等待必须使用
-   `CTRL_WAIT_INFINITE_MS`（等待时传 `NULL`），否则会变成忙轮询或提前超时。
-7. **release 不保留“可用性优先”的泄漏开关。** 如果以后需要，必须单独立项并改写
-   本节，不能在本轮偷偷加第二条路径。
+6. **等待一律传 `NULL` 超时。** 没有“0 表示轮询一次”的约定，也没有无限等待哨兵值；
+   需要截止时间的地方必须在注释里写明“谁让它前进、为什么等待方无法强制”。
+7. **不保留“可用性优先”的泄漏开关。** 如果以后需要，必须单独立项并改写本节，不能
+   在某一轮偷偷加第二条路径。
 8. **不要在持有 `SessionLock`、`InstanceLock` 或队列锁时等待 owner。** 等待只发生在
    自己的 zero 事件上，锁必须在等待前释放。
 9. **App 侧 notify/report 不要重新取会话生命周期门。** `AkNotifyDiskDataChanged` /
@@ -140,18 +116,18 @@ release 构建不编译读取逻辑，带这些值也不会改变行为。
 后续审计可能重复提出以下质疑。逐条给出设计前提、为什么安全，以及“什么才算真缺陷”
 的证据门槛。
 
-### 6.1 “release 没有超时，可能永久挂起”
+### 6.1 “关闭没有超时，可能永久挂起”
 
 单独不构成缺陷。关闭等待的是自己维护的 owner 计数，计数由 sweep 内的完成回调递减；
 SCSI cleanup 是同步、不等待外部 I/O 的 sweep（`I7`）。如果 cleanup 不返回或计数不归零，
 说明 `I2`/`I4`/`I7` 被破坏，是驱动 bug。要判缺陷，审计必须给出具体路径：哪个 owner
 不会被完成、哪把锁会形成环、或 cleanup 在哪个等待点阻塞。
 
-### 6.2 “debug bugcheck 不在 release 开启”
+### 6.2 “debug 和 release 行为一样，缺少早期发现手段”
 
-有意为之。release 不因内部断言崩溃；debug/checked 是发现和定位 bug 的工具。只有两种
-情况算缺陷：debug 在健康关闭上误报（正常路径零误报），或 release 静默泄漏/踩内存
-（例如仍然存在提前完成请求的路径）。
+有意为之。关闭的失败语义只有“等到结清”和“硬挂”两种，debug 提前返回会让 owner 仍在
+使用已经可以被删除的对象（曾经的 5 秒返回就是一条释放后使用路径）。唯一的 debug-only
+检查是 §4.2 的 sweep 残留断言——它不改变等待行为，只核对结果。
 
 ### 6.3 “删除 abandon 后 App 无法恢复、必须断电”
 
@@ -161,13 +137,12 @@ SCSI cleanup 是同步、不等待外部 I/O 的 sweep（`I7`）。如果 cleanu
 
 ### 6.4 “删除 abandon 后请求不再被完成”
 
-失败路径已改为：debug 填快照并 bugcheck，release 永久等待。如果代码仍在 owner 未结清
-时完成请求，违反 `I1`，那才是缺陷。
+失败路径就是无限等待。如果代码仍在 owner 未结清时完成请求，违反 `I1`，那才是缺陷。
 
-### 6.5 “5 秒预算还在”
+### 6.5 “为什么没有关闭阶段预算了”
 
-`CTRL_SESSION_CLOSE_BUDGET_MS` 只在 debug 构建作为 cleanup 阶段的检测窗口。release
-使用无限等待；如果 release 用它做超时兜底，才是缺陷。
+预算的作用是“超时后给出一个假结果”，而这个假结果会让调用方以为对象已经安全。现在
+等待只有“结清”和“硬挂”，预算没有存在的理由；debug 也不再例外。
 
 ### 6.6 “sweep 可能漏掉某类批”
 
@@ -196,31 +171,30 @@ SCSI cleanup 是同步、不等待外部 I/O 的 sweep（`I7`）。如果 cleanu
   提交更新本文和审计索引。
 - 不允许代码先改、契约后补，或 `concurrency.md`、README、testing 与本文出现两套
   说法。
-- 新增关闭路径的检查或测试钩子，必须同时写明对应不变式编号和 release 行为。
+- 新增检查或测试钩子，必须同时写明对应不变式编号和 release 行为。
 
 ## 9. 测试映射
 
 | 不变式 | 验证方式 |
 | --- | --- |
-| `I1` | 正常读写 + close；direct write / drain 矩阵；debug 的 `TestDropSlotRelease` 残差检查 |
-| `I2` | cleanup 后 `PendingSlotCount` / `InFlightRequestCount` 验证；SCSI sweep 残留检查 |
+| `I1` | 正常读写 + close；direct write / drain 矩阵 |
+| `I2` | cleanup 后 `PendingSlotCount` / `InFlightRequestCount` 验证；SCSI sweep 残留断言 |
 | `I3` | reset/eject/close 交叉压测；二次完成和池计数检查 |
 | `I4` | Driver Verifier Deadlock Detection；关闭时并发 I/O 压测 |
 | `I5` | 并发 `CreateDisk` / `RemoveAllDisks` 压测；旧 sweep 不重置新实例 |
 | `I6` | 关闭期间发起新提交，确认返回失败而不是挂到新 target |
-| `I7` | 结构检查 cleanup 只做停用/完成/摘链/重置；`TestCloseTimeoutMs=0` 在 cleanup 处于 pending 时命中超时，同步 cleanup 不保证触发 |
-| `I8` | release 正常矩阵；一次可丢弃 VM 上的硬挂确认 |
-| `I9` | 注入 dump 的 `!analyze -v` + `CTRL_CLOSE_FAULT` 字段解析 |
+| `I7` | 结构检查 cleanup 只做停用/完成/摘链/重置 |
+| `I8` | 正常矩阵；一次可丢弃 VM 上的硬挂确认 |
+| `I9` | `#if DBG` 构建下构造 sweep 残差，确认 `0xE2, 'YDCS'` 的参数含义 |
 
 ## 10. 依据
 
 - 代码：`windows/YumeDiskKMDF/YumeDiskKMDF/session/session.c`、
-  `session/close/fault.c`、`session/close/inject.c`、`transport/runtime.c`、
-  `transport/miniport/miniport.c`、`transport/slot/slot.c`；
-  `windows/YumeDiskSCSI/YumeDiskSCSI/control/control.c`、
+  `transport/runtime.c`、`transport/miniport/miniport.c`、`transport/slot/slot.c`；
+  `windows/YumeDiskSCSI/YumeDiskSCSI/control/control.c`、`core/job.c`、
   `queue/lifecycle/target/state.c`、`queue/lifecycle/target/pending.c`。
-- 引入提交：`83c9ab0a` 删除 abandon 并加入 debug fail-fast；本轮后续提交补测试钩子和
-  文档。
+- 引入提交：`83c9ab0a` 删除 abandon 并加入 debug fail-fast；2026-12-06 删除 debug
+  预算、故障快照与故障注入，关闭语义在所有构建上统一。
 - 历史：`docs/tmp/archive/2026-12-03-close-fail-fast/2026-12-03-abnormal-close-redesign.md`
   （问题、A-E 方案）、`docs/progress/2026-12-03/第四轮审计.md` 的 P1-3、
   `docs/tmp/archive/2026-12-03-close-fail-fast/todo-fail-fast后验证.md`。

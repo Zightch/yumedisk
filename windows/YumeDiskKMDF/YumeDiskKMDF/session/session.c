@@ -3,25 +3,12 @@
 #include "..\device\friendly_name.h"
 #include "..\transport\runtime.h"
 #include "..\transport\transport.h"
-#include "close\fault.h"
-#include "close\inject.h"
 
 #define CTRL_SESSION_WATCHDOG_TIMEOUT_MS 10000u
-/* Debug builds bound each close stage and turn a timeout or a non-zero owner
-   count into a bugcheck with a snapshot. Release builds use
-   CTRL_WAIT_INFINITE_MS instead: the close path waits until the owner account
-   is settled, with no timeout, no abandon and no self-bugcheck. A genuine
-   close bug therefore shows up as the documented hard hang. */
-#define CTRL_SESSION_CLOSE_BUDGET_MS 5000u
-#define CTRL_SESSION_CLOSE_VERIFY_MS 1000u
-#if DBG
-#define CTRL_SESSION_CLOSE_STAGE_TIMEOUT_MS CTRL_SESSION_CLOSE_VERIFY_MS
-#else
-#define CTRL_SESSION_CLOSE_STAGE_TIMEOUT_MS CTRL_WAIT_INFINITE_MS
-#endif
-#define CTRL_SESSION_CLOSE_NORMAL 0u
-#define CTRL_SESSION_CLOSE_WATCHDOG 1u
 
+/* 关闭在所有构建里都等 owner 结清：没有超时、没有 abandon、没有自触发
+   bugcheck。debug 与 release 的行为一致，清理真的卡死时关闭线程永久阻塞，
+   表现为文档化的硬挂。 */
 #define CTRL_SESSION_CLOSING_STATUS STATUS_DELETE_PENDING
 
 EVT_WDF_TIMER ControlEvtSessionWatchdogTimer;
@@ -79,12 +66,6 @@ ControlSessionCreateResources(
         FileContext->PendingSlotCount = 0;
         KeInitializeEvent(&FileContext->CloseDoneEvent, NotificationEvent, FALSE);
         RtlZeroMemory(FileContext->PendingEventSlots, sizeof(FileContext->PendingEventSlots));
-        RtlZeroMemory(&FileContext->CloseFault, sizeof(FileContext->CloseFault));
-#if DBG
-        /* Read the fault-injection switch once per file object, before any slot
-           is posted, so the test can observe a residual at close time. */
-        FileContext->TestDropSlotRelease = ControlCloseTestDropSlotRelease();
-#endif
         InterlockedExchange(&FileContext->State, CtrlSessionStateInvalid);
         FileContext->TransportRuntime = NULL;
         FileContext->ControlSubmitRoutine = 0ull;
@@ -171,220 +152,81 @@ ControlSessionReferencePendingSlot(
     }
 }
 
-/* 等到计数归零。TimeoutMs 是 debug 阶段的检测窗口；release 传
-   CTRL_WAIT_INFINITE_MS，表示没有截止时间，等到 owner 结清为止。返回 FALSE
-   只会在 debug 的真实超时发生；release 没有超时路径。 */
+/* 等到计数归零。没有截止时间：等到 owner 结清为止。 */
 static
-BOOLEAN
+VOID
 ControlSessionDrainCounter(
     _Inout_ volatile LONG* Counter,
-    _Inout_ PKEVENT ZeroEvent,
-    _In_ ULONG TimeoutMs
+    _Inout_ PKEVENT ZeroEvent
 )
 {
-    LARGE_INTEGER timeout;
-    PLARGE_INTEGER timeoutPtr;
-
-    if (TimeoutMs == CTRL_WAIT_INFINITE_MS) {
-        timeoutPtr = NULL;
-    } else if (TimeoutMs == 0) {
-        timeout.QuadPart = 0;
-        timeoutPtr = &timeout;
-    } else {
-        timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000ll);
-        timeoutPtr = &timeout;
-    }
-
     while (InterlockedCompareExchange((volatile LONG*)Counter, 0, 0) != 0) {
-        NTSTATUS waitStatus;
-
-        waitStatus = KeWaitForSingleObject(
+        (VOID)KeWaitForSingleObject(
             ZeroEvent,
             Executive,
             KernelMode,
             FALSE,
-            timeoutPtr);
-        if (waitStatus == STATUS_TIMEOUT &&
-            InterlockedCompareExchange((volatile LONG*)Counter, 0, 0) != 0) {
-            return FALSE;
-        }
+            NULL);
     }
-
-    return TRUE;
-}
-
-static
-BOOLEAN
-ControlSessionDrainInFlightIo(
-    _Inout_ PCTRL_FILE_CONTEXT FileContext,
-    _In_ ULONG TimeoutMs
-)
-{
-    return ControlSessionDrainCounter(
-        &FileContext->InFlightRequestCount,
-        &FileContext->InFlightZeroEvent,
-        TimeoutMs);
-}
-
-static
-BOOLEAN
-ControlSessionDrainPendingSlots(
-    _Inout_ PCTRL_FILE_CONTEXT FileContext,
-    _In_ ULONG TimeoutMs
-)
-{
-    return ControlSessionDrainCounter(
-        &FileContext->PendingSlotCount,
-        &FileContext->PendingSlotZeroEvent,
-        TimeoutMs);
 }
 
 static
 VOID
-ControlSessionReleaseDeviceOpen(
-    _Inout_ PCTRL_DEVICE_CONTEXT Context,
-    _In_ WDFFILEOBJECT FileObject
+ControlSessionDrainInFlightIo(
+    _Inout_ PCTRL_FILE_CONTEXT FileContext
 )
 {
-    WdfSpinLockAcquire(Context->OpenLock);
-    if (Context->OpenCount != 0 && Context->OpenFileObject == FileObject) {
-        Context->OpenCount = 0;
-        Context->OpenFileObject = NULL;
-    }
-    WdfSpinLockRelease(Context->OpenLock);
+    ControlSessionDrainCounter(
+        &FileContext->InFlightRequestCount,
+        &FileContext->InFlightZeroEvent);
 }
 
-/* 清扫命令可能因为 SCSI 的 target 生命周期栅栏被建盘或单盘移除占着而返回
-   BUSY。BUSY 不改变任何状态，原样重发即可：debug 在关闭预算内重试，预算
-   用完仍 BUSY 说明另一个生命周期入口卡住了，交给调用方记录故障快照；
-   release 无限重试，不能把 BUSY 当成清扫成功继续拆句柄。 */
 static
-NTSTATUS
-ControlSendSessionCleanup(
-    _Inout_ PCTRL_FILE_CONTEXT FileContext,
-    _In_ ULONG TimeoutMs)
+VOID
+ControlSessionDrainPendingSlots(
+    _Inout_ PCTRL_FILE_CONTEXT FileContext
+)
 {
-    LARGE_INTEGER delay;
-    ULONGLONG deadline;
-    ULONGLONG now;
-    ULONG waitMs;
-    NTSTATUS status;
-    BOOLEAN infinite;
-
-    infinite = (BOOLEAN)(TimeoutMs == CTRL_WAIT_INFINITE_MS);
-    deadline = infinite ? 0ull :
-        (KeQueryInterruptTime() + ((ULONGLONG)TimeoutMs * 10000ull));
-
-    for (;;) {
-        waitMs = CTRL_WAIT_INFINITE_MS;
-        if (!infinite) {
-            now = KeQueryInterruptTime();
-            if (now < deadline) {
-                waitMs = (ULONG)((deadline - now) / 10000ull);
-                if (waitMs == 0u) {
-                    waitMs = 1u;
-                }
-            } else {
-                /* 预算已用完，再给它一次机会；BUSY 立即返回，不会挂住。 */
-                waitMs = 1u;
-            }
-        }
-
-        status = ControlSendSessionCleanupBounded(FileContext, waitMs);
-        if (status != STATUS_DEVICE_BUSY) {
-            return status;
-        }
-
-        if (!infinite && (KeQueryInterruptTime() >= deadline)) {
-            return STATUS_DEVICE_BUSY;
-        }
-
-        delay.QuadPart = -((LONGLONG)10 * 10000ll);
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
-    }
+    ControlSessionDrainCounter(
+        &FileContext->PendingSlotCount,
+        &FileContext->PendingSlotZeroEvent);
 }
 
 /* 关闭的实际执行者。只有赢得选举的调用者进来；watchdog 和 EvtFileCleanup
-   都使用这一条路径。debug 构建给每个阶段一个检测窗口，超时或计数不归零就
-   留下快照并 bugcheck；release 构建没有任何超时和 abandon，等到 owner 结清
-   才继续，清理真的卡死时关闭线程永久阻塞，表现为硬挂。 */
+   都使用这一条路径，所有构建都等 owner 结清，没有超时和 abandon，清理真的
+   卡死时关闭线程永久阻塞，表现为硬挂。 */
 static
 VOID
 ControlSessionCloseOwner(
-    _Inout_ PCTRL_FILE_CONTEXT FileContext,
-    _In_ ULONG Source
+    _Inout_ PCTRL_FILE_CONTEXT FileContext
 )
 {
-    ULONG cleanupTimeout;
-    ULONG verifyTimeout;
-    NTSTATUS sendStatus;
-
-    FileContext->CloseSource = Source;
-
-#if DBG
-    cleanupTimeout = CTRL_SESSION_CLOSE_BUDGET_MS;
-    verifyTimeout = CTRL_SESSION_CLOSE_VERIFY_MS;
-    {
-        ULONG testTimeout;
-
-        if (ControlCloseTestOverrideTimeout(&testTimeout)) {
-            cleanupTimeout = testTimeout;
-        }
-        FileContext->TestDropSlotRelease = ControlCloseTestDropSlotRelease();
-    }
-#else
-    cleanupTimeout = CTRL_WAIT_INFINITE_MS;
-    verifyTimeout = CTRL_WAIT_INFINITE_MS;
-#endif
-
     ControlTransportRuntimeBeginClose(FileContext);
-    sendStatus = ControlSendSessionCleanup(FileContext, cleanupTimeout);
-    if ((sendStatus == STATUS_TIMEOUT) || (sendStatus == STATUS_DEVICE_BUSY)) {
-        ControlCloseFaultRecord(
-            FileContext,
-            CtrlCloseFaultTimeout,
-            CtrlCloseStageCleanupSend,
-            sendStatus,
-            0);
-    }
+    /* 清扫只发一次：BUSY 不再是 SCSI 清扫的结果，重试条件不存在。关闭链按
+       no-return 契约没有失败出口，清扫的失败结果不能被改写成第二条关闭语义。 */
+    (VOID)ControlSendSessionCleanup(FileContext);
 
-    if (!ControlSessionDrainInFlightIo(FileContext, verifyTimeout)) {
-        ControlCloseFaultRecord(
-            FileContext,
-            CtrlCloseFaultResidual,
-            CtrlCloseStageInFlightDrain,
-            STATUS_TIMEOUT,
-            0);
-    }
-    if (!ControlSessionDrainPendingSlots(FileContext, verifyTimeout)) {
-        ControlCloseFaultRecord(
-            FileContext,
-            CtrlCloseFaultResidual,
-            CtrlCloseStageSlotDrain,
-            STATUS_TIMEOUT,
-            0);
-    }
+    ControlSessionDrainInFlightIo(FileContext);
+    ControlSessionDrainPendingSlots(FileContext);
 
-    ControlTransportRuntimeStop(FileContext, verifyTimeout);
-    ControlCloseMiniportHandle(FileContext, verifyTimeout);
+    ControlTransportRuntimeStop(FileContext);
+    /* detach 的状态已经由 ControlCloseMiniportHandle 返回；关闭链没有失败
+       出口，这里按契约丢弃。它不会再把端点字段清零当成成功来继续。 */
+    (VOID)ControlCloseMiniportHandle(FileContext);
 
     FileContext->SessionId = 0;
     FileContext->LastHeartbeatTick = 0;
 }
 
 /* 关闭入口。Active → Closing 的 CAS 决定唯一的 owner；后到的入口在
-   CloseDoneEvent 上等待，等待使用自己的关闭预算，超时后直接返回，不再复制
-   一套关闭流程。 */
+   CloseDoneEvent 上等到 owner 的确定完成。所有构建都无限等待，owner 的故障
+   路径自己阻塞，所以后到者不可能先返回。 */
 VOID
 ControlSessionClose(
-    _Inout_ PCTRL_FILE_CONTEXT FileContext,
-    _In_ ULONG Source
+    _Inout_ PCTRL_FILE_CONTEXT FileContext
 )
 {
     LONG previous;
-#if DBG
-    LARGE_INTEGER timeout;
-#endif
 
     if (FileContext == NULL) {
         return;
@@ -395,25 +237,13 @@ ControlSessionClose(
         CtrlSessionStateClosing,
         CtrlSessionStateActive);
     if (previous == CtrlSessionStateClosing) {
-        /* The owner is already closing. Debug waits one close budget and then
-           returns; a real stall in the owner is reported by the owner's own
-           stage check. Release waits until the owner signals completion. */
-#if DBG
-        timeout.QuadPart = -((LONGLONG)CTRL_SESSION_CLOSE_BUDGET_MS * 10000ll);
-        (VOID)KeWaitForSingleObject(
-            &FileContext->CloseDoneEvent,
-            Executive,
-            KernelMode,
-            FALSE,
-            &timeout);
-#else
+        /* The owner is already closing: wait for its definite completion. */
         (VOID)KeWaitForSingleObject(
             &FileContext->CloseDoneEvent,
             Executive,
             KernelMode,
             FALSE,
             NULL);
-#endif
         return;
     }
     if (previous == CtrlSessionStateClosed) {
@@ -424,7 +254,7 @@ ControlSessionClose(
         InterlockedExchange(&FileContext->State, CtrlSessionStateClosing);
     }
 
-    ControlSessionCloseOwner(FileContext, Source);
+    ControlSessionCloseOwner(FileContext);
     InterlockedExchange(&FileContext->State, CtrlSessionStateClosed);
     KeSetEvent(&FileContext->CloseDoneEvent, IO_NO_INCREMENT, FALSE);
 }
@@ -462,28 +292,45 @@ ControlEvtSessionWatchdogTimer(
 
     WdfWaitLockRelease(fileContext->SessionLock);
 
-    ControlSessionClose(fileContext, CTRL_SESSION_CLOSE_WATCHDOG);
+    /* watchdog 既是活性检测者，也是关闭执行者。它必须执行：另一条入口是
+       file cleanup，而一个进程活着但心跳已死时 cleanup 可能永远不来，会话的
+       磁盘和 miniport 资源仍要回收。关闭链的失败表现是无结果契约——等不到
+       owner 结清就永久阻塞，没有第二条“只发起不执行”的路径。 */
+    ControlSessionClose(fileContext);
 
     WdfTimerStop(Timer, FALSE);
 }
 
-VOID
-ControlSessionInitialize(
-    _Out_ PCTRL_DEVICE_CONTEXT Context
+/* 打开失败现场的收尾。走到这里时这个 file context 从来没有进入过 Active：
+   SessionId 为 0、端点没挂、watchdog 没启动，此刻没有任何其他线程能访问到它。
+
+   因此这里不取 SessionLock。保护一个没有读者的临界区只会把失败路径变成挂死：
+   ControlCloseMiniportHandle 等的是 miniport 应答，持着锁等它会让之后所有
+   需要这把锁的路径（心跳、清理、关闭选举）一起停住，而它们等的对象根本还没
+   建立起来。 */
+static
+NTSTATUS
+ControlSessionAbandonOpen(
+    _Inout_ PCTRL_FILE_CONTEXT FileContext
 )
 {
-    Context->OpenCount = 0;
-    Context->OpenFileObject = NULL;
+    NTSTATUS detachStatus;
+
+    detachStatus = ControlCloseMiniportHandle(FileContext);
+    FileContext->SessionId = 0;
+    FileContext->LastHeartbeatTick = 0;
+    InterlockedExchange(&FileContext->State, CtrlSessionStateInvalid);
+    return detachStatus;
 }
 
 NTSTATUS
 ControlSessionTryOpen(
-    _Inout_ PCTRL_DEVICE_CONTEXT Context,
     _In_ WDFFILEOBJECT FileObject,
     _Out_opt_ UINT64* SessionId
 )
 {
     NTSTATUS status;
+    NTSTATUS teardownStatus;
     PCTRL_FILE_CONTEXT fileContext;
     HANDLE handle;
     PFILE_OBJECT fileObject;
@@ -496,22 +343,8 @@ ControlSessionTryOpen(
     deviceObject = NULL;
     sessionId = 0;
 
-    WdfSpinLockAcquire(Context->OpenLock);
-    if (Context->OpenCount != 0) {
-        WdfSpinLockRelease(Context->OpenLock);
-        if (SessionId != NULL) {
-            *SessionId = 0;
-        }
-        return STATUS_SHARING_VIOLATION;
-    }
-
-    Context->OpenCount = 1;
-    Context->OpenFileObject = FileObject;
-    WdfSpinLockRelease(Context->OpenLock);
-
     status = ControlSessionCreateResources(fileContext, FileObject);
     if (!NT_SUCCESS(status)) {
-        ControlSessionReleaseDeviceOpen(Context, FileObject);
         if (SessionId != NULL) {
             *SessionId = 0;
         }
@@ -520,7 +353,6 @@ ControlSessionTryOpen(
 
     status = ControlOpenMiniportHandle(&handle, &fileObject, &deviceObject);
     if (!NT_SUCCESS(status)) {
-        ControlSessionReleaseDeviceOpen(Context, FileObject);
         if (SessionId != NULL) {
             *SessionId = 0;
         }
@@ -540,41 +372,26 @@ ControlSessionTryOpen(
 
     status = ControlTransportRuntimeStart(fileContext, FileObject);
     if (!NT_SUCCESS(status)) {
-        WdfWaitLockAcquire(fileContext->SessionLock, NULL);
-        ControlCloseMiniportHandle(
-            fileContext,
-            CTRL_SESSION_CLOSE_STAGE_TIMEOUT_MS);
-        fileContext->SessionId = 0;
-        fileContext->LastHeartbeatTick = 0;
-        InterlockedExchange(&fileContext->State, CtrlSessionStateInvalid);
-        WdfWaitLockRelease(fileContext->SessionLock);
-        ControlSessionReleaseDeviceOpen(Context, FileObject);
+        teardownStatus = ControlSessionAbandonOpen(fileContext);
         if (SessionId != NULL) {
             *SessionId = 0;
         }
-        return status;
+        /* The open failed; the teardown is part of the same definite result. If
+           detaching the endpoint also failed, report that instead of pretending
+           the device was returned to a clean state. */
+        return NT_SUCCESS(teardownStatus) ? status : teardownStatus;
     }
 
     /* Slots do not run without the direct endpoint, so a failed attach is a
        failed session rather than a session on the slow path. */
     status = ControlAttachMiniportEndpoint(fileContext);
     if (!NT_SUCCESS(status)) {
-        (VOID)ControlTransportRuntimeStop(
-            fileContext,
-            CTRL_SESSION_CLOSE_STAGE_TIMEOUT_MS);
-        WdfWaitLockAcquire(fileContext->SessionLock, NULL);
-        ControlCloseMiniportHandle(
-            fileContext,
-            CTRL_SESSION_CLOSE_STAGE_TIMEOUT_MS);
-        fileContext->SessionId = 0;
-        fileContext->LastHeartbeatTick = 0;
-        InterlockedExchange(&fileContext->State, CtrlSessionStateInvalid);
-        WdfWaitLockRelease(fileContext->SessionLock);
-        ControlSessionReleaseDeviceOpen(Context, FileObject);
+        (VOID)ControlTransportRuntimeStop(fileContext);
+        teardownStatus = ControlSessionAbandonOpen(fileContext);
         if (SessionId != NULL) {
             *SessionId = 0;
         }
-        return status;
+        return NT_SUCCESS(teardownStatus) ? status : teardownStatus;
     }
 
     WdfWaitLockAcquire(fileContext->SessionLock, NULL);
@@ -592,7 +409,6 @@ ControlSessionTryOpen(
 
 VOID
 ControlSessionCleanup(
-    _Inout_ PCTRL_DEVICE_CONTEXT Context,
     _In_ WDFFILEOBJECT FileObject
 )
 {
@@ -610,10 +426,13 @@ ControlSessionCleanup(
     }
 
     if (fileContext->SessionLock != NULL) {
-        ControlSessionClose(fileContext, CTRL_SESSION_CLOSE_NORMAL);
+        ControlSessionClose(fileContext);
     }
 
-    ControlSessionReleaseDeviceOpen(Context, FileObject);
+    /* 回收边界：这里（以及 watchdog）只回收会话——miniport 端点、runtime 和
+       target。设备打开归属属于 app 的 file object，由框架的独占打开在句柄
+       关闭、file object 删除时释放；本驱动没有任何路径把归属从活着的 file
+       object 转走，所以 watchdog 关闭会话后，设备要等该进程关闭句柄才可重开。 */
 }
 
 NTSTATUS
@@ -757,14 +576,6 @@ ControlSessionReleaseSlot(
     if (SessionContext == NULL) {
         return;
     }
-
-#if DBG
-    if (SessionContext->TestDropSlotRelease) {
-        /* Debug fault injection: keep the owner counted so the close
-           verification observes a residual instead of a clean drain. */
-        return;
-    }
-#endif
 
     if (InterlockedDecrement(&SessionContext->PendingSlotCount) == 0) {
         KeSetEvent(&SessionContext->PendingSlotZeroEvent, IO_NO_INCREMENT, FALSE);

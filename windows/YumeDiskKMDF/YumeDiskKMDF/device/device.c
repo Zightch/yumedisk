@@ -61,23 +61,21 @@ ControlAddDevice(
     }
 
     context = ControlGetContext(device);
-    ControlSessionInitialize(context);
-
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.ParentObject = device;
-    status = WdfSpinLockCreate(&attributes, &context->OpenLock);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;
     status = WdfSpinLockCreate(&attributes, &context->FriendlyNameLock);
-    if (NT_SUCCESS(status)) {
-        ControlFriendlyNameInitialize(context);
-        (void)ControlFriendlyNameRegister(context, WdfDriverWdmGetDriverObject(Driver));
-    } else {
-        context->FriendlyNameLock = NULL;
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    ControlFriendlyNameInitialize(context);
+    /* friendly-name 映射是控制设备承诺的能力：CreateDisk 带名字，PnP 通知
+       到达后把它写到对应磁盘上。注册失败意味着这个名字永远不会生效，所以
+       让 AddDevice 失败，而不是启动一个静默失去该能力的设备。 */
+    status = ControlFriendlyNameRegister(context, WdfDriverWdmGetDriverObject(Driver));
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchParallel);

@@ -2,7 +2,6 @@
 
 #include "slot/slot.h"
 #include "..\core\memory.h"
-#include "..\session\close\fault.h"
 
 #define CTRL_TRANSPORT_SLOT_POOL_HARD_LIMIT 1024
 #define CTRL_TRANSPORT_SYNC_POOL_HARD_LIMIT 256
@@ -36,10 +35,8 @@ struct _CTRL_TRANSPORT_RUNTIME {
     PCTRL_FILE_CONTEXT SessionContext;
     WDFSPINLOCK FreeListLock;
     WDFSPINLOCK SyncFreeListLock;
-    WDFSPINLOCK ActiveListLock;
     LIST_ENTRY FreeList;
     LIST_ENTRY SyncFreeList;
-    LIST_ENTRY ActiveList;
     KEVENT ActiveZeroEvent;
     volatile LONG State;
     volatile LONG ActiveCount;
@@ -130,7 +127,6 @@ ControlTransportRuntimeResetSlotRequest(
     SlotRequest->SlotType = YumeDiskSlotTypeInvalid;
     SlotRequest->DirectBuffer = NULL;
     SlotRequest->DirectBufferSize = 0;
-    SlotRequest->ActiveListed = FALSE;
     SlotRequest->CompletionState = 0;
     SlotRequest->CompletionStatus = STATUS_UNSUCCESSFUL;
     SlotRequest->ActiveToken = 0;
@@ -341,56 +337,27 @@ ControlTransportRuntimeDeleteLocks(
         Runtime->SyncFreeListLock = NULL;
     }
 
-    if (Runtime->ActiveListLock != NULL) {
-        WdfObjectDelete(Runtime->ActiveListLock);
-        Runtime->ActiveListLock = NULL;
-    }
-
     if (Runtime->FreeListLock != NULL) {
         WdfObjectDelete(Runtime->FreeListLock);
         Runtime->FreeListLock = NULL;
     }
 }
 
-/* 等待活动请求归零。TimeoutMs 是 debug 阶段的检测窗口；release 传
-   CTRL_WAIT_INFINITE_MS，表示没有截止时间。返回 FALSE 只会在 debug 的真实
-   超时发生。 */
+/* 等待活动请求归零。没有截止时间：等到 owner 结清为止。 */
 static
-BOOLEAN
+VOID
 ControlTransportRuntimeDrainActive(
-    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime,
-    _In_ ULONG TimeoutMs
+    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime
 )
 {
-    LARGE_INTEGER timeout;
-    PLARGE_INTEGER timeoutPtr;
-    NTSTATUS waitStatus;
-
-    if (InterlockedCompareExchange(&Runtime->ActiveCount, 0, 0) == 0) {
-        return TRUE;
+    while (InterlockedCompareExchange(&Runtime->ActiveCount, 0, 0) != 0) {
+        (VOID)KeWaitForSingleObject(
+            &Runtime->ActiveZeroEvent,
+            Executive,
+            KernelMode,
+            FALSE,
+            NULL);
     }
-
-    if (TimeoutMs == CTRL_WAIT_INFINITE_MS) {
-        timeoutPtr = NULL;
-    } else if (TimeoutMs == 0) {
-        timeout.QuadPart = 0;
-        timeoutPtr = &timeout;
-    } else {
-        timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000ll);
-        timeoutPtr = &timeout;
-    }
-    waitStatus = KeWaitForSingleObject(
-        &Runtime->ActiveZeroEvent,
-        Executive,
-        KernelMode,
-        FALSE,
-        timeoutPtr);
-    if (waitStatus == STATUS_TIMEOUT &&
-        InterlockedCompareExchange(&Runtime->ActiveCount, 0, 0) != 0) {
-        return FALSE;
-    }
-
-    return TRUE;
 }
 
 NTSTATUS
@@ -422,7 +389,6 @@ ControlTransportRuntimeStart(
     runtime->ActiveCount = 0;
     InitializeListHead(&runtime->FreeList);
     InitializeListHead(&runtime->SyncFreeList);
-    InitializeListHead(&runtime->ActiveList);
     KeInitializeEvent(&runtime->ActiveZeroEvent, NotificationEvent, TRUE);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
@@ -436,15 +402,6 @@ ControlTransportRuntimeStart(
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = FileObject;
     status = WdfSpinLockCreate(&attributes, &runtime->SyncFreeListLock);
-    if (!NT_SUCCESS(status)) {
-        ControlTransportRuntimeDeleteLocks(runtime);
-        ControlFree(runtime);
-        return status;
-    }
-
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.ParentObject = FileObject;
-    status = WdfSpinLockCreate(&attributes, &runtime->ActiveListLock);
     if (!NT_SUCCESS(status)) {
         ControlTransportRuntimeDeleteLocks(runtime);
         ControlFree(runtime);
@@ -481,8 +438,7 @@ ControlTransportRuntimeBeginClose(
 
 VOID
 ControlTransportRuntimeStop(
-    _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ ULONG TimeoutMs
+    _Inout_ PCTRL_FILE_CONTEXT Context
 )
 {
     PCTRL_TRANSPORT_RUNTIME runtime;
@@ -499,18 +455,7 @@ ControlTransportRuntimeStop(
     }
 
     InterlockedExchange(&runtime->State, CtrlTransportRuntimeClosing);
-    if (!ControlTransportRuntimeDrainActive(runtime, TimeoutMs)) {
-        /* Debug: the active table did not settle inside the detection window.
-           Release: TimeoutMs is infinite, so this is unreachable unless the
-           owner accounting itself is broken; the fault handler blocks instead
-           of leaking the runtime. */
-        ControlCloseFaultRecord(
-            Context,
-            CtrlCloseFaultTimeout,
-            CtrlCloseStageRuntimeStop,
-            STATUS_TIMEOUT,
-            InterlockedCompareExchange(&runtime->ActiveCount, 0, 0));
-    }
+    ControlTransportRuntimeDrainActive(runtime);
 
     InterlockedExchange(&runtime->State, CtrlTransportRuntimeStopped);
     ControlTransportRuntimeFreeSlotPool(runtime);
@@ -593,10 +538,6 @@ ControlTransportRuntimeAcquireSlotRequest(
 
     ControlTransportRuntimeResetSlotRequest(slotRequest);
     slotRequest->SessionContext = Context;
-    WdfSpinLockAcquire(runtime->ActiveListLock);
-    InsertTailList(&runtime->ActiveList, &slotRequest->PoolLink);
-    slotRequest->ActiveListed = TRUE;
-    WdfSpinLockRelease(runtime->ActiveListLock);
     *SlotRequest = slotRequest;
     return STATUS_SUCCESS;
 }
@@ -607,7 +548,6 @@ ControlTransportRuntimeReleaseSlotRequest(
 )
 {
     PCTRL_TRANSPORT_RUNTIME runtime;
-    BOOLEAN activeListed;
 
     if (SlotRequest == NULL) {
         return;
@@ -621,24 +561,13 @@ ControlTransportRuntimeReleaseSlotRequest(
 
     ControlTransportRuntimeClearPendingEventSlot(SlotRequest);
 
-    /* ActiveListed 只在活动表锁内变化。abandon 路径可能在释放线程之前把节点
-       移到自己的本地表并清掉标志；这时释放方既不能再次移除节点，也不能把
-       节点插进池表，否则会同时改写两条链。 */
-    WdfSpinLockAcquire(runtime->ActiveListLock);
-    activeListed = SlotRequest->ActiveListed;
-    if (activeListed) {
-        RemoveEntryList(&SlotRequest->PoolLink);
-        SlotRequest->ActiveListed = FALSE;
-    }
-    WdfSpinLockRelease(runtime->ActiveListLock);
-
+    /* 完成认领保证只有一个释放方。请求在被使用期间不属于任何链表，所以这里
+       把它放回池表一次就够，没有第二方会再移一次或再插一次。 */
     ControlTransportRuntimeResetSlotRequest(SlotRequest);
 
-    if (activeListed) {
-        WdfSpinLockAcquire(runtime->FreeListLock);
-        InsertTailList(&runtime->FreeList, &SlotRequest->PoolLink);
-        WdfSpinLockRelease(runtime->FreeListLock);
-    }
+    WdfSpinLockAcquire(runtime->FreeListLock);
+    InsertTailList(&runtime->FreeList, &SlotRequest->PoolLink);
+    WdfSpinLockRelease(runtime->FreeListLock);
 
     ControlTransportRuntimeDereferenceActive(runtime);
 }
@@ -775,32 +704,4 @@ ControlTransportRuntimeReleaseSyncCommandBuffer(
     WdfSpinLockRelease(runtime->SyncFreeListLock);
 
     ControlTransportRuntimeDereferenceActive(runtime);
-}
-
-VOID
-ControlTransportRuntimeAbandonSyncCommandBuffer(
-    _Inout_opt_ PCTRL_SYNC_COMMAND_BUFFER CommandBuffer
-)
-{
-    PCTRL_TRANSPORT_RUNTIME runtime;
-
-    if (CommandBuffer == NULL) {
-        return;
-    }
-
-    /* IoctlBuffer 与这个对象本身都不释放也不回池：挂起的 IRP 完成时还会写入
-       IoctlBuffer 和对象里的 IoStatus。事件对象由 IRP 自己持有引用，关闭句柄
-       不会提前回收。泄漏是有界的：只有超时路径会走到这里，每个对象只泄漏一次。 */
-    if (CommandBuffer->EventHandle != NULL) {
-        ZwClose(CommandBuffer->EventHandle);
-        CommandBuffer->EventHandle = NULL;
-    }
-    CommandBuffer->IoctlBuffer = NULL;
-
-    runtime = CommandBuffer->Runtime;
-    CommandBuffer->Runtime = NULL;
-    if (runtime != NULL) {
-        ControlTransportRuntimeDereferenceActive(runtime);
-    }
-    /* 故意不 ControlFree(CommandBuffer)：IRP 完成时写入 CommandBuffer->IoStatus。 */
 }

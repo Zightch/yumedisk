@@ -144,8 +144,6 @@
     <ClCompile Include="device\friendly_name.c" />
     <ClCompile Include="driver\main.c" />
     <ClCompile Include="session\session.c" />
-    <ClCompile Include="session\close\fault.c" />
-    <ClCompile Include="session\close\inject.c" />
     <ClCompile Include="transport\runtime.c" />
     <ClCompile Include="transport\miniport\miniport.c" />
     <ClCompile Include="transport\slot\slot.c" />
@@ -159,8 +157,6 @@
     <ClInclude Include="device\device.h" />
     <ClInclude Include="device\friendly_name.h" />
     <ClInclude Include="session\session.h" />
-    <ClInclude Include="session\close\fault.h" />
-    <ClInclude Include="session\close\inject.h" />
     <ClInclude Include="transport\runtime.h" />
     <ClInclude Include="transport\transport.h" />
     <ClInclude Include="transport\miniport\miniport.h" />

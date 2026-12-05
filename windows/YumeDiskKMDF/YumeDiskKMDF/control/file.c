@@ -9,11 +9,11 @@ ControlEvtFileCreate(
     _In_ WDFFILEOBJECT FileObject
 )
 {
-    PCTRL_DEVICE_CONTEXT context;
     NTSTATUS status;
 
-    context = ControlGetContext(Device);
-    status = ControlSessionTryOpen(context, FileObject, NULL);
+    UNREFERENCED_PARAMETER(Device);
+
+    status = ControlSessionTryOpen(FileObject, NULL);
     WdfRequestComplete(Request, status);
 }
 
@@ -22,12 +22,7 @@ ControlEvtFileCleanup(
     _In_ WDFFILEOBJECT FileObject
 )
 {
-    WDFDEVICE device;
-    PCTRL_DEVICE_CONTEXT context;
-
-    device = WdfFileObjectGetDevice(FileObject);
-    context = ControlGetContext(device);
-    ControlSessionCleanup(context, FileObject);
+    ControlSessionCleanup(FileObject);
 }
 
 VOID

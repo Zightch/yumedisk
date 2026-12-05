@@ -3,6 +3,8 @@
 
 #include "..\queue\lifecycle\lifecycle.h"
 #include "..\media\media.h"
+#include "..\core\job.h"
+#include "..\core\memory.h"
 
 #pragma warning(disable: 4100)
 #pragma warning(disable: 4189)
@@ -17,6 +19,9 @@ DiskFreeAdapterResources(
     ULONG index;
 
     extension = (PDEVICE_CONTEXT)DeviceExtension;
+    /* 先停生命周期作业槽：worker 可能在执行 Create/Remove，它会调用媒体
+       和数据面组件，所以必须排在它们停止之前。 */
+    DiskShutdownJobWorker(extension);
     DiskShutdownMediaWorker(extension);
     DiskShutdownFlushWorker(extension);
     DiskCompleteAllPending(DeviceExtension, STATUS_DEVICE_DOES_NOT_EXIST);
@@ -220,44 +225,32 @@ DiskHandlePnpRequest(
     case StorSurpriseRemoval:
     case StorStopDevice:
     {
-        /* 系统把该 unit 移除了（任务栏“安全删除硬件”/PnP remove）：在同一个
-           结算入口里完成在途 I/O，并交付/暂存 TargetRemoved 事件，让应用把
-           盘转回未挂载。与 CreateDisk 复用 target 用 LifecycleBusy 互斥；
-           拿不到栅栏说明建盘正在进行，这次通知属于旧实例，直接跳过。 */
-        PYUME_DISK disk;
-        UINT64 instance;
-        YUMEDISK_DISK_EVENT eventRecord;
-
-        disk = &extension->Disk[targetId];
-        if (DiskTryAcquireTargetLifecycle(disk)) {
-            instance = DiskSnapshotInstance(disk);
-            /* SystemConfirmed 为 0 说明新实例还没被系统枚举过：这条系统
-               移除只能属于上一个实例，跳过结算和事件，避免清掉新盘的
-               在途 I/O。 */
-            if (disk->Configured &&
-                disk->Present &&
-                InterlockedCompareExchange(&disk->SystemConfirmed, 0, 0) != 0 &&
-                DiskInstanceIsCurrent(disk, instance)) {
-                RtlZeroMemory(&eventRecord, sizeof(eventRecord));
-                eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
-                DiskCompleteTargetPendingWithEvent(
-                    DeviceExtension,
-                    targetId,
-                    instance,
-                    STATUS_DEVICE_DOES_NOT_EXIST,
-                    &eventRecord);
-            }
-            DiskReleaseTargetLifecycle(disk);
+        /* 系统把该 unit 移除了（任务栏“安全删除硬件”/PnP remove）。槽上有作业
+           就返回 BUSY：端口驱动会无限重试这条请求（Storport Queue
+           Management），既不丢通知，也不在 HwStartIo 里等。槽空闲就地结算。 */
+        if (DiskJobSlotBusy(extension, targetId)) {
+            Srb->SrbStatus = SRB_STATUS_BUSY;
+            StorPortNotification(RequestComplete, DeviceExtension, Srb);
+            return TRUE;
         }
+
+        DiskSettleSystemRemove(extension, targetId);
         break;
     }
     case StorStartDevice:
         /* 系统已经为这个实例创建/启动 unit：从这里起，移除通知可能是
-           新盘的，不再按“旧实例”丢弃。 */
+           新盘的，不再按“旧实例”丢弃。PnP 请求不带实例号，这条契约是
+           SystemConfirmed 归属判断的唯一依据；写入必须和 CreateDisk 的
+           复位（同样在 InstanceLock 内清 0）串行，否则旧实例的枚举落笔会
+           把新盘标成已确认。 */
         if (targetId < extension->MaxTargets) {
-            InterlockedExchange(
-                &extension->Disk[targetId].SystemConfirmed,
-                1);
+            PYUME_DISK disk;
+            KIRQL oldIrql;
+
+            disk = &extension->Disk[targetId];
+            KeAcquireSpinLock(&disk->InstanceLock, &oldIrql);
+            InterlockedExchange(&disk->SystemConfirmed, 1);
+            KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
         }
         break;
     case StorQueryResourceRequirements:
@@ -307,14 +300,17 @@ DiskUnitControl(
     case ScsiUnitSurpriseRemoval:
     {
         /* 系统把该 LUN 从总线上移除（任务栏“安全删除硬件”、设备管理器
-           卸载等）时 StorPort 走 HwUnitControl 通知，不走 PnP SRB。和 PnP
-           移除一样走唯一的结算入口，并受 LifecycleBusy 保护：建盘正在进行
-           时这次通知属于旧实例，跳过结算但仍向 StorPort 报成功。 */
+           卸载等）时 StorPort 走 HwUnitControl 通知，不走 PnP SRB。这个回调
+           是同步的、不能“稍后完成”，所以在 PASSIVE 上下等作业槽做完——等的
+           是驱动自己的 worker。
+           边界（C2，接受）：作业执行体最终会回调进 KMDF（完成 detach 的
+           posted 批），那条链在驱动之外；这里接受“同步回调可能被一次外部
+           完成拖住”，不为它加超时。 */
         PSTOR_ADDRESS address;
         PSTOR_ADDR_BTL8 btl8;
-        PYUME_DISK disk;
-        UINT64 instance;
-        YUMEDISK_DISK_EVENT eventRecord;
+        KEVENT done;
+        PYUME_JOB job;
+        NTSTATUS submitStatus;
 
         address = (PSTOR_ADDRESS)Parameters;
         if (address == NULL ||
@@ -331,28 +327,23 @@ DiskUnitControl(
             return ScsiUnitControlUnsuccessful;
         }
 
-        disk = &extension->Disk[btl8->Target];
-        if (DiskTryAcquireTargetLifecycle(disk)) {
-            instance = DiskSnapshotInstance(disk);
-            /* SystemConfirmed 为 0 说明新实例还没被系统枚举过：这条系统
-               移除只能属于上一个实例，跳过结算和事件，避免清掉新盘的
-               在途 I/O。 */
-            if (disk->Configured &&
-                disk->Present &&
-                InterlockedCompareExchange(&disk->SystemConfirmed, 0, 0) != 0 &&
-                DiskInstanceIsCurrent(disk, instance)) {
-                RtlZeroMemory(&eventRecord, sizeof(eventRecord));
-                eventRecord.EventKind = YumeDiskDiskEventTargetRemoved;
-                DiskCompleteTargetPendingWithEvent(
-                    DeviceExtension,
-                    btl8->Target,
-                    instance,
-                    STATUS_DEVICE_DOES_NOT_EXIST,
-                    &eventRecord);
-            }
-            DiskReleaseTargetLifecycle(disk);
+        job = NULL;
+        KeInitializeEvent(&done, NotificationEvent, FALSE);
+        submitStatus = DiskSubmitSystemRemove(
+            extension,
+            btl8->Target,
+            &done,
+            &job);
+        if (submitStatus != STATUS_PENDING) {
+            return ScsiUnitControlUnsuccessful;
         }
-        return ScsiUnitControlSuccess;
+
+        KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
+        submitStatus = job->Status;
+        DiskFree(job);
+        return NT_SUCCESS(submitStatus)
+            ? ScsiUnitControlSuccess
+            : ScsiUnitControlUnsuccessful;
     }
     case ScsiUnitQueryBusType:
     {
@@ -529,8 +520,9 @@ DiskStartStorageRequest(
 
         if (outstanding) {
             /* HwStartIo 在 DISPATCH 不能阻塞：SRB 保持 pending，由 flush
-               worker 在 PASSIVE 等旧实例的 DIRECT ACK 拷贝结束（整次等待
-               共享一个 5 秒 deadline）后完成。等不到就按失败完成，绝不把
+               worker 在 PASSIVE 等旧实例的 DIRECT ACK 拷贝结束（完成方在
+               DiskSettleWriteAckRange 结束时发信号，没有 deadline）后完成。
+               只有入队失败或 IRQL 不允许等待时才按失败完成，绝不把
                “旧写还能改介质”的 reset 报成成功。 */
             Srb->SrbStatus = SRB_STATUS_PENDING;
             if (!DiskQueueDirectAckBarrierSrb(
@@ -643,8 +635,14 @@ DiskInitializeAdapter(
     RtlZeroMemory(extension, sizeof(*extension));
     extension->MaxTargets = YUMEDISK_MAX_TARGETS;
 
+    /* 写队列进度事件必须在 flush worker 启动之前就绪：worker 一被创建就
+       可能开始等排空/拷贝信号。两个事件的分工见 defs.h。 */
+    KeInitializeEvent(&extension->FlushProgressEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&extension->DirectCopyResetEvent, NotificationEvent, FALSE);
+
     /* 实验开关：HwFindAdapter 里读到后会被这里清零，所以放在这里读。 */
     DiskInitializeFlushWorker(extension);
+    DiskInitializeJobWorker(extension);
 
     KeInitializeSpinLock(&extension->SessionLock);
     KeInitializeSpinLock(&extension->ControlEndpointLock);
@@ -707,16 +705,18 @@ DiskResetBus(
         &copyWatermark);
     if (outstanding) {
         /* DIRECT ACK 的锁外拷贝在提交者进程上下文的 PASSIVE 上运行；回到
-           PASSIVE 才能等它。整次等待共享一个 5 秒 deadline；若这个回调实际
-           运行在 DISPATCH（或有拷贝超时），返回 FALSE 表示复位没有完成——
-           不能把可能还在写介质的复位报成功。 */
+           PASSIVE 才能等它。没有 deadline：推进方是驱动自己的拷贝结束点
+           （DiskSettleWriteAckRange），拷贝有界、页已锁。这里用自己的
+           DirectCopyResetEvent，和 flush worker 的屏障互不清掉对方的唤醒。
+           IRQL 不允许等待时返回 FALSE 表示复位没有完成——不能把可能还在
+           写介质的复位报成功。 */
         if (KeGetCurrentIrql() >= DISPATCH_LEVEL ||
             !DiskWaitDirectAckCopiesIdle(
                 extension,
                 YUME_FLUSH_ALL_TARGETS,
                 0ull,
                 copyWatermark,
-                YUME_DIRECT_ACK_COPY_TIMEOUT_MS)) {
+                &extension->DirectCopyResetEvent)) {
             UNREFERENCED_PARAMETER(PathId);
             return FALSE;
         }

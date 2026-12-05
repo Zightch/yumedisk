@@ -80,30 +80,6 @@ DiskDeactivateTarget(
     _In_ ULONG TargetId
 );
 
-/* 生命周期栅栏：CreateDisk 与宿主的 RemoveDisk/系统移除互斥。返回 FALSE
-   表示旧的移除还在进行，调用者不要改动 target 状态。 */
-BOOLEAN
-DiskTryAcquireTargetLifecycle(
-    _Inout_ PYUME_DISK Disk
-);
-
-VOID
-DiskReleaseTargetLifecycle(
-    _Inout_ PYUME_DISK Disk
-);
-
-/* 清扫专用：一次取全部可用 target 的生命周期栅栏，all-or-nothing。返回
-   FALSE 表示没有取到，已经取得的栅栏已全部释放，调用方按 BUSY 重试。 */
-BOOLEAN
-DiskTryAcquireAllTargetLifecycles(
-    _Inout_ PDEVICE_CONTEXT Extension
-);
-
-VOID
-DiskReleaseAllTargetLifecycles(
-    _Inout_ PDEVICE_CONTEXT Extension
-);
-
 BOOLEAN
 DiskTryMarkPendingDataChangedUa(
     _Inout_ PYUME_DISK Disk

@@ -142,6 +142,9 @@ DiskCompleteTargetPendingInternal(
     }
     disk->Queue.PendingWriteCount = 0;
     disk->Queue.WriteSlotPayloadBytes = 0;
+    /* 整个 target 的写被摘走：等排空的一方（flush worker）可能正等在这些
+       写离开队列的信号上，这里补一次。 */
+    DiskSignalFlushProgress(extension);
     KeReleaseSpinLock(&disk->Queue.WriteQueueLock, oldIrql);
 
     KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
@@ -155,12 +158,21 @@ DiskCompleteTargetPendingInternal(
 
     while (!IsListEmpty(&readBatches)) {
         PYUME_READ_BATCH batch;
+        PYUMEDISK_READ_BATCH_RESULT result;
+        NTSTATUS resultStatus;
 
         batch = CONTAINING_RECORD(RemoveHeadList(&readBatches), YUME_READ_BATCH, Link);
-        ((PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)batch->ResultVa)->EventCount =
-            batch->NextSlot;
-        ((PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)batch->ResultVa)->PendingReadCount = 0;
-        DiskCompleteSlot(DeviceExtension, &batch->Owner, IoStatus);
+        /* 结果头写在应用输出缓冲里：直连端点上那是提交进程的用户地址，
+           失效按缓冲错误完成，不让缺页进蓝屏。 */
+        resultStatus = IoStatus;
+        result = (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)batch->ResultVa;
+        __try {
+            result->EventCount = batch->NextSlot;
+            result->PendingReadCount = 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            resultStatus = STATUS_INVALID_USER_BUFFER;
+        }
+        DiskCompleteSlot(DeviceExtension, &batch->Owner, resultStatus);
         DiskFree(batch);
     }
 
@@ -332,12 +344,18 @@ DiskCompleteDetachedPostedBatches(
     while (!IsListEmpty(ReadBatches)) {
         PYUME_READ_BATCH batch;
         PYUMEDISK_READ_BATCH_RESULT result;
+        NTSTATUS resultStatus;
 
         batch = CONTAINING_RECORD(RemoveHeadList(ReadBatches), YUME_READ_BATCH, Link);
+        resultStatus = Status;
         result = (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)batch->ResultVa;
-        result->EventCount = batch->NextSlot;
-        result->PendingReadCount = 0;
-        DiskCompleteSlot(DeviceExtension, &batch->Owner, Status);
+        __try {
+            result->EventCount = batch->NextSlot;
+            result->PendingReadCount = 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            resultStatus = STATUS_INVALID_USER_BUFFER;
+        }
+        DiskCompleteSlot(DeviceExtension, &batch->Owner, resultStatus);
         DiskFree(batch);
     }
 

@@ -21,7 +21,11 @@ DiskComputeWritePayloadBytes(
     _In_ ULONG SlotCapacity
 );
 
-VOID
+/* 往应用读批的输出缓冲里写一格事件。直连端点上这块缓冲是提交进程的用户
+   地址，映射可能失效：异常在函数内转成 FALSE，调用方按缓冲错误收口。
+   调用者持有 ReadQueueLock（批在锁内摘出/放回，事件字节必须在批重新可见
+   之前落地）。 */
+BOOLEAN
 DiskWriteReadSlotEvent(
     _Out_ PYUMEDISK_READ_SLOT_EVENT EventRecord,
     _In_ UINT32 TargetId,

@@ -287,7 +287,7 @@ DiskHandleSubmitEventSlotIoctl(
     }
 
     disk = &extension->Disk[slotDescriptor->TargetId];
-    if (!disk->Present || !disk->Configured) {
+    if (!DiskIsPresent(disk) || !disk->Configured) {
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
@@ -299,7 +299,7 @@ DiskHandleSubmitEventSlotIoctl(
 
     status = STATUS_PENDING;
     KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
-    if (disk->Removing || !disk->Present || !disk->Configured) {
+    if (DiskIsRemoving(disk) || !DiskIsPresent(disk) || !disk->Configured) {
         /* 入口检查通过后 target 刚被移除：不再挂新的 event slot，避免漏在
            移除清扫和本次提交之间。 */
         status = STATUS_DEVICE_NOT_CONNECTED;

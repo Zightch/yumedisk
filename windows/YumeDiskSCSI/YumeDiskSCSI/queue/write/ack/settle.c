@@ -130,6 +130,7 @@ DiskSettleWriteAckRange(
                 InterlockedExchange(&request->Queued, FALSE);
                 Disk->Queue.PendingWriteCount--;
                 DiskResetWriteSlotShapeLocked(&Disk->Queue);
+                DiskSignalFlushProgress(Extension);
                 /* 还有拷贝或排水片段在使用 request / Srb->DataBuffer 时不能
                    完成 SRB：只归还队列所有权引用，最后一个持有者按这里写好
                    的 FinalStatus 完成。两个计数都只在本锁内增减，读到 0 就
@@ -152,6 +153,7 @@ DiskSettleWriteAckRange(
                 InterlockedExchange(&request->Queued, FALSE);
                 Disk->Queue.PendingWriteCount--;
                 DiskResetWriteSlotShapeLocked(&Disk->Queue);
+                DiskSignalFlushProgress(Extension);
                 if (request->DrainFragments == 0) {
                     completedRequest = request;
                 } else {
@@ -199,6 +201,10 @@ DiskSettleWriteAckRange(
                 RemoveEntryList(&request->CopyLink);
                 request->CopyTracked = FALSE;
             }
+            /* 这个请求的锁外拷贝全部落地、已经离开 DirectCopyRequests：
+               叫醒等 DIRECT ACK 屏障的两方（flush worker 与 HwResetBus）。
+               推进方就是这里，不再靠 1 ms 轮询去看计数有没有归零。 */
+            DiskSignalDirectCopyProgress(Extension);
 
             if (InterlockedCompareExchange(&request->Queued, TRUE, TRUE) == TRUE) {
                 if (request->AckedCount == request->TotalSeq) {

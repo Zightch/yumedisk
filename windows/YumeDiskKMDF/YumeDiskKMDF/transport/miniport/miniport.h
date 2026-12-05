@@ -14,12 +14,11 @@ ControlAttachMiniportEndpoint(
     _Inout_ PCTRL_FILE_CONTEXT Context
 );
 
-/* 把控制端点还给 miniport。TimeoutMs 是 debug 阶段的检测窗口；release 传
-   CTRL_WAIT_INFINITE_MS。超时返回 STATUS_TIMEOUT，调用方按关闭故障处理。 */
+/* 把控制端点还给 miniport。没有等待上限；返回 detach 的确定结果，非
+   STATUS_SUCCESS 表示 miniport 可能仍持有会话端点。 */
 NTSTATUS
 ControlDetachMiniportEndpoint(
-    _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ ULONG TimeoutMs
+    _Inout_ PCTRL_FILE_CONTEXT Context
 );
 
 NTSTATUS
@@ -31,31 +30,16 @@ ControlProxyCommand(
     _Out_ ULONG* BytesReturned
 );
 
-/* Synchronous direct call: the miniport runs the command on this thread and
-   never defers it, so the caller gets the finished message back before this
-   returns. Used by commands that do not own a slot (write acks). */
+/* 先 detach 再关闭 miniport 句柄。返回 detach 的状态；失败不能被当成成功。 */
 NTSTATUS
-ControlSubmitSyncMessage(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _Inout_updates_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
-    _In_ ULONG MessageSize,
-    _Out_ ULONG* BytesReturned
-);
-
-/* 先 detach 再关闭 miniport 句柄。TimeoutMs 是 debug 阶段的检测窗口；
-   release 传 CTRL_WAIT_INFINITE_MS。detach 超时由关闭故障路径处理。 */
-VOID
 ControlCloseMiniportHandle(
-    _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ ULONG TimeoutMs
+    _Inout_ PCTRL_FILE_CONTEXT Context
 );
 
-/* 有界关闭消息：TimeoutMs 为 debug 检测窗口，CTRL_WAIT_INFINITE_MS 表示
-   release 的无限等待，0 表示只检查一次完成状态。本函数不注册完成例程、
-   不释放 IRP：I/O manager 在 IRP 完成时写 IoStatus、signal DoneEvent 并
-   释放 IRP。超时返回 STATUS_TIMEOUT，消息内存留给 IRP 使用。 */
+/* 发一次关闭清扫并等它完成。没有等待上限，没有重发：本函数不注册完成
+   例程、不释放 IRP，I/O manager 在 IRP 完成时写 IoStatus、signal DoneEvent
+   并释放 IRP。 */
 NTSTATUS
-ControlSendSessionCleanupBounded(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ ULONG TimeoutMs
+ControlSendSessionCleanup(
+    _In_ PCTRL_FILE_CONTEXT Context
 );

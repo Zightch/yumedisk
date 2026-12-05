@@ -23,7 +23,6 @@ DiskHandleReadBatchIoctl(
     PYUME_DISK disk;
     PYUMEDISK_READ_BATCH request;
     PYUMEDISK_READ_BATCH_ACK acks;
-    PYUMEDISK_READ_BATCH_RESULT result;
     ULONG payloadOffsetFloor;
     ULONG failureCount;
     NTSTATUS firstFailure;
@@ -53,7 +52,6 @@ DiskHandleReadBatchIoctl(
 
     disk = &extension->Disk[Message->Header.TargetId];
     acks = (PYUMEDISK_READ_BATCH_ACK)(request + 1);
-    result = (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)request->KernelVa;
     failureCount = 0;
     firstFailure = STATUS_SUCCESS;
 
@@ -104,10 +102,28 @@ DiskHandleReadBatchIoctl(
 
     }
 
-    result->EventCount = 0;
-    result->AckFailureCount = failureCount;
-    result->AckFailureStatus = firstFailure;
-    result->PendingReadCount = 0;
+    /* 结果头写在应用的输出缓冲里：直连端点上 KernelVa 是提交进程的用户
+       地址，失效时按缓冲错误返回，不让缺页进蓝屏。ack 的结算在
+       DiskApplyReadAck 里已经按每条范围的结果记账，这里失败只影响应用
+       读到的汇总。 */
+    {
+        NTSTATUS resultStatus;
+        PYUMEDISK_READ_BATCH_RESULT result;
+
+        resultStatus = STATUS_SUCCESS;
+        result = (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)request->KernelVa;
+        __try {
+            result->EventCount = 0;
+            result->AckFailureCount = failureCount;
+            result->AckFailureStatus = firstFailure;
+            result->PendingReadCount = 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            resultStatus = STATUS_INVALID_USER_BUFFER;
+        }
+        if (!NT_SUCCESS(resultStatus)) {
+            return resultStatus;
+        }
+    }
 
     if (request->SlotCount == 0) {
         DiskFlushReadBatches(DeviceExtension, (UCHAR)Message->Header.TargetId);
@@ -139,7 +155,7 @@ DiskHandleReadBatchIoctl(
         KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
         /* 入口检查通过后 target 可能刚被移除：在入队锁内复查，保证要么先入队
            被移除路径清扫，要么在这里被拒绝，不会漏在两者之间。 */
-        if (disk->Removing || !disk->Present || !disk->Configured) {
+        if (DiskIsRemoving(disk) || !DiskIsPresent(disk) || !disk->Configured) {
             KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
             DiskFree(batch);
             return STATUS_DEVICE_NOT_CONNECTED;

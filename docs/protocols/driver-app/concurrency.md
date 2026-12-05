@@ -133,10 +133,10 @@ zero 事件上，避免与 slot completion 形成等待环。release 没有超�
 摘要：
 
 - 关闭开始后拒绝新提交；target 先停用，再结算 pending SRB、事件槽和 posted 批。
-- debug/checked 构建按阶段检测，违约时填 `CTRL_CLOSE_FAULT` 快照并 bugcheck
-  （`0xE2, 'YDCF', reason, stage, snapshot`）；SCSI sweep 残留用 `0xE2, 'YDCS'`。
-- release 构建使用无限等待，没有超时兜底、没有请求保留、没有自触发 bugcheck；
+- **所有构建**都使用无限等待：没有超时兜底、没有请求保留、没有自触发 bugcheck；
   清理真的卡死时表现为硬挂（打不开、退不掉、重启卡住、只能断电）。
+- 唯一的 debug-only 检查是 SCSI sweep 的残留断言：`0xE2, 'YDCS', target, residualMask`；
+  它只核对结果，不改变等待语义。
 - 写批的 `InFlight`、写请求的 `DirectCopiesPending` / `DrainFragments` 和 target
   实例号规则属于 `I2`/`I5`，具体约束见契约文档的踩坑清单。
 

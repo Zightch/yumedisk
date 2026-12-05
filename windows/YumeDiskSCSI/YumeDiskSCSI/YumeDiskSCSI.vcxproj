@@ -145,6 +145,7 @@
   <ItemGroup>
     <ClCompile Include="adapter\adapter.c" />
     <ClCompile Include="control\control.c" />
+    <ClCompile Include="core\job.c" />
     <ClCompile Include="core\memory.c" />
     <ClCompile Include="core\protocol.c" />
     <ClCompile Include="driver\main.c" />
@@ -177,6 +178,7 @@
     <ClInclude Include="adapter\adapter.h" />
     <ClInclude Include="control\control.h" />
     <ClInclude Include="core\defs.h" />
+    <ClInclude Include="core\job.h" />
     <ClInclude Include="core\memory.h" />
     <ClInclude Include="core\protocol.h" />
     <ClInclude Include="queue\event\event.h" />

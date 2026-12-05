@@ -15,10 +15,6 @@ typedef struct _CTRL_ASYNC_SLOT_REQUEST {
     size_t DirectBufferSize;
     PUCHAR MessageBuffer;
     ULONG MessageBufferSize;
-    /* TRUE while PoolLink sits in the active list. The close path moves the
-       entry out under ActiveListLock and clears the flag, so a racing normal
-       release never removes the same node twice. */
-    BOOLEAN ActiveListed;
     /* Handshake with the completion callback of the control endpoint:
        0 = the submit path owns the object and is still inside submit(); the
            callback may record its result but must not complete or pool it;
@@ -43,10 +39,9 @@ typedef struct _CTRL_SYNC_COMMAND_BUFFER {
     HANDLE EventHandle;
     PUCHAR IoctlBuffer;
     ULONG IoctlBufferSize;
-    /* Owns the IO_STATUS_BLOCK handed to the possibly-pending IRP. It lives in
-       this pooled object (and in the abandoned object, which is never freed)
-       because the I/O manager writes it when the IRP completes, which may be
-       after the waiter has timed out. */
+    /* Owns the IO_STATUS_BLOCK handed to the possibly-pending IRP. The I/O
+       manager writes it when the IRP completes, so it lives in this pooled
+       object rather than on the caller's stack. */
     IO_STATUS_BLOCK IoStatus;
 } CTRL_SYNC_COMMAND_BUFFER, *PCTRL_SYNC_COMMAND_BUFFER;
 
@@ -61,13 +56,10 @@ ControlTransportRuntimeBeginClose(
     _Inout_ PCTRL_FILE_CONTEXT Context
 );
 
-/* 停止 runtime。TimeoutMs 是 debug 阶段的检测窗口；release 传
-   CTRL_WAIT_INFINITE_MS。活动请求归零后释放池、锁和 runtime；debug 超时由
-   fault 路径 bugcheck，release 没有超时路径。 */
+/* 停止 runtime：活动请求归零后释放池、锁和 runtime。没有截止时间。 */
 VOID
 ControlTransportRuntimeStop(
-    _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ ULONG TimeoutMs
+    _Inout_ PCTRL_FILE_CONTEXT Context
 );
 
 NTSTATUS
@@ -98,13 +90,5 @@ ControlTransportRuntimeAcquireSyncCommandBuffer(
 
 VOID
 ControlTransportRuntimeReleaseSyncCommandBuffer(
-    _Inout_opt_ PCTRL_SYNC_COMMAND_BUFFER CommandBuffer
-);
-
-/* 同步命令超时后使用：IRP 可能仍会写入 IoctlBuffer 和对象内的 IoStatus，因此
-   不回池、不释放缓冲区，也不释放这个对象，只关闭事件句柄、丢弃引用并扣活动
-   计数。泄漏是有界的：每个超时命令泄漏一次。 */
-VOID
-ControlTransportRuntimeAbandonSyncCommandBuffer(
     _Inout_opt_ PCTRL_SYNC_COMMAND_BUFFER CommandBuffer
 );

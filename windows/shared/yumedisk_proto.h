@@ -7,6 +7,11 @@
     (YUMEDISK_MAX_USABLE_TARGET_ID - YUMEDISK_MIN_TARGET_ID + 1u)
 #define YUMEDISK_DEFAULT_SECTOR_SIZE 512u
 #define YUMEDISK_MINIPORT_CONTROL_CODE 0x8001u
+/* 端口驱动的超时记录。生命周期命令（建盘/拆盘/清扫）的 SRB 现在会挂起，
+   交给作业槽的 worker 完成，所以这个值真的会生效：超过它端口驱动会把 SRB
+   判超时。它是平台侧的兜底，不是驱动自己的活性判断——驱动不依赖它，作业由
+   worker 有界完成。取 0 的含义未在公开文档中定义（文档只说明"请求可以执行
+   的秒数"），不用未定义语义。 */
 #define YUMEDISK_MINIPORT_TIMEOUT_SEC 3600u
 #define YUMEDISK_SESSION_CLOSE_FLAG 0x00000001u
 #define YUMEDISK_FRIENDLY_NAME_MAX_CHARS 128u

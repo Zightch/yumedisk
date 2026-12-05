@@ -135,7 +135,10 @@ typedef struct _YUME_DISK_MEDIA_WORKER {
        水位扫描都在同一把锁下，reset 不会漏掉“已决定拷贝、还没开始拷”的窗口。
        target 复用不清这条链：旧实例的请求即使已经离开 PendingWrites，也留在
        这里直到最后一个拷贝结束；等待端按请求的 EventId 水位过滤，复位之后才
-       被应用的写（EventId 更大）不会算进上一次等待。 */
+       被应用的写（EventId 更大）不会算进上一次等待。
+       请求离开这条链（DirectCopiesPending 归零）时，结算点在 WriteQueueLock
+       内调用 DiskSignalDirectCopyProgress 唤醒等待方；屏障没有 deadline，
+       推进方就是这里。 */
     LIST_ENTRY DirectCopyRequests;
     /* worker 对队头只标记 Started 而不摘下，拷贝完成后才摘除：排空水位
        检查因此能看到正在拷贝的那一笔。 */
@@ -154,6 +157,19 @@ typedef struct _YUME_DISK_MEDIA_WORKER {
     WORK_QUEUE_ITEM StartWork;
     KEVENT StartEvent;
 } YUME_DISK_MEDIA_WORKER, *PYUME_DISK_MEDIA_WORKER;
+
+/* 每个 target 的生命周期状态。它是 Present / Removing 的唯一来源：
+   - Present  == (State == YumeTargetReady)
+   - Removing == (State == YumeTargetRemoving || State == YumeTargetAbandoned)
+   状态只在作业执行体里转移（见 core/job.c），写入一律在 InstanceLock 内。
+   读入口可以在任何 IRQL 直接读（对齐的 LONG 读是原子的）。 */
+typedef enum _YUME_TARGET_STATE {
+    YumeTargetEmpty = 0,   /* 没有盘，没有作业 */
+    YumeTargetCreating,    /* 建盘作业执行中 */
+    YumeTargetReady,       /* 盘可用 */
+    YumeTargetRemoving,    /* 拆盘作业执行中 */
+    YumeTargetAbandoned,   /* 适配器停止/意外移除，等待清空 */
+} YUME_TARGET_STATE;
 
 typedef struct _YUME_DISK {
     UINT64 Size;
@@ -200,25 +216,24 @@ typedef struct _YUME_DISK {
        DEVICE_CONTEXT.Disk[] 里，没有现成的反向指针。 */
     PVOID DeviceExtension;
     BOOLEAN Configured;
-    BOOLEAN Present;
-    /* Target 正在被宿主拆除：读写入口看到它就拒绝新请求。由 CreateDisk
-       在复用 target 时清掉。 */
-    volatile LONG Removing;
+    /* 生命周期状态。Present / Removing 由它派生，不再单独维护；写入只在
+       作业执行体里进行，且一律在 InstanceLock 内。 */
+    volatile LONG State;
     /* 实例号：每次 CreateDisk 复用 target 时递增。按 TargetId 异步到达的
        结算、事件投递和弹出清理先在 InstanceLock 下取快照/复查；旧实例的
        迟到操作看到实例号已变，只完成自己持有的对象，不再改动新盘的队列
        和事件。 */
     KSPIN_LOCK InstanceLock;
     volatile LONG64 Instance;
-    /* 生命周期忙标志：CreateDisk 与宿主的 RemoveDisk 互斥；系统移除
-       （PnP SRB / HwUnitControl）处理期间它也保持占用。CreateDisk 遇到
-       旧的移除还在进行时直接返回 STATUS_DEVICE_BUSY，不去等，避免在
-       HwStartIo 里阻塞。 */
-    volatile LONG LifecycleBusy;
-    /* 系统已经枚举到这个实例（INQUIRY / PnP start）。CreateDisk 之后、系统
-       第一次枚举之前的移除通知只能属于上一个实例：PnP 请求不带实例号，
-       用这个标记把迟到的旧移除挡在新盘之外。由 InstanceLock 串行化递增，
-       枚举/移除路径用 Interlocked 读写。 */
+    /* 系统已经枚举到这个实例（INQUIRY / PnP start）。PnP 移除通知和 SCSI
+       INQUIRY 都不带实例号，驱动无法从通知本身知道它属于哪一代实例；这条
+       契约是唯一依据：CreateDisk 递增实例号时在这里清 0，之后第一次
+       INQUIRY / PnP start 重新置 1，所以“在新实例被枚举之前到达的移除
+       通知属于上一个实例”。全部写入（重置和置位）都在 InstanceLock 内完成，
+       读方在同一把锁内连同实例号一起取快照：看到的永远是某一代实例的确定
+       状态，不会读到复位与置位交错的中间态。
+       已知边界：旧实例迟到的 INQUIRY 与新实例的第一次枚举在协议上不可区分，
+       两者落到同一个标志位；这是 PnP 通知不带实例号带来的，本层不另加推理。 */
     volatile LONG SystemConfirmed;
     /* 弹出（START STOP UNIT, LoEj=1）已经在等待排空和接管 ack：新写在这里
        被拒绝，排空计数因此只会减少，弹出不会被持续到达的写拖住。成功后
@@ -264,6 +279,26 @@ DiskIsEjectPending(
 )
 {
     return Disk->EjectPending != 0;
+}
+
+/* Present / Removing 的派生读法：State 是唯一来源。 */
+static __inline
+BOOLEAN
+DiskIsPresent(
+    _In_ const PYUME_DISK Disk
+)
+{
+    return Disk->State == YumeTargetReady;
+}
+
+static __inline
+BOOLEAN
+DiskIsRemoving(
+    _In_ const PYUME_DISK Disk
+)
+{
+    return Disk->State == YumeTargetRemoving ||
+           Disk->State == YumeTargetAbandoned;
 }
 
 /* 零表示“不校验实例”，只用于 session close / bus reset 这类覆盖全部 target
@@ -319,8 +354,9 @@ typedef struct _YUME_FLUSH_REQUEST {
     UINT64 CopyWatermark;
     BOOLEAN Stop;
     /* reset/abort 的 DIRECT ACK 拷贝屏障：flush worker 在 PASSIVE 上等该
-       target 的旧实例拷贝结束，再完成 reset SRB。超时就按失败完成，不把
-       “还会改介质”的 reset 报成成功。 */
+       target 的旧实例拷贝结束，再完成 reset SRB。这段拷贝由驱动自己同步
+       执行、有界，所以没有 deadline：完成方在请求离开 DirectCopyRequests
+       时给出确定信号（事件）。只有 IRQL 不允许等待时按失败完成。 */
     BOOLEAN WaitDirectAckCopies;
 } YUME_FLUSH_REQUEST, *PYUME_FLUSH_REQUEST;
 
@@ -348,6 +384,41 @@ typedef struct _YUME_MEDIA_REQUEST {
     UINT64 DirectSeq;
 } YUME_MEDIA_REQUEST, *PYUME_MEDIA_REQUEST;
 
+/* 生命周期作业。每 adapter 一个 PASSIVE worker 串行执行；提交方只入队，
+   不等待。SRB 作业由 worker 在完成后 RequestComplete；非 SRB 调用方（下一轮
+   HwUnitControl 那种 PASSIVE 上下文）用 Done 事件等自己的作业。
+   YumeJobSystemRemove 留给 PnP 接线（下一轮）：目前只有 kind 和 Event
+   字段，没有执行体和提交入口。 */
+typedef enum _YUME_JOB_KIND {
+    YumeJobCreate = 0,
+    YumeJobRemove,
+    YumeJobRemoveAll,
+    YumeJobSystemRemove,
+} YUME_JOB_KIND;
+
+typedef struct _YUME_JOB {
+    LIST_ENTRY Link;
+    YUME_JOB_KIND Kind;
+    UINT32 TargetId;
+    /* SRB 作业：SRB 在挂起期间由 miniport 持有，数据缓冲一直有效，执行时
+       直接从 Srb->DataBuffer 取 message，不做副本。worker 完成后调用
+       StorPortNotification(RequestComplete) 并释放作业。 */
+    PSTORAGE_REQUEST_BLOCK Srb;
+    struct _DEVICE_CONTEXT* Extension;
+    /* 系统移除要交付的事件（YumeJobSystemRemove 用）。 */
+    YUMEDISK_DISK_EVENT Event;
+    NTSTATUS Status;
+    /* 非 SRB 调用方等这个；SRB 作业为 NULL。 */
+    PKEVENT Done;
+} YUME_JOB, *PYUME_JOB;
+
+/* RunningJobKind 的“没有作业在执行”哨兵。作业 Kind 从 0 开始，不能借用。 */
+#define YUME_JOB_NONE (-1)
+
+/* 队列深度：并发作业数受同时挂起的生命周期 IOCTL 数限制（StorPort 的请求
+   深度）。正常到不了这个上限；真到了说明有 bug，按资源不足拒绝。 */
+#define YUME_JOB_MAX_QUEUE_DEPTH 64u
+
 typedef struct _DEVICE_CONTEXT {
     KSPIN_LOCK SessionLock;
     /* Direct control endpoint handed over by YumeDiskKMDF, see
@@ -362,10 +433,60 @@ typedef struct _DEVICE_CONTEXT {
     KSPIN_LOCK FlushLock;
     LIST_ENTRY FlushList;
     KEVENT FlushEvent;
+    /* 写队列进度事件：写请求离开 PendingWrites、直写请求离开媒体队列、
+       或一次 DIRECT ACK 锁外拷贝结束时，结算点在持有的队列锁内 SetEvent。
+       flush worker 等排空/拷贝归零时先清事件、再检查谓词、再按剩余预算
+       等待，因此不会丢掉唤醒。事件只有 flush worker 一个等待者，清事件
+       不会把别的等待者叫醒又吃掉。
+       停止路径也 SetEvent 一次：正在等排空的 worker 要能被 FlushStop
+       立刻唤醒，而不是等满本次预算。 */
+    KEVENT FlushProgressEvent;
+    /* 总线复位（HwResetBus）内联等 DIRECT ACK 拷贝时用自己的事件：它和
+       flush worker 可能同时等同一批拷贝，各自清自己的事件，避免一方把
+       另一方的唤醒清掉。两个事件都在拷贝请求离开 DirectCopyRequests 时置位。 */
+    KEVENT DirectCopyResetEvent;
     HANDLE FlushThreadHandle;
     PVOID FlushThreadObject;
     volatile LONG FlushStop;
+    /* 生命周期作业槽：JobLock 保护 JobList/JobCount，JobEvent 唤醒唯一的
+       PASSIVE worker，JobStop 由 adapter 卸载置位。 */
+    KSPIN_LOCK JobLock;
+    LIST_ENTRY JobList;
+    ULONG JobCount;
+    KEVENT JobEvent;
+    HANDLE JobThreadHandle;
+    PVOID JobThreadObject;
+    volatile LONG JobStop;
+    /* 正在执行（已出队、还没执行完）的作业。出队时和清空时都在 JobLock
+       内写，DiskJobSlotBusy 在同一把锁里读，所以“已出队”不再等于“已结束”。
+       Kind == YUME_JOB_NONE 表示没有作业在跑；RemoveAll 覆盖所有 target，
+       其余 Kind 只覆盖 RunningJobTarget。 */
+    volatile LONG RunningJobKind;
+    volatile LONG RunningJobTarget;
     UINT64 CurrentSessionId;
     volatile LONG64 NextEventId;
     YUME_DISK Disk[YUMEDISK_MAX_TARGETS];
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
+
+/* 写队列的进度发生了变化（有写离开批量队列或媒体队列）。等待排空的
+   一方先清事件再检查谓词，所以这里的 SetEvent 不会丢。 */
+static __inline
+VOID
+DiskSignalFlushProgress(
+    _In_ PDEVICE_CONTEXT Extension
+)
+{
+    KeSetEvent(&Extension->FlushProgressEvent, IO_NO_INCREMENT, FALSE);
+}
+
+/* DIRECT ACK 锁外拷贝结束、请求离开 DirectCopyRequests。两个等待者各有
+   自己的事件（flush worker 的屏障、HwResetBus 的内联等待），必须都叫醒。 */
+static __inline
+VOID
+DiskSignalDirectCopyProgress(
+    _In_ PDEVICE_CONTEXT Extension
+)
+{
+    KeSetEvent(&Extension->FlushProgressEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&Extension->DirectCopyResetEvent, IO_NO_INCREMENT, FALSE);
+}

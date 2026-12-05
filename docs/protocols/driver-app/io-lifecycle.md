@@ -239,8 +239,7 @@ Closing
             CloseMiniportHandle
             ClosedLocked
        -> 结清失败（驱动 bug）:
-            debug: 填 CTRL_CLOSE_FAULT 快照并 bugcheck
-            release: 关闭线程永久阻塞（硬挂），state 停在 Closing
+            所有构建都永久阻塞（硬挂），state 停在 Closing
 ```
 
 进入 `ClosedLocked` 后，该 file object 的后续 IOCTL 直接失败，不允许用新的 heartbeat 或 slot 把 session 救活。

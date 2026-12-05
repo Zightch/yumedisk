@@ -1,8 +1,10 @@
 #include "control.h"
 
-#include "..\media\media.h"
-#include "..\queue\read\batch.h"
-#include "..\queue\write\write.h"
+#include "..\\core\\job.h"
+#include "..\\core\\memory.h"
+#include "..\\media\\media.h"
+#include "..\\queue\\read\\batch.h"
+#include "..\\queue\\write\\write.h"
 
 static
 NTSTATUS
@@ -115,21 +117,67 @@ DiskHandleAdoptStagingAck(
     return STATUS_SUCCESS;
 }
 
+/* 分配一个 SRB 作业。参数不复制：SRB 在作业挂起期间由 miniport 持有，
+   执行时直接从 Srb->DataBuffer 读 message。 */
+static
+PYUME_JOB
+DiskAllocJob(
+    _In_ PDEVICE_CONTEXT Extension,
+    _In_ YUME_JOB_KIND Kind,
+    _In_ PSTORAGE_REQUEST_BLOCK Srb
+)
+{
+    PYUME_JOB job;
+
+    job = (PYUME_JOB)DiskAlloc(sizeof(*job));
+    if (job == NULL) {
+        return NULL;
+    }
+
+    RtlZeroMemory(job, sizeof(*job));
+    job->Kind = Kind;
+    job->Srb = Srb;
+    job->Extension = Extension;
+    job->Status = STATUS_PENDING;
+    return job;
+}
+
+/* 提交作业。STATUS_PENDING 表示 SRB 已经交给 worker：不要填 message、不要
+   完成 SRB。其它返回值表示作业没有执行，作业已释放，按普通错误完成 SRB。 */
+static
+NTSTATUS
+DiskSubmitLifecycleJob(
+    _In_ PDEVICE_CONTEXT Extension,
+    _Inout_ PYUME_JOB Job,
+    _Inout_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG Command
+)
+{
+    NTSTATUS status;
+
+    status = DiskSubmitJob(Extension, Job);
+    if (status == STATUS_PENDING) {
+        return STATUS_PENDING;
+    }
+
+    DiskFree(Job);
+    DiskInitMessageStatus(Message, Command, status, 0);
+    return status;
+}
+
 static
 NTSTATUS
 DiskHandleCreateDisk(
     _In_ PVOID DeviceExtension,
     _Inout_ PDEVICE_CONTEXT Extension,
+    _In_ PSTORAGE_REQUEST_BLOCK Srb,
     _Inout_ PYUMEDISK_MESSAGE Message
 )
 {
     PYUMEDISK_CREATE_DISK request;
-    PYUME_DISK disk;
-    UINT64 diskSize;
-    PVOID mediaBase;
-    SIZE_T mediaSize;
-    NTSTATUS status;
-    KIRQL oldIrql;
+    PYUME_JOB job;
+
+    UNREFERENCED_PARAMETER(DeviceExtension);
 
     if (Message->Header.PayloadLength < sizeof(YUMEDISK_CREATE_DISK)) {
         return STATUS_INVALID_PARAMETER;
@@ -147,92 +195,16 @@ DiskHandleCreateDisk(
         return STATUS_INVALID_PARAMETER;
     }
 
-    disk = &Extension->Disk[request->TargetId];
-
-    /* 复用 target 前先拿生命周期栅栏：旧的系统移除/宿主 RemoveDisk 还在
-       结算时直接返回 BUSY，不在这里等待（HwStartIo 不能阻塞）。 */
-    if (!DiskTryAcquireTargetLifecycle(disk)) {
-        return STATUS_DEVICE_BUSY;
+    job = DiskAllocJob(Extension, YumeJobCreate, Srb);
+    if (job == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    if (disk->Present) {
-        DiskReleaseTargetLifecycle(disk);
-        return STATUS_OBJECT_NAME_COLLISION;
-    }
-
-    /* 复用 target：旧视图只摘不释放。CreateDisk 可能跑在 HwStartIo 的
-       DISPATCH，等 rundown 和 unmap 由该盘的 PASSIVE release work item
-       完成；新视图随后映射。 */
-    DiskQueueDetachedStorage(
+    return DiskSubmitLifecycleJob(
         Extension,
-        disk,
-        DiskDetachDiskStorage(disk));
-    diskSize = request->SectorCount * request->SectorSize;
-
-    mediaBase = NULL;
-    mediaSize = 0;
-    if (request->MediaSection != 0ull) {
-        mediaSize = (SIZE_T)diskSize;
-        status = MmMapViewInSystemSpace(
-            (PVOID)(ULONG_PTR)request->MediaSection,
-            &mediaBase,
-            &mediaSize);
-        if (!NT_SUCCESS(status)) {
-            DiskReleaseTargetLifecycle(disk);
-            return status;
-        }
-        if ((UINT64)mediaSize < diskSize) {
-            /* 映射成功但容量不够。CreateDisk 可能在 DISPATCH，不能在这里
-               unmap：把这个还没挂进 MediaBase 的新视图直接交给 PASSIVE
-               释放链。 */
-            DiskQueueDetachedStorage(Extension, disk, mediaBase);
-            DiskReleaseTargetLifecycle(disk);
-            return STATUS_INVALID_PARAMETER;
-        }
-
-        /* The view stays pageable for every media, file or memory. All direct
-           SRBs are copied by the PASSIVE_LEVEL media worker, so create never
-           locks the whole image. */
-    }
-
-    /* 直写 worker 按需启动：建盘拿到 section 视图后由 work item 在
-       PASSIVE_LEVEL 建线程（CreateDisk 可能跑在 HwStartIo 的
-       DISPATCH_LEVEL）。放在实例号递增之前：上一个实例遗留的直写请求会在
-       MediaBase 还是 NULL 时被 worker 处理掉，不会落到新盘上。 */
-    if (mediaBase != NULL) {
-        DiskStartMediaWorker(DeviceExtension, request->TargetId);
-    }
-
-    /* 递增实例号并清空旧实例的队列/latch；此后旧实例的异步结算看到实例号
-       已变，不会改动这里的新盘。 */
-    DiskBeginTargetInstance(Extension, request->TargetId);
-
-    disk->SectorSize = request->SectorSize;
-    disk->ReadSplitBytes = request->ReadSplitBytes;
-    disk->SectorCount = request->SectorCount;
-    disk->Size = diskSize;
-    disk->ReadOnly = request->ReadOnly != 0u ? TRUE : FALSE;
-    KeAcquireSpinLock(&disk->BufferLock, &oldIrql);
-    disk->MediaBase = mediaBase;
-    /* The direct path bounds requests by what is actually locked, not by the
-       page-aligned size of the mapped view. */
-    disk->MediaSize = (mediaBase != NULL) ? diskSize : 0;
-    KeReleaseSpinLock(&disk->BufferLock, oldIrql);
-
-    /* 可见性和 Removing 在 InstanceLock 内一起切换：读写入口要么看到旧
-       实例已拆除，要么看到新实例完整可见。 */
-    KeAcquireSpinLock(&disk->InstanceLock, &oldIrql);
-    InterlockedExchange(&disk->Removing, FALSE);
-    disk->Configured = TRUE;
-    disk->Present = TRUE;
-    disk->PendingDataChangedUa = FALSE;
-    KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
-
-    DiskReleaseTargetLifecycle(disk);
-
-    DiskInitMessageStatus(Message, YumeDiskCommandCreateDisk, STATUS_SUCCESS, 0);
-    StorPortNotification(BusChangeDetected, DeviceExtension, 0);
-    return STATUS_SUCCESS;
+        job,
+        Message,
+        YumeDiskCommandCreateDisk);
 }
 
 static
@@ -240,12 +212,14 @@ NTSTATUS
 DiskHandleRemoveDisk(
     _In_ PVOID DeviceExtension,
     _Inout_ PDEVICE_CONTEXT Extension,
+    _In_ PSTORAGE_REQUEST_BLOCK Srb,
     _Inout_ PYUMEDISK_MESSAGE Message
 )
 {
     PYUMEDISK_REMOVE_DISK request;
-    PYUME_DISK disk;
-    UINT64 instance;
+    PYUME_JOB job;
+
+    UNREFERENCED_PARAMETER(DeviceExtension);
 
     if (Message->Header.PayloadLength < sizeof(YUMEDISK_REMOVE_DISK)) {
         return STATUS_INVALID_PARAMETER;
@@ -257,29 +231,16 @@ DiskHandleRemoveDisk(
         return STATUS_INVALID_PARAMETER;
     }
 
-    disk = &Extension->Disk[request->TargetId];
-    /* 和 CreateDisk 复用 target 互斥；拿不到说明建盘正在进行。 */
-    if (!DiskTryAcquireTargetLifecycle(disk)) {
-        return STATUS_DEVICE_BUSY;
+    job = DiskAllocJob(Extension, YumeJobRemove, Srb);
+    if (job == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* 先取实例号再拆除：结算只摘除这个实例的请求，target 在结算期间被
-       复用也不会动到新盘的队列。 */
-    instance = DiskSnapshotInstance(disk);
-    if (!DiskDeactivateTarget(Extension, request->TargetId)) {
-        DiskReleaseTargetLifecycle(disk);
-        return STATUS_NOT_FOUND;
-    }
-    DiskCompleteTargetPending(
-        DeviceExtension,
-        request->TargetId,
-        instance,
-        STATUS_DEVICE_NOT_CONNECTED);
-    DiskReleaseTargetLifecycle(disk);
-
-    DiskInitMessageStatus(Message, YumeDiskCommandRemoveDisk, STATUS_SUCCESS, 0);
-    StorPortNotification(BusChangeDetected, DeviceExtension, 0);
-    return STATUS_SUCCESS;
+    return DiskSubmitLifecycleJob(
+        Extension,
+        job,
+        Message,
+        YumeDiskCommandRemoveDisk);
 }
 
 static
@@ -287,75 +248,43 @@ NTSTATUS
 DiskHandleRemoveAllDisks(
     _In_ PVOID DeviceExtension,
     _Inout_ PDEVICE_CONTEXT Extension,
+    _In_ PSTORAGE_REQUEST_BLOCK Srb,
     _Inout_ PYUMEDISK_MESSAGE Message
 )
 {
-    ULONG index;
-    BOOLEAN closeSession;
+    PYUME_JOB job;
     KIRQL oldIrql;
-    UINT64 instances[YUMEDISK_MAX_TARGETS];
+    BOOLEAN closeSession;
+
+    UNREFERENCED_PARAMETER(DeviceExtension);
 
     closeSession = ((Message->Header.Flags & YUMEDISK_SESSION_CLOSE_FLAG) != 0);
 
-    /* 清扫和建盘、单盘移除、系统移除共用 per-target 栅栏，这里一次取全部：
-       任何一个 target 正在被另一个入口改动就整体返回 BUSY，由 KMDF 关闭
-       owner 重试。拿到全部栅栏后，清扫期间实例号不会变，旧 owner 不会被
-       新盘重置丢掉。 */
-    if (!DiskTryAcquireAllTargetLifecycles(Extension)) {
-        return STATUS_DEVICE_BUSY;
+    job = DiskAllocJob(Extension, YumeJobRemoveAll, Srb);
+    if (job == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* 关闭从拒绝新提交开始：先置 Closing 并清掉端点，再完成已有的 owner。
-       owner 在提交时已经保存了回调，所以清扫仍然能通知它们；新提交从这一刻
-       起一律失败，不会落在清扫之后。 */
+    /* 关闭会话的准入闸门保持同步：先拒绝新提交、清掉端点和会话号，再把
+       清扫排进作业槽。否则排队窗口里到达的 CreateDisk 可能已经认领会话，
+       清扫结束后又把盘建回来。 */
     if (closeSession) {
         KeAcquireSpinLock(&Extension->ControlEndpointLock, &oldIrql);
         InterlockedExchange(&Extension->ControlEndpointClosing, 1);
         Extension->ControlCompletionRoutine = 0ull;
         KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
-    }
 
-    /* Snapshot each target instance before it is deactivated. A concurrent
-       CreateDisk can only reuse a target once Present is cleared, so a snapshot
-       taken here identifies exactly the instance this sweep owns. If CreateDisk
-       wins the race after deactivate, the instance check below makes the old
-       sweep skip the new queues instead of resetting them. */
-    RtlZeroMemory(instances, sizeof(instances));
-    for (index = 0; index < Extension->MaxTargets; ++index) {
-        instances[index] = DiskSnapshotInstance(&Extension->Disk[index]);
-    }
-    for (index = YUMEDISK_MIN_TARGET_ID; index <= YUMEDISK_MAX_USABLE_TARGET_ID; ++index) {
-        (VOID)DiskDeactivateTarget(Extension, index);
-    }
-
-    /* 先完成 pending SRB 和事件槽，再由 DiskFreeQueuedState 摘除并完成
-       posted 读/写批。关闭会话时两者都用取消状态，KMDF 收到后按既有逻辑
-       完成对应的 WDFREQUEST。每个 target 都带自己的实例快照，旧 sweep 不会
-       作用到复用后的新实例。 */
-    for (index = 0; index < Extension->MaxTargets; ++index) {
-        DiskCompleteTargetPending(
-            DeviceExtension,
-            index,
-            instances[index],
-            closeSession ? STATUS_CANCELLED : STATUS_DEVICE_NOT_CONNECTED);
-    }
-    DiskFreeQueuedStateForInstances(
-        DeviceExtension,
-        instances,
-        closeSession ? STATUS_CANCELLED : STATUS_DEVICE_NOT_CONNECTED);
-
-    if (closeSession) {
         KeAcquireSpinLock(&Extension->SessionLock, &oldIrql);
         Extension->CurrentSessionId = 0;
         Extension->NextEventId = 0;
         KeReleaseSpinLock(&Extension->SessionLock, oldIrql);
     }
 
-    DiskReleaseAllTargetLifecycles(Extension);
-
-    DiskInitMessageStatus(Message, YumeDiskCommandRemoveAllDisks, STATUS_SUCCESS, 0);
-    StorPortNotification(BusChangeDetected, DeviceExtension, 0);
-    return STATUS_SUCCESS;
+    return DiskSubmitLifecycleJob(
+        Extension,
+        job,
+        Message,
+        YumeDiskCommandRemoveAllDisks);
 }
 
 static
@@ -399,9 +328,12 @@ DiskHandleAttachControl(
     /* An idle endpoint adopts the session here. The claim path deliberately
        ignores lifecycle commands, so this is the only place a session id is
        taken over. Stale slot state from a client that died without its close
-       flag is not drained here: what is left of it no longer owns a live
-       request, and neither the close path on the next teardown nor the
-       endpoint's own guard needs it gone in order to make progress. */
+       flag is not drained here (边界 C7，接受): those batches and pending
+       reads/writes no longer have a live submitter, and their owner is the
+       next definite teardown — a session close sweep or adapter unload — which
+       completes them with the queue's own status. The attach path does not
+       invent an earlier drain: it cannot know whether the dead client's
+       output buffers still exist. */
     if (Message->Header.SessionId != 0ull) {
         KeAcquireSpinLock(&Extension->SessionLock, &oldIrql);
         Extension->CurrentSessionId = Message->Header.SessionId;
@@ -612,7 +544,7 @@ DiskHandleIoControlSrb(
         status = DiskHandleQueryScsiInfo(extension, message);
         break;
     case YumeDiskCommandCreateDisk:
-        status = DiskHandleCreateDisk(DeviceExtension, extension, message);
+        status = DiskHandleCreateDisk(DeviceExtension, extension, Srb, message);
         break;
     case YumeDiskCommandNotifyDataChanged:
         status = DiskHandleNotifyDataChanged(DeviceExtension, extension, message);
@@ -621,10 +553,10 @@ DiskHandleIoControlSrb(
         status = DiskHandleAdoptStagingAck(extension, message);
         break;
     case YumeDiskCommandRemoveDisk:
-        status = DiskHandleRemoveDisk(DeviceExtension, extension, message);
+        status = DiskHandleRemoveDisk(DeviceExtension, extension, Srb, message);
         break;
     case YumeDiskCommandRemoveAllDisks:
-        status = DiskHandleRemoveAllDisks(DeviceExtension, extension, message);
+        status = DiskHandleRemoveAllDisks(DeviceExtension, extension, Srb, message);
         break;
     case YumeDiskCommandAttachControl:
         status = DiskHandleAttachControl(extension, message);
@@ -642,6 +574,12 @@ DiskHandleIoControlSrb(
         status = STATUS_INVALID_DEVICE_REQUEST;
         DiskInitMessageStatus(message, message->Header.Command, status, 0);
         break;
+    }
+
+    /* 生命周期作业已入队：message 由 worker 在作业完成后填，SRB 也由它
+       RequestComplete。这里返回 TRUE 表示 SRB 归 miniport，不能再碰。 */
+    if (status == STATUS_PENDING) {
+        return TRUE;
     }
 
     DiskCompleteIoctlSrb(Srb, srbIoControl, status, message->Header.Size);
