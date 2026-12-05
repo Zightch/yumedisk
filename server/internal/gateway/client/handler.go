@@ -84,6 +84,25 @@ func (h *Handler) barrierFor(connectionID uint64) *enqueueBarrier {
 	return barrier
 }
 
+// ensureBarrier returns the connection's enqueue barrier, creating it on first
+// use. Production connections are built by the transport (see
+// connection.ServeAcceptedConnection), not by NewConnectionState, so BindRuntime
+// is the point where every real client connection gets its barrier. Repeated
+// binds reuse the existing barrier instead of discarding pending admissions.
+func (h *Handler) ensureBarrier(connectionID uint64) *enqueueBarrier {
+	h.barrierMu.Lock()
+	defer h.barrierMu.Unlock()
+	if h.barriers == nil {
+		h.barriers = make(map[uint64]*enqueueBarrier)
+	}
+	barrier := h.barriers[connectionID]
+	if barrier == nil {
+		barrier = newEnqueueBarrier()
+		h.barriers[connectionID] = barrier
+	}
+	return barrier
+}
+
 func (h *Handler) HandleFrame(state *connectionpkg.State, frame frameclass.Frame) ([]byte, error) {
 	return h.handleParsedPayload(state, frame.Header, frame.Body)
 }
@@ -165,16 +184,17 @@ func (h *Handler) handleFrameContext(ctx context.Context, state *connectionpkg.S
 	}
 }
 
-// BindRuntime gives the shared handler the per-connection transport writer.
-// The connection index itself lives in the injected NoticeRuntime.
+// BindRuntime gives the shared handler the per-connection transport writer and
+// creates the connection's enqueue barrier. Every production connection goes
+// through this path, so the pause barrier is never left inert. The connection
+// index itself lives in the injected NoticeRuntime.
 func (h *Handler) BindRuntime(connectionID uint64, runtime *sessionio.Runtime) {
-	if barrier := h.barrierFor(connectionID); barrier != nil {
-		runtime.SetDataAdmissionObserver(func(sessionID uint64, admittedBeforePause bool) {
-			if admittedBeforePause {
-				barrier.Admit(sessionID)
-			}
-		})
-	}
+	barrier := h.ensureBarrier(connectionID)
+	runtime.SetDataAdmissionObserver(func(sessionID uint64, admittedBeforePause bool) {
+		if admittedBeforePause {
+			barrier.Admit(sessionID)
+		}
+	})
 	runtime.SetVersionLookup(h.sessionOpener.SessionVersion)
 	runtime.SetSessionOwnershipLookup(func(sessionID uint64) bool {
 		return h.sessionOpener.OwnsSession(sessionID, connectionID)
@@ -182,6 +202,9 @@ func (h *Handler) BindRuntime(connectionID uint64, runtime *sessionio.Runtime) {
 	h.notices.BindRuntime(connectionID, runtime)
 }
 
+// UnbindRuntime drops the per-connection barrier and transport binding. It is
+// safe to call more than once; a later BindRuntime for the same ID creates a
+// fresh barrier.
 func (h *Handler) UnbindRuntime(connectionID uint64) {
 	h.barrierMu.Lock()
 	delete(h.barriers, connectionID)

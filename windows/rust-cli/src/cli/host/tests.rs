@@ -417,7 +417,7 @@ fn network_data_changed_notify_failure_keeps_failed_and_remaining_targets_pendin
     registry.mark_session_data_changed(&second.mounted.server_url, 102);
 
     let mut host = CliHost {
-        context: BackendContext::new(),
+        context: Arc::new(BackendContext::new()),
         network_mounts: registry,
         network_cache_defaults: NetworkCacheDefaults::default(),
         network_runtime_config: NetworkRuntimeConfig::default(),

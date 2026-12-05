@@ -1,0 +1,1466 @@
+//! Permanent backend stress-test command surface.
+//!
+//! A test owns the backend while its worker threads run. Threads never take the
+//! `CliHost` business lock: they share the `Arc<BackendContext>` captured when
+//! the test starts. Shared state is intentionally limited to `is_stop`, atomic
+//! counters/timings/progress, one mutex for diagnostic error text, one mutex for
+//! join handles, and one mutex for the hold-disk name table.
+
+use std::collections::BTreeMap;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::thread::JoinHandle;
+use std::time::Duration;
+use std::time::Instant;
+
+use backend_rust::BackendContext;
+use backend_rust::DebugSnapshot;
+use backend_rust::DiskConfig;
+use backend_rust::Media;
+use backend_rust::RemoveError;
+use backend_rust::YUMEDISK_MAX_TARGETS;
+use host_media::DenseMemoryMedia;
+
+use crate::cli::host::AppResult;
+
+mod parse;
+
+pub(crate) use self::parse::parse_test_command;
+
+const APP_KERNEL_DEVICE_BUSY: u32 = 0x8000_0011;
+const NT_STATUS_ALREADY_EXISTS: u32 = 0xC000_0035;
+const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+const WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
+const FATAL_LOG_LINES: usize = 48;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestKind {
+    ConcurrencyAddRemove,
+    CreateRace,
+    RemoveRace,
+    Normal200,
+    TargetReuse200,
+    SessionClose200,
+    CloseRemoveRace,
+    Hold,
+}
+
+impl TestConfig {
+    pub(crate) fn requires_empty_backend(&self) -> bool {
+        matches!(
+            self.kind,
+            TestKind::SessionClose200 | TestKind::CloseRemoveRace
+        )
+    }
+
+    pub(crate) fn requires_free_target(&self) -> Option<u32> {
+        match self.kind {
+            TestKind::CreateRace | TestKind::TargetReuse200 => self.target,
+            _ => None,
+        }
+    }
+}
+
+impl TestKind {
+    pub(crate) fn command_name(self) -> &'static str {
+        match self {
+            Self::ConcurrencyAddRemove => "concurrency-add-remove",
+            Self::CreateRace => "create-race",
+            Self::RemoveRace => "remove-race",
+            Self::Normal200 => "normal-200",
+            Self::TargetReuse200 => "target-reuse-200",
+            Self::SessionClose200 => "session-close-200",
+            Self::CloseRemoveRace => "close-remove-race",
+            Self::Hold => "hold",
+        }
+    }
+
+    pub(crate) fn from_command(name: &str) -> Option<Self> {
+        match name {
+            "concurrency-add-remove" => Some(Self::ConcurrencyAddRemove),
+            "create-race" => Some(Self::CreateRace),
+            "remove-race" => Some(Self::RemoveRace),
+            "normal-200" => Some(Self::Normal200),
+            "target-reuse-200" => Some(Self::TargetReuse200),
+            "session-close-200" => Some(Self::SessionClose200),
+            "close-remove-race" => Some(Self::CloseRemoveRace),
+            "hold" => Some(Self::Hold),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn usage(self) -> &'static str {
+        match self {
+            Self::ConcurrencyAddRemove => {
+                "test concurrency-add-remove [threads=<n>] [rounds=<n>] [delay_ms=<ms>] [size=<mib>] [disposition=adopt|discard] [stall_ms=<ms>] [abort_on_stall=<bool>]"
+            }
+            Self::CreateRace => {
+                "test create-race [threads=<n>] [target=<id>] [rounds=<n>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
+            }
+            Self::RemoveRace => {
+                "test remove-race [threads=<n>] [rounds=<n>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
+            }
+            Self::Normal200 => {
+                "test normal-200 [rounds=<n>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
+            }
+            Self::TargetReuse200 => {
+                "test target-reuse-200 [rounds=<n>] [target=<id>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
+            }
+            Self::SessionClose200 => {
+                "test session-close-200 [rounds=<n>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
+            }
+            Self::CloseRemoveRace => {
+                "test close-remove-race [rounds=<n>] [size=<mib>] [threads=2] [stall_ms=<ms>] [abort_on_stall=<bool>]"
+            }
+            Self::Hold => {
+                "test hold [disks=<n>] [size=<mib>] [name_prefix=<prefix>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
+            }
+        }
+    }
+
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::ConcurrencyAddRemove => {
+                "per-thread create/remove loop; rounds=0 runs until test stop"
+            }
+            Self::CreateRace => {
+                "multiple threads race one fixed target each round; exactly one winner is removed"
+            }
+            Self::RemoveRace => {
+                "create one disk per round, then remove it concurrently; expects one Ok(Some)"
+            }
+            Self::Normal200 => "single-thread create/remove rounds with per-round latency",
+            Self::TargetReuse200 => "create/remove rounds pinned to one target",
+            Self::SessionClose200 => {
+                "create, close the session, reopen, and verify no disk remains"
+            }
+            Self::CloseRemoveRace => "one thread closes/reopens while another creates/removes",
+            Self::Hold => {
+                "create uniquely named disks and keep them until test stop for external I/O"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StagingDisposition {
+    Adopt,
+    Discard,
+}
+
+impl StagingDisposition {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Adopt => "adopt",
+            Self::Discard => "discard",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TestConfig {
+    pub(crate) kind: TestKind,
+    pub(crate) threads: usize,
+    pub(crate) rounds: u64,
+    pub(crate) delay_ms: u64,
+    pub(crate) size_bytes: u64,
+    pub(crate) disposition: StagingDisposition,
+    pub(crate) target: Option<u32>,
+    pub(crate) name_prefix: String,
+    pub(crate) disks: usize,
+    pub(crate) stall_ms: u64,
+    pub(crate) abort_on_stall: bool,
+}
+
+impl TestConfig {
+    pub(crate) fn defaults(kind: TestKind) -> Self {
+        let (threads, rounds, default_target) = match kind {
+            TestKind::ConcurrencyAddRemove => (8, 0, None),
+            TestKind::CreateRace => (8, 0, Some(0)),
+            TestKind::RemoveRace => (8, 0, None),
+            TestKind::Normal200 => (1, 200, None),
+            TestKind::TargetReuse200 => (1, 200, Some(0)),
+            TestKind::SessionClose200 => (1, 200, None),
+            TestKind::CloseRemoveRace => (2, 200, None),
+            TestKind::Hold => (1, 0, None),
+        };
+        Self {
+            kind,
+            threads,
+            rounds,
+            delay_ms: 0,
+            size_bytes: 1024 * 1024,
+            disposition: StagingDisposition::Adopt,
+            target: default_target,
+            name_prefix: "ydtest".to_string(),
+            disks: 4,
+            stall_ms: 5000,
+            abort_on_stall: false,
+        }
+    }
+
+    fn worker_count(&self) -> usize {
+        match self.kind {
+            TestKind::ConcurrencyAddRemove => self.threads,
+            TestKind::CloseRemoveRace => 2,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TestCommand {
+    Run(TestConfig),
+    Stop,
+    Status,
+    List,
+}
+
+pub(crate) struct TestManager {
+    active: Mutex<Option<Arc<TestRun>>>,
+}
+
+impl Default for TestManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TestManager {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: Mutex::new(None),
+        }
+    }
+
+    /// Starts a test. The shell only holds the host lock long enough to clone
+    /// the backend Arc before this call; test threads never see the host mutex.
+    pub(crate) fn start(&self, config: TestConfig, context: Arc<BackendContext>) -> AppResult<()> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = active.as_ref() {
+            if existing.threads_alive() > 0 || !existing.is_finished() {
+                return Err(format!(
+                    "test already running: {} (use test stop first)",
+                    existing.config.kind.command_name()
+                ));
+            }
+        }
+        let worker_count = config.worker_count();
+        let run = Arc::new(TestRun::new(config, context, worker_count));
+        if let Err(error) = spawn_initial_workers(&run) {
+            run.is_stop.store(true, Ordering::Release);
+            return Err(error);
+        }
+        spawn_watchdog(&run);
+        *active = Some(Arc::clone(&run));
+        drop(active);
+        print_start(&run);
+        Ok(())
+    }
+
+    /// Requests stop and joins with a bounded wait. On timeout the run and its
+    /// handles are retained so a later `test stop` can join them.
+    pub(crate) fn stop(&self) -> AppResult<()> {
+        let run = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(run) = run else {
+            println!("test_stop state=idle reason=no-active-test");
+            return Ok(());
+        };
+        run.is_stop.store(true, Ordering::Release);
+        let deadline = Instant::now() + STOP_JOIN_TIMEOUT;
+        while run.threads_alive() > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let alive = run.threads_alive();
+        if alive > 0 {
+            println!(
+                "test_stop state=timed_out threads_still_running={alive} timeout_ms={}",
+                STOP_JOIN_TIMEOUT.as_millis()
+            );
+            return Ok(());
+        }
+        let handles = {
+            let mut handles = run
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *handles)
+        };
+        let joined = handles.len();
+        for handle in handles {
+            let _ = handle.join();
+        }
+        run.finished.store(true, Ordering::Release);
+        println!("test_stop state=joined joined_threads={joined}");
+        Ok(())
+    }
+
+    /// Called on shell exit before diagnostics and the backend are torn down.
+    pub(crate) fn shutdown(&self) {
+        let has_active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !has_active {
+            return;
+        }
+        if let Err(error) = self.stop() {
+            eprintln!("test shutdown failed: {error}");
+        }
+    }
+
+    pub(crate) fn status(&self) -> AppResult<()> {
+        let run = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match run {
+            Some(run) => print_status(&run),
+            None => println!("test_status state=idle reason=no-test-has-run"),
+        }
+        Ok(())
+    }
+
+    /// Normal create/remove commands are rejected while a test still owns the
+    /// backend. A finished run no longer owns it, even if it left a disk behind
+    /// for inspection.
+    pub(crate) fn owns_backend(&self) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|run| run.threads_alive() > 0 || !run.is_finished())
+    }
+}
+
+pub(crate) fn list_lines() -> Vec<String> {
+    let mut lines = vec!["test subcommands:".to_string()];
+    for kind in [
+        TestKind::ConcurrencyAddRemove,
+        TestKind::CreateRace,
+        TestKind::RemoveRace,
+        TestKind::Normal200,
+        TestKind::TargetReuse200,
+        TestKind::SessionClose200,
+        TestKind::CloseRemoveRace,
+        TestKind::Hold,
+    ] {
+        lines.push(format!(
+            "  {:<24} {}",
+            kind.command_name(),
+            kind.description()
+        ));
+        lines.push(format!("    {}", kind.usage()));
+    }
+    lines.push(
+        "  pause-renegotiate        unsupported: requires a server environment (not implemented)"
+            .to_string(),
+    );
+    lines.push(
+        "  network-reconnect        unsupported: requires a server environment (not implemented)"
+            .to_string(),
+    );
+    lines.push("test stop".to_string());
+    lines.push("test status".to_string());
+    lines.push("test list".to_string());
+    lines
+}
+
+#[derive(Default)]
+struct TestCounters {
+    create_attempts: AtomicU64,
+    created: AtomicU64,
+    create_retries: AtomicU64,
+    create_contended: AtomicU64,
+    remove_attempts: AtomicU64,
+    removed: AtomicU64,
+    remove_none: AtomicU64,
+    remove_retries: AtomicU64,
+    errors: AtomicU64,
+    rounds_completed: AtomicU64,
+    open_failures: AtomicU64,
+}
+
+#[derive(Default)]
+struct ErrorState {
+    last: Option<String>,
+    fatal: Option<String>,
+}
+
+struct HoldEntry {
+    index: usize,
+    target_id: u32,
+    friendly_name: String,
+    removed: AtomicBool,
+}
+
+struct TestRun {
+    config: TestConfig,
+    context: Arc<BackendContext>,
+    started: Instant,
+    is_stop: AtomicBool,
+    finished: AtomicBool,
+    threads_alive: AtomicUsize,
+    counters: TestCounters,
+    last_latency_us: AtomicU64,
+    max_latency_us: AtomicU64,
+    last_progress_ms: AtomicU64,
+    errors: Mutex<ErrorState>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+    hold_entries: Vec<OnceLock<HoldEntry>>,
+    fatal_dumped: AtomicBool,
+    stall_reported: AtomicBool,
+}
+
+impl TestRun {
+    fn new(config: TestConfig, context: Arc<BackendContext>, worker_count: usize) -> Self {
+        let hold_slots = if config.kind == TestKind::Hold {
+            config.disks
+        } else {
+            0
+        };
+        Self {
+            config,
+            context,
+            started: Instant::now(),
+            is_stop: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            threads_alive: AtomicUsize::new(worker_count),
+            counters: TestCounters::default(),
+            last_latency_us: AtomicU64::new(0),
+            max_latency_us: AtomicU64::new(0),
+            last_progress_ms: AtomicU64::new(0),
+            errors: Mutex::new(ErrorState::default()),
+            handles: Mutex::new(Vec::new()),
+            hold_entries: (0..hold_slots).map(|_| OnceLock::new()).collect(),
+            fatal_dumped: AtomicBool::new(false),
+            stall_reported: AtomicBool::new(false),
+        }
+    }
+
+    fn is_stop(&self) -> bool {
+        self.is_stop.load(Ordering::Acquire)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    fn threads_alive(&self) -> usize {
+        self.threads_alive.load(Ordering::Acquire)
+    }
+
+    fn elapsed_millis(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn note_progress(&self) {
+        self.last_progress_ms
+            .store(self.elapsed_millis(), Ordering::Relaxed);
+    }
+
+    fn progress_age_ms(&self) -> u64 {
+        self.elapsed_millis()
+            .saturating_sub(self.last_progress_ms.load(Ordering::Relaxed))
+    }
+
+    fn record_latency(&self, elapsed: Duration) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.last_latency_us.store(micros, Ordering::Relaxed);
+        self.max_latency_us.fetch_max(micros, Ordering::Relaxed);
+    }
+
+    fn note_error(&self, text: impl Into<String>) {
+        let mut errors = self
+            .errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        errors.last = Some(text.into());
+    }
+
+    fn has_fatal(&self) -> bool {
+        self.errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fatal
+            .is_some()
+    }
+
+    fn is_stalled(&self) -> bool {
+        self.stall_reported.load(Ordering::Relaxed)
+            || (!self.is_finished()
+                && !self.is_stop()
+                && self.progress_age_ms() >= self.config.stall_ms)
+    }
+
+    fn request_stop(&self) {
+        self.is_stop.store(true, Ordering::Release);
+    }
+
+    fn set_fatal(&self, message: String) {
+        let mut errors = self
+            .errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if errors.fatal.is_none() {
+            errors.fatal = Some(message.clone());
+        }
+        errors.last = Some(message);
+        drop(errors);
+        self.is_stop.store(true, Ordering::Release);
+    }
+
+    fn fail_and_dump(&self, message: String) {
+        self.set_fatal(message.clone());
+        if self.fatal_dumped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        println!("test_fatal {message}");
+        print_status(self);
+        print_fatal_backend(self);
+    }
+}
+
+struct AliveGuard(Arc<TestRun>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        let previous = self.0.threads_alive.fetch_sub(1, Ordering::AcqRel);
+        if previous == 1 {
+            self.0.finished.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Release gate for per-round race threads. Unlike a fixed `Barrier`, a spawn
+/// failure can abort the gate and release participants that already arrived,
+/// so `test stop` never hangs on a barrier that can no longer be completed.
+struct StartGate {
+    state: Mutex<StartGateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct StartGateState {
+    ready: usize,
+    target: usize,
+    aborted: bool,
+}
+
+impl StartGate {
+    fn new(target: usize) -> Self {
+        Self {
+            state: Mutex::new(StartGateState {
+                target,
+                ..StartGateState::default()
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Marks this thread ready and waits until every participant arrived.
+    /// Returns false when the gate was aborted (for example on spawn failure).
+    fn mark_ready_and_wait(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.aborted {
+            return false;
+        }
+        state.ready = state.ready.saturating_add(1);
+        self.changed.notify_all();
+        while !state.aborted && state.ready < state.target {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        !state.aborted
+    }
+
+    fn abort(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.aborted = true;
+        self.changed.notify_all();
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+fn spawn_tracked(
+    run: &Arc<TestRun>,
+    name: String,
+    body: impl FnOnce(Arc<TestRun>) + Send + 'static,
+) -> Result<(), String> {
+    let run_thread = Arc::clone(run);
+    let handle = thread::Builder::new()
+        .name(name)
+        .spawn(move || {
+            let guard = AliveGuard(Arc::clone(&run_thread));
+            let body_run = Arc::clone(&run_thread);
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| body(body_run))) {
+                run_thread.fail_and_dump(format!(
+                    "test thread panic: {}",
+                    panic_message(payload.as_ref())
+                ));
+            }
+            drop(guard);
+        })
+        .map_err(|error| format!("cannot spawn test thread: {error}"))?;
+    run.handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(handle);
+    Ok(())
+}
+
+fn spawn_round_thread(
+    run: &Arc<TestRun>,
+    name: String,
+    body: impl FnOnce(Arc<TestRun>) + Send + 'static,
+) -> Result<JoinHandle<()>, String> {
+    run.threads_alive.fetch_add(1, Ordering::AcqRel);
+    let run_thread = Arc::clone(run);
+    match thread::Builder::new().name(name).spawn(move || {
+        let guard = AliveGuard(Arc::clone(&run_thread));
+        let body_run = Arc::clone(&run_thread);
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| body(body_run))) {
+            run_thread.fail_and_dump(format!(
+                "test thread panic: {}",
+                panic_message(payload.as_ref())
+            ));
+        }
+        drop(guard);
+    }) {
+        Ok(handle) => Ok(handle),
+        Err(error) => {
+            run.threads_alive.fetch_sub(1, Ordering::AcqRel);
+            Err(format!("cannot spawn test round thread: {error}"))
+        }
+    }
+}
+
+fn spawn_initial_workers(run: &Arc<TestRun>) -> Result<(), String> {
+    let kind = run.config.kind;
+    let result = match kind {
+        TestKind::ConcurrencyAddRemove => {
+            let mut result = Ok(());
+            for index in 0..run.config.threads {
+                if let Err(error) =
+                    spawn_tracked(run, format!("test-concurrency-{index}"), move |run| {
+                        run_concurrency_add_remove(&run)
+                    })
+                {
+                    result = Err(error);
+                    break;
+                }
+            }
+            result
+        }
+        TestKind::CreateRace => spawn_tracked(run, "test-create-race".to_string(), move |run| {
+            run_create_race(&run)
+        }),
+        TestKind::RemoveRace => spawn_tracked(run, "test-remove-race".to_string(), move |run| {
+            run_remove_race(&run)
+        }),
+        TestKind::Normal200 => spawn_tracked(run, "test-normal-200".to_string(), move |run| {
+            run_normal_rounds(&run)
+        }),
+        TestKind::TargetReuse200 => {
+            spawn_tracked(run, "test-target-reuse-200".to_string(), move |run| {
+                run_normal_rounds(&run)
+            })
+        }
+        TestKind::SessionClose200 => {
+            spawn_tracked(run, "test-session-close-200".to_string(), move |run| {
+                run_session_close_rounds(&run)
+            })
+        }
+        TestKind::CloseRemoveRace => {
+            let mut result =
+                spawn_tracked(run, "test-close-remove-lifecycle".to_string(), move |run| {
+                    run_close_remove_lifecycle(&run)
+                });
+            if result.is_ok() {
+                result = spawn_tracked(run, "test-close-remove-worker".to_string(), move |run| {
+                    run_close_remove_worker(&run)
+                });
+            }
+            result
+        }
+        TestKind::Hold => spawn_tracked(run, "test-hold".to_string(), move |run| run_hold(&run)),
+    };
+    if result.is_err() {
+        run.is_stop.store(true, Ordering::Release);
+    }
+    result
+}
+
+fn spawn_watchdog(run: &Arc<TestRun>) {
+    let run_thread = Arc::clone(run);
+    let handle = thread::Builder::new()
+        .name("test-watchdog".to_string())
+        .spawn(move || watchdog_loop(run_thread));
+    if let Ok(handle) = handle {
+        run.handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handle);
+    }
+}
+
+fn watchdog_loop(run: Arc<TestRun>) {
+    loop {
+        if run.is_stop() || run.is_finished() || run.threads_alive() == 0 {
+            return;
+        }
+        if run.is_stalled() && !run.stall_reported.swap(true, Ordering::AcqRel) {
+            /* Signal stop before rendering the scene: the snapshot query may
+            block behind the very teardown that caused the stall. */
+            if run.config.abort_on_stall {
+                run.set_fatal(format!(
+                    "watchdog stalled for {}ms (limit {}ms)",
+                    run.progress_age_ms(),
+                    run.config.stall_ms
+                ));
+            }
+            println!(
+                "test_watchdog state=stalled age_ms={} stall_ms={} abort_on_stall={}",
+                run.progress_age_ms(),
+                run.config.stall_ms,
+                run.config.abort_on_stall
+            );
+            print_status(&run);
+            if run.config.abort_on_stall {
+                return;
+            }
+        }
+        thread::sleep(WATCHDOG_INTERVAL);
+    }
+}
+
+fn create_media(size_bytes: u64) -> Result<Box<dyn Media>, String> {
+    DenseMemoryMedia::new(size_bytes)
+        .map(|media| Box::new(media) as Box<dyn Media>)
+        .map_err(|error| error.to_string())
+}
+
+fn disk_config(run: &TestRun, target: Option<u32>, friendly_name: Option<&str>) -> DiskConfig {
+    let mut config = DiskConfig {
+        target_id: target.unwrap_or(YUMEDISK_MAX_TARGETS),
+        disk_size_bytes: run.config.size_bytes,
+        ..DiskConfig::default()
+    };
+    if let Some(friendly_name) = friendly_name {
+        config.friendly_name = friendly_name.to_string();
+    }
+    config
+}
+
+fn is_hex_code(text: &str, code: u32) -> bool {
+    text.eq_ignore_ascii_case(&format!("0x{code:08X}"))
+}
+
+fn is_retryable_create(kind: TestKind, text: &str) -> bool {
+    if matches!(text, "no-free-target" | "target-already-exists") {
+        return true;
+    }
+    if is_hex_code(text, APP_KERNEL_DEVICE_BUSY) || is_hex_code(text, NT_STATUS_ALREADY_EXISTS) {
+        return true;
+    }
+    kind == TestKind::CloseRemoveRace && matches!(text, "session-not-open" | "session-closing")
+}
+
+fn is_contended_create(text: &str) -> bool {
+    text == "target-already-exists"
+        || is_hex_code(text, APP_KERNEL_DEVICE_BUSY)
+        || is_hex_code(text, NT_STATUS_ALREADY_EXISTS)
+}
+
+fn is_retryable_remove(kind: TestKind, error: &RemoveError) -> bool {
+    match error {
+        RemoveError::DiskCreating | RemoveError::DiskHandleNotReady => true,
+        /* AK_STATUS_NOT_FOUND 表示句柄已被 sweep/close retire，盘已经不存在，
+           不是可重试错误；BackendRust 会把它按成功清理。 */
+        RemoveError::RemoveFailed(status) => *status as u32 == APP_KERNEL_DEVICE_BUSY,
+        RemoveError::SessionNotOpen | RemoveError::SessionClosing => {
+            kind == TestKind::CloseRemoveRace
+        }
+    }
+}
+
+fn backoff(retries: u64) {
+    thread::sleep(Duration::from_millis(retries % 10 + 1));
+}
+
+/// Creates a disk, retrying only the classified transient errors. Returns
+/// `None` when the run stopped or a fatal error was reported.
+fn create_with_retry(
+    run: &TestRun,
+    target: Option<u32>,
+    friendly_name: Option<&str>,
+) -> Option<u32> {
+    let media = match create_media(run.config.size_bytes) {
+        Ok(media) => media,
+        Err(error) => {
+            run.counters.errors.fetch_add(1, Ordering::Relaxed);
+            run.fail_and_dump(format!(
+                "dense-memory-media size={} failed: {error}",
+                run.config.size_bytes
+            ));
+            return None;
+        }
+    };
+    let mut media = media;
+    let mut retries = 0u64;
+    loop {
+        if run.is_stop() {
+            return None;
+        }
+        run.counters.create_attempts.fetch_add(1, Ordering::Relaxed);
+        let mut error_text = String::new();
+        match run.context.try_create_managed_disk(
+            disk_config(run, target, friendly_name),
+            media,
+            Some(&mut error_text),
+        ) {
+            Ok(target_id) => {
+                run.counters.created.fetch_add(1, Ordering::Relaxed);
+                run.note_progress();
+                return Some(target_id);
+            }
+            Err(returned) => {
+                media = returned;
+                if is_retryable_create(run.config.kind, &error_text) {
+                    run.counters.create_retries.fetch_add(1, Ordering::Relaxed);
+                    run.note_error(format!("create-retry: {error_text}"));
+                    backoff(retries);
+                    retries = retries.saturating_add(1);
+                    continue;
+                }
+                run.counters.errors.fetch_add(1, Ordering::Relaxed);
+                run.fail_and_dump(format!(
+                    "create target={} failed: {error_text}",
+                    target
+                        .map(|target| target.to_string())
+                        .unwrap_or_else(|| "auto".to_string())
+                ));
+                return None;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoveOutcome {
+    Removed,
+    AlreadyGone,
+}
+
+/// Removes one disk, retrying classified transient errors. `respect_stop`
+/// makes the helper abort when a test stop is requested; hold cleanup disables
+/// that so disks are still released after stop.
+fn remove_with_retry(
+    run: &TestRun,
+    target_id: u32,
+    disposition: StagingDisposition,
+    respect_stop: bool,
+) -> Option<RemoveOutcome> {
+    let mut retries = 0u64;
+    loop {
+        if respect_stop && run.is_stop() {
+            return None;
+        }
+        run.counters.remove_attempts.fetch_add(1, Ordering::Relaxed);
+        let mut error_text = String::new();
+        let result = match disposition {
+            StagingDisposition::Adopt => run
+                .context
+                .remove_managed_disk_with_media(target_id, Some(&mut error_text)),
+            StagingDisposition::Discard => run
+                .context
+                .cold_eject_managed_disk_with_media(target_id, Some(&mut error_text)),
+        };
+        match result {
+            Ok(Some(media)) => {
+                drop(media);
+                run.counters.removed.fetch_add(1, Ordering::Relaxed);
+                run.note_progress();
+                return Some(RemoveOutcome::Removed);
+            }
+            Ok(None) => {
+                run.counters.remove_none.fetch_add(1, Ordering::Relaxed);
+                run.note_progress();
+                return Some(RemoveOutcome::AlreadyGone);
+            }
+            Err(error) => {
+                if is_retryable_remove(run.config.kind, &error) {
+                    run.counters.remove_retries.fetch_add(1, Ordering::Relaxed);
+                    run.note_error(format!("remove-retry: {}", error.as_code()));
+                    backoff(retries);
+                    retries = retries.saturating_add(1);
+                    continue;
+                }
+                run.counters.errors.fetch_add(1, Ordering::Relaxed);
+                run.fail_and_dump(format!(
+                    "remove target={target_id} failed: {}",
+                    error.as_code()
+                ));
+                return None;
+            }
+        }
+    }
+}
+
+fn remove_once_best_effort(run: &TestRun, target_id: u32, disposition: StagingDisposition) {
+    let _ = match disposition {
+        StagingDisposition::Adopt => run.context.remove_managed_disk_with_media(target_id, None),
+        StagingDisposition::Discard => run
+            .context
+            .cold_eject_managed_disk_with_media(target_id, None),
+    };
+}
+
+fn run_concurrency_add_remove(run: &TestRun) {
+    let rounds = run.config.rounds;
+    let mut completed = 0u64;
+    while !run.is_stop() && (rounds == 0 || completed < rounds) {
+        let started = Instant::now();
+        let Some(target_id) = create_with_retry(run, None, None) else {
+            return;
+        };
+        if run.config.delay_ms > 0 {
+            thread::sleep(Duration::from_millis(run.config.delay_ms));
+        }
+        if remove_with_retry(run, target_id, run.config.disposition, true).is_none() {
+            return;
+        }
+        completed = completed.saturating_add(1);
+        run.counters
+            .rounds_completed
+            .fetch_add(1, Ordering::Relaxed);
+        run.record_latency(started.elapsed());
+        run.note_progress();
+    }
+}
+
+fn run_normal_rounds(run: &TestRun) {
+    let rounds = run.config.rounds;
+    let target = run.config.target;
+    let mut completed = 0u64;
+    while !run.is_stop() && (rounds == 0 || completed < rounds) {
+        let started = Instant::now();
+        let Some(target_id) = create_with_retry(run, target, None) else {
+            return;
+        };
+        if remove_with_retry(run, target_id, StagingDisposition::Adopt, true).is_none() {
+            return;
+        }
+        completed = completed.saturating_add(1);
+        run.counters
+            .rounds_completed
+            .fetch_add(1, Ordering::Relaxed);
+        run.record_latency(started.elapsed());
+        run.note_progress();
+    }
+}
+
+fn run_session_close_rounds(run: &TestRun) {
+    let rounds = run.config.rounds;
+    let mut completed = 0u64;
+    while !run.is_stop() && (rounds == 0 || completed < rounds) {
+        let started = Instant::now();
+        let Some(_target_id) = create_with_retry(run, None, None) else {
+            return;
+        };
+        run.context.close();
+        if !reopen_after_close(run) {
+            return;
+        }
+        let disks = run.context.snapshot_managed_disks();
+        if !disks.is_empty() {
+            run.counters.errors.fetch_add(1, Ordering::Relaxed);
+            run.fail_and_dump(format!(
+                "session-close left {} managed disk(s): {}",
+                disks.len(),
+                disks
+                    .iter()
+                    .map(|disk| format!("{}:{}", disk.target_id, disk.lifecycle_text))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+            return;
+        }
+        completed = completed.saturating_add(1);
+        run.counters
+            .rounds_completed
+            .fetch_add(1, Ordering::Relaxed);
+        run.record_latency(started.elapsed());
+        run.note_progress();
+    }
+}
+
+fn reopen_after_close(run: &TestRun) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut retries = 0u64;
+    loop {
+        if run.context.open() {
+            return true;
+        }
+        run.counters.open_failures.fetch_add(1, Ordering::Relaxed);
+        if Instant::now() >= deadline {
+            run.counters.errors.fetch_add(1, Ordering::Relaxed);
+            run.fail_and_dump("session open did not recover after close".to_string());
+            return false;
+        }
+        backoff(retries);
+        retries = retries.saturating_add(1);
+    }
+}
+
+fn run_create_race(run: &Arc<TestRun>) {
+    let threads = run.config.threads;
+    let target = run.config.target.unwrap_or(0);
+    let mut round = 0u64;
+    while !run.is_stop() && (run.config.rounds == 0 || round < run.config.rounds) {
+        let before_created = run.counters.created.load(Ordering::Relaxed);
+        let gate = Arc::new(StartGate::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for index in 0..threads {
+            let thread_gate = Arc::clone(&gate);
+            match spawn_round_thread(run, format!("test-create-race-{index}"), move |run| {
+                if !thread_gate.mark_ready_and_wait() {
+                    return;
+                }
+                if run.is_stop() {
+                    return;
+                }
+                create_once(&run, target);
+            }) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    gate.abort();
+                    run.fail_and_dump(error);
+                    break;
+                }
+            }
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+        if run.is_stop() {
+            break;
+        }
+        let winners = run
+            .counters
+            .created
+            .load(Ordering::Relaxed)
+            .saturating_sub(before_created);
+        if winners != 1 {
+            run.counters.errors.fetch_add(1, Ordering::Relaxed);
+            run.fail_and_dump(format!(
+                "create-race round {round}: {winners} winners for target={target} (expected 1)"
+            ));
+            break;
+        }
+        if remove_with_retry(run, target, StagingDisposition::Adopt, true).is_none() {
+            break;
+        }
+        round = round.saturating_add(1);
+        run.counters
+            .rounds_completed
+            .fetch_add(1, Ordering::Relaxed);
+        run.note_progress();
+    }
+}
+
+fn create_once(run: &TestRun, target: u32) {
+    let media = match create_media(run.config.size_bytes) {
+        Ok(media) => media,
+        Err(error) => {
+            run.counters.errors.fetch_add(1, Ordering::Relaxed);
+            run.fail_and_dump(format!(
+                "dense-memory-media size={} failed: {error}",
+                run.config.size_bytes
+            ));
+            return;
+        }
+    };
+    run.counters.create_attempts.fetch_add(1, Ordering::Relaxed);
+    let mut error_text = String::new();
+    match run.context.try_create_managed_disk(
+        disk_config(run, Some(target), None),
+        media,
+        Some(&mut error_text),
+    ) {
+        Ok(_target_id) => {
+            run.counters.created.fetch_add(1, Ordering::Relaxed);
+            run.note_progress();
+        }
+        Err(returned) => {
+            drop(returned);
+            if is_contended_create(&error_text) {
+                run.counters
+                    .create_contended
+                    .fetch_add(1, Ordering::Relaxed);
+                run.note_error(format!("create-contended: {error_text}"));
+            } else {
+                run.counters.errors.fetch_add(1, Ordering::Relaxed);
+                run.fail_and_dump(format!("create target={target} failed: {error_text}"));
+            }
+        }
+    }
+}
+
+fn run_remove_race(run: &Arc<TestRun>) {
+    let threads = run.config.threads;
+    let mut round = 0u64;
+    while !run.is_stop() && (run.config.rounds == 0 || round < run.config.rounds) {
+        let Some(target_id) = create_with_retry(run, None, None) else {
+            return;
+        };
+        let before_removed = run.counters.removed.load(Ordering::Relaxed);
+        let before_none = run.counters.remove_none.load(Ordering::Relaxed);
+        let gate = Arc::new(StartGate::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for index in 0..threads {
+            let thread_gate = Arc::clone(&gate);
+            match spawn_round_thread(run, format!("test-remove-race-{index}"), move |run| {
+                if !thread_gate.mark_ready_and_wait() {
+                    return;
+                }
+                if run.is_stop() {
+                    return;
+                }
+                let _ = remove_with_retry(&run, target_id, StagingDisposition::Adopt, true);
+            }) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    gate.abort();
+                    run.fail_and_dump(error);
+                    break;
+                }
+            }
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+        if run.is_stop() {
+            break;
+        }
+        let removed = run
+            .counters
+            .removed
+            .load(Ordering::Relaxed)
+            .saturating_sub(before_removed);
+        let already_gone = run
+            .counters
+            .remove_none
+            .load(Ordering::Relaxed)
+            .saturating_sub(before_none);
+        if removed != 1 || removed + already_gone != threads as u64 {
+            run.counters.errors.fetch_add(1, Ordering::Relaxed);
+            run.fail_and_dump(format!(
+                "remove-race round {round}: removed={removed} already_gone={already_gone} threads={threads} (expected 1 Ok(Some) and {} Ok(None))",
+                threads.saturating_sub(1)
+            ));
+            break;
+        }
+        round = round.saturating_add(1);
+        run.counters
+            .rounds_completed
+            .fetch_add(1, Ordering::Relaxed);
+        run.note_progress();
+    }
+}
+
+fn run_close_remove_lifecycle(run: &TestRun) {
+    let rounds = run.config.rounds;
+    let mut completed = 0u64;
+    while !run.is_stop() {
+        if rounds != 0 && completed >= rounds {
+            run.request_stop();
+            return;
+        }
+        run.context.close();
+        if !reopen_after_close(run) {
+            return;
+        }
+        completed = completed.saturating_add(1);
+        run.counters
+            .rounds_completed
+            .fetch_add(1, Ordering::Relaxed);
+        run.note_progress();
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn run_close_remove_worker(run: &TestRun) {
+    let mut active_target = None;
+    while !run.is_stop() {
+        let Some(target_id) = create_with_retry(run, None, None) else {
+            break;
+        };
+        active_target = Some(target_id);
+        if remove_with_retry(run, target_id, StagingDisposition::Adopt, true).is_some() {
+            active_target = None;
+        }
+    }
+    if let Some(target_id) = active_target {
+        remove_once_best_effort(run, target_id, StagingDisposition::Adopt);
+    }
+}
+
+fn run_hold(run: &TestRun) {
+    let prefix = run.config.name_prefix.clone();
+    let disks = run.config.disks;
+    for index in 0..disks {
+        if run.is_stop() {
+            break;
+        }
+        let friendly_name = format!("{prefix}-{index}");
+        let Some(target_id) = create_with_retry(run, None, Some(&friendly_name)) else {
+            break;
+        };
+        if let Some(slot) = run.hold_entries.get(index) {
+            let _ = slot.set(HoldEntry {
+                index,
+                target_id,
+                friendly_name,
+                removed: AtomicBool::new(false),
+            });
+        }
+        run.note_progress();
+    }
+    if !run.is_stop() {
+        while !run.is_stop() {
+            thread::sleep(WATCHDOG_INTERVAL);
+            run.note_progress();
+        }
+    }
+    if run.has_fatal() {
+        /* Keep the scene for the fatal dump; the shell shutdown still closes
+        the backend after diagnostics finish. */
+        return;
+    }
+    for entry in run.hold_entries.iter().filter_map(OnceLock::get) {
+        if entry.removed.load(Ordering::Acquire) {
+            continue;
+        }
+        let _ = remove_with_retry(run, entry.target_id, StagingDisposition::Adopt, false);
+        entry.removed.store(true, Ordering::Release);
+    }
+}
+
+fn print_start(run: &TestRun) {
+    println!(
+        "test_start kind={} threads={} rounds={} size_bytes={} disposition={} target={} disks={} name_prefix={:?} stall_ms={} abort_on_stall={}",
+        run.config.kind.command_name(),
+        run.config.threads,
+        run.config.rounds,
+        run.config.size_bytes,
+        run.config.disposition.text(),
+        target_text(run.config.target),
+        run.config.disks,
+        run.config.name_prefix,
+        run.config.stall_ms,
+        run.config.abort_on_stall
+    );
+}
+
+fn target_text(target: Option<u32>) -> String {
+    target
+        .map(|target| target.to_string())
+        .unwrap_or_else(|| "auto".to_string())
+}
+
+fn print_status(run: &TestRun) {
+    let kind = run.config.kind;
+    let state = if run.is_stop() {
+        "stopping"
+    } else if run.threads_alive() == 0 {
+        "finished"
+    } else {
+        "running"
+    };
+    println!(
+        "test_status kind={} state={} threads={} alive={} rounds={} rounds_completed={} delay_ms={} size_bytes={} disposition={} target={} stall_ms={} abort_on_stall={}",
+        kind.command_name(),
+        state,
+        run.config.threads,
+        run.threads_alive(),
+        run.config.rounds,
+        run.counters.rounds_completed.load(Ordering::Relaxed),
+        run.config.delay_ms,
+        run.config.size_bytes,
+        run.config.disposition.text(),
+        target_text(run.config.target),
+        run.config.stall_ms,
+        run.config.abort_on_stall
+    );
+    println!(
+        "test_counters create_attempts={} created={} create_retries={} create_contended={} remove_attempts={} removed={} remove_none={} remove_retries={} errors={} open_failures={}",
+        run.counters.create_attempts.load(Ordering::Relaxed),
+        run.counters.created.load(Ordering::Relaxed),
+        run.counters.create_retries.load(Ordering::Relaxed),
+        run.counters.create_contended.load(Ordering::Relaxed),
+        run.counters.remove_attempts.load(Ordering::Relaxed),
+        run.counters.removed.load(Ordering::Relaxed),
+        run.counters.remove_none.load(Ordering::Relaxed),
+        run.counters.remove_retries.load(Ordering::Relaxed),
+        run.counters.errors.load(Ordering::Relaxed),
+        run.counters.open_failures.load(Ordering::Relaxed)
+    );
+    println!(
+        "test_latency last_us={} max_us={} elapsed_ms={}",
+        run.last_latency_us.load(Ordering::Relaxed),
+        run.max_latency_us.load(Ordering::Relaxed),
+        run.elapsed_millis()
+    );
+    println!(
+        "test_progress age_ms={} last_progress_ms={} stalled={} stall_reported={}",
+        run.progress_age_ms(),
+        run.last_progress_ms.load(Ordering::Relaxed),
+        run.is_stalled(),
+        run.stall_reported.load(Ordering::Relaxed)
+    );
+    {
+        let errors = run
+            .errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        println!(
+            "test_error last={:?} fatal={:?}",
+            errors.last.as_deref(),
+            errors.fatal.as_deref()
+        );
+    }
+
+    let disks = run.context.snapshot_managed_disks();
+    println!("test_backend_disks count={}", disks.len());
+    let mut lifecycle = BTreeMap::<&str, usize>::new();
+    for disk in &disks {
+        *lifecycle.entry(disk.lifecycle_text.as_str()).or_insert(0) += 1;
+    }
+    if lifecycle.is_empty() {
+        println!("test_lifecycle state=none");
+    } else {
+        let distribution = lifecycle
+            .iter()
+            .map(|(lifecycle, count)| format!("{lifecycle}={count}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        println!("test_lifecycle {distribution}");
+    }
+    for disk in &disks {
+        println!(
+            "test_disk target={} disk_bytes={} sector_size={} read_only={} lifecycle={} online={} pending_write_fragments={} cache_busy={}",
+            disk.target_id,
+            disk.disk_size_bytes,
+            disk.sector_size,
+            disk.read_only,
+            disk.lifecycle_text,
+            disk.online,
+            disk.pending_write_fragments,
+            disk.cache_busy
+        );
+    }
+
+    let snapshot = run.context.diagnostic_handle().try_snapshot();
+    println!(
+        "test_backend_queues response_depth={} response_available={} event_depth={} event_available={} notice_depth={} notice_available={} disk_map_available={} disk_map_count={}",
+        snapshot.response_queue_depth,
+        snapshot.response_queue_available,
+        snapshot.event_queue_depth,
+        snapshot.event_queue_available,
+        snapshot.session_notice_queue_depth,
+        snapshot.session_notice_queue_available,
+        snapshot.disk_map_available,
+        snapshot.disk_map_count
+    );
+    match run.context.diagnostic_handle().try_worst_disk_wait_state() {
+        Some(wait) => println!(
+            "test_worst_wait target={} stage={} generation={} elapsed_ms={} host_callbacks_active={} workers_total={} workers_remaining={}",
+            wait.target_id,
+            wait.stage,
+            wait.generation,
+            wait.elapsed_ms,
+            wait.host_callbacks_active,
+            wait.workers_total,
+            wait.workers_remaining
+        ),
+        None => println!("test_worst_wait state=none"),
+    }
+
+    for entry in run.hold_entries.iter().filter_map(OnceLock::get) {
+        println!(
+            "test_hold index={} target={} friendly={:?} removed={}",
+            entry.index,
+            entry.target_id,
+            entry.friendly_name,
+            entry.removed.load(Ordering::Acquire)
+        );
+    }
+
+    for line in crate::diagnostics::summary() {
+        println!("test_diag {line}");
+    }
+}
+
+fn print_fatal_backend(run: &TestRun) {
+    let mut debug_snapshot = DebugSnapshot::default();
+    let mut error_text = String::new();
+    let debug_ok = run
+        .context
+        .query_debug_snapshot(&mut debug_snapshot, Some(&mut error_text));
+    println!(
+        "test_fatal_debug_snapshot ok={} error={:?} disk_count={}",
+        debug_ok,
+        error_text,
+        debug_snapshot.disks.len()
+    );
+    if debug_ok {
+        println!("test_fatal_session {}", debug_snapshot.session_state_text);
+        for disk in &debug_snapshot.disks {
+            println!(
+                "test_fatal_debug_disk target={} lifecycle={} online={} disk_bytes={}",
+                disk.target_id, disk.lifecycle_text, disk.online, disk.disk_size_bytes
+            );
+        }
+    }
+    let log_lines = run.context.snapshot_log_lines();
+    let start = log_lines.len().saturating_sub(FATAL_LOG_LINES);
+    for line in &log_lines[start..] {
+        println!("test_fatal_backend_log {line}");
+    }
+}

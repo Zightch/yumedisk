@@ -6,6 +6,7 @@
 /symbol/
 /symbol.txt
 /.tmp-*
+/build/
 
 # Local tool state at the repository root
 /.idea/

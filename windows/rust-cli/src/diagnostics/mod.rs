@@ -18,6 +18,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use provider::WinApiSidecarProvider;
 use yddr::DiagnosticManagerConfig;
@@ -68,7 +69,10 @@ pub(crate) fn install() -> Result<(), String> {
         Arc::clone(&winapi) as Arc<dyn DiagnosticProvider>,
     ];
     let manager = install_process_session_manager(
-        DiagnosticManagerConfig::new(&log_root, "rust-cli"),
+        DiagnosticManagerConfig::new(&log_root, "rust-cli")
+            /* Same budget as tauri: long stress runs, incident snapshots and a
+            slow stop must not exhaust the default 5 second lifecycle window. */
+            .with_lifecycle_timeout(Duration::from_secs(60)),
         providers,
     )
     .map_err(|error| format!("cannot install rust-cli diagnostics: {error}"))?;
@@ -99,6 +103,15 @@ pub(crate) fn start() -> Result<Vec<String>, String> {
 
 pub(crate) fn status() -> Result<Vec<String>, String> {
     snapshot_lines(runtime()?)
+}
+
+/// Read-only diagnostic summary for non-diagnostic commands such as
+/// `test status`. It never starts, stops or reconfigures YDDR.
+pub(crate) fn summary() -> Vec<String> {
+    match status() {
+        Ok(lines) => lines,
+        Err(error) => vec![format!("diag state=unavailable reason={error}")],
+    }
 }
 
 pub(crate) fn stop() -> Result<Vec<String>, String> {

@@ -85,6 +85,14 @@ impl BackendDiagnosticHandle {
                         snapshot.transport_ready = session_state.transport_ready != 0;
                         snapshot.session_id = session_state.session_id;
                         snapshot.session_last_error = session_state.last_error;
+                    } else if status == appkernel::AK_STATUS_NOT_FOUND {
+                        /* 句柄已被 AkClose retire，但本地还没清 session：对诊断
+                           而言这就是“已关闭”，不是错误。 */
+                        snapshot.session_open = false;
+                        snapshot.session_state =
+                            appkernel::AkLifecycleState::Closed as u8;
+                        snapshot.heartbeat_running = false;
+                        snapshot.transport_ready = false;
                     } else {
                         snapshot.session_last_error = status;
                     }
@@ -102,7 +110,9 @@ impl BackendDiagnosticHandle {
                         snapshot.responses_dropped = session_stats.responses_dropped;
                         snapshot.session_notices_queued = session_stats.session_notices_queued;
                         snapshot.session_notices_dropped = session_stats.session_notices_dropped;
-                    } else if snapshot.session_last_error == 0 {
+                    } else if stats_status != appkernel::AK_STATUS_NOT_FOUND
+                        && snapshot.session_last_error == 0
+                    {
                         snapshot.session_last_error = stats_status;
                     }
                 }

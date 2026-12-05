@@ -160,6 +160,12 @@ pub struct SessionStatistics {
     pub event_rate_per_second: u64,
     pub byte_rate_per_second: u64,
     pub retained_window_ticks: u64,
+    #[serde(default)]
+    pub snapshot_skipped: u64,
+    #[serde(default)]
+    pub snapshot_completed: u64,
+    #[serde(default)]
+    pub snapshot_failed: u64,
     pub provider_event_counts: BTreeMap<u16, u64>,
     pub provider_event_bytes: BTreeMap<u16, u64>,
 }

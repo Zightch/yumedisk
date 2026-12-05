@@ -8,6 +8,10 @@ use network_core::config::NetworkRuntimeConfig;
 use super::host::AppResult;
 use super::host::CliHost;
 use super::host::CreateLocalDiskSource;
+use super::test::TestCommand;
+use super::test::TestManager;
+use super::test::list_lines;
+use super::test::parse_test_command;
 
 mod output;
 mod parse;
@@ -58,6 +62,7 @@ pub fn run_shell() -> AppResult<()> {
         }
     };
     let reaper = start_dead_network_reaper(Arc::clone(&host));
+    let tests = TestManager::new();
     println!("state=ready(rust-cli)");
     println!(
         "{}",
@@ -67,8 +72,11 @@ pub fn run_shell() -> AppResult<()> {
     );
     print_runtime_help();
 
-    let loop_result = run_command_loop(&host);
+    let loop_result = run_command_loop(&host, &tests);
     stop_dead_network_reaper(reaper);
+    // Stop test threads before diagnostics and BackendRust are torn down; test
+    // threads hold a shared Arc<BackendContext> and never take the host lock.
+    tests.shutdown();
     // The final diagnostic snapshot must run while BackendRust and every
     // network/cache snapshot registration are still alive. CliHost::shutdown
     // tears those resources down, so diagnostics intentionally finish first.
@@ -91,7 +99,7 @@ fn combine_shutdown_results(
     }
 }
 
-fn run_command_loop(host: &Arc<Mutex<CliHost>>) -> AppResult<()> {
+fn run_command_loop(host: &Arc<Mutex<CliHost>>, tests: &TestManager) -> AppResult<()> {
     let stdin = io::stdin();
 
     loop {
@@ -126,7 +134,7 @@ fn run_command_loop(host: &Arc<Mutex<CliHost>>) -> AppResult<()> {
         }
         let token_refs = tokens.iter().map(String::as_str).collect::<Vec<_>>();
 
-        match dispatch_command(host, token_refs[0], &token_refs[1..]) {
+        match dispatch_command(host, tests, token_refs[0], &token_refs[1..]) {
             Ok(LoopControl::Continue) => {
                 reap_host_disk_events(host);
                 reap_host_responses(host);
@@ -144,14 +152,79 @@ fn run_command_loop(host: &Arc<Mutex<CliHost>>) -> AppResult<()> {
 
 fn dispatch_command(
     host: &Arc<Mutex<CliHost>>,
+    tests: &TestManager,
     command: &str,
     args: &[&str],
 ) -> AppResult<LoopControl> {
     if command.eq_ignore_ascii_case("diag") {
         return execute_diagnostic_command(args);
     }
+    if command.eq_ignore_ascii_case("test") {
+        return execute_test_command(host, tests, args);
+    }
+    if tests.owns_backend() && command_owns_backend(command) {
+        return Err(format!(
+            "{command} is rejected while a test owns the backend; use test stop first"
+        ));
+    }
     let mut host = host.lock().expect("host poisoned");
     execute_command(&mut host, command, args)
+}
+
+fn command_owns_backend(command: &str) -> bool {
+    matches!(
+        command.to_ascii_lowercase().as_str(),
+        "mem" | "file" | "auth" | "rm"
+    )
+}
+
+fn execute_test_command(
+    host: &Arc<Mutex<CliHost>>,
+    tests: &TestManager,
+    args: &[&str],
+) -> AppResult<LoopControl> {
+    match parse_test_command(args)? {
+        TestCommand::Run(config) => {
+            // Clone the Arc while briefly holding the host lock. Test threads
+            // call the backend directly and never take this lock again.
+            let host_guard = host.lock().expect("host poisoned");
+            let disks = host_guard.snapshot_managed_disks();
+            if config.requires_empty_backend() {
+                if !disks.is_empty() {
+                    return Err(format!(
+                        "test {} requires an empty backend; remove the managed disk(s) first",
+                        config.kind.command_name()
+                    ));
+                }
+                if host_guard.network_mount_count() != 0 {
+                    return Err(format!(
+                        "test {} requires no mounted network disks; unmount them first",
+                        config.kind.command_name()
+                    ));
+                }
+            }
+            if let Some(target) = config.requires_free_target() {
+                if disks.iter().any(|disk| disk.target_id == target) {
+                    return Err(format!(
+                        "test {} requires target {} to be free; it is already in use",
+                        config.kind.command_name(),
+                        target
+                    ));
+                }
+            }
+            let context = host_guard.backend_context();
+            drop(host_guard);
+            tests.start(config, context)?;
+        }
+        TestCommand::Stop => tests.stop()?,
+        TestCommand::Status => tests.status()?,
+        TestCommand::List => {
+            for line in list_lines() {
+                println!("{line}");
+            }
+        }
+    }
+    Ok(LoopControl::Continue)
 }
 
 fn execute_diagnostic_command(args: &[&str]) -> AppResult<LoopControl> {

@@ -225,14 +225,6 @@ impl BackendContext {
         media: Box<dyn Media>,
         out_error_text: Option<&mut String>,
     ) -> Result<u32, Box<dyn Media>> {
-        let session = *self.inner.session.lock().expect("session poisoned");
-        if session == 0 {
-            if let Some(out_error_text) = out_error_text {
-                *out_error_text = String::from("session-not-open");
-            }
-            return Err(media);
-        }
-
         /* 与受控关闭串行：建盘从选 target 到 `AkCreateDisk` 完成都持有这把
            门，close 在置 closing 之后、快照盘表之前取同一把门。这样 close
            不会看到“已插表但还没有 handle”的 runtime，也不会在 sweep 之后又
@@ -242,6 +234,20 @@ impl BackendContext {
             .create_gate
             .lock()
             .expect("create gate poisoned");
+
+        /* session 和 closing 必须在门内读取，不能先读 session 再取门：
+           close 会在门外先置 closing、再取门，关闭完成时把旧 session 清零；
+           之后 open 又可能安装一个新 session。门外拿到的旧指针在门内可能
+           已经被 `AkClose` 释放，`AkCreateDisk` 就会用到悬空 session。
+           门内读到的值才与 close 的拆除/重置顺序一致，`AkCreateDisk` 必须
+           使用这里的值。 */
+        let session = *self.inner.session.lock().expect("session poisoned");
+        if session == 0 {
+            if let Some(out_error_text) = out_error_text {
+                *out_error_text = String::from("session-not-open");
+            }
+            return Err(media);
+        }
 
         if self.inner.closing.load(std::sync::atomic::Ordering::Acquire) {
             if let Some(out_error_text) = out_error_text {
@@ -485,9 +491,11 @@ impl BackendContext {
     /// `removed` / 当前 handle 判断：前者已经拆掉就返回 `Ok(None)`，不会重复
     /// 调用 `AkRemoveDisk` 或提前释放 media。
     ///
-    /// `AkRemoveDisk` 的新契约是“返回即对象已释放”，所以成功返回后这里无条件
-    /// 清 handle、释放 media、按 Arc 身份摘除 runtime，不再按返回码保留对象。
-    /// 介质已经被接管走（实例为空）也属于成功拆除，返回 `Ok(None)`。
+    /// `AkRemoveDisk` 的新契约是“成功返回即句柄已 retire”，所以成功返回后这里
+    /// 无条件清 handle、释放 media、按 Arc 身份摘除 runtime，不再按返回码保留
+    /// 对象；`NOT_FOUND` 表示句柄已被并发 sweep/close retire，同样必须走本地
+    /// 收口，不能当失败重试。介质已经被接管走（实例为空）也属于成功拆除，
+    /// 返回 `Ok(None)`。
     fn remove_disk_runtime(
         &self,
         runtime: &Arc<RwLock<DiskRuntime>>,
@@ -537,9 +545,11 @@ impl BackendContext {
             let _ = handle;
             appkernel::AK_STATUS_SUCCESS
         };
-        if status != appkernel::AK_STATUS_SUCCESS {
-            /* 新契约下成功是常态；能到这里只剩“拆除权在别处”或宿主参数错误。
-               放开标记，让下一个调用者有机会重试。 */
+        if status != appkernel::AK_STATUS_SUCCESS
+            && status != appkernel::AK_STATUS_NOT_FOUND
+        {
+            /* DEVICE_BUSY 表示拆除权在另一个调用者手里；INVALID_PARAMETER 等
+               是宿主错误。两类都保留 handle，让上层按真实原因处理。 */
             {
                 let mut guard = runtime.write().expect("disk runtime poisoned");
                 guard.lifecycle.removing = false;
@@ -550,6 +560,16 @@ impl BackendContext {
                 format_status_hex(status)
             ));
             return Err(RemoveError::RemoveFailed(status));
+        }
+
+        if status == appkernel::AK_STATUS_NOT_FOUND {
+            /* AppKernel 已经 retire 了这个盘句柄（例如并发的 sweep/close 先
+               完成）。本地仍然必须走完 media/staging 收口，按“已移除”处理，
+               不能把已失效的 handle 当失败重试。 */
+            self.append_log(format!(
+                "[backend] remove found retired handle, target={}",
+                target_id
+            ));
         }
 
         {
@@ -785,6 +805,15 @@ impl BackendContext {
 
         let mut disk_state = make_empty_disk_state();
         let query_status = query_disk_state_fn(disk, &mut disk_state);
+        if query_status == appkernel::AK_STATUS_NOT_FOUND {
+            /* 句柄已被并发 remove/sweep retire：这块盘对通知而言已经不存在，
+               按成功 no-op 收口，避免宿主每轮轮询都报同一个失效错误。 */
+            self.append_log(format!(
+                "[backend] notify skipped, target={}, disk already retired",
+                target_id
+            ));
+            return true;
+        }
         if query_status != appkernel::AK_STATUS_SUCCESS {
             if let Some(out_error_text) = out_error_text {
                 *out_error_text = format!(
@@ -816,6 +845,13 @@ impl BackendContext {
         }
 
         let status = notify_disk_data_changed_fn(disk);
+        if status == appkernel::AK_STATUS_NOT_FOUND {
+            self.append_log(format!(
+                "[backend] notify skipped, target={}, disk retired during call",
+                target_id
+            ));
+            return true;
+        }
         if status != appkernel::AK_STATUS_SUCCESS {
             if let Some(out_error_text) = out_error_text {
                 *out_error_text =

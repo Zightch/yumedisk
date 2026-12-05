@@ -161,12 +161,12 @@ TCP
 - `CompactRenegotiate`：请求携带 client 版本集；成功响应携带 `selected_compact_version`、`warning` 和完整服务端版本集
 - 版本由 storer 选择；gateway 把选中的版本记录为这条 session 在 client-facing 连接上的当前版本
 - gateway 是每个 session 的透明、按序转发者：`SessionPause` 请求在 gateway 的 writer 上走 normal（有序）通道，并且只有在 client 侧读循环标记的所有 Pause 之前 data 请求都已进入该 writer 后才发送，因此 storer 会在这些 data 帧之后读到 Pause；`SessionResume` / `CompactRenegotiate` 仍走 urgent 通道，client 串行发送控制请求，控制帧之间仍按序
-- storer 只有在 session 的已准入 data 请求全部排空（request 被读入到 response 入队）后才安装 renegotiate 选中的新版本；读和写共用这个计数，没有 read-time version capture
+- storer 只有在 session 的已准入 data 请求全部排空（request 被读入到 response 入队）后才安装 renegotiate 选中的新版本；读和写共用这个计数，没有 read-time version capture。这个排空等待是 close-aware 的：如果该 session 的 close barrier 已经开始，等待立即返回失败，不要求 `dataPending` 归零；storer 不安装版本并按 session 级失败应答，lifecycle lane 随后仍能处理排队的 close notice。
 - `SessionPause` 的成功响应不等待 storer 侧已准入的数据任务完成：storer 在读到 Pause 之前准入的请求继续执行，它们的响应可以被扣住到 `SessionResume` 之后
 - Pause 之后才到达的 `ReadAt` / `WriteAt` 返回 `StatusSessionPaused (0x1204)`；Pause 之前已经发出的请求不会因此失败
 - `SessionPause` 没有 storer 侧排空预算，也不返回 `StatusSessionActive (0x1205)`
 - `SessionResume` 成功后，storer 恢复发送该 session 的读写响应
-- client 从发出 `SessionPause` 到收到响应仍然只有 5 秒控制预算；这份预算覆盖 gateway 的入队 barrier 和两跳转发，不包含 storer 侧等待数据任务完成。`CompactRenegotiate` 自己也有 5 秒控制预算，storer 在安装版本前的 data 排空在这个预算内完成；超时由 client 控制预算收口。gateway barrier 超时时按 session 级失败返回 `StatusSessionUnavailable (0x1201)`
+- client 从发出 `SessionPause` 到收到响应仍然只有 5 秒控制预算；这份预算覆盖 gateway 的入队 barrier 和两跳转发，不包含 storer 侧等待数据任务完成。`CompactRenegotiate` 自己也有 5 秒控制预算，storer 在安装版本前的 data 排空在这个预算内完成；超时由 client 控制预算收口。gateway barrier 超时时按 session 级失败返回 `StatusSessionUnavailable (0x1201)`。storer 的排空等待只有两个出口：`dataPending` 归零，或该 session 的 close 已开始 / runtime 停止；不设任意超时。
 
 ## Route-Facing SessionDescribe
 

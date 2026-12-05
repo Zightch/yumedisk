@@ -119,6 +119,7 @@ impl DiagnosticSessionManager {
                     providers: provider_statuses,
                     recorder: None,
                     incidents: incident_status,
+                    budget: super::budget::global_status(),
                     failure: None,
                     shutdown_requested: false,
                 },
@@ -136,6 +137,7 @@ impl DiagnosticSessionManager {
         }
         drop(state);
         status.incidents = self.hub.incident_status();
+        status.budget = super::budget::global_status();
         status.shutdown_requested = self.shutdown_requested.load(Ordering::Acquire);
         status
     }

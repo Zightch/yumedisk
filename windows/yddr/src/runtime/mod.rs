@@ -15,6 +15,8 @@ mod transition;
 pub use budget::BudgetProbeExpired;
 pub use budget::BudgetProbeRegistration;
 pub use budget::BudgetProbeState;
+pub use budget::BudgetProbeStatus;
+pub use budget::BudgetRegistryStatus;
 pub use budget::register_budget_probe;
 pub use error::DiagnosticFailure;
 pub use error::InstallProcessManagerError;

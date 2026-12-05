@@ -1,7 +1,9 @@
 #include "session/session.h"
 
 #include "disk/disk.h"
+#include "disk/handle/handle.h"
 #include "protocol/protocol.h"
+#include "session/session_handle.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -216,31 +218,12 @@ static DWORD WINAPI AkSessionHeartbeatThreadProc(
     return 0u;
 }
 
-/* 调用方必须持有 TeardownLock。会话对象本身不在这里释放：锁要等所有盘和
-   控制句柄收完之后才能放，释放锁之后再 AkFree。 */
+/* 调用方必须持有 LifecycleLock 独占门。这里只释放 session 自有资源；盘
+   entry 已经由 sweep 逐个 teardown+retire，session 对象本身要等 pin 归还后
+   由调用方 AkFree。 */
 static void AkSessionDestroyLocked(
     AK_SESSION* session)
 {
-    AK_DISK* disk;
-    AK_DISK* next_disk;
-
-    /* 每个盘都要停到 worker 全部退出后才释放；停不下来时
-       AkDiskDestroyDetached 不返回，所以这里不会出现“部分盘释放、部分盘
-       保留、session 也留着”的中间态。 */
-    disk = session->DiskListHead;
-    while (disk != NULL) {
-        next_disk = disk->SessionNext;
-        /* 会话销毁也经过同一套停机路径；先标 SessionSweep，让探针在进入
-           join 之前就能看到这是会话级清扫而不是单盘删除。 */
-        AkDiskWaitEnter(disk, AkDiskWaitStageSessionSweep);
-        /* AkDiskDestroy 会走正常注销，从链表里摘掉这块盘；不能先把
-           SessionNext 置空，否则后续节点会从链表里丢掉。 */
-        AkDiskDestroyDetached(disk);
-        disk = next_disk;
-    }
-
-    session->DiskListHead = NULL;
-
     if (session->HeartbeatThread != NULL) {
         CloseHandle(session->HeartbeatThread);
         session->HeartbeatThread = NULL;
@@ -260,6 +243,45 @@ static void AkSessionDestroyLocked(
     }
 }
 
+/* 会话级 sweep：逐个盘走与 AkDiskRemove 相同的 teardown，然后 retire。
+   调用方必须持有 LifecycleLock 独占门；create/remove 都被挡在共享门外，
+   链表不会变化。必须在 retire 之前保存 SessionNext，因为 retire 会把节点
+   从链表摘除。 */
+static void AkSessionSweepDisksLocked(
+    AK_SESSION* session,
+    AK_STATUS remove_status)
+{
+    AK_DISK_ENTRY* entry;
+    AK_DISK_ENTRY* next_entry;
+
+    entry = session->DiskListHead;
+    while (entry != NULL) {
+        next_entry = entry->SessionNext;
+        /* 会话销毁也经过同一套停机路径；先标 SessionSweep，让探针在进入
+           join 之前就能看到这是会话级清扫而不是单盘删除。 */
+        AkDiskTeardownEntry(entry, remove_status, AkDiskWaitStageSessionSweep);
+        AkDiskRetireEntry(entry);
+        entry = next_entry;
+    }
+
+    session->DiskListHead = NULL;
+}
+
+static void AkSessionStopHeartbeat(
+    AK_SESSION* session)
+{
+    if (session->StopEvent != NULL) {
+        SetEvent(session->StopEvent);
+    }
+
+    if (session->HeartbeatThread != NULL) {
+        (void)CancelSynchronousIo(session->HeartbeatThread);
+        (void)WaitForSingleObject(session->HeartbeatThread, INFINITE);
+    }
+}
+
+/* 仅用于 AkOpen 失败路径：会话尚未通过句柄表发布，不可能有 pin 或盘 entry。
+   这里直接销毁资源并释放对象。 */
 static void AkSessionDestroy(
     AK_SESSION* session)
 {
@@ -267,9 +289,11 @@ static void AkSessionDestroy(
         return;
     }
 
-    AcquireSRWLockExclusive(&session->TeardownLock);
+    AcquireSRWLockExclusive(&session->LifecycleLock);
+    AkSessionStopHeartbeat(session);
+    AkSessionSweepDisksLocked(session, AK_STATUS_SUCCESS);
     AkSessionDestroyLocked(session);
-    ReleaseSRWLockExclusive(&session->TeardownLock);
+    ReleaseSRWLockExclusive(&session->LifecycleLock);
     AkFree(session);
 }
 
@@ -277,15 +301,16 @@ static BOOLEAN AkSessionDiskTargetExistsLocked(
     const AK_SESSION* session,
     UINT32 target_id)
 {
-    const AK_DISK* disk;
+    const AK_DISK_ENTRY* entry;
 
-    disk = session->DiskListHead;
-    while (disk != NULL) {
-        if (disk->State.TargetId == target_id) {
+    entry = session->DiskListHead;
+    while (entry != NULL) {
+        if ((entry->Object != NULL) &&
+            (entry->Object->Params.TargetId == target_id)) {
             return TRUE;
         }
 
-        disk = disk->SessionNext;
+        entry = entry->SessionNext;
     }
 
     return FALSE;
@@ -317,6 +342,7 @@ AK_STATUS AkSessionOpen(
     AK_SESSION** out_session)
 {
     AK_SESSION* session;
+    AK_SESSION_ENTRY* session_entry;
     AK_STATUS status;
     UINT64 session_id;
 
@@ -340,7 +366,9 @@ AK_STATUS AkSessionOpen(
     session->ResponseQueue.InitialCapacity = params->InitialResponseQueueCapacity;
     session->SessionNoticeQueue.InitialCapacity = params->InitialSessionNoticeQueueCapacity;
     InitializeSRWLock(&session->Lock);
-    InitializeSRWLock(&session->TeardownLock);
+    InitializeSRWLock(&session->LifecycleLock);
+    InitializeSRWLock(&session->PinLock);
+    InitializeConditionVariable(&session->PinDrainCondition);
     session->ControlFile = NULL;
     session->StopEvent = NULL;
     session->HeartbeatThread = NULL;
@@ -478,7 +506,15 @@ AK_STATUS AkSessionOpen(
         (unsigned long)session->ScsiInfo.VersionBe,
         (unsigned long)session->OpenParams.HeartbeatIntervalMs);
 
-    *out_session = session;
+    /* 资源全部就绪后才把会话发布到句柄表；失败时对象尚未被任何宿主看到，
+       直接销毁即可。 */
+    status = AkSessionHandleCreate(session, &session_entry);
+    if (status != AK_STATUS_SUCCESS) {
+        AkSessionDestroy(session);
+        return status;
+    }
+
+    *out_session = AkSessionHandleFromEntry(session_entry);
     return AK_STATUS_SUCCESS;
 }
 
@@ -530,37 +566,53 @@ static AK_STATUS AkSessionRemoveAllDisksWithRetry(
     }
 }
 
-void AkSessionClose(AK_SESSION* session)
+void AkSessionClose(AK_SESSION* session_handle)
 {
+    AK_SESSION_ENTRY* session_entry;
+    AK_SESSION* session;
     AK_SESSION_TRANSPORT_SNAPSHOT snapshot;
+    BOOLEAN already_closing;
     AK_STATUS status;
 
-    if (session == NULL) {
+    if (session_handle == NULL) {
         return;
     }
 
-    /* 受控关闭与单盘删除共用拆卸锁：先等在拆的盘收尾，再发 REMOVE_ALL、
-       销毁本地盘。这样 sweep 不会释放另一个线程正在重试 REMOVE_DISK 的
-       AK_DISK。 */
-    AcquireSRWLockExclusive(&session->TeardownLock);
+    status = AkSessionLookupPin(session_handle, &session_entry);
+    if (status != AK_STATUS_SUCCESS) {
+        /* 已经 close 过或被 retire：幂等返回。 */
+        return;
+    }
+
+    session = session_entry->Object;
+
+    /* 独占 LifecycleLock：等在进行的 create/remove/notify/report 收尾，
+       并挡住后续 create。sweep 期间 create 被挡在共享门上，所以 close 看到
+       的链表是稳定的。 */
+    AcquireSRWLockExclusive(&session->LifecycleLock);
+
+    /* 另一个 close owner 已经取得关闭权：本次只归还 pin。Lifecycle 的所有
+       写入都在 session->Lock 下，这里必须同样在锁内读，不能直接裸读。 */
+    AcquireSRWLockShared(&session->Lock);
+    already_closing = (BOOLEAN)(
+        (session->State.Lifecycle == AkStateClosing) ||
+        (session->State.Lifecycle == AkStateClosed));
+    ReleaseSRWLockShared(&session->Lock);
+
+    if (already_closing) {
+        ReleaseSRWLockExclusive(&session->LifecycleLock);
+        AkSessionReleaseEntry(session_entry);
+        return;
+    }
 
     AkSessionLog(session, 1, "AkClose: begin");
 
     AcquireSRWLockExclusive(&session->Lock);
-    if (session->State.Lifecycle != AkStateClosed) {
-        session->State.Lifecycle = AkStateClosing;
-        session->State.LastError = AK_STATUS_SUCCESS;
-    }
+    session->State.Lifecycle = AkStateClosing;
+    session->State.LastError = AK_STATUS_SUCCESS;
     ReleaseSRWLockExclusive(&session->Lock);
 
-    if (session->StopEvent != NULL) {
-        SetEvent(session->StopEvent);
-    }
-
-    if (session->HeartbeatThread != NULL) {
-        (void)CancelSynchronousIo(session->HeartbeatThread);
-        (void)WaitForSingleObject(session->HeartbeatThread, INFINITE);
-    }
+    AkSessionStopHeartbeat(session);
 
     AkSessionSnapshotTransport(session, &snapshot);
     AkSessionLog(
@@ -596,33 +648,64 @@ void AkSessionClose(AK_SESSION* session)
     session->State.Lifecycle = AkStateClosed;
     ReleaseSRWLockExclusive(&session->Lock);
 
-    AkSessionLog(session, 1, "AkClose: finish");
-    AkSessionDestroyLocked(session);
-    ReleaseSRWLockExclusive(&session->TeardownLock);
-    AkFree(session);
-}
-
-AK_STATUS AkSessionRemoveAllDisks(AK_SESSION* session)
-{
-    AK_SESSION_TRANSPORT_SNAPSHOT snapshot;
-    AK_DISK** disks;
-    AK_DISK* disk;
-    AK_STATUS status;
-    UINT32 capacity;
-    UINT32 count;
-    UINT32 index;
-
-    if (session == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
+    /* 唤醒阻塞在 response / notice 等待上的宿主线程，让它们尽快归还 pin；
+       队列本身要等所有引用排空后才销毁。 */
+    if (session->ResponseQueue.WaitEvent != NULL) {
+        SetEvent(session->ResponseQueue.WaitEvent);
+    }
+    if (session->SessionNoticeQueue.WaitEvent != NULL) {
+        SetEvent(session->SessionNoticeQueue.WaitEvent);
     }
 
-    /* 与单盘删除、AkSessionDestroy 串行。 */
-    AcquireSRWLockExclusive(&session->TeardownLock);
+    /* 所有盘 entry 在这里 teardown + retire；retire 之后新 lookup 一律
+       NOT_FOUND，不会再产生新的 pin。 */
+    AkSessionSweepDisksLocked(session, AK_STATUS_SUCCESS);
+
+    /* 会话句柄也在独占门内 retire：之后新的 AkSessionLookupPin 一律
+       NOT_FOUND，不会再产生新的会话 pin 或盘 entry 引用。 */
+    AkSessionRetireEntry(session_entry);
+
+    /* 再唤醒一次：在 retire 之前已经 pin 的 response/notice 等待者必须
+       归还 pin，close 才能进入下面的引用排空。 */
+    if (session->ResponseQueue.WaitEvent != NULL) {
+        SetEvent(session->ResponseQueue.WaitEvent);
+    }
+    if (session->SessionNoticeQueue.WaitEvent != NULL) {
+        SetEvent(session->SessionNoticeQueue.WaitEvent);
+    }
+
+    ReleaseSRWLockExclusive(&session->LifecycleLock);
+
+    /* 释放独占门后等待所有外部会话 pin 与盘 entry 引用归还。remove/notify/
+       report 可能正持 pin 阻塞在共享门上，持门等引用会死锁。 */
+    AkSessionWaitForFinalRef(session_entry);
+
+    /* 引用归零后才销毁队列/控制句柄：等待 response 的线程此时已经返回。
+       盘对象也已经全部释放，不再有 worker 或回调访问 disk_ctx。 */
+    AkSessionDestroyLocked(session);
+
+    AkSessionLog(session, 1, "AkClose: finish");
+
+    AkFree(session);
+    AkFree(session_entry);
+}
+
+static AK_STATUS AkSessionRemoveAllDisksObject(
+    AK_SESSION* session)
+{
+    AK_SESSION_TRANSPORT_SNAPSHOT snapshot;
+    AK_STATUS status;
+
+    /* 独占门：先等已进入的 create/remove/notify/report 结束，再 sweep；
+       期间新 create 阻塞在共享门上。RemoveAll 不释放 session，因此不需要
+       等外来 pin，滞后的 remove 会在拿到共享门后看到 retired 并返回
+       NOT_FOUND。 */
+    AcquireSRWLockExclusive(&session->LifecycleLock);
 
     AkSessionSnapshotTransport(session, &snapshot);
     if (!snapshot.TransportReady || (snapshot.SessionId == 0ull) ||
         (snapshot.ControlFile == NULL) || (snapshot.ControlFile == INVALID_HANDLE_VALUE)) {
-        ReleaseSRWLockExclusive(&session->TeardownLock);
+        ReleaseSRWLockExclusive(&session->LifecycleLock);
         return AK_STATUS_DEVICE_NOT_READY;
     }
 
@@ -634,80 +717,84 @@ AK_STATUS AkSessionRemoveAllDisks(AK_SESSION* session)
     if (status != AK_STATUS_SUCCESS) {
         /* 驱动侧没说成功，本地链表保持原样：下次还能按真实状态重试。 */
         AkSessionRecordCommandFailure(session, status);
-        ReleaseSRWLockExclusive(&session->TeardownLock);
+        ReleaseSRWLockExclusive(&session->LifecycleLock);
         return status;
     }
 
-    /* 驱动侧已经清空。按会话盘链表的快照逐个走与 AkDiskRemove 相同的 teardown，
-       让 DiskListHead / DiskCount / 盘生命周期保持一致。锁只包住快照，拆除
-       过程会取/放锁、join worker，不能持锁做。 */
-    AcquireSRWLockShared(&session->Lock);
-    capacity = session->State.DiskCount;
-    ReleaseSRWLockShared(&session->Lock);
+    /* 驱动侧已经清空。独占门内 create/remove 都被挡住，链表稳定；逐盘走
+       与 AkDiskRemove 相同的 teardown，然后 retire。teardown 没有失败返回：
+       worker 停不下来时它不返回，因此不会出现“部分盘留在链表里、调用方拿到
+       超时”的状态。 */
+    AkSessionSweepDisksLocked(session, AK_STATUS_SUCCESS);
 
-    if (capacity == 0u) {
-        ReleaseSRWLockExclusive(&session->TeardownLock);
-        return AK_STATUS_SUCCESS;
-    }
-
-    disks = (AK_DISK**)AkAllocZero((size_t)capacity * sizeof(*disks));
-    if (disks == NULL) {
-        AkSessionRecordCommandFailure(session, AK_STATUS_INSUFFICIENT_RESOURCES);
-        ReleaseSRWLockExclusive(&session->TeardownLock);
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    AcquireSRWLockShared(&session->Lock);
-    count = 0u;
-    disk = session->DiskListHead;
-    while ((disk != NULL) && (count < capacity)) {
-        disks[count] = disk;
-        count += 1u;
-        disk = disk->SessionNext;
-    }
-    ReleaseSRWLockShared(&session->Lock);
-
-    /* 驱动侧已经清空，本地链表逐块走同一条 teardown。teardown 没有失败
-       返回：worker 停不下来时它不返回，因此不会出现“部分盘留在链表里、
-       调用方拿到超时”的状态。 */
-    for (index = 0u; index < count; ++index) {
-        AkDiskTeardownWithStage(
-            disks[index],
-            AK_STATUS_SUCCESS,
-            AkDiskWaitStageSessionSweep);
-    }
-
-    AkFree(disks);
-
-    ReleaseSRWLockExclusive(&session->TeardownLock);
+    ReleaseSRWLockExclusive(&session->LifecycleLock);
     return AK_STATUS_SUCCESS;
 }
 
-AK_STATUS AkSessionQueryState(
-    AK_SESSION* session,
-    AK_SESSION_STATE* out_state)
+AK_STATUS AkSessionRemoveAllDisks(AK_SESSION* session_handle)
 {
-    if ((session == NULL) || (out_state == NULL)) {
+    AK_SESSION_ENTRY* session_entry;
+    AK_STATUS status;
+
+    if (session_handle == NULL) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    AcquireSRWLockShared(&session->Lock);
-    *out_state = session->State;
-    ReleaseSRWLockShared(&session->Lock);
+    status = AkSessionLookupPin(session_handle, &session_entry);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    status = AkSessionRemoveAllDisksObject(session_entry->Object);
+    AkSessionReleaseEntry(session_entry);
+    return status;
+}
+
+AK_STATUS AkSessionQueryState(
+    AK_SESSION* session_handle,
+    AK_SESSION_STATE* out_state)
+{
+    AK_SESSION_ENTRY* session_entry;
+    AK_STATUS status;
+
+    if ((session_handle == NULL) || (out_state == NULL)) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    status = AkSessionLookupPin(session_handle, &session_entry);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    AcquireSRWLockShared(&session_entry->Object->Lock);
+    *out_state = session_entry->Object->State;
+    ReleaseSRWLockShared(&session_entry->Object->Lock);
+
+    AkSessionReleaseEntry(session_entry);
     return AK_STATUS_SUCCESS;
 }
 
 AK_STATUS AkSessionQueryStats(
-    AK_SESSION* session,
+    AK_SESSION* session_handle,
     AK_SESSION_STATS* out_stats)
 {
-    if ((session == NULL) || (out_stats == NULL)) {
+    AK_SESSION_ENTRY* session_entry;
+    AK_STATUS status;
+
+    if ((session_handle == NULL) || (out_stats == NULL)) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    AcquireSRWLockShared(&session->Lock);
-    *out_stats = session->Stats;
-    ReleaseSRWLockShared(&session->Lock);
+    status = AkSessionLookupPin(session_handle, &session_entry);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    AcquireSRWLockShared(&session_entry->Object->Lock);
+    *out_stats = session_entry->Object->Stats;
+    ReleaseSRWLockShared(&session_entry->Object->Lock);
+
+    AkSessionReleaseEntry(session_entry);
     return AK_STATUS_SUCCESS;
 }
 
@@ -778,14 +865,15 @@ UINT64 AkSessionAllocateTxId(
     return tx_id;
 }
 
-AK_STATUS AkSessionRegisterDisk(
+AK_STATUS AkSessionRegisterDiskEntry(
     AK_SESSION* session,
-    AK_DISK* disk,
+    AK_DISK_ENTRY* entry,
     UINT64* out_runtime_id)
 {
     UINT64 runtime_id;
 
-    if ((session == NULL) || (disk == NULL) || (out_runtime_id == NULL)) {
+    if ((session == NULL) || (entry == NULL) || (entry->Object == NULL) ||
+        (out_runtime_id == NULL)) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
@@ -796,7 +884,7 @@ AK_STATUS AkSessionRegisterDisk(
         return AK_STATUS_DEVICE_NOT_READY;
     }
 
-    if (AkSessionDiskTargetExistsLocked(session, disk->Params.TargetId)) {
+    if (AkSessionDiskTargetExistsLocked(session, entry->Object->Params.TargetId)) {
         ReleaseSRWLockExclusive(&session->Lock);
         return AK_STATUS_ALREADY_EXISTS;
     }
@@ -804,11 +892,10 @@ AK_STATUS AkSessionRegisterDisk(
     runtime_id = session->NextDiskRuntimeId;
     session->NextDiskRuntimeId += 1ull;
 
-    disk->SessionNext = session->DiskListHead;
-    session->DiskListHead = disk;
-    disk->RegisteredInSession = TRUE;
-    disk->State.DiskRuntimeId = runtime_id;
-    disk->State.TargetId = disk->Params.TargetId;
+    entry->SessionNext = session->DiskListHead;
+    session->DiskListHead = entry;
+    entry->Object->State.DiskRuntimeId = runtime_id;
+    entry->Object->State.TargetId = entry->Object->Params.TargetId;
     session->State.DiskCount += 1u;
 
     ReleaseSRWLockExclusive(&session->Lock);
@@ -817,41 +904,13 @@ AK_STATUS AkSessionRegisterDisk(
     return AK_STATUS_SUCCESS;
 }
 
-BOOLEAN AkSessionIsDiskRegistered(
+void AkSessionUnregisterDiskEntry(
     AK_SESSION* session,
-    const AK_DISK* disk)
+    AK_DISK_ENTRY* entry)
 {
-    const AK_DISK* current;
-    BOOLEAN found;
+    AK_DISK_ENTRY** link;
 
-    if ((session == NULL) || (disk == NULL)) {
-        return FALSE;
-    }
-
-    found = FALSE;
-
-    AcquireSRWLockShared(&session->Lock);
-    current = session->DiskListHead;
-    while (current != NULL) {
-        if (current == disk) {
-            found = TRUE;
-            break;
-        }
-
-        current = current->SessionNext;
-    }
-    ReleaseSRWLockShared(&session->Lock);
-
-    return found;
-}
-
-void AkSessionUnregisterDisk(
-    AK_SESSION* session,
-    AK_DISK* disk)
-{
-    AK_DISK** link;
-
-    if ((session == NULL) || (disk == NULL)) {
+    if ((session == NULL) || (entry == NULL)) {
         return;
     }
 
@@ -859,9 +918,8 @@ void AkSessionUnregisterDisk(
 
     link = &session->DiskListHead;
     while (*link != NULL) {
-        if (*link == disk) {
-            *link = disk->SessionNext;
-            disk->SessionNext = NULL;
+        if (*link == entry) {
+            *link = entry->SessionNext;
             if (session->State.DiskCount > 0u) {
                 session->State.DiskCount -= 1u;
             }
@@ -871,6 +929,6 @@ void AkSessionUnregisterDisk(
         link = &(*link)->SessionNext;
     }
 
-    disk->RegisteredInSession = FALSE;
+    entry->SessionNext = NULL;
     ReleaseSRWLockExclusive(&session->Lock);
 }

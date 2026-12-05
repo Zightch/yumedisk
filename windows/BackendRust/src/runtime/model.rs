@@ -142,6 +142,7 @@ pub(super) struct CommitJob {
 
 pub(super) struct Inner {
     pub(super) session_config: Mutex<types::SessionConfig>,
+    /// `AkOpen` 返回的 opaque 会话句柄（id 编码，不是可解引用指针）；0 表示未打开。
     pub(super) session: Mutex<usize>,
     pub(super) stop_event: Mutex<usize>,
     pub(super) stop: AtomicBool,

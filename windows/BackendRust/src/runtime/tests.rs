@@ -305,6 +305,62 @@ fn create_disk_requires_open_session() {
 }
 
 #[test]
+fn create_acquires_create_gate_before_reading_session() {
+    /* 回归：create 必须先进 `create_gate`，再读 `session`。否则 close 可以
+       在两步之间完成并 `AkClose` 掉旧会话，open 再安装新会话，create 仍拿
+       旧指针调用 `AkCreateDisk`。
+
+       这里在 session 关闭（0）时持有 create_gate：旧实现会在门外先读到 0
+       并立即返回 `session-not-open`；新实现必须先等门，放门之后才读会话。
+       没有打开真实 AppKernel，所以返回前不会进 FFI。 */
+    let context = BackendContext::new();
+    let gate = context
+        .inner
+        .create_gate
+        .lock()
+        .expect("create gate poisoned");
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            started_tx.send(()).expect("signal create start");
+            let disk_config = DiskConfig {
+                disk_size_bytes: 4096,
+                ..DiskConfig::default()
+            };
+            let mut error = String::new();
+            let ok = context.create_managed_disk(
+                disk_config,
+                Box::new(DummyMedia {
+                    size_bytes: 4096,
+                    cache_busy: false,
+                }),
+                Some(&mut error),
+            );
+            let _ = done_tx.send((ok, error));
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("create thread should start");
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "create must wait for create_gate before reading session"
+        );
+
+        drop(gate);
+
+        let (ok, error) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("create should finish once the gate is released");
+        assert!(!ok);
+        assert_eq!(error, "session-not-open");
+    });
+}
+
+#[test]
 fn snapshot_managed_disks_reports_media_cache_busy() {
     let context = BackendContext::new();
     let runtime = insert_test_runtime(&context, 7, 0);

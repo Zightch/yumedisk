@@ -13,6 +13,12 @@ func (r *Runtime) beginSessionClose(sessionID uint64) {
 	if _, ok := r.closeBarriers[sessionID]; !ok {
 		r.closeBarriers[sessionID] = &sessionCloseState{done: make(chan struct{})}
 	}
+	// Wake any WaitSessionDataIdle caller. A close that starts while admitted
+	// data is still pending must not wait for that data to drain: the close
+	// notice is queued on the same lifecycle lane as the renegotiate that is
+	// waiting, and not-yet-started data tasks block on this close barrier.
+	// The waiter re-checks the close state before reporting idle.
+	r.releaseDataIdleLocked(sessionID)
 	r.barrierMu.Unlock()
 }
 

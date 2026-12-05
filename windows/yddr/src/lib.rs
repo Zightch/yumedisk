@@ -24,6 +24,8 @@ pub use process::ProcessObserverStatus;
 pub use runtime::BudgetProbeExpired;
 pub use runtime::BudgetProbeRegistration;
 pub use runtime::BudgetProbeState;
+pub use runtime::BudgetProbeStatus;
+pub use runtime::BudgetRegistryStatus;
 pub use runtime::DiagnosticContext;
 pub use runtime::DiagnosticFailure;
 pub use runtime::DiagnosticFailureStage;

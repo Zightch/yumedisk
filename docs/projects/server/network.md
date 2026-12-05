@@ -294,13 +294,13 @@ gateway 当前实现策略为：
   - `server/internal/session.Record.Paused` 是逻辑 session 的生命周期状态，由 session manager 的 `SetPaused` 写入；`BeginIO` 只用它拒绝 Pause 之后才到达的 data 请求。
   - 读循环的 `pauseSeen` 标记按帧的读入顺序产生；Pause 之前读到的 data 帧带 `Frame.AdmittedBeforePause`，即使 `Record.Paused` 已经置位也继续执行。Pause 之后读到的帧不带这个标记，`BeginIO` 返回 `ErrSessionPaused`。
   - `sessionio/writer.PriorityWriter.pausedSessions` 是单条连接上的输出闸，只扣住该 session 已排队的 normal 帧，其他 session 继续发送。`Runtime.SetSessionPaused` 只把后者转发给 writer，不参与准入判断。暂停 session 的 normal 队列入满时（`pausedSessionQueueCapacity`，当前 1024）阻塞在 writer 条件变量上，不再返回 `ErrOutputQueueFull`；数据流水线每连接最多准入 64 帧，正常路径到不了该上限。
-- gateway 对每个 session 是按序转发者：client 侧读循环在准入预暂停 data 帧时通过 `Runtime.SetDataAdmissionObserver` 把计数交给按连接维护的 enqueue barrier。Pause 处理器在把 `SessionPause` 转发到 storer 之前，等待该 session 的已准入 data 请求全部进入 gateway→storer writer（`routeapi` 的 context observer 由 `gateway/storer/rpc_client.go` 在 `WritePayloadContext` 返回后上报，本地 adapter 在本地 round trip 后上报；入队失败也上报）。barrier 只看入队顺序，不等响应，不增加 wire 字段。超过 client 的 5 秒控制预算时返回 session 级 `StatusSessionUnavailable (0x1201)`，不使用 `0x1205`。
+- gateway 对每个 session 是按序转发者：client 侧读循环在准入预暂停 data 帧时通过 `Runtime.SetDataAdmissionObserver` 把计数交给按连接维护的 enqueue barrier。该 barrier 由 `gateway/client.Handler.BindRuntime` 在每条真实连接绑定 transport writer 时惰性创建（生产连接由 `connection.ServeAcceptedConnection` 构造 `State`，不经过测试用的 `NewConnectionState`）；重复绑定复用同一 barrier，`UnbindRuntime` 删除条目，重复解绑安全。Pause 处理器在把 `SessionPause` 转发到 storer 之前，等待该 session 的已准入 data 请求全部进入 gateway→storer writer（`routeapi` 的 context observer 由 `gateway/storer/rpc_client.go` 在 `WritePayloadContext` 返回后上报，本地 adapter 在本地 round trip 后上报；入队失败也上报）。barrier 只看入队顺序，不等响应，不增加 wire 字段。超过 client 的 5 秒控制预算时返回 session 级 `StatusSessionUnavailable (0x1201)`，不使用 `0x1205`。
 - `SessionPause` 在 gateway→storer 跳上走 normal（有序）通道，因此写在该 session 之前所有 data 帧之后；`SessionResume` / `CompactRenegotiate` 继续走 urgent 通道。client 串行发送控制请求，控制帧之间仍按序。
-- storer 在安装 renegotiate 选中的版本之前调用 `Runtime.WaitSessionDataIdle`，等待该 session 的 `dataPending`（request 被读入到 response 入队）归零；读写共用计数，不做 read-time version capture。storer 侧不设超时，client 的 5 秒控制预算或连接关闭（runtime 停止）是出口。
+- storer 在安装 renegotiate 选中的版本之前调用 `Runtime.WaitSessionDataIdle`，等待该 session 的 `dataPending`（request 被读入到 response 入队）归零；读写共用计数，不做 read-time version capture。等待是 close-aware 的：读取时若 `closeBarriers` 已有该 session 的条目（close 已开始），立即返回 false；若等待期间读循环登记了 close barrier，`beginSessionClose` 会唤醒 waiter，waiter 复查 close 状态后返回 false。调用方（`data_plane_handler.handleCompactRenegotiate`）在 false 时不安装版本，直接返回 session 级失败，lifecycle lane 因而能继续处理排队的 close notice。这个设计避免了“renegotiate 等 `dataPending` 归零、close notice 在同一条 lifecycle lane 排队、尚未启动的 data task 又等 close barrier”的循环等待。storer 侧不设任意超时；`dataPending` 归零、close 已开始、runtime 停止是仅有的出口。
 - Pause 不等待调度器空闲，也没有 storer 侧排空预算或 `0x1205` 排空超时。Pause 成功响应到达后，预暂停请求的响应可以早于 pauseack，也可以扣到 resume 之后。
 - server 的 data admission 是有界队列语义：`read_loop.go` 先占用准入槽，再把 data 帧交给 `data_scheduler.go`；scheduler 启动固定数量的 data worker。读之间可以并行；同一 session 的写保持单飞，并且要等该 session 已准入的读排空。队列满时读循环阻塞在准入槽上，不隐式 drain，也不允许无限扩容 payload 内存。容量与 worker 数见 [当前连接层发送优先级约定](#当前连接层发送优先级约定)。
 - data scheduler 的停止条件固定为：每轮先调用 `dispatchDataTask` 直到没有可运行任务；没有任务时阻塞在 `done`、新 data 帧和 completion 三个来源上。`r.done` 关闭后 scheduler 返回；data worker 在 `r.done` 关闭或 handler 返回 `context.Canceled` / `context.DeadlineExceeded` 时退出。
-- close barrier 由 `close_barrier.go` 持有：读循环收到 `SessionCloseNotice` 后先登记该 session 的 barrier，data worker 在调用 handler 前等待 barrier；lifecycle lane 处理完 close 帧后关闭 barrier。close 前已准入的响应在 `sessionClosed` 之后不再写回连接。
+- close barrier 由 `close_barrier.go` 持有：读循环收到 `SessionCloseNotice` 后先登记该 session 的 barrier，并唤醒该 session 的 `WaitSessionDataIdle` waiter（waiter 会复查 close 状态并返回 false，而不是把唤醒当成 idle）；data worker 在调用 handler 前等待 barrier；lifecycle lane 处理完 close 帧后关闭 barrier。close 前已准入的响应在 `sessionClosed` 之后不再写回连接。
 
 ### 暂停/恢复测试范围
 
@@ -308,8 +308,10 @@ gateway 当前实现策略为：
 
 - `server/internal/session/manager_test.go`：`BeginIO` 在 Paused 时拒绝未标记“暂停前准入”的请求，放行已准入的请求；resume 后恢复正常。
 - `server/internal/gateway/client/pause_drain_test.go`：pause 在预暂停写到达 gateway→storer writer 之前保持等待；写入队后才转发 pause；写的响应仍被扣到 resume 之后；enqueue barrier 的 context 超时路径。
+- `server/internal/gateway/client/pause_production_test.go`：通过 `connection.ServeAcceptedConnection` + 生产 hook 进入，验证真实连接在 `BindRuntime` 后拥有 enqueue barrier，Pause 等到预暂停写入队后才转发；以及重复 Bind/Unbind 的幂等性。
 - `server/internal/storer/gateway/link/pause_drain_test.go`：storer 侧 pause ack 不等已准入的写完成。
 - `server/internal/storer/gateway/link/data_plane_handler_test.go`：renegotiate 在 `dataPending` 归零前不安装版本、不返回响应。
+- `server/internal/storer/gateway/link/close_renegotiate_test.go`：stalled write + pause + renegotiate + close 不死锁；close 开始后 renegotiate 返回失败且不安装版本；close 后 lifecycle lane 仍可服务心跳。
 - `server/internal/sessionio/close_barrier_test.go`：`WaitSessionDataIdle` 跟踪 dataPending，并在 runtime 停止时返回；data admission observer 按 Pause 读入顺序标记。
 - `server/internal/sessionio/writer/writer_test.go`：urgent 队列非空时永远先于 normal；暂停 session 队列满时阻塞而不是返回 `ErrOutputQueueFull`。
 - `server/internal/gateway/storer/data_plane_test.go`：`SessionPause` 走 normal 通道，并写在此前 normal data 帧之后。

@@ -70,6 +70,10 @@ test list
 - 每个测试线程用 `catch_unwind` 包住循环，panic 也按致命错误处理。
 - `test stop` 置 `is_stop` 后 join，带超时；超时只报告“线程仍在”，不假装成功。
 - 测试期间普通 `create/rm` 命令拒绝执行，避免抢 target；`test stop/status` 始终可用。
+- **互斥规则**：`session-close-200`、`close-remove-race` 要求 backend 为空且没有网络挂载，
+  否则拒绝启动（测试会关闭整个会话并清掉所有盘）；`create-race`、`target-reuse-200`
+  要求指定 target 当前空闲。其他测试可以和普通盘并存，但测试运行期间普通建删命令仍拒绝。
+  正常盘无法与这些独占测试并存，这是测试模型接受的限制，不做共存兼容。
 
 ## 4. 错误分类
 

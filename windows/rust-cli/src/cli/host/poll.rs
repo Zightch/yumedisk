@@ -243,7 +243,7 @@ mod tests {
 
     fn test_host() -> CliHost {
         CliHost {
-            context: BackendContext::new(),
+            context: std::sync::Arc::new(BackendContext::new()),
             network_mounts: super::super::mount::NetworkMountRegistry::default(),
             network_cache_defaults: NetworkCacheDefaults::default(),
             network_runtime_config: NetworkRuntimeConfig::default(),

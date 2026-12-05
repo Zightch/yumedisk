@@ -124,6 +124,22 @@
 业务宿主只能通过这两个句柄和 `AppKernel` 导出的 `C ABI` 交互，不允许直接穿透到底层
 `DeviceIoControl`。导出函数、结构体字段和状态码的准确列表以公开头文件为准。
 
+`AK_DISK*` 与 `AK_SESSION*` 都不是对象指针，而是 64 位 id 的编码值：
+
+- 全局 256 桶的句柄表（每桶一把 `SRWLOCK`）分别把 disk id / session id 映射到
+  内部 `AK_DISK` / `AK_SESSION` 对象。id 进程内单调递增、永不复用，旧句柄不会
+  ABA 到新对象。
+- 所有句柄入口先 lookup+pin：找到且未 retire 才递增引用计数。retire 之后 lookup
+  返回 `AK_STATUS_NOT_FOUND`；`NULL` 返回 `AK_STATUS_INVALID_PARAMETER`。
+- disk 对象/entry 由最后一个 unpin 回收；retire 只把 entry 从表和会话链表摘除，
+  不会在仍有查询 pin 时释放内存。
+- 每个盘 entry 在存活期间额外持有 1 份 session 引用；只有盘 entry 被释放时才归还。
+  `AkClose` 在独占门内 sweep 并 retire 会话 entry，然后在门外等 session 引用降到
+  1（只剩 close 自己）再释放 session。
+- 两类句柄用低两位区分（disk = 01，session = 10）；误传会解码失败并返回
+  `AK_STATUS_NOT_FOUND`。
+- 当前只支持 x64；句柄编码有编译期断言。
+
 ### 4.2 事件模型
 
 `AppKernel` 公开三条事件语义，不混用队列：
@@ -189,22 +205,31 @@
 
 建盘顺序固定为：
 
-1. 创建 disk runtime。
-2. 启动 read/write worker。
-3. 先让 read slot availability 就绪。
-4. 再发送 `CREATE_DISK`。
-5. 启动该盘专属 event worker，并常驻预投 event slot。
-6. 最后入队 `AkResponseDiskOnline`。
+1. 创建 disk runtime，分配 entry 并插入句柄表。
+2. 把 entry 注册进会话盘链表。
+3. 启动 read/write worker。
+4. 先让 read slot availability 就绪。
+5. 再发送 `CREATE_DISK`。
+6. 启动该盘专属 event worker，并常驻预投 event slot。
+7. 最后入队 `AkResponseDiskOnline`，并把编码后的 id 写入 `*out_disk`。
+
+`AkCreateDisk` 从“插入句柄表”之前开始持有会话 `LifecycleLock` 共享门，一直到
+`*out_disk` 写完才释放。会话 sweep / `AkClose` 必须取独占门，因此它们看到的一定是
+完整注册的盘，不会遇到“已注册但还在建”的对象。失败路径先停 worker、释放对象资源，
+再 retire entry；不会留下可 lookup 的句柄。
 
 `AkRemoveDisk` 的固定语义：
 
-1. 将该盘置为 `Removing`。
-2. 通知各 worker 停止投新 slot。
-3. 向驱动发送 `REMOVE_DISK`。
-4. 利用驱动侧清理路径释放 pending read/write/event slot。
-5. 停止并回收该盘 worker。
-6. 入队 `AkResponseDiskRemoved`，`Status` 是 `REMOVE_DISK` 的结果。
-7. 销毁本地 runtime。
+1. lookup+pin 句柄；失效句柄直接返回 `NOT_FOUND`。
+2. 取会话 `LifecycleLock` 共享门，复查 entry 未 retire。
+3. 把盘置为 `Removing`；如果已经在 `Removing` / `Closed`，返回 `DEVICE_BUSY`，
+   本次不碰对象。
+4. 通知各 worker 停止投新 slot。
+5. 向驱动发送 `REMOVE_DISK`。
+6. 利用驱动侧清理路径释放 pending read/write/event slot。
+7. 入队 `AkResponseDiskRemoved`，`Status` 是 `REMOVE_DISK` 的结果。
+8. 停止并回收该盘 worker，释放对象内部资源。
+9. 从会话链表和句柄表 retire entry，然后释放共享门并 unpin。
 
 没有“只收掉本地 runtime、不下发 `REMOVE_DISK`”的公开路径。target 已由系统移除时，
 宿主仍按 `TargetRemoved` 事件收尾并调用 `AkRemoveDisk` 完成本地清理。
@@ -321,6 +346,31 @@
 - `AkClose` / `AkRemoveDisk` 返回后，不再有任何后台线程访问对应 `disk_ctx`。
 - 业务宿主必须保证有专门的消费路径持续调用 `AkWaitResponse` 或 `AkPollResponse`，
   及时处理 staged write 的最终事件；盘级事件必须从 `on_event` 消费。
+
+句柄与并发规则：
+
+- 所有 `AK_DISK*` / `AK_SESSION*` 入口内部先 lookup+pin；宿主不需要额外保活句柄。
+  retire 之后的旧句柄返回 `NOT_FOUND`；正在拆除（`Removing` / `Closed`）的另一个
+  remove 返回 `DEVICE_BUSY`。
+- 会话 `LifecycleLock` 是生命周期门：
+  - 共享：`AkCreateDisk`、`AkRemoveDisk`。
+  - 独占：`AkRemoveAllDisks`、`AkClose`、会话销毁。
+  - `AkNotifyDiskDataChanged` / `AkReportStagingAdopted` 与查询（Disk State/Stats/
+    WaitState）不取该门，只靠盘 pin 与盘 entry 的会话引用保活。notify/report 可能
+    在 worker 的宿主回调同步栈上调用，取共享门会与 close 的“持独占门等 worker
+    join”形成死锁。
+- 锁顺序固定为：
+  `Session.LifecycleLock -> handle bucket -> Session.Lock -> Disk.Lock ->
+  Disk.WriteTrackLock`。lookup+pin 只持 bucket 锁且先于 `LifecycleLock`；pin 之后
+  释放 bucket 锁再取生命周期门，因此不会与 retire 的
+  `LifecycleLock -> bucket` 形成环。session bucket 与 disk bucket 互不嵌套；
+  `Session.PinLock` 是叶子锁。
+- `AkClose` 在独占门内做“置 Closing + REMOVE_ALL + teardown/retire 所有盘 entry +
+  retire 会话 entry”，释放独占门之后才等待 session 引用计数降到 1（只剩 close
+  自己），再销毁资源、释放 session；这样 remove 可以持 pin 等门，notify/report
+  只持 pin，不会与 close 互相等待。
+- `AkClose`、`AkCreateDisk`、`AkRemoveAllDisks`、盘 API 之间都可以并发：迟到的
+  create 在会话已 retire 时得到 `NOT_FOUND`，不会解引用失效 session。
 
 ## 10. 当前不做的事情
 

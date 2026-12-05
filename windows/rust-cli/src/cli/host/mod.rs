@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use backend_rust::BackendContext;
 use backend_rust::BackendStatsSnapshot;
 use backend_rust::DebugSnapshot;
@@ -25,7 +27,7 @@ pub use self::types::RemoveTargetSelector;
 use self::mount::NetworkMountRegistry;
 
 pub struct CliHost {
-    context: BackendContext,
+    context: Arc<BackendContext>,
     network_mounts: NetworkMountRegistry,
     network_cache_defaults: NetworkCacheDefaults,
     network_runtime_config: NetworkRuntimeConfig,
@@ -37,7 +39,7 @@ pub struct CliHost {
 
 impl CliHost {
     pub fn open() -> AppResult<Self> {
-        let context = BackendContext::new();
+        let context = Arc::new(BackendContext::new());
         let _appkernel_budget_probe =
             crate::diagnostics::register_appkernel_budget_probe(context.diagnostic_handle());
         if !context.open() {            let log_lines = context.snapshot_log_lines();
@@ -93,6 +95,17 @@ impl CliHost {
 
     pub fn query_session_state_text(&self) -> String {
         self.context.query_session_state_text()
+    }
+
+    /// Shared backend handle for test threads. The shell keeps the host mutex
+    /// for normal commands; a test clones this Arc and calls the backend
+    /// directly, so it never serializes behind (or holds) the host lock.
+    pub(crate) fn backend_context(&self) -> Arc<BackendContext> {
+        Arc::clone(&self.context)
+    }
+
+    pub(crate) fn network_mount_count(&self) -> usize {
+        self.network_mounts.network_mounts().len()
     }
 
     pub fn snapshot_managed_disks(&self) -> Vec<ManagedDiskSnapshot> {

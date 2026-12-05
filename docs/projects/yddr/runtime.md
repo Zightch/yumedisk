@@ -35,7 +35,7 @@ YDDR 的 session 生命周期、provider、incident、snapshot、sampler 和覆�
 - `diag status` 输出 session、provider、recorder、incident coordinator、sidecar 和原生 observer 状态，包括事故主 ID、触发合并数、snapshot 结果、summary、队列丢弃、ring、pending、在途 hook、WinAPI coverage 分类和错误字段。
 - `diag_process` 行单独输出 sampler 生命周期、采集/写入/未变化计数、资源和模块失败、load/unload 与当前活动模块数。
 - 诊断生命周期不持有宿主业务互斥锁。停止和日志结束期间，磁盘事件、网络响应、session notice 和掉盘回收链不会因为 shell 命令分发锁而被暂停。
-- 进程退出时必须先停止 YDDR、采集仍存活的 Backend/network/cache final snapshot，再执行宿主 shutdown；反向顺序会让最终现场退化为对象已销毁后的 unavailable。
+- 进程退出时 tauri-client 先执行网络 shutdown，再停止 YDDR 并完成 final snapshot；这是当前产品取舍。最终快照里网络现场可能已经退化为 unavailable，不能把它当成完整网络现场。rust-cli 仍在停止 YDDR 之后才关闭 Backend/network。
 
 ## 5. 诊断挂起点（hold）保留规则
 

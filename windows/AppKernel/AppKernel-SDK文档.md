@@ -84,6 +84,16 @@
 
 - 纯 `C ABI`
 - opaque handle：`AK_SESSION*`、`AK_DISK*`
+- **两个句柄的值都是实现内部的 64 位 id 编码，不是可解引用指针**。宿主只能
+  原样保存和传回：不得解引用、做指针算术，也不得按大小/奇偶等数值特征做业务
+  判断。句柄失效后继续传入对应 API 会返回 `AK_STATUS_NOT_FOUND`，不会
+  访问已释放内存。`NULL` 句柄返回 `AK_STATUS_INVALID_PARAMETER`。
+- 两类句柄用不同编码位区分：把 `AK_DISK*` 误传给 session API（或反之）会解码
+  失败并返回 `AK_STATUS_NOT_FOUND`。
+- 句柄 id 在进程内单调递增、永不复用；不存在 ABA（旧句柄重新指向新对象）。
+- 会话句柄持有自己的引用计数；每个盘 entry 在存活期间也持有一份会话引用，
+  因此只要还有盘句柄或盘查询 pin，会话对象就不会被释放。
+- 当前只支持 x64；`AppKernel` 的句柄编码在编译期断言 64 位目标。
 - 公开结构只使用 `POD + Win32 基础类型`
 - 调用约定固定为 `AK_CALL`，当前值为 `__cdecl`
 - 宿主侧不要定义 `AK_BUILD_DLL`
@@ -125,6 +135,12 @@
 4. 检查 `SCSI == YUMEDISK_COMPONENT_VERSION_BE`。
 
 只要上述任意一步失败，`AkOpen` 就直接失败，不允许降级继续跑。版本不一致时日志里会同时打印期望值和实际值。
+
+本次“句柄表 + retire”改变了 `AkRemoveDisk` / 查询 / Notify / Report 的失效行为
+（从调用方约定“不得再用旧句柄”变为运行时返回 `NOT_FOUND` / `DEVICE_BUSY`），
+属于行为契约变化。版本值由发布决定统一修改
+`windows/shared/yumedisk_proto.h` 的 `YUMEDISK_COMPONENT_VERSION_BE`；本轮按
+“`AK_VERSION_BE` 暂不动”的约束继续沿用既有版本值，不在实现中单独 bump。
 
 固定规则：
 
@@ -231,6 +247,8 @@ typedef struct AK_OPEN_PARAMS {
 
 - `params` 不能为空。
 - `out_session` 不能为空。
+- 成功时 `*out_session` 是新的 opaque 会话句柄（64 位 id 编码，不是可解引用
+  指针）；失败时置 `NULL`。
 - `HeartbeatIntervalMs` 必须大于 `0`。
 - `InitialResponseQueueCapacity` 必须大于 `0`。
 - `InitialSessionNoticeQueueCapacity` 必须大于 `0`。
@@ -286,18 +304,33 @@ VOID AK_CALL AkClose(
 
 语义：
 
-- 同步关闭，且是全有或全无：返回即表示所有盘 worker 已退出、所有 `AK_DISK` 已释放；有一个盘停不下来就不返回。
+- 同步关闭（close owner），且是全有或全无：owner 返回即表示所有盘 worker 已退出；
+  有一个盘停不下来就不返回。
+- 关闭取会话 `LifecycleLock` 独占门：先等在进行的 `AkCreateDisk` / `AkRemoveDisk`
+  结束，再 sweep 会话内所有盘。`AkNotifyDiskDataChanged` / `AkReportStagingAdopted`
+  不取这把门，而是靠盘 pin 与盘 entry 的会话引用保活，因此不会与 close 的 worker
+  join 形成死锁。
 - 会停止 heartbeat。
-- 会销毁 session 下残留的 disk runtime。
+- 会向驱动发送 REMOVE_ALL，并在本地逐个 teardown + retire 残留 disk runtime。
+- sweep 完成后，会话内所有 `AK_DISK` 句柄都已失效；此后用旧句柄调用任何盘 API 返回
+  `AK_STATUS_NOT_FOUND`。会话句柄本身也在独占门内 retire；之后用旧 `AK_SESSION*`
+  调用 session API 返回 `AK_STATUS_NOT_FOUND`（`AkClose` 幂等返回）。对象内存由最后一个
+  内部 pin / 盘 entry 引用归还后回收：`AkClose` 在释放独占门之后等待引用计数归零，
+  再释放 session。
+- 进程退出路径不要调用 `AkClose`：退出应按 Discard 直接结束，由进程终止回收；`AkClose` 只用于显式关闭会话。
 
 宿主侧固定要求：
 
 - `AkClose` 返回前，所有 `disk_ctx`、介质对象、暂存记录都必须继续有效。
 - `AkClose` 返回后，宿主才可以安全释放这些资源。
-- `AkClose` 不得与 `AkRemoveDisk` / `AkRemoveAllDisks` 并发。关闭应先完成所有单盘删除；
-  AppKernel 的拆卸锁只保证 `AkClose` 会等待已经在进行的删除收尾，如果 `AkClose` 先取得
-  锁并释放了盘对象，之后再触碰同一个 `AK_DISK*` 属于调用方违约。
-- 进程退出路径不要调用 `AkClose`：退出应按 Discard 直接结束，由进程终止回收；`AkClose` 只用于显式关闭会话。
+- `AkClose` 与 `AkCreateDisk`、`AkRemoveDisk`、Notify / Report / 查询可以并发：所有入口
+  先 lookup+pin 各自句柄；`AkClose` 会等已进入的调用归还 pin、并且等所有盘 entry
+  归还 session 引用后再释放。迟到的 create 在会话已 retire 时返回
+  `AK_STATUS_NOT_FOUND`，不会解引用失效 session。
+- 并发 `AkClose` 以第一个进入者为 close owner；其他调用者可能在实际销毁完成前返回。
+  宿主仍应只安排一个 close owner。`AK_OPEN_PARAMS.LogCtx` / `LogFn` 必须存活到
+  close owner 的 `AkClose` 返回；非 owner 提前返回不能作为释放日志上下文的信号。
+- 关闭前仍推荐先完成所有单盘删除；`AkClose` 的 sweep 是兜底，不是正常的单盘拆除接口。
 
 ### 6.3 `AkRemoveAllDisks`
 
@@ -313,6 +346,15 @@ AK_STATUS AK_CALL AkRemoveAllDisks(
 - 它是一个“向驱动发送 `REMOVE_ALL`”的 session 级控制命令。
 - 它不是宿主本地 disk runtime 的主生命周期接口。
 - 它不会替代 `AkRemoveDisk` 对本地 `AK_DISK*`、worker、`disk_ctx` 的同步清理。
+- 它取会话 `LifecycleLock` 独占门：与 `AkCreateDisk` / `AkRemoveDisk` 线性化，
+  `AkClose` 不会与它交错。Notify / Report 不取这把门，只靠盘 pin 与盘 entry 的
+  会话引用保活；它们可能在这次 sweep 中拿到 `DEVICE_NOT_READY` 或 `NOT_FOUND`。
+- 驱动侧确认 `REMOVE_ALL` 成功后，AppKernel 会对会话内所有盘执行与
+  `AkRemoveDisk` 相同的 teardown，然后 retire 它们：返回后这些 `AK_DISK` 句柄
+  全部失效，再用旧句柄调用盘 API 返回 `AK_STATUS_NOT_FOUND`。
+- 被挡住的新 `AkCreateDisk` 在 `AkRemoveAllDisks` 返回后可以继续建盘（会话仍然
+  Running）；被挡住的单盘 remove 在拿到共享门后会看到句柄已 retired，返回
+  `AK_STATUS_NOT_FOUND`。
 
 推荐用法：
 
@@ -407,6 +449,11 @@ typedef struct AK_SESSION_STATS {
 | `SessionNoticesQueued` | 已成功压入 session notice 队列的总数 | 当前最小流程主要是 `Broken` |
 | `SessionNoticesDropped` | 无法保留的 session notice 总数 | notice 队列扩容失败时累计 |
 
+失效语义：两个查询入口都先 lookup+pin 会话句柄。`NULL` 返回
+`AK_STATUS_INVALID_PARAMETER`；会话已 close 并 retire 时返回
+`AK_STATUS_NOT_FOUND`。close 进行中但会话 entry 尚未 retire 时仍可读到
+`Closing` / `Closed` 快照。
+
 ### 6.5 `AkQueryComponentVersions`
 
 函数：
@@ -469,6 +516,9 @@ AK_STATUS AK_CALL AkPollResponse(
 - `AppKernel` 不会帮宿主二次分发 response。
 - 最好只让一个宿主线程直接消费 `AkWaitResponse / AkPollResponse`。
 - 如果宿主需要 fan-out，请在宿主层自行转发。
+- 入口先 lookup+pin 会话句柄；会话已 close/retire 时返回
+  `AK_STATUS_NOT_FOUND`，消费线程应据此退出。`AkClose` 会 SetEvent 唤醒正在
+  等待的消费线程，并在它们归还 pin 后才销毁队列。
 
 ### 6.7 `AkWaitSessionNotice` / `AkPollSessionNotice`
 
@@ -499,6 +549,8 @@ AK_STATUS AK_CALL AkPollSessionNotice(
 - session notice 队列与 response 队列分开维护、分开消费。
 - 当前最小流程只有 `AkSessionNoticeBroken`。
 - `AkSessionNoticeBroken` 只保证“当前 session 已失效”，不保证每笔未决写都会补齐最终 response。
+- 入口先 lookup+pin 会话句柄；会话已 close/retire 时返回
+  `AK_STATUS_NOT_FOUND`。
 
 ## 7. Disk API
 
@@ -557,6 +609,17 @@ typedef struct AK_DISK_PARAMS {
 上面的约束在 `AkCreateDisk` 入口一次判定，任一不满足返回 `AK_STATUS_INVALID_PARAMETER`。
 `AckBatchMaxRanges` 的上限由驱动侧决定，见下面字段表。
 
+句柄语义与失败收口：
+
+- 成功时 `*out_disk` 是新的 opaque 句柄；它的值不是指针，宿主只能保存/传回。
+- `AkCreateDisk` 在会话 `LifecycleLock` 共享门内完成“插入句柄表 + 注册会话链表 +
+  启动 worker + `CREATE_DISK` + 发布 `*out_disk`”。会话 sweep / `AkClose` 的独占门
+  必须等它完整结束，因此不会观察到半初始化的盘。
+- 建盘失败时 `*out_disk = NULL`，内部会先停 worker、释放对象资源，再 retire 句柄表
+  项；不会留下“表里有 entry、对象已释放”的状态，也不会留下可 lookup 的句柄。
+- 失败返回的 `AK_STATUS` 可能是参数错误、`DEVICE_NOT_READY`（会话未 Running）、
+  `ALREADY_EXISTS`（同 target 已注册）或资源/协议错误。
+
 字段解释：
 
 | 字段 | 含义 | 备注 |
@@ -589,12 +652,13 @@ typedef struct AK_DISK_PARAMS {
 
 当前建盘顺序固定为：
 
-1. 创建 disk runtime。
-2. 启动 read/write worker。
-3. 先让 read slot availability 就绪。
-4. 再发送 `CREATE_DISK`。
-5. 启动该盘专属 event worker，并常驻预投 `event slot`。
-6. 最后入队 `AkResponseDiskOnline`。
+1. 创建 disk runtime，分配句柄 entry 并插入句柄表。
+2. 把 entry 注册进会话盘链表（检查 session Running、target 唯一）。
+3. 启动 read/write worker。
+4. 先让 read slot availability 就绪。
+5. 再发送 `CREATE_DISK`。
+6. 启动该盘专属 event worker，并常驻预投 `event slot`。
+7. 最后入队 `AkResponseDiskOnline`，并把编码后的 id 写入 `*out_disk`。
 
 `AkResponseDiskOnline` 表示：
 
@@ -621,30 +685,43 @@ AK_STATUS AK_CALL AkRemoveDisk(
 
 固定语义：
 
-1. 将该盘置为 `Removing`。
-2. 向各 worker 发停止信号，但先不 join：`REMOVE_DISK` 需要 worker 把已经提交的批走完，提前 join 会和驱动侧 target 拆除互等。
-3. 向驱动发送 `REMOVE_DISK`，并按结果重试到确定：
+1. 入口 lookup+pin 句柄，并取会话 `LifecycleLock` 共享门；失效句柄直接按下面的返回约定收口。
+2. 将该盘置为 `Removing`；如果已经在 `Removing` / `Closed`，返回 `DEVICE_BUSY`，本次不碰对象。
+3. 向各 worker 发停止信号，但先不 join：`REMOVE_DISK` 需要 worker 把已经提交的批走完，提前 join 会和驱动侧 target 拆除互等。
+4. 向驱动发送 `REMOVE_DISK`，并按结果重试到确定：
    - `SUCCESS` / `NOT_FOUND`：target 已不存在，完成；
    - `DEVICE_BUSY`、`DELETE_PENDING`、超时、取消、协议错误：退避后重试；
    - 会话已经不可用：target 对宿主不可达，按确定结果完成；
    - `INVALID_PARAMETER` / `SHARING_VIOLATION`：宿主参数错误，debug 触发 fail-fast，release 记录后按不可达收口。
-4. 停止并回收该盘 worker。停不下来时 `AkRemoveDisk` 不返回，不会释放仍被线程引用的对象。
 5. 入队 `AkResponseDiskRemoved`，`Status` 只作诊断。
-6. 销毁本地 runtime，返回 `AK_STATUS_SUCCESS`。
+6. 停止并回收该盘 worker、释放对象内部资源。停不下来时 `AkRemoveDisk` 不返回，不会释放仍被线程引用的对象。
+7. 从会话链表和句柄表 retire entry，释放共享门、unpin，返回 `AK_STATUS_SUCCESS`。
 
-该盘已经处于 `Removing` 或 `Closed` 时返回 `AK_STATUS_DEVICE_BUSY`：拆除权在另一个调用者手里，本次不得释放任何对象。
+句柄与并发语义：
 
-会话不可用时按 target 不可达收口，但 SCSI 里的 target 可能仍然存在；关闭会话句柄时
-KMDF 的 file-cleanup 会向 SCSI 发 `RemoveAllDisks`，由它清理残留 target。宿主不要因为
-`AkRemoveDisk` 返回成功就重试同一个 `AK_DISK*`，对象已经释放。
+- 入口先对 `disk` 做 lookup+pin。`NULL` 返回 `AK_STATUS_INVALID_PARAMETER`；未知值、
+  已经 remove 成功、或已被会话 sweep / `AkClose` retire 的值返回
+  `AK_STATUS_NOT_FOUND`。
+- 两个 remove 并发时，只有一个取得拆除权；另一个如果看到盘已处于
+  `Removing` / `Closed`，返回 `AK_STATUS_DEVICE_BUSY`。BUSY 表示句柄仍然有效，但
+  拆除权在别处，本次没有释放任何对象。
+- 第一个 remove 成功后，句柄立即 retire：后续任何调用（包括再次 remove）都是
+  `NOT_FOUND`，不会访问已释放内存。
+- 如果 remove 等 `LifecycleLock` 期间 sweep 已经完成了对它的拆除，本次返回
+  `AK_STATUS_NOT_FOUND`，不会再执行一次 teardown。
 
 返回后保证：
 
 - 该盘的后台线程已经退出。
 - `disk_ctx` 不会再被访问。
 - 宿主可以安全释放该盘介质对象和 staged write 记录。
+- 句柄已经失效；对象内存可能被并发的只读查询 pin 短暂保活，但宿主看不到差别，
+  也不应再保存或复用该句柄。
 
-`AkRemoveDisk` 返回成功即代表盘对象已经释放；驱动侧的错误只出现在 `AkResponseDiskRemoved` 的 `Status` 里，宿主不要按它保留 `AK_DISK*`，也不要释放第二次。
+驱动侧的错误只出现在 `AkResponseDiskRemoved` 的 `Status` 里，宿主不要按它保留
+`AK_DISK`，也不要释放第二次。会话不可用时按 target 不可达收口，但 SCSI 里的 target
+可能仍然存在；关闭会话句柄时 KMDF 的 file-cleanup 会向 SCSI 发 `RemoveAllDisks`，
+由它清理残留 target。
 
 ### 7.3 `AkReportStagingAdopted`
 
@@ -669,8 +746,10 @@ AK_STATUS AK_CALL AkReportStagingAdopted(
 返回后保证：
 
 - 成功时接管结果已经下发给驱动链。
-- 失败时 `disk` 仍然有效；宿主不要因为一次 ack 失败就释放 `AK_DISK*`。
+- 失败时句柄仍然有效；宿主不要因为一次 ack 失败就释放 `AK_DISK`。
 - 当前没有等待者时调用同样返回错误；先确认收到的是最新的 `StopPending`。
+- 如果句柄已经 remove 或已被会话 sweep/close retire，入口返回
+  `AK_STATUS_NOT_FOUND`（不会解引用旧值），此时应丢弃这次 ack。
 
 ### 7.4 `AkNotifyDiskDataChanged`
 
@@ -690,9 +769,14 @@ AK_STATUS AK_CALL AkNotifyDiskDataChanged(
 
 入口约束：
 
-- `disk` 不能为空。
-- 该盘必须仍处于 `AkStateRunning`。
-- 该盘必须仍注册在所属 session 的 disk list 中。
+- `disk` 不能为空（`NULL` 返回 `AK_STATUS_INVALID_PARAMETER`）。
+- 入口先 lookup+pin；句柄已 remove 成功或被会话 sweep/close retire 时返回
+  `AK_STATUS_NOT_FOUND`，不会访问旧对象。
+- 该盘必须仍处于 `AkStateRunning`；否则返回 `AK_STATUS_DEVICE_NOT_READY`。
+- 调用期间只持有盘句柄 pin：盘 entry 与 `disk->Session` 由 pin 保活，盘 entry
+  自己持有的一份会话引用保证 close 不会在这次调用归还前销毁 transport/队列。
+  本入口不取会话 `LifecycleLock`，避免宿主在 worker 回调栈上同步调用时与 close
+  的独占门 + worker join 互等。
 - `transport` 未就绪或目标 target 不存在时，调用直接失败。
 
 成功后保证：
@@ -777,6 +861,15 @@ typedef struct AK_DISK_STATS {
 - ACK 路径排查
 - 验证 worker 是否真的在跑
 
+失效语义：
+
+- 两个查询入口都先 lookup+pin。`NULL` 返回 `AK_STATUS_INVALID_PARAMETER`；
+  句柄已 remove 成功或已被会话 sweep/close retire 时返回 `AK_STATUS_NOT_FOUND`。
+- remove 进行中但尚未 retire 的窗口里，查询可以正常返回 `Removing` / `Closed`
+  状态，用于观察拆除进度。
+- 查询不取会话 `LifecycleLock`，不会排在 sweep/close 后面；对象由 pin 保活，
+  session 由 close 在释放前等待 pin 归零保活。
+
 ### 7.6 `AkQueryDiskWaitState`
 
 函数：
@@ -848,14 +941,14 @@ typedef struct AK_DISK_WAIT_STATE {
 
 调用约束与返回：
 
-- 只对仍然注册在 session 里的盘句柄调用。对象一旦释放，句柄不再有效；本函数
-  不负责保活，也不会解引用已经释放的盘。
+- 入口先 lookup+pin；整个快照期间 pin 都持有。`NULL` 返回
+  `AK_STATUS_INVALID_PARAMETER`；句柄已 remove 成功或已被会话 sweep/close
+  retire 时返回 `AK_STATUS_NOT_FOUND`。查询不会解引用已释放的旧值。
 - 共享锁使用 try-lock：如果 teardown 恰好持有盘锁，查询立即返回
   `AK_STATUS_DEVICE_NOT_READY`，不会排在可能挂死的拆除流程后面。
-- 盘已经解除注册（`AkDiskDestroy` 收尾，随后对象即释放）时返回
-  `AK_STATUS_NOT_FOUND`。注意 teardown 会先把生命周期置为 `AkStateClosed`
-  再停 worker；在这段仍注册的窗口里查询照常返回阶段，便于观察卡住的 join。
-- 参数为空返回 `AK_STATUS_INVALID_PARAMETER`。
+- teardown 已把生命周期置为 `AkStateClosed`、但 entry 尚未 retire 的窗口里，
+  查询照常返回阶段，便于观察卡住的 join；retire 之后返回 `AK_STATUS_NOT_FOUND`。
+- 本函数不取会话 `LifecycleLock`，因此诊断不会被 sweep/close 的独占门挡住。
 - 各字段分别原子读取，跨字段不保证属于同一瞬间；`Generation` 变化说明快照
   期间发生过阶段切换，必要时重新读取。
 - 该接口不会输出日志，也不会在等待循环里逐次写日志；写入只发生在等待入口、
@@ -923,6 +1016,14 @@ typedef struct AK_DISK_OPS {
 | 拷贝路径 | `read_bytes`、`stage_write`、`on_event` | 必须 |
 | 写槽缓冲 | `acquire_write_slot_buffer`、`release_write_slot_buffer` | 必须；走暂存写时 `AppKernel` 会调用 |
 | 直通路径 | `read_source` + `release_read_sources`、`write_target` + `release_write_targets` | 可选；成对提供，`write_target` 与 `release_write_targets` 由建盘入口强制配对 |
+
+`disk_ctx` 与 `AK_DISK*` 是两套独立的生命周期：
+
+- `AK_DISK*` 是 AppKernel 分配的 opaque 句柄，由句柄表 + pin/retire 管理。
+- `disk_ctx` 是宿主私有指针，AppKernel 只存储并原样回传，不查表、不参与 pin。
+- `disk_ctx` 的有效期仍由“worker join + 宿主回调闸门”保证：`AkRemoveDisk` /
+  `AkClose` 返回后不会再有后台线程或回调访问它。即使某个只读查询 pin 让盘对象
+  内存多存活了一会儿，也不会延长 `disk_ctx` 的契约。
 
 盘级事件记录：
 
@@ -1141,6 +1242,9 @@ typedef struct AK_WRITE_OP {
 
 - 不要在任一回调里调用 `AkClose`
 - 不要在任一回调里调用 `AkRemoveDisk`
+- 不要在回调里同步调用 `AkNotifyDiskDataChanged` / `AkReportStagingAdopted`：
+  这两个入口不再取会话 `LifecycleLock`，但仍会发起同步控制命令；而并发 `AkClose`
+  会等 worker join，回调里再做长等待会把关闭流程整体拖长。把动作排队到回调之外执行。
 - 不要在回调里长时间等待宿主自己的全局控制锁
 - 不要把磁盘文件枚举、驱动安装、CLI 交互塞进回调
 
@@ -1315,7 +1419,7 @@ typedef struct AK_DISK_EVENT {
 | `AK_STATUS_NO_MORE_ENTRIES` | `0x8000001A` | `AkPollResponse` 无事件 |
 | `AK_STATUS_UNSUCCESSFUL` | `0xC0000001` | 泛化失败 |
 | `AK_STATUS_INVALID_PARAMETER` | `0xC000000D` | 参数不合法 |
-| `AK_STATUS_NOT_FOUND` | `0xC0000225` | 目标不存在，常见于控制设备未就绪 |
+| `AK_STATUS_NOT_FOUND` | `0xC0000225` | 句柄未知/已 retire（close、remove 或会话 sweep 后），或目标不存在 |
 | `AK_STATUS_NOT_SUPPORTED` | `0xC00000BB` | 当前协议/能力不支持；`AkOpen` 场景下通常表示版本不匹配 |
 | `AK_STATUS_INSUFFICIENT_RESOURCES` | `0xC000009A` | 内存、句柄或线程资源不足 |
 | `AK_STATUS_DEVICE_NOT_READY` | `0xC00000A3` | session 或 transport 未准备好 |

@@ -47,3 +47,10 @@ YDDR 对高频 wait/sync、readiness 和文件 I/O 采用固定容量聚合，�
 容量判断不能只看 `EventPriority::Critical`：普通 critical 不得借用 incident reserve，事故窗口内即使优先级为 normal，只要已有非零 incident ID 就必须进入事故区。离线分析应先检查两类 capacity marker 和各自 dropped 统计，再判断事故链缺失是“未发生”还是“对应独立容量已耗尽”。
 
 普通区或事故区达到各自容量后只停止接收对应内容并累计独立 dropped/capacity 状态，不会互相挤占，也不会无限占满磁盘。应用不会自动上传日志，也不会自动删除旧 session；问题确认结束后可由用户删除不再需要的旧目录。
+
+## snapshot 队列与源分片保留
+
+- snapshot 队列深度为 16；默认 incident 窗口为 60 秒。两者都比早期版本扩大，以减少事故现场因队列满或窗口过短被截断。
+- snapshot 是异步拷贝。只要还有 snapshot job 在队列中或正在拷贝，normal 事件的 `evict_expired` / `evict_for_capacity` 暂停，保留窗口可以临时超过普通预算，最多允许一个 `snapshot_max_bytes` 的额外占用；数据完整性优先于软保留上限。
+- 源分片在拷贝完成前不会被淘汰；代价是窗口可能短暂超出资源上限，期间新事件仍受 session 容量检查，可能触发 `event_capacity_reached`。
+- 队列满时不阻塞事件流水线，记 `snapshot_skipped` 并继续；拷贝失败记 `snapshot_failed`。`snapshot_skipped/completed/failed` 写入 session manifest 和 summary，不再没有出口。

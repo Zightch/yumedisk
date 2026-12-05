@@ -5,6 +5,8 @@ fn main() {
         "../AppKernel/src/common/memory.c",
         "../AppKernel/src/common/status.c",
         "../AppKernel/src/disk/event/event.c",
+        "../AppKernel/src/disk/handle/handle.c",
+        "../AppKernel/src/disk/handle/handle.h",
         "../AppKernel/src/disk/lifecycle/lifecycle.c",
         "../AppKernel/src/disk/read/batch/batch.c",
         "../AppKernel/src/disk/read/worker/worker.c",
@@ -26,6 +28,9 @@ fn main() {
         "../AppKernel/src/protocol/disk/disk.c",
         "../AppKernel/src/protocol/message/message.c",
         "../AppKernel/src/session/session.c",
+        "../AppKernel/src/session/session.h",
+        "../AppKernel/src/session/session_handle.c",
+        "../AppKernel/src/session/session_handle.h",
         "../shared/yumedisk_proto.h",
     ] {
         println!("cargo:rerun-if-changed={}", path);
@@ -43,6 +48,7 @@ fn main() {
             "../AppKernel/src/common/memory.c",
             "../AppKernel/src/common/status.c",
             "../AppKernel/src/disk/event/event.c",
+            "../AppKernel/src/disk/handle/handle.c",
             "../AppKernel/src/disk/lifecycle/lifecycle.c",
             "../AppKernel/src/disk/read/batch/batch.c",
             "../AppKernel/src/disk/read/worker/worker.c",
@@ -59,6 +65,7 @@ fn main() {
             "../AppKernel/src/protocol/disk/disk.c",
             "../AppKernel/src/protocol/message/message.c",
             "../AppKernel/src/session/session.c",
+            "../AppKernel/src/session/session_handle.c",
         ])
         .compile("appkernel");
 

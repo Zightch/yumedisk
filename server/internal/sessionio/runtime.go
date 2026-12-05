@@ -224,8 +224,11 @@ func (r *Runtime) notifyDataAdmitted(sessionID uint64, admittedBeforePause bool)
 
 // WaitSessionDataIdle blocks until the session has no admitted data tasks left
 // (request read until response enqueued). It returns false when the runtime is
-// stopped first, which is the escape hatch for callers that hold a lifecycle
-// frame while a client-side control budget is still running.
+// stopped first, or when a session close has started: a renegotiation waiting
+// on this call must not hold the lifecycle lane that the queued close notice
+// needs, and not-yet-started data tasks cannot drain past an active close
+// barrier. The runtime stop / close start is the escape hatch; there is no
+// arbitrary timeout.
 func (r *Runtime) WaitSessionDataIdle(sessionID uint64) bool {
 	if sessionID == 0 {
 		return true
@@ -236,6 +239,10 @@ func (r *Runtime) WaitSessionDataIdle(sessionID uint64) bool {
 	default:
 	}
 	r.barrierMu.Lock()
+	if _, closing := r.closeBarriers[sessionID]; closing {
+		r.barrierMu.Unlock()
+		return false
+	}
 	if r.dataPending[sessionID] == 0 {
 		r.barrierMu.Unlock()
 		return true
@@ -249,6 +256,13 @@ func (r *Runtime) WaitSessionDataIdle(sessionID uint64) bool {
 
 	select {
 	case <-idle:
+		// The waiter is released both when the data drains and when a close
+		// starts. A close must win, even if the channel was already closed by
+		// the last data completion, so the caller never installs a version
+		// into a session that is going away.
+		if r.sessionCloseStarted(sessionID) {
+			return false
+		}
 		return true
 	case <-r.done:
 		return false

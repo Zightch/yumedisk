@@ -277,6 +277,7 @@
 
 - client 发出 `SessionPause` 后不再发送新的 `ReadAt` / `WriteAt`；Pause 之前已经发出的请求继续有效。
 - gateway 对每个 session 保持透明、按序转发：读循环按读入顺序标记 Pause 之前准入的 data 帧。客户侧 Pause 到达后，gateway 先等待这些已准入 data 请求全部进入 gateway→storer writer 的 normal 队列，再把 Pause 转发到 storer。该 barrier 只看入队顺序，不等响应，也不新增 wire 字段或 ack。
+- 该 enqueue barrier 由连接运行时在绑定 transport writer 时（`BindRuntime`）为每条真实连接惰性创建，不依赖测试专用构造函数；连接解绑时清理。重复绑定复用同一个 barrier，重复解绑安全。
 - gateway→storer 跳上的 `SessionPause` 使用 normal（有序）通道，因此会写在该 session 之前所有 data 帧之后；`SessionResume` / `CompactRenegotiate` 仍使用 urgent 通道。client 串行发送控制请求，所以控制帧之间的顺序仍然安全。
 - 接收端对 Pause 之前读到的读写继续执行并完成，不因为 Pause 失败它们。它们的响应可以早于 pauseack，也可以被扣住直到 `SessionResume` 之后；barrier 不等待这些响应。
 - 成功响应到达即表示 S→C 方向已经暂停：接收端不再为该 session 发送新的读写响应，直到 resume。
@@ -330,6 +331,7 @@ Pause 不要求接收端等待已准入的数据任务全部完成，也没有 s
 - 双方都有 `>0` 版本但没有共同 `>0` 版本时，`warning = 1`；任一侧只有 `{0}` 时 `warning = 0`
 - 任一侧缺版本 `0` 返回 `StatusCompressionVersionMismatch (0x1203)`
 - 响应成功后，该 session 后续 `ReadAt` / `WriteAt` 使用 `selected_compact_version`
+- 安装版本前的 data 排空等待是 close-aware 的：如果等待期间该 session 的 close notice 已被读入、close barrier 已开始，等待立即返回失败而不要求 `dataPending` 归零。此时 gateway 不安装新版本、不把 renegotiate 视为成功；storer 按 session 级失败应答并继续处理排在其后的 close notice。触发条件是 close 已开始或 runtime 已停止，不是超时。
 
 ## SessionDescribe
 

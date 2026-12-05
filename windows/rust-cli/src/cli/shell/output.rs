@@ -153,6 +153,10 @@ pub(super) fn print_runtime_help() {
     println!("  diag start                         start YDDR diagnostic recording");
     println!("  diag status                        print YDDR and WinAPI provider status");
     println!("  diag stop                          stop and finalize diagnostic recording");
+    println!("  test <sub> [key=value ...]         start a backend stress test (see test list)");
+    println!("  test stop                          request stop and join test threads");
+    println!("  test status                        print test counters, progress and diagnostics");
+    println!("  test list                          list test subcommands and parameters");
     println!("  exit                               close session and quit");
 }
 

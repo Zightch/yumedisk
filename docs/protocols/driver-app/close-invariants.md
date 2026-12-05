@@ -12,9 +12,11 @@
 - **App** 拥有业务缓存和 worker。App 的 worker 停机只有“全部退出”和“不返回”两种结果：
   debug 构建第一次 join 超时只关闸并等回调归零，第二次仍超时才留下快照并触发调试断点，
   release 构建无限等待；不存在保留盘对象让宿主导出的状态。App 侧单盘删除、会话级
-  `RemoveAllDisks` 和会话销毁共用一把拆卸锁，`AkClose` 会等待已经在进行的删除收尾；
-  调用方仍不得并发发起 `AkClose` 与 `AkRemoveDisk`。它不参与内核的 claim、owner 计数
-  或缓冲生命周期判断。
+  `RemoveAllDisks` 和会话销毁由同一把会话生命周期门线性化：`AkClose` 持独占门 sweep，
+  `AkRemoveDisk` 持共享门拆除；两者可以并发，close 会等已经进入的 remove 收尾。
+  盘和会话都是不透明句柄：入口先 lookup+pin，失效后返回 `NOT_FOUND`，close 在释放
+  session 前等待所有 pin 与盘 entry 的会话引用归零。App 侧不参与内核的 claim、owner
+  计数或缓冲生命周期判断。
 - **系统存储栈** 拥有物理/虚拟磁盘的 SRB 生命周期。物理拔出语义覆盖的是这一层，
   不覆盖 KMDF 与 SCSI 之间的 slot 控制请求。
 - **关闭入口** 只有两条：App 关闭会话句柄触发的 file cleanup，以及心跳超时后的
@@ -128,6 +130,10 @@ release 构建不编译读取逻辑，带这些值也不会改变行为。
    本节，不能在本轮偷偷加第二条路径。
 8. **不要在持有 `SessionLock`、`InstanceLock` 或队列锁时等待 owner。** 等待只发生在
    自己的 zero 事件上，锁必须在等待前释放。
+9. **App 侧 notify/report 不要重新取会话生命周期门。** `AkNotifyDiskDataChanged` /
+   `AkReportStagingAdopted` 可能在 worker 的宿主回调同步栈上调用；它们只靠盘句柄 pin
+   与盘 entry 的会话引用保活。若重新取共享门，会与 `AkClose` 的“持独占门等 worker
+   join”形成死锁。
 
 ## 6. 不是缺陷的论证
 

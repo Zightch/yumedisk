@@ -2,6 +2,9 @@
 
 #include "common/internal.h"
 
+/* 公开入口：disk 参数是 AkCreateDisk 返回的 opaque 句柄，不是可解引用指针。
+   实现内部先 lookup+pin 再操作，失效句柄返回 AK_STATUS_NOT_FOUND。 */
+
 AK_STATUS AkDiskCreate(
     AK_SESSION* session,
     const AK_DISK_PARAMS* params,
@@ -35,6 +38,3 @@ AK_STATUS AkDiskQueryStats(
 AK_STATUS AkDiskQueryWaitState(
     AK_DISK* disk,
     AK_DISK_WAIT_STATE* out_state);
-
-void AkDiskDestroyDetached(
-    AK_DISK* disk);

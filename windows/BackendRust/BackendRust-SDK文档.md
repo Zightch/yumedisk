@@ -257,7 +257,7 @@ pub struct ManagedDiskSnapshot {
 | `set_session_config()` | `Result<(), BackendError>` | 仅在 `open()` 前有效 |
 | `session_config()` | `SessionConfig` | 取当前配置副本 |
 | `open()` | `bool` | 打开 session 并启动 response/notice 消费线程 |
-| `close()` | `()` | 受控关闭：停消费线程和提交线程，按 Discard 拆除所有盘，再关闭 session。由单一所有者线程调用；第二个调用者等待第一个完成后直接返回。`AkClose` 全有或全无，返回即所有盘已释放 |
+| `close()` | `()` | 受控关闭：停消费线程和提交线程，按 Discard 拆除所有盘，再关闭 session。由单一所有者线程调用；第二个调用者等待第一个完成后直接返回。返回前所有盘 worker 已退出、`release_disk_media` 已完成、所有盘/会话句柄已失效；因此返回后宿主可以释放 media 和 related 资源 |
 | `query_session_state_text()` | `String` | 文本化 session 状态 |
 | `query_component_version_snapshot()` | `ComponentVersionSnapshot` | 查询 `AppKernel/KMDF/SCSI` 版本，已格式化为 `a.b.c.d` |
 | `append_log()` | `()` | 往宿主日志缓冲追加一行 |
@@ -289,7 +289,12 @@ pub struct ManagedDiskSnapshot {
 | --- | --- | --- |
 | `Ok(Some(media))` | 本次调用完成了拆除，并交回介质 | 在盘锁外析构，或用它继续写回/停泊 |
 | `Ok(None)` | 目标已经不存在、已经被别的调用者拆掉，或介质已经被接管走 | 按成功/no-op 处理，不能报错 |
-| `Err(RemoveError)` | 会话未打开/正在关闭、盘正在创建、handle 未就绪，或 `AkRemoveDisk` 失败 | 映射为用户可见错误 |
+| `Err(RemoveError)` | 会话未打开/正在关闭、盘正在创建、handle 未就绪，或 `AkRemoveDisk` 返回了非 `NOT_FOUND` 的失败（典型是 `DEVICE_BUSY`） | 映射为用户可见错误；`DEVICE_BUSY` 可按进行中重试 |
+
+`AkRemoveDisk` 的成功契约是“返回即句柄已 retire”。`AK_STATUS_NOT_FOUND` 表示句柄已被
+并发 sweep/close 先一步 retire，`BackendRust` 会按“已移除”继续完成本地 media/staging
+收口，不会返回 `Err`。`DEVICE_BUSY` 表示拆除权在另一个调用者手里，保留 handle 并允许
+上层重试。宿主侧不应再按句柄数值判断有效性；handle 是 opaque id，不是指针。
 
 `RemoveError::as_code()` 的稳定文本：
 

@@ -39,6 +39,7 @@ typedef struct AK_DISK_WORKER_CONTEXT {
 } AK_DISK_WORKER_CONTEXT;
 
 typedef struct AK_WRITE_EVENT_RECORD AK_WRITE_EVENT_RECORD;
+struct AK_DISK_ENTRY;
 
 struct AK_SESSION {
     AK_OPEN_PARAMS OpenParams;
@@ -47,18 +48,31 @@ struct AK_SESSION {
     AK_RESPONSE_QUEUE ResponseQueue;
     AK_SESSION_NOTICE_QUEUE SessionNoticeQueue;
     SRWLOCK Lock;
-    /* 串行化“拆除这块会话下的盘”的所有入口：单盘 AkDiskRemove、会话级
-       RemoveAllDisks、AkSessionDestroy。没有它，会话 sweep 可能释放另一个
-       线程正在重试 REMOVE_DISK 的 AK_DISK。 */
-    SRWLOCK TeardownLock;
+    /* 会话生命周期门。共享：AkDiskCreate / AkDiskRemove；
+       独占：AkSessionRemoveAllDisks / AkSessionClose / 会话销毁。它把“创建
+       或单盘拆除”与“会话级 sweep”线性化：sweep 看到的一定是完整注册的盘，
+       create 也不会在注册后继续被 sweep 释放。
+       Notify / Report 故意不取这把门：它们可能在 worker 的宿主回调同步栈上
+       调用，取共享门会与 close 的“持独占门等 worker join”形成死锁；它们靠
+       盘 pin + 盘 entry 的会话引用 + Running/retired 复查保活。 */
+    SRWLOCK LifecycleLock;
     HANDLE ControlFile;
     HANDLE StopEvent;
     HANDLE HeartbeatThread;
     YUMEDISK_KMDF_INFO KmdfInfo;
     YUMEDISK_SCSI_INFO ScsiInfo;
-    struct AK_DISK* DiskListHead;
+    /* 盘 entry 链表。数据锁是 Lock：注册、注销、target 查重、DiskCount 都在
+       Lock 下完成。LifecycleLock 独占门是更强的生命周期条件：sweep 持独占门
+       遍历时所有会改链表的 create/remove 都被挡在共享门外，因此不需要再取
+       Lock；不要把这理解成“链表由两把锁各自保护”。 */
+    struct AK_DISK_ENTRY* DiskListHead;
     UINT64 NextDiskRuntimeId;
     UINT64 NextTxId;
+    /* 会话句柄引用排空。AkClose 在独占门内 retire 会话 entry，然后在门外
+       等 entry->Refs 降到 1（只剩 close 自己）再销毁资源、释放 session。
+       PinLock 是叶子锁：只用于引用计数递减与 close 等待。 */
+    SRWLOCK PinLock;
+    CONDITION_VARIABLE PinDrainCondition;
 };
 
 struct AK_DISK {
@@ -129,8 +143,6 @@ struct AK_DISK {
     volatile LONG WaitWorkersRemaining;
     volatile LONG WaitWorkersTotal;
     volatile LONG64 WaitStartTick;
-    BOOLEAN RegisteredInSession;
-    struct AK_DISK* SessionNext;
 };
 
 /* 停机预算：一个盘上所有 worker 退出的总时间上限。worker 自身只对在飞 IO 发
@@ -151,16 +163,13 @@ AK_STATUS AkFromWin32Error(DWORD error);
 VOID AkDiskStopWorkers(
     AK_DISK* disk);
 
-/* 拆盘共用路径：置 AkStateClosed、停 worker、从会话注销、销毁。AkDiskRemove
-   与 AkSessionRemoveAllDisks 都用它，避免两条 teardown 分叉。停机没有失败
+/* 拆盘共用路径：置 AkStateClosed、停 worker、释放盘对象内部的 worker/事件
+   资源。它不释放对象内存：对象由句柄 entry 的最后一个 pin 回收。
+   AkDiskRemove 与会话 sweep 都用它，避免两条 teardown 分叉。停机没有失败
    返回：worker 停不下来时本函数不返回，不会把仍被引用的对象交回宿主。
-   WithStage 版本让会话级清扫在探针里显示为 SessionSweep，而不是单盘 Teardown。 */
-VOID AkDiskTeardown(
-    AK_DISK* disk,
-    AK_STATUS remove_status);
-
-VOID AkDiskTeardownWithStage(
-    AK_DISK* disk,
+   stage 参数让会话级清扫在探针里显示为 SessionSweep，而不是单盘 Teardown。 */
+VOID AkDiskTeardownEntry(
+    struct AK_DISK_ENTRY* entry,
     AK_STATUS remove_status,
     AK_DISK_WAIT_STAGE stage);
 

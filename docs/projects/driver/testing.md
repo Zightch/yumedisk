@@ -86,3 +86,29 @@
 Windows Driver Policy 进入强制模式后会把旧交叉签名驱动视为未签名：设备管理器报 Code 39（`CM_PROB_DRIVER_FAILED_LOAD`），Kernel-PnP 事件 219 状态 `0xC000026C`，代码完整性日志 3077 的 Policy ID 为 `{8F9CB695-5D48-48D6-A329-7202B44607E3}`。先用 `CiTool.exe -lp` 确认“Microsoft Windows Driver Policy”是“当前强制执行: true”。
 
 开发机/测试机运行 [`windows/shared/Remove-WindowsDriverPolicy.ps1`](../../../windows/shared/Remove-WindowsDriverPolicy.ps1)（默认演练，`-Apply` 才备份并删除，删除后重启）临时解除。脚本只解除本机内核信任限制，对外分发仍须 Partner Center attestation 或 WHQL 签名。
+
+## VM 200 轮与 rust-cli test 命令
+
+`rust-cli` 的 `test` 命令负责编排本地/驱动项；它不是内核自动化测试工程，不改变本文
+开头“三个内核组件不补自动化测试”的规则。
+
+| 项 | 命令 | 次数 | 判据 |
+| --- | --- | --- | --- |
+| 正常建删 | `test normal-200 rounds=200` | 200 | 0 错误、无句柄/线程增长 |
+| 固定 target 复用 | `test target-reuse-200 rounds=200 target=0` | 200 | 旧 owner/实例号不残留 |
+| 会话关闭重开 | `test session-close-200 rounds=200` | 200 | 盘清空、可重开、无残留 |
+| 并发建删 | `test concurrency-add-remove threads=8 rounds=500` | 8×500 | 无 UAF、无重复释放 |
+| 同 target 建盘竞争 | `test create-race threads=8 target=0 rounds=200` | 8×200 | 每轮只有一个胜者 |
+| 同盘并发删除 | `test remove-race threads=8 rounds=200` | 8×200 | 一个 `Ok(Some)`，其余 `Ok(None)` |
+| close/remove 竞争 | `test close-remove-race rounds=200` | 200 | 不出现部分释放、不硬挂 |
+| 外部 I/O + 删除/弹出 | `test hold name_prefix=ydtest` + 管理员裸设备读写 | 20 | 在途写、安全删除/冷拔、worker 停止 |
+| 强杀/看门狗 | `test hold` + 强杀/`NtSuspendProcess` | 20 | 盘移除、会话 broken、无残留进程 |
+
+外部 I/O 由管理员脚本按 friendly name 找到 `\.\PhysicalDriveN`，用
+`FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH` 做对齐 4K 的写读校验；同一时间
+触发 `rm`、Explorer 弹出或 `test stop`。只允许在可丢弃 VM 上执行。
+
+每项分 debug + Driver Verifier（Special Pool、Pool Tracking、Force IRQL、Deadlock
+Detection）和 release；release 硬挂只在可丢弃 VM 上做一次。跑测试前 `diag start`，
+结束后 `diag stop`；失败收集 YDDR session、`test status`、`C:\yumedisk-stage-*.log`
+和 bugcheck/dump。`test stop` 超时只报告并保留线程，不强制退出。

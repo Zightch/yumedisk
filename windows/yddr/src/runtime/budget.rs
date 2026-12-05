@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -56,6 +57,30 @@ pub struct BudgetProbeExpired {
     pub values: [u64; 4],
 }
 
+/// One registered probe as seen by diagnostic status. `active`, `stage` and
+/// `elapsed` are a fresh, non-blocking probe reading; the expiry counters are
+/// cumulative for the life of the registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetProbeStatus {
+    pub name: String,
+    pub budget_ms: u64,
+    pub active: bool,
+    pub stage: u32,
+    pub elapsed_ms: u64,
+    pub expirations: u64,
+    pub last_expired_stage: u32,
+    pub last_expired_elapsed_ms: u64,
+}
+
+/// Registration, expiry and current-stage view of the process-global budget
+/// probe registry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BudgetRegistryStatus {
+    pub registered: usize,
+    pub expirations: u64,
+    pub probes: Vec<BudgetProbeStatus>,
+}
+
 type ProbeFn = dyn Fn() -> BudgetProbeState + Send + Sync + 'static;
 type ExpiredFn = dyn Fn(BudgetProbeExpired) + Send + Sync + 'static;
 
@@ -66,6 +91,9 @@ struct ProbeEntry {
     probe: Arc<ProbeFn>,
     on_expired: Arc<ExpiredFn>,
     reported: AtomicBool,
+    expirations: AtomicU64,
+    last_expired_stage: AtomicU32,
+    last_expired_elapsed_ms: AtomicU64,
 }
 
 impl ProbeEntry {
@@ -99,9 +127,32 @@ impl ProbeEntry {
             elapsed: state.elapsed,
             values: state.values,
         };
+        self.expirations.fetch_add(1, Ordering::Relaxed);
+        self.last_expired_stage.store(state.stage, Ordering::Relaxed);
+        self.last_expired_elapsed_ms
+            .store(duration_millis(state.elapsed), Ordering::Relaxed);
         let callback = Arc::clone(&self.on_expired);
         let _ = catch_unwind(AssertUnwindSafe(|| callback(expired)));
     }
+
+    fn snapshot(&self) -> BudgetProbeStatus {
+        let state = catch_unwind(AssertUnwindSafe(|| (self.probe)()))
+            .unwrap_or_else(|_| BudgetProbeState::idle());
+        BudgetProbeStatus {
+            name: self.name.to_string(),
+            budget_ms: duration_millis(self.budget),
+            active: state.active,
+            stage: state.stage,
+            elapsed_ms: duration_millis(state.elapsed),
+            expirations: self.expirations.load(Ordering::Relaxed),
+            last_expired_stage: self.last_expired_stage.load(Ordering::Relaxed),
+            last_expired_elapsed_ms: self.last_expired_elapsed_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Testable registry. The process sampler uses [`global()`].
@@ -133,6 +184,9 @@ impl BudgetRegistry {
             probe: Arc::new(probe),
             on_expired: Arc::new(on_expired),
             reported: AtomicBool::new(false),
+            expirations: AtomicU64::new(0),
+            last_expired_stage: AtomicU32::new(0),
+            last_expired_elapsed_ms: AtomicU64::new(0),
         });
         self.entries
             .lock()
@@ -169,12 +223,35 @@ impl BudgetRegistry {
             entry.check();
         }
     }
+
+    /// Diagnostic snapshot of the registry. Runs each probe once; probes must
+    /// stay cheap and non-blocking, so this is safe to call from status paths.
+    pub(crate) fn status(&self) -> BudgetRegistryStatus {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let probes = entries
+            .iter()
+            .map(|entry| entry.snapshot())
+            .collect::<Vec<_>>();
+        BudgetRegistryStatus {
+            registered: probes.len(),
+            expirations: probes.iter().map(|probe| probe.expirations).sum(),
+            probes,
+        }
+    }
 }
 
 static GLOBAL_REGISTRY: LazyLock<BudgetRegistry> = LazyLock::new(BudgetRegistry::new);
 
 pub(crate) fn global() -> &'static BudgetRegistry {
     &GLOBAL_REGISTRY
+}
+
+pub(crate) fn global_status() -> BudgetRegistryStatus {
+    global().status()
 }
 
 /// Opaque registration token returned by [`register_budget_probe`].

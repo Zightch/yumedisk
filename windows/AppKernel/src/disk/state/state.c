@@ -418,36 +418,28 @@ AK_STATUS AkDiskPrepareNotifyDataChanged(
     AK_SESSION** out_session,
     UINT32* out_target_id)
 {
-    AK_SESSION* session;
-    UINT32 target_id;
     AK_STATUS status;
 
     if ((disk == NULL) || (out_session == NULL) || (out_target_id == NULL)) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    session = NULL;
-    target_id = 0u;
     status = AK_STATUS_SUCCESS;
 
+    /* 调用方已经 lookup+pin 了盘句柄，并在整个调用期间持有这个 pin：
+       entry 不会被释放（sweep 可以把它标成 retired/Closed，但对象内存要等
+       pin 归还），disk->Session 由盘 entry 的会话引用保活。Running 判定与
+       “仍注册”等价：注册发生在置 Running 之前，注销发生在 retire 与
+       teardown 收尾之后。这里不取会话 LifecycleLock，避免宿主在 worker 回调
+       栈上同步 notify/report 时与 close 的独占门互等。 */
     AcquireSRWLockShared(&disk->Lock);
     if (disk->State.Lifecycle != AkStateRunning) {
         status = AK_STATUS_DEVICE_NOT_READY;
     } else {
-        session = disk->Session;
-        target_id = disk->Params.TargetId;
+        *out_session = disk->Session;
+        *out_target_id = disk->Params.TargetId;
     }
     ReleaseSRWLockShared(&disk->Lock);
 
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    if (!AkSessionIsDiskRegistered(session, disk)) {
-        return AK_STATUS_NOT_FOUND;
-    }
-
-    *out_session = session;
-    *out_target_id = target_id;
-    return AK_STATUS_SUCCESS;
+    return status;
 }

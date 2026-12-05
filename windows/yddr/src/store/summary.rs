@@ -104,6 +104,21 @@ pub(crate) fn render_summary(manifest: &SessionManifest, complete_marker: bool) 
         );
         push_value(
             &mut text,
+            "snapshot_skipped",
+            &statistics.snapshot_skipped.to_string(),
+        );
+        push_value(
+            &mut text,
+            "snapshot_completed",
+            &statistics.snapshot_completed.to_string(),
+        );
+        push_value(
+            &mut text,
+            "snapshot_failed",
+            &statistics.snapshot_failed.to_string(),
+        );
+        push_value(
+            &mut text,
             "provider_event_counts",
             &format_map(&statistics.provider_event_counts),
         );

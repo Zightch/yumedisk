@@ -2,6 +2,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::BudgetRegistryStatus;
 use super::DiagnosticSessionInfo;
 use super::IncidentCoordinatorStatus;
 use super::RecorderConfig;
@@ -104,6 +105,7 @@ pub struct DiagnosticStatus {
     pub providers: Vec<DiagnosticProviderStatus>,
     pub recorder: Option<RecorderMetricsSnapshot>,
     pub incidents: IncidentCoordinatorStatus,
+    pub budget: BudgetRegistryStatus,
     pub failure: Option<DiagnosticFailure>,
     pub shutdown_requested: bool,
 }

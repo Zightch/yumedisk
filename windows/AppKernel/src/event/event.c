@@ -1,5 +1,7 @@
 #include "event/event.h"
 
+#include "session/session_handle.h"
+
 #include <string.h>
 
 static AK_STATUS AkResponseQueueGrowLocked(
@@ -228,54 +230,73 @@ AK_STATUS AkResponseQueuePush(
 }
 
 AK_STATUS AkResponseWait(
-    AK_SESSION* session,
+    AK_SESSION* session_handle,
     DWORD timeout_ms,
     AK_RESPONSE* out_response)
 {
+    AK_SESSION_ENTRY* session_entry;
+    AK_SESSION* session;
     HANDLE wait_handle;
     DWORD wait_status;
     AK_STATUS status;
 
-    if ((session == NULL) || (out_response == NULL)) {
+    if (out_response == NULL) {
         return AK_STATUS_INVALID_PARAMETER;
     }
+
+    status = AkSessionLookupPin(session_handle, &session_entry);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    session = session_entry->Object;
+    status = AK_STATUS_SUCCESS;
 
     AcquireSRWLockShared(&session->Lock);
     wait_handle = session->ResponseQueue.WaitEvent;
     ReleaseSRWLockShared(&session->Lock);
 
     if (wait_handle == NULL) {
-        return AK_STATUS_DEVICE_NOT_READY;
+        status = AK_STATUS_DEVICE_NOT_READY;
+    } else {
+        wait_status = WaitForSingleObject(wait_handle, timeout_ms);
+        if (wait_status == WAIT_TIMEOUT) {
+            status = AK_STATUS_TIMEOUT;
+        } else if (wait_status != WAIT_OBJECT_0) {
+            status = AkFromWin32Error(GetLastError());
+        } else {
+            AcquireSRWLockExclusive(&session->Lock);
+            status = AkResponseQueuePopLocked(session, out_response);
+            ReleaseSRWLockExclusive(&session->Lock);
+        }
     }
 
-    wait_status = WaitForSingleObject(wait_handle, timeout_ms);
-    if (wait_status == WAIT_TIMEOUT) {
-        return AK_STATUS_TIMEOUT;
-    }
-
-    if (wait_status != WAIT_OBJECT_0) {
-        return AkFromWin32Error(GetLastError());
-    }
-
-    AcquireSRWLockExclusive(&session->Lock);
-    status = AkResponseQueuePopLocked(session, out_response);
-    ReleaseSRWLockExclusive(&session->Lock);
+    /* close 会等这个 pin 归还后才销毁队列句柄。 */
+    AkSessionReleaseEntry(session_entry);
     return status;
 }
 
 AK_STATUS AkResponsePoll(
-    AK_SESSION* session,
+    AK_SESSION* session_handle,
     AK_RESPONSE* out_response)
 {
+    AK_SESSION_ENTRY* session_entry;
     AK_STATUS status;
 
-    if ((session == NULL) || (out_response == NULL)) {
+    if (out_response == NULL) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    AcquireSRWLockExclusive(&session->Lock);
-    status = AkResponseQueuePopLocked(session, out_response);
-    ReleaseSRWLockExclusive(&session->Lock);
+    status = AkSessionLookupPin(session_handle, &session_entry);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    AcquireSRWLockExclusive(&session_entry->Object->Lock);
+    status = AkResponseQueuePopLocked(session_entry->Object, out_response);
+    ReleaseSRWLockExclusive(&session_entry->Object->Lock);
+
+    AkSessionReleaseEntry(session_entry);
     return status;
 }
 
@@ -400,53 +421,71 @@ AK_STATUS AkSessionNoticeQueuePushBroken(
 }
 
 AK_STATUS AkSessionNoticeWait(
-    AK_SESSION* session,
+    AK_SESSION* session_handle,
     DWORD timeout_ms,
     AK_SESSION_NOTICE* out_notice)
 {
+    AK_SESSION_ENTRY* session_entry;
+    AK_SESSION* session;
     HANDLE wait_handle;
     DWORD wait_status;
     AK_STATUS status;
 
-    if ((session == NULL) || (out_notice == NULL)) {
+    if (out_notice == NULL) {
         return AK_STATUS_INVALID_PARAMETER;
     }
+
+    status = AkSessionLookupPin(session_handle, &session_entry);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    session = session_entry->Object;
+    status = AK_STATUS_SUCCESS;
 
     AcquireSRWLockShared(&session->Lock);
     wait_handle = session->SessionNoticeQueue.WaitEvent;
     ReleaseSRWLockShared(&session->Lock);
 
     if (wait_handle == NULL) {
-        return AK_STATUS_DEVICE_NOT_READY;
+        status = AK_STATUS_DEVICE_NOT_READY;
+    } else {
+        wait_status = WaitForSingleObject(wait_handle, timeout_ms);
+        if (wait_status == WAIT_TIMEOUT) {
+            status = AK_STATUS_TIMEOUT;
+        } else if (wait_status != WAIT_OBJECT_0) {
+            status = AkFromWin32Error(GetLastError());
+        } else {
+            AcquireSRWLockExclusive(&session->Lock);
+            status = AkSessionNoticeQueuePopLocked(session, out_notice);
+            ReleaseSRWLockExclusive(&session->Lock);
+        }
     }
 
-    wait_status = WaitForSingleObject(wait_handle, timeout_ms);
-    if (wait_status == WAIT_TIMEOUT) {
-        return AK_STATUS_TIMEOUT;
-    }
-
-    if (wait_status != WAIT_OBJECT_0) {
-        return AkFromWin32Error(GetLastError());
-    }
-
-    AcquireSRWLockExclusive(&session->Lock);
-    status = AkSessionNoticeQueuePopLocked(session, out_notice);
-    ReleaseSRWLockExclusive(&session->Lock);
+    AkSessionReleaseEntry(session_entry);
     return status;
 }
 
 AK_STATUS AkSessionNoticePoll(
-    AK_SESSION* session,
+    AK_SESSION* session_handle,
     AK_SESSION_NOTICE* out_notice)
 {
+    AK_SESSION_ENTRY* session_entry;
     AK_STATUS status;
 
-    if ((session == NULL) || (out_notice == NULL)) {
+    if (out_notice == NULL) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    AcquireSRWLockExclusive(&session->Lock);
-    status = AkSessionNoticeQueuePopLocked(session, out_notice);
-    ReleaseSRWLockExclusive(&session->Lock);
+    status = AkSessionLookupPin(session_handle, &session_entry);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    AcquireSRWLockExclusive(&session_entry->Object->Lock);
+    status = AkSessionNoticeQueuePopLocked(session_entry->Object, out_notice);
+    ReleaseSRWLockExclusive(&session_entry->Object->Lock);
+
+    AkSessionReleaseEntry(session_entry);
     return status;
 }

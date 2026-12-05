@@ -1,7 +1,8 @@
-# YumeDisk cache 优化历程（2026-11-17 → 2026-12-01）
+# YumeDisk cache 优化历程（2026-11-17 → 2026-12-06）
 
 状态：工作回顾，不是执行中的 TODO。资料来自本项目四个 Claude 会话文件与 git 提交；
-文中每个日期、数字和提交号都能回溯到对应会话或提交。
+文中每个日期、数字和提交号都能回溯到对应会话或提交。最后更新 2026-12-05，
+12-02 之后的合并、审计与生命周期工作见第 10 节。
 
 ## 目录
 
@@ -54,12 +55,21 @@
   - [8.2 L3 / L4 对比](#82-l3--l4-对比)
   - [8.3 结论与未决点](#83-结论与未决点)
 - [9. 全链条数据汇总](#9-全链条数据汇总)
-- [10. 提交与分支状态](#10-提交与分支状态)
-- [11. 未完成事项](#11-未完成事项)
-- [12. 附录](#12-附录)
-  - [12.1 关键提交索引](#121-关键提交索引)
-  - [12.2 相关文档索引](#122-相关文档索引)
-  - [12.3 测试数量变化](#123-测试数量变化)
+- [10. 第七阶段：合并、审计与生命周期（12-02 → 12-06）](#10-第七阶段合并审计与生命周期12-02--12-06)
+  - [10.1 12-02：cache 分支合入 master](#101-12-02cache-分支合入-master)
+  - [10.2 新旧对比：识别没有退化，预览大幅变快](#102-新旧对比识别没有退化预览大幅变快)
+  - [10.3 收敛为干净代码（04de8a90）](#103-收敛为干净代码04de8a90)
+  - [10.4 12-03：五轮审计](#104-12-03五轮审计)
+  - [10.5 12-04：关闭与暂停生命周期](#105-12-04关闭与暂停生命周期)
+  - [10.6 12-05：评审判定的落实](#106-12-05评审判定的落实)
+  - [10.7 12-05/06：等待可结束性（进行中）](#107-12-0506等待可结束性进行中)
+  - [10.8 当前判断](#108-当前判断)
+- [11. 提交与分支状态](#11-提交与分支状态)
+- [12. 当前状态与未完成事项](#12-当前状态与未完成事项)
+- [13. 附录](#13-附录)
+  - [13.1 关键提交索引](#131-关键提交索引)
+  - [13.2 相关文档索引](#132-相关文档索引)
+  - [13.3 测试数量变化](#133-测试数量变化)
 
 ---
 
@@ -832,16 +842,270 @@ L4 的传播与传输分离（r1）：
 
 ---
 
-## 10. 提交与分支状态
+## 10. 第七阶段：合并、审计与生命周期（12-02 → 12-06）
 
-- 整体起点是 alpha6.2 的 `ed69753c`（`chore(release): bump the product to alpha6.2 and components to 0.1.2.1`）；12-02 的 A/B 总结记录从该提交到 `feature/cache-readonly-diagnostics` 共 140 个提交。
-- 当前分支：`feature/cache-readonly-diagnostics`，HEAD `b133ab2e`。
-- master 停在 `1e409b88`（传输层 u32 改造）。
-- 分支领先 master 23 个提交，87 个文件，+5209 / −9814。
-- 工作区干净；分支跟踪 `origin/feature/cache-readonly-diagnostics`。
+### 10.1 12-02：cache 分支合入 master
+
+- `dae89d58` 把 `feature/cache-readonly-diagnostics` 合入 master；分支最后停在
+  `268c360f`（演示反馈与拆除）。合入后 master 继续做 cache 收敛（`04de8a90`）。
+- `1f05631c` 写了从 alpha6.2（`ed69753c`）到当时的总结，记录整个 cache 优化
+  在这条线上共 140 个提交。
+- `tauri-client` 不需要为新 cache 改代码：4 KiB 块、range flush、整段读、预取梯子、
+  大读旁路都在 `host-media` 内部，宿主只读 `cache_busy`、`cache_enabled` 这些既有状态。
+  `src-tauri` 111 个测试通过，`host-media` 28 个通过。唯一改动是删掉
+  `DiskSessionAtIo.block_size_bytes`（改造后不再被读）。
+- 公网演示反馈：用户手工试用后认为 cache 省掉了将近一半的文件系统识别时间，
+  整体体验明显好于 alpha6.2。演示随后拆除，盘镜像恢复。
+- 两条使用约束写进文档：`tauri-client` 必须用 `pnpm tauri build --no-bundle` 构建，
+  否则主窗口不出现；AppKernel 控制设备单进程独占，`tauri-client` 和 `rust-cli`
+  不能同时打开。
+
+### 10.2 新旧对比：识别没有退化，预览大幅变快
+
+基线是 `1e409b88` 的 `rust-cli-pre.exe`（旧实现：32 KiB 块、temp 文件、pre_write），
+最新客户端是 4 KiB 块 + range flush + 整段读 + 大读旁路 + 预取梯子。
+
+本地 L3（2 Mbps 双向 + 60 ms 单向，10 轮，`T_recognition` 中位 ms）：
+
+| 配置 | 优化前 | 最新 cache |
+| --- | ---: | ---: |
+| C1 读写盘 cache，压缩开 | **3414** | 3802（+11%） |
+| C2 读写盘 cache，压缩关 | 5910 | 6016（+1.8%） |
+| C3 读写盘直通，压缩开 | 7423 | 7432（+0.1%） |
+| C4 读写盘直通，压缩关 | 10376 | 10365（−0.1%） |
+
+同一台服务端、同一镜像、每轮 `/reset`、各 5 轮的匹配对照：
+
+| 配置 | 旧客户端 | 新客户端 | 差 |
+| --- | ---: | ---: | ---: |
+| C1 读写 cache，压缩开 | 3642 | 4072 | **+11.8%** |
+| C2 读写 cache，压缩关 | 6232 | 6255 | +0.4% |
+| C3 读写直通，压缩开 | 7933 | 7948 | +0.2% |
+| C4 读写直通，压缩关 | 10847 | 11007 | +1.5% |
+| C5–C8 只读 | 87 / 88 / 394 / 465 | 87 / 87 / 395 / 311 | 噪声 |
+
+直通四格和只读四格都在 ±1.5% 以内，说明环境稳定、对照有效。C1 的 +11.8%
+只出现在“读写盘 cache + 压缩开”这一格，稳定复现。
+
+C1 差异的来源用抓包确认（同一服务端、压缩开、各 1 轮）：
+
+| | 识别窗口 | 窗口内 `ReadAt` | 字节 | 尺寸分布 |
+| --- | ---: | ---: | ---: | --- |
+| 旧客户端 | 1808 ms | 12 | 393 KB | 全部 32768 |
+| 新客户端 | 3811 ms | 27 | 688 KB | 4096×15，其余 16384–65536 |
+
+新客户端多出 15 笔零散 4 KiB 读，每笔约 124 ms（一个往返加 4 KiB/2 Mbps 的传输），
+按窗口算约 1.8 s，和窗口差值同量级。旧实现用 32 KiB 块，一次读顺带覆盖了邻近元数据，
+后续访问命中；新实现用 4 KiB 块，这些分散的访问各自要一次往返。预取只能服务连续访问，
+对零散读无效；把梯子从 `2x` 改 `4x` 只动了 0.6%，不解释这 12%。
+
+图片预览（15 张、61,409,258 字节、cache=true、压缩关）：
+
+| 链路 | 优化前 | 最新 cache | 倍数 |
+| --- | ---: | ---: | ---: |
+| 本地 L3 | 357.0 s | **283.0 s** | 1.26× |
+| 公网 P0 | 126.6 / 101.9 s | **76.8 / 78.1 s** | 1.3–1.65× |
+
+L3 的链路下限按 61.4 MB / 250 KB/s 约 245 s，新实现已经接近带宽极限；
+公网 16.8 MB 那张图从 64.7/66.8 s 降到 17.0/21.1 s，原因是 64 KiB 大读旁路，
+旧实现要按 32 KiB 块逐块拉。
+
+公网识别没有可分辨差异：C1 旧 1668/1575、新 1768；C2 旧 1597/1674、新 1846，
+直通两趟自己就差 ±5%–10%，差异落在链路抖动内。两代 cache 相对直通都保持约 3 倍优势。
+
+过程中修正了一次测量装置错误：第一版 `matrix-pre` 的控制服务 `BASE` 仍指向
+`matrix/`，`/reset` 和 `/compression` 实际操作的是另一对 storer，导致“两份 storer
+二进制差 27%”的错误结论。修正 `BASE` 后两组回到同一水平（C2 6232 对 6255、
+C4 10847 对 11007），27% 的说法作废，服务端没有版本差异。
+
+读这组数字要先分链路模型：
+
+| 链路 | 瓶颈 | 同一个 cache 的表现 |
+| --- | --- | --- |
+| 11-25 的 1 Mbps、无延时 | 字节 | 32 KiB 块放大字节，cache 反而慢 |
+| 12-02 的 L3（2 Mbps + 60 ms） | 往返 | 旧 cache 比直通快 2.2 倍，新 cache 快 1.95 倍 |
+
+同一个 cache 在两种链路模型下符号相反，所以“开 cache 让识别变慢”只对
+“带宽受限 + 32 KiB 块”成立。新实现相对直通仍快 1.76–1.95 倍，C1 的 −12%
+是“比旧 cache 少赚一点”，不是 cache 变成负收益。压缩开会把字节压到 3%–11%，
+链路变成往返受限，C1 的多往返代价显出来；压缩关时字节多约 10 倍，更接近带宽受限，
+C2 就持平。
+
+### 10.3 收敛为干净代码（04de8a90）
+
+`04de8a90` 是第一轮审计的代码提交，同时把 cache 改造收成可维护的实现：
+
+- **读一致性**：跨块整段读和预读附带块在远端读返回后复查 `mutation_epoch`，
+  读取期间发生本地写或写回完成时不再安装旧数据；写等待容量后重新检查 resident。
+- **flush 数据结构**：`FlushRange` 改为按段持有数据，无覆盖追加只移动或切分引用，
+  裁剪片段用 `compact_slice` 紧凑复制；失败范围按 `retry_at` 做 10 ms 到 1 s 的
+  指数退避；后台脏块扫描遵守 `flush_pending_limit_bytes`，容量不足时停止并由
+  scheduler 派发。
+- **删除遗留**：`pending_patches` 只有测试在推进，删除；`temp` 模块的
+  `backend.rs`、`file.rs`、`memory.rs`、`mod.rs` 全部删除。
+- **新增测试**：`tests/consistency.rs` 309 行，`tests/flush.rs` 补 142 行，
+  `test_support/scheduler_probe.rs` 81 行。
+- **仓库规则**：`.gitignore` 改为子项目各自维护，根目录只保留根级产物。
+
+同一轮还修了驱动、host-media、rust-cli、服务端和工具的问题，记录在
+`docs/progress/2026-12-03/第一轮审计.md`。验证：`cache` 111、`host-media` 31、
+`rust-cli` 69、`network-core` 144、`BackendRust` 36。
+
+### 10.4 12-03：五轮审计
+
+12-03 一天内做了五轮全项目审计，主题从“原则与职责”转到“生命周期、并发与关闭”：
+
+| 轮次 | 提交 | 主要范围 |
+| --- | --- | --- |
+| 第一轮 | `04de8a90` | cache 读一致性、SCSI DIRECT ACK/reset、介质地址、host-media 映射、工具与文档 |
+| 第二轮 | `d27ffcd6` | KMDF 同步命令的 IO_STATUS、SCSI 拆除分层、AppKernel 取消与 join、服务端暂停队列、host 读锁、compact 流式解码；删除 `WRITE_ACK_BATCH` 与 chunked-flate |
+| 第三轮 | `6f139f17` | 文档与实现不一致；随后 `2c7822f1` 撤销 ack 指针的 `ProbeFor*` 校验 |
+| 第四轮 | `ae0281c6` | 镜像、VPD、状态码、关闭路径等条目 |
+| 第五轮 | 文档与复核 | 只记录与复核，不直接改代码；关闭/暂停条目映射到 12-04 的 TODO |
+
+cache 相关的几条：
+
+- 第二轮删除了独立的 `WRITE_ACK_BATCH`：AppKernel ack 线程、状态字段、
+  KMDF/SCSI 命令分支全部移除，命令号 23 保留为空号；写 ack 只随 `WRITE_BATCH` 携带。
+- 第二轮把 `flush_io_parallelism` 默认值改为 4，`HeavyIoGate` 的 right 上限取同一配置，
+  两处不再各自维护。
+- 第三轮的 `2c7822f1` 修的是上一轮引入的校验错误：`ProbeForRead/Write` 用在
+  KMDF proxy 路径的 `KernelVa`/`SourceVa`/`MediaVa` 上，这些是内核地址，Probe 会把
+  所有 ack 判失败，VM 回归发现后撤销。
+- 第五轮复核索引（`docs/validation/审计复核索引.md`）撤回了多条不成立的审计条目：
+  VPD page 0 的 `sizeof` 结论、`0x1202` 状态码表、VDI start marker 半写、
+  NTFS `HiddenSectors` 截断等。原因集中在“没有先查结构体定义、协议是否穷尽、
+  崩溃模型是否覆盖”，工作流因此补了“上游追溯”规则。
+
+关闭路径在同一时期改成 fail-fast：`83c9ab0a` 把 KMDF 的 abandon 路径换成
+debug 构建的确定性失败（超预算记录后 `DebugBreak`，release 无限等待），
+`ab447cdc` 加 debug-only 关闭故障注入；`close-invariants.md` 写了 I1–I9 不变式。
+审计索引里“abandon 删除后 release 无超时”被记为设计取舍，不再按缺陷上报。
+
+文档和仓库也在这轮整理：`cache-optimization-journey` 从 `docs/tmp` 移到
+`docs/progress/2026-12-01/`，已完成的 TODO 归档，cache 默认值表只保留在
+`cache-SDK文档.md`，`runtime-constraints.md` 改为引用。
+
+### 10.5 12-04：关闭与暂停生命周期
+
+`docs/tmp/2026-12-04-close-pause-lifecycle.md` 的目标是一句话：
+
+> 从驱动到介质的每一层只回答一个问题：我返回时，我拥有的资源是否已经确定不会再被使用？
+> 不能确定就不返回。
+
+按层实现：
+
+- **SCSI**：建盘、删盘、系统移除和关闭清扫共用 per-target 生命周期栅栏；
+  `REMOVE_ALL` 一次取全部栅栏，任一失败就反向释放并返回 BUSY，不做部分成功。
+- **KMDF**：关闭 owner 对 `STATUS_DEVICE_BUSY` 在预算内重试；debug 预算用完记录故障
+  快照并 bugcheck，release 无限重试。`Closing` 置位后只放行生命周期命令和幂等的
+  `RemoveAllDisks`，迟到的 `CreateDisk` 不能重新认领会话。
+- **AppKernel**：`AkRemoveDisk` 置 `Removing`、发 worker 停止信号、重试 `REMOVE_DISK`
+  到确定结果，再停 worker、发 `DiskRemoved`、释放 `AK_DISK`、统一返回成功；
+  驱动侧错误只进事件。删除 `Abandoned`、`AkDiskIsAbandoned`、`AkDiskTeardown` 的
+  失败返回；`AkClose` 改成 all-or-nothing，要么全部盘回收后返回，要么不返回。
+- **BackendRust**：只保留一个拆除 owner；`removing` 标记在 runtime 锁内置位，
+  `stage_write`/`write_target` 拒绝新写；选 target、存在检查、插表在同一把 map 锁内
+  完成；`AkRemoveDisk` 返回后无条件清 handle、释放 media、摘除 runtime。
+- **数据处置**：安全删除（资源管理器弹出、托盘“安全删除硬件”）走
+  `StopPending` / `AdoptStagingAck` 后进入 `Syncing`；应用“拔出”、删除磁盘、
+  失效清理和确认后的退出一律 Discard。退出确认同时统计 `has_unflushed_writes`
+  和 `Syncing`。
+- **暂停**：读循环按帧读入顺序产生 `Frame.AdmittedBeforePause`，`BeginIO` 只拒绝
+  暂停后到达的请求；删除 `WaitSessionIdle`、`PauseDrainTimeout` 和 pause 的
+  `0x1205` 含义，`0x1205` 只保留 `CompactRenegotiate`。
+- **cache 默认值**：`dirty_scan_interval` 改为 100 ms，默认值表只保留一份。
+
+提交：`32adc277`（driver）、`5505f72f`（host）、`ec0abb70`（server）、
+`d96f680c`（docs）。验证：`server go test ./...`、`BackendRust` 48、
+`rust-cli` 70、`tauri-client` 111、`host-media` 36、`network-core` 148、
+`yddr` 88+1+1、`cache` 111；`AppKernel` Debug/Release 构建通过，
+`YumeDiskSCSI`/`YumeDiskKMDF` 源码编译通过（`inf2cat` 因本地日期超前报错，未签目录）。
+
+### 10.6 12-05：评审判定的落实
+
+`f572e8cc` 按四份设计评审的结论改：
+
+- **gateway**：新增 `enqueueBarrier`，从读循环准入到 gateway→storer writer 入队计数；
+  `SessionPause` 等计数归零后以 normal 帧发出，排在预暂停 data 之后；超时返回
+  `0x1201` 并复位客户端 writer gate。暂停 session 的 normal 队列满从 fail-fast
+  改为阻塞，上限保持 1024。
+- **storer**：`CompactRenegotiate` 安装新版本前等待 `dataPending` 归零（请求解码 +
+  响应入队），不设超时，用客户端 5 秒控制预算兜底。删除 writer 的
+  `urgentBurstLimit`/`urgentSinceNormal`，urgent 永远优先。
+- **宿主拆除**：`wait_for_media_instance`、`wait_for_direct_write_targets` 改为无期限
+  等待；拆除期间保持 `removing`，release 完成后才复位。删除结果改成
+  `Result<Option<Box<dyn Media>>, RemoveError>` 三态，`Ok(None)` 表示已不存在、
+  已移除或介质已被接管。
+- **host-media**：接管 staging 从 `write_locked`（会进 cache）改为
+  `write_adopted_direct`（直写远端）；`SyncGate` 串行化 cache flush 和 staging
+  直写，先 flush cache，再按队列顺序直写 staging；`drain_for_release(Adopt)`
+  失败时保留队列和 pending，runtime 保持 `Syncing`。
+- **诊断**：AppKernel 增加 `AkQueryDiskWaitState`，覆盖 Remove 重试、两次 join、
+  回调排空、会话 sweep、单盘 teardown；YDDR 增加 `register_budget_probe`，
+  `yddr-product` 注册 `appkernel-disk-wait`（5 秒），超预算打开 incident/snapshot。
+- **C5**：客户端 `TLS_HANDSHAKE_TIMEOUT` 和 `HELLO_IO_TIMEOUT` 合并为
+  `BOOTSTRAP_TIMEOUT = 5s`，TCP 连接之后、TLS 和 Hello 共用绝对 deadline。
+
+这一轮没有做：VM 故障注入（并发建删盘、REMOVE_DISK 超时、worker 停不下来、
+写回调停机、KMDF 清扫 BUSY）、Driver Verifier、200 轮长稳、慢链路上的 pause
+屏障和 renegotiate 等待、YDDR budget probe 的真实卡死现场验证。
+
+### 10.7 12-05/06：等待可结束性（进行中）
+
+12-05/06 的话头从“关闭路径”扩到“所有阻塞等待是否都能结束”。四份只读审计按组件分区：
+
+| 分区 | 条目 | A 上游干净 | B 上游缺陷 | C 外部依赖 | D no-return | 等待环 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 驱动栈（AppKernel/KMDF/SCSI） | 52 | 33 | 6（去重后 5 个根因） | 9 | 4 | 9 条，4 条仍存在或条件成立 |
+| 宿主（rust-cli/tauri） | 40 | 8 | 13 | 14 | 5 | 2 条 |
+| 服务端 | 37 | 25 | 5 | 4 | 3 | 1 条（有 5 秒预算出口） |
+| YDDR | 15 | 12 | 0 | 2 | 1 | 0 条 |
+
+“等待可结束”的定义：上游在有限步内必然把下游等待的条件推进为真，不依赖下游先归还下游
+正在等的东西，也不依赖外部再做一个动作。可结束后只允许两类等待：debug 构建有
+fail-fast 预算并能看到卡在哪一阶段；release 无界，但由上游干净性保证必然返回。
+
+几个当前结论：
+
+- 驱动栈的 5 个根因集中在“旧 owner 没人收”：`RemoveAllDisks` 与 `CreateDisk`
+  的 owner 归属、SCSI 媒体 worker 缺页与线程 join、KMDF `SessionLock` 持锁跨同步
+  detach、AppKernel 心跳 join 与同步 IOCTL 取消、`REMOVE_DISK` 重试与 watchdog close。
+- 宿主的两条等待环：tauri 退出线程的 `shutdown_network` 抢 `network_client` 锁，
+  与 `update_disk` 持锁等 `wait_for_binding` 互等；rust-cli 的 `nc` 命令持 `CliHost`
+  锁等待重连绑定，与 reaper 线程互等。
+- 服务端还剩一条内部环：gateway 的 pause enqueue barrier 与 session close barrier
+  互等，有 5 秒控制预算作为出口；`f572e8cc` 删除 urgent 让步后，历史的两条环已闭合。
+- YDDR 没有等待环，唯一无界链是 `SessionStore::drop` → `SnapshotWorker::shutdown`
+  → `join()`，这条是第二轮审计 `d27ffcd6` 引入的。
+
+12-06 的几份 TODO（`2026-12-06-wait-convergence-*.md`、`2026-12-06-akdisk-handle-refactor.md`、
+`2026-12-06-aksession-handle-refactor.md`）还没有提交。AppKernel 的 `session/*`、
+`disk/*` 和 `common/internal.h` 正被另一个代理改成句柄/引用计数，工作区处于中间状态；
+接手前要按 `include/appkernel.h` 和 SDK 文档重新核对。
+
+### 10.8 当前判断
+
+- cache 这条线在 12-02 已经合入 master，随后完成收敛、五轮审计和 diagnostics 覆盖。
+  剩下的 cache 专属问题只有 C1 的 +11.8%，只出现在“读写盘 cache + 压缩开”这一格，
+  原因是 4 KiB 块把零散元数据读变成更多往返。三种处理方式已经写在
+  `cache-ab-matched-pairs-2026-12-02.md`：保持现状、冷 miss 一律拉 32 KiB 窗口、
+  按链路 BDP 自适应。
+- 项目主线已经从 cache 转到关闭/暂停生命周期和全栈等待可结束性；cache 不再是活跃开发线。
+- 12-05/06 的工作区有很多未提交修改和未跟踪 TODO，当前 HEAD `f572e8cc` 领先
+  `origin/master` 9 个提交，不能把工作区当作已完成状态。
+
+---
+
+## 11. 提交与分支状态
+
+- 整体起点是 alpha6.2 的 `ed69753c`（`chore(release): bump the product to alpha6.2 and components to 0.1.2.1`）；12-02 的总结记录从该提交到 `feature/cache-readonly-diagnostics` 共 140 个提交。
+- 12-02 `dae89d58` 把 `feature/cache-readonly-diagnostics` 合入 master；分支最后停在 `268c360f`。
+- 合入后 master 继续做 cache 收敛（`04de8a90`）、五轮审计和关闭/暂停生命周期；当前 HEAD 是 `f572e8cc`，领先 `origin/master` 9 个提交。
+- 12-05/06 的等待可结束性和 AppKernel 句柄重构尚未提交，工作区有大量已修改文件和未跟踪文件。
 - GitHub 远端未推送，只有 `origin`（Gitea）同步。
 
-cache 优化相关的 23 个提交：
+以下 23 个 cache 提交已经全部合入 master（`dae89d58`）：
 
 ```text
 b133ab2e docs: compare three readahead ladders on L3 and L4
@@ -884,32 +1148,34 @@ c12b448a refactor(cache): deduplicate the temp block indices and share the mater
 
 ---
 
-## 11. 未完成事项
+## 12. 当前状态与未完成事项
 
-1. **公网 A/B 未记入文档。** 会话 1 的最后一条请求（12-01 14:59）是
-   用最新 cache 在真实公网跑 8 项识别矩阵与图片预览，并与 cache 优化前
-   （`1e409b88`）对比。会话结束时正在构建 `rust-cli-pre.exe`（基于 `78d46a39^`）、
-   准备 L3 梯子复测与 P0 A/B，结果没有形成提交。
-2. **预取梯子没有切回（历史记录；2026-12-02 代码已改为 `block, 4x, configured`）。**
-   当时数据指向 `block, 4x, configured`，当前代码仍是 `block, 2x, 4x, 8x`。
-3. **L3 压缩关仍有 +180 ms 差距。** 已定位到预取窗口对孤立 4 KiB 读的放大，
-   预取本轮按约定没有动。
-4. **图片预览 cache/direct 相对差距在 flush 回归后变成 +5.6%。**
-   绝对耗时没有退化（2.74 s < 2.87 s），但建议在限速链路上复核。
-5. **自适应预取未实现。** 需要根据实测 RTT 与吞吐估算 BDP，而不是固定梯子。
-6. **分支未合回 master。**
-7. **cache 瞬时 CPU 压力仍是保留意见。** 归档在
+1. **C1 在 L3 上慢 11.8%。** 只出现在“读写盘 cache + 压缩开”这一格。抓包显示新实现
+   在识别窗口内多出 15 笔零散 4 KiB 读，每笔约 124 ms。三种处理方式：保持现状、
+   冷 miss 一律拉 32 KiB 窗口、按链路 BDP 自适应；尚未选定。
+2. **自适应预取未实现。** 当前固定梯子 `block → 4×block → configured`，默认 32 KiB，
+   可配到 64 KiB；还没有按实测 RTT/吞吐选窗口。
+3. **只读盘预览（C5–C8）未测。** ro 镜像共享只读，铺图需要离线改盘。
+4. **cache 100 ms 脏块扫描的 VM 回归未做。** 12-04 把 `dirty_scan_interval` 改为
+   100 ms，单元测试通过，还没在 VM 上看长稳。
+5. **关闭/暂停的 VM 验证未做。** 并发建删盘、`REMOVE_DISK` 超时、worker 停不下来、
+   写回调停机、KMDF 清扫 BUSY、Driver Verifier、200 轮长稳、慢链路 pause 屏障与
+   renegotiate、YDDR budget probe 的真实卡死现场。
+6. **等待可结束性的 B 类缺陷未修。** 驱动栈 5 个根因、宿主 13 条、服务端 5 条；
+   四份 12-06 TODO 还没有提交。
+7. **AppKernel 句柄/引用计数重构在另一个代理手里。** `session/*`、`disk/*` 和
+   `common/internal.h` 是未提交的中间状态；接手前要按 `include/appkernel.h` 和
+   SDK 文档重新核对。
+8. **cache 瞬时 CPU 压力仍是保留意见。** 归档在
    `docs/tmp/archive/2026-11-14-cache-cpu-pressure/`，代码无改动。
-8. **`pending_patches` 在生产路径没有入口。** 当前只在测试中使用；
-   如果后续要支持排队 patch，需要先解决远端读失败撤销占位块时的丢写问题。
-9. **只读盘预览（C5–C8）未测。** 预览的只读盘 4 个组合没有铺图，因为 ro 镜像
-   是共享只读的，写入需要离线改盘；需要在 ro 镜像里预置图片后再测。
+9. **VDI journal 恢复暂缓。** 归档在
+   `docs/tmp/archive/2026-12-04-vdi-journal-recovery/`。
 
 ---
 
-## 12. 附录
+## 13. 附录
 
-### 12.1 关键提交索引
+### 13.1 关键提交索引
 
 | 日期 | 提交 | 内容 |
 | --- | --- | --- |
@@ -928,10 +1194,20 @@ c12b448a refactor(cache): deduplicate the temp block indices and share the mater
 | 12-01 | `0182087a` | 第一次连续就读开始预取 |
 | 12-01 | `b133ab2e` | 三种梯子在 L3/L4 上的对比记录 |
 | 12-02 | `3556953f` | 第一次连续读直接跳到 4× 窗口（当前梯子 `block → 4×block → configured`） |
+| 12-02 | `dae89d58` | cache 分支合入 master |
+| 12-02 | `04de8a90` | 第一轮审计；cache 收敛为干净实现 |
+| 12-02 | `1f05631c` | alpha6.2 到当前的 cache 工作总结 |
+| 12-03 | `d27ffcd6` | 第二轮审计（驱动、host、server、cache 配置） |
+| 12-03 | `6f139f17` | 第三轮审计（文档与实现对齐） |
+| 12-03 | `2c7822f1` | 撤销 ack 指针的用户地址 Probe |
+| 12-03 | `83c9ab0a` / `ab447cdc` | 关闭 fail-fast 与 debug 故障注入 |
+| 12-03 | `ae0281c6` | 第四轮审计修复 |
+| 12-04 | `32adc277` / `5505f72f` / `ec0abb70` / `d96f680c` | 关闭/暂停生命周期的驱动、宿主、服务端与文档 |
+| 12-05 | `f572e8cc` | 评审判定落实（暂停屏障、三态拆除、预算探针） |
 
 12-02 的 A/B 复测还覆盖了以下未列入上表的服务端与介质栈提交：`cc0fd594` / `1566b4a7` / `e30b84d5`（文件盘映射段投递、大段读走 passive worker、媒体段统一到 copy worker）、`fd6d7581`（媒体栈去掉 SharedMemory）、`658f40b5`（回写错误向上传播，adopt 移出磁盘锁）、`c4690d0e` / `2b9e8d55` / `56082266`（服务端状态包、连接索引、`-c` 配置收敛）。复测数据见 [本地 L3 对比](../../validation/cache-l3-vs-preoptimization-2026-12-02.md) 与 [公网对比](../../validation/cache-public-vs-preoptimization-2026-12-02.md)。
 
-### 12.2 相关文档索引
+### 13.2 相关文档索引
 
 | 文档 | 内容 |
 | --- | --- |
@@ -941,13 +1217,20 @@ c12b448a refactor(cache): deduplicate the temp block indices and share the mater
 | `docs/validation/cache-flush-unification-regression-2026-12-01.md` | flush 统一回归、512 B 冷写、L3 交替 A/B |
 | `docs/validation/cache-read-span-and-link-model-2026-12-01.md` | 整段读、传播/传输分离、L3/L4 定义、预取梯子 |
 | `docs/validation/cache-compression-ratio-by-range-2026-12-01.md` | 按范围大小的压缩率 |
+| `docs/validation/cache-l3-vs-preoptimization-2026-12-02.md` | L3 新旧对比与预取梯子复测 |
+| `docs/validation/cache-public-vs-preoptimization-2026-12-02.md` | 公网新旧对比 |
+| `docs/validation/cache-ab-matched-pairs-2026-12-02.md` | 同服务端匹配对照、C1 窗口请求数 |
+| `docs/validation/审计复核索引.md` | 五轮审计的撤回与复核 |
+| `docs/protocols/driver-app/close-invariants.md` | 关闭路径 I1–I9 不变式 |
+| `docs/tmp/2026-12-04-close-pause-lifecycle.md` | 关闭/暂停 TODO 与实施现状 |
+| `docs/tmp/2026-12-06-wait-convergence-*.md` | 四个分区的等待可结束性审计（进行中） |
 | `docs/tmp/archive/2026-12-01-cache-page-cache/todo-cache-page-cache.md` | flush 8 点要求与实现记录（已完成并删除） |
 | `docs/tmp/archive/2026-12-01-cache-read-span/todo-cache-read-span.md` | 整段读的规则与实现（已完成并删除） |
 | `docs/tmp/todo-network-cache-slow-link.md` | 慢链路 TODO 的原始假设与首轮结果（已删除） |
 | `docs/tmp/archive/2026-11-30-transport-frame-u32/todo-transport-frame-u32.md` | 4 字节帧改造（已完成并删除） |
 | `docs/projects/cache/` | cache 组件、flush、resident、orchestration、perf 等现行文档 |
 
-### 12.3 测试数量变化
+### 13.3 测试数量变化
 
 | 时间 | `cache` | `host-media` | `rust-cli` | 其它 |
 | --- | ---: | ---: | ---: | --- |
@@ -955,8 +1238,11 @@ c12b448a refactor(cache): deduplicate the temp block indices and share the mater
 | 12-01 flush 统一 | 90 | 28 | 59 | `yddr` 工作区全部通过 |
 | 12-01 整段读 | 95 | – | – | 新增 5 个整段读用例 |
 | 12-01 预取梯子 | 96 | – | – | 新增 2 个预取爬坡用例 |
+| 12-02 收敛 | 111 | 31 | 69 | network-core 144、BackendRust 36 |
+| 12-05 评审落实 | 111 | 36 | 70 | server 全绿、tauri 111、network-core 148、BackendRust 48、yddr 88+1+1 |
 
 ---
 
-本文到这里结束。后续如果继续做公网 A/B 或切换预取梯子，建议在
-`docs/progress/2026-12-02.md` 单独记录，不修改本文，保留这条时间线的原样。
+本文到这里结束。2026-12-02 之后的合并、新旧对比、五轮审计和关闭/暂停生命周期
+见第 10 节；12-05/06 的等待可结束性仍在进行中，完成后应追加到
+`docs/progress/2026-12-05.md` 或新建日期页，本文只保留到 2026-12-06 这条时间线。

@@ -193,6 +193,10 @@ impl BackendContext {
                     progressed = true;
                     continue;
                 }
+                if response_status == appkernel::AK_STATUS_NOT_FOUND {
+                    /* 会话已被 close/retire：消费线程干净退出，不当作故障。 */
+                    break 'signal;
+                }
                 if response_status != appkernel::AK_STATUS_NO_MORE_ENTRIES {
                     context.signal_stop(format!(
                         "[backend] response loop failed, status={}",
@@ -220,6 +224,10 @@ impl BackendContext {
                     context.handle_appkernel_session_notice(&notice_record);
                     progressed = true;
                     continue;
+                }
+                if notice_status == appkernel::AK_STATUS_NOT_FOUND {
+                    /* 会话已关闭：消费线程干净退出。 */
+                    break 'signal;
                 }
                 if notice_status != appkernel::AK_STATUS_NO_MORE_ENTRIES {
                     context.signal_stop(format!(
@@ -255,6 +263,10 @@ impl BackendContext {
             if wait_status == appkernel::AK_STATUS_SUCCESS {
                 context.handle_appkernel_response(&response_record);
                 continue;
+            }
+            if wait_status == appkernel::AK_STATUS_NOT_FOUND {
+                /* 会话已关闭：宿主消费线程干净退出。 */
+                break;
             }
             if wait_status == appkernel::AK_STATUS_TIMEOUT
                 || wait_status == appkernel::AK_STATUS_NO_MORE_ENTRIES

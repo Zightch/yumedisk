@@ -9,6 +9,7 @@ add_library(
     src/common/memory.c
     src/common/status.c
     src/disk/event/event.c
+    src/disk/handle/handle.c
     src/disk/lifecycle/lifecycle.c
     src/disk/read/batch/batch.c
     src/disk/read/worker/worker.c
@@ -25,6 +26,7 @@ add_library(
     src/protocol/disk/disk.c
     src/protocol/message/message.c
     src/session/session.c
+    src/session/session_handle.c
 )
 
 target_compile_features(AppKernel PRIVATE c_std_11)

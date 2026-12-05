@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::JoinHandle;
@@ -60,7 +61,7 @@ const COMPLETE_MARKER_FILE_NAME: &str = "complete.marker";
 const COMPLETE_MARKER: &[u8] = b"YDDR-COMPLETE 1\n";
 const MAX_DIRECTORY_NAME_BYTES: usize = 128;
 const SNAPSHOT_DIRECTORY_PREFIX: &str = "incident-";
-const SNAPSHOT_QUEUE_DEPTH: usize = 2;
+const SNAPSHOT_QUEUE_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
@@ -90,7 +91,7 @@ impl SessionConfig {
             session_generation,
             started_utc_unix_ns,
             clock,
-            window_duration: Duration::from_secs(30),
+            window_duration: Duration::from_secs(60),
             limits: SessionStoreLimits::default(),
         }
     }
@@ -365,23 +366,36 @@ impl SessionStore {
         if rotate {
             self.rotate_event_file()?;
         }
-        if mode == StoreWriteMode::Normal {
+        let snapshot_pending = self.snapshot.pending() != 0;
+        if (mode == StoreWriteMode::Normal) && !snapshot_pending {
             let expired = self.window.evict_expired(newest_ticks);
             self.evict_shards(expired)?;
         }
         let limit = match mode {
-            StoreWriteMode::Normal => self
-                .limits
-                .session_event_max_bytes
-                .saturating_sub(self.limits.incident_event_reserve_bytes)
-                .saturating_sub(self.limits.final_event_reserve_bytes),
+            StoreWriteMode::Normal => {
+                let base = self
+                    .limits
+                    .session_event_max_bytes
+                    .saturating_sub(self.limits.incident_event_reserve_bytes)
+                    .saturating_sub(self.limits.final_event_reserve_bytes);
+                if snapshot_pending {
+                    /* Pin the retained source shards until the snapshot worker
+                       has copied them. This deliberately allows the retained
+                       window to exceed its normal budget by one snapshot's
+                       worth of bytes; data completeness wins over the soft
+                       retention cap while the copy is in flight. */
+                    base.saturating_add(self.limits.snapshot_max_bytes)
+                } else {
+                    base
+                }
+            }
             StoreWriteMode::IncidentReserve | StoreWriteMode::ProtectedIncidentReserve => self
                 .limits
                 .session_event_max_bytes
                 .saturating_sub(self.limits.final_event_reserve_bytes),
             StoreWriteMode::FinalReserve => self.limits.session_event_max_bytes,
         };
-        if mode == StoreWriteMode::Normal {
+        if (mode == StoreWriteMode::Normal) && !snapshot_pending {
             let capacity_evictions =
                 self.window
                     .evict_for_capacity(self.event_bytes_written, chunk_bytes, limit);
@@ -492,6 +506,9 @@ impl SessionStore {
                 let (start, end) = self.retained_coverage();
                 end.saturating_sub(start)
             },
+            snapshot_skipped: self.snapshot.skipped(),
+            snapshot_completed: self.snapshot.completed(),
+            snapshot_failed: self.snapshot.failed(),
             provider_event_counts: self.provider_event_counts.clone(),
             provider_event_bytes: self.provider_event_bytes.clone(),
         });
@@ -597,6 +614,7 @@ struct SnapshotWorkerState {
     skipped: AtomicU64,
     completed: AtomicU64,
     failed: AtomicU64,
+    pending: AtomicUsize,
 }
 
 struct SnapshotWorker {
@@ -626,17 +644,24 @@ impl SnapshotWorker {
             self.state.skipped.fetch_add(1, Ordering::Relaxed);
             return false;
         };
+        self.state.pending.fetch_add(1, Ordering::AcqRel);
         match sender.try_send(job) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
+                self.state.pending.fetch_sub(1, Ordering::AcqRel);
                 self.state.skipped.fetch_add(1, Ordering::Relaxed);
                 false
             }
             Err(TrySendError::Disconnected(_)) => {
+                self.state.pending.fetch_sub(1, Ordering::AcqRel);
                 self.state.failed.fetch_add(1, Ordering::Relaxed);
                 false
             }
         }
+    }
+
+    fn pending(&self) -> usize {
+        self.state.pending.load(Ordering::Acquire)
     }
 
     fn skipped(&self) -> u64 {
@@ -669,6 +694,7 @@ fn run_snapshot_worker(
     state: &SnapshotWorkerState,
 ) {
     while let Ok(job) = receiver.recv() {
+        let _pending = PendingSnapshot(state);
         let destination = snapshot_directory(snapshot_root, job.incident_id, &job.phase);
         if destination.exists() {
             // Never overwrite or delete an earlier snapshot for the same incident and phase.
@@ -688,6 +714,14 @@ fn run_snapshot_worker(
                 state.failed.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+}
+
+struct PendingSnapshot<'a>(&'a SnapshotWorkerState);
+
+impl Drop for PendingSnapshot<'_> {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1005,6 +1039,15 @@ pub fn read_session(directory: &Path) -> Result<SessionReadback, StoreError> {
         retained_window_ticks: manifest_statistics
             .as_ref()
             .map_or(0, |statistics| statistics.retained_window_ticks),
+        snapshot_skipped: manifest_statistics
+            .as_ref()
+            .map_or(0, |statistics| statistics.snapshot_skipped),
+        snapshot_completed: manifest_statistics
+            .as_ref()
+            .map_or(0, |statistics| statistics.snapshot_completed),
+        snapshot_failed: manifest_statistics
+            .as_ref()
+            .map_or(0, |statistics| statistics.snapshot_failed),
         provider_event_counts: manifest_statistics
             .as_ref()
             .map_or_else(Default::default, |statistics| {

@@ -75,6 +75,23 @@ pub(super) fn render(snapshot: &DiagnosticSnapshot) -> Vec<String> {
         status.incidents.worker_state,
         status.incidents.activation_notifications_dropped,
     ));
+    lines.push(format!(
+        "diag_budget registered={} expirations={}",
+        status.budget.registered, status.budget.expirations
+    ));
+    for probe in &status.budget.probes {
+        lines.push(format!(
+            "diag_budget_probe name={} active={} stage={} elapsed_ms={} budget_ms={} expirations={} last_expired_stage={} last_expired_elapsed_ms={}",
+            probe.name,
+            bool_text(probe.active),
+            probe.stage,
+            probe.elapsed_ms,
+            probe.budget_ms,
+            probe.expirations,
+            probe.last_expired_stage,
+            probe.last_expired_elapsed_ms
+        ));
+    }
     lines.push(render_process_status(&snapshot.process_status));
     match &snapshot.winapi_status {
         Ok(Some(native)) => lines.push(render_winapi_status(native)),
@@ -143,6 +160,10 @@ fn render_winapi_status(status: &WinApiObserverStatus) -> String {
         status.last_result,
         status.system_error
     )
+}
+
+fn bool_text(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
 }
 
 fn diagnostic_state_name(state: DiagnosticState) -> &'static str {
@@ -240,6 +261,7 @@ mod tests {
                 }],
                 recorder: None,
                 incidents: Default::default(),
+                budget: Default::default(),
                 failure: None,
                 shutdown_requested: false,
             },
@@ -267,7 +289,8 @@ mod tests {
         assert!(lines[1].contains("state=unavailable"));
         assert!(lines[2].contains("\\\"quoted\\\""));
         assert!(lines[3].starts_with("diag_incident generation=0"));
-        assert!(lines[4].starts_with("diag_process state=stopped"));
-        assert_eq!(lines[5], "diag_winapi state=not_loaded");
+        assert_eq!(lines[4], "diag_budget registered=0 expirations=0");
+        assert!(lines[5].starts_with("diag_process state=stopped"));
+        assert_eq!(lines[6], "diag_winapi state=not_loaded");
     }
 }

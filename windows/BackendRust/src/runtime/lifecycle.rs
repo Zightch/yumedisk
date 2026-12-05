@@ -410,6 +410,10 @@ impl BackendContext {
         let status = unsafe {
             appkernel::AkQuerySessionState(session as *mut appkernel::AkSession, &mut session_state)
         };
+        if status == appkernel::AK_STATUS_NOT_FOUND {
+            /* 句柄已被 close/retire：本地还没清 session，但对查询者就是已关闭。 */
+            return Err(String::from("closed"));
+        }
         if status != appkernel::AK_STATUS_SUCCESS {
             return Err(format!("query-failed({})", format_status_hex(status)));
         }
