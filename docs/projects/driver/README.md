@@ -2,6 +2,8 @@
 
 这里放 `YumeDiskKMDF`、`YumeDiskSCSI` 和 `AppKernel` 的实现规则与组件入口。协议结构、命令和 I/O 生命周期以 [`docs/protocols/driver-app/`](../../protocols/driver-app/README.md) 为准。
 
+驱动的设计模型（三平面与四个交接点、单一状态表、控制器、聚合等待、模块实例化、原子提交与资源模型）见 **[model.md](./model.md)**；下面的规则都是这份模型的落地约束。
+
 ## 索引
 
 - [KMDF README](../../../windows/YumeDiskKMDF/README.md)
@@ -20,17 +22,20 @@
 5. 热路径 print 只用于短期定位，定位完成后删除，否则性能数据不可信。
 6. 锁内只做状态转移，copy、complete、free、wait、`IoCallDriver` 都放到锁外。
 7. 热路径不做 per-slot alloc/free IRP/work item，优先用 session-owned 对象池和长期 worker。
-8. 宿主指针的地址空间由传输路径决定：KMDF proxy 填内核 VA，直连端点是用户 VA；
-   SCSI 不对 batch 指针做 `ProbeFor*`，拷贝一律在 `__try` 内完成。契约见
+8. 宿主指针里只有批头的 `KernelVa` / `Capacity` 由 KMDF proxy 填；ack 的 `PayloadVa` /
+   `SourceVa` / `MediaVa` 由应用自己填，结算时已经可用。驱动不校验这些字段：不做
+   `ProbeFor*`，也不按指针值判断地址空间；拷贝一律在 `__try` 内完成，失效地址按
+   `STATUS_INVALID_USER_BUFFER` 返回。契约见
    [ACK 中的宿主指针](../../protocols/driver-app/io-lifecycle.md#ack-中的宿主指针)。
 9. 关闭路径不做超时兜底，**所有构建一致**：等到 owner 结清，失败表现为硬挂，不保留
-   请求、缓冲或句柄；唯一的 debug-only 检查是 SCSI sweep 的残留断言。契约见
+   请求、缓冲或句柄；驱动不提供 debug-only 断言。契约见
    [关闭承诺、安全不变式与审计基线](../../protocols/driver-app/close-invariants.md) 的 `I1`-`I9`。
 10. `SCSI` 的生命周期操作（建盘、拆盘、清扫、系统移除）一律排进每 adapter 一个的
-    作业槽，由 PASSIVE worker 串行执行；不再有 per-target 生命周期栅栏，也不再
-    返回"稍后重试"式的 `DEVICE_BUSY`。等待方等的是自己的作业，不是别人释放的锁。
-    契约见 [生命周期保证](./lifecycle-guarantees.md)。
-11. 控制命令不设驱动自造的超时：`HwStartIo` 里不等待，生命周期 SRB 交给 worker
+    控制器作业队列，由单条 PASSIVE 控制器线程串行执行，执行完再完成 SRB；不再有
+    per-target 生命周期栅栏；生命周期命令一律排队（队列不设上限），只有 PnP 移除在目标队列
+    非空时返回 `DEVICE_BUSY`。等待方等的是
+    自己的作业，不是别人释放的锁。契约见 [生命周期保证](./lifecycle-guarantees.md)。
+11. 控制命令不设驱动自造的超时：`HwStartIo` 里不等待，生命周期 SRB 交给控制器线程
     完成后 `RequestComplete`；`SRB_IO_CONTROL.Timeout` 是端口驱动的兜底，不是驱动
     的活性判断。
 12. 读写 SRB 允许无限：它等的是宿主媒体，属于跨不可控边界；活性靠心跳，回收靠

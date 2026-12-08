@@ -76,8 +76,8 @@
 写路径的收尾不一定是同步的：已经占好 `WRITE_BATCH` 槽、payload 正在锁外拷入
 App 缓冲的排水片段仍持有该写请求和批对象的引用。删除、弹出之后的
 `TargetRemoved`/移除，以及 abort，只把请求和批从队列摘走并写好最终状态，
-完成推迟到最后一个排水片段（`DiskFreeQueuedState` 和
-`DiskCompleteTargetPending` 都遵守这条规则）。`START STOP UNIT` 弹出本身不走
+完成推迟到最后一个排水片段（`YdDataSweepTarget` 和
+`YdDataClose` 都遵守这条规则）。`START STOP UNIT` 弹出本身不走
 这条摘队路径，它先按水位等待 ACK。因此 `RemoveDisk` 返回、甚至
 `TargetRemoved` 事件已经交付时，仍可能有少量 WRITE SRB 或写槽 owner 尚未完成；
 App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输出缓冲。
@@ -94,6 +94,8 @@ App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输�
 6. `Status == 0` 时完成弹出 SRB，系统随后移除 unit；没有 ack、超时或 `Status != 0` 时按弹出失败完成 SRB，设备保留，应用状态不变。失败时驱动撤掉还没交付的 `StopPending`、清 `EjectPending`，下一次弹出可以重走。
 
 `NO_FLUSH=1`（CDB byte4 bit2）或 `IMMED=1`（byte1 bit0）时，驱动不进入排空和接管，直接成功完成 SRB；`EjectPending` 仍然置位，由系统随后的移除完成流程。
+
+`LoEj=0` 时（未置 `NO_FLUSH` / `IMMED`）：`Start=1` 直接成功；`Start=0` 按停转处理，提交一次 flush 作业（不进入弹出接管），按 flush 的 30 秒预算完成。
 
 应用侧的 `Syncing` / `Invalid` / `disk-cache-busy` 处理见 [tauri-client 网络实现](../../projects/tauri-client/network.md) 与 [rust-cli 网络实现](../../projects/rust-cli/network.md)。
 
@@ -121,7 +123,7 @@ App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输�
 
 ## 系统写盘流程
 
-前置分支：该 target 有映射视图（可写文件盘）且 media worker 已就绪、盘不是只读、没有处在弹出等待或 reset 暂停时，WRITE 直接进本盘媒体队列，由 worker 把 SRB 缓冲拷进视图并完成 SRB，不经过 `AppKernel`；没有映射视图、请求超过 adapter 最大传输长度、或者 worker 还没就绪时，走下面的批量流程。这条分支不改变 ack 语义：它没有 ack 往返，SRB 在拷贝完成时结束。
+前置分支：该 target 有映射视图（可写文件盘）且 media worker 已就绪、盘不是只读、没有处在弹出等待或 reset 暂停时，WRITE 直接进本盘媒体队列，由 worker 把 SRB 缓冲拷进视图并完成 SRB，不经过 `AppKernel`；弹出等待期间的新写被拒绝，reset 暂停期间的写也被拒绝；没有映射视图、请求超过 adapter 最大传输长度、或者 worker 还没就绪时，走下面的批量流程。这条分支不改变 ack 语义：它没有 ack 往返，SRB 在拷贝完成时结束。
 
 1. 系统向 `YumeDiskSCSI` 发出 WRITE
 2. `YumeDiskSCSI` 为原始 WRITE 分配 `eventId`
@@ -130,7 +132,7 @@ App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输�
 5. `YumeDiskKMDF` 完成 App 的 `WRITE_BATCH`
 6. 宿主暂存当前 fragment
 7. `AppKernel` 在下一批 `WRITE_BATCH` 里携带 ack，确认一个或多个 `eventId + seq range`
-8. `YumeDiskSCSI` 用 bitmap 落账，全部 fragment 确认后完成原始 WRITE SRB
+8. `YumeDiskSCSI` 用 bitmap 落账，全部 fragment 确认且没有锁外排水片段 / DIRECT 拷贝后完成原始 WRITE SRB
 
 排水片段在锁外把 SRB 数据拷进 App 的 WRITE_BATCH 输出缓冲，并为此持有一份
 请求引用。原始 WRITE SRB 只有在所有 fragment 都 ack、且没有任何排水片段或
@@ -159,22 +161,25 @@ DIRECT ACK 拷贝仍在读它的缓冲之后才完成；因此正常路径下它
 
 ### ACK 中的宿主指针
 
-`READ_BATCH_ACK` 的 `KernelVa`、`WRITE_BATCH` ack 的 `SourceVa` / `MediaVa` 不是固定
-的用户态地址，地址空间由传输路径决定：
+ACK 里的地址字段由应用填写，驱动不校验，也不判断它属于哪个地址空间。
 
-- **KMDF slot proxy 路径**：这些字段指向 METHOD_OUT_DIRECT 输出缓冲的系统映射，是
-  内核地址。应用在请求里填 0，proxy 在转发前用 `WdfRequestRetrieveOutputBuffer` 的
-  结果覆盖。
-- **直连控制端点**（如 `Layer2SlotProbe`）：同一字段是提交进程的用户态地址。
+- 批头的 `KernelVa` / `Capacity` 由 KMDF slot proxy 用
+  `WdfRequestRetrieveOutputBuffer` 填成 METHOD_OUT_DIRECT 输出缓冲的系统映射；应用在
+  请求里填 0，转发前被覆盖。
+- ack 的 `PayloadVa` / `PayloadOffset` / `SourceVa` / `MediaVa` 由应用填写，指向它自己
+  的媒体缓冲或本批输出缓冲。这些缓冲在 ack 结算时已经可用，驱动不判断它们属于哪个
+  地址空间，也不做范围校验。
 
-因此 `YumeDiskSCSI` 不能对这些字段无条件调用 `ProbeForRead` / `ProbeForWrite`。
-`ProbeFor*` 只接受用户范围，会把 proxy 路径的内核地址判成
-`STATUS_INVALID_USER_BUFFER`，导致所有读 / 写 ack 被拒、网络盘无法枚举分区。SCSI
-侧只校验非零、长度上限和事件 / seq 范围；实际拷贝放在 `__try/__except` 中，失效
-地址按 `STATUS_INVALID_USER_BUFFER` 返回，不 bugcheck。
+驱动只查非零、长度上限和事件 / seq 范围；拷贝放在 `__try/__except` 里，失效地址按
+`STATUS_INVALID_USER_BUFFER` 返回，不 bugcheck。
 
-需要用户范围校验时，由知道缓冲来源的端点（KMDF proxy 或直连端点）在替换地址之前
-完成，不能放到 ack 结算里。指针属于哪种地址空间由传输路径决定，不能靠指针值判断。
+`YumeDiskSCSI` 与 `YumeDiskKMDF` 都不得对这些字段调用 `ProbeForRead` /
+`ProbeForWrite`，也不得按指针值判断地址空间。`2c7822f1` 曾加过一组 `ProbeFor*`，
+结果 proxy 路径的内核地址被判成 `STATUS_INVALID_USER_BUFFER`，所有读 / 写 ack 被拒、
+网络盘无法枚举分区，随后整组删除。
+
+审计不得再以“ack 指针没有校验”“地址空间不明”“proxy 应该覆盖这些字段”上报同一
+问题。要改这条契约，先改本节，并在提交说明里写清新的地址来源。
 
 ## 取消模型
 
@@ -191,22 +196,18 @@ DIRECT ACK 拷贝仍在读它的缓冲之后才完成；因此正常路径下它
 
 reset / abort 的等待边界比“摘队列”更宽：
 
-- reset/abort 的媒体队列取消只摘除 `Started == FALSE` 的请求，由取消路径在锁外完成；
-  已 `Started` 的请求不摘除，只标 `Aborted`。worker 在锁页后、`CopyLock` 拷贝闸门内
-  复查该标志：看到 `Aborted` 就跳过介质访问，按 `STATUS_CANCELLED` 完成。取消路径
-  标完后还会再取一次 `CopyLock`，保证已经进入闸门的那一笔先结束，返回后不会再有新的
-  介质拷贝。
-- 已经开始的 DIRECT write ACK 可能在 App 提交者线程上做锁外介质拷贝。reset/abort
-  必须等这些拷贝结束，等待范围由 reset 摘除临界区内取到的写事件水位（批量写看
-  `EventId`，直写看 `DirectSeq`，共用 `NextEventId`）和 target 实例号确定：单 target
-  reset 只等旧实例，总线 reset 覆盖全部 target；编号大于水位、reset 之后新接受的写
-  不会拖住本次等待。
-- `HwStartIo` 在 DISPATCH 不能阻塞，因此等待交给 PASSIVE 的 flush worker；整次 reset
-  的所有 target 检查、每次唤醒和剩余轮询共享一个 5 秒 deadline。超时或有拷贝无法完成
-  时按 reset 失败完成，不报成功。
-- 批量写槽的 payload 拷贝只写 App 的输出缓冲，不修改介质，reset/abort 不等待它。
+- reset/abort 的媒体队列取消只摘除 `Started == FALSE` 的请求，由取消路径在锁外按
+  `STATUS_CANCELLED` 完成；已 `Started` 的请求不摘除，由媒体 worker 跑完。worker 在
+  `TargetLock` 内复查 `Aborted` / `ResetPaused`，命中就跳过介质访问并按取消完成。
+- `YdStateBeginReset` 先置该 target 的 `ResetPaused`，之后新的批量写和直写都被拒绝。
+  `HwStartIo` 在 DISPATCH 不能阻塞，需要等锁外拷贝时把 reset SRB 保持 pending，交给
+  PASSIVE 的 flush worker。
+- flush worker 的 reset 屏障等该 target 的 `Data.Drains`、`Data.Copies` 和
+  `Media.Pending` 归零，然后清除 `ResetPaused`。等待没有 deadline；推进方是排水片段、
+  DIRECT ACK 拷贝和媒体 worker 自己的完成点。
+- 批量写槽的 payload 拷贝写的是 App 输出缓冲，也计入 `Data.Drains`，所以屏障会一起等。
   已摘除的写请求和 `InFlight != 0` 的写批由最后一个排水片段按 reset 写好的
-  `FinalStatus` 完成；5 秒等待仍然只覆盖会修改介质的 DIRECT ACK 拷贝。
+  `FinalStatus` 完成。
 
 abort/reset SRB 的入口判定比上述等待更早：除 `SRB_FUNCTION_RESET_BUS` 例外、始终按总线级处理外，其余 abort/reset 必须携带合法的 BTL8 target 地址；地址缺失或非法时按 `SRB_STATUS_INVALID_REQUEST` 完成，不取消任何 target 的排队写。“无地址”既不等于 target 0，也不等于总线 reset。
 
@@ -237,20 +238,20 @@ Closing
   -> DrainInFlightSlotAndPending
        -> 结清且 detach 成功:
             CloseMiniportHandle
-            ClosedLocked
+            Closed
        -> 结清失败（驱动 bug）:
             所有构建都永久阻塞（硬挂），state 停在 Closing
 ```
 
-进入 `ClosedLocked` 后，该 file object 的后续 IOCTL 直接失败，不允许用新的 heartbeat 或 slot 把 session 救活。
+进入 `Closed` 后，该 file object 的后续 IOCTL 直接失败，不允许用新的 heartbeat 或 slot 把 session 救活。
 
 ### READ 状态机
 
 ```text
 SystemReadSrb
   -> AllocateEventId
-  -> Queue.PendingReads
-  -> CompleteReadBatchToApp
+  -> Data.PendingReadList
+  -> fill posted READ_BATCH
   -> READ_BATCH_ACK (结算这笔读并投出下一批槽)
   -> CopyToSrbBuffer
   -> SrbCompleted
@@ -271,11 +272,11 @@ SystemReadSrb
 SystemWriteSrb
   -> AllocateEventId
   -> SplitIntoSeqFragments
-  -> Queue.PendingWrites
-  -> CompletePostedWriteSlotsToApp
+  -> Data.PendingWriteList
+  -> fill posted WRITE_BATCH slots
   -> WRITE_BATCH ack ranges
-  -> BitmapAcked
-  -> SrbCompleted when all seq acked
+  -> AckBitmap
+  -> SrbCompleted when all seq acked and DrainFragments / DirectCopiesPending are zero
 ```
 
 异常路径：
@@ -295,7 +296,7 @@ SystemWriteSrb
 
 删除盘的动作顺序固定：
 
-1. 标记目标盘 `Present = FALSE`
+1. 标记目标盘 `Lifecycle = Removing`（`Configured = FALSE`）
 2. 从 per-target pending 表中摘除相关 READ/WRITE 请求并写好最终状态
 3. 取消或完成 `InFlight == 0` 的 posted slot；`InFlight != 0` 的写批交给排水片段收摊
 4. 完成不再被排水片段或 DIRECT ACK 拷贝引用的 pending SRB，其余只转移所有权
@@ -304,7 +305,7 @@ SystemWriteSrb
 session close 必须覆盖全部 target。KMDF 持有的 miniport handle 有两条出口：
 
 - 全部 target 的 in-flight slot 与 pending slot 结清，detach 成功：关闭 miniport handle，并解除文件对象引用。
-- 结清失败：debug 构建填快照并 bugcheck；release 构建阻塞在关闭路径，表现为硬挂。不存在“放弃句柄、保留请求和缓冲”的 abandon 路径。
+- 结清失败：所有构建都阻塞在关闭路径，表现为硬挂。不存在“放弃句柄、保留请求和缓冲”的 abandon 路径。
 
 ## 错误处理
 
@@ -313,7 +314,7 @@ session close 必须覆盖全部 target。KMDF 持有的 miniport handle 有两�
 - 删除全部盘
 - 取消全部 pending slot
 - 失败完成全部 pending SRB
-- 丢弃 miniport handle 与文件对象引用，不关闭句柄、不解引用文件对象，保证当前线程返回
+- 关闭 miniport handle 并解除文件对象引用
 - 锁定 session
 
 ### 启动检查失败

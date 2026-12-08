@@ -1,7 +1,7 @@
 # 驱动生命周期保证与设计取舍（YumeDiskKMDF / YumeDiskSCSI）
 
 本文只描述两个驱动自身承诺什么、每个等待由谁保证前进、以及为什么这样设计。
-AppKernel 及以上需要什么不在本文范围内。
+AppKernel 及以上需要什么不在本文范围内。结构与等待的通用模型见 [model.md](./model.md)。
 
 判据来自[开发原则 · 极简核心](../../development/development-principles.md)：
 
@@ -23,12 +23,12 @@ AppKernel 及以上需要什么不在本文范围内。
 | --- | --- | --- | --- | --- |
 | 打开会话（`ControlEvtFileCreate`） | KMDF 同步 | miniport 打开 + 端点挂接成功 | 已有会话打开（`SHARING_VIOLATION`） | KMDF 自己；失败路径不持锁收尾 |
 | 心跳 | KMDF 同步 | 状态检查通过并回包 | 会话未就绪 | KMDF 自己，不碰 SCSI |
-| QueryKmdfInfo / QueryScsiInfo | KMDF 同步 | 读缓存字段 | — | KMDF 自己 |
-| CreateDisk | SCSI 作业槽 worker | 映射 + 实例切换完成 | 队列满 / worker 已停 | SCSI worker |
-| RemoveDisk | SCSI 作业槽 worker | target 去活 + 在途 I/O 结算完成 | 同上 | SCSI worker |
-| RemoveAllDisks | SCSI 作业槽 worker | 全部 target 去活 + 批量结算完成 | 同上 | SCSI worker |
+| QueryKmdfInfo / QueryScsiInfo | KMDF 同步（QueryScsiInfo 转发 SCSI） | 读 KMDF 缓存 / 取 SCSI 应答 | — | KMDF 自己 |
+| CreateDisk | SCSI 控制器线程（作业队列） | 映射 + 实例切换完成 | 队列满 / 控制器已停 | SCSI 控制器线程 |
+| RemoveDisk | SCSI 控制器线程（作业队列） | target 去活 + 在途 I/O 结算完成 | 同上 | SCSI 控制器线程 |
+| RemoveAllDisks | SCSI 控制器线程（作业队列） | 全部 target 去活 + 批量结算完成 | 同上 | SCSI 控制器线程 |
 | 系统移除（PnP SRB） | 槽空闲时就地；槽忙时 BUSY | 在途 I/O 结算 + `TargetRemoved` 交付 | 槽忙 → `SRB_STATUS_BUSY` | 端口驱动重试（见 §4.4） |
-| 系统移除（`HwUnitControl`） | SCSI 作业槽 worker | 同上 | 队列满 / worker 已停 | SCSI worker；调用方 PASSIVE 有界等待 |
+| 系统移除（`HwUnitControl`） | SCSI 控制器线程（作业队列） | 同上 | 队列满 / 控制器已停 | SCSI 控制器线程；调用方 PASSIVE 有界等待 |
 | NotifyDataChanged | KMDF 同步 | 转发 miniport 成功 | target 不可见 | KMDF + SCSI 同步路径 |
 | ReadBatch / WriteBatch | KMDF slot → SCSI 队列 → 宿主媒体 | 宿主完成拷贝并回 ack | target 不在 Ready | **宿主媒体**（跨不可控边界，见 §4.6） |
 | EventSlot | SCSI → 宿主 | 宿主交付事件或取消 | target 不在 Ready | 宿主；关闭时由 RemoveAll 取消 |
@@ -41,51 +41,56 @@ AppKernel 及以上需要什么不在本文范围内。
 
 | 等待 | 位置 | 等谁 | 谁保证前进 | 不成立时 |
 | --- | --- | --- | --- | --- |
-| 作业槽提交 | `DiskSubmitJob` | 无（纯入队） | 不适用 | — |
-| 作业执行 | `DiskJobThread` | 自己 | worker 串行取队列 | — |
-| `HwUnitControl` 等作业 | `DiskUnitControl` | 自己的 worker | 作业有界 | 硬挂（PASSIVE，可查） |
+| 作业槽提交 | `YdControllerSubmitJob` | 无（准入 `JobActive`，不等待） | 不适用 | — |
+| 作业执行 | `YdControllerThreadRoutine` | 自己 | 控制器线程串行取队列 | — |
+| `HwUnitControl` 等作业 | `YdAdapterUnitControl`（`YdAdapterSystemRemove`） | 自己的控制器线程 | 作业有界 | 硬挂（PASSIVE，可查） |
 | 建盘映射 | `MmMapViewInSystemSpace` | 内核 | 映射必然返回 | 硬挂 |
-| 拆盘等在途 I/O 完成 | `DiskCompleteTargetPending` | SCSI 队列 | 只做完成，不等待 | — |
-| 关闭 owner 选举 | `ControlSessionClose` CAS | 无 | — | 后到者等 `CloseDoneEvent`（所有构建无界） |
-| 关闭 in-flight / slot 排空 | `ControlSessionDrain*` | SCSI 结算 | RemoveAll 已完成结算 | 无界（no-return） |
-| 打开失败收尾 | `ControlSessionAbandonOpen` | miniport detach | SCSI 同步完成 | 硬挂（已删除持锁） |
+| 拆盘等在途 I/O 完成 | `YdBeginTargetRemove`（`YdDataClose` / `YdEventClose` / `YdMediaStop`） | SCSI 模块 | 只做完成，不等待 | — |
+| 关闭 owner 选举 | `ControlSessionClose`（`SessionLock` 内选举） | 无 | — | 后到者等 `CloseDoneEvent`（所有构建无界） |
+| 关闭 in-flight / slot 排空 | `ControlRuntimeWaitZero`（`InFlightRequests` / `PendingSlots` / `ActiveSlots`） | SCSI 结算 | RemoveAll 已完成结算 | 无界（no-return） |
+| 打开失败收尾 | `ControlSessionOpen` 失败路径 | miniport close / detach | SCSI 同步完成 | 同步完成，不持锁 |
 | 心跳线程 join | `AkSessionStopHeartbeat`（AppKernel） | 心跳线程 | KMDF 心跳处理同步返回 | 有界 |
 | 读写 SRB | SCSI 队列 | 宿主媒体 | 宿主/远端 | 跨边界，允许无限（§4.6） |
-| flush 排空 | `DiskWaitFlushDrained` | 宿主 ack | 写结算路径发 `FlushProgressEvent` | 30 秒到期按失败完成（§4.10） |
-| DIRECT ACK 拷贝排空 | `DiskWaitDirectAckCopiesIdle` | 驱动自己的拷贝 | 拷贝结束时发 `DirectCopyResetEvent` | 硬挂（可控域，没有 deadline） |
-| 媒体 worker 停止 | `DiskShutdownMediaWorker` | 媒体 worker | 缺页完成 | 硬挂（跨远端介质，§5） |
+| flush 排空 | `YdWaitWithBudget`（`YdExecuteFlush`） | 宿主 ack | 写结算路径发 `FlushProgress` | 30 秒到期按失败完成（§4.10） |
+| DIRECT ACK 拷贝排空 | `YdWaitWithBudget`（`CopiesBarrier`） | 驱动自己的拷贝 | 拷贝结束时发 `FlushProgress` | 硬挂（可控域，没有 deadline） |
+| 媒体 worker 停止 | `YdMediaStop` | 媒体 worker | 缺页完成 | 不做兜底：依赖系统页调度（§5） |
 
 ## 4. 设计取舍
 
-### 4.1 删掉 per-target 栅栏，换成作业槽
+### 4.1 删掉 per-target 栅栏，换成控制器作业队列
 
 **原来**：每个 target 一个 `LifecycleBusy`，CAS 抢、显式放。抢不到返回 `STATUS_DEVICE_BUSY`，把重试甩给上层；建盘把 `MmMapViewInSystemSpace` 圈在栅栏里，栅栏持有时间等于映射时间；系统移除拿不到栅栏就静默丢弃。
 
-**现在**：每个 target 一个状态（`Empty / Creating / Ready / Removing`），生命周期操作是排进作业槽的**作业**，由单个 worker 串行执行。提交方等的是**自己作业的完成**，不是别人释放的锁。
+**现在**：每个 target 一个状态（`Empty / Creating / Ready / Removing`），生命周期操作是排进控制器作业队列的**作业**，由每 adapter 一条控制器线程串行执行。提交方等的是**自己作业的完成**，不是别人释放的锁。
 
-**取舍**：多了一个 worker 线程和一个队列，换来"等待方与被等待方不再互相依赖"。栅栏的语义是"持有者自己保证尽快释放"，而持有者由调用方决定，没人能约束；作业槽把这个责任收回到驱动内部。
+**取舍**：多了一条控制器线程和一个作业队列，换来"等待方与被等待方不再互相依赖"。栅栏的语义是"持有者自己保证尽快释放"，而持有者由调用方决定，没人能约束；作业队列把这个责任收回到驱动内部。
 
-### 4.2 单 worker 串行，不按 target 分片
+### 4.2 单控制器线程串行，不按 target 分片
 
 **取舍**：一个慢 create 会挡住别的 target 的 remove。接受这个代价，因为生命周期操作不是热路径，而串行让"谁在执行"和"谁在等"彻底分开，没有跨 target 的锁序问题。真出现"一个盘映射慢拖住另一个盘弹出"再按 target 分片。
 
-### 4.3 排队，不返回 BUSY
+### 4.3 生命周期命令排队，BUSY 只留给 PnP
 
-槽忙时新作业排在后面，提交方等自己的完成事件。等待时间 = 前面作业时间之和，每个作业有界，所以总等待有界。
+生命周期作业按 target 保序排队，提交方等自己的完成事件；队列不设长度上限，内存不足时返回
+`INSUFFICIENT_RESOURCES`（确定的拒绝，不是"稍后再试"）。前置不满足时作业留队等下一次调度，
+不失败；Create 打到 `Ready`、Remove 打到 `Empty` 这类不会自行满足的前置直接确定失败。
 
-**取舍**：`DEVICE_BUSY` 从生命周期命令的协议面消失，调用方不需要重试、退避、判断"再试会不会好"。代价是队列深度需要一个上限（当前 64），满了返回 `INSUFFICIENT_RESOURCES`——这是确定的拒绝，不是"稍后再试"。
+唯一的例外是 PnP 移除：它的 SRB 所有权在端口驱动手里，目标队列非空时返回
+`STATUS_DEVICE_BUSY` 让端口重试。
 
-### 4.4 PnP 移除用 BUSY，不保住 SRB
+### 4.4 PnP 移除：队列空时排队并持有 SRB，队列忙时 BUSY
 
 **依据**（官方文档原文）：Storport Queue Management —— *"If a miniport driver completes a request with a busy status (SRB_STATUS_BUSY or SCSISTAT_BUSY), the port driver will retry the request an indefinite number of times, until the request fails or is completed."*
 
-**取舍**：槽忙时返回 `SRB_STATUS_BUSY`，重试循环在端口驱动里，属于"上游承受下游失败"。另一条路（`HwStartIo` 返回 TRUE 保住 SRB、稍后再完成）没有文档依据：`HwStartIo` 原文只说明返回值含义，官方示例对 PnP remove 全部同步完成。按"不拿未定义语义去赌"，选 BUSY。
+**取舍**：目标队列非空时返回 `SRB_STATUS_BUSY`，重试循环在端口驱动里。队列空时把 SRB 交给
+控制器作业持有，等模块报完 `Terminated` 再完成：拆除必须在 PASSIVE 控制器线程上做（停 worker、
+解映射视图、收聚合位），不能在 `HwStartIo` 里同步完成。这是全驱动唯一"持有 SRB 到稍后完成"的路径。
 
 `HwUnitControl` 的移除分支是同步回调、无法让端口驱动重试，只能提交作业并在 PASSIVE 有界等待。
 
 ### 4.5 删掉控制命令的超时，保留 SRB Timeout
 
-KMDF 发给 SCSI 的控制命令**没有超时**：`ControlSendMiniportBuffer` / `ControlDetachMiniportEndpoint` 等待时一律传 `NULL`，同步命令就是等到完成为止。给它配"万一不回话"的上限等于把内部的猜测固化成行为。
+KMDF 发给 SCSI 的控制命令**没有超时**：`ControlMiniportSend` / `ControlMiniportDetach` 等待时一律传 `NULL`，同步命令就是等到完成为止。给它配"万一不回话"的上限等于把内部的猜测固化成行为。
 
 `SRB_IO_CONTROL.Timeout` 仍然填 3600 秒：生命周期 SRB 会挂起，这个字段真的生效，它是**端口驱动的兜底**，不是驱动的活性判断。公开文档没有定义取 0 的含义（只说明"请求可以执行的秒数"），不拿未定义语义去赌。
 
@@ -105,7 +110,7 @@ debug 阶段预算（cleanup/in-flight/slot/runtime stop/detach 各自的检测�
 
 ### 4.8 打开失败路径不持锁
 
-失败时这个 file context 从未进入 Active：SessionId 为 0、端点没挂、watchdog 没启动、独占打开还没有第二个持有者。此刻没有其他线程能访问它，加锁保护的是一个没有读者的临界区——而持锁等 miniport 应答会让之后所有需要这把锁的路径一起停住。
+失败时这个 file context 从未进入 Active：SessionId 已经生成但没有对外可见，端点没挂、watchdog 没启动、独占打开还没有第二个持有者。此刻没有其他线程能访问它，加锁保护的是一个没有读者的临界区——而持锁等 miniport 应答会让之后所有需要这把锁的路径一起停住。
 
 ### 4.9 弹出接管确认的 3 秒是必要行为，不是兜底
 
@@ -113,7 +118,7 @@ debug 阶段预算（cleanup/in-flight/slot/runtime stop/detach 各自的检测�
 
 判据是**等待方能不能强制让这个等待前进**：SCSI 没有任何办法让宿主开口——应用可能已经退出、事件线程已经停了、进程卡住了。它无法强制，就必须给自己一个确定结果，否则这次弹出没有终点。
 
-所以 `DiskWaitStopAck` 的 3 秒属于"保证系统侧有确定结果"，不是兜底，**不再作为欠账追究**。
+所以 `YdExecuteEject` 里等 `AdoptStagingAck` 的 3 秒属于"保证系统侧有确定结果"，不是兜底，**不再作为欠账追究**。
 
 同样的判断也适用于 flush 的 30 秒和弹出排空的 5 秒：它们等的是**宿主 ack**，驱动无法强制宿主完成拷贝。
 
@@ -134,12 +139,21 @@ debug 阶段预算（cleanup/in-flight/slot/runtime stop/detach 各自的检测�
 | 项 | 现状 | 为什么还没改 |
 | --- | --- | --- |
 | flush 的 30 秒 | 早于系统的 240 秒判失败 | 见 §4.10，应由 `Srb->TimeOutValue` 推导 |
-| SCSI 媒体 worker 停止 / rundown | 无界等待 | 跨远端介质边界 |
 | `SRB_IO_CONTROL.Timeout = 3600` | 端口驱动兜底 | 见 §4.5 |
 
-## 6. 验证现状（2026-12-06）
+媒体 worker 等在系统页调度上（`MmProbeAndLockPages`）**不是欠账**：驱动依赖的就是系统的
+页调度能力，页卡住属于网络/磁盘/系统故障，我们不在驱动里为它加超时或兜底。这与极简核心
+的判据一致——数据库不会因为文件系统可能超时就去补各种重试和承诺。
 
-- KMDF / SCSI Debug + Release：0 警告 0 错误（`/W4 /WX`）。
-- 200 轮建删、200 轮固定 target 复用、4 线程并发建删 200 次、建盘竞争 50 轮、并发删除 50 轮、会话关闭重开 50 轮、关闭与建删竞争 20 轮：全部 0 错误。
-- 外部裸设备：只读打开、读写打开、`IOCTL_STORAGE_EJECT_MEDIA` 均成功，弹出后盘从 `Get-Disk` 消失。
-- 系统日志无 `disk` / `storport` 事件，无 bugcheck。
+## 6. 验证现状
+
+最近一次完整验收是 2026-12-07（重写收口后）：
+
+- SCSI / KMDF Release 0 警告 0 错误；装机 `0.1.2.248 / 0.1.2.240`。
+- `normal-200`、`target-reuse-200`、`session-close-200` 各 200 轮，4 线程并发 200 次，
+  建盘/删盘/关闭竞争套件全部 `errors=0`；关闭带盘会话 1.7 秒完成。
+- 安全弹出（槽路径、页交付、网络盘）均完成 `StopPending → 应用 ack → 移除`；
+  `FlushFileBuffers` 36 ms。
+- 系统日志无 `disk` / `storport` 错误事件，无 bugcheck。
+
+明细见 [2026-12-07 归档](../../progress/2026-12-07.md)。

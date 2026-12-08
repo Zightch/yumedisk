@@ -20,34 +20,34 @@
 - 带盘正常退出、带盘强杀、无盘强杀都不残留盘、不残留进程、不蓝屏；
 - 看门狗路径：`NtSuspendProcess` 冻结宿主超过 10 s 后目标盘从系统移除、会话不可用，恢复后宿主报 `broken`。
 
-卡住时用阶段文件定位：`BackendRust` 在 `AkRemoveDisk` 前后、`AkDiskStopWorkers` 每个 join 前后写阶段文件；驱动在关闭和 `RemoveDisk` / `CancelSlot` 转发前后写 `C:\yumedisk-stage-<N>.log`。蓝屏转储用 `cdb` 看 `BUGCHECK_CODE`、`FAILURE_BUCKET_ID` 和 `STACK_TEXT`。2026-11-20 的事故过程与验收数据归档在 [Windows 驱动问题排查笔记](../../tmp/archive/2026-12-03-windows-driver-troubleshooting/Windows驱动问题排查笔记.md#314-会话关闭卡死0x139-列表损坏与访问违例2026-11-20)。
+卡住时用阶段文件定位：`BackendRust` 在 `AkRemoveDisk` 前后、`AkDiskStopWorkers` 每个 join 前后写阶段文件；驱动在 `YD_TRACE` 构建下把关闭、`RemoveDisk` / `CancelSlot` 等诊断点追加到 `C:\yumetrace.log`（默认编译关闭）。蓝屏转储用 `cdb` 看 `BUGCHECK_CODE`、`FAILURE_BUCKET_ID` 和 `STACK_TEXT`。2026-11-20 的事故过程与验收数据归档在 [Windows 驱动问题排查笔记](../../tmp/archive/2026-12-03-windows-driver-troubleshooting/Windows驱动问题排查笔记.md#314-会话关闭卡死0x139-列表损坏与访问违例2026-11-20)。
 
 ## 关闭路径 fail-fast 验证
 
 关闭路径的承诺、`I1`-`I9` 和失败语义以
 [关闭承诺、安全不变式与审计基线](../../protocols/driver-app/close-invariants.md) 为准。
 2026-12-03 起 abandon 已删除；2026-12-06 起 debug 预算、关闭故障快照和故障注入也一并
-删除。现在**所有构建的关闭语义一致**：等到 owner 结清，失败表现为硬挂。唯一的
-debug-only 检查是 SCSI sweep 的残留断言（`0xE2, 'YDCS'`）。
+删除。现在**所有构建的关闭语义一致**：等到 owner 结清，失败表现为硬挂。驱动不提供
+debug-only 断言；关闭是否收干净以各模块的聚合位与计数为准。
 
 - **正常矩阵**：cache 开/关、压缩开/关各跑挂载→64 MiB 写读校验→`rm`→退出。
 - **Driver Verifier**：Special Pool、Pool Tracking、Force IRQL Checking、Deadlock
   Detection，加 WDF Verifier；正常路径至少 200 轮挂载/卸载，每项注入至少 20 轮。
-- **SCSI sweep 残留**：`0xE2, 'YDCS', target, residualMask`，mask 定义见契约文档。
-  这是唯一的 debug-only 断言；没有故障注入开关，构造残留需要临时改动或调试器。
+- **SCSI sweep 残留**：当前没有残留断言（历史设计里有 `0xE2, 'YDCS'`，未实现）。
+  构造残留需要临时改动或调试器；以聚合位与计数判断是否收干净。
 - **release 硬挂确认**：只在可丢弃/有快照的 VM 上做一次，确认控制设备打不开、App
   退不掉、重启卡住、需要断电；不允许把它作为常规回归项。
 - bugcheck/重启后如果控制接口打不开（`0xC0000225`，但设备实例仍在），先重新用
   `devtidy install --package-root ...` 安装驱动包，再判断；测试机的服务/控制集状态
   不要当成驱动回归。
-- dump 解码：先看 `BUGCHECK_CODE`/`FAILURE_BUCKET_ID`；`0xE2` 且第二参数为 `'YDCS'`
-  时，第三参数是 target，第四参数是残留 mask。
+- dump 解码：先看 `BUGCHECK_CODE`/`FAILURE_BUCKET_ID`；当前没有 `0xE2, 'YDCS'` 断言，
+  不要按它去找参数。
 
 ## 现场判读
 
 先按四层定位：`App` 是否打开 `YumeDiskKMDF` 并持续预投 slot；`KMDF` 是否持有 miniport handle 并把 slot transport 到 `YumeDiskSCSI`；`SCSI` 是否把系统 SRB 挂到 per-target 队列并完成首个 probe read；系统存储栈是否把盘枚举成 `Get-Disk` 可见。
 
-- 主要观测点：`ct` / `rm` / `debug_snapshot` / `debug_scsi`，KMDF 的 `ControlSession*` / `ControlProxySubmitSlot*` 日志，SCSI 的 `DiskQueueReadSrb` / `DiskDrainReadSlots` / `DiskQueueReadAck` 日志，以及事件查看器的 `disk 153`、`storport 129`。
+- 主要观测点：`ct` / `rm` / `debug_snapshot` / `debug_scsi`，KMDF 的 `K:*` / `S:*` 诊断点（`CtlTrace`），SCSI 的 `CTL:*` / `RB:sub` / `RB:fill` / `WR:q` / `WR:fill` / `WR:copy` / `MD:serve` 诊断点（`YD_TRACE` 构建下的 `C:\yumetrace.log`），以及事件查看器的 `disk 153`、`storport 129`。
 - `backend_read_slot_completions = 0` 且 `posting_read_slots` 长时间非 0：首个 probe read 没有回到系统，先查 KMDF 是否在 WDF 请求线程里同步等待下层 storage stack，不要先改 SCSI 队列。
 - `pending_reads` / `posted_read_slots` 卡住并伴随 `1117`：先看最近是否发生 reset、remove、session cleanup 或 `Ctrl+C`；这条链路上的 `1117` 通常是取消语义，不是介质错误。
 - 压力测试前先确认驱动不是调试日志版；热路径 `DbgPrint` 会让吞吐从数百 MB/s 掉到几十 MB/s。
@@ -74,7 +74,8 @@ debug-only 检查是 SCSI sweep 的残留断言（`0xE2, 'YDCS'`）。
 - 再跑一次 `Layer2SlotProbe` 作为直连端点对照。
 
 历史上给 ack 指针加 `ProbeForRead` / `ProbeForWrite` 时，直连端点通过而产品路径全部以
-`STATUS_INVALID_USER_BUFFER` 失败；此后这类改动只通过一个端点不算验证完成。指针地址空间的契约见
+`STATUS_INVALID_USER_BUFFER` 失败；此后这类改动只通过一个端点不算验证完成。ack 指针在
+结算时已经可用，不需要校验，也不要把“补地址校验”当成改动方向。契约见
 [ACK 中的宿主指针](../../protocols/driver-app/io-lifecycle.md#ack-中的宿主指针)。
 
 ## 驱动加载被 Code 39 拦截
@@ -106,5 +107,5 @@ Windows Driver Policy 进入强制模式后会把旧交叉签名驱动视为未�
 
 每项分 debug + Driver Verifier（Special Pool、Pool Tracking、Force IRQL、Deadlock
 Detection）和 release；release 硬挂只在可丢弃 VM 上做一次。跑测试前 `diag start`，
-结束后 `diag stop`；失败收集 YDDR session、`test status`、`C:\yumedisk-stage-*.log`
+结束后 `diag stop`；失败收集 YDDR session、`test status`、`C:\yumetrace.log`（`YD_TRACE` 构建）
 和 bugcheck/dump。`test stop` 超时只报告并保留线程，不强制退出。

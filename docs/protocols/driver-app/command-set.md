@@ -53,7 +53,7 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 | `33` | `WriteBatch` | App → KMDF → SCSI | 上一批写 ack + 本批写槽 |
 | `34` | `AdoptStagingAck` | App → KMDF → SCSI | staging 接管结果 |
 
-`Command = 0` 是 `YumeDiskCommandInvalid`，不是有效命令。`8`–`22`、`24`、`26`、`29` 未分配；其中 `20`（PostReadSlot）、`21`（PostWriteSlot）、`22`（ReadAck）、`24`（SubmitSlot）是已删除的旧单槽命令，不得重用。KMDF → SCSI 的槽命令（`ReadBatch` / `WriteBatch` / `SubmitEventSlot` / `CancelSlot` / `AdoptStagingAck`）在 `AttachControl` 成功后走控制端点 `SubmitRoutine`；`PostEventSlot`（27）只到 KMDF，由 KMDF 应答并翻成内部的 `SubmitEventSlot`（28）。短控制命令与 `AttachControl` / `DetachControl` 走 miniport IOCTL。
+`Command = 0` 是 `YumeDiskCommandInvalid`，不是有效命令。`8`–`22`、`24`、`26`、`29` 未分配；其中 `20`（PostReadSlot）、`21`（PostWriteSlot）、`22`（ReadAck）、`24`（SubmitSlot）是已删除的旧单槽命令，不得重用。KMDF → SCSI 的槽命令（`ReadBatch` / `WriteBatch` / `SubmitEventSlot`）在 `AttachControl` 成功后走控制端点 `SubmitRoutine`；`PostEventSlot`（27）只到 KMDF，由 KMDF 应答并翻成内部的 `SubmitEventSlot`（28）。`CancelSlot` / `AdoptStagingAck` 与短控制命令一样走 miniport IOCTL。
 
 ### 短控制命令
 
@@ -64,6 +64,8 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 - `REMOVE_ALL_DISKS`
 - `HEARTBEAT`
 - `NOTIFY_DATA_CHANGED`
+- `CANCEL_SLOT`
+- `ADOPT_STAGING_ACK`
 
 ### 数据面命令
 
@@ -140,7 +142,7 @@ typedef struct _YUMEDISK_READ_SLOT_EVENT {
 规则：
 
 - `EventId` 在 session 内单调递增，不复用
-- steady-state 下，`READ_BATCH_ACK.EventId` 应命中该 target 的 `Queue.PendingReads`
+- steady-state 下，`READ_BATCH_ACK.EventId` 应命中该 target 的 `Data.PendingReadList`
 - 如果系统侧该 read 已经在 `SCSI` 内被取消、reset、remove 或 session close 清掉，`READ_BATCH_ACK` 允许晚到
 - late `READ_BATCH_ACK` 由 `SCSI` 判断为 stale、cancelled 或 not found，而不是要求 `App` 参与整条取消回传
 - `READ_BATCH_RESULT.AckFailureCount` 非零表示这批里有 ack 被拒绝，`AckFailureStatus` 给出第一个失败状态
@@ -180,10 +182,10 @@ typedef struct _YUMEDISK_READ_BATCH_RESULT {
 
 - 请求 body 为 `[YUMEDISK_READ_BATCH][AckCount × YUMEDISK_READ_BATCH_ACK]`
 - 输出缓冲为 `[YUMEDISK_READ_BATCH_RESULT][SlotCount × YUMEDISK_READ_SLOT_EVENT][载荷区]`
-- `AckCount == 0 && SlotCount == 0` 表示冲刷：立即完成该 target 所有未填满的批
+- `AckCount == 0 && SlotCount == 0` 表示冲刷；当前实现把任何 `SlotCount == 0` 都按冲刷处理，携带的 ack 仍先结算
 - 一批对应一个 `TxId`，`CANCEL_SLOT` 按它取消整批
 - `EventCount` 最高位 `YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE` 表示该批因没有等待读而结束，不是填满；使用计数前先掩掉这一位
-- `GroupId` 是投递者分组（读 worker 下标），驱动按组轮转填批
+- `GroupId` 是投递者分组（读 worker 下标）；驱动按组轮转填批：每轮每组一格，没有更大的组就回绕到最小的组
 
 ## WRITE_BATCH
 
@@ -231,7 +233,7 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
 - `EventId` 标识原始系统 WRITE，`Seq` 标识该 WRITE 内的 fragment 序号，`TotalSeq` 是总 fragment 数
 - `EventId + Seq` 是 write fragment 的唯一定位键
 - `YUMEDISK_WRITE_ACK_RANGE.Flags` 的 `DIRECT` 位表示 App 没有把 fragment 拷进介质，微端口在结算这笔 ack 时从 `SourceVa` 拷到 `MediaVa`
-- `DIRECT` 当前以 dense 内存盘为主：`MediaVa` 指向 `DenseMemoryMedia` 自己的缓冲区，AppKernel 通过 `target_ptr` 取到该地址。可写文件盘的写由它自己的 section + media worker 在 SRB 上直接完成，不经过这条 ack；只有退回批量路径（worker 未就绪、请求超过直通上限、reset 暂停）的写才可能用 `DIRECT`，此时 `MediaVa` 指向同一个文件映射
+- `DIRECT` 当前以 dense 内存盘为主：`MediaVa` 指向 `DenseMemoryMedia` 自己的缓冲区，AppKernel 通过 `target_ptr` 取到该地址。可写文件盘的写由它自己的 section + media worker 在 SRB 上直接完成，不经过这条 ack；只有退回批量路径（worker 未就绪、请求超过直通上限）的写才可能用 `DIRECT`，此时 `MediaVa` 指向同一个文件映射
 - `DIRECT` 拷贝只在锁内确认该 range 首次结算成功之后执行；重复 ACK 或过期 ACK 在锁内被拒绝，不会修改介质
 
 ## 写 ACK range
@@ -258,7 +260,7 @@ typedef struct _YUMEDISK_WRITE_ACK_RANGE {
 - 微端口把本请求内被拒绝的 ack 数量与第一条失败状态写入 `YUMEDISK_WRITE_BATCH_RESULT.AckFailureCount` / `AckFailureStatus`；单项失败不让整条控制命令失败
 - 如果对应系统 write 已经在 `SCSI` 侧被取消、remove 或 cleanup 清掉，late ack 由 `SCSI` 判定 stale、cancelled、not found
 - ACK 必须校验 `EventId`、`SeqCount`、整数溢出、`TotalSeq`、`NextIssueSeq` 和重复 ACK
-- 只有 `AckedCount == TotalSeq` 时才能完成原始 WRITE SRB
+- 只有 `AckedCount == TotalSeq` 且没有锁外排水片段 / DIRECT 拷贝时才能完成原始 WRITE SRB
 
 ## AdoptStagingAck
 
