@@ -305,6 +305,9 @@ adapter/            SRB 入口、能力、总线变更
 | 版本 | 谁是权威 | 能不能动 |
 | --- | --- | --- |
 | 组件版本 `YUMEDISK_COMPONENT_VERSION_BE` | `windows/shared/yumedisk_proto.h` | 不能动：AppKernel 在打开会话时比对 |
-| INF `DriverVer` | 由构建从组件版本生成 | 重装期间传 `-p:YumeDriverInfRevision=<n>` 只替换第四段 |
+| INF `DriverVer` | 由构建从组件版本生成 | 固定跟随组件版本，重装不再改第四段 |
 
-新实现并入主线、问题清零后去掉该参数，`DriverVer` 自动回到 `0.1.2.1`。
+2026-12-08 起版本固定为 `0.1.2.1`，继续按这个号演进；构建不再传
+`-p:YumeDriverInfRevision`。同版本重装时 PnP 不会替换驱动包，流程固定为：先
+`pnputil /delete-driver <oemNN> /uninstall` 清掉旧包，再
+`pnputil /add-driver ... /install`。
