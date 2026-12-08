@@ -1,20 +1,34 @@
+/*++
+    core/memory.c - tagged non-paged allocation helpers.
+--*/
+
+#include "defs.h"
 #include "memory.h"
 
 PVOID
-ControlAlloc(
-    _In_ SIZE_T Size
-)
+ControlAllocate(
+    _In_ SIZE_T Bytes,
+    _In_ ULONG Tag)
 {
-    return ExAllocatePool2(POOL_FLAG_NON_PAGED, Size, MEM_TAG);
+    PVOID memory;
+
+    if (Bytes == 0) {
+        return NULL;
+    }
+
+    memory = ExAllocatePoolWithTag(NonPagedPoolNx, Bytes, Tag);
+    if (memory != NULL) {
+        RtlZeroMemory(memory, Bytes);
+    }
+
+    return memory;
 }
 
 VOID
 ControlFree(
-    _In_opt_ PVOID Pointer
-)
+    _In_ PVOID Memory)
 {
-    if (Pointer != NULL) {
-        ExFreePoolWithTag(Pointer, MEM_TAG);
+    if (Memory != NULL) {
+        ExFreePool(Memory);
     }
 }
-

@@ -1,94 +1,57 @@
 #pragma once
 
-#include "..\core\defs.h"
+#include "../core/defs.h"
 
-typedef struct _CTRL_ASYNC_SLOT_REQUEST {
-    LIST_ENTRY PoolLink;
-    PCTRL_TRANSPORT_RUNTIME Runtime;
-    PCTRL_FILE_CONTEXT SessionContext;
-    WDFREQUEST Request;
-    UINT32 Command;
-    UINT64 SlotId;
-    UINT32 TargetId;
-    UINT32 SlotType;
-    PUCHAR DirectBuffer;
-    size_t DirectBufferSize;
-    PUCHAR MessageBuffer;
-    ULONG MessageBufferSize;
-    /* Handshake with the completion callback of the control endpoint:
-       0 = the submit path owns the object and is still inside submit(); the
-           callback may record its result but must not complete or pool it;
-       1 = the submit path returned STATUS_PENDING and transferred ownership to
-           the callback;
-       2 = the callback ran first, left its result in CompletionStatus, and
-           left the completion to the submit path;
-       3 = the single completion owner chosen by InterlockedCompareExchange.
-       A slot is returned to the pool only after submit() has returned: either
-       by the submit path itself, or by the callback after it observed state 1.
-       The 0 → 2 and 0 → 1 CASes therefore elect exactly one last owner. */
-    volatile LONG CompletionState;
-    /* Token the miniport is holding for this submission, 0 while there is none.
-       The callback claims it, so a repeat or a late call finds nothing to claim. */
-    volatile LONG64 ActiveToken;
-    NTSTATUS CompletionStatus;
-} CTRL_ASYNC_SLOT_REQUEST, *PCTRL_ASYNC_SLOT_REQUEST;
+/*
+ * Runtime admission and the slot pool.
+ *
+ * Admission is "read state, increment the counter, read state again": the
+ * close path flips the state first, so any submission that slipped in before
+ * the flip releases its reference and fails. Counters never gate anything by
+ * themselves; every decrement re-evaluates the aggregate, and the decrement
+ * that leaves all three at zero sets DrainedEvent for the close path to wait
+ * on.
+ */
+NTSTATUS
+ControlRuntimeInitialize(
+    _In_ PCTRL_RUNTIME Runtime);
 
-typedef struct _CTRL_SYNC_COMMAND_BUFFER {
-    LIST_ENTRY PoolLink;
-    PCTRL_TRANSPORT_RUNTIME Runtime;
-    HANDLE EventHandle;
-    PUCHAR IoctlBuffer;
-    ULONG IoctlBufferSize;
-    /* Owns the IO_STATUS_BLOCK handed to the possibly-pending IRP. The I/O
-       manager writes it when the IRP completes, so it lives in this pooled
-       object rather than on the caller's stack. */
-    IO_STATUS_BLOCK IoStatus;
-} CTRL_SYNC_COMMAND_BUFFER, *PCTRL_SYNC_COMMAND_BUFFER;
+VOID
+ControlRuntimeTeardown(
+    _In_ PCTRL_RUNTIME Runtime);
 
 NTSTATUS
-ControlTransportRuntimeStart(
-    _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ WDFFILEOBJECT FileObject
-);
+ControlRuntimeAdmitSlot(
+    _In_ PCTRL_SESSION Session);
 
 VOID
-ControlTransportRuntimeBeginClose(
-    _Inout_ PCTRL_FILE_CONTEXT Context
-);
-
-/* 停止 runtime：活动请求归零后释放池、锁和 runtime。没有截止时间。 */
-VOID
-ControlTransportRuntimeStop(
-    _Inout_ PCTRL_FILE_CONTEXT Context
-);
+ControlRuntimeReleaseSlot(
+    _In_ PCTRL_RUNTIME Runtime);
 
 NTSTATUS
-ControlTransportRuntimeAcquireSlotRequest(
-    _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ ULONG MessageBufferSize,
-    _Outptr_ PCTRL_ASYNC_SLOT_REQUEST* SlotRequest
-);
+ControlRuntimeAdmitInFlight(
+    _In_ PCTRL_SESSION Session);
 
 VOID
-ControlTransportRuntimeReleaseSlotRequest(
-    _Inout_opt_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
-);
+ControlRuntimeReleaseInFlight(
+    _In_ PCTRL_RUNTIME Runtime);
 
-/* Hand out the token for one slot submission. The counter is per runtime and
-   monotonic, so a token that has been consumed is never handed out again. */
-UINT64
-ControlTransportRuntimeNextToken(
-    _Inout_ PCTRL_FILE_CONTEXT Context
-);
-
-NTSTATUS
-ControlTransportRuntimeAcquireSyncCommandBuffer(
-    _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ ULONG IoctlBufferSize,
-    _Outptr_ PCTRL_SYNC_COMMAND_BUFFER* CommandBuffer
-);
+CTRL_SLOT *
+ControlSlotAcquire(
+    _In_ PCTRL_RUNTIME Runtime);
 
 VOID
-ControlTransportRuntimeReleaseSyncCommandBuffer(
-    _Inout_opt_ PCTRL_SYNC_COMMAND_BUFFER CommandBuffer
-);
+ControlSlotReturn(
+    _In_ PCTRL_RUNTIME Runtime,
+    _In_ PCTRL_SLOT Slot);
+
+/*
+ * Wait until InFlightRequests, PendingSlots and ActiveSlots are all zero.
+ * The advancer is the completion path that decrements a counter; the
+ * decrement that leaves all three at zero sets DrainedEvent, and the wait
+ * clears first and then rechecks the counters so a set that lands between
+ * the two reads cannot be lost.
+ */
+VOID
+ControlRuntimeWaitDrained(
+    _In_ PCTRL_RUNTIME Runtime);

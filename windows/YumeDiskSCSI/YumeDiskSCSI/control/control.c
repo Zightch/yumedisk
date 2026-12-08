@@ -1,588 +1,735 @@
-#include "control.h"
+/*++
+    control/control.c - IOCTL_SCSI_MINIPORT 控制面与直连端点。
 
-#include "..\\core\\job.h"
-#include "..\\core\\memory.h"
-#include "..\\media\\media.h"
-#include "..\\queue\\read\\batch.h"
-#include "..\\queue\\write\\write.h"
+    校验顺序照 2026-12-07-driver-protocol-contract.md §4.4：
+      DataBuffer / 长度 -> HeaderLength / 签名 / Length -> 消息头 -> 命令。
+    输入与输出是同一块缓冲（原地应答），应答大小不超过请求的 Length。
+--*/
+
+#include "../core/defs.h"
+
+#define YD_IOCTL_HEADER_SIZE ((ULONG)sizeof(SRB_IO_CONTROL))
+#define YD_MIN_MESSAGE_SIZE  YD_MESSAGE_BASE
 
 static
-NTSTATUS
-DiskHandleQueryScsiInfo(
-    _In_ PDEVICE_CONTEXT Extension,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
+PYUMEDISK_MESSAGE
+YdIoctlMessage(
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
+{
+    return (PYUMEDISK_MESSAGE)((PUCHAR)Srb->DataBuffer + YD_IOCTL_HEADER_SIZE);
+}
+
+static
+VOID
+YdIoctlComplete(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ NTSTATUS ReturnCode,
+    _In_ ULONG MessageSize)
+{
+    PSRB_IO_CONTROL ioctl = (PSRB_IO_CONTROL)Srb->DataBuffer;
+
+    ioctl->ReturnCode = (ULONG)ReturnCode;
+    ioctl->Length = MessageSize;
+    Srb->DataTransferLength = YD_IOCTL_HEADER_SIZE + MessageSize;
+    SrbSetSrbStatus(Srb, SRB_STATUS_SUCCESS);
+    SrbSetScsiStatus(Srb, 0x00);
+
+    StorPortNotification(RequestComplete, Adapter->StorPortHandle, Srb);
+}
+
+static
+VOID
+YdIoctlInvalid(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
+{
+    SrbSetSrbStatus(Srb, SRB_STATUS_INVALID_REQUEST);
+    SrbSetScsiStatus(Srb, 0x00);
+    StorPortNotification(RequestComplete, Adapter->StorPortHandle, Srb);
+}
+
+/* 写应答消息头并完成 SRB。Size 是响应消息的总字节数。 */
+static
+VOID
+YdRespondMessage(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ NTSTATUS Status,
+    _In_ ULONG Size,
+    _In_ ULONG PayloadLength)
+{
+    PYUMEDISK_MESSAGE message = YdIoctlMessage(Srb);
+
+    YD_TRACE_ARG2("CTL:rsp", message->Header.Command, Status);
+
+    message->Header.Status = Status;
+    message->Header.Size = Size;
+    message->Header.PayloadLength = PayloadLength;
+    message->Header.Reserved0 = 0;
+    message->Header.Reserved1 = 0;
+
+    YdIoctlComplete(Adapter, Srb, Status, Size);
+}
+
+/* 生命周期作业完成后由控制器调用：写响应头，SRB 成功。 */
+VOID
+YdControlCompleteJob(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ NTSTATUS Status)
+{
+    YdRespondMessage(Adapter, Srb, Status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* 会话 / 端点命令                                                      */
+/* ------------------------------------------------------------------ */
+
+static
+VOID
+YdHandleQueryScsiInfo(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _Inout_ PYUMEDISK_MESSAGE Message)
 {
     PYUMEDISK_SCSI_INFO info;
-    KIRQL oldIrql;
 
-    if (Message->Header.Size < YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_SCSI_INFO)) {
-        return STATUS_BUFFER_TOO_SMALL;
+    if (Message->Header.Size < 60) {
+        YdRespondMessage(Adapter, Srb, STATUS_BUFFER_TOO_SMALL, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
     }
 
     info = (PYUMEDISK_SCSI_INFO)Message->Payload;
-    RtlZeroMemory(info, sizeof(*info));
     info->VersionBe = YUMEDISK_COMPONENT_VERSION_BE;
-    RtlCopyMemory(info->AdapterSignature, YUMEDISK_MINIPORT_SIGNATURE, sizeof(info->AdapterSignature));
+    RtlCopyMemory(info->AdapterSignature, YUMEDISK_MINIPORT_SIGNATURE, 7);
+    info->AdapterSignature[7] = 0;
 
-    DiskInitMessageStatus(Message, YumeDiskCommandQueryScsiInfo, STATUS_SUCCESS, sizeof(YUMEDISK_SCSI_INFO));
-    KeAcquireSpinLock(&Extension->SessionLock, &oldIrql);
-    if (Extension->CurrentSessionId != 0) {
-        Message->Header.SessionId = Extension->CurrentSessionId;
-    }
-    KeReleaseSpinLock(&Extension->SessionLock, oldIrql);
-    return STATUS_SUCCESS;
+    YdRespondMessage(Adapter, Srb, STATUS_SUCCESS, 60, sizeof(YUMEDISK_SCSI_INFO));
 }
 
 static
-NTSTATUS
-DiskHandleNotifyDataChanged(
-    _In_ PVOID DeviceExtension,
-    _In_ PDEVICE_CONTEXT Extension,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
+VOID
+YdHandleAttachControl(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _Inout_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG PayloadLength)
 {
-    UCHAR targetId;
-    PYUME_DISK disk;
-
-    if (Message->Header.PayloadLength != 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (Message->Header.TargetId >= Extension->MaxTargets ||
-        !DiskIsUsableTargetId(Message->Header.TargetId)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    targetId = (UCHAR)Message->Header.TargetId;
-    if (!DiskIsTargetVisible(Extension, targetId)) {
-        return STATUS_NOT_FOUND;
-    }
-
-    disk = &Extension->Disk[targetId];
-    if (DiskTryMarkPendingDataChangedUa(disk)) {
-        (VOID)DiskNotifyTargetMediaStatus(DeviceExtension, targetId);
-    }
-
-    DiskInitMessageStatus(Message, YumeDiskCommandNotifyDataChanged, STATUS_SUCCESS, 0);
-    return STATUS_SUCCESS;
-}
-
-/* 应用回 AdoptStagingAck：唤醒正在等接管的弹出 SRB。
-   Reserved 回显 StopPending 的 Flags（attempt）：只有与当前等待的编号一致
-   才接受，上一次弹出超时后才到的 ack 不会落进新一次的 3 秒窗口。没有等待者
-   或编号不一致时返回 STATUS_INVALID_PARAMETER，让宿主知道这次 ack 没有
-   落进当前窗口，同时不改变磁盘状态；下一次 DiskWaitStopAck 会取新编号并
-   先清掉事件和状态。ack 本身不带实例号，等待方在唤醒后用入队时保存的
-   实例号复查 target 是否已被复用，旧实例的等待不会去清新实例的
-   EjectPending。 */
-static
-NTSTATUS
-DiskHandleAdoptStagingAck(
-    _In_ PDEVICE_CONTEXT Extension,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
-{
-    PYUMEDISK_ADOPT_STAGING_ACK ack;
-    PYUME_DISK disk;
-    ULONG targetId;
+    PYUMEDISK_CONTROL_ENDPOINT endpoint;
     KIRQL oldIrql;
-    BOOLEAN accepted = FALSE;
+    NTSTATUS status = STATUS_SUCCESS;
 
-    if (Message->Header.PayloadLength < sizeof(YUMEDISK_ADOPT_STAGING_ACK)) {
+    if ((PayloadLength != sizeof(YUMEDISK_CONTROL_ENDPOINT)) ||
+        (Message->Header.Size < 88)) {
+        YdRespondMessage(Adapter, Srb, STATUS_REVISION_MISMATCH, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    endpoint = (PYUMEDISK_CONTROL_ENDPOINT)Message->Payload;
+
+    if ((endpoint->Version != YUMEDISK_CONTROL_ENDPOINT_VERSION) ||
+        (endpoint->Size != sizeof(YUMEDISK_CONTROL_ENDPOINT)) ||
+        (endpoint->CompletionRoutine == 0) ||
+        (endpoint->MiniportContext != 0) ||
+        (endpoint->SubmitRoutine != 0)) {
+        YdRespondMessage(Adapter, Srb, STATUS_REVISION_MISMATCH, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
+    if (Adapter->EndpointAttached) {
+        status = STATUS_DEVICE_BUSY;
+    } else {
+        Adapter->EndpointAttached = TRUE;
+        Adapter->EndpointClosing = FALSE;
+        Adapter->CompletionRoutine = endpoint->CompletionRoutine;
+        if (Message->Header.SessionId != 0) {
+            Adapter->CurrentSessionId = Message->Header.SessionId;
+            /* EventId 在 adapter 生命周期内只增不重置：重置会让新会话的编号与
+               上一会话遗留的请求重合，ack 就可能命中旧对象。 */
+        }
+    }
+    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
+
+    if (!NT_SUCCESS(status)) {
+        YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    endpoint->MiniportContext = (UINT64)(ULONG_PTR)Adapter;
+    endpoint->SubmitRoutine = (UINT64)(ULONG_PTR)&YdControlSubmit;
+
+    YdRespondMessage(Adapter, Srb, STATUS_SUCCESS, 88, sizeof(YUMEDISK_CONTROL_ENDPOINT));
+}
+
+static
+VOID
+YdHandleDetachControl(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _Inout_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG PayloadLength)
+{
+    PYUMEDISK_CONTROL_ENDPOINT endpoint;
+    KIRQL oldIrql;
+
+    if ((PayloadLength != sizeof(YUMEDISK_CONTROL_ENDPOINT)) ||
+        (Message->Header.Size < 88)) {
+        YdRespondMessage(Adapter, Srb, STATUS_REVISION_MISMATCH, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    endpoint = (PYUMEDISK_CONTROL_ENDPOINT)Message->Payload;
+
+    if ((endpoint->Version != YUMEDISK_CONTROL_ENDPOINT_VERSION) ||
+        (endpoint->Size != sizeof(YUMEDISK_CONTROL_ENDPOINT))) {
+        YdRespondMessage(Adapter, Srb, STATUS_REVISION_MISMATCH, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
+    Adapter->CompletionRoutine = 0;
+    Adapter->EndpointAttached = FALSE;
+    /* 闸门只由 AttachControl 打开：detach 之后仍然保持关闭，关闭会话不会被
+       一次迟到的 detach 重新放行。 */
+    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
+
+    endpoint->MiniportContext = (UINT64)(ULONG_PTR)Adapter;
+    endpoint->SubmitRoutine = 0;
+
+    YdRespondMessage(Adapter, Srb, STATUS_SUCCESS, 88, sizeof(YUMEDISK_CONTROL_ENDPOINT));
+}
+
+/* ------------------------------------------------------------------ */
+/* 生命周期命令                                                         */
+/* ------------------------------------------------------------------ */
+
+static
+NTSTATUS
+YdValidateCreateDisk(
+    _In_ const YUMEDISK_CREATE_DISK *Create)
+{
+    if (Create->TargetId > YD_MAX_USABLE_TARGET) {
         return STATUS_INVALID_PARAMETER;
     }
-
-    targetId = Message->Header.TargetId;
-    if (targetId >= Extension->MaxTargets || !DiskIsUsableTargetId(targetId)) {
+    if (Create->SectorSize == 0 || Create->SectorCount == 0) {
         return STATUS_INVALID_PARAMETER;
     }
-
-    ack = (PYUMEDISK_ADOPT_STAGING_ACK)Message->Payload;
-    disk = &Extension->Disk[targetId];
-    KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
-    if (disk->StopAckWaiting != 0 &&
-        (UINT32)disk->StopAttempt == ack->Reserved) {
-        InterlockedExchange(&disk->AdoptAckStatus, ack->Status);
-        KeSetEvent(&disk->AdoptAckEvent, IO_NO_INCREMENT, FALSE);
-        accepted = TRUE;
-    }
-    KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
-
-    if (!accepted) {
+    if (Create->SectorCount > MAXULONGLONG / Create->SectorSize) {
         return STATUS_INVALID_PARAMETER;
     }
-
-    DiskInitMessageStatus(Message, YumeDiskCommandAdoptStagingAck, STATUS_SUCCESS, 0);
+    if (Create->ReadSplitBytes != 0) {
+        if ((Create->ReadSplitBytes < Create->SectorSize) ||
+            ((Create->ReadSplitBytes % Create->SectorSize) != 0)) {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
     return STATUS_SUCCESS;
 }
 
-/* 分配一个 SRB 作业。参数不复制：SRB 在作业挂起期间由 miniport 持有，
-   执行时直接从 Srb->DataBuffer 读 message。 */
 static
-PYUME_JOB
-DiskAllocJob(
-    _In_ PDEVICE_CONTEXT Extension,
-    _In_ YUME_JOB_KIND Kind,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb
-)
+VOID
+YdHandleCreateDisk(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _Inout_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG PayloadLength)
 {
-    PYUME_JOB job;
+    const YUMEDISK_CREATE_DISK *create;
+    NTSTATUS status;
+    YD_JOB *job;
 
-    job = (PYUME_JOB)DiskAlloc(sizeof(*job));
+    if ((PayloadLength != sizeof(YUMEDISK_CREATE_DISK)) ||
+        (Message->Header.Size < YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_CREATE_DISK))) {
+        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    create = (const YUMEDISK_CREATE_DISK *)Message->Payload;
+
+    if (Message->Header.TargetId != create->TargetId) {
+        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    status = YdValidateCreateDisk(create);
+    if (!NT_SUCCESS(status)) {
+        YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    job = YdJobAllocate(Adapter);
     if (job == NULL) {
-        return NULL;
+        YdRespondMessage(Adapter, Srb, STATUS_INSUFFICIENT_RESOURCES,
+                         YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
     }
 
     RtlZeroMemory(job, sizeof(*job));
-    job->Kind = Kind;
+    job->Kind = YdJobCreate;
+    job->TargetId = create->TargetId;
+    job->SessionId = Message->Header.SessionId;
+    job->Result = STATUS_SUCCESS;
+    job->Ioctl = TRUE;
     job->Srb = Srb;
-    job->Extension = Extension;
-    job->Status = STATUS_PENDING;
-    return job;
+    RtlCopyMemory(&job->Create, create, sizeof(job->Create));
+
+    status = YdControllerPrepareJob(Adapter, job);
+    if (!NT_SUCCESS(status)) {
+        YdJobFree(Adapter, job);
+        YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    status = YdControllerSubmitJob(Adapter, job);
+    if (!NT_SUCCESS(status)) {
+        YdJobFree(Adapter, job);
+        YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+    }
 }
 
-/* 提交作业。STATUS_PENDING 表示 SRB 已经交给 worker：不要填 message、不要
-   完成 SRB。其它返回值表示作业没有执行，作业已释放，按普通错误完成 SRB。 */
 static
-NTSTATUS
-DiskSubmitLifecycleJob(
-    _In_ PDEVICE_CONTEXT Extension,
-    _Inout_ PYUME_JOB Job,
+VOID
+YdHandleRemoveDisk(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
     _Inout_ PYUMEDISK_MESSAGE Message,
-    _In_ ULONG Command
-)
+    _In_ ULONG PayloadLength)
 {
+    const YUMEDISK_REMOVE_DISK *remove;
+    YD_JOB *job;
     NTSTATUS status;
 
-    status = DiskSubmitJob(Extension, Job);
-    if (status == STATUS_PENDING) {
-        return STATUS_PENDING;
+    if ((PayloadLength < sizeof(YUMEDISK_REMOVE_DISK)) ||
+        (Message->Header.Size < YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_REMOVE_DISK))) {
+        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
     }
 
-    DiskFree(Job);
-    DiskInitMessageStatus(Message, Command, status, 0);
-    return status;
+    remove = (const YUMEDISK_REMOVE_DISK *)Message->Payload;
+
+    if ((remove->TargetId > YD_MAX_USABLE_TARGET) ||
+        (remove->TargetId != Message->Header.TargetId) ||
+        (remove->Flags != 0)) {
+        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    job = YdJobAllocate(Adapter);
+    if (job == NULL) {
+        YdRespondMessage(Adapter, Srb, STATUS_INSUFFICIENT_RESOURCES,
+                         YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    RtlZeroMemory(job, sizeof(*job));
+    job->Kind = YdJobRemove;
+    job->TargetId = remove->TargetId;
+    job->SessionId = Message->Header.SessionId;
+    job->Result = STATUS_SUCCESS;
+    job->Ioctl = TRUE;
+    job->Srb = Srb;
+
+    status = YdControllerPrepareJob(Adapter, job);
+    if (!NT_SUCCESS(status)) {
+        YdJobFree(Adapter, job);
+        YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    status = YdControllerSubmitJob(Adapter, job);
+    if (!NT_SUCCESS(status)) {
+        YdJobFree(Adapter, job);
+        YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+    }
 }
 
 static
-NTSTATUS
-DiskHandleCreateDisk(
-    _In_ PVOID DeviceExtension,
-    _Inout_ PDEVICE_CONTEXT Extension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
+VOID
+YdHandleRemoveAllDisks(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _Inout_ PYUMEDISK_MESSAGE Message)
 {
-    PYUMEDISK_CREATE_DISK request;
-    PYUME_JOB job;
+    BOOLEAN closeSession = ((Message->Header.Flags & YUMEDISK_SESSION_CLOSE_FLAG) != 0);
+    YD_JOB *job;
+    NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(DeviceExtension);
-
-    if (Message->Header.PayloadLength < sizeof(YUMEDISK_CREATE_DISK)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    request = (PYUMEDISK_CREATE_DISK)Message->Payload;
-    if (request->TargetId >= Extension->MaxTargets ||
-        !DiskIsUsableTargetId(request->TargetId) ||
-        request->SectorSize == 0 ||
-        request->SectorCount == 0 ||
-        ((request->ReadSplitBytes != 0u) &&
-         ((request->ReadSplitBytes < request->SectorSize) ||
-          ((request->ReadSplitBytes % request->SectorSize) != 0u))) ||
-        request->SectorCount > (MAXULONGLONG / request->SectorSize)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    job = DiskAllocJob(Extension, YumeJobCreate, Srb);
+    job = YdJobAllocate(Adapter);
     if (job == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        YdRespondMessage(Adapter, Srb, STATUS_INSUFFICIENT_RESOURCES,
+                         YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
     }
 
-    return DiskSubmitLifecycleJob(
-        Extension,
-        job,
-        Message,
-        YumeDiskCommandCreateDisk);
-}
+    RtlZeroMemory(job, sizeof(*job));
+    job->Kind = YdJobRemoveAll;
+    job->TargetId = YD_ALL_TARGETS;
+    job->SessionId = Message->Header.SessionId;
+    job->CloseSession = closeSession;
+    job->Result = STATUS_SUCCESS;
+    job->Ioctl = TRUE;
+    job->Srb = Srb;
 
-static
-NTSTATUS
-DiskHandleRemoveDisk(
-    _In_ PVOID DeviceExtension,
-    _Inout_ PDEVICE_CONTEXT Extension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
-{
-    PYUMEDISK_REMOVE_DISK request;
-    PYUME_JOB job;
-
-    UNREFERENCED_PARAMETER(DeviceExtension);
-
-    if (Message->Header.PayloadLength < sizeof(YUMEDISK_REMOVE_DISK)) {
-        return STATUS_INVALID_PARAMETER;
+    /* 先分配（作业 + 每个 target 一个队列单元），再做关闭闸门。
+       入队不再可能因为分配失败而失败。 */
+    status = YdControllerPrepareJob(Adapter, job);
+    if (!NT_SUCCESS(status)) {
+        YdJobFree(Adapter, job);
+        YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
     }
 
-    request = (PYUMEDISK_REMOVE_DISK)Message->Payload;
-    if (request->TargetId >= Extension->MaxTargets ||
-        !DiskIsUsableTargetId(request->TargetId)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    job = DiskAllocJob(Extension, YumeJobRemove, Srb);
-    if (job == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    return DiskSubmitLifecycleJob(
-        Extension,
-        job,
-        Message,
-        YumeDiskCommandRemoveDisk);
-}
-
-static
-NTSTATUS
-DiskHandleRemoveAllDisks(
-    _In_ PVOID DeviceExtension,
-    _Inout_ PDEVICE_CONTEXT Extension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
-{
-    PYUME_JOB job;
-    KIRQL oldIrql;
-    BOOLEAN closeSession;
-
-    UNREFERENCED_PARAMETER(DeviceExtension);
-
-    closeSession = ((Message->Header.Flags & YUMEDISK_SESSION_CLOSE_FLAG) != 0);
-
-    job = DiskAllocJob(Extension, YumeJobRemoveAll, Srb);
-    if (job == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    /* 关闭会话的准入闸门保持同步：先拒绝新提交、清掉端点和会话号，再把
-       清扫排进作业槽。否则排队窗口里到达的 CreateDisk 可能已经认领会话，
-       清扫结束后又把盘建回来。 */
+    /* 关闭会话：清会话号、关端点闸门，仍然在本次 HwStartIo 里同步生效。 */
     if (closeSession) {
-        KeAcquireSpinLock(&Extension->ControlEndpointLock, &oldIrql);
-        InterlockedExchange(&Extension->ControlEndpointClosing, 1);
-        Extension->ControlCompletionRoutine = 0ull;
-        KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
-
-        KeAcquireSpinLock(&Extension->SessionLock, &oldIrql);
-        Extension->CurrentSessionId = 0;
-        Extension->NextEventId = 0;
-        KeReleaseSpinLock(&Extension->SessionLock, oldIrql);
+        YdSessionBeginClose(Adapter);
     }
 
-    return DiskSubmitLifecycleJob(
-        Extension,
-        job,
-        Message,
-        YumeDiskCommandRemoveAllDisks);
+    status = YdControllerSubmitJob(Adapter, job);
+    if (!NT_SUCCESS(status)) {
+        YdJobFree(Adapter, job);
+        YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+    }
 }
 
 static
-NTSTATUS
-DiskHandleAttachControl(
-    _Inout_ PDEVICE_CONTEXT Extension,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
+VOID
+YdHandleNotifyDataChanged(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _Inout_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG PayloadLength)
 {
-    PYUMEDISK_CONTROL_ENDPOINT endpoint;
-    NTSTATUS status;
-    KIRQL oldIrql;
+    STOR_ADDR_BTL8 address;
+    ULONG targetId = Message->Header.TargetId;
 
-    if (Message->Header.PayloadLength != sizeof(*endpoint)) {
-        return STATUS_INVALID_PARAMETER;
+    if (PayloadLength != 0) {
+        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+    if (targetId > YD_MAX_USABLE_TARGET) {
+        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
     }
 
-    endpoint = (PYUMEDISK_CONTROL_ENDPOINT)Message->Payload;
-    if (endpoint->Version != YUMEDISK_CONTROL_ENDPOINT_VERSION ||
-        endpoint->Size != sizeof(*endpoint) ||
-        endpoint->CompletionRoutine == 0ull ||
-        endpoint->MiniportContext != 0ull ||
-        endpoint->SubmitRoutine != 0ull) {
-        return STATUS_REVISION_MISMATCH;
+    if (!YdStateNotifyDataChanged(&Adapter->Targets[targetId])) {
+        YdRespondMessage(Adapter, Srb, STATUS_NOT_FOUND, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
     }
 
-    status = STATUS_SUCCESS;
-    KeAcquireSpinLock(&Extension->ControlEndpointLock, &oldIrql);
-    if (Extension->ControlCompletionRoutine != 0ull) {
-        /* The session that owns the endpoint has to detach first. */
-        status = STATUS_DEVICE_BUSY;
-    } else {
-        Extension->ControlCompletionRoutine = endpoint->CompletionRoutine;
-        InterlockedExchange(&Extension->ControlEndpointClosing, 0);
-    }
-    KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
+    RtlZeroMemory(&address, sizeof(address));
+    address.Type = STOR_ADDRESS_TYPE_BTL8;
+    address.AddressLength = STOR_ADDR_BTL8_ADDRESS_LENGTH;
+    address.Path = (UCHAR)YD_ROOT_PATH_ID;
+    address.Target = (UCHAR)targetId;
+    address.Lun = (UCHAR)YD_ROOT_LUN;
 
-    /* An idle endpoint adopts the session here. The claim path deliberately
-       ignores lifecycle commands, so this is the only place a session id is
-       taken over. Stale slot state from a client that died without its close
-       flag is not drained here (边界 C7，接受): those batches and pending
-       reads/writes no longer have a live submitter, and their owner is the
-       next definite teardown — a session close sweep or adapter unload — which
-       completes them with the queue's own status. The attach path does not
-       invent an earlier drain: it cannot know whether the dead client's
-       output buffers still exist. */
-    if (Message->Header.SessionId != 0ull) {
-        KeAcquireSpinLock(&Extension->SessionLock, &oldIrql);
-        Extension->CurrentSessionId = Message->Header.SessionId;
-        Extension->NextEventId = 0;
-        KeReleaseSpinLock(&Extension->SessionLock, oldIrql);
-    }
+    StorPortAsyncNotificationDetected(Adapter->StorPortHandle,
+                                      (PSTOR_ADDRESS)&address,
+                                      RAID_ASYNC_NOTIFY_FLAG_MEDIA_STATUS);
 
-    endpoint->MiniportContext = (UINT64)(ULONG_PTR)Extension;
-    endpoint->SubmitRoutine = (UINT64)(ULONG_PTR)DiskSubmitControlCommand;
-
-    DiskInitMessageStatus(Message, YumeDiskCommandAttachControl, STATUS_SUCCESS, sizeof(*endpoint));
-    return STATUS_SUCCESS;
+    YdRespondMessage(Adapter, Srb, STATUS_SUCCESS, YUMEDISK_MESSAGE_BASE_SIZE, 0);
 }
 
-/* Dropping the callback is the detach: from here on no deferred slot reports
-   back, and a slot kept from before the detach finds no endpoint to report to. */
 static
-NTSTATUS
-DiskHandleDetachControl(
-    _Inout_ PDEVICE_CONTEXT Extension,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
+VOID
+YdHandleCancelSlot(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _Inout_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG PayloadLength)
 {
-    PYUMEDISK_CONTROL_ENDPOINT endpoint;
-    KIRQL oldIrql;
+    const YUMEDISK_CANCEL_SLOT *cancel;
+    YD_TARGET *target;
+    BOOLEAN found;
 
-    if (Message->Header.PayloadLength != sizeof(*endpoint)) {
-        return STATUS_INVALID_PARAMETER;
+    if ((PayloadLength != sizeof(YUMEDISK_CANCEL_SLOT)) ||
+        (Message->Header.Size < YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_CANCEL_SLOT))) {
+        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
     }
 
-    endpoint = (PYUMEDISK_CONTROL_ENDPOINT)Message->Payload;
-    if (endpoint->Version != YUMEDISK_CONTROL_ENDPOINT_VERSION ||
-        endpoint->Size != sizeof(*endpoint)) {
-        return STATUS_REVISION_MISMATCH;
+    cancel = (const YUMEDISK_CANCEL_SLOT *)Message->Payload;
+
+    if ((cancel->SlotId == 0) ||
+        (cancel->TargetId > YD_MAX_USABLE_TARGET) ||
+        (cancel->TargetId != Message->Header.TargetId) ||
+        ((cancel->SlotType != YumeDiskSlotTypeRead) &&
+         (cancel->SlotType != YumeDiskSlotTypeWrite))) {
+        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
     }
 
-    KeAcquireSpinLock(&Extension->ControlEndpointLock, &oldIrql);
-    Extension->ControlCompletionRoutine = 0ull;
-    InterlockedExchange(&Extension->ControlEndpointClosing, 0);
-    KeReleaseSpinLock(&Extension->ControlEndpointLock, oldIrql);
+    target = &Adapter->Targets[cancel->TargetId];
 
-    endpoint->MiniportContext = (UINT64)(ULONG_PTR)Extension;
-    endpoint->SubmitRoutine = 0ull;
+    if (cancel->SlotType == YumeDiskSlotTypeRead) {
+        found = YdReadCancelBatch(target, cancel->SlotId, STATUS_CANCELLED);
+    } else {
+        found = YdWriteCancelBatch(target, cancel->SlotId, STATUS_CANCELLED);
+    }
 
-    DiskInitMessageStatus(Message, YumeDiskCommandDetachControl, STATUS_SUCCESS, sizeof(*endpoint));
-    return STATUS_SUCCESS;
+    if (!found) {
+        YdRespondMessage(Adapter, Srb, STATUS_NOT_FOUND, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    YdRespondMessage(Adapter, Srb, STATUS_SUCCESS, YUMEDISK_MESSAGE_BASE_SIZE, 0);
 }
 
-NTSTATUS
-DiskSubmitControlCommand(
-    _In_ UINT64 MiniportContext,
-    _In_ UINT64 CompletionContext,
-    _In_ PYUMEDISK_MESSAGE Message,
-    _In_ ULONG MessageSize,
-    _In_ UINT64 Token
-)
+static
+VOID
+YdHandleAdoptStagingAck(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _Inout_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG PayloadLength)
 {
-    PDEVICE_CONTEXT extension;
-    YUME_SLOT_OWNER owner;
-    NTSTATUS status;
-    KIRQL oldIrql;
+    const YUMEDISK_ADOPT_STAGING_ACK *ack;
+    ULONG targetId = Message->Header.TargetId;
 
-    if (MiniportContext == 0ull || CompletionContext == 0ull ||
-        Message == NULL || Token == 0ull) {
-        return STATUS_INVALID_PARAMETER;
+    if ((PayloadLength < sizeof(YUMEDISK_ADOPT_STAGING_ACK)) ||
+        (targetId > YD_MAX_USABLE_TARGET)) {
+        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
     }
 
-    extension = (PDEVICE_CONTEXT)(ULONG_PTR)MiniportContext;
+    ack = (const YUMEDISK_ADOPT_STAGING_ACK *)Message->Payload;
 
-    if (MessageSize < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
-        Message->Header.Size < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
-        Message->Header.Size > MessageSize ||
-        (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + Message->Header.PayloadLength) > Message->Header.Size) {
-        return STATUS_INVALID_PARAMETER;
+    if (!YdStateAcceptEjectAnswer(&Adapter->Targets[targetId],
+                                  ack->Reserved,
+                                  (NTSTATUS)ack->Status)) {
+        /* 不在等待窗口 / attempt 不匹配：不改任何状态。 */
+        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
     }
 
-    /* CompletionContext belongs to this submission, so it is taken from the
-       call and not from the endpoint: a slot can outlive the call and is
-       reported back to whoever submitted it. */
-    KeAcquireSpinLock(&extension->ControlEndpointLock, &oldIrql);
-    owner.Srb = NULL;
-    owner.Token = Token;
-    owner.CompletionContext = CompletionContext;
-    owner.CompletionRoutine = extension->ControlCompletionRoutine;
-    owner.Command = Message->Header.Command;
-    if (extension->ControlEndpointClosing != 0) {
-        status = STATUS_DELETE_PENDING;
-    } else if (owner.CompletionRoutine == 0ull) {
-        status = STATUS_DEVICE_NOT_READY;
-    } else {
-        status = STATUS_SUCCESS;
-    }
-    KeReleaseSpinLock(&extension->ControlEndpointLock, oldIrql);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
+    YdRespondMessage(Adapter, Srb, STATUS_SUCCESS, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+}
 
-    KeAcquireSpinLock(&extension->SessionLock, &oldIrql);
-    status = DiskClaimSessionLocked(extension, &Message->Header);
-    KeReleaseSpinLock(&extension->SessionLock, oldIrql);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
+/* ------------------------------------------------------------------ */
+/* IOCTL 入口                                                          */
+/* ------------------------------------------------------------------ */
 
-    switch (Message->Header.Command) {
-    case YumeDiskCommandSubmitEventSlot:
-        status = DiskHandleSubmitEventSlotIoctl(extension, &owner, Message);
-        break;
-    case YumeDiskCommandReadBatch:
-        status = DiskHandleReadBatchIoctl(extension, &owner, Message);
-        break;
-    case YumeDiskCommandWriteBatch:
-        status = DiskHandleWriteBatchIoctl(extension, &owner, Message);
-        break;
-    case YumeDiskCommandAdoptStagingAck:
-        status = DiskHandleAdoptStagingAck(extension, Message);
-        break;
+static
+BOOLEAN
+YdCommandNeedsSession(
+    _In_ ULONG Command)
+{
+    switch (Command) {
+    case YumeDiskCommandQueryScsiInfo:
+    case YumeDiskCommandAttachControl:
+    case YumeDiskCommandDetachControl:
+    case YumeDiskCommandRemoveAllDisks:
+        return FALSE;
     default:
-        status = STATUS_INVALID_DEVICE_REQUEST;
-        break;
+        return TRUE;
     }
+}
 
-    return status;
+static
+BOOLEAN
+YdCommandIgnoresCloseGate(
+    _In_ ULONG Command)
+{
+    switch (Command) {
+    case YumeDiskCommandQueryScsiInfo:
+    case YumeDiskCommandAttachControl:
+    case YumeDiskCommandDetachControl:
+    case YumeDiskCommandRemoveAllDisks:
+        return TRUE;
+    default:
+        return FALSE;
+    }
 }
 
 BOOLEAN
-DiskHandleIoControlSrb(
-    _In_ PVOID DeviceExtension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb
-)
+YdControlIoctl(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
 {
-    PDEVICE_CONTEXT extension;
-    PSRB_IO_CONTROL srbIoControl;
+    PSRB_IO_CONTROL ioctl;
     PYUMEDISK_MESSAGE message;
+    ULONG payloadLength = 0;
+    ULONG command;
     NTSTATUS status;
-    KIRQL oldIrql;
 
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-
-    if (Srb->DataBuffer == NULL ||
-        Srb->DataTransferLength < (ULONG)(sizeof(SRB_IO_CONTROL) + YUMEDISK_MESSAGE_BASE_SIZE)) {
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
+    if ((Srb->DataBuffer == NULL) ||
+        (Srb->DataTransferLength < YD_IOCTL_HEADER_SIZE + YD_MIN_MESSAGE_SIZE)) {
+        YD_TRACE_ARG2("CTL:small", Srb->DataTransferLength, 0);
+        YdIoctlInvalid(Adapter, Srb);
         return TRUE;
     }
 
-    srbIoControl = (PSRB_IO_CONTROL)Srb->DataBuffer;
-    if (srbIoControl->HeaderLength != sizeof(SRB_IO_CONTROL) ||
-        RtlCompareMemory(
-            srbIoControl->Signature,
-            YUMEDISK_MINIPORT_SIGNATURE,
-            sizeof(srbIoControl->Signature)) != sizeof(srbIoControl->Signature)) {
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
+    ioctl = (PSRB_IO_CONTROL)Srb->DataBuffer;
+
+    if (ioctl->HeaderLength != YD_IOCTL_HEADER_SIZE) {
+        YD_TRACE_ARG2("CTL:hdrlen", ioctl->HeaderLength, YD_IOCTL_HEADER_SIZE);
+        message = YdIoctlMessage(Srb);
+        message->Header.Status = STATUS_REVISION_MISMATCH;
+        YdIoctlComplete(Adapter, Srb, STATUS_REVISION_MISMATCH, YD_MIN_MESSAGE_SIZE);
         return TRUE;
     }
 
-    if (Srb->DataTransferLength < (ULONG)(sizeof(SRB_IO_CONTROL) + srbIoControl->Length) ||
-        srbIoControl->Length < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) {
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
+    if (!RtlEqualMemory(ioctl->Signature, YUMEDISK_MINIPORT_SIGNATURE, 7)) {
+        YD_TRACE_ARG2("CTL:sig",
+                      ((PULONG)ioctl->Signature)[0],
+                      ((PULONG)ioctl->Signature)[1]);
+        message = YdIoctlMessage(Srb);
+        message->Header.Status = STATUS_REVISION_MISMATCH;
+        YdIoctlComplete(Adapter, Srb, STATUS_REVISION_MISMATCH, YD_MIN_MESSAGE_SIZE);
         return TRUE;
     }
 
-    message = (PYUMEDISK_MESSAGE)(srbIoControl + 1);
-    if (message->Header.Size < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
-        message->Header.Size > srbIoControl->Length ||
-        (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + message->Header.PayloadLength) > message->Header.Size) {
-        DiskInitMessageStatus(message, message->Header.Command, STATUS_REVISION_MISMATCH, 0);
-        DiskCompleteIoctlSrb(Srb, srbIoControl, STATUS_REVISION_MISMATCH, message->Header.Size);
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
+    if ((Srb->DataTransferLength < YD_IOCTL_HEADER_SIZE + ioctl->Length) ||
+        (ioctl->Length < YD_MIN_MESSAGE_SIZE)) {
+        YD_TRACE_ARG2("CTL:hdr", ioctl->Length, Srb->DataTransferLength);
+        message = YdIoctlMessage(Srb);
+        message->Header.Status = STATUS_REVISION_MISMATCH;
+        YdIoctlComplete(Adapter, Srb, STATUS_REVISION_MISMATCH, YD_MIN_MESSAGE_SIZE);
         return TRUE;
     }
 
-    /* 关闭会话后端点只接受生命周期命令和幂等的清扫。CreateDisk 等命令
-       从这里进来的话，会在 CurrentSessionId 已清空后重新认领会话号，把
-       已经关闭的会话装回去；AttachControl、DetachControl、只读的
-       QueryScsiInfo 和重复的 RemoveAllDisks 仍然放行。 */
-    if (extension->ControlEndpointClosing != 0) {
-        switch (message->Header.Command) {
-        case YumeDiskCommandAttachControl:
-        case YumeDiskCommandDetachControl:
-        case YumeDiskCommandQueryScsiInfo:
-        case YumeDiskCommandRemoveAllDisks:
-            break;
-        default:
-            status = STATUS_DELETE_PENDING;
-            DiskInitMessageStatus(message, message->Header.Command, status, 0);
-            DiskCompleteIoctlSrb(Srb, srbIoControl, status, message->Header.Size);
-            StorPortNotification(RequestComplete, DeviceExtension, Srb);
+    message = YdIoctlMessage(Srb);
+
+    status = YdValidateHeader(message, ioctl->Length, &payloadLength);
+    if (!NT_SUCCESS(status)) {
+        YD_TRACE_ARG2("CTL:val", status, message->Header.Size);
+        message->Header.Status = STATUS_REVISION_MISMATCH;
+        YdIoctlComplete(Adapter, Srb, STATUS_REVISION_MISMATCH, YD_MIN_MESSAGE_SIZE);
+        return TRUE;
+    }
+
+    command = message->Header.Command;
+
+    YD_TRACE_ARG2("CTL:cmd", command, (ULONG)message->Header.SessionId);
+
+    if (!YdCommandIgnoresCloseGate(command)) {
+        status = YdEndpointCheck(Adapter, FALSE);
+        if (!NT_SUCCESS(status)) {
+            YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
             return TRUE;
         }
     }
 
-    KeAcquireSpinLock(&extension->SessionLock, &oldIrql);
-    status = DiskClaimSessionLocked(extension, &message->Header);
-    KeReleaseSpinLock(&extension->SessionLock, oldIrql);
-
-    if (!NT_SUCCESS(status)) {
-        DiskInitMessageStatus(message, message->Header.Command, status, 0);
-        DiskCompleteIoctlSrb(Srb, srbIoControl, status, message->Header.Size);
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-        return TRUE;
+    if (YdCommandNeedsSession(command)) {
+        status = YdSessionCheck(Adapter, message->Header.SessionId);
+        if (!NT_SUCCESS(status)) {
+            YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+            return TRUE;
+        }
     }
 
-    switch (message->Header.Command) {
+    switch (command) {
     case YumeDiskCommandQueryScsiInfo:
-        status = DiskHandleQueryScsiInfo(extension, message);
+        YdHandleQueryScsiInfo(Adapter, Srb, message);
         break;
+
     case YumeDiskCommandCreateDisk:
-        status = DiskHandleCreateDisk(DeviceExtension, extension, Srb, message);
+        YdHandleCreateDisk(Adapter, Srb, message, payloadLength);
         break;
-    case YumeDiskCommandNotifyDataChanged:
-        status = DiskHandleNotifyDataChanged(DeviceExtension, extension, message);
-        break;
-    case YumeDiskCommandAdoptStagingAck:
-        status = DiskHandleAdoptStagingAck(extension, message);
-        break;
+
     case YumeDiskCommandRemoveDisk:
-        status = DiskHandleRemoveDisk(DeviceExtension, extension, Srb, message);
+        YdHandleRemoveDisk(Adapter, Srb, message, payloadLength);
         break;
+
     case YumeDiskCommandRemoveAllDisks:
-        status = DiskHandleRemoveAllDisks(DeviceExtension, extension, Srb, message);
+        YdHandleRemoveAllDisks(Adapter, Srb, message);
         break;
-    case YumeDiskCommandAttachControl:
-        status = DiskHandleAttachControl(extension, message);
+
+    case YumeDiskCommandNotifyDataChanged:
+        YdHandleNotifyDataChanged(Adapter, Srb, message, payloadLength);
         break;
-    case YumeDiskCommandDetachControl:
-        status = DiskHandleDetachControl(extension, message);
-        break;
+
     case YumeDiskCommandCancelSlot:
-        status = DiskHandleCancelSlotIoctl(DeviceExtension, message);
-        if (!NT_SUCCESS(status)) {
-            DiskInitMessageStatus(message, message->Header.Command, status, 0);
-        }
+        YdHandleCancelSlot(Adapter, Srb, message, payloadLength);
         break;
+
+    case YumeDiskCommandAttachControl:
+        YdHandleAttachControl(Adapter, Srb, message, payloadLength);
+        break;
+
+    case YumeDiskCommandDetachControl:
+        YdHandleDetachControl(Adapter, Srb, message, payloadLength);
+        break;
+
+    case YumeDiskCommandAdoptStagingAck:
+        YdHandleAdoptStagingAck(Adapter, Srb, message, payloadLength);
+        break;
+
+    default:
+        /* 命令不在分发表里：无消息体。 */
+        YdIoctlComplete(Adapter, Srb, STATUS_INVALID_DEVICE_REQUEST, 0);
+        break;
+    }
+
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ */
+/* 直连端点                                                             */
+/* ------------------------------------------------------------------ */
+
+LONG
+YdControlSubmit(
+    _In_ UINT64 MiniportContext,
+    _In_ UINT64 CompletionContext,
+    _In_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize,
+    _In_ UINT64 Token)
+{
+    YD_ADAPTER *adapter = (YD_ADAPTER *)(ULONG_PTR)MiniportContext;
+    NTSTATUS status;
+    NTSTATUS sessionStatus;
+    UINT64 routine = 0;
+
+    YD_TRACE_ARG2("SUB:in", Message->Header.Command, MessageSize);
+
+    if ((adapter == NULL) || (Message == NULL) || (Token == 0)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (MessageSize < YD_MESSAGE_BASE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    status = YdEndpointReady(adapter);
+    if (!NT_SUCCESS(status)) {
+        YD_TRACE_ARG("SUB:notready", status);
+        return status;
+    }
+
+    if (!YdEndpointGetRoutine(adapter, &routine)) {
+        YD_TRACE_ON("SUB:noroutine");
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    sessionStatus = YdSessionCheck(adapter, Message->Header.SessionId);
+    if (!NT_SUCCESS(sessionStatus)) {
+        YD_TRACE_ARG2("SUB:session", sessionStatus, (ULONG)Message->Header.SessionId);
+        return sessionStatus;
+    }
+
+    switch (Message->Header.Command) {
+    case YumeDiskCommandSubmitEventSlot:
+        status = YdEventSubmitSlot(adapter, Message, MessageSize,
+                                   CompletionContext, Token, routine);
+        break;
+
+    case YumeDiskCommandReadBatch:
+        status = YdReadBatchSubmit(adapter, Message, MessageSize,
+                                   CompletionContext, Token, routine);
+        break;
+
+    case YumeDiskCommandWriteBatch:
+        status = YdWriteBatchSubmit(adapter, Message, MessageSize,
+                                    CompletionContext, Token, routine);
+        break;
+
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
-        DiskInitMessageStatus(message, message->Header.Command, status, 0);
         break;
     }
 
-    /* 生命周期作业已入队：message 由 worker 在作业完成后填，SRB 也由它
-       RequestComplete。这里返回 TRUE 表示 SRB 归 miniport，不能再碰。 */
-    if (status == STATUS_PENDING) {
-        return TRUE;
-    }
-
-    DiskCompleteIoctlSrb(Srb, srbIoControl, status, message->Header.Size);
-    StorPortNotification(RequestComplete, DeviceExtension, Srb);
-    return TRUE;
+    YD_TRACE_ARG2("SUB:ret", Message->Header.Command, status);
+    return status;
 }

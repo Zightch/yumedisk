@@ -1,547 +1,795 @@
-﻿#include "ioctl.h"
+/*++
+    control/ioctl.c - IOCTL_YUMEDISK_APP_COMMAND dispatch.
 
-#include "..\session\session.h"
-#include "..\transport\transport.h"
-#include "..\device\friendly_name.h"
-#include "media\section.h"
+    Envelope checks (message length, Header.Size, payload bounds) run for
+    every command before it is dispatched. Each command then applies its own
+    field rules, forwards through the synchronous miniport path or the direct
+    endpoint, and completes the request only after the miniport has stopped
+    writing the output buffer.
+--*/
 
-typedef struct _CTRL_INPUT_MESSAGE {
-    PUCHAR Buffer;
-    size_t BufferSize;
-    PYUMEDISK_MESSAGE Message;
-    ULONG RequestLength;
-} CTRL_INPUT_MESSAGE, *PCTRL_INPUT_MESSAGE;
+#include "../core/defs.h"
+#include "../core/memory.h"
+#include "../device/device.h"
+#include "../device/friendly_name.h"
+#include "../session/session.h"
+#include "../transport/miniport/miniport.h"
+#include "../transport/runtime.h"
+#include "../transport/slot/slot.h"
+#include "media/section.h"
+#include "ioctl.h"
 
-static
-NTSTATUS
-ControlGetInputMessage(
-    _In_ WDFREQUEST Request,
-    _In_ size_t InputBufferLength,
-    _Out_ PCTRL_INPUT_MESSAGE InputMessage
-)
-{
-    NTSTATUS status;
-    PUCHAR inputBuffer;
-    size_t inputSize;
-    PYUMEDISK_MESSAGE message;
+#include <ntddscsi.h>
+#include <ntstrsafe.h>
 
-    RtlZeroMemory(InputMessage, sizeof(*InputMessage));
+/* ---- 临时诊断：控制命令落地（排查结束后删除） ---- */
+#define CTRL_TRACE 0
 
-    if (InputBufferLength < YUMEDISK_MESSAGE_BASE_SIZE) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
+static HANDLE CtrlLogHandle;
 
-    inputBuffer = NULL;
-    status = WdfRequestRetrieveInputBuffer(Request, InputBufferLength, (PVOID*)&inputBuffer, &inputSize);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    message = (PYUMEDISK_MESSAGE)inputBuffer;
-    if (message->Header.PayloadLength > MAXULONG - (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    InputMessage->RequestLength = (ULONG)YUMEDISK_MESSAGE_BASE_SIZE + message->Header.PayloadLength;
-    if (message->Header.Size < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
-        message->Header.Size > inputSize ||
-        message->Header.Size < InputMessage->RequestLength) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    InputMessage->Buffer = inputBuffer;
-    InputMessage->BufferSize = inputSize;
-    InputMessage->Message = message;
-    return STATUS_SUCCESS;
-}
-
-static
-NTSTATUS
-ControlGetOutputBuffer(
-    _In_ WDFREQUEST Request,
-    _In_ size_t OutputBufferLength,
-    _In_ size_t MinimumSize,
-    _Outptr_result_bytebuffer_(*OutputSize) PUCHAR* OutputBuffer,
-    _Out_ size_t* OutputSize
-)
-{
-    if (OutputBufferLength < MinimumSize) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-
-    return WdfRequestRetrieveOutputBuffer(Request, MinimumSize, (PVOID*)OutputBuffer, OutputSize);
-}
-
-static
 VOID
-ControlInitOutputMessage(
-    _Out_writes_bytes_(OutputSize) PUCHAR OutputBuffer,
-    _In_ size_t OutputSize,
-    _In_ const YUMEDISK_HEADER* Header,
-    _In_ ULONG Command,
-    _In_ UINT64 SessionId,
-    _In_ NTSTATUS Status
-)
+CtlTrace(
+    _In_z_ const char *Tag,
+    _In_ ULONG A,
+    _In_ ULONG B)
 {
-    PYUMEDISK_MESSAGE message;
+    char line[96];
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES attributes;
+    IO_STATUS_BLOCK iosb;
+    ULONG length = 0;
 
-    if (OutputSize < YUMEDISK_MESSAGE_BASE_SIZE) {
+    /* 0 时整段被优化掉：每条命令/每次投批都同步写文件会把吞吐和 C 盘 I/O
+       完全带偏，测吞吐时必须关掉。 */
+    if (!CTRL_TRACE) {
         return;
     }
 
-    message = (PYUMEDISK_MESSAGE)OutputBuffer;
-    RtlZeroMemory(OutputBuffer, YUMEDISK_MESSAGE_BASE_SIZE);
-    message->Header.Size = YUMEDISK_MESSAGE_BASE_SIZE;
-    message->Header.Command = Command;
-    message->Header.Status = Status;
-    message->Header.Reserved0 = 0u;
-    message->Header.SessionId = SessionId;
-    if (Header != NULL) {
-        message->Header.TxId = Header->TxId;
-        message->Header.TargetId = Header->TargetId;
-        message->Header.Flags = Header->Flags;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
     }
-    message->Header.Reserved1 = 0u;
+
+    if (CtrlLogHandle == NULL) {
+        RtlInitUnicodeString(&path, L"\\??\\C:\\yumekmdf.log");
+        InitializeObjectAttributes(&attributes,
+                                   &path,
+                                   OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                                   NULL,
+                                   NULL);
+        if (!NT_SUCCESS(ZwCreateFile(&CtrlLogHandle,
+                                     FILE_APPEND_DATA | SYNCHRONIZE,
+                                     &attributes,
+                                     &iosb,
+                                     NULL,
+                                     FILE_ATTRIBUTE_NORMAL,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     FILE_OPEN_IF,
+                                     FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH,
+                                     NULL,
+                                     0))) {
+            return;
+        }
+    }
+
+    if (!NT_SUCCESS(RtlStringCchPrintfA(line,
+                                        sizeof(line),
+                                        "%-10s a=%08x b=%08x\r\n",
+                                        Tag,
+                                        A,
+                                        B))) {
+        return;
+    }
+
+    while ((length < sizeof(line)) && (line[length] != '\0')) {
+        length++;
+    }
+
+    (VOID)ZwWriteFile(CtrlLogHandle, NULL, NULL, NULL, &iosb,
+                      line, length, NULL, NULL);
 }
+
+typedef enum _CTRL_NAME_ACTION {
+    ControlNameNone = 0,
+    ControlNameTarget,
+    ControlNameAll
+} CTRL_NAME_ACTION;
 
 static
 NTSTATUS
-ControlHandleQueryKmdfInfo(
-    _In_ WDFREQUEST Request,
-    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
-    _In_ size_t OutputBufferLength,
-    _In_ UINT64 SessionId
-)
+ControlValidateEnvelope(
+    _In_ const YUMEDISK_HEADER *Header,
+    _In_ ULONG InputLength,
+    _Out_ PULONG PayloadLength)
 {
-    NTSTATUS status;
-    PUCHAR outputBuffer;
-    size_t outputSize;
-    PYUMEDISK_MESSAGE message;
-    PYUMEDISK_KMDF_INFO info;
+    *PayloadLength = 0;
 
-    if (InputMessage->Message->Header.PayloadLength != 0) {
+    if (Header->PayloadLength >
+        (MAXULONG - (ULONG)YUMEDISK_MESSAGE_BASE_SIZE)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Header->Size < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Header->Size > InputLength) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Header->Size <
+        ((ULONG)YUMEDISK_MESSAGE_BASE_SIZE + Header->PayloadLength)) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    outputBuffer = NULL;
-    outputSize = 0;
-    status = ControlGetOutputBuffer(
-        Request,
-        OutputBufferLength,
-        YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_KMDF_INFO),
-        &outputBuffer,
-        &outputSize);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    RtlZeroMemory(outputBuffer, YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_KMDF_INFO));
-    message = (PYUMEDISK_MESSAGE)outputBuffer;
-    ControlInitOutputMessage(
-        outputBuffer,
-        outputSize,
-        &InputMessage->Message->Header,
-        YumeDiskCommandQueryKmdfInfo,
-        SessionId,
-        STATUS_SUCCESS);
-    message->Header.PayloadLength = sizeof(YUMEDISK_KMDF_INFO);
-    message->Header.Size = YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_KMDF_INFO);
-
-    info = (PYUMEDISK_KMDF_INFO)message->Payload;
-    info->VersionBe = YUMEDISK_COMPONENT_VERSION_BE;
-
-    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, message->Header.Size);
+    *PayloadLength = Header->PayloadLength;
     return STATUS_SUCCESS;
 }
 
 static
 NTSTATUS
-ControlProxyMessage(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ WDFREQUEST Request,
-    _In_ PCTRL_INPUT_MESSAGE InputMessage,
-    _In_ size_t OutputBufferLength,
-    _In_ UINT64 SessionId,
-    _Out_opt_ NTSTATUS* CommandStatus
-)
+ControlForwardBuild(
+    _In_ PCTRL_SESSION Session,
+    _In_ const YUMEDISK_HEADER *Header,
+    _In_ const UCHAR *Payload,
+    _Out_ PVOID *Buffer)
 {
-    NTSTATUS status;
-    PUCHAR outputBuffer;
-    size_t outputSize;
-    ULONG bytesReturned;
+    PVOID buffer;
+    PYUMEDISK_MESSAGE message;
 
-    outputBuffer = NULL;
-    outputSize = 0;
-    bytesReturned = 0;
-
-    if (CommandStatus != NULL) {
-        *CommandStatus = STATUS_UNSUCCESSFUL;
+    buffer = ControlMiniportAllocateMessage(Header->Size);
+    if (buffer == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    status = ControlGetOutputBuffer(
-        Request,
-        OutputBufferLength,
-        InputMessage->Message->Header.Size,
-        &outputBuffer,
-        &outputSize);
-    if (!NT_SUCCESS(status)) {
-        if (CommandStatus != NULL) {
-            *CommandStatus = status;
-        }
-        return status;
+    message = (PYUMEDISK_MESSAGE)((PUCHAR)buffer + CONTROL_IOCTL_HEADER_SIZE);
+    message->Header = *Header;
+    message->Header.Status = 0;
+    message->Header.Reserved0 = 0;
+    message->Header.Reserved1 = 0;
+    message->Header.SessionId = ControlSessionGetId(Session);
+
+    if (Header->PayloadLength != 0) {
+        RtlCopyMemory(message->Payload, Payload, Header->PayloadLength);
     }
 
-    RtlZeroMemory(outputBuffer, InputMessage->Message->Header.Size);
-    RtlCopyMemory(outputBuffer, InputMessage->Buffer, InputMessage->RequestLength);
-    ((PYUMEDISK_MESSAGE)outputBuffer)->Header.SessionId = SessionId;
-
-    status = ControlProxyCommand(
-        Context,
-        outputBuffer,
-        InputMessage->RequestLength,
-        InputMessage->Message->Header.Size,
-        &bytesReturned);
-    if (CommandStatus != NULL) {
-        *CommandStatus = status;
-    }
-    if (bytesReturned == 0) {
-        bytesReturned = YUMEDISK_MESSAGE_BASE_SIZE;
-    }
-
-    if (bytesReturned >= (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) {
-        ((PYUMEDISK_MESSAGE)outputBuffer)->Header.SessionId = SessionId;
-    }
-
-    WdfRequestCompleteWithInformation(Request, status, bytesReturned);
+    *Buffer = buffer;
     return STATUS_SUCCESS;
 }
 
 static
-VOID
-ControlHandleHeartbeat(
+NTSTATUS
+ControlRetrieveForwardOutput(
     _In_ WDFREQUEST Request,
-    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
-    _In_ size_t OutputBufferLength,
-    _In_ UINT64 SessionId
-)
+    _In_ ULONG MessageSize,
+    _Out_ PVOID *Output,
+    _Out_ size_t *OutputLength)
 {
     NTSTATUS status;
-    PUCHAR outputBuffer;
-    size_t outputSize;
 
-    outputBuffer = NULL;
-    outputSize = 0;
+    status = WdfRequestRetrieveOutputBuffer(Request,
+                                            MessageSize,
+                                            Output,
+                                            OutputLength);
+    if (!NT_SUCCESS(status)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
 
-    status = ControlGetOutputBuffer(
-        Request,
-        OutputBufferLength,
-        YUMEDISK_MESSAGE_BASE_SIZE,
-        &outputBuffer,
-        &outputSize);
+    return STATUS_SUCCESS;
+}
+
+static
+NTSTATUS
+ControlForwardExecute(
+    _In_ PCTRL_SESSION Session,
+    _In_ PVOID Buffer,
+    _In_ ULONG MessageSize,
+    _In_ PVOID Output,
+    _In_ size_t OutputLength,
+    _Out_ PBOOLEAN ResponseValid,
+    _Out_ PULONG ResponseLength)
+{
+    PSRB_IO_CONTROL control;
+    PYUMEDISK_MESSAGE message;
+    NTSTATUS status;
+
+    *ResponseValid = FALSE;
+    *ResponseLength = 0;
+
+    status = ControlMiniportSend(Session, Buffer, MessageSize);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    control = (PSRB_IO_CONTROL)Buffer;
+    message = (PYUMEDISK_MESSAGE)((PUCHAR)Buffer + CONTROL_IOCTL_HEADER_SIZE);
+
+    if ((control->Length < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) ||
+        (control->Length > MessageSize) ||
+        ((size_t)control->Length > OutputLength)) {
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+
+    /* The session id is the proxy's, never the value the application
+       happened to leave in the request. */
+    message->Header.SessionId = ControlSessionGetId(Session);
+
+    RtlCopyMemory(Output, message, control->Length);
+
+    *ResponseValid = TRUE;
+    *ResponseLength = control->Length;
+    return (NTSTATUS)control->ReturnCode;
+}
+
+/*
+ * Send one validated message through the synchronous miniport path.
+ * The name action, when present, runs only after admission, so a request
+ * rejected by the closing gate has no side effect.
+ */
+static
+VOID
+ControlForwardValidated(
+    _In_ PCTRL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ CTRL_NAME_ACTION NameAction,
+    _In_ ULONG NameTarget)
+{
+    PCTRL_DEVICE device;
+    PVOID buffer = NULL;
+    PVOID output = NULL;
+    size_t outputLength = 0;
+    BOOLEAN responseValid = FALSE;
+    ULONG responseLength = 0;
+    NTSTATUS status;
+
+    status = ControlRetrieveForwardOutput(Request,
+                                          Input->Header.Size,
+                                          &output,
+                                          &outputLength);
     if (!NT_SUCCESS(status)) {
         WdfRequestComplete(Request, status);
         return;
     }
 
-    ControlInitOutputMessage(
-        outputBuffer,
-        outputSize,
-        &InputMessage->Message->Header,
-        YumeDiskCommandHeartbeat,
-        SessionId,
-        STATUS_SUCCESS);
-    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, YUMEDISK_MESSAGE_BASE_SIZE);
+    status = ControlForwardBuild(Session,
+                                 &Input->Header,
+                                 Input->Payload,
+                                 &buffer);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+
+    status = ControlRuntimeAdmitInFlight(Session);
+    if (!NT_SUCCESS(status)) {
+        ControlMiniportFreeMessage(buffer);
+        WdfRequestComplete(Request, status);
+        return;
+    }
+
+    device = ControlGetDeviceContext(Session->Device);
+
+    switch (NameAction) {
+    case ControlNameTarget:
+        ControlFriendlyNameCancel(device, NameTarget);
+        break;
+    case ControlNameAll:
+        ControlFriendlyNameCancelAll(device);
+        break;
+    case ControlNameNone:
+    default:
+        break;
+    }
+
+    status = ControlForwardExecute(Session,
+                                   buffer,
+                                   Input->Header.Size,
+                                   output,
+                                   outputLength,
+                                   &responseValid,
+                                   &responseLength);
+
+    ControlMiniportFreeMessage(buffer);
+    ControlRuntimeReleaseInFlight(&Session->Runtime);
+
+    if (responseValid) {
+        WdfRequestCompleteWithInformation(Request, status, responseLength);
+    } else {
+        WdfRequestComplete(Request, status);
+    }
+}
+
+static
+VOID
+ControlHandleQueryKmdfInfo(
+    _In_ PCTRL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input)
+{
+    PYUMEDISK_MESSAGE response;
+    PYUMEDISK_KMDF_INFO info;
+    PVOID output;
+    size_t outputLength;
+    NTSTATUS status;
+    CTRL_SESSION_STATE state;
+
+    if (Input->Header.PayloadLength != 0) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    state = ControlSessionGetState(Session);
+    if (state != ControlSessionActive) {
+        WdfRequestComplete(Request, ControlSessionStateStatus(state));
+        return;
+    }
+
+    status = WdfRequestRetrieveOutputBuffer(Request, 52, &output, &outputLength);
+    if (!NT_SUCCESS(status) || (outputLength < 52)) {
+        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+        return;
+    }
+
+    response = (PYUMEDISK_MESSAGE)output;
+    RtlZeroMemory(response, 52);
+    response->Header.Size = 52;
+    response->Header.Command = YumeDiskCommandQueryKmdfInfo;
+    response->Header.Status = STATUS_SUCCESS;
+    response->Header.SessionId = ControlSessionGetId(Session);
+    response->Header.TxId = Input->Header.TxId;
+    response->Header.TargetId = Input->Header.TargetId;
+    response->Header.Flags = Input->Header.Flags;
+    response->Header.PayloadLength = sizeof(YUMEDISK_KMDF_INFO);
+
+    info = (PYUMEDISK_KMDF_INFO)response->Payload;
+    info->VersionBe = YUMEDISK_COMPONENT_VERSION_BE;
+
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 52);
+}
+
+static
+VOID
+ControlHandleHeartbeat(
+    _In_ PCTRL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input)
+{
+    PYUMEDISK_MESSAGE response;
+    PVOID output;
+    size_t outputLength;
+    NTSTATUS status;
+
+    if (ControlSessionGetState(Session) != ControlSessionActive) {
+        WdfRequestComplete(Request,
+                           ControlSessionStateStatus(
+                               ControlSessionGetState(Session)));
+        return;
+    }
+    if ((ControlSessionGetId(Session) == 0) ||
+        (Session->Runtime.MiniportFileObject == NULL)) {
+        WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+        return;
+    }
+
+    status = WdfRequestRetrieveOutputBuffer(Request, 48, &output, &outputLength);
+    if (!NT_SUCCESS(status) || (outputLength < 48)) {
+        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+        return;
+    }
+
+    ControlSessionHeartbeat(Session);
+
+    response = (PYUMEDISK_MESSAGE)output;
+    RtlZeroMemory(response, 48);
+    response->Header.Size = 48;
+    response->Header.Command = YumeDiskCommandHeartbeat;
+    response->Header.Status = STATUS_SUCCESS;
+    response->Header.SessionId = ControlSessionGetId(Session);
+    response->Header.TxId = Input->Header.TxId;
+    response->Header.TargetId = Input->Header.TargetId;
+    response->Header.Flags = Input->Header.Flags;
+    response->Header.PayloadLength = 0;
+
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 48);
+}
+
+static
+VOID
+ControlHandleCreateDisk(
+    _In_ PCTRL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input)
+{
+    PYUMEDISK_CREATE_DISK create;
+    PYUMEDISK_MESSAGE message;
+    PCTRL_DEVICE device;
+    PVOID section = NULL;
+    PVOID buffer = NULL;
+    PVOID output = NULL;
+    size_t outputLength = 0;
+    BOOLEAN responseValid = FALSE;
+    ULONG responseLength = 0;
+    NTSTATUS status;
+
+    if (Input->Header.PayloadLength != sizeof(YUMEDISK_CREATE_DISK)) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    create = (PYUMEDISK_CREATE_DISK)Input->Payload;
+
+    if ((Input->Header.TargetId != create->TargetId) ||
+        (Input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) ||
+        (create->TargetId > YUMEDISK_MAX_USABLE_TARGET_ID)) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    if (create->FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1] != L'\0') {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    status = ControlMediaSectionReference(create->MediaSection, &section);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+
+    status = ControlRetrieveForwardOutput(Request,
+                                          Input->Header.Size,
+                                          &output,
+                                          &outputLength);
+    if (!NT_SUCCESS(status)) {
+        ControlMediaSectionRelease(section);
+        WdfRequestComplete(Request, status);
+        return;
+    }
+
+    status = ControlForwardBuild(Session,
+                                 &Input->Header,
+                                 Input->Payload,
+                                 &buffer);
+    if (!NT_SUCCESS(status)) {
+        ControlMediaSectionRelease(section);
+        WdfRequestComplete(Request, status);
+        return;
+    }
+
+    status = ControlRuntimeAdmitInFlight(Session);
+    if (!NT_SUCCESS(status)) {
+        ControlMiniportFreeMessage(buffer);
+        ControlMediaSectionRelease(section);
+        WdfRequestComplete(Request, status);
+        return;
+    }
+
+    device = ControlGetDeviceContext(Session->Device);
+    ControlFriendlyNamePrepare(device, create->TargetId, create->FriendlyName);
+
+    /* The application's section handle becomes the referenced object. */
+    message = (PYUMEDISK_MESSAGE)((PUCHAR)buffer + CONTROL_IOCTL_HEADER_SIZE);
+    ((PYUMEDISK_CREATE_DISK)message->Payload)->MediaSection =
+        (ULONG64)(ULONG_PTR)section;
+
+    status = ControlForwardExecute(Session,
+                                   buffer,
+                                   Input->Header.Size,
+                                   output,
+                                   outputLength,
+                                   &responseValid,
+                                   &responseLength);
+
+    if (!responseValid || (status != STATUS_SUCCESS)) {
+        ControlFriendlyNameCancel(device, create->TargetId);
+    }
+
+    ControlMiniportFreeMessage(buffer);
+    ControlMediaSectionRelease(section);
+    ControlRuntimeReleaseInFlight(&Session->Runtime);
+
+    if (responseValid) {
+        WdfRequestCompleteWithInformation(Request, status, responseLength);
+    } else {
+        WdfRequestComplete(Request, status);
+    }
 }
 
 static
 NTSTATUS
-ControlValidateNotifyDataChangedRequest(
-    _In_ const CTRL_INPUT_MESSAGE* InputMessage
-)
+ControlRetrieveOutputMapping(
+    _In_ WDFREQUEST Request,
+    _Out_ PVOID *SystemAddress,
+    _Out_ PULONG Capacity)
 {
-    if (InputMessage->Message->Header.PayloadLength != 0 ||
-        InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
-        return STATUS_INVALID_PARAMETER;
-    }
+    PMDL mdl = NULL;
+    NTSTATUS status;
 
-    return STATUS_SUCCESS;
-}
-
-static
-NTSTATUS
-ControlValidateCreateDiskRequest(
-    _In_ const CTRL_INPUT_MESSAGE* InputMessage
-)
-{
-    PYUMEDISK_CREATE_DISK request;
-
-    if (InputMessage->Message->Header.PayloadLength != sizeof(YUMEDISK_CREATE_DISK)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    request = (PYUMEDISK_CREATE_DISK)InputMessage->Message->Payload;
-    if (request->TargetId > YUMEDISK_MAX_USABLE_TARGET_ID ||
-        request->FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1u] != L'\0') {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    return STATUS_SUCCESS;
-}
-
-static
-NTSTATUS
-ControlValidateCancelSlotPayload(
-    _In_reads_bytes_(PayloadLength) const UCHAR* Payload,
-    _In_ ULONG PayloadLength
-)
-{
-    PYUMEDISK_CANCEL_SLOT cancelSlot;
-
-    if (PayloadLength != sizeof(YUMEDISK_CANCEL_SLOT)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    cancelSlot = (PYUMEDISK_CANCEL_SLOT)Payload;
-    if (cancelSlot->SlotId == 0 ||
-        cancelSlot->TargetId > YUMEDISK_MAX_USABLE_TARGET_ID ||
-        (cancelSlot->SlotType != YumeDiskSlotTypeRead &&
-            cancelSlot->SlotType != YumeDiskSlotTypeWrite)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    return STATUS_SUCCESS;
-}
-
-/* A read batch is the only read slot command: the body carries the acks of the
-   previous batch and the slots of the next one. Bounds are checked here rather
-   than in the miniport so a malformed batch never reaches the direct endpoint:
-   the miniport would have to trust a buffer whose address it cannot validate
-   against anything. */
-static
-ULONG
-ControlReadBatchEventBase(
-    _In_ const YUMEDISK_READ_BATCH* Batch
-)
-{
-    return YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
-        (Batch->SlotCount * (ULONG)sizeof(YUMEDISK_READ_SLOT_EVENT));
-}
-
-static
-NTSTATUS
-ControlValidateReadBatchPayload(
-    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
-    _In_ size_t OutputBufferLength
-)
-{
-    PYUMEDISK_READ_BATCH batch;
-    PYUMEDISK_READ_BATCH_ACK acks;
-    ULONG eventBase;
-    ULONG index;
-
-    if (InputMessage->Message->Header.PayloadLength < (ULONG)YUMEDISK_READ_BATCH_BASE_SIZE ||
-        InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    batch = (PYUMEDISK_READ_BATCH)InputMessage->Message->Payload;
-    if (batch->AckCount > YUMEDISK_READ_BATCH_MAX_ACKS ||
-        batch->SlotCount > YUMEDISK_READ_BATCH_MAX_SLOTS ||
-        InputMessage->Message->Header.PayloadLength !=
-            (ULONG)YUMEDISK_READ_BATCH_SIZE(batch->AckCount) ||
-        batch->KernelVa != 0ull ||
-        batch->Capacity != 0u ||
-        (batch->SlotCount != 0 && InputMessage->Message->Header.TxId == 0)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    eventBase = ControlReadBatchEventBase(batch);
-    if (OutputBufferLength < eventBase) {
+    status = WdfRequestRetrieveOutputWdmMdl(Request, &mdl);
+    if (!NT_SUCCESS(status) || (mdl == NULL)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    acks = (PYUMEDISK_READ_BATCH_ACK)(batch + 1);
-    for (index = 0; index < batch->AckCount; ++index) {
-        if (acks[index].EventId == 0) {
-            return STATUS_INVALID_PARAMETER;
-        }
-
-        if (acks[index].DataLength == 0) {
-            continue;
-        }
-
-        /* An ack that carries its own payload address (media memory the app
-           keeps stable for the duration of the call) names no offset into the
-           output buffer, so the offset bounds below do not apply to it. */
-        if (acks[index].PayloadVa != 0) {
-            continue;
-        }
-
-        /* The payload area starts after the event array and must stay inside
-           the output buffer. Subtraction form: the sum cannot wrap. */
-        if (acks[index].PayloadOffset < eventBase ||
-            acks[index].PayloadOffset > OutputBufferLength ||
-            acks[index].DataLength > OutputBufferLength - acks[index].PayloadOffset) {
-            return STATUS_INVALID_PARAMETER;
-        }
+    *Capacity = MmGetMdlByteCount(mdl);
+    *SystemAddress = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority);
+    if (*SystemAddress == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     return STATUS_SUCCESS;
 }
 
 static
-NTSTATUS
-ControlHandleReadBatch(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ WDFREQUEST Request,
-    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
-    _In_ size_t OutputBufferLength,
-    _In_ UINT64 SessionId
-)
-{
-    NTSTATUS status;
-    PUCHAR outputBuffer;
-    size_t outputSize;
-    PYUMEDISK_READ_BATCH batch;
-
-    batch = (PYUMEDISK_READ_BATCH)InputMessage->Message->Payload;
-    outputBuffer = NULL;
-    outputSize = 0;
-    status = ControlGetOutputBuffer(
-        Request,
-        OutputBufferLength,
-        ControlReadBatchEventBase(batch),
-        &outputBuffer,
-        &outputSize);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    return ControlProxyReadBatchAsync(
-        Context,
-        Request,
-        SessionId,
-        InputMessage->Message->Header.TxId,
-        InputMessage->Message->Header.TargetId,
-        outputBuffer,
-        outputSize,
-        batch);
-}
-
-static
-NTSTATUS
-ControlValidateWriteBatchPayload(
-    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
-    _In_ size_t OutputBufferLength
-)
-{
-    PYUMEDISK_WRITE_BATCH batch;
-    UINT64 required;
-
-    if (InputMessage->Message->Header.PayloadLength < (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE ||
-        InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    batch = (PYUMEDISK_WRITE_BATCH)InputMessage->Message->Payload;
-    if (batch->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS ||
-        batch->AckCount > YUMEDISK_WRITE_BATCH_MAX_ACKS ||
-        batch->KernelVa != 0ull ||
-        batch->Capacity != 0u ||
-        InputMessage->Message->Header.PayloadLength !=
-            (ULONG)YUMEDISK_WRITE_BATCH_REQUEST_SIZE(batch->AckCount) ||
-        (batch->SlotCount != 0 &&
-         (batch->SlotCapacity < (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE ||
-          InputMessage->Message->Header.TxId == 0))) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    /* Subtraction form: the sum cannot wrap past what the app may post. */
-    required = YUMEDISK_WRITE_BATCH_SIZE(batch->SlotCount, batch->SlotCapacity);
-    if (required > (UINT64)OutputBufferLength) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-
-    return STATUS_SUCCESS;
-}
-
-static
-NTSTATUS
-ControlHandleWriteBatch(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ WDFREQUEST Request,
-    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
-    _In_ size_t OutputBufferLength,
-    _In_ UINT64 SessionId
-)
-{
-    NTSTATUS status;
-    PUCHAR outputBuffer;
-    size_t outputSize;
-    PYUMEDISK_WRITE_BATCH batch;
-    size_t required;
-
-    batch = (PYUMEDISK_WRITE_BATCH)InputMessage->Message->Payload;
-    required = (size_t)YUMEDISK_WRITE_BATCH_SIZE(batch->SlotCount, batch->SlotCapacity);
-
-    outputBuffer = NULL;
-    outputSize = 0;
-    status = ControlGetOutputBuffer(Request, OutputBufferLength, required, &outputBuffer, &outputSize);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    return ControlProxyWriteBatchAsync(
-        Context,
-        Request,
-        SessionId,
-        InputMessage->Message->Header.TxId,
-        InputMessage->Message->Header.TargetId,
-        outputBuffer,
-        outputSize,
-        batch,
-        InputMessage->Message->Header.PayloadLength);
-}
-
-static
-NTSTATUS
+VOID
 ControlHandlePostEventSlot(
-    _In_ PCTRL_FILE_CONTEXT Context,
+    _In_ PCTRL_SESSION Session,
     _In_ WDFREQUEST Request,
-    _In_ const CTRL_INPUT_MESSAGE* InputMessage,
-    _In_ size_t OutputBufferLength,
-    _In_ UINT64 SessionId
-)
+    _In_ PYUMEDISK_MESSAGE Input)
 {
+    PVOID systemAddress = NULL;
+    ULONG capacity = 0;
+    PVOID buffer;
+    PYUMEDISK_MESSAGE message;
+    PYUMEDISK_EVENT_SLOT_DESCRIPTOR slot;
     NTSTATUS status;
-    PUCHAR outputBuffer;
-    size_t outputSize;
 
-    if (InputMessage->Message->Header.PayloadLength != 0 ||
-        InputMessage->Message->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
-        return STATUS_INVALID_PARAMETER;
+    if (Input->Header.PayloadLength != 0) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    if (Input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    if (Input->Header.TxId == 0) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
     }
 
-    outputBuffer = NULL;
-    outputSize = 0;
-    status = ControlGetOutputBuffer(
-        Request,
-        OutputBufferLength,
-        sizeof(YUMEDISK_DISK_EVENT),
-        &outputBuffer,
-        &outputSize);
+    status = ControlRetrieveOutputMapping(Request, &systemAddress, &capacity);
     if (!NT_SUCCESS(status)) {
-        return status;
+        WdfRequestComplete(Request, status);
+        return;
+    }
+    if (capacity < sizeof(YUMEDISK_DISK_EVENT)) {
+        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+        return;
     }
 
-    return ControlProxySubmitEventSlotAsync(
-        Context,
-        Request,
-        SessionId,
-        InputMessage->Message->Header.TxId,
-        InputMessage->Message->Header.TargetId,
-        outputBuffer,
-        outputSize);
+    buffer = ControlMiniportAllocateMessage(88);
+    if (buffer == NULL) {
+        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+
+    message = (PYUMEDISK_MESSAGE)((PUCHAR)buffer + CONTROL_IOCTL_HEADER_SIZE);
+    message->Header.Size = 88;
+    message->Header.Command = YumeDiskCommandSubmitEventSlot;
+    message->Header.SessionId = ControlSessionGetId(Session);
+    message->Header.TargetId = Input->Header.TargetId;
+    message->Header.PayloadLength = sizeof(YUMEDISK_SUBMIT_EVENT_SLOT);
+
+    slot = &((PYUMEDISK_SUBMIT_EVENT_SLOT)message->Payload)->Slot;
+    slot->SessionId = ControlSessionGetId(Session);
+    slot->SlotId = Input->Header.TxId;
+    slot->TargetId = Input->Header.TargetId;
+    slot->Reserved0 = 0;
+    slot->KernelVa = (UINT64)(ULONG_PTR)systemAddress;
+    slot->Capacity = capacity;
+    slot->Flags = 0;
+
+    (VOID)ControlSlotSubmit(Session,
+                            Request,
+                            message,
+                            88,
+                            Input->Header.TargetId,
+                            TRUE,
+                            (ULONG_PTR)sizeof(YUMEDISK_DISK_EVENT));
+
+    ControlMiniportFreeMessage(buffer);
+}
+
+static
+VOID
+ControlHandleReadBatch(
+    _In_ PCTRL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input)
+{
+    PYUMEDISK_READ_BATCH request;
+    PYUMEDISK_READ_BATCH forwarded;
+    PYUMEDISK_MESSAGE message;
+    ULONG payloadLength;
+    ULONG expected;
+    ULONG needed;
+    PVOID systemAddress = NULL;
+    ULONG capacity = 0;
+    PVOID buffer;
+    NTSTATUS status;
+
+    payloadLength = Input->Header.PayloadLength;
+    if (payloadLength < sizeof(YUMEDISK_READ_BATCH)) {
+        CtlTrace("K:rb-1", payloadLength, (ULONG)sizeof(YUMEDISK_READ_BATCH));
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    request = (PYUMEDISK_READ_BATCH)Input->Payload;
+
+    if (Input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
+        CtlTrace("K:rb-2", Input->Header.TargetId, 0);
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    if ((request->AckCount > YUMEDISK_READ_BATCH_MAX_ACKS) ||
+        (request->SlotCount > YUMEDISK_READ_BATCH_MAX_SLOTS)) {
+        CtlTrace("K:rb-3", request->AckCount, request->SlotCount);
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    expected = (ULONG)YUMEDISK_READ_BATCH_SIZE(request->AckCount);
+    if (payloadLength != expected) {
+        CtlTrace("K:rb-4", payloadLength, expected);
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    if ((request->SlotCount > 0) && (Input->Header.TxId == 0)) {
+        CtlTrace("K:rb-5", request->SlotCount, 0);
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    status = ControlRetrieveOutputMapping(Request, &systemAddress, &capacity);
+    if (!NT_SUCCESS(status)) {
+        CtlTrace("K:rb-6", status, 0);
+        WdfRequestComplete(Request, status);
+        return;
+    }
+    if (capacity < YUMEDISK_READ_BATCH_EVENT_BASE_SIZE) {
+        CtlTrace("K:rb-7", capacity, YUMEDISK_READ_BATCH_EVENT_BASE_SIZE);
+        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+        return;
+    }
+    if (request->SlotCount > 0) {
+        needed = YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
+                 (request->SlotCount * (ULONG)sizeof(YUMEDISK_READ_SLOT_EVENT));
+        if (needed > capacity) {
+            CtlTrace("K:rb-8", needed, capacity);
+            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+    }
+
+    CtlTrace("K:rb-ok", request->SlotCount, capacity);
+
+    buffer = ControlMiniportAllocateMessage(
+        (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + payloadLength));
+    if (buffer == NULL) {
+        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+
+    message = (PYUMEDISK_MESSAGE)((PUCHAR)buffer + CONTROL_IOCTL_HEADER_SIZE);
+    message->Header = Input->Header;
+    message->Header.Size = (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + payloadLength);
+    message->Header.Status = 0;
+    message->Header.Reserved0 = 0;
+    message->Header.Reserved1 = 0;
+    message->Header.SessionId = ControlSessionGetId(Session);
+    RtlCopyMemory(message->Payload, Input->Payload, payloadLength);
+
+    forwarded = (PYUMEDISK_READ_BATCH)message->Payload;
+    forwarded->KernelVa = (UINT64)(ULONG_PTR)systemAddress;
+    forwarded->Capacity = capacity;
+
+    (VOID)ControlSlotSubmit(Session,
+                            Request,
+                            message,
+                            (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + payloadLength),
+                            Input->Header.TargetId,
+                            FALSE,
+                            capacity);
+
+    ControlMiniportFreeMessage(buffer);
+}
+
+static
+VOID
+ControlHandleWriteBatch(
+    _In_ PCTRL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input)
+{
+    PYUMEDISK_WRITE_BATCH request;
+    PYUMEDISK_WRITE_BATCH forwarded;
+    PYUMEDISK_MESSAGE message;
+    ULONG payloadLength;
+    ULONG expected;
+    ULONG64 needed;
+    PVOID systemAddress = NULL;
+    ULONG capacity = 0;
+    PVOID buffer;
+    NTSTATUS status;
+
+    payloadLength = Input->Header.PayloadLength;
+    if (payloadLength < sizeof(YUMEDISK_WRITE_BATCH)) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    request = (PYUMEDISK_WRITE_BATCH)Input->Payload;
+
+    if (Input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    if ((request->AckCount > YUMEDISK_WRITE_BATCH_MAX_ACKS) ||
+        (request->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS)) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    expected = (ULONG)(YUMEDISK_WRITE_BATCH_BASE_SIZE +
+                       ((UINT64)request->AckCount *
+                        sizeof(YUMEDISK_WRITE_ACK_RANGE)));
+    if (payloadLength != expected) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    if ((request->SlotCount > 0) && (Input->Header.TxId == 0)) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    status = ControlRetrieveOutputMapping(Request, &systemAddress, &capacity);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+    if (capacity < YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE) {
+        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+        return;
+    }
+    if (request->SlotCount > 0) {
+        if (request->SlotCapacity <
+            (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE) {
+            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+        needed = (ULONG64)YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
+                 ((ULONG64)request->SlotCount * request->SlotCapacity);
+        if (needed > capacity) {
+            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+    }
+
+    buffer = ControlMiniportAllocateMessage(
+        (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + payloadLength));
+    if (buffer == NULL) {
+        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+
+    message = (PYUMEDISK_MESSAGE)((PUCHAR)buffer + CONTROL_IOCTL_HEADER_SIZE);
+    message->Header = Input->Header;
+    message->Header.Size = (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + payloadLength);
+    message->Header.Status = 0;
+    message->Header.Reserved0 = 0;
+    message->Header.Reserved1 = 0;
+    message->Header.SessionId = ControlSessionGetId(Session);
+    RtlCopyMemory(message->Payload, Input->Payload, payloadLength);
+
+    forwarded = (PYUMEDISK_WRITE_BATCH)message->Payload;
+    forwarded->KernelVa = (UINT64)(ULONG_PTR)systemAddress;
+    forwarded->Capacity = capacity;
+
+    (VOID)ControlSlotSubmit(Session,
+                            Request,
+                            message,
+                            (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + payloadLength),
+                            Input->Header.TargetId,
+                            FALSE,
+                            capacity);
+
+    ControlMiniportFreeMessage(buffer);
 }
 
 VOID
@@ -550,232 +798,169 @@ ControlEvtIoDeviceControl(
     _In_ WDFREQUEST Request,
     _In_ size_t OutputBufferLength,
     _In_ size_t InputBufferLength,
-    _In_ ULONG IoControlCode
-)
+    _In_ ULONG IoControlCode)
 {
     WDFFILEOBJECT fileObject;
-    PCTRL_FILE_CONTEXT sessionContext;
-    CTRL_INPUT_MESSAGE inputMessage;
-    UINT64 sessionId;
+    PCTRL_SESSION session;
+    PYUMEDISK_MESSAGE input;
+    PVOID inputBuffer = NULL;
+    size_t inputLength = 0;
+    ULONG payloadLength = 0;
     NTSTATUS status;
-    ULONG command;
 
     UNREFERENCED_PARAMETER(Queue);
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+    UNREFERENCED_PARAMETER(InputBufferLength);
 
     if (IoControlCode != IOCTL_YUMEDISK_APP_COMMAND) {
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
         return;
     }
 
-    status = ControlGetInputMessage(Request, InputBufferLength, &inputMessage);
-    if (!NT_SUCCESS(status)) {
-        WdfRequestComplete(Request, status);
-        return;
-    }
-
     fileObject = WdfRequestGetFileObject(Request);
-    if (fileObject == NULL) {
+    session = (fileObject != NULL) ? ControlGetSessionContext(fileObject) : NULL;
+    if (session == NULL) {
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
         return;
     }
 
-    command = inputMessage.Message->Header.Command;
-
-    if (command == YumeDiskCommandHeartbeat) {
-        status = ControlSessionHeartbeat(fileObject, &sessionId);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
-            return;
-        }
-
-        ControlHandleHeartbeat(Request, &inputMessage, OutputBufferLength, sessionId);
+    status = WdfRequestRetrieveInputBuffer(Request, 0, &inputBuffer, &inputLength);
+    if (!NT_SUCCESS(status) ||
+        (inputLength < YUMEDISK_MESSAGE_BASE_SIZE) ||
+        (inputLength > MAXULONG)) {
+        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
         return;
     }
 
-    if (command == YumeDiskCommandReadBatch) {
-        sessionContext = NULL;
-        status = ControlSessionAcquireSlot(fileObject, &sessionContext, &sessionId);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
-            return;
-        }
+    input = (PYUMEDISK_MESSAGE)inputBuffer;
 
-        status = ControlValidateReadBatchPayload(&inputMessage, OutputBufferLength);
-        if (!NT_SUCCESS(status)) {
-            ControlSessionReleaseSlot(sessionContext);
-            WdfRequestComplete(Request, status);
-            return;
-        }
+    CtlTrace("K:in", input->Header.Command, (ULONG)inputLength);
 
-        status = ControlHandleReadBatch(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
-        if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
-            ControlSessionReleaseSlot(sessionContext);
-            WdfRequestComplete(Request, status);
-        }
-        return;
-    }
-
-    if (command == YumeDiskCommandWriteBatch) {
-        sessionContext = NULL;
-        status = ControlSessionAcquireSlot(fileObject, &sessionContext, &sessionId);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
-            return;
-        }
-
-        status = ControlValidateWriteBatchPayload(&inputMessage, OutputBufferLength);
-        if (!NT_SUCCESS(status)) {
-            ControlSessionReleaseSlot(sessionContext);
-            WdfRequestComplete(Request, status);
-            return;
-        }
-
-        status = ControlHandleWriteBatch(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
-        if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
-            ControlSessionReleaseSlot(sessionContext);
-            WdfRequestComplete(Request, status);
-        }
-        return;
-    }
-
-    if (command == YumeDiskCommandPostEventSlot) {
-        sessionContext = NULL;
-        status = ControlSessionAcquireSlot(fileObject, &sessionContext, &sessionId);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
-            return;
-        }
-
-        status = ControlHandlePostEventSlot(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId);
-        if (!NT_SUCCESS(status) && status != STATUS_PENDING) {
-            ControlSessionReleaseSlot(sessionContext);
-            WdfRequestComplete(Request, status);
-        }
-        return;
-    }
-
-    sessionContext = NULL;
-    status = ControlSessionAcquire(fileObject, &sessionContext, &sessionId);
+    status = ControlValidateEnvelope(&input->Header,
+                                     (ULONG)inputLength,
+                                     &payloadLength);
     if (!NT_SUCCESS(status)) {
+        CtlTrace("K:env", status, input->Header.PayloadLength);
         WdfRequestComplete(Request, status);
         return;
     }
 
-    switch (command) {
+    CtlTrace("K:cmd", input->Header.Command, payloadLength);
+
+    switch (input->Header.Command) {
     case YumeDiskCommandQueryKmdfInfo:
-        status = ControlHandleQueryKmdfInfo(Request, &inputMessage, OutputBufferLength, sessionId);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
-        }
-        ControlSessionRelease(sessionContext);
+        ControlHandleQueryKmdfInfo(session, Request, input);
         return;
+
     case YumeDiskCommandQueryScsiInfo:
-    case YumeDiskCommandCreateDisk:
-    case YumeDiskCommandNotifyDataChanged:
-    case YumeDiskCommandRemoveDisk:
-    case YumeDiskCommandRemoveAllDisks:
-    {
-        PCTRL_DEVICE_CONTEXT deviceContext;
-        PVOID mediaSection;
-        NTSTATUS commandStatus;
-
-        deviceContext = ControlGetContext(WdfFileObjectGetDevice(fileObject));
-        commandStatus = STATUS_UNSUCCESSFUL;
-        mediaSection = NULL;
-        if (command == YumeDiskCommandCreateDisk) {
-            status = ControlValidateCreateDiskRequest(&inputMessage);
-            if (!NT_SUCCESS(status)) {
-                ControlSessionRelease(sessionContext);
-                WdfRequestComplete(Request, status);
-                return;
-            }
-
-            status = ControlMediaSectionPrepare(
-                (PYUMEDISK_CREATE_DISK)inputMessage.Message->Payload,
-                &mediaSection);
-            if (!NT_SUCCESS(status)) {
-                ControlSessionRelease(sessionContext);
-                WdfRequestComplete(Request, status);
-                return;
-            }
-
-            ControlFriendlyNamePrepare(
-                deviceContext,
-                (PYUMEDISK_CREATE_DISK)inputMessage.Message->Payload);
-        } else if (command == YumeDiskCommandNotifyDataChanged) {
-            status = ControlValidateNotifyDataChangedRequest(&inputMessage);
-            if (!NT_SUCCESS(status)) {
-                ControlSessionRelease(sessionContext);
-                WdfRequestComplete(Request, status);
-                return;
-            }
-        }
-
-        if (command == YumeDiskCommandRemoveDisk) {
-            ControlFriendlyNameCancelTarget(
-                deviceContext,
-                inputMessage.Message->Header.TargetId);
-        } else if (command == YumeDiskCommandRemoveAllDisks) {
-            ControlFriendlyNameCancelAll(
-                deviceContext);
-        }
-
-        status = ControlProxyMessage(
-            sessionContext,
-            Request,
-            &inputMessage,
-            OutputBufferLength,
-            sessionId,
-            &commandStatus);
-        if (command == YumeDiskCommandCreateDisk) {
-            /* The create call is synchronous: the miniport has mapped the view
-               by now, and the view keeps the section alive after this
-               reference is dropped. */
-            ControlMediaSectionRelease(mediaSection);
-        }
-        if (command == YumeDiskCommandCreateDisk && !NT_SUCCESS(commandStatus)) {
-            ControlFriendlyNameCancelTarget(
-                deviceContext,
-                inputMessage.Message->Header.TargetId);
-        }
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
-        }
-        ControlSessionRelease(sessionContext);
-        return;
-    }
-    case YumeDiskCommandCancelSlot:
-        status = ControlValidateCancelSlotPayload(
-            inputMessage.Message->Payload,
-            inputMessage.Message->Header.PayloadLength);
-        if (!NT_SUCCESS(status)) {
-            ControlSessionRelease(sessionContext);
-            WdfRequestComplete(Request, status);
+        if (input->Header.Size < 60) {
+            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
             return;
         }
+        ControlForwardValidated(session, Request, input, ControlNameNone, 0);
+        return;
 
-        status = ControlProxyMessage(sessionContext, Request, &inputMessage, OutputBufferLength, sessionId, NULL);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
-        }
-        ControlSessionRelease(sessionContext);
+    case YumeDiskCommandCreateDisk:
+        ControlHandleCreateDisk(session, Request, input);
         return;
+
+    case YumeDiskCommandRemoveDisk: {
+        PYUMEDISK_REMOVE_DISK remove;
+
+        if (payloadLength < sizeof(YUMEDISK_REMOVE_DISK)) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        remove = (PYUMEDISK_REMOVE_DISK)input->Payload;
+        if ((input->Header.TargetId != remove->TargetId) ||
+            (input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID)) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        ControlForwardValidated(session,
+                                Request,
+                                input,
+                                ControlNameTarget,
+                                remove->TargetId);
+        return;
+    }
+
+    case YumeDiskCommandRemoveAllDisks:
+        if ((input->Header.Flags & ~YUMEDISK_SESSION_CLOSE_FLAG) != 0) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        ControlForwardValidated(session, Request, input, ControlNameAll, 0);
+        return;
+
+    case YumeDiskCommandHeartbeat:
+        ControlHandleHeartbeat(session, Request, input);
+        return;
+
+    case YumeDiskCommandNotifyDataChanged:
+        if (payloadLength != 0) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        if (input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        ControlForwardValidated(session, Request, input, ControlNameNone, 0);
+        return;
+
+    case YumeDiskCommandCancelSlot: {
+        PYUMEDISK_CANCEL_SLOT cancel;
+
+        if (payloadLength != sizeof(YUMEDISK_CANCEL_SLOT)) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        cancel = (PYUMEDISK_CANCEL_SLOT)input->Payload;
+        if ((cancel->SlotId == 0) ||
+            (cancel->TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) ||
+            (cancel->TargetId != input->Header.TargetId) ||
+            ((cancel->SlotType != YumeDiskSlotTypeRead) &&
+             (cancel->SlotType != YumeDiskSlotTypeWrite))) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        ControlForwardValidated(session, Request, input, ControlNameNone, 0);
+        return;
+    }
+
+    case YumeDiskCommandPostEventSlot:
+        ControlHandlePostEventSlot(session, Request, input);
+        return;
+
+    case YumeDiskCommandReadBatch:
+        ControlHandleReadBatch(session, Request, input);
+        return;
+
+    case YumeDiskCommandWriteBatch:
+        ControlHandleWriteBatch(session, Request, input);
+        return;
+
     case YumeDiskCommandAdoptStagingAck:
-        /* 同步转发：ack 只是把等待中的弹出 SRB 唤醒，响应里没有载荷。 */
-        status = ControlProxyMessage(
-            sessionContext,
-            Request,
-            &inputMessage,
-            OutputBufferLength,
-            sessionId,
-            NULL);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestComplete(Request, status);
+        if (payloadLength < sizeof(YUMEDISK_ADOPT_STAGING_ACK)) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
         }
-        ControlSessionRelease(sessionContext);
+        if (input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        ControlForwardValidated(session, Request, input, ControlNameNone, 0);
         return;
+
+    /*
+     * SubmitEventSlot, AttachControl and DetachControl are KMDF -> SCSI
+     * commands only; the application never drives them.
+     */
+    case YumeDiskCommandSubmitEventSlot:
+    case YumeDiskCommandAttachControl:
+    case YumeDiskCommandDetachControl:
     default:
-        ControlSessionRelease(sessionContext);
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
         return;
     }

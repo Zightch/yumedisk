@@ -1,492 +1,718 @@
+/*++
+    YumeDiskSCSI - 内部类型与接口声明。
+
+    模块边界（与 docs/tmp/2026-12-06-driver-mainline.md 对应）：
+      core/state.c       每 target 状态表 + 转移函数（唯一写者）
+      core/controller.c  控制器 worker：生命周期命令串行执行
+      core/protocol.c    消息头 / IOCTL 缓冲 / 命令组合校验
+      control/control.c  IOCTL 入口 + 直连端点
+      queue/read|write   数据面：一个 I/O 对象，搬运方式作为属性
+      queue/event        事件面
+      queue/lifecycle    排空、flush、弹出、reset
+      media              介质视图与每盘 PASSIVE 媒体 worker
+      scsi               CDB 分发与 sense
+
+    每 target 三块模块（状态与计数私有，只有模块自己写）：
+      Data    queue/read|write：Running / Closing / Closed，读 / 写 / 排水 / 拷贝
+      Events  queue/event：Running / Closing / Closed，事件槽 + latch
+      Media   media：Running / Stopping / Stopped，媒体队列 + 每盘 PASSIVE 线程
+    控制器只发命令（ResetLocked / Close / Stop）、收自己的 Terminated 位；
+    拆除 = Lifecycle → REMOVING → 三个 Terminated 位到齐 → FinishRemove。
+
+    锁（只允许这三把，互不嵌套）：
+      TargetLock   每 target：状态表 + 三块模块的私有状态（同一把锁保护）
+      AdapterLock  每 adapter：控制器邮箱 / 作业槽 / 会话 / 视图释放
+      SessionLock  每 adapter：会话状态与端点代次
+
+    地址约定（见 2026-12-07-driver-implementation-rules.md §5.1）：
+      READ_BATCH/WRITE_BATCH/EVENT_SLOT 的 KernelVa 由 KMDF 填入，是批输出缓冲
+      的系统映射。驱动会从 HwStartIo（DISPATCH、任意进程）往它写读槽 / 写槽 /
+      结果头，因此它必须是任意上下文可访问的系统映射；这一条由 KMDF 侧保证，
+      驱动不对它做 ProbeFor*，也不判断地址空间。
+      直连端点 ack 里的 PayloadVa / SourceVa / MediaVa 可能是提交进程的用户地址，
+      只在结算该 ack 的线程（PASSIVE）解引用，用 __try 收口。
+--*/
+
 #pragma once
 
 #include <ntddk.h>
 #include <storport.h>
+#include <srbhelper.h>
 #include <ntddscsi.h>
+#include <ntddstor.h>
 
-#include "..\..\..\shared\yumedisk_proto.h"
+#include "../../../shared/yumedisk_proto.h"
 
-#define DRIVER_NAME "YumeDiskSCSI"
-#define MEM_TAG 'SDmY'
+#define YD_MESSAGE_BASE         ((ULONG)YUMEDISK_MESSAGE_BASE_SIZE)
+#define YD_MAX_TARGETS          ((ULONG)YUMEDISK_MAX_TARGETS)       /* 255 */
+#define YD_MAX_USABLE_TARGET    ((ULONG)YUMEDISK_MAX_USABLE_TARGET_ID) /* 254 */
+#define YD_MAX_TRANSFER         (1024UL * 1024UL)
+#define YD_PHYSICAL_BREAKS      0x200UL
+#define YD_DIRECT_COPY_MAX      (1024UL * 1024UL)
+#define YD_ROOT_PATH_ID         0UL
+#define YD_ROOT_LUN             0UL
 
-/* Upper bound for one SRB transfer. Matches the AppKernel write_slot_bytes
-   default of 1 MiB so that one upper layer read or write maps to one slot.
-   The physical break count leaves room for a 1 MiB buffer that is not
-   contiguous at 4 KiB page granularity. */
-#define YUMEDISK_SCSI_MAX_TRANSFER_BYTES (1024u * 1024u)
-#define YUMEDISK_SCSI_MAX_TRANSFER_PAGES 0x200u
+#define YD_FLUSH_BUDGET_MS      30000UL
+#define YD_EJECT_DRAIN_MS       5000UL
+#define YD_ADOPT_ACK_MS         3000UL
 
-typedef struct _REPORT_LUNS_DATA {
-    UINT32 LunListLength;
-    UINT32 Reserved;
-    UINT64 Entry[1];
-} REPORT_LUNS_DATA, *PREPORT_LUNS_DATA;
+/* 临时诊断点：定位启动/停止卡死时打开；排查结束后连同 core/trace.c 一起删除。 */
+#ifndef YD_TRACE
+#define YD_TRACE                0
+#endif
 
-/* Who is told when a deferred slot command finally completes. The miniport IOCTL
-   path completes the owning SRB through Storport, so Srb is set and the callback
-   fields stay clear. The direct control endpoint has no SRB and calls back into
-   the KMDF instead, with the context and token the submitter named. Command is
-   the message command to echo in the SRB status. */
-typedef struct _YUME_SLOT_OWNER {
+#define YD_READ_IDLE_FLAG       YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE
+
+/* 每 target 的事件位：控制器一次取走。弹出应答不走事件位，
+   由 flush worker 直接等 EjectAckEvent。 */
+#define YD_EVT_DATA_TERMINATED  0x0000000000000001ULL
+#define YD_EVT_EVENT_TERMINATED 0x0000000000000002ULL
+#define YD_EVT_MEDIA_TERMINATED 0x0000000000000004ULL
+#define YD_EVT_ALL_TERMINATED   (YD_EVT_DATA_TERMINATED | \
+                                 YD_EVT_EVENT_TERMINATED | \
+                                 YD_EVT_MEDIA_TERMINATED)
+
+#define YD_TAG_JOB              'JdsY'
+#define YD_TAG_READ             'RdsY'
+#define YD_TAG_FRAG             'FdsY'
+#define YD_TAG_WRITE            'WdsY'
+#define YD_TAG_RBATCH           'CdsY'
+#define YD_TAG_WBATCH           'BdsY'
+#define YD_TAG_MEDIA            'EdsY'
+#define YD_TAG_BITMAP           'PdsY'
+#define YD_TAG_VIEW             'VdsY'
+
+typedef struct _YD_ADAPTER YD_ADAPTER;
+typedef struct _YD_TARGET YD_TARGET;
+
+typedef enum _YD_LIFECYCLE {
+    YdLifecycleEmpty = 0,
+    YdLifecycleCreating,      /* 保留；建盘受理是 Empty -> Ready 的一次提交 */
+    YdLifecycleReady,
+    YdLifecycleRemoving
+} YD_LIFECYCLE;
+
+typedef struct _YD_VIEW {
+    ULONG64 Base;
+    ULONG64 Size;
+} YD_VIEW;
+
+/* ------------------------------------------------------------------ */
+/* 读：一个 READ SRB 按 ReadSplitBytes 拆成 fragment，每个 fragment 一个 EventId */
+/* ------------------------------------------------------------------ */
+
+typedef struct _YD_READ_JOB YD_READ_JOB;
+
+typedef struct _YD_READ_FRAGMENT {
+    LIST_ENTRY Link;            /* 在 Target->Data.PendingReadList 里 */
+    YD_READ_JOB *Owner;
+    ULONG64 EventId;
+    ULONG64 Lba;
+    ULONG BlockCount;
+    ULONG DataLength;
+    ULONG ByteOffset;           /* 相对原始 SRB DataBuffer */
+    BOOLEAN Issued;             /* 已经填进某个读批槽 */
+    BOOLEAN Settled;            /* 已经结算（ack / 兄弟失败 / 清扫） */
+} YD_READ_FRAGMENT;
+
+struct _YD_READ_JOB {
+    YD_TARGET *Target;
     PSTORAGE_REQUEST_BLOCK Srb;
-    UINT64 Token;
-    UINT64 CompletionContext;
-    UINT64 CompletionRoutine;
-    ULONG Command;
-} YUME_SLOT_OWNER, *PYUME_SLOT_OWNER;
+    ULONG FragmentCount;
+    ULONG64 Outstanding;        /* 尚未结算的 fragment 数 */
+    ULONG Copies;               /* 锁外正在把载荷写进 SRB 缓冲的 ack 数 */
+    NTSTATUS FirstStatus;
+    BOOLEAN Done;
+    LIST_ENTRY DoneLink;        /* 结算完成、等待锁外完成 SRB */
+    YD_READ_FRAGMENT Fragments[1];
+};
 
-/* One pending READ_BATCH control request. The request owns the output buffer
-   named by ResultVa and completes exactly once, when its last slot is filled,
-   when the app flushes it, or when the app cancels it. NextSlot is the index of
-   the next event to write, so it doubles as the number of events filled.
-   GroupId is the fill group its poster belongs to (see DiskDrainReadSlots). */
-typedef struct _YUME_READ_BATCH {
-    LIST_ENTRY Link;
-    YUME_SLOT_OWNER Owner;
-    UINT64 BatchId;      /* Header.TxId of the request that posted it */
-    UINT64 ResultVa;
-    UINT32 ResultCapacity;
+/* ------------------------------------------------------------------ */
+/* 读批：应用投出的输出缓冲                                                  */
+/* ------------------------------------------------------------------ */
+
+typedef struct _YD_READ_BATCH {
+    LIST_ENTRY Link;            /* 在 Target->Data.PostedReadBatches 里 */
+    YD_TARGET *Target;
+    ULONG64 BatchId;            /* TxId，SlotCount>0 时非 0 */
+    ULONG64 ResultVa;           /* Header.KernelVa */
+    ULONG Capacity;
     ULONG SlotCount;
     ULONG NextSlot;
     ULONG GroupId;
-} YUME_READ_BATCH, *PYUME_READ_BATCH;
+    UINT64 CompletionContext;
+    UINT64 Token;
+    UINT64 CompletionRoutine;
 
-/* One pending WRITE_BATCH control request. Every slot of the batch lives in the
-   request's output buffer at ResultVa + sizeof(RESULT) + i * SlotCapacity, and
-   the request completes exactly once: when its last slot is filled, when the
-   app flushes it, or when the app cancels it. NextSlot is the index of the next
-   slot to write, so it doubles as the number of slots that carry data. */
-typedef struct _YUME_WRITE_BATCH {
-    LIST_ENTRY Link;
-    YUME_SLOT_OWNER Owner;
-    UINT64 BatchId;      /* Header.TxId of the request that posted it */
-    UINT64 ResultVa;
-    UINT32 ResultCapacity;
+    /* 结算快照：retire 时在锁内写好，完成在锁外。 */
+    BOOLEAN Retired;
+    BOOLEAN ResultIdle;
+    ULONG ResultEventCount;
+    ULONG ResultPending;
+    NTSTATUS ResultStatus;
+    ULONG AckFailureCount;
+    NTSTATUS AckFailureStatus;
+} YD_READ_BATCH;
+
+/* ------------------------------------------------------------------ */
+/* 写：一个 WRITE SRB 一个 EventId，按槽容量切成 seq fragment               */
+/* ------------------------------------------------------------------ */
+
+typedef struct _YD_WRITE_JOB {
+    LIST_ENTRY Link;            /* 在 Target->Data.PendingWriteList 里；Queued 为真时有效 */
+    YD_TARGET *Target;
+    PSTORAGE_REQUEST_BLOCK Srb;
+    ULONG64 EventId;
+    ULONG64 Lba;
+    ULONG TotalBytes;
+    ULONG PayloadBytes;         /* 每片字节数；首次填槽时确定 */
+    ULONG TotalSeq;             /* 0 表示尚未切片 */
+    ULONG NextIssueSeq;
+    ULONG AckedCount;
+    ULONG DrainFragments;       /* 锁外正在把 payload 写进批缓冲的片段数 */
+    ULONG DirectCopiesPending;  /* 锁外正在做的 DIRECT ack 拷贝数 */
+    ULONG64 FillBatchId;        /* 正在填充的批：一片没填完前保持同一批 */
+    PUCHAR AckBitmap;
+    ULONG AckBits;
+    NTSTATUS FinalStatus;
+    BOOLEAN Queued;
+    BOOLEAN Completed;          /* 完成权已经有人认领 */
+    LIST_ENTRY DoneLink;
+} YD_WRITE_JOB;
+
+typedef struct _YD_WRITE_BATCH {
+    LIST_ENTRY Link;            /* 在 Target->Data.PostedWriteBatches 里 */
+    YD_TARGET *Target;
+    ULONG64 BatchId;
+    ULONG64 ResultVa;
+    ULONG Capacity;
     ULONG SlotCount;
     ULONG SlotCapacity;
+    ULONG PayloadCapacity;      /* SlotCapacity - 48，向下取整到扇区 */
     ULONG NextSlot;
-    /* 已占位、payload 还在写的槽数。批留在投递表里继续收写，只有这个计数
-       归零时才能完成，否则应用可能拿到还没落地的槽。 */
-    ULONG InFlight;
-    /* PendingWrites 在批刚填满时的快照。完成时队列多半已经被排空，用它把
-       「还有多少写等着」如实报给应用的 AIMD，否则批永远长不大。 */
-    ULONG PendingAtFull;
+    ULONG InFlight;             /* 锁外正在写 payload 的片段数 */
     ULONG GroupId;
+    UINT64 CompletionContext;
+    UINT64 Token;
+    UINT64 CompletionRoutine;
     BOOLEAN FlushRequested;
     BOOLEAN CancelRequested;
-    BOOLEAN Failed;
-} YUME_WRITE_BATCH, *PYUME_WRITE_BATCH;
 
-typedef struct _YUME_DISK_QUEUE_STATE {
-    KSPIN_LOCK ReadQueueLock;
-    KSPIN_LOCK WriteQueueLock;
-    LIST_ENTRY PostedReadBatches;
-    LIST_ENTRY PendingReads;
-    LIST_ENTRY PostedWriteBatches;
-    LIST_ENTRY PendingWrites;
-    ULONG PendingReadCount;
-    ULONG PendingWriteCount;
-    ULONG WriteSlotPayloadBytes;
-    /* Group that was last served by DiskDrainReadSlots, so the next read goes
-       to a different group and every worker keeps getting its share. */
-    ULONG LastReadGroup;
-} YUME_DISK_QUEUE_STATE, *PYUME_DISK_QUEUE_STATE;
+    /* 结算快照：retire 时在锁内写好，完成在锁外。 */
+    BOOLEAN Retired;
+    ULONG ResultFilled;
+    ULONG ResultPending;
+    NTSTATUS ResultStatus;
+    ULONG AckFailureCount;
+    NTSTATUS AckFailureStatus;
+} YD_WRITE_BATCH;
 
-typedef struct _YUME_DISK_EVENT_SLOT_STATE {
-    KSPIN_LOCK Lock;
-    PSTORAGE_REQUEST_BLOCK PendingSrb;
-    UINT64 PendingToken;
-    UINT64 PendingCompletionContext;
-    UINT64 PendingCompletionRoutine;
-    UINT64 SlotId;
-    UINT64 KernelVa;
-    UINT32 Capacity;
-} YUME_DISK_EVENT_SLOT_STATE, *PYUME_DISK_EVENT_SLOT_STATE;
+/* ------------------------------------------------------------------ */
+/* 事件槽                                                              */
+/* ------------------------------------------------------------------ */
 
-/* Queue depth advertised for each virtual LUN. */
-#define YUMEDISK_MAX_QUEUE_DEPTH 64u
-
-/* 每盘直接媒体 I/O 的队列和 worker。多盘不能共享 adapter 级数据面队列：
-   一个盘等待介质页时，其它盘的 worker 仍要继续推进。线程按需启动：建盘
-   给出 section 视图时（或第一次直写到达时）用 InterlockedCompareExchange
-   选出唯一一个排 work item 的调用者，work item 在 PASSIVE_LEVEL 建线程
-   （CreateDisk 可能跑在 HwStartIo 的 DISPATCH_LEVEL，不能直接建线程）。
-   target 复用时沿用同一个 worker，卸载时统一停止。 */
-#define YUME_MEDIA_WORKER_NONE 0
-#define YUME_MEDIA_WORKER_CREATING 1
-#define YUME_MEDIA_WORKER_READY 2
-
-typedef struct _YUME_DISK_MEDIA_WORKER {
-    PVOID DeviceExtension;
-    ULONG TargetId;
-    KSPIN_LOCK QueueLock;
-    /* 真正访问介质视图的拷贝闸门。worker 在锁定页之后、RtlCopyMemory 之前
-       取这把锁，reset 在标完 Aborted 后也取一次：两者必有一个先拿到锁。
-       worker 先拿到时 reset 等这次拷贝结束才返回；reset 先拿到时 worker
-       醒来后在闸门内看到 Aborted，不再碰介质。锁内只做一次已锁页的拷贝，
-       不嵌套 QueueLock/WriteQueueLock，锁顺序保持独立。 */
-    KSPIN_LOCK CopyLock;
-    /* 正在锁外执行 DIRECT ACK 拷贝的写请求链，经 YUME_WRITE_REQUEST.CopyLink
-       挂入，只在请求的 DirectCopiesPending > 0 期间存在。ACK 在提交者进程
-       上下文里把宿主映射载荷写进介质，不能像 worker 拷贝那样用 CopyLock 把
-       IRQL 抬到 DISPATCH，所以 reset 不抢锁，而是等这些请求的拷贝计数归零。
-       这条链由 Disk->Queue.WriteQueueLock 保护（不是 Media.QueueLock）：
-       DirectCopiesPending 的增减、请求从 PendingWrites 的摘除、以及 reset 的
-       水位扫描都在同一把锁下，reset 不会漏掉“已决定拷贝、还没开始拷”的窗口。
-       target 复用不清这条链：旧实例的请求即使已经离开 PendingWrites，也留在
-       这里直到最后一个拷贝结束；等待端按请求的 EventId 水位过滤，复位之后才
-       被应用的写（EventId 更大）不会算进上一次等待。
-       请求离开这条链（DirectCopiesPending 归零）时，结算点在 WriteQueueLock
-       内调用 DiskSignalDirectCopyProgress 唤醒等待方；屏障没有 deadline，
-       推进方就是这里。 */
-    LIST_ENTRY DirectCopyRequests;
-    /* worker 对队头只标记 Started 而不摘下，拷贝完成后才摘除：排空水位
-       检查因此能看到正在拷贝的那一笔。 */
-    LIST_ENTRY Queue;
-    KEVENT Event;
-    HANDLE ThreadHandle;
-    PVOID ThreadObject;
-    volatile LONG Stop;
-    /* adapter 卸载开始后置位，本代设备不再创建 worker：停止路径已经把
-       State 归零，若此时还有一笔迟到的直写进来，DiskMediaTryServe 会退回
-       批量路径，而不是重新拉起线程。 */
-    volatile LONG Shutdown;
-    volatile LONG State;
-    /* 建线程的 work item 和它的完成信号。State 停在 CREATING 时，停止
-       路径等 StartEvent，避免 work item 在 worker 停掉之后才建出线程。 */
-    WORK_QUEUE_ITEM StartWork;
-    KEVENT StartEvent;
-} YUME_DISK_MEDIA_WORKER, *PYUME_DISK_MEDIA_WORKER;
-
-/* 每个 target 的生命周期状态。它是 Present / Removing 的唯一来源：
-   - Present  == (State == YumeTargetReady)
-   - Removing == (State == YumeTargetRemoving || State == YumeTargetAbandoned)
-   状态只在作业执行体里转移（见 core/job.c），写入一律在 InstanceLock 内。
-   读入口可以在任何 IRQL 直接读（对齐的 LONG 读是原子的）。 */
-typedef enum _YUME_TARGET_STATE {
-    YumeTargetEmpty = 0,   /* 没有盘，没有作业 */
-    YumeTargetCreating,    /* 建盘作业执行中 */
-    YumeTargetReady,       /* 盘可用 */
-    YumeTargetRemoving,    /* 拆盘作业执行中 */
-    YumeTargetAbandoned,   /* 适配器停止/意外移除，等待清空 */
-} YUME_TARGET_STATE;
-
-typedef struct _YUME_DISK {
-    UINT64 Size;
-    KSPIN_LOCK BufferLock;
-    YUME_DISK_QUEUE_STATE Queue;
-    YUME_DISK_EVENT_SLOT_STATE EventSlot;
-    YUME_DISK_MEDIA_WORKER Media;
-    UINT64 SectorCount;
-    UINT32 SectorSize;
-    UINT32 ReadSplitBytes;
-    /* Media section mapped into system space. When MediaBase is set, read and
-       write SRBs are served from this view instead of the batch queue. The
-       view stays pageable; the per-disk PASSIVE_LEVEL media worker probes and
-       locks the touched pages before each copy. MediaRundown keeps the view
-       alive until every direct I/O has left. */
-    PVOID MediaBase;
-    /* Bytes covered by the mapped view. */
-    UINT64 MediaSize;
-    EX_RUNDOWN_REF MediaRundown;
-    /* 视图拆除拆成两段：DiskDetachDiskStorage 只清 MediaBase/MediaSize 并
-       返回旧基址，任何 IRQL 都安全；等 rundown 排空、MmUnmapViewInSystemSpace
-       和 ExReInitializeRundownProtection 都要求 PASSIVE，由下面这个每盘
-       work item 完成。HwStartIo 跑在 DISPATCH，调用链里不能再出现那两个
-       PASSIVE-only API。
-
-       已摘下、还没释放的视图按 detach 顺序挂在 PendingMediaViews 上，由
-       PendingMediaLock 保护；同一盘最多只有一个 work item 在排队或运行
-       （StorageReleaseQueued），其余 detach 只挂链，由它顺序排空。
-       StorageReleaseShutdown 在 adapter 卸载时置位：此后新 detach 只挂链、
-       不再排 work item，残留视图由 DiskShutdownTargetStorage 在 PASSIVE
-       同步排空。
-
-       锁顺序：Detach 只取 BufferLock；挂链/取基址只取 PendingMediaLock；
-       真正等待 rundown 时两把锁都不持有。释放 work item 的信号在
-       PendingMediaLock 内发出，卸载等待方在同一把锁内观察 Queued，因此
-       不会丢掉“work item 正在收尾”的唤醒。 */
-    WORK_QUEUE_ITEM StorageReleaseWork;
-    KEVENT StorageReleaseEvent;
-    LIST_ENTRY PendingMediaViews;
-    KSPIN_LOCK PendingMediaLock;
-    volatile LONG StorageReleaseQueued;
-    volatile LONG StorageReleaseShutdown;
-    /* work item 回调反查 adapter 上下文：YUME_DISK 嵌在
-       DEVICE_CONTEXT.Disk[] 里，没有现成的反向指针。 */
-    PVOID DeviceExtension;
-    BOOLEAN Configured;
-    /* 生命周期状态。Present / Removing 由它派生，不再单独维护；写入只在
-       作业执行体里进行，且一律在 InstanceLock 内。 */
-    volatile LONG State;
-    /* 实例号：每次 CreateDisk 复用 target 时递增。按 TargetId 异步到达的
-       结算、事件投递和弹出清理先在 InstanceLock 下取快照/复查；旧实例的
-       迟到操作看到实例号已变，只完成自己持有的对象，不再改动新盘的队列
-       和事件。 */
-    KSPIN_LOCK InstanceLock;
-    volatile LONG64 Instance;
-    /* 系统已经枚举到这个实例（INQUIRY / PnP start）。PnP 移除通知和 SCSI
-       INQUIRY 都不带实例号，驱动无法从通知本身知道它属于哪一代实例；这条
-       契约是唯一依据：CreateDisk 递增实例号时在这里清 0，之后第一次
-       INQUIRY / PnP start 重新置 1，所以“在新实例被枚举之前到达的移除
-       通知属于上一个实例”。全部写入（重置和置位）都在 InstanceLock 内完成，
-       读方在同一把锁内连同实例号一起取快照：看到的永远是某一代实例的确定
-       状态，不会读到复位与置位交错的中间态。
-       已知边界：旧实例迟到的 INQUIRY 与新实例的第一次枚举在协议上不可区分，
-       两者落到同一个标志位；这是 PnP 通知不带实例号带来的，本层不另加推理。 */
-    volatile LONG SystemConfirmed;
-    /* 弹出（START STOP UNIT, LoEj=1）已经在等待排空和接管 ack：新写在这里
-       被拒绝，排空计数因此只会减少，弹出不会被持续到达的写拖住。成功后
-       保留到 target 被移除或重置；失败时在完成 SRB 之前清除，重试不会被
-       上一次完成抹掉。 */
-    volatile LONG EjectPending;
-    /* reset/abort 期间的直写暂停计数：大于 0 时新的直接媒体写不再入队，
-       已入队的由 DiskAbortTargetPending 摘除。和 EjectPending 分开，reset
-       的暂停/恢复因此不会误清一次正在进行的弹出。由 WriteQueueLock 保护；
-       写入口在锁外做一次快速拒绝时需要读它，所以标成 volatile，
-       WriteQueueLock 内的复查仍是最终判定。 */
-    volatile LONG DirectWritePause;
-    BOOLEAN ReadOnly;
-    BOOLEAN PendingDataChangedUa;
-    /* 没有挂起的 event slot 时按 EventKind 分别记录，应用下一次投递 slot 时
-       先交付 StopPending 再交付 TargetRemoved，两者不会互相覆盖。
-       PendingStopEventAttempt 是这条 latch 的 StopPending attempt，交付时
-       写进 YUMEDISK_DISK_EVENT.Flags。由 EventSlot.Lock 保护。 */
-    volatile LONG PendingStopEvent;
-    LONG PendingStopEventStatus;
-    LONG PendingStopEventAttempt;
-    volatile LONG PendingTargetRemoved;
-    LONG PendingTargetRemovedStatus;
-    /* 弹出接管 attempt 号：每次 DiskWaitStopAck 开始时递增，写进
-       StopPending 的 Flags。应用回 AdoptStagingAck 时把该编号放在
-       Reserved 里；只有与当前等待的编号一致才接受，上一次超时后才到的
-       ack 不会落进新一次的 3 秒窗口。跨 target 复用单调递增，不清零。
-       由 EventSlot.Lock 保护。 */
-    volatile LONG StopAttempt;
-    /* START STOP UNIT(LoEj=1) 的停止等待：flush worker 排空在途写后交付
-       StopPending，应用回 AdoptStagingAck 时置 AdoptAckStatus 并 SetEvent。
-       StopAckWaiting 只在 worker 等 ack 的窗口里为 1，迟到的 ack 不会改变状态。 */
-    KEVENT AdoptAckEvent;
-    volatile LONG AdoptAckStatus;
-    volatile LONG StopAckWaiting;
-} YUME_DISK, *PYUME_DISK;
-
-/* 弹出等待期间新写一律失败：批量写入口与直写入口读同一个字段。 */
-static __inline
-BOOLEAN
-DiskIsEjectPending(
-    _In_ const PYUME_DISK Disk
-)
-{
-    return Disk->EjectPending != 0;
-}
-
-/* Present / Removing 的派生读法：State 是唯一来源。 */
-static __inline
-BOOLEAN
-DiskIsPresent(
-    _In_ const PYUME_DISK Disk
-)
-{
-    return Disk->State == YumeTargetReady;
-}
-
-static __inline
-BOOLEAN
-DiskIsRemoving(
-    _In_ const PYUME_DISK Disk
-)
-{
-    return Disk->State == YumeTargetRemoving ||
-           Disk->State == YumeTargetAbandoned;
-}
-
-/* 零表示“不校验实例”，只用于 session close / bus reset 这类覆盖全部 target
-   的路径。CreateDisk 之后实例号从 1 开始，所以 0 不会和真实实例冲突。 */
-static __inline
-UINT64
-DiskSnapshotInstance(
-    _In_ const PYUME_DISK Disk
-)
-{
-    return (UINT64)InterlockedCompareExchange64(
-        (volatile LONG64*)&Disk->Instance, 0, 0);
-}
-
-static __inline
-BOOLEAN
-DiskInstanceIsCurrent(
-    _In_ const PYUME_DISK Disk,
-    _In_ UINT64 Instance
-)
-{
-    if (Instance == 0ull) {
-        return TRUE;
-    }
-
-    return DiskSnapshotInstance(Disk) == Instance;
-}
-
-#define YUME_FLUSH_ALL_TARGETS 0xFFFFFFFFu
-
-/* SYNCHRONIZE CACHE / SRB_FUNCTION_FLUSH 排队项：flush 要等该 target 已接收的
-   写全部被应用 ack，不能在 HwStartIo 里阻塞，所以交给常驻 flush worker。
-   Stop 为 TRUE 时是弹出请求（START STOP UNIT, LoEj=1）：同一 worker 先等
-   在途写排空，再交付 StopPending 事件并等 AdoptStagingAck，最后完成 SRB。 */
-typedef struct _YUME_FLUSH_REQUEST {
-    LIST_ENTRY Link;
-    PVOID Srb;
-    ULONG TargetId;
-    ULONG TimeoutMs;
-    /* 入队时 NextEventId 的水位：只等这个编号之前的写被应用 ack，之后到达
-       的写不会拖住本次 flush。批量写用 EventId，直接媒体写用 DirectSeq，
-       两者来自同一个计数器。 */
-    UINT64 WatermarkEventId;
-    /* 入队时的 target 实例号：worker 异步交付 StopPending、清 EjectPending
-       之前用它复查 target 是否已经被复用；DIRECT ACK 屏障也用它区分
-       “这次 reset 保护的旧实例”和复用之后新实例的拷贝。 */
-    UINT64 Instance;
-    /* DIRECT ACK 屏障的写事件水位：只等 EventId 不大于该值的锁外拷贝。
-       单 target reset 在 DirectWritePause++ 的同一个 WriteQueueLock 临界区里
-       取这个水位，之后才摘除/结算；总线 reset 先暂停所有 target 再取一次
-       全局水位。之后才被接受的写（EventId 更大）不会拖住本次等待。批量写
-       和直接媒体写共用同一个 NextEventId。 */
-    UINT64 CopyWatermark;
-    BOOLEAN Stop;
-    /* reset/abort 的 DIRECT ACK 拷贝屏障：flush worker 在 PASSIVE 上等该
-       target 的旧实例拷贝结束，再完成 reset SRB。这段拷贝由驱动自己同步
-       执行、有界，所以没有 deadline：完成方在请求离开 DirectCopyRequests
-       时给出确定信号（事件）。只有 IRQL 不允许等待时按失败完成。 */
-    BOOLEAN WaitDirectAckCopies;
-} YUME_FLUSH_REQUEST, *PYUME_FLUSH_REQUEST;
-
-/* One direct media SRB waiting for the per-disk PASSIVE_LEVEL media worker.
-   The view is pageable, so it cannot be copied in HwStartIo. */
-typedef struct _YUME_MEDIA_REQUEST {
-    LIST_ENTRY Link;
-    PSTORAGE_REQUEST_BLOCK Srb;
-    UCHAR TargetId;
-    BOOLEAN Write;
-    /* worker 已经取走队头开始处理：reset/abort 只摘除还没开始的请求，
-       已经开始的那笔由 worker 自己结算。由 Media.QueueLock 保护。 */
-    BOOLEAN Started;
-    /* reset 要求这笔已 Started 的请求停止：worker 在锁定页之后、真正拷贝
-       之前于 CopyLock 内复查；置位时跳过拷贝，按 STATUS_CANCELLED 完成。
-       reset 先置位再取 CopyLock，因此置位后 worker 不可能再开始新的拷贝。
-       用 Interlocked 写、CopyLock 内 Interlocked 读，避免与 worker 的闸门
-       检查之间出现可见性窗口。 */
-    volatile LONG Aborted;
-    UINT64 Instance;
-    UINT64 Lba;
-    ULONG DataLength;
-    /* 写请求的单调序号，和 YUME_FLUSH_REQUEST.WatermarkEventId 来自同一个
-       计数器；读请求为 0。由 Media.QueueLock 保护。 */
-    UINT64 DirectSeq;
-} YUME_MEDIA_REQUEST, *PYUME_MEDIA_REQUEST;
-
-/* 生命周期作业。每 adapter 一个 PASSIVE worker 串行执行；提交方只入队，
-   不等待。SRB 作业由 worker 在完成后 RequestComplete；非 SRB 调用方（下一轮
-   HwUnitControl 那种 PASSIVE 上下文）用 Done 事件等自己的作业。
-   YumeJobSystemRemove 留给 PnP 接线（下一轮）：目前只有 kind 和 Event
-   字段，没有执行体和提交入口。 */
-typedef enum _YUME_JOB_KIND {
-    YumeJobCreate = 0,
-    YumeJobRemove,
-    YumeJobRemoveAll,
-    YumeJobSystemRemove,
-} YUME_JOB_KIND;
-
-typedef struct _YUME_JOB {
-    LIST_ENTRY Link;
-    YUME_JOB_KIND Kind;
-    UINT32 TargetId;
-    /* SRB 作业：SRB 在挂起期间由 miniport 持有，数据缓冲一直有效，执行时
-       直接从 Srb->DataBuffer 取 message，不做副本。worker 完成后调用
-       StorPortNotification(RequestComplete) 并释放作业。 */
-    PSTORAGE_REQUEST_BLOCK Srb;
-    struct _DEVICE_CONTEXT* Extension;
-    /* 系统移除要交付的事件（YumeJobSystemRemove 用）。 */
-    YUMEDISK_DISK_EVENT Event;
+typedef struct _YD_EVENT_DONE {
+    BOOLEAN Valid;
+    UINT64 CompletionContext;
+    UINT64 Token;
+    UINT64 CompletionRoutine;
     NTSTATUS Status;
-    /* 非 SRB 调用方等这个；SRB 作业为 NULL。 */
-    PKEVENT Done;
-} YUME_JOB, *PYUME_JOB;
+} YD_EVENT_DONE;
 
-/* RunningJobKind 的“没有作业在执行”哨兵。作业 Kind 从 0 开始，不能借用。 */
-#define YUME_JOB_NONE (-1)
+typedef struct _YD_EVENT_SLOT {
+    BOOLEAN Pending;
+    ULONG64 KernelVa;
+    ULONG Capacity;
+    UINT64 CompletionContext;
+    UINT64 Token;
+    UINT64 CompletionRoutine;
 
-/* 队列深度：并发作业数受同时挂起的生命周期 IOCTL 数限制（StorPort 的请求
-   深度）。正常到不了这个上限；真到了说明有 bug，按资源不足拒绝。 */
-#define YUME_JOB_MAX_QUEUE_DEPTH 64u
+    BOOLEAN StopPendingLatched;
+    ULONG StopPendingAttempt;
+    BOOLEAN TargetRemovedLatched;
+} YD_EVENT_SLOT;
 
-typedef struct _DEVICE_CONTEXT {
-    KSPIN_LOCK SessionLock;
-    /* Direct control endpoint handed over by YumeDiskKMDF, see
-       YUMEDISK_CONTROL_ENDPOINT. Guarded by ControlEndpointLock. */
-    KSPIN_LOCK ControlEndpointLock;
-    UINT64 ControlCompletionRoutine;
-    /* 会话关闭已经开始：新的直接端点提交一律拒绝，已有的 owner 由
-       RemoveAllDisks(close) 完成。和 ControlCompletionRoutine 同锁保护。 */
-    volatile LONG ControlEndpointClosing;
-    ULONG MaxTargets;
-    /* flush worker */
-    KSPIN_LOCK FlushLock;
+/* ------------------------------------------------------------------ */
+/* 介质直通                                                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct _YD_MEDIA_REQUEST {
+    LIST_ENTRY Link;            /* 在 Target->Media.Queue 里，Started 前有效 */
+    PSTORAGE_REQUEST_BLOCK Srb;
+    ULONG64 DirectSeq;
+    ULONG64 Offset;
+    ULONG Length;
+    BOOLEAN IsWrite;
+    BOOLEAN Started;
+    BOOLEAN Aborted;
+} YD_MEDIA_REQUEST;
+
+/* ------------------------------------------------------------------ */
+/* 生命周期命令 / 控制器邮箱                                              */
+/* ------------------------------------------------------------------ */
+
+typedef enum _YD_JOB_KIND {
+    YdJobCreate = 0,
+    YdJobRemove,
+    YdJobRemoveAll,
+    YdJobSystemRemove
+} YD_JOB_KIND;
+
+typedef struct _YD_JOB YD_JOB;
+
+/* 队列单元：每个 target 队列里放一条。RemoveAll 一个作业对应 YD_MAX_TARGETS
+   个单元，共享同一个 YD_JOB（Refs 计数决定何时完成 SRB）。 */
+typedef struct _YD_JOB_ENTRY {
+    LIST_ENTRY Link;            /* Target->JobQueue 或 Target->RemoveWaiters */
+    YD_JOB *Job;
+    ULONG TargetId;
+} YD_JOB_ENTRY;
+
+typedef struct _YD_JOB {
+    YD_JOB_KIND Kind;
+    ULONG TargetId;             /* RemoveAll 为 YD_ALL_TARGETS */
+    ULONG64 SessionId;          /* 提交时的会话号；关闭清扫作业豁免 */
+    BOOLEAN CloseSession;
+    BOOLEAN WaitForCompletion;
+    BOOLEAN Ioctl;              /* SRB 是 IOCTL_SCSI_MINIPORT 请求，完成时要写响应头 */
+    YUMEDISK_CREATE_DISK Create;
+    PSTORAGE_REQUEST_BLOCK Srb;
+    KEVENT DoneEvent;
+    NTSTATUS Result;
+    YD_JOB_ENTRY *Entries;
+    ULONG EntryCount;
+    volatile LONG Refs;         /* 尚未完成的队列单元数 */
+} YD_JOB;
+
+typedef enum _YD_FLUSH_KIND {
+    YdFlushKindFlush = 0,       /* SYNCHRONIZE CACHE / SRB_FUNCTION_FLUSH */
+    YdFlushKindEject,           /* START STOP UNIT(LoEj=1) */
+    YdFlushKindResetBarrier     /* reset 的 DIRECT 拷贝屏障 */
+} YD_FLUSH_KIND;
+
+typedef struct _YD_FLUSH_JOB {
+    LIST_ENTRY Link;
+    YD_FLUSH_KIND Kind;
+    ULONG TargetId;             /* 0..254，或 YD_ALL_TARGETS */
+    ULONG Targets[8];           /* target 位图：flush 覆盖 / reset barrier 覆盖 */
+    PSTORAGE_REQUEST_BLOCK Srb;
+    ULONG64 Watermark[YD_MAX_TARGETS];
+    BOOLEAN NoFlush;
+} YD_FLUSH_JOB;
+
+#define YD_ALL_TARGETS 0xffffffffUL
+
+/* ------------------------------------------------------------------ */
+/* 每 target 的三个模块：状态与计数是模块私有的，只有模块自己写。            */
+/* 控制器只发命令（ResetLocked / Close / Stop）、收自己的 Terminated 位。    */
+/* ------------------------------------------------------------------ */
+
+typedef enum _YD_MODULE_STATE {
+    YdModuleRunning = 0,
+    YdModuleClosing,
+    YdModuleClosed
+} YD_MODULE_STATE;
+
+typedef enum _YD_MEDIA_STATE {
+    YdMediaRunning = 0,
+    YdMediaStopping,
+    YdMediaStopped
+} YD_MEDIA_STATE;
+
+/* 数据面：读 / 写 / DIRECT 拷贝 / 排水片段。 */
+typedef struct _YD_DATA_MODULE {
+    YD_MODULE_STATE State;
+    ULONG Reads;                /* 未结算的读 fragment 数 */
+    ULONG UnissuedReads;        /* 其中还没有槽的 */
+    ULONG Writes;               /* 还在 PendingWriteList 里的写请求数 */
+    ULONG Drains;               /* 锁外正在写 payload 的排水片段数 */
+    ULONG Copies;               /* 锁外 DIRECT ack 拷贝数 */
+    ULONG ReadGroupCursor;      /* 读批按 GroupId 轮转的游标 */
+
+    LIST_ENTRY PostedReadBatches;
+    LIST_ENTRY PendingReadList;
+    LIST_ENTRY PostedWriteBatches;
+    LIST_ENTRY PendingWriteList;
+} YD_DATA_MODULE;
+
+/* 事件面：事件槽 + 两个 latch。 */
+typedef struct _YD_EVENT_MODULE {
+    YD_MODULE_STATE State;
+    ULONG Pending;              /* 挂起的事件槽数（0/1） */
+    YD_EVENT_SLOT Slot;
+} YD_EVENT_MODULE;
+
+/* 媒体：每盘一个 PASSIVE 线程 + 媒体队列 + 视图（映射/解映射归本模块）。 */
+typedef struct _YD_MEDIA_MODULE {
+    YD_MEDIA_STATE State;
+    ULONG Pending;              /* 媒体 worker 持有的请求数 */
+
+    LIST_ENTRY Queue;
+    KEVENT Wake;
+    KEVENT Exit;                /* worker 退出前置位；adapter 卸载用它收位 */
+    BOOLEAN WorkerReady;        /* 准入闸门：worker 在跑且接受新请求 */
+    BOOLEAN WorkerLive;         /* 线程存在（可能正在停止） */
+    NTSTATUS CloseStatus;       /* BeginClose 记录：剩余请求按它完成 */
+    YD_VIEW View;               /* 建盘映射的 section 视图，worker 退出前自己解映射 */
+} YD_MEDIA_MODULE;
+
+/* ------------------------------------------------------------------ */
+/* target 状态表（同一把 TargetLock 保护）+ 三块模块私有状态                 */
+/* ------------------------------------------------------------------ */
+
+struct _YD_TARGET {
+    YD_ADAPTER *Adapter;
+    ULONG Index;
+    KSPIN_LOCK Lock;            /* TargetLock */
+
+    /* --- 状态表：只放对外事实 --- */
+    YD_LIFECYCLE Lifecycle;
+    BOOLEAN Configured;
+    BOOLEAN ReadOnly;
+    BOOLEAN SystemConfirmed;
+    BOOLEAN UaPending;
+    BOOLEAN EjectPending;
+    BOOLEAN ResetPaused;
+    ULONG SectorSize;
+    ULONG ReadSplitBytes;
+    ULONG64 SectorCount;
+
+    /* --- 弹出应答握手（状态表的一部分：attempt 与等待方） --- */
+    ULONG StopAttempt;          /* adapter 生命周期内单调递增，不随建盘/拆除归零 */
+    BOOLEAN StopAckWaiting;
+    NTSTATUS StopAckStatus;
+    KEVENT EjectAckEvent;
+
+    /* --- 控制器：每 target 一条 FIFO 作业队列（TargetLock 保护） --- */
+    LIST_ENTRY JobQueue;
+    LIST_ENTRY RemoveWaiters;   /* 正在拆除、等三块 Terminated 的队列单元 */
+
+    /* --- 三块模块的私有状态 --- */
+    YD_DATA_MODULE Data;
+    YD_EVENT_MODULE Events;
+    YD_MEDIA_MODULE Media;
+};
+
+/* ------------------------------------------------------------------ */
+/* adapter                                                             */
+/* ------------------------------------------------------------------ */
+
+struct _YD_ADAPTER {
+    BOOLEAN Initialized;
+    PVOID StorPortHandle;       /* HwDeviceExtension */
+    KSPIN_LOCK AdapterLock;     /* 控制器邮箱 / 作业槽 / 视图释放链 */
+    KSPIN_LOCK SessionLock;     /* 会话状态与端点 */
+
+    /* 控制器 */
+    ULONG64 TargetEvents[YD_MAX_TARGETS];
+    /* 控制器自己的记录：每个 target 已报过哪些 Terminated（只有控制器线程写） */
+    ULONG64 TargetTerminated[YD_MAX_TARGETS];
+    KEVENT ControllerWake;
+    KEVENT ControllerExit;
+    PETHREAD ControllerThread;
+    volatile LONG Stop;
+
+    /* flush / 弹出 / reset 屏障 worker */
     LIST_ENTRY FlushList;
-    KEVENT FlushEvent;
-    /* 写队列进度事件：写请求离开 PendingWrites、直写请求离开媒体队列、
-       或一次 DIRECT ACK 锁外拷贝结束时，结算点在持有的队列锁内 SetEvent。
-       flush worker 等排空/拷贝归零时先清事件、再检查谓词、再按剩余预算
-       等待，因此不会丢掉唤醒。事件只有 flush worker 一个等待者，清事件
-       不会把别的等待者叫醒又吃掉。
-       停止路径也 SetEvent 一次：正在等排空的 worker 要能被 FlushStop
-       立刻唤醒，而不是等满本次预算。 */
-    KEVENT FlushProgressEvent;
-    /* 总线复位（HwResetBus）内联等 DIRECT ACK 拷贝时用自己的事件：它和
-       flush worker 可能同时等同一批拷贝，各自清自己的事件，避免一方把
-       另一方的唤醒清掉。两个事件都在拷贝请求离开 DirectCopyRequests 时置位。 */
-    KEVENT DirectCopyResetEvent;
-    HANDLE FlushThreadHandle;
-    PVOID FlushThreadObject;
+    KEVENT FlushWake;
+    KEVENT FlushExit;
+    KEVENT FlushProgress;
+    PETHREAD FlushThread;
     volatile LONG FlushStop;
-    /* 生命周期作业槽：JobLock 保护 JobList/JobCount，JobEvent 唤醒唯一的
-       PASSIVE worker，JobStop 由 adapter 卸载置位。 */
-    KSPIN_LOCK JobLock;
-    LIST_ENTRY JobList;
-    ULONG JobCount;
-    KEVENT JobEvent;
-    HANDLE JobThreadHandle;
-    PVOID JobThreadObject;
-    volatile LONG JobStop;
-    /* 正在执行（已出队、还没执行完）的作业。出队时和清空时都在 JobLock
-       内写，DiskJobSlotBusy 在同一把锁里读，所以“已出队”不再等于“已结束”。
-       Kind == YUME_JOB_NONE 表示没有作业在跑；RemoveAll 覆盖所有 target，
-       其余 Kind 只覆盖 RunningJobTarget。 */
-    volatile LONG RunningJobKind;
-    volatile LONG RunningJobTarget;
-    UINT64 CurrentSessionId;
+
+    /* 会话 */
+    ULONG64 CurrentSessionId;
+    BOOLEAN EndpointAttached;
+    BOOLEAN EndpointClosing;
+    UINT64 CompletionRoutine;
+
     volatile LONG64 NextEventId;
-    YUME_DISK Disk[YUMEDISK_MAX_TARGETS];
-} DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
-/* 写队列的进度发生了变化（有写离开批量队列或媒体队列）。等待排空的
-   一方先清事件再检查谓词，所以这里的 SetEvent 不会丢。 */
-static __inline
-VOID
-DiskSignalFlushProgress(
-    _In_ PDEVICE_CONTEXT Extension
-)
-{
-    KeSetEvent(&Extension->FlushProgressEvent, IO_NO_INCREMENT, FALSE);
-}
+    YD_TARGET Targets[YD_MAX_TARGETS];
+};
 
-/* DIRECT ACK 锁外拷贝结束、请求离开 DirectCopyRequests。两个等待者各有
-   自己的事件（flush worker 的屏障、HwResetBus 的内联等待），必须都叫醒。 */
-static __inline
-VOID
-DiskSignalDirectCopyProgress(
-    _In_ PDEVICE_CONTEXT Extension
-)
+/* ------------------------------------------------------------------ */
+/* core/memory.c                                                       */
+/* ------------------------------------------------------------------ */
+
+PVOID YdAlloc(SIZE_T Bytes, ULONG Tag);
+VOID YdFree(PVOID Ptr);
+
+/* ------------------------------------------------------------------ */
+/* core/trace.c —— 临时诊断点                                           */
+/* ------------------------------------------------------------------ */
+
+#if YD_TRACE
+
+VOID YdTraceInit(VOID);
+VOID YdTraceStop(VOID);
+VOID YdTracePoint(_In_z_ const char *Site, _In_ ULONG_PTR Arg0, _In_ ULONG_PTR Arg1);
+
+#define YD_TRACE_INIT()              YdTraceInit()
+#define YD_TRACE_STOP()              YdTraceStop()
+#define YD_TRACE_ON(site)            YdTracePoint((site), 0, 0)
+#define YD_TRACE_ARG(site, a)        YdTracePoint((site), (ULONG_PTR)(a), 0)
+#define YD_TRACE_ARG2(site, a, b)    YdTracePoint((site), (ULONG_PTR)(a), (ULONG_PTR)(b))
+
+#else
+
+#define YD_TRACE_INIT()
+#define YD_TRACE_STOP()
+#define YD_TRACE_ON(site)
+#define YD_TRACE_ARG(site, a)
+#define YD_TRACE_ARG2(site, a, b)
+
+#endif
+
+/* ------------------------------------------------------------------ */
+/* core/state.c —— 转移函数（只有控制器 / 控制器的执行体调用）             */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS YdStateCommitCreate(
+    _Inout_ YD_TARGET *Target,
+    _In_ const YUMEDISK_CREATE_DISK *Create,
+    _In_ ULONG64 MediaBase,
+    _In_ ULONG64 MediaSize);
+
+BOOLEAN YdStateBeginRemove(_Inout_ YD_TARGET *Target);
+BOOLEAN YdStateFinishRemove(_Inout_ YD_TARGET *Target, _Out_ PLIST_ENTRY Waiters);
+BOOLEAN YdStateIsEmpty(_In_ YD_TARGET *Target);
+BOOLEAN YdStateIsPresent(_In_ YD_TARGET *Target);
+BOOLEAN YdStateIsRemoving(_In_ YD_TARGET *Target);
+BOOLEAN YdStateEjectPending(_In_ YD_TARGET *Target);
+
+typedef struct _YD_GEOMETRY {
+    ULONG SectorSize;
+    ULONG ReadSplitBytes;
+    ULONG64 SectorCount;
+    BOOLEAN ReadOnly;
+    BOOLEAN Present;
+} YD_GEOMETRY;
+
+VOID YdStateGetGeometry(_In_ YD_TARGET *Target, _Out_ YD_GEOMETRY *Geometry);
+VOID YdStateSetSystemConfirmed(_Inout_ YD_TARGET *Target);
+BOOLEAN YdStateNotifyDataChanged(_Inout_ YD_TARGET *Target);
+BOOLEAN YdStateConsumeUa(_Inout_ YD_TARGET *Target);
+VOID YdStateBeginEject(_Inout_ YD_TARGET *Target, _Out_ ULONG *Attempt,
+                       _Out_ ULONG64 *Watermark);
+BOOLEAN YdStateBeginEjectAnswerWait(_Inout_ YD_TARGET *Target, _In_ ULONG Attempt);
+BOOLEAN YdStateAcceptEjectAnswer(_Inout_ YD_TARGET *Target, _In_ ULONG Attempt,
+                                 _In_ NTSTATUS Status);
+NTSTATUS YdStateEjectAnswerStatus(_In_ YD_TARGET *Target);
+VOID YdStateFinishEject(_Inout_ YD_TARGET *Target, _In_ BOOLEAN Success);
+VOID YdStateBeginReset(_Inout_ YD_TARGET *Target);
+VOID YdStateEndReset(_Inout_ YD_TARGET *Target);
+
+/* 聚合信号（mainline §13）：计数变化后重算聚合，等方只等这一个信号。 */
+VOID YdStateSignalProgress(_Inout_ YD_TARGET *Target);
+VOID YdStateSignalProgressLocked(_Inout_ YD_TARGET *Target);
+
+/* ------------------------------------------------------------------ */
+/* core/controller.c                                                   */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS YdControllerStart(_Inout_ YD_ADAPTER *Adapter);
+VOID YdControllerStop(_Inout_ YD_ADAPTER *Adapter);
+NTSTATUS YdControllerPrepareJob(_Inout_ YD_ADAPTER *Adapter, _Inout_ YD_JOB *Job);
+NTSTATUS YdControllerSubmitJob(_Inout_ YD_ADAPTER *Adapter, _In_ YD_JOB *Job);
+YD_JOB *YdJobAllocate(_Inout_ YD_ADAPTER *Adapter);
+VOID YdJobFree(_Inout_ YD_ADAPTER *Adapter, _Inout_ YD_JOB *Job);
+VOID YdControllerNotify(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG TargetId, _In_ ULONG64 Bits);
+VOID YdControllerKickQueue(_Inout_ YD_ADAPTER *Adapter);
+
+/* ------------------------------------------------------------------ */
+/* queue/lifecycle/pending.c —— 数据面模块的生命周期                        */
+/* 计数与状态只由本模块（read/read.c、read/batch.c、write/*.c）写。          */
+/* ------------------------------------------------------------------ */
+
+VOID YdDataInit(_Inout_ YD_TARGET *Target);          /* 适配器初始化，无并发 */
+VOID YdDataResetLocked(_Inout_ YD_TARGET *Target);   /* 建盘提交时由状态表在锁内调用 */
+VOID YdDataClose(_Inout_ YD_TARGET *Target, _In_ NTSTATUS Status);
+VOID YdDataMaybeTerminate(_Inout_ YD_TARGET *Target); /* 模块内：结算点报告清空 */
+VOID YdDataSweepTarget(_Inout_ YD_TARGET *Target, _In_ NTSTATUS Status);
+VOID YdDataSweepAll(_Inout_ YD_ADAPTER *Adapter, _In_ NTSTATUS Status);
+BOOLEAN YdDataIdle(_In_ YD_TARGET *Target);          /* Drains / Copies 归零 */
+BOOLEAN YdDataFlushDrained(_In_ YD_TARGET *Target, _In_ ULONG64 Watermark);
+
+/* ------------------------------------------------------------------ */
+/* queue/lifecycle/flush.c                                             */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS YdFlushStart(_Inout_ YD_ADAPTER *Adapter);
+VOID YdFlushStop(_Inout_ YD_ADAPTER *Adapter);
+NTSTATUS YdFlushSubmit(_Inout_ YD_ADAPTER *Adapter, _In_ YD_FLUSH_JOB *Job);
+YD_FLUSH_JOB *YdFlushJobAllocate(_Inout_ YD_ADAPTER *Adapter);
+VOID YdFlushJobFree(_Inout_ YD_ADAPTER *Adapter, _Inout_ YD_FLUSH_JOB *Job);
+VOID YdFlushSignalProgress(_Inout_ YD_ADAPTER *Adapter);
+BOOLEAN YdFlushCopiesDrained(_Inout_ YD_ADAPTER *Adapter, _In_ const ULONG *Set);
+
+/* ------------------------------------------------------------------ */
+/* queue/lifecycle/reset.c                                             */
+/* ------------------------------------------------------------------ */
+
+BOOLEAN YdResetTargets(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_ const ULONG *Set,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb);
+
+/* ------------------------------------------------------------------ */
+/* queue/read/read.c + queue/read/batch.c                              */
+/* ------------------------------------------------------------------ */
+
+BOOLEAN YdReadQueue(_Inout_ YD_TARGET *Target, _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+                    _In_ ULONG64 Lba);
+NTSTATUS YdReadBatchSubmit(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize,
+    _In_ UINT64 CompletionContext,
+    _In_ UINT64 Token,
+    _In_ UINT64 CompletionRoutine);
+BOOLEAN YdReadCancelBatch(_Inout_ YD_TARGET *Target, _In_ ULONG64 BatchId, _In_ NTSTATUS Status);
+BOOLEAN YdReadFillLocked(_Inout_ YD_TARGET *Target, _Inout_ PLIST_ENTRY Completed);
+VOID YdReadCompleteRetired(_Inout_ PLIST_ENTRY Completed);
+VOID YdReadCompleteJobs(_Inout_ PLIST_ENTRY Completed);
+VOID YdReadFailJob(_Inout_ YD_TARGET *Target, _Inout_ YD_READ_JOB *Job, _In_ NTSTATUS Status);
+
+/* ------------------------------------------------------------------ */
+/* queue/write/write.c + write/batch.c + write/ack.c                   */
+/* ------------------------------------------------------------------ */
+
+BOOLEAN YdWriteQueue(_Inout_ YD_TARGET *Target, _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+                     _In_ ULONG64 Lba);
+BOOLEAN YdWriteCancelBatch(_Inout_ YD_TARGET *Target, _In_ ULONG64 BatchId, _In_ NTSTATUS Status);
+VOID YdWriteDrain(_Inout_ YD_TARGET *Target, _Inout_ PLIST_ENTRY DoneBatches,
+                  _Inout_ PLIST_ENTRY DoneJobs);
+VOID YdWriteCompleteBatches(_Inout_ PLIST_ENTRY Done);
+VOID YdWriteCompleteJobs(_Inout_ PLIST_ENTRY Done);
+VOID YdWriteCompleteJob(_Inout_ YD_WRITE_JOB *Job);
+VOID YdWriteMaybeCompleteLocked(_Inout_ YD_TARGET *Target, _Inout_ YD_WRITE_JOB *Job,
+                                _Inout_ PLIST_ENTRY DoneJobs);
+VOID YdWriteSweepLocked(_Inout_ YD_TARGET *Target, _In_ NTSTATUS Status,
+                        _Inout_ PLIST_ENTRY DoneBatches, _Inout_ PLIST_ENTRY DoneJobs);
+BOOLEAN YdWriteBatchCancelLocked(_Inout_ YD_TARGET *Target, _In_ ULONG64 BatchId,
+                                 _In_ NTSTATUS Status, _Inout_ PLIST_ENTRY DoneBatches);
+NTSTATUS YdWriteBatchSubmit(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize,
+    _In_ UINT64 CompletionContext,
+    _In_ UINT64 Token,
+    _In_ UINT64 CompletionRoutine);
+
+
+/* ------------------------------------------------------------------ */
+/* queue/event/event.c                                                 */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS YdEventSubmitSlot(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize,
+    _In_ UINT64 CompletionContext,
+    _In_ UINT64 Token,
+    _In_ UINT64 CompletionRoutine);
+VOID YdEventInit(_Inout_ YD_TARGET *Target);         /* 适配器初始化，无并发 */
+VOID YdEventResetLocked(_Inout_ YD_TARGET *Target);  /* 建盘提交时由状态表在锁内调用 */
+VOID YdEventClose(_Inout_ YD_TARGET *Target, _In_ NTSTATUS Status);
+VOID YdEventLatchStopPending(_Inout_ YD_TARGET *Target, _In_ ULONG Attempt);
+VOID YdEventLatchTargetRemoved(_Inout_ YD_TARGET *Target);
+VOID YdEventDropLatches(_Inout_ YD_TARGET *Target, _In_ BOOLEAN StopPendingOnly);
+VOID YdEventCancelSlot(_Inout_ YD_TARGET *Target, _In_ NTSTATUS Status, _In_ BOOLEAN DropLatches);
+
+/* ------------------------------------------------------------------ */
+/* media/media.c                                                       */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS YdMediaMapView(_Inout_ YD_TARGET *Target, _In_ PVOID Section,
+                        _In_ ULONG64 Size, _Out_ YD_VIEW *View);
+VOID YdMediaUnmapView(_Inout_ YD_TARGET *Target, _Inout_ YD_VIEW *View);
+VOID YdMediaSetViewLocked(_Inout_ YD_TARGET *Target, _In_ ULONG64 Base, _In_ ULONG64 Size);
+NTSTATUS YdMediaStartWorker(_Inout_ YD_TARGET *Target);
+VOID YdMediaInit(_Inout_ YD_TARGET *Target);         /* 适配器初始化，无并发 */
+VOID YdMediaResetLocked(_Inout_ YD_TARGET *Target);  /* 建盘提交时由状态表在锁内调用 */
+VOID YdMediaBeginClose(_Inout_ YD_TARGET *Target, _In_ NTSTATUS CloseStatus);
+VOID YdMediaStop(_Inout_ YD_TARGET *Target);         /* adapter 卸载：BeginClose + 收位 */
+VOID YdMediaCancelUnstarted(_Inout_ YD_TARGET *Target);
+BOOLEAN YdMediaIdle(_In_ YD_TARGET *Target);
+BOOLEAN YdMediaFlushDrained(_In_ YD_TARGET *Target, _In_ ULONG64 Watermark);
+BOOLEAN YdMediaTryServe(
+    _Inout_ YD_TARGET *Target,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ ULONG64 Offset,
+    _In_ ULONG Length,
+    _In_ BOOLEAN IsWrite);
+
+/* ------------------------------------------------------------------ */
+/* scsi/scsi.c + commands.c + sense.c                                  */
+/* ------------------------------------------------------------------ */
+
+BOOLEAN YdScsiStartIo(_Inout_ YD_ADAPTER *Adapter, _Inout_ PSTORAGE_REQUEST_BLOCK Srb);
+BOOLEAN YdHandleCdb(_Inout_ YD_TARGET *Target, _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+                    _In_ const UCHAR *Cdb, _In_ ULONG CdbLength);
+VOID YdSrbComplete(_Inout_ YD_ADAPTER *Adapter, _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+                   _In_ NTSTATUS Status);
+VOID YdSrbSetStatus(_Inout_ PSTORAGE_REQUEST_BLOCK Srb, _In_ NTSTATUS Status);
+VOID YdSrbNotifyComplete(_Inout_ YD_ADAPTER *Adapter, _Inout_ PSTORAGE_REQUEST_BLOCK Srb);
+VOID YdSrbSetSense(_Inout_ PSTORAGE_REQUEST_BLOCK Srb, _In_ NTSTATUS Status);
+VOID YdSrbCompleteMapped(_Inout_ YD_ADAPTER *Adapter, _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+                         _In_ NTSTATUS Status);
+VOID YdSrbFailSense(_Inout_ PSTORAGE_REQUEST_BLOCK Srb, _In_ UCHAR SrbStatus,
+                    _In_ UCHAR SenseKey, _In_ UCHAR Asc, _In_ UCHAR Ascq);
+
+/* ------------------------------------------------------------------ */
+/* adapter/adapter.c                                                   */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS YdAdapterStart(_Inout_ YD_ADAPTER *Adapter, _In_ PVOID StorPortHandle);
+VOID YdAdapterStop(_Inout_ YD_ADAPTER *Adapter);
+VOID YdAdapterBusChange(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG TargetId);
+BOOLEAN YdAdapterPnp(_Inout_ YD_ADAPTER *Adapter, _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+                     _In_ BOOLEAN UnitRequest, _In_ ULONG TargetId);
+SCSI_UNIT_CONTROL_STATUS YdAdapterUnitControl(
+    _Inout_ YD_ADAPTER *Adapter, _In_ SCSI_UNIT_CONTROL_TYPE ControlType, _In_ PVOID Parameters);
+SCSI_ADAPTER_CONTROL_STATUS YdAdapterAdapterControl(
+    _Inout_ YD_ADAPTER *Adapter, _In_ SCSI_ADAPTER_CONTROL_TYPE ControlType, _In_ PVOID Parameters);
+NTSTATUS YdAdapterSystemRemove(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG TargetId, _In_ BOOLEAN Surprise);
+
+/* ------------------------------------------------------------------ */
+/* control/control.c                                                   */
+/* ------------------------------------------------------------------ */
+
+BOOLEAN YdControlIoctl(_Inout_ YD_ADAPTER *Adapter, _Inout_ PSTORAGE_REQUEST_BLOCK Srb);
+VOID YdControlCompleteJob(_Inout_ YD_ADAPTER *Adapter, _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+                          _In_ NTSTATUS Status);
+LONG YdControlSubmit(
+    _In_ UINT64 MiniportContext,
+    _In_ UINT64 CompletionContext,
+    _In_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize,
+    _In_ UINT64 Token);
+
+/* ------------------------------------------------------------------ */
+/* core/protocol.c                                                     */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS YdValidateHeader(
+    _In_reads_bytes_(Length) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG Length,
+    _Out_ PULONG PayloadLength);
+
+NTSTATUS YdSessionCheck(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG64 SessionId);
+BOOLEAN YdSessionIsCurrent(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG64 SessionId);
+VOID YdSessionClaim(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG64 SessionId);
+VOID YdSessionBeginClose(_Inout_ YD_ADAPTER *Adapter);
+NTSTATUS YdEndpointCheck(_Inout_ YD_ADAPTER *Adapter, _In_ BOOLEAN ClosingCommand);
+NTSTATUS YdEndpointReady(_Inout_ YD_ADAPTER *Adapter);
+BOOLEAN YdEndpointGetRoutine(_Inout_ YD_ADAPTER *Adapter, _Out_ UINT64 *Routine);
+
+BOOLEAN YdSrbGetAddress(_In_ PSTORAGE_REQUEST_BLOCK Srb, _Out_ PULONG TargetId);
+PVOID YdSrbGetScsiExData(_In_ PSTORAGE_REQUEST_BLOCK Srb, _In_ SRBEXDATATYPE Type);
+BOOLEAN YdSrbGetPnpAction(_In_ PSTORAGE_REQUEST_BLOCK Srb, _Out_ STOR_PNP_ACTION *Action,
+                          _Out_ PULONG Flags);
+
+/* 小工具 */
+static __inline ULONG YdRoundDownSector(ULONG Value, ULONG SectorSize)
 {
-    KeSetEvent(&Extension->FlushProgressEvent, IO_NO_INCREMENT, FALSE);
-    KeSetEvent(&Extension->DirectCopyResetEvent, IO_NO_INCREMENT, FALSE);
+    return (SectorSize == 0) ? 0 : (Value - (Value % SectorSize));
 }

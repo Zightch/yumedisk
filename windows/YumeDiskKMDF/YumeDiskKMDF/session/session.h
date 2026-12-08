@@ -1,50 +1,50 @@
 #pragma once
 
-#include "..\core\defs.h"
+#include "../core/defs.h"
 
 NTSTATUS
-ControlSessionTryOpen(
-    _In_ WDFFILEOBJECT FileObject,
-    _Out_opt_ UINT64* SessionId
-);
+ControlSessionOpen(
+    _In_ PCTRL_SESSION Session,
+    _In_ WDFDEVICE Device,
+    _In_ WDFFILEOBJECT FileObject);
 
-VOID
-ControlSessionCleanup(
-    _In_ WDFFILEOBJECT FileObject
-);
-
-/* 唯一的关闭入口：watchdog 和 EvtFileCleanup 都从这里进入。 */
+/*
+ * Single close path for both entries (file cleanup and watchdog). The first
+ * caller wins the Active -> Closing election and performs the ordered
+ * teardown; every other caller waits on CloseDoneEvent, which the owner
+ * signals once the session is Closed.
+ */
 VOID
 ControlSessionClose(
-    _Inout_ PCTRL_FILE_CONTEXT FileContext
-);
+    _In_ PCTRL_SESSION Session);
 
-NTSTATUS
+VOID
 ControlSessionHeartbeat(
-    _In_ WDFFILEOBJECT FileObject,
-    _Out_opt_ UINT64* SessionId
-);
+    _In_ PCTRL_SESSION Session);
+
+CTRL_SESSION_STATE
+ControlSessionGetState(
+    _In_ PCTRL_SESSION Session);
 
 NTSTATUS
-ControlSessionAcquire(
-    _In_ WDFFILEOBJECT FileObject,
-    _Outptr_ PCTRL_FILE_CONTEXT* SessionContext,
-    _Out_opt_ UINT64* SessionId
-);
+ControlSessionStateStatus(
+    _In_ CTRL_SESSION_STATE State);
 
+ULONGLONG
+ControlSessionGetId(
+    _In_ PCTRL_SESSION Session);
+
+/*
+ * The result of the last DetachControl this session sent. Callers record it
+ * instead of discarding it: a failure means the miniport may still hold the
+ * endpoint, and that is the recorded cause for the DEVICE_BUSY the next
+ * AttachControl sees.
+ */
 VOID
-ControlSessionRelease(
-    _In_ PCTRL_FILE_CONTEXT SessionContext
-);
+ControlSessionRecordDetachStatus(
+    _In_ PCTRL_SESSION Session,
+    _In_ NTSTATUS Status);
 
 NTSTATUS
-ControlSessionAcquireSlot(
-    _In_ WDFFILEOBJECT FileObject,
-    _Outptr_ PCTRL_FILE_CONTEXT* SessionContext,
-    _Out_ UINT64* SessionId
-);
-
-VOID
-ControlSessionReleaseSlot(
-    _In_ PCTRL_FILE_CONTEXT SessionContext
-);
+ControlSessionGetDetachStatus(
+    _In_ PCTRL_SESSION Session);

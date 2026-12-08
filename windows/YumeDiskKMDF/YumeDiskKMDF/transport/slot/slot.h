@@ -1,60 +1,27 @@
 #pragma once
 
-#include "..\..\core\defs.h"
+#include "../../core/defs.h"
 
-/* One read worker round trip: Batch is the request body as the app built it
-   ([YUMEDISK_READ_BATCH][acks]) with KernelVa/Capacity still zero; the proxy
-   fills those in from the direct output buffer before the message is sent. A
-   batch with SlotCount == 0 is a flush and settles inline. */
+/*
+ * Slot commands (SubmitEventSlot / ReadBatch / WriteBatch) travel through the
+ * attached endpoint. Returns STATUS_PENDING when the miniport kept the token
+ * and will call the completion routine exactly once; any other value means
+ * the command has already been settled and the request has been completed by
+ * this call (the caller must not touch the request again).
+ */
 NTSTATUS
-ControlProxyReadBatchAsync(
-    _In_ PCTRL_FILE_CONTEXT Context,
+ControlSlotSubmit(
+    _In_ PCTRL_SESSION Session,
     _In_ WDFREQUEST Request,
-    _In_ UINT64 SessionId,
-    _In_ UINT64 TxId,
-    _In_ UINT32 TargetId,
-    _In_ PUCHAR DirectBuffer,
-    _In_ size_t DirectBufferSize,
-    _In_ const YUMEDISK_READ_BATCH* Batch
-);
+    _In_ PVOID MessageBuffer,
+    _In_ ULONG MessageSize,
+    _In_ ULONG TargetId,
+    _In_ BOOLEAN EventSlot,
+    _In_ ULONG_PTR Information);
 
-/* One write worker round trip: Batch is the request body as the app built it
-   with KernelVa/Capacity still zero; the proxy fills those in from the direct
-   output buffer before the message is sent. PayloadLength covers the header and
-   the Batch->AckCount acks that follow it. SlotCount slots of SlotCapacity bytes
-   each follow the result record in the output buffer. A batch with SlotCount ==
-   0 is a flush and settles inline. */
-NTSTATUS
-ControlProxyWriteBatchAsync(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ WDFREQUEST Request,
-    _In_ UINT64 SessionId,
-    _In_ UINT64 TxId,
-    _In_ UINT32 TargetId,
-    _In_ PUCHAR DirectBuffer,
-    _In_ size_t DirectBufferSize,
-    _In_ const YUMEDISK_WRITE_BATCH* Batch,
-    _In_ ULONG PayloadLength
-);
-
-NTSTATUS
-ControlProxySubmitEventSlotAsync(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _In_ WDFREQUEST Request,
-    _In_ UINT64 SessionId,
-    _In_ UINT64 SlotId,
-    _In_ UINT32 TargetId,
-    _In_ PUCHAR DirectBuffer,
-    _In_ size_t DirectBufferSize
-);
-
-/* Completion callback the miniport attach path registers with the direct
-   endpoint. Internal to the transport layer, but it crosses from miniport to
-   the slot submission path, so it is declared here. */
-_Function_class_(YUMEDISK_CONTROL_COMPLETE_ROUTINE)
+/* Device-wide completion routine handed to the miniport by AttachControl. */
 VOID
-ControlCompleteDirectSlot(
+ControlSlotComplete(
     _In_ UINT64 CompletionContext,
     _In_ UINT64 Token,
-    _In_ NTSTATUS Status
-);
+    _In_ LONG Status);

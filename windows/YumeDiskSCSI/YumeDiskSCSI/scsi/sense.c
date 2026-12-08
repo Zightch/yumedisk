@@ -1,194 +1,103 @@
-#include "internal.h"
+/*++
+    scsi/sense.c - SRB 状态映射与固定格式 sense。
+
+    映射表见 2026-12-07-driver-protocol-contract.md §8.3。
+--*/
+
+#include "../core/defs.h"
+
+#define YD_SCSI_STATUS_GOOD            0x00
+#define YD_SCSI_STATUS_CHECK_CONDITION 0x02
 
 VOID
-DiskFillWriteProtectedSense(
-    _Inout_updates_bytes_opt_(*SenseInfoBufferLength) PUCHAR SenseInfoBuffer,
-    _Inout_ UCHAR* SenseInfoBufferLength
-)
+YdSrbFailSense(
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ UCHAR SrbStatus,
+    _In_ UCHAR SenseKey,
+    _In_ UCHAR Asc,
+    _In_ UCHAR Ascq)
 {
-    UCHAR senseLength;
+    PVOID sense = SrbGetSenseInfoBuffer(Srb);
+    UCHAR capacity = SrbGetSenseInfoBufferLength(Srb);
+    UCHAR used = (capacity > 18) ? 18 : capacity;
 
-    if (SenseInfoBuffer == NULL || SenseInfoBufferLength == NULL || *SenseInfoBufferLength == 0) {
-        return;
-    }
+    if ((sense != NULL) && (used >= 8)) {
+        PUCHAR bytes = (PUCHAR)sense;
 
-    senseLength = min(*SenseInfoBufferLength, 18u);
-    RtlZeroMemory(SenseInfoBuffer, senseLength);
-    SenseInfoBuffer[0] = 0x70;
-    if (senseLength > 2) {
-        SenseInfoBuffer[2] = SCSI_SENSE_DATA_PROTECT;
-    }
-    if (senseLength > 7) {
-        SenseInfoBuffer[7] = (UCHAR)(senseLength - 8);
-    }
-    if (senseLength > 12) {
-        SenseInfoBuffer[12] = 0x27;
-    }
-    if (senseLength > 13) {
-        SenseInfoBuffer[13] = 0x00;
-    }
+        RtlZeroMemory(bytes, used);
+        bytes[0] = 0x70;
+        bytes[2] = SenseKey;
+        bytes[7] = (UCHAR)(used - 8);
+        if (used > 12) {
+            bytes[12] = Asc;
+        }
+        if (used > 13) {
+            bytes[13] = Ascq;
+        }
 
-    *SenseInfoBufferLength = senseLength;
-}
-
-VOID
-DiskFillIllegalRequestSense(
-    _Inout_updates_bytes_opt_(*SenseInfoBufferLength) PUCHAR SenseInfoBuffer,
-    _Inout_ UCHAR* SenseInfoBufferLength
-)
-{
-    UCHAR senseLength;
-
-    if (SenseInfoBuffer == NULL || SenseInfoBufferLength == NULL || *SenseInfoBufferLength == 0) {
-        return;
-    }
-
-    senseLength = min(*SenseInfoBufferLength, 18u);
-    RtlZeroMemory(SenseInfoBuffer, senseLength);
-    SenseInfoBuffer[0] = 0x70;
-    if (senseLength > 2) {
-        SenseInfoBuffer[2] = SCSI_SENSE_ILLEGAL_REQUEST;
-    }
-    if (senseLength > 7) {
-        SenseInfoBuffer[7] = (UCHAR)(senseLength - 8);
-    }
-    if (senseLength > 12) {
-        SenseInfoBuffer[12] = 0x26;
-    }
-
-    *SenseInfoBufferLength = senseLength;
-}
-
-/* 弹出等待期间写被拒绝：ABORTED COMMAND 让上层直接向调用者报错，
-   而不是按 NO_DEVICE 把设备摘掉后重试。 */
-VOID
-DiskFillAbortedCommandSense(
-    _Inout_updates_bytes_opt_(*SenseInfoBufferLength) PUCHAR SenseInfoBuffer,
-    _Inout_ UCHAR* SenseInfoBufferLength
-)
-{
-    UCHAR senseLength;
-
-    if (SenseInfoBuffer == NULL || SenseInfoBufferLength == NULL || *SenseInfoBufferLength == 0) {
-        return;
-    }
-
-    senseLength = min(*SenseInfoBufferLength, 18u);
-    RtlZeroMemory(SenseInfoBuffer, senseLength);
-    SenseInfoBuffer[0] = 0x70;
-    if (senseLength > 2) {
-        SenseInfoBuffer[2] = SCSI_SENSE_ABORTED_COMMAND;
-    }
-    if (senseLength > 7) {
-        SenseInfoBuffer[7] = (UCHAR)(senseLength - 8);
-    }
-
-    *SenseInfoBufferLength = senseLength;
-}
-
-/* MODE SELECT 参数表里是否请求打开写缓存（caching page 的 WCE 位）。
-   设备把 WCE 锁死为 0，不接受用户打开。HeaderLength 区分 6 字节与 10 字节
-   参数头：MODE SELECT(6) 的块描述符长度在 byte3，MODE SELECT(10) 在 byte6-7。 */
-BOOLEAN
-DiskModeSelectRequestsWriteCache(
-    _In_opt_ PUCHAR DataBuffer,
-    _In_ ULONG Length,
-    _In_ ULONG HeaderLength
-)
-{
-    ULONG blockDescriptorLength;
-    ULONG offset;
-    ULONG pageLength;
-    ULONG pageEnd;
-
-    if (DataBuffer == NULL || Length < HeaderLength || HeaderLength < 4u) {
-        return FALSE;
-    }
-
-    if (HeaderLength == 8u) {
-        blockDescriptorLength = ((ULONG)DataBuffer[6] << 8) | DataBuffer[7];
+        SrbSetSrbStatus(Srb, (UCHAR)(SrbStatus | SRB_STATUS_AUTOSENSE_VALID));
     } else {
-        blockDescriptorLength = DataBuffer[3];
+        SrbSetSrbStatus(Srb, SrbStatus);
     }
 
-    if (blockDescriptorLength > Length - HeaderLength) {
-        return FALSE;
-    }
-
-    offset = HeaderLength + blockDescriptorLength;
-    while (offset + 2u <= Length) {
-        pageLength = DataBuffer[offset + 1u];
-        if ((DataBuffer[offset] & 0x3Fu) == 0x08u) {
-            pageEnd = min(Length, offset + 2u + pageLength);
-            if (offset + 2u < pageEnd) {
-                return (DataBuffer[offset + 2u] & 0x04u) != 0u;
-            }
-            return FALSE;
-        }
-        if (pageLength == 0u) {
-            break;
-        }
-        offset += 2u + pageLength;
-    }
-
-    return FALSE;
+    SrbSetScsiStatus(Srb, YD_SCSI_STATUS_CHECK_CONDITION);
 }
 
 VOID
-DiskFillUnitAttentionSenseDataChanged(
-    _Inout_updates_bytes_opt_(*SenseInfoBufferLength) PUCHAR SenseInfoBuffer,
-    _Inout_ UCHAR* SenseInfoBufferLength
-)
+YdSrbSetStatus(
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ NTSTATUS Status)
 {
-    UCHAR senseLength;
-
-    if (SenseInfoBuffer == NULL || SenseInfoBufferLength == NULL || *SenseInfoBufferLength == 0) {
+    if (NT_SUCCESS(Status)) {
+        SrbSetSrbStatus(Srb, SRB_STATUS_SUCCESS);
+        SrbSetScsiStatus(Srb, YD_SCSI_STATUS_GOOD);
         return;
     }
 
-    senseLength = min(*SenseInfoBufferLength, 18u);
-    RtlZeroMemory(SenseInfoBuffer, senseLength);
-    SenseInfoBuffer[0] = 0x70;
-    if (senseLength > 2) {
-        SenseInfoBuffer[2] = SCSI_SENSE_UNIT_ATTENTION;
-    }
-    if (senseLength > 7) {
-        SenseInfoBuffer[7] = (UCHAR)(senseLength - 8);
-    }
-    if (senseLength > 12) {
-        SenseInfoBuffer[12] = 0x28;
-    }
-    if (senseLength > 13) {
-        SenseInfoBuffer[13] = 0x00;
-    }
+    switch (Status) {
+    case STATUS_CANCELLED:
+        YdSrbFailSense(Srb, SRB_STATUS_ABORTED, 0x04, 0x00, 0x00);
+        break;
 
-    *SenseInfoBufferLength = senseLength;
+    case STATUS_MEDIA_WRITE_PROTECTED:
+        YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x07, 0x27, 0x00);
+        break;
+
+    case STATUS_DEVICE_DOES_NOT_EXIST:
+    case STATUS_DEVICE_NOT_CONNECTED:
+    case STATUS_NO_SUCH_DEVICE:
+    case STATUS_NOT_FOUND:
+        YdSrbFailSense(Srb, SRB_STATUS_NO_DEVICE, 0x02, 0x00, 0x00);
+        break;
+
+    case STATUS_BUFFER_TOO_SMALL:
+    case STATUS_INVALID_PARAMETER:
+    case STATUS_INVALID_DEVICE_REQUEST:
+        YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
+        break;
+
+    default:
+        YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x04, 0x00, 0x00);
+        break;
+    }
 }
 
-BOOLEAN
-DiskTryReturnPendingDataChangedUa(
-    _Inout_ PYUME_DISK Disk,
-    _In_ UCHAR TargetId,
-    _In_ UCHAR Opcode,
-    _In_ const char* Path,
-    _Inout_ UCHAR* SrbStatus,
-    _Inout_ UCHAR* ScsiStatus,
-    _Inout_ ULONG* DataTransferLength,
-    _Inout_updates_bytes_opt_(*SenseInfoBufferLength) PUCHAR SenseInfoBuffer,
-    _Inout_ UCHAR* SenseInfoBufferLength
-)
+VOID
+YdSrbNotifyComplete(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
 {
-    UNREFERENCED_PARAMETER(TargetId);
-    UNREFERENCED_PARAMETER(Opcode);
-    UNREFERENCED_PARAMETER(Path);
+    YD_TRACE_ARG2("SRB:nfy", SrbGetSrbStatus(Srb), SrbGetScsiStatus(Srb));
+    StorPortNotification(RequestComplete, Adapter->StorPortHandle, Srb);
+}
 
-    if (!DiskTryConsumePendingDataChangedUa(Disk)) {
-        return FALSE;
-    }
-
-    *SrbStatus = SRB_STATUS_ERROR;
-    *ScsiStatus = SCSISTAT_CHECK_CONDITION;
-    *DataTransferLength = 0;
-    DiskFillUnitAttentionSenseDataChanged(SenseInfoBuffer, SenseInfoBufferLength);
-    return TRUE;
+VOID
+YdSrbComplete(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ NTSTATUS Status)
+{
+    YD_TRACE_ARG2("SRB:done", Status, SrbGetSrbFunction(Srb));
+    YdSrbSetStatus(Srb, Status);
+    StorPortNotification(RequestComplete, Adapter->StorPortHandle, Srb);
 }

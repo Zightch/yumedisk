@@ -1,648 +1,377 @@
+/*++
+    transport/miniport/miniport.c - synchronous IOCTL_SCSI_MINIPORT transport
+    and the control-endpoint handshake.
+
+    One buffer carries the 28-byte SRB_IO_CONTROL header followed by the
+    YUMEDISK_MESSAGE; the miniport answers in place. The wait has no deadline:
+    the I/O manager and the port driver advance it, and the SRB Timeout is the
+    platform's own budget, not a liveness check this driver relies on.
+--*/
+
+#include "../../core/defs.h"
+#include "../../core/memory.h"
+#include "../../session/session.h"
+#include "../slot/slot.h"
 #include "miniport.h"
 
 #include <ntddscsi.h>
 
-#include "..\..\core\memory.h"
-#include "..\runtime.h"
-#include "..\slot\slot.h"
-
-_IRQL_requires_max_(PASSIVE_LEVEL)
-NTSYSAPI
-NTSTATUS
-NTAPI
-ZwCreateEvent(
-    _Out_ PHANDLE EventHandle,
-    _In_ ACCESS_MASK DesiredAccess,
-    _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes,
-    _In_ EVENT_TYPE EventType,
-    _In_ BOOLEAN InitialState
-);
-
-_When_(Timeout == NULL, _IRQL_requires_max_(APC_LEVEL))
-_When_(Timeout->QuadPart != 0, _IRQL_requires_max_(APC_LEVEL))
-_When_(Timeout->QuadPart == 0, _IRQL_requires_max_(DISPATCH_LEVEL))
-NTSYSAPI
-NTSTATUS
-NTAPI
-ZwWaitForSingleObject(
-    _In_ HANDLE Handle,
-    _In_ BOOLEAN Alertable,
-    _In_opt_ PLARGE_INTEGER Timeout
-);
-
-static const GUID ControlStoragePortGuid = {
-    0x2accfe60, 0xc130, 0x11d2, { 0xb0, 0x82, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
-};
-
-/* 控制命令没有等待上限，所有构建一致。这条路只走控制命令（探询、建/删/
-   清扫/通知、端点挂接与摘除），miniport 在 HwStartIo 里同步完成它们，不挂起
-   SRB；读写走直连控制端点，根本不经过这里。给它配一个"万一不回话"的上限，
-   等于把内部的一个猜测固化成行为：真正不回话是 miniport 的缺陷，该由平台层
-   的 reset 处理，不该由每条业务命令自己等一个数字。 */
-
 static
 NTSTATUS
-ControlSendPreparedMiniportBuffer(
-    _In_ HANDLE Handle,
-    _In_ HANDLE EventHandle,
-    _Inout_updates_bytes_(BufferCapacity) PUCHAR Buffer,
-    _In_ ULONG InputLength,
-    _In_ ULONG BufferCapacity,
-    _Inout_updates_bytes_(IoctlBufferSize) PUCHAR IoctlBuffer,
-    _In_ ULONG IoctlBufferSize,
-    _Out_ PIO_STATUS_BLOCK IoStatus,
-    _Out_ ULONG* BytesReturned
-)
+ControlMiniportIssue(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PVOID Buffer,
+    _In_ ULONG MessageSize)
 {
-    PSRB_IO_CONTROL srbIoControl;
+    PSRB_IO_CONTROL control = (PSRB_IO_CONTROL)Buffer;
+    KEVENT event;
+    IO_STATUS_BLOCK iosb;
+    PIRP irp;
     NTSTATUS status;
     ULONG transferLength;
-    PYUMEDISK_MESSAGE message;
 
-    *BytesReturned = 0;
-
-    if (Handle == NULL ||
-        EventHandle == NULL ||
-        Buffer == NULL ||
-        IoctlBuffer == NULL ||
-        IoStatus == NULL ||
-        BufferCapacity < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
-        BufferCapacity > MAXULONG - sizeof(SRB_IO_CONTROL) ||
-        IoctlBufferSize < sizeof(SRB_IO_CONTROL) + BufferCapacity ||
-        InputLength < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
-        InputLength > BufferCapacity) {
+    if ((DeviceObject == NULL) || (Buffer == NULL) ||
+        (MessageSize < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE)) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    RtlZeroMemory(IoctlBuffer, IoctlBufferSize);
-    RtlZeroMemory(IoStatus, sizeof(*IoStatus));
-    srbIoControl = (PSRB_IO_CONTROL)IoctlBuffer;
-    srbIoControl->HeaderLength = sizeof(SRB_IO_CONTROL);
-    /* 生命周期命令的 SRB 会挂起（作业槽），这个超时因此真的生效；它是
-       平台侧兜底，不是驱动的活性判断。 */
-    srbIoControl->Timeout = YUMEDISK_MINIPORT_TIMEOUT_SEC;
-    srbIoControl->ControlCode = YUMEDISK_MINIPORT_CONTROL_CODE;
-    srbIoControl->Length = BufferCapacity;
-    RtlCopyMemory(srbIoControl->Signature, YUMEDISK_MINIPORT_SIGNATURE, sizeof(srbIoControl->Signature));
-    RtlCopyMemory(srbIoControl + 1, Buffer, InputLength);
+    control->HeaderLength = CONTROL_IOCTL_HEADER_SIZE;
+    RtlCopyMemory(control->Signature,
+                  YUMEDISK_MINIPORT_SIGNATURE,
+                  sizeof(YUMEDISK_MINIPORT_SIGNATURE));
+    control->Timeout = YUMEDISK_MINIPORT_TIMEOUT_SEC;
+    control->ControlCode = YUMEDISK_MINIPORT_CONTROL_CODE;
+    control->ReturnCode = 0;
+    control->Length = MessageSize;
 
-    status = ZwDeviceIoControlFile(
-        Handle,
-        EventHandle,
-        NULL,
-        NULL,
-        IoStatus,
-        IOCTL_SCSI_MINIPORT,
-        IoctlBuffer,
-        IoctlBufferSize,
-        IoctlBuffer,
-        IoctlBufferSize);
+    transferLength = CONTROL_IOCTL_HEADER_SIZE + MessageSize;
+
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    RtlZeroMemory(&iosb, sizeof(iosb));
+
+    irp = IoBuildDeviceIoControlRequest(IOCTL_SCSI_MINIPORT,
+                                        DeviceObject,
+                                        Buffer,
+                                        transferLength,
+                                        Buffer,
+                                        transferLength,
+                                        FALSE,
+                                        &event,
+                                        &iosb);
+    if (irp == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    status = IoCallDriver(DeviceObject, irp);
     if (status == STATUS_PENDING) {
-        status = ZwWaitForSingleObject(EventHandle, FALSE, NULL);
-        if (NT_SUCCESS(status)) {
-            status = IoStatus->Status;
-        }
-    } else if (NT_SUCCESS(status)) {
-        status = IoStatus->Status;
-    }
-
-    if (NT_SUCCESS(status)) {
-        if (IoStatus->Information < sizeof(SRB_IO_CONTROL) + YUMEDISK_MESSAGE_BASE_SIZE) {
-            status = STATUS_DEVICE_PROTOCOL_ERROR;
-        } else {
-            transferLength = (ULONG)min(
-                (ULONG_PTR)(IoStatus->Information - sizeof(SRB_IO_CONTROL)),
-                (ULONG_PTR)BufferCapacity);
-            RtlCopyMemory(Buffer, srbIoControl + 1, transferLength);
-            *BytesReturned = transferLength;
-
-            message = (PYUMEDISK_MESSAGE)Buffer;
-            if (transferLength < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
-                message->Header.Size > transferLength) {
-                status = STATUS_DEVICE_PROTOCOL_ERROR;
-            } else {
-                status = (NTSTATUS)srbIoControl->ReturnCode;
-            }
-        }
+        /* The port driver completes this request; that completion is the
+           only thing that advances the wait. */
+        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+        status = iosb.Status;
     }
 
     return status;
 }
 
-static
-NTSTATUS
-ControlSendMiniportBuffer(
-    _In_ HANDLE Handle,
-    _Inout_updates_bytes_(BufferCapacity) PUCHAR Buffer,
-    _In_ ULONG InputLength,
-    _In_ ULONG BufferCapacity,
-    _Out_ ULONG* BytesReturned
-)
+PVOID
+ControlMiniportAllocateMessage(
+    _In_ ULONG MessageSize)
 {
-    ULONG ioctlBufferSize;
-    PUCHAR ioctlBuffer;
-    PIO_STATUS_BLOCK statusBlock;
-    OBJECT_ATTRIBUTES eventAttributes;
-    HANDLE eventHandle;
-    NTSTATUS status;
+    return ControlAllocate(CONTROL_IOCTL_HEADER_SIZE + (SIZE_T)MessageSize,
+                           CONTROL_TAG_MESSAGE);
+}
 
-    *BytesReturned = 0;
+VOID
+ControlMiniportFreeMessage(
+    _In_ PVOID Buffer)
+{
+    ControlFree(Buffer);
+}
 
-    if (Handle == NULL ||
-        Buffer == NULL ||
-        BufferCapacity < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
-        BufferCapacity > MAXULONG - sizeof(SRB_IO_CONTROL) ||
-        InputLength < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
-        InputLength > BufferCapacity) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    ioctlBufferSize = sizeof(SRB_IO_CONTROL) + BufferCapacity;
-    ioctlBuffer = (PUCHAR)ControlAlloc(ioctlBufferSize);
-    if (ioctlBuffer == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    /* 用池内存而不是栈：这条 IRP 可能挂起，I/O manager 在它完成时才写
-       IO_STATUS_BLOCK，期间调用线程在等事件。 */
-    statusBlock = (PIO_STATUS_BLOCK)ControlAlloc(sizeof(*statusBlock));
-    if (statusBlock == NULL) {
-        ControlFree(ioctlBuffer);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    InitializeObjectAttributes(
-        &eventAttributes,
-        NULL,
-        OBJ_KERNEL_HANDLE,
-        NULL,
-        NULL);
-    status = ZwCreateEvent(
-        &eventHandle,
-        SYNCHRONIZE | EVENT_MODIFY_STATE,
-        &eventAttributes,
-        NotificationEvent,
-        FALSE);
-    if (!NT_SUCCESS(status)) {
-        ControlFree(statusBlock);
-        ControlFree(ioctlBuffer);
-        return status;
-    }
-
-    status = ControlSendPreparedMiniportBuffer(
-        Handle,
-        eventHandle,
-        Buffer,
-        InputLength,
-        BufferCapacity,
-        ioctlBuffer,
-        ioctlBufferSize,
-        statusBlock,
-        BytesReturned);
-
-    ZwClose(eventHandle);
-    ControlFree(statusBlock);
-    ControlFree(ioctlBuffer);
-    return status;
+NTSTATUS
+ControlMiniportSend(
+    _In_ PCTRL_SESSION Session,
+    _In_ PVOID Buffer,
+    _In_ ULONG MessageSize)
+{
+    return ControlMiniportIssue(Session->Runtime.MiniportDeviceObject,
+                                Buffer,
+                                MessageSize);
 }
 
 static
 NTSTATUS
-ControlProbeMiniportHandle(
-    _In_ HANDLE Handle
-)
+ControlMiniportQuery(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _Out_ PBOOLEAN SignatureMatch,
+    _Out_ PBOOLEAN VersionMatch)
 {
-    UCHAR buffer[YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_SCSI_INFO)];
+    PVOID buffer;
     PYUMEDISK_MESSAGE message;
+    PSRB_IO_CONTROL control;
     PYUMEDISK_SCSI_INFO info;
-    ULONG bytesReturned;
     NTSTATUS status;
 
-    RtlZeroMemory(buffer, sizeof(buffer));
-    message = (PYUMEDISK_MESSAGE)buffer;
-    message->Header.Size = sizeof(buffer);
+    *SignatureMatch = FALSE;
+    *VersionMatch = FALSE;
+
+    buffer = ControlMiniportAllocateMessage(60);
+    if (buffer == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    message = (PYUMEDISK_MESSAGE)((PUCHAR)buffer + CONTROL_IOCTL_HEADER_SIZE);
+    message->Header.Size = 60;
     message->Header.Command = YumeDiskCommandQueryScsiInfo;
+    message->Header.PayloadLength = 0;
 
-    status = ControlSendMiniportBuffer(
-        Handle,
-        buffer,
-        YUMEDISK_MESSAGE_BASE_SIZE,
-        sizeof(buffer),
-        &bytesReturned);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    status = ControlMiniportIssue(DeviceObject, buffer, 60);
+
+    control = (PSRB_IO_CONTROL)buffer;
+    if (NT_SUCCESS(status) &&
+        NT_SUCCESS((NTSTATUS)control->ReturnCode) &&
+        (control->Length >= 60) &&
+        (message->Header.Size >= 60) &&
+        (message->Header.PayloadLength >= sizeof(YUMEDISK_SCSI_INFO))) {
+        info = (PYUMEDISK_SCSI_INFO)message->Payload;
+        if (RtlEqualMemory(info->AdapterSignature,
+                           YUMEDISK_MINIPORT_SIGNATURE,
+                           sizeof(YUMEDISK_MINIPORT_SIGNATURE))) {
+            *SignatureMatch = TRUE;
+            *VersionMatch = (info->VersionBe == YUMEDISK_COMPONENT_VERSION_BE);
+        }
     }
 
-    if (bytesReturned < YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_SCSI_INFO)) {
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-    }
+    ControlMiniportFreeMessage(buffer);
+    return status;
+}
 
-    info = (PYUMEDISK_SCSI_INFO)message->Payload;
-    if (RtlCompareMemory(
-            info->AdapterSignature,
-            YUMEDISK_MINIPORT_SIGNATURE,
-            sizeof(info->AdapterSignature)) != sizeof(info->AdapterSignature)) {
+NTSTATUS
+ControlMiniportOpen(
+    _In_ PCTRL_SESSION Session)
+{
+    PWSTR links = NULL;
+    PWSTR current;
+    NTSTATUS status;
+    NTSTATUS listStatus;
+    BOOLEAN versionMismatch = FALSE;
+
+    listStatus = IoGetDeviceInterfaces(&CONTROL_GUID_STORAGEPORT, NULL, 0, &links);
+    if (!NT_SUCCESS(listStatus)) {
+        return listStatus;
+    }
+    if (links == NULL) {
         return STATUS_NOT_FOUND;
     }
 
-    if (info->VersionBe != YUMEDISK_COMPONENT_VERSION_BE) {
-        return STATUS_REVISION_MISMATCH;
-    }
+    for (current = links; *current != L'\0'; ) {
+        UNICODE_STRING name;
+        PFILE_OBJECT fileObject = NULL;
+        PDEVICE_OBJECT deviceObject = NULL;
+        BOOLEAN signatureMatch = FALSE;
+        BOOLEAN versionMatch = FALSE;
 
-    return STATUS_SUCCESS;
-}
+        RtlInitUnicodeString(&name, current);
+        current += (name.Length / sizeof(WCHAR)) + 1;
 
-NTSTATUS
-ControlOpenMiniportHandle(
-    _Out_ HANDLE* Handle,
-    _Out_opt_ PFILE_OBJECT* FileObject,
-    _Out_opt_ PDEVICE_OBJECT* DeviceObject
-)
-{
-    PWSTR interfaces;
-    PWSTR current;
-    NTSTATUS status;
-
-    *Handle = NULL;
-    if (FileObject != NULL) {
-        *FileObject = NULL;
-    }
-    if (DeviceObject != NULL) {
-        *DeviceObject = NULL;
-    }
-
-    interfaces = NULL;
-    status = IoGetDeviceInterfaces((LPGUID)&ControlStoragePortGuid, NULL, 0, &interfaces);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    status = STATUS_NO_SUCH_DEVICE;
-    current = interfaces;
-    while (*current != UNICODE_NULL) {
-        UNICODE_STRING deviceName;
-        OBJECT_ATTRIBUTES attributes;
-        IO_STATUS_BLOCK createStatus;
-        HANDLE handle;
-        PFILE_OBJECT fileObject;
-        PDEVICE_OBJECT deviceObject;
-        NTSTATUS openStatus;
-
-        RtlInitUnicodeString(&deviceName, current);
-        InitializeObjectAttributes(
-            &attributes,
-            &deviceName,
-            OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-            NULL,
-            NULL);
-
-        openStatus = ZwCreateFile(
-            &handle,
-            GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
-            &attributes,
-            &createStatus,
-            NULL,
-            FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_OPEN,
-            FILE_NON_DIRECTORY_FILE,
-            NULL,
-            0);
-        if (NT_SUCCESS(openStatus)) {
-            openStatus = ControlProbeMiniportHandle(handle);
-            if (NT_SUCCESS(openStatus)) {
-                fileObject = NULL;
-                deviceObject = NULL;
-                openStatus = ObReferenceObjectByHandle(
-                    handle,
-                    0,
-                    NULL,
-                    KernelMode,
-                    (PVOID*)&fileObject,
-                    NULL);
-                if (NT_SUCCESS(openStatus)) {
-                    deviceObject = IoGetRelatedDeviceObject(fileObject);
-                    if (deviceObject == NULL) {
-                        ObDereferenceObject(fileObject);
-                        fileObject = NULL;
-                        openStatus = STATUS_NO_SUCH_DEVICE;
-                    }
-                }
-            } else {
-                fileObject = NULL;
-                deviceObject = NULL;
-            }
-
-            if (NT_SUCCESS(openStatus)) {
-                *Handle = handle;
-                if (FileObject != NULL) {
-                    *FileObject = fileObject;
-                }
-                if (DeviceObject != NULL) {
-                    *DeviceObject = deviceObject;
-                }
-                status = STATUS_SUCCESS;
-                break;
-            }
-
-            ZwClose(handle);
+        status = IoGetDeviceObjectPointer(&name,
+                                          FILE_READ_ATTRIBUTES,
+                                          &fileObject,
+                                          &deviceObject);
+        if (!NT_SUCCESS(status)) {
+            continue;
         }
 
-        current += wcslen(current) + 1;
+        status = ControlMiniportQuery(deviceObject, &signatureMatch, &versionMatch);
+        if (NT_SUCCESS(status) && signatureMatch && versionMatch) {
+            Session->Runtime.MiniportFileObject = fileObject;
+            Session->Runtime.MiniportDeviceObject = deviceObject;
+            ExFreePool(links);
+            return STATUS_SUCCESS;
+        }
+
+        if (signatureMatch && !versionMatch) {
+            versionMismatch = TRUE;
+        }
+
+        ObDereferenceObject(fileObject);
     }
 
-    ExFreePool(interfaces);
-    return status;
+    ExFreePool(links);
+
+    /* A matching signature with a different version is a revision mismatch;
+       nothing answering with the signature means the miniport is absent. */
+    return versionMismatch ? STATUS_REVISION_MISMATCH : STATUS_NOT_FOUND;
 }
 
-NTSTATUS
-ControlProxyCommand(
-    _In_ PCTRL_FILE_CONTEXT Context,
-    _Inout_updates_bytes_(BufferCapacity) PUCHAR Buffer,
-    _In_ ULONG InputLength,
-    _In_ ULONG BufferCapacity,
-    _Out_ ULONG* BytesReturned
-)
+VOID
+ControlMiniportClose(
+    _In_ PCTRL_SESSION Session)
 {
-    PCTRL_SYNC_COMMAND_BUFFER commandBuffer;
-    ULONG ioctlBufferSize;
-    NTSTATUS status;
-
-    if (Context == NULL || Context->MiniportHandle == NULL) {
-        return STATUS_DEVICE_NOT_READY;
+    if (Session->Runtime.MiniportFileObject != NULL) {
+        ObDereferenceObject(Session->Runtime.MiniportFileObject);
+        Session->Runtime.MiniportFileObject = NULL;
     }
-
-    if (BufferCapacity > MAXULONG - sizeof(SRB_IO_CONTROL)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    ioctlBufferSize = sizeof(SRB_IO_CONTROL) + BufferCapacity;
-    commandBuffer = NULL;
-    status = ControlTransportRuntimeAcquireSyncCommandBuffer(Context, ioctlBufferSize, &commandBuffer);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    status = ControlSendPreparedMiniportBuffer(
-        Context->MiniportHandle,
-        commandBuffer->EventHandle,
-        Buffer,
-        InputLength,
-        BufferCapacity,
-        commandBuffer->IoctlBuffer,
-        commandBuffer->IoctlBufferSize,
-        &commandBuffer->IoStatus,
-        BytesReturned);
-
-    ControlTransportRuntimeReleaseSyncCommandBuffer(commandBuffer);
-    return status;
+    Session->Runtime.MiniportDeviceObject = NULL;
 }
-/* Take the miniport's direct control endpoint for this session. The miniport
-   hands back a routine pointer and its own context, and from then on the four
-   slot commands skip the storage stack entirely: no IOCTL, no SRB, and none of
-   the per-command contiguous bounce buffer the storage stack allocates for one.
-   Everything else, including this attach, stays on the synchronous SRB path,
-   which is what proves the miniport is alive.
 
-   The endpoint is device-global, so an occupied one fails the attach loudly
-   instead of silently sharing: that means a session leaked rather than closed. */
+static
 NTSTATUS
-ControlAttachMiniportEndpoint(
-    _Inout_ PCTRL_FILE_CONTEXT Context
-)
+ControlMiniportSendDetach(
+    _In_ PCTRL_SESSION Session);
+
+NTSTATUS
+ControlMiniportAttach(
+    _In_ PCTRL_SESSION Session)
 {
-    UCHAR buffer[YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_CONTROL_ENDPOINT)];
+    PVOID buffer;
     PYUMEDISK_MESSAGE message;
     PYUMEDISK_CONTROL_ENDPOINT endpoint;
-    ULONG bytesReturned;
+    PSRB_IO_CONTROL control;
     NTSTATUS status;
+    KIRQL oldIrql;
 
-    if (Context == NULL || Context->MiniportHandle == NULL || Context->SessionId == 0) {
-        return STATUS_INVALID_PARAMETER;
+    buffer = ControlMiniportAllocateMessage(88);
+    if (buffer == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    RtlZeroMemory(buffer, sizeof(buffer));
-    message = (PYUMEDISK_MESSAGE)buffer;
-    message->Header.Size = sizeof(buffer);
+    message = (PYUMEDISK_MESSAGE)((PUCHAR)buffer + CONTROL_IOCTL_HEADER_SIZE);
+    message->Header.Size = 88;
     message->Header.Command = YumeDiskCommandAttachControl;
-    message->Header.SessionId = Context->SessionId;
+    message->Header.SessionId = ControlSessionGetId(Session);
     message->Header.PayloadLength = sizeof(YUMEDISK_CONTROL_ENDPOINT);
 
     endpoint = (PYUMEDISK_CONTROL_ENDPOINT)message->Payload;
     endpoint->Version = YUMEDISK_CONTROL_ENDPOINT_VERSION;
     endpoint->Size = sizeof(YUMEDISK_CONTROL_ENDPOINT);
-    endpoint->CompletionRoutine = (UINT64)(ULONG_PTR)ControlCompleteDirectSlot;
-    endpoint->MiniportContext = 0ull;
-    endpoint->SubmitRoutine = 0ull;
-    endpoint->DetachRoutine = 0ull;
+    endpoint->CompletionRoutine = (UINT64)(ULONG_PTR)&ControlSlotComplete;
+    endpoint->MiniportContext = 0;
+    endpoint->SubmitRoutine = 0;
+    endpoint->DetachRoutine = 0;
 
-    bytesReturned = 0;
-    status = ControlSendMiniportBuffer(
-        Context->MiniportHandle,
-        buffer,
-        sizeof(buffer),
-        sizeof(buffer),
-        &bytesReturned);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    status = ControlMiniportSend(Session, buffer, 88);
+    if (NT_SUCCESS(status)) {
+        control = (PSRB_IO_CONTROL)buffer;
+        status = (NTSTATUS)control->ReturnCode;
+        if (NT_SUCCESS(status)) {
+            if ((control->Length < 88) ||
+                (message->Header.Size < 88) ||
+                (endpoint->Version != YUMEDISK_CONTROL_ENDPOINT_VERSION) ||
+                (endpoint->Size != sizeof(YUMEDISK_CONTROL_ENDPOINT)) ||
+                (endpoint->SubmitRoutine == 0) ||
+                (endpoint->MiniportContext == 0)) {
+                NTSTATUS rollback;
+
+                status = STATUS_DEVICE_PROTOCOL_ERROR;
+                /*
+                 * The miniport answered success, so it has already claimed
+                 * the endpoint even though the answer is unusable. Withdraw
+                 * it here and unconditionally: the local EndpointAttached is
+                 * still FALSE, so ControlMiniportDetach would send nothing.
+                 * The rollback result is recorded, never substituted for the
+                 * protocol error that sent us here.
+                 */
+                rollback = ControlMiniportSendDetach(Session);
+                if (!NT_SUCCESS(rollback)) {
+                    ControlSessionRecordDetachStatus(Session, rollback);
+                }
+            } else {
+                KeAcquireSpinLock(&Session->Lock, &oldIrql);
+                Session->SubmitRoutine = endpoint->SubmitRoutine;
+                Session->MiniportContext = endpoint->MiniportContext;
+                Session->EndpointAttached = TRUE;
+                KeReleaseSpinLock(&Session->Lock, oldIrql);
+            }
+        }
     }
 
-    if (bytesReturned < sizeof(buffer) ||
-        endpoint->Version != YUMEDISK_CONTROL_ENDPOINT_VERSION ||
-        endpoint->Size != sizeof(YUMEDISK_CONTROL_ENDPOINT) ||
-        endpoint->SubmitRoutine == 0ull ||
-        endpoint->MiniportContext == 0ull) {
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-    }
-
-    Context->ControlMiniportContext = endpoint->MiniportContext;
-    Context->ControlSubmitRoutine = endpoint->SubmitRoutine;
-    return STATUS_SUCCESS;
+    ControlMiniportFreeMessage(buffer);
+    return status;
 }
 
-/* 把控制端点还给 miniport。命令没有等待上限，返回 detach 的确定结果：非
-   STATUS_SUCCESS 表示 miniport 可能仍持有会话端点，调用方不得把它当成
-   detach 成功。端点字段无论如何都会清掉，因为句柄马上关闭，不能留下指向
-   已关闭句柄的指针。 */
+static
 NTSTATUS
-ControlDetachMiniportEndpoint(
-    _Inout_ PCTRL_FILE_CONTEXT Context
-)
+ControlMiniportSendDetach(
+    _In_ PCTRL_SESSION Session)
 {
-    UCHAR buffer[YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_CONTROL_ENDPOINT)];
+    PVOID buffer;
     PYUMEDISK_MESSAGE message;
     PYUMEDISK_CONTROL_ENDPOINT endpoint;
-    ULONG bytesReturned;
+    PSRB_IO_CONTROL control;
     NTSTATUS status;
+    KIRQL oldIrql;
 
-    if (Context == NULL) {
+    buffer = ControlMiniportAllocateMessage(88);
+    if (buffer == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    message = (PYUMEDISK_MESSAGE)((PUCHAR)buffer + CONTROL_IOCTL_HEADER_SIZE);
+    message->Header.Size = 88;
+    message->Header.Command = YumeDiskCommandDetachControl;
+    message->Header.SessionId = ControlSessionGetId(Session);
+    message->Header.PayloadLength = sizeof(YUMEDISK_CONTROL_ENDPOINT);
+
+    endpoint = (PYUMEDISK_CONTROL_ENDPOINT)message->Payload;
+    endpoint->Version = YUMEDISK_CONTROL_ENDPOINT_VERSION;
+    endpoint->Size = sizeof(YUMEDISK_CONTROL_ENDPOINT);
+
+    status = ControlMiniportSend(Session, buffer, 88);
+    if (NT_SUCCESS(status)) {
+        control = (PSRB_IO_CONTROL)buffer;
+        status = (NTSTATUS)control->ReturnCode;
+        if (NT_SUCCESS(status)) {
+            if ((control->Length < 88) ||
+                (message->Header.Size < 88) ||
+                (endpoint->Version != YUMEDISK_CONTROL_ENDPOINT_VERSION) ||
+                (endpoint->Size != sizeof(YUMEDISK_CONTROL_ENDPOINT)) ||
+                (endpoint->SubmitRoutine != 0)) {
+                status = STATUS_DEVICE_PROTOCOL_ERROR;
+            } else {
+                KeAcquireSpinLock(&Session->Lock, &oldIrql);
+                Session->SubmitRoutine = 0;
+                Session->MiniportContext = 0;
+                Session->EndpointAttached = FALSE;
+                KeReleaseSpinLock(&Session->Lock, oldIrql);
+            }
+        }
+    }
+
+    ControlMiniportFreeMessage(buffer);
+    return status;
+}
+
+NTSTATUS
+ControlMiniportDetach(
+    _In_ PCTRL_SESSION Session)
+{
+    KIRQL oldIrql;
+    BOOLEAN attached;
+
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    attached = Session->EndpointAttached;
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    if (!attached) {
         return STATUS_SUCCESS;
     }
 
-    status = STATUS_SUCCESS;
-    /* Only a session that took the endpoint may give it back; a session whose
-       attach failed must not clear the endpoint the failure reported as
-       occupied. */
-    if (Context->ControlSubmitRoutine != 0ull &&
-        Context->MiniportHandle != NULL &&
-        Context->SessionId != 0) {
-        RtlZeroMemory(buffer, sizeof(buffer));
-        message = (PYUMEDISK_MESSAGE)buffer;
-        message->Header.Size = sizeof(buffer);
-        message->Header.Command = YumeDiskCommandDetachControl;
-        message->Header.SessionId = Context->SessionId;
-        message->Header.PayloadLength = sizeof(YUMEDISK_CONTROL_ENDPOINT);
-
-        endpoint = (PYUMEDISK_CONTROL_ENDPOINT)message->Payload;
-        endpoint->Version = YUMEDISK_CONTROL_ENDPOINT_VERSION;
-        endpoint->Size = sizeof(YUMEDISK_CONTROL_ENDPOINT);
-
-        bytesReturned = 0;
-        status = ControlSendMiniportBuffer(
-            Context->MiniportHandle,
-            buffer,
-            sizeof(buffer),
-            sizeof(buffer),
-            &bytesReturned);
-    }
-
-    Context->ControlSubmitRoutine = 0ull;
-    Context->ControlMiniportContext = 0ull;
-    return status;
+    return ControlMiniportSendDetach(Session);
 }
 
-/* 先 detach 再关闭 miniport 句柄。返回 detach 的状态：失败表示 miniport
-   可能仍持有会话端点，调用方必须把它当作确定结果，不能当成成功。 */
-NTSTATUS
-ControlCloseMiniportHandle(
-    _Inout_ PCTRL_FILE_CONTEXT Context
-)
+BOOLEAN
+ControlMiniportGetEndpoint(
+    _In_ PCTRL_SESSION Session,
+    _Out_ PULONG64 SubmitRoutine,
+    _Out_ PULONG64 MiniportContext)
 {
-    HANDLE handle;
-    PFILE_OBJECT fileObject;
-    NTSTATUS detachStatus;
+    KIRQL oldIrql;
 
-    if (Context == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    *SubmitRoutine = Session->SubmitRoutine;
+    *MiniportContext = Session->MiniportContext;
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
 
-    detachStatus = ControlDetachMiniportEndpoint(Context);
-
-    handle = Context->MiniportHandle;
-    fileObject = Context->MiniportFileObject;
-    Context->MiniportHandle = NULL;
-    Context->MiniportFileObject = NULL;
-    Context->MiniportDeviceObject = NULL;
-
-    if (handle != NULL) {
-        ZwClose(handle);
-    }
-    if (fileObject != NULL) {
-        ObDereferenceObject(fileObject);
-    }
-
-    return detachStatus;
-}
-
-typedef struct _CTRL_CLOSE_MESSAGE {
-    KEVENT DoneEvent;
-    IO_STATUS_BLOCK IoStatus;
-    PUCHAR Buffer;
-} CTRL_CLOSE_MESSAGE, *PCTRL_CLOSE_MESSAGE;
-
-/* 清扫只发一次：SCSI 的 RemoveAllDisks 已经是作业槽里的同步 sweep，不存在
-   “栅栏被其它生命周期入口占着、稍后重试”的 BUSY 结果，所以这里不重发。
-   命令和其它控制命令一样无限等完成，返回 miniport 的确定结果。 */
-NTSTATUS
-ControlSendSessionCleanup(
-    _In_ PCTRL_FILE_CONTEXT Context
-)
-{
-    PCTRL_CLOSE_MESSAGE message;
-    PSRB_IO_CONTROL srbIoControl;
-    PYUMEDISK_MESSAGE cleanup;
-    PIRP irp;
-    NTSTATUS status;
-    ULONG bufferSize;
-
-    if (Context == NULL ||
-        Context->MiniportHandle == NULL ||
-        Context->MiniportDeviceObject == NULL ||
-        Context->SessionId == 0) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    bufferSize = (ULONG)(sizeof(SRB_IO_CONTROL) + YUMEDISK_MESSAGE_BASE_SIZE);
-    message = (PCTRL_CLOSE_MESSAGE)ControlAlloc(sizeof(*message) + bufferSize);
-    if (message == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    RtlZeroMemory(message, sizeof(*message) + bufferSize);
-    KeInitializeEvent(&message->DoneEvent, NotificationEvent, FALSE);
-    message->Buffer = (PUCHAR)(message + 1);
-
-    srbIoControl = (PSRB_IO_CONTROL)message->Buffer;
-    srbIoControl->HeaderLength = sizeof(SRB_IO_CONTROL);
-    /* 同 ControlSendPreparedMiniportBuffer：清扫命令同步完成，字段不生效。 */
-    srbIoControl->Timeout = YUMEDISK_MINIPORT_TIMEOUT_SEC;
-    srbIoControl->ControlCode = YUMEDISK_MINIPORT_CONTROL_CODE;
-    srbIoControl->Length = YUMEDISK_MESSAGE_BASE_SIZE;
-    RtlCopyMemory(
-        srbIoControl->Signature,
-        YUMEDISK_MINIPORT_SIGNATURE,
-        sizeof(srbIoControl->Signature));
-
-    cleanup = (PYUMEDISK_MESSAGE)(srbIoControl + 1);
-    cleanup->Header.Size = YUMEDISK_MESSAGE_BASE_SIZE;
-    cleanup->Header.Command = YumeDiskCommandRemoveAllDisks;
-    cleanup->Header.SessionId = Context->SessionId;
-    cleanup->Header.Flags = YUMEDISK_SESSION_CLOSE_FLAG;
-
-    /* 标准生命周期：不注册完成例程，不自己释放 IRP。I/O manager 在 IRP 完成时
-       写 message->IoStatus、signal DoneEvent 并释放 IRP。 */
-    irp = IoBuildDeviceIoControlRequest(
-        IOCTL_SCSI_MINIPORT,
-        Context->MiniportDeviceObject,
-        message->Buffer,
-        bufferSize,
-        message->Buffer,
-        bufferSize,
-        FALSE,
-        &message->DoneEvent,
-        &message->IoStatus);
-    if (irp == NULL) {
-        ControlFree(message);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    status = IoCallDriver(Context->MiniportDeviceObject, irp);
-    /* STATUS_PENDING is the only value that leaves this IRP running: wait for
-       the completion. Any other value means IoCallDriver already completed the
-       IRP (or never queued it), so the event will not carry a result and the
-       returned status is the command's result. Dropping that status and waiting
-       anyway would turn a lower-layer failure into a permanent close hang. */
-    if (status == STATUS_PENDING) {
-        (VOID)KeWaitForSingleObject(
-            &message->DoneEvent,
-            Executive,
-            KernelMode,
-            FALSE,
-            NULL);
-        status = message->IoStatus.Status;
-    }
-
-    if (NT_SUCCESS(status)) {
-        /* miniport 把命令结果写在 SRB_IO_CONTROL.ReturnCode，SRB 状态仍可能是
-           SUCCESS。 */
-        if (message->IoStatus.Information <
-            (ULONG_PTR)(sizeof(SRB_IO_CONTROL) + YUMEDISK_MESSAGE_BASE_SIZE)) {
-            status = STATUS_DEVICE_PROTOCOL_ERROR;
-        } else {
-            PSRB_IO_CONTROL completed = (PSRB_IO_CONTROL)message->Buffer;
-            status = (NTSTATUS)completed->ReturnCode;
-        }
-    }
-    ControlFree(message);
-    return status;
+    return (*SubmitRoutine != 0);
 }

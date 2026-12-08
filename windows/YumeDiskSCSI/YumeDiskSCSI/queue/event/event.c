@@ -1,341 +1,373 @@
-#include "event.h"
+/*++
+    queue/event/event.c - 每 target 一个事件槽。
 
-#include "..\\slot\\slot.h"
+    StopPending 与 TargetRemoved 分别 latch；同一 target 同时有两者时先交付
+    StopPending。交付把 16 字节 YUMEDISK_DISK_EVENT 写进 Slot.KernelVa，之后
+    不再使用该地址；完成回调在锁外调用。
 
-/* 取走挂起的 event slot。调用者持有 EventSlot.Lock。 */
+    事件面是唯一写 Target->Events.* 的地方：状态 Running/Closing/Closed、
+    Pending、槽与两个 latch；关面后只报告 YD_EVT_EVENT_TERMINATED。
+--*/
+
+#include "../../core/defs.h"
+
 static
-BOOLEAN
-DiskClaimPendingEventSlotLocked(
-    _Inout_ PYUME_DISK Disk,
-    _Out_ PYUME_DISK_EVENT_SLOT_STATE Pending
-)
+VOID
+YdEventWriteRecord(
+    _In_ ULONG64 KernelVa,
+    _In_ ULONG Kind,
+    _In_ ULONG Flags,
+    _In_ NTSTATUS Status)
 {
-    if (Disk->EventSlot.PendingSrb == NULL &&
-        Disk->EventSlot.PendingCompletionRoutine == 0ull) {
-        return FALSE;
-    }
+    PYUMEDISK_DISK_EVENT record = (PYUMEDISK_DISK_EVENT)(ULONG_PTR)KernelVa;
 
-    *Pending = Disk->EventSlot;
-    Disk->EventSlot.PendingSrb = NULL;
-    Disk->EventSlot.PendingToken = 0ull;
-    Disk->EventSlot.PendingCompletionContext = 0ull;
-    Disk->EventSlot.PendingCompletionRoutine = 0ull;
-    Disk->EventSlot.SlotId = 0ull;
-    Disk->EventSlot.KernelVa = 0ull;
-    Disk->EventSlot.Capacity = 0u;
-    return TRUE;
+    record->EventKind = Kind;
+    record->Flags = Flags;
+    record->Status = Status;
+    record->Reserved0 = 0;
 }
 
-/* 取走一格 latch。StopPending 先于 TargetRemoved：前者还有 SRB 在等 ack，
-   后者只是最终状态通知。调用者持有 EventSlot.Lock。 */
+/* 取一个已 latch 的事件（StopPending 优先）。调用方持有 TargetLock。 */
 static
 BOOLEAN
-DiskTakeLatchedEventLocked(
-    _Inout_ PYUME_DISK Disk,
-    _Out_ ULONG* EventKind,
-    _Out_ LONG* EventStatus,
-    _Out_ UINT32* EventFlags
-)
+YdEventTakeLatchedLocked(
+    _Inout_ YD_TARGET *Target,
+    _Out_ ULONG *Kind,
+    _Out_ ULONG *Flags,
+    _Out_ NTSTATUS *Status)
 {
-    if (Disk->PendingStopEvent != 0) {
-        *EventKind = YumeDiskDiskEventStopPending;
-        *EventStatus = Disk->PendingStopEventStatus;
-        *EventFlags = (UINT32)Disk->PendingStopEventAttempt;
-        Disk->PendingStopEvent = 0;
-        Disk->PendingStopEventStatus = 0;
-        Disk->PendingStopEventAttempt = 0;
+    if (Target->Events.Slot.StopPendingLatched) {
+        Target->Events.Slot.StopPendingLatched = FALSE;
+        *Kind = (ULONG)YumeDiskDiskEventStopPending;
+        *Flags = Target->Events.Slot.StopPendingAttempt;
+        *Status = STATUS_SUCCESS;
         return TRUE;
     }
 
-    if (Disk->PendingTargetRemoved != 0) {
-        *EventKind = YumeDiskDiskEventTargetRemoved;
-        *EventStatus = Disk->PendingTargetRemovedStatus;
-        *EventFlags = 0u;
-        Disk->PendingTargetRemoved = 0;
+    if (Target->Events.Slot.TargetRemovedLatched) {
+        Target->Events.Slot.TargetRemovedLatched = FALSE;
+        *Kind = (ULONG)YumeDiskDiskEventTargetRemoved;
+        *Flags = 0;
+        *Status = STATUS_DEVICE_DOES_NOT_EXIST;
         return TRUE;
     }
 
     return FALSE;
 }
 
-/* 弹出失败时撤掉还没交付的 StopPending。已经交付给应用的事件不受影响，
-   但不能在下一次 SubmitEventSlot 时补发一条过期的接管请求。只撤
-   ExpectedInstance 仍然当前的 target。 */
+/* 有挂起槽时交付；否则 latch。调用方持有 TargetLock。 */
+static
 VOID
-DiskDiscardStopEvent(
-    _In_ PVOID DeviceExtension,
-    _In_ ULONG TargetId,
-    _In_ UINT64 ExpectedInstance
-)
+YdEventOfferLocked(
+    _Inout_ YD_TARGET *Target,
+    _In_ ULONG Kind,
+    _In_ ULONG Flags,
+    _In_ NTSTATUS Status,
+    _Out_ YD_EVENT_DONE *Done)
 {
-    PDEVICE_CONTEXT extension;
-    PYUME_DISK disk;
-    KIRQL instanceIrql;
-    KIRQL oldIrql;
+    YD_EVENT_SLOT *slot = &Target->Events.Slot;
 
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    if (TargetId >= extension->MaxTargets) {
+    if (!slot->Pending) {
+        if (Kind == (ULONG)YumeDiskDiskEventStopPending) {
+            slot->StopPendingLatched = TRUE;
+            slot->StopPendingAttempt = Flags;
+        } else {
+            slot->TargetRemovedLatched = TRUE;
+        }
         return;
     }
 
-    disk = &extension->Disk[TargetId];
-    KeAcquireSpinLock(&disk->InstanceLock, &instanceIrql);
-    if (!DiskInstanceIsCurrent(disk, ExpectedInstance)) {
-        KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
+    /* 已有 latch 的事件时先交付它，新事件再 latch：保证 StopPending
+       先于 TargetRemoved 交付，两者互不覆盖。 */
+    if (slot->StopPendingLatched || slot->TargetRemovedLatched) {
+        ULONG latchedKind = 0;
+        ULONG latchedFlags = 0;
+        NTSTATUS latchedStatus = STATUS_SUCCESS;
+
+        if (YdEventTakeLatchedLocked(Target, &latchedKind, &latchedFlags, &latchedStatus)) {
+            YdEventWriteRecord(slot->KernelVa, latchedKind, latchedFlags, latchedStatus);
+
+            slot->Pending = FALSE;
+            if (Target->Events.Pending > 0) {
+                Target->Events.Pending--;
+            }
+
+            Done->Valid = TRUE;
+            Done->CompletionContext = slot->CompletionContext;
+            Done->Token = slot->Token;
+            Done->CompletionRoutine = slot->CompletionRoutine;
+            Done->Status = latchedStatus;
+        }
+
+        if (Kind == (ULONG)YumeDiskDiskEventStopPending) {
+            slot->StopPendingLatched = TRUE;
+            slot->StopPendingAttempt = Flags;
+        } else {
+            slot->TargetRemovedLatched = TRUE;
+        }
         return;
     }
 
-    KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
-    disk->PendingStopEvent = 0;
-    disk->PendingStopEventStatus = 0;
-    disk->PendingStopEventAttempt = 0;
-    KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
-    KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
+    YdEventWriteRecord(slot->KernelVa, Kind, Flags, Status);
+
+    slot->Pending = FALSE;
+    if (Target->Events.Pending > 0) {
+        Target->Events.Pending--;
+    }
+
+    Done->Valid = TRUE;
+    Done->CompletionContext = slot->CompletionContext;
+    Done->Token = slot->Token;
+    Done->CompletionRoutine = slot->CompletionRoutine;
+    Done->Status = Status;
 }
 
 static
 VOID
-DiskCompleteClaimedEventSlot(
-    _In_ PVOID DeviceExtension,
-    _In_ ULONG TargetId,
-    _In_ const YUME_DISK_EVENT_SLOT_STATE* Pending,
-    _In_ ULONG EventKind,
-    _In_ LONG EventStatus,
-    _In_ UINT32 EventFlags
-)
+YdEventFinish(
+    _In_ const YD_EVENT_DONE *Done)
 {
-    YUMEDISK_DISK_EVENT eventRecord;
-
-    RtlZeroMemory(&eventRecord, sizeof(eventRecord));
-    eventRecord.EventKind = EventKind;
-    eventRecord.Flags = EventFlags;
-    eventRecord.Status = EventStatus;
-    DiskCompleteEventSlot(
-        DeviceExtension,
-        (UCHAR)TargetId,
-        Pending,
-        STATUS_SUCCESS,
-        &eventRecord);
-}
-
-BOOLEAN
-DiskCompletePendingEventSlot(
-    _In_ PVOID DeviceExtension,
-    _In_ ULONG TargetId,
-    _In_ UINT64 ExpectedInstance,
-    _In_ NTSTATUS Status,
-    _In_opt_ const YUMEDISK_DISK_EVENT* EventRecord
-)
-{
-    PDEVICE_CONTEXT extension;
-    PYUME_DISK disk;
-    YUME_DISK_EVENT_SLOT_STATE pending;
-    BOOLEAN claimed;
-    KIRQL instanceIrql;
-    KIRQL oldIrql;
-
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    if (TargetId >= extension->MaxTargets) {
-        return FALSE;
-    }
-
-    disk = &extension->Disk[TargetId];
-    RtlZeroMemory(&pending, sizeof(pending));
-    claimed = FALSE;
-
-    KeAcquireSpinLock(&disk->InstanceLock, &instanceIrql);
-    if (!DiskInstanceIsCurrent(disk, ExpectedInstance)) {
-        KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
-        return FALSE;
-    }
-
-    KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
-    claimed = DiskClaimPendingEventSlotLocked(disk, &pending);
-    KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
-    KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
-
-    if (!claimed) {
-        return FALSE;
-    }
-
-    DiskCompleteEventSlot(
-        DeviceExtension,
-        (UCHAR)TargetId,
-        &pending,
-        Status,
-        EventRecord);
-    return TRUE;
-}
-
-/* 交付一条事件。没有挂起的 slot 时按 EventKind 分开记在 disk 上，等应用
-   下一次 SubmitEventSlot 时交付；两种事件各自占一格，不会互相覆盖。
-   latch 和取 slot 在同一个临界区里完成，避免应用刚装好 slot、事件随后才
-   被记录，结果两边都以为对方会交付。ExpectedInstance 不再是当前实例时
-   整条事件丢弃：target 复用后旧实例的 TargetRemoved/StopPending 没有意义。 */
-VOID
-DiskDeliverEventOrLatch(
-    _In_ PVOID DeviceExtension,
-    _In_ ULONG TargetId,
-    _In_ UINT64 ExpectedInstance,
-    _In_ ULONG EventKind,
-    _In_ LONG EventStatus,
-    _In_ UINT32 EventFlags
-)
-{
-    PDEVICE_CONTEXT extension;
-    PYUME_DISK disk;
-    YUME_DISK_EVENT_SLOT_STATE pending;
-    ULONG deliverKind;
-    LONG deliverStatus;
-    UINT32 deliverFlags;
-    BOOLEAN latched;
-    BOOLEAN deliver;
-    KIRQL instanceIrql;
-    KIRQL oldIrql;
-
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    if (TargetId >= extension->MaxTargets) {
+    if (!Done->Valid) {
         return;
     }
-
-    disk = &extension->Disk[TargetId];
-    RtlZeroMemory(&pending, sizeof(pending));
-    deliverKind = 0;
-    deliverStatus = 0;
-    deliverFlags = 0;
-    latched = FALSE;
-    deliver = FALSE;
-
-    KeAcquireSpinLock(&disk->InstanceLock, &instanceIrql);
-    if (!DiskInstanceIsCurrent(disk, ExpectedInstance)) {
-        KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
-        return;
-    }
-
-    KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
-    switch (EventKind) {
-    case YumeDiskDiskEventStopPending:
-        disk->PendingStopEventStatus = EventStatus;
-        disk->PendingStopEventAttempt = (LONG)EventFlags;
-        disk->PendingStopEvent = 1;
-        latched = TRUE;
-        break;
-    case YumeDiskDiskEventTargetRemoved:
-        disk->PendingTargetRemovedStatus = EventStatus;
-        disk->PendingTargetRemoved = 1;
-        latched = TRUE;
-        break;
-    default:
-        break;
-    }
-
-    if (latched && DiskClaimPendingEventSlotLocked(disk, &pending)) {
-        deliver = DiskTakeLatchedEventLocked(
-            disk,
-            &deliverKind,
-            &deliverStatus,
-            &deliverFlags);
-    }
-    KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
-    KeReleaseSpinLock(&disk->InstanceLock, instanceIrql);
-
-    if (deliver) {
-        DiskCompleteClaimedEventSlot(
-            DeviceExtension,
-            TargetId,
-            &pending,
-            deliverKind,
-            deliverStatus,
-            deliverFlags);
+    if (Done->CompletionRoutine != 0) {
+        PYUMEDISK_CONTROL_COMPLETE_ROUTINE routine =
+            (PYUMEDISK_CONTROL_COMPLETE_ROUTINE)(ULONG_PTR)Done->CompletionRoutine;
+        routine(Done->CompletionContext, Done->Token, Done->Status);
     }
 }
 
 NTSTATUS
-DiskHandleSubmitEventSlotIoctl(
-    _In_ PVOID DeviceExtension,
-    _In_ const YUME_SLOT_OWNER* Owner,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
+YdEventSubmitSlot(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize,
+    _In_ UINT64 CompletionContext,
+    _In_ UINT64 Token,
+    _In_ UINT64 CompletionRoutine)
 {
-    PDEVICE_CONTEXT extension;
-    PYUMEDISK_SUBMIT_EVENT_SLOT submitEventSlot;
-    YUMEDISK_EVENT_SLOT_DESCRIPTOR* slotDescriptor;
-    PYUME_DISK disk;
-    YUME_DISK_EVENT_SLOT_STATE pending;
-    ULONG latchedKind;
-    LONG latchedStatus;
-    UINT32 latchedFlags;
-    KIRQL oldIrql;
+    PYUMEDISK_SUBMIT_EVENT_SLOT request;
+    PYUMEDISK_EVENT_SLOT_DESCRIPTOR slot;
+    YD_TARGET *target;
     NTSTATUS status;
-    BOOLEAN deliver;
+    ULONG payloadLength = 0;
+    KIRQL oldIrql;
+    YD_EVENT_DONE done;
 
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    if (Message->Header.PayloadLength < sizeof(*submitEventSlot)) {
+    done.Valid = FALSE;
+
+    status = YdValidateHeader(Message, MessageSize, &payloadLength);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    if (payloadLength != YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if ((YUMEDISK_MESSAGE_BASE_SIZE + payloadLength) > MessageSize) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Message->Header.TargetId > YD_MAX_USABLE_TARGET) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    submitEventSlot = (PYUMEDISK_SUBMIT_EVENT_SLOT)Message->Payload;
-    slotDescriptor = &submitEventSlot->Slot;
-    if (slotDescriptor->SessionId != Message->Header.SessionId ||
-        slotDescriptor->TargetId != Message->Header.TargetId ||
-        slotDescriptor->TargetId >= extension->MaxTargets ||
-        !DiskIsUsableTargetId(slotDescriptor->TargetId) ||
-        slotDescriptor->SlotId == 0ull ||
-        slotDescriptor->KernelVa == 0ull ||
-        slotDescriptor->Capacity < sizeof(YUMEDISK_DISK_EVENT)) {
+    request = (PYUMEDISK_SUBMIT_EVENT_SLOT)Message->Payload;
+    slot = &request->Slot;
+
+    if ((slot->SlotId == 0) ||
+        (slot->TargetId != Message->Header.TargetId) ||
+        (slot->KernelVa == 0) ||
+        (slot->Capacity < sizeof(YUMEDISK_DISK_EVENT)) ||
+        (slot->Flags != 0)) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    disk = &extension->Disk[slotDescriptor->TargetId];
-    if (!DiskIsPresent(disk) || !disk->Configured) {
+    target = &Adapter->Targets[Message->Header.TargetId];
+
+    KeAcquireSpinLock(&target->Lock, &oldIrql);
+
+    if ((target->Lifecycle != YdLifecycleReady) || !target->Configured) {
+        KeReleaseSpinLock(&target->Lock, oldIrql);
         return STATUS_DEVICE_NOT_CONNECTED;
     }
+    if (target->Events.Slot.Pending) {
+        KeReleaseSpinLock(&target->Lock, oldIrql);
+        return STATUS_DEVICE_BUSY;
+    }
 
-    RtlZeroMemory(&pending, sizeof(pending));
-    latchedKind = 0;
-    latchedStatus = 0;
-    latchedFlags = 0;
-    deliver = FALSE;
+    target->Events.Slot.Pending = TRUE;
+    target->Events.Slot.KernelVa = slot->KernelVa;
+    target->Events.Slot.Capacity = slot->Capacity;
+    target->Events.Slot.CompletionContext = CompletionContext;
+    target->Events.Slot.Token = Token;
+    target->Events.Slot.CompletionRoutine = CompletionRoutine;
+    target->Events.Pending++;
 
-    status = STATUS_PENDING;
-    KeAcquireSpinLock(&disk->EventSlot.Lock, &oldIrql);
-    if (DiskIsRemoving(disk) || !DiskIsPresent(disk) || !disk->Configured) {
-        /* 入口检查通过后 target 刚被移除：不再挂新的 event slot，避免漏在
-           移除清扫和本次提交之间。 */
-        status = STATUS_DEVICE_NOT_CONNECTED;
-    } else if (disk->EventSlot.PendingSrb != NULL ||
-        disk->EventSlot.PendingCompletionRoutine != 0ull) {
-        status = STATUS_DEVICE_BUSY;
-    } else {
-        disk->EventSlot.PendingSrb = Owner->Srb;
-        disk->EventSlot.PendingToken = Owner->Token;
-        disk->EventSlot.PendingCompletionContext = Owner->CompletionContext;
-        disk->EventSlot.PendingCompletionRoutine = Owner->CompletionRoutine;
-        disk->EventSlot.SlotId = slotDescriptor->SlotId;
-        disk->EventSlot.KernelVa = slotDescriptor->KernelVa;
-        disk->EventSlot.Capacity = slotDescriptor->Capacity;
+    {
+        ULONG kind;
+        ULONG flags;
+        NTSTATUS eventStatus;
 
-        /* 已经 latch 的事件立刻交付；槽和事件在同一个临界区里配对，事件
-           不会落在两边都以为对方会处理的空档里。 */
-        if (DiskTakeLatchedEventLocked(
-                disk,
-                &latchedKind,
-                &latchedStatus,
-                &latchedFlags)) {
-            deliver = DiskClaimPendingEventSlotLocked(disk, &pending);
+        if (YdEventTakeLatchedLocked(target, &kind, &flags, &eventStatus)) {
+            YdEventWriteRecord(slot->KernelVa, kind, flags, eventStatus);
+            target->Events.Slot.Pending = FALSE;
+            target->Events.Pending--;
+
+            done.Valid = TRUE;
+            done.CompletionContext = CompletionContext;
+            done.Token = Token;
+            done.CompletionRoutine = CompletionRoutine;
+            done.Status = eventStatus;
         }
     }
-    KeReleaseSpinLock(&disk->EventSlot.Lock, oldIrql);
 
-    if (deliver) {
-        DiskCompleteClaimedEventSlot(
-            DeviceExtension,
-            slotDescriptor->TargetId,
-            &pending,
-            latchedKind,
-            latchedStatus,
-            latchedFlags);
+    KeReleaseSpinLock(&target->Lock, oldIrql);
+
+    if (done.Valid) {
+        /* 当场结算：事件已经写进 KernelVa，返回非 PENDING 表示不会再有回调。
+           这里不能再调完成例程，否则同一个 token 会被结算两次。 */
+        return STATUS_SUCCESS;
     }
 
-    return status;
+    return STATUS_PENDING;
+}
+
+/* 适配器初始化：对象构造后调用一次，此时还没有并发。 */
+VOID
+YdEventInit(
+    _Inout_ YD_TARGET *Target)
+{
+    YdEventResetLocked(Target);
+}
+
+/* 锁内：为一个新代次复位事件面私有状态。由状态表在提交建盘时调用。 */
+VOID
+YdEventResetLocked(
+    _Inout_ YD_TARGET *Target)
+{
+    RtlZeroMemory(&Target->Events.Slot, sizeof(Target->Events.Slot));
+    Target->Events.Pending = 0;
+    Target->Events.State = YdModuleRunning;
+}
+
+/* 关事件面：自己的槽与 latch 自己撤，强制完成当前等待者，不等外部。 */
+VOID
+YdEventClose(
+    _Inout_ YD_TARGET *Target,
+    _In_ NTSTATUS Status)
+{
+    KIRQL oldIrql;
+    BOOLEAN report = FALSE;
+
+    KeAcquireSpinLock(&Target->Lock, &oldIrql);
+    if (Target->Events.State == YdModuleRunning) {
+        Target->Events.State = YdModuleClosing;
+    }
+    KeReleaseSpinLock(&Target->Lock, oldIrql);
+
+    YdEventCancelSlot(Target, Status, TRUE);
+
+    KeAcquireSpinLock(&Target->Lock, &oldIrql);
+    if ((Target->Events.State == YdModuleClosing) &&
+        (Target->Events.Pending == 0)) {
+        Target->Events.State = YdModuleClosed;
+        report = (Target->Lifecycle == YdLifecycleRemoving);
+    }
+    KeReleaseSpinLock(&Target->Lock, oldIrql);
+
+    if (report) {
+        YdControllerNotify(Target->Adapter, Target->Index, YD_EVT_EVENT_TERMINATED);
+    }
+}
+
+VOID
+YdEventLatchStopPending(
+    _Inout_ YD_TARGET *Target,
+    _In_ ULONG Attempt)
+{
+    KIRQL oldIrql;
+    YD_EVENT_DONE done;
+
+    done.Valid = FALSE;
+
+    KeAcquireSpinLock(&Target->Lock, &oldIrql);
+    YdEventOfferLocked(Target,
+                       (ULONG)YumeDiskDiskEventStopPending,
+                       Attempt,
+                       STATUS_SUCCESS,
+                       &done);
+    KeReleaseSpinLock(&Target->Lock, oldIrql);
+
+    YdEventFinish(&done);
+}
+
+VOID
+YdEventLatchTargetRemoved(
+    _Inout_ YD_TARGET *Target)
+{
+    KIRQL oldIrql;
+    YD_EVENT_DONE done;
+
+    done.Valid = FALSE;
+
+    KeAcquireSpinLock(&Target->Lock, &oldIrql);
+    YdEventOfferLocked(Target,
+                       (ULONG)YumeDiskDiskEventTargetRemoved,
+                       0,
+                       STATUS_DEVICE_DOES_NOT_EXIST,
+                       &done);
+    KeReleaseSpinLock(&Target->Lock, oldIrql);
+
+    YdEventFinish(&done);
+}
+
+VOID
+YdEventDropLatches(
+    _Inout_ YD_TARGET *Target,
+    _In_ BOOLEAN StopPendingOnly)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&Target->Lock, &oldIrql);
+    Target->Events.Slot.StopPendingLatched = FALSE;
+    if (!StopPendingOnly) {
+        Target->Events.Slot.TargetRemovedLatched = FALSE;
+    }
+    KeReleaseSpinLock(&Target->Lock, oldIrql);
+}
+
+VOID
+YdEventCancelSlot(
+    _Inout_ YD_TARGET *Target,
+    _In_ NTSTATUS Status,
+    _In_ BOOLEAN DropLatches)
+{
+    KIRQL oldIrql;
+    YD_EVENT_DONE done;
+
+    done.Valid = FALSE;
+
+    KeAcquireSpinLock(&Target->Lock, &oldIrql);
+
+    if (Target->Events.Slot.Pending) {
+        done.Valid = TRUE;
+        done.CompletionContext = Target->Events.Slot.CompletionContext;
+        done.Token = Target->Events.Slot.Token;
+        done.CompletionRoutine = Target->Events.Slot.CompletionRoutine;
+        done.Status = Status;
+
+        Target->Events.Slot.Pending = FALSE;
+        if (Target->Events.Pending > 0) {
+            Target->Events.Pending--;
+        }
+    }
+
+    Target->Events.Slot.StopPendingLatched = FALSE;
+    if (DropLatches) {
+        Target->Events.Slot.TargetRemovedLatched = FALSE;
+    }
+
+    KeReleaseSpinLock(&Target->Lock, oldIrql);
+
+    YdEventFinish(&done);
 }

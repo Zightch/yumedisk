@@ -1,14 +1,16 @@
 #pragma once
 
-#include "defs.h"
+#include <wdf.h>
 
+/*
+ * Tagged non-paged allocation, always zeroed, so callers never hand a
+ * partially filled structure across a trust boundary.
+ */
 PVOID
-ControlAlloc(
-    _In_ SIZE_T Size
-);
+ControlAllocate(
+    _In_ SIZE_T Bytes,
+    _In_ ULONG Tag);
 
 VOID
 ControlFree(
-    _In_opt_ PVOID Pointer
-);
-
+    _In_ PVOID Memory);

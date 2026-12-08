@@ -1,20 +1,22 @@
-#include "memory.h"
+/*++
+    core/memory.c - 非分页池分配。DISPATCH 安全。
+--*/
+
+#include "defs.h"
 
 PVOID
-DiskAlloc(
-    _In_ SIZE_T Size
-)
+YdAlloc(
+    _In_ SIZE_T Bytes,
+    _In_ ULONG Tag)
 {
-    return ExAllocatePool2(POOL_FLAG_NON_PAGED, Size, MEM_TAG);
+    return ExAllocatePool2(POOL_FLAG_NON_PAGED, Bytes, Tag);
 }
 
 VOID
-DiskFree(
-    _In_opt_ PVOID Pointer
-)
+YdFree(
+    _In_ PVOID Ptr)
 {
-    if (Pointer != NULL) {
-        ExFreePoolWithTag(Pointer, MEM_TAG);
+    if (Ptr != NULL) {
+        ExFreePool(Ptr);
     }
 }
-

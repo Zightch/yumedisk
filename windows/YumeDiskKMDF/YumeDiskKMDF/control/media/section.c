@@ -1,72 +1,79 @@
-/* ntifs.h has to come first: it sets _NTIFS_INCLUDED_ before pulling in
-   ntddk.h, which makes wdm.h use the matching PEPROCESS/PETHREAD typedefs. */
+/*++
+    control/media/section.c - resolve the CreateDisk section handle.
+
+    The handle is a user-mode handle of the calling process and this code runs
+    on the caller's thread at PASSIVE. Per the protocol there is no
+    ProbeForRead/ProbeForWrite anywhere: the type is checked through
+    ZwQueryObject and the reference is taken with ObReferenceObjectByHandle.
+    The reference is held until the synchronous CreateDisk call returns, so
+    the miniport can map the section before it can disappear.
+--*/
+
 #include <ntifs.h>
 
+#include "../../core/defs.h"
 #include "section.h"
 
-#define CONTROL_SECTION_TYPE_NAME L"Section"
+static const WCHAR CONTROL_SECTION_TYPE_NAME[] = L"Section";
 
 NTSTATUS
-ControlMediaSectionPrepare(
-    _Inout_ PYUMEDISK_CREATE_DISK Request,
-    _Outptr_opt_result_nullonfailure_ PVOID* SectionObject
-)
+ControlMediaSectionReference(
+    _In_ ULONG64 UserHandle,
+    _Out_ PVOID *SectionObject)
 {
-    UCHAR typeBuffer[sizeof(PUBLIC_OBJECT_TYPE_INFORMATION) + 64];
-    PPUBLIC_OBJECT_TYPE_INFORMATION typeInfo;
-    PVOID object;
     HANDLE handle;
-    ULONG returned;
+    UCHAR typeBuffer[512];
+    PUNICODE_STRING typeName;
+    ULONG returnedLength = 0;
+    PVOID object = NULL;
     NTSTATUS status;
 
     *SectionObject = NULL;
-    handle = (HANDLE)(ULONG_PTR)Request->MediaSection;
-    if (handle == NULL) {
+
+    if (UserHandle == 0) {
         return STATUS_SUCCESS;
     }
 
-    /* The payload comes from the app, so the object behind the handle is
-       checked before it reaches the miniport, which maps whatever it is
-       given. */
-    status = ZwQueryObject(
-        handle,
-        ObjectTypeInformation,
-        typeBuffer,
-        sizeof(typeBuffer),
-        &returned);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
+    handle = (HANDLE)(ULONG_PTR)UserHandle;
 
-    typeInfo = (PPUBLIC_OBJECT_TYPE_INFORMATION)typeBuffer;
-    if (typeInfo->TypeName.Length != (sizeof(CONTROL_SECTION_TYPE_NAME) - sizeof(WCHAR)) ||
-        RtlCompareMemory(
-            typeInfo->TypeName.Buffer,
-            CONTROL_SECTION_TYPE_NAME,
-            typeInfo->TypeName.Length) != typeInfo->TypeName.Length) {
+    RtlZeroMemory(typeBuffer, sizeof(typeBuffer));
+    typeName = (PUNICODE_STRING)typeBuffer;
+
+    status = ZwQueryObject(handle,
+                           ObjectTypeInformation,
+                           typeBuffer,
+                           sizeof(typeBuffer),
+                           &returnedLength);
+    if (!NT_SUCCESS(status)) {
         return STATUS_INVALID_HANDLE;
     }
 
-    status = ObReferenceObjectByHandle(
-        handle,
-        SECTION_MAP_READ | SECTION_MAP_WRITE,
-        NULL,
-        UserMode,
-        &object,
-        NULL);
+    if ((typeName->Buffer == NULL) ||
+        (typeName->Length !=
+         (sizeof(CONTROL_SECTION_TYPE_NAME) - sizeof(WCHAR))) ||
+        !RtlEqualMemory(typeName->Buffer,
+                        CONTROL_SECTION_TYPE_NAME,
+                        sizeof(CONTROL_SECTION_TYPE_NAME) - sizeof(WCHAR))) {
+        return STATUS_INVALID_HANDLE;
+    }
+
+    status = ObReferenceObjectByHandle(handle,
+                                       SECTION_MAP_READ | SECTION_MAP_WRITE,
+                                       NULL,
+                                       UserMode,
+                                       &object,
+                                       NULL);
     if (!NT_SUCCESS(status)) {
-        return status;
+        return STATUS_INVALID_HANDLE;
     }
 
     *SectionObject = object;
-    Request->MediaSection = (ULONGLONG)(ULONG_PTR)object;
     return STATUS_SUCCESS;
 }
 
 VOID
 ControlMediaSectionRelease(
-    _In_opt_ PVOID SectionObject
-)
+    _In_ PVOID SectionObject)
 {
     if (SectionObject != NULL) {
         ObDereferenceObject(SectionObject);

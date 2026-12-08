@@ -1,577 +1,254 @@
-#include "protocol.h"
+/*++
+    core/protocol.c - 公共消息头、会话闸门、SRB 地址与 ExData 提取。
 
-#include <ntddscsi.h>
+    校验顺序照 2026-12-07-driver-protocol-contract.md §4.2：
+      1. 长度 >= 头大小；2. PayloadLength 不溢出；3. Size 覆盖头 + payload；
+      4. 命令不在分发表里由调用方拒绝。
+--*/
 
-#include "../media/media.h"
-#include "memory.h"
+#include "defs.h"
 
-/* 一个已从 target 摘下、等待 PASSIVE work item 释放的系统视图。
-   LIST_ENTRY 由 Disk->PendingMediaLock 保护，MediaBase 在挂链后不再变化。 */
-typedef struct _YUME_PENDING_MEDIA_VIEW {
-    LIST_ENTRY Link;
-    PVOID MediaBase;
-} YUME_PENDING_MEDIA_VIEW, *PYUME_PENDING_MEDIA_VIEW;
-
-static
-PSRBEX_DATA_SCSI_CDB16
-DiskGetScsiCdbExData(
-    _In_ PSTORAGE_REQUEST_BLOCK Srb
-)
+NTSTATUS
+YdValidateHeader(
+    _In_reads_bytes_(Length) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG Length,
+    _Out_ PULONG PayloadLength)
 {
-    PUCHAR base;
-    ULONG offset;
-    PSRBEX_DATA exData;
+    PYUMEDISK_HEADER header = &Message->Header;
+    ULONG payload;
 
-    if (Srb == NULL ||
-        Srb->NumSrbExData != 1 ||
-        Srb->SrbExDataOffset == NULL) {
+    *PayloadLength = 0;
+
+    if (Length < YD_MESSAGE_BASE) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    payload = header->PayloadLength;
+    if (payload > MAXULONG - YD_MESSAGE_BASE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (header->Size < YD_MESSAGE_BASE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (header->Size > Length) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (header->Size < YD_MESSAGE_BASE + payload) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    *PayloadLength = payload;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+YdSessionCheck(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_ ULONG64 SessionId)
+{
+    KIRQL oldIrql;
+    NTSTATUS status;
+
+    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
+
+    if (Adapter->CurrentSessionId == 0) {
+        status = STATUS_DEVICE_NOT_READY;
+    } else if (SessionId == 0) {
+        status = STATUS_INVALID_PARAMETER;
+    } else if (SessionId != Adapter->CurrentSessionId) {
+        status = STATUS_SHARING_VIOLATION;
+    } else {
+        status = STATUS_SUCCESS;
+    }
+
+    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
+    return status;
+}
+
+VOID
+YdSessionClaim(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_ ULONG64 SessionId)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
+    Adapter->CurrentSessionId = SessionId;
+    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
+}
+
+/* 控制器执行生命周期作业时的复查：作业带的会话号必须仍是当前会话。
+   不返回具体错误，调用方统一按 STATUS_DELETE_PENDING 失败。 */
+BOOLEAN
+YdSessionIsCurrent(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_ ULONG64 SessionId)
+{
+    KIRQL oldIrql;
+    BOOLEAN current;
+
+    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
+    current = (SessionId != 0) && (SessionId == Adapter->CurrentSessionId);
+    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
+
+    return current;
+}
+
+VOID
+YdSessionBeginClose(
+    _Inout_ YD_ADAPTER *Adapter)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
+    Adapter->EndpointClosing = TRUE;
+    Adapter->CompletionRoutine = 0;
+    Adapter->CurrentSessionId = 0;
+    /* 不清 NextEventId：见 AttachControl 的说明，编号在 adapter 生命周期内单调。 */
+    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
+}
+
+/* 关闭闸门：控制端点关闭后只有 Attach/Detach/QueryScsiInfo/RemoveAllDisks 进入。 */
+NTSTATUS
+YdEndpointCheck(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_ BOOLEAN ClosingCommand)
+{
+    KIRQL oldIrql;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
+    if (Adapter->EndpointClosing && !ClosingCommand) {
+        status = STATUS_DELETE_PENDING;
+    }
+    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
+
+    return status;
+}
+
+/* 直连端点提交前的准入：关闭中返回 DELETE_PENDING，未注册返回 DEVICE_NOT_READY。 */
+NTSTATUS
+YdEndpointReady(
+    _Inout_ YD_ADAPTER *Adapter)
+{
+    KIRQL oldIrql;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
+    if (Adapter->EndpointClosing) {
+        status = STATUS_DELETE_PENDING;
+    } else if (!Adapter->EndpointAttached) {
+        status = STATUS_DEVICE_NOT_READY;
+    }
+    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
+
+    return status;
+}
+
+BOOLEAN
+YdEndpointGetRoutine(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Out_ UINT64 *Routine)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
+    *Routine = Adapter->CompletionRoutine;
+    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
+
+    return (*Routine != 0);
+}
+
+BOOLEAN
+YdSrbGetAddress(
+    _In_ PSTORAGE_REQUEST_BLOCK Srb,
+    _Out_ PULONG TargetId)
+{
+    PSTOR_ADDRESS address;
+    PSTOR_ADDR_BTL8 btl8;
+
+    if (Srb->Function != SRB_FUNCTION_STORAGE_REQUEST_BLOCK) {
+        return FALSE;
+    }
+    if (Srb->AddressOffset == 0 || Srb->AddressOffset >= Srb->SrbLength) {
+        return FALSE;
+    }
+    if (Srb->AddressOffset + sizeof(STOR_ADDRESS) > Srb->SrbLength) {
+        return FALSE;
+    }
+
+    address = (PSTOR_ADDRESS)((PUCHAR)Srb + Srb->AddressOffset);
+    if (address->Type != STOR_ADDRESS_TYPE_BTL8) {
+        return FALSE;
+    }
+    if (address->AddressLength != STOR_ADDR_BTL8_ADDRESS_LENGTH) {
+        return FALSE;
+    }
+    if (Srb->AddressOffset + sizeof(STOR_ADDR_BTL8) > Srb->SrbLength) {
+        return FALSE;
+    }
+
+    btl8 = (PSTOR_ADDR_BTL8)address;
+    if (btl8->Path != YD_ROOT_PATH_ID || btl8->Lun != YD_ROOT_LUN) {
+        return FALSE;
+    }
+    if (btl8->Target > YD_MAX_USABLE_TARGET) {
+        return FALSE;
+    }
+
+    *TargetId = btl8->Target;
+    return TRUE;
+}
+
+PVOID
+YdSrbGetScsiExData(
+    _In_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ SRBEXDATATYPE Type)
+{
+    PSRBEX_DATA exData;
+    ULONG offset;
+
+    if (Srb->Function != SRB_FUNCTION_STORAGE_REQUEST_BLOCK) {
+        return NULL;
+    }
+    if (Srb->NumSrbExData != 1) {
         return NULL;
     }
 
     offset = Srb->SrbExDataOffset[0];
-    if (offset == 0 || offset >= Srb->SrbLength) {
+    if (offset == 0 || offset < sizeof(STORAGE_REQUEST_BLOCK) || offset >= Srb->SrbLength) {
+        return NULL;
+    }
+    if (offset + sizeof(SRBEX_DATA) > Srb->SrbLength) {
         return NULL;
     }
 
-    base = (PUCHAR)Srb;
-    exData = (PSRBEX_DATA)(base + offset);
-    if (exData->Type != SrbExDataTypeScsiCdb16) {
+    exData = (PSRBEX_DATA)((PUCHAR)Srb + offset);
+    if (exData->Type != Type) {
         return NULL;
     }
 
-    return (PSRBEX_DATA_SCSI_CDB16)exData;
+    return exData;
 }
 
-static
-UCHAR
-DiskMapNtStatusToSrbStatus(
-    _In_ NTSTATUS Status
-)
-{
-    if (NT_SUCCESS(Status)) {
-        return SRB_STATUS_SUCCESS;
-    }
-
-    switch (Status) {
-    case STATUS_CANCELLED:
-        return SRB_STATUS_ABORTED;
-    case STATUS_MEDIA_WRITE_PROTECTED:
-        return SRB_STATUS_ERROR;
-    case STATUS_DEVICE_DOES_NOT_EXIST:
-    case STATUS_DEVICE_NOT_CONNECTED:
-    case STATUS_NO_SUCH_DEVICE:
-    case STATUS_NOT_FOUND:
-        return SRB_STATUS_NO_DEVICE;
-    case STATUS_BUFFER_TOO_SMALL:
-    case STATUS_INVALID_PARAMETER:
-    case STATUS_INVALID_DEVICE_REQUEST:
-        return SRB_STATUS_INVALID_REQUEST;
-    default:
-        return SRB_STATUS_ERROR;
-    }
-}
-
-static
-VOID
-DiskFillSenseBuffer(
-    _Inout_ PSRBEX_DATA_SCSI_CDB16 Cdb16,
-    _In_ NTSTATUS Status
-)
-{
-    PUCHAR senseBuffer;
-    UCHAR senseLength;
-    UCHAR senseKey;
-
-    if (Cdb16 == NULL || Cdb16->SenseInfoBuffer == NULL || Cdb16->SenseInfoBufferLength == 0) {
-        return;
-    }
-
-    senseBuffer = (PUCHAR)Cdb16->SenseInfoBuffer;
-    senseLength = min(Cdb16->SenseInfoBufferLength, 18u);
-    RtlZeroMemory(senseBuffer, senseLength);
-
-    if (Status == STATUS_MEDIA_WRITE_PROTECTED) {
-        senseKey = SCSI_SENSE_DATA_PROTECT;
-    } else if (Status == STATUS_DEVICE_DOES_NOT_EXIST ||
-        Status == STATUS_DEVICE_NOT_CONNECTED ||
-        Status == STATUS_NO_SUCH_DEVICE) {
-        senseKey = SCSI_SENSE_NOT_READY;
-    } else if (Status == STATUS_INVALID_PARAMETER ||
-        Status == STATUS_INVALID_DEVICE_REQUEST ||
-        Status == STATUS_BUFFER_TOO_SMALL) {
-        senseKey = SCSI_SENSE_ILLEGAL_REQUEST;
-    } else {
-        senseKey = SCSI_SENSE_HARDWARE_ERROR;
-    }
-
-    senseBuffer[0] = 0x70;
-    if (senseLength > 2) {
-        senseBuffer[2] = senseKey;
-    }
-    if (senseLength > 7) {
-        senseBuffer[7] = (UCHAR)(senseLength - 8);
-    }
-    if (Status == STATUS_MEDIA_WRITE_PROTECTED) {
-        if (senseLength > 12) {
-            senseBuffer[12] = 0x27;
-        }
-        if (senseLength > 13) {
-            senseBuffer[13] = 0x00;
-        }
-    }
-    Cdb16->SenseInfoBufferLength = senseLength;
-}
-
+/* PnP 请求的 action：不需要 target 地址。 */
 BOOLEAN
-DiskIsUsableTargetId(
-    _In_ ULONG TargetId
-)
-{
-    return TargetId <= YUMEDISK_MAX_USABLE_TARGET_ID;
-}
-
-BOOLEAN
-DiskIsTargetVisible(
-    _In_ PDEVICE_CONTEXT Extension,
-    _In_ UCHAR TargetId
-)
-{
-    if (TargetId >= Extension->MaxTargets || !DiskIsUsableTargetId(TargetId)) {
-        return FALSE;
-    }
-
-    return Extension->Disk[TargetId].Configured &&
-           DiskIsPresent(&Extension->Disk[TargetId]);
-}
-
-VOID
-DiskInitMessageStatus(
-    _Inout_ PYUMEDISK_MESSAGE Message,
-    _In_ ULONG Command,
-    _In_ NTSTATUS Status,
-    _In_ ULONG PayloadLength
-)
-{
-    Message->Header.Command = Command;
-    Message->Header.Status = Status;
-    Message->Header.Reserved0 = 0u;
-    Message->Header.PayloadLength = PayloadLength;
-    Message->Header.Size = YUMEDISK_MESSAGE_BASE_SIZE + PayloadLength;
-    Message->Header.Reserved1 = 0u;
-}
-
-VOID
-DiskCompleteIoctlSrb(
+YdSrbGetPnpAction(
     _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ PSRB_IO_CONTROL SrbIoControl,
-    _In_ NTSTATUS Status,
-    _In_ ULONG ResponseLength
-)
+    _Out_ STOR_PNP_ACTION *Action,
+    _Out_ PULONG Flags)
 {
-    SrbIoControl->ReturnCode = (ULONG)Status;
-    SrbIoControl->Length = ResponseLength;
-    Srb->DataTransferLength = sizeof(SRB_IO_CONTROL) + ResponseLength;
-    Srb->SrbStatus = SRB_STATUS_SUCCESS;
-}
+    PSRBEX_DATA_PNP pnp = (PSRBEX_DATA_PNP)YdSrbGetScsiExData(Srb, SrbExDataTypePnP);
 
-VOID
-DiskCompleteScsiSrb(
-    _In_ PVOID DeviceExtension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ NTSTATUS Status,
-    _In_ ULONG DataTransferLength
-)
-{
-    PSRBEX_DATA_SCSI_CDB16 cdb16;
-
-    cdb16 = DiskGetScsiCdbExData(Srb);
-    if (NT_SUCCESS(Status)) {
-        Srb->SrbStatus = SRB_STATUS_SUCCESS;
-        Srb->DataTransferLength = DataTransferLength;
-        if (cdb16 != NULL) {
-            cdb16->ScsiStatus = SCSISTAT_GOOD;
-            cdb16->SenseInfoBufferLength = 0;
-        }
-    } else {
-        Srb->SrbStatus = DiskMapNtStatusToSrbStatus(Status);
-        Srb->DataTransferLength = 0;
-        if (cdb16 != NULL) {
-            cdb16->ScsiStatus = SCSISTAT_CHECK_CONDITION;
-            DiskFillSenseBuffer(cdb16, Status);
-        }
+    if (pnp == NULL) {
+        return FALSE;
     }
-
-    StorPortNotification(RequestComplete, DeviceExtension, Srb);
-}
-
-PVOID
-DiskDetachDiskStorage(
-    _Inout_ PYUME_DISK Disk
-)
-{
-    KIRQL oldIrql;
-    PVOID mediaBase;
-
-    /* IRQL-safe: clear the view before waiting. A direct I/O that has not taken
-       the rundown yet then sees no media and falls back to the queue. The wait
-       and the unmap happen later, on PASSIVE. */
-    KeAcquireSpinLock(&Disk->BufferLock, &oldIrql);
-    mediaBase = Disk->MediaBase;
-    Disk->MediaBase = NULL;
-    Disk->MediaSize = 0;
-    KeReleaseSpinLock(&Disk->BufferLock, oldIrql);
-
-    return mediaBase;
-}
-
-static
-VOID
-DiskReleaseDetachedStorage(
-    _In_ PDEVICE_CONTEXT Extension,
-    _Inout_ PYUME_DISK Disk,
-    _In_opt_ PVOID MediaBase
-)
-{
-    UNREFERENCED_PARAMETER(Extension);
-
-    if (MediaBase == NULL) {
-        return;
-    }
-
-    /* PASSIVE only. The wait covers every direct I/O that already took the
-       rundown for this view; while the rundown is being released and until
-       ExReInitializeRundownProtection, new acquisitions fail and fall back to
-       the batch path. That fallback is expected, not an error: it is the
-       price of never blocking HwStartIo. */
-    ExWaitForRundownProtectionRelease(&Disk->MediaRundown);
-    MmUnmapViewInSystemSpace(MediaBase);
-    ExReInitializeRundownProtection(&Disk->MediaRundown);
-}
-
-static
-VOID
-DiskDrainDetachedStorage(
-    _In_ PDEVICE_CONTEXT Extension,
-    _Inout_ PYUME_DISK Disk
-)
-{
-    for (;;) {
-        KIRQL oldIrql;
-        PLIST_ENTRY entry;
-        PYUME_PENDING_MEDIA_VIEW view;
-
-        KeAcquireSpinLock(&Disk->PendingMediaLock, &oldIrql);
-        if (IsListEmpty(&Disk->PendingMediaViews)) {
-            KeReleaseSpinLock(&Disk->PendingMediaLock, oldIrql);
-            break;
-        }
-        entry = RemoveHeadList(&Disk->PendingMediaViews);
-        KeReleaseSpinLock(&Disk->PendingMediaLock, oldIrql);
-
-        view = CONTAINING_RECORD(entry, YUME_PENDING_MEDIA_VIEW, Link);
-        DiskReleaseDetachedStorage(Extension, Disk, view->MediaBase);
-        DiskFree(view);
-    }
-}
-
-static
-VOID
-DiskStorageReleaseWorkRoutine(
-    _In_ PVOID Context
-)
-{
-    PYUME_DISK disk;
-    PDEVICE_CONTEXT extension;
-    KIRQL oldIrql;
-
-    disk = CONTAINING_RECORD(Context, YUME_DISK, StorageReleaseWork);
-    extension = (PDEVICE_CONTEXT)disk->DeviceExtension;
-
-    DiskDrainDetachedStorage(extension, disk);
-
-    KeAcquireSpinLock(&disk->PendingMediaLock, &oldIrql);
-    /* 清零和 signal 在同一把锁内完成：DiskShutdownTargetStorage 也在锁内
-       读 Queued，看到 0 时 work item 已经不会再访问这块盘（锁外只剩释放
-       自旋锁和返回），extension 可以安全释放。 */
-    InterlockedExchange(&disk->StorageReleaseQueued, 0);
-    KeSetEvent(&disk->StorageReleaseEvent, IO_NO_INCREMENT, FALSE);
-    KeReleaseSpinLock(&disk->PendingMediaLock, oldIrql);
-}
-
-VOID
-DiskQueueDetachedStorage(
-    _In_ PDEVICE_CONTEXT Extension,
-    _Inout_ PYUME_DISK Disk,
-    _In_opt_ PVOID MediaBase
-)
-{
-    PYUME_PENDING_MEDIA_VIEW view;
-    KIRQL oldIrql;
-    BOOLEAN queue;
-
-    UNREFERENCED_PARAMETER(Extension);
-
-    if (MediaBase == NULL) {
-        return;
-    }
-
-    /* 非分页池分配在 DISPATCH 也合法。分配失败时既不能在这里等 rundown，
-       也不能 unmap：旧视图的地址只能有意泄漏（MediaBase 已清空，之后不会
-       再被访问），保证拆除路径不会因为缺少簿记而阻塞或访问已失效的视图。 */
-    view = (PYUME_PENDING_MEDIA_VIEW)DiskAlloc(sizeof(*view));
-    if (view == NULL) {
-        return;
-    }
-
-    view->MediaBase = MediaBase;
-
-    KeAcquireSpinLock(&Disk->PendingMediaLock, &oldIrql);
-    InsertTailList(&Disk->PendingMediaViews, &view->Link);
-    if (Disk->StorageReleaseShutdown != 0) {
-        /* adapter 卸载中：不再排 work item，残留节点由
-           DiskShutdownTargetStorage 在 PASSIVE 同步排空。 */
-        queue = FALSE;
-    } else {
-        queue = (InterlockedCompareExchange(
-            &Disk->StorageReleaseQueued,
-            1,
-            0) == 0);
-    }
-    KeReleaseSpinLock(&Disk->PendingMediaLock, oldIrql);
-
-    if (queue) {
-        ExQueueWorkItem(&Disk->StorageReleaseWork, CriticalWorkQueue);
-    }
-}
-
-VOID
-DiskInitializeStorageRelease(
-    _In_ PDEVICE_CONTEXT Extension,
-    _Inout_ PYUME_DISK Disk
-)
-{
-    Disk->DeviceExtension = Extension;
-    KeInitializeSpinLock(&Disk->PendingMediaLock);
-    InitializeListHead(&Disk->PendingMediaViews);
-    KeInitializeEvent(&Disk->StorageReleaseEvent, NotificationEvent, FALSE);
-    InterlockedExchange(&Disk->StorageReleaseQueued, 0);
-    InterlockedExchange(&Disk->StorageReleaseShutdown, 0);
-    ExInitializeWorkItem(
-        &Disk->StorageReleaseWork,
-        DiskStorageReleaseWorkRoutine,
-        &Disk->StorageReleaseWork);
-}
-
-VOID
-DiskShutdownTargetStorage(
-    _In_ PDEVICE_CONTEXT Extension,
-    _Inout_ PYUME_DISK Disk
-)
-{
-    KIRQL oldIrql;
-    PVOID mediaBase;
-
-    /* PASSIVE（HwFreeAdapterResources）。先从入口挡住新的 work item，再把
-       可能还在运行的最后一个等完。signal 在 PendingMediaLock 内发出、
-       clear 也在这把锁内做，因此不会丢掉“Queued 刚归零”的唤醒。
-       边界（C3，接受）：这里等的是驱动自己的 work item，但它排空 rundown 时
-       可能等 media worker 手里的一次锁页拷贝，最终落在宿主介质上（C1）。
-       卸载接受这条链可能被介质拖住，不另加超时。 */
-    KeAcquireSpinLock(&Disk->PendingMediaLock, &oldIrql);
-    InterlockedExchange(&Disk->StorageReleaseShutdown, 1);
-    KeReleaseSpinLock(&Disk->PendingMediaLock, oldIrql);
-
-    for (;;) {
-        LONG queued;
-
-        KeAcquireSpinLock(&Disk->PendingMediaLock, &oldIrql);
-        queued = InterlockedCompareExchange(
-            &Disk->StorageReleaseQueued,
-            0,
-            0);
-        if (queued != 0) {
-            KeClearEvent(&Disk->StorageReleaseEvent);
-        }
-        KeReleaseSpinLock(&Disk->PendingMediaLock, oldIrql);
-
-        if (queued == 0) {
-            break;
-        }
-
-        KeWaitForSingleObject(
-            &Disk->StorageReleaseEvent,
-            Executive,
-            KernelMode,
-            FALSE,
-            NULL);
-    }
-
-    /* target 在卸载前没被 deactivate 过时视图还挂着：同步摘掉，再排空卸载
-       开始时已经挂上链（Shutdown 之后只挂链、不排队）的节点。 */
-    mediaBase = DiskDetachDiskStorage(Disk);
-    DiskReleaseDetachedStorage(Extension, Disk, mediaBase);
-    DiskDrainDetachedStorage(Extension, Disk);
-}
-
-BOOLEAN
-DiskDeactivateTarget(
-    _Inout_ PDEVICE_CONTEXT Extension,
-    _In_ ULONG TargetId
-)
-{
-    PYUME_DISK disk;
-    KIRQL oldIrql;
-
-    if (Extension == NULL ||
-        TargetId >= Extension->MaxTargets ||
-        !DiskIsUsableTargetId(TargetId)) {
+    if (pnp->Length < SRBEX_DATA_PNP_LENGTH) {
         return FALSE;
     }
 
-    disk = &Extension->Disk[TargetId];
-
-    /* 状态切换和实例号递增互斥：CreateDisk 在 InstanceLock 内递增实例号
-       并重置队列，这里在同一个锁内把 target 从 Ready 切到 Removing，读写
-       在 Ready 清掉之前到达也会被 Removing 挡住。 */
-    KeAcquireSpinLock(&disk->InstanceLock, &oldIrql);
-    if (disk->State != YumeTargetReady) {
-        KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
-        return FALSE;
-    }
-
-    InterlockedExchange(&disk->State, YumeTargetRemoving);
-    disk->Configured = FALSE;
-    disk->ReadOnly = FALSE;
-    disk->PendingDataChangedUa = FALSE;
-    /* 弹出等待属于被移除的这个实例；新实例重新从 0 开始。成功弹出后
-       EjectPending 会保留到这次移除，失败重试则在此之前已经清过。 */
-    InterlockedExchange(&disk->EjectPending, 0);
-    KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
-
-    /* HwStartIo 可能在 DISPATCH：这里只摘视图，等待与 unmap 交给 PASSIVE
-       work item。 */
-    DiskQueueDetachedStorage(
-        Extension,
-        disk,
-        DiskDetachDiskStorage(disk));
+    *Action = pnp->PnPAction;
+    *Flags = pnp->SrbPnPFlags;
     return TRUE;
-}
-
-BOOLEAN
-DiskTryMarkPendingDataChangedUa(
-    _Inout_ PYUME_DISK Disk
-)
-{
-    KIRQL oldIrql;
-    BOOLEAN marked;
-
-    marked = FALSE;
-    KeAcquireSpinLock(&Disk->BufferLock, &oldIrql);
-    if (!Disk->PendingDataChangedUa) {
-        Disk->PendingDataChangedUa = TRUE;
-        marked = TRUE;
-    }
-    KeReleaseSpinLock(&Disk->BufferLock, oldIrql);
-    return marked;
-}
-
-BOOLEAN
-DiskTryConsumePendingDataChangedUa(
-    _Inout_ PYUME_DISK Disk
-)
-{
-    KIRQL oldIrql;
-    BOOLEAN consumed;
-
-    consumed = FALSE;
-    KeAcquireSpinLock(&Disk->BufferLock, &oldIrql);
-    if (Disk->PendingDataChangedUa) {
-        Disk->PendingDataChangedUa = FALSE;
-        consumed = TRUE;
-    }
-    KeReleaseSpinLock(&Disk->BufferLock, oldIrql);
-    return consumed;
-}
-
-static
-VOID
-DiskBuildTargetAddress(
-    _In_ UCHAR TargetId,
-    _Out_ PSTOR_ADDR_BTL8 Address
-)
-{
-    RtlZeroMemory(Address, sizeof(*Address));
-    Address->Type = STOR_ADDRESS_TYPE_BTL8;
-    Address->AddressLength = STOR_ADDR_BTL8_ADDRESS_LENGTH;
-    Address->Path = 0;
-    Address->Target = TargetId;
-    Address->Lun = 0;
-}
-
-ULONG
-DiskRegisterTargetAsyncNotifications(
-    _In_ PVOID DeviceExtension,
-    _In_ UCHAR TargetId
-)
-{
-    STOR_ADDR_BTL8 address;
-    STOR_UNIT_ATTRIBUTES attributes;
-
-    DiskBuildTargetAddress(TargetId, &address);
-    RtlZeroMemory(&attributes, sizeof(attributes));
-    attributes.DeviceAttentionSupported = 1;
-    attributes.AsyncNotificationSupported = 1;
-
-    return StorPortSetUnitAttributes(DeviceExtension, (PSTOR_ADDRESS)&address, attributes);
-}
-
-ULONG
-DiskNotifyTargetMediaStatus(
-    _In_ PVOID DeviceExtension,
-    _In_ UCHAR TargetId
-)
-{
-    STOR_ADDR_BTL8 address;
-
-    DiskBuildTargetAddress(TargetId, &address);
-    return StorPortAsyncNotificationDetected(
-        DeviceExtension,
-        (PSTOR_ADDRESS)&address,
-        RAID_ASYNC_NOTIFY_FLAG_MEDIA_STATUS);
-}
-
-NTSTATUS
-DiskClaimSessionLocked(
-    _Inout_ PDEVICE_CONTEXT Extension,
-    _In_ const YUMEDISK_HEADER* Header
-)
-{
-    /* These carry the endpoint lifecycle, not slot traffic, and they must not
-       adopt a session. A close flag clears CurrentSessionId, and the detach
-       that follows still names the closed session: letting it claim an empty
-       slot puts that id straight back and locks the miniport until the adapter
-       is restarted. The attach adopts the session explicitly instead, so an
-       idle endpoint always accepts the next session. */
-    if (Header->Command == YumeDiskCommandQueryScsiInfo ||
-        Header->Command == YumeDiskCommandAttachControl ||
-        Header->Command == YumeDiskCommandDetachControl) {
-        return STATUS_SUCCESS;
-    }
-
-    if (Header->SessionId == 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (Extension->CurrentSessionId == 0) {
-        /* 关闭会话会清空会话号，之后只有 AttachControl 可以重新建立会话；
-           它走上面的生命周期分支，在处理函数里显式认领。迟到的 CreateDisk
-           和数据命令不能把已关闭的会话号装回来。 */
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    if (Extension->CurrentSessionId != Header->SessionId) {
-        return STATUS_SHARING_VIOLATION;
-    }
-
-    return STATUS_SUCCESS;
 }

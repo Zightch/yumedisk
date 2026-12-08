@@ -1,36 +1,31 @@
 #pragma once
 
-#include "device.h"
+#include "../core/defs.h"
 
-VOID
-ControlFriendlyNameInitialize(
-    _Inout_ PCTRL_DEVICE_CONTEXT Context
-);
-
+/*
+ * Friendly name plumbing. The name is registered before CreateDisk is
+ * forwarded and revoked when the create fails or the disk is removed; the
+ * PnP disk-interface arrival notification writes it onto the disk PDO.
+ */
 NTSTATUS
 ControlFriendlyNameRegister(
-    _Inout_ PCTRL_DEVICE_CONTEXT Context,
-    _In_ PDRIVER_OBJECT DriverObject
-);
+    _In_ PCTRL_DEVICE Device);
 
 VOID
 ControlFriendlyNameUnregister(
-    _Inout_ PCTRL_DEVICE_CONTEXT Context
-);
+    _In_ PCTRL_DEVICE Device);
 
 VOID
 ControlFriendlyNamePrepare(
-    _Inout_ PCTRL_DEVICE_CONTEXT Context,
-    _In_ const YUMEDISK_CREATE_DISK* Request
-);
+    _In_ PCTRL_DEVICE Device,
+    _In_ ULONG TargetId,
+    _In_ const WCHAR *Name);
 
 VOID
-ControlFriendlyNameCancelTarget(
-    _Inout_ PCTRL_DEVICE_CONTEXT Context,
-    _In_ UINT32 TargetId
-);
+ControlFriendlyNameCancel(
+    _In_ PCTRL_DEVICE Device,
+    _In_ ULONG TargetId);
 
 VOID
 ControlFriendlyNameCancelAll(
-    _Inout_ PCTRL_DEVICE_CONTEXT Context
-);
+    _In_ PCTRL_DEVICE Device);

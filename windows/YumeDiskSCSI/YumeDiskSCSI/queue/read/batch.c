@@ -1,174 +1,384 @@
-#include "batch.h"
+/*++
+    queue/read/batch.c - READ_BATCH：先结算上一批 ack，再投本批读槽。
 
-#include "read.h"
-#include "..\internal.h"
-#include "..\..\core\memory.h"
+    完成（填满 / 冲刷 / 取消 / 拆除）与 ack 结算都只 retire 批的 owner；
+    结果头在完成回调之前写进 KernelVa（契约 §6.1）。
+--*/
 
-/* Diagnostic clock for the ack/register split below. */
+#include "../../core/defs.h"
 
-/* One read worker round trip. The acks settle the batch the worker got events
-   for, the slots post the next one; both halves travel in one control request
-   so the submit round trip and the completion callback are paid per batch
-   instead of per read. Acks are settled first: their payloads alias the same
-   output buffer that the new slots' events will be written into, and settling
-   dries the old payload area before the next round overwrites it. */
-NTSTATUS
-DiskHandleReadBatchIoctl(
-    _In_ PVOID DeviceExtension,
-    _In_ const YUME_SLOT_OWNER* Owner,
-    _Inout_ PYUMEDISK_MESSAGE Message
-)
+static
+VOID
+YdReadBatchComplete(
+    _Inout_ YD_READ_BATCH *Batch)
 {
-    PDEVICE_CONTEXT extension;
-    PYUME_DISK disk;
+    PYUMEDISK_READ_BATCH_RESULT result;
+
+    result = (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)Batch->ResultVa;
+
+    result->EventCount = Batch->ResultEventCount |
+                         (Batch->ResultIdle ? YD_READ_IDLE_FLAG : 0u);
+    result->AckFailureCount = Batch->AckFailureCount;
+    result->AckFailureStatus = Batch->AckFailureStatus;
+    result->PendingReadCount = Batch->ResultPending;
+
+    if (Batch->CompletionRoutine != 0) {
+        PYUMEDISK_CONTROL_COMPLETE_ROUTINE routine =
+            (PYUMEDISK_CONTROL_COMPLETE_ROUTINE)(ULONG_PTR)Batch->CompletionRoutine;
+        routine(Batch->CompletionContext, Batch->Token, Batch->ResultStatus);
+    }
+
+    YdFree(Batch);
+}
+
+VOID
+YdReadCompleteRetired(
+    _Inout_ PLIST_ENTRY Completed)
+{
+    while (!IsListEmpty(Completed)) {
+        PLIST_ENTRY entry = RemoveHeadList(Completed);
+        YD_READ_BATCH *batch = CONTAINING_RECORD(entry, YD_READ_BATCH, Link);
+        YdReadBatchComplete(batch);
+    }
+}
+
+static
+YD_READ_FRAGMENT *
+YdFindIssuedFragmentLocked(
+    _Inout_ YD_TARGET *Target,
+    _In_ ULONG64 EventId)
+{
+    PLIST_ENTRY entry;
+
+    for (entry = Target->Data.PendingReadList.Flink;
+         entry != &Target->Data.PendingReadList;
+         entry = entry->Flink) {
+
+        YD_READ_FRAGMENT *fragment = CONTAINING_RECORD(entry, YD_READ_FRAGMENT, Link);
+
+        if (fragment->Issued && !fragment->Settled && (fragment->EventId == EventId)) {
+            return fragment;
+        }
+    }
+
+    return NULL;
+}
+
+/* 结算一条读 ack。返回该 ack 的结果；失败只影响这条读。 */
+static
+NTSTATUS
+YdSettleReadAck(
+    _Inout_ YD_TARGET *Target,
+    _In_ const YUMEDISK_READ_BATCH_ACK *Ack,
+    _In_ ULONG SlotCount,
+    _In_ ULONG Capacity,
+    _In_ ULONG64 KernelVa,
+    _Inout_ PLIST_ENTRY DoneJobs)
+{
+    YD_READ_FRAGMENT *fragment;
+    YD_READ_JOB *job = NULL;
+    KIRQL oldIrql;
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG64 payloadAddress = 0;
+    ULONG fragmentLength = 0;
+    PUCHAR destination = NULL;
+    ULONG lowerBound;
+
+    if (Ack->EventId == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if ((Ack->DataLength != 0) && (Ack->PayloadVa == 0)) {
+        lowerBound = YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
+                     (SlotCount * (ULONG)sizeof(YUMEDISK_READ_SLOT_EVENT));
+        if ((Ack->PayloadOffset < lowerBound) ||
+            (Ack->PayloadOffset > Capacity) ||
+            (Ack->DataLength > Capacity - Ack->PayloadOffset)) {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    KeAcquireSpinLock(&Target->Lock, &oldIrql);
+
+    fragment = YdFindIssuedFragmentLocked(Target, Ack->EventId);
+    if (fragment == NULL) {
+        KeReleaseSpinLock(&Target->Lock, oldIrql);
+        return STATUS_NOT_FOUND;
+    }
+
+    job = fragment->Owner;
+    fragmentLength = fragment->DataLength;
+    destination = (PUCHAR)fragment->Owner->Srb->DataBuffer + fragment->ByteOffset;
+    /* 锁外载荷拷贝也是这笔 job 的持有者：拷贝结束前不能完成 SRB，
+       否则拆除 sweep 会在拷贝途中释放 job 并把 SRB 还给端口。 */
+    job->Copies++;
+
+    if (NT_SUCCESS(Ack->IoStatus)) {
+        if (Ack->DataLength != fragmentLength) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if ((fragmentLength != 0) &&
+                   (Ack->PayloadVa == 0) &&
+                   (KernelVa == 0)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            payloadAddress = (Ack->PayloadVa != 0)
+                                 ? Ack->PayloadVa
+                                 : (KernelVa + Ack->PayloadOffset);
+        }
+    } else {
+        status = Ack->IoStatus;
+    }
+
+    fragment->Settled = TRUE;
+    RemoveEntryList(&fragment->Link);
+    if (Target->Data.Reads > 0) {
+        Target->Data.Reads--;
+    }
+
+    KeReleaseSpinLock(&Target->Lock, oldIrql);
+
+    if (NT_SUCCESS(status) && (fragmentLength != 0) && (destination != NULL)) {
+        __try {
+            RtlCopyMemory(destination, (PVOID)(ULONG_PTR)payloadAddress, fragmentLength);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            status = STATUS_INVALID_USER_BUFFER;
+        }
+    }
+
+    KeAcquireSpinLock(&Target->Lock, &oldIrql);
+
+    if (job->Copies > 0) {
+        job->Copies--;
+    }
+
+    if (!NT_SUCCESS(status)) {
+        YdReadFailJob(Target, job, status);
+    }
+
+    job->Outstanding--;
+    if ((job->Outstanding == 0) && (job->Copies == 0) && !job->Done) {
+        job->Done = TRUE;
+        InsertTailList(DoneJobs, &job->DoneLink);
+    }
+
+    KeReleaseSpinLock(&Target->Lock, oldIrql);
+
+    return status;
+}
+
+NTSTATUS
+YdReadBatchSubmit(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize,
+    _In_ UINT64 CompletionContext,
+    _In_ UINT64 Token,
+    _In_ UINT64 CompletionRoutine)
+{
     PYUMEDISK_READ_BATCH request;
     PYUMEDISK_READ_BATCH_ACK acks;
-    ULONG payloadOffsetFloor;
-    ULONG failureCount;
-    NTSTATUS firstFailure;
+    YD_TARGET *target;
+    YD_READ_BATCH *posted;
+    NTSTATUS status;
+    ULONG payloadLength = 0;
+    ULONG expected;
     ULONG index;
+    ULONG failures = 0;
+    NTSTATUS firstFailure = STATUS_SUCCESS;
+    KIRQL oldIrql;
+    LIST_ENTRY doneJobs;
+    LIST_ENTRY doneBatches;
 
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    if (Message->Header.TargetId >= extension->MaxTargets ||
-        !DiskIsUsableTargetId(Message->Header.TargetId) ||
-        Message->Header.PayloadLength < (ULONG)YUMEDISK_READ_BATCH_BASE_SIZE) {
+    InitializeListHead(&doneJobs);
+    InitializeListHead(&doneBatches);
+
+    status = YdValidateHeader(Message, MessageSize, &payloadLength);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    if (payloadLength < sizeof(YUMEDISK_READ_BATCH)) {
         return STATUS_INVALID_PARAMETER;
     }
+    if ((YUMEDISK_MESSAGE_BASE_SIZE + payloadLength) > MessageSize) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (Message->Header.TargetId > YD_MAX_USABLE_TARGET) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    target = &Adapter->Targets[Message->Header.TargetId];
 
     request = (PYUMEDISK_READ_BATCH)Message->Payload;
-    if (request->AckCount > YUMEDISK_READ_BATCH_MAX_ACKS ||
-        request->SlotCount > YUMEDISK_READ_BATCH_MAX_SLOTS ||
-        Message->Header.PayloadLength < (ULONG)YUMEDISK_READ_BATCH_SIZE(request->AckCount) ||
-        request->KernelVa == 0ull) {
+
+    YD_TRACE_ARG2("RB:sub", request->SlotCount, request->AckCount);
+
+    if ((request->AckCount > YUMEDISK_READ_BATCH_MAX_ACKS) ||
+        (request->SlotCount > YUMEDISK_READ_BATCH_MAX_SLOTS)) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    payloadOffsetFloor =
-        YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
-        (request->SlotCount * (ULONG)sizeof(YUMEDISK_READ_SLOT_EVENT));
-    if (request->Capacity < payloadOffsetFloor) {
-        return STATUS_BUFFER_TOO_SMALL;
+    expected = (ULONG)(sizeof(YUMEDISK_READ_BATCH) +
+                       ((SIZE_T)request->AckCount * sizeof(YUMEDISK_READ_BATCH_ACK)));
+    if (payloadLength < expected) {
+        return STATUS_INVALID_PARAMETER;
     }
 
-    disk = &extension->Disk[Message->Header.TargetId];
-    acks = (PYUMEDISK_READ_BATCH_ACK)(request + 1);
-    failureCount = 0;
-    firstFailure = STATUS_SUCCESS;
+    if (request->KernelVa == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
-    {
+    if (request->SlotCount > 0) {
+        ULONG64 needed;
 
-    for (index = 0; index < request->AckCount; ++index) {
-        PYUMEDISK_READ_BATCH_ACK ack;
-        NTSTATUS ackStatus;
-        UINT64 payloadVa;
-
-        ack = &acks[index];
-        ackStatus = STATUS_SUCCESS;
-        payloadVa = 0ull;
-        if (ack->EventId == 0) {
-            ackStatus = STATUS_INVALID_PARAMETER;
-        } else if (ack->DataLength != 0) {
-            if (ack->PayloadVa != 0ull) {
-                /* The app kept the media bytes in place for this ack; copy
-                   straight from them. Only reachable on this thread, which is
-                   the app's, so the address is as trustworthy as KernelVa. */
-                payloadVa = ack->PayloadVa;
-            } else if (ack->PayloadOffset < payloadOffsetFloor ||
-                ack->PayloadOffset > request->Capacity ||
-                ack->DataLength > request->Capacity - ack->PayloadOffset) {
-                ackStatus = STATUS_INVALID_PARAMETER;
-            } else {
-                payloadVa = request->KernelVa + ack->PayloadOffset;
-            }
+        if (Message->Header.TxId == 0) {
+            return STATUS_INVALID_PARAMETER;
         }
-
-        if (NT_SUCCESS(ackStatus)) {
-            ackStatus = DiskApplyReadAck(
-                DeviceExtension,
-                Message->Header.TargetId,
-                ack->EventId,
-                (NTSTATUS)ack->IoStatus,
-                ack->DataLength,
-                payloadVa);
+        needed = (ULONG64)YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
+                 ((ULONG64)request->SlotCount * sizeof(YUMEDISK_READ_SLOT_EVENT));
+        if (needed > request->Capacity) {
+            return STATUS_BUFFER_TOO_SMALL;
         }
+    }
 
+    acks = (PYUMEDISK_READ_BATCH_ACK)((PUCHAR)request + sizeof(YUMEDISK_READ_BATCH));
+    for (index = 0; index < request->AckCount; index++) {
+        NTSTATUS ackStatus = YdSettleReadAck(target,
+                                             &acks[index],
+                                             request->SlotCount,
+                                             request->Capacity,
+                                             request->KernelVa,
+                                             &doneJobs);
         if (!NT_SUCCESS(ackStatus)) {
-            if (failureCount == 0) {
+            failures++;
+            if (NT_SUCCESS(firstFailure)) {
                 firstFailure = ackStatus;
             }
-            failureCount++;
         }
     }
 
-    }
-
-    /* 结果头写在应用的输出缓冲里：直连端点上 KernelVa 是提交进程的用户
-       地址，失效时按缓冲错误返回，不让缺页进蓝屏。ack 的结算在
-       DiskApplyReadAck 里已经按每条范围的结果记账，这里失败只影响应用
-       读到的汇总。 */
-    {
-        NTSTATUS resultStatus;
-        PYUMEDISK_READ_BATCH_RESULT result;
-
-        resultStatus = STATUS_SUCCESS;
-        result = (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)request->KernelVa;
-        __try {
-            result->EventCount = 0;
-            result->AckFailureCount = failureCount;
-            result->AckFailureStatus = firstFailure;
-            result->PendingReadCount = 0;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            resultStatus = STATUS_INVALID_USER_BUFFER;
-        }
-        if (!NT_SUCCESS(resultStatus)) {
-            return resultStatus;
-        }
-    }
-
+    /* 先结算、再投新槽：旧载荷被读走之后才会被新槽覆盖。 */
     if (request->SlotCount == 0) {
-        DiskFlushReadBatches(DeviceExtension, (UCHAR)Message->Header.TargetId);
+        PLIST_ENTRY entry;
+
+        KeAcquireSpinLock(&target->Lock, &oldIrql);
+        entry = target->Data.PostedReadBatches.Flink;
+        while (entry != &target->Data.PostedReadBatches) {
+            YD_READ_BATCH *batch = CONTAINING_RECORD(entry, YD_READ_BATCH, Link);
+            PLIST_ENTRY next = entry->Flink;
+
+            if (batch->NextSlot > 0) {
+                RemoveEntryList(&batch->Link);
+                batch->Retired = TRUE;
+                batch->ResultIdle = FALSE;
+                batch->ResultEventCount = batch->NextSlot;
+                batch->ResultPending = 0;
+                batch->ResultStatus = STATUS_SUCCESS;
+                batch->AckFailureCount = failures;
+                batch->AckFailureStatus = firstFailure;
+                InsertTailList(&doneBatches, &batch->Link);
+            }
+            entry = next;
+        }
+        KeReleaseSpinLock(&target->Lock, oldIrql);
+
+        YdReadCompleteRetired(&doneBatches);
+        YdReadCompleteJobs(&doneJobs);
+        YD_TRACE_ARG2("RB:ackonly", request->AckCount, failures);
         return STATUS_SUCCESS;
     }
 
-    if (Message->Header.TxId == 0ull) {
-        return STATUS_INVALID_PARAMETER;
+    posted = (YD_READ_BATCH *)YdAlloc(sizeof(YD_READ_BATCH), YD_TAG_RBATCH);
+    if (posted == NULL) {
+        YdReadCompleteJobs(&doneJobs);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    {
-        PYUME_READ_BATCH batch;
-        KIRQL oldIrql;
+    RtlZeroMemory(posted, sizeof(*posted));
+    posted->Target = target;
+    posted->BatchId = Message->Header.TxId;
+    posted->ResultVa = request->KernelVa;
+    posted->Capacity = request->Capacity;
+    posted->SlotCount = request->SlotCount;
+    posted->NextSlot = 0;
+    posted->GroupId = request->GroupId;
+    posted->CompletionContext = CompletionContext;
+    posted->Token = Token;
+    posted->CompletionRoutine = CompletionRoutine;
+    posted->AckFailureCount = failures;
+    posted->AckFailureStatus = firstFailure;
+    posted->Retired = FALSE;
 
-        batch = (PYUME_READ_BATCH)DiskAlloc(sizeof(*batch));
-        if (batch == NULL) {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    status = STATUS_PENDING;
 
-        RtlZeroMemory(batch, sizeof(*batch));
-        batch->Owner = *Owner;
-        batch->BatchId = Message->Header.TxId;
-        batch->ResultVa = request->KernelVa;
-        batch->ResultCapacity = request->Capacity;
-        batch->SlotCount = request->SlotCount;
-        batch->NextSlot = 0;
-        batch->GroupId = request->GroupId;
+    KeAcquireSpinLock(&target->Lock, &oldIrql);
 
-        KeAcquireSpinLock(&disk->Queue.ReadQueueLock, &oldIrql);
-        /* 入口检查通过后 target 可能刚被移除：在入队锁内复查，保证要么先入队
-           被移除路径清扫，要么在这里被拒绝，不会漏在两者之间。 */
-        if (DiskIsRemoving(disk) || !DiskIsPresent(disk) || !disk->Configured) {
-            KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
-            DiskFree(batch);
-            return STATUS_DEVICE_NOT_CONNECTED;
-        }
-        InsertTailList(&disk->Queue.PostedReadBatches, &batch->Link);
-        KeReleaseSpinLock(&disk->Queue.ReadQueueLock, oldIrql);
-
-        DiskDrainReadSlots(DeviceExtension, (UCHAR)Message->Header.TargetId);
-        DiskCompleteIdleReadBatch(
-            DeviceExtension,
-            (UCHAR)Message->Header.TargetId,
-            Message->Header.TxId);
+    if ((target->Lifecycle != YdLifecycleReady) || !target->Configured) {
+        KeReleaseSpinLock(&target->Lock, oldIrql);
+        YdFree(posted);
+        YdReadCompleteJobs(&doneJobs);
+        return STATUS_DEVICE_NOT_CONNECTED;
     }
 
-    return STATUS_PENDING;
+    InsertTailList(&target->Data.PostedReadBatches, &posted->Link);
+    (VOID)YdReadFillLocked(target, &doneBatches);
+
+    YD_TRACE_ARG2("RB:fill", posted->NextSlot, target->Data.UnissuedReads);
+
+    if (!posted->Retired && (target->Data.UnissuedReads == 0)) {
+        /* 没有等待槽的读了：这批按 IDLE 立即完成，不等填满。 */
+        RemoveEntryList(&posted->Link);
+        posted->Retired = TRUE;
+        posted->ResultIdle = TRUE;
+        posted->ResultEventCount = posted->NextSlot;
+        posted->ResultPending = 0;
+        posted->ResultStatus = STATUS_SUCCESS;
+        InsertTailList(&doneBatches, &posted->Link);
+    }
+
+    KeReleaseSpinLock(&target->Lock, oldIrql);
+
+    YdReadCompleteRetired(&doneBatches);
+    YdReadCompleteJobs(&doneJobs);
+
+    return status;
+}
+
+BOOLEAN
+YdReadCancelBatch(
+    _Inout_ YD_TARGET *Target,
+    _In_ ULONG64 BatchId,
+    _In_ NTSTATUS Status)
+{
+    PLIST_ENTRY entry;
+    KIRQL oldIrql;
+    LIST_ENTRY done;
+    BOOLEAN found = FALSE;
+
+    InitializeListHead(&done);
+
+    KeAcquireSpinLock(&Target->Lock, &oldIrql);
+    for (entry = Target->Data.PostedReadBatches.Flink;
+         entry != &Target->Data.PostedReadBatches;
+         entry = entry->Flink) {
+
+        YD_READ_BATCH *batch = CONTAINING_RECORD(entry, YD_READ_BATCH, Link);
+
+        if (batch->BatchId == BatchId) {
+            RemoveEntryList(&batch->Link);
+            batch->Retired = TRUE;
+            batch->ResultIdle = FALSE;
+            batch->ResultEventCount = batch->NextSlot;
+            batch->ResultPending = 0;
+            batch->ResultStatus = Status;
+            InsertTailList(&done, &batch->Link);
+            found = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&Target->Lock, oldIrql);
+
+    YdReadCompleteRetired(&done);
+    return found;
 }

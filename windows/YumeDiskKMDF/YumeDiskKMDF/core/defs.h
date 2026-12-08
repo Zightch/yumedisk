@@ -1,60 +1,191 @@
-﻿#pragma once
+#pragma once
 
 #include <ntddk.h>
 #include <wdf.h>
 
-#include "..\..\..\shared\yumedisk_proto.h"
+#include "../../../shared/yumedisk_proto.h"
 
-#define DRIVER_NAME "YumeDiskKMDF"
-#define MEM_TAG 'KDmY'
+/* ------------------------------------------------------------------ */
+/* Pool tags                                                           */
+/* ------------------------------------------------------------------ */
+
+#define CONTROL_TAG_MESSAGE 'SMYD'
+#define CONTROL_TAG_SLOT    'LSYD'
+#define CONTROL_TAG_POOL    'OPYD'
+#define CONTROL_TAG_NAME    'NMYD'
+
+/* ------------------------------------------------------------------ */
+/* Fixed sizes and timeouts                                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * IOCTL_SCSI_MINIPORT prefix (SRB_IO_CONTROL, the 28-byte header part) and
+ * the message that follows it. Both sides of the driver pair use the same
+ * shared description; keep the count out of a header that includes ntddscsi.h.
+ */
+#define CONTROL_IOCTL_HEADER_SIZE 28u
+
+#define CONTROL_SLOT_POOL_SIZE 128u
+
+#define CONTROL_WATCHDOG_PERIOD_MS 10000u
+
+/* KeQueryInterruptTime is in 100 ns units. */
+#define CONTROL_HEARTBEAT_TIMEOUT_100NS (10ull * 1000ull * 1000ull * 10ull)
+
+#define CONTROL_TARGET_NONE 0xFFFFFFFFu
+
+/* ------------------------------------------------------------------ */
+/* Session lifecycle                                                   */
+/* ------------------------------------------------------------------ */
 
 typedef enum _CTRL_SESSION_STATE {
-    CtrlSessionStateInvalid = 0,
-    CtrlSessionStateActive = 1,
-    CtrlSessionStateClosing = 2,
-    CtrlSessionStateClosed = 3
+    ControlSessionInvalid = 0,
+    ControlSessionActive,
+    ControlSessionClosing,
+    ControlSessionClosed
 } CTRL_SESSION_STATE;
 
-typedef struct _CTRL_TRANSPORT_RUNTIME CTRL_TRANSPORT_RUNTIME, *PCTRL_TRANSPORT_RUNTIME;
-typedef struct _CTRL_ASYNC_SLOT_REQUEST CTRL_ASYNC_SLOT_REQUEST, *PCTRL_ASYNC_SLOT_REQUEST;
+/* ------------------------------------------------------------------ */
+/* Per-target control-side state (state table, one lock per target)     */
+/* ------------------------------------------------------------------ */
 
-typedef struct _CTRL_FRIENDLY_NAME_PENDING {
-    BOOLEAN Active;
-    WCHAR Name[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
-} CTRL_FRIENDLY_NAME_PENDING, *PCTRL_FRIENDLY_NAME_PENDING;
+/*
+ * The KMDF side only owns two per-target facts: the one posted event slot
+ * the contract allows, and the friendly name registered ahead of a create.
+ * Lifecycle and generation belong to the miniport, never here.
+ */
+typedef struct _CTRL_TARGET_STATE {
+    KSPIN_LOCK Lock;
+    WDFREQUEST EventRequest;
+    ULONGLONG EventSlotId;
+    BOOLEAN NamePending;
+    WCHAR FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
+} CTRL_TARGET_STATE;
 
-typedef struct _CTRL_DEVICE_CONTEXT {
-    WDFSPINLOCK FriendlyNameLock;
-    PVOID FriendlyNameNotification;
-    CTRL_FRIENDLY_NAME_PENDING FriendlyNames[YUMEDISK_MAX_TARGETS];
-} CTRL_DEVICE_CONTEXT, *PCTRL_DEVICE_CONTEXT;
+typedef struct _CTRL_DEVICE {
+    WDFDEVICE Device;
+    PDRIVER_OBJECT DriverObject;
+    PVOID NotificationEntry;
+    CTRL_TARGET_STATE Targets[YUMEDISK_MAX_TARGETS];
+} CTRL_DEVICE, *PCTRL_DEVICE;
 
-typedef struct _CTRL_FILE_CONTEXT {
-    WDFWAITLOCK SessionLock;
-    WDFTIMER WatchdogTimer;
-    WDFSPINLOCK PendingEventSlotLock;
-    HANDLE MiniportHandle;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CTRL_DEVICE, ControlGetDeviceContext)
+
+typedef struct _CTRL_SESSION CTRL_SESSION, *PCTRL_SESSION;
+typedef struct _CTRL_SLOT CTRL_SLOT, *PCTRL_SLOT;
+
+/* ------------------------------------------------------------------ */
+/* Async slot owner                                                    */
+/* ------------------------------------------------------------------ */
+
+struct _CTRL_SLOT {
+    LIST_ENTRY Link;
+    struct _CTRL_RUNTIME *Runtime;
+    PCTRL_SESSION Session;
+    WDFREQUEST Request;
+    ULONG64 Token;
+    ULONG_PTR Information;
+    ULONG TargetId;
+    BOOLEAN EventSlot;
+};
+
+/* ------------------------------------------------------------------ */
+/* Transport runtime (AdapterLock)                                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct _CTRL_RUNTIME {
+    /*
+     * AdapterLock: the slot free list and the runtime's own state only.
+     * Never held across a miniport call, a completion, or a copy.
+     */
+    KSPIN_LOCK Lock;
+
+    LIST_ENTRY FreeSlots;
+    ULONG SlotCount;
+    CTRL_SLOT *SlotPool;
+
+    /*
+     * Counters are the fast path: atomic increments at admission and
+     * atomic decrements on the completion that owns the admission. The
+     * close path waits on the aggregate event these counters signal.
+     */
+    volatile LONG InFlightRequests;
+    volatile LONG PendingSlots;
+    volatile LONG ActiveSlots;
+
+    KEVENT InFlightEvent;
+    KEVENT SlotsEvent;
+    KEVENT ActiveEvent;
+
+    /*
+     * Aggregate of the three counters: set by the decrement that leaves all
+     * three at zero. The close path waits on this one event and rechecks the
+     * counters; the per-counter events above stay as each counter's own
+     * advance signal.
+     */
+    KEVENT DrainedEvent;
+
+    volatile LONG64 NextToken;
+
+    /* Miniport identity, set by ControlMiniportOpen, cleared by close. */
     PFILE_OBJECT MiniportFileObject;
     PDEVICE_OBJECT MiniportDeviceObject;
-    /* Direct control endpoint taken out of the miniport by
-       ControlAttachMiniportEndpoint. Slot commands travel through the routine
-       pointer instead of an IRP through the storage stack; both fields are zero
-       until the attach succeeds. */
-    UINT64 ControlSubmitRoutine;
-    UINT64 ControlMiniportContext;
-    UINT64 SessionId;
-    LONGLONG LastHeartbeatTick;
-    KEVENT InFlightZeroEvent;
-    volatile LONG InFlightRequestCount;
-    KEVENT PendingSlotZeroEvent;
-    volatile LONG PendingSlotCount;
-    /* owner 完成关闭后置位；后到的关闭入口在这里等到 owner 的确定完成，
-       没有预算、没有超时返回。 */
-    KEVENT CloseDoneEvent;
-    volatile LONG State;
-    PCTRL_TRANSPORT_RUNTIME TransportRuntime;
-    PCTRL_ASYNC_SLOT_REQUEST PendingEventSlots[YUMEDISK_MAX_TARGETS];
-} CTRL_FILE_CONTEXT, *PCTRL_FILE_CONTEXT;
+} CTRL_RUNTIME, *PCTRL_RUNTIME;
 
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CTRL_DEVICE_CONTEXT, ControlGetContext);
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CTRL_FILE_CONTEXT, ControlGetFileContext);
+/* ------------------------------------------------------------------ */
+/* Session                                                             */
+/* ------------------------------------------------------------------ */
+
+struct _CTRL_SESSION {
+    /*
+     * SessionLock: lifecycle state, SessionId and the endpoint generation.
+     * It is never nested with the AdapterLock or a TargetLock.
+     */
+    KSPIN_LOCK Lock;
+
+    CTRL_SESSION_STATE State;
+    ULONGLONG SessionId;
+    volatile LONG64 LastHeartbeat;
+
+    KEVENT CloseDoneEvent;
+
+    WDFTIMER WatchdogTimer;
+    WDFWORKITEM CloseWorkItem;
+    WDFDEVICE Device;
+
+    /* Endpoint handed to the miniport by AttachControl, under Lock. */
+    ULONG64 SubmitRoutine;
+    ULONG64 MiniportContext;
+    BOOLEAN EndpointAttached;
+
+    /*
+     * Result of the last DetachControl this session sent, under Lock. A
+     * failure means the miniport may still hold the endpoint; it is kept
+     * across close so the DEVICE_BUSY the next AttachControl sees has a
+     * recorded cause.
+     */
+    NTSTATUS DetachStatus;
+
+    CTRL_RUNTIME Runtime;
+};
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CTRL_SESSION, ControlGetSessionContext)
+
+/* ------------------------------------------------------------------ */
+/* GUIDs used by the control device                                    */
+/* ------------------------------------------------------------------ */
+
+/* {2accfe60-c130-11d2-b082-00a0c91efb8b} GUID_DEVINTERFACE_STORAGEPORT */
+static const GUID CONTROL_GUID_STORAGEPORT = {
+    0x2accfe60, 0xc130, 0x11d2, { 0xb0, 0x82, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
+};
+
+/* {53f56307-b6bf-11d0-94f2-00a0c91efb8b} GUID_DEVINTERFACE_DISK */
+static const GUID CONTROL_GUID_DISK_INTERFACE = {
+    0x53f56307, 0xb6bf, 0x11d0, { 0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
+};
+
+/* {cb3a4004-46f0-11d0-b08f-00609713053f} GUID_DEVICE_INTERFACE_ARRIVAL */
+static const GUID CONTROL_GUID_INTERFACE_ARRIVAL = {
+    0xcb3a4004, 0x46f0, 0x11d0, { 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f }
+};

@@ -8,11 +8,26 @@
     <!-- The INF DriverVer version mirrors the component version in the shared protocol
          header, so Device Manager shows the same number the drivers report over the
          control device. StampInf rewrites DriverVer on every build; the Inf items set
-         their TimeStamp metadata to this property to keep it from stamping the clock. -->
-    <YumeDriverComponentVersion>$([System.Text.RegularExpressions.Regex]::Replace($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)yumedisk_proto.h')), '[\s\S]*YUMEDISK_COMPONENT_VERSION_BE\s+YUMEDISK_VERSION_BE\(\s*(\d+)u?\s*,\s*(\d+)u?\s*,\s*(\d+)u?\s*,\s*(\d+)u?\s*\)[\s\S]*', '$1.$2.$3.$4'))</YumeDriverComponentVersion>
+         their TimeStamp metadata to this property to keep it from stamping the clock.
+
+         A rewrite being validated against the current drivers can keep the component
+         version (AppKernel compares it at session open) while giving the INF a distinct
+         build segment, so the driver store actually replaces the package:
+
+             /p:YumeDriverInfRevision=101
+
+         Only the fourth segment changes; whatever the drivers report over the control
+         device still comes from YUMEDISK_COMPONENT_VERSION_BE. Leave the property unset
+         for a normal build and DriverVer matches the component version again. -->
+    <_YumeDriverComponentVersionRaw>$([System.Text.RegularExpressions.Regex]::Replace($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)yumedisk_proto.h')), '[\s\S]*YUMEDISK_COMPONENT_VERSION_BE\s+YUMEDISK_VERSION_BE\(\s*(\d+)u?\s*,\s*(\d+)u?\s*,\s*(\d+)u?\s*,\s*(\d+)u?\s*\)[\s\S]*', '$1.$2.$3.$4'))</_YumeDriverComponentVersionRaw>
+    <YumeDriverComponentVersion Condition="'$(YumeDriverInfRevision)' == ''">$(_YumeDriverComponentVersionRaw)</YumeDriverComponentVersion>
+    <YumeDriverComponentVersion Condition="'$(YumeDriverInfRevision)' != ''">$([System.Text.RegularExpressions.Regex]::Replace('$(_YumeDriverComponentVersionRaw)', '^(\d+\.\d+\.\d+)\.\d+$', '$1.$(YumeDriverInfRevision)'))</YumeDriverComponentVersion>
   </PropertyGroup>
 
   <Target Name="YumeValidateDriverComponentVersion" BeforeTargets="StampInf">
+    <Error
+      Condition="'$(YumeDriverInfRevision)' != '' and !$([System.Text.RegularExpressions.Regex]::IsMatch('$(YumeDriverInfRevision)', '^[0-9]+$'))"
+      Text="YumeDriverInfRevision must be numeric (got '$(YumeDriverInfRevision)')." />
     <Error
       Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(YumeDriverComponentVersion)', '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'))"
       Text="Cannot parse YUMEDISK_COMPONENT_VERSION_BE from windows\shared\yumedisk_proto.h (got '$(YumeDriverComponentVersion)')." />

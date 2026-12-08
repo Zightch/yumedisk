@@ -1,804 +1,417 @@
-﻿#include "adapter.h"
-#include <ntddstor.h>
+/*++
+    adapter/adapter.c - adapter 生命周期、PnP、能力与系统移除。
 
-#include "..\queue\lifecycle\lifecycle.h"
-#include "..\media\media.h"
-#include "..\core\job.h"
-#include "..\core\memory.h"
+    能力位照 2026-12-07-driver-protocol-contract.md §8.5：
+      Removable = 1、SurpriseRemovalOK = 0、EjectSupported = 0、RawDeviceOK = 1、
+      SilentInstall = 1，其余 0。
+--*/
 
-#pragma warning(disable: 4100)
-#pragma warning(disable: 4189)
+#include "../core/defs.h"
 
-static
-VOID
-DiskFreeAdapterResources(
-    _In_ PVOID DeviceExtension
-)
+NTSTATUS
+YdAdapterStart(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_ PVOID StorPortHandle)
 {
-    PDEVICE_CONTEXT extension;
+    ULONG index;
+    NTSTATUS status;
+
+    YD_TRACE_ON("ADPSTART:enter");
+
+    RtlZeroMemory(Adapter, sizeof(*Adapter));
+    Adapter->StorPortHandle = StorPortHandle;
+
+    KeInitializeSpinLock(&Adapter->AdapterLock);
+    KeInitializeSpinLock(&Adapter->SessionLock);
+
+    InitializeListHead(&Adapter->FlushList);
+    Adapter->CurrentSessionId = 0;
+    Adapter->EndpointAttached = FALSE;
+    Adapter->EndpointClosing = FALSE;
+    Adapter->CompletionRoutine = 0;
+    InterlockedExchange64(&Adapter->NextEventId, 0);
+
+    for (index = 0; index < YD_MAX_TARGETS; index++) {
+        YD_TARGET *target = &Adapter->Targets[index];
+
+        RtlZeroMemory(target, sizeof(*target));
+        target->Adapter = Adapter;
+        target->Index = index;
+        KeInitializeSpinLock(&target->Lock);
+        KeInitializeEvent(&target->EjectAckEvent, SynchronizationEvent, FALSE);
+        target->Lifecycle = YdLifecycleEmpty;
+        InitializeListHead(&target->JobQueue);
+        InitializeListHead(&target->RemoveWaiters);
+
+        /* 三块模块的私有状态由各模块自己初始化。 */
+        YdDataInit(target);
+        YdEventInit(target);
+        YdMediaInit(target);
+    }
+
+    status = YdControllerStart(Adapter);
+    if (!NT_SUCCESS(status)) {
+        YD_TRACE_ARG("ADPSTART:ctl-fail", status);
+        return status;
+    }
+    YD_TRACE_ON("ADPSTART:ctl-ok");
+
+    status = YdFlushStart(Adapter);
+    if (!NT_SUCCESS(status)) {
+        YdControllerStop(Adapter);
+        return status;
+    }
+    YD_TRACE_ON("ADPSTART:flush-ok");
+
+    Adapter->Initialized = TRUE;
+    YD_TRACE_ON("ADPSTART:ok");
+    return STATUS_SUCCESS;
+}
+
+VOID
+YdAdapterStop(
+    _Inout_ YD_ADAPTER *Adapter)
+{
     ULONG index;
 
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    /* 先停生命周期作业槽：worker 可能在执行 Create/Remove，它会调用媒体
-       和数据面组件，所以必须排在它们停止之前。 */
-    DiskShutdownJobWorker(extension);
-    DiskShutdownMediaWorker(extension);
-    DiskShutdownFlushWorker(extension);
-    DiskCompleteAllPending(DeviceExtension, STATUS_DEVICE_DOES_NOT_EXIST);
-    DiskFreeQueuedState(DeviceExtension, STATUS_DEVICE_DOES_NOT_EXIST);
+    YD_TRACE_ARG("ADPSTOP:enter", Adapter->Initialized);
 
-    /* 视图释放全部在 PASSIVE 收尾：先等工作项结束，再同步摘掉仍挂着的视图
-       并排空待释放链。返回后该盘不会再有迟到的 unmap 碰到 extension。 */
-    for (index = 0; index < extension->MaxTargets; ++index) {
-        DiskShutdownTargetStorage(extension, &extension->Disk[index]);
+    if (!Adapter->Initialized) {
+        return;
     }
+    Adapter->Initialized = FALSE;
+
+    YdControllerStop(Adapter);
+    YD_TRACE_ON("ADPSTOP:controller");
+
+    for (index = 0; index < YD_MAX_TARGETS; index++) {
+        YdMediaStop(&Adapter->Targets[index]);
+    }
+    YD_TRACE_ON("ADPSTOP:media");
+
+    YdFlushStop(Adapter);
+    YD_TRACE_ON("ADPSTOP:flush");
+
+    /* 卸载：不再走拆除编排，直接结算三块模块的在飞对象。 */
+    YdDataSweepAll(Adapter, STATUS_CANCELLED);
+    YD_TRACE_ON("ADPSTOP:sweep");
+
+    for (index = 0; index < YD_MAX_TARGETS; index++) {
+        YdEventCancelSlot(&Adapter->Targets[index], STATUS_CANCELLED, TRUE);
+    }
+    YD_TRACE_ON("ADPSTOP:events");
+
+    YD_TRACE_ON("ADPSTOP:exit");
 }
 
-static
-BOOLEAN
-DiskExtractTargetId(
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _Out_ UCHAR* TargetId
-)
+VOID
+YdAdapterBusChange(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_ ULONG TargetId)
 {
-    PUCHAR base;
-    PSTOR_ADDRESS address;
-    PSTOR_ADDR_BTL8 btl8;
-
-    *TargetId = 0;
-    /* AddressOffset == 0 表示 SRB 没有携带 target 地址，不是 target 0。
-       提取函数只回答“有没有可用的 BTL8 target 地址”；无地址或地址非法都
-       返回 FALSE，由调用方按自己的边界语义决定是拒绝还是按总线级处理。 */
-    if (Srb->AddressOffset == 0 ||
-        Srb->AddressOffset >= Srb->SrbLength) {
-        return FALSE;
-    }
-
-    base = (PUCHAR)Srb;
-    address = (PSTOR_ADDRESS)(base + Srb->AddressOffset);
-    if (address->Type != STOR_ADDRESS_TYPE_BTL8 ||
-        address->AddressLength != STOR_ADDR_BTL8_ADDRESS_LENGTH) {
-        return FALSE;
-    }
-
-    btl8 = (PSTOR_ADDR_BTL8)address;
-    if (btl8->Path != 0 || btl8->Lun != 0) {
-        return FALSE;
-    }
-
-    *TargetId = btl8->Target;
-    return TRUE;
+    StorPortNotification(BusChangeDetected,
+                         Adapter->StorPortHandle,
+                         YD_ROOT_PATH_ID,
+                         TargetId,
+                         YD_ROOT_LUN);
 }
+
+/* ------------------------------------------------------------------ */
+/* 能力                                                                */
+/* ------------------------------------------------------------------ */
 
 static
 VOID
-DiskFillQueryCapabilities(
-    _In_ PDEVICE_CONTEXT Extension,
-    _In_opt_ PVOID DataBuffer,
-    _In_ ULONG DataTransferLength,
-    _Out_ UCHAR* SrbStatus
-)
+YdFillCapabilities(
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
 {
-    UNREFERENCED_PARAMETER(Extension);
+    PSTOR_DEVICE_CAPABILITIES_EX caps;
 
-    *SrbStatus = SRB_STATUS_SUCCESS;
-    if (DataBuffer == NULL ||
-        DataTransferLength < sizeof(STOR_DEVICE_CAPABILITIES)) {
-        *SrbStatus = SRB_STATUS_INVALID_REQUEST;
+    if ((Srb->DataBuffer == NULL) ||
+        (Srb->DataTransferLength < sizeof(STOR_DEVICE_CAPABILITIES_EX))) {
+        SrbSetSrbStatus(Srb, SRB_STATUS_INVALID_REQUEST);
+        SrbSetScsiStatus(Srb, 0x00);
         return;
     }
 
-    /* Removable 让 PnP 把 removal policy 抬到有序移除，SafeRemovalRequired
-       随之为 True，任务栏出现“安全删除硬件”入口。INQUIRY 里
-       RemovableMedia=TRUE 是让 classpnp 把系统弹出请求翻译成
-       START STOP UNIT(LoEj=1)。这里不声明 EjectSupported：声明后系统对
-       “安全删除”走 eject 介质语义（IRP_MN_EJECT），卷上还有打开的文件也
-       照常弹出，拿不到“磁盘正在使用中”的拒绝；不声明时走 query-remove +
-       remove，由系统判定占用并返回 veto。系统侧“弹出介质”命令
-       （IOCTL_STORAGE_EJECT_MEDIA）不依赖该位，驱动仍能收到 START STOP
-       UNIT(LoEj=1)。 */
-    if (DataTransferLength >= sizeof(STOR_DEVICE_CAPABILITIES_EX)) {
-        PSTOR_DEVICE_CAPABILITIES_EX capabilitiesEx;
+    caps = (PSTOR_DEVICE_CAPABILITIES_EX)Srb->DataBuffer;
+    RtlZeroMemory(caps, sizeof(*caps));
 
-        capabilitiesEx = (PSTOR_DEVICE_CAPABILITIES_EX)DataBuffer;
-        RtlZeroMemory(capabilitiesEx, sizeof(*capabilitiesEx));
-        capabilitiesEx->Version = STOR_DEVICE_CAPABILITIES_EX_VERSION_1;
-        capabilitiesEx->Size = (USHORT)sizeof(*capabilitiesEx);
-        capabilitiesEx->SilentInstall = 1;
-        capabilitiesEx->RawDeviceOK = 1;
-        capabilitiesEx->Removable = 1;
-        capabilitiesEx->SurpriseRemovalOK = 0;
-        capabilitiesEx->EjectSupported = 0;
-        capabilitiesEx->NoDisplayInUI = 0;
-        return;
-    }
+    caps->Version = STOR_DEVICE_CAPABILITIES_EX_VERSION_1;
+    caps->Size = sizeof(STOR_DEVICE_CAPABILITIES_EX);
+    caps->SilentInstall = 1;
+    caps->RawDeviceOK = 1;
+    caps->Removable = 1;
+    caps->SurpriseRemovalOK = 0;
+    caps->EjectSupported = 0;
+    caps->NoDisplayInUI = 0;
 
-    {
-        PSTOR_DEVICE_CAPABILITIES capabilities;
-
-        capabilities = (PSTOR_DEVICE_CAPABILITIES)DataBuffer;
-        RtlZeroMemory(capabilities, sizeof(*capabilities));
-        capabilities->Version = STOR_DEVICE_CAPABILITIES_EX_VERSION_1;
-        capabilities->SilentInstall = 1;
-        capabilities->Removable = 1;
-        capabilities->EjectSupported = 0;
-        capabilities->SurpriseRemovalOK = 0;
-        capabilities->NoDisplayInUI = 0;
-    }
+    SrbSetSrbStatus(Srb, SRB_STATUS_SUCCESS);
+    SrbSetScsiStatus(Srb, 0x00);
 }
 
-static
-BOOLEAN
-DiskHandleAdapterPnpRequest(
-    _In_ PVOID DeviceExtension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ PSRBEX_DATA_PNP Pnp
-)
-{
-    Srb->SrbStatus = SRB_STATUS_SUCCESS;
+/* ------------------------------------------------------------------ */
+/* 系统移除                                                             */
+/* ------------------------------------------------------------------ */
 
-    switch (Pnp->PnPAction) {
+NTSTATUS
+YdAdapterSystemRemove(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_ ULONG TargetId,
+    _In_ BOOLEAN Surprise)
+{
+    YD_JOB *job;
+    NTSTATUS result;
+
+    UNREFERENCED_PARAMETER(Surprise);
+
+    if (TargetId > YD_MAX_USABLE_TARGET) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    job = YdJobAllocate(Adapter);
+    if (job == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(job, sizeof(*job));
+    job->Kind = YdJobSystemRemove;
+    job->TargetId = TargetId;
+    job->SessionId = 0;
+    job->Result = STATUS_SUCCESS;
+    job->WaitForCompletion = TRUE;
+    KeInitializeEvent(&job->DoneEvent, NotificationEvent, FALSE);
+
+    result = YdControllerPrepareJob(Adapter, job);
+    if (!NT_SUCCESS(result)) {
+        YdJobFree(Adapter, job);
+        return result;
+    }
+
+    result = YdControllerSubmitJob(Adapter, job);
+    if (!NT_SUCCESS(result)) {
+        YdJobFree(Adapter, job);
+        return result;
+    }
+
+    /* 等的是自己的控制器 worker 执行完这个作业。 */
+    YD_TRACE_ARG("SYSRM:wait", TargetId);
+    KeWaitForSingleObject(&job->DoneEvent, Executive, KernelMode, FALSE, NULL);
+    result = job->Result;
+    YD_TRACE_ARG("SYSRM:done", result);
+    YdJobFree(Adapter, job);
+
+    return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* PnP                                                                 */
+/* ------------------------------------------------------------------ */
+
+BOOLEAN
+YdAdapterPnp(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ BOOLEAN UnitRequest,
+    _In_ ULONG TargetId)
+{
+    STOR_PNP_ACTION action;
+    ULONG flags;
+
+    if (!YdSrbGetPnpAction(Srb, &action, &flags)) {
+        YdSrbComplete(Adapter, Srb, STATUS_INVALID_DEVICE_REQUEST);
+        return TRUE;
+    }
+
+    YD_TRACE_ARG2(UnitRequest ? "PNP:unit" : "PNP:adapter", action, TargetId);
+
+    if (!UnitRequest) {
+        switch (action) {
+        case StorQueryCapabilities:
+            YdFillCapabilities(Srb);
+            YdSrbComplete(Adapter, Srb, STATUS_SUCCESS);
+            break;
+
+        case StorStartDevice:
+        case StorRemoveDevice:
+        case StorStopDevice:
+        case StorSurpriseRemoval:
+        case StorQueryResourceRequirements:
+        case StorFilterResourceRequirements:
+            YdSrbComplete(Adapter, Srb, STATUS_SUCCESS);
+            break;
+
+        default:
+            YdSrbComplete(Adapter, Srb, STATUS_INVALID_DEVICE_REQUEST);
+            break;
+        }
+        YD_TRACE_ARG2("PNP:a-exit", action, SrbGetSrbStatus(Srb));
+        return TRUE;
+    }
+
+    switch (action) {
     case StorQueryCapabilities:
-        DiskFillQueryCapabilities(
-            (PDEVICE_CONTEXT)DeviceExtension,
-            Srb->DataBuffer,
-            Srb->DataTransferLength,
-            &Srb->SrbStatus);
+        YdFillCapabilities(Srb);
+        YdSrbComplete(Adapter, Srb, STATUS_SUCCESS);
         break;
-    case StorRemoveDevice:
-    case StorSurpriseRemoval:
+
     case StorStartDevice:
-    case StorStopDevice:
-    case StorQueryResourceRequirements:
-    case StorFilterResourceRequirements:
+        YdStateSetSystemConfirmed(&Adapter->Targets[TargetId]);
+        YdSrbComplete(Adapter, Srb, STATUS_SUCCESS);
         break;
-    default:
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        break;
-    }
 
-    StorPortNotification(RequestComplete, DeviceExtension, Srb);
-    return TRUE;
-}
-
-static
-BOOLEAN
-DiskHandlePnpRequest(
-    _In_ PVOID DeviceExtension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb
-)
-{
-    PUCHAR base;
-    ULONG offset;
-    PSRBEX_DATA exData;
-    PSRBEX_DATA_PNP pnp;
-    PDEVICE_CONTEXT extension;
-    UCHAR targetId;
-
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    Srb->SrbStatus = SRB_STATUS_SUCCESS;
-
-    if (Srb->NumSrbExData != 1 || Srb->SrbExDataOffset == NULL) {
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-        return TRUE;
-    }
-
-    base = (PUCHAR)Srb;
-    offset = Srb->SrbExDataOffset[0];
-    if (offset == 0 || offset >= Srb->SrbLength) {
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-        return TRUE;
-    }
-
-    exData = (PSRBEX_DATA)(base + offset);
-    if (exData->Type != SrbExDataTypePnP) {
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-        return TRUE;
-    }
-
-    pnp = (PSRBEX_DATA_PNP)exData;
-    if ((pnp->SrbPnPFlags & SRB_PNP_FLAGS_ADAPTER_REQUEST) != 0) {
-        return DiskHandleAdapterPnpRequest(DeviceExtension, Srb, pnp);
-    }
-
-    /* adapter 级 PnP 已在上面按 flag 分流；走到这里的 unit 级 PnP 必须带
-       BTL8 target 地址。无地址不再隐含 target 0，按非法请求拒绝。 */
-    if (!DiskExtractTargetId(Srb, &targetId) ||
-        !DiskIsUsableTargetId(targetId)) {
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-        return TRUE;
-    }
-
-    switch (pnp->PnPAction) {
-    case StorQueryCapabilities:
-        DiskFillQueryCapabilities(
-            (PDEVICE_CONTEXT)DeviceExtension,
-            Srb->DataBuffer,
-            Srb->DataTransferLength,
-            &Srb->SrbStatus);
-        break;
     case StorRemoveDevice:
     case StorSurpriseRemoval:
     case StorStopDevice:
     {
-        /* 系统把该 unit 移除了（任务栏“安全删除硬件”/PnP remove）。槽上有作业
-           就返回 BUSY：端口驱动会无限重试这条请求（Storport Queue
-           Management），既不丢通知，也不在 HwStartIo 里等。槽空闲就地结算。 */
-        if (DiskJobSlotBusy(extension, targetId)) {
-            Srb->SrbStatus = SRB_STATUS_BUSY;
-            StorPortNotification(RequestComplete, DeviceExtension, Srb);
-            return TRUE;
+        YD_JOB *job;
+
+        job = YdJobAllocate(Adapter);
+        if (job == NULL) {
+            YdSrbComplete(Adapter, Srb, STATUS_INSUFFICIENT_RESOURCES);
+            break;
         }
 
-        DiskSettleSystemRemove(extension, targetId);
+        RtlZeroMemory(job, sizeof(*job));
+        job->Kind = YdJobSystemRemove;
+        job->TargetId = TargetId;
+        job->SessionId = 0;
+        job->Result = STATUS_SUCCESS;
+        job->Srb = Srb;
+
+        if (!NT_SUCCESS(YdControllerPrepareJob(Adapter, job))) {
+            YdJobFree(Adapter, job);
+            YdSrbComplete(Adapter, Srb, STATUS_INSUFFICIENT_RESOURCES);
+            break;
+        }
+
+        if (!NT_SUCCESS(YdControllerSubmitJob(Adapter, job))) {
+            /* 该 target 已有作业在排：让端口驱动重试，不在 HwStartIo 里等。 */
+            YdJobFree(Adapter, job);
+            YD_TRACE_ARG2("PNP:busy", action, TargetId);
+            SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
+            SrbSetScsiStatus(Srb, 0x00);
+            StorPortNotification(RequestComplete, Adapter->StorPortHandle, Srb);
+            break;
+        }
+
+        YD_TRACE_ARG2("PNP:queued", action, TargetId);
         break;
     }
-    case StorStartDevice:
-        /* 系统已经为这个实例创建/启动 unit：从这里起，移除通知可能是
-           新盘的，不再按“旧实例”丢弃。PnP 请求不带实例号，这条契约是
-           SystemConfirmed 归属判断的唯一依据；写入必须和 CreateDisk 的
-           复位（同样在 InstanceLock 内清 0）串行，否则旧实例的枚举落笔会
-           把新盘标成已确认。 */
-        if (targetId < extension->MaxTargets) {
-            PYUME_DISK disk;
-            KIRQL oldIrql;
 
-            disk = &extension->Disk[targetId];
-            KeAcquireSpinLock(&disk->InstanceLock, &oldIrql);
-            InterlockedExchange(&disk->SystemConfirmed, 1);
-            KeReleaseSpinLock(&disk->InstanceLock, oldIrql);
-        }
-        break;
-    case StorQueryResourceRequirements:
-    case StorFilterResourceRequirements:
-        break;
     default:
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+        YdSrbComplete(Adapter, Srb, STATUS_INVALID_DEVICE_REQUEST);
         break;
     }
 
-    StorPortNotification(RequestComplete, DeviceExtension, Srb);
+    YD_TRACE_ARG2("PNP:u-exit", action, SrbGetSrbStatus(Srb));
     return TRUE;
 }
 
-static
 SCSI_UNIT_CONTROL_STATUS
-DiskUnitControl(
-    _In_ PVOID DeviceExtension,
+YdAdapterUnitControl(
+    _Inout_ YD_ADAPTER *Adapter,
     _In_ SCSI_UNIT_CONTROL_TYPE ControlType,
-    _In_ PVOID Parameters
-)
+    _In_ PVOID Parameters)
 {
-    PDEVICE_CONTEXT extension;
-
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
     switch (ControlType) {
     case ScsiQuerySupportedUnitControlTypes:
     {
-        PSCSI_SUPPORTED_CONTROL_TYPE_LIST list;
+        PSCSI_SUPPORTED_CONTROL_TYPE_LIST list = (PSCSI_SUPPORTED_CONTROL_TYPE_LIST)Parameters;
 
-        list = (PSCSI_SUPPORTED_CONTROL_TYPE_LIST)Parameters;
-        if (ScsiQuerySupportedUnitControlTypes < list->MaxControlType) {
+        if (list == NULL) {
+            return ScsiUnitControlUnsuccessful;
+        }
+        if (list->MaxControlType > (ULONG)ScsiQuerySupportedUnitControlTypes) {
             list->SupportedTypeList[ScsiQuerySupportedUnitControlTypes] = TRUE;
         }
-        if (ScsiUnitQueryBusType < list->MaxControlType) {
+        if (list->MaxControlType > (ULONG)ScsiUnitQueryBusType) {
             list->SupportedTypeList[ScsiUnitQueryBusType] = TRUE;
         }
-        if (ScsiUnitRemove < list->MaxControlType) {
+        if (list->MaxControlType > (ULONG)ScsiUnitRemove) {
             list->SupportedTypeList[ScsiUnitRemove] = TRUE;
         }
-        if (ScsiUnitSurpriseRemoval < list->MaxControlType) {
+        if (list->MaxControlType > (ULONG)ScsiUnitSurpriseRemoval) {
             list->SupportedTypeList[ScsiUnitSurpriseRemoval] = TRUE;
         }
         return ScsiUnitControlSuccess;
     }
-    case ScsiUnitRemove:
-    case ScsiUnitSurpriseRemoval:
-    {
-        /* 系统把该 LUN 从总线上移除（任务栏“安全删除硬件”、设备管理器
-           卸载等）时 StorPort 走 HwUnitControl 通知，不走 PnP SRB。这个回调
-           是同步的、不能“稍后完成”，所以在 PASSIVE 上下等作业槽做完——等的
-           是驱动自己的 worker。
-           边界（C2，接受）：作业执行体最终会回调进 KMDF（完成 detach 的
-           posted 批），那条链在驱动之外；这里接受“同步回调可能被一次外部
-           完成拖住”，不为它加超时。 */
-        PSTOR_ADDRESS address;
-        PSTOR_ADDR_BTL8 btl8;
-        KEVENT done;
-        PYUME_JOB job;
-        NTSTATUS submitStatus;
 
-        address = (PSTOR_ADDRESS)Parameters;
-        if (address == NULL ||
-            address->Type != STOR_ADDRESS_TYPE_BTL8 ||
-            address->AddressLength != STOR_ADDR_BTL8_ADDRESS_LENGTH) {
-            return ScsiUnitControlUnsuccessful;
-        }
-
-        btl8 = (PSTOR_ADDR_BTL8)address;
-        if (btl8->Path != 0 ||
-            btl8->Lun != 0 ||
-            btl8->Target >= extension->MaxTargets ||
-            !DiskIsUsableTargetId(btl8->Target)) {
-            return ScsiUnitControlUnsuccessful;
-        }
-
-        job = NULL;
-        KeInitializeEvent(&done, NotificationEvent, FALSE);
-        submitStatus = DiskSubmitSystemRemove(
-            extension,
-            btl8->Target,
-            &done,
-            &job);
-        if (submitStatus != STATUS_PENDING) {
-            return ScsiUnitControlUnsuccessful;
-        }
-
-        KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
-        submitStatus = job->Status;
-        DiskFree(job);
-        return NT_SUCCESS(submitStatus)
-            ? ScsiUnitControlSuccess
-            : ScsiUnitControlUnsuccessful;
-    }
     case ScsiUnitQueryBusType:
     {
-        PSTOR_UNIT_CONTROL_QUERY_BUS_TYPE query;
-        PSTOR_ADDR_BTL8 address;
+        PSTOR_UNIT_CONTROL_QUERY_BUS_TYPE query =
+            (PSTOR_UNIT_CONTROL_QUERY_BUS_TYPE)Parameters;
 
-        query = (PSTOR_UNIT_CONTROL_QUERY_BUS_TYPE)Parameters;
-        if (query == NULL || query->Address == NULL) {
+        if (query == NULL) {
             return ScsiUnitControlUnsuccessful;
         }
-
-        if (query->Address->Type != STOR_ADDRESS_TYPE_BTL8 ||
-            query->Address->AddressLength != STOR_ADDR_BTL8_ADDRESS_LENGTH) {
-            return ScsiUnitControlUnsuccessful;
-        }
-
-        address = (PSTOR_ADDR_BTL8)query->Address;
-        if (address->Path != 0 ||
-            address->Lun != 0 ||
-            address->Target >= extension->MaxTargets ||
-            !DiskIsUsableTargetId(address->Target)) {
-            return ScsiUnitControlUnsuccessful;
-        }
-
         query->BusType = BusTypeVirtual;
         return ScsiUnitControlSuccess;
     }
+
+    case ScsiUnitRemove:
+    case ScsiUnitSurpriseRemoval:
+    {
+        PSTOR_ADDR_BTL8 address = (PSTOR_ADDR_BTL8)Parameters;
+        NTSTATUS status;
+
+        if ((address == NULL) ||
+            (address->Type != STOR_ADDRESS_TYPE_BTL8) ||
+            (address->AddressLength != STOR_ADDR_BTL8_ADDRESS_LENGTH) ||
+            (address->Path != YD_ROOT_PATH_ID) ||
+            (address->Lun != YD_ROOT_LUN) ||
+            (address->Target > YD_MAX_USABLE_TARGET)) {
+            return ScsiUnitControlUnsuccessful;
+        }
+
+        status = YdAdapterSystemRemove(Adapter,
+                                       address->Target,
+                                       (BOOLEAN)(ControlType == ScsiUnitSurpriseRemoval));
+        return NT_SUCCESS(status) ? ScsiUnitControlSuccess : ScsiUnitControlUnsuccessful;
+    }
+
     default:
         return ScsiUnitControlNotSupported;
     }
 }
 
-static
-BOOLEAN
-DiskHandleExecuteScsi(
-    _In_ PVOID DeviceExtension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb
-)
-{
-    UCHAR targetId;
-    PUCHAR base;
-    ULONG offset;
-    PSRBEX_DATA exData;
-    PSRBEX_DATA_SCSI_CDB16 cdb16;
-
-    Srb->SrbStatus = SRB_STATUS_SUCCESS;
-    /* EXECUTE_SCSI 必须带 BTL8 target 地址；无地址不再隐含 target 0，
-       按非法请求拒绝。 */
-    if (!DiskExtractTargetId(Srb, &targetId)) {
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-        return TRUE;
-    }
-
-    if (Srb->NumSrbExData != 1 || Srb->SrbExDataOffset == NULL) {
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-        return TRUE;
-    }
-
-    base = (PUCHAR)Srb;
-    offset = Srb->SrbExDataOffset[0];
-    if (offset == 0 || offset >= Srb->SrbLength) {
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-        return TRUE;
-    }
-
-    exData = (PSRBEX_DATA)(base + offset);
-    if (exData->Type != SrbExDataTypeScsiCdb16) {
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-        return TRUE;
-    }
-
-    cdb16 = (PSRBEX_DATA_SCSI_CDB16)exData;
-    cdb16->ScsiStatus = SCSISTAT_GOOD;
-
-    /* Complete the SRB only when the CDB handler did not hand it to the read or
-       write queue. Reading SrbStatus back here instead is not equivalent: the
-       queue owns the SRB from the moment it enqueues it, so a completion that
-       lands while the queue call is still running would leave a status that
-       looks final and make this complete the same SRB twice. */
-    if (!DiskHandleScsiCdb(
-            DeviceExtension,
-            Srb,
-            targetId,
-            &Srb->SrbStatus,
-            &cdb16->ScsiStatus,
-            (PUCHAR)Srb->DataBuffer,
-            &Srb->DataTransferLength,
-            (PUCHAR)cdb16->SenseInfoBuffer,
-            &cdb16->SenseInfoBufferLength,
-            (PCDB)cdb16->Cdb)) {
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-    }
-
-    return TRUE;
-}
-
-static
-BOOLEAN
-DiskStartStorageRequest(
-    _In_ PVOID DeviceExtension,
-    _In_ PSTORAGE_REQUEST_BLOCK Srb
-)
-{
-    UCHAR targetId;
-    PDEVICE_CONTEXT extension;
-    BOOLEAN outstanding;
-    BOOLEAN busReset;
-    ULONG abortTarget;
-    UINT64 abortInstance;
-    UINT64 copyWatermark;
-
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    abortInstance = 0ull;
-    copyWatermark = 0ull;
-    busReset = FALSE;
-#ifdef SRB_FUNCTION_RESET_BUS
-    busReset = (Srb->SrbFunction == SRB_FUNCTION_RESET_BUS);
-#endif
-
-    switch (Srb->SrbFunction) {
-#ifdef SRB_FUNCTION_ABORT_COMMAND
-    case SRB_FUNCTION_ABORT_COMMAND:
-#endif
-#ifdef SRB_FUNCTION_RESET_DEVICE
-    case SRB_FUNCTION_RESET_DEVICE:
-#endif
-#ifdef SRB_FUNCTION_RESET_LOGICAL_UNIT
-    case SRB_FUNCTION_RESET_LOGICAL_UNIT:
-#endif
-#ifdef SRB_FUNCTION_RESET_BUS
-    case SRB_FUNCTION_RESET_BUS:
-#endif
-        if (busReset) {
-            /* RESET_BUS 始终按总线级处理，不依赖 SRB 是否携带 target 地址：
-               覆盖全部 target、实例 0、一个全局水位。 */
-            abortInstance = 0ull;
-            outstanding = DiskAbortAllPending(
-                DeviceExtension,
-                STATUS_CANCELLED,
-                &copyWatermark);
-            abortTarget = YUME_FLUSH_ALL_TARGETS;
-        } else if (DiskExtractTargetId(Srb, &targetId)) {
-            /* 单个 target 的 abort/reset 只结算它当前这个实例；target 在
-               复位期间被复用的话，按实例号加写事件水位丢弃新实例的拷贝，
-               旧实例的拷贝仍要等完。
-               直接媒体请求也在这个入口里暂停、摘除、恢复：没开始的由取消
-               路径摘走完成，已 Started 的标 Aborted 并由 worker 在锁页之后
-               跳过；取消路径返回前还会等正在拷贝的那一笔退出 CopyLock。
-               DIRECT ACK 的锁外拷贝不能从 DISPATCH 等，返回非零时交给
-               PASSIVE flush worker 等旧实例的拷贝排空后再完成 reset SRB。 */
-            abortInstance = (targetId < extension->MaxTargets)
-                ? DiskSnapshotInstance(&extension->Disk[targetId])
-                : 0ull;
-            outstanding = DiskAbortTargetPending(
-                DeviceExtension,
-                targetId,
-                abortInstance,
-                STATUS_CANCELLED,
-                &copyWatermark);
-            abortTarget = targetId;
-        } else {
-            /* 无地址 != target 0，也不等于总线 reset：总线复位有独立的
-               SRB_FUNCTION_RESET_BUS 入口。abort/reset 的 target 地址缺失或
-               非法时没有可断言的 target 归属，按非法请求完成，不能扩展成
-               取消所有 target 的排队写。 */
-            Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-            StorPortNotification(RequestComplete, DeviceExtension, Srb);
-            return TRUE;
-        }
-
-        if (outstanding) {
-            /* HwStartIo 在 DISPATCH 不能阻塞：SRB 保持 pending，由 flush
-               worker 在 PASSIVE 等旧实例的 DIRECT ACK 拷贝结束（完成方在
-               DiskSettleWriteAckRange 结束时发信号，没有 deadline）后完成。
-               只有入队失败或 IRQL 不允许等待时才按失败完成，绝不把
-               “旧写还能改介质”的 reset 报成成功。 */
-            Srb->SrbStatus = SRB_STATUS_PENDING;
-            if (!DiskQueueDirectAckBarrierSrb(
-                    DeviceExtension,
-                    Srb,
-                    abortTarget,
-                    abortInstance,
-                    copyWatermark)) {
-                Srb->SrbStatus = SRB_STATUS_ERROR;
-                StorPortNotification(RequestComplete, DeviceExtension, Srb);
-            }
-            return TRUE;
-        }
-
-        Srb->SrbStatus = SRB_STATUS_SUCCESS;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-        return TRUE;
-    default:
-        break;
-    }
-
-    if (Srb->SrbFunction == SRB_FUNCTION_EXECUTE_SCSI) {
-        return DiskHandleExecuteScsi(DeviceExtension, Srb);
-    }
-
-    if (Srb->SrbFunction == SRB_FUNCTION_IO_CONTROL) {
-        return DiskHandleIoControlSrb(DeviceExtension, Srb);
-    }
-
-    if (Srb->SrbFunction == SRB_FUNCTION_PNP) {
-        return DiskHandlePnpRequest(DeviceExtension, Srb);
-    }
-
-    if (Srb->SrbFunction == SRB_FUNCTION_FLUSH) {
-        /* 入队前先写 pending：flush worker 可能在这笔调用返回之前就完成
-           SRB，调用方不能在返回后再改它的字段。返回值表达所有权，失败时
-           worker 没有碰过这笔 SRB，由这里写最终状态。 */
-        Srb->SrbStatus = SRB_STATUS_PENDING;
-        if (DiskQueueFlushSrb(DeviceExtension, Srb, YUME_FLUSH_ALL_TARGETS)) {
-            return TRUE;
-        }
-        Srb->SrbStatus = SRB_STATUS_ERROR;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-        return TRUE;
-    }
-
-    Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-    StorPortNotification(RequestComplete, DeviceExtension, Srb);
-    return TRUE;
-}
-
-static
-ULONG
-DiskFindAdapter(
-    _In_ PVOID DeviceExtension,
-    _In_ PVOID HwContext,
-    _In_ PVOID BusInformation,
-    _In_ PVOID LowerDevice,
-    _In_ PCHAR ArgumentString,
-    _Inout_ PPORT_CONFIGURATION_INFORMATION ConfigInfo,
-    _In_ PBOOLEAN Again
-)
-{
-    BOOLEAN featureList[StorportFeatureMax];
-
-    UNREFERENCED_PARAMETER(HwContext);
-    UNREFERENCED_PARAMETER(BusInformation);
-    UNREFERENCED_PARAMETER(LowerDevice);
-    UNREFERENCED_PARAMETER(ArgumentString);
-    UNREFERENCED_PARAMETER(Again);
-
-    RtlZeroMemory(featureList, sizeof(featureList));
-    featureList[StorportFeatureBusTypeUnitControl] = TRUE;
-    (VOID)StorPortSetFeatureList(DeviceExtension, StorportFeatureMax, featureList);
-    (VOID)StorPortSetAdapterBusType(DeviceExtension, BusTypeVirtual);
-
-    ConfigInfo->WmiDataProvider = FALSE;
-    ConfigInfo->VirtualDevice = TRUE;
-    ConfigInfo->MaximumNumberOfTargets = YUMEDISK_MAX_TARGETS;
-    ConfigInfo->MaximumNumberOfLogicalUnits = 1;
-    ConfigInfo->SynchronizationModel = StorSynchronizeFullDuplex;
-    ConfigInfo->TaggedQueuing = TRUE;
-    ConfigInfo->CachesData = FALSE;
-    ConfigInfo->SrbType = SRB_TYPE_STORAGE_REQUEST_BLOCK;
-    ConfigInfo->AlignmentMask = FILE_QUAD_ALIGNMENT;
-    ConfigInfo->NumberOfBuses = 1;
-    ConfigInfo->MapBuffers = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
-
-    /* Storport leaves NumberOfPhysicalBreaks at its 0x11 default, so the
-       storage stack reports MaximumPhysicalPages=17 and NTFS splits every
-       1 MiB request into sixteen 64 KiB SRBs. Each SRB costs one slot fill
-       and one ack, so a split 1 MiB read pays sixteen of them. Declare the
-       real 1 MiB transfer capability so one upper layer request arrives as
-       one SRB. */
-    ConfigInfo->MaximumTransferLength = YUMEDISK_SCSI_MAX_TRANSFER_BYTES;
-    ConfigInfo->NumberOfPhysicalBreaks = YUMEDISK_SCSI_MAX_TRANSFER_PAGES;
-    return SP_RETURN_FOUND;
-}
-
-static
-BOOLEAN
-DiskInitializeAdapter(
-    _In_ PVOID DeviceExtension
-)
-{
-    PDEVICE_CONTEXT extension;
-    ULONG index;
-
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-    RtlZeroMemory(extension, sizeof(*extension));
-    extension->MaxTargets = YUMEDISK_MAX_TARGETS;
-
-    /* 写队列进度事件必须在 flush worker 启动之前就绪：worker 一被创建就
-       可能开始等排空/拷贝信号。两个事件的分工见 defs.h。 */
-    KeInitializeEvent(&extension->FlushProgressEvent, NotificationEvent, FALSE);
-    KeInitializeEvent(&extension->DirectCopyResetEvent, NotificationEvent, FALSE);
-
-    /* 实验开关：HwFindAdapter 里读到后会被这里清零，所以放在这里读。 */
-    DiskInitializeFlushWorker(extension);
-    DiskInitializeJobWorker(extension);
-
-    KeInitializeSpinLock(&extension->SessionLock);
-    KeInitializeSpinLock(&extension->ControlEndpointLock);
-
-    for (index = 0; index < extension->MaxTargets; ++index) {
-        KeInitializeSpinLock(&extension->Disk[index].BufferLock);
-        KeInitializeSpinLock(&extension->Disk[index].InstanceLock);
-        KeInitializeSpinLock(&extension->Disk[index].Queue.ReadQueueLock);
-        KeInitializeSpinLock(&extension->Disk[index].Queue.WriteQueueLock);
-        KeInitializeSpinLock(&extension->Disk[index].EventSlot.Lock);
-        ExInitializeRundownProtection(&extension->Disk[index].MediaRundown);
-        DiskInitializeStorageRelease(extension, &extension->Disk[index]);
-        extension->Disk[index].SectorSize = YUMEDISK_DEFAULT_SECTOR_SIZE;
-    }
-
-    /* 每盘直写队列在这里初始化，线程等到 CreateDisk 给了 section 视图再建。 */
-    DiskInitializeMediaWorker(extension);
-
-    /* 队列重置会取 per-target 锁，所以放在锁初始化之后。 */
-    DiskInitializeQueueState(extension);
-
-    return TRUE;
-}
-
-static
-BOOLEAN
-DiskStartIo(
-    _In_ PVOID DeviceExtension,
-    _In_ PSCSI_REQUEST_BLOCK Srb
-)
-{
-    if (Srb->Function != SRB_FUNCTION_STORAGE_REQUEST_BLOCK) {
-        Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        StorPortNotification(RequestComplete, DeviceExtension, Srb);
-        return TRUE;
-    }
-
-    return DiskStartStorageRequest(DeviceExtension, (PSTORAGE_REQUEST_BLOCK)Srb);
-}
-
-static
-BOOLEAN
-DiskResetBus(
-    _In_ PVOID DeviceExtension,
-    _In_ ULONG PathId
-)
-{
-    PDEVICE_CONTEXT extension;
-    BOOLEAN outstanding;
-    UINT64 copyWatermark;
-
-    extension = (PDEVICE_CONTEXT)DeviceExtension;
-
-    /* 总线复位覆盖所有 target：先暂停各盘直写、摘除还没开始的直接媒体
-       请求，再完成批量队列，最后恢复（弹出的暂停状态保持不变）。水位
-       覆盖所有 target 在复位之前接受的写，之后到达的写不拖住等待。 */
-    outstanding = DiskAbortAllPending(
-        extension,
-        STATUS_CANCELLED,
-        &copyWatermark);
-    if (outstanding) {
-        /* DIRECT ACK 的锁外拷贝在提交者进程上下文的 PASSIVE 上运行；回到
-           PASSIVE 才能等它。没有 deadline：推进方是驱动自己的拷贝结束点
-           （DiskSettleWriteAckRange），拷贝有界、页已锁。这里用自己的
-           DirectCopyResetEvent，和 flush worker 的屏障互不清掉对方的唤醒。
-           IRQL 不允许等待时返回 FALSE 表示复位没有完成——不能把可能还在
-           写介质的复位报成功。 */
-        if (KeGetCurrentIrql() >= DISPATCH_LEVEL ||
-            !DiskWaitDirectAckCopiesIdle(
-                extension,
-                YUME_FLUSH_ALL_TARGETS,
-                0ull,
-                copyWatermark,
-                &extension->DirectCopyResetEvent)) {
-            UNREFERENCED_PARAMETER(PathId);
-            return FALSE;
-        }
-    }
-    UNREFERENCED_PARAMETER(PathId);
-    return TRUE;
-}
-
 SCSI_ADAPTER_CONTROL_STATUS
-DiskAdapterControl(
-    _In_ PVOID DeviceExtension,
+YdAdapterAdapterControl(
+    _Inout_ YD_ADAPTER *Adapter,
     _In_ SCSI_ADAPTER_CONTROL_TYPE ControlType,
-    _In_ PVOID Parameters
-)
+    _In_ PVOID Parameters)
 {
-    UNREFERENCED_PARAMETER(DeviceExtension);
+    UNREFERENCED_PARAMETER(Adapter);
 
     switch (ControlType) {
     case ScsiQuerySupportedControlTypes:
     {
-        PSCSI_SUPPORTED_CONTROL_TYPE_LIST list;
+        PSCSI_SUPPORTED_CONTROL_TYPE_LIST list = (PSCSI_SUPPORTED_CONTROL_TYPE_LIST)Parameters;
 
-        list = (PSCSI_SUPPORTED_CONTROL_TYPE_LIST)Parameters;
-        if (ScsiQuerySupportedControlTypes < list->MaxControlType) {
+        if (list == NULL) {
+            return ScsiAdapterControlUnsuccessful;
+        }
+        if (list->MaxControlType > (ULONG)ScsiQuerySupportedControlTypes) {
             list->SupportedTypeList[ScsiQuerySupportedControlTypes] = TRUE;
         }
-        if (ScsiStopAdapter < list->MaxControlType) {
+        if (list->MaxControlType > (ULONG)ScsiStopAdapter) {
             list->SupportedTypeList[ScsiStopAdapter] = TRUE;
         }
-        if (ScsiRestartAdapter < list->MaxControlType) {
+        if (list->MaxControlType > (ULONG)ScsiRestartAdapter) {
             list->SupportedTypeList[ScsiRestartAdapter] = TRUE;
         }
-        if (ScsiAdapterPrepareForBusReScan < list->MaxControlType) {
+        if (list->MaxControlType > (ULONG)ScsiAdapterPrepareForBusReScan) {
             list->SupportedTypeList[ScsiAdapterPrepareForBusReScan] = TRUE;
         }
         return ScsiAdapterControlSuccess;
     }
+
     case ScsiStopAdapter:
     case ScsiRestartAdapter:
     case ScsiAdapterPrepareForBusReScan:
         return ScsiAdapterControlSuccess;
+
     default:
         return ScsiAdapterControlUnsuccessful;
     }
 }
-
-NTSTATUS
-DiskDriverEntry(
-    _In_ PDRIVER_OBJECT DriverObject,
-    _In_ PUNICODE_STRING RegistryPath
-)
-{
-    NTSTATUS status;
-    HW_INITIALIZATION_DATA hwInitData;
-
-    RtlZeroMemory(&hwInitData, sizeof(hwInitData));
-    hwInitData.HwInitializationDataSize = sizeof(hwInitData);
-    hwInitData.HwFindAdapter = (PVOID)DiskFindAdapter;
-    hwInitData.HwInitialize = DiskInitializeAdapter;
-    hwInitData.HwStartIo = DiskStartIo;
-    hwInitData.HwAdapterControl = DiskAdapterControl;
-    hwInitData.HwUnitControl = DiskUnitControl;
-    hwInitData.HwFreeAdapterResources = DiskFreeAdapterResources;
-    hwInitData.HwResetBus = DiskResetBus;
-    hwInitData.AdapterInterfaceType = Internal;
-    /* The virtual LUN has no transport head limit, so advertise tagged
-       queuing together with the per-LUN depth set on INQUIRY. */
-    hwInitData.TaggedQueuing = TRUE;
-    hwInitData.MultipleRequestPerLu = TRUE;
-    hwInitData.AutoRequestSense = TRUE;
-    hwInitData.DeviceExtensionSize = sizeof(DEVICE_CONTEXT);
-    hwInitData.SpecificLuExtensionSize = 0;
-    hwInitData.FeatureSupport =
-        STOR_FEATURE_VIRTUAL_MINIPORT |
-        STOR_FEATURE_FULL_PNP_DEVICE_CAPABILITIES;
-
-    status = StorPortInitialize(
-        DriverObject,
-        RegistryPath,
-        (PHW_INITIALIZATION_DATA)&hwInitData,
-        NULL);
-
-    return status;
-}
-

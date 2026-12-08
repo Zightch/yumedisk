@@ -1,707 +1,240 @@
+/*++
+    transport/runtime.c - admission counters and the async slot pool.
+
+    Admission is the atomic handshake the close path relies on: the state is
+    read, the reference is taken, the state is read again. The close owner
+    flips Active -> Closing before it waits, so a submission that raced the
+    flip releases its reference and fails with zero side effects.
+--*/
+
+#include "../core/defs.h"
+#include "../core/memory.h"
+#include "../session/session.h"
 #include "runtime.h"
 
-#include "slot/slot.h"
-#include "..\core\memory.h"
+static
+BOOLEAN
+ControlRuntimeIsDrained(
+    _In_ PCTRL_RUNTIME Runtime)
+{
+    return (Runtime->InFlightRequests == 0) &&
+           (Runtime->PendingSlots == 0) &&
+           (Runtime->ActiveSlots == 0);
+}
 
-#define CTRL_TRANSPORT_SLOT_POOL_HARD_LIMIT 1024
-#define CTRL_TRANSPORT_SYNC_POOL_HARD_LIMIT 256
+static
+VOID
+ControlRuntimeSignalIfDrained(
+    _In_ PCTRL_RUNTIME Runtime)
+{
+    /*
+     * Every decrement calls this after the decrement. InterlockedDecrement is
+     * a full barrier, so the reads below follow it; when a decrement leaves
+     * all three counters at zero, the other counters reached zero before it
+     * and are observed here, so the final state always produces one
+     * KeSetEvent. Admissions stop before the close path waits, so no counter
+     * can rise again once this fires.
+     */
+    if (ControlRuntimeIsDrained(Runtime)) {
+        KeSetEvent(&Runtime->DrainedEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
 
-NTSYSAPI
 NTSTATUS
-NTAPI
-ZwCreateEvent(
-    _Out_ PHANDLE EventHandle,
-    _In_ ACCESS_MASK DesiredAccess,
-    _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes,
-    _In_ EVENT_TYPE EventType,
-    _In_ BOOLEAN InitialState
-);
-
-NTSYSAPI
-NTSTATUS
-NTAPI
-ZwResetEvent(
-    _In_ HANDLE EventHandle,
-    _Out_opt_ PLONG PreviousState
-);
-
-typedef enum _CTRL_TRANSPORT_RUNTIME_STATE {
-    CtrlTransportRuntimeStopped = 0,
-    CtrlTransportRuntimeRunning = 1,
-    CtrlTransportRuntimeClosing = 2
-} CTRL_TRANSPORT_RUNTIME_STATE;
-
-struct _CTRL_TRANSPORT_RUNTIME {
-    PCTRL_FILE_CONTEXT SessionContext;
-    WDFSPINLOCK FreeListLock;
-    WDFSPINLOCK SyncFreeListLock;
-    LIST_ENTRY FreeList;
-    LIST_ENTRY SyncFreeList;
-    KEVENT ActiveZeroEvent;
-    volatile LONG State;
-    volatile LONG ActiveCount;
-    volatile LONG PoolObjectCount;
-    volatile LONG PoolHighWater;
-    volatile LONG PoolAcquireFailures;
-    volatile LONG SyncPoolObjectCount;
-    volatile LONG SyncPoolHighWater;
-    volatile LONG SyncPoolAcquireFailures;
-    volatile LONG64 TokenSeed;
-};
-
-static
-VOID
-ControlTransportRuntimeReferenceActive(
-    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime
-)
+ControlRuntimeInitialize(
+    _In_ PCTRL_RUNTIME Runtime)
 {
-    if (InterlockedIncrement(&Runtime->ActiveCount) == 1) {
-        KeClearEvent(&Runtime->ActiveZeroEvent);
-    }
-}
+    ULONG index;
+    CTRL_SLOT *slots;
 
-static
-VOID
-ControlTransportRuntimeDereferenceActive(
-    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime
-)
-{
-    if (InterlockedDecrement(&Runtime->ActiveCount) == 0) {
-        KeSetEvent(&Runtime->ActiveZeroEvent, IO_NO_INCREMENT, FALSE);
-    }
-}
+    KeInitializeSpinLock(&Runtime->Lock);
+    InitializeListHead(&Runtime->FreeSlots);
 
-static
-VOID
-ControlTransportRuntimeUpdateHighWater(
-    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime,
-    _In_ LONG Value
-)
-{
-    LONG oldValue;
+    KeInitializeEvent(&Runtime->InFlightEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Runtime->SlotsEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Runtime->ActiveEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Runtime->DrainedEvent, NotificationEvent, FALSE);
 
-    oldValue = InterlockedCompareExchange(&Runtime->PoolHighWater, 0, 0);
-    while (Value > oldValue) {
-        LONG previousValue;
+    Runtime->InFlightRequests = 0;
+    Runtime->PendingSlots = 0;
+    Runtime->ActiveSlots = 0;
+    Runtime->NextToken = 0;
 
-        previousValue = InterlockedCompareExchange(&Runtime->PoolHighWater, Value, oldValue);
-        if (previousValue == oldValue) {
-            break;
-        }
-        oldValue = previousValue;
-    }
-}
+    Runtime->MiniportFileObject = NULL;
+    Runtime->MiniportDeviceObject = NULL;
 
-static
-VOID
-ControlTransportRuntimeUpdateSyncHighWater(
-    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime,
-    _In_ LONG Value
-)
-{
-    LONG oldValue;
-
-    oldValue = InterlockedCompareExchange(&Runtime->SyncPoolHighWater, 0, 0);
-    while (Value > oldValue) {
-        LONG previousValue;
-
-        previousValue = InterlockedCompareExchange(&Runtime->SyncPoolHighWater, Value, oldValue);
-        if (previousValue == oldValue) {
-            break;
-        }
-        oldValue = previousValue;
-    }
-}
-
-static
-VOID
-ControlTransportRuntimeResetSlotRequest(
-    _Inout_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
-)
-{
-    SlotRequest->SessionContext = NULL;
-    SlotRequest->Request = NULL;
-    SlotRequest->Command = YumeDiskCommandInvalid;
-    SlotRequest->SlotId = 0;
-    SlotRequest->TargetId = 0;
-    SlotRequest->SlotType = YumeDiskSlotTypeInvalid;
-    SlotRequest->DirectBuffer = NULL;
-    SlotRequest->DirectBufferSize = 0;
-    SlotRequest->CompletionState = 0;
-    SlotRequest->CompletionStatus = STATUS_UNSUCCESSFUL;
-    SlotRequest->ActiveToken = 0;
-
-    if (SlotRequest->MessageBuffer != NULL && SlotRequest->MessageBufferSize != 0) {
-        RtlZeroMemory(SlotRequest->MessageBuffer, SlotRequest->MessageBufferSize);
-    }
-}
-
-static
-VOID
-ControlTransportRuntimeDestroySlotRequest(
-    _Inout_opt_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
-)
-{
-    if (SlotRequest == NULL) {
-        return;
-    }
-
-    ControlFree(SlotRequest->MessageBuffer);
-    SlotRequest->MessageBuffer = NULL;
-    ControlFree(SlotRequest);
-}
-
-static
-VOID
-ControlTransportRuntimeClearPendingEventSlot(
-    _Inout_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
-)
-{
-    PCTRL_FILE_CONTEXT sessionContext;
-
-    if (SlotRequest == NULL ||
-        SlotRequest->Command != YumeDiskCommandSubmitEventSlot ||
-        SlotRequest->TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
-        return;
-    }
-
-    sessionContext = SlotRequest->SessionContext;
-    if (sessionContext == NULL || sessionContext->PendingEventSlotLock == NULL) {
-        return;
-    }
-
-    WdfSpinLockAcquire(sessionContext->PendingEventSlotLock);
-    if (sessionContext->PendingEventSlots[SlotRequest->TargetId] == SlotRequest) {
-        sessionContext->PendingEventSlots[SlotRequest->TargetId] = NULL;
-    }
-    WdfSpinLockRelease(sessionContext->PendingEventSlotLock);
-}
-
-static
-VOID
-ControlTransportRuntimeDestroySyncCommandBuffer(
-    _Inout_opt_ PCTRL_SYNC_COMMAND_BUFFER CommandBuffer
-)
-{
-    if (CommandBuffer == NULL) {
-        return;
-    }
-
-    if (CommandBuffer->EventHandle != NULL) {
-        ZwClose(CommandBuffer->EventHandle);
-        CommandBuffer->EventHandle = NULL;
-    }
-    ControlFree(CommandBuffer->IoctlBuffer);
-    CommandBuffer->IoctlBuffer = NULL;
-    ControlFree(CommandBuffer);
-}
-
-static
-NTSTATUS
-ControlTransportRuntimeCreateSyncCommandBuffer(
-    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime,
-    _In_ ULONG IoctlBufferSize,
-    _Outptr_ PCTRL_SYNC_COMMAND_BUFFER* CommandBuffer
-)
-{
-    OBJECT_ATTRIBUTES eventAttributes;
-    PCTRL_SYNC_COMMAND_BUFFER commandBuffer;
-    NTSTATUS status;
-
-    *CommandBuffer = NULL;
-
-    commandBuffer = (PCTRL_SYNC_COMMAND_BUFFER)ControlAlloc(sizeof(*commandBuffer));
-    if (commandBuffer == NULL) {
+    Runtime->SlotCount = CONTROL_SLOT_POOL_SIZE;
+    slots = ControlAllocate(sizeof(CTRL_SLOT) * CONTROL_SLOT_POOL_SIZE,
+                            CONTROL_TAG_POOL);
+    if (slots == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    RtlZeroMemory(commandBuffer, sizeof(*commandBuffer));
-    InitializeListHead(&commandBuffer->PoolLink);
-    commandBuffer->Runtime = Runtime;
+    Runtime->SlotPool = slots;
 
-    commandBuffer->IoctlBuffer = (PUCHAR)ControlAlloc(IoctlBufferSize);
-    if (commandBuffer->IoctlBuffer == NULL) {
-        ControlTransportRuntimeDestroySyncCommandBuffer(commandBuffer);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    commandBuffer->IoctlBufferSize = IoctlBufferSize;
+    for (index = 0; index < Runtime->SlotCount; index++) {
+        CTRL_SLOT *slot = &slots[index];
 
-    InitializeObjectAttributes(
-        &eventAttributes,
-        NULL,
-        OBJ_KERNEL_HANDLE,
-        NULL,
-        NULL);
-    status = ZwCreateEvent(
-        &commandBuffer->EventHandle,
-        SYNCHRONIZE | EVENT_MODIFY_STATE,
-        &eventAttributes,
-        NotificationEvent,
-        FALSE);
-    if (!NT_SUCCESS(status)) {
-        ControlTransportRuntimeDestroySyncCommandBuffer(commandBuffer);
-        return status;
+        slot->Runtime = Runtime;
+        slot->Session = NULL;
+        slot->Request = NULL;
+        slot->Token = 0;
+        slot->Information = 0;
+        slot->TargetId = 0;
+        slot->EventSlot = FALSE;
+        InitializeListHead(&slot->Link);
+        InsertTailList(&Runtime->FreeSlots, &slot->Link);
     }
 
-    *CommandBuffer = commandBuffer;
     return STATUS_SUCCESS;
 }
 
-static
-NTSTATUS
-ControlTransportRuntimeCreateSlotRequest(
-    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime,
-    _In_ ULONG MessageBufferSize,
-    _Outptr_ PCTRL_ASYNC_SLOT_REQUEST* SlotRequest
-)
+VOID
+ControlRuntimeTeardown(
+    _In_ PCTRL_RUNTIME Runtime)
 {
-    PCTRL_ASYNC_SLOT_REQUEST slotRequest;
+    if (Runtime->SlotPool != NULL) {
+        ControlFree(Runtime->SlotPool);
+        Runtime->SlotPool = NULL;
+    }
+    Runtime->SlotCount = 0;
+    InitializeListHead(&Runtime->FreeSlots);
+}
 
-    *SlotRequest = NULL;
+NTSTATUS
+ControlRuntimeAdmitSlot(
+    _In_ PCTRL_SESSION Session)
+{
+    CTRL_SESSION_STATE state;
 
-    slotRequest = (PCTRL_ASYNC_SLOT_REQUEST)ControlAlloc(sizeof(*slotRequest));
-    if (slotRequest == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+    state = ControlSessionGetState(Session);
+    if (state != ControlSessionActive) {
+        return ControlSessionStateStatus(state);
     }
 
-    RtlZeroMemory(slotRequest, sizeof(*slotRequest));
-    InitializeListHead(&slotRequest->PoolLink);
-    slotRequest->Runtime = Runtime;
+    InterlockedIncrement(&Session->Runtime.PendingSlots);
+    InterlockedIncrement(&Session->Runtime.ActiveSlots);
 
-    slotRequest->MessageBuffer = (PUCHAR)ControlAlloc(MessageBufferSize);
-    if (slotRequest->MessageBuffer == NULL) {
-        ControlTransportRuntimeDestroySlotRequest(slotRequest);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    state = ControlSessionGetState(Session);
+    if (state != ControlSessionActive) {
+        ControlRuntimeReleaseSlot(&Session->Runtime);
+        return ControlSessionStateStatus(state);
     }
-    slotRequest->MessageBufferSize = MessageBufferSize;
 
-    ControlTransportRuntimeResetSlotRequest(slotRequest);
-    *SlotRequest = slotRequest;
     return STATUS_SUCCESS;
 }
 
-static
 VOID
-ControlTransportRuntimeFreeSlotPool(
-    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime
-)
+ControlRuntimeReleaseSlot(
+    _In_ PCTRL_RUNTIME Runtime)
 {
+    if (InterlockedDecrement(&Runtime->PendingSlots) == 0) {
+        KeSetEvent(&Runtime->SlotsEvent, IO_NO_INCREMENT, FALSE);
+    }
+    ControlRuntimeSignalIfDrained(Runtime);
+    if (InterlockedDecrement(&Runtime->ActiveSlots) == 0) {
+        KeSetEvent(&Runtime->ActiveEvent, IO_NO_INCREMENT, FALSE);
+    }
+    ControlRuntimeSignalIfDrained(Runtime);
+}
+
+NTSTATUS
+ControlRuntimeAdmitInFlight(
+    _In_ PCTRL_SESSION Session)
+{
+    CTRL_SESSION_STATE state;
+
+    state = ControlSessionGetState(Session);
+    if (state != ControlSessionActive) {
+        return ControlSessionStateStatus(state);
+    }
+
+    InterlockedIncrement(&Session->Runtime.InFlightRequests);
+
+    state = ControlSessionGetState(Session);
+    if (state != ControlSessionActive) {
+        ControlRuntimeReleaseInFlight(&Session->Runtime);
+        return ControlSessionStateStatus(state);
+    }
+
+    return STATUS_SUCCESS;
+}
+
+VOID
+ControlRuntimeReleaseInFlight(
+    _In_ PCTRL_RUNTIME Runtime)
+{
+    if (InterlockedDecrement(&Runtime->InFlightRequests) == 0) {
+        KeSetEvent(&Runtime->InFlightEvent, IO_NO_INCREMENT, FALSE);
+    }
+    ControlRuntimeSignalIfDrained(Runtime);
+}
+
+CTRL_SLOT *
+ControlSlotAcquire(
+    _In_ PCTRL_RUNTIME Runtime)
+{
+    KIRQL oldIrql;
+    PLIST_ENTRY entry;
+    CTRL_SLOT *slot = NULL;
+
+    KeAcquireSpinLock(&Runtime->Lock, &oldIrql);
+    if (!IsListEmpty(&Runtime->FreeSlots)) {
+        entry = RemoveHeadList(&Runtime->FreeSlots);
+        slot = CONTAINING_RECORD(entry, CTRL_SLOT, Link);
+    }
+    KeReleaseSpinLock(&Runtime->Lock, oldIrql);
+
+    if (slot != NULL) {
+        slot->Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
+        if (slot->Token == 0) {
+            slot->Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
+        }
+    }
+
+    return slot;
+}
+
+VOID
+ControlSlotReturn(
+    _In_ PCTRL_RUNTIME Runtime,
+    _In_ PCTRL_SLOT Slot)
+{
+    KIRQL oldIrql;
+
+    Slot->Request = NULL;
+    Slot->Session = NULL;
+    Slot->Information = 0;
+    Slot->TargetId = 0;
+    Slot->EventSlot = FALSE;
+
+    KeAcquireSpinLock(&Runtime->Lock, &oldIrql);
+    InsertTailList(&Runtime->FreeSlots, &Slot->Link);
+    KeReleaseSpinLock(&Runtime->Lock, oldIrql);
+}
+
+VOID
+ControlRuntimeWaitDrained(
+    _In_ PCTRL_RUNTIME Runtime)
+{
+    /*
+     * The advancer is the completion path that decrements a counter; the
+     * decrement that leaves all three at zero sets DrainedEvent. Clear first,
+     * then recheck both the event and the counters, so a set that lands
+     * between the two reads cannot be lost.
+     */
     for (;;) {
-        PLIST_ENTRY entry;
-        PCTRL_ASYNC_SLOT_REQUEST slotRequest;
-
-        WdfSpinLockAcquire(Runtime->FreeListLock);
-        if (IsListEmpty(&Runtime->FreeList)) {
-            WdfSpinLockRelease(Runtime->FreeListLock);
-            break;
+        if (ControlRuntimeIsDrained(Runtime)) {
+            return;
         }
-        entry = RemoveHeadList(&Runtime->FreeList);
-        WdfSpinLockRelease(Runtime->FreeListLock);
-
-        slotRequest = CONTAINING_RECORD(entry, CTRL_ASYNC_SLOT_REQUEST, PoolLink);
-        ControlTransportRuntimeDestroySlotRequest(slotRequest);
-    }
-}
-
-static
-VOID
-ControlTransportRuntimeFreeSyncCommandPool(
-    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime
-)
-{
-    for (;;) {
-        PLIST_ENTRY entry;
-        PCTRL_SYNC_COMMAND_BUFFER commandBuffer;
-
-        WdfSpinLockAcquire(Runtime->SyncFreeListLock);
-        if (IsListEmpty(&Runtime->SyncFreeList)) {
-            WdfSpinLockRelease(Runtime->SyncFreeListLock);
-            break;
+        KeClearEvent(&Runtime->DrainedEvent);
+        if (ControlRuntimeIsDrained(Runtime)) {
+            return;
         }
-        entry = RemoveHeadList(&Runtime->SyncFreeList);
-        WdfSpinLockRelease(Runtime->SyncFreeListLock);
-
-        commandBuffer = CONTAINING_RECORD(entry, CTRL_SYNC_COMMAND_BUFFER, PoolLink);
-        ControlTransportRuntimeDestroySyncCommandBuffer(commandBuffer);
+        KeWaitForSingleObject(&Runtime->DrainedEvent,
+                              Executive,
+                              KernelMode,
+                              FALSE,
+                              NULL);
     }
-}
-
-static
-VOID
-ControlTransportRuntimeDeleteLocks(
-    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime
-)
-{
-    if (Runtime->SyncFreeListLock != NULL) {
-        WdfObjectDelete(Runtime->SyncFreeListLock);
-        Runtime->SyncFreeListLock = NULL;
-    }
-
-    if (Runtime->FreeListLock != NULL) {
-        WdfObjectDelete(Runtime->FreeListLock);
-        Runtime->FreeListLock = NULL;
-    }
-}
-
-/* 等待活动请求归零。没有截止时间：等到 owner 结清为止。 */
-static
-VOID
-ControlTransportRuntimeDrainActive(
-    _Inout_ PCTRL_TRANSPORT_RUNTIME Runtime
-)
-{
-    while (InterlockedCompareExchange(&Runtime->ActiveCount, 0, 0) != 0) {
-        (VOID)KeWaitForSingleObject(
-            &Runtime->ActiveZeroEvent,
-            Executive,
-            KernelMode,
-            FALSE,
-            NULL);
-    }
-}
-
-NTSTATUS
-ControlTransportRuntimeStart(
-    _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ WDFFILEOBJECT FileObject
-)
-{
-    WDF_OBJECT_ATTRIBUTES attributes;
-    PCTRL_TRANSPORT_RUNTIME runtime;
-    NTSTATUS status;
-
-    if (Context == NULL || FileObject == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (Context->TransportRuntime != NULL) {
-        return STATUS_DEVICE_BUSY;
-    }
-
-    runtime = (PCTRL_TRANSPORT_RUNTIME)ControlAlloc(sizeof(*runtime));
-    if (runtime == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    RtlZeroMemory(runtime, sizeof(*runtime));
-    runtime->SessionContext = Context;
-    runtime->State = CtrlTransportRuntimeRunning;
-    runtime->ActiveCount = 0;
-    InitializeListHead(&runtime->FreeList);
-    InitializeListHead(&runtime->SyncFreeList);
-    KeInitializeEvent(&runtime->ActiveZeroEvent, NotificationEvent, TRUE);
-
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.ParentObject = FileObject;
-    status = WdfSpinLockCreate(&attributes, &runtime->FreeListLock);
-    if (!NT_SUCCESS(status)) {
-        ControlFree(runtime);
-        return status;
-    }
-
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.ParentObject = FileObject;
-    status = WdfSpinLockCreate(&attributes, &runtime->SyncFreeListLock);
-    if (!NT_SUCCESS(status)) {
-        ControlTransportRuntimeDeleteLocks(runtime);
-        ControlFree(runtime);
-        return status;
-    }
-
-    if (InterlockedCompareExchangePointer((PVOID volatile*)&Context->TransportRuntime, runtime, NULL) != NULL) {
-        ControlTransportRuntimeDeleteLocks(runtime);
-        ControlFree(runtime);
-        return STATUS_DEVICE_BUSY;
-    }
-
-    return STATUS_SUCCESS;
-}
-
-VOID
-ControlTransportRuntimeBeginClose(
-    _Inout_ PCTRL_FILE_CONTEXT Context
-)
-{
-    PCTRL_TRANSPORT_RUNTIME runtime;
-
-    if (Context == NULL) {
-        return;
-    }
-
-    runtime = Context->TransportRuntime;
-    if (runtime == NULL) {
-        return;
-    }
-
-    InterlockedExchange(&runtime->State, CtrlTransportRuntimeClosing);
-}
-
-VOID
-ControlTransportRuntimeStop(
-    _Inout_ PCTRL_FILE_CONTEXT Context
-)
-{
-    PCTRL_TRANSPORT_RUNTIME runtime;
-
-    if (Context == NULL) {
-        return;
-    }
-
-    runtime = (PCTRL_TRANSPORT_RUNTIME)InterlockedExchangePointer(
-        (PVOID volatile*)&Context->TransportRuntime,
-        NULL);
-    if (runtime == NULL) {
-        return;
-    }
-
-    InterlockedExchange(&runtime->State, CtrlTransportRuntimeClosing);
-    ControlTransportRuntimeDrainActive(runtime);
-
-    InterlockedExchange(&runtime->State, CtrlTransportRuntimeStopped);
-    ControlTransportRuntimeFreeSlotPool(runtime);
-    ControlTransportRuntimeFreeSyncCommandPool(runtime);
-    ControlTransportRuntimeDeleteLocks(runtime);
-    ControlFree(runtime);
-}
-
-NTSTATUS
-ControlTransportRuntimeAcquireSlotRequest(
-    _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ ULONG MessageBufferSize,
-    _Outptr_ PCTRL_ASYNC_SLOT_REQUEST* SlotRequest
-)
-{
-    PCTRL_TRANSPORT_RUNTIME runtime;
-    PCTRL_ASYNC_SLOT_REQUEST slotRequest;
-    NTSTATUS status;
-    LONG createdCount;
-
-    *SlotRequest = NULL;
-
-    if (Context == NULL || MessageBufferSize == 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    runtime = Context->TransportRuntime;
-    if (runtime == NULL) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    if (InterlockedCompareExchange(&runtime->State, 0, 0) != CtrlTransportRuntimeRunning) {
-        InterlockedIncrement(&runtime->PoolAcquireFailures);
-        return STATUS_DELETE_PENDING;
-    }
-
-    ControlTransportRuntimeReferenceActive(runtime);
-    if (InterlockedCompareExchange(&runtime->State, 0, 0) != CtrlTransportRuntimeRunning) {
-        ControlTransportRuntimeDereferenceActive(runtime);
-        InterlockedIncrement(&runtime->PoolAcquireFailures);
-        return STATUS_DELETE_PENDING;
-    }
-
-    slotRequest = NULL;
-    WdfSpinLockAcquire(runtime->FreeListLock);
-    if (!IsListEmpty(&runtime->FreeList)) {
-        PLIST_ENTRY entry;
-
-        entry = RemoveHeadList(&runtime->FreeList);
-        slotRequest = CONTAINING_RECORD(entry, CTRL_ASYNC_SLOT_REQUEST, PoolLink);
-    }
-    WdfSpinLockRelease(runtime->FreeListLock);
-
-    if (slotRequest == NULL) {
-        createdCount = InterlockedIncrement(&runtime->PoolObjectCount);
-        if (createdCount > CTRL_TRANSPORT_SLOT_POOL_HARD_LIMIT) {
-            InterlockedDecrement(&runtime->PoolObjectCount);
-            ControlTransportRuntimeDereferenceActive(runtime);
-            InterlockedIncrement(&runtime->PoolAcquireFailures);
-            return STATUS_DEVICE_BUSY;
-        }
-
-        status = ControlTransportRuntimeCreateSlotRequest(
-            runtime,
-            MessageBufferSize,
-            &slotRequest);
-        if (!NT_SUCCESS(status)) {
-            InterlockedDecrement(&runtime->PoolObjectCount);
-            ControlTransportRuntimeDereferenceActive(runtime);
-            InterlockedIncrement(&runtime->PoolAcquireFailures);
-            return status;
-        }
-
-        ControlTransportRuntimeUpdateHighWater(runtime, createdCount);
-    } else if (slotRequest->MessageBufferSize < MessageBufferSize) {
-        ControlTransportRuntimeReleaseSlotRequest(slotRequest);
-        InterlockedIncrement(&runtime->PoolAcquireFailures);
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-
-    ControlTransportRuntimeResetSlotRequest(slotRequest);
-    slotRequest->SessionContext = Context;
-    *SlotRequest = slotRequest;
-    return STATUS_SUCCESS;
-}
-
-VOID
-ControlTransportRuntimeReleaseSlotRequest(
-    _Inout_opt_ PCTRL_ASYNC_SLOT_REQUEST SlotRequest
-)
-{
-    PCTRL_TRANSPORT_RUNTIME runtime;
-
-    if (SlotRequest == NULL) {
-        return;
-    }
-
-    runtime = SlotRequest->Runtime;
-    if (runtime == NULL) {
-        ControlTransportRuntimeDestroySlotRequest(SlotRequest);
-        return;
-    }
-
-    ControlTransportRuntimeClearPendingEventSlot(SlotRequest);
-
-    /* 完成认领保证只有一个释放方。请求在被使用期间不属于任何链表，所以这里
-       把它放回池表一次就够，没有第二方会再移一次或再插一次。 */
-    ControlTransportRuntimeResetSlotRequest(SlotRequest);
-
-    WdfSpinLockAcquire(runtime->FreeListLock);
-    InsertTailList(&runtime->FreeList, &SlotRequest->PoolLink);
-    WdfSpinLockRelease(runtime->FreeListLock);
-
-    ControlTransportRuntimeDereferenceActive(runtime);
-}
-
-UINT64
-ControlTransportRuntimeNextToken(
-    _Inout_ PCTRL_FILE_CONTEXT Context
-)
-{
-    PCTRL_TRANSPORT_RUNTIME runtime;
-
-    if (Context == NULL) {
-        return 0ull;
-    }
-
-    /* A caller only reaches here holding an active reference taken by
-       ControlTransportRuntimeAcquireSlotRequest, so the runtime outlives it. */
-    runtime = Context->TransportRuntime;
-    if (runtime == NULL) {
-        return 0ull;
-    }
-
-    return (UINT64)InterlockedIncrement64(&runtime->TokenSeed);
-}
-
-NTSTATUS
-ControlTransportRuntimeAcquireSyncCommandBuffer(
-    _Inout_ PCTRL_FILE_CONTEXT Context,
-    _In_ ULONG IoctlBufferSize,
-    _Outptr_ PCTRL_SYNC_COMMAND_BUFFER* CommandBuffer
-)
-{
-    PCTRL_TRANSPORT_RUNTIME runtime;
-    PCTRL_SYNC_COMMAND_BUFFER commandBuffer;
-    NTSTATUS status;
-    LONG createdCount;
-
-    *CommandBuffer = NULL;
-
-    if (Context == NULL || IoctlBufferSize == 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    runtime = Context->TransportRuntime;
-    if (runtime == NULL) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    if (InterlockedCompareExchange(&runtime->State, 0, 0) != CtrlTransportRuntimeRunning) {
-        InterlockedIncrement(&runtime->SyncPoolAcquireFailures);
-        return STATUS_DELETE_PENDING;
-    }
-
-    ControlTransportRuntimeReferenceActive(runtime);
-    if (InterlockedCompareExchange(&runtime->State, 0, 0) != CtrlTransportRuntimeRunning) {
-        ControlTransportRuntimeDereferenceActive(runtime);
-        InterlockedIncrement(&runtime->SyncPoolAcquireFailures);
-        return STATUS_DELETE_PENDING;
-    }
-
-    commandBuffer = NULL;
-    WdfSpinLockAcquire(runtime->SyncFreeListLock);
-    if (!IsListEmpty(&runtime->SyncFreeList)) {
-        PLIST_ENTRY entry;
-
-        entry = RemoveHeadList(&runtime->SyncFreeList);
-        commandBuffer = CONTAINING_RECORD(entry, CTRL_SYNC_COMMAND_BUFFER, PoolLink);
-    }
-    WdfSpinLockRelease(runtime->SyncFreeListLock);
-
-    if (commandBuffer == NULL) {
-        createdCount = InterlockedIncrement(&runtime->SyncPoolObjectCount);
-        if (createdCount > CTRL_TRANSPORT_SYNC_POOL_HARD_LIMIT) {
-            InterlockedDecrement(&runtime->SyncPoolObjectCount);
-            ControlTransportRuntimeDereferenceActive(runtime);
-            InterlockedIncrement(&runtime->SyncPoolAcquireFailures);
-            return STATUS_DEVICE_BUSY;
-        }
-
-        status = ControlTransportRuntimeCreateSyncCommandBuffer(
-            runtime,
-            IoctlBufferSize,
-            &commandBuffer);
-        if (!NT_SUCCESS(status)) {
-            InterlockedDecrement(&runtime->SyncPoolObjectCount);
-            ControlTransportRuntimeDereferenceActive(runtime);
-            InterlockedIncrement(&runtime->SyncPoolAcquireFailures);
-            return status;
-        }
-
-        ControlTransportRuntimeUpdateSyncHighWater(runtime, createdCount);
-    } else if (commandBuffer->IoctlBufferSize < IoctlBufferSize) {
-        ControlTransportRuntimeDestroySyncCommandBuffer(commandBuffer);
-        commandBuffer = NULL;
-
-        status = ControlTransportRuntimeCreateSyncCommandBuffer(
-            runtime,
-            IoctlBufferSize,
-            &commandBuffer);
-        if (!NT_SUCCESS(status)) {
-            InterlockedDecrement(&runtime->SyncPoolObjectCount);
-            ControlTransportRuntimeDereferenceActive(runtime);
-            InterlockedIncrement(&runtime->SyncPoolAcquireFailures);
-            return status;
-        }
-    }
-
-    RtlZeroMemory(commandBuffer->IoctlBuffer, commandBuffer->IoctlBufferSize);
-    RtlZeroMemory(&commandBuffer->IoStatus, sizeof(commandBuffer->IoStatus));
-    (VOID)ZwResetEvent(commandBuffer->EventHandle, NULL);
-    *CommandBuffer = commandBuffer;
-    return STATUS_SUCCESS;
-}
-
-VOID
-ControlTransportRuntimeReleaseSyncCommandBuffer(
-    _Inout_opt_ PCTRL_SYNC_COMMAND_BUFFER CommandBuffer
-)
-{
-    PCTRL_TRANSPORT_RUNTIME runtime;
-
-    if (CommandBuffer == NULL) {
-        return;
-    }
-
-    runtime = CommandBuffer->Runtime;
-    if (runtime == NULL) {
-        ControlTransportRuntimeDestroySyncCommandBuffer(CommandBuffer);
-        return;
-    }
-
-    WdfSpinLockAcquire(runtime->SyncFreeListLock);
-    InsertTailList(&runtime->SyncFreeList, &CommandBuffer->PoolLink);
-    WdfSpinLockRelease(runtime->SyncFreeListLock);
-
-    ControlTransportRuntimeDereferenceActive(runtime);
 }

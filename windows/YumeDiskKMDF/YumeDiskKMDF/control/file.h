@@ -1,8 +1,17 @@
 #pragma once
 
-#include "..\core\defs.h"
+#include "../core/defs.h"
 
-EVT_WDF_DEVICE_FILE_CREATE ControlEvtFileCreate;
-EVT_WDF_FILE_CLEANUP ControlEvtFileCleanup;
-EVT_WDF_FILE_CLOSE ControlEvtFileClose;
+VOID
+ControlEvtFileCreate(
+    _In_ WDFDEVICE Device,
+    _In_ WDFREQUEST Request,
+    _In_ WDFFILEOBJECT FileObject);
 
+VOID
+ControlEvtFileCleanup(
+    _In_ WDFFILEOBJECT FileObject);
+
+VOID
+ControlEvtFileClose(
+    _In_ WDFFILEOBJECT FileObject);
