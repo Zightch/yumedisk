@@ -411,6 +411,9 @@ struct _YD_ADAPTER {
     KEVENT ControllerExit;
     PETHREAD ControllerThread;
     volatile LONG Stop;
+    /* 提交与停止的交错：置 Stop 后等正在入队的提交退出，再排空队列。 */
+    KEVENT SubmitsIdle;
+    volatile LONG SubmitsInFlight;
 
     /* flush / 弹出 / reset 屏障 worker */
     LIST_ENTRY FlushList;

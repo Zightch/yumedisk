@@ -61,6 +61,8 @@ YdControllerStart(
     _Inout_ YD_ADAPTER *Adapter)
 {
     Adapter->Stop = 0;
+    Adapter->SubmitsInFlight = 0;
+    KeInitializeEvent(&Adapter->SubmitsIdle, NotificationEvent, TRUE);
     RtlZeroMemory(Adapter->TargetEvents, sizeof(Adapter->TargetEvents));
     RtlZeroMemory(Adapter->TargetTerminated, sizeof(Adapter->TargetTerminated));
 
@@ -133,10 +135,18 @@ YdControllerSubmitJob(
 {
     ULONG index;
     KIRQL oldIrql;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    /* 先登记提交、再读 Stop：停止方置 Stop 后等这里归零，才不会出现
+       "读到未停止、入队时控制器已经排空完" 的孤儿作业。 */
+    if (InterlockedIncrement(&Adapter->SubmitsInFlight) == 1) {
+        KeClearEvent(&Adapter->SubmitsIdle);
+    }
 
     if (InterlockedCompareExchange(&Adapter->Stop, 0, 0) != 0) {
         /* 控制器已停止：确定失败，不把作业留在没人处理的队列里。 */
-        return STATUS_DELETE_PENDING;
+        status = STATUS_DELETE_PENDING;
+        goto Done;
     }
 
     if (Job->Kind == YdJobRemoveAll) {
@@ -147,17 +157,15 @@ YdControllerSubmitJob(
             InsertTailList(&target->JobQueue, &Job->Entries[index].Link);
             KeReleaseSpinLock(&target->Lock, oldIrql);
         }
+    } else {
+        YD_TARGET *target;
 
-        KeSetEvent(&Adapter->ControllerWake, IO_NO_INCREMENT, FALSE);
-        return STATUS_SUCCESS;
-    }
+        if ((Job->TargetId >= YD_MAX_TARGETS) || (Job->EntryCount == 0)) {
+            status = STATUS_INVALID_PARAMETER;
+            goto Done;
+        }
 
-    if ((Job->TargetId >= YD_MAX_TARGETS) || (Job->EntryCount == 0)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    {
-        YD_TARGET *target = &Adapter->Targets[Job->TargetId];
+        target = &Adapter->Targets[Job->TargetId];
 
         KeAcquireSpinLock(&target->Lock, &oldIrql);
 
@@ -166,7 +174,8 @@ YdControllerSubmitJob(
             (Job->Srb != NULL) &&
             !IsListEmpty(&target->JobQueue)) {
             KeReleaseSpinLock(&target->Lock, oldIrql);
-            return STATUS_DEVICE_BUSY;
+            status = STATUS_DEVICE_BUSY;
+            goto Done;
         }
 
         InsertTailList(&target->JobQueue, &Job->Entries[0].Link);
@@ -174,7 +183,12 @@ YdControllerSubmitJob(
     }
 
     KeSetEvent(&Adapter->ControllerWake, IO_NO_INCREMENT, FALSE);
-    return STATUS_SUCCESS;
+
+Done:
+    if (InterlockedDecrement(&Adapter->SubmitsInFlight) == 0) {
+        KeSetEvent(&Adapter->SubmitsIdle, IO_NO_INCREMENT, FALSE);
+    }
+    return status;
 }
 
 VOID
@@ -586,6 +600,13 @@ YdControllerStop(
 {
     InterlockedExchange(&Adapter->Stop, 1);
     KeSetEvent(&Adapter->ControllerWake, IO_NO_INCREMENT, FALSE);
+
+    /* 等正在入队的提交退出：之后再排空，队列里不会留下无主的作业。 */
+    KeWaitForSingleObject(&Adapter->SubmitsIdle,
+                          Executive,
+                          KernelMode,
+                          FALSE,
+                          NULL);
 
     if (Adapter->ControllerThread != NULL) {
         YD_TRACE_ON("CTLSTOP:wait");
