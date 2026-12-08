@@ -216,18 +216,24 @@ AK_STATUS AkDiskCreate(
 
     (void)runtime_id;
 
+    status = AkProtocolCreateDisk(control_file, session_id, &disk->Params);
+    if (status != AK_STATUS_SUCCESS) {
+        return AkDiskAbortCreate(session_entry, session, entry, disk, status);
+    }
+
+    /* 建盘在前、起 worker 在后：读 worker 一启动就会投读槽，投得太早时盘还不存在，
+       驱动会按 STATUS_DEVICE_NOT_CONNECTED 拒掉。盘已经建好但槽还没投进来的这段时间，
+       系统发来的读写会在驱动里正常 pending，槽一到就被填。 */
     status = AkDiskStartWorkers(disk);
     if (status != AK_STATUS_SUCCESS) {
+        (void)AkProtocolRemoveDisk(control_file, session_id, disk->Params.TargetId, 0u);
         return AkDiskAbortCreate(session_entry, session, entry, disk, status);
     }
 
     status = AkDiskPrimeReadAvailability(disk);
     if (status != AK_STATUS_SUCCESS) {
-        return AkDiskAbortCreate(session_entry, session, entry, disk, status);
-    }
-
-    status = AkProtocolCreateDisk(control_file, session_id, &disk->Params);
-    if (status != AK_STATUS_SUCCESS) {
+        AkDiskSignalWorkerStop(disk);
+        (void)AkProtocolRemoveDisk(control_file, session_id, disk->Params.TargetId, 0u);
         return AkDiskAbortCreate(session_entry, session, entry, disk, status);
     }
 

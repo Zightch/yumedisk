@@ -8,6 +8,7 @@ mod dense_memory_media;
 mod file_mapping;
 mod media_bounds;
 mod network;
+mod pagefile_section;
 mod raw_file_media;
 
 pub use dense_memory_media::DenseMemoryMedia;

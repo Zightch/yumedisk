@@ -315,6 +315,13 @@ AK_STATUS AkDiskStartWorkers(
 {
     AK_STATUS status;
 
+    /* 页交付介质（MediaSection != 0）：微端口映射同一批页、按 SRB 直接锁页
+       读写，读写请求根本不经过槽队列。这时再起读写 worker 只会不停投空批，
+       每个批都立刻按 IDLE 返回，白白烧 IOCTL 和 CPU。事件 worker 照旧。 */
+    if (disk->Params.MediaSection != 0) {
+        return AK_STATUS_SUCCESS;
+    }
+
     status = AkDiskAllocateWorkerArrays(disk);
     if (status != AK_STATUS_SUCCESS) {
         return status;

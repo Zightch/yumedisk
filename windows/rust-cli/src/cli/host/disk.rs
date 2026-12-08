@@ -31,6 +31,7 @@ impl CliHost {
         let CreateLocalDiskRequest {
             source,
             read_only,
+            page_delivery,
             read_split_bytes,
             queue_depth,
             read_worker_count,
@@ -44,8 +45,10 @@ impl CliHost {
         let (media, disk_size_bytes, source_read_only) = match source {
             CreateLocalDiskSource::SizeMib(size_mib) => {
                 let size_bytes = mib_to_bytes(size_mib)?;
-                let media = host_media::DenseMemoryMedia::new(size_bytes)
-                    .map_err(|error| error.to_string())?;
+                let media = host_media::DenseMemoryMedia::with_page_delivery(
+                    size_bytes, page_delivery,
+                )
+                .map_err(|error| error.to_string())?;
                 (Box::new(media) as Box<dyn Media>, size_bytes, false)
             }
             CreateLocalDiskSource::FilePath(file_path) => {

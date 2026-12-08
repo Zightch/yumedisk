@@ -7,6 +7,7 @@ use backend_rust::BackendError;
 use backend_rust::Media;
 
 use crate::media_bounds::validate_range;
+use crate::pagefile_section::PagefileSection;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenseMemoryMediaError {
@@ -27,11 +28,15 @@ impl fmt::Display for DenseMemoryMediaError {
 
 impl std::error::Error for DenseMemoryMediaError {}
 
-/// Dense memory disk backed by one owned buffer.
+/// Dense memory disk backed by one owned allocation.
 ///
-/// The allocation is created once at the requested size and never resized, so
-/// its address stays stable for the direct-pointer path. `Clone` keeps every
-/// clone pointed at the same allocation; sibling targets can share the media.
+/// 默认形态是**页交付**：字节放在页文件支撑的 section 里，微端口映射同一批
+/// 页、按 SRB 直接锁页拷贝；`with_page_delivery(size, false)` 退回普通分配，
+/// 只走 `read_locked` / `write_locked` 的拷贝路径（槽路径）。
+///
+/// The backing is created once at the requested size and never resized, so its
+/// address stays stable for the direct-pointer path. `Clone` keeps every clone
+/// pointed at the same backing; sibling targets can share the media.
 ///
 /// 互斥契约：`read_locked` / `write_locked` 由 `buffer` 的 `RwLock` 串行化，
 /// 其中 `write_locked` 是本 crate 唯一保证互斥的写入口。`source_ptr` /
@@ -41,7 +46,44 @@ impl std::error::Error for DenseMemoryMediaError {}
 #[derive(Debug, Clone)]
 pub struct DenseMemoryMedia {
     size_bytes: u64,
-    buffer: Arc<RwLock<DenseBuffer>>,
+    buffer: Arc<RwLock<DenseBacking>>,
+}
+
+enum DenseBacking {
+    /* 页交付：页文件支撑的 section，句柄交给微端口。 */
+    Section(PagefileSection),
+    /* 槽路径：普通分配，不暴露 section。 */
+    Owned(DenseBuffer),
+}
+
+// Both variants keep a fixed address; all shared access is governed by the
+// `RwLock` and the AppKernel lease contract.
+unsafe impl Send for DenseBacking {}
+unsafe impl Sync for DenseBacking {}
+
+impl fmt::Debug for DenseBacking {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Section(section) => write!(formatter, "{section:?}"),
+            Self::Owned(buffer) => write!(formatter, "{buffer:?}"),
+        }
+    }
+}
+
+impl DenseBacking {
+    fn as_ptr(&self) -> *mut u8 {
+        match self {
+            Self::Section(section) => section.as_ptr(),
+            Self::Owned(buffer) => buffer.as_ptr(),
+        }
+    }
+
+    fn section_handle(&self) -> Option<u64> {
+        match self {
+            Self::Section(section) => Some(section.handle()),
+            Self::Owned(_) => None,
+        }
+    }
 }
 
 struct DenseBuffer {
@@ -84,17 +126,31 @@ impl DenseBuffer {
 }
 
 impl DenseMemoryMedia {
+    /// 默认走页交付：微端口映射同一个页文件支撑的 section，按 SRB 直接锁页。
     pub fn new(size_bytes: u64) -> Result<Self, DenseMemoryMediaError> {
-        let _ = usize::try_from(size_bytes)
-            .map_err(|_| DenseMemoryMediaError::SizeExceedsProcessLimit)?;
+        Self::with_page_delivery(size_bytes, true)
+    }
 
+    /// `page_delivery = false` 退回普通分配：不暴露 section，读写只走
+    /// `read_locked` / `write_locked`（槽路径）。
+    pub fn with_page_delivery(
+        size_bytes: u64,
+        page_delivery: bool,
+    ) -> Result<Self, DenseMemoryMediaError> {
         let len = usize::try_from(size_bytes)
             .map_err(|_| DenseMemoryMediaError::SizeExceedsProcessLimit)?;
-        let buffer = DenseBuffer::new(len)?;
+
+        let backing = if page_delivery && len != 0 {
+            let section = PagefileSection::new(size_bytes)
+                .map_err(|_| DenseMemoryMediaError::AllocationFailed)?;
+            DenseBacking::Section(section)
+        } else {
+            DenseBacking::Owned(DenseBuffer::new(len)?)
+        };
 
         Ok(Self {
             size_bytes,
-            buffer: Arc::new(RwLock::new(buffer)),
+            buffer: Arc::new(RwLock::new(backing)),
         })
     }
 
@@ -160,6 +216,13 @@ impl Media for DenseMemoryMedia {
         }
         Ok(())
     }
+
+    fn media_section_handle(&self) -> Option<u64> {
+        self.buffer
+            .read()
+            .expect("dense memory media poisoned")
+            .section_handle()
+    }
 }
 
 #[cfg(test)]
@@ -210,5 +273,32 @@ mod tests {
             .read_locked(16, &mut readback)
             .expect("read should succeed");
         assert_eq!(readback, [0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn default_dense_media_delivers_pages() {
+        let media = DenseMemoryMedia::new(8192).expect("dense media should be created");
+        assert!(media.media_section_handle().is_some());
+
+        /* 页交付形态下锁外指针仍然可用：宿主和微端口看到同一批页。 */
+        assert!(media.source_ptr(0, 4096).is_some());
+        assert!(media.target_ptr(0, 4096).is_some());
+        assert!(media.source_ptr(4096, 8192).is_none());
+    }
+
+    #[test]
+    fn lock_only_dense_media_exposes_no_section() {
+        let media =
+            DenseMemoryMedia::with_page_delivery(8192, false).expect("dense media should be created");
+        assert!(media.media_section_handle().is_none());
+
+        media
+            .write_locked(0, &[0x11, 0x22])
+            .expect("write should succeed");
+        let mut readback = [0u8; 2];
+        media
+            .read_locked(0, &mut readback)
+            .expect("read should succeed");
+        assert_eq!(readback, [0x11, 0x22]);
     }
 }

@@ -135,7 +135,7 @@ pub(super) fn print_runtime_help() {
     println!("  nc [compress=<true|false>]");
     println!("                                     show or update network runtime config");
     println!(
-        "  mem size=<mib> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]"
+        "  mem size=<mib> [ro=<true|false>] [page=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]"
     );
     println!("                                     create one denseMem disk");
     println!(

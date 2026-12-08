@@ -6,6 +6,9 @@ pub type AppResult<T> = Result<T, String>;
 pub struct CreateLocalDiskRequest {
     pub source: CreateLocalDiskSource,
     pub read_only: bool,
+    /// 稠密内存盘是否把页文件支撑的 section 交给微端口（默认 true）。
+    /// 文件盘忽略这个字段；`page=false` 时内存盘退回槽路径。
+    pub page_delivery: bool,
     pub read_split_bytes: u32,
     /// Overrides DiskConfig::queue_depth; None keeps the default.
     pub queue_depth: Option<u32>,
