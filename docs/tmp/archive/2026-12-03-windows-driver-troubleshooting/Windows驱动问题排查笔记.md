@@ -720,6 +720,45 @@ POST_READ_SLOT / POST_WRITE_SLOT
 - SCSI/KMDF Release 0 错误 0 警告；AppKernel 构建通过；BackendRust 32、rust-cli 60
   测试通过。
 
+### 3.15 重写后的两类启动蓝屏：`0xCA` 与 `0xD1`（2026-12-07）
+
+重写 KMDF/SCSI 栈后，枚举与页交付各触发过一类必现蓝屏。两次都不是"偶发崩溃"，
+而是把一个 API 的前提或一个 IRQL 约束理解错了。
+
+**`0xCA PNP_DETECTED_FATAL_ERROR`（参数 1 = 2，invalid PDO）**
+
+- 现象：每次建盘都蓝屏，系统还没枚举出盘就挂；不是概率问题。
+- 根因：`friendly_name.c` 用 `IoGetDeviceObjectPointer` 拿盘设备后直接调
+  `IoSetDevicePropertyData(deviceObject, ...)`。这个 API 要求 **PDO**，而磁盘接口返回的是
+  **FDO**；传 FDO 会被 PnP 判成"拿未初始化/非 PDO 的对象调用需要 PDO 的 API"，即 0xCA 参数 1 = 2。
+- 定位：先看蓝屏事件/转储的 `BUGCHECK_CODE` 和四个参数；参数 1 = 2 直接指向 PDO 语义，
+  再看栈上最近一次 `IoSetDevicePropertyData`。
+- 修复：`IoGetDeviceAttachmentBaseRef(deviceObject)` 取到 PDO 再设置属性，设置完
+  `ObDereferenceObject`。该函数只在 `ntifs.h` 声明，`ntddk.h` 环境需要本地原型
+  （`commit ef0e8c0b`）。
+- 教训：PnP 属性、设备关系、总线关系这类 API 先确认要的是 PDO 还是 FDO；接口名里带
+  "device object" 不代表两者通用。
+
+**`0xD1 DRIVER_IRQL_NOT_LESS_OR_EQUAL`（参数 2 = 2，IRQL 2；参数 3 = 0，读）**
+
+- 现象：页交付介质的第一笔读在 `HwStartIo` 里蓝屏，槽路径不触发。
+- 根因：为了省一次排队，在 `HwStartIo`（DISPATCH）里直接对 `MmMapViewInSystemSpace` 的
+  视图做 `RtlCopyMemory`。文件盘/页文件支撑的 section 视图是 **可分页** 的，DISPATCH 下
+  触碰可分页地址 → 缺页 → 0xD1（读，IRQL 2）。
+- 定位：参数 2 = 2 说明 IRQL 是 DISPATCH；参数 3 = 0 说明是读；再对照"只有页交付复现、
+  槽路径正常"，就能定位到视图访问点。
+- 修复：所有介质访问移到每 target 的 PASSIVE 媒体 worker：每请求
+  `IoAllocateMdl` + `MmProbeAndLockPages`，锁外拷贝，用完解锁（`commit ec0e2042` 起）。
+- 教训：**section 视图在 DISPATCH 下一律不可碰**。要么在 PASSIVE 锁页后再用，要么每请求
+  锁页；热路径上"直接拷一下"是最容易踩的坑。
+
+**附：整段视图锁页会卡死系统且不蓝屏**
+
+- 试过在建盘时对整段文件视图 `MmProbeAndLockPages` 一次锁住（`commit fdf6e15b`）。
+  文件页交付下这会让系统直接卡死，且不产生蓝屏转储；同日回退（`commit 2e896254`）。
+- 对照旧实现：它是"用哪个锁哪个"，按请求锁页；整段锁页既没有性能收益，又把系统内存
+  压力放大成不可调试的挂起。
+
 ## 4. 调试和压测注意事项
 
 ### 4.1 `diskspd` 使用注意
