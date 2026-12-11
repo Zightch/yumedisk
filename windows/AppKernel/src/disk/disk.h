@@ -6,6 +6,16 @@ typedef struct AK_READ_WORKER AK_READ_WORKER;
 typedef struct AK_WRITE_WORKER AK_WRITE_WORKER;
 typedef struct AK_WRITE_TRACK AK_WRITE_TRACK;
 
+/* One entry in the finalized-write ring. The ring keeps the last
+   QueueDepth finalized events in finalization order; the next finalization
+   overwrites the oldest slot. No timestamps, no sorting, no allocation. */
+typedef struct AK_FINALIZED_WRITE {
+    UINT64 EventId;
+    UINT32 TotalSeq;
+    UINT32 Failed;
+    AK_STATUS FinalStatus;
+} AK_FINALIZED_WRITE;
+
 typedef struct AK_DISK {
     AK_OBJECT_HEADER Header;
     AK_DISK_HANDLE Handle;
@@ -54,12 +64,35 @@ typedef struct AK_DISK {
 
     SRWLOCK StagingLock;
     AK_WRITE_TRACK* WriteTracks;
-    volatile LONG WriteTrackCount;
+    AK_FINALIZED_WRITE* FinalizedWrites;
+    UINT32 FinalizedWriteCapacity;
+    UINT32 FinalizedWriteHead;
+    volatile LONG FinalizedWriteCount;
     volatile LONG64 StagingFragments;
     volatile LONG PendingStopAttempt;
     volatile LONG LastTakeTaken;
     volatile LONG LastTakeRemaining;
     volatile LONG TakeCalled;
+
+    /* Optional probes (YUMEDISK_AK_PROBE=1). Off by default: every update is
+       behind one predictable branch on the global enable flag. */
+    volatile LONG64 StagingProbeAcquires;
+    volatile LONG64 StagingProbeWaitTicks;
+    volatile LONG64 StagingProbeHoldTicks;
+    volatile LONG64 StagingProbeTrackAllocs;
+    volatile LONG64 StagingProbeTrackFrees;
+    volatile LONG64 StagingProbeFinals;
+    volatile LONG64 StagingProbePushes;
+    volatile LONG64 StagingProbePushTicks;
+    volatile LONG64 StagingProbeWriteCompletions;
+    volatile LONG64 StagingProbeWriteFilled;
+    volatile LONG64 StagingProbeWritePosted;
+    volatile LONG64 StagingProbePostedHist[4];
+    volatile LONG64 StagingProbeFilledHist[4];
+    volatile LONG64 StagingProbeWriteGrow;
+    volatile LONG64 StagingProbeWriteShrink;
+    volatile LONG64 StagingProbeWriteActive;
+    volatile LONG64 StagingProbeWriteActiveMax;
 
     SRWLOCK WaitLock;
     AK_DISK_WAIT_STATE WaitState;
@@ -202,6 +235,19 @@ AK_STATUS AkDiskStagingTrackFragment(
 void AkDiskStagingTake(
     AK_DISK* disk,
     AK_STAGING_TAKE* out_take);
+
+/* Finalize an event as rejected without requiring a track allocation. Used
+   when check/track fails before the event can be recorded (for example
+   INSUFFICIENT_RESOURCES): the host still needs one WriteFinalRejected so it
+   can drop any staged fragments for this EventId. */
+void AkDiskStagingFailEvent(
+    AK_DISK* disk,
+    UINT64 event_id,
+    UINT32 total_seq,
+    AK_STATUS status);
+
+void AkDiskStagingLogProbe(
+    AK_DISK* disk);
 
 void AkDiskStagingDestroy(
     AK_DISK* disk);

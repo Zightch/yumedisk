@@ -119,7 +119,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 - `READ_BATCH` / `WRITE_BATCH` 的批次形状与投递节奏不变：读批携带上一批 ack（捎带 ack），写批同样捎带；
 - 读批 AIMD 不变：初始 `min(YUMEDISK_READ_BATCH_MAX_SLOTS, ceil(QueueDepth / ReadWorkerCount))`，连续 3 次未满收缩，驱动回报积压够一整批才回升，10 ms 冷却；写批同源规则；
-- 空闲处理：无读/写时由驱动冲刷未满批，worker 见到空批按 IDLE 处理；空批退避只在**持续空闲**后生效——最近 250 ms 内出现过读事件时立刻重投一个空批（保证 Q1 的下一笔读不等退避窗口），超过窗口才按 10→100 ms 退避，避免无限空转；
+- 空闲处理：无读/写时由驱动冲刷未满批，worker 见到空批按 IDLE 处理并**立即重投**；退避只发生在等待未满批超时（冲刷）的窗口上（10→100 ms），空批完成本身不放大等待窗口；
 - 读批的**输出长度按本次活跃槽数收缩**（事件区基址仍按最大槽数固定），缓冲区本身按最大槽数分配：Q1 下每笔 4K 读不需要让驱动处理最大槽数的 result 区；
 - 写批的**输出长度同样按本次投递的活跃槽数收缩**，缓冲区按最大槽数分配；驱动按请求里的 `SlotCount` 校验输出长度，批形状与投递节奏不变；
 - 写批形状不变：每个写 worker 一副小槽批（多槽）+ 一副大槽批（1 槽），驱动按“装得下这一片的最小槽”选择；
@@ -253,5 +253,6 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 - 单元：句柄 pin/retire、状态机非法转移、命令分类、overlay 顺序、租约/缓冲配对。
 - VM：`normal-200`、`target-reuse-200`、`session-close-200`、并发建删、create/remove race、close/remove race、`system-eject-200`。
+- 边界：`QueueDepth=1`；`StopPending` 返回 `NotHandled`/`Failed` 时保留盘与句柄；宿主跳过 `AkDiskTakeStaging` 时的 fallback ack 计数；check/track 失败时补 `WriteFinalRejected`；页交付 16 项矩阵。
 - 手工：多盘弹出、关闭时弹出、卸载时弹出、看门狗、页交付 16 项矩阵。
 - 事件专项：慢接管、`StopPending` 失败保留盘、`TargetRemoved` 回调返回即拆除、弹出窗口读旧值（§10.1）。

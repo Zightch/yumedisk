@@ -405,6 +405,7 @@ static void AkDiskTeardown(
     }
 
     AkDiskStopWorkersAndDrain(disk);
+    AkDiskStagingLogProbe(disk);
     AkDiskFinishTeardown(disk, session, remove_status);
 }
 
@@ -856,6 +857,23 @@ AK_STATUS AkDiskCreate(
     AkAtomicSet(&disk->WriteBatchActive, (LONG)write_active);
     disk->ReadWorkerCount = disk->PageDelivery ? 0u : params->ReadWorkerCount;
     disk->WriteWorkerCount = disk->PageDelivery ? 0u : params->WriteWorkerCount;
+
+    if (!disk->PageDelivery) {
+        UINT32 ring_capacity;
+
+        /* Window = the last QueueDepth finalized events, allocated once. */
+        ring_capacity = params->QueueDepth;
+        if (ring_capacity == 0u) {
+            ring_capacity = 1u;
+        }
+        disk->FinalizedWrites = (AK_FINALIZED_WRITE*)AkAllocZero(
+            (size_t)ring_capacity * sizeof(disk->FinalizedWrites[0]));
+        if (disk->FinalizedWrites == NULL) {
+            AkObjectRelease(&disk->Header);
+            return AK_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        disk->FinalizedWriteCapacity = ring_capacity;
+    }
 
     disk->StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     disk->StartEvent = CreateEventW(NULL, TRUE, FALSE, NULL);

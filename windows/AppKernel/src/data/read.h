@@ -26,7 +26,6 @@ struct AK_READ_WORKER {
     UINT32 AckCount;
     UINT32 PartialFlushStreak;
     DWORD WaitMs;
-    LONG64 LastEventTick;
     BOOLEAN ShuttingDown;
     BOOLEAN CancelIssued;
 };

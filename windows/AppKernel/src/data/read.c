@@ -600,7 +600,6 @@ static DWORD WINAPI AkReadWorkerThreadProc(
             } else {
                 worker->AckCount = completed_ack_count;
                 if (completed_event_count != 0u) {
-                    worker->LastEventTick = AkTickMs();
                     worker->WaitMs = AK_SLOT_POLL_MS;
                     drained = TRUE;
                     if (completed_event_count < inflight_slot_count) {
@@ -621,20 +620,13 @@ static DWORD WINAPI AkReadWorkerThreadProc(
                                 completed_pending_count);
                         }
                     }
-                } else if ((worker->LastEventTick != 0) &&
-                           ((AkTickMs() - worker->LastEventTick) <=
-                            (LONG64)AK_READ_RECENT_EVENT_MS)) {
-                    /* 最近有读：保留一个空批在驱动里等下一笔，别让 Q1 的
-                       下一笔读等 10/20/40 ms 的退避窗口。 */
-                    worker->WaitMs = AK_SLOT_POLL_MS;
+                } else {
+                    /* An empty completion is not proof of a too-large batch.
+                       Repost immediately, exactly like the pre-rewrite worker:
+                       the posted batch lets the driver fill the next read as
+                       soon as it arrives; the wait window before the next
+                       flush still bounds the idle loop. */
                     drained = TRUE;
-                } else if (worker->WaitMs < AK_SLOT_IDLE_POLL_MAX_MS) {
-                    /* An IDLE/empty completion is not proof of a too-large
-                       batch; back off instead of spinning on the same post. */
-                    worker->WaitMs *= 2u;
-                    if (worker->WaitMs > AK_SLOT_IDLE_POLL_MAX_MS) {
-                        worker->WaitMs = AK_SLOT_IDLE_POLL_MAX_MS;
-                    }
                 }
             }
         }

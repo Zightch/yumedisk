@@ -129,6 +129,16 @@ static AK_STATUS AkWriteStageFragment(
         header->TotalSeq);
     if (status != AK_STATUS_SUCCESS) {
         range->IoStatus = (LONG)status;
+        if (status != AK_STATUS_CANCELLED) {
+            /* A real failure before the event could be recorded (allocation,
+               malformed range, ...) still needs one rejected final so the
+               host can drop whatever it staged for this EventId. */
+            AkDiskStagingFailEvent(
+                disk,
+                header->EventId,
+                header->TotalSeq,
+                status);
+        }
         return status;
     }
 
@@ -228,6 +238,13 @@ static AK_STATUS AkWriteStageFragment(
             status);
         if (track_status != AK_STATUS_SUCCESS) {
             status = track_status;
+            if (track_status != AK_STATUS_CANCELLED) {
+                AkDiskStagingFailEvent(
+                    disk,
+                    header->EventId,
+                    header->TotalSeq,
+                    track_status);
+            }
         }
     }
 
@@ -355,6 +372,48 @@ static AK_STATUS AkWriteHandleCompletion(
     }
     *out_filled_count = filled_count;
     *out_pending_count = pending_count;
+
+    if (AkProbeEnabled()) {
+        UINT32 bucket;
+        LONG active;
+
+        (void)InterlockedIncrement64(&disk->StagingProbeWriteCompletions);
+        (void)InterlockedAdd64(
+            &disk->StagingProbeWriteFilled,
+            (LONG64)filled_count);
+        (void)InterlockedAdd64(
+            &disk->StagingProbeWritePosted,
+            (LONG64)context->PostedSlots);
+
+        bucket = (filled_count <= 1u) ? 0u
+            : (filled_count < 4u) ? 1u
+            : (filled_count < 8u) ? 2u : 3u;
+        (void)InterlockedIncrement64(&disk->StagingProbeFilledHist[bucket]);
+        bucket = (context->PostedSlots <= 1u) ? 0u
+            : (context->PostedSlots < 4u) ? 1u
+            : (context->PostedSlots < 8u) ? 2u : 3u;
+        (void)InterlockedIncrement64(&disk->StagingProbePostedHist[bucket]);
+
+        active = AkAtomicRead(&disk->WriteBatchActive);
+        (void)InterlockedExchange64(
+            &disk->StagingProbeWriteActive,
+            (LONG64)active);
+        for (;;) {
+            LONG64 previous;
+
+            previous = (LONG64)AkAtomicRead64(
+                &disk->StagingProbeWriteActiveMax);
+            if (previous >= (LONG64)active) {
+                break;
+            }
+            if (InterlockedCompareExchange64(
+                    (volatile LONG64*)&disk->StagingProbeWriteActiveMax,
+                    (LONG64)active,
+                    previous) == previous) {
+                break;
+            }
+        }
+    }
 
     for (index = 0u; index < filled_count; ++index) {
         const YUMEDISK_WRITE_SLOT_HEADER* header;

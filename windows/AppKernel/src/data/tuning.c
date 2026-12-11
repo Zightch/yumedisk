@@ -121,6 +121,9 @@ void AkDiskShrinkWriteBatchSlots(
            (InterlockedCompareExchange(&disk->WriteBatchActive, desired, current) != current)) {
         current = AkAtomicRead(&disk->WriteBatchActive);
     }
+    if (AkProbeEnabled()) {
+        (void)InterlockedIncrement64(&disk->StagingProbeWriteShrink);
+    }
 }
 
 void AkDiskGrowWriteBatchSlots(
@@ -170,6 +173,9 @@ void AkDiskGrowWriteBatchSlots(
         AkAtomicSet64(
             &disk->WriteGrowTick,
             (LONG64)(now + AK_SLOT_GROW_COOLDOWN_MS));
+        if (AkProbeEnabled()) {
+            (void)InterlockedIncrement64(&disk->StagingProbeWriteGrow);
+        }
     }
 }
 

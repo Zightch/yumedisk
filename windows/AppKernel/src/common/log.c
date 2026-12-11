@@ -3,6 +3,35 @@
 #include <stdarg.h>
 #include <stdio.h>
 
+volatile LONG g_AkProbeEnabled = 0;
+static volatile LONG64 g_AkProbeTicksPerSecond = 0;
+
+LONG64 AkProbeNow(void)
+{
+    LARGE_INTEGER counter;
+
+    QueryPerformanceCounter(&counter);
+    return counter.QuadPart;
+}
+
+UINT32 AkProbeTicksPerUs(void)
+{
+    LONG64 frequency;
+
+    frequency = (LONG64)AkAtomicRead64(&g_AkProbeTicksPerSecond);
+    if (frequency == 0) {
+        LARGE_INTEGER value;
+
+        QueryPerformanceFrequency(&value);
+        frequency = value.QuadPart;
+        (void)AkAtomicSet64(&g_AkProbeTicksPerSecond, frequency);
+    }
+    if (frequency <= 1000000) {
+        return 1u;
+    }
+    return (UINT32)(frequency / 1000000);
+}
+
 void AkLogWrite(AK_LOG_FN log_fn, void* log_ctx, INT level, const char* format, ...)
 {
     char buffer[1024];

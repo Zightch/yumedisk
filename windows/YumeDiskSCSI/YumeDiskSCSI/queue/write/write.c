@@ -234,6 +234,11 @@ YdPickFillLocked(
         Info->Length = length;
 
         chosen->NextSlot++;
+        if (chosen->NextSlot >= chosen->SlotCount) {
+            /* AIMD 回升要知道“填满时”的积压；retire 时再读会被后续 ack
+               清空，批永远长不回去。与 alpha6.2 的 PendingAtFull 一致。 */
+            chosen->PendingAtFull = Target->Data.Writes;
+        }
         chosen->InFlight++;
         job->DrainFragments++;
         Target->Data.Drains++;
@@ -288,7 +293,9 @@ YdRetireWriteBatchLocked(
     RemoveEntryList(&Batch->Link);
     Batch->Retired = TRUE;
     Batch->ResultFilled = Batch->NextSlot;
-    Batch->ResultPending = Target->Data.Writes;
+    Batch->ResultPending = (Batch->PendingAtFull != 0u)
+        ? Batch->PendingAtFull
+        : Target->Data.Writes;
     Batch->ResultStatus = Status;
     InsertTailList(DoneBatches, &Batch->Link);
 }

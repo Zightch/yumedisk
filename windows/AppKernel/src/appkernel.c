@@ -117,6 +117,19 @@ AK_STATUS AK_CALL AkOpen(
         return status;
     }
 
+    {
+        WCHAR probe_value[8];
+        DWORD probe_length;
+        BOOLEAN probe_on;
+
+        probe_length = GetEnvironmentVariableW(
+            L"YUMEDISK_AK_PROBE",
+            probe_value,
+            8u);
+        probe_on = (probe_length > 0u) && (probe_value[0] != L'0');
+        (void)AkAtomicSet(&g_AkProbeEnabled, probe_on ? 1 : 0);
+    }
+
     session = NULL;
     status = AkSessionCreate(params, &session);
     if (status != AK_STATUS_SUCCESS) {

@@ -197,6 +197,7 @@ typedef struct _YD_WRITE_BATCH {
     ULONG SlotCapacity;
     ULONG PayloadCapacity;      /* SlotCapacity - 48，向下取整到扇区 */
     ULONG NextSlot;
+    ULONG PendingAtFull;        /* 批填满那一刻的写请求积压，用于 AIMD 回升 */
     ULONG InFlight;             /* 锁外正在写 payload 的片段数 */
     ULONG GroupId;
     UINT64 CompletionContext;

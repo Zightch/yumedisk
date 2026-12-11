@@ -28,12 +28,9 @@
 
 /* Slot-engine tuning. These are internal by model: read/write batch AIMD uses
    a 10 ms flush window and a 10 ms grow cooldown; an idle worker backs off to
-   at most 100 ms before posting again. */
+   at most 100 ms before the next flush. */
 #define AK_SLOT_POLL_MS 10u
 #define AK_SLOT_IDLE_POLL_MAX_MS 100u
-/* 最近这段时间内出现过读事件：空批完成后立刻重投，不等退避，保证 Q1
-   的下一笔读不用等一个睡眠窗口；超过这个窗口才按空闲退避。 */
-#define AK_READ_RECENT_EVENT_MS 250u
 #define AK_SLOT_FLUSH_INTERVAL_MS 10u
 #define AK_SLOT_GROW_COOLDOWN_MS 10u
 
@@ -108,3 +105,17 @@ static __inline LONG64 AkAtomicSet64(volatile LONG64* target, LONG64 value)
 {
     return InterlockedExchange64(target, value);
 }
+
+/* Optional counters: enabled once at AkOpen from YUMEDISK_AK_PROBE=1.
+   When disabled every update site is one predicted branch. */
+extern volatile LONG g_AkProbeEnabled;
+
+static __inline BOOLEAN AkProbeEnabled(void)
+{
+    /* Plain aligned read: the flag is written once at open. Avoid a locked
+       instruction on the hot path when probes are off. */
+    return g_AkProbeEnabled != 0;
+}
+
+LONG64 AkProbeNow(void);
+UINT32 AkProbeTicksPerUs(void);

@@ -326,8 +326,12 @@ YdReadBatchSubmit(
 
     YD_TRACE_ARG2("RB:fill", posted->NextSlot, target->Data.UnissuedReads);
 
-    if (!posted->Retired && (target->Data.UnissuedReads == 0)) {
-        /* 没有等待槽的读了：这批按 IDLE 立即完成，不等填满。 */
+    if (!posted->Retired && (posted->NextSlot > 0) &&
+        (target->Data.UnissuedReads == 0)) {
+        /* 队列见底且这批已经带着事件：立即交回，应用不必等自己的冲刷
+           窗口（10 ms 起）。空批（NextSlot == 0）留在投递表里继续等读：
+           完成它只会让应用立刻重投一副同样是空的批，形成 IOCTL 空转。
+           只收这一副，统一冲刷会把别的 worker 半满的批一起收掉。 */
         RemoveEntryList(&posted->Link);
         posted->Retired = TRUE;
         posted->ResultIdle = TRUE;

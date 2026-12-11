@@ -314,7 +314,9 @@ YdWriteBatchSubmit(
                 RemoveEntryList(&batch->Link);
                 batch->Retired = TRUE;
                 batch->ResultFilled = batch->NextSlot;
-                batch->ResultPending = target->Data.Writes;
+                batch->ResultPending = (batch->PendingAtFull != 0u)
+                    ? batch->PendingAtFull
+                    : target->Data.Writes;
                 InsertTailList(&doneBatches, &batch->Link);
             }
             entry = next;

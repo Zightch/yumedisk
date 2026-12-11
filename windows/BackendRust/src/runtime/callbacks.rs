@@ -269,6 +269,33 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
     let mut result = appkernel::AkEventResult::NotHandled as i32;
     match event_record.event_type {
         appkernel::AkDiskEventType::StopPending => {
+            /* Lab-only boundary hooks: exercise the host side of the event
+               contract without changing the normal path. */
+            if std::env::var_os("YUMEDISK_TEST_REJECT_STOP").is_some() {
+                result = appkernel::AkEventResult::NotHandled as i32;
+                append_log_inner(
+                    &inner,
+                    format!(
+                        "[backend] test hook: rejecting StopPending target={} attempt={}",
+                        event_record.target_id, event_record.flags
+                    ),
+                );
+                context.enqueue_disk_event(event_record);
+                return result;
+            }
+            if std::env::var_os("YUMEDISK_TEST_SKIP_TAKE").is_some() {
+                result = appkernel::AkEventResult::Handled as i32;
+                append_log_inner(
+                    &inner,
+                    format!(
+                        "[backend] test hook: skipping TakeStaging target={} attempt={}",
+                        event_record.target_id, event_record.flags
+                    ),
+                );
+                context.enqueue_disk_event(event_record);
+                return result;
+            }
+
             let taken = context.take_managed_disk_staging(
                 event_record.target_id,
                 STOP_ADOPT_TIMEOUT,
