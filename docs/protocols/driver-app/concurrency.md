@@ -88,10 +88,10 @@ reset/remove）摘除请求时，若还有锁外持有者，只清 `Queued` 并�
 
 - 读走 `READ_BATCH`，写走 `WRITE_BATCH`；每批对应一个 `TxId`，`CANCEL_SLOT` 按 `TxId` 取消整批。
 - 写 ack 只随下一批 `WRITE_BATCH` 携带；独立 `WRITE_ACK_BATCH` 命令已删除。单个 range 失败只影响该 range。
-- 盘级事件槽用 `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` 投递和提交。事件按 `EventKind` 分别 latch：`StopPending` 与 `TargetRemoved` 各自保存，`StopPending` 先交付，`TargetRemoved` 不会覆盖正在等 ack 的弹出请求。
-- 事件槽只在每盘一个槽位上传递固定大小的 `YUMEDISK_DISK_EVENT`，不携带 payload。
+- 事件通道是会话级的：`POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` 在每会话上最多一个挂起提交，记录 `YUMEDISK_DISK_EVENT` 自带 `TargetId`。`StopPending` 与 `TargetRemoved` 共用这条通道；每 target 只有 `TargetRemovedPending`（系统移除投递时置位、记录被应用取走时清零），不再有 per-target 事件槽 / latch。
+- 事件通道只传递固定大小的 `YUMEDISK_DISK_EVENT`，不携带 payload。
 
-`SessionLock` 不得成为 `READ_BATCH` / `WRITE_BATCH` / `CANCEL_SLOT` / 事件槽命令的高频准入锁。数据面准入应采用原子 state + pending ref：
+`SessionLock` 不得成为 `READ_BATCH` / `WRITE_BATCH` / `CANCEL_SLOT` / 事件通道命令的高频准入锁。数据面准入应采用原子 state + pending ref：
 
 ```text
 read active state
@@ -127,11 +127,11 @@ zero 事件上，避免与 slot completion 形成等待环。release 没有超�
 
 ### 关闭契约
 
-关闭路径的承诺、安全不变式 `I1`-`I9`、失败语义、踩坑约束和审计基线
+关闭路径的承诺、安全不变式 `I1`-`I10`、失败语义、踩坑约束和审计基线
 统一写在 [关闭承诺、安全不变式与审计基线](./close-invariants.md)。这里只保留关闭状态机
 摘要：
 
-- 关闭开始后拒绝新提交；target 先停用，再结算 pending SRB、事件槽和 posted 批。
+- 关闭开始后拒绝新提交；target 先停用，再结算 pending SRB 和 posted 批；会话级事件通道的挂起提交以 `CANCELLED` 完成，未交付记录被丢弃、`TargetRemovedPending` 清零。
 - **所有构建**都使用无限等待：没有超时兜底、没有请求保留、没有自触发 bugcheck；
   清理真的卡死时表现为硬挂（打不开、退不掉、重启卡住、只能断电）。
 - 当前没有 debug-only 断言（历史设计里的 `0xE2, 'YDCS'` sweep 残留检查未实现）；
@@ -152,7 +152,7 @@ zero 事件上，避免与 slot completion 形成等待环。release 没有超�
 至少维护以下同步对象：
 
 - adapter / session 状态锁：`AdapterLock`、`SessionLock`（`KSPIN_LOCK`）
-- 每个 target 自己的 `TargetLock`：`KSPIN_LOCK`，保护状态表、数据面四个表、事件槽和媒体队列
+- 每个 target 自己的 `TargetLock`：`KSPIN_LOCK`，保护状态表（含 `TargetRemovedPending`）、数据面四个表、媒体队列；事件通道的挂起提交是会话级对象，不在 per-target `TargetLock` 下
 - `NextEventId` 的 interlocked counter
 
 锁不嵌套：`AdapterLock`、`TargetLock`、`SessionLock` 各自独立，需要跨对象一致性时先取一次快照、放锁、再各自处理。媒体准入在 `TargetLock` 内复查 `Lifecycle`、`Configured`、`MediaBase`、`Media.WorkerReady`、`ResetPaused`，写还要复查 `ReadOnly` / `EjectPending`，并在同一临界区内用 `InterlockedIncrement64(&NextEventId)` 取 `DirectSeq`、插入该盘 `Media.Queue`，所以 flush 在同一把锁下取到的水位覆盖已经接受的直写。`ResetPaused` 由 `TargetLock` 保护，reset 开始时置位，屏障结束后清除。
@@ -298,8 +298,7 @@ complete detached write batch owners
 notify bus change
 ```
 
-事件槽与 latches 由事件面自己撤销：`YdEventClose` / `YdEventCancelSlot` 在锁外完成
-挂起的事件槽 owner，控制器只收 `YD_EVT_EVENT_TERMINATED`。
+事件通道由会话自己收口：关闭 / 适配器卸载时无条件以 `STATUS_CANCELLED` 完成挂起提交、丢弃未交付记录、清空 `TargetRemovedPending`，不依赖 `WdfRequestMarkCancelable`。控制器拆除聚合只收数据 / 媒体 `Terminated`，不再有事件位。
 
 `YdDataSweepTarget` 被宿主 `RemoveDisk`、系统 `TargetRemoved` / `ScsiUnitRemove`、
 abort/reset、`RemoveAllDisks` 和 adapter 卸载（`YdDataSweepAll`）共用：`InFlight != 0`
@@ -309,7 +308,8 @@ abort/reset、`RemoveAllDisks` 和 adapter 卸载（`YdDataSweepAll`）共用：
 或 WRITE SRB，它们由仍在跑的那个提交线程负责完成。
 
 adapter 卸载（`YdAdapterStop`）先停控制器、媒体 worker 和 flush worker，再
-`YdDataSweepAll` 并取消事件槽。宿主关闭只有在 `InFlightRequests` / `PendingSlots` /
+`YdDataSweepAll`；会话级事件通道的挂起提交以 `CANCELLED` 完成。宿主关闭只有在
+`InFlightRequests` / `PendingSlots` /
 `ActiveSlots` 都归零后才关闭 miniport 句柄；所有构建都一直等到归零。因此普通的
 adapter 释放不会与仍持有 device extension 的排水线程并发。被推迟的 completion
 在关闭路径里自然排空，不存在“预算超时后 abandon 并保留请求与缓冲”的路径。

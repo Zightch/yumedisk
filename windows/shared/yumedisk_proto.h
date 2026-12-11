@@ -29,7 +29,7 @@
 #define YUMEDISK_VERSION_MINOR(_versionBe) (((ULONG)(_versionBe) >> 16) & 0xffu)
 #define YUMEDISK_VERSION_PATCH(_versionBe) (((ULONG)(_versionBe) >> 8) & 0xffu)
 #define YUMEDISK_VERSION_BUILD(_versionBe) ((ULONG)(_versionBe) & 0xffu)
-#define YUMEDISK_COMPONENT_VERSION_BE YUMEDISK_VERSION_BE(0u, 1u, 2u, 1u)
+#define YUMEDISK_COMPONENT_VERSION_BE YUMEDISK_VERSION_BE(0u, 1u, 2u, 2u)
 
 static const GUID GUID_YUMEDISK_CONTROL = {
     0x72d587ef, 0xab50, 0x490a, { 0x9f, 0xf2, 0x90, 0x72, 0xcd, 0xe5, 0x1d, 0x42 }
@@ -117,6 +117,13 @@ typedef struct _YUMEDISK_REMOVE_DISK {
     ULONG Flags;
 } YUMEDISK_REMOVE_DISK, *PYUMEDISK_REMOVE_DISK;
 
+/*
+ * Session-wide event channel descriptor. One submission is outstanding per
+ * session; the driver delivers one YUMEDISK_DISK_EVENT (which carries its own
+ * TargetId) and completes the submission. `SlotId` and `KernelVa` name the
+ * buffer the record is written to; TargetId and Reserved0 are unused and must
+ * be zero for 0.1.2.2.
+ */
 typedef struct _YUMEDISK_EVENT_SLOT_DESCRIPTOR {
     UINT64 SessionId;
     UINT64 SlotId;
@@ -358,7 +365,10 @@ typedef struct _YUMEDISK_DISK_EVENT {
        wire size. */
     UINT32 Flags;
     LONG Status;
-    UINT32 Reserved0;
+    /* The target this record belongs to. The event channel is session wide
+       (one outstanding submission per session), so the target identity
+       travels with every record instead of with the slot. */
+    UINT32 TargetId;
 } YUMEDISK_DISK_EVENT, *PYUMEDISK_DISK_EVENT;
 
 /* YumeDiskCommandAdoptStagingAck payload (application -> driver).

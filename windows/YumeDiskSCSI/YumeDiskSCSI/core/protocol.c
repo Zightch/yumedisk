@@ -107,6 +107,11 @@ YdSessionBeginClose(
     Adapter->CurrentSessionId = 0;
     /* 不清 NextEventId：见 AttachControl 的说明，编号在 adapter 生命周期内单调。 */
     KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
+
+    /* 会话级事件通道：无条件以 STATUS_CANCELLED 完成挂起提交、丢弃未交付记录、
+       清 TargetRemovedPending，并置 Closed 阻止关闭后的记录漏进下一次会话。
+       两把锁不嵌套：会话状态已经写完才进通道。 */
+    YdEventCloseChannel(Adapter, STATUS_CANCELLED);
 }
 
 /* 关闭闸门：控制端点关闭后只有 Attach/Detach/QueryScsiInfo/RemoveAllDisks 进入。 */

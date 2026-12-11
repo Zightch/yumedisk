@@ -45,7 +45,7 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 | `7` | `NotifyDataChanged` | App → KMDF → SCSI | 通知总线数据变化 |
 | `23` | 保留空洞 | — | 原独立写 ACK 命令，已删除，不得重用 |
 | `25` | `CancelSlot` | App → KMDF → SCSI | 按 `TxId` 取消整批读写槽 |
-| `27` | `PostEventSlot` | App → KMDF | 投递盘级事件槽请求 |
+| `27` | `PostEventSlot` | App → KMDF | 投递会话级事件通道请求（每会话最多一个挂起） |
 | `28` | `SubmitEventSlot` | KMDF → SCSI（内部） | 由 `PostEventSlot`（27）翻成的内部命令；App 不直接发送 |
 | `30` | `AttachControl` | KMDF → SCSI | 注册控制端点 |
 | `31` | `DetachControl` | KMDF → SCSI | 取回控制端点 |
@@ -74,7 +74,7 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 - `READ_BATCH`：一条命令同时携带上一批的 ack 和本批的读槽
 - `WRITE_BATCH`：一条命令同时携带上一批的 ack 和本批的写槽；写 ack 只从这里进入
 - `CANCEL_SLOT`：按 `TxId` retire 整批读写槽的 owner，不完成已经发给系统的 SRB；系统 SRB 由后续 ack 或 remove/close sweep 结算
-- `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT`：每盘的盘级事件槽
+- `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT`：会话级事件通道，每会话最多一个挂起提交
 - `AdoptStagingAck`：应用把系统弹出要接管的 staging 记录移入自己的缓冲后，回给驱动的结果
 
 独立的 `WRITE_ACK_BATCH` 命令已删除；命令号 23 保留为空洞，写 ack 只随 `WRITE_BATCH` 携带。
@@ -90,16 +90,19 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 - `ReadSplitBytes`：读分片上限。`0` 表示不按该值拆分，一笔 READ 作为单个 fragment；非 `0` 时必须不小于 `SectorSize` 且按扇区对齐。`YumeDiskSCSI` 按它把一笔 READ 拆成多个 fragment，`AppKernel` 用同一个值作为每个读批载荷槽的 stride。
 - `MediaSection`：可写文件盘的 section 句柄。应用填入自己打开的 section handle；`YumeDiskKMDF` 校验对象类型并引用后，把字段替换为 `SECTION_OBJECT` 指针再转发；`YumeDiskSCSI` 把 section 映射进系统空间并从该视图直接服务读写 SRB。`0` 表示该盘继续走批量 slot/ack 路径。
 
-## 盘级事件槽
+`CREATE_DISK` 在该 target 的 `TargetRemovedPending` 为 1 时返回 `STATUS_DELETE_PENDING`，
+不复用尚未被应用消费的 target；该位只影响这一块盘。
 
-每块盘通过一个事件槽接收驱动主动上报的事件。`POST_EVENT_SLOT` 投递槽描述符，`SUBMIT_EVENT_SLOT` 提交同一个槽：
+## 事件通道
+
+每会话通过一条会话级事件通道接收驱动主动上报的事件，不再按盘分配事件槽。`POST_EVENT_SLOT` 投递槽描述符，`SUBMIT_EVENT_SLOT` 提交同一个槽；同一会话最多一个挂起提交，驱动交付一条记录并完成该提交后，应用再投下一条：
 
 ```c
 typedef struct _YUMEDISK_EVENT_SLOT_DESCRIPTOR {
     UINT64 SessionId;
     UINT64 SlotId;
-    UINT32 TargetId;
-    UINT32 Reserved0;
+    UINT32 TargetId;    /* 0.1.2.2 不使用，必须为 0 */
+    UINT32 Reserved0;   /* 0.1.2.2 不使用，必须为 0 */
     UINT64 KernelVa;
     UINT32 Capacity;
     UINT32 Flags;
@@ -109,7 +112,7 @@ typedef struct _YUMEDISK_DISK_EVENT {
     UINT32 EventKind;
     UINT32 Flags;
     LONG Status;
-    UINT32 Reserved0;
+    UINT32 TargetId;    /* 该记录所属的 target */
 } YUMEDISK_DISK_EVENT;
 ```
 
@@ -118,7 +121,11 @@ typedef struct _YUMEDISK_DISK_EVENT {
 - `YumeDiskDiskEventTargetRemoved`：系统移除该 target 的磁盘设备
 - `YumeDiskDiskEventStopPending`：系统弹出已把在途写排空，应用需要接管 staging 并回 `AdoptStagingAck`；事件的 `Flags` 携带当前弹出 attempt
 
-`StopPending` 与 `TargetRemoved` 分别 latch，`StopPending` 先于 `TargetRemoved` 交付，两者不会互相覆盖。
+`StopPending` 与 `TargetRemoved` 共用这条通道，由记录里的 `TargetId` 标识目标；不再有每 target 的独立槽或 latch。
+
+提交的完成码只表示“记录已交付”：正常交付一律以 `STATUS_SUCCESS` 完成，事件语义放在记录自己的 `Status` 字段（例如 `TargetRemoved` 的 `STATUS_DEVICE_DOES_NOT_EXIST`）。应用不能把记录状态当成 IOCTL 完成码；只有会话关闭时才以 `STATUS_CANCELLED` 完成挂起提交。
+
+每 target 维护一个 `TargetRemovedPending`：系统移除投递时置位；应用处理完该记录、再次投递事件槽时清零——下一次 `POST_EVENT_SLOT` 就是消费确认，记录写进应用缓冲不算。该位为 1 时，对该 target 的 `CREATE_DISK` 返回 `STATUS_DELETE_PENDING`，只影响该 target；其余 target 不受影响。
 
 固定约束：
 

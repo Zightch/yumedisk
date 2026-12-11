@@ -8,7 +8,6 @@ add_library(
     src/appkernel.c
     src/common/memory.c
     src/common/status.c
-    src/disk/event/event.c
     src/disk/handle/handle.c
     src/disk/lifecycle/lifecycle.c
     src/disk/read/batch/batch.c

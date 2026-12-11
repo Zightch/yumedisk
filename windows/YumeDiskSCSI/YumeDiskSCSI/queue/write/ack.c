@@ -184,6 +184,12 @@ YdSettleWriteAck(
 
     KeAcquireSpinLock(&Target->Lock, &oldIrql);
 
+    if (!NT_SUCCESS(status) && NT_SUCCESS(copyJob->FinalStatus)) {
+        /* 锁外拷贝失败：seq 位图已经记入，但数据没有进介质。整笔写必须改判
+           失败，否则完成条件会按“全部 seq 已 ack”把 SRB 成功完成。 */
+        copyJob->FinalStatus = status;
+    }
+
     if (copyJob->DirectCopiesPending > 0) {
         copyJob->DirectCopiesPending--;
     }

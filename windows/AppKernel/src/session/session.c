@@ -2,6 +2,7 @@
 
 #include "disk/disk.h"
 #include "disk/handle/handle.h"
+#include "disk/state/state.h"
 #include "protocol/protocol.h"
 #include "session/session_handle.h"
 
@@ -218,12 +219,421 @@ static DWORD WINAPI AkSessionHeartbeatThreadProc(
     return 0u;
 }
 
+/* 会话级事件通道。驱动每会话只接受一个挂起的事件提交，记录自带 TargetId；
+   线程拿到一条记录后按 TargetId 找到对应盘并调用它的 on_event，然后重投。
+   缓冲（4 KiB）和 OVERLAPPED 都挂在会话上下文中，不按盘分配。 */
+#define AK_SESSION_EVENT_BUFFER_BYTES 4096u
+
+typedef union AK_SESSION_EVENT_RECORD {
+    YUMEDISK_DISK_EVENT Event;
+    UINT8 Buffer[AK_SESSION_EVENT_BUFFER_BYTES];
+} AK_SESSION_EVENT_RECORD;
+
+typedef struct AK_SESSION_EVENT_CONTEXT {
+    AK_PROTOCOL_ASYNC_IO AsyncIo;
+    AK_PROTOCOL_MESSAGE_BUFFER RequestBuffer;
+    AK_SESSION_EVENT_RECORD Record;
+    HANDLE ControlFile;
+    UINT64 SessionId;
+    UINT64 SlotId;
+    DWORD RetryTick;
+    BOOLEAN Active;
+} AK_SESSION_EVENT_CONTEXT;
+
+static AK_STATUS AkSessionValidateDiskEvent(
+    const YUMEDISK_DISK_EVENT* event_record)
+{
+    if (event_record == NULL) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    if ((event_record->EventKind != (UINT32)YumeDiskDiskEventReserved0) &&
+        (event_record->EventKind != (UINT32)YumeDiskDiskEventTargetRemoved) &&
+        (event_record->EventKind != (UINT32)YumeDiskDiskEventStopPending)) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+
+    return AK_STATUS_SUCCESS;
+}
+
+/* 调用方必须持有 session->Lock（共享或独占）。返回已 pin 的 entry，找不到
+   返回 NULL。entry 的释放只发生在 AkDiskRetireEntry 完成
+   AkSessionUnregisterDiskEntry 之后，而 unregister 需要 session->Lock 独占，
+   所以持锁扫描期间 entry/Object 都不会被释放；pin 之后由调用方 AkDiskUnpin。
+   并发 retire 可能在检查之后、递增之前置位，调用方 pin 后要复查 Retired。 */
+static AK_DISK_ENTRY* AkSessionPinDiskByTargetLocked(
+    AK_SESSION* session,
+    UINT32 target_id)
+{
+    AK_DISK_ENTRY* entry;
+
+    entry = session->DiskListHead;
+    while (entry != NULL) {
+        if ((entry->Object != NULL) &&
+            (entry->Object->Params.TargetId == target_id) &&
+            (InterlockedCompareExchange(&entry->Retired, 0, 0) == 0)) {
+            (void)InterlockedIncrement(&entry->Refs);
+            return entry;
+        }
+
+        entry = entry->SessionNext;
+    }
+
+    return NULL;
+}
+
+/* 按记录里的 TargetId 找到盘并转发。事件线程不属于任何盘的 worker，因此
+   用盘 entry pin 保活对象、用宿主回调闸门保证 teardown 返回后不再有回调
+   进入这个盘的 disk_ctx。 */
+static void AkSessionDispatchDiskEvent(
+    AK_SESSION* session,
+    const YUMEDISK_DISK_EVENT* event_record)
+{
+    AK_DISK_ENTRY* entry;
+    AK_DISK* disk;
+    AK_DISK_EVENT event;
+
+    AcquireSRWLockShared(&session->Lock);
+    entry = AkSessionPinDiskByTargetLocked(session, event_record->TargetId);
+    ReleaseSRWLockShared(&session->Lock);
+    if (entry == NULL) {
+        /* 盘已经不再注册（例如 TargetRemoved 在本地删盘之后才被消费）。 */
+        return;
+    }
+
+    if (AkDiskEntryIsRetired(entry)) {
+        AkDiskUnpin(entry);
+        return;
+    }
+
+    disk = entry->Object;
+    if ((disk->DiskOps.on_event == NULL) || !AkDiskEnterHostCallback(disk)) {
+        AkDiskUnpin(entry);
+        return;
+    }
+
+    /* 先登记闸门再读 StopEvent：teardown 只会在这之后关闸并等回调排空，
+       StopEvent 句柄在回调返回前不会被关闭。 */
+    if (!AkDiskIsStopRequested(disk)) {
+        (void)memset(&event, 0, sizeof(event));
+        event.Type = (AK_DISK_EVENT_TYPE)event_record->EventKind;
+        event.TargetId = event_record->TargetId;
+        event.DiskRuntimeId = disk->State.DiskRuntimeId;
+        event.Flags = event_record->Flags;
+        event.Status = event_record->Status;
+        disk->DiskOps.on_event(disk->DiskCtx, &event);
+    }
+
+    AkDiskLeaveHostCallback(disk);
+    AkDiskUnpin(entry);
+}
+
+static AK_STATUS AkSessionPostEventSlot(
+    AK_SESSION* session,
+    AK_SESSION_EVENT_CONTEXT* context)
+{
+    AK_STATUS status;
+    UINT64 slot_id;
+
+    slot_id = AkSessionAllocateTxId(session);
+    if (slot_id == 0ull) {
+        return AK_STATUS_UNSUCCESSFUL;
+    }
+
+    context->SlotId = slot_id;
+    (void)memset(&context->Record, 0, sizeof(context->Record.Event));
+
+    /* 会话级通道：消息头 TargetId = 0，记录自己的 TargetId 由驱动填写。 */
+    status = AkProtocolPreparePostEventSlot(
+        &context->RequestBuffer,
+        context->SessionId,
+        0u,
+        slot_id);
+    if (status != AK_STATUS_SUCCESS) {
+        context->SlotId = 0ull;
+        return status;
+    }
+
+    status = AkProtocolAsyncIoBegin(
+        context->ControlFile,
+        context->RequestBuffer.Message,
+        context->RequestBuffer.Size,
+        &context->Record,
+        (DWORD)sizeof(context->Record),
+        &context->AsyncIo);
+    if (status != AK_STATUS_SUCCESS) {
+        context->SlotId = 0ull;
+        if (AkDiskIsRecoverableEventSlotStatus(status)) {
+            context->RetryTick = AkDiskGetRetryTick();
+            return AK_STATUS_SUCCESS;
+        }
+
+        return status;
+    }
+
+    context->Active = TRUE;
+    context->RetryTick = 0u;
+    return AK_STATUS_SUCCESS;
+}
+
+static AK_STATUS AkSessionHandleEventSlotCompletion(
+    AK_SESSION* session,
+    AK_SESSION_EVENT_CONTEXT* context,
+    BOOLEAN shutting_down)
+{
+    AK_STATUS status;
+    DWORD bytes_transferred;
+
+    context->Active = FALSE;
+    context->SlotId = 0ull;
+
+    status = AkProtocolAsyncIoFinish(
+        context->ControlFile,
+        &context->AsyncIo,
+        &bytes_transferred);
+    (void)bytes_transferred;
+
+    if (status != AK_STATUS_SUCCESS) {
+        if (shutting_down) {
+            (void)memset(&context->Record, 0, sizeof(context->Record.Event));
+            context->RetryTick = 0u;
+            return AK_STATUS_SUCCESS;
+        }
+
+        if (AkDiskIsRecoverableEventSlotStatus(status)) {
+            context->RetryTick = AkDiskGetRetryTick();
+            return AK_STATUS_SUCCESS;
+        }
+
+        return status;
+    }
+
+    if (shutting_down) {
+        (void)memset(&context->Record, 0, sizeof(context->Record.Event));
+        context->RetryTick = 0u;
+        return AK_STATUS_SUCCESS;
+    }
+
+    status = AkSessionValidateDiskEvent(&context->Record.Event);
+    if (status != AK_STATUS_SUCCESS) {
+        AkSessionRecordProtocolFailure(session, status);
+        (void)memset(&context->Record, 0, sizeof(context->Record.Event));
+        context->RetryTick = 0u;
+        return AK_STATUS_SUCCESS;
+    }
+
+    AkSessionDispatchDiskEvent(session, &context->Record.Event);
+
+    (void)memset(&context->Record, 0, sizeof(context->Record.Event));
+    context->RetryTick = 0u;
+    return AK_STATUS_SUCCESS;
+}
+
+static DWORD WINAPI AkSessionEventThreadProc(
+    LPVOID context)
+{
+    AK_SESSION* session;
+    AK_SESSION_EVENT_CONTEXT* event_context;
+    AK_STATUS status;
+    BOOLEAN shutting_down;
+    BOOLEAN cancel_issued;
+    DWORD wait_status;
+
+    session = (AK_SESSION*)context;
+    if ((session == NULL) || (session->EventContext == NULL)) {
+        return 0u;
+    }
+
+    event_context = session->EventContext;
+    shutting_down = FALSE;
+    cancel_issued = FALSE;
+
+    for (;;) {
+        if (!shutting_down &&
+            (WaitForSingleObject(session->StopEvent, 0u) == WAIT_OBJECT_0)) {
+            shutting_down = TRUE;
+        }
+
+        if (!shutting_down &&
+            !event_context->Active &&
+            AkDiskIsRetryReady(event_context->RetryTick)) {
+            status = AkSessionPostEventSlot(session, event_context);
+            if (status != AK_STATUS_SUCCESS) {
+                AkSessionRecordCommandFailure(session, status);
+                AkSessionLog(
+                    session,
+                    3,
+                    "AkEvents: post event slot failed status=0x%08lX",
+                    (unsigned long)status);
+                AkSessionSetBroken(session, status);
+                shutting_down = TRUE;
+            }
+        }
+
+        if (shutting_down && event_context->Active && !cancel_issued) {
+            /* 停止位已置，线程不再重投。挂起提交正常由带关闭标志的
+               REMOVE_ALL 完成（SCSI 的 YdSessionBeginClose → CANCELLED）；
+               会话已经不可用、没有发 REMOVE_ALL 时，由 KMDF 看门狗关闭
+               会话（ControlSessionClose → 同一条 YdSessionBeginClose 路径）
+               完成，约 10 秒内收敛。这里仍试一次 CancelIoEx 只是延续旧
+               worker 的动作，不假设它会完成 WDF 请求：请求没 MarkCancelable
+               时 CancelIoEx 不保证完成它。 */
+            (void)AkProtocolAsyncIoCancel(
+                event_context->ControlFile,
+                &event_context->AsyncIo);
+            cancel_issued = TRUE;
+        }
+
+        if (event_context->Active &&
+            (WaitForSingleObject(
+                 event_context->AsyncIo.Overlapped.hEvent,
+                 0u) == WAIT_OBJECT_0)) {
+            status = AkSessionHandleEventSlotCompletion(
+                session,
+                event_context,
+                shutting_down);
+            if (status != AK_STATUS_SUCCESS) {
+                AkSessionRecordCommandFailure(session, status);
+                AkSessionLog(
+                    session,
+                    3,
+                    "AkEvents: event slot completion failed status=0x%08lX",
+                    (unsigned long)status);
+                AkSessionSetBroken(session, status);
+                shutting_down = TRUE;
+            }
+        }
+
+        if (shutting_down && !event_context->Active) {
+            break;
+        }
+
+        if (!event_context->Active) {
+            (void)WaitForSingleObject(
+                session->StopEvent,
+                AK_DISK_SLOT_ENGINE_POLL_MS);
+            continue;
+        }
+
+        wait_status = WaitForSingleObject(
+            event_context->AsyncIo.Overlapped.hEvent,
+            AK_DISK_SLOT_ENGINE_POLL_MS);
+        if (wait_status == WAIT_FAILED) {
+            status = AkFromWin32Error(GetLastError());
+            if (!shutting_down) {
+                AkSessionRecordCommandFailure(session, status);
+                AkSessionLog(
+                    session,
+                    3,
+                    "AkEvents: wait failed status=0x%08lX",
+                    (unsigned long)status);
+                AkSessionSetBroken(session, status);
+                shutting_down = TRUE;
+            }
+        }
+    }
+
+    AkSessionLog(
+        session,
+        1,
+        "AkEvents: thread stopped session=%llu",
+        (unsigned long long)event_context->SessionId);
+    return 0u;
+}
+
+static void AkSessionDestroyEventContext(
+    AK_SESSION* session)
+{
+    if (session->EventContext == NULL) {
+        return;
+    }
+
+    AkProtocolAsyncIoDestroy(&session->EventContext->AsyncIo);
+    AkProtocolMessageRelease(&session->EventContext->RequestBuffer);
+    AkFree(session->EventContext);
+    session->EventContext = NULL;
+}
+
+static void AkSessionStopEventThread(
+    AK_SESSION* session)
+{
+    if (session->StopEvent != NULL) {
+        SetEvent(session->StopEvent);
+    }
+
+    if (session->EventThread != NULL) {
+        (void)WaitForSingleObject(session->EventThread, INFINITE);
+        CloseHandle(session->EventThread);
+        session->EventThread = NULL;
+    }
+
+    AkSessionDestroyEventContext(session);
+}
+
+static AK_STATUS AkSessionStartEventThread(
+    AK_SESSION* session)
+{
+    AK_SESSION_EVENT_CONTEXT* event_context;
+    AK_STATUS status;
+
+    event_context = (AK_SESSION_EVENT_CONTEXT*)AkAllocZero(sizeof(*event_context));
+    if (event_context == NULL) {
+        return AK_STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    status = AkSessionAcquireTransport(
+        session,
+        &event_context->ControlFile,
+        &event_context->SessionId);
+    if (status != AK_STATUS_SUCCESS) {
+        AkFree(event_context);
+        return status;
+    }
+
+    status = AkProtocolMessageAllocate(
+        YumeDiskCommandPostEventSlot,
+        (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE,
+        (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE,
+        &event_context->RequestBuffer);
+    if (status != AK_STATUS_SUCCESS) {
+        AkFree(event_context);
+        return status;
+    }
+
+    status = AkProtocolAsyncIoInitialize(&event_context->AsyncIo);
+    if (status != AK_STATUS_SUCCESS) {
+        AkProtocolMessageRelease(&event_context->RequestBuffer);
+        AkFree(event_context);
+        return status;
+    }
+
+    session->EventContext = event_context;
+    session->EventThread = CreateThread(
+        NULL,
+        0u,
+        AkSessionEventThreadProc,
+        session,
+        0u,
+        NULL);
+    if (session->EventThread == NULL) {
+        status = AkFromWin32Error(GetLastError());
+        AkSessionDestroyEventContext(session);
+        return status;
+    }
+
+    return AK_STATUS_SUCCESS;
+}
+
 /* 调用方必须持有 LifecycleLock 独占门。这里只释放 session 自有资源；盘
    entry 已经由 sweep 逐个 teardown+retire，session 对象本身要等 pin 归还后
    由调用方 AkFree。 */
 static void AkSessionDestroyLocked(
     AK_SESSION* session)
 {
+    /* 正常路径已经在 AkClose 里 join 过；这里再做一次幂等清理，覆盖 AkOpen
+       失败路径与将来新增的销毁入口。 */
+    AkSessionStopEventThread(session);
+
     if (session->HeartbeatThread != NULL) {
         CloseHandle(session->HeartbeatThread);
         session->HeartbeatThread = NULL;
@@ -291,6 +701,7 @@ static void AkSessionDestroy(
 
     AcquireSRWLockExclusive(&session->LifecycleLock);
     AkSessionStopHeartbeat(session);
+    AkSessionStopEventThread(session);
     AkSessionSweepDisksLocked(session, AK_STATUS_SUCCESS);
     AkSessionDestroyLocked(session);
     ReleaseSRWLockExclusive(&session->LifecycleLock);
@@ -372,6 +783,8 @@ AK_STATUS AkSessionOpen(
     session->ControlFile = NULL;
     session->StopEvent = NULL;
     session->HeartbeatThread = NULL;
+    session->EventThread = NULL;
+    session->EventContext = NULL;
     session->DiskListHead = NULL;
     session->NextDiskRuntimeId = 1ull;
     session->NextTxId = 1ull;
@@ -506,10 +919,30 @@ AK_STATUS AkSessionOpen(
         (unsigned long)session->ScsiInfo.VersionBe,
         (unsigned long)session->OpenParams.HeartbeatIntervalMs);
 
+    /* 会话已经可用：启动会话级事件线程。旧 AppKernel 没有这条通道，驱动会
+       以版本不符拒绝；版本比对本身保持不变。 */
+    status = AkSessionStartEventThread(session);
+    if (status != AK_STATUS_SUCCESS) {
+        AkSessionRecordCommandFailure(session, status);
+        AkSessionLog(
+            session,
+            3,
+            "AkOpen: start event thread failed status=0x%08lX",
+            (unsigned long)status);
+        (void)AkProtocolRemoveAllDisks(session->ControlFile, session_id, YUMEDISK_SESSION_CLOSE_FLAG);
+        AkSessionDestroy(session);
+        return status;
+    }
+
     /* 资源全部就绪后才把会话发布到句柄表；失败时对象尚未被任何宿主看到，
        直接销毁即可。 */
     status = AkSessionHandleCreate(session, &session_entry);
     if (status != AK_STATUS_SUCCESS) {
+        /* 事件线程可能正挂在一条提交上：先发停止信号，再用带关闭标志的
+           REMOVE_ALL 让驱动以 CANCELLED 完成它，最后在 AkSessionDestroy 里
+           join。 */
+        SetEvent(session->StopEvent);
+        (void)AkProtocolRemoveAllDisks(session->ControlFile, session_id, YUMEDISK_SESSION_CLOSE_FLAG);
         AkSessionDestroy(session);
         return status;
     }
@@ -614,6 +1047,13 @@ void AkSessionClose(AK_SESSION* session_handle)
 
     AkSessionStopHeartbeat(session);
 
+    /* 在发送带 close flag 的 REMOVE_ALL 之前显式置停止位：事件线程看到后
+       不再重投。StopHeartbeat 也会 SetEvent，这里把 close 路径的先后顺序
+       写清楚；join 仍然留在 REMOVE_ALL 之后。 */
+    if (session->StopEvent != NULL) {
+        SetEvent(session->StopEvent);
+    }
+
     AkSessionSnapshotTransport(session, &snapshot);
     AkSessionLog(
         session,
@@ -641,6 +1081,11 @@ void AkSessionClose(AK_SESSION* session_handle)
             AkSessionLog(session, 1, "AkClose: close session command sent");
         }
     }
+
+    /* 必须排在带关闭标志的 REMOVE_ALL 之后：SCSI 在会话关闭时会以 CANCELLED
+       完成挂起的事件提交，线程才能看到完成并退出。会话不可用、没发
+       REMOVE_ALL 时，同一条完成由 KMDF 看门狗关闭会话推进。 */
+    AkSessionStopEventThread(session);
 
     AcquireSRWLockExclusive(&session->Lock);
     session->State.TransportReady = FALSE;

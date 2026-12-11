@@ -59,6 +59,11 @@ struct AK_SESSION {
     HANDLE ControlFile;
     HANDLE StopEvent;
     HANDLE HeartbeatThread;
+    /* 会话级事件通道：整个会话只有一个挂起的事件提交，记录自带 TargetId。
+       事件线程与心跳线程同型，由 AkOpen/AkClose 启动和停止。上下文（消息
+       缓冲、OVERLAPPED、4 KiB 记录缓冲）是会话私有的，不按盘分配。 */
+    HANDLE EventThread;
+    struct AK_SESSION_EVENT_CONTEXT* EventContext;
     YUMEDISK_KMDF_INFO KmdfInfo;
     YUMEDISK_SCSI_INFO ScsiInfo;
     /* 盘 entry 链表。数据锁是 Lock：注册、注销、target 查重、DiskCount 都在
@@ -88,8 +93,6 @@ struct AK_DISK {
     HANDLE* WriteWorkerThreads;
     AK_DISK_WORKER_CONTEXT* ReadWorkerContexts;
     AK_DISK_WORKER_CONTEXT* WriteWorkerContexts;
-    HANDLE EventWorkerThread;
-    AK_DISK_WORKER_CONTEXT EventWorkerContext;
     SRWLOCK WriteTrackLock;
     AK_WRITE_EVENT_RECORD* ActiveWriteEvents;
     AK_WRITE_EVENT_RECORD* FinalizedWriteEventsHead;
@@ -125,8 +128,9 @@ struct AK_DISK {
        acquire_write_slot_buffer）前先登记，返回后注销。归还类回调
        （release_write_slot_buffer / release_write_targets）走必须执行入口，
        闸门关闭后仍然执行，只登记计数。停 worker 超出预算时先关闸，等已经
-       进入的回调返回，之后才把盘交回宿主。宿主因此可以在 AkRemoveDisk 返回
-       之后释放 disk_ctx，而迟到的 I/O 完成不会再解引用它。 */
+       进入的回调返回，之后才把盘交回宿主。会话事件线程不属于盘 worker，
+       teardown 每次都会关闸并等它已经进入的 on_event 返回。宿主因此可以在
+       AkRemoveDisk 返回之后释放 disk_ctx，而迟到的 I/O 完成不会再解引用它。 */
     volatile LONG HostCallbacksActive;
     volatile LONG HostCallbacksBlocked;
     /* 只读等待探针。写入只发生在进入等待、阶段切换和 worker 退出时，

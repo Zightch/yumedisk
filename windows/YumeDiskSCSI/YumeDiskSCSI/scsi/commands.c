@@ -9,6 +9,7 @@
 
 #define YD_SCSI_STATUS_GOOD            0x00
 #define YD_SCSI_STATUS_CHECK_CONDITION 0x02
+#define YD_SCSI_STATUS_BUSY            0x08
 
 static
 ULONG
@@ -524,6 +525,83 @@ YdWriteCdb(
 /* 分发                                                                */
 /* ------------------------------------------------------------------ */
 
+/* 生命周期队列非空：让系统稍后重试这笔弹出。 */
+static
+BOOLEAN
+YdSrbBusy(
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
+{
+    SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
+    SrbSetScsiStatus(Srb, YD_SCSI_STATUS_BUSY);
+    return TRUE;
+}
+
+/* START STOP UNIT(LoEj=1)：系统安全弹出。受理是 CDB 层的职责，执行是控制器
+   队列里的两段作业；这里只决定入队、成功（盘已经被系统移除）还是 BUSY。 */
+static
+BOOLEAN
+YdHandleEject(
+    _Inout_ YD_TARGET *Target,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ BOOLEAN NoFlush)
+{
+    YD_ADAPTER *adapter = Target->Adapter;
+    ULONG targetId = Target->Index;
+    YD_LIFECYCLE lifecycle;
+    YD_JOB *job;
+    NTSTATUS status;
+
+    /* 队列非空（有当前作业或排队的作业）：系统稍后重试。 */
+    if (YdControllerQueueBusy(adapter)) {
+        return YdSrbBusy(Srb);
+    }
+
+    lifecycle = YdStateGetLifecycle(Target);
+
+    if (lifecycle == YdLifecycleEmpty) {
+        if (YdEventTargetRemovedPending(adapter, targetId)) {
+            /* 盘已经被系统移除、应用还没取走 TargetRemoved：弹出视为已完成，
+               不产生 StopPending。 */
+            YdSrbOk(Srb);
+            return TRUE;
+        }
+
+        YdSrbComplete(adapter, Srb, STATUS_DEVICE_NOT_CONNECTED);
+        return FALSE;
+    }
+
+    if (lifecycle != YdLifecycleReady) {
+        /* Removing：拆除作业必然占着队列，防御性按 BUSY 处理。 */
+        return YdSrbBusy(Srb);
+    }
+
+    job = YdJobAllocate(adapter);
+    if (job == NULL) {
+        YdSrbComplete(adapter, Srb, STATUS_INSUFFICIENT_RESOURCES);
+        return FALSE;
+    }
+
+    RtlZeroMemory(job, sizeof(*job));
+    job->Kind = YdJobEject;
+    job->TargetId = targetId;
+    job->NoFlush = NoFlush;
+    job->Result = STATUS_SUCCESS;
+    job->Srb = Srb;
+
+    status = YdControllerSubmitIfIdle(adapter, job);
+    if (status != STATUS_SUCCESS) {
+        YdJobFree(adapter, job);
+        if (status == STATUS_DEVICE_BUSY) {
+            return YdSrbBusy(Srb);
+        }
+        YdSrbComplete(adapter, Srb, status);
+        return FALSE;
+    }
+
+    /* 所有权交给控制器：完成由弹出作业收口。 */
+    return FALSE;
+}
+
 static
 BOOLEAN
 YdHandleStartStopUnit(
@@ -539,8 +617,18 @@ YdHandleStartStopUnit(
     YD_ADAPTER *adapter = Target->Adapter;
     YD_FLUSH_JOB *job;
 
+    if (loej) {
+        return YdHandleEject(Target, Srb, noFlush);
+    }
+
+    /* 停转（LoEj=0）仍要求盘存在。 */
+    if (!YdStateIsPresent(Target)) {
+        YdSrbComplete(adapter, Srb, STATUS_DEVICE_NOT_CONNECTED);
+        return FALSE;
+    }
+
     /* 启动或 IMMED/NO_FLUSH：没有要等的排空，直接成功。 */
-    if (!loej && (start || noFlush)) {
+    if (start || noFlush) {
         YdSrbOk(Srb);
         return TRUE;
     }
@@ -554,11 +642,10 @@ YdHandleStartStopUnit(
     RtlZeroMemory(job, sizeof(*job));
 
     /* START STOP UNIT(Start=0, LoEj=0) 是停转：SBC 要求先排空 cache，
-       复用 flush 作业；LoEj=1 才是弹出。 */
-    job->Kind = loej ? YdFlushKindEject : YdFlushKindFlush;
+       复用 flush 作业。 */
+    job->Kind = YdFlushKindFlush;
     job->TargetId = Target->Index;
     job->Srb = Srb;
-    job->NoFlush = noFlush;
     job->Targets[Target->Index / 32] |= (1UL << (Target->Index % 32));
 
     (VOID)YdFlushSubmit(adapter, job);
@@ -606,8 +693,9 @@ YdHandleCdb(
 
     YdStateGetGeometry(Target, &geometry);
 
-    /* REPORT LUNS 在 target 未就绪时也要能回答；其余命令要求盘存在。 */
-    if ((opcode != 0xA0) && !geometry.Present) {
+    /* REPORT LUNS 在 target 未就绪时也要能回答；START STOP UNIT 的弹出受理
+       （LoEj=1）自己判定“盘已移除”与 BUSY，不能在这里按 Present 直接失败。 */
+    if ((opcode != 0xA0) && (opcode != 0x1B) && !geometry.Present) {
         YdSrbComplete(adapter, Srb, STATUS_DEVICE_NOT_CONNECTED);
         return FALSE;
     }

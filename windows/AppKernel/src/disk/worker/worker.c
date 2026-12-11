@@ -1,6 +1,5 @@
 #include "disk/worker/worker.h"
 
-#include "disk/event/event.h"
 #include "disk/read/worker/worker.h"
 #include "disk/state/state.h"
 #include "disk/write/worker/worker.h"
@@ -48,9 +47,6 @@ static UINT32 AkDiskCountLiveWorkers(
                 count += 1u;
             }
         }
-    }
-    if (disk->EventWorkerThread != NULL) {
-        count += 1u;
     }
 
     return count;
@@ -182,31 +178,6 @@ static AK_STATUS AkDiskStartWorkerArray(
     return AK_STATUS_SUCCESS;
 }
 
-AK_STATUS AkDiskStartEventWorker(
-    AK_DISK* disk)
-{
-    if (disk == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    disk->EventWorkerContext.Disk = disk;
-    disk->EventWorkerContext.WorkerIndex = 0u;
-    disk->EventWorkerContext.WorkerKind = AK_DISK_WORKER_KIND_EVENT;
-    disk->EventWorkerContext.SlotCount = 1u;
-    disk->EventWorkerThread = CreateThread(
-        NULL,
-        0u,
-        AkDiskEventWorkerThreadProc,
-        &disk->EventWorkerContext,
-        0u,
-        NULL);
-    if (disk->EventWorkerThread == NULL) {
-        return AkFromWin32Error(GetLastError());
-    }
-
-    return AK_STATUS_SUCCESS;
-}
-
 /* 单调时钟的截止点：从当前时刻起再给 budget_ms 毫秒。QPC 换算成毫秒时向上
    取整，避免 <1 ms 的剩余被当成已超时。 */
 /* 预算与有界 join 只在 debug 构建使用；release 的停机没有期限。 */
@@ -317,7 +288,8 @@ AK_STATUS AkDiskStartWorkers(
 
     /* 页交付介质（MediaSection != 0）：微端口映射同一批页、按 SRB 直接锁页
        读写，读写请求根本不经过槽队列。这时再起读写 worker 只会不停投空批，
-       每个批都立刻按 IDLE 返回，白白烧 IOCTL 和 CPU。事件 worker 照旧。 */
+       每个批都立刻按 IDLE 返回，白白烧 IOCTL 和 CPU。盘级事件通道已经不在
+       这里：会话事件线程由 AkOpen 统一启动。 */
     if (disk->Params.MediaSection != 0) {
         return AK_STATUS_SUCCESS;
     }
@@ -444,12 +416,6 @@ static BOOLEAN AkDiskJoinAllWorkers(
         all_stopped = FALSE;
     }
 
-    /* 即使前面的线程没停，也要给 event 线程发出完成机会；它同样依赖
-       CancelIoEx 把 hEvent 唤醒。 */
-    if (!AkDiskJoinThreadBounded(disk, &disk->EventWorkerThread, deadline)) {
-        all_stopped = FALSE;
-    }
-
     return all_stopped;
 }
 #endif
@@ -489,13 +455,6 @@ static void AkDiskJoinAllWorkersInfinite(
         disk,
         disk->WriteWorkerThreads,
         disk->Params.WriteWorkerCount);
-
-    if (disk->EventWorkerThread != NULL) {
-        (void)WaitForSingleObject(disk->EventWorkerThread, INFINITE);
-        CloseHandle(disk->EventWorkerThread);
-        disk->EventWorkerThread = NULL;
-        AkDiskNoteWorkerJoined(disk);
-    }
 }
 #endif
 

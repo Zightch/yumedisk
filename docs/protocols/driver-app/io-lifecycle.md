@@ -55,6 +55,8 @@
 
 - 必须已有有效 App session
 - 一个 `TargetId` 同时只能对应一块盘
+- 建盘 / 删盘按生命周期队列 FIFO 执行，不返回 `BUSY`；Create 需要 target 为 `Empty`，`Ready` 返回 `STATUS_OBJECT_NAME_COLLISION`，`Removing` 留队；Remove 需要 target 为 `Ready`，否则返回 `STATUS_NOT_FOUND`
+- 该 target 的 `TargetRemovedPending` 为 1 时，`CREATE_DISK` 返回 `STATUS_DELETE_PENDING`，只影响这一块盘
 - 建盘成功后由 `YumeDiskSCSI` 通知总线变化
 - `ReadOnly != 0` 时，对系统暴露为只读盘；只读写保护只在 `SCSI` 生效，不在 `AppKernel` 和业务层并行决策
 
@@ -84,16 +86,19 @@ App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输�
 
 ### 系统弹出与 staging 接管
 
-系统侧（资源管理器“弹出”、设备管理器、`IOCTL_STORAGE_EJECT_MEDIA`）把弹出翻译成 `START STOP UNIT(LoEj=1)`。驱动按下面顺序处理：
+系统侧（资源管理器“弹出”、设备管理器、`IOCTL_STORAGE_EJECT_MEDIA`）把弹出翻译成 `START STOP UNIT(LoEj=1)`。弹出是生命周期队列里的两段作业；受理时队列非空直接返回 `SRB_STATUS_BUSY`，由系统重试，队列为空才入队。驱动按下面顺序处理：
 
-1. 标记该 target 处于弹出等待（`EjectPending`），之后的新写一律返回 `SRB_STATUS_ERROR` + sense `ABORTED COMMAND`；不用 `NO_DEVICE` 或 `BUSY`，避免 classpnp 摘掉设备或重试。
-2. flush worker 按编号水位排空在途写：批量写看 `EventId`，直写看 `DirectSeq`，两者来自同一个计数器 `NextEventId`；只等编号不大于水位的写结算，水位之后到达的写属于下一次 flush，不阻塞本次弹出。排水位最多等 5 秒，超时按弹出失败完成 SRB，设备保留，不进入接管。
-3. 排空后通过盘级事件槽交付 `StopPending`，请求应用把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲；事件携带当前弹出 attempt。
-4. 应用在 3 秒内回 `AdoptStagingAck`，并在 `Reserved` 中回显该 attempt；应用侧接管（把 staging 记录和介质取到自己手里）的等待上限是 2 秒，其余 1 秒留给 100 ms 事件轮询和 ack 传输。可能阻塞的写回在 ack 之后执行，不占这段预算。
-5. 驱动只接受当前 attempt 的 ack；旧 attempt 的迟到 ack 不改变弹出状态。
-6. `Status == 0` 时完成弹出 SRB，系统随后移除 unit；没有 ack、超时或 `Status != 0` 时按弹出失败完成 SRB，设备保留，应用状态不变。失败时驱动撤掉还没交付的 `StopPending`、清 `EjectPending`，下一次弹出可以重走。
+1. 受理先按 target 状态收口：`Empty` 且有未消费的 `TargetRemoved` → 直接成功；`Empty` 且无 → `STATUS_DEVICE_NOT_CONNECTED`；`Removing`（此时队列非空）→ `SRB_STATUS_BUSY`。
+2. 第一段由控制器做状态转移：标记该 target 处于弹出等待（`EjectPending`），取当前弹出 attempt 与 flush 水位。之后的新写一律返回 `SRB_STATUS_ERROR` + sense `ABORTED COMMAND`；不用 `NO_DEVICE` 或 `BUSY`，避免 classpnp 摘掉设备或重试。
+3. 第二段由 flush worker 按水位排空在途写：批量写看 `EventId`，直写看 `DirectSeq`，两者来自同一个计数器 `NextEventId`；只等编号不大于水位的写结算，水位之后到达的写属于下一次 flush，不阻塞本次弹出。排水位最多等 5 秒，超时按弹出失败完成 SRB，设备保留，不进入接管。
+4. 排空后通过会话级事件通道交付 `StopPending`，请求应用把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲；记录带 `TargetId`，事件的 `Flags` 携带当前弹出 attempt。
+5. 应用在 3 秒内回 `AdoptStagingAck`，并在 `Reserved` 中回显该 attempt；应用侧接管（把 staging 记录和介质取到自己手里）的等待上限是 2 秒，其余 1 秒留给 100 ms 事件轮询和 ack 传输。可能阻塞的写回在 ack 之后执行，不占这段预算。
+6. 驱动只接受当前 attempt 的 ack；旧 attempt 的迟到 ack 不改变弹出状态。
+7. `Status == 0` 时完成弹出 SRB，系统随后移除 unit；成功后 `EjectPending` 保留到 target 被移除或重置，期间新写继续被拒绝。没有 ack、超时或 `Status != 0` 时按弹出失败完成 SRB，设备保留，应用状态不变。失败时驱动撤掉还没交付的 `StopPending`、清 `EjectPending`，下一次弹出可以重走。
 
-`NO_FLUSH=1`（CDB byte4 bit2）或 `IMMED=1`（byte1 bit0）时，驱动不进入排空和接管，直接成功完成 SRB；`EjectPending` 仍然置位，由系统随后的移除完成流程。
+会话关闭（`RemoveAllDisks | SessionClose`）排在等待 ack 的弹出后面时，这是预期顺序：弹出仍然跑完自己的预算（最多 5 秒排水 + 3 秒 ack）后失败，然后 `RemoveAll` 执行、会话关闭；关闭命令在受理时已经把挂起的事件提交以 `STATUS_CANCELLED` 完成，应用不会再回 ack。驱动不为这个顺序做提前中止或其他兜底，关闭耗时因此包含一次弹出预算。
+
+`NO_FLUSH=1`（CDB byte4 bit2）或 `IMMED=1`（byte1 bit0）时，驱动不进入排空和接管，直接成功完成 SRB；`EjectPending` 仍然置位，并保留到 target 被系统移除或重置。
 
 `LoEj=0` 时（未置 `NO_FLUSH` / `IMMED`）：`Start=1` 直接成功；`Start=0` 按停转处理，提交一次 flush 作业（不进入弹出接管），按 flush 的 30 秒预算完成。
 
@@ -108,6 +113,12 @@ App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输�
 - **网络盘冷拔（显式丢弃）**：用户拔出一块网络盘并在数据损坏确认框里确认后，宿主走显式的 cold-eject 入口。staging 里已 ack、未提交的记录和介质自己的 pending cache 一起丢弃，不再尝试写回远端；宿主记录被丢弃的片段数。这是唯一允许不接管 staging 的拆除路径，普通删盘、系统弹出和关闭都不使用它。
 
 `AdoptStagingAck` 的 `Status == 0` 只表示应用已经接管记录。接管路径先回 ack、再执行可能阻塞的 `adopt_pending` 写回；因此 ack 里的 `remaining` 是回 ack 那一刻还没写完的条数，不等于写回结束后的结果。
+
+### 系统移除与 TargetRemoved 交付
+
+系统移除（PnP / `ScsiUnitRemove`）不再使用每盘事件槽。驱动在会话级事件通道里投递一条带 `TargetId` 的 `TargetRemoved` 记录，并置该 target 的 `TargetRemovedPending`；应用处理完这条记录、再次投递事件槽时清零（下一次提交就是消费确认，写进应用缓冲不算）。该位为 1 时，对该 target 的 `CREATE_DISK` 返回 `STATUS_DELETE_PENDING`，只影响该 target；应用消费记录后才能重新建盘。关闭与适配器卸载时，挂起的事件提交以 `STATUS_CANCELLED` 完成，未交付记录被丢弃，`TargetRemovedPending` 清零。
+
+系统移除（尤其成功弹出后端口对 unit 的移除）可能在应用已经建好新盘之后才送到驱动；target 只有编号、没有实例号，这次移除会按编号作用到当前实例。因此应用不应在系统移除后立刻复用同一 target，下一次建盘应换一个 target；`test system-eject-200` 按 8 个 target 轮转来避开这个窗口。
 
 ## 系统读盘流程
 

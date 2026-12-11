@@ -4,7 +4,7 @@
     规则（2026-12-06-driver-mainline.md §11.2、§11.3、§12.10）：
       - 表里只放生命周期 / 代次 / 介质视图标量 / 延迟位；不放模块计数；
       - 转移函数是唯一写者，只由控制器与它的执行体（作业、flush worker）调用；
-      - 建盘提交时由表在锁内调用各模块的 ResetLocked：模块自己的状态自己写；
+      - 建盘提交时由表在锁内调用数据 / 媒体模块的 ResetLocked：模块自己的状态自己写；
       - 数据面快速路径只调用 Admit（看 Lifecycle + 自己的计数 +1）。
 --*/
 
@@ -62,6 +62,19 @@ YdStateEjectPending(
     return pending;
 }
 
+YD_LIFECYCLE
+YdStateGetLifecycle(
+    _In_ YD_TARGET *Target)
+{
+    KIRQL OldIrql;
+    YD_LIFECYCLE lifecycle;
+
+    KeAcquireSpinLock(&Target->Lock, &OldIrql);
+    lifecycle = Target->Lifecycle;
+    KeReleaseSpinLock(&Target->Lock, OldIrql);
+    return lifecycle;
+}
+
 VOID
 YdStateGetGeometry(
     _In_ YD_TARGET *Target,
@@ -96,9 +109,8 @@ YdStateCommitCreate(
         status = STATUS_DEVICE_NOT_READY;
     } else {
         /* 受理即原子：资源已经准备好，这里只做一次不可失败的提交。
-           三块模块在同一临界区里复位自己的私有状态（由模块自己写）。 */
+           两块模块在同一临界区里复位自己的私有状态（由模块自己写）。 */
         YdDataResetLocked(Target);
-        YdEventResetLocked(Target);
         YdMediaResetLocked(Target);
         YdMediaSetViewLocked(Target, MediaBase, MediaSize);
 
@@ -143,17 +155,14 @@ YdStateBeginRemove(
     return began;
 }
 
-/* 拆除收口：Removing -> Empty，并把等这次拆除完成的队列单元摘下来交给调用方。
-   返回 TRUE 表示确实完成了转移（等待方由调用方在锁外完成）。 */
+/* 拆除收口：Removing -> Empty。返回 TRUE 表示确实完成了转移。
+   拆除的等待方是控制器的当前作业，它自己按位图推进，不需要 target 侧的队列。 */
 BOOLEAN
 YdStateFinishRemove(
-    _Inout_ YD_TARGET *Target,
-    _Out_ PLIST_ENTRY Waiters)
+    _Inout_ YD_TARGET *Target)
 {
     KIRQL OldIrql;
     BOOLEAN finished = FALSE;
-
-    InitializeListHead(Waiters);
 
     KeAcquireSpinLock(&Target->Lock, &OldIrql);
     if (Target->Lifecycle == YdLifecycleRemoving) {
@@ -161,11 +170,6 @@ YdStateFinishRemove(
         Target->Configured = FALSE;
         Target->SystemConfirmed = FALSE;
         Target->ResetPaused = FALSE;
-
-        while (!IsListEmpty(&Target->RemoveWaiters)) {
-            PLIST_ENTRY entry = RemoveHeadList(&Target->RemoveWaiters);
-            InsertTailList(Waiters, entry);
-        }
         finished = TRUE;
     }
     KeReleaseSpinLock(&Target->Lock, OldIrql);

@@ -49,12 +49,12 @@ tauri-client
 - 业务宿主持有实际存储介质、配置状态和宿主级运行时状态
 - `AppKernel` 打开 `YumeDiskKMDF`，建立唯一控制会话
 - `AppKernel` 周期性 heartbeat
-- `AppKernel` 为每个磁盘维护独立 read workers 和 write workers；写 ack 只随 `WRITE_BATCH` 携带，没有独立 ack flush worker
+- `AppKernel` 为每个磁盘维护独立 read workers 和 write workers；事件消费是会话级的，每会话一个 event worker。写 ack 只随 `WRITE_BATCH` 携带，没有独立 ack flush worker
 - 每个磁盘独立解释自己的 queue depth，不与其他磁盘共享数据面调度
 - `AppKernel` 预投 `READ_BATCH` 和 `WRITE_BATCH`
 - `AppKernel` 从 read batch 完成事件取到读请求后调用宿主读视图，在下一批 `READ_BATCH` 里回送 ack
 - `AppKernel` 收到 write slot 后调用宿主暂存写入，在下一批 `WRITE_BATCH` 里回送 ack
-- `AppKernel` 消费盘级事件：`TargetRemoved` 结算并移除 target；`StopPending` 把 staging 接管到介质缓冲后按当前弹出 attempt 回 `AdoptStagingAck`
+- `AppKernel` 通过会话级事件通道消费盘级事件（记录带 `TargetId`）：`TargetRemoved` 结算并移除 target；`StopPending` 把 staging 接管到介质缓冲后按当前弹出 attempt 回 `AdoptStagingAck`
 - 宿主负责 LBA overlap 下的数据一致性策略
 
 数据面 worker、批次推进和自适应批槽见本文档的 [AppKernel 数据面 worker 与批次推进](#appkernel-数据面-worker-与批次推进)。
@@ -108,12 +108,14 @@ tauri-client
 - 维护 per-target `Data.PendingWriteList` 链表和 `YD_WRITE_JOB.AckBitmap`
 - 消费 App 预投 slots
 - 处理 `READ_BATCH` 和 `WRITE_BATCH` 携带的 ack
-- 处理 `START STOP UNIT(LoEj=1)`：先等在途写排空（上限 5 秒），再交付 `StopPending` 并等 `AdoptStagingAck`（3 秒）
+- 处理 `START STOP UNIT(LoEj=1)`：作为生命周期队列的两段作业；受理时队列非空返回 `SRB_STATUS_BUSY`，第二段由 flush worker 等在途写排空（上限 5 秒），再通过会话级事件通道交付 `StopPending` 并等 `AdoptStagingAck`（3 秒）
 - session close、reset、remove、cancel 时取消 slot 并失败完成 pending SRB
 - reset/abort 不只等队列摘除：未 `Started` 的媒体请求摘除并按取消完成，已 `Started`
   的由媒体 worker 跑完；reset 屏障等该 target 的 `Data.Drains` / `Data.Copies` 与
   `Media.Pending` 归零后撤掉 `ResetPaused`。细节见
   [io-lifecycle](./io-lifecycle.md)
+
+盘级事件不再按盘路由：`POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` 组成会话级事件通道，每会话最多一个挂起提交；`YUMEDISK_DISK_EVENT` 自带 `TargetId`，`StopPending` 与 `TargetRemoved` 共用这条通道。驱动侧没有 per-target 事件槽、latch 或每盘事件线程；`TargetRemovedPending` 只在该 target 的系统移除记录被应用消费前阻止重新建盘。
 
 ### 介质直通
 

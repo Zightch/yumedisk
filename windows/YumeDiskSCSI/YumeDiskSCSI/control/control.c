@@ -157,6 +157,10 @@ YdHandleAttachControl(
         return;
     }
 
+    /* 新会话打开：事件通道从关闭态复位（清 Closed / 队列 / pending）。
+       会话锁已经放开，两把锁不嵌套。 */
+    YdEventInitChannel(Adapter);
+
     endpoint->MiniportContext = (UINT64)(ULONG_PTR)Adapter;
     endpoint->SubmitRoutine = (UINT64)(ULONG_PTR)&YdControlSubmit;
 
@@ -275,13 +279,6 @@ YdHandleCreateDisk(
     job->Srb = Srb;
     RtlCopyMemory(&job->Create, create, sizeof(job->Create));
 
-    status = YdControllerPrepareJob(Adapter, job);
-    if (!NT_SUCCESS(status)) {
-        YdJobFree(Adapter, job);
-        YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
-        return;
-    }
-
     status = YdControllerSubmitJob(Adapter, job);
     if (!NT_SUCCESS(status)) {
         YdJobFree(Adapter, job);
@@ -331,13 +328,6 @@ YdHandleRemoveDisk(
     job->Ioctl = TRUE;
     job->Srb = Srb;
 
-    status = YdControllerPrepareJob(Adapter, job);
-    if (!NT_SUCCESS(status)) {
-        YdJobFree(Adapter, job);
-        YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
-        return;
-    }
-
     status = YdControllerSubmitJob(Adapter, job);
     if (!NT_SUCCESS(status)) {
         YdJobFree(Adapter, job);
@@ -372,16 +362,8 @@ YdHandleRemoveAllDisks(
     job->Ioctl = TRUE;
     job->Srb = Srb;
 
-    /* 先分配（作业 + 每个 target 一个队列单元），再做关闭闸门。
-       入队不再可能因为分配失败而失败。 */
-    status = YdControllerPrepareJob(Adapter, job);
-    if (!NT_SUCCESS(status)) {
-        YdJobFree(Adapter, job);
-        YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
-        return;
-    }
-
-    /* 关闭会话：清会话号、关端点闸门，仍然在本次 HwStartIo 里同步生效。 */
+    /* 关闭会话：清会话号、关端点闸门、撤掉事件通道的挂起提交与未交付记录，
+       仍然在本次 HwStartIo 里同步生效。 */
     if (closeSession) {
         YdSessionBeginClose(Adapter);
     }

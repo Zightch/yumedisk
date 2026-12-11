@@ -108,6 +108,38 @@ ControlSessionGetId(
     return id;
 }
 
+BOOLEAN
+ControlSessionReserveEventSlot(
+    _In_ PCTRL_SESSION Session,
+    _In_ WDFREQUEST Request)
+{
+    KIRQL oldIrql;
+    BOOLEAN reserved = FALSE;
+
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    if (Session->EventRequest == NULL) {
+        Session->EventRequest = Request;
+        reserved = TRUE;
+    }
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    return reserved;
+}
+
+VOID
+ControlSessionReleaseEventSlot(
+    _In_ PCTRL_SESSION Session,
+    _In_ WDFREQUEST Request)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    if (Session->EventRequest == Request) {
+        Session->EventRequest = NULL;
+    }
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+}
+
 VOID
 ControlSessionRecordDetachStatus(
     _In_ PCTRL_SESSION Session,
@@ -155,6 +187,7 @@ ControlSessionOpen(
     KeInitializeEvent(&Session->CloseDoneEvent, NotificationEvent, FALSE);
     Session->State = ControlSessionInvalid;
     Session->SessionId = 0;
+    Session->EventRequest = NULL;
     Session->LastHeartbeat = (LONG64)KeQueryInterruptTime();
     Session->WatchdogTimer = NULL;
     Session->CloseWorkItem = NULL;

@@ -24,11 +24,14 @@ YdAdapterStart(
     KeInitializeSpinLock(&Adapter->AdapterLock);
     KeInitializeSpinLock(&Adapter->SessionLock);
 
+    InitializeListHead(&Adapter->JobList);
+    Adapter->CurrentJob = NULL;
     InitializeListHead(&Adapter->FlushList);
     Adapter->CurrentSessionId = 0;
     Adapter->EndpointAttached = FALSE;
     Adapter->EndpointClosing = FALSE;
     Adapter->CompletionRoutine = 0;
+    YdEventInitChannel(Adapter);
     InterlockedExchange64(&Adapter->NextEventId, 0);
 
     for (index = 0; index < YD_MAX_TARGETS; index++) {
@@ -40,12 +43,9 @@ YdAdapterStart(
         KeInitializeSpinLock(&target->Lock);
         KeInitializeEvent(&target->EjectAckEvent, SynchronizationEvent, FALSE);
         target->Lifecycle = YdLifecycleEmpty;
-        InitializeListHead(&target->JobQueue);
-        InitializeListHead(&target->RemoveWaiters);
 
-        /* 三块模块的私有状态由各模块自己初始化。 */
+        /* 两块模块的私有状态由各模块自己初始化。 */
         YdDataInit(target);
-        YdEventInit(target);
         YdMediaInit(target);
     }
 
@@ -81,24 +81,30 @@ YdAdapterStop(
     }
     Adapter->Initialized = FALSE;
 
-    YdControllerStop(Adapter);
-    YD_TRACE_ON("ADPSTOP:controller");
+    /* 先关受理：Stop 置位后控制器线程退出，新提交一律 DELETE_PENDING。
+       当前作业与排队的作业留到 YdControllerStop 里按取消完成。 */
+    InterlockedExchange(&Adapter->Stop, 1);
+    YdControllerKickQueue(Adapter);
 
+    /* 媒体 worker 是 flush 排空谓词的推进方之一，先收掉它。 */
     for (index = 0; index < YD_MAX_TARGETS; index++) {
         YdMediaStop(&Adapter->Targets[index]);
     }
     YD_TRACE_ON("ADPSTOP:media");
 
+    /* flush worker 可能还持有弹出作业：先于控制器收掉，保证它不再写作业。 */
     YdFlushStop(Adapter);
     YD_TRACE_ON("ADPSTOP:flush");
 
-    /* 卸载：不再走拆除编排，直接结算三块模块的在飞对象。 */
+    YdControllerStop(Adapter);
+    YD_TRACE_ON("ADPSTOP:controller");
+
+    /* 卸载：不再走拆除编排，直接结算数据面的在飞对象。 */
     YdDataSweepAll(Adapter, STATUS_CANCELLED);
     YD_TRACE_ON("ADPSTOP:sweep");
 
-    for (index = 0; index < YD_MAX_TARGETS; index++) {
-        YdEventCancelSlot(&Adapter->Targets[index], STATUS_CANCELLED, TRUE);
-    }
+    /* 会话事件通道：完成挂起提交、丢弃未交付记录、清所有 TargetRemovedPending。 */
+    YdEventCloseChannel(Adapter, STATUS_CANCELLED);
     YD_TRACE_ON("ADPSTOP:events");
 
     YD_TRACE_ON("ADPSTOP:exit");
@@ -165,6 +171,11 @@ YdAdapterSystemRemove(
 
     UNREFERENCED_PARAMETER(Surprise);
 
+    /* HwUnitControl（ScsiUnitRemove / ScsiUnitSurpriseRemoval）的唯一返回码是
+       Successful / Unsuccessful，没有 BUSY。所以这条系统侧受理保留“无条件
+       排队 + 等作业完成”的语义，是 PnP SRB“队列非空回 BUSY”规则的例外；
+       调用方本来就等在 HwUnitControl 里，队列延迟就是它自己的延迟。 */
+
     if (TargetId > YD_MAX_USABLE_TARGET) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -181,12 +192,6 @@ YdAdapterSystemRemove(
     job->Result = STATUS_SUCCESS;
     job->WaitForCompletion = TRUE;
     KeInitializeEvent(&job->DoneEvent, NotificationEvent, FALSE);
-
-    result = YdControllerPrepareJob(Adapter, job);
-    if (!NT_SUCCESS(result)) {
-        YdJobFree(Adapter, job);
-        return result;
-    }
 
     result = YdControllerSubmitJob(Adapter, job);
     if (!NT_SUCCESS(result)) {
@@ -265,6 +270,7 @@ YdAdapterPnp(
     case StorStopDevice:
     {
         YD_JOB *job;
+        NTSTATUS status;
 
         job = YdJobAllocate(Adapter);
         if (job == NULL) {
@@ -279,19 +285,20 @@ YdAdapterPnp(
         job->Result = STATUS_SUCCESS;
         job->Srb = Srb;
 
-        if (!NT_SUCCESS(YdControllerPrepareJob(Adapter, job))) {
+        /* 系统侧受理：队列非空回 BUSY 让端口重试，不能把 PnP SRB 挂在
+           别的 target 的慢作业（建盘 / 弹出 5+3 秒）后面。 */
+        status = YdControllerSubmitIfIdle(Adapter, job);
+        if (status != STATUS_SUCCESS) {
             YdJobFree(Adapter, job);
-            YdSrbComplete(Adapter, Srb, STATUS_INSUFFICIENT_RESOURCES);
-            break;
-        }
-
-        if (!NT_SUCCESS(YdControllerSubmitJob(Adapter, job))) {
-            /* 该 target 已有作业在排：让端口驱动重试，不在 HwStartIo 里等。 */
-            YdJobFree(Adapter, job);
-            YD_TRACE_ARG2("PNP:busy", action, TargetId);
-            SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
-            SrbSetScsiStatus(Srb, 0x00);
-            StorPortNotification(RequestComplete, Adapter->StorPortHandle, Srb);
+            if (status == STATUS_DEVICE_BUSY) {
+                YD_TRACE_ARG2("PNP:busy", action, TargetId);
+                SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
+                SrbSetScsiStatus(Srb, 0x00);
+                StorPortNotification(RequestComplete, Adapter->StorPortHandle, Srb);
+            } else {
+                /* 控制器已停止（卸载中）：SRB 就地失败。 */
+                YdSrbComplete(Adapter, Srb, status);
+            }
             break;
         }
 

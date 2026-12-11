@@ -34,6 +34,15 @@ static void AkDiskReleaseResources(
        AkDiskStopWorkers 不返回，不会把对象释放给仍在运行的线程。 */
     AkDiskStopWorkers(disk);
 
+    /* 盘级事件现在由会话事件线程投递，它不属于本盘 worker，teardown 无法
+       join 它。关宿主回调闸门并等已经进入的回调返回：teardown 返回后事件
+       线程即使还持有该 target 的记录，也会在闸门处被挡下，不会再用这个盘的
+       disk_ctx 调 on_event。 */
+    AkDiskBlockHostCallbacks(disk);
+    while (!AkDiskHostCallbacksIdle(disk)) {
+        Sleep(AK_DISK_SLOT_ENGINE_POLL_MS);
+    }
+
     AcquireSRWLockExclusive(&disk->WriteTrackLock);
     active_events = disk->ActiveWriteEvents;
     finalized_events = disk->FinalizedWriteEventsHead;
@@ -216,6 +225,8 @@ AK_STATUS AkDiskCreate(
 
     (void)runtime_id;
 
+    /* DELETE_PENDING（该 target 还有未消费的 TargetRemoved）原样返回给宿主：
+       不重试、不额外等待。本地 entry 由随后的 abort 收回。 */
     status = AkProtocolCreateDisk(control_file, session_id, &disk->Params);
     if (status != AK_STATUS_SUCCESS) {
         return AkDiskAbortCreate(session_entry, session, entry, disk, status);
@@ -231,13 +242,6 @@ AK_STATUS AkDiskCreate(
     }
 
     status = AkDiskPrimeReadAvailability(disk);
-    if (status != AK_STATUS_SUCCESS) {
-        AkDiskSignalWorkerStop(disk);
-        (void)AkProtocolRemoveDisk(control_file, session_id, disk->Params.TargetId, 0u);
-        return AkDiskAbortCreate(session_entry, session, entry, disk, status);
-    }
-
-    status = AkDiskStartEventWorker(disk);
     if (status != AK_STATUS_SUCCESS) {
         AkDiskSignalWorkerStop(disk);
         (void)AkProtocolRemoveDisk(control_file, session_id, disk->Params.TargetId, 0u);

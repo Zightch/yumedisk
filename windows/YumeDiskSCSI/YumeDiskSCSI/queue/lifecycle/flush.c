@@ -13,6 +13,13 @@
 
 static VOID YdFlushThreadRoutine(_In_ PVOID Context);
 
+static
+VOID
+YdEjectSettleOwner(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ YD_FLUSH_JOB *Job,
+    _In_ NTSTATUS Status);
+
 /* ------------------------------------------------------------------ */
 /* 生命周期                                                            */
 /* ------------------------------------------------------------------ */
@@ -95,6 +102,10 @@ YdFlushStop(
 
         if (job->Srb != NULL) {
             YdSrbComplete(Adapter, job->Srb, STATUS_CANCELLED);
+        }
+        /* 还没轮到的弹出作业：结算它的生命周期作业，控制器按取消完成。 */
+        if (job->Kind == YdFlushKindEject) {
+            YdEjectSettleOwner(Adapter, job, STATUS_CANCELLED);
         }
         YdFlushJobFree(Adapter, job);
     }
@@ -305,6 +316,24 @@ YdExecuteFlush(
     }
 }
 
+/* 弹出第二段完成后结算生命周期作业：置结果与 EjectDone，唤醒控制器。
+   作业本身（与它的 SRB）仍由控制器完成。 */
+static
+VOID
+YdEjectSettleOwner(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ YD_FLUSH_JOB *Job,
+    _In_ NTSTATUS Status)
+{
+    if (Job->Owner == NULL) {
+        return;
+    }
+
+    Job->Owner->Result = Status;
+    InterlockedExchange(&Job->Owner->EjectDone, 1);
+    YdControllerKickQueue(Adapter);
+}
+
 static
 VOID
 YdExecuteEject(
@@ -312,8 +341,6 @@ YdExecuteEject(
     _Inout_ YD_FLUSH_JOB *Job)
 {
     YD_TARGET *target = &Adapter->Targets[Job->TargetId];
-    ULONG attempt = 0;
-    ULONG64 watermark = 0;
     ULONG set[8];
     ULONG64 watermarks[YD_MAX_TARGETS];
     ULONG index;
@@ -322,49 +349,34 @@ YdExecuteEject(
     NTSTATUS waitStatus;
     NTSTATUS answer;
 
+    /* 第一段（控制器）已经置好 EjectPending / attempt / 水位。 */
     if (!YdStateIsPresent(target)) {
-        if (Job->Srb != NULL) {
-            YdSrbComplete(Adapter, Job->Srb, STATUS_DEVICE_NOT_CONNECTED);
-        }
-        return;
-    }
-
-    YdStateBeginEject(target, &attempt, &watermark);
-
-    if (Job->NoFlush) {
-        /* NO_FLUSH / IMMED：不排空、不接管，直接成功；EjectPending 由系统移除收尾。 */
-        if (Job->Srb != NULL) {
-            YdSrbComplete(Adapter, Job->Srb, STATUS_SUCCESS);
-        }
+        YdEjectSettleOwner(Adapter, Job, STATUS_DEVICE_NOT_CONNECTED);
         return;
     }
 
     RtlZeroMemory(set, sizeof(set));
     set[Job->TargetId / 32] |= (1UL << (Job->TargetId % 32));
     for (index = 0; index < YD_MAX_TARGETS; index++) {
-        watermarks[index] = watermark;
+        watermarks[index] = Job->EjectWatermark;
     }
 
     if (!YdWaitWithBudget(Adapter, set, watermarks, YD_EJECT_DRAIN_MS, FALSE)) {
         YdStateFinishEject(target, FALSE);
-        YdEventDropLatches(target, TRUE);
-        if (Job->Srb != NULL) {
-            YdSrbComplete(Adapter, Job->Srb, STATUS_IO_TIMEOUT);
-        }
+        YdEjectSettleOwner(Adapter, Job, STATUS_IO_TIMEOUT);
         return;
     }
 
     KeClearEvent(&target->EjectAckEvent);
-    if (!YdStateBeginEjectAnswerWait(target, attempt)) {
+    if (!YdStateBeginEjectAnswerWait(target, Job->Attempt)) {
         YdStateFinishEject(target, FALSE);
-        YdEventDropLatches(target, TRUE);
-        if (Job->Srb != NULL) {
-            YdSrbComplete(Adapter, Job->Srb, STATUS_DEVICE_NOT_CONNECTED);
-        }
+        YdEjectSettleOwner(Adapter, Job, STATUS_DEVICE_NOT_CONNECTED);
         return;
     }
 
-    YdEventLatchStopPending(target, attempt);
+    /* 排空完成：把 StopPending 投进会话事件通道（会话已关时通道会丢弃它），
+       再等应用 ack。 */
+    YdEventPostStopPending(Adapter, Job->TargetId, Job->Attempt);
 
     objects[0] = &target->EjectAckEvent;
     objects[1] = &Adapter->FlushExit;
@@ -380,12 +392,12 @@ YdExecuteEject(
                                           NULL);
 
     if ((waitStatus != STATUS_WAIT_0) || (Adapter->FlushStop != 0)) {
-        /* 应用没有在 3 秒内回 ack：弹出失败，设备保留，撤掉未交付的 StopPending。 */
+        /* 应用没有在 3 秒内回 ack：弹出失败，设备保留。还没写进提交的
+           StopPending 撤掉；已经交付的那条收不回来，由 attempt 号让迟到的
+           ack 被拒绝。 */
+        YdEventWithdrawStopPending(Adapter, Job->TargetId, Job->Attempt);
         YdStateFinishEject(target, FALSE);
-        YdEventDropLatches(target, TRUE);
-        if (Job->Srb != NULL) {
-            YdSrbComplete(Adapter, Job->Srb, STATUS_IO_TIMEOUT);
-        }
+        YdEjectSettleOwner(Adapter, Job, STATUS_IO_TIMEOUT);
         return;
     }
 
@@ -393,15 +405,10 @@ YdExecuteEject(
 
     if (NT_SUCCESS(answer)) {
         YdStateFinishEject(target, TRUE);
-        if (Job->Srb != NULL) {
-            YdSrbComplete(Adapter, Job->Srb, STATUS_SUCCESS);
-        }
+        YdEjectSettleOwner(Adapter, Job, STATUS_SUCCESS);
     } else {
         YdStateFinishEject(target, FALSE);
-        YdEventDropLatches(target, TRUE);
-        if (Job->Srb != NULL) {
-            YdSrbComplete(Adapter, Job->Srb, answer);
-        }
+        YdEjectSettleOwner(Adapter, Job, answer);
     }
 }
 

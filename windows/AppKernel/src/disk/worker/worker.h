@@ -10,6 +10,3 @@ void AkDiskStopWorkers(
 
 void AkDiskSignalWorkerStop(
     AK_DISK* disk);
-
-AK_STATUS AkDiskStartEventWorker(
-    AK_DISK* disk);

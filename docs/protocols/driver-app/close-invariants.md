@@ -9,8 +9,9 @@
 
 - **KMDF** 拥有 App 的数据面请求、`METHOD_OUT_DIRECT` 输出缓冲和 slot 对象。它决定
   请求何时可以完成，也就是缓冲何时可以还给 I/O manager。
-- **SCSI miniport** 拥有磁盘侧的读/写 SRB、target 队列、事件槽和 media 视图。它负责
-  在关闭时停用 target、结算队列并完成 owner。
+- **SCSI miniport** 拥有磁盘侧的读/写 SRB、target 队列和 media 视图。它负责
+  在关闭时停用 target、结算队列并完成 owner；会话级事件通道的挂起提交在关闭 / 卸载时
+  由驱动无条件以 `CANCELLED` 完成。
 - **App** 拥有业务缓存和 worker。App 的 worker 停机只有“全部退出”和“不返回”两种结果：
   debug 构建第一次 join 超时只关闸并等回调归零，第二次仍超时才留下快照并触发调试断点，
   release 构建无限等待；不存在保留盘对象让宿主导出的状态。App 侧单盘删除、会话级
@@ -42,6 +43,8 @@
    残留检查未实现）。正常路径与 release 完全一致；没有关闭阶段预算、没有超时后的
    abandon、没有故障注入；是否收干净以各模块聚合位与计数为准。
 9. 任何改变以上承诺、失败语义或不变式的提交，必须同时更新本文和审计索引。
+10. 关闭 / 适配器卸载无条件以 `STATUS_CANCELLED` 完成挂起的事件提交、丢弃未交付记录，
+    并清空 `TargetRemovedPending`；不依赖 `WdfRequestMarkCancelable`。
 
 ## 3. 安全不变式
 
@@ -50,14 +53,15 @@
 | 编号 | 不变式 | 成立依据 |
 | --- | --- | --- |
 | `I1` | 输出缓冲只有在 miniport 不再写它之后才完成 | KMDF 只在 slot owner 完成时完成 WDFREQUEST；owner 完成由 miniport 的完成回调或 cleanup sweep 触发 |
-| `I2` | cleanup 返回后，所有交出的 owner 已结清，或被明确记录为仍由 miniport 持有 | SCSI sweep 完成 pending SRB、事件槽和 posted 批；KMDF 验证 `PendingSlots`、`InFlightRequests`、`ActiveSlots` 归零 |
+| `I2` | cleanup 返回后，所有交出的 owner 已结清，或被明确记录为仍由 miniport 持有 | SCSI sweep 完成 pending SRB 和 posted 批；事件通道的挂起提交以 `CANCELLED` 完成；KMDF 验证 `PendingSlots`、`InFlightRequests`、`ActiveSlots` 归零 |
 | `I3` | 每个 owner 只完成一次 | KMDF 按 `CTRL_SLOT.Token` 只回调一次，以及写路径在 `TargetLock` 内的 `Completed`、`DrainFragments` 与 `DirectCopiesPending` |
 | `I4` | 等待 owner 时不持有完成回调会获取的锁 | 关闭流程只在自己的事件上等待；`SessionLock`、`TargetLock` 和队列锁都不跨等待 |
-| `I5` | sweep 只作用于已停用的目标实例 | `RemoveAllDisks` 是控制器作业队列里的作业；`YdStateBeginRemove` 在同一把 `TargetLock` 内把 target 从 `Ready` 切到 `Removing`，三块模块清空后才由 `YdStateFinishRemove` 回到 `Empty`，`CreateDisk` 只在 `Empty` 受理 |
+| `I5` | sweep 只作用于已停用的目标实例 | `RemoveAllDisks` 是控制器作业队列里的作业；`YdStateBeginRemove` 在同一把 `TargetLock` 内把 target 从 `Ready` 切到 `Removing`，数据 / 媒体两块模块清空后才由 `YdStateFinishRemove` 回到 `Empty`，`CreateDisk` 只在 `Empty` 受理 |
 | `I6` | 关闭开始后不接收新 I/O | 关闭路径在同一个 `HwStartIo` 里排清扫作业并置 `EndpointClosing`、清端点；此后新提交返回失败 |
-| `I7` | SCSI cleanup 不等待宿主 I/O；模块终止收位后拆除完成 | 控制器只发关闭命令、收 `Terminated` 聚合位，不等宿主 ack、不 join 模块线程；媒体 worker 退出与视图解映射归模块自己。介质锁页卡死时拆除会停在该 target 的收位上——这是刻意依赖系统页调度，不是驱动不变量，见 `lifecycle-guarantees.md` §5 |
+| `I7` | SCSI cleanup 不等待宿主 I/O；模块终止收位后拆除完成 | 控制器只发关闭命令、收数据 / 媒体 `Terminated` 聚合位（事件通道不参与拆除），不等宿主 ack、不 join 模块线程；媒体 worker 退出与视图解映射归模块自己。介质锁页卡死时拆除会停在该 target 的收位上——这是刻意依赖系统页调度，不是驱动不变量，见 `lifecycle-guarantees.md` §5 |
 | `I8` | 所有构建都不静默泄漏、不自触发崩溃 | 等待全部是 `KeWaitForSingleObject(..., NULL)`；没有 abandon、没有阶段预算、没有测试钩子；owner 未结清时关闭线程永久阻塞 |
 | `I9` | 收尾检查（未实现） | 历史设计里的 `#if DBG` sweep 残留断言当前未实现；不要按 `0xE2, 'YDCS'` 排查 |
+| `I10` | 关闭 / 适配器卸载完成挂起的事件提交并清空 `TargetRemovedPending` | 会话关闭与卸载路径无条件以 `STATUS_CANCELLED` 完成每会话唯一的挂起提交、丢弃未交付记录、清空该位；不依赖 `WdfRequestMarkCancelable` |
 
 ## 4. 失败语义
 
@@ -190,6 +194,7 @@ SCSI cleanup 是同步、不等待外部 I/O 的 sweep（`I7`）。如果 cleanu
 | `I7` | 结构检查 cleanup 只做停用/完成/摘链/重置 |
 | `I8` | 正常矩阵；一次可丢弃 VM 上的硬挂确认 |
 | `I9` | 当前无实现；以聚合位与计数判断 sweep 是否收干净 |
+| `I10` | 关闭 / 卸载时有挂起事件提交与未消费 `TargetRemoved`，确认提交以 `CANCELLED` 完成且该位清零 |
 
 ## 10. 依据
 

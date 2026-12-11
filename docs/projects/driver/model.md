@@ -90,7 +90,7 @@
 
 | 聚合 | 组成 | 拥有者 | 等待方 |
 | --- | --- | --- | --- |
-| `Terminated` | 数据 / 事件 / 媒体三块各自的 Terminated 位 | target 状态表 | 控制器（完成拆除请求） |
+| `Terminated` | 数据 / 媒体两块各自的 Terminated 位 | target 状态表 | 控制器（完成拆除请求） |
 | `Quiesced` | 数据面 `Drains` + `Copies`，媒体面 `Pending` | target 状态表 | flush worker（reset 屏障） |
 | `FlushDrained(W)` | 数据队列与媒体队列各自"已排空到水位 W" | target 状态表 | flush worker（flush / 弹出排空） |
 | `Drained` | `InFlightRequests` / `PendingSlots` / `ActiveSlots` | KMDF 会话 `Runtime` | 关闭线程 |
@@ -108,7 +108,7 @@ flush / reset 的等待在 flush worker（延迟只应取决于本 target 的在
 ### 4.1 它知道什么、不知道什么
 
 - 知道：每个 target 的生命周期与在飞计数、有哪些事件到达、下一步该命令谁做什么。
-- 不知道：介质怎么映射、批怎么攒、槽怎么投、SRB 怎么完成、事件槽长什么样。
+- 不知道：介质怎么映射、批怎么攒、槽怎么投、SRB 怎么完成、事件通道长什么样。
 
 接口只有两个方向：**收事件、发命令**。
 
@@ -129,23 +129,32 @@ flush / reset 的等待在 flush worker（延迟只应取决于本 target 的在
 
 ### 4.4 事件不可丢
 
-每个模块的 `Terminated` 与生命周期事件都必须可靠投递；位字每一位对应固定含义，
-重复设置等价，不需要队列。数据面事件（同一 target 只保留最新）可以丢，生命周期事件不能。
+数据面与媒体面的 `Terminated` 必须可靠投递；位字每一位对应固定含义，重复设置等价，不需要队列。
+生命周期事件（`StopPending` / `TargetRemoved`）走会话级事件通道，也不能丢；数据面事件
+（同一 target 只保留最新）可以丢。
 
 ### 4.5 生命周期准入
 
-- 生命周期操作 = 控制器队列里的作业。**队列无长度上限**（内存不足按确定的资源失败返回）。
-- 每 target 保序，按下单顺序执行；每条只在自己的前置满足时执行，不满足就留队等下一次调度：
+- 生命周期操作 = 每 adapter **一条全局队列**里的作业。**队列无长度上限**（内存不足按确定的资源失败返回）。
+- 单控制器串行执行，同一时刻只有一个作业在跑。异步作业（拆除等 `Terminated`、弹出等应用 ack）
+  保持在队头，在它完成前控制器不取下一个作业；一个慢作业会挡住全队列，这是刻意取舍。
+- 作业按到达顺序 FIFO；每条只在自己的前置满足时执行，不满足就留队等下一次调度：
 
-| 作业 | 前置 |
+| 作业 | 前置 / 结果 |
 | --- | --- |
-| Create | target 为空 |
-| Remove | target 可用 |
+| Create | `Empty` 且无未消费的 `TargetRemoved` 执行；`TargetRemovedPending` → `DELETE_PENDING`；`Ready` → `OBJECT_NAME_COLLISION`；`Removing` 留队 |
+| Remove | `Ready` 执行；其余 → `NOT_FOUND` |
 | RemoveAll | 无（逐 target 判断，按到达顺序执行，不去重） |
-| 系统移除（PnP） | 无；提交时目标队列非空则返回 `BUSY` |
+| 系统移除（PnP） | 无；受理时队列非空则返回 `BUSY` |
+| 系统安全弹出 | 受理时队列非空 → `BUSY`；队列为空才入队，非 `Ready` 按三态收口 |
 
-- **`BUSY` 只保留给 PnP 移除**：它的 SRB 所有权在端口驱动手里，不能让端口等。
-  其余路径一律排队，不返回 `BUSY`。
+- 系统安全弹出是两段作业：第一段控制器做状态转移（取 attempt 与 flush 水位），第二段
+  flush worker 排空、投 `StopPending`、等 `AdoptStagingAck`（5 + 3 秒）。成功后
+  `EjectPending` 保留到 target 被移除或重置。非 `Ready` 时：`Empty` 且有未消费的
+  `TargetRemoved` → 成功；`Empty` 且无 → `DEVICE_NOT_CONNECTED`；`Removing`
+  （此时队列非空）→ `BUSY`。
+- **`BUSY` 只保留给系统移除 / 安全弹出的受理**：它们的 SRB 所有权在端口驱动手里，
+  不能让端口等。Create / Remove 一律排队，不返回 `BUSY`。
 - 关闭用**会话代次**：作业带 `SessionId`，执行时与当前会话号比对；关闭先清会话号再入队，
   入队不再因闸门失败。
 
@@ -155,15 +164,18 @@ SRB 所有权 × 平台超时（C3）不在模型内：那是传输层契约，�
 当前按 `SRB_IO_CONTROL.Timeout = 3600` 的平台兜底口径继续，问题记录在
 [`docs/tmp/archive/2026-12-07-srb-ownership-vs-platform-timeout/`](../../tmp/archive/2026-12-07-srb-ownership-vs-platform-timeout/README.md)。
 
-## 5. 模块：只做不判、每 target 一份
+## 5. 模块：只做不判、每 target 一份；事件通道会话级
 
 | 模块 | 实例数 | 私有状态 | 自有资源 |
 | --- | --- | --- | --- |
 | 数据面 | 每 target 一个 | 队列、计数、批 | 无 |
-| 事件面 | 每 target 一个 | 槽、latch | 无 |
 | 媒体面 | 每 target 一个 | 队列、视图、worker 状态 | 每 target 一条 PASSIVE worker + section 视图 |
 
-三条规则：
+事件面不再是每 target 模块：每会话只有一条事件通道，最多一个挂起提交（命令 27/28），
+记录 `YUMEDISK_DISK_EVENT` 自带 `TargetId`；`StopPending` 与 `TargetRemoved` 都走它。
+没有 per-target 事件槽 / latch / 事件线程，事件通道也不参与 target 拆除聚合。
+
+三条规则（数据面与媒体面）：
 
 1. **模块状态私有**：只有模块自己写，对外只报 `Terminated` 一个事件。它和状态表不是副本——
    表回答"外部能不能进来"，模块状态回答"我内部的活清没清"。
@@ -175,13 +187,14 @@ SRB 所有权 × 平台超时（C3）不在模型内：那是传输层契约，�
 
 ### 5.1 拆除：发命令、收位、不 join
 
-控制器执行拆除只做三步：置 `拆盘中`（与准入同一把锁，同时失效）→ 给三块各发一条关闭命令 →
+控制器执行拆除只做三步：置 `拆盘中`（与准入同一把锁，同时失效）→ 给数据面与媒体面各发一条关闭命令 →
 返回队列。模块清空自己的活、退出自己的线程、解映射自己的视图，然后报 `Terminated`。
-状态表聚合三块，位齐后控制器完成拆除请求。
+状态表聚合两块，位齐后控制器完成拆除请求。事件通道是会话级的，不在 per-target 拆除里，
+也不报 `Terminated`。
 
 ### 5.2 卸载
 
-给所有 target 发关闭命令，等一个 adapter 级聚合位（所有 target 的 `Terminated`）再释放内存，
+给所有 target 发关闭命令，等一个 adapter 级聚合位（所有 target 的数据 / 媒体 `Terminated`）再释放内存，
 不逐个 join。介质卡死时卸载会停在对应模块的收位上——这不是欠账，是刻意依赖系统页调度：
 卡住属于介质/系统故障，驱动不越界替系统承诺，也不加超时兜底。它只挂卸载线程，不挂控制器。
 
@@ -191,7 +204,7 @@ SRB 所有权 × 平台超时（C3）不在模型内：那是传输层契约，�
 
 1. 换数据面的搬运方式（直连 ↔ 批）：状态表与其它模块不动；
 2. 换建盘的执行方式（worker ↔ 内联）：其它模块不动，它们只认"可用"；
-3. 删掉事件面：其余模块不动。
+3. 删掉事件通道：其余模块不动（事件通道不参与拆除聚合）。
 
 ## 6. 原子提交与资源预置
 
@@ -229,7 +242,7 @@ SRB 所有权 × 平台超时（C3）不在模型内：那是传输层契约，�
 | 建盘 | 作业位置、target 处于空、section 可映射、媒体 worker 可创建、内存 | 视图映射放在作业执行体里，失败时旧视图已摘 |
 | 拆盘 | 拆除权、在飞 I/O 可中止、介质视图可摘 | 只做"结算"，没有中止能力，拷贝还在跑 |
 | 关会话 | close owner、所有 target 可清扫、端点可撤销、runtime 可停 | 清扫可能被准入拒绝 |
-| 弹出 | 排空能力、应用应答通道、target 未在拆除 | 应答通道（事件槽）在交付时才失败 |
+| 弹出 | 排空能力、应用应答通道、target 未在拆除 | 应答通道（会话级事件通道）在交付时才失败 |
 | 写 ack 结算 | 位图空闲段、拷贝源与目的都可访问 | 位图先记了，拷贝才失败 |
 
 右列与审计报的"干了一半"是同一批位置：**执行中才获取资源的地方，就是脏中间态的地方。**
@@ -253,7 +266,7 @@ SRB 所有权 × 平台超时（C3）不在模型内：那是传输层契约，�
 
 拒绝码只有一种语义：`DEVICE_BUSY` 或 `INSUFFICIENT_RESOURCES`，且**拒绝时什么都没做**。
 
-- 生命周期命令默认排队（背压），只有 PnP 移除用 `BUSY`；
+- 生命周期命令默认排队（背压），只有系统移除 / 安全弹出用 `BUSY`；
 - 承诺资源不齐 → 拒绝；
 - 可强制回收的资源不参与拒绝。
 
@@ -289,10 +302,10 @@ SRB 所有权 × 平台超时（C3）不在模型内：那是传输层契约，�
 
 ```text
 core/state.c        状态表 + 转移函数（唯一写者），只暴露函数不暴露字段
-core/controller.c   控制器：每 target 作业队列 + 前置条件 + 聚合位
+core/controller.c   控制器：每 adapter 全局作业队列 + 前置条件 + 聚合位
 control/            控制面入口（IOCTL / PnP）
 queue/read|write/   数据面（直连与批都是它的内部实现）
-queue/event/        事件面
+queue/event/        事件通道（会话级，不参与 target 拆除）
 queue/lifecycle/    flush / reset / 在飞结算
 media/              媒体面：每 target worker + 视图
 adapter/            SRB 入口、能力、总线变更
@@ -307,7 +320,8 @@ adapter/            SRB 入口、能力、总线变更
 | 组件版本 `YUMEDISK_COMPONENT_VERSION_BE` | `windows/shared/yumedisk_proto.h` | 不能动：AppKernel 在打开会话时比对 |
 | INF `DriverVer` | 由构建从组件版本生成 | 固定跟随组件版本，重装不再改第四段 |
 
-2026-12-08 起版本固定为 `0.1.2.1`，继续按这个号演进；构建不再传
-`-p:YumeDriverInfRevision`。同版本重装时 PnP 不会替换驱动包，流程固定为：先
+2026-12-08 起版本固定为 `0.1.2.2`，继续按这个号演进；版本是唯一协议门槛，
+`0.1.2.2` 不与旧 AppKernel 兼容，也不引入能力位。构建不再用 INF revision
+（不传 `-p:YumeDriverInfRevision`）。同版本重装时 PnP 不会替换驱动包，流程固定为：先
 `pnputil /delete-driver <oemNN> /uninstall` 清掉旧包，再
 `pnputil /add-driver ... /install`。

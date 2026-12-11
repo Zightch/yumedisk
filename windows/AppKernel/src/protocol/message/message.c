@@ -298,14 +298,35 @@ AK_STATUS AkProtocolPreparePostEventSlot(
     UINT32 target_id,
     UINT64 tx_id)
 {
-    return AkProtocolMessageReset(
+    AK_STATUS status;
+    PYUMEDISK_EVENT_SLOT_DESCRIPTOR slot;
+
+    /* target_id == 0 表示会话级事件通道（每会话一个挂起提交）：消息头和
+       描述符里的 TargetId 都写 0，记录自己的 TargetId 由驱动在完成时填写。
+       描述符的 SessionId / KernelVa / Capacity 由 KMDF 用自己的值覆盖，应用
+       只负责 SlotId。 */
+    status = AkProtocolMessageReset(
         request,
         YumeDiskCommandPostEventSlot,
-        0u,
+        (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE,
         session_id,
         tx_id,
         target_id,
         0u);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    slot = &((PYUMEDISK_SUBMIT_EVENT_SLOT)request->Message->Payload)->Slot;
+    slot->SessionId = session_id;
+    slot->SlotId = tx_id;
+    slot->TargetId = target_id;
+    slot->Reserved0 = 0u;
+    slot->KernelVa = 0ull;
+    slot->Capacity = 0u;
+    slot->Flags = 0u;
+
+    return AK_STATUS_SUCCESS;
 }
 
 AK_STATUS AkProtocolAsyncIoInitialize(

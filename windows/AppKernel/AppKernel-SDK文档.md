@@ -43,11 +43,11 @@
 它只负责：
 
 - `KMDF` 控制会话打开、heartbeat、关闭。
-- 按盘维护 read worker、write worker、event worker。
+- 按盘维护 read worker、write worker；每个会话一个 event worker。
 - 投递 `READ_BATCH` 与 `WRITE_BATCH`，一条命令同时带上一批的 ack 和本批的槽。
 - 写 ack 只随 `WRITE_BATCH` 的请求体携带；零槽（`SlotCount == 0`）的
   `WRITE_BATCH` 用来冲刷未满写批。
-- 常驻投递 `POST_EVENT_SLOT`，接驱动主动上报的盘级事件。
+- 常驻投递会话级 `POST_EVENT_SLOT`，接驱动主动上报的盘级事件。
 - 把写路径确定为“宿主给得出媒体地址就直写，给不出就 `stage_write` 暂存”。
 - 通过 session 级 response / notice 队列把最终状态回传给宿主。
 
@@ -120,8 +120,8 @@
 - 版本格式：`A.B.C.D`
 - 每段范围：`0-255`
 - 底层表示：大端序 `UINT32`
-- 当前版本：`0.1.2.1`
-- 当前常量：`AK_VERSION_BE == 0x00010201`
+- 当前版本：`0.1.2.2`
+- 当前常量：`AK_VERSION_BE == 0x00010202`
 
 `AK_VERSION_BE` 不是独立常量，它等于 `windows/shared/yumedisk_proto.h` 里的
 `YUMEDISK_COMPONENT_VERSION_BE`。`AppKernel`、`YumeDiskKMDF`、`YumeDiskSCSI`
@@ -618,7 +618,8 @@ typedef struct AK_DISK_PARAMS {
 - 建盘失败时 `*out_disk = NULL`，内部会先停 worker、释放对象资源，再 retire 句柄表
   项；不会留下“表里有 entry、对象已释放”的状态，也不会留下可 lookup 的句柄。
 - 失败返回的 `AK_STATUS` 可能是参数错误、`DEVICE_NOT_READY`（会话未 Running）、
-  `ALREADY_EXISTS`（同 target 已注册）或资源/协议错误。
+  `ALREADY_EXISTS`（同 target 已注册）、`DELETE_PENDING`（该 target 还有未消费的
+  `TargetRemoved`，原样返回给调用方）或资源/协议错误。
 
 字段解释：
 
@@ -657,7 +658,7 @@ typedef struct AK_DISK_PARAMS {
 3. 启动 read/write worker。
 4. 先让 read slot availability 就绪。
 5. 再发送 `CREATE_DISK`。
-6. 启动该盘专属 event worker，并常驻预投 `event slot`。
+6. 会话级 event worker 已在 `AkOpen` 后启动；建盘不再创建每盘事件线程，只确认会话事件通道在常驻投递 `event slot`。
 7. 最后入队 `AkResponseDiskOnline`，并把编码后的 id 写入 `*out_disk`。
 
 `AkResponseDiskOnline` 表示：
@@ -665,7 +666,7 @@ typedef struct AK_DISK_PARAMS {
 - `AppKernel` 的该盘 runtime 已经跑起来。
 - 驱动侧 `CREATE_DISK` 已完成。
 - 读路径已具备 probe read 能力。
-- 该盘的 `event slot` 驱动→应用面已经开始常驻。
+- 会话级事件通道已经在常驻投递（记录自带 `TargetId`），该盘事件会从这条链路到达。
 - 如果 `ReadOnly != 0`，只读语义会由 `SCSI` 统一对系统宣告并拦截系统写请求。
 
 它不表示：
@@ -1215,7 +1216,7 @@ typedef struct AK_WRITE_OP {
 固定要求：
 
 - 它是单盘级驱动→应用主动面，不走 response，也不走 session notice。
-- `event slot` 骨架已经在 `AppKernel / KMDF / SCSI` 之间接通，这条回调只从这一条链路收事件。
+- 事件通道是会话级的：每会话最多一个挂起 `POST_EVENT_SLOT`，`YUMEDISK_DISK_EVENT` 自带 `TargetId`，这条回调按记录里的 `TargetId` 路由到对应盘。驱动侧没有每盘事件线程；`AppKernel` 也按会话维护一个 event worker。
 - 当前有效事件是 `AkDiskEventTargetRemoved` 与 `AkDiskEventStopPending`；`AkDiskEventReserved0` 保留。
 - `AkDiskEventTargetRemoved` 表示系统把该 target 的磁盘设备移除了，宿主按盘级移除收尾。
 - `AkDiskEventStopPending` 表示驱动已排空在途写，正在等宿主接管 staging。`Flags` 是本次接管的 attempt 号；宿主必须调用 `AkReportStagingAdopted`，并把同一个 attempt 原样传回，否则驱动会在 3 秒后按弹出失败超时。
@@ -1347,7 +1348,7 @@ typedef struct AK_DISK_EVENT {
 固定要求：
 
 - 它是单盘级驱动→应用主动面，不走 response，也不走 session notice。
-- 当前 `event slot` 骨架已经在 `AppKernel / KMDF / SCSI` 之间接通，并且 `AK_DISK_OPS.on_event` 只从这一条链路接收盘级事件。
+- 当前事件通道是会话级的（每会话最多一个挂起提交，记录带 `TargetId`），并且 `AK_DISK_OPS.on_event` 只从这一条链路接收盘级事件。
 - `AkDiskEventTargetRemoved` 表示系统移除了该 target 的设备。
 - `AkDiskEventStopPending` 携带本次接管 attempt（`Flags`）。宿主用 `AkReportStagingAdopted` 回送接管结果；旧 attempt 的 ack 返回 `AK_STATUS_INVALID_PARAMETER`。
 - `AkDiskEventReserved0` 只保留编号，不承载语义。

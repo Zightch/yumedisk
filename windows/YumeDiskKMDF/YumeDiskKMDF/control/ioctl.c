@@ -526,18 +526,19 @@ ControlHandlePostEventSlot(
     ULONG capacity = 0;
     PVOID buffer;
     PYUMEDISK_MESSAGE message;
+    PYUMEDISK_EVENT_SLOT_DESCRIPTOR posted;
     PYUMEDISK_EVENT_SLOT_DESCRIPTOR slot;
     NTSTATUS status;
 
-    if (Input->Header.PayloadLength != 0) {
+    if (Input->Header.PayloadLength != sizeof(YUMEDISK_EVENT_SLOT_DESCRIPTOR)) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
         return;
     }
-    if (Input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
-    }
-    if (Input->Header.TxId == 0) {
+
+    posted = (PYUMEDISK_EVENT_SLOT_DESCRIPTOR)Input->Payload;
+    if ((posted->SlotId == 0) ||
+        (posted->TargetId != 0) ||
+        (posted->Reserved0 != 0)) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
         return;
     }
@@ -562,13 +563,15 @@ ControlHandlePostEventSlot(
     message->Header.Size = 88;
     message->Header.Command = YumeDiskCommandSubmitEventSlot;
     message->Header.SessionId = ControlSessionGetId(Session);
-    message->Header.TargetId = Input->Header.TargetId;
+    message->Header.TargetId = 0;
     message->Header.PayloadLength = sizeof(YUMEDISK_SUBMIT_EVENT_SLOT);
 
+    /* The event channel is session wide; the target travels in each event
+       record, never in the slot. */
     slot = &((PYUMEDISK_SUBMIT_EVENT_SLOT)message->Payload)->Slot;
-    slot->SessionId = ControlSessionGetId(Session);
-    slot->SlotId = Input->Header.TxId;
-    slot->TargetId = Input->Header.TargetId;
+    slot->SessionId = message->Header.SessionId;
+    slot->SlotId = posted->SlotId;
+    slot->TargetId = 0;
     slot->Reserved0 = 0;
     slot->KernelVa = (UINT64)(ULONG_PTR)systemAddress;
     slot->Capacity = capacity;
@@ -578,7 +581,6 @@ ControlHandlePostEventSlot(
                             Request,
                             message,
                             88,
-                            Input->Header.TargetId,
                             TRUE,
                             (ULONG_PTR)sizeof(YUMEDISK_DISK_EVENT));
 
@@ -683,7 +685,6 @@ ControlHandleReadBatch(
                             Request,
                             message,
                             (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + payloadLength),
-                            Input->Header.TargetId,
                             FALSE,
                             capacity);
 
@@ -785,7 +786,6 @@ ControlHandleWriteBatch(
                             Request,
                             message,
                             (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + payloadLength),
-                            Input->Header.TargetId,
                             FALSE,
                             capacity);
 

@@ -9,7 +9,6 @@
 --*/
 
 #include "../../core/defs.h"
-#include "../../device/device.h"
 #include "../../session/session.h"
 #include "../miniport/miniport.h"
 #include "../runtime.h"
@@ -27,7 +26,6 @@ ControlSlotComplete(
     PCTRL_RUNTIME runtime;
     WDFREQUEST request;
     ULONG_PTR information;
-    ULONG targetId;
     BOOLEAN eventSlot;
     NTSTATUS status;
 
@@ -44,14 +42,11 @@ ControlSlotComplete(
     runtime = slot->Runtime;
     request = slot->Request;
     information = slot->Information;
-    targetId = slot->TargetId;
     eventSlot = slot->EventSlot;
     status = (NTSTATUS)Status;
 
     if (eventSlot) {
-        ControlTargetReleaseEventSlot(ControlGetDeviceContext(session->Device),
-                                      targetId,
-                                      request);
+        ControlSessionReleaseEventSlot(session, request);
     }
 
     if (request != NULL) {
@@ -72,11 +67,9 @@ ControlSlotSubmit(
     _In_ WDFREQUEST Request,
     _In_ PVOID MessageBuffer,
     _In_ ULONG MessageSize,
-    _In_ ULONG TargetId,
     _In_ BOOLEAN EventSlot,
     _In_ ULONG_PTR Information)
 {
-    PCTRL_DEVICE device;
     PCTRL_RUNTIME runtime;
     PCTRL_SLOT slot;
     ULONG64 submitRoutine = 0;
@@ -84,11 +77,10 @@ ControlSlotSubmit(
     LONG result;
     NTSTATUS status;
 
-    device = ControlGetDeviceContext(Session->Device);
     runtime = &Session->Runtime;
 
     if (EventSlot) {
-        if (!ControlTargetReserveEventSlot(device, TargetId, Request)) {
+        if (!ControlSessionReserveEventSlot(Session, Request)) {
             WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
             return STATUS_DEVICE_BUSY;
         }
@@ -98,7 +90,7 @@ ControlSlotSubmit(
     if (!NT_SUCCESS(status)) {
         CtlTrace("S:admit", status, EventSlot);
         if (EventSlot) {
-            ControlTargetReleaseEventSlot(device, TargetId, Request);
+            ControlSessionReleaseEventSlot(Session, Request);
         }
         WdfRequestComplete(Request, status);
         return status;
@@ -108,7 +100,7 @@ ControlSlotSubmit(
         CtlTrace("S:noep", 0, EventSlot);
         ControlRuntimeReleaseSlot(runtime);
         if (EventSlot) {
-            ControlTargetReleaseEventSlot(device, TargetId, Request);
+            ControlSessionReleaseEventSlot(Session, Request);
         }
         WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
         return STATUS_DEVICE_NOT_READY;
@@ -119,7 +111,7 @@ ControlSlotSubmit(
         CtlTrace("S:noslot", 0, EventSlot);
         ControlRuntimeReleaseSlot(runtime);
         if (EventSlot) {
-            ControlTargetReleaseEventSlot(device, TargetId, Request);
+            ControlSessionReleaseEventSlot(Session, Request);
         }
         WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
         return STATUS_DEVICE_BUSY;
@@ -130,7 +122,6 @@ ControlSlotSubmit(
     slot->Session = Session;
     slot->Request = Request;
     slot->Information = Information;
-    slot->TargetId = TargetId;
     slot->EventSlot = EventSlot;
 
     result = ((PYUMEDISK_CONTROL_SUBMIT_ROUTINE)(ULONG_PTR)submitRoutine)(
@@ -143,7 +134,7 @@ ControlSlotSubmit(
     if (result != STATUS_PENDING) {
         /* Settled inline: the miniport will not call back for this token. */
         if (EventSlot) {
-            ControlTargetReleaseEventSlot(device, TargetId, Request);
+            ControlSessionReleaseEventSlot(Session, Request);
         }
         if ((NTSTATUS)result == STATUS_SUCCESS) {
             WdfRequestCompleteWithInformation(Request,

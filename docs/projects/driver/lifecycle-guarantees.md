@@ -13,7 +13,7 @@ AppKernel 及以上需要什么不在本文范围内。结构与等待的通用�
 
 1. **受理即确定。** 命令进来，要么当场给出确定结果，要么明确拒绝；不存在"先收下、可能永远不完成"。
 2. **受理即有界完成。** 一旦受理，驱动自己负责推进到成功、取消或硬件错误三者之一。
-3. **拒绝只有两种理由**：参数非法，或资源被占（队列满 / 适配器正在停止）。被拒时命令没有产生任何副作用。
+3. **拒绝只有两种理由**：参数非法，或资源被占（内存不足 / 适配器正在停止）。被拒时命令没有产生任何副作用。
 
 对应地，驱动内部**不做**：超时完成、内部重试、补发、延迟事件、去重标志。
 
@@ -24,24 +24,24 @@ AppKernel 及以上需要什么不在本文范围内。结构与等待的通用�
 | 打开会话（`ControlEvtFileCreate`） | KMDF 同步 | miniport 打开 + 端点挂接成功 | 已有会话打开（`SHARING_VIOLATION`） | KMDF 自己；失败路径不持锁收尾 |
 | 心跳 | KMDF 同步 | 状态检查通过并回包 | 会话未就绪 | KMDF 自己，不碰 SCSI |
 | QueryKmdfInfo / QueryScsiInfo | KMDF 同步（QueryScsiInfo 转发 SCSI） | 读 KMDF 缓存 / 取 SCSI 应答 | — | KMDF 自己 |
-| CreateDisk | SCSI 控制器线程（作业队列） | 映射 + 实例切换完成 | 队列满 / 控制器已停 | SCSI 控制器线程 |
-| RemoveDisk | SCSI 控制器线程（作业队列） | target 去活 + 在途 I/O 结算完成 | 同上 | SCSI 控制器线程 |
-| RemoveAllDisks | SCSI 控制器线程（作业队列） | 全部 target 去活 + 批量结算完成 | 同上 | SCSI 控制器线程 |
-| 系统移除（PnP SRB） | 槽空闲时就地；槽忙时 BUSY | 在途 I/O 结算 + `TargetRemoved` 交付 | 槽忙 → `SRB_STATUS_BUSY` | 端口驱动重试（见 §4.4） |
-| 系统移除（`HwUnitControl`） | SCSI 控制器线程（作业队列） | 同上 | 队列满 / 控制器已停 | SCSI 控制器线程；调用方 PASSIVE 有界等待 |
+| CreateDisk | SCSI 控制器线程（作业队列） | 映射 + 实例切换完成 | 控制器已停 / 参数非法；前置见 §4.3 | SCSI 控制器线程 |
+| RemoveDisk | SCSI 控制器线程（作业队列） | target 去活 + 在途 I/O 结算完成 | 控制器已停；target 不在 `Ready` → `NOT_FOUND` | SCSI 控制器线程 |
+| RemoveAllDisks | SCSI 控制器线程（作业队列） | 全部 target 去活 + 批量结算完成 | 控制器已停 | SCSI 控制器线程 |
+| 系统移除（PnP SRB） | 队列为空时入队；否则 `BUSY` | 在途 I/O 结算 + `TargetRemoved` 交付 | 受理时队列非空 → `SRB_STATUS_BUSY` | 端口驱动重试（见 §4.4） |
+| 系统移除（`HwUnitControl`） | SCSI 控制器线程（作业队列） | 同上 | 控制器已停 | SCSI 控制器线程；调用方 PASSIVE 有界等待 |
 | NotifyDataChanged | KMDF 同步 | 转发 miniport 成功 | target 不可见 | KMDF + SCSI 同步路径 |
 | ReadBatch / WriteBatch | KMDF slot → SCSI 队列 → 宿主媒体 | 宿主完成拷贝并回 ack | target 不在 Ready | **宿主媒体**（跨不可控边界，见 §4.6） |
-| EventSlot | SCSI → 宿主 | 宿主交付事件或取消 | target 不在 Ready | 宿主；关闭时由 RemoveAll 取消 |
+| EventSlot | 会话级事件通道 | 宿主交付事件或取消 | 会话 / 适配器已停止 | 驱动在关闭 / 卸载时以 `CANCELLED` 完成挂起提交 |
 | CancelSlot | SCSI 同步 | 从队列摘除或标记取消 | — | SCSI 自己 |
 | AdoptStagingAck | SCSI 同步 | 唤醒等待中的弹出 SRB | 无等待者 / attempt 不匹配 | SCSI 自己 |
-| 弹出（START STOP UNIT） | SCSI flush worker | 排空 + 接管 ack 或 3 秒 | — | SCSI 自己（发起方等应答方，见 §4.9） |
+| 弹出（START STOP UNIT） | SCSI 控制器作业（第一段）+ flush worker（第二段） | 排空 + 接管 ack 或 5 + 3 秒 | 队列非空 → `BUSY`；非 `Ready` 三态见 §4.4 | SCSI 自己（发起方等应答方，见 §4.9） |
 | 适配器停止 | `HwFreeAdapterResources` | worker 停 + 排队作业取消并完成 SRB | — | SCSI 自己 |
 
 ## 3. 等待清单：每个等待的上游是谁
 
 | 等待 | 位置 | 等谁 | 谁保证前进 | 不成立时 |
 | --- | --- | --- | --- | --- |
-| 作业槽提交 | `YdControllerSubmitJob` | 无（准入 `JobActive`，不等待） | 不适用 | — |
+| 作业提交 | `YdControllerSubmitJob` | 无（队列无界，不等待） | 不适用 | — |
 | 作业执行 | `YdControllerThreadRoutine` | 自己 | 控制器线程串行取队列 | — |
 | `HwUnitControl` 等作业 | `YdAdapterUnitControl`（`YdAdapterSystemRemove`） | 自己的控制器线程 | 作业有界 | 硬挂（PASSIVE，可查） |
 | 建盘映射 | `MmMapViewInSystemSpace` | 内核 | 映射必然返回 | 硬挂 |
@@ -61,30 +61,42 @@ AppKernel 及以上需要什么不在本文范围内。结构与等待的通用�
 
 **原来**：每个 target 一个 `LifecycleBusy`，CAS 抢、显式放。抢不到返回 `STATUS_DEVICE_BUSY`，把重试甩给上层；建盘把 `MmMapViewInSystemSpace` 圈在栅栏里，栅栏持有时间等于映射时间；系统移除拿不到栅栏就静默丢弃。
 
-**现在**：每个 target 一个状态（`Empty / Creating / Ready / Removing`），生命周期操作是排进控制器作业队列的**作业**，由每 adapter 一条控制器线程串行执行。提交方等的是**自己作业的完成**，不是别人释放的锁。
+**现在**：每个 target 一个状态（`Empty / Ready / Removing`），生命周期操作是排进每 adapter 一条
+**全局作业队列**的作业，由一条控制器线程串行执行。提交方等的是**自己作业的完成**，不是别人释放的锁。
 
 **取舍**：多了一条控制器线程和一个作业队列，换来"等待方与被等待方不再互相依赖"。栅栏的语义是"持有者自己保证尽快释放"，而持有者由调用方决定，没人能约束；作业队列把这个责任收回到驱动内部。
 
 ### 4.2 单控制器线程串行，不按 target 分片
 
-**取舍**：一个慢 create 会挡住别的 target 的 remove。接受这个代价，因为生命周期操作不是热路径，而串行让"谁在执行"和"谁在等"彻底分开，没有跨 target 的锁序问题。真出现"一个盘映射慢拖住另一个盘弹出"再按 target 分片。
+**取舍**：队列只有一条，一个慢 create 会挡住别的 target 的 remove。接受这个代价，因为生命周期操作不是热路径，而串行让"谁在执行"和"谁在等"彻底分开，没有跨 target 的锁序问题。真出现"一个盘映射慢拖住另一个盘弹出"再按 target 分片。
 
-### 4.3 生命周期命令排队，BUSY 只留给 PnP
+### 4.3 生命周期命令排队，BUSY 只留给系统移除 / 安全弹出
 
-生命周期作业按 target 保序排队，提交方等自己的完成事件；队列不设长度上限，内存不足时返回
-`INSUFFICIENT_RESOURCES`（确定的拒绝，不是"稍后再试"）。前置不满足时作业留队等下一次调度，
-不失败；Create 打到 `Ready`、Remove 打到 `Empty` 这类不会自行满足的前置直接确定失败。
+每 adapter 只有一条全局作业队列，不设长度上限；单控制器串行执行，同一时刻只有一个作业在跑。
+异步作业（拆除等 `Terminated`、弹出等应用 ack）保持在队头，在它完成前控制器不取下一个作业。
+提交方等自己的完成事件；内存不足时返回 `INSUFFICIENT_RESOURCES`（确定的拒绝，不是"稍后再试"）。
 
-唯一的例外是 PnP 移除：它的 SRB 所有权在端口驱动手里，目标队列非空时返回
-`STATUS_DEVICE_BUSY` 让端口重试。
+Create / Remove 不返回 `BUSY`：Create 在 `Empty` 执行、`TargetRemovedPending` 返回
+`STATUS_DELETE_PENDING`、`Ready` 返回 `STATUS_OBJECT_NAME_COLLISION`、`Removing` 留队；
+Remove 在 `Ready` 执行，其余返回 `STATUS_NOT_FOUND`。前置不会自行满足的作业直接确定失败，
+不留队等死。
 
-### 4.4 PnP 移除：队列空时排队并持有 SRB，队列忙时 BUSY
+唯一的例外是系统移除 / 安全弹出：它们的 SRB 所有权在端口驱动手里，受理时队列非空就返回
+`STATUS_DEVICE_BUSY` 让端口重试；队列为空才入队。
+
+### 4.4 系统移除 / 安全弹出：队列空时排队并持有 SRB，队列非空时 BUSY
 
 **依据**（官方文档原文）：Storport Queue Management —— *"If a miniport driver completes a request with a busy status (SRB_STATUS_BUSY or SCSISTAT_BUSY), the port driver will retry the request an indefinite number of times, until the request fails or is completed."*
 
-**取舍**：目标队列非空时返回 `SRB_STATUS_BUSY`，重试循环在端口驱动里。队列空时把 SRB 交给
-控制器作业持有，等模块报完 `Terminated` 再完成：拆除必须在 PASSIVE 控制器线程上做（停 worker、
-解映射视图、收聚合位），不能在 `HwStartIo` 里同步完成。这是全驱动唯一"持有 SRB 到稍后完成"的路径。
+**取舍**：控制器队列非空时返回 `SRB_STATUS_BUSY`，重试循环在端口驱动里。队列为空时把 SRB 交给
+控制器作业持有；系统移除等数据 / 媒体报完 `Terminated` 再完成，安全弹出按下述两段作业完成。
+拆除必须在 PASSIVE 控制器线程上做（停 worker、解映射视图、收聚合位），不能在 `HwStartIo` 里同步完成。
+这是系统移除与安全弹出仅有的"持有 SRB 到稍后完成"的路径。
+
+安全弹出是两段作业：第一段控制器做状态转移（取 attempt 与 flush 水位），第二段 flush worker
+排空（5 秒）、投 `StopPending`、等 `AdoptStagingAck`（3 秒）。成功后 `EjectPending` 保留到
+target 被移除或重置。弹出在非 `Ready` 时三态收口：`Empty` 且有未消费的 `TargetRemoved` →
+成功；`Empty` 且无 → `STATUS_DEVICE_NOT_CONNECTED`；`Removing`（此时队列非空）→ `BUSY`。
 
 `HwUnitControl` 的移除分支是同步回调、无法让端口驱动重试，只能提交作业并在 PASSIVE 有界等待。
 

@@ -80,7 +80,6 @@ ControlRuntimeInitialize(
         slot->Request = NULL;
         slot->Token = 0;
         slot->Information = 0;
-        slot->TargetId = 0;
         slot->EventSlot = FALSE;
         InitializeListHead(&slot->Link);
         InsertTailList(&Runtime->FreeSlots, &slot->Link);
@@ -205,7 +204,6 @@ ControlSlotReturn(
     Slot->Request = NULL;
     Slot->Session = NULL;
     Slot->Information = 0;
-    Slot->TargetId = 0;
     Slot->EventSlot = FALSE;
 
     KeAcquireSpinLock(&Runtime->Lock, &oldIrql);

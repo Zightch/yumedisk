@@ -29,11 +29,11 @@
    [ACK 中的宿主指针](../../protocols/driver-app/io-lifecycle.md#ack-中的宿主指针)。
 9. 关闭路径不做超时兜底，**所有构建一致**：等到 owner 结清，失败表现为硬挂，不保留
    请求、缓冲或句柄；驱动不提供 debug-only 断言。契约见
-   [关闭承诺、安全不变式与审计基线](../../protocols/driver-app/close-invariants.md) 的 `I1`-`I9`。
+   [关闭承诺、安全不变式与审计基线](../../protocols/driver-app/close-invariants.md) 的 `I1`-`I10`。
 10. `SCSI` 的生命周期操作（建盘、拆盘、清扫、系统移除）一律排进每 adapter 一个的
-    控制器作业队列，由单条 PASSIVE 控制器线程串行执行，执行完再完成 SRB；不再有
-    per-target 生命周期栅栏；生命周期命令一律排队（队列不设上限），只有 PnP 移除在目标队列
-    非空时返回 `DEVICE_BUSY`。等待方等的是
+    无界控制器作业队列，由单条 PASSIVE 控制器线程串行执行，执行完再完成 SRB；不再有
+    per-target 生命周期栅栏。应用建删一律排队；系统移除与安全弹出在受理时队列非空返回
+    `DEVICE_BUSY`，由端口驱动重试，队列为空才入队并立刻处理。等待方等的是
     自己的作业，不是别人释放的锁。契约见 [生命周期保证](./lifecycle-guarantees.md)。
 11. 控制命令不设驱动自造的超时：`HwStartIo` 里不等待，生命周期 SRB 交给控制器线程
     完成后 `RequestComplete`；`SRB_IO_CONTROL.Timeout` 是端口驱动的兜底，不是驱动

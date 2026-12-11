@@ -12,16 +12,20 @@
       media              介质视图与每盘 PASSIVE 媒体 worker
       scsi               CDB 分发与 sense
 
-    每 target 三块模块（状态与计数私有，只有模块自己写）：
+    每 target 两块模块（状态与计数私有，只有模块自己写）：
       Data    queue/read|write：Running / Closing / Closed，读 / 写 / 排水 / 拷贝
-      Events  queue/event：Running / Closing / Closed，事件槽 + latch
       Media   media：Running / Stopping / Stopped，媒体队列 + 每盘 PASSIVE 线程
+    事件面是会话级的（queue/event）：每会话一个挂起提交 + 一个定长记录队列。
     控制器只发命令（ResetLocked / Close / Stop）、收自己的 Terminated 位；
-    拆除 = Lifecycle → REMOVING → 三个 Terminated 位到齐 → FinishRemove。
+    拆除 = Lifecycle → REMOVING → 两个 Terminated 位到齐 → FinishRemove。
+
+    生命周期作业：每 adapter 一条全局无界 FIFO（YD_JOB），单控制器线程串行
+    执行；同一时刻只有一个当前作业，异步作业（拆除 / 弹出）留在当前位等完成，
+    控制器不取下一个作业。
 
     锁（只允许这三把，互不嵌套）：
-      TargetLock   每 target：状态表 + 三块模块的私有状态（同一把锁保护）
-      AdapterLock  每 adapter：控制器邮箱 / 作业槽 / 会话 / 视图释放
+      TargetLock   每 target：状态表 + 模块的私有状态（同一把锁保护）
+      AdapterLock  每 adapter：控制器作业队列 / 当前作业 / 会话事件通道 / 视图释放
       SessionLock  每 adapter：会话状态与端点代次
 
     地址约定（见 2026-12-07-driver-implementation-rules.md §5.1）：
@@ -63,14 +67,17 @@
 
 #define YD_READ_IDLE_FLAG       YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE
 
-/* 每 target 的事件位：控制器一次取走。弹出应答不走事件位，
-   由 flush worker 直接等 EjectAckEvent。 */
+/* 每 target 的拆除完成位：控制器一次取走。事件面是会话级的，不参与拆除，
+   所以这里只剩数据与媒体两位（bit 1 曾经是事件面，保留为空洞）。
+   弹出应答不走事件位，由 flush worker 直接等 EjectAckEvent。 */
 #define YD_EVT_DATA_TERMINATED  0x0000000000000001ULL
-#define YD_EVT_EVENT_TERMINATED 0x0000000000000002ULL
 #define YD_EVT_MEDIA_TERMINATED 0x0000000000000004ULL
 #define YD_EVT_ALL_TERMINATED   (YD_EVT_DATA_TERMINATED | \
-                                 YD_EVT_EVENT_TERMINATED | \
                                  YD_EVT_MEDIA_TERMINATED)
+
+/* 每 target 最多一条 TargetRemoved + 一条 StopPending 未交付，队列定长。 */
+#define YD_EVENT_RECORD_MAX     (YD_MAX_TARGETS * 2U)
+#define YD_JOB_TARGET_WORDS     ((YD_MAX_TARGETS + 63U) / 64U)
 
 #define YD_TAG_JOB              'JdsY'
 #define YD_TAG_READ             'RdsY'
@@ -208,29 +215,51 @@ typedef struct _YD_WRITE_BATCH {
 } YD_WRITE_BATCH;
 
 /* ------------------------------------------------------------------ */
-/* 事件槽                                                              */
+/* 会话级事件通道（C1）                                                  */
+/*                                                                     */
+/* 每会话一个挂起提交 + 一个定长记录队列。记录按 FIFO 交付：交付把 16 字节 */
+/* YUMEDISK_DISK_EVENT 写进提交的 KernelVa，完成该提交；提交的完成回调在  */
+/* 锁外调用。记录队列按“每 target 最多一条 TargetRemoved + 一条          */
+/* StopPending”定长，正常路径不可能满。                                   */
 /* ------------------------------------------------------------------ */
 
-typedef struct _YD_EVENT_DONE {
-    BOOLEAN Valid;
-    UINT64 CompletionContext;
-    UINT64 Token;
-    UINT64 CompletionRoutine;
+typedef struct _YD_EVENT_RECORD {
+    ULONG Kind;                 /* YUMEDISK_DISK_EVENT_KIND */
+    ULONG Flags;                /* StopPending: attempt；TargetRemoved: 0 */
     NTSTATUS Status;
-} YD_EVENT_DONE;
+    ULONG TargetId;
+} YD_EVENT_RECORD;
 
-typedef struct _YD_EVENT_SLOT {
+typedef struct _YD_EVENT_SUBMISSION {
     BOOLEAN Pending;
     ULONG64 KernelVa;
     ULONG Capacity;
     UINT64 CompletionContext;
     UINT64 Token;
     UINT64 CompletionRoutine;
+} YD_EVENT_SUBMISSION;
 
-    BOOLEAN StopPendingLatched;
-    ULONG StopPendingAttempt;
-    BOOLEAN TargetRemovedLatched;
-} YD_EVENT_SLOT;
+typedef struct _YD_EVENT_CHANNEL {
+    YD_EVENT_SUBMISSION Submission;
+
+    YD_EVENT_RECORD Records[YD_EVENT_RECORD_MAX];   /* 定长环形队列 */
+    ULONG Head;
+    ULONG Count;
+
+    /* 记录队列满时按会话故障处理：后续提交当场以 DEVICE_NOT_CONNECTED 完成。 */
+    BOOLEAN Faulted;
+
+    /* 会话已关：通道只接受关闭，记录一律丢弃；下一次 attach 复位。 */
+    BOOLEAN Closed;
+
+    /* 最近一次写进提交的 TargetRemoved；下一次提交就是它的消费确认。 */
+    BOOLEAN LastRemovedValid;
+    ULONG LastRemovedTarget;
+
+    /* 该系统移除记录已经投递（或已入队），但还没被下一次提交确认。
+       Create 的前置条件看这一位。 */
+    BOOLEAN TargetRemovedPending[YD_MAX_TARGETS];
+} YD_EVENT_CHANNEL;
 
 /* ------------------------------------------------------------------ */
 /* 介质直通                                                             */
@@ -255,20 +284,16 @@ typedef enum _YD_JOB_KIND {
     YdJobCreate = 0,
     YdJobRemove,
     YdJobRemoveAll,
-    YdJobSystemRemove
+    YdJobSystemRemove,
+    YdJobEject                 /* 系统安全弹出（START STOP UNIT, LoEj=1） */
 } YD_JOB_KIND;
 
 typedef struct _YD_JOB YD_JOB;
 
-/* 队列单元：每个 target 队列里放一条。RemoveAll 一个作业对应 YD_MAX_TARGETS
-   个单元，共享同一个 YD_JOB（Refs 计数决定何时完成 SRB）。 */
-typedef struct _YD_JOB_ENTRY {
-    LIST_ENTRY Link;            /* Target->JobQueue 或 Target->RemoveWaiters */
-    YD_JOB *Job;
-    ULONG TargetId;
-} YD_JOB_ENTRY;
-
+/* 队列单元就是一个作业：每 adapter 一条全局 FIFO，控制器一次只执行一个。
+   异步作业（拆除等 Terminated、弹出等应用 ack）保持为“当前作业”。 */
 typedef struct _YD_JOB {
+    LIST_ENTRY Link;            /* Adapter->JobList */
     YD_JOB_KIND Kind;
     ULONG TargetId;             /* RemoveAll 为 YD_ALL_TARGETS */
     ULONG64 SessionId;          /* 提交时的会话号；关闭清扫作业豁免 */
@@ -279,9 +304,14 @@ typedef struct _YD_JOB {
     PSTORAGE_REQUEST_BLOCK Srb;
     KEVENT DoneEvent;
     NTSTATUS Result;
-    YD_JOB_ENTRY *Entries;
-    ULONG EntryCount;
-    volatile LONG Refs;         /* 尚未完成的队列单元数 */
+
+    /* 异步推进：只有控制器线程写，EjectDone 由 flush worker 置位后唤醒控制器。 */
+    BOOLEAN Started;            /* 当前作业已经开始执行（拆除 / 弹出用） */
+    ULONG Attempt;              /* 弹出：adapter 内的尝试号 */
+    ULONG64 Watermark;          /* 弹出：受理时的写水位 */
+    BOOLEAN NoFlush;            /* 弹出：IMMED / NO_FLUSH，不排空不接管 */
+    volatile LONG EjectDone;    /* flush worker 完成第二段 */
+    ULONG64 PendingTargets[YD_JOB_TARGET_WORDS];  /* 还在等 Terminated 的 target 位图 */
 } YD_JOB;
 
 typedef enum _YD_FLUSH_KIND {
@@ -295,9 +325,11 @@ typedef struct _YD_FLUSH_JOB {
     YD_FLUSH_KIND Kind;
     ULONG TargetId;             /* 0..254，或 YD_ALL_TARGETS */
     ULONG Targets[8];           /* target 位图：flush 覆盖 / reset barrier 覆盖 */
-    PSTORAGE_REQUEST_BLOCK Srb;
+    PSTORAGE_REQUEST_BLOCK Srb; /* flush / barrier 自己的 SRB；弹出没有 SRB */
     ULONG64 Watermark[YD_MAX_TARGETS];
-    BOOLEAN NoFlush;
+    ULONG Attempt;              /* 弹出：控制器分配的尝试号 */
+    ULONG64 EjectWatermark;     /* 弹出：受理时取好的写水位 */
+    YD_JOB *Owner;              /* 弹出：生命周期作业；完成时由本 worker 结算 */
 } YD_FLUSH_JOB;
 
 #define YD_ALL_TARGETS 0xffffffffUL
@@ -334,13 +366,6 @@ typedef struct _YD_DATA_MODULE {
     LIST_ENTRY PostedWriteBatches;
     LIST_ENTRY PendingWriteList;
 } YD_DATA_MODULE;
-
-/* 事件面：事件槽 + 两个 latch。 */
-typedef struct _YD_EVENT_MODULE {
-    YD_MODULE_STATE State;
-    ULONG Pending;              /* 挂起的事件槽数（0/1） */
-    YD_EVENT_SLOT Slot;
-} YD_EVENT_MODULE;
 
 /* 媒体：每盘一个 PASSIVE 线程 + 媒体队列 + 视图（映射/解映射归本模块）。 */
 typedef struct _YD_MEDIA_MODULE {
@@ -383,13 +408,8 @@ struct _YD_TARGET {
     NTSTATUS StopAckStatus;
     KEVENT EjectAckEvent;
 
-    /* --- 控制器：每 target 一条 FIFO 作业队列（TargetLock 保护） --- */
-    LIST_ENTRY JobQueue;
-    LIST_ENTRY RemoveWaiters;   /* 正在拆除、等三块 Terminated 的队列单元 */
-
-    /* --- 三块模块的私有状态 --- */
+    /* --- 两块模块的私有状态 --- */
     YD_DATA_MODULE Data;
-    YD_EVENT_MODULE Events;
     YD_MEDIA_MODULE Media;
 };
 
@@ -400,10 +420,12 @@ struct _YD_TARGET {
 struct _YD_ADAPTER {
     BOOLEAN Initialized;
     PVOID StorPortHandle;       /* HwDeviceExtension */
-    KSPIN_LOCK AdapterLock;     /* 控制器邮箱 / 作业槽 / 视图释放链 */
+    KSPIN_LOCK AdapterLock;     /* 控制器作业队列 / 当前作业 / 事件通道 / 视图释放链 */
     KSPIN_LOCK SessionLock;     /* 会话状态与端点 */
 
-    /* 控制器 */
+    /* 控制器：一条全局无界 FIFO + 当前作业（AdapterLock 保护） */
+    LIST_ENTRY JobList;
+    YD_JOB *CurrentJob;
     ULONG64 TargetEvents[YD_MAX_TARGETS];
     /* 控制器自己的记录：每个 target 已报过哪些 Terminated（只有控制器线程写） */
     ULONG64 TargetTerminated[YD_MAX_TARGETS];
@@ -428,6 +450,9 @@ struct _YD_ADAPTER {
     BOOLEAN EndpointAttached;
     BOOLEAN EndpointClosing;
     UINT64 CompletionRoutine;
+
+    /* 会话级事件通道（AdapterLock 保护） */
+    YD_EVENT_CHANNEL EventChannel;
 
     volatile LONG64 NextEventId;
 
@@ -478,11 +503,12 @@ NTSTATUS YdStateCommitCreate(
     _In_ ULONG64 MediaSize);
 
 BOOLEAN YdStateBeginRemove(_Inout_ YD_TARGET *Target);
-BOOLEAN YdStateFinishRemove(_Inout_ YD_TARGET *Target, _Out_ PLIST_ENTRY Waiters);
+BOOLEAN YdStateFinishRemove(_Inout_ YD_TARGET *Target);
 BOOLEAN YdStateIsEmpty(_In_ YD_TARGET *Target);
 BOOLEAN YdStateIsPresent(_In_ YD_TARGET *Target);
 BOOLEAN YdStateIsRemoving(_In_ YD_TARGET *Target);
 BOOLEAN YdStateEjectPending(_In_ YD_TARGET *Target);
+YD_LIFECYCLE YdStateGetLifecycle(_In_ YD_TARGET *Target);
 
 typedef struct _YD_GEOMETRY {
     ULONG SectorSize;
@@ -516,8 +542,11 @@ VOID YdStateSignalProgressLocked(_Inout_ YD_TARGET *Target);
 
 NTSTATUS YdControllerStart(_Inout_ YD_ADAPTER *Adapter);
 VOID YdControllerStop(_Inout_ YD_ADAPTER *Adapter);
-NTSTATUS YdControllerPrepareJob(_Inout_ YD_ADAPTER *Adapter, _Inout_ YD_JOB *Job);
 NTSTATUS YdControllerSubmitJob(_Inout_ YD_ADAPTER *Adapter, _In_ YD_JOB *Job);
+/* 系统侧受理（PnP 移除 / 安全弹出）：只有队列完全空闲才入队，否则
+   STATUS_DEVICE_BUSY（由端口重试）。应用侧的建删走 SubmitJob，一律排队。 */
+NTSTATUS YdControllerSubmitIfIdle(_Inout_ YD_ADAPTER *Adapter, _In_ YD_JOB *Job);
+BOOLEAN YdControllerQueueBusy(_Inout_ YD_ADAPTER *Adapter);
 YD_JOB *YdJobAllocate(_Inout_ YD_ADAPTER *Adapter);
 VOID YdJobFree(_Inout_ YD_ADAPTER *Adapter, _Inout_ YD_JOB *Job);
 VOID YdControllerNotify(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG TargetId, _In_ ULONG64 Bits);
@@ -605,7 +634,7 @@ NTSTATUS YdWriteBatchSubmit(
 
 
 /* ------------------------------------------------------------------ */
-/* queue/event/event.c                                                 */
+/* queue/event/event.c —— 会话级事件通道                                 */
 /* ------------------------------------------------------------------ */
 
 NTSTATUS YdEventSubmitSlot(
@@ -615,13 +644,14 @@ NTSTATUS YdEventSubmitSlot(
     _In_ UINT64 CompletionContext,
     _In_ UINT64 Token,
     _In_ UINT64 CompletionRoutine);
-VOID YdEventInit(_Inout_ YD_TARGET *Target);         /* 适配器初始化，无并发 */
-VOID YdEventResetLocked(_Inout_ YD_TARGET *Target);  /* 建盘提交时由状态表在锁内调用 */
-VOID YdEventClose(_Inout_ YD_TARGET *Target, _In_ NTSTATUS Status);
-VOID YdEventLatchStopPending(_Inout_ YD_TARGET *Target, _In_ ULONG Attempt);
-VOID YdEventLatchTargetRemoved(_Inout_ YD_TARGET *Target);
-VOID YdEventDropLatches(_Inout_ YD_TARGET *Target, _In_ BOOLEAN StopPendingOnly);
-VOID YdEventCancelSlot(_Inout_ YD_TARGET *Target, _In_ NTSTATUS Status, _In_ BOOLEAN DropLatches);
+VOID YdEventInitChannel(_Inout_ YD_ADAPTER *Adapter);   /* 适配器初始化，无并发 */
+VOID YdEventCloseChannel(_Inout_ YD_ADAPTER *Adapter, _In_ NTSTATUS Status);
+VOID YdEventPostTargetRemoved(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG TargetId);
+VOID YdEventPostStopPending(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG TargetId,
+                            _In_ ULONG Attempt);
+VOID YdEventWithdrawStopPending(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG TargetId,
+                                _In_ ULONG Attempt);
+BOOLEAN YdEventTargetRemovedPending(_In_ YD_ADAPTER *Adapter, _In_ ULONG TargetId);
 
 /* ------------------------------------------------------------------ */
 /* media/media.c                                                       */

@@ -50,14 +50,12 @@ typedef enum _CTRL_SESSION_STATE {
 /* ------------------------------------------------------------------ */
 
 /*
- * The KMDF side only owns two per-target facts: the one posted event slot
- * the contract allows, and the friendly name registered ahead of a create.
- * Lifecycle and generation belong to the miniport, never here.
+ * The KMDF side only owns the friendly name registered ahead of a create.
+ * Lifecycle, generation and the event channel belong to the miniport, never
+ * here.
  */
 typedef struct _CTRL_TARGET_STATE {
     KSPIN_LOCK Lock;
-    WDFREQUEST EventRequest;
-    ULONGLONG EventSlotId;
     BOOLEAN NamePending;
     WCHAR FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
 } CTRL_TARGET_STATE;
@@ -85,7 +83,6 @@ struct _CTRL_SLOT {
     WDFREQUEST Request;
     ULONG64 Token;
     ULONG_PTR Information;
-    ULONG TargetId;
     BOOLEAN EventSlot;
 };
 
@@ -138,10 +135,18 @@ typedef struct _CTRL_RUNTIME {
 
 struct _CTRL_SESSION {
     /*
-     * SessionLock: lifecycle state, SessionId and the endpoint generation.
-     * It is never nested with the AdapterLock or a TargetLock.
+     * SessionLock: lifecycle state, SessionId, the endpoint generation and
+     * the session-wide event submission. It is never nested with the
+     * AdapterLock or a TargetLock.
      */
     KSPIN_LOCK Lock;
+
+    /*
+     * The event channel is session wide: at most one posted event slot
+     * request is outstanding for the whole session. EventRequest is that
+     * request, under Lock.
+     */
+    WDFREQUEST EventRequest;
 
     CTRL_SESSION_STATE State;
     ULONGLONG SessionId;

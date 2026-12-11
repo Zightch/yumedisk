@@ -24,7 +24,7 @@
 
 ## 关闭路径 fail-fast 验证
 
-关闭路径的承诺、`I1`-`I9` 和失败语义以
+关闭路径的承诺、`I1`-`I10` 和失败语义以
 [关闭承诺、安全不变式与审计基线](../../protocols/driver-app/close-invariants.md) 为准。
 2026-12-03 起 abandon 已删除；2026-12-06 起 debug 预算、关闭故障快照和故障注入也一并
 删除。现在**所有构建的关闭语义一致**：等到 owner 结清，失败表现为硬挂。驱动不提供
@@ -98,12 +98,18 @@ Windows Driver Policy 进入强制模式后会把旧交叉签名驱动视为未�
 | 同 target 建盘竞争 | `test create-race threads=8 target=0 rounds=200` | 8×200 | 每轮只有一个胜者 |
 | 同盘并发删除 | `test remove-race threads=8 rounds=200` | 8×200 | 一个 `Ok(Some)`，其余 `Ok(None)` |
 | close/remove 竞争 | `test close-remove-race rounds=200` | 200 | 不出现部分释放、不硬挂 |
+| 系统弹出 | `test system-eject-200 rounds=200`（管理员运行 `rust-cli`） | 200 | 每轮建盘→`START STOP UNIT(LoEj=1)`→系统移除→本地收尾；8 个 target 轮转避开迟到的 unit 移除；`errors=0`、无残留 |
 | 外部 I/O + 删除/弹出 | `test hold name_prefix=ydtest` + 管理员裸设备读写 | 20 | 在途写、安全删除/冷拔、worker 停止 |
 | 强杀/看门狗 | `test hold` + 强杀/`NtSuspendProcess` | 20 | 盘移除、会话 broken、无残留进程 |
 
 外部 I/O 由管理员脚本按 friendly name 找到 `\.\PhysicalDriveN`，用
 `FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH` 做对齐 4K 的写读校验；同一时间
 触发 `rm`、Explorer 弹出或 `test stop`。只允许在可丢弃 VM 上执行。
+
+`system-eject-200` 需要管理员权限：它按 INQUIRY 的 `Zightch/YumeDisk` 身份找到物理盘，
+直接下发 `START STOP UNIT(LoEj=1)`，和资源管理器“弹出”落到驱动的是同一条两段路径（排空、
+`StopPending`、应用 ack、系统移除）。非管理员运行会在第一轮报
+`cannot open physical drives; run rust-cli as administrator`。
 
 每项分 debug + Driver Verifier（Special Pool、Pool Tracking、Force IRQL、Deadlock
 Detection）和 release；release 硬挂只在可丢弃 VM 上做一次。跑测试前 `diag start`，

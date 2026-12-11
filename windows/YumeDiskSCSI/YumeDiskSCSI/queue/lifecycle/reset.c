@@ -4,7 +4,8 @@
     HwStartIo 在 DISPATCH 不能等：
       1. 每个 target：置 ResetPaused（新的批量写 / 直写被拒）；
       2. 摘掉还没开始的媒体请求，锁外按取消完成；
-      3. 结算 pending 读 / 写 / 批 / 事件槽（STATUS_CANCELLED）；
+      3. 结算 pending 读 / 写 / 批（STATUS_CANCELLED）；事件通道是会话级的，
+         不属于单个 target，reset 不动它；
       4. 若还有 DIRECT 拷贝或已开始的媒体拷贝，reset SRB 保持 pending，
          交给 PASSIVE flush worker 等拷贝归零后完成，再撤掉 ResetPaused。
 --*/
@@ -27,7 +28,6 @@ YdResetTargets(
         YdStateBeginReset(&Adapter->Targets[index]);
         YdMediaCancelUnstarted(&Adapter->Targets[index]);
         YdDataSweepTarget(&Adapter->Targets[index], STATUS_CANCELLED);
-        YdEventCancelSlot(&Adapter->Targets[index], STATUS_CANCELLED, TRUE);
     }
 
     if (YdFlushCopiesDrained(Adapter, Set)) {

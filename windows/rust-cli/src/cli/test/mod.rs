@@ -32,12 +32,14 @@ use host_media::DenseMemoryMedia;
 
 use crate::cli::host::AppResult;
 
+mod eject;
 mod parse;
 
 pub(crate) use self::parse::parse_test_command;
 
 const APP_KERNEL_DEVICE_BUSY: u32 = 0x8000_0011;
 const NT_STATUS_ALREADY_EXISTS: u32 = 0xC000_0035;
+const NT_STATUS_DELETE_PENDING: u32 = 0xC000_0056;
 const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
 const FATAL_LOG_LINES: usize = 48;
@@ -51,6 +53,7 @@ pub(crate) enum TestKind {
     TargetReuse200,
     SessionClose200,
     CloseRemoveRace,
+    SystemEject200,
     Hold,
 }
 
@@ -80,6 +83,7 @@ impl TestKind {
             Self::TargetReuse200 => "target-reuse-200",
             Self::SessionClose200 => "session-close-200",
             Self::CloseRemoveRace => "close-remove-race",
+            Self::SystemEject200 => "system-eject-200",
             Self::Hold => "hold",
         }
     }
@@ -93,6 +97,7 @@ impl TestKind {
             "target-reuse-200" => Some(Self::TargetReuse200),
             "session-close-200" => Some(Self::SessionClose200),
             "close-remove-race" => Some(Self::CloseRemoveRace),
+            "system-eject-200" => Some(Self::SystemEject200),
             "hold" => Some(Self::Hold),
             _ => None,
         }
@@ -121,6 +126,9 @@ impl TestKind {
             Self::CloseRemoveRace => {
                 "test close-remove-race [rounds=<n>] [size=<mib>] [threads=2] [stall_ms=<ms>] [abort_on_stall=<bool>]"
             }
+            Self::SystemEject200 => {
+                "test system-eject-200 [rounds=<n>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
+            }
             Self::Hold => {
                 "test hold [disks=<n>] [size=<mib>] [name_prefix=<prefix>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
             }
@@ -144,6 +152,9 @@ impl TestKind {
                 "create, close the session, reopen, and verify no disk remains"
             }
             Self::CloseRemoveRace => "one thread closes/reopens while another creates/removes",
+            Self::SystemEject200 => {
+                "create a disk, issue START STOP UNIT(LoEj=1) to its physical drive, wait for removal; requires administrator"
+            }
             Self::Hold => {
                 "create uniquely named disks and keep them until test stop for external I/O"
             }
@@ -191,6 +202,7 @@ impl TestConfig {
             TestKind::TargetReuse200 => (1, 200, Some(0)),
             TestKind::SessionClose200 => (1, 200, None),
             TestKind::CloseRemoveRace => (2, 200, None),
+            TestKind::SystemEject200 => (1, 200, None),
             TestKind::Hold => (1, 0, None),
         };
         Self {
@@ -361,6 +373,7 @@ pub(crate) fn list_lines() -> Vec<String> {
         TestKind::TargetReuse200,
         TestKind::SessionClose200,
         TestKind::CloseRemoveRace,
+        TestKind::SystemEject200,
         TestKind::Hold,
     ] {
         lines.push(format!(
@@ -718,6 +731,11 @@ fn spawn_initial_workers(run: &Arc<TestRun>) -> Result<(), String> {
             }
             result
         }
+        TestKind::SystemEject200 => {
+            spawn_tracked(run, "test-system-eject-200".to_string(), move |run| {
+                run_system_eject_rounds(&run)
+            })
+        }
         TestKind::Hold => spawn_tracked(run, "test-hold".to_string(), move |run| run_hold(&run)),
     };
     if result.is_err() {
@@ -796,6 +814,11 @@ fn is_retryable_create(kind: TestKind, text: &str) -> bool {
         return true;
     }
     if is_hex_code(text, APP_KERNEL_DEVICE_BUSY) || is_hex_code(text, NT_STATUS_ALREADY_EXISTS) {
+        return true;
+    }
+    /* 系统移除的 TargetRemoved 还没被应用消费时，同 target 建盘按契约返回
+       DELETE_PENDING；应用消费后即可重试。 */
+    if kind == TestKind::SystemEject200 && is_hex_code(text, NT_STATUS_DELETE_PENDING) {
         return true;
     }
     kind == TestKind::CloseRemoveRace && matches!(text, "session-not-open" | "session-closing")
@@ -1018,6 +1041,65 @@ fn run_session_close_rounds(run: &TestRun) {
                     .map(|disk| format!("{}:{}", disk.target_id, disk.lifecycle_text))
                     .collect::<Vec<_>>()
                     .join(",")
+            ));
+            return;
+        }
+        completed = completed.saturating_add(1);
+        run.counters
+            .rounds_completed
+            .fetch_add(1, Ordering::Relaxed);
+        run.record_latency(started.elapsed());
+        run.note_progress();
+    }
+}
+
+fn run_system_eject_rounds(run: &TestRun) {
+    let rounds = run.config.rounds;
+    let mut completed = 0u64;
+    while !run.is_stop() && (rounds == 0 || completed < rounds) {
+        let started = Instant::now();
+        /* 上一轮的系统移除可能还留着旧 PnP 节点；同一 target 复用时先等它消失，
+           否则本轮会找到旧 PDO 并收到 CHECK CONDITION。 */
+        if !eject::wait_no_yume_drive(Duration::from_secs(15)) {
+            run.counters.errors.fetch_add(1, Ordering::Relaxed);
+            run.fail_and_dump(
+                "system-eject: previous YumeDisk device did not disappear in 15s".to_string(),
+            );
+            return;
+        }
+        let name = format!("ydeject-{completed}");
+        /* 不连续复用同一 target：端口对旧 unit 的系统移除可能在应用已经建好
+           新盘之后才送到，按 target 号会把新盘当成旧实例拆掉。真实宿主也应
+           避免刚被系统移除的 target 立刻复用。 */
+        let target = 1 + (completed % 8) as u32;
+        let Some(target_id) = create_with_retry(run, Some(target), Some(&name)) else {
+            return;
+        };
+        let drive = match eject::find_yume_drive(Duration::from_secs(5)) {
+            Ok(drive) => drive,
+            Err(error) => {
+                run.counters.errors.fetch_add(1, Ordering::Relaxed);
+                run.fail_and_dump(format!("system-eject target={target_id}: {error}"));
+                return;
+            }
+        };
+        if let Err(error) = eject::eject_drive(drive) {
+            run.counters.errors.fetch_add(1, Ordering::Relaxed);
+            run.fail_and_dump(format!(
+                "system-eject target={target_id} drive={drive}: {error}"
+            ));
+            return;
+        }
+        /* 系统移除后本地 runtime 还要收尾：AkRemoveDisk 拿到 NOT_FOUND 也算
+           “已移除”，BackendRust 会释放 media。 */
+        if remove_with_retry(run, target_id, run.config.disposition, true).is_none() {
+            return;
+        }
+        /* 应用侧已经收尾，但系统 PnP 节点可能还没消失；等它退出再进入下一轮。 */
+        if !eject::wait_no_yume_drive(Duration::from_secs(15)) {
+            run.counters.errors.fetch_add(1, Ordering::Relaxed);
+            run.fail_and_dump(format!(
+                "system-eject target={target_id}: device did not disappear in 15s"
             ));
             return;
         }

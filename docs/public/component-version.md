@@ -1,6 +1,6 @@
 # 组件版本约定
 
-`YUMEDISK_COMPONENT_VERSION_BE` 定义在 `windows/shared/yumedisk_proto.h`，当前值是 `0.1.2.1`。
+`YUMEDISK_COMPONENT_VERSION_BE` 定义在 `windows/shared/yumedisk_proto.h`，当前值是 `0.1.2.2`。
 
 ## 修改规则
 

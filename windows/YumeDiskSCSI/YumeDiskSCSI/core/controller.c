@@ -1,14 +1,17 @@
 /*++
     core/controller.c - 控制器 worker。
 
-    一个 PASSIVE、每 adapter 一个的线程：
-      - 每 target 一条 FIFO 作业队列；控制器遍历 target，取队头，
-        前置满足才执行，否则留队等下一次调度（同一 target 保序，不同 target
-        互不阻塞）；
-      - 拆除 = Lifecycle → REMOVING → 给三块模块各发一条关闭命令（不 join） →
-        收齐 DATA / EVENT / MEDIA 三个 Terminated 位 → FinishRemove；
-      - 拆除 / RemoveAll 的 SRB 暂存在 target 的 RemoveWaiters 里，位齐后由
-        控制器完成（RemoveAll 用剩余 target 计数决定何时完成它的 SRB）。
+    一个 PASSIVE、每 adapter 一个的线程，执行一条全局无界的生命周期 FIFO：
+      - 建盘、删盘、RemoveAll、系统移除、系统弹出都是队列里的作业；
+      - 同一时刻只执行一个作业；作业可以异步（拆除等 Terminated、弹出等应用
+        ack），此时 CurrentJob 保持为该作业，控制器不取下一个；
+      - 前置不满足就留在 CurrentJob 等下一次调度（Create 需要 Empty、Remove
+        需要 Ready），确定失败才摘掉；
+      - 拆除 = Lifecycle → REMOVING → 给数据 / 媒体两块模块各发一条关闭命令
+        （不 join）→ 收齐 DATA / MEDIA 两个 Terminated 位 → FinishRemove；
+      - 弹出分两段：控制器做 YdStateBeginEject（attempt、水位）后交给 flush
+        worker 做排空 / 接管；flush worker 完成后置 EjectDone，控制器完成作业
+        与 SRB。
 
     控制器线程永不阻塞：它只受理动作、只收聚合位，不 join 任何线程、不轮询计数。
 --*/
@@ -63,6 +66,8 @@ YdControllerStart(
     Adapter->Stop = 0;
     Adapter->SubmitsInFlight = 0;
     KeInitializeEvent(&Adapter->SubmitsIdle, NotificationEvent, TRUE);
+    InitializeListHead(&Adapter->JobList);
+    Adapter->CurrentJob = NULL;
     RtlZeroMemory(Adapter->TargetEvents, sizeof(Adapter->TargetEvents));
     RtlZeroMemory(Adapter->TargetTerminated, sizeof(Adapter->TargetTerminated));
 
@@ -90,42 +95,40 @@ YdJobFree(
 {
     UNREFERENCED_PARAMETER(Adapter);
 
-    if (Job->Entries != NULL) {
-        YdFree(Job->Entries);
-        Job->Entries = NULL;
-    }
     YdFree(Job);
 }
 
-/* 提交前把队列单元准备好（分配失败时调用方还回作业，不留下任何状态）。
-   RemoveAll 一个作业对应 YD_MAX_TARGETS 个单元，共享同一个 YD_JOB。 */
-NTSTATUS
-YdControllerPrepareJob(
-    _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ YD_JOB *Job)
+/* 提交前的登记：停止方置 Stop 后等 SubmitsInFlight 归零，才不会出现
+   “读到未停止、入队时控制器已经排空完”的孤儿作业。
+   无论接受与否，调用方都必须配对调用 YdSubmitLeave。 */
+static
+BOOLEAN
+YdSubmitEnter(
+    _Inout_ YD_ADAPTER *Adapter)
 {
-    ULONG count;
-    ULONG index;
-
-    UNREFERENCED_PARAMETER(Adapter);
-
-    count = (Job->Kind == YdJobRemoveAll) ? YD_MAX_TARGETS : 1;
-
-    Job->Entries = (YD_JOB_ENTRY *)YdAlloc(sizeof(YD_JOB_ENTRY) * count, YD_TAG_JOB);
-    if (Job->Entries == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+    if (InterlockedIncrement(&Adapter->SubmitsInFlight) == 1) {
+        KeClearEvent(&Adapter->SubmitsIdle);
     }
 
-    Job->EntryCount = count;
-    Job->Refs = (LONG)count;
+    return (InterlockedCompareExchange(&Adapter->Stop, 0, 0) == 0);
+}
 
-    for (index = 0; index < count; index++) {
-        Job->Entries[index].Job = Job;
-        Job->Entries[index].TargetId =
-            (Job->Kind == YdJobRemoveAll) ? index : Job->TargetId;
+static
+VOID
+YdSubmitLeave(
+    _Inout_ YD_ADAPTER *Adapter)
+{
+    if (InterlockedDecrement(&Adapter->SubmitsInFlight) == 0) {
+        KeSetEvent(&Adapter->SubmitsIdle, IO_NO_INCREMENT, FALSE);
     }
+}
 
-    return STATUS_SUCCESS;
+static
+BOOLEAN
+YdJobTargetValid(
+    _In_ YD_JOB *Job)
+{
+    return (Job->Kind == YdJobRemoveAll) || (Job->TargetId <= YD_MAX_USABLE_TARGET);
 }
 
 NTSTATUS
@@ -133,62 +136,77 @@ YdControllerSubmitJob(
     _Inout_ YD_ADAPTER *Adapter,
     _In_ YD_JOB *Job)
 {
-    ULONG index;
     KIRQL oldIrql;
     NTSTATUS status = STATUS_SUCCESS;
 
-    /* 先登记提交、再读 Stop：停止方置 Stop 后等这里归零，才不会出现
-       "读到未停止、入队时控制器已经排空完" 的孤儿作业。 */
-    if (InterlockedIncrement(&Adapter->SubmitsInFlight) == 1) {
-        KeClearEvent(&Adapter->SubmitsIdle);
+    if (!YdJobTargetValid(Job)) {
+        return STATUS_INVALID_PARAMETER;
     }
 
-    if (InterlockedCompareExchange(&Adapter->Stop, 0, 0) != 0) {
-        /* 控制器已停止：确定失败，不把作业留在没人处理的队列里。 */
-        status = STATUS_DELETE_PENDING;
-        goto Done;
+    if (!YdSubmitEnter(Adapter)) {
+        YdSubmitLeave(Adapter);
+        return STATUS_DELETE_PENDING;
     }
 
-    if (Job->Kind == YdJobRemoveAll) {
-        for (index = 0; index < Job->EntryCount; index++) {
-            YD_TARGET *target = &Adapter->Targets[index];
-
-            KeAcquireSpinLock(&target->Lock, &oldIrql);
-            InsertTailList(&target->JobQueue, &Job->Entries[index].Link);
-            KeReleaseSpinLock(&target->Lock, oldIrql);
-        }
-    } else {
-        YD_TARGET *target;
-
-        if ((Job->TargetId >= YD_MAX_TARGETS) || (Job->EntryCount == 0)) {
-            status = STATUS_INVALID_PARAMETER;
-            goto Done;
-        }
-
-        target = &Adapter->Targets[Job->TargetId];
-
-        KeAcquireSpinLock(&target->Lock, &oldIrql);
-
-        /* 唯一保留 BUSY 的路径：PnP 系统移除，SRB 所有权在端口驱动手里。 */
-        if ((Job->Kind == YdJobSystemRemove) &&
-            (Job->Srb != NULL) &&
-            !IsListEmpty(&target->JobQueue)) {
-            KeReleaseSpinLock(&target->Lock, oldIrql);
-            status = STATUS_DEVICE_BUSY;
-            goto Done;
-        }
-
-        InsertTailList(&target->JobQueue, &Job->Entries[0].Link);
-        KeReleaseSpinLock(&target->Lock, oldIrql);
-    }
+    KeAcquireSpinLock(&Adapter->AdapterLock, &oldIrql);
+    InsertTailList(&Adapter->JobList, &Job->Link);
+    KeReleaseSpinLock(&Adapter->AdapterLock, oldIrql);
 
     KeSetEvent(&Adapter->ControllerWake, IO_NO_INCREMENT, FALSE);
 
-Done:
-    if (InterlockedDecrement(&Adapter->SubmitsInFlight) == 0) {
-        KeSetEvent(&Adapter->SubmitsIdle, IO_NO_INCREMENT, FALSE);
-    }
+    YdSubmitLeave(Adapter);
     return status;
+}
+
+/* 系统侧受理：PnP 移除与安全弹出在队列非空时回 BUSY，由端口重试；只有队列
+   完全空闲（没有当前作业、JobList 为空）才入队。检查与入队在同一临界区，
+   避免两个并发受理都看到“空队列”。 */
+NTSTATUS
+YdControllerSubmitIfIdle(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_ YD_JOB *Job)
+{
+    KIRQL oldIrql;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (!YdJobTargetValid(Job)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (!YdSubmitEnter(Adapter)) {
+        YdSubmitLeave(Adapter);
+        return STATUS_DELETE_PENDING;
+    }
+
+    KeAcquireSpinLock(&Adapter->AdapterLock, &oldIrql);
+    if ((Adapter->CurrentJob != NULL) || !IsListEmpty(&Adapter->JobList)) {
+        status = STATUS_DEVICE_BUSY;
+    } else {
+        InsertTailList(&Adapter->JobList, &Job->Link);
+    }
+    KeReleaseSpinLock(&Adapter->AdapterLock, oldIrql);
+
+    if (status == STATUS_SUCCESS) {
+        KeSetEvent(&Adapter->ControllerWake, IO_NO_INCREMENT, FALSE);
+    }
+
+    YdSubmitLeave(Adapter);
+    return status;
+}
+
+/* 队列非空 = 有当前作业或还有排队的作业。弹出受理用它决定是否回 BUSY。 */
+BOOLEAN
+YdControllerQueueBusy(
+    _Inout_ YD_ADAPTER *Adapter)
+{
+    KIRQL oldIrql;
+    BOOLEAN busy;
+
+    KeAcquireSpinLock(&Adapter->AdapterLock, &oldIrql);
+    busy = (Adapter->CurrentJob != NULL) || !IsListEmpty(&Adapter->JobList);
+    KeReleaseSpinLock(&Adapter->AdapterLock, oldIrql);
+
+    return busy;
 }
 
 VOID
@@ -238,25 +256,25 @@ YdJobComplete(
     }
 }
 
-/* 一个队列单元完成：Refs 归零时完成整个作业（RemoveAll 的最后一个 target）。 */
+/* 完成当前作业：先摘掉 CurrentJob，再在锁外完成 SRB / 唤醒等待方。 */
 static
 VOID
-YdJobEntryDone(
+YdJobFinish(
     _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ YD_JOB_ENTRY *Entry,
+    _Inout_ YD_JOB *Job,
     _In_ NTSTATUS Status)
 {
-    YD_JOB *job = Entry->Job;
+    KIRQL oldIrql;
 
-    /* 注意 STATUS_DEVICE_BUSY 是 warning（NT_SUCCESS 为真），所以这里不能只
-       记录 !NT_SUCCESS 的状态；最后一个完成的单元决定作业结果。 */
-    job->Result = Status;
+    Job->Result = Status;
 
-    if (InterlockedDecrement(&job->Refs) == 0) {
-        YdJobComplete(Adapter, job);
+    KeAcquireSpinLock(&Adapter->AdapterLock, &oldIrql);
+    if (Adapter->CurrentJob == Job) {
+        Adapter->CurrentJob = NULL;
     }
+    KeReleaseSpinLock(&Adapter->AdapterLock, oldIrql);
 
-    KeSetEvent(&Adapter->ControllerWake, IO_NO_INCREMENT, FALSE);
+    YdJobComplete(Adapter, Job);
 }
 
 /* ------------------------------------------------------------------ */
@@ -277,18 +295,13 @@ YdHarvestTerminated(
     Adapter->TargetTerminated[TargetId] |= ((ULONG64)bits & YD_EVT_ALL_TERMINATED);
 }
 
-/* 三个模块都报过 Terminated 且仍在拆除 → FinishRemove，并把等这次拆除的
-   队列单元摘下、在锁外完成。返回 TRUE 表示已经收口。 */
+/* 两个模块都报过 Terminated 且仍在拆除 → FinishRemove。返回 TRUE 表示已经收口。 */
 static
 BOOLEAN
 YdControllerTryFinish(
     _Inout_ YD_ADAPTER *Adapter,
     _In_ ULONG TargetId)
 {
-    YD_TARGET *target = &Adapter->Targets[TargetId];
-    LIST_ENTRY waiters;
-    PLIST_ENTRY entry;
-
     YdHarvestTerminated(Adapter, TargetId);
 
     if ((Adapter->TargetTerminated[TargetId] & YD_EVT_ALL_TERMINATED) !=
@@ -296,24 +309,16 @@ YdControllerTryFinish(
         return FALSE;
     }
 
-    if (!YdStateFinishRemove(target, &waiters)) {
+    if (!YdStateFinishRemove(&Adapter->Targets[TargetId])) {
         return FALSE;
     }
 
-    while (!IsListEmpty(&waiters)) {
-        entry = RemoveHeadList(&waiters);
-        YdJobEntryDone(Adapter, CONTAINING_RECORD(entry, YD_JOB_ENTRY, Link),
-                       STATUS_SUCCESS);
-    }
-
     YdAdapterBusChange(Adapter, TargetId);
-    KeSetEvent(&Adapter->ControllerWake, IO_NO_INCREMENT, FALSE);
     return TRUE;
 }
 
-/* 拆除三段式的前两段：状态表 → REMOVING，然后给三个模块各发一条关闭命令。
-   模块自己取消自己的 SRB / 槽 / 拷贝，清空后置自己的 Terminated 位。
-   返回三块是否已经同步清空（没有可拆的东西也算清空）。 */
+/* 拆除两段式的前两段：状态表 → REMOVING，然后给两块模块各发一条关闭命令。
+   返回 FALSE 表示目标已经不在 Ready、没有开始拆除。 */
 static
 BOOLEAN
 YdBeginTargetRemove(
@@ -325,35 +330,99 @@ YdBeginTargetRemove(
 
     if (!YdStateBeginRemove(target)) {
         YD_TRACE_ARG("RM:not-present", TargetId);
-        return TRUE;
+        return FALSE;
     }
 
     YD_TRACE_ARG("RM:begin", TargetId);
 
-    /* 本次拆除从零开始：上一代收口时三个位都已取走，不会残留。 */
+    /* 本次拆除从零开始：上一代收口时两个位都已取走，不会残留。 */
     Adapter->TargetTerminated[TargetId] = 0;
 
     YdMediaBeginClose(target, Settle);
     YdDataClose(target, Settle);
-    YdEventClose(target, Settle);
 
     YdHarvestTerminated(Adapter, TargetId);
 
-    return (Adapter->TargetTerminated[TargetId] & YD_EVT_ALL_TERMINATED) ==
-           YD_EVT_ALL_TERMINATED;
+    return TRUE;
 }
 
 static
 VOID
-YdAddRemoveWaiter(
-    _Inout_ YD_TARGET *Target,
-    _Inout_ YD_JOB_ENTRY *Entry)
+YdJobSetPending(
+    _Inout_ YD_JOB *Job,
+    _In_ ULONG TargetId)
 {
-    KIRQL oldIrql;
+    Job->PendingTargets[TargetId / 64] |= (1ULL << (TargetId % 64));
+}
 
-    KeAcquireSpinLock(&Target->Lock, &oldIrql);
-    InsertTailList(&Target->RemoveWaiters, &Entry->Link);
-    KeReleaseSpinLock(&Target->Lock, oldIrql);
+static
+BOOLEAN
+YdJobHasPending(
+    _In_ const YD_JOB *Job)
+{
+    ULONG word;
+
+    for (word = 0; word < YD_JOB_TARGET_WORDS; word++) {
+        if (Job->PendingTargets[word] != 0) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* 开始拆一个 target，并把它记进作业的等待位图（还没收口时）。
+   返回 TRUE 表示这个 target 已经收口（或没有可拆的）。 */
+static
+BOOLEAN
+YdStartTargetRemove(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ YD_JOB *Job,
+    _In_ ULONG TargetId,
+    _In_ NTSTATUS Settle)
+{
+    if (!YdBeginTargetRemove(Adapter, TargetId, Settle)) {
+        return TRUE;
+    }
+
+    if (!YdControllerTryFinish(Adapter, TargetId)) {
+        YdJobSetPending(Job, TargetId);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+/* 推进当前拆除作业：逐个 target 收位。返回 TRUE 表示全部收口。 */
+static
+BOOLEAN
+YdJobAdvanceRemove(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ YD_JOB *Job)
+{
+    ULONG word;
+    ULONG bit;
+    BOOLEAN pending = FALSE;
+
+    for (word = 0; word < YD_JOB_TARGET_WORDS; word++) {
+        for (bit = 0; bit < 64; bit++) {
+            ULONG targetId = word * 64 + bit;
+
+            if (targetId >= YD_MAX_TARGETS) {
+                break;
+            }
+            if ((Job->PendingTargets[word] & (1ULL << bit)) == 0) {
+                continue;
+            }
+
+            if (YdControllerTryFinish(Adapter, targetId)) {
+                Job->PendingTargets[word] &= ~(1ULL << bit);
+            } else {
+                pending = TRUE;
+            }
+        }
+    }
+
+    return !pending;
 }
 
 /* ------------------------------------------------------------------ */
@@ -405,103 +474,117 @@ YdExecuteCreate(
     return STATUS_SUCCESS;
 }
 
-/* 返回 TRUE 表示单元已经完成（可以立刻释放）；FALSE 表示挂在 target 上
-   等 Terminated 位，由 FinishRemove 完成。 */
+/* 只有已经枚举过、仍是 Ready 的实例才结算；新实例还没被枚举时忽略通知。 */
 static
 BOOLEAN
-YdExecuteRemove(
-    _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ YD_JOB_ENTRY *Entry,
-    _In_ NTSTATUS Settle)
+YdSystemRemoveSettles(
+    _Inout_ YD_TARGET *Target)
 {
-    if (!YdBeginTargetRemove(Adapter, Entry->TargetId, Settle)) {
-        YdAddRemoveWaiter(&Adapter->Targets[Entry->TargetId], Entry);
-        return FALSE;
-    }
+    KIRQL oldIrql;
+    BOOLEAN settle = FALSE;
 
-    (VOID)YdControllerTryFinish(Adapter, Entry->TargetId);
-    return TRUE;
+    KeAcquireSpinLock(&Target->Lock, &oldIrql);
+    if ((Target->Lifecycle == YdLifecycleReady) &&
+        Target->Configured &&
+        Target->SystemConfirmed) {
+        settle = TRUE;
+    }
+    KeReleaseSpinLock(&Target->Lock, oldIrql);
+
+    return settle;
 }
 
 static
 BOOLEAN
 YdExecuteSystemRemove(
     _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ YD_JOB_ENTRY *Entry)
+    _Inout_ YD_JOB *Job)
 {
-    YD_TARGET *target = &Adapter->Targets[Entry->TargetId];
-    KIRQL oldIrql;
-    BOOLEAN settle = FALSE;
-
-    /* 只有已经枚举过、仍是 Ready 的实例才结算；新实例还没被枚举时忽略通知。 */
-    KeAcquireSpinLock(&target->Lock, &oldIrql);
-    if ((target->Lifecycle == YdLifecycleReady) &&
-        target->Configured &&
-        target->SystemConfirmed) {
-        settle = TRUE;
-    }
-    KeReleaseSpinLock(&target->Lock, oldIrql);
-
-    if (!settle) {
+    if (!YdSystemRemoveSettles(&Adapter->Targets[Job->TargetId])) {
         return TRUE;
     }
 
-    YdEventLatchTargetRemoved(target);
+    /* 记录先走会话通道（不丢），再拆 target；TargetRemovedPending 随记录
+       一直保留到应用取走。 */
+    YdEventPostTargetRemoved(Adapter, Job->TargetId);
 
-    return YdExecuteRemove(Adapter, Entry, STATUS_DEVICE_NOT_CONNECTED);
+    return YdStartTargetRemove(Adapter,
+                               Job,
+                               Job->TargetId,
+                               STATUS_DEVICE_NOT_CONNECTED);
 }
 
 static
 BOOLEAN
-YdExecuteRemoveAllTarget(
+YdExecuteRemoveAll(
     _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ YD_JOB_ENTRY *Entry,
-    _In_ NTSTATUS Settle)
+    _Inout_ YD_JOB *Job)
 {
-    YD_TARGET *target = &Adapter->Targets[Entry->TargetId];
-    KIRQL oldIrql;
-    YD_LIFECYCLE lifecycle;
+    NTSTATUS settle = Job->CloseSession
+        ? STATUS_CANCELLED
+        : STATUS_DEVICE_NOT_CONNECTED;
+    ULONG index;
+    BOOLEAN done = TRUE;
 
-    KeAcquireSpinLock(&target->Lock, &oldIrql);
-    lifecycle = target->Lifecycle;
-    KeReleaseSpinLock(&target->Lock, oldIrql);
-
-    if (lifecycle == YdLifecycleReady) {
-        if (!YdBeginTargetRemove(Adapter, Entry->TargetId, Settle)) {
-            YdAddRemoveWaiter(target, Entry);
-            return FALSE;
+    for (index = 0; index < YD_MAX_TARGETS; index++) {
+        /* 全局单作业模型下，别的作业不可能把 target 留在 Removing。 */
+        if (YdStateGetLifecycle(&Adapter->Targets[index]) != YdLifecycleReady) {
+            continue;
         }
 
-        (VOID)YdControllerTryFinish(Adapter, Entry->TargetId);
+        if (!YdStartTargetRemove(Adapter, Job, index, settle)) {
+            done = FALSE;
+        }
+    }
+
+    return done;
+}
+
+/* 弹出第一段：置 attempt / 水位，然后把排空与接管交给 flush worker。
+   返回 TRUE 表示没有要等的东西。 */
+static
+BOOLEAN
+YdExecuteEject(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ YD_JOB *Job,
+    _Out_ NTSTATUS *Status)
+{
+    YD_TARGET *target = &Adapter->Targets[Job->TargetId];
+    YD_FLUSH_JOB *flush;
+
+    *Status = STATUS_SUCCESS;
+
+    YdStateBeginEject(target, &Job->Attempt, &Job->Watermark);
+
+    if (Job->NoFlush) {
+        /* NO_FLUSH / IMMED：不排空、不接管，直接成功；EjectPending 按现有
+           契约保留到 target 被移除或重置。 */
         return TRUE;
     }
 
-    if (lifecycle == YdLifecycleRemoving) {
-        /* 前一个作业已经在拆这一盘：等它收口，RemoveAll 的完成要覆盖它。 */
-        YdAddRemoveWaiter(target, Entry);
+    flush = YdFlushJobAllocate(Adapter);
+    if (flush == NULL) {
+        YdStateFinishEject(target, FALSE);
+        *Status = STATUS_INSUFFICIENT_RESOURCES;
         return FALSE;
     }
 
-    /* Empty：没有可拆的。 */
-    return TRUE;
+    RtlZeroMemory(flush, sizeof(*flush));
+    flush->Kind = YdFlushKindEject;
+    flush->TargetId = Job->TargetId;
+    flush->Attempt = Job->Attempt;
+    flush->EjectWatermark = Job->Watermark;
+    flush->Owner = Job;
+    flush->Targets[Job->TargetId / 32] |= (1UL << (Job->TargetId % 32));
+
+    (VOID)YdFlushSubmit(Adapter, flush);
+    return FALSE;
 }
 
-/* 取该 target 的下一条作业；调用方保证 entry 就是队头。 */
-static
-VOID
-YdPopEntry(
-    _Inout_ YD_TARGET *Target,
-    _Inout_ YD_JOB_ENTRY *Entry)
-{
-    KIRQL oldIrql;
+/* ------------------------------------------------------------------ */
+/* 前置与推进                                                           */
+/* ------------------------------------------------------------------ */
 
-    KeAcquireSpinLock(&Target->Lock, &oldIrql);
-    RemoveEntryList(&Entry->Link);
-    KeReleaseSpinLock(&Target->Lock, oldIrql);
-}
-
-/* 一条作业的前置：返回 0 = 现在执行，1 = 留队等待，2 = 确定失败。
-   WaitStatus 用于失败分支。 */
 #define YD_JOB_GO       0
 #define YD_JOB_WAIT     1
 #define YD_JOB_FAIL     2
@@ -509,30 +592,50 @@ YdPopEntry(
 static
 ULONG
 YdJobPrecondition(
+    _Inout_ YD_ADAPTER *Adapter,
     _In_ YD_JOB *Job,
-    _In_ YD_LIFECYCLE Lifecycle,
     _Out_ NTSTATUS *FailStatus)
 {
+    YD_LIFECYCLE lifecycle;
+
     *FailStatus = STATUS_SUCCESS;
 
     switch (Job->Kind) {
     case YdJobCreate:
-        if (Lifecycle == YdLifecycleEmpty) {
+        lifecycle = YdStateGetLifecycle(&Adapter->Targets[Job->TargetId]);
+
+        if (lifecycle == YdLifecycleEmpty) {
+            /* 该 target 的系统移除记录还没被应用取走：只拒绝这一个 target。 */
+            if (YdEventTargetRemovedPending(Adapter, Job->TargetId)) {
+                *FailStatus = STATUS_DELETE_PENDING;
+                return YD_JOB_FAIL;
+            }
             return YD_JOB_GO;
         }
-        if (Lifecycle == YdLifecycleReady) {
+        if (lifecycle == YdLifecycleReady) {
             *FailStatus = STATUS_OBJECT_NAME_COLLISION;
             return YD_JOB_FAIL;
         }
-        /* Removing：前面的拆除还没收口，保序等它。 */
+        /* Removing：前面的拆除还没收口，留在队头等它（防御；单作业模型下
+           拆除作业就是当前作业，队头不会是 Create）。 */
         return YD_JOB_WAIT;
 
     case YdJobRemove:
-        if (Lifecycle == YdLifecycleReady) {
+        lifecycle = YdStateGetLifecycle(&Adapter->Targets[Job->TargetId]);
+        if (lifecycle == YdLifecycleReady) {
             return YD_JOB_GO;
         }
-        /* Empty / Removing：盘已经不在了。契约要求 NOT_FOUND，不留队等死。 */
+        /* Empty / Removing：盘已经不在了。契约要求 NOT_FOUND。 */
         *FailStatus = STATUS_NOT_FOUND;
+        return YD_JOB_FAIL;
+
+    case YdJobEject:
+        lifecycle = YdStateGetLifecycle(&Adapter->Targets[Job->TargetId]);
+        if (lifecycle == YdLifecycleReady) {
+            return YD_JOB_GO;
+        }
+        /* 受理后到执行之间盘被拆掉了：弹出没有对象。 */
+        *FailStatus = STATUS_DEVICE_NOT_CONNECTED;
         return YD_JOB_FAIL;
 
     case YdJobRemoveAll:
@@ -545,6 +648,128 @@ YdJobPrecondition(
     }
 }
 
+/* 会话闸门：作业带的会话号必须仍是当前会话。关闭清扫作业与系统作业豁免。 */
+static
+BOOLEAN
+YdJobSessionCurrent(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_ YD_JOB *Job)
+{
+    if (Job->CloseSession ||
+        (Job->Kind == YdJobSystemRemove) ||
+        (Job->Kind == YdJobEject)) {
+        return TRUE;
+    }
+
+    return YdSessionIsCurrent(Adapter, Job->SessionId);
+}
+
+/* 一步：取作业 / 推进当前作业。返回 TRUE 表示状态有变化，调用方可以再来一步。 */
+static
+BOOLEAN
+YdControllerStep(
+    _Inout_ YD_ADAPTER *Adapter)
+{
+    YD_JOB *job;
+    KIRQL oldIrql;
+    ULONG decision;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    KeAcquireSpinLock(&Adapter->AdapterLock, &oldIrql);
+    job = Adapter->CurrentJob;
+    if ((job == NULL) && !IsListEmpty(&Adapter->JobList)) {
+        PLIST_ENTRY link = RemoveHeadList(&Adapter->JobList);
+
+        job = CONTAINING_RECORD(link, YD_JOB, Link);
+        Adapter->CurrentJob = job;
+    }
+    KeReleaseSpinLock(&Adapter->AdapterLock, oldIrql);
+
+    if (job == NULL) {
+        return FALSE;
+    }
+
+    /* --- 已经在执行的异步作业：推进点在这里。 --- */
+    if (job->Started) {
+        if (job->Kind == YdJobEject) {
+            if (InterlockedCompareExchange(&job->EjectDone, 0, 0) == 0) {
+                return FALSE;
+            }
+            YdJobFinish(Adapter, job, job->Result);
+            return TRUE;
+        }
+
+        if (YdJobAdvanceRemove(Adapter, job)) {
+            YdJobFinish(Adapter, job, STATUS_SUCCESS);
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    /* --- 会话闸门。 --- */
+    if (!YdJobSessionCurrent(Adapter, job)) {
+        YdJobFinish(Adapter, job, STATUS_DELETE_PENDING);
+        return TRUE;
+    }
+
+    /* --- 前置：不满足就留在当前位，下一次调度再看。 --- */
+    decision = YdJobPrecondition(Adapter, job, &status);
+    if (decision == YD_JOB_WAIT) {
+        return FALSE;
+    }
+    if (decision == YD_JOB_FAIL) {
+        YdJobFinish(Adapter, job, status);
+        return TRUE;
+    }
+
+    job->Started = TRUE;
+
+    switch (job->Kind) {
+    case YdJobCreate:
+        status = YdExecuteCreate(Adapter, job);
+        YdJobFinish(Adapter, job, status);
+        return TRUE;
+
+    case YdJobRemove:
+        if (YdStartTargetRemove(Adapter, job, job->TargetId,
+                                STATUS_DEVICE_NOT_CONNECTED)) {
+            YdJobFinish(Adapter, job, STATUS_SUCCESS);
+            return TRUE;
+        }
+        return FALSE;
+
+    case YdJobSystemRemove:
+        if (YdExecuteSystemRemove(Adapter, job)) {
+            YdJobFinish(Adapter, job, STATUS_SUCCESS);
+            return TRUE;
+        }
+        return FALSE;
+
+    case YdJobRemoveAll:
+        if (YdExecuteRemoveAll(Adapter, job)) {
+            YdJobFinish(Adapter, job, STATUS_SUCCESS);
+            return TRUE;
+        }
+        return FALSE;
+
+    case YdJobEject:
+        if (YdExecuteEject(Adapter, job, &status)) {
+            YdJobFinish(Adapter, job, STATUS_SUCCESS);
+            return TRUE;
+        }
+        if (!NT_SUCCESS(status)) {
+            YdJobFinish(Adapter, job, status);
+            return TRUE;
+        }
+        /* 已交给 flush worker：作业保持为当前，等 EjectDone。 */
+        return TRUE;
+
+    default:
+        YdJobFinish(Adapter, job, STATUS_INVALID_DEVICE_REQUEST);
+        return TRUE;
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* 停止                                                                 */
 /* ------------------------------------------------------------------ */
@@ -554,43 +779,27 @@ VOID
 YdControllerDrainJobs(
     _Inout_ YD_ADAPTER *Adapter)
 {
-    ULONG index;
+    YD_JOB *job;
+    KIRQL oldIrql;
 
-    for (index = 0; index < YD_MAX_TARGETS; index++) {
-        YD_TARGET *target = &Adapter->Targets[index];
-        KIRQL oldIrql;
+    for (;;) {
+        KeAcquireSpinLock(&Adapter->AdapterLock, &oldIrql);
+        job = Adapter->CurrentJob;
+        if (job != NULL) {
+            Adapter->CurrentJob = NULL;
+        } else if (!IsListEmpty(&Adapter->JobList)) {
+            PLIST_ENTRY link = RemoveHeadList(&Adapter->JobList);
 
-        for (;;) {
-            YD_JOB_ENTRY *entry = NULL;
+            job = CONTAINING_RECORD(link, YD_JOB, Link);
+        }
+        KeReleaseSpinLock(&Adapter->AdapterLock, oldIrql);
 
-            KeAcquireSpinLock(&target->Lock, &oldIrql);
-            if (!IsListEmpty(&target->JobQueue)) {
-                PLIST_ENTRY link = RemoveHeadList(&target->JobQueue);
-                entry = CONTAINING_RECORD(link, YD_JOB_ENTRY, Link);
-            }
-            KeReleaseSpinLock(&target->Lock, oldIrql);
-
-            if (entry == NULL) {
-                break;
-            }
-            YdJobEntryDone(Adapter, entry, STATUS_CANCELLED);
+        if (job == NULL) {
+            break;
         }
 
-        for (;;) {
-            YD_JOB_ENTRY *entry = NULL;
-
-            KeAcquireSpinLock(&target->Lock, &oldIrql);
-            if (!IsListEmpty(&target->RemoveWaiters)) {
-                PLIST_ENTRY link = RemoveHeadList(&target->RemoveWaiters);
-                entry = CONTAINING_RECORD(link, YD_JOB_ENTRY, Link);
-            }
-            KeReleaseSpinLock(&target->Lock, oldIrql);
-
-            if (entry == NULL) {
-                break;
-            }
-            YdJobEntryDone(Adapter, entry, STATUS_CANCELLED);
-        }
+        job->Result = STATUS_CANCELLED;
+        YdJobComplete(Adapter, job);
     }
 }
 
@@ -617,7 +826,7 @@ YdControllerStop(
         Adapter->ControllerThread = NULL;
     }
 
-    /* 卸载前不再执行生命周期作业：把排着的作业按取消完成，不留 SRB。 */
+    /* 卸载前不再执行生命周期作业：把当前作业与排着的作业按取消完成，不留 SRB。 */
     YdControllerDrainJobs(Adapter);
     YD_TRACE_ON("CTLSTOP:exit");
 }
@@ -641,110 +850,10 @@ YdControllerThreadRoutine(
         }
 
         for (;;) {
-            BOOLEAN progressed = FALSE;
-            ULONG index;
-
             if (InterlockedCompareExchange(&adapter->Stop, 0, 0) != 0) {
                 break;
             }
-
-            /* 先收位：模块可能在上一次执行期间报了 Terminated。 */
-            for (index = 0; index < YD_MAX_TARGETS; index++) {
-                if (YdControllerTryFinish(adapter, index)) {
-                    progressed = TRUE;
-                }
-            }
-
-            /* 再按 target 推进队列；同一 target 的队头不满足前置就整条留队。 */
-            for (index = 0; index < YD_MAX_TARGETS; index++) {
-                YD_TARGET *target = &adapter->Targets[index];
-
-                for (;;) {
-                    YD_JOB_ENTRY *entry;
-                    YD_JOB *job;
-                    YD_LIFECYCLE lifecycle;
-                    KIRQL oldIrql;
-                    NTSTATUS failStatus = STATUS_SUCCESS;
-                    ULONG decision;
-
-                    KeAcquireSpinLock(&target->Lock, &oldIrql);
-                    if (IsListEmpty(&target->JobQueue)) {
-                        KeReleaseSpinLock(&target->Lock, oldIrql);
-                        break;
-                    }
-                    entry = CONTAINING_RECORD(target->JobQueue.Flink, YD_JOB_ENTRY, Link);
-                    job = entry->Job;
-                    lifecycle = target->Lifecycle;
-                    KeReleaseSpinLock(&target->Lock, oldIrql);
-
-                    /* 关闭闸门：作业带的会话号必须仍是当前会话。
-                       RemoveAll 的关闭清扫作业豁免。 */
-                    if (!job->CloseSession &&
-                        (job->Kind != YdJobSystemRemove) &&
-                        !YdSessionIsCurrent(adapter, job->SessionId)) {
-                        YdPopEntry(target, entry);
-                        YdJobEntryDone(adapter, entry, STATUS_DELETE_PENDING);
-                        progressed = TRUE;
-                        continue;
-                    }
-
-                    decision = YdJobPrecondition(job, lifecycle, &failStatus);
-
-                    if (decision == YD_JOB_WAIT) {
-                        /* 同一 target 保序：后面的作业也不能越过它。 */
-                        break;
-                    }
-
-                    YdPopEntry(target, entry);
-
-                    if (decision == YD_JOB_FAIL) {
-                        YdJobEntryDone(adapter, entry, failStatus);
-                        progressed = TRUE;
-                        continue;
-                    }
-
-                    switch (job->Kind) {
-                    case YdJobCreate:
-                    {
-                        NTSTATUS status = YdExecuteCreate(adapter, job);
-                        YdJobEntryDone(adapter, entry, status);
-                        break;
-                    }
-
-                    case YdJobRemove:
-                        if (YdExecuteRemove(adapter, entry, STATUS_DEVICE_NOT_CONNECTED)) {
-                            YdJobEntryDone(adapter, entry, STATUS_SUCCESS);
-                        }
-                        break;
-
-                    case YdJobSystemRemove:
-                        if (YdExecuteSystemRemove(adapter, entry)) {
-                            YdJobEntryDone(adapter, entry, STATUS_SUCCESS);
-                        }
-                        break;
-
-                    case YdJobRemoveAll:
-                    {
-                        NTSTATUS settle = job->CloseSession
-                            ? STATUS_CANCELLED
-                            : STATUS_DEVICE_NOT_CONNECTED;
-
-                        if (YdExecuteRemoveAllTarget(adapter, entry, settle)) {
-                            YdJobEntryDone(adapter, entry, STATUS_SUCCESS);
-                        }
-                        break;
-                    }
-
-                    default:
-                        YdJobEntryDone(adapter, entry, STATUS_INVALID_DEVICE_REQUEST);
-                        break;
-                    }
-
-                    progressed = TRUE;
-                }
-            }
-
-            if (!progressed) {
+            if (!YdControllerStep(adapter)) {
                 break;
             }
         }

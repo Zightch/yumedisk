@@ -63,8 +63,6 @@ ControlEvtDeviceAdd(
 
     for (index = 0; index < YUMEDISK_MAX_TARGETS; index++) {
         KeInitializeSpinLock(&context->Targets[index].Lock);
-        context->Targets[index].EventRequest = NULL;
-        context->Targets[index].EventSlotId = 0;
         context->Targets[index].NamePending = FALSE;
     }
 
@@ -93,47 +91,4 @@ ControlEvtDeviceAdd(
     }
 
     return STATUS_SUCCESS;
-}
-
-BOOLEAN
-ControlTargetReserveEventSlot(
-    _In_ PCTRL_DEVICE Device,
-    _In_ ULONG TargetId,
-    _In_ WDFREQUEST Request)
-{
-    KIRQL oldIrql;
-    BOOLEAN reserved = FALSE;
-
-    if (TargetId >= YUMEDISK_MAX_TARGETS) {
-        return FALSE;
-    }
-
-    KeAcquireSpinLock(&Device->Targets[TargetId].Lock, &oldIrql);
-    if (Device->Targets[TargetId].EventRequest == NULL) {
-        Device->Targets[TargetId].EventRequest = Request;
-        reserved = TRUE;
-    }
-    KeReleaseSpinLock(&Device->Targets[TargetId].Lock, oldIrql);
-
-    return reserved;
-}
-
-VOID
-ControlTargetReleaseEventSlot(
-    _In_ PCTRL_DEVICE Device,
-    _In_ ULONG TargetId,
-    _In_ WDFREQUEST Request)
-{
-    KIRQL oldIrql;
-
-    if (TargetId >= YUMEDISK_MAX_TARGETS) {
-        return;
-    }
-
-    KeAcquireSpinLock(&Device->Targets[TargetId].Lock, &oldIrql);
-    if (Device->Targets[TargetId].EventRequest == Request) {
-        Device->Targets[TargetId].EventRequest = NULL;
-        Device->Targets[TargetId].EventSlotId = 0;
-    }
-    KeReleaseSpinLock(&Device->Targets[TargetId].Lock, oldIrql);
 }

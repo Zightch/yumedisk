@@ -35,6 +35,22 @@ ControlSessionGetId(
     _In_ PCTRL_SESSION Session);
 
 /*
+ * Session-wide event channel reservation. Only one posted event slot request
+ * may be outstanding per session: the first reservation wins and every other
+ * caller gets FALSE (the caller answers STATUS_DEVICE_BUSY). Both ends run
+ * under SessionLock and are safe at DISPATCH.
+ */
+BOOLEAN
+ControlSessionReserveEventSlot(
+    _In_ PCTRL_SESSION Session,
+    _In_ WDFREQUEST Request);
+
+VOID
+ControlSessionReleaseEventSlot(
+    _In_ PCTRL_SESSION Session,
+    _In_ WDFREQUEST Request);
+
+/*
  * The result of the last DetachControl this session sent. Callers record it
  * instead of discarding it: a failure means the miniport may still hold the
  * endpoint, and that is the recorded cause for the DEVICE_BUSY the next
