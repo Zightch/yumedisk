@@ -24,7 +24,7 @@ static AK_STATUS AkWriteValidateHeader(
 
     header_size = (UINT32)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE;
     if ((header == NULL) || (header->EventId == 0ull) ||
-        (header->TargetId != disk->Params.TargetId) ||
+        (header->DiskHandle != disk->Handle) ||
         (header->TotalSeq == 0u) ||
         (header->Seq >= header->TotalSeq) ||
         (slot_capacity < header_size)) {
@@ -92,7 +92,6 @@ static void AkWriteBuildOp(
     AK_WRITE_OP* write_op)
 {
     (void)memset(write_op, 0, sizeof(*write_op));
-    write_op->TargetId = disk->Params.TargetId;
     write_op->DiskRuntimeId = disk->DiskRuntimeId;
     write_op->EventId = header->EventId;
     write_op->Seq = header->Seq;
@@ -279,7 +278,7 @@ static AK_STATUS AkWriteIssue(
     status = AkProtocolPrepareWriteBatch(
         &context->Request,
         session_id,
-        disk->Params.TargetId,
+        disk->Handle,
         batch_id,
         slot_count,
         context->SlotCapacity,
@@ -557,7 +556,7 @@ static void AkWriteCancelContext(
         (void)AkProtocolCancelSlot(
             file,
             session_id,
-            disk->Params.TargetId,
+            disk->Handle,
             YumeDiskSlotTypeWrite,
             context->BatchId);
     }
@@ -778,7 +777,7 @@ static DWORD WINAPI AkWriteWorkerThreadProc(
                         status = AkProtocolFlushWriteBatches(
                             file,
                             session_id,
-                            disk->Params.TargetId);
+                            disk->Handle);
                         if ((status != AK_STATUS_SUCCESS) &&
                             (AkAtomicRead(&disk->StopRequested) == 0)) {
                             AkDiskRecordCommandFailure(disk, status);

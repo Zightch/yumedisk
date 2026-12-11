@@ -10,7 +10,7 @@ ControlDiskCreate(
     _In_ WDFREQUEST Request,
     _In_ PYUMEDISK_MESSAGE Input);
 
-/* RemoveDisk: cold removal of the disk node named by Header.TargetId. */
+/* RemoveDisk: cold removal of the disk node named by Header.DiskHandle. */
 VOID
 ControlDiskRemove(
     _In_ PCONTROL_SESSION Session,

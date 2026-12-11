@@ -125,11 +125,12 @@ bool RunInstall(const fs::path& packageRoot) {
         }
     }
 
+    /*
+     * 只有 KMDF 总线需要根设备节点。SCSI 子适配器由 KMDF 在每盘建盘时枚举，
+     * 安装阶段只把它的驱动包放进 DriverStore，不创建设备。
+     */
     for (size_t index = 0; index < kDeviceSpecs.size(); ++index) {
-        if (infPaths[index].empty()) {
-            continue;
-        }
-        if (!kDeviceSpecs[index].createDevice) {
+        if (infPaths[index].empty() || !kDeviceSpecs[index].createDevice) {
             continue;
         }
 

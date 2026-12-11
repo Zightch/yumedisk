@@ -97,7 +97,9 @@ typedef struct AK_OPEN_PARAMS {
 } AK_OPEN_PARAMS;
 
 typedef struct AK_DISK_PARAMS {
-    UINT32 TargetId;
+    /* 应用侧的关联 token（不进入驱动线协议）：只在 AppKernel 的应答里原样
+       带回，供应用把异步应答对到自己管理的那块盘。 */
+    UINT32 ClientToken;
     UINT32 SectorSize;
     UINT64 DiskSizeBytes;
     UINT32 QueueDepth;
@@ -119,7 +121,6 @@ typedef struct AK_DISK_PARAMS {
 } AK_DISK_PARAMS;
 
 typedef struct AK_READ_OP {
-    UINT32 TargetId;
     UINT64 DiskRuntimeId;
     UINT64 EventId;
     UINT64 Lba;
@@ -130,7 +131,6 @@ typedef struct AK_READ_OP {
 } AK_READ_OP;
 
 typedef struct AK_WRITE_OP {
-    UINT32 TargetId;
     UINT64 DiskRuntimeId;
     UINT64 EventId;
     UINT32 Seq;
@@ -144,7 +144,6 @@ typedef struct AK_WRITE_OP {
 
 typedef struct AK_DISK_EVENT {
     AK_DISK_EVENT_TYPE Type;
-    UINT32 TargetId;
     UINT64 DiskRuntimeId;
     /* StopPending attempt number; TargetRemoved carries 0. */
     UINT32 Flags;
@@ -202,7 +201,10 @@ typedef struct AK_DISK_OPS {
 
 typedef struct AK_RESPONSE {
     AK_RESPONSE_TYPE Type;
-    UINT32 TargetId;
+    /* 该响应所属的盘句柄（应用在建盘时拿到）。 */
+    UINT32 DiskHandle;
+    /* 建盘时传入的 ClientToken，原样带回。 */
+    UINT32 ClientToken;
     UINT64 DiskRuntimeId;
     UINT64 EventId;
     UINT32 TotalSeq;
@@ -230,7 +232,6 @@ typedef struct AK_SESSION_STATE {
 
 typedef struct AK_DISK_STATE {
     AK_LIFECYCLE_STATE Lifecycle;
-    UINT32 TargetId;
     UINT64 DiskRuntimeId;
     BOOLEAN ReadWorkersRunning;
     BOOLEAN WriteWorkersRunning;
@@ -249,7 +250,8 @@ typedef enum AK_DISK_WAIT_STAGE {
 
 typedef struct AK_DISK_WAIT_STATE {
     AK_DISK_WAIT_STAGE Stage;
-    UINT32 TargetId;
+    UINT32 DiskHandle;
+    UINT32 ClientToken;
     UINT32 Generation;
     UINT64 StageStartTick;
     UINT64 StageElapsedMs;

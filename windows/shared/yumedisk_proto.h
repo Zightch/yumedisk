@@ -1,10 +1,8 @@
 ﻿#pragma once
 
-#define YUMEDISK_MAX_TARGETS 255u
-#define YUMEDISK_MIN_TARGET_ID 0u
-#define YUMEDISK_MAX_USABLE_TARGET_ID 254u
-#define YUMEDISK_USABLE_TARGET_COUNT \
-    (YUMEDISK_MAX_USABLE_TARGET_ID - YUMEDISK_MIN_TARGET_ID + 1u)
+/* 单会话最多同时存在的盘。驱动按行数拒绝超限建盘；Wire 上的 DiskHandle
+   是不透明 32 位 token，没有 target 空间的概念。 */
+#define YUMEDISK_MAX_DISKS 16u
 #define YUMEDISK_DEFAULT_SECTOR_SIZE 512u
 #define YUMEDISK_MINIPORT_CONTROL_CODE 0x8001u
 /* 端口驱动的超时记录。生命周期命令（建盘/拆盘/清扫）的 SRB 现在会挂起，
@@ -103,7 +101,9 @@ typedef struct _YUMEDISK_HEADER {
     ULONG Reserved0;
     ULONGLONG SessionId;
     ULONGLONG TxId;
-    ULONG TargetId;
+    /* 应用分配的 32 位不透明盘标识；会话级命令为 0。驱动只把它当路由键，
+       不解释编码。 */
+    ULONG DiskHandle;
     ULONG Flags;
     ULONG PayloadLength;
     ULONG Reserved1;
@@ -126,7 +126,6 @@ typedef struct _YUMEDISK_SCSI_INFO {
 } YUMEDISK_SCSI_INFO, *PYUMEDISK_SCSI_INFO;
 
 typedef struct _YUMEDISK_CREATE_DISK {
-    ULONG TargetId;
     ULONG SectorSize;
     ULONG ReadOnly;
     ULONG ReadSplitBytes;
@@ -141,14 +140,16 @@ typedef struct _YUMEDISK_CREATE_DISK {
        without a userspace round trip. Zero means the disk keeps using the
        batch queue. 槽路径下该字段被忽略。 */
     ULONGLONG MediaSection;
-    /* 0.1.2.2 起驱动不再使用该字段：设备显示名由 INF 的 DeviceDesc 决定。 */
+    /* 磁盘对象的友好名称：KMDF 在磁盘接口到达时写到磁盘 PDO 的
+       DEVPKEY_Device_FriendlyName；空串表示不设置，系统回退到 INQUIRY
+       vendor/product。 */
     WCHAR FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
 } YUMEDISK_CREATE_DISK, *PYUMEDISK_CREATE_DISK;
 
 #define YUMEDISK_CREATE_DISK_FLAG_PAGE 0x00000001u
 
 typedef struct _YUMEDISK_REMOVE_DISK {
-    ULONG TargetId;
+    ULONG DiskHandle;
     ULONG Flags;
 } YUMEDISK_REMOVE_DISK, *PYUMEDISK_REMOVE_DISK;
 
@@ -158,7 +159,7 @@ typedef struct _YUMEDISK_CONFIGURE_UNIT {
     ULONG SectorSize;
     ULONG ReadOnly;
     ULONG ReadSplitBytes;   /* 槽路径的读分片；0 表示不主动分片 */
-    ULONG AppTargetId;      /* 槽事件/槽头里交给应用的 TargetId */
+    ULONG DiskHandle;       /* 槽事件/槽头里交给应用的盘标识 */
     ULONGLONG SectorCount;
     ULONGLONG DiskSizeBytes;
     ULONGLONG MediaSection; /* page：已解析的 section 对象指针 */
@@ -179,14 +180,14 @@ typedef struct _YUMEDISK_REMOVE_UNIT {
 /*
  * Session-wide event channel descriptor. One submission is outstanding per
  * session; the driver delivers one YUMEDISK_DISK_EVENT (which carries its own
- * TargetId) and completes the submission. `SlotId` and `KernelVa` name the
- * buffer the record is written to; TargetId and Reserved0 are unused and must
- * be zero for 0.1.2.2.
+ * DiskHandle) and completes the submission. `SlotId` and `KernelVa` name the
+ * buffer the record is written to; DiskHandle and Reserved0 are unused here
+ * and must be zero.
  */
 typedef struct _YUMEDISK_EVENT_SLOT_DESCRIPTOR {
     UINT64 SessionId;
     UINT64 SlotId;
-    UINT32 TargetId;
+    UINT32 DiskHandle;
     UINT32 Reserved0;
     UINT64 KernelVa;
     UINT32 Capacity;
@@ -203,12 +204,12 @@ typedef struct _YUMEDISK_SUBMIT_EVENT_SLOT {
 typedef struct _YUMEDISK_CANCEL_SLOT {
     UINT64 SlotId;
     UINT32 SlotType;
-    UINT32 TargetId;
+    UINT32 DiskHandle;
 } YUMEDISK_CANCEL_SLOT, *PYUMEDISK_CANCEL_SLOT;
 
 typedef struct _YUMEDISK_READ_SLOT_EVENT {
     UINT64 EventId;
-    UINT32 TargetId;
+    UINT32 DiskHandle;
     UINT32 Reserved0;
     UINT64 Lba;
     UINT32 BlockCount;
@@ -300,7 +301,7 @@ typedef struct _YUMEDISK_WRITE_SLOT_HEADER {
     UINT64 EventId;
     UINT32 Seq;
     UINT32 TotalSeq;
-    UINT32 TargetId;
+    UINT32 DiskHandle;
     UINT32 Reserved0;
     UINT64 Lba;
     UINT32 ByteOffsetInWrite;
@@ -439,14 +440,13 @@ typedef struct _YUMEDISK_DISK_EVENT {
        wire size. */
     UINT32 Flags;
     LONG Status;
-    /* The target this record belongs to. The event channel is session wide
-       (one outstanding submission per session), so the target identity
-       travels with every record instead of with the slot. */
-    UINT32 TargetId;
+    /* 记录所属的盘。事件通道是会话级的（每会话一个挂起提交），所以盘标识
+       随每条记录走，而不是随槽走。 */
+    UINT32 DiskHandle;
 } YUMEDISK_DISK_EVENT, *PYUMEDISK_DISK_EVENT;
 
 /* YumeDiskCommandAdoptStagingAck payload (application -> driver).
-   TargetId travels in the message header. Status is 0 when the application
+   DiskHandle travels in the message header. Status is 0 when the application
    moved every staged record into its own buffer; any other value means the
    adoption failed and the pending eject SRB must fail so the device stays.
    AdoptedCount / RemainingCount are diagnostics only. Reserved echoes the

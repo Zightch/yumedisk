@@ -347,7 +347,7 @@ ControlMessageInit(
     _In_ ULONG MessageSize,
     _In_ ULONG Command,
     _In_ ULONGLONG SessionId,
-    _In_ ULONG TargetId,
+    _In_ ULONG DiskHandle,
     _In_ ULONG PayloadLength);
 
 NTSTATUS
@@ -506,7 +506,7 @@ ControlSessionGetId(
 PCONTROL_DISK
 ControlSessionFindDisk(
     _In_ PCONTROL_SESSION Session,
-    _In_ ULONG TargetId);
+    _In_ ULONG DiskHandle);
 
 /*
  * Control-plane admission. The state is read, the operation is counted, the

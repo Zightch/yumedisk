@@ -19,6 +19,7 @@ typedef struct AK_FINALIZED_WRITE {
 typedef struct AK_DISK {
     AK_OBJECT_HEADER Header;
     AK_DISK_HANDLE Handle;
+    UINT32 ClientToken;
     AK_SESSION* Session;
     AK_DISK_PARAMS Params;
     AK_DISK_OPS Ops;

@@ -5,7 +5,8 @@
 AK_STATUS AkProtocolCreateDisk(
     HANDLE file,
     UINT64 session_id,
-    const AK_DISK_PARAMS* params)
+    const AK_DISK_PARAMS* params,
+    UINT32 disk_handle)
 {
     AK_MESSAGE_BUFFER buffer;
     YUMEDISK_CREATE_DISK* payload;
@@ -36,7 +37,7 @@ AK_STATUS AkProtocolCreateDisk(
         (ULONG)sizeof(YUMEDISK_CREATE_DISK),
         session_id,
         0ull,
-        params->TargetId,
+        disk_handle,
         0u);
     if (status != AK_STATUS_SUCCESS) {
         AkProtocolMessageRelease(&buffer);
@@ -48,7 +49,6 @@ AK_STATUS AkProtocolCreateDisk(
     media_section = (params->PageDelivery != 0u) ? params->MediaSection : 0ull;
 
     payload = (YUMEDISK_CREATE_DISK*)buffer.Message->Payload;
-    payload->TargetId = params->TargetId;
     payload->SectorSize = params->SectorSize;
     payload->ReadOnly = (params->ReadOnly != 0u) ? 1u : 0u;
     payload->ReadSplitBytes = params->ReadSplitBytes;
@@ -72,7 +72,7 @@ AK_STATUS AkProtocolCreateDisk(
 AK_STATUS AkProtocolRemoveDisk(
     HANDLE file,
     UINT64 session_id,
-    UINT32 target_id,
+    UINT32 disk_handle,
     ULONG flags)
 {
     AK_MESSAGE_BUFFER buffer;
@@ -94,7 +94,7 @@ AK_STATUS AkProtocolRemoveDisk(
         (ULONG)sizeof(YUMEDISK_REMOVE_DISK),
         session_id,
         0ull,
-        target_id,
+        disk_handle,
         0u);
     if (status != AK_STATUS_SUCCESS) {
         AkProtocolMessageRelease(&buffer);
@@ -102,7 +102,7 @@ AK_STATUS AkProtocolRemoveDisk(
     }
 
     payload = (YUMEDISK_REMOVE_DISK*)buffer.Message->Payload;
-    payload->TargetId = target_id;
+    payload->DiskHandle = disk_handle;
     payload->Flags = flags;
 
     status = AkProtocolSendShortCommand(file, &buffer);
@@ -113,12 +113,12 @@ AK_STATUS AkProtocolRemoveDisk(
 AK_STATUS AkProtocolNotifyDataChanged(
     HANDLE file,
     UINT64 session_id,
-    UINT32 target_id)
+    UINT32 disk_handle)
 {
     AK_MESSAGE_BUFFER buffer;
     AK_STATUS status;
 
-    if (target_id > YUMEDISK_MAX_USABLE_TARGET_ID) {
+    if (disk_handle == 0u) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
@@ -137,7 +137,7 @@ AK_STATUS AkProtocolNotifyDataChanged(
         0u,
         session_id,
         0ull,
-        target_id,
+        disk_handle,
         0u);
     if (status == AK_STATUS_SUCCESS) {
         status = AkProtocolSendShortCommand(file, &buffer);
@@ -150,7 +150,7 @@ AK_STATUS AkProtocolNotifyDataChanged(
 AK_STATUS AkProtocolAdoptStagingAck(
     HANDLE file,
     UINT64 session_id,
-    UINT32 target_id,
+    UINT32 disk_handle,
     LONG adopt_status,
     UINT32 adopted_count,
     UINT32 remaining_count,
@@ -160,7 +160,7 @@ AK_STATUS AkProtocolAdoptStagingAck(
     PYUMEDISK_ADOPT_STAGING_ACK payload;
     AK_STATUS status;
 
-    if (target_id > YUMEDISK_MAX_USABLE_TARGET_ID) {
+    if (disk_handle == 0u) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
@@ -179,7 +179,7 @@ AK_STATUS AkProtocolAdoptStagingAck(
         (ULONG)sizeof(YUMEDISK_ADOPT_STAGING_ACK),
         session_id,
         0ull,
-        target_id,
+        disk_handle,
         0u);
     if (status != AK_STATUS_SUCCESS) {
         AkProtocolMessageRelease(&buffer);
@@ -200,7 +200,7 @@ AK_STATUS AkProtocolAdoptStagingAck(
 AK_STATUS AkProtocolCancelSlot(
     HANDLE file,
     UINT64 session_id,
-    UINT32 target_id,
+    UINT32 disk_handle,
     UINT32 slot_type,
     UINT64 slot_id)
 {
@@ -223,7 +223,7 @@ AK_STATUS AkProtocolCancelSlot(
         (ULONG)sizeof(YUMEDISK_CANCEL_SLOT),
         session_id,
         0ull,
-        target_id,
+        disk_handle,
         0u);
     if (status != AK_STATUS_SUCCESS) {
         AkProtocolMessageRelease(&buffer);
@@ -233,7 +233,7 @@ AK_STATUS AkProtocolCancelSlot(
     payload = (PYUMEDISK_CANCEL_SLOT)buffer.Message->Payload;
     payload->SlotId = slot_id;
     payload->SlotType = slot_type;
-    payload->TargetId = target_id;
+    payload->DiskHandle = disk_handle;
 
     status = AkProtocolSendShortCommand(file, &buffer);
     if (status == AK_STATUS_NOT_FOUND) {

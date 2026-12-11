@@ -3,7 +3,7 @@
 
     Envelope checks run for every command. CreateDisk and RemoveDisk are
     consumed here and turned into ConfigureUnit/RemoveUnit inside the disk
-    node; every data-plane command is routed by the session-level TargetId to
+    node; every data-plane command is routed by the session-level DiskHandle to
     the disk node, which rewrites it to the adapter-local 0 before the
     miniport sees it.
 --*/
@@ -57,7 +57,7 @@ ControlHandleQueryKmdfInfo(
     response->Header.Status = STATUS_SUCCESS;
     response->Header.SessionId = ControlSessionGetId(Session);
     response->Header.TxId = Input->Header.TxId;
-    response->Header.TargetId = Input->Header.TargetId;
+    response->Header.DiskHandle = Input->Header.DiskHandle;
     response->Header.Flags = Input->Header.Flags;
     response->Header.PayloadLength = sizeof(YUMEDISK_KMDF_INFO);
 
@@ -107,7 +107,7 @@ ControlHandleQueryScsiInfo(
     response->Header.Status = STATUS_SUCCESS;
     response->Header.SessionId = ControlSessionGetId(Session);
     response->Header.TxId = Input->Header.TxId;
-    response->Header.TargetId = Input->Header.TargetId;
+    response->Header.DiskHandle = Input->Header.DiskHandle;
     response->Header.Flags = Input->Header.Flags;
     response->Header.PayloadLength = sizeof(YUMEDISK_SCSI_INFO);
 
@@ -174,7 +174,7 @@ ControlHandleHeartbeat(
     response->Header.Status = STATUS_SUCCESS;
     response->Header.SessionId = ControlSessionGetId(Session);
     response->Header.TxId = Input->Header.TxId;
-    response->Header.TargetId = Input->Header.TargetId;
+    response->Header.DiskHandle = Input->Header.DiskHandle;
     response->Header.Flags = Input->Header.Flags;
     response->Header.PayloadLength = 0;
 
@@ -211,7 +211,7 @@ ControlHandleReadBatch(
 
     request = (PYUMEDISK_READ_BATCH)Input->Payload;
 
-    if ((Input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) ||
+    if ((Input->Header.DiskHandle == 0) ||
         (request->AckCount > YUMEDISK_READ_BATCH_MAX_ACKS) ||
         (request->SlotCount > YUMEDISK_READ_BATCH_MAX_SLOTS)) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
@@ -248,7 +248,7 @@ ControlHandleReadBatch(
         }
     }
 
-    disk = ControlSessionFindDisk(Session, Input->Header.TargetId);
+    disk = ControlSessionFindDisk(Session, Input->Header.DiskHandle);
     if (disk == NULL) {
         WdfRequestComplete(Request, STATUS_NOT_FOUND);
         return;
@@ -304,7 +304,7 @@ ControlHandleWriteBatch(
 
     request = (PYUMEDISK_WRITE_BATCH)Input->Payload;
 
-    if ((Input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) ||
+    if ((Input->Header.DiskHandle == 0) ||
         (request->AckCount > YUMEDISK_WRITE_BATCH_MAX_ACKS) ||
         (request->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS)) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
@@ -348,7 +348,7 @@ ControlHandleWriteBatch(
         }
     }
 
-    disk = ControlSessionFindDisk(Session, Input->Header.TargetId);
+    disk = ControlSessionFindDisk(Session, Input->Header.DiskHandle);
     if (disk == NULL) {
         WdfRequestComplete(Request, STATUS_NOT_FOUND);
         return;
@@ -396,15 +396,15 @@ ControlHandleCancelSlot(
 
     cancel = (PYUMEDISK_CANCEL_SLOT)Input->Payload;
     if ((cancel->SlotId == 0) ||
-        (cancel->TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) ||
-        (cancel->TargetId != Input->Header.TargetId) ||
+        (cancel->DiskHandle == 0) ||
+        (cancel->DiskHandle != Input->Header.DiskHandle) ||
         ((cancel->SlotType != YumeDiskSlotTypeRead) &&
          (cancel->SlotType != YumeDiskSlotTypeWrite))) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
         return;
     }
 
-    disk = ControlSessionFindDisk(Session, cancel->TargetId);
+    disk = ControlSessionFindDisk(Session, cancel->DiskHandle);
     if (disk == NULL) {
         WdfRequestComplete(Request, STATUS_NOT_FOUND);
         return;
@@ -518,7 +518,7 @@ ControlEvtIoDeviceControl(
             WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
             return;
         }
-        if (input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
+        if (input->Header.DiskHandle == 0) {
             WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
             return;
         }
@@ -549,7 +549,7 @@ ControlEvtIoDeviceControl(
             WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
             return;
         }
-        if (input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID) {
+        if (input->Header.DiskHandle == 0) {
             WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
             return;
         }

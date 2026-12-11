@@ -3,7 +3,7 @@
 
     模型（docs/tmp/2026-12-11-per-disk-adapter.md）：
       每个 adapter 实例就是一块盘，只有 bus0/target0/lun0。没有多 target 表、
-      没有 TargetId 解析、没有控制器作业队列、没有媒体 worker。
+      没有目标解析、没有控制器作业队列、没有媒体 worker。
 
     路径模式在建盘时固定：
       Page  section 映射 + 按磁盘大小预锁定 MDL，StartIo 内联拷贝；
@@ -206,7 +206,7 @@ typedef struct _YD_EVENT_RECORD {
     ULONG Kind;
     ULONG Flags;                /* StopPending: attempt */
     NTSTATUS Status;
-    ULONG TargetId;             /* miniport 一律写 0，KMDF 改写为盘 id */
+    ULONG DiskHandle;           /* miniport 一律写 0，KMDF 交付前改写为盘句柄 */
 } YD_EVENT_RECORD;
 
 typedef struct _YD_EVENT_SUBMISSION {
@@ -267,7 +267,7 @@ struct _YD_UNIT {
     BOOLEAN ReadOnly;
     BOOLEAN UaPending;
     ULONG SectorSize;
-    ULONG AppTargetId;          /* 槽事件/槽头里交给应用的 TargetId */
+    ULONG DiskHandle;           /* 槽事件/槽头里交给应用的盘句柄 */
     ULONG ReadSplitBytes;       /* 槽路径读分片；页路径固定为 0 */
     ULONG64 SectorCount;
     ULONG64 DiskSizeBytes;

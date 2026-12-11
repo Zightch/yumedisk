@@ -38,7 +38,7 @@ ControlMessageInit(
     _In_ ULONG MessageSize,
     _In_ ULONG Command,
     _In_ ULONGLONG SessionId,
-    _In_ ULONG TargetId,
+    _In_ ULONG DiskHandle,
     _In_ ULONG PayloadLength)
 {
     Message->Header.Size = MessageSize;
@@ -47,7 +47,7 @@ ControlMessageInit(
     Message->Header.Reserved0 = 0;
     Message->Header.SessionId = SessionId;
     Message->Header.TxId = 0;
-    Message->Header.TargetId = TargetId;
+    Message->Header.DiskHandle = DiskHandle;
     Message->Header.Flags = 0;
     Message->Header.PayloadLength = PayloadLength;
     Message->Header.Reserved1 = 0;

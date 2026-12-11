@@ -579,7 +579,7 @@ void AkDiskStagingLogProbe(
         "wcompletions=%lld wfilled=%lld wposted=%lld "
         "wposthist=%lld/%lld/%lld/%lld wfillhist=%lld/%lld/%lld/%lld "
         "wgrow=%lld wshrink=%lld wactive=%lld/%lld",
-        disk->Params.TargetId,
+        disk->Handle,
         (long long)acquires,
         (long long)(wait_ticks / (LONG64)ticks_per_us),
         (long long)(hold_ticks / (LONG64)ticks_per_us),

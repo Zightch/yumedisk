@@ -194,9 +194,9 @@ YdHandleHeartbeat(
     _Inout_ YD_ADAPTER *Adapter,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
     _In_ ULONG PayloadLength,
-    _In_ ULONG TargetId)
+    _In_ ULONG DiskHandle)
 {
-    if ((PayloadLength != 0) || (TargetId != YD_TARGET_ID)) {
+    if ((PayloadLength != 0) || (DiskHandle != YD_TARGET_ID)) {
         YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER,
                          YUMEDISK_MESSAGE_BASE_SIZE, 0);
         return;
@@ -219,7 +219,7 @@ YdHandleConfigureUnit(
     if ((PayloadLength != sizeof(YUMEDISK_CONFIGURE_UNIT)) ||
         (Message->Header.Size <
          YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_CONFIGURE_UNIT)) ||
-        (Message->Header.TargetId != YD_TARGET_ID)) {
+        (Message->Header.DiskHandle != YD_TARGET_ID)) {
         YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER,
                          YUMEDISK_MESSAGE_BASE_SIZE, 0);
         return;
@@ -242,7 +242,7 @@ YdHandleRemoveUnit(
     const YUMEDISK_REMOVE_UNIT *remove;
 
     if ((PayloadLength != sizeof(YUMEDISK_REMOVE_UNIT)) ||
-        (Message->Header.TargetId != YD_TARGET_ID)) {
+        (Message->Header.DiskHandle != YD_TARGET_ID)) {
         YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER,
                          YUMEDISK_MESSAGE_BASE_SIZE, 0);
         return;
@@ -276,7 +276,7 @@ YdHandleAdoptStagingAck(
     BOOLEAN accepted = FALSE;
 
     if ((PayloadLength < sizeof(YUMEDISK_ADOPT_STAGING_ACK)) ||
-        (Message->Header.TargetId != YD_TARGET_ID)) {
+        (Message->Header.DiskHandle != YD_TARGET_ID)) {
         YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER,
                          YUMEDISK_MESSAGE_BASE_SIZE, 0);
         return;
@@ -310,11 +310,11 @@ YdHandleNotifyDataChanged(
     _Inout_ YD_ADAPTER *Adapter,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
     _In_ ULONG PayloadLength,
-    _In_ ULONG TargetId)
+    _In_ ULONG DiskHandle)
 {
     STOR_ADDR_BTL8 address;
 
-    if ((PayloadLength != 0) || (TargetId != YD_TARGET_ID)) {
+    if ((PayloadLength != 0) || (DiskHandle != YD_TARGET_ID)) {
         YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER,
                          YUMEDISK_MESSAGE_BASE_SIZE, 0);
         return;
@@ -450,7 +450,7 @@ YdControlIoctl(
         break;
 
     case YumeDiskCommandHeartbeat:
-        YdHandleHeartbeat(Adapter, Srb, payloadLength, message->Header.TargetId);
+        YdHandleHeartbeat(Adapter, Srb, payloadLength, message->Header.DiskHandle);
         break;
 
     case YumeDiskCommandConfigureUnit:
@@ -467,7 +467,7 @@ YdControlIoctl(
 
     case YumeDiskCommandNotifyDataChanged:
         YdHandleNotifyDataChanged(Adapter, Srb, payloadLength,
-                                  message->Header.TargetId);
+                                  message->Header.DiskHandle);
         break;
 
     default:

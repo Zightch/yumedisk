@@ -315,7 +315,7 @@ AK_STATUS AK_CALL AkNotifyDiskDataChanged(
         status = AkProtocolNotifyDataChanged(
             file,
             session_id,
-            disk->Params.TargetId);
+            disk->Handle);
     }
     if (status != AK_STATUS_SUCCESS) {
         AkDiskRecordCommandFailure(disk, status);
@@ -574,7 +574,6 @@ AK_STATUS AK_CALL AkQueryDiskState(
 
     (void)memset(out_state, 0, sizeof(*out_state));
     out_state->Lifecycle = (AK_LIFECYCLE_STATE)AkAtomicRead(&disk->Lifecycle);
-    out_state->TargetId = disk->Params.TargetId;
     out_state->DiskRuntimeId = disk->DiskRuntimeId;
     out_state->ReadWorkersRunning =
         (AkAtomicRead(&disk->ReadPlaneStarted) != 0) &&
@@ -649,6 +648,7 @@ AK_STATUS AK_CALL AkQueryDiskWaitState(
     }
 
     *out_state = disk->WaitState;
+    out_state->ClientToken = disk->ClientToken;
     out_state->HostCallbacksActive = AkDiskGateActive(disk);
     if (out_state->Stage == AkDiskWaitStageIdle) {
         out_state->StageElapsedMs = 0u;

@@ -17,11 +17,11 @@ use super::staging::{commit_disk_runtime_staging, reject_disk_runtime_staging};
 
 impl BackendContext {
     pub(super) fn handle_appkernel_response(&self, response_record: &appkernel::AkResponse) {
-        self.enqueue_disk_response(response_record);
-
-        let Some(disk_runtime) = self.find_disk_runtime(response_record.target_id) else {
+        let target_id = response_record.client_token;
+        let Some(disk_runtime) = self.find_disk_runtime(target_id) else {
             return;
         };
+        self.enqueue_disk_response(response_record, target_id);
 
         match response_record.response_type {
             appkernel::AkResponseType::DiskOnline => {}
@@ -42,7 +42,7 @@ impl BackendContext {
     ) {
         let job = CommitJob {
             runtime,
-            target_id: response_record.target_id,
+            target_id: response_record.client_token,
             event_id: response_record.event_id,
         };
         let sender = self
@@ -91,10 +91,14 @@ impl BackendContext {
         }
     }
 
-    pub(super) fn enqueue_disk_response(&self, response_record: &appkernel::AkResponse) {
+    pub(super) fn enqueue_disk_response(
+        &self,
+        response_record: &appkernel::AkResponse,
+        target_id: u32,
+    ) {
         let response = types::ManagedDiskResponse {
             response_type: map_disk_response_type(response_record.response_type),
-            target_id: response_record.target_id,
+            target_id,
             disk_runtime_id: response_record.disk_runtime_id,
             event_id: response_record.event_id,
             total_seq: response_record.total_seq,
@@ -108,10 +112,14 @@ impl BackendContext {
             .push_back(response);
     }
 
-    pub(super) fn enqueue_disk_event(&self, event_record: &appkernel::AkDiskEvent) {
+    pub(super) fn enqueue_disk_event(
+        &self,
+        event_record: &appkernel::AkDiskEvent,
+        target_id: u32,
+    ) {
         let event = types::ManagedDiskEvent {
             event_type: map_disk_event_type(event_record.event_type),
-            target_id: event_record.target_id,
+            target_id,
             disk_runtime_id: event_record.disk_runtime_id,
             flags: event_record.flags,
             attempt: event_record.flags,
@@ -173,7 +181,8 @@ impl BackendContext {
             loop {
                 let mut response_record = appkernel::AkResponse {
                     response_type: appkernel::AkResponseType::DiskOnline,
-                    target_id: 0,
+                    disk_handle: 0,
+                    client_token: 0,
                     disk_runtime_id: 0,
                     event_id: 0,
                     total_seq: 0,
@@ -245,7 +254,8 @@ impl BackendContext {
 
             let mut response_record = appkernel::AkResponse {
                 response_type: appkernel::AkResponseType::DiskOnline,
-                target_id: 0,
+                disk_handle: 0,
+                client_token: 0,
                 disk_runtime_id: 0,
                 event_id: 0,
                 total_seq: 0,

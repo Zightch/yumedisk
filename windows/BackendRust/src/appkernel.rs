@@ -101,7 +101,7 @@ pub struct AkOpenParams {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AkDiskParams {
-    pub target_id: u32,
+    pub client_token: u32,
     pub sector_size: u32,
     pub disk_size_bytes: u64,
     pub queue_depth: u32,
@@ -119,7 +119,6 @@ pub struct AkDiskParams {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AkReadOp {
-    pub target_id: u32,
     pub disk_runtime_id: u64,
     pub event_id: u64,
     pub lba: u64,
@@ -132,7 +131,6 @@ pub struct AkReadOp {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AkWriteOp {
-    pub target_id: u32,
     pub disk_runtime_id: u64,
     pub event_id: u64,
     pub seq: u32,
@@ -220,7 +218,6 @@ pub struct AkDiskOps {
 #[derive(Clone, Copy)]
 pub struct AkDiskEvent {
     pub event_type: AkDiskEventType,
-    pub target_id: u32,
     pub disk_runtime_id: u64,
     pub flags: u32,
     pub status: AkStatus,
@@ -230,7 +227,8 @@ pub struct AkDiskEvent {
 #[derive(Clone, Copy)]
 pub struct AkResponse {
     pub response_type: AkResponseType,
-    pub target_id: u32,
+    pub disk_handle: u32,
+    pub client_token: u32,
     pub disk_runtime_id: u64,
     pub event_id: u64,
     pub total_seq: u32,
@@ -264,7 +262,6 @@ pub struct AkSessionState {
 #[derive(Clone, Copy)]
 pub struct AkDiskState {
     pub lifecycle: AkLifecycleState,
-    pub target_id: u32,
     pub disk_runtime_id: u64,
     pub read_workers_running: u8,
     pub write_workers_running: u8,
@@ -275,7 +272,8 @@ pub struct AkDiskState {
 #[derive(Clone, Copy, Default)]
 pub struct AkDiskWaitState {
     pub stage: u32,
-    pub target_id: u32,
+    pub disk_handle: u32,
+    pub client_token: u32,
     pub generation: u32,
     pub stage_start_tick: u64,
     pub stage_elapsed_ms: u64,

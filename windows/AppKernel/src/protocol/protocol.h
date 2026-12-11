@@ -86,23 +86,24 @@ AK_STATUS AkProtocolRemoveAllDisks(
 AK_STATUS AkProtocolCreateDisk(
     HANDLE file,
     UINT64 session_id,
-    const AK_DISK_PARAMS* params);
+    const AK_DISK_PARAMS* params,
+    UINT32 disk_handle);
 
 AK_STATUS AkProtocolRemoveDisk(
     HANDLE file,
     UINT64 session_id,
-    UINT32 target_id,
+    UINT32 disk_handle,
     ULONG flags);
 
 AK_STATUS AkProtocolNotifyDataChanged(
     HANDLE file,
     UINT64 session_id,
-    UINT32 target_id);
+    UINT32 disk_handle);
 
 AK_STATUS AkProtocolAdoptStagingAck(
     HANDLE file,
     UINT64 session_id,
-    UINT32 target_id,
+    UINT32 disk_handle,
     LONG adopt_status,
     UINT32 adopted_count,
     UINT32 remaining_count,
@@ -111,14 +112,14 @@ AK_STATUS AkProtocolAdoptStagingAck(
 AK_STATUS AkProtocolCancelSlot(
     HANDLE file,
     UINT64 session_id,
-    UINT32 target_id,
+    UINT32 disk_handle,
     UINT32 slot_type,
     UINT64 slot_id);
 
 AK_STATUS AkProtocolPrepareReadBatch(
     AK_MESSAGE_BUFFER* request,
     UINT64 session_id,
-    UINT32 target_id,
+    UINT32 disk_handle,
     UINT64 tx_id,
     const YUMEDISK_READ_BATCH_ACK* acks,
     UINT32 ack_count,
@@ -128,12 +129,12 @@ AK_STATUS AkProtocolPrepareReadBatch(
 AK_STATUS AkProtocolFlushReadBatches(
     HANDLE file,
     UINT64 session_id,
-    UINT32 target_id);
+    UINT32 disk_handle);
 
 AK_STATUS AkProtocolPrepareWriteBatch(
     AK_MESSAGE_BUFFER* request,
     UINT64 session_id,
-    UINT32 target_id,
+    UINT32 disk_handle,
     UINT64 tx_id,
     UINT32 slot_count,
     UINT32 slot_capacity,
@@ -144,10 +145,10 @@ AK_STATUS AkProtocolPrepareWriteBatch(
 AK_STATUS AkProtocolFlushWriteBatches(
     HANDLE file,
     UINT64 session_id,
-    UINT32 target_id);
+    UINT32 disk_handle);
 
 AK_STATUS AkProtocolPreparePostEventSlot(
     AK_MESSAGE_BUFFER* request,
     UINT64 session_id,
-    UINT32 target_id,
+    UINT32 disk_handle,
     UINT64 tx_id);

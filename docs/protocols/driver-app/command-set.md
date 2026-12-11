@@ -25,7 +25,7 @@
 | `12` | 4 | `Reserved0` | 保留 |
 | `16` | 8 | `SessionId` | 控制会话标识 |
 | `24` | 8 | `TxId` | 批次标识；`CANCEL_SLOT` 按它取消整批 |
-| `32` | 4 | `TargetId` | 目标盘 |
+| `32` | 4 | `DiskHandle` | AppKernel 分配的 32 位不透明盘句柄；会话级命令为 0 |
 | `36` | 4 | `Flags` | 命令标志 |
 | `40` | 4 | `PayloadLength` | payload 字节数 |
 | `44` | 4 | `Reserved1` | 保留 |
@@ -38,8 +38,8 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 | --- | --- | --- | --- |
 | `1` | `QueryKmdfInfo` | App → KMDF | KMDF 版本查询，KMDF 本地应答 |
 | `2` | `QueryScsiInfo` | App → KMDF → SCSI | SCSI 签名与版本查询 |
-| `3` | `CreateDisk` | App → KMDF → SCSI | 建盘；携带 section 与读分片参数 |
-| `4` | `RemoveDisk` | App → KMDF → SCSI | 删除指定 target |
+| `3` | `CreateDisk` | App → KMDF → SCSI | 建盘；不带 target，盘标识用消息头 `DiskHandle` |
+| `4` | `RemoveDisk` | App → KMDF → SCSI | 删除指定盘（按 `DiskHandle`） |
 | `5` | `RemoveAllDisks` | App → KMDF → SCSI | 删除全部盘 |
 | `6` | `Heartbeat` | App → KMDF | 会话保活，不转发给 SCSI |
 | `7` | `NotifyDataChanged` | App → KMDF → SCSI | 通知总线数据变化 |
@@ -85,13 +85,13 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 
 ## CREATE_DISK
 
-`CREATE_DISK` 的 payload 为 `YUMEDISK_CREATE_DISK`。除 `TargetId`、`SectorSize`、`ReadOnly`、`SectorCount`、`DiskSizeBytes` 和 `FriendlyName` 这些盘参数外，两个字段决定数据面走哪条路径：
+`CREATE_DISK` 的 payload 为 `YUMEDISK_CREATE_DISK`。盘标识只在消息头 `DiskHandle` 里（AppKernel 分配的不透明句柄），payload 不再带 target。除 `SectorSize`、`ReadOnly`、`SectorCount`、`DiskSizeBytes` 和 `FriendlyName` 这些盘参数外，两个字段决定数据面走哪条路径：
 
 - `ReadSplitBytes`：读分片上限。`0` 表示不按该值拆分，一笔 READ 作为单个 fragment；非 `0` 时必须不小于 `SectorSize` 且按扇区对齐。`YumeDiskSCSI` 按它把一笔 READ 拆成多个 fragment，`AppKernel` 用同一个值作为每个读批载荷槽的 stride。
 - `MediaSection`：可写文件盘的 section 句柄。应用填入自己打开的 section handle；`YumeDiskKMDF` 校验对象类型并引用后，把字段替换为 `SECTION_OBJECT` 指针再转发；`YumeDiskSCSI` 把 section 映射进系统空间并从该视图直接服务读写 SRB。`0` 表示该盘继续走批量 slot/ack 路径。
 
-`CREATE_DISK` 在该 target 的 `TargetRemovedPending` 为 1 时返回 `STATUS_DELETE_PENDING`，
-不复用尚未被应用消费的 target；该位只影响这一块盘。
+`CREATE_DISK` 在该盘句柄的 `TargetRemovedPending` 为 1 时返回 `STATUS_DELETE_PENDING`，
+不复用尚未被应用消费的句柄；该位只影响这一块盘。
 
 ## 事件通道
 
@@ -101,7 +101,7 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 typedef struct _YUMEDISK_EVENT_SLOT_DESCRIPTOR {
     UINT64 SessionId;
     UINT64 SlotId;
-    UINT32 TargetId;    /* 0.1.2.2 不使用，必须为 0 */
+    UINT32 DiskHandle;  /* 会话级通道，不使用，必须为 0 */
     UINT32 Reserved0;   /* 0.1.2.2 不使用，必须为 0 */
     UINT64 KernelVa;
     UINT32 Capacity;
@@ -112,7 +112,7 @@ typedef struct _YUMEDISK_DISK_EVENT {
     UINT32 EventKind;
     UINT32 Flags;
     LONG Status;
-    UINT32 TargetId;    /* 该记录所属的 target */
+    UINT32 DiskHandle;  /* 该记录所属的盘句柄 */
 } YUMEDISK_DISK_EVENT;
 ```
 
@@ -121,11 +121,11 @@ typedef struct _YUMEDISK_DISK_EVENT {
 - `YumeDiskDiskEventTargetRemoved`：系统移除该 target 的磁盘设备
 - `YumeDiskDiskEventStopPending`：系统弹出已把在途写排空，应用需要接管 staging 并回 `AdoptStagingAck`；事件的 `Flags` 携带当前弹出 attempt
 
-`StopPending` 与 `TargetRemoved` 共用这条通道，由记录里的 `TargetId` 标识目标；不再有每 target 的独立槽或 latch。
+`StopPending` 与 `TargetRemoved` 共用这条通道，由记录里的 `DiskHandle` 标识盘；不再有每盘的独立槽或 latch。
 
 提交的完成码只表示“记录已交付”：正常交付一律以 `STATUS_SUCCESS` 完成，事件语义放在记录自己的 `Status` 字段（例如 `TargetRemoved` 的 `STATUS_DEVICE_DOES_NOT_EXIST`）。应用不能把记录状态当成 IOCTL 完成码；只有会话关闭时才以 `STATUS_CANCELLED` 完成挂起提交。
 
-每 target 维护一个 `TargetRemovedPending`：系统移除投递时置位；应用处理完该记录、再次投递事件槽时清零——下一次 `POST_EVENT_SLOT` 就是消费确认，记录写进应用缓冲不算。该位为 1 时，对该 target 的 `CREATE_DISK` 返回 `STATUS_DELETE_PENDING`，只影响该 target；其余 target 不受影响。
+每盘句柄维护一个 `TargetRemovedPending`：系统移除投递时置位；应用处理完该记录、再次投递事件槽时清零——下一次 `POST_EVENT_SLOT` 就是消费确认，记录写进应用缓冲不算。该位为 1 时，用同一句柄的 `CREATE_DISK` 返回 `STATUS_DELETE_PENDING`，只影响这一块盘。
 
 固定约束：
 
@@ -138,7 +138,7 @@ typedef struct _YUMEDISK_DISK_EVENT {
 ```c
 typedef struct _YUMEDISK_READ_SLOT_EVENT {
     UINT64 EventId;
-    UINT32 TargetId;
+    UINT32 DiskHandle;
     UINT32 Reserved0;
     UINT64 Lba;
     UINT32 BlockCount;
@@ -149,7 +149,7 @@ typedef struct _YUMEDISK_READ_SLOT_EVENT {
 规则：
 
 - `EventId` 在 session 内单调递增，不复用
-- steady-state 下，`READ_BATCH_ACK.EventId` 应命中该 target 的 `Data.PendingReadList`
+- steady-state 下，`READ_BATCH_ACK.EventId` 应命中该盘的 `Data.PendingReadList`
 - 如果系统侧该 read 已经在 `SCSI` 内被取消、reset、remove 或 session close 清掉，`READ_BATCH_ACK` 允许晚到
 - late `READ_BATCH_ACK` 由 `SCSI` 判断：`EventId` 在该 target 已发出的读事件范围内但已找不到，表示事件确实存在过、现已消失，结果用 `AckGoneBitmap` 标记；范围外的 `EventId` 才是真正的协议错误
 - `READ_BATCH_RESULT.AckFailureCount` 只统计真正的协议失败，`AckFailureStatus` 给出第一条；gone ack 不计数，只看 `AckGoneBitmap`
@@ -205,7 +205,7 @@ typedef struct _YUMEDISK_WRITE_SLOT_HEADER {
     UINT64 EventId;
     UINT32 Seq;
     UINT32 TotalSeq;
-    UINT32 TargetId;
+    UINT32 DiskHandle;
     UINT32 Reserved0;
     UINT64 Lba;
     UINT32 ByteOffsetInWrite;
@@ -288,7 +288,7 @@ typedef struct _YUMEDISK_ADOPT_STAGING_ACK {
 
 规则：
 
-- `TargetId` 在消息头里，不从载荷读取
+- `DiskHandle` 在消息头里，不从载荷读取
 - `Reserved` 原样回显 `StopPending` 事件 `Flags` 中的 attempt
 - `Status == 0` 表示接管成功；任何其他值表示接管失败
 - 接管失败时驱动按弹出失败完成 `START STOP UNIT(LoEj=1)`，设备保留

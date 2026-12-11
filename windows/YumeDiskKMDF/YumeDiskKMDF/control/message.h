@@ -20,7 +20,7 @@ ControlMessageInit(
     _In_ ULONG MessageSize,
     _In_ ULONG Command,
     _In_ ULONGLONG SessionId,
-    _In_ ULONG TargetId,
+    _In_ ULONG DiskHandle,
     _In_ ULONG PayloadLength);
 
 NTSTATUS

@@ -30,9 +30,6 @@ AK_STATUS AkDiskValidateParams(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    if (params->TargetId > YUMEDISK_USABLE_TARGET_COUNT) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
     if (params->SectorSize == 0u) {
         return AK_STATUS_INVALID_PARAMETER;
     }
@@ -110,8 +107,6 @@ static AK_STATUS AkDiskResolveAndRegister(
     AK_DISK* disk)
 {
     AK_STATUS status;
-    UINT32 index;
-    UINT32 target;
 
     status = AK_STATUS_SUCCESS;
     AcquireSRWLockExclusive(&session->DisksLock);
@@ -121,42 +116,8 @@ static AK_STATUS AkDiskResolveAndRegister(
         return AK_STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    target = disk->Params.TargetId;
-    if (target == YUMEDISK_USABLE_TARGET_COUNT) {
-        BOOLEAN used[YUMEDISK_USABLE_TARGET_COUNT];
-        UINT32 candidate;
-
-        (void)memset(used, 0, sizeof(used));
-        for (index = 0u; index < session->DiskCount; ++index) {
-            UINT32 existing;
-
-            existing = session->Disks[index]->Params.TargetId;
-            if (existing < YUMEDISK_USABLE_TARGET_COUNT) {
-                used[existing] = TRUE;
-            }
-        }
-
-        target = YUMEDISK_USABLE_TARGET_COUNT;
-        for (candidate = 0u; candidate < YUMEDISK_USABLE_TARGET_COUNT; ++candidate) {
-            if (!used[candidate]) {
-                target = candidate;
-                break;
-            }
-        }
-        if (target == YUMEDISK_USABLE_TARGET_COUNT) {
-            ReleaseSRWLockExclusive(&session->DisksLock);
-            return AK_STATUS_ALREADY_EXISTS;
-        }
-        disk->Params.TargetId = target;
-    } else {
-        for (index = 0u; index < session->DiskCount; ++index) {
-            if (session->Disks[index]->Params.TargetId == target) {
-                ReleaseSRWLockExclusive(&session->DisksLock);
-                return AK_STATUS_ALREADY_EXISTS;
-            }
-        }
-    }
-
+    /* 盘标识就是应用句柄（建盘前由句柄表分配），会话表只保存指针；
+       事件和按盘请求都带句柄，查表按句柄匹配。 */
     session->Disks[session->DiskCount] = disk;
     session->DiskCount += 1u;
     ReleaseSRWLockExclusive(&session->DisksLock);
@@ -204,7 +165,7 @@ static AK_STATUS AkDiskSendCreate(AK_DISK* disk)
             return AK_STATUS_NOT_FOUND;
         }
 
-        status = AkProtocolCreateDisk(file, session_id, &disk->Params);
+        status = AkProtocolCreateDisk(file, session_id, &disk->Params, disk->Handle);
         if (status == AK_STATUS_SUCCESS) {
             return AK_STATUS_SUCCESS;
         }
@@ -241,7 +202,7 @@ static AK_STATUS AkDiskSendRemove(AK_DISK* disk, AK_STATUS* out_status)
         }
 
         AkDiskWaitSet(disk, AkDiskWaitStageRemoveDiskRetry, 0u);
-        status = AkProtocolRemoveDisk(file, session_id, disk->Params.TargetId, 0u);
+        status = AkProtocolRemoveDisk(file, session_id, disk->Handle, 0u);
         if ((status == AK_STATUS_SUCCESS) || (status == AK_STATUS_NOT_FOUND)) {
             *out_status = status;
             return AK_STATUS_SUCCESS;
@@ -634,7 +595,8 @@ void AkDiskQueueResponse(
 
     (void)memset(&response, 0, sizeof(response));
     response.Type = type;
-    response.TargetId = disk->Params.TargetId;
+    response.DiskHandle = (UINT32)disk->Handle;
+    response.ClientToken = disk->ClientToken;
     response.DiskRuntimeId = disk->DiskRuntimeId;
     response.EventId = event_id;
     response.TotalSeq = total_seq;
@@ -811,6 +773,7 @@ AK_STATUS AkDiskCreate(
     disk->Header.Type = (UINT32)AkObjectTypeDisk;
     disk->Header.Destroy = AkDiskDestroy;
     disk->Params = *params;
+    disk->ClientToken = params->ClientToken;
     disk->Ops = *disk_ops;
     disk->DiskCtx = disk_ctx;
     disk->PageDelivery = params->PageDelivery != 0u;

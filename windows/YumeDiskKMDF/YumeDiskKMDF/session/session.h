@@ -32,7 +32,7 @@ ControlSessionGetId(
 PCONTROL_DISK
 ControlSessionFindDisk(
     _In_ PCONTROL_SESSION Session,
-    _In_ ULONG TargetId);
+    _In_ ULONG DiskHandle);
 
 VOID
 ControlSessionPostEventSlot(

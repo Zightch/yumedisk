@@ -90,7 +90,7 @@ ControlBusFindDiskLocked(
 /*
  * CreateDisk.FriendlyName 由应用给出，KMDF 在系统磁盘对象出现时写到它的
  * DEVPKEY_Device_FriendlyName 上。alpha6.2 用磁盘实例 ID 里的 target 字段找
- * 应用 TargetId；新版每盘一个 adapter、单元固定 0/0/0，实例 ID 不再区分盘。
+ * 应用盘标识；新版每盘一个 adapter、单元固定 0/0/0，实例 ID 不再区分盘。
  * 这里改用磁盘 PDO 的父实例：它就是我们给子适配器分配的
  * "YUMEDISK\SCSIADAPTER\<bus>&%08x-%016I64x"，末尾的 id + generation 直接
  * 对应盘行。名称应用是异步尽力而为，不参与建盘事务，也不在启动窗口里等待。

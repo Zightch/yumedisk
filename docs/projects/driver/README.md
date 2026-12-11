@@ -54,6 +54,10 @@
     `GUID_DEVINTERFACE_DISK` 接口到达时写到磁盘 PDO 的 `DEVPKEY_Device_FriendlyName`；
     接口和盘行的匹配用磁盘 PDO 的 `DEVPKEY_Device_Parent` 末尾 `<id>-<generation>`。
     名字应用是异步尽力而为，不参与建盘事务；没名字才回退到系统 vendor/product。
+16. 按盘的线协议标识是 AppKernel 分配的盘句柄：`YUMEDISK_HEADER.DiskHandle` 是 32 位
+    不透明 token，`CREATE_DISK` 不再携带 target；建盘、删盘、读写批、cancel、事件和
+    槽记录都用它。`AK_DISK_PARAMS.ClientToken` 只在 AppKernel 的应答/诊断里原样带回，
+    不进入驱动线协议；应用层的 target id 只是客户端自己的 token。
 
 ## 停机与拆盘边界
 

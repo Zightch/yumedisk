@@ -143,4 +143,4 @@ Code 39（`CM_PROB_DRIVER_FAILED_LOAD`），Kernel-PnP 事件 219 状态 `0xC000
 
 - 安装：进程/版本检查 → 预清理 →（可选）WebView2 → 释放文件 → 装证书/驱动 → 注册 `yumedisk://`（指向实际 `{app}\tauri-client.exe`）
 - 失败：逆序回滚；不删除 `~/.yumedisk`；不卸载 WebView2
-- 卸载：反注册协议 → 卸驱动/证书 → 删除程序目录；仍不碰 `~/.yumedisk`
+- 卸载：反注册协议 → 删驱动设备、卸驱动包、清磁盘策略包和证书 → 删除程序目录；仍不碰 `~/.yumedisk`。与 alpha6.2 的 helper 一致。

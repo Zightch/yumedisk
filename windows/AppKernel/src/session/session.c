@@ -157,7 +157,7 @@ void AkSessionRemoveDisk(
     ReleaseSRWLockExclusive(&session->DisksLock);
 }
 
-AK_DISK* AkSessionFindDiskByTarget(
+AK_DISK* AkSessionFindDiskByHandle(
     AK_SESSION* session,
     UINT32 target_id)
 {
@@ -175,7 +175,7 @@ AK_DISK* AkSessionFindDiskByTarget(
 
         disk = session->Disks[index];
         if ((disk != NULL) &&
-            (disk->Params.TargetId == target_id)) {
+            (disk->Handle == target_id)) {
             LONG state;
 
             state = AkAtomicRead(&disk->Lifecycle);

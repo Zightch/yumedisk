@@ -2,7 +2,7 @@
     queue/event/event.c - 每 adapter 事件通道。
 
     单单元模型：miniport 只产生 StopPending（安全弹出）；TargetRemoved 由
-    KMDF 生成。记录里的 TargetId 一律写 0，KMDF 交付应用前改写为会话盘 id。
+    KMDF 生成。记录里的 DiskHandle 一律写 0，KMDF 交付应用前改写为盘句柄。
 
     一个挂起提交 + 一个定长记录队列；有提交时交付队头并完成它，没有提交时
     留在队列里。全部状态由 Adapter->EventLock 保护，完成回调在锁外调用。
@@ -29,7 +29,7 @@ YdEventWriteRecord(
     record->EventKind = Record->Kind;
     record->Flags = Record->Flags;
     record->Status = Record->Status;
-    record->TargetId = Record->TargetId;
+    record->DiskHandle = Record->DiskHandle;
 }
 
 static
@@ -88,7 +88,7 @@ YdEventPost(
     record.Kind = Kind;
     record.Flags = Flags;
     record.Status = Status;
-    record.TargetId = YD_TARGET_ID;
+    record.DiskHandle = YD_TARGET_ID;
 
     done.Valid = FALSE;
 
@@ -157,9 +157,9 @@ YdEventSubmitSlot(
     request = (PYUMEDISK_SUBMIT_EVENT_SLOT)Message->Payload;
     slot = &request->Slot;
 
-    /* 会话级通道：target 与保留字必须为 0，记录自己带 TargetId。 */
+    /* 会话级通道：Header.DiskHandle 与保留字必须为 0，记录自己带 DiskHandle。 */
     if ((slot->SlotId == 0) ||
-        (slot->TargetId != YD_TARGET_ID) ||
+        (slot->DiskHandle != YD_TARGET_ID) ||
         (slot->Reserved0 != 0) ||
         (slot->KernelVa == 0) ||
         (slot->Capacity < sizeof(YUMEDISK_DISK_EVENT)) ||

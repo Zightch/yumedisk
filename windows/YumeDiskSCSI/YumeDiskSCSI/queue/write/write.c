@@ -243,7 +243,7 @@ YdCopyWriteSlot(
     header->EventId = Info->Job->EventId;
     header->Seq = Info->Seq;
     header->TotalSeq = Info->Job->TotalSeq;
-    header->TargetId = Info->Job->Unit->AppTargetId;
+    header->DiskHandle = Info->Job->Unit->DiskHandle;
     header->Reserved0 = 0;
     header->Lba = Info->Job->Lba + (Info->ByteOffset / SectorSize);
     header->ByteOffsetInWrite = Info->ByteOffset;

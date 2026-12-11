@@ -191,7 +191,7 @@ YdWriteBatchSubmit(
     if ((YUMEDISK_MESSAGE_BASE_SIZE + payloadLength) > MessageSize) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (Message->Header.TargetId != YD_TARGET_ID) {
+    if (Message->Header.DiskHandle != YD_TARGET_ID) {
         return STATUS_INVALID_PARAMETER;
     }
 

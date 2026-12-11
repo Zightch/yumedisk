@@ -66,7 +66,6 @@ static void AkReadBuildOp(
     AK_READ_OP* read_op)
 {
     (void)memset(read_op, 0, sizeof(*read_op));
-    read_op->TargetId = disk->Params.TargetId;
     read_op->DiskRuntimeId = disk->DiskRuntimeId;
     read_op->EventId = event_record->EventId;
     read_op->Lba = event_record->Lba;
@@ -83,7 +82,7 @@ static AK_STATUS AkReadValidateEvent(
     UINT64 bytes_from_blocks;
 
     if ((event_record->EventId == 0ull) ||
-        (event_record->TargetId != disk->Params.TargetId)) {
+        (event_record->DiskHandle != disk->Handle)) {
         return AK_STATUS_UNSUCCESSFUL;
     }
     if ((event_record->DataLength != 0u) &&
@@ -148,7 +147,7 @@ static AK_STATUS AkReadIssue(
     status = AkProtocolPrepareReadBatch(
         &context->Request,
         session_id,
-        disk->Params.TargetId,
+        disk->Handle,
         batch_id,
         acks,
         ack_count,
@@ -560,7 +559,7 @@ static DWORD WINAPI AkReadWorkerThreadProc(
                     (void)AkProtocolCancelSlot(
                         file,
                         session_id,
-                        disk->Params.TargetId,
+                        disk->Handle,
                         YumeDiskSlotTypeRead,
                         worker->Batch.BatchId);
                 }
@@ -669,7 +668,7 @@ static DWORD WINAPI AkReadWorkerThreadProc(
                         status = AkProtocolFlushReadBatches(
                             file,
                             session_id,
-                            disk->Params.TargetId);
+                            disk->Handle);
                         if ((status != AK_STATUS_SUCCESS) &&
                             (AkAtomicRead(&disk->StopRequested) == 0)) {
                             AkDiskRecordCommandFailure(disk, status);

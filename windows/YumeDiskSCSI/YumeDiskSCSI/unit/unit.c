@@ -347,7 +347,7 @@ YdUnitConfigure(
     unit->Mode = page ? YdPathPage : YdPathSlot;
     unit->ReadOnly = (Configure->ReadOnly != 0);
     unit->SectorSize = Configure->SectorSize;
-    unit->AppTargetId = Configure->AppTargetId;
+    unit->DiskHandle = Configure->DiskHandle;
     unit->ReadSplitBytes = page ? 0 : Configure->ReadSplitBytes;
     unit->SectorCount = Configure->SectorCount;
     unit->DiskSizeBytes = Configure->DiskSizeBytes;
@@ -590,7 +590,7 @@ YdUnitWatchSubmit(
         return status;
     }
     if ((payloadLength != 0) ||
-        (Message->Header.TargetId != YD_TARGET_ID) ||
+        (Message->Header.DiskHandle != YD_TARGET_ID) ||
         (MessageSize < YD_MESSAGE_BASE)) {
         return STATUS_INVALID_PARAMETER;
     }

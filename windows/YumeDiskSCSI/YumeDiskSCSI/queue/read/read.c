@@ -45,7 +45,7 @@ YdWriteReadEventLocked(
 
     event = (PYUMEDISK_READ_SLOT_EVENT)YdReadSlotAddress(Batch, Slot);
     event->EventId = Fragment->EventId;
-    event->TargetId = Batch->Unit->AppTargetId;
+    event->DiskHandle = Batch->Unit->DiskHandle;
     event->Reserved0 = 0;
     event->Lba = Fragment->Lba;
     event->BlockCount = Fragment->BlockCount;

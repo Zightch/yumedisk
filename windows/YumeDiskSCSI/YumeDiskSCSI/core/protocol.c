@@ -2,7 +2,7 @@
     core/protocol.c - 消息头校验、会话/端点闸门、SRB 地址与 ExData 提取。
 
     单单元模型：SRB 地址只接受 bus0/target0/lun0；内部消息只接受
-    Header.TargetId == 0（KMDF 转发时把会话盘 id 改写成 0）。
+    Header.DiskHandle == 0（KMDF 转发时把盘句柄改写成 0）。
 --*/
 
 #include "defs.h"

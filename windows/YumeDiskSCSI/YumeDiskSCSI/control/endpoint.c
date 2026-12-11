@@ -32,13 +32,13 @@ YdCancelSlotSubmit(
     }
 
     if ((payloadLength != sizeof(YUMEDISK_CANCEL_SLOT)) ||
-        (Message->Header.TargetId != YD_TARGET_ID)) {
+        (Message->Header.DiskHandle != YD_TARGET_ID)) {
         return STATUS_INVALID_PARAMETER;
     }
 
     cancel = (const YUMEDISK_CANCEL_SLOT *)Message->Payload;
 
-    /* Header.TargetId 由 KMDF 改写为 0；载荷里的 TargetId 是应用看到的
+    /* Header.DiskHandle 由 KMDF 改写为 0；载荷里的 DiskHandle 是应用看到的
        会话盘 id，miniport 不解释它，只按本地单元取消。 */
     if ((cancel->SlotId == 0) ||
         ((cancel->SlotType != (UINT32)YumeDiskSlotTypeRead) &&

@@ -76,7 +76,7 @@ AK_STATUS AkProtocolMessageReset(
     ULONG payload_length,
     UINT64 session_id,
     UINT64 tx_id,
-    ULONG target_id,
+    ULONG disk_handle,
     ULONG flags)
 {
     AK_STATUS status;
@@ -92,7 +92,7 @@ AK_STATUS AkProtocolMessageReset(
     buffer->Message->Header.Status = AK_STATUS_SUCCESS;
     buffer->Message->Header.SessionId = session_id;
     buffer->Message->Header.TxId = tx_id;
-    buffer->Message->Header.TargetId = target_id;
+    buffer->Message->Header.DiskHandle = disk_handle;
     buffer->Message->Header.Flags = flags;
     buffer->Message->Header.PayloadLength = payload_length;
     return AK_STATUS_SUCCESS;
@@ -318,7 +318,7 @@ AK_STATUS AkProtocolSendShortCommand(
 AK_STATUS AkProtocolPrepareReadBatch(
     AK_MESSAGE_BUFFER* request,
     UINT64 session_id,
-    UINT32 target_id,
+    UINT32 disk_handle,
     UINT64 tx_id,
     const YUMEDISK_READ_BATCH_ACK* acks,
     UINT32 ack_count,
@@ -342,7 +342,7 @@ AK_STATUS AkProtocolPrepareReadBatch(
         payload_length,
         session_id,
         tx_id,
-        target_id,
+        disk_handle,
         0u);
     if (status != AK_STATUS_SUCCESS) {
         return status;
@@ -402,7 +402,7 @@ AK_STATUS AkProtocolFlushReadBatches(
 AK_STATUS AkProtocolPrepareWriteBatch(
     AK_MESSAGE_BUFFER* request,
     UINT64 session_id,
-    UINT32 target_id,
+    UINT32 disk_handle,
     UINT64 tx_id,
     UINT32 slot_count,
     UINT32 slot_capacity,
@@ -427,7 +427,7 @@ AK_STATUS AkProtocolPrepareWriteBatch(
         (ULONG)YUMEDISK_WRITE_BATCH_REQUEST_SIZE(ack_count),
         session_id,
         tx_id,
-        target_id,
+        disk_handle,
         0u);
     if (status != AK_STATUS_SUCCESS) {
         return status;
@@ -489,7 +489,7 @@ AK_STATUS AkProtocolFlushWriteBatches(
 AK_STATUS AkProtocolPreparePostEventSlot(
     AK_MESSAGE_BUFFER* request,
     UINT64 session_id,
-    UINT32 target_id,
+    UINT32 disk_handle,
     UINT64 tx_id)
 {
     AK_STATUS status;
@@ -501,7 +501,7 @@ AK_STATUS AkProtocolPreparePostEventSlot(
         (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE,
         session_id,
         tx_id,
-        target_id,
+        disk_handle,
         0u);
     if (status != AK_STATUS_SUCCESS) {
         return status;
@@ -510,7 +510,7 @@ AK_STATUS AkProtocolPreparePostEventSlot(
     slot = &((PYUMEDISK_SUBMIT_EVENT_SLOT)request->Message->Payload)->Slot;
     slot->SessionId = session_id;
     slot->SlotId = tx_id;
-    slot->TargetId = target_id;
+    slot->DiskHandle = disk_handle;
     slot->Reserved0 = 0u;
     slot->KernelVa = 0ull;
     slot->Capacity = 0u;

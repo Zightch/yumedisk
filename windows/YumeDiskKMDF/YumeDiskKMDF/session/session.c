@@ -84,7 +84,7 @@ ControlSessionGetId(
 PCONTROL_DISK
 ControlSessionFindDisk(
     _In_ PCONTROL_SESSION Session,
-    _In_ ULONG TargetId)
+    _In_ ULONG DiskHandle)
 {
     KIRQL oldIrql;
     ULONG index;
@@ -93,7 +93,7 @@ ControlSessionFindDisk(
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
     for (index = 0; index < CONTROL_MAX_DISKS; index++) {
         if ((Session->Disks[index].Phase != ControlDiskFree) &&
-            (Session->Disks[index].Id == TargetId)) {
+            (Session->Disks[index].Id == DiskHandle)) {
             disk = &Session->Disks[index];
             break;
         }
@@ -186,8 +186,8 @@ ControlSessionCacheEventLocked(
 
     for (index = 0; index < CONTROL_EVENT_CACHE_SIZE; index++) {
         if (Session->EventCache[index].Used) {
-            if ((Session->EventCache[index].Record.TargetId ==
-                 Record->TargetId) &&
+            if ((Session->EventCache[index].Record.DiskHandle ==
+                 Record->DiskHandle) &&
                 (Session->EventCache[index].Record.EventKind ==
                  Record->EventKind)) {
                 /*
@@ -354,7 +354,7 @@ ControlSessionEventComplete(
                           Disk->EventBuffer,
                           sizeof(YUMEDISK_DISK_EVENT));
             /* The miniport writes the adapter-local target id. */
-            record.TargetId = Disk->Id;
+            record.DiskHandle = Disk->Id;
             haveRecord = TRUE;
 
             if (record.EventKind ==
@@ -469,7 +469,7 @@ ControlSessionArmOne(
     slot = &((PYUMEDISK_SUBMIT_EVENT_SLOT)message->Payload)->Slot;
     slot->SessionId = message->Header.SessionId;
     slot->SlotId = SlotId;
-    slot->TargetId = 0;
+    slot->DiskHandle = 0;
     slot->Reserved0 = 0;
     slot->KernelVa = (UINT64)(ULONG_PTR)Disk->EventBuffer;
     slot->Capacity = (UINT32)sizeof(YUMEDISK_DISK_EVENT);
@@ -562,7 +562,7 @@ ControlSessionPostEventSlot(
     }
 
     posted = &((PYUMEDISK_SUBMIT_EVENT_SLOT)Input->Payload)->Slot;
-    if ((posted->SlotId == 0) || (posted->TargetId != 0) ||
+    if ((posted->SlotId == 0) || (posted->DiskHandle != 0) ||
         (posted->Reserved0 != 0)) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
         return;

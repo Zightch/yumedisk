@@ -569,7 +569,9 @@ AK_STATUS AK_CALL AkCreateDisk(
 
 ```c
 typedef struct AK_DISK_PARAMS {
-    UINT32 TargetId;
+    /* 应用侧关联 token：只在 AppKernel 的应答/诊断里原样带回，不进入驱动
+       线协议。盘的真实标识是 AkCreateDisk 返回的 AK_DISK_HANDLE。 */
+    UINT32 ClientToken;
     UINT32 SectorSize;
     UINT64 DiskSizeBytes;
     UINT32 QueueDepth;
@@ -587,7 +589,7 @@ typedef struct AK_DISK_PARAMS {
 
 参数约束：
 
-- `TargetId <= 255`；`0..254` 显式指定，`255` 表示由 AppKernel 选**最低的空闲 target**
+- `ClientToken` 任意值；AppKernel 不解释它，只在应答里带回
 - `SectorSize > 0`
 - `DiskSizeBytes > 0`
 - `DiskSizeBytes % SectorSize == 0`
@@ -621,14 +623,14 @@ typedef struct AK_DISK_PARAMS {
 - 建盘失败时 `*out_disk = 0`，内部会先停 worker、释放对象资源，再 retire 句柄表
   项；不会留下“表里有 entry、对象已释放”的状态，也不会留下可 lookup 的句柄。
 - 失败返回的 `AK_STATUS` 可能是参数错误、`DEVICE_NOT_READY`（会话未 Running）、
-  `ALREADY_EXISTS`（同 target 已注册）、`DELETE_PENDING`（该 target 还有未消费的
+  `ALREADY_EXISTS`（资源冲突）、`DELETE_PENDING`（该 target 还有未消费的
   `TargetRemoved`，原样返回给调用方）或资源/协议错误。
 
 字段解释：
 
 | 字段 | 含义 | 备注 |
 | --- | --- | --- |
-| `TargetId` | 驱动目标盘号 | 同一 session 内必须唯一；`255` 取最低空闲 |
+| `ClientToken` | 应用侧关联 token | 不进入线协议；AppKernel 在应答/诊断里原样带回 |
 | `SectorSize` | 对系统暴露的逻辑扇区大小，单位字节 | 例如 `512`、`4096` |
 | `DiskSizeBytes` | 虚拟盘总容量，单位字节 | 必须按 `SectorSize` 对齐 |
 | `QueueDepth` | 该盘独占的队列深度 | 不与其他盘共享 |
@@ -670,7 +672,7 @@ typedef struct AK_DISK_PARAMS {
 - `AppKernel` 的该盘 runtime 已经跑起来。
 - 驱动侧 `CREATE_DISK` 已完成。
 - 槽路径的读路径已具备 probe read 能力；页交付盘的 I/O 由微端口直接服务。
-- 会话级事件通道已经在常驻投递（记录自带 `TargetId`），该盘事件会从这条链路到达。
+- 会话级事件通道已经在常驻投递（记录自带 `DiskHandle`），该盘事件会从这条链路到达。
 - 如果 `ReadOnly != 0`，只读语义会由 `SCSI` 统一对系统宣告并拦截系统写请求。
 
 它不表示：
@@ -821,7 +823,6 @@ AK_STATUS AK_CALL AkQueryDiskStats(
 ```c
 typedef struct AK_DISK_STATE {
     AK_LIFECYCLE_STATE Lifecycle;
-    UINT32 TargetId;
     UINT64 DiskRuntimeId;
     BOOLEAN ReadWorkersRunning;
     BOOLEAN WriteWorkersRunning;
@@ -834,7 +835,6 @@ typedef struct AK_DISK_STATE {
 | 字段 | 含义 | 备注 |
 | --- | --- | --- |
 | `Lifecycle` | 当前盘 runtime 生命周期 | 取值见 `AK_LIFECYCLE_STATE` |
-| `TargetId` | 该盘 target 编号 | 与建盘时传入的 `AK_DISK_PARAMS.TargetId` 对应 |
 | `DiskRuntimeId` | `AppKernel` 为该盘分配的 session 内运行时唯一编号 | 不是 target 的别名 |
 | `ReadWorkersRunning` | read worker 线程组是否已经启动并保持运行 | `FALSE` 时该盘读路径不可再视为稳态可用 |
 | `WriteWorkersRunning` | write worker 线程组是否已经启动并保持运行 | `FALSE` 时该盘写路径不可再视为稳态可用 |
@@ -936,7 +936,8 @@ typedef enum AK_DISK_WAIT_STAGE {
 ```c
 typedef struct AK_DISK_WAIT_STATE {
     AK_DISK_WAIT_STAGE Stage;
-    UINT32 TargetId;
+    UINT32 DiskHandle;
+    UINT32 ClientToken;
     UINT32 Generation;
     UINT64 StageStartTick;
     UINT64 StageElapsedMs;
@@ -949,7 +950,8 @@ typedef struct AK_DISK_WAIT_STATE {
 | 字段 | 含义 | 备注 |
 | --- | --- | --- |
 | `Stage` | 查询瞬间的阶段 | `Idle` 表示没有进行中的盘级等待 |
-| `TargetId` | 该阶段记录的 target 编号 | 与该盘 `AK_DISK_PARAMS.TargetId` 一致 |
+| `DiskHandle` | 该阶段记录的盘句柄 | `AkCreateDisk` 的返回值 |
+| `ClientToken` | 该盘建盘时传入的关联 token | 与 `AK_DISK_PARAMS.ClientToken` 一致 |
 | `Generation` | 阶段切换序号 | 每次进入/离开等待都会递增；用于判断两次快照之间是否发生过切换 |
 | `StageStartTick` | 当前阶段开始时的 `GetTickCount64()` | 单位毫秒；`Idle` 时保留上一次的值 |
 | `StageElapsedMs` | 查询时计算的阶段已持续时间 | 单位毫秒；`Idle` 时为 `0` |
@@ -1055,7 +1057,6 @@ typedef enum AK_DISK_EVENT_TYPE {
 
 typedef struct AK_DISK_EVENT {
     AK_DISK_EVENT_TYPE Type;
-    UINT32 TargetId;
     UINT64 DiskRuntimeId;
     /* StopPending 时是本次接管的 attempt 号；TargetRemoved 为 0。 */
     UINT32 Flags;
@@ -1096,7 +1097,6 @@ typedef struct AK_DISK_EVENT {
 
 ```c
 typedef struct AK_READ_OP {
-    UINT32 TargetId;
     UINT64 DiskRuntimeId;
     UINT64 EventId;
     UINT64 Lba;
@@ -1111,7 +1111,7 @@ typedef struct AK_READ_OP {
 
 | 字段 | 含义 | 备注 |
 | --- | --- | --- |
-| `TargetId` | 当前读请求所属 target | 用于宿主区分盘 |
+
 | `DiskRuntimeId` | 当前读请求所属 `AppKernel` 盘 runtime 编号 | 可用于日志和宿主内部关联 |
 | `EventId` | 当前系统读事件编号 | 宿主通常只用于日志、排查和关联，不需要自行完成它 |
 | `Lba` | 本次读请求起始逻辑块地址 | 单位是逻辑块，不是字节 |
@@ -1161,7 +1161,6 @@ AK_STATUS(AK_CALL* read_source)(
 
 ```c
 typedef struct AK_WRITE_OP {
-    UINT32 TargetId;
     UINT64 DiskRuntimeId;
     UINT64 EventId;
     UINT32 Seq;
@@ -1178,7 +1177,7 @@ typedef struct AK_WRITE_OP {
 
 | 字段 | 含义 | 备注 |
 | --- | --- | --- |
-| `TargetId` | 当前写 fragment 所属 target | 用于宿主区分盘 |
+
 | `DiskRuntimeId` | 当前写 fragment 所属 `AppKernel` 盘 runtime 编号 | 可用于日志和宿主内部关联 |
 | `EventId` | 一笔系统 write 的事件编号 | 同一笔系统写的所有 fragment 共用同一个 `EventId` |
 | `Seq` | 当前 fragment 在该笔系统写中的序号 | 范围是 `[0, TotalSeq)` |
@@ -1234,7 +1233,7 @@ typedef struct AK_WRITE_OP {
 固定要求：
 
 - 它是单盘级驱动→应用主动面，不走 response，也不走 session notice。
-- 事件通道是会话级的：每会话最多一个挂起 `POST_EVENT_SLOT`，`YUMEDISK_DISK_EVENT` 自带 `TargetId`，这条回调按记录里的 `TargetId` 路由到对应盘。驱动侧没有每盘事件线程；`AppKernel` 也按会话维护一个 event worker。
+- 事件通道是会话级的：每会话最多一个挂起 `POST_EVENT_SLOT`，`YUMEDISK_DISK_EVENT` 自带 `DiskHandle`，这条回调按记录里的 `DiskHandle` 路由到对应盘。驱动侧没有每盘事件线程；`AppKernel` 也按会话维护一个 event worker。
 - 回调**同步执行**：`AppKernel` 不排队、不延后、不替宿主保存事件。宿主要尽快返回。
 - 当前有效事件是 `AkDiskEventTargetRemoved` 与 `AkDiskEventStopPending`；`AkDiskEventReserved0` 保留。
 - 返回值：
@@ -1326,7 +1325,8 @@ typedef enum AK_RESPONSE_TYPE {
 
 typedef struct AK_RESPONSE {
     AK_RESPONSE_TYPE Type;
-    UINT32 TargetId;
+    UINT32 DiskHandle;
+    UINT32 ClientToken;
     UINT64 DiskRuntimeId;
     UINT64 EventId;
     UINT32 TotalSeq;
@@ -1382,7 +1382,6 @@ typedef enum AK_DISK_EVENT_TYPE {
 
 typedef struct AK_DISK_EVENT {
     AK_DISK_EVENT_TYPE Type;
-    UINT32 TargetId;
     UINT64 DiskRuntimeId;
     /* StopPending 时是本次接管的 attempt 号；TargetRemoved 为 0。 */
     UINT32 Flags;
@@ -1393,7 +1392,7 @@ typedef struct AK_DISK_EVENT {
 固定要求：
 
 - 它是单盘级驱动→应用主动面，不走 response，也不走 session notice。
-- 当前事件通道是会话级的（每会话最多一个挂起提交，记录带 `TargetId`），并且 `AK_DISK_OPS.on_event` 只从这一条链路接收盘级事件。
+- 当前事件通道是会话级的（每会话最多一个挂起提交，记录带 `DiskHandle`），并且 `AK_DISK_OPS.on_event` 只从这一条链路接收盘级事件。
 - `AkDiskEventTargetRemoved` 表示系统移除了该 target 的设备；回调是句柄的最后一次使用，返回后 AppKernel 直接拆除。
 - `AkDiskEventStopPending` 携带本次接管 attempt（`Flags`）。宿主在回调内用 `AkDiskTakeStaging` 取走 staging，并按返回值让 AppKernel 回成功或失败 ack；旧 attempt 的 ack 由驱动判定。
 - `AkDiskEventReserved0` 只保留编号，不承载语义。
@@ -1579,7 +1578,7 @@ void RunHost(void)
     disk_ops.stage_write = HostStageWrite;
     disk_ops.on_event = HostOnDiskEvent;
 
-    disk_params.TargetId = 0;
+    disk_params.ClientToken = 1;
     disk_params.SectorSize = 512;
     disk_params.DiskSizeBytes = 64ull * 1024ull * 1024ull;
     disk_params.QueueDepth = 96;
@@ -1620,15 +1619,15 @@ for (;;) {
 
     switch (response_record.Type) {
     case AkResponseDiskOnline:
-        HostMarkDiskOnline(response_record.TargetId);
+        HostMarkDiskOnline(response_record.ClientToken);
         break;
 
     case AkResponseWriteFinalCommitted:
-        HostCommitStagedWrite(response_record.TargetId, response_record.EventId);
+        HostCommitStagedWrite(response_record.ClientToken, response_record.EventId);
         break;
 
     case AkResponseWriteFinalRejected:
-        HostDiscardStagedWrite(response_record.TargetId, response_record.EventId);
+        HostDiscardStagedWrite(response_record.ClientToken, response_record.EventId);
         break;
 
     default:

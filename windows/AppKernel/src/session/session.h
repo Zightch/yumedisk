@@ -87,7 +87,7 @@ void AkSessionRemoveDisk(
     AK_SESSION* session,
     AK_DISK* disk);
 
-AK_DISK* AkSessionFindDiskByTarget(
+AK_DISK* AkSessionFindDiskByHandle(
     AK_SESSION* session,
     UINT32 target_id);
 

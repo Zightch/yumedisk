@@ -164,7 +164,7 @@ impl BackendDiagnosticHandle {
             }
 
             let snapshot = types::ManagedDiskWaitSnapshot {
-                target_id: state.target_id,
+                target_id: state.client_token,
                 stage: state.stage,
                 generation: state.generation,
                 elapsed_ms: state.stage_elapsed_ms,

@@ -47,7 +47,7 @@ ControlDiskCompleteShort(
         response->Header.Status = STATUS_SUCCESS;
         response->Header.SessionId = ControlSessionGetId(Session);
         response->Header.TxId = Input->Header.TxId;
-        response->Header.TargetId = Input->Header.TargetId;
+        response->Header.DiskHandle = Input->Header.DiskHandle;
         response->Header.Flags = Input->Header.Flags;
         response->Header.PayloadLength = 0;
 
@@ -74,7 +74,7 @@ ControlDiskIdCached(
 
     for (index = 0; index < CONTROL_EVENT_CACHE_SIZE; index++) {
         if (Session->EventCache[index].Used &&
-            (Session->EventCache[index].Record.TargetId == DiskId)) {
+            (Session->EventCache[index].Record.DiskHandle == DiskId)) {
             return TRUE;
         }
     }
@@ -256,7 +256,7 @@ ControlDiskEmitTargetRemoved(
     record.EventKind = (UINT32)YumeDiskDiskEventTargetRemoved;
     record.Flags = 0;
     record.Status = STATUS_SUCCESS;
-    record.TargetId = Disk->Id;
+    record.DiskHandle = Disk->Id;
 
     ControlSessionDeliverEvent(Disk->Session, &record);
 }
@@ -300,8 +300,8 @@ ControlDiskConfigureUnit(
        application's and travels unchanged. */
     unit->ReadSplitBytes = Create->ReadSplitBytes;
     /* The miniport stamps this into read slot events and write slot
-       headers; the application validates it against its own TargetId. */
-    unit->AppTargetId = Create->TargetId;
+       headers; the application validates it against its own handle. */
+    unit->DiskHandle = Disk->Id;
     unit->SectorCount = Create->SectorCount;
     unit->DiskSizeBytes = Create->DiskSizeBytes;
     /* The slot path forwards zero even when the application passed a
@@ -372,7 +372,7 @@ ControlDiskBuildForward(
     message->Header.Reserved1 = 0;
     message->Header.SessionId = ControlSessionGetId(Session);
     /* The miniport only ever sees the adapter-local target. */
-    message->Header.TargetId = 0;
+    message->Header.DiskHandle = 0;
 
     if (Input->Header.PayloadLength != 0) {
         RtlCopyMemory(message->Payload,
@@ -418,7 +418,7 @@ ControlDiskForwardSync(
         PCONTROL_DISK candidate = &Session->Disks[index];
 
         if ((candidate->Phase != ControlDiskFree) &&
-            (candidate->Id == Input->Header.TargetId)) {
+            (candidate->Id == Input->Header.DiskHandle)) {
             found = TRUE;
             if (candidate->EndpointAttached &&
                 (candidate->MiniportDeviceObject != NULL) &&
@@ -464,7 +464,7 @@ ControlDiskForwardSync(
                 ((size_t)control->Length <= outputLength) &&
                 (message->Header.Size >= (ULONG)YUMEDISK_MESSAGE_BASE_SIZE)) {
                 message->Header.SessionId = ControlSessionGetId(Session);
-                message->Header.TargetId = Input->Header.TargetId;
+                message->Header.DiskHandle = Input->Header.DiskHandle;
                 RtlCopyMemory(output, message, control->Length);
                 responseValid = TRUE;
                 responseLength = control->Length;
@@ -570,8 +570,7 @@ ControlDiskCreate(
 
     create = (PYUMEDISK_CREATE_DISK)Input->Payload;
 
-    if ((Input->Header.TargetId != create->TargetId) ||
-        (Input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID)) {
+    if (Input->Header.DiskHandle == 0) {
         ControlDiskCompleteShort(Session,
                                  Request,
                                  Input,
@@ -621,7 +620,7 @@ ControlDiskCreate(
         return;
     }
 
-    if (ControlSessionFindDisk(Session, create->TargetId) != NULL) {
+    if (ControlSessionFindDisk(Session, Input->Header.DiskHandle) != NULL) {
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session,
                                  Request,
@@ -641,7 +640,10 @@ ControlDiskCreate(
         }
     }
 
-    status = ControlDiskAllocate(Session, create->TargetId, 0, &disk);
+    status = ControlDiskAllocate(Session,
+                                 Input->Header.DiskHandle,
+                                 0,
+                                 &disk);
     if (!NT_SUCCESS(status)) {
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
@@ -855,8 +857,8 @@ ControlDiskRemove(
     }
 
     remove = (PYUMEDISK_REMOVE_DISK)Input->Payload;
-    if ((Input->Header.TargetId != remove->TargetId) ||
-        (Input->Header.TargetId > YUMEDISK_MAX_USABLE_TARGET_ID)) {
+    if ((Input->Header.DiskHandle == 0) ||
+        (Input->Header.DiskHandle != remove->DiskHandle)) {
         ControlDiskCompleteShort(Session,
                                  Request,
                                  Input,
@@ -870,7 +872,7 @@ ControlDiskRemove(
         return;
     }
 
-    disk = ControlSessionFindDisk(Session, remove->TargetId);
+    disk = ControlSessionFindDisk(Session, remove->DiskHandle);
     if (disk == NULL) {
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, STATUS_NOT_FOUND);

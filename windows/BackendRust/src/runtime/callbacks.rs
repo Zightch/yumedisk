@@ -260,6 +260,11 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
         inner: Arc::clone(&inner),
     });
 
+    let event_target_id = {
+        let guard = runtime.read().expect("disk runtime poisoned");
+        guard.metadata.target_id
+    };
+
     /* StopPending: take staging ownership here, in the event thread, because
        AppKernel sends AdoptStagingAck only after this callback returns. The
        blocking writeback runs on its own thread so the ack is not pushed past
@@ -277,10 +282,10 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
                     &inner,
                     format!(
                         "[backend] test hook: rejecting StopPending target={} attempt={}",
-                        event_record.target_id, event_record.flags
+                        event_target_id, event_record.flags
                     ),
                 );
-                context.enqueue_disk_event(event_record);
+                context.enqueue_disk_event(event_record, event_target_id);
                 return result;
             }
             if std::env::var_os("YUMEDISK_TEST_SKIP_TAKE").is_some() {
@@ -289,15 +294,15 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
                     &inner,
                     format!(
                         "[backend] test hook: skipping TakeStaging target={} attempt={}",
-                        event_record.target_id, event_record.flags
+                        event_target_id, event_record.flags
                     ),
                 );
-                context.enqueue_disk_event(event_record);
+                context.enqueue_disk_event(event_record, event_target_id);
                 return result;
             }
 
             let taken = context.take_managed_disk_staging(
-                event_record.target_id,
+                event_target_id,
                 STOP_ADOPT_TIMEOUT,
             );
             if let Some(pending) = taken {
@@ -333,13 +338,13 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
         _ => {}
     }
 
-    context.enqueue_disk_event(event_record);
+    context.enqueue_disk_event(event_record, event_target_id);
     append_log_inner(
         &inner,
         format!(
             "[backend] disk event type={}, target={}, status={}",
             disk_event_type_to_text(event_record.event_type),
-            event_record.target_id,
+            event_target_id,
             format_status_hex(event_record.status)
         ),
     );

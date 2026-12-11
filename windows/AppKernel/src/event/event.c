@@ -18,7 +18,6 @@ static void AkEventBuildHostRecord(
 {
     (void)memset(out_event, 0, sizeof(*out_event));
     out_event->Type = type;
-    out_event->TargetId = disk->Params.TargetId;
     out_event->DiskRuntimeId = disk->DiskRuntimeId;
     out_event->Flags = flags;
     out_event->Status = status;
@@ -81,7 +80,7 @@ static void AkEventHandleStopPending(
         status = AkProtocolAdoptStagingAck(
             file,
             session_id,
-            disk->Params.TargetId,
+            disk->Handle,
             (LONG)ack_status,
             adopted_count,
             remaining_count,
@@ -107,7 +106,7 @@ void AkEventDispatch(
         return;
     }
 
-    disk = AkSessionFindDiskByTarget(session, event_record->TargetId);
+    disk = AkSessionFindDiskByHandle(session, event_record->DiskHandle);
     if (disk == NULL) {
         return;
     }

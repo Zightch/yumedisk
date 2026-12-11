@@ -104,7 +104,7 @@ pub(crate) fn build_ak_disk_params(
     }
 
     appkernel::AkDiskParams {
-        target_id: disk_config.target_id,
+        client_token: disk_config.target_id,
         sector_size: disk_config.sector_size,
         disk_size_bytes: disk_config.disk_size_bytes,
         queue_depth: disk_config.queue_depth,
