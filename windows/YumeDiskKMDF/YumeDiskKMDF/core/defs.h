@@ -158,6 +158,11 @@ struct _CONTROL_DISK {
     ULONG EjectAttempt;
     BOOLEAN Broken;
 
+    /* CreateDisk.FriendlyName; applied to the system disk PDO when its
+       device interface arrives, then cleared by release. */
+    WCHAR FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
+    BOOLEAN NamePending;
+
     /* Child device (PDO reported through the child list). */
     WDFDEVICE ChildDevice;
     PDEVICE_OBJECT ChildPdo;
@@ -166,8 +171,8 @@ struct _CONTROL_DISK {
     BOOLEAN ChildGone;
     KEVENT ChildGoneEvent;
 
-    /* Child start observation: settled by the observer work item or the
-       child cleanup callback, never by a timeout. */
+    /* Child start: settled by the child's own start report or by the child
+       cleanup callback, never by a timeout. */
     BOOLEAN StartSettled;
     NTSTATUS StartStatus;
     KEVENT StartEvent;
@@ -274,6 +279,8 @@ typedef struct _CONTROL_DEVICE {
     BOOLEAN Shutdown;
     /* 应用会话的单占用预约；内核上报通道不参与。 */
     BOOLEAN SessionReserved;
+    /* IoRegisterPlugPlayNotification(GUID_DEVINTERFACE_DISK) 句柄。 */
+    PVOID DiskNotification;
 } CONTROL_DEVICE, *PCONTROL_DEVICE;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONTROL_DEVICE, ControlGetDeviceContext)

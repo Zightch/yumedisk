@@ -75,7 +75,8 @@ DriverEntry(
     init.AutoRequestSense = TRUE;
     init.AdapterInterfaceType = Internal;
     /* 虚拟 miniport；回答 StorQueryCapabilities 时填 STOR_DEVICE_CAPABILITIES_EX，
-       必须声明 FULL_PNP_DEVICE_CAPABILITIES。 */
+       必须声明 FULL_PNP_DEVICE_CAPABILITIES。磁盘对象的显示名由 KMDF 应用
+       CreateDisk 里的友好名称；vendor/product 只是系统没拿到名字时的回退。 */
     init.FeatureSupport = STOR_FEATURE_VIRTUAL_MINIPORT |
                           STOR_FEATURE_FULL_PNP_DEVICE_CAPABILITIES;
 

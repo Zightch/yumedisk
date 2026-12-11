@@ -1,9 +1,11 @@
 /*++
     device/device.c - control device creation, file lifecycle and cleanup.
 
-    The device is exclusive: one control session at a time. The bus child
-    list lives on this device; the session (one per file object) owns the
-    disk table and the event channel.
+    One application session at a time, enforced by an explicit reservation in
+    EvtFileCreate (the device itself is not DO_EXCLUSIVE: the SCSI child's
+    start report opens it from kernel mode). The bus child list lives on this
+    device; the session (one per file object) owns the disk table and the
+    event channel.
 --*/
 
 #include "../bus/bus.h"
@@ -56,6 +58,7 @@ ControlDeviceCreate(
     context->BusStarted = FALSE;
     context->Shutdown = FALSE;
     context->SessionReserved = FALSE;
+    context->DiskNotification = NULL;
 
     KeInitializeSpinLock(&context->Lock);
     KeInitializeEvent(&context->ChildrenEvent, NotificationEvent, FALSE);

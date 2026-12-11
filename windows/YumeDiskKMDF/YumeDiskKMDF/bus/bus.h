@@ -26,6 +26,15 @@ ControlBusHandleAdapterState(
     _In_ PCONTROL_DEVICE Device,
     _In_ WDFREQUEST Request);
 
+/* 磁盘接口到达通知：把 CreateDisk.FriendlyName 写到磁盘 PDO 上。 */
+NTSTATUS
+ControlBusRegisterDiskNotifications(
+    _In_ PCONTROL_DEVICE Device);
+
+VOID
+ControlBusUnregisterDiskNotifications(
+    _In_ PCONTROL_DEVICE Device);
+
 NTSTATUS
 ControlBusReportChild(
     _In_ PCONTROL_DEVICE Device,

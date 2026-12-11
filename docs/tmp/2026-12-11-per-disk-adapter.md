@@ -8,7 +8,7 @@
 4. 建盘与拆盘失败都能回到"什么都没发生"；子设备的创建、启动、删除只发生在 KMDF 内部，失败不留子设备。
 5. 清理只有两条路径：安全弹出（系统 START STOP UNIT）与冷拔（其余全部）。不再有第三条。
 6. 盘数不设固定预置上限，只受协议与机器资源限制。
-7. 不使用 friendly name：SCSI 子适配器显示名由 INF DeviceDesc 决定为 "Yume Disk 控制器"，KMDF 为 "Yume Disk 总线"；`CreateDisk.FriendlyName` 忽略。
+7. 适配器/总线不设 friendly name：SCSI 子适配器显示名由 INF DeviceDesc 决定为 "Yume Disk 控制器"，KMDF 为 "Yume Disk 总线"。磁盘对象的友好名称由应用通过 `CreateDisk.FriendlyName` 给出，KMDF 在磁盘接口到达时写到磁盘 PDO 的 `DEVPKEY_Device_FriendlyName`；匹配用磁盘 PDO 的父实例（子适配器 `id + generation`）。没应用名字时才回退到 INQUIRY 的 vendor/product（+ "SCSI <type> Device"）。
 7. 每块盘在建盘时确定路径模式（页/槽），StartIo 只按这个只读模式分支，不在每个 I/O 上尝试页路径、失败再退槽。
 
 ## 当前现状

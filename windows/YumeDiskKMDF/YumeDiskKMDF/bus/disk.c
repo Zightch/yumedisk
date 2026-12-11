@@ -127,6 +127,8 @@ ControlDiskAllocate(
     disk->StopKind = ControlStopNone;
     disk->EjectAttempt = 0;
     disk->Broken = FALSE;
+    RtlZeroMemory(disk->FriendlyName, sizeof(disk->FriendlyName));
+    disk->NamePending = FALSE;
 
     disk->ChildDevice = NULL;
     disk->ChildPdo = NULL;
@@ -235,6 +237,8 @@ ControlDiskRelease(
     Disk->EndpointAttached = FALSE;
     Disk->WatchPending = FALSE;
     Disk->EventArmed = FALSE;
+    RtlZeroMemory(Disk->FriendlyName, sizeof(Disk->FriendlyName));
+    Disk->NamePending = FALSE;
     KeReleaseSpinLock(&session->Lock, oldIrql);
 }
 
@@ -588,6 +592,27 @@ ControlDiskCreate(
         return;
     }
 
+    {
+        ULONG nameIndex;
+        BOOLEAN terminated = FALSE;
+
+        for (nameIndex = 0;
+             nameIndex < YUMEDISK_FRIENDLY_NAME_MAX_CHARS;
+             nameIndex++) {
+            if (create->FriendlyName[nameIndex] == L'\0') {
+                terminated = TRUE;
+                break;
+            }
+        }
+        if (!terminated) {
+            ControlDiskCompleteShort(Session,
+                                     Request,
+                                     Input,
+                                     STATUS_INVALID_PARAMETER);
+            return;
+        }
+    }
+
     page = ((create->Flags & YUMEDISK_CREATE_DISK_FLAG_PAGE) != 0);
 
     status = ControlSessionBeginOp(Session);
@@ -622,6 +647,27 @@ ControlDiskCreate(
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
         return;
+    }
+
+    /*
+     * 名字在报告子设备之前放进盘行：磁盘接口只会在 ConfigureUnit 之后
+     * 出现，通知回调按 id + generation 找到这一行。空名字不挂。
+     */
+    RtlZeroMemory(disk->FriendlyName, sizeof(disk->FriendlyName));
+    disk->NamePending = FALSE;
+    if (create->FriendlyName[0] != L'\0') {
+        ULONG nameIndex;
+
+        for (nameIndex = 0;
+             nameIndex < (YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1u);
+             nameIndex++) {
+            if (create->FriendlyName[nameIndex] == L'\0') {
+                break;
+            }
+            disk->FriendlyName[nameIndex] = create->FriendlyName[nameIndex];
+        }
+        disk->FriendlyName[nameIndex] = L'\0';
+        disk->NamePending = (nameIndex != 0);
     }
 
     /* Reporting is only valid after the bus start work item has run. */

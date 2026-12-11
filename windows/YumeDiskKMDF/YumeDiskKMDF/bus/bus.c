@@ -17,6 +17,7 @@
     problems are outside this driver's boundary and are not observed here.
 --*/
 
+#include <initguid.h>
 #include "../core/defs.h"
 #include "../session/session.h"
 #include "../transport/miniport.h"
@@ -24,6 +25,9 @@
 #include "disk.h"
 
 #include <ntstrsafe.h>
+#include <ntddstor.h>
+#include <devpkey.h>
+#include <wdmguid.h>
 
 static
 PCONTROL_SESSION
@@ -77,6 +81,251 @@ ControlBusFindDiskLocked(
     }
 
     return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* 磁盘对象的友好名称                                                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * CreateDisk.FriendlyName 由应用给出，KMDF 在系统磁盘对象出现时写到它的
+ * DEVPKEY_Device_FriendlyName 上。alpha6.2 用磁盘实例 ID 里的 target 字段找
+ * 应用 TargetId；新版每盘一个 adapter、单元固定 0/0/0，实例 ID 不再区分盘。
+ * 这里改用磁盘 PDO 的父实例：它就是我们给子适配器分配的
+ * "YUMEDISK\SCSIADAPTER\<bus>&%08x-%016I64x"，末尾的 id + generation 直接
+ * 对应盘行。名称应用是异步尽力而为，不参与建盘事务，也不在启动窗口里等待。
+ */
+
+static
+BOOLEAN
+ControlBusHexDigit(
+    _In_ WCHAR Character,
+    _Out_ PUCHAR Value)
+{
+    if ((Character >= L'0') && (Character <= L'9')) {
+        *Value = (UCHAR)(Character - L'0');
+        return TRUE;
+    }
+    if ((Character >= L'A') && (Character <= L'F')) {
+        *Value = (UCHAR)(Character - L'A' + 10);
+        return TRUE;
+    }
+    if ((Character >= L'a') && (Character <= L'f')) {
+        *Value = (UCHAR)(Character - L'a' + 10);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static
+BOOLEAN
+ControlBusParseChildIdentity(
+    _In_reads_(Chars) const WCHAR *Text,
+    _In_ ULONG Chars,
+    _Out_ PULONG DiskId,
+    _Out_ PULONG64 Generation)
+{
+    static const WCHAR prefix[] = L"YUMEDISK\\SCSIADAPTER\\";
+    const ULONG prefixChars = RTL_NUMBER_OF(prefix) - 1u;
+    ULONG start = 0;
+    ULONG index;
+    ULONG id = 0;
+    ULONG64 generation = 0;
+    UCHAR digit;
+
+    /* 末段固定是 "%08x-%016I64x"：8 + 1 + 16 个字符。 */
+    if (Chars <= prefixChars + 25u) {
+        return FALSE;
+    }
+    for (index = 0; index < prefixChars; index++) {
+        if (RtlUpcaseUnicodeChar(Text[index]) != prefix[index]) {
+            return FALSE;
+        }
+    }
+    for (index = Chars; index > prefixChars; index--) {
+        if (Text[index - 1u] == L'&') {
+            start = index;
+            break;
+        }
+    }
+    if ((start == 0) || ((Chars - start) != 25u)) {
+        return FALSE;
+    }
+    for (index = 0; index < 8u; index++) {
+        if (!ControlBusHexDigit(Text[start + index], &digit)) {
+            return FALSE;
+        }
+        id = (id << 4) | digit;
+    }
+    if (Text[start + 8u] != L'-') {
+        return FALSE;
+    }
+    for (index = 0; index < 16u; index++) {
+        if (!ControlBusHexDigit(Text[start + 9u + index], &digit)) {
+            return FALSE;
+        }
+        generation = (generation << 4) | digit;
+    }
+
+    *DiskId = id;
+    *Generation = generation;
+    return TRUE;
+}
+
+static
+VOID
+ControlBusApplyFriendlyName(
+    _In_ PCONTROL_DEVICE Device,
+    _In_ PUNICODE_STRING Link)
+{
+    PFILE_OBJECT fileObject = NULL;
+    PDEVICE_OBJECT interfaceDevice = NULL;
+    PDEVICE_OBJECT pdo = NULL;
+    PCONTROL_SESSION session;
+    PCONTROL_DISK disk = NULL;
+    WCHAR parent[256];
+    WCHAR name[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
+    ULONG required = 0;
+    ULONG chars;
+    ULONG length;
+    ULONG id = 0;
+    ULONG64 generation = 0;
+    DEVPROPTYPE type = 0;
+    BOOLEAN found = FALSE;
+    KIRQL oldIrql;
+    NTSTATUS status;
+
+    if ((Link == NULL) || (Link->Buffer == NULL)) {
+        return;
+    }
+
+    status = IoGetDeviceObjectPointer(Link,
+                                      FILE_READ_ATTRIBUTES,
+                                      &fileObject,
+                                      &interfaceDevice);
+    if (!NT_SUCCESS(status) || (fileObject == NULL)) {
+        return;
+    }
+    pdo = IoGetDeviceAttachmentBaseRef(interfaceDevice);
+    ObDereferenceObject(fileObject);
+    if (pdo == NULL) {
+        return;
+    }
+
+    RtlZeroMemory(parent, sizeof(parent));
+    status = IoGetDevicePropertyData(pdo,
+                                     &DEVPKEY_Device_Parent,
+                                     LOCALE_NEUTRAL,
+                                     0,
+                                     sizeof(parent) - sizeof(WCHAR),
+                                     parent,
+                                     &required,
+                                     &type);
+    if (!NT_SUCCESS(status) ||
+        (type != DEVPROP_TYPE_STRING) ||
+        (required < sizeof(WCHAR))) {
+        ObDereferenceObject(pdo);
+        return;
+    }
+    parent[RTL_NUMBER_OF(parent) - 1u] = L'\0';
+    chars = required / sizeof(WCHAR);
+    if (chars > RTL_NUMBER_OF(parent)) {
+        chars = RTL_NUMBER_OF(parent);
+    }
+    length = 0;
+    while ((length < chars) && (parent[length] != L'\0')) {
+        length++;
+    }
+    if (!ControlBusParseChildIdentity(parent, length, &id, &generation)) {
+        ObDereferenceObject(pdo);
+        return;
+    }
+
+    session = ControlBusReferenceSession(Device);
+    if (session != NULL) {
+        KeAcquireSpinLock(&session->Lock, &oldIrql);
+        disk = ControlBusFindDiskLocked(session, id, generation);
+        if ((disk != NULL) && disk->NamePending) {
+            RtlCopyMemory(name, disk->FriendlyName, sizeof(name));
+            name[RTL_NUMBER_OF(name) - 1u] = L'\0';
+            found = TRUE;
+        }
+        KeReleaseSpinLock(&session->Lock, oldIrql);
+        ControlBusDereferenceSession(session);
+    }
+
+    if (found) {
+        length = 0;
+        while ((length < RTL_NUMBER_OF(name)) && (name[length] != L'\0')) {
+            length++;
+        }
+        if (length != 0) {
+            /* FDO 会让 PnP 判非法 PDO（0xCA）；必须写 PDO。 */
+            (VOID)IoSetDevicePropertyData(
+                pdo,
+                &DEVPKEY_Device_FriendlyName,
+                LOCALE_NEUTRAL,
+                0,
+                DEVPROP_TYPE_STRING,
+                (length + 1u) * (ULONG)sizeof(WCHAR),
+                name);
+        }
+    }
+
+    ObDereferenceObject(pdo);
+}
+
+static
+NTSTATUS
+ControlBusDiskInterfaceNotification(
+    _In_ PVOID NotificationStructure,
+    _In_opt_ PVOID Context)
+{
+    PDEVICE_INTERFACE_CHANGE_NOTIFICATION notification;
+
+    notification = (PDEVICE_INTERFACE_CHANGE_NOTIFICATION)NotificationStructure;
+    if ((Context == NULL) || (notification == NULL) ||
+        (notification->SymbolicLinkName == NULL) ||
+        (notification->Size < sizeof(DEVICE_INTERFACE_CHANGE_NOTIFICATION)) ||
+        !RtlEqualMemory(&notification->Event,
+                        &GUID_DEVICE_INTERFACE_ARRIVAL,
+                        sizeof(GUID)) ||
+        !RtlEqualMemory(&notification->InterfaceClassGuid,
+                        &GUID_DEVINTERFACE_DISK,
+                        sizeof(GUID))) {
+        return STATUS_SUCCESS;
+    }
+
+    ControlBusApplyFriendlyName((PCONTROL_DEVICE)Context,
+                                notification->SymbolicLinkName);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+ControlBusRegisterDiskNotifications(
+    _In_ PCONTROL_DEVICE Device)
+{
+    PDRIVER_OBJECT driverObject;
+
+    driverObject = WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Device->Device));
+    return IoRegisterPlugPlayNotification(
+        EventCategoryDeviceInterfaceChange,
+        PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
+        (PVOID)&GUID_DEVINTERFACE_DISK,
+        driverObject,
+        ControlBusDiskInterfaceNotification,
+        Device,
+        &Device->DiskNotification);
+}
+
+VOID
+ControlBusUnregisterDiskNotifications(
+    _In_ PCONTROL_DEVICE Device)
+{
+    if (Device->DiskNotification != NULL) {
+        (VOID)IoUnregisterPlugPlayNotificationEx(Device->DiskNotification);
+        Device->DiskNotification = NULL;
+    }
 }
 
 static
@@ -316,13 +565,16 @@ ControlBusInitialize(
         return status;
     }
 
-    return STATUS_SUCCESS;
+    /* 磁盘对象出现时应用 CreateDisk.FriendlyName；最后注册，失败即整体失败。 */
+    return ControlBusRegisterDiskNotifications(Device);
 }
 
 VOID
 ControlBusTeardown(
     _In_ PCONTROL_DEVICE Device)
 {
+    /* PASSIVE（EvtDeviceReleaseHardware）：先撤磁盘接口通知，再收 work item。 */
+    ControlBusUnregisterDiskNotifications(Device);
     if (Device->StartWorkItem != NULL) {
         WdfWorkItemFlush(Device->StartWorkItem);
     }
