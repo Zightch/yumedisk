@@ -85,7 +85,8 @@ bool UninstallDiskPolicyPackage(const fs::path& packageRoot) {
         L"SCSI\\Disk_ZightchYumeDisk________",
         L"DiskDrive",
         nullptr,
-        L"YumeDiskDisk"};
+        L"YumeDiskDisk",
+        false};
     std::error_code ec;
     fs::path infPath;
     const fs::path candidate =
@@ -128,6 +129,9 @@ bool RunInstall(const fs::path& packageRoot) {
         if (infPaths[index].empty()) {
             continue;
         }
+        if (!kDeviceSpecs[index].createDevice) {
+            continue;
+        }
 
         if (!EnsureUniqueDevice(kDeviceSpecs[index], infPaths[index])) {
             ok = false;
@@ -141,7 +145,8 @@ bool RunInstall(const fs::path& packageRoot) {
         L"SCSI\\Disk_ZightchYumeDisk________",
         L"DiskDrive",
         nullptr,
-        L"YumeDiskDisk"};
+        L"YumeDiskDisk",
+        false};
     const fs::path diskInfPath =
         packageRoot / diskSpec.packageDirName / L"YumeDiskDisk.inf";
     if (fs::is_regular_file(diskInfPath)) {
@@ -166,6 +171,13 @@ bool RunUninstall(const fs::path& packageRoot) {
     }
 
     for (const DeviceSpec& spec : kDeviceSpecs) {
+        if (!RemoveAllDevices(spec)) {
+            ok = false;
+        }
+    }
+
+    /* 迁移：旧版本用根枚举的 SCSI 设备，升级时一并清掉。 */
+    for (const DeviceSpec& spec : kLegacyDeviceSpecs) {
         if (!RemoveAllDevices(spec)) {
             ok = false;
         }
@@ -220,6 +232,13 @@ bool RunPurge(const fs::path& packageRoot) {
     }
 
     for (const DeviceSpec& spec : kDeviceSpecs) {
+        if (!RemoveAllDevices(spec)) {
+            ok = false;
+        }
+    }
+
+    /* 迁移：旧版本用根枚举的 SCSI 设备，升级时一并清掉。 */
+    for (const DeviceSpec& spec : kLegacyDeviceSpecs) {
         if (!RemoveAllDevices(spec)) {
             ok = false;
         }

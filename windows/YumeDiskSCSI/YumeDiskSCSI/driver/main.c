@@ -1,10 +1,8 @@
 /*++
     driver/main.c - StorPort miniport 入口。
 
-    HwStorFindAdapter 设置传输与 SRB 形态（契约 §10.6）：
-      MaximumTransferLength = 1 MiB、NumberOfPhysicalBreaks = 0x200、
-      SrbType = STORAGE_REQUEST_BLOCK、MapBuffers = ALL、TaggedQueuing、
-      MultipleRequestPerLu、AutoRequestSense、CachesData = FALSE、VirtualDevice = TRUE。
+    每实例一块盘：NumberOfBuses = 1、MaximumNumberOfTargets = 1、
+    MaximumNumberOfLogicalUnits = 1，即 bus0/target0/lun0。
 --*/
 
 #include "../core/defs.h"
@@ -64,11 +62,8 @@ DriverEntry(
     HW_INITIALIZATION_DATA init;
 
     RtlZeroMemory(&init, sizeof(init));
-    YD_TRACE_INIT();
     init.HwInitializationDataSize = sizeof(HW_INITIALIZATION_DATA);
-    /* StorPort 在调用 HwFindAdapter 之前就要把 miniport 的设备扩展准备好
-       （FindAdapter 收到的就是这个缓冲区），所以尺寸必须在这里给出；
-       只在 PORT_CONFIGURATION_INFORMATION 里改，等于让 StorPort 事后重分配。 */
+    /* StorPort 在 HwFindAdapter 之前就要准备好设备扩展。 */
     init.DeviceExtensionSize = sizeof(YD_ADAPTER);
     init.HwFindAdapter = (PVOID)YdHwFindAdapter;
     init.HwInitialize = YdHwInitialize;
@@ -79,10 +74,8 @@ DriverEntry(
     init.HwUnitControl = YdHwUnitControl;
     init.AutoRequestSense = TRUE;
     init.AdapterInterfaceType = Internal;
-    /* 虚拟 miniport。FULL_PNP_DEVICE_CAPABILITIES 是必须的：HwStorStartIo 里回答
-       StorQueryCapabilities 时填的是 STOR_DEVICE_CAPABILITIES_EX，文档要求用了
-       这个结构就必须在 FeatureSupport 里声明，否则 StorPort 按旧结构解释，只取
-       Removable，其余字段不采用。 */
+    /* 虚拟 miniport；回答 StorQueryCapabilities 时填 STOR_DEVICE_CAPABILITIES_EX，
+       必须声明 FULL_PNP_DEVICE_CAPABILITIES。 */
     init.FeatureSupport = STOR_FEATURE_VIRTUAL_MINIPORT |
                           STOR_FEATURE_FULL_PNP_DEVICE_CAPABILITIES;
 
@@ -106,11 +99,7 @@ YdHwFindAdapter(
     UNREFERENCED_PARAMETER(ArgumentString);
     UNREFERENCED_PARAMETER(Again);
 
-    YD_TRACE_ON("FIND:enter");
-
-    /* 我们回答 ScsiUnitQueryBusType，文档要求同时声明
-       StorportFeatureBusTypeUnitControl，否则 StorPort 不会把 unit control
-       请求转给 HwStorUnitControl。 */
+    /* 回答 ScsiUnitQueryBusType 需要声明 StorportFeatureBusTypeUnitControl。 */
     {
         BOOLEAN featureList[StorportFeatureMax];
 
@@ -122,24 +111,17 @@ YdHwFindAdapter(
 
     ConfigInfo->WmiDataProvider = FALSE;
     ConfigInfo->VirtualDevice = TRUE;
-    ConfigInfo->MaximumNumberOfTargets = (UCHAR)YD_MAX_TARGETS;
-    /* 只用 LUN 0（REPORT LUNS 也只回 LUN 0）。默认值是 SCSI_MAXIMUM_LOGICAL_UNITS
-       即每 target 8 个 LUN；这里按实际能力声明成 1。 */
+    ConfigInfo->NumberOfBuses = 1;
+    ConfigInfo->MaximumNumberOfTargets = (UCHAR)1;
     ConfigInfo->MaximumNumberOfLogicalUnits = 1;
-    /* SynchronizationModel 默认半双工；入口按并发进入设计，所以显式要全双工。 */
     ConfigInfo->SynchronizationModel = StorSynchronizeFullDuplex;
     ConfigInfo->CachesData = FALSE;
     ConfigInfo->SrbType = SRB_TYPE_STORAGE_REQUEST_BLOCK;
     ConfigInfo->AlignmentMask = FILE_QUAD_ALIGNMENT;
-    ConfigInfo->NumberOfBuses = 1;
     ConfigInfo->MapBuffers = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
     ConfigInfo->MaximumTransferLength = YD_MAX_TRANSFER;
     ConfigInfo->NumberOfPhysicalBreaks = YD_PHYSICAL_BREAKS;
-    /* TaggedQueuing / MultipleRequestPerLu / BufferAccessScsiPortControlled /
-       AddressType / ScatterGather / Master / NumberOfAccessRanges / InitiatorBusId
-       都不在这里设：前三者文档写明 miniport 不得改，其余 StorPort 自己维护。 */
 
-    YD_TRACE_ARG2("FIND:found", ConfigInfo->MaximumTransferLength, ConfigInfo->MaximumNumberOfTargets);
     return SP_RETURN_FOUND;
 }
 
@@ -150,10 +132,7 @@ YdHwInitialize(
 {
     NTSTATUS status;
 
-    YD_TRACE_ARG("INIT:enter", KeGetCurrentIrql());
     status = YdAdapterStart((YD_ADAPTER *)DeviceExtension, DeviceExtension);
-    YD_TRACE_ARG("INIT:exit", status);
-
     return NT_SUCCESS(status);
 }
 
@@ -163,19 +142,8 @@ YdHwStartIo(
     _In_ PVOID DeviceExtension,
     _In_ PSCSI_REQUEST_BLOCK Srb)
 {
-    YD_ADAPTER *adapter = (YD_ADAPTER *)DeviceExtension;
-    ULONG function = SrbGetSrbFunction((PSTORAGE_REQUEST_BLOCK)Srb);
-
-    /* 数据面太密，只记非读写的那几类（PNP / FLUSH / RESET / IOCTL / 其他）。 */
-    if (function != SRB_FUNCTION_EXECUTE_SCSI) {
-        YD_TRACE_ARG2("STARTIO", function, ((PSTORAGE_REQUEST_BLOCK)Srb)->SrbLength);
-    }
-
-    (VOID)YdScsiStartIo(adapter, (PSTORAGE_REQUEST_BLOCK)Srb);
-
-    if (function != SRB_FUNCTION_EXECUTE_SCSI) {
-        YD_TRACE_ARG("STARTIO:ret", function);
-    }
+    (VOID)YdScsiStartIo((YD_ADAPTER *)DeviceExtension,
+                        (PSTORAGE_REQUEST_BLOCK)Srb);
 
     /* 每笔 SRB 要么就地完成，要么交给队列 / worker。 */
     return TRUE;
@@ -190,9 +158,7 @@ YdHwResetBus(
     UNREFERENCED_PARAMETER(DeviceExtension);
     UNREFERENCED_PARAMETER(PathId);
 
-    /* Reset is a hint from the port that I/O is slow, not a reason to cancel
-       healthy writes on a virtual device. Acknowledge it and keep running. */
-    YD_TRACE_ON("RESETBUS:noop");
+    /* reset 是端口对慢链路的提示，不是取消健康写的理由。 */
     return TRUE;
 }
 
@@ -201,10 +167,7 @@ VOID
 YdHwFreeAdapterResources(
     _In_ PVOID DeviceExtension)
 {
-    YD_TRACE_ON("FREE:enter");
     YdAdapterStop((YD_ADAPTER *)DeviceExtension);
-    YD_TRACE_ON("FREE:exit");
-    YD_TRACE_STOP();
 }
 
 static
@@ -214,11 +177,9 @@ YdHwAdapterControl(
     _In_ SCSI_ADAPTER_CONTROL_TYPE ControlType,
     _In_ PVOID Parameters)
 {
-    SCSI_ADAPTER_CONTROL_STATUS result;
-
-    result = YdAdapterAdapterControl((YD_ADAPTER *)DeviceExtension, ControlType, Parameters);
-    YD_TRACE_ARG2("ADCTL", ControlType, result);
-    return result;
+    return YdAdapterAdapterControl((YD_ADAPTER *)DeviceExtension,
+                                   ControlType,
+                                   Parameters);
 }
 
 static
@@ -228,10 +189,7 @@ YdHwUnitControl(
     _In_ SCSI_UNIT_CONTROL_TYPE ControlType,
     _In_ PVOID Parameters)
 {
-    SCSI_UNIT_CONTROL_STATUS result;
-
-    YD_TRACE_ARG("UCTL:enter", ControlType);
-    result = YdAdapterUnitControl((YD_ADAPTER *)DeviceExtension, ControlType, Parameters);
-    YD_TRACE_ARG2("UCTL:exit", ControlType, result);
-    return result;
+    return YdAdapterUnitControl((YD_ADAPTER *)DeviceExtension,
+                                ControlType,
+                                Parameters);
 }

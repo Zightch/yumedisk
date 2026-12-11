@@ -1,11 +1,8 @@
 #pragma once
 
-#include <wdf.h>
+#include "defs.h"
 
-/*
- * Tagged non-paged allocation, always zeroed, so callers never hand a
- * partially filled structure across a trust boundary.
- */
+/* Tagged non-paged allocation. ExAllocatePool2 zeroes the block. */
 PVOID
 ControlAllocate(
     _In_ SIZE_T Bytes,

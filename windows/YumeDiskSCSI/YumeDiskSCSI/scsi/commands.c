@@ -1,8 +1,8 @@
 /*++
-    scsi/commands.c - CDB 分发与各标准指令。
+    scsi/commands.c - 单单元 CDB 分发与 StorPort SRB 入口。
 
-    行为照 2026-12-07-driver-protocol-contract.md §8.2；UA latch 的消费规则见 §3.7。
-    数据缓冲是 StorPort 建立的非分页系统映射（MapBuffers = ALL），任意 IRQL 可写。
+    路径分支只在 StartIo 里做一次：Page 走视图内联拷贝，Slot 走批队列；
+    页路径失败不回退槽路径。
 --*/
 
 #include "../core/defs.h"
@@ -68,14 +68,23 @@ YdSrbOverrun(
     SrbSetScsiStatus(Srb, YD_SCSI_STATUS_GOOD);
 }
 
+static
+VOID
+YdSrbBusy(
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
+{
+    SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
+    SrbSetScsiStatus(Srb, YD_SCSI_STATUS_BUSY);
+}
+
 /* UA latch：命中则本条命令以 UNIT ATTENTION 失败并清 latch。 */
 static
 BOOLEAN
 YdConsumeUa(
-    _Inout_ YD_TARGET *Target,
+    _Inout_ YD_UNIT *Unit,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
 {
-    if (YdStateConsumeUa(Target)) {
+    if (YdUnitConsumeUa(Unit)) {
         YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x06, 0x28, 0x00);
         return TRUE;
     }
@@ -139,7 +148,7 @@ YdParseRw(
 static
 VOID
 YdInquiryStandard(
-    _Inout_ YD_TARGET *Target,
+    _Inout_ YD_UNIT *Unit,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
 {
     PUCHAR data;
@@ -163,14 +172,12 @@ YdInquiryStandard(
     RtlCopyMemory(data + 16, "YumeDisk        ", 16);
     RtlCopyMemory(data + 32, "1.0 ", 4);
 
-    YdStateSetSystemConfirmed(Target);
-    StorPortSetDeviceQueueDepth(Target->Adapter->StorPortHandle,
+    StorPortSetDeviceQueueDepth(Unit->Adapter->StorPortHandle,
                                 (UCHAR)YD_ROOT_PATH_ID,
-                                (UCHAR)Target->Index,
+                                (UCHAR)YD_TARGET_ID,
                                 (UCHAR)YD_ROOT_LUN,
                                 64);
 
-    /* 首次枚举时注册 async notification（NOTIFY_DATA_CHANGED 用它上报）。 */
     {
         STOR_ADDR_BTL8 address;
         STOR_UNIT_ATTRIBUTES attributes;
@@ -179,13 +186,13 @@ YdInquiryStandard(
         address.Type = STOR_ADDRESS_TYPE_BTL8;
         address.AddressLength = STOR_ADDR_BTL8_ADDRESS_LENGTH;
         address.Path = (UCHAR)YD_ROOT_PATH_ID;
-        address.Target = (UCHAR)Target->Index;
+        address.Target = (UCHAR)YD_TARGET_ID;
         address.Lun = (UCHAR)YD_ROOT_LUN;
 
         RtlZeroMemory(&attributes, sizeof(attributes));
         attributes.AsyncNotificationSupported = 1;
 
-        (VOID)StorPortSetUnitAttributes(Target->Adapter->StorPortHandle,
+        (VOID)StorPortSetUnitAttributes(Unit->Adapter->StorPortHandle,
                                         (PSTOR_ADDRESS)&address,
                                         attributes);
     }
@@ -207,9 +214,9 @@ YdInquiryVpdSupported(
 
     data = (PUCHAR)Srb->DataBuffer;
     RtlZeroMemory(data, 6);
-    data[0] = 0x00;             /* Qualifier + type, same as standard INQUIRY */
+    data[0] = 0x00;
     data[1] = 0x00;             /* Page code 0x00, supported pages */
-    data[3] = 2;                /* Page length */
+    data[3] = 2;
     data[4] = 0x00;
     data[5] = 0xB1;
     YdSrbOk(Srb);
@@ -282,17 +289,15 @@ YdReadCapacity16(
     PUCHAR data;
     ULONG length;
     ULONG64 maxLba;
-    ULONG total;
 
     if (Srb->DataTransferLength < 32) {
         YdSrbOverrun(Srb);
         return;
     }
 
-    total = (Srb->DataTransferLength >= 64) ? 64 : 32;
     length = Srb->DataTransferLength;
-    if (length > total) {
-        length = total;
+    if (length > 64) {
+        length = 64;
     }
 
     maxLba = (Geometry->SectorCount > 0) ? (Geometry->SectorCount - 1) : 0;
@@ -370,7 +375,6 @@ YdModeSelect(
         return;
     }
 
-    /* 参数表里出现 caching page 且 WCE=1：拒绝，保持 WCE=0。 */
     index = offset;
     while ((index + 2) <= length) {
         UCHAR code = (UCHAR)(data[index] & 0x3F);
@@ -400,22 +404,26 @@ YdModeSelect(
 
 static
 BOOLEAN
-YdReadCdb(
-    _Inout_ YD_TARGET *Target,
+YdHandleReadWrite(
+    _Inout_ YD_UNIT *Unit,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
     _In_ const UCHAR *Cdb,
-    _In_ ULONG CdbLength)
+    _In_ ULONG CdbLength,
+    _In_ BOOLEAN IsWrite)
 {
     ULONG64 lba = 0;
     ULONG blocks = 0;
     YD_GEOMETRY geometry;
+    ULONG64 offset;
+    KIRQL oldIrql;
+    YD_PATH_MODE mode = YdPathSlot;
 
     if (!YdParseRw(Cdb, CdbLength, &lba, &blocks)) {
         YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
         return TRUE;
     }
 
-    YdStateGetGeometry(Target, &geometry);
+    YdUnitGetGeometry(Unit, &geometry);
 
     if ((ULONG64)blocks * geometry.SectorSize != Srb->DataTransferLength) {
         YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
@@ -427,282 +435,141 @@ YdReadCdb(
         return TRUE;
     }
 
-    if (YdConsumeUa(Target, Srb)) {
-        return TRUE;
-    }
-
-    /* 先把目标范围收在盘内再用 lba 算 offset：lba * SectorSize 不能回绕，
-       媒体 / 队列也就不会被一个回绕后的小 offset 骗过。减法先判 lba，
-       避免 SectorCount - lba 下溢。 */
-    if ((lba > geometry.SectorCount) ||
-        ((ULONG64)blocks > geometry.SectorCount - lba)) {
-        YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x05, 0x21, 0x00);
-        return TRUE;
-    }
-
-    {
-        ULONG64 offset = lba * geometry.SectorSize;
-
-        if (YdMediaTryServe(Target, Srb, offset, Srb->DataTransferLength, FALSE)) {
-            return FALSE;       /* 媒体 worker 完成 */
-        }
-    }
-
-    /* 被拒绝时队列已经写好最终状态，这里只上报完成；接管时由队列完成。 */
-    if (!YdReadQueue(Target, Srb, lba)) {
-        YdSrbNotifyComplete(Target->Adapter, Srb);
-    }
-    return FALSE;
-}
-
-static
-BOOLEAN
-YdWriteCdb(
-    _Inout_ YD_TARGET *Target,
-    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ const UCHAR *Cdb,
-    _In_ ULONG CdbLength)
-{
-    ULONG64 lba = 0;
-    ULONG blocks = 0;
-    YD_GEOMETRY geometry;
-
-    if (!YdParseRw(Cdb, CdbLength, &lba, &blocks)) {
-        YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
-        return TRUE;
-    }
-
-    YdStateGetGeometry(Target, &geometry);
-
-    if ((ULONG64)blocks * geometry.SectorSize != Srb->DataTransferLength) {
-        YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
-        return TRUE;
-    }
-
-    if (Srb->DataTransferLength == 0) {
-        YdSrbOk(Srb);
-        return TRUE;
-    }
-
-    if (YdStateEjectPending(Target)) {
-        /* 弹出等待期间的新写：ABORTED COMMAND，避免 classpnp 摘设备或重试。 */
-        YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x0B, 0x00, 0x00);
-        return TRUE;
-    }
-
-    if (geometry.ReadOnly) {
-        YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x07, 0x27, 0x00);
-        return TRUE;
-    }
-
-    if (YdConsumeUa(Target, Srb)) {
-        return TRUE;
-    }
-
-    /* 同读路径：先做无溢出的范围校验，避免 lba * SectorSize 回绕后
-       静默改写盘首。 */
-    if ((lba > geometry.SectorCount) ||
-        ((ULONG64)blocks > geometry.SectorCount - lba)) {
-        YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x05, 0x21, 0x00);
-        return TRUE;
-    }
-
-    {
-        ULONG64 offset = lba * geometry.SectorSize;
-
-        if (YdMediaTryServe(Target, Srb, offset, Srb->DataTransferLength, TRUE)) {
-            return FALSE;       /* 媒体 worker 完成 */
-        }
-    }
-
-    if (!YdWriteQueue(Target, Srb, lba)) {
-        YdSrbNotifyComplete(Target->Adapter, Srb);
-    }
-    return FALSE;
-}
-
-/* ------------------------------------------------------------------ */
-/* 分发                                                                */
-/* ------------------------------------------------------------------ */
-
-/* 生命周期队列非空：让系统稍后重试这笔弹出。 */
-static
-BOOLEAN
-YdSrbBusy(
-    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
-{
-    SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
-    SrbSetScsiStatus(Srb, YD_SCSI_STATUS_BUSY);
-    return TRUE;
-}
-
-/* START STOP UNIT(LoEj=1)：系统安全弹出。受理是 CDB 层的职责，执行是控制器
-   队列里的两段作业；这里只决定入队、成功（盘已经被系统移除）还是 BUSY。 */
-static
-BOOLEAN
-YdHandleEject(
-    _Inout_ YD_TARGET *Target,
-    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ BOOLEAN NoFlush)
-{
-    YD_ADAPTER *adapter = Target->Adapter;
-    ULONG targetId = Target->Index;
-    YD_LIFECYCLE lifecycle;
-    YD_JOB *job;
-    NTSTATUS status;
-
-    /* 队列非空（有当前作业或排队的作业）：系统稍后重试。 */
-    if (YdControllerQueueBusy(adapter)) {
-        return YdSrbBusy(Srb);
-    }
-
-    lifecycle = YdStateGetLifecycle(Target);
-
-    if (lifecycle == YdLifecycleEmpty) {
-        if (YdEventTargetRemovedPending(adapter, targetId)) {
-            /* 盘已经被系统移除、应用还没取走 TargetRemoved：弹出视为已完成，
-               不产生 StopPending。 */
-            YdSrbOk(Srb);
+    if (IsWrite) {
+        if (YdUnitEjectPending(Unit)) {
+            /* 安全弹出期间的新写：ABORTED COMMAND，避免 classpnp 摘设备或重试。 */
+            YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x0B, 0x00, 0x00);
             return TRUE;
         }
-
-        YdSrbComplete(adapter, Srb, STATUS_DEVICE_NOT_CONNECTED);
-        return FALSE;
-    }
-
-    if (lifecycle != YdLifecycleReady) {
-        /* Removing：拆除作业必然占着队列，防御性按 BUSY 处理。 */
-        return YdSrbBusy(Srb);
-    }
-
-    job = YdJobAllocate(adapter);
-    if (job == NULL) {
-        YdSrbComplete(adapter, Srb, STATUS_INSUFFICIENT_RESOURCES);
-        return FALSE;
-    }
-
-    RtlZeroMemory(job, sizeof(*job));
-    job->Kind = YdJobEject;
-    job->TargetId = targetId;
-    job->NoFlush = NoFlush;
-    job->Result = STATUS_SUCCESS;
-    job->Srb = Srb;
-
-    status = YdControllerSubmitIfIdle(adapter, job);
-    if (status != STATUS_SUCCESS) {
-        YdJobFree(adapter, job);
-        if (status == STATUS_DEVICE_BUSY) {
-            return YdSrbBusy(Srb);
+        if (geometry.ReadOnly) {
+            YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x07, 0x27, 0x00);
+            return TRUE;
         }
-        YdSrbComplete(adapter, Srb, status);
-        return FALSE;
     }
 
-    /* 所有权交给控制器：完成由弹出作业收口。 */
+    if (YdConsumeUa(Unit, Srb)) {
+        return TRUE;
+    }
+
+    /* 先判定范围再乘 offset，避免回绕。 */
+    if ((lba > geometry.SectorCount) ||
+        ((ULONG64)blocks > geometry.SectorCount - lba)) {
+        YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x05, 0x21, 0x00);
+        return TRUE;
+    }
+
+    offset = lba * geometry.SectorSize;
+
+    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    mode = Unit->Mode;
+    KeReleaseSpinLock(&Unit->Lock, oldIrql);
+
+    if (mode == YdPathPage) {
+        NTSTATUS status = YdPageTransfer(Unit,
+                                         Srb,
+                                         offset,
+                                         Srb->DataTransferLength,
+                                         IsWrite);
+        if (status == STATUS_MEDIA_WRITE_PROTECTED) {
+            YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x07, 0x27, 0x00);
+        } else if (status == STATUS_DEVICE_BUSY) {
+            YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x0B, 0x00, 0x00);
+        } else {
+            YdSrbSetStatus(Srb, status);
+        }
+        return TRUE;
+    }
+
+    /* 槽路径：队列接管完成；被拒绝时队列已经写好状态，这里只上报完成。 */
+    if (IsWrite) {
+        if (!YdWriteQueue(Unit, Srb, lba)) {
+            YdSrbNotifyComplete(Unit->Adapter, Srb);
+        }
+    } else {
+        if (!YdReadQueue(Unit, Srb, lba)) {
+            YdSrbNotifyComplete(Unit->Adapter, Srb);
+        }
+    }
     return FALSE;
 }
+
+/* ------------------------------------------------------------------ */
+/* START STOP UNIT / SYNCHRONIZE CACHE                                  */
+/* ------------------------------------------------------------------ */
 
 static
 BOOLEAN
 YdHandleStartStopUnit(
-    _Inout_ YD_TARGET *Target,
+    _Inout_ YD_UNIT *Unit,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
     _In_ const UCHAR *Cdb)
 {
-    UCHAR byte1 = Cdb[1];
     UCHAR byte4 = Cdb[4];
     BOOLEAN loej = ((byte4 & 0x02) != 0);
-    BOOLEAN start = ((byte4 & 0x01) != 0);
-    BOOLEAN noFlush = ((byte4 & 0x04) != 0) || ((byte1 & 0x01) != 0);
-    YD_ADAPTER *adapter = Target->Adapter;
-    YD_FLUSH_JOB *job;
 
     if (loej) {
-        return YdHandleEject(Target, Srb, noFlush);
+        /* LoEj=1：安全弹出；成功/失败/转冷拔都由单元状态机收口。 */
+        return YdUnitBeginEject(Unit, Srb);
     }
 
-    /* 停转（LoEj=0）仍要求盘存在。 */
-    if (!YdStateIsPresent(Target)) {
-        YdSrbComplete(adapter, Srb, STATUS_DEVICE_NOT_CONNECTED);
+    if (!YdUnitIsPresent(Unit)) {
+        YdSrbComplete(Unit->Adapter, Srb, STATUS_DEVICE_NOT_CONNECTED);
         return FALSE;
     }
 
-    /* 启动或 IMMED/NO_FLUSH：没有要等的排空，直接成功。 */
-    if (start || noFlush) {
-        YdSrbOk(Srb);
-        return TRUE;
-    }
-
-    job = YdFlushJobAllocate(adapter);
-    if (job == NULL) {
-        YdSrbComplete(adapter, Srb, STATUS_INSUFFICIENT_RESOURCES);
-        return FALSE;
-    }
-
-    RtlZeroMemory(job, sizeof(*job));
-
-    /* START STOP UNIT(Start=0, LoEj=0) 是停转：SBC 要求先排空 cache，
-       复用 flush 作业。 */
-    job->Kind = YdFlushKindFlush;
-    job->TargetId = Target->Index;
-    job->Srb = Srb;
-    job->Targets[Target->Index / 32] |= (1UL << (Target->Index % 32));
-
-    (VOID)YdFlushSubmit(adapter, job);
-    return FALSE;
+    /* 虚拟设备没有要等的介质停转；START/STOP 直接成功。 */
+    YdSrbOk(Srb);
+    return TRUE;
 }
 
 static
 BOOLEAN
 YdHandleSynchronizeCache(
-    _Inout_ YD_TARGET *Target,
+    _Inout_ YD_UNIT *Unit,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
 {
-    YD_FLUSH_JOB *job = YdFlushJobAllocate(Target->Adapter);
+    NTSTATUS status;
 
-    if (job == NULL) {
-        YdSrbComplete(Target->Adapter, Srb, STATUS_INSUFFICIENT_RESOURCES);
+    if (!YdUnitIsPresent(Unit)) {
+        YdSrbComplete(Unit->Adapter, Srb, STATUS_DEVICE_NOT_CONNECTED);
         return FALSE;
     }
 
-    RtlZeroMemory(job, sizeof(*job));
-    job->Kind = YdFlushKindFlush;
-    job->Srb = Srb;
-    job->Targets[Target->Index / 32] |= (1UL << (Target->Index % 32));
-
-    (VOID)YdFlushSubmit(Target->Adapter, job);
+    status = YdFlushSubmit(Unit, Srb);
+    if (status != STATUS_PENDING) {
+        YdSrbComplete(Unit->Adapter, Srb, status);
+    }
     return FALSE;
 }
 
-/* 返回值约定（只有 YdHandleExecuteScsi 一个调用点）：
+/* ------------------------------------------------------------------ */
+/* CDB 分发                                                            */
+/* ------------------------------------------------------------------ */
+
+/* 返回值约定：
      TRUE  = 状态已经写好，但 SRB 还没完成，由调用方发 RequestComplete；
-     FALSE = 所有权已经交出（读/写队列、媒体 worker、flush 作业），
-             或者本函数内部已经完成过，调用方不得再碰。 */
+     FALSE = 所有权已经交出（队列 / flush 作业），或者本函数内部已经完成过。 */
 BOOLEAN
 YdHandleCdb(
-    _Inout_ YD_TARGET *Target,
+    _Inout_ YD_UNIT *Unit,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
     _In_ const UCHAR *Cdb,
     _In_ ULONG CdbLength)
 {
-    YD_ADAPTER *adapter = Target->Adapter;
     YD_GEOMETRY geometry;
     UCHAR opcode = Cdb[0];
 
-    YD_TRACE_ARG2("CDB:in", opcode, Target->Index);
+    YdUnitGetGeometry(Unit, &geometry);
 
-    YdStateGetGeometry(Target, &geometry);
-
-    /* REPORT LUNS 在 target 未就绪时也要能回答；START STOP UNIT 的弹出受理
-       （LoEj=1）自己判定“盘已移除”与 BUSY，不能在这里按 Present 直接失败。 */
+    /* REPORT LUNS 在无媒体时也要回答；START STOP UNIT 的弹出受理自己判定。 */
     if ((opcode != 0xA0) && (opcode != 0x1B) && !geometry.Present) {
-        YdSrbComplete(adapter, Srb, STATUS_DEVICE_NOT_CONNECTED);
+        YdSrbComplete(Unit->Adapter, Srb, STATUS_DEVICE_NOT_CONNECTED);
         return FALSE;
     }
 
     switch (opcode) {
     case 0x00: /* TEST UNIT READY */
-        if (YdConsumeUa(Target, Srb)) {
+        if (YdConsumeUa(Unit, Srb)) {
             return TRUE;
         }
         YdSrbOk(Srb);
@@ -722,11 +589,11 @@ YdHandleCdb(
         }
 
         RtlZeroMemory(data, used);
-        data[0] = 0x70;         /* used == 0 已经早退，这里至少 1 字节 */
+        data[0] = 0x70;
         if (used >= 8) {
             data[7] = (UCHAR)(used - 8);
         }
-        if (YdStateConsumeUa(Target)) {
+        if (YdUnitConsumeUa(Unit)) {
             if (used >= 3) {
                 data[2] = 0x06;     /* UNIT ATTENTION */
             }
@@ -757,7 +624,7 @@ YdHandleCdb(
                 break;
             }
         } else {
-            YdInquiryStandard(Target, Srb);
+            YdInquiryStandard(Unit, Srb);
         }
         return TRUE;
 
@@ -767,7 +634,7 @@ YdHandleCdb(
             YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
             return TRUE;
         }
-        if (YdConsumeUa(Target, Srb)) {
+        if (YdConsumeUa(Unit, Srb)) {
             return TRUE;
         }
         YdModeSense(Srb, Cdb, (BOOLEAN)(opcode == 0x5A), &geometry);
@@ -787,25 +654,25 @@ YdHandleCdb(
             YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
             return TRUE;
         }
-        return YdHandleStartStopUnit(Target, Srb, Cdb);
+        return YdHandleStartStopUnit(Unit, Srb, Cdb);
 
     case 0x1E: /* ALLOW MEDIUM REMOVAL */
         YdSrbOk(Srb);
         return TRUE;
 
     case 0x25: /* READ CAPACITY(10) */
-        if (YdConsumeUa(Target, Srb)) {
+        if (YdConsumeUa(Unit, Srb)) {
             return TRUE;
         }
         YdReadCapacity10(Srb, &geometry);
         return TRUE;
 
     case 0x9E: /* READ CAPACITY(16) */
-        if (CdbLength < 16 || (Cdb[1] & 0x1F) != 0x10) {
+        if ((CdbLength < 16) || ((Cdb[1] & 0x1F) != 0x10)) {
             YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
             return TRUE;
         }
-        if (YdConsumeUa(Target, Srb)) {
+        if (YdConsumeUa(Unit, Srb)) {
             return TRUE;
         }
         YdReadCapacity16(Srb, &geometry);
@@ -813,28 +680,28 @@ YdHandleCdb(
 
     case 0x2F: /* VERIFY(10) */
     case 0x8F: /* VERIFY(16) */
-        if (YdConsumeUa(Target, Srb)) {
+        if (YdConsumeUa(Unit, Srb)) {
             return TRUE;
         }
         YdSrbOk(Srb);
         return TRUE;
 
     case 0x35: /* SYNCHRONIZE CACHE(10) */
-        return YdHandleSynchronizeCache(Target, Srb);
+        return YdHandleSynchronizeCache(Unit, Srb);
 
     case 0x08:
     case 0x28:
     case 0xA8:
     case 0x88:
-        return YdReadCdb(Target, Srb, Cdb, CdbLength);
+        return YdHandleReadWrite(Unit, Srb, Cdb, CdbLength, FALSE);
 
     case 0x0A:
     case 0x2A:
     case 0xAA:
     case 0x8A:
-        return YdWriteCdb(Target, Srb, Cdb, CdbLength);
+        return YdHandleReadWrite(Unit, Srb, Cdb, CdbLength, TRUE);
 
-    case 0xA0: /* REPORT LUNS */
+    case 0xA0: /* REPORT LUNS：单单元，只回 LUN 0 */
     {
         PUCHAR data = (PUCHAR)Srb->DataBuffer;
 
@@ -844,13 +711,99 @@ YdHandleCdb(
         }
         RtlZeroMemory(data, 16);
         YdPutBe32(data, 8);     /* LunListLength */
-        /* data[8..15] 是 LUN 0 */
         YdSrbOk(Srb);
         return TRUE;
     }
 
     default:
         YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
+        return TRUE;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* StartIo                                                             */
+/* ------------------------------------------------------------------ */
+
+static
+BOOLEAN
+YdHandleExecuteScsi(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
+{
+    PSRBEX_DATA_SCSI_CDB16 exData;
+
+    exData = (PSRBEX_DATA_SCSI_CDB16)YdSrbGetScsiExData(Srb, SrbExDataTypeScsiCdb16);
+    if (exData == NULL) {
+        YdSrbComplete(Adapter, Srb, STATUS_INVALID_DEVICE_REQUEST);
+        return TRUE;
+    }
+    if (exData->Length < SRBEX_DATA_SCSI_CDB16_LENGTH) {
+        YdSrbComplete(Adapter, Srb, STATUS_INVALID_DEVICE_REQUEST);
+        return TRUE;
+    }
+    if ((exData->CdbLength == 0) || (exData->CdbLength > 16)) {
+        YdSrbComplete(Adapter, Srb, STATUS_INVALID_PARAMETER);
+        return TRUE;
+    }
+
+    if (!YdSrbGetAddress(Srb)) {
+        YdSrbComplete(Adapter, Srb, STATUS_INVALID_PARAMETER);
+        return TRUE;
+    }
+
+    if (YdHandleCdb(&Adapter->Unit, Srb, exData->Cdb, exData->CdbLength)) {
+        YdSrbNotifyComplete(Adapter, Srb);
+    }
+    return TRUE;
+}
+
+BOOLEAN
+YdScsiStartIo(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
+{
+    ULONG function;
+
+    if (Srb->Function != SRB_FUNCTION_STORAGE_REQUEST_BLOCK) {
+        YdSrbComplete(Adapter, Srb, STATUS_INVALID_DEVICE_REQUEST);
+        return TRUE;
+    }
+
+    function = SrbGetSrbFunction(Srb);
+
+    switch (function) {
+    case SRB_FUNCTION_EXECUTE_SCSI:
+        return YdHandleExecuteScsi(Adapter, Srb);
+
+    case SRB_FUNCTION_IO_CONTROL:
+        (VOID)YdControlIoctl(Adapter, Srb);
+        return TRUE;
+
+    case SRB_FUNCTION_PNP:
+        (VOID)YdAdapterPnp(Adapter, Srb);
+        return TRUE;
+
+    case SRB_FUNCTION_FLUSH:
+    {
+        NTSTATUS status = YdFlushSubmit(&Adapter->Unit, Srb);
+
+        if (status != STATUS_PENDING) {
+            YdSrbComplete(Adapter, Srb, status);
+        }
+        return TRUE;
+    }
+
+    case SRB_FUNCTION_ABORT_COMMAND:
+    case SRB_FUNCTION_RESET_DEVICE:
+    case SRB_FUNCTION_RESET_LOGICAL_UNIT:
+    case SRB_FUNCTION_RESET_BUS:
+        /* 虚拟设备：reset 表示链路慢，不取消健康写；正常完成。 */
+        YdSrbComplete(Adapter, Srb, STATUS_SUCCESS);
+        return TRUE;
+
+    default:
+        YdSrbComplete(Adapter, Srb, STATUS_INVALID_DEVICE_REQUEST);
         return TRUE;
     }
 }

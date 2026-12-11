@@ -52,6 +52,9 @@ AK_STATUS AkProtocolCreateDisk(
     payload->SectorSize = params->SectorSize;
     payload->ReadOnly = (params->ReadOnly != 0u) ? 1u : 0u;
     payload->ReadSplitBytes = params->ReadSplitBytes;
+    payload->Flags = (params->PageDelivery != 0u)
+                         ? YUMEDISK_CREATE_DISK_FLAG_PAGE
+                         : 0u;
     payload->SectorCount = params->DiskSizeBytes / params->SectorSize;
     payload->DiskSizeBytes = params->DiskSizeBytes;
     payload->MediaSection = media_section;

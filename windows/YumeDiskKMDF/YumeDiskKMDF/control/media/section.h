@@ -3,16 +3,17 @@
 #include "../../core/defs.h"
 
 /*
- * Resolve the user-mode section handle carried by CreateDisk into a
- * referenced SECTION_OBJECT. The reference is held across the synchronous
- * miniport call and dropped by ControlMediaSectionRelease afterwards.
- * There is deliberately no ProbeForRead/ProbeForWrite anywhere on this path.
+ * Resolve the page-path media section. The handle is the caller's user-mode
+ * handle and this runs on the caller's thread at PASSIVE. The type is checked
+ * through ZwQueryObject, the section size through ZwQuerySection, and the
+ * reference is held until ConfigureUnit returns.
  */
 NTSTATUS
-ControlMediaSectionReference(
+ControlSectionReference(
     _In_ ULONG64 UserHandle,
+    _In_ ULONGLONG DiskSizeBytes,
     _Out_ PVOID *SectionObject);
 
 VOID
-ControlMediaSectionRelease(
+ControlSectionRelease(
     _In_ PVOID SectionObject);

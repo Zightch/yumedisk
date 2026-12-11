@@ -19,6 +19,9 @@
     <Filter Include="Source Files\Queue">
       <UniqueIdentifier>{8D0AB45B-18C7-4FAA-AAD5-8973530332F8}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Source Files\Queue\Batch">
+      <UniqueIdentifier>{C3A7B9F1-6A24-4C8E-9D51-2B7F4E8A1C63}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Source Files\Queue\Event">
       <UniqueIdentifier>{7F88016A-F185-4727-9805-B0744ED4EAFA}</UniqueIdentifier>
     </Filter>
@@ -46,6 +49,9 @@
     <Filter Include="Source Files\Media">
       <UniqueIdentifier>{C2F0B1B4-6A8B-4D3A-9B4A-1AC0F4E6D7A1}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Source Files\Unit">
+      <UniqueIdentifier>{5F1D8C42-9E73-4B60-A2D8-7C4E3F9B6A15}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Header Files\Core">
       <UniqueIdentifier>{9E3F517B-69B0-4B79-8358-654F13C709C0}</UniqueIdentifier>
     </Filter>
@@ -65,16 +71,13 @@
     <ClCompile Include="control\control.c">
       <Filter>Source Files\Control</Filter>
     </ClCompile>
-    <ClCompile Include="core\controller.c">
-      <Filter>Source Files\Core</Filter>
+    <ClCompile Include="control\endpoint.c">
+      <Filter>Source Files\Control</Filter>
     </ClCompile>
     <ClCompile Include="core\memory.c">
       <Filter>Source Files\Core</Filter>
     </ClCompile>
     <ClCompile Include="core\protocol.c">
-      <Filter>Source Files\Core</Filter>
-    </ClCompile>
-    <ClCompile Include="core\state.c">
       <Filter>Source Files\Core</Filter>
     </ClCompile>
     <ClCompile Include="driver\main.c">
@@ -83,16 +86,13 @@
     <ClCompile Include="media\media.c">
       <Filter>Source Files\Media</Filter>
     </ClCompile>
+    <ClCompile Include="queue\batch\shared.c">
+      <Filter>Source Files\Queue\Batch</Filter>
+    </ClCompile>
     <ClCompile Include="queue\event\event.c">
       <Filter>Source Files\Queue\Event</Filter>
     </ClCompile>
     <ClCompile Include="queue\lifecycle\flush.c">
-      <Filter>Source Files\Queue\Lifecycle</Filter>
-    </ClCompile>
-    <ClCompile Include="queue\lifecycle\pending.c">
-      <Filter>Source Files\Queue\Lifecycle</Filter>
-    </ClCompile>
-    <ClCompile Include="queue\lifecycle\reset.c">
       <Filter>Source Files\Queue\Lifecycle</Filter>
     </ClCompile>
     <ClCompile Include="queue\read\batch.c">
@@ -104,17 +104,20 @@
     <ClCompile Include="queue\write\ack.c">
       <Filter>Source Files\Queue\Write</Filter>
     </ClCompile>
+    <ClCompile Include="queue\write\batch.c">
+      <Filter>Source Files\Queue\Write</Filter>
+    </ClCompile>
     <ClCompile Include="queue\write\write.c">
       <Filter>Source Files\Queue\Write</Filter>
     </ClCompile>
     <ClCompile Include="scsi\commands.c">
       <Filter>Source Files\SCSI</Filter>
     </ClCompile>
-    <ClCompile Include="scsi\scsi.c">
-      <Filter>Source Files\SCSI</Filter>
-    </ClCompile>
     <ClCompile Include="scsi\sense.c">
       <Filter>Source Files\SCSI</Filter>
+    </ClCompile>
+    <ClCompile Include="unit\unit.c">
+      <Filter>Source Files\Unit</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

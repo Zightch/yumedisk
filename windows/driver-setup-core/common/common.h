@@ -21,6 +21,8 @@ struct DeviceSpec {
     const wchar_t* className;
     const GUID* classGuid;
     const wchar_t* packageDirName;
+    /* true：安装时创建根设备；false：只入库驱动包（总线子设备由父设备枚举）。 */
+    bool createDevice;
 };
 
 struct DeviceInstance {
@@ -49,6 +51,8 @@ enum class RunMode {
 };
 
 extern const std::array<DeviceSpec, 2> kDeviceSpecs;
+/* 迁移用：旧根设备实例，仅清理，不安装、不建包。 */
+extern const std::array<DeviceSpec, 1> kLegacyDeviceSpecs;
 
 std::string WideToUtf8(const std::wstring& value);
 std::string WideToUtf8(const wchar_t* value);

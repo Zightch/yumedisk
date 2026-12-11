@@ -1,0 +1,351 @@
+/*++
+    queue/write/batch.c - WRITE_BATCH 的提交、flush 收口、取消与完成。
+
+    页路径：批仍然受理，但不填槽、不报错，按 idle 返回。
+--*/
+
+#include "../../core/defs.h"
+
+VOID
+YdWriteRetireBatchLocked(
+    _Inout_ YD_UNIT *Unit,
+    _Inout_ YD_WRITE_BATCH *Batch,
+    _In_ NTSTATUS Status,
+    _Inout_ PLIST_ENTRY DoneBatches)
+{
+    RemoveEntryList(&Batch->Link);
+    Batch->Retired = TRUE;
+    Batch->ResultFilled = Batch->NextSlot;
+    Batch->ResultPending = (Batch->PendingAtFull != 0u)
+        ? Batch->PendingAtFull
+        : Unit->Writes;
+    Batch->ResultStatus = Status;
+    InsertTailList(DoneBatches, &Batch->Link);
+}
+
+VOID
+YdWriteCheckRetireBatchLocked(
+    _Inout_ YD_UNIT *Unit,
+    _Inout_ YD_WRITE_BATCH *Batch,
+    _Inout_ PLIST_ENTRY DoneBatches)
+{
+    if (Batch->Retired || (Batch->InFlight != 0)) {
+        return;
+    }
+
+    if (Batch->CancelRequested) {
+        YdWriteRetireBatchLocked(Unit, Batch, Batch->ResultStatus, DoneBatches);
+    } else if (Batch->NextSlot >= Batch->SlotCount) {
+        YdWriteRetireBatchLocked(Unit, Batch, STATUS_SUCCESS, DoneBatches);
+    } else if (Batch->FlushRequested && (Batch->NextSlot > 0)) {
+        YdWriteRetireBatchLocked(Unit, Batch, Batch->ResultStatus, DoneBatches);
+    }
+}
+
+/* 批的 owner 在锁外完成：先写结果头，再回调。 */
+VOID
+YdWriteCompleteBatches(
+    _Inout_ PLIST_ENTRY Done)
+{
+    while (!IsListEmpty(Done)) {
+        PLIST_ENTRY entry = RemoveHeadList(Done);
+        YD_WRITE_BATCH *batch = CONTAINING_RECORD(entry, YD_WRITE_BATCH, Link);
+        PYUMEDISK_WRITE_BATCH_RESULT result =
+            (PYUMEDISK_WRITE_BATCH_RESULT)(ULONG_PTR)batch->ResultVa;
+
+        result->FilledCount = batch->ResultFilled;
+        result->PendingWriteCount = batch->ResultPending;
+        result->AckFailureCount = batch->AckFailureCount;
+        result->AckFailureStatus = batch->AckFailureStatus;
+        result->AckGoneBitmap = batch->AckGoneBitmap;
+
+        if (batch->CompletionRoutine != 0) {
+            PYUMEDISK_CONTROL_COMPLETE_ROUTINE routine =
+                (PYUMEDISK_CONTROL_COMPLETE_ROUTINE)(ULONG_PTR)batch->CompletionRoutine;
+            routine(batch->CompletionContext, batch->Token, batch->ResultStatus);
+        }
+
+        YdFree(batch);
+    }
+}
+
+BOOLEAN
+YdWriteBatchCancelLocked(
+    _Inout_ YD_UNIT *Unit,
+    _In_ ULONG64 BatchId,
+    _In_ NTSTATUS Status,
+    _Inout_ PLIST_ENTRY DoneBatches)
+{
+    PLIST_ENTRY entry;
+
+    for (entry = Unit->PostedWriteBatches.Flink;
+         entry != &Unit->PostedWriteBatches;
+         entry = entry->Flink) {
+
+        YD_WRITE_BATCH *batch = CONTAINING_RECORD(entry, YD_WRITE_BATCH, Link);
+
+        if (batch->BatchId != BatchId) {
+            continue;
+        }
+
+        if (batch->InFlight != 0) {
+            batch->CancelRequested = TRUE;
+            batch->ResultStatus = Status;
+        } else {
+            YdWriteRetireBatchLocked(Unit, batch, Status, DoneBatches);
+        }
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+BOOLEAN
+YdWriteCancelBatch(
+    _Inout_ YD_UNIT *Unit,
+    _In_ ULONG64 BatchId,
+    _In_ NTSTATUS Status)
+{
+    KIRQL oldIrql;
+    LIST_ENTRY done;
+    BOOLEAN found;
+
+    InitializeListHead(&done);
+
+    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    found = YdWriteBatchCancelLocked(Unit, BatchId, Status, &done);
+    KeReleaseSpinLock(&Unit->Lock, oldIrql);
+
+    YdWriteCompleteBatches(&done);
+    return found;
+}
+
+/* 页路径：不填槽、不结算 ack，结果按 idle 返回。 */
+static
+NTSTATUS
+YdWriteBatchIdle(
+    _Inout_ YD_UNIT *Unit,
+    _In_ const YUMEDISK_WRITE_BATCH *Request)
+{
+    PYUMEDISK_WRITE_BATCH_RESULT result;
+    KIRQL oldIrql;
+    BOOLEAN ready;
+
+    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    ready = (Unit->State == YdUnitReady) &&
+            Unit->MediaPresent &&
+            (Unit->Mode == YdPathPage);
+    KeReleaseSpinLock(&Unit->Lock, oldIrql);
+
+    if (!ready) {
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    result = (PYUMEDISK_WRITE_BATCH_RESULT)(ULONG_PTR)Request->KernelVa;
+    result->FilledCount = 0;
+    result->PendingWriteCount = 0;
+    result->AckFailureCount = 0;
+    result->AckFailureStatus = 0;
+    result->AckGoneBitmap = 0;
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+YdWriteBatchSubmit(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize,
+    _In_ UINT64 CompletionContext,
+    _In_ UINT64 Token,
+    _In_ UINT64 CompletionRoutine)
+{
+    PYUMEDISK_WRITE_BATCH request;
+    PYUMEDISK_WRITE_ACK_RANGE acks;
+    YD_UNIT *unit;
+    YD_WRITE_BATCH *posted;
+    NTSTATUS status;
+    ULONG payloadLength = 0;
+    ULONG expected;
+    ULONG index;
+    ULONG failures = 0;
+    UINT64 goneBitmap = 0ull;
+    NTSTATUS firstFailure = STATUS_SUCCESS;
+    KIRQL oldIrql;
+    LIST_ENTRY doneJobs;
+    LIST_ENTRY doneBatches;
+    BOOLEAN page;
+    ULONG sectorSize;
+
+    InitializeListHead(&doneJobs);
+    InitializeListHead(&doneBatches);
+
+    status = YdValidateHeader(Message, MessageSize, &payloadLength);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    if (payloadLength < sizeof(YUMEDISK_WRITE_BATCH)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if ((YUMEDISK_MESSAGE_BASE_SIZE + payloadLength) > MessageSize) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Message->Header.TargetId != YD_TARGET_ID) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    unit = &Adapter->Unit;
+    request = (PYUMEDISK_WRITE_BATCH)Message->Payload;
+
+    if ((request->AckCount > YUMEDISK_WRITE_BATCH_MAX_ACKS) ||
+        (request->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    expected = (ULONG)(sizeof(YUMEDISK_WRITE_BATCH) +
+                       ((SIZE_T)request->AckCount * sizeof(YUMEDISK_WRITE_ACK_RANGE)));
+    if (payloadLength < expected) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (request->KernelVa == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (request->Capacity < (ULONG)sizeof(YUMEDISK_WRITE_BATCH_RESULT)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    KeAcquireSpinLock(&unit->Lock, &oldIrql);
+    page = (unit->Mode == YdPathPage);
+    sectorSize = unit->SectorSize;
+    KeReleaseSpinLock(&unit->Lock, oldIrql);
+
+    if (page) {
+        return YdWriteBatchIdle(unit, request);
+    }
+
+    acks = (PYUMEDISK_WRITE_ACK_RANGE)((PUCHAR)request + sizeof(YUMEDISK_WRITE_BATCH));
+    for (index = 0; index < request->AckCount; index++) {
+        NTSTATUS ackStatus = YdWriteSettleAck(unit, &acks[index], &doneJobs);
+
+        if (ackStatus == (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE) {
+            if (index < YUMEDISK_WRITE_BATCH_MAX_ACKS) {
+                goneBitmap |= (1ull << index);
+            }
+        } else if (!NT_SUCCESS(ackStatus)) {
+            failures++;
+            if (NT_SUCCESS(firstFailure)) {
+                firstFailure = ackStatus;
+            }
+        }
+    }
+
+    if (request->SlotCount == 0) {
+        PLIST_ENTRY entry;
+
+        KeAcquireSpinLock(&unit->Lock, &oldIrql);
+        entry = unit->PostedWriteBatches.Flink;
+        while (entry != &unit->PostedWriteBatches) {
+            YD_WRITE_BATCH *batch = CONTAINING_RECORD(entry, YD_WRITE_BATCH, Link);
+            PLIST_ENTRY next = entry->Flink;
+
+            if (batch->InFlight != 0) {
+                batch->FlushRequested = TRUE;
+            } else {
+                RemoveEntryList(&batch->Link);
+                batch->Retired = TRUE;
+                batch->ResultFilled = batch->NextSlot;
+                batch->ResultPending = (batch->PendingAtFull != 0u)
+                    ? batch->PendingAtFull
+                    : unit->Writes;
+                InsertTailList(&doneBatches, &batch->Link);
+            }
+            entry = next;
+        }
+        KeReleaseSpinLock(&unit->Lock, oldIrql);
+
+        YdWriteCompleteBatches(&doneBatches);
+        YdWriteCompleteJobs(&doneJobs);
+        return STATUS_SUCCESS;
+    }
+
+    {
+        ULONG payloadCapacity;
+        ULONG64 needed;
+
+        if (Message->Header.TxId == 0) {
+            YdWriteCompleteJobs(&doneJobs);
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (request->SlotCapacity < (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE) {
+            YdWriteCompleteJobs(&doneJobs);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        if (sectorSize == 0) {
+            YdWriteCompleteJobs(&doneJobs);
+            return STATUS_DEVICE_NOT_CONNECTED;
+        }
+
+        payloadCapacity = YdWritePayloadCapacity(request->SlotCapacity,
+                                                 sectorSize);
+        if (payloadCapacity == 0) {
+            YdWriteCompleteJobs(&doneJobs);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        needed = (ULONG64)YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
+                 ((ULONG64)request->SlotCount * request->SlotCapacity);
+        if (needed > request->Capacity) {
+            YdWriteCompleteJobs(&doneJobs);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+    }
+
+    posted = (YD_WRITE_BATCH *)YdAlloc(sizeof(YD_WRITE_BATCH), YD_TAG_WBATCH);
+    if (posted == NULL) {
+        YdWriteCompleteJobs(&doneJobs);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(posted, sizeof(*posted));
+
+    posted->Unit = unit;
+    posted->BatchId = Message->Header.TxId;
+    posted->ResultVa = request->KernelVa;
+    posted->Capacity = request->Capacity;
+    posted->SlotCount = request->SlotCount;
+    posted->SlotCapacity = request->SlotCapacity;
+    posted->PayloadCapacity = YdWritePayloadCapacity(request->SlotCapacity,
+                                                     sectorSize);
+    posted->NextSlot = 0;
+    posted->InFlight = 0;
+    posted->GroupId = request->GroupId;
+    posted->CompletionContext = CompletionContext;
+    posted->Token = Token;
+    posted->CompletionRoutine = CompletionRoutine;
+    posted->AckFailureCount = failures;
+    posted->AckFailureStatus = firstFailure;
+    posted->AckGoneBitmap = goneBitmap;
+    posted->ResultStatus = STATUS_SUCCESS;
+    posted->Retired = FALSE;
+
+    KeAcquireSpinLock(&unit->Lock, &oldIrql);
+
+    if ((unit->State != YdUnitReady) ||
+        !unit->MediaPresent ||
+        (unit->Mode != YdPathSlot)) {
+        KeReleaseSpinLock(&unit->Lock, oldIrql);
+        YdFree(posted);
+        YdWriteCompleteJobs(&doneJobs);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    InsertTailList(&unit->PostedWriteBatches, &posted->Link);
+    KeReleaseSpinLock(&unit->Lock, oldIrql);
+
+    YdWriteDrain(unit, &doneBatches, &doneJobs);
+    YdWriteCompleteBatches(&doneBatches);
+    YdWriteCompleteJobs(&doneJobs);
+
+    return STATUS_PENDING;
+}

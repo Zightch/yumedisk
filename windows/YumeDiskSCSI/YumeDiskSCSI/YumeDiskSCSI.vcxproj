@@ -145,23 +145,26 @@
   <ItemGroup>
     <ClCompile Include="adapter\adapter.c" />
     <ClCompile Include="control\control.c" />
-    <ClCompile Include="core\controller.c" />
+    <ClCompile Include="control\endpoint.c" />
     <ClCompile Include="core\memory.c" />
     <ClCompile Include="core\protocol.c" />
-    <ClCompile Include="core\state.c" />
-    <ClCompile Include="core\trace.c" />
     <ClCompile Include="driver\main.c" />
     <ClCompile Include="media\media.c" />
+    <ClCompile Include="queue\batch\shared.c" />
     <ClCompile Include="queue\event\event.c" />
     <ClCompile Include="queue\lifecycle\flush.c" />
-    <ClCompile Include="queue\lifecycle\pending.c" />
-    <ClCompile Include="queue\read\batch.c" />
+    <ClCompile Include="queue\read\batch.c">
+      <ObjectFileName>$(IntDir)read_batch.obj</ObjectFileName>
+    </ClCompile>
     <ClCompile Include="queue\read\read.c" />
     <ClCompile Include="queue\write\ack.c" />
+    <ClCompile Include="queue\write\batch.c">
+      <ObjectFileName>$(IntDir)write_batch.obj</ObjectFileName>
+    </ClCompile>
     <ClCompile Include="queue\write\write.c" />
     <ClCompile Include="scsi\commands.c" />
-    <ClCompile Include="scsi\scsi.c" />
     <ClCompile Include="scsi\sense.c" />
+    <ClCompile Include="unit\unit.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="core\defs.h" />

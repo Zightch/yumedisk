@@ -1,12 +1,11 @@
 /*++
-    control/media/section.c - resolve the CreateDisk section handle.
+    control/media/section.c - resolve and validate the CreateDisk section.
 
-    The handle is a user-mode handle of the calling process and this code runs
-    on the caller's thread at PASSIVE. Per the protocol there is no
-    ProbeForRead/ProbeForWrite anywhere: the type is checked through
-    ZwQueryObject and the reference is taken with ObReferenceObjectByHandle.
-    The reference is held until the synchronous CreateDisk call returns, so
-    the miniport can map the section before it can disappear.
+    The application declares the page path through CreateDisk.Flags; only then
+    is MediaSection interpreted. The section must be a Section object with
+    read and write access and its size must cover the disk. The slot path
+    never reaches this file: MediaSection is neither parsed nor validated and
+    is written as zero in ConfigureUnit.
 --*/
 
 #include <ntifs.h>
@@ -16,22 +15,44 @@
 
 static const WCHAR CONTROL_SECTION_TYPE_NAME[] = L"Section";
 
+/* SECTION_INFORMATION_CLASS.SectionBasicInformation */
+#define CONTROL_SECTION_BASIC_INFORMATION_CLASS 0u
+
+typedef struct _CONTROL_SECTION_BASIC_INFORMATION {
+    PVOID BaseAddress;
+    ULONG AllocationAttributes;
+    LARGE_INTEGER MaximumSize;
+} CONTROL_SECTION_BASIC_INFORMATION;
+
+NTSYSAPI
 NTSTATUS
-ControlMediaSectionReference(
+NTAPI
+ZwQuerySection(
+    _In_ HANDLE SectionHandle,
+    _In_ ULONG SectionInformationClass,
+    _Out_writes_bytes_(SectionInformationLength) PVOID SectionInformation,
+    _In_ SIZE_T SectionInformationLength,
+    _Out_opt_ PSIZE_T ReturnLength);
+
+NTSTATUS
+ControlSectionReference(
     _In_ ULONG64 UserHandle,
+    _In_ ULONGLONG DiskSizeBytes,
     _Out_ PVOID *SectionObject)
 {
     HANDLE handle;
     UCHAR typeBuffer[512];
     PUNICODE_STRING typeName;
     ULONG returnedLength = 0;
+    CONTROL_SECTION_BASIC_INFORMATION basic;
+    SIZE_T basicLength = 0;
     PVOID object = NULL;
     NTSTATUS status;
 
     *SectionObject = NULL;
 
     if (UserHandle == 0) {
-        return STATUS_SUCCESS;
+        return STATUS_INVALID_HANDLE;
     }
 
     handle = (HANDLE)(ULONG_PTR)UserHandle;
@@ -57,6 +78,20 @@ ControlMediaSectionReference(
         return STATUS_INVALID_HANDLE;
     }
 
+    RtlZeroMemory(&basic, sizeof(basic));
+    status = ZwQuerySection(handle,
+                            CONTROL_SECTION_BASIC_INFORMATION_CLASS,
+                            &basic,
+                            sizeof(basic),
+                            &basicLength);
+    if (!NT_SUCCESS(status) || (basicLength < sizeof(basic))) {
+        return STATUS_INVALID_HANDLE;
+    }
+    if ((basic.MaximumSize.QuadPart <= 0) ||
+        ((ULONGLONG)basic.MaximumSize.QuadPart < DiskSizeBytes)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
     status = ObReferenceObjectByHandle(handle,
                                        SECTION_MAP_READ | SECTION_MAP_WRITE,
                                        NULL,
@@ -72,7 +107,7 @@ ControlMediaSectionReference(
 }
 
 VOID
-ControlMediaSectionRelease(
+ControlSectionRelease(
     _In_ PVOID SectionObject)
 {
     if (SectionObject != NULL) {

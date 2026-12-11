@@ -148,30 +148,32 @@
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="control\file.c" />
+    <ClCompile Include="bus\bus.c" />
+    <ClCompile Include="bus\disk.c" />
     <ClCompile Include="control\ioctl.c" />
     <ClCompile Include="control\media\section.c" />
+    <ClCompile Include="control\message.c" />
     <ClCompile Include="core\memory.c" />
     <ClCompile Include="device\device.c" />
-    <ClCompile Include="device\friendly_name.c" />
     <ClCompile Include="driver\main.c" />
     <ClCompile Include="session\session.c" />
+    <ClCompile Include="transport\miniport.c" />
     <ClCompile Include="transport\runtime.c" />
-    <ClCompile Include="transport\miniport\miniport.c" />
-    <ClCompile Include="transport\slot\slot.c" />
+    <ClCompile Include="transport\slot.c" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="control\file.h" />
+    <ClInclude Include="bus\bus.h" />
+    <ClInclude Include="bus\disk.h" />
     <ClInclude Include="control\ioctl.h" />
     <ClInclude Include="control\media\section.h" />
+    <ClInclude Include="control\message.h" />
     <ClInclude Include="core\defs.h" />
     <ClInclude Include="core\memory.h" />
     <ClInclude Include="device\device.h" />
-    <ClInclude Include="device\friendly_name.h" />
     <ClInclude Include="session\session.h" />
+    <ClInclude Include="transport\miniport.h" />
     <ClInclude Include="transport\runtime.h" />
-    <ClInclude Include="transport\miniport\miniport.h" />
-    <ClInclude Include="transport\slot\slot.h" />
+    <ClInclude Include="transport\slot.h" />
   </ItemGroup>
   <Import Project="..\..\shared\YumeDriverSelfSign.targets" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

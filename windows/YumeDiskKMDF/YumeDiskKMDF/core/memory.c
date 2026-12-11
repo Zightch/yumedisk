@@ -10,18 +10,11 @@ ControlAllocate(
     _In_ SIZE_T Bytes,
     _In_ ULONG Tag)
 {
-    PVOID memory;
-
     if (Bytes == 0) {
         return NULL;
     }
 
-    memory = ExAllocatePoolWithTag(NonPagedPoolNx, Bytes, Tag);
-    if (memory != NULL) {
-        RtlZeroMemory(memory, Bytes);
-    }
-
-    return memory;
+    return ExAllocatePool2(POOL_FLAG_NON_PAGED, Bytes, Tag);
 }
 
 VOID

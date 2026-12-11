@@ -5,6 +5,9 @@
       <UniqueIdentifier>{4FC737F1-C7A5-4376-A066-2A32D752A2FF}</UniqueIdentifier>
       <Extensions>cpp;c;cc;cxx;def;odl;idl;hpj;bat;asm;asmx</Extensions>
     </Filter>
+    <Filter Include="Source Files\Bus">
+      <UniqueIdentifier>{1B2C3D4E-5F60-4718-9A2B-3C4D5E6F7081}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Source Files\Control">
       <UniqueIdentifier>{A8DD83AC-D5C2-4C5F-BA6B-65FD0BF812A9}</UniqueIdentifier>
     </Filter>
@@ -26,15 +29,12 @@
     <Filter Include="Source Files\Transport">
       <UniqueIdentifier>{B912D714-5E11-4C14-8FE8-B5B930F6D531}</UniqueIdentifier>
     </Filter>
-    <Filter Include="Source Files\Transport\Miniport">
-      <UniqueIdentifier>{0C6E4A21-3B7D-4A55-9C1E-2F8B7D6A4E11}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="Source Files\Transport\Slot">
-      <UniqueIdentifier>{7D3B9C42-5E1A-4F80-B2C6-9A0E4D8F1B23}</UniqueIdentifier>
-    </Filter>
     <Filter Include="Header Files">
       <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
       <Extensions>h;hpp;hxx;hm;inl;inc;xsd</Extensions>
+    </Filter>
+    <Filter Include="Header Files\Bus">
+      <UniqueIdentifier>{2C3D4E5F-6071-4829-8B3C-4D5E6F708192}</UniqueIdentifier>
     </Filter>
     <Filter Include="Header Files\Control">
       <UniqueIdentifier>{E230EFD3-0CF3-481A-89E1-168535FDDE53}</UniqueIdentifier>
@@ -54,12 +54,6 @@
     <Filter Include="Header Files\Transport">
       <UniqueIdentifier>{E9D7B5A8-2083-4F60-BA84-39EBC832B321}</UniqueIdentifier>
     </Filter>
-    <Filter Include="Header Files\Transport\Miniport">
-      <UniqueIdentifier>{4A8F2D63-9C1B-4E77-A3D5-6B2C8E0F4A91}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="Header Files\Transport\Slot">
-      <UniqueIdentifier>{B5E1C734-2D8A-4A19-8F6C-1E3D5A7B9C24}</UniqueIdentifier>
-    </Filter>
     <Filter Include="Driver Files">
       <UniqueIdentifier>{8E41214B-6785-4CFE-B992-037D68949A14}</UniqueIdentifier>
       <Extensions>inf;inv;inx;mof;mc;</Extensions>
@@ -71,8 +65,11 @@
     </Inf>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="control\file.c">
-      <Filter>Source Files\Control</Filter>
+    <ClCompile Include="bus\bus.c">
+      <Filter>Source Files\Bus</Filter>
+    </ClCompile>
+    <ClCompile Include="bus\disk.c">
+      <Filter>Source Files\Bus</Filter>
     </ClCompile>
     <ClCompile Include="control\ioctl.c">
       <Filter>Source Files\Control</Filter>
@@ -80,13 +77,13 @@
     <ClCompile Include="control\media\section.c">
       <Filter>Source Files\Control\Media</Filter>
     </ClCompile>
+    <ClCompile Include="control\message.c">
+      <Filter>Source Files\Control</Filter>
+    </ClCompile>
     <ClCompile Include="core\memory.c">
       <Filter>Source Files\Core</Filter>
     </ClCompile>
     <ClCompile Include="device\device.c">
-      <Filter>Source Files\Device</Filter>
-    </ClCompile>
-    <ClCompile Include="device\friendly_name.c">
       <Filter>Source Files\Device</Filter>
     </ClCompile>
     <ClCompile Include="driver\main.c">
@@ -95,25 +92,31 @@
     <ClCompile Include="session\session.c">
       <Filter>Source Files\Session</Filter>
     </ClCompile>
+    <ClCompile Include="transport\miniport.c">
+      <Filter>Source Files\Transport</Filter>
+    </ClCompile>
     <ClCompile Include="transport\runtime.c">
       <Filter>Source Files\Transport</Filter>
     </ClCompile>
-    <ClCompile Include="transport\miniport\miniport.c">
-      <Filter>Source Files\Transport\Miniport</Filter>
-    </ClCompile>
-    <ClCompile Include="transport\slot\slot.c">
-      <Filter>Source Files\Transport\Slot</Filter>
+    <ClCompile Include="transport\slot.c">
+      <Filter>Source Files\Transport</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="control\file.h">
-      <Filter>Header Files\Control</Filter>
+    <ClInclude Include="bus\bus.h">
+      <Filter>Header Files\Bus</Filter>
+    </ClInclude>
+    <ClInclude Include="bus\disk.h">
+      <Filter>Header Files\Bus</Filter>
     </ClInclude>
     <ClInclude Include="control\ioctl.h">
       <Filter>Header Files\Control</Filter>
     </ClInclude>
     <ClInclude Include="control\media\section.h">
       <Filter>Header Files\Control\Media</Filter>
+    </ClInclude>
+    <ClInclude Include="control\message.h">
+      <Filter>Header Files\Control</Filter>
     </ClInclude>
     <ClInclude Include="core\defs.h">
       <Filter>Header Files\Core</Filter>
@@ -124,20 +127,17 @@
     <ClInclude Include="device\device.h">
       <Filter>Header Files\Device</Filter>
     </ClInclude>
-    <ClInclude Include="device\friendly_name.h">
-      <Filter>Header Files\Device</Filter>
-    </ClInclude>
     <ClInclude Include="session\session.h">
       <Filter>Header Files\Session</Filter>
+    </ClInclude>
+    <ClInclude Include="transport\miniport.h">
+      <Filter>Header Files\Transport</Filter>
     </ClInclude>
     <ClInclude Include="transport\runtime.h">
       <Filter>Header Files\Transport</Filter>
     </ClInclude>
-    <ClInclude Include="transport\miniport\miniport.h">
-      <Filter>Header Files\Transport\Miniport</Filter>
-    </ClInclude>
-    <ClInclude Include="transport\slot\slot.h">
-      <Filter>Header Files\Transport\Slot</Filter>
+    <ClInclude Include="transport\slot.h">
+      <Filter>Header Files\Transport</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>

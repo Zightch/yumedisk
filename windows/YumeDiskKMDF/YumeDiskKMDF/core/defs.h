@@ -9,103 +9,115 @@
 /* Pool tags                                                           */
 /* ------------------------------------------------------------------ */
 
-#define CONTROL_TAG_MESSAGE 'SMYD'
-#define CONTROL_TAG_SLOT    'LSYD'
-#define CONTROL_TAG_POOL    'OPYD'
-#define CONTROL_TAG_NAME    'NMYD'
+#define CONTROL_TAG_MESSAGE 'MMYD'
+#define CONTROL_TAG_SLOT    'SMYD'
+#define CONTROL_TAG_POOL    'PMYD'
+#define CONTROL_TAG_SECTION 'CMYD'
 
 /* ------------------------------------------------------------------ */
-/* Fixed sizes and timeouts                                            */
+/* Fixed sizes, ids and periods                                        */
 /* ------------------------------------------------------------------ */
 
-/*
- * IOCTL_SCSI_MINIPORT prefix (SRB_IO_CONTROL, the 28-byte header part) and
- * the message that follows it. Both sides of the driver pair use the same
- * shared description; keep the count out of a header that includes ntddscsi.h.
- */
+/* IOCTL_SCSI_MINIPORT prefix (SRB_IO_CONTROL, the 28-byte header part). */
 #define CONTROL_IOCTL_HEADER_SIZE 28u
+
+/* One event record is cached per removal kind and disk at most. */
+#define CONTROL_MAX_DISKS         16u
+#define CONTROL_EVENT_CACHE_SIZE  (CONTROL_MAX_DISKS * 2u)
+#define CONTROL_DISK_ID_NONE      0xFFFFFFFFu
 
 #define CONTROL_WATCHDOG_PERIOD_MS 10000u
 
-/* KeQueryInterruptTime is in 100 ns units. */
+/* KeQueryInterruptTime is in 100 ns units: 10 seconds. */
 #define CONTROL_HEARTBEAT_TIMEOUT_100NS (10ull * 1000ull * 1000ull * 10ull)
 
-#define CONTROL_TARGET_NONE 0xFFFFFFFFu
+/* Delay before the start observer looks at a child's devnode again. */
+#define CONTROL_START_POLL_MS 200u
+
+/* Hardware id / device id written into every child PDO. */
+#define CONTROL_CHILD_HARDWARE_ID L"YumeDisk\\SCSIAdapter"
 
 /* ------------------------------------------------------------------ */
-/* Session lifecycle                                                   */
+/* Enumerations                                                        */
 /* ------------------------------------------------------------------ */
 
-typedef enum _CTRL_SESSION_STATE {
+typedef enum _CONTROL_SESSION_STATE {
     ControlSessionInvalid = 0,
     ControlSessionActive,
     ControlSessionClosing,
     ControlSessionClosed
-} CTRL_SESSION_STATE;
+} CONTROL_SESSION_STATE;
+
+/* Phase advances in one direction: Starting -> Ready -> Stopping -> Free.
+   EjectPending is the safe-eject attempt that ran out of budget. */
+typedef enum _CONTROL_DISK_PHASE {
+    ControlDiskFree = 0,
+    ControlDiskStarting,
+    ControlDiskReady,
+    ControlDiskStopping,
+    ControlDiskEjectPending,
+    ControlDiskRemoving
+} CONTROL_DISK_PHASE;
+
+typedef enum _CONTROL_STOP_KIND {
+    ControlStopNone = 0,
+    ControlStopCold,
+    ControlStopEject,
+    ControlStopExternal     /* adapter stopped without a command from us */
+} CONTROL_STOP_KIND;
+
+typedef enum _CONTROL_SLOT_KIND {
+    ControlSlotReadBatch = 0,
+    ControlSlotWriteBatch,
+    ControlSlotCancel,
+    ControlSlotEvent,
+    ControlSlotWatch
+} CONTROL_SLOT_KIND;
 
 /* ------------------------------------------------------------------ */
-/* Per-target control-side state (state table, one lock per target)     */
+/* Forward declarations                                                */
 /* ------------------------------------------------------------------ */
 
-/*
- * The KMDF side only owns the friendly name registered ahead of a create.
- * Lifecycle, generation and the event channel belong to the miniport, never
- * here.
- */
-typedef struct _CTRL_TARGET_STATE {
-    KSPIN_LOCK Lock;
-    BOOLEAN NamePending;
-    WCHAR FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
-} CTRL_TARGET_STATE;
-
-typedef struct _CTRL_DEVICE {
-    WDFDEVICE Device;
-    PDRIVER_OBJECT DriverObject;
-    PVOID NotificationEntry;
-    CTRL_TARGET_STATE Targets[YUMEDISK_MAX_TARGETS];
-} CTRL_DEVICE, *PCTRL_DEVICE;
-
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CTRL_DEVICE, ControlGetDeviceContext)
-
-typedef struct _CTRL_SESSION CTRL_SESSION, *PCTRL_SESSION;
-typedef struct _CTRL_SLOT CTRL_SLOT, *PCTRL_SLOT;
+typedef struct _CONTROL_DEVICE CONTROL_DEVICE, *PCONTROL_DEVICE;
+typedef struct _CONTROL_SESSION CONTROL_SESSION, *PCONTROL_SESSION;
+typedef struct _CONTROL_DISK CONTROL_DISK, *PCONTROL_DISK;
+typedef struct _CONTROL_RUNTIME CONTROL_RUNTIME, *PCONTROL_RUNTIME;
+typedef struct _CONTROL_SLOT CONTROL_SLOT, *PCONTROL_SLOT;
 
 /* ------------------------------------------------------------------ */
 /* Async slot owner                                                    */
 /* ------------------------------------------------------------------ */
 
-struct _CTRL_SLOT {
+struct _CONTROL_SLOT {
     LIST_ENTRY Link;
-    struct _CTRL_RUNTIME *Runtime;
-    PCTRL_SESSION Session;
+    PCONTROL_RUNTIME Runtime;
+    PCONTROL_SESSION Session;
+    PCONTROL_DISK Disk;
+    ULONG64 DiskGeneration;
     WDFREQUEST Request;
     ULONG64 Token;
     ULONG_PTR Information;
-    BOOLEAN EventSlot;
+    CONTROL_SLOT_KIND Kind;
 };
 
 /* ------------------------------------------------------------------ */
-/* Transport runtime (AdapterLock)                                     */
+/* Transport runtime (RuntimeLock)                                     */
 /* ------------------------------------------------------------------ */
 
-typedef struct _CTRL_RUNTIME {
+typedef struct _CONTROL_RUNTIME {
     /*
-     * AdapterLock: the slot free list and the runtime's own state only.
-     * Never held across a miniport call, a completion, or a copy.
+     * RuntimeLock: the slot free list and the runtime's own state only.
+     * Never held across a miniport call, a completion or a copy.
      */
     KSPIN_LOCK Lock;
 
-    /*
-     * Unbounded slot set: completed slots are cached here for reuse, and a
-     * new slot is allocated when the list is empty. No admission cap; the
-     * close path still waits on InFlightRequests/PendingSlots/ActiveSlots.
-     */
     LIST_ENTRY FreeSlots;
 
     /*
-     * Counters are the fast path: atomic increments at admission and
-     * atomic decrements on the completion that owns the admission. The
-     * close path waits on the aggregate event these counters signal.
+     * InFlightRequests counts synchronous commands, PendingSlots counts
+     * endpoint submissions that have not been released yet and ActiveSlots
+     * counts the same submissions from admission to release. The close path
+     * waits until all three are zero.
      */
     volatile LONG InFlightRequests;
     volatile LONG PendingSlots;
@@ -114,84 +126,592 @@ typedef struct _CTRL_RUNTIME {
     KEVENT InFlightEvent;
     KEVENT SlotsEvent;
     KEVENT ActiveEvent;
-
-    /*
-     * Aggregate of the three counters: set by the decrement that leaves all
-     * three at zero. The close path waits on this one event and rechecks the
-     * counters; the per-counter events above stay as each counter's own
-     * advance signal.
-     */
     KEVENT DrainedEvent;
 
     volatile LONG64 NextToken;
+} CONTROL_RUNTIME;
 
-    /* Miniport identity, set by ControlMiniportOpen, cleared by close. */
-    PFILE_OBJECT MiniportFileObject;
+/* ------------------------------------------------------------------ */
+/* Session event cache (one record per kind and disk)                  */
+/* ------------------------------------------------------------------ */
+
+typedef struct _CONTROL_EVENT_CACHE_ENTRY {
+    BOOLEAN Used;
+    YUMEDISK_DISK_EVENT Record;
+} CONTROL_EVENT_CACHE_ENTRY;
+
+/* ------------------------------------------------------------------ */
+/* Per-disk node                                                       */
+/* ------------------------------------------------------------------ */
+
+struct _CONTROL_DISK {
+    PCONTROL_SESSION Session;
+    ULONG Id;
+    ULONG64 Generation;
+    CONTROL_DISK_PHASE Phase;
+    CONTROL_STOP_KIND StopKind;
+    ULONG EjectAttempt;
+    BOOLEAN Broken;
+
+    /* Child device (PDO reported through the child list). */
+    WDFDEVICE ChildDevice;
+    PDEVICE_OBJECT ChildPdo;
+    BOOLEAN ChildReported;
+    BOOLEAN ChildMissing;
+    BOOLEAN ChildGone;
+    KEVENT ChildGoneEvent;
+
+    /* Child start observation: settled by the observer work item or the
+       child cleanup callback, never by a timeout. */
+    BOOLEAN StartSettled;
+    NTSTATUS StartStatus;
+    KEVENT StartEvent;
+
+    /* Miniport instance and control endpoint of this child adapter. */
+    /* Referenced storport device object; no file object is held. */
     PDEVICE_OBJECT MiniportDeviceObject;
-} CTRL_RUNTIME, *PCTRL_RUNTIME;
+    ULONG64 SubmitRoutine;
+    ULONG64 MiniportContext;
+    BOOLEAN EndpointAttached;
+
+    /* Endpoint submissions that are inside SubmitRoutine right now, and
+       synchronous commands that are inside the adapter's IOCTL. The removal
+       path clears Phase first, waits for both to reach zero, and only then
+       calls RemoveUnit/Detach, so no call can land on an adapter that is
+       going away. */
+    volatile LONG SubmitRefs;
+    KEVENT SubmitDoneEvent;
+    volatile LONG SyncRefs;
+    KEVENT SyncDoneEvent;
+
+    /* UnitWatch (WatchUnitStop) token and its completion. */
+    BOOLEAN WatchPending;
+    NTSTATUS WatchStatus;
+    KEVENT WatchEvent;
+
+    /* Internal event submission: one outstanding per disk, written into a
+       KMDF-owned record buffer. */
+    PUCHAR EventBuffer;
+    BOOLEAN EventArmed;
+    ULONG64 EventSlotId;
+
+    WDFWORKITEM FinalizeWorkItem;
+};
 
 /* ------------------------------------------------------------------ */
 /* Session                                                             */
 /* ------------------------------------------------------------------ */
 
-struct _CTRL_SESSION {
+struct _CONTROL_SESSION {
     /*
-     * SessionLock: lifecycle state, SessionId, the endpoint generation and
-     * the session-wide event submission. It is never nested with the
-     * AdapterLock or a TargetLock.
+     * Lock: lifecycle state, the disk table, the session-wide event
+     * submission and the event cache. Never held across a miniport call,
+     * a PnP wait or a request completion.
      */
     KSPIN_LOCK Lock;
 
-    /*
-     * The event channel is session wide: at most one posted event slot
-     * request is outstanding for the whole session. EventRequest is that
-     * request, under Lock.
-     */
-    WDFREQUEST EventRequest;
-
-    CTRL_SESSION_STATE State;
+    CONTROL_SESSION_STATE State;
     ULONGLONG SessionId;
+    WDFDEVICE Device;
+    WDFFILEOBJECT FileObject;
     volatile LONG64 LastHeartbeat;
-
-    KEVENT CloseDoneEvent;
 
     WDFTIMER WatchdogTimer;
     WDFWORKITEM CloseWorkItem;
+    KEVENT CloseDoneEvent;
+
+    CONTROL_DISK Disks[CONTROL_MAX_DISKS];
+    ULONG64 NextGeneration;
+
+    /* Application event slot: one outstanding per session. */
+    WDFREQUEST EventRequest;
+    PVOID EventVa;
+    ULONG EventCapacity;
+    ULONG64 EventSlotId;
+    ULONG64 NextEventSlotId;
+
+    CONTROL_EVENT_CACHE_ENTRY EventCache[CONTROL_EVENT_CACHE_SIZE];
+
+    CONTROL_RUNTIME Runtime;
+
+    /* Control-plane transactions in flight (create, remove, eject
+       finalize). Close flips the state first and then waits for zero. */
+    volatile LONG ControlOps;
+    KEVENT ControlOpsDoneEvent;
+
+    /* Start observer references: the work item holds one while it touches
+       the table, the close path waits for zero before the context dies. */
+    volatile LONG PollRefs;
+    KEVENT PollDoneEvent;
+};
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONTROL_SESSION, ControlGetSessionContext)
+
+/* ------------------------------------------------------------------ */
+/* Bus device                                                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct _CONTROL_DEVICE {
     WDFDEVICE Device;
+    WDFCHILDLIST ChildList;
 
-    /* Endpoint handed to the miniport by AttachControl, under Lock. */
-    ULONG64 SubmitRoutine;
-    ULONG64 MiniportContext;
-    BOOLEAN EndpointAttached;
+    KSPIN_LOCK Lock;
+    PCONTROL_SESSION Session;
 
-    /*
-     * Result of the last DetachControl this session sent, under Lock. A
-     * failure means the miniport may still hold the endpoint; it is kept
-     * across close so the DEVICE_BUSY the next AttachControl sees has a
-     * recorded cause.
-     */
-    NTSTATUS DetachStatus;
+    /* Every child device context created lives until its cleanup callback
+       runs; the parent device outlives all of them. */
+    volatile LONG ChildrenAlive;
+    KEVENT ChildrenEvent;
 
-    CTRL_RUNTIME Runtime;
-};
+    WDFTIMER StartTimer;
+    WDFWORKITEM StartWorkItem;
+    KEVENT BusStartedEvent;
+    BOOLEAN BusStarted;
+    BOOLEAN Shutdown;
+} CONTROL_DEVICE, *PCONTROL_DEVICE;
 
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CTRL_SESSION, ControlGetSessionContext)
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONTROL_DEVICE, ControlGetDeviceContext)
 
 /* ------------------------------------------------------------------ */
-/* GUIDs used by the control device                                    */
+/* Child identification and context                                    */
 /* ------------------------------------------------------------------ */
 
-/* {2accfe60-c130-11d2-b082-00a0c91efb8b} GUID_DEVINTERFACE_STORAGEPORT */
-static const GUID CONTROL_GUID_STORAGEPORT = {
-    0x2accfe60, 0xc130, 0x11d2, { 0xb0, 0x82, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
-};
+typedef struct _CONTROL_CHILD_ID {
+    WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER Header;
+    ULONG DiskId;
+    ULONG Reserved;
+    ULONG64 Generation;
+} CONTROL_CHILD_ID, *PCONTROL_CHILD_ID;
 
-/* {53f56307-b6bf-11d0-94f2-00a0c91efb8b} GUID_DEVINTERFACE_DISK */
-static const GUID CONTROL_GUID_DISK_INTERFACE = {
-    0x53f56307, 0xb6bf, 0x11d0, { 0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
-};
+typedef struct _CONTROL_CHILD {
+    PCONTROL_DEVICE Device;
+    WDFDEVICE Child;
+    ULONG DiskId;
+    ULONG64 Generation;
+} CONTROL_CHILD, *PCONTROL_CHILD;
 
-/* {cb3a4004-46f0-11d0-b08f-00609713053f} GUID_DEVICE_INTERFACE_ARRIVAL */
-static const GUID CONTROL_GUID_INTERFACE_ARRIVAL = {
-    0xcb3a4004, 0x46f0, 0x11d0, { 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f }
-};
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONTROL_CHILD, ControlGetChildContext)
+
+/* Finalize work item context: names the disk the item belongs to. */
+typedef struct _CONTROL_DISK_WORK {
+    PCONTROL_DISK Disk;
+} CONTROL_DISK_WORK, *PCONTROL_DISK_WORK;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONTROL_DISK_WORK, ControlGetDiskWorkContext)
+
+/* ------------------------------------------------------------------ */
+/* core/memory.c                                                       */
+/* ------------------------------------------------------------------ */
+
+PVOID
+ControlAllocate(
+    _In_ SIZE_T Bytes,
+    _In_ ULONG Tag);
+
+VOID
+ControlFree(
+    _In_ PVOID Memory);
+
+/* ------------------------------------------------------------------ */
+/* control/message.c                                                   */
+/* ------------------------------------------------------------------ */
+
+PVOID
+ControlMessageAllocate(
+    _In_ ULONG MessageSize);
+
+VOID
+ControlMessageFree(
+    _In_ PVOID Buffer);
+
+PYUMEDISK_MESSAGE
+ControlMessageAt(
+    _In_ PVOID Buffer);
+
+VOID
+ControlMessageInit(
+    _Inout_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize,
+    _In_ ULONG Command,
+    _In_ ULONGLONG SessionId,
+    _In_ ULONG TargetId,
+    _In_ ULONG PayloadLength);
+
+NTSTATUS
+ControlMessageValidateEnvelope(
+    _In_ const YUMEDISK_HEADER *Header,
+    _In_ ULONG InputLength,
+    _Out_ PULONG PayloadLength);
+
+NTSTATUS
+ControlMessageRetrieveOutputMapping(
+    _In_ WDFREQUEST Request,
+    _Out_ PVOID *SystemAddress,
+    _Out_ PULONG Capacity);
+
+/* ------------------------------------------------------------------ */
+/* control/media/section.c                                             */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS
+ControlSectionReference(
+    _In_ ULONG64 UserHandle,
+    _In_ ULONGLONG DiskSizeBytes,
+    _Out_ PVOID *SectionObject);
+
+VOID
+ControlSectionRelease(
+    _In_ PVOID SectionObject);
+
+/* ------------------------------------------------------------------ */
+/* transport/miniport.c                                                */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS
+ControlMiniportOpenForPdo(
+    _In_ PDEVICE_OBJECT ChildPdo,
+    _Out_ PDEVICE_OBJECT *DeviceObject);
+
+VOID
+ControlMiniportClose(
+    _In_ PCONTROL_DISK Disk);
+
+NTSTATUS
+ControlMiniportAttach(
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONGLONG SessionId);
+
+NTSTATUS
+ControlMiniportDetach(
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONGLONG SessionId);
+
+NTSTATUS
+ControlMiniportSend(
+    _In_ PCONTROL_DISK Disk,
+    _Inout_ PVOID Buffer,
+    _In_ ULONG MessageSize);
+
+NTSTATUS
+ControlMiniportCall(
+    _In_ PCONTROL_DISK Disk,
+    _Inout_ PVOID Buffer,
+    _In_ ULONG MessageSize);
+
+/* ------------------------------------------------------------------ */
+/* transport/runtime.c                                                 */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS
+ControlRuntimeInitialize(
+    _In_ PCONTROL_RUNTIME Runtime);
+
+VOID
+ControlRuntimeTeardown(
+    _In_ PCONTROL_RUNTIME Runtime);
+
+NTSTATUS
+ControlRuntimeAdmitSlot(
+    _In_ PCONTROL_SESSION Session);
+
+VOID
+ControlRuntimeReleaseSlot(
+    _In_ PCONTROL_RUNTIME Runtime);
+
+NTSTATUS
+ControlRuntimeAdmitInFlight(
+    _In_ PCONTROL_SESSION Session);
+
+VOID
+ControlRuntimeReleaseInFlight(
+    _In_ PCONTROL_RUNTIME Runtime);
+
+PCONTROL_SLOT
+ControlSlotAcquire(
+    _In_ PCONTROL_RUNTIME Runtime,
+    _In_ ULONG64 Token);
+
+VOID
+ControlSlotReturn(
+    _In_ PCONTROL_RUNTIME Runtime,
+    _In_ PCONTROL_SLOT Slot);
+
+VOID
+ControlRuntimeWaitDrained(
+    _In_ PCONTROL_RUNTIME Runtime);
+
+/* ------------------------------------------------------------------ */
+/* transport/slot.c                                                    */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS
+ControlSlotSubmit(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ WDFREQUEST Request,
+    _In_ PVOID MessageBuffer,
+    _In_ ULONG MessageSize,
+    _In_ CONTROL_SLOT_KIND Kind,
+    _In_ ULONG_PTR Information);
+
+NTSTATUS
+ControlSlotSubmitWatch(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk);
+
+VOID
+ControlSlotComplete(
+    _In_ UINT64 CompletionContext,
+    _In_ UINT64 Token,
+    _In_ LONG Status);
+
+/* ------------------------------------------------------------------ */
+/* session/session.c                                                   */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS
+ControlSessionOpen(
+    _In_ PCONTROL_SESSION Session,
+    _In_ WDFDEVICE Device,
+    _In_ WDFFILEOBJECT FileObject);
+
+VOID
+ControlSessionClose(
+    _In_ PCONTROL_SESSION Session);
+
+VOID
+ControlSessionHeartbeat(
+    _In_ PCONTROL_SESSION Session);
+
+CONTROL_SESSION_STATE
+ControlSessionGetState(
+    _In_ PCONTROL_SESSION Session);
+
+NTSTATUS
+ControlSessionStateStatus(
+    _In_ CONTROL_SESSION_STATE State);
+
+ULONGLONG
+ControlSessionGetId(
+    _In_ PCONTROL_SESSION Session);
+
+PCONTROL_DISK
+ControlSessionFindDisk(
+    _In_ PCONTROL_SESSION Session,
+    _In_ ULONG TargetId);
+
+/*
+ * Control-plane admission. The state is read, the operation is counted, the
+ * state is read again; close flips the state first, so any operation that
+ * slipped in releases its count and fails.
+ */
+NTSTATUS
+ControlSessionBeginOp(
+    _In_ PCONTROL_SESSION Session);
+
+VOID
+ControlSessionEndOp(
+    _In_ PCONTROL_SESSION Session);
+
+VOID
+ControlSessionWaitOps(
+    _In_ PCONTROL_SESSION Session);
+
+VOID
+ControlSessionPostEventSlot(
+    _In_ PCONTROL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input);
+
+VOID
+ControlSessionArmEvents(
+    _In_ PCONTROL_SESSION Session);
+
+VOID
+ControlSessionDeliverEvent(
+    _In_ PCONTROL_SESSION Session,
+    _In_ const YUMEDISK_DISK_EVENT *Record);
+
+VOID
+ControlSessionCacheEvent(
+    _In_ PCONTROL_SESSION Session,
+    _In_ const YUMEDISK_DISK_EVENT *Record);
+
+VOID
+ControlSessionNoteStopPending(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ const YUMEDISK_DISK_EVENT *Record);
+
+VOID
+ControlSessionRemoveAllDisks(
+    _In_ PCONTROL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input);
+
+VOID
+ControlSessionRequestClose(
+    _In_ PCONTROL_SESSION Session);
+
+/* Completion entry points used by transport/slot.c. */
+VOID
+ControlSessionWatchComplete(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
+    _In_ NTSTATUS Status);
+
+VOID
+ControlSessionEventComplete(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
+    _In_ NTSTATUS Status);
+
+/* ------------------------------------------------------------------ */
+/* bus/bus.c                                                           */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS
+ControlBusInitialize(
+    _In_ PCONTROL_DEVICE Device);
+
+VOID
+ControlBusTeardown(
+    _In_ PCONTROL_DEVICE Device);
+
+VOID
+ControlBusStartWorkItem(
+    _In_ PCONTROL_DEVICE Device);
+
+NTSTATUS
+ControlBusReportChild(
+    _In_ PCONTROL_DEVICE Device,
+    _In_ PCONTROL_DISK Disk);
+
+VOID
+ControlBusRemoveChild(
+    _In_ PCONTROL_DEVICE Device,
+    _In_ PCONTROL_DISK Disk);
+
+VOID
+ControlBusRemoveAllChildren(
+    _In_ PCONTROL_DEVICE Device);
+
+VOID
+ControlBusChildCleanup(
+    _In_ WDFOBJECT Object);
+
+NTSTATUS
+ControlEvtChildListCreateDevice(
+    _In_ WDFCHILDLIST ChildList,
+    _In_ PWDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER IdentificationDescription,
+    _In_ PWDFDEVICE_INIT ChildInit);
+
+/* ------------------------------------------------------------------ */
+/* bus/disk.c                                                          */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS
+ControlDiskAllocate(
+    _In_ PCONTROL_SESSION Session,
+    _In_ ULONG DiskId,
+    _In_ ULONG64 Generation,
+    _Out_ PCONTROL_DISK *Disk);
+
+VOID
+ControlDiskRelease(
+    _In_ PCONTROL_DISK Disk);
+
+/* Wait until no endpoint submission is inside SubmitRoutine. PASSIVE only. */
+VOID
+ControlDiskWaitSubmits(
+    _In_ PCONTROL_DISK Disk);
+
+/* Wait until no synchronous command is inside the adapter. PASSIVE only. */
+VOID
+ControlDiskWaitSync(
+    _In_ PCONTROL_DISK Disk);
+
+VOID
+ControlDiskCreate(
+    _In_ PCONTROL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input);
+
+VOID
+ControlDiskRemove(
+    _In_ PCONTROL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input);
+
+NTSTATUS
+ControlDiskColdRemove(
+    _In_ PCONTROL_DISK Disk,
+    _In_ BOOLEAN WaitForChild,
+    _In_ BOOLEAN AllowStarting);
+
+VOID
+ControlDiskFinalizeEject(
+    _In_ PCONTROL_DISK Disk);
+
+VOID
+ControlDiskFinalizeExternal(
+    _In_ PCONTROL_DISK Disk);
+
+VOID
+ControlDiskEmitTargetRemoved(
+    _In_ PCONTROL_DISK Disk);
+
+NTSTATUS
+ControlDiskForwardSync(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ ULONG InputSize,
+    _In_ WDFREQUEST Request);
+
+PVOID
+ControlDiskBuildForward(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ ULONG InputSize);
+
+/* ------------------------------------------------------------------ */
+/* control/ioctl.c                                                     */
+/* ------------------------------------------------------------------ */
+
+VOID
+ControlEvtIoDeviceControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ size_t InputBufferLength,
+    _In_ ULONG IoControlCode);
+
+/* ------------------------------------------------------------------ */
+/* device/device.c                                                     */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS
+ControlDeviceCreate(
+    _In_ PWDFDEVICE_INIT DeviceInit,
+    _Out_ WDFDEVICE *Device);
+
+VOID
+ControlEvtFileCreate(
+    _In_ WDFDEVICE Device,
+    _In_ WDFREQUEST Request,
+    _In_ WDFFILEOBJECT FileObject);
+
+VOID
+ControlEvtFileCleanup(
+    _In_ WDFFILEOBJECT FileObject);
+
+VOID
+ControlEvtFileClose(
+    _In_ WDFFILEOBJECT FileObject);
+
+VOID
+ControlEvtDeviceCleanup(
+    _In_ WDFOBJECT Object);

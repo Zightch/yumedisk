@@ -1,7 +1,5 @@
 /*++
     scsi/sense.c - SRB 状态映射与固定格式 sense。
-
-    映射表见 2026-12-07-driver-protocol-contract.md §8.3。
 --*/
 
 #include "../core/defs.h"
@@ -70,6 +68,11 @@ YdSrbSetStatus(
         YdSrbFailSense(Srb, SRB_STATUS_NO_DEVICE, 0x02, 0x00, 0x00);
         break;
 
+    case STATUS_DEVICE_NOT_READY:
+        /* 媒体不在 / 单元已停止：LOGICAL UNIT NOT READY, MEDIUM NOT PRESENT。 */
+        YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x02, 0x3A, 0x00);
+        break;
+
     case STATUS_BUFFER_TOO_SMALL:
     case STATUS_INVALID_PARAMETER:
     case STATUS_INVALID_DEVICE_REQUEST:
@@ -87,7 +90,6 @@ YdSrbNotifyComplete(
     _Inout_ YD_ADAPTER *Adapter,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
 {
-    YD_TRACE_ARG2("SRB:nfy", SrbGetSrbStatus(Srb), SrbGetScsiStatus(Srb));
     StorPortNotification(RequestComplete, Adapter->StorPortHandle, Srb);
 }
 
@@ -97,7 +99,6 @@ YdSrbComplete(
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
     _In_ NTSTATUS Status)
 {
-    YD_TRACE_ARG2("SRB:done", Status, SrbGetSrbFunction(Srb));
     YdSrbSetStatus(Srb, Status);
     StorPortNotification(RequestComplete, Adapter->StorPortHandle, Srb);
 }

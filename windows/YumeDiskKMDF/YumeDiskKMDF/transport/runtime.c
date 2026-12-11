@@ -15,7 +15,7 @@
 static
 BOOLEAN
 ControlRuntimeIsDrained(
-    _In_ PCTRL_RUNTIME Runtime)
+    _In_ PCONTROL_RUNTIME Runtime)
 {
     return (Runtime->InFlightRequests == 0) &&
            (Runtime->PendingSlots == 0) &&
@@ -25,12 +25,12 @@ ControlRuntimeIsDrained(
 static
 VOID
 ControlRuntimeSignalIfDrained(
-    _In_ PCTRL_RUNTIME Runtime)
+    _In_ PCONTROL_RUNTIME Runtime)
 {
     /*
      * Every decrement calls this after the decrement. InterlockedDecrement is
      * a full barrier, so the reads below follow it; when a decrement leaves
-     * all three counters at zero, the other counters reached zero before it
+     * all three counters at zero the other counters reached zero before it
      * and are observed here, so the final state always produces one
      * KeSetEvent. Admissions stop before the close path waits, so no counter
      * can rise again once this fires.
@@ -42,7 +42,7 @@ ControlRuntimeSignalIfDrained(
 
 NTSTATUS
 ControlRuntimeInitialize(
-    _In_ PCTRL_RUNTIME Runtime)
+    _In_ PCONTROL_RUNTIME Runtime)
 {
     KeInitializeSpinLock(&Runtime->Lock);
     InitializeListHead(&Runtime->FreeSlots);
@@ -57,15 +57,12 @@ ControlRuntimeInitialize(
     Runtime->ActiveSlots = 0;
     Runtime->NextToken = 0;
 
-    Runtime->MiniportFileObject = NULL;
-    Runtime->MiniportDeviceObject = NULL;
-
     return STATUS_SUCCESS;
 }
 
 VOID
 ControlRuntimeTeardown(
-    _In_ PCTRL_RUNTIME Runtime)
+    _In_ PCONTROL_RUNTIME Runtime)
 {
     LIST_ENTRY freed;
     KIRQL oldIrql;
@@ -78,9 +75,9 @@ ControlRuntimeTeardown(
     KeReleaseSpinLock(&Runtime->Lock, oldIrql);
 
     while (!IsListEmpty(&freed)) {
-        CTRL_SLOT *slot;
+        PCONTROL_SLOT slot;
 
-        slot = CONTAINING_RECORD(RemoveHeadList(&freed), CTRL_SLOT, Link);
+        slot = CONTAINING_RECORD(RemoveHeadList(&freed), CONTROL_SLOT, Link);
         ControlFree(slot);
     }
     InitializeListHead(&Runtime->FreeSlots);
@@ -88,9 +85,9 @@ ControlRuntimeTeardown(
 
 NTSTATUS
 ControlRuntimeAdmitSlot(
-    _In_ PCTRL_SESSION Session)
+    _In_ PCONTROL_SESSION Session)
 {
-    CTRL_SESSION_STATE state;
+    CONTROL_SESSION_STATE state;
 
     state = ControlSessionGetState(Session);
     if (state != ControlSessionActive) {
@@ -111,7 +108,7 @@ ControlRuntimeAdmitSlot(
 
 VOID
 ControlRuntimeReleaseSlot(
-    _In_ PCTRL_RUNTIME Runtime)
+    _In_ PCONTROL_RUNTIME Runtime)
 {
     if (InterlockedDecrement(&Runtime->PendingSlots) == 0) {
         KeSetEvent(&Runtime->SlotsEvent, IO_NO_INCREMENT, FALSE);
@@ -125,9 +122,9 @@ ControlRuntimeReleaseSlot(
 
 NTSTATUS
 ControlRuntimeAdmitInFlight(
-    _In_ PCTRL_SESSION Session)
+    _In_ PCONTROL_SESSION Session)
 {
-    CTRL_SESSION_STATE state;
+    CONTROL_SESSION_STATE state;
 
     state = ControlSessionGetState(Session);
     if (state != ControlSessionActive) {
@@ -147,7 +144,7 @@ ControlRuntimeAdmitInFlight(
 
 VOID
 ControlRuntimeReleaseInFlight(
-    _In_ PCTRL_RUNTIME Runtime)
+    _In_ PCONTROL_RUNTIME Runtime)
 {
     if (InterlockedDecrement(&Runtime->InFlightRequests) == 0) {
         KeSetEvent(&Runtime->InFlightEvent, IO_NO_INCREMENT, FALSE);
@@ -155,23 +152,25 @@ ControlRuntimeReleaseInFlight(
     ControlRuntimeSignalIfDrained(Runtime);
 }
 
-CTRL_SLOT *
+PCONTROL_SLOT
 ControlSlotAcquire(
-    _In_ PCTRL_RUNTIME Runtime)
+    _In_ PCONTROL_RUNTIME Runtime,
+    _In_ ULONG64 Token)
 {
     KIRQL oldIrql;
     PLIST_ENTRY entry;
-    CTRL_SLOT *slot = NULL;
+    PCONTROL_SLOT slot = NULL;
 
     KeAcquireSpinLock(&Runtime->Lock, &oldIrql);
     if (!IsListEmpty(&Runtime->FreeSlots)) {
         entry = RemoveHeadList(&Runtime->FreeSlots);
-        slot = CONTAINING_RECORD(entry, CTRL_SLOT, Link);
+        slot = CONTAINING_RECORD(entry, CONTROL_SLOT, Link);
     }
     KeReleaseSpinLock(&Runtime->Lock, oldIrql);
 
     if (slot == NULL) {
-        slot = (CTRL_SLOT *)ControlAllocate(sizeof(*slot), CONTROL_TAG_POOL);
+        slot = (PCONTROL_SLOT)ControlAllocate(sizeof(*slot),
+                                              CONTROL_TAG_POOL);
         if (slot == NULL) {
             return NULL;
         }
@@ -180,25 +179,30 @@ ControlSlotAcquire(
         InitializeListHead(&slot->Link);
     }
 
-    slot->Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
-    if (slot->Token == 0) {
-        slot->Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
+    if (Token == 0) {
+        Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
+        if (Token == 0) {
+            Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
+        }
     }
+    slot->Token = Token;
 
     return slot;
 }
 
 VOID
 ControlSlotReturn(
-    _In_ PCTRL_RUNTIME Runtime,
-    _In_ PCTRL_SLOT Slot)
+    _In_ PCONTROL_RUNTIME Runtime,
+    _In_ PCONTROL_SLOT Slot)
 {
     KIRQL oldIrql;
 
     Slot->Request = NULL;
     Slot->Session = NULL;
+    Slot->Disk = NULL;
+    Slot->DiskGeneration = 0;
     Slot->Information = 0;
-    Slot->EventSlot = FALSE;
+    Slot->Kind = ControlSlotReadBatch;
 
     KeAcquireSpinLock(&Runtime->Lock, &oldIrql);
     InsertTailList(&Runtime->FreeSlots, &Slot->Link);
@@ -207,13 +211,13 @@ ControlSlotReturn(
 
 VOID
 ControlRuntimeWaitDrained(
-    _In_ PCTRL_RUNTIME Runtime)
+    _In_ PCONTROL_RUNTIME Runtime)
 {
     /*
      * The advancer is the completion path that decrements a counter; the
      * decrement that leaves all three at zero sets DrainedEvent. Clear first,
-     * then recheck both the event and the counters, so a set that lands
-     * between the two reads cannot be lost.
+     * then recheck the event and the counters, so a set that lands between
+     * the two reads cannot be lost.
      */
     for (;;) {
         if (ControlRuntimeIsDrained(Runtime)) {

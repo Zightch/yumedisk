@@ -8,6 +8,7 @@
 4. 建盘与拆盘失败都能回到"什么都没发生"；子设备的创建、启动、删除只发生在 KMDF 内部，失败不留子设备。
 5. 清理只有两条路径：安全弹出（系统 START STOP UNIT）与冷拔（其余全部）。不再有第三条。
 6. 盘数不设固定预置上限，只受协议与机器资源限制。
+7. 不使用 friendly name：SCSI 子适配器显示名由 INF DeviceDesc 决定为 "Yume Disk 控制器"，KMDF 为 "Yume Disk 总线"；`CreateDisk.FriendlyName` 忽略。
 7. 每块盘在建盘时确定路径模式（页/槽），StartIo 只按这个只读模式分支，不在每个 I/O 上尝试页路径、失败再退槽。
 
 ## 当前现状
@@ -22,22 +23,21 @@
 
 ## 工作内容
 
-按执行顺序：
+按执行顺序（本轮为干净重写：SCSI 与 KMDF 的源文件已清空，只保留工程文件与 INF，按下列条目从零实现）：
 
 1. KMDF 子设备管理：动态子设备列表，子设备描述携带盘 id；创建与删除、等 storport 接口出现并握手、启动失败或握手失败时回滚；无盘时列表中没有任何子设备。子设备必须设置 DeviceID（`WdfPdoInitAssignDeviceID`），否则 PnP 不建节点；报告子设备要在设备启动后（`EvtDevicePrepareHardware` 入队 work item 或在首个命令上下文），扫描回调与 `EvtDeviceAdd` 内添加都不枚举；KMDF 发起的移除调用 `WdfChildListUpdateChildDescriptionAsMissing`；启动成功以 storport 接口出现并握手为准，内核没有“子设备启动失败”的 PnP 通知（`CM_Register_Notification` 是用户态 API），失败要靠延时工作项读子 PDO 的 `DEVPKEY_Device_DevNodeStatus` / `DEVPKEY_Device_ProblemCode`（`DN_HAS_PROBLEM`）确认。
 2. SCSI 单单元改造：驱动入口即存在 bus0/target0/lun0，删除多 target 表、TargetId 解析、REPORT LUNS 多单元和建单元任务；新增 ConfigureUnit（媒体到达）、RemoveUnit（冷拔）、UnitWatch（KMDF 挂起、miniport 在单元停止时完成的异步槽）。
 3. 路径模式：建盘载荷增加显式模式位（位 0 = Page，由 PageDelivery 映射）。页路径校验 section 类型、读写权限与长度；槽路径不解析 section、不校验、不拒绝，转发 ConfigureUnit 时把 MediaSection 置 0，只等投槽批。多给的 section 不校验，正常创建。ConfigureUnit 把模式交给 miniport，单元存成只读 u8；StartIo 只按模式分支，页盘不再逐 I/O 尝试页路径或回退槽。页路径下投来的槽批仍受理并按 idle 返回，不拒绝、不报错。
 4. 每盘上下文与 Phase：`Starting → Ready → Stopping → Removing`，外加安全弹出预算耗尽后的 `EjectPending`；按盘独立，不设全局作业队列；落地拒绝矩阵（见实现细节）。
-5. 建盘事务：校验 → 分配盘 id → 登记 friendly name → 创建子设备 → 等启动与握手 → Attach → ConfigureUnit → 挂 UnitWatch → 回应用成功；任一步失败按回滚顺序撤销。
+5. 建盘事务：校验 → 分配盘 id → 创建子设备 → 等启动与握手 → Attach → ConfigureUnit → 挂 UnitWatch → 回应用成功；任一步失败按回滚顺序撤销。
 6. 冷拔路径：RemoveDisk、会话关闭、surprise removal、驱动卸载。miniport 关门、取消全部在飞读写与槽、停单元、通知总线变化，报 stopped；KMDF 标记子设备缺失，移除完成后回 RemoveDisk 的应答。
 7. 安全弹出路径：系统 START STOP UNIT。压住系统 SRB、双向关门、排空读写与媒体、投 StopPending（带 attempt）、等 AdoptStagingAck（5+3 秒预算）、成功后完成系统 SRB、停单元、报 stopped；KMDF 生成 TargetRemoved 并删子设备。
-8. 路由与数据面：转发 miniport 消息时把 `Header.TargetId` 改写为 0，把 miniport 事件里的 TargetId 改写回会话盘 id；ReadBatch/WriteBatch 按盘转发到对应子适配器的 submit routine。数据面只改这两处，批格式、槽、AIMD、页交付都不动。
-9. 事件通道：StopPending 由 miniport 产生；TargetRemoved 改由 KMDF 生成（安全弹出在单元停止时生成，外部移除在子设备清理时生成，应用主动 RemoveDisk 与会话关闭不生成）；应用没有挂起事件槽时按盘缓存一条；fan-in 的武装、跳过、静默撤销规则见实现细节。
+8. 路由与数据面：转发 miniport 消息时把 `Header.TargetId` 改写为 0；盘事件（`YUMEDISK_DISK_EVENT`）交付前把 TargetId 改写回会话盘 id；ConfigureUnit 携带 `AppTargetId`，miniport 写进读槽事件与写槽头，应用侧按自己的 TargetId 校验。ReadBatch/WriteBatch 按盘转发到对应子适配器的 submit routine。批格式、槽、AIMD、页交付都不动。
+9. 事件通道：StopPending 由 miniport 产生；TargetRemoved 改由 KMDF 生成（安全弹出在单元停止时生成，外部移除在 UnitWatch 以失败完成时生成，应用主动 RemoveDisk 与会话关闭不生成）；应用没有挂起事件槽时按盘缓存一条；fan-in 的武装、跳过、静默撤销规则见实现细节。
 10. 控制面扇出与会话关闭：AttachControl、DetachControl、心跳按会话内子适配器逐个发送；会话关闭按固定顺序冷拔全部盘、撤内部事件提交、以 `STATUS_CANCELLED` 完成应用挂起的批与事件槽。
-11. friendly name：保留。建盘入口登记在盘 id 上；磁盘对象接口到达时沿父设备链找到子适配器、反查盘 id，应用该 id 的名字；创建失败与子设备移除时撤销。不再解析 target 字节。
-12. 外部移除与心跳：设备管理器禁用或移除子适配器、驱动被系统卸载时，由子设备 cleanup 收尾并生成 TargetRemoved；心跳按子适配器发送，单个失败只把该盘标记 broken。
-13. 安装与卸载：devtidy 仍只建一个根设备、入库三个 INF；卸载时子设备随父设备由 PnP 删除；验证 purge 能清掉父设备与全部子设备。
-14. 回归与性能验收：按测试工作执行，验收数字见测试工作。
+11. 外部移除与心跳：设备管理器禁用或移除子适配器、驱动被系统卸载时，观测点是挂起的 UnitWatch 以失败完成（适配器被真正停掉时 miniport 在 AdapterStop/UnitTearDown 里完成它），KMDF 据此生成 TargetRemoved 并释放盘行；不持有 file object，否则会 veto 外部移除。若 PnP 把移除推迟到重启，适配器仍在跑，不发 TargetRemoved，应用侧按心跳失败看到 broken。心跳按子适配器发送，单个失败只把该盘标记 broken。
+12. 安装与卸载：devtidy 只建一个根设备（KMDF），SCSI 与磁盘策略 INF 只入库；卸载时先清子设备再清根设备，并清理旧的 Root\YumeDiskSCSI 实例。
+13. 回归与性能验收：按测试工作执行，验收数字见测试工作。
 
 ## 实现细节
 
@@ -88,10 +88,10 @@
 
 ### 建盘事务
 
-- 顺序：校验盘 id、盘数上限、页路径的 section（槽路径不校验）→ 分配盘 id → 在盘 id 上登记 friendly name → 添加子设备 → 等 `DN_STARTED` 与 storport 接口、握手 → AttachControl（登记 submit routine/context 与完成回调）→ ConfigureUnit（携带会话 id、几何、只读、模式与 section 对象，槽路径的 section 为 0）→ 挂 UnitWatch → 回应用成功。
+- 顺序：校验盘 id、盘数上限、页路径的 section（槽路径不校验）→ 分配盘 id → 添加子设备 → 等 `DN_STARTED` 与 storport 接口、握手 → AttachControl（登记 submit routine/context 与完成回调）→ ConfigureUnit（携带会话 id、几何、只读、模式与 section 对象，槽路径的 section 为 0）→ 挂 UnitWatch → 回应用成功。
 - `ConfigureUnit` 返回成功表示媒体就绪、总线变化已发出；磁盘对象由系统异步枚举，应用收到成功不等于盘符已出现，本轮不去等盘符。
 - section 引用：KMDF 在 ConfigureUnit 期间持有 section 对象引用，调用返回后释放；miniport 映射视图失败时不保留映射。
-- 失败回滚顺序：撤 UnitWatch → Detach → 撤销 friendly name → 子设备标记缺失 → 释放盘 id → 回错误。应用只看到成功或错误。
+- 失败回滚顺序：撤 UnitWatch → Detach → 子设备标记缺失 → 释放盘 id → 回错误。应用只看到成功或错误。
 
 ### 路径模式与页校验
 
@@ -104,7 +104,7 @@
 - 页路径下 ReadBatch/WriteBatch 仍然照常受理，按现有 idle 语义返回：批不填槽、不报错、不拒绝。页 I/O 的搬运不经过槽，但投来的槽批不是建盘失败，也不是路径错误，这个行为保持不变。
 - StartIo 分支：Page 只走视图，Slot 只走批队列。页盘不再逐 I/O 做"尝试页、失败退槽"；视图缺失或单元不在 Running 时以未就绪或取消失败，不回退到槽。
 - 拆除顺序：先关受理（单元状态离开 Running），再取消在飞读写，最后清模式与视图。StartIo 只在关卡前进入，读模式不需要锁。
-- 页盘的媒体 worker 只为页服务；槽盘不映射视图、不启动媒体 worker。
+- 页路径在 ConfigureUnit 里映射并预锁定整个视图（按磁盘大小建 MDL、`MmProbeAndLockPages`），StartIo 锁内快照、锁外拷贝、当场完成，没有媒体 worker；槽盘不映射视图。
 
 ### 两条清理路径
 
@@ -126,14 +126,14 @@
 
 - KMDF 挂起、miniport 完成；带 token，撤销后的迟到完成按 token 丢弃。
 - 完成条件：安全弹出 = 系统 STOP UNIT 已成功完成 + 媒体终止 + 读写与槽清空；冷拔 = 媒体终止 + 读写与槽清空（不涉及系统 SRB）。
-- 外部移除时 miniport 的 surprise 取消同样完成 UnitWatch；KMDF 已进入 Removing 时只做幂等检查。
+- 外部移除时 miniport 的 surprise 取消同样完成 UnitWatch（失败状态）；KMDF 已进入 Removing 时只做幂等检查。
 
 ### 事件通道
 
 - StopPending：只来自安全弹出，miniport 产生，带 attempt；KMDF 把记录里的 TargetId 改写为会话盘 id 后交给应用。
 - TargetRemoved：由 KMDF 生成，三种时点：
   1. 安全弹出在 UnitWatch 完成时生成，不等子设备移除，避免被卷栈拖住；
-  2. 外部移除在子设备 cleanup 时生成；
+  2. 外部移除在 UnitWatch 以失败完成、且盘为 Ready 且没有本驱动的移除事务时生成；
   3. 应用主动 RemoveDisk、会话关闭、进程退出不生成。
 - 缓存：应用没有挂起事件槽时，每盘最多缓存一条 TargetRemoved。应用下次提交事件槽时先返回缓存记录，再武装子适配器。
 - fan-in 武装规则：只武装 Ready 的子适配器；已武装的跳过；子设备移除时静默撤内部提交，KMDF 丢弃其完成，不完成应用请求；两个子适配器几乎同时完成时，先到者完成应用请求，后者按盘缓存一条记录。
@@ -153,7 +153,8 @@
 ### 心跳与外部移除
 
 - 心跳按子适配器发送；单个子适配器失败只把该盘标记 broken，不影响其它盘；全部失败或传输层错误才终止会话。
-- 外部移除（设备管理器禁用/移除、驱动被系统卸载）：子设备 cleanup 是观测点。Phase 为 Ready 时生成 TargetRemoved、撤武装、标记 broken、释放盘 id；Phase 为 Removing 时视为本次移除完成，释放盘 id、完成 RemoveDisk 应答。
+- 外部移除（设备管理器禁用/移除、驱动被系统卸载）：挂起的 UnitWatch 以失败完成是观测点。Phase 为 Ready 且 StopKind 为 None 时判为外部移除：置 Removing/ControlStopExternal、标记 broken、入队 finalize；finalize 只丢设备对象引用、生成 TargetRemoved、标记子设备缺失、释放盘行。
+- WDF 子设备的对象 cleanup 不参与外部移除：用户态 `pnputil /remove-device` 之后 devnode 消失但驱动栈可能被推迟到重启，cleanup 不会运行；同一观测点也是 surprise/驱动卸载的收尾。
 - 子设备移除被卷栈或打开的文件拖住：推进方是 PnP 与卷栈，KMDF 不设超时、不重试、不换路径；盘停在 Removing，会话关闭继续等。
 
 ### 数据面
@@ -177,7 +178,7 @@
 
 1. 应用（外部）：只发 Create、Remove、读写批、事件槽。
 2. 会话（KMDF）：只做盘 id 分配、按 id 把命令交给对应盘节点、一条应用事件队列、关闭时遍历盘节点。不持有任何盘的运行状态，不在锁里调用 miniport 或等 PnP。
-3. 盘节点（KMDF，每盘一个，N 个之间没有边）：子设备、endpoint、Phase、friendly name、本盘的事件提交、心跳、TargetId 改写、停单元与删子设备的顺序。盘节点之间不共享锁、不互相调用。
+3. 盘节点（KMDF，每盘一个，N 个之间没有边）：子设备、endpoint、Phase、本盘的事件提交、心跳、TargetId 改写、停单元与删子设备的顺序。盘节点之间不共享锁、不互相调用。
 4. 单元（miniport，每盘一个）：媒体、读写、停止；只通过 endpoint 与盘节点说话；总线变化直接发给 PnP，不经过 KMDF。
 5. PnP 与 StorPort（外部）：设备生命周期与磁盘对象。
 
@@ -193,7 +194,7 @@
 | 单元 → PnP | 通知 | 总线变化；KMDF 不在这条边上 |
 | 安装器 → PnP | 安装期 | 根设备与 INF |
 
-这样拆掉的耦合：删盘顺序变成盘节点内部的步骤；心跳与 Attach/Detach 的扇出变成盘节点自己的动作；事件 fan-in 变成"每盘一个内部提交 + 一条会话队列"；TargetId 改写与 friendly name 归盘节点；会话只剩 id 表与事件队列，不需要全局锁。
+这样拆掉的耦合：删盘顺序变成盘节点内部的步骤；心跳与 Attach/Detach 的扇出变成盘节点自己的动作；事件 fan-in 变成"每盘一个内部提交 + 一条会话队列"；TargetId 改写归盘节点；会话只剩 id 表与事件队列，不需要全局锁。
 
 消不掉的边：应用协议、设备所有权（PnP）、两个驱动之间的 endpoint、会话与盘节点的父子关系、单元到 PnP 的总线变化。这些由所有权决定，不是设计选择。
 
@@ -204,7 +205,7 @@
 | 节点 | 独立成立的约束 |
 | --- | --- |
 | 会话 | 活跃盘 id 唯一；释放后复用由"表项仍指向本子设备"的身份校验兜住。路由一次查表，查不到即丢弃。每盘最多一条 TargetRemoved 缓存与一条 StopPending；应用事件槽最多一个挂起。关闭时遍历盘节点，不持表锁调用。 |
-| 盘节点 | Phase 单向推进，EjectPending 是 Stopping 的子状态。每盘一个内部事件提交、一个 UnitWatch、一次 friendly name 登记。TargetId 只在本节点改写。结束时只产生一条终止记录、只写会话队列，不调用兄弟节点。 |
+| 盘节点 | Phase 单向推进，EjectPending 是 Stopping 的子状态。每盘一个内部事件提交、一个 UnitWatch。TargetId 只在本节点改写。结束时只产生一条终止记录、只写会话队列，不调用兄弟节点。 |
 | 单元 | 路径模式只读；媒体状态单一；受理与取消归单元。UnitWatch 每个 token 恰好完成一次。总线变化只在媒体转换时发一次。 |
 | 数据面 | 页与槽由模式决定，运行期不互切。批受理不看模式；页盘不填槽，槽盘不碰视图。 |
 
@@ -236,7 +237,7 @@
 
 | 操作 | 承诺资源 | 背压 | 可强制回收 |
 | --- | --- | --- | --- |
-| 建盘 | 子设备（devnode、StorPort 端口、miniport 实例）、盘 id、section 与视图（page）、friendly name 槽、事件缓存槽 | 会话盘数上限，超出明确拒绝 | 无，尚未开始 |
+| 建盘 | 子设备（devnode、StorPort 端口、miniport 实例）、盘 id、section 与视图（page）、事件缓存槽 | 会话盘数上限，超出明确拒绝 | 无，尚未开始 |
 | 冷拔 | 无新增 | PnP 移除不可强制 | 在飞 SRB、批、槽、媒体 worker（miniport） |
 | 安全弹出 | 无新增 | 应用 ack 5+3 秒 | 读写排空、媒体终止（miniport） |
 | 数据面 | 批与槽内存（应用提供） | 批满、槽满（应用侧） | 批与槽（miniport 取消） |
@@ -274,14 +275,14 @@
 7. fan-in 在"事件完成到应用重新提交"之间的窗口需要缓存，实现时容易出现丢事件或重复投递。
 8. TargetId 改写让 miniport 看不到会话级编号，抓包与日志要按子适配器+本地 0 关联。
 9. 子设备启动失败没有内核 PnP 通知；失败判定依赖查询 PDO 的 devnode 状态（`IoGetDevicePropertyData` 读 `DEVPKEY_Device_DevNodeStatus` / `ProblemCode`），查询时机与可用性留待实现时实测。
-10. 每个子适配器都带一个 StorPort 实例与 miniport 线程（控制器线程删除后剩 flush 与媒体 worker），盘数增加时内存与线程数线性增长。
+10. 每个子适配器都带一个 StorPort 实例、一个 miniport 实例与一个 flush 线程（页路径没有媒体 worker；控制器线程删除），盘数增加时内存与线程数线性增长。
 11. 路径模式在建盘时固定，运行期不能切换；要换模式必须拆盘重建。页路径要求 section 大小不小于磁盘大小，由 KMDF 在创建入口校验，miniport 映射时仍校验自己的输入；槽路径忽略 section，传了也不校验。
 
 ## 测试工作
 
 - 形态验证：单/双/三盘 4K Q32 页读与槽读、1M Q8 读，记录每盘与合计。页读目标每盘约 58k，槽读目标每盘 58–63k。
 - 建拆盘循环 50 次：无残留子设备、无残留盘符、无句柄泄漏；无盘时设备管理器不出现子适配器。
-- 路径模式：页盘的 section 长度小于磁盘大小或句柄类型错误，建盘入口拒绝且不创建子设备；槽盘带 section 照常创建，section 不被解析、不映射，槽批正常；页盘的 4K 读写全部由视图服务，槽批计数为 0；页盘建好后投一副读批与写批，批按 idle 返回、不报错、页读写吞吐不变；槽盘没有视图与媒体 worker；页盘拆除时在飞读写以取消或未就绪完成，不落回槽路径。
+- 路径模式：页盘的 section 长度小于磁盘大小或句柄类型错误，建盘入口拒绝且不创建子设备；槽盘带 section 照常创建，section 不被解析、不映射，槽批正常；页盘的 4K 读写全部由视图服务，槽批计数为 0；页盘建好后投一副读批与写批，批按 idle 返回、不报错、页读写吞吐不变；槽盘没有视图；页盘拆除时在飞读写以取消或未就绪完成，不落回槽路径。
 - 冷拔：盘上有打开的文件时 RemoveDisk，确认取消全部读写与槽、磁盘对象随总线变化消失、子设备移除完成后应答返回；不要求重启。
 - 安全弹出：资源管理器弹出与托盘安全删除各跑一次，确认 StopPending、AdoptStagingAck、系统 SRB 成功完成、TargetRemoved 到达、子设备移除；预算耗尽场景确认停在 EjectPending，并分别验证再次 STOP UNIT、RemoveDisk、会话关闭三条后续动作。
 - 失败注入：版本不匹配、ConfigureUnit 失败、子设备启动失败（含 PnP 报问题码）。确认删除子设备、释放盘 id、会话仍可用。

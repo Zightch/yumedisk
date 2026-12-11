@@ -1,24 +1,18 @@
 /*++
-    queue/lifecycle/flush.c - flush / 弹出 / reset 屏障 worker（PASSIVE、串行）。
+    queue/lifecycle/flush.c - flush / 安全弹出 worker（PASSIVE、串行）。
 
     等待与推进方：
-      - flush 排空：推进方是写结算路径和媒体 worker 的完成路径（signal FlushProgress），
-        预算 30 秒（契约 §7.6）；
-      - 弹出排空：同一谓词，预算 5 秒；
-      - 弹出接管：推进方是回 AdoptStagingAck 的应用，预算 3 秒；
-      - reset 屏障：没有预算，推进方是驱动自己的 DIRECT 拷贝结束点。
+      - SYNCHRONIZE CACHE 排空：推进方是写结算、排水片段与页内联拷贝，
+        预算 30 秒；
+      - 安全弹出排水：同一谓词，预算 5 秒；
+      - 安全弹出接管：推进方是回 AdoptStagingAck 的应用，预算 3 秒。
+
+    作业队列与单元状态共用 Unit->Lock：置 Removing 之后不会再有新作业入队。
 --*/
 
 #include "../../core/defs.h"
 
 static VOID YdFlushThreadRoutine(_In_ PVOID Context);
-
-static
-VOID
-YdEjectSettleOwner(
-    _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ YD_FLUSH_JOB *Job,
-    _In_ NTSTATUS Status);
 
 /* ------------------------------------------------------------------ */
 /* 生命周期                                                            */
@@ -32,11 +26,13 @@ YdFlushStart(
     NTSTATUS status;
     PVOID thread = NULL;
 
-    InitializeListHead(&Adapter->FlushList);
     Adapter->FlushStop = 0;
     KeInitializeEvent(&Adapter->FlushWake, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Adapter->FlushExit, NotificationEvent, FALSE);
     KeInitializeEvent(&Adapter->FlushProgress, NotificationEvent, FALSE);
+    KeInitializeEvent(&Adapter->AbortEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Adapter->WorkerIdle, NotificationEvent, TRUE);
+    KeInitializeEvent(&Adapter->WorkerExited, NotificationEvent, FALSE);
 
     status = PsCreateSystemThread(&handle,
                                   THREAD_ALL_ACCESS,
@@ -55,93 +51,25 @@ YdFlushStart(
                                        KernelMode,
                                        &thread,
                                        NULL);
-    ZwClose(handle);
     if (!NT_SUCCESS(status)) {
+        /* 引用失败也必须让刚创建的线程退出，否则它会引用已释放的 adapter。 */
+        InterlockedExchange(&Adapter->FlushStop, 1);
+        KeSetEvent(&Adapter->AbortEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&Adapter->FlushProgress, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&Adapter->FlushExit, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&Adapter->FlushWake, IO_NO_INCREMENT, FALSE);
+        KeWaitForSingleObject(&Adapter->WorkerExited,
+                              Executive,
+                              KernelMode,
+                              FALSE,
+                              NULL);
+        ZwClose(handle);
         return status;
     }
 
+    ZwClose(handle);
+
     Adapter->FlushThread = (PETHREAD)thread;
-    return STATUS_SUCCESS;
-}
-
-VOID
-YdFlushStop(
-    _Inout_ YD_ADAPTER *Adapter)
-{
-    if (Adapter->FlushThread == NULL) {
-        YD_TRACE_ON("FLSTOP:no-thread");
-        return;
-    }
-
-    InterlockedExchange(&Adapter->FlushStop, 1);
-    KeSetEvent(&Adapter->FlushWake, IO_NO_INCREMENT, FALSE);
-    KeSetEvent(&Adapter->FlushProgress, IO_NO_INCREMENT, FALSE);
-    KeSetEvent(&Adapter->FlushExit, IO_NO_INCREMENT, FALSE);
-
-    YD_TRACE_ON("FLSTOP:wait");
-    KeWaitForSingleObject(Adapter->FlushThread, Executive, KernelMode, FALSE, NULL);
-    YD_TRACE_ON("FLSTOP:joined");
-    ObDereferenceObject(Adapter->FlushThread);
-    Adapter->FlushThread = NULL;
-
-    /* 排着的 flush / 弹出 / 屏障作业：完成它们的 SRB，不留 pending。 */
-    for (;;) {
-        YD_FLUSH_JOB *job = NULL;
-        KIRQL oldIrql;
-
-        KeAcquireSpinLock(&Adapter->AdapterLock, &oldIrql);
-        if (!IsListEmpty(&Adapter->FlushList)) {
-            PLIST_ENTRY entry = RemoveHeadList(&Adapter->FlushList);
-            job = CONTAINING_RECORD(entry, YD_FLUSH_JOB, Link);
-        }
-        KeReleaseSpinLock(&Adapter->AdapterLock, oldIrql);
-
-        if (job == NULL) {
-            break;
-        }
-
-        if (job->Srb != NULL) {
-            YdSrbComplete(Adapter, job->Srb, STATUS_CANCELLED);
-        }
-        /* 还没轮到的弹出作业：结算它的生命周期作业，控制器按取消完成。 */
-        if (job->Kind == YdFlushKindEject) {
-            YdEjectSettleOwner(Adapter, job, STATUS_CANCELLED);
-        }
-        YdFlushJobFree(Adapter, job);
-    }
-
-    YD_TRACE_ON("FLSTOP:exit");
-}
-
-YD_FLUSH_JOB *
-YdFlushJobAllocate(
-    _Inout_ YD_ADAPTER *Adapter)
-{
-    UNREFERENCED_PARAMETER(Adapter);
-    return (YD_FLUSH_JOB *)YdAlloc(sizeof(YD_FLUSH_JOB), YD_TAG_JOB);
-}
-
-VOID
-YdFlushJobFree(
-    _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ YD_FLUSH_JOB *Job)
-{
-    UNREFERENCED_PARAMETER(Adapter);
-    YdFree(Job);
-}
-
-NTSTATUS
-YdFlushSubmit(
-    _Inout_ YD_ADAPTER *Adapter,
-    _In_ YD_FLUSH_JOB *Job)
-{
-    KIRQL oldIrql;
-
-    KeAcquireSpinLock(&Adapter->AdapterLock, &oldIrql);
-    InsertTailList(&Adapter->FlushList, &Job->Link);
-    KeReleaseSpinLock(&Adapter->AdapterLock, oldIrql);
-
-    KeSetEvent(&Adapter->FlushWake, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -152,237 +80,254 @@ YdFlushSignalProgress(
     KeSetEvent(&Adapter->FlushProgress, IO_NO_INCREMENT, FALSE);
 }
 
+static
+VOID
+YdFlushDrainQueue(
+    _Inout_ YD_ADAPTER *Adapter)
+{
+    YD_UNIT *unit = &Adapter->Unit;
+
+    for (;;) {
+        YD_FLUSH_JOB *job = NULL;
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&unit->Lock, &oldIrql);
+        if (!IsListEmpty(&unit->FlushList)) {
+            PLIST_ENTRY entry = RemoveHeadList(&unit->FlushList);
+            job = CONTAINING_RECORD(entry, YD_FLUSH_JOB, Link);
+        }
+        KeReleaseSpinLock(&unit->Lock, oldIrql);
+
+        if (job == NULL) {
+            break;
+        }
+
+        if (job->Kind == YdFlushKindEject) {
+            KIRQL ejectIrql;
+
+            KeAcquireSpinLock(&unit->Lock, &ejectIrql);
+            unit->EjectActive = FALSE;
+            unit->StopAckWaiting = FALSE;
+            KeReleaseSpinLock(&unit->Lock, ejectIrql);
+        }
+
+        if (job->Srb != NULL) {
+            YdSrbComplete(Adapter, job->Srb, STATUS_CANCELLED);
+        }
+        YdFree(job);
+    }
+}
+
+VOID
+YdFlushStop(
+    _Inout_ YD_ADAPTER *Adapter)
+{
+    if (Adapter->FlushThread != NULL) {
+        InterlockedExchange(&Adapter->FlushStop, 1);
+        KeSetEvent(&Adapter->AbortEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&Adapter->FlushProgress, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&Adapter->FlushExit, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&Adapter->FlushWake, IO_NO_INCREMENT, FALSE);
+
+        KeWaitForSingleObject(Adapter->FlushThread,
+                              Executive,
+                              KernelMode,
+                              FALSE,
+                              NULL);
+        ObDereferenceObject(Adapter->FlushThread);
+        Adapter->FlushThread = NULL;
+    }
+
+    /* 线程退出时已经排空；这里兜底处理极端交错下残留的作业。 */
+    YdFlushDrainQueue(Adapter);
+}
+
+/* ------------------------------------------------------------------ */
+/* 提交                                                                */
+/* ------------------------------------------------------------------ */
+
+VOID
+YdFlushEnqueueLocked(
+    _Inout_ YD_UNIT *Unit,
+    _Inout_ YD_FLUSH_JOB *Job)
+{
+    KeClearEvent(&Unit->Adapter->WorkerIdle);
+    InsertTailList(&Unit->FlushList, &Job->Link);
+}
+
+NTSTATUS
+YdFlushSubmit(
+    _Inout_ YD_UNIT *Unit,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
+{
+    YD_FLUSH_JOB *job;
+    KIRQL oldIrql;
+
+    job = (YD_FLUSH_JOB *)YdAlloc(sizeof(YD_FLUSH_JOB), YD_TAG_JOB);
+    if (job == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(job, sizeof(*job));
+    job->Kind = YdFlushKindFlush;
+    job->Srb = Srb;
+    job->Watermark = (ULONG64)InterlockedCompareExchange64(
+        (volatile LONG64 *)&Unit->Adapter->NextEventId, 0, 0);
+
+    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+
+    if (Unit->State != YdUnitReady) {
+        KeReleaseSpinLock(&Unit->Lock, oldIrql);
+        YdFree(job);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    YdFlushEnqueueLocked(Unit, job);
+    KeReleaseSpinLock(&Unit->Lock, oldIrql);
+
+    KeSetEvent(&Unit->Adapter->FlushWake, IO_NO_INCREMENT, FALSE);
+    return STATUS_PENDING;
+}
+
 /* ------------------------------------------------------------------ */
 /* 谓词                                                                */
 /* ------------------------------------------------------------------ */
 
-/* 谓词：每个 target 的 flush 水位由数据面与媒体面各自回答，不让本模块
-   直接读别的模块的队列。 */
-
-static
 BOOLEAN
-YdFlushSetDrained(
-    _Inout_ YD_ADAPTER *Adapter,
-    _In_ const ULONG *Set,
-    _In_ const ULONG64 *Watermarks)
+YdDataFlushDrained(
+    _In_ YD_UNIT *Unit,
+    _In_ ULONG64 Watermark)
 {
-    ULONG index;
+    KIRQL oldIrql;
+    BOOLEAN drained = TRUE;
+    PLIST_ENTRY entry;
 
-    for (index = 0; index < YD_MAX_TARGETS; index++) {
-        YD_TARGET *target;
+    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
 
-        if ((Set[index / 32] & (1UL << (index % 32))) == 0) {
-            continue;
-        }
+    if ((Unit->Drains != 0) ||
+        (Unit->Copies != 0) ||
+        (Unit->PageCopies != 0)) {
+        drained = FALSE;
+    } else {
+        for (entry = Unit->PendingWriteList.Flink;
+             entry != &Unit->PendingWriteList;
+             entry = entry->Flink) {
 
-        target = &Adapter->Targets[index];
+            YD_WRITE_JOB *job = CONTAINING_RECORD(entry, YD_WRITE_JOB, Link);
 
-        if (!YdDataFlushDrained(target, Watermarks[index]) ||
-            !YdMediaFlushDrained(target, Watermarks[index])) {
-            return FALSE;
+            if (job->Queued && (job->EventId <= Watermark)) {
+                drained = FALSE;
+                break;
+            }
         }
     }
 
-    return TRUE;
+    KeReleaseSpinLock((PKSPIN_LOCK)&Unit->Lock, oldIrql);
+    return drained;
 }
 
-/* 锁外拷贝屏障谓词：数据面 Drains/Copies 与媒体面 Pending 都归零。
-   reset 复用这一份（不再各写一套）。 */
-BOOLEAN
-YdFlushCopiesDrained(
-    _Inout_ YD_ADAPTER *Adapter,
-    _In_ const ULONG *Set)
-{
-    ULONG index;
-
-    for (index = 0; index < YD_MAX_TARGETS; index++) {
-        YD_TARGET *target;
-
-        if ((Set[index / 32] & (1UL << (index % 32))) == 0) {
-            continue;
-        }
-
-        target = &Adapter->Targets[index];
-
-        if (!YdDataIdle(target) || !YdMediaIdle(target)) {
-            return FALSE;
-        }
-    }
-
-    return TRUE;
-}
-
-/* 等待一个谓词成立，带预算；推进方由调用方在注释里写明。 */
+/* 等排水谓词成立；预算耗尽、Abort 或 FlushStop 返回 FALSE。 */
 static
 BOOLEAN
-YdWaitWithBudget(
-    _Inout_ YD_ADAPTER *Adapter,
-    _In_ const ULONG *Set,
-    _In_ const ULONG64 *Watermarks,
-    _In_ ULONG BudgetMs,
-    _In_ BOOLEAN CopiesBarrier)
+YdWaitDrained(
+    _Inout_ YD_UNIT *Unit,
+    _In_ ULONG64 Watermark,
+    _In_ ULONG BudgetMs)
 {
+    YD_ADAPTER *adapter = Unit->Adapter;
     ULONG64 deadline = KeQueryInterruptTime() + ((ULONG64)BudgetMs * 10000ULL);
-    KEVENT *objects[2];
+    KEVENT *objects[3];
 
-    objects[0] = &Adapter->FlushProgress;
-    objects[1] = &Adapter->FlushExit;
+    objects[0] = &adapter->FlushProgress;
+    objects[1] = &adapter->AbortEvent;
+    objects[2] = &adapter->FlushExit;
 
     for (;;) {
-        ULONG64 remaining;
         LARGE_INTEGER timeout;
-        NTSTATUS waitStatus;
+        ULONG64 remaining;
 
-        timeout.QuadPart = 0;
-        KeClearEvent(&Adapter->FlushProgress);
+        KeClearEvent(&adapter->FlushProgress);
 
-        if (CopiesBarrier) {
-            if (YdFlushCopiesDrained(Adapter, Set)) {
-                return TRUE;
-            }
-        } else {
-            if (YdFlushSetDrained(Adapter, Set, Watermarks)) {
-                return TRUE;
-            }
-        }
-
-        if (CopiesBarrier) {
-            /* 无预算：推进方是驱动自己的拷贝结束点。 */
-            waitStatus = KeWaitForMultipleObjects(2,
-                                                  (PVOID *)objects,
-                                                  WaitAny,
-                                                  Executive,
-                                                  KernelMode,
-                                                  FALSE,
-                                                  NULL,
-                                                  NULL);
-        } else {
-            remaining = deadline - KeQueryInterruptTime();
-            if ((LONG64)remaining <= 0) {
-                return FALSE;
-            }
-            timeout.QuadPart = -(LONGLONG)remaining;
-            waitStatus = KeWaitForMultipleObjects(2,
-                                                  (PVOID *)objects,
-                                                  WaitAny,
-                                                  Executive,
-                                                  KernelMode,
-                                                  FALSE,
-                                                  &timeout,
-                                                  NULL);
-            if (waitStatus == STATUS_TIMEOUT) {
-                continue;   /* 回到谓词检查，remaining <= 0 时返回 FALSE */
-            }
-        }
-
-        if (Adapter->FlushStop != 0) {
+        if ((adapter->FlushStop != 0) || YdUnitAbortRequested(Unit)) {
             return FALSE;
         }
+        if (YdDataFlushDrained(Unit, Watermark)) {
+            return TRUE;
+        }
+
+        remaining = deadline - KeQueryInterruptTime();
+        if ((LONG64)remaining <= 0) {
+            return FALSE;
+        }
+
+        timeout.QuadPart = -(LONGLONG)remaining;
+        (VOID)KeWaitForMultipleObjects(3,
+                                       (PVOID *)objects,
+                                       WaitAny,
+                                       Executive,
+                                       KernelMode,
+                                       FALSE,
+                                       &timeout,
+                                       NULL);
     }
 }
 
 /* ------------------------------------------------------------------ */
-/* 作业执行                                                             */
+/* 作业执行                                                            */
 /* ------------------------------------------------------------------ */
 
 static
 VOID
 YdExecuteFlush(
-    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ YD_UNIT *Unit,
     _Inout_ YD_FLUSH_JOB *Job)
 {
-    ULONG64 watermarks[YD_MAX_TARGETS];
-    ULONG set[8];
-    ULONG index;
-    ULONG64 watermark;
+    YD_ADAPTER *adapter = Unit->Adapter;
 
-    RtlCopyMemory(set, Job->Targets, sizeof(set));
-
-    watermark = (ULONG64)InterlockedCompareExchange64(
-        (volatile LONG64 *)&Adapter->NextEventId, 0, 0);
-    for (index = 0; index < YD_MAX_TARGETS; index++) {
-        watermarks[index] = watermark;
+    if ((adapter->FlushStop != 0) || YdUnitAbortRequested(Unit)) {
+        if (Job->Srb != NULL) {
+            YdSrbComplete(adapter, Job->Srb, STATUS_CANCELLED);
+        }
+        return;
     }
 
-    if (!YdWaitWithBudget(Adapter, set, watermarks, YD_FLUSH_BUDGET_MS, FALSE)) {
+    if (!YdWaitDrained(Unit, Job->Watermark, YD_FLUSH_BUDGET_MS)) {
+        NTSTATUS status = ((adapter->FlushStop != 0) || YdUnitAbortRequested(Unit))
+            ? STATUS_CANCELLED
+            : STATUS_IO_TIMEOUT;
         if (Job->Srb != NULL) {
-            YdSrbComplete(Adapter, Job->Srb, STATUS_IO_TIMEOUT);
+            YdSrbComplete(adapter, Job->Srb, status);
         }
         return;
     }
 
     if (Job->Srb != NULL) {
-        YdSrbComplete(Adapter, Job->Srb, STATUS_SUCCESS);
+        YdSrbComplete(adapter, Job->Srb, STATUS_SUCCESS);
     }
 }
 
-/* 弹出第二段完成后结算生命周期作业：置结果与 EjectDone，唤醒控制器。
-   作业本身（与它的 SRB）仍由控制器完成。 */
+/* 等应用接管 staging。调用前 StopAckWaiting 已置位、事件已清。 */
 static
-VOID
-YdEjectSettleOwner(
-    _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ YD_FLUSH_JOB *Job,
-    _In_ NTSTATUS Status)
+NTSTATUS
+YdWaitEjectAck(
+    _Inout_ YD_UNIT *Unit,
+    _Out_ NTSTATUS *AckStatus)
 {
-    if (Job->Owner == NULL) {
-        return;
-    }
-
-    Job->Owner->Result = Status;
-    InterlockedExchange(&Job->Owner->EjectDone, 1);
-    YdControllerKickQueue(Adapter);
-}
-
-static
-VOID
-YdExecuteEject(
-    _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ YD_FLUSH_JOB *Job)
-{
-    YD_TARGET *target = &Adapter->Targets[Job->TargetId];
-    ULONG set[8];
-    ULONG64 watermarks[YD_MAX_TARGETS];
-    ULONG index;
-    KEVENT *objects[2];
+    YD_ADAPTER *adapter = Unit->Adapter;
+    KEVENT *objects[3];
     LARGE_INTEGER timeout;
     NTSTATUS waitStatus;
-    NTSTATUS answer;
+    KIRQL oldIrql;
 
-    /* 第一段（控制器）已经置好 EjectPending / attempt / 水位。 */
-    if (!YdStateIsPresent(target)) {
-        YdEjectSettleOwner(Adapter, Job, STATUS_DEVICE_NOT_CONNECTED);
-        return;
-    }
+    *AckStatus = STATUS_SUCCESS;
 
-    RtlZeroMemory(set, sizeof(set));
-    set[Job->TargetId / 32] |= (1UL << (Job->TargetId % 32));
-    for (index = 0; index < YD_MAX_TARGETS; index++) {
-        watermarks[index] = Job->EjectWatermark;
-    }
+    objects[0] = &Unit->StopAckEvent;
+    objects[1] = &adapter->AbortEvent;
+    objects[2] = &adapter->FlushExit;
 
-    if (!YdWaitWithBudget(Adapter, set, watermarks, YD_EJECT_DRAIN_MS, FALSE)) {
-        YdStateFinishEject(target, FALSE);
-        YdEjectSettleOwner(Adapter, Job, STATUS_IO_TIMEOUT);
-        return;
-    }
-
-    KeClearEvent(&target->EjectAckEvent);
-    if (!YdStateBeginEjectAnswerWait(target, Job->Attempt)) {
-        YdStateFinishEject(target, FALSE);
-        YdEjectSettleOwner(Adapter, Job, STATUS_DEVICE_NOT_CONNECTED);
-        return;
-    }
-
-    /* 排空完成：把 StopPending 投进会话事件通道（会话已关时通道会丢弃它），
-       再等应用 ack。 */
-    YdEventPostStopPending(Adapter, Job->TargetId, Job->Attempt);
-
-    objects[0] = &target->EjectAckEvent;
-    objects[1] = &Adapter->FlushExit;
     timeout.QuadPart = -((LONGLONG)YD_ADOPT_ACK_MS * 10000);
 
-    waitStatus = KeWaitForMultipleObjects(2,
+    waitStatus = KeWaitForMultipleObjects(3,
                                           (PVOID *)objects,
                                           WaitAny,
                                           Executive,
@@ -391,43 +336,108 @@ YdExecuteEject(
                                           &timeout,
                                           NULL);
 
-    if ((waitStatus != STATUS_WAIT_0) || (Adapter->FlushStop != 0)) {
-        /* 应用没有在 3 秒内回 ack：弹出失败，设备保留。还没写进提交的
-           StopPending 撤掉；已经交付的那条收不回来，由 attempt 号让迟到的
-           ack 被拒绝。 */
-        YdEventWithdrawStopPending(Adapter, Job->TargetId, Job->Attempt);
-        YdStateFinishEject(target, FALSE);
-        YdEjectSettleOwner(Adapter, Job, STATUS_IO_TIMEOUT);
-        return;
+    if ((waitStatus == STATUS_WAIT_0) &&
+        (adapter->FlushStop == 0) &&
+        !YdUnitAbortRequested(Unit)) {
+
+        KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+        *AckStatus = Unit->StopAckStatus;
+        Unit->StopAckWaiting = FALSE;
+        KeReleaseSpinLock(&Unit->Lock, oldIrql);
+        return STATUS_SUCCESS;
     }
 
-    answer = YdStateEjectAnswerStatus(target);
+    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    Unit->StopAckWaiting = FALSE;
+    KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
-    if (NT_SUCCESS(answer)) {
-        YdStateFinishEject(target, TRUE);
-        YdEjectSettleOwner(Adapter, Job, STATUS_SUCCESS);
-    } else {
-        YdStateFinishEject(target, FALSE);
-        YdEjectSettleOwner(Adapter, Job, answer);
-    }
+    return (waitStatus == STATUS_TIMEOUT) ? STATUS_IO_TIMEOUT : STATUS_CANCELLED;
 }
 
 static
 VOID
-YdExecuteFlushJob(
-    _Inout_ YD_ADAPTER *Adapter,
+YdExecuteEject(
+    _Inout_ YD_UNIT *Unit,
+    _Inout_ YD_FLUSH_JOB *Job)
+{
+    YD_ADAPTER *adapter = Unit->Adapter;
+    KIRQL oldIrql;
+    BOOLEAN ready;
+    NTSTATUS waitStatus;
+    NTSTATUS ackStatus = STATUS_SUCCESS;
+
+    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    ready = (Unit->State == YdUnitReady) && Unit->EjectPending;
+    KeReleaseSpinLock(&Unit->Lock, oldIrql);
+
+    if (!ready) {
+        YdUnitEjectFinish(Unit, Job->Srb, FALSE, STATUS_CANCELLED);
+        return;
+    }
+
+    if (!YdWaitDrained(Unit, Job->Watermark, YD_EJECT_DRAIN_MS)) {
+        NTSTATUS status = ((adapter->FlushStop != 0) || YdUnitAbortRequested(Unit))
+            ? STATUS_CANCELLED
+            : STATUS_IO_TIMEOUT;
+        YdEventWithdrawStopPending(adapter, Job->Attempt);
+        YdUnitEjectFinish(Unit, Job->Srb, FALSE, status);
+        return;
+    }
+
+    /* 排水完成：置等待位并清事件，再投 StopPending。 */
+    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    ready = (Unit->State == YdUnitReady);
+    if (ready) {
+        Unit->StopAckWaiting = TRUE;
+        Unit->StopAckStatus = STATUS_PENDING;
+        KeClearEvent(&Unit->StopAckEvent);
+    }
+    KeReleaseSpinLock(&Unit->Lock, oldIrql);
+
+    if (!ready) {
+        YdEventWithdrawStopPending(adapter, Job->Attempt);
+        YdUnitEjectFinish(Unit, Job->Srb, FALSE, STATUS_CANCELLED);
+        return;
+    }
+
+    YdEventPostStopPending(adapter, Job->Attempt);
+
+    waitStatus = YdWaitEjectAck(Unit, &ackStatus);
+
+    if (!NT_SUCCESS(waitStatus)) {
+        /* 没等到 ack：撤掉未交付的 StopPending，设备保留。 */
+        YdEventWithdrawStopPending(adapter, Job->Attempt);
+        YdUnitEjectFinish(Unit, Job->Srb, FALSE, waitStatus);
+        return;
+    }
+
+    if (!NT_SUCCESS(ackStatus)) {
+        /* 应用明确报告接管失败：StopPending 已经交付，无法撤回。 */
+        YdUnitEjectFinish(Unit, Job->Srb, FALSE, ackStatus);
+        return;
+    }
+
+    YdUnitEjectFinish(Unit, Job->Srb, TRUE, STATUS_SUCCESS);
+}
+
+static
+VOID
+YdExecuteJob(
+    _Inout_ YD_UNIT *Unit,
     _Inout_ YD_FLUSH_JOB *Job)
 {
     switch (Job->Kind) {
     case YdFlushKindFlush:
-        YdExecuteFlush(Adapter, Job);
+        YdExecuteFlush(Unit, Job);
         break;
+
     case YdFlushKindEject:
-        YdExecuteEject(Adapter, Job);
+        YdExecuteEject(Unit, Job);
         break;
+
     default:
         if (Job->Srb != NULL) {
-            YdSrbComplete(Adapter, Job->Srb, STATUS_INVALID_DEVICE_REQUEST);
+            YdSrbComplete(Unit->Adapter, Job->Srb, STATUS_INVALID_DEVICE_REQUEST);
         }
         break;
     }
@@ -439,37 +449,59 @@ YdFlushThreadRoutine(
     _In_ PVOID Context)
 {
     YD_ADAPTER *adapter = (YD_ADAPTER *)Context;
+    YD_UNIT *unit = &adapter->Unit;
 
     for (;;) {
-        YD_FLUSH_JOB *job = NULL;
-        KIRQL oldIrql;
-
-        KeWaitForSingleObject(&adapter->FlushWake, Executive, KernelMode, FALSE, NULL);
+        KeWaitForSingleObject(&adapter->FlushWake,
+                              Executive,
+                              KernelMode,
+                              FALSE,
+                              NULL);
 
         if (adapter->FlushStop != 0) {
             break;
         }
 
         for (;;) {
-            KeAcquireSpinLock(&adapter->AdapterLock, &oldIrql);
-            if (!IsListEmpty(&adapter->FlushList)) {
-                PLIST_ENTRY entry = RemoveHeadList(&adapter->FlushList);
-                job = CONTAINING_RECORD(entry, YD_FLUSH_JOB, Link);
-            }
-            KeReleaseSpinLock(&adapter->AdapterLock, oldIrql);
+            YD_FLUSH_JOB *job = NULL;
+            KIRQL oldIrql;
 
-            if (job == NULL) {
+            KeAcquireSpinLock(&unit->Lock, &oldIrql);
+
+            if ((adapter->FlushStop != 0) || IsListEmpty(&unit->FlushList)) {
+                /* 队列空与 idle 位在同一把锁里更新，提交方也在这里清位。 */
+                KeSetEvent(&adapter->WorkerIdle, IO_NO_INCREMENT, FALSE);
+                KeReleaseSpinLock(&unit->Lock, oldIrql);
                 break;
             }
 
-            YD_TRACE_ARG2("FLW:job", job->Kind, job->TargetId);
-            YdExecuteFlushJob(adapter, job);
-            YD_TRACE_ON("FLW:done");
-            YdFlushJobFree(adapter, job);
-            job = NULL;
+            {
+                PLIST_ENTRY entry = RemoveHeadList(&unit->FlushList);
+                job = CONTAINING_RECORD(entry, YD_FLUSH_JOB, Link);
+            }
+
+            KeReleaseSpinLock(&unit->Lock, oldIrql);
+
+            YdExecuteJob(unit, job);
+            YdFree(job);
+        }
+
+        if (adapter->FlushStop != 0) {
+            break;
         }
     }
 
-    YD_TRACE_ON("FLW:exit");
+    YdFlushDrainQueue(adapter);
+
+    {
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&unit->Lock, &oldIrql);
+        KeSetEvent(&adapter->WorkerIdle, IO_NO_INCREMENT, FALSE);
+        KeReleaseSpinLock(&unit->Lock, oldIrql);
+    }
+
+    KeSetEvent(&adapter->WorkerExited, IO_NO_INCREMENT, FALSE);
+
     PsTerminateSystemThread(STATUS_SUCCESS);
 }

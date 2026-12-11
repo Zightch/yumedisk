@@ -11,17 +11,30 @@ namespace devtidy {
 const std::array<DeviceSpec, 2> kDeviceSpecs = {{
     {
         L"YumeDiskSCSI",
-        L"Root\\YumeDiskSCSI",
+        L"YumeDisk\\SCSIAdapter",
         L"SCSIAdapter",
         &GUID_DEVCLASS_SCSIADAPTER,
-        L"YumeDiskSCSI"
+        L"YumeDiskSCSI",
+        false
     },
     {
         L"YumeDiskKMDF",
         L"Root\\YumeDiskKMDF",
         L"System",
         &GUID_DEVCLASS_SYSTEM,
-        L"YumeDiskKMDF"
+        L"YumeDiskKMDF",
+        true
+    }
+}};
+
+const std::array<DeviceSpec, 1> kLegacyDeviceSpecs = {{
+    {
+        L"YumeDiskSCSI-legacy",
+        L"Root\\YumeDiskSCSI",
+        L"SCSIAdapter",
+        &GUID_DEVCLASS_SCSIADAPTER,
+        L"YumeDiskSCSI",
+        false
     }
 }};
 

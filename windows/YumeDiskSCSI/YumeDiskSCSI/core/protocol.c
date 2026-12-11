@@ -1,9 +1,8 @@
 /*++
-    core/protocol.c - 公共消息头、会话闸门、SRB 地址与 ExData 提取。
+    core/protocol.c - 消息头校验、会话/端点闸门、SRB 地址与 ExData 提取。
 
-    校验顺序照 2026-12-07-driver-protocol-contract.md §4.2：
-      1. 长度 >= 头大小；2. PayloadLength 不溢出；3. Size 覆盖头 + payload；
-      4. 命令不在分发表里由调用方拒绝。
+    单单元模型：SRB 地址只接受 bus0/target0/lun0；内部消息只接受
+    Header.TargetId == 0（KMDF 转发时把会话盘 id 改写成 0）。
 --*/
 
 #include "defs.h"
@@ -78,23 +77,6 @@ YdSessionClaim(
     KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
 }
 
-/* 控制器执行生命周期作业时的复查：作业带的会话号必须仍是当前会话。
-   不返回具体错误，调用方统一按 STATUS_DELETE_PENDING 失败。 */
-BOOLEAN
-YdSessionIsCurrent(
-    _Inout_ YD_ADAPTER *Adapter,
-    _In_ ULONG64 SessionId)
-{
-    KIRQL oldIrql;
-    BOOLEAN current;
-
-    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
-    current = (SessionId != 0) && (SessionId == Adapter->CurrentSessionId);
-    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
-
-    return current;
-}
-
 VOID
 YdSessionBeginClose(
     _Inout_ YD_ADAPTER *Adapter)
@@ -105,16 +87,10 @@ YdSessionBeginClose(
     Adapter->EndpointClosing = TRUE;
     Adapter->CompletionRoutine = 0;
     Adapter->CurrentSessionId = 0;
-    /* 不清 NextEventId：见 AttachControl 的说明，编号在 adapter 生命周期内单调。 */
     KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
-
-    /* 会话级事件通道：无条件以 STATUS_CANCELLED 完成挂起提交、丢弃未交付记录、
-       清 TargetRemovedPending，并置 Closed 阻止关闭后的记录漏进下一次会话。
-       两把锁不嵌套：会话状态已经写完才进通道。 */
-    YdEventCloseChannel(Adapter, STATUS_CANCELLED);
 }
 
-/* 关闭闸门：控制端点关闭后只有 Attach/Detach/QueryScsiInfo/RemoveAllDisks 进入。 */
+/* 关闭闸门：端点关闭后只有 Attach/Detach/QueryScsiInfo 进入。 */
 NTSTATUS
 YdEndpointCheck(
     _Inout_ YD_ADAPTER *Adapter,
@@ -167,8 +143,7 @@ YdEndpointGetRoutine(
 
 BOOLEAN
 YdSrbGetAddress(
-    _In_ PSTORAGE_REQUEST_BLOCK Srb,
-    _Out_ PULONG TargetId)
+    _In_ PSTORAGE_REQUEST_BLOCK Srb)
 {
     PSTOR_ADDRESS address;
     PSTOR_ADDR_BTL8 btl8;
@@ -195,14 +170,12 @@ YdSrbGetAddress(
     }
 
     btl8 = (PSTOR_ADDR_BTL8)address;
-    if (btl8->Path != YD_ROOT_PATH_ID || btl8->Lun != YD_ROOT_LUN) {
-        return FALSE;
-    }
-    if (btl8->Target > YD_MAX_USABLE_TARGET) {
+    if (btl8->Path != YD_ROOT_PATH_ID ||
+        btl8->Target != YD_TARGET_ID ||
+        btl8->Lun != YD_ROOT_LUN) {
         return FALSE;
     }
 
-    *TargetId = btl8->Target;
     return TRUE;
 }
 
@@ -237,7 +210,6 @@ YdSrbGetScsiExData(
     return exData;
 }
 
-/* PnP 请求的 action：不需要 target 地址。 */
 BOOLEAN
 YdSrbGetPnpAction(
     _In_ PSTORAGE_REQUEST_BLOCK Srb,

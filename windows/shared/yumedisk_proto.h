@@ -54,7 +54,12 @@ typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandReadBatch = 32,
     YumeDiskCommandWriteBatch = 33,
     /* 应用 → 驱动：staging 接管完成（或失败）。弹出 SRB 在等这条命令。 */
-    YumeDiskCommandAdoptStagingAck = 34
+    YumeDiskCommandAdoptStagingAck = 34,
+    /* 内部命令：KMDF 消费应用的 CreateDisk/RemoveDisk 后转发给 miniport。
+       应用命令不再原样到达 miniport。 */
+    YumeDiskCommandConfigureUnit = 40,
+    YumeDiskCommandRemoveUnit = 41,
+    YumeDiskCommandWatchUnitStop = 42
 } YUMEDISK_COMMAND;
 
 typedef enum _YUMEDISK_SLOT_TYPE {
@@ -101,21 +106,51 @@ typedef struct _YUMEDISK_CREATE_DISK {
     ULONG SectorSize;
     ULONG ReadOnly;
     ULONG ReadSplitBytes;
+    /* bit0 = Page：显式路径模式。0 表示槽路径；槽路径下 MediaSection 不被解析、不校验。 */
+    ULONG Flags;
     ULONGLONG SectorCount;
     ULONGLONG DiskSizeBytes;
-    /* Media section for the direct path. The app writes its section handle
-       here; the KMDF resolves it to a referenced SECTION_OBJECT and replaces
-       the field before forwarding. The miniport maps the section into system
-       space and serves read and write SRBs from that view without a userspace
-       round trip. Zero means the disk keeps using the batch queue. */
+    /* Media section for the page path. The app writes its section handle
+       here; the KMDF resolves it to a referenced SECTION_OBJECT and passes the
+       object pointer to the miniport in ConfigureUnit. The miniport maps the
+       section into system space and serves read and write SRBs from that view
+       without a userspace round trip. Zero means the disk keeps using the
+       batch queue. 槽路径下该字段被忽略。 */
     ULONGLONG MediaSection;
+    /* 0.1.2.2 起驱动不再使用该字段：设备显示名由 INF 的 DeviceDesc 决定。 */
     WCHAR FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
 } YUMEDISK_CREATE_DISK, *PYUMEDISK_CREATE_DISK;
+
+#define YUMEDISK_CREATE_DISK_FLAG_PAGE 0x00000001u
 
 typedef struct _YUMEDISK_REMOVE_DISK {
     ULONG TargetId;
     ULONG Flags;
 } YUMEDISK_REMOVE_DISK, *PYUMEDISK_REMOVE_DISK;
+
+/* 内部：KMDF → miniport。媒体到达；端口固定为 0。 */
+typedef struct _YUMEDISK_CONFIGURE_UNIT {
+    ULONG Flags;            /* YUMEDISK_CONFIGURE_UNIT_FLAG_PAGE */
+    ULONG SectorSize;
+    ULONG ReadOnly;
+    ULONG ReadSplitBytes;   /* 槽路径的读分片；0 表示不主动分片 */
+    ULONG AppTargetId;      /* 槽事件/槽头里交给应用的 TargetId */
+    ULONGLONG SectorCount;
+    ULONGLONG DiskSizeBytes;
+    ULONGLONG MediaSection; /* page：已解析的 section 对象指针 */
+} YUMEDISK_CONFIGURE_UNIT, *PYUMEDISK_CONFIGURE_UNIT;
+
+#define YUMEDISK_CONFIGURE_UNIT_FLAG_PAGE 0x00000001u
+
+/* 内部：KMDF → miniport。冷拔本单元。 */
+typedef struct _YUMEDISK_REMOVE_UNIT {
+    ULONG Flags;
+} YUMEDISK_REMOVE_UNIT, *PYUMEDISK_REMOVE_UNIT;
+
+/*
+ * 内部：KMDF 挂起、miniport 在单元停止时完成的异步槽（WatchUnitStop）。
+ * 无载荷；完成状态 STATUS_SUCCESS 表示单元已停止，其它值表示被取消或移除。
+ */
 
 /*
  * Session-wide event channel descriptor. One submission is outstanding per
