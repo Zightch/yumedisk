@@ -11,9 +11,6 @@
 
 #include "../../shared/yumedisk_proto.h"
 
-static const GUID kControlGuid = {
-    0x72d587ef, 0xab50, 0x490a, {0x9f, 0xf2, 0x90, 0x72, 0xcd, 0xe5, 0x1d, 0x42}
-};
 static const ULONG kTargetId = 0;
 static const ULONG kSectorSize = 512;
 static const SIZE_T kBackingSize = 1ull << 30;

@@ -1,11 +1,10 @@
 /*++
-    transport/miniport.c - storport interface discovery and synchronous
-    IOCTL_SCSI_MINIPORT transport.
+    transport/miniport.c - synchronous IOCTL_SCSI_MINIPORT transport to one
+    child adapter.
 
-    Discovery is per child: the KMDF enumerates GUID_DEVINTERFACE_STORAGEPORT
-    and keeps the interface whose DevicePropertyPhysicalDeviceObject is the
-    child PDO it reported. No adapter is chosen globally and no adapter is
-    required before the first disk exists.
+    The adapter device object arrives with the child's own start report
+    (IOCTL_YUMEDISK_ADAPTER_STATE); the bus never enumerates storport
+    interfaces and never polls for one. All commands below are per disk.
 --*/
 
 #include "../core/defs.h"
@@ -15,17 +14,6 @@
 #include "miniport.h"
 
 #include <ntddscsi.h>
-
-NTSYSAPI
-PDEVICE_OBJECT
-NTAPI
-IoGetDeviceAttachmentBaseRef(
-    _In_ PDEVICE_OBJECT DeviceObject);
-
-/* {2accfe60-c130-11d2-b082-00a0c91efb8b} GUID_DEVINTERFACE_STORAGEPORT */
-static const GUID CONTROL_GUID_STORAGEPORT = {
-    0x2accfe60, 0xc130, 0x11d2, { 0xb0, 0x82, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
-};
 
 static
 NTSTATUS
@@ -125,145 +113,6 @@ ControlMiniportCall(
     }
 
     return STATUS_SUCCESS;
-}
-
-static
-NTSTATUS
-ControlMiniportQuery(
-    _In_ PDEVICE_OBJECT DeviceObject,
-    _Out_ PBOOLEAN SignatureMatch,
-    _Out_ PBOOLEAN VersionMatch)
-{
-    PVOID buffer;
-    PYUMEDISK_MESSAGE message;
-    PSRB_IO_CONTROL control;
-    PYUMEDISK_SCSI_INFO info;
-    NTSTATUS status;
-
-    *SignatureMatch = FALSE;
-    *VersionMatch = FALSE;
-
-    buffer = ControlMessageAllocate(60);
-    if (buffer == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    message = ControlMessageAt(buffer);
-    ControlMessageInit(message, 60, YumeDiskCommandQueryScsiInfo, 0, 0, 0);
-
-    status = ControlMiniportIssue(DeviceObject, buffer, 60);
-
-    control = (PSRB_IO_CONTROL)buffer;
-    if (NT_SUCCESS(status) &&
-        NT_SUCCESS((NTSTATUS)control->ReturnCode) &&
-        (control->Length >= 60) &&
-        (message->Header.Size >= 60) &&
-        (message->Header.PayloadLength >= sizeof(YUMEDISK_SCSI_INFO))) {
-        info = (PYUMEDISK_SCSI_INFO)message->Payload;
-        if (RtlEqualMemory(info->AdapterSignature,
-                           YUMEDISK_MINIPORT_SIGNATURE,
-                           sizeof(YUMEDISK_MINIPORT_SIGNATURE))) {
-            *SignatureMatch = TRUE;
-            *VersionMatch = (info->VersionBe == YUMEDISK_COMPONENT_VERSION_BE);
-        }
-    }
-
-    ControlMessageFree(buffer);
-    return status;
-}
-
-static
-BOOLEAN
-ControlMiniportPdoMatches(
-    _In_ PDEVICE_OBJECT DeviceObject,
-    _In_ PDEVICE_OBJECT ChildPdo)
-{
-    PDEVICE_OBJECT base;
-    BOOLEAN match;
-
-    base = IoGetDeviceAttachmentBaseRef(DeviceObject);
-    if (base == NULL) {
-        return FALSE;
-    }
-
-    match = (base == ChildPdo);
-    ObDereferenceObject(base);
-    return match;
-}
-
-NTSTATUS
-ControlMiniportOpenForPdo(
-    _In_ PDEVICE_OBJECT ChildPdo,
-    _Out_ PDEVICE_OBJECT *DeviceObject)
-{
-    PWSTR links = NULL;
-    PWSTR current;
-    NTSTATUS status;
-    NTSTATUS listStatus;
-    BOOLEAN versionMismatch = FALSE;
-
-    *DeviceObject = NULL;
-
-    if (ChildPdo == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    listStatus = IoGetDeviceInterfaces(&CONTROL_GUID_STORAGEPORT, NULL, 0, &links);
-    if (!NT_SUCCESS(listStatus)) {
-        return listStatus;
-    }
-    if (links == NULL) {
-        return STATUS_NOT_FOUND;
-    }
-
-    for (current = links; *current != L'\0'; ) {
-        UNICODE_STRING name;
-        PFILE_OBJECT fileObject = NULL;
-        PDEVICE_OBJECT deviceObject = NULL;
-        BOOLEAN signatureMatch = FALSE;
-        BOOLEAN versionMatch = FALSE;
-
-        RtlInitUnicodeString(&name, current);
-        current += (name.Length / sizeof(WCHAR)) + 1;
-
-        status = IoGetDeviceObjectPointer(&name,
-                                          FILE_READ_ATTRIBUTES,
-                                          &fileObject,
-                                          &deviceObject);
-        if (!NT_SUCCESS(status)) {
-            continue;
-        }
-
-        if (!ControlMiniportPdoMatches(deviceObject, ChildPdo)) {
-            ObDereferenceObject(fileObject);
-            continue;
-        }
-
-        status = ControlMiniportQuery(deviceObject, &signatureMatch, &versionMatch);
-        if (NT_SUCCESS(status) && signatureMatch && versionMatch) {
-            /*
-             * Keep only a device object reference. A held file object is a
-             * PnP removal veto: with one open, an external remove of the
-             * adapter is deferred to the next boot and the child cleanup -
-             * which is what tells the application - never runs.
-             */
-            ObReferenceObject(deviceObject);
-            ObDereferenceObject(fileObject);
-            *DeviceObject = deviceObject;
-            ExFreePool(links);
-            return STATUS_SUCCESS;
-        }
-
-        if (signatureMatch && !versionMatch) {
-            versionMismatch = TRUE;
-        }
-
-        ObDereferenceObject(fileObject);
-    }
-
-    ExFreePool(links);
-
-    return versionMismatch ? STATUS_REVISION_MISMATCH : STATUS_NOT_FOUND;
 }
 
 VOID

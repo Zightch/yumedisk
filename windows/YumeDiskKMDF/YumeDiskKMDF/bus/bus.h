@@ -10,8 +10,7 @@ VOID
 ControlBusTeardown(
     _In_ PCONTROL_DEVICE Device);
 
-/* Enqueued by EvtDevicePrepareHardware; signals BusStartedEvent and reports
-   any child that was waiting for the bus to be started. */
+/* Enqueued by EvtDevicePrepareHardware; signals BusStartedEvent. */
 VOID
 ControlBusStartWorkItem(
     _In_ PCONTROL_DEVICE Device);
@@ -21,10 +20,11 @@ VOID
 ControlBusWaitStarted(
     _In_ PCONTROL_DEVICE Device);
 
-/* Arm the delayed start observation for a freshly reported child. */
+/* Child start report from the SCSI miniport (IOCTL_YUMEDISK_ADAPTER_STATE). */
 VOID
-ControlBusArmStartWatch(
-    _In_ PCONTROL_DEVICE Device);
+ControlBusHandleAdapterState(
+    _In_ PCONTROL_DEVICE Device,
+    _In_ WDFREQUEST Request);
 
 NTSTATUS
 ControlBusReportChild(

@@ -1,7 +1,7 @@
 /*++
     control/control.c - IOCTL_SCSI_MINIPORT 同步命令分发。
 
-    命令表：QueryScsiInfo(2)、AttachControl(30)、DetachControl(31)、
+    命令表：AttachControl(30)、DetachControl(31)、
     Heartbeat(6)、ConfigureUnit(40)、RemoveUnit(41)、AdoptStagingAck(34)、
     NotifyDataChanged(7)。输入与输出是同一块缓冲，应答不超过请求长度。
 
@@ -76,29 +76,6 @@ YdRespondMessage(
 /* ------------------------------------------------------------------ */
 /* 会话 / 端点命令                                                      */
 /* ------------------------------------------------------------------ */
-
-static
-VOID
-YdHandleQueryScsiInfo(
-    _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
-    _Inout_ PYUMEDISK_MESSAGE Message)
-{
-    PYUMEDISK_SCSI_INFO info;
-
-    if (Message->Header.Size < 60) {
-        YdRespondMessage(Adapter, Srb, STATUS_BUFFER_TOO_SMALL,
-                         YUMEDISK_MESSAGE_BASE_SIZE, 0);
-        return;
-    }
-
-    info = (PYUMEDISK_SCSI_INFO)Message->Payload;
-    info->VersionBe = YUMEDISK_COMPONENT_VERSION_BE;
-    RtlCopyMemory(info->AdapterSignature, YUMEDISK_MINIPORT_SIGNATURE, 7);
-    info->AdapterSignature[7] = 0;
-
-    YdRespondMessage(Adapter, Srb, STATUS_SUCCESS, 60, sizeof(YUMEDISK_SCSI_INFO));
-}
 
 static
 VOID
@@ -373,7 +350,6 @@ YdCommandNeedsSession(
     _In_ ULONG Command)
 {
     switch (Command) {
-    case YumeDiskCommandQueryScsiInfo:
     case YumeDiskCommandAttachControl:
     case YumeDiskCommandDetachControl:
         return FALSE;
@@ -388,7 +364,6 @@ YdCommandIgnoresCloseGate(
     _In_ ULONG Command)
 {
     switch (Command) {
-    case YumeDiskCommandQueryScsiInfo:
     case YumeDiskCommandAttachControl:
     case YumeDiskCommandDetachControl:
         return TRUE;
@@ -466,10 +441,6 @@ YdControlIoctl(
     }
 
     switch (command) {
-    case YumeDiskCommandQueryScsiInfo:
-        YdHandleQueryScsiInfo(Adapter, Srb, message);
-        break;
-
     case YumeDiskCommandAttachControl:
         YdHandleAttachControl(Adapter, Srb, message, payloadLength);
         break;

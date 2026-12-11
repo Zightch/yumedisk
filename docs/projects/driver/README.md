@@ -40,6 +40,16 @@
     的活性判断。
 12. 读写 SRB 允许无限：它等的是宿主媒体，属于跨不可控边界；活性靠心跳，回收靠
     关闭会话。驱动不发明时间。
+13. GUID/UUID 的取用顺序固定：先看系统是否已经定义过（WDK/SDK 头里的
+    `GUID_DEVINTERFACE_*`、`DEVPKEY_*`、设备属性键等），**有就直接用系统的符号**，
+    系统定义的优先级高于自己写；系统没有定义才按项目自定义处理，且只写在公共头文件
+    `windows/shared/yumedisk_proto.h`，一个 GUID 只定义一次。任何 `.c`/`.h` 都不手写
+    GUID 字面量，也不复制系统 GUID 的值。
+14. 子适配器的启动结果由它自己反向上报：miniport 在 `HwInitialize` 末尾向总线发一次
+    `IOCTL_YUMEDISK_ADAPTER_STATE`（成功带 storport FDO，失败带 NTSTATUS），KMDF
+    据此 settle 建盘事务，不枚举 storport 接口、不轮询启动、不读任何 devnode 状态。
+    PDO 创建之后到子适配器上报之前的窗口，KMDF 不做承诺：没有上报就一直等；驱动
+    镜像、加载、签名、重启等属于外部因素，KMDF 不处理（见 lifecycle §1.1）。
 
 ## 停机与拆盘边界
 

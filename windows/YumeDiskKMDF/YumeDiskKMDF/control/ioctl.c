@@ -8,6 +8,7 @@
     miniport sees it.
 --*/
 
+#include "../bus/bus.h"
 #include "../bus/disk.h"
 #include "../control/message.h"
 #include "../core/defs.h"
@@ -96,9 +97,8 @@ ControlHandleQueryScsiInfo(
 
     /*
      * No adapter exists before the first disk is created, so the session
-     * answers with the component version it requires from every adapter it
-     * will later open. The per-adapter handshake still runs QueryScsiInfo
-     * against each child adapter.
+     * answers with the component version. Each child adapter repeats the
+     * version in its own start report; the bus rejects a mismatch there.
      */
     response = (PYUMEDISK_MESSAGE)output;
     RtlZeroMemory(response, size);
@@ -449,6 +449,14 @@ ControlEvtIoDeviceControl(
     UNREFERENCED_PARAMETER(Queue);
     UNREFERENCED_PARAMETER(OutputBufferLength);
     UNREFERENCED_PARAMETER(InputBufferLength);
+
+    /* 子适配器的启动上报：内核侧通道，没有会话、没有文件对象。 */
+    if (IoControlCode == IOCTL_YUMEDISK_ADAPTER_STATE) {
+        ControlBusHandleAdapterState(
+            ControlGetDeviceContext(WdfIoQueueGetDevice(Queue)),
+            Request);
+        return;
+    }
 
     if (IoControlCode != IOCTL_YUMEDISK_APP_COMMAND) {
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);

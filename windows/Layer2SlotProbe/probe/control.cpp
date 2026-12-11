@@ -5,7 +5,7 @@
 HANDLE OpenControlDevice()
 {
     HDEVINFO infoSet = SetupDiGetClassDevsW(
-        &kControlGuid,
+        &GUID_YUMEDISK_CONTROL,
         nullptr,
         nullptr,
         DIGCF_DEVICEINTERFACE | DIGCF_PRESENT);
@@ -21,7 +21,7 @@ HANDLE OpenControlDevice()
         if (!SetupDiEnumDeviceInterfaces(
                 infoSet,
                 nullptr,
-                &kControlGuid,
+                &GUID_YUMEDISK_CONTROL,
                 index,
                 &interfaceData)) {
             if (GetLastError() != ERROR_NO_MORE_ITEMS) {

@@ -636,9 +636,6 @@ ControlDiskCreate(
         return;
     }
 
-    /* The child start is observed on a delayed work item. */
-    ControlBusArmStartWatch(device);
-
     /* No deadline: the child terminal state is delivered by PnP through the
        observer work item or the child cleanup callback. */
     KeWaitForSingleObject(&disk->StartEvent,

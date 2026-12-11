@@ -133,6 +133,10 @@ YdHwInitialize(
     NTSTATUS status;
 
     status = YdAdapterStart((YD_ADAPTER *)DeviceExtension, DeviceExtension);
+
+    /* 启动结果反向上报；成功/失败都报，KMDF 不再等定时观察。 */
+    YdReportAdapterState((YD_ADAPTER *)DeviceExtension, status);
+
     return NT_SUCCESS(status);
 }
 

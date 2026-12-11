@@ -90,7 +90,7 @@ YdSessionBeginClose(
     KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
 }
 
-/* 关闭闸门：端点关闭后只有 Attach/Detach/QueryScsiInfo 进入。 */
+/* 关闭闸门：端点关闭后只有 Attach/Detach 进入。 */
 NTSTATUS
 YdEndpointCheck(
     _Inout_ YD_ADAPTER *Adapter,

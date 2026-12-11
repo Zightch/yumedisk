@@ -26,8 +26,10 @@ ControlDeviceCreate(
 
     *Device = NULL;
 
-    WdfDeviceInitSetExclusive(DeviceInit, TRUE);
-
+    /*
+     * 不能用 DO_EXCLUSIVE：内核侧的启动上报要临时打开这个设备，exclusive
+     * 会和应用的会话句柄互斥。单应用会话改在 EvtFileCreate 里显式预约。
+     */
     WDF_FILEOBJECT_CONFIG_INIT(&fileConfig,
                                ControlEvtFileCreate,
                                ControlEvtFileCleanup,
@@ -50,10 +52,10 @@ ControlDeviceCreate(
     context->ChildList = NULL;
     context->Session = NULL;
     context->ChildrenAlive = 0;
-    context->StartTimer = NULL;
     context->StartWorkItem = NULL;
     context->BusStarted = FALSE;
     context->Shutdown = FALSE;
+    context->SessionReserved = FALSE;
 
     KeInitializeSpinLock(&context->Lock);
     KeInitializeEvent(&context->ChildrenEvent, NotificationEvent, FALSE);
@@ -61,6 +63,14 @@ ControlDeviceCreate(
 
     status = WdfDeviceCreateDeviceInterface(device,
                                             &GUID_YUMEDISK_CONTROL,
+                                            NULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    /* 内核上报通道：子适配器用它找到总线，不建立会话。 */
+    status = WdfDeviceCreateDeviceInterface(device,
+                                            &GUID_YUMEDISK_BUS,
                                             NULL);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -94,18 +104,53 @@ ControlEvtFileCreate(
     _In_ WDFFILEOBJECT FileObject)
 {
     WDF_OBJECT_ATTRIBUTES attributes;
+    PCONTROL_DEVICE deviceContext;
     PCONTROL_SESSION session;
+    KIRQL oldIrql;
+    BOOLEAN reserved = FALSE;
     NTSTATUS status;
+
+    /*
+     * 内核打开只用于子适配器的启动上报：不给文件对象建会话，也不占应用
+     * 会话名额。设备因此不能设 DO_EXCLUSIVE（见 ControlDeviceCreate）。
+     */
+    if (WdfRequestGetRequestorMode(Request) == KernelMode) {
+        WdfRequestComplete(Request, STATUS_SUCCESS);
+        return;
+    }
+
+    deviceContext = ControlGetDeviceContext(Device);
+
+    KeAcquireSpinLock(&deviceContext->Lock, &oldIrql);
+    if ((deviceContext->Session == NULL) && !deviceContext->SessionReserved) {
+        deviceContext->SessionReserved = TRUE;
+        reserved = TRUE;
+    }
+    KeReleaseSpinLock(&deviceContext->Lock, oldIrql);
+
+    if (!reserved) {
+        /* 保持原来的"单应用会话"语义。 */
+        WdfRequestComplete(Request, STATUS_SHARING_VIOLATION);
+        return;
+    }
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, CONTROL_SESSION);
 
     status = WdfObjectAllocateContext(FileObject, &attributes, &session);
     if (!NT_SUCCESS(status)) {
+        KeAcquireSpinLock(&deviceContext->Lock, &oldIrql);
+        deviceContext->SessionReserved = FALSE;
+        KeReleaseSpinLock(&deviceContext->Lock, oldIrql);
         WdfRequestComplete(Request, status);
         return;
     }
 
     status = ControlSessionOpen(session, Device, FileObject);
+
+    KeAcquireSpinLock(&deviceContext->Lock, &oldIrql);
+    deviceContext->SessionReserved = FALSE;
+    KeReleaseSpinLock(&deviceContext->Lock, oldIrql);
+
     if (!NT_SUCCESS(status)) {
         WdfRequestComplete(Request, status);
         return;
@@ -174,7 +219,4 @@ ControlEvtDeviceCleanup(
      * PASSIVE drain (work item flush) already ran in
      * EvtDeviceReleaseHardware.
      */
-    if (device->StartTimer != NULL) {
-        WdfTimerStop(device->StartTimer, FALSE);
-    }
 }

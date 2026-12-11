@@ -35,6 +35,30 @@ static const GUID GUID_YUMEDISK_CONTROL = {
     0x72d587ef, 0xab50, 0x490a, { 0x9f, 0xf2, 0x90, 0x72, 0xcd, 0xe5, 0x1d, 0x42 }
 };
 
+/* 控制设备上的子→总线启动上报接口；内核侧打开，不建立会话。 */
+static const GUID GUID_YUMEDISK_BUS = {
+    0x2f6f4c1a, 0x7d31, 0x4a0e, { 0x9c, 0x63, 0x51, 0x0b, 0xa4, 0x8e, 0x2d, 0x77 }
+};
+
+/*
+ * 子适配器（SCSI miniport）在 HwInitialize 结束时向总线发一次的启动结果。
+ * 内核侧通道，只有子设备会发：PhysicalPdo 是总线给它的 PDO，AdapterFdo 是
+ * storport 的 FDO；总线用 PhysicalPdo 匹配盘行，用 AdapterFdo 做后续同步命令。
+ */
+typedef struct _YUMEDISK_ADAPTER_STATE {
+    ULONG Size;
+    ULONG Flags;            /* YUMEDISK_ADAPTER_STATE_FLAG_READY */
+    ULONG VersionBe;
+    LONG Status;            /* 失败时的 NTSTATUS；成功时为 0 */
+    ULONGLONG AdapterFdo;
+    ULONGLONG PhysicalPdo;
+} YUMEDISK_ADAPTER_STATE, *PYUMEDISK_ADAPTER_STATE;
+
+#define YUMEDISK_ADAPTER_STATE_FLAG_READY 0x00000001u
+
+#define IOCTL_YUMEDISK_ADAPTER_STATE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x901, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
 typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandInvalid = 0,
     YumeDiskCommandQueryKmdfInfo = 1,

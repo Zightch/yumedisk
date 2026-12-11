@@ -25,11 +25,11 @@
 
 按执行顺序（本轮为干净重写：SCSI 与 KMDF 的源文件已清空，只保留工程文件与 INF，按下列条目从零实现）：
 
-1. KMDF 子设备管理：动态子设备列表，子设备描述携带盘 id；创建与删除、等 storport 接口出现并握手、启动失败或握手失败时回滚；无盘时列表中没有任何子设备。子设备必须设置 DeviceID（`WdfPdoInitAssignDeviceID`），否则 PnP 不建节点；报告子设备要在设备启动后（`EvtDevicePrepareHardware` 入队 work item 或在首个命令上下文），扫描回调与 `EvtDeviceAdd` 内添加都不枚举；KMDF 发起的移除调用 `WdfChildListUpdateChildDescriptionAsMissing`；启动成功以 storport 接口出现并握手为准，内核没有“子设备启动失败”的 PnP 通知（`CM_Register_Notification` 是用户态 API），失败要靠延时工作项读子 PDO 的 `DEVPKEY_Device_DevNodeStatus` / `DEVPKEY_Device_ProblemCode`（`DN_HAS_PROBLEM`）确认。
+1. KMDF 子设备管理：动态子设备列表，子设备描述携带盘 id；创建与删除、等子适配器主动上报启动结果、启动失败或上报失败时回滚；无盘时列表中没有任何子设备。子设备必须设置 DeviceID（`WdfPdoInitAssignDeviceID`），否则 PnP 不建节点；报告子设备要在设备启动后（`EvtDevicePrepareHardware` 入队 work item 或在首个命令上下文），扫描回调与 `EvtDeviceAdd` 内添加都不枚举；KMDF 发起的移除调用 `WdfChildListUpdateChildDescriptionAsMissing`。启动成功由 miniport 在 `HwInitialize` 末尾向总线发 `IOCTL_YUMEDISK_ADAPTER_STATE` 上报（带 storport FDO 与组件版本），KMDF 用上报里的物理 PDO 匹配盘行后 settle，不枚举 storport 接口、不轮询启动。PDO 创建之后到子适配器上报之前，KMDF 不做任何承诺：不读 devnode 状态（`DEVPKEY_Device_DevNodeStatus` / `ProblemCode` 也不碰）、不处理驱动签名/加载失败/禁用/重启等外部因素、不设超时、不重试；没有上报就一直等。驱动问题属于外部不可控因素，交给用户自己解决。
 2. SCSI 单单元改造：驱动入口即存在 bus0/target0/lun0，删除多 target 表、TargetId 解析、REPORT LUNS 多单元和建单元任务；新增 ConfigureUnit（媒体到达）、RemoveUnit（冷拔）、UnitWatch（KMDF 挂起、miniport 在单元停止时完成的异步槽）。
 3. 路径模式：建盘载荷增加显式模式位（位 0 = Page，由 PageDelivery 映射）。页路径校验 section 类型、读写权限与长度；槽路径不解析 section、不校验、不拒绝，转发 ConfigureUnit 时把 MediaSection 置 0，只等投槽批。多给的 section 不校验，正常创建。ConfigureUnit 把模式交给 miniport，单元存成只读 u8；StartIo 只按模式分支，页盘不再逐 I/O 尝试页路径或回退槽。页路径下投来的槽批仍受理并按 idle 返回，不拒绝、不报错。
 4. 每盘上下文与 Phase：`Starting → Ready → Stopping → Removing`，外加安全弹出预算耗尽后的 `EjectPending`；按盘独立，不设全局作业队列；落地拒绝矩阵（见实现细节）。
-5. 建盘事务：校验 → 分配盘 id → 创建子设备 → 等启动与握手 → Attach → ConfigureUnit → 挂 UnitWatch → 回应用成功；任一步失败按回滚顺序撤销。
+5. 建盘事务：校验 → 分配盘 id → 创建子设备 → 等启动上报 → Attach → ConfigureUnit → 挂 UnitWatch → 回应用成功；任一步失败按回滚顺序撤销。
 6. 冷拔路径：RemoveDisk、会话关闭、surprise removal、驱动卸载。miniport 关门、取消全部在飞读写与槽、停单元、通知总线变化，报 stopped；KMDF 标记子设备缺失，移除完成后回 RemoveDisk 的应答。
 7. 安全弹出路径：系统 START STOP UNIT。压住系统 SRB、双向关门、排空读写与媒体、投 StopPending（带 attempt）、等 AdoptStagingAck（5+3 秒预算）、成功后完成系统 SRB、停单元、报 stopped；KMDF 生成 TargetRemoved 并删子设备。
 8. 路由与数据面：转发 miniport 消息时把 `Header.TargetId` 改写为 0；盘事件（`YUMEDISK_DISK_EVENT`）交付前把 TargetId 改写回会话盘 id；ConfigureUnit 携带 `AppTargetId`，miniport 写进读槽事件与写槽头，应用侧按自己的 TargetId 校验。ReadBatch/WriteBatch 按盘转发到对应子适配器的 submit routine。批格式、槽、AIMD、页交付都不动。
@@ -59,7 +59,7 @@
 
 - KMDF 根设备改为总线驱动，使用动态子设备列表：`WdfChildListCreate` + `EvtChildListCreateDevice` + `WdfChildListAddOrUpdateChildDescriptionAsPresent`；删除用 `WdfChildListUpdateChildDescriptionAsMissing`，移除由 PnP 完成。子设备描述里带盘 id，KMDF 的每盘上下文从描述恢复。
 - `YumeDiskSCSI.inf` 的 `[Manufacturer]` 增加一行 `%YumeDiskSCSI.AdapterDesc% = YumeDiskSCSI_Device, YumeDisk\SCSIAdapter`，复用现有安装段与 `YumeDiskSCSI.sys`；`[Strings]` 增加 `YumeDiskSCSI.AdapterDesc = "YumeDisk SCSI Adapter"`。硬件 ID 只是匹配键，设备类由 INF 的 `[Version] Class` 决定，仍是 SCSIAdapter；父设备保持 System 类。
-- 启动完成判定：成功信号是该子适配器的 `GUID_DEVINTERFACE_STORAGEPORT` 接口出现并握手（`IoRegisterPlugPlayNotification` 可带 `INCLUDE_EXISTING`，或直接枚举接口）。内核没有“子设备启动失败”的 PnP 通知（`CM_Register_Notification` 是用户态 API）；失败要在延时工作项里读子 PDO 的 `DEVPKEY_Device_DevNodeStatus` / `DEVPKEY_Device_ProblemCode`，`DN_HAS_PROBLEM` 即失败。这不是用超时伪造活性，而是向上游查询失败状态；查询时机与可用性要在实现时实测。
+- 启动完成判定：成功信号是子适配器自己的上报（`IOCTL_YUMEDISK_ADAPTER_STATE`，内核打开总线接口设备发一次；控制设备因此不设 `DO_EXCLUSIVE`，改在文件创建回调里显式预约唯一应用会话）。上报走到总线后，KMDF 用 `PhysicalPdo` 匹配 Starting 盘行、校验 `AdapterFdo` 的 base PDO 是同一个 PDO、校验组件版本，然后 settle。没有上报就一直等：PDO 创建后到子适配器起来之前的窗口不做承诺，驱动镜像/加载/签名/重启等外部因素不观察、不兜底（见 `docs/projects/driver/lifecycle-guarantees.md` §1.1）。
 - 子 PDO 的 cleanup 回调是两种事件的观测点：我们自己标记缺失后的移除完成，以及外部禁用/移除。用 Phase 区分，不另设标志。
 
 ### 盘 id 与子设备身份
@@ -88,7 +88,7 @@
 
 ### 建盘事务
 
-- 顺序：校验盘 id、盘数上限、页路径的 section（槽路径不校验）→ 分配盘 id → 添加子设备 → 等 `DN_STARTED` 与 storport 接口、握手 → AttachControl（登记 submit routine/context 与完成回调）→ ConfigureUnit（携带会话 id、几何、只读、模式与 section 对象，槽路径的 section 为 0）→ 挂 UnitWatch → 回应用成功。
+- 顺序：校验盘 id、盘数上限、页路径的 section（槽路径不校验）→ 分配盘 id → 添加子设备 → 等子适配器上报启动结果 → AttachControl（登记 submit routine/context 与完成回调）→ ConfigureUnit（携带会话 id、几何、只读、模式与 section 对象，槽路径的 section 为 0）→ 挂 UnitWatch → 回应用成功。
 - `ConfigureUnit` 返回成功表示媒体就绪、总线变化已发出；磁盘对象由系统异步枚举，应用收到成功不等于盘符已出现，本轮不去等盘符。
 - section 引用：KMDF 在 ConfigureUnit 期间持有 section 对象引用，调用返回后释放；miniport 映射视图失败时不保留映射。
 - 失败回滚顺序：撤 UnitWatch → Detach → 子设备标记缺失 → 释放盘 id → 回错误。应用只看到成功或错误。
@@ -224,7 +224,7 @@
 
 | 操作 | 结果只有 | 原子 | 推进方与界 |
 | --- | --- | --- | --- |
-| 建盘 | 成功，或什么都没做 | 是 | PnP 启动与握手（终态由 PnP 给出）；ConfigureUnit 同步返回；任一步失败按回滚顺序撤销 |
+| 建盘 | 成功，或什么都没做 | 是 | 子适配器上报启动结果；PDO 之后没有上报就一直等（外部因素，不兜底）；ConfigureUnit 同步返回；任一步失败按回滚顺序撤销 |
 | ConfigureUnit | 媒体就绪，或失败并回滚子设备 | 是 | miniport 同步完成 |
 | UnitWatch | 恰好一次完成 | 是 | miniport；安全弹出还等系统 SRB 成功，冷拔不等 |
 | 冷拔 | 停住并移除 | 否，分步 | miniport 可强制；PnP 移除不可强制、无超时 |
@@ -255,8 +255,8 @@
 
 耦合面（实现时要逐条检查）：
 
-1. KMDF 与 PnP 的子设备生命周期：创建靠子设备列表，启动靠 storport 接口与对 PDO devnode 状态的查询，移除靠 PnP 与卷栈。启动失败与移除受阻都在这里。
-2. KMDF 与 miniport 的内部协议：ConfigureUnit、RemoveUnit、UnitWatch、Per-adapter Attach/Detach/心跳、会话 id 共用、TargetId 改写。两个驱动必须同版本发布，握手按子适配器逐次做。
+1. KMDF 与 PnP 的子设备生命周期：创建靠子设备列表，启动只靠 miniport 的反向上报（PDO 之后无上报就一直等，不观察 devnode、不兜底），移除靠 PnP 与卷栈。启动窗口是外部不可控区，KMDF 不做承诺。
+2. KMDF 与 miniport 的内部协议：启动上报、ConfigureUnit、RemoveUnit、UnitWatch、Per-adapter Attach/Detach/心跳、会话 id 共用、TargetId 改写。两个驱动必须同版本发布，版本在 Attach 与启动上报两处校验。
 3. 应用与 KMDF 的事件语义：TargetRemoved 的生成时机与缓存规则；应用没有挂起槽时不能丢事件。
 4. 单元与磁盘对象的异步关系：ConfigureUnit 成功早于磁盘对象出现；磁盘对象可能先于单元消失（系统单独卸载磁盘对象），KMDF 不观测这种卸载，后续总线变化可重新枚举。
 5. 删除顺序：停单元 → 通知总线变化 → 报 stopped → 删子设备。顺序错会让卷栈在 adapter 移除时还挂着 I/O。
@@ -274,7 +274,7 @@
 6. 事件缓存按盘上限一条；应用长期不提交事件槽时缓存条数等于有盘的子适配器数。
 7. fan-in 在"事件完成到应用重新提交"之间的窗口需要缓存，实现时容易出现丢事件或重复投递。
 8. TargetId 改写让 miniport 看不到会话级编号，抓包与日志要按子适配器+本地 0 关联。
-9. 子设备启动失败没有内核 PnP 通知；失败判定依赖查询 PDO 的 devnode 状态（`IoGetDevicePropertyData` 读 `DEVPKEY_Device_DevNodeStatus` / `ProblemCode`），查询时机与可用性留待实现时实测。
+9. 子设备启动失败没有内核 PnP 通知；已确认 KMDF 不查询 devnode、不检测签名/加载/重启，PDO 之后只等子适配器上报，没有上报就一直等；这类驱动问题属于外部不可控因素，由用户解决。
 10. 每个子适配器都带一个 StorPort 实例、一个 miniport 实例与一个 flush 线程（页路径没有媒体 worker；控制器线程删除），盘数增加时内存与线程数线性增长。
 11. 路径模式在建盘时固定，运行期不能切换；要换模式必须拆盘重建。页路径要求 section 大小不小于磁盘大小，由 KMDF 在创建入口校验，miniport 映射时仍校验自己的输入；槽路径忽略 section，传了也不校验。
 

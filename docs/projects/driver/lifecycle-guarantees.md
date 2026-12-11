@@ -12,10 +12,24 @@ AppKernel 及以上需要什么不在本文范围内。结构与等待的通用�
 ## 1. 驱动只承诺三件事
 
 1. **受理即确定。** 命令进来，要么当场给出确定结果，要么明确拒绝；不存在"先收下、可能永远不完成"。
-2. **受理即有界完成。** 一旦受理，驱动自己负责推进到成功、取消或硬件错误三者之一。
+2. **受理即有界完成。** 一旦受理，驱动自己负责推进到成功、取消或硬件错误三者之一。边界是驱动自己能推进的部分：建盘在报告 PDO 之后等子适配器启动不在承诺内（见 §1.1）。
 3. **拒绝只有两种理由**：参数非法，或资源被占（内存不足 / 适配器正在停止）。被拒时命令没有产生任何副作用。
 
 对应地，驱动内部**不做**：超时完成、内部重试、补发、延迟事件、去重标志。
+
+### 1.1 建盘窗口：PDO 创建之后
+
+KMDF 对建盘只负责到"把子适配器的 PDO 报告给 PnP、让它出现在设备树里"这一步。从 PDO 创建成功到子适配器（SCSI miniport）自己上报启动结果，这个窗口里 KMDF **不做任何承诺**：
+
+- 不读、不轮询任何 devnode 状态（`DEVPKEY_Device_DevNodeStatus`、`DEVPKEY_Device_ProblemCode` 都不碰）；
+- 不处理驱动签名、驱动镜像加载失败、设备被禁用、系统要求重启等外部因素；
+- 没有超时、没有重试、没有备用探测路径；
+- 子适配器上报"启动成功"→ 继续 Attach / ConfigureUnit；上报"启动失败"→ 按失败回滚；
+- 没有任何上报 → `KeWaitForSingleObject(StartEvent)` 一直等下去。
+
+PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外部不可控因素，由用户自行解决（重装驱动、修签名、重启、查环境）。KMDF 的活性承诺从子适配器自己的上报开始，到冷拔或关闭结束。
+
+这条边界也说明"驱动只承诺三件事"里的"有界完成"为什么不覆盖这里：建盘命令在报告 PDO 之后把推进权交给了另一个驱动实例，KMDF 不是它的上游，不能替它保证。
 
 ## 2. 逐操作：谁推进、谁保证
 
@@ -44,6 +58,7 @@ AppKernel 及以上需要什么不在本文范围内。结构与等待的通用�
 | 作业提交 | `YdControllerSubmitJob` | 无（队列无界，不等待） | 不适用 | — |
 | 作业执行 | `YdControllerThreadRoutine` | 自己 | 控制器线程串行取队列 | — |
 | `HwUnitControl` 等作业 | `YdAdapterUnitControl`（`YdAdapterSystemRemove`） | 自己的控制器线程 | 作业有界 | 硬挂（PASSIVE，可查） |
+| 建盘子适配器启动 | `ControlDiskCreate` 等 `StartEvent` | 子适配器自己上报 | 子适配器在 `HwInitialize` 末尾上报（见 §1.1） | 无上报就一直等：外部因素，KMDF 不兜底 |
 | 建盘映射 | `MmMapViewInSystemSpace` | 内核 | 映射必然返回 | 硬挂 |
 | 拆盘等在途 I/O 完成 | `YdBeginTargetRemove`（`YdDataClose` / `YdEventClose` / `YdMediaStop`） | SCSI 模块 | 只做完成，不等待 | — |
 | 关闭 owner 选举 | `ControlSessionClose`（`SessionLock` 内选举） | 无 | — | 后到者等 `CloseDoneEvent`（所有构建无界） |

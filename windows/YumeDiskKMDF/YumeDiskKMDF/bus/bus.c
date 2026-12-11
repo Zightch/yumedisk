@@ -9,11 +9,12 @@
     CreateDisk transaction waits for that work item before it adds a
     description.
 
-    A child start has no kernel PnP success notification. Success is the
-    storport interface of that exact child appearing and answering the
-    handshake; failure is the child PDO reporting DN_HAS_PROBLEM. The
-    observer reads the devnode state on a delayed work item, never by
-    timing out.
+    A child start has no kernel PnP success notification, so the child
+    reports its own result: at the end of HwInitialize the miniport sends
+    IOCTL_YUMEDISK_ADAPTER_STATE to the bus device interface, and the bus
+    settles the CreateDisk transaction from that report alone. If no report
+    arrives, the transaction waits: driver image/load/signature/reboot
+    problems are outside this driver's boundary and are not observed here.
 --*/
 
 #include "../core/defs.h"
@@ -23,22 +24,6 @@
 #include "disk.h"
 
 #include <ntstrsafe.h>
-
-/* DEVPKEY_Device_DevNodeStatus / DEVPKEY_Device_ProblemCode */
-static const DEVPROPKEY CONTROL_DEVPKEY_DEVNODE_STATUS = {
-    { 0x4340a6c5, 0x93fa, 0x4706,
-      { 0x97, 0x2c, 0x7b, 0x64, 0x80, 0x08, 0xa5, 0xa7 } },
-    2
-};
-
-static const DEVPROPKEY CONTROL_DEVPKEY_PROBLEM_CODE = {
-    { 0x4340a6c5, 0x93fa, 0x4706,
-      { 0x97, 0x2c, 0x7b, 0x64, 0x80, 0x08, 0xa5, 0xa7 } },
-    3
-};
-
-#define CONTROL_DN_HAS_PROBLEM 0x00000400u
-#define CONTROL_DN_STARTED     0x00000008u
 
 static
 PCONTROL_SESSION
@@ -95,52 +80,6 @@ ControlBusFindDiskLocked(
 }
 
 static
-NTSTATUS
-ControlBusReadDevNodeStatus(
-    _In_ PDEVICE_OBJECT Pdo,
-    _Out_ ULONG *DevNodeStatus,
-    _Out_ ULONG *ProblemCode)
-{
-    ULONG value = 0;
-    ULONG length = 0;
-    DEVPROPTYPE type = 0;
-    NTSTATUS status;
-
-    *DevNodeStatus = 0;
-    *ProblemCode = 0;
-
-    status = IoGetDevicePropertyData(Pdo,
-                                     &CONTROL_DEVPKEY_DEVNODE_STATUS,
-                                     LOCALE_NEUTRAL,
-                                     0,
-                                     sizeof(value),
-                                     &value,
-                                     &length,
-                                     &type);
-    if (!NT_SUCCESS(status) || (length < sizeof(ULONG))) {
-        return status;
-    }
-    *DevNodeStatus = value;
-
-    value = 0;
-    length = 0;
-    type = 0;
-    if (NT_SUCCESS(IoGetDevicePropertyData(Pdo,
-                                           &CONTROL_DEVPKEY_PROBLEM_CODE,
-                                           LOCALE_NEUTRAL,
-                                           0,
-                                           sizeof(value),
-                                           &value,
-                                           &length,
-                                           &type)) &&
-        (length >= sizeof(ULONG))) {
-        *ProblemCode = value;
-    }
-
-    return STATUS_SUCCESS;
-}
-
-static
 VOID
 ControlBusSettleStart(
     _In_ PCONTROL_SESSION Session,
@@ -177,136 +116,132 @@ ControlBusSettleStart(
     *Applied = applied;
 }
 
+/*
+ * 子适配器启动结果上报。miniport 在 HwInitialize 结束时同步发一次：成功带
+ * storport FDO，失败带 NTSTATUS。总线只做匹配与 settle，绝不回打适配器——
+ * 上报线程正卡在这次 IOCTL 上，回打会和它自己的启动串行化。
+ */
 static
-VOID
-ControlBusObserveDisk(
+PCONTROL_DISK
+ControlBusFindStartingByPdoLocked(
     _In_ PCONTROL_SESSION Session,
-    _In_ PCONTROL_DISK Disk)
+    _In_ PDEVICE_OBJECT Pdo)
 {
-    KIRQL oldIrql;
-    BOOLEAN pending;
-    ULONG64 generation;
-    WDFDEVICE child;
-    PDEVICE_OBJECT pdo = NULL;
-    ULONG devNodeStatus = 0;
-    ULONG problemCode = 0;
-    PDEVICE_OBJECT deviceObject = NULL;
-    BOOLEAN applied = FALSE;
-    NTSTATUS status;
-
-    KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    pending = (Disk->Phase == ControlDiskStarting) && !Disk->StartSettled;
-    generation = Disk->Generation;
-    child = Disk->ChildDevice;
-    if (pending && (Disk->ChildPdo != NULL)) {
-        /*
-         * The child cleanup clears ChildPdo under this lock, so a reference
-         * taken here is always taken while the PDO is still alive. The
-         * reference covers the property query and the interface walk below.
-         */
-        pdo = Disk->ChildPdo;
-        ObReferenceObject(pdo);
-    }
-    KeReleaseSpinLock(&Session->Lock, oldIrql);
-
-    if (!pending || (pdo == NULL) || (child == NULL)) {
-        return;
-    }
-
-    /*
-     * Success is the storport interface of this exact child answering the
-     * handshake; the devnode status only supplies the failure state below.
-     */
-    status = ControlMiniportOpenForPdo(pdo, &deviceObject);
-    if (NT_SUCCESS(status)) {
-        ControlBusSettleStart(Session,
-                              Disk,
-                              generation,
-                              STATUS_SUCCESS,
-                              deviceObject,
-                              &applied);
-        ObDereferenceObject(pdo);
-        return;
-    }
-
-    if (status == STATUS_REVISION_MISMATCH) {
-        ControlBusSettleStart(Session,
-                              Disk,
-                              generation,
-                              status,
-                              NULL,
-                              &applied);
-        ObDereferenceObject(pdo);
-        return;
-    }
-
-    status = ControlBusReadDevNodeStatus(pdo, &devNodeStatus, &problemCode);
-    if (NT_SUCCESS(status) &&
-        ((devNodeStatus & CONTROL_DN_HAS_PROBLEM) != 0)) {
-        UNREFERENCED_PARAMETER(problemCode);
-        ControlBusSettleStart(Session,
-                              Disk,
-                              generation,
-                              STATUS_DEVICE_NOT_READY,
-                              NULL,
-                              &applied);
-    }
-
-    /* Still starting: the interface is not there and no problem was
-       reported. The timer looks again. */
-    ObDereferenceObject(pdo);
-}
-
-static
-VOID
-ControlBusObserveStarting(
-    _In_ PCONTROL_DEVICE Device)
-{
-    PCONTROL_SESSION session;
     ULONG index;
-    BOOLEAN stillStarting = FALSE;
-
-    session = ControlBusReferenceSession(Device);
-    if (session == NULL) {
-        return;
-    }
 
     for (index = 0; index < CONTROL_MAX_DISKS; index++) {
-        KIRQL oldIrql;
-        BOOLEAN pending;
+        PCONTROL_DISK disk = &Session->Disks[index];
 
-        KeAcquireSpinLock(&session->Lock, &oldIrql);
-        pending = (session->Disks[index].Phase == ControlDiskStarting) &&
-                  !session->Disks[index].StartSettled;
-        KeReleaseSpinLock(&session->Lock, oldIrql);
-
-        if (!pending) {
-            continue;
+        if ((disk->Phase == ControlDiskStarting) &&
+            !disk->StartSettled &&
+            (disk->ChildPdo == Pdo)) {
+            return disk;
         }
-
-        ControlBusObserveDisk(session, &session->Disks[index]);
-        stillStarting = TRUE;
     }
 
-    if (stillStarting && !Device->Shutdown) {
-        WdfTimerStart(Device->StartTimer,
-                      WDF_REL_TIMEOUT_IN_MS(CONTROL_START_POLL_MS));
-    }
-
-    ControlBusDereferenceSession(session);
+    return NULL;
 }
 
-static
 VOID
-ControlEvtStartTimer(
-    _In_ WDFTIMER Timer)
+ControlBusHandleAdapterState(
+    _In_ PCONTROL_DEVICE context,
+    _In_ WDFREQUEST Request)
 {
-    WDFDEVICE device;
-    PCONTROL_DEVICE context;
+    PCONTROL_SESSION session;
+    PCONTROL_DISK disk = NULL;
+    PYUMEDISK_ADAPTER_STATE state;
+    PVOID buffer = NULL;
+    PDEVICE_OBJECT fdo;
+    PDEVICE_OBJECT base;
+    PDEVICE_OBJECT referenced = NULL;
+    PDEVICE_OBJECT pdo;
+    ULONG64 generation = 0;
+    NTSTATUS settleStatus;
+    NTSTATUS status;
+    BOOLEAN applied = FALSE;
+    KIRQL oldIrql;
 
-    device = WdfTimerGetParentObject(Timer);
-    context = ControlGetDeviceContext(device);
-    WdfWorkItemEnqueue(context->StartWorkItem);
+    if (WdfRequestGetRequestorMode(Request) != KernelMode) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    status = WdfRequestRetrieveInputBuffer(Request,
+                                           sizeof(YUMEDISK_ADAPTER_STATE),
+                                           &buffer,
+                                           NULL);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    state = (PYUMEDISK_ADAPTER_STATE)buffer;
+    if ((state->Size != sizeof(YUMEDISK_ADAPTER_STATE)) ||
+        ((state->Flags & ~YUMEDISK_ADAPTER_STATE_FLAG_READY) != 0) ||
+        (state->AdapterFdo == 0) ||
+        (state->PhysicalPdo == 0)) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    fdo = (PDEVICE_OBJECT)(ULONG_PTR)state->AdapterFdo;
+    pdo = (PDEVICE_OBJECT)(ULONG_PTR)state->PhysicalPdo;
+    base = IoGetDeviceAttachmentBaseRef(fdo);
+    if ((base == NULL) || (base != pdo)) {
+        if (base != NULL) {
+            ObDereferenceObject(base);
+        }
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    ObDereferenceObject(base);
+
+    if ((state->Flags & YUMEDISK_ADAPTER_STATE_FLAG_READY) != 0) {
+        if (state->VersionBe != YUMEDISK_COMPONENT_VERSION_BE) {
+            settleStatus = STATUS_REVISION_MISMATCH;
+        } else {
+            settleStatus = STATUS_SUCCESS;
+            ObReferenceObject(fdo);
+            referenced = fdo;
+        }
+    } else {
+        settleStatus = (NTSTATUS)state->Status;
+        if (NT_SUCCESS(settleStatus)) {
+            settleStatus = STATUS_DEVICE_NOT_READY;
+        }
+    }
+
+    session = ControlBusReferenceSession(context);
+    if (session != NULL) {
+        KeAcquireSpinLock(&session->Lock, &oldIrql);
+        disk = ControlBusFindStartingByPdoLocked(session, pdo);
+        if (disk != NULL) {
+            generation = disk->Generation;
+        }
+        KeReleaseSpinLock(&session->Lock, oldIrql);
+
+        if (disk != NULL) {
+            ControlBusSettleStart(session,
+                                  disk,
+                                  generation,
+                                  settleStatus,
+                                  referenced,
+                                  &applied);
+            /* settle 接管了那个引用（成功存盘行，失败释放）。 */
+            referenced = NULL;
+            UNREFERENCED_PARAMETER(applied);
+        }
+
+        ControlBusDereferenceSession(session);
+    }
+
+    if (referenced != NULL) {
+        ObDereferenceObject(referenced);
+    }
+
+    /* 没有本总线的盘行：让 miniport 去试下一个总线接口。 */
+    WdfRequestComplete(Request,
+                       (disk != NULL) ? STATUS_SUCCESS : STATUS_NOT_FOUND);
 }
 
 static
@@ -320,12 +255,14 @@ ControlEvtStartWorkItem(
     device = WdfWorkItemGetParentObject(WorkItem);
     context = ControlGetDeviceContext(device);
 
+    /*
+     * 只做总线启动闸门：子设备必须在总线启动之后报告，否则 PnP 不枚举。
+     * 子适配器起来没有就绪，由它自己向总线反向上报，这里不观察、不轮询。
+     */
     if (!context->BusStarted) {
         context->BusStarted = TRUE;
         KeSetEvent(&context->BusStartedEvent, IO_NO_INCREMENT, FALSE);
     }
-
-    ControlBusObserveStarting(context);
 }
 
 VOID
@@ -348,22 +285,11 @@ ControlBusWaitStarted(
     }
 }
 
-VOID
-ControlBusArmStartWatch(
-    _In_ PCONTROL_DEVICE Device)
-{
-    if ((Device->StartTimer != NULL) && !Device->Shutdown) {
-        WdfTimerStart(Device->StartTimer,
-                      WDF_REL_TIMEOUT_IN_MS(CONTROL_START_POLL_MS));
-    }
-}
-
 NTSTATUS
 ControlBusInitialize(
     _In_ PCONTROL_DEVICE Device)
 {
     WDF_CHILD_LIST_CONFIG listConfig;
-    WDF_TIMER_CONFIG timerConfig;
     WDF_WORKITEM_CONFIG workItemConfig;
     WDF_OBJECT_ATTRIBUTES attributes;
     NTSTATUS status;
@@ -376,14 +302,6 @@ ControlBusInitialize(
                                 &listConfig,
                                 WDF_NO_OBJECT_ATTRIBUTES,
                                 &Device->ChildList);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    WDF_TIMER_CONFIG_INIT(&timerConfig, ControlEvtStartTimer);
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.ParentObject = Device->Device;
-    status = WdfTimerCreate(&timerConfig, &attributes, &Device->StartTimer);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -405,11 +323,6 @@ VOID
 ControlBusTeardown(
     _In_ PCONTROL_DEVICE Device)
 {
-    /* Stop the timer first: a callback that fires after the flush would
-       enqueue the work item again. */
-    if (Device->StartTimer != NULL) {
-        WdfTimerStop(Device->StartTimer, TRUE);
-    }
     if (Device->StartWorkItem != NULL) {
         WdfWorkItemFlush(Device->StartWorkItem);
     }

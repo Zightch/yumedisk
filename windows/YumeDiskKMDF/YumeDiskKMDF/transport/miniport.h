@@ -3,18 +3,14 @@
 #include "../core/defs.h"
 
 /*
- * One storport miniport instance per child adapter. The KMDF never owns a
- * global adapter: it finds the interface whose physical device object is the
- * child PDO it just reported, and handshakes with that adapter alone.
+ * One storport miniport instance per child adapter. The adapter's storport
+ * device object arrives in the child's own start report; the bus never
+ * enumerates or polls storport interfaces.
  *
- * The returned device object carries one reference. No file object is kept:
- * an open file object would veto an external PnP removal of the adapter.
+ * The row's device object reference is dropped by ControlMiniportClose. No
+ * file object is ever held: an open file object would veto an external PnP
+ * removal of the adapter.
  */
-NTSTATUS
-ControlMiniportOpenForPdo(
-    _In_ PDEVICE_OBJECT ChildPdo,
-    _Out_ PDEVICE_OBJECT *DeviceObject);
-
 VOID
 ControlMiniportClose(
     _In_ PCONTROL_DISK Disk);

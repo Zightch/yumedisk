@@ -3,6 +3,13 @@
 #include <ntddk.h>
 #include <wdf.h>
 
+/* 不在驱动的默认头文件集里导出声明，自己声明一次，miniport.c/bus.c 共用。 */
+NTSYSAPI
+PDEVICE_OBJECT
+NTAPI
+IoGetDeviceAttachmentBaseRef(
+    _In_ PDEVICE_OBJECT DeviceObject);
+
 #include "../../../shared/yumedisk_proto.h"
 
 /* ------------------------------------------------------------------ */
@@ -31,8 +38,6 @@
 /* KeQueryInterruptTime is in 100 ns units: 10 seconds. */
 #define CONTROL_HEARTBEAT_TIMEOUT_100NS (10ull * 1000ull * 1000ull * 10ull)
 
-/* Delay before the start observer looks at a child's devnode again. */
-#define CONTROL_START_POLL_MS 200u
 
 /* Hardware id / device id written into every child PDO. */
 #define CONTROL_CHILD_HARDWARE_ID L"YumeDisk\\SCSIAdapter"
@@ -263,11 +268,12 @@ typedef struct _CONTROL_DEVICE {
     volatile LONG ChildrenAlive;
     KEVENT ChildrenEvent;
 
-    WDFTIMER StartTimer;
     WDFWORKITEM StartWorkItem;
     KEVENT BusStartedEvent;
     BOOLEAN BusStarted;
     BOOLEAN Shutdown;
+    /* 应用会话的单占用预约；内核上报通道不参与。 */
+    BOOLEAN SessionReserved;
 } CONTROL_DEVICE, *PCONTROL_DEVICE;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONTROL_DEVICE, ControlGetDeviceContext)
@@ -366,11 +372,6 @@ ControlSectionRelease(
 /* ------------------------------------------------------------------ */
 /* transport/miniport.c                                                */
 /* ------------------------------------------------------------------ */
-
-NTSTATUS
-ControlMiniportOpenForPdo(
-    _In_ PDEVICE_OBJECT ChildPdo,
-    _Out_ PDEVICE_OBJECT *DeviceObject);
 
 VOID
 ControlMiniportClose(

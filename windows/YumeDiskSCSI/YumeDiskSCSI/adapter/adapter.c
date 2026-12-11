@@ -78,6 +78,106 @@ YdAdapterBusChange(
                          YD_ROOT_LUN);
 }
 
+/*
+ * 启动结果反向上报。总线（父设备）只做匹配与 settle，不回打本适配器，
+ * 所以这里可以同步等待：不会和本适配器自己的启动串行化。
+ * 失败也要报，否则 KMDF 只能在 PnP devnode 上等终态。
+ */
+VOID
+YdReportAdapterState(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_ NTSTATUS Status)
+{
+    PWSTR links = NULL;
+    PWSTR current;
+    PVOID fdo = NULL;
+    PVOID pdo = NULL;
+    PVOID lower = NULL;
+    UNICODE_STRING name;
+    YUMEDISK_ADAPTER_STATE state;
+    NTSTATUS callStatus;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    StorPortGetDeviceObjects(Adapter, &fdo, &pdo, &lower);
+    if ((fdo == NULL) || (pdo == NULL)) {
+        return;
+    }
+
+    if (!NT_SUCCESS(IoGetDeviceInterfaces(&GUID_YUMEDISK_BUS,
+                                          NULL,
+                                          0,
+                                          &links)) ||
+        (links == NULL)) {
+        return;
+    }
+
+    RtlZeroMemory(&state, sizeof(state));
+    state.Size = sizeof(state);
+    state.Flags = NT_SUCCESS(Status) ? YUMEDISK_ADAPTER_STATE_FLAG_READY : 0;
+    state.VersionBe = YUMEDISK_COMPONENT_VERSION_BE;
+    state.Status = (LONG)Status;
+    state.AdapterFdo = (ULONGLONG)(ULONG_PTR)fdo;
+    state.PhysicalPdo = (ULONGLONG)(ULONG_PTR)pdo;
+
+    /* 内核队列只对真正拥有这个 PDO 的总线成功，其它总线回 NOT_FOUND。 */
+    for (current = links; *current != L'\0'; ) {
+        PFILE_OBJECT fileObject = NULL;
+        PDEVICE_OBJECT busDevice = NULL;
+        KEVENT event;
+        IO_STATUS_BLOCK iosb;
+        PIRP irp;
+
+        RtlInitUnicodeString(&name, current);
+        current += (name.Length / sizeof(WCHAR)) + 1;
+
+        callStatus = IoGetDeviceObjectPointer(&name,
+                                              FILE_READ_ATTRIBUTES,
+                                              &fileObject,
+                                              &busDevice);
+        if (!NT_SUCCESS(callStatus) ||
+            (fileObject == NULL) ||
+            (busDevice == NULL)) {
+            continue;
+        }
+
+        KeInitializeEvent(&event, NotificationEvent, FALSE);
+        RtlZeroMemory(&iosb, sizeof(iosb));
+        irp = IoBuildDeviceIoControlRequest(IOCTL_YUMEDISK_ADAPTER_STATE,
+                                            busDevice,
+                                            &state,
+                                            sizeof(state),
+                                            NULL,
+                                            0,
+                                            FALSE,
+                                            &event,
+                                            &iosb);
+        if (irp != NULL) {
+            callStatus = IoCallDriver(busDevice, irp);
+            if (callStatus == STATUS_PENDING) {
+                KeWaitForSingleObject(&event,
+                                      Executive,
+                                      KernelMode,
+                                      FALSE,
+                                      NULL);
+                callStatus = iosb.Status;
+            }
+        } else {
+            callStatus = STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        ObDereferenceObject(fileObject);
+
+        if (NT_SUCCESS(callStatus)) {
+            break;
+        }
+    }
+
+    ExFreePool(links);
+}
+
 /* ------------------------------------------------------------------ */
 /* 能力                                                                */
 /* ------------------------------------------------------------------ */
