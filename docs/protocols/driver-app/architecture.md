@@ -197,19 +197,20 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 
 ### YumeDiskKMDF 到 YumeDiskSCSI
 
-`YumeDiskKMDF` 在内核中枚举 `GUID_DEVINTERFACE_STORAGEPORT`，逐个候选设备做以下检查：
+`YumeDiskKMDF` 为每块盘建一个 SCSI 子适配器；创建 PDO 之后不再枚举或轮询
+`GUID_DEVINTERFACE_STORAGEPORT`，也不发起 `QueryScsiInfo`。`YumeDiskSCSI` 在
+`HwInitialize` 完成后通过 `IOCTL_YUMEDISK_ADAPTER_STATE` 反向上报 FDO/PDO、
+`VersionBe` 和启动状态。`KMDF` 只接受内核态、PDO/FDO 与本次建盘匹配的上报：
 
-- 设备实例 ID
-- Service 名称
-- FriendlyName
-- `QueryScsiInfo` 私有命令验证签名和组件版本
-
-当前实现只用 `QueryScsiInfo` 返回的签名 `YMDISK1` 和组件版本做确认；设备实例 ID、Service 名称和 FriendlyName 不参与过滤。签名不符返回 `STATUS_NOT_FOUND`，版本不符返回 `STATUS_REVISION_MISMATCH`。
+- 身份来自 PDO 本身，不做字符串过滤；
+- 版本等于 `YUMEDISK_COMPONENT_VERSION_BE`：本次建盘成功；
+- 版本不等：本次建盘以 `STATUS_REVISION_MISMATCH` 失败；
+- 没有上报就一直等，不超时、不重试。
 
 打开 miniport 之后，`YumeDiskKMDF` 用 `ATTACH_CONTROL` 把 `YUMEDISK_CONTROL_ENDPOINT` 交给 `YumeDiskSCSI`，把数据面槽命令的入口注册过去：
 
 - 槽命令（`READ_BATCH` / `WRITE_BATCH` / `SUBMIT_EVENT_SLOT`）走这个例程指针，`YumeDiskKMDF` 在提交者的线程栈上直接调用，不再为每笔命令分配 IRP 或排队 work item；`POST_EVENT_SLOT` 由 KMDF 本地翻成 `SUBMIT_EVENT_SLOT`。
-- 短控制命令（`QUERY_KMDF_INFO` / `QUERY_SCSI_INFO` / `CREATE_DISK` / `REMOVE_DISK` / `REMOVE_ALL_DISKS` / `CANCEL_SLOT` / `AdoptStagingAck` 等）仍走 `IOCTL_SCSI_MINIPORT`。
+- 短控制命令（`QUERY_KMDF_INFO` / `CREATE_DISK` / `REMOVE_DISK` / `REMOVE_ALL_DISKS` / `CANCEL_SLOT` / `AdoptStagingAck` 等）仍走 `IOCTL_SCSI_MINIPORT`。
 - 例程返回 `STATUS_PENDING` 表示 token 被保留、完成后由注册的完成例程回调一次；其他返回值表示命令在调用内已经结算。
 - 注册失败按 session 打开失败处理，不回落到每笔命令一条 IRP 的路径。`DETACH_CONTROL` 在 session 关闭时取回端点。
 
@@ -280,23 +281,21 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 
 兼容性只通过 `VersionBe` 相等判定，不再额外引入 `Features`、能力位或其他并行准入规则。
 
-信息查询应拆成独立来源，不把“当前返回的是谁的版本”混在一个 `QueryInfo` 里：
-
-- `QueryKmdfInfo`
-- `QueryScsiInfo`
-
-`AppKernel` 打开会话时必须执行严格版本校验：
+`AppKernel` 打开会话时只查询并校验 `KMDF` 版本：
 
 1. 打开 `YumeDiskKMDF` 控制设备
 2. 查询 `KMDF.VersionBe`
-3. 查询 `SCSI.VersionBe`
-4. 校验 `KMDF.VersionBe == AppKernel.VersionBe`
-5. 校验 `SCSI.VersionBe == AppKernel.VersionBe`
-6. 全部通过才允许进入工作态
+3. 校验 `KMDF.VersionBe == AppKernel.VersionBe`
+4. 全部通过才允许进入工作态
 
-任何一种情况都必须直接失败，不允许降级继续运行：
+`KMDF` 版本查询失败或版本不等于 `AppKernel` 时必须直接失败，不允许降级继续运行。
 
-- `KMDF` 版本查询失败
-- `SCSI` 版本查询失败
-- `KMDF` 版本不等于 `AppKernel`
-- `SCSI` 版本不等于 `AppKernel`
+`SCSI` 是 `KMDF` 建出来的子设备，没有子设备时它在语义上就是“不清楚”，因此不提供独立的
+`QueryScsiInfo`，也不在 `AkOpen` 阶段查询。`YumeDiskSCSI` 在 `HwInitialize` 完成后通过
+`IOCTL_YUMEDISK_ADAPTER_STATE` 反向上报自己的版本；`KMDF` 用它和
+`YUMEDISK_COMPONENT_VERSION_BE` 比对：
+
+- 相等：PDO 建立完成，创建成功；
+- 不相等：本次 `CreateDisk` 直接以 `STATUS_REVISION_MISMATCH` 失败。
+
+每次建盘都重新校验，不缓存上一次 `SCSI` 上报的版本。

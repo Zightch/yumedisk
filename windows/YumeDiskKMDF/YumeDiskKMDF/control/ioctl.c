@@ -69,59 +69,6 @@ ControlHandleQueryKmdfInfo(
 
 static
 VOID
-ControlHandleQueryScsiInfo(
-    _In_ PCONTROL_SESSION Session,
-    _In_ WDFREQUEST Request,
-    _In_ PYUMEDISK_MESSAGE Input)
-{
-    PYUMEDISK_MESSAGE response;
-    PYUMEDISK_SCSI_INFO info;
-    PVOID output = NULL;
-    size_t outputLength = 0;
-    ULONG size;
-
-    if (Input->Header.PayloadLength != 0) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
-    }
-
-    size = (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_SCSI_INFO));
-    if (!NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request,
-                                                   size,
-                                                   &output,
-                                                   &outputLength)) ||
-        (outputLength < size)) {
-        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
-        return;
-    }
-
-    /*
-     * No adapter exists before the first disk is created, so the session
-     * answers with the component version. Each child adapter repeats the
-     * version in its own start report; the bus rejects a mismatch there.
-     */
-    response = (PYUMEDISK_MESSAGE)output;
-    RtlZeroMemory(response, size);
-    response->Header.Size = size;
-    response->Header.Command = YumeDiskCommandQueryScsiInfo;
-    response->Header.Status = STATUS_SUCCESS;
-    response->Header.SessionId = ControlSessionGetId(Session);
-    response->Header.TxId = Input->Header.TxId;
-    response->Header.DiskHandle = Input->Header.DiskHandle;
-    response->Header.Flags = Input->Header.Flags;
-    response->Header.PayloadLength = sizeof(YUMEDISK_SCSI_INFO);
-
-    info = (PYUMEDISK_SCSI_INFO)response->Payload;
-    info->VersionBe = YUMEDISK_COMPONENT_VERSION_BE;
-    RtlCopyMemory(info->AdapterSignature,
-                  YUMEDISK_MINIPORT_SIGNATURE,
-                  sizeof(YUMEDISK_MINIPORT_SIGNATURE));
-
-    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, size);
-}
-
-static
-VOID
 ControlHandleHeartbeat(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
@@ -491,10 +438,6 @@ ControlEvtIoDeviceControl(
     switch (input->Header.Command) {
     case YumeDiskCommandQueryKmdfInfo:
         ControlHandleQueryKmdfInfo(session, Request, input);
-        return;
-
-    case YumeDiskCommandQueryScsiInfo:
-        ControlHandleQueryScsiInfo(session, Request, input);
         return;
 
     case YumeDiskCommandCreateDisk:

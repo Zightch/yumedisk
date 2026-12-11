@@ -37,8 +37,8 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 | 值 | 命令 | 入口 | 说明 |
 | --- | --- | --- | --- |
 | `1` | `QueryKmdfInfo` | App → KMDF | KMDF 版本查询，KMDF 本地应答 |
-| `2` | `QueryScsiInfo` | App → KMDF → SCSI | SCSI 签名与版本查询 |
-| `3` | `CreateDisk` | App → KMDF → SCSI | 建盘；不带 target，盘标识用消息头 `DiskHandle` |
+| `2` | 保留空洞 | — | 原 `QueryScsiInfo`，已删除，不得重用；SCSI 版本只在子适配器启动上报时校验 |
+| `3` | `CreateDisk` | App → KMDF → SCSI | 建盘；不带 target，盘标识用消息头 `DiskHandle`；SCSI 上报版本不匹配时返回 `STATUS_REVISION_MISMATCH` |
 | `4` | `RemoveDisk` | App → KMDF → SCSI | 删除指定盘（按 `DiskHandle`） |
 | `5` | `RemoveAllDisks` | App → KMDF → SCSI | 删除全部盘 |
 | `6` | `Heartbeat` | App → KMDF | 会话保活，不转发给 SCSI |
@@ -297,10 +297,13 @@ typedef struct _YUMEDISK_ADOPT_STAGING_ACK {
 
 ## Query 信息
 
-当前版本查询拆成独立来源：
+短命令的失败原因放在 `YUMEDISK_HEADER.Status` 里，IOCTL 本身以成功完成；不要把
+NTSTATUS 直接作为 IOCTL 失败返回，否则 Win32 边界会把它压成 `ERROR_GEN_FAILURE`，
+上层只能看到 `0xC0000001`。
 
-- `QueryKmdfInfo`
-- `QueryScsiInfo`
+版本查询只有 `QueryKmdfInfo`。`SCSI` 是子设备，没有子设备时版本未知：不提供查询命令，
+也不缓存；每次 `CreateDisk` 由 `KMDF` 校验子适配器启动时上报的版本，不匹配就以
+`STATUS_REVISION_MISMATCH` 失败。
 
 当前命令集没有独立的调试状态查询命令。宿主需要的运行状态由 `BackendRust` 已解析的快照和统计接口提供。
 

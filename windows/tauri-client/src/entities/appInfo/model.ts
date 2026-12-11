@@ -4,6 +4,6 @@ export const CLIENT_VERSION = "alpha6.2";
 
 export interface ComponentVersionSnapshot {
   appkernelVersionText: string;
-  kmdfVersionText: string;
-  scsiVersionText: string;
+  /* 驱动版本以 KMDF 为准；SCSI 子驱动只在建盘时校验，不单独展示。 */
+  driverVersionText: string;
 }

@@ -10,6 +10,15 @@
 
 当前优化主线里 app、KMDF 和 SCSI 由同一棵树构建，三者的版本号保持一致。
 
+## 版本展示与校验
+
+- 客户端（rust-cli / tauri-client）只展示三行：客户端版本（`alpha6.x`）、
+  `AppKernel` 版本、驱动版本。驱动版本以 `KMDF` 为准，不单独展示 `SCSI`。
+- `SCSI` 是子设备，没有子设备时版本未知；不提供查询入口，也不缓存。
+- 每次 `CreateDisk` 都由 `KMDF` 校验子适配器上报的 `SCSI` 版本，与
+  `YUMEDISK_COMPONENT_VERSION_BE` 不相等时建盘失败，错误原因 `scsi版本不匹配`
+  （`STATUS_REVISION_MISMATCH`）。
+
 ## 客户端与安装包版本
 
 客户端「关于」页显示的版本号与安装包版本号属于同一个发布版本，当前均为 `alpha6.2`：

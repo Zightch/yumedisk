@@ -259,7 +259,7 @@ pub struct ManagedDiskSnapshot {
 | `open()` | `bool` | 打开 session 并启动 response/notice 消费线程 |
 | `close()` | `()` | 受控关闭：停消费线程和提交线程，按 Discard 拆除所有盘，再关闭 session。由单一所有者线程调用；第二个调用者等待第一个完成后直接返回。返回前所有盘 worker 已退出、`release_disk_media` 已完成、所有盘/会话句柄已失效；因此返回后宿主可以释放 media 和 related 资源 |
 | `query_session_state_text()` | `String` | 文本化 session 状态 |
-| `query_component_version_snapshot()` | `ComponentVersionSnapshot` | 查询 `AppKernel/KMDF/SCSI` 版本，已格式化为 `a.b.c.d` |
+| `query_component_version_snapshot()` | `ComponentVersionSnapshot` | 查询 `AppKernel` / 驱动（`KMDF`）版本，已格式化为 `a.b.c.d`；`SCSI` 不单独查询 |
 | `append_log()` | `()` | 往宿主日志缓冲追加一行 |
 | `snapshot_log_lines()` | `Vec<String>` | 当前缓冲日志，最多 256 行 |
 | `poll_managed_disk_response()` | `Option<ManagedDiskResponse>` | 取一条盘级 response |

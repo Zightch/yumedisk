@@ -8,8 +8,7 @@ use crate::state::client_state::ClientState;
 #[serde(rename_all = "camelCase")]
 pub struct ComponentVersionSnapshotDto {
     pub appkernel_version_text: String,
-    pub kmdf_version_text: String,
-    pub scsi_version_text: String,
+    pub driver_version_text: String,
 }
 
 #[tauri::command]
@@ -18,7 +17,6 @@ pub fn query_component_versions(state: State<'_, ClientState>) -> ComponentVersi
 
     ComponentVersionSnapshotDto {
         appkernel_version_text: snapshot.appkernel_version_text,
-        kmdf_version_text: snapshot.kmdf_version_text,
-        scsi_version_text: snapshot.scsi_version_text,
+        driver_version_text: snapshot.driver_version_text,
     }
 }

@@ -8,6 +8,8 @@ pub const YUMEDISK_FRIENDLY_NAME_MAX_CHARS: usize = 128;
 
 pub type AkStatus = i32;
 pub const AK_STATUS_SUCCESS: AkStatus = 0x0000_0000;
+/* NTSTATUS STATUS_REVISION_MISMATCH：KMDF 在子适配器启动时发现 SCSI 版本不一致。 */
+pub const STATUS_REVISION_MISMATCH: AkStatus = 0xC0000059u32 as i32;
 pub const AK_STATUS_UNSUCCESSFUL: AkStatus = 0xC000_0001u32 as i32;
 pub const AK_STATUS_NO_MORE_ENTRIES: AkStatus = 0x8000_001Au32 as i32;
 pub const AK_STATUS_INVALID_PARAMETER: AkStatus = 0xC000_000Du32 as i32;
@@ -254,7 +256,6 @@ pub struct AkSessionState {
     pub disk_count: u32,
     pub appkernel_version_be: u32,
     pub kmdf_version_be: u32,
-    pub scsi_version_be: u32,
     pub last_error: AkStatus,
 }
 
@@ -299,7 +300,6 @@ pub struct AkSessionStats {
 pub struct AkComponentVersions {
     pub appkernel_version_be: u32,
     pub kmdf_version_be: u32,
-    pub scsi_version_be: u32,
 }
 
 unsafe extern "C" {

@@ -70,10 +70,6 @@ AK_STATUS AkProtocolQueryKmdfInfo(
     YUMEDISK_KMDF_INFO* out_info,
     UINT64* out_session_id);
 
-AK_STATUS AkProtocolQueryScsiInfo(
-    HANDLE file,
-    YUMEDISK_SCSI_INFO* out_info);
-
 AK_STATUS AkProtocolSendHeartbeat(
     HANDLE file,
     UINT64 session_id);

@@ -17,6 +17,8 @@
 #define IOCTL_YUMEDISK_APP_COMMAND \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x900, METHOD_OUT_DIRECT, FILE_ANY_ACCESS)
 
+/* IOCTL_SCSI_MINIPORT 的 SRB_IO_CONTROL.Signature：端口驱动与 miniport
+   共用的路由前缀，不是版本判别手段。 */
 #define YUMEDISK_MINIPORT_SIGNATURE "YMDISK1"
 #define YUMEDISK_VERSION_BE(_a, _b, _c, _d) \
     ((((ULONG)(_a) & 0xffu) << 24) | \
@@ -60,7 +62,8 @@ typedef struct _YUMEDISK_ADAPTER_STATE {
 typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandInvalid = 0,
     YumeDiskCommandQueryKmdfInfo = 1,
-    YumeDiskCommandQueryScsiInfo = 2,
+    /* 2 曾是 QueryScsiInfo，已删除；SCSI 版本只在子设备启动时校验。
+       命令号 2 保留为空洞，不得重用。 */
     YumeDiskCommandCreateDisk = 3,
     YumeDiskCommandRemoveDisk = 4,
     YumeDiskCommandRemoveAllDisks = 5,
@@ -119,11 +122,6 @@ typedef struct _YUMEDISK_MESSAGE {
 typedef struct _YUMEDISK_KMDF_INFO {
     ULONG VersionBe;
 } YUMEDISK_KMDF_INFO, *PYUMEDISK_KMDF_INFO;
-
-typedef struct _YUMEDISK_SCSI_INFO {
-    ULONG VersionBe;
-    CHAR AdapterSignature[8];
-} YUMEDISK_SCSI_INFO, *PYUMEDISK_SCSI_INFO;
 
 typedef struct _YUMEDISK_CREATE_DISK {
     ULONG SectorSize;

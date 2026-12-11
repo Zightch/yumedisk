@@ -74,7 +74,7 @@ Windows storage stack
 
 ### 3.3 控制入口和 SCSI 入口分离
 
-用户态宿主不直接枚举或打开 `GUID_DEVINTERFACE_STORAGEPORT`。`YumeDiskKMDF` 对外提供固定的控制入口，并在内核中通过 `QueryScsiInfo` 等私有命令确认目标 `YumeDiskSCSI` miniport；兼容性只按组件版本是否相等判定。
+用户态宿主不直接枚举或打开 `GUID_DEVINTERFACE_STORAGEPORT`。`YumeDiskKMDF` 对外提供固定的控制入口；`YumeDiskSCSI` 起步后反向上报自己的版本，`KMDF` 在每次建盘时按组件版本是否相等判定，不匹配则本次建盘失败。
 
 ### 3.4 数据面只有一条链路
 

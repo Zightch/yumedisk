@@ -130,14 +130,17 @@
 `YUMEDISK_COMPONENT_VERSION_BE`。`AppKernel`、`YumeDiskKMDF`、`YumeDiskSCSI`
 三个组件共用这一个版本值，改版本只改这一处。
 
-`AkOpen` 会在打开时做硬校验：
+`AkOpen` 会在打开时对 `KMDF` 做硬校验：
 
 1. 查询 `KMDF` 版本。
-2. 查询 `SCSI` 版本。
-3. 检查 `KMDF == YUMEDISK_COMPONENT_VERSION_BE`。
-4. 检查 `SCSI == YUMEDISK_COMPONENT_VERSION_BE`。
+2. 检查 `KMDF == YUMEDISK_COMPONENT_VERSION_BE`。
 
-只要上述任意一步失败，`AkOpen` 就直接失败，不允许降级继续跑。版本不一致时日志里会同时打印期望值和实际值。
+上述任意一步失败，`AkOpen` 就直接失败，不允许降级继续跑。版本不一致时日志里会同时打印期望值和实际值。
+
+`SCSI` 是 `KMDF` 建出来的子设备，没有子设备时版本未知，因此没有独立的版本查询，也不在
+`AkOpen` 阶段校验。`YumeDiskSCSI` 起步后把自己的版本上报给 `KMDF`；每次 `AkCreateDisk`
+都由 `KMDF` 校验，不匹配时建盘失败，`AkCreateDisk` 返回 `STATUS_REVISION_MISMATCH`
+（`0xC0000059`），错误文本为 `scsi-version-mismatch`。
 
 本次“句柄表 + retire”改变了 `AkRemoveDisk` / 查询 / Notify / TakeStaging 的失效行为
 （从调用方约定“不得再用旧句柄”变为运行时返回 `NOT_FOUND` / `DEVICE_BUSY`），
@@ -276,7 +279,7 @@ typedef struct AK_OPEN_PARAMS {
 成功后保证：
 
 - 控制设备已打开。
-- `KMDF / SCSI` 版本已完成校验。
+- `KMDF` 版本已完成校验。
 - 内部 heartbeat（固定 1 秒）已发送成功。
 - heartbeat 线程已经启动。
 - session 已进入 `AkStateRunning`。
@@ -287,7 +290,7 @@ typedef struct AK_OPEN_PARAMS {
   - 控制设备不存在，通常表示驱动未安装或 devnode 未创建成功。
 - `AK_STATUS_NOT_SUPPORTED`
   - 协议或能力路径当前不可用。
-  - `AkOpen` 阶段最常见含义是 `KMDF / SCSI` 版本与 `AK_VERSION_BE` 不一致。
+  - `AkOpen` 阶段最常见含义是 `KMDF` 版本与 `AK_VERSION_BE` 不一致；`SCSI` 版本由每次建盘单独校验。
 - `AK_STATUS_INSUFFICIENT_RESOURCES`
   - 本地对象、事件队列或线程资源不足。
 - 其他错误
@@ -402,7 +405,6 @@ typedef struct AK_SESSION_STATE {
     UINT32 DiskCount;
     UINT32 AppKernelVersionBe;
     UINT32 KmdfVersionBe;
-    UINT32 ScsiVersionBe;
     AK_STATUS LastError;
 } AK_SESSION_STATE;
 ```
@@ -418,7 +420,6 @@ typedef struct AK_SESSION_STATE {
 | `DiskCount` | 当前 `AppKernel` 已注册的盘数 | 是 runtime 内已注册盘数，不是系统可见盘数 |
 | `AppKernelVersionBe` | `AppKernel` 自身版本号，原始大端序 `UINT32` | 需要宿主自己格式化成点分十进制 |
 | `KmdfVersionBe` | 当前已连接 `KMDF` 组件版本号，原始大端序 `UINT32` | `AkOpen` 成功后应与 `AppKernelVersionBe` 相等 |
-| `ScsiVersionBe` | 当前已连接 `SCSI` 组件版本号，原始大端序 `UINT32` | `AkOpen` 成功后应与 `AppKernelVersionBe` 相等 |
 | `LastError` | 最近一次会话级错误状态 | 常用于 `Broken` 后排查 |
 
 `AK_SESSION_STATS`：
@@ -463,16 +464,15 @@ AK_STATUS AK_CALL AkQueryComponentVersions(
 typedef struct AK_COMPONENT_VERSIONS {
     UINT32 AppKernelVersionBe;
     UINT32 KmdfVersionBe;
-    UINT32 ScsiVersionBe;
 } AK_COMPONENT_VERSIONS;
 ```
 
 语义：
 
 - 与 session 无关，不需要会话句柄。
-- 内部自己打开一次控制设备，依次查询 `KMDF` 与 `SCSI`，查完关闭。
+- 内部自己打开一次控制设备查询 `KMDF`，查完关闭；`SCSI` 版本不在这里查询。
 - `AppKernelVersionBe` 直接取本 DLL 的 `AK_VERSION_BE`，与驱动是否在位无关。
-- `KmdfVersionBe` / `ScsiVersionBe` 在查询失败时保持 `0`。
+- `KmdfVersionBe` 在查询失败时保持 `0`。
 
 返回值：
 

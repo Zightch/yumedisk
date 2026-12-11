@@ -19,7 +19,6 @@ typedef struct AK_SESSION {
     volatile LONG HeartbeatRunning;
     AK_STATUS LastError;
     UINT32 KmdfVersionBe;
-    UINT32 ScsiVersionBe;
 
     HANDLE ControlFile;
     SRWLOCK TransportLock;

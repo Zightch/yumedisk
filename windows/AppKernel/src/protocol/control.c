@@ -33,26 +33,6 @@ static AK_STATUS AkProtocolValidateKmdfInfoResponse(
     return AK_STATUS_SUCCESS;
 }
 
-static AK_STATUS AkProtocolValidateScsiInfoResponse(
-    const AK_MESSAGE_BUFFER* buffer,
-    YUMEDISK_SCSI_INFO* out_info)
-{
-    if ((buffer == NULL) || (buffer->Message == NULL) || (out_info == NULL)) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    if (buffer->Message->Header.Status != AK_STATUS_SUCCESS) {
-        return buffer->Message->Header.Status;
-    }
-
-    if (buffer->Message->Header.PayloadLength < sizeof(YUMEDISK_SCSI_INFO)) {
-        return AK_STATUS_UNSUCCESSFUL;
-    }
-
-    *out_info = *(const YUMEDISK_SCSI_INFO*)buffer->Message->Payload;
-    return AK_STATUS_SUCCESS;
-}
-
 static AK_STATUS AkProtocolOpenInterfacePath(
     PCWSTR device_path,
     HANDLE* out_file,
@@ -240,35 +220,6 @@ AK_STATUS AkProtocolQueryKmdfInfo(
     status = AkProtocolSendMessage(file, &buffer);
     if (status == AK_STATUS_SUCCESS) {
         status = AkProtocolValidateKmdfInfoResponse(&buffer, out_info, out_session_id);
-    }
-
-    AkProtocolMessageRelease(&buffer);
-    return status;
-}
-
-AK_STATUS AkProtocolQueryScsiInfo(
-    HANDLE file,
-    YUMEDISK_SCSI_INFO* out_info)
-{
-    AK_MESSAGE_BUFFER buffer;
-    AK_STATUS status;
-
-    if (out_info == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    status = AkProtocolMessageAllocate(
-        YumeDiskCommandQueryScsiInfo,
-        0u,
-        (ULONG)sizeof(YUMEDISK_SCSI_INFO),
-        &buffer);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    status = AkProtocolSendMessage(file, &buffer);
-    if (status == AK_STATUS_SUCCESS) {
-        status = AkProtocolValidateScsiInfoResponse(&buffer, out_info);
     }
 
     AkProtocolMessageRelease(&buffer);

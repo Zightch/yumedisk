@@ -37,7 +37,7 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | --- | --- | --- | --- | --- |
 | 打开会话（`ControlEvtFileCreate`） | KMDF 同步 | miniport 打开 + 端点挂接成功 | 已有会话打开（`SHARING_VIOLATION`） | KMDF 自己；失败路径不持锁收尾 |
 | 心跳 | KMDF 同步 | 状态检查通过并回包 | 会话未就绪 | KMDF 自己，不碰 SCSI |
-| QueryKmdfInfo / QueryScsiInfo | KMDF 同步（QueryScsiInfo 转发 SCSI） | 读 KMDF 缓存 / 取 SCSI 应答 | — | KMDF 自己 |
+| QueryKmdfInfo | KMDF 同步 | 读 KMDF 缓存 | — | KMDF 自己 |
 | CreateDisk | SCSI 控制器线程（作业队列） | 映射 + 实例切换完成 | 控制器已停 / 参数非法；前置见 §4.3 | SCSI 控制器线程 |
 | RemoveDisk | SCSI 控制器线程（作业队列） | target 去活 + 在途 I/O 结算完成 | 控制器已停；target 不在 `Ready` → `NOT_FOUND` | SCSI 控制器线程 |
 | RemoveAllDisks | SCSI 控制器线程（作业队列） | 全部 target 去活 + 批量结算完成 | 控制器已停 | SCSI 控制器线程 |

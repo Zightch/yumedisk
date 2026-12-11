@@ -374,7 +374,6 @@ AK_STATUS AK_CALL AkQuerySessionState(
         (AkAtomicRead(&session->TransportReady) != 0) ? TRUE : FALSE;
     out_state->AppKernelVersionBe = AK_VERSION_BE;
     out_state->KmdfVersionBe = session->KmdfVersionBe;
-    out_state->ScsiVersionBe = session->ScsiVersionBe;
     out_state->LastError = session->LastError;
     ReleaseSRWLockShared(&session->SnapshotLock);
     out_state->DiskCount = AkSessionDiskCount(session);
@@ -428,7 +427,6 @@ AK_STATUS AK_CALL AkQueryComponentVersions(
     AK_STATUS status;
     AK_STATUS first_error;
     YUMEDISK_KMDF_INFO kmdf_info;
-    YUMEDISK_SCSI_INFO scsi_info;
 
     if (out_versions == NULL) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -444,19 +442,11 @@ AK_STATUS AK_CALL AkQueryComponentVersions(
 
     first_error = AK_STATUS_SUCCESS;
     (void)memset(&kmdf_info, 0, sizeof(kmdf_info));
-    (void)memset(&scsi_info, 0, sizeof(scsi_info));
 
     status = AkProtocolQueryKmdfInfo(file, &kmdf_info, NULL);
     if (status == AK_STATUS_SUCCESS) {
         out_versions->KmdfVersionBe = kmdf_info.VersionBe;
     } else {
-        first_error = status;
-    }
-
-    status = AkProtocolQueryScsiInfo(file, &scsi_info);
-    if (status == AK_STATUS_SUCCESS) {
-        out_versions->ScsiVersionBe = scsi_info.VersionBe;
-    } else if (first_error == AK_STATUS_SUCCESS) {
         first_error = status;
     }
 

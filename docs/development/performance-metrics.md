@@ -8,7 +8,7 @@
 
 ## 1. 测试负载
 
-使用 DiskSpd 实现 CrystalDiskMark 的 4 个测试项，每个测试项同时记录读和写的 MB/s 与 IOPS：
+使用 DiskSpd 实现 CrystalDiskMark 的 16 个测试项，每个测试项同时记录读和写的 MB/s 与 IOPS：
 
 | 测试项 | Read MB/s | Read IOPS | Write MB/s | Write IOPS |
 | --- | --- | --- | --- | --- |

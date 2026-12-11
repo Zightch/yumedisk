@@ -50,7 +50,7 @@ const componentVersions = ref<ComponentVersionSnapshot | null>(null);
 
 const aboutVersionItems = computed(() => [
   {
-    label: "客户端",
+    label: "客户端版本",
     value: CLIENT_VERSION,
   },
   {
@@ -58,12 +58,8 @@ const aboutVersionItems = computed(() => [
     value: componentVersions.value?.appkernelVersionText?.trim() || "未获取",
   },
   {
-    label: "KMDF",
-    value: componentVersions.value?.kmdfVersionText?.trim() || "未获取",
-  },
-  {
-    label: "SCSI",
-    value: componentVersions.value?.scsiVersionText?.trim() || "未获取",
+    label: "驱动",
+    value: componentVersions.value?.driverVersionText?.trim() || "未获取",
   },
 ]);
 

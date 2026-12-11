@@ -189,7 +189,6 @@ impl BackendContext {
             disk_count: 0,
             appkernel_version_be: 0,
             kmdf_version_be: 0,
-            scsi_version_be: 0,
             last_error: 0,
         };
         // SAFETY: valid session query.
@@ -206,10 +205,9 @@ impl BackendContext {
                 }
             ));
             self.append_log(format!(
-                "[backend] appkernel={}, kmdf={}, scsi={}",
+                "[backend] appkernel={}, driver={}",
                 format_version_be(session_state.appkernel_version_be),
-                format_version_be(session_state.kmdf_version_be),
-                format_version_be(session_state.scsi_version_be)
+                format_version_be(session_state.kmdf_version_be)
             ));
         } else {
             self.append_log("[backend] session opened".to_string());
@@ -403,7 +401,6 @@ impl BackendContext {
             disk_count: 0,
             appkernel_version_be: 0,
             kmdf_version_be: 0,
-            scsi_version_be: 0,
             last_error: 0,
         };
         // SAFETY: valid session query.
@@ -459,21 +456,18 @@ impl BackendContext {
             return make_component_version_snapshot(
                 session_state.appkernel_version_be,
                 session_state.kmdf_version_be,
-                session_state.scsi_version_be,
             );
         }
 
         let mut versions = appkernel::AkComponentVersions {
             appkernel_version_be: 0,
             kmdf_version_be: 0,
-            scsi_version_be: 0,
         };
         // SAFETY: output struct points to valid writable memory.
         let _ = unsafe { appkernel::AkQueryComponentVersions(&mut versions) };
         make_component_version_snapshot(
             versions.appkernel_version_be,
             versions.kmdf_version_be,
-            versions.scsi_version_be,
         )
     }
 

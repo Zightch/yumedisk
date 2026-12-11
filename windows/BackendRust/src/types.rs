@@ -228,8 +228,8 @@ pub struct DebugSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ComponentVersionSnapshot {
     pub appkernel_version_text: String,
-    pub kmdf_version_text: String,
-    pub scsi_version_text: String,
+    /* 驱动版本以 KMDF 为准；SCSI 子驱动版本只在建盘启动时校验，不在这里展示。 */
+    pub driver_version_text: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

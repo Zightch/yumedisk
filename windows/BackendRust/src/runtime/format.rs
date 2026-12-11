@@ -31,12 +31,10 @@ pub(super) fn format_version_be_if_known(version_be: u32) -> String {
 pub(super) fn make_component_version_snapshot(
     appkernel_version_be: u32,
     kmdf_version_be: u32,
-    scsi_version_be: u32,
 ) -> types::ComponentVersionSnapshot {
     types::ComponentVersionSnapshot {
         appkernel_version_text: format_version_be_if_known(appkernel_version_be),
-        kmdf_version_text: format_version_be_if_known(kmdf_version_be),
-        scsi_version_text: format_version_be_if_known(scsi_version_be),
+        driver_version_text: format_version_be_if_known(kmdf_version_be),
     }
 }
 

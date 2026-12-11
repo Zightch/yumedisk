@@ -32,7 +32,10 @@ ControlDiskCompleteShort(
     PVOID output = NULL;
     size_t outputLength = 0;
 
-    if (NT_SUCCESS(Status) && (Input != NULL) &&
+    /* 成功和失败都走线协议头：IOCTL 本身失败会把 NTSTATUS 压成 Win32 错误，
+       上层只能拿到 UNSUCCESSFUL，看不到具体原因（例如 SCSI 版本不匹配）。
+       只有连输出缓冲区都拿不到时才让 IOCTL 失败。 */
+    if ((Input != NULL) &&
         NT_SUCCESS(WdfRequestRetrieveOutputBuffer(
             Request,
             (size_t)YUMEDISK_MESSAGE_BASE_SIZE,
@@ -44,7 +47,7 @@ ControlDiskCompleteShort(
         RtlZeroMemory(response, YUMEDISK_MESSAGE_BASE_SIZE);
         response->Header.Size = (ULONG)YUMEDISK_MESSAGE_BASE_SIZE;
         response->Header.Command = Input->Header.Command;
-        response->Header.Status = STATUS_SUCCESS;
+        response->Header.Status = Status;
         response->Header.SessionId = ControlSessionGetId(Session);
         response->Header.TxId = Input->Header.TxId;
         response->Header.DiskHandle = Input->Header.DiskHandle;

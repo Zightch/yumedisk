@@ -170,18 +170,21 @@
 
 1. 打开 `YumeDiskKMDF` 控制设备。
 2. 查询 `KMDF.VersionBe`。
-3. 查询 `SCSI.VersionBe`。
-4. 校验 `KMDF.VersionBe == AppKernel.VersionBe`。
-5. 校验 `SCSI.VersionBe == AppKernel.VersionBe`。
-6. 只有全部通过，才允许 session 进入 `Running`。
+3. 校验 `KMDF.VersionBe == AppKernel.VersionBe`。
+4. 只有全部通过，才允许 session 进入 `Running`。
+
+`SCSI` 是 `KMDF` 建出来的子设备，没有子设备时版本未知，所以不在 `AkOpen` 阶段查询。
+子适配器在 `HwInitialize` 结束时把 `VersionBe` 随启动状态上报给 `KMDF`；每次建盘由
+`KMDF` 比对，不匹配就以 `STATUS_REVISION_MISMATCH` 让本次建盘失败，不缓存上一次的值。
 
 版本格式是 `A.B.C.D` 四段十进制，每段范围 `0-255`，底层存储为大端序 `UINT32`。
 版本同时代表二进制版本、协议版本和行为契约版本；兼容性只通过 `VersionBe` 相等判定，
 不再额外引入 `Features`、`ProtocolVersion` 或其他能力位准入。
 
-`AkQueryComponentVersions` 是与 session 无关的只读入口：它自开控制设备、依次查询
-`KMDF` 与 `SCSI`，查完关闭。`AppKernelVersionBe` 直接取本 DLL 的 `AK_VERSION_BE`；
-驱动侧查询失败时对应字段保持 `0`。宿主展示层负责把原始 `UINT32` 格式化成点分十进制。
+`AkQueryComponentVersions` 是与 session 无关的只读入口：它自开控制设备、查询
+`KMDF`，查完关闭。`AppKernelVersionBe` 直接取本 DLL 的 `AK_VERSION_BE`；
+驱动侧查询失败时对应字段保持 `0`。`SCSI` 版本不在这里查询。宿主展示层负责把原始
+`UINT32` 格式化成点分十进制。
 
 ## 5. 关键参数与生命周期语义
 
@@ -189,7 +192,7 @@
 
 ### 5.1 磁盘参数
 
-- `TargetId` 在同一 session 内唯一；`255` 表示由 `AppKernel` 选最低的空闲 target。
+- `ClientToken` 是应用侧的关联 token，只在 `AppKernel` 的应答里原样带回，不进入驱动线协议；盘在驱动侧只按 32 位不透明 `DiskHandle` 标识。
 - `SectorSize` 是对系统暴露的逻辑扇区大小，`DiskSizeBytes` 必须按它对齐。
 - `QueueDepth` 按盘解释，不与其他盘共享。
 - `WriteSlotBytes` 同时约束 write slot 缓冲区和 read payload buffer 上限。

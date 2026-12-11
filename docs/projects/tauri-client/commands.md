@@ -36,7 +36,7 @@
 | 保存主题 | `save_client_theme` | 保存主题 `mode` / `color`，保留其余客户端配置 |
 | 后端默认值 | `query_backend_defaults` | 查询 Backend 会话配置、磁盘模板和目标 ID 范围 |
 | 会话配置 | `query_app_session_config` | 查询当前 App Session 配置 |
-| 应用版本 | `query_component_versions` | 查询 AppKernel / KMDF / SCSI 组件版本文本 |
+| 应用版本 | `query_component_versions` | 查询 AppKernel / 驱动（KMDF）版本文本；SCSI 不单独展示 |
 | 诊断 | `query_diagnostic_status` / `start_diagnostics` / `stop_diagnostics` | 查询、开始和停止 YDDR 诊断 session |
 | 浏览器导入预览 | `query_browser_import_preview_stack` / `dismiss_browser_import_preview` / `confirm_browser_import_preview` | 查询、忽略和确认浏览器导入预览 |
 | 主窗口就绪 | `notify_main_window_ready` | 标记主窗口就绪并执行待处理的窗口显示请求 |

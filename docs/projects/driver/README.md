@@ -59,6 +59,17 @@
     槽记录都用它。`AK_DISK_PARAMS.ClientToken` 只在 AppKernel 的应答/诊断里原样带回，
     不进入驱动线协议；应用层的 target id 只是客户端自己的 token。
 
+17. 组件版本只有一个来源 `YUMEDISK_COMPONENT_VERSION_BE`，校验分两处：`AkOpen`
+    只比对 KMDF；SCSI 是子设备，没有子设备时版本未知，不提供查询、不缓存。每块盘在
+    子适配器启动上报时校验 SCSI 版本，不匹配就让本次建盘以
+    `STATUS_REVISION_MISMATCH` 失败，应用展示为“scsi版本不匹配”。对外展示只有
+    客户端版本、AppKernel、驱动（KMDF）三项，不拆分 SCSI。
+
+18. 短控制命令的失败原因放在线协议头 `YUMEDISK_HEADER.Status`，IOCTL 以成功完成；
+    只有取不到输出缓冲区时才让 IOCTL 失败。直接把 NTSTATUS 作为 IOCTL 失败返回会被
+    Win32 边界压成 `ERROR_GEN_FAILURE`，上层只能看到 `0xC0000001`（例如 SCSI 版本
+    不匹配就丢失了 `STATUS_REVISION_MISMATCH`）。
+
 ## 停机与拆盘边界
 
 AppKernel 拆除磁盘时，如果 worker 超出 join 预算仍未退出，会先关闭宿主回调闸门，再等待已经进入宿主回调（`read_bytes` / `read_source` / `release_read_sources` / `on_event`）的线程返回。这个等待是无期限的：

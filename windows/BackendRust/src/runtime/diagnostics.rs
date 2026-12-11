@@ -72,7 +72,6 @@ impl BackendDiagnosticHandle {
                         disk_count: 0,
                         appkernel_version_be: 0,
                         kmdf_version_be: 0,
-                        scsi_version_be: 0,
                         last_error: 0,
                     };
                     // SAFETY: the session guard prevents BackendContext::close

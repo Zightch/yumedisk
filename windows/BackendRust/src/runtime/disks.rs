@@ -345,13 +345,20 @@ impl BackendContext {
                复用，按 target_id 或 key 盲删会误伤。 */
             self.erase_disk_runtime_if_same(disk_config.target_id, &runtime);
             let media = Self::take_runtime_media(runtime);
+            /* SCSI 子驱动版本只在它启动时才知道；KMDF 用它上报的版本对比，
+               不匹配就以 REVISION_MISMATCH 结束这次建盘。 */
+            let error_text = if status == appkernel::STATUS_REVISION_MISMATCH {
+                String::from("scsi-version-mismatch")
+            } else {
+                format_status_hex(status)
+            };
             if let Some(out_error_text) = out_error_text {
-                *out_error_text = format_status_hex(status);
+                *out_error_text = error_text.clone();
             }
             self.append_log(format!(
                 "[backend] create failed, target={}, status={}",
                 disk_config.target_id,
-                format_status_hex(status)
+                error_text
             ));
             return Err(media);
         }

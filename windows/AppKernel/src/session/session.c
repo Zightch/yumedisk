@@ -456,7 +456,6 @@ AK_STATUS AkSessionCreate(
     AK_SESSION* session;
     AK_STATUS status;
     YUMEDISK_KMDF_INFO kmdf_info;
-    YUMEDISK_SCSI_INFO scsi_info;
     UINT64 session_id;
     HANDLE control_file;
 
@@ -518,7 +517,6 @@ AK_STATUS AkSessionCreate(
 
     session->ControlFile = control_file;
     (void)memset(&kmdf_info, 0, sizeof(kmdf_info));
-    (void)memset(&scsi_info, 0, sizeof(scsi_info));
     session_id = 0ull;
 
     status = AkProtocolQueryKmdfInfo(control_file, &kmdf_info, &session_id);
@@ -527,26 +525,17 @@ AK_STATUS AkSessionCreate(
         return status;
     }
 
-    status = AkProtocolQueryScsiInfo(control_file, &scsi_info);
-    if (status != AK_STATUS_SUCCESS) {
-        AkSessionDestroy(&session->Header);
-        return status;
-    }
-
     session->SessionId = session_id;
     session->KmdfVersionBe = kmdf_info.VersionBe;
-    session->ScsiVersionBe = scsi_info.VersionBe;
 
-    if ((kmdf_info.VersionBe != AK_VERSION_BE) ||
-        (scsi_info.VersionBe != AK_VERSION_BE)) {
+    if (kmdf_info.VersionBe != AK_VERSION_BE) {
         AkLogWrite(
             session->LogFn,
             session->LogCtx,
             AK_LOG_ERROR,
-            "AppKernel version mismatch: app=0x%08lx kmdf=0x%08lx scsi=0x%08lx",
+            "AppKernel version mismatch: app=0x%08lx kmdf=0x%08lx",
             (unsigned long)AK_VERSION_BE,
-            (unsigned long)kmdf_info.VersionBe,
-            (unsigned long)scsi_info.VersionBe);
+            (unsigned long)kmdf_info.VersionBe);
         AkSessionDestroy(&session->Header);
         return AK_STATUS_NOT_SUPPORTED;
     }
