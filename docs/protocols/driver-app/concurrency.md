@@ -155,7 +155,7 @@ zero 事件上，避免与 slot completion 形成等待环。release 没有超�
 - 每个 target 自己的 `TargetLock`：`KSPIN_LOCK`，保护状态表（含 `TargetRemovedPending`）、数据面四个表、媒体队列；事件通道的挂起提交是会话级对象，不在 per-target `TargetLock` 下
 - `NextEventId` 的 interlocked counter
 
-锁不嵌套：`AdapterLock`、`TargetLock`、`SessionLock` 各自独立，需要跨对象一致性时先取一次快照、放锁、再各自处理。媒体准入在 `TargetLock` 内复查 `Lifecycle`、`Configured`、`MediaBase`、`Media.WorkerReady`、`ResetPaused`，写还要复查 `ReadOnly` / `EjectPending`，并在同一临界区内用 `InterlockedIncrement64(&NextEventId)` 取 `DirectSeq`、插入该盘 `Media.Queue`，所以 flush 在同一把锁下取到的水位覆盖已经接受的直写。`ResetPaused` 由 `TargetLock` 保护，reset 开始时置位，屏障结束后清除。
+锁不嵌套：`AdapterLock`、`TargetLock`、`SessionLock` 各自独立，需要跨对象一致性时先取一次快照、放锁、再各自处理。媒体准入在 `TargetLock` 内复查 `Lifecycle`、`Configured`、`MediaBase`、`Media.WorkerReady`、`ResetPaused`，写还要复查 `ReadOnly` / `EjectPending`，并在同一临界区内用 `InterlockedIncrement64(&NextEventId)` 取 `DirectSeq`、插入该盘 `Media.Queue`，所以 flush 在同一把锁下取到的水位覆盖已经接受的直写。`ResetPaused` 由 `TargetLock` 保护；当前 reset/abort 命令直接成功，不进入取消路径，也不置位（代码保留待清理）。
 
 ### 直接媒体 SRB 的完成归属
 

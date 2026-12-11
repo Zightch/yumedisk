@@ -159,6 +159,7 @@ typedef struct _YD_READ_BATCH {
     NTSTATUS ResultStatus;
     ULONG AckFailureCount;
     NTSTATUS AckFailureStatus;
+    UINT64 AckGoneBitmap;       /* bit i: request ack i's event is gone */
 } YD_READ_BATCH;
 
 /* ------------------------------------------------------------------ */
@@ -213,6 +214,7 @@ typedef struct _YD_WRITE_BATCH {
     NTSTATUS ResultStatus;
     ULONG AckFailureCount;
     NTSTATUS AckFailureStatus;
+    UINT64 AckGoneBitmap;       /* bit i: request ack i's event is gone */
 } YD_WRITE_BATCH;
 
 /* ------------------------------------------------------------------ */
@@ -317,8 +319,7 @@ typedef struct _YD_JOB {
 
 typedef enum _YD_FLUSH_KIND {
     YdFlushKindFlush = 0,       /* SYNCHRONIZE CACHE / SRB_FUNCTION_FLUSH */
-    YdFlushKindEject,           /* START STOP UNIT(LoEj=1) */
-    YdFlushKindResetBarrier     /* reset 的 DIRECT 拷贝屏障 */
+    YdFlushKindEject            /* START STOP UNIT(LoEj=1) */
 } YD_FLUSH_KIND;
 
 typedef struct _YD_FLUSH_JOB {
@@ -398,7 +399,6 @@ struct _YD_TARGET {
     BOOLEAN SystemConfirmed;
     BOOLEAN UaPending;
     BOOLEAN EjectPending;
-    BOOLEAN ResetPaused;
     ULONG SectorSize;
     ULONG ReadSplitBytes;
     ULONG64 SectorCount;
@@ -408,6 +408,14 @@ struct _YD_TARGET {
     BOOLEAN StopAckWaiting;
     NTSTATUS StopAckStatus;
     KEVENT EjectAckEvent;
+
+    /* Highest EventId issued for each channel on this target. An ack for an
+       id at or below the water mark that no longer resolves means the event
+       existed and is gone (cancelled/removed); above the mark it was never
+       issued. EventIds are adapter-global and monotonic; the mark only moves
+       forward. */
+    UINT64 WriteEventHighWater;
+    UINT64 ReadEventHighWater;
 
     /* --- 两块模块的私有状态 --- */
     YD_DATA_MODULE Data;
@@ -530,8 +538,6 @@ BOOLEAN YdStateAcceptEjectAnswer(_Inout_ YD_TARGET *Target, _In_ ULONG Attempt,
                                  _In_ NTSTATUS Status);
 NTSTATUS YdStateEjectAnswerStatus(_In_ YD_TARGET *Target);
 VOID YdStateFinishEject(_Inout_ YD_TARGET *Target, _In_ BOOLEAN Success);
-VOID YdStateBeginReset(_Inout_ YD_TARGET *Target);
-VOID YdStateEndReset(_Inout_ YD_TARGET *Target);
 
 /* 聚合信号（mainline §13）：计数变化后重算聚合，等方只等这一个信号。 */
 VOID YdStateSignalProgress(_Inout_ YD_TARGET *Target);
@@ -578,15 +584,6 @@ YD_FLUSH_JOB *YdFlushJobAllocate(_Inout_ YD_ADAPTER *Adapter);
 VOID YdFlushJobFree(_Inout_ YD_ADAPTER *Adapter, _Inout_ YD_FLUSH_JOB *Job);
 VOID YdFlushSignalProgress(_Inout_ YD_ADAPTER *Adapter);
 BOOLEAN YdFlushCopiesDrained(_Inout_ YD_ADAPTER *Adapter, _In_ const ULONG *Set);
-
-/* ------------------------------------------------------------------ */
-/* queue/lifecycle/reset.c                                             */
-/* ------------------------------------------------------------------ */
-
-BOOLEAN YdResetTargets(
-    _Inout_ YD_ADAPTER *Adapter,
-    _In_ const ULONG *Set,
-    _Inout_ PSTORAGE_REQUEST_BLOCK Srb);
 
 /* ------------------------------------------------------------------ */
 /* queue/read/read.c + queue/read/batch.c                              */

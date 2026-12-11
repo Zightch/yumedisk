@@ -100,8 +100,14 @@ YdSettleWriteAck(
     }
 
     if (job == NULL) {
+        /* Existed at or below the water mark but no longer resolves: the write
+           was cancelled/removed. Report it per ack so the app discards its
+           staging for the event. */
+        status = (Ack->EventId <= Target->WriteEventHighWater)
+            ? (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE
+            : STATUS_NOT_FOUND;
         KeReleaseSpinLock(&Target->Lock, oldIrql);
-        return STATUS_NOT_FOUND;
+        return status;
     }
 
     if ((job->TotalSeq == 0) ||
@@ -234,6 +240,7 @@ YdWriteBatchSubmit(
     ULONG expected;
     ULONG index;
     ULONG failures = 0;
+    UINT64 goneBitmap = 0ull;
     NTSTATUS firstFailure = STATUS_SUCCESS;
     KIRQL oldIrql;
     LIST_ENTRY doneJobs;
@@ -283,7 +290,11 @@ YdWriteBatchSubmit(
     for (index = 0; index < request->AckCount; index++) {
         NTSTATUS ackStatus = YdSettleWriteAck(target, &acks[index], &doneJobs);
 
-        if (!NT_SUCCESS(ackStatus)) {
+        if (ackStatus == (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE) {
+            if (index < YUMEDISK_WRITE_BATCH_MAX_ACKS) {
+                goneBitmap |= (1ull << index);
+            }
+        } else if (!NT_SUCCESS(ackStatus)) {
             failures++;
             if (NT_SUCCESS(firstFailure)) {
                 firstFailure = ackStatus;
@@ -381,6 +392,7 @@ YdWriteBatchSubmit(
     posted->CompletionRoutine = CompletionRoutine;
     posted->AckFailureCount = failures;
     posted->AckFailureStatus = firstFailure;
+    posted->AckGoneBitmap = goneBitmap;
     posted->ResultStatus = STATUS_SUCCESS;
     posted->Retired = FALSE;
 

@@ -399,7 +399,7 @@ void AkDiskStagingFailEvent(
     BOOLEAN queue_final;
     LONG64 push_start;
 
-    if ((disk == NULL) || (event_id == 0ull) || (total_seq == 0u)) {
+    if ((disk == NULL) || (event_id == 0ull)) {
         return;
     }
 
@@ -428,6 +428,13 @@ void AkDiskStagingFailEvent(
             queue_final = TRUE;
         }
     } else {
+        /* total_seq == 0 is the "ack says this event is gone" form: if no
+           active track exists there is no staged record to roll back (the
+           event either never reached staging or was already finalized). */
+        if (total_seq == 0u) {
+            AkStagingLockLeave(disk, &lock);
+            return;
+        }
         /* No track to free: the ring is preallocated, so the rejection can
            still be recorded and delivered without any allocation. */
         (void)memset(&stack_track, 0, sizeof(stack_track));

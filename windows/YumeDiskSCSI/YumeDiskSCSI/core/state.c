@@ -122,7 +122,6 @@ YdStateCommitCreate(
         Target->SystemConfirmed = FALSE;
         Target->UaPending = FALSE;
         Target->EjectPending = FALSE;
-        Target->ResetPaused = FALSE;
         Target->StopAckWaiting = FALSE;
         Target->StopAckStatus = STATUS_SUCCESS;
         Target->Lifecycle = YdLifecycleReady;
@@ -169,7 +168,6 @@ YdStateFinishRemove(
         Target->Lifecycle = YdLifecycleEmpty;
         Target->Configured = FALSE;
         Target->SystemConfirmed = FALSE;
-        Target->ResetPaused = FALSE;
         finished = TRUE;
     }
     KeReleaseSpinLock(&Target->Lock, OldIrql);
@@ -315,28 +313,6 @@ YdStateFinishEject(
     if (!Success) {
         Target->EjectPending = FALSE;
     }
-    KeReleaseSpinLock(&Target->Lock, OldIrql);
-}
-
-VOID
-YdStateBeginReset(
-    _Inout_ YD_TARGET *Target)
-{
-    KIRQL OldIrql;
-
-    KeAcquireSpinLock(&Target->Lock, &OldIrql);
-    Target->ResetPaused = TRUE;
-    KeReleaseSpinLock(&Target->Lock, OldIrql);
-}
-
-VOID
-YdStateEndReset(
-    _Inout_ YD_TARGET *Target)
-{
-    KIRQL OldIrql;
-
-    KeAcquireSpinLock(&Target->Lock, &OldIrql);
-    Target->ResetPaused = FALSE;
     KeReleaseSpinLock(&Target->Lock, OldIrql);
 }
 

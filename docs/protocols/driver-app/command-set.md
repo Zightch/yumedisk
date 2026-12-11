@@ -151,8 +151,8 @@ typedef struct _YUMEDISK_READ_SLOT_EVENT {
 - `EventId` 在 session 内单调递增，不复用
 - steady-state 下，`READ_BATCH_ACK.EventId` 应命中该 target 的 `Data.PendingReadList`
 - 如果系统侧该 read 已经在 `SCSI` 内被取消、reset、remove 或 session close 清掉，`READ_BATCH_ACK` 允许晚到
-- late `READ_BATCH_ACK` 由 `SCSI` 判断为 stale、cancelled 或 not found，而不是要求 `App` 参与整条取消回传
-- `READ_BATCH_RESULT.AckFailureCount` 非零表示这批里有 ack 被拒绝，`AckFailureStatus` 给出第一个失败状态
+- late `READ_BATCH_ACK` 由 `SCSI` 判断：`EventId` 在该 target 已发出的读事件范围内但已找不到，表示事件确实存在过、现已消失，结果用 `AckGoneBitmap` 标记；范围外的 `EventId` 才是真正的协议错误
+- `READ_BATCH_RESULT.AckFailureCount` 只统计真正的协议失败，`AckFailureStatus` 给出第一条；gone ack 不计数，只看 `AckGoneBitmap`
 - READ 失败只影响对应 READ SRB
 
 ## READ_BATCH
@@ -182,6 +182,7 @@ typedef struct _YUMEDISK_READ_BATCH_RESULT {
     UINT32 AckFailureCount;
     LONG AckFailureStatus;
     UINT32 PendingReadCount;
+    UINT64 AckGoneBitmap;      /* bit i: 请求里的 ack i 对应事件已消失 */
 } YUMEDISK_READ_BATCH_RESULT;
 ```
 
@@ -192,6 +193,7 @@ typedef struct _YUMEDISK_READ_BATCH_RESULT {
 - `AckCount == 0 && SlotCount == 0` 表示冲刷；当前实现把任何 `SlotCount == 0` 都按冲刷处理，携带的 ack 仍先结算
 - 一批对应一个 `TxId`，`CANCEL_SLOT` 按它取消整批
 - `EventCount` 最高位 `YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE` 表示该批因没有等待读而结束，不是填满；使用计数前先掩掉这一位
+- `AckGoneBitmap` 的第 i 位对应请求 ack 数组的第 i 条：该事件曾发出、现已消失，应用按此回滚；`AckFailureCount` / `AckFailureStatus` 不包含这些 ack
 - `GroupId` 是投递者分组（读 worker 下标）；驱动按组轮转填批：每轮每组一格，没有更大的组就回绕到最小的组
 
 ## WRITE_BATCH
@@ -228,6 +230,7 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
     UINT32 PendingWriteCount;
     UINT32 AckFailureCount;
     LONG AckFailureStatus;
+    UINT64 AckGoneBitmap;      /* bit i: 请求里的 ack i 对应事件已消失 */
 } YUMEDISK_WRITE_BATCH_RESULT;
 ```
 
@@ -237,6 +240,7 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
 - 输出缓冲为 `[YUMEDISK_WRITE_BATCH_RESULT][SlotCount × SlotCapacity]`
 - `SlotCount == 0` 表示冲刷该 target 所有未填满的批
 - `FilledCount` 是回程中携带数据的槽数，App 按它遍历
+- `AckGoneBitmap` 的第 i 位对应请求 ack 数组的第 i 条：该写曾发出、现已消失，应用必须回滚/丢弃该事件的 staging；`AckFailureCount` / `AckFailureStatus` 不包含这些 ack
 - `EventId` 标识原始系统 WRITE，`Seq` 标识该 WRITE 内的 fragment 序号，`TotalSeq` 是总 fragment 数
 - `EventId + Seq` 是 write fragment 的唯一定位键
 - `YUMEDISK_WRITE_ACK_RANGE.Flags` 的 `DIRECT` 位表示 App 没有把 fragment 拷进介质，微端口在结算这笔 ack 时从 `SourceVa` 拷到 `MediaVa`
@@ -265,7 +269,7 @@ typedef struct _YUMEDISK_WRITE_ACK_RANGE {
 
 - `WRITE_BATCH` 先结算请求内的 ack，再投本批写槽
 - 微端口把本请求内被拒绝的 ack 数量与第一条失败状态写入 `YUMEDISK_WRITE_BATCH_RESULT.AckFailureCount` / `AckFailureStatus`；单项失败不让整条控制命令失败
-- 如果对应系统 write 已经在 `SCSI` 侧被取消、remove 或 cleanup 清掉，late ack 由 `SCSI` 判定 stale、cancelled、not found
+- 如果对应系统 write 已经在 `SCSI` 侧被取消、remove 或 cleanup 清掉，ack 找不到事件但 `EventId` 在该 target 已发出的写事件范围内，结果用 `AckGoneBitmap` 标记为 gone；应用丢弃该 `EventId` 的 staging。范围外的 `EventId` 才是真正的协议错误
 - ACK 必须校验 `EventId`、`SeqCount`、整数溢出、`TotalSeq`、`NextIssueSeq` 和重复 ACK
 - 只有 `AckedCount == TotalSeq` 且没有锁外排水片段 / DIRECT 拷贝时才能完成原始 WRITE SRB
 

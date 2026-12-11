@@ -44,9 +44,6 @@ NTSTATUS
 ControlRuntimeInitialize(
     _In_ PCTRL_RUNTIME Runtime)
 {
-    ULONG index;
-    CTRL_SLOT *slots;
-
     KeInitializeSpinLock(&Runtime->Lock);
     InitializeListHead(&Runtime->FreeSlots);
 
@@ -63,28 +60,6 @@ ControlRuntimeInitialize(
     Runtime->MiniportFileObject = NULL;
     Runtime->MiniportDeviceObject = NULL;
 
-    Runtime->SlotCount = CONTROL_SLOT_POOL_SIZE;
-    slots = ControlAllocate(sizeof(CTRL_SLOT) * CONTROL_SLOT_POOL_SIZE,
-                            CONTROL_TAG_POOL);
-    if (slots == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    Runtime->SlotPool = slots;
-
-    for (index = 0; index < Runtime->SlotCount; index++) {
-        CTRL_SLOT *slot = &slots[index];
-
-        slot->Runtime = Runtime;
-        slot->Session = NULL;
-        slot->Request = NULL;
-        slot->Token = 0;
-        slot->Information = 0;
-        slot->EventSlot = FALSE;
-        InitializeListHead(&slot->Link);
-        InsertTailList(&Runtime->FreeSlots, &slot->Link);
-    }
-
     return STATUS_SUCCESS;
 }
 
@@ -92,11 +67,22 @@ VOID
 ControlRuntimeTeardown(
     _In_ PCTRL_RUNTIME Runtime)
 {
-    if (Runtime->SlotPool != NULL) {
-        ControlFree(Runtime->SlotPool);
-        Runtime->SlotPool = NULL;
+    LIST_ENTRY freed;
+    KIRQL oldIrql;
+
+    InitializeListHead(&freed);
+    KeAcquireSpinLock(&Runtime->Lock, &oldIrql);
+    while (!IsListEmpty(&Runtime->FreeSlots)) {
+        InsertTailList(&freed, RemoveHeadList(&Runtime->FreeSlots));
     }
-    Runtime->SlotCount = 0;
+    KeReleaseSpinLock(&Runtime->Lock, oldIrql);
+
+    while (!IsListEmpty(&freed)) {
+        CTRL_SLOT *slot;
+
+        slot = CONTAINING_RECORD(RemoveHeadList(&freed), CTRL_SLOT, Link);
+        ControlFree(slot);
+    }
     InitializeListHead(&Runtime->FreeSlots);
 }
 
@@ -184,11 +170,19 @@ ControlSlotAcquire(
     }
     KeReleaseSpinLock(&Runtime->Lock, oldIrql);
 
-    if (slot != NULL) {
-        slot->Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
-        if (slot->Token == 0) {
-            slot->Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
+    if (slot == NULL) {
+        slot = (CTRL_SLOT *)ControlAllocate(sizeof(*slot), CONTROL_TAG_POOL);
+        if (slot == NULL) {
+            return NULL;
         }
+        RtlZeroMemory(slot, sizeof(*slot));
+        slot->Runtime = Runtime;
+        InitializeListHead(&slot->Link);
+    }
+
+    slot->Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
+    if (slot->Token == 0) {
+        slot->Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
     }
 
     return slot;

@@ -307,7 +307,6 @@ YdMediaTryServe(
         (Target->Media.State == YdMediaRunning) &&
         (Target->Media.View.Base != 0) &&
         Target->Media.WorkerReady &&
-        !Target->ResetPaused &&
         (Length != 0) &&
         (Length <= YD_MAX_TRANSFER) &&
         (Offset <= Target->Media.View.Size) &&
@@ -454,7 +453,7 @@ YdMediaExecute(
     KeAcquireSpinLock(&Target->Lock, &oldIrql);
     base = Target->Media.View.Base;
     size = Target->Media.View.Size;
-    if (Request->Aborted || Target->ResetPaused || (base == 0)) {
+    if (Request->Aborted || (base == 0)) {
         status = STATUS_CANCELLED;
     }
     KeReleaseSpinLock(&Target->Lock, oldIrql);

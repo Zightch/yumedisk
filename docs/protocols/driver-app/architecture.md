@@ -109,11 +109,8 @@ tauri-client
 - 消费 App 预投 slots
 - 处理 `READ_BATCH` 和 `WRITE_BATCH` 携带的 ack
 - 处理 `START STOP UNIT(LoEj=1)`：作为生命周期队列的两段作业；受理时队列非空返回 `SRB_STATUS_BUSY`，第二段由 flush worker 等在途写排空（上限 5 秒），再通过会话级事件通道交付 `StopPending` 并等 `AdoptStagingAck`（3 秒）
-- session close、reset、remove、cancel 时取消 slot 并失败完成 pending SRB
-- reset/abort 不只等队列摘除：未 `Started` 的媒体请求摘除并按取消完成，已 `Started`
-  的由媒体 worker 跑完；reset 屏障等该 target 的 `Data.Drains` / `Data.Copies` 与
-  `Media.Pending` 归零后撤掉 `ResetPaused`。细节见
-  [io-lifecycle](./io-lifecycle.md)
+- session close、remove、cancel 时取消 slot 并失败完成 pending SRB；reset/abort 在本虚拟设备上直接成功，不取消在途数据
+- 现有 reset 屏障 / `ResetPaused` 代码保留但不再由命令触发（下一步清理）
 
 盘级事件不再按盘路由：`POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` 组成会话级事件通道，每会话最多一个挂起提交；`YUMEDISK_DISK_EVENT` 自带 `TargetId`，`StopPending` 与 `TargetRemoved` 共用这条通道。驱动侧没有 per-target 事件槽、latch 或每盘事件线程；`TargetRemovedPending` 只在该 target 的系统移除记录被应用消费前阻止重新建盘。
 

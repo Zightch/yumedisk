@@ -20,6 +20,7 @@ YdReadBatchComplete(
                          (Batch->ResultIdle ? YD_READ_IDLE_FLAG : 0u);
     result->AckFailureCount = Batch->AckFailureCount;
     result->AckFailureStatus = Batch->AckFailureStatus;
+    result->AckGoneBitmap = Batch->AckGoneBitmap;
     result->PendingReadCount = Batch->ResultPending;
 
     if (Batch->CompletionRoutine != 0) {
@@ -102,8 +103,13 @@ YdSettleReadAck(
 
     fragment = YdFindIssuedFragmentLocked(Target, Ack->EventId);
     if (fragment == NULL) {
+        /* Existed at or below the water mark but no longer resolves: the read
+           was cancelled/removed. Report it per ack so the app can roll back. */
+        status = (Ack->EventId <= Target->ReadEventHighWater)
+            ? (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE
+            : STATUS_NOT_FOUND;
         KeReleaseSpinLock(&Target->Lock, oldIrql);
-        return STATUS_NOT_FOUND;
+        return status;
     }
 
     job = fragment->Owner;
@@ -185,6 +191,7 @@ YdReadBatchSubmit(
     ULONG expected;
     ULONG index;
     ULONG failures = 0;
+    UINT64 goneBitmap = 0ull;
     NTSTATUS firstFailure = STATUS_SUCCESS;
     KIRQL oldIrql;
     LIST_ENTRY doneJobs;
@@ -250,7 +257,11 @@ YdReadBatchSubmit(
                                              request->Capacity,
                                              request->KernelVa,
                                              &doneJobs);
-        if (!NT_SUCCESS(ackStatus)) {
+        if (ackStatus == (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE) {
+            if (index < YUMEDISK_READ_BATCH_MAX_ACKS) {
+                goneBitmap |= (1ull << index);
+            }
+        } else if (!NT_SUCCESS(ackStatus)) {
             failures++;
             if (NT_SUCCESS(firstFailure)) {
                 firstFailure = ackStatus;
@@ -277,6 +288,7 @@ YdReadBatchSubmit(
                 batch->ResultStatus = STATUS_SUCCESS;
                 batch->AckFailureCount = failures;
                 batch->AckFailureStatus = firstFailure;
+                batch->AckGoneBitmap = goneBitmap;
                 InsertTailList(&doneBatches, &batch->Link);
             }
             entry = next;
@@ -308,6 +320,7 @@ YdReadBatchSubmit(
     posted->CompletionRoutine = CompletionRoutine;
     posted->AckFailureCount = failures;
     posted->AckFailureStatus = firstFailure;
+    posted->AckGoneBitmap = goneBitmap;
     posted->Retired = FALSE;
 
     status = STATUS_PENDING;

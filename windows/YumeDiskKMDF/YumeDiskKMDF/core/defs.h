@@ -25,8 +25,6 @@
  */
 #define CONTROL_IOCTL_HEADER_SIZE 28u
 
-#define CONTROL_SLOT_POOL_SIZE 128u
-
 #define CONTROL_WATCHDOG_PERIOD_MS 10000u
 
 /* KeQueryInterruptTime is in 100 ns units. */
@@ -97,9 +95,12 @@ typedef struct _CTRL_RUNTIME {
      */
     KSPIN_LOCK Lock;
 
+    /*
+     * Unbounded slot set: completed slots are cached here for reuse, and a
+     * new slot is allocated when the list is empty. No admission cap; the
+     * close path still waits on InFlightRequests/PendingSlots/ActiveSlots.
+     */
     LIST_ENTRY FreeSlots;
-    ULONG SlotCount;
-    CTRL_SLOT *SlotPool;
 
     /*
      * Counters are the fast path: atomic increments at admission and

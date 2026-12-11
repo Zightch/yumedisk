@@ -206,6 +206,14 @@ typedef struct _YUMEDISK_READ_BATCH_ACK {
 #define YUMEDISK_READ_BATCH_SIZE(_ackCount) \
     (YUMEDISK_READ_BATCH_BASE_SIZE + ((_ackCount) * sizeof(YUMEDISK_READ_BATCH_ACK)))
 
+/* Dedicated ack settlement status: the event an ack refers to existed but has
+   since been dropped (cancelled, removed, or otherwise gone). It is neither a
+   protocol error nor a transient retry: the app must roll back/discard any
+   staging it holds for the event. Gone acks are identified per index by the
+   result's AckGoneBitmap; AckFailureCount/AckFailureStatus stay reserved for
+   real protocol failures. */
+#define YUMEDISK_STATUS_EVENT_GONE ((LONG)0xE0000201L)
+
 typedef struct _YUMEDISK_READ_BATCH_RESULT {
     UINT32 EventCount;
     UINT32 AckFailureCount;
@@ -215,6 +223,9 @@ typedef struct _YUMEDISK_READ_BATCH_RESULT {
        sound reason for the app to grow it: a full batch on its own proves
        nothing at one slot, where a single read always fills it. */
     UINT32 PendingReadCount;
+    /* Bit i set: this request's ack i referred to a read event that is gone.
+       Index order matches the request's ack array. */
+    UINT64 AckGoneBitmap;
 } YUMEDISK_READ_BATCH_RESULT, *PYUMEDISK_READ_BATCH_RESULT;
 
 /* EventCount bit: the batch was completed because no read was waiting for a
@@ -300,6 +311,10 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
        result array for what is a broken-stack signal. */
     UINT32 AckFailureCount;
     LONG AckFailureStatus;
+    /* Bit i set: this request's ack i referred to a write event that is gone
+       (cancelled/removed). The app must discard its staging for that event.
+       Index order matches the request's ack array. */
+    UINT64 AckGoneBitmap;
 } YUMEDISK_WRITE_BATCH_RESULT, *PYUMEDISK_WRITE_BATCH_RESULT;
 
 /* Where the slot array starts inside the output buffer. */

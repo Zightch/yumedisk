@@ -415,6 +415,31 @@ static AK_STATUS AkWriteHandleCompletion(
         }
     }
 
+    /* Acks the miniport says refer to gone events: the write no longer exists
+       (cancelled/removed). Roll back whatever this event staged. The bitmap
+       indexes the ack array this request carried, not the new slots below. */
+    if (result->AckGoneBitmap != 0ull) {
+        const YUMEDISK_WRITE_BATCH* sent_batch;
+        const YUMEDISK_WRITE_ACK_RANGE* sent_acks;
+        UINT32 sent_count;
+
+        sent_batch = (const YUMEDISK_WRITE_BATCH*)context->Request.Message->Payload;
+        sent_count = sent_batch->AckCount;
+        if (sent_count > (UINT32)YUMEDISK_WRITE_BATCH_MAX_ACKS) {
+            sent_count = (UINT32)YUMEDISK_WRITE_BATCH_MAX_ACKS;
+        }
+        sent_acks = (const YUMEDISK_WRITE_ACK_RANGE*)(sent_batch + 1);
+        for (index = 0u; index < sent_count; ++index) {
+            if ((result->AckGoneBitmap & (1ull << index)) != 0ull) {
+                AkDiskStagingFailEvent(
+                    disk,
+                    sent_acks[index].EventId,
+                    0u,
+                    AK_STATUS_CANCELLED);
+            }
+        }
+    }
+
     for (index = 0u; index < filled_count; ++index) {
         const YUMEDISK_WRITE_SLOT_HEADER* header;
         YUMEDISK_WRITE_ACK_RANGE range;

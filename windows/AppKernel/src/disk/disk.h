@@ -239,7 +239,8 @@ void AkDiskStagingTake(
 /* Finalize an event as rejected without requiring a track allocation. Used
    when check/track fails before the event can be recorded (for example
    INSUFFICIENT_RESOURCES): the host still needs one WriteFinalRejected so it
-   can drop any staged fragments for this EventId. */
+   can drop any staged fragments for this EventId. total_seq == 0 means "fail
+   by id": only an active track is finalized; with none, nothing is emitted. */
 void AkDiskStagingFailEvent(
     AK_DISK* disk,
     UINT64 event_id,

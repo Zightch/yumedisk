@@ -267,6 +267,9 @@ YdReadQueue(
             fragment->Owner = job;
             fragment->EventId =
                 (ULONG64)InterlockedIncrement64((volatile LONG64 *)&Target->Adapter->NextEventId);
+            if (fragment->EventId > Target->ReadEventHighWater) {
+                Target->ReadEventHighWater = fragment->EventId;
+            }
             fragment->ByteOffset = offset;
             fragment->DataLength = fragmentLength;
             fragment->Lba = Lba + (offset / sectorSize);

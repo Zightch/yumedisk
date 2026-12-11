@@ -166,7 +166,8 @@ DIRECT ACK 拷贝仍在读它的缓冲之后才完成；因此正常路径下它
 - 写侧 ack 合并在下一批 `WRITE_BATCH` 里；独立的 `WRITE_ACK_BATCH` 命令已删除
 - 系统侧取消只追到 `SCSI`；`App` 只需要继续按正常路径回 ACK
 - `SCSI` 在 ACK 到达时再判断对应系统请求是否仍存在
-- 单条 ack 找不到 `eventId` 时，该 ack 被拒绝，`AckFailureStatus` 给出第一条失败状态，例如 `STATUS_NOT_FOUND`
+- 单条 ack 找不到 `eventId`：若 `EventId` 在该 target 已发出的事件范围内，表示事件存在过、现已消失（remove/close/cleanup 等），结果用 `AckGoneBitmap` 标为 gone，`App` 回滚/丢弃该事件的 staging；范围外才是协议错误，计入 `AckFailureCount` / `AckFailureStatus`
+- reset/abort 在本虚拟设备上是 no-op：命令直接成功，不取消在途数据；真正丢掉的写只能来自 remove/close/cleanup
 - 单个 range 失败不导致整条控制命令失败
 - 重复 ACK、越界 ACK、未投递 seq ACK 必须被显式识别，便于定位 App 侧错误或取消竞态
 

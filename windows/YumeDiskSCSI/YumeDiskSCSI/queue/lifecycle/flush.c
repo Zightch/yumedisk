@@ -414,27 +414,6 @@ YdExecuteEject(
 
 static
 VOID
-YdExecuteResetBarrier(
-    _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ YD_FLUSH_JOB *Job)
-{
-    ULONG index;
-
-    (VOID)YdWaitWithBudget(Adapter, Job->Targets, NULL, 0, TRUE);
-
-    for (index = 0; index < YD_MAX_TARGETS; index++) {
-        if ((Job->Targets[index / 32] & (1UL << (index % 32))) != 0) {
-            YdStateEndReset(&Adapter->Targets[index]);
-        }
-    }
-
-    if (Job->Srb != NULL) {
-        YdSrbComplete(Adapter, Job->Srb, STATUS_SUCCESS);
-    }
-}
-
-static
-VOID
 YdExecuteFlushJob(
     _Inout_ YD_ADAPTER *Adapter,
     _Inout_ YD_FLUSH_JOB *Job)
@@ -445,9 +424,6 @@ YdExecuteFlushJob(
         break;
     case YdFlushKindEject:
         YdExecuteEject(Adapter, Job);
-        break;
-    case YdFlushKindResetBarrier:
-        YdExecuteResetBarrier(Adapter, Job);
         break;
     default:
         if (Job->Srb != NULL) {

@@ -385,6 +385,7 @@ YdWriteCompleteBatches(
         result->PendingWriteCount = batch->ResultPending;
         result->AckFailureCount = batch->AckFailureCount;
         result->AckFailureStatus = batch->AckFailureStatus;
+        result->AckGoneBitmap = batch->AckGoneBitmap;
 
         if (batch->CompletionRoutine != 0) {
             PYUMEDISK_CONTROL_COMPLETE_ROUTINE routine =
@@ -486,8 +487,6 @@ YdWriteQueue(
         senseKey = 0x07;
         asc = 0x27;
         ascq = 0x00;
-    } else if (Target->ResetPaused) {
-        reject = STATUS_CANCELLED;
     } else if (Target->SectorSize != sectorSize) {
         reject = STATUS_DEVICE_NOT_READY;
     } else {
@@ -495,6 +494,9 @@ YdWriteQueue(
         SrbSetSrbStatus(Srb, SRB_STATUS_PENDING);
         job->EventId =
             (ULONG64)InterlockedIncrement64((volatile LONG64 *)&Target->Adapter->NextEventId);
+        if (job->EventId > Target->WriteEventHighWater) {
+            Target->WriteEventHighWater = job->EventId;
+        }
         job->Queued = TRUE;
         Target->Data.Writes++;
         InsertTailList(&Target->Data.PendingWriteList, &job->Link);

@@ -113,8 +113,8 @@ ControlSlotSubmit(
         if (EventSlot) {
             ControlSessionReleaseEventSlot(Session, Request);
         }
-        WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
-        return STATUS_DEVICE_BUSY;
+        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     CtlTrace("S:submit", MessageSize, EventSlot);

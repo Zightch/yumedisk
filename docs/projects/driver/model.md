@@ -91,7 +91,7 @@
 | 聚合 | 组成 | 拥有者 | 等待方 |
 | --- | --- | --- | --- |
 | `Terminated` | 数据 / 媒体两块各自的 Terminated 位 | target 状态表 | 控制器（完成拆除请求） |
-| `Quiesced` | 数据面 `Drains` + `Copies`，媒体面 `Pending` | target 状态表 | flush worker（reset 屏障） |
+| `Quiesced` | 数据面 `Drains` + `Copies`，媒体面 `Pending` | target 状态表 | flush worker（reset 屏障；当前 reset 命令 no-op） |
 | `FlushDrained(W)` | 数据队列与媒体队列各自"已排空到水位 W" | target 状态表 | flush worker（flush / 弹出排空） |
 | `Drained` | `InFlightRequests` / `PendingSlots` / `ActiveSlots` | KMDF 会话 `Runtime` | 关闭线程 |
 | 写 SRB 完成 | seq 全 ack + `Drains` 归零 + `Copies` 归零 | 写 job | 写 ack 路径 |
@@ -99,7 +99,7 @@
 
 **等待位置**：聚合的状态在 target 状态表或会话对象里，等待仍在原来的执行体。
 拆除 / 关闭 / PnP 移除的等待在控制器与会话线程（它们完成外部请求）；
-flush / reset 的等待在 flush worker（延迟只应取决于本 target 的在飞 I/O）。
+flush 的等待在 flush worker（延迟只应取决于本 target 的在飞 I/O）；reset/abort 命令当前直接成功，不进入等待。
 
 ## 4. 控制器
 
@@ -117,7 +117,7 @@ flush / reset 的等待在 flush worker（延迟只应取决于本 target 的在
 | 路径 | 谁做 | 怎么同步 | 覆盖 |
 | --- | --- | --- | --- |
 | 快速路径 | 模块自己做 | 原子加 / 减 | 每笔 I/O 的受理与完成计数 |
-| 决策路径 | 只有控制器 | 串行 | 建盘、拆盘、移除、关闭、reset |
+| 决策路径 | 只有控制器 | 串行 | 建盘、拆盘、移除、关闭（reset/abort 命令直接成功，不占决策路径） |
 
 规则：**模块可以计数，但不能根据计数做决定。** 计数归零时它只报"我这边空了"，
 由控制器决定"那现在可以拆了"。
@@ -306,7 +306,7 @@ core/controller.c   控制器：每 adapter 全局作业队列 + 前置条件 + 
 control/            控制面入口（IOCTL / PnP）
 queue/read|write/   数据面（直连与批都是它的内部实现）
 queue/event/        事件通道（会话级，不参与 target 拆除）
-queue/lifecycle/    flush / reset / 在飞结算
+queue/lifecycle/    flush / 在飞结算（reset 屏障代码保留，reset 命令不再触发）
 media/              媒体面：每 target worker + 视图
 adapter/            SRB 入口、能力、总线变更
 ```

@@ -69,28 +69,16 @@ YdHandleFlush(
 
 static
 BOOLEAN
-YdHandleResetSrb(
+YdCompleteResetSrb(
     _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ BOOLEAN BusWide)
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
 {
-    ULONG set[8];
-    ULONG targetId;
-
-    RtlZeroMemory(set, sizeof(set));
-
-    if (BusWide) {
-        RtlFillMemory(set, sizeof(set), 0xFF);
-    } else {
-        /* 地址缺失或非法不等于 target 0，也不是总线 reset。 */
-        if (!YdSrbGetAddress(Srb, &targetId)) {
-            YdSrbComplete(Adapter, Srb, STATUS_INVALID_PARAMETER);
-            return TRUE;
-        }
-        set[targetId / 32] |= (1UL << (targetId % 32));
-    }
-
-    (VOID)YdResetTargets(Adapter, set, Srb);
+    /* Virtual device: a reset means the app or its network is slow, not that
+       the device is wedged. Complete the reset command normally and leave
+       in-flight data untouched; writes that really disappear are reported to
+       the app through the ack gone bitmap, not by cancelling here. */
+    YD_TRACE_ON("RESET:noop");
+    YdSrbComplete(Adapter, Srb, STATUS_SUCCESS);
     return TRUE;
 }
 
@@ -165,10 +153,8 @@ YdScsiStartIo(
     case SRB_FUNCTION_ABORT_COMMAND:
     case SRB_FUNCTION_RESET_DEVICE:
     case SRB_FUNCTION_RESET_LOGICAL_UNIT:
-        return YdHandleResetSrb(Adapter, Srb, FALSE);
-
     case SRB_FUNCTION_RESET_BUS:
-        return YdHandleResetSrb(Adapter, Srb, TRUE);
+        return YdCompleteResetSrb(Adapter, Srb);
 
     default:
         YdSrbComplete(Adapter, Srb, STATUS_INVALID_DEVICE_REQUEST);

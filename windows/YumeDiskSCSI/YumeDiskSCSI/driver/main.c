@@ -187,19 +187,13 @@ YdHwResetBus(
     _In_ PVOID DeviceExtension,
     _In_ ULONG PathId)
 {
-    YD_ADAPTER *adapter = (YD_ADAPTER *)DeviceExtension;
-    ULONG set[8];
-    BOOLEAN done;
-
+    UNREFERENCED_PARAMETER(DeviceExtension);
     UNREFERENCED_PARAMETER(PathId);
 
-    YD_TRACE_ON("RESETBUS:enter");
-
-    RtlFillMemory(set, sizeof(set), 0xFF);
-    done = YdResetTargets(adapter, set, NULL);
-
-    YD_TRACE_ARG("RESETBUS:exit", done);
-    return done;
+    /* Reset is a hint from the port that I/O is slow, not a reason to cancel
+       healthy writes on a virtual device. Acknowledge it and keep running. */
+    YD_TRACE_ON("RESETBUS:noop");
+    return TRUE;
 }
 
 static
