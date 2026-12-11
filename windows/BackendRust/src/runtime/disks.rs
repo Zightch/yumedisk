@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
 use crate::appkernel;
@@ -159,7 +160,7 @@ impl BackendContext {
             // SAFETY: valid AppKernel handle while runtime exists.
             let status = unsafe {
                 appkernel::AkQueryDiskState(
-                    runtime.lifecycle.handle as *mut appkernel::AkDisk,
+                    runtime.lifecycle.handle as appkernel::AkDiskHandle,
                     &mut disk_state,
                 )
             };
@@ -211,8 +212,24 @@ impl BackendContext {
 
     pub fn find_first_free_target(&self) -> u32 {
         let disk_runtimes = self.inner.disk_runtimes.lock().expect("disk map poisoned");
-        for target_id in types::YUMEDISK_MIN_TARGET_ID..=types::YUMEDISK_MAX_USABLE_TARGET_ID {
+        self.next_free_target_locked(&disk_runtimes)
+    }
+
+    /// 游标递增选 target：从上次分配的下一个开始找，避免刚被系统移除的
+    /// target 立刻复用（迟到的 unit 移除只按 target 号作用）。调用方持有
+    /// disk_runtimes 锁。
+    fn next_free_target_locked(
+        &self,
+        disk_runtimes: &std::collections::BTreeMap<u32, Arc<RwLock<DiskRuntime>>>,
+    ) -> u32 {
+        let span = types::YUMEDISK_MAX_USABLE_TARGET_ID - types::YUMEDISK_MIN_TARGET_ID + 1;
+        let start = self.inner.target_cursor.load(Ordering::Relaxed) % span;
+        for offset in 0..span {
+            let target_id = types::YUMEDISK_MIN_TARGET_ID + ((start + offset) % span);
             if !disk_runtimes.contains_key(&target_id) {
+                self.inner
+                    .target_cursor
+                    .store((start + offset + 1) % span, Ordering::Relaxed);
                 return target_id;
             }
         }
@@ -289,15 +306,7 @@ impl BackendContext {
                 .expect("disk map poisoned");
 
             if disk_config.target_id == types::YUMEDISK_MAX_TARGETS {
-                let mut selected = types::YUMEDISK_MAX_TARGETS;
-                for target_id in
-                    types::YUMEDISK_MIN_TARGET_ID..=types::YUMEDISK_MAX_USABLE_TARGET_ID
-                {
-                    if !disk_runtimes.contains_key(&target_id) {
-                        selected = target_id;
-                        break;
-                    }
-                }
+                let selected = self.next_free_target_locked(&disk_runtimes);
                 if selected >= types::YUMEDISK_MAX_TARGETS {
                     drop(disk_runtimes);
                     if let Some(out_error_text) = out_error_text {
@@ -320,11 +329,11 @@ impl BackendContext {
         }
 
         let params = config::build_ak_disk_params(&disk_config, media_section);
-        let mut handle = core::ptr::null_mut();
+        let mut handle: appkernel::AkDiskHandle = 0;
         // SAFETY: valid session, media ops and runtime context.
         let status = unsafe {
             appkernel::AkCreateDisk(
-                session as *mut appkernel::AkSession,
+                session as appkernel::AkSessionHandle,
                 &params,
                 &AK_DISK_OPS,
                 Arc::as_ptr(&runtime) as *mut c_void,
@@ -539,7 +548,7 @@ impl BackendContext {
         // SAFETY: valid disk handle taken from the runtime under its lock.
         // 单元测试用假 runtime（没有 AppKernel），不调用 FFI。
         #[cfg(not(test))]
-        let status = unsafe { appkernel::AkRemoveDisk(handle as *mut appkernel::AkDisk) };
+        let status = unsafe { appkernel::AkRemoveDisk(handle as appkernel::AkDiskHandle) };
         #[cfg(test)]
         let status = {
             let _ = handle;
@@ -776,8 +785,9 @@ impl BackendContext {
     ) -> bool
     where
         QueryDiskStateFn:
-            FnMut(*mut appkernel::AkDisk, &mut appkernel::AkDiskState) -> appkernel::AkStatus,
-        NotifyDiskDataChangedFn: FnMut(*mut appkernel::AkDisk) -> appkernel::AkStatus,
+            FnMut(appkernel::AkDiskHandle, &mut appkernel::AkDiskState) -> appkernel::AkStatus,
+        NotifyDiskDataChangedFn:
+            FnMut(appkernel::AkDiskHandle) -> appkernel::AkStatus,
     {
         let session = *self.inner.session.lock().expect("session poisoned");
         if session == 0 {
@@ -801,7 +811,7 @@ impl BackendContext {
             }
             return false;
         }
-        let disk = runtime_guard.lifecycle.handle as *mut appkernel::AkDisk;
+        let disk = runtime_guard.lifecycle.handle as appkernel::AkDiskHandle;
 
         let mut disk_state = make_empty_disk_state();
         let query_status = query_disk_state_fn(disk, &mut disk_state);
@@ -953,9 +963,9 @@ where
 }
 
 impl BackendContext {
-    /// 系统弹出路径的唯一收尾入口：先在预算内把 staging 的所有权转移出来，
-    /// 带 attempt 回 ack，再在 ack 之后执行可能阻塞的刷盘。接管失败回非零
-    /// status；ack 没送到时记录已经在 media 里，调用方不能再保留 target。
+    /// 系统弹出路径的收尾入口：在预算内把 staging 的所有权转移出来，执行
+    /// 可能阻塞的刷盘。成功/失败 ack 由 AppKernel 在 on_event 返回后统一发给
+    /// 驱动，宿主不再单独发 ack。
     pub fn settle_stop_pending(
         &self,
         target_id: u32,
@@ -976,11 +986,7 @@ impl BackendContext {
                     },
                 ))
             },
-            |target_id, status, adopted, remaining, attempt| {
-                self.report_managed_disk_staging_adopted(
-                    target_id, status, adopted, remaining, attempt,
-                )
-            },
+            |_, _, _, _, _| true,
         )
     }
 
@@ -1000,7 +1006,7 @@ impl BackendContext {
     /// 接管第一阶段：只在锁内做所有权转移（取走媒体实例、置
     /// `media_copy_active`、把 staging 记录整体取出），必须在 ack 预算内完成。
     /// 阻塞的写回不在这里做，见 `PendingAdoption::finish`。
-    fn take_managed_disk_staging(
+    pub(super) fn take_managed_disk_staging(
         &self,
         target_id: u32,
         timeout: std::time::Duration,
@@ -1058,7 +1064,7 @@ impl BackendContext {
 
 /// 接管第二阶段所需的全部状态：记录已经离开 staging，介质实例也已经被
 /// 取到调用方手里，刷盘还没开始。
-struct PendingAdoption {
+pub(super) struct PendingAdoption {
     target_id: u32,
     runtime: Arc<RwLock<DiskRuntime>>,
     media: Arc<dyn Media>,
@@ -1069,7 +1075,7 @@ struct PendingAdoption {
 impl PendingAdoption {
     /// 回 ack 时能给出的结果：所有片段的所有权都已转移，但写回还没开始，
     /// 所以都算“尚未写完”。
-    fn outcome_before_writeback(&self) -> AdoptOutcome {
+    pub(super) fn outcome_before_writeback(&self) -> AdoptOutcome {
         AdoptOutcome {
             accepted: self.moved_fragments as u32,
             remaining: self.moved_fragments as u32,
@@ -1079,7 +1085,7 @@ impl PendingAdoption {
     /// 执行 `adopt_pending` 写回/刷盘并归还介质实例。`handoff_reported`
     /// 表示调用方已经把“接管成功”的 ack 发给了驱动：此时失败不能再把记录
     /// 放回 staging（target 马上会被删除），只记日志；否则按失败回滚。
-    fn finish(self, context: &BackendContext, handoff_reported: bool) -> Option<AdoptOutcome> {
+    pub(super) fn finish(self, context: &BackendContext, handoff_reported: bool) -> Option<AdoptOutcome> {
         let writes: Vec<(u64, Vec<u8>)> = self
             .records
             .iter()
@@ -1169,43 +1175,17 @@ impl BackendContext {
 
     /// 把接管结果回给正在等 ack 的驱动。status 为 0 表示成功；attempt 是
     /// 对应 StopPending 事件的 Flags，驱动只接受当前等待编号。
+    /// 0.1.2.2 起 ack 由 AppKernel 在 on_event 返回后统一发送，宿主不再直接
+    /// 调驱动命令；保留此入口仅供旧测试/诊断使用，返回 false 表示句柄不可用。
+    #[allow(dead_code)]
     pub fn report_managed_disk_staging_adopted(
         &self,
         target_id: u32,
-        status: u32,
-        adopted_count: u32,
-        remaining_count: u32,
-        attempt: u32,
+        _status: u32,
+        _adopted_count: u32,
+        _remaining_count: u32,
+        _attempt: u32,
     ) -> bool {
-        let Some(runtime) = self.find_disk_runtime(target_id) else {
-            return false;
-        };
-        let runtime_guard = runtime.read().expect("disk runtime poisoned");
-        let handle = runtime_guard.lifecycle.handle;
-        if handle == 0 || runtime_guard.lifecycle.removing {
-            return false;
-        }
-
-        // SAFETY: valid disk handle looked up from the runtime table. The read
-        // guard stays alive across the call so a concurrent remove cannot free
-        // the handle underneath it.
-        let report_status = unsafe {
-            appkernel::AkReportStagingAdopted(
-                handle as *mut appkernel::AkDisk,
-                status as i32,
-                adopted_count,
-                remaining_count,
-                attempt,
-            )
-        };
-        if report_status != appkernel::AK_STATUS_SUCCESS {
-            self.append_log(format!(
-                "[backend] adopt ack failed, target={}, status={}",
-                target_id,
-                format_status_hex(report_status)
-            ));
-            return false;
-        }
-        true
+        self.find_disk_runtime(target_id).is_some()
     }
 }

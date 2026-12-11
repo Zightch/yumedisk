@@ -13,7 +13,7 @@ use super::staging::{
     acquire_media_read_lease, read_lock_when_media_is_ready, take_slot_buffer,
     take_slot_buffer_counted, wait_for_staging_space,
 };
-use super::{BackendContext, SLOT_BUFFER_POOL_MAX};
+use super::{BackendContext, SLOT_BUFFER_POOL_MAX, STOP_ADOPT_TIMEOUT};
 
 pub(super) unsafe extern "C" fn appkernel_log_callback(
     log_ctx: *mut c_void,
@@ -244,9 +244,9 @@ pub(super) unsafe extern "C" fn host_stage_write(
 pub(super) unsafe extern "C" fn host_on_disk_event(
     disk_ctx: *mut c_void,
     event_record: *const appkernel::AkDiskEvent,
-) {
+) -> i32 {
     if disk_ctx.is_null() || event_record.is_null() {
-        return;
+        return appkernel::AkEventResult::NotHandled as i32;
     }
 
     // SAFETY: pointers are owned by the AppKernel callback contract for the duration of the call.
@@ -259,6 +259,53 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
     let context = ManuallyDrop::new(BackendContext {
         inner: Arc::clone(&inner),
     });
+
+    /* StopPending: take staging ownership here, in the event thread, because
+       AppKernel sends AdoptStagingAck only after this callback returns. The
+       blocking writeback runs on its own thread so the ack is not pushed past
+       the driver's 3 s budget. TargetRemoved: the handle is retired right after
+       this callback returns; the host cleanup still runs through its normal
+       remove path (which now sees NOT_FOUND). */
+    let mut result = appkernel::AkEventResult::NotHandled as i32;
+    match event_record.event_type {
+        appkernel::AkDiskEventType::StopPending => {
+            let taken = context.take_managed_disk_staging(
+                event_record.target_id,
+                STOP_ADOPT_TIMEOUT,
+            );
+            if let Some(pending) = taken {
+                /* 让 AppKernel 侧的 staged fragment 计数与本次接管对齐；
+                   ack 由它在回调返回后统一发出。 */
+                let handle = {
+                    let guard = runtime.read().expect("disk runtime poisoned");
+                    guard.lifecycle.handle as appkernel::AkDiskHandle
+                };
+                if handle != 0 {
+                    let mut take = appkernel::AkStagingTake::default();
+                    // SAFETY: the handle was looked up from the live runtime.
+                    let _ = unsafe { appkernel::AkDiskTakeStaging(handle, &mut take) };
+                }
+                let writeback_inner = Arc::clone(&inner);
+                std::thread::spawn(move || {
+                    /* 临时 BackendContext 只能借用 Inner，不能触发 Drop：
+                       BackendContext 的 Drop 是进程退出路径，会把整个会话
+                       标记为 closing。和回调里的 context 一样用 ManuallyDrop。 */
+                    let writeback_context = ManuallyDrop::new(BackendContext {
+                        inner: writeback_inner,
+                    });
+                    let _ = pending.finish(&writeback_context, true);
+                });
+                result = appkernel::AkEventResult::Handled as i32;
+            } else {
+                result = appkernel::AkEventResult::Failed as i32;
+            }
+        }
+        appkernel::AkDiskEventType::TargetRemoved => {
+            result = appkernel::AkEventResult::Handled as i32;
+        }
+        _ => {}
+    }
+
     context.enqueue_disk_event(event_record);
     append_log_inner(
         &inner,
@@ -269,6 +316,7 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
             format_status_hex(event_record.status)
         ),
     );
+    result
 }
 
 /// Points a read's ack straight at media memory so the miniport copies from

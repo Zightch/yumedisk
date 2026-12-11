@@ -1,491 +1,292 @@
 #include "event/event.h"
 
-#include "session/session_handle.h"
+#include "disk/disk.h"
 
-#include <string.h>
-
-static AK_STATUS AkResponseQueueGrowLocked(
-    AK_SESSION* session)
+static BOOLEAN AkEventKindValid(
+    UINT32 kind)
 {
-    AK_RESPONSE* old_items;
-    AK_RESPONSE* new_items;
-    UINT32 old_capacity;
-    UINT32 new_capacity;
-    UINT32 index;
+    return (kind == (UINT32)YumeDiskDiskEventTargetRemoved) ||
+        (kind == (UINT32)YumeDiskDiskEventStopPending);
+}
 
-    old_capacity = session->ResponseQueue.Capacity;
-    if (old_capacity == 0u) {
-        new_capacity = session->ResponseQueue.InitialCapacity;
-        if (new_capacity == 0u) {
-            new_capacity = 16u;
+static void AkEventBuildHostRecord(
+    AK_DISK* disk,
+    AK_DISK_EVENT_TYPE type,
+    UINT32 flags,
+    AK_STATUS status,
+    AK_DISK_EVENT* out_event)
+{
+    (void)memset(out_event, 0, sizeof(*out_event));
+    out_event->Type = type;
+    out_event->TargetId = disk->Params.TargetId;
+    out_event->DiskRuntimeId = disk->DiskRuntimeId;
+    out_event->Flags = flags;
+    out_event->Status = status;
+}
+
+static void AkEventHandleStopPending(
+    AK_SESSION* session,
+    AK_DISK* disk,
+    const YUMEDISK_DISK_EVENT* event_record)
+{
+    AK_DISK_EVENT host_event;
+    AK_EVENT_RESULT event_result;
+    AK_STATUS ack_status;
+    UINT32 adopted_count;
+    UINT32 remaining_count;
+    HANDLE file;
+    UINT64 session_id;
+    AK_STATUS status;
+
+    AkAtomicSet(&disk->LastTakeTaken, 0);
+    AkAtomicSet(&disk->LastTakeRemaining, 0);
+    AkAtomicSet(&disk->TakeCalled, 0);
+    AkAtomicSet(&disk->PendingStopAttempt, (LONG)event_record->Flags);
+
+    AkEventBuildHostRecord(
+        disk,
+        AkDiskEventStopPending,
+        event_record->Flags,
+        (AK_STATUS)event_record->Status,
+        &host_event);
+
+    event_result = AkEventNotHandled;
+    if (AkDiskGateEnter(disk)) {
+        event_result = disk->Ops.on_event(disk->DiskCtx, &host_event);
+        AkDiskGateLeave(disk);
+    }
+
+    ack_status = AK_STATUS_CANCELLED;
+    if (event_result == AkEventHandled) {
+        ack_status = AK_STATUS_SUCCESS;
+    } else if (event_result == AkEventFailed) {
+        ack_status = AK_STATUS_UNSUCCESSFUL;
+    }
+
+    if (AkAtomicRead(&disk->TakeCalled) != 0) {
+        adopted_count = (UINT32)AkAtomicRead(&disk->LastTakeTaken);
+        remaining_count = (UINT32)AkAtomicRead(&disk->LastTakeRemaining);
+    } else {
+        UINT64 remaining;
+
+        adopted_count = 0u;
+        remaining = AkAtomicRead64(&disk->StagingFragments);
+        remaining_count = (remaining > (UINT64)MAXDWORD)
+            ? (UINT32)MAXDWORD
+            : (UINT32)remaining;
+    }
+
+    status = AkSessionGetTransport(session, &file, &session_id);
+    if (status == AK_STATUS_SUCCESS) {
+        status = AkProtocolAdoptStagingAck(
+            file,
+            session_id,
+            disk->Params.TargetId,
+            (LONG)ack_status,
+            adopted_count,
+            remaining_count,
+            event_record->Flags);
+        if (status != AK_STATUS_SUCCESS) {
+            AkDiskRecordCommandFailure(disk, status);
         }
     } else {
-        if (old_capacity > (UINT32)(0xFFFFFFFFu / 2u)) {
-            return AK_STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        new_capacity = old_capacity * 2u;
+        AkDiskRecordCommandFailure(disk, status);
     }
 
-    new_items = (AK_RESPONSE*)AkAllocZero((size_t)new_capacity * sizeof(AK_RESPONSE));
-    if (new_items == NULL) {
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    old_items = session->ResponseQueue.Items;
-    for (index = 0u; index < session->ResponseQueue.Count; ++index) {
-        UINT32 old_index;
-
-        old_index = (session->ResponseQueue.Head + index) % old_capacity;
-        new_items[index] = old_items[old_index];
-    }
-
-    session->ResponseQueue.Items = new_items;
-    session->ResponseQueue.Capacity = new_capacity;
-    session->ResponseQueue.Head = 0u;
-
-    AkFree(old_items);
-    return AK_STATUS_SUCCESS;
+    AkAtomicSet(&disk->PendingStopAttempt, 0);
+    AkAtomicSet(&disk->TakeCalled, 0);
 }
 
-static AK_STATUS AkResponseQueuePopLocked(
+void AkEventDispatch(
     AK_SESSION* session,
-    AK_RESPONSE* out_response)
+    const YUMEDISK_DISK_EVENT* event_record)
 {
-    UINT32 index;
+    AK_DISK* disk;
 
-    if (session->ResponseQueue.Count == 0u) {
-        return AK_STATUS_NO_MORE_ENTRIES;
-    }
-
-    index = session->ResponseQueue.Head;
-    *out_response = session->ResponseQueue.Items[index];
-    session->ResponseQueue.Head = (index + 1u) % session->ResponseQueue.Capacity;
-    session->ResponseQueue.Count -= 1u;
-
-    if (session->ResponseQueue.Count == 0u) {
-        ResetEvent(session->ResponseQueue.WaitEvent);
-    }
-
-    return AK_STATUS_SUCCESS;
-}
-
-static AK_STATUS AkSessionNoticeQueueGrowLocked(
-    AK_SESSION* session)
-{
-    AK_SESSION_NOTICE* old_items;
-    AK_SESSION_NOTICE* new_items;
-    UINT32 old_capacity;
-    UINT32 new_capacity;
-    UINT32 index;
-
-    old_capacity = session->SessionNoticeQueue.Capacity;
-    if (old_capacity == 0u) {
-        new_capacity = session->SessionNoticeQueue.InitialCapacity;
-        if (new_capacity == 0u) {
-            new_capacity = 4u;
-        }
-    } else {
-        if (old_capacity > (UINT32)(0xFFFFFFFFu / 2u)) {
-            return AK_STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        new_capacity = old_capacity * 2u;
-    }
-
-    new_items = (AK_SESSION_NOTICE*)AkAllocZero(
-        (size_t)new_capacity * sizeof(AK_SESSION_NOTICE));
-    if (new_items == NULL) {
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    old_items = session->SessionNoticeQueue.Items;
-    for (index = 0u; index < session->SessionNoticeQueue.Count; ++index) {
-        UINT32 old_index;
-
-        old_index = (session->SessionNoticeQueue.Head + index) % old_capacity;
-        new_items[index] = old_items[old_index];
-    }
-
-    session->SessionNoticeQueue.Items = new_items;
-    session->SessionNoticeQueue.Capacity = new_capacity;
-    session->SessionNoticeQueue.Head = 0u;
-
-    AkFree(old_items);
-    return AK_STATUS_SUCCESS;
-}
-
-static AK_STATUS AkSessionNoticeQueuePopLocked(
-    AK_SESSION* session,
-    AK_SESSION_NOTICE* out_notice)
-{
-    UINT32 index;
-
-    if (session->SessionNoticeQueue.Count == 0u) {
-        return AK_STATUS_NO_MORE_ENTRIES;
-    }
-
-    index = session->SessionNoticeQueue.Head;
-    *out_notice = session->SessionNoticeQueue.Items[index];
-    session->SessionNoticeQueue.Head =
-        (index + 1u) % session->SessionNoticeQueue.Capacity;
-    session->SessionNoticeQueue.Count -= 1u;
-
-    if (session->SessionNoticeQueue.Count == 0u) {
-        ResetEvent(session->SessionNoticeQueue.WaitEvent);
-    }
-
-    return AK_STATUS_SUCCESS;
-}
-
-AK_STATUS AkResponseQueueInitialize(
-    AK_SESSION* session)
-{
-    UINT32 initial_capacity;
-
-    if (session == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    initial_capacity = session->ResponseQueue.InitialCapacity;
-    if (initial_capacity == 0u) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    session->ResponseQueue.Items = (AK_RESPONSE*)AkAllocZero(
-        (size_t)initial_capacity * sizeof(AK_RESPONSE));
-    if (session->ResponseQueue.Items == NULL) {
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    session->ResponseQueue.WaitEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (session->ResponseQueue.WaitEvent == NULL) {
-        AkFree(session->ResponseQueue.Items);
-        session->ResponseQueue.Items = NULL;
-        return AkFromWin32Error(GetLastError());
-    }
-
-    session->ResponseQueue.Capacity = initial_capacity;
-    session->ResponseQueue.Head = 0u;
-    session->ResponseQueue.Count = 0u;
-    return AK_STATUS_SUCCESS;
-}
-
-void AkResponseQueueDestroy(
-    AK_SESSION* session)
-{
-    if (session == NULL) {
+    if ((session == NULL) || (event_record == NULL)) {
         return;
     }
 
-    if (session->ResponseQueue.WaitEvent != NULL) {
-        CloseHandle(session->ResponseQueue.WaitEvent);
-        session->ResponseQueue.WaitEvent = NULL;
-    }
-
-    AkFree(session->ResponseQueue.Items);
-    session->ResponseQueue.Items = NULL;
-    session->ResponseQueue.Capacity = 0u;
-    session->ResponseQueue.Head = 0u;
-    session->ResponseQueue.Count = 0u;
-}
-
-AK_STATUS AkResponseQueuePush(
-    AK_SESSION* session,
-    const AK_RESPONSE* response_record)
-{
-    AK_STATUS status;
-    UINT32 tail;
-
-    if ((session == NULL) || (response_record == NULL)) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    AcquireSRWLockExclusive(&session->Lock);
-
-    if (session->ResponseQueue.Count == session->ResponseQueue.Capacity) {
-        status = AkResponseQueueGrowLocked(session);
-        if (status != AK_STATUS_SUCCESS) {
-            session->Stats.ResponsesDropped += 1ull;
-            session->Stats.ProtocolFailures += 1ull;
-            session->State.Lifecycle = AkStateBroken;
-            session->State.LastError = status;
-            session->State.TransportReady = FALSE;
-            session->State.HeartbeatRunning = FALSE;
-            ReleaseSRWLockExclusive(&session->Lock);
-            (void)AkSessionNoticeQueuePushBroken(session, status);
-            return status;
-        }
-    }
-
-    tail = (session->ResponseQueue.Head + session->ResponseQueue.Count) %
-        session->ResponseQueue.Capacity;
-    session->ResponseQueue.Items[tail] = *response_record;
-    session->ResponseQueue.Count += 1u;
-    session->Stats.ResponsesQueued += 1ull;
-    SetEvent(session->ResponseQueue.WaitEvent);
-
-    ReleaseSRWLockExclusive(&session->Lock);
-    return AK_STATUS_SUCCESS;
-}
-
-AK_STATUS AkResponseWait(
-    AK_SESSION* session_handle,
-    DWORD timeout_ms,
-    AK_RESPONSE* out_response)
-{
-    AK_SESSION_ENTRY* session_entry;
-    AK_SESSION* session;
-    HANDLE wait_handle;
-    DWORD wait_status;
-    AK_STATUS status;
-
-    if (out_response == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    status = AkSessionLookupPin(session_handle, &session_entry);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    session = session_entry->Object;
-    status = AK_STATUS_SUCCESS;
-
-    AcquireSRWLockShared(&session->Lock);
-    wait_handle = session->ResponseQueue.WaitEvent;
-    ReleaseSRWLockShared(&session->Lock);
-
-    if (wait_handle == NULL) {
-        status = AK_STATUS_DEVICE_NOT_READY;
-    } else {
-        wait_status = WaitForSingleObject(wait_handle, timeout_ms);
-        if (wait_status == WAIT_TIMEOUT) {
-            status = AK_STATUS_TIMEOUT;
-        } else if (wait_status != WAIT_OBJECT_0) {
-            status = AkFromWin32Error(GetLastError());
-        } else {
-            AcquireSRWLockExclusive(&session->Lock);
-            status = AkResponseQueuePopLocked(session, out_response);
-            ReleaseSRWLockExclusive(&session->Lock);
-        }
-    }
-
-    /* close 会等这个 pin 归还后才销毁队列句柄。 */
-    AkSessionReleaseEntry(session_entry);
-    return status;
-}
-
-AK_STATUS AkResponsePoll(
-    AK_SESSION* session_handle,
-    AK_RESPONSE* out_response)
-{
-    AK_SESSION_ENTRY* session_entry;
-    AK_STATUS status;
-
-    if (out_response == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    status = AkSessionLookupPin(session_handle, &session_entry);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    AcquireSRWLockExclusive(&session_entry->Object->Lock);
-    status = AkResponseQueuePopLocked(session_entry->Object, out_response);
-    ReleaseSRWLockExclusive(&session_entry->Object->Lock);
-
-    AkSessionReleaseEntry(session_entry);
-    return status;
-}
-
-AK_STATUS AkSessionNoticeQueueInitialize(
-    AK_SESSION* session)
-{
-    UINT32 initial_capacity;
-
-    if (session == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    initial_capacity = session->SessionNoticeQueue.InitialCapacity;
-    if (initial_capacity == 0u) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    session->SessionNoticeQueue.Items = (AK_SESSION_NOTICE*)AkAllocZero(
-        (size_t)initial_capacity * sizeof(AK_SESSION_NOTICE));
-    if (session->SessionNoticeQueue.Items == NULL) {
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    session->SessionNoticeQueue.WaitEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (session->SessionNoticeQueue.WaitEvent == NULL) {
-        AkFree(session->SessionNoticeQueue.Items);
-        session->SessionNoticeQueue.Items = NULL;
-        return AkFromWin32Error(GetLastError());
-    }
-
-    session->SessionNoticeQueue.Capacity = initial_capacity;
-    session->SessionNoticeQueue.Head = 0u;
-    session->SessionNoticeQueue.Count = 0u;
-    session->SessionNoticeQueue.BrokenQueued = FALSE;
-    return AK_STATUS_SUCCESS;
-}
-
-void AkSessionNoticeQueueDestroy(
-    AK_SESSION* session)
-{
-    if (session == NULL) {
+    disk = AkSessionFindDiskByTarget(session, event_record->TargetId);
+    if (disk == NULL) {
         return;
     }
 
-    if (session->SessionNoticeQueue.WaitEvent != NULL) {
-        CloseHandle(session->SessionNoticeQueue.WaitEvent);
-        session->SessionNoticeQueue.WaitEvent = NULL;
+    if (event_record->EventKind == (UINT32)YumeDiskDiskEventTargetRemoved) {
+        AK_DISK_EVENT host_event;
+
+        AkEventBuildHostRecord(
+            disk,
+            AkDiskEventTargetRemoved,
+            0u,
+            (AK_STATUS)event_record->Status,
+            &host_event);
+
+        /* Stop the data plane first, then deliver TargetRemoved as the last
+           host callback and retire the handle after it returns. */
+        AkDiskHandleTargetRemoved(disk, &host_event);
+    } else if (event_record->EventKind == (UINT32)YumeDiskDiskEventStopPending) {
+        AkEventHandleStopPending(session, disk, event_record);
     }
 
-    AkFree(session->SessionNoticeQueue.Items);
-    session->SessionNoticeQueue.Items = NULL;
-    session->SessionNoticeQueue.Capacity = 0u;
-    session->SessionNoticeQueue.Head = 0u;
-    session->SessionNoticeQueue.Count = 0u;
-    session->SessionNoticeQueue.BrokenQueued = FALSE;
+    AkObjectRelease(&disk->Header);
 }
 
-AK_STATUS AkSessionNoticeQueuePush(
-    AK_SESSION* session,
-    const AK_SESSION_NOTICE* notice_record)
+DWORD WINAPI AkSessionEventThreadProc(
+    LPVOID context)
 {
-    AK_STATUS status;
-    UINT32 tail;
-
-    if ((session == NULL) || (notice_record == NULL)) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    AcquireSRWLockExclusive(&session->Lock);
-
-    if (session->SessionNoticeQueue.Count == session->SessionNoticeQueue.Capacity) {
-        status = AkSessionNoticeQueueGrowLocked(session);
-        if (status != AK_STATUS_SUCCESS) {
-            session->Stats.SessionNoticesDropped += 1ull;
-            session->Stats.ProtocolFailures += 1ull;
-            session->State.Lifecycle = AkStateBroken;
-            session->State.LastError = status;
-            session->State.TransportReady = FALSE;
-            session->State.HeartbeatRunning = FALSE;
-            ReleaseSRWLockExclusive(&session->Lock);
-            return status;
-        }
-    }
-
-    tail = (session->SessionNoticeQueue.Head + session->SessionNoticeQueue.Count) %
-        session->SessionNoticeQueue.Capacity;
-    session->SessionNoticeQueue.Items[tail] = *notice_record;
-    session->SessionNoticeQueue.Count += 1u;
-    session->Stats.SessionNoticesQueued += 1ull;
-    SetEvent(session->SessionNoticeQueue.WaitEvent);
-
-    ReleaseSRWLockExclusive(&session->Lock);
-    return AK_STATUS_SUCCESS;
-}
-
-AK_STATUS AkSessionNoticeQueuePushBroken(
-    AK_SESSION* session,
-    AK_STATUS status)
-{
-    AK_SESSION_NOTICE notice_record;
-    BOOLEAN should_queue;
-
-    if (session == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    AcquireSRWLockExclusive(&session->Lock);
-    should_queue = (BOOLEAN)(session->SessionNoticeQueue.BrokenQueued == FALSE);
-    if (should_queue) {
-        session->SessionNoticeQueue.BrokenQueued = TRUE;
-    }
-    ReleaseSRWLockExclusive(&session->Lock);
-
-    if (!should_queue) {
-        return AK_STATUS_SUCCESS;
-    }
-
-    (void)memset(&notice_record, 0, sizeof(notice_record));
-    notice_record.Type = AkSessionNoticeBroken;
-    notice_record.Status = status;
-    return AkSessionNoticeQueuePush(session, &notice_record);
-}
-
-AK_STATUS AkSessionNoticeWait(
-    AK_SESSION* session_handle,
-    DWORD timeout_ms,
-    AK_SESSION_NOTICE* out_notice)
-{
-    AK_SESSION_ENTRY* session_entry;
     AK_SESSION* session;
-    HANDLE wait_handle;
-    DWORD wait_status;
-    AK_STATUS status;
+    AK_MESSAGE_BUFFER request;
+    AK_ASYNC_IO async;
+    BOOLEAN request_ready;
+    BOOLEAN async_ready;
 
-    if (out_notice == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
+    session = (AK_SESSION*)context;
+    if (session == NULL) {
+        return 0u;
     }
 
-    status = AkSessionLookupPin(session_handle, &session_entry);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
+    request_ready = FALSE;
+    async_ready = FALSE;
+    (void)memset(&request, 0, sizeof(request));
+    (void)memset(&async, 0, sizeof(async));
+
+    if (AkProtocolMessageAllocate(
+            YumeDiskCommandPostEventSlot,
+            (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE,
+            (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE,
+            &request) == AK_STATUS_SUCCESS) {
+        request_ready = TRUE;
+    }
+    if (request_ready &&
+        (AkProtocolAsyncIoInitialize(&async) != AK_STATUS_SUCCESS)) {
+        async_ready = FALSE;
+    } else if (request_ready) {
+        async_ready = TRUE;
     }
 
-    session = session_entry->Object;
-    status = AK_STATUS_SUCCESS;
-
-    AcquireSRWLockShared(&session->Lock);
-    wait_handle = session->SessionNoticeQueue.WaitEvent;
-    ReleaseSRWLockShared(&session->Lock);
-
-    if (wait_handle == NULL) {
-        status = AK_STATUS_DEVICE_NOT_READY;
-    } else {
-        wait_status = WaitForSingleObject(wait_handle, timeout_ms);
-        if (wait_status == WAIT_TIMEOUT) {
-            status = AK_STATUS_TIMEOUT;
-        } else if (wait_status != WAIT_OBJECT_0) {
-            status = AkFromWin32Error(GetLastError());
-        } else {
-            AcquireSRWLockExclusive(&session->Lock);
-            status = AkSessionNoticeQueuePopLocked(session, out_notice);
-            ReleaseSRWLockExclusive(&session->Lock);
+    if (!request_ready || !async_ready) {
+        AkSessionRecordCommandFailure(session, AK_STATUS_INSUFFICIENT_RESOURCES);
+        AkSessionSetBroken(session, AK_STATUS_INSUFFICIENT_RESOURCES);
+        if (request_ready) {
+            AkProtocolMessageRelease(&request);
         }
+        AkObjectRelease(&session->Header);
+        return 0u;
     }
 
-    AkSessionReleaseEntry(session_entry);
-    return status;
-}
+    for (;;) {
+        HANDLE file;
+        UINT64 session_id;
+        UINT64 tx_id;
+        YUMEDISK_DISK_EVENT event_record;
+        AK_STATUS status;
+        DWORD wait_status;
+        DWORD bytes_transferred;
+        HANDLE wait_handles[2];
 
-AK_STATUS AkSessionNoticePoll(
-    AK_SESSION* session_handle,
-    AK_SESSION_NOTICE* out_notice)
-{
-    AK_SESSION_ENTRY* session_entry;
-    AK_STATUS status;
+        if (AkAtomicRead(&session->Stopping) != 0) {
+            break;
+        }
 
-    if (out_notice == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
+        status = AkSessionGetTransport(session, &file, &session_id);
+        if (status != AK_STATUS_SUCCESS) {
+            if (AkAtomicRead(&session->Stopping) == 0) {
+                AkSessionRecordCommandFailure(session, status);
+            }
+            break;
+        }
+
+        tx_id = AkSessionNextTxId(session);
+        status = AkProtocolPreparePostEventSlot(
+            &request,
+            session_id,
+            0u,
+            tx_id);
+        if (status != AK_STATUS_SUCCESS) {
+            AkSessionRecordProtocolFailure(session, status);
+            AkSessionSetBroken(session, status);
+            break;
+        }
+
+        (void)memset(&event_record, 0, sizeof(event_record));
+        status = AkProtocolAsyncIoBegin(
+            file,
+            request.Message,
+            request.Size,
+            &event_record,
+            (DWORD)sizeof(event_record),
+            &async);
+        if (status != AK_STATUS_SUCCESS) {
+            if (AkAtomicRead(&session->Stopping) != 0) {
+                break;
+            }
+            AkSessionRecordCommandFailure(session, status);
+            if (AkSessionIsRunning(session) &&
+                (AkAtomicRead(&session->Stopping) == 0) &&
+                AkStatusIsRetryable(status)) {
+                AkDelayMs(AK_CONTROL_RETRY_DELAY_MS);
+                continue;
+            }
+            if (AkAtomicRead(&session->Stopping) == 0) {
+                AkSessionSetBroken(session, status);
+            }
+            break;
+        }
+
+        wait_handles[0] = async.Overlapped.hEvent;
+        wait_handles[1] = session->StopEvent;
+        wait_status = WaitForMultipleObjects(
+            2u,
+            wait_handles,
+            FALSE,
+            INFINITE);
+        if (wait_status == (WAIT_OBJECT_0 + 1u)) {
+            (void)AkProtocolAsyncIoCancel(file, &async);
+            (void)WaitForSingleObject(async.Overlapped.hEvent, INFINITE);
+            (void)AkProtocolAsyncIoFinish(file, &async, NULL);
+            break;
+        }
+        if (wait_status != WAIT_OBJECT_0) {
+            AkSessionRecordCommandFailure(
+                session,
+                AkStatusFromWin32(GetLastError()));
+            AkSessionSetBroken(session, AK_STATUS_UNSUCCESSFUL);
+            break;
+        }
+
+        bytes_transferred = 0u;
+        status = AkProtocolAsyncIoFinish(file, &async, &bytes_transferred);
+        if (status != AK_STATUS_SUCCESS) {
+            if (AkAtomicRead(&session->Stopping) != 0) {
+                break;
+            }
+            AkSessionRecordCommandFailure(session, status);
+            if (AkSessionIsRunning(session) &&
+                (AkAtomicRead(&session->Stopping) == 0) &&
+                AkStatusIsRetryable(status)) {
+                AkDelayMs(AK_CONTROL_RETRY_DELAY_MS);
+                continue;
+            }
+            if (AkAtomicRead(&session->Stopping) == 0) {
+                AkSessionSetBroken(session, status);
+            }
+            break;
+        }
+
+        if (bytes_transferred < (DWORD)sizeof(event_record)) {
+            AkSessionRecordProtocolFailure(session, AK_STATUS_UNSUCCESSFUL);
+            continue;
+        }
+        if (!AkEventKindValid(event_record.EventKind)) {
+            continue;
+        }
+
+        AkEventDispatch(session, &event_record);
     }
 
-    status = AkSessionLookupPin(session_handle, &session_entry);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    AcquireSRWLockExclusive(&session_entry->Object->Lock);
-    status = AkSessionNoticeQueuePopLocked(session_entry->Object, out_notice);
-    ReleaseSRWLockExclusive(&session_entry->Object->Lock);
-
-    AkSessionReleaseEntry(session_entry);
-    return status;
+    AkProtocolAsyncIoDestroy(&async);
+    AkProtocolMessageRelease(&request);
+    AkObjectRelease(&session->Header);
+    return 0u;
 }

@@ -148,7 +148,7 @@ impl BackendContext {
             Some(appkernel_log_callback),
             Arc::as_ptr(&self.inner) as *mut c_void,
         );
-        let mut session = core::ptr::null_mut();
+        let mut session: appkernel::AkSessionHandle = 0;
         // SAFETY: AppKernel open with valid params.
         let status = unsafe { appkernel::AkOpen(&open_params, &mut session) };
         if status != appkernel::AK_STATUS_SUCCESS {
@@ -371,7 +371,7 @@ impl BackendContext {
         if *session_guard != 0 {
             self.append_log("[backend] closing session".to_string());
             // SAFETY: valid session while open.
-            unsafe { appkernel::AkClose(*session_guard as *mut appkernel::AkSession) };
+            unsafe { appkernel::AkClose(*session_guard as appkernel::AkSessionHandle) };
             *session_guard = 0;
         }
 
@@ -408,7 +408,7 @@ impl BackendContext {
         };
         // SAFETY: valid session query.
         let status = unsafe {
-            appkernel::AkQuerySessionState(session as *mut appkernel::AkSession, &mut session_state)
+            appkernel::AkQuerySessionState(session as appkernel::AkSessionHandle, &mut session_state)
         };
         if status == appkernel::AK_STATUS_NOT_FOUND {
             /* 句柄已被 close/retire：本地还没清 session，但对查询者就是已关闭。 */

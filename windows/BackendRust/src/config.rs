@@ -79,7 +79,6 @@ pub(crate) fn build_ak_open_params(
     log_ctx: *mut core::ffi::c_void,
 ) -> appkernel::AkOpenParams {
     appkernel::AkOpenParams {
-        heartbeat_interval_ms: session_config.heartbeat_interval_ms,
         initial_response_queue_capacity: session_config.initial_response_queue_capacity,
         initial_session_notice_queue_capacity: session_config.initial_session_notice_queue_capacity,
         log_fn,
@@ -115,6 +114,7 @@ pub(crate) fn build_ak_disk_params(
         write_worker_count: disk_config.write_worker_count,
         ack_batch_max_ranges: disk_config.ack_batch_max_ranges,
         read_only: u32::from(disk_config.read_only),
+        page_delivery: if media_section != 0 { 1 } else { 0 },
         media_section,
         friendly_name,
     }

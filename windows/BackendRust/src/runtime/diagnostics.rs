@@ -63,7 +63,7 @@ impl BackendDiagnosticHandle {
                 snapshot.session_available = true;
                 snapshot.session_open = *session != 0;
                 if *session != 0 {
-                    let session_ptr = *session as *mut appkernel::AkSession;
+                    let session_ptr = *session as appkernel::AkSessionHandle;
                     let mut session_state = appkernel::AkSessionState {
                         lifecycle: appkernel::AkLifecycleState::Init,
                         session_id: 0,
@@ -155,7 +155,7 @@ impl BackendDiagnosticHandle {
             // for the duration of this non-blocking query.
             let status = unsafe {
                 appkernel::AkQueryDiskWaitState(
-                    runtime.lifecycle.handle as *mut appkernel::AkDisk,
+                    runtime.lifecycle.handle as appkernel::AkDiskHandle,
                     &mut state,
                 )
             };
@@ -244,7 +244,7 @@ pub(super) fn fill_disk_runtime_counts(
                     // owned by this runtime for this short state query.
                     let status = unsafe {
                         appkernel::AkQueryDiskState(
-                            runtime.lifecycle.handle as *mut appkernel::AkDisk,
+                            runtime.lifecycle.handle as appkernel::AkDiskHandle,
                             &mut state,
                         )
                     };
@@ -269,7 +269,7 @@ pub(super) fn fill_disk_runtime_counts(
                     // a best-effort diagnostic query.
                     let status = unsafe {
                         appkernel::AkQueryDiskState(
-                            runtime.lifecycle.handle as *mut appkernel::AkDisk,
+                            runtime.lifecycle.handle as appkernel::AkDiskHandle,
                             &mut state,
                         )
                     };

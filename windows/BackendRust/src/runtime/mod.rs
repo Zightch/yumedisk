@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -80,6 +80,7 @@ impl BackendContext {
                 closing: AtomicBool::new(false),
                 close_gate: Default::default(),
                 create_gate: Mutex::new(()),
+                target_cursor: AtomicU32::new(0),
                 disk_runtimes: Mutex::new(BTreeMap::new()),
                 disk_responses: Mutex::new(VecDeque::new()),
                 disk_events: Mutex::new(VecDeque::new()),

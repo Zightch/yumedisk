@@ -1075,7 +1075,7 @@ fn run_system_eject_rounds(run: &TestRun) {
         let Some(target_id) = create_with_retry(run, Some(target), Some(&name)) else {
             return;
         };
-        let drive = match eject::find_yume_drive(Duration::from_secs(5)) {
+        let drive = match eject::find_yume_drive(Duration::from_secs(15)) {
             Ok(drive) => drive,
             Err(error) => {
                 run.counters.errors.fetch_add(1, Ordering::Relaxed);

@@ -184,7 +184,7 @@ impl BackendContext {
                 // SAFETY: valid session while open.
                 let response_status = unsafe {
                     appkernel::AkPollResponse(
-                        session as *mut appkernel::AkSession,
+                        session as appkernel::AkSessionHandle,
                         &mut response_record,
                     )
                 };
@@ -216,7 +216,7 @@ impl BackendContext {
                 // SAFETY: valid session while open.
                 let notice_status = unsafe {
                     appkernel::AkPollSessionNotice(
-                        session as *mut appkernel::AkSession,
+                        session as appkernel::AkSessionHandle,
                         &mut notice_record,
                     )
                 };
@@ -255,7 +255,7 @@ impl BackendContext {
             // SAFETY: valid session while open.
             let wait_status = unsafe {
                 appkernel::AkWaitResponse(
-                    session as *mut appkernel::AkSession,
+                    session as appkernel::AkSessionHandle,
                     types::EVENT_WAIT_POLL_MS,
                     &mut response_record,
                 )
@@ -352,7 +352,7 @@ impl BackendContext {
         let mut session_stats = appkernel::AkSessionStats::default();
         // SAFETY: valid session query.
         let status = unsafe {
-            appkernel::AkQuerySessionStats(session as *mut appkernel::AkSession, &mut session_stats)
+            appkernel::AkQuerySessionStats(session as appkernel::AkSessionHandle, &mut session_stats)
         };
         if status != appkernel::AK_STATUS_SUCCESS {
             if let Some(out_error_text) = out_error_text {

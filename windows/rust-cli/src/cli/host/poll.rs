@@ -1,11 +1,12 @@
 #[cfg(test)]
 use backend_rust::AdoptOutcome;
 use backend_rust::ManagedDiskEvent;
-use backend_rust::ManagedDiskEventType;
 use backend_rust::ManagedDiskResponse;
 use backend_rust::ManagedSessionNotice;
 use backend_rust::ManagedSessionNoticeType;
+#[cfg(test)]
 use backend_rust::StopSettleOutcome;
+#[cfg(test)]
 use backend_rust::STOP_ADOPT_TIMEOUT;
 
 use super::mount::close_session_for_cleanup;
@@ -141,72 +142,15 @@ impl CliHost {
         &mut self,
         event: &ManagedDiskEvent,
     ) -> AppResult<HostManagedDiskEvent> {
-        if event.event_type == ManagedDiskEventType::StopPending {
-            self.handle_stop_pending(event.target_id, event.attempt)?;
-        }
+        /* StopPending 的接管已经在 BackendRust 的 on_event 回调里完成，
+           ack 由 AppKernel 在回调返回后统一发给驱动。这里只把事件交给宿主
+           展示，不再重复 settle。 */
         Ok(HostManagedDiskEvent { event: *event })
-    }
-
-    /* 接管失败不返回错误：事件循环要继续处理后续事件。接管失败时只回非零
-    ack，target 和设备保持原状；接管成功但 ack 丢失时，记录已经在 media 里，
-    target 必须释放，盘不能继续用。释放也失败时必须停用该盘并上报错误。 */
-    fn handle_stop_pending(&mut self, target_id: u32, attempt: u32) -> AppResult<()> {
-        let outcome = self
-            .context
-            .settle_stop_pending(target_id, attempt, STOP_ADOPT_TIMEOUT);
-        self.apply_stop_pending_outcome(target_id, outcome)
-    }
-
-    fn apply_stop_pending_outcome(
-        &mut self,
-        target_id: u32,
-        outcome: StopSettleOutcome,
-    ) -> AppResult<()> {
-        match outcome {
-            StopSettleOutcome::Adopted {
-                accepted,
-                remaining,
-            } => {
-                eprintln!(
-                    "notice: stop-pending target={}, adopted={}, remaining={}",
-                    target_id, accepted, remaining
-                );
-                if let Err(error) = self.remove_disk(target_id) {
-                    eprintln!(
-                        "error: release-target-after-adopt target={} failed: {}",
-                        target_id, error
-                    );
-                }
-                Ok(())
-            }
-            StopSettleOutcome::Rejected => {
-                eprintln!(
-                    "error: stop-pending target={} failed, device kept",
-                    target_id
-                );
-                Ok(())
-            }
-            StopSettleOutcome::AckLost => {
-                eprintln!(
-                    "error: stop-pending target={} ack lost, releasing target",
-                    target_id
-                );
-                match self.remove_disk(target_id) {
-                    Ok(()) => Ok(()),
-                    Err(error) => {
-                        self.disable_disk(target_id);
-                        Err(format!(
-                            "stop-pending target={} ack lost and release failed: {}; disk disabled",
-                            target_id, error
-                        ))
-                    }
-                }
-            }
-        }
     }
 
     /* ack 丢失且 target 释放失败：记录该 target 已停用，并断开网络会话 /
     共享内存绑定，避免后续读写继续落到已经移交给 media 独立缓冲的 offset。 */
+    #[allow(dead_code)]
     fn disable_disk(&mut self, target_id: u32) {
         self.disabled_targets.insert(target_id);
         if let Some(mounted) = self.network_mounts.take(target_id) {
@@ -228,51 +172,5 @@ impl CliHost {
                 Ok(())
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use backend_rust::BackendContext;
-    use backend_rust::StopSettleOutcome;
-    use network_core::config::NetworkRuntimeConfig;
-
-    use super::CliHost;
-    use crate::diagnostics::SnapshotRegistrations;
-    use host_media::NetworkCacheDefaults;
-
-    fn test_host() -> CliHost {
-        CliHost {
-            context: std::sync::Arc::new(BackendContext::new()),
-            network_mounts: super::super::mount::NetworkMountRegistry::default(),
-            network_cache_defaults: NetworkCacheDefaults::default(),
-            network_runtime_config: NetworkRuntimeConfig::default(),
-            disabled_targets: std::collections::BTreeSet::new(),
-            disk_capture: std::sync::Arc::new(super::super::capture::DiskCapture::default()),
-            _diagnostic_registrations: SnapshotRegistrations::default(),
-        }
-    }
-
-    #[test]
-    fn lost_ack_remove_failure_disables_target() {
-        let mut host = test_host();
-
-        /* 没有打开的 session，remove 必定失败；AckLost 路径必须停用并上报。 */
-        let error = host
-            .apply_stop_pending_outcome(7, StopSettleOutcome::AckLost)
-            .expect_err("lost-ack release failure should be reported");
-
-        assert!(error.contains("release failed"));
-        assert!(host.is_target_disabled(7));
-    }
-
-    #[test]
-    fn rejected_removal_keeps_target_enabled() {
-        let mut host = test_host();
-
-        host.apply_stop_pending_outcome(8, StopSettleOutcome::Rejected)
-            .expect("rejected settle should not be fatal");
-
-        assert!(!host.is_target_disabled(8));
     }
 }

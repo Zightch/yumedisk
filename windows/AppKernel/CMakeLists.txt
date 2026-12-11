@@ -6,26 +6,22 @@ add_library(
     AppKernel
     SHARED
     src/appkernel.c
+    src/common/log.c
     src/common/memory.c
     src/common/status.c
-    src/disk/handle/handle.c
-    src/disk/lifecycle/lifecycle.c
-    src/disk/read/batch/batch.c
-    src/disk/read/worker/worker.c
-    src/disk/state/state.c
-    src/disk/worker/worker.c
-    src/disk/write/slot/batch.c
-    src/disk/write/slot/finalize.c
-    src/disk/write/slot/stage.c
-    src/disk/write/slot/tuning.c
-    src/disk/write/track/track.c
-    src/disk/write/worker/worker.c
+    src/data/read.c
+    src/data/tuning.c
+    src/data/write.c
+    src/disk/disk.c
+    src/disk/gate.c
     src/event/event.c
-    src/protocol/control/control.c
-    src/protocol/disk/disk.c
-    src/protocol/message/message.c
+    src/handle/handle.c
+    src/pool/queue.c
+    src/protocol/control.c
+    src/protocol/disk.c
+    src/protocol/message.c
     src/session/session.c
-    src/session/session_handle.c
+    src/staging/staging.c
 )
 
 target_compile_features(AppKernel PRIVATE c_std_11)
@@ -36,6 +32,7 @@ target_compile_definitions(
     AK_BUILD_DLL
     WIN32_LEAN_AND_MEAN
     NOMINMAX
+    _WIN32_WINNT=0x0601
 )
 
 target_include_directories(
@@ -63,11 +60,11 @@ target_link_libraries(
 )
 
 if (MINGW)
+    set_target_properties(AppKernel PROPERTIES PREFIX "")
     target_link_options(
         AppKernel
         PRIVATE
         -static
-        -static-libstdc++
         -static-libgcc
     )
 endif ()

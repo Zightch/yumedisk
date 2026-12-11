@@ -1,51 +1,118 @@
 #pragma once
 
 #include "common/internal.h"
-#include "event/event.h"
+#include "handle/handle.h"
+#include "pool/queue.h"
+#include "protocol/protocol.h"
 
-/* 公开入口：session 参数是 AkOpen 返回的 opaque 句柄，不是可解引用指针。
-   实现内部先 lookup+pin；失效句柄返回 AK_STATUS_NOT_FOUND。 */
+typedef struct AK_DISK AK_DISK;
 
-AK_STATUS AkSessionOpen(
+typedef struct AK_SESSION {
+    AK_OBJECT_HEADER Header;
+    AK_SESSION_HANDLE Handle;
+    volatile LONG Lifecycle;
+    SRWLOCK LifecycleLock;
+
+    SRWLOCK SnapshotLock;
+    UINT64 SessionId;
+    volatile LONG TransportReady;
+    volatile LONG HeartbeatRunning;
+    AK_STATUS LastError;
+    UINT32 KmdfVersionBe;
+    UINT32 ScsiVersionBe;
+
+    HANDLE ControlFile;
+    SRWLOCK TransportLock;
+    HANDLE StopEvent;
+    volatile LONG Stopping;
+    AK_HANDLE_TABLE* HandleTable;
+
+    HANDLE HeartbeatThread;
+    HANDLE EventThread;
+
+    SRWLOCK DisksLock;
+    AK_DISK* Disks[AK_MAX_DISKS];
+    UINT32 DiskCount;
+
+    AK_RESPONSE_QUEUE Responses;
+    AK_NOTICE_QUEUE Notices;
+
+    volatile LONG64 NextTxId;
+    volatile LONG64 HeartbeatSent;
+    volatile LONG64 CommandFailures;
+    volatile LONG64 ProtocolFailures;
+
+    AK_LOG_FN LogFn;
+    void* LogCtx;
+} AK_SESSION;
+
+AK_STATUS AkSessionCreate(
     const AK_OPEN_PARAMS* params,
     AK_SESSION** out_session);
 
-void AkSessionClose(
-    AK_SESSION* session);
+void AkSessionDestroy(AK_OBJECT_HEADER* object);
 
-AK_STATUS AkSessionRemoveAllDisks(
-    AK_SESSION* session);
-
-AK_STATUS AkSessionQueryState(
+void AkSessionRecordCommandFailure(
     AK_SESSION* session,
-    AK_SESSION_STATE* out_state);
+    AK_STATUS status);
 
-AK_STATUS AkSessionQueryStats(
+void AkSessionRecordProtocolFailure(
     AK_SESSION* session,
-    AK_SESSION_STATS* out_stats);
+    AK_STATUS status);
 
-AK_STATUS AkSessionAcquireTransport(
+void AkSessionSetBroken(
     AK_SESSION* session,
-    HANDLE* out_control_file,
+    AK_STATUS status);
+
+BOOLEAN AkSessionIsRunning(
+    const AK_SESSION* session);
+
+AK_STATUS AkSessionGetTransport(
+    AK_SESSION* session,
+    HANDLE* out_file,
     UINT64* out_session_id);
 
-/* 会话是否仍能接受控制命令：transport 可用且没有进入 Closing/Closed。
-   拆盘重试用它判断“再试也不会成功，按 target 不可达收口”。 */
-BOOLEAN AkSessionIsTransportAvailable(
+UINT64 AkSessionNextTxId(
     AK_SESSION* session);
 
-UINT64 AkSessionAllocateTxId(
+void AkSessionQueueResponse(
+    AK_SESSION* session,
+    const AK_RESPONSE* response);
+
+void AkSessionQueueNotice(
+    AK_SESSION* session,
+    const AK_SESSION_NOTICE* notice);
+
+void AkSessionRemoveDisk(
+    AK_SESSION* session,
+    AK_DISK* disk);
+
+AK_DISK* AkSessionFindDiskByTarget(
+    AK_SESSION* session,
+    UINT32 target_id);
+
+AK_STATUS AkSessionSnapshotDisksInto(
+    AK_SESSION* session,
+    AK_DISK** disks,
+    UINT32 capacity,
+    UINT32* out_count);
+
+UINT32 AkSessionDiskCount(
     AK_SESSION* session);
 
-/* 把 entry 挂进会话盘链表。调用方必须持有 session->LifecycleLock 共享门
-   （建盘路径），链表本身由 session->Lock 保护。 */
-AK_STATUS AkSessionRegisterDiskEntry(
+AK_STATUS AkSessionSendRemoveAll(
     AK_SESSION* session,
-    struct AK_DISK_ENTRY* entry,
-    UINT64* out_runtime_id);
+    ULONG flags,
+    BOOLEAN terminal_when_unavailable);
 
-/* 从会话盘链表摘除 entry；不在链表里时为空操作。调用方必须持有
-   session->LifecycleLock（共享或独占）；链表本身由 session->Lock 保护。 */
-void AkSessionUnregisterDiskEntry(
-    AK_SESSION* session,
-    struct AK_DISK_ENTRY* entry);
+/* Returns TRUE when this call is the close owner. It stops heartbeat and the
+   event thread, sends REMOVE_ALL|CLOSE and sweeps every disk. The caller then
+   retires the session handle, calls AkSessionMarkClosed, and releases its pin. */
+BOOLEAN AkSessionBeginClose(
+    AK_SESSION* session);
+
+void AkSessionMarkClosed(
+    AK_SESSION* session);
+
+DWORD WINAPI AkSessionHeartbeatThreadProc(
+    LPVOID context);

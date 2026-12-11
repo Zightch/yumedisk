@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -157,6 +157,9 @@ pub(super) struct Inner {
     /// from the target/insert decision through `AkCreateDisk`, so close cannot
     /// snapshot the disk map while a runtime is inserted without a handle.
     pub(super) create_gate: Mutex<()>,
+    /// 自动选 target 的游标：从上次分配的下一个开始找，避免刚被系统移除的
+    /// target 立刻复用（迟到的 unit 移除只按 target 号作用）。
+    pub(super) target_cursor: AtomicU32,
     pub(super) disk_runtimes: Mutex<BTreeMap<u32, Arc<RwLock<DiskRuntime>>>>,
     pub(super) disk_responses: Mutex<VecDeque<types::ManagedDiskResponse>>,
     pub(super) disk_events: Mutex<VecDeque<types::ManagedDiskEvent>>,

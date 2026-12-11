@@ -1,26 +1,20 @@
 #include "common/internal.h"
 
 #include <stdlib.h>
-#include <string.h>
 
 void* AkAllocZero(size_t size)
 {
     void* memory;
 
     if (size == 0u) {
-        return NULL;
+        size = 1u;
     }
 
-    memory = malloc(size);
-    if (memory == NULL) {
-        return NULL;
-    }
-
-    memset(memory, 0, size);
+    memory = calloc(1u, size);
     return memory;
 }
 
-void AkFree(void* ptr)
+void AkFree(void* memory)
 {
-    free(ptr);
+    free(memory);
 }

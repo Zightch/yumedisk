@@ -16,6 +16,37 @@ pub const AK_STATUS_TIMEOUT: AkStatus = 0x0000_0102;
 pub const AK_STATUS_DEVICE_NOT_READY: AkStatus = 0xC000_00A3u32 as i32;
 pub const AK_STATUS_DEVICE_BUSY: AkStatus = 0x8000_0011u32 as i32;
 pub const AK_STATUS_NOT_SUPPORTED: AkStatus = 0xC000_00BBu32 as i32;
+#[allow(dead_code)]
+pub const AK_STATUS_DELETE_PENDING: AkStatus = 0xC000_0056u32 as i32;
+#[allow(dead_code)]
+pub const AK_STATUS_SHARING_VIOLATION: AkStatus = 0xC000_0043u32 as i32;
+#[allow(dead_code)]
+pub const AK_STATUS_CANCELLED: AkStatus = 0xC000_0120u32 as i32;
+#[allow(dead_code)]
+pub const AK_STATUS_INSUFFICIENT_RESOURCES: AkStatus = 0xC000_009Au32 as i32;
+#[allow(dead_code)]
+pub const AK_STATUS_ALREADY_EXISTS: AkStatus = 0xC000_0035u32 as i32;
+
+/// 32-bit opaque handles; zero is never valid.
+pub type AkSessionHandle = u32;
+pub type AkDiskHandle = u32;
+
+#[repr(C)]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AkEventResult {
+    Handled = 0,
+    NotHandled = 1,
+    Failed = 2,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct AkStagingTake {
+    pub taken: u32,
+    pub remaining: u32,
+    pub attempt: u32,
+}
 
 #[repr(C)]
 #[allow(dead_code)]
@@ -56,22 +87,11 @@ pub enum AkDiskEventType {
     StopPending = 2,
 }
 
-#[repr(C)]
-pub struct AkSession {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub struct AkDisk {
-    _private: [u8; 0],
-}
-
 pub type AkLogFn = unsafe extern "C" fn(log_ctx: *mut c_void, level: i32, text: *const c_char);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AkOpenParams {
-    pub heartbeat_interval_ms: u32,
     pub initial_response_queue_capacity: u32,
     pub initial_session_notice_queue_capacity: u32,
     pub log_fn: Option<AkLogFn>,
@@ -91,6 +111,7 @@ pub struct AkDiskParams {
     pub write_worker_count: u16,
     pub ack_batch_max_ranges: u32,
     pub read_only: u32,
+    pub page_delivery: u32,
     pub media_section: u64,
     pub friendly_name: [u16; YUMEDISK_FRIENDLY_NAME_MAX_CHARS],
 }
@@ -153,7 +174,7 @@ pub type AkStageWriteFn = unsafe extern "C" fn(
 ) -> AkStatus;
 
 pub type AkOnDiskEventFn =
-    unsafe extern "C" fn(disk_ctx: *mut c_void, event_record: *const AkDiskEvent);
+    unsafe extern "C" fn(disk_ctx: *mut c_void, event_record: *const AkDiskEvent) -> i32;
 
 /// Hands back a pointer to media bytes that the miniport may copy straight into
 /// the read's SRB, taking one lease per successful call. Returns
@@ -284,48 +305,42 @@ pub struct AkComponentVersions {
 }
 
 unsafe extern "C" {
-    pub fn AkOpen(params: *const AkOpenParams, out_session: *mut *mut AkSession) -> AkStatus;
-    pub fn AkClose(session: *mut AkSession);
+    pub fn AkOpen(params: *const AkOpenParams, out_session: *mut AkSessionHandle) -> AkStatus;
+    pub fn AkClose(session: AkSessionHandle);
     pub fn AkQueryComponentVersions(out_versions: *mut AkComponentVersions) -> AkStatus;
-    pub fn AkQuerySessionState(session: *mut AkSession, out_state: *mut AkSessionState)
+    pub fn AkQuerySessionState(session: AkSessionHandle, out_state: *mut AkSessionState)
     -> AkStatus;
-    pub fn AkQuerySessionStats(session: *mut AkSession, out_stats: *mut AkSessionStats)
+    pub fn AkQuerySessionStats(session: AkSessionHandle, out_stats: *mut AkSessionStats)
     -> AkStatus;
     pub fn AkWaitResponse(
-        session: *mut AkSession,
+        session: AkSessionHandle,
         timeout_ms: u32,
         out_response: *mut AkResponse,
     ) -> AkStatus;
-    pub fn AkPollResponse(session: *mut AkSession, out_response: *mut AkResponse) -> AkStatus;
+    pub fn AkPollResponse(session: AkSessionHandle, out_response: *mut AkResponse) -> AkStatus;
     #[allow(dead_code)]
     pub fn AkWaitSessionNotice(
-        session: *mut AkSession,
+        session: AkSessionHandle,
         timeout_ms: u32,
         out_notice: *mut AkSessionNotice,
     ) -> AkStatus;
     pub fn AkPollSessionNotice(
-        session: *mut AkSession,
+        session: AkSessionHandle,
         out_notice: *mut AkSessionNotice,
     ) -> AkStatus;
     pub fn AkCreateDisk(
-        session: *mut AkSession,
+        session: AkSessionHandle,
         params: *const AkDiskParams,
         disk_ops: *const AkDiskOps,
         disk_ctx: *mut c_void,
-        out_disk: *mut *mut AkDisk,
+        out_disk: *mut AkDiskHandle,
     ) -> AkStatus;
-    pub fn AkRemoveDisk(disk: *mut AkDisk) -> AkStatus;
-    pub fn AkNotifyDiskDataChanged(disk: *mut AkDisk) -> AkStatus;
-    pub fn AkReportStagingAdopted(
-        disk: *mut AkDisk,
-        status: i32,
-        adopted_count: u32,
-        remaining_count: u32,
-        attempt: u32,
-    ) -> AkStatus;
-    pub fn AkQueryDiskState(disk: *mut AkDisk, out_state: *mut AkDiskState) -> AkStatus;
+    pub fn AkRemoveDisk(disk: AkDiskHandle) -> AkStatus;
+    pub fn AkNotifyDiskDataChanged(disk: AkDiskHandle) -> AkStatus;
+    pub fn AkDiskTakeStaging(disk: AkDiskHandle, out: *mut AkStagingTake) -> AkStatus;
+    pub fn AkQueryDiskState(disk: AkDiskHandle, out_state: *mut AkDiskState) -> AkStatus;
     pub fn AkQueryDiskWaitState(
-        disk: *mut AkDisk,
+        disk: AkDiskHandle,
         out_state: *mut AkDiskWaitState,
     ) -> AkStatus;
 }

@@ -1,40 +1,207 @@
 #pragma once
 
-#include "common/internal.h"
+#include "session/session.h"
 
-/* 公开入口：disk 参数是 AkCreateDisk 返回的 opaque 句柄，不是可解引用指针。
-   实现内部先 lookup+pin 再操作，失效句柄返回 AK_STATUS_NOT_FOUND。 */
+typedef struct AK_READ_WORKER AK_READ_WORKER;
+typedef struct AK_WRITE_WORKER AK_WRITE_WORKER;
+typedef struct AK_WRITE_TRACK AK_WRITE_TRACK;
+
+typedef struct AK_DISK {
+    AK_OBJECT_HEADER Header;
+    AK_DISK_HANDLE Handle;
+    AK_SESSION* Session;
+    AK_DISK_PARAMS Params;
+    AK_DISK_OPS Ops;
+    void* DiskCtx;
+    UINT64 DiskRuntimeId;
+    BOOLEAN PageDelivery;
+
+    volatile LONG Lifecycle;
+    volatile LONG StopRequested;
+    SRWLOCK StateLock;
+    HANDLE StopEvent;
+    HANDLE StartEvent;
+    HANDLE TeardownDone;
+    volatile LONG TeardownStarted;
+
+    /* Host callback gate. Enter/leave are counted; the gate closes before
+       teardown waits for every already-entered callback. Must-run callbacks
+       (slot buffer and lease returns) ignore the closed flag. */
+    SRWLOCK GateLock;
+    CONDITION_VARIABLE GateCond;
+    volatile LONG GateClosed;
+    volatile LONG ActiveCallbacks;
+
+    AK_READ_WORKER* ReadWorkers;
+    UINT32 ReadWorkerCount;
+    AK_WRITE_WORKER* WriteWorkers;
+    UINT32 WriteWorkerCount;
+    volatile LONG ReadPlaneStarted;
+    volatile LONG WritePlaneStarted;
+
+    volatile LONG ReadBatchCapacity;
+    volatile LONG ReadBatchActive;
+    volatile LONG WriteBatchCapacity;
+    volatile LONG WriteBatchActive;
+    volatile LONG64 ReadFlushTick;
+    volatile LONG64 WriteFlushTick;
+    volatile LONG64 ReadGrowTick;
+    volatile LONG64 WriteGrowTick;
+
+    SRWLOCK StatsLock;
+    AK_DISK_STATS Stats;
+    AK_STATUS LastError;
+
+    SRWLOCK StagingLock;
+    AK_WRITE_TRACK* WriteTracks;
+    volatile LONG WriteTrackCount;
+    volatile LONG64 StagingFragments;
+    volatile LONG PendingStopAttempt;
+    volatile LONG LastTakeTaken;
+    volatile LONG LastTakeRemaining;
+    volatile LONG TakeCalled;
+
+    SRWLOCK WaitLock;
+    AK_DISK_WAIT_STATE WaitState;
+} AK_DISK;
+
+AK_STATUS AkDiskValidateParams(
+    const AK_DISK_PARAMS* params,
+    const AK_DISK_OPS* disk_ops);
 
 AK_STATUS AkDiskCreate(
     AK_SESSION* session,
     const AK_DISK_PARAMS* params,
     const AK_DISK_OPS* disk_ops,
     void* disk_ctx,
-    AK_DISK** out_disk);
+    AK_HANDLE_TABLE* handle_table,
+    AK_DISK_HANDLE* out_disk);
+
+void AkDiskDestroy(
+    AK_OBJECT_HEADER* object);
 
 AK_STATUS AkDiskRemove(
     AK_DISK* disk);
 
-AK_STATUS AkDiskNotifyDataChanged(
+void AkDiskHandleTargetRemoved(
+    AK_DISK* disk,
+    const AK_DISK_EVENT* event_record);
+
+void AkDiskTeardownSession(
+    AK_SESSION* session,
     AK_DISK* disk);
 
-/* 弹出路径：把 staging 接管结果回给驱动。0 表示接管成功；attempt 来自
-   对应 StopPending 事件的 Flags，驱动只接受当前等待编号。 */
-AK_STATUS AkDiskReportStagingAdopted(
-    AK_DISK* disk,
-    LONG status,
-    UINT32 adopted_count,
-    UINT32 remaining_count,
-    UINT32 attempt);
+void AkDiskSignalStop(
+    AK_DISK* disk);
 
-AK_STATUS AkDiskQueryState(
-    AK_DISK* disk,
-    AK_DISK_STATE* out_state);
+void AkDiskRetireHandle(
+    AK_DISK* disk);
 
-AK_STATUS AkDiskQueryStats(
-    AK_DISK* disk,
-    AK_DISK_STATS* out_stats);
+AK_SESSION* AkDiskAcquireSession(
+    AK_DISK* disk);
 
-AK_STATUS AkDiskQueryWaitState(
+void AkDiskSetBroken(
     AK_DISK* disk,
-    AK_DISK_WAIT_STATE* out_state);
+    AK_STATUS status);
+
+void AkDiskRecordCommandFailure(
+    AK_DISK* disk,
+    AK_STATUS status);
+
+void AkDiskRecordProtocolFailure(
+    AK_DISK* disk,
+    AK_STATUS status);
+
+void AkDiskRecordReadSlotPost(
+    AK_DISK* disk);
+
+void AkDiskRecordReadSlotCompletion(
+    AK_DISK* disk);
+
+void AkDiskRecordWriteSlotPost(
+    AK_DISK* disk);
+
+void AkDiskRecordWriteSlotCompletion(
+    AK_DISK* disk);
+
+void AkDiskRecordFinalWrite(
+    AK_DISK* disk,
+    BOOLEAN committed);
+
+void AkDiskQueueResponse(
+    AK_DISK* disk,
+    AK_RESPONSE_TYPE type,
+    UINT64 event_id,
+    UINT32 total_seq,
+    UINT32 flags,
+    AK_STATUS status);
+
+/* Gate */
+void AkDiskGateInitialize(
+    AK_DISK* disk);
+
+BOOLEAN AkDiskGateEnter(
+    AK_DISK* disk);
+
+BOOLEAN AkDiskGateEnterMustRun(
+    AK_DISK* disk);
+
+void AkDiskGateLeave(
+    AK_DISK* disk);
+
+void AkDiskGateClose(
+    AK_DISK* disk);
+
+void AkDiskGateWaitEmpty(
+    AK_DISK* disk);
+
+UINT32 AkDiskGateActive(
+    AK_DISK* disk);
+
+/* Wait-state diagnostics */
+void AkDiskWaitSet(
+    AK_DISK* disk,
+    AK_DISK_WAIT_STAGE stage,
+    UINT32 workers_total);
+
+void AkDiskWaitSetWorkers(
+    AK_DISK* disk,
+    UINT32 workers_remaining);
+
+void AkDiskWaitClear(
+    AK_DISK* disk);
+
+/* Data planes */
+AK_STATUS AkDiskStartReadPlane(
+    AK_DISK* disk);
+
+AK_STATUS AkDiskStartWritePlane(
+    AK_DISK* disk);
+
+void AkDiskJoinReadPlane(
+    AK_DISK* disk);
+
+void AkDiskJoinWritePlane(
+    AK_DISK* disk);
+
+/* Staging */
+AK_STATUS AkDiskStagingCheckFragment(
+    AK_DISK* disk,
+    UINT64 event_id,
+    UINT32 seq,
+    UINT32 total_seq);
+
+AK_STATUS AkDiskStagingTrackFragment(
+    AK_DISK* disk,
+    UINT64 event_id,
+    UINT32 seq,
+    UINT32 total_seq,
+    BOOLEAN staged,
+    AK_STATUS fragment_status);
+
+void AkDiskStagingTake(
+    AK_DISK* disk,
+    AK_STAGING_TAKE* out_take);
+
+void AkDiskStagingDestroy(
+    AK_DISK* disk);
